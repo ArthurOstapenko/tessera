@@ -60,4 +60,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MAIN: ${{ github.event.repository.default_branch }}
           RERUN: ${{ needs.scope.outputs.rerun }}
-        run: gh workflow run tiers-rerun.yml --repo "$GITHUB_REPOSITORY" --ref "$MAIN" -f scope="$RERUN"
+        # A hash keeps the concurrency group name short.
+        run: |
+          key=$(printf '%s' "$RERUN" | sha256sum | cut -c1-16)
+          gh workflow run tiers-rerun.yml --repo "$GITHUB_REPOSITORY" --ref "$MAIN" \
+            -f scope="$RERUN" -f key="$key"

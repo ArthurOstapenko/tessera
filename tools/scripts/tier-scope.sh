@@ -1,6 +1,6 @@
 #!/bin/sh
 # Prints which success jobs a tier change makes stale:
-# "rerun=all", "rerun=<head sha>" or "rerun=".
+# "rerun=<head sha>...", from tier-affected.sh, or "rerun=".
 # The tier labels are priority and landing. A PR is ranked as
 # tier-ranks.sh ranks it, from the label changes by setters.
 # tiers.yml skips workflow_run events that cannot change a result.
@@ -11,8 +11,8 @@ set -e
 ev=$GITHUB_EVENT_PATH
 tmp=$(mktemp -d)
 rerun=
-# A change to a tier label by anyone reruns all. A change by a
-# non-setter leaves every result as it was, and the reruns are cheap.
+# A change to a tier label by anyone reruns the affected PRs. A change
+# by a non-setter leaves every result as it was.
 if [ "$GITHUB_EVENT_NAME" = pull_request_target ]; then
     jq -r 'if .action == "labeled" or .action == "unlabeled" then
         if .label.name == "priority" or .label.name == "landing" then "all"
@@ -53,5 +53,11 @@ if [ -z "$rerun" ]; then
         fi
         ;;
     esac
+fi
+if [ "$rerun" = all ]; then
+    [ -s "$tmp/ranks" ] || tools/scripts/tier-ranks.sh >"$tmp/ranks"
+    pr=$(jq -r '.pull_request.number // empty' "$ev")
+    tools/scripts/tier-affected.sh "$tmp/ranks" ${pr:+"$pr"} >"$tmp/heads"
+    rerun=$(paste -sd' ' "$tmp/heads")
 fi
 echo "rerun=$rerun"

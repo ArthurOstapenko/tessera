@@ -1,24 +1,27 @@
 name: Tiers rerun
 
-# Reruns CI's success job on one PR head, or on every open PR when the
-# scope is "all". tiers.yml starts this file when a change can change
+# Reruns CI's success job on the PR heads given, or on every open PR
+# when the scope is "all". tiers.yml starts this file when a change can change
 # the tier gate result of PRs.
 on:
   workflow_dispatch:
     inputs:
       scope:
-        description: A head SHA, or "all".
+        description: Head SHAs split by spaces, or "all".
         required: true
+      key:
+        description: A short name for the scope. The default is the scope.
+        required: false
 
 permissions:
   actions: write
   contents: read
 
-# A newer pending run of the same scope replaces an older one. A run
-# reads the open PRs when it starts, so the run that starts last sees
-# the newest state.
+# A newer pending run of the same scope replaces an older one. Each
+# rerun success job reads the ranks when it starts, so the run that
+# starts last sees the newest state.
 concurrency:
-  group: tiers-${{ inputs.scope }}
+  group: tiers-${{ inputs.key || inputs.scope }}
 
 jobs:
   rerun:
@@ -31,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - if: env.SCOPE != 'all'
-        run: tools/scripts/rerun-success.sh "$SCOPE"
+        run: echo "$SCOPE" | xargs tools/scripts/rerun-success.sh
       - if: env.SCOPE == 'all'
         run: |
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" \
