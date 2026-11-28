@@ -358,10 +358,15 @@ fn norm_rope_name(k: &NormRope) -> &'static str {
 }
 
 fn norm_rope_accepts(k: &NormRope, input: usize, form: &dyn Stored) -> bool {
+    norm_accepts([k.x_form, k.w_form], k.weighted, input, form)
+}
+
+/// Inputs: x, f32 angles, then the weight if weighted.
+fn norm_accepts(x_w: [&dyn Stored; 2], weighted: bool, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 => form.name() == k.x_form.name(),
+        0 => form.name() == x_w[0].name(),
         1 => form.name() == F32_FORM.name(),
-        2 if k.weighted => form.name() == k.w_form.name(),
+        2 if weighted => form.name() == x_w[1].name(),
         _ => !form.narrow(),
     }
 }
@@ -554,12 +559,7 @@ pub(crate) struct NormRope4 {
 }
 
 fn norm_rope4_accepts(k: &NormRope4, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => form.name() == k.x_form.name(),
-        1 => form.name() == F32_FORM.name(),
-        2 if k.weighted => form.name() == k.w_form.name(),
-        _ => !form.narrow(),
-    }
+    norm_accepts([k.x_form, k.w_form], k.weighted, input, form)
 }
 
 fn norm_rope4_emits(k: &NormRope4, form: &dyn Stored) -> bool {
@@ -995,14 +995,4 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(drafts)
 }
 
-tessera_lower::rule!("rope", propose_all);
-
 mod metal;
-
-fn propose_all(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let mut drafts = propose(tree, at)?;
-    if let Some(d) = metal::draft(tree, at) {
-        drafts.push(d);
-    }
-    Some(drafts)
-}
