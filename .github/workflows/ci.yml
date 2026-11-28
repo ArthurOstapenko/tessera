@@ -18,6 +18,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: -D warnings
+  # One toy decoder through the engine on the host, checked against the
+  # interpreter, and one plan lowered for the native CPU kernels.
+  SMOKE: test(=engine_matches_interpreter) | test(=engine_lowering_report)
   # Tested images by tree, and the layer cache of the docker job.
   CI_IMAGE: ghcr.io/${{ github.repository }}-ci
 
@@ -74,7 +77,6 @@ jobs:
       build: ${{ steps.reuse.outputs.build }}
       reuse: ${{ steps.reuse.outputs.reuse }}
       macos: ${{ steps.reuse.outputs.macos }}
-      tested: ${{ steps.reuse.outputs.tested }}
       docker: ${{ steps.image.outputs.docker || steps.reuse.outputs.docker }}
       mounts: ${{ steps.mounts.outputs.key }}
     steps:
@@ -105,10 +107,6 @@ jobs:
           printf 'build=%s\ndocker=%s\n' "$build" "$docker" | tee -a "$GITHUB_OUTPUT"
       # A push to main runs the full macOS job when its merge group did
       # not, so a reused landing still gets those tests.
-      # The merge queue pushes its group commit to main. When a merge
-      # group CI run passed on that commit, the push is tested: the Rust
-      # jobs only build, to fill the caches that pull requests read.
-      # Only merge group runs count. A cancelled push run passes success.
       - id: reuse
         env:
           GH_TOKEN: ${{ github.token }}
@@ -118,18 +116,15 @@ jobs:
         run: |
           reuse=false
           macos=true
-          tested=false
           if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
             reuse=$(tools/scripts/queue-reuse.sh)
           fi
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             if [ "$(tools/scripts/check-passed.sh "$GITHUB_SHA" 'macos / build')" = true ]; then macos=false; fi
-            tested=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA&event=merge_group&status=success" \
-              --jq '[.workflow_runs[] | select(.path == ".github/workflows/ci.yml")] | length > 0')
           fi
           [ "$reuse" = false ] || BUILD=false
           [ "$reuse" = false ] || DOCKER=false
-          printf 'build=%s\nreuse=%s\nmacos=%s\ndocker=%s\ntested=%s\n' "$BUILD" "$reuse" "$macos" "$DOCKER" "$tested" | tee -a "$GITHUB_OUTPUT"
+          printf 'build=%s\nreuse=%s\nmacos=%s\ndocker=%s\n' "$BUILD" "$reuse" "$macos" "$DOCKER" | tee -a "$GITHUB_OUTPUT"
       # The docker job's Cargo cache mounts change only with these files.
       - id: mounts
         run: echo "key=${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Dockerfile') }}" | tee -a "$GITHUB_OUTPUT"
@@ -218,14 +213,11 @@ jobs:
   linux:
     # CPU and CUDA host code. The CUDA driver loads at runtime.
     needs: changes
-    if: needs.changes.outputs.build == 'true'
+    if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       contents: read
       actions: write
-    env:
-      # Builds the tests but does not run them on a tested push to main.
-      NO_RUN: ${{ needs.changes.outputs.tested == 'true' && '--no-run' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -240,7 +232,7 @@ jobs:
           tool: cargo-nextest@0.9.152
       - run: cargo clippy --workspace --all-targets --all-features
       # Profiles and test groups live in .config/nextest.toml.
-      - run: cargo nextest run --workspace --all-features --profile ci ${{ env.NO_RUN }}
+      - run: cargo nextest run --workspace --all-features --profile ci
       # The report job renders failed and slow tests into the PR comment.
       - if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
         run: >
@@ -255,12 +247,44 @@ jobs:
       - if: failure() && github.event_name == 'merge_group'
         uses: ./.github/actions/cancel-on-failure
 
+  queue:
+    # The light set for a merge group: host code with no GPU backend and
+    # with each one alone, in one target directory, then the smoke test.
+    # A merge group runs this job in place of linux, features, grammar,
+    # arm64 and platforms. The pull request ran those jobs, and the push
+    # to main runs them again.
+    needs: changes
+    if: needs.changes.outputs.build == 'true' && github.event_name == 'merge_group'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+      # Reads the cache that the linux job saves on main.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
+          save-if: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - run: cargo clippy --workspace --all-targets
+      - run: cargo clippy --workspace --all-targets --features cuda
+      - run: cargo clippy --workspace --all-targets --features rocm
+      - run: cargo nextest run -p tessera-engine --test engine_test --profile ci -E "$SMOKE"
+      - if: failure()
+        uses: ./.github/actions/cancel-on-failure
+
   features:
     # Builds with no GPU backend and with each one alone, so
     # code that only some backends use fails as dead code.
     name: features (${{ matrix.features || 'none' }})
     needs: changes
-    if: needs.changes.outputs.build == 'true'
+    if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       contents: read
@@ -296,14 +320,11 @@ jobs:
   grammar:
     # The llguidance guide, behind its off-by-default feature.
     needs: changes
-    if: needs.changes.outputs.build == 'true'
+    if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: write
-    env:
-      # Builds the tests but does not run them on a tested push to main.
-      NO_RUN: ${{ needs.changes.outputs.tested == 'true' && '--no-run' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -317,7 +338,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo nextest run -p tessera-grammar --features llguidance --profile ci ${{ env.NO_RUN }}
+      - run: cargo nextest run -p tessera-grammar --features llguidance --profile ci
       - if: failure() && github.event_name == 'merge_group'
         uses: ./.github/actions/cancel-on-failure
 
@@ -339,14 +360,11 @@ jobs:
     # queue does not wait for a macOS runner. Their build scripts do
     # not compile C, so the job does not need a macOS SDK.
     needs: changes
-    if: needs.changes.outputs.build == 'true'
+    if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
       actions: write
-    env:
-      # Builds the tests but does not run them on a tested push to main.
-      NO_RUN: ${{ needs.changes.outputs.tested == 'true' && '--no-run' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -361,7 +379,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo nextest run --workspace --profile ci ${{ env.NO_RUN }}
+      - run: cargo nextest run --workspace --profile ci
       - if: failure() && github.event_name == 'merge_group'
         uses: ./.github/actions/cancel-on-failure
 
@@ -534,15 +552,12 @@ jobs:
     # The platform table and every planned kernel against nvcc,
     # cuobjdump and clang's amdgcn backend, without a GPU.
     needs: changes
-    if: needs.changes.outputs.build == 'true'
+    if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
     # CUDA 13.0 packages target 24.04. Newer glibc breaks nvcc.
     runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       contents: read
       actions: write
-    env:
-      # Builds the tests but does not run them on a tested push to main.
-      NO_RUN: ${{ needs.changes.outputs.tested == 'true' && '--no-run' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -550,22 +565,20 @@ jobs:
         with:
           shared-key: platforms
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The tests call these tools. A build-only run skips the install.
+      # The tests call these tools.
       - name: Install nvcc, cuobjdump, nvdisasm and clang
-        if: env.NO_RUN == ''
         run: |
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -q
           sudo apt-get install -y -q cuda-nvcc-13-0 cuda-cuobjdump-13-0 cuda-nvdisasm-13-0 clang
           echo /usr/local/cuda-13.0/bin >> "$GITHUB_PATH"
-      - if: env.NO_RUN == ''
-        run: which nvcc cuobjdump nvdisasm clang++
+      - run: which nvcc cuobjdump nvdisasm clang++
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo nextest run -p tessera-linear --test platforms_test --profile ci --no-capture ${{ env.NO_RUN }}
-      - run: cargo nextest run -p tessera-models --test kernels_test --profile ci --no-capture ${{ env.NO_RUN }}
+      - run: cargo nextest run -p tessera-linear --test platforms_test --profile ci --no-capture
+      - run: cargo nextest run -p tessera-models --test kernels_test --profile ci --no-capture
       - if: failure() && github.event_name == 'merge_group'
         uses: ./.github/actions/cancel-on-failure
 
@@ -672,7 +685,7 @@ jobs:
     # The one check to require: every job above passed or was skipped
     # by `changes`, and no human step is pending. Skipped on a draft.
     if: always() && github.event.pull_request.draft != true
-    needs: [tiers, changes, commits, lint, linux, features, grammar, macos, arm64, similarity, platforms, style]
+    needs: [tiers, changes, commits, lint, linux, queue, features, grammar, macos, arm64, similarity, platforms, style]
     # An orble runner, so success does not wait for one of the hosted
     # runners that the build jobs fill. A fork's code runs on a hosted
     # runner instead.
