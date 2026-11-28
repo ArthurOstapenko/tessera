@@ -1,22 +1,57 @@
-//! Metal bf16 matrix-unit matmul for dense prefill.
+//! Metal bf16 matrix-unit matmul with adaptive tile sizes.
 
 use tessera_graph::Order;
 use tessera_linear::Product;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{
-    Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree,
+    Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree,
 };
 
-const BLOCK: (usize, usize, usize) = (64, 64, 32);
-const THREADS: usize = 256;
+const BLOCK_32X32: (usize, usize, usize) = (32, 32, 32);
+const BLOCK_64X32: (usize, usize, usize) = (64, 32, 32);
+const BLOCK_32X64: (usize, usize, usize) = (32, 64, 32);
+const BLOCK_64X64: (usize, usize, usize) = (64, 64, 32);
+const THREADS: usize = 128;
 /// Staged bf16 elements a row holds, padding included.
 const STRIDE: usize = 40;
-const SMEM: usize = 2 * (BLOCK.0 + BLOCK.1) * STRIDE;
 /// Row blocks in one band when `x` outweighs `w`.
 const BAND: usize = 8;
 const MIN_ROWS: usize = 32;
 const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
 const SOURCE: &str = include_str!("tiled_metal.metal");
+
+/// Tile shape variant for `TiledMetal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TileKind {
+    T32x32,
+    T64x32,
+    T32x64,
+    T64x64,
+}
+
+impl TileKind {
+    fn pick(m: usize, n: usize) -> Self {
+        if n <= BLOCK_32X32.1 {
+            Self::T32x32
+        } else if m >= 512 && n > BLOCK_32X64.1 && n <= 128 {
+            Self::T64x32
+        } else if m >= BLOCK_64X64.0 && m.div_ceil(BLOCK_64X64.0) * n.div_ceil(BLOCK_64X64.1) >= 64
+        {
+            Self::T64x64
+        } else {
+            Self::T32x64
+        }
+    }
+
+    fn block(self) -> (usize, usize, usize) {
+        match self {
+            Self::T32x32 => BLOCK_32X32,
+            Self::T64x32 => BLOCK_64X32,
+            Self::T32x64 => BLOCK_32X64,
+            Self::T64x64 => BLOCK_64X64,
+        }
+    }
+}
 
 /// `x[m, k]` in f32 times bf16 `w[n, k]` transposed.
 #[derive(Clone, Debug, Kernel)]
@@ -27,24 +62,43 @@ const SOURCE: &str = include_str!("tiled_metal.metal");
     guess = GUESS,
     accepts = self.product.accepts(input, form),
     emits = self.product.emits(form),
-    needs = needs(),
+    needs = needs(self.smem()),
     order = Order::PerConfig,
-    source = source(),
+    source = source(self),
     launches = launches,
     load = load,
+    load_key = self.product.key_with(self.tile),
 )]
 struct TiledMetal {
     product: Product,
+    tile: TileKind,
 }
 
-fn source() -> Source {
-    Source::metal(SOURCE, "tiled_metal_bf16")
+impl TiledMetal {
+    fn block(&self) -> (usize, usize, usize) {
+        self.tile.block()
+    }
+
+    fn smem(&self) -> usize {
+        let (bm, bn, _) = self.block();
+        2 * (bm + bn) * STRIDE
+    }
 }
 
-fn needs() -> Needs {
+fn source(t: &TiledMetal) -> Source {
+    let entry = match t.tile {
+        TileKind::T64x64 => "tiled_metal_bf16_64x64",
+        TileKind::T32x64 => "tiled_metal_bf16",
+        TileKind::T64x32 => "tiled_metal_bf16_64x32",
+        TileKind::T32x32 => "tiled_metal_bf16_32x32",
+    };
+    Source::metal(SOURCE, entry)
+}
+
+fn needs(group_bytes: usize) -> Needs {
     Needs {
         lanes: 32,
-        group_bytes: SMEM,
+        group_bytes,
         group_threads: THREADS,
         tile: true,
         compiler: true,
@@ -54,14 +108,15 @@ fn needs() -> Needs {
     }
 }
 
-fn groups(p: &Product) -> (usize, usize) {
-    (p.m.div_ceil(BLOCK.0), p.n.div_ceil(BLOCK.1))
+fn groups(t: &TiledMetal) -> (usize, usize) {
+    let (bm, bn, _) = t.block();
+    (t.product.m.div_ceil(bm), t.product.n.div_ceil(bn))
 }
 
 fn load(t: &TiledMetal, _: usize) -> Option<Load> {
     let Product { m, n, k, .. } = t.product;
-    let (gm, gn) = groups(&t.product);
-    let (bm, bn, bk) = BLOCK;
+    let (gm, gn) = groups(t);
+    let (bm, bn, bk) = t.block();
     // `x` stays cached. `w` streams once per band.
     let band = if n >= 2 * m { gm } else { BAND.min(gm) };
     let mut reads = vec![(4 * m * k) as f64];
@@ -73,24 +128,25 @@ fn load(t: &TiledMetal, _: usize) -> Option<Load> {
         reads,
         written: (4 * m * n) as f64,
         flight: 16.0,
-        group_bytes: SMEM as f64,
+        group_bytes: t.smem() as f64,
         ..Load::default()
     };
     load.trip.bf16_flops = (2 * bm * bn * bk / THREADS) as f64;
     // Staged bf16 pairs fill one float each.
     load.trip.shared = ((bm + bn) * bk / 2 / THREADS) as f64;
-    // Two float4 loads of `x`, two 8-byte loads of `w`.
-    load.trip.loads = 4.0;
-    load.trip.width = 12.0;
+    let x_loads = (bm * bk / 4 / THREADS) as f64;
+    let w_loads = (bn * bk / 8 / THREADS) as f64;
+    load.trip.loads = x_loads + w_loads;
+    load.trip.width = 16.0;
     load.trip.fresh = 1.0;
-    load.trip.stores = 4.0;
+    load.trip.stores = x_loads + w_loads;
     load.trip.held = (bm * bn / THREADS) as f64;
     Some(load)
 }
 
 fn launches(t: &TiledMetal, step: &Step) -> Vec<Launch> {
     let Product { m, n, k, .. } = t.product;
-    let (gm, gn) = groups(&t.product);
+    let (gm, gn) = groups(t);
     let shape = Shape::Grid {
         across: gm * gn,
         down: 1,
@@ -100,6 +156,9 @@ fn launches(t: &TiledMetal, step: &Step) -> Vec<Launch> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.compute_at(at) != Compute::Bf16 {
+        return None;
+    }
     let (product, reads) = Product::find(tree, at)?;
     let plain = product.picked.is_none() && product.near.is_none();
     let bare = product.after.stages.is_empty() && product.other_forms.is_empty();
@@ -110,8 +169,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !(plain && bare && forms && fits) {
         return None;
     }
+    let tile = TileKind::pick(product.m, product.n);
     let outputs = product.outputs();
-    Some(vec![Draft::new(TiledMetal { product }, reads, outputs)])
+    Some(vec![Draft::new(
+        TiledMetal { product, tile },
+        reads,
+        outputs,
+    )])
 }
 
 tessera_lower::rule!("tiled_metal", propose);
