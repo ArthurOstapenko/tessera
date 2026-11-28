@@ -29,24 +29,7 @@ pub(crate) fn cuda_needs(group_bytes: usize) -> Needs {
     }
 }
 
-pub(crate) fn io_defs<'a>(
-    base: impl IntoIterator<Item = (&'a str, usize)>,
-    x_bf16: bool,
-    y_bf16: bool,
-    o_bf16: bool,
-) -> Vec<(&'a str, usize)> {
-    let mut defs: Vec<_> = base.into_iter().collect();
-    if x_bf16 {
-        defs.push(("X_BF16", 1));
-    }
-    if y_bf16 {
-        defs.push(("Y_BF16", 1));
-    }
-    if o_bf16 {
-        defs.push(("O_BF16", 1));
-    }
-    defs
-}
+pub(crate) use tessera_device::io_defs;
 
 pub(crate) fn x_accepts(x_bf16: bool, form: &dyn Stored) -> bool {
     form.name() == if x_bf16 { "bf16" } else { "f32" }

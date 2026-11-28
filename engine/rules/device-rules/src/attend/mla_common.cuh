@@ -32,6 +32,22 @@ static __device__ __forceinline__ u32 attn_pack2(float lo, float hi) {
     if constexpr (BF16) { u32 o; asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(o) : "f"(lo), "f"(hi)); return o; }
     return trellis::f32x2_to_f16x2(lo, hi);
 }
+template <bool BF16>
+static __device__ __forceinline__ u32 attn_load_pack2(const trellis::x_t* p) {
+#if defined(X_BF16)
+    if constexpr (BF16) return *reinterpret_cast<const u32*>(p);
+#endif
+    float2 a = trellis::load_x2(p);
+    return attn_pack2<BF16>(a.x, a.y);
+}
+static __device__ __forceinline__ uint2 attn_load_pack4_bf16(const trellis::x_t* p) {
+#if defined(X_BF16)
+    return *reinterpret_cast<const uint2*>(p);
+#else
+    float4 v = *reinterpret_cast<const float4*>(p);
+    return make_uint2(attn_pack2<true>(v.x, v.y), attn_pack2<true>(v.z, v.w));
+#endif
+}
 
 template <bool BF16>
 static __device__ __forceinline__ void attn_mma(float d[4], const u32 a[4], const u32 b[2]) {
@@ -43,22 +59,23 @@ static __device__ __forceinline__ void attn_mma(float d[4], const u32 a[4], cons
 
 template <u32 NT, u32 WIDTH, u32 STRIDE>
 static __device__ __forceinline__ void attn_store_partials(
-    float* part, const float o[NT][4], const float m[16], const float l[16], u32 row, u32 heads,
-    u32 h0, u32 nh, u32 split, u32 splits, u32 d_base, u32 g, u32 t, u32 tid) {
+    trellis::y_t* part, const float o[NT][4], const float m[16], const float l[16], u32 row,
+    u32 heads, u32 h0, u32 nh, u32 split, u32 splits, u32 d_base, u32 g, u32 t, u32 tid) {
 #pragma unroll
     for (u32 h = 0u; h < 2u; h++) {
         u32 gh = g + (h << 3u);
         if (gh >= nh) continue;
         float sc = (splits == 1u) ? ((l[gh] > 0.0f) ? (1.0f / l[gh]) : 0.0f) : 1.0f;
-        float* pg = part + ((splits == 1u) ? u64(row * heads + h0 + gh) * WIDTH
-                                           : (u64(row * heads + h0 + gh) * splits + split) * STRIDE);
+        trellis::y_t* pg = part + ((splits == 1u) ? u64(row * heads + h0 + gh) * WIDTH
+                                                  : (u64(row * heads + h0 + gh) * splits + split) * STRIDE);
 #pragma unroll
         for (u32 nt = 0u; nt < NT; nt++)
-            *reinterpret_cast<float2*>(pg + d_base + nt * 8u + (t << 1)) = make_float2(o[nt][h * 2u] * sc, o[nt][h * 2u + 1u] * sc);
+            trellis::store_y2(pg + d_base + nt * 8u + (t << 1), o[nt][h * 2u] * sc, o[nt][h * 2u + 1u] * sc);
     }
     if (splits > 1u && tid < nh) {
         u64 ob = (u64(row * heads + h0 + tid) * splits + split) * STRIDE;
-        part[ob + WIDTH] = m[tid]; part[ob + WIDTH + 1u] = l[tid];
+        trellis::store_y(part, ob + WIDTH, m[tid]);
+        trellis::store_y(part, ob + WIDTH + 1u, l[tid]);
     }
 }
 
@@ -76,16 +93,18 @@ static __device__ __forceinline__ void attn_init_head_state(
 
 template <u32 WIDTH, u32 STRIDE, u32 NTH>
 static __device__ __forceinline__ void attn_store_empty(
-    float* part, const float* sinks, u32 has_sinks, u32 row, u32 heads, u32 h0, u32 nh, u32 split,
-    u32 splits, u32 tid) {
+    trellis::y_t* part, const float* sinks, u32 has_sinks, u32 row, u32 heads, u32 h0, u32 nh,
+    u32 split, u32 splits, u32 tid) {
     if (splits == 1u) {
-        float* base = part + u64(row * heads + h0) * WIDTH;
-        for (u32 q = tid; q < nh * (WIDTH >> 2); q += NTH) reinterpret_cast<float4*>(base)[q] = make_float4(0.f, 0.f, 0.f, 0.f);
+        trellis::y_t* base = part + u64(row * heads + h0) * WIDTH;
+        for (u32 q = tid; q < nh * (WIDTH >> 2); q += NTH)
+            trellis::store_y4(base + (q << 2u), make_float4(0.f, 0.f, 0.f, 0.f));
     } else if (tid < nh) {
         u64 ob = (u64(row * heads + h0 + tid) * splits + split) * STRIDE;
         float m, l;
         attn_init_head_state(m, l, sinks, has_sinks, split, h0 + tid);
-        part[ob + WIDTH] = m; part[ob + WIDTH + 1u] = l;
+        trellis::store_y(part, ob + WIDTH, m);
+        trellis::store_y(part, ob + WIDTH + 1u, l);
     }
 }
 
@@ -159,14 +178,14 @@ static __device__ __forceinline__ const u8* kv_row_ptr(
 }
 
 struct mla_args {
-    const float* q;
+    const trellis::x_t* q;
     const void* kv;
     const void* kv_host;
     const u32* ids;
     const u32* slots;
     const u32* positions;
     const float* sinks;
-    float* part;
+    trellis::y_t* part;
     float scale;
     u32 rows, keys, context, heads, picks, from_list, before, after, splits;
     const u32* page_table;
@@ -221,20 +240,16 @@ static __device__ __forceinline__ void mla_set_mask(
 
 template <bool USE_BF16>
 static __device__ __forceinline__ void mla_load_q(
-    const float* q, u32 row, u32 heads, u32 h0, u32 wl, u32 g, u32 t, u32 q_reg[9][4]) {
-    const float* q0 = q + u64(row * heads + h0 + g) * 576ull;
-    const float* q8 = q + u64(row * heads + h0 + g + 8u) * 576ull;
+    const trellis::x_t* q, u32 row, u32 heads, u32 h0, u32 wl, u32 g, u32 t, u32 q_reg[9][4]) {
+    const trellis::x_t* q0 = q + u64(row * heads + h0 + g) * 576ull;
+    const trellis::x_t* q8 = q + u64(row * heads + h0 + g + 8u) * 576ull;
 #pragma unroll
     for (u32 s = 0u; s < 9u; s++) {
         u32 k0 = (wl * 9u + s) * 16u + (t << 1);
-        float2 a0 = *reinterpret_cast<const float2*>(q0 + k0);
-        float2 a1 = *reinterpret_cast<const float2*>(q8 + k0);
-        float2 a2 = *reinterpret_cast<const float2*>(q0 + k0 + 8u);
-        float2 a3 = *reinterpret_cast<const float2*>(q8 + k0 + 8u);
-        q_reg[s][0] = attn_pack2<USE_BF16>(a0.x, a0.y);
-        q_reg[s][1] = attn_pack2<USE_BF16>(a1.x, a1.y);
-        q_reg[s][2] = attn_pack2<USE_BF16>(a2.x, a2.y);
-        q_reg[s][3] = attn_pack2<USE_BF16>(a3.x, a3.y);
+        q_reg[s][0] = attn_load_pack2<USE_BF16>(q0 + k0);
+        q_reg[s][1] = attn_load_pack2<USE_BF16>(q8 + k0);
+        q_reg[s][2] = attn_load_pack2<USE_BF16>(q0 + k0 + 8u);
+        q_reg[s][3] = attn_load_pack2<USE_BF16>(q8 + k0 + 8u);
     }
 }
 

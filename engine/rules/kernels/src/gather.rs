@@ -1,8 +1,9 @@
 //! Rows of a table at given indices.
 
+use crate::io_name;
 use tessera_codegen::kept::{self, Layout};
 use tessera_codegen::prelude::*;
-use tessera_lower::form::Load as Stored;
+use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Shape, Source, Step, T, Tree};
 
@@ -14,11 +15,12 @@ const WIDE: usize = 4;
 fn gather(
     #[form(form)] table: Buf<Dyn>,
     ids: Buf<U32>,
-    mut out: BufMut<F32>,
+    #[form(out_form)] mut out: BufMut<Dyn>,
     rows: u32,
     width: u32,
     table_rows: u32,
     #[build] form: &'static dyn Stored,
+    #[build] out_form: &'static dyn Stored,
     #[build] wide: bool,
 ) {
     if wide {
@@ -103,7 +105,7 @@ fn kept_gather(
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    gather(self.form, self.width.is_multiple_of(WIDE)),
+    gather(self.form, self.out_form, self.width.is_multiple_of(WIDE)),
     name = self.form.suffixed("gather"),
     threads = if self.width.is_multiple_of(WIDE) {
         self.rows * (self.width / WIDE)
@@ -111,6 +113,7 @@ fn kept_gather(
         self.rows * self.width
     },
     accepts = gather_accepts,
+    emits = gather_emits,
     source = gather_source,
 )]
 pub struct Gather {
@@ -120,20 +123,24 @@ pub struct Gather {
     pub table_rows: usize,
     /// How the table is stored.
     pub form: &'static dyn Stored,
+    pub out_form: &'static dyn Stored,
 }
 
 fn gather_accepts(k: &Gather, input: usize, form: &dyn Stored) -> bool {
     k.form.taken(input, 0, form)
 }
 
+fn gather_emits(k: &Gather, form: &dyn Stored) -> bool {
+    form.name() == k.out_form.name()
+}
+
 fn gather_source(k: &Gather) -> Source {
     let wide = k.width.is_multiple_of(WIDE);
-    let suffix = if wide { "_x4" } else { "" };
-    let entry = match k.form.name() {
-        "f32" => format!("plan_gather{suffix}"),
-        f => format!("plan_gather{suffix}_{f}"),
-    };
-    Source::named(gather_ir(k.form, wide), entry)
+    let base = if wide { "gather_x4" } else { "gather" };
+    Source::named(
+        gather_ir(k.form, k.out_form, wide),
+        io_name(base, k.form, k.out_form),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -220,6 +227,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         width,
         table_rows,
         form,
+        out_form: writable(tree.node(at).form),
     };
     Some(vec![Draft::new(gather, [table, ids], rows * width)])
 }

@@ -1,5 +1,6 @@
 //! Rotary positions: a table of angles, then the rotation.
 
+use crate::io_name;
 use tessera_codegen::prelude::*;
 use tessera_graph::{DType, Op, Order, Pairs, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
@@ -40,11 +41,12 @@ fn rope_trips(width: usize) -> u32 {
 /// One thread per position, head and pair, rotating in place.
 #[kernel]
 fn rope<const ADJACENT: bool>(
-    mut x: BufMut<F32>,
+    #[form(form)] mut x: BufMut<Dyn>,
     freqs: Buf<F32>,
     positions: u32,
     heads: u32,
     width: u32,
+    #[build] form: &'static dyn Stored,
 ) {
     let pairs = width / 2;
     if gid() >= positions * heads * pairs {
@@ -187,13 +189,16 @@ pub(crate) struct MropeAngles {
 /// Rotates pairs in place, by the second input's angles.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    rope,
+    rope(self.form),
     variant = self.adjacent,
     name = match self.adjacent {
         true => "rope_adjacent",
         false => "rope",
     },
     threads = line_or_grid(self.positions * self.heads * self.width / 2, self.threads),
+    accepts = rope_accepts,
+    emits = rope_emits,
+    source = rope_source,
     overwrites,
 )]
 pub struct Rope {
@@ -202,6 +207,25 @@ pub struct Rope {
     pub width: usize,
     pub adjacent: bool,
     pub threads: usize,
+    pub form: &'static dyn Stored,
+}
+
+fn rope_accepts(k: &Rope, input: usize, form: &dyn Stored) -> bool {
+    form.name() == if input == 0 { k.form.name() } else { "f32" }
+}
+
+fn rope_emits(k: &Rope, form: &dyn Stored) -> bool {
+    form.name() == k.form.name()
+}
+
+fn rope_source(k: &Rope) -> Source {
+    let base = if k.adjacent { "rope_adjacent" } else { "rope" };
+    let body = if k.adjacent {
+        rope_ir::<true>(k.form)
+    } else {
+        rope_ir::<false>(k.form)
+    };
+    Source::named(body, io_name(base, k.form, k.form))
 }
 
 /// One warp per head: RMS norm followed by rotary embedding.
@@ -349,26 +373,20 @@ fn norm_rope_emits(k: &NormRope, form: &dyn Stored) -> bool {
 fn norm_rope_body(k: &NormRope) -> tessera_codegen::ir::Body {
     let cached = rope_trips(k.width);
     let exact = (k.width / 2).is_multiple_of(LANES);
-    let mut body = match k.adjacent {
-        true => norm_rope_ir::<true>(
-            k.x_form,
-            k.w_form,
-            k.out_form,
-            k.weighted,
-            cached > 0,
-            cached,
-            exact,
-        ),
-        false => norm_rope_ir::<false>(
-            k.x_form,
-            k.w_form,
-            k.out_form,
-            k.weighted,
-            cached > 0,
-            cached,
-            exact,
-        ),
+    let ir = if k.adjacent {
+        norm_rope_ir::<true>
+    } else {
+        norm_rope_ir::<false>
     };
+    let mut body = ir(
+        k.x_form,
+        k.w_form,
+        k.out_form,
+        k.weighted,
+        cached > 0,
+        cached,
+        exact,
+    );
     if !k.weighted {
         body.params.retain(|p| p.name() != "w");
     }
@@ -740,13 +758,7 @@ fn slice_rope_launch(k: &SliceRope, step: &Step) -> Vec<Launch> {
 }
 
 fn slice_rope_source(k: &SliceRope) -> Source {
-    let body = slice_rope_body(k);
-    let base = k.name();
-    let entry = match (k.in_form.name(), k.out_form.name()) {
-        ("f32", "f32") => format!("plan_{base}"),
-        (a, b) => format!("plan_{base}_{a}_{b}"),
-    };
-    Source::named(body, entry)
+    Source::named(slice_rope_body(k), io_name(k.name(), k.in_form, k.out_form))
 }
 
 fn slice_rope_load(k: &SliceRope, _: usize) -> Option<Load> {
@@ -919,8 +931,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     else {
         return None;
     };
+    let xf = plain(tree.node(x).form);
+    let of = writable(tree.node(at).form);
+    let form = if xf.name() == of.name() { of } else { F32_FORM };
     let threads = tree.knobs.get("rope", "threads").unwrap_or(0);
-    match stage {
+    let (a_draft, positions, adjacent) = match stage {
         Stage::Rope {
             theta,
             pairs,
@@ -933,20 +948,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 turned: turned.map_or(width / 2, |t| t as usize),
                 threads,
             };
-            let rope = Rope {
-                positions: op_len,
-                heads: len / (op_len * width),
-                width,
-                adjacent: pairs == Pairs::Adjacent,
-                threads,
-            };
-            let a_draft = Draft::new(angles, [op], op_len * width);
-            let mut drafts = vec![
-                a_draft.clone(),
-                Draft::new(rope, [Read::Node(x), Read::Draft(0)], len),
-            ];
-            push_fused(tree, at, x, a_draft, rope, len, &mut drafts);
-            Some(drafts)
+            (
+                Draft::new(angles, [op], op_len * width),
+                op_len,
+                pairs == Pairs::Adjacent,
+            )
         }
         Stage::Mrope {
             theta,
@@ -965,23 +971,28 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 s2: sections[2] as usize,
                 interleaved,
             };
-            let rope = Rope {
+            (
+                Draft::new(angles, [op], positions * width),
                 positions,
-                heads: len / (positions * width),
-                width,
-                adjacent: false,
-                threads,
-            };
-            let a_draft = Draft::new(angles, [op], positions * width);
-            let mut drafts = vec![
-                a_draft.clone(),
-                Draft::new(rope, [Read::Node(x), Read::Draft(0)], len),
-            ];
-            push_fused(tree, at, x, a_draft, rope, len, &mut drafts);
-            Some(drafts)
+                false,
+            )
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let rope = Rope {
+        positions,
+        heads: len / (positions * width),
+        width,
+        adjacent,
+        threads,
+        form,
+    };
+    let mut drafts = vec![
+        a_draft.clone(),
+        Draft::new(rope, [Read::Node(x), Read::Draft(0)], len),
+    ];
+    push_fused(tree, at, x, a_draft, rope, len, &mut drafts);
+    Some(drafts)
 }
 
 tessera_lower::rule!("rope", propose_all);

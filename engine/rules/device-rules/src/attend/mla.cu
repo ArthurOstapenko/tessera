@@ -315,11 +315,11 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
 }
 
 #define MLA_DEF(NAME, NAME512, T, FMT) \
-    extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void NAME(const float* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, float* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host) { \
+    extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void NAME(const trellis::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host) { \
         __shared__ mla_smem sm; \
         mla_attend_body<FMT, 576u>(MLA_PACK_ARGS, sm); \
     } \
-    extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void NAME512(const float* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, float* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host) { \
+    extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void NAME512(const trellis::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host) { \
         __shared__ mla_smem sm; \
         mla_attend_body<FMT, 512u>(MLA_PACK_ARGS, sm); \
     }
@@ -403,17 +403,17 @@ static __device__ __forceinline__ void mla_fp8_v512_body(const mla_args& a, mla_
     const u8* kv = static_cast<const u8*>(a.kv);
     const u8* kv_host = static_cast<const u8*>(a.kv_host);
     u32 qa[5][4], q_sa[5];
-    const float* q0 = a.q + u64(row * a.heads + h0 + g) * 576ull;
-    const float* q8 = a.q + u64(row * a.heads + h0 + g + 8u) * 576ull;
+    const trellis::x_t* q0 = a.q + u64(row * a.heads + h0 + g) * 576ull;
+    const trellis::x_t* q8 = a.q + u64(row * a.heads + h0 + g + 8u) * 576ull;
 #pragma unroll
     for (u32 s = 0u; s < 5u; s++) {
         u32 k0 = (wl * 5u + s) * 32u + (t << 2u);
         float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), b0 = a0, a1 = a0, b1 = a0;
         if (k0 < 576u) {
-            a0 = *reinterpret_cast<const float4*>(q0 + k0);
-            b0 = *reinterpret_cast<const float4*>(q0 + k0 + 16u);
-            a1 = *reinterpret_cast<const float4*>(q8 + k0);
-            b1 = *reinterpret_cast<const float4*>(q8 + k0 + 16u);
+            a0 = trellis::load_x4(q0 + k0);
+            b0 = trellis::load_x4(q0 + k0 + 16u);
+            a1 = trellis::load_x4(q8 + k0);
+            b1 = trellis::load_x4(q8 + k0 + 16u);
         }
         float inv0, inv1;
         u32 sc0 = mla_max4_scale(a0, b0, inv0);
@@ -528,19 +528,25 @@ static __device__ __forceinline__ void mla_fp8_v512_body(const mla_args& a, mla_
         for (u32 nt = 0u; nt < 8u; nt++) {
             u32 col = d_base + (nt >> 1u) * 16u + (t << 2u) + (nt & 1u);
             float ov0 = o[nt][hi * 2u] * inv, ov1 = o[nt][hi * 2u + 1u] * inv;
+#if defined(Y_BF16)
+            trellis::store_y(a.part, base + col, ov0);
+            trellis::store_y(a.part, base + col + 2u, ov1);
+#else
             asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(a.part + base + col), "f"(ov0));
             asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(a.part + base + col + 2u), "f"(ov1));
+#endif
         }
     }
     if (a.splits > 1u && tid < 16u) {
         u64 base = (u64(row * a.heads + h0 + tid) * a.splits + split) * 516ull;
-        a.part[base + 512u] = sm.m[tid]; a.part[base + 513u] = sm.l[tid];
+        trellis::store_y(a.part, base + 512u, sm.m[tid]);
+        trellis::store_y(a.part, base + 513u, sm.l[tid]);
     }
 }
 
 extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void tessera_mla_attend_fp8_v512(
-    const float* q, const u8* kv, const u32* ids, const u32* slots, const u32* positions,
-    const float* sinks, float* part, float scale, u32 rows, u32 keys, u32 context, u32 heads,
+    const trellis::x_t* q, const u8* kv, const u32* ids, const u32* slots, const u32* positions,
+    const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads,
     u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table,
     u32 page_shift, u32 has_sinks, const u8* kv_host) {
     __shared__ mla_fp8_smem sm;
@@ -548,8 +554,8 @@ extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void tessera_mla_at
 }
 #else
 extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void tessera_mla_attend_fp8_v512(
-    const float* q, const u8* kv, const u32* ids, const u32* slots, const u32* positions,
-    const float* sinks, float* part, float scale, u32 rows, u32 keys, u32 context, u32 heads,
+    const trellis::x_t* q, const u8* kv, const u32* ids, const u32* slots, const u32* positions,
+    const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads,
     u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table,
     u32 page_shift, u32 has_sinks, const u8* kv_host) {
     __shared__ mla_smem sm;
@@ -559,7 +565,7 @@ extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void tessera_mla_at
 
 // Combines split-K MLA partials for one row and head.
 extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCKS) void tessera_mla_reduce(
-    const float* part, float* out, u32 lists, u32 splits, u32 out_w) {
+    const float* part, trellis::y_t* out, u32 lists, u32 splits, u32 out_w) {
     u32 list = blockIdx.x, tid = threadIdx.x, stride = out_w + 4u;
     if (list >= lists) return;
     __shared__ float s_m[32], s_l[32], s_w[32], s_inv;
@@ -581,7 +587,7 @@ extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCK
         float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
         u32 d4 = t4 << 2;
         for (u32 s = 0u; s < splits; s++) if (s_w[s] > 0.0f) attn_fma4(sum, base + u64(s) * stride + d4, s_w[s]);
-        *reinterpret_cast<float4*>(out + u64(list) * out_w + d4) = make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv);
+        trellis::store_y4(out + u64(list) * out_w + d4, make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv));
     }
 }
 
@@ -618,10 +624,10 @@ static __device__ __forceinline__ void gqa_stage_vec(const void* ptr, u64 rb, u3
 
 template <u32 KV_FMT>
 static __device__ __forceinline__ void gqa_attend_body(
-    const float* q, const void* k_ptr, const void* v_ptr, const u32* slots, const u32* positions,
-    const float* sinks, float* part, float scale, u32 rows, u32 keys, u32 context, u32 heads,
-    u32 kv_heads, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift,
-    u32 has_sinks, gqa_smem& sm) {
+    const trellis::x_t* q, const void* k_ptr, const void* v_ptr, const u32* slots,
+    const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys,
+    u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits,
+    const u32* page_table, u32 page_shift, u32 has_sinks, gqa_smem& sm) {
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     u32 gqa = heads / kv_heads, nh = (gqa < 16u) ? gqa : 16u, per_kv = (gqa + 15u) >> 4;
     u32 kg_groups = kv_heads * per_kv, split = blockIdx.x, rb = blockIdx.y / kg_groups, kg = blockIdx.y % kg_groups;
@@ -640,12 +646,12 @@ static __device__ __forceinline__ void gqa_attend_body(
         return;
     }
     u32 tk = tid >> 3, lane8 = tid & 7u;
-    const float* q_row = (tk < nh) ? (q + u64(row * heads + h0 + tk) * 128ull) : nullptr;
+    const trellis::x_t* q_row = (tk < nh) ? (q + u64(row * heads + h0 + tk) * 128ull) : nullptr;
 #pragma unroll
     for (u32 q4 = lane8; q4 < 32u; q4 += 8u) {
         uint2 v = make_uint2(0u, 0u);
         if (tk < nh) {
-            float4 qv = *reinterpret_cast<const float4*>(q_row + u64(q4) * 4ull);
+            float4 qv = trellis::load_x4(q_row + u64(q4) * 4ull);
             v = make_uint2(trellis::f32x2_to_f16x2(qv.x, qv.y), trellis::f32x2_to_f16x2(qv.z, qv.w));
         }
         *reinterpret_cast<uint2*>(&sm.q[tk][q4 * 2u]) = v;
@@ -683,7 +689,7 @@ static __device__ __forceinline__ void gqa_attend_body(
 }
 
 #define GQA_DEF(NAME, T, FMT) \
-    extern "C" __global__ __launch_bounds__(128, GQA_MIN_BLOCKS) void NAME(const float* q, const T* k, const T* v, const u32* slots, const u32* positions, const float* sinks, float* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks) { \
+    extern "C" __global__ __launch_bounds__(128, GQA_MIN_BLOCKS) void NAME(const trellis::x_t* q, const T* k, const T* v, const u32* slots, const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks) { \
         __shared__ gqa_smem sm; \
         gqa_attend_body<FMT>(q, k, v, slots, positions, sinks, part, scale, rows, keys, context, heads, kv_heads, before, after, splits, page_table, page_shift, has_sinks, sm); \
     }
@@ -694,7 +700,7 @@ GQA_DEF(tessera_gqa_attend_f32, float, 2u)
 
 // Warp-level reduction of split-K GQA partials for head_dim 128.
 extern "C" __global__ __launch_bounds__(128, GQA_REDUCE_MIN_BLOCKS) void tessera_gqa_reduce(
-    const float* part, float* out, u32 lists, u32 splits) {
+    const float* part, trellis::y_t* out, u32 lists, u32 splits) {
     u32 list = blockIdx.x * 4u + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
     if (list >= lists) return;
     const float* base = part + u64(list) * splits * 132ull;
@@ -713,7 +719,7 @@ extern "C" __global__ __launch_bounds__(128, GQA_REDUCE_MIN_BLOCKS) void tessera
         float w = __shfl_sync(0xFFFFFFFFu, my_w, s);
         if (w > 0.0f) attn_fma4(sum, base + u64(s) * 132ull + d4, w);
     }
-    *reinterpret_cast<float4*>(out + u64(list) * 128ull + d4) = make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv);
+    trellis::store_y4(out + u64(list) * 128ull + d4, make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv));
 }
 
 #endif
