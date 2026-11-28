@@ -2,10 +2,10 @@
 
 use crate::{AHEAD, WIDE};
 use tessera_codegen::prelude::*;
-use tessera_graph::Order;
+use tessera_graph::{Order, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::{
-    Draft, Kernel, Knobs, Launch, Load, Needs, Shape, Source, Step, T, ToArg, Tree, sites,
+    Draft, Kernel, Knobs, Launch, Load, Needs, Shape, Source, Step, T, Term, ToArg, Tree, sites,
 };
 
 /// SIMD groups sharing one wide row in block mode.
@@ -299,20 +299,32 @@ fn scale_store4(
     #[build] bias_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
     #[build] weighted: bool,
+    #[build] plus_one: bool,
     #[build] biased: bool,
 ) {
     let mut o = F32x4::zero();
+    let rx = x * inv;
+    let ry = y * inv;
+    let rz = z * inv;
+    let rv = v * inv;
     if weighted {
         let g = w.load4(col);
-        o.x = x * inv * g.x;
-        o.y = y * inv * g.y;
-        o.z = z * inv * g.z;
-        o.w = v * inv * g.w;
+        if plus_one {
+            o.x = rx + rx * g.x;
+            o.y = ry + ry * g.y;
+            o.z = rz + rz * g.z;
+            o.w = rv + rv * g.w;
+        } else {
+            o.x = rx * g.x;
+            o.y = ry * g.y;
+            o.z = rz * g.z;
+            o.w = rv * g.w;
+        }
     } else {
-        o.x = x * inv;
-        o.y = y * inv;
-        o.z = z * inv;
-        o.w = v * inv;
+        o.x = rx;
+        o.y = ry;
+        o.z = rz;
+        o.w = rv;
     }
     if biased {
         let d = bias.load4(col);
@@ -352,6 +364,7 @@ fn rms_norm_lanes<const WIDE: u32>(
     #[build] add_bias: bool,
     #[build] center: bool,
     #[build] weighted: bool,
+    #[build] plus_one: bool,
     #[build] biased: bool,
     #[build] save_sum: bool,
     #[build] reload_sum: bool,
@@ -523,6 +536,7 @@ fn rms_norm_lanes<const WIDE: u32>(
                     bias_form,
                     out_form,
                     weighted,
+                    plus_one,
                     biased,
                 );
             }
@@ -556,7 +570,7 @@ fn rms_norm_lanes<const WIDE: u32>(
             }
             scale_store4(
                 w, bias, out, off, i as u64, s.x, s.y, s.z, s.w, inv, w_form, bias_form, out_form,
-                weighted, biased,
+                weighted, plus_one, biased,
             );
         }
     }
@@ -565,11 +579,13 @@ fn rms_norm_lanes<const WIDE: u32>(
 /// An RMS norm over `rows` of `width`, one launch.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = match (self.weighted, self.block) {
-        (true, true) => "block_norm",
-        (false, true) => "block_rms",
-        (true, false) => "lane_norm",
-        (false, false) => "lane_rms",
+    name = match (self.weighted, self.block, self.plus_one) {
+        (true, true, true) => "block_norm1",
+        (true, true, false) => "block_norm",
+        (false, true, _) => "block_rms",
+        (true, false, true) => "lane_norm1",
+        (true, false, false) => "lane_norm",
+        (false, false, _) => "lane_rms",
     },
     launches = norm_launches,
     shape = row_shape(self.rows, self.block, self.warps),
@@ -582,7 +598,7 @@ fn rms_norm_lanes<const WIDE: u32>(
     source = norm_source,
     load = norm_load,
     load_key = tessera_lower::load_key((
-        self.rows, self.width, self.eps.to_bits(), self.weighted, self.block,
+        self.rows, self.width, self.eps.to_bits(), self.weighted, self.plus_one, self.block,
         self.warps, self.cache_trips, self.ahead,
         self.x_form.name(), self.w_form.name(), self.out_form.name(),
     )),
@@ -593,6 +609,7 @@ pub(crate) struct LaneNorm {
     pub width: usize,
     pub eps: f32,
     pub weighted: bool,
+    pub plus_one: bool,
     pub block: bool,
     pub warps: u32,
     pub cache_trips: u32,
@@ -662,6 +679,7 @@ pub(crate) struct RowSpec {
     pub add_bias: bool,
     pub center: bool,
     pub weighted: bool,
+    pub plus_one: bool,
     pub keep_w: bool,
     pub biased: bool,
     pub save_sum: bool,
@@ -701,6 +719,7 @@ impl RowSpec {
             add_bias: false,
             center: false,
             weighted,
+            plus_one: false,
             keep_w: weighted,
             biased: false,
             save_sum: false,
@@ -730,6 +749,7 @@ pub(crate) fn row_body(s: RowSpec) -> tessera_codegen::ir::Body {
         s.add_bias,
         s.center,
         s.weighted,
+        s.plus_one,
         s.biased,
         s.save_sum,
         s.reload_sum,
@@ -865,9 +885,48 @@ pub(crate) fn row_load(s: &RowSpec, rows: usize, uncached_passes: usize) -> Opti
     })
 }
 
+/// Matches `r + r * gain` where `r = rms(x, eps)`.
+pub(crate) fn rms_plus_one(tree: &Tree, at: T) -> Option<(T, T, f32, usize, usize)> {
+    let node = tree.node(at);
+    let Term::Stage(Stage::Add) = &node.term else {
+        return None;
+    };
+    let [a, b] = node.args.as_slice() else {
+        return None;
+    };
+    let (len, width) = (tree.elements(at), *node.shape.last()?);
+    for &(r, m) in &[(*a, *b), (*b, *a)] {
+        let Term::Stage(Stage::Rms { eps }) = &tree.node(r).term else {
+            continue;
+        };
+        let [x] = tree.node(r).args.as_slice() else {
+            continue;
+        };
+        let m_node = tree.node(m);
+        if tree.root(m) || m_node.term != Term::Stage(Stage::Mul) {
+            continue;
+        }
+        let [u, v] = m_node.args.as_slice() else {
+            continue;
+        };
+        let gain = if *u == r && tree.elements(*v) == width {
+            *v
+        } else if *v == r && tree.elements(*u) == width {
+            *u
+        } else {
+            continue;
+        };
+        if tree.elements(*x) == len && *tree.node(*x).shape.last()? == width {
+            return Some((*x, gain, *eps, len, width));
+        }
+    }
+    None
+}
+
 fn norm_spec(k: &LaneNorm) -> RowSpec {
     RowSpec {
         keep_w: true,
+        plus_one: k.plus_one,
         ..RowSpec::base(
             k.width,
             k.block,
@@ -887,33 +946,40 @@ fn norm_load(k: &LaneNorm, _: usize) -> Option<Load> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Stage = tree.site(at)?;
-    let (eps, weighted) = site.rms()?;
-    if !site.width.is_multiple_of(WIDE as usize) {
+    let (x, w, eps, weighted, plus_one, len, width) =
+        if let Some((x, g, eps, len, width)) = rms_plus_one(tree, at) {
+            (x, Some(g), eps, true, true, len, width)
+        } else {
+            let site: sites::Stage = tree.site(at)?;
+            let (eps, weighted) = site.rms()?;
+            let w = site.operand.map(|(o, _)| o);
+            (site.x, w, eps, weighted, false, site.len, site.width)
+        };
+    if !width.is_multiple_of(WIDE as usize) {
         return None;
     }
-    let x_form = plain(tree.node(site.x).form);
-    let w_form = site
-        .operand
-        .map_or(x_form, |(o, _)| plain(tree.node(o).form));
+    let x_form = plain(tree.node(x).form);
+    let w_form = w.map_or(x_form, |o| plain(tree.node(o).form));
     let out_form = writable(tree.node(at).form);
-    let rows = site.len / site.width;
+    let rows = len / width;
     let cfg = RowCfg::of(&tree.knobs, "lane_norm");
-    let block = cfg.use_block(rows, site.width);
+    let block = cfg.use_block(rows, width);
     let kernel = LaneNorm {
         rows,
-        width: site.width,
+        width,
         eps,
         weighted,
+        plus_one,
         block,
-        warps: cfg.warps(site.width),
+        warps: cfg.warps(width),
         cache_trips: cfg.cache_trips,
         ahead: cfg.ahead,
         x_form,
         w_form,
         out_form,
     };
-    Some(vec![Draft::new(kernel, site.padded(), site.len)])
+    let reads = [x, w.unwrap_or(x)];
+    Some(vec![Draft::new(kernel, reads, len)])
 }
 
 tessera_lower::rule!("lane_norm", propose);

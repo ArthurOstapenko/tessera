@@ -303,3 +303,49 @@ fn cached_lane_norm_parity() {
     assert_eq!(plan.steps.len(), 1);
     assert_eq!(plan.steps[0].kernel.name(), "block_add_norm_save");
 }
+
+#[test]
+fn plus_one_rms_parity() {
+    #[derive(Weights)]
+    struct PlusOneWeight {
+        #[shape(Hidden)]
+        w: tessera_trace::Vector,
+    }
+    let device = gpu_device();
+    // Fused (1 + w) RMS norm.
+    for (width, rows, want) in [(128, 8, "lane_norm1"), (1536, 4, "block_norm1")] {
+        let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
+        let nw: PlusOneWeight = declare(&m);
+        let ty = TensorType::new([Rows, Hidden], DType::F32);
+        let [x] = m.entry(
+            EntryKind::Forward,
+            [Port {
+                role: Role::Logits,
+                ty,
+            }],
+        );
+        let r = x.rms(1e-5);
+        let normed = r.add(&r.mul_vector(&nw.w));
+        let g = m.finish([(Role::Logits, &normed)]);
+        assert_parity(&g, rows, &device, 1e-4, |plan| {
+            assert_eq!(plan.steps.len(), 1);
+            assert_eq!(plan.steps[0].kernel.name(), want);
+        });
+    }
+    // Fused residual add and (1 + w) RMS norm.
+    let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, 1536)]);
+    let nw: PlusOneWeight = declare(&m);
+    let port = || Port {
+        role: Role::Logits,
+        ty: TensorType::new([Rows, Hidden], DType::F32),
+    };
+    let [x, a] = m.entry(EntryKind::Forward, [port(), port()]);
+    let h = x.add(&a);
+    let r = h.rms(1e-5);
+    let normed = r.add(&r.mul_vector(&nw.w));
+    let g = m.finish([(Role::Logits, &normed), (Role::Logits, &h)]);
+    assert_parity(&g, 4, &device, 1e-4, |plan| {
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].kernel.name(), "block_add_norm1_save");
+    });
+}

@@ -14,14 +14,15 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
-    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLComputePipelineDescriptor, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLGPUFamily, MTLLibrary,
-    MTLPipelineOption, MTLResourceOptions, MTLSize,
+    MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
+    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType,
+    MTLGPUFamily, MTLLibrary, MTLPipelineOption, MTLResourceOptions, MTLSize,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
+use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,7 +42,8 @@ const NEXT_CHUNK: usize = 512;
 #[derive(Default)]
 struct Allocs {
     next: u64,
-    by_base: BTreeMap<u64, Buf>,
+    /// Sorted by `base` for cache-friendly binary search on launch.
+    entries: Vec<(u64, u64, Buf)>,
     by_host: BTreeMap<u64, u64>,
 }
 
@@ -51,20 +53,29 @@ const PAGE: u64 = 4096;
 impl Allocs {
     fn add(&mut self, buffer: Buf) -> u64 {
         let base = self.next.max(PAGE);
-        self.next = base + (buffer.length() as u64).next_multiple_of(PAGE) + PAGE;
-        self.by_base.insert(base, buffer);
+        let len = buffer.length() as u64;
+        self.next = base + len.next_multiple_of(PAGE) + PAGE;
+        self.entries.push((base, base + len, buffer));
         base
     }
 
+    fn remove(&mut self, ptr: u64) {
+        if let Ok(idx) = self.entries.binary_search_by_key(&ptr, |e| e.0) {
+            self.entries.remove(idx);
+        }
+    }
+
     /// The buffer holding `ptr`, and how far in it lies.
+    #[inline]
     fn find(&self, ptr: u64) -> Result<(&Buf, usize), Error> {
-        let (base, buffer) = self
-            .by_base
-            .range(..=ptr)
-            .next_back()
-            .filter(|(base, b)| ptr < *base + b.length() as u64)
-            .ok_or_else(|| Error::Metal(format!("no buffer at {ptr:#x}")))?;
-        Ok((buffer, (ptr - base) as usize))
+        let idx = self.entries.partition_point(|e| e.0 <= ptr);
+        if idx > 0 {
+            let (base, end, ref buffer) = self.entries[idx - 1];
+            if ptr < end {
+                return Ok((buffer, (ptr - base) as usize));
+            }
+        }
+        Err(Error::Metal(format!("no buffer at {ptr:#x}")))
     }
 }
 
@@ -623,7 +634,7 @@ impl Device for Context {
     }
 
     fn free(&self, ptr: u64) {
-        lock(&self.0.allocs).by_base.remove(&ptr);
+        lock(&self.0.allocs).remove(ptr);
     }
 
     fn pin(&self, size: usize) -> Result<(u64, u64), Error> {
@@ -638,7 +649,7 @@ impl Device for Context {
     fn unpin(&self, host: u64) {
         let mut allocs = lock(&self.0.allocs);
         if let Some(base) = allocs.by_host.remove(&host) {
-            allocs.by_base.remove(&base);
+            allocs.remove(base);
         }
     }
 
@@ -671,6 +682,51 @@ impl Device for Context {
     fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), Error> {
         self.reject_capture("copy_d2d")?;
         if size == 0 || dst == src {
+            return Ok(());
+        }
+        // Encode an in-stream GPU blit when a buffer is open.
+        let blitted = PENDING.with(|cell| -> Result<bool, Error> {
+            let mut slot = cell.borrow_mut();
+            let Some(p) = slot.as_mut() else {
+                return Ok(false);
+            };
+            if p.owner != self.id() {
+                return Ok(false);
+            }
+            let Some(cmd) = p.cmd.as_ref() else {
+                return Ok(false);
+            };
+            let allocs = lock(&self.0.allocs);
+            let (src_buf, src_off) = allocs.find(src)?;
+            let (dst_buf, dst_off) = allocs.find(dst)?;
+            if src_off + size > src_buf.length() || dst_off + size > dst_buf.length() {
+                return Err(Error::Metal(format!("{size} bytes past the buffer")));
+            }
+            let same_buf = std::ptr::eq(
+                Retained::as_ptr(src_buf).cast::<c_void>(),
+                Retained::as_ptr(dst_buf).cast::<c_void>(),
+            );
+            if same_buf && src_off < dst_off + size && dst_off < src_off + size {
+                return Ok(false);
+            }
+            if let Some(enc) = p.enc.take() {
+                autoreleasepool(|_| enc.endEncoding());
+            }
+            autoreleasepool(|_| -> Result<(), Error> {
+                let blit = cmd.blitCommandEncoder().ok_or(Error::Gpu("blit encoder"))?;
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        src_buf, src_off, dst_buf, dst_off, size,
+                    );
+                }
+                blit.endEncoding();
+                Ok(())
+            })?;
+            p.dispatches += 1;
+            p.dirty = false;
+            Ok(true)
+        })?;
+        if blitted {
             return Ok(());
         }
         self.finish()?;

@@ -10,6 +10,7 @@ fn sum_form_key_order() {
         eps: 1e-5,
         add3: false,
         weighted: false,
+        plus_one: false,
         save_sum: true,
         block: true,
         warps: 8,

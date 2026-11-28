@@ -3,7 +3,7 @@
 use crate::WIDE;
 use crate::norm::lane_norm::norm_knobs;
 use crate::norm::lane_norm::{
-    RowCfg, RowSpec, row_body, row_launches, row_load, row_needs, row_shape, row_tag,
+    RowCfg, RowSpec, rms_plus_one, row_body, row_launches, row_load, row_needs, row_shape, row_tag,
 };
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
@@ -27,7 +27,10 @@ norm_knobs!("add_rms_norm");
     source = add_norm_source,
     load = add_norm_load,
     load_key = tessera_lower::load_key((
-        (self.rows, self.width, self.eps.to_bits(), self.add3, self.weighted, self.save_sum),
+        (
+            self.rows, self.width, self.eps.to_bits(), self.add3,
+            self.weighted, self.plus_one, self.save_sum,
+        ),
         (self.block, self.warps, self.cache_trips, self.ahead),
         (
             self.a_form.name(), self.b_form.name(), self.c_form.name(),
@@ -42,6 +45,7 @@ pub(crate) struct AddLaneNorm {
     pub eps: f32,
     pub add3: bool,
     pub weighted: bool,
+    pub plus_one: bool,
     pub save_sum: bool,
     pub block: bool,
     pub warps: u32,
@@ -63,23 +67,31 @@ impl AddLaneNorm {
 }
 
 fn add_norm_name(k: &AddLaneNorm) -> &'static str {
-    match (k.block, k.add3, k.weighted, k.save_sum) {
-        (true, false, true, true) => "block_add_norm_save",
-        (true, false, false, true) => "block_add_rms_save",
-        (true, false, true, false) => "block_add_norm",
-        (true, false, false, false) => "block_add_rms",
-        (true, true, true, true) => "block_add3_norm_save",
-        (true, true, false, true) => "block_add3_rms_save",
-        (true, true, true, false) => "block_add3_norm",
-        (true, true, false, false) => "block_add3_rms",
-        (false, false, true, true) => "lane_add_norm_save",
-        (false, false, false, true) => "lane_add_rms_save",
-        (false, false, true, false) => "lane_add_norm",
-        (false, false, false, false) => "lane_add_rms",
-        (false, true, true, true) => "lane_add3_norm_save",
-        (false, true, false, true) => "lane_add3_rms_save",
-        (false, true, true, false) => "lane_add3_norm",
-        (false, true, false, false) => "lane_add3_rms",
+    match (k.block, k.add3, k.weighted, k.save_sum, k.plus_one) {
+        (true, false, true, true, true) => "block_add_norm1_save",
+        (true, false, true, true, false) => "block_add_norm_save",
+        (true, false, false, true, _) => "block_add_rms_save",
+        (true, false, true, false, true) => "block_add_norm1",
+        (true, false, true, false, false) => "block_add_norm",
+        (true, false, false, false, _) => "block_add_rms",
+        (true, true, true, true, true) => "block_add3_norm1_save",
+        (true, true, true, true, false) => "block_add3_norm_save",
+        (true, true, false, true, _) => "block_add3_rms_save",
+        (true, true, true, false, true) => "block_add3_norm1",
+        (true, true, true, false, false) => "block_add3_norm",
+        (true, true, false, false, _) => "block_add3_rms",
+        (false, false, true, true, true) => "lane_add_norm1_save",
+        (false, false, true, true, false) => "lane_add_norm_save",
+        (false, false, false, true, _) => "lane_add_rms_save",
+        (false, false, true, false, true) => "lane_add_norm1",
+        (false, false, true, false, false) => "lane_add_norm",
+        (false, false, false, false, _) => "lane_add_rms",
+        (false, true, true, true, true) => "lane_add3_norm1_save",
+        (false, true, true, true, false) => "lane_add3_norm_save",
+        (false, true, false, true, _) => "lane_add3_rms_save",
+        (false, true, true, false, true) => "lane_add3_norm1",
+        (false, true, true, false, false) => "lane_add3_norm",
+        (false, true, false, false, _) => "lane_add3_rms",
     }
 }
 
@@ -114,6 +126,7 @@ fn add_norm_spec(k: &AddLaneNorm) -> RowSpec {
         sum_form: k.sum_form,
         add2: true,
         add3: k.add3,
+        plus_one: k.plus_one,
         save_sum: k.save_sum,
         reload_sum: k.reload_sum(),
         ..RowSpec::base(
@@ -179,33 +192,38 @@ pub(crate) fn add_operands(tree: &Tree, t: T, len: usize) -> Option<(T, T)> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Stage = tree.site(at)?;
-    let (eps, weighted) = site.rms()?;
-    if !site.width.is_multiple_of(WIDE as usize) {
+    let (sum, w, eps, weighted, plus_one, len, width) =
+        if let Some((x, g, eps, len, width)) = rms_plus_one(tree, at) {
+            (x, Some(g), eps, true, true, len, width)
+        } else {
+            let site: sites::Stage = tree.site(at)?;
+            let (eps, weighted) = site.rms()?;
+            let w = site.operand.map(|(o, _)| o);
+            (site.x, w, eps, weighted, false, site.len, site.width)
+        };
+    if !width.is_multiple_of(WIDE as usize) {
         return None;
     }
-    let sum = site.x;
-    let (a, b) = add_operands(tree, sum, site.len)?;
+    let (a, b) = add_operands(tree, sum, len)?;
     let save_sum = tree.root(sum);
     let out_form = writable(tree.node(at).form);
     let sum_form = match save_sum {
         true => writable(tree.node(sum).form),
         false => F32_FORM,
     };
-    let w_form = site
-        .operand
-        .map_or(F32_FORM, |(o, _)| plain(tree.node(o).form));
-    let rows = site.len / site.width;
+    let w_form = w.map_or(F32_FORM, |o| plain(tree.node(o).form));
+    let rows = len / width;
     let cfg = RowCfg::of(&tree.knobs, "add_rms_norm");
-    let block = cfg.use_block(rows, site.width);
-    let warps = cfg.warps(site.width);
+    let block = cfg.use_block(rows, width);
+    let warps = cfg.warps(width);
     let make = |reads: Vec<T>, forms: [&'static dyn Stored; 3], add3: bool, choice: usize| {
         let kernel = AddLaneNorm {
             rows,
-            width: site.width,
+            width,
             eps,
             add3,
             weighted,
+            plus_one,
             save_sum,
             block,
             warps,
@@ -218,23 +236,22 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             out_form,
             sum_form,
         };
-        let mut draft = Draft::new(kernel, reads, site.len).choice(choice);
+        let mut draft = Draft::new(kernel, reads, len).choice(choice);
         if save_sum {
-            draft = draft.also(sum, site.len);
+            draft = draft.also(sum, len);
         }
         draft
     };
-    let w = site.operand.map(|(o, _)| o);
     let reads2: Vec<T> = [a, b].into_iter().chain(w).collect();
     let forms2 = [plain(tree.node(a).form), plain(tree.node(b).form), F32_FORM];
     let mut drafts = vec![make(reads2, forms2, false, 0)];
     // Fuse a 3-way add (`x + (a + b)`) keeping order.
     let triple = (!tree.root(b))
-        .then(|| add_operands(tree, b, site.len).map(|(u, v)| [u, v, a]))
+        .then(|| add_operands(tree, b, len).map(|(u, v)| [u, v, a]))
         .flatten()
         .or_else(|| {
             (!tree.root(a))
-                .then(|| add_operands(tree, a, site.len).map(|(u, v)| [u, v, b]))
+                .then(|| add_operands(tree, a, len).map(|(u, v)| [u, v, b]))
                 .flatten()
         });
     if let Some([x0, x1, x2]) = triple {
