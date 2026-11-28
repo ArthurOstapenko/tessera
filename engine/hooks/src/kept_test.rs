@@ -26,7 +26,7 @@ fn grow_rows_matches_single() {
     rows.extend((0..20).map(|p| row(s1, p)));
     rows.push(row(s0, 40));
     for r in &rows {
-        if let Some(ps) = one.grow(r.slot, r.position as usize + 1).unwrap() {
+        if let (Some(ps), _) = one.grow(r.slot, r.position as usize + 1).unwrap() {
             lanes_one.set(r.slot, ps);
         }
     }
@@ -72,4 +72,49 @@ fn tier_demote_reuse() {
     kept.grow_rows_tiered(&[row(s1, 80)], &mut lanes, &mut note)
         .unwrap();
     assert_eq!(moves.borrow()[2..], [(Move::Settle, 0)]);
+}
+
+#[test]
+fn tail_cow_adopt() {
+    let (slots, context, page) = (2, 64, 16);
+    let (kv_pages, idx_pages) = (4, 16);
+    let mut lanes = Lanes::new_split(page, slots * (context / page), slots, kv_pages, idx_pages);
+    lanes.enable_tier(idx_pages, Box::new(tessera_kv::Aged::default()));
+    let mut kept = Kept::paged(slots, context, lanes.pages(), page);
+    let mut allow = |_: Move, _: &[(u32, u32)]| Ok(true);
+    let (s0, _) = kept.admit(&[1; 20], 0).unwrap();
+    let rows0: Vec<Row> = (0..20).map(|p| row(s0, p)).collect();
+    assert!(
+        kept.grow_rows_tiered(&rows0, &mut lanes, &mut allow)
+            .unwrap()
+            .is_empty()
+    );
+    kept.finish(s0, (0..20).collect());
+    let prompt: Vec<u32> = (0..20).chain([99]).collect();
+    let (s1, skip) = kept.admit(&prompt, 20).unwrap();
+    assert_eq!(skip, 20);
+    let ops = kept
+        .grow_rows_tiered(&[row(s1, 20)], &mut lanes, &mut allow)
+        .unwrap();
+    assert_eq!(ops.len(), 2);
+    assert_eq!((ops[0].1.rows, ops[0].2), (4, Some(true)));
+    assert_eq!((ops[1].1.rows, ops[1].2), (4, Some(false)));
+
+    // Tight 1-slot pool adopts partial tail in place.
+    let mut tight = Kept::paged(1, 32, 2, 16);
+    let mut tight_lanes = Lanes::new(16, 2, 1, 2);
+    let (t0, _) = tight.admit(&[1; 10], 0).unwrap();
+    let r0: Vec<Row> = (0..10).map(|p| row(t0, p)).collect();
+    tight.grow_rows(&r0, &mut tight_lanes).unwrap();
+    tight.finish(t0, (0..10).collect());
+    let (t1, tskip) = tight
+        .admit(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 50], 10)
+        .unwrap();
+    assert_eq!(tskip, 10);
+    assert!(
+        tight
+            .grow_rows(&[row(t1, 10)], &mut tight_lanes)
+            .unwrap()
+            .is_empty()
+    );
 }

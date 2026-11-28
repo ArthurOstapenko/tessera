@@ -140,31 +140,52 @@ impl<'a> BatchMtp<'a> {
 
     pub(crate) fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
         self.with_page_growth(|this| {
-            let (Some(kept), Some(t_lanes)) = (&mut this.core.kept, this.core.target.lanes_mut())
-            else {
+            let Some(kept) = &mut this.core.kept else {
                 return Ok(());
             };
-            let mut d_lanes = this.drafter.lanes_mut();
-            kept.grow_rows_with(rows, |slot, pages| {
-                t_lanes.set(slot, pages);
-                if let Some(dl) = d_lanes.as_deref_mut() {
-                    dl.set(slot, pages);
-                }
-            })
+            let Some(page) = this.core.target.lanes().map(|l| l.page) else {
+                return Ok(());
+            };
+            let copies = {
+                let t_lanes = this.core.target.lanes_mut().expect("target lanes");
+                let mut d_lanes = this.drafter.lanes_mut();
+                kept.grow_rows_with(rows, |slot, pages| {
+                    t_lanes.set(slot, pages);
+                    if let Some(dl) = d_lanes.as_deref_mut() {
+                        dl.set(slot, pages);
+                    }
+                })?
+            };
+            if !copies.is_empty() {
+                this.core.target.copy_kept_pages(page, &copies, None)?;
+                this.drafter.copy_kept_pages(page, &copies)?;
+            }
+            Ok(())
         })
     }
 
     pub(crate) fn ensure_slot_pages(&mut self, slot: u32, need: usize) -> Result<(), Error> {
         self.with_page_growth(|this| {
-            let (Some(kept), Some(t_lanes)) = (&mut this.core.kept, this.core.target.lanes_mut())
-            else {
+            let Some(kept) = &mut this.core.kept else {
                 return Ok(());
             };
-            if let Some(pages) = kept.grow(slot, need)? {
-                t_lanes.set(slot, pages);
-                if let Some(dl) = this.drafter.lanes_mut() {
-                    dl.set(slot, pages);
+            let Some(page) = this.core.target.lanes().map(|l| l.page) else {
+                return Ok(());
+            };
+            let copies = {
+                let (changed, copies) = kept.grow(slot, need)?;
+                if let Some(pages) = changed {
+                    let t_lanes = this.core.target.lanes_mut().expect("target lanes");
+                    t_lanes.set(slot, pages);
+                    if let Some(dl) = this.drafter.lanes_mut() {
+                        dl.set(slot, pages);
+                    }
                 }
+                copies
+            };
+            if !copies.is_empty() {
+                this.core.target.copy_kept_pages(page, &copies, None)?;
+                this.drafter.copy_kept_pages(page, &copies)?;
             }
             Ok(())
         })
@@ -869,15 +890,10 @@ impl<'a> RoundHost<'a> for BatchDFlash<'a> {
 }
 
 /// Admits `tokens` into `kept`, shifting when `can_reuse` is set.
-pub(crate) fn admit_one(
-    kept: &mut Kept,
-    tokens: &[u32],
-    can_reuse: bool,
-    page: usize,
-) -> Option<(u32, usize)> {
+pub(crate) fn admit_one(kept: &mut Kept, tokens: &[u32], can_reuse: bool) -> Option<(u32, usize)> {
     if can_reuse {
         let limit = tokens.len().saturating_sub(1);
-        kept.admit_shifted(tokens, limit, page)
+        kept.admit_shifted(tokens, limit)
     } else {
         kept.admit(tokens, 0)
     }

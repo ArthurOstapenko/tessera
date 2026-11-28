@@ -128,6 +128,19 @@ impl MtpDrafter {
         self.hidden
     }
 
+    /// Copies leading rows of shared KV pages on this drafter.
+    pub(crate) fn copy_kept_pages(
+        &mut self,
+        page: usize,
+        copies: &[tessera_kv::PageCopy],
+    ) -> Result<(), Error> {
+        self.core
+            .runner
+            .copy_kept_pages(page, copies, None)?
+            .then_some(())
+            .ok_or(Error::RowPlace)
+    }
+
     pub(crate) fn lanes(&self) -> Option<&Lanes> {
         self.core.lanes.as_ref()
     }

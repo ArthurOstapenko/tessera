@@ -99,8 +99,6 @@ pub enum Error {
     Kept(#[from] tessera_kv::Error),
     #[error("kv store: {0}")]
     Store(std::io::Error),
-    #[error("a slot's next row is in another run's page")]
-    SharedPage,
     #[error("the graph has no entry that scores these ids")]
     Scores,
     #[error("a bucketed dimension sits inside a larger axis")]
@@ -206,6 +204,13 @@ pub trait Hooks {
     fn commit(&mut self, rows: usize) -> Result<(), Error>;
     /// Grows paged slots for `rows`, syncing host KV pages.
     fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error>;
+    /// Copies leading rows of shared KV pages on this runner.
+    fn copy_kept_pages(
+        &mut self,
+        page: usize,
+        copies: &[tessera_kv::PageCopy],
+        sparse: Option<bool>,
+    ) -> Result<(), Error>;
     /// Restores prefix pages from the KV store past `skip`.
     fn restore_kv(
         &mut self,

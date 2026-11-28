@@ -1,7 +1,9 @@
 //! Finished answers' rows, kept for follow-up prompts to reuse.
 
 use crate::Error;
-use tessera_kv::{EVICT_COLD, EVICT_PINNED, Move, Oldest, Pool, Prefixes, RunId, Spot, Stats, Tag};
+use tessera_kv::{
+    EVICT_COLD, EVICT_PINNED, Move, Oldest, PageCopy, Pool, Prefixes, RunId, Spot, Stats, Tag,
+};
 
 const TAG: Tag = Tag(0);
 
@@ -24,11 +26,15 @@ pub struct Totals {
     pub misses: u64,
 }
 
+type Grown = (Vec<(u32, usize)>, Vec<PageCopy>);
+
 /// Dense: each slot is one page of `context` rows.
 pub struct Kept {
     pool: Pool,
     index: Prefixes,
     context: usize,
+    /// Rows per page when paged, zero when dense.
+    page: usize,
     /// Each slot's live run.
     runs: Vec<Option<RunId>>,
     /// Paged: the free slots.
@@ -47,6 +53,7 @@ impl Kept {
             pool: Pool::new(slots, context, Box::new(Oldest::default())),
             index: Prefixes::new(0),
             context,
+            page: 0,
             runs: vec![None; slots],
             free: Vec::new(),
             laned: None,
@@ -56,11 +63,12 @@ impl Kept {
         }
     }
 
-    /// Slots share whole pages of `page` rows.
+    /// Slots share whole and partial pages of `page` rows.
     pub fn paged(slots: usize, context: usize, pages: usize, page: usize) -> Self {
         Self {
             pool: Pool::new(pages, page, Box::new(Oldest::default())),
-            index: Prefixes::new(page),
+            index: Prefixes::new(1),
+            page,
             free: (0..slots as u32).rev().collect(),
             laned: Some(vec![0; slots]),
             shared: pages < slots * context.div_ceil(page),
@@ -116,15 +124,9 @@ impl Kept {
         self.admit_drop(prompt, limit, 0)
     }
 
-    /// As `admit`, dropping trailing rows for shifted MTP KV.
-    pub fn admit_shifted(
-        &mut self,
-        prompt: &[u32],
-        limit: usize,
-        page: usize,
-    ) -> Option<(u32, usize)> {
-        let drop = if self.laned.is_some() { page } else { 1 };
-        self.admit_drop(prompt, limit, drop)
+    /// As `admit`, dropping one trailing row for shifted MTP KV.
+    pub fn admit_shifted(&mut self, prompt: &[u32], limit: usize) -> Option<(u32, usize)> {
+        self.admit_drop(prompt, limit, 1)
     }
 
     fn admit_drop(&mut self, prompt: &[u32], limit: usize, drop: usize) -> Option<(u32, usize)> {
@@ -152,7 +154,24 @@ impl Kept {
         };
         let forked = hit.and_then(|(run, found)| {
             let skip = found.saturating_sub(drop);
-            (skip > 0).then(|| self.pool.fork(run, skip, need).ok().map(|r| (r, skip)))?
+            if skip == 0 {
+                return None;
+            }
+            if let Ok(r) = self.pool.fork(run, skip, need) {
+                return Some((r, skip));
+            }
+            if !skip.is_multiple_of(self.page) {
+                if let Ok(r) = self.pool.adopt(run, skip, need) {
+                    return Some((r, skip));
+                }
+                let whole = (skip / self.page) * self.page;
+                if whole > 0
+                    && let Ok(r) = self.pool.fork(run, whole, need)
+                {
+                    return Some((r, whole));
+                }
+            }
+            None
         });
         let (run, skip) = match forked {
             Some(found) => found,
@@ -196,7 +215,7 @@ impl Kept {
         &mut self,
         rows: &[crate::Row],
         lanes: &mut crate::lanes::Lanes,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<(usize, PageCopy, Option<bool>)>, Error> {
         self.grow_rows_tiered(rows, lanes, &mut |_, _| Ok(false))
     }
 
@@ -205,17 +224,18 @@ impl Kept {
         &mut self,
         rows: &[crate::Row],
         mut on_set: impl FnMut(u32, &[u32]),
-    ) -> Result<(), Error> {
-        for (slot, _) in self.grow_peaks(rows)? {
+    ) -> Result<Vec<PageCopy>, Error> {
+        let (grown, copies) = self.grow_peaks(rows)?;
+        for (slot, _) in grown {
             if let Some(pages) = self.pages(slot) {
                 on_set(slot, pages);
             }
         }
-        Ok(())
+        Ok(copies)
     }
 
-    /// Grows each slot once, returning old lane lengths.
-    fn grow_peaks(&mut self, rows: &[crate::Row]) -> Result<Vec<(u32, usize)>, Error> {
+    /// Grows each slot once, returning old lengths and copies.
+    fn grow_peaks(&mut self, rows: &[crate::Row]) -> Result<Grown, Error> {
         let mut peaks: Vec<(u32, usize)> = Vec::new();
         for r in rows {
             let need = r.position as usize + 1;
@@ -228,33 +248,45 @@ impl Kept {
             }
         }
         let mut grown_slots = Vec::new();
+        let mut copies = Vec::new();
         for (slot, need) in peaks {
             let prev = self.laned.as_ref().map_or(0, |l| l[slot as usize]);
-            if self.grow(slot, need)?.is_some() {
+            let (changed, slot_copies) = self.grow(slot, need)?;
+            if changed.is_some() {
                 grown_slots.push((slot, prev));
             }
+            copies.extend(slot_copies);
         }
-        Ok(grown_slots)
+        Ok((grown_slots, copies))
     }
 
-    /// Paged: grows slots for `rows`, syncing `TIER_HOST` KV pages.
+    /// Paged: grows slots for `rows`, returning COW page copies.
     pub fn grow_rows_tiered(
         &mut self,
         rows: &[crate::Row],
         lanes: &mut crate::lanes::Lanes,
         move_pages: &mut impl FnMut(Move, &[(u32, u32)]) -> Result<bool, Error>,
-    ) -> Result<(), Error> {
-        if !lanes.tiered() {
-            return self.grow_rows_with(rows, |slot, pages| lanes.set(slot, pages));
-        }
-        let grown_slots = self.grow_peaks(rows)?;
-        let freed = self.pool.take_freed();
-        lanes.release_freed(&freed);
+    ) -> Result<Vec<(usize, PageCopy, Option<bool>)>, Error> {
         let page = lanes.page;
+        if !lanes.tiered() {
+            let copies = self.grow_rows_with(rows, |slot, pages| lanes.set(slot, pages))?;
+            return Ok(copies.into_iter().map(|c| (page, c, None)).collect());
+        }
+        let (grown_slots, copies) = self.grow_peaks(rows)?;
+        let freed = self.pool.take_freed();
+        let (deferred, now_free): (Vec<u32>, Vec<u32>) = freed
+            .into_iter()
+            .partition(|p| copies.iter().any(|c| c.from == *p));
+        lanes.release_freed(&now_free);
         let mut alloc_pages = Vec::new();
         for &(slot, prev) in &grown_slots {
             if let Some(pages) = self.pages(slot) {
                 alloc_pages.extend_from_slice(&pages[prev.min(pages.len())..]);
+            }
+        }
+        for c in &copies {
+            if !alloc_pages.contains(&c.to) {
+                alloc_pages.push(c.to);
             }
         }
         let mut write_pages = Vec::new();
@@ -271,7 +303,37 @@ impl Kept {
                 }
             }
         }
+        for c in &copies {
+            if !write_pages.contains(&c.from) {
+                write_pages.push(c.from);
+            }
+            if let Some(pr) = priority.get_mut(c.from as usize) {
+                *pr = EVICT_PINNED;
+            }
+        }
         let moved = lanes.ensure_vram(&alloc_pages, &write_pages, &priority, move_pages)?;
+        let mut out = Vec::with_capacity(copies.len() * 2);
+        if !copies.is_empty() {
+            for &c in &copies {
+                let from = lanes.vram_page(c.from).ok_or(Error::RowPlace)?;
+                let to = lanes.vram_page(c.to).ok_or(Error::RowPlace)?;
+                out.push((
+                    page,
+                    PageCopy {
+                        from,
+                        to,
+                        rows: c.rows,
+                    },
+                    Some(true),
+                ));
+                out.push((page, c, Some(false)));
+            }
+            let release: Vec<u32> = deferred
+                .into_iter()
+                .filter(|&p| self.pool.live_holders(p) == 0)
+                .collect();
+            lanes.release_freed(&release);
+        }
         if moved {
             for slot in 0..self.runs.len() {
                 if let Some(pages) = self.pages(slot as u32) {
@@ -285,7 +347,7 @@ impl Kept {
                 }
             }
         }
-        Ok(())
+        Ok(out)
     }
 
     /// Classifies each pool page for `TIER_HOST` eviction priority.
@@ -308,22 +370,23 @@ impl Kept {
         priority
     }
 
-    /// Paged: the slot's pages, if its lane lacks some.
-    pub fn grow(&mut self, slot: u32, rows: usize) -> Result<Option<&[u32]>, Error> {
+    /// Paged: the slot's pages if changed, and COW copies.
+    pub fn grow(
+        &mut self,
+        slot: u32,
+        rows: usize,
+    ) -> Result<(Option<&[u32]>, Vec<PageCopy>), Error> {
         let Some(lanes) = &mut self.laned else {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         };
         let run = self.runs[slot as usize].ok_or(Error::RowPlace)?;
         self.pool.widen(run, rows)?;
-        // Runs share only whole pages, so no row moves.
-        if !self.pool.grow(run, rows)?.is_empty() {
-            return Err(Error::SharedPage);
-        }
+        let copies = self.pool.grow(run, rows)?;
         let pages = self.pool.pages(run)?;
         let laned = &mut lanes[slot as usize];
-        let more = pages.len() != *laned;
+        let more = pages.len() != *laned || !copies.is_empty();
         *laned = pages.len();
-        Ok(more.then_some(pages))
+        Ok((more.then_some(pages), copies))
     }
 
     /// Physical pages currently assigned to `slot`, if paged.
@@ -342,7 +405,7 @@ impl Kept {
             self.free.push(slot);
         }
         let rows = history.len();
-        let grown = rows > 0 && self.pool.grow(run, rows).is_ok();
+        let grown = rows > 0 && self.pool.grow(run, rows).is_ok_and(|c| c.is_empty());
         if grown && self.pool.retain(run).is_ok() {
             self.index.keep(run, history, rows);
         } else {

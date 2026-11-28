@@ -556,11 +556,24 @@ fn paged_slots_share() {
             [&base[..18], &[1, 2]].concat(),
             [&base[..17], &[5]].concat(),
         );
-        // Both later prompts start at the kept answer's first page.
-        let rounds: [(&[&[u32]], usize); 2] = [(&[&base], 22), (&[&a, &b], 10)];
+        // Both later prompts reuse the kept answer's partial tail page.
+        let rounds: [(&[&[u32]], usize); 2] = [(&[&base], 22), (&[&a, &b], 3)];
         for (prompts, steps) in rounds {
             let want = prompts.iter().map(|p| reference(&g, &weights, p, 3));
             assert_eq!(asked(&mut batch, prompts), (want.collect(), steps));
+        }
+        // Single-slot tight pool adopts a sub-page tail without COW room.
+        let (g1, w1, mut e1) = open_sized(39, [1, 32], Steps::Plain, recipe.clone(), &s);
+        let mut b1 = Batch::new(&mut e1, Box::new(Fair));
+        b1.reuse();
+        b1.budget(1);
+        let short = &base[..10];
+        let ext = [&base[..9], &[4, 7]].concat();
+        for (p, steps) in [(short, 12), (&ext[..], 4)] {
+            assert_eq!(
+                asked(&mut b1, &[p]),
+                (vec![reference(&g1, &w1, p, 3)], steps)
+            );
         }
     }
 }

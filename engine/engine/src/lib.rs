@@ -150,6 +150,8 @@ pub struct Engine {
     min_pool_pages: usize,
     /// Maximum physical pages for dynamic paged KV resize.
     max_pool_pages: usize,
+    /// COW tail-page copies awaiting rank-0 broadcast.
+    pending_copies: Vec<(usize, tessera_kv::PageCopy, Option<bool>)>,
     /// Mask words per pick, if the graph takes masks.
     words: Option<usize>,
     /// The most edits per pick, if the graph takes edits.
@@ -449,6 +451,7 @@ impl Engine {
             ranks: None,
             ple: None,
             disk: None,
+            pending_copies: Vec::new(),
             stateful,
             ring_chunk,
             verified: None,
@@ -790,6 +793,7 @@ impl Engine {
         wants: Wants,
         peek: bool,
     ) -> Result<Vec<Slot>, Error> {
+        self.pending_copies.clear();
         self.check_rows(rows)?;
         self.grow_solo_pool(rows)?;
         let (mut sizes, [filled, wanted]) = launch_of(rows, picks, self.slots, self.context);

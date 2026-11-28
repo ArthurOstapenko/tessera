@@ -150,3 +150,16 @@ fn expand_and_shrink_pool() {
     assert_eq!(pool.stats().size, 8);
     pool.reserve(T, 4, 8).unwrap();
 }
+
+#[test]
+fn evicted_cow_skips() {
+    // Pool holds 3 pages. `b` forks a partial page.
+    let mut pool = Pool::new(3, 2, Box::new(Oldest::default()));
+    let a = pool.reserve(T, 5, 6).unwrap();
+    pool.retain(a).unwrap();
+    let b = pool.fork(a, 3, 4).unwrap();
+    let tail = *pool.pages(b).unwrap().last().unwrap();
+    // Evicting `a` leaves `b` sole owner of `tail`.
+    assert_eq!(pool.grow(b, 4).unwrap(), []);
+    assert_eq!(*pool.pages(b).unwrap().last().unwrap(), tail);
+}

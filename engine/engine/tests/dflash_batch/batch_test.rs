@@ -77,7 +77,7 @@ fn batch_dflash_reuses_prefix() {
         batch.reuse();
         let (got, kept) = run_reuse_seq(&mut batch, prompts);
         assert_eq!(got, want, "paged={paged}");
-        assert_eq!(kept, vec![0, if paged { 16 } else { 20 }], "paged={paged}");
+        assert_eq!(kept, vec![0, 20], "paged={paged}");
     }
     let (got, kept) = with_tp_batch(
         (&t_graph, &d_graph),

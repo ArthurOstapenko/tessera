@@ -274,13 +274,18 @@ impl Pool {
         let last = self.run_mut(at).pages.last().copied();
         if let Some(from) = last.filter(|p| written > 0 && self.holders(*p) > 1) {
             let to = self.take();
-            self.unhold(from, false);
-            *self.run_mut(at).pages.last_mut().expect("a last page") = to;
-            copies.push(PageCopy {
-                from,
-                to,
-                rows: written,
-            });
+            // Eviction in `take` can leave this run sole holder.
+            if self.holders(from) > 1 {
+                self.unhold(from, false);
+                *self.run_mut(at).pages.last_mut().expect("a last page") = to;
+                copies.push(PageCopy {
+                    from,
+                    to,
+                    rows: written,
+                });
+            } else {
+                self.unhold(to, false);
+            }
         }
         for _ in self.run_mut(at).pages.len()..self.span(rows) {
             let page = self.take();

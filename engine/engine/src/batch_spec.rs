@@ -576,7 +576,7 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
         }
         let mut out = Vec::new();
         let can_reuse = self.can_reuse();
-        let page = self.core.target.lanes().map_or(0, |l| l.page);
+        let paged = self.core.target.lanes().is_some();
         while let Some(front_len) = self.core.waiting.front().map(|(r, _)| r.tokens.len()) {
             if let Some(need) = self
                 .core
@@ -589,8 +589,8 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
             let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
             let Some((slot, skip)) = self
                 .core
-                .admit_front((page > 0, busy, !can_reuse), |kept, toks| {
-                    crate::batch_dual::admit_one(kept, toks, can_reuse, page)
+                .admit_front((paged, busy, !can_reuse), |kept, toks| {
+                    crate::batch_dual::admit_one(kept, toks, can_reuse)
                 })
             else {
                 break;
@@ -634,11 +634,10 @@ impl BatchMtp<'_> {
             }
             let solo_admit = self.dual.is_some() && self.mode.solo(self.flight(), admitted.len());
             let can_reuse = self.can_reuse();
-            let page = self.core.target.lanes().map_or(0, |l| l.page);
             for mut item in admitted {
                 if follower && let Some(kept) = &mut self.core.kept {
                     let Some((slot, _)) =
-                        crate::batch_dual::admit_one(kept, &item.request.tokens, can_reuse, page)
+                        crate::batch_dual::admit_one(kept, &item.request.tokens, can_reuse)
                     else {
                         return Err(Error::RowPlace);
                     };

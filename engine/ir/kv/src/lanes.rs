@@ -422,6 +422,17 @@ impl Lanes {
         self.tier.is_some()
     }
 
+    /// Physical VRAM page backing logical `page`, if resident in VRAM.
+    pub fn vram_page(&self, page: u32) -> Option<u32> {
+        match &self.tier {
+            None => Some(page),
+            Some(t) => match t.at(page) {
+                Some(Loc::Vram(v) | Loc::Leaving(v)) => Some(v),
+                _ => None,
+            },
+        }
+    }
+
     /// Enables `TIER_HOST` mapping backed by `host_pages` pinned host pages.
     pub fn enable_tier(&mut self, host_pages: usize, policy: Box<dyn Tiering>) {
         if self.index_pool > 0 && host_pages > 0 {

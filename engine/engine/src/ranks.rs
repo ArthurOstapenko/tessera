@@ -6,7 +6,7 @@ use crate::{Asks, Engine, Error, Head, Place, Row};
 use tessera_engine_comm::{Backed, HostPool, Reader, Transport, Writer};
 use tessera_engine_hooks::open_rank;
 use tessera_graph::Graph;
-use tessera_kv::{DiskKv, DiskMsg, KvConfig, StoreStats, decode_msg};
+use tessera_kv::{DiskKv, DiskMsg, KvConfig, PageCopy, StoreStats, decode_msg};
 use tessera_lower::{Device, Recipe, Settings, Wants};
 use tessera_run::{Profile, Ranks, Run};
 
@@ -94,6 +94,11 @@ impl Engine {
             };
             if let (Some(lanes), false) = (&mut self.lanes, t.patches.is_empty()) {
                 lanes.apply(&t.patches);
+            }
+            for &(page, copy, sparse) in &t.copies {
+                if !self.runner.copy_kept_pages(page, &[copy], sparse)? {
+                    return Err(Error::RowPlace);
+                }
             }
             self.run(&t.rows, &t.picks, t.head, t.wants)?;
             self.report();
@@ -347,7 +352,8 @@ impl Engine {
             .as_ref()
             .map(crate::lanes::Lanes::pending)
             .unwrap_or_default();
-        let bytes = encode(rows, picks, head, wants, &patches);
+        let copies = std::mem::take(&mut self.pending_copies);
+        let bytes = encode(rows, picks, head, wants, &patches, &copies);
         self.told(&bytes).map(|_| ())
     }
 
@@ -533,13 +539,52 @@ const LAUNCH: u32 = 0;
 const PROFILE_ON: u32 = 1;
 const PROFILE_OFF: u32 = 2;
 
-/// A launch as words: head, wants, patches, rows, picks, lists.
+/// Encodes COW page copies for follower ranks.
+fn encode_copies(words: &mut Writer, copies: &[(usize, PageCopy, Option<bool>)]) {
+    words.u32(copies.len() as u32);
+    for &(page, c, sparse) in copies {
+        let sp = match sparse {
+            None => 0u32,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        words
+            .u32(page as u32)
+            .u32(c.from)
+            .u32(c.to)
+            .u32(c.rows as u32)
+            .u32(sp);
+    }
+}
+
+/// Decodes COW page copies from `words`.
+fn decode_copies(words: &mut Reader<'_>) -> Option<Vec<(usize, PageCopy, Option<bool>)>> {
+    let n = words.u32()? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let page = words.u32()? as usize;
+        let from = words.u32()?;
+        let to = words.u32()?;
+        let rows = words.u32()? as usize;
+        let sparse = match words.u32()? {
+            0 => None,
+            1 => Some(false),
+            2 => Some(true),
+            _ => return None,
+        };
+        out.push((page, PageCopy { from, to, rows }, sparse));
+    }
+    Some(out)
+}
+
+/// A launch as words: head, wants, patches, copies, rows, picks.
 fn encode(
     rows: &[Row],
     picks: &[u32],
     head: &Head,
     wants: Wants,
     patches: &[(u32, &[u32])],
+    copies: &[(usize, PageCopy, Option<bool>)],
 ) -> Vec<u8> {
     let (tag, k, list, edits): (u32, usize, &[u32], &[u32]) = match head {
         Head::Full(None) => (0, 0, &[], &[]),
@@ -548,10 +593,12 @@ fn encode(
         Head::Edited(masks, edits, k) => (3, *k, masks, edits),
     };
     let pwords: usize = patches.iter().map(|(_, v)| 2 + v.len()).sum();
-    let count = 8 + pwords + rows.len() * 3 + picks.len() + list.len() + edits.len();
+    let cwords = 1 + copies.len() * 5;
+    let count = 8 + pwords + cwords + rows.len() * 3 + picks.len() + list.len() + edits.len();
     let mut words = Writer(Vec::with_capacity(count * 4));
     words.u32(tag).u32(k as u32).u32(wants.0);
     encode_patches(&mut words, patches);
+    encode_copies(&mut words, copies);
     words.u32((rows.len() * 3) as u32);
     for r in rows {
         words.u32(r.slot).u32(r.token).u32(r.position);
@@ -568,6 +615,8 @@ struct Told {
     wants: Wants,
     /// Changed page-table slices, empty if unchanged.
     patches: Vec<(u32, Vec<u32>)>,
+    /// COW tail-page copies to run before the launch.
+    copies: Vec<(usize, PageCopy, Option<bool>)>,
 }
 
 /// The launch `bytes` hold, if they hold one.
@@ -576,6 +625,7 @@ fn decode(bytes: &[u8]) -> Option<Told> {
     let (tag, k) = (words.u32()?, words.u32()?);
     let wants = Wants(words.u32()?);
     let patches = decode_patches(&mut words)?;
+    let copies = decode_copies(&mut words)?;
     let count = words.u32()? as usize;
     let mut raw = Reader(words.take(count.checked_mul(4)?)?);
     let mut rows = Vec::with_capacity(count / 3);
@@ -599,6 +649,7 @@ fn decode(bytes: &[u8]) -> Option<Told> {
         head,
         wants,
         patches,
+        copies,
     })
 }
 

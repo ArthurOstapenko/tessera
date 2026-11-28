@@ -12,7 +12,7 @@ use tessera_codegen::Precision;
 use tessera_engine_settings::{Memory, Reads};
 use tessera_gpukit::Platform;
 use tessera_graph::DimName;
-use tessera_kv::Move;
+use tessera_kv::{Move, PageCopy};
 use tessera_lower::form::{F32_FORM, Load};
 use tessera_lower::{
     Arg, Extent, Filed, Launch, Launching, Loaded, Plan, Shape, Share, Slot, Weight,
@@ -230,46 +230,81 @@ pub trait Run {
         Held::kept_page_meta(self.plan(), page)
     }
 
-    /// Downloads `phys` physical KV pages packed into `dst`.
-    fn download_kept_pages(
-        &mut self,
-        phys: &[u32],
-        page: usize,
-        dst: &mut [u8],
-    ) -> Result<bool, Error> {
+    /// Downloads `p` physical KV pages packed into `dst`.
+    fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
         self.check_ready()?;
-        if phys.is_empty() {
+        let Some(stride) = dst.len().checked_div(p.len()) else {
             return Ok(true);
-        }
-        let page_bytes = dst.len() / phys.len();
-        if page_bytes * phys.len() != dst.len() {
+        };
+        if stride * p.len() != dst.len() {
             return Ok(false);
         }
         let plan = self.plan().clone();
-        for (i, &p) in phys.iter().enumerate() {
-            let slice = &mut dst[i * page_bytes..(i + 1) * page_bytes];
-            if !self.held().download_page(&plan, p, page, slice)? {
+        for (&id, chunk) in p.iter().zip(dst.chunks_exact_mut(stride)) {
+            if !self.held().download_page(&plan, id, g, chunk)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    /// Uploads `phys` physical KV pages packed in `src`.
-    fn upload_kept_pages(&mut self, phys: &[u32], page: usize, src: &[u8]) -> Result<bool, Error> {
+    /// Uploads `p` physical KV pages packed in `src`.
+    fn upload_kept_pages(&mut self, p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> {
         self.check_ready()?;
-        if phys.is_empty() {
+        let Some(stride) = src.len().checked_div(p.len()) else {
             return Ok(true);
-        }
-        let page_bytes = src.len() / phys.len();
-        if page_bytes * phys.len() != src.len() {
+        };
+        if stride * p.len() != src.len() {
             return Ok(false);
         }
         let plan = self.plan().clone();
-        for (i, &p) in phys.iter().enumerate() {
-            let slice = &src[i * page_bytes..(i + 1) * page_bytes];
-            if !self.held_mut().upload_page(&plan, p, page, slice)? {
+        for (&id, chunk) in p.iter().zip(src.chunks_exact(stride)) {
+            if !self.held_mut().upload_page(&plan, id, g, chunk)? {
                 return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Copies leading rows of shared KV pages.
+    fn copy_kept_pages(
+        &mut self,
+        g: usize,
+        cs: &[PageCopy],
+        sp: Option<bool>,
+    ) -> Result<bool, Error> {
+        self.check_ready()?;
+        let (plan, mut tmp) = (self.plan().clone(), Vec::new());
+        for &c in cs {
+            if c.rows == 0 || c.rows > g || c.from == c.to {
+                continue;
+            }
+            for (&(_, s), info) in plan.kept.iter().zip(&plan.kept_info) {
+                if info.context <= 1
+                    || info.page_rows as usize != g
+                    || sp.is_some_and(|w| info.sparse != w)
+                {
+                    continue;
+                }
+                let (pe, ce) = (g * info.width as usize, c.rows * info.width as usize);
+                let (sb, db) = (c.from as usize * pe, c.to as usize * pe);
+                let (so, do_, cl) = (s.form.offset(sb), s.form.offset(db), s.form.bytes(ce));
+                let ok = cl > 0
+                    && s.form.offset(sb + ce) == so + cl
+                    && s.form.offset(db + ce) == do_ + cl;
+                let len = if ok { cl } else { s.form.bytes(pe) };
+                if so + len > self.held().span(s) || do_ + len > self.held().span(s) {
+                    return Ok(false);
+                }
+                if let Some(base) = self.address(s) {
+                    self.copy_from(s, do_, base + so as u64, len)?;
+                } else if let Some(buf) = self.held_mut().mapped_slot(s) {
+                    buf.copy_within(so..so + len, do_);
+                } else {
+                    tmp.resize(len, 0);
+                    self.held().download(s, so, &mut tmp)?;
+                    self.held_mut().upload_at(s, do_, &tmp)?;
+                }
             }
         }
         Ok(true)
