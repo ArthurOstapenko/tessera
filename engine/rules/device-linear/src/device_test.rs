@@ -435,27 +435,14 @@ fn lowering_report_diagnostics() {
     assert!(!r.has_fallbacks(), "{}", r.format(10));
 
     let g_mx = linear(&rows, 6144, 6144);
-    let dyn_limits = Limits {
-        group_bytes: 48 * 1024,
-        dynamic_group_bytes: 99 * 1024,
-        ..Limits::assumed()
-    };
-    let mut sm121 = Platform {
-        backend: "cuda".into(),
-        arch: "sm_121".into(),
-        name: "NVIDIA GB10".into(),
-        units: 48,
-        bandwidth: 273e9,
-        ..Platform::host(dyn_limits)
-    };
-    sm121.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
+    let sm121 = sm121_platform();
     let sm90 = Platform {
         backend: "cuda".into(),
         arch: "sm_90".into(),
         name: "NVIDIA H100".into(),
         units: 132,
         bandwidth: 3350e9,
-        ..Platform::host(dyn_limits)
+        ..Platform::host(sm121.limits)
     };
     let p121 = lower(
         &g_mx,
@@ -613,9 +600,7 @@ fn fast_mm_loads() {
     assert!(text[tessera_lower::Backend::Cuda].contains("#define MM_BF16_BLK 3"));
 }
 
-#[test]
-fn bf16_inputs_skip_widen() {
-    let g = with_bf16_x(linear(&[Dim::bounded(Rows, 256)], 4096, 4096));
+fn sm121_platform() -> Platform {
     let limits = Limits {
         group_bytes: 48 * 1024,
         dynamic_group_bytes: 99 * 1024,
@@ -630,7 +615,13 @@ fn bf16_inputs_skip_widen() {
         ..Platform::host(limits)
     };
     sm121.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
-    let cuda = Device::default().on(sm121);
+    sm121
+}
+
+#[test]
+fn bf16_inputs_skip_widen() {
+    let g = with_bf16_x(linear(&[Dim::bounded(Rows, 256)], 4096, 4096));
+    let cuda = Device::default().on(sm121_platform());
     for (w_form, rows) in [
         ("bf16", 1),
         ("bf16", 16),
@@ -678,18 +669,7 @@ fn bf16_inputs_skip_widen() {
 #[test]
 fn cuda_trellis_selection() {
     let rows = [Dim::bounded(Rows, 2048)];
-    let cuda = Platform {
-        backend: "cuda".into(),
-        arch: "sm_121".into(),
-        name: "NVIDIA GB10".into(),
-        units: 48,
-        bandwidth: 273e9,
-        ..Platform::host(Limits {
-            group_bytes: 48 * 1024,
-            dynamic_group_bytes: 99 * 1024,
-            ..Limits::assumed()
-        })
-    };
+    let cuda = sm121_platform();
     let form = named("trellis_k4").unwrap();
     let dev = Device::default()
         .on(cuda.clone())
@@ -925,4 +905,92 @@ fn cuda_trellis_parity() {
             "trellis_k4_rot {m}x{n}x{k} side={side} mode={mode} x_bf16={x_bf16} y_bf16={y_bf16}: cos={cos}"
         );
     }
+}
+
+#[test]
+fn mxfp8_edges_skip_prep() {
+    let mut g = linear(&[Dim::bounded(Rows, 128)], 4096, 4096);
+    let inp = NodeId(
+        g.nodes
+            .iter()
+            .position(|n| matches!(n.op, Op::Input { .. }))
+            .unwrap() as u32,
+    );
+    let w1 = NodeId(
+        g.nodes
+            .iter()
+            .position(|n| matches!(n.op, Op::Weight(_)))
+            .unwrap() as u32,
+    );
+    let ty = g.nodes[inp.0 as usize].ty.clone();
+    let r_port = g.entries[0].inputs.len() as u32;
+    g.entries[0].inputs.push(Port {
+        role: Role::Logits,
+        ty: ty.clone(),
+    });
+    let res = push_node(
+        &mut g,
+        Op::Input {
+            entry: 0,
+            port: r_port,
+        },
+        vec![],
+        ty.clone(),
+    );
+    let sum = push_node(
+        &mut g,
+        Op::Row(Row(vec![Stage::Add])),
+        vec![inp, res],
+        ty.clone(),
+    );
+    let nw_ty = TensorType::new(vec![tessera_graph::DimExpr::Const(4096)], DType::F32);
+    let push_w = |g: &mut Graph, name: &str, wty: TensorType| {
+        let idx = g.weights.len() as u32;
+        g.weights.push(tessera_graph::Weight {
+            path: vec![tessera_graph::PathSeg::Field(name.into())],
+            ty: wty.clone(),
+        });
+        push_node(g, Op::Weight(idx), vec![], wty)
+    };
+    let nw = push_w(&mut g, "norm", nw_ty);
+    let norm = push_node(
+        &mut g,
+        Op::Row(Row(vec![Stage::RmsNorm { eps: 1e-5 }])),
+        vec![sum, nw],
+        ty.clone(),
+    );
+    let w2_ty = g.nodes[w1.0 as usize].ty.clone();
+    let w2 = push_w(&mut g, "w2", w2_ty);
+    let h = push_node(&mut g, Op::Matmul, vec![norm, w1], ty.clone());
+    let y = push_node(&mut g, Op::Matmul, vec![h, w2], ty);
+    g.entries[0].outputs = [y, sum]
+        .into_iter()
+        .map(|node| tessera_graph::Output {
+            node,
+            role: Role::Logits,
+        })
+        .collect();
+    let mxfp8 = named("mxfp8").expect("mxfp8");
+    let pins = Pins::all(mxfp8)
+        .pin("*norm*", tessera_lower::form::F32_FORM)
+        .site(Site::Norm, mxfp8)
+        .site(Site::Matmul, mxfp8)
+        .site(Site::Residual, tessera_lower::form::F32_FORM);
+    let dev = Device::default().on(sm121_platform()).pinned(pins);
+    let plan = lower(&g, 0, &[(Rows, 128)], &dev).expect("lowers");
+    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    assert!(
+        names.contains(&"fast_norm_mxfp8"),
+        "missing fast_norm_mxfp8 in {names:?}"
+    );
+    assert!(
+        !names.contains(&"fast_mm_mxfp8_prep"),
+        "unexpected prep in {names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("widen") || n.contains("narrow")),
+        "unexpected cast in {names:?}"
+    );
 }

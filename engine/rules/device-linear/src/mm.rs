@@ -1,16 +1,17 @@
 //! Streaming BF16 and MXFP8 Tensor-Core small-batch matmul rule.
 
 use super::epi::{
-    Epi, MatmulBase, MmDims, check_mm_base, epi_accepts, has_bias2, has_other, match_cuda_site,
-    match_mm_site, pick_divisor, push_epi_reads, r64_ks, rocm_o_bf16,
+    Epi, MatmulBase, MmDims, check_mm_base_with, epi_accepts, has_bias2, has_other,
+    match_cuda_site, match_mm_site, pick_divisor, push_epi_reads, r64_ks, rocm_o_bf16,
 };
 use super::{
     CUDA_LACKS, bf16_mm_source_with, cuda_source_with, f32_only, int4_source_with, io_defs,
-    prefill_source_with, rocm_needs, weight_io_accepts, weight_x_accepts, x_accepts,
+    prefill_source_with, rocm_needs, weight_x_accepts, x_accepts,
 };
 mod mx8;
 
 pub(crate) use mx8::propose_mm_mx8;
+use mx8::{MxIo, Mxfp8Reduce};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
@@ -622,6 +623,7 @@ pub(super) struct MmSite {
     pub(super) prep_min_blocks: Option<u32>,
     pub(super) reduce_min_blocks: Option<u32>,
     pub(super) x_bf16: bool,
+    pub(super) x_mx8: bool,
     pub(super) form: &'static dyn Stored,
 }
 
@@ -633,6 +635,22 @@ impl MmDims for MmSite {
 
 impl MmSite {
     pub(super) fn reduce_draft(&self, prev: usize, epi: Epi) -> Draft {
+        let reads = [Read::Draft(prev)]
+            .into_iter()
+            .chain(epi.other.map(Read::Node))
+            .chain(epi.bias2.map(Read::Node));
+        if epi.y_mx8 || epi.o_mx8 {
+            let red = Mxfp8Reduce {
+                m: self.m,
+                n: self.n,
+                ks: self.ks,
+                mode: epi.mode,
+                min_blocks: self.reduce_min_blocks,
+                y_io: MxIo::from_flags(epi.y_bf16, epi.y_mx8),
+                o_io: MxIo::from_flags(epi.o_bf16, epi.o_mx8),
+            };
+            return Draft::new(red, reads, self.m * self.n);
+        }
         let red = FastMmReduce {
             m: self.m,
             n: self.n,
@@ -643,10 +661,6 @@ impl MmSite {
             y_bf16: epi.y_bf16,
             o_bf16: epi.o_bf16,
         };
-        let reads = [Read::Draft(prev)]
-            .into_iter()
-            .chain(epi.other.map(Read::Node))
-            .chain(epi.bias2.map(Read::Node));
         Draft::new(red, reads, self.m * self.n)
     }
 
@@ -680,7 +694,7 @@ impl MmSite {
 }
 
 /// Validates a multi-row 2D matmul site or explains its rejection.
-fn check_mm(tree: &Tree, mat: T) -> Option<Result<MmSite, String>> {
+fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, String>> {
     let MatmulBase {
         x,
         w,
@@ -688,8 +702,9 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<MmSite, String>> {
         n,
         k,
         x_bf16,
+        x_mx8,
         form,
-    } = match check_mm_base(tree, mat, true)? {
+    } = match check_mm_base_with(tree, mat, true, allow_mx8)? {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
@@ -831,12 +846,17 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<MmSite, String>> {
         prep_min_blocks: None,
         reduce_min_blocks,
         x_bf16,
+        x_mx8,
         form,
     }))
 }
 
 pub(super) fn mm_site(tree: &Tree, mat: T) -> Option<MmSite> {
-    check_mm(tree, mat)?.ok()
+    check_mm(tree, mat, false)?.ok()
+}
+
+pub(super) fn mm_site_mx8(tree: &Tree, mat: T) -> Option<MmSite> {
+    check_mm(tree, mat, true)?.ok()
 }
 
 pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -885,7 +905,7 @@ pub(crate) fn propose_mm_bf128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 fn why_mm(tree: &Tree, at: T) -> Option<String> {
-    check_mm(tree, at)?.err()
+    check_mm(tree, at, false)?.err()
 }
 
 super::cuda_rule!("fast_mm", propose_mm, why = why_mm);

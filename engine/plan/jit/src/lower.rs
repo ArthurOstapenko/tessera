@@ -12,6 +12,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
 use cranelift_module::{Linkage, Module};
 use std::collections::HashMap;
+use tessera_codegen::form::Read;
 use tessera_codegen::ir::{Body, Expr, Intrinsic, Param, Stmt, Ty};
 use tessera_host::lockstep::THREADS;
 
@@ -385,9 +386,9 @@ impl Lowerer<'_, '_> {
                         let idx = self.index(at, t)?;
                         let at = self.b.ins().iadd(skip, idx);
                         match form.read() {
-                            tessera_codegen::form::Read::F32 | tessera_codegen::form::Read::U32 => {
+                            Read::F32 | Read::U32 => {
                                 let (st, ty) = match form.read() {
-                                    tessera_codegen::form::Read::F32 => ("st_f32", Ty::F32),
+                                    Read::F32 => ("st_f32", Ty::F32),
                                     _ => ("st_u32", Ty::U32),
                                 };
                                 let Val::S(v) = self.expr_as(&combined, ty, t)? else {
@@ -402,7 +403,7 @@ impl Lowerer<'_, '_> {
                                 let check = |s: &mut Self| s.call(st, &[ptr, len, at, v]);
                                 self.either(fits, store, check, None);
                             }
-                            tessera_codegen::form::Read::Bf16 => {
+                            Read::Bf16 => {
                                 let Val::S(v) = self.expr_as(&combined, Ty::F32, t)? else {
                                     return Err("a four-wide value stored by index".into());
                                 };
@@ -415,17 +416,21 @@ impl Lowerer<'_, '_> {
                                 let check = |s: &mut Self| s.call("st_bf16", &[ptr, len, at, v]);
                                 self.either(fits, store, check, None);
                             }
-                            tessera_codegen::form::Read::Fp8 => {
-                                let Val::S(v) = self.expr_as(&combined, Ty::F32, t)? else {
+                            Read::Fp8 | Read::U8 => {
+                                let (st, ty) = match form.read() {
+                                    Read::Fp8 => ("st_fp8", Ty::F32),
+                                    _ => ("st_u8", Ty::U32),
+                                };
+                                let Val::S(v) = self.expr_as(&combined, ty, t)? else {
                                     return Err("a four-wide value stored by index".into());
                                 };
-                                self.call("st_fp8", &[ptr, len, at, v]);
+                                self.call(st, &[ptr, len, at, v]);
                             }
                             other => return Err(format!("cannot write form {other:?}")),
                         }
                         Ok(())
                     }
-                    Kind::Shared(ty, slot, _) => {
+                    Kind::Shared(ty, slot, _) | Kind::LocalArray(ty, slot) => {
                         let idx = self.index(at, t)?;
                         let addr = self.at(slot, idx, elem_size(ty));
                         let v = self.expr_as(&combined, ty, t)?;
@@ -434,13 +439,6 @@ impl Lowerer<'_, '_> {
                     }
                     Kind::Array(ty, slot, len) => {
                         let addr = self.array_at(slot, ty, len, t, at)?;
-                        let v = self.expr_as(&combined, ty, t)?;
-                        self.store_at(addr, ty, v);
-                        Ok(())
-                    }
-                    Kind::LocalArray(ty, slot) => {
-                        let idx = self.index(at, t)?;
-                        let addr = self.at(slot, idx, elem_size(ty));
                         let v = self.expr_as(&combined, ty, t)?;
                         self.store_at(addr, ty, v);
                         Ok(())

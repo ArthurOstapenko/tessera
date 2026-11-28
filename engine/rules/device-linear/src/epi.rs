@@ -66,6 +66,8 @@ pub(crate) struct Epi {
     pub(crate) bias2: Option<T>,
     pub(crate) y_bf16: bool,
     pub(crate) o_bf16: bool,
+    pub(crate) y_mx8: bool,
+    pub(crate) o_mx8: bool,
 }
 
 pub(crate) trait MmDims {
@@ -78,8 +80,14 @@ impl MmDims for Dense {
     }
 }
 
+pub(crate) fn is_io_with(form: &dyn Stored, allow_bf16_io: bool, allow_mx8: bool) -> bool {
+    form.name() == "f32"
+        || (allow_bf16_io && form.name() == "bf16")
+        || (allow_mx8 && form.name() == "mxfp8")
+}
+
 pub(crate) fn is_io(form: &dyn Stored, allow_bf16_io: bool) -> bool {
-    form.name() == "f32" || (allow_bf16_io && form.name() == "bf16")
+    is_io_with(form, allow_bf16_io, false)
 }
 
 pub(crate) fn pick_divisor(chunks: usize, want: usize, cap: usize) -> usize {
@@ -181,6 +189,7 @@ pub(crate) struct MatmulBase {
     pub(crate) n: usize,
     pub(crate) k: usize,
     pub(crate) x_bf16: bool,
+    pub(crate) x_mx8: bool,
     pub(crate) form: &'static dyn Stored,
 }
 
@@ -189,6 +198,16 @@ pub(crate) fn check_mm_base(
     tree: &Tree,
     mat: T,
     allow_bf16_io: bool,
+) -> Option<Result<MatmulBase, String>> {
+    check_mm_base_with(tree, mat, allow_bf16_io, false)
+}
+
+/// Checks common 2D multi-row matmul preconditions with optional mxfp8 edges.
+pub(crate) fn check_mm_base_with(
+    tree: &Tree,
+    mat: T,
+    allow_bf16_io: bool,
+    allow_mx8: bool,
 ) -> Option<Result<MatmulBase, String>> {
     let node = tree.node(mat);
     if node.term != Term::Op(Op::Matmul) {
@@ -210,7 +229,7 @@ pub(crate) fn check_mm_base(
         return None;
     }
     let y_name = node.form.name();
-    if !is_io(node.form, allow_bf16_io) {
+    if !is_io_with(node.form, allow_bf16_io, allow_mx8 && n.is_multiple_of(32)) {
         let req = if allow_bf16_io { "f32 or bf16" } else { "f32" };
         return Some(Err(format!("output form {y_name} (requires {req})")));
     }
@@ -218,9 +237,10 @@ pub(crate) fn check_mm_base(
         return Some(Err("weight is not a direct leaf".into()));
     }
     let x_name = tree.node(x).form.name();
-    let x_bf16 = match x_name {
-        "f32" => false,
-        "bf16" if allow_bf16_io => true,
+    let (x_bf16, x_mx8) = match x_name {
+        "f32" => (false, false),
+        "bf16" if allow_bf16_io => (true, false),
+        "mxfp8" if allow_mx8 => (false, true),
         _ => {
             let req = if allow_bf16_io { "f32 or bf16" } else { "f32" };
             return Some(Err(format!("input form {x_name} (requires {req})")));
@@ -233,6 +253,7 @@ pub(crate) fn check_mm_base(
         n,
         k,
         x_bf16,
+        x_mx8,
         form: tree.node(w).form,
     }))
 }
@@ -243,12 +264,14 @@ fn match_mm_add_with<S: MmDims>(
     pick: fn(&Tree, T) -> Option<S>,
     allow_bf16_io: bool,
     bf16_bias_bit: bool,
+    allow_mx8: bool,
 ) -> Option<(S, Epi)> {
     let node = tree.node(at);
-    if node.term != Term::Stage(Stage::Add) || !is_io(node.form, allow_bf16_io) {
+    if node.term != Term::Stage(Stage::Add) || !is_io_with(node.form, allow_bf16_io, allow_mx8) {
         return None;
     }
     let y_bf16 = node.form.name() == "bf16";
+    let y_mx8 = node.form.name() == "mxfp8";
     let (a, b) = (node.args[0], *node.args.get(1)?);
     for (mat, add) in [(a, b), (b, a)] {
         if mat == add || tree.root(mat) {
@@ -258,17 +281,21 @@ fn match_mm_add_with<S: MmDims>(
             continue;
         };
         let (m, n) = site.dims();
+        if y_mx8 && !n.is_multiple_of(32) {
+            continue;
+        }
         let add_node = tree.node(add);
         let add_elems = tree.elements(add);
         let add_bf16 = add_node.form.name() == "bf16";
+        let add_mx8 = add_node.form.name() == "mxfp8";
         let mode = if add_elems == m * n
             && add_node.shape == node.shape
-            && is_io(add_node.form, allow_bf16_io)
+            && is_io_with(add_node.form, allow_bf16_io, allow_mx8)
         {
             1
         } else if add_elems == n
             && add_node.shape.last() == Some(&n)
-            && is_io(add_node.form, allow_bf16_io)
+            && is_io_with(add_node.form, allow_bf16_io, allow_mx8)
         {
             2
         } else if bf16_bias_bit && add_elems == n && add_node.shape.last() == Some(&n) && add_bf16 {
@@ -282,6 +309,8 @@ fn match_mm_add_with<S: MmDims>(
             bias2: None,
             y_bf16,
             o_bf16: add_bf16,
+            y_mx8,
+            o_mx8: add_mx8,
         };
         return Some((site, epi));
     }
@@ -293,20 +322,25 @@ fn match_mm_mul_with<S: MmDims>(
     at: T,
     pick: fn(&Tree, T) -> Option<S>,
     allow_bf16_io: bool,
+    allow_mx8: bool,
 ) -> Option<(S, Epi)> {
     let node = tree.node(at);
-    if node.term != Term::Stage(Stage::Mul) || !is_io(node.form, allow_bf16_io) {
+    if node.term != Term::Stage(Stage::Mul) || !is_io_with(node.form, allow_bf16_io, allow_mx8) {
         return None;
     }
     let y_bf16 = node.form.name() == "bf16";
+    let y_mx8 = node.form.name() == "mxfp8";
     let (a, b) = (node.args[0], *node.args.get(1)?);
     let silu = Term::Stage(Stage::Act(Act::Silu));
     for (cand, other) in [(a, b), (b, a)] {
-        if cand == other || tree.root(cand) || !is_io(tree.node(other).form, allow_bf16_io) {
+        if cand == other
+            || tree.root(cand)
+            || !is_io_with(tree.node(other).form, allow_bf16_io, allow_mx8)
+        {
             continue;
         }
         let cnode = tree.node(cand);
-        if cnode.term != silu || !is_io(cnode.form, allow_bf16_io) {
+        if cnode.term != silu || !is_io_with(cnode.form, allow_bf16_io, allow_mx8) {
             continue;
         }
         let mat = cnode.args[0];
@@ -317,6 +351,9 @@ fn match_mm_mul_with<S: MmDims>(
             continue;
         };
         let (m, n) = site.dims();
+        if y_mx8 && !n.is_multiple_of(32) {
+            continue;
+        }
         if tree.elements(other) == m * n && tree.node(other).shape == node.shape {
             let epi = Epi {
                 mode: 3,
@@ -324,18 +361,26 @@ fn match_mm_mul_with<S: MmDims>(
                 bias2: None,
                 y_bf16,
                 o_bf16: tree.node(other).form.name() == "bf16",
+                y_mx8,
+                o_mx8: tree.node(other).form.name() == "mxfp8",
             };
             return Some((site, epi));
         }
     }
     for (mat, other) in [(a, b), (b, a)] {
-        if mat == other || tree.root(mat) || !is_io(tree.node(other).form, allow_bf16_io) {
+        if mat == other
+            || tree.root(mat)
+            || !is_io_with(tree.node(other).form, allow_bf16_io, allow_mx8)
+        {
             continue;
         }
         let Some(site) = pick(tree, mat) else {
             continue;
         };
         let (m, n) = site.dims();
+        if y_mx8 && !n.is_multiple_of(32) {
+            continue;
+        }
         if tree.elements(other) == m * n && tree.node(other).shape == node.shape {
             let epi = Epi {
                 mode: 4,
@@ -343,6 +388,8 @@ fn match_mm_mul_with<S: MmDims>(
                 bias2: None,
                 y_bf16,
                 o_bf16: tree.node(other).form.name() == "bf16",
+                y_mx8,
+                o_mx8: tree.node(other).form.name() == "mxfp8",
             };
             return Some((site, epi));
         }
@@ -356,30 +403,42 @@ fn match_mm_site_with<S: MmDims>(
     pick: fn(&Tree, T) -> Option<S>,
     allow_bf16_io: bool,
     bf16_bias_bit: bool,
+    allow_mx8: bool,
 ) -> Option<(S, Epi)> {
-    if let Some(hit) = match_mm_add_with(tree, at, pick, allow_bf16_io, bf16_bias_bit) {
+    if let Some(hit) = match_mm_add_with(tree, at, pick, allow_bf16_io, bf16_bias_bit, allow_mx8) {
         return Some(hit);
     }
-    if let Some(hit) = match_mm_mul_with(tree, at, pick, allow_bf16_io) {
+    if let Some(hit) = match_mm_mul_with(tree, at, pick, allow_bf16_io, allow_mx8) {
         return Some(hit);
     }
     let node = tree.node(at);
-    if node.term == Term::Stage(Stage::Act(Act::Silu)) && is_io(node.form, allow_bf16_io) {
+    if node.term == Term::Stage(Stage::Act(Act::Silu))
+        && is_io_with(node.form, allow_bf16_io, allow_mx8)
+    {
         let mat = node.args[0];
+        let y_mx8 = node.form.name() == "mxfp8";
         if !tree.root(mat)
             && let Some(site) = pick(tree, mat)
+            && (!y_mx8 || site.dims().1.is_multiple_of(32))
         {
             let epi = Epi {
                 mode: 5,
                 y_bf16: node.form.name() == "bf16",
+                y_mx8,
                 ..Epi::default()
             };
             return Some((site, epi));
         }
     }
     let site = pick(tree, at)?;
+    let form_name = tree.node(at).form.name();
+    let y_mx8 = allow_mx8 && form_name == "mxfp8";
+    if y_mx8 && !site.dims().1.is_multiple_of(32) {
+        return None;
+    }
     let epi = Epi {
-        y_bf16: allow_bf16_io && tree.node(at).form.name() == "bf16",
+        y_bf16: allow_bf16_io && form_name == "bf16",
+        y_mx8,
         ..Epi::default()
     };
     Some((site, epi))
@@ -399,7 +458,7 @@ fn match_epi_with<S: MmDims>(
             let add = node.args[0];
             if !tree.root(add)
                 && let Some((site, inner)) =
-                    match_mm_add_with(tree, add, pick, allow_bf16_io, bf16_bias_bit)
+                    match_mm_add_with(tree, add, pick, allow_bf16_io, bf16_bias_bit, false)
                 && (inner.mode & 15) == 2
             {
                 let base = if act == Act::GeluTanh { 6 } else { 7 };
@@ -409,6 +468,7 @@ fn match_epi_with<S: MmDims>(
                     bias2: None,
                     y_bf16,
                     o_bf16: inner.o_bf16,
+                    ..Epi::default()
                 };
                 return Some((site, epi));
             }
@@ -425,7 +485,7 @@ fn match_epi_with<S: MmDims>(
                     continue;
                 }
                 if let Some((site, inner)) =
-                    match_mm_add_with(tree, inner_t, pick, allow_bf16_io, bf16_bias_bit)
+                    match_mm_add_with(tree, inner_t, pick, allow_bf16_io, bf16_bias_bit, false)
                     && (inner.mode & 15) == 2
                 {
                     let (m, n) = site.dims();
@@ -436,6 +496,7 @@ fn match_epi_with<S: MmDims>(
                             bias2: inner.other,
                             y_bf16,
                             o_bf16: tree.node(resid).form.name() == "bf16",
+                            ..Epi::default()
                         };
                         return Some((site, epi));
                     }
@@ -443,7 +504,7 @@ fn match_epi_with<S: MmDims>(
             }
         }
     }
-    match_mm_site_with(tree, at, pick, allow_bf16_io, bf16_bias_bit)
+    match_mm_site_with(tree, at, pick, allow_bf16_io, bf16_bias_bit, false)
 }
 
 pub(crate) fn match_mm_site<S: MmDims>(
@@ -451,7 +512,7 @@ pub(crate) fn match_mm_site<S: MmDims>(
     at: T,
     pick: fn(&Tree, T) -> Option<S>,
 ) -> Option<(S, Epi)> {
-    match_mm_site_with(tree, at, pick, true, false)
+    match_mm_site_with(tree, at, pick, true, false, true)
 }
 
 pub(crate) fn match_cuda_site<S: MmDims>(

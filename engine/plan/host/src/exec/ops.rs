@@ -131,6 +131,10 @@ pub(super) fn store_one(arg: &Arg, buffers: &mut [&mut [u8]], index: u64, value:
             let raw = bytes.get_mut(idx * 4..idx * 4 + 4).unwrap_or_else(fail);
             raw.copy_from_slice(&value.u().to_le_bytes());
         }
+        Read::U8 => {
+            let raw = bytes.get_mut(idx..idx + 1).unwrap_or_else(fail);
+            raw[0] = value.u() as u8;
+        }
         other => panic!("cannot write form {other:?}"),
     }
 }

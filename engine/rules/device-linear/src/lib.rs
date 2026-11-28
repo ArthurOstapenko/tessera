@@ -6,6 +6,7 @@ mod epi;
 mod gemv;
 pub(crate) mod mm;
 mod moe;
+mod norm_mx8;
 mod prep_fuse;
 #[cfg(test)]
 mod prep_fuse_test;
@@ -19,7 +20,7 @@ mod stacked_fused;
 mod stacked_test;
 
 use epi::{Epi, epi_accepts, epi_args, match_cuda_site, pick_divisor, push_epi_reads};
-pub(crate) use epi::{cuda_needs, io_defs, trip, weight_io_accepts, weight_x_accepts, x_accepts};
+pub(crate) use epi::{cuda_needs, io_defs, trip, weight_x_accepts, x_accepts};
 use gemv::{propose_gemv, why_gemv};
 pub(crate) use rocm_mm::rocm_needs;
 use stacked::check_stacked;
