@@ -217,7 +217,7 @@ jobs:
     # CPU and CUDA host code. The CUDA driver loads at runtime.
     needs: changes
     if: needs.changes.outputs.build == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       contents: read
       actions: write
@@ -259,7 +259,7 @@ jobs:
     name: features (${{ matrix.features || 'none' }})
     needs: changes
     if: needs.changes.outputs.build == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       contents: read
       actions: write
@@ -338,7 +338,7 @@ jobs:
     # not compile C, so the job does not need a macOS SDK.
     needs: changes
     if: needs.changes.outputs.build == 'true'
-    runs-on: ubuntu-24.04-arm
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
     permissions:
       contents: read
       actions: write
@@ -534,7 +534,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.build == 'true'
     # CUDA 13.0 packages target 24.04. Newer glibc breaks nvcc.
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       contents: read
       actions: write
@@ -573,7 +573,7 @@ jobs:
     name: docker (${{ matrix.backend }})
     needs: changes
     if: needs.changes.outputs.docker == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     strategy:
       fail-fast: false
       matrix:
