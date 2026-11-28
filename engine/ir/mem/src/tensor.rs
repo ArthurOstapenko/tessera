@@ -17,41 +17,58 @@ pub struct Tensor {
     buffer: Buffer,
 }
 
-fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
-    // Plain numbers, read as bytes.
-    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) }
+/// Branchless chunked range check for float-to-integer casts.
+fn fits_range(src: &[f32], lo: f32, hi: f32, lo_inclusive: bool) -> bool {
+    for chunk in src.chunks(64) {
+        let mut ok = true;
+        for &x in chunk {
+            let low = if lo_inclusive { x >= lo } else { x > lo };
+            ok &= low & (x < hi);
+        }
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 impl Tensor {
-    /// `bytes` as `dtype` elements, filling `shape`.
-    pub fn from_bytes(shape: Vec<usize>, dtype: DType, bytes: &[u8]) -> Self {
-        let mut out = Self::blank(shape, dtype, bytes.len());
-        out.bytes_mut().copy_from_slice(bytes);
-        out
-    }
-
-    /// Zeroed host memory for `bytes` of `dtype`, under `shape`.
-    fn blank(shape: Vec<usize>, dtype: DType, bytes: usize) -> Self {
+    fn wrap(shape: Vec<usize>, dtype: DType, count: usize, buffer: Buffer) -> Self {
         let layout = Layout::contiguous(shape.clone());
         Self {
             shape,
             dtype,
-            count: bytes / dtype.bytes(),
+            count,
             layout,
-            buffer: Buffer::host(0, bytes),
+            buffer,
         }
     }
 
+    /// `bytes` as `dtype` elements, filling `shape`.
+    pub fn from_bytes(shape: Vec<usize>, dtype: DType, bytes: &[u8]) -> Self {
+        let count = bytes.len() / dtype.bytes();
+        Self::wrap(shape, dtype, count, Buffer::host_bytes(0, bytes))
+    }
+
+    /// Zeroed host memory for `bytes` of `dtype`, under `shape`.
+    fn blank(shape: Vec<usize>, dtype: DType, bytes: usize) -> Self {
+        let count = bytes / dtype.bytes();
+        Self::wrap(shape, dtype, count, Buffer::host(0, bytes))
+    }
+
     pub fn f32(shape: Vec<usize>, v: Vec<f32>) -> Self {
-        Self::from_bytes(shape, DType::F32, bytes_of(&v))
+        let count = v.len();
+        Self::wrap(shape, DType::F32, count, Buffer::host_f32(0, v))
     }
 
     pub fn u32(shape: Vec<usize>, v: Vec<u32>) -> Self {
-        Self::from_bytes(shape, DType::U32, bytes_of(&v))
+        let count = v.len();
+        Self::wrap(shape, DType::U32, count, Buffer::host_u32(0, v))
     }
 
     pub fn i32(shape: Vec<usize>, v: Vec<i32>) -> Self {
-        Self::from_bytes(shape, DType::I32, bytes_of(&v))
+        let count = v.len();
+        Self::wrap(shape, DType::I32, count, Buffer::host_i32(0, v))
     }
 
     pub fn zeros(shape: Vec<usize>, dtype: DType) -> Self {
@@ -124,7 +141,17 @@ impl Tensor {
     /// Elements by index, keeping the element type.
     pub fn pick(&self, shape: Vec<usize>, at: impl Iterator<Item = usize>) -> Self {
         let (all, size) = (self.bytes(), self.dtype.bytes());
-        let mut out = Vec::with_capacity(size * shape.iter().product::<usize>());
+        let cap = shape.iter().product::<usize>();
+        if size == 4 {
+            let src = all.as_chunks::<4>().0;
+            let mut out = Vec::with_capacity(cap);
+            for i in at {
+                out.push(u32::from_ne_bytes(src[i]));
+            }
+            let count = out.len();
+            return Self::wrap(shape, self.dtype, count, Buffer::host_u32(0, out));
+        }
+        let mut out = Vec::with_capacity(size * cap);
         for i in at {
             out.extend_from_slice(&all[i * size..(i + 1) * size]);
         }
@@ -132,40 +159,61 @@ impl Tensor {
     }
 
     pub fn cast(&self, to: DType) -> Result<Self, Error> {
-        let wide: Vec<f64> = match self.dtype {
-            DType::F32 => self.floats()?.iter().map(|x| f64::from(*x)).collect(),
-            DType::I32 => self
-                .view()
-                .as_i32()?
-                .iter()
-                .map(|x| f64::from(*x))
-                .collect(),
-            DType::U32 => self
-                .view()
-                .as_u32()?
-                .iter()
-                .map(|x| f64::from(*x))
-                .collect(),
-            other => return mismatch(format_args!("cast from {other:?}")),
-        };
-        let range = match to {
-            DType::I32 => Some(f64::from(i32::MIN)..=f64::from(i32::MAX)),
-            DType::U32 => Some(0.0..=f64::from(u32::MAX)),
-            _ => None,
-        };
-        // Kernel casts leave out-of-range values undefined.
-        if let Some(range) = range
-            && let Some(x) = wide.iter().find(|x| !range.contains(&x.trunc()))
-        {
-            return mismatch(format_args!("{x} does not fit {to:?}"));
-        }
         let shape = self.shape.clone();
-        Ok(match to {
-            DType::F32 => Self::f32(shape, wide.into_iter().map(|x| x as f32).collect()),
-            DType::I32 => Self::i32(shape, wide.into_iter().map(|x| x as i32).collect()),
-            DType::U32 => Self::u32(shape, wide.into_iter().map(|x| x as u32).collect()),
-            other => return mismatch(format_args!("cast to {other:?}")),
-        })
+        match (self.dtype, to) {
+            (DType::F32, DType::F32) => Ok(Self::f32(shape, self.floats()?.to_vec())),
+            (DType::I32, DType::I32) => Ok(Self::i32(shape, self.view().as_i32()?.to_vec())),
+            (DType::U32, DType::U32) => Ok(Self::u32(shape, self.view().as_u32()?.to_vec())),
+            (DType::I32, DType::F32) => {
+                let out = self.view().as_i32()?.iter().map(|&x| x as f32).collect();
+                Ok(Self::f32(shape, out))
+            }
+            (DType::U32, DType::F32) => {
+                let out = self.view().as_u32()?.iter().map(|&x| x as f32).collect();
+                Ok(Self::f32(shape, out))
+            }
+            (DType::F32, DType::I32) => {
+                let src = self.floats()?;
+                let (lo, hi) = (-2_147_483_648.0f32, 2_147_483_648.0f32);
+                if !fits_range(src, lo, hi, true) {
+                    let bad = src.iter().copied().find(|&x| !(x >= lo && x < hi)).unwrap();
+                    return mismatch(format_args!("{} does not fit {to:?}", f64::from(bad)));
+                }
+                let out = src.iter().map(|&x| x as i32).collect();
+                Ok(Self::i32(shape, out))
+            }
+            (DType::F32, DType::U32) => {
+                let src = self.floats()?;
+                let (lo, hi) = (-1.0f32, 4_294_967_296.0f32);
+                if !fits_range(src, lo, hi, false) {
+                    let bad = src.iter().copied().find(|&x| !(x > lo && x < hi)).unwrap();
+                    return mismatch(format_args!("{} does not fit {to:?}", f64::from(bad)));
+                }
+                let out = src.iter().map(|&x| x as u32).collect();
+                Ok(Self::u32(shape, out))
+            }
+            (DType::U32, DType::I32) => {
+                let src = self.view().as_u32()?;
+                if let Some(&bad) = src.iter().find(|&&x| x > i32::MAX as u32) {
+                    return mismatch(format_args!("{} does not fit {to:?}", f64::from(bad)));
+                }
+                let out = src.iter().map(|&x| x as i32).collect();
+                Ok(Self::i32(shape, out))
+            }
+            (DType::I32, DType::U32) => {
+                let src = self.view().as_i32()?;
+                if let Some(&bad) = src.iter().find(|&&x| x < 0) {
+                    return mismatch(format_args!("{} does not fit {to:?}", f64::from(bad)));
+                }
+                let out = src.iter().map(|&x| x as u32).collect();
+                Ok(Self::u32(shape, out))
+            }
+            (from @ (DType::F32 | DType::I32 | DType::U32), other) => {
+                let _ = from;
+                mismatch(format_args!("cast to {other:?}"))
+            }
+            (other, _) => mismatch(format_args!("cast from {other:?}")),
+        }
     }
 }
 

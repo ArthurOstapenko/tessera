@@ -19,8 +19,15 @@ pub trait Backing: Any {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// Backing storage for host memory, keeping 4-byte alignment.
+enum Store {
+    Words(Vec<u32>),
+    Floats(Vec<f32>),
+    Signed(Vec<i32>),
+}
+
 /// Host memory in words. Four-byte views stay aligned.
-pub struct Host(Vec<u32>);
+pub struct Host(Store);
 
 impl Host {
     /// Zeroed and touched: a device copy into fresh pages crawls.
@@ -28,24 +35,65 @@ impl Host {
     pub fn new(bytes: usize) -> Self {
         let mut words = Vec::with_capacity(bytes.div_ceil(4));
         words.resize(bytes.div_ceil(4), 0);
-        Self(words)
+        Self(Store::Words(words))
+    }
+
+    /// Copies `bytes` into aligned host words without pre-zeroing.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        let words = bytes.len().div_ceil(4);
+        let mut out: Vec<u32> = Vec::with_capacity(words);
+        if words > 0 {
+            // Trailing pad word is zeroed before setting length.
+            unsafe {
+                if !bytes.len().is_multiple_of(4) {
+                    *out.as_mut_ptr().add(words - 1) = 0;
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast(), bytes.len());
+                out.set_len(words);
+            }
+        }
+        Self(Store::Words(out))
+    }
+
+    pub(crate) fn from_u32(words: Vec<u32>) -> Self {
+        Self(Store::Words(words))
+    }
+
+    pub(crate) fn from_f32(floats: Vec<f32>) -> Self {
+        Self(Store::Floats(floats))
+    }
+
+    pub(crate) fn from_i32(signed: Vec<i32>) -> Self {
+        Self(Store::Signed(signed))
     }
 }
 
 impl Backing for Host {
     fn bytes(&self) -> usize {
-        4 * self.0.len()
+        4 * match &self.0 {
+            Store::Words(v) => v.len(),
+            Store::Floats(v) => v.len(),
+            Store::Signed(v) => v.len(),
+        }
     }
 
     fn mapped(&self) -> Option<&[u8]> {
-        let (words, bytes) = (self.0.as_ptr().cast::<u8>(), self.bytes());
-        // The words are plain data, read as bytes in place.
-        Some(unsafe { std::slice::from_raw_parts(words, bytes) })
+        let (ptr, bytes) = match &self.0 {
+            Store::Words(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
+            Store::Floats(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
+            Store::Signed(v) => (v.as_ptr().cast::<u8>(), size_of_val(v.as_slice())),
+        };
+        // Plain 4-byte numeric data, read as bytes in place.
+        Some(unsafe { std::slice::from_raw_parts(ptr, bytes) })
     }
 
     fn mapped_mut(&mut self) -> Option<&mut [u8]> {
-        let (words, bytes) = (self.0.as_mut_ptr().cast::<u8>(), self.bytes());
-        Some(unsafe { std::slice::from_raw_parts_mut(words, bytes) })
+        let (ptr, bytes) = match &mut self.0 {
+            Store::Words(v) => (v.as_mut_ptr().cast::<u8>(), size_of_val(v.as_slice())),
+            Store::Floats(v) => (v.as_mut_ptr().cast::<u8>(), size_of_val(v.as_slice())),
+            Store::Signed(v) => (v.as_mut_ptr().cast::<u8>(), size_of_val(v.as_slice())),
+        };
+        Some(unsafe { std::slice::from_raw_parts_mut(ptr, bytes) })
     }
 
     fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), Error> {
@@ -88,6 +136,22 @@ impl Buffer {
     /// Zeroed host memory.
     pub fn host(zone: u32, bytes: usize) -> Self {
         Self::new(zone, Host::new(bytes))
+    }
+
+    pub(crate) fn host_bytes(zone: u32, bytes: &[u8]) -> Self {
+        Self::new(zone, Host::from_bytes(bytes))
+    }
+
+    pub(crate) fn host_u32(zone: u32, words: Vec<u32>) -> Self {
+        Self::new(zone, Host::from_u32(words))
+    }
+
+    pub(crate) fn host_f32(zone: u32, floats: Vec<f32>) -> Self {
+        Self::new(zone, Host::from_f32(floats))
+    }
+
+    pub(crate) fn host_i32(zone: u32, signed: Vec<i32>) -> Self {
+        Self::new(zone, Host::from_i32(signed))
     }
 
     pub fn bytes(&self) -> usize {
