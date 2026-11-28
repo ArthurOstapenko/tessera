@@ -152,3 +152,6 @@ pub fn text_tower(dir: &Path, [seqs, context]: [u64; 2], config: &Overrides) -> 
         tokenizer,
     })
 }
+
+#[cfg(test)]
+mod sprite_test;

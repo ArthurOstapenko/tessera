@@ -32,8 +32,6 @@ mod repack_test;
 mod response;
 pub mod spacy;
 pub mod sprite;
-#[cfg(test)]
-mod sprite_test;
 pub mod taps;
 mod template;
 #[cfg(test)]
