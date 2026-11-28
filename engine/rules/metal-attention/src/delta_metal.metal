@@ -506,6 +506,7 @@ static inline void cm_conv_body(
     device const uint *slots,
     device const uint *positions,
     device const float *state,
+    device const float *res,
     device float *out,
     device float *keep,
     uint seqs,
@@ -516,6 +517,8 @@ static inline void cm_conv_body(
     uint mode,
     uint w_bf16,
     uint write_keep,
+    uint post_mode,
+    float post_scale,
     uint2 tg,
     uint tid,
     uint tg_threads,
@@ -561,12 +564,17 @@ static inline void cm_conv_body(
                 for (uint k = 0u; k < hist_len; k++) hist[k] = float4(0.0f);
             }
             ulong at = ulong(r) * ulong(width) + ulong(c0);
+            float4 cur = float4(0.0f);
             if (pos != prev) {
-                float4 cur = *(device const float4 *)(x + at);
+                cur = *(device const float4 *)(x + at);
                 last4 = cm_step<MT>(cur, hist, tw, taps, dilation, hist_len);
                 prev = pos;
+            } else if (post_mode > 0u) {
+                cur = *(device const float4 *)(x + at);
             }
-            *(device float4 *)(out + at) = last4;
+            float4 val = (post_mode > 0u) ? ((cur + last4) * post_scale) : last4;
+            if (post_mode == 2u) val += *(device const float4 *)(res + at);
+            *(device float4 *)(out + at) = val;
         }
         if (write_keep != 0u && loaded) {
             for (uint k = 0u; k < hist_len; k++) {
@@ -594,11 +602,13 @@ static inline void cm_conv_body(
             uint s = slots[r];
             uint pos = positions[r];
             ulong at = ulong(r) * ulong(width) + ulong(c0);
+            float4 cur = float4(0.0f);
             if (s != cur_s) {
                 uint eff_r = r;
                 cm_build_hist<MT>(x, slots, positions, state, s, r, c0, width, hist_len, false, hist, eff_r);
-                float4 cur = *(device const float4 *)(x + ulong(eff_r) * ulong(width) + ulong(c0));
-                last4 = cm_step<MT>(cur, hist, tw, taps, dilation, hist_len);
+                float4 eff_cur = *(device const float4 *)(x + ulong(eff_r) * ulong(width) + ulong(c0));
+                last4 = cm_step<MT>(eff_cur, hist, tw, taps, dilation, hist_len);
+                cur = (eff_r == r || post_mode == 0u) ? eff_cur : *(device const float4 *)(x + at);
                 prev = pos;
                 cur_s = s;
             } else {
@@ -606,12 +616,16 @@ static inline void cm_conv_body(
                     for (uint k = 0u; k < hist_len; k++) hist[k] = float4(0.0f);
                 }
                 if (pos != prev) {
-                    float4 cur = *(device const float4 *)(x + at);
+                    cur = *(device const float4 *)(x + at);
                     last4 = cm_step<MT>(cur, hist, tw, taps, dilation, hist_len);
                     prev = pos;
+                } else if (post_mode > 0u) {
+                    cur = *(device const float4 *)(x + at);
                 }
             }
-            *(device float4 *)(out + at) = last4;
+            float4 val = (post_mode > 0u) ? ((cur + last4) * post_scale) : last4;
+            if (post_mode == 2u) val += *(device const float4 *)(res + at);
+            *(device float4 *)(out + at) = val;
         }
         return;
     }
@@ -651,24 +665,27 @@ kernel void NAME(                                                               
     device const uint *slots [[buffer(2)]],                                        \
     device const uint *positions [[buffer(3)]],                                    \
     device const float *state [[buffer(4)]],                                       \
-    device float *out [[buffer(5)]],                                               \
-    device float *keep [[buffer(6)]],                                              \
-    constant uint &seqs [[buffer(7)]],                                             \
-    constant uint &width [[buffer(8)]],                                            \
-    constant uint &taps [[buffer(9)]],                                             \
-    constant uint &dilation [[buffer(10)]],                                        \
-    constant uint &rows [[buffer(11)]],                                            \
-    constant uint &mode [[buffer(12)]],                                            \
-    constant uint &w_bf16 [[buffer(13)]],                                          \
-    constant uint &write_keep [[buffer(14)]],                                      \
+    device const float *res [[buffer(5)]],                                         \
+    device float *out [[buffer(6)]],                                               \
+    device float *keep [[buffer(7)]],                                              \
+    constant uint &seqs [[buffer(8)]],                                             \
+    constant uint &width [[buffer(9)]],                                            \
+    constant uint &taps [[buffer(10)]],                                            \
+    constant uint &dilation [[buffer(11)]],                                        \
+    constant uint &rows [[buffer(12)]],                                            \
+    constant uint &mode [[buffer(13)]],                                            \
+    constant uint &w_bf16 [[buffer(14)]],                                          \
+    constant uint &write_keep [[buffer(15)]],                                      \
+    constant uint &post_mode [[buffer(16)]],                                       \
+    constant float &post_scale [[buffer(17)]],                                     \
     uint2 tg [[threadgroup_position_in_grid]],                                     \
     uint tid [[thread_index_in_threadgroup]],                                      \
     uint2 tg_threads [[threads_per_threadgroup]]) {                                \
     threadgroup int tg_last_sg[8];                                                 \
     cm_conv_body<MT>(                                                              \
-        x, w_raw, slots, positions, state, out, keep, seqs, width, taps,           \
-        dilation, rows, mode, w_bf16, write_keep, tg, tid, tg_threads.x,           \
-        tg_last_sg);                                                               \
+        x, w_raw, slots, positions, state, res, out, keep, seqs, width, taps,      \
+        dilation, rows, mode, w_bf16, write_keep, post_mode, post_scale,           \
+        tg, tid, tg_threads.x, tg_last_sg);                                        \
 }
 
 CM_CONV_ENTRY(cm_conv_t4, 4u)

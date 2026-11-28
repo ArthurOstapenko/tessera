@@ -1,6 +1,6 @@
 //! Native Metal Gated DeltaNet and causal conv1d over ragged rows.
 
-use tessera_graph::{Op, Order};
+use tessera_graph::{Op, Order, Stage};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -167,6 +167,8 @@ struct MetalConvRows {
     w_bf16: bool,
     keeping: Keeping,
     entry: &'static str,
+    post_mode: u32,
+    post_scale: f32,
 }
 
 fn conv_accepts(k: &MetalConvRows, input: usize, form: &dyn Stored) -> bool {
@@ -206,6 +208,7 @@ fn conv_launches(k: &MetalConvRows, step: &Step) -> Vec<Launch> {
             step.read(1),
             step.read(2),
             step.read(3),
+            step.read(5),
             step.read(4),
             step.out(),
             k.keeping.keep(step),
@@ -217,6 +220,8 @@ fn conv_launches(k: &MetalConvRows, step: &Step) -> Vec<Launch> {
             Arg::count(mode),
             Arg::count(usize::from(k.w_bf16)),
             Arg::count(usize::from(k.keeping != Keeping::Peeks)),
+            Arg::count(k.post_mode as usize),
+            Arg::value(&k.post_scale),
         ],
         shape: Shape::Grid {
             across: gx,
@@ -235,8 +240,61 @@ fn conv_commit(k: &MetalConvRows) -> Option<KernelRef> {
     k.keeping.twin(|keeping| MetalConvRows { keeping, ..*k })
 }
 
-fn propose_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+/// Matches `Scale(scale, Add(x, Conv(x, ...)))` where intermediate add is unshared.
+fn match_sconv(tree: &Tree, at: T) -> Option<(T, f32)> {
     let node = tree.node(at);
+    if node.form.name() != "f32" {
+        return None;
+    }
+    let Term::Stage(Stage::Scale(scale)) = node.term else {
+        return None;
+    };
+    let add_id = node.args[0];
+    let &[a, b] = tree.inner(add_id, &Term::Stage(Stage::Add))? else {
+        return None;
+    };
+    if tree.node(add_id).form.name() != "f32" {
+        return None;
+    }
+    for (x, conv_id) in [(a, b), (b, a)] {
+        let cn = tree.node(conv_id);
+        if matches!(cn.term, Term::Op(Op::Conv(c)) if c.state.is_some())
+            && cn.args.first().copied() == Some(x)
+        {
+            return Some((conv_id, scale));
+        }
+    }
+    None
+}
+
+fn propose_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (conv_id, post_mode, post_scale, res_id) = {
+        let node = tree.node(at);
+        if node.term == Term::Stage(Stage::Add) && node.form.name() == "f32" && node.args.len() == 2
+        {
+            let [a, b] = [node.args[0], node.args[1]];
+            let mut found = None;
+            for (res, s) in [(a, b), (b, a)] {
+                if !tree.root(s)
+                    && tree.node(res).form.name() == "f32"
+                    && tree.elements(res) == tree.elements(at)
+                    && let Some((cid, sc)) = match_sconv(tree, s)
+                    && res != cid
+                {
+                    found = Some((cid, 2u32, sc, Some(res)));
+                    break;
+                }
+            }
+            found?
+        } else if let Some((cid, sc)) = match_sconv(tree, at) {
+            (cid, 1u32, sc, None)
+        } else if matches!(node.term, Term::Op(Op::Conv(_))) {
+            (at, 0u32, 1.0f32, None)
+        } else {
+            return None;
+        }
+    };
+    let node = tree.node(conv_id);
     let Term::Op(Op::Conv(c)) = node.term else {
         return None;
     };
@@ -278,12 +336,15 @@ fn propose_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         w_bf16,
         keeping: Keeping::of(tree),
         entry,
+        post_mode,
+        post_scale,
     };
     let reads = [
         Read::Node(x),
         Read::Node(w),
         Read::Node(slots),
         Read::Node(positions),
+        Read::Node(res_id.unwrap_or(x)),
         Read::Kept(idx),
     ];
     Some(vec![Draft::new(conv, reads, rows.most() * width)])

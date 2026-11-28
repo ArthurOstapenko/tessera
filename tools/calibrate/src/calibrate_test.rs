@@ -50,6 +50,7 @@ fn grid_reaches_rules() {
         "conv_span",
         "flash_sunk",
         "listed_split",
+        "kv_norm_scatter",
         "block_metal",
         "moe_metal",
         "fast_gemv",

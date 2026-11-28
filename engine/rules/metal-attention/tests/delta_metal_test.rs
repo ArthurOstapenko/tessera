@@ -186,6 +186,56 @@ fn delta_metal_matches() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_conv_batches(
+    settings: &tessera_lower::Settings,
+    g: &tessera_trace::Graph,
+    w: &Tensor,
+    pins: &Pins,
+    seqs: u64,
+    width: u64,
+    batches: Vec<(Vec<u32>, Vec<u32>)>,
+    tol: f32,
+    tag: &str,
+    draws: &mut Noise,
+) {
+    let mut store = Store::default();
+    let mut runner: Option<Box<dyn Run>> = None;
+    for (slots, pos) in batches {
+        let n = slots.len();
+        let x = Tensor::f32(
+            vec![n, width as usize],
+            (0..n * width as usize).map(|_| draws.draw()).collect(),
+        );
+        let inputs = [x, Tensor::u32(vec![n], slots), Tensor::u32(vec![n], pos)];
+        let want = run_kept(g, std::slice::from_ref(w), &mut store, 0, &inputs).unwrap();
+        let dev = Device::guess(settings)
+            .favoring("conv_metal")
+            .pinned(pins.clone());
+        let plan = lower(g, 0, &[(Seqs, seqs), (Rows, n as u64)], &dev).unwrap();
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.kernel.name() == "conv_metal_rows")
+        );
+        let r = match runner.as_mut() {
+            Some(r) => {
+                r.replan(&plan).unwrap();
+                r
+            }
+            None => {
+                let r = runner.insert(open(plan, settings).unwrap());
+                r.load(0, w.view()).unwrap();
+                r
+            }
+        };
+        let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
+        let got = r.run(&views).unwrap().remove(0);
+        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(off < tol, "{tag} n={n}: off {off:e}");
+    }
+}
+
 #[test]
 fn conv_metal_matches() {
     let Some(settings) = metal_settings() else {
@@ -205,9 +255,7 @@ fn conv_metal_matches() {
             if let Some(f) = w_form {
                 pins.weights = f;
             }
-            let mut store = Store::default();
-            let mut runner: Option<Box<dyn Run>> = None;
-            let batches: [(Vec<u32>, Vec<u32>); 3] = [
+            let batches = vec![
                 (
                     (0..12).map(|_| 0).chain((0..10).map(|_| 2)).collect(),
                     (0..12).chain(0..10).collect(),
@@ -215,39 +263,233 @@ fn conv_metal_matches() {
                 (vec![0, 0, 2], vec![12, 12, 10]),
                 (vec![0, 2, 2], vec![0, 11, 12]),
             ];
-            for (slots, pos) in batches {
-                let n = slots.len();
-                let x = Tensor::f32(
-                    vec![n, width as usize],
-                    (0..n * width as usize).map(|_| draws.draw()).collect(),
-                );
-                let inputs = [x, Tensor::u32(vec![n], slots), Tensor::u32(vec![n], pos)];
-                let want = run_kept(&g, std::slice::from_ref(&w), &mut store, 0, &inputs).unwrap();
-                let dev = Device::guess(&settings)
-                    .favoring("conv_metal")
-                    .pinned(pins.clone());
-                let plan = lower(&g, 0, &[(Seqs, seqs), (Rows, n as u64)], &dev).unwrap();
-                assert!(
-                    plan.steps
-                        .iter()
-                        .any(|s| s.kernel.name() == "conv_metal_rows")
-                );
-                let r = match runner.as_mut() {
-                    Some(r) => {
-                        r.replan(&plan).unwrap();
-                        r
-                    }
-                    None => {
-                        let r = runner.insert(open(plan, &settings).unwrap());
-                        r.load(0, w.view()).unwrap();
-                        r
-                    }
-                };
-                let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
-                let got = r.run(&views).unwrap().remove(0);
-                let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-                assert!(off < tol, "dil={dilation} n={n}: off {off:e}");
+            run_conv_batches(
+                &settings,
+                &g,
+                &w,
+                &pins,
+                seqs,
+                width,
+                batches,
+                tol,
+                &format!("dil={dilation}"),
+                &mut draws,
+            );
+        }
+    }
+    // Single-sequence prefill must stay race-free across chunk continuations.
+    let (seqs, width, taps) = (1u64, 256u64, 4u64);
+    let g = ragged_conv_graph(seqs, width, taps, 1, 64);
+    let w = Tensor::f32(
+        vec![width as usize, taps as usize],
+        (0..(width * taps) as usize).map(|_| draws.draw()).collect(),
+    );
+    let batches = vec![
+        (vec![0; 40], (0..40).collect()),
+        (vec![0, 0], vec![40, 41]),
+        (vec![0; 44], (42..86).collect()),
+    ];
+    run_conv_batches(
+        &settings,
+        &g,
+        &w,
+        &Pins::default(),
+        seqs,
+        width,
+        batches,
+        1e-4,
+        "seqs=1",
+        &mut draws,
+    );
+}
+
+fn sconv_graph(seqs: u64, width: u64, taps: u64, mode: u8) -> Graph {
+    let dims = vec![
+        Dim::fixed(Seqs, seqs),
+        Dim::fixed(Hidden, width),
+        Dim::bounded(Rows, 32),
+    ];
+    let m = Model::new(dims);
+    let x_ty = TensorType::new([Rows, Hidden], DType::F32);
+    let id_ty = TensorType::new([Rows], DType::U32);
+    let (x, h_opt, slots, pos) = if mode == 2 {
+        let [x, h, slots, pos] = m.entry(
+            EntryKind::Step,
+            [
+                port(Role::Tokens, x_ty.clone()),
+                port(Role::Tokens, x_ty),
+                port(Role::Slots, id_ty.clone()),
+                port(Role::Positions, id_ty),
+            ],
+        );
+        (x, Some(h), slots, pos)
+    } else {
+        let [x, slots, pos] = m.entry(
+            EntryKind::Step,
+            [
+                port(Role::Tokens, x_ty),
+                port(Role::Slots, id_ty.clone()),
+                port(Role::Positions, id_ty),
+            ],
+        );
+        (x, None, slots, pos)
+    };
+    let mut path = vec![PathSeg::Field("taps".into())];
+    let w = Taps::declare(&m, &mut path, &[width.into(), taps.into()]);
+    let state = m.kept(TensorType::new(
+        vec![
+            DimExpr::from(Seqs),
+            DimExpr::Const(taps - 1),
+            DimExpr::from(Hidden),
+        ],
+        DType::F32,
+    ));
+    let y = x.conv_rows(&w, 1, &state, [&slots, &pos]);
+    let s = x.add(&y).scale(0.5);
+    let out = match mode {
+        1 => s,
+        2 => h_opt.unwrap().add(&s),
+        _ => y.add(&s),
+    };
+    m.finish([(Role::Logits, &out)])
+}
+
+fn m4_conv_device() -> Device {
+    let mut p = tessera_lower::Platform {
+        backend: "metal".into(),
+        arch: "apple9".into(),
+        name: "Apple M4 Pro".into(),
+        units: 20,
+        bandwidth: 273e9,
+        ..tessera_lower::Platform::assumed(tessera_lower::Limits::assumed())
+    };
+    p.limits.msl_bfloat = true;
+    Device::guess(&tessera_run::testing::host())
+        .on(p)
+        .favoring("conv_metal")
+}
+
+#[test]
+fn conv_sconv_modes() {
+    let dev = m4_conv_device();
+    // Positive checks for fused modes 1 and 2.
+    for mode in [1u8, 2] {
+        let g = sconv_graph(2, 32, 4, mode);
+        let plan = lower(&g, 0, &[(Seqs, 2), (Rows, 8)], &dev).unwrap();
+        let convs: Vec<_> = plan
+            .steps
+            .iter()
+            .filter(|s| s.kernel.name() == "conv_metal_rows")
+            .collect();
+        assert_eq!(convs.len(), 1, "mode={mode}: {convs:?}");
+        assert_eq!(
+            plan.steps.len(),
+            1,
+            "mode={mode}: expected single fused step"
+        );
+    }
+    // Self-residual must not advance stateful conv twice.
+    let g_self = sconv_graph(1, 4, 4, 3);
+    let plan_self = lower(&g_self, 0, &[(Seqs, 1), (Rows, 1)], &dev).unwrap();
+    let conv_count = plan_self
+        .steps
+        .iter()
+        .filter(|s| s.kernel.name() == "conv_metal_rows")
+        .count();
+    assert_eq!(conv_count, 1, "self-residual must update conv state once");
+
+    // Continuation parity on host and Metal for self-residual.
+    let mut taps = vec![0.0f32; 4 * 4];
+    for c in 0..4 {
+        taps[c * 4 + 2] = 1.0;
+    }
+    let w_self = Tensor::f32(vec![4, 4], taps);
+    for settings in runs() {
+        let mut store = Store::default();
+        let mut runner: Option<Box<dyn Run>> = None;
+        let step_dev = Device::guess(&settings).favoring("conv_metal");
+        let seq = [
+            (vec![1.0f32; 4], vec![0u32], vec![0u32]),
+            (vec![2.0f32; 4], vec![0u32], vec![1u32]),
+            (vec![3.0f32; 4], vec![0u32], vec![2u32]),
+            (vec![7.0f32; 4], vec![0u32], vec![3u32]),
+        ];
+        let mut last = Vec::new();
+        for (vals, slots, pos) in seq {
+            let inputs = [
+                Tensor::f32(vec![1, 4], vals),
+                Tensor::u32(vec![1], slots),
+                Tensor::u32(vec![1], pos),
+            ];
+            let want = run_kept(
+                &g_self,
+                std::slice::from_ref(&w_self),
+                &mut store,
+                0,
+                &inputs,
+            )
+            .unwrap();
+            let p = lower(&g_self, 0, &[(Seqs, 1), (Rows, 1)], &step_dev).unwrap();
+            let r = match runner.as_mut() {
+                Some(r) => {
+                    r.replan(&p).unwrap();
+                    r
+                }
+                None => {
+                    let r = runner.insert(open(p, &settings).unwrap());
+                    r.load(0, w_self.view()).unwrap();
+                    r
+                }
+            };
+            let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
+            let got = r.run(&views).unwrap().remove(0);
+            let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+            assert!(off < 1e-4, "self-res off {off:e}");
+            last = got.floats().unwrap().to_vec();
+        }
+        assert!(max_abs_diff(&last, &[8.0; 4]) < 1e-4, "got {last:?}");
+    }
+
+    let Some(settings) = metal_settings() else {
+        return;
+    };
+    let mut draws = Noise(89);
+    for mode in [1u8, 2] {
+        let g = sconv_graph(2, 32, 4, mode);
+        let w = Tensor::f32(vec![32, 4], (0..32 * 4).map(|_| draws.draw()).collect());
+        let mut store = Store::default();
+        let mut runner: Option<Box<dyn Run>> = None;
+        let step_dev = Device::guess(&settings).favoring("conv_metal");
+        for (slots, pos) in [(vec![0; 20], (0..20).collect()), (vec![0, 0], vec![20, 21])] {
+            let n = slots.len();
+            let x = Tensor::f32(vec![n, 32], (0..n * 32).map(|_| draws.draw()).collect());
+            let mut inputs = vec![x];
+            if mode == 2 {
+                inputs.push(Tensor::f32(
+                    vec![n, 32],
+                    (0..n * 32).map(|_| draws.draw()).collect(),
+                ));
             }
+            inputs.push(Tensor::u32(vec![n], slots));
+            inputs.push(Tensor::u32(vec![n], pos));
+            let want = run_kept(&g, std::slice::from_ref(&w), &mut store, 0, &inputs).unwrap();
+            let p = lower(&g, 0, &[(Seqs, 2), (Rows, n as u64)], &step_dev).unwrap();
+            assert_eq!(p.steps.len(), 1, "metal mode={mode}");
+            let r = match runner.as_mut() {
+                Some(r) => {
+                    r.replan(&p).unwrap();
+                    r
+                }
+                None => {
+                    let r = runner.insert(open(p, &settings).unwrap());
+                    r.load(0, w.view()).unwrap();
+                    r
+                }
+            };
+            let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
+            let got = r.run(&views).unwrap().remove(0);
+            let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+            assert!(off < 1e-4, "metal mode={mode} n={n}: off {off:e}");
         }
     }
 }

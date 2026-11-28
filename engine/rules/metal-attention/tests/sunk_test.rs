@@ -351,7 +351,7 @@ fn sunk_metal_is_picked() {
             panic!("a fixed kernel");
         };
         assert_eq!(entry, METAL);
-        assert_eq!(step.kernel.needs().group_bytes, 25_600);
+        assert_eq!(step.kernel.needs().group_bytes, 25_248);
         let few = lower(&g, 0, &sizes(&[(0, 64, 4)]), &apple).unwrap();
         assert!(!kernels(&few).contains(&METAL), "{c:?}");
         let mut old_msl = m4_pro();
@@ -637,6 +637,103 @@ fn huge_query_stays_finite() {
         inputs[0] = Tensor::f32(vec![n, 2, width], q);
         let expected = vec![1.0f32; n * 2 * width];
         near(c, n, &inputs, &expected, &format!("w={width}"));
+    }
+}
+
+/// Finite keys overflowing bf16 must clamp instead of becoming Inf.
+#[test]
+fn huge_key_stays_finite() {
+    let n = 64usize;
+    for width in [64usize, 128] {
+        let c = case(Mask::Causal, [2, 1, width, 1, 0]);
+        let mut inputs = flat(c, n, 1.0, -30.0, 0.0);
+        let q = vec![0.0f32; n * 2 * width];
+        let mut k = vec![0.0f32; n * width];
+        k[0] = f32::MAX;
+        inputs[0] = Tensor::f32(vec![n, 2, width], q);
+        inputs[1] = Tensor::f32(vec![n, 1, width], k);
+        let expected = vec![1.0f32; n * 2 * width];
+        near(c, n, &inputs, &expected, &format!("key w={width}"));
+    }
+}
+
+/// Large finite logits must not overflow before row-max subtraction.
+#[test]
+fn huge_logit_stays_finite() {
+    let n = 64usize;
+    let width = 128usize;
+    let c = case(Mask::Causal, [2, 1, width, 0, 0]);
+    let dim = |name, size| Dim { name, size };
+    let dims: Vec<Dim> = [
+        (Seqs, Size::Bounded(4)),
+        (Rows, Size::Bounded(128)),
+        (Context, Size::Bounded(1024)),
+        (Heads, Size::Fixed(2)),
+        (KvHeads, Size::Fixed(1)),
+        (HeadDim, Size::Fixed(width as u64)),
+    ]
+    .into_iter()
+    .map(|(n, s)| dim(n, s))
+    .collect();
+    let m = Model::new(dims);
+    let tokens = |shape: tessera_graph::Shape| Port {
+        role: Role::Tokens,
+        ty: TensorType::new(shape, DType::F32),
+    };
+    let ids = |role, shape: tessera_graph::Shape| Port {
+        role,
+        ty: TensorType::new(shape, DType::U32),
+    };
+    let [q, k, v, slots, positions] = m.entry(
+        EntryKind::Step,
+        [
+            tokens([Rows, Heads, HeadDim].into()),
+            tokens([Rows, KvHeads, HeadDim].into()),
+            tokens([Rows, KvHeads, HeadDim].into()),
+            ids(Role::Slots, [Rows].into()),
+            ids(Role::Positions, [Rows].into()),
+        ],
+    );
+    let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+    let (keys, values) = (m.kept(kept.clone()), m.kept(kept));
+    let by = [&slots, &positions];
+    let (k, v) = (k.append(&keys, by), v.append(&values, by));
+    let out = m.attend_rows_biased(c.mask, 1.0, [&q, &k, &v], by, None, [None, None]);
+    let g = m.finish([(Role::Logits, &out)]);
+
+    let mut q_val = vec![0.0f32; n * 2 * width];
+    let mut k_val = vec![0.0f32; n * width];
+    for r in 0..n {
+        for h in 0..2 {
+            q_val[(r * 2 + h) * width] = 1.5 * 2.0f32.powi(64);
+        }
+        k_val[r * width] = 2.0f32.powi(63);
+    }
+    let inputs = [
+        Tensor::f32(vec![n, 2, width], q_val),
+        Tensor::f32(vec![n, 1, width], k_val),
+        Tensor::f32(vec![n, 1, width], vec![1.0f32; n * width]),
+        Tensor::u32(vec![n], vec![0u32; n]),
+        Tensor::u32(vec![n], (0..n as u32).collect()),
+    ];
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let expected = vec![1.0f32; n * 2 * width];
+    let run = [(0u32, 0u32, n as u32)];
+    for settings in runs() {
+        let dev = Device::guess(&settings).favoring(METAL);
+        let plan = lower(&g, 0, &sizes(&run), &dev).unwrap();
+        let got = open(plan, &settings)
+            .unwrap()
+            .run(&views)
+            .unwrap()
+            .remove(0);
+        let got = got.floats().unwrap();
+        assert!(
+            alike(got, &expected, 2e-2),
+            "on {}: got {:?}",
+            dev.platform.backend,
+            &got[..4]
+        );
     }
 }
 
