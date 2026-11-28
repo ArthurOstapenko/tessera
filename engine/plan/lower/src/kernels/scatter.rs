@@ -10,6 +10,7 @@ use tessera_codegen::prelude::*;
 
 /// Row `r` lands in its slot's kept row.
 #[kernel]
+#[allow(clippy::too_many_arguments)]
 fn scatter(
     #[form(in_form)] x: Buf<Dyn>,
     slots: Buf<U32>,
@@ -20,16 +21,26 @@ fn scatter(
     #[build] in_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
     #[build] wide: bool,
+    #[build] shift: u32,
 ) {
     if wide {
         let quads = width / 4;
         if gid() >= rows * quads {
             return;
         }
-        let r = gid() / quads;
-        let j = (gid() % quads) * 4;
-        let dst = kept_row(slots[r as u64], positions[r as u64]) as u64 * width as u64 + j as u64;
-        let v = x.load4(gid() as u64 * 4);
+        let r = if shift > 0 {
+            gid() >> shift
+        } else {
+            gid() / quads
+        };
+        let j4 = if shift > 0 {
+            gid() & ((1u32 << shift) - 1)
+        } else {
+            gid() % quads
+        };
+        let dst =
+            kept_row(slots[r as u64], positions[r as u64]) as u64 * width as u64 + j4 as u64 * 4u64;
+        let v = x.load4(gid() as u64 * 4u64);
         out.store4(dst, F32x4::new(v.x, v.y, v.z, v.w));
     } else {
         if gid() >= rows * width {
@@ -67,6 +78,18 @@ pub(crate) struct Scatter {
 }
 
 impl Scatter {
+    fn shift(&self) -> u32 {
+        if !self.wide {
+            return 0;
+        }
+        let quads = self.width / 4;
+        if quads > 1 && quads.is_power_of_two() {
+            quads.trailing_zeros()
+        } else {
+            0
+        }
+    }
+
     /// The scatter that runs append node `t` into kept `index`.
     pub(crate) fn at(tree: &Tree, t: T, index: u32) -> Option<Scatter> {
         let (_, kept, context) = tree.kept_layout(index)?;
@@ -105,8 +128,13 @@ fn scatter_emits(k: &Scatter, form: &dyn Stored) -> bool {
 }
 
 fn scatter_source(k: &Scatter) -> Source {
-    let body = kept::attach(scatter_ir(k.input, k.output, k.wide), k.kept);
-    let suffix = if k.wide { "_x4" } else { "" };
+    let shift = k.shift();
+    let body = kept::attach(scatter_ir(k.input, k.output, k.wide, shift), k.kept);
+    let suffix = match (k.wide, shift) {
+        (true, s) if s > 0 => format!("_x4_s{s}"),
+        (true, _) => "_x4".into(),
+        (false, _) => String::new(),
+    };
     let entry = match (k.input.name(), k.output.name()) {
         ("f32", "f32") => format!("plan_scatter{suffix}_{}", k.kept.name()),
         (a, b) => format!("plan_scatter{suffix}_{}_{a}_{b}", k.kept.name()),

@@ -43,6 +43,7 @@ fn grid_reaches_rules() {
         "tiled_metal",
         "stacked_metal",
         "argmax_metal",
+        "attn_res_metal",
         "batched_metal",
         "neighbours_metal",
         "flash_sunk_metal",

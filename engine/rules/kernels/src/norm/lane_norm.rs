@@ -5,29 +5,10 @@ use tessera_codegen::prelude::*;
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::{
-    Draft, Kernel, Knobs, Launch, Load, Needs, Shape, Source, Step, T, Term, ToArg, Tree, sites,
+    Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, ToArg, Tree, sites,
 };
 
-/// SIMD groups sharing one wide row in block mode.
-pub(crate) const WARPS: u32 = 8;
-
-/// Maximum SIMD groups sharing one wide row.
-pub(crate) const MAX_WARPS: u32 = 16;
-
-/// Minimum width to split across a whole block.
-pub(crate) const BLOCK_MIN: usize = 512;
-
-/// Minimum width that prefers block mode for prefill batches.
-const WIDE_BLOCK_MIN: usize = 1024;
-
-/// Minimum width that widens block mode to 16 warps.
-const WIDE_WARPS_MIN: usize = 4096;
-
-/// Maximum rows where narrow block-wide RMS norm wins.
-pub(crate) const BLOCK_ROWS: usize = 16;
-
-/// Maximum wide trips held in registers across passes.
-pub(crate) const CACHE_TRIPS: u32 = 8;
+pub(crate) use super::{CACHE_TRIPS, MAX_WARPS, RowCfg, WARPS};
 
 /// Declares row-norm tuning knobs for one kernel rule.
 macro_rules! norm_knobs {
@@ -46,84 +27,6 @@ macro_rules! norm_knobs {
 
 pub(crate) use norm_knobs;
 norm_knobs!("lane_norm");
-
-/// Tunable shape parameters for row RMS norm kernels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RowCfg {
-    pub warps: u32,
-    pub wide_warps: u32,
-    pub block_min: usize,
-    pub wide_block_min: usize,
-    pub wide_warps_min: usize,
-    pub block_rows: usize,
-    pub wide_block_rows: Option<usize>,
-    pub cache_trips: u32,
-    pub ahead: u32,
-}
-
-impl Default for RowCfg {
-    fn default() -> Self {
-        Self {
-            warps: WARPS,
-            wide_warps: MAX_WARPS,
-            block_min: BLOCK_MIN,
-            wide_block_min: WIDE_BLOCK_MIN,
-            wide_warps_min: WIDE_WARPS_MIN,
-            block_rows: BLOCK_ROWS,
-            wide_block_rows: None,
-            cache_trips: CACHE_TRIPS,
-            ahead: AHEAD,
-        }
-    }
-}
-
-impl RowCfg {
-    /// Reads shape knobs for `kernel`, keeping defaults when unset.
-    pub(crate) fn of(knobs: &Knobs, kernel: &str) -> Self {
-        let mut cfg = Self::default();
-        if let Some(v) = knobs.get(kernel, "warps") {
-            cfg.warps = v as u32;
-        }
-        if let Some(v) = knobs.get(kernel, "wide_warps") {
-            cfg.wide_warps = v as u32;
-        }
-        if let Some(v) = knobs.get(kernel, "block_min") {
-            cfg.block_min = v;
-        }
-        if let Some(v) = knobs.get(kernel, "wide_block_min") {
-            cfg.wide_block_min = v;
-        }
-        if let Some(v) = knobs.get(kernel, "wide_warps_min") {
-            cfg.wide_warps_min = v;
-        }
-        if let Some(v) = knobs.get(kernel, "block_rows") {
-            cfg.block_rows = v;
-        }
-        if let Some(v) = knobs.get(kernel, "wide_block_rows") {
-            cfg.wide_block_rows = Some(v);
-        }
-        if let Some(v) = knobs.get(kernel, "cache_trips") {
-            cfg.cache_trips = v as u32;
-        }
-        if let Some(v) = knobs.get(kernel, "ahead") {
-            cfg.ahead = v as u32;
-        }
-        cfg
-    }
-
-    pub(crate) fn warps(self, width: usize) -> u32 {
-        if width >= self.wide_warps_min {
-            self.wide_warps
-        } else {
-            self.warps
-        }
-    }
-
-    pub(crate) fn use_block(self, rows: usize, width: usize) -> bool {
-        (rows <= self.block_rows && width >= self.block_min)
-            || (width >= self.wide_block_min && self.wide_block_rows.is_none_or(|cap| rows <= cap))
-    }
-}
 
 /// Thread count in block mode for `warps`.
 pub(crate) fn block_threads(warps: u32) -> u32 {
@@ -351,6 +254,8 @@ fn rms_norm_lanes<const WIDE: u32>(
     rows: u32,
     width: u32,
     eps: f32,
+    in_stride: u32,
+    in_off: u32,
     #[build] a_form: &'static dyn Stored,
     #[build] b_form: &'static dyn Stored,
     #[build] c_form: &'static dyn Stored,
@@ -368,6 +273,7 @@ fn rms_norm_lanes<const WIDE: u32>(
     #[build] biased: bool,
     #[build] save_sum: bool,
     #[build] reload_sum: bool,
+    #[build] strided_in: bool,
     #[build] block: bool,
     #[build] warps: u32,
     #[build] shared_cap: u32,
@@ -388,6 +294,10 @@ fn rms_norm_lanes<const WIDE: u32>(
         return;
     }
     let at = row as u64 * width as u64;
+    let mut in_at = at;
+    if strided_in {
+        in_at = row as u64 * in_stride as u64 + in_off as u64;
+    }
     let first = if block { lid() } else { lane() };
     let mut vals = local::<f32>(cache_slots);
     let mut acc = 0.0f32;
@@ -402,7 +312,7 @@ fn rms_norm_lanes<const WIDE: u32>(
                     b,
                     c,
                     in_bias,
-                    off,
+                    in_at + i as u64,
                     i as u64,
                     a_form,
                     b_form,
@@ -435,7 +345,7 @@ fn rms_norm_lanes<const WIDE: u32>(
                 b,
                 c,
                 in_bias,
-                off,
+                in_at + i as u64,
                 i as u64,
                 a_form,
                 b_form,
@@ -483,13 +393,14 @@ fn rms_norm_lanes<const WIDE: u32>(
         } else {
             for i in (first * WIDE..width).by(group_w * WIDE).unroll(ahead) {
                 let off = at + i as u64;
+                let load_off = if reload_sum { off } else { in_at + i as u64 };
                 let s = reload_or_sum4(
                     a,
                     b,
                     c,
                     in_bias,
                     sum_out,
-                    off,
+                    load_off,
                     i as u64,
                     a_form,
                     b_form,
@@ -544,13 +455,14 @@ fn rms_norm_lanes<const WIDE: u32>(
     } else {
         for i in (first * WIDE..width).by(group_w * WIDE).unroll(ahead) {
             let off = at + i as u64;
+            let load_off = if reload_sum { off } else { in_at + i as u64 };
             let mut s = reload_or_sum4(
                 a,
                 b,
                 c,
                 in_bias,
                 sum_out,
-                off,
+                load_off,
                 i as u64,
                 a_form,
                 b_form,
@@ -598,9 +510,10 @@ fn rms_norm_lanes<const WIDE: u32>(
     source = norm_source,
     load = norm_load,
     load_key = tessera_lower::load_key((
-        self.rows, self.width, self.eps.to_bits(), self.weighted, self.plus_one, self.block,
+        self.rows, self.width, self.eps.to_bits(),
+        (self.weighted, self.plus_one, self.block, self.strided_in()),
         self.warps, self.cache_trips, self.ahead,
-        self.x_form.name(), self.w_form.name(), self.out_form.name(),
+        (self.x_form.name(), self.w_form.name(), self.out_form.name()),
     )),
     unproven,
 )]
@@ -614,9 +527,17 @@ pub(crate) struct LaneNorm {
     pub warps: u32,
     pub cache_trips: u32,
     pub ahead: u32,
+    pub in_stride: usize,
+    pub in_off: usize,
     pub x_form: &'static dyn Stored,
     pub w_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
+}
+
+impl LaneNorm {
+    fn strided_in(&self) -> bool {
+        self.in_stride != self.width || self.in_off != 0
+    }
 }
 
 /// Launch grid for `rows` in block or lane mode.
@@ -684,6 +605,7 @@ pub(crate) struct RowSpec {
     pub biased: bool,
     pub save_sum: bool,
     pub reload_sum: bool,
+    pub strided_in: bool,
 }
 
 impl RowSpec {
@@ -724,6 +646,7 @@ impl RowSpec {
             biased: false,
             save_sum: false,
             reload_sum: false,
+            strided_in: false,
         }
     }
 }
@@ -753,6 +676,7 @@ pub(crate) fn row_body(s: RowSpec) -> tessera_codegen::ir::Body {
         s.biased,
         s.save_sum,
         s.reload_sum,
+        s.strided_in,
         s.block,
         s.warps,
         shared_cap,
@@ -780,6 +704,10 @@ pub(crate) fn row_body(s: RowSpec) -> tessera_codegen::ir::Body {
     }
     if !s.save_sum {
         body.params.retain(|p| p.name() != "sum_out");
+    }
+    if !s.strided_in {
+        body.params
+            .retain(|p| p.name() != "in_stride" && p.name() != "in_off");
     }
     body
 }
@@ -815,16 +743,34 @@ pub(crate) fn row_launches(
 
 fn norm_launches(k: &LaneNorm, step: &Step) -> Vec<Launch> {
     let body = norm_body(k);
-    row_launches(&body, step, k.rows, k.width, k.eps, k.block, k.warps)
+    if !k.strided_in() {
+        return row_launches(&body, step, k.rows, k.width, k.eps, k.block, k.warps);
+    }
+    let scalar = |name: &str| match name {
+        "rows" => k.rows.arg(),
+        "width" => k.width.arg(),
+        "eps" => k.eps.arg(),
+        "in_stride" => k.in_stride.arg(),
+        "in_off" => k.in_off.arg(),
+        other => panic!("row norm has no field `{other}`"),
+    };
+    vec![Launch::of(
+        &body,
+        step,
+        false,
+        &scalar,
+        row_shape(k.rows, k.block, k.warps),
+    )]
 }
 
 fn norm_source(k: &LaneNorm) -> Source {
     let body = norm_body(k);
     let base = k.name();
     let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead);
+    let st = if k.strided_in() { "_strided" } else { "" };
     let entry = match (k.x_form.name(), k.w_form.name(), k.out_form.name()) {
-        ("f32", "f32", "f32") => format!("plan_{base}{tag}"),
-        (x, w, o) => format!("plan_{base}{tag}_{x}_{w}_{o}"),
+        ("f32", "f32", "f32") => format!("plan_{base}{tag}{st}"),
+        (x, w, o) => format!("plan_{base}{tag}{st}_{x}_{w}_{o}"),
     };
     Source::named(body, entry)
 }
@@ -927,6 +873,7 @@ fn norm_spec(k: &LaneNorm) -> RowSpec {
     RowSpec {
         keep_w: true,
         plus_one: k.plus_one,
+        strided_in: k.strided_in(),
         ..RowSpec::base(
             k.width,
             k.block,
@@ -974,12 +921,23 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         warps: cfg.warps(width),
         cache_trips: cfg.cache_trips,
         ahead: cfg.ahead,
+        in_stride: width,
+        in_off: 0,
         x_form,
         w_form,
         out_form,
     };
-    let reads = [x, w.unwrap_or(x)];
-    Some(vec![Draft::new(kernel, reads, len)])
+    let mut drafts = vec![Draft::new(kernel, [x, w.unwrap_or(x)], len).choice(0)];
+    if let Some((src, in_stride, in_off)) = super::peel_row_slice(tree, x, rows, width, x_form) {
+        let strided = LaneNorm {
+            in_stride,
+            in_off,
+            ..kernel
+        };
+        let reads = [src, w.unwrap_or(src)];
+        drafts.push(Draft::new(strided, reads, len).choice(1));
+    }
+    Some(drafts)
 }
 
 tessera_lower::rule!("lane_norm", propose);

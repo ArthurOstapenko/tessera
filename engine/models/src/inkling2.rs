@@ -204,6 +204,24 @@ impl Config {
     }
 }
 
+/// Plain tensor or deferred slice of a batched tensor.
+#[derive(Clone)]
+enum Slot {
+    Plain(Tensor),
+    Sliced { all: Tensor, axis: u32, q: u64 },
+}
+
+impl Slot {
+    fn get(&self, lead: &[DimExpr]) -> Tensor {
+        match self {
+            Self::Plain(t) => t.clone(),
+            Self::Sliced { all, axis, q } => all
+                .slice(*axis, *q, 1u64)
+                .reshape(cat(lead, [Hidden.into()])),
+        }
+    }
+}
+
 /// A cross-pass message gate.
 struct Gate {
     down: Linear,
@@ -225,12 +243,16 @@ impl Gate {
     }
 
     /// `(1 - forget) * h + gain * msg`.
-    fn apply(&self, h: &Tensor, msg: &Tensor, lead: &[DimExpr], eps: f32) -> Tensor {
-        let both = h.rms(eps).concat(&msg.rms(eps));
+    fn apply(&self, h: &Slot, msg: &Slot, lead: &[DimExpr], eps: f32) -> Tensor {
+        let both = h.get(lead).rms(eps).concat(&msg.get(lead).rms(eps));
         let g = both.reshape(cat(lead, [GATE_IN.into()])).matmul(&self.down);
         let fg = g.matmul(&self.forget).act(Act::Tanh);
         let mg = g.matmul(&self.gain).act(Act::Tanh);
-        h.add(&h.mul(&fg).scale(-1.0)).add(&msg.mul(&mg))
+        let h_gate = h.get(lead);
+        let m_gate = msg.get(lead);
+        h_gate
+            .add(&h_gate.mul(&fg).scale(-1.0))
+            .add(&m_gate.mul(&mg))
     }
 }
 
@@ -471,23 +493,77 @@ impl<E: ExpertSet> Run<'_, E> {
     }
 
     /// One depth blend of `u` per query column of `scores`.
-    fn blend(&self, u: &Tensor, scores: &Tensor, queries: u64) -> Vec<Tensor> {
+    fn blend(&self, u: &Tensor, scores: &Tensor, queries: u64) -> Vec<Slot> {
         let at = self.lead.len() as u32;
         let depth = u.ty().shape.0[at as usize].clone();
         let order: Vec<u32> = (0..at).chain([at + 1, at]).collect();
         let scale = (self.c.stack.hidden as f32).sqrt().recip();
         let weights = scores.permute(&order).scale(scale).softmax();
+        if queries > 1 {
+            let expanded = u
+                .reshape(self.shape([DimExpr::Const(1), depth, Hidden.into()]))
+                .expand(at, DimExpr::Const(queries));
+            let all = expanded.mix(at + 1, &weights);
+            return (0..queries)
+                .map(|q| Slot::Sliced {
+                    all: all.clone(),
+                    axis: at,
+                    q,
+                })
+                .collect();
+        }
         (0..queries)
             .map(|q| {
                 let one = weights.slice(at, q, 1u64);
-                u.mix(at, &one.reshape(self.shape([depth.clone()])))
+                Slot::Plain(u.mix(at, &one.reshape(self.shape([depth.clone()]))))
             })
             .collect()
     }
 
-    fn attn_res(&self, states: &States, partial: &Tensor, query: &Linear, n: u64) -> Vec<Tensor> {
-        let u = self.stack(states, partial);
-        self.blend(&u, &u.matmul(query), n)
+    fn attn_res(&self, states: &States, partial: &Tensor, query: &Linear, n: u64) -> Vec<Slot> {
+        let Some(joined) = &states.joined else {
+            let u = self.stack(states, partial);
+            return self.blend(&u, &u.matmul(query), n);
+        };
+        let prev = states.unit.len() as u64;
+        let depth = DimExpr::Const(prev + 1);
+        let at = self.lead.len() as u32;
+        let last = partial.rms(self.c.eps);
+        let u_prev = joined.reshape(self.shape([DimExpr::Const(prev), Hidden.into()]));
+        let s_prev = u_prev
+            .matmul(query)
+            .reshape(self.shape([DimExpr::Const(prev * n)]));
+        let s_last = last.matmul(query);
+        let scores = s_prev
+            .concat(&s_last)
+            .reshape(self.shape([depth.clone(), DimExpr::Const(n)]));
+        let order: Vec<u32> = (0..at).chain([at + 1, at]).collect();
+        let scale = (self.c.stack.hidden as f32).sqrt().recip();
+        let weights = scores.permute(&order).scale(scale).softmax();
+        if n > 1 {
+            let u = joined
+                .concat(&last)
+                .reshape(self.shape([DimExpr::Const(1), depth, Hidden.into()]))
+                .expand(at, DimExpr::Const(n));
+            let all = u.mix(at + 1, &weights);
+            return (0..n)
+                .map(|q| Slot::Sliced {
+                    all: all.clone(),
+                    axis: at,
+                    q,
+                })
+                .collect();
+        }
+        (0..n)
+            .map(|q| {
+                // Keep concat unshared for zero-copy `mix_join`.
+                let u = joined
+                    .concat(&last)
+                    .reshape(self.shape([depth.clone(), Hidden.into()]));
+                let one = weights.slice(at, q, 1u64);
+                Slot::Plain(u.mix(at, &one.reshape(self.shape([depth.clone()]))))
+            })
+            .collect()
     }
 
     /// `x` plus its causal filter, scaled.
@@ -589,13 +665,13 @@ impl<E: ExpertSet> Run<'_, E> {
         l: usize,
         states: &States,
         h: &Tensor,
-        msgs: Option<&[Tensor; 4]>,
+        msgs: Option<&[Slot; 4]>,
     ) -> [Tensor; 3] {
         let (c, w) = (self.c, &self.w.layers[l]);
         let split = if c.global[l] { 3 } else { 1 };
         let x = match &w.attn_query {
             Some(query) => self.attn_res(states, h, query, split),
-            None => vec![h.clone()],
+            None => vec![Slot::Plain(h.clone())],
         };
         let normed = |i: usize, t: &Tensor| t.rms_norm(&w.norms[i.min(w.norms.len() - 1)], c.eps);
         let side = |i: usize| &x[i.min(x.len() - 1)];
@@ -605,10 +681,10 @@ impl<E: ExpertSet> Run<'_, E> {
                 normed(i, &gated)
             }),
             _ if x.len() == 1 => {
-                let one = normed(0, &x[0]);
+                let one = normed(0, &x[0].get(&self.lead));
                 [one.clone(), one.clone(), one]
             }
-            _ => [0, 1, 2].map(|i| normed(i, side(i))),
+            _ => [0, 1, 2].map(|i| normed(i, &side(i).get(&self.lead))),
         }
     }
 
@@ -618,7 +694,7 @@ impl<E: ExpertSet> Run<'_, E> {
         [v, l]: [usize; 2],
         states: &mut States,
         h: &mut Tensor,
-        msgs: Option<&[Tensor; 4]>,
+        msgs: Option<&[Slot; 4]>,
     ) {
         let (c, w) = (self.c, &self.w.layers[l]);
         let virt = self.step.map(|(_, virt)| &virt[v]);
@@ -634,10 +710,12 @@ impl<E: ExpertSet> Run<'_, E> {
             h.add(&a)
         };
         let [next] = self.m.composite(Composite::Moe, || {
-            let mut x = self.attn_res(states, &mid, &w.mlp_query, 1).remove(0);
-            if let (Some(m4), Some(ctrl)) = (msgs, &w.ctrl) {
-                x = ctrl[3].apply(&x, &m4[3], &self.lead, c.eps);
-            }
+            let x = self.attn_res(states, &mid, &w.mlp_query, 1).remove(0);
+            let x = if let (Some(m4), Some(ctrl)) = (msgs, &w.ctrl) {
+                ctrl[3].apply(&x, &m4[3], &self.lead, c.eps)
+            } else {
+                x.get(&self.lead)
+            };
             let out = self.moe(w, &x.rms_norm(&w.mlp_norm, c.eps));
             let ms = self.sconv(&w.mlp_sconv, virt.map(|s| &s.hist_m), &out);
             [mid.add(&ms)]
@@ -646,13 +724,13 @@ impl<E: ExpertSet> Run<'_, E> {
     }
 
     /// Every core layer's messages from the last pass.
-    fn messages(&self, states: &States, h: &Tensor) -> Vec<[Tensor; 4]> {
+    fn messages(&self, states: &States, h: &Tensor) -> Vec<[Slot; 4]> {
         let [main, kv] = self.w.cross_pass.as_ref().expect("looped");
         let u = self.stack(states, h);
         let n = 2 * self.c.core().len();
         let all = |w: &Linear| self.blend(&u, &u.matmul(w), n as u64);
         let (qm, kv) = (all(main), all(kv));
-        let four = |j: usize| [&qm[j], &kv[j], &kv[j + 1], &qm[j + 1]].map(Tensor::clone);
+        let four = |j: usize| [&qm[j], &kv[j], &kv[j + 1], &qm[j + 1]].map(Slot::clone);
         (0..n).step_by(2).map(four).collect()
     }
 
@@ -694,7 +772,10 @@ impl<E: ExpertSet> Run<'_, E> {
                 v += 1;
             }
         }
-        let x = self.attn_res(&states, &h, &w.output_query, 1).remove(0);
+        let x = self
+            .attn_res(&states, &h, &w.output_query, 1)
+            .remove(0)
+            .get(&self.lead);
         let mut logits = x.rms_norm(&w.norm, c.eps).unembed(&w.head);
         if c.unpadded_vocab < c.stack.vocab {
             logits = logits.slice(self.lead.len() as u32, 0u64, UNPADDED);

@@ -11,7 +11,7 @@ mod hadamard;
 mod l2_clip;
 mod log_scale;
 mod mask;
-mod mean;
+pub mod mean;
 mod neighbours;
 mod norm;
 mod radix;

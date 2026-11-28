@@ -6,3 +6,143 @@ mod add_rms_norm_test;
 pub(crate) mod lane_norm;
 pub(crate) mod layer_norm;
 pub(crate) mod rms_norm;
+
+use crate::AHEAD;
+use tessera_graph::{Op, View};
+use tessera_lower::form::{Load as Stored, plain};
+use tessera_lower::{Knobs, T, Term, Tree};
+
+/// SIMD groups sharing one wide row in block mode.
+pub(crate) const WARPS: u32 = 8;
+
+/// Maximum SIMD groups sharing one wide row.
+pub(crate) const MAX_WARPS: u32 = 16;
+
+/// Minimum width to split across a whole block.
+pub(crate) const BLOCK_MIN: usize = 512;
+
+/// Minimum width that prefers block mode for prefill batches.
+const WIDE_BLOCK_MIN: usize = 1024;
+
+/// Minimum width that widens block mode to 16 warps.
+const WIDE_WARPS_MIN: usize = 4096;
+
+/// Maximum rows where narrow block-wide RMS norm wins.
+pub(crate) const BLOCK_ROWS: usize = 16;
+
+/// Maximum wide trips held in registers across passes.
+pub(crate) const CACHE_TRIPS: u32 = 8;
+
+/// Tunable shape parameters for row RMS norm kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RowCfg {
+    pub warps: u32,
+    pub wide_warps: u32,
+    pub block_min: usize,
+    pub wide_block_min: usize,
+    pub wide_warps_min: usize,
+    pub block_rows: usize,
+    pub wide_block_rows: Option<usize>,
+    pub cache_trips: u32,
+    pub ahead: u32,
+}
+
+impl Default for RowCfg {
+    fn default() -> Self {
+        Self {
+            warps: WARPS,
+            wide_warps: MAX_WARPS,
+            block_min: BLOCK_MIN,
+            wide_block_min: WIDE_BLOCK_MIN,
+            wide_warps_min: WIDE_WARPS_MIN,
+            block_rows: BLOCK_ROWS,
+            wide_block_rows: None,
+            cache_trips: CACHE_TRIPS,
+            ahead: AHEAD,
+        }
+    }
+}
+
+impl RowCfg {
+    /// Reads shape knobs for `kernel`, keeping defaults when unset.
+    pub(crate) fn of(knobs: &Knobs, kernel: &str) -> Self {
+        let mut cfg = Self::default();
+        if let Some(v) = knobs.get(kernel, "warps") {
+            cfg.warps = v as u32;
+        }
+        if let Some(v) = knobs.get(kernel, "wide_warps") {
+            cfg.wide_warps = v as u32;
+        }
+        if let Some(v) = knobs.get(kernel, "block_min") {
+            cfg.block_min = v;
+        }
+        if let Some(v) = knobs.get(kernel, "wide_block_min") {
+            cfg.wide_block_min = v;
+        }
+        if let Some(v) = knobs.get(kernel, "wide_warps_min") {
+            cfg.wide_warps_min = v;
+        }
+        if let Some(v) = knobs.get(kernel, "block_rows") {
+            cfg.block_rows = v;
+        }
+        if let Some(v) = knobs.get(kernel, "wide_block_rows") {
+            cfg.wide_block_rows = Some(v);
+        }
+        if let Some(v) = knobs.get(kernel, "cache_trips") {
+            cfg.cache_trips = v as u32;
+        }
+        if let Some(v) = knobs.get(kernel, "ahead") {
+            cfg.ahead = v as u32;
+        }
+        cfg
+    }
+
+    pub(crate) fn warps(self, width: usize) -> u32 {
+        if width >= self.wide_warps_min {
+            self.wide_warps
+        } else {
+            self.warps
+        }
+    }
+
+    pub(crate) fn use_block(self, rows: usize, width: usize) -> bool {
+        (rows <= self.block_rows && width >= self.block_min)
+            || (width >= self.wide_block_min && self.wide_block_rows.is_none_or(|cap| rows <= cap))
+    }
+}
+
+/// Peels an unshared `Reshape -> Slice` per row.
+pub(crate) fn peel_row_slice(
+    tree: &Tree,
+    mut t: T,
+    rows: usize,
+    width: usize,
+    form: &dyn Stored,
+) -> Option<(T, usize, usize)> {
+    while !tree.root(t) && matches!(tree.node(t).term, Term::Op(Op::View(View::Reshape(_)))) {
+        t = tree.node(t).args[0];
+    }
+    if tree.root(t) {
+        return None;
+    }
+    let Term::Op(Op::View(View::Slice { axis, start, .. })) = &tree.node(t).term else {
+        return None;
+    };
+    let a = *axis as usize;
+    if tree.node(t).shape.get(a).copied() != Some(1) {
+        return None;
+    }
+    let q = tree.eval(start)? as usize;
+    let src_id = tree.node(t).args[0];
+    let src = tree.node(src_id);
+    if plain(src.form).name() != form.name() {
+        return None;
+    }
+    let outer: usize = src.shape[..a].iter().product();
+    let q_cnt = src.shape[a];
+    let inner: usize = src.shape[a + 1..].iter().product();
+    if outer != rows || inner != width || q_cnt <= 1 || q >= q_cnt {
+        return None;
+    }
+    Some((src_id, q_cnt * width, q * width))
+}
