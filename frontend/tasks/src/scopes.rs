@@ -170,8 +170,14 @@ impl Curve {
         let want = || {
             format!("{s:?}: want mult:base:min:cap, mult 0-100, base 1-10, min 1-4096, cap 0-100")
         };
-        let parts: Vec<&str> = s.split(':').map(str::trim).collect();
-        let [mult, base, min, cap] = parts[..] else {
+        let mut parts = s.split(':').map(str::trim);
+        let (Some(mult), Some(base), Some(min), Some(cap), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
             return Err(want());
         };
         let num = |v: &str, lo: f32, hi: f32| match v.parse::<f32>() {
@@ -267,27 +273,31 @@ fn sequence(s: Sequence) -> Term {
 
 /// The program for one answer of up to `max_tokens`.
 fn program(penalties: Penalties, thinking: Thinking, marks: Marks, max_tokens: usize) -> Program {
-    let mut moves = Vec::new();
-    let mut step = |from, ids: &Option<Vec<u32>>, to| {
-        let ids = ids.clone();
-        moves.extend(ids.map(|ids| Move { from, ids, to }));
+    let boost_id = marks
+        .think_close
+        .as_deref()
+        .and_then(|v| v.first().copied());
+    let mut moves = Vec::with_capacity(4);
+    let mut step = |from, ids: Option<Vec<u32>>, to| {
+        if let Some(ids) = ids {
+            moves.push(Move { from, ids, to });
+        }
     };
-    step(THINKING, &marks.think_close, ANSWER);
-    step(ANSWER, &marks.think_open, THINKING);
-    step(ANSWER, &marks.call_open, TOOL);
-    step(TOOL, &marks.call_close, ANSWER);
+    step(THINKING, marks.think_close, ANSWER);
+    step(ANSWER, marks.think_open, THINKING);
+    step(ANSWER, marks.call_open, TOOL);
+    step(TOOL, marks.call_close, ANSWER);
     let p = penalties;
-    let mut terms = vec![
-        Term::Count {
-            presence: vec![p.presence, p.presence + thinking.presence, 0.0],
-            frequency: vec![p.frequency, p.frequency + thinking.frequency, 0.0],
-        },
-        Term::Repeat {
-            repetition: vec![p.repetition, p.repetition, 1.0],
-        },
-    ];
+    let mut terms = Vec::with_capacity(4);
+    terms.push(Term::Count {
+        presence: vec![p.presence, p.presence + thinking.presence, 0.0],
+        frequency: vec![p.frequency, p.frequency + thinking.frequency, 0.0],
+    });
+    terms.push(Term::Repeat {
+        repetition: vec![p.repetition, p.repetition, 1.0],
+    });
     // A longer think end raises only its first id.
-    if let (Some(b), Some(&id)) = (thinking.boost, marks.think_close.iter().flatten().next()) {
+    if let (Some(b), Some(id)) = (thinking.boost, boost_id) {
         terms.push(Term::Ramp {
             id,
             scope: THINKING,
@@ -300,13 +310,36 @@ fn program(penalties: Penalties, thinking: Thinking, marks: Marks, max_tokens: u
 }
 
 #[derive(Clone)]
+struct Close {
+    last: u32,
+    prefix: Vec<u32>,
+}
+
+#[derive(Clone)]
 struct ToolGuide {
-    closes: Vec<Vec<u32>>,
-    max_close: usize,
+    closes: Vec<Close>,
     recent: Vec<u32>,
+    head: usize,
     prefix: Vec<u32>,
     pos: usize,
     forcing: bool,
+}
+
+impl ToolGuide {
+    /// Whether `token` finishes any close sequence in the ring.
+    fn closes_at(&self, token: u32) -> bool {
+        self.closes.iter().any(|c| {
+            if c.last != token || c.prefix.len() > self.head {
+                return false;
+            }
+            let mask = self.recent.len().saturating_sub(1);
+            c.prefix
+                .iter()
+                .rev()
+                .enumerate()
+                .all(|(i, &want)| self.recent[(self.head - 1 - i) & mask] == want)
+        })
+    }
 }
 
 impl Guide for ToolGuide {
@@ -320,13 +353,11 @@ impl Guide for ToolGuide {
 
     fn accept(&mut self, token: u32) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if !self.forcing {
-            self.recent.push(token);
-            if self.recent.len() > self.max_close {
-                let drop = self.recent.len() - self.max_close;
-                self.recent.drain(..drop);
-            }
-            if self.closes.iter().any(|c| self.recent.ends_with(c)) {
+            if self.closes_at(token) {
                 self.forcing = true;
+            } else if let Some(mask) = self.recent.len().checked_sub(1) {
+                self.recent[self.head & mask] = token;
+                self.head += 1;
             }
         } else if self.pos < self.prefix.len() {
             self.pos += 1;
@@ -368,22 +399,30 @@ pub(crate) fn tool_guide(
             "tool_choice",
         ));
     }
-    let closes: Vec<Vec<u32>> = if params.starts_thinking {
+    let closes: Vec<Close> = if params.starts_thinking {
         parser
             .markers()
             .think_close
             .into_iter()
-            .filter_map(|m| tokenizer.encode(m).ok().filter(|ids| !ids.is_empty()))
+            .filter_map(|m| {
+                let mut ids = tokenizer.encode(m).ok()?;
+                let last = ids.pop()?;
+                Some(Close { last, prefix: ids })
+            })
             .collect()
     } else {
         Vec::new()
     };
-    let max_close = closes.iter().map(Vec::len).max().unwrap_or(0);
+    let max_prefix = closes.iter().map(|c| c.prefix.len()).max().unwrap_or(0);
+    let ring = match max_prefix {
+        0 => 0,
+        n => n.next_power_of_two(),
+    };
     let forcing = closes.is_empty();
     Ok(Some(Box::new(ToolGuide {
         closes,
-        max_close,
-        recent: Vec::new(),
+        recent: vec![0; ring],
+        head: 0,
         prefix,
         pos: 0,
         forcing,

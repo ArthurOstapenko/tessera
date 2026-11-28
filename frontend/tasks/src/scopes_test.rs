@@ -127,4 +127,12 @@ fn tool_guide_forces_prefix() {
         g.accept(tok_id).unwrap();
         assert_eq!(g.allowed().unwrap(), next);
     }
+    let multi = cfg.replace("</think>", "<think> a </think>");
+    let mp = ResponseParser::from_config(&multi).unwrap();
+    let mut mg = tool_guide(mp.as_ref(), &tok, &think).unwrap().unwrap();
+    for tok_id in [0, 1, 0, 1, 0, 1, 0, 2] {
+        assert_eq!(mg.allowed().unwrap(), Allowed::Any);
+        mg.accept(tok_id).unwrap();
+    }
+    assert_eq!(mg.allowed().unwrap(), Allowed::One(3));
 }
