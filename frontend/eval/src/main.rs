@@ -2,6 +2,8 @@
 
 mod embed;
 mod forward;
+#[cfg(test)]
+mod forward_test;
 
 use serde::Serialize;
 use std::collections::BTreeMap;

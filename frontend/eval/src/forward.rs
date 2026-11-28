@@ -2,6 +2,7 @@
 
 use crate::Failure;
 use serde::Serialize;
+use std::cmp::Ordering;
 use std::path::Path;
 use std::time::Instant;
 use tessera_bundle::tokenize::hf::Hf;
@@ -92,22 +93,89 @@ fn pass(model: &mut Model, tokenizer: &Hf, ids: &[u32]) -> Result<Pass, Failure>
     let logits = out[0].floats()?;
     let vocab = logits.len() / ids.len();
     let last = &logits[logits.len() - vocab..];
-    let most = last.iter().fold(f32::MIN, |m, v| m.max(*v));
-    let total: f32 = last.iter().map(|v| (v - most).exp()).sum();
-    let mut order: Vec<usize> = (0..vocab).collect();
-    order.sort_by(|a, b| last[*b].total_cmp(&last[*a]));
-    let mut top = Vec::with_capacity(TOP);
-    for &id in &order[..TOP.min(vocab)] {
-        top.push(Pick {
+    let top = top_picks(last, TOP)
+        .into_iter()
+        .map(|(id, p)| Pick {
             id: id as u32,
             text: tokenizer.decode(&[id as u32]),
-            p: (last[id] - most).exp() / total,
-        });
-    }
+            p,
+        })
+        .collect();
     Ok(Pass {
         tokens: ids.len(),
         first_ms: ms[0],
         again_ms: ms[1],
         top,
     })
+}
+
+/// The `top` highest-logit ids and their softmax probabilities.
+pub(crate) fn top_picks(last: &[f32], top: usize) -> Vec<(usize, f32)> {
+    let k = top.min(last.len());
+    if k == 0 {
+        return Vec::new();
+    }
+    let most = max_f32(last);
+    let total: f32 = last.iter().map(|v| (v - most).exp()).sum();
+    let mut best: Vec<(usize, f32)> = Vec::with_capacity(k);
+    for (i, &v) in last.iter().enumerate().take(k) {
+        insert_top(&mut best, k, i, v);
+    }
+    let rest = &last[k..];
+    let (chunks, tail) = rest.as_chunks::<16>();
+    let mut base = k;
+    for chunk in chunks {
+        let cut = best[k - 1].1;
+        let all_lt = chunk.iter().fold(true, |ok, &v| ok & (v < cut));
+        if !all_lt {
+            for (j, &v) in chunk.iter().enumerate() {
+                insert_top(&mut best, k, base + j, v);
+            }
+        }
+        base += 16;
+    }
+    for (j, &v) in tail.iter().enumerate() {
+        insert_top(&mut best, k, base + j, v);
+    }
+    best.into_iter()
+        .map(|(id, v)| (id, (v - most).exp() / total))
+        .collect()
+}
+
+/// Inserts `(id, v)` into descending `best`, keeping earliest ties.
+#[inline]
+fn insert_top(best: &mut Vec<(usize, f32)>, k: usize, id: usize, v: f32) {
+    if best.len() < k {
+        let mut pos = best.len();
+        while pos > 0 && v.total_cmp(&best[pos - 1].1) == Ordering::Greater {
+            pos -= 1;
+        }
+        best.insert(pos, (id, v));
+        return;
+    }
+    if v.total_cmp(&best[k - 1].1) != Ordering::Greater {
+        return;
+    }
+    let mut pos = k - 1;
+    while pos > 0 && v.total_cmp(&best[pos - 1].1) == Ordering::Greater {
+        best[pos] = best[pos - 1];
+        pos -= 1;
+    }
+    best[pos] = (id, v);
+}
+
+/// Maximum over `xs`, seeded at `f32::MIN`.
+fn max_f32(xs: &[f32]) -> f32 {
+    let mut acc = [f32::MIN; 8];
+    let (chunks, tail) = xs.as_chunks::<8>();
+    for chunk in chunks {
+        for i in 0..8 {
+            acc[i] = acc[i].max(chunk[i]);
+        }
+    }
+    let mut most = acc.into_iter().fold(f32::MIN, f32::max);
+    for &v in tail {
+        most = most.max(v);
+    }
+    most
 }
