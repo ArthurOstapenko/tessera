@@ -31,16 +31,19 @@ pub(crate) struct Choice {
 /// One way a rule offers: its rule, then its kernels.
 pub(crate) type Way = (&'static str, Vec<&'static str>);
 
-/// A cover's reads of tree nodes.
+/// A cover's unique reads of tree nodes, in first-seen order.
 pub(crate) fn reads(drafts: &[Draft]) -> Vec<T> {
-    let node = |r: &Read| match r {
-        Read::Node(t) => Some(*t),
-        Read::Draft(_) | Read::Kept(_) => None,
-    };
-    drafts
-        .iter()
-        .flat_map(|d| d.reads.iter().filter_map(node))
-        .collect()
+    let mut seen = Vec::new();
+    for d in drafts {
+        for r in &d.reads {
+            if let Read::Node(t) = *r
+                && !seen.contains(&t)
+            {
+                seen.push(t);
+            }
+        }
+    }
+    seen
 }
 
 /// The outputs a cover writes, besides its own root.
