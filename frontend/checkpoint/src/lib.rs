@@ -28,8 +28,6 @@ mod pickle;
 #[cfg(test)]
 mod pickle_test;
 mod quant;
-#[cfg(test)]
-mod quant_test;
 mod st_write;
 mod torch;
 #[cfg(test)]
@@ -48,7 +46,7 @@ use std::path::Path;
 pub fn open(path: &Path, manifest: Option<&str>) -> Result<Box<dyn Offer>, Error> {
     if path.is_file() {
         return match path.extension().and_then(|e| e.to_str()) {
-            Some("safetensors") => Ok(Box::new(File::open(path)?)),
+            Some("safetensors") => quant::wrap_file(path, File::open(path)?),
             Some("pt" | "pth" | "bin") => Ok(Box::new(Torch::open(path)?)),
             _ => Ok(Box::new(Gguf::open(path)?)),
         };

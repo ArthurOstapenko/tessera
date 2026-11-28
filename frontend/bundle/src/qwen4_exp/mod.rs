@@ -6,6 +6,8 @@ use crate::names::Rule;
 use crate::parts::{Cut, Part, from_streamed};
 use serde::Deserialize;
 use std::error::Error;
+use std::path::{Path, PathBuf};
+use tessera_checkpoint::{Offer, Shards};
 use tessera_engine::PleConfig;
 use tessera_engine::qwen4_exp::{Config, Moe, RotatedMoe, program, stepper};
 use tessera_engine::qwen35::Mixing;
@@ -154,28 +156,65 @@ struct PleMeta {
     dim: usize,
 }
 
+/// Locates the on-disk PLE table from exlr8 or safetensors shards.
+fn ple_table(
+    dir: &Path,
+    ple: tessera_engine::qwen4_exp::Ple,
+    base: &str,
+) -> Result<(PathBuf, u64, Option<f32>, usize)> {
+    let heads = ple.heads as usize;
+    let stem = dir.join(format!("ple/exlr8-ple-L{:03}", ple.layer));
+    let bin = stem.with_extension("bin");
+    if bin.is_file() {
+        let meta = stem.with_extension("json");
+        let row_dim = match std::fs::read_to_string(&meta) {
+            Ok(text) => {
+                serde_json::from_str::<PleMeta>(&text)
+                    .map_err(|e| format!("{}: {e}", meta.display()))?
+                    .dim
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ple.dim as usize / heads.max(1),
+            Err(e) => return Err(format!("{}: {e}", meta.display()).into()),
+        };
+        return Ok((bin, 0, None, row_dim));
+    }
+    let shards = Shards::open(dir)?;
+    let table = format!("{base}.ngram_embedding.weight");
+    let (path, offset, _) = shards
+        .location(&table)
+        .ok_or_else(|| format!("missing PLE table {} and {table}", bin.display()))?;
+    let shape = shards
+        .shape(&table)
+        .ok_or_else(|| format!("missing {table}"))?;
+    let row_dim = *shape.get(1).ok_or_else(|| format!("{table} is not 2D"))?;
+    let dtype = shards.dtype(&table).unwrap_or("");
+    let fp8_scale = match dtype {
+        "BF16" => None,
+        "F8_E4M3" => {
+            let scale_name = format!("{base}.ngram_embedding.weight_scale");
+            let inv_name = format!("{base}.ngram_embedding.weight_scale_inv");
+            let vals = shards
+                .floats(&scale_name)
+                .or_else(|_| shards.floats(&inv_name))?;
+            let &s = vals
+                .first()
+                .ok_or_else(|| format!("empty scale for {table}"))?;
+            Some(s)
+        }
+        other => return Err(format!("unsupported PLE dtype {other} for {table}").into()),
+    };
+    Ok((path.to_path_buf(), offset, fp8_scale, row_dim))
+}
+
 /// The config's host PLE table and hash parameters, if any.
 pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
     let cfg = parse_config(ask.json, ask.sizes)?;
     let Some(ple) = cfg.ple else {
         return Ok(None);
     };
-    let stem = ask.dir.join(format!("ple/exlr8-ple-L{:03}", ple.layer));
-    let bin = stem.with_extension("bin");
-    if !bin.is_file() {
-        return Err(format!("missing PLE table {}", bin.display()).into());
-    }
     let heads = ple.heads as usize;
-    let meta = stem.with_extension("json");
-    let row_dim = match std::fs::read_to_string(&meta) {
-        Ok(text) => {
-            serde_json::from_str::<PleMeta>(&text)
-                .map_err(|e| format!("{}: {e}", meta.display()))?
-                .dim
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ple.dim as usize / heads.max(1),
-        Err(e) => return Err(format!("{}: {e}", meta.display()).into()),
-    };
+    let base = format!("{LM}.layers.{}.ple.ple_embedding", ple.layer);
+    let (path, data_offset, fp8_scale, row_dim) = ple_table(ask.dir, ple, &base)?;
     if row_dim * heads != ple.dim as usize {
         let dim = ple.dim;
         return Err(format!("PLE rows of {row_dim} over {heads} heads do not make {dim}").into());
@@ -183,7 +222,6 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
     let Weights::Streamed(release) = weights else {
         return Err("PLE hash parameters need the open release".into());
     };
-    let base = format!("{LM}.layers.{}.ple.ple_embedding", ple.layer);
     let read = |field: &str, want: usize| -> Result<Vec<i64>> {
         let v = release.i64s(&format!("{base}.{field}"))?;
         if v.len() != want {
@@ -192,7 +230,9 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
         Ok(v)
     };
     Ok(Some(PleConfig {
-        path: bin,
+        path,
+        data_offset,
+        fp8_scale,
         eos_token: cfg.eos_token,
         multipliers: read("layer_multipliers", ple.dilation as usize)?,
         offsets: read("ngram_heads_offsets", heads)?,

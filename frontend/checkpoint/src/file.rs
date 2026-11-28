@@ -201,6 +201,16 @@ impl File {
         self.entries.get(name).map(|e| e.dtype.as_str())
     }
 
+    /// Disk path, file byte offset and byte length of `name`.
+    pub(crate) fn location(&self, name: &str) -> Option<(&Path, u64, u64)> {
+        let e = self.entries.get(name)?;
+        let Backing::Disk(disk) = &self.backing else {
+            return None;
+        };
+        let [start, end] = e.data_offsets;
+        Some((disk.path(), self.data + start, end - start))
+    }
+
     /// Whether `name` holds two-byte floats, read as their form.
     pub fn is_half(&self, name: &str) -> bool {
         self.entries.get(name).is_some_and(|e| half(&e.dtype))
@@ -401,17 +411,21 @@ impl Shards {
         found.ok_or_else(|| Error::Missing(name.into()))
     }
 
-    #[cfg(test)]
     pub(crate) fn from_files(files: Vec<File>) -> Self {
         Self(files)
     }
 
-    pub(crate) fn shape(&self, name: &str) -> Option<&[usize]> {
+    pub fn shape(&self, name: &str) -> Option<&[usize]> {
         self.holding(name).ok()?.shape(name)
     }
 
-    pub(crate) fn dtype(&self, name: &str) -> Option<&str> {
+    pub fn dtype(&self, name: &str) -> Option<&str> {
         self.holding(name).ok()?.dtype(name)
+    }
+
+    /// Disk path, file byte offset and byte length of `name`.
+    pub fn location(&self, name: &str) -> Option<(&Path, u64, u64)> {
+        self.holding(name).ok()?.location(name)
     }
 
     pub(crate) fn bytes_at(

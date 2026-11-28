@@ -10,7 +10,7 @@ use std::io::Write;
 use tessera_engine::comm::Sockets;
 use tessera_engine::qwen4_exp::{Config, Moe, program, stepper};
 use tessera_engine::{
-    Batch, Bf16, Engine, Event, Fair, Penalties, PleConfig, PleStore, Request, Row, Settings,
+    Batch, Bf16, E4M3, Engine, Event, Fair, Penalties, PleConfig, PleStore, Request, Row, Settings,
     Speculate, Steps, Tensor,
 };
 use tessera_models::dflash::{self, TargetSpec};
@@ -32,6 +32,8 @@ fn make_ple_table() -> (std::path::PathBuf, PleConfig) {
     f.write_all(&bytes).unwrap();
     let cfg = PleConfig {
         path: path.clone(),
+        data_offset: 0,
+        fp8_scale: None,
         eos_token: 15,
         multipliers: vec![100003, 200003, 300007],
         offsets: (0..16).map(|h| h * 8).collect(),
@@ -154,6 +156,36 @@ fn ple_slot_reuse() {
     reused.fill(&[row(0, 3, 0)], 1).unwrap();
     let got = reused.fill(&fresh, 2).unwrap();
     assert_eq!(got.floats().unwrap(), want.floats().unwrap());
+    // FP8 E4M3 PLE table read at a non-zero file offset.
+    let dir = tessera_testkit::scratch(&format!("{}-ple-fp8", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fp8_path = dir.join("ple_fp8.bin");
+    let mut raw = vec![0xAAu8; 32];
+    for r in 0..128usize {
+        raw.push(E4M3::from((r % 16) as f32 * 0.25).0);
+    }
+    std::fs::write(&fp8_path, &raw).unwrap();
+    let fp8_cfg = PleConfig {
+        path: fp8_path.clone(),
+        data_offset: 32,
+        fp8_scale: Some(0.5),
+        eos_token: 15,
+        multipliers: vec![100003, 200003, 300007],
+        offsets: (0..16).map(|h| h * 8).collect(),
+        vocab_sizes: vec![8; 16],
+        row_dim: 1,
+        cache_rows: 32,
+    };
+    let mut store = PleStore::open(fp8_cfg).unwrap();
+    let mut ids = [0u64; 16];
+    store.hash_token(&[5], &mut ids);
+    let out = store.fill(&[row(0, 5, 0)], 1).unwrap();
+    let expected: Vec<f32> = ids
+        .iter()
+        .map(|&id| f32::from(E4M3(raw[32 + id as usize])) * 0.5)
+        .collect();
+    assert_eq!(out.floats().unwrap(), expected);
+    let _ = std::fs::remove_file(fp8_path);
 }
 
 #[test]

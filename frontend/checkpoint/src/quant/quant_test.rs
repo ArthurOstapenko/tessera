@@ -122,6 +122,14 @@ fn parses_quant_schemes() {
         Scheme::parse(r#"{"quantization_config":{"quant_method":"compressed-tensors"}}"#),
         Some(Scheme::Mixed)
     );
+    assert_eq!(
+        Scheme::parse_hf_quant(r#"{"quantization":{"quant_algo":"MIXED_PRECISION"}}"#),
+        Some(Scheme::Mixed)
+    );
+    assert_eq!(
+        Scheme::parse_hf_quant(r#"{"quantization":{"quant_algo":"NVFP4"}}"#),
+        Some(Scheme::NvFp4)
+    );
     assert_eq!(Scheme::parse(r#"{"hidden_size":64}"#), None);
 }
 
@@ -253,5 +261,75 @@ fn fp8_parallel_matches_scalar() {
     assert_eq!(offer.packed("w.weight").unwrap(), bf16_bytes(&want));
     let sub = offer.packed_rows("w.weight", (125, 135)).unwrap();
     assert_eq!(sub, bf16_bytes(&want[125 * cols..260 * cols]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Stages fused 3D NVFP4 experts, bare `down_proj` and aux scales.
+fn stage_fused_modelopt() -> (PathBuf, Vec<f32>, Vec<f32>) {
+    let e0: Vec<f32> = (0..64).map(|i| (i as f32 - 20.0) * 0.04).collect();
+    let e1: Vec<f32> = (0..64).map(|i| (i as f32 - 40.0) * 0.09).collect();
+    let (p0, p1) = (block::NVFP4.pack(&e0), block::NVFP4.pack(&e1));
+    let (h0, s0, c0) = split_blocks(&p0, 4, 1, 8);
+    let (h1, s1, c1) = split_blocks(&p1, 4, 1, 8);
+    let (mut c, mut s, mut h) = (c0, s0, h0);
+    c.extend(c1);
+    s.extend(s1);
+    h.extend(h1);
+    let mx = block::MXFP8.pack(&e0);
+    let (_, mx_s, mx_c) = split_blocks(&mx, 0, 1, 32);
+    let aux = 1.0f32.to_le_bytes().to_vec();
+    let cfg = r#"{"quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4"}}"#;
+    let dir = stage_dir(
+        "fused_modelopt",
+        Some(cfg),
+        &[
+            spec("m.experts.gate_up_proj", "U8", &[2, 4, 8], c.clone()),
+            spec(
+                "m.experts.gate_up_proj_scale",
+                "F8_E4M3",
+                &[2, 4, 1],
+                s.clone(),
+            ),
+            spec("m.experts.gate_up_proj_scale_2", "F32", &[2], h.clone()),
+            spec("m.experts.down_proj", "U8", &[2, 4, 8], c),
+            spec("m.experts.down_proj_scale", "F8_E4M3", &[2, 4, 1], s),
+            spec("m.experts.down_proj_scale_2", "F32", &[2], h),
+            spec("m.attn.weight", "F8_E4M3", &[2, 32], mx_c),
+            spec("m.attn.weight_scale", "F8_E8M0", &[2, 1], mx_s),
+            spec("m.attn.input_scale", "F32", &[], aux),
+        ],
+    );
+    (dir, e0, e1)
+}
+
+#[test]
+fn splits_modelopt_experts() {
+    let (dir, e0, e1) = stage_fused_modelopt();
+    let offer = crate::open(&dir.join("model.safetensors"), None).unwrap();
+    let slices = offer.slices();
+    let shape = |n: &str| slices.iter().find(|x| x.name == n).unwrap().shape.clone();
+    assert!(!slices.iter().any(|s| s.name == "m.attn.input_scale"));
+    assert_eq!(shape("m.experts.gate_proj.weight"), [2, 2, 16]);
+    assert_eq!(shape("m.experts.up_proj.weight"), [2, 2, 16]);
+    assert_eq!(shape("m.experts.down_proj.weight"), [2, 4, 16]);
+    assert_eq!(
+        slices
+            .iter()
+            .find(|s| s.name == "m.attn.weight")
+            .unwrap()
+            .stored,
+        Stored::Form(&block::MXFP8)
+    );
+    let up_e1 = offer
+        .packed_axis("m.experts.up_proj.weight", 0, (1, 1))
+        .unwrap();
+    let want_e1 = block::NVFP4.unpack_all(&block::NVFP4.pack(&e1))[32..64].to_vec();
+    assert_eq!(block::NVFP4.unpack_all(&up_e1), want_e1);
+    let gate_all = offer.floats("m.experts.gate_proj.weight").unwrap();
+    let want_g0 = &block::NVFP4.unpack_all(&block::NVFP4.pack(&e0))[..32];
+    let want_g1 = &block::NVFP4.unpack_all(&block::NVFP4.pack(&e1))[..32];
+    for (&got, &exp) in gate_all.iter().zip(want_g0.iter().chain(want_g1)) {
+        assert!((got - exp).abs() <= 0.1, "{got} vs {exp}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

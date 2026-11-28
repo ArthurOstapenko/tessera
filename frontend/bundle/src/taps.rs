@@ -5,14 +5,14 @@ use crate::tokenize::hf::Hf;
 use crate::{Overrides, Stream, Template, Weights, config, numbered, pins};
 use std::error::Error;
 use std::path::Path;
-use tessera_checkpoint::Shards;
+use tessera_checkpoint::Offer;
 use tessera_engine::{Graph, Pins, Weight};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 struct TappedStream {
     graph: Graph,
-    shards: Shards,
+    offer: Box<dyn Offer>,
 }
 
 impl Stream for TappedStream {
@@ -21,7 +21,7 @@ impl Stream for TappedStream {
         shares: &dyn Fn(u32) -> Option<(u32, usize, usize)>,
         take: &mut dyn FnMut(u32, Weight) -> Result<()>,
     ) -> Result<()> {
-        numbered(&self.graph, &self.shards, &[], shares, take)
+        numbered(&self.graph, &*self.offer, &[], shares, take)
     }
 }
 
@@ -57,11 +57,11 @@ pub fn tapped(
     }
     config.stack.layers = deepest;
     let graph = (family(&arch)?.taps)(&config, layers);
-    let shards = Shards::open(dir)?;
-    let pins = pins(&graph, &shards, deepest, &[])?;
+    let offer = crate::offer(dir, None)?;
+    let pins = pins(&graph, &*offer, deepest, &[])?;
     let weights = Weights::Streamed(Box::new(TappedStream {
         graph: graph.clone(),
-        shards,
+        offer,
     }));
     let tokenizer = Hf::open(&words.join("tokenizer.json"))?;
     let template = Template::load(words)?.ok_or("no chat template")?;

@@ -99,6 +99,10 @@ impl Disk {
         }
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Fills `into` from `at`, single-stream on remote macOS mounts.
     pub(crate) fn read(&self, at: u64, into: &mut [u8], reads: Reads) -> io::Result<()> {
         let direct = match reads {

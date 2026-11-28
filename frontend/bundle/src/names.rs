@@ -273,9 +273,21 @@ pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Cla
                     .map(|(s, _)| s);
                 preferred(r.part, found.collect())
             };
-            // `{}` stands for each matrix of a set, stacked in order.
+            // `{}` names a matrix set or one stacked tensor.
             if stem.contains("{}") {
-                match parts(want.as_ref(), &stem, named) {
+                let claim = parts(want.as_ref(), &stem, named).or_else(|| {
+                    let flat = stem
+                        .strip_suffix(".{}")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| stem.replace(".{}.", "."));
+                    let s = *named(&flat).first()?;
+                    shaped(want.as_ref(), s).then(|| Claim {
+                        name: s.name.clone(),
+                        rows: None,
+                        parts: Vec::new(),
+                    })
+                });
+                match claim {
                     Some(c) => out.push(c),
                     None => failed.missing.push(r.text),
                 }
