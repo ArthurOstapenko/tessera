@@ -6,6 +6,8 @@
 #  - each PR that changes a file that another ranked PR or a given PR
 #    changes
 #  - each given PR that is open
+# Landing PRs do not block each other, so a file that two landing PRs
+# change lists neither.
 # A PR with more files than one page counts as one that changes every
 # file.
 # Usage: tier-affected.sh <tier-ranks.sh output> [<pr number>...]
@@ -17,6 +19,7 @@ retry=tools/scripts/gh-retry.sh
 tmp=$(mktemp -d)
 
 awk '$1 != "exempt" { print $3 }' "$ranks" | jq -R 'tonumber' | jq -s . >"$tmp/ranked"
+awk '$7 == "landing" { print $3 }' "$ranks" | jq -R 'tonumber' | jq -s . >"$tmp/landing"
 printf '%s\n' "$@" | jq -R 'select(. != "") | tonumber' | jq -s . >"$tmp/given"
 
 $retry graphql gh api graphql --paginate -F owner="${GITHUB_REPOSITORY%/*}" \
@@ -57,13 +60,15 @@ for n in "$@"; do
 done
 
 jq -r --slurpfile ranked "$tmp/ranked" --slurpfile given "$tmp/given" \
-    --slurpfile closed "$tmp/closed" '
+    --slurpfile landing "$tmp/landing" --slurpfile closed "$tmp/closed" '
     . as $open
     | [$open[] | select(.number | IN($ranked[0][], $given[0][]))] + $closed[0]
     | . as $keys
     | $open[]
     | . as $pr
+    | ($pr.number | IN($landing[0][])) as $mine
     | select(.failed or (.number | IN($given[0][])) or any($keys[];
-        .number != $pr.number and (.every or $pr.every or
+        .number != $pr.number and ($mine and (.number | IN($landing[0][])) | not) and
+        (.every or $pr.every or
             any(.files[]; IN($pr.files[])))))
     | .head' "$tmp/open"
