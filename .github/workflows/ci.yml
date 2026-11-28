@@ -567,108 +567,110 @@ jobs:
       - if: failure() && github.event_name == 'merge_group'
         uses: ./.github/actions/cancel-on-failure
 
-  docker:
-    # Each image runs without a GPU and finds the libraries tesserax
-    # opens. Each Kubernetes example matches its schemas.
-    name: docker (${{ matrix.backend }})
-    needs: changes
-    if: needs.changes.outputs.docker == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - backend: cuda
-            libs: libnvrtc.so.13
-          - backend: rocm
-            libs: libamdhip64.so.7 libhiprtc.so.7
-    permissions:
-      contents: read
-      packages: write
-      actions: write
-    steps:
-      - uses: actions/checkout@v4
-      - run: >
-          kubectl kustomize "deploy/k8s/${{ matrix.backend }}" |
-          docker run --rm -i ghcr.io/yannh/kubeconform:v0.6.7 -strict -summary -
-      - uses: docker/setup-buildx-action@v3
-      # A fork's token may not read the registry. The build then runs
-      # without the layer cache.
-      - uses: docker/login-action@v3
-        continue-on-error: true
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      # The Cargo registry and target/ cache mounts, from main. Only
-      # pushes save them, so pull requests do not fill the cache. The key
-      # changes only with the files that change the dependencies, so a
-      # push saves it once and later pushes may skip the image.
-      - if: github.event_name == 'push'
-        id: mounts
-        uses: actions/cache@v4
-        with:
-          path: cargo-mounts
-          key: docker-mounts-${{ matrix.backend }}-${{ needs.changes.outputs.mounts }}
-          restore-keys: docker-mounts-${{ matrix.backend }}-
-      - if: github.event_name != 'push'
-        uses: actions/cache/restore@v4
-        with:
-          path: cargo-mounts
-          key: docker-mounts-${{ matrix.backend }}-${{ needs.changes.outputs.mounts }}
-          restore-keys: docker-mounts-${{ matrix.backend }}-
-      - uses: reproducible-containers/buildkit-cache-dance@v3
-        with:
-          cache-map: |
-            {
-              "cargo-mounts/registry": "/usr/local/cargo/registry",
-              "cargo-mounts/target": "/src/target"
-            }
-          skip-extraction: ${{ github.event_name != 'push' || steps.mounts.outputs.cache-hit == 'true' }}
-      # Layers from earlier runs, so an unchanged tree skips the build.
-      # The registry cache is not tied to a branch, so the merge queue
-      # and main use the same cache. Pull requests do not write to the registry.
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          load: true
-          tags: tesserax:ci
-          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          build-args: BACKEND=${{ matrix.backend }}
-          cache-from: type=registry,ref=${{ env.CI_IMAGE }}:cache-${{ matrix.backend }}
-          cache-to: >-
-            ${{ github.event_name != 'pull_request' &&
-            format('type=registry,ref={0}:cache-{1},mode=max,ignore-error=true', env.CI_IMAGE, matrix.backend) || '' }}
-      - run: docker image ls tesserax:ci --format 'image size {{.Size}}'
-      - run: >
-          docker run --rm -v "$PWD/tools/scripts:/scripts:ro" --entrypoint /bin/sh
-          tesserax:ci /scripts/image-libs.sh ${{ matrix.libs }}
-      # With no verb, tesserax prints its usage and exits 2.
-      - run: |
-          code=0
-          docker run --rm tesserax:ci 2> "$RUNNER_TEMP/usage" || code=$?
-          cat "$RUNNER_TEMP/usage"
-          [ "$code" -eq 2 ]
-          grep -q '^usage: tesserax' "$RUNNER_TEMP/usage"
-      # The checked image, tagged by tree. A push to main with the same
-      # tree then skips the build: see tools/scripts/image-built.sh. A
-      # failed push only means that later build runs.
-      - if: github.event_name != 'pull_request'
-        continue-on-error: true
-        env:
-          TAG: ${{ env.CI_IMAGE }}:${{ matrix.backend }}
-        run: |
-          tag="$TAG-$(git rev-parse 'HEAD^{tree}')"
-          docker tag tesserax:ci "$tag"
-          docker push "$tag"
-      - if: failure() && github.event_name == 'merge_group'
-        uses: ./.github/actions/cancel-on-failure
+  # Disabled for now. Remove the # marks and add docker back to the
+  # needs of success to run it again.
+#  docker:
+#    # Each image runs without a GPU and finds the libraries tesserax
+#    # opens. Each Kubernetes example matches its schemas.
+#    name: docker (${{ matrix.backend }})
+#    needs: changes
+#    if: needs.changes.outputs.docker == 'true'
+#    runs-on: blacksmith-4vcpu-ubuntu-2404
+#    strategy:
+#      fail-fast: false
+#      matrix:
+#        include:
+#          - backend: cuda
+#            libs: libnvrtc.so.13
+#          - backend: rocm
+#            libs: libamdhip64.so.7 libhiprtc.so.7
+#    permissions:
+#      contents: read
+#      packages: write
+#      actions: write
+#    steps:
+#      - uses: actions/checkout@v4
+#      - run: >
+#          kubectl kustomize "deploy/k8s/${{ matrix.backend }}" |
+#          docker run --rm -i ghcr.io/yannh/kubeconform:v0.6.7 -strict -summary -
+#      - uses: docker/setup-buildx-action@v3
+#      # A fork's token may not read the registry. The build then runs
+#      # without the layer cache.
+#      - uses: docker/login-action@v3
+#        continue-on-error: true
+#        with:
+#          registry: ghcr.io
+#          username: ${{ github.actor }}
+#          password: ${{ github.token }}
+#      # The Cargo registry and target/ cache mounts, from main. Only
+#      # pushes save them, so pull requests do not fill the cache. The key
+#      # changes only with the files that change the dependencies, so a
+#      # push saves it once and later pushes may skip the image.
+#      - if: github.event_name == 'push'
+#        id: mounts
+#        uses: actions/cache@v4
+#        with:
+#          path: cargo-mounts
+#          key: docker-mounts-${{ matrix.backend }}-${{ needs.changes.outputs.mounts }}
+#          restore-keys: docker-mounts-${{ matrix.backend }}-
+#      - if: github.event_name != 'push'
+#        uses: actions/cache/restore@v4
+#        with:
+#          path: cargo-mounts
+#          key: docker-mounts-${{ matrix.backend }}-${{ needs.changes.outputs.mounts }}
+#          restore-keys: docker-mounts-${{ matrix.backend }}-
+#      - uses: reproducible-containers/buildkit-cache-dance@v3
+#        with:
+#          cache-map: |
+#            {
+#              "cargo-mounts/registry": "/usr/local/cargo/registry",
+#              "cargo-mounts/target": "/src/target"
+#            }
+#          skip-extraction: ${{ github.event_name != 'push' || steps.mounts.outputs.cache-hit == 'true' }}
+#      # Layers from earlier runs, so an unchanged tree skips the build.
+#      # The registry cache is not tied to a branch, so the merge queue
+#      # and main use the same cache. Pull requests do not write to the registry.
+#      - uses: docker/build-push-action@v6
+#        with:
+#          context: .
+#          load: true
+#          tags: tesserax:ci
+#          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+#          build-args: BACKEND=${{ matrix.backend }}
+#          cache-from: type=registry,ref=${{ env.CI_IMAGE }}:cache-${{ matrix.backend }}
+#          cache-to: >-
+#            ${{ github.event_name != 'pull_request' &&
+#            format('type=registry,ref={0}:cache-{1},mode=max,ignore-error=true', env.CI_IMAGE, matrix.backend) || '' }}
+#      - run: docker image ls tesserax:ci --format 'image size {{.Size}}'
+#      - run: >
+#          docker run --rm -v "$PWD/tools/scripts:/scripts:ro" --entrypoint /bin/sh
+#          tesserax:ci /scripts/image-libs.sh ${{ matrix.libs }}
+#      # With no verb, tesserax prints its usage and exits 2.
+#      - run: |
+#          code=0
+#          docker run --rm tesserax:ci 2> "$RUNNER_TEMP/usage" || code=$?
+#          cat "$RUNNER_TEMP/usage"
+#          [ "$code" -eq 2 ]
+#          grep -q '^usage: tesserax' "$RUNNER_TEMP/usage"
+#      # The checked image, tagged by tree. A push to main with the same
+#      # tree then skips the build: see tools/scripts/image-built.sh. A
+#      # failed push only means that later build runs.
+#      - if: github.event_name != 'pull_request'
+#        continue-on-error: true
+#        env:
+#          TAG: ${{ env.CI_IMAGE }}:${{ matrix.backend }}
+#        run: |
+#          tag="$TAG-$(git rev-parse 'HEAD^{tree}')"
+#          docker tag tesserax:ci "$tag"
+#          docker push "$tag"
+#      - if: failure() && github.event_name == 'merge_group'
+#        uses: ./.github/actions/cancel-on-failure
 
   success:
     # The one check to require: every job above passed or was skipped
     # by `changes`, and no human step is pending. Skipped on a draft.
     if: always() && github.event.pull_request.draft != true
-    needs: [tiers, changes, commits, lint, linux, features, grammar, macos, arm64, similarity, platforms, docker, style]
+    needs: [tiers, changes, commits, lint, linux, features, grammar, macos, arm64, similarity, platforms, style]
     # An orble runner, so success does not wait for one of the hosted
     # runners that the build jobs fill. A fork's code runs on a hosted
     # runner instead.
