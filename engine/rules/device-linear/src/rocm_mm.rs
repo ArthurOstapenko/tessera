@@ -11,18 +11,11 @@ use tessera_device::{Backend, flatten_for};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, ByBackend, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
+    Arg, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
 };
 
 const ROCM_LINEAR: &str = include_str!("rocm_linear.cu");
 const MM_THREADS: usize = 128;
-
-pub(crate) fn rocm_source(text: &'static str, entry: &'static str) -> Source {
-    Source::Fixed {
-        text: ByBackend(["", "", text]),
-        entry,
-    }
-}
 
 pub(crate) fn rocm_needs(group_bytes: usize, group_threads: usize, tile: bool) -> Needs {
     Needs {
@@ -130,7 +123,7 @@ impl RocmGemvKind {
     emits = f32_only,
     needs = rocm_needs(self.kind.smem(), self.kind.threads(), false),
     order = Order::PerConfig,
-    source = rocm_source(rocm_linear_source(), self.kind.entry()),
+    source = Source::rocm(rocm_linear_source(), self.kind.entry()),
     launches = gemv_launches,
     shape = Shape::Grid { across: self.kind.groups(self.n), down: 1, threads: self.kind.threads() },
     load = gemv_load,
@@ -295,7 +288,7 @@ impl RocmMmForm {
         true,
     ),
     order = Order::PerConfig,
-    source = rocm_source(
+    source = Source::rocm(
         rocm_linear_source(),
         self.kind.entry(mm_bm(self.kind, self.m, self.n), self.ks > 1),
     ),

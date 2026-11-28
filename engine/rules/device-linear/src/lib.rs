@@ -18,7 +18,7 @@ mod stacked_test;
 use epi::{Epi, epi_accepts, epi_args, match_cuda_site, pick_divisor, push_epi_reads};
 pub(crate) use epi::{cuda_needs, io_defs, trip, weight_io_accepts, weight_x_accepts, x_accepts};
 use gemv::{propose_gemv, why_gemv};
-pub(crate) use rocm_mm::{rocm_needs, rocm_source};
+pub(crate) use rocm_mm::rocm_needs;
 use stacked::check_stacked;
 use tessera_device::{Backend, Options, flatten};
 pub(crate) use tessera_device::{CUDA_LACKS, ROCM_LACKS, cuda_rule, f32_only, rocm_rule};
@@ -281,7 +281,7 @@ macro_rules! dtr_mma_kernel {
             needs = if self.rocm { ($rneeds)(self) } else { dtr_needs(($csmem)(self)) },
             order = Order::PerConfig,
             source = if self.rocm {
-                rocm_source(rocm_trellis::rocm_trellis_source(), $rentry(self))
+                tessera_lower::Source::rocm(rocm_trellis::rocm_trellis_source(), $rentry(self))
             } else {
                 $csource(self)
             },
@@ -402,7 +402,7 @@ fn mma_launches(t: &TrellisMma, step: &Step) -> Vec<Launch> {
     needs = if self.rocm { rocm_needs(0, THREADS, false) } else { dtr_needs(0) },
     order = Order::PerConfig,
     source = if self.rocm {
-        rocm_source(rocm_trellis::rocm_trellis_source(), "rocm_dtr_reduce")
+        tessera_lower::Source::rocm(rocm_trellis::rocm_trellis_source(), "rocm_dtr_reduce")
     } else {
         trellis_source_with(
             "dtr_reduce",
@@ -588,7 +588,7 @@ fn cred_launches(r: &CudaTrellisRed, step: &Step) -> Vec<Launch> {
     },
     order = Order::PerConfig,
     source = if self.rocm {
-        rocm_source(rocm_trellis::rocm_trellis_source(), "rocm_dtr_prep")
+        tessera_lower::Source::rocm(rocm_trellis::rocm_trellis_source(), "rocm_dtr_prep")
     } else {
         prefill_source_with(
             "dtr_prep",
