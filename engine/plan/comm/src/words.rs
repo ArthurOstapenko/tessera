@@ -14,15 +14,23 @@ macro_rules! words {
         impl Writer {
             $(
                 pub fn $one(&mut self, value: $one) -> &mut Self {
-                    self.0.extend(value.to_le_bytes());
+                    self.0.extend_from_slice(&value.to_le_bytes());
                     self
                 }
 
                 /// The count, then each value.
                 pub fn $many(&mut self, values: &[$one]) -> &mut Self {
-                    self.u32(values.len() as u32);
-                    for v in values {
-                        self.$one(*v);
+                    let bytes = std::mem::size_of_val(values);
+                    self.0.reserve(4 + bytes);
+                    self.0.extend_from_slice(&(values.len() as u32).to_le_bytes());
+                    #[cfg(target_endian = "little")]
+                    // Plain numeric words in native little-endian order.
+                    self.0.extend_from_slice(unsafe {
+                        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), bytes)
+                    });
+                    #[cfg(not(target_endian = "little"))]
+                    for &v in values {
+                        self.0.extend_from_slice(&v.to_le_bytes());
                     }
                     self
                 }
@@ -38,7 +46,10 @@ macro_rules! words {
                 }
 
                 pub fn $many(&mut self) -> Option<Vec<$one>> {
-                    (0..self.u32()?).map(|_| self.$one()).collect()
+                    let count = self.u32()? as usize;
+                    let bytes = self.take(count.checked_mul(std::mem::size_of::<$one>())?)?;
+                    let (chunks, _) = bytes.as_chunks::<{ std::mem::size_of::<$one>() }>();
+                    Some(chunks.iter().map(|c| $one::from_le_bytes(*c)).collect())
                 }
             )*
         }
@@ -50,12 +61,13 @@ words!(u32 u32s, u64 u64s, f64 f64s);
 impl Writer {
     /// Bytes as they are, with no length.
     pub fn raw(&mut self, bytes: &[u8]) -> &mut Self {
-        self.0.extend(bytes);
+        self.0.extend_from_slice(bytes);
         self
     }
 
     /// The length, then the bytes.
     pub fn bytes(&mut self, bytes: &[u8]) -> &mut Self {
+        self.0.reserve(4 + bytes.len());
         self.u32(bytes.len() as u32).raw(bytes)
     }
 }
