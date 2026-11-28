@@ -15,6 +15,10 @@ fn p2p_kernel_flattens() {
         assert!(flat.text.contains("tessera_p2p_sum_fp8"));
         assert!(flat.text.contains("tessera_p2p_rs_fp8"));
         assert!(flat.text.contains("tessera_p2p_gather"));
+        assert!(flat.text.contains("tessera_p2p_gather_rows"));
+        assert!(flat.text.contains("tessera_p2p_gather_rows_bf16"));
+        assert!(flat.text.contains("tessera_p2p_gather_rows_fp16"));
+        assert!(flat.text.contains("tessera_p2p_gather_rows_fp8"));
         assert!(flat.text.contains("sum_range"));
         assert!(flat.text.contains("add_pair"));
         assert!(flat.text.contains("seq_ptr"));

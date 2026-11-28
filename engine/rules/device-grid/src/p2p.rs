@@ -21,6 +21,9 @@ pub(crate) fn source() -> String {
 const ENTRY: &str = "tessera_p2p_sum";
 const GATHER_ENTRY: &str = "tessera_p2p_gather";
 const GATHER_ROWS_ENTRY: &str = "tessera_p2p_gather_rows";
+const GATHER_ROWS_BF16_ENTRY: &str = "tessera_p2p_gather_rows_bf16";
+const GATHER_ROWS_FP16_ENTRY: &str = "tessera_p2p_gather_rows_fp16";
+const GATHER_ROWS_FP8_ENTRY: &str = "tessera_p2p_gather_rows_fp8";
 const BF16_ENTRY: &str = "tessera_p2p_sum_bf16";
 const FP16_ENTRY: &str = "tessera_p2p_sum_fp16";
 const FP8_ENTRY: &str = "tessera_p2p_sum_fp8";
@@ -33,7 +36,17 @@ const RS_FP8_ENTRY: &str = "tessera_p2p_rs_fp8";
 const MAX_RANKS: usize = 8;
 /// Floats per chunk. Larger sums loop over chunks.
 const MAX_FLOATS: usize = 4 << 20;
+const H16_MAX_FLOATS: usize = (8 << 20) - 16;
+const FP8_MAX_FLOATS: usize = 14 << 20;
 const MAX_BYTES: usize = MAX_FLOATS * 4;
+
+fn wire_chunk(wire: DType) -> usize {
+    match wire {
+        DType::Fp8 => FP8_MAX_FLOATS,
+        DType::Bf16 | DType::F16 => H16_MAX_FLOATS,
+        _ => MAX_FLOATS,
+    }
+}
 /// Slot stride: max payload plus a fixed tail page.
 pub(crate) const SLOT_BYTES: usize = MAX_BYTES + 4096;
 /// Byte threshold switching from fan-out to pairwise rounds.
@@ -158,6 +171,9 @@ pub struct P2p<D: Device> {
     kernel: D::Kernel,
     gather_kernel: D::Kernel,
     gather_rows_kernel: D::Kernel,
+    gather_rows_bf16_kernel: D::Kernel,
+    gather_rows_fp16_kernel: D::Kernel,
+    gather_rows_fp8_kernel: D::Kernel,
     bf16_kernel: D::Kernel,
     fp16_kernel: D::Kernel,
     fp8_kernel: D::Kernel,
@@ -263,6 +279,9 @@ where
         let kernel = ctx.compile(&text, ENTRY)?;
         let gather_kernel = ctx.compile(&text, GATHER_ENTRY)?;
         let gather_rows_kernel = ctx.compile(&text, GATHER_ROWS_ENTRY)?;
+        let gather_rows_bf16_kernel = ctx.compile(&text, GATHER_ROWS_BF16_ENTRY)?;
+        let gather_rows_fp16_kernel = ctx.compile(&text, GATHER_ROWS_FP16_ENTRY)?;
+        let gather_rows_fp8_kernel = ctx.compile(&text, GATHER_ROWS_FP8_ENTRY)?;
         let bf16_kernel = ctx.compile(&text, BF16_ENTRY)?;
         let fp16_kernel = ctx.compile(&text, FP16_ENTRY)?;
         let fp8_kernel = ctx.compile(&text, FP8_ENTRY)?;
@@ -321,6 +340,9 @@ where
             kernel,
             gather_kernel,
             gather_rows_kernel,
+            gather_rows_bf16_kernel,
+            gather_rows_fp16_kernel,
+            gather_rows_fp8_kernel,
             bf16_kernel,
             fp16_kernel,
             fp8_kernel,
@@ -459,14 +481,36 @@ where
         &mut self,
         from: u64,
         to: u64,
-        start: u32,
-        part: u32,
-        limit: u32,
+        slice: (u32, u32, u32),
         bytes: usize,
+        wire: DType,
     ) -> Result<(), Error> {
+        let (start, part, limit) = slice;
         let (sched, grid, mut args) = self.prepare(bytes, from, to, Some(self.large_grid))?;
         args.u32(start).u32(part).u32(limit);
-        self.finish_launch(&self.gather_rows_kernel, sched, grid, args)
+        let kernel = match wire {
+            DType::Bf16 => &self.gather_rows_bf16_kernel,
+            DType::F16 => &self.gather_rows_fp16_kernel,
+            DType::Fp8 => &self.gather_rows_fp8_kernel,
+            _ => &self.gather_rows_kernel,
+        };
+        self.finish_launch(kernel, sched, grid, args)
+    }
+
+    fn check_alive(&self) -> Result<(), tessera_run::Error> {
+        if self.broken {
+            return Err(tessera_run::Error::Sums(Box::new(Error::Plan(
+                "an earlier p2p sum failed".into(),
+            ))));
+        }
+        Ok(())
+    }
+
+    fn check_wire(&self, wire: DType) -> Result<(), tessera_run::Error> {
+        if !self.carries(wire) {
+            return Err(tessera_run::Error::Wire(wire));
+        }
+        self.check_alive()
     }
 
     fn status(&mut self) -> Result<(), Error> {
@@ -502,14 +546,7 @@ where
         len: usize,
         wire: DType,
     ) -> Result<(), tessera_run::Error> {
-        if !self.carries(wire) {
-            return Err(tessera_run::Error::Wire(wire));
-        }
-        if self.broken {
-            return Err(tessera_run::Error::Sums(Box::new(Error::Plan(
-                "an earlier p2p sum failed".into(),
-            ))));
-        }
+        self.check_wire(wire)?;
         let n = u32::try_from(len).map_err(|_| tessera_run::Error::SumTooLong(len))?;
         if n == 0 {
             return Ok(());
@@ -530,11 +567,7 @@ where
         total: usize,
         rows: usize,
     ) -> Result<bool, tessera_run::Error> {
-        if self.broken {
-            return Err(tessera_run::Error::Sums(Box::new(Error::Plan(
-                "an earlier p2p sum failed".into(),
-            ))));
-        }
+        self.check_alive()?;
         let fits = rows > 0
             && part > 0
             && total > 0
@@ -565,14 +598,7 @@ where
         total: usize,
         wire: DType,
     ) -> Result<bool, tessera_run::Error> {
-        if !self.carries(wire) {
-            return Err(tessera_run::Error::Wire(wire));
-        }
-        if self.broken {
-            return Err(tessera_run::Error::Sums(Box::new(Error::Plan(
-                "an earlier p2p sum failed".into(),
-            ))));
-        }
+        self.check_wire(wire)?;
         if total == 0 {
             return Ok(true);
         }
@@ -598,19 +624,15 @@ where
         start: usize,
         part: usize,
         total: usize,
-        _wire: DType,
+        wire: DType,
     ) -> Result<bool, tessera_run::Error> {
-        if self.broken {
-            return Err(tessera_run::Error::Sums(Box::new(Error::Plan(
-                "an earlier p2p sum failed".into(),
-            ))));
-        }
+        self.check_wire(wire)?;
         if total == 0 {
             return Ok(false);
         }
         let ranks = self.ranks as usize;
         let even = part > 0 && start == self.rank as usize * part && part * ranks == total;
-        if !even && total > MAX_FLOATS {
+        if !even && (total > wire_chunk(wire) || (part == 0 && start == 0)) {
             return Ok(false);
         }
         let limit = if even { part } else { 1 };
@@ -621,7 +643,7 @@ where
         ) else {
             return Ok(false);
         };
-        self.launch_gather_rows(from, to, start_u, part_u, limit_u, total * 4)
+        self.launch_gather_rows(from, to, (start_u, part_u, limit_u), total * 4, wire)
             .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
         Ok(true)
     }

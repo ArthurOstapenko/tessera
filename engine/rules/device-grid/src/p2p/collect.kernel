@@ -130,17 +130,87 @@ TESSERA_FN void rs_body(const u64* areas, u32* counters, u32* fault, u64* seq_pt
     }
 }
 
+template <Wire W>
 TESSERA_FN bool gather_step(const u64* areas, u32* ci, u64 mine, u64 seq, u32 me, u32 nr, u32 sched,
                             bool pow2, const float* src_chunk, u32 n, u32 blocks, u64 meta,
                             u64 deadline, u32* fault, int* stop, prim::Timing* tm) {
     bool al_src = (reinterpret_cast<u64>(src_chunk) & 15ull) == 0ull;
     u32 vec4s, lo4, hi4;
-    chunk_slice<Wire::F32>(n, blocks, vec4s, lo4, hi4);
-    if (!exchange_all<Wire::F32>(areas, ci, mine, seq, me, nr, sched, pow2, src_chunk, n, lo4, hi4,
-                                 al_src, meta, deadline, fault, stop))
+    chunk_slice<W>(n, blocks, vec4s, lo4, hi4);
+    if (!exchange_all<W>(areas, ci, mine, seq, me, nr, sched, pow2, src_chunk, n, lo4, hi4,
+                         al_src, meta, deadline, fault, stop))
         return false;
     if (prim::leader()) prim::timing_mark(tm);
     return true;
+}
+
+template <Wire W>
+TESSERA_FN void copy_gathered(u64 mine, u64 seq, u32 r, u32 me, u32 nr, const float* src_chunk,
+                              float* dst, u32 rn, u32 blocks, bool al_src) {
+    if (rn == 0u) return;
+    bool is_me = (r == me);
+    bool al_dst = (reinterpret_cast<u64>(dst) & 15ull) == 0ull;
+    u32 rvec4s, rlo4, rhi4;
+    chunk_slice<W>(rn, blocks, rvec4s, rlo4, rhi4);
+    if (is_me) {
+        if constexpr (W == Wire::Fp8) {
+            for (u32 b = (rlo4 >> 2) + threadIdx.x; b < (rhi4 >> 2); b += blockDim.x) {
+                float4 v0, v1, v2, v3;
+                load_blk4(src_chunk, b, al_src, v0, v1, v2, v3);
+                unpack_fp8_blk(pack_fp8_blk(v0, v1, v2, v3), v0, v1, v2, v3);
+                store_blk4(dst, b, al_dst, v0, v1, v2, v3);
+            }
+        } else {
+            for (u32 j = rlo4 + threadIdx.x; j < rhi4; j += blockDim.x) {
+                store_out4(dst, j, round_wire4<W>(load_vec4(src_chunk, j, al_src)), al_dst);
+            }
+        }
+    } else {
+        ag_copy<W, false>(0ull, mine + slot_off(seq, r, nr), dst, rlo4, rhi4, al_dst);
+    }
+    if (prim::leader_block()) {
+        u32 base = tail_base<W>(rn);
+        if (threadIdx.x < rn - base) {
+            u32 idx = base + threadIdx.x;
+            const float* peer = tail_floats<W>(mine + slot_off(seq, r, nr), base);
+            dst[idx] = is_me ? round_wire<W>(src_chunk[idx]) : prim::load_fresh(peer + threadIdx.x);
+        }
+    }
+}
+
+template <Wire W>
+TESSERA_FN void gather_rows_body(const u64* areas, u32* counters, u32* fault, u64* seq_ptr,
+                                 u64 from_ptr, u64 to_ptr, u32 start, u32 part, u32 limit, u32 nr,
+                                 u32 me, u32 sched, u64 timeout_ticks) {
+    __shared__ int stop;
+    if (prim::leader_thread()) stop = 0;
+    u64 seq = 0ull, deadline = 0ull;
+    prim::Timing* tm = nullptr;
+    if (!p2p_begin(fault, seq_ptr, timeout_ticks, seq, deadline, tm)) return;
+    u64 mine = areas[me];
+    bool pow2 = (nr & (nr - 1u)) == 0u;
+    const float* from = reinterpret_cast<const float*>(from_ptr);
+    float* to = reinterpret_cast<float*>(to_ptr);
+    u32 blocks = prim::blocks();
+    constexpr u32 CHUNK = chunk_floats<W>();
+    for (u32 off = 0u; off < limit; off += CHUNK, seq++) {
+        u32 n = (limit == 1u) ? part : min(CHUNK, part - off);
+        const float* src_chunk = from + off;
+        bool al_src = (reinterpret_cast<u64>(src_chunk) & 15ull) == 0ull;
+        u32* ci = counters + u32(seq & (RING - 1u)) * CNT_STRIDE;
+        u64 my_meta = u64(n) | (u64(start + off) << 32);
+        if (!gather_step<W>(areas, ci, mine, seq, me, nr, sched, pow2, src_chunk, n, blocks,
+                            my_meta, deadline, fault, &stop, tm))
+            return;
+        for (u32 r = 0u; r < nr; r++) {
+            u64 meta = (r == me) ? my_meta
+                                 : prim::load_acquire_sys(size_of(mine, seq, r, nr));
+            u32 rn = u32(meta);
+            u32 rdst = u32(meta >> 32);
+            copy_gathered<W>(mine, seq, r, me, nr, src_chunk, to + rdst, rn, blocks, al_src);
+        }
+        finish_chunk(areas, ci, seq_ptr, seq, me, nr, off + CHUNK >= limit);
+    }
 }
 
 }  // namespace p2p
@@ -186,8 +256,8 @@ extern "C" __global__ P2P_BOUNDS void tessera_p2p_gather(
         u32 n = r_cnt * local_w;
         const float* src_chunk = from + u64(r0) * local_w;
         u32* ci = counters + u32(seq & (p2p::RING - 1)) * p2p::CNT_STRIDE;
-        if (!p2p::gather_step(areas, ci, mine, seq, me, nr, sched, pow2, src_chunk, n, blocks,
-                              u64(local_w), deadline, fault, &stop, tm))
+        if (!p2p::gather_step<p2p::Wire::F32>(areas, ci, mine, seq, me, nr, sched, pow2, src_chunk,
+                                              n, blocks, u64(local_w), deadline, fault, &stop, tm))
             return;
 
         u32 off = 0;
@@ -227,55 +297,15 @@ extern "C" __global__ P2P_BOUNDS void tessera_p2p_gather(
     }
 }
 
-// Direct P2P contiguous row gather (even chunked or uneven single-round).
-extern "C" __global__ P2P_BOUNDS void tessera_p2p_gather_rows(
-    const u64* areas, u32* counters, u32* fault, u64* seq_ptr, u64 from_ptr, u64 to_ptr, u32 start,
-    u32 part, u32 limit, u32 nr, u32 me, u32 sched, u64 timeout_ticks) {
-    __shared__ int stop;
-    if (prim::leader_thread()) stop = 0;
-    u64 base_seq = 0ull, deadline = 0ull;
-    prim::Timing* tm = nullptr;
-    if (!p2p::p2p_begin(fault, seq_ptr, timeout_ticks, base_seq, deadline, tm)) return;
-    u64 mine = areas[me];
-    bool pow2 = (nr & (nr - 1)) == 0;
-    const float* from = reinterpret_cast<const float*>(from_ptr);
-    float* to = reinterpret_cast<float*>(to_ptr);
-    u32 blocks = prim::blocks();
-    u32 first = blockIdx.x * blockDim.x + threadIdx.x;
-    u32 stride = blockDim.x * blocks;
-    u64 seq = base_seq;
-    for (u32 off = 0; off < limit; off += p2p::MAX_FLOATS, seq++) {
-        u32 n = (limit == 1u) ? part : min(p2p::MAX_FLOATS, part - off);
-        const float* src_chunk = from + off;
-        u32* ci = counters + u32(seq & (p2p::RING - 1)) * p2p::CNT_STRIDE;
-        u64 my_meta = u64(n) | (u64(start + off) << 32);
-        if (!p2p::gather_step(areas, ci, mine, seq, me, nr, sched, pow2, src_chunk, n, blocks,
-                              my_meta, deadline, fault, &stop, tm))
-            return;
-        for (u32 r = 0; r < nr; r++) {
-            u64 meta = (r == me) ? my_meta
-                                 : prim::load_acquire_sys(p2p::size_of(mine, seq, r, nr));
-            u32 rn = u32(meta);
-            u32 rdst = u32(meta >> 32);
-            const float* src = (r == me)
-                ? src_chunk
-                : reinterpret_cast<const float*>(mine + p2p::slot_off(seq, r, nr));
-            float* dst = to + rdst;
-            bool vec4 = (rn & 3u) == 0u && (reinterpret_cast<u64>(dst) & 15ull) == 0ull &&
-                        (reinterpret_cast<u64>(src) & 15ull) == 0ull;
-            if (vec4) {
-                for (u32 q = first; q < (rn >> 2); q += stride) {
-                    const float* sp = src + (q << 2);
-                    float4 v = (r == me) ? *reinterpret_cast<const float4*>(sp)
-                                         : prim::load_fresh4(sp);
-                    reinterpret_cast<float4*>(dst)[q] = v;
-                }
-            } else {
-                for (u32 e = first; e < rn; e += stride) {
-                    dst[e] = (r == me) ? src[e] : prim::load_fresh(src + e);
-                }
-            }
-        }
-        p2p::finish_chunk(areas, ci, seq_ptr, seq, me, nr, off + p2p::MAX_FLOATS >= limit);
+#define P2P_GR_DEF(NAME, WIRE)                                                                    \
+    extern "C" __global__ P2P_BOUNDS void NAME(                                                   \
+        const u64* areas, u32* counters, u32* fault, u64* seq_ptr, u64 from_ptr, u64 to_ptr,      \
+        u32 start, u32 part, u32 limit, u32 nr, u32 me, u32 sched, u64 timeout_ticks) {           \
+        p2p::gather_rows_body<p2p::Wire::WIRE>(areas, counters, fault, seq_ptr, from_ptr, to_ptr, \
+                                               start, part, limit, nr, me, sched, timeout_ticks); \
     }
-}
+
+P2P_GR_DEF(tessera_p2p_gather_rows, F32)
+P2P_GR_DEF(tessera_p2p_gather_rows_bf16, Bf16)
+P2P_GR_DEF(tessera_p2p_gather_rows_fp16, Fp16)
+P2P_GR_DEF(tessera_p2p_gather_rows_fp8, Fp8)
