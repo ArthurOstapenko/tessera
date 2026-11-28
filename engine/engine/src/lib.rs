@@ -146,6 +146,10 @@ pub struct Engine {
     slots: usize,
     /// The page table, when kept rows are paged.
     lanes: Option<lanes::Lanes>,
+    /// Minimum physical pages for dynamic paged KV resize.
+    min_pool_pages: usize,
+    /// Maximum physical pages for dynamic paged KV resize.
+    max_pool_pages: usize,
     /// Mask words per pick, if the graph takes masks.
     words: Option<usize>,
     /// The most edits per pick, if the graph takes edits.
@@ -318,6 +322,11 @@ pub fn flatten_overrides() {
     tessera_run::set_flattener(flatten_override);
 }
 
+mod kv_pool;
+#[cfg(test)]
+mod schedule_test;
+pub(crate) use kv_pool::dynamic_kv_bounds;
+
 impl Engine {
     /// Opens a runner for `graph` with room for `context` rows.
     pub fn open(
@@ -361,6 +370,12 @@ impl Engine {
         let slots = most(Seqs).map_or(1, |d| d.size.max() as usize);
         // Kept rows end at the graph's context.
         let context = most(Context).map_or(context, |d| context.min(d.size.max() as usize));
+        let (alloc_rows, min_pool_pages, max_pool_pages) =
+            dynamic_kv_bounds(recipe, slots, context, &device);
+        let device = match alloc_rows {
+            Some(rows) => device.with_kept_alloc(Some(rows)),
+            None => device,
+        };
         let first = [Row {
             slot: 0,
             token: 0,
@@ -380,7 +395,8 @@ impl Engine {
             }
         });
         let mut runner = run(plan)?;
-        let device = stored_device(runner.as_mut(), recipe, settings, place, true)?;
+        let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
+            .with_kept_alloc(alloc_rows);
         let words = graph.dims.iter().find(|d| d.name == VocabWords);
         let words = words.map(|d| d.size.max() as usize);
         let edit_cap = graph.dims.iter().find(|d| d.name == EditWords);
@@ -417,6 +433,8 @@ impl Engine {
             context,
             slots,
             lanes,
+            min_pool_pages,
+            max_pool_pages,
             words,
             edit_cap,
             full,
@@ -773,6 +791,7 @@ impl Engine {
         peek: bool,
     ) -> Result<Vec<Slot>, Error> {
         self.check_rows(rows)?;
+        self.grow_solo_pool(rows)?;
         let (mut sizes, [filled, wanted]) = launch_of(rows, picks, self.slots, self.context);
         // A promotion copies slot 0 alone.
         let solo = rows.iter().all(|r| r.slot == 0);

@@ -136,6 +136,14 @@ impl MtpDrafter {
         self.core.lanes.as_mut()
     }
 
+    pub(crate) fn max_pool_pages(&self) -> usize {
+        self.core.max_pool_pages
+    }
+
+    pub(crate) fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
+        self.core.resize_kv_pool(target_pages)
+    }
+
     /// Number of cached plan hits in the MTP drafter.
     pub fn plan_hits(&self) -> usize {
         self.core.plans.hits

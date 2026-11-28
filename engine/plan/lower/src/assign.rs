@@ -318,17 +318,24 @@ impl Buffers<'_> {
         let mut arenas: BTreeMap<u32, (u32, usize)> = BTreeMap::new();
         for (zone, index, room, info, v) in items {
             let value = self.s.values[v];
-            let (buffer, cursor) = match arenas.get_mut(&zone) {
-                Some(entry) => entry,
-                None => {
-                    let buf = self.buffer(0, zone);
-                    arenas.entry(zone).or_insert((buf, 0))
-                }
+            let paged_kv = self.s.dynamic_kept && self.s.table > 0 && info.context > 1;
+            let (buffer, offset) = if paged_kv {
+                let bytes = span(value.form.bytes(room));
+                (self.buffer(bytes, zone), 0)
+            } else {
+                let (buffer, cursor) = match arenas.get_mut(&zone) {
+                    Some(entry) => entry,
+                    None => {
+                        let buf = self.buffer(0, zone);
+                        arenas.entry(zone).or_insert((buf, 0))
+                    }
+                };
+                let offset = *cursor;
+                *cursor += span(value.form.bytes(room));
+                (*buffer, offset)
             };
-            let offset = *cursor;
-            *cursor += span(value.form.bytes(room));
             let slot = Slot {
-                buffer: *buffer,
+                buffer,
                 offset,
                 len: value.len,
                 form: value.form,

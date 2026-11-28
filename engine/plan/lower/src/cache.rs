@@ -144,4 +144,8 @@ impl Cache {
     pub fn len(&self) -> usize {
         self.plans.len()
     }
+
+    pub fn clear(&mut self) {
+        self.plans.clear();
+    }
 }

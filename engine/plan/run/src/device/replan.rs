@@ -126,13 +126,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     let buffer = crate::held::alloc_buf(ctx, unified, bytes, holds)?;
                     Ok(Buffer::new(zone, buffer))
                 });
-        if let Err(e) = bound {
-            // Keep retired buffers alive until graphs evict and stream syncs.
-            let _ = self.retire(sum.as_deref_mut(), true);
-            return Err(e);
-        }
+        let replaced = match bound {
+            Ok(r) => r,
+            Err(e) => {
+                // Keep retired buffers alive until graphs evict and stream syncs.
+                let _ = self.retire(sum.as_deref_mut(), true);
+                return Err(e);
+            }
+        };
         let retired_count = self.retired.len() - before;
-        if !self.retired.is_empty() || !self.evicted.is_empty() {
+        if replaced || !self.retired.is_empty() || !self.evicted.is_empty() {
             self.retire(sum.as_deref_mut(), false)?;
         }
         if (allocated || retired_count > 0)

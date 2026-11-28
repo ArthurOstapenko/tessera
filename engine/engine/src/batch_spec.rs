@@ -577,7 +577,15 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
         let mut out = Vec::new();
         let can_reuse = self.can_reuse();
         let page = self.core.target.lanes().map_or(0, |l| l.page);
-        while !self.core.waiting.is_empty() {
+        while let Some(front_len) = self.core.waiting.front().map(|(r, _)| r.tokens.len()) {
+            if let Some(need) = self
+                .core
+                .kept
+                .as_ref()
+                .and_then(|k| k.grow_needed_for_admit(front_len))
+            {
+                let _ = self.grow_kv_pool(need);
+            }
             let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
             let Some((slot, skip)) = self
                 .core
@@ -613,6 +621,7 @@ impl BatchMtp<'_> {
         } else {
             self.core.retire(slot, Vec::new());
         }
+        self.maybe_shrink_kv_pool();
     }
 
     fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {

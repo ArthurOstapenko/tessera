@@ -151,6 +151,10 @@ pub(crate) struct DraftCore {
     pub context: usize,
     pub slots: usize,
     pub lanes: Option<Lanes>,
+    pub min_pool_pages: usize,
+    pub max_pool_pages: usize,
+    pub first_rows: u64,
+    pub init_wants: Wants,
     pub profile: Option<u64>,
     pub launches: u64,
     pub label: &'static str,
@@ -178,6 +182,12 @@ impl DraftCore {
         if let Some(place) = place {
             device = place.device(device);
         }
+        let (alloc_rows, min_pool_pages, max_pool_pages) =
+            crate::dynamic_kv_bounds(recipe, slots, context, &device);
+        let device = match alloc_rows {
+            Some(rows) => device.with_kept_alloc(Some(rows)),
+            None => device,
+        };
         let mut plans = Cache::default();
         let first = [
             (Seqs, slots as u64),
@@ -193,7 +203,8 @@ impl DraftCore {
             Lanes::new(page, table.len, slots, pages)
         });
         let mut runner = run(plan.clone())?;
-        let device = stored_device(runner.as_mut(), recipe, settings, place, true)?;
+        let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
+            .with_kept_alloc(alloc_rows);
         Ok(Self {
             graph,
             runner,
@@ -202,10 +213,62 @@ impl DraftCore {
             context,
             slots,
             lanes,
+            min_pool_pages,
+            max_pool_pages,
+            first_rows,
+            init_wants: wants,
             profile: settings.profile,
             launches: 0,
             label,
         })
+    }
+
+    /// Resizes drafter physical paged KV pool, preserving live pages.
+    pub(crate) fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
+        let Some(lanes) = &self.lanes else {
+            return Ok(0);
+        };
+        let cur = lanes.pages();
+        let page = lanes.page;
+        let new_pages = target_pages.clamp(self.min_pool_pages, self.max_pool_pages);
+        if new_pages == cur {
+            return Ok(cur);
+        }
+        let new_rows = new_pages * page;
+        let old_device = self.device.clone();
+        self.device = self.device.clone().with_kept_alloc(Some(new_rows));
+        self.plans.clear();
+        let first = [
+            (Seqs, self.slots as u64),
+            (Rows, self.first_rows),
+            (Context, self.first_rows),
+            (Segments, 1),
+        ];
+        let res = self
+            .plans
+            .wanting(
+                &self.graph,
+                0,
+                self.init_wants,
+                &first,
+                &[Context, Segments],
+                &self.device,
+            )
+            .map(|(p, _)| p.clone())
+            .map_err(Error::from)
+            .and_then(|plan| {
+                self.runner.replan(&plan)?;
+                Ok(())
+            });
+        if let Err(e) = res {
+            self.device = old_device;
+            self.plans.clear();
+            return Err(e);
+        }
+        if let Some(lanes) = &mut self.lanes {
+            lanes.set_pool(new_pages);
+        }
+        Ok(new_pages)
     }
 
     pub(crate) fn exec_tap(
@@ -216,6 +279,17 @@ impl DraftCore {
         wants: Wants,
         wait: bool,
     ) -> Result<Vec<Slot>, Error> {
+        if self.slots == 1
+            && let Some(lanes) = &self.lanes
+            && lanes.pages() < self.max_pool_pages
+            && let Some(&(_, ctx)) = sizes.iter().find(|(n, _)| *n == Context)
+        {
+            let need = (ctx as usize).div_ceil(lanes.page);
+            if need > lanes.pages() {
+                let target = (lanes.pages() * 2).max(need).min(self.max_pool_pages);
+                self.resize_kv_pool(target)?;
+            }
+        }
         let (plan, bound) = self.plans.wanting(
             &self.graph,
             0,

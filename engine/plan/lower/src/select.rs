@@ -84,6 +84,8 @@ pub struct Selected {
     pub index_table: usize,
     /// Physical pages in the dense index pool.
     pub index_pool_pages: usize,
+    /// Dynamic paged KV allocates one buffer per tensor.
+    pub dynamic_kept: bool,
     /// Rules that competed with another at some site.
     pub contested: BTreeSet<&'static str>,
     /// Each rule's runnable ways, as the kernels they launch.
@@ -170,6 +172,7 @@ fn select_with(
     tree.config = device.config.clone();
     tree.knobs = device.knobs.clone();
     tree.kept_rows = device.kept_rows;
+    tree.kept_alloc_rows = device.kept_alloc_rows;
     tree.index_rows = device.index_rows;
     let labels = (device.scoped() || !g.regions.is_empty()).then(|| crate::recipe::labels(g));
     if device.scoped()
@@ -234,6 +237,7 @@ fn select_with(
     }
     let scan = explain.then(|| scan_cover(&cover, &own));
     let mut e = Emit::with_labels(cover.labels.as_deref());
+    e.out.dynamic_kept = tree.kept_alloc_rows.is_some();
     for (port, (len, shape, dtype)) in tree.ports.iter().enumerate() {
         let val = e.value(
             *len,

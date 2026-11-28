@@ -83,6 +83,9 @@ pub struct Device {
     /// Shared paged KV row capacity across all slots.
     #[serde(skip)]
     pub kept_rows: Option<usize>,
+    /// Current physical paged KV rows when growing dynamically.
+    #[serde(skip)]
+    pub kept_alloc_rows: Option<usize>,
     /// Split `(kv_vram_rows, index_vram_rows)` for sparse MLA models.
     #[serde(skip)]
     pub index_rows: Option<(usize, usize)>,
@@ -204,6 +207,7 @@ impl Default for Device {
             knobs: Knobs::default(),
             kept: dense(),
             kept_rows: None,
+            kept_alloc_rows: None,
             index_rows: None,
             config: None,
             generation: 0,
@@ -299,6 +303,12 @@ impl Device {
         self.kept_rows = recipe.kept_rows;
         self.index_rows = recipe.index_rows;
         self.config = recipe.config.clone();
+        self.changed()
+    }
+
+    /// The same device, allocating `rows` physical paged KV rows.
+    pub fn with_kept_alloc(mut self, rows: Option<usize>) -> Self {
+        self.kept_alloc_rows = rows;
         self.changed()
     }
 

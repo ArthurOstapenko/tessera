@@ -302,7 +302,8 @@ impl Engine {
 impl<'a> Batch<'a> {
     pub fn new(engine: &'a mut Engine, policy: Box<dyn Policy>) -> Self {
         let free = (0..engine.slots as u32).rev().collect();
-        let shared = engine.lanes.as_ref().is_some_and(Lanes::shared);
+        let shared = engine.lanes.as_ref().is_some_and(Lanes::shared)
+            || engine.min_pool_pages() < engine.max_pool_pages();
         if let Some(lanes) = &mut engine.lanes {
             lanes.reset();
         }
@@ -400,8 +401,55 @@ impl<'a> Batch<'a> {
         !self.waiting.is_empty() || !self.paused.is_empty() || !self.active.is_empty()
     }
 
+    fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
+        let Some(kept) = &self.kept else {
+            return Ok(false);
+        };
+        let cur = kept.pool_pages();
+        let max = self.engine.max_pool_pages();
+        if cur >= max || min_pages <= cur {
+            return Ok(false);
+        }
+        let target = (cur * 2).max(min_pages).min(max);
+        let got = self.engine.resize_kv_pool(target)?;
+        if let Some(kept) = &mut self.kept {
+            kept.expand(got);
+        }
+        Ok(got > cur)
+    }
+
+    fn maybe_shrink_kv_pool(&mut self) {
+        if !self.active.is_empty()
+            || !self.paused.is_empty()
+            || !self.reading.is_empty()
+            || !self.waiting.is_empty()
+        {
+            return;
+        }
+        let Some(kept) = &self.kept else {
+            return;
+        };
+        let min = self.engine.min_pool_pages();
+        if min == 0 || kept.pool_pages() <= min * 2 || !kept.is_idle() {
+            return;
+        }
+        if self.engine.resize_kv_pool(min).is_ok()
+            && let Some(kept) = &mut self.kept
+        {
+            kept.shrink(min);
+        }
+    }
+
     /// Slot, kept rows, and limit for next answer.
     fn place(&mut self) -> Option<(u32, usize, usize)> {
+        let front_len = self.waiting.front()?.0.tokens.len();
+        if let Some(need) = self
+            .kept
+            .as_ref()
+            .and_then(|k| k.grow_needed_for_admit(front_len))
+        {
+            let _ = self.grow_kv_pool(need);
+        }
         let request = &self.waiting.front()?.0;
         // A read feeds its first read row at least.
         let fed = request.reads.first().map(|r| r.row as usize);
@@ -427,6 +475,13 @@ impl<'a> Batch<'a> {
     fn admit(&mut self) -> Result<(), Error> {
         while let Some(front) = self.paused.front() {
             let tokens: Vec<u32> = front.pending.iter().copied().collect();
+            if let Some(need) = self
+                .kept
+                .as_ref()
+                .and_then(|k| k.grow_needed_for_admit(tokens.len()))
+            {
+                let _ = self.grow_kv_pool(need);
+            }
             let limit = match self.engine.stateful() {
                 true => 0,
                 false => tokens.len().saturating_sub(1),
@@ -538,10 +593,29 @@ impl<'a> Batch<'a> {
 
     /// Gives each fed slot the pages its rows need.
     fn page(&mut self, rows: &[Row]) -> Result<(), Error> {
-        let Some(kept) = &mut self.kept else {
-            return Ok(());
-        };
-        self.engine.grow_kept(kept, rows)
+        loop {
+            let res = {
+                let Some(kept) = &mut self.kept else {
+                    return Ok(());
+                };
+                self.engine.grow_kept(kept, rows)
+            };
+            match res {
+                Ok(()) => return Ok(()),
+                Err(Error::Kept(tessera_kv::Error::NoRoom(extra))) => {
+                    let cur = self.kept.as_ref().map_or(0, Kept::pool_pages);
+                    let max = self.engine.max_pool_pages();
+                    if cur >= max {
+                        return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
+                    }
+                    let target = (cur * 2).max(cur + extra).min(max);
+                    if !self.grow_kv_pool(target)? {
+                        return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     fn finish(&mut self, i: usize) {
@@ -584,9 +658,17 @@ impl<'a> Batch<'a> {
         self.engine
             .spill_kv(self.kept.as_ref(), seq.slot, &seq.history, true);
         match &mut self.kept {
-            Some(kept) => kept.finish(seq.slot, seq.history),
+            Some(kept) => {
+                let history = if self.engine.stateful() {
+                    Vec::new()
+                } else {
+                    seq.history
+                };
+                kept.finish(seq.slot, history);
+            }
             None => self.free.push(seq.slot),
         }
+        self.maybe_shrink_kv_pool();
     }
 
     /// One step of the policy's rows. False when nothing ran.

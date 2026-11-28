@@ -127,3 +127,26 @@ fn oldest_ends_first() {
     policy.gone(2);
     assert_eq!(policy.victim(), Some(0));
 }
+
+#[test]
+fn expand_and_shrink_pool() {
+    let mut pool = Pool::new(2, 4, Box::new(Oldest::default()));
+    let a = pool.reserve(T, 4, 8).unwrap();
+    assert_eq!(pool.reserve(T, 4, 4), Err(Error::NoRoom(1)));
+    let orig = pool.pages(a).unwrap().to_vec();
+    pool.expand(4);
+    assert_eq!(pool.pages_total(), 4);
+    assert_eq!(pool.pages(a).unwrap(), orig);
+    let b = pool.reserve(T, 4, 8).unwrap();
+    pool.grow(a, 8).unwrap();
+    pool.grow(b, 8).unwrap();
+    assert!(!pool.shrink(2));
+    pool.release(a).unwrap();
+    pool.retain(b).unwrap();
+    assert!(!pool.shrink(2));
+    pool.release(b).unwrap();
+    assert!(pool.shrink(2));
+    assert_eq!(pool.pages_total(), 2);
+    assert_eq!(pool.stats().size, 8);
+    pool.reserve(T, 4, 8).unwrap();
+}

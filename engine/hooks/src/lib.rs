@@ -176,6 +176,18 @@ pub trait Hooks {
     /// The page table, when kept rows are paged.
     fn lanes(&self) -> Option<&Lanes>;
     fn lanes_mut(&mut self) -> Option<&mut Lanes>;
+    /// Minimum physical pages for dynamic paged KV resize.
+    fn min_pool_pages(&self) -> usize {
+        0
+    }
+    /// Maximum physical pages for dynamic paged KV resize.
+    fn max_pool_pages(&self) -> usize {
+        0
+    }
+    /// Resizes the physical paged KV pool, preserving live pages.
+    fn resize_kv_pool(&mut self, _target_pages: usize) -> Result<usize, Error> {
+        Ok(0)
+    }
     /// The runner, to read device buffers.
     fn runner(&self) -> &dyn Run;
     /// Copies `bytes` from device address `src` into `dst`.

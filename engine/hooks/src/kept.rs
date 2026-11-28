@@ -68,6 +68,49 @@ impl Kept {
         }
     }
 
+    /// Physical pages currently backing the pool.
+    pub fn pool_pages(&self) -> usize {
+        self.pool.pages_total()
+    }
+
+    /// Whether no live or retained runs exist.
+    pub fn is_idle(&self) -> bool {
+        let s = self.pool.stats();
+        s.live_runs == 0 && s.kept_runs == 0
+    }
+
+    /// Expands physical pool without moving live pages.
+    pub fn expand(&mut self, new_pages: usize) {
+        self.pool.expand(new_pages);
+        let full = self.runs.len() * self.context.div_ceil(self.pool.page_size());
+        self.shared = self.pool.pages_total() < full;
+    }
+
+    /// Shrinks an idle physical pool down to `new_pages`.
+    pub fn shrink(&mut self, new_pages: usize) -> bool {
+        if !self.pool.shrink(new_pages) {
+            return false;
+        }
+        let full = self.runs.len() * self.context.div_ceil(self.pool.page_size());
+        self.shared = self.pool.pages_total() < full;
+        true
+    }
+
+    /// Pages needed to admit `prompt_len` when pool is short.
+    pub fn grow_needed_for_admit(&self, prompt_len: usize) -> Option<usize> {
+        if self.laned.is_none() || self.free.is_empty() {
+            return None;
+        }
+        let page = self.pool.page_size();
+        let need_rows = match self.shared {
+            true => prompt_len.max(1).min(self.context),
+            false => self.context,
+        };
+        let need_pages = need_rows.div_ceil(page);
+        let shortfall = (self.pool.promised() + need_pages).saturating_sub(self.pool.spare());
+        (shortfall > 0).then(|| self.pool.pages_total() + shortfall)
+    }
+
     /// A slot for `prompt`, and at most `limit` kept rows.
     pub fn admit(&mut self, prompt: &[u32], limit: usize) -> Option<(u32, usize)> {
         self.admit_drop(prompt, limit, 0)
@@ -271,9 +314,7 @@ impl Kept {
             return Ok(None);
         };
         let run = self.runs[slot as usize].ok_or(Error::RowPlace)?;
-        if self.shared {
-            self.pool.widen(run, rows)?;
-        }
+        self.pool.widen(run, rows)?;
         // Runs share only whole pages, so no row moves.
         if !self.pool.grow(run, rows)?.is_empty() {
             return Err(Error::SharedPage);

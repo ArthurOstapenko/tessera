@@ -164,6 +164,18 @@ impl Hooks for Engine {
         self.lanes.as_mut()
     }
 
+    fn min_pool_pages(&self) -> usize {
+        self.min_pool_pages()
+    }
+
+    fn max_pool_pages(&self) -> usize {
+        self.max_pool_pages()
+    }
+
+    fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
+        Engine::resize_kv_pool(self, target_pages)
+    }
+
     fn runner(&self) -> &dyn Run {
         self.runner.as_ref()
     }

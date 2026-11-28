@@ -265,16 +265,26 @@ impl<'a> Emit<'a> {
                 } else {
                     context
                 };
-                let (rows, pool_pages) = match (layout.page(), cap) {
-                    (Some(page), Some(cap)) => {
-                        let pages = cap.max(min_rows).div_ceil(page);
+                let alloc = split.is_none().then_some(tree.kept_alloc_rows).flatten();
+                let (rows, pool_pages) = match (layout.page(), cap, alloc) {
+                    (Some(page), Some(cap), alloc) => {
+                        let max_pages = cap.max(min_rows).div_ceil(page);
+                        let pages = match alloc {
+                            Some(a) => a.max(page).div_ceil(page).min(max_pages),
+                            None => max_pages,
+                        };
                         (pages * page, pages)
                     }
-                    (Some(page), None) => {
-                        let rows = layout.rows(all[0], context);
-                        (rows, rows / page)
+                    (Some(page), None, alloc) => {
+                        let max_rows = layout.rows(all[0], context);
+                        let max_pages = max_rows / page;
+                        let pages = match alloc {
+                            Some(a) => a.max(page).div_ceil(page).min(max_pages),
+                            None => max_pages,
+                        };
+                        (pages * page, pages)
                     }
-                    (None, _) => (layout.rows(all[0], context), 0),
+                    (None, _, _) => (layout.rows(all[0], context), 0),
                 };
                 let room = rows * width;
                 let entries = kept::entries(layout, all[0], context);

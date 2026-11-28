@@ -60,32 +60,114 @@ pub(crate) fn push_tail(buf: &mut Vec<f32>, src: &[f32], width: usize) {
 }
 
 impl<'a> BatchMtp<'a> {
-    pub(crate) fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
-        let (Some(kept), Some(t_lanes)) = (&mut self.core.kept, self.core.target.lanes_mut())
-        else {
-            return Ok(());
+    pub(crate) fn max_pool_pages(&self) -> usize {
+        if self.drafter.lanes().is_some() {
+            self.core
+                .target
+                .max_pool_pages()
+                .min(self.drafter.max_pool_pages())
+        } else {
+            self.core.target.max_pool_pages()
+        }
+    }
+
+    pub(crate) fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
+        let Some(kept) = &self.core.kept else {
+            return Ok(false);
         };
-        let mut d_lanes = self.drafter.lanes_mut();
-        kept.grow_rows_with(rows, |slot, pages| {
-            t_lanes.set(slot, pages);
-            if let Some(dl) = d_lanes.as_deref_mut() {
-                dl.set(slot, pages);
+        let cur = kept.pool_pages();
+        let max = self.max_pool_pages();
+        if cur >= max || min_pages <= cur {
+            return Ok(false);
+        }
+        let target = (cur * 2).max(min_pages).min(max);
+        let got = self.core.target.resize_kv_pool(target)?;
+        if self.drafter.lanes().is_some()
+            && let Err(e) = self.drafter.resize_kv_pool(got)
+        {
+            let _ = self.core.target.resize_kv_pool(cur);
+            return Err(e);
+        }
+        if let Some(kept) = &mut self.core.kept {
+            kept.expand(got);
+        }
+        Ok(got > cur)
+    }
+
+    pub(crate) fn maybe_shrink_kv_pool(&mut self) {
+        if !self.active.is_empty() || !self.prefilling.is_empty() || !self.core.waiting.is_empty() {
+            return;
+        }
+        let Some(kept) = &self.core.kept else {
+            return;
+        };
+        let min = self.core.target.min_pool_pages();
+        if min == 0 || kept.pool_pages() <= min * 2 || !kept.is_idle() {
+            return;
+        }
+        if self.core.target.resize_kv_pool(min).is_ok() {
+            if self.drafter.lanes().is_some() {
+                let _ = self.drafter.resize_kv_pool(min);
             }
+            if let Some(kept) = &mut self.core.kept {
+                kept.shrink(min);
+            }
+        }
+    }
+
+    fn with_page_growth(
+        &mut self,
+        mut grow: impl FnMut(&mut Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        loop {
+            match grow(self) {
+                Ok(()) => return Ok(()),
+                Err(Error::Kept(tessera_kv::Error::NoRoom(extra))) => {
+                    let cur = self.core.kept.as_ref().map_or(0, Kept::pool_pages);
+                    let max = self.max_pool_pages();
+                    if cur >= max {
+                        return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
+                    }
+                    let target = (cur * 2).max(cur + extra).min(max);
+                    if !self.grow_kv_pool(target)? {
+                        return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub(crate) fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
+        self.with_page_growth(|this| {
+            let (Some(kept), Some(t_lanes)) = (&mut this.core.kept, this.core.target.lanes_mut())
+            else {
+                return Ok(());
+            };
+            let mut d_lanes = this.drafter.lanes_mut();
+            kept.grow_rows_with(rows, |slot, pages| {
+                t_lanes.set(slot, pages);
+                if let Some(dl) = d_lanes.as_deref_mut() {
+                    dl.set(slot, pages);
+                }
+            })
         })
     }
 
     pub(crate) fn ensure_slot_pages(&mut self, slot: u32, need: usize) -> Result<(), Error> {
-        let (Some(kept), Some(t_lanes)) = (&mut self.core.kept, self.core.target.lanes_mut())
-        else {
-            return Ok(());
-        };
-        if let Some(pages) = kept.grow(slot, need)? {
-            t_lanes.set(slot, pages);
-            if let Some(dl) = self.drafter.lanes_mut() {
-                dl.set(slot, pages);
+        self.with_page_growth(|this| {
+            let (Some(kept), Some(t_lanes)) = (&mut this.core.kept, this.core.target.lanes_mut())
+            else {
+                return Ok(());
+            };
+            if let Some(pages) = kept.grow(slot, need)? {
+                t_lanes.set(slot, pages);
+                if let Some(dl) = this.drafter.lanes_mut() {
+                    dl.set(slot, pages);
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Pairs a dual-tapped target with DFlash and MTP drafters.
