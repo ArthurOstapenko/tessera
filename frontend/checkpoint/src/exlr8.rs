@@ -1,145 +1,25 @@
 //! exlr8 v2 to v4 releases: trellis, block and fp8 matrices.
 
-use crate::exlr8_experts as experts;
-use crate::exlr8_pack::{
-    BF16, FP8_BLOCK, FP8_ROW, FP32, ROWS, TRELLIS, block_form, blocks, fp8_row_bf16, open_local,
-    pack_turned, plain,
-};
-use crate::exlr8_shard::{Dense, Groups, Shard, layer_prefix, past};
+mod experts;
+mod format;
+mod pack;
+mod shard;
+
 use crate::file::{Error, File};
 use crate::offer::{Offer, Slice, Stored, narrow};
+pub use format::codes;
+use format::{
+    BF16, FP8_BLOCK, FP8_ROW, FP32, ROWS, TRELLIS, block_form, blocks, bounds, coded, codes_packed,
+    halves, matrix, plain, record, rows, span, turned,
+};
+use pack::{fp8_row_bf16, open_local};
+use shard::{Dense, Groups, Shard, layer_prefix, past};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tessera_engine::trellis::Codebook;
 pub use tessera_engine::trellis::rotated;
 use tessera_engine::{F16, trellis};
-
-/// A matrix's record: format, shape, trellis width, sharded side.
-pub(crate) struct Record {
-    pub(crate) format: i64,
-    pub(crate) out: usize,
-    pub(crate) inp: usize,
-    pub(crate) k: u32,
-    pub(crate) side: i64,
-}
-
-fn record(f: &File, name: &str) -> Result<Record, Error> {
-    let bytes = f.bytes(&format!("{name}.record"))?;
-    let field = |i: usize| i64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().expect("8 bytes"));
-    Ok(Record {
-        format: field(0),
-        out: field(1) as usize,
-        inp: field(2) as usize,
-        k: field(3) as u32,
-        side: field(4),
-    })
-}
-
-fn halves(f: &File, name: &str) -> Result<Vec<f32>, Error> {
-    Ok(F16::floats(&f.bytes(name)?))
-}
-
-/// Tensor `stem` in a known codebook, and that codebook.
-pub(crate) fn coded(f: &File, stem: &str) -> Result<(String, Codebook), Error> {
-    for book in Codebook::ALL {
-        let tensor = format!("{stem}{}", book.suffix());
-        if f.shape(&tensor).is_some() {
-            return Ok((tensor, book));
-        }
-    }
-    Err(Error::Missing(format!("{stem} in a known codebook")))
-}
-
-/// Row trellis `name`, each value through `each`.
-pub(crate) fn rows<T: Clone + Send>(
-    f: &File,
-    name: &str,
-    r: &Record,
-    each: impl Fn(&f32) -> T + Sync,
-) -> Result<Vec<T>, Error> {
-    let (tensor, book) = coded(f, &format!("{name}.rows"))?;
-    let side = |s: &str| halves(f, &format!("{name}.{s}"));
-    let (suh, svh) = (side("suh")?, side("svh")?);
-    let bad = || Error::DType(format!("{name}: unreadable K{} {book:?} rows", r.k));
-    trellis::rows(r.k, book, &f.bytes(&tensor)?, [&suh, &svh], each).ok_or_else(bad)
-}
-
-/// Trellis matrix `name` packed: a header, then its entries.
-fn packed(f: &File, name: &str, r: &Record) -> Result<Vec<u8>, Error> {
-    let tensor = coded(f, &format!("{name}.trellis"))?.0;
-    let len = f.byte_len(&tensor)? as usize;
-    let mut out = trellis::alloc_packed(r.inp, r.out, r.side as u32, len);
-    f.read_into(&tensor, 0, &mut out[trellis::HEAD..])?;
-    Ok(out)
-}
-
-/// Trellis matrix `name` as f32 `[out][in]`, before its rotations.
-fn decoded(f: &File, name: &str, r: &Record) -> Result<Vec<f32>, Error> {
-    let book = coded(f, &format!("{name}.trellis"))?.1;
-    let form = trellis::form_for(r.k, book)
-        .ok_or_else(|| Error::DType(format!("{name}: K{} {book:?}", r.k)))?;
-    let bytes = packed(f, name, r)?;
-    Ok(form.unpack_all(&bytes))
-}
-
-/// Matrix `name` as f32 `[out][in]`, decoded by its record.
-fn matrix(f: &File, name: &str) -> Result<Vec<f32>, Error> {
-    let r = record(f, name)?;
-    match r.format {
-        TRELLIS => {
-            let suh = halves(f, &format!("{name}.suh"))?;
-            let svh = halves(f, &format!("{name}.svh"))?;
-            let t = decoded(f, name, &r)?;
-            Ok(trellis::rotated(&t, r.inp, r.out, &suh, &svh))
-        }
-        other => plain(f, name, &r, other),
-    }
-}
-
-/// Packed codes of `name`, or `rows` as `(first, count)`.
-fn codes_packed(f: &File, name: &str, rows: Option<(usize, usize)>) -> Result<Vec<u8>, Error> {
-    let r = record(f, name)?;
-    if r.format != TRELLIS {
-        let what = format!("{name} is in exlr8 format {}, not trellis", r.format);
-        return Err(Error::DType(what));
-    }
-    let Some((first, count)) = rows else {
-        return packed(f, name, &r);
-    };
-    // Output-side entries are 128 rows: a range is whole entries.
-    let entry = r.inp * 128 * r.k as usize / 8;
-    if r.side == trellis::INPUT_SIDE as i64 || first % 128 != 0 || count % 128 != 0 {
-        return Err(Error::DType(format!(
-            "{name}: rows {first}.. are not whole entries"
-        )));
-    }
-    let tensor = coded(f, &format!("{name}.trellis"))?.0;
-    let at = (first / 128 * entry) as u64;
-    let take = count / 128 * entry;
-    let mut out = trellis::alloc_packed(r.inp, count, r.side as u32, take);
-    f.read_into(&tensor, at, &mut out[trellis::HEAD..])?;
-    Ok(out)
-}
-
-/// Matrix `name` as f32 `[out][in]` before its rotations, if any.
-pub fn codes(f: &File, name: &str) -> Result<Vec<f32>, Error> {
-    let r = record(f, name)?;
-    match r.format {
-        TRELLIS => decoded(f, name, &r),
-        other => plain(f, name, &r, other),
-    }
-}
-
-/// A trellis matrix as a rotated file, rotations after codes.
-fn turned(f: &File, name: &str, rows: Option<(usize, usize)>) -> Result<Vec<u8>, Error> {
-    let r = record(f, name)?;
-    if r.format != TRELLIS {
-        let what = format!("{name} is in exlr8 format {}, not trellis", r.format);
-        return Err(Error::DType(what));
-    }
-    pack_turned(f, name, r.out, r.inp, r.k, r.side, rows)
-}
 
 /// How a release lays out its dense shards.
 enum Layout {
@@ -272,7 +152,7 @@ impl Release {
 
     /// The `dense/` layout's names, if the release has that layout.
     fn read_dense(&self) -> Result<Dense, Error> {
-        if self.with(VOCAB, |_| Ok(())).is_err()
+        if !self.has(VOCAB)
             && let Ok(whole) = self.read_whole()
         {
             return Ok(whole);
@@ -563,6 +443,11 @@ impl Release {
         read(&f)
     }
 
+    /// Whether release file `file` opens.
+    fn has(&self, file: &str) -> bool {
+        self.with(file, |_| Ok(())).is_ok()
+    }
+
     /// Packed bytes of `name`, or `range` rows `(first, count)`.
     pub fn packed(&self, name: &str, range: Option<(usize, usize)>) -> Result<Vec<u8>, Error> {
         if let Some((layer, local)) = self.expert(name) {
@@ -590,13 +475,9 @@ impl Release {
             }
             Ok(r) if r.format == ROWS => {
                 let mut all = rows(f, &matrix, &r, narrow)?;
-                if let Some((first, count)) = range {
-                    all = all
-                        .into_iter()
-                        .skip(first * r.inp)
-                        .take(count * r.inp)
-                        .collect();
-                }
+                let keep = bounds(all.len(), range, r.inp);
+                all.truncate(keep.end);
+                all.drain(..keep.start);
                 Ok(all.into_flattened())
             }
             Ok(r) if r.format == FP8_ROW => {
@@ -604,11 +485,10 @@ impl Release {
             }
             Ok(r) if r.format == FP8_BLOCK => {
                 let floats = plain(f, &matrix, &r, r.format)?;
-                let slice = match range {
-                    Some((first, count)) => &floats[first * r.inp..(first + count) * r.inp],
-                    None => &floats,
-                };
-                Ok(slice.iter().flat_map(narrow).collect())
+                Ok(span(&floats, range, r.inp)
+                    .iter()
+                    .flat_map(narrow)
+                    .collect())
             }
             Ok(r) if r.format == TRELLIS && whole => turned(f, &matrix, range),
             Ok(_) => codes_packed(f, &matrix, range),
@@ -693,7 +573,7 @@ impl Release {
     fn exists(&self, file: &str) -> bool {
         match &self.at {
             Where::Dir(dir) => dir.join(format!("{file}.safetensors")).is_file(),
-            Where::Url(_) => self.with(file, |_| Ok(())).is_ok(),
+            Where::Url(_) => self.has(file),
         }
     }
 
@@ -798,26 +678,19 @@ impl Release {
             };
             // Keep the matrix packed, its rotations beside the codes.
             let whole = trellis::turned_for(k, book).map_or(Stored::F32, Stored::Form);
-            out.push(Slice {
-                name: name("weight"),
-                shape: vec![outp, inp],
-                stored: whole,
-            });
-            out.push(Slice {
-                name: name("codes"),
-                shape: vec![outp, inp],
-                stored: Stored::Form(form),
-            });
-            out.push(Slice {
-                name: name("suh"),
-                shape: vec![inp],
-                stored: Stored::F16,
-            });
-            out.push(Slice {
-                name: name("svh"),
-                shape: vec![outp],
-                stored: Stored::F16,
-            });
+            let parts = [
+                ("weight", vec![outp, inp], whole),
+                ("codes", vec![outp, inp], Stored::Form(form)),
+                ("suh", vec![inp], Stored::F16),
+                ("svh", vec![outp], Stored::F16),
+            ];
+            for (part, shape, stored) in parts {
+                out.push(Slice {
+                    name: name(part),
+                    shape,
+                    stored,
+                });
+            }
         }
         // Each matrix's stored parts, then codebook-named codes.
         let parts = [
@@ -873,11 +746,9 @@ impl Offer for Release {
             }
         }
         for layer in 0.. {
-            let has_idx = self.with(&experts::index_file(layer), |_| Ok(())).is_ok();
-            let has_dense = dense.single.is_none()
-                && self
-                    .with(&format!("dense/exlr8-dense-{layer:03}"), |_| Ok(()))
-                    .is_ok();
+            let has_idx = self.has(&experts::index_file(layer));
+            let has_dense =
+                dense.single.is_none() && self.has(&format!("dense/exlr8-dense-{layer:03}"));
             if !has_idx && !has_dense {
                 break;
             }
@@ -889,7 +760,7 @@ impl Offer for Release {
         layers.dedup();
         for layer in layers {
             let index = experts::index_file(layer);
-            if self.with(&index, |_| Ok(())).is_err() {
+            if !self.has(&index) {
                 continue;
             }
             let Some(forms) = self.expert_forms(layer) else {

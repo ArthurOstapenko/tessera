@@ -1,113 +1,11 @@
 //! Parallel packing helpers for exlr8 block and fp8-row matrices.
 
-use crate::exlr8::{Record, coded, rows};
+use super::format::coded;
 use crate::file::{Error, File};
 use crate::offer::narrow;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use tessera_engine::storage::Form;
-use tessera_engine::{E4M3, block, trellis};
-
-/// Record field 0: how the matrix is stored.
-pub(crate) const TRELLIS: i64 = 1;
-pub(crate) const INT4: i64 = 2;
-pub(crate) const MXFP8: i64 = 3;
-pub(crate) const FP8_BLOCK: i64 = 4;
-pub(crate) const FP8_ROW: i64 = 5;
-pub(crate) const BF16: i64 = 6;
-pub(crate) const FP32: i64 = 7;
-pub(crate) const ROWS: i64 = 9;
-pub(crate) const INT2: i64 = 10;
-
-/// The block form a format's planes join into.
-pub(crate) fn block_form(format: i64) -> Option<&'static dyn Form> {
-    match format {
-        INT4 => Some(&block::INT4_G32),
-        INT2 => Some(&block::INT2_G32),
-        MXFP8 => Some(&block::MXFP8),
-        _ => None,
-    }
-}
-
-/// Rows `first..first + count` of a block form matrix.
-pub(crate) fn blocks(
-    f: &File,
-    name: &str,
-    r: &Record,
-    (first, count): (usize, usize),
-) -> Result<Vec<u8>, Error> {
-    let (scale_part, code_part, scale_bytes, code_bytes) = match r.format {
-        INT4 => ("s4", "q4", 2, 16),
-        INT2 => ("s2", "q2", 2, 8),
-        _ => ("e8m0", "fp8", 1, 32),
-    };
-    if !r.inp.is_multiple_of(32) || first + count > r.out {
-        return Err(Error::DType(format!("{name}: {count} rows of {}", r.inp)));
-    }
-    if count == 0 || r.inp == 0 {
-        return Ok(Vec::new());
-    }
-    let grouped = r.format == INT4 && r.side == trellis::INPUT_SIDE as i64;
-    let groups = r.inp / 32;
-    let (scales, codes, base_first) = if grouped {
-        (
-            f.bytes(&format!("{name}.{scale_part}"))?,
-            f.bytes(&format!("{name}.{code_part}"))?,
-            first,
-        )
-    } else {
-        (
-            f.bytes_at(
-                &format!("{name}.{scale_part}"),
-                (first * groups * scale_bytes) as u64,
-                Some((count * groups * scale_bytes) as u64),
-            )?,
-            f.bytes_at(
-                &format!("{name}.{code_part}"),
-                (first * groups * code_bytes) as u64,
-                Some((count * groups * code_bytes) as u64),
-            )?,
-            0,
-        )
-    };
-    Ok(pack_blocks(
-        &scales,
-        &codes,
-        r.out,
-        groups,
-        scale_bytes,
-        code_bytes,
-        grouped,
-        (base_first, count),
-    ))
-}
-
-/// A matrix in a format other than trellis, as `[out][in]`.
-pub(crate) fn plain(f: &File, name: &str, r: &Record, format: i64) -> Result<Vec<f32>, Error> {
-    let inp = r.inp;
-    let fp8 = || f.bytes(&format!("{name}.fp8"));
-    if let Some(form) = block_form(format) {
-        return Ok(form.unpack_all(&blocks(f, name, r, (0, r.out))?));
-    }
-    let lut = e4m3_lut();
-    match format {
-        FP8_ROW => {
-            let scale = f.floats(&format!("{name}.scale"))?;
-            let row = |(i, c): (usize, &u8)| lut[*c as usize] * scale[i / inp];
-            Ok(fp8()?.iter().enumerate().map(row).collect())
-        }
-        FP8_BLOCK => {
-            let scale = f.floats(&format!("{name}.scale"))?;
-            let at = |i: usize| scale[i / inp / 128 * inp.div_ceil(128) + i % inp / 128];
-            let value = |(i, c): (usize, &u8)| lut[*c as usize] * at(i);
-            Ok(fp8()?.iter().enumerate().map(value).collect())
-        }
-        BF16 => f.floats(&format!("{name}.bf16")),
-        FP32 => f.floats(&format!("{name}.fp32")),
-        ROWS => rows(f, name, r, |x| *x),
-        other => Err(Error::DType(format!("{name} is in exlr8 format {other}"))),
-    }
-}
+use tessera_engine::{E4M3, trellis};
 
 /// Lookup table for all 256 E4M3 byte values.
 pub(crate) fn e4m3_lut() -> &'static [f32; 256] {

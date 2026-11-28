@@ -1,6 +1,6 @@
 //! How an exlr8 file's names become HF names.
 
-use crate::exlr8_experts as experts;
+use super::experts;
 use crate::file::{Error, File};
 use crate::offer::Offer;
 use std::collections::HashMap;
