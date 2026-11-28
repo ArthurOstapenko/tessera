@@ -1,7 +1,7 @@
 //! Ranks, proxies and links under a seeded random schedule.
 
 use crate::proxy::{Fetched, Fetcher, Host, Lane, Link, Op, Part, Pool, Proxy, Sent, Word};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use tessera_engine_comm::Error as CommError;
 
 /// Words in one part, and in one all-to-all block.
@@ -32,23 +32,101 @@ fn word(rank: u32, ordinal: u64, j: usize) -> u64 {
     (u64::from(rank) << 48) ^ (ordinal << 16) ^ j as u64
 }
 
+/// Flat word storage for one pool.
+struct PoolMem {
+    slots: usize,
+    group: usize,
+    words: Vec<u64>,
+}
+
+impl PoolMem {
+    fn new(p: Pool) -> Self {
+        let (slots, group) = (p.depth as usize, (p.group as usize).max(1));
+        let len = 1 + 2 * slots + group + 3 * slots * group;
+        Self {
+            slots,
+            group,
+            words: vec![0; len],
+        }
+    }
+
+    fn grid(&self, plane: usize, slot: u32, rank: u32) -> usize {
+        let (s, g) = (self.slots, self.group);
+        1 + 2 * s + g + plane * s * g + slot as usize * g + rank as usize
+    }
+}
+
 /// Host memory: counts stores, notes a word that went back.
-#[derive(Default)]
 struct Mem {
-    words: HashMap<Word, u64>,
+    epoch: u64,
+    abort: u64,
+    pools: Vec<PoolMem>,
     back: Option<String>,
     stores: u64,
 }
 
+impl Mem {
+    fn new(pools: &[Pool]) -> Self {
+        Self {
+            epoch: 0,
+            abort: 0,
+            pools: pools.iter().copied().map(PoolMem::new).collect(),
+            back: None,
+            stores: 0,
+        }
+    }
+
+    fn loc(&self, word: Word) -> (usize, usize) {
+        let (pool, idx) = match word {
+            Word::Sent { pool } => (pool, 0),
+            Word::Trigger { pool, slot } => (pool, 1 + slot as usize),
+            Word::Done { pool, slot } => {
+                (pool, 1 + self.pools[pool as usize].slots + slot as usize)
+            }
+            Word::Credit { pool, rank } => (
+                pool,
+                1 + 2 * self.pools[pool as usize].slots + rank as usize,
+            ),
+            Word::Flag { pool, slot, rank } => {
+                (pool, self.pools[pool as usize].grid(0, slot, rank))
+            }
+            Word::Count { pool, slot, rank } => {
+                (pool, self.pools[pool as usize].grid(1, slot, rank))
+            }
+            Word::Size { pool, slot, rank } => {
+                (pool, self.pools[pool as usize].grid(2, slot, rank))
+            }
+            Word::Epoch | Word::Abort => unreachable!(),
+        };
+        (pool as usize, idx)
+    }
+}
+
 impl Host for Mem {
     fn load(&self, word: Word) -> u64 {
-        self.words.get(&word).copied().unwrap_or(0)
+        match word {
+            Word::Epoch => self.epoch,
+            Word::Abort => self.abort,
+            _ => {
+                let (p, i) = self.loc(word);
+                self.pools[p].words[i]
+            }
+        }
     }
 
     fn store(&mut self, word: Word, value: u64) {
         self.stores += 1;
         let rising = matches!(word, Word::Sent { .. } | Word::Credit { .. });
-        let old = self.words.insert(word, value).unwrap_or(0);
+        let slot = match word {
+            Word::Epoch => &mut self.epoch,
+            Word::Abort => &mut self.abort,
+            _ => {
+                let (p, i) = self.loc(word);
+                &mut self.pools[p].words[i]
+            }
+        };
+        let old = *slot;
+        *slot = value;
         if rising && value < old && self.back.is_none() {
             self.back = Some(format!("{word:?} went from {old} to {value}"));
         }
@@ -75,23 +153,21 @@ enum Msg {
 }
 
 /// Messages for the network, and finished work.
-#[derive(Default)]
-struct SimLink {
+struct SimLink<'a> {
     out: Vec<(u32, u32, Msg)>,
     sent: Vec<Sent>,
-    me: u32,
-    groups: Vec<Vec<u32>>,
+    places: Vec<Option<u32>>,
+    groups: &'a [Vec<u32>],
     split: Vec<bool>,
 }
 
-impl SimLink {
+impl SimLink<'_> {
     fn place(&self, pool: u32) -> u32 {
-        let group = &self.groups[pool as usize];
-        group.iter().position(|&r| r == self.me).unwrap() as u32
+        self.places[pool as usize].unwrap()
     }
 }
 
-impl Link for SimLink {
+impl Link for SimLink<'_> {
     fn put(&mut self, part: Part) -> Result<(), CommError> {
         let Part {
             pool,
@@ -183,8 +259,8 @@ enum Phase {
 }
 
 /// One rank's kernel, run as the rules allow.
-struct Device {
-    program: Vec<usize>,
+struct Device<'a> {
+    program: &'a [usize],
     at: usize,
     open: Option<(Job, Phase)>,
     /// Deferred waits and reads, per pool.
@@ -195,13 +271,41 @@ struct Device {
     bump: bool,
 }
 
+/// One pool's send and receive slots for a rank.
+struct PoolData {
+    group: usize,
+    send: Vec<Vec<u64>>,
+    recv: Vec<Vec<u64>>,
+    unread: Vec<Option<u64>>,
+}
+
+impl PoolData {
+    fn new(p: Pool) -> Self {
+        let (slots, group) = (p.depth as usize, (p.group as usize).max(1));
+        Self {
+            group,
+            send: vec![Vec::new(); slots],
+            recv: vec![Vec::new(); slots * group],
+            unread: vec![None; slots * group],
+        }
+    }
+
+    fn recv_idx(&self, slot: u32, rank: u32) -> usize {
+        slot as usize * self.group + rank as usize
+    }
+}
+
 /// A rank's send and receive buffers.
-#[derive(Default)]
 struct Data {
-    send: HashMap<(u32, u32), Vec<u64>>,
-    recv: HashMap<(u32, u32, u32), Vec<u64>>,
-    /// Receive slots written but not yet read, by ordinal.
-    unread: HashMap<(u32, u32, u32), u64>,
+    pools: Vec<PoolData>,
+}
+
+impl Data {
+    fn new(pools: &[Pool]) -> Self {
+        Self {
+            pools: pools.iter().copied().map(PoolData::new).collect(),
+        }
+    }
 }
 
 /// A whole run's setup.
@@ -223,31 +327,85 @@ pub(crate) struct Plan {
 struct Speeds {
     devices: Vec<usize>,
     proxies: Vec<usize>,
-    wires: HashMap<(u32, u32, u32), usize>,
+}
+
+struct Wire {
+    key: (u32, u32, u32),
+    queue: VecDeque<Msg>,
+    speed: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
 enum Act {
     Device(usize, bool),
     Proxy(usize),
-    Wire((u32, u32, u32)),
+    Wire(usize),
+}
+
+/// Source group ranks for a collective wait, without allocating.
+#[derive(Clone, Copy)]
+struct Sources {
+    cur: u32,
+    end: u32,
+    skip: u32,
+}
+
+impl Sources {
+    fn of(op: Op, group_len: u32, me: u32) -> Self {
+        match op {
+            Op::Fetch => Self {
+                cur: 0,
+                end: 1,
+                skip: u32::MAX,
+            },
+            Op::Recv => Self {
+                cur: 1 - me,
+                end: 2 - me,
+                skip: u32::MAX,
+            },
+            _ => Self {
+                cur: 0,
+                end: group_len,
+                skip: me,
+            },
+        }
+    }
+}
+
+impl Iterator for Sources {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        if self.cur == self.skip {
+            self.cur += 1;
+        }
+        if self.cur >= self.end {
+            return None;
+        }
+        let k = self.cur;
+        self.cur += 1;
+        Some(k)
+    }
 }
 
 struct World<'a> {
     plan: &'a Plan,
     places: Vec<Vec<Option<u32>>>,
-    devices: Vec<Device>,
+    devices: Vec<Device<'a>>,
     proxies: Vec<Proxy>,
     mems: Vec<Mem>,
-    links: Vec<SimLink>,
+    links: Vec<SimLink<'a>>,
     fetchers: Vec<SimFetch>,
     data: Vec<Data>,
     /// Ordered queues, by sender, receiver and pool.
-    wires: HashMap<(u32, u32, u32), VecDeque<Msg>>,
+    wires: Vec<Wire>,
+    wire_ids: Vec<usize>,
+    in_flight: usize,
     resynced: bool,
     /// A blocked device's store count, and proxies with news.
     stuck: Vec<Option<u64>>,
     news: Vec<bool>,
+    acts: Vec<(Act, usize)>,
 }
 
 /// Runs `plan` under `seed`. Errs on a broken rule.
@@ -255,14 +413,13 @@ pub(crate) fn run(plan: &Plan, seed: u64) -> Result<(), String> {
     let ranks = plan.programs.len();
     let mut world = World::new(plan)?;
     let mut rng = Rng(seed | 1);
-    let mut speeds = Speeds {
+    let speeds = Speeds {
         devices: (0..ranks).map(|_| rng.speed()).collect(),
         proxies: (0..ranks).map(|_| rng.speed()).collect(),
-        wires: HashMap::new(),
     };
     while !world.finished() {
         world.resync()?;
-        let Some(act) = world.pick(&mut speeds, &mut rng) else {
+        let Some(act) = world.pick(&speeds, &mut rng) else {
             return Err(format!("seed {seed}: stalled: {}", world.state()));
         };
         world.act(act)?;
@@ -290,16 +447,19 @@ impl<'a> World<'a> {
         let mut world = World {
             plan,
             places: (0..ranks).map(place).collect(),
-            devices: Vec::new(),
-            proxies: Vec::new(),
-            mems: (0..ranks).map(|_| Mem::default()).collect(),
-            links: Vec::new(),
-            fetchers: Vec::new(),
-            data: (0..ranks).map(|_| Data::default()).collect(),
-            wires: HashMap::new(),
+            devices: Vec::with_capacity(ranks as usize),
+            proxies: Vec::with_capacity(ranks as usize),
+            mems: (0..ranks).map(|_| Mem::new(&plan.pools)).collect(),
+            links: Vec::with_capacity(ranks as usize),
+            fetchers: Vec::with_capacity(ranks as usize),
+            data: (0..ranks).map(|_| Data::new(&plan.pools)).collect(),
+            wires: Vec::new(),
+            wire_ids: vec![usize::MAX; ranks as usize * ranks as usize * plan.pools.len().max(1)],
+            in_flight: 0,
             resynced: false,
             stuck: vec![None; ranks as usize],
             news: vec![true; ranks as usize],
+            acts: Vec::with_capacity(ranks as usize * 4),
         };
         for r in 0..ranks {
             let mine = world.places[r as usize].iter().zip(&plan.pools);
@@ -316,19 +476,19 @@ impl<'a> World<'a> {
                 plan.base,
             );
             world.proxies.push(proxy.map_err(|e| e.to_string())?);
-            let groups = plan.groups.clone();
             world.links.push(SimLink {
-                me: r,
-                groups,
+                out: Vec::new(),
+                sent: Vec::new(),
+                places: world.places[r as usize].clone(),
+                groups: &plan.groups,
                 split: split.clone(),
-                ..SimLink::default()
             });
             world.fetchers.push(SimFetch {
                 me: r,
                 ..SimFetch::default()
             });
             world.devices.push(Device {
-                program: plan.programs[r as usize].clone(),
+                program: &plan.programs[r as usize],
                 at: 0,
                 open: None,
                 later: vec![VecDeque::new(); plan.pools.len()],
@@ -340,13 +500,13 @@ impl<'a> World<'a> {
         Ok(world)
     }
 
-    fn idle(d: &Device) -> bool {
+    fn idle(d: &Device<'_>) -> bool {
         let done = d.later.iter().all(VecDeque::is_empty) && d.open.is_none() && !d.bump;
         d.at == d.program.len() && done
     }
 
     fn finished(&self) -> bool {
-        self.devices.iter().all(World::idle) && self.wires.values().all(VecDeque::is_empty)
+        self.in_flight == 0 && self.devices.iter().all(World::idle)
     }
 
     fn state(&self) -> String {
@@ -355,33 +515,42 @@ impl<'a> World<'a> {
             .iter()
             .map(|d| (d.at, d.open.map(|o| o.0.ordinal)))
             .collect();
-        let wires: usize = self.wires.values().map(VecDeque::len).sum();
-        format!("devices {at:?}, {wires} messages in flight")
+        format!("devices {at:?}, {} messages in flight", self.in_flight)
     }
 
     /// A weighted pick among the actors that may move.
-    fn pick(&self, speeds: &mut Speeds, rng: &mut Rng) -> Option<Act> {
-        let mut acts = Vec::new();
+    fn pick(&mut self, speeds: &Speeds, rng: &mut Rng) -> Option<Act> {
+        self.acts.clear();
+        let mut total = 0usize;
         for r in 0..self.devices.len() {
             let blocked = self.stuck[r] == Some(self.mems[r].stores);
             if !blocked && !World::idle(&self.devices[r]) {
-                acts.push((Act::Device(r, rng.below(4) == 0), speeds.devices[r]));
+                let w = speeds.devices[r];
+                self.acts.push((Act::Device(r, rng.below(4) == 0), w));
+                total += w;
             }
             if self.news[r] {
-                acts.push((Act::Proxy(r), speeds.proxies[r]));
+                let w = speeds.proxies[r];
+                self.acts.push((Act::Proxy(r), w));
+                total += w;
             }
         }
-        for (key, queue) in &self.wires {
-            if !queue.is_empty() {
-                let speed = *speeds.wires.entry(*key).or_insert_with(|| rng.speed());
-                acts.push((Act::Wire(*key), speed));
+        if self.in_flight > 0 {
+            for (id, wire) in self.wires.iter_mut().enumerate() {
+                if !wire.queue.is_empty() {
+                    let speed = *wire.speed.get_or_insert_with(|| rng.speed());
+                    self.acts.push((Act::Wire(id), speed));
+                    total += speed;
+                }
             }
         }
-        let total: usize = acts.iter().map(|a| a.1).sum();
-        let mut at = rng.below(total.max(1));
-        for (act, speed) in &acts {
-            if at < *speed {
-                return Some(*act);
+        if total == 0 {
+            return None;
+        }
+        let mut at = rng.below(total);
+        for &(act, speed) in &self.acts {
+            if at < speed {
+                return Some(act);
             }
             at -= speed;
         }
@@ -399,8 +568,9 @@ impl<'a> World<'a> {
                 self.news[r] = false;
                 self.proxy(r)?;
             }
-            Act::Wire(key) => {
-                self.deliver(key)?;
+            Act::Wire(id) => {
+                let key = self.wires[id].key;
+                self.deliver(id)?;
                 self.news[key.0 as usize] = true;
                 self.news[key.1 as usize] = true;
             }
@@ -418,7 +588,10 @@ impl<'a> World<'a> {
         }
         self.resynced = true;
         let base = self.plan.base + JUMP;
-        self.wires.clear();
+        for wire in &mut self.wires {
+            wire.queue.clear();
+        }
+        self.in_flight = 0;
         for r in 0..self.devices.len() {
             let d = &mut self.devices[r];
             d.at = step;
@@ -426,7 +599,9 @@ impl<'a> World<'a> {
             d.bump = false;
             d.later.iter_mut().for_each(VecDeque::clear);
             d.next.iter_mut().for_each(|n| *n = base);
-            self.data[r].unread.clear();
+            for pd in &mut self.data[r].pools {
+                pd.unread.fill(None);
+            }
             let (link, fetch) = (&mut self.links[r], &mut self.fetchers[r]);
             let reset = self.proxies[r].reset(&mut self.mems[r], link, fetch, base);
             reset.map_err(|e| e.to_string())?;
@@ -509,8 +684,9 @@ impl<'a> World<'a> {
         } else {
             PART
         };
-        let part = (0..words).map(|j| word(r as u32, job.ordinal, j)).collect();
-        self.data[r].send.insert((p, job.slot), part);
+        let part = &mut self.data[r].pools[p as usize].send[job.slot as usize];
+        part.clear();
+        part.extend((0..words).map(|j| word(r as u32, job.ordinal, j)));
         if lane.op == Op::AllToAll {
             for k in 0..group as u32 {
                 let size = Word::Size {
@@ -557,11 +733,7 @@ impl<'a> World<'a> {
         let (op, pool, slot) = (self.plan.lanes[job.lane].op, p as u32, job.slot);
         let group = &self.plan.groups[p];
         let me = self.places[r][p].unwrap();
-        let from: Vec<u32> = match op {
-            Op::Fetch => vec![0],
-            Op::Recv => vec![1 - me],
-            _ => (0..group.len() as u32).filter(|&k| k != me).collect(),
-        };
+        let from = Sources::of(op, group.len() as u32, me);
         let flag = |k| {
             self.mems[r].load(Word::Flag {
                 pool,
@@ -569,7 +741,7 @@ impl<'a> World<'a> {
                 rank: k,
             })
         };
-        if from.iter().any(|&k| flag(k) != job.ordinal) {
+        if from.clone().any(|k| flag(k) != job.ordinal) {
             return Ok(false);
         }
         let split = op == Op::AllToAll;
@@ -578,29 +750,32 @@ impl<'a> World<'a> {
         } else {
             (0, PART)
         };
-        for &k in &from {
-            let key = (pool, slot, k);
-            let got = self.data[r].recv.get(&key).cloned().unwrap_or_default();
+        for k in from {
+            let pd = &mut self.data[r].pools[p];
+            let idx = pd.recv_idx(slot, k);
+            let got = pd.recv[idx].as_slice();
             let owner = if op == Op::Fetch {
                 u32::MAX
             } else {
                 group[k as usize]
             };
-            let want: Vec<u64> = (first..first + len)
-                .map(|j| word(owner, job.ordinal, j))
-                .collect();
+            let matched = got.len() == len
+                && got
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &w)| w == word(owner, job.ordinal, first + i));
             let count = self.mems[r].load(Word::Count {
                 pool,
                 slot,
                 rank: k,
             });
-            if got != want || count != len as u64 {
+            if !matched || count != len as u64 {
                 let ordinal = job.ordinal;
                 return Err(format!(
                     "rank {r} pool {p} ordinal {ordinal}: read {got:x?} ({count})"
                 ));
             }
-            self.data[r].unread.remove(&key);
+            pd.unread[idx] = None;
         }
         self.devices[r].later[p].pop_front();
         if op == Op::Recv {
@@ -613,21 +788,34 @@ impl<'a> World<'a> {
     fn proxy(&mut self, r: usize) -> Result<bool, String> {
         let (link, fetch) = (&mut self.links[r], &mut self.fetchers[r]);
         let moved = self.proxies[r].step(&mut self.mems[r], link, fetch);
+        let ranks = self.devices.len();
+        let pools = self.plan.pools.len().max(1);
         let out = link.out.drain(..).chain(fetch.out.drain(..));
         for (to, pool, msg) in out {
-            self.wires
-                .entry((r as u32, to, pool))
-                .or_default()
-                .push_back(msg);
+            let slot = (r * ranks + to as usize) * pools + pool as usize;
+            let mut id = self.wire_ids[slot];
+            if id == usize::MAX {
+                id = self.wires.len();
+                self.wire_ids[slot] = id;
+                self.wires.push(Wire {
+                    key: (r as u32, to, pool),
+                    queue: VecDeque::new(),
+                    speed: None,
+                });
+            }
+            self.wires[id].queue.push_back(msg);
+            self.in_flight += 1;
         }
         moved.map_err(|e| e.to_string())
     }
 
     /// Delivers the oldest message on one queue.
-    fn deliver(&mut self, key: (u32, u32, u32)) -> Result<bool, String> {
-        let Some(msg) = self.wires.get_mut(&key).and_then(VecDeque::pop_front) else {
+    fn deliver(&mut self, id: usize) -> Result<bool, String> {
+        let key = self.wires[id].key;
+        let Some(msg) = self.wires[id].queue.pop_front() else {
             return Ok(false);
         };
+        self.in_flight -= 1;
         let (from, to, pool) = (key.0 as usize, key.1 as usize, key.2);
         match msg {
             Msg::Put {
@@ -637,16 +825,25 @@ impl<'a> World<'a> {
                 count,
                 block,
             } => {
-                let part = self.data[from]
-                    .send
-                    .get(&(pool, slot))
-                    .cloned()
-                    .unwrap_or_default();
-                let part = match block {
-                    Some(b) => part[b as usize * BLOCK..][..BLOCK].to_vec(),
-                    None => part,
+                let mut stack = [0u64; PART];
+                let mut owned = Vec::new();
+                let buf = &self.data[from].pools[pool as usize].send[slot as usize];
+                let slice: &[u64] = if buf.is_empty() {
+                    &[]
+                } else {
+                    let part = match block {
+                        Some(b) => &buf[b as usize * BLOCK..][..BLOCK],
+                        None => buf.as_slice(),
+                    };
+                    if part.len() <= stack.len() {
+                        stack[..part.len()].copy_from_slice(part);
+                        &stack[..part.len()]
+                    } else {
+                        owned.extend_from_slice(part);
+                        &owned
+                    }
                 };
-                self.land(to, (pool, slot, k), ordinal, part, Some(count))?;
+                self.land(to, (pool, slot, k), ordinal, slice, Some(count))?;
                 let place = self.places[to][pool as usize].unwrap();
                 self.links[from].sent.push(Sent {
                     pool,
@@ -662,8 +859,8 @@ impl<'a> World<'a> {
                 ordinal,
                 requests,
             } => {
-                let rows = (0..PART).map(|j| word(u32::MAX, ordinal, j)).collect();
-                self.land(to, (pool, slot, 0), ordinal, rows, None)?;
+                let rows = std::array::from_fn::<u64, PART, _>(|j| word(u32::MAX, ordinal, j));
+                self.land(to, (pool, slot, 0), ordinal, &rows, None)?;
                 let rows = requests;
                 self.fetchers[to].fetched.push(Fetched {
                     pool,
@@ -682,20 +879,23 @@ impl<'a> World<'a> {
         r: usize,
         key: (u32, u32, u32),
         ordinal: u64,
-        part: Vec<u64>,
+        part: &[u64],
         count: Option<u32>,
     ) -> Result<(), String> {
-        let data = &mut self.data[r];
-        if let Some(old) = data.unread.insert(key, ordinal) {
+        let (pool, slot, rank) = key;
+        let pd = &mut self.data[r].pools[pool as usize];
+        let idx = pd.recv_idx(slot, rank);
+        if let Some(old) = pd.unread[idx].replace(ordinal) {
             return Err(format!(
                 "rank {r} slot {key:?}: ordinal {ordinal} overwrote unread {old}"
             ));
         }
-        data.recv.insert(key, part);
+        let dst = &mut pd.recv[idx];
+        dst.clear();
+        dst.extend_from_slice(part);
         let Some(count) = count else {
             return Ok(());
         };
-        let (pool, slot, rank) = key;
         self.mems[r].store(Word::Count { pool, slot, rank }, u64::from(count));
         self.mems[r].store(Word::Flag { pool, slot, rank }, ordinal);
         Ok(())
