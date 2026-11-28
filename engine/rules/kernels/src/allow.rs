@@ -1,6 +1,7 @@
 //! Masked entries set to -inf, then packed edits.
 
 use crate::WIDE;
+use crate::mask::x_then_plain;
 use tessera_codegen::prelude::*;
 use tessera_graph::Stage;
 use tessera_lower::form::{F32_FORM, Load as Stored, plain};
@@ -137,10 +138,7 @@ pub(crate) struct Allow {
 }
 
 fn allow_accepts(k: &Allow, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => form.name() == k.x_form.name(),
-        _ => !form.narrow(),
-    }
+    x_then_plain(k.x_form, input, form)
 }
 
 fn allow_emits(k: &Allow, form: &dyn Stored) -> bool {
