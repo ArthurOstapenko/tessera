@@ -1,18 +1,12 @@
 //! RDNA 3/3.5 ROCm trellis WMMA rule dispatch.
 
-use super::epi::{
-    epi_accepts, has_bias2, has_other, match_epi_site, pick_divisor, push_epi_reads, rocm_o_bf16,
-};
-use super::{
-    BLOCK, THREADS, TrellisMma, TrellisPreMma, TrellisPrep, TrellisReduce, f32_only,
-    reduce_load_for, rocm_needs, rocm_rule,
-};
+use super::epi::{match_epi_site, pick_divisor};
+use super::prep_fuse::{PrepCfg, plan_trellis_pre};
+use super::{BLOCK, THREADS, TrellisMma, TrellisPreMma, TrellisReduce, rocm_needs, rocm_rule};
 use std::sync::OnceLock;
 use tessera_device::{Backend, flatten_for};
-use tessera_graph::Order;
 use tessera_linear::Dense;
-use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
+use tessera_lower::{Draft, Needs, T, Tree};
 
 const ROCM_TRELLIS: &str = include_str!("rocm_trellis.cu");
 const SMEM_T1: usize = 24 * 1024;
@@ -62,7 +56,7 @@ pub(crate) fn pre_needs() -> Needs {
     rocm_needs(SMEM_PRE, THREADS, true)
 }
 
-fn rocm_pre_ks(m: usize, n: usize, k: usize) -> usize {
+pub(crate) fn rocm_pre_ks(m: usize, n: usize, k: usize) -> usize {
     let ibs = k / BLOCK;
     let tile = pre_tile(m, n);
     let base = (n / BLOCK) * m.div_ceil(tile);
@@ -88,91 +82,22 @@ pub(crate) fn small_entry(t: &TrellisMma) -> &'static str {
 }
 
 pub(crate) fn pre_entry(t: &TrellisPreMma) -> &'static str {
-    match (t.tile, t.bits, t.book, t.turned, t.ks > 1) {
-        (256, 4, 0, true, false) => "rocm_dtr_pre_k4_t16",
-        (128, 4, 0, true, true) => "rocm_dtr_pre_k4_t8s",
-        (128, 4, 0, true, false) => "rocm_dtr_pre_k4_t8",
-        (64, 4, 0, true, true) => "rocm_dtr_pre_k4_t4s",
-        (64, 4, 0, true, false) => "rocm_dtr_pre_k4_t4",
-        (256, _, _, _, _) => "rocm_dtr_pre_gen16",
-        (128, _, _, _, _) => "rocm_dtr_pre_gen8",
-        (_, _, _, _, _) => "rocm_dtr_pre_gen4",
+    match (t.tile, t.bits, t.book, t.turned, t.ks > 1, t.rot_out) {
+        (256, 4, 0, true, false, true) => "rocm_dtr_pre_k4_t16r",
+        (256, 4, 0, true, false, false) => "rocm_dtr_pre_k4_t16",
+        (128, 4, 0, true, false, true) => "rocm_dtr_pre_k4_t8r",
+        (128, 4, 0, true, true, _) => "rocm_dtr_pre_k4_t8s",
+        (128, 4, 0, true, false, false) => "rocm_dtr_pre_k4_t8",
+        (64, 4, 0, true, false, true) => "rocm_dtr_pre_k4_t4r",
+        (64, 4, 0, true, true, _) => "rocm_dtr_pre_k4_t4s",
+        (64, 4, 0, true, false, false) => "rocm_dtr_pre_k4_t4",
+        (256, _, _, _, _, _) => "rocm_dtr_pre_gen16",
+        (128, _, _, _, _, _) => "rocm_dtr_pre_gen8",
+        (_, _, _, _, _, _) => "rocm_dtr_pre_gen4",
     }
 }
 
-/// Split-K ROCm trellis reduction with output rotation and epilogue.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "rocm_trellis_reduce_epi",
-    sizes = [self.m, self.n, self.ks],
-    work = self.m * self.n * self.ks,
-    accepts = red_accepts,
-    emits = f32_only,
-    needs = rocm_needs(0, THREADS, false),
-    order = Order::PerConfig,
-    source = tessera_lower::Source::rocm(rocm_trellis_source(), "rocm_dtr_reduce_epi"),
-    launches = red_launches,
-    load = red_load,
-    unproven,
-)]
-struct RocmTrellisRed {
-    m: usize,
-    n: usize,
-    ks: usize,
-    turned: bool,
-    mode: u32,
-}
-
-fn red_accepts(r: &RocmTrellisRed, input: usize, form: &dyn Stored) -> bool {
-    let other_at = 1 + usize::from(r.turned);
-    if input >= other_at {
-        return epi_accepts(r.mode, input, other_at, rocm_o_bf16(r.mode), form);
-    }
-    form.name() == "f32"
-}
-
-fn red_load(r: &RocmTrellisRed, _: usize) -> Option<Load> {
-    let mut load = reduce_load_for(r.m, r.n, r.ks, r.turned, false)?;
-    push_epi_reads(&mut load.reads, r.mode, rocm_o_bf16(r.mode), r.m, r.n);
-    Some(load)
-}
-
-fn red_launches(r: &RocmTrellisRed, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: r.n / BLOCK,
-        down: r.m.div_ceil(8),
-        threads: THREADS,
-    };
-    let svh = if r.turned { step.read(1) } else { step.read(0) };
-    let other_at = 1 + usize::from(r.turned);
-    let has_o = has_other(r.mode);
-    let other = if has_o {
-        step.read(other_at)
-    } else {
-        step.read(0)
-    };
-    let bias_at = other_at + usize::from(has_o);
-    let bias = if has_bias2(r.mode) {
-        step.read(bias_at)
-    } else {
-        step.read(0)
-    };
-    let args = vec![
-        step.read(0),
-        svh,
-        other,
-        bias,
-        step.out(),
-        Arg::count(r.m),
-        Arg::count(r.n),
-        Arg::count(r.ks),
-        Arg::count(usize::from(r.turned)),
-        Arg::value(&r.mode),
-    ];
-    vec![Launch { args, shape }]
-}
-
-fn dense_pick(tree: &Tree, at: T) -> Option<Dense> {
+pub(crate) fn dense_pick(tree: &Tree, at: T) -> Option<Dense> {
     Dense::find(tree, at, BLOCK)?.ok()
 }
 
@@ -185,86 +110,13 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         return None;
     }
     if m >= 33 {
-        let [suh, svh] = d.turn.map_or([None, None], |[u, v]| [Some(u), Some(v)]);
-        let p_reads = [d.x].into_iter().chain(suh).map(Read::Node);
-        let prep = TrellisPrep {
-            m,
-            k,
-            min_blocks: None,
-            turned,
+        let cfg = PrepCfg {
             mx8: false,
-            x_bf16: false,
             rocm: true,
+            prep_blk: None,
+            red_blk: None,
         };
-        let pre_len = m.div_ceil(64) * (k / BLOCK) * 8 * 512;
-        let ks = if d.bits == 4 && d.book == 0 && turned {
-            rocm_pre_ks(m, n, k)
-        } else {
-            1
-        };
-        let tile = pre_tile(m, n);
-        if ks > 1 {
-            let mma = TrellisPreMma {
-                m,
-                n,
-                k,
-                ks,
-                tile,
-                min_blocks: None,
-                bits: d.bits,
-                book: d.book,
-                turned,
-                y_bf16: false,
-                rocm: true,
-                mx8: false,
-                mode: 0,
-                o_bf16: false,
-                form: d.form,
-            };
-            let red = RocmTrellisRed {
-                m,
-                n,
-                ks,
-                turned,
-                mode: epi.mode,
-            };
-            let r_reads = [Read::Draft(1)]
-                .into_iter()
-                .chain(svh.map(Read::Node))
-                .chain(epi.other.map(Read::Node))
-                .chain(epi.bias2.map(Read::Node));
-            return Some(Ok(vec![
-                Draft::new(prep, p_reads, pre_len),
-                Draft::new(mma, [Read::Draft(0), Read::Node(d.w)], ks * m * n),
-                Draft::new(red, r_reads, m * n),
-            ]));
-        }
-        let m_reads = [Read::Draft(0), Read::Node(d.w)]
-            .into_iter()
-            .chain(svh.map(Read::Node))
-            .chain(epi.other.map(Read::Node))
-            .chain(epi.bias2.map(Read::Node));
-        let mma = TrellisPreMma {
-            m,
-            n,
-            k,
-            ks: 1,
-            tile,
-            min_blocks: None,
-            bits: d.bits,
-            book: d.book,
-            turned,
-            y_bf16: false,
-            rocm: true,
-            mx8: false,
-            mode: epi.mode,
-            o_bf16: epi.o_bf16,
-            form: d.form,
-        };
-        return Some(Ok(vec![
-            Draft::new(prep, p_reads, pre_len),
-            Draft::new(mma, m_reads, m * n),
-        ]));
+        return Some(plan_trellis_pre(tree, at, &d, epi, cfg));
     }
     let ks = dtr_ks_for(m, n, k, 4, [80, 40]);
     let mma = TrellisMma {

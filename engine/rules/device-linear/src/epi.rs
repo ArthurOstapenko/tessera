@@ -95,7 +95,7 @@ impl MmDims for Dense {
     }
 }
 
-fn is_io(form: &dyn Stored, allow_bf16_io: bool) -> bool {
+pub(crate) fn is_io(form: &dyn Stored, allow_bf16_io: bool) -> bool {
     form.name() == "f32" || (allow_bf16_io && form.name() == "bf16")
 }
 
@@ -139,14 +139,20 @@ pub(crate) fn rocm_o_bf16(mode: u32) -> bool {
     matches!(mode & 15, 2 | 6 | 7) && is_bias_bf16(mode)
 }
 
-pub(crate) fn epi_args(step: &Step, other_at: usize, mode: u32, active: bool) -> (Arg, Arg) {
+pub(crate) fn epi_args(
+    step: &Step,
+    other_at: usize,
+    mode: u32,
+    active: bool,
+    rot_out: bool,
+) -> (Arg, Arg) {
     let has_o = active && has_other(mode);
     let other = if has_o {
         step.read(other_at)
     } else {
         step.read(0)
     };
-    let bias = if active && has_bias2(mode) {
+    let bias = if active && (has_bias2(mode) || rot_out) {
         step.read(other_at + usize::from(has_o))
     } else {
         step.read(0)

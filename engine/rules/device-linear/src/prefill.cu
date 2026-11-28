@@ -51,7 +51,7 @@ template <u32 NT>
 union alignas(16) dtr_pre_smem {
     static constexpr u32 BS = (NT == 8u) ? 2u : 1u;
     struct { u32 btab[BS][NT * DTR_TILE]; u32 wtiles[2][2048]; } k;
-    float out[32][128];
+    struct { float out[32][128]; u32 rot[4 * DTR_TILE]; } e;
 };
 
 static __device__ __forceinline__ void dtr_store_frag(u32* tile, u32 row, u32 lane, bool valid,
@@ -171,15 +171,16 @@ static __device__ __forceinline__ void dtr_load_x(u32* dst_base, const u32* xpre
     }
 }
 
-template <u32 K, u32 BOOK, u32 NT, bool TURNED, bool SPLIT>
+template <u32 K, u32 BOOK, u32 NT, bool TURNED, bool SPLIT, bool ROT_OUT = false>
 static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u8* w,
                                                     const float* svh, const trellis::o_t* other,
                                                     const u8* bias_p, trellis::y_t* out, u32 m,
                                                     u32 n, u32 k, u32 mode, u32 ks,
                                                     dtr_pre_smem<NT>& sm) {
     constexpr u32 TB = 32u * K, BS = dtr_pre_smem<NT>::BS;
-    const u32* xpre = reinterpret_cast<const u32*>(xpre_f);
-    u32 blk_total = k >> 7u;
+    u32 blk_total = k >> 7u, xslot = (mode >> 6u) & 3u;
+    const u32* xpre = reinterpret_cast<const u32*>(xpre_f) +
+                      u64(xslot) * u64((m + 63u) >> 6u) * blk_total * DTR_STRIDE;
     u32 nblk = n >> 7u, mb = (m + 8u * NT - 1u) / (8u * NT);
     u32 ob_in = SPLIT ? (blockIdx.x % nblk) : blockIdx.x;
     u32 p = SPLIT ? (blockIdx.x / nblk) : 0u;
@@ -262,10 +263,13 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
         return;
     }
     u32 base = (ob << 7u) + (lane << 2u), eb = mode & 15u;
-    float sc[4], bias[4] = {};
+    float sc[4], bias[4] = {}, suh_n[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     trellis::load4(svh + base, sc);
     if (eb == 2u || eb == 6u || eb == 7u) trellis::load_o4(other + base, bias);
-    else if (eb == 8u) dl_load_b4(bias_p, base, (mode & 16u) != 0u, bias);
+    else if constexpr (!ROT_OUT) {
+        if (eb == 8u) dl_load_b4(bias_p, base, (mode & 16u) != 0u, bias);
+    }
+    if constexpr (ROT_OUT) trellis::load4(reinterpret_cast<const float*>(bias_p) + base, suh_n);
 #pragma unroll
     for (u32 h = 0u; h < NT; h += 4u) {
         if (h >= active_ti) break;
@@ -273,21 +277,47 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
 #pragma unroll
         for (u32 ti = 0u; ti < 4u; ti++) {
             u32 r = ((h + ti) << 3u) + rc, lr = (ti << 3u) + rc;
-            if (r < nr) { sm.out[lr][col] = acc[h + ti][0]; sm.out[lr][col + 8u] = acc[h + ti][2]; }
-            if (r + 1u < nr) { sm.out[lr + 1u][col] = acc[h + ti][1]; sm.out[lr + 1u][col + 8u] = acc[h + ti][3]; }
+            if (r < nr) { sm.e.out[lr][col] = acc[h + ti][0]; sm.e.out[lr][col + 8u] = acc[h + ti][2]; }
+            if (r + 1u < nr) { sm.e.out[lr + 1u][col] = acc[h + ti][1]; sm.e.out[lr + 1u][col + 8u] = acc[h + ti][3]; }
         }
         prim::block_sync();
+        if constexpr (ROT_OUT) {
+            u32 n_ti = min(4u, active_ti - h);
 #pragma unroll
-        for (u32 ti = 0u; ti < 4u; ti++) {
-            u32 r = ((h + ti) << 3u) + j;
-            if (r < nr) {
-                float v[4];
-                trellis::load4(&sm.out[(ti << 3u) + j][lane << 2u], v);
-                trellis::wht128(v, trellis::INV_SQRT128);
-                v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
-                u64 off = u64(r0 + r) * n + base;
-                dl_apply_epi4(other, off, bias, v, mode);
-                trellis::store_y4(out + off, make_float4(v[0], v[1], v[2], v[3]));
+            for (u32 ti = 0u; ti < 4u; ti++) {
+                if (ti >= n_ti) break;
+                u32 r = ((h + ti) << 3u) + j;
+                float v[4] = {};
+                if (r < nr) {
+                    trellis::load4(&sm.e.out[(ti << 3u) + j][lane << 2u], v);
+                    trellis::wht128(v, trellis::INV_SQRT128);
+                    v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
+                    dl_apply_epi4(other, u64(r0 + r) * n + base, bias, v, mode);
+                    v[0] *= suh_n[0]; v[1] *= suh_n[1]; v[2] *= suh_n[2]; v[3] *= suh_n[3];
+                    trellis::wht128(v, trellis::INV_SQRT128);
+                }
+                dtr_store_frag(sm.e.rot + ti * DTR_TILE, j, lane, r < nr, v);
+            }
+            prim::block_sync();
+            u32 rt = (r0 >> 6u) + (h >> 3u), n_v4 = n_ti * (DTR_TILE >> 2u);
+            uint4* dst = reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) +
+                                                  (u64(rt) * nblk + ob) * DTR_STRIDE +
+                                                  (h & 4u) * DTR_TILE);
+            const uint4* src = reinterpret_cast<const uint4*>(sm.e.rot);
+            for (u32 i = tid; i < n_v4; i += 256u) dst[i] = src[i];
+        } else {
+#pragma unroll
+            for (u32 ti = 0u; ti < 4u; ti++) {
+                u32 r = ((h + ti) << 3u) + j;
+                if (r < nr) {
+                    float v[4];
+                    trellis::load4(&sm.e.out[(ti << 3u) + j][lane << 2u], v);
+                    trellis::wht128(v, trellis::INV_SQRT128);
+                    v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
+                    u64 off = u64(r0 + r) * n + base;
+                    dl_apply_epi4(other, off, bias, v, mode);
+                    trellis::store_y4(out + off, make_float4(v[0], v[1], v[2], v[3]));
+                }
             }
         }
     }
@@ -321,21 +351,23 @@ static __device__ void dtr_pre_gen(
     else dtr_pre_book<trellis::BOOK_MCG, NT, SPLIT>(xpre, w, svh, other, bias_p, out, m, n, k, bits, turned, mode, ks, sm);
 }
 
-#define DTR_PRE_DEF(NAME, NT, SPLIT, MIN_BLK)                                                   \
+#define DTR_PRE_DEF(NAME, NT, SPLIT, ROT, MIN_BLK)                                              \
     extern "C" __global__ __launch_bounds__(256, MIN_BLK) void NAME(                            \
         const float* xpre, const u8* w, const float* svh, const trellis::o_t* other,            \
         const u8* bias_p, trellis::y_t* out, u32 m, u32 n, u32 k, u32 bits, u32 book,           \
         u32 turned, u32 mode, u32 ks) {                                                         \
         (void)bits; (void)book; (void)turned;                                                   \
         __shared__ dtr_pre_smem<NT> sm;                                                         \
-        dtr_pre_body<4u, trellis::BOOK_MCG, NT, true, SPLIT>(                                   \
+        dtr_pre_body<4u, trellis::BOOK_MCG, NT, true, SPLIT, ROT>(                              \
             xpre, w, svh, other, bias_p, out, m, n, k, mode, ks, sm);                           \
     }
 
-DTR_PRE_DEF(dtr_pre_k4_t8, 8u, false, DTR_T8_BLK)
-DTR_PRE_DEF(dtr_pre_k4_t8s, 8u, true, DTR_T8_BLK)
-DTR_PRE_DEF(dtr_pre_k4_t16, 16u, false, DTR_T16_BLK)
-DTR_PRE_DEF(dtr_pre_k4_t16s, 16u, true, DTR_T16_BLK)
+DTR_PRE_DEF(dtr_pre_k4_t8, 8u, false, false, DTR_T8_BLK)
+DTR_PRE_DEF(dtr_pre_k4_t8s, 8u, true, false, DTR_T8_BLK)
+DTR_PRE_DEF(dtr_pre_k4_t8r, 8u, false, true, DTR_T8_BLK)
+DTR_PRE_DEF(dtr_pre_k4_t16, 16u, false, false, DTR_T16_BLK)
+DTR_PRE_DEF(dtr_pre_k4_t16s, 16u, true, false, DTR_T16_BLK)
+DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 
 #if !defined(PRE_ONLY_DTR_K4)
 #define DTR_PGEN_DEF(NAME, NT, SPLIT, MIN_BLK)                                                  \
@@ -359,25 +391,45 @@ extern "C" __global__ __launch_bounds__(256, DTR_RED_BLK) void dtr_reduce_epi(
     u32 ob = blockIdx.x, nblk = n >> 7u;
     if (ob >= nblk) return;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u, r = (blockIdx.y << 3u) + j;
-    if (r >= m) return;
+    bool rot_out = (mode & 32u) != 0u;
+    if (!rot_out && r >= m) return;
     u32 base = (ob << 7u) + (lane << 2u), eb = mode & 15u;
-    float sc[4] = {1.0f, 1.0f, 1.0f, 1.0f}, bias[4] = {};
-    if (turned != 0u) trellis::load4(svh + base, sc);
-    if (eb == 2u || eb == 6u || eb == 7u) trellis::load_o4(other + base, bias);
-    else if (eb == 8u) dl_load_b4(bias_p, base, (mode & 16u) != 0u, bias);
-    const float* pb = part + u64(ob) * ks * m * 128u + u64(r) * 128u + (lane << 2u);
     float v[4] = {};
-    for (u32 p = 0u; p < ks; p++) {
-        float4 w = trellis::ld_cg_f4(pb + u64(p) * m * 128u);
-        v[0] += w.x; v[1] += w.y; v[2] += w.z; v[3] += w.w;
-    }
-    if (turned != 0u) {
+    if (r < m) {
+        float sc[4] = {1.0f, 1.0f, 1.0f, 1.0f}, bias[4] = {};
+        if (turned != 0u) trellis::load4(svh + base, sc);
+        if (eb == 2u || eb == 6u || eb == 7u) trellis::load_o4(other + base, bias);
+        else if (!rot_out && eb == 8u) dl_load_b4(bias_p, base, (mode & 16u) != 0u, bias);
+        const float* pb = part + u64(ob) * ks * m * 128u + u64(r) * 128u + (lane << 2u);
+        for (u32 p = 0u; p < ks; p++) {
+            float4 w = trellis::ld_cg_f4(pb + u64(p) * m * 128u);
+            v[0] += w.x; v[1] += w.y; v[2] += w.z; v[3] += w.w;
+        }
+        if (turned != 0u) {
+            trellis::wht128(v, trellis::INV_SQRT128);
+            v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
+        }
+        u64 off = u64(r) * n + base;
+        dl_apply_epi4(other, off, bias, v, mode);
+        if (!rot_out) {
+            trellis::store_y4(out + off, make_float4(v[0], v[1], v[2], v[3]));
+            return;
+        }
+        float suh_n[4];
+        trellis::load4(reinterpret_cast<const float*>(bias_p) + base, suh_n);
+        v[0] *= suh_n[0]; v[1] *= suh_n[1]; v[2] *= suh_n[2]; v[3] *= suh_n[3];
         trellis::wht128(v, trellis::INV_SQRT128);
-        v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
     }
-    u64 off = u64(r) * n + base;
-    dl_apply_epi4(other, off, bias, v, mode);
-    trellis::store_y4(out + off, make_float4(v[0], v[1], v[2], v[3]));
+    __shared__ u32 sm_rot[DTR_TILE];
+    dtr_store_frag(sm_rot, j, lane, r < m, v);
+    prim::block_sync();
+    constexpr u32 NV4 = DTR_TILE >> 2u;
+    if (tid < NV4) {
+        u32 rt = blockIdx.y >> 3u, ti = blockIdx.y & 7u;
+        uint4* dst = reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) +
+                                              (u64(rt) * nblk + ob) * DTR_STRIDE + ti * DTR_TILE);
+        dst[tid] = reinterpret_cast<const uint4*>(sm_rot)[tid];
+    }
 }
 
 #endif

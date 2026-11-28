@@ -144,7 +144,7 @@ fn with_mode(base: Graph, mode: u8) -> Graph {
     }
 }
 
-fn with_bf16_x(mut g: Graph) -> Graph {
+pub(crate) fn with_bf16_x(mut g: Graph) -> Graph {
     g.entries[0].inputs[0].ty.dtype = DType::Bf16;
     for n in &mut g.nodes {
         if matches!(n.op, Op::Input { port: 0, .. }) {
@@ -174,7 +174,7 @@ fn extra_inputs(mode: u8, m: usize, n: usize, rng: &mut Noise) -> (Vec<Tensor>, 
     (ins, bias_w)
 }
 
-fn x_pair(m: usize, k: usize, x_bf16: bool, rng: &mut Noise) -> (Tensor, Tensor) {
+pub(crate) fn x_pair(m: usize, k: usize, x_bf16: bool, rng: &mut Noise) -> (Tensor, Tensor) {
     let vals: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.5).collect();
     let shape = vec![m, k];
     if x_bf16 {
@@ -239,8 +239,10 @@ fn linear_mm_entries() {
         "dtr_prep(",
         "DTR_PRE_DEF(dtr_pre_k4_t8,",
         "DTR_PRE_DEF(dtr_pre_k4_t8s,",
+        "DTR_PRE_DEF(dtr_pre_k4_t8r,",
         "DTR_PRE_DEF(dtr_pre_k4_t16,",
         "DTR_PRE_DEF(dtr_pre_k4_t16s,",
+        "DTR_PRE_DEF(dtr_pre_k4_t16r,",
         "DTR_PGEN_DEF(dtr_pre_gen8,",
         "DTR_PGEN_DEF(dtr_pre_gen16,",
         "dtr_reduce_epi(",

@@ -6,6 +6,9 @@ mod epi;
 mod gemv;
 pub(crate) mod mm;
 mod moe;
+mod prep_fuse;
+#[cfg(test)]
+mod prep_fuse_test;
 mod rocm_mm;
 #[cfg(test)]
 mod rocm_test;
@@ -26,7 +29,7 @@ use tessera_graph::Order;
 use tessera_linear::{Dense, launch_args};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree,
 };
 
 const COMMON: &str = include_str!("common.cuh");
@@ -129,7 +132,7 @@ fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
     pick_divisor(ibs, want, cap)
 }
 
-fn dtr_pre_tile(m: usize, n: usize) -> usize {
+pub(crate) fn dtr_pre_tile(m: usize, n: usize) -> usize {
     if (m > 64 && n >= 2048) || (m >= 128 && m.div_ceil(128) * (n / BLOCK) >= 48) {
         128
     } else {
@@ -137,7 +140,14 @@ fn dtr_pre_tile(m: usize, n: usize) -> usize {
     }
 }
 
-fn cuda_pre_ks(tree: &Tree, rule: &str, m: usize, n: usize, k: usize, tile: usize) -> usize {
+pub(crate) fn cuda_pre_ks(
+    tree: &Tree,
+    rule: &str,
+    m: usize,
+    n: usize,
+    k: usize,
+    tile: usize,
+) -> usize {
     let ibs = k / BLOCK;
     if let Some(want) = tree
         .knobs
@@ -210,14 +220,14 @@ fn dtr_source(t: &TrellisMma) -> Source {
     )
 }
 
-fn dtr_needs(bytes: usize) -> Needs {
+pub(crate) fn dtr_needs(bytes: usize) -> Needs {
     Needs {
         bf16_tile: true,
         ..cuda_needs(bytes)
     }
 }
 
-fn prefill_dtr_defs(
+pub(crate) fn prefill_dtr_defs(
     mx8: bool,
     only_k4: bool,
     blk: Option<(&'static str, u32)>,
@@ -488,45 +498,54 @@ fn reduce_launches(r: &TrellisReduce, step: &Step) -> Vec<Launch> {
 /// Split-K trellis reduction with output rotation and epilogue.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "trellis_reduce_epi",
+    name = if self.rocm { "rocm_trellis_reduce_epi" } else { "trellis_reduce_epi" },
     sizes = [self.m, self.n, self.ks],
     work = self.m * self.n * self.ks,
     accepts = cred_accepts,
     emits = cred_emits,
-    needs = dtr_needs(0),
+    needs = if self.rocm {
+        rocm_needs(if (self.mode & 32) != 0 { 2048 } else { 0 }, THREADS, false)
+    } else {
+        dtr_needs(if (self.mode & 32) != 0 { 2048 } else { 0 })
+    },
     order = Order::PerConfig,
-    source = prefill_source_with(
-        "dtr_reduce_epi",
-        prefill_dtr_defs(
-            self.mx8,
-            true,
-            self.min_blocks.map(|v| ("DTR_RED_BLK", v)),
-            false,
-            self.y_bf16,
-            self.o_bf16,
-        ),
-    ),
+    source = if self.rocm {
+        tessera_lower::Source::rocm(rocm_trellis::rocm_trellis_source(), "rocm_dtr_reduce_epi")
+    } else {
+        prefill_source_with(
+            "dtr_reduce_epi",
+            prefill_dtr_defs(
+                self.mx8,
+                true,
+                self.min_blocks.map(|v| ("DTR_RED_BLK", v)),
+                false,
+                self.y_bf16,
+                self.o_bf16,
+            ),
+        )
+    },
     launches = cred_launches,
     load = cred_load,
     load_key = tessera_lower::load_key((
         self.m, self.n, self.ks, self.turned, self.mode, self.mx8, self.min_blocks,
-        self.y_bf16, self.o_bf16,
+        self.y_bf16, self.o_bf16, self.rocm,
     )),
     unproven,
 )]
-struct CudaTrellisRed {
-    m: usize,
-    n: usize,
-    ks: usize,
-    turned: bool,
-    mode: u32,
-    mx8: bool,
-    min_blocks: Option<u32>,
-    y_bf16: bool,
-    o_bf16: bool,
+pub(crate) struct TrellisRedEpi {
+    pub(crate) m: usize,
+    pub(crate) n: usize,
+    pub(crate) ks: usize,
+    pub(crate) turned: bool,
+    pub(crate) mode: u32,
+    pub(crate) mx8: bool,
+    pub(crate) min_blocks: Option<u32>,
+    pub(crate) y_bf16: bool,
+    pub(crate) o_bf16: bool,
+    pub(crate) rocm: bool,
 }
 
-fn cred_accepts(r: &CudaTrellisRed, input: usize, form: &dyn Stored) -> bool {
+fn cred_accepts(r: &TrellisRedEpi, input: usize, form: &dyn Stored) -> bool {
     let other_at = 1 + usize::from(r.turned);
     if input >= other_at {
         return epi_accepts(r.mode, input, other_at, r.o_bf16, form);
@@ -534,24 +553,33 @@ fn cred_accepts(r: &CudaTrellisRed, input: usize, form: &dyn Stored) -> bool {
     form.name() == "f32"
 }
 
-fn cred_emits(r: &CudaTrellisRed, form: &dyn Stored) -> bool {
+fn cred_emits(r: &TrellisRedEpi, form: &dyn Stored) -> bool {
     x_accepts(r.y_bf16, form)
 }
 
-fn cred_load(r: &CudaTrellisRed, _: usize) -> Option<Load> {
+fn cred_load(r: &TrellisRedEpi, _: usize) -> Option<Load> {
     let mut load = reduce_load_for(r.m, r.n, r.ks, r.turned, r.y_bf16)?;
     push_epi_reads(&mut load.reads, r.mode, r.o_bf16, r.m, r.n);
+    if (r.mode & 32) != 0 {
+        load.reads.push((4 * r.n) as f64);
+    }
     Some(load)
 }
 
-fn cred_launches(r: &CudaTrellisRed, step: &Step) -> Vec<Launch> {
+fn cred_launches(r: &TrellisRedEpi, step: &Step) -> Vec<Launch> {
     let shape = Shape::Grid {
         across: r.n / BLOCK,
         down: r.m.div_ceil(8),
         threads: THREADS,
     };
     let svh = if r.turned { step.read(1) } else { step.read(0) };
-    let (other, bias) = epi_args(step, 1 + usize::from(r.turned), r.mode, true);
+    let (other, bias) = epi_args(
+        step,
+        1 + usize::from(r.turned),
+        r.mode,
+        true,
+        (r.mode & 32) != 0,
+    );
     let args = vec![
         step.read(0),
         svh,
@@ -664,21 +692,23 @@ fn prep_launches(p: &TrellisPrep, step: &Step) -> Vec<Launch> {
 }
 
 fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
-    match (t.tile, t.bits, t.book, t.turned, t.ks > 1) {
-        (128, 4, 0, true, true) => "dtr_pre_k4_t16s",
-        (128, 4, 0, true, false) => "dtr_pre_k4_t16",
-        (64, 4, 0, true, true) => "dtr_pre_k4_t8s",
-        (64, 4, 0, true, false) => "dtr_pre_k4_t8",
-        (128, _, _, _, _) => "dtr_pre_gen16",
-        (_, _, _, _, _) => "dtr_pre_gen8",
+    match (t.tile, t.bits, t.book, t.turned, t.ks > 1, t.rot_out) {
+        (128, 4, 0, true, false, true) => "dtr_pre_k4_t16r",
+        (128, 4, 0, true, true, _) => "dtr_pre_k4_t16s",
+        (128, 4, 0, true, false, false) => "dtr_pre_k4_t16",
+        (64, 4, 0, true, false, true) => "dtr_pre_k4_t8r",
+        (64, 4, 0, true, true, _) => "dtr_pre_k4_t8s",
+        (64, 4, 0, true, false, false) => "dtr_pre_k4_t8",
+        (128, _, _, _, _, _) => "dtr_pre_gen16",
+        (_, _, _, _, _, _) => "dtr_pre_gen8",
     }
 }
 
 fn dtr_pre_source(t: &TrellisPreMma) -> Source {
     let entry = dtr_pre_entry(t);
     let def = match entry {
-        "dtr_pre_k4_t16" | "dtr_pre_k4_t16s" => "DTR_T16_BLK",
-        "dtr_pre_k4_t8" | "dtr_pre_k4_t8s" => "DTR_T8_BLK",
+        "dtr_pre_k4_t16" | "dtr_pre_k4_t16s" | "dtr_pre_k4_t16r" => "DTR_T16_BLK",
+        "dtr_pre_k4_t8" | "dtr_pre_k4_t8s" | "dtr_pre_k4_t8r" => "DTR_T8_BLK",
         "dtr_pre_gen16" => "DTR_GEN16_BLK",
         _ => "DTR_GEN8_BLK",
     };
@@ -712,6 +742,7 @@ dtr_mma_kernel! {
             mx8: bool,
             mode: u32,
             o_bf16: bool,
+            rot_out: bool,
         }
     }
 }
@@ -730,7 +761,13 @@ fn pre_mma_load(t: &TrellisPreMma, _: usize) -> Option<Load> {
         _ => &[],
     };
     let x_elem = if t.mx8 { 1 } else { 2 };
-    let y_elem = if t.y_bf16 { 2 } else { 4 };
+    let y_elem = if t.rot_out {
+        x_elem
+    } else if t.y_bf16 {
+        2
+    } else {
+        4
+    };
     let mut load = trellis_mma_load(
         t.form,
         [t.m, t.n, t.k, t.ks],
@@ -741,6 +778,9 @@ fn pre_mma_load(t: &TrellisPreMma, _: usize) -> Option<Load> {
     )?;
     if t.ks == 1 {
         push_epi_reads(&mut load.reads, t.mode, t.o_bf16, t.m, t.n);
+        if t.rot_out {
+            load.reads.push((4 * t.n) as f64);
+        }
     }
     Some(load)
 }
@@ -753,7 +793,7 @@ fn pre_mma_launches(t: &TrellisPreMma, step: &Step) -> Vec<Launch> {
     };
     let has_svh = t.turned && t.ks == 1;
     let svh = if has_svh { step.read(2) } else { step.read(0) };
-    let (other, bias) = epi_args(step, 2 + usize::from(has_svh), t.mode, t.ks == 1);
+    let (other, bias) = epi_args(step, 2 + usize::from(has_svh), t.mode, t.ks == 1, t.rot_out);
     let args = vec![
         step.read(0),
         step.read(1),
@@ -773,110 +813,6 @@ fn pre_mma_launches(t: &TrellisPreMma, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-fn prefill_drafts(
-    tree: &Tree,
-    at: T,
-    d: &Dense,
-    rule: &str,
-    epi: Epi,
-) -> Result<Vec<Draft>, String> {
-    let (m, n, k, turned) = (d.m, d.n, d.k, d.turned());
-    let custom_large = tree.knobs.get(rule, "prefill_large_rows");
-    let custom_groups = tree.knobs.get(rule, "prefill_min_groups");
-    let pre_tile = match tree.knobs.get(rule, "prefill_tile") {
-        Some(64) => 64,
-        Some(128) => 128,
-        Some(v) => return Err(format!("prefill_tile={v} (requires 64 or 128)")),
-        None if custom_large.is_none() && custom_groups.is_none() => dtr_pre_tile(m, n),
-        None => {
-            let large = custom_large.unwrap_or(128);
-            let groups = custom_groups.unwrap_or(48);
-            if m >= large && m.div_ceil(128) * (n / BLOCK) >= groups {
-                128
-            } else {
-                64
-            }
-        }
-    };
-    let ks = if d.bits == 4 && d.book == 0 && turned {
-        cuda_pre_ks(tree, rule, m, n, k, pre_tile)
-    } else {
-        1
-    };
-    let mx8 = tree.compute_at(at) == Compute::Bf16;
-    let pre_blk = match (pre_tile, d.bits, d.book, turned) {
-        (128, 4, 0, true) => tree
-            .knobs
-            .get(rule, "t16_min_blocks")
-            .or_else(|| tree.knobs.get(rule, "min_blocks")),
-        (64, 4, 0, true) => tree
-            .knobs
-            .get(rule, "t8_min_blocks")
-            .or_else(|| tree.knobs.get(rule, "min_blocks")),
-        _ => tree.knobs.get(rule, "min_blocks"),
-    }
-    .map(|v| v as u32);
-    let [suh, svh] = d.turn.map_or([None, None], |[u, v]| [Some(u), Some(v)]);
-    let p_reads = [d.x].into_iter().chain(suh).map(Read::Node);
-    let prep = TrellisPrep {
-        m,
-        k,
-        min_blocks: tree.knobs.get(rule, "prep_min_blocks").map(|v| v as u32),
-        turned,
-        mx8,
-        x_bf16: d.x_bf16,
-        rocm: false,
-    };
-    let pre_len = m.div_ceil(64) * (k / BLOCK) * 8 * 512;
-    let prep_draft = Draft::new(prep, p_reads, pre_len);
-    let mma = TrellisPreMma {
-        m,
-        n,
-        k,
-        ks,
-        tile: pre_tile,
-        min_blocks: pre_blk,
-        bits: d.bits,
-        book: d.book,
-        turned,
-        y_bf16: ks == 1 && epi.y_bf16,
-        rocm: false,
-        mx8,
-        mode: if ks > 1 { 0 } else { epi.mode },
-        o_bf16: ks == 1 && epi.o_bf16,
-        form: d.form,
-    };
-    if ks > 1 {
-        let red = CudaTrellisRed {
-            m,
-            n,
-            ks,
-            turned,
-            mode: epi.mode,
-            mx8,
-            min_blocks: tree.knobs.get(rule, "reduce_min_blocks").map(|v| v as u32),
-            y_bf16: epi.y_bf16,
-            o_bf16: epi.o_bf16,
-        };
-        let r_reads = [Read::Draft(1)]
-            .into_iter()
-            .chain(svh.map(Read::Node))
-            .chain(epi.other.map(Read::Node))
-            .chain(epi.bias2.map(Read::Node));
-        return Ok(vec![
-            prep_draft,
-            Draft::new(mma, [Read::Draft(0), Read::Node(d.w)], ks * m * n),
-            Draft::new(red, r_reads, m * n),
-        ]);
-    }
-    let m_reads = [Read::Draft(0), Read::Node(d.w)]
-        .into_iter()
-        .chain(svh.map(Read::Node))
-        .chain(epi.other.map(Read::Node))
-        .chain(epi.bias2.map(Read::Node));
-    Ok(vec![prep_draft, Draft::new(mma, m_reads, m * n)])
-}
-
 fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<Draft>, String>> {
     let (m, n, k, turned) = (d.m, d.n, d.k, d.turned());
     let rule = if turned {
@@ -886,7 +822,13 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     };
     let pre_min_rows = tree.knobs.get(rule, "prefill_min_rows").unwrap_or(33);
     if m >= pre_min_rows {
-        return Some(prefill_drafts(tree, at, d, rule, epi));
+        let cfg = prep_fuse::PrepCfg {
+            mx8: tree.compute_at(at) == Compute::Bf16,
+            rocm: false,
+            prep_blk: tree.knobs.get(rule, "prep_min_blocks").map(|v| v as u32),
+            red_blk: tree.knobs.get(rule, "reduce_min_blocks").map(|v| v as u32),
+        };
+        return Some(prep_fuse::plan_trellis_pre(tree, at, d, epi, cfg));
     }
     if epi.mode != 0 {
         return None;
@@ -926,7 +868,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     Some(Ok(d.drafts(mma, ks, red)))
 }
 
-fn dense_pick(tree: &Tree, at: T) -> Option<Dense> {
+pub(crate) fn dense_pick(tree: &Tree, at: T) -> Option<Dense> {
     Dense::find_with(tree, at, BLOCK, true)?.ok()
 }
 
