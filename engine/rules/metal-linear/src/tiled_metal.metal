@@ -306,3 +306,87 @@ TILED_METAL_GATE(tiled_metal_bf16_gate, 32u, 64u)
 TILED_METAL_GATE(tiled_metal_bf16_32x32_gate, 32u, 32u)
 TILED_METAL_GATE(tiled_metal_bf16_64x32_gate, 64u, 32u)
 TILED_METAL_GATE(tiled_metal_bf16_64x64_gate, 64u, 64u)
+
+// Tall-skinny matmul for small N: four rows per batch.
+template <typename W, uint N>
+static inline void thin_metal_body(
+    device const float *x,
+    device const W *w,
+    device float *out,
+    uint m,
+    uint k,
+    uint rows_per_sg,
+    uint group,
+    uint tid) {
+    uint simd = tid >> 5u;
+    uint lane = tid & 31u;
+    uint base_row = (group * 4u + simd) * rows_per_sg;
+    for (uint off = 0u; off < rows_per_sg; off += 4u) {
+        uint row0 = base_row + off;
+        if (row0 >= m) return;
+        uint nr = min(4u, m - row0);
+        device const float *xr[4];
+        #pragma unroll
+        for (uint r = 0u; r < 4u; r++) {
+            xr[r] = x + ulong(row0 + ((r < nr) ? r : 0u)) * k;
+        }
+        float acc[4][N];
+        #pragma unroll
+        for (uint r = 0u; r < 4u; r++) {
+            #pragma unroll
+            for (uint j = 0u; j < N; j++) acc[r][j] = 0.0f;
+        }
+        for (uint i = lane * 4u; i < k; i += 128u) {
+            float4 xv[4];
+            #pragma unroll
+            for (uint r = 0u; r < 4u; r++) xv[r] = *(device const float4 *)(xr[r] + i);
+            #pragma unroll
+            for (uint j = 0u; j < N; j++) {
+                float4 wv = float4(*(device const vec<W, 4> *)(w + ulong(j) * k + i));
+                #pragma unroll
+                for (uint r = 0u; r < 4u; r++) acc[r][j] += dot(xv[r], wv);
+            }
+        }
+        #pragma unroll
+        for (uint r = 0u; r < 4u; r++) {
+            #pragma unroll
+            for (uint j = 0u; j < N; j++) acc[r][j] = simd_sum(acc[r][j]);
+        }
+        if (lane == 0u) {
+            device float *o = out + ulong(row0) * N;
+            #pragma unroll
+            for (uint r = 0u; r < 4u; r++) {
+                if (r < nr) {
+                    #pragma unroll
+                    for (uint j = 0u; j < N; j++) o[r * N + j] = acc[r][j];
+                }
+            }
+        }
+    }
+}
+
+#define THIN_METAL_KERNEL(NAME, WTYPE, N)                                                    \
+    kernel void NAME(                                                                        \
+        device const float *x [[buffer(0)]],                                                 \
+        device const WTYPE *w [[buffer(1)]],                                                 \
+        device float *out [[buffer(2)]],                                                     \
+        constant uint &m [[buffer(3)]],                                                      \
+        constant uint &k [[buffer(4)]],                                                      \
+        constant uint &rows_per_sg [[buffer(5)]],                                            \
+        uint3 tg [[threadgroup_position_in_grid]],                                           \
+        uint tid [[thread_index_in_threadgroup]]) {                                          \
+        thin_metal_body<WTYPE, N>(x, w, out, m, k, rows_per_sg, tg.x, tid);                 \
+    }
+
+THIN_METAL_KERNEL(thin_metal_f32_n1, float, 1u)
+THIN_METAL_KERNEL(thin_metal_f32_n2, float, 2u)
+THIN_METAL_KERNEL(thin_metal_f32_n3, float, 3u)
+THIN_METAL_KERNEL(thin_metal_f32_n4, float, 4u)
+THIN_METAL_KERNEL(thin_metal_bf16_n1, bfloat, 1u)
+THIN_METAL_KERNEL(thin_metal_bf16_n2, bfloat, 2u)
+THIN_METAL_KERNEL(thin_metal_bf16_n3, bfloat, 3u)
+THIN_METAL_KERNEL(thin_metal_bf16_n4, bfloat, 4u)
+THIN_METAL_KERNEL(thin_metal_bf16_n5, bfloat, 5u)
+THIN_METAL_KERNEL(thin_metal_bf16_n6, bfloat, 6u)
+THIN_METAL_KERNEL(thin_metal_bf16_n7, bfloat, 7u)
+THIN_METAL_KERNEL(thin_metal_bf16_n8, bfloat, 8u)

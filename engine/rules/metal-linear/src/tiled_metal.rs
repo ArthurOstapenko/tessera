@@ -2,7 +2,7 @@
 
 use tessera_graph::{Act, Order};
 use tessera_linear::Product;
-use tessera_lower::form::BF16_FORM;
+use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kernels::MapStage;
 use tessera_lower::{
     Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree,
@@ -19,6 +19,8 @@ const STRIDE: usize = 40;
 /// Row blocks in one band when `x` outweighs `w`.
 const BAND: usize = 8;
 const MIN_ROWS: usize = 32;
+const THIN_MIN_ROWS: usize = 16;
+const THIN_MAX_W_BYTES: usize = 64;
 const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
 const SOURCE: &str = include_str!("tiled_metal.metal");
 
@@ -103,7 +105,7 @@ impl PostOp {
     guess = GUESS,
     accepts = self.product.accepts(input, form),
     emits = self.product.emits(form),
-    needs = needs(self.smem()),
+    needs = needs(self.smem(), true),
     order = Order::PerConfig,
     source = source(self),
     launches = launches,
@@ -141,12 +143,12 @@ fn source(t: &TiledMetal) -> Source {
     Source::metal(SOURCE, entry)
 }
 
-fn needs(group_bytes: usize) -> Needs {
+fn needs(group_bytes: usize, tile: bool) -> Needs {
     Needs {
         lanes: 32,
         group_bytes,
         group_threads: THREADS,
-        tile: true,
+        tile,
         compiler: true,
         msl_bfloat: true,
         lacks: LACKS,
@@ -204,6 +206,88 @@ fn launches(t: &TiledMetal, step: &Step) -> Vec<Launch> {
     t.product.launch(step, &[m, n, k, t.post as usize], shape)
 }
 
+/// Tall-skinny Metal matmul for small output columns.
+#[derive(Clone, Debug, Kernel)]
+#[launch(
+    name = self.product.form.suffixed("thin_metal"),
+    sizes = self.product.sizes(),
+    work = self.product.work(),
+    guess = GUESS,
+    accepts = self.product.accepts(input, form),
+    emits = self.product.emits(form),
+    needs = needs(0, false),
+    order = Order::PerConfig,
+    source = thin_source(self),
+    launches = thin_launches,
+    load = thin_load,
+    load_key = self.product.load_key(),
+)]
+struct ThinMetal {
+    product: Product,
+}
+
+const THIN_F32: [&str; 4] = [
+    "thin_metal_f32_n1",
+    "thin_metal_f32_n2",
+    "thin_metal_f32_n3",
+    "thin_metal_f32_n4",
+];
+const THIN_BF16: [&str; 8] = [
+    "thin_metal_bf16_n1",
+    "thin_metal_bf16_n2",
+    "thin_metal_bf16_n3",
+    "thin_metal_bf16_n4",
+    "thin_metal_bf16_n5",
+    "thin_metal_bf16_n6",
+    "thin_metal_bf16_n7",
+    "thin_metal_bf16_n8",
+];
+
+fn thin_source(t: &ThinMetal) -> Source {
+    let table: &[&str] = if t.product.form.name() == BF16_FORM.name() {
+        &THIN_BF16
+    } else {
+        &THIN_F32
+    };
+    Source::metal(SOURCE, table[t.product.n - 1])
+}
+
+fn thin_rows_per_sg(m: usize) -> usize {
+    if m >= 1024 { 16 } else { 4 }
+}
+
+fn thin_load(t: &ThinMetal, _: usize) -> Option<Load> {
+    let Product { m, n, k, form, .. } = t.product;
+    let rpsg = thin_rows_per_sg(m);
+    let groups = m.div_ceil(4 * rpsg);
+    let load_count = 4 + n;
+    let load_bytes = 64 + n * form.bytes(4);
+    let mut load = Load {
+        threads: groups * THREADS,
+        group: THREADS,
+        trips: ((rpsg / 4) * k.div_ceil(128)) as f64,
+        reads: vec![(4 * m * k) as f64, form.bytes(n * k) as f64],
+        written: (4 * m * n) as f64,
+        flight: load_bytes as f64,
+        ..Load::default()
+    };
+    load.trip.loads = load_count as f64;
+    load.trip.width = load_bytes as f64 / load_count as f64;
+    load.trip.fresh = 1.0;
+    Some(load)
+}
+
+fn thin_launches(t: &ThinMetal, step: &Step) -> Vec<Launch> {
+    let Product { m, k, .. } = t.product;
+    let rpsg = thin_rows_per_sg(m);
+    let shape = Shape::Grid {
+        across: m.div_ceil(4 * rpsg),
+        down: 1,
+        threads: THREADS,
+    };
+    t.product.launch(step, &[m, k, rpsg], shape)
+}
+
 /// The underlying matmul node for `at`, matching `sites::Finished`.
 fn matmul_node(tree: &Tree, at: T) -> Option<T> {
     if tree.site::<sites::Matmul>(at).is_some() {
@@ -220,17 +304,29 @@ fn matmul_node(tree: &Tree, at: T) -> Option<T> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (product, reads) = Product::find(tree, at)?;
+    let plain = product.picked.is_none() && product.near.is_none();
+    if !plain || product.x_form.name() != "f32" || product.out_form.name() != "f32" {
+        return None;
+    }
+    let w_form = product.form.name();
+    let thin_ok = (w_form == F32_FORM.name() || w_form == BF16_FORM.name())
+        && product.m >= THIN_MIN_ROWS
+        && product.n >= 1
+        && product.n * product.form.bytes(4) <= THIN_MAX_W_BYTES
+        && product.k.is_multiple_of(4)
+        && product.other_forms.is_empty()
+        && product.after.stages.is_empty();
+    if thin_ok {
+        let outputs = product.outputs();
+        return Some(vec![Draft::new(ThinMetal { product }, reads, outputs)]);
+    }
     let mm = matmul_node(tree, at)?;
     if tree.compute_at(mm) != Compute::Bf16 {
         return None;
     }
-    let (product, reads) = Product::find(tree, at)?;
-    let plain = product.picked.is_none() && product.near.is_none();
-    let forms = product.x_form.name() == "f32"
-        && product.form.name() == BF16_FORM.name()
-        && product.out_form.name() == "f32";
-    let fits = product.m >= MIN_ROWS && product.k.is_multiple_of(8);
-    if !(plain && forms && fits) {
+    let fits = w_form == BF16_FORM.name() && product.m >= MIN_ROWS && product.k.is_multiple_of(8);
+    if !fits {
         return None;
     }
     let post = PostOp::from_product(&product)?;
