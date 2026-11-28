@@ -1,10 +1,12 @@
-//! Metal bf16 matrix-unit matmul with adaptive tile sizes.
+//! Metal bf16 matrix-unit matmul with adaptive tiles and fused post-ops.
 
-use tessera_graph::Order;
+use tessera_graph::{Act, Order};
 use tessera_linear::Product;
 use tessera_lower::form::BF16_FORM;
+use tessera_lower::kernels::MapStage;
 use tessera_lower::{
     Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree,
+    sites,
 };
 
 const BLOCK_32X32: (usize, usize, usize) = (32, 32, 32);
@@ -53,7 +55,46 @@ impl TileKind {
     }
 }
 
-/// `x[m, k]` in f32 times bf16 `w[n, k]` transposed.
+/// Elementwise post-op fused into `TiledMetal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+enum PostOp {
+    None = 0,
+    Tanh = 1,
+    Sigmoid = 2,
+    SigmoidMul = 3,
+    TanhMul = 4,
+}
+
+impl PostOp {
+    fn from_product(product: &Product) -> Option<Self> {
+        match (
+            product.other_forms.as_slice(),
+            product.after.stages.as_slice(),
+        ) {
+            ([], []) => Some(Self::None),
+            ([], [MapStage::Act(Act::Tanh)]) => Some(Self::Tanh),
+            ([], [MapStage::Act(Act::Sigmoid)]) => Some(Self::Sigmoid),
+            ([other], [MapStage::Act(Act::Sigmoid), MapStage::Mul])
+                if other.name() == "f32" && product.after.sum == 0 =>
+            {
+                Some(Self::SigmoidMul)
+            }
+            ([other], [MapStage::Act(Act::Tanh), MapStage::Mul])
+                if other.name() == "f32" && product.after.sum == 0 =>
+            {
+                Some(Self::TanhMul)
+            }
+            _ => None,
+        }
+    }
+
+    fn has_other(self) -> bool {
+        matches!(self, Self::SigmoidMul | Self::TanhMul)
+    }
+}
+
+/// `x[m, k]` times bf16 `w[n, k]^T`, optional post-op.
 #[derive(Clone, Debug, Kernel)]
 #[launch(
     name = self.product.form.suffixed("tiled_metal"),
@@ -67,10 +108,11 @@ impl TileKind {
     source = source(self),
     launches = launches,
     load = load,
-    load_key = self.product.key_with(self.tile),
+    load_key = self.product.key_with((self.post, self.tile)),
 )]
 struct TiledMetal {
     product: Product,
+    post: PostOp,
     tile: TileKind,
 }
 
@@ -86,11 +128,15 @@ impl TiledMetal {
 }
 
 fn source(t: &TiledMetal) -> Source {
-    let entry = match t.tile {
-        TileKind::T64x64 => "tiled_metal_bf16_64x64",
-        TileKind::T32x64 => "tiled_metal_bf16",
-        TileKind::T64x32 => "tiled_metal_bf16_64x32",
-        TileKind::T32x32 => "tiled_metal_bf16_32x32",
+    let entry = match (t.tile, t.post.has_other()) {
+        (TileKind::T64x64, true) => "tiled_metal_bf16_64x64_gate",
+        (TileKind::T64x64, false) => "tiled_metal_bf16_64x64",
+        (TileKind::T32x64, true) => "tiled_metal_bf16_gate",
+        (TileKind::T32x64, false) => "tiled_metal_bf16",
+        (TileKind::T64x32, true) => "tiled_metal_bf16_64x32_gate",
+        (TileKind::T64x32, false) => "tiled_metal_bf16_64x32",
+        (TileKind::T32x32, true) => "tiled_metal_bf16_32x32_gate",
+        (TileKind::T32x32, false) => "tiled_metal_bf16_32x32",
     };
     Source::metal(SOURCE, entry)
 }
@@ -121,6 +167,9 @@ fn load(t: &TiledMetal, _: usize) -> Option<Load> {
     let band = if n >= 2 * m { gm } else { BAND.min(gm) };
     let mut reads = vec![(4 * m * k) as f64];
     reads.extend((0..gm.div_ceil(band)).map(|_| (2 * n * k) as f64));
+    if t.post.has_other() {
+        reads.push((4 * m * n) as f64);
+    }
     let mut load = Load {
         threads: gm * gn * THREADS,
         group: THREADS,
@@ -152,27 +201,47 @@ fn launches(t: &TiledMetal, step: &Step) -> Vec<Launch> {
         down: 1,
         threads: THREADS,
     };
-    t.product.launch(step, &[m, n, k], shape)
+    t.product.launch(step, &[m, n, k, t.post as usize], shape)
+}
+
+/// The underlying matmul node for `at`, matching `sites::Finished`.
+fn matmul_node(tree: &Tree, at: T) -> Option<T> {
+    if tree.site::<sites::Matmul>(at).is_some() {
+        return Some(at);
+    }
+    let chain: sites::Chain = tree.site(at)?;
+    if chain.spans.iter().any(Option::is_some) {
+        return None;
+    }
+    chain
+        .reads
+        .into_iter()
+        .find(|&r| !tree.root(r) && tree.site::<sites::Matmul>(r).is_some())
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    if tree.compute_at(at) != Compute::Bf16 {
+    let mm = matmul_node(tree, at)?;
+    if tree.compute_at(mm) != Compute::Bf16 {
         return None;
     }
     let (product, reads) = Product::find(tree, at)?;
     let plain = product.picked.is_none() && product.near.is_none();
-    let bare = product.after.stages.is_empty() && product.other_forms.is_empty();
     let forms = product.x_form.name() == "f32"
         && product.form.name() == BF16_FORM.name()
         && product.out_form.name() == "f32";
     let fits = product.m >= MIN_ROWS && product.k.is_multiple_of(8);
-    if !(plain && bare && forms && fits) {
+    if !(plain && forms && fits) {
         return None;
     }
+    let post = PostOp::from_product(&product)?;
     let tile = TileKind::pick(product.m, product.n);
     let outputs = product.outputs();
     Some(vec![Draft::new(
-        TiledMetal { product, tile },
+        TiledMetal {
+            product,
+            post,
+            tile,
+        },
         reads,
         outputs,
     )])
