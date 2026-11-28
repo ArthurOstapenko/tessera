@@ -1,7 +1,10 @@
 use crate::{Batch, Engine, Event, Fair, Recipe, Request, Settings, Weight};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
-use tessera_lower::kept as layout;
+use tessera_kv::PageCopy;
+use tessera_lower::{KeptInfo, Plan, Slot, kept as layout};
 use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_run::{open, testing::runs};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
@@ -74,4 +77,124 @@ fn dynamic_kv_grows_shrinks() {
     assert_eq!(got2, want, "post-shrink growth must be bit-exact");
     assert_eq!(end_pool_size2, 32);
     assert!(dynamic.bytes() < peak_bytes);
+}
+
+#[test]
+fn reuse_shrink_copy() {
+    let c = Config::toy(2, 1024);
+    let g = stepper::<Norm, Swiglu>(&c);
+    let w = weights(&g, &mut Noise(23));
+    let stored: Vec<Weight> = w.iter().cloned().map(Weight::Floats).collect();
+    let recipe = Recipe {
+        kept: &layout::PAGED16,
+        kept_rows: Some(1024),
+        ..Recipe::default()
+    };
+    let long: Vec<u32> = (0..520).map(|i| (i % 15) as u32 + 1).collect();
+    let short = [1u32, 2, 3, 4];
+    let mut follow = long.clone();
+    follow.extend_from_slice(&[7, 8, 9, 10]);
+    let seq = [(&long[..], 2usize), (&short[..], 1), (&follow[..], 4)];
+    for settings in runs() {
+        let run_seq = |reuse: bool| -> Vec<Vec<u32>> {
+            let mut eng = Engine::open(g.clone(), 1024, &recipe, &settings).unwrap();
+            eng.load(&stored).unwrap();
+            let mut batch = Batch::new(&mut eng, Box::new(Fair));
+            if reuse {
+                batch.reuse();
+            }
+            let mut outs = Vec::new();
+            for &(toks, max_tokens) in &seq {
+                let buf = Arc::new(Mutex::new(Vec::new()));
+                let out = buf.clone();
+                batch.submit(
+                    Request {
+                        tokens: toks.to_vec(),
+                        max_tokens,
+                        ..Request::default()
+                    },
+                    Box::new(move |e| {
+                        if let Event::Token(id) = e {
+                            out.lock().unwrap().push(id);
+                        }
+                        true
+                    }),
+                );
+                while batch.step().unwrap() {}
+                outs.push(buf.lock().unwrap().clone());
+            }
+            outs
+        };
+        assert_eq!(run_seq(true), run_seq(false));
+    }
+}
+
+fn kept_plan(pool_pages: usize, slot_rows: usize) -> (Plan, Slot) {
+    let (page, width) = (16usize, 4usize);
+    let slot = Slot::floats(0, slot_rows * width);
+    let plan = Plan {
+        id: Plan::fresh(),
+        buffers: vec![pool_pages * page * width * 4],
+        zones: vec![0],
+        kept: vec![(0, slot)],
+        kept_info: vec![KeptInfo {
+            slots: 2,
+            context: (slot_rows / 2).max(2) as u32,
+            width: width as u32,
+            page_rows: page as u32,
+            interleaved: false,
+            sparse: false,
+        }],
+        pool_pages,
+        ..Plan::default()
+    };
+    (plan, slot)
+}
+
+#[test]
+fn copy_kept_span() {
+    let (plan, slot) = kept_plan(8, 32);
+    let (tight, big_slot) = kept_plan(4, 128);
+    let page_bytes = 16 * 4 * 4;
+    assert!(5 * page_bytes >= slot.bytes());
+    let src: Vec<u8> = (0..page_bytes).map(|i| (i % 251) as u8 + 1).collect();
+    let copy = PageCopy {
+        from: 5,
+        to: 6,
+        rows: 4,
+    };
+    let oob = PageCopy {
+        from: 5,
+        to: 8,
+        rows: 4,
+    };
+    for settings in runs() {
+        let mut runner = open(plan.clone(), &settings).unwrap();
+        assert!(runner.held_mut().upload_page(&plan, 5, 16, &src).unwrap());
+        assert!(runner.copy_kept_pages(16, &[copy], None).unwrap());
+        let mut dst = vec![0u8; page_bytes];
+        assert!(runner.download_kept_pages(&[6], 16, &mut dst).unwrap());
+        let head = 4 * 4 * 4;
+        assert_eq!(&dst[..head], &src[..head]);
+        assert!(dst[head..].iter().all(|&b| b == 0));
+        assert!(!runner.copy_kept_pages(16, &[oob], None).unwrap());
+
+        let mut capped = open(tight.clone(), &settings).unwrap();
+        let span = capped.held().span(big_slot);
+        assert!(big_slot.bytes() > span);
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = capped.held_mut().upload_at(big_slot, span, &[1; 4]);
+            }))
+            .is_err()
+        );
+        if let Some(addr) = capped.address(big_slot) {
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    let _ = capped.copy_from(big_slot, span, addr, 4);
+                }))
+                .is_err()
+            );
+        }
+    }
 }

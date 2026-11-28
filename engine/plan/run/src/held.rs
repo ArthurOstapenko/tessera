@@ -196,11 +196,11 @@ impl Held {
 
     /// `bytes` into `slot` starting at byte `offset`.
     pub fn upload_at(&mut self, slot: Slot, offset: usize, bytes: &[u8]) -> Result<(), Error> {
-        assert!(offset + bytes.len() <= slot.bytes(), "upload_at past slot");
-        let at = self.bound[slot.buffer as usize];
-        Ok(self.all[at]
-            .backing_mut()
-            .upload(slot.start() + offset, bytes)?)
+        let span = self.span(slot);
+        let ok = offset <= span && bytes.len() <= span - offset;
+        assert!(ok, "upload_at past slot");
+        let back = self.all[self.bound[slot.buffer as usize]].backing_mut();
+        Ok(back.upload(slot.start() + offset, bytes)?)
     }
 
     /// Reads raw bytes from `slot` starting `offset` bytes in.
@@ -298,9 +298,9 @@ impl Held {
 
     /// The slot's bytes in place, when the host addresses them.
     pub fn mapped_slot(&mut self, slot: Slot) -> Option<&mut [u8]> {
-        let at = self.bound[slot.buffer as usize];
+        let (at, span) = (self.bound[slot.buffer as usize], self.span(slot));
         let all = self.all[at].backing_mut().mapped_mut()?;
-        all.get_mut(slot.start()..slot.start() + slot.bytes())
+        all.get_mut(slot.start()..slot.start() + span)
     }
 
     pub fn view_mut(&mut self, slot: Slot) -> ViewMut<'_> {

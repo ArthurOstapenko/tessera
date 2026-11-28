@@ -737,7 +737,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         bytes: usize,
     ) -> Result<(), Error> {
         self.check_ready()?;
-        assert!(dst_byte_off + bytes <= dst.bytes(), "copy_from past slot");
+        let span = self.base.held.span(dst);
+        assert!(
+            dst_byte_off.checked_add(bytes).is_some_and(|e| e <= span),
+            "copy_from past slot"
+        );
         let at = self.buffer(dst).device_ptr() + (dst.at(0) + dst_byte_off) as u64;
         Ok(self.ctx.copy_d2d(at, src_addr, bytes)?)
     }
