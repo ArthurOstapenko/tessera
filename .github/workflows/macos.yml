@@ -34,6 +34,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
+      - run: tools/scripts/install-test.sh
       - run: cargo clippy --workspace --all-targets
       # Each GPU backend's code must also build without Linux-only parts.
       - run: cargo clippy --workspace --all-targets --features cuda

@@ -185,6 +185,7 @@ jobs:
         with:
           tool: cargo-machete@0.9.2
       - run: cargo machete
+      - run: tools/scripts/install-test.sh
       # The report job renders this JSON into the PR comment.
       # A new size limit breach on a PR needs a review, not a fix.
       - id: gate
