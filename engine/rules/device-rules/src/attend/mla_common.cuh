@@ -253,6 +253,15 @@ static __device__ __forceinline__ void mla_load_q(
     }
 }
 
+template <u32 NT>
+static __device__ __forceinline__ void mla_rescale(float o[NT][4], const float* corr, u32 g) {
+    float c0 = corr[g], c1 = corr[g + 8u];
+#pragma unroll
+    for (u32 nt = 0u; nt < NT; nt++) {
+        o[nt][0] *= c0; o[nt][1] *= c0; o[nt][2] *= c1; o[nt][3] *= c1;
+    }
+}
+
 template <bool USE_BF16, u32 NT>
 static __device__ __forceinline__ void mla_pv_half(
     const u16 (*kv)[584], const u32 (*p16)[16], u32 p_off, u32 d_base, u32 vrow, u32 vcol,

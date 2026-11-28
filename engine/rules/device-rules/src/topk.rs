@@ -17,9 +17,12 @@ const HDR: usize = 4 + 2 * MAX_SPLITS;
 const MIN_K: usize = 33;
 const MAX_K: usize = 2048;
 const MIN_WIDTH: usize = 4096;
+const MIN_ROW_ROWS: usize = 64;
+const MIN_ROW_WIDTH: usize = 16_384;
 const HIST_SMEM: usize = BINS * 4;
 const FILTER_SMEM: usize = (THREADS + 24) * 4;
 const FINISH_SMEM: usize = (2048 * 2 + BINS + THREADS + 16) * 4;
+const ROW_SMEM: usize = (3840 * 2 + THREADS + 26) * 4;
 
 tessera_lower::knob!("fast_top_k", "target_ctas", 1, 1024);
 tessera_lower::knob!("fast_top_k", "splits", 1, 64);
@@ -51,7 +54,7 @@ fn u32_only<K>(_: &K, form: &dyn Stored) -> bool {
     form.name() == "u32"
 }
 
-fn hist_accepts(_: &TopkHist, _: usize, form: &dyn Stored) -> bool {
+fn f32_input<K>(_: &K, _: usize, form: &dyn Stored) -> bool {
     form.name() == "f32"
 }
 
@@ -75,7 +78,7 @@ fn finish_accepts(_: &TopkFinish, input: usize, form: &dyn Stored) -> bool {
 #[launch(
     name = "fast_top_k_hist",
     sizes = [self.rows, self.width, self.splits],
-    accepts = hist_accepts,
+    accepts = f32_input,
     emits = u32_only,
     work = self.rows * self.width,
     needs = cuda_needs(HIST_SMEM),
@@ -208,6 +211,43 @@ fn finish_launches(k: &TopkFinish, step: &Step) -> Vec<Launch> {
     )
 }
 
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "fast_top_k_row",
+    sizes = [self.rows, self.width, self.k, self.first, self.whole],
+    accepts = f32_input,
+    emits = u32_only,
+    work = self.rows * (self.width * 2 + self.k * 12),
+    needs = cuda_needs(ROW_SMEM),
+    order = Order::PerConfig,
+    source = topk_source("tessera_topk_row"),
+    launches = row_launches,
+    load = row_load, load_key = tessera_lower::load_key((self.rows, self.width, self.k, self.first, self.whole)),
+    unproven,
+)]
+struct TopkRow {
+    rows: usize,
+    width: usize,
+    k: usize,
+    first: usize,
+    whole: usize,
+}
+
+fn row_load(k: &TopkRow, _: usize) -> Option<Load> {
+    let trips = (k.width * 2).div_ceil(THREADS * 4) as f64;
+    grid_load(
+        k.rows,
+        trips,
+        1024.0,
+        &[k.rows * k.width, k.rows * k.width],
+        k.rows * k.k,
+    )
+}
+
+fn row_launches(k: &TopkRow, step: &Step) -> Vec<Launch> {
+    grid_launch(step, k.rows, 1, &[k.rows, k.width, k.k, k.first, k.whole])
+}
+
 pub(crate) fn check_topk(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let sites::Top {
         x,
@@ -241,7 +281,17 @@ pub(crate) fn check_topk(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String
         .unwrap_or_else(|| (target / rows).clamp(1, max_splits.min(32)))
         .clamp(1, max_splits);
     if splits < 2 {
-        return None;
+        if rows < MIN_ROW_ROWS || width < MIN_ROW_WIDTH {
+            return None;
+        }
+        let row = TopkRow {
+            rows,
+            width,
+            k,
+            first,
+            whole,
+        };
+        return Some(Ok(vec![Draft::new(row, [Read::Node(x)], rows * k)]));
     }
     let hist = TopkHist {
         rows,

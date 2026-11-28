@@ -50,6 +50,7 @@ fn topk_flattens_and_selects() {
         "tessera_topk_hist(",
         "tessera_topk_filter(",
         "tessera_topk_finish(",
+        "tessera_topk_row(",
     ] {
         assert!(src.contains(entry), "missing {entry}");
     }
@@ -78,14 +79,28 @@ fn topk_flattens_and_selects() {
         );
     }
 
-    // Prefill with many rows uses 1 split, so fast_top_k declines.
-    let g_prefill = topk_graph(2048, 16_384, 2048);
+    // Prefill rows with wide context select single-launch fast_top_k_row.
+    for (rows, width) in [(256u64, 65_536u64), (256, 262_144), (2048, 16_384)] {
+        let g = topk_graph(rows, width, 2048);
+        let plan = lower(
+            &g,
+            0,
+            &[(DimName::Rows, rows), (DimName::Context, width)],
+            &dev,
+        )
+        .unwrap();
+        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        assert_eq!(names, vec!["fast_top_k_row"]);
+    }
+
+    // Single-split rows below row-kernel width threshold decline.
+    let g_narrow = topk_graph(256, 8_192, 2048);
     let parts = dev.division();
     let tree = Tree::upto(
-        &g_prefill,
+        &g_narrow,
         0,
         Wants::ALL,
-        &[(DimName::Rows, 2048), (DimName::Context, 16_384)],
+        &[(DimName::Rows, 256), (DimName::Context, 8_192)],
         &[],
         &dev.pins,
         dev.kept,

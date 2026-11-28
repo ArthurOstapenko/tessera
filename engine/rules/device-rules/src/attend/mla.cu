@@ -293,11 +293,7 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
         ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 8u);
         if (c == 0u) { sm.m[h] = nm; sm.l[h] = ol * cv + ps; sm.corr[h] = cv; }
         prim::block_sync();
-        float c0 = sm.corr[g], c1 = sm.corr[g + 8u];
-#pragma unroll
-        for (u32 nt = 0u; nt < NT; nt++) {
-            o[nt][0] *= c0; o[nt][1] *= c0; o[nt][2] *= c1; o[nt][3] *= c1;
-        }
+        mla_rescale<NT>(o, sm.corr, g);
         if ((vmask & 0xFFFFu) != 0u) mla_pv_half<USE_BF16, NT>(sm.kv[0], sm.p16, 0u, d_base, vrow, vcol, g, t, o);
         if constexpr (KV_FMT == 1u) {
             if (has_next) {
