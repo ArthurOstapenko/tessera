@@ -12,23 +12,97 @@ const MOST: usize = 10;
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Standard base64 with padding.
-pub fn base64(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for group in bytes.chunks(3) {
-        let b = [
-            group[0],
-            *group.get(1).unwrap_or(&0),
-            *group.get(2).unwrap_or(&0),
-        ];
-        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
-        for i in 0..4 {
-            let pad = i > group.len();
-            let c = ALPHABET[(n >> (18 - 6 * i) & 63) as usize];
-            out.push(if pad { '=' } else { c as char });
+/// Encodes full 3-byte input chunks into 4-byte ASCII chunks.
+fn encode_scalar(in_chunks: &[[u8; 3]], out_chunks: &mut [[u8; 4]]) {
+    for (g, slot) in in_chunks.iter().zip(out_chunks) {
+        let n = u32::from(g[0]) << 16 | u32::from(g[1]) << 8 | u32::from(g[2]);
+        slot[0] = ALPHABET[(n >> 18) as usize];
+        slot[1] = ALPHABET[((n >> 12) & 63) as usize];
+        slot[2] = ALPHABET[((n >> 6) & 63) as usize];
+        slot[3] = ALPHABET[(n & 63) as usize];
+    }
+}
+
+/// Encodes 48-byte blocks via NEON `vld3`/`vtbl4`/`vst4`.
+#[cfg(target_arch = "aarch64")]
+fn encode_neon(src: &[u8], dst: &mut [u8]) -> usize {
+    use std::arch::aarch64::{
+        uint8x16x4_t, vandq_u8, vdupq_n_u8, vld1q_u8, vld3q_u8, vorrq_u8, vqtbl4q_u8, vshlq_n_u8,
+        vshrq_n_u8, vst4q_u8,
+    };
+    let blocks = src.len() / 48;
+    if blocks == 0 {
+        return 0;
+    }
+    // NEON reads `blocks * 48` and writes `blocks * 64` bytes.
+    unsafe {
+        let tbl = uint8x16x4_t(
+            vld1q_u8(ALPHABET.as_ptr()),
+            vld1q_u8(ALPHABET.as_ptr().add(16)),
+            vld1q_u8(ALPHABET.as_ptr().add(32)),
+            vld1q_u8(ALPHABET.as_ptr().add(48)),
+        );
+        let mask63 = vdupq_n_u8(63);
+        let mut s = src.as_ptr();
+        let mut d = dst.as_mut_ptr();
+        for _ in 0..blocks {
+            let in3 = vld3q_u8(s);
+            let i0 = vshrq_n_u8::<2>(in3.0);
+            let i1 = vandq_u8(
+                vorrq_u8(vshlq_n_u8::<4>(in3.0), vshrq_n_u8::<4>(in3.1)),
+                mask63,
+            );
+            let i2 = vandq_u8(
+                vorrq_u8(vshlq_n_u8::<2>(in3.1), vshrq_n_u8::<6>(in3.2)),
+                mask63,
+            );
+            let i3 = vandq_u8(in3.2, mask63);
+            let out4 = uint8x16x4_t(
+                vqtbl4q_u8(tbl, i0),
+                vqtbl4q_u8(tbl, i1),
+                vqtbl4q_u8(tbl, i2),
+                vqtbl4q_u8(tbl, i3),
+            );
+            vst4q_u8(d, out4);
+            s = s.add(48);
+            d = d.add(64);
         }
     }
-    out
+    blocks * 48
+}
+
+/// Standard base64 with padding.
+pub fn base64(bytes: &[u8]) -> String {
+    let out_len = bytes.len().div_ceil(3) * 4;
+    let mut out = vec![0u8; out_len];
+    #[cfg(target_arch = "aarch64")]
+    let done = encode_neon(bytes, &mut out);
+    #[cfg(not(target_arch = "aarch64"))]
+    let done = 0;
+    let (in_chunks, rem) = bytes[done..].as_chunks::<3>();
+    let out_pos = (done / 3) * 4;
+    let (out_chunks, _) = out[out_pos..].as_chunks_mut::<4>();
+    encode_scalar(in_chunks, out_chunks);
+    let tail_pos = out_pos + in_chunks.len() * 4;
+    match rem {
+        [b0] => {
+            let n = u32::from(*b0) << 16;
+            out[tail_pos] = ALPHABET[(n >> 18) as usize];
+            out[tail_pos + 1] = ALPHABET[((n >> 12) & 63) as usize];
+            out[tail_pos + 2] = b'=';
+            out[tail_pos + 3] = b'=';
+        }
+        [b0, b1] => {
+            let n = u32::from(*b0) << 16 | u32::from(*b1) << 8;
+            out[tail_pos] = ALPHABET[(n >> 18) as usize];
+            out[tail_pos + 1] = ALPHABET[((n >> 12) & 63) as usize];
+            out[tail_pos + 2] = ALPHABET[((n >> 6) & 63) as usize];
+            out[tail_pos + 3] = b'=';
+        }
+        _ => {}
+    }
+    // Every byte comes from ASCII `ALPHABET` or `b'='`.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// The side a square `size` ("WxH") asks for.
