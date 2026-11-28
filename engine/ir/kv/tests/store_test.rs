@@ -220,3 +220,138 @@ fn spare_ram_caches() {
     assert_eq!(uncached.stats().hits, 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn cleans_tmp_files() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("tessera-kv-tmp-clean-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let key = page_keys([13, 37], &[1, 2, 3, 4], 4)[0];
+    let hex = key.hex();
+    let bucket = dir.join(&hex[..2]);
+    let target = bucket.join(format!("{hex}.kv"));
+    // Directory at target forces rename failure.
+    std::fs::create_dir_all(&target).unwrap();
+
+    let mut store = PageStore::open_mode(&dir, 4096, false).unwrap();
+    assert!(store.save(key, &[1u8; 64]).is_err());
+
+    for entry in std::fs::read_dir(&bucket).unwrap() {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        assert!(!name.contains(".tmp."), "leftover temp file: {name}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[test]
+fn drops_page_cache() {
+    use std::ffi::{c_int, c_long, c_void};
+    use std::os::fd::AsRawFd;
+
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const RAMFS_MAGIC: u64 = 0x8584_58f6;
+    const SC_PAGESIZE: c_int = 30;
+    const PROT_READ: c_int = 1;
+    const MAP_SHARED: c_int = 1;
+
+    unsafe extern "C" {
+        fn fstatfs(fd: c_int, buf: *mut u64) -> c_int;
+        fn sysconf(name: c_int) -> c_long;
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> c_int;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    }
+
+    fn is_memfs(file: &std::fs::File) -> bool {
+        let mut buf = [0u64; 16];
+        // SAFETY: `buf` exceeds 120-byte Linux `struct statfs`.
+        let rc = unsafe { fstatfs(file.as_raw_fd(), buf.as_mut_ptr()) };
+        rc == 0 && matches!(buf[0], TMPFS_MAGIC | RAMFS_MAGIC)
+    }
+
+    fn resident_pages(path: &std::path::Path) -> (usize, usize) {
+        let file = std::fs::File::open(path).unwrap();
+        let len = file.metadata().unwrap().len() as usize;
+        // SAFETY: `_SC_PAGESIZE` is a valid `sysconf` query.
+        let page_size = unsafe { sysconf(SC_PAGESIZE) } as usize;
+        assert!(page_size > 0);
+        // SAFETY: `file` owns `fd` for the mapping call.
+        let addr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ,
+                MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(addr, !0usize as *mut c_void);
+        let n_pages = len.div_ceil(page_size);
+        let mut vec = vec![0u8; n_pages];
+        // SAFETY: `addr` and `vec` cover `len` bytes.
+        let rc = unsafe { mincore(addr, len, vec.as_mut_ptr()) };
+        // SAFETY: `addr` was returned by `mmap` with `len`.
+        let unmap_rc = unsafe { munmap(addr, len) };
+        assert_eq!(rc, 0);
+        assert_eq!(unmap_rc, 0);
+        let resident = vec.iter().filter(|&&b| (b & 1) != 0).count();
+        (resident, n_pages)
+    }
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("tessera-kv-pagecache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let key = page_keys([17, 41], &[1, 2, 3, 4], 4)[0];
+    let payload = vec![0x5au8; 256 * 1024];
+
+    let mut store = PageStore::open_mode(&dir, 1 << 20, false).unwrap();
+    assert!(store.save(key, &payload).unwrap());
+
+    let hex = key.hex();
+    let bucket = dir.join(&hex[..2]);
+    let path = bucket.join(format!("{hex}.kv"));
+    for entry in std::fs::read_dir(&bucket).unwrap() {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        assert!(!name.contains(".tmp."), "leftover temp file: {name}");
+    }
+
+    let probe = std::fs::File::open(&path).unwrap();
+    if is_memfs(&probe) {
+        drop(probe);
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+    drop(probe);
+
+    let (res_after_save, total) = resident_pages(&path);
+    assert!(total > 0);
+    assert_eq!(res_after_save, 0);
+
+    let mut dst = vec![0u8; payload.len()];
+    assert!(store.load(key, &mut dst).unwrap());
+    assert_eq!(dst, payload);
+    let (res_after_load, _) = resident_pages(&path);
+    assert_eq!(res_after_load, 0);
+
+    // Direct read without DONTNEED proves `mincore` detects residency.
+    let raw = std::fs::read(&path).unwrap();
+    assert_eq!(raw, payload);
+    let (res_cached, _) = resident_pages(&path);
+    assert_eq!(res_cached, total);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

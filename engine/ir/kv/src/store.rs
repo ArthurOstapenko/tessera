@@ -2,9 +2,57 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+/// Drops Linux page cache for `file`, flushing if `dirty`.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+fn drop_page_cache(file: &fs::File, dirty: bool) {
+    use std::ffi::{c_int, c_uint};
+    use std::os::fd::AsRawFd;
+
+    const POSIX_FADV_DONTNEED: c_int = 4;
+    const SYNC_FILE_RANGE_WAIT_BEFORE: c_uint = 1;
+    const SYNC_FILE_RANGE_WRITE: c_uint = 2;
+    const SYNC_FILE_RANGE_WAIT_AFTER: c_uint = 4;
+
+    unsafe extern "C" {
+        fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
+        fn sync_file_range(fd: c_int, offset: i64, nbytes: i64, flags: c_uint) -> c_int;
+    }
+
+    let fd = file.as_raw_fd();
+    // SAFETY: `file` owns `fd` for both calls.
+    unsafe {
+        if dirty {
+            let flags =
+                SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER;
+            let _ = sync_file_range(fd, 0, 0, flags);
+        }
+        let _ = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
+fn drop_page_cache(_file: &fs::File, _dirty: bool) {}
+
+fn write_page(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    if let Err(err) = file.write_all(data) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    drop_page_cache(&file, true);
+    Ok(())
+}
 
 const K0: u64 = 0x736f6d6570736575;
 const K1: u64 = 0x646f72616e646f6d;
@@ -259,6 +307,7 @@ impl PageStore {
             self.misses += 1;
             return Ok(false);
         }
+        drop_page_cache(&file, false);
         self.lru.touch(key);
         self.hits += 1;
         Ok(true)
@@ -285,17 +334,20 @@ impl PageStore {
             self.dirs[bucket >> 6] |= bit;
         }
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        if let Err(err) = fs::write(&tmp, data) {
+        if let Err(err) = write_page(&tmp, data) {
             if err.kind() == io::ErrorKind::NotFound
                 && let Some(parent) = path.parent()
             {
                 fs::create_dir_all(parent)?;
-                fs::write(&tmp, data)?;
+                write_page(&tmp, data)?;
             } else {
                 return Err(err);
             }
         }
-        fs::rename(&tmp, &path)?;
+        if let Err(err) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
         self.record(key, len);
         self.saves += 1;
         Ok(true)
