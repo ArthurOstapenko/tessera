@@ -203,6 +203,17 @@ static __device__ __forceinline__ u32 slot_tok_at(const Plan* plan, bool is_sh, 
     else { BODY<K, BOOK, 8u>(__VA_ARGS__); }                                               \
   } while (0)
 
+#ifdef GLM53_K
+#define DISPATCH_FC(HOT, COLD, IS_SH, KVAR, BVAR, ...)                                    \
+  do {                                                                                     \
+    if (IS_SH) { HOT<GLM53_SH_K, GLM53_SH_BOOK>(__VA_ARGS__); }                            \
+    else { HOT<GLM53_K, GLM53_BOOK>(__VA_ARGS__); }                                        \
+  } while (0)
+#else
+#define DISPATCH_FC(HOT, COLD, IS_SH, KVAR, BVAR, ...)                                    \
+  DISPATCH_KB(HOT, COLD, KVAR, BVAR, __VA_ARGS__)
+#endif
+
 // Noinline wrapper that calls the callee given last.
 #define DEFINE_COLD(NAME, PARAMS, CALL, ...)                                               \
   template <u32 K, u32 BOOK> static __device__ __noinline__ void NAME PARAMS { __VA_ARGS__ CALL; }
@@ -298,7 +309,7 @@ extern "C" __global__ __launch_bounds__(256, FC1_MIN_BLOCKS) void glm53_fc1(
     wbytes = mat ? up : gate; su = (mat ? up_su : gate_su) + (u64)e * hidden; signs = signs_in;
     if (c == 0u && h == 0u && threadIdx.x == 0u) trellis::note_hit(wbytes, m);
   }
-  DISPATCH_KB(fc1_body, fc1_cold, k, book,
+  DISPATCH_FC(fc1_body, fc1_cold, is_shared, k, book,
       x, su, signs, wbytes, gpart, sm, m, c, h, mat, slot, chunks, ks1, min(rows, 8u), hidden, n, toks);
 }
 
@@ -388,7 +399,7 @@ extern "C" __global__ __launch_bounds__(256, FC2_MIN_BLOCKS) void glm53_fc2(
     if (col2 + 1u < n) z_off1 = (((u64)(tp >> 16u) * (picks + 1u) + plan->slot_pick[rs][col2 + 1u]) * chunks + c) * hidden;
   }
   __shared__ Fc2Smem sm;
-  DISPATCH_KB(fc2_body, fc2_cold, k, book, gpart, gsv, usv, dsu, dbytes, reinterpret_cast<u16*>(z_out),
+  DISPATCH_FC(fc2_body, fc2_cold, is_shared, k, book, gpart, gsv, usv, dsu, dbytes, reinterpret_cast<u16*>(z_out),
       sm, m, c, ns, ns2, slot, chunks, ks1, min(rows, 8u), hidden, n, z_off0, z_off1);
 }
 

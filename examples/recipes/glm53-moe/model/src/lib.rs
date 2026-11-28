@@ -361,6 +361,18 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
         r2.extend([gate_sv, up_sv, down_su, down].map(|f| f.read()));
         r2.extend([shared_gate.part(2), shared_up.part(2)]);
         r2.extend([shared_down.part(0), shared_down.part(1)]);
+        let fc_defs = |codes: [usize; 4], extra: Option<(&str, usize)>| {
+            let mut defs = defs_with(extra);
+            for (name, val) in [
+                ("GLM53_K", codes[0]),
+                ("GLM53_SH_K", codes[1]),
+                ("GLM53_BOOK", codes[2]),
+                ("GLM53_SH_BOOK", codes[3]),
+            ] {
+                defs.push((name.into(), format!("{val}u")));
+            }
+            defs
+        };
         steps.extend([
             grid_offer(
                 FC1,
@@ -369,7 +381,8 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                 &c1,
                 (chunks * 2 * ks1, total_slots),
                 total_slots * 2 * hidden * ffn,
-                defs_with(
+                fc_defs(
+                    codes1,
                     r.knob(NAME, "fc1_min_blocks")
                         .map(|v| ("FC1_MIN_BLOCKS", v)),
                 ),
@@ -381,7 +394,8 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                 &c2,
                 (chunks * ns2, total_slots),
                 total_slots * hidden * ffn,
-                defs_with(
+                fc_defs(
+                    codes2,
                     r.knob(NAME, "fc2_min_blocks")
                         .map(|v| ("FC2_MIN_BLOCKS", v)),
                 ),
