@@ -375,6 +375,7 @@ fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [
             && (r, b) == (rows, batches)
             && fk.is_multiple_of(4)
             && base_node.form.name() == want
+            && !(fk == 576 && k == 512 && matches!(base_node.term, Term::Op(Op::Attend(_))))
         {
             return (base, [fk, batches * fk]);
         }
