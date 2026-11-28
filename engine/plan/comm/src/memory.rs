@@ -6,11 +6,63 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 type Regions = Vec<Vec<Mutex<Vec<u8>>>>;
 
-/// Writes that land at a rank, then their tag.
-struct Landing {
-    to: u32,
-    writes: Vec<(Span, Vec<u8>)>,
-    tag: u64,
+/// Deferred writes that land at a rank, then their tag.
+enum Landing {
+    Put {
+        to: u32,
+        into: Span,
+        bytes: Vec<u8>,
+        flag: Span,
+        words: [u64; 2],
+        tag: u64,
+    },
+    Word {
+        to: u32,
+        at: Span,
+        value: u64,
+        tag: u64,
+    },
+}
+
+fn flag_bytes(words: [u64; 2]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&words[0].to_le_bytes());
+    out[8..].copy_from_slice(&words[1].to_le_bytes());
+    out
+}
+
+fn region_lock(all: &Regions, rank: u32, region: usize) -> MutexGuard<'_, Vec<u8>> {
+    let lock = all[rank as usize][region].lock();
+    lock.unwrap_or_else(|e| e.into_inner())
+}
+
+fn land_one(all: &Regions, done: &mut Vec<u64>, landing: Landing) {
+    match landing {
+        Landing::Put {
+            to,
+            into,
+            bytes,
+            flag,
+            words,
+            tag,
+        } => {
+            let flag_raw = flag_bytes(words);
+            if into.region == flag.region {
+                let mut reg = region_lock(all, to, into.region);
+                reg[into.at..into.at + bytes.len()].copy_from_slice(&bytes);
+                reg[flag.at..flag.at + 16].copy_from_slice(&flag_raw);
+            } else {
+                region_lock(all, to, into.region)[into.at..into.at + bytes.len()]
+                    .copy_from_slice(&bytes);
+                region_lock(all, to, flag.region)[flag.at..flag.at + 16].copy_from_slice(&flag_raw);
+            }
+            done.push(tag);
+        }
+        Landing::Word { to, at, value, tag } => {
+            region_lock(all, to, at.region)[at.at..at.at + 8].copy_from_slice(&value.to_le_bytes());
+            done.push(tag);
+        }
+    }
 }
 
 /// One rank's view of buffers every rank shares.
@@ -50,8 +102,7 @@ impl Memory {
     }
 
     fn region(&self, rank: u32, region: usize) -> MutexGuard<'_, Vec<u8>> {
-        let lock = self.all[rank as usize][region].lock();
-        lock.unwrap_or_else(|e| e.into_inner())
+        region_lock(&self.all, rank, region)
     }
 
     fn check(&self, rank: u32, at: Span, align: usize) -> Result<(), Error> {
@@ -61,18 +112,40 @@ impl Memory {
         fits(&self.sizes, at, align)
     }
 
-    fn land(&mut self, landing: Landing) {
-        for (at, bytes) in &landing.writes {
-            self.region(landing.to, at.region)[at.at..at.at + bytes.len()].copy_from_slice(bytes);
+    /// Copies a non-deferred put directly without intermediate buffers.
+    fn put_direct(&mut self, put: Put) {
+        let flag = flag_bytes(put.words);
+        let src_key = (self.rank, put.from.region);
+        let dst_key = (put.to, put.into.region);
+        let same_flag = put.flag.region == put.into.region;
+        if src_key == dst_key {
+            let mut reg = self.region(src_key.0, src_key.1);
+            reg.copy_within(put.from.at..put.from.at + put.from.len, put.into.at);
+            if same_flag {
+                reg[put.flag.at..put.flag.at + 16].copy_from_slice(&flag);
+            }
+        } else {
+            // Lock in canonical (rank, region) order to avoid deadlocks.
+            let (src, mut dst) = if src_key < dst_key {
+                let s = self.region(src_key.0, src_key.1);
+                let d = self.region(dst_key.0, dst_key.1);
+                (s, d)
+            } else {
+                let d = self.region(dst_key.0, dst_key.1);
+                let s = self.region(src_key.0, src_key.1);
+                (s, d)
+            };
+            dst[put.into.at..put.into.at + put.into.len]
+                .copy_from_slice(&src[put.from.at..put.from.at + put.from.len]);
+            if same_flag {
+                dst[put.flag.at..put.flag.at + 16].copy_from_slice(&flag);
+            }
         }
-        self.done.push(landing.tag);
-    }
-
-    fn send(&mut self, landing: Landing) {
-        match self.deferred {
-            true => self.queue.push(landing),
-            false => self.land(landing),
+        if !same_flag {
+            self.region(put.to, put.flag.region)[put.flag.at..put.flag.at + 16]
+                .copy_from_slice(&flag);
         }
+        self.done.push(put.tag);
     }
 }
 
@@ -91,12 +164,18 @@ impl Link for Memory {
         }
         self.check(put.to, put.into, 1)?;
         self.check(put.to, put.flag, 8)?;
+        if !self.deferred {
+            self.check(self.rank, put.from, 1)?;
+            self.put_direct(put);
+            return Ok(());
+        }
         let bytes = self.read(put.from)?;
-        let flag: Vec<u8> = put.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let writes = vec![(put.into, bytes), (put.flag, flag)];
-        self.send(Landing {
+        self.queue.push(Landing::Put {
             to: put.to,
-            writes,
+            into: put.into,
+            bytes,
+            flag: put.flag,
+            words: put.words,
             tag: put.tag,
         });
         Ok(())
@@ -105,14 +184,18 @@ impl Link for Memory {
     fn word(&mut self, to: u32, at: Span, value: u64, tag: u64) -> Result<(), Error> {
         let at = Span::new(at.region, at.at, 8);
         self.check(to, at, 8)?;
-        let writes = vec![(at, value.to_le_bytes().to_vec())];
-        self.send(Landing { to, writes, tag });
+        if !self.deferred {
+            self.region(to, at.region)[at.at..at.at + 8].copy_from_slice(&value.to_le_bytes());
+            self.done.push(tag);
+            return Ok(());
+        }
+        self.queue.push(Landing::Word { to, at, value, tag });
         Ok(())
     }
 
     fn poll(&mut self, done: &mut Vec<u64>) -> Result<(), Error> {
-        for landing in std::mem::take(&mut self.queue) {
-            self.land(landing);
+        for landing in self.queue.drain(..) {
+            land_one(&self.all, &mut self.done, landing);
         }
         done.append(&mut self.done);
         Ok(())
