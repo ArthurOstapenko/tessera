@@ -1,9 +1,10 @@
 //! End-to-end host calibration run with resume.
 
 use std::fs;
+use std::path::PathBuf;
 use tessera_checkpoint::File;
 use tessera_checkpoint::hessian::{dense_name, expert_name, inputs_name, route_name};
-use tessera_hessians::args::{parse_args, write_npy};
+use tessera_hessians::args::{Config, parse_args, write_npy};
 use tessera_hessians::driver::run_mla;
 use tessera_models::{Stack, mla};
 use tessera_testkit::{Noise, weights};
@@ -26,9 +27,8 @@ fn toy_mla() -> mla::Config {
     }
 }
 
-#[test]
-fn calib_e2e_resume() {
-    let root = tessera_testkit::scratch(&format!("{}-hess-e2e", std::process::id()));
+fn setup_calib(tag: &str, rows: usize, flags: &str) -> (PathBuf, PathBuf, Config) {
+    let root = tessera_testkit::scratch(&format!("{}-{tag}", std::process::id()));
     let (model, out) = (root.join("model"), root.join("out"));
     fs::create_dir_all(&model).unwrap();
     fs::write(model.join("config.json"), b"{\"hidden_size\":128}\n").unwrap();
@@ -37,10 +37,8 @@ fn calib_e2e_resume() {
         b"{\"weight_map\":{}}\n",
     )
     .unwrap();
-    let toks: Vec<u32> = (0..24).map(|i| (i * 5 + 1) % 64).collect();
-    write_npy(&root.join("tokens.npy"), 6, 4, &toks).unwrap();
-    let flags = "--hess-id toy-calib-v1 --heldout 2 --layers 0 --hess-layers 0-1 \
-        --save-inputs 1 --route-log 1 --batch 2 --experts-per-file 2 --dense-heldout";
+    let toks: Vec<u32> = (0..(rows * 4) as u32).map(|i| (i * 5 + 1) % 64).collect();
+    write_npy(&root.join("tokens.npy"), rows, 4, &toks).unwrap();
     let mut args: Vec<String> = flags.split_whitespace().map(String::from).collect();
     for (flag, dir) in [
         ("--model", "model"),
@@ -53,6 +51,14 @@ fn calib_e2e_resume() {
     let mut cfg = parse_args(&args).unwrap();
     cfg.resolve(2).unwrap();
     cfg.tile = 4;
+    (root, out, cfg)
+}
+
+#[test]
+fn calib_e2e_resume() {
+    let flags = "--hess-id toy-calib-v1 --heldout 2 --layers 0 --hess-layers 0-1 \
+        --save-inputs 1 --route-log 1 --batch 2 --experts-per-file 2 --dense-heldout";
+    let (root, out, mut cfg) = setup_calib("hess-e2e", 6, flags);
 
     let mla_cfg = toy_mla();
     let w = weights(&mla::calib_program::<mla::Moe>(&mla_cfg), &mut Noise(19));
@@ -84,5 +90,18 @@ fn calib_e2e_resume() {
     assert_eq!(picks, 4 * 4 * 2);
     assert_eq!(count(dense_name(1, false), "count_shared_down_in"), [16]);
     assert_eq!(count(dense_name(1, true), "count_mlp_in"), [8]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn calib_full_vocab_branch() {
+    // 72 tokens > vocab 64 exercises the table path.
+    let flags = "--hess-id toy-full-v1 --heldout 2 --layers 0 --hess-layers 0 --batch 4";
+    let (root, out, cfg) = setup_calib("hess-full", 18, flags);
+    let mla_cfg = toy_mla();
+    let w = weights(&mla::calib_program::<mla::Moe>(&mla_cfg), &mut Noise(23));
+    run_mla(&cfg, &mla_cfg, &w).unwrap();
+    let f = File::open(&out.join(dense_name(0, false))).unwrap();
+    assert_eq!(f.i64s("count_mlp_in").unwrap(), [64]);
     fs::remove_dir_all(root).unwrap();
 }

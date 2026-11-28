@@ -70,12 +70,63 @@ impl CalibState {
     }
 }
 
+/// Encodes `vals` as little-endian BF16 bytes into `dst`.
+pub(crate) fn write_bf16_bytes(vals: &[f32], dst: &mut [u8]) {
+    assert_eq!(dst.len(), vals.len() * 2);
+    let (v_chunks, v_tail) = vals.as_chunks::<8>();
+    let (d_chunks, d_tail) = dst.as_chunks_mut::<16>();
+    for (src, out) in v_chunks.iter().zip(d_chunks) {
+        if src.iter().any(|v| v.is_nan()) {
+            for (i, &v) in src.iter().enumerate() {
+                let [lo, hi] = Bf16::from(v).0.to_le_bytes();
+                out[2 * i] = lo;
+                out[2 * i + 1] = hi;
+            }
+            continue;
+        }
+        for (i, &v) in src.iter().enumerate() {
+            let b = v.to_bits();
+            let h = (b.wrapping_add(0x7fff + ((b >> 16) & 1)) >> 16) as u16;
+            let [lo, hi] = h.to_le_bytes();
+            out[2 * i] = lo;
+            out[2 * i + 1] = hi;
+        }
+    }
+    for (&v, out) in v_tail.iter().zip(d_tail.as_chunks_mut::<2>().0) {
+        *out = Bf16::from(v).0.to_le_bytes();
+    }
+}
+
+/// Decodes little-endian BF16 `raw` bytes into `f32`.
+fn decode_bf16_bytes(raw: &[u8]) -> Vec<f32> {
+    let mut out = vec![0.0f32; raw.len() / 2];
+    let (r_chunks, r_tail) = raw.as_chunks::<16>();
+    let (o_chunks, o_tail) = out.as_chunks_mut::<8>();
+    for (src, dst) in r_chunks.iter().zip(o_chunks) {
+        let pairs = src.as_chunks::<2>().0;
+        if pairs
+            .iter()
+            .any(|&c| (u16::from_le_bytes(c) & 0x7fff) > 0x7f80)
+        {
+            for (d, &c) in dst.iter_mut().zip(pairs) {
+                *d = f32::from(Bf16(u16::from_le_bytes(c)));
+            }
+            continue;
+        }
+        for (d, &c) in dst.iter_mut().zip(pairs) {
+            *d = f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16);
+        }
+    }
+    for (d, &c) in o_tail.iter_mut().zip(r_tail.as_chunks::<2>().0) {
+        *d = f32::from(Bf16(u16::from_le_bytes(c)));
+    }
+    out
+}
+
 /// `vals` rounded to BF16, as little-endian bytes.
 pub(crate) fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        raw.extend_from_slice(&Bf16::from(v).0.to_le_bytes());
-    }
+    let mut raw = vec![0u8; vals.len() * 2];
+    write_bf16_bytes(vals, &mut raw);
     raw
 }
 
@@ -128,11 +179,7 @@ impl HiddenFile {
             .seek(SeekFrom::Start((start * self.row_elems * 2) as u64))
             .map_err(|e| e.to_string())?;
         self.file.read_exact(&mut raw).map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(elems);
-        for &c in raw.as_chunks::<2>().0 {
-            out.push(f32::from(Bf16(u16::from_le_bytes(c))));
-        }
-        Ok(out)
+        Ok(decode_bf16_bytes(&raw))
     }
 
     /// Writes already-packed BF16 bytes for `[start..start+count)`.

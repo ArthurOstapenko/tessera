@@ -4,13 +4,15 @@ use crate::accum::{DenseAccum, ExpertAccum, Files, RouteLog, SavedInputs, Taps};
 use crate::args::{Config, Tokens, read_npy};
 use crate::state::{
     AsyncWriter, CalibState, HiddenReader, HiddenWriter, Stamp, bf16_bytes, hidden_path,
+    write_bf16_bytes,
 };
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use tessera_bundle::mla::{config as mla_config, rules as mla_rules};
 use tessera_checkpoint::hessian::{HessianMeta, valid_hex, weights_id};
 use tessera_checkpoint::{Offer, open as open_ckpt};
-use tessera_graph::{CalibTap, Composite, Graph, Op, Role};
+use tessera_graph::{CalibTap, Composite, Graph, Op, PathSeg, Role};
 use tessera_interp::{Tensor, run};
 use tessera_lower::{Weight, cut_region};
 use tessera_models::mla;
@@ -195,25 +197,45 @@ pub(crate) fn first_hidden(cfg: &Config, plan: &RunPlan, load: &mut Loader) -> R
     let mut table_g = Graph::new(g.dims.clone());
     table_g.weights.push(g.weights[embed].clone());
     let table = load(&table_g)?;
-    let table = bf16_bytes(&decode_le4(&table[0], f32::from_le_bytes));
+    let floats = table[0].floats().map_err(|e| e.to_string())?;
+    let vocab = floats.len() / plan.hidden;
     let row_bytes = plan.hidden * 2;
     let writer = HiddenWriter::spawn(path, plan.n_rows, plan.seq_len, plan.hidden)?;
-    for &(s0, s1) in &plan.batches {
-        let mut raw = Vec::with_capacity((s1 - s0) * row * 2);
-        for &id in &plan.tok_data[s0 * plan.seq_len..s1 * plan.seq_len] {
-            let off = id as usize * row_bytes;
-            raw.extend_from_slice(&table[off..off + row_bytes]);
+    if plan.tok_data.len() < vocab {
+        for &(s0, s1) in &plan.batches {
+            let ids = &plan.tok_data[s0 * plan.seq_len..s1 * plan.seq_len];
+            let mut raw = vec![0u8; ids.len() * row_bytes];
+            for (&id, dst) in ids.iter().zip(raw.chunks_exact_mut(row_bytes)) {
+                let off = id as usize * plan.hidden;
+                write_bf16_bytes(&floats[off..off + plan.hidden], dst);
+            }
+            writer.send_raw(s0, s1 - s0, raw)?;
         }
-        writer.send_raw(s0, s1 - s0, raw)?;
+    } else {
+        let table = bf16_bytes(floats);
+        for &(s0, s1) in &plan.batches {
+            let mut raw = Vec::with_capacity((s1 - s0) * row * 2);
+            for &id in &plan.tok_data[s0 * plan.seq_len..s1 * plan.seq_len] {
+                let off = id as usize * row_bytes;
+                raw.extend_from_slice(&table[off..off + row_bytes]);
+            }
+            writer.send_raw(s0, s1 - s0, raw)?;
+        }
     }
     writer.finish()
 }
 
-/// Weights of `sub` picked from `all` by path.
-fn sub_weights(full: &Graph, sub: &Graph, all: &[Tensor]) -> Result<Vec<Tensor>, String> {
+/// Weights of `sub` picked from `all` via pre-indexed dotted paths.
+fn sub_weights(
+    by_path: &HashMap<String, usize>,
+    sub: &Graph,
+    all: &[Tensor],
+) -> Result<Vec<Tensor>, String> {
     let mut out = Vec::with_capacity(sub.weights.len());
     for w in &sub.weights {
-        let at = (full.weights.iter().position(|f| f.path == w.path))
+        let key = PathSeg::dotted(&w.path);
+        let &at = by_path
+            .get(&key)
             .ok_or_else(|| format!("weight {:?} is not in the model", w.path))?;
         out.push(all[at].clone());
     }
@@ -257,16 +279,6 @@ pub(crate) fn layer_from_offer(
     Ok(out)
 }
 
-pub(crate) fn decode_le4<T>(t: &Tensor, f: fn([u8; 4]) -> T) -> Vec<T> {
-    t.bytes()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(f)
-        .collect()
-}
-
 /// Each calibration output of `lg` and its output index.
 pub(crate) fn calib_outputs(lg: &Graph) -> impl Iterator<Item = (usize, CalibTap)> + '_ {
     let outs = lg.entries[0].outputs.iter().enumerate();
@@ -278,7 +290,14 @@ pub(crate) fn calib_outputs(lg: &Graph) -> impl Iterator<Item = (usize, CalibTap
 
 /// Positions `0..seq_len` for each of `seqs` sequences.
 pub(crate) fn positions(seqs: usize, seq_len: usize) -> Vec<u32> {
-    (0..seqs).flat_map(|_| 0..seq_len as u32).collect()
+    let mut out = Vec::with_capacity(seqs * seq_len);
+    if seqs > 0 {
+        out.extend(0..seq_len as u32);
+        for _ in 1..seqs {
+            out.extend_from_within(..seq_len);
+        }
+    }
+    out
 }
 
 /// Marks `layer` done after its files, then drops its input.
@@ -424,21 +443,46 @@ impl Engine for Host<'_> {
     ) -> Result<(Vec<u8>, Option<Routing>), String> {
         let l = self.layer.as_mut().ok_or("no open layer")?;
         let n_tok = seqs * self.seq_len;
-        let x_t = Tensor::f32(vec![seqs, self.seq_len, self.dims.0], x);
-        let pos_t = Tensor::u32(vec![seqs, self.seq_len], positions(seqs, self.seq_len));
-        let feeds: Vec<Tensor> = (l.lg.entries[0].inputs.iter())
-            .map(|port| match port.role {
-                Role::Positions => pos_t.clone(),
-                _ => x_t.clone(),
-            })
-            .collect();
+        let mut x_t = Some(Tensor::f32(vec![seqs, self.seq_len, self.dims.0], x));
+        let mut pos_t = Some(Tensor::u32(
+            vec![seqs, self.seq_len],
+            positions(seqs, self.seq_len),
+        ));
+        let inputs = &l.lg.entries[0].inputs;
+        let mut feeds = Vec::with_capacity(inputs.len());
+        let mut pos_left = inputs
+            .iter()
+            .filter(|p| matches!(p.role, Role::Positions))
+            .count();
+        let mut x_left = inputs.len() - pos_left;
+        for port in inputs {
+            match port.role {
+                Role::Positions => {
+                    pos_left -= 1;
+                    let t = if pos_left == 0 {
+                        pos_t.take().expect("pos tensor")
+                    } else {
+                        pos_t.as_ref().expect("pos tensor").clone()
+                    };
+                    feeds.push(t);
+                }
+                _ => {
+                    x_left -= 1;
+                    let t = if x_left == 0 {
+                        x_t.take().expect("hidden tensor")
+                    } else {
+                        x_t.as_ref().expect("hidden tensor").clone()
+                    };
+                    feeds.push(t);
+                }
+            }
+        }
         let outs = run(&l.lg, &l.weights, 0, &feeds).map_err(|e| e.to_string())?;
-        let out = bf16_bytes(&decode_le4(&outs[0], f32::from_le_bytes));
-        let floats = |t: &Tensor| decode_le4(t, f32::from_le_bytes);
+        let out = bf16_bytes(outs[0].floats().map_err(|e| e.to_string())?);
         let taps = Taps::sort(
             calib_outputs(&l.lg).map(|(i, tap)| (tap, &outs[i])),
             |name, t| {
-                let vals = floats(t);
+                let vals = t.floats().map_err(|e| e.to_string())?;
                 let dim = vals.len() / n_tok;
                 for acc in [
                     l.dense.as_mut().filter(|_| part.cal),
@@ -447,24 +491,32 @@ impl Engine for Host<'_> {
                 .into_iter()
                 .flatten()
                 {
-                    acc.add(name, &vals, n_tok, dim);
+                    acc.add(name, vals, n_tok, dim);
                 }
                 Ok(())
             },
         )?;
-        let ids = taps.ids.map(|t| decode_le4(t, u32::from_le_bytes));
-        let mlp = taps.mlp.map(floats);
+        let ids_view = taps.ids.map(Tensor::view);
+        let ids = match ids_view.as_ref() {
+            Some(v) => Some(v.as_u32().map_err(|e| e.to_string())?),
+            None => None,
+        };
+        let mlp = match taps.mlp {
+            Some(t) => Some(t.floats().map_err(|e| e.to_string())?),
+            None => None,
+        };
         if part.cal
             && let (Some(acc), Some(x), Some(inner), Some(ids)) =
-                (l.experts.as_mut(), &mlp, taps.inner, &ids)
+                (l.experts.as_mut(), mlp, taps.inner, ids)
         {
-            acc.add(x, &floats(inner), ids, self.top_k);
+            let inner = inner.floats().map_err(|e| e.to_string())?;
+            acc.add(x, inner, ids, self.top_k);
         }
         let routing = match (route, mlp, ids, taps.gates) {
             (true, Some(x), Some(ids), Some(g)) => Some(Routing {
-                x,
-                ids,
-                gates: floats(g),
+                x: x.to_vec(),
+                ids: ids.to_vec(),
+                gates: g.floats().map_err(|e| e.to_string())?.to_vec(),
             }),
             _ => None,
         };
@@ -512,12 +564,15 @@ pub fn run_mla(cfg: &Config, mla_cfg: &mla::Config, all: &[Tensor]) -> Result<()
     if plan.todo.is_empty() {
         return Ok(());
     }
-    let full = plan.graph.clone();
+    let mut by_path = HashMap::with_capacity(plan.graph.weights.len());
+    for (i, w) in plan.graph.weights.iter().enumerate() {
+        by_path.entry(PathSeg::dotted(&w.path)).or_insert(i);
+    }
     run_host(
         cfg,
         mla_cfg,
         plan,
-        Box::new(move |sub| sub_weights(&full, sub, all)),
+        Box::new(move |sub| sub_weights(&by_path, sub, all)),
     )
 }
 
