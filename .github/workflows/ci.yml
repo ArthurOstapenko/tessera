@@ -8,9 +8,11 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
 
+# A push to main is not cancelled, so its jobs save the caches that
+# pull requests read. Newer pushes wait, and the newest replaces the others.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
   CARGO_TERM_COLOR: always
