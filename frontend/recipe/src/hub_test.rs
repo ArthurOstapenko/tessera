@@ -1,4 +1,4 @@
-use crate::hub::{exlr8_files, has_weights, manifest_widths, safe_path, wanted};
+use crate::hub::{exlr8_files, has_weights, manifest_widths, safe_path, small_spans, wanted};
 
 fn owned(list: &[&str]) -> Vec<String> {
     list.iter().map(|n| n.to_string()).collect()
@@ -121,4 +121,25 @@ fn exlr8_manifest_widths() {
             .unwrap()
             .is_empty()
     );
+    let large = manifest_widths(
+        r#"{"layers": {"0": {"gate": 2, "shared": null}, "1": {"up": [64, 128], "shared": {}}}}"#,
+    )
+    .unwrap();
+    assert_eq!(large[&0].iter().copied().collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(large[&1].iter().copied().collect::<Vec<_>>(), [64, 128]);
+}
+
+#[test]
+fn small_spans_joins_gaps() {
+    let header = br#"{
+        "__metadata__": {"format": "pt"},
+        "a": {"dtype": "BF16", "shape": [4], "data_offsets": [0, 8]},
+        "b": {"dtype": "BF16", "shape": [4], "data_offsets": [1000, 2000]},
+        "big": {"dtype": "BF16", "shape": [100000], "data_offsets": [2000, 200000]},
+        "c": {"dtype": "BF16", "shape": [4], "data_offsets": [200000, 200016]},
+        "empty": {"dtype": "BF16", "shape": [0], "data_offsets": [300000, 300000]},
+        "bad": {"dtype": "BF16", "data_offsets": ["x", 1]}
+    }"#;
+    assert_eq!(small_spans(header), [(0, 2000), (200000, 200016)]);
+    assert!(small_spans(b"not json").is_empty());
 }

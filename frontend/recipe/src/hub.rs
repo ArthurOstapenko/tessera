@@ -2,9 +2,13 @@
 
 use crate::{Error, io, pinned};
 use serde::Deserialize;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tessera_engine::progress::{Progress, Step, Unit};
@@ -95,7 +99,7 @@ struct Found {
 /// The top owner's shortest repository that matches `words`.
 pub fn search_hf(words: &str, token: Option<&str>) -> Result<Option<String>, Error> {
     let api = format!("https://{HUB}/api/models");
-    let mut request = ureq::get(&api).query("search", words);
+    let mut request = AGENT.get(&api).query("search", words);
     for (key, value) in [("sort", "downloads"), ("direction", "-1"), ("limit", "20")] {
         request = request.query(key, value);
     }
@@ -107,7 +111,9 @@ pub fn search_hf(words: &str, token: Option<&str>) -> Result<Option<String>, Err
     let found: Vec<Found> = response
         .into_json()
         .map_err(|e| Error::Http(api.clone(), e.to_string()))?;
-    let owner = |id: &str| id.split('/').next().unwrap_or_default().to_string();
+    fn owner(id: &str) -> &str {
+        id.split('/').next().unwrap_or_default()
+    }
     let Some(lead) = found.first().map(|f| owner(&f.id)) else {
         return Ok(None);
     };
@@ -158,14 +164,17 @@ fn get_from(url: &str, token: Option<&str>, from: u64) -> Result<ureq::Response,
     get_range(url, token, range.as_deref())
 }
 
+/// Shared HTTP client reusing TLS roots and keep-alive pools.
+static AGENT: LazyLock<ureq::Agent> =
+    LazyLock::new(|| ureq::AgentBuilder::new().timeout_read(STALL).build());
+
 /// `url`, or a `range` of its bytes, timing out stalls.
 fn get_range(
     url: &str,
     token: Option<&str>,
     range: Option<&str>,
 ) -> Result<ureq::Response, Box<ureq::Error>> {
-    let agent = ureq::AgentBuilder::new().timeout_read(STALL).build();
-    let mut request = agent.get(url);
+    let mut request = AGENT.get(url);
     if let Some(t) = token {
         request = request.set("Authorization", &format!("Bearer {t}"));
     }
@@ -244,19 +253,120 @@ fn fetch_header(
 const SMALL: u64 = 1 << 16;
 
 /// Small tensors' spans in `header`, joined over short gaps.
-fn small_spans(header: &[u8]) -> Vec<(u64, u64)> {
-    let table: BTreeMap<String, serde_json::Value> =
-        serde_json::from_slice(header).unwrap_or_default();
-    let mut spans = Vec::new();
-    for tensor in table.values() {
-        let at = tensor.get("data_offsets").and_then(|o| o.as_array());
-        let at: Option<Vec<u64>> = at.map(|o| o.iter().filter_map(|v| v.as_u64()).collect());
-        if let Some([from, to]) = at.as_deref()
-            && to - from <= SMALL
-        {
-            spans.push((*from, *to));
+pub(crate) fn small_spans(header: &[u8]) -> Vec<(u64, u64)> {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        U64,
+        Pair,
+        Entry,
+    }
+    enum Value {
+        Skip,
+        U64(u64),
+        Pair(u64, u64),
+    }
+    struct Scan(Kind);
+    impl<'de> DeserializeSeed<'de> for Scan {
+        type Value = Value;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+            d.deserialize_any(self)
         }
     }
+    impl<'de> Visitor<'de> for Scan {
+        type Value = Value;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a safetensors header value")
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+            Ok(match self.0 {
+                Kind::U64 => Value::U64(v),
+                _ => Value::Skip,
+            })
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            if !matches!(self.0, Kind::Pair) {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                return Ok(Value::Skip);
+            }
+            let mut pair = [0u64; 2];
+            let mut n = 0usize;
+            while let Some(v) = seq.next_element_seed(Scan(Kind::U64))? {
+                if let Value::U64(x) = v {
+                    if n < 2 {
+                        pair[n] = x;
+                    }
+                    n += 1;
+                }
+            }
+            Ok(match n {
+                2 => Value::Pair(pair[0], pair[1]),
+                _ => Value::Skip,
+            })
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            if !matches!(self.0, Kind::Entry) {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                return Ok(Value::Skip);
+            }
+            let mut span = Value::Skip;
+            while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                if k == "data_offsets" {
+                    span = map.next_value_seed(Scan(Kind::Pair))?;
+                } else {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+            Ok(span)
+        }
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Skip)
+        }
+        fn visit_none<E>(self) -> Result<Value, E> {
+            Ok(Value::Skip)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Value, E> {
+            Ok(Value::Skip)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Value, E> {
+            Ok(Value::Skip)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Value, E> {
+            Ok(Value::Skip)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
+            Ok(Value::Skip)
+        }
+    }
+
+    struct Table(Vec<(u64, u64)>);
+    impl<'de> Deserialize<'de> for Table {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Table;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a safetensors header map")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut spans = Vec::new();
+                    while map.next_key::<IgnoredAny>()?.is_some() {
+                        if let Value::Pair(from, to) = map.next_value_seed(Scan(Kind::Entry))?
+                            && to >= from
+                            && to - from <= SMALL
+                        {
+                            spans.push((from, to));
+                        }
+                    }
+                    Ok(Table(spans))
+                }
+            }
+            d.deserialize_map(V)
+        }
+    }
+
+    let mut spans = serde_json::from_slice::<Table>(header)
+        .map(|t| t.0)
+        .unwrap_or_default();
     spans.sort_unstable();
     let mut joined: Vec<(u64, u64)> = Vec::new();
     for (from, to) in spans {
@@ -455,66 +565,200 @@ fn read_manifest(
     manifest_widths(&text).map_err(|e| Error::Http(path.display().to_string(), e))
 }
 
+/// Accumulates positive widths in a bitmask with a `BTreeSet` fallback.
+#[derive(Default)]
+struct Widths {
+    small: u64,
+    large: BTreeSet<u32>,
+}
+
+impl Widths {
+    fn insert(&mut self, k: u32) {
+        if k < 64 {
+            self.small |= 1u64 << k;
+        } else {
+            self.large.insert(k);
+        }
+    }
+
+    fn into_set(mut self, has_shared: bool) -> BTreeSet<u32> {
+        if !has_shared && (self.small & 0b110) != 0 {
+            self.small |= 1u64 << 3;
+        }
+        let mut bits = self.small;
+        while bits != 0 {
+            self.large.insert(bits.trailing_zeros());
+            bits &= bits - 1;
+        }
+        self.large
+    }
+}
+
+/// Collects positive integer widths directly from JSON scalars or arrays.
+struct WidthSeed<'a>(&'a mut Widths);
+
+impl<'de> DeserializeSeed<'de> for WidthSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        struct V<'a>(&'a mut Widths);
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("expected integer or array width")
+            }
+            fn visit_u64<E: de::Error>(self, n: u64) -> Result<(), E> {
+                let k = u32::try_from(n)
+                    .ok()
+                    .filter(|&k| k > 0)
+                    .ok_or_else(|| E::custom(format!("invalid width {n}")))?;
+                self.0.insert(k);
+                Ok(())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element_seed(WidthSeed(self.0))?.is_some() {}
+                Ok(())
+            }
+        }
+        d.deserialize_any(V(self.0))
+    }
+}
+
+/// Decodes one `shared` object (or null) into `widths`.
+struct SharedSeed<'a> {
+    layer: usize,
+    widths: &'a mut Widths,
+}
+
+impl<'de> DeserializeSeed<'de> for SharedSeed<'_> {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        struct V<'a>(usize, &'a mut Widths);
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = bool;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "layer {}.shared must be an object", self.0)
+            }
+            fn visit_unit<E>(self) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_none<E>(self) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    if matches!(k.as_ref(), "gate" | "up" | "down") {
+                        map.next_value_seed(WidthSeed(self.1))?;
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(true)
+            }
+        }
+        d.deserialize_any(V(self.layer, self.widths))
+    }
+}
+
+/// Decodes one layer entry in `"layers"` into its width set.
+struct LayerSeed(usize);
+
+impl<'de> DeserializeSeed<'de> for LayerSeed {
+    type Value = BTreeSet<u32>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<BTreeSet<u32>, D::Error> {
+        struct V(usize);
+        impl<'de> Visitor<'de> for V {
+            type Value = BTreeSet<u32>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "layer {} must be an object", self.0)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<BTreeSet<u32>, A::Error> {
+                let mut widths = Widths::default();
+                let mut has_shared = false;
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    match k.as_ref() {
+                        "gate" | "up" | "down" => map.next_value_seed(WidthSeed(&mut widths))?,
+                        "shared" => {
+                            has_shared = map.next_value_seed(SharedSeed {
+                                layer: self.0,
+                                widths: &mut widths,
+                            })?;
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(widths.into_set(has_shared))
+            }
+        }
+        d.deserialize_map(V(self.0))
+    }
+}
+
 /// Expert widths per layer from an exlr8 manifest JSON.
 pub(crate) fn manifest_widths(text: &str) -> Result<BTreeMap<usize, BTreeSet<u32>>, String> {
-    let manifest: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    let mut out = BTreeMap::new();
-    let Some(layers) = manifest.get("layers").filter(|v| !v.is_null()) else {
-        return Ok(out);
-    };
-    let layers = layers.as_object().ok_or("layers must be an object")?;
-    for (key, spec) in layers {
-        let layer: usize = key.parse().map_err(|_| format!("layer {key}"))?;
-        let obj = spec
-            .as_object()
-            .ok_or_else(|| format!("layer {layer} must be an object"))?;
-        let mut widths = BTreeSet::new();
-        read_widths(obj, &mut widths)?;
-        match obj.get("shared").filter(|v| !v.is_null()) {
-            Some(shared) => {
-                let shared = shared
-                    .as_object()
-                    .ok_or_else(|| format!("layer {layer}.shared must be an object"))?;
-                read_widths(shared, &mut widths)?;
+    struct Layers(BTreeMap<usize, BTreeSet<u32>>);
+    impl<'de> Deserialize<'de> for Layers {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Layers;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("layers must be an object")
+                }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(Layers(BTreeMap::new()))
+                }
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(Layers(BTreeMap::new()))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = BTreeMap::new();
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        let layer: usize = key
+                            .parse()
+                            .map_err(|_| de::Error::custom(format!("layer {key}")))?;
+                        let widths = map.next_value_seed(LayerSeed(layer))?;
+                        out.insert(layer, widths);
+                    }
+                    Ok(Layers(out))
+                }
             }
-            None => {
-                let shared: Vec<u32> = widths.iter().map(|&k| k.max(3)).collect();
-                widths.extend(shared);
-            }
-        }
-        out.insert(layer, widths);
-    }
-    Ok(out)
-}
-
-/// Widths of `gate`, `up` and `down` in one object.
-fn read_widths(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    out: &mut BTreeSet<u32>,
-) -> Result<(), String> {
-    for proj in ["gate", "up", "down"] {
-        if let Some(val) = obj.get(proj) {
-            collect_widths(val, out)?;
+            d.deserialize_any(V)
         }
     }
-    Ok(())
-}
 
-/// Collects positive integer widths from scalars or nested arrays.
-fn collect_widths(val: &serde_json::Value, out: &mut BTreeSet<u32>) -> Result<(), String> {
-    if let Some(n) = val.as_u64() {
-        let k = u32::try_from(n)
-            .ok()
-            .filter(|&k| k > 0)
-            .ok_or_else(|| format!("invalid width {n}"))?;
-        out.insert(k);
-        return Ok(());
+    struct Manifest(BTreeMap<usize, BTreeSet<u32>>);
+    impl<'de> Deserialize<'de> for Manifest {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Manifest;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a manifest object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = BTreeMap::new();
+                    while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                        if k == "layers" {
+                            out = map.next_value::<Layers>()?.0;
+                        } else {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                    Ok(Manifest(out))
+                }
+            }
+            d.deserialize_map(V)
+        }
     }
-    let items = val.as_array().ok_or("expected integer or array width")?;
-    for item in items {
-        collect_widths(item, out)?;
-    }
-    Ok(())
+
+    serde_json::from_str::<Manifest>(text)
+        .map(|m| m.0)
+        .map_err(|e| e.to_string())
 }
 
 /// Parses `(layer, width)` from `exlr8-layer-<NNN>.k<K>.safetensors`.
