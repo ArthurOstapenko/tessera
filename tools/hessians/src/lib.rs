@@ -8,4 +8,6 @@ pub mod driver;
 #[cfg(feature = "cuda")]
 pub mod gpu;
 pub mod parity;
+#[cfg(test)]
+mod parity_test;
 mod state;

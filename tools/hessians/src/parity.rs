@@ -50,48 +50,116 @@ fn triu_dim(len: usize) -> Result<usize, String> {
     Ok(d)
 }
 
-/// Relative Frobenius error and worst relative diagonal error.
-fn rel_err(cells: impl Iterator<Item = (bool, f64, f32, f32)>) -> (f64, f64) {
-    let (mut num, mut den, mut max_d) = (0.0f64, 0.0f64, 0.0f64);
-    for (diag, wt, g, w) in cells {
-        let (g, w) = (f64::from(g), f64::from(w));
-        let diff = g - w;
-        num += wt * diff * diff;
-        den += wt * w * w;
-        if diag {
-            max_d = max_d.max(diff.abs() / w.abs().max(1e-12));
+/// Sum of squared error and reference energy.
+fn sum_sq_err(got: &[f32], want: &[f32]) -> (f64, f64) {
+    let mut num = [0.0f64; 8];
+    let mut den = [0.0f64; 8];
+    let (g_chunks, g_tail) = got.as_chunks::<8>();
+    let (w_chunks, w_tail) = want.as_chunks::<8>();
+    for (gc, wc) in g_chunks.iter().zip(w_chunks) {
+        for i in 0..8 {
+            let g = f64::from(gc[i]);
+            let w = f64::from(wc[i]);
+            let d = g - w;
+            num[i] += d * d;
+            den[i] += w * w;
         }
     }
-    let rel = if den > 0.0 {
+    let mut n: f64 = num.iter().sum();
+    let mut s: f64 = den.iter().sum();
+    for (&g, &w) in g_tail.iter().zip(w_tail) {
+        let (g, w) = (f64::from(g), f64::from(w));
+        let d = g - w;
+        n += d * d;
+        s += w * w;
+    }
+    (n, s)
+}
+
+/// Relative Frobenius error from squared error and reference energy.
+fn rel_frob(num: f64, den: f64) -> f64 {
+    if den > 0.0 {
         (num / den).sqrt()
     } else {
         num.sqrt()
-    };
-    (rel, max_d)
+    }
 }
 
 /// Errors of `rows` packed upper triangles, off-diagonal cells counted twice.
-fn triu_err(got: &[f32], want: &[f32], rows: usize) -> Result<(f64, f64), String> {
+pub(crate) fn triu_err(got: &[f32], want: &[f32], rows: usize) -> Result<(f64, f64), String> {
     if got.len() != want.len() || rows == 0 {
         return Err("packed upper-triangle length mismatch".into());
     }
-    let d = triu_dim(got.len() / rows)?;
-    let cells = (0..rows).flat_map(|_| (0..d).flat_map(move |r| (r..d).map(move |c| r == c)));
-    let vals = got.iter().zip(want);
-    Ok(rel_err(cells.zip(vals).map(|(diag, (&g, &w))| {
-        (diag, if diag { 1.0 } else { 2.0 }, g, w)
-    })))
+    let tri = got.len() / rows;
+    let d = triu_dim(tri)?;
+    let (mut diag_num, mut diag_den, mut max_d) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut off_num, mut off_den) = (0.0f64, 0.0f64);
+    for (g_mat, w_mat) in got.chunks_exact(tri).zip(want.chunks_exact(tri)).take(rows) {
+        let mut at = 0;
+        for r in 0..d {
+            let len = d - r;
+            let (g, w) = (f64::from(g_mat[at]), f64::from(w_mat[at]));
+            let diff = g - w;
+            diag_num += diff * diff;
+            diag_den += w * w;
+            max_d = max_d.max(diff.abs() / w.abs().max(1e-12));
+            if len > 1 {
+                let (n, s) = sum_sq_err(&g_mat[at + 1..at + len], &w_mat[at + 1..at + len]);
+                off_num += n;
+                off_den += s;
+            }
+            at += len;
+        }
+    }
+    Ok((
+        rel_frob(diag_num + 2.0 * off_num, diag_den + 2.0 * off_den),
+        max_d,
+    ))
 }
 
 /// Errors of one full `d` by `d` matrix.
-fn dense_err(got: &[f32], want: &[f32], d: usize) -> Result<(f64, f64), String> {
+pub(crate) fn dense_err(got: &[f32], want: &[f32], d: usize) -> Result<(f64, f64), String> {
     if got.len() != want.len() || got.len() != d * d {
         return Err("dense matrix length mismatch".into());
     }
-    let cells = got.iter().zip(want).enumerate();
-    Ok(rel_err(
-        cells.map(|(i, (&g, &w))| (i / d == i % d, 1.0, g, w)),
-    ))
+    let (num, den) = sum_sq_err(got, want);
+    let mut max_d = 0.0f64;
+    let stride = d + 1;
+    for r in 0..d {
+        let i = r * stride;
+        let (g, w) = (f64::from(got[i]), f64::from(want[i]));
+        max_d = max_d.max((g - w).abs() / w.abs().max(1e-12));
+    }
+    Ok((rel_frob(num, den), max_d))
+}
+
+/// Cosine similarity between two `f32` slices in `f64`.
+pub(crate) fn cosine_f64(gx: &[f32], wx: &[f32]) -> f64 {
+    let (mut dot, mut na, mut nb) = ([0.0f64; 8], [0.0f64; 8], [0.0f64; 8]);
+    let (g_chunks, g_tail) = gx.as_chunks::<8>();
+    let (w_chunks, w_tail) = wx.as_chunks::<8>();
+    for (gc, wc) in g_chunks.iter().zip(w_chunks) {
+        for i in 0..8 {
+            let (a, b) = (f64::from(gc[i]), f64::from(wc[i]));
+            dot[i] += a * b;
+            na[i] += a * a;
+            nb[i] += b * b;
+        }
+    }
+    let mut d: f64 = dot.iter().sum();
+    let mut a2: f64 = na.iter().sum();
+    let mut b2: f64 = nb.iter().sum();
+    for (&a, &b) in g_tail.iter().zip(w_tail) {
+        let (af, bf) = (f64::from(a), f64::from(b));
+        d += af * bf;
+        a2 += af * af;
+        b2 += bf * bf;
+    }
+    if a2 > 0.0 && b2 > 0.0 {
+        d / (a2.sqrt() * b2.sqrt())
+    } else {
+        1.0
+    }
 }
 
 fn decode_i32(bytes: &[u8]) -> Vec<i32> {
@@ -144,18 +212,7 @@ fn compare_inputs(gf: &File, wf: &File) -> Result<InputsMetric, String> {
     if gx.len() != wx.len() {
         return Err("inputs x length mismatch".into());
     }
-    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-    for (&a, &b) in gx.iter().zip(&wx) {
-        let (af, bf) = (a as f64, b as f64);
-        dot += af * bf;
-        na += af * af;
-        nb += bf * bf;
-    }
-    let x_cos = if na > 0.0 && nb > 0.0 {
-        dot / (na.sqrt() * nb.sqrt())
-    } else {
-        1.0
-    };
+    let x_cos = cosine_f64(&gx, &wx);
     Ok(InputsMetric {
         idx_match,
         max_w_diff,
