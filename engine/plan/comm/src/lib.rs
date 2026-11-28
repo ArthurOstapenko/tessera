@@ -54,14 +54,89 @@ impl<T: Transport + ?Sized> Transport for Box<T> {
 
 /// The parts summed in rank order. Every rank agrees.
 pub fn summed<'a>(parts: impl Iterator<Item = &'a [f32]>, wire: impl Fn(f32) -> f32) -> Vec<f32> {
-    let mut sum: Option<Vec<f32>> = None;
-    for part in parts {
-        sum = Some(match sum {
-            None => part.iter().map(|&b| wire(b)).collect(),
-            Some(s) => s.iter().zip(part).map(|(a, &b)| a + wire(b)).collect(),
-        });
+    let mut stack: [&'a [f32]; 8] = [&[]; 8];
+    let mut count = 0usize;
+    let mut overflow: Vec<&'a [f32]> = Vec::new();
+    for p in parts {
+        if count < stack.len() && overflow.is_empty() {
+            stack[count] = p;
+            count += 1;
+        } else {
+            if overflow.is_empty() {
+                overflow.extend_from_slice(&stack[..count]);
+            }
+            overflow.push(p);
+        }
     }
-    sum.expect("a rank")
+    let slices: &[&'a [f32]] = if overflow.is_empty() {
+        &stack[..count]
+    } else {
+        &overflow
+    };
+    let (&first, rest) = slices.split_first().expect("a rank");
+    let n = first.len();
+    let mut sum: Vec<f32> = Vec::with_capacity(n);
+    const TILE: usize = 4096;
+    let mut at = 0;
+    while at < n {
+        let end = (at + TILE).min(n);
+        let tail: &[&'a [f32]] = match rest {
+            [p1, p2, p3, tail @ ..] => {
+                sum.extend(
+                    first[at..end]
+                        .iter()
+                        .zip(&p1[at..end])
+                        .zip(&p2[at..end])
+                        .zip(&p3[at..end])
+                        .map(|(((&a, &b), &c), &d)| ((wire(a) + wire(b)) + wire(c)) + wire(d)),
+                );
+                tail
+            }
+            [p1, p2] => {
+                sum.extend(
+                    first[at..end]
+                        .iter()
+                        .zip(&p1[at..end])
+                        .zip(&p2[at..end])
+                        .map(|((&a, &b), &c)| (wire(a) + wire(b)) + wire(c)),
+                );
+                &[]
+            }
+            [p1] => {
+                sum.extend(
+                    first[at..end]
+                        .iter()
+                        .zip(&p1[at..end])
+                        .map(|(&a, &b)| wire(a) + wire(b)),
+                );
+                &[]
+            }
+            [] => {
+                sum.extend(first[at..end].iter().map(|&a| wire(a)));
+                &[]
+            }
+        };
+        let dst = &mut sum[at..end];
+        let (groups, rem) = tail.as_chunks::<4>();
+        for grp in groups {
+            let (p0, p1, p2, p3) = (
+                &grp[0][at..end],
+                &grp[1][at..end],
+                &grp[2][at..end],
+                &grp[3][at..end],
+            );
+            for ((((d, &a), &b), &c), &e) in dst.iter_mut().zip(p0).zip(p1).zip(p2).zip(p3) {
+                *d = (((*d + wire(a)) + wire(b)) + wire(c)) + wire(e);
+            }
+        }
+        for part in rem {
+            for (d, &b) in dst.iter_mut().zip(&part[at..end]) {
+                *d += wire(b);
+            }
+        }
+        at = end;
+    }
+    sum
 }
 
 /// The slice `range` of parts summed in rank order.
