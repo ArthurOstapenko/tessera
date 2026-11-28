@@ -21,6 +21,7 @@ mod mocks;
 pub mod ranks;
 #[cfg(test)]
 mod ranks_test;
+mod recover;
 pub mod start;
 pub mod task;
 

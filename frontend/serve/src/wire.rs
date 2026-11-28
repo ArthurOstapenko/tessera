@@ -494,13 +494,16 @@ impl WireToolCall {
     }
 }
 
-fn parse_args(value: Value) -> Result<Value, Refusal> {
+pub(crate) fn parse_args(value: Value) -> Result<Value, Refusal> {
     match value {
         Value::Null => Ok(json!({})),
         Value::Object(map) => Ok(Value::Object(map)),
         Value::String(s) if s.trim().is_empty() => Ok(json!({})),
         Value::String(s) => match serde_json::from_str::<Value>(&s) {
             Ok(Value::Object(map)) => Ok(Value::Object(map)),
+            Err(err) if err.is_eof() && s.trim_start().starts_with('{') => {
+                Ok(crate::recover::partial_object(&s))
+            }
             _ => Err(bad("tool call arguments must be a JSON object", "messages")),
         },
         _ => Err(bad("tool call arguments must be a JSON object", "messages")),

@@ -1,5 +1,5 @@
 use crate::mocks::{MockGenerator, call, json, loaded, loaded_with};
-use crate::wire::ResponseFormat;
+use crate::wire::{ResponseFormat, parse_args};
 use serde_json::json;
 use std::sync::Arc;
 use tessera_bundle::ResponseParser;
@@ -73,6 +73,66 @@ fn tool_wire_checks() {
         {"role": "tool", "tool_call_id": "c1", "name": "ping", "content": "ok"}
     ]});
     assert_eq!(json(&slot, "/tokenize", Some(history)).0, 200);
+    for truncated in [
+        "{\"text\":\"ummitsay hrubsay ago",
+        "{\"text\":\"ok   ",
+        "{\"text\":\"cut\\",
+        "{\"a\":1,\"b\":",
+        "{\"a\":1,\"b\"",
+    ] {
+        let cut = json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c2", "type": "function", "function": {"name": "submit", "arguments": truncated}}
+            ]}
+        ]});
+        assert_eq!(json(&slot, "/tokenize", Some(cut)).0, 200, "{truncated}");
+    }
+    for invalid in ["{\"a\":1} trailing", "{\"a\":[1}", "{\"a\":1,}", "[1,2"] {
+        let bad_args = json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c3", "type": "function", "function": {"name": "submit", "arguments": invalid}}
+            ]}
+        ]});
+        let (status, error) = json(&slot, "/tokenize", Some(bad_args));
+        assert_eq!(
+            (status, &error["error"]["param"]),
+            (400, &json!("messages")),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn truncated_args_recover() {
+    let cases = [
+        ("{\"text\":\"cut", json!({"text": "cut"})),
+        ("{\"text\":\"ok   ", json!({"text": "ok   "})),
+        ("{\"text\":\"cut\\", json!({"text": "cut"})),
+        ("{\"text\":\"cut\\\\", json!({"text": "cut\\"})),
+        ("{\"a\":1,\"b\":", json!({"a": 1, "b": null})),
+        ("{\"a\":1,\"b\":   ", json!({"a": 1, "b": null})),
+        ("{\"a\":1,\"b\"", json!({"a": 1, "b": null})),
+        ("{\"a\":1,\"b\"   ", json!({"a": 1, "b": null})),
+        ("{\"a\":[1,2,", json!({"a": [1, 2]})),
+        ("{\"a\":{\"b\":\"x", json!({"a": {"b": "x"}})),
+        ("{\"a\":tru", json!({"_raw": "{\"a\":tru"})),
+    ];
+    for (raw, want) in cases {
+        let got = parse_args(json!(raw)).expect(raw);
+        assert_eq!(got, want, "{raw}");
+    }
+    for invalid in [
+        "bad",
+        "[1,2]",
+        "[1,2",
+        "{\"a\":1} trailing",
+        "{\"a\":[1}",
+        "{\"a\":1,}",
+    ] {
+        assert!(parse_args(json!(invalid)).is_err(), "{invalid}");
+    }
 }
 
 #[test]
