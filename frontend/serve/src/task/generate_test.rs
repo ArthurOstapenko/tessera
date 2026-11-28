@@ -149,3 +149,38 @@ fn deep_warm_fails_offline() {
     assert!(err.contains("rows=4"), "{err}");
     assert!(err.contains("context=1024"), "{err}");
 }
+
+#[test]
+fn host_tier_ratio() {
+    let mut cfg = mla::Config::glm53_small();
+    cfg.stack.layers = 8;
+    cfg.dense_layers = 1;
+    cfg.stack.max_seqs = 4;
+    cfg.stack.max_context = 4096;
+    cfg.index.as_mut().unwrap().every = 4;
+    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
+    let (kv_w, idx_w) = tessera_engine::kept_row_widths(&g);
+    let want_kv = 8 * (cfg.latent + cfg.rope) as usize;
+    let n_idx = g.kept.len() - 8;
+    let want_idx = n_idx * cfg.index.as_ref().unwrap().dim as usize;
+    assert_eq!((kv_w, idx_w), (want_kv, want_idx));
+
+    let _session = tessera_engine::check::start("sm_120").unwrap();
+    let cuda = Settings {
+        backend: DevicePick::Gpu(Backend::Cuda),
+        ..Settings::default()
+    };
+    let opts = Options {
+        slots: 4,
+        max_model_len: 262_144,
+        kv_cache_tokens: Some(262_144),
+        ..Options::default()
+    };
+    let mut recipe = Recipe::default();
+    super::generate::apply_host_tier(&opts, &cuda, &g, &mut recipe, false);
+    let (kv_vram, cap) = recipe.index_rows.expect("host tier split set");
+    assert_eq!(cap, 655_360);
+    let expected = (262_144 * (kv_w + idx_w) - cap * idx_w) / kv_w;
+    assert_eq!(kv_vram, expected);
+    assert!(kv_vram > 174_784, "got kv_vram={kv_vram}");
+}

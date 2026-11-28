@@ -54,10 +54,11 @@ pub(super) fn wants_host_tier(o: &Options, settings: &Settings, multi_plain: boo
     })
 }
 
-/// Splits sparse MLA KV and index VRAM budgets.
+/// Splits KV and index VRAM using graph row widths.
 pub(super) fn apply_host_tier(
     o: &Options,
     settings: &Settings,
+    graph: &Graph,
     recipe: &mut Recipe,
     multi_plain: bool,
 ) {
@@ -71,11 +72,16 @@ pub(super) fn apply_host_tier(
     if full <= tokens {
         return;
     }
+    let (kv_w, idx_w) = tessera_engine::kept_row_widths(graph);
+    if kv_w == 0 || idx_w == 0 {
+        return;
+    }
     let cap = full.min(tokens.saturating_mul(5) / 2);
+    let total_w = kv_w.saturating_add(idx_w);
     let kv_vram = tokens
-        .saturating_mul(704)
-        .saturating_sub(cap.saturating_mul(128))
-        / 576;
+        .saturating_mul(total_w)
+        .saturating_sub(cap.saturating_mul(idx_w))
+        / kv_w;
     let kv_vram = kv_vram.max(tokens / 2).min(tokens);
     recipe.share_index(kv_vram, cap);
 }
@@ -507,7 +513,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     if wants_paged(o, &settings) && recipe.kept.page().is_none() {
         recipe.kept = Engine::paged_layout();
     }
-    apply_host_tier(o, &settings, &mut recipe, !o.ranks.alone());
+    apply_host_tier(o, &settings, &loaded.graph, &mut recipe, !o.ranks.alone());
     if recipe.config.is_none() {
         recipe.config = loaded.config;
     }

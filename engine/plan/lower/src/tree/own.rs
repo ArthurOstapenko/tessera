@@ -164,6 +164,30 @@ pub(crate) fn slice_owned_args(
     }
 }
 
+/// Sparse KV and dense index kept row widths.
+pub fn kept_row_widths(g: &Graph) -> (usize, usize) {
+    let (sparse, rings) = kept_flags(g);
+    let dim_max = |expr: &DimExpr| {
+        expr.value(&g.dims, &|name| {
+            g.dims.iter().find(|d| d.name == name).map(|d| d.size.max())
+        })
+        .unwrap_or(0) as usize
+    };
+    let (mut kv_w, mut idx_w) = (0usize, 0usize);
+    for ((k, is_sparse), ring) in g.kept.iter().zip(sparse).zip(rings) {
+        if ring.is_some() || k.shape.0.len() < 2 || !matches!(k.shape.0[1], DimExpr::Dim(_)) {
+            continue;
+        }
+        let width: usize = k.shape.0[2..].iter().map(dim_max).product();
+        if is_sparse {
+            kv_w = kv_w.saturating_add(width);
+        } else {
+            idx_w = idx_w.saturating_add(width);
+        }
+    }
+    (kv_w, idx_w)
+}
+
 /// Precomputes sparse-kept flags and sliding-ring capacities in one graph pass.
 pub(crate) fn kept_flags(g: &Graph) -> (Vec<bool>, Vec<Option<usize>>) {
     let n_kept = g.kept.len();

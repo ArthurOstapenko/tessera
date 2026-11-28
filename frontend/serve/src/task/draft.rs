@@ -65,7 +65,7 @@ pub(super) fn open_target(
     if wants_paged(o, settings) && recipe.kept.page().is_none() {
         recipe.kept = Engine::paged_layout();
     }
-    apply_host_tier(o, settings, &mut recipe, false);
+    apply_host_tier(o, settings, &target.graph, &mut recipe, false);
     if recipe.config.is_none() {
         recipe.config = target.config.clone();
     }

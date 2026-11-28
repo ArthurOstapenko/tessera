@@ -75,7 +75,7 @@ pub use tessera_graph::{Bf16, DType, DimExpr, DimName, E4M3, F16, Graph, PathSeg
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
 pub use tessera_lower::{
-    Compute, Dtype, Filed, Knobs, Pick, Pins, Recipe, Settings, Site, Weight, form,
+    Compute, Dtype, Filed, Knobs, Pick, Pins, Recipe, Settings, Site, Weight, form, kept_row_widths,
 };
 pub use tessera_mem::form as storage;
 pub use tessera_mem::{block, trellis};
