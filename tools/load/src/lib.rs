@@ -96,20 +96,24 @@ pub struct Span {
 
 impl Span {
     pub fn samples(mut values: Vec<f64>) -> Self {
-        values.sort_by(f64::total_cmp);
-        let rank = |p: f64| {
-            let n = values.len();
-            if n == 0 {
-                return 0.0;
-            }
-            values[((p * n as f64).ceil() as usize)
-                .saturating_sub(1)
-                .min(n - 1)]
-        };
-        Self {
-            p50: rank(0.50),
-            p95: rank(0.95),
+        let n = values.len();
+        if n == 0 {
+            return Self { p50: 0.0, p95: 0.0 };
         }
+        let rank = |p: f64| {
+            ((p * n as f64).ceil() as usize)
+                .saturating_sub(1)
+                .min(n - 1)
+        };
+        let i50 = rank(0.50);
+        let i95 = rank(0.95);
+        let p95 = *values.select_nth_unstable_by(i95, f64::total_cmp).1;
+        let p50 = if i50 == i95 {
+            p95
+        } else {
+            *values[..i95].select_nth_unstable_by(i50, f64::total_cmp).1
+        };
+        Self { p50, p95 }
     }
 }
 
@@ -133,13 +137,40 @@ pub struct Report {
     pub runs: Vec<Run>,
 }
 
+const SENTENCE: &str =
+    "The quiet river flows through green fields while birds sing in the morning light.";
+const WORDS: [&str; 14] = [
+    "The", "quiet", "river", "flows", "through", "green", "fields", "while", "birds", "sing", "in",
+    "the", "morning", "light.",
+];
+
 pub fn prompt(words: usize) -> String {
-    "The quiet river flows through green fields while birds sing in the morning light."
-        .split_whitespace()
-        .cycle()
-        .take(words)
-        .collect::<Vec<_>>()
-        .join(" ")
+    if words == 0 {
+        return String::new();
+    }
+    let full = words / WORDS.len();
+    let rem = words % WORDS.len();
+    let rem_bytes: usize =
+        WORDS[..rem].iter().map(|w| w.len()).sum::<usize>() + rem.saturating_sub(1);
+    let cap = full * SENTENCE.len()
+        + full.saturating_sub(1)
+        + rem_bytes
+        + usize::from(full > 0 && rem > 0);
+    let mut out = String::with_capacity(cap);
+    if full > 0 {
+        out.push_str(SENTENCE);
+        for _ in 1..full {
+            out.push(' ');
+            out.push_str(SENTENCE);
+        }
+    }
+    for (i, w) in WORDS[..rem].iter().enumerate() {
+        if full > 0 || i > 0 {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    out
 }
 
 /// Runs `clients` workers: a shared queue, or `rounds` each.

@@ -2,6 +2,9 @@
 
 use crate::Failure;
 use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
+use std::borrow::Cow;
+use std::fmt;
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
@@ -12,15 +15,47 @@ pub(crate) struct Sample {
     pub latency_ms: f64,
 }
 
+/// First choice's `finish_reason`, decoded without allocating a `Vec`.
+struct FirstChoice(bool);
+
+impl<'de> Deserialize<'de> for FirstChoice {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FirstVisitor;
+
+        impl<'de> Visitor<'de> for FirstVisitor {
+            type Value = FirstChoice;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a sequence of choices")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let first: Option<Choice<'de>> = seq.next_element()?;
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FirstChoice(first.and_then(|c| c.finish_reason).is_some()))
+            }
+        }
+
+        deserializer.deserialize_seq(FirstVisitor)
+    }
+}
+
 /// One `data:` chunk. The last choice carries a reason.
 #[derive(Deserialize)]
 struct Piece {
-    choices: Vec<Choice>,
+    choices: FirstChoice,
 }
 
 #[derive(Deserialize)]
-struct Choice {
-    finish_reason: Option<String>,
+struct Choice<'a> {
+    #[serde(borrow)]
+    finish_reason: Option<Cow<'a, str>>,
+}
+
+/// Whether one SSE JSON chunk marks completion via `finish_reason`.
+fn chunk_finished(data: &str) -> Result<bool, serde_json::Error> {
+    let piece: Piece = serde_json::from_str(data)?;
+    Ok(piece.choices.0)
 }
 
 /// The response, or its status and body as the error.
@@ -55,9 +90,16 @@ pub(crate) fn complete(agent: &ureq::Agent, url: &str, body: &str) -> Result<Sam
         return Err("expected text/event-stream".into());
     }
     let (mut tokens, mut first, mut done) = (0, None, None);
-    for line in BufReader::new(response.into_reader()).lines() {
-        let line = line?;
-        let Some(data) = line.strip_prefix("data:") else {
+    let mut reader = BufReader::new(response.into_reader());
+    let mut line = String::with_capacity(256);
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let raw = line.strip_suffix('\n').unwrap_or(&line);
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let Some(data) = raw.strip_prefix("data:") else {
             continue;
         };
         let data = data.trim_start();
@@ -67,16 +109,11 @@ pub(crate) fn complete(agent: &ureq::Agent, url: &str, body: &str) -> Result<Sam
         if done.is_some() {
             return Err("data after stream completion".into());
         }
-        let piece: Piece = serde_json::from_str(data)?;
+        let finished = chunk_finished(data)?;
         let ms = start.elapsed().as_secs_f64() * 1e3;
-        let reason = piece
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.finish_reason);
-        match reason {
-            Some(_) => done = Some(ms),
-            None => {
+        match finished {
+            true => done = Some(ms),
+            false => {
                 tokens += 1;
                 first.get_or_insert(ms);
             }

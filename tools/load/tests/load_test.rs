@@ -227,6 +227,36 @@ fn nearest_rank() {
     let single = Span::samples(vec![7.0]);
     assert_eq!(single.p50, 7.0);
     assert_eq!(single.p95, 7.0);
+    for n in [0usize, 1, 2, 3, 20, 100, 1000] {
+        let vals: Vec<f64> = (0..n).map(|i| ((i * 73 + 17) % n.max(1)) as f64).collect();
+        let got = Span::samples(vals.clone());
+        let mut sorted = vals;
+        sorted.sort_by(f64::total_cmp);
+        let rank = |p: f64| match sorted.len() {
+            0 => 0.0,
+            len => {
+                sorted[((p * len as f64).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(len - 1)]
+            }
+        };
+        assert_eq!(got.p50.to_bits(), rank(0.50).to_bits(), "n={n}");
+        assert_eq!(got.p95.to_bits(), rank(0.95).to_bits(), "n={n}");
+    }
+    let words: Vec<_> = tessera_load::prompt(14)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    for n in [0, 1, 2, 13, 14, 15, 28, 29, 100] {
+        let want = words
+            .iter()
+            .cycle()
+            .take(n)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(tessera_load::prompt(n), want, "words={n}");
+    }
 }
 
 #[test]
