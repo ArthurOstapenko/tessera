@@ -409,9 +409,37 @@ fn indexer_knobs() {
 }
 
 #[test]
+fn mla64_wins() {
+    let g = ring_graph(64, 1, MLA_WIDTH as u64, true);
+    let dev = Device::default().pinned(Pins::default().kept(F32_FORM));
+    let tree = ring_tree(&g, &dev, 4);
+    let d16 = check_mla(&tree, tree.outputs[0].0).unwrap().unwrap();
+    let d64 = check_mla64(&tree, tree.outputs[0].0).unwrap().unwrap();
+    assert_eq!(d64[0].kernel.name(), "fast_mla_attend_64");
+    assert_eq!(d64[0].kernel.needs().dynamic_shared, MLA64_SMEM);
+    let mut plat = tessera_lower::Platform::host(tessera_lower::Limits {
+        lanes: 32,
+        group_bytes: 48 * 1024,
+        group_threads: 1024,
+        compiler: true,
+        ..tessera_lower::Limits::assumed()
+    });
+    plat.name = "NVIDIA GB10".into();
+    plat.backend = "cuda".into();
+    plat.arch = "sm_121".into();
+    plat.units = 48;
+    plat.bandwidth = 273e9;
+    assert!(!d64[0].kernel.needs().fits(&plat));
+    plat.limits.dynamic_group_bytes = 99 * 1024;
+    assert!(d64[0].kernel.needs().fits(&plat));
+    let gpu = Device::default().on(plat);
+    assert!(gpu.seconds(&*d64[0].kernel, d64[0].len) < gpu.seconds(&*d16[0].kernel, d16[0].len));
+}
+
+#[test]
 fn kernel_flattens() {
     let options = tessera_device::Options::plain(tessera_device::Backend::Cuda);
-    let flat = tessera_device::flatten("mla.cu", KERNEL, &|_| None, &options).unwrap();
+    let flat = tessera_device::flatten("mla.cu", KERNEL, &load_common, &options).unwrap();
     for entry in [
         "GQA_DEF(tessera_gqa_attend_fp8,",
         "GQA_DEF(tessera_gqa_attend_bf16,",
@@ -425,5 +453,13 @@ fn kernel_flattens() {
         "tessera_indexer_f32",
     ] {
         assert!(flat.text.contains(entry), "missing {entry}");
+    }
+    let flat64 = tessera_device::flatten("mla64.cu", KERNEL64, &load_common, &options).unwrap();
+    for entry in [
+        "MLA64_DEF(tessera_mla_attend_64_fp8,",
+        "MLA64_DEF(tessera_mla_attend_64_bf16,",
+        "MLA64_DEF(tessera_mla_attend_64_f32,",
+    ] {
+        assert!(flat64.text.contains(entry), "missing {entry}");
     }
 }

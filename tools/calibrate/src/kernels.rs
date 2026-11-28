@@ -160,6 +160,15 @@ fn cases() -> Vec<Case> {
         );
         mla.tol = tol;
         all.push(mla);
+        let mut mla64 = case(
+            "fast_mla_attend_64",
+            format!("64h ctx512 {kv_name}"),
+            mla_attend_rows(&one, 64, 512, 1),
+            &pins,
+            &[1, 16],
+        );
+        mla64.tol = tol;
+        all.push(mla64);
         let mut gqa = case(
             "fast_gqa_attend",
             format!("32h/4kv ctx512 {kv_name}"),

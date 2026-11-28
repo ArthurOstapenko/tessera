@@ -59,6 +59,7 @@ fn grid_reaches_rules() {
         "fast_stacked",
         "stacked_fused",
         "fast_mla_attend",
+        "fast_mla_attend_64",
         "fast_gqa_attend",
         "attn_metal",
         "mla_metal",

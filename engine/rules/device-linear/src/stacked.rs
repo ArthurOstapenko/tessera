@@ -357,10 +357,24 @@ fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [
     );
     if slice && !tree.root(inner) {
         let base = tree.node(inner).args[0];
-        if let &[r, b, fk] = tree.node(base).shape.as_slice()
+        let base_node = tree.node(base);
+        let mla_fused = matches!(&base_node.term, Term::Op(Op::Attend(a)) if a.ragged && !a.rel_bias)
+            && base_node.args[1] == base_node.args[2]
+            && base_node.shape.as_slice() == [rows, batches, 576]
+            && k == 512
+            && batches >= 16
+            && batches.is_multiple_of(16)
+            && want == "f32"
+            && tree.node(base_node.args[1]).shape.get(2) == Some(&1)
+            && matches!(
+                tree.node(base_node.args[1]).form.name(),
+                "fp8" | "bf16" | "f32"
+            );
+        if !mla_fused
+            && let &[r, b, fk] = base_node.shape.as_slice()
             && (r, b) == (rows, batches)
             && fk.is_multiple_of(4)
-            && tree.node(base).form.name() == want
+            && base_node.form.name() == want
         {
             return (base, [fk, batches * fk]);
         }
