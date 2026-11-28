@@ -57,7 +57,7 @@ const FACTS: ByBackend<Facts> = ByBackend([
         extension: "metal",
         define: "TESSERA_METAL",
         persistent: false,
-        pins: false,
+        pins: true,
     },
     Facts {
         name: "cuda",

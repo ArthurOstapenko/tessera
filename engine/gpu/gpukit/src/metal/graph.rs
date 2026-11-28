@@ -46,6 +46,7 @@ pub(super) struct GraphData {
     pub(super) last_dispatch: Option<usize>,
     pub(super) ops: Vec<Op>,
     pub(super) bufs: Vec<BufArg>,
+    pub(super) host_bufs: Vec<Buf>,
     pub(super) bytes: Vec<u8>,
     pub(super) byte_args: Vec<ByteArg>,
 }
@@ -73,6 +74,7 @@ impl Recording {
                 last_dispatch: None,
                 ops: Vec::new(),
                 bufs: Vec::new(),
+                host_bufs: Vec::new(),
                 bytes: Vec::new(),
                 byte_args: Vec::new(),
             },
@@ -162,7 +164,8 @@ impl Recording {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Graph {
+    pub(super) fn finish(mut self, host_bufs: Vec<Buf>) -> Graph {
+        self.data.host_bufs = host_bufs;
         Graph(Arc::new(self.data))
     }
 }

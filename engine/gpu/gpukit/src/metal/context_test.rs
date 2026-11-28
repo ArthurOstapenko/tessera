@@ -10,32 +10,52 @@ kernel void pc_k2(device float* o [[buffer(0)]], uint i [[thread_position_in_gri
 kernel void pc_k3(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = 3.0f; }
 ";
 
-/// Pinned Metal memory is directly writable by host and GPU.
+/// Pinned and registered host memory work via GPU addresses.
 #[test]
 fn pin_round_trip() {
+    use crate::backend::Backend;
     use crate::device::{Device, DeviceBuffer};
     use crate::launch::{KernelArgs, Launch};
     use tessera_mem::Backing;
 
+    assert!(Backend::Metal.pins());
     let Ok(ctx) = Context::new() else {
         eprintln!("skip: no Metal device");
         return;
     };
     let mut buf = DeviceBuffer::pinned(&ctx, 16).expect("pin");
+    assert_ne!(buf.device_ptr(), 0);
     let mapped = buf.mapped_mut().expect("host view");
     for (i, chunk) in mapped.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         *chunk = (i as f32).to_le_bytes();
     }
+    let mut host = [1.0f32, 2.0, 3.0, 4.0];
+    let reg = ctx
+        .register(host.as_mut_ptr().cast(), size_of_val(&host))
+        .expect("register");
     let src = "\
 #include <metal_stdlib>
 using namespace metal;
-kernel void inc(device float* v [[buffer(0)]], uint i [[thread_position_in_grid]]) { v[i] += 1.0f; }
+kernel void inc(constant ulong& dst_addr [[buffer(0)]],
+                device const float* add [[buffer(1)]],
+                uint i [[thread_position_in_grid]]) {
+    device float* dst = reinterpret_cast<device float*>(dst_addr);
+    dst[i] += add[i];
+}
 ";
     let kernel = ctx.compile_kernel(src, "inc").expect("compile");
     let mut args = KernelArgs::new();
-    args.device_ptr(buf.device_ptr());
+    args.u64(buf.device_ptr()).device_ptr(reg);
     ctx.launch(&kernel, (1, 1, 1), (4, 1, 1), 0, &mut args)
         .expect("launch");
+    let graph = ctx
+        .capture(|| -> Result<(), crate::Error> {
+            let mut g_args = KernelArgs::new();
+            g_args.u64(buf.device_ptr()).device_ptr(reg);
+            ctx.launch(&kernel, (1, 1, 1), (4, 1, 1), 0, &mut g_args)
+        })
+        .expect("capture");
+    ctx.replay(&graph).expect("replay");
     ctx.finish().expect("finish");
     let mut bytes = [0u8; 16];
     buf.read_bytes(&mut bytes).expect("read");
@@ -45,8 +65,9 @@ kernel void inc(device float* v [[buffer(0)]], uint i [[thread_position_in_grid]
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect();
-    assert_eq!(out, [1.0, 2.0, 3.0, 4.0]);
-    let _ = ctx.unified();
+    assert_eq!(out, [2.0, 5.0, 8.0, 11.0]);
+    ctx.unregister(host.as_mut_ptr().cast());
+    assert_eq!(ctx.unified(), ctx.platform().integrated);
 }
 
 /// Concurrent compiles share one set of pipelines.

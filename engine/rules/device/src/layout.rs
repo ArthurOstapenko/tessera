@@ -107,7 +107,7 @@ numbers!(
 );
 
 /// The page, and where the host puts all-to-all sizes.
-pub const PAGE: usize = 4096;
+pub(crate) const PAGE: usize = 4096;
 pub const SIZES: usize = 1024;
 
 const _: () = assert!(

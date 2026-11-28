@@ -17,16 +17,35 @@ use objc2_metal::{
     MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
     MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
     MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType,
-    MTLGPUFamily, MTLLibrary, MTLPipelineOption, MTLResourceOptions, MTLSize,
+    MTLGPUFamily, MTLLibrary, MTLPipelineOption, MTLResource, MTLResourceOptions, MTLResourceUsage,
+    MTLSize,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 use std::hash::{Hash, Hasher};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+unsafe extern "C" {
+    fn getpagesize() -> c_int;
+}
+
+fn page_size() -> usize {
+    let size = unsafe { getpagesize() };
+    usize::try_from(size).expect("positive page size")
+}
+
+/// Marks `bufs` resident for indirect GPU-address reads and writes.
+fn use_buffers(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, bufs: &[Buf]) {
+    let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+    for buf in bufs {
+        let res: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&**buf);
+        enc.useResource_usage(res, usage);
+    }
+}
 
 /// Monotonic context identifier that never recycles across drops.
 static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -38,25 +57,67 @@ const FIRST_CHUNK: usize = 64;
 /// Dispatches per subsequent barrier-aligned chunk during graph replay.
 const NEXT_CHUNK: usize = 512;
 
-/// Buffers by the address `alloc` gave them.
+/// Buffers by GPU virtual address, plus host-keyed entries.
 #[derive(Default)]
 struct Allocs {
-    next: u64,
     /// Sorted by `base` for cache-friendly binary search on launch.
     entries: Vec<(u64, u64, Buf)>,
     by_host: BTreeMap<u64, u64>,
+    host_gen: u64,
 }
 
-/// Address space in pages, so offsets never cross buffers.
-const PAGE: u64 = 4096;
-
 impl Allocs {
-    fn add(&mut self, buffer: Buf) -> u64 {
-        let base = self.next.max(PAGE);
-        let len = buffer.length() as u64;
-        self.next = base + len.next_multiple_of(PAGE) + PAGE;
-        self.entries.push((base, base + len, buffer));
-        base
+    fn add(&mut self, buffer: Buf) -> Result<u64, Error> {
+        let base = buffer.gpuAddress();
+        if base == 0 {
+            return Err(Error::Gpu("buffer has no GPU address"));
+        }
+        let end = base + buffer.length() as u64;
+        let idx = self.entries.partition_point(|e| e.0 < base);
+        if self.entries.get(idx).is_some_and(|e| e.0 == base) {
+            self.entries[idx] = (base, end, buffer);
+        } else {
+            self.entries.insert(idx, (base, end, buffer));
+        }
+        Ok(base)
+    }
+
+    fn add_host(&mut self, buffer: Buf, host: u64) -> Result<u64, Error> {
+        let base = self.add(buffer)?;
+        if let Some(old) = self.by_host.insert(host, base)
+            && old != base
+        {
+            self.remove(old);
+        }
+        self.host_gen = self.host_gen.wrapping_add(1);
+        Ok(base)
+    }
+
+    fn remove_host(&mut self, host: u64) {
+        if let Some(base) = self.by_host.remove(&host) {
+            self.remove(base);
+        }
+    }
+
+    fn host_buffers(&self) -> Vec<Buf> {
+        let mut out = Vec::with_capacity(self.by_host.len());
+        for &base in self.by_host.values() {
+            if let Ok(idx) = self.entries.binary_search_by_key(&base, |e| e.0) {
+                out.push(self.entries[idx].2.clone());
+            }
+        }
+        out
+    }
+
+    fn use_host(&self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+        for &base in self.by_host.values() {
+            if let Ok(idx) = self.entries.binary_search_by_key(&base, |e| e.0) {
+                let res: &ProtocolObject<dyn MTLResource> =
+                    ProtocolObject::from_ref(&*self.entries[idx].2);
+                enc.useResource_usage(res, usage);
+            }
+        }
     }
 
     fn remove(&mut self, ptr: u64) {
@@ -122,6 +183,7 @@ impl PendingOps for MetalOps<'_> {
             true => MTLDispatchType::Concurrent,
             false => MTLDispatchType::Serial,
         };
+        RESIDENT.with(|r| r.set((0, 0)));
         autoreleasepool(|_| {
             cmd.computeCommandEncoderWithDispatchType(kind)
                 .ok_or(Error::Gpu("encoder"))
@@ -153,6 +215,8 @@ thread_local! {
     static CONCURRENT: Cell<bool> = const { Cell::new(false) };
     /// Active Metal graph recording on this thread, if any.
     static CAPTURING: RefCell<Option<Recording>> = const { RefCell::new(None) };
+    /// `(encoder_ptr, host_gen)` last marked resident on this thread.
+    static RESIDENT: Cell<(usize, u64)> = const { Cell::new((0, 0)) };
 }
 
 struct CaptureGuard;
@@ -419,6 +483,7 @@ kernel void p(device bfloat *a [[buffer(0)]]) {
                 let mut want = data.initial_concurrent;
                 let mut attached = false;
                 let mut last_pipe = 0usize;
+                let mut resident_enc = 0usize;
                 let mut chunk_limit = match &*pending {
                     Some(p) if !p.flushed.is_empty() || p.dispatches >= FIRST_CHUNK => NEXT_CHUNK,
                     _ => FIRST_CHUNK,
@@ -436,6 +501,7 @@ kernel void p(device bfloat *a [[buffer(0)]]) {
                                     // Committing the chunk acts as a full device barrier.
                                     p.rotate(want, true, &mut ops)?;
                                     last_pipe = 0;
+                                    resident_enc = 0;
                                     chunk_limit = NEXT_CHUNK;
                                 } else {
                                     p.fence(|enc| {
@@ -465,12 +531,19 @@ kernel void p(device bfloat *a [[buffer(0)]]) {
                             if p.dispatches >= chunk_limit * 2 {
                                 p.rotate(want, true, &mut ops)?;
                                 last_pipe = 0;
+                                resident_enc = 0;
                                 chunk_limit = NEXT_CHUNK;
                             } else if p.cmd.is_none() || p.concurrent != want || p.enc.is_none() {
                                 let _ = p.ensure_mode(want, true, &mut ops)?;
                                 last_pipe = 0;
+                                resident_enc = 0;
                             }
                             let enc = p.enc.as_ref().expect("opened encoder");
+                            let enc_ptr = Retained::as_ptr(enc) as usize;
+                            if !data.host_bufs.is_empty() && resident_enc != enc_ptr {
+                                use_buffers(enc, &data.host_bufs);
+                                resident_enc = enc_ptr;
+                            }
                             let pid = (&**pipeline as *const _) as usize;
                             if last_pipe != pid {
                                 enc.setComputePipelineState(pipeline);
@@ -548,6 +621,11 @@ impl Launch for Context {
         let enc = PENDING.with(|p| self.encoder(&mut p.borrow_mut()))?;
         enc.setComputePipelineState(&kernel.pipeline);
         let allocs = lock(&self.0.allocs);
+        let enc_ptr = Retained::as_ptr(&enc) as usize;
+        if allocs.host_gen != 0 && RESIDENT.with(Cell::get) != (enc_ptr, allocs.host_gen) {
+            allocs.use_host(&enc);
+            RESIDENT.with(|r| r.set((enc_ptr, allocs.host_gen)));
+        }
         for (index, arg) in args.bound().enumerate() {
             match arg {
                 Bound::Pointer(ptr) => {
@@ -622,7 +700,7 @@ impl Device for Context {
             limits: self.limits(),
             units,
             bandwidth,
-            integrated: true,
+            integrated: device.hasUnifiedMemory(),
             memory: device.recommendedMaxWorkingSetSize(),
         })
     }
@@ -630,7 +708,7 @@ impl Device for Context {
     /// Shared storage, zeroed, at least four bytes long.
     fn alloc(&self, size: usize) -> Result<u64, Error> {
         let buffer = self.make_buffer(size)?;
-        Ok(lock(&self.0.allocs).add(buffer))
+        lock(&self.0.allocs).add(buffer)
     }
 
     fn free(&self, ptr: u64) {
@@ -640,21 +718,45 @@ impl Device for Context {
     fn pin(&self, size: usize) -> Result<(u64, u64), Error> {
         let buffer = self.make_buffer(size)?;
         let host = buffer.contents().as_ptr() as u64;
-        let mut allocs = lock(&self.0.allocs);
-        let base = allocs.add(buffer);
-        allocs.by_host.insert(host, base);
+        let base = lock(&self.0.allocs).add_host(buffer, host)?;
         Ok((host, base))
     }
 
     fn unpin(&self, host: u64) {
-        let mut allocs = lock(&self.0.allocs);
-        if let Some(base) = allocs.by_host.remove(&host) {
-            allocs.remove(base);
-        }
+        lock(&self.0.allocs).remove_host(host);
     }
 
     fn unified(&self) -> bool {
         self.0.device.hasUnifiedMemory()
+    }
+
+    /// Maps existing host memory through covering OS pages.
+    fn register(&self, host: *mut u8, size: usize) -> Result<u64, Error> {
+        if host.is_null() || size == 0 {
+            return Err(Error::Metal("cannot register empty host memory".into()));
+        }
+        let page = page_size();
+        let raw = host as usize;
+        let start = raw & !(page - 1);
+        let end = raw
+            .checked_add(size)
+            .ok_or_else(|| Error::Metal("host range overflows address space".into()))?
+            .next_multiple_of(page);
+        let ptr = NonNull::new(start as *mut c_void)
+            .ok_or_else(|| Error::Metal("null host page".into()))?;
+        let shared = MTLResourceOptions::StorageModeShared;
+        let buffer = unsafe {
+            self.0
+                .device
+                .newBufferWithBytesNoCopy_length_options_deallocator(ptr, end - start, shared, None)
+        }
+        .ok_or(Error::Gpu("host memory registration"))?;
+        let base = lock(&self.0.allocs).add_host(buffer, raw as u64)?;
+        Ok(base + (raw - start) as u64)
+    }
+
+    fn unregister(&self, host: *mut u8) {
+        lock(&self.0.allocs).remove_host(host as u64);
     }
 
     fn free_memory(&self) -> Option<u64> {
@@ -836,7 +938,8 @@ impl Device for Context {
         let rec = CAPTURING
             .with(|slot| slot.borrow_mut().take())
             .ok_or_else(|| Error::Metal("Metal graph capture lost".into()))?;
-        Ok(rec.finish())
+        let host_bufs = lock(&self.0.allocs).host_buffers();
+        Ok(rec.finish(host_bufs))
     }
 
     fn replay(&self, graph: &Self::Graph) -> Result<(), Error> {
