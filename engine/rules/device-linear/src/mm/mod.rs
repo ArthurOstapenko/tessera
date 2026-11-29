@@ -4,6 +4,7 @@ use crate::epi::{
     epi_accepts, has_bias2, has_other, pick_divisor, push_epi_reads, r64_ks, rocm_o_bf16,
 };
 use crate::{Backend, f32_only, io_defs, needs, rocm_needs, weight_x_accepts, x_accepts};
+use tessera_device::epilogue::{self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH};
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_cuda_site, match_mm_site};
 mod mx8;
 mod norm;
@@ -861,9 +862,11 @@ pub(super) fn mm_site_mx8(tree: &Tree, mat: T) -> Option<MmSite> {
 
 pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (mut site, epi) = match_cuda_site(tree, at, mm_site)?;
-    let base = epi.mode & 15;
+    let code = epilogue::code(epi.mode);
     if !site.kind.is_split() {
-        if matches!(site.kind, MmKind::Mxfp8 | MmKind::Mxfp8Wide) && matches!(base, 6..=8) {
+        if matches!(site.kind, MmKind::Mxfp8 | MmKind::Mxfp8Wide)
+            && matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD)
+        {
             return None;
         }
         if !site.kind.takes_bias2() && has_bias2(epi.mode) {

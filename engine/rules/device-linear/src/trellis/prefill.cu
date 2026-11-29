@@ -167,7 +167,7 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
                                                     u32 n, u32 k, u32 mode, u32 ks,
                                                     dtr_pre_smem<NT>& sm) {
     constexpr u32 TB = 32u * K, BS = dtr_pre_smem<NT>::BS;
-    u32 blk_total = k >> 7u, xslot = (mode >> 6u) & 3u;
+    u32 blk_total = k >> 7u, xslot = (mode >> EPI_SLOT_SHIFT) & 3u;
     const u32* xpre = reinterpret_cast<const u32*>(xpre_f) +
                       u64(xslot) * u64((m + 63u) >> 6u) * blk_total * DTR_STRIDE;
     u32 nblk = n >> 7u, mb = (m + 8u * NT - 1u) / (8u * NT);
@@ -251,12 +251,12 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
         }
         return;
     }
-    u32 base = (ob << 7u) + (lane << 2u), eb = mode & 15u;
+    u32 base = (ob << 7u) + (lane << 2u), eb = epi::code(mode);
     float sc[4], bias[4] = {}, suh_n[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     trellis::load4(svh + base, sc);
-    if (eb == 2u || eb == 6u || eb == 7u) trellis::load_o4(other + base, bias);
+    if (epi::per_col(eb)) trellis::load_o4(other + base, bias);
     else if constexpr (!ROT_OUT) {
-        if (eb == 8u) dl_load_b4(bias_p, base, (mode & 16u) != 0u, bias);
+        if (eb == EPI_BIAS_ADD) dl_load_b4(bias_p, base, epi::bias_bf16(mode), bias);
     }
     if constexpr (ROT_OUT) trellis::load4(reinterpret_cast<const float*>(bias_p) + base, suh_n);
 #pragma unroll
@@ -380,15 +380,15 @@ extern "C" __global__ __launch_bounds__(256, DTR_RED_BLK) void dtr_reduce_epi(
     u32 ob = blockIdx.x, nblk = n >> 7u;
     if (ob >= nblk) return;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u, r = (blockIdx.y << 3u) + j;
-    bool rot_out = (mode & 32u) != 0u;
+    bool rot_out = epi::rot_out(mode);
     if (!rot_out && r >= m) return;
-    u32 base = (ob << 7u) + (lane << 2u), eb = mode & 15u;
+    u32 base = (ob << 7u) + (lane << 2u), eb = epi::code(mode);
     float v[4] = {};
     if (r < m) {
         float sc[4] = {1.0f, 1.0f, 1.0f, 1.0f}, bias[4] = {};
         if (turned != 0u) trellis::load4(svh + base, sc);
-        if (eb == 2u || eb == 6u || eb == 7u) trellis::load_o4(other + base, bias);
-        else if (!rot_out && eb == 8u) dl_load_b4(bias_p, base, (mode & 16u) != 0u, bias);
+        if (epi::per_col(eb)) trellis::load_o4(other + base, bias);
+        else if (!rot_out && eb == EPI_BIAS_ADD) dl_load_b4(bias_p, base, epi::bias_bf16(mode), bias);
         const float* pb = part + u64(ob) * ks * m * 128u + u64(r) * 128u + (lane << 2u);
         for (u32 p = 0u; p < ks; p++) {
             float4 w = trellis::ld_cg_f4(pb + u64(p) * m * 128u);

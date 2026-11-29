@@ -1,6 +1,7 @@
 // RDNA 3/3.5 HIP single-buffered WMMA GEMM kernels.
 
 #include <tessera/1/core>
+#include <tessera/1/epilogue>
 
 using namespace tessera;
 
@@ -18,14 +19,6 @@ TESSERA_FN short to_bf16_fast(float x) {
     return static_cast<short>((b + 0x7FFFu + ((b >> 16u) & 1u)) >> 16u);
 }
 
-TESSERA_FN float gelu_tanh(float x) {
-    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
-}
-
-TESSERA_FN float gelu_exact(float x) {
-    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475244f));
-}
-
 TESSERA_FN float load_bias_1(const u8* p, u32 col, bool bf16) {
     return bf16 ? prim::from_bf16(reinterpret_cast<const u16*>(p)[col])
                 : reinterpret_cast<const float*>(p)[col];
@@ -33,32 +26,25 @@ TESSERA_FN float load_bias_1(const u8* p, u32 col, bool bf16) {
 
 TESSERA_FN float apply_mm_act(float v, u32 mode, const float* other, const u8* bias_p, u64 idx,
                               u32 col) {
-    u32 base = mode & 15u;
-    bool bf16 = (mode & 16u) != 0u;
-    if (base == 1u) return v + other[idx];
-    if (base == 2u) return v + load_bias_1(reinterpret_cast<const u8*>(other), col, bf16);
-    if (base == 3u) return (v / (1.0f + expf(-v))) * other[idx];
-    if (base == 4u) return v * other[idx];
-    if (base == 5u) return v / (1.0f + expf(-v));
-    if (base == 6u) {
-        return gelu_tanh(v + load_bias_1(reinterpret_cast<const u8*>(other), col, bf16));
-    }
-    if (base == 7u) {
-        return gelu_exact(v + load_bias_1(reinterpret_cast<const u8*>(other), col, bf16));
-    }
-    if (base == 8u) return v + load_bias_1(bias_p, col, bf16) + other[idx];
-    return v;
+    u32 code = epi::code(mode);
+    bool bf16 = epi::bias_bf16(mode);
+    if (code == EPI_BIAS_ADD) v = v + load_bias_1(bias_p, col, bf16);
+    float o = 0.0f;
+    if (epi::per_out(code)) o = other[idx];
+    else if (epi::per_col(code)) o = load_bias_1(reinterpret_cast<const u8*>(other), col, bf16);
+    return epi::apply(v, code, o);
 }
 
+// Bias and residual add before `v` for EPI_BIAS_ADD.
 TESSERA_FN void store_tile_act(v8f a, const float* other, const u8* bias_p, float* y, u32 rm,
                                u32 col, u32 m, u32 n, u32 mode, u32 half_r) {
     if (col >= n) return;
-    u32 base = mode & 15u;
-    bool bf16 = (mode & 16u) != 0u;
+    u32 code = epi::code(mode);
+    bool bf16 = epi::bias_bf16(mode);
     float bv = 0.0f;
-    if (base == 2u || base == 6u || base == 7u) {
+    if (epi::per_col(code)) {
         bv = load_bias_1(reinterpret_cast<const u8*>(other), col, bf16);
-    } else if (base == 8u) {
+    } else if (code == EPI_BIAS_ADD) {
         bv = load_bias_1(bias_p, col, bf16);
     }
 #pragma unroll
@@ -66,16 +52,9 @@ TESSERA_FN void store_tile_act(v8f a, const float* other, const u8* bias_p, floa
         u32 row = rm + 2u * e + half_r;
         if (row < m) {
             u64 idx = u64(row) * n + col;
-            float v = a[e];
-            if (base == 1u) v += other[idx];
-            else if (base == 2u) v += bv;
-            else if (base == 3u) v = (v / (1.0f + expf(-v))) * other[idx];
-            else if (base == 4u) v *= other[idx];
-            else if (base == 5u) v = v / (1.0f + expf(-v));
-            else if (base == 6u) v = gelu_tanh(v + bv);
-            else if (base == 7u) v = gelu_exact(v + bv);
-            else if (base == 8u) v += bv + other[idx];
-            y[idx] = v;
+            float o = bv;
+            if (epi::per_out(code)) o = code == EPI_BIAS_ADD ? bv + other[idx] : other[idx];
+            y[idx] = epi::apply(a[e], code, o);
         }
     }
 }

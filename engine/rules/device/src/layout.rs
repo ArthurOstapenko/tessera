@@ -269,6 +269,36 @@ pub(crate) fn collectives() -> Vec<Decl> {
     ]
 }
 
+codes!(
+    /// Matmul epilogue codes, the low bits of a mode word.
+    EPILOGUE = "epilogue" {
+        EPI_NONE = 0,
+        EPI_ADD = 1,
+        EPI_BIAS = 2,
+        EPI_SILU_MUL = 3,
+        EPI_MUL = 4,
+        EPI_SILU = 5,
+        EPI_GELU_TANH = 6,
+        EPI_GELU = 7,
+        EPI_BIAS_ADD = 8,
+    }
+);
+
+numbers!(
+    /// Mode word fields around the epilogue code.
+    EPI_FIELDS {
+        EPI_CODE_MASK: u32 = 15,
+        EPI_BIAS_BF16: u32 = 16,
+        EPI_ROT_OUT: u32 = 32,
+        /// Two bits that pick a pre-rotated input slot.
+        EPI_SLOT_SHIFT: u32 = 6,
+    }
+);
+
+pub(crate) fn epilogue() -> Vec<Decl> {
+    vec![EPILOGUE, EPI_FIELDS]
+}
+
 pub(crate) fn kept() -> Vec<Decl> {
     vec![Kept::DECL, KvTables::DECL, Request::DECL]
 }

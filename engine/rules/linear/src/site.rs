@@ -1,6 +1,10 @@
 //! Matmul sites and the elementwise epilogues fused into them.
 
 use crate::Dense;
+use tessera_device::epilogue::{
+    EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_GELU, EPI_GELU_TANH, EPI_MUL, EPI_SILU,
+    EPI_SILU_MUL, code,
+};
 use tessera_graph::{Act, Op, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{T, Term, Tree};
@@ -146,14 +150,14 @@ fn match_mm_add_with<S: MmDims>(
             && add_node.shape == node.shape
             && is_io_with(add_node.form, allow_bf16_io, allow_mx8)
         {
-            1
+            EPI_ADD
         } else if add_elems == n
             && add_node.shape.last() == Some(&n)
             && is_io_with(add_node.form, allow_bf16_io, allow_mx8)
         {
-            2
+            EPI_BIAS
         } else if bf16_bias_bit && add_elems == n && add_node.shape.last() == Some(&n) && add_bf16 {
-            2 | 16
+            EPI_BIAS | EPI_BIAS_BF16
         } else {
             continue;
         };
@@ -210,7 +214,7 @@ fn match_mm_mul_with<S: MmDims>(
         }
         if tree.elements(other) == m * n && tree.node(other).shape == node.shape {
             let epi = Epi {
-                mode: 3,
+                mode: EPI_SILU_MUL,
                 other: Some(other),
                 bias2: None,
                 y_bf16,
@@ -237,7 +241,7 @@ fn match_mm_mul_with<S: MmDims>(
         }
         if tree.elements(other) == m * n && tree.node(other).shape == node.shape {
             let epi = Epi {
-                mode: 4,
+                mode: EPI_MUL,
                 other: Some(other),
                 bias2: None,
                 y_bf16,
@@ -276,7 +280,7 @@ fn match_mm_site_with<S: MmDims>(
             && (!y_mx8 || site.dims().1.is_multiple_of(32))
         {
             let epi = Epi {
-                mode: 5,
+                mode: EPI_SILU,
                 y_bf16: node.form.name() == "bf16",
                 y_mx8,
                 ..Epi::default()
@@ -313,11 +317,15 @@ fn match_epi_with<S: MmDims>(
             if !tree.root(add)
                 && let Some((site, inner)) =
                     match_mm_add_with(tree, add, pick, allow_bf16_io, bf16_bias_bit, false)
-                && (inner.mode & 15) == 2
+                && code(inner.mode) == EPI_BIAS
             {
-                let base = if act == Act::GeluTanh { 6 } else { 7 };
+                let base = if act == Act::GeluTanh {
+                    EPI_GELU_TANH
+                } else {
+                    EPI_GELU
+                };
                 let epi = Epi {
-                    mode: base | (inner.mode & 16),
+                    mode: base | (inner.mode & EPI_BIAS_BF16),
                     other: inner.other,
                     bias2: None,
                     y_bf16,
@@ -340,12 +348,12 @@ fn match_epi_with<S: MmDims>(
                 }
                 if let Some((site, inner)) =
                     match_mm_add_with(tree, inner_t, pick, allow_bf16_io, bf16_bias_bit, false)
-                    && (inner.mode & 15) == 2
+                    && code(inner.mode) == EPI_BIAS
                 {
                     let (m, n) = site.dims();
                     if tree.elements(resid) == m * n && tree.node(resid).shape == node.shape {
                         let epi = Epi {
-                            mode: 8 | if inner.o_bf16 { 16 } else { 0 },
+                            mode: EPI_BIAS_ADD | if inner.o_bf16 { EPI_BIAS_BF16 } else { 0 },
                             other: Some(resid),
                             bias2: inner.other,
                             y_bf16,

@@ -58,7 +58,7 @@ static __device__ __forceinline__ float fg_dot8_bf16(const trellis::x_t* x, cons
 }
 
 static __device__ __forceinline__ float fg_gemv_act(float s, u32 mode, float a, float b) {
-    if (mode == 1u) return dl_silu(s * a);
+    if (mode == 1u) return epi::silu(s * a);
     if (mode == 2u) return (1.0f / (1.0f + expf(-(s * a)))) * b;
     return s;
 }

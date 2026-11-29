@@ -1,6 +1,7 @@
 //! Device headers for recipe kernels, and the import scanner.
 
 pub mod abi;
+pub mod epilogue;
 mod flatten;
 #[cfg(test)]
 mod flatten_test;
@@ -208,12 +209,13 @@ pub enum Import {
     State,
     Llm,
     Image,
+    Epilogue,
     Trellis,
     Whole,
 }
 
 impl Import {
-    const ALL: [Import; 12] = [
+    const ALL: [Import; 13] = [
         Import::Core,
         Import::Grid,
         Import::AllReduce,
@@ -224,6 +226,7 @@ impl Import {
         Import::State,
         Import::Llm,
         Import::Image,
+        Import::Epilogue,
         Import::Trellis,
         Import::Whole,
     ];
@@ -240,6 +243,7 @@ impl Import {
             Import::State => "state",
             Import::Llm => "llm",
             Import::Image => "image",
+            Import::Epilogue => "epilogue",
             Import::Trellis => "trellis",
             Import::Whole => "whole",
         }
@@ -300,7 +304,7 @@ fn device(_: &[Import], backend: Backend) -> bool {
 }
 
 /// Every header, in the order a flattened kernel holds them.
-pub(crate) static HEADERS: [Header; 13] = [
+pub(crate) static HEADERS: [Header; 14] = [
     header!("types.h", None, |_, _| true),
     Header {
         name: "tessera/1/abi.h",
@@ -347,6 +351,12 @@ pub(crate) static HEADERS: [Header; 13] = [
         Some("TESSERA_CAP_IMAGE"),
         |i, _| has(i, Import::Image),
         layout::image
+    ),
+    header!(
+        "epilogue.h",
+        Some("TESSERA_CAP_EPILOGUE"),
+        |i, b| { has(i, Import::Epilogue) && b != Backend::Metal },
+        layout::epilogue
     ),
     header!("trellis.h", Some("TESSERA_CAP_TRELLIS"), |i, b| {
         has(i, Import::Trellis) && b != Backend::Metal

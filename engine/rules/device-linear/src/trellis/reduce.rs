@@ -5,6 +5,7 @@ use super::{
 };
 use crate::epi::{epi_accepts, epi_args, push_epi_reads};
 use crate::{BLOCK, THREADS, f32_only, io_defs, rocm_needs, x_accepts};
+use tessera_device::epilogue::rot_out;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Kernel, Launch, Load, Shape, Step};
@@ -112,9 +113,9 @@ fn reduce_launches(r: &TrellisReduce, step: &Step) -> Vec<Launch> {
     accepts = cred_accepts,
     emits = cred_emits,
     needs = if self.rocm {
-        rocm_needs(if (self.mode & 32) != 0 { 2048 } else { 0 }, THREADS, false)
+        rocm_needs(if rot_out(self.mode) { 2048 } else { 0 }, THREADS, false)
     } else {
-        dtr_needs(if (self.mode & 32) != 0 { 2048 } else { 0 })
+        dtr_needs(if rot_out(self.mode) { 2048 } else { 0 })
     },
     order = Order::PerConfig,
     source = if self.rocm {
@@ -168,7 +169,7 @@ fn cred_emits(r: &TrellisRedEpi, form: &dyn Stored) -> bool {
 fn cred_load(r: &TrellisRedEpi, _: usize) -> Option<Load> {
     let mut load = reduce_load_for(r.m, r.n, r.ks, r.turned, r.y_bf16)?;
     push_epi_reads(&mut load.reads, r.mode, r.o_bf16, r.m, r.n);
-    if (r.mode & 32) != 0 {
+    if rot_out(r.mode) {
         load.reads.push((4 * r.n) as f64);
     }
     Some(load)
@@ -186,7 +187,7 @@ fn cred_launches(r: &TrellisRedEpi, step: &Step) -> Vec<Launch> {
         1 + usize::from(r.turned),
         r.mode,
         true,
-        (r.mode & 32) != 0,
+        rot_out(r.mode),
     );
     let args = vec![
         step.read(0),

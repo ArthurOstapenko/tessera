@@ -20,6 +20,8 @@ pub(crate) fn cuda_needs(group_bytes: usize) -> Needs {
     needs(Backend::Cuda, group_bytes, THREADS)
 }
 
+use tessera_device::epilogue::{bias_bf16, per_col, per_out};
+pub(crate) use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
 pub(crate) use tessera_device::io_defs;
 
 pub(crate) fn rocm_needs(group_bytes: usize, group_threads: usize, tile: bool) -> Needs {
@@ -81,22 +83,6 @@ pub(crate) fn r64_ks(m: usize, n: usize, chunks: usize) -> usize {
     pick_divisor(chunks, want, cap)
 }
 
-pub(crate) fn has_other(mode: u32) -> bool {
-    matches!(mode & 15, 1..=4 | 6..=8)
-}
-
-pub(crate) fn has_bias2(mode: u32) -> bool {
-    (mode & 15) == 8
-}
-
-pub(crate) fn is_bias_bf16(mode: u32) -> bool {
-    (mode & 16) != 0
-}
-
-pub(crate) fn rocm_o_bf16(mode: u32) -> bool {
-    matches!(mode & 15, 2 | 6 | 7) && is_bias_bf16(mode)
-}
-
 pub(crate) fn epi_args(
     step: &Step,
     other_at: usize,
@@ -129,22 +115,21 @@ pub(crate) fn epi_accepts(
         return x_accepts(o_bf16, form);
     }
     if has_bias2(mode) && input == other_at + 1 {
-        return x_accepts(is_bias_bf16(mode), form);
+        return x_accepts(bias_bf16(mode), form);
     }
     form.name() == "f32"
 }
 
 pub(crate) fn push_epi_reads(reads: &mut Vec<f64>, mode: u32, o_bf16: bool, m: usize, n: usize) {
-    let base = mode & 15;
     let o_elem = if o_bf16 { 2 } else { 4 };
-    if matches!(base, 1 | 3 | 4 | 8) {
+    if per_out(mode) {
         reads.push((o_elem * m * n) as f64);
     }
-    if matches!(base, 2 | 6 | 7) {
+    if per_col(mode) {
         reads.push((o_elem * n) as f64);
     }
-    if base == 8 {
-        let b_elem = if is_bias_bf16(mode) { 2 } else { 4 };
+    if has_bias2(mode) {
+        let b_elem = if bias_bf16(mode) { 2 } else { 4 };
         reads.push((b_elem * n) as f64);
     }
 }

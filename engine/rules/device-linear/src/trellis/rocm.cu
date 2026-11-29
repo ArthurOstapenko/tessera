@@ -2,6 +2,7 @@
 
 #include <tessera/1/core>
 #include <tessera/1/trellis>
+#include <tessera/1/epilogue>
 
 using namespace tessera;
 
@@ -26,16 +27,6 @@ TESSERA_FN void store_x_split(const float v[4], u32 lane, u32 r, _Float16* hi_ba
     }
 }
 
-TESSERA_FN float tr_silu(float x) { return x / (1.0f + expf(-x)); }
-
-TESSERA_FN float tr_gelu_tanh(float x) {
-    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
-}
-
-TESSERA_FN float tr_gelu(float x) {
-    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475244f));
-}
-
 TESSERA_FN void load_bias4(const u8* p, u32 col, bool bf16, float b[4]) {
     if (bf16) {
         uint2 w = *reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(p) + col);
@@ -48,53 +39,19 @@ TESSERA_FN void load_bias4(const u8* p, u32 col, bool bf16, float b[4]) {
     }
 }
 
+// Bias and residual add before `v` for EPI_BIAS_ADD.
 __device__ __attribute__((noinline)) float4 apply_epi4(const float* other, u64 off, float4 b,
                                                        float4 v, u32 mode) {
-    u32 base = mode & 15u;
-    if (base == 1u || base == 3u || base == 4u || base == 8u) {
-        float4 o = *reinterpret_cast<const float4*>(other + off);
-        if (base == 1u) {
-            v.x += o.x;
-            v.y += o.y;
-            v.z += o.z;
-            v.w += o.w;
-        } else if (base == 8u) {
-            v.x += b.x + o.x;
-            v.y += b.y + o.y;
-            v.z += b.z + o.z;
-            v.w += b.w + o.w;
-        } else if (base == 3u) {
-            v.x = tr_silu(v.x) * o.x;
-            v.y = tr_silu(v.y) * o.y;
-            v.z = tr_silu(v.z) * o.z;
-            v.w = tr_silu(v.w) * o.w;
-        } else {
-            v.x *= o.x;
-            v.y *= o.y;
-            v.z *= o.z;
-            v.w *= o.w;
-        }
-    } else if (base == 2u) {
-        v.x += b.x;
-        v.y += b.y;
-        v.z += b.z;
-        v.w += b.w;
-    } else if (base == 5u) {
-        v.x = tr_silu(v.x);
-        v.y = tr_silu(v.y);
-        v.z = tr_silu(v.z);
-        v.w = tr_silu(v.w);
-    } else if (base == 6u) {
-        v.x = tr_gelu_tanh(v.x + b.x);
-        v.y = tr_gelu_tanh(v.y + b.y);
-        v.z = tr_gelu_tanh(v.z + b.z);
-        v.w = tr_gelu_tanh(v.w + b.w);
-    } else if (base == 7u) {
-        v.x = tr_gelu(v.x + b.x);
-        v.y = tr_gelu(v.y + b.y);
-        v.z = tr_gelu(v.z + b.z);
-        v.w = tr_gelu(v.w + b.w);
+    u32 code = epi::code(mode);
+    float4 o = b;
+    if (epi::per_out(code)) {
+        o = *reinterpret_cast<const float4*>(other + off);
+        if (code == EPI_BIAS_ADD) o = make_float4(b.x + o.x, b.y + o.y, b.z + o.z, b.w + o.w);
     }
+    v.x = epi::apply(v.x, code, o.x);
+    v.y = epi::apply(v.y, code, o.y);
+    v.z = epi::apply(v.z, code, o.z);
+    v.w = epi::apply(v.w, code, o.w);
     return v;
 }
 
@@ -117,13 +74,13 @@ TESSERA_FN void store_out_block(const v8f* acc, float out[ROWS][128], const floa
     float sv[4];
     float bias[4] = {};
     if constexpr (TURNED && !SPLIT) trellis::load4(svh + c_base, sv);
-    u32 eb = mode & 15u;
+    u32 eb = epi::code(mode);
     if constexpr (!SPLIT) {
-        bool bf16 = (mode & 16u) != 0u;
-        if (eb == 2u || eb == 6u || eb == 7u) {
+        bool bf16 = epi::bias_bf16(mode);
+        if (epi::per_col(eb)) {
             load_bias4(reinterpret_cast<const u8*>(other), c_base, bf16, bias);
         } else if constexpr (!ROT_OUT) {
-            if (eb == 8u) load_bias4(bias_p, c_base, bf16, bias);
+            if (eb == EPI_BIAS_ADD) load_bias4(bias_p, c_base, bf16, bias);
         }
     }
     if constexpr (ROT_OUT) {
@@ -532,7 +489,7 @@ template <u32 NT>
 TESSERA_FN void init_pre_ptrs(const u16* pre, const dtr_cta& c, u32 m, u32 mode,
                               const _Float16* (&pre_p)[NT / 4u], v8f (&acc)[NT]) {
     u32 n_mb = (m + 63u) >> 6u;
-    pre += u64((mode >> 6u) & 3u) * u64(n_mb) * c.ibs * 8192u;
+    pre += u64((mode >> EPI_SLOT_SHIFT) & 3u) * u64(n_mb) * c.ibs * 8192u;
     u32 mb0 = blockIdx.y * (NT / 4u);
     u32 lane16 = c.lane & 15u;
 #pragma unroll
@@ -760,19 +717,19 @@ extern "C" __global__ __launch_bounds__(256) void rocm_dtr_reduce_epi(
     u32 ob = blockIdx.x;
     u32 nblk = n >> 7u;
     if (ob >= nblk) return;
-    bool rot_out = (mode & 32u) != 0u;
+    bool rot_out = epi::rot_out(mode);
     if (!rot_out && r >= m) return;
     u32 c_base = ob * 128u + lane * 4u;
-    u32 eb = mode & 15u;
+    u32 eb = epi::code(mode);
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (r < m) {
-        bool bf16 = (mode & 16u) != 0u;
+        bool bf16 = epi::bias_bf16(mode);
         float sv[4];
         float bias[4] = {};
         if (turned != 0u) trellis::load4(svh + c_base, sv);
-        if (eb == 2u || eb == 6u || eb == 7u) {
+        if (epi::per_col(eb)) {
             load_bias4(reinterpret_cast<const u8*>(other), c_base, bf16, bias);
-        } else if (!rot_out && eb == 8u) {
+        } else if (!rot_out && eb == EPI_BIAS_ADD) {
             load_bias4(bias_p, c_base, bf16, bias);
         }
         u64 stride = u64(m) * n;

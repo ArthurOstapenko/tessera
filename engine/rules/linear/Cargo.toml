@@ -13,6 +13,7 @@ rocm = ["tessera-run/rocm"]
 
 [dependencies]
 tessera-codegen = { workspace = true }
+tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-lower = { workspace = true }

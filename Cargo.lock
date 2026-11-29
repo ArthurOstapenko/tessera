@@ -2281,6 +2281,7 @@ name = "tessera-linear"
 version = "0.1.0"
 dependencies = [
  "tessera-codegen",
+ "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",

@@ -41,18 +41,13 @@ using mx8_y_t = u8;
 using mx8_y_t = trellis::y_t;
 #endif
 
-static __device__ __forceinline__ float mx8_silu(float v) {
-    return v / (1.0f + expf(-v));
-}
-
 static __device__ __forceinline__ float mx8_epilogue(float v, const mx8_o_t* other, u64 off,
                                                      u32 col, u32 mode) {
-    if (mode == 1u) return v + mx8_load_o(other, off);
-    if (mode == 2u) return v + mx8_load_o(other, col);
-    if (mode == 3u) return mx8_silu(v) * mx8_load_o(other, off);
-    if (mode == 4u) return v * mx8_load_o(other, off);
-    if (mode == 5u) return mx8_silu(v);
-    return v;
+    if (mode > EPI_SILU) return v;
+    float o = 0.0f;
+    if (epi::per_out(mode)) o = mx8_load_o(other, off);
+    else if (epi::per_col(mode)) o = mx8_load_o(other, col);
+    return epi::apply(v, mode, o);
 }
 
 #if DTR_MX8

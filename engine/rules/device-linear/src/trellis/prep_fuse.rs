@@ -6,6 +6,7 @@ use super::{
     prefill_dtr_defs,
 };
 use crate::{BLOCK, THREADS, f32_only, rocm_needs, x_accepts};
+use tessera_device::epilogue::{self, EPI_ROT_OUT, EPI_SILU_MUL, EPI_SLOT_SHIFT};
 use tessera_graph::{Order, Stage};
 use tessera_linear::Dense;
 use tessera_linear::{Epi, is_io, match_cuda_site, match_epi_site};
@@ -526,7 +527,7 @@ fn append_trellis_drafts(
     } else {
         m * n
     };
-    let slot_bits = xslot << 6;
+    let slot_bits = xslot << EPI_SLOT_SHIFT;
     let mx8 = !cfg.rocm && cfg.mx8;
     if ks > 1 {
         let mma_idx = drafts.len();
@@ -549,7 +550,7 @@ fn append_trellis_drafts(
             form: d.form,
         };
         drafts.push(Draft::new(mma, [xpre, Read::Node(d.w)], ks * m * n));
-        let r_mode = epi.mode | if rot_out.is_some() { 32 } else { 0 };
+        let r_mode = epi.mode | if rot_out.is_some() { EPI_ROT_OUT } else { 0 };
         let red = TrellisRedEpi {
             m,
             n,
@@ -633,7 +634,7 @@ fn try_fuse_chain(
     }
     let [p_suh, _] = p.turn?;
     let mut drafts = Vec::with_capacity(6);
-    let (p_slot, p_read) = if (p_epi.mode & 15) == 3
+    let (p_slot, p_read) = if epilogue::code(p_epi.mode) == EPI_SILU_MUL
         && let Some(up_t) = p_epi.other
         && !tree.root(up_t)
         && tree.compute_at(up_t) == tree.compute_at(at)

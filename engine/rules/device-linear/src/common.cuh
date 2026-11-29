@@ -1,3 +1,5 @@
+#include <tessera/1/epilogue>
+
 using namespace tessera;
 
 #if defined(TESSERA_CUDA)
@@ -20,13 +22,6 @@ static __device__ __forceinline__ void dl_cp_wait1() {}
 static __device__ __forceinline__ void dl_cp_wait0() {}
 #endif
 
-static __device__ __forceinline__ float dl_silu(float v) { return v / (1.0f + expf(-v)); }
-static __device__ __forceinline__ float dl_gelu_tanh(float x) {
-    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
-}
-static __device__ __forceinline__ float dl_gelu(float x) {
-    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475244f));
-}
 static __device__ __forceinline__ float dl_load_b1(const u8* p, u32 col, bool bf16) {
     return bf16 ? __uint_as_float(u32(reinterpret_cast<const u16*>(p)[col]) << 16u)
                 : reinterpret_cast<const float*>(p)[col];
@@ -44,36 +39,29 @@ static __device__ __forceinline__ void dl_load_b4(const u8* p, u32 col, bool bf1
 template <bool VIT = true>
 static __device__ __forceinline__ float dl_epilogue(float v, const trellis::o_t* other, u64 off,
                                                     u32 col, u32 mode, const u8* bias_p = nullptr) {
-    u32 base = VIT ? (mode & 15u) : mode;
-    if (base == 1u) return v + trellis::load_o(other, off);
-    if (base == 2u) return v + trellis::load_o(other, col);
-    if (base == 3u) return dl_silu(v) * trellis::load_o(other, off);
-    if (base == 4u) return v * trellis::load_o(other, off);
-    if (base == 5u) return dl_silu(v);
-    if constexpr (VIT) {
-        if (base == 6u) return dl_gelu_tanh(v + trellis::load_o(other, col));
-        if (base == 7u) return dl_gelu(v + trellis::load_o(other, col));
-        if (base == 8u) {
-            return v + dl_load_b1(bias_p, col, (mode & 16u) != 0u) + trellis::load_o(other, off);
-        }
-    }
-    return v;
+    u32 code = VIT ? epi::code(mode) : mode;
+    if (!VIT && code > EPI_SILU) return v;
+    if (code == EPI_BIAS_ADD) v = v + dl_load_b1(bias_p, col, epi::bias_bf16(mode));
+    float o = 0.0f;
+    if (epi::per_out(code)) o = trellis::load_o(other, off);
+    else if (epi::per_col(code)) o = trellis::load_o(other, col);
+    return epi::apply(v, code, o);
 }
 
+// Bias and residual add before `v` for EPI_BIAS_ADD.
 static __device__ __forceinline__ void dl_apply_epi4(const trellis::o_t* other, u64 off,
                                                      const float b[4], float v[4], u32 mode) {
-    u32 base = mode & 15u;
-    if (base == 1u || base == 3u || base == 4u || base == 8u) {
-        float o[4];
+    u32 code = epi::code(mode);
+    float o[4] = {b[0], b[1], b[2], b[3]};
+    if (epi::per_out(code)) {
         trellis::load_o4(other + off, o);
-        if (base == 1u) { v[0] += o[0]; v[1] += o[1]; v[2] += o[2]; v[3] += o[3]; }
-        else if (base == 8u) { v[0] += b[0] + o[0]; v[1] += b[1] + o[1]; v[2] += b[2] + o[2]; v[3] += b[3] + o[3]; }
-        else if (base == 3u) { v[0] = dl_silu(v[0]) * o[0]; v[1] = dl_silu(v[1]) * o[1]; v[2] = dl_silu(v[2]) * o[2]; v[3] = dl_silu(v[3]) * o[3]; }
-        else { v[0] *= o[0]; v[1] *= o[1]; v[2] *= o[2]; v[3] *= o[3]; }
-    } else if (base == 2u) { v[0] += b[0]; v[1] += b[1]; v[2] += b[2]; v[3] += b[3]; }
-    else if (base == 5u) { v[0] = dl_silu(v[0]); v[1] = dl_silu(v[1]); v[2] = dl_silu(v[2]); v[3] = dl_silu(v[3]); }
-    else if (base == 6u) { v[0] = dl_gelu_tanh(v[0] + b[0]); v[1] = dl_gelu_tanh(v[1] + b[1]); v[2] = dl_gelu_tanh(v[2] + b[2]); v[3] = dl_gelu_tanh(v[3] + b[3]); }
-    else if (base == 7u) { v[0] = dl_gelu(v[0] + b[0]); v[1] = dl_gelu(v[1] + b[1]); v[2] = dl_gelu(v[2] + b[2]); v[3] = dl_gelu(v[3] + b[3]); }
+        if (code == EPI_BIAS_ADD) {
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) o[i] = b[i] + o[i];
+        }
+    }
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) v[i] = epi::apply(v[i], code, o[i]);
 }
 
 static __device__ __forceinline__ void dl_swizzle(u32 nb, u32 mb, u32 ob_in, u32 by_in, u32& bx,
@@ -143,15 +131,10 @@ static __device__ __forceinline__ u32 fg_unaligned_u32(const u32* s, u32 byte_of
 
 static __device__ __forceinline__ float2 fg_epilogue2(float v0, float v1, const trellis::o_t* other,
                                                       u64 off, u32 col, u32 mode) {
-    if (mode == 0u) return make_float2(v0, v1);
-    if (mode == 5u) return make_float2(dl_silu(v0), dl_silu(v1));
-    bool is_bias = (mode == 2u || mode == 6u || mode == 7u);
-    float2 b = trellis::load_o2(other + (is_bias ? u64(col) : off));
-    if (mode == 1u || mode == 2u) return make_float2(v0 + b.x, v1 + b.y);
-    if (mode == 3u) return make_float2(dl_silu(v0) * b.x, dl_silu(v1) * b.y);
-    if (mode == 6u) return make_float2(dl_gelu_tanh(v0 + b.x), dl_gelu_tanh(v1 + b.y));
-    if (mode == 7u) return make_float2(dl_gelu(v0 + b.x), dl_gelu(v1 + b.y));
-    return make_float2(v0 * b.x, v1 * b.y);
+    if (mode == EPI_NONE) return make_float2(v0, v1);
+    float2 o = make_float2(0.0f, 0.0f);
+    if (mode != EPI_SILU) o = trellis::load_o2(other + (epi::per_col(mode) ? u64(col) : off));
+    return make_float2(epi::apply(v0, mode, o.x), epi::apply(v1, mode, o.y));
 }
 
 template <u32 KS>
