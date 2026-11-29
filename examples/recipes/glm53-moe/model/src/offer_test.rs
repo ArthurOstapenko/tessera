@@ -11,6 +11,7 @@ fn input(shape: Vec<usize>, form: &str, weight: Option<&str>, parts: Option<[usi
         form: form.into(),
         weight: weight.map(|w| format!("moe.{w}")),
         share: None,
+        outer: None,
         parts,
     }
 }
@@ -224,4 +225,40 @@ fn route_gemv_dispatch() {
             threads: 256
         }
     ));
+}
+
+#[test]
+fn grid_shard_offer() {
+    let mut s = site(64, 256, 512, 1024);
+    let Site::Region { inputs, .. } = &mut s else {
+        panic!("region");
+    };
+    for &idx in &[5usize, 6, 8, 9, 10] {
+        inputs[idx].share = Some([1, 1024, 1024, 2048]);
+    }
+    inputs[11].share = Some([2, 1024, 1024, 2048]);
+    for &idx in &[5usize, 8, 11] {
+        inputs[idx].outer = Some([128, 128, 256]);
+    }
+    inputs[14].parts = Some([512, 512]);
+    inputs[15].parts = Some([512, 512]);
+    inputs[16].parts = Some([512, 512]);
+    let got = offer(&s).expect("must accept 2D TPxEP");
+    assert_eq!(got.len(), 5);
+    assert!(matches!(
+        got[0].counts[5],
+        tessera_guest::site::Count::Fixed(128)
+    ));
+    assert!(matches!(
+        got[0].counts[6],
+        tessera_guest::site::Count::Fixed(128)
+    ));
+    assert!(matches!(
+        got[2].counts[2],
+        tessera_guest::site::Count::Fixed(1024)
+    ));
+    let Shape::Grid { across, .. } = got[2].shape else {
+        panic!("fc1_pf must be grid");
+    };
+    assert_eq!(across, 8);
 }

@@ -5,7 +5,7 @@ use tessera_engine::DType;
 use tessera_engine::comm::{Error as CommError, Fabric, Transport};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::sums::Sum;
-use tessera_engine::{Engine, Graph, Grid, Knobs, Place, Recipe, Settings};
+use tessera_engine::{Engine, Graph, Grid, Knobs, MoeShard, Place, Recipe, Settings};
 use tessera_frontend_comm::{
     Sums, arx_sums, grid, join, meet, p2p, ports, resident, sockets, sum_wire_flag, sums_flag,
 };
@@ -13,7 +13,7 @@ use tessera_frontend_comm::{
 /// The flags for `Ranks::flag`.
 pub const FLAGS: &str = "[--rank <n> --peers <ip:port>,... [--parts <a>,<b>,...] \
 [--verbs <dev>[:<gid>],... | --ring <prev>,.../<next>,...] [--sums host|grid|arx|p2p|whole] \
-[--sum-wire f32|bf16|f16|fp8] [--moe ep|tp]]";
+[--sum-wire f32|bf16|f16|fp8] [--moe ep|tp|tp<n>]]";
 
 /// Sums and control transports, and any grid.
 pub(crate) type Links = ([Box<dyn Transport>; 2], Grids);
@@ -41,8 +41,8 @@ pub struct Ranks {
     sum_wire: Option<DType>,
     /// The recipe's resident grid runs each step, sums inside.
     whole: bool,
-    /// Split wide routed experts along inner width instead of experts.
-    moe_tp: bool,
+    /// How routed experts split across ranks.
+    moe: MoeShard,
     /// A bound listener for this rank. `None`: bind at join.
     listener: Option<TcpListener>,
 }
@@ -64,9 +64,15 @@ impl Ranks {
             "--sums" => self.sums = sums_flag(value)?,
             "--sum-wire" => self.sum_wire = Some(sum_wire_flag(value)?),
             "--moe" => match value {
-                "ep" => self.moe_tp = false,
-                "tp" => self.moe_tp = true,
-                _ => return None,
+                "ep" => self.moe = MoeShard::Ep,
+                "tp" => self.moe = MoeShard::Tp,
+                other => {
+                    let tp: u32 = other.strip_prefix("tp")?.parse().ok()?;
+                    if tp == 0 {
+                        return None;
+                    }
+                    self.moe = MoeShard::Grid(tp);
+                }
             },
             "--verbs" => self.fabric = Some(Fabric::Mesh(ports(value).ok()?)),
             "--ring" => {
@@ -100,9 +106,9 @@ impl Ranks {
         self.rank
     }
 
-    /// Whether routed experts split along inner width.
-    pub fn moe_tp(&self) -> bool {
-        self.moe_tp
+    /// How routed experts split across ranks.
+    pub fn moe(&self) -> MoeShard {
+        self.moe
     }
 
     /// The dtype unpinned sums' parts cross as, from `--sum-wire`.
@@ -186,13 +192,23 @@ impl Ranks {
             Some(([sums, control], grids)) => {
                 let gpu = settings.gpu().is_some();
                 let place = Place::mesh(self.peers.len(), self.parts.clone(), gpu);
+                if let MoeShard::Grid(tp) = self.moe
+                    && tp > 1
+                    && tp as usize != place.parts.ranks()
+                    && place.parts.group(tp, 0).is_none()
+                {
+                    return Err(format!(
+                        "--moe tp{tp} requires even parts divisible by {tp} across {} ranks",
+                        place.parts.ranks()
+                    ));
+                }
                 let (sums_grid, steps) = match grids {
                     Grids::None => (None, None),
                     Grids::Sums(s) => (Some(s), None),
                     Grids::Steps(g) => (None, Some(g)),
                 };
                 let place = (place.with_grid(sums_grid))
-                    .with_moe_tp(self.moe_tp)
+                    .with_moe(self.moe)
                     .with_wire(self.sum_wire);
                 let opened =
                     Engine::open_ranked(graph, context, (recipe, settings), place, sums, control);

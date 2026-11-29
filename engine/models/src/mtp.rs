@@ -4,8 +4,8 @@ use crate::dflash_shard::{adopt_split, insert_stage, shard_topk, split_weight};
 use crate::mla::{self, Attention, Config, INDEX_LAYERS, Index, Indexer, Routed};
 use crate::shared::Steps;
 use tessera_graph::{
-    Graph, NodeId, Op, Parts, PathSeg, Placement, Sharded, Shares, Stage, VerifyError, shard_mode,
-    verify,
+    Graph, MoeShard, NodeId, Op, Parts, PathSeg, Placement, Sharded, Shares, Stage, VerifyError,
+    shard_mode, verify,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::{
@@ -113,9 +113,9 @@ pub fn shard(
     g: &Graph,
     parts: &Parts,
     shares: &Shares,
-    moe_tp: bool,
+    moe: impl Into<MoeShard>,
 ) -> Result<Sharded, VerifyError> {
-    let mut sharded = shard_mode(g, parts, shares, moe_tp)?;
+    let mut sharded = shard_mode(g, parts, shares, moe)?;
     split_eh_proj(&mut sharded.graph, parts, shares);
     shard_topk(&mut sharded.graph, parts, shares);
     sharded

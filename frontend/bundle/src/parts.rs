@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use tessera_checkpoint::Offer;
 use tessera_engine::DimName::{self, Context, Layers, Seqs};
 use tessera_engine::wasm::Module;
-use tessera_engine::{Graph, Pins, Weight};
+use tessera_engine::{Graph, Pins, Weight, WeightShare};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -16,7 +16,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const WHOLE: &str = "model";
 
 /// Rank slice selector for one weight index.
-pub(crate) type Shares<'a> = &'a dyn Fn(u32) -> Option<(u32, usize, usize)>;
+pub(crate) type Shares<'a> = &'a dyn Fn(u32) -> Option<WeightShare>;
 
 /// Reads the weights a graph cut from a part needs.
 type Load = Box<dyn Fn(&Graph, Shares<'_>) -> Result<(Vec<Weight>, Pins)> + Send + Sync>;
@@ -67,7 +67,7 @@ impl Part {
     pub fn weights_shared(
         &self,
         graph: &Graph,
-        shares: &dyn Fn(u32) -> Option<(u32, usize, usize)>,
+        shares: &dyn Fn(u32) -> Option<WeightShare>,
     ) -> Result<(Vec<Weight>, Pins)> {
         (self.load)(graph, shares)
     }

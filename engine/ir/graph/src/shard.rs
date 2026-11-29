@@ -5,7 +5,7 @@ use crate::node::{Graph, Node, NodeId, Op, Row, Select, View};
 use crate::numerics::Numerics;
 use crate::parts::Parts;
 use crate::stages::Stage;
-use crate::types::Placement;
+use crate::types::{Outer, Placement};
 use crate::verify::{VerifyError, verify};
 
 /// A split graph, and the splits it left out.
@@ -35,13 +35,32 @@ pub fn shard_aligned(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharde
     shard_mode(g, parts, shares, false)
 }
 
-/// As `shard_aligned`, splitting wide experts along inner width.
+/// How routed experts split across ranks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MoeShard {
+    /// Split experts across all ranks.
+    #[default]
+    Ep,
+    /// Split inner width across all ranks.
+    Tp,
+    /// Split inner width by `tp`, experts by `ranks / tp`.
+    Grid(u32),
+}
+
+impl From<bool> for MoeShard {
+    fn from(moe_tp: bool) -> Self {
+        if moe_tp { Self::Tp } else { Self::Ep }
+    }
+}
+
+/// As `shard_aligned`, choosing how routed experts split.
 pub fn shard_mode(
     g: &Graph,
     parts: &Parts,
     shares: &Shares,
-    moe_tp: bool,
+    moe: impl Into<MoeShard>,
 ) -> Result<Sharded, VerifyError> {
+    let moe = moe.into();
     let fit = &Fit { parts, shares };
     let mut out = g.clone();
     let mut whole = Vec::new();
@@ -61,12 +80,19 @@ pub fn shard_mode(
             at += 1;
         }
     }
-    if moe_tp {
+    let moe_grid = match moe {
+        MoeShard::Ep => None,
+        MoeShard::Tp => Some(None),
+        MoeShard::Grid(tp) if tp <= 1 => None,
+        MoeShard::Grid(tp) if tp as usize == parts.ranks() => Some(None),
+        MoeShard::Grid(tp) => Some(Some(tp)),
+    };
+    if let Some(grid) = moe_grid {
         let mut at = 0;
         while at < out.nodes.len() {
             let id = NodeId(at as u32);
             at += 1;
-            let Some(tried) = split_moe(&out, id, fit.parts) else {
+            let Some(tried) = split_moe(&out, id, fit.parts, grid) else {
                 continue;
             };
             let tried = settle(tried, &out);
@@ -158,42 +184,67 @@ struct Fit<'a> {
     shares: &'a Shares<'a>,
 }
 
+/// Checks one split `axis` of node `n` against `parts`.
+fn axis_misfit(g: &Graph, n: &Node, axis: u32, parts: &Parts, shares: &Shares) -> Option<String> {
+    let shape = &n.ty.shape;
+    let at = axis as usize;
+    let whole = poly(&g.dims, &shape.0[at]).ok()?.as_const();
+    let Some(counts) = whole.and_then(|s| parts.counts(s as usize)) else {
+        return Some(format!(
+            "axis {axis} of {shape} does not divide by {:?}",
+            parts.0
+        ));
+    };
+    if at + 1 == shape.0.len()
+        && let Op::Row(r) = &n.op
+    {
+        for s in &r.0 {
+            if let Stage::Hadamard { block } = *s
+                && counts.iter().any(|c| !c.is_multiple_of(block as usize))
+            {
+                return Some(format!("axis {axis} of {shape} cuts hadamard {block}"));
+            }
+        }
+    }
+    let Op::Weight(w) = n.op else {
+        return None;
+    };
+    let size = |d| poly(&g.dims, d).ok()?.as_const().map(|s| s as usize);
+    let sizes = shape.0.iter().map(size).collect::<Option<Vec<usize>>>()?;
+    if counts.iter().any(|c| !shares(w, &sizes, at, *c)) {
+        return Some(format!(
+            "axis {axis} of {shape} over {:?} cuts its form's blocks",
+            parts.0
+        ));
+    }
+    None
+}
+
 /// The first split `fit` cannot divide or share.
 fn misfit(g: &Graph, fit: &Fit) -> Option<String> {
     for n in &g.nodes {
-        let Placement::Split { axis } = n.ty.placement else {
-            continue;
-        };
-        let (shape, parts) = (&n.ty.shape, &fit.parts.0);
-        let at = axis as usize;
-        let whole = poly(&g.dims, &shape.0[at]).ok()?.as_const();
-        let Some(counts) = whole.and_then(|s| fit.parts.counts(s as usize)) else {
-            return Some(format!(
-                "axis {axis} of {shape} does not divide by {parts:?}"
-            ));
-        };
-        if at + 1 == shape.0.len()
-            && let Op::Row(r) = &n.op
-        {
-            for s in &r.0 {
-                if let Stage::Hadamard { block } = *s
-                    && counts.iter().any(|c| !c.is_multiple_of(block as usize))
-                {
-                    return Some(format!("axis {axis} of {shape} cuts hadamard {block}"));
+        match n.ty.placement {
+            Placement::Split { axis } => {
+                if let Some(why) = axis_misfit(g, n, axis, fit.parts, fit.shares) {
+                    return Some(why);
                 }
             }
-        }
-        let Op::Weight(w) = n.op else {
-            continue;
-        };
-        let size = |d| poly(&g.dims, d).ok()?.as_const().map(|s| s as usize);
-        let Some(sizes) = shape.0.iter().map(size).collect::<Option<Vec<usize>>>() else {
-            continue;
-        };
-        if counts.iter().any(|c| !(fit.shares)(w, &sizes, at, *c)) {
-            return Some(format!(
-                "axis {axis} of {shape} over {parts:?} cuts its form's blocks"
-            ));
+            Placement::Group { axis, tp, outer } => {
+                let Some((ep, _, _)) = fit.parts.group(tp, 0) else {
+                    return Some(format!("group tp {tp} does not fit {:?}", fit.parts.0));
+                };
+                let tp_parts = Parts::even(tp as usize);
+                if let Some(why) = axis_misfit(g, n, axis, &tp_parts, fit.shares) {
+                    return Some(why);
+                }
+                if outer == Outer::Split {
+                    let ep_parts = Parts::even(ep);
+                    if let Some(why) = axis_misfit(g, n, 0, &ep_parts, fit.shares) {
+                        return Some(why);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     None
@@ -268,8 +319,8 @@ fn down_matmul(g: &Graph, mut id: NodeId) -> Option<(NodeId, u32)> {
     }
 }
 
-/// Splits wide routed experts along their inner width.
-fn split_moe(g: &Graph, id: NodeId, parts: &Parts) -> Option<Graph> {
+/// Splits wide routed experts along width, optionally 2D.
+fn split_moe(g: &Graph, id: NodeId, parts: &Parts, grid: Option<u32>) -> Option<Graph> {
     if !matches!(g.node(id).op, Op::Mix(_)) || g.node(id).ty.placement != Placement::Replicated {
         return None;
     }
@@ -277,10 +328,35 @@ fn split_moe(g: &Graph, id: NodeId, parts: &Parts) -> Option<Graph> {
     let whole = poly(&g.dims, &g.weights[down_w as usize].ty.shape.0[2])
         .ok()?
         .as_const()? as usize;
-    let counts = parts.counts(whole)?;
+    let counts = match grid {
+        Some(tp) => {
+            let (ep, _, _) = parts.group(tp, 0)?;
+            if ep <= 1 {
+                return None;
+            }
+            Parts::even(tp as usize).counts(whole)?
+        }
+        None => parts.counts(whole)?,
+    };
     if counts.iter().any(|&c| c < 256) {
         return None;
     }
+    let place_3d = |axis: u32| match grid {
+        Some(tp) => Placement::Group {
+            axis,
+            tp,
+            outer: Outer::Split,
+        },
+        None => Placement::Split { axis },
+    };
+    let place_2d = |axis: u32| match grid {
+        Some(tp) => Placement::Group {
+            axis,
+            tp,
+            outer: Outer::Replicated,
+        },
+        None => Placement::Split { axis },
+    };
     let mut out = g.clone();
     let mut pending = vec![g.node(down).args[0]];
     let mut seen = vec![false; g.nodes.len()];
@@ -292,16 +368,16 @@ fn split_moe(g: &Graph, id: NodeId, parts: &Parts) -> Option<Graph> {
         if node.op == Op::Matmul
             && let Some(w) = gathered(g, node.args[1], 3)
         {
-            out.weights[w as usize].ty.placement = Placement::Split { axis: 1 };
+            out.weights[w as usize].ty.placement = place_3d(1);
             continue;
         }
         if let Some(w) = gathered(g, n, 2) {
-            out.weights[w as usize].ty.placement = Placement::Split { axis: 1 };
+            out.weights[w as usize].ty.placement = place_2d(1);
             continue;
         }
         pending.extend(node.args.iter().copied());
     }
-    out.weights[down_w as usize].ty.placement = Placement::Split { axis: 2 };
+    out.weights[down_w as usize].ty.placement = place_3d(2);
     let sum = Node {
         op: Op::Row(Row(vec![Stage::AllReduce])),
         args: vec![id],

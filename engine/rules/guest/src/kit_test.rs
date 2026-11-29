@@ -7,6 +7,7 @@ fn weight(path: &str, share: Option<[usize; 4]>) -> Input {
         form: "f32".into(),
         weight: Some(path.into()),
         share,
+        outer: None,
         parts: None,
     }
 }

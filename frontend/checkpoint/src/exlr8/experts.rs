@@ -355,13 +355,20 @@ pub(crate) fn floats(idx: &File, local: &str, k: u32) -> Result<Vec<f32>, Error>
     }
 }
 
+/// Axis ranges to read from a routed expert set.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Cut {
+    pub(crate) experts: Option<(usize, usize)>,
+    pub(crate) inner: Option<(u32, usize, usize)>,
+}
+
 /// A set or shared matrix as `k`-bit trellis codes.
 pub(crate) fn packed(
     codes: &File,
     local: &str,
     [routed_hidden, shared_hidden, experts, ffn]: [usize; 4],
     k: u32,
-    slice: Option<(u32, usize, usize)>,
+    cut: Cut,
 ) -> Result<Vec<u8>, Error> {
     let missing = || Error::Missing(local.into());
     let (tensor, p) = match local.strip_prefix("shared_experts.") {
@@ -380,23 +387,24 @@ pub(crate) fn packed(
         "down" => trellis::alloc_packed(ffn_out, hidden, trellis::INPUT_SIDE, body),
         _ => trellis::alloc_packed(hidden, ffn_out, 1, body),
     };
-    let (out, ffn_out) = match slice {
-        Some((0, f, c)) => {
-            let (at, n) = (f as u64 * matrix, c * matrix as usize);
-            let mut buf = alloc(ffn, n);
-            codes.read_into(&name, at, &mut buf[trellis::HEAD..])?;
-            (buf, ffn)
-        }
+    let (e_first, e_count) = cut.experts.unwrap_or((0, experts));
+    let (out, ffn_out) = match cut.inner {
         Some((ax, f, c)) if ax == inner && f.is_multiple_of(BLOCK) && c.is_multiple_of(BLOCK) => {
             let entry = (hidden * BLOCK * k as usize / 8) as u64;
             let (off, take) = ((f / BLOCK) as u64 * entry, (c / BLOCK) * entry as usize);
-            let mut buf = alloc(c, experts * take);
-            for m in 0..experts {
+            let mut buf = alloc(c, e_count * take);
+            for (i, m) in (e_first..e_first + e_count).enumerate() {
                 let at = m as u64 * matrix + off;
-                let dst = trellis::HEAD + m * take;
+                let dst = trellis::HEAD + i * take;
                 codes.read_into(&name, at, &mut buf[dst..dst + take])?;
             }
             (buf, c)
+        }
+        _ if cut.experts.is_some() => {
+            let (at, n) = (e_first as u64 * matrix, e_count * matrix as usize);
+            let mut buf = alloc(ffn, n);
+            codes.read_into(&name, at, &mut buf[trellis::HEAD..])?;
+            (buf, ffn)
         }
         _ => {
             let len = codes.byte_len(&name)? as usize;
@@ -447,12 +455,12 @@ pub(crate) struct Mixed {
 }
 
 impl Mixed {
-    /// The buffer for `local`, optionally sliced along an axis.
+    /// The buffer for `local`, optionally sliced on axes.
     pub(crate) fn new(
         local: &str,
         [hidden, _, experts, ffn]: [usize; 4],
         widths: &[u32],
-        slice: Option<(u32, usize, usize)>,
+        cut: Cut,
     ) -> Result<Self, Error> {
         let named = local.strip_prefix("experts.");
         let p = named
@@ -466,15 +474,18 @@ impl Mixed {
         }
         let inner = if p == "down" { 2 } else { 1 };
         let whole = hidden * ffn / 8;
-        let (range, span, ffn_out) = match slice {
-            Some((0, f, c)) => (f..f + c, [0, whole], ffn),
+        let range = match cut.experts {
+            Some((f, c)) => f..f + c,
+            None => 0..experts,
+        };
+        let (span, ffn_out) = match cut.inner {
             Some((ax, f, c))
                 if ax == inner && f.is_multiple_of(BLOCK) && c.is_multiple_of(BLOCK) =>
             {
                 let entry = hidden * BLOCK / 8;
-                (0..experts, [f / BLOCK * entry, c / BLOCK * entry], c)
+                ([f / BLOCK * entry, c / BLOCK * entry], c)
             }
-            _ => (0..experts, [0, whole], ffn),
+            _ => ([0, whole], ffn),
         };
         let picked = &widths[range.clone()];
         let (bytes, at) = match p {

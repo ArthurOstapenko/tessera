@@ -2,7 +2,7 @@
 
 use crate::Error;
 use tessera_engine_comm::Transport;
-use tessera_graph::{DType, Graph, Parts, Whole, shard_mode};
+use tessera_graph::{DType, Graph, MoeShard, Parts, Whole, shard_mode};
 use tessera_lower::{Cluster, Device, Pins, Recipe, Settings, Wires, ZoneKind};
 use tessera_run::{Rank, Run, Sum, sum_wire};
 
@@ -13,8 +13,8 @@ pub struct Place {
     pub rank: u32,
     /// A persistent grid for the sums, if any.
     pub grid: Option<Box<dyn Sum>>,
-    /// Split routed experts along inner width, not experts.
-    pub moe_tp: bool,
+    /// How routed experts split across ranks.
+    pub moe: MoeShard,
     /// The wire dtype for sums the model leaves unpinned.
     pub wire: Option<DType>,
 }
@@ -28,7 +28,7 @@ impl Place {
             parts,
             rank,
             grid: None,
-            moe_tp: false,
+            moe: MoeShard::Ep,
             wire: None,
         }
     }
@@ -61,7 +61,13 @@ impl Place {
 
     /// Splits wide routed experts along inner width when `on`.
     pub fn with_moe_tp(mut self, on: bool) -> Self {
-        self.moe_tp = on;
+        self.moe = if on { MoeShard::Tp } else { MoeShard::Ep };
+        self
+    }
+
+    /// Sets how routed experts split across ranks.
+    pub fn with_moe(mut self, moe: MoeShard) -> Self {
+        self.moe = moe;
         self
     }
 
@@ -90,7 +96,7 @@ impl Place {
     }
 
     pub fn split(&self, g: &Graph, (pins, wires): (&Pins, &Wires)) -> Result<Graph, Error> {
-        let sharded = shard_mode(g, &self.parts, &pins.shares(g), self.moe_tp)?;
+        let sharded = shard_mode(g, &self.parts, &pins.shares(g), self.moe)?;
         self.log_whole(g, "", &sharded.whole);
         Ok(self.resolve(sharded.graph, wires))
     }

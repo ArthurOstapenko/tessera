@@ -279,6 +279,16 @@ impl Offer for Inkling2Offer {
         self.inner.packed_axis(name, axis, range)
     }
 
+    fn packed_axes(
+        &self,
+        name: &str,
+        axis0: (usize, usize),
+        inner: (u32, usize, usize),
+    ) -> Read<Vec<u8>> {
+        self.refuse(name)?;
+        self.inner.packed_axes(name, axis0, inner)
+    }
+
     fn origin(&self) -> Option<String> {
         self.inner.origin()
     }

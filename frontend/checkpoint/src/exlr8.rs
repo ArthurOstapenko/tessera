@@ -377,13 +377,8 @@ impl Release {
         })
     }
 
-    /// Packed expert codes, optionally sliced along an axis.
-    fn expert_codes(
-        &self,
-        layer: usize,
-        local: &str,
-        slice: Option<(u32, usize, usize)>,
-    ) -> Result<Vec<u8>, Error> {
+    /// Packed expert codes, optionally sliced along axes.
+    fn expert_codes(&self, layer: usize, local: &str, cut: experts::Cut) -> Result<Vec<u8>, Error> {
         let (shared, proj) = experts::target(local).ok_or_else(|| Error::Missing(local.into()))?;
         let width = self.expert_width(layer, shared, proj);
         let gate_k = self.expert_width(layer, false, experts::Proj::Gate);
@@ -391,15 +386,15 @@ impl Release {
             experts::sizes(f, gate_k).ok_or_else(|| Error::Missing(local.into()))
         })?;
         if let Some(each) = self.expert_mix(layer, proj).filter(|_| !shared) {
-            let mut set = experts::Mixed::new(local, sizes, each, slice)?;
+            let mut set = experts::Mixed::new(local, sizes, each, cut)?;
             for k in experts::distinct(each) {
                 self.with(&experts::codes_file(layer, k), |f| set.fill(f, k))?;
             }
             return Ok(set.bytes);
         }
         let file = experts::codes_file(layer, width);
-        let slice = slice.filter(|_| !shared);
-        let read = |f: &File| experts::packed(f, local, sizes, width, slice);
+        let cut = if shared { experts::Cut::default() } else { cut };
+        let read = |f: &File| experts::packed(f, local, sizes, width, cut);
         let mut bytes = self.with(&file, read)?;
         // The shared expert is a rotated file: its rotations follow.
         if let Some(stem) = local.strip_suffix(".weight").filter(|_| shared) {
@@ -466,7 +461,11 @@ impl Release {
     /// Packed bytes of `name`, or `range` rows `(first, count)`.
     pub fn packed(&self, name: &str, range: Option<(usize, usize)>) -> Result<Vec<u8>, Error> {
         if let Some((layer, local)) = self.expert(name) {
-            return self.expert_codes(layer, local, range.map(|(f, c)| (0, f, c)));
+            let cut = experts::Cut {
+                experts: range,
+                inner: None,
+            };
+            return self.expert_codes(layer, local, cut);
         }
         let (file, local) = self.place(name);
         let matrix = local
@@ -857,10 +856,41 @@ impl Offer for Release {
         let Some((layer, local)) = self.expert(name) else {
             return Release::packed(self, name, None);
         };
-        let slice = local
-            .starts_with("experts.")
-            .then_some((axis, range.0, range.1));
-        self.expert_codes(layer, local, slice)
+        let cut = if !local.starts_with("experts.") {
+            experts::Cut::default()
+        } else if axis == 0 {
+            experts::Cut {
+                experts: Some(range),
+                inner: None,
+            }
+        } else {
+            experts::Cut {
+                experts: None,
+                inner: Some((axis, range.0, range.1)),
+            }
+        };
+        self.expert_codes(layer, local, cut)
+    }
+
+    /// Routed experts cut along both expert and inner axes.
+    fn packed_axes(
+        &self,
+        name: &str,
+        axis0: (usize, usize),
+        inner: (u32, usize, usize),
+    ) -> Result<Vec<u8>, Error> {
+        let Some((layer, local)) = self.expert(name) else {
+            return Release::packed(self, name, None);
+        };
+        let cut = if local.starts_with("experts.") {
+            experts::Cut {
+                experts: Some(axis0),
+                inner: Some(inner),
+            }
+        } else {
+            experts::Cut::default()
+        };
+        self.expert_codes(layer, local, cut)
     }
 
     fn origin(&self) -> Option<String> {

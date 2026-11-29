@@ -211,7 +211,7 @@ pub(crate) fn model_target(
     // Shard the full model graph before cutting one region.
     let whole = if parts.ranks() > 1 {
         let shares = recipe.pins.shares(&opened.graph);
-        let sharded = shard_mode(&opened.graph, parts, &shares, options.ranks.moe_tp())?;
+        let sharded = shard_mode(&opened.graph, parts, &shares, options.ranks.moe())?;
         resolve_wires(sharded.graph, &recipe.sums, options.ranks.sum_wire())
     } else {
         opened.graph.clone()
@@ -686,7 +686,7 @@ fn resolve_target(
     let recipe = build_recipe(options, Some(s.pins), None, args);
     let g = if parts.ranks() > 1 {
         let shares = recipe.pins.shares(&s.g);
-        let sharded = shard_mode(&s.g, parts, &shares, options.ranks.moe_tp())?;
+        let sharded = shard_mode(&s.g, parts, &shares, options.ranks.moe())?;
         resolve_wires(sharded.graph, &recipe.sums, options.ranks.sum_wire())
     } else {
         s.g

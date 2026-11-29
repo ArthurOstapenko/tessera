@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use tessera_graph::{
-    DType, DimExpr, DimName, Graph, Lower, Mask, Node, NodeId, Numerics, Op, Parts, PathSeg,
+    DType, DimExpr, DimName, Graph, Lower, Mask, Node, NodeId, Numerics, Op, Outer, Parts, PathSeg,
     Placement, Row, Select, Shape, Size, Stage, View,
 };
 use tessera_mem::Tensor;
@@ -279,6 +279,14 @@ fn weight(w: &Tensor) -> Result<Tensor, Error> {
     }
 }
 
+/// Rank `r`'s group `(ep, tp_rank, ep_rank)` in `parts`.
+fn group_of(parts: &Parts, tp: u32, r: usize) -> Result<(usize, usize, usize), Error> {
+    parts.group(tp, r).ok_or_else(|| {
+        let msg = format!("group tp {tp} does not fit {:?}", parts.0);
+        Error::Mismatch(msg)
+    })
+}
+
 /// Rank `r`'s part of a weight. Whole ones are borrowed.
 fn share<'w>(
     w: &'w Tensor,
@@ -286,11 +294,28 @@ fn share<'w>(
     r: usize,
     parts: &Parts,
 ) -> Result<Cow<'w, Tensor>, Error> {
-    let Placement::Split { axis } = placement else {
-        return Ok(Cow::Borrowed(w));
-    };
-    let (first, count) = part(parts, axis, w.shape[axis as usize], r)?;
-    Ok(Cow::Owned(slice(w, axis as usize, first, count)))
+    match placement {
+        Placement::Split { axis } => {
+            let (first, count) = part(parts, axis, w.shape[axis as usize], r)?;
+            Ok(Cow::Owned(slice(w, axis as usize, first, count)))
+        }
+        Placement::Group { axis, tp, outer } => {
+            let (ep, tp_rank, ep_rank) = group_of(parts, tp, r)?;
+            let mut cur = Cow::Borrowed(w);
+            if outer == Outer::Split {
+                let (first, count) = part(&Parts::even(ep), 0, cur.shape[0], ep_rank)?;
+                cur = Cow::Owned(slice(&cur, 0, first, count));
+            }
+            let (first, count) = part(
+                &Parts::even(tp as usize),
+                axis,
+                cur.shape[axis as usize],
+                tp_rank,
+            )?;
+            Ok(Cow::Owned(slice(&cur, axis as usize, first, count)))
+        }
+        _ => Ok(Cow::Borrowed(w)),
+    }
 }
 
 /// Sums parts in rank order, each rounded to any wire.
@@ -454,6 +479,21 @@ fn run_on(
                 want[axis as usize] = part(parts, axis, whole[axis as usize], r)?.1;
             }
         }
+        if let Placement::Group { axis, tp, outer } = n.ty.placement {
+            for (r, want) in wants.iter_mut().enumerate() {
+                let (ep, tp_rank, ep_rank) = group_of(parts, tp, r)?;
+                if outer == Outer::Split {
+                    want[0] = part(&Parts::even(ep), 0, whole[0], ep_rank)?.1;
+                }
+                want[axis as usize] = part(
+                    &Parts::even(tp as usize),
+                    axis,
+                    whole[axis as usize],
+                    tp_rank,
+                )?
+                .1;
+            }
+        }
         if let Placement::Owned { axis } = n.ty.placement {
             for (r, want) in wants.iter_mut().enumerate() {
                 want[axis as usize] = parts.rows(whole[axis as usize], r).1;
@@ -596,12 +636,18 @@ fn run_on(
 fn first_row(g: &Graph, n: &Node, sizes: &Sizes, parts: &Parts, r: usize) -> Result<usize, Error> {
     let table = n.args.first().map(|a| g.node(*a));
     match table {
-        Some(t)
-            if matches!(n.op, Op::Select(Select::Gather))
-                && t.ty.placement == Placement::Split { axis: 0 } =>
-        {
-            Ok(part(parts, 0, sizes.shape(&t.ty.shape)?[0], r)?.0)
-        }
+        Some(t) if matches!(n.op, Op::Select(Select::Gather)) => match t.ty.placement {
+            Placement::Split { axis: 0 } => Ok(part(parts, 0, sizes.shape(&t.ty.shape)?[0], r)?.0),
+            Placement::Group {
+                tp,
+                outer: Outer::Split,
+                ..
+            } => {
+                let (ep, _, ep_rank) = group_of(parts, tp, r)?;
+                Ok(part(&Parts::even(ep), 0, sizes.shape(&t.ty.shape)?[0], ep_rank)?.0)
+            }
+            _ => Ok(0),
+        },
         _ => Ok(0),
     }
 }

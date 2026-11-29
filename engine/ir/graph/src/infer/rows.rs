@@ -3,7 +3,7 @@
 use crate::dims::{Dim, DimExpr, Shape};
 use crate::infer::{ErrorKind, TypeError, finite, front, need, poly, same_shape, side};
 use crate::stages::{Check, Place, Stage, Takes};
-use crate::types::{DType, Placement, TensorType};
+use crate::types::{DType, Outer, Placement, TensorType};
 
 /// Integer positions lead the rows of `x`, on every rank.
 fn positions(
@@ -23,7 +23,7 @@ fn positions(
     let last = x.rank() as u32 - 1;
     let placed = pos.placement == Placement::Replicated
         && match p {
-            Placement::Split { axis } => axis != last,
+            Placement::Split { axis } | Placement::Group { axis, .. } => axis != last,
             Placement::Owned { axis } => axis == 0 && axis != last,
             _ => true,
         };
@@ -75,7 +75,11 @@ fn mrope_axes(
         format!("axes must be integers, got {:?}", pos.dtype)
     })?;
     let last = x.rank() as u32 - 1;
-    let placed = pos.placement == Placement::Replicated && p != Placement::Split { axis: last };
+    let placed = pos.placement == Placement::Replicated
+        && !matches!(
+            p,
+            Placement::Split { axis } | Placement::Group { axis, .. } if axis == last
+        );
     need(placed, ErrorKind::Placement, || {
         format!("{p:?} rows cannot follow {:?} axes", pos.placement)
     })
@@ -253,9 +257,24 @@ fn place(
             combine(rule == Place::Sum, s, p, o.placement, x.rank() - o.rank())
         }
         Place::Replicated => nonlinear(p == Placement::Replicated),
-        Place::Nonlinear(keeps_zero) => {
-            nonlinear(p != Placement::Partial && (p != Placement::Routed || keeps_zero))
-        }
+        Place::Nonlinear(keeps_zero) => nonlinear(
+            p != Placement::Partial
+                && !matches!(
+                    p,
+                    Placement::Group {
+                        outer: Outer::Split,
+                        ..
+                    }
+                )
+                && (!matches!(
+                    p,
+                    Placement::Routed
+                        | Placement::Group {
+                            outer: Outer::Routed,
+                            ..
+                        }
+                ) || keeps_zero),
+        ),
         Place::Reduce | Place::Gather | Place::Scatter | Place::Join | Place::Own => Ok(crossed),
     }
 }
@@ -295,6 +314,37 @@ fn combine(
         (Owned { axis }, Replicated) if (axis as usize) < lead => Ok(Owned { axis }),
         (Owned { axis: a }, Owned { axis: b }) if b + lead as u32 == a => Ok(Owned { axis: a }),
         (_, Owned { .. }) | (Owned { .. }, _) => Err(clash()),
+        (
+            Group {
+                axis: a,
+                tp: t1,
+                outer: o1,
+            },
+            Group {
+                axis: b,
+                tp: t2,
+                outer: o2,
+            },
+        ) if t1 == t2 && b + lead as u32 == a => match (o1, o2) {
+            (Outer::Routed, Outer::Routed) => Ok(p),
+            (Outer::Routed, Outer::Replicated) | (Outer::Replicated, Outer::Routed) if !sum => {
+                Ok(Group {
+                    axis: a,
+                    tp: t1,
+                    outer: Outer::Routed,
+                })
+            }
+            (Outer::Replicated, Outer::Replicated) => Ok(p),
+            _ => Err(clash()),
+        },
+        (Group { axis, outer, .. }, Replicated)
+            if (axis as usize) < lead
+                && outer != Outer::Split
+                && (outer != Outer::Routed || !sum) =>
+        {
+            Ok(p)
+        }
+        (_, Group { .. }) | (Group { .. }, _) => Err(clash()),
         (a, b) if shift(b, lead) == a && a != Partial => Ok(a),
         (Split { axis }, Replicated) if (axis as usize) < lead => Ok(p),
         _ => Err(clash()),
@@ -330,9 +380,12 @@ fn collapse(axis: u32, x: &TensorType) -> Result<TensorType, TypeError> {
         format!("no axis {axis} in {}", x.shape)
     })?;
     need(
-        !matches!(x.placement, Placement::Owned { .. }),
+        !matches!(
+            x.placement,
+            Placement::Owned { .. } | Placement::Group { .. }
+        ),
         ErrorKind::Placement,
-        || "a mean cannot read owned rows".into(),
+        || "a mean cannot read owned or grouped rows".into(),
     )?;
     let mut shape = x.shape.0.clone();
     shape.remove(axis as usize);
@@ -380,8 +433,14 @@ fn blocks(dims: &[Dim], width: &DimExpr, block: u32) -> Result<bool, TypeError> 
 fn whole(p: Placement, last: u32, s: &Stage) -> Result<(), TypeError> {
     let ok = match p {
         Placement::Replicated => true,
-        Placement::Split { axis } | Placement::Owned { axis } => axis < last,
-        Placement::Partial | Placement::Routed => false,
+        Placement::Split { axis }
+        | Placement::Owned { axis }
+        | Placement::Group {
+            axis,
+            outer: Outer::Replicated,
+            ..
+        } => axis < last,
+        Placement::Partial | Placement::Routed | Placement::Group { .. } => false,
     };
     need(ok, ErrorKind::Placement, || {
         format!("{s:?} needs whole rows, got {p:?}")

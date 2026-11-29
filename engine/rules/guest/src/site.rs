@@ -237,6 +237,9 @@ pub struct Input {
     /// This rank's part: axis, first, count, whole.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share: Option<[usize; 4]>,
+    /// Axis-0 cut `(first, count, whole)` for 2D splits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer: Option<[usize; 3]>,
     /// A rotated weight: the lengths of `suh` and `svh`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parts: Option<[usize; 2]>,

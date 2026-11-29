@@ -71,9 +71,13 @@ fn width(codes: &[Found]) -> Option<[u32; 2]> {
 /// Experts this rank holds: first and count.
 fn held(w: &Weights, experts: usize, ffn: usize) -> Option<[usize; 2]> {
     let share = |field: &str| w.get(field)?.share;
-    let whole_but =
-        |split: &[&str]| (ROUTED.iter()).all(|f| split.contains(f) || share(f).is_none());
-    if whole_but(&CODES) {
+    let outer = |field: &str| w.get(field)?.outer;
+    let whole_but = |split: &[&str]| {
+        ROUTED
+            .iter()
+            .all(|f| split.contains(f) || (share(f).is_none() && outer(f).is_none()))
+    };
+    if whole_but(&CODES) && CODES.iter().all(|f| outer(f).is_none()) {
         return match same(CODES.map(share))? {
             None => Some([0, experts]),
             Some([0, first, count, whole]) if whole == experts => Some([first, count]),
@@ -83,9 +87,19 @@ fn held(w: &Weights, experts: usize, ffn: usize) -> Option<[usize; 2]> {
     let Some([1, first, count, whole]) = share("gate") else {
         return None;
     };
-    let same = |field: &str, axis: usize| share(field) == Some([axis, first, count, whole]);
-    let cut = INNER[..5].iter().all(|f| same(f, 1)) && same("down", 2);
-    (whole_but(&INNER) && count == ffn && cut).then_some([0, experts])
+    let same_inner = |field: &str, axis: usize| share(field) == Some([axis, first, count, whole]);
+    let cut = INNER[..5].iter().all(|f| same_inner(f, 1)) && same_inner("down", 2);
+    let no_scale_outer = ["gate_sv", "up_sv", "down_su"]
+        .iter()
+        .all(|f| outer(f).is_none());
+    if !(whole_but(&INNER) && count == ffn && cut && no_scale_outer) {
+        return None;
+    }
+    match same(CODES.map(outer))? {
+        None => Some([0, experts]),
+        Some([e_first, e_count, e_whole]) if e_whole == experts => Some([e_first, e_count]),
+        Some(_) => None,
+    }
 }
 
 /// Route+plan, fc1, fc2, then finish over a routed block.

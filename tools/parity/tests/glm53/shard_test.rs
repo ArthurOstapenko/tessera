@@ -1,8 +1,8 @@
 //! The GLM step graph over ranks matches one rank.
 
-use tessera_graph::{Parts, PathSeg, Placement};
+use tessera_graph::{MoeShard, Outer, Parts, PathSeg, Placement};
 use tessera_models::mla::{RotatedMoe, stepper};
-use tessera_parity::step_ranks;
+use tessera_parity::{step_ranks, step_ranks_moe};
 
 /// Two heads split over two ranks, not four.
 #[test]
@@ -39,5 +39,44 @@ fn step_over_ranks() {
         assert_eq!(sets.filter(|w| w.ty.placement == split).count(), 6);
         let kept = &sharded.graph.kept;
         assert!(kept.iter().all(|k| k.placement == Placement::Replicated));
+    }
+}
+
+/// 2D TP=2 x EP=2 over four ranks matches one rank.
+#[test]
+fn grid_over_ranks() {
+    let mut c = tessera_models::mla::Config::glm53_small();
+    c.stack.heads = 4;
+    c.stack.ffn = 512;
+    let g = stepper::<RotatedMoe>(&c);
+    let sharded = step_ranks_moe(&g, &Parts::even(4), MoeShard::Grid(2));
+    for w in &sharded.graph.weights {
+        let Some(PathSeg::Field(name)) = w.path.last() else {
+            continue;
+        };
+        let routed = w.path.iter().any(|s| *s == PathSeg::Field("moe".into()))
+            && !w.path.iter().any(|s| *s == PathSeg::Field("shared".into()));
+        if !routed {
+            continue;
+        }
+        let want = match name.as_str() {
+            "gate" | "up" => Placement::Group {
+                axis: 1,
+                tp: 2,
+                outer: Outer::Split,
+            },
+            "down" => Placement::Group {
+                axis: 2,
+                tp: 2,
+                outer: Outer::Split,
+            },
+            "gate_sv" | "up_sv" | "down_su" => Placement::Group {
+                axis: 1,
+                tp: 2,
+                outer: Outer::Replicated,
+            },
+            _ => Placement::Replicated,
+        };
+        assert_eq!(w.ty.placement, want, "{:?}", w.path);
     }
 }

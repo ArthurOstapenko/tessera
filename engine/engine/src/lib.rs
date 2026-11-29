@@ -69,11 +69,14 @@ macro_rules! metric {
         $crate::settings::declare_metric!($($tt)*);
     };
 }
-pub use tessera_graph::{Bf16, DType, DimExpr, DimName, E4M3, F16, Graph, PathSeg, Shape};
+pub use tessera_graph::{
+    Bf16, DType, DimExpr, DimName, E4M3, F16, Graph, MoeShard, PathSeg, Shape,
+};
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
 pub use tessera_lower::{
-    Compute, Dtype, Filed, Knobs, Pick, Pins, Recipe, Settings, Site, Weight, form, kept_row_widths,
+    Compute, Dtype, Filed, Knobs, Pick, Pins, Recipe, Settings, Site, Weight, WeightShare, form,
+    kept_row_widths,
 };
 pub use tessera_mem::form as storage;
 pub use tessera_mem::{block, trellis};
@@ -479,8 +482,8 @@ impl Engine {
         Ok(())
     }
 
-    /// This rank's `(axis, first, count)` slice of `at`, if split.
-    pub fn share(&self, at: u32) -> Option<(u32, usize, usize)> {
+    /// This rank's slice of `at`, if split.
+    pub fn share(&self, at: u32) -> Option<WeightShare> {
         if self.runner.base().has_extra_weight(at) {
             return None;
         }

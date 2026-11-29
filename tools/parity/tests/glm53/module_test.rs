@@ -6,8 +6,7 @@ use tessera_engine::Engine;
 use tessera_engine::wasm::Module;
 use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_graph::DimName::{Context, Hidden, Picks, Rows, Segments, Seqs};
-use tessera_graph::Parts;
-use tessera_graph::{Composite, F16};
+use tessera_graph::{Composite, F16, MoeShard, Parts};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Cluster, Device, Limits, Pins, Platform, Rule, Weight, lower};
@@ -67,7 +66,7 @@ struct Block {
 
 /// One routed block of `c` alone, over rows.
 fn block_of(c: &Config) -> Graph {
-    let rows = Dim::bounded(Rows, 16);
+    let rows = Dim::bounded(Rows, 64);
     let m = Model::new(c.dims().into_iter().chain([rows]).collect());
     let w: Block = tessera_trace::declare(&m);
     let ty = TensorType::new([Rows, Hidden], DType::F32);
@@ -171,31 +170,41 @@ fn takes_routed(book: &str, id: u32) {
 /// Each rank's plan takes its share of every routed block.
 #[test]
 fn module_takes_shards() {
-    for (ffn, tp) in [(256, false), (512, true)] {
+    for (ffn, ranks, moe) in [
+        (256, 2usize, MoeShard::Ep),
+        (512, 2, MoeShard::Tp),
+        (512, 4, MoeShard::Grid(2)),
+    ] {
         let mut c = small();
+        c.stack.heads = ranks as u64;
         c.stack.ffn = ffn;
         let step = stepper::<RotatedMoe>(&c);
-        let sharded = tessera_graph::shard_mode(&step, &Parts::even(2), &|_, _, _, _| true, tp)
-            .unwrap()
-            .graph
-            .wired(tessera_graph::DType::F32);
+        let sharded =
+            tessera_graph::shard_mode(&step, &Parts::even(ranks), &|_, _, _, _| true, moe)
+                .unwrap()
+                .graph
+                .wired(tessera_graph::DType::F32);
         let mut device = Device::default()
             .adding(rule())
             .pinned(pins("_mul1"))
             .favoring(NAME)
-            .zoned(Cluster::two("a", "b"))
-            .ranked(vec![0, 1]);
+            .zoned(Cluster::mesh(ranks, tessera_lower::ZoneKind::Gpu))
+            .ranked((0..ranks as u32).collect());
         device.platform = Platform::assumed(Limits::assumed());
         let routed = (c.stack.layers - c.dense_layers) as usize;
         let sizes = [(Seqs, 2), (Rows, ROWS as u64), (Context, 16)];
-        for rank in 0..2u32 {
+        for rank in 0..ranks as u32 {
             let plan = lower(&sharded, 0, &sizes, &device.clone().as_rank(rank)).unwrap();
             let planned = plan.steps.iter().filter(|s| s.kernel.name() == KERNELS[0]);
             let mut taken = 0;
             for step in planned {
                 let launches = step.launches();
                 let counts: Vec<u32> = launches[0].args.iter().filter_map(|a| a.u32()).collect();
-                let want = if tp { [0, 32] } else { [16 * rank, 16] };
+                let want = match moe {
+                    MoeShard::Tp => [0, 32],
+                    MoeShard::Ep => [16 * rank, 16],
+                    MoeShard::Grid(tp) => [16 * (rank / tp), 16],
+                };
                 assert_eq!(counts[5..], want);
                 taken += 1;
             }
@@ -249,20 +258,21 @@ fn module_reaches_engine() {
     }
 }
 
-const CASES: [(&str, bool, bool); 5] = [
-    ("", false, false),
-    ("_mul1", false, false),
-    ("_mul1", true, false),
-    ("_mul1", false, true),
-    ("_mul1", true, true),
+const CASES: [(&str, bool, usize, MoeShard); 6] = [
+    ("", false, 1, MoeShard::Ep),
+    ("_mul1", false, 1, MoeShard::Ep),
+    ("_mul1", true, 1, MoeShard::Ep),
+    ("_mul1", false, 2, MoeShard::Tp),
+    ("_mul1", true, 2, MoeShard::Tp),
+    ("_mul1", true, 4, MoeShard::Grid(2)),
 ];
 
 /// On a CUDA GPU alone: the kernel is CUDA text.
 #[test]
 fn module_matches_interp() {
     // The release stores its router as bf16.
-    for (book, bf16, tp) in CASES {
-        matches_interp(book, bf16, tp);
+    for (book, bf16, ranks, moe) in CASES {
+        matches_interp(book, bf16, ranks, moe);
     }
 }
 
@@ -273,9 +283,10 @@ fn bf16(v: f32) -> f32 {
 }
 
 /// The kernel against the interpreter, with codes in codebook `book`.
-fn matches_interp(book: &str, router_bf16: bool, tp: bool) {
+fn matches_interp(book: &str, router_bf16: bool, ranks: usize, moe: MoeShard) {
     let mut c = small();
-    if tp {
+    let split = ranks > 1;
+    if split {
         c.stack.hidden = 1024;
         c.stack.ffn = 512;
     }
@@ -301,18 +312,19 @@ fn matches_interp(book: &str, router_bf16: bool, tp: bool) {
     }
     let floats: Vec<Tensor> = stored.iter().map(|(t, _)| t.clone()).collect();
     let hidden = c.stack.hidden as usize;
-    let sharded = tp.then(|| {
-        tessera_graph::shard_mode(&g, &Parts::even(2), &|_, _, _, _| true, true)
+    let sharded = split.then(|| {
+        tessera_graph::shard_mode(&g, &Parts::even(ranks), &|_, _, _, _| true, moe)
             .unwrap()
             .graph
             .wired(tessera_graph::DType::F32)
     });
-    for &rows in if tp {
-        &[1usize, 8, 12][..]
-    } else {
-        &[ROWS][..]
-    } {
-        let gain = if tp { 0.25 } else { 1.0 };
+    let row_counts: &[usize] = match moe {
+        MoeShard::Grid(_) => &[1, 8, 64],
+        MoeShard::Tp if split => &[1, 8, 12],
+        _ => &[ROWS],
+    };
+    for &rows in row_counts {
+        let gain = if split { 0.25 } else { 1.0 };
         let x = Tensor::f32(
             vec![rows, hidden],
             (0..rows * hidden).map(|_| draws.draw() * gain).collect(),
@@ -325,9 +337,9 @@ fn matches_interp(book: &str, router_bf16: bool, tp: bool) {
             if let Some(ref sg) = sharded {
                 dev = dev
                     .favoring(NAME)
-                    .zoned(Cluster::two("a", "b"))
-                    .ranked(vec![0, 1]);
-                for r in 0..2u32 {
+                    .zoned(Cluster::mesh(ranks, tessera_lower::ZoneKind::Gpu))
+                    .ranked((0..ranks as u32).collect());
+                for r in 0..ranks as u32 {
                     plans.push(
                         lower(sg, 0, &[(Rows, rows as u64)], &dev.clone().as_rank(r)).unwrap(),
                     );
@@ -352,7 +364,7 @@ fn matches_interp(book: &str, router_bf16: bool, tp: bool) {
             let got = got.floats().unwrap();
             let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             let (off, cos) = (max_abs_diff(got, want) / scale, cosine_f32(got, want));
-            eprintln!("{book} tp={tp} rows={rows}: off {off:e} cos {cos}");
+            eprintln!("{book} moe={moe:?} rows={rows}: off {off:e} cos {cos}");
             assert!(off < 1e-3 && cos > 0.9999, "off {off:e} cos {cos}");
         }
     }

@@ -39,8 +39,8 @@ pub use tessera_platform::{Limits, Platform};
 pub use tessera_sim::{Cluster, Fit, Link, Zone, ZoneKind};
 pub use tessera_steps::{
     Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, Launch, Loaded,
-    Needs, Output, PEEK, Plan, Resident, Shape, Share, Slot, Source, Step, ToArg, define_prefix,
-    kernel_identity, load_key, prefixed, small, source,
+    Needs, Output, PEEK, Plan, Resident, Shape, Share, Slot, Source, Step, ToArg, WeightShare,
+    define_prefix, kernel_identity, load_key, prefixed, small, source,
 };
 pub use tessera_work::{Load, Ops};
 pub use tree::{RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring};

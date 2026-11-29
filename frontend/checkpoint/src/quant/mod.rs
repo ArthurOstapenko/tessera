@@ -760,6 +760,18 @@ impl Offer for Quant {
             .unwrap_or(all))
     }
 
+    fn packed_axes(
+        &self,
+        name: &str,
+        axis0: (usize, usize),
+        inner: (u32, usize, usize),
+    ) -> Result<Vec<u8>, Error> {
+        if self.recipes.contains_key(name) {
+            return self.packed(name);
+        }
+        self.shards.packed_axes(name, axis0, inner)
+    }
+
     fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {
         self.shards.i64s(name)
     }

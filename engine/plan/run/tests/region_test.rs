@@ -247,6 +247,7 @@ fn sharded_validates_mixed_trellis() {
         count: 2,
         whole: 4,
         inner: 128 * 128,
+        outer_axis: None,
     };
     let (mut whole, offsets) = alloc_mixed(128, 128, 1, &[3, 2, 4, 2]);
     for (m, &off) in offsets.iter().enumerate() {

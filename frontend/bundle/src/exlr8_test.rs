@@ -108,7 +108,7 @@ struct Ints(HashMap<String, Vec<i64>>);
 impl Stream for Ints {
     fn stream(
         &self,
-        _: &dyn Fn(u32) -> Option<(u32, usize, usize)>,
+        _: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
         _: &mut dyn FnMut(u32, Weight) -> Result<()>,
     ) -> Result<()> {
         Ok(())

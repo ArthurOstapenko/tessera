@@ -87,6 +87,16 @@ pub trait Offer: Send + Sync {
         }
         self.packed(name)
     }
+    /// One rank's 2D slice of a packed tensor.
+    fn packed_axes(
+        &self,
+        name: &str,
+        axis0: (usize, usize),
+        inner: (u32, usize, usize),
+    ) -> Result<Vec<u8>, Error> {
+        let _ = (axis0, inner);
+        self.packed(name)
+    }
     /// Checkpoint path, folder or URL, if known.
     fn origin(&self) -> Option<String> {
         None

@@ -189,6 +189,11 @@ impl Input {
 
     /// The whole size of `axis`, from share or shape.
     pub fn whole(&self, axis: usize) -> usize {
+        if axis == 0
+            && let Some([_, _, w]) = self.outer
+        {
+            return w;
+        }
         match self.share {
             Some([a, _, _, w]) if a == axis => w,
             _ => self.shape[axis],

@@ -15,8 +15,8 @@ pub use own::{kept_row_widths, sliding_ring};
 use std::collections::HashMap;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{
-    Composite, DType, DimName, Graph, Lower, NodeId, Op, Parts, Pin, Placement, Region, Role,
-    Shape, Stage, View,
+    Composite, DType, DimName, Graph, Lower, NodeId, Op, Outer, Parts, Pin, Placement, Region,
+    Role, Shape, Stage, View,
 };
 
 /// Max rows per launch a sliding ring reserves.
@@ -458,6 +458,48 @@ impl<'a> Tree<'a> {
                     count,
                     whole,
                     inner,
+                    outer_axis: None,
+                });
+            } else if let Placement::Group { axis, tp, outer } = n.ty.placement
+                && ranks > 1
+            {
+                let a = axis as usize;
+                let bad = |ax| {
+                    Error::from(Size::Split {
+                        axis: ax,
+                        shape: n.ty.shape.clone(),
+                        parts: parts.clone(),
+                    })
+                };
+                let (ep, tp_rank, ep_rank) =
+                    parts.group(tp, rank as usize).ok_or_else(|| bad(a))?;
+                let whole = extents[a].most();
+                let fixed = extents[a] == Extent::Fixed(whole);
+                let (first, count) = Parts::even(tp as usize)
+                    .part(whole, tp_rank)
+                    .filter(|_| fixed)
+                    .ok_or_else(|| bad(a))?;
+                extents[a] = Extent::Fixed(count);
+                let outer_axis = if outer == Outer::Split {
+                    let whole0 = extents[0].most();
+                    let fixed0 = extents[0] == Extent::Fixed(whole0);
+                    let (first0, count0) = Parts::even(ep)
+                        .part(whole0, ep_rank)
+                        .filter(|_| fixed0)
+                        .ok_or_else(|| bad(0))?;
+                    extents[0] = Extent::Fixed(count0);
+                    Some([first0, count0, whole0])
+                } else {
+                    None
+                };
+                let inner = extents[a + 1..].iter().map(Extent::most).product();
+                share = Some(Share {
+                    axis,
+                    first,
+                    count,
+                    whole,
+                    inner,
+                    outer_axis,
                 });
             }
             own::own_extents(n, &mut extents, parts, rank)?;

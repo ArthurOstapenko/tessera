@@ -75,7 +75,7 @@ fn stages(model: &Model, pass: &Pass) -> El {
         ),
         format!(
             "Shard: {added} sums added, {} weights split by rows or columns, {} kept whole.",
-            split(|p| matches!(p, Placement::Split { .. })),
+            split(|p| matches!(p, Placement::Split { .. } | Placement::Group { .. })),
             split(|p| *p == Placement::Replicated)
         ),
         format!(

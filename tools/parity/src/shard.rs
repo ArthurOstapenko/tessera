@@ -1,7 +1,7 @@
 //! The small graph over two ranks matches one rank.
 
 use super::{Spec, host, runs};
-use tessera_graph::{Graph, Parts, Placement, Sharded, own_rows, shard};
+use tessera_graph::{Graph, MoeShard, Parts, Placement, Sharded, own_rows, shard, shard_mode};
 use tessera_interp::{Tensor, run, run_parts, run_ranks};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Cluster, Device, Link, View, Weight, lower};
@@ -145,7 +145,12 @@ fn check_plans(
 
 /// A step graph over `parts` matches one rank's logits.
 pub fn step_ranks(g: &Graph, parts: &Parts) -> Sharded {
-    let mut sharded = shard(g, parts).unwrap();
+    step_ranks_moe(g, parts, MoeShard::Ep)
+}
+
+/// As `step_ranks`, choosing how routed experts split.
+pub fn step_ranks_moe(g: &Graph, parts: &Parts, moe: MoeShard) -> Sharded {
+    let mut sharded = shard_mode(g, parts, &|_, _, _, _| true, moe).unwrap();
     sharded.graph = sharded.graph.wired(tessera_graph::DType::F32);
     let mut noise = Noise(7);
     let sizes = [(Seqs, 1), (Context, 8)];

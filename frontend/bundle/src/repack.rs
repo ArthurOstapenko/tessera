@@ -91,7 +91,7 @@ pub(crate) struct Streamed {
 impl Stream for Streamed {
     fn stream(
         &self,
-        shares: &dyn Fn(u32) -> Option<(u32, usize, usize)>,
+        shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
         take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         stream(
@@ -111,7 +111,7 @@ pub(crate) fn stream(
     offer: &dyn Offer,
     rules: &[Rule],
     pins: &Pins,
-    shares: &dyn Fn(u32) -> Option<(u32, usize, usize)>,
+    shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
     take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     numbered(graph, offer, &[rules], shares, &mut |at, w| {
@@ -486,7 +486,7 @@ impl Source<'_> {
 pub(crate) fn repack_weight(
     w: Weight,
     dims: Option<[usize; 2]>,
-    share: Option<(u32, usize, usize)>,
+    share: Option<tessera_engine::WeightShare>,
     target: &'static dyn Load,
 ) -> Result<Weight, Failure> {
     if !target.packs() {
@@ -507,8 +507,8 @@ pub(crate) fn repack_weight(
         return Ok(held);
     };
     let (r0, r_cnt, c0, c_cnt) = match share {
-        Some((0, first, count)) => (first, count, 0, cols),
-        Some((1, first, count)) => (0, rows, first, count),
+        Some(s) if s.outer.is_none() && s.axis == 0 => (s.first, s.count, 0, cols),
+        Some(s) if s.outer.is_none() && s.axis == 1 => (0, rows, s.first, s.count),
         _ => (0, rows, 0, cols),
     };
     let (src, len_elems) = match &held {

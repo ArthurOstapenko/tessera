@@ -74,14 +74,14 @@ impl Coded {
         if rows == 0 || x_rows == 0 || !rows.is_multiple_of(x_rows) {
             return None;
         }
-        let share = tree.share(codes).filter(|s| s.axis == 0);
+        let first = tree.share(codes).and_then(|s| s.first_axis0()).unwrap_or(0);
         let site = Self {
             rows,
             n,
             k,
             count,
             repeat: rows / x_rows,
-            first: share.map_or(0, |s| s.first),
+            first,
             turned,
             post: 0,
             form: tree.node(codes).form,
@@ -104,7 +104,7 @@ impl Coded {
         let scale = |t: T, width: usize| {
             let node = tree.node(t);
             tree.leaf(t)
-                && tree.share(t).is_none_or(|s| s.axis != 0)
+                && tree.share(t).is_none_or(|s| s.first_axis0().is_none())
                 && node.shape.len() == 2
                 && node.shape[1] == width
                 && node.shape[0] >= site.first + site.count

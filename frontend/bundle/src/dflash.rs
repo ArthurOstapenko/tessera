@@ -26,7 +26,7 @@ pub(crate) struct DraftWeights {
 impl Stream for DraftWeights {
     fn stream(
         &self,
-        shares: &dyn Fn(u32) -> Option<(u32, usize, usize)>,
+        shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
         take: &mut dyn FnMut(u32, Weight) -> Result<()>,
     ) -> Result<()> {
         let combined = Overlay::new(self.draft.as_ref(), self.target.as_ref());
@@ -205,6 +205,18 @@ impl Offer for Overlay<'_> {
             return self.packed(name);
         }
         self.source(name).packed_axis(name, axis, range)
+    }
+
+    fn packed_axes(
+        &self,
+        name: &str,
+        axis0: (usize, usize),
+        inner: (u32, usize, usize),
+    ) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {
+        if self.stacked.contains_key(name) {
+            return self.packed(name);
+        }
+        self.source(name).packed_axes(name, axis0, inner)
     }
 
     fn origin(&self) -> Option<String> {

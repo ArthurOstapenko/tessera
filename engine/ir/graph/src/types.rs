@@ -45,6 +45,17 @@ impl DType {
     }
 }
 
+/// How a subgroup-split tensor lies across groups.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outer {
+    /// Whole across every group.
+    Replicated,
+    /// Split on axis 0 across groups.
+    Split,
+    /// Each row lives in one group. Others hold zeros.
+    Routed,
+}
+
 /// How a tensor lies across ranks after sharding.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
@@ -60,6 +71,12 @@ pub enum Placement {
     /// Each rank holds only its share of this axis.
     Owned {
         axis: u32,
+    },
+    /// Split along `axis` across `tp`-rank groups.
+    Group {
+        axis: u32,
+        tp: u32,
+        outer: Outer,
     },
 }
 

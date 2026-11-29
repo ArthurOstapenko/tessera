@@ -157,9 +157,42 @@ pub struct Share {
     /// The axis's whole length, and the elements after it.
     pub whole: usize,
     pub inner: usize,
+    /// Axis-0 `(first, count, whole)` when split on two axes.
+    pub outer_axis: Option<[usize; 3]>,
+}
+
+/// One weight's slice on a rank, one or two axes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeightShare {
+    pub axis: u32,
+    pub first: usize,
+    pub count: usize,
+    /// Axis-0 `(first, count)` when also split on axis 0.
+    pub outer: Option<(usize, usize)>,
+}
+
+impl WeightShare {
+    /// A slice along one `axis`.
+    pub fn axis(axis: u32, first: usize, count: usize) -> Self {
+        Self {
+            axis,
+            first,
+            count,
+            outer: None,
+        }
+    }
 }
 
 impl Share {
+    /// First index along axis 0 when split on axis 0.
+    pub fn first_axis0(&self) -> Option<usize> {
+        if self.axis == 0 {
+            Some(self.first)
+        } else {
+            self.outer_axis.map(|[first, _, _]| first)
+        }
+    }
+
     /// Elements before the split axis for `slot_len`.
     pub fn outer(&self, slot_len: usize) -> Option<usize> {
         let step = self.count.checked_mul(self.inner)?;
@@ -172,19 +205,41 @@ impl Share {
         let axis = self.axis as usize;
         if axis < dims && axes[axis] == self.count {
             axes[axis] = self.whole;
+            if let Some([_, count0, whole0]) = self.outer_axis {
+                if dims == 0 || axes[0] != count0 {
+                    return None;
+                }
+                axes[0] = whole0;
+            }
             return Some((axes, dims));
         }
-        let whole_len = self
-            .outer(slot.len)?
-            .checked_mul(self.whole)?
-            .checked_mul(self.inner)?;
+        let outer = self.outer(slot.len)?;
+        let outer = match self.outer_axis {
+            Some([_, count0, whole0]) => {
+                (count0 > 0 && outer.is_multiple_of(count0)).then(|| outer / count0 * whole0)?
+            }
+            None => outer,
+        };
+        let whole_len = outer.checked_mul(self.whole)?.checked_mul(self.inner)?;
         Some(([whole_len, 0, 0, 0], 1))
     }
 
     /// This rank's part of `bytes`, packed as `form`.
     pub fn of(&self, form: &dyn tessera_mem::form::Form, bytes: &[u8]) -> Option<Vec<u8>> {
+        let total = form.count(bytes)?;
+        if let Some([first0, count0, whole0]) = self.outer_axis {
+            let per0 = (whole0 > 0 && total.is_multiple_of(whole0)).then(|| total / whole0)?;
+            let mid = form.share(bytes, [1, whole0, per0], [first0, count0])?;
+            let step = self.whole.checked_mul(self.inner)?.max(1);
+            let outer = count0.checked_mul(per0)? / step;
+            return form.share(
+                &mid,
+                [outer, self.whole, self.inner],
+                [self.first, self.count],
+            );
+        }
         let step = self.whole.checked_mul(self.inner)?.max(1);
-        let outer = form.count(bytes)? / step;
+        let outer = total / step;
         form.share(
             bytes,
             [outer, self.whole, self.inner],
@@ -200,6 +255,16 @@ impl Share {
         slot_len: usize,
     ) -> Option<Vec<u8>> {
         let outer = self.outer(slot_len)?;
+        if let Some([first0, count0, whole0]) = self.outer_axis {
+            let per_outer = (count0 > 0 && outer.is_multiple_of(count0)).then(|| outer / count0)?;
+            let per0 = per_outer.checked_mul(self.whole)?.checked_mul(self.inner)?;
+            let mid = form.share(bytes, [1, whole0, per0], [first0, count0])?;
+            return form.share(
+                &mid,
+                [outer, self.whole, self.inner],
+                [self.first, self.count],
+            );
+        }
         form.share(
             bytes,
             [outer, self.whole, self.inner],
@@ -284,17 +349,22 @@ impl Plan {
         IDS.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// This rank's `(axis, first, count)` slice of `weight`, if split.
-    pub fn share(&self, weight: u32) -> Option<(u32, usize, usize)> {
+    /// This rank's slice of `weight`, if split.
+    pub fn share(&self, weight: u32) -> Option<WeightShare> {
         let l = self.weights.iter().find(|l| l.weight == weight)?;
         let s = l.share.filter(|_| l.part.is_none())?;
-        Some((s.axis, s.first, s.count))
+        Some(WeightShare {
+            axis: s.axis,
+            first: s.first,
+            count: s.count,
+            outer: s.outer_axis.map(|[f, c, _]| (f, c)),
+        })
     }
 
     /// This rank's first-axis rows of `weight`, if split there.
     pub fn rows(&self, weight: u32) -> Option<(usize, usize)> {
-        let (axis, first, count) = self.share(weight)?;
-        (axis == 0).then_some((first, count))
+        let s = self.share(weight)?;
+        (s.axis == 0 && s.outer.is_none()).then_some((s.first, s.count))
     }
 
     /// The steps every launch runs.

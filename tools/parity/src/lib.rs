@@ -13,7 +13,7 @@ pub use golden::{Case, Check, Compare, Golden, LOGITS, Reference, Tolerance, gol
 pub use golden::{pulled, tensor, turn, unit};
 pub use gpu::gpu;
 pub use resident::{launches, rank_plan, taken};
-pub use shard::{pair, shards, step_ranks};
+pub use shard::{pair, shards, step_ranks, step_ranks_moe};
 pub use step::steps;
 
 use tessera_bundle::names::{repo, resolve};

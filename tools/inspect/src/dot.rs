@@ -113,7 +113,7 @@ fn type_label(ty: &TensorType) -> String {
 fn fill(ty: &TensorType, added: bool) -> &'static str {
     match (added, ty.placement) {
         (true, _) => "#f4a6a6",
-        (_, Placement::Split { .. }) => "#a8d0f0",
+        (_, Placement::Split { .. } | Placement::Group { .. }) => "#a8d0f0",
         (_, Placement::Partial) => "#f6c88a",
         (_, Placement::Routed) => "#d4b3e8",
         (_, Placement::Owned { .. }) => "#b8e0b0",

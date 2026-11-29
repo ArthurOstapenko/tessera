@@ -36,7 +36,7 @@ use tessera_engine::hf::MODEL_TYPE;
 use tessera_engine::keys::{At, Keys, Offered};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::wasm::Module;
-use tessera_engine::{DimName, Graph, Pins, PleConfig, Steps, Tensor, Weight};
+use tessera_engine::{DimName, Graph, Pins, PleConfig, Steps, Tensor, Weight, WeightShare};
 use tessera_tokenize::hf::Hf;
 
 /// One id or a list, the `generation_config.json` shape.
@@ -59,7 +59,7 @@ pub trait Stream {
     /// Each weight in graph order, cut to `shares` where possible.
     fn stream(
         &self,
-        shares: &dyn Fn(u32) -> Option<(u32, usize, usize)>,
+        shares: &dyn Fn(u32) -> Option<WeightShare>,
         take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
     ) -> Result<(), Failure>;
 
@@ -90,13 +90,13 @@ impl Weights {
         rows: impl Fn(u32) -> Option<(usize, usize)>,
         take: impl FnMut(u32, &Weight) -> Result<(), E>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.each_share(|at| rows(at).map(|(f, c)| (0, f, c)), take)
+        self.each_share(|at| rows(at).map(|(f, c)| WeightShare::axis(0, f, c)), take)
     }
 
     /// As `each`. Streams read only the kept share slice.
     pub fn each_share<E: Into<Box<dyn Error + Send + Sync>>>(
         &self,
-        shares: impl Fn(u32) -> Option<(u32, usize, usize)>,
+        shares: impl Fn(u32) -> Option<WeightShare>,
         mut take: impl FnMut(u32, &Weight) -> Result<(), E>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         match self {
@@ -117,7 +117,7 @@ impl Weights {
         &self,
         progress: &Progress,
         count: u32,
-        shares: impl Fn(u32) -> Option<(u32, usize, usize)>,
+        shares: impl Fn(u32) -> Option<WeightShare>,
         mut take: impl FnMut(u32, &Weight) -> Result<(), E>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let step = progress.step("weights", Unit::Items, Some(count.into()));
@@ -326,7 +326,7 @@ fn load_claim(
     slice: &tessera_checkpoint::Slice,
     c: &names::Claim,
     at: usize,
-    share: Option<(u32, usize, usize)>,
+    share: Option<WeightShare>,
 ) -> Result<Loaded, Failure> {
     let w = &graph.weights[at];
     let axis = |e: &tessera_engine::DimExpr| e.value(&graph.dims, &|_| None).map(|n| n as usize);
@@ -337,9 +337,10 @@ fn load_claim(
         _ if !c.parts.is_empty() => stacked_raw(offer, slice.stored, &c.parts, shape)?,
         (true, Some(rows)) => RawData::Packed(offer.packed_rows(&c.name, rows)?),
         (true, None) => match (share, offer.filed(&c.name)) {
-            (Some((ax, first, count)), None) => {
-                RawData::Packed(offer.packed_axis(&c.name, ax, (first, count))?)
-            }
+            (Some(s), None) => RawData::Packed(match s.outer {
+                Some(outer) => offer.packed_axes(&c.name, outer, (s.axis, s.first, s.count))?,
+                None => offer.packed_axis(&c.name, s.axis, (s.first, s.count))?,
+            }),
             (_, Some(file)) => RawData::Filed(file),
             (None, None) => RawData::Packed(offer.packed(&c.name)?),
         },
@@ -354,7 +355,7 @@ pub(crate) fn pull_raw(
     offer: &dyn Offer,
     layers: u64,
     rules: &[&[Rule]],
-    shares: &dyn Fn(u32) -> Option<(u32, usize, usize)>,
+    shares: &dyn Fn(u32) -> Option<WeightShare>,
 ) -> Result<(Vec<Loaded>, Pins), Failure> {
     let slices = offer.slices();
     let claims = names::resolve_offer(graph, offer, &slices, rules)?;
@@ -409,7 +410,7 @@ pub(crate) fn pull_shared(
     offer: &dyn Offer,
     layers: u64,
     rules: &[&[Rule]],
-    shares: &dyn Fn(u32) -> Option<(u32, usize, usize)>,
+    shares: &dyn Fn(u32) -> Option<WeightShare>,
 ) -> Result<(Vec<Weight>, Pins), Box<dyn Error + Send + Sync>> {
     let (loaded, pins) = pull_raw(graph, offer, layers, rules, shares)?;
     let weights = loaded.into_iter().map(Loaded::into_weight).collect();
@@ -458,7 +459,7 @@ pub(crate) fn numbered(
     graph: &Graph,
     offer: &dyn Offer,
     rules: &[&[Rule]],
-    shares: &dyn Fn(u32) -> Option<(u32, usize, usize)>,
+    shares: &dyn Fn(u32) -> Option<WeightShare>,
     take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let mut at = 0;
@@ -473,7 +474,7 @@ pub fn each(
     graph: &Graph,
     offer: &dyn Offer,
     rules: &[&[Rule]],
-    shares: &dyn Fn(u32) -> Option<(u32, usize, usize)>,
+    shares: &dyn Fn(u32) -> Option<WeightShare>,
     mut take: impl FnMut(Weight, &'static dyn Load) -> Result<(), Box<dyn Error + Send + Sync>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let slices = offer.slices();
@@ -636,7 +637,7 @@ struct Staged {
 impl Stream for Staged {
     fn stream(
         &self,
-        shares: &dyn Fn(u32) -> Option<(u32, usize, usize)>,
+        shares: &dyn Fn(u32) -> Option<WeightShare>,
         take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         numbered(

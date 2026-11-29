@@ -61,7 +61,7 @@ impl Pattern for Matmul {
             [count, _] => (count, 1),
             _ => return None,
         };
-        let first = tree.share(set).filter(|s| s.axis == 0).map(|s| s.first);
+        let first = tree.share(set).and_then(|s| s.first_axis0());
         let (m, n) = (
             tree.elements(ids),
             tree.elements(w) / tree.elements(ids) / k,

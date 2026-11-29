@@ -105,7 +105,7 @@ impl MtpDrafter {
         let graph = match place {
             Some(place) => {
                 let shares = recipe.pins.shares(&graph);
-                let sharded = mtp::shard(&graph, &place.parts, &shares, place.moe_tp)?;
+                let sharded = mtp::shard(&graph, &place.parts, &shares, place.moe)?;
                 place.log_whole(&graph, "mtp ", &sharded.whole);
                 place.resolve(sharded.graph, &recipe.sums)
             }

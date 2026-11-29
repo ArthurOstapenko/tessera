@@ -41,13 +41,13 @@ fn repacks_forms() {
     assert!(cos > 0.999 && max_rel < 0.08, "cos={cos} max_rel={max_rel}");
     let r_slice = pack(
         Weight::Packed(BF16_FORM, bf16_bytes.clone()),
-        Some((0, 8, 16)),
+        Some(tessera_engine::WeightShare::axis(0, 8, 16)),
         mxfp8,
     );
     assert_eq!(r_slice, mxfp8.pack(&bf16_f32[8 * cols..24 * cols]));
     let c_slice = pack(
         Weight::Packed(BF16_FORM, bf16_bytes.clone()),
-        Some((1, 256, 256)),
+        Some(tessera_engine::WeightShare::axis(1, 256, 256)),
         mxfp8,
     );
     let want_col: Vec<f32> = (0..rows)
@@ -56,7 +56,7 @@ fn repacks_forms() {
     assert_eq!(c_slice, mxfp8.pack(&want_col));
     let from_f32 = pack(
         Weight::Floats(Tensor::f32(vec![rows, cols], bf16_f32.clone())),
-        Some((0, 8, 16)),
+        Some(tessera_engine::WeightShare::axis(0, 8, 16)),
         mxfp8,
     );
     assert_eq!(from_f32, r_slice);
@@ -95,7 +95,7 @@ fn repacks_mxfp8_edges() {
     assert_eq!(
         unpack(
             Weight::Packed(f16, f16_bytes.clone()),
-            Some((0, 4, 8)),
+            Some(tessera_engine::WeightShare::axis(0, 4, 8)),
             mxfp8
         ),
         mxfp8.pack(&f16_f32[4 * cols..12 * cols]),
@@ -103,7 +103,7 @@ fn repacks_mxfp8_edges() {
     assert_eq!(
         unpack(
             Weight::Packed(f16, f16_bytes.clone()),
-            Some((1, 64, 128)),
+            Some(tessera_engine::WeightShare::axis(1, 64, 128)),
             mxfp8
         ),
         mxfp8.pack(

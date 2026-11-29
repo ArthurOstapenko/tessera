@@ -417,7 +417,11 @@ pub trait Run {
         let Some(share) = loaded.and_then(|l| l.share) else {
             return Ok(data);
         };
-        Ok(data.slice(share.axis as usize, share.first, share.count))
+        let view = match share.outer_axis {
+            Some([first0, count0, _]) => data.slice(0, first0, count0),
+            None => data,
+        };
+        Ok(view.slice(share.axis as usize, share.first, share.count))
     }
 
     /// Uploads packed bytes for `weight` into `slot`.
@@ -705,9 +709,22 @@ fn unpacked<R: Run + ?Sized>(
     share: Share,
 ) -> Result<(), Error> {
     let all = form.unpack_all(bytes);
-    let outer = all.len() / (share.whole * share.inner).max(1);
-    let floats = Tensor::f32(vec![outer, share.whole, share.inner], all);
-    let part = floats.view().slice(1, share.first, share.count);
+    let step = (share.whole * share.inner).max(1);
+    let part_tensor;
+    let part = if let Some([first0, count0, whole0]) = share.outer_axis {
+        let per0 = all.len() / whole0.max(1);
+        let outer_mid = per0 / step;
+        let floats = Tensor::f32(vec![whole0, outer_mid, share.whole, share.inner], all);
+        part_tensor = floats;
+        part_tensor
+            .view()
+            .slice(0, first0, count0)
+            .slice(2, share.first, share.count)
+    } else {
+        let outer = all.len() / step;
+        part_tensor = Tensor::f32(vec![outer, share.whole, share.inner], all);
+        part_tensor.view().slice(1, share.first, share.count)
+    };
     let slots: Vec<Slot> = (r.plan().weights.iter())
         .filter(|l| l.weight == weight)
         .map(|l| l.slot)

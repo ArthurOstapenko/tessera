@@ -145,6 +145,7 @@ fn input(tree: &Tree, t: T) -> Input {
         form: node.form.name().into(),
         weight,
         share: share.map(|s| [s.axis as usize, s.first, s.count, s.whole]),
+        outer: share.and_then(|s| s.outer_axis),
         parts: None,
     }
 }

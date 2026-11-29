@@ -22,4 +22,4 @@ pub use kernel::{
     COMMIT, Collective, Keeping, Kernel, KernelRef, Needs, PEEK, Resident, kernel_identity,
     load_key,
 };
-pub use plan::{KeptInfo, Loaded, Output, Plan, Share, Slot, Step, pack_shape};
+pub use plan::{KeptInfo, Loaded, Output, Plan, Share, Slot, Step, WeightShare, pack_shape};

@@ -6,7 +6,7 @@ mod rows;
 use crate::dims::{Dim, DimExpr, DimName, Poly, Shape};
 use crate::node::{Graph, GroupIndex, Op, View};
 use crate::select;
-use crate::types::{DType, Placement, TensorType};
+use crate::types::{DType, Outer, Placement, TensorType};
 use attend::{attend, heads_fit};
 use rows::{mean, mix, row, shift};
 
@@ -243,6 +243,26 @@ fn matmul(dims: &[Dim], x: &TensorType, w: &TensorType) -> Result<TensorType, Ty
         // Both split or owned along one shared batch axis.
         (Split { axis }, Split { axis: k }) if axis == k && (axis as usize) < own => Split { axis },
         (Owned { axis }, Owned { axis: k }) if axis == k && (axis as usize) < own => Owned { axis },
+        // Subgroup-split weights keep the group split on output.
+        (Replicated, Group { axis, tp, outer }) if axis == n && outer != Outer::Split => Group {
+            axis: out_last,
+            tp,
+            outer,
+        },
+        (
+            Group {
+                axis,
+                tp,
+                outer: o1,
+            },
+            Group {
+                axis: k,
+                tp: t2,
+                outer: o2,
+            },
+        ) if axis == last && k == n + 1 && tp == t2 && o1 != Outer::Split && o2 != Outer::Split => {
+            Partial
+        }
         (xp, wp) => {
             return Err(
                 ErrorKind::Placement.err(format!("matmul cannot combine x {xp:?} with w {wp:?}"))

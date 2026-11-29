@@ -83,7 +83,7 @@ impl Text {
 impl Stream for Text {
     fn stream(
         &self,
-        shares: &dyn Fn(u32) -> Option<(u32, usize, usize)>,
+        shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
         take: &mut dyn FnMut(u32, Weight) -> Result<()>,
     ) -> Result<()> {
         numbered(&self.graph, &*self.offer, &[&self.rules], shares, take)

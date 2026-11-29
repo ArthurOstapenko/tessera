@@ -124,7 +124,7 @@ fn check_head_mxfp8() {
     }));
     let mut got_head = None;
     mw.each_share(
-        |at| (at == head_at).then_some((0, 0, 32)),
+        |at| (at == head_at).then_some(tessera_engine::WeightShare::axis(0, 0, 32)),
         |at, w| -> Result<(), Error> {
             if at == head_at
                 && let Weight::Packed(f, bytes) = w

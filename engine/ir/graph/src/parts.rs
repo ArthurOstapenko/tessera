@@ -39,4 +39,21 @@ impl Parts {
         let first = counts[..rank].iter().sum();
         Some((first, counts[rank]))
     }
+
+    /// Whether every rank holds an equal share.
+    pub fn is_even(&self) -> bool {
+        self.0
+            .first()
+            .is_some_and(|&w| w > 0 && self.0.iter().all(|&p| p == w))
+    }
+
+    /// `(ep, tp_rank, ep_rank)` for `rank` in a `tp`-wide grid.
+    pub fn group(&self, tp: u32, rank: usize) -> Option<(usize, usize, usize)> {
+        let tp = tp as usize;
+        let ranks = self.ranks();
+        if tp <= 1 || !self.is_even() || !ranks.is_multiple_of(tp) || rank >= ranks {
+            return None;
+        }
+        Some((ranks / tp, rank % tp, rank / tp))
+    }
 }

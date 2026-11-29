@@ -6,7 +6,7 @@ use crate::json::VERSION;
 use crate::node::{Graph, NodeId, Op};
 use crate::numerics::{Numerics, sums_ranks};
 use crate::regions;
-use crate::types::{DType, Placement, TensorType};
+use crate::types::{DType, Outer, Placement, TensorType};
 use std::fmt;
 
 /// A failed check, with the node it concerns.
@@ -248,10 +248,26 @@ fn numerics(op: &Op, n: Option<&Numerics>) -> Result<(), TypeError> {
 
 fn declared(dims: &[Dim], t: &TensorType) -> Result<(), TypeError> {
     elements(dims, &t.shape)?;
-    if let Placement::Split { axis } = t.placement {
-        need((axis as usize) < t.rank(), ErrorKind::Placement, || {
-            format!("split axis {axis} is outside {}", t.shape)
-        })?;
+    match t.placement {
+        Placement::Split { axis } => {
+            need((axis as usize) < t.rank(), ErrorKind::Placement, || {
+                format!("split axis {axis} is outside {}", t.shape)
+            })?;
+        }
+        Placement::Group { axis, tp, outer } => {
+            need(tp > 1, ErrorKind::Placement, || {
+                format!("group tp {tp} must exceed 1")
+            })?;
+            need((axis as usize) < t.rank(), ErrorKind::Placement, || {
+                format!("group axis {axis} is outside {}", t.shape)
+            })?;
+            need(
+                outer != Outer::Split || axis > 0,
+                ErrorKind::Placement,
+                || "2D group split needs inner axis > 0".into(),
+            )?;
+        }
+        _ => {}
     }
     Ok(())
 }

@@ -164,6 +164,16 @@ fn check_axis_slicing(dir: &Path) {
         Some(brel.packed_axis(&bd, 2, (128, 128)).unwrap()),
         k3.share(&dw, [2 * 128, 256, 1], [128, 128])
     );
+    let gw_e1 = k3.share(&gw, [1, 2, 256 * 128], [1, 1]).unwrap();
+    let dw_e1 = k3.share(&dw, [1, 2, 128 * 256], [1, 1]).unwrap();
+    assert_eq!(
+        Some(brel.packed_axes(&bg, (1, 1), (1, 128, 128)).unwrap()),
+        k3.share(&gw_e1, [1, 256, 128], [128, 128])
+    );
+    assert_eq!(
+        Some(brel.packed_axes(&bd, (1, 1), (2, 128, 128)).unwrap()),
+        k3.share(&dw_e1, [128, 256, 1], [128, 128])
+    );
     // Sparse zero-filled experts fail closed under TP slicing.
     let mut sparse = big_set;
     let half = sparse.len() / 2;
@@ -409,6 +419,14 @@ fn check_mixed_widths(dir: &Path) {
         let axis = if p == "down" { 2 } else { 1 };
         let inner = r.packed_axis(&name, axis, (0, 128)).unwrap();
         assert_eq!(Some(inner), mix.share(&set, shape, [0, 128]), "{p}");
+        let grid = r.packed_axes(&name, (1, 1), (axis, 0, 128)).unwrap();
+        let e1 = mix.share(&set, [1, 2, 128 * 128], [1, 1]).unwrap();
+        let e1_shape = if p == "down" {
+            [128, 128, 1]
+        } else {
+            [1, 128, 128]
+        };
+        assert_eq!(Some(grid), mix.share(&e1, e1_shape, [0, 128]), "{p}");
     }
     write_manifest(dir, "short", r#"{"layers": {"0": {"down": [3, 2, 4]}}}"#);
     let short = Release::open(dir).manifest("short").unwrap();
