@@ -110,6 +110,10 @@
           "takes": true
         },
         {
+          "flag": "--vision-path",
+          "takes": true
+        },
+        {
           "flag": "--draft",
           "takes": true
         },

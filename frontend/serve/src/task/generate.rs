@@ -25,6 +25,7 @@ pub static ENTRY: Entry = Entry {
         Flag::switch("--reuse-prefix"),
         Flag::text("--manifest", "<name>"),
         Flag::text("--weight-dtype", "<form>"),
+        Flag::text("--vision-path", "<path>"),
     ],
     open,
 };
@@ -528,13 +529,17 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     };
     let at = [slots, context];
     let manifest = load.given("--manifest");
+    let mut config = o.config.clone();
+    if let Some(path) = load.given("--vision-path") {
+        config.set_vision_path(std::path::PathBuf::from(path));
+    }
     let module = o.module.as_deref();
     let loaded = phase(&o.progress, "read model", |_| {
         let built =
-            module.map(|m| tessera_bundle::load_module(&o.model, at, &rules, &o.config, manifest, m));
+            module.map(|m| tessera_bundle::load_module(&o.model, at, &rules, &config, manifest, m));
         match built.transpose().map_err(|e| e.to_string())?.flatten() {
             Some(bundle) => Ok(bundle),
-            None => tessera_bundle::load_named(&o.model, at, &rules, steps, &o.config, manifest)
+            None => tessera_bundle::load_named(&o.model, at, &rules, steps, &config, manifest)
                 .map_err(|e| e.to_string()),
         }
     })?;

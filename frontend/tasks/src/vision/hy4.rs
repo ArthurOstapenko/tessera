@@ -3,7 +3,7 @@
 use crate::Error;
 use crate::vision::{MERGE, PATCH, decode_image, resize_lanczos, smart_resize};
 use std::sync::{Mutex, mpsc};
-use tessera_bundle::DecoderVision;
+use tessera_bundle::{DecoderVision, VisionKind};
 use tessera_engine::progress::Progress;
 use tessera_engine::{Model, Recipe, Settings, Tensor, VisualPrompt, VisualSpan};
 
@@ -34,6 +34,9 @@ pub struct Hy4Vision {
 impl Hy4Vision {
     /// Loads the vision tower on a dedicated worker thread.
     pub fn open(vis: DecoderVision, settings: Settings) -> Result<Self, Error> {
+        if vis.kind != VisionKind::Hy4 {
+            return Err("expected Hy4 vision descriptor".into());
+        }
         let pos_grid = vis.pos_grid;
         let min_pixels = vis.min_pixels;
         let max_pixels = vis.max_pixels;

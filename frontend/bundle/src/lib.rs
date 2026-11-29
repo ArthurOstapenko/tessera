@@ -137,10 +137,19 @@ impl Weights {
     }
 }
 
+/// Supported multimodal vision tower architectures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionKind {
+    Hy4,
+    Glm53,
+}
+
 /// Vision tower descriptor paired with a multimodal decoder bundle.
 #[derive(Clone, Debug)]
 pub struct DecoderVision {
+    pub kind: VisionKind,
     pub dir: std::path::PathBuf,
+    pub vision_path: Option<std::path::PathBuf>,
     pub manifest: Option<String>,
     pub json: String,
     pub pos_grid: usize,
@@ -160,7 +169,10 @@ pub struct LoadedVision {
 
 /// Loads vision tower weights from a `DecoderVision` descriptor.
 pub fn load_vision(vis: &DecoderVision) -> Result<LoadedVision, Box<dyn Error + Send + Sync>> {
-    family::hy4::load_vision(vis)
+    match vis.kind {
+        VisionKind::Hy4 => family::hy4::load_vision(vis),
+        VisionKind::Glm53 => family::mla::load_vision(vis),
+    }
 }
 
 pub struct Bundle {
@@ -203,6 +215,7 @@ impl ChatConfig {
 pub struct Overrides {
     files: serde_json::Map<String, serde_json::Value>,
     trust_template: bool,
+    vision_path: Option<PathBuf>,
 }
 
 impl Overrides {
@@ -210,12 +223,23 @@ impl Overrides {
         Self {
             files,
             trust_template: false,
+            vision_path: None,
         }
     }
 
     /// Allows an unverified GGUF chat template to load.
     pub fn trust_template(&mut self) {
         self.trust_template = true;
+    }
+
+    /// Sets an explicit sidecar vision checkpoint path override.
+    pub fn set_vision_path(&mut self, path: PathBuf) {
+        self.vision_path = Some(path);
+    }
+
+    /// Explicit sidecar vision checkpoint path, when set.
+    pub fn vision_path(&self) -> Option<&Path> {
+        self.vision_path.as_deref()
     }
 
     pub(crate) fn trusts_template(&self) -> bool {
@@ -253,6 +277,7 @@ impl Overrides {
         Self {
             files,
             trust_template: self.trust_template,
+            vision_path: self.vision_path.clone(),
         }
     }
 

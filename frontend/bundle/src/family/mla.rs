@@ -3,14 +3,30 @@
 use crate::arch::{Arch, Ask, Built, Spot, arch};
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_streamed};
-use crate::{Stream, Weights, numbered, pins};
+use crate::{
+    DecoderVision, Loaded, LoadedVision, Overrides, Stream, VisionKind, Weights, numbered, pins,
+    pull_raw,
+};
 use serde::Deserialize;
 use std::error::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tessera_checkpoint::{Offer, Slice};
+use tessera_engine::glm53_vision::{Config as VisionConfig, vision_program};
 use tessera_engine::hf::ROPE_THETA;
 use tessera_engine::mla::{Config, Index, Moe, RotatedMoe, program, stepper};
-use tessera_engine::{Graph, Pins, Stack, Steps, Weight};
+use tessera_engine::{Graph, Linear, Pins, Stack, Steps, Weight};
+
+const GLM53_HIDDEN: u64 = 6144;
+const GLM53_MERGER_FFN: u64 = 10_240;
+const GLM53_VISION_TENSORS: usize = 348;
+const GLM53_MAX_MERGED: u64 = 8_000;
+const GLM53_IMAGE_TOKEN: u32 = 154_854;
+const GLM53_VISION_SIDECARS: [&str; 4] = [
+    "dense/vision-glm53-bf16.safetensors",
+    "dense/vision-glm53-part1-bf16.safetensors",
+    "vision-glm53-bf16.safetensors",
+    "vision-glm53-part1-bf16.safetensors",
+];
 
 /// Whether `json` reads as a DeepSeek-style config.
 fn probe(json: &str) -> bool {
@@ -20,14 +36,25 @@ fn probe(json: &str) -> bool {
 fn step(_: &Arch, ask: &Ask) -> Result<Built, Box<dyn Error + Send + Sync>> {
     let step = Some((ask.user, ask.steps, ask.taps));
     let (dir, json) = (ask.dir, Some(ask.json));
-    let release = open(dir, json, ask.sizes, None, ask.manifest, step)?;
+    let release = open(
+        dir,
+        json,
+        ask.sizes,
+        None,
+        ask.manifest,
+        Some(ask.overrides),
+        step,
+    )?;
     let (graph, pins) = (release.graph.clone(), release.pins.clone());
     Ok((graph, Weights::Streamed(Box::new(release)), pins))
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part, Box<dyn Error + Send + Sync>> {
     let [seqs, context] = cut.sized(256);
-    let cfg = config(cut.json, seqs, context)?;
+    let mut cfg = config(cut.json, seqs, context)?;
+    if cfg.stack.hidden == GLM53_HIDDEN && vision_offer(&cut.dir, cut.overrides)?.is_some() {
+        cfg.multimodal = true;
+    }
     let layers = cfg.stack.layers;
     from_streamed(
         cut,
@@ -38,7 +65,13 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part, Box<dyn Error + Send + Sync>> {
     )
 }
 
-arch!("mla", [Spot::Probe("DeepSeek-V3 config keys", probe)], step: step, part: part);
+arch!(
+    "mla",
+    [Spot::Probe("DeepSeek-V3 config keys", probe)],
+    step: step,
+    part: part,
+    vision: vision,
+);
 
 /// The `config.json` keys a DeepSeek-V3 release sets.
 #[derive(Deserialize)]
@@ -255,7 +288,7 @@ pub fn release(
     context: u64,
     width: u32,
 ) -> Result<Release, Box<dyn Error + Send + Sync>> {
-    open(dir, None, [seqs, context], Some(width), None, None)
+    open(dir, None, [seqs, context], Some(width), None, None, None)
 }
 
 /// Whether offered slices carry rotated MoE expert signs.
@@ -265,6 +298,175 @@ pub(crate) fn has_rotated_experts(slices: &[Slice]) -> bool {
         .any(|s| s.name.ends_with(".mlp.experts.signs_in"))
 }
 
+/// Validates a GLM-5.3 6144-dim vision sidecar tensor inventory.
+pub(crate) fn validate_vision_slices(slices: &[Slice]) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let count = slices
+        .iter()
+        .filter(|s| s.name.starts_with("model.visual."))
+        .count();
+    if count != GLM53_VISION_TENSORS {
+        return Err(
+            format!("expected {GLM53_VISION_TENSORS} model.visual.* tensors, got {count}").into(),
+        );
+    }
+    let rb = slices
+        .iter()
+        .find(|s| s.name == "model.visual.row_break_embed")
+        .ok_or("missing model.visual.row_break_embed")?;
+    if rb.elements() != GLM53_HIDDEN as usize {
+        return Err(format!(
+            "model.visual.row_break_embed has {} elements, expected {GLM53_HIDDEN}",
+            rb.elements()
+        )
+        .into());
+    }
+    let down = slices
+        .iter()
+        .find(|s| s.name == "model.visual.merger.down_proj.weight")
+        .ok_or("missing model.visual.merger.down_proj.weight")?;
+    if down.shape != [GLM53_HIDDEN as usize, GLM53_MERGER_FFN as usize] {
+        return Err(format!(
+            "model.visual.merger.down_proj.weight shape {:?} != [{GLM53_HIDDEN}, {GLM53_MERGER_FFN}]",
+            down.shape
+        )
+        .into());
+    }
+    Ok(())
+}
+
+type VisionOffer = (PathBuf, Box<dyn Offer>);
+
+pub(crate) fn vision_offer(
+    dir: &Path,
+    overrides: &Overrides,
+) -> Result<Option<VisionOffer>, Box<dyn Error + Send + Sync>> {
+    if let Some(path) = overrides.vision_path() {
+        let offer = tessera_checkpoint::open(path, None)?;
+        validate_vision_slices(&offer.slices())?;
+        return Ok(Some((path.to_path_buf(), offer)));
+    }
+    for rel in GLM53_VISION_SIDECARS {
+        let sidecar = dir.join(rel);
+        if sidecar.is_file()
+            && let Ok(offer) = tessera_checkpoint::open(&sidecar, None)
+            && validate_vision_slices(&offer.slices()).is_ok()
+        {
+            return Ok(Some((sidecar, offer)));
+        }
+    }
+    Ok(None)
+}
+
+/// Maps traced GLM-5.3 vision weights to `model.visual.*` tensors.
+pub(crate) fn vision_rules(depth: u64) -> Vec<Rule> {
+    let mut r = vec![
+        ("patch_proj".into(), "model.visual.patch_embed.proj".into()),
+        (
+            "patch_bias".into(),
+            "model.visual.patch_embed.proj.bias".into(),
+        ),
+        ("post_norm".into(), "model.visual.post_layernorm".into()),
+        ("downsample".into(), "model.visual.downsample".into()),
+        (
+            "downsample_bias".into(),
+            "model.visual.downsample.bias".into(),
+        ),
+        ("merger.proj".into(), "model.visual.merger.proj".into()),
+        (
+            "merger.ln_w".into(),
+            "model.visual.merger.post_projection_norm".into(),
+        ),
+        (
+            "merger.ln_b".into(),
+            "model.visual.merger.post_projection_norm.bias".into(),
+        ),
+        ("merger.gate".into(), "model.visual.merger.gate_proj".into()),
+        ("merger.up".into(), "model.visual.merger.up_proj".into()),
+        ("merger.down".into(), "model.visual.merger.down_proj".into()),
+    ];
+    for l in 0..depth {
+        let (p, s) = (format!("blocks.{l}"), format!("model.visual.blocks.{l}"));
+        for (k, v) in [
+            ("norm1", "norm1"),
+            ("qkv", "attn.qkv"),
+            ("qkv_bias", "attn.qkv.bias"),
+            ("q_norm", "attn.q_norm"),
+            ("k_norm", "attn.k_norm"),
+            ("proj", "attn.proj"),
+            ("proj_bias", "attn.proj.bias"),
+            ("norm2", "norm2"),
+            ("gate", "mlp.gate_proj"),
+            ("gate_bias", "mlp.gate_proj.bias"),
+            ("up", "mlp.up_proj"),
+            ("up_bias", "mlp.up_proj.bias"),
+            ("down", "mlp.down_proj"),
+            ("down_bias", "mlp.down_proj.bias"),
+        ] {
+            r.push((format!("{p}.{k}"), format!("{s}.{v}")));
+        }
+    }
+    r
+}
+
+/// Describes the GLM-5.3 vision sidecar when present for `ask`.
+pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>, Box<dyn Error + Send + Sync>> {
+    let cfg = config(ask.json, 1, 1)?;
+    if cfg.stack.hidden != GLM53_HIDDEN {
+        return Ok(None);
+    }
+    let Some((path, _)) = vision_offer(ask.dir, ask.overrides)? else {
+        return Ok(None);
+    };
+    let root: serde_json::Value = serde_json::from_str(ask.json)?;
+    let image_token = root["image_token_id"]
+        .as_u64()
+        .unwrap_or(GLM53_IMAGE_TOKEN as u64) as u32;
+    Ok(Some(DecoderVision {
+        kind: VisionKind::Glm53,
+        dir: ask.dir.to_path_buf(),
+        vision_path: Some(path),
+        manifest: ask.manifest.map(str::to_string),
+        json: ask.json.to_string(),
+        pos_grid: 0,
+        min_pixels: 16 * 2 * 28 * 28,
+        max_pixels: (GLM53_MAX_MERGED as usize) * 2 * 28 * 28,
+        image_token,
+        max_merged: GLM53_MAX_MERGED as usize,
+    }))
+}
+
+/// Loads GLM-5.3 vision weights and `row_break_embed` from sidecar.
+pub(crate) fn load_vision(
+    vis: &DecoderVision,
+) -> Result<LoadedVision, Box<dyn Error + Send + Sync>> {
+    let path = vis
+        .vision_path
+        .as_deref()
+        .ok_or("missing GLM-5.3 vision checkpoint path")?;
+    let offer = tessera_checkpoint::open(path, None)?;
+    validate_vision_slices(&offer.slices())?;
+    let vcfg = VisionConfig::glm53(vis.max_merged as u64);
+    let graph = vision_program::<Linear>(&vcfg);
+    let rules = vision_rules(vcfg.depth);
+    let (raw, pins) = pull_raw(&graph, offer.as_ref(), vcfg.depth, &[&rules], &|_| None)?;
+    let weights = raw.into_iter().map(Loaded::into_weight).collect();
+    let newline = offer.floats("model.visual.row_break_embed")?;
+    if newline.len() != vcfg.out_hidden as usize {
+        return Err(format!(
+            "row_break_embed length {} != {}",
+            newline.len(),
+            vcfg.out_hidden
+        )
+        .into());
+    }
+    Ok(LoadedVision {
+        graph,
+        weights,
+        pins,
+        newline: Some(newline),
+    })
+}
+
 /// A `step` sets the graph's rules, mask and taps.
 fn open(
     dir: &Path,
@@ -272,6 +474,7 @@ fn open(
     [seqs, context]: [u64; 2],
     width: Option<u32>,
     manifest: Option<&str>,
+    overrides: Option<&Overrides>,
     step: Option<(&[Rule], Steps, &[u64])>,
 ) -> Result<Release, Box<dyn Error + Send + Sync>> {
     let owned;
@@ -283,6 +486,13 @@ fn open(
         }
     };
     let mut config = config(json, seqs, context)?;
+    if step.is_some()
+        && config.stack.hidden == GLM53_HIDDEN
+        && let Some(ov) = overrides
+        && vision_offer(dir, ov)?.is_some()
+    {
+        config.multimodal = true;
+    }
     let offer: Box<dyn Offer> = match width {
         Some(w) if tessera_checkpoint::exlr8::is_release(dir) => {
             Box::new(tessera_checkpoint::exlr8::open_manifest(dir, manifest)?.width(w))

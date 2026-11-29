@@ -6,7 +6,7 @@ mod hy4_test;
 use crate::arch::{Arch, Ask, Built, Spot, arch, open_streamed, parse_keys, push_routed_mlp};
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_streamed};
-use crate::{DecoderVision, Loaded, LoadedVision, Weights, pull_raw};
+use crate::{DecoderVision, Loaded, LoadedVision, VisionKind, Weights, pull_raw};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -497,7 +497,9 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
     let root: serde_json::Value = serde_json::from_str(ask.json)?;
     let image_token = root["image_token_id"].as_u64().unwrap_or(120_120) as u32;
     Ok(Some(DecoderVision {
+        kind: VisionKind::Hy4,
         dir: ask.dir.to_path_buf(),
+        vision_path: None,
         manifest: ask.manifest.map(str::to_string),
         json: ask.json.to_string(),
         pos_grid: vcfg.pos_grid() as usize,
