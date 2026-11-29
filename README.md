@@ -8,6 +8,15 @@ hardware, automatically.
 If the automatic optimizer isn't good enough, you can write GPU-native code that makes use of the platform
 services to squeeze all of the performance out the hardware.
 
+## Getting Started
+
+tessera is easiest to run via npx.
+
+It has a full CLI (run `--help` to see every option) but it also ships with a built-in model that understands
+everything it can do:
+
+`npx @kindlingai/tessera "start a qwen 27b model"`
+
 ## State
 
 tessera runs models, and many of them fast. PRs are welcome to add new model support, new weight format support,
