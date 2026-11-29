@@ -17,6 +17,10 @@ everything it can do:
 
 `npx @kindlingai/tessera "start a qwen 27b model"`
 
+or without node.js:
+
+`curl -LsSf https://tessera.kindlingai.dev/install | sh`
+
 ## State
 
 tessera runs models, and many of them fast. PRs are welcome to add new model support, new weight format support,
