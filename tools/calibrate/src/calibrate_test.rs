@@ -48,6 +48,7 @@ fn grid_reaches_rules() {
         "flash_sunk_metal",
         "indexer_metal",
         "conv_span",
+        "dflash_conv",
         "flash_sunk",
         "listed_split",
         "kv_norm_scatter",

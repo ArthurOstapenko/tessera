@@ -4,6 +4,7 @@ mod attend;
 mod conv;
 mod cpu;
 mod delta;
+mod dflash_conv;
 pub mod flash;
 mod flash_rows;
 mod group_index;
