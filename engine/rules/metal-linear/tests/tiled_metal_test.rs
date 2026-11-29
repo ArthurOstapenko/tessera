@@ -228,6 +228,8 @@ fn launch_covers_tiles() {
 #[test]
 fn tile_variants() {
     let cases = [
+        ((8, 1024, 256), 0u32, "tiled_bf16_8x64", 64 * 160),
+        ((8, 1024, 256), 3, "tiled_bf16_8x64_gate", 64 * 160),
         (
             (64, 32, 64),
             0u32,
@@ -343,9 +345,13 @@ fn other_backends_skip() {
 
 #[test]
 fn few_rows_skip() {
-    for rows in [1, 8, 31] {
+    for rows in [1, 2, 3, 4, 6] {
         let plan = plan(m4_pro(), (rows, 3072, 2304));
         assert!(!rules(&plan).contains(&RULE), "{rows} rows");
+    }
+    for shape in [(3, 32768, 2304), (8, 384, 2304), (8, 3072, 128)] {
+        let plan = plan(m4_pro(), shape);
+        assert!(!rules(&plan).contains(&RULE), "{shape:?}");
     }
     let odd = plan(m4_pro(), (2048, 3072, 2300));
     assert!(!rules(&odd).contains(&RULE));
@@ -354,6 +360,30 @@ fn few_rows_skip() {
     favored = favored.requiring_favored(true);
     let forced = lower(&dense(2304, 3072), 0, &[(Rows, 32)], &favored);
     assert!(forced.is_ok(), "32 rows match: {:?}", rules(&least));
+}
+
+#[test]
+fn small_m_wins_unfavored() {
+    let shapes = [
+        (7, 3072, 2304),
+        (8, 3072, 2304),
+        (7, 2304, 3072),
+        (8, 2304, 3072),
+        (4, 201024, 2304),
+        (5, 32768, 2304),
+        (7, 201024, 2304),
+        (8, 201024, 2304),
+        (12, 3072, 2304),
+        (15, 2304, 3072),
+    ];
+    for shape in shapes {
+        let p = plan(m4_pro(), shape);
+        assert_eq!(rules(&p), [RULE], "{shape:?}");
+        assert_eq!(entries(&p), ["tiled_bf16_8x64"], "{shape:?}");
+    }
+    let mid = plan(m4_pro(), (16, 3072, 2304));
+    assert_eq!(rules(&mid), [RULE]);
+    assert_eq!(entries(&mid), ["tiled_metal_bf16"]);
 }
 
 fn fill(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
@@ -479,6 +509,11 @@ fn metal_tiled_matches_cpu() {
         97,
         BF16_FORM,
         &[
+            (4, 8192, 256, 0, "tiled_bf16_8x64"),
+            (8, 1024, 256, 0, "tiled_bf16_8x64"),
+            (7, 1030, 264, 0, "tiled_bf16_8x64"),
+            (15, 1031, 280, 0, "tiled_bf16_8x64"),
+            (16, 1024, 256, 0, "tiled_metal_bf16"),
             (64, 32, 64, 0, "tiled_metal_bf16_32x32"),
             (512, 96, 64, 0, "tiled_metal_bf16_64x32"),
             (64, 128, 64, 0, "tiled_metal_bf16"),
@@ -495,6 +530,13 @@ fn metal_post_matches_cpu() {
         197,
         BF16_FORM,
         &[
+            (8, 1024, 256, 1, "tiled_bf16_8x64"),
+            (8, 1024, 256, 2, "tiled_bf16_8x64"),
+            (8, 1024, 256, 3, "tiled_bf16_8x64_gate"),
+            (8, 1024, 256, 4, "tiled_bf16_8x64_gate"),
+            (7, 1030, 264, 1, "tiled_bf16_8x64"),
+            (7, 1030, 264, 3, "tiled_bf16_8x64_gate"),
+            (9, 1027, 264, 4, "tiled_bf16_8x64_gate"),
             (64, 32, 64, 1, "tiled_metal_bf16_32x32"),
             (512, 96, 64, 2, "tiled_metal_bf16_64x32"),
             (64, 128, 64, 1, "tiled_metal_bf16"),

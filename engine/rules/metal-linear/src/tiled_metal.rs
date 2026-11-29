@@ -9,6 +9,7 @@ use tessera_lower::{
     Term, Tree, sites,
 };
 
+const BLOCK_8X64: (usize, usize, usize) = (8, 64, 64);
 const BLOCK_32X32: (usize, usize, usize) = (32, 32, 32);
 const BLOCK_64X32: (usize, usize, usize) = (64, 32, 32);
 const BLOCK_32X64: (usize, usize, usize) = (32, 64, 32);
@@ -16,6 +17,8 @@ const BLOCK_64X64: (usize, usize, usize) = (64, 64, 32);
 const THREADS: usize = 128;
 /// Staged bf16 elements a row holds, padding included.
 const STRIDE: usize = 40;
+/// Staged bf16 row stride for `BK = 64` tiles.
+const STRIDE_64: usize = 72;
 /// Shared bytes for `TiledMetalGate2` (`a`, `wf`, `wg`).
 const GATE2_SMEM: usize = 2 * (BLOCK_32X64.0 + 2 * BLOCK_32X64.1) * STRIDE;
 /// Shared bytes for `TiledMetalCatRms` (`a`, `b`, `inv_rms`).
@@ -23,6 +26,12 @@ const CAT_RMS_SMEM: usize = 2 * (BLOCK_32X64.0 + BLOCK_32X64.1) * STRIDE + 64 * 
 /// Row blocks in one band when `x` outweighs `w`.
 const BAND: usize = 8;
 const MIN_ROWS: usize = 32;
+const SMALL_M_MIN: usize = 7;
+const WIDE_N_M_MIN: usize = 4;
+const WIDE_N_MIN: usize = 8192;
+const SMALL_M_TILE_MAX: usize = 16;
+const SMALL_M_MIN_N: usize = 1024;
+const SMALL_M_MIN_K: usize = 256;
 const CAT_RMS_MIN_ROWS: usize = 512;
 const THIN_MIN_ROWS: usize = 16;
 const THIN_MAX_W_BYTES: usize = 64;
@@ -32,6 +41,7 @@ const SOURCE: &str = include_str!("tiled_metal.metal");
 /// Tile shape variant for `TiledMetal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum TileKind {
+    T8x64,
     T32x32,
     T64x32,
     T32x64,
@@ -40,7 +50,9 @@ enum TileKind {
 
 impl TileKind {
     fn pick(m: usize, n: usize) -> Self {
-        if n <= BLOCK_32X32.1 {
+        if m < SMALL_M_TILE_MAX {
+            Self::T8x64
+        } else if n <= BLOCK_32X32.1 {
             Self::T32x32
         } else if m >= 512 && n > BLOCK_32X64.1 && n <= 128 {
             Self::T64x32
@@ -54,6 +66,7 @@ impl TileKind {
 
     fn block(self) -> (usize, usize, usize) {
         match self {
+            Self::T8x64 => BLOCK_8X64,
             Self::T32x32 => BLOCK_32X32,
             Self::T64x32 => BLOCK_64X32,
             Self::T32x64 => BLOCK_32X64,
@@ -129,13 +142,20 @@ impl TiledMetal {
     }
 
     fn smem(&self) -> usize {
-        let (bm, bn, _) = self.block();
-        2 * (bm + bn) * STRIDE
+        let (bm, bn, bk) = self.block();
+        let stride = if bk == BLOCK_8X64.2 {
+            STRIDE_64
+        } else {
+            STRIDE
+        };
+        2 * (bm + bn) * stride
     }
 }
 
 fn source(t: &TiledMetal) -> Source {
     let entry = match (t.tile, t.post.has_other()) {
+        (TileKind::T8x64, true) => "tiled_bf16_8x64_gate",
+        (TileKind::T8x64, false) => "tiled_bf16_8x64",
         (TileKind::T64x64, true) => "tiled_metal_bf16_64x64_gate",
         (TileKind::T64x64, false) => "tiled_metal_bf16_64x64",
         (TileKind::T32x64, true) => "tiled_metal_bf16_gate",
@@ -176,21 +196,21 @@ fn tiled_load(
     w_mult: usize,
 ) -> Load {
     let (gm, gn) = (m.div_ceil(bm), n.div_ceil(bn));
+    let x_loads = (bm * bk) as f64 / (4 * THREADS) as f64;
+    let w_loads = (w_mult * bn * bk) as f64 / (8 * THREADS) as f64;
     let mut load = Load {
         threads: gm * gn * THREADS,
         group: THREADS,
         trips: k.div_ceil(bk) as f64,
         reads,
         written: (4 * m * n) as f64,
-        flight: 16.0,
+        flight: ((x_loads + w_loads) * 16.0).max(16.0),
         group_bytes: smem as f64,
         ..Load::default()
     };
     load.trip.bf16_flops = (2 * w_mult * bm * bn * bk / THREADS) as f64;
     // Staged bf16 pairs fill one float each.
     load.trip.shared = ((bm + w_mult * bn) * bk / 2 / THREADS) as f64;
-    let x_loads = (bm * bk / 4 / THREADS) as f64;
-    let w_loads = (w_mult * bn * bk / 8 / THREADS) as f64;
     load.trip.loads = x_loads + w_loads;
     load.trip.width = 16.0;
     load.trip.fresh = 1.0;
@@ -837,11 +857,19 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.compute_at(mm) != Compute::Bf16 {
         return None;
     }
-    let fits = w_form == BF16_FORM.name() && product.m >= MIN_ROWS && product.k.is_multiple_of(8);
+    let small_m = product.m < MIN_ROWS
+        && product.k >= SMALL_M_MIN_K
+        && ((product.m >= SMALL_M_MIN && product.n >= SMALL_M_MIN_N)
+            || (product.m >= WIDE_N_M_MIN && product.n >= WIDE_N_MIN));
+    let fits = w_form == BF16_FORM.name()
+        && (product.m >= MIN_ROWS || small_m)
+        && product.k.is_multiple_of(8);
     if !fits {
         return None;
     }
-    if let Some(drafts) = match_gate2(tree, &product, &reads) {
+    if product.m >= MIN_ROWS
+        && let Some(drafts) = match_gate2(tree, &product, &reads)
+    {
         return Some(drafts);
     }
     let post = PostOp::from_product(&product)?;
@@ -859,7 +887,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         )
         .choice(0),
     ];
-    push_cat_drafts(tree, &product, &reads, post, tile, &mut drafts);
+    if product.m >= MIN_ROWS {
+        push_cat_drafts(tree, &product, &reads, post, tile, &mut drafts);
+    }
     Some(drafts)
 }
 

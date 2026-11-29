@@ -5,6 +5,8 @@ using namespace metal;
 
 constant uint TL_BK = 32u;
 constant uint TL_STRIDE = 40u;
+constant uint TL_BK64 = 64u;
+constant uint TL_STRIDE64 = 72u;
 constant uint TL_BAND = 8u;
 
 static inline float tl_tanh(float v) {
@@ -378,6 +380,153 @@ TILED_METAL_GATE(tiled_metal_bf16_gate, 32u, 64u)
 TILED_METAL_GATE(tiled_metal_bf16_32x32_gate, 32u, 32u)
 TILED_METAL_GATE(tiled_metal_bf16_64x32_gate, 64u, 32u)
 TILED_METAL_GATE(tiled_metal_bf16_64x64_gate, 64u, 64u)
+
+// Small-M bf16 matmul (8x64x64) with optional fused post-op.
+template <bool HAS_OTHER>
+static inline void tiled_metal_8x64_body(
+    device const float *x,
+    device const bfloat *w,
+    device const float *other,
+    device float *out,
+    uint m,
+    uint n,
+    uint k,
+    uint post,
+    uint group,
+    uint tid,
+    threadgroup bfloat a_s[8u][TL_STRIDE64],
+    threadgroup bfloat b_s[64u][TL_STRIDE64]) {
+    uint2 origin = tl_tile_origin(group, m, n, 8u, 64u);
+    uint row0 = origin.x;
+    uint col0 = origin.y;
+    if (row0 >= m || col0 >= n) return;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint wn0 = sg * 16u;
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint ar = tid >> 4u;
+    uint ac = (tid & 15u) << 2u;
+    uint br = tid >> 3u;
+    uint bc = (tid & 7u) << 3u;
+    bool full_k = (k & 63u) == 0u;
+    bool full_a = (row0 + 8u <= m) && full_k;
+    bool full_b = (col0 + 64u <= n) && full_k;
+
+    for (uint k0 = 0u; k0 < k; k0 += TL_BK64) {
+        if (k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (full_a) {
+            *(threadgroup bfloat4 *)(&a_s[ar][ac]) =
+                bfloat4(*(device const float4 *)(x + ulong(row0 + ar) * k + k0 + ac));
+        } else {
+            bfloat4 a = bfloat4(0.0bf);
+            if (row0 + ar < m && k0 + ac < k) {
+                a = bfloat4(*(device const float4 *)(x + ulong(row0 + ar) * k + k0 + ac));
+            }
+            *(threadgroup bfloat4 *)(&a_s[ar][ac]) = a;
+        }
+        if (full_b) {
+            #pragma unroll
+            for (uint s = 0u; s < 64u; s += 16u) {
+                *(threadgroup ulong2 *)(&b_s[br + s][bc]) =
+                    *(device const ulong2 *)(w + ulong(col0 + br + s) * k + k0 + bc);
+            }
+        } else {
+            #pragma unroll
+            for (uint s = 0u; s < 64u; s += 16u) {
+                ulong2 b = ulong2(0ul);
+                if (col0 + br + s < n && k0 + bc < k) {
+                    b = *(device const ulong2 *)(w + ulong(col0 + br + s) * k + k0 + bc);
+                }
+                *(threadgroup ulong2 *)(&b_s[br + s][bc]) = b;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k8 = 0u; k8 < TL_BK64; k8 += 8u) {
+            simdgroup_bfloat8x8 ta, tb0, tb1;
+            simdgroup_load(ta, &a_s[0][k8], TL_STRIDE64);
+            simdgroup_load(tb0, &b_s[wn0][k8], TL_STRIDE64, ulong2(0ul), true);
+            simdgroup_load(tb1, &b_s[wn0 + 8u][k8], TL_STRIDE64, ulong2(0ul), true);
+            simdgroup_multiply_accumulate(acc0, ta, tb0, acc0);
+            simdgroup_multiply_accumulate(acc1, ta, tb1, acc1);
+        }
+    }
+
+    if (!HAS_OTHER && post == 0u && row0 + 8u <= m && col0 + 64u <= n) {
+        simdgroup_store(acc0, out + ulong(row0) * n + col0 + wn0, ulong(n));
+        simdgroup_store(acc1, out + ulong(row0) * n + col0 + wn0 + 8u, ulong(n));
+        return;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *sc = (threadgroup float *)&b_s[0][0] + sg * 128u;
+    simdgroup_store(acc0, sc, 16ul);
+    simdgroup_store(acc1, sc + 8u, 16ul);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (col0 + 64u <= n && (n & 3u) == 0u) {
+        uint lr = lane >> 2u;
+        if (row0 + lr < m) {
+            uint lc = (lane & 3u) << 2u;
+            ulong off = ulong(row0 + lr) * n + col0 + wn0 + lc;
+            float4 v = *(threadgroup const float4 *)(sc + lr * 16u + lc);
+            if constexpr (HAS_OTHER) {
+                float4 o = *(device const float4 *)(other + off);
+                v = (post == 4u) ? (o * tl_tanh4(v)) : (o / (1.0f + exp(-v)));
+            } else {
+                v = tl_post4(v, post);
+            }
+            *(device float4 *)(out + off) = v;
+        }
+        return;
+    }
+    for (uint e = lane; e < 128u; e += 32u) {
+        uint r = row0 + (e >> 4u);
+        uint c = col0 + wn0 + (e & 15u);
+        if (r < m && c < n) {
+            ulong off = ulong(r) * n + c;
+            float v = sc[e];
+            if constexpr (HAS_OTHER) {
+                float o = other[off];
+                v = (post == 4u) ? (o * tl_tanh(v)) : (o / (1.0f + exp(-v)));
+            } else {
+                v = tl_post(v, post);
+            }
+            out[off] = v;
+        }
+    }
+}
+
+kernel void tiled_bf16_8x64(
+    device const float *x [[buffer(0)]],
+    device const bfloat *w [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint &m [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    constant uint &k [[buffer(5)]],
+    constant uint &post [[buffer(6)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    alignas(16) threadgroup bfloat a_s[8u][TL_STRIDE64];
+    alignas(16) threadgroup bfloat b_s[64u][TL_STRIDE64];
+    tiled_metal_8x64_body<false>(x, w, nullptr, out, m, n, k, post, tg.x, tid, a_s, b_s);
+}
+
+kernel void tiled_bf16_8x64_gate(
+    device const float *x [[buffer(0)]],
+    device const bfloat *w [[buffer(1)]],
+    device const float *other [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant uint &m [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
+    constant uint &k [[buffer(6)]],
+    constant uint &post [[buffer(7)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    alignas(16) threadgroup bfloat a_s[8u][TL_STRIDE64];
+    alignas(16) threadgroup bfloat b_s[64u][TL_STRIDE64];
+    tiled_metal_8x64_body<true>(x, w, other, out, m, n, k, post, tg.x, tid, a_s, b_s);
+}
 
 // Fused K-concat matmul for aligned split `ka`.
 template <uint BM>
