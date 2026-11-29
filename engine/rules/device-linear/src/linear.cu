@@ -68,6 +68,29 @@ static __device__ __forceinline__ uint4 fg_ld_nc4(const void* p) {
     return make_uint4(d[0], d[1], d[2], d[3]);
 }
 
+static __device__ __forceinline__ u64 fg_evict_pol() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u64 pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+#else
+    return 0ull;
+#endif
+}
+
+static __device__ __forceinline__ uint4 fg_ld_evict4(const void* p, u64 pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return fg_ld_nc4(p);
+#endif
+}
+
 static __device__ __forceinline__ u32 fg_unaligned_u32(const u32* s, u32 byte_off) {
     u32 w = byte_off >> 2;
     u32 sh = (byte_off & 3u) << 3;
@@ -259,7 +282,7 @@ extern "C" __global__ __launch_bounds__(128, MM_BF16_SK_BLK) void tessera_mm_bf1
 }
 
 union alignas(16) fg_mx_smem {
-    u32 sw[4][16][36];
+    u32 sw[16][132];
     float red[4][32][17];
 };
 
@@ -274,40 +297,79 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
     u32 n0 = ob << 4, chunks = k >> 9, ch_per = SPLIT ? (chunks / ks) : chunks;
     u64 row_bytes = u64(k >> 5) * 33ull;
     u32 ch0 = SPLIT ? (p * ch_per) : 0u, ch1 = ch0 + ch_per;
-    u32 w_base = warp << 7, shift = warp << 2, x_off = warp << 7;
-    u32 lr = lane >> 3, lc = (lane & 7u) << 4;
-    const u8* w0 = w + u64(n0) * row_bytes + w_base;
-    const u8* wp0 = w0 + u64(lr) * row_bytes + lc;
-    const u8 *wp1 = wp0 + 4ull * row_bytes, *wp2 = wp0 + 8ull * row_bytes, *wp3 = wp0 + 12ull * row_bytes;
-    const u8* wp4 = w0 + u64(lane & 15u) * row_bytes + 128u;
+    u32 r_base = warp << 2, x_off = warp << 7;
+    const u8* wr = w + u64(n0 + r_base) * row_bytes + (lane << 4);
+    const u8* wt = w + u64(n0 + threadIdx.x) * row_bytes + 512u;
+    u64 ev_pol = fg_evict_pol();
     float acc[NT][4];
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
     u64 off0 = u64(ch0) * 528ull;
-    uint4 cur0 = fg_ld_nc4(wp0 + off0), cur1 = fg_ld_nc4(wp1 + off0);
-    uint4 cur2 = fg_ld_nc4(wp2 + off0), cur3 = fg_ld_nc4(wp3 + off0), cur4;
-    if (lane < 16u) cur4 = fg_ld_nc4(wp4 + off0);
-    const u32* sw0 = sm.sw[warp][g];
-    const u32* sw1 = sm.sw[warp][g + 8u];
+    uint4 cur0 = fg_ld_evict4(wr + off0, ev_pol);
+    uint4 cur1 = fg_ld_evict4(wr + row_bytes + off0, ev_pol);
+    uint4 cur2 = fg_ld_evict4(wr + 2ull * row_bytes + off0, ev_pol);
+    uint4 cur3 = fg_ld_evict4(wr + 3ull * row_bytes + off0, ev_pol);
+    uint4 cur4;
+    // Boundary tail shares an L2 line with next chunk.
+    if (threadIdx.x < 16u) cur4 = fg_ld_nc4(wt + off0);
+    const u32* sw0 = sm.sw[g];
+    const u32* sw1 = sm.sw[g + 8u];
     const u8* sb0 = reinterpret_cast<const u8*>(sw0);
     const u8* sb1 = reinterpret_cast<const u8*>(sw1);
+    u32 warp_off = warp * 132u;
     for (u32 ch = ch0; ch < ch1; ch++) {
-        __syncwarp();
-        *reinterpret_cast<uint4*>(&sm.sw[warp][lr][lc >> 2]) = cur0;
-        *reinterpret_cast<uint4*>(&sm.sw[warp][lr + 4u][lc >> 2]) = cur1;
-        *reinterpret_cast<uint4*>(&sm.sw[warp][lr + 8u][lc >> 2]) = cur2;
-        *reinterpret_cast<uint4*>(&sm.sw[warp][lr + 12u][lc >> 2]) = cur3;
-        if (lane < 16u) *reinterpret_cast<uint4*>(&sm.sw[warp][lane][32u]) = cur4;
-        __syncwarp();
+        if (ch > ch0) prim::block_sync();
+        *reinterpret_cast<uint4*>(&sm.sw[r_base][lane << 2]) = cur0;
+        *reinterpret_cast<uint4*>(&sm.sw[r_base + 1u][lane << 2]) = cur1;
+        *reinterpret_cast<uint4*>(&sm.sw[r_base + 2u][lane << 2]) = cur2;
+        *reinterpret_cast<uint4*>(&sm.sw[r_base + 3u][lane << 2]) = cur3;
+        if (threadIdx.x < 16u) *reinterpret_cast<uint4*>(&sm.sw[threadIdx.x][128u]) = cur4;
+        prim::block_sync();
         if (ch + 1u < ch1) {
             u64 next_off = u64(ch + 1u) * 528ull;
-            cur0 = fg_ld_nc4(wp0 + next_off); cur1 = fg_ld_nc4(wp1 + next_off);
-            cur2 = fg_ld_nc4(wp2 + next_off); cur3 = fg_ld_nc4(wp3 + next_off);
-            if (lane < 16u) cur4 = fg_ld_nc4(wp4 + next_off);
+            cur0 = fg_ld_evict4(wr + next_off, ev_pol);
+            cur1 = fg_ld_evict4(wr + row_bytes + next_off, ev_pol);
+            cur2 = fg_ld_evict4(wr + 2ull * row_bytes + next_off, ev_pol);
+            cur3 = fg_ld_evict4(wr + 3ull * row_bytes + next_off, ev_pol);
+            if (threadIdx.x < 16u) cur4 = fg_ld_nc4(wt + next_off);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #pragma unroll
         for (u32 blk = 0u; blk < 4u; blk++) {
-            u32 b_off = shift + blk * 33u;
+            u32 b_off = warp_off + blk * 33u;
+            u32 e0 = sb0[b_off], e1 = sb1[b_off];
+            u32 sa = (lane & 1u) ? e1 : e0;
+            u32 q_off = b_off + 1u + (t << 2);
+            u32 a[4] = {fg_unaligned_u32(sw0, q_off), fg_unaligned_u32(sw1, q_off),
+                        fg_unaligned_u32(sw0, q_off + 16u), fg_unaligned_u32(sw1, q_off + 16u)};
+            u32 k_col = (ch << 9) + x_off + (blk << 5) + (t << 2);
+#pragma unroll
+            for (u32 ti = 0u; ti < NT; ti++) {
+                u32 tok = r0 + (ti << 3) + g;
+                float v0[4] = {0.f, 0.f, 0.f, 0.f}, v1[4] = {0.f, 0.f, 0.f, 0.f};
+                if (tok < m) {
+                    const trellis::x_t* xp = x + u64(tok) * k + k_col;
+                    trellis::load_x4(xp, v0);
+                    trellis::load_x4(xp + 16u, v1);
+                }
+                float amax = fmaxf(
+                    fmaxf(fmaxf(fabsf(v0[0]), fabsf(v0[1])), fmaxf(fabsf(v0[2]), fabsf(v0[3]))),
+                    fmaxf(fmaxf(fabsf(v1[0]), fabsf(v1[1])), fmaxf(fabsf(v1[2]), fabsf(v1[3]))));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u, 4));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2u, 4));
+                float inv;
+                u32 sb = trellis::mx_scale(amax, inv);
+                u32 b[2] = {u32(trellis::f2_e4m3x2(v0[0] * inv, v0[1] * inv)) |
+                                (u32(trellis::f2_e4m3x2(v0[2] * inv, v0[3] * inv)) << 16u),
+                            u32(trellis::f2_e4m3x2(v1[0] * inv, v1[1] * inv)) |
+                                (u32(trellis::f2_e4m3x2(v1[2] * inv, v1[3] * inv)) << 16u)};
+                trellis::mma_mx8(acc[ti], a, b, sa, sb);
+            }
+        }
+#else
+#pragma unroll
+        for (u32 blk = 0u; blk < 4u; blk++) {
+            u32 b_off = warp_off + blk * 33u;
             u32 e0 = sb0[b_off], e1 = sb1[b_off];
             float sc0 = __uint_as_float(e0 == 0u ? 0x00400000u : (e0 << 23));
             float sc1 = __uint_as_float(e1 == 0u ? 0x00400000u : (e1 << 23));
@@ -350,6 +412,7 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
                 acc[ti][3] = fmaf(sc1, tmp[ti][3], acc[ti][3]);
             }
         }
+#endif
     }
     prim::block_sync();
 #pragma unroll

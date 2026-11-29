@@ -133,7 +133,7 @@ impl MmKind {
             MmKind::Bf16Tall | MmKind::Bf16TallSplit => ((2 + xp) * 64 * 20) * 4,
             MmKind::Bf16Wide => (2 * 128 * 20 + 2 * 128 * 20) * 4,
             MmKind::Mxfp8 | MmKind::Mxfp8Split | MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit => {
-                4 * 16 * 36 * 4
+                4 * 32 * 17 * 4
             }
             MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => (64 * 136 + 64 * 36) * 4,
             MmKind::Int4 | MmKind::Int4Split => 2 * 16 * 36 * 4,
