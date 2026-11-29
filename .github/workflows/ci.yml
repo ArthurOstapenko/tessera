@@ -723,7 +723,7 @@ jobs:
           fi
           [ "$CHANGES" = success ] || exit 1
           [ -z "$cancelled" ] || tools/scripts/runner-missing.sh
-      # Protected files and fork settings: see protected.yml.
+      # Title, body, protected files and fork settings: see pr-checks.yml.
       - if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -734,7 +734,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha }}
-        run: tools/scripts/protected-ran.sh
+        run: tools/scripts/pr-checks-ran.sh
       # Conflicts with PRs ranked by label: see tiers.yml and the
       # tiers job above.
       - if: github.event_name == 'pull_request'
