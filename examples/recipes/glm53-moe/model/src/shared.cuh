@@ -46,5 +46,9 @@ static __device__ inline uint4 load_bf16x8(const u16* p, bool aligned) {
   if (aligned) { u32 d[4]; trellis::ld_nc_v4(reinterpret_cast<const u8*>(p), d); return make_uint4(d[0], d[1], d[2], d[3]); }
   return make_uint4(u32(p[0]) | (u32(p[1]) << 16u), u32(p[2]) | (u32(p[3]) << 16u), u32(p[4]) | (u32(p[5]) << 16u), u32(p[6]) | (u32(p[7]) << 16u));
 }
+static __device__ inline uint4 load_bf16x8_evict(const u16* p, bool aligned) {
+  if (aligned) { u32 d[4]; trellis::ld_nc_v4<true>(reinterpret_cast<const u8*>(p), d); return make_uint4(d[0], d[1], d[2], d[3]); }
+  return load_bf16x8(p, false);
+}
 struct Mat { bytes base; u32 inp, out; bool input_side; };
 static __device__ inline Mat matrix(bytes p) { return {p, word(p, 0), word(p, 4), (word(p, 8) & trellis::SIDE_MASK) == trellis::INPUT_SIDE}; }

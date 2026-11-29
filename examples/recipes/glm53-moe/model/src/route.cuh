@@ -14,6 +14,13 @@ static __device__ inline void normalise_gates(float* gates, u32 lane, u32 n, flo
   __syncwarp();
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+static __device__ inline u32 route_key_bits(float f) {
+  u32 u = __float_as_uint(f);
+  return u ^ ((u >> 31u) ? 0xFFFFFFFFu : 0x80000000u);
+}
+#endif
+
 // One warp's picks and gates for 256 experts in registers.
 static __device__ void route_256(
     const float* scores, const float* bias, u32 row, u32 rows, u32 rks, bool fused, u16* ids,
@@ -50,7 +57,14 @@ static __device__ void route_256(
       u32 e = (i < 4u) ? (e0 + i) : (e0 + 124u + i);
       if (!(taken & (1u << i)) && (best == 256u || biased[i] > most)) { best = e; most = biased[i]; best_raw = raw[i]; }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 kb = (best == 256u) ? 0u : route_key_bits(most);
+    u32 top = __reduce_max_sync(0xFFFFFFFFu, kb);
+    best = __reduce_min_sync(0xFFFFFFFFu, (kb == top) ? best : 0xFFFFFFFFu);
+    best_raw = __shfl_sync(0xFFFFFFFFu, best_raw, (best & 127u) >> 2u);
+#else
     warp_argmax(256u, best, most, best_raw);
+#endif
     if (((best & 127u) >> 2u) == lane) taken |= 1u << (((best >> 7u) << 2u) | (best & 3u));
     if (lane == 0u) { ids[p] = (u16)best; gates[p] = best_raw; }
     sum += best_raw;
@@ -133,7 +147,7 @@ static __device__ __forceinline__ void route_gemv_half(
   }
 }
 
-// Streaming 8-BF16 router GEMV, 1..MAX_R rows, 2 experts/CTA.
+// Prefetched BF16 router GEMV, 1..MAX_R rows, 2 experts/CTA.
 template <u32 MAX_R>
 static __device__ __noinline__ void route_gemv_rows(
     const float* x, const u16* router, float* scores, float wsum[2][8][8],
@@ -144,26 +158,14 @@ static __device__ __noinline__ void route_gemv_rows(
     const u16* wr = router + (u64)e * hidden;
     u32 stid = (gw << 5u) | lane;
     float acc[MAX_R] = {};
-    for (u32 i = stid << 3u; i < hidden; i += 1024u) {
-      uint4 h = load_bf16x8(wr + i, aligned);
-      if constexpr (MAX_R > 4u) {
-        route_gemv_half<MAX_R>(x, rows, hidden, i, h.x, h.y, acc);
-        route_gemv_half<MAX_R>(x, rows, hidden, i + 4u, h.z, h.w, acc);
-      } else {
-        float w0 = __uint_as_float(h.x << 16u), w1 = __uint_as_float(h.x & 0xFFFF0000u);
-        float w2 = __uint_as_float(h.y << 16u), w3 = __uint_as_float(h.y & 0xFFFF0000u);
-        float w4 = __uint_as_float(h.z << 16u), w5 = __uint_as_float(h.z & 0xFFFF0000u);
-        float w6 = __uint_as_float(h.w << 16u), w7 = __uint_as_float(h.w & 0xFFFF0000u);
-#pragma unroll
-        for (u32 r = 0u; r < MAX_R; r++) {
-          if (r >= rows) break;
-          const float* xr = x + (u64)r * hidden + i;
-          float4 x0 = __ldg(reinterpret_cast<const float4*>(xr));
-          float4 x1 = __ldg(reinterpret_cast<const float4*>(xr + 4u));
-          acc[r] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x0.z, fmaf(w3, x0.w, acc[r]))));
-          acc[r] = fmaf(w4, x1.x, fmaf(w5, x1.y, fmaf(w6, x1.z, fmaf(w7, x1.w, acc[r]))));
-        }
-      }
+    u32 i0 = stid << 3u;
+    uint4 cur = (i0 < hidden) ? load_bf16x8_evict(wr + i0, aligned) : make_uint4(0u, 0u, 0u, 0u);
+    for (u32 i = i0; i < hidden; i += 1024u) {
+      u32 ni = i + 1024u;
+      uint4 nxt = (ni < hidden) ? load_bf16x8_evict(wr + ni, aligned) : make_uint4(0u, 0u, 0u, 0u);
+      route_gemv_half<MAX_R>(x, rows, hidden, i, cur.x, cur.y, acc);
+      route_gemv_half<MAX_R>(x, rows, hidden, i + 4u, cur.z, cur.w, acc);
+      cur = nxt;
     }
 #pragma unroll
     for (u32 r = 0u; r < MAX_R; r++) {
