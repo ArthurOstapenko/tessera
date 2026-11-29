@@ -36,13 +36,29 @@ impl Report for Bar {
             (State::Done, None) => {
                 let took = started.remove(&event.id).map(|s| s.elapsed().as_secs_f64());
                 let took = took.unwrap_or_default();
-                let _ = writeln!(out, "{}: {} in {took:.1} s", event.name, event.amount());
+                let _ = writeln!(out, "{}", finished(event, took));
             }
             (State::Stopped, None) => drop(started.remove(&event.id)),
             _ => {}
         }
         let _ = write!(out, "{}", line(&self.open.steps()).0);
         let _ = out.flush();
+    }
+
+    fn note(&self, text: &str) {
+        let _guard = self.started.lock();
+        let mut out = std::io::stderr().lock();
+        let _ = writeln!(out, "\r\x1b[2K{text}");
+        let _ = write!(out, "{}", line(&self.open.steps()).0);
+        let _ = out.flush();
+    }
+}
+
+/// A step that counted nothing shows only its time.
+fn finished(event: &Event, took: f64) -> String {
+    match event.done {
+        0 => format!("{} in {took:.1} s", event.name),
+        _ => format!("{}: {} in {took:.1} s", event.name, event.amount()),
     }
 }
 

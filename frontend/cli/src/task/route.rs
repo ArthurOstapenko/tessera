@@ -5,6 +5,7 @@ use crate::source::{self, Source, Stop, kind};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal};
 use tessera_chat::{FunctionCall, Message, ToolCall};
+use tessera_engine::progress::Unit;
 use tessera_frontend_settings::{KNOBS, knob_var};
 use tessera_recipe::{Catalog, Recipe};
 use tessera_serve::{Model, Slot};
@@ -332,7 +333,12 @@ impl Session {
     /// One request: a reply, or a task, then a reply.
     fn turn(&mut self, request: &str) -> Result<(), Stop> {
         let pick = match GUIDED {
-            true => pick(model(&self.slot), self.max_tokens, request)?,
+            true => {
+                let step = crate::progress::stderr().step("pick a command", Unit::Items, None);
+                let pick = pick(model(&self.slot), self.max_tokens, request)?;
+                step.finish();
+                pick
+            }
             false => json!({ "tool": "reply" }),
         };
         let token = self.token.as_deref();

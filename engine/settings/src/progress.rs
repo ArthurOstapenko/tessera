@@ -74,6 +74,11 @@ fn size(bytes: u64) -> String {
 /// Takes events. It may get them from many threads.
 pub trait Report: Send + Sync {
     fn report(&self, event: &Event);
+
+    /// Prints one line to stderr without breaking a live line.
+    fn note(&self, text: &str) {
+        eprintln!("{text}");
+    }
 }
 
 /// Where new steps report. The default reports nowhere.
@@ -100,6 +105,14 @@ impl Progress {
         Self {
             to: Some(to),
             parent: self.parent,
+        }
+    }
+
+    /// Prints one stderr line. A live progress line stays intact.
+    pub fn note(&self, text: &str) {
+        match &self.to {
+            Some(to) => to.note(text),
+            None => eprintln!("{text}"),
         }
     }
 
@@ -252,6 +265,13 @@ impl Report for Each {
     fn report(&self, event: &Event) {
         for to in &self.0 {
             to.report(event);
+        }
+    }
+
+    fn note(&self, text: &str) {
+        match self.0.first() {
+            Some(to) => to.note(text),
+            None => eprintln!("{text}"),
         }
     }
 }
