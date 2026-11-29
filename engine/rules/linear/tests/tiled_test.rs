@@ -176,6 +176,8 @@ fn codes_match_decode() {
             let x = noise(vec![rows, inp], &mut draws);
             let want = run(&g, &weights, 0, std::slice::from_ref(&x)).unwrap();
             let mut device = Device::guess(&settings).pinned(Pins::all(form));
+            // With no memory to widen into, host plans read codes.
+            device.platform.memory = 0;
             if fused {
                 device = device.favoring("turned");
             }

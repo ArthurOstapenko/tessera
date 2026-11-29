@@ -108,10 +108,13 @@ impl Platform {
         }
     }
 
+    /// The host's backend name.
+    pub const HOST: &str = "host";
+
     /// The host, whose executor plays a small matrix unit.
     pub fn host(limits: Limits) -> Self {
         let mut host = Self {
-            backend: "host".into(),
+            backend: Self::HOST.into(),
             arch: "cpu".into(),
             memory: host_memory(),
             ..Self::assumed(limits)

@@ -163,7 +163,7 @@ fn select_with(
         wants,
         sizes,
         upto,
-        &device.pins,
+        &device.stored_pins(g, sizes),
         device.kept,
         &parts,
         rank,

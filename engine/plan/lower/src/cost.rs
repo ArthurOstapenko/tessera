@@ -1,6 +1,6 @@
 //! Launch costs on one device, from timed samples.
 
-use crate::form::Pins;
+use crate::form::{BF16_FORM, Load, Pins};
 use crate::kernel_identity;
 use crate::kernels::moved;
 use crate::recipe::{Compute, Knobs, Recipe, Scoped};
@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 use tessera_codegen::kept::Layout;
 use tessera_engine_settings::{Backend, Pick, Settings};
-use tessera_graph::Parts;
+use tessera_graph::{DimName, Graph, Parts};
 use tessera_platform::{Limits, Platform};
 use tessera_sim::{Chip, Cluster, Cost, FIXED, Fit, Sample, Timings, ZoneKind, generic, known};
 
@@ -315,6 +315,34 @@ impl Device {
     /// Changes with anything that could alter a plan.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Heavy host weights become bf16 in plans when they fit.
+    pub fn stored_pins(&self, g: &Graph, sizes: &[(DimName, u64)]) -> Pins {
+        if self.platform.backend != Platform::HOST {
+            return self.pins.clone();
+        }
+        let mut wide = self.pins.clone();
+        let widen = |f: &mut &'static dyn Load| {
+            if f.heavy() {
+                *f = BF16_FORM;
+            }
+        };
+        widen(&mut wide.weights);
+        wide.named.iter_mut().for_each(|(_, f)| widen(f));
+        let size = |n| sizes.iter().find(|(d, _)| *d == n).map(|(_, v)| *v);
+        let mut bytes = 0;
+        for w in &g.weights {
+            let mut elements = 1;
+            for e in &w.ty.shape.0 {
+                elements *= e.value(&g.dims, &size).unwrap_or(1) as usize;
+            }
+            bytes += wide.form(&w.path).bytes(elements) as u64;
+        }
+        match bytes <= self.platform.memory {
+            true => wide,
+            false => self.pins.clone(),
+        }
     }
 
     /// The same device, with storage forms as `pins` say.
