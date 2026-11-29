@@ -218,6 +218,11 @@
       "words": false,
       "commands": {}
     },
+    "machine": {
+      "flags": [],
+      "words": false,
+      "commands": {}
+    },
     "models": {
       "flags": [
         {

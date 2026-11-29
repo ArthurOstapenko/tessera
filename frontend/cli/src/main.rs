@@ -4,6 +4,7 @@ mod check;
 #[cfg(test)]
 mod check_test;
 mod fetch;
+mod machine;
 mod mcp;
 #[cfg(test)]
 mod mcp_test;

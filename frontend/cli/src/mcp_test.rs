@@ -29,9 +29,12 @@ fn answers_the_protocol() {
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert_eq!(
         names,
-        ["serve", "fetch", "ask", "image", "embed", "tag", "stop"]
+        [
+            "serve", "fetch", "machine", "ask", "image", "embed", "tag", "stop"
+        ]
     );
     assert!(tools[0]["inputSchema"]["properties"]["recipe"].is_object());
+    assert!(tools[2]["inputSchema"]["properties"]["recipe"].is_null());
 
     let call = |name: &str| {
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",

@@ -51,7 +51,7 @@ fn names(catalog: &[Recipe], of: Option<&str>) -> Vec<String> {
 pub fn tools(catalog: &[Recipe]) -> Vec<&'static Entry> {
     let mut out = Vec::new();
     for e in &ENTRIES {
-        if e.example.is_some() && !names(catalog, e.kind).is_empty() {
+        if e.example.is_some() && (!e.source || !names(catalog, e.kind).is_empty()) {
             out.push(e);
         }
     }
@@ -68,10 +68,14 @@ pub fn schema(catalog: &[Recipe], tools: &[&Entry]) -> Value {
         "additionalProperties": false,
     })];
     for t in tools {
+        if !t.source {
+            branches.push(branch(t, None));
+            continue;
+        }
         let words = json!({ "type": "string", "minLength": 2, "maxLength": 60 });
         let models = json!({ "enum": names(catalog, t.kind) });
         for (key, value) in [("model", models), ("hub", words)] {
-            branches.push(branch(t, key, value));
+            branches.push(branch(t, Some((key, value))));
         }
     }
     json!({ "anyOf": branches })
@@ -89,17 +93,20 @@ fn knobs_schema() -> Value {
     json!({ "type": "object", "properties": props, "additionalProperties": false })
 }
 
-/// Tool `t`, its model under `key`, knobs, and its arguments.
-fn branch(t: &Entry, key: &str, model: Value) -> Value {
+/// Tool `t` with its model, knobs and arguments.
+fn branch(t: &Entry, model: Option<(&str, Value)>) -> Value {
     let mut schema = (t.schema)();
     let mut props = Map::new();
     props.insert("tool".into(), json!({ "enum": [t.name] }));
-    props.insert(key.into(), model);
+    let mut required = vec![json!("tool")];
+    if let Some((key, model)) = model {
+        props.insert(key.into(), model);
+        required.push(json!(key));
+    }
     props.insert("knobs".into(), knobs_schema());
     if let Value::Object(args) = schema["properties"].take() {
         props.extend(args);
     }
-    let mut required = vec![json!("tool"), json!(key)];
     if let Value::Array(args) = schema["required"].take() {
         required.extend(args);
     }
@@ -110,13 +117,20 @@ fn branch(t: &Entry, key: &str, model: Value) -> Value {
 
 /// `t`'s example request, and the pick it makes.
 fn example(catalog: &[Recipe], t: &Entry) -> (String, Value) {
+    let asked = t.example.unwrap_or_default();
+    if !t.source {
+        let mut pick = json!({ "tool": t.name });
+        if let (Value::Object(fields), Value::Object(args)) = (&mut pick, (t.example_args)()) {
+            fields.extend(args);
+        }
+        return (asked.into(), pick);
+    }
     let mut models: Vec<&Recipe> = Vec::new();
     for r in catalog {
         if t.kind.is_none_or(|k| k == kind(r)) {
             models.push(r);
         }
     }
-    let asked = t.example.unwrap_or_default();
     // A request by kind names the last model.
     let by_kind = asked.contains("{kind}");
     let recipe = if by_kind {
@@ -143,7 +157,10 @@ pub fn prompt(catalog: &[Recipe], tools: &[&Entry], request: &str) -> String {
     let mut out = String::from("Turn the request into one tesserax command, as JSON.\nTools:\n");
     out += "- reply: answer in text. Use it for questions, chat and anything else.\n";
     for t in tools {
-        let mut args = vec!["model or hub".to_string()];
+        let mut args = Vec::new();
+        if t.source {
+            args.push("model or hub".to_string());
+        }
         if let Value::Object(props) = &(t.schema)()["properties"] {
             args.extend(props.keys().cloned());
         }
@@ -219,6 +236,7 @@ pub fn argv(
         .find(|t| t.name == name && t.example.is_some());
     let tool = tool.ok_or_else(bad)?;
     let mut out = match (field("model"), field("hub")) {
+        _ if !tool.source => Vec::new(),
         (Some(model), _) if catalog.iter().any(|r| r.name == model) => {
             vec!["--recipe".to_string(), model.to_string()]
         }

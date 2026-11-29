@@ -188,7 +188,9 @@ pub fn tools() -> Vec<Value> {
     for e in entries() {
         let mut schema = (e.schema)();
         for ((key, _), about) in ORIGIN.iter().zip(&about) {
-            schema["properties"][key] = json!({"type": "string", "description": about});
+            if e.source {
+                schema["properties"][key] = json!({"type": "string", "description": about});
+            }
         }
         out.push(json!({"name": e.name, "description": e.about, "inputSchema": schema}));
     }

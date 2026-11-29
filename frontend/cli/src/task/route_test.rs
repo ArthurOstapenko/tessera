@@ -9,9 +9,10 @@ fn picks_become_commands() {
     assert_eq!(catalog.len(), CATALOG.len());
     let tools = tools(&catalog);
     let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
-    assert_eq!(names, ["serve", "fetch", "image", "embed"]);
+    assert_eq!(names, ["serve", "fetch", "machine", "image", "embed"]);
+    // A tool without a model has one branch.
     let branches = schema(&catalog, &tools)["anyOf"].as_array().map(Vec::len);
-    assert_eq!(branches, Some(2 * tools.len() + 1));
+    assert_eq!(branches, Some(2 * tools.len()));
     assert!(prompt(&catalog, &tools, "hi").ends_with("Request: hi\n"));
     let image = json!({ "tool": "image", "model": "flux2-klein", "prompt": "a fox", "n": 2 });
     let found = |words: &str| Ok(format!("found/{}", words.replace(' ', "-")));
@@ -53,6 +54,8 @@ fn picks_become_commands() {
         args.unwrap_or_default(),
         ["--recipe", "flux2-klein", "fetch"]
     );
+    let machine = argv(&json!({ "tool": "machine" }), &catalog, found);
+    assert_eq!(machine.ok().flatten().unwrap_or_default(), ["machine"]);
     let reply = argv(&json!({ "tool": "reply" }), &catalog, found);
     assert!(matches!(reply, Ok(None)));
     // Long lists reach the model cut, with a count.

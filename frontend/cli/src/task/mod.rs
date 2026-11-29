@@ -7,6 +7,7 @@ mod route_test;
 pub use route::run as route;
 
 use crate::fetch::Fetch;
+use crate::machine::Machine;
 use crate::serve::Serve;
 use crate::source::{Origin, Source, Stop};
 use std::io::{BufRead, IsTerminal, Write};
@@ -45,6 +46,8 @@ pub struct Entry {
     pub call: Call,
     /// Whether it keeps running, as a server does.
     pub stays: bool,
+    /// Whether it opens a model, so takes `model` or `hub`.
+    pub source: bool,
 }
 
 impl Entry {
@@ -71,13 +74,15 @@ const fn entry<T: Task, O: Target<T>>(group: &'static str, stays: bool) -> Entry
         accepts: accepts::<T, O>,
         call: call_entry::<T, O>,
         stays,
+        source: O::SOURCE,
     }
 }
 
 /// Commands first, then tasks. The router keeps this order.
-pub static ENTRIES: [Entry; 7] = [
+pub static ENTRIES: [Entry; 8] = [
     entry::<Serve, OnSource>("", true),
     entry::<Fetch, OnSource>("", false),
+    entry::<Machine, OnMachine>("", false),
     entry::<Ask, OnModel>(TASK, false),
     entry::<Chat, OnModel>(TASK, false),
     entry::<Image, OnModel>(TASK, false),
@@ -92,11 +97,18 @@ pub fn find(group: &str, name: &str) -> Option<&'static Entry> {
 
 /// A task's run target, and how the CLI opens one.
 trait Target<T: Task> {
+    /// Whether it opens a recipe or model.
+    const SOURCE: bool = true;
     /// Whether extra `flag` takes a value. `None` refuses the flag.
     fn takes(flag: &str) -> Option<bool>;
     /// The extra flags' usage.
     fn extra() -> String;
     fn run(task: T, source: Source, sink: &mut dyn Sink) -> Result<(), Error>;
+    /// Opens the source for `origin`, then runs.
+    fn call(task: T, origin: Option<Origin>, sink: &mut dyn Sink) -> Result<(), Stop> {
+        let source = Source::open_or_kind(origin, T::KIND, sink.progress())?;
+        Self::run(task, source, sink).map_err(stop)
+    }
 }
 
 /// A model the serve loader fills.
@@ -152,6 +164,29 @@ impl<T: Task + for<'a> Run<&'a mut Tagger>> Target<T> for OnTagger {
     }
 }
 
+/// No model, for commands about this machine.
+struct OnMachine;
+
+impl<T: Task + Run<()>> Target<T> for OnMachine {
+    const SOURCE: bool = false;
+
+    fn takes(_: &str) -> Option<bool> {
+        None
+    }
+
+    fn extra() -> String {
+        String::new()
+    }
+
+    fn run(task: T, _: Source, sink: &mut dyn Sink) -> Result<(), Error> {
+        task.run((), sink)
+    }
+
+    fn call(task: T, _: Option<Origin>, sink: &mut dyn Sink) -> Result<(), Stop> {
+        task.run((), sink).map_err(stop)
+    }
+}
+
 /// The opened recipe or model, for commands.
 struct OnSource;
 
@@ -185,8 +220,7 @@ fn call_entry<T: Task, O: Target<T>>(
 ) -> Result<(), Stop> {
     let task = T::parse(args, &O::takes);
     let task = task.map_err(|e| Stop::Tasks(Some(format!("{}: {e}", T::NAME))))?;
-    let source = Source::open_or_kind(origin, T::KIND, sink.progress())?;
-    O::run(task, source, sink).map_err(stop)
+    O::call(task, origin, sink)
 }
 
 /// A task's error as a `Stop`.

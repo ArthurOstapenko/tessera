@@ -33,34 +33,58 @@ pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
     if options.attic && settings.attic.is_none() {
         settings.attic = Some(tessera_frontend_settings::attic_default());
     }
-    let platform = sizer::platform(&settings);
-    let [total, available] = sizer::host();
-    let free = sizer::free(&settings);
+    let specs = specs(&settings);
+    let [total, available] = specs.host;
     let mut out = json!({
         "model": options.name.clone().unwrap_or_else(|| options.model.display().to_string()),
         "ctx": options.max_model_len,
         "slots": options.slots,
         "device": {
-            "backend": platform.backend,
-            "name": platform.name,
-            "integrated": platform.integrated,
-            "total": platform.memory,
-            "free": free,
+            "backend": specs.backend,
+            "name": specs.name,
+            "integrated": specs.integrated,
+            "total": specs.memory,
+            "free": specs.free,
         },
         "host": {"total": total, "available": available},
     });
     if boot {
         out["boot"] = self::boot(options, &settings)?;
     } else {
-        let free = free.unwrap_or(platform.memory);
+        let free = specs.free.unwrap_or(specs.memory);
         plan(
             options,
-            (free, platform.integrated, sizer::attic(&settings)),
+            (free, specs.integrated, sizer::attic(&settings)),
             &mut out,
         )?;
     }
     println!("{out}");
     Ok(())
+}
+
+/// The device and memory of this machine, in bytes.
+pub struct Specs {
+    pub name: String,
+    pub backend: String,
+    /// Whether the device uses host memory.
+    pub integrated: bool,
+    pub memory: u64,
+    pub free: Option<u64>,
+    /// Host total and available bytes.
+    pub host: [u64; 2],
+}
+
+/// Reads [`Specs`] for the device `settings` picks.
+pub fn specs(settings: &Settings) -> Specs {
+    let platform = sizer::platform(settings);
+    Specs {
+        name: platform.name,
+        backend: platform.backend,
+        integrated: platform.integrated,
+        memory: platform.memory,
+        free: sizer::free(settings),
+        host: sizer::host(),
+    }
 }
 
 /// Loads with runners that count bytes, then compares with `free`.
