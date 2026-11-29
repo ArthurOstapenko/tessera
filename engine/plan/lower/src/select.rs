@@ -191,13 +191,18 @@ fn select_with(
         .collect();
     tree.end_regions(&whole);
     let nodes = (0..tree.len() as u32).map(T);
+    let zone_count = if device.ranks.is_empty() {
+        device.zones()
+    } else {
+        1
+    };
     let mut cover = Cover {
         tree: &tree,
         device,
         favorite: rules.iter().copied().find(|r| device.favors(r.name)),
         rules,
         best: (0..tree.len())
-            .map(|_| (0..device.zones()).map(|_| None).collect())
+            .map(|_| (0..zone_count).map(|_| None).collect())
             .collect(),
         wanted: vec![Vec::new(); tree.len()],
         bare: Vec::new(),

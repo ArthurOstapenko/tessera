@@ -474,21 +474,21 @@ impl Device {
 
     /// Seconds for one launch in `zone`. Cold ones stream weights.
     pub fn seconds_in(&self, zone: u32, k: &dyn Kernel, len: usize, cold: bool) -> f64 {
-        match (zone, self.cluster.kind(zone as usize)) {
-            (0, kind) | (_, kind @ ZoneKind::Cpu) => {
-                self.estimate_with(kind, k, || kernel_identity(k), len, cold)
-            }
-            _ => FIXED + k.guess() * k.work(len),
+        let kind = self.cluster.kind(zone as usize);
+        if kind == self.cluster.kind(0) || kind == ZoneKind::Cpu {
+            self.estimate_with(kind, k, || kernel_identity(k), len, cold)
+        } else {
+            FIXED + k.guess() * k.work(len)
         }
     }
 
     /// Seconds for one launch using a kernel's cached identity.
     pub(crate) fn seconds_ref(&self, zone: u32, k: &KernelRef, len: usize, cold: bool) -> f64 {
-        match (zone, self.cluster.kind(zone as usize)) {
-            (0, kind) | (_, kind @ ZoneKind::Cpu) => {
-                self.estimate_with(kind, &**k, || k.identity(), len, cold)
-            }
-            _ => FIXED + k.guess() * k.work(len),
+        let kind = self.cluster.kind(zone as usize);
+        if kind == self.cluster.kind(0) || kind == ZoneKind::Cpu {
+            self.estimate_with(kind, &**k, || k.identity(), len, cold)
+        } else {
+            FIXED + k.guess() * k.work(len)
         }
     }
 

@@ -127,6 +127,10 @@ impl<'a> Cover<'a> {
     }
 
     fn zones(&self) -> std::ops::Range<u32> {
+        // Ranked plans stay on zone 0.
+        if !self.device.ranks.is_empty() {
+            return 0..1;
+        }
         0..self.device.zones()
     }
 
