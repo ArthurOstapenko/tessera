@@ -21,7 +21,9 @@ fn engine(place: Option<(u32, &str, TcpListener)>, asks: Option<Asks>) -> Engine
     let g = stepper::<Norm, Swiglu>(&decoder::Config::qwen3_small());
     let stored = weights(&g, &mut Noise(3)).into_iter().map(Weight::Floats);
     let stored: Vec<Weight> = stored.collect();
-    let links = ranks.join(&settings, &Default::default()).unwrap();
+    let links = ranks
+        .join(&settings, &Default::default(), &Default::default())
+        .unwrap();
     let at = (&Recipe::default(), &settings);
     let mut engine = ranks.open(links, g, 16, at).unwrap();
     engine.load(&stored).unwrap();
@@ -81,7 +83,9 @@ fn sizes_ranks_offline() {
         backend: Pick::Host,
         ..Settings::default()
     };
-    let links = ranks.join(&settings, &Default::default()).unwrap();
+    let links = ranks
+        .join(&settings, &Default::default(), &Default::default())
+        .unwrap();
     let g = stepper::<Norm, Swiglu>(&decoder::Config::qwen3_small());
     let at = (&Recipe::default(), &settings);
     let _engine = ranks.open(links, g, 16, at).unwrap();

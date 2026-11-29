@@ -1,7 +1,9 @@
 use super::generate::{check_lowering, lowering};
 use super::{Pick, pick};
 use crate::start::{Options, flags};
+use std::sync::{Arc, Mutex};
 use tessera_engine::form::{BF16_FORM, F32_FORM};
+use tessera_engine::progress::{Event, Open, Progress, Report, State};
 use tessera_engine::{Backend, Compute, DType, Dtype, Engine, Pick as DevicePick, Pins, Recipe};
 use tessera_engine::{Settings, Site, mla};
 
@@ -110,66 +112,87 @@ fn dtypes_fold() {
     );
 }
 
+fn with_backend(backend: DevicePick) -> Settings {
+    Settings {
+        backend,
+        ..Settings::default()
+    }
+}
+
 #[test]
 fn deep_warm_fails_offline() {
     let mut cfg = mla::Config::glm53_small();
-    cfg.stack.max_seqs = 1;
-    cfg.stack.max_context = 1024;
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 1024);
     cfg.index.as_mut().unwrap().keep = 512;
     let g = mla::stepper::<mla::RotatedMoe>(&cfg);
     let recipe: Recipe = serde_json::from_str(
         r#"{"scoped":[{"at":"*","barred":["listed","listed_fused","cpu_listed"]}]}"#,
     )
     .unwrap();
+    // Ordinary serving skips deep warm and emits phase progress.
+    let (open, starts) = (Arc::new(Open::default()), Arc::new(Mutex::new(Vec::new())));
+    let warm = Arc::new(Mutex::new((0u64, 0u64)));
+    struct Spy(Arc<Mutex<Vec<String>>>, Arc<Mutex<(u64, u64)>>);
+    impl Report for Spy {
+        fn report(&self, e: &Event) {
+            if e.state == State::Start {
+                self.0.lock().unwrap().push(e.name.to_string());
+            } else if e.state == State::Done && &*e.name == "warm plans" {
+                *self.1.lock().unwrap() = (e.done, e.total.unwrap_or(0));
+            }
+        }
+    }
+    let spy = Arc::new(Spy(starts.clone(), warm.clone()));
     let opts = Options {
         slots: 1,
         max_batch_rows: Some(4),
         allow_failed_lowering: true,
+        progress: Progress::new(open.clone()).also(spy),
         ..Options::default()
     };
-    // Ordinary serving skips deep warm and stays green.
-    let host = Settings {
-        backend: DevicePick::Host,
-        ..Settings::default()
-    };
+    let host = with_backend(DevicePick::Host);
     let mut serving = Engine::open(g.clone(), 1024, &recipe, &host).unwrap();
     check_lowering(&opts, &mut serving, None).unwrap();
+    assert!(open.steps().is_empty());
+    let got: Vec<String> = starts.lock().unwrap().clone();
+    assert_eq!(
+        got,
+        [
+            "check lowering",
+            "warm plans",
+            "warm prefill 4",
+            "warm decode 1"
+        ]
+    );
+    assert_eq!(*warm.lock().unwrap(), (2, 2));
 
     // Shallow warm passes while deep warm fails offline checks.
     let _session = tessera_engine::check::start("sm_121").unwrap();
-    let cuda = Settings {
-        backend: DevicePick::Gpu(Backend::Cuda),
-        ..Settings::default()
-    };
+    let cuda = with_backend(DevicePick::Gpu(Backend::Cuda));
     let mut offline = Engine::open(g, 1024, &recipe, &cuda).unwrap();
     offline.warm(4, true).unwrap();
     offline.warm(1, false).unwrap();
     let err = check_lowering(&opts, &mut offline, None).unwrap_err();
-    assert!(err.contains("phase=prefill"), "{err}");
-    assert!(err.contains("rows=4"), "{err}");
-    assert!(err.contains("context=1024"), "{err}");
+    assert!(
+        err.contains("phase=prefill") && err.contains("rows=4") && err.contains("context=1024"),
+        "{err}"
+    );
 }
 
 #[test]
 fn host_tier_ratio() {
     let mut cfg = mla::Config::glm53_small();
-    cfg.stack.layers = 8;
-    cfg.dense_layers = 1;
-    cfg.stack.max_seqs = 4;
-    cfg.stack.max_context = 4096;
+    (cfg.stack.layers, cfg.dense_layers) = (8, 1);
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (4, 4096);
     cfg.index.as_mut().unwrap().every = 4;
     let g = mla::stepper::<mla::RotatedMoe>(&cfg);
     let (kv_w, idx_w) = tessera_engine::kept_row_widths(&g);
     let want_kv = 8 * (cfg.latent + cfg.rope) as usize;
-    let n_idx = g.kept.len() - 8;
-    let want_idx = n_idx * cfg.index.as_ref().unwrap().dim as usize;
+    let want_idx = (g.kept.len() - 8) * cfg.index.as_ref().unwrap().dim as usize;
     assert_eq!((kv_w, idx_w), (want_kv, want_idx));
 
     let _session = tessera_engine::check::start("sm_120").unwrap();
-    let cuda = Settings {
-        backend: DevicePick::Gpu(Backend::Cuda),
-        ..Settings::default()
-    };
+    let cuda = with_backend(DevicePick::Gpu(Backend::Cuda));
     let opts = Options {
         slots: 4,
         max_model_len: 262_144,
@@ -180,7 +203,6 @@ fn host_tier_ratio() {
     super::generate::apply_host_tier(&opts, &cuda, &g, &mut recipe, false);
     let (kv_vram, cap) = recipe.index_rows.expect("host tier split set");
     assert_eq!(cap, 655_360);
-    let expected = (262_144 * (kv_w + idx_w) - cap * idx_w) / kv_w;
-    assert_eq!(kv_vram, expected);
+    assert_eq!(kv_vram, (262_144 * (kv_w + idx_w) - cap * idx_w) / kv_w);
     assert!(kv_vram > 174_784, "got kv_vram={kv_vram}");
 }

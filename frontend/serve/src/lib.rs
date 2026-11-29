@@ -23,6 +23,8 @@ pub mod ranks;
 mod ranks_test;
 mod recover;
 pub mod start;
+#[cfg(test)]
+mod start_test;
 pub mod task;
 
 mod wire;

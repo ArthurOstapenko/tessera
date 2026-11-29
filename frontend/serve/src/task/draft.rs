@@ -1,9 +1,10 @@
 //! Generation with a DFlash drafter, when `--draft` is given.
 
 use super::generate::{
-    apply_host_tier, attach_kv, check_lowering, guides, lowering, queue, user_rules, wants_paged,
+    apply_host_tier, attach_kv, check_lowering, guides, lowering, queue, ready_ranks, user_rules,
+    wants_paged,
 };
-use super::{Entry, Flag, Load, Pick};
+use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
 use std::time::Instant;
@@ -70,22 +71,27 @@ pub(super) fn open_target(
         recipe.config = target.config.clone();
     }
     let count = target.graph.weights.len() as u32;
-    let mut engine = o.ranks.open(
-        links,
-        target.graph.clone(),
-        o.max_model_len,
-        (&recipe, settings),
-    )?;
-    if let Some(ple) = target.ple.clone() {
-        let store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
-        engine.set_ple(store);
-    }
-    let shares: Vec<_> = (0..count).map(|at| engine.share(at)).collect();
-    let shares = |at: u32| shares[at as usize];
-    (target.weights)
-        .each_counted(&o.progress, count, shares, |at, w| engine.load_weight(at, w))
-        .map_err(|e| format!("target weights: {e}"))?;
-    engine.ready().map_err(|e| e.to_string())?;
+    let mut engine = phase(&o.progress, "target", |progress| {
+        let mut engine = phase(progress, "compile", |_| {
+            o.ranks.open(
+                links,
+                target.graph.clone(),
+                o.max_model_len,
+                (&recipe, settings),
+            )
+        })?;
+        if let Some(ple) = target.ple.clone() {
+            let store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
+            engine.set_ple(store);
+        }
+        let shares: Vec<_> = (0..count).map(|at| engine.share(at)).collect();
+        let shares = |at: u32| shares[at as usize];
+        (target.weights)
+            .each_counted(progress, count, shares, |at, w| engine.load_weight(at, w))
+            .map_err(|e| format!("target weights: {e}"))?;
+        Ok(engine)
+    })?;
+    ready_ranks(o, &mut engine, &o.progress)?;
     Ok((engine, target))
 }
 
@@ -115,7 +121,10 @@ pub(super) fn begin<'a>(load: &'a Load, settings: &Settings, batched: bool) -> R
         return Err(format!("{mode} cannot combine with --guided"));
     }
     let start = Instant::now();
-    let links = load.options.ranks.join(settings, &load.options.knobs())?;
+    let links = load
+        .options
+        .ranks
+        .join(settings, &load.options.knobs(), &load.options.progress)?;
     Ok(Begin {
         start,
         links,
@@ -183,40 +192,44 @@ pub(super) fn open_drafter(
         ..Recipe::default()
     };
     let recipe = super::generate::dtyped(o, base);
-    let mut drafter = match links {
-        Some((sums, grid)) => {
-            let gpu = settings.gpu().is_some();
-            let place = Place::mesh(sums.ranks() as usize, o.ranks.parts().to_vec(), gpu)
-                .with_wire(o.ranks.sum_wire());
-            Drafter::open_ranked(
-                pair.graph.clone(),
-                pair.context,
-                pair.block,
-                pair.mask_token,
-                (&recipe, settings),
-                place,
-                sums,
-                grid,
-            )
-        }
-        None => Drafter::open(
-            pair.graph.clone(),
-            pair.context,
-            pair.block,
-            pair.mask_token,
-            &recipe,
-            settings,
-        ),
-    }
-    .map_err(|e| e.to_string())?;
-    drafter.set_causal(pair.causal);
-    let count = drafter.weight_count();
-    let shares: Vec<_> = (0..count).map(|at| drafter.share(at)).collect();
-    let take = |at, w: &_| drafter.load_weight(at, w);
-    pair.weights
-        .each_counted(&o.progress, count, |at| shares[at as usize], take)
-        .map_err(|e| format!("DFlash drafter weights: {e}"))?;
-    Ok(drafter)
+    phase(&o.progress, "dflash", |progress| {
+        let mut drafter = phase(progress, "compile", |_| {
+            match links {
+                Some((sums, grid)) => {
+                    let gpu = settings.gpu().is_some();
+                    let place = Place::mesh(sums.ranks() as usize, o.ranks.parts().to_vec(), gpu)
+                        .with_wire(o.ranks.sum_wire());
+                    Drafter::open_ranked(
+                        pair.graph.clone(),
+                        pair.context,
+                        pair.block,
+                        pair.mask_token,
+                        (&recipe, settings),
+                        place,
+                        sums,
+                        grid,
+                    )
+                }
+                None => Drafter::open(
+                    pair.graph.clone(),
+                    pair.context,
+                    pair.block,
+                    pair.mask_token,
+                    &recipe,
+                    settings,
+                ),
+            }
+            .map_err(|e| e.to_string())
+        })?;
+        drafter.set_causal(pair.causal);
+        let count = drafter.weight_count();
+        let shares: Vec<_> = (0..count).map(|at| drafter.share(at)).collect();
+        let take = |at, w: &_| drafter.load_weight(at, w);
+        pair.weights
+            .each_counted(progress, count, |at| shares[at as usize], take)
+            .map_err(|e| format!("DFlash drafter weights: {e}"))?;
+        Ok(drafter)
+    })
 }
 
 /// Drives a single-slot speculative decoder loop.
@@ -264,6 +277,7 @@ pub(super) fn drive_batch(
     generate: Generate,
 ) -> Result<(), String> {
     if load.options.ranks.follows() {
+        load.ready();
         return batch.follow().map_err(|e| e.to_string());
     }
     let mut jobs = queue(load, generate, false);
@@ -307,14 +321,16 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (target_links, draft_links) = split_links(b.links);
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];
-    let pair = tessera_bundle::dflash::load(
-        [&o.model, draft_dir],
-        (at, b.steps),
-        &rules,
-        &o.config,
-        manifest,
-    )
-    .map_err(|e| e.to_string())?;
+    let pair = phase(&o.progress, "read model", |_| {
+        tessera_bundle::dflash::load(
+            [&o.model, draft_dir],
+            (at, b.steps),
+            &rules,
+            &o.config,
+            manifest,
+        )
+        .map_err(|e| e.to_string())
+    })?;
     let mut drafter = open_drafter(o, draft_links, &pair, &settings)?;
     let (mut engine, target) = open_target(o, target_links, pair.target, &settings)?;
     let seconds = start.elapsed().as_secs_f64();
@@ -336,6 +352,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         spec = spec.with_prefill_chunk(rows);
     }
     if o.ranks.follows() {
+        load.ready();
         return spec.follow().map_err(|e| e.to_string());
     }
     let mut spec = spec.with_spec_len(sl);

@@ -1,7 +1,7 @@
 //! Text generation, batched over slots and ranks.
 
 use super::intake::{Arrival, Feed, Wake};
-use super::{Entry, Flag, Load, Pick};
+use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::Links;
 use crate::start::Options;
 use std::sync::{Arc, Mutex, mpsc};
@@ -258,6 +258,16 @@ fn warm_bucket(
     Ok(())
 }
 
+/// Waits for every rank to finish loading, if ranked.
+pub(super) fn ready_ranks(o: &Options, engine: &mut Engine, p: &Progress) -> Result<(), String> {
+    if o.ranks.alone() {
+        return engine.ready().map_err(|e| e.to_string());
+    }
+    phase(p, "sync ranks", |_| {
+        engine.ready().map_err(|e| e.to_string())
+    })
+}
+
 /// Reports lowering on rank 0 and warms plans.
 pub(super) fn check_lowering(
     o: &Options,
@@ -268,86 +278,87 @@ pub(super) fn check_lowering(
     let checking = tessera_engine::check::active();
     let chunk = engine.chunk(o.max_batch_rows);
     if show {
-        let mut fell = false;
-        match engine.lowering_report(1) {
-            Ok(report) => {
-                fell |= report.has_fallbacks();
-                if let Some(text) = report.notice(o.explain_lowering, "--explain-lowering") {
-                    eprintln!("{text}");
+        let fell = phase(&o.progress, "check lowering", |_| {
+            let mut fell = false;
+            match engine.lowering_report(1) {
+                Ok(report) => {
+                    fell |= report.has_fallbacks();
+                    if let Some(text) = report.notice(o.explain_lowering, "--explain-lowering") {
+                        eprintln!("{text}");
+                    }
                 }
-            }
-            Err(e) if checking => {
-                return Err(format!(
-                    "offline lowering failed (phase=decode, rows=1, context=1): {e}"
-                ));
-            }
-            Err(e) => eprintln!("warning: lowering report failed: {e}"),
-        }
-        if o.explain_lowering
-            && let Some(rows) = extra_rows
-            && rows > 1
-            && let Ok(report) = engine.lowering_report(rows)
-        {
-            eprintln!("{}", report.format(12));
-        }
-        // A prefill step off the fast path runs far slower.
-        match engine.prefill_report(chunk) {
-            Ok(_) if chunk == 1 => {}
-            Ok(report) => {
-                fell |= report.has_fallbacks();
-                if let Some(text) = report.notice(o.explain_lowering, "--explain-lowering") {
-                    eprintln!("{text}");
+                Err(e) if checking => {
+                    return Err(format!(
+                        "offline lowering failed (phase=decode, rows=1, context=1): {e}"
+                    ));
                 }
+                Err(e) => eprintln!("warning: lowering report failed: {e}"),
             }
-            Err(e) if checking => {
-                return Err(format!(
-                    "offline lowering failed (phase=prefill, rows={chunk}, context={chunk}): {e}"
-                ));
+            if o.explain_lowering
+                && let Some(rows) = extra_rows
+                && rows > 1
+                && let Ok(report) = engine.lowering_report(rows)
+            {
+                eprintln!("{}", report.format(12));
             }
-            Err(e) => eprintln!("warning: prefill lowering report failed: {e}"),
-        }
+            // A prefill step off the fast path runs far slower.
+            match engine.prefill_report(chunk) {
+                Ok(_) if chunk == 1 => {}
+                Ok(report) => {
+                    fell |= report.has_fallbacks();
+                    if let Some(text) = report.notice(o.explain_lowering, "--explain-lowering") {
+                        eprintln!("{text}");
+                    }
+                }
+                Err(e) if checking => {
+                    return Err(format!(
+                        "offline lowering failed (phase=prefill, rows={chunk}, context={chunk}): {e}"
+                    ));
+                }
+                Err(e) => eprintln!("warning: prefill lowering report failed: {e}"),
+            }
+            Ok(fell)
+        })?;
         if fell && !o.allow_failed_lowering {
             return Err(
                 "lowering fell off fast path - pass --allow-failed-lowering to boot".into(),
             );
         }
     }
+    let decode = warm_rows(o.slots, extra_rows);
+    let mut buckets = Vec::new();
     if chunk > 1 {
-        warm_bucket(
-            checking,
-            show,
-            "prefill",
-            chunk,
-            chunk,
-            engine.warm(chunk, true),
-        )?;
+        buckets.push(("prefill", chunk, true, chunk));
     }
-    for rows in warm_rows(o.slots, extra_rows) {
-        warm_bucket(checking, show, "decode", rows, 1, engine.warm(rows, false))?;
+    for &rows in &decode {
+        buckets.push(("decode", rows, false, 1));
     }
     if checking {
         let deep = engine.context().min(chunk.saturating_mul(2).max(4096));
         if deep > chunk {
-            warm_bucket(
-                true,
-                show,
-                "prefill",
-                chunk,
-                deep,
-                engine.warm_at(chunk, true, deep),
-            )?;
-            for rows in warm_rows(o.slots, extra_rows) {
-                warm_bucket(
-                    true,
-                    show,
-                    "decode",
-                    rows,
-                    deep,
-                    engine.warm_at(rows, false, deep),
-                )?;
+            buckets.push(("prefill", chunk, true, deep));
+            for &rows in &decode {
+                buckets.push(("decode", rows, false, deep));
             }
         }
     }
+    let warming = (o.progress).step("warm plans", Unit::Items, Some(buckets.len() as u64));
+    let inner = warming.progress();
+    for (kind, rows, prefill, context) in buckets {
+        let label = format!("warm {kind} {rows}");
+        phase(&inner, label, |_| {
+            warm_bucket(
+                checking,
+                show,
+                kind,
+                rows,
+                context,
+                engine.warm_at(rows, prefill, context),
+            )
+        })?;
+        warming.advance(1);
+    }
+    warming.finish();
     Ok(())
 }
 
@@ -361,9 +372,11 @@ pub(super) fn guides(
     match (load.on("--guided"), engine.words()) {
         (false, _) => Ok(None),
         (true, None) => Err("the model has no mask port".into()),
-        (true, Some(words)) => tessera_tasks::guides(tokenizer, stop, words)
-            .map(Some)
-            .map_err(|e| e.to_string()),
+        (true, Some(words)) => phase(&load.options.progress, "guides", |_| {
+            tessera_tasks::guides(tokenizer, stop, words)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }),
     }
 }
 
@@ -439,9 +452,9 @@ impl Source<'_> {
         let o = self.o;
         let at = (&self.recipe, &self.settings);
         let count = self.graph.weights.len() as u32;
-        let compiling = progress.step("compile", Unit::Items, None);
-        let mut engine = o.ranks.open(links, self.graph.clone(), o.max_model_len, at)?;
-        compiling.finish();
+        let mut engine = phase(progress, "compile", |_| {
+            o.ranks.open(links, self.graph.clone(), o.max_model_len, at)
+        })?;
         if let Some(ple) = self.ple.clone() {
             let store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
             engine.set_ple(store);
@@ -451,7 +464,7 @@ impl Source<'_> {
         let take = |at, w: &_| engine.load_weight(at, w);
         let loading = (self.weights).each_counted(progress, count, shares, take);
         loading.map_err(|e| e.to_string())?;
-        engine.ready().map_err(|e| e.to_string())?;
+        ready_ranks(o, &mut engine, progress)?;
         Ok(engine)
     }
 
@@ -488,7 +501,7 @@ fn serve(mut batch: Batch, jobs: &mut Feed<Job>, seat: &Seated) -> Result<Parked
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let guided = load.on("--guided");
-    let links = o.ranks.join(&settings, &o.knobs())?;
+    let links = o.ranks.join(&settings, &o.knobs(), &o.progress)?;
     let rules = user_rules(&settings)?;
     let (slots, context) = (o.slots as u64, o.max_model_len as u64);
     // Ranks keep one entry, as they did before scoring.
@@ -500,14 +513,15 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let at = [slots, context];
     let manifest = load.given("--manifest");
     let module = o.module.as_deref();
-    let reading = o.progress.step("read model", Unit::Items, None);
-    let built = module.map(|m| tessera_bundle::load_module(&o.model, at, &rules, &o.config, manifest, m));
-    let loaded = match built.transpose().map_err(|e| e.to_string())?.flatten() {
-        Some(bundle) => bundle,
-        None => tessera_bundle::load_named(&o.model, at, &rules, steps, &o.config, manifest)
-            .map_err(|e| e.to_string())?,
-    };
-    reading.finish();
+    let loaded = phase(&o.progress, "read model", |_| {
+        let built =
+            module.map(|m| tessera_bundle::load_module(&o.model, at, &rules, &o.config, manifest, m));
+        match built.transpose().map_err(|e| e.to_string())?.flatten() {
+            Some(bundle) => Ok(bundle),
+            None => tessera_bundle::load_named(&o.model, at, &rules, steps, &o.config, manifest)
+                .map_err(|e| e.to_string()),
+        }
+    })?;
     let scores = loaded.graph.entries.len() > 1;
     let mut recipe = lowering(o, loaded.pins);
     if wants_paged(o, &settings) && recipe.kept.page().is_none() {
@@ -530,6 +544,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let kv_on = attach_kv(o, &settings, &mut engine)?;
     check_lowering(o, &mut engine, (o.slots > 1).then(|| o.slots.min(4)))?;
     if o.ranks.follows() {
+        load.ready();
         return engine.follow().map_err(|e| e.to_string());
     }
     let generate = Generate {

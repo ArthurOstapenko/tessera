@@ -3,8 +3,9 @@
 use crate::start::Options;
 use crate::{Model, Slot};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tessera_engine::Settings;
-use tessera_engine::progress::Step;
+use tessera_engine::progress::{Progress, Step, Unit};
 use tessera_engine::turns::{Seated, Turns};
 use tessera_tasks::api::{GenerateImage, Info, Tokens};
 
@@ -87,6 +88,8 @@ pub struct Load<'a> {
     pub options: &'a Options,
     pub info: Info,
     pub slot: &'a Slot,
+    /// When the load began.
+    pub started: Instant,
     /// The load's step, done when the slot fills.
     pub step: Mutex<Option<Step>>,
     /// Counts requests that ask for a profile, under `TESSERA_PROFILE=dynamic`.
@@ -95,7 +98,47 @@ pub struct Load<'a> {
     pub turns: &'a Arc<Turns>,
 }
 
-impl Load<'_> {
+/// Runs `f` inside one progress step and finishes on `Ok`.
+pub(super) fn phase<T>(
+    progress: &Progress,
+    name: impl Into<Arc<str>>,
+    f: impl FnOnce(&Progress) -> Result<T, String>,
+) -> Result<T, String> {
+    let step = progress.step(name, Unit::Items, None);
+    let out = f(&step.progress())?;
+    step.finish();
+    Ok(out)
+}
+
+/// Formats the stderr ready line for one loaded model.
+pub(crate) fn ready_line(name: &str, follower: Option<u32>, seconds: f64) -> String {
+    match follower {
+        Some(rank) => format!("rank {rank}: ready {name} in {seconds:.1} s"),
+        None => format!("ready: {name} in {seconds:.1} s"),
+    }
+}
+
+impl<'a> Load<'a> {
+    /// Builds a `Load` starting the boot timer now.
+    pub fn new(
+        options: &'a Options,
+        info: Info,
+        slot: &'a Slot,
+        step: Step,
+        asks: Option<tessera_engine::Asks>,
+        turns: &'a Arc<Turns>,
+    ) -> Self {
+        Self {
+            options,
+            info,
+            slot,
+            started: Instant::now(),
+            step: Mutex::new(Some(step)),
+            asks,
+            turns,
+        }
+    }
+
     /// The value of a flag an entry owns.
     pub fn given(&self, flag: &str) -> Option<&str> {
         self.options.given.get(flag).map(String::as_str)
@@ -120,6 +163,28 @@ impl Load<'_> {
         (self.turns).seat(&self.info.name, self.options.priority, bytes)
     }
 
+    /// Finishes the load step and logs total boot time.
+    pub fn ready(&self) {
+        if let Some(step) = self.step.lock().ok().and_then(|mut s| s.take()) {
+            step.finish();
+            if !tessera_engine::sizer::counting() {
+                let follower = self
+                    .options
+                    .ranks
+                    .follows()
+                    .then(|| self.options.ranks.rank());
+                eprintln!(
+                    "{}",
+                    ready_line(
+                        &self.info.name,
+                        follower,
+                        self.started.elapsed().as_secs_f64()
+                    )
+                );
+            }
+        }
+    }
+
     /// Fills the slot. Traits `with` leaves empty answer 404.
     pub fn fill(&self, tokens: Arc<dyn Tokens>, with: impl FnOnce(&mut Model)) {
         let mut model = Model {
@@ -135,9 +200,7 @@ impl Load<'_> {
         };
         with(&mut model);
         let _ = self.slot.set(model);
-        if let Some(step) = self.step.lock().ok().and_then(|mut s| s.take()) {
-            step.finish();
-        }
+        self.ready();
     }
 
     /// Fills the slot with one image model.

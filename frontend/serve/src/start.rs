@@ -5,8 +5,8 @@ use crate::{Models, Slot};
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tessera_bundle::Overrides;
 use tessera_engine::hf::LAYERS;
@@ -441,13 +441,6 @@ fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), Stri
     let name = options.name.as_deref().unwrap_or("model");
     let step = (options.progress).step(format!("load {name}"), Unit::Items, None);
     options.progress = step.progress();
-    let load = Load {
-        options: &options,
-        info,
-        slot: &slot,
-        step: Mutex::new(Some(step)),
-        asks: settings.asks.clone(),
-        turns,
-    };
+    let load = Load::new(&options, info, &slot, step, settings.asks.clone(), turns);
     task::pick(&options).and_then(|entry| (entry.open)(&load, settings))
 }

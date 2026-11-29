@@ -150,6 +150,12 @@ impl Step {
         self.moved();
     }
 
+    /// Adds `n` and reports immediately, for coarse steps.
+    pub fn advance(&self, n: u64) {
+        self.done.fetch_add(n, Ordering::Relaxed);
+        self.send(State::Move);
+    }
+
     /// Sets the count.
     pub fn set(&self, done: u64) {
         self.done.store(done, Ordering::Relaxed);

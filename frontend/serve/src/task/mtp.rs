@@ -5,7 +5,7 @@ use super::draft::{
     open_target, serve, spec_len, split_links,
 };
 use super::generate::check_lowering;
-use super::{Entry, Flag, Load, Pick};
+use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
 use tessera_bundle::mtp::Mtp;
@@ -50,31 +50,35 @@ pub(super) fn open_mtp(
     if recipe.config.is_none() {
         recipe.config = pair.target.config.clone();
     }
-    let mut drafter = match links {
-        Some((sums, grid)) => {
-            let gpu = settings.gpu().is_some();
-            let place = Place::mesh(sums.ranks() as usize, o.ranks.parts().to_vec(), gpu)
-                .with_grid(grid)
-                .with_moe_tp(o.ranks.moe_tp())
-                .with_wire(o.ranks.sum_wire());
-            MtpDrafter::open_ranked(
-                pair.graph.clone(),
-                o.max_model_len,
-                (&recipe, settings),
-                place,
-                sums,
-            )
-        }
-        None => MtpDrafter::open(pair.graph.clone(), o.max_model_len, &recipe, settings),
-    }
-    .map_err(|e| e.to_string())?;
-    let count = drafter.weight_count();
-    let shares: Vec<_> = (0..count).map(|at| drafter.share(at)).collect();
-    let take = |at, w: &_| drafter.load_weight(at, w);
-    pair.weights
-        .each_counted(&o.progress, count, |at| shares[at as usize], take)
-        .map_err(|e| format!("MTP layer {} weights: {e}", pair.layer))?;
-    Ok(drafter)
+    phase(&o.progress, "mtp", |progress| {
+        let mut drafter = phase(progress, "compile", |_| {
+            match links {
+                Some((sums, grid)) => {
+                    let gpu = settings.gpu().is_some();
+                    let place = Place::mesh(sums.ranks() as usize, o.ranks.parts().to_vec(), gpu)
+                        .with_grid(grid)
+                        .with_moe_tp(o.ranks.moe_tp())
+                        .with_wire(o.ranks.sum_wire());
+                    MtpDrafter::open_ranked(
+                        pair.graph.clone(),
+                        o.max_model_len,
+                        (&recipe, settings),
+                        place,
+                        sums,
+                    )
+                }
+                None => MtpDrafter::open(pair.graph.clone(), o.max_model_len, &recipe, settings),
+            }
+            .map_err(|e| e.to_string())
+        })?;
+        let count = drafter.weight_count();
+        let shares: Vec<_> = (0..count).map(|at| drafter.share(at)).collect();
+        let take = |at, w: &_| drafter.load_weight(at, w);
+        pair.weights
+            .each_counted(progress, count, |at| shares[at as usize], take)
+            .map_err(|e| format!("MTP layer {} weights: {e}", pair.layer))?;
+        Ok(drafter)
+    })
 }
 
 impl SpecRun for MtpSpeculate<'_> {
@@ -152,8 +156,10 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (target_links, draft_links) = split_links(b.links);
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];
-    let pair = tessera_bundle::mtp::load(&o.model, (at, b.steps), &rules, &o.config, manifest)
-        .map_err(|e| e.to_string())?;
+    let pair = phase(&o.progress, "read model", |_| {
+        tessera_bundle::mtp::load(&o.model, (at, b.steps), &rules, &o.config, manifest)
+            .map_err(|e| e.to_string())
+    })?;
     let mut drafter = open_mtp(o, draft_links, &pair, &settings)?;
     let (mut engine, target) = open_target(o, target_links, pair.target, &settings)?;
     let seconds = start.elapsed().as_secs_f64();
@@ -175,6 +181,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         spec = spec.with_prefill_chunk(rows);
     }
     if o.ranks.follows() {
+        load.ready();
         return spec.follow().map_err(|e| e.to_string());
     }
     let cost = if is_metal {
@@ -232,29 +239,35 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     // Drop each pair before the next, to limit open files.
     let (mut drafter, dflash_block, mut taps) = {
         let solo = (at_solo, b.steps);
-        let pair = tessera_bundle::dflash::load([&o.model, draft_dir], solo, &rules, &o.config, manifest)
-            .map_err(|e| e.to_string())?;
+        let pair = phase(&o.progress, "read dflash", |_| {
+            tessera_bundle::dflash::load([&o.model, draft_dir], solo, &rules, &o.config, manifest)
+                .map_err(|e| e.to_string())
+        })?;
         let drafter = open_drafter(o, dflash_links, &pair, &settings)?;
         let taps: Vec<u64> = pair.target_layers.iter().map(|&l| l + 1).collect();
         (drafter, pair.block, taps)
     };
     let (mut mtp, mtp_layer) = {
-        let pair = tessera_bundle::mtp::load(&o.model, (at_batch, b.steps), &rules, &o.config, manifest)
-            .map_err(|e| e.to_string())?;
+        let pair = phase(&o.progress, "read mtp", |_| {
+            tessera_bundle::mtp::load(&o.model, (at_batch, b.steps), &rules, &o.config, manifest)
+                .map_err(|e| e.to_string())
+        })?;
         let mtp = open_mtp(o, mtp_links, &pair, &settings)?;
         (mtp, pair.layer)
     };
     taps.push(mtp_layer + 1);
-    let combined = tessera_bundle::load_tapped(
-        &o.model,
-        at_batch,
-        &rules,
-        b.steps,
-        &o.config,
-        manifest,
-        &taps,
-    )
-    .map_err(|e| e.to_string())?;
+    let combined = phase(&o.progress, "read model", |_| {
+        tessera_bundle::load_tapped(
+            &o.model,
+            at_batch,
+            &rules,
+            b.steps,
+            &o.config,
+            manifest,
+            &taps,
+        )
+        .map_err(|e| e.to_string())
+    })?;
     let (mut engine, target) = open_target(o, target_links, combined, &settings)?;
     let seconds = start.elapsed().as_secs_f64();
     eprintln!(
@@ -280,6 +293,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         spec = spec.with_prefill_chunk(rows);
     }
     if o.ranks.follows() {
+        load.ready();
         return spec.follow().map_err(|e| e.to_string());
     }
     let mut spec = spec.with_selector(selector);

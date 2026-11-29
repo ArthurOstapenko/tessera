@@ -3,6 +3,7 @@
 use std::net::{SocketAddr, TcpListener};
 use tessera_engine::DType;
 use tessera_engine::comm::{Error as CommError, Fabric, Transport};
+use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::sums::Sum;
 use tessera_engine::{Engine, Graph, Grid, Knobs, Place, Recipe, Settings};
 use tessera_frontend_comm::{
@@ -115,7 +116,12 @@ impl Ranks {
     }
 
     /// Joins the peers, if any, before a long load.
-    pub(crate) fn join(&self, settings: &Settings, knobs: &Knobs) -> Result<Option<Links>, String> {
+    pub(crate) fn join(
+        &self,
+        settings: &Settings,
+        knobs: &Knobs,
+        progress: &Progress,
+    ) -> Result<Option<Links>, String> {
         if self.peers.is_empty() && self.rank == 0 {
             return Ok(None);
         }
@@ -132,6 +138,13 @@ impl Ranks {
             };
             return Ok(Some(([dry(), dry()], Grids::None)));
         }
+        let joining = progress.step("join ranks", Unit::Items, None);
+        let links = self.join_peers(settings, knobs)?;
+        joining.finish();
+        Ok(Some(links))
+    }
+
+    fn join_peers(&self, settings: &Settings, knobs: &Knobs) -> Result<Links, String> {
         let met = match &self.listener {
             Some(l) => (l.try_clone().map_err(|e| e.to_string()))
                 .and_then(|l| sockets(self.rank, l, &self.peers).map_err(|e| e.to_string())),
@@ -152,14 +165,12 @@ impl Ranks {
             }
             (false, Sums::Host, _) => {
                 let links = join(met, self.fabric.as_ref());
-                return links
-                    .map(|l| Some((l, Grids::None)))
-                    .map_err(|e| e.to_string());
+                return links.map(|l| (l, Grids::None)).map_err(|e| e.to_string());
             }
         };
         let grids = grids.map_err(|e| e.to_string())?;
         let both = join(met, None).map_err(|e| e.to_string())?;
-        Ok(Some((both, grids)))
+        Ok((both, grids))
     }
 
     /// The engine, over `links` if the rank joined peers.

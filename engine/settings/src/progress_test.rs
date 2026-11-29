@@ -12,6 +12,9 @@ fn open_keeps_running_steps() {
     assert_eq!(steps.len(), 2);
     assert_eq!(steps[1].parent, Some(steps[0].id));
     assert_eq!(steps[0].state, State::Start);
+    outer.advance(1);
+    assert_eq!(open.steps()[0].done, 1);
+    assert_eq!(open.steps()[0].state, State::Move);
     inner.finish();
     assert_eq!(open.steps().len(), 1);
     drop(outer);
