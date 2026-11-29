@@ -143,10 +143,9 @@ fn launches(k: &PickedTrellis, step: &Step) -> Vec<Launch> {
         down,
         threads: THREADS,
     };
-    vec![Launch {
-        args: k.site.args(step, k.bits, k.book),
-        shape,
-    }]
+    let mut args = k.site.args(step, k.bits, k.book);
+    args.push(Arg::value(&k.site.cap));
+    vec![Launch { args, shape }]
 }
 
 fn u32_form(_: &PickGroup, form: &dyn Stored) -> bool {
@@ -211,7 +210,7 @@ fn group_launches(g: &PickGroup, step: &Step) -> Vec<Launch> {
 
 /// Matches rotated or plain picked trellis MoE matmuls.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, reads) = Coded::find(tree, at, BLOCK)?;
+    let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
     let name = site.form.name();
     let (bits, book) = parse_form(name).or_else(|| parse_mix_form(name).map(|b| (0, b)))?;
     let grouped = site.rows >= 64 && site.rows >= site.count * 2;

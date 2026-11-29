@@ -2,8 +2,8 @@
 
 use tessera_device_linear as _;
 use tessera_gpukit::backend::{Backend, picked};
-use tessera_graph::Dim;
 use tessera_graph::DimName::Rows;
+use tessera_graph::{Act, Dim, Graph, NodeId, Op, Port, Role, Row, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -12,7 +12,7 @@ use tessera_lower::{Device, Limits, Pins, Platform, Settings, Source, Weight, ex
 use tessera_mem::trellis;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::graphs::{linear, picked_trellis};
+use tessera_testkit::graphs::{linear, picked_trellis, push_node};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 const EXPERTS: usize = 8;
@@ -133,6 +133,71 @@ fn cuda_picked_trellis_selection() {
     }
 }
 
+fn picked_softcap_graph(dims: [u64; 4], repeat: bool, post: u32, cap: f32) -> Graph {
+    let mut g = picked_trellis(dims, true, repeat, 0);
+    let cur = g.entries[0].outputs[0].node;
+    let ty = g.nodes[cur.0 as usize].ty.clone();
+    let row = |g: &mut Graph, st: Stage, args: Vec<NodeId>| {
+        push_node(g, Op::Row(Row(vec![st])), args, ty.clone())
+    };
+    let s1 = row(&mut g, Stage::Scale(cap.recip()), vec![cur]);
+    let th = row(&mut g, Stage::Act(Act::Tanh), vec![s1]);
+    let capped = row(&mut g, Stage::Scale(cap), vec![th]);
+    let out = if post == 3 {
+        capped
+    } else {
+        g.entries[0].inputs.push(Port {
+            role: Role::Logits,
+            ty: ty.clone(),
+        });
+        let extra = push_node(
+            &mut g,
+            Op::Input { entry: 0, port: 2 },
+            Vec::new(),
+            ty.clone(),
+        );
+        let half = row(&mut g, Stage::Scale(0.5), vec![capped]);
+        let g_half = row(&mut g, Stage::Scale(0.5), vec![cur]);
+        let g_th = row(&mut g, Stage::Act(Act::Tanh), vec![g_half]);
+        let swung = row(&mut g, Stage::Mul, vec![half, g_th]);
+        let lhs = row(&mut g, Stage::Add, vec![half, swung]);
+        row(&mut g, Stage::Mul, vec![lhs, extra])
+    };
+    g.entries[0].outputs[0].node = out;
+    g
+}
+
+#[test]
+fn cuda_picked_softcap_selection() {
+    let cuda = cuda_platform();
+    let form = named("trellis_mix_pmcgx").unwrap();
+    let dev = Device::default()
+        .on(cuda)
+        .pinned(Pins::default().pin("w", form));
+    for (post, cap) in [(3u32, 25.0f32), (4u32, 4.0f32)] {
+        let g = picked_softcap_graph([128, 8, 2304, 1152], true, post, cap);
+        for (m, want_entry) in [(1u64, "ptr_pmcgx_t"), (64u64, "ptr_pf2_pmcgx_t")] {
+            let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+            let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            assert!(
+                !names.iter().any(|nm| nm.starts_with("map")),
+                "post={post} m={m}: unfused map in {names:?}"
+            );
+            let step = plan
+                .steps
+                .iter()
+                .rfind(|s| s.rule == "picked_trellis")
+                .unwrap_or_else(|| panic!("post={post} m={m}: missed picked_trellis ({names:?})"));
+            let Source::Fixed { entry, .. } = step.kernel.source() else {
+                panic!("expected fixed source");
+            };
+            assert_eq!(entry, want_entry, "post={post} m={m}");
+            let r = explain(&g, 0, &[(Rows, m)], &dev).unwrap();
+            assert!(!r.has_fallbacks(), "post={post} m={m}: {}", r.format(10));
+        }
+    }
+}
+
 #[test]
 fn cuda_picked_trellis_parity() {
     let Some(settings) = (picked() == Some(Backend::Cuda))
@@ -220,5 +285,52 @@ fn cuda_picked_trellis_parity() {
             let cos_bf = cosine_f32(got_bf.floats().unwrap(), &want_bf);
             assert!(cos_bf >= 0.9999, "{fname} bf16: cos={cos_bf}");
         }
+    }
+    let form = named("trellis_mix_pmcgx").unwrap();
+    let bytes = pack_weights("trellis_mix_pmcgx", Some(&mix_w[..]), 1, &mut rng);
+    let packed = Weight::Packed(form, bytes.clone());
+    let extra_w = vec![
+        rand_tensor(vec![EXPERTS, INP], &mut rng),
+        rand_tensor(vec![EXPERTS, OUT], &mut rng),
+    ];
+    let mut ref_w = vec![Tensor::f32(
+        vec![EXPERTS, OUT, INP],
+        form.unpack_all(&bytes),
+    )];
+    ref_w.extend(extra_w.iter().cloned());
+    let env = GpuEnv {
+        platform: &platform,
+        settings: &settings,
+    };
+    for (post, cap, m) in [
+        (3u32, 25.0f32, 1u64),
+        (3, 15.0, 64),
+        (4, 4.0, 1),
+        (4, 6.5, 4),
+        (4, 4.0, 65),
+    ] {
+        let g = picked_softcap_graph(
+            [EXPERTS, TOP_K, INP, OUT].map(|d| d as u64),
+            true,
+            post,
+            cap,
+        );
+        let ms = m as usize;
+        let ids: Vec<u32> = (0..ms * TOP_K).map(|i| (i % EXPERTS) as u32).collect();
+        let mut inputs = vec![
+            rand_tensor(vec![ms, INP], &mut rng),
+            Tensor::u32(vec![ms, TOP_K], ids),
+        ];
+        if post == 4 {
+            inputs.push(rand_tensor(vec![ms, TOP_K, OUT], &mut rng));
+        }
+        let want = run(&g, &ref_w, 0, &inputs).unwrap();
+        let got = run_gpu(&env, &g, m, &packed, &extra_w, &inputs, false);
+        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+        let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(
+            cos >= 0.9999,
+            "softcap post={post} cap={cap} m={m}: cos={cos} max_abs={diff}"
+        );
     }
 }

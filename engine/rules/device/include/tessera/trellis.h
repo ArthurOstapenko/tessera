@@ -102,10 +102,7 @@ TESSERA_FN void blk_store(const u32 reg[8], u32 tid, u32* smem) {
 // Reads four floats from 16-byte aligned `p`.
 TESSERA_FN void load4(const float* p, float v[4]) {
     float4 f = *reinterpret_cast<const float4*>(p);
-    v[0] = f.x;
-    v[1] = f.y;
-    v[2] = f.z;
-    v[3] = f.w;
+    v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w;
 }
 
 #if defined(TESSERA_CUDA)
@@ -480,7 +477,7 @@ TESSERA_FN float half_to_f32(u32 h) {
 // Applies rotated picked epilogue with WHT128, `sv`, and `post`.
 template <typename LoadEx>
 TESSERA_FN void picked_post(float v[4], const float* sv, u32 n, u32 e, u32 r, u32 base, u32 post,
-                            LoadEx load_ex) {
+                            float cap, LoadEx load_ex) {
     float sc[4], ex[4];
     wht128(v, INV_SQRT128);
     load4(sv + u64(e) * n + base, sc);
@@ -488,41 +485,44 @@ TESSERA_FN void picked_post(float v[4], const float* sv, u32 n, u32 e, u32 r, u3
     for (u32 i = 0u; i < 4u; i++) v[i] *= sc[i];
     if (post == 1u) {
         load_ex(u64(base), ex);
-#pragma unroll
         for (u32 i = 0u; i < 4u; i++) v[i] *= ex[i];
     } else if (post == 2u) {
         load_ex(u64(r) * n + base, ex);
-#pragma unroll
         for (u32 i = 0u; i < 4u; i++) v[i] = (v[i] / (1.0f + expf(-v[i]))) * ex[i];
+    } else if (post == 3u) {
+        float inv = 1.0f / cap;
+        for (u32 i = 0u; i < 4u; i++) v[i] = cap * tanhf(v[i] * inv);
+    } else if (post == 4u) {
+        float inv = 1.0f / cap;
+        load_ex(u64(r) * n + base, ex);
+        for (u32 i = 0u; i < 4u; i++) {
+            float half = (cap * tanhf(v[i] * inv)) * 0.5f;
+            v[i] = (half + half * tanhf(0.5f * v[i])) * ex[i];
+        }
     }
 }
 
 // Stages one picked row and runs optional rotated epilogue.
 template <bool TURNED, typename LoadEx, typename Store1, typename Store4>
 TESSERA_FN void picked_epilogue(float sm_out[128], float a0, float a1, const float* sv, u32 n,
-                                u32 post, u32 e, u32 ob, u32 r, u32 j, u32 lane, LoadEx load_ex,
-                                Store1 store1, Store4 store4) {
-    u32 col = (j << 4u) + (lane >> 2u);
-    u32 c = lane & 3u;
+                                u32 post, float cap, u32 e, u32 ob, u32 r, u32 j, u32 lane,
+                                LoadEx load_ex, Store1 store1, Store4 store4) {
+    u32 col = (j << 4u) + (lane >> 2u), c = lane & 3u;
     if constexpr (!TURNED) {
         if (c == 0u) {
             u64 at = u64(r) * n + (ob << 7u) + col;
-            store1(at, a0);
-            store1(at + 8u, a1);
+            store1(at, a0); store1(at + 8u, a1);
         }
         return;
     }
     prim::block_sync();
-    if (c == 0u) {
-        sm_out[col] = a0;
-        sm_out[col + 8u] = a1;
-    }
+    if (c == 0u) { sm_out[col] = a0; sm_out[col + 8u] = a1; }
     prim::block_sync();
     if (j == 0u) {
         u32 base = (ob << 7u) + (lane << 2u);
         float v[4];
         load4(sm_out + (lane << 2u), v);
-        picked_post(v, sv, n, e, r, base, post, load_ex);
+        picked_post(v, sv, n, e, r, base, post, cap, load_ex);
         store4(u64(r) * n + base, make_float4(v[0], v[1], v[2], v[3]));
     }
 }
