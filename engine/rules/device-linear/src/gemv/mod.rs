@@ -20,12 +20,14 @@ const GEMV: &str = include_str!("gemv.cu");
 const ROCM_GEMV: &str = include_str!("rocm.cu");
 
 tessera_device::device_module!(pub(crate) gemv_text, gemv_source_with = Cuda("gemv.kernel", GEMV, crate::LOCAL));
-tessera_device::device_module!(pub(crate) rocm_gemv_source = Rocm("rocm_gemv.kernel", ROCM_GEMV));
+tessera_device::device_module!(pub(crate) rocm_gemv_source = Rocm("rocm_gemv.kernel", ROCM_GEMV, crate::LOCAL));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum GemvKind {
     Bf16,
     Bf16Narrow,
+    /// RDNA 3/3.5 only: one 128-thread group per row.
+    Bf16Narrow4,
     Mxfp8,
     Int4,
 }
@@ -63,7 +65,7 @@ fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize) -> Spec {
             n.div_ceil(warps),
             trip(8, 8, 3, 48),
         ),
-        (false, Bf16Narrow) => (
+        (false, Bf16Narrow | Bf16Narrow4) => (
             "tessera_gemv_bf16_narrow",
             "fast_gemv_bf16",
             warps * 4,
@@ -105,6 +107,13 @@ fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize) -> Spec {
             n,
             rocm_trip(8.0, 4.0, 0.0, 0.0),
         ),
+        (true, Bf16Narrow4) => (
+            "rocm_gemv_bf16_narrow4",
+            "rocm_gemv_bf16",
+            4 * 4,
+            n,
+            rocm_trip(8.0, 4.0, 0.0, 0.0),
+        ),
         (true, Int4) => (
             "rocm_gemv_int4",
             "rocm_gemv_int4_g32",
@@ -131,7 +140,7 @@ fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize) -> Spec {
 
 fn blk_def(kind: GemvKind) -> &'static str {
     match kind {
-        GemvKind::Bf16 | GemvKind::Bf16Narrow => "GEMV_BF16_BLK",
+        GemvKind::Bf16 | GemvKind::Bf16Narrow | GemvKind::Bf16Narrow4 => "GEMV_BF16_BLK",
         GemvKind::Mxfp8 => "GEMV_MXFP8_BLK",
         GemvKind::Int4 => "GEMV_INT4_BLK",
     }
@@ -221,7 +230,7 @@ fn gemv_source(k: &FastGemv) -> Source {
 fn gemv_load(k: &FastGemv, _: usize) -> Option<Load> {
     let step = match k.kind {
         GemvKind::Bf16 => 256.0,
-        GemvKind::Bf16Narrow => (k.warps * 256) as f64,
+        GemvKind::Bf16Narrow | GemvKind::Bf16Narrow4 => (k.warps * 256) as f64,
         GemvKind::Mxfp8 | GemvKind::Int4 => 1024.0,
     };
     let trips = k.k as f64 / step;
@@ -237,7 +246,11 @@ fn gemv_load(k: &FastGemv, _: usize) -> Option<Load> {
 }
 
 fn gemv_launches(k: &FastGemv, step: &Step) -> Vec<Launch> {
-    let act = matches!(k.kind, GemvKind::Bf16 | GemvKind::Bf16Narrow).then_some((k.mode, k.a, k.b));
+    let act = matches!(
+        k.kind,
+        GemvKind::Bf16 | GemvKind::Bf16Narrow | GemvKind::Bf16Narrow4
+    )
+    .then_some((k.mode, k.a, k.b));
     gemv_launch(k.shape().expect("a grid"), k.n, k.k, act, step)
 }
 
@@ -315,6 +328,7 @@ fn rocm_kind(
     }
     let kind = match tree.node(w).form.name() {
         "bf16" if k.is_multiple_of(8) && n <= 64 && k >= 1024 => GemvKind::Bf16Narrow,
+        "bf16" if k.is_multiple_of(8) && n <= 512 && k >= 1024 => GemvKind::Bf16Narrow4,
         "bf16" if k.is_multiple_of(8) => GemvKind::Bf16,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
         "int4_g32" if mode == 0 && k.is_multiple_of(32) => GemvKind::Int4,
@@ -361,12 +375,15 @@ fn check_gemv(
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    let bf16 = matches!(kind, GemvKind::Bf16 | GemvKind::Bf16Narrow);
+    let bf16 = matches!(
+        kind,
+        GemvKind::Bf16 | GemvKind::Bf16Narrow | GemvKind::Bf16Narrow4
+    );
     let (warps, custom_warps, min_blocks) = if rocm {
-        let threads = if kind == GemvKind::Bf16Narrow {
-            THREADS
-        } else {
-            64
+        let threads = match kind {
+            GemvKind::Bf16Narrow => THREADS,
+            GemvKind::Bf16Narrow4 => 128,
+            _ => 64,
         };
         (threads / 32, false, None)
     } else {

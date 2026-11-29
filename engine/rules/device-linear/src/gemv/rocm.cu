@@ -1,18 +1,13 @@
 // RDNA 3/3.5 HIP GEMV kernels.
 
 #include <tessera/1/core>
+#include "common.cuh"
 
 using namespace tessera;
 
 #if defined(TESSERA_HIP)
 
 namespace {
-
-TESSERA_FN float wave_sum(float v) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off);
-    return v;
-}
 
 TESSERA_FN float f16_to_f32(u16 h) {
     return static_cast<float>(__builtin_bit_cast(_Float16, h));
@@ -28,17 +23,10 @@ TESSERA_FN float apply_gemv_act(float v, u32 mode, float a, float b) {
 }
 
 TESSERA_FN float dot8_bf16(uint4 wv, const float* xp) {
-    float4 x0 = *reinterpret_cast<const float4*>(xp);
-    float4 x1 = *reinterpret_cast<const float4*>(xp + 4u);
-    float s = prim::from_bf16(static_cast<u16>(wv.x)) * x0.x;
-    s += prim::from_bf16(static_cast<u16>(wv.x >> 16u)) * x0.y;
-    s += prim::from_bf16(static_cast<u16>(wv.y)) * x0.z;
-    s += prim::from_bf16(static_cast<u16>(wv.y >> 16u)) * x0.w;
-    s += prim::from_bf16(static_cast<u16>(wv.z)) * x1.x;
-    s += prim::from_bf16(static_cast<u16>(wv.z >> 16u)) * x1.y;
-    s += prim::from_bf16(static_cast<u16>(wv.w)) * x1.z;
-    s += prim::from_bf16(static_cast<u16>(wv.w >> 16u)) * x1.w;
-    return s;
+    float wf[8];
+    unpack8_bf16(wv, wf);
+    return fma8(0.0f, wf, *reinterpret_cast<const float4*>(xp),
+                *reinterpret_cast<const float4*>(xp + 4u));
 }
 
 TESSERA_FN float dot_int4_blk(const u8* bp, const float* xp) {
@@ -109,25 +97,52 @@ TESSERA_FN float gemv_mxfp8_row(const float* x, const u8* wr, u32 ng, u32 lane, 
     return wave_sum(sum);
 }
 
+template <u32 NT>
+TESSERA_FN void gemv_bf16_narrow_run(const float* x, const u16* w, float* y, u32 n, u32 k, u32 mode,
+                                     float a, float b) {
+    constexpr u32 NW = NT / 32u;
+    u32 row = blockIdx.x;
+    if (row >= n) return;
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    const u16* wr = w + u64(row) * k;
+    float sum = 0.0f;
+    for (u32 kk = tid * 8u; kk < k; kk += NT * 8u) {
+        uint4 wv = *reinterpret_cast<const uint4*>(wr + kk);
+        sum += dot8_bf16(wv, x + kk);
+    }
+    sum = wave_sum(sum);
+    __shared__ float partial[NW];
+    if (lane == 0u) partial[warp] = sum;
+    prim::block_sync();
+    if (tid == 0u) {
+        float total = 0.0f;
+#pragma unroll
+        for (u32 i = 0u; i < NW; i++) total += partial[i];
+        y[row] = apply_gemv_act(total, mode, a, b);
+    }
+}
+
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(64) void rocm_gemv_bf16(
     const float* x, const u16* w, float* y, u32 n, u32 k, u32 mode, float a, float b) {
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
-    u32 base = blockIdx.x * 16u + warp * 8u;
-    for (u32 off = 0u; off < 8u; off += 4u) {
-        u32 r0 = base + off;
-        if (r0 >= n) return;
-        u32 cnt = n - r0;
-        if (cnt > 4u) cnt = 4u;
-        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (u32 r0 = blockIdx.x * 8u + warp * 4u; r0 < n; r0 += gridDim.x * 8u) {
+        u32 cnt = (n - r0 > 4u) ? 4u : (n - r0);
+        float s[4] = {};
         for (u32 kk = lane * 8u; kk < k; kk += 256u) {
             const float* xp = x + kk;
+            float4 x0 = *reinterpret_cast<const float4*>(xp);
+            float4 x1 = *reinterpret_cast<const float4*>(xp + 4u);
 #pragma unroll
             for (u32 r = 0u; r < 4u; r++) {
                 if (r < cnt) {
-                    s[r] += dot8_bf16(*reinterpret_cast<const uint4*>(w + u64(r0 + r) * k + kk), xp);
+                    float wf[8];
+                    unpack8_bf16(*reinterpret_cast<const uint4*>(w + u64(r0 + r) * k + kk), wf);
+                    s[r] = fma8(s[r], wf, x0, x1);
                 }
             }
         }
@@ -141,27 +156,12 @@ extern "C" __global__ __launch_bounds__(64) void rocm_gemv_bf16(
 
 extern "C" __global__ __launch_bounds__(256) void rocm_gemv_bf16_narrow(
     const float* x, const u16* w, float* y, u32 n, u32 k, u32 mode, float a, float b) {
-    u32 row = blockIdx.x;
-    if (row >= n) return;
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    const u16* wr = w + u64(row) * k;
-    float sum = 0.0f;
-    for (u32 kk = tid * 8u; kk < k; kk += 2048u) {
-        uint4 wv = *reinterpret_cast<const uint4*>(wr + kk);
-        sum += dot8_bf16(wv, x + kk);
-    }
-    sum = wave_sum(sum);
-    __shared__ float partial[8];
-    if (lane == 0u) partial[warp] = sum;
-    prim::block_sync();
-    if (tid == 0u) {
-        float total = 0.0f;
-#pragma unroll
-        for (u32 i = 0u; i < 8u; i++) total += partial[i];
-        y[row] = apply_gemv_act(total, mode, a, b);
-    }
+    gemv_bf16_narrow_run<256u>(x, w, y, n, k, mode, a, b);
+}
+
+extern "C" __global__ __launch_bounds__(128) void rocm_gemv_bf16_narrow4(
+    const float* x, const u16* w, float* y, u32 n, u32 k, u32 mode, float a, float b) {
+    gemv_bf16_narrow_run<128u>(x, w, y, n, k, mode, a, b);
 }
 
 extern "C" __global__ __launch_bounds__(64) void rocm_gemv_int4(
