@@ -1,7 +1,8 @@
 # Runs release-please on pushes to main to maintain a Release PR.
-# When a Release PR merges, release-please cuts the vX.Y.Z tag and
-# GitHub Release, then this workflow builds binaries and publishes
-# crates, npm packages and GitHub Release assets.
+# When a Release PR merges, release-please cuts the vX.Y.Z tag and a
+# draft GitHub Release, then this workflow builds binaries, publishes
+# crates and npm packages, uploads the GitHub Release assets and then
+# publishes the release.
 # A manual run builds and dry-runs unless `publish` is true.
 name: release
 
@@ -377,6 +378,14 @@ jobs:
           pathlib.Path("updated_body.md").write_text(updated)
           PY
             gh release edit "$TAG" --notes-file updated_body.md
+            # release-please makes a draft, so latest/download never points at a release without assets.
+            if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
+              publish=(--draft=false)
+              if [ "$PRERELEASE" != true ]; then
+                publish+=(--latest)
+              fi
+              gh release edit "$TAG" "${publish[@]}"
+            fi
           else
             extra=()
             if [ "$PRERELEASE" = true ]; then
