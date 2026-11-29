@@ -11,7 +11,7 @@ use tessera_graph::Act;
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
-use tessera_lower::{Device, Pins, Plan, Source, Weight, lower};
+use tessera_lower::{Device, Pins, Plan, Shape, Source, Weight, lower};
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, cosine_f32};
@@ -39,13 +39,13 @@ struct Set {
     signs: Vector,
 }
 
-/// Rows on picked experts. `post`: 0, 1 signs, 2 gate.
-fn picked_graph(rotated: bool, post: u32, repeat: usize) -> Graph {
+/// Picked experts graph. `post`: 0, 1 signs, 2 gate.
+fn picked_graph_experts(count: usize, rotated: bool, post: u32, repeat: usize) -> Graph {
     let mut dims = vec![
         Dim::bounded(Rows, 256),
         Dim::fixed(Hidden, INP as u64),
         Dim::fixed(Ffn, OUT as u64),
-        Dim::fixed(Experts, COUNT as u64),
+        Dim::fixed(Experts, count as u64),
     ];
     if repeat > 1 {
         dims.push(Dim::fixed(TopK, repeat as u64));
@@ -102,6 +102,11 @@ fn picked_graph(rotated: bool, post: u32, repeat: usize) -> Graph {
         _ => {}
     }
     m.finish([(Role::Logits, &out)])
+}
+
+/// Default-count picked graph. `post`: 0, 1 signs, 2 gate.
+fn picked_graph(rotated: bool, post: u32, repeat: usize) -> Graph {
+    picked_graph_experts(COUNT, rotated, post, repeat)
 }
 
 /// Rows on picked experts. `post` scales rotated rows by signs.
@@ -193,6 +198,47 @@ fn prefill_takes_mma() {
 }
 
 #[test]
+fn grouped_decode_select() {
+    let mix = picked_graph_experts(128, true, 0, 8);
+    assert_eq!(
+        entries(&plan_rows(&mix, "trellis_mix_pmcgx", 1, apple())),
+        [MIXED]
+    );
+    for m in [2u64, 4, 8, 16] {
+        let p = plan_rows(&mix, "trellis_mix_pmcgx", m, apple());
+        assert_eq!(
+            entries(&p),
+            ["tm_pick_group", "tm_pickgrp_pmcgx_t"],
+            "m={m}"
+        );
+        let grouped = p.steps.iter().filter(|s| s.rule == RULE).nth(1).unwrap();
+        let launch = grouped.kernel.launches(grouped).remove(0);
+        assert_eq!(
+            launch.shape,
+            Shape::Grid {
+                across: (m * 8) as usize,
+                down: OUT / 128,
+                threads: 256,
+            },
+            "tight max_pick_tiles for m={m}"
+        );
+    }
+    assert_eq!(
+        entries(&plan_rows(&mix, "trellis_mix_pmcgx", 32, apple())),
+        ["tm_pick_group", "tm_pickmix_pf16_pmcgx_t"]
+    );
+    assert_eq!(
+        entries(&plan_rows(&mix, "trellis_k3_pmcgx", 8, apple())),
+        ["tm_pick_group", "tm_pickgrp_gen"]
+    );
+    let plain = picked_graph_experts(128, false, 0, 8);
+    assert_eq!(
+        entries(&plan_rows(&plain, "trellis_mix_pmcgx", 4, apple())),
+        ["tm_pick_group", "tm_pickgrp_gen"]
+    );
+}
+
+#[test]
 fn other_backends_skip() {
     for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
         for form in ["trellis_mix_pmcgx", "trellis_k3_pmcgx"] {
@@ -207,10 +253,15 @@ fn fill_f32(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
     Tensor::f32(shape, data)
 }
 
-/// Packs `COUNT` expert matrices, mixed or uniform.
-fn pack_experts(side: u32, mixed: bool, draws: &mut Noise) -> (&'static str, Vec<u8>) {
+/// Packs `count` expert matrices, mixed or uniform.
+fn pack_experts(
+    count: usize,
+    side: u32,
+    mixed: bool,
+    draws: &mut Noise,
+) -> (&'static str, Vec<u8>) {
     if mixed {
-        let widths = [2u32, 3, 4, 2];
+        let widths: Vec<u32> = (0..count).map(|i| [2u32, 3, 4][i % 3]).collect();
         let (mut bytes, at) = alloc_mixed(INP, OUT, side, &widths);
         for (k, pos) in widths.into_iter().zip(at) {
             let len = INP * OUT * k as usize / 8;
@@ -220,7 +271,7 @@ fn pack_experts(side: u32, mixed: bool, draws: &mut Noise) -> (&'static str, Vec
         }
         return ("trellis_mix_pmcgx", bytes);
     }
-    let len = COUNT * OUT * INP * 3 / 8;
+    let len = count * OUT * INP * 3 / 8;
     let codes: Vec<u8> = (0..len).map(|_| (draws.draw() * 256.0) as u8).collect();
     ("trellis_k3_pmcgx", packed(INP, OUT, side, &codes))
 }
@@ -230,102 +281,187 @@ fn metal_picked_matches_cpu() {
     let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
         return;
     };
+    const GRP_COUNT: usize = 24;
+    // Hits nr = 1, 2, 3, 4, 5, 7, and 10.
+    const GRP_IDS: [u32; 32] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5,
+        5, 6,
+    ];
     let mut draws = Noise(53);
-    let su = fill_f32(vec![COUNT, INP], &mut draws);
-    let sv = fill_f32(vec![COUNT, OUT], &mut draws);
+    let su_all = fill_f32(vec![GRP_COUNT, INP], &mut draws);
+    let sv_all = fill_f32(vec![GRP_COUNT, OUT], &mut draws);
+    let su_few = Tensor::f32(
+        vec![COUNT, INP],
+        su_all.floats().unwrap()[..COUNT * INP].to_vec(),
+    );
+    let sv_few = Tensor::f32(
+        vec![COUNT, OUT],
+        sv_all.floats().unwrap()[..COUNT * OUT].to_vec(),
+    );
     let signs = fill_f32(vec![OUT], &mut draws);
     for side in [1u32, INPUT_SIDE] {
-        for (mixed, rotated, post, repeat, rows, skew, want_entries) in [
-            (true, true, 0, 1, 5usize, false, vec![MIXED]),
-            (true, true, 1, 1, 5, false, vec![MIXED]),
-            (true, true, 2, 2, 5, false, vec![MIXED]),
-            (true, false, 0, 1, 5, false, vec![GENERAL]),
-            (false, true, 1, 2, 5, false, vec![GENERAL]),
-            (false, false, 0, 1, 5, false, vec![GENERAL]),
+        for (count, mixed, rotated, post, repeat, rows, skew, want_entries) in [
+            (COUNT, true, true, 0, 1, 5usize, 0u8, vec![MIXED]),
+            (COUNT, true, true, 1, 1, 5, 0, vec![MIXED]),
+            (COUNT, true, true, 2, 2, 5, 0, vec![MIXED]),
+            (COUNT, true, false, 0, 1, 5, 0, vec![GENERAL]),
+            (COUNT, false, true, 1, 2, 5, 0, vec![GENERAL]),
+            (COUNT, false, false, 0, 1, 5, 0, vec![GENERAL]),
             (
+                GRP_COUNT,
+                true,
+                true,
+                0,
+                1,
+                32,
+                2,
+                vec!["tm_pick_group", "tm_pickgrp_pmcgx_t"],
+            ),
+            (
+                GRP_COUNT,
+                true,
+                true,
+                1,
+                1,
+                32,
+                2,
+                vec!["tm_pick_group", "tm_pickgrp_pmcgx_t"],
+            ),
+            (
+                GRP_COUNT,
+                true,
+                true,
+                2,
+                4,
+                8,
+                2,
+                vec!["tm_pick_group", "tm_pickgrp_pmcgx_t"],
+            ),
+            (
+                GRP_COUNT,
+                true,
+                false,
+                0,
+                1,
+                32,
+                2,
+                vec!["tm_pick_group", "tm_pickgrp_gen"],
+            ),
+            (
+                GRP_COUNT,
+                false,
+                true,
+                1,
+                4,
+                8,
+                2,
+                vec!["tm_pick_group", "tm_pickgrp_gen"],
+            ),
+            (
+                GRP_COUNT,
+                false,
+                false,
+                0,
+                1,
+                32,
+                2,
+                vec!["tm_pick_group", "tm_pickgrp_gen"],
+            ),
+            (
+                COUNT,
                 true,
                 true,
                 0,
                 1,
                 64,
-                false,
+                0,
                 vec!["tm_pick_group", "tm_pickmix_pf16_pmcgx_t"],
             ),
             // Skewed counts force short tail tiles.
             (
+                COUNT,
                 true,
                 true,
                 0,
                 1,
                 64,
-                true,
+                1,
                 vec!["tm_pick_group", "tm_pickmix_pf16_pmcgx_t"],
             ),
             (
+                COUNT,
                 true,
                 true,
                 1,
                 2,
                 40,
-                false,
+                0,
                 vec!["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"],
             ),
             (
+                COUNT,
                 true,
                 true,
                 2,
                 2,
                 40,
-                false,
+                0,
                 vec!["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"],
             ),
             // Skewed counts hit all four pf32 TM sizes.
             (
+                COUNT,
                 true,
                 true,
                 2,
                 2,
                 40,
-                true,
+                1,
                 vec!["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"],
             ),
             (
+                COUNT,
                 true,
                 true,
                 1,
                 2,
                 128,
-                false,
+                0,
                 vec!["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"],
             ),
             (
+                COUNT,
                 false,
                 false,
                 0,
                 1,
                 80,
-                false,
+                0,
                 vec!["tm_pick_group", "tm_pick_pf32_gen"],
             ),
         ] {
-            let (form_name, bytes) = pack_experts(side, mixed, &mut draws);
+            let (form_name, bytes) = pack_experts(count, side, mixed, &mut draws);
             let form = named(form_name).unwrap();
-            let g = picked_graph(rotated, post, repeat);
+            let g = picked_graph_experts(count, rotated, post, repeat);
             let x = fill_f32(vec![rows, INP], &mut draws);
-            let id_vals: Vec<u32> = (0..rows * repeat)
-                .map(|i| {
-                    if skew {
-                        match i {
-                            0..35 => 0,
-                            35..48 => 1,
-                            48..61 => 2,
-                            _ => 3,
+            let id_vals: Vec<u32> = if skew == 2 {
+                GRP_IDS.to_vec()
+            } else {
+                (0..rows * repeat)
+                    .map(|i| {
+                        if skew == 1 {
+                            match i {
+                                0..35 => 0,
+                                35..48 => 1,
+                                48..61 => 2,
+                                _ => 3,
+                            }
+                        } else {
+                            ((i * 3 + 1) % count) as u32
                         }
-                    } else {
-                        ((i * 3 + 1) % COUNT) as u32
-                    }
-                })
-                .collect();
+                    })
+                    .collect()
+            };
             let id_shape = if repeat > 1 {
                 vec![rows, repeat]
             } else {
@@ -344,7 +480,12 @@ fn metal_picked_matches_cpu() {
             if post == 2 {
                 ins.push(extra.clone());
             }
-            let unpacked = Tensor::f32(vec![COUNT, OUT, INP], form.unpack_all(&bytes));
+            let (su, sv) = if count == GRP_COUNT {
+                (&su_all, &sv_all)
+            } else {
+                (&su_few, &sv_few)
+            };
+            let unpacked = Tensor::f32(vec![count, OUT, INP], form.unpack_all(&bytes));
             let weights = [unpacked, su.clone(), sv.clone(), signs.clone()];
             let want = run(&g, &weights, 0, &ins).unwrap();
             let pins = Pins::default().pin("codes", form);
