@@ -1,6 +1,7 @@
 // Packed varlen FlashAttention-2 kernels for CUDA and ROCm.
 
 #include <tessera/1/core>
+#include "rocm_flash.cuh"
 
 using namespace tessera;
 
@@ -210,6 +211,7 @@ TESSERA_FN void load_bounds(const u32* bounds, u32 s_from[WARPS * QPW * 16u],
 struct Fa2Tile {
     u32 hq, q0, hkv;
     float sc_l2;
+    u32 kv_start, kv_end;
 };
 
 template <u32 BQ>
@@ -224,6 +226,18 @@ TESSERA_FN Fa2Tile fa2_tile_info(u32 m, u32 heads, u32 kv_heads, float scale, u3
     }
     u32 q_tile = (causal != 0u) ? (num_qt - 1u - q_raw) : q_raw;
     return Fa2Tile{hq, q_tile * BQ, hq / (heads / kv_heads), scale * FA2_LOG2E};
+}
+
+// Picks the block tile and loads its bounds.
+template <u32 WARPS, u32 QPW>
+TESSERA_FN Fa2Tile fa2_start(const u32* bounds, u32 s_from[WARPS * QPW * 16u],
+                             u32 s_to[WARPS * QPW * 16u], u32 s_wmin[WARPS], u32 s_wmax[WARPS],
+                             u32 m, u32 heads, u32 kv_heads, float scale, u32 causal, u32 tid,
+                             u32 warp, u32 lane, TileRange tr[QPW]) {
+    Fa2Tile tile = fa2_tile_info<WARPS * QPW * 16u>(m, heads, kv_heads, scale, causal);
+    load_bounds<WARPS, QPW>(bounds, s_from, s_to, s_wmin, s_wmax, tile.q0, m, causal, tid, warp,
+                            lane, tr, tile.kv_start, tile.kv_end);
+    return tile;
 }
 
 #if defined(TESSERA_CUDA)
@@ -252,23 +266,17 @@ TESSERA_FN void fa2_cuda_run(const float* q, const float* k, const float* v, con
     u32 r = lane >> 2u;
     u32 c = (lane & 3u) << 1u;
 
-    Fa2Tile tile = fa2_tile_info<BQ>(m, heads, kv_heads, scale, causal);
-    u32 hq = tile.hq, q0 = tile.q0, hkv = tile.hkv;
-    float sc_l2 = tile.sc_l2;
-
     TileRange tr[QPW];
-    u32 kv_start = 0u;
-    u32 kv_end = 0u;
-    load_bounds<WARPS, QPW>(bounds, s_from, s_to, s_wmin, s_wmax, q0, m, causal, tid, warp, lane,
-                            tr, kv_start, kv_end);
+    Fa2Tile tile = fa2_start<WARPS, QPW>(bounds, s_from, s_to, s_wmin, s_wmax, m, heads, kv_heads,
+                                         scale, causal, tid, warp, lane, tr);
 
     u32 q_frag[QPW][KS][4];
 #pragma unroll
     for (u32 qw = 0u; qw < QPW; qw++) {
-        u32 q_row0 = q0 + (warp * QPW + qw) * 16u + r;
+        u32 q_row0 = tile.q0 + (warp * QPW + qw) * 16u + r;
         u32 q_row1 = q_row0 + 8u;
-        const float* qp0 = (q_row0 < m) ? (q + (u64(q_row0) * heads + hq) * hd) : nullptr;
-        const float* qp1 = (q_row1 < m) ? (q + (u64(q_row1) * heads + hq) * hd) : nullptr;
+        const float* qp0 = (q_row0 < m) ? (q + (u64(q_row0) * heads + tile.hq) * hd) : nullptr;
+        const float* qp1 = (q_row1 < m) ? (q + (u64(q_row1) * heads + tile.hq) * hd) : nullptr;
 #pragma unroll
         for (u32 ks = 0u; ks < KS; ks++) {
             u32 col0 = ks * 16u + c;
@@ -303,13 +311,13 @@ TESSERA_FN void fa2_cuda_run(const float* q, const float* k, const float* v, con
     u32 vrow_off = lane & 15u;
     u32 vcol_off = (lane >> 4u) << 3u;
 
-    for (u32 k0 = kv_start; k0 < kv_end; k0 += 64u) {
-        u32 kt = umin_u32(64u, kv_end - k0);
+    for (u32 k0 = tile.kv_start; k0 < tile.kv_end; k0 += 64u) {
+        u32 kt = umin_u32(64u, tile.kv_end - k0);
         for (u32 idx = tid; idx < 64u * VECS; idx += NT) {
             u32 kr = idx / VECS;
             u32 kc = (idx % VECS) * 4u;
             if (kr < kt && kc < hd) {
-                u64 off = (u64(k0 + kr) * kv_heads + hkv) * hd + kc;
+                u64 off = (u64(k0 + kr) * kv_heads + tile.hkv) * hd + kc;
                 float4 kv = *reinterpret_cast<const float4*>(k + off);
                 float4 vv = *reinterpret_cast<const float4*>(v + off);
                 *reinterpret_cast<uint2*>(&s_k[kr][kc]) =
@@ -363,10 +371,10 @@ TESSERA_FN void fa2_cuda_run(const float* q, const float* k, const float* v, con
             for (u32 nt = 0u; nt < 8u; nt++) {
                 u32 kp0 = k0 + nt * 8u + c;
                 u32 kp1 = kp0 + 1u;
-                float s0 = sc[nt][0] * sc_l2;
-                float s1 = sc[nt][1] * sc_l2;
-                float s2 = sc[nt][2] * sc_l2;
-                float s3 = sc[nt][3] * sc_l2;
+                float s0 = sc[nt][0] * tile.sc_l2;
+                float s1 = sc[nt][1] * tile.sc_l2;
+                float s2 = sc[nt][2] * tile.sc_l2;
+                float s3 = sc[nt][3] * tile.sc_l2;
                 if (!all_in) {
                     if (kp0 < my_from0 || kp0 >= my_to0) s0 = FA2_NEG_INF;
                     if (kp1 < my_from0 || kp1 >= my_to0) s1 = FA2_NEG_INF;
@@ -450,12 +458,12 @@ TESSERA_FN void fa2_cuda_run(const float* q, const float* k, const float* v, con
 
 #pragma unroll
     for (u32 qw = 0u; qw < QPW; qw++) {
-        u32 q_row0 = q0 + (warp * QPW + qw) * 16u + r;
+        u32 q_row0 = tile.q0 + (warp * QPW + qw) * 16u + r;
         u32 q_row1 = q_row0 + 8u;
         float inv0 = (l_sum[qw][0] > 0.0f) ? (1.0f / l_sum[qw][0]) : 0.0f;
         float inv1 = (l_sum[qw][1] > 0.0f) ? (1.0f / l_sum[qw][1]) : 0.0f;
-        float* op0 = (q_row0 < m) ? (o + (u64(q_row0) * heads + hq) * hd) : nullptr;
-        float* op1 = (q_row1 < m) ? (o + (u64(q_row1) * heads + hq) * hd) : nullptr;
+        float* op0 = (q_row0 < m) ? (o + (u64(q_row0) * heads + tile.hq) * hd) : nullptr;
+        float* op1 = (q_row1 < m) ? (o + (u64(q_row1) * heads + tile.hq) * hd) : nullptr;
 #pragma unroll
         for (u32 dt = 0u; dt < DT; dt++) {
             u32 dc = dt * 8u + c;
@@ -538,6 +546,19 @@ TESSERA_FN f16x16 rocm_load_vf(const rocm_kv_buf<HPAD, BK>& src, u32 dt_idx, u32
     return __builtin_bit_cast(f16x16, vw);
 }
 
+template <u32 HPAD, u32 BK>
+struct Fa2Soft {
+    static constexpr float FLOOR = FA2_NEG_INF;
+    static constexpr float CUT = FA2_MASK_CUT;
+    static TESSERA_FN float max2(float a, float b) { return fmax_fast(a, b); }
+    static TESSERA_FN float alpha(float m_max, float m_safe) { return exp2_fast(m_max - m_safe); }
+    static TESSERA_FN float prob(float s, float m_safe) { return exp2_fast(s - m_safe); }
+    static TESSERA_FN float lsum(float l, float alpha, float rsum) { return l * alpha + rsum; }
+    static TESSERA_FN f16x16 load_v(const rocm_kv_buf<HPAD, BK>& src, u32 dt, u32 nt, u32 col16) {
+        return rocm_load_vf<HPAD, BK>(src, dt, nt, col16);
+    }
+};
+
 // Runs dual-transpose QK, register-only softmax, and PV WMMA.
 template <u32 HPAD, u32 BK>
 TESSERA_FN void rocm_tile_step(const f16x16 q_frag[HPAD / 16u], const rocm_kv_buf<HPAD, BK>& src,
@@ -587,62 +608,7 @@ TESSERA_FN void rocm_tile_step(const f16x16 q_frag[HPAD / 16u], const rocm_kv_bu
         }
     }
 
-    float rm = FA2_NEG_INF;
-#pragma unroll
-    for (u32 nt = 0u; nt < NT_K; nt++) {
-        float a0 = fmax_fast(fmax_fast(sc[nt][0], sc[nt][1]), fmax_fast(sc[nt][2], sc[nt][3]));
-        float a1 = fmax_fast(fmax_fast(sc[nt][4], sc[nt][5]), fmax_fast(sc[nt][6], sc[nt][7]));
-        rm = fmax_fast(rm, fmax_fast(a0, a1));
-    }
-    rm = fmax_fast(rm, __shfl_xor(rm, 16));
-    float m_new = fmax_fast(m_max, rm);
-    float m_safe = (m_new > FA2_MASK_CUT) ? m_new : 0.0f;
-    float alpha = exp2_fast(m_max - m_safe);
-#pragma unroll
-    for (u32 dt = 0u; dt < DT; dt++) {
-#pragma unroll
-        for (u32 e = 0u; e < 8u; e++) o_acc[dt][e] *= alpha;
-    }
-
-    float rsum = 0.0f;
-#pragma unroll
-    for (u32 nt = 0u; nt < NT_K; nt++) {
-        float p0 = exp2_fast(sc[nt][0] - m_safe);
-        float p1 = exp2_fast(sc[nt][1] - m_safe);
-        float p2 = exp2_fast(sc[nt][2] - m_safe);
-        float p3 = exp2_fast(sc[nt][3] - m_safe);
-        float p4 = exp2_fast(sc[nt][4] - m_safe);
-        float p5 = exp2_fast(sc[nt][5] - m_safe);
-        float p6 = exp2_fast(sc[nt][6] - m_safe);
-        float p7 = exp2_fast(sc[nt][7] - m_safe);
-        rsum += ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
-        u32 u0 = pack_f16_raw(p0, p1);
-        u32 u1 = pack_f16_raw(p2, p3);
-        u32 u2 = pack_f16_raw(p4, p5);
-        u32 u3 = pack_f16_raw(p6, p7);
-        u32 q0p = __shfl_xor(u0, 16);
-        u32 q1p = __shfl_xor(u1, 16);
-        u32 q2p = __shfl_xor(u2, 16);
-        u32 q3p = __shfl_xor(u3, 16);
-        u32x8 pw = {
-            __builtin_amdgcn_perm(q0p, u0, sel0), __builtin_amdgcn_perm(q0p, u0, sel1),
-            __builtin_amdgcn_perm(q1p, u1, sel0), __builtin_amdgcn_perm(q1p, u1, sel1),
-            __builtin_amdgcn_perm(q2p, u2, sel0), __builtin_amdgcn_perm(q2p, u2, sel1),
-            __builtin_amdgcn_perm(q3p, u3, sel0), __builtin_amdgcn_perm(q3p, u3, sel1),
-        };
-        f16x16 pf = __builtin_bit_cast(f16x16, pw);
-        f16x16 vf0 = rocm_load_vf<HPAD, BK>(src, 0u, nt, col16);
-#pragma unroll
-        for (u32 dt = 0u; dt < DT; dt++) {
-            f16x16 vf_next;
-            if (dt + 1u < DT) vf_next = rocm_load_vf<HPAD, BK>(src, dt + 1u, nt, col16);
-            o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf0, pf, o_acc[dt]);
-            vf0 = vf_next;
-        }
-    }
-    rsum += __shfl_xor(rsum, 16);
-    l_sum = l_sum * alpha + rsum;
-    m_max = m_new;
+    rocm_flash_pv<NT_K, DT, Fa2Soft<HPAD, BK>>(sc, o_acc, m_max, l_sum, sel0, sel1, src, col16);
 }
 
 template <u32 HPAD, u32 WARPS, u32 BK, bool DBUF>
@@ -663,23 +629,18 @@ TESSERA_FN void fa2_rocm_run(const float* q, const float* k, const float* v, con
     u32 col16 = lane & 15u;
     u32 half = lane >> 4u;
 
-    Fa2Tile tile = fa2_tile_info<BQ>(m, heads, kv_heads, scale, causal);
-    u32 hq = tile.hq, q0 = tile.q0, hkv = tile.hkv;
-    float sc_l2 = tile.sc_l2;
-
     TileRange tr[1];
-    u32 kv_start = 0u;
-    u32 kv_end = 0u;
-    load_bounds<WARPS, 1u>(bounds, sm.bnd.s_from, sm.bnd.s_to, sm.bnd.s_wmin, sm.bnd.s_wmax, q0, m,
-                           causal, tid, warp, lane, tr, kv_start, kv_end);
+    Fa2Tile tile = fa2_start<WARPS, 1u>(bounds, sm.bnd.s_from, sm.bnd.s_to, sm.bnd.s_wmin,
+                                        sm.bnd.s_wmax, m, heads, kv_heads, scale, causal, tid, warp,
+                                        lane, tr);
 
     u32 q_local = warp * 16u + col16;
     u32 my_from = sm.bnd.s_from[q_local];
     u32 my_to = sm.bnd.s_to[q_local];
     lds_barrier();
 
-    u32 qa_row = q0 + q_local;
-    const float* qp = (qa_row < m) ? (q + (u64(qa_row) * heads + hq) * hd) : nullptr;
+    u32 qa_row = tile.q0 + q_local;
+    const float* qp = (qa_row < m) ? (q + (u64(qa_row) * heads + tile.hq) * hd) : nullptr;
 
     f16x16 q_frag[KS];
 #pragma unroll
@@ -690,8 +651,8 @@ TESSERA_FN void fa2_rocm_run(const float* q, const float* k, const float* v, con
             u32 col = ks * 16u + i * 4u;
             if (qp != nullptr && col < hd) {
                 float4 fv = *reinterpret_cast<const float4*>(qp + col);
-                qw_bits[i * 2u] = pack_clamped(fv.x * sc_l2, fv.y * sc_l2);
-                qw_bits[i * 2u + 1u] = pack_clamped(fv.z * sc_l2, fv.w * sc_l2);
+                qw_bits[i * 2u] = pack_clamped(fv.x * tile.sc_l2, fv.y * tile.sc_l2);
+                qw_bits[i * 2u + 1u] = pack_clamped(fv.z * tile.sc_l2, fv.w * tile.sc_l2);
             }
         }
         q_frag[ks] = __builtin_bit_cast(f16x16, qw_bits);
@@ -705,48 +666,49 @@ TESSERA_FN void fa2_rocm_run(const float* q, const float* k, const float* v, con
     u32 sel0 = (half == 0u) ? 0x05040100u : 0x01000504u;
     u32 sel1 = (half == 0u) ? 0x07060302u : 0x03020706u;
 
-    if (kv_start < kv_end) {
+    if (tile.kv_start < tile.kv_end) {
         float4 rk[LP];
         float4 rv[LP];
-        rocm_fetch_kv<HPAD, WARPS, BK, LP>(k, v, kv_start, kv_end, kv_heads, hkv, hd, tid, rk, rv);
+        rocm_fetch_kv<HPAD, WARPS, BK, LP>(k, v, tile.kv_start, tile.kv_end, kv_heads, tile.hkv, hd,
+                                           tid, rk, rv);
         if constexpr (DBUF) {
             rocm_store_kv<HPAD, WARPS, BK, LP>(sm.kv[0], tid, rk, rv);
             lds_barrier();
             u32 buf = 0u;
-            for (u32 k0 = kv_start; k0 < kv_end; k0 += BK) {
+            for (u32 k0 = tile.kv_start; k0 < tile.kv_end; k0 += BK) {
                 u32 next_k0 = k0 + BK;
-                if (next_k0 < kv_end) {
-                    rocm_fetch_kv<HPAD, WARPS, BK, LP>(k, v, next_k0, kv_end, kv_heads, hkv, hd,
-                                                       tid, rk, rv);
+                if (next_k0 < tile.kv_end) {
+                    rocm_fetch_kv<HPAD, WARPS, BK, LP>(k, v, next_k0, tile.kv_end, kv_heads,
+                                                       tile.hkv, hd, tid, rk, rv);
                 }
                 rocm_tile_step<HPAD, BK>(q_frag, sm.kv[buf], o_acc, m_max, l_sum, tr[0], k0,
                                          my_from, my_to, col16, half, sel0, sel1);
-                if (next_k0 < kv_end) {
+                if (next_k0 < tile.kv_end) {
                     rocm_store_kv<HPAD, WARPS, BK, LP>(sm.kv[buf ^ 1u], tid, rk, rv);
                     lds_barrier();
                     buf ^= 1u;
                 }
             }
         } else {
-            for (u32 k0 = kv_start; k0 < kv_end; k0 += BK) {
+            for (u32 k0 = tile.kv_start; k0 < tile.kv_end; k0 += BK) {
                 rocm_store_kv<HPAD, WARPS, BK, LP>(sm.kv[0], tid, rk, rv);
                 lds_barrier();
                 u32 next_k0 = k0 + BK;
-                if (next_k0 < kv_end) {
-                    rocm_fetch_kv<HPAD, WARPS, BK, LP>(k, v, next_k0, kv_end, kv_heads, hkv, hd,
-                                                       tid, rk, rv);
+                if (next_k0 < tile.kv_end) {
+                    rocm_fetch_kv<HPAD, WARPS, BK, LP>(k, v, next_k0, tile.kv_end, kv_heads,
+                                                       tile.hkv, hd, tid, rk, rv);
                 }
                 rocm_tile_step<HPAD, BK>(q_frag, sm.kv[0], o_acc, m_max, l_sum, tr[0], k0, my_from,
                                          my_to, col16, half, sel0, sel1);
-                if (next_k0 < kv_end) lds_barrier();
+                if (next_k0 < tile.kv_end) lds_barrier();
             }
         }
     }
 
-    u32 row = q0 + warp * 16u + col16;
+    u32 row = tile.q0 + warp * 16u + col16;
     if (row < m) {
         float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        float* op = o + (u64(row) * heads + hq) * hd;
+        float* op = o + (u64(row) * heads + tile.hq) * hd;
 #pragma unroll
         for (u32 dt = 0u; dt < DT; dt++) {
 #pragma unroll

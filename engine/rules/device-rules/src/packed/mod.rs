@@ -33,8 +33,8 @@ fn packed_entry(width: usize) -> &'static str {
     }
 }
 
-tessera_device::device_module!(pub packed_cuda_source = Cuda("packed.kernel", PACKED_KERNEL));
-tessera_device::device_module!(pub packed_rocm_source = Rocm("packed.kernel", PACKED_KERNEL));
+tessera_device::device_module!(pub packed_cuda_source = Cuda("packed.kernel", PACKED_KERNEL, crate::LOCAL));
+tessera_device::device_module!(pub packed_rocm_source = Rocm("packed.kernel", PACKED_KERNEL, crate::LOCAL));
 
 fn packed_source(rocm: bool, entry: &'static str) -> Source {
     if rocm {

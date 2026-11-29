@@ -1,16 +1,18 @@
 //! Selection and ROCm GPU parity tests for `rocm_decode_sunk`.
 
 use tessera_attention as _;
+
+mod common;
 use tessera_device_rules::rocm_decode_source;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
-use tessera_interp::{Store, Tensor, run, run_kept};
+use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::{Device, Limits, Settings, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Linear, Model, Weights};
 
 const REL_DIM: DimName = DimName::named("RelDim");
@@ -141,45 +143,6 @@ fn decode_graph(c: Case) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
-fn kept_graph(mask: Mask) -> Graph {
-    let m = Model::new(vec![
-        Dim::fixed(Seqs, 2),
-        Dim::bounded(Context, 512),
-        Dim::bounded(Rows, 16),
-        Dim::fixed(Heads, 24),
-        Dim::fixed(KvHeads, 8),
-        Dim::fixed(HeadDim, 128),
-    ]);
-    let q_p = Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
-    };
-    let kv_p = Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
-    };
-    let id_p = |role| Port {
-        role,
-        ty: TensorType::new([Rows], DType::U32),
-    };
-    let [q, k, v, sl, po] = m.entry(
-        EntryKind::Step,
-        [
-            q_p,
-            kv_p.clone(),
-            kv_p,
-            id_p(Role::Slots),
-            id_p(Role::Positions),
-        ],
-    );
-    let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let (kk, vk) = (m.kept(kept.clone()), m.kept(kept));
-    let by = [&sl, &po];
-    let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
-    let out = m.attend_rows(mask, 128f32.sqrt().recip(), [&q, &ka, &va], by, None);
-    m.finish([(Role::Logits, &out)])
-}
-
 #[test]
 fn rocm_decode_entries() {
     let src = rocm_decode_source();
@@ -270,7 +233,7 @@ fn rocm_decode_selection() {
 
     // Kept KV cache: sliding window ring and causal layouts.
     for mask in [Mask::Back(63), Mask::Causal] {
-        let gk = kept_graph(mask);
+        let gk = common::kept_graph(mask, 512, 16);
         let pk = lower(&gk, 0, &[(Context, 512), (Rows, 1)], &dev).unwrap();
         assert!(
             pk.steps
@@ -385,17 +348,7 @@ fn rocm_decode_parity() {
         } else {
             vec![]
         };
-        let want = run(&g, &weights, 0, &inputs).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        for (i, w) in weights.iter().enumerate() {
-            runner.load(i as u32, w.view()).unwrap();
-        }
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap().remove(0);
-        let got_f = got.floats().unwrap();
-        let want_f = want[0].floats().unwrap();
-        let cos = cosine_f32(got_f, want_f);
-        let diff = max_abs_diff(got_f, want_f);
+        let (cos, diff) = common::compare(&g, plan, &settings, &weights, &inputs);
         assert!(
             cos >= 0.99999 && diff < 1e-4,
             "rows={rows} ctx={ctx} h={heads}/{kv_heads} d={dim}: cos={cos:.6} diff={diff:.3e}"
@@ -404,7 +357,7 @@ fn rocm_decode_parity() {
 
     // Multi-step kept KV parity on Ring (SWA) and Paged/Dense (Causal).
     for mask in [Mask::Back(63), Mask::Causal] {
-        let gk = kept_graph(mask);
+        let gk = common::kept_graph(mask, 512, 16);
         let mut store = Store::default();
         let plan = lower(&gk, 0, &[(Context, 512), (Rows, 2)], &dev).unwrap();
         let mut runner = open(plan, &settings).unwrap();
