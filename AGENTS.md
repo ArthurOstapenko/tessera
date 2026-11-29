@@ -50,8 +50,8 @@ any arbitrary limits you find that do not represent physical constraints.
 ## Pull Requests
 
 Agents are advised to open draft PRs early in their work so the maintainers
-can understand which files each PR touches. Keep PR as draft until ready for
-CI and review.
+can understand which files each PR touches. Keep PR as draft until finished,
+then mark as ready. Do not leave as a draft once completed.
 
 Pull request titles must follow Conventional Commits (`feat:`, `fix:`, `perf:`,
 `docs:`, `ci:`, `refactor:`, `test:`, `chore:`, with optional scope such as
