@@ -1,8 +1,5 @@
-use crate::device_test::{push_node, with_stage};
-use crate::gemv::rocm_gemv_source;
-use crate::mm::rocm_mm_source;
-use crate::trellis::moe::rocm_moe_source;
-use crate::trellis::rocm_trellis_source;
+use crate::{mm::rocm_mm_source, moe::rocm_moe_source, trellis::rocm_trellis_source};
+use tessera_device_linear::rocm_gemv_source;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
@@ -18,7 +15,7 @@ use tessera_lower::{Device, Limits, Pins, Settings, Weight, explain, lower};
 use tessera_mem::trellis;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::graphs::{linear, turned};
+use tessera_testkit::graphs::{linear, push_node, turned, with_stage};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 fn rdna3_platform() -> Platform {

@@ -24,7 +24,7 @@ use tessera_device::epilogue::{bias_bf16, per_col, per_out};
 pub(crate) use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
 pub(crate) use tessera_device::io_defs;
 
-pub(crate) fn rocm_needs(group_bytes: usize, group_threads: usize, tile: bool) -> Needs {
+pub fn rocm_needs(group_bytes: usize, group_threads: usize, tile: bool) -> Needs {
     Needs {
         tile,
         ..needs(Backend::Rocm, group_bytes, group_threads)
@@ -50,7 +50,7 @@ pub(crate) fn weight_io_accepts(
     }
 }
 
-pub(crate) fn weight_x_accepts(
+pub fn weight_x_accepts(
     input: usize,
     x_bf16: bool,
     expected: &dyn Stored,
@@ -59,7 +59,7 @@ pub(crate) fn weight_x_accepts(
     weight_io_accepts(input, x_bf16, false, expected, form)
 }
 
-pub(crate) fn pick_divisor(chunks: usize, want: usize, cap: usize) -> usize {
+pub fn pick_divisor(chunks: usize, want: usize, cap: usize) -> usize {
     for d in want..=cap {
         if chunks.is_multiple_of(d) {
             return d;
@@ -104,7 +104,7 @@ pub(crate) fn epi_args(
     (other, bias)
 }
 
-pub(crate) fn epi_accepts(
+pub fn epi_accepts(
     mode: u32,
     input: usize,
     other_at: usize,
@@ -120,7 +120,7 @@ pub(crate) fn epi_accepts(
     form.name() == "f32"
 }
 
-pub(crate) fn push_epi_reads(reads: &mut Vec<f64>, mode: u32, o_bf16: bool, m: usize, n: usize) {
+pub fn push_epi_reads(reads: &mut Vec<f64>, mode: u32, o_bf16: bool, m: usize, n: usize) {
     let o_elem = if o_bf16 { 2 } else { 4 };
     if per_out(mode) {
         reads.push((o_elem * m * n) as f64);

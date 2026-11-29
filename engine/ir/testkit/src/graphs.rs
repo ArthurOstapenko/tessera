@@ -2,7 +2,8 @@
 
 use tessera_graph::DimName::*;
 use tessera_graph::{
-    Composite, DType, Dim, DimExpr, DimName, Graph, PathSeg, Port, Role, TensorType,
+    Composite, DType, Dim, DimExpr, DimName, Graph, Node, NodeId, Op, PathSeg, Port, Role, Row,
+    Stage, TensorType,
 };
 use tessera_trace::{
     Act, Embed, EntryKind, Linear, Linears, Mask, Model, Norm, Pairs, Taps, Vector, Weights,
@@ -640,4 +641,40 @@ pub fn moe_routed(bounded: &[Dim], [experts, top_k, hidden, ffn]: [u64; 4], gate
         x.matmul_rows(&m.pick(&set, &ids))
     };
     m.finish([(Role::Logits, &out.mix(bounded.len() as u32, &gates))])
+}
+
+/// Appends a node to `g` and returns its id.
+pub fn push_node(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
+    let id = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op,
+        args,
+        ty,
+        numerics: None,
+    });
+    id
+}
+
+/// Applies `stage` to the output, with an optional extra input.
+pub fn with_stage(mut g: Graph, stage: Stage, extra_ty: Option<TensorType>) -> Graph {
+    let mat = g.entries[0].outputs[0].node;
+    let ty = g.nodes[mat.0 as usize].ty.clone();
+    let mut args = vec![mat];
+    if let Some(ety) = extra_ty {
+        let port = g.entries[0].inputs.len() as u32;
+        let extra = push_node(
+            &mut g,
+            Op::Input { entry: 0, port },
+            Vec::new(),
+            ety.clone(),
+        );
+        g.entries[0].inputs.push(Port {
+            role: Role::Logits,
+            ty: ety,
+        });
+        args.push(extra);
+    }
+    let out = push_node(&mut g, Op::Row(Row(vec![stage])), args, ty);
+    g.entries[0].outputs[0].node = out;
+    g
 }

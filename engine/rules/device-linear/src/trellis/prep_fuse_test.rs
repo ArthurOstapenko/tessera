@@ -1,5 +1,5 @@
 use super::prep_fuse::{prep_fuse_cuda, prep_fuse_rocm};
-use crate::device_test::{push_node, with_bf16_x, x_pair};
+use crate::device_test::{with_bf16_x, x_pair};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, F16, Graph, NodeId, Op, PathSeg, Row, Stage, TensorType};
@@ -11,7 +11,7 @@ use tessera_lower::{Device, Pins, Site, Weight, lower};
 use tessera_mem::trellis;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::graphs::linear;
+use tessera_testkit::graphs::{linear, push_node};
 use tessera_testkit::{Noise, cosine_f32};
 
 fn push_weight(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {
@@ -269,87 +269,6 @@ fn cuda_fuse_parity() {
             (0, 2048, 1024, 768, "trellis_prep_rms2", true, true, true),
             (1, 2048, 1024, 768, "trellis_prep_ln", true, true, false),
             (3, 2048, 1024, 768, "trellis_prep_ln", true, true, true),
-        ],
-        0.9999,
-    );
-}
-
-#[test]
-fn rocm_fuse_parity() {
-    check_prep_fuse(
-        Backend::Rocm,
-        &[
-            (
-                0,
-                512,
-                1024,
-                47,
-                "rocm_trellis_prep_pair",
-                false,
-                false,
-                false,
-            ),
-            (
-                0,
-                512,
-                1024,
-                65,
-                "rocm_trellis_prep_pair",
-                false,
-                false,
-                false,
-            ),
-            (
-                0,
-                2048,
-                1024,
-                768,
-                "rocm_trellis_prep_rms2",
-                true,
-                false,
-                false,
-            ),
-            (1, 512, 1024, 65, "rocm_trellis_prep", false, false, false),
-            (
-                1,
-                2048,
-                1024,
-                768,
-                "rocm_trellis_prep_ln",
-                true,
-                false,
-                false,
-            ),
-            (
-                2,
-                512,
-                512,
-                65,
-                "rocm_trellis_prep_multi",
-                false,
-                false,
-                false,
-            ),
-            (
-                2,
-                512,
-                512,
-                192,
-                "rocm_trellis_prep_multi",
-                false,
-                false,
-                false,
-            ),
-            (
-                3,
-                2048,
-                1024,
-                768,
-                "rocm_trellis_prep_ln",
-                true,
-                false,
-                false,
-            ),
         ],
         0.9999,
     );

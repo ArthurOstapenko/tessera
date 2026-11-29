@@ -1,19 +1,16 @@
 //! CUDA and ROCm picked trellis matmul for MoE experts.
 
 use super::trellis_source_with;
-use crate::{Backend, cuda_rule, io_defs, needs, rocm_needs, rocm_rule};
+use crate::{Backend, RocmSource, cuda_rule, io_defs, needs, rocm_needs};
 use tessera_graph::Order;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree};
-use tessera_mem::trellis::{parse_form, parse_mix_form};
+use tessera_mem::trellis::parse_form;
 
 const BLOCK: usize = 128;
 const THREADS: usize = 256;
 const SMEM: usize = 4096 * 4;
 const ROCM_SMEM: usize = 10 * 1024;
-const ROCM_MOE: &str = include_str!("rocm_moe.cu");
-
-tessera_device::device_module!(pub(crate) rocm_moe_source = Rocm("rocm_moe.kernel", ROCM_MOE));
 
 tessera_lower::knob!("picked_trellis", "chunk", 1, 4);
 tessera_lower::knob!("picked_trellis", "min_blocks", 1, 16);
@@ -63,15 +60,15 @@ fn picked_source(k: &PickedTrellis) -> Source {
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.site.form.suffixed(picked_name(self.rocm, self.site.turned)),
+    name = self.site.form.suffixed(picked_name(self.rocm.is_some(), self.site.turned)),
     sizes = [self.site.rows, self.site.n, self.site.k],
     work = self.site.rows * self.site.n * self.site.k,
     accepts = self.site.accepts(input, form),
     emits = self.site.emits(form),
-    needs = if self.rocm { rocm_needs(ROCM_SMEM, THREADS, false) } else { picked_needs() },
+    needs = if self.rocm.is_some() { rocm_needs(ROCM_SMEM, THREADS, false) } else { picked_needs() },
     order = Order::PerConfig,
-    source = if self.rocm {
-        Source::rocm(rocm_moe_source(), rocm_entry(self))
+    source = if let Some(src) = self.rocm.0 {
+        Source::rocm(src, rocm_entry(self))
     } else {
         picked_source(self)
     },
@@ -85,18 +82,19 @@ fn picked_source(k: &PickedTrellis) -> Source {
         self.site.turned,
         self.site.post,
         self.site.form.name(),
-        (self.site.x_bf16, self.site.y_bf16, self.site.o_bf16, self.rocm),
+        (self.site.x_bf16, self.site.y_bf16, self.site.o_bf16, self.rocm.is_some()),
     )),
     unproven,
 )]
-struct PickedTrellis {
-    site: Coded,
-    bits: u32,
-    book: u32,
-    rocm: bool,
-    chunk: Option<u32>,
-    min_blocks: Option<u32>,
-    gen_min_blocks: Option<u32>,
+/// Picked trellis matmul over the experts each row selects.
+pub struct PickedTrellis {
+    pub site: Coded,
+    pub bits: u32,
+    pub book: u32,
+    pub rocm: RocmSource,
+    pub chunk: Option<u32>,
+    pub min_blocks: Option<u32>,
+    pub gen_min_blocks: Option<u32>,
 }
 
 fn picked_needs() -> Needs {
@@ -128,7 +126,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         site,
         bits,
         book,
-        rocm: false,
+        rocm: RocmSource(None),
         chunk: tree.knobs.get("picked_trellis", "chunk").map(|v| v as u32),
         min_blocks: tree
             .knobs
@@ -142,25 +140,4 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(vec![Draft::new(kernel, reads, site.rows * site.n)])
 }
 
-/// Matches rotated or plain picked trellis matmuls on ROCm.
-fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, reads) = Coded::find(tree, at, BLOCK)?;
-    if site.any_bf16() {
-        return None;
-    }
-    let name = site.form.name();
-    let (bits, book) = parse_form(name).or_else(|| parse_mix_form(name).map(|b| (0, b)))?;
-    let kernel = PickedTrellis {
-        site,
-        bits,
-        book,
-        rocm: true,
-        chunk: None,
-        min_blocks: None,
-        gen_min_blocks: None,
-    };
-    Some(vec![Draft::new(kernel, reads, site.rows * site.n)])
-}
-
 cuda_rule!("picked_trellis", propose);
-rocm_rule!("rocm_picked_trellis", propose_rocm);

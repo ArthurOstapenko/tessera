@@ -2520,6 +2520,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-rocm-linear"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-device-linear",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+]
+
+[[package]]
 name = "tessera-rules"
 version = "0.1.0"
 dependencies = [
@@ -2532,6 +2550,7 @@ dependencies = [
  "tessera-metal-attention",
  "tessera-metal-kernels",
  "tessera-metal-linear",
+ "tessera-rocm-linear",
 ]
 
 [[package]]

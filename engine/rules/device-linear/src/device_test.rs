@@ -5,7 +5,7 @@ use crate::trellis::{prefill_source, trellis_source};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, F16, Graph, Node, NodeId, Op, PathSeg, Port, Role, Row, Stage, TensorType,
+    Act, DType, Dim, F16, Graph, NodeId, Op, PathSeg, Port, Role, Row, Stage, TensorType,
 };
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
@@ -17,7 +17,7 @@ use tessera_lower::{
 use tessera_mem::trellis;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::graphs::{linear, turned};
+use tessera_testkit::graphs::{linear, push_node, turned, with_stage};
 use tessera_testkit::{Noise, cosine_f32};
 
 fn mm_entry(g: &Graph, rows: u64, form: &str) -> Option<(&'static str, &'static str, usize)> {
@@ -69,40 +69,6 @@ fn mm_shaped(
 ) -> Option<(&'static str, &'static str, usize)> {
     let (name, entry, reads, _) = mm_draft(g, rows, form, knobs, false)?;
     Some((name, entry, reads))
-}
-
-pub(crate) fn push_node(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
-    let id = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op,
-        args,
-        ty,
-        numerics: None,
-    });
-    id
-}
-
-pub(crate) fn with_stage(mut g: Graph, stage: Stage, extra_ty: Option<TensorType>) -> Graph {
-    let mat = g.entries[0].outputs[0].node;
-    let ty = g.nodes[mat.0 as usize].ty.clone();
-    let mut args = vec![mat];
-    if let Some(ety) = extra_ty {
-        let port = g.entries[0].inputs.len() as u32;
-        let extra = push_node(
-            &mut g,
-            Op::Input { entry: 0, port },
-            Vec::new(),
-            ety.clone(),
-        );
-        g.entries[0].inputs.push(Port {
-            role: Role::Logits,
-            ty: ety,
-        });
-        args.push(extra);
-    }
-    let out = push_node(&mut g, Op::Row(Row(vec![stage])), args, ty);
-    g.entries[0].outputs[0].node = out;
-    g
 }
 
 fn with_bias_weight(mut g: Graph, bias_ty: TensorType) -> Graph {

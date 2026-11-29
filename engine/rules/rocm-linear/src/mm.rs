@@ -1,17 +1,20 @@
 //! RDNA 3/3.5 ROCm WMMA GEMM rule.
 
-use super::mm_draft;
-use crate::epi::{epi_accepts, has_bias2, has_other, pick_divisor, push_epi_reads, rocm_o_bf16};
-use crate::{THREADS, f32_only, rocm_needs, rocm_rule, weight_x_accepts};
+use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
+use tessera_device::{f32_only, rocm_rule};
+use tessera_device_linear::{
+    LOCAL, RocmSource, THREADS, epi_accepts, mm_draft, pick_divisor, push_epi_reads, rocm_needs,
+    weight_x_accepts,
+};
 use tessera_graph::Order;
 use tessera_linear::{MatmulBase, MmDims, check_mm_base, match_epi_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Source, Step, T, Tree};
 
-const ROCM_MM: &str = include_str!("rocm.cu");
+const ROCM_MM: &str = include_str!("mm.cu");
 const MM_THREADS: usize = 128;
 
-tessera_device::device_module!(pub(crate) rocm_mm_source = Rocm("rocm_mm.kernel", ROCM_MM, crate::LOCAL));
+tessera_device::device_module!(pub(crate) rocm_mm_source = Rocm("rocm_mm.kernel", ROCM_MM, LOCAL));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RocmMmForm {
@@ -273,7 +276,7 @@ impl RocmSite {
             self.ks,
             mode,
             [other, bias2],
-            true,
+            RocmSource(Some(rocm_mm_source())),
         )
     }
 }
@@ -347,7 +350,7 @@ fn mm_site(tree: &Tree, mat: T) -> Option<RocmSite> {
     check_mm(tree, mat)?.ok()
 }
 
-pub(crate) fn propose_rocm_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose_rocm_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_epi_site(tree, at, mm_site)?;
     Some(site.draft(epi.mode, epi.other, epi.bias2))
 }

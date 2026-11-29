@@ -1,14 +1,16 @@
 //! Trellis MMA kernels: small-batch and prefill from pre-rotated blocks.
 
-use super::{
-    DTR_SMEM, dtr_needs, prefill_dtr_defs, prefill_source_with, rocm, trellis_source_with,
-};
+use super::{DTR_SMEM, dtr_needs, prefill_dtr_defs, prefill_source_with, trellis_source_with};
 use crate::epi::{epi_accepts, epi_args, push_epi_reads};
-use crate::{BLOCK, THREADS, io_defs, weight_x_accepts, x_accepts};
+use crate::{BLOCK, RocmSource, THREADS, io_defs, rocm_needs, weight_x_accepts, x_accepts};
 use tessera_graph::Order;
 use tessera_linear::launch_args;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Kernel, Launch, Load, Shape, Source, Step};
+use tessera_lower::{Arg, Kernel, Launch, Load, Needs, Shape, Source, Step};
+
+const ROCM_SMEM_T1: usize = 24 * 1024;
+const ROCM_SMEM_T2: usize = 32 * 1024;
+const ROCM_SMEM_PRE: usize = 21_504;
 
 fn dtr_entry(t: &TrellisMma) -> &'static str {
     match (t.tile, t.bits, t.book, t.turned, t.ks > 1) {
@@ -24,6 +26,31 @@ fn dtr_entry(t: &TrellisMma) -> &'static str {
         (16, _, _, _, _) => "dtr_gen2",
         (_, _, _, _, _) => "dtr_gen4",
     }
+}
+
+fn rocm_small_entry(t: &TrellisMma) -> &'static str {
+    match (t.tile, t.bits, t.book, t.turned, t.ks > 1) {
+        (16, 4, 0, true, true) => "rocm_dtr_k4_t1s",
+        (16, 4, 0, true, false) => "rocm_dtr_k4_t1",
+        (16, 4, 0, false, true) => "rocm_dtr_k4_p1s",
+        (16, 4, 0, false, false) => "rocm_dtr_k4_p1",
+        (32, 4, 0, true, true) => "rocm_dtr_k4_t2s",
+        (32, 4, 0, true, false) => "rocm_dtr_k4_t2",
+        (16, _, _, _, _) => "rocm_dtr_gen1",
+        (_, _, _, _, _) => "rocm_dtr_gen2",
+    }
+}
+
+fn rocm_small_needs(tile: usize) -> Needs {
+    rocm_needs(
+        if tile == 16 {
+            ROCM_SMEM_T1
+        } else {
+            ROCM_SMEM_T2
+        },
+        THREADS,
+        true,
+    )
 }
 
 fn dtr_source(t: &TrellisMma) -> Source {
@@ -85,10 +112,10 @@ macro_rules! dtr_mma_kernel {
             work = self.m * self.n * self.k,
             accepts = $accepts,
             emits = $emits,
-            needs = if self.rocm { ($rneeds)(self) } else { dtr_needs(($csmem)(self)) },
+            needs = if self.rocm.is_some() { ($rneeds)(self) } else { dtr_needs(($csmem)(self)) },
             order = Order::PerConfig,
-            source = if self.rocm {
-                tessera_lower::Source::rocm(rocm::rocm_trellis_source(), $rentry(self))
+            source = if let Some(src) = self.rocm.0 {
+                tessera_lower::Source::rocm(src, $rentry(self))
             } else {
                 $csource(self)
             },
@@ -96,26 +123,26 @@ macro_rules! dtr_mma_kernel {
             load = $load,
             load_key = tessera_lower::load_key((
                 (self.m, self.n, self.k, self.ks, self.tile, self.min_blocks),
-                (self.bits, self.book, self.turned, self.y_bf16, self.rocm),
+                (self.bits, self.book, self.turned, self.y_bf16, self.rocm.is_some()),
                 ($(self.$field,)*),
                 self.form.name(),
             )),
             unproven,
         )]
-        pub(crate) struct $name {
-            pub(crate) m: usize,
-            pub(crate) n: usize,
-            pub(crate) k: usize,
-            pub(crate) ks: usize,
-            pub(crate) tile: usize,
-            pub(crate) min_blocks: Option<u32>,
-            pub(crate) bits: u32,
-            pub(crate) book: u32,
-            pub(crate) turned: bool,
-            pub(crate) y_bf16: bool,
-            pub(crate) rocm: bool,
-            $(pub(crate) $field: $fty,)*
-            pub(crate) form: &'static dyn Stored,
+        pub struct $name {
+            pub m: usize,
+            pub n: usize,
+            pub k: usize,
+            pub ks: usize,
+            pub tile: usize,
+            pub min_blocks: Option<u32>,
+            pub bits: u32,
+            pub book: u32,
+            pub turned: bool,
+            pub y_bf16: bool,
+            pub rocm: RocmSource,
+            $(pub $field: $fty,)*
+            pub form: &'static dyn Stored,
         }
 
         fn $emits(k: &$name, form: &dyn Stored) -> bool {
@@ -127,12 +154,12 @@ macro_rules! dtr_mma_kernel {
 dtr_mma_kernel! {
     /// Dense trellis matmul with warp-per-tile MMA and split-K.
     struct TrellisMma {
-        name: |t: &TrellisMma| trellis_name(t.form, t.rocm, t.turned, None),
+        name: |t: &TrellisMma| trellis_name(t.form, t.rocm.is_some(), t.turned, None),
         accepts: mma_accepts,
         emits: mma_emits,
-        rocm_needs: |t: &TrellisMma| rocm::small_needs(t.tile),
+        rocm_needs: |t: &TrellisMma| rocm_small_needs(t.tile),
         cuda_smem: |_: &TrellisMma| DTR_SMEM,
-        rocm_entry: rocm::small_entry,
+        rocm_entry: rocm_small_entry,
         cuda_source: dtr_source,
         launches: mma_launches,
         load: mma_load,
@@ -211,6 +238,22 @@ fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
     }
 }
 
+fn rocm_pre_entry(t: &TrellisPreMma) -> &'static str {
+    match (t.tile, t.bits, t.book, t.turned, t.ks > 1, t.rot_out) {
+        (256, 4, 0, true, false, true) => "rocm_dtr_pre_k4_t16r",
+        (256, 4, 0, true, false, false) => "rocm_dtr_pre_k4_t16",
+        (128, 4, 0, true, false, true) => "rocm_dtr_pre_k4_t8r",
+        (128, 4, 0, true, true, _) => "rocm_dtr_pre_k4_t8s",
+        (128, 4, 0, true, false, false) => "rocm_dtr_pre_k4_t8",
+        (64, 4, 0, true, false, true) => "rocm_dtr_pre_k4_t4r",
+        (64, 4, 0, true, true, _) => "rocm_dtr_pre_k4_t4s",
+        (64, 4, 0, true, false, false) => "rocm_dtr_pre_k4_t4",
+        (256, _, _, _, _, _) => "rocm_dtr_pre_gen16",
+        (128, _, _, _, _, _) => "rocm_dtr_pre_gen8",
+        (_, _, _, _, _, _) => "rocm_dtr_pre_gen4",
+    }
+}
+
 fn dtr_pre_source(t: &TrellisPreMma) -> Source {
     let entry = dtr_pre_entry(t);
     let def = match entry {
@@ -236,12 +279,12 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
 dtr_mma_kernel! {
     /// Prefill dense trellis matmul from pre-rotated input blocks.
     struct TrellisPreMma {
-        name: |t: &TrellisPreMma| trellis_name(t.form, t.rocm, t.turned, Some(t.mx8)),
+        name: |t: &TrellisPreMma| trellis_name(t.form, t.rocm.is_some(), t.turned, Some(t.mx8)),
         accepts: pre_mma_accepts,
         emits: pre_mma_emits,
-        rocm_needs: |_: &TrellisPreMma| rocm::pre_needs(),
+        rocm_needs: |_: &TrellisPreMma| rocm_needs(ROCM_SMEM_PRE, THREADS, true),
         cuda_smem: |t: &TrellisPreMma| if t.mx8 { 33_792 } else { 49_152 },
-        rocm_entry: rocm::pre_entry,
+        rocm_entry: rocm_pre_entry,
         cuda_source: dtr_pre_source,
         launches: pre_mma_launches,
         load: pre_mma_load,

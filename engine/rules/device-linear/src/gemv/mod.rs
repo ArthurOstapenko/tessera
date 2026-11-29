@@ -20,7 +20,7 @@ const GEMV: &str = include_str!("gemv.cu");
 const ROCM_GEMV: &str = include_str!("rocm.cu");
 
 tessera_device::device_module!(pub(crate) gemv_text, gemv_source_with = Cuda("gemv.kernel", GEMV, crate::LOCAL));
-tessera_device::device_module!(pub(crate) rocm_gemv_source = Rocm("rocm_gemv.kernel", ROCM_GEMV, crate::LOCAL));
+tessera_device::device_module!(pub rocm_gemv_source = Rocm("rocm_gemv.kernel", ROCM_GEMV, crate::LOCAL));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum GemvKind {

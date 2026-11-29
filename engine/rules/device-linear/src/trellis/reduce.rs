@@ -1,10 +1,8 @@
 //! Trellis split-K reductions and input rotation.
 
-use super::{
-    DTR_SMEM, dtr_needs, prefill_dtr_defs, prefill_source_with, rocm, trellis_source_with,
-};
+use super::{DTR_SMEM, dtr_needs, prefill_dtr_defs, prefill_source_with, trellis_source_with};
 use crate::epi::{epi_accepts, epi_args, push_epi_reads};
-use crate::{BLOCK, THREADS, f32_only, io_defs, rocm_needs, x_accepts};
+use crate::{BLOCK, RocmSource, THREADS, f32_only, io_defs, rocm_needs, x_accepts};
 use tessera_device::epilogue::rot_out;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
@@ -13,15 +11,15 @@ use tessera_lower::{Arg, Kernel, Launch, Load, Shape, Step};
 /// Deterministic split-K reduction and optional output rotation.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.rocm { "rocm_trellis_reduce" } else { "trellis_reduce" },
+    name = if self.rocm.is_some() { "rocm_trellis_reduce" } else { "trellis_reduce" },
     sizes = [self.m, self.n, self.ks],
     work = self.m * self.n * self.ks,
     accepts = reduce_accepts,
     emits = reduce_emits,
-    needs = if self.rocm { rocm_needs(0, THREADS, false) } else { dtr_needs(0) },
+    needs = if self.rocm.is_some() { rocm_needs(0, THREADS, false) } else { dtr_needs(0) },
     order = Order::PerConfig,
-    source = if self.rocm {
-        tessera_lower::Source::rocm(rocm::rocm_trellis_source(), "rocm_dtr_reduce")
+    source = if let Some(src) = self.rocm.0 {
+        tessera_lower::Source::rocm(src, "rocm_dtr_reduce")
     } else {
         trellis_source_with(
             "dtr_reduce",
@@ -36,18 +34,18 @@ use tessera_lower::{Arg, Kernel, Launch, Load, Shape, Step};
     launches = reduce_launches,
     load = reduce_load,
     load_key = tessera_lower::load_key((
-        self.m, self.n, self.ks, self.min_blocks, self.turned, self.y_bf16, self.rocm,
+        self.m, self.n, self.ks, self.min_blocks, self.turned, self.y_bf16, self.rocm.is_some(),
     )),
     unproven,
 )]
-pub(crate) struct TrellisReduce {
-    pub(crate) m: usize,
-    pub(crate) n: usize,
-    pub(crate) ks: usize,
-    pub(crate) min_blocks: Option<u32>,
-    pub(crate) turned: bool,
-    pub(crate) y_bf16: bool,
-    pub(crate) rocm: bool,
+pub struct TrellisReduce {
+    pub m: usize,
+    pub n: usize,
+    pub ks: usize,
+    pub min_blocks: Option<u32>,
+    pub turned: bool,
+    pub y_bf16: bool,
+    pub rocm: RocmSource,
 }
 
 fn reduce_accepts(_: &TrellisReduce, _: usize, form: &dyn Stored) -> bool {
@@ -107,19 +105,19 @@ fn reduce_launches(r: &TrellisReduce, step: &Step) -> Vec<Launch> {
 /// Split-K trellis reduction with output rotation and epilogue.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.rocm { "rocm_trellis_reduce_epi" } else { "trellis_reduce_epi" },
+    name = if self.rocm.is_some() { "rocm_trellis_reduce_epi" } else { "trellis_reduce_epi" },
     sizes = [self.m, self.n, self.ks],
     work = self.m * self.n * self.ks,
     accepts = cred_accepts,
     emits = cred_emits,
-    needs = if self.rocm {
+    needs = if self.rocm.is_some() {
         rocm_needs(if rot_out(self.mode) { 2048 } else { 0 }, THREADS, false)
     } else {
         dtr_needs(if rot_out(self.mode) { 2048 } else { 0 })
     },
     order = Order::PerConfig,
-    source = if self.rocm {
-        tessera_lower::Source::rocm(rocm::rocm_trellis_source(), "rocm_dtr_reduce_epi")
+    source = if let Some(src) = self.rocm.0 {
+        tessera_lower::Source::rocm(src, "rocm_dtr_reduce_epi")
     } else {
         prefill_source_with(
             "dtr_reduce_epi",
@@ -137,7 +135,7 @@ fn reduce_launches(r: &TrellisReduce, step: &Step) -> Vec<Launch> {
     load = cred_load,
     load_key = tessera_lower::load_key((
         self.m, self.n, self.ks, self.turned, self.mode, self.mx8, self.min_blocks,
-        self.y_bf16, self.o_bf16, self.rocm,
+        self.y_bf16, self.o_bf16, self.rocm.is_some(),
     )),
     unproven,
 )]
@@ -151,7 +149,7 @@ pub(crate) struct TrellisRedEpi {
     pub(crate) min_blocks: Option<u32>,
     pub(crate) y_bf16: bool,
     pub(crate) o_bf16: bool,
-    pub(crate) rocm: bool,
+    pub(crate) rocm: RocmSource,
 }
 
 fn cred_accepts(r: &TrellisRedEpi, input: usize, form: &dyn Stored) -> bool {
@@ -207,7 +205,7 @@ fn cred_launches(r: &TrellisRedEpi, step: &Step) -> Vec<Launch> {
 /// Rotates and quantizes dense inputs once per 64x128 block.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.rocm {
+    name = if self.rocm.is_some() {
         "rocm_trellis_prep"
     } else if self.mx8 {
         "trellis_prep"
@@ -218,14 +216,14 @@ fn cred_launches(r: &TrellisRedEpi, step: &Step) -> Vec<Launch> {
     work = self.m * self.k,
     accepts = prep_accepts,
     emits = f32_only,
-    needs = if self.rocm {
+    needs = if self.rocm.is_some() {
         rocm_needs(16 * 1024, THREADS, true)
     } else {
         dtr_needs(DTR_SMEM)
     },
     order = Order::PerConfig,
-    source = if self.rocm {
-        tessera_lower::Source::rocm(rocm::rocm_trellis_source(), "rocm_dtr_prep")
+    source = if let Some(src) = self.rocm.0 {
+        tessera_lower::Source::rocm(src, "rocm_dtr_prep")
     } else {
         prefill_source_with(
             "dtr_prep",
@@ -242,7 +240,7 @@ fn cred_launches(r: &TrellisRedEpi, step: &Step) -> Vec<Launch> {
     launches = prep_launches,
     load = prep_load,
     load_key = tessera_lower::load_key((
-        self.m, self.k, self.min_blocks, self.turned, self.mx8, self.x_bf16, self.rocm,
+        self.m, self.k, self.min_blocks, self.turned, self.mx8, self.x_bf16, self.rocm.is_some(),
     )),
     shared,
     unproven,
@@ -254,7 +252,7 @@ pub(crate) struct TrellisPrep {
     pub(crate) turned: bool,
     pub(crate) mx8: bool,
     pub(crate) x_bf16: bool,
-    pub(crate) rocm: bool,
+    pub(crate) rocm: RocmSource,
 }
 
 fn prep_accepts(p: &TrellisPrep, input: usize, form: &dyn Stored) -> bool {

@@ -3,17 +3,16 @@
 use crate::epi::{
     epi_accepts, has_bias2, has_other, pick_divisor, push_epi_reads, r64_ks, rocm_o_bf16,
 };
-use crate::{Backend, f32_only, io_defs, needs, rocm_needs, weight_x_accepts, x_accepts};
+use crate::{
+    Backend, RocmSource, f32_only, io_defs, needs, rocm_needs, weight_x_accepts, x_accepts,
+};
 use tessera_device::epilogue::{self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH};
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_cuda_site, match_mm_site};
 mod mx8;
 mod norm;
-mod rocm;
 
 pub(crate) use mx8::propose_mm_mx8;
 use mx8::{MxIo, Mxfp8Reduce};
-#[cfg(test)]
-pub(crate) use rocm::rocm_mm_source;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
@@ -488,15 +487,15 @@ fn mm_launches(k: &FastMm, step: &Step) -> Vec<Launch> {
 /// Deterministic split-K reduction and matmul epilogue.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.rocm { "rocm_mm_reduce" } else { "fast_mm_reduce" },
+    name = if self.rocm.is_some() { "rocm_mm_reduce" } else { "fast_mm_reduce" },
     sizes = [self.m, self.n, self.ks],
     work = self.m * self.n * self.ks,
     accepts = mm_red_accepts,
     emits = mm_red_emits,
-    needs = mm_red_needs(self.rocm),
+    needs = mm_red_needs(self.rocm.is_some()),
     order = Order::PerConfig,
-    source = if self.rocm {
-        tessera_lower::Source::rocm(rocm::rocm_mm_source(), "rocm_mm_reduce")
+    source = if let Some(src) = self.rocm.0 {
+        tessera_lower::Source::rocm(src, "rocm_mm_reduce")
     } else {
         linear_source_with(
             "tessera_mm_reduce",
@@ -511,7 +510,14 @@ fn mm_launches(k: &FastMm, step: &Step) -> Vec<Launch> {
     launches = mm_red_launches,
     load = mm_red_load,
     load_key = tessera_lower::load_key((
-        self.m, self.n, self.ks, self.mode, self.rocm, self.min_blocks, self.y_bf16, self.o_bf16,
+        self.m,
+        self.n,
+        self.ks,
+        self.mode,
+        self.rocm.is_some(),
+        self.min_blocks,
+        self.y_bf16,
+        self.o_bf16,
     )),
     unproven,
 )]
@@ -520,7 +526,7 @@ struct FastMmReduce {
     n: usize,
     ks: usize,
     mode: u32,
-    rocm: bool,
+    rocm: RocmSource,
     min_blocks: Option<u32>,
     y_bf16: bool,
     o_bf16: bool,
@@ -588,14 +594,15 @@ fn mm_red_launches(r: &FastMmReduce, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-pub(super) fn mm_draft<K: Kernel + 'static>(
+/// Drafts a matmul and, when split, its reduction.
+pub fn mm_draft<K: Kernel + 'static>(
     mm: K,
     [m, n]: [usize; 2],
     [x, w]: [T; 2],
     ks: usize,
     mode: u32,
     [other, bias2]: [Option<T>; 2],
-    rocm: bool,
+    rocm: RocmSource,
 ) -> Vec<Draft> {
     if ks > 1 {
         let red = FastMmReduce {
@@ -606,7 +613,7 @@ pub(super) fn mm_draft<K: Kernel + 'static>(
             rocm,
             min_blocks: None,
             y_bf16: false,
-            o_bf16: rocm && rocm_o_bf16(mode),
+            o_bf16: rocm.is_some() && rocm_o_bf16(mode),
         };
         let red_reads = [Read::Draft(0)]
             .into_iter()
@@ -666,7 +673,7 @@ impl MmSite {
             n: self.n,
             ks: self.ks,
             mode: epi.mode,
-            rocm: false,
+            rocm: RocmSource(None),
             min_blocks: self.reduce_min_blocks,
             y_bf16: epi.y_bf16,
             o_bf16: epi.o_bf16,

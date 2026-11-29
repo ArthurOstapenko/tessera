@@ -6,14 +6,14 @@ mod prep_fuse;
 #[cfg(test)]
 mod prep_fuse_test;
 mod reduce;
-mod rocm;
 
 use crate::epi::pick_divisor;
-use crate::{BLOCK, cuda_needs, cuda_rule, io_defs};
-pub(crate) use mma::{TrellisMma, TrellisPreMma};
-pub(crate) use reduce::{TrellisPrep, TrellisRedEpi, TrellisReduce};
-#[cfg(test)]
-pub(crate) use rocm::rocm_trellis_source;
+use crate::{BLOCK, RocmSource, cuda_needs, cuda_rule, io_defs};
+pub use mma::{TrellisMma, TrellisPreMma};
+pub use moe::PickedTrellis;
+pub use prep_fuse::{PrepCfg, plan_trellis_pre, rocm_dense_pick};
+pub use reduce::TrellisReduce;
+pub(crate) use reduce::{TrellisPrep, TrellisRedEpi};
 use tessera_linear::Dense;
 use tessera_linear::{Epi, match_cuda_site};
 use tessera_lower::{Compute, Draft, Needs, T, Tree};
@@ -169,7 +169,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     if m >= pre_min_rows {
         let cfg = prep_fuse::PrepCfg {
             mx8: tree.compute_at(at) == Compute::Bf16,
-            rocm: false,
+            rocm: RocmSource(None),
             prep_blk: tree.knobs.get(rule, "prep_min_blocks").map(|v| v as u32),
             red_blk: tree.knobs.get(rule, "reduce_min_blocks").map(|v| v as u32),
         };
@@ -197,7 +197,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         book: d.book,
         turned,
         y_bf16: ks == 1 && d.y_bf16,
-        rocm: false,
+        rocm: RocmSource(None),
         x_bf16: d.x_bf16,
         form: d.form,
     };
@@ -208,7 +208,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         min_blocks: tree.knobs.get(rule, "reduce_min_blocks").map(|v| v as u32),
         turned,
         y_bf16: d.y_bf16,
-        rocm: false,
+        rocm: RocmSource(None),
     };
     Some(Ok(d.drafts(mma, ks, red)))
 }
