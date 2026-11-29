@@ -5,7 +5,7 @@ use crate::wire::{self, Bag, Bagged, Refusal, refuse};
 use crate::{Model, Slot, reply};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tessera_bundle::Message;
+use tessera_chat::Message;
 use tessera_tasks::api::{Read, Tokens};
 
 /// The alternative count limit per question.

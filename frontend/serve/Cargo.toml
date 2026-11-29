@@ -23,6 +23,7 @@ guided = ["tessera-tasks/guided"]
 [dependencies]
 tessera-engine = { workspace = true }
 tessera-bundle = { workspace = true }
+tessera-chat = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 # Questions answer in the order a request gives them.
 serde_json = { version = "1", features = ["preserve_order"] }

@@ -30,6 +30,7 @@ repository = "https://github.com/kindlingai/tessera"
 # Every crate here, so members name each other without paths.
 [workspace.dependencies]
 tessera-calibrate = { path = "tools/calibrate" }
+tessera-chat = { path = "frontend/chat" }
 tessera-checkpoint = { path = "frontend/checkpoint" }
 tessera-codegen = { path = "engine/plan/codegen" }
 tessera-engine-comm = { path = "engine/plan/comm" }

@@ -2,7 +2,7 @@
 
 use crate::family::decoder::family;
 use crate::tokenize::hf::Hf;
-use crate::{Overrides, Stream, Template, Weights, config, numbered, pins};
+use crate::{Overrides, Stream, Weights, config, numbered, pins};
 use std::error::Error;
 use std::path::Path;
 use tessera_checkpoint::Offer;
@@ -30,7 +30,6 @@ pub struct Tapped {
     pub weights: Weights,
     pub pins: Pins,
     pub tokenizer: Hf,
-    pub template: Template,
     /// The id prompts are padded with.
     pub pad: u32,
 }
@@ -64,13 +63,11 @@ pub fn tapped(
         offer,
     }));
     let tokenizer = Hf::open(&words.join("tokenizer.json"))?;
-    let template = Template::load(words)?.ok_or("no chat template")?;
     Ok(Tapped {
         graph,
         weights,
         pins,
         pad: pad(words, &tokenizer)?,
         tokenizer,
-        template,
     })
 }

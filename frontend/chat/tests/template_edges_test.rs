@@ -1,5 +1,5 @@
 use serde_json::json;
-use tessera_bundle::{
+use tessera_chat::{
     FunctionCall, Message, RenderOptions, ResponseEvent, ResponseParser, Template, ToolCall,
 };
 

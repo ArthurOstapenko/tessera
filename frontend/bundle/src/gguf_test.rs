@@ -135,8 +135,10 @@ fn engine(graph: Graph, recipe: &Recipe, weights: &[Weight]) -> Engine {
 fn compare(form: &'static dyn Load) {
     let loaded = Fixture::new(form).load().unwrap();
     assert_eq!(loaded.stop, [2]);
-    assert!(loaded.template.is_some());
-    assert!(loaded.response.is_some_and(|r| r.supports_tools()));
+    let chat = loaded.chat.as_ref().unwrap();
+    let chat = tessera_chat::Chat::from_config(&chat.dir, &chat.text).unwrap();
+    assert!(chat.template.is_some());
+    assert!(chat.response.is_some_and(|r| r.supports_tools()));
     assert_eq!(loaded.tokenizer.encode("ab").unwrap(), [2]);
     let pins = loaded.pins.unwrap();
     assert_eq!(pins.weights.name(), form.name());

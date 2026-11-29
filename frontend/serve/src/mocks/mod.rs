@@ -14,7 +14,7 @@ pub use generator::MockGenerator;
 use image::MockImage;
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
-use tessera_bundle::ResponseParser;
+use tessera_chat::ResponseParser;
 use tessera_tasks::api::Info;
 pub(crate) use tokens::MockTokens;
 

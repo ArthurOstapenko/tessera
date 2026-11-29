@@ -1,7 +1,7 @@
 use crate::mocks::{MockGenerator, call, json, loaded, loaded_with};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tessera_bundle::ResponseParser;
+use tessera_chat::ResponseParser;
 
 #[test]
 fn completion_whole() {

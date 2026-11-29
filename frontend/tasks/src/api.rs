@@ -4,7 +4,7 @@ use crate::Error;
 use crate::scopes::{Sequence, Thinking};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tessera_bundle::{Message, RenderOptions, ResponseParser};
+use tessera_chat::{Message, RenderOptions, ResponseParser};
 pub use tessera_engine::Read;
 use tessera_engine::{Penalties, Sampling};
 

@@ -1,7 +1,8 @@
 //! Generation with a DFlash drafter, when `--draft` is given.
 
 use super::generate::{
-    apply_host_tier, attach_kv, check_lowering, guides, lowering, queue, ready_ranks, user_rules,
+    apply_host_tier, attach_kv, chat, check_lowering, guides, lowering, queue, ready_ranks,
+    user_rules,
     wants_paged,
 };
 use super::{Entry, Flag, Load, Pick, phase};
@@ -147,10 +148,11 @@ pub(super) fn front(
         Some(mode) => Steer::Unguided(mode),
         None => Steer::Guided(guides(load, engine, &target.tokenizer, &target.stop)?),
     };
+    let chat = chat(target.chat.as_ref())?;
     Ok(Generate {
         tokenizer: target.tokenizer,
-        template: target.template,
-        response: target.response,
+        template: chat.template,
+        response: chat.response,
         stop: target.stop,
         steer,
         sampling: true,

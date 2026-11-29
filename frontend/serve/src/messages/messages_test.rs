@@ -3,7 +3,7 @@ use crate::Slot;
 use crate::mocks::{MockGenerator, call, json, loaded, loaded_with};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
-use tessera_bundle::ResponseParser;
+use tessera_chat::ResponseParser;
 
 fn tool_parser() -> ResponseParser {
     let cfg = r#"{"response_template":{"fields":{

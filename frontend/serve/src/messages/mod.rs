@@ -10,9 +10,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use tessera_bundle::{
-    FunctionCall, Message, RenderOptions, ResponseEvent, ResponseParser, ToolCall,
-};
+use tessera_chat::{FunctionCall, Message, RenderOptions, ResponseEvent, ResponseParser, ToolCall};
 use tessera_engine::Sampling;
 use tessera_tasks::api::{Finish, Params, Refused, Step};
 

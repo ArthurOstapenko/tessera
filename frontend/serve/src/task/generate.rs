@@ -6,8 +6,9 @@ use crate::ranks::Links;
 use crate::start::Options;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
-use tessera_bundle::Weights;
+use tessera_bundle::{ChatConfig, Weights};
 use tessera_bundle::tokenize::hf::Hf;
+use tessera_chat::Chat;
 use tessera_engine::kv::KvConfig;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Asker, Seated, Turn};
@@ -362,6 +363,14 @@ pub(super) fn check_lowering(
     Ok(())
 }
 
+/// The chat template and reply parser `config` declares.
+pub(super) fn chat(config: Option<&ChatConfig>) -> Result<Chat, String> {
+    match config {
+        Some(c) => Chat::from_config(&c.dir, &c.text).map_err(|e| e.to_string()),
+        None => Ok(Chat::default()),
+    }
+}
+
 /// Guides under `--guided`, sized by the engine's mask port.
 pub(super) fn guides(
     load: &Load,
@@ -547,11 +556,12 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         load.ready();
         return engine.follow().map_err(|e| e.to_string());
     }
+    let chat = chat(loaded.chat.as_ref())?;
     let generate = Generate {
         steer: Steer::Guided(guides(load, &engine, &loaded.tokenizer, &loaded.stop)?),
         tokenizer: loaded.tokenizer,
-        template: loaded.template,
-        response: loaded.response,
+        template: chat.template,
+        response: chat.response,
         stop: loaded.stop,
         sampling: true,
     };

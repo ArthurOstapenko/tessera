@@ -2,7 +2,7 @@
 
 use crate::api::{Params, Refused, ToolChoice};
 use tessera_bundle::tokenize::hf::Hf;
-use tessera_bundle::{Markers, ResponseParser};
+use tessera_chat::{Markers, ResponseParser};
 use tessera_engine::{Allowed, Guide, Move, Penalties, Program, Scoped, Term};
 
 const ANSWER: u8 = 0;

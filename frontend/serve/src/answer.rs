@@ -6,7 +6,7 @@ use crate::{Model, Slot, with_model};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use tessera_bundle::{ResponseEvent, ResponseParser, ResponseStream, ToolCall};
+use tessera_chat::{ResponseEvent, ResponseParser, ResponseStream, ToolCall};
 use tessera_engine::Ask;
 use tessera_tasks::api::{Finish, Params, Refused, Step, ToolChoice};
 

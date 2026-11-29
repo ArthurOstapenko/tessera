@@ -7,7 +7,7 @@ use serde::de::{self, DeserializeOwned, IgnoredAny, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tessera_bundle::{FunctionCall, Message, ToolCall};
+use tessera_chat::{FunctionCall, Message, ToolCall};
 use tessera_engine::{Penalties, Sampling};
 use tessera_tasks::api::{
     EmbedInput, EmbedMessage, EmbedOptions, EmbedPart, Format, ToolChoice as TaskToolChoice,

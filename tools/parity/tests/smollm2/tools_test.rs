@@ -1,5 +1,6 @@
 use serde_json::{from_value, json};
-use tessera_bundle::{Message, Overrides, RenderOptions, ResponseParser, Template};
+use tessera_bundle::Overrides;
+use tessera_chat::{Message, RenderOptions, ResponseParser, Template};
 
 /// The SmolLM2 recipe renders calls and parses them back.
 #[test]

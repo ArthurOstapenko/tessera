@@ -146,7 +146,8 @@ for offline analysis.
 <tr><td colspan="3">&emsp;&emsp;<a href="examples/recipes/tessera-small"><b>tessera-small/</b></a></td></tr>
 <tr><td>&emsp;&emsp;&emsp;<a href="examples/recipes/tessera-small/model">model/</a></td><td>tessera-sprite-module</td><td>tessera-small's graph and tables, as a recipe module</td></tr>
 <tr><td colspan="3"><a href="frontend"><b>frontend/</b></a></td></tr>
-<tr><td>&emsp;<a href="frontend/bundle">bundle/</a></td><td>tessera-bundle</td><td>A Hugging Face model directory as graph, weights, tokenizer and template</td></tr>
+<tr><td>&emsp;<a href="frontend/bundle">bundle/</a></td><td>tessera-bundle</td><td>A Hugging Face model directory as graph, weights and tokenizer</td></tr>
+<tr><td>&emsp;<a href="frontend/chat">chat/</a></td><td>tessera-chat</td><td>Chat templates and the replies a model writes back</td></tr>
 <tr><td>&emsp;<a href="frontend/checkpoint">checkpoint/</a></td><td>tessera-checkpoint</td><td>Reads weights from safetensors files</td></tr>
 <tr><td>&emsp;<a href="frontend/cli">cli/</a></td><td>tessera-cli</td><td>The tesserax command: opens a recipe, then serves, fetches or runs tasks</td></tr>
 <tr><td>&emsp;<a href="frontend/comm">comm/</a></td><td>tessera-frontend-comm</td><td>Joins ranks over TCP or a shared file for the engine</td></tr>

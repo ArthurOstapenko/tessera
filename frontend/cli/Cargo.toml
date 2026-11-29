@@ -20,6 +20,7 @@ rocm = ["tessera-serve/rocm"]
 
 [dependencies]
 tessera-bundle = { workspace = true }
+tessera-chat = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-recipe = { workspace = true }

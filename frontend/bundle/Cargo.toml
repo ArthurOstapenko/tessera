@@ -4,15 +4,12 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "A Hugging Face model directory as graph, weights, tokenizer and template"
+description = "A Hugging Face model directory as graph, weights and tokenizer"
 
 [dependencies]
 tessera-engine = { workspace = true }
 tessera-checkpoint = { workspace = true }
 fancy-regex = "0.14"
-jiff = "0.2"
-minijinja = { version = "3", features = ["json", "loop_controls", "preserve_order", "serde"] }
-minijinja-contrib = { version = "3", features = ["pycompat"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 rmp-serde = "1"
@@ -21,4 +18,5 @@ scattered-collect = "0.22"
 tokenizers = { version = "0.22", default-features = false, features = ["unstable_wasm"] }
 
 [dev-dependencies]
+tessera-chat = { workspace = true }
 tessera-testkit = { workspace = true }

@@ -4,7 +4,7 @@ use super::{ENTRIES, Entry, Print, describe, load, model};
 use crate::source::{self, Source, Stop, kind};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal};
-use tessera_bundle::{FunctionCall, Message, ToolCall};
+use tessera_chat::{FunctionCall, Message, ToolCall};
 use tessera_recipe::Recipe;
 use tessera_serve::{Model, Slot};
 use tessera_tasks::api::Format;

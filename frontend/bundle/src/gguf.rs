@@ -2,7 +2,7 @@
 
 use crate::names::Rule;
 use crate::tokenize::hf::Hf;
-use crate::{Bundle, Template};
+use crate::{Bundle, ChatConfig};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -176,11 +176,10 @@ pub(crate) fn load(
         !gguf.has("output.weight") || gguf.same_bytes("output.weight", "token_embd.weight")?;
     let graph = (crate::family::decoder::family(arch)?.step)(&config);
     let layers = config.stack.layers;
-    let mut template = gguf
-        .str("tokenizer.chat_template")
-        .map(|s| Template::new(s.to_owned()))
-        .transpose()?;
-    let response = crate::respond(&mut template, None)?;
+    let chat = gguf.str("tokenizer.chat_template").map(|s| ChatConfig {
+        dir: path.parent().unwrap_or(path).to_owned(),
+        text: json!({ "chat_template": s }).to_string(),
+    });
     let mut stop = Vec::new();
     for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"] {
         if let Some(id) = gguf.u64(key) {
@@ -197,8 +196,7 @@ pub(crate) fn load(
         weights,
         pins: Some(pins),
         tokenizer,
-        template,
-        response,
+        chat,
         stop,
         config: None,
         ple: None,

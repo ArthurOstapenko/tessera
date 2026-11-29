@@ -36,7 +36,7 @@ pub use images::base64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
-use tessera_bundle::RenderOptions;
+use tessera_chat::RenderOptions;
 use tessera_engine::progress::{Event, Open, Unit};
 use tessera_engine::turns::Turns;
 pub use tessera_tasks::api::Model;

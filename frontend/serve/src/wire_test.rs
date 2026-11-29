@@ -2,7 +2,7 @@ use crate::mocks::{MockGenerator, call, json, loaded, loaded_with};
 use crate::wire::{ResponseFormat, parse_args};
 use serde_json::json;
 use std::sync::Arc;
-use tessera_bundle::ResponseParser;
+use tessera_chat::ResponseParser;
 use tessera_tasks::api::Format;
 
 #[test]

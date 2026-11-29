@@ -7,7 +7,8 @@ like text and images to tokens for the engine to work with.
 <!-- crate table -->
 <table>
 <tr><th>Folder</th><th>Crate</th><th>Description</th></tr>
-<tr><td><a href="bundle">bundle/</a></td><td>tessera-bundle</td><td>A Hugging Face model directory as graph, weights, tokenizer and template</td></tr>
+<tr><td><a href="bundle">bundle/</a></td><td>tessera-bundle</td><td>A Hugging Face model directory as graph, weights and tokenizer</td></tr>
+<tr><td><a href="chat">chat/</a></td><td>tessera-chat</td><td>Chat templates and the replies a model writes back</td></tr>
 <tr><td><a href="checkpoint">checkpoint/</a></td><td>tessera-checkpoint</td><td>Reads weights from safetensors files</td></tr>
 <tr><td><a href="cli">cli/</a></td><td>tessera-cli</td><td>The tesserax command: opens a recipe, then serves, fetches or runs tasks</td></tr>
 <tr><td><a href="comm">comm/</a></td><td>tessera-frontend-comm</td><td>Joins ranks over TCP or a shared file for the engine</td></tr>

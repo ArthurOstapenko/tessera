@@ -1,6 +1,6 @@
 //! The chat layout for `/v1/chat/completions`.
 
-use tessera_bundle::{Message, RenderOptions, ResponseParser};
+use tessera_chat::{Message, RenderOptions, ResponseParser};
 use tessera_tasks::Error;
 use tessera_tasks::api::Chat;
 

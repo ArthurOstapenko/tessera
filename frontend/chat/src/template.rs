@@ -431,11 +431,6 @@ impl Template {
         })
     }
 
-    /// The end-of-sequence token text, if the config names one.
-    pub fn eos_token(&self) -> Option<&str> {
-        self.eos_token.as_deref()
-    }
-
     /// Jinja that lists `tools` when the chat template does not.
     pub fn with_tool_prompt(&mut self, prompt: &str) -> Result<(), minijinja::Error> {
         if !self.mentions("tools") {

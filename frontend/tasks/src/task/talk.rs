@@ -4,7 +4,7 @@ use super::{Run, Sink, Task, Usage};
 use crate::Error;
 use crate::api::{Format, Model, Params, Refused, Step};
 use std::sync::mpsc;
-use tessera_bundle::Message;
+use tessera_chat::Message;
 
 impl Model {
     /// The messages as one prompt, by the model's template.

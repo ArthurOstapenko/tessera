@@ -1857,14 +1857,12 @@ name = "tessera-bundle"
 version = "0.1.0"
 dependencies = [
  "fancy-regex",
- "jiff",
- "minijinja",
- "minijinja-contrib",
  "rmp-serde",
  "rmpv",
  "scattered-collect",
  "serde",
  "serde_json",
+ "tessera-chat",
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-testkit",
@@ -1895,6 +1893,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-chat"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex",
+ "jiff",
+ "minijinja",
+ "minijinja-contrib",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "tessera-checkpoint"
 version = "0.1.0"
 dependencies = [
@@ -1914,6 +1924,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tessera-bundle",
+ "tessera-chat",
  "tessera-engine",
  "tessera-frontend-settings",
  "tessera-recipe",
@@ -2386,6 +2397,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tessera-bundle",
+ "tessera-chat",
  "tessera-checkpoint",
  "tessera-codegen",
  "tessera-device-grid",
@@ -2536,6 +2548,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tessera-bundle",
+ "tessera-chat",
  "tessera-engine",
  "tessera-frontend-comm",
  "tessera-frontend-settings",
@@ -2590,6 +2603,7 @@ dependencies = [
  "image",
  "serde_json",
  "tessera-bundle",
+ "tessera-chat",
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-frontend-settings",
