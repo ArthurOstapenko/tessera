@@ -106,32 +106,21 @@ static __device__ __forceinline__ void dtr_finish_split(
     dtr_reduce_rows(part, svh, out, ob, r0, nr, m, n, ks, TURNED, j, lane);
 }
 
-template <u32 K, u32 BOOK, u32 NT, bool TURNED, bool SPLIT>
-static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8* w, const float* suh,
-                                                const float* svh, trellis::y_t* out, float* part,
-                                                u32* cnt, u32 m, u32 n, u32 k, u32 ks,
-                                                dtr_smem& sm, u32& is_last) {
+template <u32 K, u32 BOOK, u32 NT, bool TURNED, typename RowOf>
+static __device__ __forceinline__ void mma_tile(
+    const trellis::x_t* x, const u8* w, const float* su, u32 e, u32 ib0, u32 blk_per, u32 ob,
+    u32 n, u32 k, u32 nr, RowOf row_of, dtr_smem& sm, float acc[NT][4]) {
     constexpr u32 TB = 32u * K;
     constexpr u32 CHUNK = 4u / NT;
-    u32 nblk = n >> 7u;
-    u32 ob = blockIdx.x % nblk;
-    u32 p = blockIdx.x / nblk;
-    u32 r0 = blockIdx.y * (8u * NT);
-    if (ob >= nblk || p >= ks || r0 >= m) return;
-    u32 nr = min(8u * NT, m - r0);
-    u32 tid = threadIdx.x;
-    u32 lane = tid & 31u;
-    u32 j = tid >> 5u;
-    u32 blk_per = (k >> 7u) / ks;
-    u32 ib0 = p * blk_per;
+    u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     bool aligned = (reinterpret_cast<u64>(w + trellis::HEAD) & 15ull) == 0ull;
-    bool input_side = (*reinterpret_cast<const u32*>(w + 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
+    bool input_side =
+        (*reinterpret_cast<const u32*>(w + 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * u64(TB);
-    const u8* gb = trellis::tile_ptr<K>(w, k, n, 0u, ib0 << 3u, ob, input_side);
+    const u8* gb = trellis::tile_ptr<K>(w, k, n, e, ib0 << 3u, ob, input_side);
     u32 nw[8];
     trellis::blk_load<K, true>(gb, tid, aligned, nw);
     trellis::word_map wm = trellis::map_word<K>(lane);
-    float acc[NT][4];
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
     for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
@@ -141,15 +130,42 @@ static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8*
         if (b < nb && r_base < nr) {
             u32 col = ((ib0 + c0 + b) << 7u) + (lane << 2u);
             float sc[4];
-            if constexpr (TURNED) trellis::load4(suh + col, sc);
+            if constexpr (TURNED) trellis::load4(su + col, sc);
             for (u32 r = r_base; r < nr; r += wpb) {
-                stage_row<TURNED>(x + u64(r0 + r) * k + col, sc,
+                stage_row<TURNED>(x + u64(row_of(r)) * k + col, sc,
                                   sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
             }
         }
         trellis::blk_stream<K, BOOK, NT, true>(gb, sG, c0, nb, blk_per, tid, j, lane, aligned, wm, nw,
                                                sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, acc);
     }
+}
+
+template <u32 NT>
+static __device__ __forceinline__ void stage_acc(
+    const float acc[NT][4], u32 nr, u32 col, u32 c, float out[32][128]) {
+    prim::block_sync();
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) {
+        u32 lr = (ti << 3u) + (c << 1u);
+        if (lr < nr) { out[lr][col] = acc[ti][0]; out[lr][col + 8u] = acc[ti][2]; }
+        if (lr + 1u < nr) { out[lr + 1u][col] = acc[ti][1]; out[lr + 1u][col + 8u] = acc[ti][3]; }
+    }
+    prim::block_sync();
+}
+
+template <u32 K, u32 BOOK, u32 NT, bool TURNED, bool SPLIT>
+static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8* w, const float* suh,
+                                                const float* svh, trellis::y_t* out, float* part,
+                                                u32* cnt, u32 m, u32 n, u32 k, u32 ks,
+                                                dtr_smem& sm, u32& is_last) {
+    u32 nblk = n >> 7u, ob = blockIdx.x % nblk, p = blockIdx.x / nblk, r0 = blockIdx.y * (8u * NT);
+    if (ob >= nblk || p >= ks || r0 >= m) return;
+    u32 nr = min(8u * NT, m - r0), tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
+    u32 blk_per = (k >> 7u) / ks, ib0 = p * blk_per;
+    float acc[NT][4];
+    mma_tile<K, BOOK, NT, TURNED>(x, w, suh, 0u, ib0, blk_per, ob, n, k, nr,
+                                  [&](u32 r) { return r0 + r; }, sm, acc);
     u32 col = (j << 4u) + (lane >> 2u), c = lane & 3u;
     if constexpr (SPLIT) {
         float* pp = part + (u64(ob) * ks + p) * m * 128u;
@@ -169,14 +185,7 @@ static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8*
     } else if constexpr (!TURNED) {
         trellis::store_tile<NT>(out, r0, m, n, ob << 7u, col, c << 1u, acc);
     } else {
-        prim::block_sync();
-#pragma unroll
-        for (u32 ti = 0u; ti < NT; ti++) {
-            u32 lr = (ti << 3u) + (c << 1u);
-            if (lr < nr) { sm.out[lr][col] = acc[ti][0]; sm.out[lr][col + 8u] = acc[ti][2]; }
-            if (lr + 1u < nr) { sm.out[lr + 1u][col] = acc[ti][1]; sm.out[lr + 1u][col + 8u] = acc[ti][3]; }
-        }
-        prim::block_sync();
+        stage_acc<NT>(acc, nr, col, c, sm.out);
         u32 base = (ob << 7u) + (lane << 2u);
         float sc[4];
         trellis::load4(svh + base, sc);
@@ -346,5 +355,128 @@ extern "C" __global__ __launch_bounds__(256, PTR_GEN_MIN_BLOCKS) void ptr_gen(
     trellis_dispatch<ptr_run>(bits, book, x, w, ids, su, sv, extra, out, rows, n, k, count,
                               repeat, first, turned, post, sm);
 }
+
+// Groups routed row indices by expert into fixed-size tiles.
+extern "C" __global__ __launch_bounds__(256) void ptr_group(
+    const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
+    u32 tid = threadIdx.x, buckets = count + 1u, max_tiles = (rows / bm) + buckets;
+    u32* tiles = meta + 1u;
+    u32* order = tiles + 3u * max_tiles;
+    u32* counts = order + rows;
+    u32* cursor = counts + buckets;
+    for (u32 b = tid; b < buckets; b += 256u) counts[b] = 0u;
+    prim::block_sync();
+    for (u32 r = tid; r < rows; r += 256u) {
+        u32 raw = ids[r];
+        atomicAdd(counts + ((raw >= first && raw - first < count) ? (raw - first) : count), 1u);
+    }
+    prim::block_sync();
+    if (tid == 0u) {
+        u32 sum = 0u, nt = 0u;
+        for (u32 b = 0u; b < buckets; b++) {
+            u32 c = counts[b];
+            cursor[b] = sum;
+            for (u32 off = 0u; off < c; off += bm) {
+                tiles[3u * nt] = b; tiles[3u * nt + 1u] = sum + off; tiles[3u * nt + 2u] = min(bm, c - off);
+                nt++;
+            }
+            sum += c;
+        }
+        meta[0] = nt;
+    }
+    prim::block_sync();
+    for (u32 r = tid; r < rows; r += 256u) {
+        u32 raw = ids[r];
+        u32 b = (raw >= first && raw - first < count) ? (raw - first) : count;
+        order[atomicAdd(cursor + b, 1u)] = r;
+    }
+}
+
+template <u32 K, u32 BOOK, u32 NT, bool TURNED>
+static __device__ __forceinline__ void ptr_pf_body(
+    const trellis::x_t* x, const u8* w, const u32* meta, const float* su, const float* sv,
+    const trellis::o_t* extra, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat,
+    u32 first, u32 post, dtr_smem& sm, u32 sm_rids[32]) {
+    u32 ob = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
+    if (ob >= (n >> 7u) || t >= meta[0]) return;
+    const u32* tiles = meta + 1u;
+    const u32* order = tiles + 3u * ((rows / (8u * NT)) + count + 1u);
+    u32 b = tiles[3u * t], off = tiles[3u * t + 1u], nr = tiles[3u * t + 2u];
+    if (tid < nr) sm_rids[tid] = order[off + tid];
+    prim::block_sync();
+    if (b >= count) {
+        for (u32 r = tid >> 7u; r < nr; r += 2u) {
+            trellis::store_y(out, u64(sm_rids[r]) * n + (ob << 7u) + (tid & 127u), 0.0f);
+        }
+        return;
+    }
+    u32 raw = first + b, lane = tid & 31u, j = tid >> 5u;
+    if (tid == 0u && ob == 0u && (t == 0u || tiles[3u * (t - 1u)] != b)) trellis::note_hit(w, b);
+    float acc[NT][4];
+    mma_tile<K, BOOK, NT, TURNED>(x, w, TURNED ? (su + u64(raw) * k) : nullptr, b, 0u, k >> 7u, ob,
+                                  n, k, nr, [&](u32 r) { return sm_rids[r] / repeat; }, sm, acc);
+    u32 col = (j << 4u) + (lane >> 2u), c = lane & 3u;
+    if constexpr (!TURNED) {
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            u32 lr = (ti << 3u) + (c << 1u);
+            if (lr < nr) {
+                u64 at = u64(sm_rids[lr]) * n + (ob << 7u) + col;
+                trellis::store_y(out, at, acc[ti][0]); trellis::store_y(out, at + 8u, acc[ti][2]);
+            }
+            if (lr + 1u < nr) {
+                u64 at = u64(sm_rids[lr + 1u]) * n + (ob << 7u) + col;
+                trellis::store_y(out, at, acc[ti][1]); trellis::store_y(out, at + 8u, acc[ti][3]);
+            }
+        }
+    } else {
+        stage_acc<NT>(acc, nr, col, c, sm.out);
+        u32 base = (ob << 7u) + (lane << 2u);
+        for (u32 r = j; r < nr; r += 8u) {
+            u32 row_id = sm_rids[r];
+            float v[4];
+            trellis::load4(&sm.out[r][lane << 2u], v);
+            trellis::picked_post(v, sv, n, raw, row_id, base, post,
+                                 [&](u64 oe, float ex[4]) { trellis::load_o4(extra + oe, ex); });
+            trellis::store_y4(out + u64(row_id) * n + base, make_float4(v[0], v[1], v[2], v[3]));
+        }
+    }
+}
+
+template <u32 NT>
+struct ptr_pf_run {
+    template <u32 K, u32 BOOK>
+    struct at {
+        static __device__ __noinline__ void run(
+            const trellis::x_t* x, const u8* w, const u32* meta, const float* su, const float* sv,
+            const trellis::o_t* extra, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count,
+            u32 repeat, u32 first, u32 turned, u32 post, dtr_smem& sm, u32 sm_rids[32]) {
+            if (turned != 0u) ptr_pf_body<K, BOOK, NT, true>(x, w, meta, su, sv, extra, out, rows, n, k, count, repeat, first, post, sm, sm_rids);
+            else ptr_pf_body<K, BOOK, NT, false>(x, w, meta, su, sv, extra, out, rows, n, k, count, repeat, first, 0u, sm, sm_rids);
+        }
+    };
+};
+
+#define PTR_PF_ARGS                                                                           \
+    const trellis::x_t* x, const u8* w, const u32* meta, const float* su, const float* sv,    \
+    const trellis::o_t* extra, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count,          \
+    u32 repeat, u32 first, u32 bits, u32 book, u32 turned, u32 post
+#define PTR_PF_FAST(NAME, NT, BLK)                                                            \
+    extern "C" __global__ __launch_bounds__(256, BLK) void NAME(PTR_PF_ARGS) {                \
+        (void)bits; (void)book; (void)turned; __shared__ dtr_smem sm; __shared__ u32 r[32];   \
+        ptr_pf_body<3u, trellis::BOOK_PMCGX, NT, true>(x, w, meta, su, sv, extra, out, rows,  \
+                                                       n, k, count, repeat, first, post, sm, r); \
+    }
+#define PTR_PF_GEN(NAME, NT)                                                                  \
+    extern "C" __global__ __launch_bounds__(256, DTR_GEN_BLK) void NAME(PTR_PF_ARGS) {        \
+        __shared__ dtr_smem sm; __shared__ u32 r[32];                                         \
+        trellis_dispatch<ptr_pf_run<NT>::at>(bits, book, x, w, meta, su, sv, extra, out, rows,\
+                                             n, k, count, repeat, first, turned, post, sm, r);\
+    }
+
+PTR_PF_FAST(ptr_pf2_t, 2u, DTR_T2_BLK)
+PTR_PF_FAST(ptr_pf4_t, 4u, DTR_T4_BLK)
+PTR_PF_GEN(ptr_pf2_gen, 2u)
+PTR_PF_GEN(ptr_pf4_gen, 4u)
 
 #endif

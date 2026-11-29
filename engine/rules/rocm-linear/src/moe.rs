@@ -317,6 +317,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         bits,
         book,
         rocm: RocmSource(Some(rocm_moe_source())),
+        bm: None,
         chunk: None,
         min_blocks: None,
         gen_min_blocks: None,
