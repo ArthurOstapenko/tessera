@@ -1,8 +1,12 @@
 //! Stacked BF16 matmul and optional RoPE tail fusion.
 
-use super::{
-    THREADS, WARPS, WIDE_COLS, WIDE_THREADS, cuda_module, cuda_needs, cuda_source_with, io_defs,
-    trip, x_accepts,
+mod fused;
+#[cfg(test)]
+mod test;
+
+use crate::{
+    THREADS, WARPS, WIDE_COLS, WIDE_THREADS, cuda_module, cuda_needs, cuda_rule, io_defs, trip,
+    x_accepts,
 };
 use tessera_graph::{DType, DimExpr, Op, Order, Pairs, Stage, View};
 use tessera_lower::form::Load as Stored;
@@ -11,6 +15,7 @@ use tessera_lower::{
 };
 
 const STACKED: &str = include_str!("stacked.cu");
+const LANES: &str = include_str!("lanes.cu");
 
 tessera_lower::knob!("fast_stacked_wide", "tiled64_min_rows", 1, 4096);
 tessera_lower::knob!("fast_stacked_wide", "min_blocks", 1, 16);
@@ -21,6 +26,7 @@ tessera_lower::knob!("fast_stacked_lanes", "tc_min_blocks", 1, 16);
 tessera_lower::knob!("fast_stacked_lanes", "l64_min_blocks", 1, 16);
 
 cuda_module!(pub(crate) stacked_source, stacked_source_with, "stacked.kernel", STACKED);
+cuda_module!(pub(crate) lanes_source, lanes_source_with, "lanes.kernel", LANES);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RopeTail {
@@ -174,7 +180,7 @@ pub(crate) fn stacked_source_for(k: &FastStacked) -> Source {
                 k.o_bf16,
             ),
         ),
-        (false, false, true) => cuda_source_with(
+        (false, false, true) => lanes_source_with(
             "tessera_stacked_lanes_tc",
             io_defs(
                 k.min_blocks.map(|v| ("ST_TC_BLK", v as usize)),
@@ -183,7 +189,7 @@ pub(crate) fn stacked_source_for(k: &FastStacked) -> Source {
                 false,
             ),
         ),
-        (false, false, false) => cuda_source_with(
+        (false, false, false) => lanes_source_with(
             "tessera_stacked_lanes",
             io_defs(
                 k.min_blocks.map(|v| ("ST_LANES_BLK", v as usize)),
@@ -614,3 +620,5 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         .map(|v| v as u32);
     Some(Ok(vec![Draft::new(k, reads, len)]))
 }
+
+cuda_rule!("fast_stacked", check = check_stacked);

@@ -1,6 +1,7 @@
 use crate::device_test::{push_node, with_stage};
-use crate::rocm_mm::rocm_linear_source;
-use crate::rocm_trellis::rocm_trellis_source;
+use crate::gemv::rocm_gemv_source;
+use crate::mm::rocm_mm_source;
+use crate::trellis::rocm_trellis_source;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
@@ -125,12 +126,17 @@ fn rocm_sources_list_entries() {
     ] {
         assert!(tr.contains(entry), "missing {entry}");
     }
-    let lin = rocm_linear_source();
+    let gemv = rocm_gemv_source();
     for entry in [
         "rocm_gemv_bf16",
         "rocm_gemv_bf16_narrow",
         "rocm_gemv_int4",
         "rocm_gemv_mxfp8",
+    ] {
+        assert!(gemv.contains(entry), "missing {entry}");
+    }
+    let lin = rocm_mm_source();
+    for entry in [
         "rocm_mm_bf16_r16",
         "rocm_mm_bf16_r64",
         "rocm_mm_bf16_r128",

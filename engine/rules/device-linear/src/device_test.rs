@@ -1,5 +1,7 @@
-use crate::mm::{propose_mm, propose_mm_mx8};
-use crate::{bf16_mm_source, cuda_source, hip_source, int4_source, prefill_source, trellis_source};
+use crate::mm::{
+    bf16_source, hip_source, int4_source, linear_source, mx8_source, propose_mm, propose_mm_mx8,
+};
+use crate::trellis::{prefill_source, trellis_source};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
@@ -210,21 +212,20 @@ macro_rules! cuda_setup {
 
 #[test]
 fn linear_mm_entries() {
-    let cuda = cuda_source();
+    let cuda = linear_source();
     let hip = hip_source();
     assert!(!hip.is_empty());
     for entry in [
         "tessera_mm_bf16(",
         "tessera_mm_bf16_ks2(",
         "tessera_mm_bf16_sk(",
-        "tessera_stacked_lanes_tc(",
-        "tessera_mm_mxfp8_r8(",
-        "tessera_mm_mxfp8_r8_sk(",
-        "tessera_mm_mxfp8_r16_sk(",
+        "FG_MX_DEF(tessera_mm_mxfp8_r8,",
+        "FG_MX_SK_DEF(tessera_mm_mxfp8_r8_sk,",
+        "FG_MX_SK_DEF(tessera_mm_mxfp8_r16_sk,",
         "tessera_mm_reduce(",
-        "tessera_mm_mxfp8_r16(",
-        "tessera_mm_mxfp8_r64(",
-        "tessera_mm_mxfp8_r64_sk(",
+        "FG_MX_DEF(tessera_mm_mxfp8_r16,",
+        "FG_MX_DEF(tessera_mm_mxfp8_r64,",
+        "FG_MX_SK_DEF(tessera_mm_mxfp8_r64_sk,",
     ] {
         assert!(cuda.contains(entry), "missing {entry}");
     }
@@ -233,8 +234,9 @@ fn linear_mm_entries() {
         "tessera_mm_bf64_sk(",
         "tessera_mm_bf128(",
     ] {
-        assert!(bf16_mm_source().contains(entry), "missing {entry}");
+        assert!(bf16_source().contains(entry), "missing {entry}");
     }
+    let prefill = [prefill_source(), mx8_source()].concat();
     for entry in [
         "dtr_prep(",
         "DTR_PRE_DEF(dtr_pre_k4_t8,",
@@ -250,7 +252,7 @@ fn linear_mm_entries() {
         "tessera_mm_mxfp8_mx8(",
         "tessera_mm_mxfp8_mx8_sk(",
     ] {
-        assert!(prefill_source().contains(entry), "missing {entry}");
+        assert!(prefill.contains(entry), "missing {entry}");
     }
     for entry in [
         "DTR_DEF(dtr_k4_t4s,",

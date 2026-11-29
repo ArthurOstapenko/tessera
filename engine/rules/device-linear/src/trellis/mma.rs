@@ -1,0 +1,321 @@
+//! Trellis MMA kernels: small-batch and prefill from pre-rotated blocks.
+
+use super::{
+    DTR_SMEM, dtr_needs, prefill_dtr_defs, prefill_source_with, rocm, trellis_source_with,
+};
+use crate::epi::{epi_accepts, epi_args, push_epi_reads};
+use crate::{BLOCK, THREADS, io_defs, weight_x_accepts, x_accepts};
+use tessera_graph::Order;
+use tessera_linear::launch_args;
+use tessera_lower::form::Load as Stored;
+use tessera_lower::{Arg, Kernel, Launch, Load, Shape, Source, Step};
+
+fn dtr_entry(t: &TrellisMma) -> &'static str {
+    match (t.tile, t.bits, t.book, t.turned, t.ks > 1) {
+        (8, 4, 0, true, true) => "dtr_k4_t1s",
+        (8, 4, 0, true, false) => "dtr_k4_t1",
+        (8, 4, 0, false, true) => "dtr_k4_p1s",
+        (8, 4, 0, false, false) => "dtr_k4_p1",
+        (16, 4, 0, true, true) => "dtr_k4_t2s",
+        (16, 4, 0, true, false) => "dtr_k4_t2",
+        (32, 4, 0, true, true) => "dtr_k4_t4s",
+        (32, 4, 0, true, false) => "dtr_k4_t4",
+        (8, _, _, _, _) => "dtr_gen1",
+        (16, _, _, _, _) => "dtr_gen2",
+        (_, _, _, _, _) => "dtr_gen4",
+    }
+}
+
+fn dtr_source(t: &TrellisMma) -> Source {
+    let entry = dtr_entry(t);
+    let def = match entry {
+        "dtr_k4_t1s" | "dtr_k4_t1" | "dtr_k4_p1s" | "dtr_k4_p1" => "DTR_T1_BLK",
+        "dtr_k4_t2s" | "dtr_k4_t2" => "DTR_T2_BLK",
+        "dtr_k4_t4s" | "dtr_k4_t4" => "DTR_T4_BLK",
+        _ => "DTR_GEN_BLK",
+    };
+    trellis_source_with(
+        entry,
+        io_defs(
+            t.min_blocks.map(|v| (def, v as usize)),
+            t.x_bf16,
+            t.y_bf16,
+            false,
+        ),
+    )
+}
+
+fn trellis_name(form: &dyn Stored, rocm: bool, turned: bool, pre: Option<bool>) -> &'static str {
+    let base = match (rocm, turned, pre) {
+        (true, true, None) => "rocm_trellis_turned",
+        (true, false, None) => "rocm_trellis_mma",
+        (false, true, None) => "trellis_turned",
+        (false, false, None) => "trellis_mma",
+        (true, true, Some(_)) => "rocm_trellis_pf",
+        (true, false, Some(_)) => "rocm_trellis_plain_pf",
+        (false, true, Some(true)) => "trellis_turned_pf",
+        (false, false, Some(true)) => "trellis_mma_pf",
+        (false, true, Some(false)) => "trellis_turned_f16",
+        (false, false, Some(false)) => "trellis_mma_f16",
+    };
+    form.suffixed(base)
+}
+
+macro_rules! dtr_mma_kernel {
+    (
+        $(#[$meta:meta])*
+        struct $name:ident {
+            name: $kname:expr,
+            accepts: $accepts:ident,
+            emits: $emits:ident,
+            rocm_needs: $rneeds:expr,
+            cuda_smem: $csmem:expr,
+            rocm_entry: $rentry:path,
+            cuda_source: $csource:ident,
+            launches: $launches:ident,
+            load: $load:ident,
+            extra: { $($field:ident : $fty:ty,)* }
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, Kernel)]
+        #[launch(
+            name = ($kname)(self),
+            sizes = [self.m, self.n, self.k],
+            work = self.m * self.n * self.k,
+            accepts = $accepts,
+            emits = $emits,
+            needs = if self.rocm { ($rneeds)(self) } else { dtr_needs(($csmem)(self)) },
+            order = Order::PerConfig,
+            source = if self.rocm {
+                tessera_lower::Source::rocm(rocm::rocm_trellis_source(), $rentry(self))
+            } else {
+                $csource(self)
+            },
+            launches = $launches,
+            load = $load,
+            load_key = tessera_lower::load_key((
+                (self.m, self.n, self.k, self.ks, self.tile, self.min_blocks),
+                (self.bits, self.book, self.turned, self.y_bf16, self.rocm),
+                ($(self.$field,)*),
+                self.form.name(),
+            )),
+            unproven,
+        )]
+        pub(crate) struct $name {
+            pub(crate) m: usize,
+            pub(crate) n: usize,
+            pub(crate) k: usize,
+            pub(crate) ks: usize,
+            pub(crate) tile: usize,
+            pub(crate) min_blocks: Option<u32>,
+            pub(crate) bits: u32,
+            pub(crate) book: u32,
+            pub(crate) turned: bool,
+            pub(crate) y_bf16: bool,
+            pub(crate) rocm: bool,
+            $(pub(crate) $field: $fty,)*
+            pub(crate) form: &'static dyn Stored,
+        }
+
+        fn $emits(k: &$name, form: &dyn Stored) -> bool {
+            x_accepts(k.y_bf16, form)
+        }
+    };
+}
+
+dtr_mma_kernel! {
+    /// Dense trellis matmul with warp-per-tile MMA and split-K.
+    struct TrellisMma {
+        name: |t: &TrellisMma| trellis_name(t.form, t.rocm, t.turned, None),
+        accepts: mma_accepts,
+        emits: mma_emits,
+        rocm_needs: |t: &TrellisMma| rocm::small_needs(t.tile),
+        cuda_smem: |_: &TrellisMma| DTR_SMEM,
+        rocm_entry: rocm::small_entry,
+        cuda_source: dtr_source,
+        launches: mma_launches,
+        load: mma_load,
+        extra: {
+            x_bf16: bool,
+        }
+    }
+}
+
+fn mma_accepts(k: &TrellisMma, input: usize, form: &dyn Stored) -> bool {
+    weight_x_accepts(input, k.x_bf16, k.form, form)
+}
+
+fn trellis_mma_load(
+    form: &dyn Stored,
+    dims: [usize; 4],
+    tile: usize,
+    x_elem: usize,
+    y_elem: usize,
+    scales: &[usize],
+) -> Option<Load> {
+    let [m, n, k, ks] = dims;
+    let groups = (n / BLOCK) * ks * m.div_ceil(tile);
+    let mut reads = vec![form.bytes(n * k) as f64, (x_elem * m * k) as f64];
+    reads.extend(scales.iter().map(|&len| (4 * len) as f64));
+    Some(Load {
+        threads: groups * THREADS,
+        group: THREADS,
+        trips: (k / BLOCK / ks) as f64,
+        reads,
+        written: (y_elem * ks * m * n) as f64,
+        flight: 1024.0,
+        ..Load::default()
+    })
+}
+
+fn mma_load(t: &TrellisMma, _: usize) -> Option<Load> {
+    let scales: &[usize] = match (t.turned, t.ks) {
+        (true, 1) => &[t.k, t.n],
+        (true, _) => &[t.k],
+        (false, _) => &[],
+    };
+    let x_elem = if t.x_bf16 { 2 } else { 4 };
+    let y_elem = if t.y_bf16 { 2 } else { 4 };
+    trellis_mma_load(
+        t.form,
+        [t.m, t.n, t.k, t.ks],
+        t.tile,
+        x_elem,
+        y_elem,
+        scales,
+    )
+}
+
+fn mma_launches(t: &TrellisMma, step: &Step) -> Vec<Launch> {
+    let shape = Shape::Grid {
+        across: (t.n / BLOCK) * t.ks,
+        down: t.m.div_ceil(t.tile),
+        threads: THREADS,
+    };
+    let sizes = [t.m, t.n, t.k, t.ks];
+    let args = launch_args(step, sizes, t.bits, t.book, t.turned);
+    vec![Launch { args, shape }]
+}
+
+fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
+    match (t.tile, t.bits, t.book, t.turned, t.ks > 1, t.rot_out) {
+        (128, 4, 0, true, false, true) => "dtr_pre_k4_t16r",
+        (128, 4, 0, true, true, _) => "dtr_pre_k4_t16s",
+        (128, 4, 0, true, false, false) => "dtr_pre_k4_t16",
+        (64, 4, 0, true, false, true) => "dtr_pre_k4_t8r",
+        (64, 4, 0, true, true, _) => "dtr_pre_k4_t8s",
+        (64, 4, 0, true, false, false) => "dtr_pre_k4_t8",
+        (128, _, _, _, _, _) => "dtr_pre_gen16",
+        (_, _, _, _, _, _) => "dtr_pre_gen8",
+    }
+}
+
+fn dtr_pre_source(t: &TrellisPreMma) -> Source {
+    let entry = dtr_pre_entry(t);
+    let def = match entry {
+        "dtr_pre_k4_t16" | "dtr_pre_k4_t16s" | "dtr_pre_k4_t16r" => "DTR_T16_BLK",
+        "dtr_pre_k4_t8" | "dtr_pre_k4_t8s" | "dtr_pre_k4_t8r" => "DTR_T8_BLK",
+        "dtr_pre_gen16" => "DTR_GEN16_BLK",
+        _ => "DTR_GEN8_BLK",
+    };
+    let only_k4 = !entry.starts_with("dtr_pre_gen");
+    prefill_source_with(
+        entry,
+        prefill_dtr_defs(
+            t.mx8,
+            only_k4,
+            t.min_blocks.map(|v| (def, v)),
+            false,
+            t.y_bf16,
+            t.o_bf16,
+        ),
+    )
+}
+
+dtr_mma_kernel! {
+    /// Prefill dense trellis matmul from pre-rotated input blocks.
+    struct TrellisPreMma {
+        name: |t: &TrellisPreMma| trellis_name(t.form, t.rocm, t.turned, Some(t.mx8)),
+        accepts: pre_mma_accepts,
+        emits: pre_mma_emits,
+        rocm_needs: |_: &TrellisPreMma| rocm::pre_needs(),
+        cuda_smem: |t: &TrellisPreMma| if t.mx8 { 33_792 } else { 49_152 },
+        rocm_entry: rocm::pre_entry,
+        cuda_source: dtr_pre_source,
+        launches: pre_mma_launches,
+        load: pre_mma_load,
+        extra: {
+            mx8: bool,
+            mode: u32,
+            o_bf16: bool,
+            rot_out: bool,
+        }
+    }
+}
+
+fn pre_mma_accepts(k: &TrellisPreMma, input: usize, form: &dyn Stored) -> bool {
+    let other_at = 2 + usize::from(k.turned && k.ks == 1);
+    if k.ks == 1 && input >= other_at {
+        return epi_accepts(k.mode, input, other_at, k.o_bf16, form);
+    }
+    weight_x_accepts(input, false, k.form, form)
+}
+
+fn pre_mma_load(t: &TrellisPreMma, _: usize) -> Option<Load> {
+    let scales: &[usize] = match (t.turned, t.ks) {
+        (true, 1) => &[t.n],
+        _ => &[],
+    };
+    let x_elem = if t.mx8 { 1 } else { 2 };
+    let y_elem = if t.rot_out {
+        x_elem
+    } else if t.y_bf16 {
+        2
+    } else {
+        4
+    };
+    let mut load = trellis_mma_load(
+        t.form,
+        [t.m, t.n, t.k, t.ks],
+        t.tile,
+        x_elem,
+        y_elem,
+        scales,
+    )?;
+    if t.ks == 1 {
+        push_epi_reads(&mut load.reads, t.mode, t.o_bf16, t.m, t.n);
+        if t.rot_out {
+            load.reads.push((4 * t.n) as f64);
+        }
+    }
+    Some(load)
+}
+
+fn pre_mma_launches(t: &TrellisPreMma, step: &Step) -> Vec<Launch> {
+    let shape = Shape::Grid {
+        across: (t.n / BLOCK) * t.ks,
+        down: t.m.div_ceil(t.tile),
+        threads: THREADS,
+    };
+    let has_svh = t.turned && t.ks == 1;
+    let svh = if has_svh { step.read(2) } else { step.read(0) };
+    let (other, bias) = epi_args(step, 2 + usize::from(has_svh), t.mode, t.ks == 1, t.rot_out);
+    let args = vec![
+        step.read(0),
+        step.read(1),
+        svh,
+        other,
+        bias,
+        step.out(),
+        Arg::count(t.m),
+        Arg::count(t.n),
+        Arg::count(t.k),
+        Arg::value(&t.bits),
+        Arg::value(&t.book),
+        Arg::count(usize::from(t.turned)),
+        Arg::value(&t.mode),
+        Arg::count(t.ks),
+    ];
+    vec![Launch { args, shape }]
+}

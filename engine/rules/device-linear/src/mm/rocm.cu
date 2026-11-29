@@ -1,4 +1,4 @@
-// RDNA 3/3.5 HIP GEMV and single-buffered WMMA GEMM kernels.
+// RDNA 3/3.5 HIP single-buffered WMMA GEMM kernels.
 
 #include <tessera/1/core>
 
@@ -12,29 +12,10 @@ typedef float v8f __attribute__((ext_vector_type(8)));
 typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
 typedef short bf16x16 __attribute__((ext_vector_type(16)));
 
-TESSERA_FN float wave_sum(float v) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off);
-    return v;
-}
-
-TESSERA_FN float f16_to_f32(u16 h) {
-    return static_cast<float>(__builtin_bit_cast(_Float16, h));
-}
-
 // Branchless RNE f32 to bf16 for finite activations.
 TESSERA_FN short to_bf16_fast(float x) {
     u32 b = __float_as_uint(x);
     return static_cast<short>((b + 0x7FFFu + ((b >> 16u) & 1u)) >> 16u);
-}
-
-TESSERA_FN float apply_gemv_act(float v, u32 mode, float a, float b) {
-    if (mode == 1u) {
-        float t = a * v;
-        return t / (1.0f + expf(-t));
-    }
-    if (mode == 2u) return b / (1.0f + expf(-(a * v)));
-    return v;
 }
 
 TESSERA_FN float gelu_tanh(float x) {
@@ -67,20 +48,6 @@ TESSERA_FN float apply_mm_act(float v, u32 mode, const float* other, const u8* b
     }
     if (base == 8u) return v + load_bias_1(bias_p, col, bf16) + other[idx];
     return v;
-}
-
-TESSERA_FN float dot8_bf16(uint4 wv, const float* xp) {
-    float4 x0 = *reinterpret_cast<const float4*>(xp);
-    float4 x1 = *reinterpret_cast<const float4*>(xp + 4u);
-    float s = prim::from_bf16(static_cast<u16>(wv.x)) * x0.x;
-    s += prim::from_bf16(static_cast<u16>(wv.x >> 16u)) * x0.y;
-    s += prim::from_bf16(static_cast<u16>(wv.y)) * x0.z;
-    s += prim::from_bf16(static_cast<u16>(wv.y >> 16u)) * x0.w;
-    s += prim::from_bf16(static_cast<u16>(wv.z)) * x1.x;
-    s += prim::from_bf16(static_cast<u16>(wv.z >> 16u)) * x1.y;
-    s += prim::from_bf16(static_cast<u16>(wv.w)) * x1.z;
-    s += prim::from_bf16(static_cast<u16>(wv.w >> 16u)) * x1.w;
-    return s;
 }
 
 TESSERA_FN void store_tile_act(v8f a, const float* other, const u8* bias_p, float* y, u32 rm,
@@ -480,165 +447,7 @@ TESSERA_FN void rocm_mm_blk_run(const float* x, const u8* w, const float* other,
                                    lane);
 }
 
-TESSERA_FN float dot_int4_blk(const u8* bp, const float* xp) {
-    float sc = f16_to_f32(u16(bp[0]) | (u16(bp[1]) << 8u));
-    float part = 0.0f;
-#pragma unroll
-    for (u32 q = 0u; q < 4u; q++) {
-        u32 w4 = u32(bp[2u + q * 4u]) | (u32(bp[3u + q * 4u]) << 8u) |
-                 (u32(bp[4u + q * 4u]) << 16u) | (u32(bp[5u + q * 4u]) << 24u);
-        float4 x0 = *reinterpret_cast<const float4*>(xp + q * 8u);
-        float4 x1 = *reinterpret_cast<const float4*>(xp + q * 8u + 4u);
-        part += float(int(w4 & 15u) - 8) * x0.x;
-        part += float(int((w4 >> 4u) & 15u) - 8) * x0.y;
-        part += float(int((w4 >> 8u) & 15u) - 8) * x0.z;
-        part += float(int((w4 >> 12u) & 15u) - 8) * x0.w;
-        part += float(int((w4 >> 16u) & 15u) - 8) * x1.x;
-        part += float(int((w4 >> 20u) & 15u) - 8) * x1.y;
-        part += float(int((w4 >> 24u) & 15u) - 8) * x1.z;
-        part += float(int((w4 >> 28u) & 15u) - 8) * x1.w;
-    }
-    return sc * part;
-}
-
-TESSERA_FN float dot_mxfp8_blk(const u8* bp, const float* xp, const float* lut) {
-    float sc = __uint_as_float(u32(bp[0]) << 23u);
-    float part = 0.0f;
-#pragma unroll
-    for (u32 q = 0u; q < 8u; q++) {
-        float4 xv = *reinterpret_cast<const float4*>(xp + q * 4u);
-        part += lut[bp[1u + q * 4u]] * xv.x;
-        part += lut[bp[2u + q * 4u]] * xv.y;
-        part += lut[bp[3u + q * 4u]] * xv.z;
-        part += lut[bp[4u + q * 4u]] * xv.w;
-    }
-    return sc * part;
-}
-
-TESSERA_FN float gemv_int4_row(const float* x, const u8* wr, u32 ng, u32 lane, u32* dst) {
-    float sum = 0.0f;
-    u32 g = 0u;
-    for (; g + 32u <= ng; g += 32u) {
-        const u32* src = reinterpret_cast<const u32*>(wr + u64(g) * 18u);
-        for (u32 idx = lane; idx < 144u; idx += 32u) dst[idx] = src[idx];
-        asm volatile("" ::: "memory");
-        const u8* bp = reinterpret_cast<const u8*>(dst) + lane * 18u;
-        sum += dot_int4_blk(bp, x + ((g + lane) << 5u));
-    }
-    if (g + lane < ng) {
-        sum += dot_int4_blk(wr + u64(g + lane) * 18u, x + ((g + lane) << 5u));
-    }
-    return wave_sum(sum);
-}
-
-TESSERA_FN float gemv_mxfp8_row(const float* x, const u8* wr, u32 ng, u32 lane, u32* dst,
-                                const float* lut) {
-    float sum = 0.0f;
-    u32 g = 0u;
-    for (; g + 32u <= ng; g += 32u) {
-        const u32* src = reinterpret_cast<const u32*>(wr + u64(g) * 33u);
-        for (u32 idx = lane; idx < 264u; idx += 32u) dst[idx] = src[idx];
-        asm volatile("" ::: "memory");
-        const u8* bp = reinterpret_cast<const u8*>(dst) + lane * 33u;
-        sum += dot_mxfp8_blk(bp, x + ((g + lane) << 5u), lut);
-    }
-    if (g + lane < ng) {
-        sum += dot_mxfp8_blk(wr + u64(g + lane) * 33u, x + ((g + lane) << 5u), lut);
-    }
-    return wave_sum(sum);
-}
-
 }  // namespace
-
-extern "C" __global__ __launch_bounds__(64) void rocm_gemv_bf16(
-    const float* x, const u16* w, float* y, u32 n, u32 k, u32 mode, float a, float b) {
-    u32 warp = threadIdx.x >> 5u;
-    u32 lane = threadIdx.x & 31u;
-    u32 base = blockIdx.x * 16u + warp * 8u;
-    for (u32 off = 0u; off < 8u; off += 4u) {
-        u32 r0 = base + off;
-        if (r0 >= n) return;
-        u32 cnt = n - r0;
-        if (cnt > 4u) cnt = 4u;
-        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (u32 kk = lane * 8u; kk < k; kk += 256u) {
-            const float* xp = x + kk;
-#pragma unroll
-            for (u32 r = 0u; r < 4u; r++) {
-                if (r < cnt) {
-                    s[r] += dot8_bf16(*reinterpret_cast<const uint4*>(w + u64(r0 + r) * k + kk), xp);
-                }
-            }
-        }
-#pragma unroll
-        for (u32 r = 0u; r < 4u; r++) {
-            float v = wave_sum(s[r]);
-            if (lane == 0u && r < cnt) y[r0 + r] = apply_gemv_act(v, mode, a, b);
-        }
-    }
-}
-
-extern "C" __global__ __launch_bounds__(256) void rocm_gemv_bf16_narrow(
-    const float* x, const u16* w, float* y, u32 n, u32 k, u32 mode, float a, float b) {
-    u32 row = blockIdx.x;
-    if (row >= n) return;
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    const u16* wr = w + u64(row) * k;
-    float sum = 0.0f;
-    for (u32 kk = tid * 8u; kk < k; kk += 2048u) {
-        uint4 wv = *reinterpret_cast<const uint4*>(wr + kk);
-        sum += dot8_bf16(wv, x + kk);
-    }
-    sum = wave_sum(sum);
-    __shared__ float partial[8];
-    if (lane == 0u) partial[warp] = sum;
-    prim::block_sync();
-    if (tid == 0u) {
-        float total = 0.0f;
-#pragma unroll
-        for (u32 i = 0u; i < 8u; i++) total += partial[i];
-        y[row] = apply_gemv_act(total, mode, a, b);
-    }
-}
-
-extern "C" __global__ __launch_bounds__(64) void rocm_gemv_int4(
-    const float* x, const u8* w, float* y, u32 n, u32 k) {
-    u32 warp = threadIdx.x >> 5u;
-    u32 lane = threadIdx.x & 31u;
-    u32 base = blockIdx.x * 16u + warp * 8u;
-    u32 ng = k >> 5u;
-    __shared__ alignas(16) u32 sb[2][144];
-    for (u32 off = 0u; off < 8u; off++) {
-        u32 row = base + off;
-        if (row >= n) return;
-        float s = gemv_int4_row(x, w + u64(row) * ng * 18u, ng, lane, sb[warp]);
-        if (lane == 0u) y[row] = s;
-    }
-}
-
-extern "C" __global__ __launch_bounds__(64) void rocm_gemv_mxfp8(
-    const float* x, const u8* w, float* y, u32 n, u32 k) {
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    u32 base = blockIdx.x * 16u + warp * 8u;
-    u32 ng = k >> 5u;
-    __shared__ alignas(16) u32 sb[2][264];
-    __shared__ float lut[256];
-#pragma unroll
-    for (u32 i = 0u; i < 4u; i++) {
-        lut[i * 64u + tid] = prim::from_e4m3(static_cast<u8>(i * 64u + tid));
-    }
-    prim::block_sync();
-    for (u32 off = 0u; off < 8u; off++) {
-        u32 row = base + off;
-        if (row >= n) return;
-        float s = gemv_mxfp8_row(x, w + u64(row) * ng * 33u, ng, lane, sb[warp], lut);
-        if (lane == 0u) y[row] = s;
-    }
-}
 
 #define ROCM_MM_BF16_DEF(NAME, BM, BN, NT, SPLIT, MINW)                                   \
     extern "C" __global__ __launch_bounds__(NT)                                           \

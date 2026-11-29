@@ -1,0 +1,204 @@
+#include <tessera/1/core>
+#include <tessera/1/trellis>
+#include "common.cuh"
+
+#ifndef TM_WARPS
+#define TM_WARPS 8u
+#endif
+#ifndef GEMV_BF16_WARPS
+#define GEMV_BF16_WARPS TM_WARPS
+#endif
+#ifndef GEMV_BF16_BLK
+#define GEMV_BF16_BLK 2
+#endif
+#ifndef GEMV_MXFP8_BLK
+#define GEMV_MXFP8_BLK 2
+#endif
+#ifndef GEMV_INT4_BLK
+#define GEMV_INT4_BLK 2
+#endif
+
+#if defined(TESSERA_CUDA)
+
+static __device__ __forceinline__ float fg_dot4(u32 h0, u32 h1, uint2 xh) {
+    u32 p;
+    asm("mul.rn.f16x2 %0, %1, %2; fma.rn.f16x2 %0, %3, %4, %0;"
+        : "=r"(p)
+        : "r"(h0), "r"(xh.x), "r"(h1), "r"(xh.y));
+    return trellis::f16_to_f32(p & 0xFFFFu) + trellis::f16_to_f32(p >> 16);
+}
+
+static __device__ __forceinline__ void fg_stage_chunk(u32 x_h[512], const trellis::x_t* x,
+                                                      u32 base) {
+    float4 xv = trellis::load_x4(x + base + (threadIdx.x << 2));
+    u32 p0 = trellis::f32x2_to_f16x2(xv.x, xv.y);
+    u32 p1 = trellis::f32x2_to_f16x2(xv.z, xv.w);
+    *reinterpret_cast<uint2*>(x_h + (threadIdx.x << 1)) = make_uint2(p0, p1);
+    prim::block_sync();
+}
+
+static __device__ __forceinline__ float fg_dot8_step(float acc, const trellis::x_t* x,
+                                                     const u16* wr, u32 i) {
+    uint4 h = fg_ld_nc4(wr + i);
+    float4 x0 = trellis::load_x4(x + i), x1 = trellis::load_x4(x + i + 4u);
+    acc = fmaf(__uint_as_float(h.x << 16), x0.x,
+               fmaf(__uint_as_float(h.x & 0xFFFF0000u), x0.y,
+                    fmaf(__uint_as_float(h.y << 16), x0.z,
+                         fmaf(__uint_as_float(h.y & 0xFFFF0000u), x0.w, acc))));
+    return fmaf(__uint_as_float(h.z << 16), x1.x,
+                fmaf(__uint_as_float(h.z & 0xFFFF0000u), x1.y,
+                     fmaf(__uint_as_float(h.w << 16), x1.z,
+                          fmaf(__uint_as_float(h.w & 0xFFFF0000u), x1.w, acc))));
+}
+
+static __device__ __forceinline__ float fg_dot8_bf16(const trellis::x_t* x, const u16* wr, u32 k, u32 lane) {
+    float acc = 0.0f;
+    for (u32 i = lane << 3; i < k; i += 256u) acc = fg_dot8_step(acc, x, wr, i);
+    return fg_warp_sum(acc);
+}
+
+static __device__ __forceinline__ float fg_gemv_act(float s, u32 mode, float a, float b) {
+    if (mode == 1u) return dl_silu(s * a);
+    if (mode == 2u) return (1.0f / (1.0f + expf(-(s * a)))) * b;
+    return s;
+}
+
+// Streaming 8-BF16 decode GEMV, one warp per output row.
+extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) void tessera_gemv_bf16(
+    const trellis::x_t* x, const u16* w, trellis::y_t* out, u32 n, u32 k, u32 mode, float a,
+    float b) {
+    u32 row = blockIdx.x * GEMV_BF16_WARPS + (threadIdx.x >> 5);
+    if (row >= n) return;
+    u32 lane = threadIdx.x & 31u;
+    float s = fg_dot8_bf16(x, w + u64(row) * k, k, lane);
+    if (lane == 0u) trellis::store_y(out, row, fg_gemv_act(s, mode, a, b));
+}
+
+// Streaming 8-BF16 narrow decode GEMV, one block per output row.
+extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) void tessera_gemv_bf16_narrow(
+    const trellis::x_t* x, const u16* w, trellis::y_t* out, u32 n, u32 k, u32 mode, float a,
+    float b) {
+    __shared__ float part[GEMV_BF16_WARPS];
+    u32 row = blockIdx.x;
+    if (row >= n) return;
+    u32 tid = threadIdx.x;
+    const u16* wr = w + u64(row) * k;
+    float acc = 0.0f;
+    for (u32 i = tid << 3; i < k; i += (GEMV_BF16_WARPS << 8)) acc = fg_dot8_step(acc, x, wr, i);
+    float ws = fg_warp_sum(acc);
+    if ((tid & 31u) == 0u) part[tid >> 5] = ws;
+    prim::block_sync();
+    if (tid == 0u) {
+        float s = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < GEMV_BF16_WARPS; wi++) s += part[wi];
+        trellis::store_y(out, row, fg_gemv_act(s, mode, a, b));
+    }
+}
+
+// Streaming chunk-tiled MXFP8 or 2-row INT4_G32 decode GEMV.
+template <bool INT4>
+__device__ __forceinline__ void fg_gemv_blk(const trellis::x_t* x, const u8* w, trellis::y_t* out,
+                                            u32 n, u32 k) {
+    __shared__ __align__(16) u32 x_h[512];
+    __shared__ __align__(16) u32 sm_buf[TM_WARPS][INT4 ? 296 : 268];
+    u32 warp = threadIdx.x >> 5;
+    u32 lane = threadIdx.x & 31u;
+    u32 row0 = (blockIdx.x * TM_WARPS + warp) << (INT4 ? 1u : 0u);
+    u32 chunks = k >> 10;
+    bool live = INT4 ? (row0 + 1u < n) : (row0 < n);
+    u64 row_bytes = u64(k >> 5) * (INT4 ? 18ull : 33ull);
+    const u8* w0 = w + u64(row0) * row_bytes;
+    const u8* w1 = w0 + row_bytes;
+    u32* sm_u32 = sm_buf[warp];
+    u8* sm_u8 = reinterpret_cast<u8*>(sm_u32);
+    float acc0 = 0.0f, acc1 = 0.0f;
+    uint4 cur0, cur1, cur2;
+    auto prefetch = [&](u32 ch) {
+        if constexpr (!INT4) {
+            const u8* p = w0 + u64(ch) * 1056ull;
+            cur0 = fg_ld_nc4(p + (lane << 4));
+            cur1 = fg_ld_nc4(p + 512u + (lane << 4));
+            if (lane < 2u) cur2 = fg_ld_nc4(p + 1024u + (lane << 4));
+        } else {
+            u64 off = u64(ch) * 576ull;
+            cur0 = fg_ld_nc4(w0 + off + (lane << 4));
+            cur1 = fg_ld_nc4(w1 + off + (lane << 4));
+            if (lane < 4u) cur2 = fg_ld_nc4(w0 + off + 512u + (lane << 4));
+            else if (lane < 8u) cur2 = fg_ld_nc4(w1 + off + 512u + ((lane - 4u) << 4));
+        }
+    };
+    if (live && chunks > 0u) prefetch(0u);
+    for (u32 ch = 0u; ch < chunks; ch++) {
+        fg_stage_chunk(x_h, x, ch << 10);
+        if (live) {
+            if constexpr (!INT4) {
+                *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = cur0;
+                *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2)) = cur1;
+                if (lane < 2u) *reinterpret_cast<uint4*>(sm_u32 + 256u + (lane << 2)) = cur2;
+            } else {
+                *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = cur0;
+                *reinterpret_cast<uint4*>(sm_u32 + 144u + (lane << 2)) = cur1;
+                if (lane < 4u) *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2)) = cur2;
+                else if (lane < 8u)
+                    *reinterpret_cast<uint4*>(sm_u32 + 272u + ((lane - 4u) << 2)) = cur2;
+            }
+            __syncwarp();
+            if (ch + 1u < chunks) prefetch(ch + 1u);
+#pragma unroll
+            for (u32 step = 0u; step < 8u; step++) {
+                uint2 xq = *reinterpret_cast<const uint2*>(x_h + (((step << 7) + (lane << 2)) >> 1));
+                if constexpr (!INT4) {
+                    u32 b_off = ((step << 2) + (lane >> 3)) * 33u;
+                    u32 eb = sm_u8[b_off];
+                    float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb << 23));
+                    u32 qw = fg_unaligned_u32(sm_u32, b_off + 1u + ((lane & 7u) << 2));
+                    u32 h0, h1;
+                    u16 q0 = static_cast<u16>(qw), q1 = static_cast<u16>(qw >> 16);
+                    asm("{.reg .b16 t; mov.b16 t, %1; cvt.rn.f16x2.e4m3x2 %0, t;}" : "=r"(h0) : "h"(q0));
+                    asm("{.reg .b16 t; mov.b16 t, %1; cvt.rn.f16x2.e4m3x2 %0, t;}" : "=r"(h1) : "h"(q1));
+                    acc0 = fmaf(sc, fg_dot4(h0, h1, xq), acc0);
+                } else {
+                    u32 b0 = ((step << 2) + (lane >> 3)) * 18u, b1 = 576u + b0;
+                    u32 q_off = 2u + ((lane & 7u) << 1);
+                    float sc0 = trellis::f16_to_f32(*reinterpret_cast<const u16*>(sm_u8 + b0));
+                    float sc1 = trellis::f16_to_f32(*reinterpret_cast<const u16*>(sm_u8 + b1));
+                    u32 q0 = *reinterpret_cast<const u16*>(sm_u8 + b0 + q_off);
+                    u32 q1 = *reinterpret_cast<const u16*>(sm_u8 + b1 + q_off);
+                    u32 a0, a1, b0h, b1h;
+                    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(a0) : "r"(0x64006400u | (q0 & 0x0Fu) | ((q0 & 0xF0u) << 12)), "r"(0x64086408u));
+                    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(a1) : "r"(0x64006400u | ((q0 >> 8) & 0x0Fu) | (((q0 >> 8) & 0xF0u) << 12)), "r"(0x64086408u));
+                    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(b0h) : "r"(0x64006400u | (q1 & 0x0Fu) | ((q1 & 0xF0u) << 12)), "r"(0x64086408u));
+                    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(b1h) : "r"(0x64006400u | ((q1 >> 8) & 0x0Fu) | (((q1 >> 8) & 0xF0u) << 12)), "r"(0x64086408u));
+                    acc0 = fmaf(sc0, fg_dot4(a0, a1, xq), acc0);
+                    acc1 = fmaf(sc1, fg_dot4(b0h, b1h, xq), acc1);
+                }
+            }
+        }
+        prim::block_sync();
+    }
+    if (live) {
+        float s0 = fg_warp_sum(acc0);
+        if constexpr (!INT4) {
+            if (lane == 0u) trellis::store_y(out, row0, s0);
+        } else {
+            float s1 = fg_warp_sum(acc1);
+            if (lane == 0u) {
+                trellis::store_y(out, row0, s0);
+                trellis::store_y(out, row0 + 1u, s1);
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, GEMV_MXFP8_BLK) void tessera_gemv_mxfp8(
+    const trellis::x_t* x, const u8* w, trellis::y_t* out, u32 n, u32 k) {
+    fg_gemv_blk<false>(x, w, out, n, k);
+}
+
+extern "C" __global__ __launch_bounds__(256, GEMV_INT4_BLK) void tessera_gemv_int4(
+    const trellis::x_t* x, const u8* w, trellis::y_t* out, u32 n, u32 k) {
+    fg_gemv_blk<true>(x, w, out, n, k);
+}
+
+#endif

@@ -1,7 +1,7 @@
 //! Streaming decode GEMV for BF16, MXFP8 and INT4 weights.
 
-use super::epi::{gemv_epilogue, gemv_launch, gemv_load_for};
-use super::{WARPS, cuda_needs, cuda_source_with, trip, weight_x_accepts, x_accepts};
+use crate::epi::{gemv_epilogue, gemv_launch, gemv_load_for};
+use crate::{WARPS, cuda_module, cuda_needs, cuda_rule, trip, weight_x_accepts, x_accepts};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree};
@@ -12,6 +12,15 @@ tessera_lower::knob!("fast_gemv_bf16", "warps", 1, 32);
 tessera_lower::knob!("fast_gemv_bf16", "min_blocks", 1, 16);
 tessera_lower::knob!("fast_gemv_mxfp8", "min_blocks", 1, 16);
 tessera_lower::knob!("fast_gemv_int4_g32", "min_blocks", 1, 16);
+
+#[cfg(test)]
+pub(crate) use rocm::rocm_gemv_source;
+
+mod rocm;
+
+const GEMV: &str = include_str!("gemv.cu");
+
+cuda_module!(pub(crate) gemv_text, gemv_source_with, "gemv.kernel", GEMV);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum GemvKind {
@@ -150,7 +159,7 @@ fn gemv_source(k: &FastGemv) -> Source {
     if k.y_bf16 {
         defs.push(("Y_BF16", 1));
     }
-    cuda_source_with(k.kind.entry(), defs)
+    gemv_source_with(k.kind.entry(), defs)
 }
 
 fn gemv_load(k: &FastGemv, _: usize) -> Option<Load> {
@@ -275,3 +284,5 @@ pub(super) fn why_gemv(tree: &Tree, at: T) -> Option<String> {
     let y_bf16 = tree.node(at).form.name() == "bf16";
     check_gemv(tree, at, 0, 1.0, 1.0, y_bf16)?.err()
 }
+
+cuda_rule!("fast_gemv", propose_gemv, why = why_gemv);

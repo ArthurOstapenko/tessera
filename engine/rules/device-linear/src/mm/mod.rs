@@ -1,20 +1,37 @@
 //! Streaming BF16 and MXFP8 Tensor-Core small-batch matmul rule.
 
-use super::epi::{
+use crate::epi::{
     Epi, MatmulBase, MmDims, check_mm_base_with, epi_accepts, has_bias2, has_other,
     match_cuda_site, match_mm_site, pick_divisor, push_epi_reads, r64_ks, rocm_o_bf16,
 };
-use super::{
-    CUDA_LACKS, bf16_mm_source_with, cuda_source_with, f32_only, int4_source_with, io_defs,
-    prefill_source_with, rocm_needs, weight_x_accepts, x_accepts,
-};
+use crate::{CUDA_LACKS, cuda_module, f32_only, io_defs, rocm_needs, weight_x_accepts, x_accepts};
 mod mx8;
+mod norm;
+mod rocm;
 
 pub(crate) use mx8::propose_mm_mx8;
 use mx8::{MxIo, Mxfp8Reduce};
+#[cfg(test)]
+pub(crate) use rocm::rocm_mm_source;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
+
+const LINEAR: &str = include_str!("linear.cu");
+const BF16: &str = include_str!("bf16.cu");
+const INT4: &str = include_str!("int4.cu");
+const MX8: &str = include_str!("mx8.cu");
+
+cuda_module!(pub(crate) linear_source, linear_source_with, "linear.kernel", LINEAR);
+cuda_module!(pub(crate) bf16_source, bf16_source_with, "bf16_mm.kernel", BF16);
+cuda_module!(pub(crate) int4_source, int4_source_with, "int4.kernel", INT4);
+cuda_module!(pub(crate) mx8_source, mx8_source_with, "mx8.kernel", MX8);
+
+#[cfg(test)]
+pub(crate) fn hip_source() -> &'static str {
+    static HIP: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    HIP.get_or_init(|| crate::flatten_local(tessera_device::Backend::Rocm, "linear.kernel", LINEAR))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MmKind {
@@ -96,11 +113,11 @@ impl MmKind {
         o_bf16: bool,
     ) -> tessera_lower::Source {
         if self.in_bf16_mm() {
-            return bf16_mm_source_with(self.entry(), io_defs(None, x_bf16, y_bf16, o_bf16));
+            return bf16_source_with(self.entry(), io_defs(None, x_bf16, y_bf16, o_bf16));
         }
         match mm_blk_def(self) {
             None => int4_source_with(self.entry(), io_defs(None, x_bf16, y_bf16, o_bf16)),
-            Some(def) => cuda_source_with(
+            Some(def) => linear_source_with(
                 self.entry(),
                 io_defs(
                     min_blocks.map(|v| (def, v as usize)),
@@ -479,9 +496,9 @@ fn mm_launches(k: &FastMm, step: &Step) -> Vec<Launch> {
     needs = mm_red_needs(self.rocm),
     order = Order::PerConfig,
     source = if self.rocm {
-        tessera_lower::Source::rocm(super::rocm_mm::rocm_linear_source(), "rocm_mm_reduce")
+        tessera_lower::Source::rocm(rocm::rocm_mm_source(), "rocm_mm_reduce")
     } else {
-        cuda_source_with(
+        linear_source_with(
             "tessera_mm_reduce",
             io_defs(
                 self.min_blocks.map(|v| ("MM_RED_BLK", v as usize)),
@@ -908,6 +925,6 @@ fn why_mm(tree: &Tree, at: T) -> Option<String> {
     check_mm(tree, at, false)?.err()
 }
 
-super::cuda_rule!("fast_mm", propose_mm, why = why_mm);
-super::cuda_rule!("fast_mm_bf128", propose_mm_bf128);
-super::cuda_rule!("fast_mm_mx8", propose_mm_mx8);
+crate::cuda_rule!("fast_mm", propose_mm, why = why_mm);
+crate::cuda_rule!("fast_mm_bf128", propose_mm_bf128);
+crate::cuda_rule!("fast_mm_mx8", propose_mm_mx8);

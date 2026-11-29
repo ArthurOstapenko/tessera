@@ -1,11 +1,12 @@
 //! Fused CUDA/ROCm trellis prep (norm + multi-output) and direct xpre chains.
 
-use super::epi::{Epi, is_io, match_cuda_site, match_epi_site};
-use super::rocm_trellis;
+use super::rocm as rocm_trellis;
 use super::{
-    BLOCK, THREADS, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_module, cuda_pre_ks,
-    dense_pick, dtr_needs, dtr_pre_tile, f32_only, prefill_dtr_defs, rocm_needs, x_accepts,
+    TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dtr_needs, dtr_pre_tile,
+    prefill_dtr_defs,
 };
+use crate::epi::{Epi, is_io, match_cuda_site, match_epi_site};
+use crate::{BLOCK, THREADS, cuda_module, f32_only, rocm_needs, x_accepts};
 use std::sync::OnceLock;
 use tessera_device::{Backend, flatten_for};
 use tessera_graph::{Order, Stage};

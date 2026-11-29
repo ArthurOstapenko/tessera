@@ -1,4 +1,6 @@
-use crate::stacked::{FastStacked, stacked_needs, stacked_source, stacked_source_for};
+use crate::stacked::{
+    FastStacked, lanes_source, stacked_needs, stacked_source, stacked_source_for,
+};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     DType, Dim, Node, NodeId, Op, Pairs, Port, Role, Row, Stage, TensorType, View,
@@ -70,6 +72,7 @@ fn stacked_64_picks_prefill() {
 
 #[test]
 fn stacked_source_has_64() {
+    assert!(lanes_source().contains("tessera_stacked_lanes_tc("));
     let src = stacked_source();
     assert!(src.contains("tessera_stacked_wide"));
     assert!(src.contains("tessera_stacked_lanes_64"));

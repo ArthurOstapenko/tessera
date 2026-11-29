@@ -1,14 +1,15 @@
 //! RDNA 3/3.5 ROCm trellis WMMA rule dispatch.
 
-use super::epi::{match_epi_site, pick_divisor};
 use super::prep_fuse::{PrepCfg, plan_trellis_pre};
-use super::{BLOCK, THREADS, TrellisMma, TrellisPreMma, TrellisReduce, rocm_needs, rocm_rule};
+use super::{TrellisMma, TrellisPreMma, TrellisReduce};
+use crate::epi::{match_epi_site, pick_divisor};
+use crate::{BLOCK, THREADS, rocm_needs, rocm_rule};
 use std::sync::OnceLock;
 use tessera_device::{Backend, flatten_for};
 use tessera_linear::Dense;
 use tessera_lower::{Draft, Needs, T, Tree};
 
-const ROCM_TRELLIS: &str = include_str!("rocm_trellis.cu");
+const ROCM_TRELLIS: &str = include_str!("rocm.cu");
 const SMEM_T1: usize = 24 * 1024;
 const SMEM_T2: usize = 32 * 1024;
 const SMEM_PRE: usize = 21_504;

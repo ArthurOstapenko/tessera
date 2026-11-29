@@ -7,7 +7,7 @@ use tessera_lower::{
     Term, Tree,
 };
 
-const KERNEL: &str = include_str!("stacked_fused.cu");
+const KERNEL: &str = include_str!("fused.cu");
 const LACKS: &[Backend] = &[Backend::Metal, Backend::Rocm];
 const BLOCK: usize = 128;
 const THREADS: usize = 256;

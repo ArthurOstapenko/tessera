@@ -1,6 +1,7 @@
 //! CUDA Tensor-Core picked trellis matmul for MoE experts.
 
-use crate::{CUDA_LACKS, cuda_rule, io_defs, trellis_source_with};
+use super::trellis_source_with;
+use crate::{CUDA_LACKS, cuda_rule, io_defs};
 use tessera_graph::Order;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree};

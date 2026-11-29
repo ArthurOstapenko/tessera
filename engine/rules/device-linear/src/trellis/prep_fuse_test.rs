@@ -1,5 +1,5 @@
-use super::device_test::{push_node, with_bf16_x, x_pair};
 use super::prep_fuse::{prep_fuse_cuda, prep_fuse_rocm};
+use crate::device_test::{push_node, with_bf16_x, x_pair};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, F16, Graph, NodeId, Op, PathSeg, Row, Stage, TensorType};

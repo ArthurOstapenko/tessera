@@ -1,6 +1,7 @@
 //! Fused CUDA RMS norm and add emitting OCP mxfp8.
 
-use super::{CUDA_LACKS, cuda_rule, prefill_source_with, x_accepts};
+use super::mx8_source_with;
+use crate::{CUDA_LACKS, cuda_rule, x_accepts};
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -68,7 +69,7 @@ fn norm_mx8_source(k: &NormMxfp8) -> Source {
         .filter(|(i, _)| k.is_bf16(*i as u8))
         .map(|(_, &name)| (name, 1))
         .collect();
-    prefill_source_with("tessera_norm_mxfp8", defs)
+    mx8_source_with("tessera_norm_mxfp8", defs)
 }
 
 fn norm_mx8_accepts(k: &NormMxfp8, input: usize, form: &dyn Stored) -> bool {
