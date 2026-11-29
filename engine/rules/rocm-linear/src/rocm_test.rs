@@ -671,6 +671,19 @@ pub(crate) fn check_epi_gpu(
     min_cos: f32,
     env: &mut GpuEnv<'_>,
 ) {
+    check_epi_scaled(g, pins, m, in_shapes, 1.0, min_cos, env);
+}
+
+/// Like `check_epi_gpu`, with the first input scaled by `x_scale`.
+pub(crate) fn check_epi_scaled(
+    g: &Graph,
+    pins: Pins,
+    m: u64,
+    in_shapes: &[Vec<usize>],
+    x_scale: f32,
+    min_cos: f32,
+    env: &mut GpuEnv<'_>,
+) {
     let dev = Device::default().on(env.platform.clone()).pinned(pins);
     let plan = lower(g, 0, &[(Rows, m)], &dev).unwrap();
     let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -678,16 +691,13 @@ pub(crate) fn check_epi_gpu(
         names.iter().any(|n| n.contains("rocm_")) && !names.contains(&"map"),
         "epi m={m} picked {names:?}"
     );
-    let inputs: Vec<Tensor> = in_shapes
-        .iter()
-        .map(|sh| {
-            let len: usize = sh.iter().product();
-            Tensor::f32(
-                sh.clone(),
-                (0..len).map(|_| env.draws.draw() * 0.5).collect(),
-            )
-        })
-        .collect();
+    let mut inputs = Vec::new();
+    for (i, sh) in in_shapes.iter().enumerate() {
+        let len: usize = sh.iter().product();
+        let scale = if i == 0 { 0.5 * x_scale } else { 0.5 };
+        let data = (0..len).map(|_| env.draws.draw() * scale).collect();
+        inputs.push(Tensor::f32(sh.clone(), data));
+    }
     let mut weights = Vec::new();
     let mut packed: Vec<(u32, Weight)> = Vec::new();
     for (i, w) in g.weights.iter().enumerate() {
