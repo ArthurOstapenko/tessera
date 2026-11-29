@@ -495,7 +495,7 @@ fn pick(model: &Model, max_tokens: Option<usize>, request: &str) -> Result<Value
     Ok(serde_json::from_str(json.trim()).unwrap_or_else(|_| json!({ "tool": "reply" })))
 }
 
-/// Shows the command, then asks on a terminal unless `yes`.
+/// Shows the command. Asks on a terminal, fails without one.
 fn confirm(knobs: &[(String, String)], args: &[String], yes: bool) -> Result<bool, Stop> {
     let quoted = |a: &String| match a.contains(' ') {
         true => format!("{a:?}"),
@@ -509,8 +509,13 @@ fn confirm(knobs: &[(String, String)], args: &[String], yes: bool) -> Result<boo
     shown.extend(args.iter().map(quoted));
     eprintln!("tesserax: the model picked `{}`", shown.join(" "));
     let stdin = std::io::stdin();
-    if yes || !stdin.is_terminal() {
+    if yes {
         return Ok(true);
+    }
+    if !stdin.is_terminal() {
+        return Err(Stop::Failed(
+            "no terminal to confirm the command, pass --yes to run it".into(),
+        ));
     }
     eprint!("run it? [y/N] ");
     let mut line = String::new();

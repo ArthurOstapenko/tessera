@@ -34,7 +34,8 @@ use tessera_serve::start::flags;
 const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit>>] [--model <dir | hf:<owner>/<name>[@<revision>]>] <verb>
   [--yes] [--max-tokens <n>] <prompt>...
                  answer one prompt. With no model flag, the default model may
-                 pick a command for it instead, and asks first on a terminal
+                 pick a command for it instead, and asks first on a terminal.
+                 Without a terminal it refuses unless --yes is given
   <command>      run one of the commands below
   task <task>    run one of the tasks below on the model
   models [--readme <path>]
