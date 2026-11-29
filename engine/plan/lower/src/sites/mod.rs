@@ -11,7 +11,7 @@ mod top;
 
 pub use attend::{Attend, Delta, GroupIndex};
 pub use chain::Chain;
-pub use coded::Coded;
+pub use coded::{Coded, group_launch, group_load};
 pub use gather::Gather;
 pub use matmul::{After, Finished, Matmul, Picked, Rotated, Unscaled};
 pub use near::Near;

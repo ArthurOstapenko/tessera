@@ -3,7 +3,7 @@
 use super::Rotated;
 use crate::form::Load as Stored;
 use crate::tree::{T, Term, Tree};
-use crate::{Arg, Load, Step};
+use crate::{Arg, Launch, Load, Shape, Step};
 use tessera_graph::{Act, Op, Select, Stage};
 
 /// Each output row multiplies by the coded matrix it picks.
@@ -241,4 +241,32 @@ impl Coded {
         load.trip.fresh = 1.0;
         load
     }
+}
+
+/// The work to sort picked row ids into expert tiles.
+pub fn group_load(rows: usize, tiles: usize, threads: usize, group_bytes: usize) -> Load {
+    Load {
+        threads,
+        group: threads,
+        trips: rows.div_ceil(threads) as f64,
+        reads: vec![(4 * rows) as f64],
+        written: (4 * (1 + 3 * tiles + rows)) as f64,
+        flight: 64.0,
+        group_bytes: group_bytes as f64,
+        ..Load::default()
+    }
+}
+
+/// The launch of [`group_load`], from `[rows, count, first, bm]`.
+pub fn group_launch(step: &Step, counts: [usize; 4], threads: usize) -> Vec<Launch> {
+    let shape = Shape::Grid {
+        across: 1,
+        down: 1,
+        threads,
+    };
+    let mut args = vec![step.read(0), step.out()];
+    for c in counts {
+        args.push(Arg::count(c));
+    }
+    vec![Launch { args, shape }]
 }

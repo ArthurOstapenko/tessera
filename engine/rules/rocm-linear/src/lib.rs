@@ -3,5 +3,7 @@
 mod mm;
 mod moe;
 #[cfg(test)]
+mod moe_test;
+#[cfg(test)]
 mod rocm_test;
 mod trellis;

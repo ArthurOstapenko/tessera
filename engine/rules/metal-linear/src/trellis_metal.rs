@@ -4,7 +4,7 @@ use tessera_graph::Order;
 use tessera_linear::Dense;
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::{Coded, Unscaled};
+use tessera_lower::sites::{Coded, Unscaled, group_launch, group_load};
 use tessera_lower::{
     Arg, Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, knob,
 };
@@ -743,34 +743,11 @@ fn max_pick_tiles(rows: usize, count: usize, bm: usize) -> usize {
 
 fn pick_group_load(g: &MetalPickGroup, _: usize) -> Option<Load> {
     let tiles = max_pick_tiles(g.rows, g.count, g.bm);
-    let meta_bytes = (4 * (1 + 3 * tiles + g.rows)) as f64;
-    Some(Load {
-        threads: THREADS,
-        group: THREADS,
-        trips: g.rows.div_ceil(THREADS) as f64,
-        reads: vec![(4 * g.rows) as f64],
-        written: meta_bytes,
-        flight: 64.0,
-        group_bytes: GROUP_SMEM as f64,
-        ..Load::default()
-    })
+    Some(group_load(g.rows, tiles, THREADS, GROUP_SMEM))
 }
 
 fn pick_group_launches(g: &MetalPickGroup, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: 1,
-        down: 1,
-        threads: THREADS,
-    };
-    let args = vec![
-        step.read(0),
-        step.out(),
-        Arg::count(g.rows),
-        Arg::count(g.count),
-        Arg::count(g.first),
-        Arg::count(g.bm),
-    ];
-    vec![Launch { args, shape }]
+    group_launch(step, [g.rows, g.count, g.first, g.bm], THREADS)
 }
 
 /// Grouped decode (`bm = 4`) and MMA prefill on Metal.
