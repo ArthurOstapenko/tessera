@@ -2,7 +2,6 @@
 
 use crate::Error;
 use crate::overrides::{self, Overrides};
-use crate::profile::format_attrs;
 use crate::run::{Outcome, Reload};
 use std::collections::{HashMap, HashSet};
 use tessera_codegen::Dialect;
@@ -10,6 +9,7 @@ use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, KernelAttrs};
 use tessera_gpukit::launch::THREADS_PER_BLOCK;
 use tessera_lower::{Launch, Plan, Shape, Source, Step};
+use tessera_profile::format_attrs;
 
 /// A fixed kernel's text for `backend`, and its entry.
 pub(crate) fn fixed_text(

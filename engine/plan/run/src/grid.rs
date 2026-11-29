@@ -1,9 +1,9 @@
 //! Steps one persistent grid runs, with its sums inside.
 
 use crate::Error;
-use crate::profile::Marks;
 use tessera_lower::{Arg, Extent, KernelRef, Launch as Call, Plan, Slot, Step};
 use tessera_mem::form::Read;
+use tessera_profile::Marks;
 
 /// Role of one table item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

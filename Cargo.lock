@@ -2415,6 +2415,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-profile"
+version = "0.1.0"
+dependencies = [
+ "tessera-engine-comm",
+ "tessera-gpukit",
+ "tessera-lower",
+]
+
+[[package]]
 name = "tessera-publish"
 version = "0.1.0"
 dependencies = [
@@ -2523,6 +2532,7 @@ dependencies = [
  "tessera-kv",
  "tessera-lower",
  "tessera-mem",
+ "tessera-profile",
  "tessera-sim",
  "tessera-steps",
  "tessera-testkit",

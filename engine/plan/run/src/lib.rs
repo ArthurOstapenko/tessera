@@ -20,9 +20,6 @@ mod overrides_test;
 mod paged;
 #[cfg(test)]
 mod paged_test;
-mod profile;
-#[cfg(test)]
-mod profile_test;
 mod rank;
 mod run;
 pub mod sizer;
@@ -32,11 +29,11 @@ pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
 pub use held::Held;
 pub use loopback::Loopback;
 pub use overrides::{set_flattener, text as kernel_text};
-pub use profile::{Marks, Profile, Ranks, Spent};
 pub use rank::{Rank, Sum, sum_wire};
 pub use run::{Base, Outcome, Reload, Run};
 pub(crate) use tessera_engine_comm::{Backed, HostPool};
 pub use tessera_gpukit::device::KernelAttrs;
+pub use tessera_profile::{Marks, Profile, Ranks, Spent};
 
 /// A failure while loading or running a plan.
 #[derive(Debug, thiserror::Error)]

@@ -1,7 +1,7 @@
 use crate::marks::{ROOM, read, slots};
-use crate::profile::Marks;
 use tessera_lower::kernels::{Map, Stage};
 use tessera_lower::{Plan, Slot};
+use tessera_profile::Marks;
 
 #[test]
 fn copies_follow_span() {

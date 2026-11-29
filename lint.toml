@@ -139,7 +139,7 @@ layers = [
     ["engine/plan/codegen/"],
     ["engine/plan/steps/"],
     ["engine/plan/lower/", "engine/plan/comm/", "engine/plan/host/"],
-    ["engine/plan/jit/"],
+    ["engine/plan/jit/", "engine/plan/profile/"],
     ["engine/plan/run/"],
     ["engine/rules/"],
     ["engine/engine/", "engine/hooks/", "engine/models/"],

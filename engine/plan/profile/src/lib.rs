@@ -1,5 +1,8 @@
 //! Seconds spent per kernel or phase, summed over launches.
 
+#[cfg(test)]
+mod profile_test;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use tessera_engine_comm::{Reader, Writer};
@@ -44,7 +47,7 @@ impl Spent {
 }
 
 /// Compact byte count for profile and load telemetry.
-pub(crate) fn format_bytes(bytes: u32) -> String {
+pub fn format_bytes(bytes: u32) -> String {
     if bytes == 0 {
         "0".into()
     } else if bytes < 1024 {
@@ -57,7 +60,7 @@ pub(crate) fn format_bytes(bytes: u32) -> String {
 }
 
 /// One-line summary of compiled kernel attributes.
-pub(crate) fn format_attrs(a: KernelAttrs) -> String {
+pub fn format_attrs(a: KernelAttrs) -> String {
     let spill = if a.local_bytes > 0 { " SPILL" } else { "" };
     format!(
         "regs={} smem={} lmem={} ctas/sm={}{spill}",

@@ -1,4 +1,4 @@
-use crate::profile::{Profile, Spent};
+use crate::{Profile, Spent};
 use tessera_gpukit::device::KernelAttrs;
 
 #[test]
@@ -44,7 +44,7 @@ fn rates_round_trip() {
         let k = tessera_lower::kernels::ReduceScatter {
             start,
             total: 1024,
-            wire: tessera_mem::DType::Bf16,
+            wire: tessera_lower::DType::Bf16,
         };
         key(tessera_lower::KernelRef::new(k), 1024, 512)
     };
@@ -52,7 +52,7 @@ fn rates_round_trip() {
         let k = tessera_lower::kernels::GatherRows {
             len: 1024,
             start,
-            wire: tessera_mem::DType::Bf16,
+            wire: tessera_lower::DType::Bf16,
         };
         key(tessera_lower::KernelRef::new(k), 512, 1024)
     };

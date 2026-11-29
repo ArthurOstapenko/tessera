@@ -7,7 +7,6 @@ use crate::lanes::LaneSync;
 use crate::marks;
 use crate::overrides::{self, Overrides};
 use crate::paged::{KvMem, Pager};
-use crate::profile::Marks;
 use crate::rank::{Capture, Sum, grid_cross};
 use crate::run::{Base, Reload, Run};
 use crate::{Backed, Error, HostPool};
@@ -24,6 +23,7 @@ use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
 use tessera_graph::DimName;
 use tessera_lower::{Arg, Extent, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType};
+use tessera_profile::Marks;
 use tessera_steps::hazard::Waves;
 
 mod replan;

@@ -1,0 +1,12 @@
+[package]
+name = "tessera-profile"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Seconds spent per kernel or phase, summed over launches"
+
+[dependencies]
+tessera-engine-comm = { workspace = true }
+tessera-gpukit = { workspace = true }
+tessera-lower = { workspace = true }

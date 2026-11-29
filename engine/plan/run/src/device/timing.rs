@@ -6,7 +6,6 @@ use crate::cache::Lru;
 use crate::kernels;
 use crate::marks;
 use crate::overrides::{self, Pending, Ready};
-use crate::profile::Marks;
 use crate::rank::Sum;
 use crate::run::{Reload, Run};
 use std::collections::{HashMap, HashSet};
@@ -16,6 +15,7 @@ use std::time::Instant;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Step;
+use tessera_profile::Marks;
 
 struct PreparedMarks<K> {
     steps: HashMap<usize, (String, K)>,

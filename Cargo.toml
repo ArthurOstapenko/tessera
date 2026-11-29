@@ -69,6 +69,7 @@ tessera-platform = { path = "engine/gpu/platform" }
 tessera-recipe = { path = "frontend/recipe" }
 tessera-references = { path = "tools/references" }
 tessera-parity = { path = "tools/parity" }
+tessera-profile = { path = "engine/plan/profile" }
 tessera-run = { path = "engine/plan/run" }
 tessera-serve = { path = "frontend/serve" }
 tessera-sim = { path = "engine/plan/sim" }

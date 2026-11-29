@@ -1,7 +1,6 @@
 //! Work every backend's plan runner does.
 
 use crate::held::Held;
-use crate::profile::Profile;
 use crate::{Backed, Error, HostPool};
 use std::collections::HashMap;
 use std::fmt;
@@ -18,6 +17,7 @@ use tessera_lower::{
     Arg, Extent, Filed, Launch, Launching, Loaded, Plan, Shape, Share, Slot, Weight,
 };
 use tessera_mem::{Tensor, View, copy};
+use tessera_profile::Profile;
 
 /// State every runner keeps: a plan, its buffers and sizes.
 #[derive(Default)]

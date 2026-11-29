@@ -1,11 +1,11 @@
 //! Times between `TS_MARK()` lines and graphed step boundaries.
 
 use crate::Error;
-use crate::profile::{Marks, Profile, Region};
 use std::ops::Range;
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::{Plan, Step};
+use tessera_profile::{Marks, Profile, Region};
 
 /// Put before kernel text to record its marks.
 pub const ON: &str = include_str!("marks.cuh");
