@@ -225,6 +225,10 @@ impl MmKind {
                 | MmKind::Int4TallSplit
         )
     }
+
+    fn is_fused_split(self) -> bool {
+        matches!(self, MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit)
+    }
 }
 
 tessera_lower::knob!("fast_mm_bf16", "split_groups", 0, 2048);
@@ -391,12 +395,13 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     let passes = if k.x_bf16 { 1 } else { 2 };
     let mut reads = vec![k.form.bytes(k.n * k.k) as f64, (x_elem * k.m * k.k) as f64];
     push_epi_reads(&mut reads, k.mode, k.o_bf16, k.m, k.n);
+    let out_mult = if k.kind.is_fused_split() { 1 } else { k.ks };
     let mut load = Load {
         threads: groups * threads,
         group: threads,
         trips: k.k as f64 / (k.kind.step() * k.ks as f64),
         reads,
-        written: (y_elem * k.ks * k.m * k.n) as f64,
+        written: (y_elem * out_mult * k.m * k.n) as f64,
         flight: 1024.0,
         ..Load::default()
     };
@@ -480,6 +485,10 @@ fn mm_launches(k: &FastMm, step: &Step) -> Vec<Launch> {
     ]);
     if k.kind.is_split() {
         args.push(Arg::count(k.ks));
+    }
+    if k.kind.is_fused_split() {
+        args.push(step.out_at(1));
+        args.push(step.out_at(2));
     }
     vec![Launch { args, shape }]
 }
@@ -683,20 +692,22 @@ impl MmSite {
 
     fn draft(self, epi: Epi) -> Vec<Draft> {
         let ks = if self.kind.is_split() { self.ks } else { 1 };
+        let fused = self.kind.is_fused_split();
+        let direct = ks == 1 || fused;
         let mm = FastMm {
             m: self.m,
             n: self.n,
             k: self.k,
             ks,
-            mode: if ks > 1 { 0 } else { epi.mode },
+            mode: if direct { epi.mode } else { 0 },
             min_blocks: self.min_blocks,
             kind: self.kind,
             x_bf16: self.x_bf16,
-            y_bf16: ks == 1 && epi.y_bf16,
-            o_bf16: ks == 1 && epi.o_bf16,
+            y_bf16: direct && epi.y_bf16,
+            o_bf16: direct && epi.o_bf16,
             form: self.form,
         };
-        if ks > 1 {
+        if !direct {
             return vec![
                 Draft::new(mm, [self.x, self.w], ks * self.m * self.n),
                 self.reduce_draft(0, epi),
@@ -706,7 +717,14 @@ impl MmSite {
             .into_iter()
             .chain(epi.other)
             .chain(epi.bias2);
-        vec![Draft::new(mm, reads, self.m * self.n)]
+        let mut d = Draft::new(mm, reads, self.m * self.n);
+        if fused {
+            let (_, down) = self.kind.grid(self.m, self.n, self.k, ks);
+            d = d
+                .scratch(ks * self.m * self.n)
+                .counters((self.n / 16) * down);
+        }
+        vec![d]
     }
 }
 
@@ -877,27 +895,27 @@ pub(super) fn mm_site_mx8(tree: &Tree, mat: T) -> Option<MmSite> {
 pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (mut site, epi) = match_cuda_site(tree, at, mm_site)?;
     let code = epilogue::code(epi.mode);
-    if !site.kind.is_split() {
-        if matches!(site.kind, MmKind::Mxfp8 | MmKind::Mxfp8Wide)
-            && matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD)
-        {
+    if matches!(
+        site.kind,
+        MmKind::Mxfp8 | MmKind::Mxfp8Split | MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit
+    ) && (matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD) || has_bias2(epi.mode))
+    {
+        return None;
+    }
+    if !site.kind.is_split() && !site.kind.takes_bias2() && has_bias2(epi.mode) {
+        if site.form.name() != "bf16" {
             return None;
         }
-        if !site.kind.takes_bias2() && has_bias2(epi.mode) {
-            if site.form.name() != "bf16" {
-                return None;
-            }
-            let steps = site.k.div_ceil(32);
-            let ks = set_ks(tree, "fast_mm_bf16_sk", steps)
-                .unwrap_or_else(|| r64_ks(site.m, site.n, steps));
-            site.ks = ks;
-            site.min_blocks = None;
-            site.kind = if ks > 1 {
-                MmKind::Bf16TallSplit
-            } else {
-                MmKind::Bf16Tall
-            };
-        }
+        let steps = site.k.div_ceil(32);
+        let ks =
+            set_ks(tree, "fast_mm_bf16_sk", steps).unwrap_or_else(|| r64_ks(site.m, site.n, steps));
+        site.ks = ks;
+        site.min_blocks = None;
+        site.kind = if ks > 1 {
+            MmKind::Bf16TallSplit
+        } else {
+            MmKind::Bf16Tall
+        };
     }
     Some(site.draft(epi))
 }
