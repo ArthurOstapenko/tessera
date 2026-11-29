@@ -25,6 +25,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step
         self.m,
         self.ns,
         self.k,
+        self.ks,
         self.wide,
         self.x_bf16,
         self.y_bf16,
@@ -38,6 +39,7 @@ struct FastMmMulti {
     m: usize,
     ns: [usize; 3],
     k: usize,
+    ks: usize,
     wide: bool,
     x_bf16: bool,
     y_bf16: bool,
@@ -51,11 +53,15 @@ impl FastMmMulti {
     }
 
     fn entry(self) -> &'static str {
-        match (self.wide, self.count) {
-            (false, 2) => "tessera_mm_mxfp8_r8_m2",
-            (false, 3) => "tessera_mm_mxfp8_r8_m3",
-            (true, 2) => "tessera_mm_mxfp8_r16_m2",
-            (true, 3) => "tessera_mm_mxfp8_r16_m3",
+        match (self.wide, self.count, self.ks > 1) {
+            (false, 2, false) => "tessera_mm_mxfp8_r8_m2",
+            (false, 3, false) => "tessera_mm_mxfp8_r8_m3",
+            (true, 2, false) => "tessera_mm_mxfp8_r16_m2",
+            (true, 3, false) => "tessera_mm_mxfp8_r16_m3",
+            (false, 2, true) => "tessera_mm_mxfp8_r8_m2_sk",
+            (false, 3, true) => "tessera_mm_mxfp8_r8_m3_sk",
+            (true, 2, true) => "tessera_mm_mxfp8_r16_m2_sk",
+            (true, 3, true) => "tessera_mm_mxfp8_r16_m3_sk",
             _ => unreachable!("multi supports 2 or 3 outputs"),
         }
     }
@@ -73,15 +79,20 @@ fn multi_emits(k: &FastMmMulti, form: &dyn Stored) -> bool {
     x_accepts(k.y_bf16, form)
 }
 
-fn multi_emits_at(k: &FastMmMulti, _output: usize, form: &dyn Stored) -> bool {
-    x_accepts(k.y_bf16, form)
+fn multi_emits_at(k: &FastMmMulti, output: usize, form: &dyn Stored) -> bool {
+    if output < k.count as usize {
+        x_accepts(k.y_bf16, form)
+    } else {
+        true
+    }
 }
 
 fn multi_source(k: &FastMmMulti) -> Source {
-    let def = if k.wide {
-        "MM_MX_R16_BLK"
-    } else {
-        "MM_MX_R8_BLK"
+    let def = match (k.wide, k.ks > 1) {
+        (false, false) => "MM_MX_R8_BLK",
+        (true, false) => "MM_MX_R16_BLK",
+        (false, true) => "MM_MX_R8_SK_BLK",
+        (true, true) => "MM_MX_R16_SK_BLK",
     };
     linear_source_with(
         k.entry(),
@@ -96,7 +107,7 @@ fn multi_source(k: &FastMmMulti) -> Source {
 
 fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
     let total_n = k.total_n();
-    let gx = total_n / 16;
+    let gx = (total_n / 16) * k.ks;
     let x_elem = if k.x_bf16 { 2 } else { 4 };
     let y_elem = if k.y_bf16 { 2 } else { 4 };
     let mut reads = Vec::with_capacity(1 + k.count as usize);
@@ -107,7 +118,7 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
     let mut load = Load {
         threads: gx * 128,
         group: 128,
-        trips: k.k as f64 / 512.0,
+        trips: k.k as f64 / (512.0 * k.ks as f64),
         reads,
         written: (y_elem * k.m * total_n) as f64,
         flight: 1024.0,
@@ -129,7 +140,7 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
 
 fn multi_launches(k: &FastMmMulti, step: &Step) -> Vec<Launch> {
     let c = k.count as usize;
-    let mut args = Vec::with_capacity(1 + 2 * c + 2 + c);
+    let mut args = Vec::with_capacity(1 + 2 * c + 5 + c);
     args.push(step.read(0));
     for i in 0..c {
         args.push(step.read(1 + i));
@@ -142,8 +153,13 @@ fn multi_launches(k: &FastMmMulti, step: &Step) -> Vec<Launch> {
         args.push(Arg::count(k.ns[i]));
     }
     args.push(Arg::count(k.k));
+    if k.ks > 1 {
+        args.push(Arg::count(k.ks));
+        args.push(step.out_at(c));
+        args.push(step.out_at(c + 1));
+    }
     let shape = Shape::Grid {
-        across: k.total_n() / 16,
+        across: (k.total_n() / 16) * k.ks,
         down: 1,
         threads: 128,
     };
@@ -238,11 +254,20 @@ pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ns[idx] = n;
         reads.push(w);
     }
+    let chunks = first.k / 512;
+    let ks = {
+        let mut d = 240usize.div_ceil(total_nb).min(3).min(chunks);
+        while d > 1 && !chunks.is_multiple_of(d) {
+            d -= 1;
+        }
+        d.max(1)
+    };
     let kernel = FastMmMulti {
         count: take as u8,
         m: first.m,
         ns,
         k: first.k,
+        ks,
         wide,
         x_bf16: first.x_bf16,
         y_bf16: false,
@@ -252,6 +277,11 @@ pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mut draft = Draft::new(kernel, reads, first.m * ns[0]);
     for &(t, _, n) in &group[1..] {
         draft = draft.also(t, first.m * n);
+    }
+    if ks > 1 {
+        draft = draft
+            .scratch(ks * first.m * total_nb * 16)
+            .counters(total_nb);
     }
     Some(vec![draft])
 }
