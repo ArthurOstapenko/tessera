@@ -104,6 +104,21 @@ pub struct Kernels<T> {
     made: HashMap<String, T>,
     /// With whether each was generated.
     known: HashMap<String, (T, bool)>,
+    /// Generated texts that `pending` made, by the key of `made`.
+    texts: HashMap<String, String>,
+}
+
+/// One kernel the device builds.
+#[derive(Clone, Copy)]
+pub enum Job<'a> {
+    Fixed {
+        text: &'static str,
+        entry: &'static str,
+    },
+    Made {
+        text: &'a str,
+        entry: &'a str,
+    },
 }
 
 impl<T> Default for Kernels<T> {
@@ -111,6 +126,7 @@ impl<T> Default for Kernels<T> {
         Self {
             made: HashMap::new(),
             known: HashMap::new(),
+            texts: HashMap::new(),
         }
     }
 }
@@ -118,6 +134,50 @@ impl<T> Default for Kernels<T> {
 impl<T> Kernels<T> {
     pub fn is_empty(&self) -> bool {
         self.made.is_empty() && self.known.is_empty()
+    }
+}
+
+impl<T> Kernels<T> {
+    /// Counts distinct kernels of `steps` that need a build.
+    pub fn pending(
+        &mut self,
+        steps: &[Step],
+        backend: Backend,
+        ready: impl Fn(Job<'_>) -> bool,
+    ) -> usize {
+        let mut seen = HashSet::new();
+        let mut count = 0;
+        for step in steps {
+            let (_, hash) = step.kernel.identity();
+            let key = format!("{:?}@{hash:016x}", step.kernel);
+            if self.known.contains_key(&key) {
+                continue;
+            }
+            let source = step.kernel.source();
+            let fresh = match source {
+                Source::Fixed { .. } => {
+                    let (text, entry) = fixed_text(&source, backend).unwrap_or_default();
+                    let job = Job::Fixed { text, entry };
+                    seen.insert((text.as_ptr() as usize, entry)) && !ready(job)
+                }
+                Source::Made(body) => {
+                    let at = format!("{}/{}/{hash:016x}", body.entry, group(step));
+                    if self.made.contains_key(&at) || self.texts.contains_key(&at) {
+                        continue;
+                    }
+                    let text = body.text().bounded(Dialect::of(backend), Some(group(step)));
+                    let job = Job::Made {
+                        text: &text,
+                        entry: &body.entry,
+                    };
+                    let fresh = !ready(job);
+                    self.texts.insert(at, text);
+                    fresh
+                }
+            };
+            count += usize::from(fresh);
+        }
+        count
     }
 }
 
@@ -148,7 +208,9 @@ impl<T: Clone> Kernels<T> {
                 match self.made.get(&at) {
                     Some(compiled) => (compiled.clone(), true),
                     None => {
-                        let text = body.text().bounded(Dialect::of(backend), Some(group));
+                        let text = self.texts.remove(&at).unwrap_or_else(|| {
+                            body.text().bounded(Dialect::of(backend), Some(group))
+                        });
                         let compiled = made(&text, &body.entry)?;
                         self.made.insert(at, compiled.clone());
                         (compiled, true)

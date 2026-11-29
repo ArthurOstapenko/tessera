@@ -278,26 +278,42 @@ impl Api for Runtime {
         flags: &[&str],
     ) -> Result<Vec<u8>, Error> {
         ctx.set_current()?;
-        let arch = ctx.arch();
-        let compiler = hip::HIPRTC.version_tag();
-        let unit = match name.is_empty() {
-            true => "kernel.hip".into(),
-            false if name.contains('.') => name.to_string(),
-            false => format!("{name}.hip"),
-        };
-        let mut opts = vec!["-std=c++17"];
-        opts.extend_from_slice(flags);
-        // Without --offload-arch, hiprtc targets the current device.
-        let key = cache::CacheKey {
-            backend: "rocm",
-            compiler: &compiler,
-            arch: &arch,
-            unit: &unit,
-            base: &opts,
-            source,
-        };
-        cache::current().load_or(key, "hsaco", |opts| {
-            hip::HIPRTC.compile(&unit, source, opts)
+        with_key(ctx, name, source, flags, |key, unit| {
+            cache::current().load_or(key, "hsaco", |opts| hip::HIPRTC.compile(unit, source, opts))
         })
     }
+
+    fn cached(ctx: &Context, name: &str, source: &str) -> bool {
+        with_key(ctx, name, source, &[], |key, _| {
+            cache::current().has(key, "hsaco")
+        })
+    }
+}
+
+fn with_key<T>(
+    ctx: &Context,
+    name: &str,
+    source: &str,
+    flags: &[&str],
+    then: impl FnOnce(cache::CacheKey<'_>, &str) -> T,
+) -> T {
+    let arch = ctx.arch();
+    let compiler = hip::HIPRTC.version_tag();
+    let unit = match name.is_empty() {
+        true => "kernel.hip".into(),
+        false if name.contains('.') => name.to_string(),
+        false => format!("{name}.hip"),
+    };
+    let mut opts = vec!["-std=c++17"];
+    opts.extend_from_slice(flags);
+    // Without --offload-arch, hiprtc targets the current device.
+    let key = cache::CacheKey {
+        backend: "rocm",
+        compiler: &compiler,
+        arch: &arch,
+        unit: &unit,
+        base: &opts,
+        source,
+    };
+    then(key, &unit)
 }

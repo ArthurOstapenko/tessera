@@ -354,6 +354,11 @@ impl Api for Driver {
             compile_ptx_with(&target, name, source, flags)
         }
     }
+
+    fn cached(ctx: &Context, name: &str, source: &str) -> bool {
+        let (major, minor) = ctx.compute_capability();
+        image_cached(&format!("sm_{major}{minor}"), name, source, &[])
+    }
 }
 
 /// Normalizes a target string to `compute_XY[a|f]` for NVRTC PTX output.
@@ -373,14 +378,13 @@ pub fn nvrtc_version() -> Option<(i32, i32)> {
     driver::NVRTC.version()
 }
 
-fn compile_cached(
+fn with_key<T>(
     arch: &str,
-    ext: &str,
     name: &str,
     source: &str,
     extra: &[&str],
-    build: impl FnOnce(&str, &str, &[&str]) -> Result<Vec<u8>, Error>,
-) -> Result<Vec<u8>, Error> {
+    then: impl FnOnce(cache::CacheKey<'_>, &str) -> T,
+) -> T {
     let gpu_arch = format!("--gpu-architecture={arch}");
     let mut opts = vec![gpu_arch.as_str(), "--std=c++17", "--diag-suppress=177"];
     opts.extend_from_slice(extra);
@@ -398,7 +402,34 @@ fn compile_cached(
         base: &opts,
         source,
     };
-    cache::current().load_or(key, ext, |opts| build(&unit, source, opts))
+    then(key, &unit)
+}
+
+fn compile_cached(
+    arch: &str,
+    ext: &str,
+    name: &str,
+    source: &str,
+    extra: &[&str],
+    build: impl FnOnce(&str, &str, &[&str]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    with_key(arch, name, source, extra, |key, unit| {
+        cache::current().load_or(key, ext, |opts| build(unit, source, opts))
+    })
+}
+
+/// Whether `compile_with` would find its image on disk.
+fn image_cached(target: &str, name: &str, source: &str, flags: &[&str]) -> bool {
+    let (arch, ext) = match driver::NVRTC.has_cubin() {
+        true => (sm_arch(target), "cubin"),
+        false => (compute_arch(target), "ptx"),
+    };
+    let Ok(arch) = arch else {
+        return false;
+    };
+    with_key(&arch, name, source, flags, |key, _| {
+        cache::current().has(key, ext)
+    })
 }
 
 /// Compiles CUDA `source` to PTX with extra NVRTC flags.

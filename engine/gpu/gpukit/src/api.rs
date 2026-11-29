@@ -222,6 +222,10 @@ pub trait Api: Sync + Sized + 'static {
     }
     /// A loadable image of `source` for this device.
     fn compile(ctx: &Context<Self>, name: &str, source: &str) -> Result<Vec<u8>, Error>;
+    /// Whether `compile` would find its image on disk.
+    fn cached(_ctx: &Context<Self>, _name: &str, _source: &str) -> bool {
+        false
+    }
     /// Compiles `source` with extra compiler flags.
     fn compile_with(
         ctx: &Context<Self>,

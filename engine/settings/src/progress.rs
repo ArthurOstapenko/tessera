@@ -81,11 +81,31 @@ pub trait Report: Send + Sync {
     }
 }
 
+/// The step that top-level steps nest under while it runs.
+#[derive(Default)]
+pub struct Scope(AtomicU64);
+
+impl Scope {
+    /// New top-level steps nest under `step` until `clear`.
+    pub fn enter(&self, step: &Step) {
+        self.0.store(step.id, Ordering::Relaxed);
+    }
+
+    pub fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+
+    fn current(&self) -> Option<u64> {
+        Some(self.0.load(Ordering::Relaxed)).filter(|&id| id != 0)
+    }
+}
+
 /// Where new steps report. The default reports nowhere.
 #[derive(Clone, Default)]
 pub struct Progress {
     to: Option<Arc<dyn Report>>,
     parent: Option<u64>,
+    scope: Option<Arc<Scope>>,
 }
 
 impl Progress {
@@ -93,6 +113,15 @@ impl Progress {
         Self {
             to: Some(to),
             parent: None,
+            scope: None,
+        }
+    }
+
+    /// This, with top-level steps nesting under `scope`'s step.
+    pub fn within(&self, scope: Arc<Scope>) -> Self {
+        Self {
+            scope: Some(scope),
+            ..self.clone()
         }
     }
 
@@ -104,7 +133,7 @@ impl Progress {
         };
         Self {
             to: Some(to),
-            parent: self.parent,
+            ..self.clone()
         }
     }
 
@@ -119,8 +148,8 @@ impl Progress {
     /// The same sink, with new steps at the top.
     pub fn root(&self) -> Self {
         Self {
-            to: self.to.clone(),
             parent: None,
+            ..self.clone()
         }
     }
 
@@ -134,7 +163,7 @@ impl Progress {
         let step = Step {
             to: self.to.clone(),
             id: NEXT.fetch_add(1, Ordering::Relaxed),
-            parent: self.parent,
+            parent: self.parent.or_else(|| self.scope.as_ref()?.current()),
             name: Mutex::new(name.into()),
             unit,
             done: AtomicU64::new(0),
@@ -167,6 +196,7 @@ impl Step {
         Progress {
             to: self.to.clone(),
             parent: Some(self.id),
+            scope: None,
         }
     }
 

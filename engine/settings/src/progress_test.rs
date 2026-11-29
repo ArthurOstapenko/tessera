@@ -1,4 +1,4 @@
-use crate::progress::{Open, Progress, State, Unit};
+use crate::progress::{Open, Progress, Scope, State, Unit};
 use std::sync::Arc;
 
 #[test]
@@ -30,4 +30,20 @@ fn amount_reads_as_words() {
     let event = &open.steps()[0];
     assert_eq!(event.amount(), "1.2 GB/4.0 GB");
     assert_eq!(event.fraction(), Some(0.3));
+}
+
+#[test]
+fn scope_nests_root_steps() {
+    let open = Arc::new(Open::default());
+    let scope = Arc::new(Scope::default());
+    let progress = Progress::new(open.clone()).within(scope.clone());
+    let pick = progress.step("pick", Unit::Items, None);
+    scope.enter(&pick);
+    let build = progress.root().step("build", Unit::Items, None);
+    scope.clear();
+    let after = progress.root().step("after", Unit::Items, None);
+    let steps = open.steps();
+    assert_eq!(steps[1].parent, Some(steps[0].id));
+    assert_eq!(steps[2].parent, None);
+    drop((build, after));
 }

@@ -4,8 +4,9 @@ use super::{ENTRIES, Entry, Print, describe, load, model};
 use crate::source::{self, Source, Stop, kind};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal};
+use std::sync::Arc;
 use tessera_chat::{FunctionCall, Message, ToolCall};
-use tessera_engine::progress::Unit;
+use tessera_engine::progress::{Progress, Scope, Unit};
 use tessera_frontend_settings::{KNOBS, knob_var};
 use tessera_recipe::{Catalog, Recipe};
 use tessera_serve::{Model, Slot};
@@ -306,6 +307,10 @@ pub fn chat(args: &[String]) -> Result<(), Stop> {
 /// The default model, the chat so far, and settings.
 struct Session {
     slot: Slot,
+    /// One sink for load, picks and kernel builds.
+    progress: Progress,
+    /// Where kernel builds nest while a command is picked.
+    scope: Arc<Scope>,
     max_tokens: Option<usize>,
     yes: bool,
     token: Option<String>,
@@ -315,13 +320,17 @@ struct Session {
 
 impl Session {
     fn open(max_tokens: Option<usize>, yes: bool) -> Result<Self, Stop> {
-        let source = Source::open_or_kind(None, None, Print::default().progress())?;
+        let scope = Arc::new(Scope::default());
+        let progress = Print::default().progress().within(scope.clone());
+        let source = Source::open_or_kind(None, None, progress.clone())?;
         let switches: &[String] = if GUIDED { &["--guided".into()] } else { &[] };
         let mut options = source.options(switches)?;
         options.slots = 1;
         options.warm = false;
         Ok(Session {
             slot: load(options)?,
+            progress,
+            scope,
             max_tokens,
             yes,
             token: source.token.clone(),
@@ -334,10 +343,12 @@ impl Session {
     fn turn(&mut self, request: &str) -> Result<(), Stop> {
         let pick = match GUIDED {
             true => {
-                let step = crate::progress::stderr().step("pick a command", Unit::Items, None);
-                let pick = pick(model(&self.slot), self.max_tokens, request)?;
+                let step = self.progress.step("pick a command", Unit::Items, None);
+                self.scope.enter(&step);
+                let pick = pick(model(&self.slot), self.max_tokens, request);
+                self.scope.clear();
                 step.finish();
-                pick
+                pick?
             }
             false => json!({ "tool": "reply" }),
         };

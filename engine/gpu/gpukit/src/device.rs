@@ -100,6 +100,10 @@ pub trait Device: Clone + Send + Sync + 'static {
         self.upload(dst, &tmp)
     }
     fn compile(&self, source: &str, entry: &str) -> Result<Self::Kernel, Error>;
+    /// Whether `compile` would load a stored image.
+    fn image_cached(&self, _source: &str, _entry: &str) -> bool {
+        false
+    }
     /// Compiles `source` with extra backend compiler flags.
     fn compile_with(
         &self,
@@ -352,6 +356,27 @@ pub fn cached_prefixed<D: Device>(
         true => c.compile(source, entry),
         false => c.compile(&format!("{prefix}{source}"), entry),
     })
+}
+
+/// Whether `cached_prefixed` would skip the compiler for these inputs.
+pub fn source_ready<D: Device>(
+    prefix: &'static str,
+    source: &'static str,
+    entry: &'static str,
+) -> bool {
+    let pkey = match prefix.is_empty() {
+        true => (0, 0),
+        false => (prefix.as_ptr() as usize, prefix.len()),
+    };
+    let key = (pkey, (source.as_ptr() as usize, source.len()), entry);
+    let map = D::caches().sources.get_or_init(Default::default);
+    if map.lock().unwrap().contains_key(&key) {
+        return true;
+    }
+    match cached_context::<D>() {
+        Ok(ctx) => ctx.image_cached(&format!("{prefix}{source}"), entry),
+        Err(_) => false,
+    }
 }
 
 /// A device allocation, freed on drop.

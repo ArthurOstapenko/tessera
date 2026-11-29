@@ -510,6 +510,10 @@ impl<A: Api> Device for Context<A> {
         self.compile_kernel(source, entry)
     }
 
+    fn image_cached(&self, source: &str, entry: &str) -> bool {
+        A::cached(self, entry, source)
+    }
+
     fn compile_with(&self, source: &str, entry: &str, flags: &[&str]) -> Result<Kernel<A>, Error> {
         self.compile_kernel_with(source, entry, flags)
     }
