@@ -205,8 +205,26 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
         }
     };
     let z_chunks = if prefill { 0 } else { chunks };
-    let ks1_want = r.knob(NAME, "ks1").unwrap_or(if rows == 1 { 8 } else { 4 });
-    let ns2_want = r.knob(NAME, "ns2").unwrap_or(if rows == 1 { 8 } else { 3 });
+    let ks1_want = r.knob(NAME, "ks1").unwrap_or_else(|| {
+        if rows == 1 {
+            8
+        } else if rows <= 16 {
+            64usize.div_ceil(chunks * 2).max(4)
+        } else {
+            4
+        }
+    });
+    let ns2_want = r.knob(NAME, "ns2").unwrap_or_else(|| {
+        if rows == 1 {
+            96usize.div_ceil(chunks).max(8)
+        } else if rows <= 8 {
+            96usize.div_ceil(chunks).clamp(3, 24)
+        } else if rows <= 16 {
+            64usize.div_ceil(chunks).clamp(3, 16)
+        } else {
+            48usize.div_ceil(chunks).clamp(3, 12)
+        }
+    });
     let ks1 = split_dim(ibs, ks1_want);
     let ns2 = split_dim(ibs, ns2_want);
     let n_sh = rows.div_ceil(slot_cap);
@@ -219,7 +237,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     let total_slots = n_sh + max_routed;
     let max_col = rows.min(8);
     let pf64_rows = r.knob(NAME, "route_pf64_rows").unwrap_or(512);
-    let use_gemv = rows <= 4 && bf16 == 1 && experts % 2 == 0 && hidden % 8 == 0;
+    let use_gemv = rows <= 8 && bf16 == 1 && experts % 2 == 0 && hidden % 8 == 0;
     let route_kernel = if use_gemv && count <= 256 {
         ROUTE_GEMV
     } else {
@@ -486,8 +504,8 @@ tessera_guest::exports! {
     knobs: [
         (NAME, "prefill", 0, 2048),
         (NAME, "slot_cap", 8, 64),
-        (NAME, "ks1", 1, 16),
-        (NAME, "ns2", 1, 16),
+        (NAME, "ks1", 1, 48),
+        (NAME, "ns2", 1, 48),
         (NAME, "rks", 1, 32),
         (NAME, "route_pf64_rows", 64, 2048),
         (NAME, "max_rows", 1, 2048),

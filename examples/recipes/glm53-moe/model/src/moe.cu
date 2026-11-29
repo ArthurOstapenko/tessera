@@ -95,7 +95,7 @@ extern "C" __global__ __launch_bounds__(256, ROUTE_MIN_BLOCKS) void glm53_route(
   __shared__ u32 is_last;
   float* scores = plan_out + SCORES_OFF;
   u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-  bool use_gemv = rows <= 4u && bf16 && (experts & 1u) == 0u && (hidden & 7u) == 0u;
+  bool use_gemv = rows <= 8u && bf16 && (experts & 1u) == 0u && (hidden & 7u) == 0u;
   bool use_pf_bf = rows >= 64u && bf16 && experts == 256u && picks == PICKS && (hidden & 63u) == 0u;
   bool use_pf = !use_pf_bf && rows >= 64u && (experts & 63u) == 0u && (hidden & 31u) == 0u;
   bool use_tc = !use_gemv && !use_pf_bf && !use_pf && rows > 1u && (experts & 15u) == 0u && (hidden & 255u) == 0u;
@@ -168,7 +168,7 @@ extern "C" __global__ __launch_bounds__(256, ROUTE_MIN_BLOCKS) void glm53_route(
              use_pf_bf, GLM53_SLOT_CAP);
 }
 
-// Low-smem decode router for 1..4 rows with bf16 weights.
+// Low-smem decode router for 1..8 rows with bf16 weights.
 extern "C" __global__ __launch_bounds__(256, ROUTE_GEMV_MIN_BLOCKS) void glm53_route_gemv(
     const float* x, const void* router, const float* bias, float* plan_out,
     u32 rows, u32 hidden, u32 experts, u32 bf16, u32 picks, u32 first, u32 count) {

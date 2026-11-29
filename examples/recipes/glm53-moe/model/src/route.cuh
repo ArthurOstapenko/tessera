@@ -120,8 +120,9 @@ static __device__ inline void stage_x_bf16(
   *reinterpret_cast<uint2*>(dst_h) = hi; *reinterpret_cast<uint2*>(dst_l) = lo;
 }
 
-// Streaming 8-BF16 router GEMV, 1..4 rows, 2 experts/CTA.
-static __device__ __noinline__ void route_gemv(
+// Streaming 8-BF16 router GEMV, 1..MAX_R rows, 2 experts/CTA.
+template <u32 MAX_R>
+static __device__ __noinline__ void route_gemv_rows(
     const float* x, const u16* router, float* scores, float wsum[2][8][8],
     u32 rows, u32 hidden, u32 experts) {
   u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, grp = warp >> 2u, gw = warp & 3u, e = blockIdx.x * 2u + grp;
@@ -129,7 +130,7 @@ static __device__ __noinline__ void route_gemv(
     bool aligned = (reinterpret_cast<u64>(router) & 15ull) == 0ull;
     const u16* wr = router + (u64)e * hidden;
     u32 stid = (gw << 5u) | lane;
-    float acc[4] = {};
+    float acc[MAX_R] = {};
     for (u32 i = stid << 3u; i < hidden; i += 1024u) {
       uint4 h = load_bf16x8(wr + i, aligned);
       float w0 = __uint_as_float(h.x << 16u), w1 = __uint_as_float(h.x & 0xFFFF0000u);
@@ -137,16 +138,17 @@ static __device__ __noinline__ void route_gemv(
       float w4 = __uint_as_float(h.z << 16u), w5 = __uint_as_float(h.z & 0xFFFF0000u);
       float w6 = __uint_as_float(h.w << 16u), w7 = __uint_as_float(h.w & 0xFFFF0000u);
 #pragma unroll
-      for (u32 r = 0u; r < 4u; r++) {
+      for (u32 r = 0u; r < MAX_R; r++) {
         if (r >= rows) break;
         const float* xr = x + (u64)r * hidden + i;
-        float4 x0 = *reinterpret_cast<const float4*>(xr), x1 = *reinterpret_cast<const float4*>(xr + 4u);
+        float4 x0 = __ldg(reinterpret_cast<const float4*>(xr));
+        float4 x1 = __ldg(reinterpret_cast<const float4*>(xr + 4u));
         acc[r] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x0.z, fmaf(w3, x0.w, acc[r]))));
         acc[r] = fmaf(w4, x1.x, fmaf(w5, x1.y, fmaf(w6, x1.z, fmaf(w7, x1.w, acc[r]))));
       }
     }
 #pragma unroll
-    for (u32 r = 0u; r < 4u; r++) {
+    for (u32 r = 0u; r < MAX_R; r++) {
       if (r >= rows) break;
       for (u32 off = 16u; off > 0u; off >>= 1u) acc[r] += __shfl_xor_sync(0xFFFFFFFFu, acc[r], off);
       if (lane == 0u) wsum[grp][r][gw] = acc[r];
@@ -156,6 +158,13 @@ static __device__ __noinline__ void route_gemv(
   if (e < experts && lane < rows && gw == 0u) {
     scores[(u64)lane * experts + e] = sigmoid(wsum[grp][lane][0] + wsum[grp][lane][1] + wsum[grp][lane][2] + wsum[grp][lane][3]);
   }
+}
+
+static __device__ inline void route_gemv(
+    const float* x, const u16* router, float* scores, float wsum[2][8][8],
+    u32 rows, u32 hidden, u32 experts) {
+  if (rows <= 4u) route_gemv_rows<4u>(x, router, scores, wsum, rows, hidden, experts);
+  else route_gemv_rows<8u>(x, router, scores, wsum, rows, hidden, experts);
 }
 
 static __device__ inline void load_w_tf32(
