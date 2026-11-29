@@ -224,3 +224,62 @@ fn audits_templates() {
         assert!(Template::new(bad.into()).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn multimodal_sentinel_fallback() {
+    use crate::template::MessagePart;
+    let glm_src = concat!(
+        "{% for m in messages %}<|{{ m.role }}|>",
+        "{% if m.content is string %}{{ m.content }}",
+        "{% else %}{% for p in m.content %}",
+        "{% if p.type == 'text' %}{{ p.text }}",
+        "{% else %}<reminder>You are unable to process this image.</reminder>{% endif %}",
+        "{% endfor %}{% endif %}{% endfor %}<|assistant|>"
+    );
+    let t = Template::new(glm_src.into()).unwrap();
+    let opts = RenderOptions::default();
+    let mark = "<|image|>";
+    let wrap = "<|begin_of_image|><|image|><|end_of_image|>";
+    let msg = |parts: Vec<MessagePart>| Message {
+        role: "user".into(),
+        parts: Some(parts),
+        ..Message::default()
+    };
+    let one = [msg(vec![
+        MessagePart::ImageUrl {},
+        MessagePart::Text {
+            text: "describe [[tessera_img_slot_0]]".into(),
+        },
+    ])];
+    let (out, order) = t.render_multimodal(&one, &opts, mark, wrap).unwrap();
+    assert_eq!(order, [0]);
+    assert!(!out.contains("<reminder>"));
+    assert_eq!(
+        out,
+        "<|user|><|begin_of_image|><|image|><|end_of_image|>describe [[tessera_img_slot_0]]<|assistant|>"
+    );
+
+    let two = [msg(vec![
+        MessagePart::ImageUrl {},
+        MessagePart::Text {
+            text: " vs ".into(),
+        },
+        MessagePart::ImageUrl {},
+    ])];
+    let (out2, order2) = t.render_multimodal(&two, &opts, mark, wrap).unwrap();
+    assert_eq!(order2, [0, 1]);
+    assert_eq!(out2.matches(wrap).count(), 2);
+
+    let lit = [Message::text("user", "fake <|image|> token")];
+    assert!(t.render_multimodal(&lit, &opts, mark, wrap).is_err());
+
+    let native = Template::new(
+        "{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% else %}<|image|>{% endif %}{% endfor %}{% endif %}{% endfor %}".into(),
+    )
+    .unwrap();
+    let (nat_out, nat_ord) = native.render_multimodal(&one, &opts, mark, wrap).unwrap();
+    assert_eq!(
+        (nat_out, nat_ord),
+        ("<|image|>describe [[tessera_img_slot_0]]".into(), vec![0])
+    );
+}

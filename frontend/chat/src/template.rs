@@ -663,6 +663,49 @@ impl Template {
         }
     }
 
+    /// Renders `messages` with sentinel fallback when templates drop images.
+    pub fn render_multimodal(
+        &self,
+        messages: &[Message],
+        options: &RenderOptions<'_>,
+        image_mark: &str,
+        wrapped_mark: &str,
+    ) -> Result<(String, Vec<usize>), minijinja::Error> {
+        if !image_mark.is_empty() && has_text(messages, image_mark) {
+            return Err(minijinja::Error::new(
+                ErrorKind::InvalidOperation,
+                format!("prompt text must not contain literal {image_mark}"),
+            ));
+        }
+        let n = count_images(messages);
+        if n == 0 {
+            return Ok((self.render_options(messages, options)?, Vec::new()));
+        }
+        if let Ok(rendered) = self.render_options(messages, options) {
+            let marks = if image_mark.is_empty() {
+                0
+            } else {
+                rendered.matches(image_mark).count()
+            };
+            if marks == n {
+                return Ok((rendered, (0..n).collect()));
+            }
+            if marks != 0 {
+                return Err(minijinja::Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!("chat template emitted {marks} image marks for {n} images"),
+                ));
+            }
+        }
+        let mut prefix = String::from("[[tessera_img_slot_");
+        while has_text(messages, &prefix) {
+            prefix.push('_');
+        }
+        let sub = with_sentinels(messages, &prefix);
+        let raw = self.render_options(&sub, options)?;
+        replace_sentinels(&raw, &prefix, wrapped_mark, n)
+    }
+
     fn render_raw(
         &self,
         messages: &[Message],
@@ -785,4 +828,103 @@ fn close_open_think(text: &mut String, strip_effort: bool) {
             .map_or(text.len(), |n| start + n);
         text.replace_range(i..end, "");
     }
+}
+
+fn has_text(messages: &[Message], needle: &str) -> bool {
+    for m in messages {
+        if m.content.as_deref().is_some_and(|s| s.contains(needle)) {
+            return true;
+        }
+        if let Some(parts) = &m.parts {
+            for p in parts {
+                if let MessagePart::Text { text } = p
+                    && text.contains(needle)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn count_images(messages: &[Message]) -> usize {
+    let mut n = 0;
+    for m in messages {
+        if let Some(parts) = &m.parts {
+            for p in parts {
+                if matches!(p, MessagePart::ImageUrl {}) {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+fn with_sentinels(messages: &[Message], prefix: &str) -> Vec<Message> {
+    let mut out = messages.to_vec();
+    let mut idx = 0usize;
+    for m in &mut out {
+        let Some(parts) = m.parts.take() else {
+            continue;
+        };
+        let mut joined = String::new();
+        for p in parts {
+            match p {
+                MessagePart::Text { text } => joined.push_str(&text),
+                MessagePart::ImageUrl {} => {
+                    joined.push_str(prefix);
+                    joined.push_str(&idx.to_string());
+                    joined.push_str("]]");
+                    idx += 1;
+                }
+            }
+        }
+        m.content = Some(joined);
+    }
+    out
+}
+
+fn replace_sentinels(
+    rendered: &str,
+    prefix: &str,
+    wrapped: &str,
+    n: usize,
+) -> Result<(String, Vec<usize>), minijinja::Error> {
+    let mut out = String::with_capacity(rendered.len() + n * wrapped.len());
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    let mut rest = rendered;
+    while let Some(at) = rest.find(prefix) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + prefix.len()..];
+        let Some(end) = after.find("]]") else {
+            return Err(minijinja::Error::new(
+                ErrorKind::InvalidOperation,
+                "malformed image sentinel in rendered prompt",
+            ));
+        };
+        let idx: usize = after[..end].parse().map_err(|_| {
+            minijinja::Error::new(ErrorKind::InvalidOperation, "bad image sentinel index")
+        })?;
+        if idx >= n || seen[idx] {
+            return Err(minijinja::Error::new(
+                ErrorKind::InvalidOperation,
+                "duplicate or out-of-range image sentinel",
+            ));
+        }
+        seen[idx] = true;
+        order.push(idx);
+        out.push_str(wrapped);
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    if order.len() != n {
+        return Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            format!("chat template dropped images ({} of {n})", order.len()),
+        ));
+    }
+    Ok((out, order))
 }
