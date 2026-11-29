@@ -120,6 +120,19 @@ static __device__ inline void stage_x_bf16(
   *reinterpret_cast<uint2*>(dst_h) = hi; *reinterpret_cast<uint2*>(dst_l) = lo;
 }
 
+template <u32 MAX_R>
+static __device__ __forceinline__ void route_gemv_half(
+    const float* x, u32 rows, u32 hidden, u32 col, u32 lo, u32 hi, float acc[MAX_R]) {
+  float w0 = __uint_as_float(lo << 16u), w1 = __uint_as_float(lo & 0xFFFF0000u);
+  float w2 = __uint_as_float(hi << 16u), w3 = __uint_as_float(hi & 0xFFFF0000u);
+#pragma unroll
+  for (u32 r = 0u; r < MAX_R; r++) {
+    if (r >= rows) break;
+    float4 xv = __ldg(reinterpret_cast<const float4*>(x + (u64)r * hidden + col));
+    acc[r] = fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, fmaf(w3, xv.w, acc[r]))));
+  }
+}
+
 // Streaming 8-BF16 router GEMV, 1..MAX_R rows, 2 experts/CTA.
 template <u32 MAX_R>
 static __device__ __noinline__ void route_gemv_rows(
@@ -133,18 +146,23 @@ static __device__ __noinline__ void route_gemv_rows(
     float acc[MAX_R] = {};
     for (u32 i = stid << 3u; i < hidden; i += 1024u) {
       uint4 h = load_bf16x8(wr + i, aligned);
-      float w0 = __uint_as_float(h.x << 16u), w1 = __uint_as_float(h.x & 0xFFFF0000u);
-      float w2 = __uint_as_float(h.y << 16u), w3 = __uint_as_float(h.y & 0xFFFF0000u);
-      float w4 = __uint_as_float(h.z << 16u), w5 = __uint_as_float(h.z & 0xFFFF0000u);
-      float w6 = __uint_as_float(h.w << 16u), w7 = __uint_as_float(h.w & 0xFFFF0000u);
+      if constexpr (MAX_R > 4u) {
+        route_gemv_half<MAX_R>(x, rows, hidden, i, h.x, h.y, acc);
+        route_gemv_half<MAX_R>(x, rows, hidden, i + 4u, h.z, h.w, acc);
+      } else {
+        float w0 = __uint_as_float(h.x << 16u), w1 = __uint_as_float(h.x & 0xFFFF0000u);
+        float w2 = __uint_as_float(h.y << 16u), w3 = __uint_as_float(h.y & 0xFFFF0000u);
+        float w4 = __uint_as_float(h.z << 16u), w5 = __uint_as_float(h.z & 0xFFFF0000u);
+        float w6 = __uint_as_float(h.w << 16u), w7 = __uint_as_float(h.w & 0xFFFF0000u);
 #pragma unroll
-      for (u32 r = 0u; r < MAX_R; r++) {
-        if (r >= rows) break;
-        const float* xr = x + (u64)r * hidden + i;
-        float4 x0 = __ldg(reinterpret_cast<const float4*>(xr));
-        float4 x1 = __ldg(reinterpret_cast<const float4*>(xr + 4u));
-        acc[r] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x0.z, fmaf(w3, x0.w, acc[r]))));
-        acc[r] = fmaf(w4, x1.x, fmaf(w5, x1.y, fmaf(w6, x1.z, fmaf(w7, x1.w, acc[r]))));
+        for (u32 r = 0u; r < MAX_R; r++) {
+          if (r >= rows) break;
+          const float* xr = x + (u64)r * hidden + i;
+          float4 x0 = __ldg(reinterpret_cast<const float4*>(xr));
+          float4 x1 = __ldg(reinterpret_cast<const float4*>(xr + 4u));
+          acc[r] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x0.z, fmaf(w3, x0.w, acc[r]))));
+          acc[r] = fmaf(w4, x1.x, fmaf(w5, x1.y, fmaf(w6, x1.z, fmaf(w7, x1.w, acc[r]))));
+        }
       }
     }
 #pragma unroll
