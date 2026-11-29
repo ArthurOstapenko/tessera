@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.4.9](https://github.com/kindlingai/tessera/compare/v0.4.8...v0.4.9) (2026-11-29)
+
+
+### Features
+
+* **cli:** route model requests through the model catalog ([#1158](https://github.com/kindlingai/tessera/issues/1158)) ([b8d0133](https://github.com/kindlingai/tessera/commit/b8d013361cf67a3e38fb80e2bcde28e2713db33f))
+
+
+### Bug Fixes
+
+* **checkpoint:** harden pickle, zip, GGUF layout, and chat template loading ([#1161](https://github.com/kindlingai/tessera/issues/1161)) ([b43d3de](https://github.com/kindlingai/tessera/commit/b43d3dee3365a60241fb56b93e8298d9a79af374))
+* **cli:** refuse a picked command without a terminal unless --yes ([#1156](https://github.com/kindlingai/tessera/issues/1156)) ([897d5d3](https://github.com/kindlingai/tessera/commit/897d5d38c7061293a2c9815240e4398dea522687))
+
+
+### Performance
+
+* **attention:** fuse DFlash2 grouped causal convolution into one kernel ([#1153](https://github.com/kindlingai/tessera/issues/1153)) ([f4f4004](https://github.com/kindlingai/tessera/commit/f4f4004a13517cb7bc5b4b3de892d57cb8001a0d))
+* **device-rules:** add ROCm WMMA flash_sunk_rocm prefill attention with fused rel_proj ([#1063](https://github.com/kindlingai/tessera/issues/1063)) ([406c441](https://github.com/kindlingai/tessera/commit/406c441ba22e68940f5686f1dc3d884ed657c459))
+* **engine:** adopt exact-tail slots in place for stateful prefix reuse ([#1164](https://github.com/kindlingai/tessera/issues/1164)) ([f2d2137](https://github.com/kindlingai/tessera/commit/f2d2137a84d76d9e297dbf66a9b92101128822aa))
+* **metal-linear:** add Split-K to block_metal MMA decode ([#1162](https://github.com/kindlingai/tessera/issues/1162)) ([3d0b5de](https://github.com/kindlingai/tessera/commit/3d0b5deaeeb0d4908864e2ac3a90c66f8c4eba25))
+* **rocm-linear:** add grouped-expert ROCm WMMA prefill for picked trellis MoE ([#1062](https://github.com/kindlingai/tessera/issues/1062)) ([39e0689](https://github.com/kindlingai/tessera/commit/39e0689cea2b1b7b8d682fa55fa4f5f44396fa2c))
+
 ## [0.4.8](https://github.com/kindlingai/tessera/compare/v0.4.7...v0.4.8) (2026-11-29)
 
 
