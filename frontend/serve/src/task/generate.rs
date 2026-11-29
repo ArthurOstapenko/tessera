@@ -320,10 +320,8 @@ pub(super) fn check_lowering(
             }
             Ok(fell)
         })?;
-        if fell && !o.allow_failed_lowering {
-            return Err(
-                "lowering fell off fast path - pass --allow-failed-lowering to boot".into(),
-            );
+        if fell && o.require_fast_path {
+            return Err("lowering fell off fast path and --require-fast-path is set".into());
         }
     }
     let decode = warm_rows(o.slots, extra_rows);

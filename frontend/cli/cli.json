@@ -154,7 +154,7 @@
           "takes": false
         },
         {
-          "flag": "--allow-failed-lowering",
+          "flag": "--require-fast-path",
           "takes": false
         },
         {

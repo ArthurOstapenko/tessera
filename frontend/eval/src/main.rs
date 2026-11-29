@@ -15,7 +15,7 @@ use tessera_engine::{Engine, Pins, PleStore, Recipe, Row, Steps};
 /// Anything that stops a run.
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
-const USAGE: &str = "usage: tessera-eval --model <path> [--recipe <json>] [--require-favored] [--explain-lowering] [--allow-failed-lowering] [--allow-weight-streaming] [--m <list>] [--new <n>] \
+const USAGE: &str = "usage: tessera-eval --model <path> [--recipe <json>] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--m <list>] [--new <n>] \
 [--prompt <text>] [--reference <dir>] [--context <rows>] [--slices <json>] \
 [--embed <texts.json> [--vectors <file>]] [--embed-bench <list>] [--warmup <n>] [--iters <n>] [--dimensions <n>] [--forward <texts.json>]";
 
@@ -64,8 +64,8 @@ struct Args {
     require_favored: bool,
     /// Print top slow or unfused lowering sites on boot.
     explain_lowering: bool,
-    /// Run although lowering fell off the fast path.
-    allow_failed_lowering: bool,
+    /// Refuse to run when lowering falls off the fast path.
+    require_fast_path: bool,
     /// Weights may page from the host.
     allow_weight_streaming: bool,
 }
@@ -90,7 +90,7 @@ fn args() -> Option<Args> {
         forward: None,
         require_favored: false,
         explain_lowering: false,
-        allow_failed_lowering: false,
+        require_fast_path: false,
         allow_weight_streaming: false,
     };
     let mut given = std::env::args().skip(1);
@@ -103,8 +103,8 @@ fn args() -> Option<Args> {
             args.explain_lowering = true;
             continue;
         }
-        if flag == "--allow-failed-lowering" {
-            args.allow_failed_lowering = true;
+        if flag == "--require-fast-path" {
+            args.require_fast_path = true;
             continue;
         }
         if flag == "--allow-weight-streaming" {
@@ -267,8 +267,8 @@ fn evaluate(args: &Args) -> Result<Report, Failure> {
         if let Some(text) = report.notice(args.explain_lowering, "--explain-lowering") {
             eprintln!("{text}");
         }
-        if report.has_fallbacks() && !args.allow_failed_lowering {
-            return Err("lowering fell off fast path - pass --allow-failed-lowering to run".into());
+        if report.has_fallbacks() && args.require_fast_path {
+            return Err("lowering fell off fast path and --require-fast-path is set".into());
         }
     }
     let (prompt, wanted) = match &args.reference {
