@@ -37,6 +37,10 @@ mod numa;
 mod numa_test;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 mod rtc;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+mod rtc_search;
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+mod rtc_search_test;
 
 #[cfg(feature = "cuda")]
 pub mod cuda;

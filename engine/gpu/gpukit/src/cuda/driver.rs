@@ -4,6 +4,7 @@ use crate::Error;
 use crate::api::{LaunchFn, entry};
 use crate::dl::once;
 use crate::rtc::Rtc;
+use crate::rtc_search::{Root, Search};
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::OnceLock;
 use tessera_dl::message;
@@ -189,8 +190,22 @@ pub(crate) static NVRTC: Rtc = Rtc {
         "libnvrtc.so.13",
         "libnvrtc.so.12",
         "libnvrtc.so.11",
-        "/usr/local/cuda/lib64/libnvrtc.so",
     ],
+    search: Search {
+        noun: "CUDA toolkit",
+        homes: &["CUDA_HOME", "CUDA_PATH"],
+        roots: &[
+            Root::Fixed("/usr/local/cuda"),
+            Root::Versions {
+                parent: "/usr/local",
+                prefix: "cuda-",
+            },
+            Root::Fixed("/opt/cuda"),
+        ],
+        subdirs: &["lib64", "targets/{arch}/lib"],
+        library: "libnvrtc.so.",
+        builtins: "libnvrtc-builtins.so.",
+    },
     install: "install the CUDA toolkit",
     error: Error::Cuda,
     lib: OnceLock::new(),

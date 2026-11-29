@@ -373,9 +373,12 @@
     }
   },
   "env": [
+    "CUDA_HOME",
+    "CUDA_PATH",
     "HF_HOME",
     "HF_HUB_CACHE",
     "HF_TOKEN",
+    "ROCM_PATH",
     "SPARK_ATTIC_KEY_FILE",
     "SPARK_ATTIC_SOCK",
     "TESSERA_ALLOW_WEIGHT_STREAMING",

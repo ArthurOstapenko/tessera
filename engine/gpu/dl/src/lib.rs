@@ -3,6 +3,10 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
 const RTLD_NOW: c_int = 2;
+#[cfg(target_os = "linux")]
+const RTLD_GLOBAL: c_int = 0x100;
+#[cfg(not(target_os = "linux"))]
+const RTLD_GLOBAL: c_int = 8;
 
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
@@ -37,6 +41,16 @@ impl Library {
             last = format!("{name}: {}", last_error());
         }
         Err(last)
+    }
+
+    /// Open `path` so later opens of its soname reuse it.
+    pub fn open_global(path: &str) -> Result<Self, String> {
+        let c_path = CString::new(path).map_err(|e| format!("bad library path: {e}"))?;
+        let lib = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+        if lib.is_null() {
+            return Err(format!("{path}: {}", last_error()));
+        }
+        Ok(Self(lib))
     }
 
     /// # Safety

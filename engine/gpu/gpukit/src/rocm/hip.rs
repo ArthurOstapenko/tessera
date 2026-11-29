@@ -4,6 +4,7 @@ use crate::Error;
 use crate::api::{LaunchFn, entry};
 use crate::dl::once;
 use crate::rtc::Rtc;
+use crate::rtc_search::{Root, Search};
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::OnceLock;
 use tessera_dl::message;
@@ -132,12 +133,21 @@ pub(crate) static HIPRTC: Rtc = Rtc {
     name: "hiprtc",
     prefix: "hiprtc",
     code: "Code",
-    libraries: &[
-        "libhiprtc.so",
-        "libhiprtc.so.7",
-        "libhiprtc.so.6",
-        "/opt/rocm/lib/libhiprtc.so",
-    ],
+    libraries: &["libhiprtc.so", "libhiprtc.so.7", "libhiprtc.so.6"],
+    search: Search {
+        noun: "ROCm",
+        homes: &["ROCM_PATH"],
+        roots: &[
+            Root::Fixed("/opt/rocm"),
+            Root::Versions {
+                parent: "/opt",
+                prefix: "rocm-",
+            },
+        ],
+        subdirs: &["lib"],
+        library: "libhiprtc.so.",
+        builtins: "libhiprtc-builtins.so.",
+    },
     install: "install ROCm",
     error: Error::Rocm,
     lib: OnceLock::new(),

@@ -26,6 +26,8 @@ pub(crate) struct DiskCache {
 pub fn configure(settings: &Settings) {
     let cache = DiskCache::new(settings.kernel_cache.clone(), settings.nvrtc.clone());
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(cache);
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    crate::rtc_search::configure(settings);
 }
 
 /// Returns the active process-wide disk cache configuration.

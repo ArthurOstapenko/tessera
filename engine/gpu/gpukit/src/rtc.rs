@@ -2,6 +2,7 @@
 
 use crate::Error;
 use crate::dl::once;
+use crate::rtc_search::Search;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::sync::OnceLock;
 use tessera_dl::Library;
@@ -31,7 +32,9 @@ pub(crate) struct Rtc {
     pub(crate) prefix: &'static str,
     /// The name its symbols use for compiled code.
     pub(crate) code: &'static str,
+    /// Library names, tried bare and then in each toolkit folder.
     pub(crate) libraries: &'static [&'static str],
+    pub(crate) search: Search,
     /// The install hint when every library fails to load.
     pub(crate) install: &'static str,
     pub(crate) error: fn(String) -> Error,
@@ -62,7 +65,10 @@ impl Rtc {
 
     fn open(&self) -> Result<Fns, String> {
         let names: Vec<String> = self.libraries.iter().map(|n| n.to_string()).collect();
-        let lib = Library::open_first(&names)?;
+        let lib = match Library::open_first(&names) {
+            Ok(lib) => lib,
+            Err(_) => self.open_toolkit()?,
+        };
         Ok(Fns {
             create: self.sym(&lib, "CreateProgram")?,
             compile: self.sym(&lib, "CompileProgram")?,
@@ -79,15 +85,30 @@ impl Rtc {
         })
     }
 
+    /// Loads builtins first, so the compiler finds them by soname.
+    fn open_toolkit(&self) -> Result<Library, String> {
+        let (roots, pairs) = self.search.find();
+        let mut cause = None;
+        for pair in pairs {
+            let opened = Library::open_global(&pair.builtins)
+                .and_then(|_| Library::open_global(&pair.library));
+            match opened {
+                Ok(lib) => return Ok(lib),
+                Err(e) => cause = Some(e),
+            }
+        }
+        Err(self
+            .search
+            .failure(self.libraries, &roots, cause.as_deref()))
+    }
+
     fn library(&'static self) -> Result<&'static Fns, Error> {
         once(
             &self.lib,
             || self.open(),
             |msg| {
                 let (name, install) = (self.name, self.install);
-                (self.error)(format!(
-                    "no {name} ({msg}); {install} or put it on the library path"
-                ))
+                (self.error)(format!("no {name} ({msg}); {install}"))
             },
         )
     }
