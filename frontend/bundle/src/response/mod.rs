@@ -9,8 +9,9 @@ mod response_test;
 mod stream;
 
 use crate::template::{FunctionCall, Message, Template, ToolCall, spaced};
-use close::{Closers, literal_prefix, next_tag};
+use close::{Closers, next_tag};
 use fancy_regex::Regex;
+use formats::{find_literal, split_opt_prefix, tail_hold};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -103,6 +104,7 @@ enum Opener {
     /// Any one of these strings.
     Literal(Vec<String>),
     Pattern {
+        opt_prefix: Option<String>,
         prefix: String,
         regex: Regex,
     },
@@ -114,9 +116,13 @@ impl Opener {
         pattern: Option<String>,
     ) -> Result<Option<Self>, Box<dyn Error + Send + Sync>> {
         if let Some(pat) = pattern {
-            let prefix = literal_prefix(&pat);
+            let (opt_prefix, prefix) = split_opt_prefix(&pat);
             let regex = Regex::new(&pat)?;
-            return Ok(Some(Opener::Pattern { prefix, regex }));
+            return Ok(Some(Opener::Pattern {
+                opt_prefix,
+                prefix,
+                regex,
+            }));
         }
         let mut opens = open.map(Strings::list).unwrap_or_default();
         opens.retain(|s| !s.is_empty());
@@ -134,11 +140,46 @@ impl Opener {
     fn find(&self, text: &str) -> Option<(usize, usize)> {
         match self {
             Opener::Literal(opens) => find_literal(text, opens),
-            Opener::Pattern { prefix, .. } if !prefix.is_empty() => {
-                text.find(prefix.as_str()).map(|at| (at, 0))
-            }
+            Opener::Pattern {
+                opt_prefix: None,
+                prefix,
+                ..
+            } if !prefix.is_empty() => text.find(prefix.as_str()).map(|at| (at, 0)),
             Opener::Pattern { regex, .. } => {
                 regex.find(text).ok().flatten().map(|m| (m.start(), 0))
+            }
+        }
+    }
+
+    /// Trailing bytes held to match this opener across chunks.
+    fn hold(&self, buf: &str) -> usize {
+        match self {
+            Opener::Literal(opens) => {
+                let needles: Vec<&str> = opens.iter().map(String::as_str).collect();
+                tail_hold(buf, &needles)
+            }
+            Opener::Pattern {
+                opt_prefix, prefix, ..
+            } => {
+                let mut needles = Vec::new();
+                if !prefix.is_empty() {
+                    needles.push(prefix.as_str());
+                }
+                if let Some(opt) = opt_prefix {
+                    needles.push(opt.as_str());
+                }
+                let mut keep = tail_hold(buf, &needles);
+                if let Some(opt) = opt_prefix {
+                    if let Some(at) = buf.rfind(opt.as_str()) {
+                        keep = keep.max(buf.len() - at);
+                    }
+                    if !prefix.is_empty()
+                        && let Some(at) = buf.rfind(prefix.as_str())
+                    {
+                        keep = keep.max(buf.len() - at);
+                    }
+                }
+                keep
             }
         }
     }
@@ -151,9 +192,11 @@ impl Opener {
                 .iter()
                 .find(|s| text.starts_with(s.as_str()))
                 .map_or(floor, String::len),
-            Opener::Pattern { prefix, .. } if !prefix.is_empty() && text.starts_with(prefix) => {
-                prefix.len()
-            }
+            Opener::Pattern {
+                opt_prefix: None,
+                prefix,
+                ..
+            } if !prefix.is_empty() && text.starts_with(prefix) => prefix.len(),
             Opener::Pattern { .. } => floor,
         }
     }
@@ -269,6 +312,7 @@ struct BlockSpec {
 #[derive(Clone)]
 pub struct ResponseParser {
     thinking: Option<BlockSpec>,
+    content: Option<BlockSpec>,
     tool_calls: Option<BlockSpec>,
     content_close: Closers,
     tool_prompt: Option<String>,
@@ -296,6 +340,7 @@ impl ResponseParser {
 
     fn compile(template: ResponseTemplate) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let mut thinking = None;
+        let mut content = None;
         let mut tool_calls = None;
         let mut content_close = Closers::empty();
         for (name, spec) in template.fields {
@@ -308,7 +353,19 @@ impl ResponseParser {
                 .collect();
             let close = Closers::compile(raw_close, spec.close_pattern)?;
             if name == "content" {
-                content_close = close;
+                match Opener::compile(spec.open, spec.open_pattern)? {
+                    Some(open) => {
+                        content = Some(BlockSpec {
+                            open,
+                            close,
+                            body: Body::Text,
+                            transform: None,
+                            outer: None,
+                            call_prefix: None,
+                        });
+                    }
+                    None => content_close = close,
+                }
                 continue;
             }
             let Some(open) = Opener::compile(spec.open, spec.open_pattern)? else {
@@ -330,6 +387,7 @@ impl ResponseParser {
         }
         Ok(Self {
             thinking,
+            content,
             tool_calls,
             content_close,
             tool_prompt: template.tool_prompt,
@@ -459,6 +517,7 @@ impl ResponseParser {
 enum Mode {
     Text,
     Thinking,
+    Content,
     ToolCall,
     Calls,
     Closed,
@@ -467,6 +526,7 @@ enum Mode {
 #[derive(Clone, Copy)]
 enum Hit {
     Thinking,
+    Content,
     ToolCall,
     Calls,
     Close,
@@ -585,9 +645,10 @@ impl<'a> ResponseStream<'a> {
         }
         let mut rest = std::mem::take(&mut self.buf);
         if std::mem::take(&mut self.opening) {
-            match self.opener_len(&rest) {
+            let reasoning = self.mode == Mode::Thinking;
+            match self.opener_len(&rest, reasoning) {
                 Some(cut) => {
-                    self.shift_spans(cut, true);
+                    self.shift_spans(cut, reasoning);
                     drop(rest.drain(..cut));
                 }
                 None => {
@@ -609,7 +670,7 @@ impl<'a> ResponseStream<'a> {
                 self.count_all_spans();
                 out.push(ResponseEvent::Reasoning(rest));
             }
-            Mode::Text | Mode::ToolCall | Mode::Calls => {
+            Mode::Text | Mode::Content | Mode::ToolCall | Mode::Calls => {
                 self.spans.clear();
                 out.push(ResponseEvent::Content(rest));
             }
@@ -665,7 +726,8 @@ impl<'a> ResponseStream<'a> {
         loop {
             let moved = match self.mode {
                 Mode::Text => self.step_text(out, eof),
-                Mode::Thinking => self.step_thinking(out, eof),
+                Mode::Thinking => self.step_text_block(true, out, eof),
+                Mode::Content => self.step_text_block(false, out, eof),
                 Mode::ToolCall => self.step_tool(out, eof),
                 Mode::Calls => self.step_calls(),
                 Mode::Closed => false,
@@ -706,6 +768,12 @@ impl<'a> ResponseStream<'a> {
                         thinking.is_some_and(|t| matches!(t.open, Opener::Pattern { .. }));
                     Mode::Thinking
                 }
+                Hit::Content => {
+                    let content = self.parser.content.as_ref();
+                    self.opening =
+                        content.is_some_and(|c| matches!(c.open, Opener::Pattern { .. }));
+                    Mode::Content
+                }
                 Hit::ToolCall => Mode::ToolCall,
                 Hit::Calls => {
                     self.calls = true;
@@ -722,17 +790,21 @@ impl<'a> ResponseStream<'a> {
         if eof {
             return false;
         }
-        let mut needles: Vec<&str> = Vec::new();
+        let mut keep = close_hold;
         if let Some(t) = &self.parser.thinking {
-            needles.extend(t.open.triggers());
+            keep = keep.max(t.open.hold(&self.buf));
+        }
+        if let Some(c) = &self.parser.content {
+            keep = keep.max(c.open.hold(&self.buf));
         }
         if self.parse_tools
             && let Some(t) = &self.parser.tool_calls
         {
-            needles.extend(t.open.triggers());
-            needles.extend(t.outer.as_ref().map(|[o, _]| o.as_str()));
+            keep = keep.max(t.open.hold(&self.buf));
+            if let Some([o, _]) = &t.outer {
+                keep = keep.max(tail_hold(&self.buf, &[o.as_str()]));
+            }
         }
-        let keep = tail_hold(&self.buf, &needles).max(close_hold);
         let emit = self.buf.len() - keep;
         if emit > 0 {
             out.push(ResponseEvent::Content(self.buf[..emit].to_string()));
@@ -741,18 +813,28 @@ impl<'a> ResponseStream<'a> {
         false
     }
 
-    fn step_thinking(&mut self, out: &mut Vec<ResponseEvent>, eof: bool) -> bool {
-        let Some(spec) = &self.parser.thinking else {
+    fn step_text_block(
+        &mut self,
+        reasoning: bool,
+        out: &mut Vec<ResponseEvent>,
+        eof: bool,
+    ) -> bool {
+        let block = if reasoning {
+            &self.parser.thinking
+        } else {
+            &self.parser.content
+        };
+        let Some(spec) = block else {
             self.mode = Mode::Text;
             return true;
         };
         if self.opening {
             let from = spec.open.min_close_offset(&self.buf);
             let close = spec.close.find_from_for(&self.buf, from, eof);
-            match (self.opener_len(&self.buf), close) {
+            match (self.opener_len(&self.buf, reasoning), close) {
                 // Text after the match shows that the opener is complete.
                 (Some(cut), _) if cut < self.buf.len() || eof => {
-                    self.drain_buf(cut, true);
+                    self.drain_buf(cut, reasoning);
                     self.opening = false;
                 }
                 (None, Some((at, len))) => {
@@ -765,13 +847,20 @@ impl<'a> ResponseStream<'a> {
                 _ => return false,
             }
         }
+        let event = |s: String| {
+            if reasoning {
+                ResponseEvent::Reasoning(s)
+            } else {
+                ResponseEvent::Content(s)
+            }
+        };
         if let Some((at, len)) = spec.close.find_for(&self.buf, eof) {
             if at > 0 {
-                out.push(ResponseEvent::Reasoning(self.buf[..at].to_string()));
+                out.push(event(self.buf[..at].to_string()));
             }
-            self.drain_buf(at + len, true);
+            self.drain_buf(at + len, reasoning);
             self.mode = Mode::Text;
-            self.lead = true;
+            self.lead = reasoning;
             return true;
         }
         if eof {
@@ -780,8 +869,8 @@ impl<'a> ResponseStream<'a> {
         let keep = spec.close.tail_hold(&self.buf);
         let emit = self.buf.len() - keep;
         if emit > 0 {
-            out.push(ResponseEvent::Reasoning(self.buf[..emit].to_string()));
-            self.drain_buf(emit, true);
+            out.push(event(self.buf[..emit].to_string()));
+            self.drain_buf(emit, reasoning);
         }
         false
     }
@@ -833,9 +922,14 @@ impl<'a> ResponseStream<'a> {
         true
     }
 
-    /// Byte length of the thinking opener that starts `text`.
-    fn opener_len(&self, text: &str) -> Option<usize> {
-        let spec = self.parser.thinking.as_ref()?;
+    /// Byte length of the block opener that starts `text`.
+    fn opener_len(&self, text: &str, reasoning: bool) -> Option<usize> {
+        let block = if reasoning {
+            &self.parser.thinking
+        } else {
+            &self.parser.content
+        };
+        let spec = block.as_ref()?;
         let (_, rest) = spec.open.strip(text)?;
         Some(text.len() - rest.len())
     }
@@ -851,6 +945,11 @@ impl<'a> ResponseStream<'a> {
             && let Some((at, skip)) = t.open.find(&self.buf)
         {
             pick(at, skip, Hit::Thinking);
+        }
+        if let Some(c) = &self.parser.content
+            && let Some((at, skip)) = c.open.find(&self.buf)
+        {
+            pick(at, skip, Hit::Content);
         }
         if self.parse_tools
             && let Some(t) = &self.parser.tool_calls
@@ -874,110 +973,4 @@ impl<'a> ResponseStream<'a> {
         }
         best
     }
-}
-
-fn find_literal(text: &str, literals: &[String]) -> Option<(usize, usize)> {
-    let mut best: Option<(usize, usize)> = None;
-    for s in literals {
-        if let Some(at) = text.find(s.as_str())
-            && best.is_none_or(|(b, _)| at < b)
-        {
-            best = Some((at, s.len()));
-        }
-    }
-    best
-}
-
-/// Longest suffix of `buf` that prefixes any trigger.
-fn tail_hold(buf: &str, needles: &[&str]) -> usize {
-    let mut hold = 0;
-    for needle in needles {
-        let limit = buf.len().min(needle.len().saturating_sub(1));
-        for len in (1..=limit).rev() {
-            let start = buf.len() - len;
-            if buf.is_char_boundary(start) && needle.starts_with(&buf[start..]) {
-                hold = hold.max(len);
-                break;
-            }
-        }
-    }
-    hold
-}
-
-fn parse_tool(spec: &BlockSpec, text: &str, body_end: usize) -> Option<Vec<ToolCall>> {
-    let (captures, rest) = spec.open.strip(&text[..body_end])?;
-    let open_len = body_end - rest.len();
-    let parsed = spec.body.parse(&text[open_len..], rest.len())?;
-    let shaped = match &spec.transform {
-        Some(tmpl) => apply_transform(tmpl, &captures, &parsed),
-        None => parsed,
-    };
-    match shaped {
-        Value::Array(items) => items.into_iter().map(to_call).collect(),
-        one => to_call(one).map(|call| vec![call]),
-    }
-}
-
-fn apply_transform(tmpl: &Value, captures: &BTreeMap<String, String>, content: &Value) -> Value {
-    match tmpl {
-        Value::String(s) if s == "{content}" => content.clone(),
-        Value::String(s) => {
-            if let Some(key) = s.strip_prefix('{').and_then(|v| v.strip_suffix('}'))
-                && let Some(val) = captures.get(key)
-            {
-                return Value::String(val.clone());
-            }
-            Value::String(s.clone())
-        }
-        Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(apply_transform(item, captures, content));
-            }
-            Value::Array(out)
-        }
-        Value::Object(map) => {
-            let mut out = Map::new();
-            for (k, v) in map {
-                out.insert(k.clone(), apply_transform(v, captures, content));
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
-
-fn to_call(value: Value) -> Option<ToolCall> {
-    let Value::Object(mut obj) = value else {
-        return None;
-    };
-    let id = obj.remove("id").and_then(|v| match v {
-        Value::String(s) => Some(s),
-        _ => None,
-    });
-    let kind = obj
-        .remove("type")
-        .and_then(|v| match v {
-            Value::String(s) => Some(s),
-            _ => None,
-        })
-        .unwrap_or_else(|| "function".into());
-    let func = match obj.remove("function") {
-        Some(Value::Object(inner)) => inner,
-        None => obj,
-        _ => return None,
-    };
-    let name = func.get("name")?.as_str()?.to_string();
-    let arguments = match func.get("arguments") {
-        Some(Value::String(s)) => {
-            serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone()))
-        }
-        Some(Value::Null) | None => Value::Object(Map::new()),
-        Some(other) => other.clone(),
-    };
-    Some(ToolCall {
-        id,
-        kind,
-        function: FunctionCall { name, arguments },
-    })
 }

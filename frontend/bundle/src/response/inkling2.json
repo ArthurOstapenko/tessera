@@ -1,0 +1,32 @@
+{
+  "defaults": {
+    "role": "assistant"
+  },
+  "fields": {
+    "reasoning_content": {
+      "open_pattern": "(?:<\\|message_model\\|>[^<]*)?<\\|content_thinking\\|>",
+      "close": "<|end_message|>",
+      "repeats": true,
+      "content": "text"
+    },
+    "content": {
+      "open_pattern": "(?:<\\|message_model\\|>[^<]*)?<\\|content_(?:text|tool_error|invoke_tool_text)\\|>",
+      "close": "<|end_message|>",
+      "repeats": true,
+      "content": "text"
+    },
+    "tool_calls": {
+      "open_pattern": "(?:<\\|message_model\\|>[^<]*)?<\\|content_invoke_tool_json\\|>",
+      "close": "<|end_message|>",
+      "repeats": true,
+      "content": "json",
+      "transform": {
+        "type": "function",
+        "function": {
+          "name": "{content.name}",
+          "arguments": "{content.args}"
+        }
+      }
+    }
+  }
+}

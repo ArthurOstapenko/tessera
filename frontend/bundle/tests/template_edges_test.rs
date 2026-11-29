@@ -1,5 +1,7 @@
 use serde_json::json;
-use tessera_bundle::{FunctionCall, Message, RenderOptions, Template, ToolCall};
+use tessera_bundle::{
+    FunctionCall, Message, RenderOptions, ResponseEvent, ResponseParser, Template, ToolCall,
+};
 
 #[test]
 fn tojson_ascii_escape() {
@@ -48,4 +50,138 @@ fn generation_and_args() {
         ..Default::default()
     };
     assert_eq!(tmpl.render(&[m], true).unwrap(), "f:{\"a\":1}!");
+}
+
+#[test]
+fn tojson_sort_and_separators() {
+    let src = "{{ tools[0] | tojson(sort_keys=true, separators=(',', ':')) }}|\
+               {{ tools[0] | tojson(sort_keys=false, separators=(',', ':')) }}|\
+               {{ tools[0] | tojson(sort_keys=true, indent=2, separators=(',', ':')) }}";
+    let tmpl = Template::new(src.into()).unwrap();
+    let tools = [json!({"b": {"z": 1, "a": 2}, "a": [3, 1]})];
+    let opts = RenderOptions {
+        tools: &tools,
+        ..Default::default()
+    };
+    let got = tmpl.render_options(&[], &opts).unwrap();
+    let parts: Vec<&str> = got.split('|').collect();
+    assert_eq!(parts[0], r#"{"a":[3,1],"b":{"a":2,"z":1}}"#);
+    assert_eq!(parts[1], r#"{"b":{"z":1,"a":2},"a":[3,1]}"#);
+    assert_eq!(
+        parts[2],
+        "{\n  \"a\":[\n    3,\n    1\n  ],\n  \"b\":{\n    \"a\":2,\n    \"z\":1\n  }\n}"
+    );
+    let bad = Template::new("{{ tools | tojson(separators=(',',)) }}".into()).unwrap();
+    assert!(bad.render_options(&[], &opts).is_err());
+}
+
+#[test]
+fn framed_response_parser() {
+    let chat_src = concat!(
+        "{%- if tools -%}",
+        "{{- '<|message_system|>tool_declare<|content_xml|>' ~ (tools | tojson(sort_keys=true, separators=(',', ':'))) ~ '<|end_message|>' -}}",
+        "{%- endif -%}",
+        "{%- for m in messages -%}",
+        "{%- if m.role == 'assistant' and m.tool_calls -%}",
+        "{%- for tc in m.tool_calls -%}",
+        "{%- if tc.function.arguments is string -%}{{- raise_exception('string args') -}}{%- endif -%}",
+        "{{- '<|message_model|>' ~ tc.function.name ~ '<|content_invoke_tool_json|>{\"name\":' ~ (tc.function.name | tojson(sort_keys=true, separators=(',', ':'))) ~ ',\"args\":{' -}}",
+        "{%- for k, v in tc.function.arguments | dictsort(case_sensitive=true) -%}",
+        "{{- (k | tojson) ~ ':' ~ (v | tojson(separators=(',', ':'))) -}}{%- if not loop.last -%},{%- endif -%}",
+        "{%- endfor -%}{{- '}}<|end_message|>' -}}",
+        "{%- endfor -%}{%- else -%}",
+        "{{- '<|message_' ~ m.role ~ '|><|content_text|>' ~ (m.content or '') ~ '<|end_message|>' -}}",
+        "{%- endif -%}{%- endfor -%}",
+    );
+    let tmpl = Template::new(chat_src.into()).unwrap();
+    let tools = [json!({"z": 1, "name": "report_word"})];
+    let call = ToolCall {
+        id: Some("c1".into()),
+        kind: "function".into(),
+        function: FunctionCall {
+            name: "report_word".into(),
+            arguments: json!({"b": 2, "a": "amber"}),
+        },
+    };
+    let history = [
+        Message::text("user", "call it"),
+        Message {
+            role: "assistant".into(),
+            tool_calls: Some(vec![call]),
+            ..Default::default()
+        },
+        Message {
+            role: "tool".into(),
+            content: Some("ok".into()),
+            tool_call_id: Some("c1".into()),
+            ..Default::default()
+        },
+    ];
+    let opts = RenderOptions {
+        tools: &tools,
+        ..Default::default()
+    };
+    let rendered = tmpl.render_options(&history, &opts).unwrap();
+    assert!(rendered.contains(r#"[{"name":"report_word","z":1}]"#));
+    assert!(rendered.contains(
+        r#"<|message_model|>report_word<|content_invoke_tool_json|>{"name":"report_word","args":{"a":"amber","b":2}}<|end_message|>"#
+    ));
+
+    let cfg = r#"{"response_template":{"fields":{
+      "reasoning_content":{"open_pattern":"(?:<\\|message_model\\|>[^<]*)?<\\|content_thinking\\|>","close":"<|end_message|>","repeats":true,"content":"text"},
+      "content":{"open_pattern":"(?:<\\|message_model\\|>[^<]*)?<\\|content_(?:text|tool_error|invoke_tool_text)\\|>","close":"<|end_message|>","repeats":true,"content":"text"},
+      "tool_calls":{"open_pattern":"(?:<\\|message_model\\|>[^<]*)?<\\|content_invoke_tool_json\\|>","close":"<|end_message|>","repeats":true,"content":"json",
+        "transform":{"type":"function","function":{"name":"{content.name}","arguments":"{content.args}"}}}
+    }}}"#;
+    let parser = ResponseParser::from_config(cfg).unwrap().unwrap();
+    let m = parser.markers();
+    assert_eq!(m.think_open, ["<|content_thinking|>"]);
+    assert_eq!(m.call_open, ["<|content_invoke_tool_json|>"]);
+    assert_eq!(m.think_close, ["<|end_message|>"]);
+    assert_eq!(
+        parser.call_prefix(Some("report_word")).as_deref(),
+        Some(
+            r#"<|message_model|>report_word<|content_invoke_tool_json|>{"name":"report_word","args":"#
+        )
+    );
+
+    let pieces = [
+        "<|mes",
+        "sage_model|><|content_",
+        "thinking|>plan<|end_",
+        "message|><|message_model|><|content_text|>hi ",
+        "there<|end_message|><|message_model|>report_",
+        "word<|content_invoke_tool_json|>{\"name\":\"report_word\",\"args\":",
+        "{\"word\":\"am",
+        "ber\"}}<|end_message|><|message_model|>ping<|content_invoke_tool_json|>",
+        "{\"name\":\"ping\"}<|end_message|><|message_model|><|content_text|>done<|end_message|>",
+    ];
+    let mut stream = parser.stream(true, false);
+    let mut events = Vec::new();
+    for piece in pieces {
+        stream.push(piece, &mut events);
+    }
+    stream.finish(&mut events);
+    assert!(
+        events.iter().any(
+            |e| matches!(e, ResponseEvent::ToolCallStart { name, .. } if name == "report_word")
+        )
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ResponseEvent::ToolCallArgs(s) if s.contains("am")))
+    );
+    let joined = pieces.concat();
+    let parsed = parser.parse(&joined, true, false);
+    assert_eq!(parsed.reasoning, "plan");
+    assert_eq!(parsed.content, "hi theredone");
+    assert_eq!(parsed.tool_calls.len(), 2);
+    assert_eq!(parsed.tool_calls[0].function.name, "report_word");
+    assert_eq!(
+        parsed.tool_calls[0].function.arguments,
+        json!({"word": "amber"})
+    );
+    assert_eq!(parsed.tool_calls[1].function.name, "ping");
+    assert_eq!(parsed.tool_calls[1].function.arguments, json!({}));
 }

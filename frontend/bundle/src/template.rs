@@ -5,7 +5,7 @@ use minijinja::value::{Kwargs, Serde};
 use minijinja::{Environment, ErrorKind, Value};
 use minijinja_contrib::pycompat::unknown_method_callback;
 use serde::{Deserialize, Serialize};
-use serde_json::ser::{Formatter, PrettyFormatter};
+use serde_json::ser::Formatter;
 use std::borrow::Cow;
 use std::error::Error;
 use std::io;
@@ -140,16 +140,80 @@ fn strftime_now(clock: &Clock, format: &str) -> Result<String, minijinja::Error>
         .map_err(|e| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string()))
 }
 
-/// Python's `json.dumps` spacing: `", "` between items, `": "` after keys.
-struct Spaced;
+/// Custom JSON spacing and indentation matching Python `json.dumps`.
+struct JsonFmt<'a> {
+    indent: Option<&'a [u8]>,
+    item_sep: &'a [u8],
+    key_sep: &'a [u8],
+    depth: usize,
+    has_value: bool,
+}
 
-impl Formatter for Spaced {
+impl<'a> JsonFmt<'a> {
+    fn new(indent: Option<&'a [u8]>, item_sep: &'a [u8], key_sep: &'a [u8]) -> Self {
+        Self {
+            indent,
+            item_sep,
+            key_sep,
+            depth: 0,
+            has_value: false,
+        }
+    }
+
+    fn write_indent<W: ?Sized + io::Write>(&self, w: &mut W) -> io::Result<()> {
+        if let Some(pad) = self.indent {
+            w.write_all(b"\n")?;
+            for _ in 0..self.depth {
+                w.write_all(pad)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Formatter for JsonFmt<'_> {
+    fn begin_array<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.depth += 1;
+        self.has_value = false;
+        w.write_all(b"[")
+    }
+
+    fn end_array<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.depth -= 1;
+        if self.has_value {
+            self.write_indent(w)?;
+        }
+        w.write_all(b"]")
+    }
+
     fn begin_array_value<W: ?Sized + io::Write>(
         &mut self,
         w: &mut W,
         first: bool,
     ) -> io::Result<()> {
-        if first { Ok(()) } else { w.write_all(b", ") }
+        if !first {
+            w.write_all(self.item_sep)?;
+        }
+        self.write_indent(w)
+    }
+
+    fn end_array_value<W: ?Sized + io::Write>(&mut self, _w: &mut W) -> io::Result<()> {
+        self.has_value = true;
+        Ok(())
+    }
+
+    fn begin_object<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.depth += 1;
+        self.has_value = false;
+        w.write_all(b"{")
+    }
+
+    fn end_object<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.depth -= 1;
+        if self.has_value {
+            self.write_indent(w)?;
+        }
+        w.write_all(b"}")
     }
 
     fn begin_object_key<W: ?Sized + io::Write>(
@@ -157,20 +221,49 @@ impl Formatter for Spaced {
         w: &mut W,
         first: bool,
     ) -> io::Result<()> {
-        if first { Ok(()) } else { w.write_all(b", ") }
+        if !first {
+            w.write_all(self.item_sep)?;
+        }
+        self.write_indent(w)
     }
 
     fn begin_object_value<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
-        w.write_all(b": ")
+        w.write_all(self.key_sep)
+    }
+
+    fn end_object_value<W: ?Sized + io::Write>(&mut self, _w: &mut W) -> io::Result<()> {
+        self.has_value = true;
+        Ok(())
     }
 }
 
 /// `value` as JSON text with Python's spacing.
 pub(crate) fn spaced(value: &serde_json::Value) -> String {
     let mut out = Vec::with_capacity(128);
-    let mut ser = serde_json::Serializer::with_formatter(&mut out, Spaced);
+    let fmt = JsonFmt::new(None, b", ", b": ");
+    let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
     value.serialize(&mut ser).expect("JSON values serialize");
     String::from_utf8(out).expect("JSON text is UTF-8")
+}
+
+/// Sorts all JSON object keys lexicographically.
+fn sort_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                sort_json(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<_> = std::mem::take(map).into_iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            for (k, mut v) in entries {
+                sort_json(&mut v);
+                map.insert(k, v);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Escapes non-ASCII characters in `text` as `\uXXXX` JSON escapes.
@@ -200,25 +293,53 @@ fn escape_ascii(text: &str) -> String {
     escaped
 }
 
+fn parse_separators(value: Option<Value>) -> Result<Option<(String, String)>, minijinja::Error> {
+    let Some(val) = value.filter(|v| !v.is_none() && !v.is_undefined()) else {
+        return Ok(None);
+    };
+    let bad = || {
+        minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            "separators must be a pair of strings",
+        )
+    };
+    let mut iter = val.try_iter().map_err(|_| bad())?;
+    let a = iter.next().and_then(|v| v.as_str().map(str::to_string));
+    let b = iter.next().and_then(|v| v.as_str().map(str::to_string));
+    match (a, b, iter.next()) {
+        (Some(item), Some(key), None) => Ok(Some((item, key))),
+        _ => Err(bad()),
+    }
+}
+
 /// Hugging Face's `tojson`: Python `json.dumps`, `ensure_ascii` off by default.
 fn tojson(value: &Value, kwargs: Kwargs) -> Result<Value, minijinja::Error> {
     let indent: Option<usize> = kwargs.get("indent")?;
     let ascii: Option<bool> = kwargs.get("ensure_ascii")?;
+    let sort_keys: Option<bool> = kwargs.get("sort_keys")?;
+    let separators = parse_separators(kwargs.get("separators")?)?;
     kwargs.assert_all_used()?;
+    let pad_buf = indent.filter(|&n| n > SPACES.len()).map(|n| vec![b' '; n]);
+    let pad = match (indent, pad_buf.as_deref()) {
+        (_, Some(buf)) => Some(buf),
+        (Some(n), None) => Some(&SPACES[..n]),
+        (None, None) => None,
+    };
+    let (item_sep, key_sep) = match &separators {
+        Some((i, k)) => (i.as_bytes(), k.as_bytes()),
+        None if indent.is_some() => (&b","[..], &b": "[..]),
+        None => (&b", "[..], &b": "[..]),
+    };
     let mut out = Vec::with_capacity(128);
-    let done = match indent {
-        Some(n) if n <= SPACES.len() => {
-            let fmt = PrettyFormatter::with_indent(&SPACES[..n]);
-            value.serialize(&mut serde_json::Serializer::with_formatter(&mut out, fmt))
-        }
-        Some(n) => {
-            let pad = vec![b' '; n];
-            let fmt = PrettyFormatter::with_indent(&pad);
-            value.serialize(&mut serde_json::Serializer::with_formatter(&mut out, fmt))
-        }
-        None => value.serialize(&mut serde_json::Serializer::with_formatter(
-            &mut out, Spaced,
-        )),
+    let fmt = JsonFmt::new(pad, item_sep, key_sep);
+    let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
+    let done = if sort_keys.unwrap_or(false) {
+        let mut json = serde_json::to_value(value)
+            .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
+        sort_json(&mut json);
+        json.serialize(&mut ser)
+    } else {
+        value.serialize(&mut ser)
     };
     done.map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
     let text = String::from_utf8(out).unwrap_or_default();
@@ -396,7 +517,7 @@ impl Template {
                 let Some(texts) = text_arguments(&messages) else {
                     return Err(e);
                 };
-                self.render_raw(&texts, options)
+                self.render_raw(&texts, options).or(Err(e))
             }
             other => other,
         }

@@ -155,6 +155,7 @@ fn deepseek_family_default() {
 #[test]
 fn picks_builtin_format() {
     let cases = [
+        ("{{ '<|content_invoke_tool_json|>' }}", Some("inkling2")),
         ("{{ '<|tool_call>call:' + name }}", Some("gemma4")),
         ("{{ '<｜tool▁call▁begin｜>' + name }}", Some("deepseek")),
         ("{{ '<|tool_call|>' }}", Some("granite")),
@@ -245,6 +246,11 @@ fn parses_open_blocks() {
 #[test]
 fn call_prefix_round_trips() {
     let cases = [
+        (
+            "inkling2",
+            "<|content_invoke_tool_json|>",
+            "{\"x\":1}}<|end_message|>",
+        ),
         (
             "glm53",
             "<tool_call><arg_key>",

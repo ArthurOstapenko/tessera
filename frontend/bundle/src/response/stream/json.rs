@@ -490,3 +490,37 @@ pub(super) fn is_json_number_prefix(t: &str) -> bool {
     }
     b[i..].iter().all(u8::is_ascii_whitespace)
 }
+
+pub(super) enum QuotedScan {
+    Done(String, usize),
+    Wait,
+    Invalid,
+}
+
+pub(super) fn scan_quoted(src: &str, start: usize) -> QuotedScan {
+    let bytes = src.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return QuotedScan::Invalid;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => {
+                return match serde_json::from_str::<String>(&src[start..=i]) {
+                    Ok(s) => QuotedScan::Done(s, i + 1),
+                    Err(_) => QuotedScan::Invalid,
+                };
+            }
+            _ => i += 1,
+        }
+    }
+    QuotedScan::Wait
+}
+
+pub(super) fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}

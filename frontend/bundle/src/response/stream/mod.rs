@@ -10,8 +10,12 @@ use super::close::{
     Closer, Closers, cap_tag_emit, find_closers, find_closers_for, has_top_level_alt,
     matching_paren, parse_literal_closers, pick_tag_hit, unescape_lit,
 };
-use super::{BlockSpec, Body, Opener, ResponseEvent, parse_tool, tail_hold};
-use json::{RelaxedState, finish_relaxed, is_json_number_prefix, step_relaxed};
+use super::formats::{json_wrapper_keys, parse_tool};
+use super::{BlockSpec, Body, Opener, ResponseEvent, tail_hold};
+use json::{
+    QuotedScan, RelaxedState, finish_relaxed, is_json_number_prefix, scan_quoted, skip_ws,
+    step_relaxed,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -217,11 +221,15 @@ impl ToolState {
                 self.start_pattern(spec, buf, out, true, eof)
             }
             (Opener::Literal(_), Body::Json(args))
-                if spec.transform.is_none()
-                    && args.string_delims.is_empty()
-                    && !args.unquoted_keys =>
+                if args.string_delims.is_empty() && !args.unquoted_keys =>
             {
-                self.start_literal_json(spec, buf, out, eof)
+                match json_wrapper_keys(spec.transform.as_ref()) {
+                    Some((nk, ak)) => self.start_json_wrapper(spec, buf, out, nk, ak, eof),
+                    None => {
+                        *self = Self::Buffer;
+                        StepOutcome::Continue
+                    }
+                }
             }
             _ => {
                 *self = Self::Buffer;
@@ -271,6 +279,13 @@ impl ToolState {
             return StepOutcome::Continue;
         };
         let Some((id, kind, name)) = transform_meta(tmpl, &caps) else {
+            if let Body::Json(args) = &spec.body
+                && args.string_delims.is_empty()
+                && !args.unquoted_keys
+                && let Some((nk, ak)) = json_wrapper_keys(Some(tmpl))
+            {
+                return self.start_json_wrapper(spec, buf, out, nk, ak, eof);
+            }
             *self = Self::Buffer;
             return StepOutcome::Continue;
         };
@@ -294,11 +309,13 @@ impl ToolState {
         StepOutcome::Continue
     }
 
-    fn start_literal_json(
+    fn start_json_wrapper(
         &mut self,
         spec: &BlockSpec,
         buf: &mut String,
         out: &mut Vec<ResponseEvent>,
+        name_key: &str,
+        args_key: &str,
         eof: bool,
     ) -> StepOutcome {
         let Some((_, rest)) = spec.open.strip(buf) else {
@@ -306,7 +323,7 @@ impl ToolState {
             return StepOutcome::Continue;
         };
         let open_len = buf.len() - rest.len();
-        match scan_json_header(rest) {
+        match scan_json_header(rest, name_key, args_key) {
             HeaderScan::Wait => match spec.close.find_from_for(buf, open_len, eof) {
                 Some(_) => {
                     *self = Self::Buffer;
@@ -795,8 +812,8 @@ enum HeaderScan {
     },
 }
 
-/// Scans a literal JSON object header up to `"arguments": {`.
-fn scan_json_header(src: &str) -> HeaderScan {
+/// Scans a JSON wrapper object up to `"<args_key>": {`.
+fn scan_json_header(src: &str, name_key: &str, args_key: &str) -> HeaderScan {
     let bytes = src.as_bytes();
     let mut pos = skip_ws(bytes, 0);
     if pos >= bytes.len() {
@@ -833,7 +850,7 @@ fn scan_json_header(src: &str) -> HeaderScan {
         if pos >= bytes.len() {
             return HeaderScan::Wait;
         }
-        if key == "arguments" {
+        if key == args_key {
             if bytes[pos] == b'{'
                 && let Some(name) = name
             {
@@ -851,11 +868,14 @@ fn scan_json_header(src: &str) -> HeaderScan {
             QuotedScan::Wait => return HeaderScan::Wait,
             QuotedScan::Invalid => return HeaderScan::Fallback,
         };
-        match key.as_str() {
-            "name" => name = Some(val),
-            "id" => id = Some(val),
-            "type" => kind = val,
-            _ => return HeaderScan::Fallback,
+        if key == name_key {
+            name = Some(val);
+        } else if key == "id" {
+            id = Some(val);
+        } else if key == "type" {
+            kind = val;
+        } else {
+            return HeaderScan::Fallback;
         }
         pos = skip_ws(bytes, next);
         if pos >= bytes.len() {
@@ -867,40 +887,6 @@ fn scan_json_header(src: &str) -> HeaderScan {
             return HeaderScan::Fallback;
         }
     }
-}
-
-enum QuotedScan {
-    Done(String, usize),
-    Wait,
-    Invalid,
-}
-
-fn scan_quoted(src: &str, start: usize) -> QuotedScan {
-    let bytes = src.as_bytes();
-    if bytes.get(start) != Some(&b'"') {
-        return QuotedScan::Invalid;
-    }
-    let mut i = start + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'"' => {
-                return match serde_json::from_str::<String>(&src[start..=i]) {
-                    Ok(s) => QuotedScan::Done(s, i + 1),
-                    Err(_) => QuotedScan::Invalid,
-                };
-            }
-            _ => i += 1,
-        }
-    }
-    QuotedScan::Wait
-}
-
-fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    pos
 }
 
 fn close_tags(buf: &mut String, out: &mut Vec<ResponseEvent>, drain: usize) -> StepOutcome {
