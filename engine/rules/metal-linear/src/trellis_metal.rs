@@ -815,7 +815,7 @@ fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
 
 fn picked_pf_smem(p: &PickedTrellisPfMetal) -> usize {
     if picked_pf_fast(p) {
-        (p.bm * 128 + 4 * 16 * 32) * 2 + p.bm * 4
+        (p.bm * 128 + 4 * 32 * 20) * 2 + p.bm * 4
     } else {
         (p.bm * 132 + 8 * 16 * 20) * 4 + p.bm * 4
     }

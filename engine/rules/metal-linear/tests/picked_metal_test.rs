@@ -177,12 +177,17 @@ fn uniform_takes_general_entry() {
 fn prefill_takes_mma() {
     let pf16 = plan_rows(&picked(true, true), "trellis_mix_pmcgx", 64, apple());
     assert_eq!(entries(&pf16), ["tm_pick_group", "tm_pickmix_pf16_pmcgx_t"]);
+    let pf16_needs = pf16.steps[1].kernel.needs();
+    assert_eq!(
+        (pf16_needs.group_threads, pf16_needs.group_bytes),
+        (128, 9280)
+    );
     let pf32 = plan_rows(&picked(true, false), "trellis_mix_pmcgx", 80, apple());
     assert_eq!(entries(&pf32), ["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"]);
     let wide = plan_rows(&picked(true, false), "trellis_mix_pmcgx", 256, apple());
     assert_eq!(entries(&wide), ["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"]);
     let needs = wide.steps[1].kernel.needs();
-    assert_eq!((needs.group_threads, needs.group_bytes), (128, 12416));
+    assert_eq!((needs.group_threads, needs.group_bytes), (128, 13440));
     let plain = plan_rows(&picked(false, false), "trellis_k3_pmcgx", 80, apple());
     assert_eq!(entries(&plain), ["tm_pick_group", "tm_pick_pf32_gen"]);
 }
@@ -274,6 +279,16 @@ fn metal_picked_matches_cpu() {
                 false,
                 vec!["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"],
             ),
+            // Skewed counts hit all four pf32 TM sizes.
+            (
+                true,
+                true,
+                2,
+                2,
+                40,
+                true,
+                vec!["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"],
+            ),
             (
                 true,
                 true,
@@ -301,9 +316,9 @@ fn metal_picked_matches_cpu() {
                 .map(|i| {
                     if skew {
                         match i {
-                            0..37 => 0,
-                            37..56 => 1,
-                            56..61 => 2,
+                            0..35 => 0,
+                            35..48 => 1,
+                            48..61 => 2,
                             _ => 3,
                         }
                     } else {
