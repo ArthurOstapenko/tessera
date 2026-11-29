@@ -6,7 +6,8 @@ use crate::lanes::Lanes;
 use crate::ranks::ParkedProfile;
 use crate::sample::{Sampler, Target, Weights, accept, take};
 use crate::{
-    Allowed, Engine, Error, Event, Hooks, Launch, Reason, Request, Row, Sink, ends, launch_of,
+    Allowed, Engine, Error, Event, Hooks, Launch, Reason, Request, Row, Sink, VisualPrompt, ends,
+    launch_of,
 };
 use std::collections::VecDeque;
 use tessera_engine_settings::progress::Progress;
@@ -157,6 +158,20 @@ impl Policy for Fair {
             }
         }
         rows
+    }
+}
+
+/// Prefix length before the first visual span.
+fn visual_cut(visual: Option<&VisualPrompt>, len: usize) -> usize {
+    match visual {
+        None => len,
+        Some(v) => v
+            .spans
+            .iter()
+            .map(|s| s.pos as usize)
+            .min()
+            .unwrap_or(0)
+            .min(len),
     }
 }
 
@@ -678,6 +693,7 @@ impl<'a> Batch<'a> {
     }
 
     fn release_slot(&mut self, slot: u32, history: Vec<u32>) {
+        self.engine.set_slot_visual(slot, None);
         if !self.engine.stateful() {
             self.engine
                 .spill_kv(self.kept.as_ref(), slot, &history, true);
@@ -700,9 +716,9 @@ impl<'a> Batch<'a> {
     /// Queues an answer to feed again from its first token.
     fn pause(&mut self, mut seq: Seq) {
         let mut all = std::mem::take(&mut seq.history);
-        let kept_tokens = all.clone();
+        let cut = visual_cut(seq.request.visual.as_ref(), all.len());
+        let kept_tokens = all[..cut].to_vec();
         all.extend(seq.pending.drain(..));
-        self.engine.set_slot_visual(seq.slot, None);
         self.release_slot(seq.slot, kept_tokens);
         seq.pending = all.into();
         seq.fed = 0;
@@ -710,7 +726,9 @@ impl<'a> Batch<'a> {
     }
 
     /// Frees an answer's slot, or keeps its rows.
-    fn retire(&mut self, seq: Seq) {
+    fn retire(&mut self, mut seq: Seq) {
+        let cut = visual_cut(seq.request.visual.as_ref(), seq.history.len());
+        seq.history.truncate(cut);
         self.release_slot(seq.slot, seq.history);
         self.maybe_shrink_kv_pool();
     }

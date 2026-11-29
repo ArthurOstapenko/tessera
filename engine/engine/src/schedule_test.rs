@@ -1,4 +1,7 @@
-use crate::{Batch, Engine, Event, Fair, Recipe, Request, Settings, Weight};
+use crate::testing::{host_settings, open_target};
+use crate::{
+    Batch, Engine, Event, Fair, Recipe, Request, Settings, VisualPrompt, VisualSpan, Weight,
+};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use tessera_kv::PageCopy;
@@ -198,4 +201,67 @@ fn copy_kept_span() {
             );
         }
     }
+}
+
+/// Visual rows never pollute the token-keyed KV prefix cache.
+#[test]
+fn visual_kv_isolated() {
+    let mut cfg = tessera_models::hy4::Config::hy4_small();
+    (cfg.mrope_section, cfg.multimodal) = ([1, 1, 0], true);
+    let hidden = cfg.stack.hidden as usize;
+    let step = tessera_models::hy4::stepper::<tessera_models::hy4::PlainLatent>(&cfg);
+    let w = weights(&step, &mut Noise(97));
+    let prompt = vec![1u32, 2, 9, 9, 3, 4];
+    let vis = |val: f32| VisualPrompt {
+        embeddings: vec![val; 2 * hidden],
+        hidden,
+        spans: vec![VisualSpan {
+            pos: 2,
+            len: 2,
+            embed_off: 0,
+            grid_h: 1,
+            grid_w: 2,
+            row_stride: 2,
+        }],
+    };
+    let ask = |v: Option<VisualPrompt>| Request {
+        tokens: prompt.clone(),
+        max_tokens: 2,
+        visual: v,
+        ..Request::default()
+    };
+    let run = |batch: &mut Batch<'_>, r: Request| -> (usize, Vec<u32>) {
+        let out = Arc::new(Mutex::new((0usize, Vec::new())));
+        let seen = out.clone();
+        batch.submit(
+            r,
+            Box::new(move |ev| {
+                let mut g = seen.lock().unwrap();
+                match ev {
+                    Event::Kept(n) => g.0 = n,
+                    Event::Token(t) => g.1.push(t),
+                    _ => {}
+                }
+                true
+            }),
+        );
+        while batch.step().unwrap() {}
+        let g = out.lock().unwrap();
+        (g.0, g.1.clone())
+    };
+    let fresh = |v: Option<VisualPrompt>| {
+        let mut e = open_target(&step, &w, 16, &host_settings());
+        run(&mut Batch::new(&mut e, Box::new(Fair)), ask(v)).1
+    };
+    let (want_b, want_txt) = (fresh(Some(vis(-3.0))), fresh(None));
+    let mut eng = open_target(&step, &w, 16, &host_settings());
+    let mut batch = Batch::new(&mut eng, Box::new(Fair));
+    batch.reuse();
+    let (kept_a, got_a) = run(&mut batch, ask(Some(vis(3.0))));
+    let (kept_b, got_b) = run(&mut batch, ask(Some(vis(-3.0))));
+    let (kept_txt, got_txt) = run(&mut batch, ask(None));
+    assert_eq!((kept_a, kept_b), (0, 0));
+    assert_eq!((&got_b, &got_txt), (&want_b, &want_txt));
+    assert_ne!(got_a, got_b);
+    assert!(kept_txt <= 2);
 }
