@@ -24,8 +24,8 @@ pub use dims::{Dim, DimExpr, DimName, Shape, Size};
 pub use infer::{ErrorKind, TypeError, infer};
 pub use json::{FormatError, VERSION};
 pub use node::{
-    Act, Attend, CalibTap, Composite, Conv, Delta, Entry, EntryKind, Graph, Mask, Node, NodeId, Op,
-    Output, Pairs, PathSeg, Port, Region, Role, Row, Select, View, Weight, erf,
+    Act, Attend, CalibTap, Composite, Conv, Delta, Entry, EntryKind, Graph, GroupIndex, Mask, Node,
+    NodeId, Op, Output, Pairs, PathSeg, Port, Region, Role, Row, Select, View, Weight, erf,
 };
 pub use numerics::{Math, Numerics, Order, sums_ranks};
 pub use own::{own_rows, own_rows_attn};

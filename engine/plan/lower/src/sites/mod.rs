@@ -9,7 +9,7 @@ mod near;
 mod stage;
 mod top;
 
-pub use attend::{Attend, Delta};
+pub use attend::{Attend, Delta, GroupIndex};
 pub use chain::Chain;
 pub use coded::Coded;
 pub use gather::Gather;

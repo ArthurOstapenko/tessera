@@ -271,8 +271,13 @@ impl<'a> Tree<'a> {
         let n_kept = self.g.kept.len();
         let mut kept_appends = vec![None; n_kept];
         for (idx, n) in self.nodes.iter().enumerate() {
-            if let Term::Op(Op::Append(k)) = &n.term
-                && let Some(slot) = kept_appends.get_mut(*k as usize)
+            let k = match &n.term {
+                Term::Op(Op::Append(k)) => Some(*k),
+                Term::Op(Op::GroupIndex(gi)) => gi.group_cache,
+                _ => None,
+            };
+            if let Some(k) = k
+                && let Some(slot) = kept_appends.get_mut(k as usize)
                 && slot.is_none()
             {
                 *slot = Some(T(idx as u32));

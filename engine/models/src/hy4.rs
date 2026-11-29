@@ -15,9 +15,9 @@ use tessera_trace::hf::{
     ATTENTION_BIAS, EPS, HEADS, HIDDEN, HIDDEN_ACT, LAYERS, TIED, TOP_K, VOCAB,
 };
 use tessera_trace::{
-    Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear,
-    Mask, Model, Norm, Pairs, PathSeg, Port, Role, Shape, Size, Tensor, TensorType, Vector,
-    Weights,
+    Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, GroupIndex,
+    Kept, Linear, Mask, Model, Norm, Pairs, PathSeg, Port, Role, Shape, Size, Tensor, TensorType,
+    Vector, Weights,
 };
 use tessera_trace::{pick, step_ports_with, tokens};
 
@@ -37,6 +37,12 @@ const ENGRAM_LAYERS: DimName = DimName::named("EngramLayers");
 const ENGRAM_HEADS: DimName = DimName::named("EngramHeads");
 const ENGRAM_HEAD_DIM: DimName = DimName::named("EngramHeadDim");
 const ENGRAM_DIM: DimName = DimName::named("EngramDim");
+const IDX_HEADS: DimName = DimName::named("IdxHeads");
+const IDX_DIM: DimName = DimName::named("IdxDim");
+const IDX_NOPE: DimName = DimName::named("IdxNope");
+const IDX_RATIO: DimName = DimName::named("IdxRatio");
+const IDX_RAW_DIM: DimName = DimName::named("IdxRawDim");
+const IDX_GRP_DIM: DimName = DimName::named("IdxGrpDim");
 
 /// Epsilon for Engram RMSNorm layers.
 const ENGRAM_EPS: f32 = f32::EPSILON;
@@ -54,6 +60,16 @@ impl Engram {
     pub fn dim(&self) -> u64 {
         self.heads * self.head_dim
     }
+}
+
+/// Compressed group DSA indexer dimensions.
+#[derive(Clone, Copy, Debug)]
+pub struct CompressedIndex {
+    pub heads: u64,
+    pub dim: u64,
+    pub ratio: u64,
+    pub group_topk: u64,
+    pub candidate_topk: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +98,7 @@ pub struct Config {
     pub swiglu_limit: Option<f32>,
     pub eps: f32,
     pub engram: Option<Engram>,
+    pub index: Option<CompressedIndex>,
     pub tied: bool,
 }
 
@@ -127,6 +144,14 @@ impl Config {
                 head_dim,
             }
         });
+        let ratio: u64 = k.read_or(&at, "compressed_indexer_compress_ratio", 0);
+        let index = (ratio > 0).then(|| CompressedIndex {
+            heads: k.read_or(&at, "compressed_indexer_num_attention_heads", 16),
+            dim: k.read_or(&at, "compressed_indexer_head_dim", 128),
+            ratio,
+            group_topk: k.read_or(&at, "compressed_indexer_group_topk", 512),
+            candidate_topk: k.read_or(&at, "compressed_indexer_candidate_topk", 2048),
+        });
         Self {
             stack: Stack::sized(
                 [vocab, hidden, layers, heads, head_dim, ffn],
@@ -154,6 +179,7 @@ impl Config {
             swiglu_limit: (limit > 0.0).then_some(limit),
             eps: k.read(&at, EPS),
             engram,
+            index,
             tied: k.read_or(&at, TIED, false),
         }
     }
@@ -188,6 +214,13 @@ impl Config {
                 heads: 16,
                 head_dim: 96,
             }),
+            index: Some(CompressedIndex {
+                heads: 16,
+                dim: 128,
+                ratio: 4,
+                group_topk: 512,
+                candidate_topk: 2048,
+            }),
             tied: false,
         }
     }
@@ -211,7 +244,22 @@ impl Config {
             routed_hidden: 8,
             route_scale: 2.0,
             engram: None,
+            index: None,
             ..Self::hy4_flash(2, 16)
+        }
+    }
+
+    /// Small two-layer Hy4-flash with compressed sparse indexing.
+    pub fn hy4_small_sparse() -> Self {
+        Self {
+            index: Some(CompressedIndex {
+                heads: 4,
+                dim: 16,
+                ratio: 4,
+                group_topk: 2,
+                candidate_topk: 8,
+            }),
+            ..Self::hy4_small()
         }
     }
 
@@ -254,6 +302,16 @@ impl Config {
                 (ENGRAM_HEADS, eng.heads),
                 (ENGRAM_HEAD_DIM, eng.head_dim),
                 (ENGRAM_DIM, eng.dim()),
+            ]);
+        }
+        if let Some(ix) = &self.index {
+            own.extend([
+                (IDX_HEADS, ix.heads),
+                (IDX_DIM, ix.dim),
+                (IDX_NOPE, ix.dim.saturating_sub(self.rope)),
+                (IDX_RATIO, ix.ratio),
+                (IDX_RAW_DIM, 2 * ix.dim),
+                (IDX_GRP_DIM, ix.dim / ix.ratio.max(1)),
             ]);
         }
         self.stack.dims(&own)
@@ -438,6 +496,94 @@ impl HeadCount for Swa {
     const DIM: DimName = SWA_HEADS;
 }
 
+/// Compressed group DSA indexer weights.
+struct CompressedIndexer {
+    q_proj: Linear,
+    head_w: Linear,
+    tk_proj: Linear,
+    tk_norm: Norm,
+    kv_proj: Linear,
+    kg_proj: Linear,
+    ape: Tensor,
+    k_norm: Vector,
+}
+
+impl CompressedIndexer {
+    fn declare(m: &Model, path: &mut Vec<PathSeg>) -> Self {
+        let hid: DimExpr = Hidden.into();
+        let ql: DimExpr = Q_LATENT.into();
+        let d: DimExpr = IDX_DIM.into();
+        path.push(PathSeg::Field("ape".into()));
+        let ape = m.weight(path, TensorType::new([IDX_RATIO, IDX_DIM], DType::F32));
+        path.pop();
+        Self {
+            q_proj: part(m, path, "q_proj", &[ql, IDX_HEADS * IDX_DIM]),
+            head_w: part(m, path, "head_w", &[hid.clone(), IDX_HEADS.into()]),
+            tk_proj: part(m, path, "tk_proj", &[hid, d.clone()]),
+            tk_norm: part(m, path, "tk_norm", std::slice::from_ref(&d)),
+            kv_proj: part(m, path, "kv_proj", &[d.clone(), d.clone()]),
+            kg_proj: part(m, path, "kg_proj", &[d.clone(), d.clone()]),
+            ape,
+            k_norm: part(m, path, "k_norm", std::slice::from_ref(&d)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pick(
+        &self,
+        m: &Model,
+        c: &Config,
+        h: &Tensor,
+        qr: &Tensor,
+        positions: &Tensor,
+        lead: &[DimExpr],
+        slots: Option<&Tensor>,
+        caches: Option<(&Kept, &Kept)>,
+    ) -> Tensor {
+        let ix = c.index.expect("indexer configured");
+        let q_raw = qr
+            .matmul(&self.q_proj)
+            .reshape(cat(lead, [IDX_HEADS.into(), IDX_DIM.into()]));
+        let last = lead.len() as u32 + 1;
+        let q = if c.rope == 0 || c.rope >= ix.dim {
+            q_raw.rope(positions, c.rope_theta_dsa, Pairs::Adjacent)
+        } else {
+            let front = q_raw.slice(last, 0u64, IDX_NOPE);
+            let back = q_raw.slice(last, IDX_NOPE, ROPE).rope(
+                positions,
+                c.rope_theta_dsa,
+                Pairs::Adjacent,
+            );
+            front.concat(&back)
+        };
+        let hw_scale = 1.0 / ((ix.heads * ix.dim) as f32).sqrt();
+        let hw = h.matmul(&self.head_w).scale(hw_scale);
+        let tk = h.matmul(&self.tk_proj).rms_norm(&self.tk_norm, c.eps);
+        let kv = tk.matmul(&self.kv_proj);
+        let kg = tk.matmul(&self.kg_proj);
+        let cfg = GroupIndex {
+            ratio: ix.ratio as u32,
+            rope: c.rope as u32,
+            theta: c.rope_theta_dsa,
+            eps: c.eps,
+            group_topk: ix.group_topk as u32,
+            candidate_topk: ix.candidate_topk as u32,
+            raw_state: None,
+            group_cache: None,
+        };
+        let kn = self.k_norm.stored();
+        match (slots, caches) {
+            (Some(sl), Some((raw, grp))) => m.group_index_rows(
+                cfg,
+                [&q, &hw, &kv, &kg, &self.ape, kn],
+                [sl, positions],
+                [raw, grp],
+            ),
+            _ => m.group_index(cfg, [&q, &hw, &kv, &kg, &self.ape, kn, positions]),
+        }
+    }
+}
+
 /// Gated absorbed MLA block with per-head sinks.
 struct GatedMla<H: HeadCount> {
     input_norm: Norm,
@@ -492,6 +638,7 @@ impl<H: HeadCount> GatedMla<H> {
         mask: Mask,
         theta: f32,
         step: Option<(&Kept, &Tensor)>,
+        idx: Option<(&CompressedIndexer, Option<(&Kept, &Kept)>)>,
         taps: &CalibTaps,
     ) -> Tensor {
         let nh = H::DIM;
@@ -500,6 +647,9 @@ impl<H: HeadCount> GatedMla<H> {
         let h = h_in.rms_norm(&self.input_norm, c.eps);
         let qr = h.matmul(&self.q_a).rms_norm(&self.q_norm, c.eps);
         taps.note(CalibTap::QResid, &qr);
+        let picked = idx.map(|(ix, caches)| {
+            ix.pick(m, c, &h, &qr, positions, lead, step.map(|(_, s)| s), caches)
+        });
         let q = qr
             .matmul(&self.q_b)
             .reshape(cat(lead, [nh.into(), NOPE + ROPE]));
@@ -526,7 +676,7 @@ impl<H: HeadCount> GatedMla<H> {
                     .expand(feat, nh);
                 let k = per_head.slice(head_ax, 0u64, NOPE).concat(&sh_exp);
                 let v = per_head.slice(head_ax, NOPE, HeadDim);
-                m.attend_sinks(mask, scale, [&q_cat, &k, &v], None, sinks)
+                m.attend_sinks(mask, scale, [&q_cat, &k, &v], picked.as_ref(), sinks)
             }
             Some((kv_cache, slots)) => {
                 let by = [slots, positions];
@@ -546,8 +696,14 @@ impl<H: HeadCount> GatedMla<H> {
                     .matmul_rows(&to_lat)
                     .permute(&swap)
                     .concat(&q_rope);
-                let raw =
-                    m.attend_rows_sinks(mask, scale, [&q_abs, &k_all, &k_all], by, None, sinks);
+                let raw = m.attend_rows_sinks(
+                    mask,
+                    scale,
+                    [&q_abs, &k_all, &k_all],
+                    by,
+                    picked.as_ref(),
+                    sinks,
+                );
                 let to_val = set().slice(1, NOPE, HeadDim);
                 raw.slice(2, 0u64, LATENT)
                     .permute(&swap)
@@ -579,6 +735,7 @@ struct Hy4<E: LatentExperts> {
     attn_hc: Vec<HyperConn>,
     mlp_hc: Vec<HyperConn>,
     dsa: Vec<GatedMla<Dsa>>,
+    indexers: Vec<CompressedIndexer>,
     swa: Vec<GatedMla<Swa>>,
     dense: Vec<DenseMlp>,
     moe: Vec<LatentMoe<E>>,
@@ -594,12 +751,20 @@ impl<E: LatentExperts> Hy4<E> {
         let layers = c.stack.layers as usize;
         let eng_n = c.engram.as_ref().map_or(0, |e| e.layers.len());
         let moe_n = c.stack.layers.saturating_sub(c.dense_layers) as usize;
+        let idx_n = if c.index.is_some() {
+            c.dsa_count() as usize
+        } else {
+            0
+        };
         Self {
             embed: part(m, &mut p, "embed", &[Vocab.into(), hid.clone()]),
             engram: each_part(&mut p, "engram", eng_n, |p| EngramBlock::declare(m, p, c)),
             attn_hc: declare_parts(m, &mut p, "attn_hc", layers, &[]),
             mlp_hc: declare_parts(m, &mut p, "mlp_hc", layers, &[]),
             dsa: declare_parts(m, &mut p, "dsa", c.dsa_count() as usize, &[]),
+            indexers: each_part(&mut p, "indexers", idx_n, |p| {
+                CompressedIndexer::declare(m, p)
+            }),
             swa: declare_parts(m, &mut p, "swa", c.swa_count() as usize, &[]),
             dense: declare_parts(m, &mut p, "dense", c.dense_layers as usize, &[]),
             moe: declare_parts(m, &mut p, "moe", moe_n, &[]),
@@ -614,6 +779,8 @@ struct StepState<'a> {
     slots: &'a Tensor,
     taps: &'a [u64],
     kv: Vec<Kept>,
+    idx_raw: Vec<Kept>,
+    idx_grp: Vec<Kept>,
 }
 
 fn run<E: LatentExperts>(
@@ -661,10 +828,15 @@ fn run<E: LatentExperts>(
                             swa_mask,
                             c.rope_theta_swa,
                             cache,
+                            None,
                             calib,
                         )]
                     } else {
                         let block = &w.dsa[di];
+                        let idx = w.indexers.get(di).map(|ix| {
+                            let ic = step.map(|st| (&st.idx_raw[di], &st.idx_grp[di]));
+                            (ix, ic)
+                        });
                         di += 1;
                         [block.apply(
                             m,
@@ -675,6 +847,7 @@ fn run<E: LatentExperts>(
                             Mask::Causal,
                             c.rope_theta_dsa,
                             cache,
+                            idx,
                             calib,
                         )]
                     }
@@ -759,10 +932,23 @@ pub fn stepper<E: LatentExperts>(c: &Config) -> Graph {
     let ([tokens, positions, slots], ple_in, allowed) = step_ports_with(&m, masked, ple);
     let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
     let kv = (0..c.stack.layers).map(|_| m.kept(kv_ty.clone())).collect();
+    let (idx_raw, idx_grp) = if c.index.is_some() {
+        let dsa_n = c.dsa_count() as usize;
+        let raw_ty = TensorType::new([Seqs, IDX_RATIO, IDX_RAW_DIM], DType::F32);
+        let grp_ty = TensorType::new([Seqs, Context, IDX_GRP_DIM], DType::F32);
+        (
+            (0..dsa_n).map(|_| m.kept(raw_ty.clone())).collect(),
+            (0..dsa_n).map(|_| m.kept(grp_ty.clone())).collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let state = StepState {
         slots: &slots,
         taps: &c.stack.taps,
         kv,
+        idx_raw,
+        idx_grp,
     };
     let (logits, taps) = run(
         &m,

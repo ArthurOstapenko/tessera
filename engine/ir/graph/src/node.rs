@@ -177,6 +177,30 @@ pub struct Delta {
     pub state: Option<u32>,
 }
 
+/// Compressed group DSA indexer pooling `ratio` tokens per group.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GroupIndex {
+    /// Tokens pooled into one compressed group key.
+    pub ratio: u32,
+    /// Trailing rotary dimensions on each key.
+    pub rope: u32,
+    /// RoPE base frequency for compressed group keys.
+    pub theta: f32,
+    /// RMSNorm epsilon before group key rotation.
+    pub eps: f32,
+    /// Selected groups including the current group.
+    pub group_topk: u32,
+    /// Emitted token indices per query row.
+    pub candidate_topk: u32,
+    /// Kept per-slot incomplete group buffer `[Seqs, ratio, 2 * D]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_state: Option<u32>,
+    /// Kept compressed group key cache `[Seqs, Context, D / ratio]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_cache: Option<u32>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mask {
     /// Query and key ends align, so queries see earlier keys.

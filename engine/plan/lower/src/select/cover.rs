@@ -468,8 +468,15 @@ impl<'a> Cover<'a> {
                         self.streams && self.tree.weighed(*t),
                     ),
                     Read::Kept(index) => match self.tree.kept_rows(*index) {
-                        Some((t, _)) => (self.tree.node(t).form, self.tree.elements(t), false),
-                        None => continue,
+                        Some((t, _))
+                            if !matches!(
+                                self.tree.node(t).term,
+                                Term::Op(tessera_graph::Op::GroupIndex(_))
+                            ) =>
+                        {
+                            (self.tree.node(t).form, self.tree.elements(t), false)
+                        }
+                        _ => continue,
                     },
                     Read::Draft(_) => continue,
                 };

@@ -4,7 +4,7 @@ mod attend;
 mod rows;
 
 use crate::dims::{Dim, DimExpr, DimName, Poly, Shape};
-use crate::node::{Graph, Op, View};
+use crate::node::{Graph, GroupIndex, Op, View};
 use crate::select;
 use crate::types::{DType, Placement, TensorType};
 use attend::{attend, heads_fit};
@@ -156,6 +156,7 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
                 None => delta(&g.dims, args),
             }
         }
+        Op::GroupIndex(gi) => group_index(g, *gi, args),
         Op::Row(r) => row(&g.dims, &r.0, args),
         Op::Mask(_) => select::mask(args[0]),
         Op::Append(i) => {
@@ -511,4 +512,88 @@ fn append(dims: &[Dim], kept: &TensorType, a: &[&TensorType]) -> Result<TensorTy
         },
     )?;
     Ok(kept.clone())
+}
+
+/// Validates a compressed group indexer in forward or ragged mode.
+fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorType, TypeError> {
+    finite(gi.theta, "group index rope theta")?;
+    finite(gi.eps, "group index norm eps")?;
+    let valid = gi.ratio > 0
+        && gi.group_topk > 0
+        && gi.candidate_topk > 0
+        && gi.rope.is_multiple_of(2)
+        && gi.raw_state.is_some() == gi.group_cache.is_some();
+    need(valid, ErrorKind::Shape, || {
+        "group index requires positive ratio, topk, even rope, and paired kept caches".into()
+    })?;
+    let (q, hw, kv, kg, ape, kn) = (a[0], a[1], a[2], a[3], a[4], a[5]);
+    let ragged = gi.raw_state.is_some();
+    let lead = if ragged { 1 } else { 2 };
+    let fits = q.rank() == lead + 2
+        && hw.rank() == lead + 1
+        && kv.rank() == lead + 1
+        && kg.rank() == lead + 1
+        && ape.rank() == 2
+        && kn.rank() == 1
+        && same_shape(&g.dims, &front(&q.shape, lead), &front(&hw.shape, lead))?
+        && same_shape(&g.dims, &front(&q.shape, lead), &front(&kv.shape, lead))?
+        && same_shape(&g.dims, &front(&q.shape, lead), &front(&kg.shape, lead))?
+        && same(&g.dims, &q.shape.0[lead], &hw.shape.0[lead])?
+        && same(&g.dims, &q.shape.0[lead + 1], &kv.shape.0[lead])?
+        && same(&g.dims, &q.shape.0[lead + 1], &kg.shape.0[lead])?
+        && same(&g.dims, &ape.shape.0[0], &DimExpr::Const(gi.ratio as u64))?
+        && same(&g.dims, &ape.shape.0[1], &kv.shape.0[lead])?
+        && same(&g.dims, &kn.shape.0[0], &kv.shape.0[lead])?;
+    need(fits, ErrorKind::Shape, || {
+        format!(
+            "group index shapes mismatch: q={}, hw={}, kv={}, kg={}, ape={}, kn={}",
+            q.shape, hw.shape, kv.shape, kg.shape, ape.shape, kn.shape
+        )
+    })?;
+    let floats = [q, hw, kv, kg, ape, kn]
+        .iter()
+        .all(|t| t.dtype.is_float() && t.placement == Placement::Replicated);
+    need(floats, ErrorKind::DType, || {
+        "group index requires replicated float inputs".into()
+    })?;
+    if ragged {
+        let raw_i = gi.raw_state.expect("checked") as usize;
+        let grp_i = gi.group_cache.expect("checked") as usize;
+        let miss = || TypeError {
+            kind: ErrorKind::Reference,
+            message: "group index kept cache index out of range".into(),
+        };
+        let raw = g.kept.get(raw_i).ok_or_else(miss)?;
+        let grp = g.kept.get(grp_i).ok_or_else(miss)?;
+        let cache_ok = raw.rank() == 3
+            && grp.rank() == 3
+            && raw.dtype == DType::F32
+            && grp.dtype == DType::F32
+            && raw.placement == Placement::Replicated
+            && grp.placement == Placement::Replicated
+            && same(&g.dims, &raw.shape.0[0], &grp.shape.0[0])?
+            && same(&g.dims, &raw.shape.0[1], &DimExpr::Const(gi.ratio as u64))?;
+        need(cache_ok, ErrorKind::Shape, || {
+            format!(
+                "group index caches require [Seqs, R, 2*D] and [Seqs, Context, D/R], got {} and {}",
+                raw.shape, grp.shape
+            )
+        })?;
+        row_ids(&g.dims, &kv.shape, a[6], a[7])?;
+    } else {
+        let pos = a[6];
+        let ok = pos.dtype == DType::U32
+            && pos.placement == Placement::Replicated
+            && same_shape(&g.dims, &pos.shape, &front(&q.shape, lead))?;
+        need(ok, ErrorKind::Shape, || {
+            format!("group index positions {} must match query lead", pos.shape)
+        })?;
+    }
+    let mut out = front(&q.shape, lead).0;
+    out.push(DimExpr::Const(gi.candidate_topk as u64));
+    Ok(TensorType {
+        shape: Shape(out),
+        dtype: DType::U32,
+        placement: Placement::Replicated,
+    })
 }

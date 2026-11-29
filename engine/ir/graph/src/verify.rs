@@ -145,6 +145,28 @@ fn check_kept(g: &Graph, owners: &[Option<u32>]) -> Result<(), TypeError> {
                     key,
                 );
             }
+        } else if let Op::GroupIndex(gi) = n.op {
+            if let Some(idx) = gi.group_cache
+                && let Some(u) = uses.get_mut(idx as usize)
+            {
+                let key = (*own, n.args.get(6).copied(), n.args.get(7).copied());
+                record_key(
+                    &mut u.first_append,
+                    &mut u.more_appends,
+                    &mut u.dup_append,
+                    key,
+                );
+            }
+            if let Some(idx) = gi.raw_state
+                && let Some(u) = uses.get_mut(idx as usize)
+            {
+                record_key(
+                    &mut u.first_state,
+                    &mut u.more_states,
+                    &mut u.dup_state,
+                    *own,
+                );
+            }
         } else if let Some(idx) = n.op.facts().state
             && let Some(u) = uses.get_mut(idx as usize)
         {

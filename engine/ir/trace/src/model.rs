@@ -5,8 +5,9 @@ use crate::weights::{Embed, Linears};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_graph::{
-    Attend, Composite, Delta, Dim, DimName, Entry, EntryKind, Graph, Mask, Node, NodeId, Numerics,
-    Op, Output, PathSeg, Port, Region, Role, Select, Size, TensorType, Weight, infer, verify,
+    Attend, Composite, Delta, Dim, DimName, Entry, EntryKind, Graph, GroupIndex, Mask, Node,
+    NodeId, Numerics, Op, Output, PathSeg, Port, Region, Role, Select, Size, TensorType, Weight,
+    infer, verify,
 };
 
 /// Shared by every tensor the description creates.
@@ -257,6 +258,38 @@ impl Model {
             state: Some(state.0),
         });
         push(&self.g, op, &[q, k, v, decay, rate, slots, positions])
+    }
+
+    /// Compressed group DSA indexer over whole sequences.
+    pub fn group_index(&self, cfg: GroupIndex, args: [&Tensor; 7]) -> Tensor {
+        let op = Op::GroupIndex(GroupIndex {
+            raw_state: None,
+            group_cache: None,
+            ..cfg
+        });
+        push(&self.g, op, &args)
+    }
+
+    /// Ragged compressed group DSA indexer updating kept caches.
+    pub fn group_index_rows(
+        &self,
+        cfg: GroupIndex,
+        inputs: [&Tensor; 6],
+        [slots, positions]: [&Tensor; 2],
+        [raw_state, group_cache]: [&Kept; 2],
+    ) -> Tensor {
+        let op = Op::GroupIndex(GroupIndex {
+            raw_state: Some(raw_state.0),
+            group_cache: Some(group_cache.0),
+            ..cfg
+        });
+        push(
+            &self.g,
+            op,
+            &[
+                inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], slots, positions,
+            ],
+        )
     }
 
     /// Marks the nodes `body` traces as one composite region.

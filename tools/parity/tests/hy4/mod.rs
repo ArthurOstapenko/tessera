@@ -24,7 +24,7 @@ const STEPPER: Stepper = Stepper {
 const SPEC: Spec = Spec {
     name: "hy4",
     release,
-    parameters: 155_546_910_285,
+    parameters: 155_577_786_957,
     regions: &[
         (Attention, 42),
         (Mlp, 1),

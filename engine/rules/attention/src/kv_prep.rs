@@ -173,6 +173,7 @@ pub(crate) struct KvScatter {
     pub lanes: bool,
     pub adjacent: bool,
     pub kept: &'static dyn Layout,
+    pub sparse: bool,
     pub x_form: &'static dyn Stored,
     pub w_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
@@ -217,7 +218,7 @@ fn kv_launches(k: &KvScatter, step: &Step) -> Vec<Launch> {
         step.read(3),
         step.out(),
     ];
-    args.extend(step.kept(k.kept));
+    args.extend(step.kept_for(k.kept, !k.sparse));
     args.extend([k.rows, k.latent, k.rope, k.turned].map(Arg::count));
     args.push(Arg::value(&k.eps));
     args.push(Arg::value(&k.theta));
@@ -252,7 +253,7 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 4])> {
     let Term::Op(Op::Append(index)) = node.term else {
         return None;
     };
-    let (_, context) = tree.kept_rows(index)?;
+    let (_, kept, context) = tree.kept_layout(index)?;
     let [mut src, slots, positions] = node.args[..] else {
         return None;
     };
@@ -323,7 +324,8 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 4])> {
         context,
         lanes: true,
         adjacent: pairs == Pairs::Adjacent,
-        kept: tree.kept,
+        kept,
+        sparse: tree.is_sparse_kept(index),
         x_form: plain(kv_node.form),
         w_form: plain(tree.node(norm_w).form),
         out_form: writable(node.form),

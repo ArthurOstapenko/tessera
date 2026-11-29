@@ -6,6 +6,7 @@ mod cpu_test;
 mod fold;
 #[cfg(test)]
 mod fold_test;
+mod group_index;
 #[cfg(test)]
 mod interp_test;
 mod round;

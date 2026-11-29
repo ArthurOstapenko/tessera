@@ -192,6 +192,31 @@ impl Held {
         self.kept[i] = Some(Tensor::f32(shape, buf));
         Ok(out)
     }
+
+    /// Reads and updates two kept float tensors together.
+    fn state_pair<R>(
+        &mut self,
+        i0: usize,
+        shape0: Vec<usize>,
+        i1: usize,
+        shape1: Vec<usize>,
+        f: impl FnOnce(&mut [f32], &mut [f32]) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        self.kept.resize(self.kept.len().max(i0.max(i1) + 1), None);
+        let load = |slot: &Option<Tensor>, sh: &[usize]| -> Result<Vec<f32>, Error> {
+            let len: usize = sh.iter().product();
+            match slot.as_ref() {
+                Some(old) if old.shape == sh => Ok(old.floats()?.to_vec()),
+                _ => Ok(vec![0.0f32; len]),
+            }
+        };
+        let mut b0 = load(&self.kept[i0], &shape0)?;
+        let mut b1 = load(&self.kept[i1], &shape1)?;
+        let out = f(&mut b0, &mut b1)?;
+        self.kept[i0] = Some(Tensor::f32(shape0, b0));
+        self.kept[i1] = Some(Tensor::f32(shape1, b1));
+        Ok(out)
+    }
 }
 
 /// Runs `entry` with nothing kept from earlier launches.
@@ -493,6 +518,25 @@ fn run_on(
                             .state(idx, shape, |s| cpu::delta_rows(&num, d, a, seqs, s))?
                     }
                 }
+                Op::GroupIndex(gi) if gi.raw_state.is_some() => {
+                    if r > 0 && n.ty.placement == Placement::Replicated {
+                        outs[0].clone()
+                    } else {
+                        let r_idx = gi.raw_state.expect("checked") as usize;
+                        let g_idx = gi.group_cache.expect("checked") as usize;
+                        let r_shape = sizes.shape(&g.kept[r_idx].shape)?;
+                        let g_shape = sizes.shape(&g.kept[g_idx].shape)?;
+                        let (seqs, ctx) = (g_shape[0], g_shape[1]);
+                        let a = [
+                            args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
+                        ];
+                        store
+                            .rank(r)
+                            .state_pair(r_idx, r_shape, g_idx, g_shape, |rs, gc| {
+                                crate::group_index::group_index_rows(*gi, a, seqs, ctx, rs, gc)
+                            })?
+                    }
+                }
                 Op::Select(Select::TopK { .. }) => {
                     let k = *wants[r].last().expect("verified rank");
                     top_k(args[0], k, first, whole_col)?
@@ -700,6 +744,12 @@ impl Context<'_> {
             }
             Op::Conv(c) => cpu::conv(args[0], args[1], c.dilation as usize),
             Op::Delta(d) => cpu::delta(num, d, [args[0], args[1], args[2], args[3], args[4]]),
+            Op::GroupIndex(gi) => crate::group_index::group_index(
+                *gi,
+                [
+                    args[0], args[1], args[2], args[3], args[4], args[5], args[6],
+                ],
+            ),
             Op::Mask(mask) => masked(*mask, args[0]),
             Op::Row(row) => self.stages(num, &row.0, args),
             Op::Select(Select::Gather) => cpu::gather(args[0], args[1], self.first),

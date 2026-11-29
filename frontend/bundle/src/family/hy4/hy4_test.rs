@@ -183,3 +183,35 @@ fn pcg64_multipliers_match_hy4() {
         assert_eq!(got, expected, "layer_id={layer_id}");
     }
 }
+
+#[test]
+fn sparse_rules_resolve() {
+    use tessera_checkpoint::Stored;
+    let mut cfg = Config::hy4_small_sparse();
+    (cfg.stack.hidden, cfg.stack.ffn, cfg.routed_hidden) = (256, 128, 128);
+    cfg.engram = Some(tessera_engine::hy4::Engram {
+        layers: vec![1],
+        heads: 2,
+        head_dim: 4,
+    });
+    let mut slices = small_engram_slices();
+    let ci = "model.layers.0.self_attn.compressed_indexer";
+    let s = |name: String, shape: Vec<usize>| tessera_checkpoint::Slice {
+        name,
+        shape,
+        stored: Stored::F32,
+    };
+    slices.extend([
+        s(format!("{ci}.query_projection.weight"), vec![64, 8]),
+        s(format!("{ci}.head_weight_projection.weight"), vec![4, 256]),
+        s(format!("{ci}.token_key_projection.weight"), vec![16, 256]),
+        s(format!("{ci}.token_key_norm.weight"), vec![16]),
+        s(format!("{ci}.key_value_projection.weight"), vec![16, 16]),
+        s(format!("{ci}.key_gate_projection.weight"), vec![16, 16]),
+        s(format!("{ci}.intra_group_ape"), vec![4, 16]),
+        s(format!("{ci}.key_norm.weight"), vec![16]),
+    ]);
+    let g = program::<RotatedLatent>(&cfg);
+    let claims = crate::names::resolve(&g, &slices, &[&rules(&cfg, true)]).unwrap();
+    assert_eq!(claims.len(), g.weights.len());
+}

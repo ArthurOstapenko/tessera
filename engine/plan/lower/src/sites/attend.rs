@@ -304,3 +304,83 @@ impl Delta {
         count * self.heads * self.width
     }
 }
+
+/// A compressed group DSA indexer site, whole-sequence or ragged.
+#[derive(Clone, Copy, Debug)]
+pub struct GroupIndex {
+    pub cfg: tessera_graph::GroupIndex,
+    /// `[q, hw, kv, kg, ape, k_norm]`.
+    pub reads: [T; 6],
+    /// Whole-sequence positions `[Seqs, Context]`.
+    pub positions: T,
+    /// Ragged kept caches `[raw_state, group_cache]` and `slots`.
+    pub state: Option<([u32; 2], T)>,
+    pub seqs: usize,
+    pub rows: Extent,
+    pub context: usize,
+    pub heads: usize,
+    pub dim: usize,
+}
+
+impl GroupIndex {
+    /// Total output `u32` elements emitted by this site.
+    pub fn out(&self) -> usize {
+        let lead = match self.state {
+            Some(_) => self.rows.most(),
+            None => self.seqs * self.rows.most(),
+        };
+        lead * self.cfg.candidate_topk as usize
+    }
+}
+
+impl Pattern for GroupIndex {
+    fn find(tree: &Tree, at: T) -> Option<Self> {
+        let node = tree.node(at);
+        let Term::Op(Op::GroupIndex(cfg)) = &node.term else {
+            return None;
+        };
+        if let (Some(rk), Some(gk)) = (cfg.raw_state, cfg.group_cache) {
+            let [q_t, hw_t, kv_t, kg_t, ape_t, kn_t, slots, positions] = node.args[..] else {
+                return None;
+            };
+            let q = tree.node(q_t);
+            let &[_, heads, dim] = &q.shape[..] else {
+                return None;
+            };
+            let fixed = tree.fixed_kept(gk)?;
+            let (seqs, context) = (fixed[0], fixed[1]);
+            return Some(Self {
+                cfg: *cfg,
+                reads: [q_t, hw_t, kv_t, kg_t, ape_t, kn_t],
+                positions,
+                state: Some(([rk, gk], slots)),
+                seqs,
+                rows: q.extents[0],
+                context,
+                heads,
+                dim,
+            });
+        }
+        let [q_t, hw_t, kv_t, kg_t, ape_t, kn_t, positions] = node.args[..] else {
+            return None;
+        };
+        let q = tree.node(q_t);
+        if q.extents[0].runtime() {
+            return None;
+        }
+        let &[seqs, ctx, heads, dim] = &q.shape[..] else {
+            return None;
+        };
+        Some(Self {
+            cfg: *cfg,
+            reads: [q_t, hw_t, kv_t, kg_t, ape_t, kn_t],
+            positions,
+            state: None,
+            seqs,
+            rows: q.extents[1],
+            context: ctx,
+            heads,
+            dim,
+        })
+    }
+}

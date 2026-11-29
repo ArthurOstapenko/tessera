@@ -136,6 +136,22 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
             si += 1;
             p
         } else {
+            if c.index.is_some() {
+                let ip = format!("indexers.{di}");
+                let src = format!("{at}.self_attn.compressed_indexer");
+                for (dst, name) in [
+                    ("q_proj", "query_projection"),
+                    ("head_w", "head_weight_projection"),
+                    ("tk_proj", "token_key_projection"),
+                    ("tk_norm", "token_key_norm"),
+                    ("kv_proj", "key_value_projection"),
+                    ("kg_proj", "key_gate_projection"),
+                    ("ape", "intra_group_ape"),
+                    ("k_norm", "key_norm"),
+                ] {
+                    rules.push((format!("{ip}.{dst}"), format!("{src}.{name}")));
+                }
+            }
             let p = format!("dsa.{di}");
             di += 1;
             p

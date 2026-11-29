@@ -1,7 +1,7 @@
 //! Ops: one table row each, with their facts.
 
 use crate::dims::{DimExpr, Shape};
-use crate::node::{Attend, Conv, Delta, Mask, Row, Select, View};
+use crate::node::{Attend, Conv, Delta, GroupIndex, Mask, Row, Select, View};
 use crate::stages::{Pin, Stage};
 use crate::types::DType;
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,13 @@ ops! {
     }
     /// Each channel sums its last `K` rows, weighted by taps.
     Conv(c: Conv) => { args: 2 + 2 * usize::from(c.state.is_some()), state: c.state }
+    /// Compressed group DSA indexer returning candidate token indices.
+    GroupIndex(gi: GroupIndex) => {
+        args: 7 + usize::from(gi.raw_state.is_some()),
+        reduces: true,
+        state: gi.raw_state,
+        pin: Pin::Attention,
+    }
     /// Scores `[.., Queries, Keys]`. Unseen keys become negative infinity.
     Mask(m: Mask) => {}
     /// Appends rows to kept rows. The result holds all.
@@ -154,7 +161,8 @@ impl Op {
             | Op::Row(_)
             | Op::Cast(_)
             | Op::Mean(_)
-            | Op::Mix(_) => self.clone(),
+            | Op::Mix(_)
+            | Op::GroupIndex(_) => self.clone(),
         }
     }
 }
