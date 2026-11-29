@@ -12,10 +12,10 @@
 #define MM_BF16_SK_BLK 4
 #endif
 #ifndef MM_MX_R8_BLK
-#define MM_MX_R8_BLK 6
+#define MM_MX_R8_BLK 4
 #endif
 #ifndef MM_MX_R8_SK_BLK
-#define MM_MX_R8_SK_BLK 6
+#define MM_MX_R8_SK_BLK 4
 #endif
 #ifndef MM_MX_R16_BLK
 #define MM_MX_R16_BLK 4

@@ -295,7 +295,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
 fn mxfp8_ks(n: usize, k: usize, wide: bool, target: usize) -> usize {
     let chunks = k / 512;
     let nb = n / 16;
-    let max_nb = if wide { 112 } else { 256 };
+    let max_nb = if wide { 112 } else { 128 };
     if chunks <= 1 || nb >= max_nb {
         return 1;
     }
@@ -750,7 +750,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             let tall_rows = knob(tree, "fast_mm_mxfp8", "tall_rows", 16);
             if m <= tall_rows {
                 let wide = m > wide_rows;
-                let target = knob(tree, "fast_mm_mxfp8", "target_groups", 320);
+                let target = knob(tree, "fast_mm_mxfp8", "target_groups", 144);
                 let ks = set.unwrap_or_else(|| mxfp8_ks(n, k, wide, target));
                 let kind = match (wide, ks > 1) {
                     (false, true) => MmKind::Mxfp8Split,
