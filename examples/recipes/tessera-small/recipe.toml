@@ -1,6 +1,7 @@
 # thejagstudio/tessera-small: 16x16 palette sprites from a text prompt.
 # The weights are CC BY-NC 4.0. CLIP's text tower reads the prompt.
 name = "tessera-small"
+about = "tessera-small: 16x16 palette sprites from a text prompt (CC BY-NC 4.0)"
 # The graph comes from this crate, built for wasm.
 module = "model"
 

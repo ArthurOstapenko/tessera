@@ -21,8 +21,8 @@ pub(crate) enum Spot {
     Type(&'static str),
     /// Its `architectures[0]` or `_class_name`.
     Class(&'static str),
-    /// A test on the config text.
-    Probe(fn(&str) -> bool),
+    /// A test on the config text, and its subject.
+    Probe(&'static str, fn(&str) -> bool),
 }
 
 /// The inputs of a graph load.
@@ -101,7 +101,7 @@ impl Arch {
             let hit = match spot {
                 Spot::Type(t) => v[MODEL_TYPE.name].as_str() == Some(t),
                 Spot::Class(c) => class.iter().any(|s| s.as_str() == Some(c)),
-                Spot::Probe(probe) => probe(json),
+                Spot::Probe(_, probe) => probe(json),
             };
             if hit {
                 return true;
@@ -139,6 +139,40 @@ pub(crate) fn known() -> String {
     let mut names: Vec<&str> = ARCHES.iter().map(|a| a.name).collect();
     names.sort_unstable();
     names.join(", ")
+}
+
+/// A registered architecture and its `config.json` selectors.
+pub struct Known {
+    pub name: &'static str,
+    /// `model_type` values.
+    pub types: Vec<&'static str>,
+    /// `architectures[0]` or `_class_name` values.
+    pub classes: Vec<&'static str>,
+    /// Subjects of config text tests.
+    pub probes: Vec<&'static str>,
+}
+
+/// Every registered architecture, sorted by name.
+pub fn architectures() -> Vec<Known> {
+    let mut out = Vec::new();
+    for arch in ARCHES.iter() {
+        let mut known = Known {
+            name: arch.name,
+            types: Vec::new(),
+            classes: Vec::new(),
+            probes: Vec::new(),
+        };
+        for spot in arch.spot {
+            match spot {
+                Spot::Type(t) => known.types.push(*t),
+                Spot::Class(c) => known.classes.push(*c),
+                Spot::Probe(what, _) => known.probes.push(*what),
+            }
+        }
+        out.push(known);
+    }
+    out.sort_unstable_by_key(|k| k.name);
+    out
 }
 
 /// The error text for an unregistered `what`.

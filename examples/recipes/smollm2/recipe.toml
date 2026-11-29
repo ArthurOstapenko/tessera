@@ -1,5 +1,6 @@
 # HuggingFaceTB/SmolLM2-1.7B-Instruct with OpenAI tool calling.
 name = "smollm2"
+about = "SmolLM2 1.7B Instruct: chat with OpenAI tool calling"
 
 [weights]
 hf = "HuggingFaceTB/SmolLM2-1.7B-Instruct@31b70e2e869a7173562077fd711b654946d38674"

@@ -33,10 +33,40 @@ Join us on discord (https://discord.gg/8EAvYPV2rE) to discuss larger features to
 
 ## Supported Models
 
- - GLM 5.3
- - Qwen 0.6B
- - EmbeddingGemma 2
- - spaCy
+Each recipe pins a Hugging Face commit that runs. Run one with `tesserax --recipe <recipe>`.
+
+| Recipe | Weights | About |
+| --- | --- | --- |
+| `gemma-4-e4b` | [kindlingai/gemma-4-e4b-exlr8@0f1e200](https://huggingface.co/kindlingai/gemma-4-e4b-exlr8/tree/0f1e200dba737d3f2162950ab04614ebce2ab501) | Google Gemma 4 E4B: chat, questions and short writing tasks |
+| `qwen3-0.6b` | [Qwen/Qwen3-0.6B@c1899de](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca) | Qwen3 0.6B: a small, fast chat model |
+| `flux2-klein` | [black-forest-labs/FLUX.2-klein-4B@e7b7dc2](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) | FLUX.2 klein 4B: pictures from a text prompt |
+| `embeddinggemma-2` | [kindlingai/embeddinggemma-2-exlr8-k4@89e1767](https://huggingface.co/kindlingai/embeddinggemma-2-exlr8-k4/tree/89e1767badd6f15cb3b9cad8293e72019daa9d58) | EmbeddingGemma 2: one vector for each text, for search |
+| `examples/recipes/glm53-gb10x4` | [kindlingai/glm-5.3-exlr8-k2-k3-k4@9e25c28](https://huggingface.co/kindlingai/glm-5.3-exlr8-k2-k3-k4/tree/9e25c28a2e8808d8b2599d780521fd6af24e7558) | GLM-5.3 exlr8 (bit280) for four GB10 ranks with fused routed MoE |
+| `examples/recipes/qwen3-graph` | [Qwen/Qwen3-0.6B@c1899de](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca) | Qwen3 0.6B, with its step graph built by a wasm recipe module |
+| `examples/recipes/smollm2` | [HuggingFaceTB/SmolLM2-1.7B-Instruct@31b70e2](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct/tree/31b70e2e869a7173562077fd711b654946d38674) | SmolLM2 1.7B Instruct: chat with OpenAI tool calling |
+| `examples/recipes/tessera-small` | [thejagstudio/tessera-small@e019edd](https://huggingface.co/thejagstudio/tessera-small/tree/e019edd7b29367821c05e6261bc40294ce6f8d27) | tessera-small: 16x16 palette sprites from a text prompt (CC BY-NC 4.0) |
+
+Other weights load with `tesserax --model hf:<owner>/<name>` when their `config.json` names one of these architectures.
+
+| Architecture | `model_type` | `architectures` or `_class_name` |
+| --- | --- | --- |
+| `eg2` |  | `EmbeddingGemma2Model` |
+| `flux2` |  | `Flux2Transformer2DModel` |
+| `gemma4` | `gemma4`, `gemma4_unified` |  |
+| `granite` | `granite` |  |
+| `granitemoe` | `granitemoe` |  |
+| `hy4` | `hy_v4_flash` | `HYV4FlashForCausalLM`, `HYV4FlashForConditionalGeneration` |
+| `inkling2` | `inkling2_loop` | `Inkling2LoopForConditionalGeneration` |
+| `llama` | `llama` |  |
+| `mla` | DeepSeek-V3 config keys |  |
+| `qwen2` | `qwen2` |  |
+| `qwen3` | `qwen3` |  |
+| `qwen35` | `qwen3_5`, `qwen3_5_text` | `Qwen3_5ForConditionalGeneration` |
+| `qwen3_moe` | `qwen3_moe` |  |
+| `qwen3_vl` | `qwen3_vl` |  |
+| `qwen4_exp` | `qwen4_exp` | `Qwen4ExpForConditionalGeneration` |
+| `vae` |  | `AutoencoderKLFlux2` |
+| `spacy` | a spaCy pipeline folder, for `task tag` | |
 
 ## Development
 

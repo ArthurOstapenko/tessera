@@ -1,5 +1,6 @@
 # Qwen/Qwen3-0.6B, with its step graph built by this recipe's module.
 name = "qwen3-graph"
+about = "Qwen3 0.6B, with its step graph built by a wasm recipe module"
 # The graph comes from this crate, built for wasm.
 module = "model"
 

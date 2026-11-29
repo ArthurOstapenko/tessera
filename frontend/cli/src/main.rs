@@ -7,6 +7,9 @@ mod fetch;
 mod mcp;
 #[cfg(test)]
 mod mcp_test;
+mod models;
+#[cfg(test)]
+mod models_test;
 mod progress;
 mod serve;
 mod size;
@@ -33,6 +36,9 @@ const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit>>] [--mo
                  pick a command for it instead, and asks first on a terminal
   <command>      run one of the commands below
   task <task>    run one of the tasks below on the model
+  models [--readme <path>]
+                 print the model architectures and the tested weights. --readme
+                 rewrites the Supported Models section of that file
   mcp            serve the commands and tasks as MCP tools on stdin and stdout
   size [--ctx <tokens>] [--slots <n>] [--boot]
                  print the memory the model needs and this machine has, as
@@ -64,6 +70,7 @@ fn run(given: &[String]) -> Result<(), Stop> {
         }
         ("task", _) => task::run(origin, rest),
         ("mcp", _) => mcp::run(origin, rest),
+        ("models", _) => models::run(rest),
         ("teleport", _) => teleport::run(rest),
         ("size", _) => size::run(origin, rest),
         ("check-kernels", _) => check::run(origin, rest),

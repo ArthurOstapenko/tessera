@@ -38,7 +38,7 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part, Box<dyn Error + Send + Sync>> {
     )
 }
 
-arch!("mla", [Spot::Probe(probe)], step: step, part: part);
+arch!("mla", [Spot::Probe("DeepSeek-V3 config keys", probe)], step: step, part: part);
 
 /// The `config.json` keys a DeepSeek-V3 release sets.
 #[derive(Deserialize)]

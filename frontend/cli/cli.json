@@ -218,6 +218,16 @@
       "words": false,
       "commands": {}
     },
+    "models": {
+      "flags": [
+        {
+          "flag": "--readme",
+          "takes": true
+        }
+      ],
+      "words": false,
+      "commands": {}
+    },
     "mcp": {
       "flags": [],
       "words": false,
