@@ -9,8 +9,8 @@ use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, Role};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, Load};
 use tessera_lower::{Backend, Device, Pick, Pins, View, lower};
-use tessera_run::testing::runs;
 use tessera_run::{Run, open};
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Taps, TensorType, Weights};
 
@@ -364,7 +364,7 @@ fn m4_conv_device() -> Device {
         ..tessera_lower::Platform::assumed(tessera_lower::Limits::assumed())
     };
     p.limits.msl_bfloat = true;
-    Device::guess(&tessera_run::testing::host())
+    Device::guess(&tessera_run_device::testing::host())
         .on(p)
         .favoring("conv_metal")
 }

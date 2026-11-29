@@ -10,7 +10,7 @@ use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
 use tessera_lower::{Device, Pins, lower};
 use tessera_run::open;
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, fill, graphs, max_abs_diff, weights};
 use tessera_trace::{Linears, Model, Port, Weights};
 

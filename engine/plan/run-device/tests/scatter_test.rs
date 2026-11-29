@@ -4,10 +4,8 @@ use tessera_graph::{DType, Dim, DimName::*, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::{Device, Draft, Pins, Source, T, Tree, lower};
-use tessera_run::{
-    open,
-    testing::{host, runs},
-};
+use tessera_run::open;
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{
     Noise, fill,
     graphs::{floats, ids},

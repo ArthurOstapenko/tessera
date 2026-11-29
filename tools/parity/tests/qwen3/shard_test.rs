@@ -6,7 +6,7 @@ use tessera_lower::{Device, Plan, View, lower};
 use tessera_models::decoder::{Config, Swiglu, program, stepper};
 use tessera_parity::{pair, step_ranks};
 use tessera_run::Loopback;
-use tessera_run::testing::{host, runs};
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, fill, max_abs_diff};
 use tessera_trace::DimName::{Context, Seqs};
 use tessera_trace::{DimName, Norm, TensorType};

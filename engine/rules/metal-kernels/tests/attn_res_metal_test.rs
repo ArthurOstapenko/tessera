@@ -9,7 +9,7 @@ use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Device, Limits, Pins, Platform, lower};
 use tessera_run::open;
-use tessera_run::testing::{host, runs};
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Linear, Model, Port, Weights};
 

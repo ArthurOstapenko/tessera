@@ -16,6 +16,7 @@ use tessera_graph::{CalibTap, Composite, Graph, Op, PathSeg, Role, cut_region};
 use tessera_interp::{Tensor, run};
 use tessera_lower::Weight;
 use tessera_models::mla;
+use tessera_run_device as _;
 
 /// Validated metadata, token batches, and resume state for one run.
 pub(crate) struct RunPlan {

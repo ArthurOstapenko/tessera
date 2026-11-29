@@ -8,7 +8,7 @@ use tessera_testkit::{Noise, graphs, weights};
 fn tiled_matches_forms() {
     let settings = Settings {
         backend: Pick::Cpu,
-        ..tessera_run::testing::host()
+        ..tessera_run_device::testing::host()
     };
     let g = graphs::finished(&[Dim::bounded(Rows, 8)], [40, 37], Act::Silu);
     let sizes = [(Rows, 5)];

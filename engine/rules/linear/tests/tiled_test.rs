@@ -15,7 +15,7 @@ use tessera_linear::{BF16, PARTS, SCHEDULES, Schedule};
 use tessera_lower::form::{BF16_FORM, LOADS, named};
 use tessera_lower::{Compute, Device, Dialect, Pins, Settings, Source, Weight, lower, select};
 use tessera_run::open;
-use tessera_run::testing::{emulations, host, runs};
+use tessera_run_device::testing::{emulations, host, runs};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 /// A device on `platform` that can only choose schedule `name`.

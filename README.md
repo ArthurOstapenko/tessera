@@ -116,6 +116,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/plan/lower">lower/</a></td><td>tessera-lower</td><td>Lowers a graph to a plan of kernel launches</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/profile">profile/</a></td><td>tessera-profile</td><td>Seconds spent per kernel or phase, summed over launches</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/run">run/</a></td><td>tessera-run</td><td>Runs lowered plans on the host, Metal, CUDA or ROCm</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/plan/run-device">run-device/</a></td><td>tessera-run-device</td><td>Runs lowered plans on a live Metal, CUDA or ROCm GPU</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/sim">sim/</a></td><td>tessera-sim</td><td>Analytic models of GPUs: what a launch should cost</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/steps">steps/</a></td><td>tessera-steps</td><td>A plan of kernel launches, with its slots and hazards</td></tr>
 <tr><td colspan="3">&emsp;<a href="engine/rules"><b>rules/</b></a></td></tr>

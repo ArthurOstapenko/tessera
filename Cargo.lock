@@ -1840,6 +1840,7 @@ dependencies = [
  "tessera-kernels",
  "tessera-lower",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -1876,6 +1877,7 @@ dependencies = [
  "tessera-recipe",
  "tessera-rules",
  "tessera-run",
+ "tessera-run-device",
  "tessera-serve",
  "tessera-sim",
  "tessera-testkit",
@@ -1944,6 +1946,7 @@ dependencies = [
  "tessera-interp",
  "tessera-lower",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
 ]
 
@@ -1972,6 +1975,7 @@ dependencies = [
  "tessera-lower",
  "tessera-mem",
  "tessera-run",
+ "tessera-run-device",
 ]
 
 [[package]]
@@ -1987,6 +1991,7 @@ dependencies = [
  "tessera-lower",
  "tessera-mem",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
 ]
 
@@ -2001,6 +2006,7 @@ dependencies = [
  "tessera-interp",
  "tessera-lower",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -2027,6 +2033,7 @@ dependencies = [
  "tessera-models",
  "tessera-rules",
  "tessera-run",
+ "tessera-run-device",
  "tessera-speculate",
  "tessera-testkit",
  "tessera-trace",
@@ -2186,6 +2193,7 @@ dependencies = [
  "tessera-models",
  "tessera-rules",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
 ]
 
@@ -2255,6 +2263,7 @@ dependencies = [
  "tessera-linear",
  "tessera-lower",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
  "tessera-work",
@@ -2279,6 +2288,7 @@ dependencies = [
  "tessera-lower",
  "tessera-mem",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -2332,6 +2342,7 @@ dependencies = [
  "tessera-kernels",
  "tessera-lower",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -2345,6 +2356,7 @@ dependencies = [
  "tessera-kernels",
  "tessera-lower",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -2362,6 +2374,7 @@ dependencies = [
  "tessera-lower",
  "tessera-mem",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -2379,6 +2392,7 @@ dependencies = [
  "tessera-lower",
  "tessera-rules",
  "tessera-run",
+ "tessera-run-device",
  "tessera-steps",
  "tessera-testkit",
  "tessera-trace",
@@ -2403,6 +2417,7 @@ dependencies = [
  "tessera-recipe",
  "tessera-rules",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -2465,6 +2480,7 @@ dependencies = [
  "tessera-recipe",
  "tessera-rules",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
 ]
 
@@ -2521,6 +2537,7 @@ name = "tessera-run"
 version = "0.1.0"
 dependencies = [
  "rayon",
+ "scattered-collect",
  "serde",
  "serde_json",
  "tessera-codegen",
@@ -2536,11 +2553,32 @@ dependencies = [
  "tessera-mem",
  "tessera-profile",
  "tessera-sim",
- "tessera-steps",
  "tessera-testkit",
  "tessera-trace",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "tessera-run-device"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-codegen",
+ "tessera-engine-comm",
+ "tessera-engine-settings",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kv",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-profile",
+ "tessera-run",
+ "tessera-sim",
+ "tessera-steps",
+ "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -2583,6 +2621,7 @@ dependencies = [
  "tessera-lower",
  "tessera-models",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -2692,6 +2731,7 @@ dependencies = [
  "tessera-linear",
  "tessera-lower",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
  "thiserror",

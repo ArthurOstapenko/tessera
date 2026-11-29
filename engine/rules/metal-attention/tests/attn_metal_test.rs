@@ -10,8 +10,8 @@ use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, Load};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Backend, Device, Pick, Pins, Plan, Settings, View, lower};
-use tessera_run::testing::runs;
 use tessera_run::{Run, open};
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, graphs, max_abs_diff};
 
 fn build_rows(segs: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>) {

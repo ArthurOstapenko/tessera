@@ -132,7 +132,7 @@ fn report_json_and_diff() {
 
 #[test]
 fn watch_once_offline() {
-    let settings = tessera_run::testing::host();
+    let settings = tessera_run_device::testing::host();
     let dir = scratch("watch-once-offline");
     let kdir = dir.join("kernels");
     let base_json = dir.join("base.json");
@@ -264,7 +264,7 @@ fn serve_dims_change_plan() {
         "name = \"tiny-dims\"\n[weights]\npath = \"../model\"\n[serve]\nslots = 5\nmax_model_len = 96\nmax_batch_rows = 12\n",
     )
     .unwrap();
-    let settings = tessera_run::testing::host();
+    let settings = tessera_run_device::testing::host();
     let parts = Parts::even(1);
     let resolve = |extra: &[&str]| {
         let mut argv = vec!["kdir", "model", model_dir.to_str().unwrap()];
@@ -350,7 +350,7 @@ fn watch_shape_knobs() {
         "tiled:band=16",
     ]))
     .unwrap();
-    let settings = tessera_run::testing::host();
+    let settings = tessera_run_device::testing::host();
     let (opts, _, _) = build_options(&parsed, &settings, true).unwrap();
     assert_eq!(opts.knobs().get("tiled", "band"), Some(16));
     assert!(parse_watch(&args(&["out", "gemm", "4", "8", "8", "--shape", "bad"])).is_err());

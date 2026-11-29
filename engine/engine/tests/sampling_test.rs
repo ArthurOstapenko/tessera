@@ -4,7 +4,7 @@ use tessera_engine::testing::{gen_ids, host_settings, open_target, req, zero_las
 use tessera_engine::{Allowed, Edit, Engine, Fault, Guide, Penalties, Request, Sampling, Steps};
 use tessera_lower::Settings;
 use tessera_models::decoder::{Config, Swiglu, stepper};
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

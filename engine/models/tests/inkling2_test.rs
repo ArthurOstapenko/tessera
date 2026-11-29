@@ -8,7 +8,7 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::{Device, lower};
 use tessera_models::inkling2::{Coded, Config, Plain, program, stepper};
 use tessera_rules as _;
-use tessera_run::testing::host;
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, weights_with};
 
 type Mat = Vec<Vec<f32>>;
@@ -569,7 +569,7 @@ fn wave_error_fences() {
         Source, Step,
     };
     use tessera_run::Error as RunError;
-    use tessera_run::testing::device as open_mock;
+    use tessera_run_device::testing::device as open_mock;
 
     #[derive(Clone)]
     struct MockDev(Arc<Mutex<(Vec<&'static str>, u64)>>);

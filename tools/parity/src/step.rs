@@ -4,7 +4,7 @@ use super::{Spec, loaded};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::{Cache, Device, View};
 use tessera_run::Run;
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, argmax, cosine_f32, max_abs_diff, weights};
 use tessera_trace::DimName::{Context, Rows, Seqs};
 use tessera_trace::Graph;

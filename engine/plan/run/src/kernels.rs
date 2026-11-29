@@ -12,10 +12,7 @@ use tessera_lower::{Launch, Plan, Shape, Source, Step};
 use tessera_profile::format_attrs;
 
 /// A fixed kernel's text for `backend`, and its entry.
-pub(crate) fn fixed_text(
-    source: &Source,
-    backend: Backend,
-) -> Option<(&'static str, &'static str)> {
+pub fn fixed_text(source: &Source, backend: Backend) -> Option<(&'static str, &'static str)> {
     let Source::Fixed { text, entry } = *source else {
         return None;
     };
@@ -23,7 +20,7 @@ pub(crate) fn fixed_text(
 }
 
 /// The largest group among the launches of `step`.
-pub(crate) fn group(step: &Step) -> usize {
+pub fn group(step: &Step) -> usize {
     let threads = |l: Launch| match l.shape {
         Shape::Grid { threads, .. } => threads,
         Shape::Line(_) | Shape::Runtime(_) => THREADS_PER_BLOCK as usize,
@@ -42,7 +39,7 @@ fn launch_threads(step: &Step) -> u32 {
 }
 
 /// Resource counts and active CTAs/SM for each step.
-pub(crate) fn step_attrs<D: Device>(
+pub fn step_attrs<D: Device>(
     ctx: &D,
     plan: &Plan,
     kernels: &[D::Kernel],
@@ -71,7 +68,7 @@ pub(crate) fn step_attrs<D: Device>(
 }
 
 /// Logs one notice per spilling kernel entry.
-pub(crate) fn log_spills(plan: &Plan, attrs: &[Option<KernelAttrs>], seen: &mut HashSet<String>) {
+pub fn log_spills(plan: &Plan, attrs: &[Option<KernelAttrs>], seen: &mut HashSet<String>) {
     for (step, attr) in plan.steps.iter().zip(attrs) {
         let Some(a) = attr.filter(|a| a.local_bytes > 0) else {
             continue;
@@ -85,11 +82,7 @@ pub(crate) fn log_spills(plan: &Plan, attrs: &[Option<KernelAttrs>], seen: &mut 
 }
 
 /// Logs a kernel reload, appending compiled attributes when available.
-pub(crate) fn log_reload(
-    reload: &Reload,
-    entries: &[(String, usize)],
-    attrs: &[Option<KernelAttrs>],
-) {
+pub fn log_reload(reload: &Reload, entries: &[(String, usize)], attrs: &[Option<KernelAttrs>]) {
     let active = matches!(reload.outcome, Outcome::Loaded | Outcome::Planned);
     let stem = reload.path.file_stem().and_then(|s| s.to_str());
     let attr = active
@@ -107,7 +100,7 @@ pub(crate) fn log_reload(
 }
 
 /// Compiled kernels, by group size and entry.
-pub(crate) struct Kernels<T> {
+pub struct Kernels<T> {
     made: HashMap<String, T>,
     /// With whether each was generated.
     known: HashMap<String, (T, bool)>,
@@ -123,14 +116,14 @@ impl<T> Default for Kernels<T> {
 }
 
 impl<T> Kernels<T> {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.made.is_empty() && self.known.is_empty()
     }
 }
 
 impl<T: Clone> Kernels<T> {
     /// `step`'s kernel, compiled once. True when generated.
-    pub(crate) fn get(
+    pub fn get(
         &mut self,
         step: &Step,
         backend: Backend,

@@ -10,7 +10,7 @@ use tessera_models::qwen4_exp::{self, Ple, RotatedMoe};
 use tessera_models::qwen35::Recurrent;
 use tessera_models::{Stack, mla};
 use tessera_rules as _;
-use tessera_run::testing::{host, runs};
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::DimName::Picks;
 use tessera_trace::Norm;

@@ -19,10 +19,10 @@ use tessera_lower::{
     Slot, Source, Step,
 };
 use tessera_mem::DType;
-use tessera_run::testing::{device, host};
 use tessera_run::{
     Error as RunError, Grid, Item, KeptDesc, Layout, Outcome, Profile, Rank, Run, Sum, sizer,
 };
+use tessera_run_device::testing::{device, host};
 
 #[derive(Debug)]
 struct FixedKernel {
@@ -266,10 +266,11 @@ fn open_rank(
 ) -> (Rank<CountTransport>, PauseLog, PauseFaults) {
     let (sum, log, fails) = TinySum::with_faults(ctx);
     let transport = CountTransport(Arc::new(Mutex::new(0)));
-    let mut rank = Rank::open_device::<TinyDevice>(plan, &settings(kernels), transport)
-        .unwrap()
-        .with_grid(Some(Box::new(sum)))
-        .unwrap();
+    let mut rank =
+        tessera_run_device::testing::rank::<TinyDevice, _>(plan, &settings(kernels), transport)
+            .unwrap()
+            .with_grid(Some(Box::new(sum)))
+            .unwrap();
     rank.launching(graphed(true));
     (rank, log, fails)
 }

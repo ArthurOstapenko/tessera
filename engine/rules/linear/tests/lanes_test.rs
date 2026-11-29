@@ -15,7 +15,7 @@ use tessera_lower::Pins;
 use tessera_lower::form::named;
 use tessera_lower::{Device, Dialect, Source, lower};
 use tessera_run::open;
-use tessera_run::testing::{emulations as runs, host};
+use tessera_run_device::testing::{emulations as runs, host};
 use tessera_testkit::{Noise, cosine_f32, fill, graphs, max_abs_diff, weights};
 use tessera_trace::Act;
 

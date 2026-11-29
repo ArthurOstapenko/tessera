@@ -1,27 +1,17 @@
 //! Runs lowered plans on the host or a GPU.
 
-mod cache;
 pub mod check;
 mod cpu;
-mod device;
-mod grid;
-mod held;
-mod kernels;
-mod lanes;
-#[cfg(test)]
-mod lanes_test;
+pub mod grid;
+pub mod held;
+pub mod kernels;
 mod loopback;
-pub mod marks;
-#[cfg(test)]
-mod marks_test;
-mod overrides;
+pub mod open;
+pub mod overrides;
 #[cfg(test)]
 mod overrides_test;
-mod paged;
-#[cfg(test)]
-mod paged_test;
-mod rank;
-mod run;
+pub mod rank;
+pub mod run;
 pub mod sizer;
 pub mod testing;
 
@@ -29,9 +19,9 @@ pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
 pub use held::Held;
 pub use loopback::Loopback;
 pub use overrides::{set_flattener, text as kernel_text};
-pub use rank::{Rank, Sum, sum_wire};
+pub use rank::{Rank, RankRun, Sum, sum_wire};
 pub use run::{Base, Outcome, Reload, Run};
-pub(crate) use tessera_engine_comm::{Backed, HostPool};
+pub use tessera_engine_comm::{Backed, HostPool};
 pub use tessera_gpukit::device::KernelAttrs;
 pub use tessera_profile::{Marks, Profile, Ranks, Spent};
 
@@ -121,6 +111,8 @@ pub enum Error {
     Sizing,
     #[error("runner state is inconsistent after an earlier failure")]
     Inconsistent,
+    #[error("settings pick {0:?}, and no GPU runner is linked into this binary")]
+    Unlinked(Backend),
     #[error("the input list does not match the plan")]
     InputCount,
     #[error("input {0} does not match the plan")]
@@ -128,7 +120,6 @@ pub enum Error {
 }
 
 use std::sync::Arc;
-use tessera_codegen::Precision;
 use tessera_codegen::ir::Param;
 use tessera_engine_comm::Pinning;
 use tessera_engine_settings::Backend;
@@ -248,23 +239,19 @@ impl<D: tessera_gpukit::device::Device> Pinning for Pin<D> {
 /// A runner on the GPU `settings` picks, or the host.
 pub fn open(plan: Plan, settings: &Settings) -> Result<Box<dyn Run>, Error> {
     configure(settings);
-    if let Some(checker) = check::open(&plan) {
-        return Ok(checker);
+    let mut plan = plan;
+    for opener in open::sorted() {
+        open::admit(opener, settings)?;
+        match (opener.plain)(plan, settings) {
+            Ok(runner) => {
+                let mut runner = runner?;
+                if opener.reads {
+                    runner.base_mut().reads = settings.reads;
+                }
+                return Ok(runner);
+            }
+            Err(back) => plan = *back,
+        }
     }
-    if let Some(sizer) = sizer::Sizer::open(&plan, settings) {
-        return Ok(sizer);
-    }
-    let open = tessera_gpukit::backend::dispatch(settings.gpu(), device::Open(plan, settings));
-    let mut runner: Box<dyn Run> = match open {
-        Ok(run) => run?,
-        Err(device::Open(plan, _)) => Box::new(cpu::Runner::new(
-            plan,
-            settings.host_lanes,
-            settings.emulate.map_or(Precision::EXACT, Precision::of),
-            settings.memory,
-            true,
-        )?),
-    };
-    runner.base_mut().reads = settings.reads;
-    Ok(runner)
+    unreachable!("the host opener takes every plan")
 }

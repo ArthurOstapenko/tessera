@@ -10,7 +10,7 @@ use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Device, Pins, Site, Weight, lower};
 use tessera_mem::trellis;
 use tessera_run::open;
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::linear;
 use tessera_testkit::{Noise, cosine_f32};
 

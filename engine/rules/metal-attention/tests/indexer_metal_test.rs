@@ -10,8 +10,8 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Backend, Device, Pins, Settings, View, lower};
-use tessera_run::testing::runs;
 use tessera_run::{Run, open};
+use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
 use tessera_trace::{Act, EntryKind, Mask, Model, Port, Role};
 

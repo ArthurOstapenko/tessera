@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use tessera_kv::PageCopy;
 use tessera_lower::{KeptInfo, Plan, Slot, kept as layout};
 use tessera_models::decoder::{Config, Swiglu, stepper};
-use tessera_run::{open, testing::runs};
+use tessera_run::open;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

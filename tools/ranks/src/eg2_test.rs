@@ -6,7 +6,7 @@ use tessera_graph::shard;
 use tessera_interp::Tensor;
 use tessera_lower::lower;
 use tessera_run::Loopback;
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::cosine_f32;
 
 /// Each rank loads its part of the packed weights.

@@ -14,8 +14,8 @@ use tessera_lower::{
     Arg, Backend, Cache, Cluster, Collective, Device, Extent, Limits, Plan, Platform, Rule, Shape,
     Source, lower,
 };
-use tessera_run::testing::{host, runs};
 use tessera_run::{Loopback, Run};
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, graphs, max_abs_diff};
 use tessera_trace::{DType, Dim, EntryKind, Graph, Linear, Model, Port, Role, TensorType, Weights};
 

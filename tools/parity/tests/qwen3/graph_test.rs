@@ -1,7 +1,7 @@
 use super::graph::{SMALL, answer, module, steps_agree};
 use tessera_bundle::Overrides;
 use tessera_models::decoder::{Swiglu, stepper};
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

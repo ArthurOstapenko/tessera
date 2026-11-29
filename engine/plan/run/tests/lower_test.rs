@@ -11,7 +11,7 @@ use tessera_lower::{
     Recipe, Site, Slot, Source, Step, T, Term, Tree, Wants,
 };
 use tessera_lower::{assign, lower, peak, rules, schedule, select};
-use tessera_run::testing::{host, runs};
+use tessera_run::testing::host;
 use tessera_run::{Held, open};
 use tessera_sim::Chip;
 use tessera_testkit::{Noise, fill, max_abs_diff, scratch};
@@ -111,7 +111,7 @@ fn maps_match_cpu() {
         .map(|p| fill(&g, &p.ty, &SIZES, &mut noise).unwrap())
         .collect();
     let forms = [F32_FORM, BF16_FORM, named("f16").unwrap()];
-    for (settings, form) in runs().iter().flat_map(|s| forms.map(|f| (s, f))) {
+    for (settings, form) in [host()].iter().flat_map(|s| forms.map(|f| (s, f))) {
         // The reference sees the weights in the plan's stored form.
         let kept: Vec<Tensor> = (weights.iter())
             .map(|t| Tensor::f32(t.shape.clone(), form.roundtrip(t.floats().unwrap())))
@@ -487,7 +487,7 @@ fn pins_narrow_activations() {
     let want = run(&g, &weights, 0, &inputs).unwrap();
     for (form, tol) in [(BF16_FORM, 5e-2f32), (FP8_FORM, 0.5f32)] {
         let pins = Pins::default().activations(form).outputs(form);
-        for settings in runs() {
+        for settings in [host()] {
             let plan = lower(
                 &g,
                 0,
@@ -670,7 +670,7 @@ fn mixed_weights_pack() {
         .collect();
     let want = run(&g, &kept, 0, std::slice::from_ref(&input)).unwrap();
     let pins = Pins::all(F32_FORM).pin("b", BF16_FORM).pin("c", q4);
-    for settings in runs() {
+    for settings in [host()] {
         let device = Device::guess(&settings).pinned(pins.clone());
         let plan = lower(&g, 0, &sizes, &device).unwrap();
         assert_eq!(plan.weights.len(), 3);

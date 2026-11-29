@@ -1,6 +1,5 @@
 //! One process's rank of a plan, over a transport.
 
-use crate::open;
 use crate::{Backed, Base, Error, HostPool, Run};
 use std::ops::Range;
 use std::time::Instant;
@@ -8,9 +7,6 @@ use tessera_codegen::Precision;
 use tessera_engine_comm::{Transport, gathered, gathered_rows, summed, summed_slice};
 use tessera_engine_settings::Settings;
 use tessera_gpukit::Platform;
-use tessera_gpukit::backend::OnGpu;
-use tessera_gpukit::device::Device;
-use tessera_gpukit::launch::Launch;
 use tessera_kv::Move;
 use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, ReduceScatter};
 use tessera_lower::{Launching, Plan, Step};
@@ -88,13 +84,13 @@ pub trait Sum {
 }
 
 /// Aborts a capture cleanly on error or host-fallback gather.
-pub(crate) enum Capture {
+pub enum Capture {
     Err(Error),
     Split(usize),
 }
 
 impl Capture {
-    pub(crate) fn into_error(self) -> Error {
+    pub fn into_error(self) -> Error {
         match self {
             Self::Err(e) => e,
             Self::Split(_) => unreachable!("plain launch never splits"),
@@ -115,7 +111,7 @@ impl From<Error> for Capture {
 }
 
 /// A device runner that captures crossing steps in one graph.
-pub(crate) trait RankRun: Run {
+pub trait RankRun: Run {
     fn can_graph(&self, steps: Range<usize>) -> bool;
     fn refresh_with(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error>;
     fn replan_with(
@@ -134,50 +130,13 @@ pub(crate) trait RankRun: Run {
     fn retain(&mut self);
 }
 
-impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RankRun for crate::device::Runner<D> {
-    fn can_graph(&self, steps: Range<usize>) -> bool {
-        self.can_record(&steps)
-    }
-
-    fn refresh_with(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> {
-        self.reread_with(sum)
-    }
-
-    fn replan_with(
-        &mut self,
-        plan: &Plan,
-        sum: Option<&mut (dyn Sum + 'static)>,
-    ) -> Result<(), Error> {
-        self.replan_with(plan, sum)
-    }
-
-    fn run_with(
-        &mut self,
-        steps: Range<usize>,
-        wait: bool,
-        cross: bool,
-        sum: &mut (dyn Sum + 'static),
-    ) -> Result<Option<usize>, Error> {
-        self.run(steps, false, wait, cross, Some(sum))
-            .map(|(_, split)| split)
-    }
-
-    fn finish_device(&self) -> Result<(), Error> {
-        self.finish_ctx()
-    }
-
-    fn retain(&mut self) {
-        crate::device::Runner::retain(self);
-    }
-}
-
 /// Unpinned sums' wire: `setting`, else `grid`'s, else F32 for host.
 pub fn sum_wire(setting: Option<DType>, grid: Option<&dyn Sum>) -> DType {
     setting.unwrap_or_else(|| grid.map_or(DType::F32, |g| g.wire()))
 }
 
 /// The wire dtype of all-reduce `step`.
-pub(crate) fn wire(step: &Step) -> DType {
+pub fn wire(step: &Step) -> DType {
     step.kernel
         .wire()
         .expect("an all-reduce step has a wire dtype")
@@ -199,12 +158,7 @@ fn carried(plan: &Plan, grid: Option<&dyn Sum>) -> Result<(), Error> {
 }
 
 /// Queues one crossing step on `grid`. False means host fallback.
-pub(crate) fn grid_cross(
-    step: &Step,
-    from: u64,
-    to: u64,
-    grid: &mut dyn Sum,
-) -> Result<bool, Error> {
+pub fn grid_cross(step: &Step, from: u64, to: u64, grid: &mut dyn Sum) -> Result<bool, Error> {
     let (src, dst) = (step.reads[0], step.write);
     match step.kernel.name() {
         AllReduce::NAME => {
@@ -260,16 +214,6 @@ impl Inner {
     }
 }
 
-struct OpenRank<'a>(Plan, &'a Settings);
-
-impl OnGpu for OpenRank<'_> {
-    type Out = Result<Box<dyn RankRun>, Error>;
-
-    fn on<D: Device + Launch<Kernel = <D as Device>::Kernel>>(self) -> Self::Out {
-        Ok(Box::new(crate::device::Runner::<D>::new(self.0, self.1)?))
-    }
-}
-
 fn check_rank<T: Transport>(plan: &Plan, transport: &T) -> Result<(), Error> {
     let fits = plan.ranks.max(1) == transport.ranks() && plan.rank == transport.rank();
     if !fits {
@@ -314,16 +258,33 @@ impl<T: Transport> Rank<T> {
     pub fn open(plan: Plan, settings: &Settings, transport: T) -> Result<Self, Error> {
         check_rank(&plan, &transport)?;
         crate::configure(settings);
-        let runner = if let Some(checker) = crate::check::open(&plan) {
-            Inner::Plain(checker)
-        } else if let Some(sizer) = crate::sizer::Sizer::open(&plan, settings) {
-            Inner::Plain(sizer)
-        } else {
-            match tessera_gpukit::backend::dispatch(settings.gpu(), OpenRank(plan, settings)) {
-                Ok(run) => Inner::Device(run?),
-                Err(OpenRank(plan, _)) => Inner::Plain(open(plan, settings)?),
+        let mut plan = plan;
+        let mut runner = None;
+        for opener in crate::open::sorted() {
+            crate::open::admit(opener, settings)?;
+            if let Some(ranked) = opener.ranked {
+                match ranked(plan, settings) {
+                    Ok(run) => {
+                        runner = Some(Inner::Device(run?));
+                        break;
+                    }
+                    Err(back) => plan = *back,
+                }
+                continue;
             }
-        };
+            match (opener.plain)(plan, settings) {
+                Ok(run) => {
+                    let mut run = run?;
+                    if opener.reads {
+                        run.base_mut().reads = settings.reads;
+                    }
+                    runner = Some(Inner::Plain(run));
+                    break;
+                }
+                Err(back) => plan = *back,
+            }
+        }
+        let runner = runner.expect("the host opener takes every plan");
         Ok(Self {
             runner,
             transport,
@@ -333,13 +294,10 @@ impl<T: Transport> Rank<T> {
         })
     }
 
-    /// A ranked runner on any `Device`, for tests.
-    pub fn open_device<D>(plan: Plan, settings: &Settings, transport: T) -> Result<Self, Error>
-    where
-        D: Device + Launch<Kernel = <D as Device>::Kernel>,
-    {
-        check_rank(&plan, &transport)?;
-        let runner = Inner::Device(Box::new(crate::device::Runner::<D>::new(plan, settings)?));
+    /// A ranked runner that sums on the device of `runner`.
+    pub fn with_runner(runner: Box<dyn RankRun>, transport: T) -> Result<Self, Error> {
+        check_rank(runner.plan(), &transport)?;
+        let runner = Inner::Device(runner);
         Ok(Self {
             runner,
             transport,

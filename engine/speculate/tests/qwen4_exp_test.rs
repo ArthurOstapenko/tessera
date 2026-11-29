@@ -7,7 +7,7 @@ use tessera_engine::qwen4_exp::{Config, Moe, stepper};
 use tessera_engine::testing::{collect_ids, gen_ids, open_target, ple_table};
 use tessera_engine::{Engine, Penalties, PleStore, Request, Settings, Steps};
 use tessera_models::dflash::{self, TargetSpec};
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_speculate::Speculate;
 use tessera_testkit::{Noise, weights};
 

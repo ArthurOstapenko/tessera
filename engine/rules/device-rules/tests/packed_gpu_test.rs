@@ -7,7 +7,7 @@ use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, Shape, TensorType}
 use tessera_interp::{Tensor, run};
 use tessera_lower::{Device, Limits, lower};
 use tessera_run::open;
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
 

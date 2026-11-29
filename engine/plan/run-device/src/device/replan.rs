@@ -1,17 +1,17 @@
 //! Plan switching: cached tables, binding, and kernel compilation.
 
 use super::Runner;
-use crate::Error;
 use crate::cache::Prepared;
-use crate::kernels;
 use crate::marks;
 use crate::paged;
-use crate::rank::Sum;
 use std::time::Instant;
 use tessera_gpukit::device::{Device, cached_prefixed, cached_source};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
 use tessera_mem::Buffer;
+use tessera_run::Error;
+use tessera_run::kernels;
+use tessera_run::rank::Sum;
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Moves the active plan's tables into the plan cache.
@@ -125,7 +125,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     if let Some(g) = sum.as_deref_mut() {
                         g.pause()?;
                     }
-                    let buffer = crate::held::alloc_buf(ctx, unified, bytes, holds)?;
+                    let buffer = crate::kv::alloc_buf(ctx, unified, bytes, holds)?;
                     Ok(Buffer::new(zone, buffer))
                 });
         let replaced = match bound {

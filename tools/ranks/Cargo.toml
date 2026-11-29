@@ -33,3 +33,6 @@ tessera-models = { workspace = true }
 tessera-recipe = { workspace = true }
 tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }
+
+[dev-dependencies]
+tessera-run-device = { workspace = true }

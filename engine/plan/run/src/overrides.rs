@@ -30,7 +30,7 @@ pub fn set_flattener(flattener: Flattener) {
 /// Optional launch and compiler overrides from `<entry>.launch.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct LaunchOverride {
+pub struct LaunchOverride {
     pub threads: Option<u32>,
     pub dynamic_shared: Option<u32>,
     #[serde(default)]
@@ -46,21 +46,17 @@ impl LaunchOverride {
         Ok(parsed)
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.threads.is_none() && self.dynamic_shared.is_none() && self.nvrtc_flags.is_empty()
     }
 
-    pub(crate) fn flags(&self) -> Vec<&str> {
+    pub fn flags(&self) -> Vec<&str> {
         self.nvrtc_flags.iter().map(String::as_str).collect()
     }
 }
 
 /// Applies optional launch overrides to `shape` and `shared`.
-pub(crate) fn apply_launch(
-    shape: Shape,
-    shared: u32,
-    over: Option<&LaunchOverride>,
-) -> (Shape, u32) {
+pub fn apply_launch(shape: Shape, shared: u32, over: Option<&LaunchOverride>) -> (Shape, u32) {
     let Some(over) = over else {
         return (shape, shared);
     };
@@ -91,7 +87,7 @@ pub(crate) fn apply_launch(
 
 /// A file's change time, length and inode.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Version {
+pub struct Version {
     modified: SystemTime,
     len: u64,
     inode: u64,
@@ -119,7 +115,7 @@ fn inode(_: &Metadata) -> u64 {
 }
 
 /// The name a kernel file takes, before its extension.
-pub(crate) fn entry(source: &Source) -> &str {
+pub fn entry(source: &Source) -> &str {
     source.entry()
 }
 
@@ -142,14 +138,14 @@ pub(crate) struct PreparedOverride {
 type Deps = Vec<(PathBuf, Option<Version>)>;
 
 /// File versions observed during one scan.
-pub(crate) struct Observed {
+pub struct Observed {
     source: Option<Version>,
     launch: Option<Version>,
     deps: Deps,
 }
 
 /// A file change detected on disk before committing state.
-pub(crate) enum Pending {
+pub enum Pending {
     /// File matches planned text with no active override.
     Unchanged { entry: String, seen: Observed },
     /// Active override was deleted or reverted to planned text.
@@ -183,7 +179,7 @@ struct Active<K> {
 }
 
 /// A compiled or reverted override change waiting to commit.
-pub(crate) struct Ready<K> {
+pub struct Ready<K> {
     entry: String,
     seen: Observed,
     active: Option<Option<Active<K>>>,
@@ -191,7 +187,7 @@ pub(crate) struct Ready<K> {
 }
 
 impl<K> Ready<K> {
-    pub(crate) fn unchanged(entry: String, seen: Observed) -> Self {
+    pub fn unchanged(entry: String, seen: Observed) -> Self {
         Self {
             entry,
             seen,
@@ -200,7 +196,7 @@ impl<K> Ready<K> {
         }
     }
 
-    pub(crate) fn reverted(entry: String, path: PathBuf, seen: Observed) -> Self {
+    pub fn reverted(entry: String, path: PathBuf, seen: Observed) -> Self {
         Self {
             entry,
             seen,
@@ -212,7 +208,7 @@ impl<K> Ready<K> {
         }
     }
 
-    pub(crate) fn loaded(
+    pub fn loaded(
         entry: String,
         path: PathBuf,
         seen: Observed,
@@ -235,7 +231,7 @@ impl<K> Ready<K> {
         }
     }
 
-    pub(crate) fn failed(entry: String, path: PathBuf, seen: Observed, why: String) -> Self {
+    pub fn failed(entry: String, path: PathBuf, seen: Observed, why: String) -> Self {
         Self {
             entry,
             seen,
@@ -257,7 +253,7 @@ struct File<K> {
 }
 
 /// Kernel files in one directory.
-pub(crate) struct Overrides<K> {
+pub struct Overrides<K> {
     dir: PathBuf,
     backend: Backend,
     dialect: Dialect,
@@ -370,7 +366,7 @@ fn prepare_entry(
 }
 
 impl<K> Overrides<K> {
-    pub(crate) fn new(dir: PathBuf, backend: Backend) -> Self {
+    pub fn new(dir: PathBuf, backend: Backend) -> Self {
         Self {
             dir,
             backend,
@@ -379,18 +375,18 @@ impl<K> Overrides<K> {
         }
     }
 
-    pub(crate) fn path(&self, entry: &str) -> PathBuf {
+    pub fn path(&self, entry: &str) -> PathBuf {
         self.dir
             .join(format!("{entry}.{}", self.dialect.extension()))
     }
 
     #[cfg(test)]
-    pub(crate) fn launch_path(&self, entry: &str) -> PathBuf {
+    pub fn launch_path(&self, entry: &str) -> PathBuf {
         self.dir.join(format!("{entry}.launch.toml"))
     }
 
     /// Inspects `entry`'s file, headers and sidecar without mutating state.
-    pub(crate) fn scan(
+    pub fn scan(
         &self,
         entry: &str,
         resident: bool,
@@ -447,7 +443,7 @@ impl<K> Overrides<K> {
     }
 
     /// Commits one prepared change into recorded state.
-    pub(crate) fn commit(&mut self, ready: Ready<K>) -> Option<Reload> {
+    pub fn commit(&mut self, ready: Ready<K>) -> Option<Reload> {
         let file = self.files.entry(ready.entry).or_insert(File {
             source: None,
             launch: None,
@@ -465,7 +461,7 @@ impl<K> Overrides<K> {
 
     /// Reads `entry`'s file, headers or sidecar if changed.
     #[cfg(test)]
-    pub(crate) fn check(
+    pub fn check(
         &mut self,
         entry: &str,
         resident: bool,
@@ -498,22 +494,22 @@ impl<K> Overrides<K> {
         self.commit(ready)
     }
 
-    pub(crate) fn kernel(&self, entry: &str) -> Option<&K> {
+    pub fn kernel(&self, entry: &str) -> Option<&K> {
         Some(&self.files.get(entry)?.active.as_ref()?.kernel)
     }
 
     /// The text of `entry`'s loaded file.
-    pub(crate) fn text(&self, entry: &str) -> Option<&str> {
+    pub fn text(&self, entry: &str) -> Option<&str> {
         Some(&self.files.get(entry)?.active.as_ref()?.text)
     }
 
     /// Launch override for `entry`'s loaded file, if any.
-    pub(crate) fn launch(&self, entry: &str) -> Option<&LaunchOverride> {
+    pub fn launch(&self, entry: &str) -> Option<&LaunchOverride> {
         self.files.get(entry)?.active.as_ref()?.launch.as_ref()
     }
 
     /// Writes `text` as `entry`'s file, unless one exists.
-    pub(crate) fn write(&self, entry: &str, text: &str) -> Result<Option<PathBuf>, Error> {
+    pub fn write(&self, entry: &str, text: &str) -> Result<Option<PathBuf>, Error> {
         let path = self.path(entry);
         if path.exists() {
             return Ok(None);

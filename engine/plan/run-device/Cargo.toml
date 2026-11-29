@@ -1,0 +1,32 @@
+[package]
+name = "tessera-run-device"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Runs lowered plans on a live Metal, CUDA or ROCm GPU"
+
+[features]
+default = []
+cuda = ["tessera-run/cuda", "tessera-gpukit/cuda"]
+rocm = ["tessera-run/rocm", "tessera-gpukit/rocm"]
+
+[dependencies]
+tessera-run = { workspace = true }
+tessera-steps = { workspace = true }
+tessera-codegen = { workspace = true }
+tessera-engine-comm = { workspace = true }
+tessera-engine-settings = { workspace = true }
+tessera-gpukit = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-kv = { workspace = true }
+tessera-lower = { workspace = true }
+tessera-mem = { workspace = true }
+tessera-profile = { workspace = true }
+
+[dev-dependencies]
+tessera-interp = { workspace = true }
+tessera-trace = { workspace = true }
+tessera-sim = { workspace = true }
+serde_json = "1"
+tessera-testkit = { workspace = true }

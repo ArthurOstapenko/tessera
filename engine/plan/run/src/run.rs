@@ -22,32 +22,32 @@ use tessera_profile::Profile;
 /// State every runner keeps: a plan, its buffers and sizes.
 #[derive(Default)]
 pub struct Base {
-    pub(crate) plan: Plan,
-    pub(crate) held: Held,
+    pub plan: Plan,
+    pub held: Held,
     /// Runtime dimensions, as last bound.
-    pub(crate) bound: HashMap<DimName, u32>,
+    pub bound: HashMap<DimName, u32>,
     /// Each step's launches before binding, built once.
     launches: Vec<OnceLock<Vec<Launch>>>,
     /// The most bytes a plan may use. `None` checks nothing.
-    pub(crate) budget: Option<u64>,
+    pub budget: Option<u64>,
     /// Bytes the runner holds beside the plan's buffers.
-    pub(crate) beside: u64,
+    pub beside: u64,
     /// Whether weights past the budget may page from the host.
-    pub(crate) streams: bool,
+    pub streams: bool,
     /// Cold experts copy to VRAM ahead of their reader.
-    pub(crate) stages: bool,
+    pub stages: bool,
     /// Set once a sum transport shares the host bus.
-    pub(crate) shared_bus: bool,
+    pub shared_bus: bool,
     /// Seconds per step kernel, while profiling.
-    pub(crate) profile: Option<Profile>,
-    pub(crate) reads: Reads,
+    pub profile: Option<Profile>,
+    pub reads: Reads,
     /// Alternate-plan whole weight slots filled alongside the base plan.
-    pub(crate) extra_weights: Vec<Loaded>,
+    pub extra_weights: Vec<Loaded>,
 }
 
 impl Base {
     /// Empty, with the plan budget `memory` gives on `platform`.
-    pub(crate) fn new(memory: Memory, platform: &Platform) -> Self {
+    pub fn new(memory: Memory, platform: &Platform) -> Self {
         // Discrete GPUs keep a tenth spare.
         let budget = match memory {
             Memory::Off => None,
@@ -63,7 +63,7 @@ impl Base {
     }
 
     /// Extends a device-derived budget with external carveout bytes.
-    pub(crate) fn extend_budget(&mut self, extra: u64) {
+    pub fn extend_budget(&mut self, extra: u64) {
         if let Some(budget) = &mut self.budget {
             *budget = budget.saturating_add(extra);
         }
@@ -86,7 +86,7 @@ impl Base {
     }
 
     /// Records weight slots of `plan` absent from `self.plan`.
-    pub(crate) fn record_extra_weights(&mut self, plan: &Plan) {
+    pub fn record_extra_weights(&mut self, plan: &Plan) {
         for &l in &plan.weights {
             let present = self.plan.weights.iter().any(|b| {
                 b.weight == l.weight && b.part == l.part && b.slot.bytes() == l.slot.bytes()
@@ -101,24 +101,24 @@ impl Base {
     }
 
     /// Takes `plan` as the one to run.
-    pub(crate) fn adopt(&mut self, plan: &Plan) {
+    pub fn adopt(&mut self, plan: &Plan) {
         self.plan = plan.clone();
         self.launches = (0..plan.steps.len()).map(|_| OnceLock::new()).collect();
     }
 
     /// Swaps in a saved plan and its cached launches.
-    pub(crate) fn swap(&mut self, plan: &mut Plan, launches: &mut Vec<OnceLock<Vec<Launch>>>) {
+    pub fn swap(&mut self, plan: &mut Plan, launches: &mut Vec<OnceLock<Vec<Launch>>>) {
         std::mem::swap(&mut self.plan, plan);
         std::mem::swap(&mut self.launches, launches);
     }
 
     /// Whether `plan` is new here. Plans over several zones fail.
-    pub(crate) fn fresh(&self, plan: &Plan) -> Result<bool, Error> {
+    pub fn fresh(&self, plan: &Plan) -> Result<bool, Error> {
         self.fresh_with(plan, 0)
     }
 
     /// Checks `plan`'s zone and memory budget with `extra` bytes.
-    pub(crate) fn validate(&self, plan: &Plan, extra: u64) -> Result<(), Error> {
+    pub fn validate(&self, plan: &Plan, extra: u64) -> Result<(), Error> {
         if plan.zoned() {
             return Err(Error::Zones);
         }
@@ -132,7 +132,7 @@ impl Base {
     }
 
     /// As `fresh`, counting `extra` bytes held beside `plan`'s buffers.
-    pub(crate) fn fresh_with(&self, plan: &Plan, extra: u64) -> Result<bool, Error> {
+    pub fn fresh_with(&self, plan: &Plan, extra: u64) -> Result<bool, Error> {
         if plan.id != 0 && plan.id == self.plan.id {
             return Ok(false);
         }
@@ -141,7 +141,7 @@ impl Base {
     }
 
     /// Each launch of a step, its runtime sizes filled in.
-    pub(crate) fn launches(&self, step: usize) -> Result<Vec<Launch>, Error> {
+    pub fn launches(&self, step: usize) -> Result<Vec<Launch>, Error> {
         let size = |name| self.bound.get(&name).copied();
         let bound = |l: &Launch| {
             l.clone()
@@ -153,7 +153,7 @@ impl Base {
     }
 
     /// Runtime dimensions referenced by `steps`, sorted and unique.
-    pub(crate) fn step_dims(&self, steps: Range<usize>) -> Vec<DimName> {
+    pub fn step_dims(&self, steps: Range<usize>) -> Vec<DimName> {
         let mut dims = Vec::new();
         for step in steps {
             let unbound = self.launches[step].get_or_init(|| self.plan.steps[step].launches());
@@ -177,7 +177,7 @@ impl Base {
 }
 
 /// Groups and threads for a line of `count` threads.
-pub(crate) fn line(count: usize) -> (usize, usize) {
+pub fn line(count: usize) -> (usize, usize) {
     let threads = count.clamp(1, 256);
     (count.div_ceil(threads), threads)
 }

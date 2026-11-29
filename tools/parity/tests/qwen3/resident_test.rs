@@ -9,7 +9,7 @@ use tessera_lower::{Rule, Settings, Weight, kept};
 use tessera_models::decoder::{Swiglu, stepper};
 use tessera_parity::{launches, rank_plan, taken};
 use tessera_recipe::Recipe;
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

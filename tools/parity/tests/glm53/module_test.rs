@@ -14,7 +14,7 @@ use tessera_lower::{Cluster, Device, Limits, Pins, Platform, Rule, Weight, lower
 use tessera_models::mla::{Config, RotatedMoe, Routed, stepper};
 use tessera_recipe::Recipe;
 use tessera_run::Loopback;
-use tessera_run::testing::{host, runs};
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff, weights};
 use tessera_trace::{DType, Dim, EntryKind, Graph, Model, Port, Role, TensorType, Weights};
 

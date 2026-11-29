@@ -10,7 +10,7 @@ use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Backend, Device, Limits, Pins, Platform, lower};
 use tessera_run::open;
-use tessera_run::testing::{emulations as runs, host};
+use tessera_run_device::testing::{emulations as runs, host};
 use tessera_testkit::graphs::{Finish, linear_then};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::Act;

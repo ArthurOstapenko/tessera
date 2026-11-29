@@ -9,7 +9,7 @@ use tessera_testkit::{Noise, weights};
 fn cpu_row_stages() {
     let settings = Settings {
         backend: Pick::Cpu,
-        ..tessera_run::testing::host()
+        ..tessera_run_device::testing::host()
     };
     let sizes = [(Rows, 3)];
     let acts = [
@@ -51,7 +51,7 @@ fn cpu_row_stages() {
 fn cpu_rms_parity() {
     let settings = Settings {
         backend: Pick::Cpu,
-        ..tessera_run::testing::host()
+        ..tessera_run_device::testing::host()
     };
     for width in [17u64, 64] {
         let g = tessera_testkit::graphs::residual_norm(&[Dim::bounded(Rows, 8)], width);
@@ -76,7 +76,7 @@ fn cpu_rms_parity() {
         let feeds: Vec<_> = inputs.iter().map(Tensor::view).collect();
         let runners = [
             tessera_run::open(plan.clone(), &settings).unwrap(),
-            tessera_run::testing::lockstep(plan, &settings).unwrap(),
+            tessera_run_device::testing::lockstep(plan, &settings).unwrap(),
         ];
         for mut runner in runners {
             for (at, w) in stored.iter().enumerate() {

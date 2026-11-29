@@ -16,7 +16,7 @@ use tessera_lower::{
 };
 use tessera_mem::trellis;
 use tessera_run::open;
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, turned};
 use tessera_testkit::{Noise, cosine_f32};
 

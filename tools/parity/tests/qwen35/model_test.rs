@@ -5,7 +5,7 @@ use tessera_bundle::Overrides;
 use tessera_bundle::family::qwen35::config;
 use tessera_engine::{Model, Recipe, Tensor, Weight};
 use tessera_models::qwen35::{Config, program};
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::max_abs_diff;
 use tessera_trace::DimName::Context;
 

@@ -9,8 +9,8 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Cache, Device, Pick, Pins, Settings, View, lower, rules};
-use tessera_run::testing::{host, runs};
 use tessera_run::{Run, open};
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, fill, graphs, max_abs_diff};
 use tessera_trace::{Act, EntryKind, Mask, Model, PathSeg, Port, Role, Taps, Weights};
 

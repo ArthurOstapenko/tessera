@@ -14,6 +14,7 @@ use tessera_graph::DimName::{
 use tessera_graph::{EntryKind, Role};
 use tessera_lower::{COMMIT, Cache, Device, PEEK, Slot, Wants};
 use tessera_run::{Ranks, Run, open};
+use tessera_run_device as _;
 
 mod model;
 mod ple;

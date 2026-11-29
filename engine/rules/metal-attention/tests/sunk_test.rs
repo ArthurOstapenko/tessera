@@ -8,8 +8,8 @@ use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segme
 use tessera_graph::{DType, Dim, Graph, Size, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::{Device, Dialect, Limits, Platform, Source, lower};
-use tessera_run::testing::{host, runs};
 use tessera_run::{Run, open};
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{EntryKind, Mask, Model, Port, Role};
 

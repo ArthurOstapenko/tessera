@@ -3,7 +3,7 @@ use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, Size, Tensor
 use tessera_interp::Tensor;
 use tessera_lower::{Device, Settings, lower};
 use tessera_run::open;
-use tessera_run::testing::host;
+use tessera_run_device::testing::host;
 use tessera_trace::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_trace::Model;
 

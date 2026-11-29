@@ -12,7 +12,7 @@ use tessera_lower::{
     Compute, Device, Limits, Pins, Plan, Platform, Recipe, Scoped, Shape, Source, lower,
 };
 use tessera_run::open;
-use tessera_run::testing::{host, runs};
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, cosine_f32};
 use tessera_trace::{DType, Dim, EntryKind, Graph, Linear, Model, Port, Role, TensorType, Weights};
 

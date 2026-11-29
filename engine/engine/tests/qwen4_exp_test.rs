@@ -7,7 +7,7 @@ use tessera_engine::testing::{
     ple_table, req, row, two_place,
 };
 use tessera_engine::{Batch, Engine, Event, Fair, PleStore, Row, Settings, Tensor};
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 
 fn push_rows(out: &mut Vec<Row>, slot: u32, seq: &[u32], range: std::ops::Range<usize>) {

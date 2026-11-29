@@ -9,8 +9,8 @@ use tessera_graph::{DType, Dim, Graph, PathSeg, Size, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Device, Limits, Pins, Plan, Platform, lower};
-use tessera_run::testing::{host, runs};
 use tessera_run::{Run, open};
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, cosine_f32};
 use tessera_trace::{EntryKind, Mask, Model, Port, Role};
 

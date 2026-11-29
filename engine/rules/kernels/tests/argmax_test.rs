@@ -9,7 +9,7 @@ use tessera_graph::{Dim, Graph, Placement};
 use tessera_interp::{Tensor, run};
 use tessera_lower::{Device, Dialect, Limits, Platform, Source, View, lower};
 use tessera_run::open;
-use tessera_run::testing::{host, runs};
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::graphs::{self, floats};
 use tessera_testkit::{Noise, fill, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Role};

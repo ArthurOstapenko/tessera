@@ -10,7 +10,7 @@ use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
 use tessera_lower::{Backend, Device, Pick, Pins, lower};
 use tessera_run::open;
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, graphs, max_abs_diff};
 
 #[test]

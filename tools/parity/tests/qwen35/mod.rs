@@ -12,7 +12,7 @@ use tessera_lower::{Device, Pins, lower};
 use tessera_models::Stack;
 use tessera_models::qwen35::{Config, Mixing, Recurrent, program, stepper};
 use tessera_parity::{DRIFT, Spec, Stepper, loaded, suite};
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::max_abs_diff;
 use tessera_trace::Composite::{Layer, Mlp, Model};
 use tessera_trace::DimName::{Context, Seqs};

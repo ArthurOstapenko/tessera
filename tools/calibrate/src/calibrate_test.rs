@@ -16,7 +16,7 @@ use tessera_testkit::scratch;
 
 /// This build's GPU when ready, else the host.
 fn settings() -> Settings {
-    tessera_run::testing::runs().pop().unwrap()
+    tessera_run_device::testing::runs().pop().unwrap()
 }
 
 /// A crate's rules register once this one links it.
@@ -129,7 +129,7 @@ fn guess_picks_trellis() {
 fn cpu_matmuls_compete() {
     let cpu = Settings {
         backend: Pick::Cpu,
-        ..tessera_run::testing::host()
+        ..tessera_run_device::testing::host()
     };
     let grid = Grid {
         rows: vec![1, 8],
@@ -151,7 +151,7 @@ fn cpu_matmuls_compete() {
         kind,
         parent,
     });
-    let gpu = Device::guess(&tessera_run::testing::host())
+    let gpu = Device::guess(&tessera_run_device::testing::host())
         .zoned(cluster)
         .hosted(&host);
     let (step, _) = &timed[0];
@@ -255,7 +255,7 @@ fn validated(text: &str) -> Result<(), String> {
 /// Grid kernels print as WGSL naga accepts, or refuse.
 #[test]
 fn grid_prints_wgsl() {
-    let settings = tessera_run::testing::host();
+    let settings = tessera_run_device::testing::host();
     let mut plans = Vec::new();
     for pins in [Pins::default(), Pins::all(BF16_FORM)] {
         let guess = || Device::guess(&settings).pinned(pins.clone());
@@ -368,7 +368,7 @@ fn sweep_mla_gqa_moe() {
     .map(String::from);
     let cfg = settings();
     let mut cuda_dev = Device::default();
-    cuda_dev.platform = Device::guess(&tessera_run::testing::host()).platform;
+    cuda_dev.platform = Device::guess(&tessera_run_device::testing::host()).platform;
     cuda_dev.platform.backend = "cuda".into();
     cuda_dev.platform.arch = "sm_120".into();
     cuda_dev.platform.limits.lanes = 32;

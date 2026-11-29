@@ -1,15 +1,9 @@
 //! Replays a plan on any GPU over the device traits.
 
 use crate::cache::{GraphKey, GraphSet, Lru, MAX_GRAPHS, MAX_PLANS, Prepared, store_graph};
-use crate::grid::{self, Grid};
-use crate::kernels::{self, Kernels};
 use crate::lanes::LaneSync;
 use crate::marks;
-use crate::overrides::{self, Overrides};
 use crate::paged::{KvMem, Pager};
-use crate::rank::{Capture, Sum, grid_cross};
-use crate::run::{Base, Reload, Run};
-use crate::{Backed, Error, HostPool};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -24,6 +18,12 @@ use tessera_graph::DimName;
 use tessera_lower::{Arg, Extent, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType};
 use tessera_profile::Marks;
+use tessera_run::grid::{self, Grid};
+use tessera_run::kernels::{self, Kernels};
+use tessera_run::overrides::{self, Overrides};
+use tessera_run::rank::{Capture, Sum, grid_cross};
+use tessera_run::run::{Base, Reload, Run};
+use tessera_run::{Backed, Error, HostPool};
 use tessera_steps::hazard::Waves;
 
 mod replan;
@@ -659,10 +659,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
         let (ctx, uni) = (self.ctx, self.ctx.unified());
         self.base.held.stage_weights(plan, |zone, bytes, h| {
-            Ok(Buffer::new(
-                zone,
-                crate::held::alloc_buf(ctx, uni, bytes, h)?,
-            ))
+            Ok(Buffer::new(zone, crate::kv::alloc_buf(ctx, uni, bytes, h)?))
         })?;
         self.base.record_extra_weights(plan);
         let mut base = self.base.plan.clone();
@@ -743,13 +740,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         if !on && let Some(stamps) = &mut self.stamps {
             stamps.discard();
         }
-        self.base.profile = on.then(crate::Profile::default);
+        self.base.profile = on.then(tessera_run::Profile::default);
         if let Some(grid) = self.grid.get_mut().as_mut() {
             grid.profiling(on);
         }
     }
 
-    fn take_profile(&mut self) -> Option<crate::Profile> {
+    fn take_profile(&mut self) -> Option<tessera_run::Profile> {
         let _ = self.flush_stamps();
         self.base.profile.as_mut().map(std::mem::take)
     }
@@ -824,13 +821,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
         self.check_ready()?;
         let (ctx, st, b) = (self.ctx, &mut self.kv.stage, &self.base);
-        b.held.download_pages(ctx, st, &b.plan, p, g, dst)
+        crate::kv::download_pages(&b.held, ctx, st, &b.plan, p, g, dst)
     }
 
     fn upload_kept_pages(&mut self, p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> {
         self.check_ready()?;
         let (ctx, st, b) = (self.ctx, &mut self.kv.stage, &mut self.base);
-        b.held.upload_pages(ctx, st, &b.plan, p, g, src)
+        crate::kv::upload_pages(&mut b.held, ctx, st, &b.plan, p, g, src)
     }
 
     fn open_host_kv(&mut self, pages: usize, page: usize, by: Backed) -> Result<HostPool, Error> {

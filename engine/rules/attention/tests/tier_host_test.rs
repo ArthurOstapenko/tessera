@@ -12,7 +12,7 @@ use tessera_host::exec::{self, ArgVal, Grid};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Arg, Device, Extent, Pick, Plan, Settings, Shape, Slot, Source, lower};
-use tessera_run::testing::host;
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Mask, Model, Port, Role};
 

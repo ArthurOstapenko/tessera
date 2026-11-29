@@ -10,7 +10,7 @@ use tessera_models::decoder::{Config, Moe, Swiglu, stepper};
 use tessera_models::mla;
 use tessera_rules as _;
 use tessera_run::kernel_text;
-use tessera_run::testing::host;
+use tessera_run_device::testing::host;
 use tessera_testkit::{run, scratch, toolkit};
 use tessera_trace::DimName::{Context, Rows, Seqs};
 use tessera_trace::Norm;

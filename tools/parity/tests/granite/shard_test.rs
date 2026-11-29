@@ -7,7 +7,7 @@ use tessera_lower::{Device, lower};
 use tessera_models::decoder::{Config, Moe, Scales, program, stepper};
 use tessera_parity::{Spec, Stepper, pair, step_ranks};
 use tessera_run::Loopback;
-use tessera_run::testing::host;
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, fill, max_abs_diff};
 use tessera_trace::DimName::{Context, Seqs};
 use tessera_trace::{DimName, TensorType};

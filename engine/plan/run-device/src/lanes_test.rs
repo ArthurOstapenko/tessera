@@ -56,7 +56,7 @@ fn leading_comm_forks() {
 }
 
 #[test]
-fn collectives_serialize_across_lanes() {
+fn collectives_serialize() {
     let ar = |lane, r, w| Step {
         kernel: KernelRef::new(AllReduce {
             len: 4,

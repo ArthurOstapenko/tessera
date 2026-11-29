@@ -21,7 +21,7 @@ use tessera_lower::{Settings, Wants};
 use tessera_models::decoder::{Config, Swiglu, stepper};
 use tessera_models::dflash::{self, TargetSpec};
 use tessera_models::mla;
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_speculate::{BatchDFlash, Drafter, SpecStats, Speculate};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;

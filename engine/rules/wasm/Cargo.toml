@@ -17,6 +17,7 @@ thiserror = "2"
 wasmi = "0.51"
 
 [dev-dependencies]
+tessera-run-device = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-linear = { workspace = true }

@@ -17,7 +17,7 @@ use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Cache, Cluster, Device, Limits, Pins, Platform, Wants, ZoneKind};
 use tessera_models::{mla, mtp};
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_speculate::{BatchMtp, Drafter, MtpDrafter, MtpSpeculate, SpecStats};
 use tessera_testkit::{Noise, weights};
 

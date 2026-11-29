@@ -55,7 +55,7 @@ fn unified_budget_full() {
         memory: mem,
         ..Default::default()
     };
-    let b = |m, p: &_| crate::Base::new(m, p).budget;
+    let b = |m, p: &_| tessera_run::Base::new(m, p).budget;
     assert_eq!(b(Device, &p), Some(mem - mem / 10));
     p.integrated = true;
     assert_eq!(

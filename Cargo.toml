@@ -72,6 +72,7 @@ tessera-references = { path = "tools/references" }
 tessera-parity = { path = "tools/parity" }
 tessera-profile = { path = "engine/plan/profile" }
 tessera-run = { path = "engine/plan/run" }
+tessera-run-device = { path = "engine/plan/run-device" }
 tessera-serve = { path = "frontend/serve" }
 tessera-sim = { path = "engine/plan/sim" }
 tessera-speculate = { path = "engine/speculate" }

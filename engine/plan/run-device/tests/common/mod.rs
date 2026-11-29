@@ -8,8 +8,8 @@ use tessera_gpukit::device::{Caches, Device, KernelStats, cached_context};
 use tessera_gpukit::launch::{Bound, KernelArgs, Launch};
 use tessera_gpukit::{Error as GpuError, Limits, Platform};
 use tessera_lower::{KernelRef, Launching, Slot, Step};
-use tessera_run::marks;
-use tessera_run::testing::host;
+use tessera_run_device::marks;
+use tessera_run_device::testing::host;
 
 #[derive(Clone, Copy)]
 struct HandOp {

@@ -113,7 +113,7 @@ fn companions(
 }
 
 /// A bound launch as items and values, by argument order.
-pub(crate) fn table(
+pub fn table(
     plan: &Plan,
     step: &Step,
     launch: &Call,
@@ -182,7 +182,7 @@ pub(crate) fn table(
 }
 
 /// Kept-row table descriptors for the KV convention.
-pub(crate) fn kept_tables(plan: &Plan, address: &impl Fn(Slot) -> u64) -> Vec<KeptDesc> {
+pub fn kept_tables(plan: &Plan, address: &impl Fn(Slot) -> u64) -> Vec<KeptDesc> {
     let pages = plan.table.map(|t| address(t) + t.start() as u64);
     let mut out = Vec::with_capacity(plan.kept.len());
     for ((_, slot), info) in plan.kept.iter().zip(&plan.kept_info) {
@@ -204,7 +204,7 @@ pub(crate) fn kept_tables(plan: &Plan, address: &impl Fn(Slot) -> u64) -> Vec<Ke
 }
 
 /// Control table counts for a resident step.
-pub(crate) fn step_layout(plan: &Plan, step: &Step) -> Layout {
+pub fn step_layout(plan: &Plan, step: &Step) -> Layout {
     let mut items = 0usize;
     let mut forms = 0usize;
     for launch in step.launches() {

@@ -13,6 +13,7 @@ tessera-lower = { workspace = true }
 tessera-work = { workspace = true }
 
 [dev-dependencies]
+tessera-run-device = { workspace = true }
 tessera-attention = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-linear = { workspace = true }

@@ -344,7 +344,7 @@ fn own_rows_matches_one() {
 fn split_batch_overlaps_glm53() {
     use tessera_graph::{DimName, HALF_ROWS, Parts, shard, split_batch, trim};
     use tessera_lower::{Cluster, Device, lower};
-    use tessera_run::testing::host;
+    use tessera_run_device::testing::host;
 
     let base = trim(&wide_glm53(), 0).unwrap();
     let parts = Parts::even(2);

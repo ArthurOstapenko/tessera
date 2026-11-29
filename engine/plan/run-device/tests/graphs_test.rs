@@ -12,8 +12,8 @@ use tessera_graph::DimName::Context;
 use tessera_lower::kernels::{AllGather, AllReduce, Map};
 use tessera_lower::{KernelRef, Plan, Slot, Step};
 use tessera_mem::{DType, Tensor};
-use tessera_run::testing::device;
 use tessera_run::{Error as RunError, Rank, Run, Sum};
+use tessera_run_device::testing::device;
 
 fn counts(ctx: &TinyDevice) -> (usize, usize, usize, usize, usize) {
     ctx.stats_snapshot()
@@ -343,11 +343,14 @@ fn open_rank(plan: Plan, grid: Option<(bool, bool)>) -> RankFixture {
         None => (None, None),
     };
     let exchanges = Arc::new(Mutex::new(0));
-    let mut rank =
-        Rank::open_device::<TinyDevice>(plan, &settings(None), CountTransport(exchanges.clone()))
-            .unwrap()
-            .with_grid(sum)
-            .unwrap();
+    let mut rank = tessera_run_device::testing::rank::<TinyDevice, _>(
+        plan,
+        &settings(None),
+        CountTransport(exchanges.clone()),
+    )
+    .unwrap()
+    .with_grid(sum)
+    .unwrap();
     rank.launching(graphed(true));
     (guard, rank, ctx, exchanges, meta)
 }
@@ -533,7 +536,8 @@ fn sums_split_fallbacks() {
         let shared = Rc::new(RefCell::new(mock_sum));
         let make = |p: Plan| {
             let t = CountTransport(Arc::new(Mutex::new(0)));
-            let mut r = Rank::open_device::<TinyDevice>(p, &settings(None), t).unwrap();
+            let mut r =
+                tessera_run_device::testing::rank::<TinyDevice, _>(p, &settings(None), t).unwrap();
             r = r.with_grid(Some(Box::new(Share(shared.clone())))).unwrap();
             r.launching(graphed(true));
             r

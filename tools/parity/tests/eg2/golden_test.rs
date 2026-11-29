@@ -7,7 +7,7 @@ use tessera_interp::Tensor;
 use tessera_lower::{Device, Settings, lower};
 use tessera_parity::{Case, interpreted, loaded, pulled, unit};
 use tessera_run::Run;
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::cosine_f32;
 use tessera_trace::Graph;
 

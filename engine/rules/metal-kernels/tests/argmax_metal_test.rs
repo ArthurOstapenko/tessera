@@ -8,7 +8,7 @@ use tessera_graph::{DType, Dim, Placement, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::{Backend, Device, Settings, lower};
 use tessera_run::open;
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Model, Port, Role};
 

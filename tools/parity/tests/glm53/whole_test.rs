@@ -11,7 +11,7 @@ use tessera_lower::{Collective, Pins, Rule, Settings, Weight, kept};
 use tessera_models::mla::{RotatedMoe, stepper};
 use tessera_parity::{launches, rank_plan, taken};
 use tessera_recipe::Recipe;
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 
 const NAME: &str = "glm53_whole";

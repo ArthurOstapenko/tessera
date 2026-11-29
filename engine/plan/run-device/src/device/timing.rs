@@ -1,13 +1,8 @@
 //! Step timing, deferred graph/buffer retirement, and staged reloads.
 
 use super::{Runner, device_buf};
-use crate::Error;
 use crate::cache::Lru;
-use crate::kernels;
 use crate::marks;
-use crate::overrides::{self, Pending, Ready};
-use crate::rank::Sum;
-use crate::run::{Reload, Run};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
@@ -16,6 +11,11 @@ use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Step;
 use tessera_profile::Marks;
+use tessera_run::Error;
+use tessera_run::kernels;
+use tessera_run::overrides::{self, Pending, Ready};
+use tessera_run::rank::Sum;
+use tessera_run::run::{Reload, Run};
 
 struct PreparedMarks<K> {
     steps: HashMap<usize, (String, K)>,

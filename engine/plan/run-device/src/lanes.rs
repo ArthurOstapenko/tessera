@@ -1,11 +1,11 @@
 //! Lanes beside compute: their sync events and staged copies.
 
-use crate::Error;
 use tessera_gpukit::device::COPY_LANE;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_lower::Step;
 use tessera_lower::kernels::{Batches, Ring};
 use tessera_mem::Backing;
+use tessera_run::Error;
 use tessera_steps::hazard::hazards;
 use tessera_steps::paging::{Forecast, Unknown};
 use tessera_steps::paging::{Lent, Loan};

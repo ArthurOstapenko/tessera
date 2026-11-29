@@ -7,8 +7,8 @@ use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::{Device, Limits, Platform, lower};
-use tessera_run::testing::host;
 use tessera_run::{Run, open};
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 

@@ -4,7 +4,7 @@ use tessera_interp::{Tensor, run};
 use tessera_lower::{Device, Pick, Settings, lower};
 use tessera_models::eg2::{batched, program};
 use tessera_parity::{interpreted, loaded};
-use tessera_run::testing::{host, runs};
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, cosine_f32, weights_with};
 use tessera_trace::DimName::{Context, Seqs};
 use tessera_trace::Linear;

@@ -12,6 +12,7 @@ tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
+tessera-run-device = { workspace = true }
 tessera-host = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kernels = { workspace = true }

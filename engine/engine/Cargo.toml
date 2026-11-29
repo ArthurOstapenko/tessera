@@ -12,6 +12,7 @@ cuda = ["tessera-run/cuda", "tessera-device/cuda", "tessera-device-grid/cuda"]
 rocm = ["tessera-run/rocm", "tessera-device/rocm", "tessera-device-grid/rocm"]
 
 [dependencies]
+tessera-run-device = { workspace = true }
 tessera-device = { workspace = true }
 tessera-device-grid = { workspace = true }
 tessera-engine-comm = { workspace = true }

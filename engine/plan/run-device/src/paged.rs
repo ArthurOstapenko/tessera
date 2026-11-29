@@ -1,9 +1,6 @@
 //! Hot-cold VRAM cache for stacked trellis expert weights.
 
-use crate::held::Held;
 use crate::lanes::{Lending, Source, Staging};
-use crate::run::Base;
-use crate::{Backed, Error, HostPool};
 use std::collections::HashMap;
 use tessera_engine_comm::SharedPool;
 use tessera_gpukit::device::{COPY_LANE, Device, DeviceBuffer};
@@ -11,6 +8,9 @@ use tessera_kv::Move;
 use tessera_lower::kernels::{Ring, place};
 use tessera_lower::{Plan, Slot};
 use tessera_mem::Backing;
+use tessera_run::held::Held;
+use tessera_run::run::Base;
+use tessera_run::{Backed, Error, HostPool};
 use tessera_steps::paging::{
     Decayed, Dense, Forecast, HEAD, Layout, Moves, Paged, Promote, Spec, TABLE, Unknown, aligned,
     shares,
@@ -763,7 +763,7 @@ impl<D: Device> HostKv<D> {
 
 /// Pinned KV transfer state owned by one device runner.
 pub(crate) struct KvMem<D: Device> {
-    pub(crate) stage: Option<crate::held::KvStage<D>>,
+    pub(crate) stage: Option<crate::kv::KvStage<D>>,
     pub(crate) host: Option<HostKv<D>>,
 }
 
