@@ -1,6 +1,7 @@
 //! Metal matmul kernels. Linking this crate registers them.
 
 mod block_metal;
+mod catrms_small;
 mod lanes_metal;
 mod mm_metal;
 mod moe_metal;

@@ -39,7 +39,7 @@ const SMALL_GATE_K_TILE: usize = 128;
 const CAT_RMS_MIN_ROWS: usize = 512;
 const THIN_MIN_ROWS: usize = 16;
 const THIN_MAX_W_BYTES: usize = 64;
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+pub(crate) const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
 const SOURCE: &str = include_str!("tiled_metal.metal");
 const GATE2_SMALL_SOURCE: &str = include_str!("gate2_small.metal");
 
@@ -83,7 +83,7 @@ impl TileKind {
 /// Elementwise post-op fused into `TiledMetal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
-enum PostOp {
+pub(crate) enum PostOp {
     None = 0,
     Tanh = 1,
     Sigmoid = 2,
@@ -92,7 +92,7 @@ enum PostOp {
 }
 
 impl PostOp {
-    fn from_product(product: &Product) -> Option<Self> {
+    pub(crate) fn from_product(product: &Product) -> Option<Self> {
         match (
             product.other_forms.as_slice(),
             product.after.stages.as_slice(),
@@ -114,7 +114,7 @@ impl PostOp {
         }
     }
 
-    fn has_other(self) -> bool {
+    pub(crate) fn has_other(self) -> bool {
         matches!(self, Self::SigmoidMul | Self::TanhMul)
     }
 }
@@ -248,7 +248,7 @@ fn launches(t: &TiledMetal, step: &Step) -> Vec<Launch> {
     t.product.launch(step, &[m, n, k, t.post as usize], shape)
 }
 
-fn cat_accepts(input: usize, form: &dyn Stored) -> bool {
+pub(crate) fn cat_accepts(input: usize, form: &dyn Stored) -> bool {
     match input {
         2 => form.name() == BF16_FORM.name(),
         _ => form.name() == F32_FORM.name(),
@@ -375,28 +375,44 @@ fn cat_rms_load(t: &TiledMetalCatRms, _: usize) -> Option<Load> {
     cat_common_load(t.m, t.n, t.k, t.ka, BLOCK_32X64, CAT_RMS_SMEM)
 }
 
+pub(crate) fn cat_rms_args(
+    step: &Step,
+    dims: [usize; 4],
+    post: PostOp,
+    eps: f32,
+    strides: [usize; 4],
+) -> Vec<Arg> {
+    vec![
+        step.read(0),
+        step.read(1),
+        step.read(2),
+        step.out(),
+        Arg::count(dims[0]),
+        Arg::count(dims[1]),
+        Arg::count(dims[2]),
+        Arg::count(dims[3]),
+        Arg::count(post as usize),
+        Arg::value(&eps),
+        Arg::count(strides[0]),
+        Arg::count(strides[1]),
+        Arg::count(strides[2]),
+        Arg::count(strides[3]),
+    ]
+}
+
 fn cat_rms_launches(t: &TiledMetalCatRms, step: &Step) -> Vec<Launch> {
     let shape = Shape::Grid {
         across: t.m.div_ceil(BLOCK_32X64.0) * t.n.div_ceil(BLOCK_32X64.1),
         down: 1,
         threads: THREADS,
     };
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.out(),
-        Arg::count(t.m),
-        Arg::count(t.n),
-        Arg::count(t.k),
-        Arg::count(t.ka),
-        Arg::count(t.post as usize),
-        Arg::value(&t.eps),
-        Arg::count(t.a_off),
-        Arg::count(t.a_stride),
-        Arg::count(t.b_off),
-        Arg::count(t.b_stride),
-    ];
+    let args = cat_rms_args(
+        step,
+        [t.m, t.n, t.k, t.ka],
+        t.post,
+        t.eps,
+        [t.a_off, t.a_stride, t.b_off, t.b_stride],
+    );
     vec![Launch { args, shape }]
 }
 
@@ -655,8 +671,28 @@ fn peel_row_slice(
     Some((src_id, q * width, stride))
 }
 
+/// Peels optional row slices from both K-concat RMS branches.
+pub(crate) fn peel_cat_slices(
+    tree: &Tree,
+    xa: T,
+    xb: T,
+    m: usize,
+    ka: usize,
+    kb: usize,
+) -> Option<(T, T, [usize; 4])> {
+    let (xa_base, a_off, a_stride, a_peeled) = match peel_row_slice(tree, xa, m, ka, false) {
+        Some((base, off, stride)) => (base, off, stride, true),
+        None => (xa, 0, ka, false),
+    };
+    let (xb_base, b_off, b_stride, b_peeled) = match peel_row_slice(tree, xb, m, kb, false) {
+        Some((base, off, stride)) => (base, off, stride, true),
+        None => (xb, 0, kb, false),
+    };
+    (a_peeled || b_peeled).then_some((xa_base, xb_base, [a_off, a_stride, b_off, b_stride]))
+}
+
 /// Peels an unshared `Stage::Rms` over an f32 tensor.
-fn peel_rms(tree: &Tree, t: T) -> Option<(T, f32)> {
+pub(crate) fn peel_rms(tree: &Tree, t: T) -> Option<(T, f32)> {
     if tree.root(t) {
         return None;
     }
@@ -674,7 +710,7 @@ fn peel_rms(tree: &Tree, t: T) -> Option<(T, f32)> {
 }
 
 /// Peels an unshared K-axis `Concat(a, b)` from `x`.
-fn peel_concat_k(tree: &Tree, x: T, m: usize, k: usize) -> Option<(T, T, usize)> {
+pub(crate) fn peel_concat_k(tree: &Tree, x: T, m: usize, k: usize) -> Option<(T, T, usize)> {
     let mut cur = x;
     while !tree.root(cur) {
         if let Term::Op(Op::View(View::Reshape(_))) = tree.node(cur).term {
@@ -768,28 +804,15 @@ fn push_cat_drafts(
         )
         .choice(2),
     );
-    let (xa_base, a_off, a_stride, a_peeled) = match peel_row_slice(tree, xa, product.m, ka, false)
+    if let Some((xa_base, xb_base, [a_off, a_stride, b_off, b_stride])) =
+        peel_cat_slices(tree, xa, xb, product.m, ka, kb)
     {
-        Some((base, off, stride)) => (base, off, stride, true),
-        None => (xa, 0, ka, false),
-    };
-    let (xb_base, b_off, b_stride, b_peeled) = match peel_row_slice(tree, xb, product.m, kb, false)
-    {
-        Some((base, off, stride)) => (base, off, stride, true),
-        None => (xb, 0, kb, false),
-    };
-    if a_peeled || b_peeled {
         let strided = TiledMetalCatRms {
-            m: product.m,
-            n: product.n,
-            k: product.k,
-            ka,
-            post,
-            eps: eps_a,
             a_off,
             a_stride,
             b_off,
             b_stride,
+            ..cat_rms
         };
         drafts.push(
             Draft::new(
@@ -923,6 +946,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && product.k > 0
         && product.k.is_multiple_of(8)
         && let Some(drafts) = match_gate2(tree, &product, &reads, true)
+    {
+        return Some(drafts);
+    }
+    if w_form == BF16_FORM.name()
+        && let Some(drafts) = crate::catrms_small::match_small(tree, &product, &reads)
     {
         return Some(drafts);
     }
