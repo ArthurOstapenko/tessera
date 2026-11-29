@@ -58,16 +58,20 @@ fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
     if m > split_max_rows || ibs <= 1 {
         return 1;
     }
+    let ob = n / BLOCK;
+    let custom_target = tree.knobs.get(rule, "target_small").is_some()
+        || tree.knobs.get(rule, "target_large").is_some();
+    if !custom_target && m <= 8 && (ob >= 48 || (m <= 4 && ob >= 32)) {
+        return 1;
+    }
     let small = tree.knobs.get(rule, "target_small").unwrap_or(288);
     let target = if m <= 2 {
         small
-    } else if m <= 16 {
-        tree.knobs.get(rule, "target_large").unwrap_or(128)
     } else {
         tree.knobs.get(rule, "target_large").unwrap_or(96)
     };
     let cap = if m <= 16 { 16 } else { 8 }.min(ibs);
-    let want = target.div_ceil(n / BLOCK).clamp(1, cap);
+    let want = target.div_ceil(ob).clamp(1, cap);
     pick_divisor(ibs, want, cap)
 }
 
