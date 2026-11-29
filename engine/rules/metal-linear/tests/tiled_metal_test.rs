@@ -723,3 +723,230 @@ fn metal_gate2_matches_cpu() {
         );
     }
 }
+
+fn logit_port(ty: TensorType) -> Port {
+    Port {
+        role: Role::Logits,
+        ty,
+    }
+}
+
+fn concat_k_graph(
+    ka: u64,
+    kb: u64,
+    n: u64,
+    with_rms: bool,
+    sliced: bool,
+    act: Option<Act>,
+) -> Graph {
+    let left = DimName::named("Left");
+    let right = DimName::named("Right");
+    let slots = DimName::named("Slots");
+    let rows = Dim::bounded(Rows, 4096);
+    let mut dims = vec![
+        rows,
+        Dim::fixed(left, ka),
+        Dim::fixed(right, kb),
+        Dim::fixed(Hidden, ka + kb),
+        Dim::fixed(Ffn, n),
+    ];
+    if sliced {
+        dims.push(Dim::fixed(slots, 2));
+    }
+    let m = Model::new(dims);
+    let w: Layer = tessera_trace::declare(&m);
+    let (a, b) = if sliced {
+        let [sa, sb] = m.entry(
+            EntryKind::Forward,
+            [
+                logit_port(TensorType::new([Rows, slots, left], DType::F32)),
+                logit_port(TensorType::new([Rows, slots, right], DType::F32)),
+            ],
+        );
+        (
+            sa.slice(1, 0u64, 1u64).reshape([Rows, left]),
+            sb.slice(1, 1u64, 1u64).reshape([Rows, right]),
+        )
+    } else {
+        m.entry(
+            EntryKind::Forward,
+            [
+                logit_port(TensorType::new([Rows, left], DType::F32)),
+                logit_port(TensorType::new([Rows, right], DType::F32)),
+            ],
+        )
+        .into()
+    };
+    let joined = if with_rms {
+        a.rms(1e-6).concat(&b.rms(1e-6))
+    } else {
+        a.concat(&b)
+    };
+    let mm = joined.reshape([Rows, Hidden]).matmul(&w.w);
+    let out = match act {
+        Some(kind) => mm.act(kind),
+        None => mm,
+    };
+    m.finish([(Role::Logits, &out)])
+}
+
+#[test]
+fn cat_wins_unfavored() {
+    let plain = concat_k_graph(64, 64, 64, false, false, None);
+    let p = lower(&plain, 0, &[(Rows, 2048)], &device(m4_pro())).unwrap();
+    assert_eq!(rules(&p), [RULE]);
+    assert_eq!(entries(&p), ["tiled_metal_cat_32x64"]);
+    assert_eq!(p.steps[0].kernel.work(0), (2048 * 64 * 128) as f64);
+    assert_eq!(p.steps[0].kernel.load(0).unwrap().trip.width, 16.0);
+
+    let wide = concat_k_graph(2304, 2304, 256, false, false, Some(Act::Tanh));
+    let pw = lower(&wide, 0, &[(Rows, 2048)], &device(m4_pro())).unwrap();
+    assert_eq!(rules(&pw), [RULE]);
+    assert_eq!(entries(&pw), ["tiled_metal_cat_64x64"]);
+
+    let rms = concat_k_graph(2304, 2304, 64, true, false, None);
+    let pr_small = lower(&rms, 0, &[(Rows, 256)], &device(m4_pro())).unwrap();
+    assert!(!entries(&pr_small).contains(&"tiled_metal_cat_rms"));
+    assert!(entries(&pr_small).contains(&"tiled_metal_cat_32x64"));
+    for rows_n in [512u64, 2048, 4096] {
+        let pr = lower(&rms, 0, &[(Rows, rows_n)], &device(m4_pro())).unwrap();
+        assert_eq!(rules(&pr), [RULE], "cat_rms rows={rows_n}");
+        assert_eq!(entries(&pr), ["tiled_metal_cat_rms"], "rows={rows_n}");
+        assert_eq!(pr.steps[0].kernel.needs().group_bytes, 7_936);
+    }
+
+    let sliced = concat_k_graph(2304, 2304, 64, true, true, None);
+    let ps = lower(&sliced, 0, &[(Rows, 2048)], &device(m4_pro())).unwrap();
+    assert_eq!(rules(&ps), [RULE], "sliced cat_rms peels slices");
+    assert_eq!(entries(&ps), ["tiled_metal_cat_rms"]);
+    let launch = ps.steps[0].kernel.launches(&ps.steps[0]).remove(0);
+    let tail: Vec<_> = launch.args[10..].iter().map(|a| a.u32()).collect();
+    assert_eq!(tail, [Some(0), Some(4608), Some(2304), Some(4608)]);
+
+    let wide_rms = concat_k_graph(2304, 2304, 256, true, false, None);
+    let pwr = lower(&wide_rms, 0, &[(Rows, 2048)], &device(m4_pro())).unwrap();
+    assert!(!entries(&pwr).contains(&"tiled_metal_cat_rms"));
+    assert!(entries(&pwr).contains(&"tiled_metal_cat_64x64"));
+}
+
+#[test]
+fn metal_cat_matches_cpu() {
+    let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
+        return;
+    };
+    let mut draws = Noise(251);
+    let cases = [
+        (
+            64u64,
+            64u64,
+            64u64,
+            64u64,
+            false,
+            false,
+            None,
+            "tiled_metal_cat_32x64",
+        ),
+        (
+            37,
+            51,
+            64,
+            40,
+            false,
+            false,
+            Some(Act::Tanh),
+            "tiled_metal_cat_32x64",
+        ),
+        (
+            512,
+            512,
+            64,
+            64,
+            false,
+            false,
+            Some(Act::Sigmoid),
+            "tiled_metal_cat_64x64",
+        ),
+        (512, 64, 64, 64, true, false, None, "tiled_metal_cat_rms"),
+        (
+            517,
+            51,
+            64,
+            40,
+            true,
+            false,
+            Some(Act::Tanh),
+            "tiled_metal_cat_rms",
+        ),
+        (512, 64, 64, 64, true, true, None, "tiled_metal_cat_rms"),
+        (517, 51, 64, 40, true, true, None, "tiled_metal_cat_rms"),
+    ];
+    for (m_rows, n, ka, kb, with_rms, sliced, act, want_entry) in cases {
+        let g = concat_k_graph(ka, kb, n, with_rms, sliced, act);
+        let wv = fill(vec![n as usize, (ka + kb) as usize], &mut draws);
+        let weights = [Tensor::f32(
+            wv.shape.clone(),
+            BF16_FORM.roundtrip(wv.floats().unwrap()),
+        )];
+        let a_shape = if sliced {
+            vec![m_rows as usize, 2, ka as usize]
+        } else {
+            vec![m_rows as usize, ka as usize]
+        };
+        let b_shape = if sliced {
+            vec![m_rows as usize, 2, kb as usize]
+        } else {
+            vec![m_rows as usize, kb as usize]
+        };
+        let av = fill(a_shape, &mut draws);
+        let bv = fill(b_shape, &mut draws);
+        let want = run(&g, &weights, 0, &[av.clone(), bv.clone()]).unwrap();
+        let dev = Device::guess(&settings)
+            .favoring(RULE)
+            .pinned(Pins::all(BF16_FORM))
+            .with_compute(Compute::Bf16);
+        let p = lower(&g, 0, &[(Rows, m_rows)], &dev).unwrap();
+        if dev.platform.backend == "metal" && dev.platform.limits.msl_bfloat {
+            assert_eq!(entries(&p), [want_entry], "{want_entry} {m_rows}x{n}");
+        }
+        let mut runner = open(p, &settings).unwrap();
+        runner.load(0, weights[0].view()).unwrap();
+        let got = runner.run(&[av.view(), bv.view()]).unwrap().remove(0);
+        let got_f = got.floats().unwrap();
+        assert!(
+            got_f.iter().all(|v| v.is_finite()),
+            "{want_entry} {m_rows}x{n}: non-finite"
+        );
+        let cos = cosine_f32(got_f, want[0].floats().unwrap());
+        assert!(cos > 0.9995, "{want_entry} {m_rows}x{n}: cos {cos}");
+    }
+}
+
+#[test]
+fn cat_rms_finite() {
+    let g = concat_k_graph(64, 64, 64, true, false, None);
+    let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
+        return;
+    };
+    let dev = Device::guess(&settings)
+        .favoring(RULE)
+        .pinned(Pins::all(BF16_FORM))
+        .with_compute(Compute::Bf16);
+    let p = lower(&g, 0, &[(Rows, 512)], &dev).unwrap();
+    if dev.platform.backend == "metal" && dev.platform.limits.msl_bfloat {
+        assert_eq!(entries(&p), ["tiled_metal_cat_rms"]);
+    }
+    let av = Tensor::f32(vec![512, 64], vec![2.0f32.powi(32); 512 * 64]);
+    let bv = Tensor::f32(vec![512, 64], vec![0.0f32; 512 * 64]);
+    let wv = Tensor::f32(vec![64, 128], vec![2.0f32.powi(92); 64 * 128]);
+    let want = run(&g, std::slice::from_ref(&wv), 0, &[av.clone(), bv.clone()]).unwrap();
+    let mut runner = open(p, &settings).unwrap();
+    runner.load(0, wv.view()).unwrap();
+    let got = runner.run(&[av.view(), bv.view()]).unwrap().remove(0);
+    let got_f = got.floats().unwrap();
+    let want_f = want[0].floats().unwrap();
+    assert!(got_f.iter().all(|v| v.is_finite()), "cat_rms overflowed");
+    for (g_v, w_v) in got_f.iter().zip(want_f) {
+        let rel = (g_v - w_v).abs() / w_v.abs().max(1.0);
+        assert!(rel < 1e-2, "got={g_v} want={w_v} rel={rel}");
+    }
+}

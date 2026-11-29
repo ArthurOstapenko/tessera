@@ -1,11 +1,11 @@
 //! Metal bf16 matrix-unit matmul with adaptive tiles and fused post-ops.
 
-use tessera_graph::{Act, Op, Order, View};
+use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_linear::Product;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kernels::MapStage;
 use tessera_lower::{
-    Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
+    Arg, Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
     Term, Tree, sites,
 };
 
@@ -18,9 +18,12 @@ const THREADS: usize = 128;
 const STRIDE: usize = 40;
 /// Shared bytes for `TiledMetalGate2` (`a`, `wf`, `wg`).
 const GATE2_SMEM: usize = 2 * (BLOCK_32X64.0 + 2 * BLOCK_32X64.1) * STRIDE;
+/// Shared bytes for `TiledMetalCatRms` (`a`, `b`, `inv_rms`).
+const CAT_RMS_SMEM: usize = 2 * (BLOCK_32X64.0 + BLOCK_32X64.1) * STRIDE + 64 * 4;
 /// Row blocks in one band when `x` outweighs `w`.
 const BAND: usize = 8;
 const MIN_ROWS: usize = 32;
+const CAT_RMS_MIN_ROWS: usize = 512;
 const THIN_MIN_ROWS: usize = 16;
 const THIN_MAX_W_BYTES: usize = 64;
 const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
@@ -218,6 +221,158 @@ fn launches(t: &TiledMetal, step: &Step) -> Vec<Launch> {
         threads: THREADS,
     };
     t.product.launch(step, &[m, n, k, t.post as usize], shape)
+}
+
+fn cat_accepts(input: usize, form: &dyn Stored) -> bool {
+    match input {
+        2 => form.name() == BF16_FORM.name(),
+        _ => form.name() == F32_FORM.name(),
+    }
+}
+
+fn cat_common_load(
+    m: usize,
+    n: usize,
+    k: usize,
+    ka: usize,
+    block: (usize, usize, usize),
+    smem: usize,
+) -> Option<Load> {
+    let gm = m.div_ceil(block.0);
+    let band = if n >= 2 * m { gm } else { BAND.min(gm) };
+    let mut reads = vec![(4 * m * ka) as f64, (4 * m * (k - ka)) as f64];
+    reads.extend((0..gm.div_ceil(band)).map(|_| (2 * n * k) as f64));
+    Some(tiled_load(m, n, k, block, smem, reads, 1))
+}
+
+/// Fused K-concat matmul: `concat(a, b) @ w^T`.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "tiled_metal_cat_bf16",
+    sizes = [self.m, self.n, self.k, self.ka],
+    work = self.m * self.n * self.k,
+    guess = GUESS,
+    accepts = cat_accepts(input, form),
+    emits = form.name() == F32_FORM.name(),
+    needs = needs(self.smem(), true),
+    order = Order::PerConfig,
+    source = cat_source(self),
+    launches = cat_launches,
+    load = cat_load,
+    load_key = tessera_lower::load_key((self.m, self.n, self.k, self.ka, self.post, self.wide)),
+)]
+struct TiledMetalCat {
+    m: usize,
+    n: usize,
+    k: usize,
+    ka: usize,
+    post: PostOp,
+    wide: bool,
+}
+
+impl TiledMetalCat {
+    fn block(&self) -> (usize, usize, usize) {
+        if self.wide { BLOCK_64X64 } else { BLOCK_32X64 }
+    }
+
+    fn smem(&self) -> usize {
+        let (bm, bn, _) = self.block();
+        2 * (bm + bn) * STRIDE
+    }
+}
+
+fn cat_source(t: &TiledMetalCat) -> Source {
+    let entry = if t.wide {
+        "tiled_metal_cat_64x64"
+    } else {
+        "tiled_metal_cat_32x64"
+    };
+    Source::metal(SOURCE, entry)
+}
+
+fn cat_load(t: &TiledMetalCat, _: usize) -> Option<Load> {
+    cat_common_load(t.m, t.n, t.k, t.ka, t.block(), t.smem())
+}
+
+fn cat_launches(t: &TiledMetalCat, step: &Step) -> Vec<Launch> {
+    let (bm, bn, _) = t.block();
+    let shape = Shape::Grid {
+        across: t.m.div_ceil(bm) * t.n.div_ceil(bn),
+        down: 1,
+        threads: THREADS,
+    };
+    vec![Launch::plain(
+        step,
+        &[t.m, t.n, t.k, t.ka, t.post as usize],
+        shape,
+    )]
+}
+
+/// Fused K-concat RMS-norm matmul via linearity.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "tiled_metal_cat_rms_bf16",
+    sizes = [self.m, self.n, self.k, self.ka],
+    work = self.m * self.n * self.k,
+    guess = GUESS,
+    accepts = cat_accepts(input, form),
+    emits = form.name() == F32_FORM.name(),
+    needs = needs(CAT_RMS_SMEM, true),
+    order = Order::PerConfig,
+    source = Source::metal(SOURCE, "tiled_metal_cat_rms"),
+    launches = cat_rms_launches,
+    load = cat_rms_load,
+    load_key = tessera_lower::load_key((
+        self.m,
+        self.n,
+        self.k,
+        self.ka,
+        self.post,
+        self.eps.to_bits(),
+        self.a_off != 0 || self.a_stride != self.ka,
+        self.b_off != 0 || self.b_stride != (self.k - self.ka),
+    )),
+)]
+struct TiledMetalCatRms {
+    m: usize,
+    n: usize,
+    k: usize,
+    ka: usize,
+    post: PostOp,
+    eps: f32,
+    a_off: usize,
+    a_stride: usize,
+    b_off: usize,
+    b_stride: usize,
+}
+
+fn cat_rms_load(t: &TiledMetalCatRms, _: usize) -> Option<Load> {
+    cat_common_load(t.m, t.n, t.k, t.ka, BLOCK_32X64, CAT_RMS_SMEM)
+}
+
+fn cat_rms_launches(t: &TiledMetalCatRms, step: &Step) -> Vec<Launch> {
+    let shape = Shape::Grid {
+        across: t.m.div_ceil(BLOCK_32X64.0) * t.n.div_ceil(BLOCK_32X64.1),
+        down: 1,
+        threads: THREADS,
+    };
+    let args = vec![
+        step.read(0),
+        step.read(1),
+        step.read(2),
+        step.out(),
+        Arg::count(t.m),
+        Arg::count(t.n),
+        Arg::count(t.k),
+        Arg::count(t.ka),
+        Arg::count(t.post as usize),
+        Arg::value(&t.eps),
+        Arg::count(t.a_off),
+        Arg::count(t.a_stride),
+        Arg::count(t.b_off),
+        Arg::count(t.b_stride),
+    ];
+    vec![Launch { args, shape }]
 }
 
 /// Fused dual-projection residual gate kernel.
@@ -422,6 +577,153 @@ fn peel_row_slice(
     Some((src_id, q * width, stride))
 }
 
+/// Peels an unshared `Stage::Rms` over an f32 tensor.
+fn peel_rms(tree: &Tree, t: T) -> Option<(T, f32)> {
+    if tree.root(t) {
+        return None;
+    }
+    let node = tree.node(t);
+    let Term::Stage(Stage::Rms { eps }) = node.term else {
+        return None;
+    };
+    let &[x] = node.args.as_slice() else {
+        return None;
+    };
+    if !eps.is_finite() || eps < 0.0 || tree.node(x).form.name() != F32_FORM.name() {
+        return None;
+    }
+    Some((x, eps))
+}
+
+/// Peels an unshared K-axis `Concat(a, b)` from `x`.
+fn peel_concat_k(tree: &Tree, x: T, m: usize, k: usize) -> Option<(T, T, usize)> {
+    let mut cur = x;
+    while !tree.root(cur) {
+        if let Term::Op(Op::View(View::Reshape(_))) = tree.node(cur).term {
+            cur = tree.node(cur).args[0];
+        } else {
+            break;
+        }
+    }
+    if tree.root(cur) || tree.node(cur).term != Term::Op(Op::View(View::Concat)) {
+        return None;
+    }
+    let &[a, b] = tree.node(cur).args.as_slice() else {
+        return None;
+    };
+    let (na, nb) = (tree.node(a), tree.node(b));
+    if na.form.name() != F32_FORM.name() || nb.form.name() != F32_FORM.name() {
+        return None;
+    }
+    let ka = *na.shape.last()?;
+    let kb = *nb.shape.last()?;
+    if ka == 0
+        || kb == 0
+        || ka + kb != k
+        || !ka.is_multiple_of(32)
+        || tree.elements(a) != m * ka
+        || tree.elements(b) != m * kb
+    {
+        return None;
+    }
+    Some((a, b, ka))
+}
+
+/// Appends K-concat and K-concat RMS drafts when matched.
+fn push_cat_drafts(
+    tree: &Tree,
+    product: &Product,
+    reads: &[Read],
+    post: PostOp,
+    tile: TileKind,
+    drafts: &mut Vec<Draft>,
+) {
+    if post.has_other() || product.n <= BLOCK_32X32.1 {
+        return;
+    }
+    let Read::Node(x_node) = reads[0] else {
+        return;
+    };
+    let Some((a, b, ka)) = peel_concat_k(tree, x_node, product.m, product.k) else {
+        return;
+    };
+    let outputs = product.outputs();
+    let cat = TiledMetalCat {
+        m: product.m,
+        n: product.n,
+        k: product.k,
+        ka,
+        post,
+        wide: tile == TileKind::T64x64,
+    };
+    drafts.push(Draft::new(cat, vec![Read::Node(a), Read::Node(b), reads[1]], outputs).choice(1));
+    if product.n > BLOCK_32X64.1 || product.m < CAT_RMS_MIN_ROWS {
+        return;
+    }
+    let Some((xa, eps_a)) = peel_rms(tree, a) else {
+        return;
+    };
+    let Some((xb, eps_b)) = peel_rms(tree, b) else {
+        return;
+    };
+    if eps_a.to_bits() != eps_b.to_bits() {
+        return;
+    }
+    let kb = product.k - ka;
+    let cat_rms = TiledMetalCatRms {
+        m: product.m,
+        n: product.n,
+        k: product.k,
+        ka,
+        post,
+        eps: eps_a,
+        a_off: 0,
+        a_stride: ka,
+        b_off: 0,
+        b_stride: kb,
+    };
+    drafts.push(
+        Draft::new(
+            cat_rms,
+            vec![Read::Node(xa), Read::Node(xb), reads[1]],
+            outputs,
+        )
+        .choice(2),
+    );
+    let (xa_base, a_off, a_stride, a_peeled) = match peel_row_slice(tree, xa, product.m, ka, false)
+    {
+        Some((base, off, stride)) => (base, off, stride, true),
+        None => (xa, 0, ka, false),
+    };
+    let (xb_base, b_off, b_stride, b_peeled) = match peel_row_slice(tree, xb, product.m, kb, false)
+    {
+        Some((base, off, stride)) => (base, off, stride, true),
+        None => (xb, 0, kb, false),
+    };
+    if a_peeled || b_peeled {
+        let strided = TiledMetalCatRms {
+            m: product.m,
+            n: product.n,
+            k: product.k,
+            ka,
+            post,
+            eps: eps_a,
+            a_off,
+            a_stride,
+            b_off,
+            b_stride,
+        };
+        drafts.push(
+            Draft::new(
+                strided,
+                vec![Read::Node(xa_base), Read::Node(xb_base), reads[1]],
+                outputs,
+            )
+            .choice(3),
+        );
+    }
+}
+
 /// Matches dual-projection residual gate when gain term is unshared.
 fn match_gate2(tree: &Tree, product: &Product, reads: &[Read]) -> Option<Vec<Draft>> {
     if product.after.sum != 0
@@ -545,15 +847,20 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let post = PostOp::from_product(&product)?;
     let tile = TileKind::pick(product.m, product.n);
     let outputs = product.outputs();
-    Some(vec![Draft::new(
-        TiledMetal {
-            product,
-            post,
-            tile,
-        },
-        reads,
-        outputs,
-    )])
+    let mut drafts = vec![
+        Draft::new(
+            TiledMetal {
+                product: product.clone(),
+                post,
+                tile,
+            },
+            reads.clone(),
+            outputs,
+        )
+        .choice(0),
+    ];
+    push_cat_drafts(tree, &product, &reads, post, tile, &mut drafts);
+    Some(drafts)
 }
 
 tessera_lower::rule!("tiled_metal", propose);

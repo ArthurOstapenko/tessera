@@ -189,76 +189,78 @@ static inline void tl_mma_kblock(
     }
 }
 
-// Matrix-unit bf16 matmul with optional fused post-op.
-template <uint BM, uint BN, bool HAS_OTHER>
-static inline void tiled_metal_body(
-    device const float *x,
+// Stages one BK=32 tile pair and accumulates into `acc`.
+template <uint WM_TILES, uint WN_TILES, uint BM, uint BN>
+static inline void tl_step_kblock(
+    threadgroup bfloat a_s[BM][TL_STRIDE],
+    threadgroup bfloat b_s[BN][TL_STRIDE],
+    device const float *xs,
     device const bfloat *w,
-    device const float *other,
-    device float *out,
+    TlFrame f,
     uint m,
     uint n,
+    uint ks,
     uint k,
-    uint post,
-    uint group,
+    uint ko,
+    uint k0,
     uint tid,
-    threadgroup bfloat a_s[BM][TL_STRIDE],
-    threadgroup bfloat b_s[BN][TL_STRIDE]) {
+    thread simdgroup_float8x8 (&acc)[WM_TILES][WN_TILES]) {
+    if (k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (f.full) {
+        tl_stage_a_full<BM>(a_s, xs, f.row0, ko, ks, tid);
+        tl_stage_b_full<BN>(b_s, w, f.col0, k0, k, tid);
+    } else {
+        tl_stage_a_edge<BM>(a_s, xs, f.row0, ko, m, ks, tid);
+        tl_stage_b_edge<BN>(b_s, w, f.col0, k0, n, k, tid);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tl_mma_kblock<WM_TILES, WN_TILES, BM, BN>(a_s, b_s, f.wm0, f.wn0, acc);
+}
+
+// Stores tile accumulators with optional fused post-op.
+template <uint BM, uint BN, bool HAS_OTHER>
+static inline void tl_epilogue(
+    thread simdgroup_float8x8 (&acc)[BM / 16u][BN / 16u],
+    threadgroup bfloat b_s[BN][TL_STRIDE],
+    device const float *other,
+    device float *out,
+    TlFrame f,
+    uint m,
+    uint n,
+    uint post) {
     constexpr uint WM_TILES = BM / 16u;
     constexpr uint WN_TILES = BN / 16u;
     constexpr uint SG_N = WN_TILES * 8u;
     constexpr uint SC_ELEMS = 8u * SG_N;
-    TlFrame f = tl_frame(group, tid, m, n, k, BM, BN);
-
-    simdgroup_float8x8 acc[WM_TILES][WN_TILES];
-    tl_zero_acc<WM_TILES, WN_TILES>(acc);
-
-    for (uint k0 = 0u; k0 < k; k0 += TL_BK) {
-        if (k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (f.full) {
-            tl_stage_a_full<BM>(a_s, x, f.row0, k0, k, tid);
-            tl_stage_b_full<BN>(b_s, w, f.col0, k0, k, tid);
-        } else {
-            tl_stage_a_edge<BM>(a_s, x, f.row0, k0, m, k, tid);
-            tl_stage_b_edge<BN>(b_s, w, f.col0, k0, n, k, tid);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        tl_mma_kblock<WM_TILES, WN_TILES, BM, BN>(a_s, b_s, f.wm0, f.wn0, acc);
-    }
-
-    uint simd = f.simd;
-    uint lane = f.lane;
-    uint row0 = f.row0;
-    uint col0 = f.col0;
-    uint wm0 = f.wm0;
-    uint wn0 = f.wn0;
-
-    if (!HAS_OTHER && post == 0u && row0 + BM <= m && col0 + BN <= n) {
+    if (!HAS_OTHER && post == 0u && f.row0 + BM <= m && f.col0 + BN <= n) {
         #pragma unroll
         for (uint i = 0u; i < WM_TILES; i++) {
-            uint r0 = row0 + wm0 + i * 8u;
+            uint r0 = f.row0 + f.wm0 + i * 8u;
             #pragma unroll
             for (uint j = 0u; j < WN_TILES; j++) {
-                simdgroup_store(acc[i][j], out + ulong(r0) * n + col0 + wn0 + j * 8u, ulong(n));
+                simdgroup_store(
+                    acc[i][j],
+                    out + ulong(r0) * n + f.col0 + f.wn0 + j * 8u,
+                    ulong(n));
             }
         }
         return;
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    threadgroup float *sc = (threadgroup float *)&b_s[0][0] + simd * SC_ELEMS;
-    if (row0 + BM <= m && col0 + BN <= n && (n & 3u) == 0u) {
+    threadgroup float *sc = (threadgroup float *)&b_s[0][0] + f.simd * SC_ELEMS;
+    if (f.row0 + BM <= m && f.col0 + BN <= n && (n & 3u) == 0u) {
         constexpr uint ROW_STEP = (BN == 64u) ? 4u : 8u;
-        uint lr = (BN == 64u) ? (lane >> 3u) : (lane >> 2u);
-        uint lc = (BN == 64u) ? ((lane & 7u) << 2u) : ((lane & 3u) << 2u);
-        uint c = col0 + wn0 + lc;
+        uint lr = (BN == 64u) ? (f.lane >> 3u) : (f.lane >> 2u);
+        uint lc = (BN == 64u) ? ((f.lane & 7u) << 2u) : ((f.lane & 3u) << 2u);
+        uint c = f.col0 + f.wn0 + lc;
         for (uint i = 0u; i < WM_TILES; i++) {
             #pragma unroll
             for (uint j = 0u; j < WN_TILES; j++) {
                 simdgroup_store(acc[i][j], sc + j * 8u, ulong(SG_N));
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            uint r0 = row0 + wm0 + i * 8u;
+            uint r0 = f.row0 + f.wm0 + i * 8u;
             #pragma unroll
             for (uint rr = 0u; rr < 8u; rr += ROW_STEP) {
                 ulong off = ulong(r0 + rr + lr) * n + c;
@@ -277,16 +279,16 @@ static inline void tiled_metal_body(
     }
 
     for (uint i = 0u; i < WM_TILES; i++) {
-        uint r0 = row0 + wm0 + i * 8u;
+        uint r0 = f.row0 + f.wm0 + i * 8u;
         if (r0 >= m) continue;
         #pragma unroll
         for (uint j = 0u; j < WN_TILES; j++) {
             simdgroup_store(acc[i][j], sc + j * 8u, ulong(SG_N));
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint e = lane; e < SC_ELEMS; e += 32u) {
+        for (uint e = f.lane; e < SC_ELEMS; e += 32u) {
             uint r = r0 + (e / SG_N);
-            uint c = col0 + wn0 + (e % SG_N);
+            uint c = f.col0 + f.wn0 + (e % SG_N);
             if (r < m && c < n) {
                 ulong off = ulong(r) * n + c;
                 float v = sc[e];
@@ -301,6 +303,36 @@ static inline void tiled_metal_body(
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+// Matrix-unit bf16 matmul with optional fused post-op.
+template <uint BM, uint BN, bool HAS_OTHER>
+static inline void tiled_metal_body(
+    device const float *x,
+    device const bfloat *w,
+    device const float *other,
+    device float *out,
+    uint m,
+    uint n,
+    uint k,
+    uint post,
+    uint group,
+    uint tid,
+    threadgroup bfloat a_s[BM][TL_STRIDE],
+    threadgroup bfloat b_s[BN][TL_STRIDE]) {
+    constexpr uint WM_TILES = BM / 16u;
+    constexpr uint WN_TILES = BN / 16u;
+    TlFrame f = tl_frame(group, tid, m, n, k, BM, BN);
+
+    simdgroup_float8x8 acc[WM_TILES][WN_TILES];
+    tl_zero_acc<WM_TILES, WN_TILES>(acc);
+
+    for (uint k0 = 0u; k0 < k; k0 += TL_BK) {
+        tl_step_kblock<WM_TILES, WN_TILES, BM, BN>(
+            a_s, b_s, x, w, f, m, n, k, k, k0, k0, tid, acc);
+    }
+
+    tl_epilogue<BM, BN, HAS_OTHER>(acc, b_s, other, out, f, m, n, post);
 }
 
 #define TILED_METAL_PLAIN(NAME, BM, BN)                                                      \
@@ -346,6 +378,221 @@ TILED_METAL_GATE(tiled_metal_bf16_gate, 32u, 64u)
 TILED_METAL_GATE(tiled_metal_bf16_32x32_gate, 32u, 32u)
 TILED_METAL_GATE(tiled_metal_bf16_64x32_gate, 64u, 32u)
 TILED_METAL_GATE(tiled_metal_bf16_64x64_gate, 64u, 64u)
+
+// Fused K-concat matmul for aligned split `ka`.
+template <uint BM>
+static inline void tiled_metal_cat_body(
+    device const float *xa,
+    device const float *xb,
+    device const bfloat *w,
+    device float *out,
+    uint m,
+    uint n,
+    uint k,
+    uint ka,
+    uint post,
+    uint group,
+    uint tid,
+    threadgroup bfloat a_s[BM][TL_STRIDE],
+    threadgroup bfloat b_s[64u][TL_STRIDE]) {
+    constexpr uint BN = 64u;
+    constexpr uint WM_TILES = BM / 16u;
+    uint kb = k - ka;
+    TlFrame f = tl_frame(group, tid, m, n, k, BM, BN);
+
+    simdgroup_float8x8 acc[WM_TILES][4];
+    tl_zero_acc<WM_TILES, 4u>(acc);
+
+    for (uint k0 = 0u; k0 < k; k0 += TL_BK) {
+        bool left = k0 < ka;
+        device const float *xs = left ? xa : xb;
+        uint ks = left ? ka : kb;
+        uint ko = left ? k0 : (k0 - ka);
+        tl_step_kblock<WM_TILES, 4u, BM, BN>(
+            a_s, b_s, xs, w, f, m, n, ks, k, ko, k0, tid, acc);
+    }
+
+    tl_epilogue<BM, BN, false>(acc, b_s, nullptr, out, f, m, n, post);
+}
+
+#define TILED_METAL_CAT(NAME, BM)                                                                \
+    kernel void NAME(                                                                            \
+        device const float *xa [[buffer(0)]], device const float *xb [[buffer(1)]],              \
+        device const bfloat *w [[buffer(2)]], device float *out [[buffer(3)]],                   \
+        constant uint &m [[buffer(4)]], constant uint &n [[buffer(5)]],                          \
+        constant uint &k [[buffer(6)]], constant uint &ka [[buffer(7)]],                         \
+        constant uint &post [[buffer(8)]],                                                       \
+        uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {   \
+        alignas(16) threadgroup bfloat a_s[BM][TL_STRIDE];                                       \
+        alignas(16) threadgroup bfloat b_s[64u][TL_STRIDE];                                      \
+        tiled_metal_cat_body<BM>(xa, xb, w, out, m, n, k, ka, post, tg.x, tid, a_s, b_s);        \
+    }
+
+TILED_METAL_CAT(tiled_metal_cat_32x64, 32u)
+TILED_METAL_CAT(tiled_metal_cat_64x64, 64u)
+
+// Updates overflow-safe running max and scaled sum of squares.
+static inline void tl_rms_step(float4 v, thread float &mx, thread float &sq) {
+    float vm = max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w)));
+    if (vm > mx) {
+        float r = mx / vm;
+        sq *= r * r;
+        mx = vm;
+    }
+    if (mx > 0.0f) {
+        float4 u = v * (1.0f / mx);
+        sq += dot(u, u);
+    }
+}
+
+// Finalizes overflow-safe inverse RMS from scaled sum of squares.
+static inline float tl_rms_inv(float rmx, float rsq, uint ks, float eps) {
+    return (rmx > 1.0f)
+        ? (rsqrt(rsq / float(ks) + (eps / rmx) / rmx) / rmx)
+        : rsqrt((rsq / float(ks)) * (rmx * rmx) + eps);
+}
+
+// Computes row inverse RMS across 8 lanes per row.
+static inline void tl_cat_rms_inv(
+    device const float *xs,
+    uint row0,
+    uint m,
+    uint ks,
+    uint x_off,
+    uint x_stride,
+    float eps,
+    uint tid,
+    threadgroup float *inv_out) {
+    uint ar0 = tid >> 3u;
+    uint ac0 = (tid & 7u) << 2u;
+    float mx0 = 0.0f, sq0 = 0.0f;
+    float mx1 = 0.0f, sq1 = 0.0f;
+    bool ok0 = row0 + ar0 < m;
+    bool ok1 = row0 + ar0 + 16u < m;
+    for (uint ko = 0u; ko < ks; ko += TL_BK) {
+        if (ko + ac0 >= ks) continue;
+        if (ok0) {
+            float4 v = *(device const float4 *)(xs + ulong(row0 + ar0) * x_stride + x_off + ko + ac0);
+            tl_rms_step(v, mx0, sq0);
+        }
+        if (ok1) {
+            float4 v = *(device const float4 *)(xs + ulong(row0 + ar0 + 16u) * x_stride + x_off + ko + ac0);
+            tl_rms_step(v, mx1, sq1);
+        }
+    }
+    float rmx0 = mx0, rmx1 = mx1;
+    #pragma unroll
+    for (ushort d = 4u; d > 0u; d >>= 1u) {
+        rmx0 = max(rmx0, simd_shuffle_xor(rmx0, d));
+        rmx1 = max(rmx1, simd_shuffle_xor(rmx1, d));
+    }
+    float sc0 = (rmx0 > 0.0f) ? (mx0 / rmx0) : 0.0f;
+    float sc1 = (rmx1 > 0.0f) ? (mx1 / rmx1) : 0.0f;
+    float rsq0 = sq0 * (sc0 * sc0);
+    float rsq1 = sq1 * (sc1 * sc1);
+    #pragma unroll
+    for (ushort d = 4u; d > 0u; d >>= 1u) {
+        rsq0 += simd_shuffle_xor(rsq0, d);
+        rsq1 += simd_shuffle_xor(rsq1, d);
+    }
+    if ((tid & 7u) == 0u) {
+        inv_out[ar0] = tl_rms_inv(rmx0, rsq0, ks, eps);
+        inv_out[ar0 + 16u] = tl_rms_inv(rmx1, rsq1, ks, eps);
+    }
+}
+
+// Normalizes one RMS-normed half before staging into bf16 MMA.
+static inline void tl_cat_rms_half(
+    device const float *xs,
+    device const bfloat *w,
+    TlFrame f,
+    uint m,
+    uint n,
+    uint k,
+    uint k_base,
+    uint ks,
+    uint x_off,
+    uint x_stride,
+    uint tid,
+    bool need_first_barrier,
+    threadgroup const float *inv_rms,
+    threadgroup bfloat a_s[32u][TL_STRIDE],
+    threadgroup bfloat b_s[64u][TL_STRIDE],
+    thread simdgroup_float8x8 (&acc)[2][4]) {
+    uint ar0 = tid >> 3u;
+    uint ac0 = (tid & 7u) << 2u;
+    float s0 = inv_rms[ar0];
+    float s1 = inv_rms[ar0 + 16u];
+    if (f.full) {
+        device const float *xp0 = xs + ulong(f.row0 + ar0) * x_stride + x_off + ac0;
+        device const float *xp1 = xs + ulong(f.row0 + ar0 + 16u) * x_stride + x_off + ac0;
+        for (uint ko = 0u; ko < ks; ko += TL_BK) {
+            if (need_first_barrier || ko > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint k0 = k_base + ko;
+            *(threadgroup bfloat4 *)(&a_s[ar0][ac0]) = bfloat4(*(device const float4 *)(xp0 + ko) * s0);
+            *(threadgroup bfloat4 *)(&a_s[ar0 + 16u][ac0]) = bfloat4(*(device const float4 *)(xp1 + ko) * s1);
+            tl_stage_b_full<64u>(b_s, w, f.col0, k0, k, tid);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tl_mma_kblock<2u, 4u, 32u, 64u>(a_s, b_s, f.wm0, f.wn0, acc);
+        }
+    } else {
+        for (uint ko = 0u; ko < ks; ko += TL_BK) {
+            if (need_first_barrier || ko > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint k0 = k_base + ko;
+            bfloat4 a0 = bfloat4(0.0bf);
+            bfloat4 a1 = bfloat4(0.0bf);
+            if (ko + ac0 < ks && f.row0 + ar0 < m) {
+                a0 = bfloat4(*(device const float4 *)(xs + ulong(f.row0 + ar0) * x_stride + x_off + ko + ac0) * s0);
+            }
+            if (ko + ac0 < ks && f.row0 + ar0 + 16u < m) {
+                a1 = bfloat4(*(device const float4 *)(xs + ulong(f.row0 + ar0 + 16u) * x_stride + x_off + ko + ac0) * s1);
+            }
+            *(threadgroup bfloat4 *)(&a_s[ar0][ac0]) = a0;
+            *(threadgroup bfloat4 *)(&a_s[ar0 + 16u][ac0]) = a1;
+            tl_stage_b_edge<64u>(b_s, w, f.col0, k0, n, k, tid);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tl_mma_kblock<2u, 4u, 32u, 64u>(a_s, b_s, f.wm0, f.wn0, acc);
+        }
+    }
+}
+
+// Fused K-concat RMS-norm matmul, normalizing before dot.
+kernel void tiled_metal_cat_rms(
+    device const float *xa [[buffer(0)]],
+    device const float *xb [[buffer(1)]],
+    device const bfloat *w [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant uint &m [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
+    constant uint &k [[buffer(6)]],
+    constant uint &ka [[buffer(7)]],
+    constant uint &post [[buffer(8)]],
+    constant float &eps [[buffer(9)]],
+    constant uint &a_off [[buffer(10)]],
+    constant uint &a_stride [[buffer(11)]],
+    constant uint &b_off [[buffer(12)]],
+    constant uint &b_stride [[buffer(13)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint BM = 32u;
+    constexpr uint BN = 64u;
+    alignas(16) threadgroup bfloat a_s[BM][TL_STRIDE];
+    alignas(16) threadgroup bfloat b_s[BN][TL_STRIDE];
+    threadgroup float inv_rms[64u];
+    uint kb = k - ka;
+    TlFrame f = tl_frame(tg.x, tid, m, n, k, BM, BN);
+
+    tl_cat_rms_inv(xa, f.row0, m, ka, a_off, a_stride, eps, tid, &inv_rms[0]);
+    tl_cat_rms_inv(xb, f.row0, m, kb, b_off, b_stride, eps, tid, &inv_rms[32u]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 acc[2][4];
+    tl_zero_acc<2u, 4u>(acc);
+
+    tl_cat_rms_half(xa, w, f, m, n, k, 0u, ka, a_off, a_stride, tid, false, &inv_rms[0], a_s, b_s, acc);
+    tl_cat_rms_half(xb, w, f, m, n, k, ka, kb, b_off, b_stride, tid, true, &inv_rms[32u], a_s, b_s, acc);
+    tl_epilogue<BM, BN, false>(acc, b_s, nullptr, out, f, m, n, post);
+}
 
 // Fused dual-projection residual gate with strided `h` and `msg`.
 kernel void tiled_metal_gate2_32x64(
