@@ -162,6 +162,11 @@ impl MtpDrafter {
         self.core.plans.hits
     }
 
+    /// Takes the accumulated kernel profile from the MTP drafter.
+    pub fn take_profile(&mut self) -> Option<tessera_run::Profile> {
+        self.core.runner.take_profile()
+    }
+
     pub(crate) fn wants(&self) -> Wants {
         Wants::roles(&self.core.graph, 0, &[Role::Tokens, Role::Taps])
     }
@@ -406,16 +411,17 @@ pub(crate) fn flush_mtp(
     let mut last_tok = None;
     while off < tokens.len() {
         let len = (tokens.len() - off).min(chunk);
+        let last = off + len == tokens.len();
         let h = &taps[off * width..(off + len) * width];
         let outs = drafter.run_taps(
             slot,
             pos0,
             &tokens[off..off + len],
             TapsIn::Host(h),
-            wants,
+            if last { wants } else { Wants::NONE },
             true,
         )?;
-        if off + len == tokens.len() {
+        if last {
             let ids = drafter.ids(outs[0])?;
             last_tok = Some(ids[len - 1]);
         }
@@ -715,8 +721,7 @@ fn run_mtp_req(
         |_, drafter, pos, prompt, len, taps| {
             if prompt.len() <= max_ctx {
                 let shifted = &prompt[pos + 1..pos + len + 1];
-                let wants = drafter.wants();
-                drafter.run_taps(0, pos as u32, shifted, taps.as_in(), wants, true)?;
+                drafter.run_taps(0, pos as u32, shifted, taps.as_in(), Wants::NONE, true)?;
             }
             Ok(())
         },

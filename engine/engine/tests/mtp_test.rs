@@ -808,3 +808,91 @@ fn glm53_tp4_skips_head() {
         (1, 1)
     );
 }
+
+#[test]
+fn mtp_prefill_skips_head() {
+    let mut c1 = mla_cfg(false, 16);
+    c1.stack.vocab = 80;
+    c1.stack.max_seqs = 2;
+    let g1 = mla::stepper::<mla::Moe>(&c1);
+    let m1 = mtp::stepper::<mla::Moe>(&mtp::config(&c1, false));
+    // Plan check: Wants::NONE drops the vocab-sized head write.
+    let dev = Device::guess(&host_settings());
+    let dims = [(Seqs, 1), (Rows, 4), (Context, 4), (Segments, 1)];
+    let mut cache = Cache::default();
+    let mut has_head = |w| {
+        let p = cache
+            .wanting(&m1, 0, w, &dims, &[Context, Segments], &dev)
+            .unwrap()
+            .0;
+        (p.steps.len(), p.steps.iter().any(|s| s.write.len == 4 * 80))
+    };
+    let (ns, nv) = has_head(Wants::NONE);
+    let (bs, bv) = has_head(Wants::roles(&m1, 0, &[Role::Tokens, Role::Taps]));
+    assert!(ns < bs && bv && !nv);
+
+    // Non-final prefill chunks run zero head or argmax ops.
+    let (tw, mw, hs) = (
+        weights(&g1, &mut Noise(193)),
+        weights(&m1, &mut Noise(197)),
+        host_settings(),
+    );
+    let mut ps = host_settings();
+    ps.profile = Some(u64::MAX);
+    let prompt = vec![1u32, 3, 5, 7, 2, 4, 6, 8];
+    let prompt2 = vec![8u32, 6, 4, 2, 7, 5, 3, 1];
+    let mut base = open_target(&g1, &tw, 24, &hs);
+    let exp1 = greedy_answers(&mut base, &[(prompt.clone(), 1)]);
+    let exp6 = greedy_answers(&mut base, &[(prompt.clone(), 6)]);
+    let exp2_2 = greedy_answers(&mut base, &[(prompt2.clone(), 2)]);
+    let exp2_6 = greedy_answers(&mut base, &[(prompt2.clone(), 6)]);
+
+    let head_counts = |prof: tessera_run::Profile| {
+        let cnt = |f: fn(&str) -> bool| -> u64 {
+            prof.spent
+                .iter()
+                .filter(|(k, _)| f(k))
+                .map(|(_, v)| v.count)
+                .sum()
+        };
+        let total: u64 = prof.spent.values().map(|v| v.count).sum();
+        assert!(total > 0, "expected drafter prefill kernels");
+        (
+            cnt(|k| k.contains("x80x64")),
+            cnt(|k| k.starts_with("argmax ")),
+        )
+    };
+
+    let mut target = open_target(&g1, &tw, 24, &hs);
+    let mut drafter = open_mtp(&m1, &mw, 24, &ps);
+    let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
+        .unwrap()
+        .with_prefill_chunk(2);
+    run_batch_seq(&mut batch, &[(prompt.clone(), 1)], &exp1);
+    drop(batch);
+    assert_eq!(head_counts(drafter.take_profile().unwrap()), (0, 0));
+
+    let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
+        .unwrap()
+        .with_prefill_chunk(2);
+    run_batch_seq(&mut batch, &[(prompt.clone(), 6)], &exp6);
+    drop(batch);
+    let _ = drafter.take_profile();
+
+    let mut target2 = open_target(&g1, &tw, 24, &hs);
+    let mut drafter2 = open_mtp(&m1, &mw, 24, &ps);
+    let mut sp = MtpSpeculate::new(&mut target2, &mut drafter2, 2)
+        .unwrap()
+        .with_prefill_chunk(2);
+    let (got2, _) = spec_events(|e| sp.generate(req(&prompt2, 2), e));
+    assert_eq!(collect_ids(&got2), exp2_2[0]);
+    drop(sp);
+    // Non-final prefill chunks run KV fill only.
+    assert_eq!(head_counts(drafter2.take_profile().unwrap()), (0, 0));
+
+    let mut sp = MtpSpeculate::new(&mut target2, &mut drafter2, 2)
+        .unwrap()
+        .with_prefill_chunk(2);
+    let (got6, _) = spec_events(|e| sp.generate(req(&prompt2, 6), e));
+    assert_eq!(collect_ids(&got6), exp2_6[0]);
+}

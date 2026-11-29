@@ -9,6 +9,7 @@ use tessera_engine_hooks::Kept;
 use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, take};
 use tessera_engine_hooks::{Error, Event, Hooks, Reason, Request, Row, TapsBuf, TapsIn, VerifyOut};
+use tessera_lower::Wants;
 use tessera_run::Error as RunError;
 
 pub(crate) mod admit;
@@ -688,7 +689,6 @@ impl BatchMtp<'_> {
             self.core.prefill_chunk,
             seq.request.sampling.greedy(),
         );
-        let wants = self.drafter.wants();
         let dual_widths = self.dual.as_ref().map(|p| (p.d_width, p.m_width));
         let mut rows = Vec::with_capacity(len);
         let chunk = &seq.request.tokens[pos0..pos0 + len];
@@ -716,8 +716,14 @@ impl BatchMtp<'_> {
                     seq.mtp_valid = pos0 + len;
                 }
             } else {
-                self.drafter
-                    .run_taps(seq.slot, pos0 as u32, shifted, taps.as_in(), wants, true)?;
+                self.drafter.run_taps(
+                    seq.slot,
+                    pos0 as u32,
+                    shifted,
+                    taps.as_in(),
+                    Wants::NONE,
+                    true,
+                )?;
                 seq.mtp_valid = pos0 + len;
             }
             seq.pos = pos0 + len;
@@ -927,7 +933,6 @@ impl BatchMtp<'_> {
         d_w: usize,
         m_w: usize,
     ) -> Result<(), Error> {
-        let wants = self.drafter.wants();
         let stride = d_w + m_w;
         match taps {
             TapsBuf::Device { addr, .. } => {
@@ -936,12 +941,13 @@ impl BatchMtp<'_> {
                     rows: tokens.len(),
                     stride,
                 };
-                self.drafter.run_taps(slot, pos0, tokens, h, wants, true)?;
+                self.drafter
+                    .run_taps(slot, pos0, tokens, h, Wants::NONE, true)?;
             }
             TapsBuf::Host(v) => {
                 let mt = take_cols(v, tokens.len(), stride, d_w, m_w);
                 self.drafter
-                    .run_taps(slot, pos0, tokens, TapsIn::Host(&mt), wants, true)?;
+                    .run_taps(slot, pos0, tokens, TapsIn::Host(&mt), Wants::NONE, true)?;
             }
         }
         Ok(())
