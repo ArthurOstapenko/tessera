@@ -172,11 +172,9 @@ impl<D: Device> Pager<D> {
     pub(crate) fn rewrite(&mut self, plan: &Plan) -> Plan {
         let mut out = self.layout.rewrite(plan);
         let mut weights = vec![None; self.entries.len()];
-        let mut ids = vec![0u32; self.entries.len()];
         for l in out.weights.iter().filter(|l| l.part.is_none()) {
             if let Some(&idx) = self.layout.by_weight.get(&l.weight) {
                 weights[idx] = Some((l.slot, self.entries[idx].spec.stride));
-                ids[idx] = l.weight;
             }
         }
         // Plans that differ only in context read experts alike.
@@ -575,7 +573,7 @@ pub(crate) fn prepare<'a, D: Device>(
     }
 }
 
-/// Pinned device-mapped host KV pool for `TIER_HOST` sparse reads.
+/// Pinned device-mapped host KV pool for `TIER_HOST` reads.
 pub(crate) struct HostKv<D: Device> {
     ctx: &'static D,
     host: u64,
@@ -601,7 +599,7 @@ impl<D: Device> Drop for HostKv<D> {
 }
 
 impl<D: Device> HostKv<D> {
-    /// Opens a host-RAM pool for sparse paged KV tensors.
+    /// Opens a host-RAM pool for paged KV tensors.
     pub(crate) fn open(
         ctx: &'static D,
         plan: &Plan,
@@ -612,19 +610,19 @@ impl<D: Device> HostKv<D> {
         if pages == 0 || page_rows == 0 || ctx.unified() {
             return None;
         }
-        let mut by_index = HashMap::new();
-        let mut total = 0usize;
+        let paged =
+            |i: &tessera_lower::KeptInfo| i.context > 1 && i.page_rows as usize == page_rows;
+        let has_sparse = plan.kept_info.iter().any(|i| i.sparse && paged(i));
+        let (mut by_index, mut total) = (HashMap::new(), 0usize);
         for (&(index, slot), info) in plan.kept.iter().zip(&plan.kept_info) {
-            if !info.sparse || info.context <= 1 || info.page_rows as usize != page_rows {
+            if !paged(info) || (has_sparse && !info.sparse) {
                 continue;
             }
-            let elems = page_rows * info.width as usize;
-            let pbytes = slot.form.bytes(elems);
-            if pbytes == 0 {
-                continue;
+            let pbytes = slot.form.bytes(page_rows * info.width as usize);
+            if pbytes > 0 {
+                by_index.insert(index, (total, pbytes));
+                total += aligned(pages * pbytes);
             }
-            by_index.insert(index, (total, pbytes));
-            total += aligned(pages * pbytes);
         }
         if by_index.is_empty() || total == 0 {
             return None;
@@ -682,37 +680,25 @@ impl<D: Device> HostKv<D> {
             };
             let elems = self.page_rows * info.width as usize;
             let linear = slot.form.offset(0) == 0 && slot.form.offset(elems) == pbytes;
-            let dev_base = held
+            let dev = held
                 .get(slot)
                 .backing()
                 .as_any()
-                .downcast_ref::<DeviceBuffer<D>>()
-                .expect("device runner holds device buffers")
-                .device_ptr()
-                + slot.start() as u64;
+                .downcast_ref::<DeviceBuffer<D>>();
+            let dev_base = dev.expect("device buffer").device_ptr() + slot.start() as u64;
             let span = held.span(slot);
-            let push =
-                |v0: u32, h0: u32, len: usize, out: &mut Vec<(u64, *mut u8, usize)>| -> bool {
-                    let v_off = slot.form.offset(v0 as usize * elems);
-                    if v_off + len * pbytes > span || h0 as usize + len > self.pages {
-                        return false;
-                    }
-                    let ptr = (self.host as usize + off + h0 as usize * pbytes) as *mut u8;
-                    out.push((dev_base + v_off as u64, ptr, len * pbytes));
-                    true
-                };
-            if linear {
-                for &(v0, h0, len) in &runs {
-                    if !push(v0, h0, len, &mut out) {
-                        return None;
-                    }
-                }
+            let items: Vec<(u32, u32, usize)> = if linear {
+                runs.clone()
             } else {
-                for &(v, h) in pairs {
-                    if !push(v, h, 1, &mut out) {
-                        return None;
-                    }
+                pairs.iter().map(|&(v, h)| (v, h, 1)).collect()
+            };
+            for (v0, h0, len) in items {
+                let v_off = slot.form.offset(v0 as usize * elems);
+                if v_off + len * pbytes > span || h0 as usize + len > self.pages {
+                    return None;
                 }
+                let ptr = (self.host as usize + off + h0 as usize * pbytes) as *mut u8;
+                out.push((dev_base + v_off as u64, ptr, len * pbytes));
             }
         }
         Some(out)
@@ -726,8 +712,8 @@ impl<D: Device> HostKv<D> {
         Ok(())
     }
 
-    /// Copies `(vram_phys, host_phys)` sparse KV pages as `kind` says.
-    fn copy(
+    /// Copies `(vram_phys, host_phys)` KV pages as `kind` says.
+    pub(crate) fn copy(
         &mut self,
         held: &Held,
         plan: &Plan,
@@ -766,7 +752,9 @@ impl<D: Device> HostKv<D> {
             }
         }
         // Readers hold here until rank 0 wrote its batch.
-        if let (Move::Demote | Move::Settle, Some(pool)) = (kind, &mut self.shared) {
+        if matches!(kind, Move::Demote | Move::Settle)
+            && let Some(pool) = &mut self.shared
+        {
             pool.pass()?;
         }
         Ok(true)
@@ -795,34 +783,13 @@ impl<D: Device> KvMem<D> {
         }
     }
 
-    pub(crate) fn open_host(
-        &mut self,
-        ctx: &'static D,
-        plan: &Plan,
-        pages: usize,
-        page: usize,
-        by: Backed,
-    ) -> HostPool {
-        self.host = HostKv::open(ctx, plan, pages, page, by);
-        let shared = |h: &HostKv<D>| HostPool::of(h.shared.as_ref());
-        self.host.as_ref().map_or(HostPool::None, shared)
-    }
-
-    /// Host pool device pointer for kept `slot`, or zero.
     pub(crate) fn host_ptr(&self, slot: Slot) -> u64 {
         self.host.as_ref().map_or(0, |h| h.ptr(slot))
     }
 
-    pub(crate) fn move_pages(
-        &mut self,
-        held: &Held,
-        plan: &Plan,
-        kind: Move,
-        pairs: &[(u32, u32)],
-    ) -> Result<bool, Error> {
-        match &mut self.host {
-            Some(host) => host.copy(held, plan, kind, pairs),
-            None => Ok(false),
-        }
+    pub(crate) fn pool(&self) -> HostPool {
+        self.host
+            .as_ref()
+            .map_or(HostPool::None, |h| HostPool::of(h.shared.as_ref()))
     }
 }

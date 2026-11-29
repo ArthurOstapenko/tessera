@@ -345,6 +345,9 @@ fn attend_launches(k: &SplitAttend, step: &Step) -> Vec<Launch> {
             None => (step.read(3), 0, 0),
         };
         args.extend([buf, Arg::count(ids_off), Arg::count(kv_off)]);
+    } else {
+        args.push(Arg::KeptHost(step.reads[1]));
+        args.push(Arg::KeptHost(step.reads[2]));
     }
     vec![Launch { args, shape }]
 }

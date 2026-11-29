@@ -163,3 +163,23 @@ fn started_demotes_keep_rows() {
     assert_eq!(none, 0);
     assert!(departed > 0, "copies ran beside steps");
 }
+
+#[test]
+fn dense_tier_demote() {
+    let mut lanes = Lanes::new(16, PAGES, 2, 4);
+    lanes.enable_tier(PAGES, Box::new(Aged::default()));
+    assert!(lanes.tiered());
+    assert!(!lanes.split());
+    assert_eq!(lanes.pages(), PAGES);
+    let priority = vec![EVICT_COLD; lanes.pages()];
+    place(&mut lanes, &[0, 1, 2, 3], &priority, &[0, 1, 2, 3]);
+    let lane = place(&mut lanes, &[4], &priority, &[0, 1, 2, 3, 4]);
+    assert!(lane[..4].iter().any(|&e| e & HOST != 0));
+    assert_eq!(lane[4] & HOST, 0, "new page stays in VRAM");
+
+    let mut solo = Lanes::new(16, 8, 1, 4);
+    solo.enable_tier(8, Box::new(Aged::default()));
+    solo.reset();
+    let (_, vals) = solo.pending()[0];
+    assert!(vals.iter().all(|&e| e == 0), "tiered solo resets to zero");
+}

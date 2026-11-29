@@ -110,9 +110,9 @@ impl Attn {
         values.into_iter().map(|v| Arg::count(v as usize)).collect()
     }
 
-    /// A ragged launch: six buffers, any page table, four sizes.
+    /// A ragged launch: buffers, host KV, page table, four sizes.
     pub fn rows_args(&self, step: &Step) -> Vec<Arg> {
-        let buffers = [
+        let mut args = vec![
             step.read(0),
             step.read(1),
             step.read(2),
@@ -120,14 +120,18 @@ impl Attn {
             step.read(3),
             step.read(4),
         ];
-        let sizes = [
+        if self.kept.page().is_some() {
+            args.push(Arg::KeptHost(step.reads[1]));
+            args.push(Arg::KeptHost(step.reads[2]));
+        }
+        args.extend(step.kept(self.kept));
+        args.extend([
             Arg::count(self.queries),
             Arg::size(self.keys),
             Arg::count(self.heads),
             Arg::count(self.kv_heads),
-        ];
-        let table = step.kept(self.kept);
-        buffers.into_iter().chain(table).chain(sizes).collect()
+        ]);
+        args
     }
 
     /// Keys before its own that a row sees.

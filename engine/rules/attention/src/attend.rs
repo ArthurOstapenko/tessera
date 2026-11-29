@@ -150,7 +150,7 @@ fn attend(
 /// Attends rows over kept slots or packed bounds.
 #[kernel]
 #[allow(clippy::too_many_arguments)]
-fn attend_indexed<const KEPT: bool, const CAUSAL: bool>(
+fn attend_indexed<const KEPT: bool, const CAUSAL: bool, const TIERED: bool>(
     q: Buf<F32>,
     #[form(k_form)] k: Buf<Dyn>,
     #[form(v_form)] v: Buf<Dyn>,
@@ -158,6 +158,8 @@ fn attend_indexed<const KEPT: bool, const CAUSAL: bool>(
     slots: Buf<U32>,
     positions: Buf<U32>,
     bounds: Buf<U32>,
+    #[form(k_form)] k_host: Buf<Dyn>,
+    #[form(v_form)] v_host: Buf<Dyn>,
     rows: u32,
     keys: u32,
     heads: u32,
@@ -214,10 +216,26 @@ fn attend_indexed<const KEPT: bool, const CAUSAL: bool>(
     for t in first..last {
         let key_row = if KEPT { kept_row(slot, t) } else { t };
         let kv_off = ((key_row * kv_heads + kvh) * width) as u64;
-        let dot = group_dot(
-            q, k, q_off, kv_off, width, &mut red, k_form, threads, steps, half,
-        );
-        take_key(&mut state, &mut acc, dot, v, kv_off, width, v_form, threads);
+        if TIERED {
+            if kept_tier(slot, t) != 0 {
+                let dot = group_dot(
+                    q, k_host, q_off, kv_off, width, &mut red, k_form, threads, steps, half,
+                );
+                take_key(
+                    &mut state, &mut acc, dot, v_host, kv_off, width, v_form, threads,
+                );
+            } else {
+                let dot = group_dot(
+                    q, k, q_off, kv_off, width, &mut red, k_form, threads, steps, half,
+                );
+                take_key(&mut state, &mut acc, dot, v, kv_off, width, v_form, threads);
+            }
+        } else {
+            let dot = group_dot(
+                q, k, q_off, kv_off, width, &mut red, k_form, threads, steps, half,
+            );
+            take_key(&mut state, &mut acc, dot, v, kv_off, width, v_form, threads);
+        }
     }
     write_row(&state, &acc, out, q_off, width, out_form, threads);
 }
@@ -255,12 +273,20 @@ fn packed_source(k: &AttendPacked) -> Source {
     let causal = a.mask.causal();
     let (steps, half) = (THREADS.trailing_zeros(), THREADS / 2);
     let mut body = if causal {
-        attend_indexed_ir::<false, true>(a.k_form, a.v_form, a.out_form, THREADS, steps, half)
+        attend_indexed_ir::<false, true, false>(
+            a.k_form, a.v_form, a.out_form, THREADS, steps, half,
+        )
     } else {
-        attend_indexed_ir::<false, false>(a.k_form, a.v_form, a.out_form, THREADS, steps, half)
+        attend_indexed_ir::<false, false, false>(
+            a.k_form, a.v_form, a.out_form, THREADS, steps, half,
+        )
     };
-    body.params
-        .retain(|p| !matches!(p.name(), "slots" | "positions" | "keys" | "back"));
+    body.params.retain(|p| {
+        !matches!(
+            p.name(),
+            "slots" | "positions" | "k_host" | "v_host" | "keys" | "back"
+        )
+    });
     let kind = if causal { "causal" } else { "full" };
     let entry = match (a.k_form.name(), a.v_form.name(), a.out_form.name()) {
         ("f32", "f32", "f32") => format!("plan_attend_packed_{kind}"),
@@ -316,15 +342,28 @@ fn rows_emits(k: &AttendRows, form: &dyn Stored) -> bool {
 
 fn rows_source(k: &AttendRows) -> Source {
     let (a, threads) = (&k.0, k.1);
-    let mut raw = attend_indexed_ir::<true, false>(
-        a.k_form,
-        a.v_form,
-        a.out_form,
-        threads,
-        threads.trailing_zeros(),
-        threads / 2,
-    );
-    raw.params.retain(|p| p.name() != "bounds");
+    let tiered = a.kept.page().is_some();
+    let mut raw = if tiered {
+        attend_indexed_ir::<true, false, true>(
+            a.k_form,
+            a.v_form,
+            a.out_form,
+            threads,
+            threads.trailing_zeros(),
+            threads / 2,
+        )
+    } else {
+        attend_indexed_ir::<true, false, false>(
+            a.k_form,
+            a.v_form,
+            a.out_form,
+            threads,
+            threads.trailing_zeros(),
+            threads / 2,
+        )
+    };
+    raw.params
+        .retain(|p| p.name() != "bounds" && (tiered || !matches!(p.name(), "k_host" | "v_host")));
     let body = kept::attach(raw, a.kept);
     let tag = if threads == THREADS {
         String::new()

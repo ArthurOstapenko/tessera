@@ -651,7 +651,9 @@ impl Lowerer<'_, '_> {
                 let a = self.floats(args, t)?;
                 Val::V([a[0], a[1], a[2], a[3]])
             }
-            Intrinsic::KeptRow => return Err("kept_row without a layout attached".into()),
+            Intrinsic::KeptRow | Intrinsic::KeptTier => {
+                return Err("kept intrinsic without a layout attached".into());
+            }
             Intrinsic::Word | Intrinsic::Half => {
                 let Expr::Var(name) = &args[0] else {
                     return Err("a word read names its buffer".into());

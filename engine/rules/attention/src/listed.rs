@@ -2,6 +2,8 @@
 
 mod split;
 
+use split::{load_tiered1, load_tiered1_inline, load_tiered4, load_tiered4_inline};
+
 use tessera_codegen::kept::{self, Dense, Layout};
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Order};
@@ -40,6 +42,8 @@ fn listed_attend(
     sinks: Buf<F32>,
     rel_bias: Buf<F32>,
     #[form(out_form)] mut out: BufMut<Dyn>,
+    #[form(k_form)] k_host: Buf<Dyn>,
+    #[form(v_form)] v_host: Buf<Dyn>,
     scale: f32,
     lists: u32,
     queries: u32,
@@ -57,6 +61,7 @@ fn listed_attend(
     #[build] warps: u32,
     #[build] splits: u32,
     #[build] threads: u32,
+    #[build] tiered: bool,
     #[build] q_form: &'static dyn Stored,
     #[build] k_form: &'static dyn Stored,
     #[build] v_form: &'static dyn Stored,
@@ -143,12 +148,16 @@ fn listed_attend(
         }
         if j >= from && j < to {
             let k_at = (kept_row(slot, j) * kv_heads + kv_head) as u64 * width as u64;
+            let mut host = false;
+            if tiered {
+                host = kept_tier(slot, j) != 0;
+            }
             let mut dot = 0.0f32;
             for s in (0..quads).unroll(MAX_QUADS) {
                 let d = s * (LANES as u32 * WIDE) + l * WIDE;
                 let b = (s * WIDE) as usize;
                 if d < width {
-                    let kv = k.load4(k_at + d as u64);
+                    let kv = load_tiered4(k, k_host, k_at + d as u64, host, tiered, k_form);
                     dot += qr[b] * kv.x + qr[b + 1] * kv.y + qr[b + 2] * kv.z + qr[b + 3] * kv.w;
                 }
             }
@@ -174,7 +183,7 @@ fn listed_attend(
                 let d = s * (LANES as u32 * WIDE) + l * WIDE;
                 let b = (s * WIDE) as usize;
                 if d < width {
-                    let vv = v.load4(k_at + d as u64);
+                    let vv = load_tiered4(v, v_host, k_at + d as u64, host, tiered, v_form);
                     // A quarter-scaled running mean cannot overflow.
                     acc[b] = acc[b] * old_s + new_s * (vv.x * 0.25);
                     acc[b + 1] = acc[b + 1] * old_s + new_s * (vv.y * 0.25);
@@ -281,6 +290,7 @@ fn listed_attend(
 
 /// One thread per pick: its scaled score, or -inf.
 #[kernel]
+#[allow(clippy::too_many_arguments)]
 fn listed_scores(
     #[form(q_form)] q: Buf<Dyn>,
     #[form(k_form)] k: Buf<Dyn>,
@@ -289,6 +299,7 @@ fn listed_scores(
     positions: Buf<U32>,
     rel_bias: Buf<F32>,
     mut out: BufMut<F32>,
+    #[form(k_form)] k_host: Buf<Dyn>,
     scale: f32,
     len: u32,
     queries: u32,
@@ -302,6 +313,7 @@ fn listed_scores(
     before: u32,
     after: u32,
     rel_win: u32,
+    #[build] tiered: bool,
     #[build] q_form: &'static dyn Stored,
     #[build] k_form: &'static dyn Stored,
 ) {
@@ -338,9 +350,14 @@ fn listed_scores(
         let kv_head = head / (heads / kv_heads);
         let k_at = (kept_row(slot, j) * kv_heads + kv_head) as u64 * width as u64;
         let q_at = (row * heads + head) as u64 * width as u64;
+        let mut host = false;
+        if tiered {
+            host = kept_tier(slot, j) != 0;
+        }
         let mut dot = 0.0f32;
         for d in 0..width {
-            dot += q[q_at + d as u64] * k[k_at + d as u64];
+            let kv = load_tiered1(k, k_host, k_at + d as u64, host, tiered, k_form);
+            dot += q[q_at + d as u64] * kv;
         }
         score = dot * scale;
         if rel_win > 0 && j <= position && position - j < rel_win {
@@ -401,6 +418,7 @@ fn listed_stats(
 
 /// One thread per output, summed up to the last pick.
 #[kernel]
+#[allow(clippy::too_many_arguments)]
 fn listed_mix(
     scores: Buf<F32>,
     stats: Buf<F32>,
@@ -408,6 +426,7 @@ fn listed_mix(
     ids: Buf<U32>,
     slots: Buf<U32>,
     #[form(out_form)] mut out: BufMut<Dyn>,
+    #[form(v_form)] v_host: Buf<Dyn>,
     len: u32,
     queries: u32,
     keys: u32,
@@ -416,6 +435,7 @@ fn listed_mix(
     width: u32,
     picks: u32,
     flags: u32,
+    #[build] tiered: bool,
     #[build] v_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
 ) {
@@ -447,7 +467,12 @@ fn listed_mix(
                 j = ids[row as u64 * picks as u64 + p as u64];
             }
             let v_at = (kept_row(slot, j) * kv_heads + kv_head) as u64 * width as u64;
-            sum += exp(score - peak) * v[v_at + d as u64];
+            let mut host = false;
+            if tiered {
+                host = kept_tier(slot, j) != 0;
+            }
+            let vv = load_tiered1(v, v_host, v_at + d as u64, host, tiered, v_form);
+            sum += exp(score - peak) * vv;
         }
     }
     let mut o = 0.0f32;
@@ -513,13 +538,17 @@ impl Sizes {
         self.len / self.width
     }
 
-    /// Buffer arguments, plus any page table for `kept`.
-    fn buffers(&self, step: &Step) -> Vec<Arg> {
-        (0..step.reads.len())
+    /// Buffer arguments, optional host KV pointers, and any page table.
+    fn buffers(&self, step: &Step, host_reads: &[usize]) -> Vec<Arg> {
+        let mut args: Vec<Arg> = (0..step.reads.len())
             .map(|i| step.read(i))
             .chain([step.out()])
-            .chain(step.kept_for(self.kept, !self.from_list))
-            .collect()
+            .collect();
+        if self.kept.page().is_some() {
+            args.extend(host_reads.iter().map(|&i| Arg::KeptHost(step.reads[i])));
+        }
+        args.extend(step.kept_for(self.kept, !self.from_list));
+        args
     }
 
     /// Trailing scalar arguments for `kept`.
@@ -531,8 +560,14 @@ impl Sizes {
     }
 
     /// The launch of `step` over `len` threads, `scale` if given.
-    fn launch(&self, step: &Step, len: usize, scale: Option<f32>) -> Vec<Launch> {
-        let mut args = self.buffers(step);
+    fn launch(
+        &self,
+        step: &Step,
+        len: usize,
+        scale: Option<f32>,
+        host_reads: &[usize],
+    ) -> Vec<Launch> {
+        let mut args = self.buffers(step, host_reads);
         if let Some(scale) = scale {
             args.push(Arg::value(&scale));
         }
@@ -637,20 +672,23 @@ fn attend_emits(k: &ListedAttend, form: &dyn Stored) -> bool {
 }
 
 fn attend_source(k: &ListedAttend) -> Source {
-    let (s, warps) = (&k.0, k.1);
-    let body = kept::attach(
-        listed_attend_ir(
-            s.width as u32,
-            warps,
-            k.2,
-            warps * LANES as u32,
-            s.q_form,
-            s.k_form,
-            s.v_form,
-            s.out_form,
-        ),
-        s.kept,
+    let (s, warps, tiered) = (&k.0, k.1, k.0.kept.page().is_some());
+    let mut raw = listed_attend_ir(
+        s.width as u32,
+        warps,
+        k.2,
+        warps * LANES as u32,
+        tiered,
+        s.q_form,
+        s.k_form,
+        s.v_form,
+        s.out_form,
     );
+    if !tiered {
+        raw.params
+            .retain(|p| !matches!(p.name(), "k_host" | "v_host"));
+    }
+    let body = kept::attach(raw, s.kept);
     let tag = match (k.2, warps) {
         (1, WARPS) => String::new(),
         (1, _) => format!("_w{warps}"),
@@ -682,7 +720,7 @@ fn attend_needs(k: &ListedAttend) -> Needs {
 fn attend_launches(k: &ListedAttend, step: &Step) -> Vec<Launch> {
     let s = k.0;
     let (lists, shape) = (s.lists(), k.shape().expect("a grid"));
-    let mut args = s.buffers(step);
+    let mut args = s.buffers(step, &[1, 2]);
     args.push(Arg::value(&s.scale));
     args.push(Arg::count(lists));
     args.push(Arg::count(s.queries));
@@ -728,8 +766,12 @@ fn scores_accepts(k: &ListedScores, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn scores_source(k: &ListedScores) -> Source {
-    let s = &k.0;
-    let body = kept::attach(listed_scores_ir(s.q_form, s.k_form), s.kept);
+    let (s, tiered) = (&k.0, k.0.kept.page().is_some());
+    let mut raw = listed_scores_ir(tiered, s.q_form, s.k_form);
+    if !tiered {
+        raw.params.retain(|p| p.name() != "k_host");
+    }
+    let body = kept::attach(raw, s.kept);
     let suffix = Sizes::form_suffix(&[s.q_form, s.k_form]);
     Source::named(
         body,
@@ -738,7 +780,7 @@ fn scores_source(k: &ListedScores) -> Source {
 }
 
 fn scores_launches(k: &ListedScores, step: &Step) -> Vec<Launch> {
-    k.0.launch(step, k.0.scores(), Some(k.0.scale))
+    k.0.launch(step, k.0.scores(), Some(k.0.scale), &[1])
 }
 
 /// Each row and head's peak score, total, and kept picks.
@@ -796,14 +838,18 @@ fn mix_emits(k: &ListedMix, form: &dyn Stored) -> bool {
 }
 
 fn mix_source(k: &ListedMix) -> Source {
-    let s = &k.0;
-    let body = kept::attach(listed_mix_ir(s.v_form, s.out_form), s.kept);
+    let (s, tiered) = (&k.0, k.0.kept.page().is_some());
+    let mut raw = listed_mix_ir(tiered, s.v_form, s.out_form);
+    if !tiered {
+        raw.params.retain(|p| p.name() != "v_host");
+    }
+    let body = kept::attach(raw, s.kept);
     let suffix = Sizes::form_suffix(&[s.v_form, s.out_form]);
     Source::named(body, format!("plan_listed_mix_{}{suffix}", s.kept.name()))
 }
 
 fn mix_launches(k: &ListedMix, step: &Step) -> Vec<Launch> {
-    k.0.launch(step, k.0.len, None)
+    k.0.launch(step, k.0.len, None, &[2])
 }
 
 /// Ragged or whole attention: listed keys, sinks, or bias.

@@ -21,6 +21,10 @@ pub trait Layout: Sync {
     fn values(&self, slots: usize, context: usize) -> Vec<u32>;
     /// The row of `position` in `slot`.
     fn row(&self, slot: Expr, position: Expr) -> Expr;
+    /// The tier of `position` in `slot` (`0` = VRAM, `1` = host).
+    fn tier(&self, _slot: Expr, _position: Expr) -> Expr {
+        Expr::lit(0)
+    }
 }
 
 impl fmt::Debug for dyn Layout {
@@ -71,7 +75,12 @@ pub fn attach(mut body: Body, layout: &'static dyn Layout) -> Body {
         let [slot, position] = <[Expr; 2]>::try_from(args).expect("kept_row takes two");
         layout.row(slot, position)
     };
+    let tier = |args: Vec<Expr>| {
+        let [slot, position] = <[Expr; 2]>::try_from(args).expect("kept_tier takes two");
+        layout.tier(slot, position)
+    };
     inline::replace(&mut body.stmts, Intrinsic::KeptRow, &row);
+    inline::replace(&mut body.stmts, Intrinsic::KeptTier, &tier);
     if layout.page().is_some() {
         let buffer = |p: &Param| matches!(p, Param::Buffer { .. });
         let last = body.params.iter().rposition(buffer);
@@ -175,6 +184,15 @@ pub struct Paged {
     page: usize,
 }
 
+impl Paged {
+    fn entry(&self, slot: Expr, position: Expr) -> Expr {
+        let shift = Expr::lit(self.page.trailing_zeros());
+        let first = bin(BinOp::Mul, slot, Expr::var("kept_pages"));
+        let idx = bin(BinOp::Add, first, bin(BinOp::Shr, position, shift));
+        Expr::index(Expr::var(TABLE), Expr::cast(Ty::U64, idx))
+    }
+}
+
 impl Layout for Paged {
     fn name(&self) -> &'static str {
         self.name
@@ -197,15 +215,16 @@ impl Layout for Paged {
     fn row(&self, slot: Expr, position: Expr) -> Expr {
         let shift = Expr::lit(self.page.trailing_zeros());
         let within = Expr::lit(self.page as i64 - 1);
-        let first = bin(BinOp::Mul, slot, Expr::var("kept_pages"));
-        let entry = bin(
-            BinOp::Add,
-            first,
-            bin(BinOp::Shr, position.clone(), shift.clone()),
+        let page = bin(
+            BinOp::BitAnd,
+            self.entry(slot, position.clone()),
+            Expr::lit(0x3fff_ffff),
         );
-        let page = Expr::index(Expr::var(TABLE), Expr::cast(Ty::U64, entry));
         let start = bin(BinOp::Shl, page, shift);
         bin(BinOp::BitOr, start, bin(BinOp::BitAnd, position, within))
+    }
+    fn tier(&self, slot: Expr, position: Expr) -> Expr {
+        bin(BinOp::Shr, self.entry(slot, position), Expr::lit(30))
     }
 }
 

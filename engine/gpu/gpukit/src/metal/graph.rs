@@ -13,7 +13,7 @@ pub(super) type Pipe = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
 /// A pre-resolved buffer binding for one kernel parameter slot.
 pub(super) struct BufArg {
-    pub(super) buf: Buf,
+    pub(super) buf: Option<Buf>,
     pub(super) offset: usize,
     pub(super) index: u16,
 }
@@ -109,7 +109,7 @@ impl Recording {
         block: MTLSize,
         shared: u32,
         args: &KernelArgs,
-        mut resolve: impl FnMut(u64) -> Result<(Buf, usize), Error>,
+        mut resolve: impl FnMut(u64) -> Result<(Option<Buf>, usize), Error>,
     ) -> Result<(), Error> {
         let bufs_len = self.data.bufs.len();
         let bytes_len = self.data.bytes.len();

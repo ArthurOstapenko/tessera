@@ -613,8 +613,37 @@ fn flash(
     );
 }
 
+/// Stages one KV block from device or pinned host memory.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_tiered_kv<const IS_V: bool>(
+    dst: &mut Shared<f32>,
+    #[form(form)] dev: Buf<Dyn>,
+    #[form(form)] host_buf: Buf<Dyn>,
+    hd: &Head,
+    at: u32,
+    k0: u32,
+    count: u32,
+    host: bool,
+    #[build] w: u32,
+    #[build] bk: u32,
+    #[build] tiered: bool,
+    #[build] form: &'static dyn Stored,
+) {
+    if tiered {
+        if host {
+            stage_kv::<IS_V>(dst, host_buf, hd, at, k0, count, 0, w, w, bk, form);
+        } else {
+            stage_kv::<IS_V>(dst, dev, hd, at, k0, count, 0, w, w, bk, form);
+        }
+    } else {
+        stage_kv::<IS_V>(dst, dev, hd, at, k0, count, 0, w, w, bk, form);
+    }
+}
+
 /// Ragged rows: a pass per slot in the block.
 #[kernel]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn flash_rows(
     q: Buf<F32>,
     #[form(k_form)] k: Buf<Dyn>,
@@ -622,6 +651,8 @@ pub(crate) fn flash_rows(
     #[form(out_form)] mut out: BufMut<Dyn>,
     slots: Buf<U32>,
     positions: Buf<U32>,
+    #[form(k_form)] k_host: Buf<Dyn>,
+    #[form(v_form)] v_host: Buf<Dyn>,
     queries: u32,
     keys: u32,
     heads: u32,
@@ -629,6 +660,7 @@ pub(crate) fn flash_rows(
     #[build] w: u32,
     #[build] bk: u32,
     #[build] held_q: bool,
+    #[build] tiered: bool,
     #[build] k_form: &'static dyn Stored,
     #[build] v_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
@@ -682,13 +714,48 @@ pub(crate) fn flash_rows(
             for b in 0..(last + bk - 1) / bk {
                 let k0 = b * bk;
                 let at = kept_row(slot, k0);
-                stage_kv::<false>(&mut st.kv_s, k, &hd, at, k0, last, 0, w, w, bk, k_form);
+                let mut host = false;
+                if tiered {
+                    host = kept_tier(slot, k0) != 0;
+                }
+                stage_tiered_kv::<false>(
+                    &mut st.kv_s,
+                    k,
+                    k_host,
+                    &hd,
+                    at,
+                    k0,
+                    last,
+                    host,
+                    w,
+                    bk,
+                    tiered,
+                    k_form,
+                );
                 barrier();
                 st.s_t.zero();
                 score_chunk(&mut st, simd, w, bk, held_q);
-                take_block(
-                    &mut st, values, &hd, at, k0, last, 0, w, w, bk, held_q, v_form,
+                scores(&mut st, simd, k0, bk);
+                barrier();
+                soften(&mut st, bk);
+                barrier();
+                stage_tiered_kv::<true>(
+                    &mut st.kv_s,
+                    values,
+                    v_host,
+                    &hd,
+                    at,
+                    k0,
+                    last,
+                    host,
+                    w,
+                    bk,
+                    tiered,
+                    v_form,
                 );
+                barrier();
+                fold_tiles(&mut st, simd, w, bk);
+                barrier();
             }
             write_all::<false, false>(&mut st, out, &hd, 0, w, w, out_form);
             barrier();

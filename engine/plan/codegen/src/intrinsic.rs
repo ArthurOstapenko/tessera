@@ -306,6 +306,14 @@ macro_rules! table {
                 host: |_, _, _| panic!("kept_row without a layout attached"),
                 count: |c, _| c.tally(int(2.0), false),
             }
+            /// `kept_tier(slot, position)`. `kept::attach` replaces each call.
+            KeptTier = fn kept_tier(u32, u32) -> u32 {
+                device: none(),
+                text: |_, _| panic!("kept_tier without a layout attached"),
+                wgsl: bare(),
+                host: |_, _, _| panic!("kept_tier without a layout attached"),
+                count: |c, _| c.tally(int(2.0), false),
+            }
             /// `p.word(offset)`: the u32 at a byte offset.
             Word = method word(self, u32) -> u32 {
                 device: define(

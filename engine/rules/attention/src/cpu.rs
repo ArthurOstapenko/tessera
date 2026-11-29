@@ -109,6 +109,7 @@ fn attend_launches(k: &Attend, step: &Step) -> Vec<Launch> {
 
 /// One launch over every row, then the kept layout sizes.
 #[kernel]
+#[allow(clippy::too_many_arguments)]
 fn cpu_attend_rows(
     q: Buf<F32>,
     k: Buf<F32>,
@@ -116,12 +117,15 @@ fn cpu_attend_rows(
     mut out: BufMut<F32>,
     slots: Buf<U32>,
     positions: Buf<U32>,
+    k_host: Buf<F32>,
+    v_host: Buf<F32>,
     rows: u32,
     keys: u32,
     heads: u32,
     kv_heads: u32,
     width: u32,
     back: u32,
+    #[build] tiered: bool,
 ) {
     if gid() >= rows * heads {
         return;
@@ -143,15 +147,49 @@ fn cpu_attend_rows(
     let first = if position > back { position - back } else { 0 };
     for t in first..last {
         let kv_off = ((kept_row(slot, t) * kv_heads + kvh) * width) as u64;
-        let score = q.dot(q_off, k, kv_off, width);
+        let mut host = false;
+        if tiered {
+            host = kept_tier(slot, t) != 0;
+        }
+        let mut score = 0.0f32;
+        if tiered {
+            if host {
+                score = q.dot(q_off, k_host, kv_off, width);
+            } else {
+                score = q.dot(q_off, k, kv_off, width);
+            }
+        } else {
+            score = q.dot(q_off, k, kv_off, width);
+        }
         let top = max(most, score);
         let keep = exp(most - top);
         let p = exp(score - top);
         total = total * keep + p;
-        out.mix(q_off, keep, p, v, kv_off, width);
+        if tiered {
+            if host {
+                out.mix(q_off, keep, p, v_host, kv_off, width);
+            } else {
+                out.mix(q_off, keep, p, v, kv_off, width);
+            }
+        } else {
+            out.mix(q_off, keep, p, v, kv_off, width);
+        }
         most = top;
     }
-    out.mix(q_off, 1.0 / total, 0.0, v, 0, width);
+    let inv = 1.0 / total;
+    for d in 0..width {
+        out[q_off + d as u64] = out[q_off + d as u64] * inv;
+    }
+}
+
+fn rows_body(kept: &'static dyn kept::Layout) -> tessera_codegen::ir::Body {
+    let tiered = kept.page().is_some();
+    let mut body = cpu_attend_rows_ir(tiered);
+    if !tiered {
+        body.params
+            .retain(|p| !matches!(p.name(), "k_host" | "v_host"));
+    }
+    kept::attach(body, kept)
 }
 
 /// Scaled query rows over kept keys, by slot and position.
@@ -163,7 +201,7 @@ fn cpu_attend_rows(
     work = self.0.heads * self.0.queries * self.0.keys.most() * self.0.width,
     guess = GUESS,
     runs_on = ZoneKind::Cpu,
-    source = source("cpu_attend_rows", kept::attach(cpu_attend_rows_ir(), self.0.kept)),
+    source = source("cpu_attend_rows", rows_body(self.0.kept)),
     launches = rows_launches,
 )]
 pub(crate) struct AttendRows(pub Attn);

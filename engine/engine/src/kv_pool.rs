@@ -55,7 +55,7 @@ impl Engine {
         let Some(lanes) = &self.lanes else {
             return Ok(0);
         };
-        if lanes.split() {
+        if lanes.split() || lanes.tiered() {
             return Ok(lanes.pages());
         }
         let cur = lanes.pages();
@@ -115,7 +115,7 @@ impl Engine {
         let Some(lanes) = &self.lanes else {
             return Ok(());
         };
-        if lanes.split() || lanes.pages() >= self.max_pool_pages {
+        if lanes.split() || lanes.tiered() || lanes.pages() >= self.max_pool_pages {
             return Ok(());
         }
         let max_pos = rows.iter().map(|r| r.position as usize).max().unwrap_or(0);

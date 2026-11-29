@@ -60,30 +60,31 @@ impl Runner {
         let mut slices: Vec<(u32, usize, usize)> = Vec::new();
         let mut args = Vec::with_capacity(launch.args.len());
         for (arg, param) in launch.args.iter().zip(&body.params) {
-            args.push(match (arg, param) {
-                (Arg::Buffer(slot, Extent::Fixed(skip)), Param::Buffer { form, .. }) => {
+            let slot_arg = match arg {
+                Arg::Buffer(slot, Extent::Fixed(skip)) => Some((slot, *skip)),
+                Arg::KeptHost(slot) => Some((slot, 0)),
+                _ => None,
+            };
+            args.push(match (slot_arg, arg, param) {
+                (Some((slot, skip)), _, Param::Buffer { form, .. }) => {
                     let key = (slot.buffer, slot.start(), self.base.held.span(*slot));
-                    let at = match slices.iter().position(|s| *s == key) {
-                        Some(at) => at,
-                        None => {
-                            slices.push(key);
-                            slices.len() - 1
-                        }
-                    };
+                    let at = slices.iter().position(|s| *s == key).unwrap_or_else(|| {
+                        slices.push(key);
+                        slices.len() - 1
+                    });
                     ArgVal::Buf {
                         at,
-                        skip: *skip,
+                        skip,
                         form: *form,
                     }
                 }
-                // The body says what each value is.
-                (Arg::Value(_), Param::Scalar { ty: Ty::F32, .. }) => {
+                (None, Arg::Value(_), Param::Scalar { ty: Ty::F32, .. }) => {
                     ArgVal::F32(arg.f32().unwrap())
                 }
-                (Arg::Value(_), Param::Scalar { ty: Ty::U32, .. }) => {
+                (None, Arg::Value(_), Param::Scalar { ty: Ty::U32, .. }) => {
                     ArgVal::U32(arg.u32().unwrap())
                 }
-                (other, param) => {
+                (_, other, param) => {
                     let (arg, param) = (Box::new(other.clone()), Box::new(param.clone()));
                     return Err(Error::HostArg { arg, param });
                 }

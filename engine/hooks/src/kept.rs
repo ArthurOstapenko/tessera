@@ -317,16 +317,17 @@ impl Kept {
             for &c in &copies {
                 let from = lanes.vram_page(c.from).ok_or(Error::RowPlace)?;
                 let to = lanes.vram_page(c.to).ok_or(Error::RowPlace)?;
-                out.push((
-                    page,
-                    PageCopy {
-                        from,
-                        to,
-                        rows: c.rows,
-                    },
-                    Some(true),
-                ));
-                out.push((page, c, Some(false)));
+                let phys = PageCopy {
+                    from,
+                    to,
+                    rows: c.rows,
+                };
+                if lanes.split() {
+                    out.push((page, phys, Some(true)));
+                    out.push((page, c, Some(false)));
+                } else {
+                    out.push((page, phys, None));
+                }
             }
             let release: Vec<u32> = deferred
                 .into_iter()

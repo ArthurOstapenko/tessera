@@ -422,27 +422,30 @@ impl Engine {
             return Err(Error::Stateful);
         }
         let page = self.lanes.as_ref().map(|l| l.page).ok_or(Error::RowPlace)?;
-        if self.lanes.as_ref().is_some_and(crate::lanes::Lanes::split)
-            && cfg.tiers.len() == 1
+        if cfg.tiers.len() == 1
             && let tessera_kv::StoreKind::Ram { bytes } = cfg.tiers[0].store
         {
-            let sparse_page_bytes: usize = self
+            let lanes = self.lanes.as_ref().expect("lanes");
+            let split = lanes.split();
+            let page_bytes: usize = self
                 .runner
                 .plan()
                 .kept
                 .iter()
                 .zip(&self.runner.plan().kept_info)
-                .filter(|(_, i)| i.sparse && i.context > 1 && i.page_rows as usize == page)
+                .filter(|(_, i)| {
+                    (!split || i.sparse) && i.context > 1 && i.page_rows as usize == page
+                })
                 .map(|((_, slot), info)| slot.form.bytes(page * info.width as usize))
                 .sum();
-            let max_host = if sparse_page_bytes > 0 {
-                (bytes / sparse_page_bytes as u64) as usize
+            let max_host = if page_bytes > 0 {
+                (bytes / page_bytes as u64) as usize
             } else {
                 0
             };
-            let index_pages = self.lanes.as_ref().expect("lanes").index_pages();
-            let host_pages = index_pages.min(max_host);
-            if self.open_host_pool(host_pages, page)? {
+            let host_pages = lanes.tier_limit().min(max_host);
+            let grows = split || lanes.tier_cap(host_pages) > lanes.kv_pages();
+            if grows && self.open_host_pool(host_pages, page)? {
                 let lanes = self.lanes.as_mut().expect("lanes");
                 lanes.enable_tier(host_pages, Box::new(tessera_kv::Aged::default()));
                 self.disk = None;

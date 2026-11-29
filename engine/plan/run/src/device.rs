@@ -835,16 +835,19 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn open_host_kv(&mut self, pages: usize, page: usize, by: Backed) -> Result<HostPool, Error> {
         self.check_ready()?;
-        let plan = &self.base.plan;
-        let ok = self.kv.open_host(self.ctx, plan, pages, page, by);
+        self.kv.host = crate::paged::HostKv::open(self.ctx, &self.base.plan, pages, page, by);
+        let ok = self.kv.pool();
         self.clear_graphs()?;
         Ok(ok)
     }
 
     fn move_kv_pages(&mut self, kind: tessera_kv::Move, p: &[(u32, u32)]) -> Result<bool, Error> {
         self.check_ready()?;
+        let (held, plan) = (&self.base.held, &self.base.plan);
         self.kv
-            .move_pages(&self.base.held, &self.base.plan, kind, p)
+            .host
+            .as_mut()
+            .map_or(Ok(false), |h| h.copy(held, plan, kind, p))
     }
 
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {

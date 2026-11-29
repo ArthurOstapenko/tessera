@@ -552,7 +552,7 @@ kernel void p(device bfloat *a [[buffer(0)]]) {
                             for arg in &data.bufs[bufs.start as usize..bufs.end as usize] {
                                 unsafe {
                                     enc.setBuffer_offset_atIndex(
-                                        Some(&*arg.buf),
+                                        arg.buf.as_deref(),
                                         arg.offset,
                                         arg.index as usize,
                                     );
@@ -612,7 +612,10 @@ impl Launch for Context {
                 size(block),
                 shared_bytes,
                 args,
-                |ptr| allocs.find(ptr).map(|(b, off)| (b.clone(), off)),
+                |ptr| match ptr {
+                    0 => Ok((None, 0)),
+                    _ => allocs.find(ptr).map(|(b, off)| (Some(b.clone()), off)),
+                },
             ))
         });
         if let Some(res) = recorded {
@@ -628,6 +631,9 @@ impl Launch for Context {
         }
         for (index, arg) in args.bound().enumerate() {
             match arg {
+                Bound::Pointer(0) => {
+                    unsafe { enc.setBuffer_offset_atIndex(None, 0, index) };
+                }
                 Bound::Pointer(ptr) => {
                     let (buffer, at) = allocs.find(ptr)?;
                     unsafe { enc.setBuffer_offset_atIndex(Some(buffer), at, index) };

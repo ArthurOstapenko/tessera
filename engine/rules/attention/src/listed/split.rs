@@ -46,6 +46,52 @@ pub(super) fn lacks(splits: u32) -> &'static [Backend] {
     }
 }
 
+/// Loads four elements from device or pinned host memory.
+#[kernel]
+pub(super) fn load_tiered4(
+    #[form(form)] dev: Buf<Dyn>,
+    #[form(form)] host_buf: Buf<Dyn>,
+    at: u64,
+    host: bool,
+    #[build] tiered: bool,
+    #[build] form: &'static dyn Stored,
+) -> F32x4 {
+    let mut out = F32x4::zero();
+    if tiered {
+        if host {
+            out = host_buf.load4(at);
+        } else {
+            out = dev.load4(at);
+        }
+    } else {
+        out = dev.load4(at);
+    }
+    out
+}
+
+/// Loads one element from device or pinned host memory.
+#[kernel]
+pub(super) fn load_tiered1(
+    #[form(form)] dev: Buf<Dyn>,
+    #[form(form)] host_buf: Buf<Dyn>,
+    at: u64,
+    host: bool,
+    #[build] tiered: bool,
+    #[build] form: &'static dyn Stored,
+) -> f32 {
+    let mut out = 0.0f32;
+    if tiered {
+        if host {
+            out = host_buf[at];
+        } else {
+            out = dev[at];
+        }
+    } else {
+        out = dev[at];
+    }
+    out
+}
+
 /// One thread per output: merges a list's parts.
 #[kernel]
 fn listed_merge(

@@ -40,6 +40,7 @@ pub struct MockState {
     recording: Option<(Vec<u64>, Vec<HandOp>, Vec<StampOp>)>,
     pub last_replayed: Vec<u64>,
     pub mem: HashMap<u64, Vec<u8>>,
+    pub pinned: HashMap<u64, Box<[u8]>>,
     pub globals: HashMap<u64, u64>,
     pub next_ptr: u64,
     pub modules: HashSet<u64>,
@@ -278,6 +279,7 @@ impl TinyDevice {
         let mut s = self.state();
         *s = MockState {
             mem: std::mem::take(&mut s.mem),
+            pinned: std::mem::take(&mut s.pinned),
             globals: std::mem::take(&mut s.globals),
             modules: std::mem::take(&mut s.modules),
             next_ptr: s.next_ptr,
@@ -429,6 +431,15 @@ impl Device for TinyDevice {
     }
     fn free(&self, ptr: u64) {
         self.state().free_buf(ptr);
+    }
+    fn pin(&self, size: usize) -> Result<(u64, u64), GpuError> {
+        let mut buf = vec![0u8; size.max(1)].into_boxed_slice();
+        let ptr = buf.as_mut_ptr() as u64;
+        self.state().pinned.insert(ptr, buf);
+        Ok((ptr, ptr))
+    }
+    fn unpin(&self, ptr: u64) {
+        self.state().pinned.remove(&ptr);
     }
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), GpuError> {
         let mut s = self.state();

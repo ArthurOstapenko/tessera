@@ -608,7 +608,8 @@ static __device__ __forceinline__ void gqa_attend_body(
     const trellis::x_t* q, const void* k_ptr, const void* v_ptr, const u32* slots,
     const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys,
     u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits,
-    const u32* page_table, u32 page_shift, u32 has_sinks, gqa_smem& sm) {
+    const u32* page_table, u32 page_shift, u32 has_sinks, const void* k_host, const void* v_host,
+    gqa_smem& sm) {
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     u32 gqa = heads / kv_heads, nh = (gqa < 16u) ? gqa : 16u, per_kv = (gqa + 15u) >> 4;
     u32 kg_groups = kv_heads * per_kv, split = blockIdx.x, rb = blockIdx.y / kg_groups, kg = blockIdx.y % kg_groups;
@@ -653,9 +654,12 @@ static __device__ __forceinline__ void gqa_attend_body(
     for (u32 j0 = p_begin; j0 < p_end; j0 += 16u) {
         u32 j = j0 + tk;
         bool valid = j < p_end;
-        u64 kb = valid ? (kv_row_at(page_table, slot, j, context, page_shift) * kv_heads + kv_head) * 128ull : 0ull;
-        gqa_stage_vec<KV_FMT>(k_ptr, kb, lane8, valid, sm.k[tk]);
-        gqa_stage_vec<KV_FMT>(v_ptr, kb, lane8, valid, sm.v[tk]);
+        bool is_host = false;
+        u64 kb = valid
+            ? (kv_row_tier(page_table, slot, j, context, page_shift, is_host) * kv_heads + kv_head) * 128ull
+            : 0ull;
+        gqa_stage_vec<KV_FMT>(is_host ? k_host : k_ptr, kb, lane8, valid, sm.k[tk]);
+        gqa_stage_vec<KV_FMT>(is_host ? v_host : v_ptr, kb, lane8, valid, sm.v[tk]);
         prim::block_sync();
         attn_qk_tile<2u, 68u>(sm.q, sm.k, sm.red, warp, g, t);
         prim::block_sync();
@@ -670,9 +674,9 @@ static __device__ __forceinline__ void gqa_attend_body(
 }
 
 #define GQA_DEF(NAME, T, FMT) \
-    extern "C" __global__ __launch_bounds__(128, GQA_MIN_BLOCKS) void NAME(const trellis::x_t* q, const T* k, const T* v, const u32* slots, const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks) { \
+    extern "C" __global__ __launch_bounds__(128, GQA_MIN_BLOCKS) void NAME(const trellis::x_t* q, const T* k, const T* v, const u32* slots, const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* k_host, const T* v_host) { \
         __shared__ gqa_smem sm; \
-        gqa_attend_body<FMT>(q, k, v, slots, positions, sinks, part, scale, rows, keys, context, heads, kv_heads, before, after, splits, page_table, page_shift, has_sinks, sm); \
+        gqa_attend_body<FMT>(q, k, v, slots, positions, sinks, part, scale, rows, keys, context, heads, kv_heads, before, after, splits, page_table, page_shift, has_sinks, k_host, v_host, sm); \
     }
 
 GQA_DEF(tessera_gqa_attend_fp8, u8, 0u)

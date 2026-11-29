@@ -435,7 +435,7 @@ impl Lanes {
 
     /// Enables `TIER_HOST` mapping backed by `host_pages` pinned host pages.
     pub fn enable_tier(&mut self, host_pages: usize, policy: Box<dyn Tiering>) {
-        if self.index_pool > 0 && host_pages > 0 {
+        if self.pool > 0 && host_pages > 0 {
             let cap = self.tier_cap(host_pages);
             self.tier = Some(TierMap::new(cap, self.pool, host_pages, policy));
         }
@@ -452,24 +452,29 @@ impl Lanes {
             .map_or(EVICT_COLD, |t| t.policy.class(spot, load))
     }
 
-    fn tier_cap(&self, host_pages: usize) -> usize {
-        if host_pages >= self.index_pool {
+    /// Maximum logical pages `TIER_HOST` can expose.
+    pub fn tier_limit(&self) -> usize {
+        if self.index_pool > 0 {
             self.index_pool
         } else {
+            self.table.entries.len()
+        }
+    }
+
+    /// Logical page capacity with `host_pages` pinned host pages.
+    pub fn tier_cap(&self, host_pages: usize) -> usize {
+        let limit = self.tier_limit();
+        if host_pages >= limit {
+            limit
+        } else {
             let slots = self.table.dirty.len();
-            self.index_pool
-                .min(self.pool + host_pages.saturating_sub(slots))
+            limit.min(self.pool + host_pages.saturating_sub(slots))
         }
     }
 
     /// Physical pages in the KV VRAM pool.
     pub fn kv_pages(&self) -> usize {
         self.pool
-    }
-
-    /// Physical pages in the split index VRAM pool.
-    pub fn index_pages(&self) -> usize {
-        self.index_pool
     }
 
     /// Physical pages in the pinned host KV pool, or zero.
@@ -504,7 +509,9 @@ impl Lanes {
             idx.fill(|_| 0);
         }
         let multi = self.table.dirty.len() > 1;
-        let shared = (multi && self.pool < self.table.entries.len()) || self.index_table.is_some();
+        let shared = (multi && self.pool < self.table.entries.len())
+            || self.index_table.is_some()
+            || self.tier.is_some();
         self.table.fill(|i| if shared { 0 } else { i as u32 });
     }
 

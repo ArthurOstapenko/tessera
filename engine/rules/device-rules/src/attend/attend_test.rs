@@ -131,7 +131,7 @@ fn ring_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> {
     tree
 }
 
-fn check_ring(g: &Graph, mla: bool, want: &str) {
+fn check_ring(g: &Graph, mla: bool, want: &'static str) {
     let mut offers = Vec::new();
     for kv_form in [FP8_FORM, BF16_FORM, F32_FORM] {
         let dev = Device::default().pinned(Pins::default().kept(kv_form));
@@ -146,6 +146,28 @@ fn check_ring(g: &Graph, mla: bool, want: &str) {
         };
         let mut drafts = got.unwrap().unwrap();
         assert_eq!(drafts[0].kernel.name(), want);
+        if !mla {
+            let reads: Vec<tessera_lower::Slot> =
+                (0..6).map(|i| tessera_lower::Slot::floats(i, 16)).collect();
+            let step = tessera_lower::Step {
+                kernel: drafts[0].kernel.clone(),
+                rule: want,
+                site: None,
+                reads: reads.clone(),
+                write: tessera_lower::Slot::floats(6, 16),
+                also: Vec::new(),
+                covers: Vec::new(),
+                zone: 0,
+                lane: 0,
+                table: None,
+                index_table: None,
+            };
+            let args = step.launches().remove(0).args;
+            assert_eq!(
+                &args[args.len() - 2..],
+                &[Arg::KeptHost(reads[1]), Arg::KeptHost(reads[2])]
+            );
+        }
         offers.push(drafts.remove(0));
     }
     let gpu = || {
@@ -444,6 +466,8 @@ fn kernel_flattens() {
         "GQA_DEF(tessera_gqa_attend_fp8,",
         "GQA_DEF(tessera_gqa_attend_bf16,",
         "GQA_DEF(tessera_gqa_attend_f32,",
+        "const T* k_host, const T* v_host",
+        "kv_row_tier(",
         "tessera_gqa_reduce(",
         "tessera_mla_attend_fp8_v512(",
         "tessera_indexer_fp8",

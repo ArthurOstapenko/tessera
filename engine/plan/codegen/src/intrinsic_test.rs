@@ -55,8 +55,10 @@ fn metal_narrow_stores() {
 
 #[test]
 fn every_intrinsic_spelled() {
-    // A layout replaces `kept_row` before any text.
-    let spelled = Intrinsic::ALL.iter().filter(|i| **i != Intrinsic::KeptRow);
+    // A layout replaces `kept_row` and `kept_tier` before any text.
+    let spelled = Intrinsic::ALL
+        .iter()
+        .filter(|i| !matches!(i, Intrinsic::KeptRow | Intrinsic::KeptTier));
     for i in spelled.copied() {
         let text = call(i).text();
         for dialect in [Dialect::Metal, Dialect::Cuda] {

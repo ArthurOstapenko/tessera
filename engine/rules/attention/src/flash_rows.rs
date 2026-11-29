@@ -10,7 +10,7 @@ use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Attn, Kernel, Launch, Load, Needs, Shape, Source, Step};
 
-type Key = (u32, &'static str, &'static str, &'static str);
+type Key = (u32, bool, &'static str, &'static str, &'static str);
 
 thread_local! {
     static TREES: RefCell<HashMap<Key, Body>> = RefCell::new(HashMap::new());
@@ -44,13 +44,25 @@ fn rows_emits(k: &FlashRows, form: &dyn Stored) -> bool {
 impl FlashRows {
     fn tree(&self) -> Body {
         let a = &self.0;
-        let w = a.width as u32;
-        let key = (w, a.k_form.name(), a.v_form.name(), a.out_form.name());
+        let (w, tiered) = (a.width as u32, a.kept.page().is_some());
+        let key = (
+            w,
+            tiered,
+            a.k_form.name(),
+            a.v_form.name(),
+            a.out_form.name(),
+        );
         TREES.with(|t| {
             t.borrow_mut()
                 .entry(key)
                 .or_insert_with(|| {
-                    flash_rows_ir(w, WAYS[0].0, false, a.k_form, a.v_form, a.out_form)
+                    let mut body =
+                        flash_rows_ir(w, WAYS[0].0, false, tiered, a.k_form, a.v_form, a.out_form);
+                    if !tiered {
+                        body.params
+                            .retain(|p| !matches!(p.name(), "k_host" | "v_host"));
+                    }
+                    body
                 })
                 .clone()
         })

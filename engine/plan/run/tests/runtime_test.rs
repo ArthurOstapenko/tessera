@@ -8,13 +8,15 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tessera_codegen::ir::Body;
+use tessera_engine_comm::{Backed, HostPool};
 use tessera_engine_settings::ByBackend;
 use tessera_gpukit::device::{Device, KernelAttrs, cached_prefixed, cached_source};
 use tessera_graph::DimName::{self, Context};
+use tessera_kv::Move;
 use tessera_lower::kernels::AllReduce;
 use tessera_lower::{
-    Arg, COMMIT, Extent, Kernel, KernelRef, Launch as Call, Needs, Plan, Resident, Shape, Slot,
-    Source, Step,
+    Arg, COMMIT, Extent, KeptInfo, Kernel, KernelRef, Launch as Call, Needs, Plan, Resident, Shape,
+    Slot, Source, Step,
 };
 use tessera_mem::DType;
 use tessera_run::testing::{device, host};
@@ -898,4 +900,36 @@ fn profile_collects_override_marks() {
     assert_eq!(prof.spent["gpu: graph"].count, 1);
     drop(rank);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn host_kv_opens() {
+    let (_guard, _ctx) = lock_ctx();
+    let (k, v) = (Slot::floats(0, 128), Slot::floats(1, 128));
+    let pat: Vec<u8> = (0..256).map(|i| (i % 251) as u8).collect();
+    let zero = vec![0u8; 256];
+    let info = |sparse| KeptInfo {
+        slots: 1,
+        context: 32,
+        width: 4,
+        page_rows: 16,
+        interleaved: false,
+        sparse,
+    };
+    for (flags, want_v) in [([false, false], &pat[..]), ([true, false], &zero[..])] {
+        let mut plan = make_plan(vec![512, 512], Vec::new());
+        (plan.kept, plan.kept_info) = (vec![(0, k), (1, v)], flags.map(info).to_vec());
+        let mut r = device::<TinyDevice>(plan, &settings(None)).unwrap();
+        let pool = r.open_host_kv(2, 16, Backed::Own).unwrap();
+        assert_ne!(pool, HostPool::None);
+        for s in [k, v] {
+            r.held_mut().upload_at(s, 0, &pat).unwrap();
+        }
+        assert!(r.move_kv_pages(Move::Demote, &[(0, 1)]).unwrap());
+        assert!(r.move_kv_pages(Move::Promote, &[(1, 1)]).unwrap());
+        let (mut kg, mut vg) = (vec![0u8; 256], vec![0u8; 256]);
+        r.held().download(k, 256, &mut kg).unwrap();
+        r.held().download(v, 256, &mut vg).unwrap();
+        assert_eq!((&kg[..], &vg[..]), (&pat[..], want_v));
+    }
 }

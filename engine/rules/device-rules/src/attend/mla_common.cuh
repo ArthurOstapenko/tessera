@@ -162,7 +162,18 @@ static __device__ __forceinline__ u32 mla_pick_id(
 static __device__ __forceinline__ u64 kv_row_at(const u32* pt, u32 slot, u32 pos, u32 ctx, u32 sh) {
     if (sh == 0u) return u64(slot) * ctx + pos;
     if (sh == 32u) return u64(slot) * ctx + (pos % ctx);
-    return (u64(pt[u64(slot) * ctx + (pos >> sh)]) << sh) | u64(pos & ((1u << sh) - 1u));
+    return (u64(pt[u64(slot) * ctx + (pos >> sh)] & 0x3FFFFFFFu) << sh) | u64(pos & ((1u << sh) - 1u));
+}
+
+static __device__ __forceinline__ u64 kv_row_tier(
+    const u32* pt, u32 slot, u32 pos, u32 ctx, u32 sh, bool& is_host) {
+    if (sh == 0u || sh == 32u) {
+        is_host = false;
+        return kv_row_at(pt, slot, pos, ctx, sh);
+    }
+    u32 e = pt[u64(slot) * ctx + (pos >> sh)];
+    is_host = (e >> 30) != 0u;
+    return (u64(e & 0x3FFFFFFFu) << sh) | u64(pos & ((1u << sh) - 1u));
 }
 
 static __device__ __forceinline__ const u8* kv_row_ptr(
@@ -172,14 +183,8 @@ static __device__ __forceinline__ const u8* kv_row_ptr(
         is_host = false;
         return static_cast<const u8*>(stage_kv) + u64(pos & 0x7FFFFFFFu) * row_bytes;
     }
-    if (sh == 0u || sh == 32u) {
-        is_host = false;
-        return static_cast<const u8*>(dev) + kv_row_at(pt, slot, pos, ctx, sh) * row_bytes;
-    }
-    u32 e = pt[u64(slot) * ctx + (pos >> sh)];
-    is_host = (e >> 30) != 0u;
+    u64 row = kv_row_tier(pt, slot, pos, ctx, sh, is_host);
     const u8* base = static_cast<const u8*>(is_host ? host : dev);
-    u64 row = (u64(e & 0x3FFFFFFFu) << sh) | u64(pos & ((1u << sh) - 1u));
     return base + row * row_bytes;
 }
 

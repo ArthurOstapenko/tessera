@@ -22,9 +22,11 @@ pub const BK: u32 = WAYS[0].0;
 /// Spilled sums divide by each row's sum.
 const DIVIDE: bool = true;
 
+type SunkKey = (u32, bool, &'static str, &'static str, &'static str);
+
 thread_local! {
-    /// Each kernel tree, by head width.
-    static SUNK: RefCell<HashMap<u32, Body>> = RefCell::new(HashMap::new());
+    /// Each kernel tree, by head width, tiering and forms.
+    static SUNK: RefCell<HashMap<SunkKey, Body>> = RefCell::new(HashMap::new());
 }
 
 /// Restores a sum's scale. A finite sum stays finite.
@@ -313,24 +315,41 @@ pub(super) fn fold_tiles(st: &mut Stream, simd: u32, #[build] cw: u32, #[build] 
 
 /// Softens the scores, then folds values in. Odd values spill.
 #[kernel]
+#[allow(clippy::too_many_arguments)]
 fn fold_sunk(
     st: &mut Stream,
     #[form(v_form)] values: Buf<Dyn>,
+    #[form(v_form)] v_host: Buf<Dyn>,
     #[form(out_form)] out: BufMut<Dyn>,
     hd: &Head,
     at: u32,
     k0: u32,
     count: u32,
+    host: bool,
     spilled: bool,
     #[build] w: u32,
     #[build] bk: u32,
+    #[build] tiered: bool,
     #[build] v_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
 ) -> bool {
     let simd = lid() / LANES as u32;
     soften(st, bk);
     barrier();
-    stage_kv::<true>(&mut st.kv_s, values, hd, at, k0, count, 0, w, w, bk, v_form);
+    stage_tiered_kv::<true>(
+        &mut st.kv_s,
+        values,
+        v_host,
+        hd,
+        at,
+        k0,
+        count,
+        host,
+        w,
+        bk,
+        tiered,
+        v_form,
+    );
     let spills = any_odd(st, w, bk) || spilled;
     let first = !spilled;
     if !spills {
@@ -440,6 +459,7 @@ fn clear(st: &mut Stream) {
 
 /// Ragged rows in a window, with sinks and bias.
 #[kernel]
+#[allow(clippy::too_many_arguments)]
 fn flash_sunk(
     q: Buf<F32>,
     #[form(k_form)] k: Buf<Dyn>,
@@ -449,6 +469,8 @@ fn flash_sunk(
     sinks: Buf<F32>,
     rel_bias: Buf<F32>,
     #[form(out_form)] mut out: BufMut<Dyn>,
+    #[form(k_form)] k_host: Buf<Dyn>,
+    #[form(v_form)] v_host: Buf<Dyn>,
     scale: f32,
     queries: u32,
     keys: u32,
@@ -461,6 +483,7 @@ fn flash_sunk(
     #[build] w: u32,
     #[build] bk: u32,
     #[build] held_q: bool,
+    #[build] tiered: bool,
     #[build] k_form: &'static dyn Stored,
     #[build] v_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
@@ -482,15 +505,33 @@ fn flash_sunk(
             for b in span.lo / bk..(span.hi + bk - 1) / bk {
                 let k0 = b * bk;
                 let at = kept_row(slot, k0);
+                let mut host = false;
+                if tiered {
+                    host = kept_tier(slot, k0) != 0;
+                }
                 let simd = lid() / LANES as u32;
-                stage_kv::<false>(&mut st.kv_s, k, &hd, at, k0, span.hi, 0, w, w, bk, k_form);
+                stage_tiered_kv::<false>(
+                    &mut st.kv_s,
+                    k,
+                    k_host,
+                    &hd,
+                    at,
+                    k0,
+                    span.hi,
+                    host,
+                    w,
+                    bk,
+                    tiered,
+                    k_form,
+                );
                 barrier();
                 st.s_t.zero();
                 score_chunk(&mut st, simd, w, bk, held_q);
                 scores_near(&mut st, &pos_s, rel_bias, &hd, simd, k0, scale, rel_win, bk);
                 barrier();
                 spilled = fold_sunk(
-                    &mut st, values, out, &hd, at, k0, span.hi, spilled, w, bk, v_form, out_form,
+                    &mut st, values, v_host, out, &hd, at, k0, span.hi, host, spilled, w, bk,
+                    tiered, v_form, out_form,
                 );
             }
             fold_sinks(&mut st, sinks, &hd, sink_mode, spilled, w);
@@ -561,19 +602,37 @@ pub fn sunk_emits(k: &FlashSunk, form: &dyn Stored) -> bool {
 
 fn sunk_source(k: &FlashSunk) -> Source {
     let s = &k.0;
-    let w = s.width as u32;
-    let make = || flash_sunk_ir(w, BK, false, s.k_form, s.v_form, s.out_form);
-    let tree = SUNK.with(|t| t.borrow_mut().entry(w).or_insert_with(make).clone());
+    let (w, tiered) = (s.width as u32, s.kept.page().is_some());
+    let key = (
+        w,
+        tiered,
+        s.k_form.name(),
+        s.v_form.name(),
+        s.out_form.name(),
+    );
+    let make = || {
+        let mut body = flash_sunk_ir(w, BK, false, tiered, s.k_form, s.v_form, s.out_form);
+        if !tiered {
+            body.params
+                .retain(|p| !matches!(p.name(), "k_host" | "v_host"));
+        }
+        body
+    };
+    let tree = SUNK.with(|t| t.borrow_mut().entry(key).or_insert_with(make).clone());
     let entry = format!("flash_sunk_{w}_{}", s.kept.name());
     Source::named(kept::attach(tree, s.kept), entry)
 }
 
-/// Seven reads, the output, any table, then scalars.
+/// Seven reads, output, host KV, any table, then scalars.
 pub fn sunk_launches(k: &FlashSunk, step: &Step) -> Vec<Launch> {
     let s = &k.0;
     let rows = s.lists() / s.heads;
     let reads = (0..step.reads.len()).map(|i| step.read(i));
     let mut args: Vec<Arg> = reads.chain([step.out()]).collect();
+    if s.kept.page().is_some() {
+        args.push(Arg::KeptHost(step.reads[1]));
+        args.push(Arg::KeptHost(step.reads[2]));
+    }
     args.extend(step.kept_for(s.kept, true));
     args.push(Arg::value(&s.scale));
     args.push(Arg::count(rows));

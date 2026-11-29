@@ -100,6 +100,28 @@ fn tail_cow_adopt() {
     assert_eq!((ops[0].1.rows, ops[0].2), (4, Some(true)));
     assert_eq!((ops[1].1.rows, ops[1].2), (4, Some(false)));
 
+    // Non-split tiered COW emits one physical copy for all tensors.
+    let mut dense = Lanes::new(page, slots * (context / page), slots, kv_pages);
+    dense.enable_tier(
+        slots * (context / page),
+        Box::new(tessera_kv::Aged::default()),
+    );
+    assert!(dense.tiered() && !dense.split());
+    let mut dense_kept = Kept::paged(slots, context, dense.pages(), page);
+    let (d0, _) = dense_kept.admit(&[1; 20], 0).unwrap();
+    let drows: Vec<Row> = (0..20).map(|p| row(d0, p)).collect();
+    dense_kept
+        .grow_rows_tiered(&drows, &mut dense, &mut allow)
+        .unwrap();
+    dense_kept.finish(d0, (0..20).collect());
+    let (d1, dskip) = dense_kept.admit(&prompt, 20).unwrap();
+    assert_eq!(dskip, 20);
+    let dops = dense_kept
+        .grow_rows_tiered(&[row(d1, 20)], &mut dense, &mut allow)
+        .unwrap();
+    assert_eq!(dops.len(), 1);
+    assert_eq!((dops[0].1.rows, dops[0].2), (4, None));
+
     // Tight 1-slot pool adopts partial tail in place.
     let mut tight = Kept::paged(1, 32, 2, 16);
     let mut tight_lanes = Lanes::new(16, 2, 1, 2);

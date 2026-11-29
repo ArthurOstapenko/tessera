@@ -1835,6 +1835,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-codegen",
  "tessera-graph",
+ "tessera-host",
  "tessera-interp",
  "tessera-kernels",
  "tessera-lower",
