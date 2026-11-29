@@ -1,4 +1,5 @@
 #include <tessera/1/core>
+#include "self_copy.cuh"
 
 using namespace tessera;
 
@@ -14,8 +15,6 @@ constexpr u64 FLAG_STRIDE = 16;
 constexpr u32 RING_CAP = 64;
 constexpr u64 FP8_CHUNK_BYTES = 1152ull;
 constexpr u64 FP8_SCALE_OFF = 1024ull;
-
-enum class Wire { F32, Bf16, Fp8 };
 
 constexpr u64 MODE_FULL = 0;
 constexpr u64 MODE_GATHER = 2;
@@ -560,7 +559,8 @@ TESSERA_FN void stage_scatter(ctl* c, u32* blocks, u64* state, u8* send0, const 
 template <Wire W>
 TESSERA_FN bool unpack_gather(ctl* c, const u64* flag, u64* state, const u8* send, const u8* recv,
                               float* dst, u64 seq, u64 par, u64 slice, u64 slice_chunks,
-                              u32 dst_v_stride, u32 me, u32 nr, u32 lanes, u64 timeout) {
+                              u32 dst_v_stride, u32 me, u32 nr, u32 lanes, u64 timeout,
+                              bool skip_me = false) {
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
     for (u32 p = 0u; p < PIECES; p++) {
@@ -572,6 +572,7 @@ TESSERA_FN bool unpack_gather(ctl* c, const u64* flag, u64* state, const u8* sen
             u32 b_lo = u32(p_lo << 6);
             u32 b_hi = u32(p_hi << 6);
             for (u32 r = 0u; r < nr; r++) {
+                if (skip_me && r == me) continue;
                 bool is_me = (r == me);
                 const u8* rp = is_me ? send : recv + recv_off(par, r, nr);
                 float4* dst_r = reinterpret_cast<float4*>(dst) + u64(r) * dst_v_stride;
@@ -590,10 +591,12 @@ TESSERA_FN bool unpack_gather(ctl* c, const u64* flag, u64* state, const u8* sen
             if (!wait_flags(c, flag, state, flag_of(seq, p), me, nr, lanes, timeout)) return false;
             u32 v_lo = u32(lo >> 4);
             u32 v_cnt = u32((hi - lo) >> 4);
-            u32 total = v_cnt * nr;
+            u32 active = skip_me ? (nr - 1u) : nr;
+            u32 total = v_cnt * active;
             for (u32 q = tid; q < total; q += stride) {
                 u32 r = q / v_cnt;
                 u32 j = v_lo + (q - r * v_cnt);
+                if (skip_me && r >= me) r++;
                 u64 idx = u64(r) * dst_v_stride + j;
                 const u8* rp = r == me ? send : recv + recv_off(par, r, nr);
                 if constexpr (W == Wire::Bf16) {
@@ -766,8 +769,15 @@ TESSERA_FN void gather_rows_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, 
         publish_piece(c, blocks, state, p, MODE_GATHER_PIECE, seq, p, slice, lo, hi);
     }
 
+    u64 dst_bytes = u64(nr) * u64(part_stride) * 4ull;
+    u64 src_bytes = u64(n) * 4ull;
+    bool direct_self = ranges_disjoint(to_p, dst_bytes, from_p, src_bytes);
+    if (direct_self) {
+        bool aligned = (part_stride & 3u) == 0u && (to_p & 15ull) == 0ull;
+        copy_self_one<W>(src, dst + u64(me) * part_stride, n, (from_p & 15ull) == 0ull, aligned);
+    }
     if (!unpack_gather<W>(c, flag, state, send, recv, dst, seq, par, slice, slice_chunks,
-                          dst_v_stride, me, nr, lanes, timeout))
+                          dst_v_stride, me, nr, lanes, timeout, direct_self))
         return;
     finish_seq(c, blocks, state, seq);
 }
@@ -830,14 +840,22 @@ TESSERA_FN void gather_rows_one_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl
     u8* mine_b = reinterpret_cast<u8*>(send_p) + par * SEND_BYTES;
     const u8* recv = reinterpret_cast<const u8*>(recv_p);
     ctl* c = reinterpret_cast<ctl*>(ctl_p);
-    u64 bytes = stage_in<W>(reinterpret_cast<const float*>(from_p), mine_b, n);
+    const float* src = reinterpret_cast<const float*>(from_p);
+    float* out = reinterpret_cast<float*>(to_p);
+    u64 bytes = stage_in<W>(src, mine_b, n);
     publish_piece(c, blocks, state, BLK_ONE, MODE_GATHER, seq, PIECES - 1u, 0ull, 0ull, bytes);
+    bool aligned = (part_stride & 3u) == 0u && (to_p & 15ull) == 0ull;
+    u64 dst_bytes = u64(nr) * u64(part_stride) * 4ull;
+    u64 src_bytes = u64(n) * 4ull;
+    bool direct_self = ranges_disjoint(to_p, dst_bytes, from_p, src_bytes);
+    if (direct_self) {
+        copy_self_one<W>(src, out + u64(me) * part_stride, n, (from_p & 15ull) == 0ull, aligned);
+    }
     if (!wait_flags(c, reinterpret_cast<const u64*>(flag_p), state, flag_of(seq, PIECES - 1u), me,
                     nr, lanes, timeout))
         return;
-    float* out = reinterpret_cast<float*>(to_p);
-    bool aligned = (part_stride & 3u) == 0u && (reinterpret_cast<u64>(out) & 15ull) == 0ull;
     for (u32 r = 0u; r < nr; r++) {
+        if (r == me && direct_self) continue;
         bool is_me = (r == me);
         const u8* rp = is_me ? mine_b : recv + recv_off(par, r, nr);
         unpack_one_rank<W>(rp, out + u64(r) * part_stride, n, is_me, aligned);
@@ -912,14 +930,19 @@ extern "C" __global__ void tessera_arx_allgather(u64 send_p, u64 recv_p, u64 fla
     const u8* recv = reinterpret_cast<const u8*>(recv_p);
     arx::ctl* c = reinterpret_cast<arx::ctl*>(ctl_p);
     u32 n = rows * width;
-    arx::stage_in<arx::Wire::F32>(reinterpret_cast<const float*>(from_p), mine_b, n);
+    const float* src_f = reinterpret_cast<const float*>(from_p);
+    float* out = reinterpret_cast<float*>(to_p);
+    arx::stage_in<arx::Wire::F32>(src_f, mine_b, n);
     arx::publish_piece(c, blocks, state, arx::BLK_ONE, arx::MODE_GATHER, seq, arx::PIECES - 1u,
                        0ull, 0ull, u64(n) * 4ull);
+    u64 src_bytes = u64(n) * 4ull;
+    u64 dst_bytes = u64(rows) * u64(width) * u64(nr) * 4ull;
+    bool direct_self = arx::ranges_disjoint(to_p, dst_bytes, from_p, src_bytes);
+    if (direct_self) arx::copy_self_rows(src_f, out, rows, width, me, nr);
     if (!arx::wait_flags(c, reinterpret_cast<const u64*>(flag_p), state,
                          arx::flag_of(seq, arx::PIECES - 1u), me, nr, lanes, timeout))
         return;
     const float* mine = reinterpret_cast<const float*>(mine_b);
-    float* out = reinterpret_cast<float*>(to_p);
     u32 cols = width * nr;
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
@@ -931,6 +954,7 @@ extern "C" __global__ void tessera_arx_allgather(u64 send_p, u64 recv_p, u64 fla
             u32 row = q / (w4 * nr);
             u32 rem = q - row * (w4 * nr);
             u32 src = rem / w4;
+            if (src == me && direct_self) continue;
             u32 c4 = rem - src * w4;
             const float* sp = src == me ? mine
                                         : reinterpret_cast<const float*>(
@@ -947,6 +971,7 @@ extern "C" __global__ void tessera_arx_allgather(u64 send_p, u64 recv_p, u64 fla
             u32 row = i / cols;
             u32 col = i - row * cols;
             u32 src = col / width;
+            if (src == me && direct_self) continue;
             u32 j = col - src * width;
             const float* sp = src == me ? mine
                                         : reinterpret_cast<const float*>(

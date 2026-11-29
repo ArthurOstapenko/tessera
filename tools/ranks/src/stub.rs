@@ -195,7 +195,7 @@ where
         &mut *sum,
         &from,
         (rank, ranks, n, rounds),
-        wire,
+        (wire, args.sums),
     )?;
     let us = elapsed * 1e6 / f64::from(rounds);
     let gbs = (bytes as f64 * f64::from(ranks - 1)) / (us * 1e3);
@@ -223,7 +223,7 @@ fn check_owned<D>(
     sum: &mut dyn Sum,
     from: &DeviceBuffer<D>,
     (rank, ranks, n, rounds): (u32, u32, usize, u32),
-    wire: DType,
+    (wire, sums): (DType, Sums),
 ) -> Result<usize, Box<dyn Error>>
 where
     D: Device + Launch<Kernel = <D as Device>::Kernel>,
@@ -275,6 +275,21 @@ where
             s.gather_rows(rp, gp, start, part, n, wire)
         })?;
         wrong += check_buf(&gr_out, n, 0)?;
+        // Verify peer-only overlap: from aliases a peer's output slice.
+        if ranks > 1 && sums == Sums::Arx {
+            let peer = ((rank + 1) % ranks) as usize;
+            let mut mine_rs = vec![0f32; part];
+            rs_out.read_f32(&mut mine_rs)?;
+            let mut aliased = vec![0f32; n];
+            aliased[peer * part..(peer + 1) * part].copy_from_slice(&mine_rs);
+            gr_out.write_f32(&aliased)?;
+            let peer_ptr = gp + (peer * part * 4) as u64;
+            if sum.gather_rows(peer_ptr, gp, start, part, n, wire)? {
+                ctx.finish()?;
+                sum.check()?;
+                wrong += check_buf(&gr_out, n, 0)?;
+            }
+        }
     }
     eprintln!(
         "rank {rank}: own_rs ({rs_us:.2} us direct, {rs_g_us:.2} us graph) \

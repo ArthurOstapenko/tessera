@@ -12,6 +12,7 @@ use tessera_mem::DType;
 use tessera_run::Sum;
 
 const KERNEL: &str = include_str!("arx.cu");
+const SELF_COPY: &str = include_str!("self_copy.cuh");
 const THREADS: u32 = 256;
 /// Byte threshold switching from one-shot to two-shot RS/AG.
 const TWO_SHOT_BYTES: usize = 256 << 10;
@@ -110,7 +111,13 @@ where
             remote_kv: false,
             marks: false,
         };
-        let mut text = flatten("arx.cu", KERNEL, &|_| None, &options)?.text;
+        let mut text = flatten(
+            "arx.cu",
+            KERNEL,
+            &|name| (name == "self_copy.cuh").then(|| SELF_COPY.to_string()),
+            &options,
+        )?
+        .text;
         if let Some(mb) = knobs.get("arx_sum", "min_blocks") {
             let v = mb.to_string();
             let prefix = tessera_lower::define_prefix([("ARX_MIN_BLOCKS", v.as_str())])
@@ -507,3 +514,6 @@ impl OnGpu for Start<'_> {
 pub fn open(gpu: Option<Gpu>, link: ArxLink, knobs: &Knobs) -> Result<Box<dyn Sum>, Error> {
     persistent(gpu, Start(link, knobs))
 }
+
+#[cfg(test)]
+mod mod_test;
