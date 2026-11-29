@@ -235,7 +235,8 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
     u32 ch0 = SPLIT ? (p * ch_per) : 0u, ch1 = ch0 + ch_per;
     u32 r_base = warp << 2, x_off = warp << 7;
     const u8* wr = w + u64(n0 + r_base) * row_bytes + (lane << 4);
-    const u8* wt = w + u64(n0 + threadIdx.x) * row_bytes + 512u;
+    u32 tail_row = r_base + lane;
+    const u8* wt = w + u64(n0 + tail_row) * row_bytes + 512u;
     u64 ev_pol = fg_evict_pol();
     float acc[NT][4];
 #pragma unroll
@@ -247,7 +248,7 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
     uint4 cur3 = fg_ld_evict4(wr + 3ull * row_bytes + off0, ev_pol);
     uint4 cur4;
     // Boundary tail shares an L2 line with next chunk.
-    if (threadIdx.x < 16u) cur4 = fg_ld_nc4(wt + off0);
+    if (lane < 4u) cur4 = fg_ld_nc4(wt + off0);
     const u32* sw0 = sm.sw[g];
     const u32* sw1 = sm.sw[g + 8u];
     const u8* sb0 = reinterpret_cast<const u8*>(sw0);
@@ -259,7 +260,7 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
         *reinterpret_cast<uint4*>(&sm.sw[r_base + 1u][lane << 2]) = cur1;
         *reinterpret_cast<uint4*>(&sm.sw[r_base + 2u][lane << 2]) = cur2;
         *reinterpret_cast<uint4*>(&sm.sw[r_base + 3u][lane << 2]) = cur3;
-        if (threadIdx.x < 16u) *reinterpret_cast<uint4*>(&sm.sw[threadIdx.x][128u]) = cur4;
+        if (lane < 4u) *reinterpret_cast<uint4*>(&sm.sw[tail_row][128u]) = cur4;
         prim::block_sync();
         if (ch + 1u < ch1) {
             u64 next_off = u64(ch + 1u) * 528ull;
@@ -267,7 +268,7 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
             cur1 = fg_ld_evict4(wr + row_bytes + next_off, ev_pol);
             cur2 = fg_ld_evict4(wr + 2ull * row_bytes + next_off, ev_pol);
             cur3 = fg_ld_evict4(wr + 3ull * row_bytes + next_off, ev_pol);
-            if (threadIdx.x < 16u) cur4 = fg_ld_nc4(wt + next_off);
+            if (lane < 4u) cur4 = fg_ld_nc4(wt + next_off);
         }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #pragma unroll
