@@ -11,8 +11,8 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source
 const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
 const WIDTH: usize = 128;
 const PART_STRIDE: usize = WIDTH + 4;
-const MIN_ROWS: usize = 2;
-const MAX_ROWS: usize = 15;
+const MIN_ROWS: usize = 1;
+const MAX_ROWS: usize = 32;
 const MIN_KEYS: usize = 256;
 const REDUCE_THREADS: usize = WIDTH;
 const TARGET_GROUPS: usize = 40;
@@ -29,6 +29,15 @@ struct Spec {
     kv_bf16: u32,
 }
 
+/// Power-of-two row group aligned to whole rows.
+fn q_step_for(bq: usize, gqa: usize) -> usize {
+    if gqa <= bq {
+        (1usize << (bq / gqa).ilog2()) * gqa
+    } else {
+        bq
+    }
+}
+
 impl Spec {
     fn lists(&self) -> usize {
         self.sizes.len / self.sizes.width
@@ -38,9 +47,13 @@ impl Spec {
         self.lists() / self.sizes.heads
     }
 
+    fn q_step(&self) -> usize {
+        q_step_for(self.bq, self.sizes.heads / self.sizes.kv_heads)
+    }
+
     fn q_blocks(&self) -> usize {
         let gqa = self.sizes.heads / self.sizes.kv_heads;
-        (self.rows() * gqa).div_ceil(self.bq)
+        (self.rows() * gqa).div_ceil(self.q_step())
     }
 
     fn threads(&self) -> usize {
@@ -155,6 +168,7 @@ fn dec_launches(k: &SunkDecMetal, step: &Step) -> Vec<Launch> {
         s.rel_mode as usize,
         s.splits,
         s.kv_bf16 as usize,
+        s.q_step(),
     ];
     args.extend(counts.into_iter().map(Arg::count));
     vec![Launch {
@@ -282,8 +296,13 @@ pub(crate) fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let rows = lists / sizes.heads;
     let gqa = sizes.heads / sizes.kv_heads;
     let q_tot = rows * gqa;
-    let bq = if q_tot <= 16 { 16 } else { 32 };
-    let base_groups = sizes.kv_heads * q_tot.div_ceil(bq);
+    let bq = if q_tot <= 16 || (sizes.seqs > 1 && rows > 8 && rows <= 16 && 4 * gqa <= 16) {
+        16
+    } else {
+        32
+    };
+    let q_step = q_step_for(bq, gqa);
+    let base_groups = sizes.kv_heads * q_tot.div_ceil(q_step);
     let cap = (sizes.keys.most() / 64).clamp(1, 8);
     let splits = TARGET_GROUPS.div_ceil(base_groups).clamp(1, cap);
     let spec = Spec {

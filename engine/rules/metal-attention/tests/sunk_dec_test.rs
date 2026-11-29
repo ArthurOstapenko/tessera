@@ -70,13 +70,17 @@ fn step_dims(segs: &[(u32, u32, u32)], ctx: u64) -> [(DimName, u64); 3] {
 }
 
 fn trace_decode(c: Case, max_ctx: u64) -> Graph {
+    trace_decode_seqs(c, max_ctx, 2)
+}
+
+fn trace_decode_seqs(c: Case, max_ctx: u64, seqs: u64) -> Graph {
     let rw = DimName::named("RelWin");
     let rd = DimName::named("RelDim");
     let model = Model::new(vec![
         Dim::bounded(Context, max_ctx),
         Dim::bounded(Rows, 128),
         Dim::bounded(Segments, 4),
-        Dim::fixed(Seqs, 2),
+        Dim::fixed(Seqs, seqs),
         Dim::fixed(Heads, c.heads as u64),
         Dim::fixed(KvHeads, c.kv_heads as u64),
         Dim::fixed(HeadDim, 128),
@@ -225,7 +229,7 @@ fn sunk_dec_metal_selection() {
         .pinned(Pins::all(BF16_FORM).kept(BF16_FORM));
     for c in cases {
         let g = trace_decode(c, 512);
-        for rows in [4u32, 8] {
+        for rows in [1u32, 4, 8, 16, 32] {
             for dev in [&apple, &apple_kv_bf16] {
                 let plan = lower(&g, 0, &step_dims(&[(0, 320, rows)], 512), dev).unwrap();
                 let names = plan_names(&plan);
@@ -235,6 +239,17 @@ fn sunk_dec_metal_selection() {
                     !names.contains(&"listed_split"),
                     "{c:?} m={rows}: {names:?}"
                 );
+                let dec = plan
+                    .steps
+                    .iter()
+                    .find(|s| s.kernel.name() == KERNEL)
+                    .unwrap();
+                let expect_entry = if rows == 1 || rows == 4 || rows == 16 {
+                    "sunk_dec_metal_q16"
+                } else {
+                    "sunk_dec_metal_q32"
+                };
+                assert_eq!(dec.kernel.source().entry(), expect_entry, "{c:?} m={rows}");
                 if c.peel {
                     assert!(
                         !names
@@ -246,17 +261,23 @@ fn sunk_dec_metal_selection() {
             }
         }
         if c.peel {
-            assert!(lower(&g, 0, &step_dims(&[(0, 320, 1)], 512), &apple).is_err());
             assert!(lower(&g, 0, &step_dims(&[(0, 32, 4)], 128), &apple).is_err());
         } else {
-            let single = lower(&g, 0, &step_dims(&[(0, 320, 1)], 512), &apple).unwrap();
-            assert!(!plan_names(&single).contains(&KERNEL), "{c:?} m=1");
             let short = lower(&g, 0, &step_dims(&[(0, 32, 4)], 128), &apple).unwrap();
             assert!(!plan_names(&short).contains(&KERNEL), "{c:?} short");
         }
-        let wide = lower(&g, 0, &step_dims(&[(0, 0, 32)], 512), &apple).unwrap();
+        let wide = lower(&g, 0, &step_dims(&[(0, 0, 33)], 512), &apple).unwrap();
         assert!(!plan_names(&wide).contains(&KERNEL), "{c:?} wide");
     }
+    // Single-sequence cache keeps bq=32 at m=16 (no multi-seq split needed).
+    let single_seq = trace_decode_seqs(case(Mask::Causal, 24, 8, 2, 64, true), 512, 1);
+    let plan = lower(&single_seq, 0, &step_dims(&[(0, 320, 16)], 512), &apple).unwrap();
+    let dec = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == KERNEL)
+        .unwrap();
+    assert_eq!(dec.kernel.source().entry(), "sunk_dec_metal_q32");
     // High base_groups >= 40 selects splits == 1 (no reduce kernel).
     let no_split = trace_decode(case(Mask::Causal, 40, 40, 2, 64, true), 512);
     let plan = lower(&no_split, 0, &step_dims(&[(0, 320, 4)], 512), &apple).unwrap();
@@ -313,9 +334,12 @@ fn sunk_dec_metal_parity() {
                 (&[(0, 128, 64)], 256, false),
                 (&[(0, 192, 64)], 256, false),
                 // Wraps past ring kept=192 for Mask::Back(127).
-                (&[(0, 256, 4)], 260, true),
-                (&[(0, 260, 8)], 268, true),
-                (&[(0, 268, 3), (1, 32, 2)], 272, true),
+                (&[(0, 256, 1)], 257, true),
+                (&[(0, 257, 4)], 261, true),
+                (&[(0, 261, 8)], 269, true),
+                (&[(0, 269, 3), (1, 32, 2)], 272, true),
+                (&[(0, 272, 6), (1, 34, 10)], 288, true),
+                (&[(0, 278, 16), (1, 44, 16)], 304, true),
             ];
             for &(segs, ctx, expect_dec) in prefill {
                 let inputs = make_inputs(c, segs, &mut draws);

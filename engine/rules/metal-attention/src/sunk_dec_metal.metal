@@ -253,6 +253,7 @@ static inline void sunk_dec_body(
     uint rel_mode,
     uint splits,
     uint kv_bf16,
+    uint q_step,
     uint tg_x,
     uint tid,
     threadgroup bfloat q_s[BQ][SD_D],
@@ -276,13 +277,13 @@ static inline void sunk_dec_body(
 
     uint gqa = heads / kv_heads;
     uint q_tot = rows * gqa;
-    uint q_blks = (q_tot + BQ - 1u) / BQ;
+    uint q_blks = (q_tot + q_step - 1u) / q_step;
     uint sp = tg_x % splits;
     uint blk_id = tg_x / splits;
     uint q_blk = blk_id % q_blks;
     uint kvh = blk_id / q_blks;
-    uint q0 = q_blk * BQ;
-    uint live_q = (q0 < q_tot) ? min(BQ, q_tot - q0) : 0u;
+    uint q0 = q_blk * q_step;
+    uint live_q = (q0 < q_tot) ? min(q_step, q_tot - q0) : 0u;
     if (live_q == 0u) return;
 
     uint simd = tid >> 5u;
@@ -652,6 +653,7 @@ static inline void sunk_dec_body(
         constant uint &rel_mode [[buffer(19)]],                              \
         constant uint &splits [[buffer(20)]],                                \
         constant uint &kv_bf16 [[buffer(21)]],                               \
+        constant uint &q_step [[buffer(22)]],                                \
         uint3 tg [[threadgroup_position_in_grid]],                           \
         uint tid [[thread_index_in_threadgroup]]) {                          \
         alignas(16) threadgroup bfloat q_s[BQ][SD_D];                        \
@@ -673,7 +675,8 @@ static inline void sunk_dec_body(
         sunk_dec_body<BQ>(                                                   \
             q, k, values, slots, positions, sinks, rel_a, rel_b, out,        \
             scale, rows, keys, heads, kv_heads, before, after,               \
-            sink_mode, rel_win, kept, rel_mode, splits, kv_bf16, tg.x, tid,  \
+            sink_mode, rel_win, kept, rel_mode, splits, kv_bf16, q_step,     \
+            tg.x, tid,                                                       \
             q_s, kv_s, p_s, w_s, qr_s, kr_s, m_s, l_s, alpha_s,              \
             from_s, to_s, pos_s, slot_s, list_s, seen_s, odd_s);             \
     }

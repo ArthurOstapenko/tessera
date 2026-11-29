@@ -561,8 +561,12 @@ fn decoded(
     check: impl Fn(&[f32], &[f32], &str),
 ) {
     let g = graph(c);
+    let favor = match rule {
+        "listed_attend" => "listed_fused",
+        _ => rule,
+    };
     for settings in runs() {
-        let dev = Device::guess(&settings).favoring(rule);
+        let dev = Device::guess(&settings).favoring(favor);
         if dev.platform.backend != "host" && dev.platform.backend != "metal" {
             continue;
         }
