@@ -81,6 +81,7 @@ fn grid_reaches_rules() {
         "rocm_picked_trellis",
         "flash_packed_cuda",
         "flash_packed_rocm",
+        "flash_sunk_cuda",
         "flash_sunk_rocm",
         "cuda_decode_sunk",
         "rocm_decode_sunk",

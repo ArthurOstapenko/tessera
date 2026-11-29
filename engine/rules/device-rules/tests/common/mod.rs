@@ -9,7 +9,14 @@ use tessera_testkit::{cosine_f32, max_abs_diff};
 use tessera_trace::Model;
 
 /// Kept-KV attention: append K/V by slot, then attend.
+#[allow(dead_code)]
 pub fn kept_graph(mask: Mask, context: u64, rows: u64) -> Graph {
+    kept_graph_sunk(mask, context, rows, false)
+}
+
+/// Kept-KV attention with optional per-row sinks.
+#[allow(dead_code)]
+pub fn kept_graph_sunk(mask: Mask, context: u64, rows: u64, sunk: bool) -> Graph {
     let m = Model::new(vec![
         Dim::fixed(Seqs, 2),
         Dim::bounded(Context, context),
@@ -30,21 +37,43 @@ pub fn kept_graph(mask: Mask, context: u64, rows: u64) -> Graph {
         role,
         ty: TensorType::new([Rows], DType::U32),
     };
-    let [q, k, v, sl, po] = m.entry(
-        EntryKind::Step,
-        [
-            q_p,
-            kv_p.clone(),
-            kv_p,
-            id_p(Role::Slots),
-            id_p(Role::Positions),
-        ],
-    );
     let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let (kk, vk) = (m.kept(kept.clone()), m.kept(kept));
-    let by = [&sl, &po];
-    let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
-    let out = m.attend_rows(mask, 128f32.sqrt().recip(), [&q, &ka, &va], by, None);
+    let scale = 128f32.sqrt().recip();
+    let out = if sunk {
+        let si_p = Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Rows, Heads], DType::F32),
+        };
+        let [q, k, v, sl, po, si] = m.entry(
+            EntryKind::Step,
+            [
+                q_p,
+                kv_p.clone(),
+                kv_p,
+                id_p(Role::Slots),
+                id_p(Role::Positions),
+                si_p,
+            ],
+        );
+        let by = [&sl, &po];
+        let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
+        m.attend_rows_biased(mask, scale, [&q, &ka, &va], by, None, [Some(&si), None])
+    } else {
+        let [q, k, v, sl, po] = m.entry(
+            EntryKind::Step,
+            [
+                q_p,
+                kv_p.clone(),
+                kv_p,
+                id_p(Role::Slots),
+                id_p(Role::Positions),
+            ],
+        );
+        let by = [&sl, &po];
+        let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
+        m.attend_rows(mask, scale, [&q, &ka, &va], by, None)
+    };
     m.finish([(Role::Logits, &out)])
 }
 
