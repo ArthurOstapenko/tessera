@@ -32,6 +32,10 @@ pub(crate) trait RoundHost<'a> {
     fn collect_cancelled(&self) -> Vec<u32>;
     fn admit_local(&mut self) -> Vec<Admitted>;
     fn retire_slots(&mut self, slots: &[u32]);
+    fn take_timing(&mut self) -> Option<(u32, f64)> {
+        None
+    }
+    fn apply_timing(&mut self, _timing: Option<(u32, f64)>) {}
     fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error>;
 }
 
@@ -43,11 +47,13 @@ pub(crate) fn drive_step<'a>(host: &mut impl RoundHost<'a>) -> Result<bool, Erro
     }
     let cancelled = host.collect_cancelled();
     let admitted = host.admit_local();
+    let timing = host.take_timing();
     let hash = host.core().hash;
     if host.core().target.rank().is_some() {
-        let msg = encode_round(hash, &cancelled, &admitted);
+        let msg = encode_round(hash, &cancelled, &admitted, timing);
         let _ = host.core().target.told(&msg)?;
     }
+    host.apply_timing(timing);
     host.retire_slots(&cancelled);
     host.run_round(admitted, false)?;
     host.core().target.settle()?;
@@ -65,12 +71,13 @@ pub(crate) fn drive_follow<'a>(host: &mut impl RoundHost<'a>) -> Result<(), Erro
         let Some(told) = host.core().target.told(&mine)? else {
             return Ok(());
         };
-        let Some((want_hash, cancelled, admitted)) = decode_round(&told) else {
+        let Some((want_hash, cancelled, admitted, timing)) = decode_round(&told) else {
             return Ok(());
         };
         if want_hash != host.core().hash {
             return Err(RunError::OutputsDisagree.into());
         }
+        host.apply_timing(timing);
         host.retire_slots(&cancelled);
         host.run_round(admitted, true)?;
     }

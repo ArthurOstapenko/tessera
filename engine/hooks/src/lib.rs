@@ -5,6 +5,9 @@ use tessera_graph::Role;
 use tessera_lower::Slot;
 use tessera_run::{Profile, Run};
 
+pub mod adaptive;
+#[cfg(test)]
+mod adaptive_test;
 pub mod guide;
 pub mod kept;
 #[cfg(test)]
@@ -169,6 +172,10 @@ pub trait Hooks {
     fn tap_width(&self) -> Option<usize>;
     /// Floats per tapped row, if drafts may rewind slots.
     fn draft_taps(&self) -> Result<usize, Error>;
+    /// Routed `(experts, top_k)` for MoE targets, if any.
+    fn moe_shape(&self) -> Option<(usize, usize)> {
+        None
+    }
     /// This engine's rank, when launches cross ranks.
     fn rank(&self) -> Option<u32>;
     /// The page table, when kept rows are paged.

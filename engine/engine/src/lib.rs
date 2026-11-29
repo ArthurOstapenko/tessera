@@ -44,7 +44,7 @@ pub use ple::{PleConfig, PleRowFormat, PleStore, PleTable};
 pub use probe::Launch;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
-pub use spec_len::{CostModel, SpecLen};
+pub use spec_len::{CostModel, ModeTokens, SpecLen};
 pub use speculate::{Drafter, SpecStats, Speculate};
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{Error, Event, Place, Read, Reason, Request, Row, Sink};

@@ -8,14 +8,15 @@ use super::generate::{
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
+use std::collections::HashMap;
 use std::time::Instant;
 use tessera_bundle::Bundle;
 use tessera_bundle::dflash::DFlash;
 use tessera_engine::comm::Transport;
 use tessera_engine::sums::Sum;
 use tessera_engine::{
-    BatchDFlash, CostModel, Drafter, Engine, Place, PleStore, Recipe, Request, Settings, Sink,
-    SpecLen, SpecStats, Speculate, Steps,
+    BatchDFlash, CostModel, Drafter, Engine, ModeTokens, Place, PleStore, Recipe, Request,
+    Settings, Sink, SpecLen, SpecStats, Speculate, Steps,
 };
 use tessera_tasks::{Generate, Steer};
 
@@ -292,6 +293,39 @@ pub(super) fn drive_batch(
     Ok(())
 }
 
+/// Collects backtick and tool-call marker tokens for adaptive mode tracking.
+fn mode_tokens(generate: &Generate) -> ModeTokens {
+    let tok = &generate.tokenizer;
+    let mut backticks = HashMap::new();
+    for id in tok.matching(|t| t.contains('`')) {
+        backticks.insert(id, tok.decode(&[id]));
+    }
+    let mut tool_open = Vec::new();
+    let mut tool_close = Vec::new();
+    if let Some(resp) = &generate.response {
+        let m = resp.markers();
+        for s in m.call_open {
+            if let Some(id) = tok.id(s.trim()) {
+                tool_open.push(id);
+            }
+        }
+        for s in m.call_close {
+            if let Some(id) = tok.id(s.trim()) {
+                tool_close.push(id);
+            }
+        }
+    }
+    tool_open.sort_unstable();
+    tool_open.dedup();
+    tool_close.sort_unstable();
+    tool_close.dedup();
+    ModeTokens {
+        backticks,
+        tool_open,
+        tool_close,
+    }
+}
+
 /// Runs continuous-batching DFlash decoding across many slots.
 fn serve_batch(
     load: &Load,
@@ -301,9 +335,13 @@ fn serve_batch(
     sl: SpecLen,
     kv_on: bool,
 ) -> Result<(), String> {
+    let adaptive = sl.is_adaptive();
     let mut batch = BatchDFlash::new(engine, drafter)
         .map_err(|e| e.to_string())?
         .with_spec_len(sl);
+    if adaptive {
+        batch = batch.with_mode_tokens(mode_tokens(&generate));
+    }
     if let Some(rows) = load.options.max_batch_rows {
         batch = batch.with_prefill_chunk(rows);
     }

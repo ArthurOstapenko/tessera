@@ -6,7 +6,7 @@ use crate::sample::{Sampler, Sampling};
 use crate::{Allowed, Edit, Engine, Error, Head, Hooks, Row};
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::{Rules, TapsBuf, VerifyOut};
-use tessera_graph::Role;
+use tessera_graph::{DimName, Role};
 use tessera_lower::{Slot, Wants};
 use tessera_run::{Error as RunError, Profile, Run};
 
@@ -221,6 +221,19 @@ impl Hooks for Engine {
             return Err(Error::Stateful);
         }
         self.taps.ok_or(Error::Taps)
+    }
+
+    fn moe_shape(&self) -> Option<(usize, usize)> {
+        let mut experts = None;
+        let mut top_k = None;
+        for d in &self.graph.dims {
+            if d.name == DimName::Experts {
+                experts = Some(d.size.max() as usize);
+            } else if d.name == DimName::TopK {
+                top_k = Some(d.size.max() as usize);
+            }
+        }
+        Some((experts?, top_k?))
     }
 
     fn rank(&self) -> Option<u32> {

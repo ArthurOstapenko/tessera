@@ -89,7 +89,7 @@ fn with_tp_batch<R>(
     ctx: usize,
     seeds: (u64, u64),
     chunk: Option<usize>,
-    reuse: bool,
+    (reuse, adaptive): (bool, bool),
     lead: impl FnOnce(&mut BatchDFlash<'_>) -> R,
 ) -> R {
     let settings = host_settings();
@@ -105,6 +105,12 @@ fn with_tp_batch<R>(
             (Box::new(s1), c1),
         );
         let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
+        if adaptive {
+            batch = batch.with_spec_len(tessera_engine::SpecLen::adaptive(
+                3,
+                tessera_engine::CostModel::dflash(),
+            ));
+        }
         if let Some(c) = chunk {
             batch = batch.with_prefill_chunk(c);
         }
@@ -123,6 +129,12 @@ fn with_tp_batch<R>(
     );
     let out = {
         let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
+        if adaptive {
+            batch = batch.with_spec_len(tessera_engine::SpecLen::adaptive(
+                3,
+                tessera_engine::CostModel::dflash(),
+            ));
+        }
         if let Some(c) = chunk {
             batch = batch.with_prefill_chunk(c);
         }

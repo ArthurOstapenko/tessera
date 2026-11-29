@@ -35,26 +35,28 @@ fn batch_dflash_tp() {
     let dw = weights(&d_graph, &mut Noise(101));
     let prompts: &[(&[u32], usize)] = &[(&[2, 5, 1, 4], 6), (&[6, 3, 2], 5), (&[1, 7, 3, 5, 2], 4)];
     let want = run_solo_refs(&t_graph, &d_graph, &tw, &dw, 24, &settings, prompts);
-    let got = with_tp_batch(
-        (&t_graph, &d_graph),
-        24,
-        (97, 101),
-        Some(3),
-        false,
-        |batch| {
-            let mut rxs = Vec::new();
-            for &(p, max) in prompts {
-                let (tx, rx) = std::sync::mpsc::channel();
-                batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
-                rxs.push(rx);
-            }
-            while batch.step().unwrap() {}
-            rxs.into_iter()
-                .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
-                .collect::<Vec<_>>()
-        },
-    );
-    assert_eq!(got, want);
+    for adaptive in [false, true] {
+        let got = with_tp_batch(
+            (&t_graph, &d_graph),
+            24,
+            (97, 101),
+            Some(3),
+            (false, adaptive),
+            |batch| {
+                let mut rxs = Vec::new();
+                for &(p, max) in prompts {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
+                    rxs.push(rx);
+                }
+                while batch.step().unwrap() {}
+                rxs.into_iter()
+                    .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
+                    .collect::<Vec<_>>()
+            },
+        );
+        assert_eq!(got, want);
+    }
 }
 
 #[test]
@@ -84,7 +86,7 @@ fn batch_dflash_reuses_prefix() {
         48,
         (103, 107),
         Some(6),
-        true,
+        (true, false),
         |batch| run_reuse_seq(batch, prompts),
     );
     assert_eq!(got, want);
@@ -127,18 +129,25 @@ fn dflash_sampling_seeded() {
     assert_eq!(a, run_solo(sampled));
     assert_eq!(a.len(), 8);
     // BatchDFlash with 2-rank TP agrees with single-rank sampled output.
-    let got_tp = with_tp_batch((&t_graph, &d_graph), 24, (113, 127), None, false, |batch| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        batch.submit(
-            Request {
-                sampling: sampled,
-                ..req(&prompt, 8)
-            },
-            Box::new(move |e| tx.send(e).is_ok()),
-        );
-        while batch.step().unwrap() {}
-        collect_ids(&rx.try_iter().collect::<Vec<_>>())
-    });
+    let got_tp = with_tp_batch(
+        (&t_graph, &d_graph),
+        24,
+        (113, 127),
+        None,
+        (false, false),
+        |batch| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            batch.submit(
+                Request {
+                    sampling: sampled,
+                    ..req(&prompt, 8)
+                },
+                Box::new(move |e| tx.send(e).is_ok()),
+            );
+            while batch.step().unwrap() {}
+            collect_ids(&rx.try_iter().collect::<Vec<_>>())
+        },
+    );
     assert_eq!(got_tp, a);
 }
 
@@ -243,7 +252,7 @@ fn batch_dflash_packs_prefill() {
         32,
         (131, 137),
         Some(10),
-        false,
+        (false, false),
         run_sampled,
     );
     assert_eq!(got_tp, want_sampled);

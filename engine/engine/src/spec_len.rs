@@ -5,6 +5,8 @@ use tessera_engine_comm::{Reader, Writer};
 
 mod length;
 
+pub use tessera_engine_hooks::adaptive::ModeTokens;
+
 /// Speculative decoding telemetry for one generation call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpecStats {
