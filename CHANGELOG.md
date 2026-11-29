@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.4.10](https://github.com/kindlingai/tessera/compare/v0.4.9...v0.4.10) (2026-11-29)
+
+
+### Features
+
+* **engine:** show kernel compile progress while building plans ([#1176](https://github.com/kindlingai/tessera/issues/1176)) ([26d3865](https://github.com/kindlingai/tessera/commit/26d38653e10a89b4d8c8987aa114378d2b237fb1))
+* **models:** shard rotated DFlash/DFlash2 linear weights across TP ranks ([#1180](https://github.com/kindlingai/tessera/issues/1180)) ([bd997e8](https://github.com/kindlingai/tessera/commit/bd997e866f7fcf0ae9bbed975029092b7d9f8f06))
+* **qwen4_exp:** shard GatedDeltaNet projections and conv1d across TP ranks ([#1181](https://github.com/kindlingai/tessera/issues/1181)) ([aa9353e](https://github.com/kindlingai/tessera/commit/aa9353e6e3ea590523331b353f692d9198c94900))
+
+
+### Bug Fixes
+
+* **cli:** keep progress lines separate and show the router step ([#1177](https://github.com/kindlingai/tessera/issues/1177)) ([db80f8a](https://github.com/kindlingai/tessera/commit/db80f8adb1b4e0c711ce93c37644e77e498a42d3))
+* **gpukit:** search CUDA_HOME and toolkit target folders for NVRTC ([#1173](https://github.com/kindlingai/tessera/issues/1173)) ([81c906e](https://github.com/kindlingai/tessera/commit/81c906e421fbd73e065f9baf0719b1318ffdc1f5))
+
+
+### Performance
+
+* **cli:** skip plan warming for one-shot model loads ([#1175](https://github.com/kindlingai/tessera/issues/1175)) ([f0aa145](https://github.com/kindlingai/tessera/commit/f0aa1457a89a7d660dda3dacf4e174d326b8e27c))
+* **comm,arx:** keep decode proxy awake and drop unused sys fences ([#1183](https://github.com/kindlingai/tessera/issues/1183)) ([56945a3](https://github.com/kindlingai/tessera/commit/56945a38c66d947d37f4031813f0360c7ca8f2e8))
+* **device-linear:** fuse split-K trellis reduction into dtr kernels ([#1184](https://github.com/kindlingai/tessera/issues/1184)) ([8f5876c](https://github.com/kindlingai/tessera/commit/8f5876c17a824ee3a601676d060a8c8617358bde))
+* **device-linear:** raise MXFP8 r8 launch bounds from 4 to 5 CTAs/SM ([#1165](https://github.com/kindlingai/tessera/issues/1165)) ([a05b074](https://github.com/kindlingai/tessera/commit/a05b0747e003cbece0dcb7e88ad14f1731291097))
+* **glm53-moe:** prefetch router weights with L2 eviction and redux top-k ([#1182](https://github.com/kindlingai/tessera/issues/1182)) ([de01215](https://github.com/kindlingai/tessera/commit/de01215d9201273c463105472f6ca9c0f218c62b))
+* **graph:** allow Op::Mean over non-owned axes under own_rows ([#1171](https://github.com/kindlingai/tessera/issues/1171)) ([f14fc39](https://github.com/kindlingai/tessera/commit/f14fc39568ba9863315eddac08c32e1005248e5e))
+* **kernels:** tile unaligned contiguous strided views across 4x32 lanes ([#1185](https://github.com/kindlingai/tessera/issues/1185)) ([d06f944](https://github.com/kindlingai/tessera/commit/d06f94474d89fb2457e443268f82a11377ab4c92))
+* **metal-linear:** fuse small-M dual-projection residual gate in tiled_metal ([#1179](https://github.com/kindlingai/tessera/issues/1179)) ([6fdbe9f](https://github.com/kindlingai/tessera/commit/6fdbe9f497436a835003b4d0f5aafc1bdd8d70c4))
+* **rocm-linear:** fuse sigmoid-mul and sigmoid/tanh epilogues in rocm_gemv and rocm_mm ([#1168](https://github.com/kindlingai/tessera/issues/1168)) ([1b6fdd3](https://github.com/kindlingai/tessera/commit/1b6fdd3021eb8974bc346428bab2d4d9f335f497))
+* **rocm-linear:** use native wmma_bf16 and double-buffered swizzled LDS in rocm_mm_bf16 ([#1068](https://github.com/kindlingai/tessera/issues/1068)) ([ac92728](https://github.com/kindlingai/tessera/commit/ac92728023dd2986a62a93ff12c7864cf4555839))
+* **sim:** add calibrated Radeon 8060S gfx1151 chip profile and ROCm generic fit ([#1070](https://github.com/kindlingai/tessera/issues/1070)) ([2d7d11f](https://github.com/kindlingai/tessera/commit/2d7d11fa22695af1e7c6ba7190f4e1e0e9480f2a))
+
 ## [0.4.9](https://github.com/kindlingai/tessera/compare/v0.4.8...v0.4.9) (2026-11-29)
 
 
