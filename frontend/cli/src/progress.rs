@@ -62,15 +62,13 @@ fn finished(event: &Event, took: f64) -> String {
     }
 }
 
-/// Top step, then newest children until one has a total.
+/// Top step, then its newest child at each level.
 pub(crate) fn line(steps: &[Event]) -> (String, Option<f64>) {
     let Some(mut at) = steps.iter().find(|s| s.parent.is_none()) else {
         return (String::new(), None);
     };
     let mut names = vec![at.name.to_string()];
-    while at.total.is_none()
-        && let Some(child) = steps.iter().rev().find(|s| s.parent == Some(at.id))
-    {
+    while let Some(child) = steps.iter().rev().find(|s| s.parent == Some(at.id)) {
         at = child;
         names.push(at.name.to_string());
     }

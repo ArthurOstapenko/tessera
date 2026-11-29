@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use tessera_codegen::Precision;
+use tessera_engine_settings::progress::Progress;
 use tessera_engine_settings::{Memory, Reads};
 use tessera_gpukit::Platform;
 use tessera_graph::DimName;
@@ -43,6 +44,8 @@ pub struct Base {
     pub reads: Reads,
     /// Alternate-plan whole weight slots filled alongside the base plan.
     pub extra_weights: Vec<Loaded>,
+    /// Where kernel compiles report while a plan builds.
+    pub building: Progress,
 }
 
 impl Base {

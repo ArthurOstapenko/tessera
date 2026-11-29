@@ -116,13 +116,26 @@ impl Progress {
         }
     }
 
+    /// The same sink, with new steps at the top.
+    pub fn root(&self) -> Self {
+        Self {
+            to: self.to.clone(),
+            parent: None,
+        }
+    }
+
+    /// Whether anything takes the events.
+    pub fn listening(&self) -> bool {
+        self.to.is_some()
+    }
+
     /// Starts a step under this one's parent.
     pub fn step(&self, name: impl Into<Arc<str>>, unit: Unit, total: Option<u64>) -> Step {
         let step = Step {
             to: self.to.clone(),
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             parent: self.parent,
-            name: name.into(),
+            name: Mutex::new(name.into()),
             unit,
             done: AtomicU64::new(0),
             total: AtomicU64::new(total.unwrap_or(UNKNOWN)),
@@ -139,7 +152,7 @@ pub struct Step {
     to: Option<Arc<dyn Report>>,
     id: u64,
     parent: Option<u64>,
-    name: Arc<str>,
+    name: Mutex<Arc<str>>,
     unit: Unit,
     done: AtomicU64,
     total: AtomicU64,
@@ -167,6 +180,13 @@ impl Step {
     pub fn advance(&self, n: u64) {
         self.done.fetch_add(n, Ordering::Relaxed);
         self.send(State::Move);
+    }
+
+    /// Names the step anew for the next events.
+    pub fn rename(&self, name: impl Into<Arc<str>>) {
+        if self.to.is_some() {
+            *self.name.lock().unwrap_or_else(|e| e.into_inner()) = name.into();
+        }
     }
 
     /// Sets the count.
@@ -215,7 +235,7 @@ impl Step {
         to.report(&Event {
             id: self.id,
             parent: self.parent,
-            name: self.name.clone(),
+            name: self.name.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             unit: self.unit,
             done: self.done.load(Ordering::Relaxed),
             total: (total != UNKNOWN).then_some(total),

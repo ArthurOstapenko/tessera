@@ -1,5 +1,6 @@
 //! Atomic on-disk cache for compiled PTX and HSACO images.
 
+use std::cell::Cell;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,15 @@ const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 const VERSION: &[u8] = b"tessera-rtc-v2";
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static HITS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Images this thread loaded from the disk cache so far.
+pub fn disk_hits() -> u64 {
+    HITS.with(Cell::get)
+}
+
 static CURRENT: Mutex<Option<DiskCache>> = Mutex::new(None);
 
 /// Disk directory and extra flags for runtime kernel compiles.
@@ -131,6 +141,7 @@ impl DiskCache {
             && let Ok(bytes) = std::fs::read(at)
             && !bytes.is_empty()
         {
+            HITS.with(|h| h.set(h.get() + 1));
             return Ok(bytes);
         }
         let mut opts: Vec<&str> = Vec::with_capacity(input.base.len() + self.flags.len());

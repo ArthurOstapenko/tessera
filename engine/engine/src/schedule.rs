@@ -9,6 +9,7 @@ use crate::{
     Allowed, Engine, Error, Event, Hooks, Launch, Reason, Request, Row, Sink, ends, launch_of,
 };
 use std::collections::VecDeque;
+use tessera_engine_settings::progress::Progress;
 use tessera_graph::DimName::{Context, Segments};
 use tessera_graph::Role;
 use tessera_lower::{Report, Wants};
@@ -265,6 +266,11 @@ impl Engine {
             device: &self.device,
         };
         Ok(view.explain(&mut self.plans, launch)?.report)
+    }
+
+    /// Where kernel compiles report while plans build.
+    pub fn building(&mut self, progress: Progress) {
+        self.runner.base_mut().building = progress;
     }
 
     /// Lowers and compiles plans for `rows` rows.

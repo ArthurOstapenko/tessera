@@ -1,9 +1,11 @@
 //! Plan switching: cached tables, binding, and kernel compilation.
 
 use super::Runner;
+use super::tally::Tally;
 use crate::cache::Prepared;
 use crate::marks;
 use crate::paged;
+use std::cell::Cell;
 use std::time::Instant;
 use tessera_gpukit::device::{Device, cached_prefixed, cached_source};
 use tessera_gpukit::launch::Launch;
@@ -237,19 +239,28 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         let mut kernels = Vec::with_capacity(plan.steps.len());
         let mut waits = Vec::with_capacity(plan.steps.len());
+        let mut tally = Tally::new(&self.base.building, plan.steps.len());
         for step in &plan.steps {
+            let built = Cell::new(false);
             let fixed = |text: &'static str, entry: &'static str| -> Result<_, Error> {
+                built.set(true);
                 match text.contains("TS_MARK") {
                     true => Ok(cached_prefixed::<D>(marks::OFF, text, entry)?),
                     false => Ok(cached_source::<D>(text, entry)?),
                 }
             };
-            let made = |s: &str, e: &str| -> Result<_, Error> { Ok(ctx.compile(s, e)?) };
+            let made = |s: &str, e: &str| -> Result<_, Error> {
+                built.set(true);
+                Ok(ctx.compile(s, e)?)
+            };
+            let mark = tally.mark();
             // Generated kernels wait on `griddepcontrol`. Fixed ones do not.
             let (kernel, generated) = self.compiled.get(step, D::BACKEND, fixed, made)?;
+            tally.count(mark, built.get());
             kernels.push(kernel);
             waits.push(generated);
         }
+        tally.finish();
         if self.base.plan.id != plan.id {
             self.stash_plan(prev_bound, prev_ptrs, prev_gen, prev_beside);
         }

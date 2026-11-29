@@ -350,7 +350,8 @@ pub(super) fn check_lowering(
     let inner = warming.progress();
     for (kind, rows, prefill, context) in buckets {
         let label = format!("warm {kind} {rows}");
-        phase(&inner, label, |_| {
+        phase(&inner, label, |at| {
+            engine.building(at.clone());
             warm_bucket(
                 checking,
                 show,
@@ -363,6 +364,7 @@ pub(super) fn check_lowering(
         warming.advance(1);
     }
     warming.finish();
+    engine.building(o.progress.root());
     Ok(())
 }
 
@@ -467,6 +469,7 @@ impl Source<'_> {
         let mut engine = phase(progress, "compile", |_| {
             o.ranks.open(links, self.graph.clone(), o.max_model_len, at)
         })?;
+        engine.building(progress.root());
         if let Some(ple) = self.ple.clone() {
             let store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
             engine.set_ple(store);

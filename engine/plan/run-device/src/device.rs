@@ -27,6 +27,7 @@ use tessera_run::{Backed, Error, HostPool};
 use tessera_steps::hazard::Waves;
 
 mod replan;
+mod tally;
 mod timing;
 
 pub(crate) struct Runner<D: Device> {
