@@ -62,11 +62,13 @@ const MAX_THREADS: u32 = 256;
 pub(crate) const CROSS: [usize; 2] = [CROSSOVER, SCATTER_CROSSOVER];
 
 tessera_lower::knob!("p2p_sum", "threads", 32, 1024);
-tessera_lower::knob!("p2p_sum", "grid", 1, 64);
+tessera_lower::knob!("p2p_sum", "grid", 1, 128);
 tessera_lower::knob!("p2p_sum", "min_blocks", 1, 16);
 tessera_lower::knob!("p2p_sum", "crossover", 0, MAX_BYTES as u64);
 tessera_lower::knob!("p2p_sum", "scatter_crossover", 0, MAX_BYTES as u64);
 pub(crate) const LARGE_GRID: u32 = 16;
+const COLLECT_GRID_MAX: u32 = 64;
+const COLLECT_GRID_BYTES: usize = 1 << 20;
 /// Ranks may still load when the first sum starts.
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -191,6 +193,7 @@ pub struct P2p<D: Device> {
     ranks: u32,
     threads: u32,
     large_grid: u32,
+    collect_grid: u32,
     cross: [usize; 2],
     timeout_ticks: u64,
     schedule: Schedule,
@@ -258,9 +261,11 @@ where
             .map_or(MAX_THREADS, |t| t as u32);
         let limit = ctx.platform().limits.group_threads as u32;
         let threads = (limit.min(most) & !31).max(32);
-        let large_grid = knobs
-            .get("p2p_sum", "grid")
-            .map_or(LARGE_GRID, |g| g as u32);
+        let units = (ctx.platform().units as u32).max(1);
+        let grid_knob = knobs.get("p2p_sum", "grid").map(|g| (g as u32).min(units));
+        let large_grid = grid_knob.unwrap_or(LARGE_GRID.min(units));
+        let collect_grid =
+            grid_knob.unwrap_or((units / 2).clamp(LARGE_GRID, COLLECT_GRID_MAX).min(units));
         let cross = [
             knobs.get("p2p_sum", "crossover").unwrap_or(CROSS[0]),
             knobs
@@ -324,7 +329,9 @@ where
         }
         let areas = DeviceBuffer::alloc(ctx, size_of_val(&table))?;
         areas.write_bytes(bytes_of(&table))?;
-        let counters = DeviceBuffer::alloc(ctx, RING * CNT_STRIDE * size_of::<u32>())?;
+        let counters_bytes =
+            RING * CNT_STRIDE * size_of::<u32>() + RING * MAX_RANKS * size_of::<u64>();
+        let counters = DeviceBuffer::alloc(ctx, counters_bytes)?;
         counters.zero()?;
         let fault = DeviceBuffer::alloc(ctx, size_of::<u32>())?;
         fault.zero()?;
@@ -360,6 +367,7 @@ where
             ranks,
             threads,
             large_grid,
+            collect_grid,
             cross,
             timeout_ticks,
             schedule: Schedule::Auto,
@@ -466,7 +474,12 @@ where
             && u64::from(start) == u64::from(self.rank) * u64::from(len)
             && u64::from(len) * u64::from(self.ranks) == u64::from(total);
         let bytes = if even { len as usize } else { total as usize } * 4;
-        let (sched, grid, mut args) = self.prepare(bytes, from, to, Some(self.large_grid))?;
+        let grid_hint = if bytes >= COLLECT_GRID_BYTES {
+            self.collect_grid
+        } else {
+            self.large_grid
+        };
+        let (sched, grid, mut args) = self.prepare(bytes, from, to, Some(grid_hint))?;
         args.u32(start).u32(len).u32(total);
         let kernel = match wire {
             DType::Bf16 => &self.rs_bf16_kernel,
@@ -486,7 +499,12 @@ where
         wire: DType,
     ) -> Result<(), Error> {
         let (start, part, limit) = slice;
-        let (sched, grid, mut args) = self.prepare(bytes, from, to, Some(self.large_grid))?;
+        let grid_hint = if bytes >= COLLECT_GRID_BYTES {
+            self.collect_grid
+        } else {
+            self.large_grid
+        };
+        let (sched, grid, mut args) = self.prepare(bytes, from, to, Some(grid_hint))?;
         args.u32(start).u32(part).u32(limit);
         let kernel = match wire {
             DType::Bf16 => &self.gather_rows_bf16_kernel,

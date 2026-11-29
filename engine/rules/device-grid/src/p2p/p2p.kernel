@@ -202,6 +202,29 @@ TESSERA_FN bool last_cta(u32* cnt) {
     return is_last != 0;
 }
 
+TESSERA_FN u64* barrier_gen(u32* counters, u64 seq, u32 k) {
+    u64* base = reinterpret_cast<u64*>(counters + RING * CNT_STRIDE);
+    return base + u32(seq & (RING - 1u)) * MAX_RANKS + k;
+}
+
+// Local-GPU CTA barrier separating single-peer P2P write phases.
+TESSERA_FN void local_grid_barrier(u32* bar, u64* gen, u64 seq) {
+    if (prim::blocks() <= 1u) return;
+    prim::block_sync();
+    if (prim::leader_thread()) {
+        u32 prev = prim::fetch_add_gpu(bar, 1u);
+        if (prev + 1u == prim::blocks()) {
+            prim::store_relaxed_gpu(bar, 0u);
+            prim::store_release_gpu64(gen, seq);
+        } else {
+            while (prim::load_acquire_gpu64(gen) < seq) {
+                prim::pause();
+            }
+        }
+    }
+    prim::block_sync();
+}
+
 template <Wire W>
 TESSERA_FN uint2 pack_wire4(float4 v) {
     return (W == Wire::Bf16) ? pack_bf16x4(v) : pack_fp16x4(v);
@@ -272,22 +295,46 @@ TESSERA_FN void sum_fp8_blk(u64 mine, u64 seq, u32 me, u32 nr, const float* src,
 }
 
 template <Wire W>
-TESSERA_FN void sum_slice(const u64* areas, u64 seq, u32 me, u32 nr, const float* src, float* dst,
-                          u32 n, u32 lo4, u32 hi4, bool aligned_src, bool aligned_dst) {
-    u64 mine = areas[me];
+TESSERA_FN void sum_mask(u64 mine, u64 seq, u32 me, u32 nr, u32 mask, bool init, const float* src,
+                         float* dst, u32 n, u32 lo4, u32 hi4, bool aligned_src, bool aligned_dst) {
     if constexpr (W == Wire::Fp8) {
         for (u32 b = (lo4 >> 2) + threadIdx.x; b < (hi4 >> 2); b += blockDim.x) {
-            float4 a0, a1, a2, a3;
-            sum_fp8_blk(mine, seq, me, nr, src, b, aligned_src, a0, a1, a2, a3);
+            float4 a0, a1, a2, a3, v0, v1, v2, v3;
+            if (init) {
+                a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                a1 = a0;
+                a2 = a0;
+                a3 = a0;
+            } else {
+                load_blk4(dst, b, aligned_dst, a0, a1, a2, a3);
+            }
+            for (u32 r = 0u; r < nr; r++) {
+                if (r == me) {
+                    if (!init) continue;
+                    load_blk4(src, b, aligned_src, v0, v1, v2, v3);
+                    unpack_fp8_blk(pack_fp8_blk(v0, v1, v2, v3), v0, v1, v2, v3);
+                } else if (mask & (1u << r)) {
+                    unpack_fp8_blk(load_fp8_blk(mine + slot_off(seq, r, nr), b), v0, v1, v2, v3);
+                } else {
+                    continue;
+                }
+                a0 = add4(a0, v0);
+                a1 = add4(a1, v1);
+                a2 = add4(a2, v2);
+                a3 = add4(a3, v3);
+            }
             store_blk4(dst, b, aligned_dst, a0, a1, a2, a3);
         }
     } else {
         for (u32 j = lo4 + threadIdx.x; j < hi4; j += blockDim.x) {
-            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            for (u32 r = 0; r < nr; r++) {
-                float4 v = (r == me) ? round_wire4<W>(load_vec4(src, j, aligned_src))
-                                     : load_peer4<W>(mine + slot_off(seq, r, nr), j);
-                acc = add4(acc, v);
+            float4 acc = init ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+                              : load_vec4(dst, j, aligned_dst);
+            for (u32 r = 0u; r < nr; r++) {
+                if (r == me) {
+                    if (init) acc = add4(acc, round_wire4<W>(load_vec4(src, j, aligned_src)));
+                } else if (mask & (1u << r)) {
+                    acc = add4(acc, load_peer4<W>(mine + slot_off(seq, r, nr), j));
+                }
             }
             store_out4(dst, j, acc, aligned_dst);
         }
@@ -296,14 +343,25 @@ TESSERA_FN void sum_slice(const u64* areas, u64 seq, u32 me, u32 nr, const float
         u32 base = tail_base<W>(n);
         if (threadIdx.x < n - base) {
             u32 idx = base + threadIdx.x;
-            float acc = 0.0f;
-            for (u32 r = 0; r < nr; r++) {
-                const float* peer = tail_floats<W>(mine + slot_off(seq, r, nr), base);
-                acc += (r == me) ? round_wire<W>(src[idx]) : prim::load_fresh(peer + threadIdx.x);
+            float acc = init ? 0.0f : dst[idx];
+            for (u32 r = 0u; r < nr; r++) {
+                if (r == me) {
+                    if (init) acc += round_wire<W>(src[idx]);
+                } else if (mask & (1u << r)) {
+                    const float* peer = tail_floats<W>(mine + slot_off(seq, r, nr), base);
+                    acc += prim::load_fresh(peer + threadIdx.x);
+                }
             }
             dst[idx] = acc;
         }
     }
+}
+
+template <Wire W>
+TESSERA_FN void sum_slice(const u64* areas, u64 seq, u32 me, u32 nr, const float* src, float* dst,
+                          u32 n, u32 lo4, u32 hi4, bool aligned_src, bool aligned_dst) {
+    sum_mask<W>(areas[me], seq, me, nr, (1u << nr) - 1u, true, src, dst, n, lo4, hi4, aligned_src,
+                aligned_dst);
 }
 
 template <Wire W, bool WRITE_REMOTE>
