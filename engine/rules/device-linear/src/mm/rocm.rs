@@ -1,12 +1,10 @@
 //! RDNA 3/3.5 ROCm WMMA GEMM rule.
 
 use super::mm_draft;
-use crate::epi::{
-    MatmulBase, MmDims, check_mm_base, epi_accepts, has_bias2, has_other, match_epi_site,
-    pick_divisor, push_epi_reads, rocm_o_bf16,
-};
+use crate::epi::{epi_accepts, has_bias2, has_other, pick_divisor, push_epi_reads, rocm_o_bf16};
 use crate::{THREADS, f32_only, rocm_needs, rocm_rule, weight_x_accepts};
 use tessera_graph::Order;
+use tessera_linear::{MatmulBase, MmDims, check_mm_base, match_epi_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Source, Step, T, Tree};
 

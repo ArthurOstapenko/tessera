@@ -2,9 +2,10 @@
 
 use super::prep_fuse::{PrepCfg, plan_trellis_pre};
 use super::{TrellisMma, TrellisPreMma, TrellisReduce};
-use crate::epi::{match_epi_site, pick_divisor};
+use crate::epi::pick_divisor;
 use crate::{BLOCK, THREADS, rocm_needs, rocm_rule};
 use tessera_linear::Dense;
+use tessera_linear::match_epi_site;
 use tessera_lower::{Draft, Needs, T, Tree};
 
 const ROCM_TRELLIS: &str = include_str!("rocm.cu");

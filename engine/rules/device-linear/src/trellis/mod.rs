@@ -8,13 +8,14 @@ mod prep_fuse_test;
 mod reduce;
 mod rocm;
 
-use crate::epi::{Epi, match_cuda_site, pick_divisor};
+use crate::epi::pick_divisor;
 use crate::{BLOCK, cuda_needs, cuda_rule, io_defs};
 pub(crate) use mma::{TrellisMma, TrellisPreMma};
 pub(crate) use reduce::{TrellisPrep, TrellisRedEpi, TrellisReduce};
 #[cfg(test)]
 pub(crate) use rocm::rocm_trellis_source;
 use tessera_linear::Dense;
+use tessera_linear::{Epi, match_cuda_site};
 use tessera_lower::{Compute, Draft, Needs, T, Tree};
 
 const TRELLIS: &str = include_str!("mma.cu");

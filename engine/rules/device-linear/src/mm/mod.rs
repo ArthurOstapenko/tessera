@@ -1,10 +1,10 @@
 //! Streaming BF16 and MXFP8 Tensor-Core small-batch matmul rule.
 
 use crate::epi::{
-    Epi, MatmulBase, MmDims, check_mm_base_with, epi_accepts, has_bias2, has_other,
-    match_cuda_site, match_mm_site, pick_divisor, push_epi_reads, r64_ks, rocm_o_bf16,
+    epi_accepts, has_bias2, has_other, pick_divisor, push_epi_reads, r64_ks, rocm_o_bf16,
 };
 use crate::{Backend, f32_only, io_defs, needs, rocm_needs, weight_x_accepts, x_accepts};
+use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_cuda_site, match_mm_site};
 mod mx8;
 mod norm;
 mod rocm;

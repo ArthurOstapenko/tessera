@@ -5,10 +5,10 @@ use super::{
     TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dtr_needs, dtr_pre_tile,
     prefill_dtr_defs,
 };
-use crate::epi::{Epi, is_io, match_cuda_site, match_epi_site};
 use crate::{BLOCK, THREADS, f32_only, rocm_needs, x_accepts};
 use tessera_graph::{Order, Stage};
 use tessera_linear::Dense;
+use tessera_linear::{Epi, is_io, match_cuda_site, match_epi_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term, Tree};
 
