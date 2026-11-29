@@ -311,6 +311,61 @@ impl Engine {
         (0..self.ranks).all(|r| r == self.rank || self.arrived(r, seq))
     }
 
+    /// Writes a region slice on one lane, then flags `seq`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn post_lane(
+        &mut self,
+        channel: usize,
+        lane: usize,
+        from: (usize, usize),
+        total: usize,
+        slot: usize,
+        source: u32,
+        seq: u64,
+    ) -> Result<(), Error> {
+        let (which, at) = from;
+        let region = &self.regions[which];
+        let c = &self.wiring.channels[channel];
+        let peer = &self.peers[c.peer as usize];
+        let link = &mut self.links[channel][lane];
+        let far = &peer.channels[c.meets][lane];
+        let lkey = unsafe { (*self.opened[link.port].mrs[which]).lkey };
+        let mut data = Sge {
+            addr: region.at(at) as u64,
+            length: total as u32,
+            lkey,
+        };
+        let to = peer.regions[RECV] + slot as u64;
+        let mut write = SendWr::write(&mut data, to, far.rkeys[RECV], 0);
+        let mut seq_word = seq;
+        let mut word = Sge {
+            addr: &mut seq_word as *mut u64 as u64,
+            length: 8,
+            lkey: 0,
+        };
+        link.posted += 1;
+        let mut bits = ibv::SEND_INLINE;
+        if link.posted.is_multiple_of(32) {
+            bits |= ibv::SEND_SIGNALED;
+        }
+        let flag_at = source as usize * self.lanes + lane;
+        let to = peer.regions[FLAGS] + 8 * flag_at as u64;
+        let mut flag = SendWr::write(&mut word, to, far.rkeys[FLAGS], bits);
+        let head = match total {
+            0 => &mut flag,
+            _ => {
+                write.next = &mut flag;
+                &mut write
+            }
+        };
+        let e = unsafe { self.lib.post_send(link.qp, head) };
+        if e != 0 {
+            let why = std::io::Error::from_raw_os_error(e);
+            return Err(Error::Link(format!("post to rank {}: {why}", c.peer)));
+        }
+        Ok(())
+    }
+
     /// Writes a region's bytes to the peer, then flags `seq`.
     pub(crate) fn post(
         &mut self,
@@ -322,46 +377,16 @@ impl Engine {
         seq: u64,
     ) -> Result<(), Error> {
         let (which, at) = from;
-        let region = &self.regions[which];
-        let c = &self.wiring.channels[channel];
-        let peer = &self.peers[c.peer as usize];
         for (lane, (start, len)) in parts(total, self.lanes).enumerate() {
-            let link = &mut self.links[channel][lane];
-            let far = &peer.channels[c.meets][lane];
-            let lkey = unsafe { (*self.opened[link.port].mrs[which]).lkey };
-            let mut data = Sge {
-                addr: region.at(at + start) as u64,
-                length: len as u32,
-                lkey,
-            };
-            let to = peer.regions[RECV] + (slot + start) as u64;
-            let mut write = SendWr::write(&mut data, to, far.rkeys[RECV], 0);
-            let mut seq_word = seq;
-            let mut word = Sge {
-                addr: &mut seq_word as *mut u64 as u64,
-                length: 8,
-                lkey: 0,
-            };
-            link.posted += 1;
-            let mut bits = ibv::SEND_INLINE;
-            if link.posted.is_multiple_of(32) {
-                bits |= ibv::SEND_SIGNALED;
-            }
-            let flag_at = source as usize * self.lanes + lane;
-            let to = peer.regions[FLAGS] + 8 * flag_at as u64;
-            let mut flag = SendWr::write(&mut word, to, far.rkeys[FLAGS], bits);
-            let head = match len {
-                0 => &mut flag,
-                _ => {
-                    write.next = &mut flag;
-                    &mut write
-                }
-            };
-            let e = unsafe { self.lib.post_send(link.qp, head) };
-            if e != 0 {
-                let why = std::io::Error::from_raw_os_error(e);
-                return Err(Error::Link(format!("post to rank {}: {why}", c.peer)));
-            }
+            self.post_lane(
+                channel,
+                lane,
+                (which, at + start),
+                len,
+                slot + start,
+                source,
+                seq,
+            )?;
         }
         Ok(())
     }

@@ -16,6 +16,12 @@ const SELF_COPY: &str = include_str!("self_copy.cuh");
 const THREADS: u32 = 256;
 /// Byte threshold switching from one-shot to two-shot RS/AG.
 const TWO_SHOT_BYTES: usize = 256 << 10;
+/// Single-lane threshold for small one-shot mesh sums.
+const SINGLE_LANE_BYTES: usize = 32 << 10;
+/// Single-CTA threshold for tiny one-shot sums.
+const SINGLE_CTA_BYTES: usize = 16 << 10;
+/// Flag bit in `lanes` arg selecting single-lane small-message send.
+const LANES_SINGLE_BIT: u32 = 1 << 16;
 /// Wire-byte threshold switching gather_rows to 8-piece pipelining.
 const PIPE_GATHER_BYTES: usize = 1 << 20;
 /// Ranks may still load when the first sum starts.
@@ -184,11 +190,15 @@ where
         args
     }
 
-    fn finish_args(&self, args: &mut KernelArgs) {
+    fn finish_args_with(&self, args: &mut KernelArgs, lanes: u32) {
         args.u32(self.mem.rank)
             .u32(self.mem.ranks)
-            .u32(self.mem.lanes)
+            .u32(lanes)
             .u64(self.timeout_ticks);
+    }
+
+    fn finish_args(&self, args: &mut KernelArgs) {
+        self.finish_args_with(args, self.mem.lanes);
     }
 
     fn grid(&self, blocks: u32, full: u32) -> u32 {
@@ -210,8 +220,19 @@ where
     ) -> Result<(), Error> {
         let mut args = self.base_args();
         args.u64(from).u64(to).u32(n);
-        self.finish_args(&mut args);
-        let grid = self.grid(n.div_ceil(pipe_step(wire)), self.max_grid_cap);
+        let wbytes = wire_bytes(wire, n as usize);
+        let single = !two && self.mem.mesh && self.mem.lanes > 1 && wbytes <= SINGLE_LANE_BYTES;
+        let lanes = if single {
+            self.mem.lanes | LANES_SINGLE_BIT
+        } else {
+            self.mem.lanes
+        };
+        self.finish_args_with(&mut args, lanes);
+        let grid = if !two && wbytes <= SINGLE_CTA_BYTES {
+            1
+        } else {
+            self.grid(n.div_ceil(pipe_step(wire)), self.max_grid_cap)
+        };
         let kernel = if two {
             &self.two[slot(wire)]
         } else {

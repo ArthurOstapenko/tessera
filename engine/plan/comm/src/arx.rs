@@ -27,6 +27,8 @@ const WORK_WORDS: usize = 7;
 
 /// Scatter piece op posted by the GPU.
 const MODE_SCATTER_PIECE: u64 = 3;
+/// Single-lane full send op for small mesh collectives.
+const MODE_FULL_SINGLE: u64 = 5;
 
 /// Flag value encoding matching arx.cu (`seq * 16 + piece + 1`).
 const FLAG_STRIDE: u64 = 16;
@@ -166,7 +168,12 @@ fn flag_val(seq: u64, piece: u64) -> u64 {
     seq * FLAG_STRIDE + piece + 1
 }
 
-fn post_work(engine: &mut Engine, sends: &[usize], base: usize) -> Result<(u64, usize), Error> {
+fn post_work(
+    engine: &mut Engine,
+    sends: &[usize],
+    base: usize,
+    poll: bool,
+) -> Result<(u64, usize), Error> {
     let w = |i: usize| engine.regions[3].word(base + i).load(Ordering::Relaxed);
     let op = w(0);
     let seq = w(1);
@@ -179,14 +186,24 @@ fn post_work(engine: &mut Engine, sends: &[usize], base: usize) -> Result<(u64, 
     let rank = engine.rank;
     let slot = engine.slot(par, rank) + lo;
     let flag = flag_val(seq, piece);
-    for &c in sends {
-        let src = match op == MODE_SCATTER_PIECE {
-            true => engine.wiring.channels[c].peer as usize * slice + lo,
-            false => lo,
-        };
-        engine.post(c, (0, par * SEND_BYTES + src), len, slot, rank, flag)?;
+    let count = sends.len();
+    for k in 0..count {
+        let c = sends[(k + rank as usize) % count];
+        let peer = engine.wiring.channels[c].peer as usize;
+        if op == MODE_FULL_SINGLE {
+            let lane = (rank as usize + peer) % engine.lanes;
+            engine.post_lane(c, lane, (0, par * SEND_BYTES + lo), len, slot, rank, flag)?;
+        } else {
+            let src = match op == MODE_SCATTER_PIECE {
+                true => peer * slice + lo,
+                false => lo,
+            };
+            engine.post(c, (0, par * SEND_BYTES + src), len, slot, rank, flag)?;
+        }
     }
-    engine.poll()?;
+    if poll {
+        engine.poll()?;
+    }
     Ok((seq, len))
 }
 
@@ -216,7 +233,7 @@ fn proxy_loop(engine: &mut Engine, mut pace: impl Pace) -> Result<(), Error> {
         if tag == ring_done + 1 {
             pace.worked();
             ring_done += 1;
-            let (w_seq, len) = post_work(engine, &sends, ring_base)?;
+            let (w_seq, len) = post_work(engine, &sends, ring_base, ring_done.is_multiple_of(16))?;
             own_bytes[(w_seq & 1) as usize] = len;
             seq = seq.max(w_seq);
             continue;
