@@ -214,9 +214,20 @@ pub enum Files {
 /// Safetensors files at least this large keep only their header.
 const LARGE: u64 = 16 << 20;
 
-/// Whether `files` keeps only the header of `name`.
+/// Whether `files` skips bulk bytes for `name`.
 fn header_only(files: Files, name: &str, size: u64) -> bool {
-    files == Files::Headers && name.ends_with(".safetensors") && size >= LARGE
+    files == Files::Headers
+        && (name.ends_with(".safetensors") || name.ends_with(".bin"))
+        && size >= LARGE
+}
+
+/// Sparse zero-filled placeholder of `size` bytes at `path`.
+fn make_sparse(path: &Path, size: u64) -> Result<(), Error> {
+    make_parent(path)?;
+    let part = part_of(path);
+    let file = std::fs::File::create(&part).map_err(io(&part))?;
+    file.set_len(size).map_err(io(&part))?;
+    std::fs::rename(&part, path).map_err(io(path))
 }
 
 /// `name`'s header at `path`, in a sparse file.
@@ -483,7 +494,12 @@ fn fetch_all(
     let next = AtomicUsize::new(0);
     let one = |name: &str, size: Option<u64>| match size {
         Some(size) if header_only(files, name, size) && !dir.join(name).is_file() => {
-            fetch_header((repo, commit, name), &dir.join(name), get.token, size)
+            let path = dir.join(name);
+            if name.ends_with(".bin") {
+                make_sparse(&path, size)
+            } else {
+                fetch_header((repo, commit, name), &path, get.token, size)
+            }
         }
         _ => fetch_file(repo, commit, name, dir, get, size),
     };
@@ -786,6 +802,7 @@ pub(crate) fn exlr8_files<'a>(
                 file.ends_with(".safetensors") && !TOWERS.iter().any(|t| file.starts_with(t))
             }
             Some(("manifests", file)) => file.ends_with(".json"),
+            Some(("engram", file)) => file.ends_with(".bin"),
             Some(("experts", file)) => {
                 file.ends_with(".index.safetensors")
                     || parse_expert(file).is_some_and(|(layer, k)| {

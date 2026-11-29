@@ -2,7 +2,7 @@
 
 use super::{Config, ROUTED_HIDDEN};
 use crate::shared::CalibTaps;
-use crate::shared::{Dense, ROTATION, Rotated, Swiglu, cat, part, swiglu_tapped};
+use crate::shared::{Dense, ROTATION, Swiglu, cat, part, swiglu_tapped};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, CalibTap, DimExpr, Embed, Linear, Linears, Model, Norm, PathSeg, Tensor, Vector, Weights,
@@ -86,7 +86,7 @@ pub struct RotatedLatent {
 }
 
 impl LatentExperts for RotatedLatent {
-    type Shared = Rotated;
+    type Shared = Linear;
 
     fn apply_routed(
         &self,

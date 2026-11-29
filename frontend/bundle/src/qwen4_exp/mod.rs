@@ -8,9 +8,9 @@ use serde::Deserialize;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use tessera_checkpoint::{Offer, Shards};
-use tessera_engine::PleConfig;
 use tessera_engine::qwen4_exp::{Config, Moe, RotatedMoe, program, stepper};
 use tessera_engine::qwen35::Mixing;
+use tessera_engine::{PleConfig, PleRowFormat, PleTable};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -229,15 +229,20 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
         }
         Ok(v)
     };
-    Ok(Some(PleConfig {
+    let format = fp8_scale.map_or(PleRowFormat::Bf16, PleRowFormat::Fp8);
+    let table = PleTable {
         path,
         data_offset,
-        fp8_scale,
-        eos_token: cfg.eos_token,
+        format,
         multipliers: read("layer_multipliers", ple.dilation as usize)?,
         offsets: read("ngram_heads_offsets", heads)?,
         vocab_sizes: read("ngram_heads_vocab_sizes", heads)?,
+        token_map: None,
+    };
+    Ok(Some(PleConfig::single(
+        table,
+        cfg.eos_token,
         row_dim,
-        cache_rows: PleConfig::DEFAULT_CACHE_ROWS,
-    }))
+        PleConfig::DEFAULT_CACHE_ROWS,
+    )))
 }

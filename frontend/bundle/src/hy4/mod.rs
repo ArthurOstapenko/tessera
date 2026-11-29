@@ -3,11 +3,15 @@
 #[cfg(test)]
 mod hy4_test;
 
+use crate::Weights;
 use crate::arch::{Arch, Ask, Built, Spot, arch, open_streamed, parse_keys, push_routed_mlp};
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_streamed};
+use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::error::Error;
 use tessera_engine::hy4::{Config, PlainLatent, RotatedLatent, program, stepper};
+use tessera_engine::{PleConfig, PleRowFormat, PleTable};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -21,6 +25,7 @@ arch!(
     step: step,
     forward: forward,
     part: part,
+    ple: ple,
 );
 
 const MLP: [(&str, &str); 3] = [
@@ -196,4 +201,181 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
         }
     }
     rules
+}
+
+/// Exact NumPy `SeedSequence` + `PCG64` (XSL-RR) odd hash multipliers.
+pub(crate) fn pcg64_odd_multipliers(seed: u64, count: usize, vocab_size: i64) -> Vec<i64> {
+    fn hashmix(mut value: u32, hash_const: &mut u32) -> u32 {
+        value ^= *hash_const;
+        *hash_const = hash_const.wrapping_mul(0x931e_8875);
+        value = value.wrapping_mul(*hash_const);
+        value ^ (value >> 16)
+    }
+    fn mix(x: u32, y: u32) -> u32 {
+        let r = 0xca01_f9dd_u32
+            .wrapping_mul(x)
+            .wrapping_sub(0x4973_f715_u32.wrapping_mul(y));
+        r ^ (r >> 16)
+    }
+    let ent = [seed as u32, (seed >> 32) as u32];
+    let n_ent = if ent[1] != 0 { 2 } else { 1 };
+    let mut pool = [0u32; 4];
+    let mut hc = 0x43b0_d7e5_u32;
+    for (i, slot) in pool.iter_mut().enumerate() {
+        *slot = hashmix(if i < n_ent { ent[i] } else { 0 }, &mut hc);
+    }
+    for i in 0..4 {
+        for j in 0..4 {
+            if i != j {
+                let mixed = hashmix(pool[i], &mut hc);
+                pool[j] = mix(pool[j], mixed);
+            }
+        }
+    }
+    let mut words = [0u32; 8];
+    let mut hc2 = 0x8b51_f9dd_u32;
+    for (i, w) in words.iter_mut().enumerate() {
+        let mut v = pool[i % 4] ^ hc2;
+        hc2 = hc2.wrapping_mul(0x58f3_8ded);
+        v = v.wrapping_mul(hc2);
+        *w = v ^ (v >> 16);
+    }
+    let w64 = |k: usize| u64::from(words[2 * k]) | (u64::from(words[2 * k + 1]) << 32);
+    let init_state = (u128::from(w64(0)) << 64) | u128::from(w64(1));
+    let init_seq = (u128::from(w64(2)) << 64) | u128::from(w64(3));
+    const MULT: u128 = (2_549_297_995_355_413_924_u128 << 64) | 4_865_540_595_714_422_341_u128;
+    let inc = (init_seq << 1) | 1;
+    let mut state = 0u128.wrapping_mul(MULT).wrapping_add(inc);
+    state = state.wrapping_add(init_state);
+    state = state.wrapping_mul(MULT).wrapping_add(inc);
+
+    let mut next_u64 = || -> u64 {
+        state = state.wrapping_mul(MULT).wrapping_add(inc);
+        let x = ((state >> 64) as u64) ^ (state as u64);
+        x.rotate_right((state >> 122) as u32)
+    };
+    let half_bound = (i64::MAX / vocab_size.max(1) / 2).max(1) as u64;
+    let rng = half_bound - 1;
+    let span = u128::from(rng) + 1;
+    let thresh = (0u64.wrapping_sub(rng + 1)) % (rng + 1);
+    (0..count)
+        .map(|_| {
+            let mut m = u128::from(next_u64()) * span;
+            if (m as u64) < rng {
+                while (m as u64) < thresh {
+                    m = u128::from(next_u64()) * span;
+                }
+            }
+            ((m >> 64) as i64) * 2 + 1
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct EngramMeta {
+    #[serde(default)]
+    engram_layer_ids: Vec<u64>,
+    #[serde(default)]
+    engram_layer_head_vocab_sizes: BTreeMap<String, Vec<Vec<i64>>>,
+    #[serde(default = "default_max_ngram")]
+    engram_max_ngram_size: usize,
+    #[serde(default = "default_pad_id")]
+    engram_pad_id: i32,
+    #[serde(default)]
+    engram_seed: u64,
+}
+
+fn default_max_ngram() -> usize {
+    3
+}
+
+fn default_pad_id() -> i32 {
+    120_002
+}
+
+/// Builds the 4-layer on-disk Engram PLE configuration for Hy4-flash.
+pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
+    let cfg = parse_config(ask.json, ask.sizes)?;
+    let Some(eng) = &cfg.engram else {
+        return Ok(None);
+    };
+    let root: serde_json::Value = serde_json::from_str(ask.json)?;
+    let section = root.get("text_config").unwrap_or(&root);
+    let meta: EngramMeta = serde_json::from_value(section.clone())?;
+    let Weights::Streamed(release) = weights else {
+        return Err("Hy4 Engram lookup tables need the open release".into());
+    };
+    let row_dim = eng.head_dim as usize;
+    let stride = (row_dim + 2).next_multiple_of(128);
+    let mut tables = Vec::with_capacity(eng.layers.len());
+
+    for (&layer_idx, &layer_id) in eng.layers.iter().zip(&meta.engram_layer_ids) {
+        let key = layer_id.to_string();
+        let groups = meta
+            .engram_layer_head_vocab_sizes
+            .get(&key)
+            .ok_or_else(|| format!("missing engram_layer_head_vocab_sizes[{key}]"))?;
+        let vocab_sizes: Vec<i64> = groups.iter().flatten().copied().collect();
+        if vocab_sizes.len() != eng.heads as usize {
+            return Err(format!(
+                "engram layer {layer_id}: {} head vocab sizes, want {}",
+                vocab_sizes.len(),
+                eng.heads
+            )
+            .into());
+        }
+        let mut offsets = Vec::with_capacity(vocab_sizes.len());
+        let mut total_rows = 0i64;
+        for &v in &vocab_sizes {
+            offsets.push(total_rows);
+            total_rows += v;
+        }
+        let lut_name = format!("model.layers.{layer_idx}.engram_layer.lookup_table");
+        let lut_raw = release.i64s(&lut_name)?;
+        let mut max_id = 0i64;
+        let token_map: Vec<i32> = lut_raw
+            .into_iter()
+            .map(|v| {
+                max_id = max_id.max(v);
+                v as i32
+            })
+            .collect();
+        let compressed_vocab = max_id + 1;
+        let multipliers = pcg64_odd_multipliers(
+            meta.engram_seed + 10_007 * layer_id,
+            meta.engram_max_ngram_size,
+            compressed_vocab,
+        );
+        let path = ask
+            .dir
+            .join(format!("engram/exlr8-engram-L{layer_idx:03}.bin"));
+        let expect_bytes = total_rows as u64 * stride as u64;
+        let got_bytes = std::fs::metadata(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len();
+        if got_bytes != expect_bytes {
+            return Err(format!(
+                "{}: size {got_bytes} != expected {expect_bytes}",
+                path.display()
+            )
+            .into());
+        }
+        tables.push(PleTable {
+            path,
+            data_offset: 0,
+            format: PleRowFormat::Fp8RowScale { stride },
+            multipliers,
+            offsets,
+            vocab_sizes,
+            token_map: Some(token_map),
+        });
+    }
+
+    Ok(Some(PleConfig {
+        tables,
+        pad_token: meta.engram_pad_id,
+        stop_at_eos: false,
+        row_dim,
+        cache_rows: PleConfig::DEFAULT_CACHE_ROWS,
+    }))
 }

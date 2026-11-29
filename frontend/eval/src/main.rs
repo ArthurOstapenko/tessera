@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
-use tessera_engine::{Engine, Pins, Recipe, Row, Steps};
+use tessera_engine::{Engine, Pins, PleStore, Recipe, Row, Steps};
 
 /// Anything that stops a run.
 type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -34,6 +34,7 @@ fn manifest(model: &Path) -> Result<String, Failure> {
 
 struct Args {
     model: PathBuf,
+    manifest: Option<String>,
     recipe: Option<PathBuf>,
     /// Sequences decoded side by side, one run per value.
     m: Vec<usize>,
@@ -72,6 +73,7 @@ struct Args {
 fn args() -> Option<Args> {
     let mut args = Args {
         model: PathBuf::new(),
+        manifest: None,
         recipe: None,
         m: vec![1],
         new: 32,
@@ -112,6 +114,7 @@ fn args() -> Option<Args> {
         let value = given.next()?;
         match flag.as_str() {
             "--model" => args.model = value.into(),
+            "--manifest" => args.manifest = Some(value),
             "--recipe" => args.recipe = Some(value.into()),
             "--m" => {
                 args.m = value
@@ -238,7 +241,7 @@ fn evaluate(args: &Args) -> Result<Report, Failure> {
         &rules,
         Steps::Plain,
         &Default::default(),
-        None,
+        args.manifest.as_deref(),
     )?;
     let mut recipe = match &args.recipe {
         Some(path) => Recipe::load(path)?,
@@ -256,6 +259,9 @@ fn evaluate(args: &Args) -> Result<Report, Failure> {
         recipe.config = loaded.config;
     }
     let mut engine = Engine::open(loaded.graph, args.context, &recipe, &settings)?;
+    if let Some(ple) = loaded.ple {
+        engine.set_ple(PleStore::open(ple)?);
+    }
     (loaded.weights).each(|at, w| engine.load_weight(at, w))?;
     if let Ok(report) = engine.lowering_report(1) {
         if let Some(text) = report.notice(args.explain_lowering, "--explain-lowering") {

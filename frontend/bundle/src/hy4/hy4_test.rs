@@ -140,8 +140,6 @@ fn small_engram_slices() -> Vec<tessera_checkpoint::Slice> {
             format!("{m1}.shared_experts.{p}_proj.weight"),
             shs.clone(),
         ));
-        out.push(s(format!("{m1}.shared_experts.{p}_proj.suh"), vec![shs[1]]));
-        out.push(s(format!("{m1}.shared_experts.{p}_proj.svh"), vec![shs[0]]));
     }
     out
 }
@@ -158,4 +156,30 @@ fn engram_rules_resolve() {
     let g = program::<RotatedLatent>(&cfg);
     let claims = crate::names::resolve(&g, &small_engram_slices(), &[&rules(&cfg, true)]).unwrap();
     assert_eq!(claims.len(), g.weights.len());
+}
+
+#[test]
+fn pcg64_multipliers_match_hy4() {
+    let want: [(u64, [i64; 3]); 4] = [
+        (
+            2,
+            [81_853_575_799_317, 39_690_085_502_883, 24_229_915_018_165],
+        ),
+        (
+            12,
+            [19_457_948_045_719, 44_729_556_510_419, 84_779_352_922_315],
+        ),
+        (
+            22,
+            [72_974_230_057_307, 21_530_602_121_221, 55_998_057_243_097],
+        ),
+        (
+            32,
+            [29_128_509_562_787, 16_745_155_128_523, 22_474_588_302_733],
+        ),
+    ];
+    for (layer_id, expected) in want {
+        let got = pcg64_odd_multipliers(10_007 * layer_id, 3, 92_620);
+        assert_eq!(got, expected, "layer_id={layer_id}");
+    }
 }

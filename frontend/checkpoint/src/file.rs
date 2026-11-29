@@ -216,22 +216,28 @@ impl File {
         self.entries.get(name).is_some_and(|e| half(&e.dtype))
     }
 
-    /// An `I64` tensor's values, in little-endian order.
+    /// An `I64` or `I32` tensor's values, in little-endian order.
     pub fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {
         let e = self
             .entries
             .get(name)
             .ok_or_else(|| Error::Missing(name.into()))?;
-        if e.dtype != "I64" {
-            return Err(Error::DType(format!("{name} is {}, not I64", e.dtype)));
-        }
         let bytes = self.bytes(name)?;
-        Ok(bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|b| i64::from_le_bytes(*b))
-            .collect())
+        match e.dtype.as_str() {
+            "I64" => Ok(bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| i64::from_le_bytes(*b))
+                .collect()),
+            "I32" => Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| i64::from(i32::from_le_bytes(*b)))
+                .collect()),
+            other => Err(Error::DType(format!("{name} is {other}, not I64/I32"))),
+        }
     }
 
     /// A tensor's bytes as stored.

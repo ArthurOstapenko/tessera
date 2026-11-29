@@ -10,8 +10,8 @@ use std::io::Write;
 use tessera_engine::comm::Sockets;
 use tessera_engine::qwen4_exp::{Config, Moe, program, stepper};
 use tessera_engine::{
-    Batch, Bf16, E4M3, Engine, Event, Fair, Penalties, PleConfig, PleStore, Request, Row, Settings,
-    Speculate, Steps, Tensor,
+    Batch, Bf16, E4M3, Engine, Event, Fair, Penalties, PleConfig, PleRowFormat, PleStore, PleTable,
+    Request, Row, Settings, Speculate, Steps, Tensor,
 };
 use tessera_models::dflash::{self, TargetSpec};
 use tessera_run::testing::runs;
@@ -30,17 +30,16 @@ fn make_ple_table() -> (std::path::PathBuf, PleConfig) {
     }
     let mut f = std::fs::File::create(&path).unwrap();
     f.write_all(&bytes).unwrap();
-    let cfg = PleConfig {
+    let table = PleTable {
         path: path.clone(),
         data_offset: 0,
-        fp8_scale: None,
-        eos_token: 15,
+        format: PleRowFormat::Bf16,
         multipliers: vec![100003, 200003, 300007],
         offsets: (0..16).map(|h| h * 8).collect(),
         vocab_sizes: vec![8; 16],
-        row_dim,
-        cache_rows: 64,
+        token_map: None,
     };
+    let cfg = PleConfig::single(table, 15, row_dim, 64);
     (path, cfg)
 }
 
@@ -165,17 +164,20 @@ fn ple_slot_reuse() {
         raw.push(E4M3::from((r % 16) as f32 * 0.25).0);
     }
     std::fs::write(&fp8_path, &raw).unwrap();
-    let fp8_cfg = PleConfig {
-        path: fp8_path.clone(),
-        data_offset: 32,
-        fp8_scale: Some(0.5),
-        eos_token: 15,
-        multipliers: vec![100003, 200003, 300007],
-        offsets: (0..16).map(|h| h * 8).collect(),
-        vocab_sizes: vec![8; 16],
-        row_dim: 1,
-        cache_rows: 32,
-    };
+    let fp8_cfg = PleConfig::single(
+        PleTable {
+            path: fp8_path.clone(),
+            data_offset: 32,
+            format: PleRowFormat::Fp8(0.5),
+            multipliers: vec![100003, 200003, 300007],
+            offsets: (0..16).map(|h| h * 8).collect(),
+            vocab_sizes: vec![8; 16],
+            token_map: None,
+        },
+        15,
+        1,
+        32,
+    );
     let mut store = PleStore::open(fp8_cfg).unwrap();
     let mut ids = [0u64; 16];
     store.hash_token(&[5], &mut ids);
@@ -191,12 +193,10 @@ fn ple_slot_reuse() {
 #[test]
 fn ple_hash_orders() {
     let (_, base) = make_ple_table();
-    let cfg = PleConfig {
-        multipliers: vec![3, 5, 7, 11],
-        offsets: vec![0, 10, 20, 30, 40, 50],
-        vocab_sizes: vec![7, 9, 7, 9, 7, 9],
-        ..base.clone()
-    };
+    let mut cfg = base.clone();
+    cfg.tables[0].multipliers = vec![3, 5, 7, 11];
+    cfg.tables[0].offsets = vec![0, 10, 20, 30, 40, 50];
+    cfg.tables[0].vocab_sizes = vec![7, 9, 7, 9, 7, 9];
     let store = PleStore::open(cfg).unwrap();
     // The 4-gram reaches back to the EOS.
     let mut ids = [0u64; 6];
@@ -210,11 +210,9 @@ fn ple_hash_orders() {
         .collect();
     let sizes = [7, 9, 7, 9, 7, 9];
     assert_eq!(got, (0..6).map(|h| want[h] % sizes[h]).collect::<Vec<_>>());
-    let uneven = PleConfig {
-        offsets: vec![0; 5],
-        vocab_sizes: vec![1; 5],
-        ..base
-    };
+    let mut uneven = base;
+    uneven.tables[0].offsets = vec![0; 5];
+    uneven.tables[0].vocab_sizes = vec![1; 5];
     assert!(PleStore::open(uneven).is_err());
 }
 

@@ -53,6 +53,7 @@ fn exlr8_one_width() {
         "dense/exlr8-extra-vision.safetensors",
         "dense/exlr8-vocab.safetensors",
         "manifests/exlr8-manifest-bit309.json",
+        "engram/exlr8-engram-L001.bin",
         "experts/exlr8-layer-001.index.safetensors",
         "experts/exlr8-layer-001.k2.safetensors",
         "experts/exlr8-layer-001.k3.safetensors",
@@ -62,7 +63,7 @@ fn exlr8_one_width() {
     ]);
     let at = |k| exlr8_files(&names, k, None).join(" ");
     let head = "config.json dense/exlr8-dense-000.safetensors dense/exlr8-vocab.safetensors \
-                manifests/exlr8-manifest-bit309.json";
+                manifests/exlr8-manifest-bit309.json engram/exlr8-engram-L001.bin";
     let experts = "experts/exlr8-layer-001";
     assert_eq!(
         at(4),

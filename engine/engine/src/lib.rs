@@ -40,7 +40,7 @@ pub use guide::{
 };
 pub use model::Model;
 pub use mtp_draft::{MtpDrafter, MtpSpeculate};
-pub use ple::{PleConfig, PleStore};
+pub use ple::{PleConfig, PleRowFormat, PleStore, PleTable};
 pub use probe::Launch;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};

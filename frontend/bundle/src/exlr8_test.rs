@@ -149,7 +149,10 @@ fn ple_sizes_from_config() {
         Weights::Streamed(Box::new(Ints(by)))
     };
     let got = ple(&ask, &ints(4)).unwrap().unwrap();
-    assert_eq!((got.heads(), got.row_dim, got.multipliers.len()), (6, 2, 4));
+    assert_eq!(
+        (got.heads(), got.row_dim, got.tables[0].multipliers.len()),
+        (6, 2, 4)
+    );
     assert!(ple(&ask, &ints(3)).is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -357,7 +360,10 @@ fn nvfp4_qwen4_loads() {
         ("nvfp4", "nvfp4", "mxfp8")
     );
     let ple_cfg = b.ple.unwrap();
-    assert_eq!(ple_cfg.fp8_scale, Some(0.25));
+    assert_eq!(
+        ple_cfg.tables[0].format,
+        tessera_engine::PleRowFormat::Fp8(0.25)
+    );
     let recipe = Recipe {
         pins,
         ..Recipe::default()
