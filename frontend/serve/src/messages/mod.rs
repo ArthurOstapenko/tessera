@@ -10,9 +10,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use tessera_chat::{FunctionCall, Message, RenderOptions, ResponseEvent, ResponseParser, ToolCall};
+use tessera_chat::{
+    FunctionCall, Message, MessagePart, RenderOptions, ResponseEvent, ResponseParser, ToolCall,
+};
 use tessera_engine::Sampling;
 use tessera_tasks::api::{Finish, Params, Refused, Step};
+use tessera_tasks::vision::decode_uri;
 
 /// Anthropic error payload with HTTP status.
 #[derive(Debug)]
@@ -87,9 +90,25 @@ enum ResultText {
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+enum ImageSource {
+    Base64 {
+        #[serde(default)]
+        media_type: Option<String>,
+        data: String,
+    },
+    Url {
+        url: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum Block {
     Text {
         text: String,
+    },
+    Image {
+        source: ImageSource,
     },
     Thinking {
         thinking: String,
@@ -190,9 +209,25 @@ fn join_blocks(blocks: Vec<TextBlock>) -> Result<String, Fail> {
     Ok(out)
 }
 
+/// Decodes an Anthropic `image` block source into raw image bytes.
+fn decode_image(source: ImageSource) -> Result<Vec<u8>, Fail> {
+    match source {
+        ImageSource::Base64 { media_type, data } => {
+            if let Some(mt) = media_type.as_deref()
+                && !mt.starts_with("image/")
+            {
+                return Err(Fail::bad(format!("unsupported image media_type `{mt}`")));
+            }
+            decode_uri(&data).map_err(|e| Fail::bad(e.to_string()))
+        }
+        ImageSource::Url { url } => decode_uri(&url).map_err(|e| Fail::bad(e.to_string())),
+    }
+}
+
 /// Converts Anthropic turns and system prompt into template messages.
-fn convert(system: Option<System>, turns: Vec<Turn>) -> Result<Vec<Message>, Fail> {
+fn convert(system: Option<System>, turns: Vec<Turn>) -> Result<(Vec<Message>, Vec<Vec<u8>>), Fail> {
     let mut out = Vec::new();
+    let mut images = Vec::new();
     if let Some(sys) = system {
         let text = match sys {
             System::Text(s) => s,
@@ -205,19 +240,34 @@ fn convert(system: Option<System>, turns: Vec<Turn>) -> Result<Vec<Message>, Fai
     for turn in turns {
         match turn.content {
             Content::Text(text) => out.push(Message::text(turn.role, text)),
-            Content::Blocks(blocks) => push_blocks(&mut out, turn.role, blocks)?,
+            Content::Blocks(blocks) => push_blocks(&mut out, &mut images, turn.role, blocks)?,
         }
     }
-    Ok(out)
+    Ok((out, images))
 }
 
-/// Flattens one multi-block turn into template messages.
-fn push_blocks(out: &mut Vec<Message>, role: String, blocks: Vec<Block>) -> Result<(), Fail> {
+/// Flattens one multi-block turn into template messages and images.
+fn push_blocks(
+    out: &mut Vec<Message>,
+    images: &mut Vec<Vec<u8>>,
+    role: String,
+    blocks: Vec<Block>,
+) -> Result<(), Fail> {
     let (mut text, mut thinking) = (String::new(), String::new());
     let (mut calls, mut results) = (Vec::new(), Vec::new());
+    let mut parts = Vec::new();
+    let mut has_img = false;
     for block in blocks {
         match block {
-            Block::Text { text: s } => text.push_str(&s),
+            Block::Text { text: s } => {
+                text.push_str(&s);
+                parts.push(MessagePart::Text { text: s });
+            }
+            Block::Image { source } => {
+                images.push(decode_image(source)?);
+                parts.push(MessagePart::ImageUrl {});
+                has_img = true;
+            }
             Block::Thinking { thinking: s } => thinking.push_str(&s),
             Block::ToolUse { id, name, input } => {
                 let arguments = match input {
@@ -255,14 +305,18 @@ fn push_blocks(out: &mut Vec<Message>, role: String, blocks: Vec<Block>) -> Resu
             name: None,
         });
     }
-    if !text.is_empty() || !thinking.is_empty() || !calls.is_empty() || out.is_empty() {
-        let content = (!text.is_empty() || calls.is_empty()).then_some(text);
+    if has_img || !text.is_empty() || !thinking.is_empty() || !calls.is_empty() || out.is_empty() {
+        let (content, msg_parts) = if has_img {
+            (None, Some(parts))
+        } else {
+            ((!text.is_empty() || calls.is_empty()).then_some(text), None)
+        };
         let reasoning = (!thinking.is_empty()).then_some(thinking);
         let tool_calls = (!calls.is_empty()).then_some(calls);
         out.push(Message {
             role,
             content,
-            parts: None,
+            parts: msg_parts,
             reasoning,
             tool_calls,
             tool_call_id: None,
@@ -400,7 +454,7 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         None => None,
     };
     let sampling = sampling(&input)?;
-    let msgs = convert(input.system, input.messages)?;
+    let (msgs, images) = convert(input.system, input.messages)?;
     let options = RenderOptions {
         think,
         clear_thinking: None,
@@ -417,6 +471,14 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         .tokens
         .encode(&rendered)
         .map_err(|e| Fail::bad(e.to_string()))?;
+    let (prompt, visual) = if images.is_empty() {
+        (prompt, None)
+    } else {
+        let (expanded, vis) = generator
+            .prepare_visual(prompt, &images)
+            .map_err(|e| Fail::bad(e.to_string()))?;
+        (expanded, Some(vis))
+    };
     let room = model.info.context.saturating_sub(prompt.len());
     if input.max_tokens > room {
         let msg = format!(
@@ -439,7 +501,7 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
     let input_tokens = prompt.len();
     let each = move |step: Step| sink.send(step).is_ok();
     generator
-        .generate(prompt, params, Box::new(each))
+        .generate_visual(prompt, visual, params, Box::new(each))
         .map_err(|e| match e.downcast_ref::<Refused>() {
             Some(why) => Fail::bad(why.0.clone()),
             None => Fail::internal(e.to_string()),
