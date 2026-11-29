@@ -18,7 +18,10 @@
 extern "C" __global__ __launch_bounds__(128, ST_TC_BLK) void tessera_stacked_lanes_tc(
     const trellis::x_t* x, const u16* w, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 block,
     u32 first, u32 col_step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
-    __shared__ fg_bf16_smem<2u> sm;
+    __shared__ union {
+        fg_bf16_smem<2u> base;
+        fg_bf16_coal_smem coal;
+    } sm;
     u32 rtiles = (rows + 15u) >> 4u;
     u32 batch = blockIdx.y / rtiles;
     u32 r0 = (blockIdx.y % rtiles) << 4u;
@@ -26,7 +29,13 @@ extern "C" __global__ __launch_bounds__(128, ST_TC_BLK) void tessera_stacked_lan
     const u16* wb = w + u64(batch) * block + first;
     trellis::y_t* ob = out + u64(batch) * o_bs + u64(r0) * o_rs;
     u32 nr = min(rows - r0, 16u);
-    fg_bf16_mm<2u, false>(xb, wb, nullptr, ob, nr, n, k, col_step, x_rs, o_rs, 0u, 0u, 1u, sm);
+    if ((k & 255u) == 0u && (col_step & 7u) == 0u && (reinterpret_cast<u64>(wb) & 15ull) == 0ull) {
+        fg_bf16_coal16<false>(xb, wb, nullptr, ob, nr, n, k, col_step, x_rs, o_rs, 0u, 0u, 1u,
+                              sm.coal);
+    } else {
+        fg_bf16_mm<2u, false>(xb, wb, nullptr, ob, nr, n, k, col_step, x_rs, o_rs, 0u, 0u, 1u,
+                              sm.base);
+    }
 }
 
 // Streaming 8-BF16 stacked matmul, up to 8 rows per warp.

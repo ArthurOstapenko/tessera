@@ -15,7 +15,13 @@ using namespace tessera;
 #define ST_WIDE64_BLK 4
 #endif
 
+template <bool EVICT = false>
 static __device__ __forceinline__ uint4 st_ld_nc4(const void* p) {
+    if constexpr (EVICT) {
+        u32 d[4];
+        trellis::ld_nc_v4<true>(static_cast<const u8*>(p), d);
+        return make_uint4(d[0], d[1], d[2], d[3]);
+    }
     return __ldg(reinterpret_cast<const uint4*>(p));
 }
 
@@ -161,13 +167,13 @@ extern "C" __global__ __launch_bounds__(128, ST_WIDE_BLK) void tessera_stacked_w
     const u16* wb = w + u64(batch) * block + first + (tile << 5u) + wc;
     trellis::y_t* ob = out + u64(batch) * o_bs;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint4 cur = st_ld_nc4(wb + u64(wk) * k_step);
+    uint4 cur = st_ld_nc4<true>(wb + u64(wk) * k_step);
     for (u32 k0 = 0u; k0 < k; k0 += 32u) {
         st_stacked_x_bf16(xb, r0, rows, x_rs, k0, xr, xc, xw, sm.sxh, st_sxl(sm));
         st_stacked_w_t(sm.sw, wc, wk, cur);
         prim::block_sync();
         if (k0 + 32u < k) {
-            cur = st_ld_nc4(wb + u64(k0 + 32u + wk) * k_step);
+            cur = st_ld_nc4<true>(wb + u64(k0 + 32u + wk) * k_step);
         }
 #pragma unroll
         for (u32 ks = 0u; ks < 2u; ks++) {

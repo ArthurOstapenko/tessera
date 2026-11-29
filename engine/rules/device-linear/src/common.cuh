@@ -120,6 +120,29 @@ static __device__ __forceinline__ uint4 fg_ld_nc4(const void* p) {
     return make_uint4(d[0], d[1], d[2], d[3]);
 }
 
+static __device__ __forceinline__ u64 fg_evict_pol() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u64 pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+#else
+    return 0ull;
+#endif
+}
+
+static __device__ __forceinline__ uint4 fg_ld_evict4(const void* p, u64 pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return fg_ld_nc4(p);
+#endif
+}
+
 static __device__ __forceinline__ u32 fg_unaligned_u32(const u32* s, u32 byte_off) {
     u32 w = byte_off >> 2;
     u32 sh = (byte_off & 3u) << 3;
@@ -225,6 +248,105 @@ static __device__ __forceinline__ void fg_bf16_mm(const trellis::x_t* x, const u
             u64 off = u64(r0 + g + 8u) * o_rs + col;
             float2 v = fg_epilogue2(acc[2], acc[3], other, off, col, mode);
             trellis::store_y2(out + off, v.x, v.y);
+        }
+    }
+}
+
+union alignas(16) fg_bf16_coal_smem {
+    u32 sw[16][132];
+    float red[4][16][17];
+};
+
+static __device__ __forceinline__ void fg_bf16_load_row(
+    const trellis::x_t* xp, u32& ah0, u32& ah2, u32& al0, u32& al2) {
+#if defined(X_BF16)
+    ah0 = *reinterpret_cast<const u32*>(xp);
+    ah2 = *reinterpret_cast<const u32*>(xp + 8u);
+    (void)al0;
+    (void)al2;
+#else
+    float2 v0 = trellis::load_x2(xp), v1 = trellis::load_x2(xp + 8u);
+    ah0 = trellis::f32x2_to_bf16x2(v0.x, v0.y);
+    ah2 = trellis::f32x2_to_bf16x2(v1.x, v1.y);
+    al0 = trellis::f32x2_to_bf16x2(v0.x - __uint_as_float(ah0 << 16u),
+                                   v0.y - __uint_as_float(ah0 & 0xFFFF0000u));
+    al2 = trellis::f32x2_to_bf16x2(v1.x - __uint_as_float(ah2 << 16u),
+                                   v1.y - __uint_as_float(ah2 & 0xFFFF0000u));
+#endif
+}
+
+template <bool SPLIT>
+static __device__ __forceinline__ void fg_bf16_coal16(
+    const trellis::x_t* x, const u16* w, const trellis::o_t* other, trellis::y_t* out, u32 m,
+    u32 n, u32 k, u32 w_stride, u32 x_rs, u32 o_rs, u32 r0, u32 mode, u32 ks,
+    fg_bf16_coal_smem& sm) {
+    u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2, t = lane & 3u;
+    u32 nb = n >> 4;
+    u32 ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
+    u32 n0 = ob << 4, chunks = k >> 8, ch_per = SPLIT ? (chunks / ks) : chunks;
+    u32 k_begin = SPLIT ? (p * ch_per * 256u) : 0u, k_end = k_begin + ch_per * 256u;
+    u32 r_base = warp << 2, w_off = warp << 5;
+    const u16* wr = w + u64(n0 + r_base) * w_stride + (lane << 3);
+    u64 pol = fg_evict_pol();
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint4 cur0 = fg_ld_evict4(wr + k_begin, pol);
+    uint4 cur1 = fg_ld_evict4(wr + w_stride + k_begin, pol);
+    uint4 cur2 = fg_ld_evict4(wr + 2ull * w_stride + k_begin, pol);
+    uint4 cur3 = fg_ld_evict4(wr + 3ull * w_stride + k_begin, pol);
+    u32 row0 = r0 + g, row1 = r0 + g + 8u;
+    for (u32 k0 = k_begin; k0 < k_end; k0 += 256u) {
+        if (k0 > k_begin) prim::block_sync();
+        *reinterpret_cast<uint4*>(&sm.sw[r_base][lane << 2]) = cur0;
+        *reinterpret_cast<uint4*>(&sm.sw[r_base + 1u][lane << 2]) = cur1;
+        *reinterpret_cast<uint4*>(&sm.sw[r_base + 2u][lane << 2]) = cur2;
+        *reinterpret_cast<uint4*>(&sm.sw[r_base + 3u][lane << 2]) = cur3;
+        prim::block_sync();
+        if (k0 + 256u < k_end) {
+            const u16* wn = wr + k0 + 256u;
+            cur0 = fg_ld_evict4(wn, pol);
+            cur1 = fg_ld_evict4(wn + w_stride, pol);
+            cur2 = fg_ld_evict4(wn + 2ull * w_stride, pol);
+            cur3 = fg_ld_evict4(wn + 3ull * w_stride, pol);
+        }
+#pragma unroll
+        for (u32 ki = 0u; ki < 4u; ki++) {
+            u32 off = (ki << 3) + t, k_col = k0 + (warp << 6) + (ki << 4) + (t << 1);
+            u32 ah[4] = {0u, 0u, 0u, 0u}, al[4] = {0u, 0u, 0u, 0u};
+            if (row0 < m) fg_bf16_load_row(x + u64(row0) * x_rs + k_col, ah[0], ah[2], al[0], al[2]);
+            if (row1 < m) fg_bf16_load_row(x + u64(row1) * x_rs + k_col, ah[1], ah[3], al[1], al[3]);
+            u32 b0[2] = {sm.sw[g][w_off + off], sm.sw[g][w_off + off + 4u]};
+            u32 b1[2] = {sm.sw[g + 8u][w_off + off], sm.sw[g + 8u][w_off + off + 4u]};
+            dl_mma_bf16(acc0, ah, b0);
+            dl_mma_bf16(acc1, ah, b1);
+#if !defined(X_BF16)
+            dl_mma_bf16(acc0, al, b0);
+            dl_mma_bf16(acc1, al, b1);
+#endif
+        }
+    }
+    prim::block_sync();
+    u32 c0 = t << 1;
+    sm.red[warp][g][c0] = acc0[0];
+    sm.red[warp][g][c0 + 1u] = acc0[1];
+    sm.red[warp][g][c0 + 8u] = acc1[0];
+    sm.red[warp][g][c0 + 9u] = acc1[1];
+    if (r0 + 8u < m) {
+        sm.red[warp][g + 8u][c0] = acc0[2];
+        sm.red[warp][g + 8u][c0 + 1u] = acc0[3];
+        sm.red[warp][g + 8u][c0 + 8u] = acc1[2];
+        sm.red[warp][g + 8u][c0 + 9u] = acc1[3];
+    }
+    prim::block_sync();
+    u32 col = threadIdx.x & 15u, tr0 = threadIdx.x >> 4;
+#pragma unroll
+    for (u32 hi = 0u; hi < 2u; hi++) {
+        u32 tr = tr0 + (hi << 3);
+        if (r0 + tr < m) {
+            float v = sm.red[0][tr][col] + sm.red[1][tr][col] + sm.red[2][tr][col] +
+                      sm.red[3][tr][col];
+            u64 off = u64(SPLIT ? (p * m + r0 + tr) : (r0 + tr)) * (SPLIT ? n : o_rs) + n0 + col;
+            trellis::store_y(out, off, SPLIT ? v : dl_epilogue(v, other, off, n0 + col, mode));
         }
     }
 }
