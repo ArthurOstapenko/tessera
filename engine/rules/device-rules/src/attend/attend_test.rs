@@ -4,6 +4,7 @@ use tessera_graph::{
     Attend, Dim, Entry, EntryKind, Graph, Mask, Node, NodeId, Op, Output, Port, Role, TensorType,
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
+use tessera_lower::kept;
 use tessera_lower::{Device, Pins, Tree, Wants};
 
 fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
@@ -462,6 +463,9 @@ fn kernel_flattens() {
     ] {
         assert!(flat64.text.contains(entry), "missing {entry}");
     }
+    let flat_st =
+        tessera_device::flatten("stage.cu", stage::STAGE_KERNEL, &load_common, &options).unwrap();
+    assert!(flat_st.text.contains("tessera_mla_stage("));
 }
 
 #[test]

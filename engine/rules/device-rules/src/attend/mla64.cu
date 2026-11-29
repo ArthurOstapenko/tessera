@@ -18,25 +18,6 @@ struct alignas(16) mla64_smem {
 
 static_assert(sizeof(mla64_smem) == 79120u, "mla64_smem size mismatch");
 
-static __device__ __forceinline__ void mla64_stage_bf16(
-    const u16* kv, const u16* kv_host, const u32* pt, u32 slot, u32 j,
-    u32 ctx, u32 sh, u32 l32, u16* dst) {
-    bool is_host = false;
-    const u16* row_p = (j != 0xFFFFFFFFu)
-        ? reinterpret_cast<const u16*>(kv_row_ptr(kv, kv_host, pt, slot, j, ctx, sh, 576ull * 2ull, is_host))
-        : kv;
-    if (is_host) {
-#pragma unroll
-        for (u32 q8 = l32; q8 < 72u; q8 += 32u)
-            *reinterpret_cast<uint4*>(dst + q8 * 8u) = *reinterpret_cast<const uint4*>(row_p + u64(q8) * 8ull);
-    } else {
-        u32 bytes = (j != 0xFFFFFFFFu) ? 16u : 0u;
-#pragma unroll
-        for (u32 q8 = l32; q8 < 72u; q8 += 32u)
-            attn_cp_async16(dst + q8 * 8u, row_p + u64(q8) * 8ull, bytes);
-    }
-}
-
 static __device__ __forceinline__ void mla64_pack_f32(float4 v, u32* dst) {
     *reinterpret_cast<uint2*>(dst) = make_uint2(
         trellis::f32x2_to_f16x2(v.x, v.y), trellis::f32x2_to_f16x2(v.z, v.w));
@@ -49,14 +30,14 @@ static __device__ __forceinline__ float4 mla64_ldg_f4(const float* p, u32 q4) {
 }
 
 static __device__ __forceinline__ void mla64_stage_f32(
-    const float* kv, const float* kv_host, const u32* pt, u32 slot, u32 j0, u32 j1, bool has_hi,
-    u32 ctx, u32 sh, u32 l32, u32* d0, u32* d1) {
+    const float* kv, const float* kv_host, const void* stage_kv, const u32* pt, u32 slot, u32 j0,
+    u32 j1, bool has_hi, u32 ctx, u32 sh, u32 l32, u32* d0, u32* d1) {
     bool h0 = false, h1 = false;
     const float* r0 = (j0 != 0xFFFFFFFFu)
-        ? reinterpret_cast<const float*>(kv_row_ptr(kv, kv_host, pt, slot, j0, ctx, sh, 576ull * 4ull, h0))
+        ? reinterpret_cast<const float*>(kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j0, ctx, sh, 576ull * 4ull, h0))
         : nullptr;
     const float* r1 = (j1 != 0xFFFFFFFFu)
-        ? reinterpret_cast<const float*>(kv_row_ptr(kv, kv_host, pt, slot, j1, ctx, sh, 576ull * 4ull, h1))
+        ? reinterpret_cast<const float*>(kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j1, ctx, sh, 576ull * 4ull, h1))
         : nullptr;
 #pragma unroll
     for (u32 i = 0u; i < 4u; i += 2u) {
@@ -79,13 +60,13 @@ static __device__ __forceinline__ void mla64_stage_f32(
 }
 
 static __device__ __forceinline__ void mla64_stage_fp8(
-    const u8* kv, const u8* kv_host, const u32* pt, u32 slot, u32 j0, u32 j1, bool has_hi,
-    u32 ctx, u32 sh, u32 l32, u32* d0, u32* d1) {
+    const u8* kv, const u8* kv_host, const void* stage_kv, const u32* pt, u32 slot, u32 j0, u32 j1,
+    bool has_hi, u32 ctx, u32 sh, u32 l32, u32* d0, u32* d1) {
     bool h0 = false, h1 = false;
     const u8* r0 = (j0 != 0xFFFFFFFFu)
-        ? kv_row_ptr(kv, kv_host, pt, slot, j0, ctx, sh, 576ull, h0) : nullptr;
+        ? kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j0, ctx, sh, 576ull, h0) : nullptr;
     const u8* r1 = (j1 != 0xFFFFFFFFu)
-        ? kv_row_ptr(kv, kv_host, pt, slot, j1, ctx, sh, 576ull, h1) : nullptr;
+        ? kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j1, ctx, sh, 576ull, h1) : nullptr;
     uint4 p0a = (r0 != nullptr) ? __ldg(reinterpret_cast<const uint4*>(r0 + u64(l32) * 16ull)) : make_uint4(0u, 0u, 0u, 0u);
     uint4 p1a = (r1 != nullptr) ? __ldg(reinterpret_cast<const uint4*>(r1 + u64(l32) * 16ull)) : make_uint4(0u, 0u, 0u, 0u);
     attn_unpack_fp8(p0a, d0 + l32 * 8u);
@@ -156,14 +137,15 @@ static __device__ __forceinline__ void mla64_softmax(
 
 template <u32 KV_FMT>
 static __device__ __forceinline__ void mla64_stage_tile(
-    const mla_args& a, const mla_window& win, u32 p0, bool has_hi, u32 tk, u32 l32, mla64_smem& sm) {
+    const mla_args& a, const mla_window& win, const mla_stage& st, u32 p0, bool has_hi, u32 tk,
+    u32 l32, mla64_smem& sm) {
     u32 from = sm.from, to = sm.to;
-    u32 j1 = has_hi ? mla_pick_id(a.ids, win.row, a.picks, a.from_list, from, to, p0 + 16u + tk, win.p_end) : 0xFFFFFFFFu;
-    mla_set_mask(a.ids, win.row, a.picks, a.from_list, from, to, p0, win.p_end, threadIdx.x, &sm.valid_mask);
+    u32 j1 = has_hi ? mla_pick_id(a.ids, st.ids, win.row, a.picks, a.from_list, from, to, p0 + 16u + tk, win.p_end) : 0xFFFFFFFFu;
+    mla_set_mask(a.ids, st.ids, win.row, a.picks, a.from_list, from, to, p0, win.p_end, threadIdx.x, &sm.valid_mask);
     if constexpr (KV_FMT == 1u) {
         if (has_hi) {
-            mla64_stage_bf16(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
-                             a.page_table, win.slot, j1, a.context, a.page_shift, l32, sm.kv[1][tk]);
+            mla_stage_bf16<32u>(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
+                             st.kv, a.page_table, win.slot, j1, a.context, a.page_shift, l32, sm.kv[1][tk]);
             attn_cp_commit();
             attn_cp_wait1();
         } else {
@@ -171,15 +153,15 @@ static __device__ __forceinline__ void mla64_stage_tile(
         }
         return;
     }
-    u32 j0 = mla_pick_id(a.ids, win.row, a.picks, a.from_list, from, to, p0 + tk, win.p_end);
+    u32 j0 = mla_pick_id(a.ids, st.ids, win.row, a.picks, a.from_list, from, to, p0 + tk, win.p_end);
     u32* d0 = reinterpret_cast<u32*>(sm.kv[0][tk]);
     u32* d1 = reinterpret_cast<u32*>(sm.kv[1][tk]);
     if constexpr (KV_FMT == 2u) {
         mla64_stage_f32(static_cast<const float*>(a.kv), static_cast<const float*>(a.kv_host),
-                        a.page_table, win.slot, j0, j1, has_hi, a.context, a.page_shift, l32, d0, d1);
+                        st.kv, a.page_table, win.slot, j0, j1, has_hi, a.context, a.page_shift, l32, d0, d1);
     } else {
         mla64_stage_fp8(static_cast<const u8*>(a.kv), static_cast<const u8*>(a.kv_host),
-                        a.page_table, win.slot, j0, j1, has_hi, a.context, a.page_shift, l32, d0, d1);
+                        st.kv, a.page_table, win.slot, j0, j1, has_hi, a.context, a.page_shift, l32, d0, d1);
     }
 }
 
@@ -197,17 +179,18 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
         return;
     if (tid == 0u) { sm.from = win.from; sm.to = win.to; }
     prim::block_sync();
+    mla_stage st = mla_stage_for(a);
     u32 tk = tid >> 5u, l32 = tid & 31u, d_base = wl * (NT * 8u);
     u32 krow = lane & 15u, kcol = (lane >> 4u) << 3u;
     if constexpr (KV_FMT == 1u) {
-        u32 j0 = mla_pick_id(a.ids, win.row, a.picks, a.from_list, sm.from, sm.to, win.p_begin + tk, win.p_end);
-        mla64_stage_bf16(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
-                         a.page_table, win.slot, j0, a.context, a.page_shift, l32, sm.kv[0][tk]);
+        u32 j0 = mla_pick_id(a.ids, st.ids, win.row, a.picks, a.from_list, sm.from, sm.to, win.p_begin + tk, win.p_end);
+        mla_stage_bf16<32u>(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
+                         st.kv, a.page_table, win.slot, j0, a.context, a.page_shift, l32, sm.kv[0][tk]);
         attn_cp_commit();
     }
     for (u32 p0 = win.p_begin; p0 < win.p_end; p0 += 32u) {
         bool has_hi = (p0 + 16u < win.p_end), has_next = (p0 + 32u < win.p_end);
-        mla64_stage_tile<KV_FMT>(a, win, p0, has_hi, tk, l32, sm);
+        mla64_stage_tile<KV_FMT>(a, win, st, p0, has_hi, tk, l32, sm);
         prim::block_sync();
         u32 vmask = sm.valid_mask;
         if (vmask == 0u) {
@@ -215,9 +198,9 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
             if (has_next) {
                 prim::block_sync();
                 if constexpr (KV_FMT == 1u) {
-                    u32 nj0 = mla_pick_id(a.ids, win.row, a.picks, a.from_list, sm.from, sm.to, p0 + 32u + tk, win.p_end);
-                    mla64_stage_bf16(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
-                                     a.page_table, win.slot, nj0, a.context, a.page_shift, l32, sm.kv[0][tk]);
+                    u32 nj0 = mla_pick_id(a.ids, st.ids, win.row, a.picks, a.from_list, sm.from, sm.to, p0 + 32u + tk, win.p_end);
+                    mla_stage_bf16<32u>(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
+                                     st.kv, a.page_table, win.slot, nj0, a.context, a.page_shift, l32, sm.kv[0][tk]);
                     attn_cp_commit();
                 }
             }
@@ -239,9 +222,9 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
         if constexpr (KV_FMT == 1u) {
             if (has_next) {
                 prim::block_sync();
-                u32 nj0 = mla_pick_id(a.ids, win.row, a.picks, a.from_list, sm.from, sm.to, p0 + 32u + tk, win.p_end);
-                mla64_stage_bf16(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
-                                 a.page_table, win.slot, nj0, a.context, a.page_shift, l32, sm.kv[0][tk]);
+                u32 nj0 = mla_pick_id(a.ids, st.ids, win.row, a.picks, a.from_list, sm.from, sm.to, p0 + 32u + tk, win.p_end);
+                mla_stage_bf16<32u>(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
+                                 st.kv, a.page_table, win.slot, nj0, a.context, a.page_shift, l32, sm.kv[0][tk]);
                 attn_cp_commit();
             }
         }
@@ -256,11 +239,11 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
 }
 
 #define MLA64_DEF(NAME, NAME512, T, FMT) \
-    extern "C" __global__ __launch_bounds__(512, MLA64_MIN_BLOCKS) void NAME(const trellis::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host) { \
+    extern "C" __global__ __launch_bounds__(512, MLA64_MIN_BLOCKS) void NAME(const trellis::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off) { \
         extern __shared__ u8 raw_smem[]; \
         mla64_attend_body<FMT, 576u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); \
     } \
-    extern "C" __global__ __launch_bounds__(512, MLA64_MIN_BLOCKS) void NAME512(const trellis::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host) { \
+    extern "C" __global__ __launch_bounds__(512, MLA64_MIN_BLOCKS) void NAME512(const trellis::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off) { \
         extern __shared__ u8 raw_smem[]; \
         mla64_attend_body<FMT, 512u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); \
     }

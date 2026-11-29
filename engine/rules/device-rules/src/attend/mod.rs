@@ -2,12 +2,17 @@
 
 #[cfg(test)]
 mod attend_test;
+mod stage;
+#[cfg(test)]
+mod stage_test;
+
+use stage::{StageHost, kept_context, kept_stride, page_shift};
 
 use std::sync::OnceLock;
 use tessera_device::{Backend, CUDA_LACKS, Options, cuda_rule, flatten, io_defs};
 use tessera_graph::{Act, DType, Op, Order, Select, Stage, View};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::kept::{self, Layout};
+use tessera_lower::kept::Layout;
 use tessera_lower::{
     Arg, ByBackend, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term,
     Tree,
@@ -216,7 +221,7 @@ fn attend_source(k: &SplitAttend) -> Source {
     order = Order::PerConfig,
     source = attend_source(self),
     launches = attend_launches,
-    load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry))),
+    load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry, self.stage.is_some()))),
     unproven,
 )]
 struct SplitAttend {
@@ -239,6 +244,7 @@ struct SplitAttend {
     y_bf16: bool,
     kv_form: &'static dyn Stored,
     entry: &'static str,
+    stage: Option<(usize, usize)>,
 }
 
 impl SplitAttend {
@@ -262,6 +268,7 @@ fn attend_accepts(k: &SplitAttend, input: usize, form: &dyn Stored) -> bool {
         (AttendKind::Mla | AttendKind::Mla64, 1) | (AttendKind::Gqa, 1 | 2) => {
             form.name() == k.kv_form.name()
         }
+        (AttendKind::Mla | AttendKind::Mla64, 6) => matches!(form.name(), "f32" | "u32"),
         _ => form.name() == "u32",
     }
 }
@@ -352,6 +359,11 @@ fn attend_launches(k: &SplitAttend, step: &Step) -> Vec<Launch> {
     ]);
     if k.kind.is_mla() {
         args.push(Arg::KeptHost(step.reads[1]));
+        let (buf, ids_off, kv_off) = match k.stage {
+            Some((io, ko)) => (step.read(6), io, ko),
+            None => (step.read(3), 0, 0),
+        };
+        args.extend([buf, Arg::count(ids_off), Arg::count(kv_off)]);
     }
     vec![Launch { args, shape }]
 }
@@ -461,37 +473,6 @@ fn red_launches(r: &SplitReduce, step: &Step) -> Vec<Launch> {
         args.push(Arg::count(r.out_width));
     }
     vec![Launch { args, shape }]
-}
-
-fn page_shift(kept: &'static dyn Layout) -> usize {
-    if kept.name() == "ring" {
-        RING_SHIFT
-    } else {
-        kept.page().map_or(0, |p| p.trailing_zeros() as usize)
-    }
-}
-
-fn kept_stride(kept: &'static dyn Layout, context: usize) -> Option<(usize, &'static dyn Layout)> {
-    if kept.name() == "dense" || kept.name() == "ring" {
-        return Some((context, kept));
-    }
-    let page = kept.page()?;
-    Some((context.div_ceil(page), kept))
-}
-
-fn kept_context(tree: &Tree, k: T, v: T, most: usize) -> Option<(usize, &'static dyn Layout)> {
-    match (&tree.node(k).term, &tree.node(v).term) {
-        (Term::Op(Op::Append(ki)), Term::Op(Op::Append(vi))) => {
-            let (_, layout, ctx) = tree.kept_layout(*ki)?;
-            let (_, vlayout, vctx) = tree.kept_layout(*vi)?;
-            if vlayout != layout || vctx != ctx {
-                return None;
-            }
-            kept_stride(layout, ctx)
-        }
-        (Term::Op(Op::Append(_)), _) | (_, Term::Op(Op::Append(_))) => None,
-        _ => Some((most, kept::DENSE)),
-    }
 }
 
 /// Declines the site with a reason when `cond` is false.
@@ -629,32 +610,52 @@ fn check(tree: &Tree, at: T, kind: AttendKind) -> Option<Result<Vec<Draft>, Stri
             (true, None) => (160, false),
             (false, _) => (128, false),
         };
+    let keys = tree.node(k).extents[1];
+    let window = a.mask.window(most);
+    let stage = (kind.is_mla() && a.picked)
+        .then(|| {
+            StageHost::plan(
+                tree, rule, rows, keys, context, kept, picks, window, kv_form,
+            )
+        })
+        .flatten();
     let attend = SplitAttend {
         kind,
         rows,
         heads,
         kv_heads,
         out_width,
-        keys: tree.node(k).extents[1],
+        keys,
         context,
         kept,
         picks,
         from_list: a.picked,
         has_sinks: a.sinks,
         scale: a.scale,
-        window: a.mask.window(most),
+        window,
         splits,
         min_blocks,
         x_bf16,
         y_bf16: splits == 1 && y_bf16,
         kv_form,
         entry,
+        stage: stage.map(|(s, _)| (s.ids_off, s.kv_off)),
     };
-    let lists = rows * heads;
-    if splits == 1 {
-        return Some(Ok(vec![Draft::new(attend, reads, lists * out_width)]));
+    let mut drafts = Vec::with_capacity(3);
+    let mut attend_reads: Vec<Read> = reads.into_iter().map(Read::Node).collect();
+    if let Some((st, len)) = stage {
+        drafts.push(Draft::new(
+            st,
+            [reads[1], reads[2], reads[3], reads[4]],
+            len,
+        ));
+        attend_reads.push(Read::Draft(0));
     }
-    let stride = attend.stride();
+    let (lists, at_idx) = (rows * heads, drafts.len());
+    if splits == 1 {
+        drafts.push(Draft::new(attend, attend_reads, lists * out_width));
+        return Some(Ok(drafts));
+    }
     let reduce = SplitReduce {
         kind,
         lists,
@@ -665,10 +666,13 @@ fn check(tree: &Tree, at: T, kind: AttendKind) -> Option<Result<Vec<Draft>, Stri
         min_blocks: reduce_min_blocks,
         y_bf16,
     };
-    Some(Ok(vec![
-        Draft::new(attend, reads, lists * splits * stride),
-        Draft::new(reduce, [Read::Draft(0)], lists * out_width),
-    ]))
+    drafts.push(Draft::new(
+        attend,
+        attend_reads,
+        lists * splits * attend.stride(),
+    ));
+    drafts.push(Draft::new(reduce, [Read::Draft(at_idx)], lists * out_width));
+    Some(Ok(drafts))
 }
 
 fn check_mla(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {

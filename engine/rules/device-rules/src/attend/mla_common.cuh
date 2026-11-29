@@ -150,9 +150,11 @@ static __device__ __forceinline__ void attn_cp_wait0() {
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
 }
 
-static __device__ __forceinline__ u32 mla_pick_id(const u32* ids, u32 row, u32 picks, u32 fl,
-                                                  u32 from, u32 to, u32 p, u32 p_end) {
+static __device__ __forceinline__ u32 mla_pick_id(
+    const u32* ids, const u32* stage_ids, u32 row, u32 picks, u32 fl,
+    u32 from, u32 to, u32 p, u32 p_end) {
     if (p >= p_end) return 0xFFFFFFFFu;
+    if (stage_ids != nullptr) return stage_ids[u64(row) * picks + p];
     u32 c = (fl == 1u) ? ids[u64(row) * picks + p] : p;
     return (c >= from && c < to) ? c : 0xFFFFFFFFu;
 }
@@ -164,8 +166,12 @@ static __device__ __forceinline__ u64 kv_row_at(const u32* pt, u32 slot, u32 pos
 }
 
 static __device__ __forceinline__ const u8* kv_row_ptr(
-    const void* dev, const void* host, const u32* pt, u32 slot, u32 pos, u32 ctx, u32 sh,
-    u64 row_bytes, bool& is_host) {
+    const void* dev, const void* host, const void* stage_kv, const u32* pt, u32 slot, u32 pos,
+    u32 ctx, u32 sh, u64 row_bytes, bool& is_host) {
+    if (stage_kv != nullptr && (pos & 0x80000000u) != 0u) {
+        is_host = false;
+        return static_cast<const u8*>(stage_kv) + u64(pos & 0x7FFFFFFFu) * row_bytes;
+    }
     if (sh == 0u || sh == 32u) {
         is_host = false;
         return static_cast<const u8*>(dev) + kv_row_at(pt, slot, pos, ctx, sh) * row_bytes;
@@ -190,7 +196,42 @@ struct mla_args {
     u32 rows, keys, context, heads, picks, from_list, before, after, splits;
     const u32* page_table;
     u32 page_shift, has_sinks;
+    const u32* stage;
+    u32 stage_ids_off, stage_kv_off;
 };
+
+struct mla_stage {
+    const u32* ids;
+    const void* kv;
+};
+
+static __device__ __forceinline__ mla_stage mla_stage_for(const mla_args& a) {
+    if (a.stage_kv_off != 0u && a.kv_host != nullptr && a.page_shift > 0u && a.page_shift < 31u &&
+        a.stage[0] != 0u) {
+        return {a.stage + a.stage_ids_off, static_cast<const void*>(a.stage + a.stage_kv_off)};
+    }
+    return {nullptr, nullptr};
+}
+
+template <u32 STEP>
+static __device__ __forceinline__ void mla_stage_bf16(
+    const u16* kv, const u16* kv_host, const void* stage_kv, const u32* pt, u32 slot, u32 j,
+    u32 ctx, u32 sh, u32 lane, u16* dst) {
+    bool is_host = false;
+    const u16* row_p = (j != 0xFFFFFFFFu)
+        ? reinterpret_cast<const u16*>(kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j, ctx, sh, 576ull * 2ull, is_host))
+        : kv;
+    if (is_host) {
+#pragma unroll
+        for (u32 q8 = lane; q8 < 72u; q8 += STEP)
+            *reinterpret_cast<uint4*>(dst + q8 * 8u) = *reinterpret_cast<const uint4*>(row_p + u64(q8) * 8ull);
+    } else {
+        u32 bytes = (j != 0xFFFFFFFFu) ? 16u : 0u;
+#pragma unroll
+        for (u32 q8 = lane; q8 < 72u; q8 += STEP)
+            attn_cp_async16(dst + q8 * 8u, row_p + u64(q8) * 8ull, bytes);
+    }
+}
 
 struct mla_window {
     u32 row, h0, slot, from, to, p_begin, p_end;
@@ -229,10 +270,10 @@ static __device__ __forceinline__ mla_window mla_window_for(const mla_args& a, S
 }
 
 static __device__ __forceinline__ void mla_set_mask(
-    const u32* ids, u32 row, u32 picks, u32 fl, u32 from, u32 to, u32 p0, u32 p_end, u32 tid,
-    u32* out_mask) {
+    const u32* ids, const u32* stage_ids, u32 row, u32 picks, u32 fl, u32 from, u32 to, u32 p0,
+    u32 p_end, u32 tid, u32* out_mask) {
     if (tid < 32u) {
-        bool ok = mla_pick_id(ids, row, picks, fl, from, to, p0 + tid, p_end) != 0xFFFFFFFFu;
+        bool ok = mla_pick_id(ids, stage_ids, row, picks, fl, from, to, p0 + tid, p_end) != 0xFFFFFFFFu;
         u32 m = __ballot_sync(0xFFFFFFFFu, ok);
         if (tid == 0u) *out_mask = m;
     }
@@ -305,6 +346,7 @@ static __device__ __forceinline__ bool mla_attend_init(
 
 #define MLA_PACK_ARGS \
     mla_args{q, kv, kv_host, ids, slots, positions, sinks, part, scale, rows, keys, context, \
-             heads, picks, from_list, before, after, splits, page_table, page_shift, has_sinks}
+             heads, picks, from_list, before, after, splits, page_table, page_shift, has_sinks, \
+             stage, stage_ids_off, stage_kv_off}
 
 #endif
