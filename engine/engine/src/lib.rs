@@ -457,13 +457,6 @@ impl Engine {
         self.stateful = true;
     }
 
-    /// Sets or clears pre-encoded visual embeddings for `slot`.
-    pub fn set_slot_visual(&mut self, slot: u32, visual: Option<VisualPrompt>) {
-        if let Some(cell) = self.slot_visual.get_mut(slot as usize) {
-            *cell = visual;
-        }
-    }
-
     /// Whether slots carry state that a kept prefix cannot restore.
     pub fn stateful(&self) -> bool {
         self.stateful

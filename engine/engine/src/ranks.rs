@@ -2,10 +2,10 @@
 
 use crate::kept::Kept;
 use crate::lanes::{decode_patches, encode_patches};
-use crate::{Asks, Engine, Error, Head, Place, Row};
+use crate::{Asks, Engine, Error, Head, Place, Row, VisualPrompt, VisualSpan};
 use tessera_engine_comm::{Backed, HostPool, Reader, Transport, Writer};
 use tessera_engine_hooks::open_rank;
-use tessera_graph::Graph;
+use tessera_graph::{Bf16, Graph};
 use tessera_kv::{DiskKv, DiskMsg, KvConfig, PageCopy, StoreStats, decode_msg};
 use tessera_lower::{Device, Recipe, Settings, Wants};
 use tessera_run::{Profile, Ranks, Run};
@@ -127,6 +127,38 @@ impl Engine {
         }
     }
 
+    /// Sets or clears visual embeddings for `slot` across ranks.
+    pub fn set_slot_visual(&mut self, slot: u32, mut visual: Option<VisualPrompt>) {
+        let had = self
+            .slot_visual
+            .get(slot as usize)
+            .is_some_and(Option::is_some);
+        if visual.is_none() && !had {
+            return;
+        }
+        let lead = self.control.as_ref().is_some_and(|c| c.rank() == 0);
+        if lead {
+            if let Some(vis) = &mut visual {
+                for x in &mut vis.embeddings {
+                    *x = f32::from(Bf16::from(*x));
+                }
+            }
+            let msg = encode_visual(slot, visual.as_ref());
+            let _ = self.round(&msg);
+        }
+        if let Some(cell) = self.slot_visual.get_mut(slot as usize) {
+            *cell = visual;
+        }
+    }
+
+    fn apply_visual(&mut self, bytes: &[u8]) {
+        if let Some((slot, vis)) = decode_visual(bytes)
+            && let Some(cell) = self.slot_visual.get_mut(slot as usize)
+        {
+            *cell = vis;
+        }
+    }
+
     /// Rank 0's launch bytes of one round. None without ranks.
     pub(crate) fn told(&mut self, mine: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         let Some(control) = &self.control else {
@@ -149,6 +181,7 @@ impl Engine {
             };
             match u32::from_le_bytes(*tag) {
                 LAUNCH => return Ok(Some(rest.to_vec())),
+                SET_VISUAL => self.apply_visual(rest),
                 tag => self.profile_ranked(tag == PROFILE_ON),
             }
             mine = self
@@ -541,6 +574,72 @@ impl Engine {
 const LAUNCH: u32 = 0;
 const PROFILE_ON: u32 = 1;
 const PROFILE_OFF: u32 = 2;
+const SET_VISUAL: u32 = 3;
+
+/// Encodes a `SET_VISUAL` control message with BF16 embeddings.
+pub(crate) fn encode_visual(slot: u32, visual: Option<&VisualPrompt>) -> Vec<u8> {
+    let Some(v) = visual else {
+        let mut w = Writer(Vec::with_capacity(12));
+        w.u32(SET_VISUAL).u32(slot).u32(0);
+        return w.0;
+    };
+    let cap = 20 + v.spans.len() * 24 + v.embeddings.len() * 2;
+    let mut w = Writer(Vec::with_capacity(cap));
+    w.u32(SET_VISUAL)
+        .u32(slot)
+        .u32(1)
+        .u32(v.hidden as u32)
+        .u32(v.spans.len() as u32);
+    for s in &v.spans {
+        w.u32(s.pos)
+            .u32(s.len)
+            .u32(s.embed_off)
+            .u32(s.grid_h)
+            .u32(s.grid_w)
+            .u32(s.row_stride);
+    }
+    w.u32(v.embeddings.len() as u32);
+    for &x in &v.embeddings {
+        w.raw(&Bf16::from(x).0.to_le_bytes());
+    }
+    w.0
+}
+
+/// Decodes a `SET_VISUAL` payload past its tag.
+pub(crate) fn decode_visual(bytes: &[u8]) -> Option<(u32, Option<VisualPrompt>)> {
+    let mut r = Reader(bytes);
+    let slot = r.u32()?;
+    if r.u32()? == 0 {
+        return Some((slot, None));
+    }
+    let hidden = r.u32()? as usize;
+    let n_spans = r.u32()? as usize;
+    let mut spans = Vec::with_capacity(n_spans);
+    for _ in 0..n_spans {
+        spans.push(VisualSpan {
+            pos: r.u32()?,
+            len: r.u32()?,
+            embed_off: r.u32()?,
+            grid_h: r.u32()?,
+            grid_w: r.u32()?,
+            row_stride: r.u32()?,
+        });
+    }
+    let n_emb = r.u32()? as usize;
+    let raw = r.take(n_emb.checked_mul(2)?)?;
+    let mut embeddings = Vec::with_capacity(n_emb);
+    for pair in raw.as_chunks::<2>().0 {
+        embeddings.push(f32::from(Bf16(u16::from_le_bytes(*pair))));
+    }
+    Some((
+        slot,
+        Some(VisualPrompt {
+            embeddings,
+            hidden,
+            spans,
+        }),
+    ))
+}
 
 /// Encodes COW page copies for follower ranks.
 fn encode_copies(words: &mut Writer, copies: &[(usize, PageCopy, Option<bool>)]) {

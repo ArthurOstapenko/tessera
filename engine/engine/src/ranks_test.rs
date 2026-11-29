@@ -1,4 +1,9 @@
-use crate::ranks::zigzag_order;
+use crate::ranks::{decode_visual, encode_visual, zigzag_order};
+use crate::testing::{float_weights, host_settings, loopback_links, row, two_place};
+use crate::{Engine, VisualPrompt, VisualSpan};
+use tessera_engine_comm::Transport;
+use tessera_lower::Recipe;
+use tessera_models::hy4::{Config, PlainLatent, stepper};
 
 #[test]
 fn zigzag_balances_chunks() {
@@ -26,4 +31,91 @@ fn zigzag_balances_chunks() {
     }
     assert!(zigzag_order(4, 2, 2, 8).is_none());
     assert!(zigzag_order(16, 1, 1, 8).is_none());
+}
+
+#[test]
+fn visual_codec_roundtrip() {
+    let vis = VisualPrompt {
+        embeddings: vec![1.5, -2.25, 0.0, 4.0],
+        hidden: 2,
+        spans: vec![VisualSpan {
+            pos: 3,
+            len: 2,
+            embed_off: 0,
+            grid_h: 1,
+            grid_w: 2,
+            row_stride: 2,
+        }],
+    };
+    let wire = encode_visual(2, Some(&vis));
+    let (slot, got) = decode_visual(&wire[4..]).unwrap();
+    let got = got.unwrap();
+    assert_eq!((slot, got.hidden, got.spans), (2, 2, vis.spans));
+    assert_eq!(got.embeddings, vis.embeddings);
+
+    let clear = encode_visual(2, None);
+    assert_eq!(clear.len(), 12);
+    let (slot, cleared) = decode_visual(&clear[4..]).unwrap();
+    assert_eq!(slot, 2);
+    assert!(cleared.is_none());
+}
+
+fn open_vis(g: tessera_graph::Graph, links: Option<[tessera_engine_comm::Sockets; 2]>) -> Engine {
+    let settings = host_settings();
+    let stored = float_weights(&g, 13);
+    let mut eng = match links {
+        Some([sums, ctrl]) => Engine::open_ranked(
+            g,
+            16,
+            (&Recipe::default(), &settings),
+            two_place(false),
+            sums,
+            Box::new(ctrl) as Box<dyn Transport>,
+        ),
+        None => Engine::open(g, 16, &Recipe::default(), &settings),
+    }
+    .unwrap();
+    eng.load(&stored).unwrap();
+    eng
+}
+
+#[test]
+fn ranks_sync_visual() {
+    let mut cfg = Config::hy4_small();
+    (cfg.mrope_section, cfg.multimodal) = ([1, 1, 0], true);
+    let hidden = cfg.stack.hidden as usize;
+    let g = stepper::<PlainLatent>(&cfg);
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let g1 = g.clone();
+    let follower = std::thread::spawn(move || open_vis(g1, Some([s1, c1])).follow().unwrap());
+    let mut lead = open_vis(g.clone(), Some([s0, c0]));
+    let mut alone = open_vis(g, None);
+
+    let vis = VisualPrompt {
+        embeddings: (0..2 * hidden)
+            .map(|i| if i % 2 == 0 { 2.5 } else { -1.5 })
+            .collect(),
+        hidden,
+        spans: vec![VisualSpan {
+            pos: 1,
+            len: 2,
+            embed_off: 0,
+            grid_h: 1,
+            grid_w: 2,
+            row_stride: 2,
+        }],
+    };
+    let rows = vec![row(0, 2, 0), row(0, 9, 1), row(0, 9, 2), row(0, 4, 3)];
+    lead.set_slot_visual(0, Some(vis.clone()));
+    alone.set_slot_visual(0, Some(vis));
+    let (got_vis, want_vis) = (lead.step(&rows).unwrap(), alone.step(&rows).unwrap());
+    assert_eq!(got_vis, want_vis);
+
+    lead.set_slot_visual(0, None);
+    alone.set_slot_visual(0, None);
+    let (got_txt, want_txt) = (lead.step(&rows).unwrap(), alone.step(&rows).unwrap());
+    assert_eq!(got_txt, want_txt);
+    assert_ne!(got_vis, got_txt);
+    lead.dismiss().unwrap();
+    follower.join().unwrap();
 }
