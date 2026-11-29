@@ -3,10 +3,10 @@
 use crate::api::{Chat, Finish, Generator, Params, Refused, Score, Sink, Step, Tokens, ToolChoice};
 use crate::guided::Guides;
 use crate::scopes;
-use crate::vision::hy4::Hy4Vision;
+use crate::vision::tower::VisionTower;
 use crate::{Error, Spool, Stops};
 use std::sync::{Arc, Mutex, mpsc};
-use tessera_chat::{Message, RenderOptions, ResponseParser, Template};
+use tessera_chat::{Message, MessagePart, RenderOptions, ResponseParser, Template};
 use tessera_engine::{Event, Read, Reason, Request, Stacked, VisualPrompt};
 use tessera_tokenize::hf::Hf;
 
@@ -24,7 +24,7 @@ pub struct Generate {
     /// above zero.
     pub sampling: bool,
     /// Vision tower runner for multimodal chat prompts.
-    pub vision: Option<Arc<Hy4Vision>>,
+    pub vision: Option<Arc<VisionTower>>,
 }
 
 /// The guides an engine thread applies.
@@ -84,6 +84,40 @@ impl Chat for Generate {
         Ok(template.render_options(messages, options)?)
     }
 
+    fn render_multimodal(
+        &self,
+        messages: &[Message],
+        options: &RenderOptions<'_>,
+    ) -> Result<(String, Vec<usize>), Error> {
+        let template = self
+            .template
+            .as_ref()
+            .ok_or("the model has no chat template")?;
+        if messages.is_empty() {
+            return Err("no messages".into());
+        }
+        let inlined;
+        let active = if let Some(parser) = &self.response
+            && !template.mentions("tool_calls")
+        {
+            inlined = parser.inline_calls(messages);
+            inlined.as_slice()
+        } else {
+            messages
+        };
+        if let Some((mark, wrapped)) = self.vision.as_deref().and_then(VisionTower::image_marks) {
+            return Ok(template.render_multimodal(active, options, mark, wrapped)?);
+        }
+        let prompt = template.render_options(active, options)?;
+        let count = active
+            .iter()
+            .filter_map(|m| m.parts.as_deref())
+            .flatten()
+            .filter(|p| matches!(p, MessagePart::ImageUrl {}))
+            .count();
+        Ok((prompt, (0..count).collect()))
+    }
+
     fn response(&self) -> Option<&ResponseParser> {
         self.response.as_ref()
     }
@@ -112,6 +146,10 @@ impl Queued {
 impl Generator for Queued {
     fn supports_guides(&self) -> bool {
         matches!(self.generate.steer, Steer::Guided(_))
+    }
+
+    fn vision_model(&self) -> Option<&'static str> {
+        self.generate.vision.as_deref().map(VisionTower::model_name)
     }
 
     fn prepare_visual(

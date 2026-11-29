@@ -11,9 +11,14 @@ pub struct MockGenerator {
     pub asked: Mutex<Option<Params>>,
     /// Custom output chunks, with the last sent in `Done`.
     pub pieces: Vec<String>,
+    /// Optional vision tower name for `/v1/models` card tests.
+    pub vision_model: Option<&'static str>,
 }
 
 impl Generator for MockGenerator {
+    fn vision_model(&self) -> Option<&'static str> {
+        self.vision_model
+    }
     fn generate(&self, _prompt: Vec<u32>, params: Params, mut sink: Sink) -> Result<(), Error> {
         // Schemas that are not objects are refused, as llguidance does.
         if let Some(Format::Schema(schema)) = &params.format

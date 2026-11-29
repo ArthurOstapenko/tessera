@@ -193,6 +193,8 @@ pub struct Settings {
     pub split_rows: usize,
     /// Minimum batch rows for row ownership across ranks. `0` disables.
     pub own_rows: usize,
+    /// Optional sidecar vision checkpoint path override.
+    pub vision_path: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -224,6 +226,7 @@ impl Default for Settings {
             attic: None,
             split_rows: 4096,
             own_rows: 16,
+            vision_path: None,
         }
     }
 }

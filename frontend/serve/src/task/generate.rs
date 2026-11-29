@@ -15,7 +15,7 @@ use tessera_engine::turns::{Asker, Seated, Turn};
 use tessera_engine::{Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore};
 use tessera_engine::{Recipe, Settings, Steps};
 use tessera_tasks::api::Score;
-use tessera_tasks::{Generate, Guides, Hy4Vision, Job, Queued, Steer};
+use tessera_tasks::{Generate, Guides, Job, Queued, Steer, VisionTower};
 
 pub static ENTRY: Entry = Entry {
     task: "generate",
@@ -530,8 +530,12 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let at = [slots, context];
     let manifest = load.given("--manifest");
     let mut config = o.config.clone();
-    if let Some(path) = load.given("--vision-path") {
-        config.set_vision_path(std::path::PathBuf::from(path));
+    if let Some(path) = load
+        .given("--vision-path")
+        .map(std::path::PathBuf::from)
+        .or_else(|| settings.vision_path.clone())
+    {
+        config.set_vision_path(path);
     }
     let module = o.module.as_deref();
     let loaded = phase(&o.progress, "read model", |_| {
@@ -578,7 +582,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let vision = match loaded.vision {
         Some(vis) => Some(Arc::new(
             phase(&o.progress, "vision tower", |_| {
-                Hy4Vision::open(vis, settings.clone()).map_err(|e| e.to_string())
+                VisionTower::open(vis, settings.clone()).map_err(|e| e.to_string())
             })?,
         )),
         None => None,

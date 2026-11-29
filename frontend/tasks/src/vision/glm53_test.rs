@@ -1,13 +1,18 @@
 use super::glm53::{PATCH, PATCH_DIM, pack_batch, plan, prepare_rgb, span_of};
 use super::synthetic_rgb;
+use super::tower::{append_chunk_embeds, expand_prompt};
 
 #[test]
 fn span_geometry_checks() {
-    assert_eq!(span_of(8, 8).unwrap(), 20);
-    assert_eq!(span_of(16, 16).unwrap(), 72);
-    assert_eq!(span_of(28, 28).unwrap(), 210);
-    assert_eq!(span_of(178, 178).unwrap(), 8010);
-    assert_eq!(span_of(16_000, 2).unwrap(), 16_000);
+    for (h, w, want) in [
+        (8, 8, 20),
+        (16, 16, 72),
+        (28, 28, 210),
+        (178, 178, 8010),
+        (16_000, 2, 16_000),
+    ] {
+        assert_eq!(span_of(h, w).unwrap(), want);
+    }
     for (h, w) in [(0, 8), (7, 8), (6, 6), (180, 180), (16_002, 2)] {
         assert!(span_of(h, w).is_err(), "{h}x{w} should fail");
     }
@@ -51,4 +56,19 @@ fn plan_and_pack_parity() {
             &batch.patches[base + frame..base + 2 * frame]
         );
     }
+
+    // Row-break interleaving and placeholder expansion.
+    let (mut emb, mut spans) = (Vec::new(), Vec::new());
+    let raw = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    append_chunk_embeds(&[(2, 2)], &raw, 2, Some(&[9.0, 9.0]), &mut emb, &mut spans);
+    assert_eq!(
+        emb,
+        [1.0, 2.0, 3.0, 4.0, 9.0, 9.0, 5.0, 6.0, 7.0, 8.0, 9.0, 9.0]
+    );
+    let (toks, vp) = expand_prompt(vec![10, 99, 11], 99, spans, emb, 2).unwrap();
+    assert_eq!(toks, [10, 99, 99, 99, 99, 99, 99, 11]);
+    assert_eq!(
+        (vp.spans[0].pos, vp.spans[0].len, vp.spans[0].row_stride),
+        (1, 6, 3)
+    );
 }

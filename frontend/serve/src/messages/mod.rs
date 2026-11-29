@@ -461,9 +461,10 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         reasoning_effort: None,
         tools: &tools,
     };
-    let rendered = chat
-        .render_options(&msgs, &options)
+    let (rendered, order) = chat
+        .render_multimodal(&msgs, &options)
         .map_err(|e| Fail::bad(e.to_string()))?;
+    let images = crate::reorder_images(images, &order).map_err(Fail::bad)?;
     let thinking = parser
         .as_ref()
         .is_some_and(|p| p.starts_thinking(&rendered));

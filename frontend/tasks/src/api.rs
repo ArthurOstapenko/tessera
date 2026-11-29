@@ -4,7 +4,7 @@ use crate::Error;
 use crate::scopes::{Sequence, Thinking};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tessera_chat::{Message, RenderOptions, ResponseParser};
+use tessera_chat::{Message, MessagePart, RenderOptions, ResponseParser};
 pub use tessera_engine::Read;
 use tessera_engine::{Penalties, Sampling, VisualPrompt};
 
@@ -44,6 +44,21 @@ pub trait Chat: Send + Sync {
             options.think.unwrap_or(true),
             options.reasoning_effort,
         )
+    }
+
+    fn render_multimodal(
+        &self,
+        messages: &[Message],
+        options: &RenderOptions<'_>,
+    ) -> Result<(String, Vec<usize>), Error> {
+        let prompt = self.render_options(messages, options)?;
+        let count = messages
+            .iter()
+            .filter_map(|m| m.parts.as_deref())
+            .flatten()
+            .filter(|p| matches!(p, MessagePart::ImageUrl {}))
+            .count();
+        Ok((prompt, (0..count).collect()))
     }
 
     fn response(&self) -> Option<&ResponseParser> {
@@ -162,6 +177,11 @@ pub trait Generator: Send + Sync {
 
     fn supports_guides(&self) -> bool {
         true
+    }
+
+    /// Vision tower identifier advertised on `/v1/models`, when attached.
+    fn vision_model(&self) -> Option<&'static str> {
+        None
     }
 }
 

@@ -41,6 +41,8 @@ struct Env {
     split_rows: Option<usize>,
     /// Minimum batch rows for row ownership, or `0`.
     own_rows: Option<usize>,
+    /// Sidecar vision checkpoint path override.
+    vision_path: Option<PathBuf>,
 }
 
 /// A variable a request may set for one command.
@@ -237,6 +239,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         attic: parse_attic(env.attic.as_deref(), env.attic_key_file, &var),
         split_rows: env.split_rows.unwrap_or(4096),
         own_rows: env.own_rows.unwrap_or(16),
+        vision_path: env.vision_path,
     }
 }
 

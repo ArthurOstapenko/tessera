@@ -102,6 +102,24 @@ fn with_model<T>(slot: &Slot, f: impl FnOnce(&Model) -> Result<T, Refusal>) -> R
     f(slot.get().ok_or_else(loading)?)
 }
 
+/// Reorders decoded request images to match rendered placeholder order.
+pub(crate) fn reorder_images(
+    images: Vec<Vec<u8>>,
+    order: &[usize],
+) -> Result<Vec<Vec<u8>>, &'static str> {
+    if order.len() == images.len() && order.iter().enumerate().all(|(i, &o)| i == o) {
+        return Ok(images);
+    }
+    let mut out = Vec::with_capacity(order.len());
+    for &idx in order {
+        let Some(img) = images.get(idx) else {
+            return Err("rendered image order out of bounds");
+        };
+        out.push(img.clone());
+    }
+    Ok(out)
+}
+
 /// The messages as one prompt, by the model's template.
 fn render(
     model: &Model,
@@ -139,9 +157,10 @@ fn render(
         reasoning_effort: effort,
         tools: &tools,
     };
-    let prompt = chat
-        .render_options(&messages, &options)
+    let (prompt, order) = chat
+        .render_multimodal(&messages, &options)
         .map_err(|e| bad(e.to_string(), "messages"))?;
+    let images = reorder_images(images, &order).map_err(|e| bad(e, "messages"))?;
     Ok((prompt, images, !tools.is_empty()))
 }
 
@@ -200,6 +219,10 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
         "root": m.info.name,
         "max_model_len": m.info.context,
     });
+    if let Some(vm) = m.generator.as_deref().and_then(|g| g.vision_model()) {
+        out["vision"] = true.into();
+        out["vision_model"] = vm.into();
+    }
     if let Some(seat) = turns.and_then(|t| t.status(&m.info.name)) {
         out["resident"] = seat.resident.into();
         out["bytes"] = seat.bytes.into();

@@ -109,6 +109,18 @@ fn retrieve_model() {
     assert_eq!(status, 404);
     assert_eq!(missing["error"]["type"], "NotFoundError");
     assert_eq!(missing["error"]["param"], "model");
+
+    let vis = Arc::new(MockGenerator {
+        vision_model: Some("glm53v"),
+        ..MockGenerator::default()
+    });
+    let (status, card) = json(&loaded(&vis, false), "/v1/models/m", None);
+    assert_eq!(
+        (status, &card["vision"], &card["vision_model"]),
+        (200, &serde_json::json!(true), &serde_json::json!("glm53v"))
+    );
+    let reordered = crate::reorder_images(vec![vec![1], vec![2]], &[1, 0]).unwrap();
+    assert_eq!(reordered, vec![vec![2], vec![1]]);
 }
 
 #[test]
