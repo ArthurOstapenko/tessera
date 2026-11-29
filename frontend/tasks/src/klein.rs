@@ -11,9 +11,9 @@ use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::vae;
-use tessera_bundle::tokenize::hf::Hf;
 use tessera_engine::Settings;
 use tessera_engine::progress::{Progress, Unit};
+use tessera_tokenize::hf::Hf;
 
 /// Channels per latent token.
 const LATENT: usize = tessera_engine::flux2::LATENT as usize;

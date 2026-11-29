@@ -5,9 +5,9 @@ use serde::Serialize;
 use std::cmp::Ordering;
 use std::path::Path;
 use std::time::Instant;
-use tessera_bundle::tokenize::hf::Hf;
 use tessera_bundle::{Overrides, forward as open};
 use tessera_engine::{DimName, Model, Recipe, Tensor};
+use tessera_tokenize::hf::Hf;
 
 /// Picks reported after each prompt's last row.
 const TOP: usize = 5;

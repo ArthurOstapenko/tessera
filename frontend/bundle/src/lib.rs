@@ -22,7 +22,6 @@ pub(crate) mod repack;
 mod repack_test;
 pub mod sprite;
 pub mod taps;
-pub mod tokenize;
 
 pub use arch::architectures;
 
@@ -38,7 +37,7 @@ use tessera_engine::keys::{At, Keys, Offered};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::wasm::Module;
 use tessera_engine::{DimName, Graph, Pins, PleConfig, Steps, Tensor, Weight};
-use tokenize::hf::Hf;
+use tessera_tokenize::hf::Hf;
 
 /// One id or a list, the `generation_config.json` shape.
 #[derive(Deserialize)]

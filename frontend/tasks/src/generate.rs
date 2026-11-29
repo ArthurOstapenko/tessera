@@ -5,9 +5,9 @@ use crate::guided::Guides;
 use crate::scopes;
 use crate::{Error, Spool, Stops};
 use std::sync::{Arc, Mutex, mpsc};
-use tessera_bundle::tokenize::hf::Hf;
 use tessera_chat::{Message, RenderOptions, ResponseParser, Template};
 use tessera_engine::{Event, Read, Reason, Request, Stacked};
+use tessera_tokenize::hf::Hf;
 
 /// A request for the engine thread, and its sink.
 pub type Job = (Request, tessera_engine::Sink);

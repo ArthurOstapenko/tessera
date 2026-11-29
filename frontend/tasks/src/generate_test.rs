@@ -3,8 +3,8 @@ use crate::api::{Finish, Format, Generator, Params, Refused, Step, ToolChoice};
 use crate::generate::{Generate, Queued, Steer};
 use crate::guided::Guides;
 use std::sync::{Arc, Mutex, mpsc};
-use tessera_bundle::tokenize::hf::Hf;
 use tessera_engine::{Event, Guide, Penalties, Prefix, Reason, Sampling};
+use tessera_tokenize::hf::Hf;
 
 struct Open;
 

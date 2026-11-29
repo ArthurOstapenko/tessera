@@ -3,12 +3,12 @@
 use crate::arch::{Spot, arch};
 use crate::family::encoder::{Embeds, Encoder, Shape, Vision};
 use crate::names::repo;
-use crate::tokenize::hf::Hf;
 use crate::{Loaded, Overrides, pull_raw};
 use std::error::Error;
 use std::path::Path;
 use tessera_engine::Linear;
 use tessera_engine::qwen3_vl::{Config, text_program, vision_program};
+use tessera_tokenize::hf::Hf;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 

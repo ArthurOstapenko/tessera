@@ -9,9 +9,9 @@ mod tag_test;
 use crate::Error;
 use std::path::Path;
 use tessera_bundle::family::tagger::{MAX_CONTEXT, Pipeline};
-use tessera_bundle::tokenize::spacy::Word;
 use tessera_engine::tagger::{PAD, input};
 use tessera_engine::{Model, Recipe, Settings, Tensor};
+use tessera_tokenize::spacy::Word;
 
 pub struct Tagger {
     model: Model,

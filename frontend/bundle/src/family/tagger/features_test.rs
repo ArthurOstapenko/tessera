@@ -2,8 +2,8 @@
 // Ported from spaCy. Copyright ExplosionAI GmbH, see LICENSE.md.
 
 use super::features::{Features, hash_string, thinc_hash, with_shape};
-use crate::tokenize::spacy::Word;
 use std::collections::HashMap;
+use tessera_tokenize::spacy::Word;
 
 /// spaCy 3.8 and Thinc 8 give these values.
 #[test]

@@ -158,6 +158,7 @@ for offline analysis.
 <tr><td>&emsp;<a href="frontend/settings">settings/</a></td><td>tessera-frontend-settings</td><td>Settings read once from the environment, passed down</td></tr>
 <tr><td>&emsp;<a href="frontend/task-derive">task-derive/</a></td><td>tessera-task-derive</td><td>#[derive(Task)] for tesserax task and command arguments</td></tr>
 <tr><td>&emsp;<a href="frontend/tasks">tasks/</a></td><td>tessera-tasks</td><td>Text in, answers out: generation and tagging over a loaded model</td></tr>
+<tr><td>&emsp;<a href="frontend/tokenize">tokenize/</a></td><td>tessera-tokenize</td><td>Text to tokens: Hugging Face vocabularies and spaCy's rules</td></tr>
 <tr><td colspan="3"><a href="tools"><b>tools/</b></a></td></tr>
 <tr><td>&emsp;<a href="tools/calibrate">calibrate/</a></td><td>tessera-calibrate</td><td>Times kernels on this machine and stores what they cost</td></tr>
 <tr><td>&emsp;<a href="tools/hessians">hessians/</a></td><td>tessera-hessians</td><td>Layer-streaming BF16 Hessian calibration generator for exlr8</td></tr>

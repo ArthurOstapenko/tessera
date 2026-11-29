@@ -1,9 +1,9 @@
 //! Logit programs over answer, thinking and tool-call scopes.
 
 use crate::api::{Params, Refused, ToolChoice};
-use tessera_bundle::tokenize::hf::Hf;
 use tessera_chat::{Markers, ResponseParser};
 use tessera_engine::{Allowed, Guide, Move, Penalties, Program, Scoped, Term};
+use tessera_tokenize::hf::Hf;
 
 const ANSWER: u8 = 0;
 const THINKING: u8 = 1;

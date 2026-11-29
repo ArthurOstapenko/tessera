@@ -3,11 +3,11 @@
 
 //! Thinc's saved models: msgpack nodes, attributes and float arrays.
 
-use crate::tokenize::Error;
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::collections::HashMap;
 use std::fmt;
+use tessera_tokenize::Error;
 
 pub struct Array {
     pub shape: Vec<usize>,

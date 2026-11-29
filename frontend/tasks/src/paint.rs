@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_bundle::Overrides;
 use tessera_bundle::sprite::{denoiser, text_tower};
-use tessera_bundle::tokenize::hf::Hf;
 use tessera_engine::wasm::Module;
 use tessera_engine::{Model, Recipe, Settings, Tensor};
+use tessera_tokenize::hf::Hf;
 
 const GRID: usize = 16;
 const PIXELS: usize = GRID * GRID;

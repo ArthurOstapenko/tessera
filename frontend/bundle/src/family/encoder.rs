@@ -3,12 +3,12 @@
 use crate::arch::{Arch, Spot, arch, read};
 use crate::names::repo;
 use crate::parts::{Cut, Part};
-use crate::tokenize::hf::Hf;
 use crate::{Overrides, pull};
 use std::error::Error;
 use std::path::Path;
 use tessera_engine::eg2::{Config, batched, program};
 use tessera_engine::{Graph, Linear, Pins, Weight};
+use tessera_tokenize::hf::Hf;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 

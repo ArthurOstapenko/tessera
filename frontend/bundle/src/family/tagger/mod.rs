@@ -9,13 +9,13 @@ mod features_test;
 mod symbols;
 mod thinc;
 
-use crate::tokenize::Error;
-use crate::tokenize::spacy::{Spacy, Word};
 use features::{Features, thinc_hash};
 use std::cell::RefCell;
 use std::path::Path;
 use tessera_engine::tagger::{Config, KEYS, PIECES, path, piece, program};
 use tessera_engine::{Graph, PathSeg, Tensor, Weight, bind};
+use tessera_tokenize::Error;
+use tessera_tokenize::spacy::{Spacy, Word};
 use thinc::{Array, Node};
 
 /// Tokens past this need a longer graph.

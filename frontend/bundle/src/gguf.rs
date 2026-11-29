@@ -1,7 +1,6 @@
 //! One GGUF file: graph, weights, tokenizer and template.
 
 use crate::names::Rule;
-use crate::tokenize::hf::Hf;
 use crate::{Bundle, ChatConfig};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -10,6 +9,7 @@ use tessera_checkpoint::Gguf;
 use tessera_engine::decoder::{Config, Scales};
 use tessera_engine::form::{F32_FORM, Load, named};
 use tessera_engine::{Graph, PathSeg, Pins, Stack, Steps};
+use tessera_tokenize::hf::Hf;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 

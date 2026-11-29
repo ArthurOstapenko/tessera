@@ -1,13 +1,13 @@
 //! The sprite denoiser and its CLIP text tower.
 
 use crate::Overrides;
-use crate::tokenize::hf::Hf;
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use tessera_checkpoint::{File, Offer, Torch};
 use tessera_engine::wasm::Module;
 use tessera_engine::{Graph, PathSeg, Tensor, Weight, bind, clip, fold, sprite};
+use tessera_tokenize::hf::Hf;
 
 /// Named tables of floats.
 type Tables = Vec<(String, Vec<f32>)>;

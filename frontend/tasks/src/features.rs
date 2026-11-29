@@ -4,10 +4,10 @@ use crate::Error;
 use std::path::Path;
 use tessera_bundle::Overrides;
 use tessera_bundle::taps::tapped;
-use tessera_bundle::tokenize::hf::Hf;
 use tessera_chat::{Message, Template};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{Model, Recipe, Settings, Tensor};
+use tessera_tokenize::hf::Hf;
 
 pub struct Features {
     model: Model,

@@ -4,9 +4,9 @@
 //! A token's spaCy features, and their hash table rows.
 
 use super::symbols::{BASE_NORMS, SYMBOLS};
-use crate::tokenize::spacy::{Word, is_space};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use tessera_tokenize::spacy::{Word, is_space};
 
 /// MurmurHash64A with seed 1 over raw bytes.
 fn hash_bytes(key: &[u8]) -> u64 {

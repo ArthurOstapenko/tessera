@@ -1,12 +1,12 @@
 //! A decoder's residual rows after chosen layers, as text features.
 
 use crate::family::decoder::family;
-use crate::tokenize::hf::Hf;
 use crate::{Overrides, Stream, Weights, config, numbered, pins};
 use std::error::Error;
 use std::path::Path;
 use tessera_checkpoint::Offer;
 use tessera_engine::{Graph, Pins, Weight};
+use tessera_tokenize::hf::Hf;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 

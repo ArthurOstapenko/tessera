@@ -4,7 +4,7 @@ use crate::Error;
 use llguidance::api::TopLevelGrammar;
 use llguidance::{ParserFactory, token_bytes_from_tokenizer_json};
 use std::sync::Arc;
-use tessera_bundle::tokenize::hf::Hf;
+use tessera_tokenize::hf::Hf;
 use toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 
 /// The token tree and the tokenizer, in llguidance's types.

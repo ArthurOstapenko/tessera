@@ -3,8 +3,8 @@
 use crate::Error;
 use crate::api::Format;
 use std::sync::Arc;
-use tessera_bundle::tokenize::hf::Hf;
 use tessera_engine::Guide;
+use tessera_tokenize::hf::Hf;
 
 /// Makes one guide per answer, for one loaded model.
 pub trait Guides: Send + Sync {
