@@ -238,37 +238,11 @@ impl<'a> BatchMtp<'a> {
         Ok(())
     }
 
-    /// Flushes deferred MTP prefill rows when another request joins.
-    pub(crate) fn demote_prefill(&mut self) -> Result<(), Error> {
-        let Some(p) = self.prefilling.front_mut() else {
-            return Ok(());
-        };
-        if !p.solo_mode {
-            return Ok(());
-        }
-        p.solo_mode = false;
-        let (slot, m_start) = (p.slot, p.m_start_init);
-        let m_toks = std::mem::take(&mut p.m_tok_buf);
-        let m_taps = std::mem::take(&mut p.m_tap_buf);
-        if let Some(peer) = &self.dual {
-            let raw = std::mem::take(&mut p.d_buf);
-            push_tail(&mut p.d_buf, &raw, peer.d_width);
-        }
-        if self.drafter.lanes().is_some() && !m_toks.is_empty() {
-            self.ensure_slot_pages(slot, m_start as usize + m_toks.len())?;
-        }
-        flush_mtp(
-            self.drafter,
-            slot,
-            m_start,
-            &m_toks,
-            &m_taps,
-            self.core.prefill_chunk,
-        )?;
+    /// Clears solo prefill mode when another request joins.
+    pub(crate) fn demote_prefill(&mut self) {
         if let Some(p) = self.prefilling.front_mut() {
-            p.mtp_valid = m_start as usize + m_toks.len();
+            p.solo_mode = false;
         }
-        Ok(())
     }
 
     /// Splits target taps into `(d_taps, m_taps)` for dual mode.

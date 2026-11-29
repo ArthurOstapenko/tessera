@@ -291,3 +291,42 @@ fn batch_dual_matches_target() {
         assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));
     }
 }
+
+#[test]
+fn batch_dual_streams_prefill() {
+    let settings = host_settings();
+    let (t_graph, d_graph, m_graph) = toy_dual_graphs(2, 32);
+    let t_w = weights(&t_graph, &mut Noise(67));
+    let d_w = weights(&d_graph, &mut Noise(71));
+    let m_w = weights(&m_graph, &mut Noise(73));
+    let prompt: &[u32] = &[2, 6, 1, 4, 7, 3, 5, 2, 6];
+    let mut base = open_target(&t_graph, &t_w, 32, &settings);
+    let want = gen_ids(&mut base, req(prompt, 4));
+    let mut target = open_target(&t_graph, &t_w, 32, &settings);
+    let mut dr = open_drafter(&d_graph, &d_w, 32, 4, 0, &settings);
+    let mut mtp_dr = open_mtp(&m_graph, &m_w, 32, &settings);
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let mut batch = BatchMtp::new_dual(&mut target, &mut dr, &mut mtp_dr, 2, dual_sel())
+            .unwrap()
+            .with_prefill_chunk(3);
+        batch.submit(req(prompt, 4), Box::new(move |e| tx.send(e).is_ok()));
+        // Non-final chunks stream into DFlash before final prefill.
+        assert!(batch.step().unwrap());
+        assert!(batch.step().unwrap());
+    }
+    assert_eq!(dr.launches(), 2);
+    let mut target = open_target(&t_graph, &t_w, 32, &settings);
+    let mut dr = open_drafter(&d_graph, &d_w, 32, 4, 0, &settings);
+    let mut mtp_dr = open_mtp(&m_graph, &m_w, 32, &settings);
+    let (tx, rx2) = std::sync::mpsc::channel();
+    let mut batch = BatchMtp::new_dual(&mut target, &mut dr, &mut mtp_dr, 2, dual_sel())
+        .unwrap()
+        .with_prefill_chunk(3);
+    batch.submit(req(prompt, 4), Box::new(move |e| tx.send(e).is_ok()));
+    while batch.step().unwrap() {}
+    drop(rx);
+    let evs: Vec<_> = rx2.try_iter().collect();
+    assert_eq!(collect_ids(&evs), want);
+    assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));
+}

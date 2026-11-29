@@ -456,10 +456,8 @@ pub(crate) struct PrefillSeq {
     pub(crate) mtp_valid: usize,
     pub(crate) solo_mode: bool,
     pub(crate) drop_before: usize,
-    pub(crate) m_start_init: u32,
+    pub(crate) d_ctx_pos: usize,
     pub(crate) d_buf: Vec<f32>,
-    pub(crate) m_tok_buf: Vec<u32>,
-    pub(crate) m_tap_buf: Vec<f32>,
 }
 
 /// Multi-slot continuous-batching MTP and optional DFlash decoder.
@@ -638,7 +636,7 @@ impl BatchMtp<'_> {
                 self.demote_solo()?;
             }
             if self.prefilling.len() == 1 && self.prefilling[0].solo_mode {
-                self.demote_prefill()?;
+                self.demote_prefill();
             }
             let solo_admit = self.dual.is_some() && self.mode.solo(self.flight(), admitted.len());
             let can_reuse = self.can_reuse();
@@ -665,10 +663,8 @@ impl BatchMtp<'_> {
                     mtp_valid: item.skip,
                     solo_mode: solo_admit,
                     drop_before,
-                    m_start_init: item.skip as u32,
+                    d_ctx_pos: 0,
                     d_buf: Vec::new(),
-                    m_tok_buf: Vec::new(),
-                    m_tap_buf: Vec::new(),
                 });
             }
         }
@@ -705,23 +701,40 @@ impl BatchMtp<'_> {
             let taps = self.core.target.step_taps_only(&rows)?;
             let shifted = &seq.request.tokens[pos0 + 1..pos0 + len + 1];
             if let Some((d_w, m_w)) = dual_widths {
-                if seq.solo_mode {
-                    if pos0 + len <= seq.drop_before {
-                        let (sl, p0, end) = (seq.slot, pos0 as u32, pos0 + len);
-                        self.run_mtp_prefill_chunk(sl, p0, shifted, &taps, d_w, m_w)?;
-                        (seq.m_start_init, seq.mtp_valid) = (end as u32, end);
-                    } else {
-                        let (dt, mt) = self.split_dual_taps(taps, len)?;
-                        let skip = seq.drop_before.saturating_sub(pos0);
-                        seq.d_buf.extend_from_slice(&dt[skip * d_w..]);
-                        seq.m_tok_buf.extend_from_slice(shifted);
-                        seq.m_tap_buf.extend_from_slice(&mt);
+                let end = pos0 + len;
+                if seq.solo_mode && end > seq.drop_before {
+                    let (dt, mt) = self.split_dual_taps(taps, len)?;
+                    if let Some(peer) = self.dual.as_mut() {
+                        if (n - seq.drop_before) + peer.block <= peer.dflash.context() {
+                            let skip = seq.drop_before.saturating_sub(pos0);
+                            let (d_end, d_pos) =
+                                (end - seq.drop_before, pos0 + skip - seq.drop_before);
+                            let wants = peer.dflash.draft_wants();
+                            peer.dflash.run_taps(
+                                0,
+                                seq.request.tokens[end],
+                                d_end,
+                                d_pos,
+                                TapsIn::Host(&dt[skip * d_w..]),
+                                wants,
+                            )?;
+                            seq.d_ctx_pos = d_end;
+                        }
+                        peer.push_rows(&mut seq.d_buf, &dt, 0, len);
                     }
+                    self.drafter.run_taps(
+                        seq.slot,
+                        pos0 as u32,
+                        shifted,
+                        TapsIn::Host(&mt),
+                        Wants::NONE,
+                        true,
+                    )?;
                 } else {
                     self.prefill_tail(&mut seq.d_buf, &taps, len)?;
                     self.run_mtp_prefill_chunk(seq.slot, pos0 as u32, shifted, &taps, d_w, m_w)?;
-                    seq.mtp_valid = pos0 + len;
                 }
+                seq.mtp_valid = end;
             } else {
                 self.drafter.run_taps(
                     seq.slot,
@@ -755,15 +768,12 @@ impl BatchMtp<'_> {
         if seq.solo_mode {
             let (dt, mt) = self.split_dual_taps(taps, len)?;
             let skip = seq.drop_before.saturating_sub(pos0);
-            seq.d_buf
-                .extend_from_slice(&dt[skip * dual_widths.expect("dual widths").0..]);
-            seq.m_tok_buf.extend_from_slice(&shifted);
-            seq.m_tap_buf.extend_from_slice(&mt);
+            let d_pending = dt[skip * dual_widths.expect("dual widths").0..].to_vec();
             let selector = self.dual.as_ref().expect("dual peer").selector.fresh();
             act.solo = Some(DualState::new(
                 selector,
-                (seq.drop_before, 0, seq.d_buf),
-                (seq.m_start_init, seq.m_tok_buf, seq.m_tap_buf),
+                (seq.drop_before, seq.d_ctx_pos, d_pending),
+                (pos0 as u32, shifted, mt),
             ));
             self.active.push(act);
             let idx = self.active.len() - 1;
