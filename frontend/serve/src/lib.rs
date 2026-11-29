@@ -45,9 +45,13 @@ use wire::{Detokenize, Messages, Refusal, Tokenize, bad, refuse};
 /// The model once it loads. Until then routes answer 503.
 pub type Slot = Arc<OnceLock<Model>>;
 
+/// Worker error or panic reason, once stopped.
+pub(crate) type Fault = Arc<OnceLock<String>>;
+
 /// Each served model by name. The first is the default.
 pub(crate) struct Models {
     pub(crate) named: Vec<(String, Slot)>,
+    pub(crate) fault: Fault,
     pub(crate) turns: Arc<Turns>,
 }
 
@@ -73,10 +77,16 @@ impl Models {
     /// Answers one request. Health lists `open`'s load steps.
     pub(crate) fn route(&self, open: Option<&Open>, request: &Request) -> Response {
         let mut slots = self.named.iter().map(|(_, slot)| slot);
+        let fault = self.fault.get().map(String::as_str);
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", path) if HEALTH.contains(&path) => {
-                health(slots.all(|s| s.get().is_some()), open)
+                health(slots.all(|s| s.get().is_some()), fault, open)
             }
+            ("GET", "/version" | "/metrics") => route(self.pick(&request.body), request),
+            ("POST", "/v1/messages") if fault.is_some() => {
+                messages::failed(fault.unwrap_or_default())
+            }
+            _ if fault.is_some() => refuse(500, fault.unwrap_or_default(), None).into(),
             ("GET", "/v1/models") => cards(slots, Some(&self.turns)),
             ("GET", path) if path.starts_with("/v1/models/") => {
                 model_card(slots, &path["/v1/models/".len()..], Some(&self.turns))
@@ -139,8 +149,12 @@ fn reply(slot: &Slot, f: impl FnOnce(&Model) -> Result<Value, Refusal>) -> Respo
 /// Paths that answer `health`.
 const HEALTH: [&str; 4] = ["/health", "/v1/health", "/v1/health/ready", "/ping"];
 
-/// Ready or loading, matching llama.cpp's status, with load steps.
-fn health(ready: bool, open: Option<&Open>) -> Response {
+/// Ready, loading, or failed, with open load steps.
+fn health(ready: bool, fault: Option<&str>, open: Option<&Open>) -> Response {
+    if let Some(message) = fault {
+        let error = json!({"code": 500, "message": message, "type": "server_error"});
+        return Response::json(500, &json!({"error": error}));
+    }
     if ready {
         return Response::json(200, &json!({"status": "ok"}));
     }
@@ -365,7 +379,7 @@ tessera_engine::metric!(IMAGES in API = Counter "tessera:image_requests_total", 
 pub fn route(slot: &Slot, request: &Request) -> Response {
     let body = request.body.as_slice();
     match (request.method.as_str(), request.path.as_str()) {
-        ("GET", path) if HEALTH.contains(&path) => health(slot.get().is_some(), None),
+        ("GET", path) if HEALTH.contains(&path) => health(slot.get().is_some(), None, None),
         ("GET", "/version") => Response::json(200, &json!({"version": env!("CARGO_PKG_VERSION")})),
         ("GET", "/v1/models") => cards(std::iter::once(slot), None),
         ("GET", path) if path.starts_with("/v1/models/") => {

@@ -1,12 +1,14 @@
 //! Loads each model on a thread and serves HTTP.
 
 use crate::task::{self, Load};
-use crate::{Models, Slot};
+use crate::{Fault, Models, Slot};
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::net::TcpListener;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 use tessera_bundle::Overrides;
 use tessera_engine::hf::LAYERS;
@@ -287,29 +289,94 @@ pub fn open(options: Options) -> Result<Slot, String> {
         .ok_or("no model".into())
 }
 
+/// Thread name for a model worker, fitting OS limits.
+pub(crate) fn worker_name(index: usize, count: usize, ranks: &crate::ranks::Ranks) -> String {
+    if !ranks.alone() {
+        format!("serve-engine-r{}", ranks.rank())
+    } else if count > 1 {
+        format!("serve-engine-{index}")
+    } else {
+        "serve-engine".into()
+    }
+}
+
+/// Extracts text from a panic payload.
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".into()
+    }
+}
+
+/// Records `err` on `fault` and sends it to `failures`.
+fn report_fault(fault: &Fault, failures: &Sender<String>, err: String) {
+    let _ = fault.set(err.clone());
+    if failures.send(err.clone()).is_err() {
+        eprintln!("tessera-serve: {err}");
+    }
+}
+
+/// Runs one worker, catching panics and recording failure.
+pub(crate) fn run_worker<F>(
+    name: &str,
+    model: &str,
+    fault: &Fault,
+    failures: &Sender<String>,
+    work: F,
+) where
+    F: FnOnce() -> Result<(), String>,
+{
+    let err = match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e,
+        Err(payload) => {
+            let msg = panic_message(payload.as_ref());
+            format!("worker {name} ({model}) panicked: {msg}")
+        }
+    };
+    report_fault(fault, failures, err);
+}
+
+/// Spawns one named worker thread and reports failures.
+pub(crate) fn spawn_worker<F>(
+    name: String,
+    model: String,
+    fault: Fault,
+    failures: Sender<String>,
+    work: F,
+) where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    let spawned = std::thread::Builder::new().name(name.clone()).spawn({
+        let (name, fault, failures) = (name.clone(), fault.clone(), failures.clone());
+        move || run_worker(&name, &model, &fault, &failures, work)
+    });
+    if let Err(e) = spawned {
+        report_fault(&fault, &failures, format!("spawn {name}: {e}"));
+    }
+}
+
 /// Loads each model on a thread and sends back failures.
 fn spawn_all(mut options: Options) -> (Models, Receiver<String>) {
     let turns = Turns::new(options.seating());
     let also = std::mem::take(&mut options.also);
+    let count = 1 + also.len();
     let (failures, failed) = channel();
+    let fault = Fault::default();
     let mut named = Vec::new();
     let check = tessera_engine::check::current_scope();
     let sizer = tessera_engine::sizer::current_scope();
-    for options in std::iter::once(options).chain(also) {
+    for (index, options) in std::iter::once(options).chain(also).enumerate() {
         let slot = Slot::default();
-        named.push((options.served(), slot.clone()));
-        let (turns, failures, check, sizer) = (
-            turns.clone(),
-            failures.clone(),
-            check.clone(),
-            sizer.clone(),
-        );
-        std::thread::spawn(move || {
-            let run = || {
-                if let Err(e) = load(options, slot, &turns) {
-                    let _ = failures.send(e);
-                }
-            };
+        let served = options.served();
+        let name = worker_name(index, count, &options.ranks);
+        named.push((served.clone(), slot.clone()));
+        let (turns, check, sizer) = (turns.clone(), check.clone(), sizer.clone());
+        spawn_worker(name, served, fault.clone(), failures.clone(), move || {
+            let run = || load(options, slot, &turns);
             let run = || match sizer {
                 Some(scope) => scope.run(run),
                 None => run(),
@@ -320,7 +387,14 @@ fn spawn_all(mut options: Options) -> (Models, Receiver<String>) {
             }
         });
     }
-    (Models { named, turns }, failed)
+    (
+        Models {
+            named,
+            fault,
+            turns,
+        },
+        failed,
+    )
 }
 
 /// Loads the models, then answers requests until killed.
@@ -353,22 +427,25 @@ pub fn run(mut options: Options) -> Result<(), String> {
         write_port(path, bound.port()).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     eprintln!("listening on {bound}");
-    let serving = std::thread::spawn(move || {
-        crate::http::run(listener, limits, move |request| {
-            if let Some(expected) = key.as_deref()
-                && let Some(denied) = check_auth(expected, request)
-            {
-                return denied;
-            }
-            models.route(Some(&open), request)
+    let serving = std::thread::Builder::new()
+        .name("serve-http".into())
+        .spawn(move || {
+            crate::http::run(listener, limits, move |request| {
+                if let Some(expected) = key.as_deref()
+                    && let Some(denied) = check_auth(expected, request)
+                {
+                    return denied;
+                }
+                models.route(Some(&open), request)
+            })
         })
-    });
+        .map_err(|e| format!("spawn serve-http: {e}"))?;
     if let Ok(e) = failed.recv() {
         return Err(e);
     }
     serving
         .join()
-        .map_err(|_| "the server thread panicked".into())
+        .map_err(|p| format!("worker serve-http panicked: {}", panic_message(p.as_ref())))
 }
 
 /// Writes `port` to `path` by rename, never in part.

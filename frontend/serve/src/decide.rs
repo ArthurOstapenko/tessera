@@ -362,7 +362,7 @@ fn decide(model: &Model, body: &[u8]) -> Result<Value, Refusal> {
     let score = score.ok_or_else(|| refuse(404, "the model does not score labels", None))?;
     let (questions, laid) = layout(model, wire::fields(model, body)?)?;
     let scores = score.score(laid.tokens, laid.reads);
-    let scores = scores.map_err(|e| refuse(503, e.to_string(), None))?;
+    let scores = scores.map_err(|e| refuse(500, e.to_string(), None))?;
     let mut got = vec![Value::Null; questions.len()];
     for (&i, logits) in laid.order.iter().zip(&scores) {
         got[i] = answer(&questions[i], logits);

@@ -182,7 +182,7 @@ fn start(
         .generate(prompt, params, Box::new(each))
         .map_err(|e| match e.downcast_ref::<Refused>() {
             Some(why) => bad(why.0.clone(), why.1),
-            None => refuse(503, e.to_string(), None),
+            None => refuse(500, e.to_string(), None),
         })?;
     Ok(Started {
         kind,
@@ -496,7 +496,7 @@ impl Started {
                 }
             }
         }
-        refuse(503, "the engine stopped", None).into()
+        refuse(500, "the inference worker stopped", None).into()
     }
 
     /// Sends each step as a chunk, then `[DONE]`.
@@ -546,7 +546,7 @@ impl Started {
             }
         }
         // The steps stopped before `Done`.
-        send(refuse(503, "the engine stopped", None).body());
+        send(refuse(500, "the inference worker stopped", None).body());
         let _ = out.send("[DONE]".into());
     }
 
@@ -724,7 +724,7 @@ impl Started {
                 return;
             }
         }
-        send(refuse(503, "the engine stopped", None).body());
+        send(refuse(500, "the inference worker stopped", None).body());
         let _ = out.send("[DONE]".into());
     }
 
