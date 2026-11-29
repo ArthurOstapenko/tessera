@@ -24,6 +24,7 @@ fn toy_mla() -> mla::Config {
         route_scale: 2.5,
         index: None,
         eps: 1e-6,
+        multimodal: false,
     }
 }
 

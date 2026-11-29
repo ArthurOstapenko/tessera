@@ -6,10 +6,10 @@ use crate::shared::{
 };
 use tessera_trace::DimName::*;
 use tessera_trace::{
-    Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Mask,
-    Model, Norm, Pairs, Role, Size, Tensor, TensorType, Vector, Weights,
+    Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear,
+    Mask, Model, Norm, Pairs, Port, Role, Shape, Size, Tensor, TensorType, Vector, Weights,
 };
-use tessera_trace::{pick, step_ports, tokens};
+use tessera_trace::{mask_port, pick, tokens};
 
 /// Width of the low-rank query.
 const Q_LATENT: DimName = DimName::named("QLatent");
@@ -47,6 +47,8 @@ pub struct Config {
     /// Some layers score keys first. None read them all.
     pub index: Option<Index>,
     pub eps: f32,
+    /// Exposes visual embedding splice ports before layer 0.
+    pub multimodal: bool,
 }
 
 /// The indexer's shape, and which layers run one.
@@ -86,6 +88,7 @@ impl Config {
             route_scale: 2.5,
             index: Some(index),
             eps: 1e-5,
+            multimodal: false,
         }
     }
 
@@ -106,6 +109,7 @@ impl Config {
             route_scale: 2.5,
             index: None,
             eps: 1e-6,
+            multimodal: false,
         }
     }
 
@@ -125,6 +129,7 @@ impl Config {
             route_scale: 2.5,
             index: None,
             eps: 1e-6,
+            multimodal: false,
         }
     }
 
@@ -277,6 +282,8 @@ struct Pass<'a> {
     m: &'a Model,
     c: &'a Config,
     positions: &'a Tensor,
+    /// Optional visual embeddings and keep mask (`1` text, `0` visual).
+    visual: Option<(&'a Tensor, &'a Tensor)>,
     /// When stepping: each row's slot, and every layer's kept rows.
     step: Option<(&'a Tensor, Vec<Cache>)>,
     /// Calibration taps recorded during tracing.
@@ -294,6 +301,7 @@ pub fn forward<R: Routed>(
         m,
         c,
         positions,
+        visual: None,
         step: None,
         calib: CalibTaps::default(),
     };
@@ -342,7 +350,12 @@ impl Pass<'_> {
         mut tap: impl FnMut(u64, &Tensor),
     ) -> Tensor {
         let (m, c) = (self.m, self.c);
-        let mut x = m.embed(tokens, &w.embed);
+        let base_emb = m.embed(tokens, &w.embed);
+        let axis = self.lead([]).len() as u32;
+        let mut x = match self.visual {
+            Some((embeds, mask)) => base_emb.mul(&mask.expand(axis, Hidden)).add(embeds),
+            None => base_emb,
+        };
         let mut indexers = w.indexers.iter();
         let mut keys: Option<Tensor> = None;
         for l in 0..w.attn.len() {
@@ -592,12 +605,44 @@ crate::preset::traced!(
 );
 crate::preset::traced!("glm53", Config::glm53_small, Config::glm53, [RotatedMoe]);
 
+fn port(role: Role, shape: impl Into<Shape>, dtype: DType) -> Port {
+    Port {
+        role,
+        ty: TensorType::new(shape, dtype),
+    }
+}
+
 /// One forward entry: tokens and positions in, logits out.
 pub fn program<R: Routed>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
     let w: Mla<R> = tessera_trace::declare(&m);
-    let [tokens, positions] = tokens(&m);
-    let logits = forward(&m, c, &w, &tokens, &positions);
+    if !c.multimodal {
+        let [tokens, positions] = tokens(&m);
+        let logits = forward(&m, c, &w, &tokens, &positions);
+        return m.finish([(Role::Logits, &logits)]);
+    }
+    let [tokens, positions, embeds, mask] = m.entry(
+        EntryKind::Forward,
+        [
+            port(Role::Tokens, [Seqs, Context], DType::U32),
+            port(Role::Positions, [Seqs, Context], DType::U32),
+            port(Role::Visual, [Seqs, Context, Hidden], DType::F32),
+            port(
+                Role::VisualMask,
+                vec![Seqs.into(), Context.into(), 1u64.into()],
+                DType::F32,
+            ),
+        ],
+    );
+    let pass = Pass {
+        m: &m,
+        c,
+        positions: &positions,
+        visual: Some((&embeds, &mask)),
+        step: None,
+        calib: CalibTaps::default(),
+    };
+    let logits = pass.logits(&w, &tokens);
     m.finish([(Role::Logits, &logits)])
 }
 
@@ -610,6 +655,7 @@ pub fn calib_program<R: Routed>(c: &Config) -> Graph {
         m: &m,
         c,
         positions: &positions,
+        visual: None,
         step: None,
         calib: CalibTaps::on(),
     };
@@ -624,7 +670,26 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
     dims.push(Dim { name: Rows, size });
     let m = Model::new(dims);
     let w: Mla<R> = tessera_trace::declare(&m);
-    let ([tokens, positions, slots], allowed) = step_ports(&m, c.stack.steps == Steps::Masked);
+    let masked = c.stack.steps == Steps::Masked;
+    let mut ports = vec![
+        port(Role::Tokens, [Rows], DType::U32),
+        port(Role::Positions, [Rows], DType::U32),
+        port(Role::Slots, [Rows], DType::U32),
+    ];
+    if c.multimodal {
+        ports.push(port(Role::Visual, [Rows, Hidden], DType::F32));
+        ports.push(port(
+            Role::VisualMask,
+            vec![Rows.into(), 1u64.into()],
+            DType::F32,
+        ));
+    }
+    if masked {
+        ports.push(mask_port());
+    }
+    let ins = m.entry_many(EntryKind::Step, &ports);
+    let visual = c.multimodal.then(|| (&ins[3], &ins[4]));
+    let allowed = masked.then(|| ins.last().expect("mask port"));
     let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
     let idx_ty = TensorType::new(rows([INDEX_DIM.into()]), DType::F32);
     let cache = |l| Cache {
@@ -634,12 +699,13 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
     let pass = Pass {
         m: &m,
         c,
-        positions: &positions,
-        step: Some((&slots, (0..c.stack.layers).map(cache).collect())),
+        positions: &ins[1],
+        visual,
+        step: Some((&ins[2], (0..c.stack.layers).map(cache).collect())),
         calib: CalibTaps::default(),
     };
-    let (logits, taps) = pass.logits_taps(&w, &tokens, &c.stack.taps);
-    pick(&m, &logits, allowed.as_ref(), taps.as_ref())
+    let (logits, taps) = pass.logits_taps(&w, &ins[0], &c.stack.taps);
+    pick(&m, &logits, allowed, taps.as_ref())
 }
 
 /// One cached MLA and MoE layer pass.
@@ -665,6 +731,7 @@ pub(crate) fn step_layer<R: Routed>(
         m,
         c,
         positions,
+        visual: None,
         step: Some((slots, vec![cache])),
         calib: CalibTaps::default(),
     };

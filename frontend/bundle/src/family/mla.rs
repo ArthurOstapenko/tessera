@@ -112,6 +112,7 @@ pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json:
         route_scale: h.routed_scaling_factor,
         index,
         eps: h.rms_norm_eps,
+        multimodal: false,
     })
 }
 
