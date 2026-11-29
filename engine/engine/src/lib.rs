@@ -899,14 +899,15 @@ impl Engine {
                     sizes.push((Candidates, k as u64));
                     Tensor::u32(vec![wanted, k], ids)
                 }
-                Role::Ple => self
-                    .ple
-                    .as_mut()
-                    .ok_or(Error::Port {
-                        entry,
-                        role: Role::Ple,
-                    })?
-                    .fill(rows, filled)?,
+                role @ Role::Ple => {
+                    let t0 = Instant::now();
+                    let Some(ple) = &mut self.ple else {
+                        return Err(Error::Port { entry, role });
+                    };
+                    let out = ple.fill(rows, filled)?;
+                    self.runner.note("engine: ple", t0.elapsed().as_secs_f64());
+                    out
+                }
                 Role::Mrope | Role::Visual | Role::VisualMask => {
                     let perm = order.as_ref().map(|(p, _)| p.as_slice());
                     visual::fill_port(&self.graph, port, &self.slot_visual, rows, filled, perm)

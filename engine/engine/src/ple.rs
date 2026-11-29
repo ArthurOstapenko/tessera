@@ -146,6 +146,61 @@ impl PleConfig {
 /// Maximum byte span for coalesced disk reads.
 const COALESCE_BYTES: u64 = 4096;
 
+struct Span {
+    at: u64,
+    bytes: usize,
+    start: usize,
+    end: usize,
+}
+
+fn read_spans(file: &File, spans: &[Span], buf: &mut [u8]) -> io::Result<()> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(spans.len());
+    if threads <= 1 {
+        let mut off = 0;
+        for s in spans {
+            file.read_exact_at(&mut buf[off..off + s.bytes], s.at)?;
+            off += s.bytes;
+        }
+        return Ok(());
+    }
+    let per = spans.len().div_ceil(threads);
+    let mut slices: Vec<(&[Span], &mut [u8])> = Vec::with_capacity(threads);
+    let mut rest = buf;
+    for chunk in spans.chunks(per) {
+        let len: usize = chunk.iter().map(|s| s.bytes).sum();
+        let (head, tail) = rest.split_at_mut(len);
+        slices.push((chunk, head));
+        rest = tail;
+    }
+    let mut err: Option<io::Error> = None;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(slices.len());
+        for (chunk, dst) in slices {
+            handles.push(scope.spawn(move || -> io::Result<()> {
+                let mut off = 0;
+                for s in chunk {
+                    file.read_exact_at(&mut dst[off..off + s.bytes], s.at)?;
+                    off += s.bytes;
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            if let Err(e) = h.join().expect("ple reader")
+                && err.is_none()
+            {
+                err = Some(e);
+            }
+        }
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 struct TableReader {
     file: File,
     cfg: PleTable,
@@ -264,6 +319,8 @@ impl TableReader {
         self.misses.sort_unstable_by_key(|&(row_id, _)| row_id);
         let rb = self.disk_bytes as u64;
         let max_span_rows = (COALESCE_BYTES / rb).max(1);
+        let mut spans = Vec::new();
+        let mut total_bytes = 0usize;
         let mut i = 0;
         while i < self.misses.len() {
             let r0 = self.misses[i].0;
@@ -272,25 +329,38 @@ impl TableReader {
                 j += 1;
             }
             let r_last = self.misses[j - 1].0;
-            let span_bytes = ((r_last - r0 + 1) * rb) as usize;
-            let at = self.cfg.data_offset + r0 * rb;
-            self.file
-                .read_exact_at(&mut self.read_buf[..span_bytes], at)?;
+            let bytes = ((r_last - r0 + 1) * rb) as usize;
+            spans.push(Span {
+                at: self.cfg.data_offset + r0 * rb,
+                bytes,
+                start: i,
+                end: j,
+            });
+            total_bytes += bytes;
+            i = j;
+        }
+        if self.read_buf.len() < total_bytes {
+            self.read_buf.resize(total_bytes, 0);
+        }
+        read_spans(&self.file, &spans, &mut self.read_buf[..total_bytes])?;
+        let mut off = 0usize;
+        for s in &spans {
+            let r0 = self.misses[s.start].0;
             let mut prev_cached = u64::MAX;
-            for k in i..j {
+            for k in s.start..s.end {
                 let (row_id, dst_off) = self.misses[k];
-                let rel = ((row_id - r0) * rb) as usize;
+                let rel = off + ((row_id - r0) * rb) as usize;
                 let src = &self.read_buf[rel..rel + self.cache_bytes];
                 self.decode(src, &mut out[dst_off..dst_off + dim]);
                 if row_id != prev_cached {
                     let idx = self.slot_index(row_id);
-                    let off = idx * self.cache_bytes;
-                    self.data[off..off + self.cache_bytes].copy_from_slice(src);
+                    let at = idx * self.cache_bytes;
+                    self.data[at..at + self.cache_bytes].copy_from_slice(src);
                     self.tags[idx] = row_id;
                     prev_cached = row_id;
                 }
             }
-            i = j;
+            off += s.bytes;
         }
         Ok(())
     }

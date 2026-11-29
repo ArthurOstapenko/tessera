@@ -1,7 +1,7 @@
 //! Tensor parallel splits matmuls. Expert parallel splits sets.
 
 use crate::infer::{infer, poly};
-use crate::node::{Graph, Node, NodeId, Op, Row, Select};
+use crate::node::{Graph, Node, NodeId, Op, Row, Select, View};
 use crate::numerics::Numerics;
 use crate::parts::Parts;
 use crate::stages::Stage;
@@ -52,7 +52,10 @@ pub fn shard_mode(
         if !returns(&out, id) {
             continue;
         }
-        let tried = settle(split(&out, id), &out);
+        let Some(tried) = split(&out, id) else {
+            continue;
+        };
+        let tried = settle(tried, &out);
         // The sum is the new node behind this one.
         if adopt(&mut out, tried, fit, Some(&mut whole)) {
             at += 1;
@@ -202,7 +205,7 @@ fn returns(g: &Graph, id: NodeId) -> bool {
     node.op == Op::Matmul && whole_weight(g, node.args[1]) && summed(g, id)
 }
 
-/// Whether an add reads `id`, through scales or gathers.
+/// Whether a non-bias add reads `id` through linear ops.
 fn summed(g: &Graph, id: NodeId) -> bool {
     let readers = (0..g.nodes.len())
         .map(|i| NodeId(i as u32))
@@ -211,8 +214,22 @@ fn summed(g: &Graph, id: NodeId) -> bool {
         let node = g.node(reader);
         match &node.op {
             Op::Select(Select::Gather) if node.args[0] == id && summed(g, reader) => return true,
-            Op::Row(r) if r.0.contains(&Stage::Add) => return true,
-            Op::Row(r) if r.0.iter().all(|s| matches!(s, Stage::Scale(_))) && summed(g, reader) => {
+            Op::View(View::Reshape(_) | View::Expand { .. }) if summed(g, reader) => return true,
+            Op::Row(r) if r.0.contains(&Stage::Add) => {
+                let bias = node
+                    .args
+                    .iter()
+                    .any(|&a| matches!(g.node(a).op, Op::Weight(_)));
+                if !bias || summed(g, reader) {
+                    return true;
+                }
+            }
+            Op::Row(r)
+                if r.0
+                    .iter()
+                    .all(|s| matches!(s, Stage::Scale(_) | Stage::Mul))
+                    && summed(g, reader) =>
+            {
                 return true;
             }
             _ => {}
@@ -374,12 +391,37 @@ fn lone(g: &Graph, weight: NodeId, reader: NodeId) -> bool {
         .any(|a| g.node(*a).op == *w)
 }
 
-/// Whether `id` is a sum that only `reader` reads.
-fn lone_sum(g: &Graph, id: NodeId, reader: NodeId) -> bool {
-    let sum = Op::Row(Row(vec![Stage::AllReduce]));
+/// Whether only `reader` reads `id`.
+fn lone_use(g: &Graph, id: NodeId, reader: NodeId) -> bool {
     let others = (g.nodes.iter().enumerate())
         .filter(|(i, n)| *i != reader.0 as usize && n.args.contains(&id));
-    g.node(id).op == sum && others.count() == 0
+    others.count() == 0
+}
+
+/// Whether `id` is a sum that only `reader` reads.
+fn lone_sum(g: &Graph, id: NodeId, reader: NodeId) -> bool {
+    g.node(id).op == Op::Row(Row(vec![Stage::AllReduce])) && lone_use(g, id, reader)
+}
+
+/// Partial operand inside `id`, or inside a replicated mul.
+fn sum_branch(g: &Graph, id: NodeId, reader: NodeId) -> Option<(NodeId, Option<(NodeId, usize)>)> {
+    if lone_sum(g, id, reader) {
+        return Some((g.node(id).args[0], None));
+    }
+    let node = g.node(id);
+    if node.op != Op::Row(Row(vec![Stage::Mul])) || !lone_use(g, id, reader) {
+        return None;
+    }
+    let [x, y] = node.args[..] else {
+        return None;
+    };
+    if lone_sum(g, x, id) && g.node(y).ty.placement == Placement::Replicated {
+        return Some((g.node(x).args[0], Some((id, 0))));
+    }
+    if lone_sum(g, y, id) && g.node(x).ty.placement == Placement::Replicated {
+        return Some((g.node(y).args[0], Some((id, 1))));
+    }
+    None
 }
 
 /// Two sums an add reads become one, after any region.
@@ -394,11 +436,28 @@ fn merge(g: &Graph) -> Graph {
         let [a, b] = node.args[..] else {
             continue;
         };
-        if node.op != add || !lone_sum(&g, a, id) || !lone_sum(&g, b, id) || a == b {
+        if node.op != add || a == b {
             continue;
         }
-        let parts = [g.node(a).args[0], g.node(b).args[0]];
-        g.nodes[at - 1].args = parts.to_vec();
+        let (Some((pa, ma)), Some((pb, mb))) = (sum_branch(&g, a, id), sum_branch(&g, b, id))
+        else {
+            continue;
+        };
+        let arg_a = match ma {
+            Some((mul, slot)) => {
+                g.nodes[mul.0 as usize].args[slot] = pa;
+                mul
+            }
+            None => pa,
+        };
+        let arg_b = match mb {
+            Some((mul, slot)) => {
+                g.nodes[mul.0 as usize].args[slot] = pb;
+                mul
+            }
+            None => pb,
+        };
+        g.nodes[at - 1].args = vec![arg_a, arg_b];
         let sum = Node {
             op: Op::Row(Row(vec![Stage::AllReduce])),
             args: vec![id],
@@ -441,10 +500,11 @@ fn whole_weight(g: &Graph, id: NodeId) -> bool {
 }
 
 /// `g` with `id` split over rows, its feeders over columns.
-fn split(g: &Graph, id: NodeId) -> Graph {
+fn split(g: &Graph, id: NodeId) -> Option<Graph> {
     let mut out = g.clone();
     let mut pending = vec![g.node(id).args[0]];
     let mut seen = vec![false; g.nodes.len()];
+    let mut feeders = 0usize;
     while let Some(n) = pending.pop() {
         if std::mem::replace(&mut seen[n.0 as usize], true) {
             continue;
@@ -452,14 +512,26 @@ fn split(g: &Graph, id: NodeId) -> Graph {
         let node = g.node(n);
         if node.op == Op::Matmul && whole_weight(g, node.args[1]) {
             place(&mut out, node.args[1], 0);
+            feeders += 1;
             continue;
         }
         // A weight read through views splits with its readers.
         if whole_weight(g, n) {
             place(&mut out, n, 0);
+            feeders += 1;
+            continue;
+        }
+        if matches!(node.op, Op::Mix(_)) {
+            continue;
+        }
+        if node.op == Op::Select(Select::Gather) {
+            pending.push(node.args[0]);
             continue;
         }
         pending.extend(node.args.iter().copied());
+    }
+    if feeders == 0 {
+        return None;
     }
     place(&mut out, g.node(id).args[1], 1);
     let sum = Node {
@@ -469,7 +541,7 @@ fn split(g: &Graph, id: NodeId) -> Graph {
         numerics: Some(Numerics::default()),
     };
     insert(&mut out, id, sum);
-    out
+    Some(out)
 }
 
 fn place(g: &mut Graph, weight: NodeId, axis: u32) {
