@@ -237,6 +237,7 @@ fn select_with(
         own[t.0 as usize] = Some(zone);
         for r in cover.absorbed(t, zone) {
             absorbed[r.0 as usize] = true;
+            own[r.0 as usize] = None;
         }
         for (r, z) in cover.below(t, zone) {
             match tree.root(r) {
@@ -329,7 +330,7 @@ fn emit_choice(
         e.out.ways.entry(rule).or_default().insert(way);
     }
     let n = tree.node(t);
-    let covers = tree.covered(t, &reads(&choice.drafts));
+    let covers = tree.covered_with(t, &reads(&choice.drafts), &cover::writes(&choice.drafts));
     let mut made: Vec<Val> = Vec::with_capacity(choice.drafts.len());
     let mut written = Vec::new();
     let last = choice.drafts.len() - 1;

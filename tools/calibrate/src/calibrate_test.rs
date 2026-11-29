@@ -58,6 +58,7 @@ fn grid_reaches_rules() {
         "fast_mm",
         "fast_mm_bf128",
         "fast_mm_mx8",
+        "fast_mm_multi",
         "fast_norm_mxfp8",
         "fast_stacked",
         "stacked_fused",

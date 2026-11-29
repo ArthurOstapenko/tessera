@@ -8,6 +8,7 @@ use crate::{
 };
 use tessera_device::epilogue::{self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH};
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_cuda_site, match_mm_site};
+mod multi;
 mod mx8;
 mod norm;
 
@@ -974,5 +975,6 @@ fn why_mm(tree: &Tree, at: T) -> Option<String> {
 }
 
 crate::cuda_rule!("fast_mm", propose_mm, why = why_mm);
+crate::cuda_rule!("fast_mm_multi", multi::propose_mm_multi);
 crate::cuda_rule!("fast_mm_bf128", propose_mm_bf128);
 crate::cuda_rule!("fast_mm_mx8", propose_mm_mx8);

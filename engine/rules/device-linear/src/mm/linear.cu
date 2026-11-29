@@ -108,10 +108,10 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
                                                    const trellis::o_t* other, trellis::y_t* out,
                                                    float* part, u32* cnt, u32 m, u32 n, u32 k,
                                                    u32 mode, u32 ks, fg_mx_smem& sm,
-                                                   u32& is_last) {
+                                                   u32& is_last, u32 bx = blockIdx.x) {
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2, t = lane & 3u;
     u32 r0 = blockIdx.y * (NT << 3), nb = n >> 4;
-    u32 ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
+    u32 ob = SPLIT ? (bx % nb) : bx, p = SPLIT ? (bx / nb) : 0u;
     u32 n0 = ob << 4, chunks = k >> 9, ch_per = SPLIT ? (chunks / ks) : chunks;
     u64 row_bytes = u64(k >> 5) * 33ull;
     u32 ch0 = SPLIT ? (p * ch_per) : 0u, ch1 = ch0 + ch_per;
@@ -439,6 +439,33 @@ extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
         RUN(x, w, other, out, m, n, k, mode, ks, sm);                                        \
     }
 
+#define FG_MX_M2_DEF(NAME, TH, BLK, NT)                                                            \
+    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
+        const trellis::x_t* x, const u8* w0, const u8* w1, trellis::y_t* y0, trellis::y_t* y1,     \
+        u32 m, u32 n0, u32 n1, u32 k) {                                                            \
+        __shared__ fg_mx_smem sm;                                                                  \
+        __shared__ u32 is_last;                                                                    \
+        u32 nb0 = n0 >> 4u, bx = blockIdx.x;                                                       \
+        bool s1 = bx >= nb0;                                                                       \
+        fg_mxfp8_mm<NT, false>(x, s1 ? w1 : w0, nullptr, s1 ? y1 : y0, nullptr, nullptr, m,        \
+                               s1 ? n1 : n0, k, 0u, 1u, sm, is_last, s1 ? (bx - nb0) : bx);        \
+    }
+
+#define FG_MX_M3_DEF(NAME, TH, BLK, NT)                                                            \
+    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
+        const trellis::x_t* x, const u8* w0, const u8* w1, const u8* w2, trellis::y_t* y0,         \
+        trellis::y_t* y1, trellis::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k) {                \
+        __shared__ fg_mx_smem sm;                                                                  \
+        __shared__ u32 is_last;                                                                    \
+        u32 nb0 = n0 >> 4u, nb01 = nb0 + (n1 >> 4u), bx = blockIdx.x;                              \
+        const u8* w = (bx < nb0) ? w0 : (bx < nb01 ? w1 : w2);                                     \
+        trellis::y_t* y = (bx < nb0) ? y0 : (bx < nb01 ? y1 : y2);                                 \
+        u32 n = (bx < nb0) ? n0 : (bx < nb01 ? n1 : n2);                                           \
+        u32 ob = (bx < nb0) ? bx : (bx < nb01 ? (bx - nb0) : (bx - nb01));                         \
+        fg_mxfp8_mm<NT, false>(x, w, nullptr, y, nullptr, nullptr, m, n, k, 0u, 1u, sm, is_last,   \
+                               ob);                                                                \
+    }
+
 // Streaming MXFP8 Tensor-Core matmul, up to 8 rows per block.
 FG_MX_R_DEF(tessera_mm_mxfp8_r8, 128, MM_MX_R8_BLK, fg_mx_smem, (fg_mxfp8_mm<1u, false>))
 // Split-K MXFP8 Tensor-Core matmul, up to 8 rows per block.
@@ -447,6 +474,11 @@ FG_MX_FSK_DEF(tessera_mm_mxfp8_r8_sk, 128, MM_MX_R8_SK_BLK, fg_mx_smem, (fg_mxfp
 FG_MX_R_DEF(tessera_mm_mxfp8_r16, 128, MM_MX_R16_BLK, fg_mx_smem, (fg_mxfp8_mm<2u, false>))
 // Split-K MXFP8 Tensor-Core matmul, up to 16 rows per block.
 FG_MX_FSK_DEF(tessera_mm_mxfp8_r16_sk, 128, MM_MX_R16_SK_BLK, fg_mx_smem, (fg_mxfp8_mm<2u, true>))
+// Multi-output streaming MXFP8 matmul sharing one input activation.
+FG_MX_M2_DEF(tessera_mm_mxfp8_r8_m2, 128, MM_MX_R8_BLK, 1u)
+FG_MX_M3_DEF(tessera_mm_mxfp8_r8_m3, 128, MM_MX_R8_BLK, 1u)
+FG_MX_M2_DEF(tessera_mm_mxfp8_r16_m2, 128, MM_MX_R16_BLK, 2u)
+FG_MX_M3_DEF(tessera_mm_mxfp8_r16_m3, 128, MM_MX_R16_BLK, 2u)
 // Staged-X MXFP8 Tensor-Core matmul, 64x64 per block.
 FG_MX_DEF(tessera_mm_mxfp8_r64, 256, MM_MX_R64_BLK, fg_mx64_smem, (fg_mxfp8_r64<false>))
 // Split-K staged-X MXFP8 Tensor-Core matmul, 64x64 per block.
@@ -456,5 +488,7 @@ FG_MX_SK_DEF(tessera_mm_mxfp8_r64_sk, 256, MM_MX_R64_SK_BLK, fg_mx64_smem, (fg_m
 #undef FG_MX_FSK_DEF
 #undef FG_MX_DEF
 #undef FG_MX_SK_DEF
+#undef FG_MX_M2_DEF
+#undef FG_MX_M3_DEF
 
 #endif

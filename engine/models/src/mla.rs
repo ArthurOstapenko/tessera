@@ -441,17 +441,22 @@ impl Pass<'_> {
         let shape = [Heads.into(), Heads.into(), HeadDim.into()];
         let heads = Attend::new(&w.o, self.lead([]), shape);
         let turn = |t: Tensor| t.rope(self.positions, c.rope_theta, Pairs::Adjacent);
-        let qr = h.matmul(&w.q_a).rms_norm(&w.q_norm, c.eps);
+        let qa = h.matmul(&w.q_a);
+        let kv = h.matmul(&w.kv_a);
+        let idx_k = match read {
+            Keys::Pick(ix) => Some(h.matmul(&ix.wk)),
+            _ => None,
+        };
+        let qr = qa.rms_norm(&w.q_norm, c.eps);
         self.note(CalibTap::QResid, &qr);
         let keys = match read {
             Keys::All => None,
             Keys::Given(k) => Some(k),
-            Keys::Pick(ix) => Some(self.pick_keys(l, ix, &qr, h)),
+            Keys::Pick(ix) => Some(self.pick_keys(l, ix, &qr, h, idx_k.expect("picked indexer"))),
         };
         let q = heads.split(qr.matmul(&w.q_b), Heads, NOPE + ROPE);
         let head = feature + 1;
         let (nope, rope) = (q.slice(head, 0u64, NOPE), turn(q.slice(head, NOPE, ROPE)));
-        let kv = h.matmul(&w.kv_a);
         let latent = kv.slice(feature, 0u64, LATENT).rms_norm(&w.kv_norm, c.eps);
         self.note(CalibTap::KvLatent, &latent);
         // Every head shares one rotary key part.
@@ -499,14 +504,14 @@ impl Pass<'_> {
     }
 
     /// Each query's best `INDEX_KEEP` visible keys.
-    fn pick_keys(&self, l: usize, w: &Indexer, qr: &Tensor, h: &Tensor) -> Tensor {
+    fn pick_keys(&self, l: usize, w: &Indexer, qr: &Tensor, h: &Tensor, k_proj: Tensor) -> Tensor {
         let c = self.c;
         let ix = c.index.as_ref().expect("an indexer config");
         let q = qr
             .matmul(&w.wq)
             .reshape(self.lead([INDEX_HEADS.into(), INDEX_DIM.into()]));
         let q = self.turn_index(q, ix);
-        let k = h.matmul(&w.wk).center().rms_norm(&w.k_norm, c.eps);
+        let k = k_proj.center().rms_norm(&w.k_norm, c.eps);
         let k = self.turn_index(k.add_vector(&w.k_bias), ix);
         // A step reads its slot's kept keys.
         let k = match &self.step {

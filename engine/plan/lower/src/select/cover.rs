@@ -388,10 +388,11 @@ impl<'a> Cover<'a> {
                         continue;
                     };
                     cost -= own;
-                    let ops = self
-                        .priced
-                        .is_some()
-                        .then(|| self.tree.covered(t, &reads(&drafts)).len());
+                    let ops = self.priced.is_some().then(|| {
+                        self.tree
+                            .covered_with(t, &reads(&drafts), &writes(&drafts))
+                            .len()
+                    });
                     if let (Some(priced), Some(ops)) = (&mut self.priced, ops) {
                         let kernels: Vec<_> = drafts.iter().map(|d| d.kernel.name()).collect();
                         let ways = priced.entry(t).or_default();

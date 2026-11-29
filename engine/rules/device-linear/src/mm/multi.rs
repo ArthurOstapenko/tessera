@@ -1,0 +1,257 @@
+//! Multi-output streaming MXFP8 matmul sharing one input activation.
+
+use super::{check_mm, linear_source_with};
+use crate::{io_defs, needs, x_accepts};
+use tessera_device::Backend;
+use tessera_graph::{Order, Stage};
+use tessera_lower::form::Load as Stored;
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree};
+
+/// Two or three sibling MXFP8 projections launched on one grid.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "fast_mm_mxfp8_multi",
+    sizes = [self.m, self.total_n(), self.k],
+    work = self.m * self.total_n() * self.k,
+    accepts = multi_accepts,
+    emits = multi_emits,
+    emits_at = multi_emits_at,
+    needs = Needs { bf16_tile: true, ..needs(Backend::Cuda, 4 * 32 * 17 * 4, 128) },
+    order = Order::PerConfig,
+    source = multi_source,
+    load = multi_load,
+    load_key = tessera_lower::load_key((
+        self.count,
+        self.m,
+        self.ns,
+        self.k,
+        self.wide,
+        self.x_bf16,
+        self.y_bf16,
+        self.min_blocks,
+    )),
+    launches = multi_launches,
+    unproven,
+)]
+struct FastMmMulti {
+    count: u8,
+    m: usize,
+    ns: [usize; 3],
+    k: usize,
+    wide: bool,
+    x_bf16: bool,
+    y_bf16: bool,
+    min_blocks: Option<u32>,
+    form: &'static dyn Stored,
+}
+
+impl FastMmMulti {
+    fn total_n(self) -> usize {
+        self.ns[..self.count as usize].iter().sum()
+    }
+
+    fn entry(self) -> &'static str {
+        match (self.wide, self.count) {
+            (false, 2) => "tessera_mm_mxfp8_r8_m2",
+            (false, 3) => "tessera_mm_mxfp8_r8_m3",
+            (true, 2) => "tessera_mm_mxfp8_r16_m2",
+            (true, 3) => "tessera_mm_mxfp8_r16_m3",
+            _ => unreachable!("multi supports 2 or 3 outputs"),
+        }
+    }
+}
+
+fn multi_accepts(k: &FastMmMulti, input: usize, form: &dyn Stored) -> bool {
+    if input == 0 {
+        x_accepts(k.x_bf16, form)
+    } else {
+        form.name() == k.form.name()
+    }
+}
+
+fn multi_emits(k: &FastMmMulti, form: &dyn Stored) -> bool {
+    x_accepts(k.y_bf16, form)
+}
+
+fn multi_emits_at(k: &FastMmMulti, _output: usize, form: &dyn Stored) -> bool {
+    x_accepts(k.y_bf16, form)
+}
+
+fn multi_source(k: &FastMmMulti) -> Source {
+    let def = if k.wide {
+        "MM_MX_R16_BLK"
+    } else {
+        "MM_MX_R8_BLK"
+    };
+    linear_source_with(
+        k.entry(),
+        io_defs(
+            k.min_blocks.map(|v| (def, v as usize)),
+            k.x_bf16,
+            k.y_bf16,
+            false,
+        ),
+    )
+}
+
+fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
+    let total_n = k.total_n();
+    let gx = total_n / 16;
+    let x_elem = if k.x_bf16 { 2 } else { 4 };
+    let y_elem = if k.y_bf16 { 2 } else { 4 };
+    let mut reads = Vec::with_capacity(1 + k.count as usize);
+    reads.push((x_elem * k.m * k.k) as f64);
+    for &n in &k.ns[..k.count as usize] {
+        reads.push(k.form.bytes(n * k.k) as f64);
+    }
+    let mut load = Load {
+        threads: gx * 128,
+        group: 128,
+        trips: k.k as f64 / 512.0,
+        reads,
+        written: (y_elem * k.m * total_n) as f64,
+        flight: 1024.0,
+        ..Load::default()
+    };
+    let rows = if k.wide { 16 } else { 8 };
+    load.trip.fresh = 1.0;
+    load.trip.bf16_flops = (2 * 2 * 16 * rows * 512 / 128) as f64;
+    if k.wide {
+        load.trip.loads = 36.5;
+        load.trip.width = 328.0 / 36.5;
+    } else {
+        load.trip.loads = 20.5;
+        load.trip.width = 200.0 / 20.5;
+    }
+    load.trip.e4m3 = 64.0;
+    Some(load)
+}
+
+fn multi_launches(k: &FastMmMulti, step: &Step) -> Vec<Launch> {
+    let c = k.count as usize;
+    let mut args = Vec::with_capacity(1 + 2 * c + 2 + c);
+    args.push(step.read(0));
+    for i in 0..c {
+        args.push(step.read(1 + i));
+    }
+    for i in 0..c {
+        args.push(step.out_at(i));
+    }
+    args.push(Arg::count(k.m));
+    for i in 0..c {
+        args.push(Arg::count(k.ns[i]));
+    }
+    args.push(Arg::count(k.k));
+    let shape = Shape::Grid {
+        across: k.total_n() / 16,
+        down: 1,
+        threads: 128,
+    };
+    vec![Launch { args, shape }]
+}
+
+fn has_fused_reader(tree: &Tree, t: T) -> bool {
+    if tree.root(t) {
+        return false;
+    }
+    ((t.0 + 1)..tree.len() as u32).map(T).any(|u| {
+        tree.node(u).args.contains(&t)
+            && matches!(
+                tree.node(u).term,
+                Term::Stage(Stage::Add | Stage::Mul | Stage::Act(_))
+            )
+    })
+}
+
+pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if has_fused_reader(tree, at) {
+        return None;
+    }
+    let first = check_mm(tree, at, false)?.ok()?;
+    if first.form.name() != "mxfp8"
+        || first.x_mx8
+        || first.m < 2
+        || first.m > 16
+        || !first.n.is_multiple_of(16)
+        || !first.k.is_multiple_of(512)
+    {
+        return None;
+    }
+    let want_c = tree.compute_at(at);
+    let mut earlier = Vec::new();
+    for i in (first.x.0 + 1)..at.0 {
+        let t = T(i);
+        if tree.compute_at(t) != want_c
+            || tree.outputs.iter().any(|(o, _)| *o == t)
+            || has_fused_reader(tree, t)
+        {
+            continue;
+        }
+        let Some(Ok(s)) = check_mm(tree, t, false) else {
+            continue;
+        };
+        if s.x == first.x
+            && s.m == first.m
+            && s.k == first.k
+            && s.x_bf16 == first.x_bf16
+            && s.form.name() == "mxfp8"
+            && !s.x_mx8
+            && s.n.is_multiple_of(16)
+        {
+            let early_read = ((t.0 + 1)..at.0)
+                .map(T)
+                .any(|u| tree.node(u).args.contains(&t));
+            if !early_read {
+                earlier.push((t, s.w, s.n));
+            }
+        }
+    }
+    if earlier.is_empty() {
+        return None;
+    }
+    let mut group = Vec::with_capacity(3);
+    group.push((at, first.w, first.n));
+    for &sib in earlier.iter().rev().take(2) {
+        group.push(sib);
+    }
+    let take = group.len();
+    let total_nb: usize = group.iter().map(|&(_, _, n)| n / 16).sum();
+    if total_nb < 96 {
+        return None;
+    }
+    let wide = first.m > 8;
+    let min_blocks = tree
+        .knobs
+        .get(
+            "fast_mm_mxfp8",
+            if wide {
+                "wide_min_blocks"
+            } else {
+                "min_blocks"
+            },
+        )
+        .map(|v| v as u32);
+    let mut ns = [0usize; 3];
+    let mut reads = Vec::with_capacity(1 + take);
+    reads.push(first.x);
+    for (idx, &(_, w, n)) in group.iter().enumerate() {
+        ns[idx] = n;
+        reads.push(w);
+    }
+    let kernel = FastMmMulti {
+        count: take as u8,
+        m: first.m,
+        ns,
+        k: first.k,
+        wide,
+        x_bf16: first.x_bf16,
+        y_bf16: false,
+        min_blocks,
+        form: first.form,
+    };
+    let mut draft = Draft::new(kernel, reads, first.m * ns[0]);
+    for &(t, _, n) in &group[1..] {
+        draft = draft.also(t, first.m * n);
+    }
+    Some(vec![draft])
+}

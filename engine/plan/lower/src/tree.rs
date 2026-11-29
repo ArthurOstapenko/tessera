@@ -831,11 +831,14 @@ impl<'a> Tree<'a> {
 
     /// Roots inside a cover at `t`. `None` if one leaks.
     pub(crate) fn absorbs(&self, t: T, reads: &[T], writes: &[T]) -> Option<Vec<T>> {
-        let inside = self.inside(t, reads);
+        if writes.iter().any(|w| *w != t && w.0 >= t.0) {
+            return None;
+        }
+        let inside = self.inside_with(t, reads, writes);
         let roots: Vec<T> = inside
             .iter()
             .copied()
-            .filter(|n| *n != t && self.root(*n))
+            .filter(|n| *n != t && (self.root(*n) || writes.contains(n)))
             .collect();
         // Outside readers may read written outputs after `t`.
         for &r in &roots {
@@ -857,9 +860,16 @@ impl<'a> Tree<'a> {
         Some(roots)
     }
 
-    /// Tree nodes a cover at `t` computes, given its reads.
-    pub fn inside(&self, t: T, reads: &[T]) -> Vec<T> {
-        let (mut nodes, mut stack) = (Vec::new(), vec![t]);
+    /// Tree nodes a cover computes, with extra writes.
+    pub(crate) fn inside_with(&self, t: T, reads: &[T], writes: &[T]) -> Vec<T> {
+        let mut nodes = Vec::new();
+        let mut stack = Vec::with_capacity(1 + writes.len());
+        stack.push(t);
+        for &w in writes {
+            if w != t {
+                stack.push(w);
+            }
+        }
         while let Some(n) = stack.pop() {
             // A root with two readers inside is reached twice.
             if nodes.contains(&n) {
@@ -873,9 +883,19 @@ impl<'a> Tree<'a> {
         nodes
     }
 
+    /// Tree nodes a cover at `t` computes, given its reads.
+    pub fn inside(&self, t: T, reads: &[T]) -> Vec<T> {
+        self.inside_with(t, reads, &[])
+    }
+
     /// The graph nodes those came from.
     pub fn covered(&self, t: T, reads: &[T]) -> Vec<NodeId> {
-        let nodes = self.inside(t, reads);
+        self.covered_with(t, reads, &[])
+    }
+
+    /// The graph nodes a cover computes, including extra writes.
+    pub(crate) fn covered_with(&self, t: T, reads: &[T], writes: &[T]) -> Vec<NodeId> {
+        let nodes = self.inside_with(t, reads, writes);
         let mut from: Vec<NodeId> = nodes.iter().map(|n| self.node(*n).from).collect();
         from.dedup();
         from
