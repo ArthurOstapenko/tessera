@@ -49,6 +49,68 @@ pub(crate) fn split_weight(g: &mut Graph, node: NodeId, axis: u32) -> bool {
     true
 }
 
+fn split_vector(g: &mut Graph, node: NodeId) -> bool {
+    let Op::Weight(w) = g.node(node).op else {
+        return false;
+    };
+    let wt = &mut g.weights[w as usize];
+    if wt.ty.rank() != 1 || wt.ty.placement != Placement::Replicated {
+        return false;
+    }
+    let scale = matches!(
+        wt.path.last(),
+        Some(PathSeg::Field(f)) if f == "suh" || f == "svh"
+    );
+    if !scale {
+        return false;
+    }
+    wt.ty.placement = Placement::Split { axis: 0 };
+    true
+}
+
+/// Splits trailing `svh` after `hadamard` and returns it.
+fn rotated_out(g: &mut Graph, id: NodeId) -> NodeId {
+    let mut cur = id;
+    for _ in 0..2 {
+        let mut readers = (0..g.nodes.len())
+            .map(|k| NodeId(k as u32))
+            .filter(|n| g.node(*n).args.contains(&cur));
+        let (Some(next), None) = (readers.next(), readers.next()) else {
+            break;
+        };
+        let n = g.node(next);
+        match &n.op {
+            Op::Row(r) if r.0.iter().all(|s| matches!(s, Stage::Hadamard { .. })) => {
+                cur = next;
+            }
+            Op::Row(r) if r.0 == [Stage::Mul] && n.args.len() == 2 => {
+                let other = if n.args[0] == cur {
+                    n.args[1]
+                } else {
+                    n.args[0]
+                };
+                if split_vector(g, other) {
+                    cur = next;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// Field name and rotated flag for a linear weight.
+fn linear_role(path: &[PathSeg]) -> Option<(&str, bool)> {
+    match path {
+        [.., PathSeg::Field(role), PathSeg::Field(leaf)] if leaf == "w" => {
+            Some((role.as_str(), true))
+        }
+        [.., PathSeg::Field(role)] => Some((role.as_str(), false)),
+        _ => None,
+    }
+}
+
 pub(crate) fn adopt_split(out: &mut Graph, mut g: Graph, parts: &Parts, shares: &Shares) -> bool {
     for i in 0..g.nodes.len() {
         if let Op::Append(k) = g.nodes[i].op {
@@ -73,6 +135,17 @@ pub(crate) fn adopt_split(out: &mut Graph, mut g: Graph, parts: &Parts, shares: 
         let Some(counts) = val(&n.ty.shape.0[a]).and_then(|v| parts.counts(v)) else {
             return false;
         };
+        if a + 1 == n.ty.shape.0.len()
+            && let Op::Row(r) = &n.op
+        {
+            for s in &r.0 {
+                if let Stage::Hadamard { block } = *s
+                    && counts.iter().any(|&c| !c.is_multiple_of(block as usize))
+                {
+                    return false;
+                }
+            }
+        }
         if let Op::Weight(w) = n.op {
             let sizes: Option<Vec<_>> = n.ty.shape.0.iter().map(val).collect();
             if sizes.is_none_or(|s| counts.iter().any(|&c| !shares(w, &s, a, c))) {
@@ -108,10 +181,7 @@ pub(crate) fn shard_topk(out: &mut Graph, parts: &Parts, shares: &Shares) {
         }
         let local_id = gnode.args[0];
         let lnode = out.node(local_id);
-        if lnode.op != Op::Matmul
-            || lnode.ty.rank() != 2
-            || lnode.ty.placement != (Placement::Split { axis: 1 })
-        {
+        if lnode.ty.rank() != 2 || lnode.ty.placement != (Placement::Split { axis: 1 }) {
             continue;
         }
         let cands_id = NodeId(i as u32);
@@ -271,8 +341,12 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
             continue;
         }
         let mut tried = out.clone();
-        match wt.path.last() {
-            Some(PathSeg::Field(f)) if f == "fc" && wt.path.len() == 1 => {
+        let Some((role, rotated)) = linear_role(&wt.path) else {
+            continue;
+        };
+        let top_level = wt.path.len() == if rotated { 2 } else { 1 };
+        match role {
+            "fc" | "head" if top_level => {
                 let lone = (0..out.nodes.len()).all(|k| {
                     k + 1 == i
                         || !out.nodes[k]
@@ -283,9 +357,14 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
                 if !lone || !split_weight(&mut tried, w_node, 0) {
                     continue;
                 }
-                insert_stage(&mut tried, id, Stage::AllGather);
+                let at = if rotated {
+                    rotated_out(&mut tried, id)
+                } else {
+                    id
+                };
+                insert_stage(&mut tried, at, Stage::AllGather);
             }
-            Some(PathSeg::Field(f)) if f == "o" || f == "down" => {
+            "o" | "down" => {
                 let (mut stack, mut seen) = (vec![node.args[0]], vec![false; out.nodes.len()]);
                 while let Some(cur) = stack.pop() {
                     if std::mem::replace(&mut seen[cur.0 as usize], true) {
@@ -294,6 +373,7 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
                     let n = out.node(cur);
                     if (n.op == Op::Matmul && split_weight(&mut tried, n.args[1], 0))
                         || split_weight(&mut tried, cur, 0)
+                        || split_vector(&mut tried, cur)
                     {
                         continue;
                     }
@@ -304,9 +384,7 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
             }
             _ => continue,
         }
-        if adopt_split(out, tried, parts, shares) {
-            i += 1;
-        }
+        adopt_split(out, tried, parts, shares);
     }
     shard_topk(out, parts, shares);
     verify(out)?;

@@ -16,7 +16,7 @@ use tessera_engine::comm::{Error as CommError, Sockets, Transport};
 use tessera_engine::{Engine, Event, Reason, Recipe, Request};
 use tessera_graph::DimName::{Embedding, Vocab};
 use tessera_graph::{Graph, Parts, PathSeg, Role};
-use tessera_interp::{Store, Tensor, run_kept};
+use tessera_interp::{Store, Tensor, run, run_kept, run_ranks};
 use tessera_lower::{Settings, Wants};
 use tessera_models::decoder::{Config, Swiglu, stepper};
 use tessera_models::dflash::{self, TargetSpec};
@@ -373,6 +373,105 @@ fn tp_drafter_matches_one() {
 
     let d3_g = dflash::stepper::<Norm>(&dspine_cfg(&spec, 24));
     verify_tp_pair(&t_graph, 61, &d3_g, 73, true, false);
+
+    let rot_spec = target_spec(32, 256, 2, false);
+    let mut rot_cfg = dflash2_cfg(&rot_spec, 24);
+    rot_cfg.stack.head_dim = 128;
+    rot_cfg.stack.ffn = 256;
+    rot_cfg.conv = Some(dflash::ConvConfig {
+        taps: 2,
+        group_size: 16,
+    });
+    let rot_g = dflash::stepper_rotated::<Norm>(&rot_cfg);
+    let sharded = dflash::shard(&rot_g, &Parts::even(2), &|_, _, _, _| true)
+        .unwrap()
+        .graph;
+    for name in [
+        "fc.w",
+        "fc.svh",
+        "layers.0.o.w",
+        "layers.0.o.suh",
+        "layers.0.mlp.down.w",
+        "layers.0.mlp.down.suh",
+        "head",
+    ] {
+        let w = sharded
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_ne!(
+            w.ty.placement,
+            tessera_graph::Placement::Replicated,
+            "{name}"
+        );
+    }
+    verify_local_topk(&rot_g, 79, 4, true);
+}
+
+#[test]
+fn rotated_hadamard_guard() {
+    let rot_spec = target_spec(32, 256, 2, false);
+    let mut rot_cfg = dflash2_cfg(&rot_spec, 24);
+    rot_cfg.stack.head_dim = 128;
+    rot_cfg.stack.ffn = 256;
+    rot_cfg.conv = Some(dflash::ConvConfig {
+        taps: 2,
+        group_size: 16,
+    });
+    let rot_g = dflash::stepper_rotated::<Norm>(&rot_cfg);
+    // TP=4 cuts 128-wide Hadamard blocks, leaving weights replicated.
+    let sharded = dflash::shard(&rot_g, &Parts::even(4), &|_, _, _, count| {
+        count.is_multiple_of(16)
+    })
+    .unwrap()
+    .graph
+    .wired(tessera_graph::DType::F32);
+    for name in [
+        "fc.w",
+        "fc.svh",
+        "layers.0.o.w",
+        "layers.0.o.suh",
+        "layers.0.mlp.gate.w",
+        "layers.0.mlp.gate.svh",
+        "layers.0.mlp.up.w",
+        "layers.0.mlp.up.svh",
+        "layers.0.mlp.down.w",
+        "layers.0.mlp.down.suh",
+    ] {
+        let w = sharded
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(
+            w.ty.placement,
+            tessera_graph::Placement::Replicated,
+            "{name} cut Hadamard block"
+        );
+    }
+    let tap_w = dim_max(&rot_g, Embedding);
+    let w = weights(&rot_g, &mut Noise(83));
+    let feeds = vec![
+        Tensor::u32(vec![4], vec![2, 0, 0, 0]),
+        Tensor::u32(vec![4], vec![2, 3, 4, 5]),
+        Tensor::u32(vec![4], vec![0; 4]),
+        Tensor::u32(vec![4], vec![5; 4]),
+        Tensor::f32(vec![2, tap_w], vec![0.1; 2 * tap_w]),
+        Tensor::u32(vec![6], vec![0, 1, 2, 3, 4, 5]),
+        Tensor::u32(vec![6], vec![0; 6]),
+    ];
+    let want = run(&rot_g, &w, 0, &feeds).unwrap();
+    let got = run_ranks(&sharded, &w, 0, &feeds, 4).unwrap();
+    assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
+    for (a, b) in got[1]
+        .floats()
+        .unwrap()
+        .iter()
+        .zip(want[1].floats().unwrap())
+    {
+        assert!((a - b).abs() < 1e-3 * b.abs().max(1.0), "{a} vs {b}");
+    }
 }
 
 struct Counting(Sockets, Arc<AtomicUsize>);
