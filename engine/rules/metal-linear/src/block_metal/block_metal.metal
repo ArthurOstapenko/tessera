@@ -182,7 +182,7 @@ static inline void bm_dec_body(
     }
 }
 
-// FP32 simdgroup MMA decode for 5..=8 rows.
+// FP32 MMA decode for 5..=8 rows with split-K.
 template <uint KIND, uint MT>
 static inline void bm_mma_body(
     device const float *x,
@@ -190,12 +190,13 @@ static inline void bm_mma_body(
     device float *out,
     uint n,
     uint k,
-    uint tg_x,
+    uint ks,
+    uint2 tg,
     uint tid,
     threadgroup float xs[8][36],
     threadgroup float ws[32][36]) {
     constexpr uint BB = bm_block_bytes<KIND>();
-    uint col0_tg = tg_x * 32u;
+    uint col0_tg = tg.x * 32u;
     if (col0_tg >= n) return;
 
     uint sg = tid >> 5u;
@@ -205,6 +206,9 @@ static inline void bm_mma_body(
     uint xr = tid >> 4u;
     uint xc = (tid & 15u) << 1u;
     uint nblk = k >> 5u;
+    uint chunk = (nblk + ks - 1u) / ks;
+    uint b0 = tg.y * chunk;
+    uint b1 = min(nblk, b0 + chunk);
     ulong row_bytes = ulong(nblk) * ulong(BB);
     uint wcol = col0_tg + wc;
     bool w_ok = (wcol < n);
@@ -212,8 +216,8 @@ static inline void bm_mma_body(
 
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    for (uint blk = 0u; blk < nblk; blk++) {
-        if (blk > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint blk = b0; blk < b1; blk++) {
+        if (blk > b0) threadgroup_barrier(mem_flags::mem_threadgroup);
         uint k_base = blk << 5u;
         float2 xv = (xr < MT)
             ? *(device const float2 *)(x + ulong(xr) * ulong(k) + ulong(k_base + xc))
@@ -241,17 +245,35 @@ static inline void bm_mma_body(
         }
     }
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_store(acc, &ws[sg * 8u][0], 36u);
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     uint c_lane = lane & 7u;
     uint r_base = lane >> 3u;
     uint c_out = col0_tg + sg * 8u + c_lane;
+    device float *dst = out + ulong(tg.y) * ulong(MT) * ulong(n);
     if (c_out < n) {
-        if (r_base < MT) out[ulong(r_base) * ulong(n) + ulong(c_out)] = ws[sg * 8u + r_base][c_lane];
-        if (r_base + 4u < MT) out[ulong(r_base + 4u) * ulong(n) + ulong(c_out)] = ws[sg * 8u + r_base + 4u][c_lane];
+        if (r_base < MT) dst[ulong(r_base) * ulong(n) + ulong(c_out)] = ws[sg * 8u + r_base][c_lane];
+        if (r_base + 4u < MT) dst[ulong(r_base + 4u) * ulong(n) + ulong(c_out)] = ws[sg * 8u + r_base + 4u][c_lane];
     }
+}
+
+// Sums `splits` partial `[m, n]` slices into `out[m, n]`.
+kernel void bm_reduce(
+    device const float *partials [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant uint &total [[buffer(2)]],
+    constant uint &splits [[buffer(3)]],
+    uint tg_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint idx = tg_x * BM_THREADS + tid;
+    if (idx >= total) return;
+    float sum = partials[idx];
+    for (uint s = 1u; s < splits; s++) {
+        sum += partials[ulong(s) * ulong(total) + ulong(idx)];
+    }
+    out[idx] = sum;
 }
 
 #define BM_DEF(NAME, KIND, MT, NC) \
@@ -275,12 +297,13 @@ kernel void NAME( \
     constant uint &m [[buffer(3)]], \
     constant uint &n [[buffer(4)]], \
     constant uint &k [[buffer(5)]], \
+    constant uint &ks [[buffer(6)]], \
     uint2 tg [[threadgroup_position_in_grid]], \
     uint tid [[thread_index_in_threadgroup]]) { \
     (void)m; \
     threadgroup float xs[8][36]; \
     threadgroup float ws[32][36]; \
-    bm_mma_body<KIND, MT>(x, w, out, n, k, tg.x, tid, xs, ws); \
+    bm_mma_body<KIND, MT>(x, w, out, n, k, ks, tg, tid, xs, ws); \
 }
 
 #define BM_FORM(PRE, KIND, NC1) \

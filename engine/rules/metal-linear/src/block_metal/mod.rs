@@ -3,12 +3,17 @@
 use tessera_graph::{Op, Order};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term, Tree};
 
 const THREADS: usize = 128;
 const TILE_ROWS: usize = 4;
 const SMALL_N: usize = 2048;
 const MMA_SMEM: usize = (8 * 36 + 32 * 36) * 4;
+const SPLIT_K_MIN_K: usize = 2048;
+const SPLIT_K_MIN_BLOCKS: usize = 8;
+const SPLIT_K_MAX_TILES: usize = 96;
+const SPLIT_K_GOAL_TGS: usize = 512;
+const SPLIT_K_MAX: usize = 8;
 const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
 const SOURCE: &str = include_str!("block_metal.metal");
 const GUESS: f64 = 1.0e-13;
@@ -76,6 +81,19 @@ fn uses_mma(m: usize) -> bool {
     (5..=8).contains(&m)
 }
 
+fn split_k(m: usize, n: usize, k: usize) -> usize {
+    let n_tiles = n.div_ceil(32);
+    if !uses_mma(m) || k < SPLIT_K_MIN_K || n_tiles > SPLIT_K_MAX_TILES {
+        return 1;
+    }
+    let max_by_k = (k / 32) / SPLIT_K_MIN_BLOCKS;
+    SPLIT_K_GOAL_TGS
+        .div_ceil(n_tiles)
+        .min(SPLIT_K_MAX)
+        .min(max_by_k)
+        .max(1)
+}
+
 fn cols_per_tg(form: &str, m: usize, n: usize) -> usize {
     if uses_mma(m) {
         return 32;
@@ -119,7 +137,7 @@ fn entry(form: &str, m: usize, n: usize) -> Option<&'static str> {
     guess = if self.m <= 8 { GUESS } else { tessera_lower::GUESS },
     accepts = accepts,
     emits = crate::f32_only,
-    needs = metal_needs(self),
+    needs = metal_needs(uses_mma(self.m)),
     order = Order::PerConfig,
     source = tessera_lower::Source::metal(SOURCE, self.entry),
     launches = launches,
@@ -129,8 +147,63 @@ struct BlockMetal {
     m: usize,
     n: usize,
     k: usize,
+    splits: usize,
     form: &'static dyn Stored,
     entry: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "block_metal_reduce",
+    sizes = [self.m, self.n, self.splits],
+    work = self.m * self.n * self.splits,
+    guess = GUESS,
+    accepts = reduce_accepts,
+    emits = crate::f32_only,
+    needs = metal_needs(false),
+    order = Order::PerConfig,
+    source = tessera_lower::Source::metal(SOURCE, "bm_reduce"),
+    launches = reduce_launches,
+    load = reduce_load,
+)]
+struct BlockMetalReduce {
+    m: usize,
+    n: usize,
+    splits: usize,
+}
+
+fn reduce_accepts(_: &BlockMetalReduce, _: usize, form: &dyn Stored) -> bool {
+    form.name() == "f32"
+}
+
+fn reduce_load(r: &BlockMetalReduce, _: usize) -> Option<Load> {
+    let total = r.m * r.n;
+    Some(Load {
+        threads: total.div_ceil(THREADS) * THREADS,
+        group: THREADS,
+        trips: r.splits as f64,
+        reads: vec![(4 * r.splits * total) as f64],
+        written: (4 * total) as f64,
+        flight: 512.0,
+        ..Load::default()
+    })
+}
+
+fn reduce_launches(r: &BlockMetalReduce, step: &Step) -> Vec<Launch> {
+    let total = r.m * r.n;
+    vec![Launch {
+        args: vec![
+            step.read(0),
+            step.out(),
+            Arg::count(total),
+            Arg::count(r.splits),
+        ],
+        shape: Shape::Grid {
+            across: total.div_ceil(THREADS),
+            down: 1,
+            threads: THREADS,
+        },
+    }]
 }
 
 fn accepts(k: &BlockMetal, input: usize, form: &dyn Stored) -> bool {
@@ -140,8 +213,7 @@ fn accepts(k: &BlockMetal, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn metal_needs(b: &BlockMetal) -> Needs {
-    let mma = uses_mma(b.m);
+fn metal_needs(mma: bool) -> Needs {
     Needs {
         lanes: 32,
         group_bytes: if mma { MMA_SMEM } else { 0 },
@@ -154,19 +226,20 @@ fn metal_needs(b: &BlockMetal) -> Needs {
 }
 
 fn load(b: &BlockMetal, _: usize) -> Option<Load> {
-    let down = row_tiles(b.m);
+    let rtiles = row_tiles(b.m);
+    let down = if uses_mma(b.m) { b.splits } else { rtiles };
     let cols = cols_per_tg(b.form.name(), b.m, b.n);
     let groups = b.n.div_ceil(cols) * down;
     let mut l = Load {
         threads: groups * THREADS,
         group: THREADS,
-        trips: b.k.div_ceil(256) as f64,
+        trips: b.k.div_ceil(256 * b.splits) as f64,
         // Weights streamed once per row tile plus activation reads.
         reads: vec![
-            (b.form.bytes(b.n * b.k) * down) as f64,
+            (b.form.bytes(b.n * b.k) * rtiles) as f64,
             (b.m * b.k * 4) as f64,
         ],
-        written: (4 * b.m * b.n) as f64,
+        written: (4 * b.splits * b.m * b.n) as f64,
         flight: 512.0,
         ..Load::default()
     };
@@ -177,18 +250,26 @@ fn load(b: &BlockMetal, _: usize) -> Option<Load> {
 
 fn launches(b: &BlockMetal, step: &Step) -> Vec<Launch> {
     let cols = cols_per_tg(b.form.name(), b.m, b.n);
+    let mma = uses_mma(b.m);
+    let mut args = vec![
+        step.read(0),
+        step.read(1),
+        step.out(),
+        Arg::count(b.m),
+        Arg::count(b.n),
+        Arg::count(b.k),
+    ];
+    let down = if mma {
+        args.push(Arg::count(b.splits));
+        b.splits
+    } else {
+        row_tiles(b.m)
+    };
     vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            step.out(),
-            Arg::count(b.m),
-            Arg::count(b.n),
-            Arg::count(b.k),
-        ],
+        args,
         shape: Shape::Grid {
             across: b.n.div_ceil(cols),
-            down: row_tiles(b.m),
+            down,
             threads: THREADS,
         },
     }]
@@ -212,17 +293,27 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let m = tree.elements(x) / k;
     let ent = entry(form.name(), m, n)?;
-    Some(vec![Draft::new(
+    let splits = split_k(m, n, k);
+    let d0 = Draft::new(
         BlockMetal {
             m,
             n,
             k,
+            splits,
             form,
             entry: ent,
         },
-        [x, w],
-        m * n,
-    )])
+        [Read::Node(x), Read::Node(w)],
+        splits * m * n,
+    );
+    if splits > 1 {
+        Some(vec![
+            d0,
+            Draft::new(BlockMetalReduce { m, n, splits }, [Read::Draft(0)], m * n),
+        ])
+    } else {
+        Some(vec![d0])
+    }
 }
 
 fn why(_: &Tree, _: T) -> Option<String> {
