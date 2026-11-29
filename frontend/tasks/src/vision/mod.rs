@@ -1,5 +1,9 @@
 //! Qwen3-VL vision preprocessing, M-RoPE positions, and multimodal chat formatting.
 
+#[allow(dead_code)]
+pub(crate) mod glm53;
+#[cfg(test)]
+mod glm53_test;
 pub mod hy4;
 
 use crate::Error;

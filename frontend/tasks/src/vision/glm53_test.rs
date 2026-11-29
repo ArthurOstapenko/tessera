@@ -1,0 +1,54 @@
+use super::glm53::{PATCH, PATCH_DIM, pack_batch, plan, prepare_rgb, span_of};
+use super::synthetic_rgb;
+
+#[test]
+fn span_geometry_checks() {
+    assert_eq!(span_of(8, 8).unwrap(), 20);
+    assert_eq!(span_of(16, 16).unwrap(), 72);
+    assert_eq!(span_of(28, 28).unwrap(), 210);
+    assert_eq!(span_of(178, 178).unwrap(), 8010);
+    assert_eq!(span_of(16_000, 2).unwrap(), 16_000);
+    for (h, w) in [(0, 8), (7, 8), (6, 6), (180, 180), (16_002, 2)] {
+        assert!(span_of(h, w).is_err(), "{h}x{w} should fail");
+    }
+}
+
+#[test]
+fn plan_and_pack_parity() {
+    // Small images below 16 tokens scale to multiples of 28.
+    let small = plan(50, 50).unwrap();
+    assert_eq!((small.target_h, small.target_w), (112, 112));
+    assert_eq!((small.content_h, small.content_w), (112, 112));
+
+    // Above 16-token floor: never upscales, zero-pads right/bottom.
+    let rect = plan(150, 120).unwrap();
+    assert_eq!((rect.target_w, rect.target_h), (168, 140));
+    assert_eq!((rect.content_w, rect.content_h), (150, 120));
+
+    let im = synthetic_rgb(150, 120, 3);
+    let prep = prepare_rgb(&im.pixels, im.width, im.height).unwrap();
+    assert_eq!((prep.vit_h, prep.vit_w), (10, 12));
+    // Right and bottom pad border must be black (0u8).
+    let last_px = ((140 - 1) * 168 + (168 - 1)) * 3;
+    assert_eq!(&prep.rgb[last_px..last_px + 3], [0, 0, 0]);
+
+    let batch = pack_batch(&[prep]);
+    assert_eq!(batch.total_m, 30);
+    assert_eq!(batch.patches.len(), 30 * 4 * PATCH_DIM);
+    assert_eq!(batch.rot_coords.len(), 30 * 4 * 3);
+    assert_eq!(batch.bounds.len(), 30 * 4 * 2);
+    // First 2x2 merge block coordinates are (0,0), (0,1), (1,0), (1,1).
+    assert_eq!(
+        &batch.rot_coords[..12],
+        [0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0]
+    );
+    // Temporal frames t=0 and t=1 repeat identically per channel.
+    let frame = PATCH * PATCH;
+    for c in 0..3 {
+        let base = c * 2 * frame;
+        assert_eq!(
+            &batch.patches[base..base + frame],
+            &batch.patches[base + frame..base + 2 * frame]
+        );
+    }
+}
