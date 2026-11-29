@@ -5,7 +5,7 @@ use tessera_codegen::prelude::*;
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{
-    Backend, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, ToArg, Tree, sites,
+    Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, ToArg, Tree, sites,
 };
 
 /// SIMD groups sharing one wide row in block mode.
@@ -285,14 +285,10 @@ fn softmax_needs(block: bool) -> Needs {
             lanes: LANES,
             group_bytes: 8 * WARPS as usize,
             group_threads: BLOCK_THREADS as usize,
-            lacks: &[Backend::Cuda],
             ..Needs::default()
         }
     } else {
-        Needs {
-            lacks: &[Backend::Cuda],
-            ..Needs::lanes()
-        }
+        Needs::lanes()
     }
 }
 

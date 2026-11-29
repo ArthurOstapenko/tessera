@@ -533,8 +533,8 @@ fn kernel_launch_knobs() {
     };
     let wide = graphs::rows(&dims(), 600);
     let base = lower(&wide, 0, &SIZES, &Device::default().on(gpu.clone())).unwrap();
-    let mut tuned_dev = Device::default().on(gpu);
-    tuned_dev.knobs = knobs;
+    let mut tuned_dev = Device::default().on(gpu.clone());
+    tuned_dev.knobs = knobs.clone();
     let tuned = lower(&wide, 0, &SIZES, &tuned_dev).unwrap();
     let norm = |p: &Plan| {
         p.steps
@@ -550,7 +550,10 @@ fn kernel_launch_knobs() {
     let n = norm(&tuned).launches()[0].shape;
     assert!(matches!(n, tessera_lower::Shape::Grid { threads: 128, .. }));
 
-    let step = tuned
+    let mut sm_dev = Device::default().on(gpu).favoring("softmax");
+    sm_dev.knobs = knobs;
+    let sm_tuned = lower(&wide, 0, &SIZES, &sm_dev).unwrap();
+    let step = sm_tuned
         .steps
         .iter()
         .find(|s| s.kernel.name() == "softmax")
