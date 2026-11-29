@@ -1,0 +1,11 @@
+[task.profile-kernel]
+steps = [
+  { do = "define", with = "tessera_run::marks::ON", like = "engine/plan/run/src/marks.rs" },
+  { do = "define", with = "tessera_run::Profile", like = "engine/plan/run/src/profile.rs" },
+  { do = "define", with = "tessera_run::set_flattener", like = "engine/plan/run/src/overrides.rs" },
+  { do = "run", pkg = "tessera-cli", mode = "bin", env = { TESSERA_PROFILE = "<n>", TESSERA_KERNELS = "<dir>", TESSERA_DUMP_SITES = "<dir>", TESSERA_KERNEL_CACHE = "off", TESSERA_NVRTC = "<flag>" }, args = ["--model", "<dir>", "serve", "--explain-lowering", "--layers", "<n>"] },
+  { do = "run", pkg = "tessera-cli", mode = "bin", env = { TESSERA_PROFILE = "dynamic" }, args = ["--model", "<dir>", "serve"] },
+  { do = "run", pkg = "tessera-cli", mode = "bin", env = { TESSERA_KERNELS = "<dir>", TESSERA_NVRTC = "<flag>" }, args = ["--model", "<dir>", "check-kernels", "--arch", "<sm_XX>", "--max-spills", "0"] },
+  { do = "run", pkg = "tessera-calibrate", mode = "bin" },
+  { do = "run", pkg = "tessera-run", mode = "test" },
+]
