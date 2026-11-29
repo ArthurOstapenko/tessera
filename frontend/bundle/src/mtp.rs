@@ -13,16 +13,14 @@ use tessera_engine::{Graph, PathSeg, Pins, Steps};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-/// MTP weight forms, quantizing eligible float head to MXFP8.
+/// MTP weight forms, quantizing eligible float head to INT4/MXFP8.
 pub(crate) fn mtp_pins(graph: &Graph, offer: &dyn Offer, rules: &[&[Rule]]) -> Result<Pins> {
-    repack::pins(
-        graph,
-        offer,
-        1,
-        rules,
-        Repack::mxfp8(),
-        |path| matches!(path, [PathSeg::Field(f)] if f == "head"),
-    )
+    let head = [Repack::int4_g32(), Repack::mxfp8()];
+    repack::pins(graph, offer, 1, rules, |path, dims| {
+        matches!(path, [PathSeg::Field(f)] if f == "head")
+            .then(|| Repack::first_fit(&head, dims))
+            .flatten()
+    })
 }
 
 /// Loaded MLA target bundle paired with its native MTP drafter.

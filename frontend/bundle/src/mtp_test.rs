@@ -139,6 +139,12 @@ fn check_head_mxfp8() {
         got_head,
         Some(("mxfp8", 32 * named("mxfp8").unwrap().bytes(512)))
     );
+    target.stack.hidden = 1024;
+    let g_i4 = mtp_model::stepper::<RotatedMoe>(&mtp_model::config(&target, true));
+    let r_i4 = rules(layer, true, true);
+    let i4_bf16 = MockOffer(mock_slices(&g_i4, &r_i4, Stored::BF16, Stored::BF16));
+    let i4_pins = mtp_pins(&g_i4, &i4_bf16, &[&r_i4]).unwrap();
+    assert_eq!(i4_pins.form(&head_path).name(), "int4_g32");
 }
 
 /// Writes one minimal safetensors file with zero-filled tensors.

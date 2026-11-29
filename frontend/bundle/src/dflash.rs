@@ -58,7 +58,7 @@ fn keep_bf16(path: &[PathSeg], quant: DraftQuant) -> bool {
     false
 }
 
-/// Pins eligible float linear weights to MXFP8 when `quant` asks.
+/// Pins eligible float draft weights to MXFP8 or INT4 head.
 pub(crate) fn draft_pins(
     graph: &Graph,
     offer: &dyn Offer,
@@ -66,9 +66,15 @@ pub(crate) fn draft_pins(
     rules: &[&[Rule]],
     quant: DraftQuant,
 ) -> Result<Pins> {
-    let target = (quant != DraftQuant::Bf16).then(Repack::mxfp8).flatten();
-    repack::pins(graph, offer, layers, rules, target, |path| {
-        !keep_bf16(path, quant)
+    let mx = [Repack::mxfp8()];
+    let head = [Repack::int4_g32(), Repack::mxfp8()];
+    repack::pins(graph, offer, layers, rules, |path, dims| {
+        if quant == DraftQuant::Bf16 || keep_bf16(path, quant) {
+            return None;
+        }
+        let is_head = matches!(path, [PathSeg::Field(f)] if f == "head");
+        let list: &[Option<Repack>] = if is_head { &head } else { &mx };
+        Repack::first_fit(list, dims)
     })
 }
 

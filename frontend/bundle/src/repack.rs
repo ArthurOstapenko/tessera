@@ -32,6 +32,19 @@ impl Repack {
         })
     }
 
+    /// Repack into INT4_G32 with `fast_mm` and `fast_gemv` alignment.
+    pub(crate) fn int4_g32() -> Option<Self> {
+        Some(Self {
+            form: named("int4_g32")?,
+            align: [16, 1024],
+        })
+    }
+
+    /// First candidate policy whose alignment fits `dims`.
+    pub(crate) fn first_fit(candidates: &[Option<Self>], dims: [usize; 2]) -> Option<Self> {
+        candidates.iter().flatten().copied().find(|t| t.fits(dims))
+    }
+
     /// Whether a 2D `[rows, cols]` matrix satisfies this policy.
     pub(crate) fn fits(self, [rows, cols]: [usize; 2]) -> bool {
         self.form.packs()
@@ -49,14 +62,13 @@ pub(crate) fn fixed_2d(graph: &Graph, shape: &[DimExpr]) -> Option<[usize; 2]> {
     Some([val(&shape[0])?, val(&shape[1])?])
 }
 
-/// Resolves checkpoint pins, upgrading selected float weights to `target`.
+/// Resolves checkpoint pins, upgrading selected float weights.
 pub(crate) fn pins(
     graph: &Graph,
     offer: &dyn Offer,
     layers: u64,
     rules: &[&[Rule]],
-    target: Option<Repack>,
-    select: impl Fn(&[PathSeg]) -> bool,
+    pick: impl Fn(&[PathSeg], [usize; 2]) -> Option<Repack>,
 ) -> Result<Pins, Failure> {
     let slices = offer.slices();
     let claims = crate::names::resolve_offer(graph, offer, &slices, rules)?;
@@ -64,14 +76,12 @@ pub(crate) fn pins(
     for (c, w) in claims.iter().zip(&graph.weights) {
         let slice = slices.iter().find(|s| s.name == c.name).expect("resolved");
         let name = slice.stored.name();
-        let upgrade = target.filter(|t| {
-            matches!(name, "bf16" | "f32" | "f16")
-                && name != t.form.name()
-                && c.parts.is_empty()
-                && c.rows.is_none()
-                && select(&w.path)
-                && fixed_2d(graph, &w.ty.shape.0).is_some_and(|dims| t.fits(dims))
-        });
+        let upgrade = (matches!(name, "bf16" | "f32" | "f16")
+            && c.parts.is_empty()
+            && c.rows.is_none())
+        .then(|| fixed_2d(graph, &w.ty.shape.0))
+        .flatten()
+        .and_then(|dims| pick(&w.path, dims).filter(|t| name != t.form.name() && t.fits(dims)));
         match upgrade {
             Some(t) => forms.push(t.form),
             None => forms.push(crate::form(slice.stored, !c.parts.is_empty())?),
