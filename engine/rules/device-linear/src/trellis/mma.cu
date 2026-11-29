@@ -253,7 +253,7 @@ static __device__ __forceinline__ void ptr_body(
     trellis::word_map wm = trellis::map_word<K>(lane);
     float acc[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
     const trellis::x_t* xr = x + u64(r / repeat) * k;
-    const float* sur = TURNED ? (su + u64(e) * k) : nullptr;
+    const float* sur = TURNED ? (su + u64(raw) * k) : nullptr;
     for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
         u32 nb = min(CHUNK, blk_per - c0);
         if (c0 > 0u) prim::block_sync();
@@ -267,7 +267,7 @@ static __device__ __forceinline__ void ptr_body(
                                          sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, acc);
     }
     trellis::picked_epilogue<TURNED>(
-        sm.out, acc[0][0], acc[0][2], sv, n, post, e, ob, r, j, lane,
+        sm.out, acc[0][0], acc[0][2], sv, n, post, raw, ob, r, j, lane,
         [&](u64 off, float ex[4]) { trellis::load_o4(extra + off, ex); },
         [&](u64 at, float val) { trellis::store_y(out, at, val); },
         [&](u64 at, float4 val) { trellis::store_y4(out + at, val); });

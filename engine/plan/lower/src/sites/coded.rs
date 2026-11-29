@@ -103,13 +103,14 @@ impl Coded {
         let (site, [codes, ids]) = Self::pick(tree, [r.x, r.w], true, block)?;
         let scale = |t: T, width: usize| {
             let node = tree.node(t);
-            tree.leaf(t) && node.shape == [site.count, width] && node.form.name() == "f32"
+            tree.leaf(t)
+                && tree.share(t).is_none_or(|s| s.axis != 0)
+                && node.shape.len() == 2
+                && node.shape[1] == width
+                && node.shape[0] >= site.first + site.count
+                && node.form.name() == "f32"
         };
-        let ok = su_ids == ids
-            && sv_ids == ids
-            && site.first == 0
-            && scale(su, site.k)
-            && scale(sv, site.n);
+        let ok = su_ids == ids && sv_ids == ids && scale(su, site.k) && scale(sv, site.n);
         ok.then(|| (site, vec![r.x, codes, ids, su, sv]))
     }
 

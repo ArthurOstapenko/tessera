@@ -164,6 +164,7 @@ TESSERA_FN bool rocm_pick_start(const u8* w, const u32* ids, float* out, u32 row
     e = raw - first;
     if (bits != 0u && tid == 0u && ob == 0u) trellis::note_hit(w, e);
     mat = rocm_picked_mat(w, n, k, bits, e, ek);
+    e = raw;
     return true;
 }
 

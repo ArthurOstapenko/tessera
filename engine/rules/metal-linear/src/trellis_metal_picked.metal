@@ -120,7 +120,8 @@ static inline void tm_picked_body(
     }                                                                                        \
     uint e = raw_id - first;                                                                 \
     uint ek;                                                                                 \
-    device const uchar *mat = tm_picked_mat(w, n, k, bits, e, ek);
+    device const uchar *mat = tm_picked_mat(w, n, k, bits, e, ek);                           \
+    e = raw_id;
 
 #define TM_PICKED_K(BOOK, TURNED, POST)                                                      \
     if (ek == 2u)                                                                            \
@@ -426,7 +427,6 @@ static inline void tm_pick_pf_body(
 // Loads one work tile from `ids` and zeros off-rank rows.
 #define TM_PICK_TILE_START(TM)                                                               \
     threadgroup uint row_ids[TM * 8u];                                                       \
-    (void)first;                                                                             \
     uint ob = tg.x;                                                                          \
     uint t = tg.y;                                                                           \
     uint total = ids[0];                                                                     \
@@ -448,7 +448,8 @@ static inline void tm_pick_pf_body(
     threadgroup_barrier(mem_flags::mem_threadgroup);                                         \
     uint e = b;                                                                              \
     uint ek;                                                                                 \
-    device const uchar *mat = tm_picked_mat(w, n, k, bits, e, ek);
+    device const uchar *mat = tm_picked_mat(w, n, k, bits, e, ek);                           \
+    e = first + b;
 
 #define TM_PICK_PF_K(BOOK, TM, TURNED, POST)                                                 \
     if (ek == 2u)                                                                            \
