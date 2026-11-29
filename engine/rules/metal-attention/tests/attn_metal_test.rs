@@ -78,6 +78,7 @@ fn attn_metal_matches() {
                 for segs in [
                     &[(0u32, 0u32, 24u32), (2, 0, 18)][..],
                     &[(0, 24, 1), (2, 18, 1)][..],
+                    &[(0, 25, 4), (2, 19, 3)][..],
                 ] {
                     let (slots, positions) = build_rows(segs);
                     let n = slots.len();
@@ -118,49 +119,51 @@ fn attn_metal_matches() {
             }
         }
     }
-    // Split-K decode path at long context.
-    let g_long = graphs::gqa_attend_rows(&[Dim::bounded(Rows, 600)], [8, 1, 256], 600, 2);
-    let mut store = Store::default();
-    let mut runner = None;
-    for &(start, count) in &[(0u32, 550u32), (550u32, 1u32)] {
-        let (slots, positions) = build_rows(&[(0, start, count)]);
-        let n = slots.len();
-        let inputs = [
-            fill(vec![n, 8, 256], &mut draws),
-            fill(vec![n, 1, 256], &mut draws),
-            fill(vec![n, 1, 256], &mut draws),
-            Tensor::u32(vec![n], slots),
-            Tensor::u32(vec![n], positions),
-        ];
-        let want = run_kept(&g_long, &[], &mut store, 0, &inputs).unwrap();
-        let sizes = [
-            (Seqs, 2),
-            (Rows, n as u64),
-            (Context, (start + count) as u64),
-            (Segments, 1),
-        ];
-        let mut device = Device::guess(&settings).pinned(Pins::default().kept(FP8_FORM));
-        device.kept = &kept::PAGED16;
-        let plan = lower(&g_long, 0, &sizes, &device).unwrap();
-        if count == 1 {
-            let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            assert!(
-                names.contains(&"attn_metal_dec"),
-                "expected attn_metal_dec, got {names:?}"
-            );
-            assert!(
-                names.contains(&"attn_metal_reduce"),
-                "expected attn_metal_reduce, got {names:?}"
-            );
-        } else {
-            assert!(
-                plan.steps
-                    .iter()
-                    .any(|s| s.kernel.name() == "attn_metal_pf")
-            );
+    // Split-K decode at long context.
+    for &(heads, count) in &[(8u64, 1u32), (6, 6)] {
+        let g_long = graphs::gqa_attend_rows(&[Dim::bounded(Rows, 600)], [heads, 1, 256], 600, 2);
+        let mut store = Store::default();
+        let mut runner = None;
+        for &(start, cnt) in &[(0u32, 550u32), (550u32, count)] {
+            let (slots, positions) = build_rows(&[(0, start, cnt)]);
+            let n = slots.len();
+            let inputs = [
+                fill(vec![n, heads as usize, 256], &mut draws),
+                fill(vec![n, 1, 256], &mut draws),
+                fill(vec![n, 1, 256], &mut draws),
+                Tensor::u32(vec![n], slots),
+                Tensor::u32(vec![n], positions),
+            ];
+            let want = run_kept(&g_long, &[], &mut store, 0, &inputs).unwrap();
+            let sizes = [
+                (Seqs, 2),
+                (Rows, n as u64),
+                (Context, (start + cnt) as u64),
+                (Segments, 1),
+            ];
+            let mut device = Device::guess(&settings).pinned(Pins::default().kept(FP8_FORM));
+            device.kept = &kept::PAGED16;
+            let plan = lower(&g_long, 0, &sizes, &device).unwrap();
+            if cnt <= 16 {
+                let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                assert!(
+                    names.contains(&"attn_metal_dec"),
+                    "expected attn_metal_dec, got {names:?}"
+                );
+                assert!(
+                    names.contains(&"attn_metal_reduce"),
+                    "expected attn_metal_reduce, got {names:?}"
+                );
+            } else {
+                assert!(
+                    plan.steps
+                        .iter()
+                        .any(|s| s.kernel.name() == "attn_metal_pf")
+                );
+            }
+            let got = eval_plan(&mut runner, plan, &settings, &inputs);
+            let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+            assert!(off < 5e-2, "split-K h={heads} n={n}: off {off:e}");
         }
-        let got = eval_plan(&mut runner, plan, &settings, &inputs);
-        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(off < 5e-2, "split-K n={n}: off {off:e}");
     }
 }

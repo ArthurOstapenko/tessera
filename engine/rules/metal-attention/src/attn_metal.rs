@@ -46,6 +46,15 @@ const DEC_ENTRIES: [(usize, [&str; 4]); 3] = [
         ],
     ),
 ];
+const DEC_MULTI_ENTRIES: [(usize, [&str; 4]); 1] = [(
+    256,
+    [
+        "am_dec_m256_f32",
+        "am_dec_m256_bf16",
+        "am_dec_m256_f16",
+        "am_dec_m256_fp8",
+    ],
+)];
 const PF_ENTRIES: [(usize, [&str; 4]); 3] = [
     (
         64,
@@ -121,12 +130,17 @@ fn pf_smem(width: usize) -> usize {
     (BQ * stride + BK * stride) * 2 + BQ * 36 * 6 + BQ * 16
 }
 
-fn dec_smem(width: usize) -> usize {
-    6 * width * 2 + (8 * width + 16) * 4
+fn dec_smem(width: usize, multi_g6: bool) -> usize {
+    if multi_g6 {
+        pf_smem(width) + 132
+    } else {
+        6 * width * 2 + (8 * width + 16) * 4
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Spec {
+    seqs: usize,
     rows: usize,
     keys: Extent,
     context: usize,
@@ -137,6 +151,7 @@ struct Spec {
     kept: &'static dyn Layout,
     kv_form: &'static dyn Stored,
     prefill: bool,
+    multi_g6: bool,
     splits: usize,
     entry: &'static str,
 }
@@ -175,10 +190,10 @@ fn attn_needs(s: &Spec) -> Needs {
         group_bytes: if s.prefill {
             pf_smem(s.width)
         } else {
-            dec_smem(s.width)
+            dec_smem(s.width, s.multi_g6)
         },
         group_threads: THREADS,
-        tile: s.prefill,
+        tile: s.prefill || s.multi_g6,
         compiler: true,
         lacks: LACKS,
         ..Needs::default()
@@ -203,6 +218,21 @@ fn attn_load(k: &MetalAttn, _: usize) -> Option<Load> {
             group_bytes: pf_smem(s.width) as f64,
             ..Load::default()
         })
+    } else if s.multi_g6 {
+        let q_blocks = (s.rows * 6).div_ceil(BQ);
+        let groups = s.seqs * s.kv_heads * q_blocks * s.splits;
+        let kv_bytes =
+            2.0 * kv_eb * keys * (s.kv_heads * s.width) as f64 * s.seqs.min(s.rows) as f64;
+        Some(Load {
+            threads: groups * THREADS,
+            group: THREADS,
+            trips: keys / (8 * s.splits) as f64,
+            reads: vec![(4 * s.rows * s.heads * s.width) as f64, kv_bytes],
+            written: (4 * s.rows * s.heads * s.splits * (s.width + 2)) as f64,
+            flight: 256.0,
+            group_bytes: dec_smem(s.width, true) as f64,
+            ..Load::default()
+        })
     } else {
         let groups = s.rows * s.kv_heads * s.splits;
         let g_chunks = (s.heads / s.kv_heads).div_ceil(6);
@@ -215,7 +245,7 @@ fn attn_load(k: &MetalAttn, _: usize) -> Option<Load> {
             reads: vec![(4 * s.rows * s.heads * s.width) as f64, kv_bytes],
             written: (4 * s.rows * s.heads * s.splits * (s.width + 2)) as f64,
             flight: 256.0,
-            group_bytes: dec_smem(s.width) as f64,
+            group_bytes: dec_smem(s.width, false) as f64,
             ..Load::default()
         })
     }
@@ -232,6 +262,9 @@ fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
         .unwrap_or_else(|| step.read(3));
     let across = if s.prefill {
         s.rows.div_ceil(BQ) * s.heads
+    } else if s.multi_g6 {
+        let q_blocks = (s.rows * 6).div_ceil(BQ);
+        s.seqs * s.kv_heads * q_blocks * s.splits
     } else {
         s.rows * s.kv_heads * s.splits
     };
@@ -253,6 +286,7 @@ fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
         Arg::count(kept_param),
         Arg::count(page_shift),
         Arg::count(page_mask),
+        Arg::count(s.seqs),
     ];
     vec![Launch {
         args,
@@ -353,7 +387,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.node(v).form.name() != kv_form.name() {
         return None;
     }
-    let (&[rows, heads, width], &[_, most, kv_heads, _]) =
+    let (&[rows, heads, width], &[seqs, most, kv_heads, _]) =
         (&tree.node(q).shape[..], &tree.node(k).shape[..])
     else {
         return None;
@@ -383,15 +417,27 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    let table = if prefill { &PF_ENTRIES } else { &DEC_ENTRIES };
+    let multi_g6 =
+        !prefill && rows >= 2 && width == 256 && heads / kv_heads == 6 && seqs <= rows * 4;
+    let table: &[(usize, [&str; 4])] = if prefill {
+        &PF_ENTRIES
+    } else if multi_g6 {
+        &DEC_MULTI_ENTRIES
+    } else {
+        &DEC_ENTRIES
+    };
     let entry = find_entry(table, width, kv_form.name())?;
     let keys = tree.node(k).extents[1];
     let splits = if prefill {
         1
+    } else if multi_g6 {
+        let q_blocks = (rows * 6).div_ceil(BQ);
+        split_kv(q_blocks, kv_heads, keys.most())
     } else {
         split_kv(rows, kv_heads, keys.most())
     };
     let spec = Spec {
+        seqs,
         rows,
         keys,
         context,
@@ -402,6 +448,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         kept,
         kv_form,
         prefill,
+        multi_g6,
         splits,
         entry,
     };
