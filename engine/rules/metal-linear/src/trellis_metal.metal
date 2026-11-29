@@ -16,6 +16,7 @@ constant uint TM_PMCG2 = 0xBCA14C51u;
 constant float TM_INV_SQRT128 = 0.08838834764831844f;
 constant uint TM_XS_STRIDE = 132u;
 constant uint TM_WS_STRIDE = 20u;
+constant uint TM_PF_WS_STRIDE = 18u;
 constant uint TM_MAX_GROUP_EXPERTS = 1024u;
 
 enum TmBook : uint {
@@ -98,7 +99,7 @@ static inline uint tm_extract(uint hi, uint lo) {
     if constexpr (OFF == 0u) {
         return hi >> (32u - BITS);
     } else if constexpr (OFF <= 32u - BITS) {
-        return (hi >> (32u - BITS - OFF)) & mask;
+        return extract_bits(hi, 32u - BITS - OFF, BITS);
     } else {
         return ((hi << (OFF - (32u - BITS))) | (lo >> (64u - BITS - OFF))) & mask;
     }
@@ -157,6 +158,51 @@ static inline void tm_decode_tile(uint raw, TmWordMap wm, thread half4 &wa, thre
     tm_decode_words<K, BOOK>(w0, w1, sh, 32u - sh, 26u - sh, wa, wb);
 }
 
+// Loads direct L1 bit window for PMCGX K=2 or K=3.
+template <uint K>
+static inline void tm_load_pmcgx_hilo(
+    device const uchar *tp, TmWordMap wm, uint rsh, uint lswap, uint pswap,
+    thread uint &hi, thread uint &lo) {
+    if constexpr (K == 2u) {
+        device const ushort *t16 = (device const ushort *)tp;
+        hi = (uint(t16[pswap]) << 16u) | uint(t16[lswap]);
+        lo = 0u;
+    } else {
+        device const uint *t32 = (device const uint *)tp;
+        uint w0 = t32[wm.i0], w1 = t32[wm.i1];
+        hi = (w0 << wm.sh) | (w1 >> rsh);
+        lo = w1 << wm.sh;
+    }
+}
+
+// Decodes two PMCGX quads from direct L1 bit window.
+template <uint K>
+static inline void tm_decode_pmcgx_hilo(uint hi, uint lo, thread half4 &wa, thread half4 &wb) {
+    if constexpr (K == 2u) {
+        wa = tm_decode_pmcgx2(hi >> 12u, extract_bits(hi, 8u, 20u));
+        wb = tm_decode_pmcgx2(extract_bits(hi, 4u, 20u), hi & 0xFFFFFu);
+    } else {
+        wa = tm_decode_pmcgx2(hi >> 12u, extract_bits(hi, 6u, 20u));
+        wb = tm_decode_pmcgx2(hi & 0xFFFFFu, ((hi << 6u) | (lo >> 26u)) & 0xFFFFFu);
+    }
+}
+
+// Direct L1 tile decoder without simd_shuffle.
+template <uint K, uint BOOK>
+static inline void tm_decode_tile_direct(
+    device const uchar *tp, TmWordMap wm, uint rsh, uint lswap, uint pswap,
+    thread half4 &wa, thread half4 &wb) {
+    if constexpr (BOOK == TM_BOOK_PMCGX && (K == 2u || K == 3u)) {
+        uint hi, lo;
+        tm_load_pmcgx_hilo<K>(tp, wm, rsh, lswap, pswap, hi, lo);
+        tm_decode_pmcgx_hilo<K>(hi, lo, wa, wb);
+    } else {
+        device const uint *t32 = (device const uint *)tp;
+        uint sh = (K == 4u) ? 20u : wm.sh;
+        tm_decode_words<K, BOOK>(t32[wm.i0], t32[wm.i1], sh, 32u - sh, 26u - sh, wa, wb);
+    }
+}
+
 // Weight blocks split `p` of `ks` reads for output `ob`.
 struct TmWalk {
     uint blocks;
@@ -210,84 +256,6 @@ static inline void tm_put4(threadgroup half *dst, float4 v) {
 
 static inline float4 tm_get4(threadgroup const float *src) {
     return float4(src[0], src[1], src[2], src[3]);
-}
-
-// Lane roles and weight walk for a `K`, `BOOK` body.
-#define TM_START(KS, OB, P)                                                                  \
-    constexpr uint tw = 8u * K;                                                              \
-    uint simd = tid >> 5u;                                                                   \
-    uint lane = tid & 31u;                                                                   \
-    uint cc = lane >> 2u;                                                                    \
-    uint rr = lane & 3u;                                                                     \
-    TmWalk walk = tm_walk<K>(w, n, k, KS, OB, P);                                            \
-    device const uchar *gb = walk.at;                                                        \
-    TmWordMap wm = tm_word_map<K, BOOK>(lane);
-
-// A decode group's output block and split, from `tg_x`.
-#define TM_DEC_START                                                                         \
-    uint nblk = n >> 7u;                                                                     \
-    uint ob = tg_x % nblk;                                                                   \
-    uint p = tg_x / nblk;                                                                    \
-    if (p >= ks) return;                                                                     \
-    TM_START(ks, ob, p)
-
-// Sums lane partials of `m` rows and stores each row.
-static inline void tm_dec_finish(
-    thread float *acc0,
-    thread float *acc1,
-    uint m,
-    uint n,
-    uint ks,
-    uint p,
-    uint ob,
-    uint simd,
-    uint lane,
-    uint cc,
-    uint rr,
-    uint turned,
-    device const float *svh,
-    device float *out,
-    threadgroup float xs[4][128]) {
-    for (uint r = 0u; r < m; r++) {
-        acc0[r] += simd_shuffle_xor(acc0[r], ushort(1u));
-        acc0[r] += simd_shuffle_xor(acc0[r], ushort(2u));
-        acc1[r] += simd_shuffle_xor(acc1[r], ushort(1u));
-        acc1[r] += simd_shuffle_xor(acc1[r], ushort(2u));
-    }
-
-    uint lcol = (simd << 4u) + cc;
-    if (ks > 1u) {
-        if (rr == 0u) {
-            device float *pp = out + (ulong(ob) * ks + p) * m * 128u;
-            for (uint r = 0u; r < m; r++) {
-                pp[ulong(r) * 128u + lcol] = acc0[r];
-                pp[ulong(r) * 128u + lcol + 8u] = acc1[r];
-            }
-        }
-    } else if (!turned) {
-        if (rr == 0u) {
-            uint ob0 = ob << 7u;
-            for (uint r = 0u; r < m; r++) {
-                out[ulong(r) * n + ob0 + lcol] = acc0[r];
-                out[ulong(r) * n + ob0 + lcol + 8u] = acc1[r];
-            }
-        }
-    } else {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (rr == 0u) {
-            for (uint r = 0u; r < m; r++) {
-                xs[r][lcol] = acc0[r];
-                xs[r][lcol + 8u] = acc1[r];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (simd < m) {
-            uint base = (ob << 7u) + (lane << 2u);
-            float4 sc = *(device const float4 *)(svh + base);
-            float4 y = tm_get4(&xs[simd][lane << 2u]);
-            *(device float4 *)(out + ulong(simd) * n + base) = tm_turn_out(y, sc, lane);
-        }
-    }
 }
 
 // Stages four input blocks per barrier, then streams their tiles.
@@ -346,86 +314,6 @@ static inline void tm_dec1_run(
             gb += walk.stride;
         }
     }
-}
-
-// Single-row tile-streaming decode, staging four input blocks per barrier.
-template <uint K, uint BOOK>
-static inline void tm_dec1_body(
-    device const float *x,
-    device const uchar *w,
-    device const float *suh,
-    device const float *svh,
-    device float *out,
-    uint n,
-    uint k,
-    uint ks,
-    uint turned,
-    uint tg_x,
-    uint tid,
-    threadgroup float xs[4][128]) {
-    TM_DEC_START
-
-    (void)gb; (void)tw;
-    float acc0[1] = {0.0f}, acc1[1] = {0.0f};
-    uint at = walk.first << 7u;
-    tm_dec1_run<K, BOOK>(x + at, suh + at, turned != 0u, walk, wm, simd, lane, xs, acc0[0], acc1[0]);
-
-    tm_dec_finish(acc0, acc1, 1u, n, ks, p, ob, simd, lane, cc, rr, turned, svh, out, xs);
-}
-
-// Multi-row tile-streaming decode for 2 to 4 rows.
-template <uint K, uint BOOK>
-static void tm_dec4_body(
-    device const float *x,
-    device const uchar *w,
-    device const float *suh,
-    device const float *svh,
-    device float *out,
-    uint m,
-    uint n,
-    uint k,
-    uint ks,
-    uint turned,
-    uint tg_x,
-    uint tid,
-    threadgroup float xs[4][128]) {
-    TM_DEC_START
-
-    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint sh = (K == 4u) ? 20u : wm.sh;
-    uint rsh = 32u - sh, rsh3 = 26u - sh;
-    uint i0 = wm.i0, i1 = wm.i1;
-
-    for (uint b = 0u; b < walk.blocks; b++) {
-        if (b > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (simd < m) {
-            uint col = ((walk.first + b) << 7u) + (lane << 2u);
-            float4 v = *(device const float4 *)(x + ulong(simd) * k + col);
-            if (turned) v = tm_turn_in(v, *(device const float4 *)(suh + col), lane);
-            tm_put4(&xs[simd][lane << 2u], v);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        device const uint *tiles = (device const uint *)gb;
-        for (uint u = 0u; u < 8u; u++) {
-            uint at = (u * 8u + simd) * tw;
-            half4 wa, wb;
-            tm_decode_words<K, BOOK>(tiles[at + i0], tiles[at + i1], sh, rsh, rsh3, wa, wb);
-            uint xb = u * 16u + (rr << 1u);
-            for (uint r = 0u; r < m; r++) {
-                float x0 = xs[r][xb];
-                float x1 = xs[r][xb + 1u];
-                float x2 = xs[r][xb + 8u];
-                float x3 = xs[r][xb + 9u];
-                acc0[r] = fma(x0, float(wa.x), fma(x1, float(wa.y), fma(x2, float(wa.z), fma(x3, float(wa.w), acc0[r]))));
-                acc1[r] = fma(x0, float(wb.x), fma(x1, float(wb.y), fma(x2, float(wb.z), fma(x3, float(wb.w), acc1[r]))));
-            }
-        }
-        gb += walk.stride;
-    }
-
-    tm_dec_finish(acc0, acc1, m, n, ks, p, ob, simd, lane, cc, rr, turned, svh, out, xs);
 }
 
 // Stages input block `b` for every `step`-th row.
@@ -557,9 +445,205 @@ static inline void tm_pf_tile(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-// Prefill tile-streaming matmul with 8x8 f32 simdgroup MMA.
-template <uint K, uint BOOK, uint TM>
-static inline void tm_pf_body(
+// Hoisted half4 input transform for prefill.
+kernel void tm_turn_in_pf(
+    device const float *x [[buffer(0)]],
+    device const float *suh [[buffer(1)]],
+    device half4 *out [[buffer(2)]],
+    constant uint &m [[buffer(3)]],
+    constant uint &k [[buffer(4)]],
+    constant uint &turned [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint simd = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = tg.y * 8u + simd;
+    uint blk = tg.x;
+    if (row >= m || blk >= (k >> 7u)) return;
+    uint col = (blk << 7u) + (lane << 2u);
+    float4 xv = *(device const float4 *)(x + ulong(row) * k + col);
+    if (turned) xv = tm_turn_in(xv, *(device const float4 *)(suh + col), lane);
+    out[(ulong(row) * k + col) >> 2u] = half4(xv);
+}
+
+// Pre-swizzled half4 input transform for M <= 8 decode.
+kernel void tm_turn_in_swiz(
+    device const float *x [[buffer(0)]],
+    device const float *suh [[buffer(1)]],
+    device half4 *out [[buffer(2)]],
+    constant uint &m [[buffer(3)]],
+    constant uint &k [[buffer(4)]],
+    constant uint &turned [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint simd = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = tg.y * 8u + simd;
+    uint blk = tg.x;
+    if (row >= m || blk >= (k >> 7u)) return;
+    uint col = (blk << 7u) + (lane << 2u);
+    float4 xv = *(device const float4 *)(x + ulong(row) * k + col);
+    if (turned) xv = tm_turn_in(xv, *(device const float4 *)(suh + col), lane);
+    half2 a0 = half2(half(xv.x), half(xv.y));
+    half2 a1 = half2(half(xv.z), half(xv.w));
+    half2 b0 = as_type<half2>(simd_shuffle_xor(as_type<uint>(a0), ushort(2u)));
+    half2 b1 = as_type<half2>(simd_shuffle_xor(as_type<uint>(a1), ushort(2u)));
+    uint wu = lane >> 2u;
+    uint whi = (lane >> 1u) & 1u;
+    uint rr = ((lane & 1u) << 1u) | whi;
+    half4 packed = whi ? half4(b1, a1) : half4(a0, b0);
+    out[ulong(blk * m + row) * 32u + (wu << 2u) + rr] = packed;
+}
+
+// Accumulates one tile into half2 decode accumulators.
+template <uint M>
+static inline void tm_dec_fma(
+    device const half4 *xb, uint u, half4 wa, half4 wb,
+    thread half2 h0[M], thread half2 h1[M]) {
+    #pragma unroll
+    for (uint r = 0u; r < M; r++) {
+        half4 xv = xb[r * 32u + (u << 2u)];
+        h0[r] = fma(xv.xy, wa.xy, fma(xv.zw, wa.zw, h0[r]));
+        h1[r] = fma(xv.xy, wb.xy, fma(xv.zw, wb.zw, h1[r]));
+    }
+}
+
+// Barrier-free low-register decode for M in 1..=8.
+template <uint K, uint BOOK, uint M>
+static inline void tm_decM_swiz_body(
+    device const half4 *xh4,
+    device const uchar *w,
+    device const float *svh,
+    device float *out,
+    uint n,
+    uint k,
+    uint ks,
+    uint turned,
+    uint tg_x,
+    uint tid,
+    threadgroup float os[M < 4u ? M : 4u][128]) {
+    constexpr uint tb = 32u * K;
+    uint nblk = n >> 7u;
+    uint ob = tg_x % nblk;
+    uint p = tg_x / nblk;
+    if (ob >= nblk || p >= ks) return;
+    uint simd = tid >> 5u;
+    uint lane = tid & 31u;
+    uint cc = lane >> 2u;
+    uint rr = lane & 3u;
+    TmWalk walk = tm_walk<K>(w, n, k, ks, ob, p);
+    bool turn_out = (turned & 2u) != 0u;
+    bool scale_out = (turned & 4u) != 0u;
+    device const uchar *gb = walk.at;
+    TmWordMap wm = tm_word_map<K, BOOK>(lane);
+    uint rsh = 32u - wm.sh;
+    uint lswap = lane ^ 1u;
+    uint pswap = ((lane + 31u) & 31u) ^ 1u;
+
+    float acc0[M], acc1[M];
+    #pragma unroll
+    for (uint r = 0u; r < M; r++) {
+        acc0[r] = 0.0f;
+        acc1[r] = 0.0f;
+    }
+
+    for (uint b = 0u; b < walk.blocks; b++) {
+        half2 h0[M], h1[M];
+        #pragma unroll
+        for (uint r = 0u; r < M; r++) {
+            h0[r] = half2(0.0h);
+            h1[r] = half2(0.0h);
+        }
+        device const half4 *xb = xh4 + ulong((walk.first + b) * M) * 32u + rr;
+        if constexpr (BOOK == TM_BOOK_PMCGX && (K == 2u || K == 3u) && M <= 2u) {
+            #pragma unroll
+            for (uint u = 0u; u < 8u; u++) {
+                uint hi, lo;
+                tm_load_pmcgx_hilo<K>(gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, hi, lo);
+                half4 wa, wb;
+                tm_decode_pmcgx_hilo<K>(hi, lo, wa, wb);
+                tm_dec_fma<M>(xb, u, wa, wb, h0, h1);
+            }
+        } else if constexpr (BOOK == TM_BOOK_PMCGX && K == 2u && M == 3u) {
+            #pragma unroll(4)
+            for (uint u = 0u; u < 8u; u++) {
+                uint hi, lo;
+                tm_load_pmcgx_hilo<2u>(gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, hi, lo);
+                half4 wa, wb;
+                tm_decode_pmcgx_hilo<2u>(hi, lo, wa, wb);
+                tm_dec_fma<3u>(xb, u, wa, wb, h0, h1);
+            }
+        } else {
+            for (uint u = 0u; u < 8u; u++) {
+                half4 wa, wb;
+                tm_decode_tile_direct<K, BOOK>(
+                    gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, wa, wb);
+                tm_dec_fma<M>(xb, u, wa, wb, h0, h1);
+            }
+        }
+        #pragma unroll
+        for (uint r = 0u; r < M; r++) {
+            acc0[r] += float(h0[r].x) + float(h0[r].y);
+            acc1[r] += float(h1[r].x) + float(h1[r].y);
+        }
+        gb += walk.stride;
+    }
+
+    #pragma unroll
+    for (uint r = 0u; r < M; r++) {
+        acc0[r] += simd_shuffle_xor(acc0[r], ushort(1u));
+        acc0[r] += simd_shuffle_xor(acc0[r], ushort(2u));
+        acc1[r] += simd_shuffle_xor(acc1[r], ushort(1u));
+        acc1[r] += simd_shuffle_xor(acc1[r], ushort(2u));
+    }
+
+    uint lcol = (simd << 4u) + cc;
+    if (ks > 1u) {
+        if (rr == 0u) {
+            device float *pp = out + (ulong(ob) * ks + p) * M * 128u;
+            #pragma unroll
+            for (uint r = 0u; r < M; r++) {
+                pp[ulong(r) * 128u + lcol] = acc0[r];
+                pp[ulong(r) * 128u + lcol + 8u] = acc1[r];
+            }
+        }
+    } else if (!turn_out) {
+        if (rr == 0u) {
+            uint ob0 = ob << 7u;
+            #pragma unroll
+            for (uint r = 0u; r < M; r++) {
+                out[ulong(r) * n + ob0 + lcol] = acc0[r];
+                out[ulong(r) * n + ob0 + lcol + 8u] = acc1[r];
+            }
+        }
+    } else {
+        constexpr uint OS_R = (M < 4u) ? M : 4u;
+        uint base = (ob << 7u) + (lane << 2u);
+        float4 sc = (scale_out && simd < OS_R) ? *(device const float4 *)(svh + base) : float4(1.0f);
+        #pragma unroll
+        for (uint r0 = 0u; r0 < M; r0 += OS_R) {
+            if (r0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (rr == 0u) {
+                #pragma unroll
+                for (uint dr = 0u; dr < OS_R; dr++) {
+                    if (r0 + dr < M) {
+                        os[dr][lcol] = acc0[r0 + dr];
+                        os[dr][lcol + 8u] = acc1[r0 + dr];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd < OS_R && r0 + simd < M) {
+                float4 y = tm_turn_out(tm_get4(&os[simd][lane << 2u]), sc, lane);
+                *(device float4 *)(out + ulong(r0 + simd) * n + base) = y;
+            }
+        }
+    }
+}
+
+// Dense prefill matmul with 8x8 half->f32 simdgroup MMA.
+template <uint K, uint BOOK, uint TM, bool HALF_IN>
+static inline void tm_pf_dense_body(
     device const float *x,
     device const uchar *w,
     device const float *suh,
@@ -572,27 +656,96 @@ static inline void tm_pf_body(
     uint tg_x,
     uint tg_y,
     uint tid,
-    threadgroup float xs[TM * 8u][TM_XS_STRIDE],
-    threadgroup float ws[8][16 * TM_WS_STRIDE]) {
+    threadgroup half xs[TM * 8u][TM_XS_STRIDE],
+    threadgroup half ws[8][16 * TM_PF_WS_STRIDE]) {
     constexpr uint bm = TM * 8u;
+    constexpr uint tb = 32u * K;
     uint nblk = n >> 7u;
     uint ob = tg_x;
     uint r0 = tg_y * bm;
     if (ob >= nblk || r0 >= m) return;
     uint nr = min(bm, m - r0);
-    TM_START(1u, ob, 0u)
-    (void)tw; (void)gb;
+    uint simd = tid >> 5u;
+    uint lane = tid & 31u;
+    uint cc = lane >> 2u;
+    uint rr = lane & 3u;
+    TmWalk walk = tm_walk<K>(w, n, k, 1u, ob, 0u);
+    bool turn_in = !HALF_IN && ((turned & 1u) != 0u);
+    device const uchar *gb = walk.at;
+    TmWordMap wm = tm_word_map<K, BOOK>(lane);
+    uint rsh = 32u - wm.sh;
 
-    uint wr0 = (rr << 1u) * TM_WS_STRIDE + cc;
-    tm_pf_tile<K, BOOK, TM, false>(
-        x, suh, walk, wm, k, r0, nr, 1u, turned != 0u, simd, lane, wr0, ws[simd], xs, nullptr);
+    simdgroup_float8x8 acc[TM][2];
+    #pragma unroll
+    for (uint tm = 0u; tm < TM; tm++) {
+        acc[tm][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc[tm][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
 
+    uint wt0 = cc * TM_PF_WS_STRIDE + (rr << 1u);
+    uint wt1 = (cc + 8u) * TM_PF_WS_STRIDE + (rr << 1u);
+    uint lswap = lane ^ 1u;
+    uint pswap = ((lane + 31u) & 31u) ^ 1u;
+    threadgroup half *wown = ws[simd];
+
+    for (uint b = 0u; b < walk.blocks; b++) {
+        if (b > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint col = (b << 7u) + (lane << 2u);
+        if constexpr (HALF_IN) {
+            device const half *xh = (device const half *)x;
+            for (uint r = simd; r < bm; r += 8u) {
+                uint dst = lane << 2u;
+                *(threadgroup half4 *)(&xs[r][dst]) =
+                    (r < nr) ? *(device const half4 *)(xh + ulong(r0 + r) * k + col) : half4(0.0h);
+            }
+        } else {
+            tm_pf_stage<TM, false, half, TM_XS_STRIDE>(
+                x, suh, k, b, r0, nr, 1u, turn_in, simd, 8u, lane, xs, nullptr);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint u = 0u; u < 8u; u++) {
+            half4 wa, wb;
+            tm_decode_tile_direct<K, BOOK>(
+                gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, wa, wb);
+            *(threadgroup half2 *)(wown + wt0) = wa.xy;
+            *(threadgroup half2 *)(wown + wt0 + 8u) = wa.zw;
+            *(threadgroup half2 *)(wown + wt1) = wb.xy;
+            *(threadgroup half2 *)(wown + wt1 + 8u) = wb.zw;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint k8 = 0u; k8 < 16u; k8 += 8u) {
+                simdgroup_half8x8 tb0, tb1;
+                simdgroup_load(tb0, wown + k8, TM_PF_WS_STRIDE, ulong2(0, 0), true);
+                simdgroup_load(tb1, wown + 8u * TM_PF_WS_STRIDE + k8, TM_PF_WS_STRIDE, ulong2(0, 0), true);
+                #pragma unroll
+                for (uint tm = 0u; tm < TM; tm++) {
+                    simdgroup_half8x8 ta;
+                    simdgroup_load(ta, &xs[tm * 8u][u * 16u + k8], TM_XS_STRIDE);
+                    simdgroup_multiply_accumulate(acc[tm][0], ta, tb0, acc[tm][0]);
+                    simdgroup_multiply_accumulate(acc[tm][1], ta, tb1, acc[tm][1]);
+                }
+            }
+        }
+        gb += walk.stride;
+    }
+
+    threadgroup float *os = (threadgroup float *)&xs[0][0];
     uint base = (ob << 7u) + (lane << 2u);
-    float4 sc = turned ? *(device const float4 *)(svh + base) : float4(1.0f);
-    for (uint r = simd; r < nr; r += 8u) {
-        float4 y = tm_get4(&xs[r][lane << 2u]);
-        if (turned) y = tm_turn_out(y, sc, lane);
-        *(device float4 *)(out + ulong(r0 + r) * n + base) = y;
+    bool turn_out = (turned & 2u) != 0u;
+    float4 sc = ((turned & 4u) != 0u) ? *(device const float4 *)(svh + base) : float4(1.0f);
+    for (uint tm = 0u; tm < TM; tm++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_store(acc[tm][0], os + simd * 16u, 128u);
+        simdgroup_store(acc[tm][1], os + simd * 16u + 8u, 128u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint r = tm * 8u + simd;
+        if (r < nr) {
+            float4 y = tm_get4(os + simd * 128u + (lane << 2u));
+            if (turn_out) y = tm_turn_out(y, sc, lane);
+            *(device float4 *)(out + ulong(r0 + r) * n + base) = y;
+        }
     }
 }
 
@@ -612,84 +765,122 @@ static inline void tm_pf_body(
     uint3 tg [[threadgroup_position_in_grid]],                                               \
     uint tid [[thread_index_in_threadgroup]]
 
-#define TM_MCG_D1(NAME, K)                                                                   \
+#define TM_DEC_DEF(NAME, K, BOOK, M)                                                         \
     kernel void NAME(TM_ARGS) {                                                              \
-        (void)m; (void)bits; (void)book;                                                     \
-        threadgroup float xs[4][128];                                                        \
-        tm_dec1_body<K, TM_BOOK_MCG>(x, w, suh, svh, out, n, k, ks, turned, tg.x, tid, xs);  \
+        (void)m; (void)suh; (void)bits; (void)book;                                          \
+        threadgroup float os[(M) < 4u ? (M) : 4u][128];                                      \
+        tm_decM_swiz_body<K, BOOK, M>(                                                       \
+            (device const half4 *)x, w, svh, out, n, k, ks, turned, tg.x, tid, os);          \
     }
 
-TM_MCG_D1(tm_k2_d1, 2u)
-TM_MCG_D1(tm_k3_d1, 3u)
-TM_MCG_D1(tm_k4_d1, 4u)
+TM_DEC_DEF(tm_k2_d1, 2u, TM_BOOK_MCG, 1u)
+TM_DEC_DEF(tm_k3_d1, 3u, TM_BOOK_MCG, 1u)
+TM_DEC_DEF(tm_k4_d1, 4u, TM_BOOK_MCG, 1u)
 
-#define TM_MCG_PF(NAME, K, TM)                                                               \
+#define TM_PMCGX_DM(M)                                                                       \
+    TM_DEC_DEF(tm_pmcgx_k2_d##M, 2u, TM_BOOK_PMCGX, M##u)                                    \
+    TM_DEC_DEF(tm_pmcgx_k3_d##M, 3u, TM_BOOK_PMCGX, M##u)                                    \
+    TM_DEC_DEF(tm_pmcgx_k4_d##M, 4u, TM_BOOK_PMCGX, M##u)
+
+TM_PMCGX_DM(1)
+TM_PMCGX_DM(2)
+TM_PMCGX_DM(3)
+TM_PMCGX_DM(4)
+TM_PMCGX_DM(5)
+TM_PMCGX_DM(6)
+TM_PMCGX_DM(7)
+TM_PMCGX_DM(8)
+
+#define TM_PF_DEF(NAME, K, BOOK, TM, HI)                                                     \
     kernel void NAME(TM_ARGS) {                                                              \
         (void)ks; (void)bits; (void)book;                                                    \
-        threadgroup float xs[TM * 8u][TM_XS_STRIDE];                                         \
-        threadgroup float ws[8][16 * TM_WS_STRIDE];                                          \
-        tm_pf_body<K, TM_BOOK_MCG, TM>(x, w, suh, svh, out, m, n, k, turned, tg.x, tg.y, tid, xs, ws); \
+        threadgroup half xs[TM * 8u][TM_XS_STRIDE];                                          \
+        threadgroup half ws[8][16 * TM_PF_WS_STRIDE];                                        \
+        tm_pf_dense_body<K, BOOK, TM, HI>(                                                   \
+            x, w, suh, svh, out, m, n, k, turned, tg.x, tg.y, tid, xs, ws);                  \
     }
 
-TM_MCG_PF(tm_k2_pf16, 2u, 2u)
-TM_MCG_PF(tm_k3_pf16, 3u, 2u)
-TM_MCG_PF(tm_k4_pf16, 4u, 2u)
-TM_MCG_PF(tm_k2_pf32, 2u, 4u)
-TM_MCG_PF(tm_k3_pf32, 3u, 4u)
-TM_MCG_PF(tm_k4_pf32, 4u, 4u)
+TM_PF_DEF(tm_k2_pf16, 2u, TM_BOOK_MCG, 2u, false)
+TM_PF_DEF(tm_k3_pf16, 3u, TM_BOOK_MCG, 2u, false)
+TM_PF_DEF(tm_k4_pf16, 4u, TM_BOOK_MCG, 2u, false)
+TM_PF_DEF(tm_k2_pf32, 2u, TM_BOOK_MCG, 4u, true)
+TM_PF_DEF(tm_k3_pf32, 3u, TM_BOOK_MCG, 4u, true)
+TM_PF_DEF(tm_k4_pf32, 4u, TM_BOOK_MCG, 4u, true)
+TM_PF_DEF(tm_k2_pf64, 2u, TM_BOOK_MCG, 8u, true)
+TM_PF_DEF(tm_k3_pf64, 3u, TM_BOOK_MCG, 8u, true)
+TM_PF_DEF(tm_k4_pf64, 4u, TM_BOOK_MCG, 8u, true)
 
-#define TM_DISPATCH_K(FN, BOOK, ...)                                                         \
-    if (bits == 2u) FN<2u, BOOK>(__VA_ARGS__);                                               \
-    else if (bits == 3u) FN<3u, BOOK>(__VA_ARGS__);                                          \
-    else FN<4u, BOOK>(__VA_ARGS__);
+TM_PF_DEF(tm_pmcgx_k2_pf16, 2u, TM_BOOK_PMCGX, 2u, false)
+TM_PF_DEF(tm_pmcgx_k3_pf16, 3u, TM_BOOK_PMCGX, 2u, false)
+TM_PF_DEF(tm_pmcgx_k4_pf16, 4u, TM_BOOK_PMCGX, 2u, false)
+TM_PF_DEF(tm_pmcgx_k2_pf32, 2u, TM_BOOK_PMCGX, 4u, true)
+TM_PF_DEF(tm_pmcgx_k3_pf32, 3u, TM_BOOK_PMCGX, 4u, true)
+TM_PF_DEF(tm_pmcgx_k4_pf32, 4u, TM_BOOK_PMCGX, 4u, true)
+TM_PF_DEF(tm_pmcgx_k2_pf64, 2u, TM_BOOK_PMCGX, 8u, true)
+TM_PF_DEF(tm_pmcgx_k3_pf64, 3u, TM_BOOK_PMCGX, 8u, true)
+TM_PF_DEF(tm_pmcgx_k4_pf64, 4u, TM_BOOK_PMCGX, 8u, true)
 
-kernel void tm_gen_d1(TM_ARGS) {
-    (void)m;
-    threadgroup float xs[4][128];
-    if (book == TM_BOOK_PMCGX) {
-        TM_DISPATCH_K(tm_dec1_body, TM_BOOK_PMCGX, x, w, suh, svh, out, n, k, ks, turned, tg.x, tid, xs)
-    } else if (book == TM_BOOK_MUL1) {
-        TM_DISPATCH_K(tm_dec1_body, TM_BOOK_MUL1, x, w, suh, svh, out, n, k, ks, turned, tg.x, tid, xs)
-    } else {
-        TM_DISPATCH_K(tm_dec1_body, TM_BOOK_MCG, x, w, suh, svh, out, n, k, ks, turned, tg.x, tid, xs)
-    }
-}
-
-kernel void tm_dec4(TM_ARGS) {
-    threadgroup float xs[4][128];
-    if (book == TM_BOOK_PMCGX) {
-        TM_DISPATCH_K(tm_dec4_body, TM_BOOK_PMCGX, x, w, suh, svh, out, m, n, k, ks, turned, tg.x, tid, xs)
-    } else if (book == TM_BOOK_MUL1) {
-        TM_DISPATCH_K(tm_dec4_body, TM_BOOK_MUL1, x, w, suh, svh, out, m, n, k, ks, turned, tg.x, tid, xs)
-    } else {
-        TM_DISPATCH_K(tm_dec4_body, TM_BOOK_MCG, x, w, suh, svh, out, m, n, k, ks, turned, tg.x, tid, xs)
-    }
-}
-
-#define TM_DISPATCH_PF(BOOK, TM)                                                             \
+#define TM_DISPATCH_K_DM(BOOK, M)                                                            \
     if (bits == 2u)                                                                          \
-        tm_pf_body<2u, BOOK, TM>(x, w, suh, svh, out, m, n, k, turned, tg.x, tg.y, tid, xs, ws); \
+        tm_decM_swiz_body<2u, BOOK, M>(                                                      \
+            (device const half4 *)x, w, svh, out, n, k, ks, turned, tg.x, tid, os);          \
     else if (bits == 3u)                                                                     \
-        tm_pf_body<3u, BOOK, TM>(x, w, suh, svh, out, m, n, k, turned, tg.x, tg.y, tid, xs, ws); \
+        tm_decM_swiz_body<3u, BOOK, M>(                                                      \
+            (device const half4 *)x, w, svh, out, n, k, ks, turned, tg.x, tid, os);          \
     else                                                                                     \
-        tm_pf_body<4u, BOOK, TM>(x, w, suh, svh, out, m, n, k, turned, tg.x, tg.y, tid, xs, ws);
+        tm_decM_swiz_body<4u, BOOK, M>(                                                      \
+            (device const half4 *)x, w, svh, out, n, k, ks, turned, tg.x, tid, os);
 
-#define TM_GEN_PF(NAME, TM)                                                                  \
-    kernel void NAME(TM_ARGS) {                                                              \
-        (void)ks;                                                                            \
-        threadgroup float xs[TM * 8u][TM_XS_STRIDE];                                         \
-        threadgroup float ws[8][16 * TM_WS_STRIDE];                                          \
+#define TM_GEN_DM(M)                                                                         \
+    kernel void tm_gen_d##M(TM_ARGS) {                                                       \
+        (void)m; (void)suh;                                                                  \
+        threadgroup float os[(M##u) < 4u ? (M##u) : 4u][128];                                \
         if (book == TM_BOOK_PMCGX) {                                                         \
-            TM_DISPATCH_PF(TM_BOOK_PMCGX, TM)                                                \
+            TM_DISPATCH_K_DM(TM_BOOK_PMCGX, M##u)                                            \
         } else if (book == TM_BOOK_MUL1) {                                                   \
-            TM_DISPATCH_PF(TM_BOOK_MUL1, TM)                                                 \
+            TM_DISPATCH_K_DM(TM_BOOK_MUL1, M##u)                                             \
         } else {                                                                             \
-            TM_DISPATCH_PF(TM_BOOK_MCG, TM)                                                  \
+            TM_DISPATCH_K_DM(TM_BOOK_MCG, M##u)                                              \
         }                                                                                    \
     }
 
-TM_GEN_PF(tm_gen_pf16, 2u)
-TM_GEN_PF(tm_gen_pf32, 4u)
+TM_GEN_DM(1)
+TM_GEN_DM(2)
+TM_GEN_DM(3)
+TM_GEN_DM(4)
+TM_GEN_DM(5)
+TM_GEN_DM(6)
+TM_GEN_DM(7)
+TM_GEN_DM(8)
+
+#define TM_DISPATCH_PF(BOOK, TM, HI)                                                         \
+    if (bits == 2u)                                                                          \
+        tm_pf_dense_body<2u, BOOK, TM, HI>(                                                  \
+            x, w, suh, svh, out, m, n, k, turned, tg.x, tg.y, tid, xs, ws);                  \
+    else if (bits == 3u)                                                                     \
+        tm_pf_dense_body<3u, BOOK, TM, HI>(                                                  \
+            x, w, suh, svh, out, m, n, k, turned, tg.x, tg.y, tid, xs, ws);                  \
+    else                                                                                     \
+        tm_pf_dense_body<4u, BOOK, TM, HI>(                                                  \
+            x, w, suh, svh, out, m, n, k, turned, tg.x, tg.y, tid, xs, ws);
+
+#define TM_GEN_PF(NAME, TM, HI)                                                              \
+    kernel void NAME(TM_ARGS) {                                                              \
+        (void)ks;                                                                            \
+        threadgroup half xs[TM * 8u][TM_XS_STRIDE];                                          \
+        threadgroup half ws[8][16 * TM_PF_WS_STRIDE];                                        \
+        if (book == TM_BOOK_PMCGX) {                                                         \
+            TM_DISPATCH_PF(TM_BOOK_PMCGX, TM, HI)                                            \
+        } else if (book == TM_BOOK_MUL1) {                                                   \
+            TM_DISPATCH_PF(TM_BOOK_MUL1, TM, HI)                                             \
+        } else {                                                                             \
+            TM_DISPATCH_PF(TM_BOOK_MCG, TM, HI)                                              \
+        }                                                                                    \
+    }
+
+TM_GEN_PF(tm_gen_pf16, 2u, false)
+TM_GEN_PF(tm_gen_pf32, 4u, true)
+TM_GEN_PF(tm_gen_pf64, 8u, true)
 
 // Sums split-K partials in order and applies output rotation.
 kernel void tm_reduce(
@@ -707,14 +898,16 @@ kernel void tm_reduce(
     uint simd = tid >> 5u;
     uint lane = tid & 31u;
     uint base = (ob << 7u) + (lane << 2u);
-    float4 sc = turned ? *(device const float4 *)(svh + base) : float4(1.0f);
+    bool turn_out = (turned & 1u) != 0u;
+    bool scale_out = (turned & 2u) != 0u;
+    float4 sc = scale_out ? *(device const float4 *)(svh + base) : float4(1.0f);
     for (uint r = simd; r < m; r += 8u) {
         device const float *pb = part + ulong(ob) * ks * m * 128u + ulong(r) * 128u + (lane << 2u);
         float4 sum = float4(0.0f);
         for (uint p = 0u; p < ks; p++) {
             sum += *(device const float4 *)(pb + ulong(p) * m * 128u);
         }
-        if (turned) sum = tm_turn_out(sum, sc, lane);
+        if (turn_out) sum = tm_turn_out(sum, sc, lane);
         *(device float4 *)(out + ulong(r) * n + base) = sum;
     }
 }

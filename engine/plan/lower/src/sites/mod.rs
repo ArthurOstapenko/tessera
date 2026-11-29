@@ -13,7 +13,7 @@ pub use attend::{Attend, Delta};
 pub use chain::Chain;
 pub use coded::Coded;
 pub use gather::Gather;
-pub use matmul::{After, Finished, Matmul, Picked, Rotated};
+pub use matmul::{After, Finished, Matmul, Picked, Rotated, Unscaled};
 pub use near::Near;
 pub use stage::Stage;
 pub use top::Top;

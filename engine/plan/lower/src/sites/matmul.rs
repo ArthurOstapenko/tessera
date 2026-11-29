@@ -194,12 +194,35 @@ impl Pattern for Rotated {
         if node.term != mul {
             return None;
         }
-        let (back, svh) = (node.args[0], *node.args.get(1)?);
-        let turn = tree.node(back).term.clone();
+        let svh = *node.args.get(1)?;
+        let Unscaled { x, w, suh, block } = Unscaled::find(tree, node.args[0])?;
+        Some(Self {
+            x,
+            w,
+            suh,
+            svh,
+            block,
+        })
+    }
+}
+
+/// `Hadamard(Matmul(Hadamard(Mul(x, suh)), w))`: a rotated matmul without the `svh` scale.
+#[derive(Clone, Copy, Debug)]
+pub struct Unscaled {
+    pub x: T,
+    pub w: T,
+    pub suh: T,
+    /// The Hadamard block of both rotations.
+    pub block: u32,
+}
+
+impl Pattern for Unscaled {
+    fn find(tree: &Tree, at: T) -> Option<Self> {
+        let turn = tree.node(at).term.clone();
         let Term::Stage(Stage::Hadamard { block }) = turn else {
             return None;
         };
-        let &[product] = tree.inner(back, &turn)? else {
+        let &[product] = tree.inner(at, &turn)? else {
             return None;
         };
         let &[turned, w] = tree.inner(product, &Term::Op(Op::Matmul))? else {
@@ -208,15 +231,9 @@ impl Pattern for Rotated {
         let &[scaled] = tree.inner(turned, &turn)? else {
             return None;
         };
-        let &[x, suh] = tree.inner(scaled, &mul)? else {
+        let &[x, suh] = tree.inner(scaled, &Term::Stage(Stage::Mul))? else {
             return None;
         };
-        Some(Self {
-            x,
-            w,
-            suh,
-            svh,
-            block,
-        })
+        Some(Self { x, w, suh, block })
     }
 }
