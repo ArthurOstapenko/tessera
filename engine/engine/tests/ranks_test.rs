@@ -338,6 +338,15 @@ fn own_rows_matches_one() {
         true,
     );
     agree_mode(wide_glm53, true, true);
+    agree_mode(
+        || {
+            let mut c = tessera_models::qwen4_exp::Config::tiny();
+            c.ple = None;
+            tessera_models::qwen4_exp::stepper::<tessera_models::qwen4_exp::Moe>(&c)
+        },
+        false,
+        true,
+    );
 }
 
 #[test]

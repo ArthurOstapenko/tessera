@@ -207,3 +207,28 @@ fn owned_rows_gather_late() {
     let out = g.entries[0].outputs[0].node;
     assert_eq!(g.node(out).ty.placement, Replicated);
 }
+
+#[test]
+fn owned_rows_mean() {
+    let mut g = two_layers();
+    let out = g.entries[0].outputs[0].node;
+    let reshaped = push(
+        &mut g,
+        Op::View(View::Reshape(Shape(vec![
+            Rows.into(),
+            2u64.into(),
+            2u64.into(),
+        ]))),
+        &[out],
+    );
+    let mean = push(&mut g, Op::Mean(1), &[reshaped]);
+    g.entries[0].outputs[0].node = mean;
+    let sharded = shard(&g, &Parts::even(2)).unwrap().graph;
+    let owned = own_rows(&sharded).unwrap();
+    let mean_node = owned
+        .nodes
+        .iter()
+        .find(|n| n.op == Op::Mean(1))
+        .expect("mean node");
+    assert_eq!(mean_node.ty.placement, Owned { axis: 0 });
+}

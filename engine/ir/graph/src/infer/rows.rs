@@ -380,18 +380,19 @@ fn collapse(axis: u32, x: &TensorType) -> Result<TensorType, TypeError> {
         format!("no axis {axis} in {}", x.shape)
     })?;
     need(
-        !matches!(
-            x.placement,
-            Placement::Owned { .. } | Placement::Group { .. }
-        ),
+        !matches!(x.placement, Placement::Group { .. })
+            && !matches!(x.placement, Placement::Owned { axis: owned } if owned == axis),
         ErrorKind::Placement,
-        || "a mean cannot read owned or grouped rows".into(),
+        || "a mean cannot collapse owned or grouped rows".into(),
     )?;
     let mut shape = x.shape.0.clone();
     shape.remove(axis as usize);
     // Each rank sums its own rows.
     let placement = match x.placement {
         Placement::Routed => Placement::Partial,
+        Placement::Owned { axis: owned } => Placement::Owned {
+            axis: owned - u32::from(axis < owned),
+        },
         p => p,
     };
     Ok(TensorType {
@@ -408,6 +409,11 @@ pub(crate) fn mix(
     x: &TensorType,
     w: &TensorType,
 ) -> Result<TensorType, TypeError> {
+    need(
+        !matches!(x.placement, Placement::Owned { .. }),
+        ErrorKind::Placement,
+        || "a mix cannot read owned rows".into(),
+    )?;
     let out = collapse(axis, x)?;
     let lead = axis as usize + 1;
     let fits = w.rank() == lead && same_shape(dims, &front(&x.shape, lead), &w.shape)?;
