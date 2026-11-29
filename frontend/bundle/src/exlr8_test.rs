@@ -212,6 +212,8 @@ fn write_nvfp4_qwen4(dir: &std::path::Path) {
         }
         (q, s, p[..4].to_vec())
     };
+    let (mut qkv_buf, mut qkv_rows) = (Vec::new(), 0usize);
+    let (mut conv_buf, mut conv_rows) = (Vec::new(), 0usize);
     for (idx, w) in g.weights.iter().enumerate() {
         let path = PathSeg::dotted(&w.path);
         let stem = rules.iter().find(|(p, _)| *p == path).unwrap().1.clone();
@@ -286,7 +288,43 @@ fn write_nvfp4_qwen4(dir: &std::path::Path) {
                 .iter()
                 .flat_map(|&v| Bf16::from(v).0.to_le_bytes())
                 .collect();
-            add(format!("{stem}.weight"), "BF16", sh, &b);
+            if stem.ends_with(".in_proj_q")
+                || stem.ends_with(".in_proj_k")
+                || stem.ends_with(".in_proj_v")
+            {
+                qkv_buf.extend_from_slice(&b);
+                qkv_rows += sh[0];
+                if stem.ends_with(".in_proj_v") {
+                    let base = &stem[..stem.len() - 1];
+                    add(
+                        format!("{base}qkv.weight"),
+                        "BF16",
+                        vec![qkv_rows, sh[1]],
+                        &qkv_buf,
+                    );
+                    qkv_buf.clear();
+                    qkv_rows = 0;
+                }
+            } else if stem.ends_with(".conv1d_q")
+                || stem.ends_with(".conv1d_k")
+                || stem.ends_with(".conv1d_v")
+            {
+                conv_buf.extend_from_slice(&b);
+                conv_rows += sh[0];
+                if stem.ends_with(".conv1d_v") {
+                    let base = &stem[..stem.len() - 2];
+                    add(
+                        format!("{base}.weight"),
+                        "BF16",
+                        vec![conv_rows, sh[1]],
+                        &conv_buf,
+                    );
+                    conv_buf.clear();
+                    conv_rows = 0;
+                }
+            } else {
+                add(format!("{stem}.weight"), "BF16", sh, &b);
+            }
         }
     }
     let pb = "model.language_model.layers.1.ple.ple_embedding";
@@ -381,5 +419,90 @@ fn nvfp4_qwen4_loads() {
         position: 0,
     };
     assert!(eng.step(&[tok]).unwrap()[0] < 32);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nvfp4_qwen4_tp2() {
+    use tessera_engine::{DimName, Weight, WeightShare};
+
+    let dir = tessera_testkit::scratch(&format!("qwen4-tp2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_nvfp4_qwen4(&dir);
+
+    let overrides = crate::Overrides::default();
+    let spec = crate::parts::Spec {
+        overrides: &overrides,
+        user: &[],
+        manifest: None,
+        module: None,
+        size: &|d| match d {
+            DimName::Seqs => Some(1),
+            DimName::Context => Some(8),
+            _ => None,
+        },
+    };
+    let part = crate::parts::open_with(&dir, "model", &spec).unwrap();
+    let (full, pins) = part.weights(&part.graph).unwrap();
+    let g = &part.graph;
+
+    let names = [
+        "layers.0.linear.q",
+        "layers.0.linear.k",
+        "layers.0.linear.v",
+        "layers.0.linear.conv_q",
+        "layers.0.linear.conv_k",
+        "layers.0.linear.conv_v",
+    ];
+    let split_ids: Vec<(usize, usize)> = names
+        .iter()
+        .map(|name| {
+            let at = g
+                .weights
+                .iter()
+                .position(|w| PathSeg::dotted(&w.path) == *name)
+                .unwrap();
+            let whole = g.weights[at].ty.shape.0[0]
+                .value(&g.dims, &|_| None)
+                .unwrap() as usize;
+            (at, whole)
+        })
+        .collect();
+
+    let rank_weights = |rank: usize| -> Vec<Weight> {
+        let shares = |at: u32| -> Option<WeightShare> {
+            let (_, whole) = split_ids.iter().find(|&&(id, _)| id == at as usize)?;
+            let half = whole / 2;
+            let (first, count) = if rank == 0 {
+                (0, half)
+            } else {
+                (half, whole - half)
+            };
+            Some(WeightShare::axis(0, first, count))
+        };
+        part.weights_shared(g, &shares).unwrap().0
+    };
+    let r0 = rank_weights(0);
+    let r1 = rank_weights(1);
+
+    fn bytes(w: &Weight) -> &[u8] {
+        let Weight::Packed(_, bytes) = w else {
+            panic!("expected packed weight");
+        };
+        bytes
+    }
+    for (name, (at, _)) in names.iter().zip(&split_ids) {
+        assert_eq!(pins.form(&g.weights[*at].path).name(), "bf16");
+        let full_b = bytes(&full[*at]);
+        assert_eq!(bytes(&r0[*at]).len(), full_b.len() / 2);
+        assert_eq!(bytes(&r1[*at]).len(), full_b.len() / 2);
+        let joined: Vec<u8> = bytes(&r0[*at])
+            .iter()
+            .chain(bytes(&r1[*at]))
+            .copied()
+            .collect();
+        assert_eq!(joined, full_b, "rank halves differ for {name}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

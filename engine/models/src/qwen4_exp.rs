@@ -2,8 +2,8 @@
 
 use crate::keys::{At, Keys};
 use crate::qwen35::{
-    DeltaNet, Full, KEY_DIM, KEY_HEADS, L2_EPS, Mixing, Recurrent, VALUE_DIM, VALUE_HEADS, WINDOW,
-    mixing, norm, rope_or, rotary,
+    Full, KEY_DIM, KEY_HEADS, L2_EPS, Mixing, Recurrent, VALUE_DIM, VALUE_HEADS, WINDOW, mixing,
+    norm, rope_or, rotary,
 };
 use crate::shared::{
     Attend, CalibTaps, CodedExperts, ExpertSet, NOPE, PlainExperts, ROPE, Stack, Steps, TapSink,
@@ -14,7 +14,7 @@ use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
     Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear,
-    Mask, Model, Pairs, PathSeg, Port, Role, Size, Taps, Tensor, TensorType, Vector, Weights,
+    Mask, Model, Norm, Pairs, PathSeg, Port, Role, Size, Taps, Tensor, TensorType, Vector, Weights,
 };
 use tessera_trace::{pick, step_ports_with};
 
@@ -342,38 +342,70 @@ fn apply_full(
     heads.merge(out.mul(&gate))
 }
 
+/// GDN weights with separate `q`, `k`, `v` projections.
+#[derive(Weights)]
+struct GdnWeights {
+    #[shape(Hidden, KEY_HEADS * KEY_DIM)]
+    q: Linear,
+    #[shape(Hidden, KEY_HEADS * KEY_DIM)]
+    k: Linear,
+    #[shape(Hidden, VALUE_HEADS * VALUE_DIM)]
+    v: Linear,
+    #[shape(Hidden, VALUE_HEADS * VALUE_DIM)]
+    z: Linear,
+    #[shape(Hidden, VALUE_HEADS)]
+    b: Linear,
+    #[shape(Hidden, VALUE_HEADS)]
+    a: Linear,
+    #[shape(KEY_HEADS * KEY_DIM, WINDOW)]
+    conv_q: Taps,
+    #[shape(KEY_HEADS * KEY_DIM, WINDOW)]
+    conv_k: Taps,
+    #[shape(VALUE_HEADS * VALUE_DIM, WINDOW)]
+    conv_v: Taps,
+    #[shape(VALUE_HEADS)]
+    dt_bias: Vector,
+    #[shape(VALUE_HEADS)]
+    a_log: Vector,
+    #[shape(VALUE_DIM)]
+    norm: Norm,
+    #[shape(VALUE_HEADS * VALUE_DIM, Hidden)]
+    out: Linear,
+}
+
+type GdnStep<'a> = (&'a Kept, &'a Kept, &'a Kept, &'a Kept, [&'a Tensor; 2]);
+
 /// Applies GDN with sigmoid output gate, whole or ragged step.
 fn apply_gdn(
-    d: &DeltaNet,
+    d: &GdnWeights,
     m: &Model,
     c: &Config,
     h: &Tensor,
     lead: &[DimExpr],
-    step: Option<(&Kept, &Kept, [&Tensor; 2])>,
+    step: Option<GdnStep<'_>>,
 ) -> Tensor {
-    let keys = KEY_HEADS * KEY_DIM;
     let values = VALUE_HEADS * VALUE_DIM;
-    let raw = h.matmul(&d.qkv);
-    let mixed = match step {
-        Some((conv_st, _, ids)) => raw.conv_rows(&d.conv, 1, conv_st, ids),
-        None => raw.conv(&d.conv),
-    }
-    .act(Act::Silu);
-    let axis = lead.len() as u32;
-    let split = |start: DimExpr, len: DimExpr, pair: [DimExpr; 2]| {
-        mixed.slice(axis, start, len).reshape(cat(lead, pair))
+    let (q_raw, k_raw, v_raw) = (h.matmul(&d.q), h.matmul(&d.k), h.matmul(&d.v));
+    let (q_m, k_m, v_m) = match step {
+        Some((cq, ck, cv, _, ids)) => (
+            q_raw.conv_rows(&d.conv_q, 1, cq, ids).act(Act::Silu),
+            k_raw.conv_rows(&d.conv_k, 1, ck, ids).act(Act::Silu),
+            v_raw.conv_rows(&d.conv_v, 1, cv, ids).act(Act::Silu),
+        ),
+        None => (
+            q_raw.conv(&d.conv_q).act(Act::Silu),
+            k_raw.conv(&d.conv_k).act(Act::Silu),
+            v_raw.conv(&d.conv_v).act(Act::Silu),
+        ),
     };
     let key = [KEY_HEADS.into(), KEY_DIM.into()];
-    let q = split(0u64.into(), keys.clone(), key.clone());
-    let k = split(keys.clone(), keys.clone(), key);
-    let v = split(
-        keys * 2u64,
-        values.clone(),
-        [VALUE_HEADS.into(), VALUE_DIM.into()],
-    );
     let width = c.linear.key_dim as f32;
-    let q = q.rms(L2_EPS / width);
-    let k = k.rms(L2_EPS / width).scale(width.sqrt().recip());
+    let q = q_m.reshape(cat(lead, key.clone())).rms(L2_EPS / width);
+    let k = k_m
+        .reshape(cat(lead, key))
+        .rms(L2_EPS / width)
+        .scale(width.sqrt().recip());
+    let v = v_m.reshape(cat(lead, [VALUE_HEADS.into(), VALUE_DIM.into()]));
     let decay = h
         .matmul(&d.a)
         .add_vector(&d.dt_bias)
@@ -382,7 +414,7 @@ fn apply_gdn(
         .scale(-1.0);
     let rate = h.matmul(&d.b).act(Act::Sigmoid);
     let out = match step {
-        Some((_, delta_st, ids)) => {
+        Some((_, _, _, delta_st, ids)) => {
             m.delta_rows(width.recip(), delta_st, [&q, &k, &v], [&decay, &rate], ids)
         }
         None => m.delta(width.recip(), [&q, &k, &v], [&decay, &rate]),
@@ -461,8 +493,8 @@ impl<E: ExpertSet> Routed for MoeOf<E> {
 }
 
 enum Mixer {
-    Linear(DeltaNet),
-    Full(Full),
+    Linear(Box<GdnWeights>),
+    Full(Box<Full>),
 }
 
 struct Layer<R: Routed> {
@@ -493,8 +525,8 @@ impl<R: Routed> Qwen4Exp<R> {
                 .map(|_| part(m, &mut path, "ple", &[]));
             let attn_hc = part(m, &mut path, "attn_hc", &[]);
             let mixer = match kind {
-                Mixing::Linear => Mixer::Linear(part(m, &mut path, "linear", &[])),
-                Mixing::Full => Mixer::Full(part(m, &mut path, "attn", &[])),
+                Mixing::Linear => Mixer::Linear(Box::new(part(m, &mut path, "linear", &[]))),
+                Mixing::Full => Mixer::Full(Box::new(part(m, &mut path, "attn", &[]))),
             };
             let mlp_hc = part(m, &mut path, "mlp_hc", &[]);
             let moe = part(m, &mut path, "moe", &[]);
@@ -518,8 +550,16 @@ impl<R: Routed> Qwen4Exp<R> {
 }
 
 enum LayerCache {
-    Linear { conv: Kept, state: Kept },
-    Full { k: Kept, v: Kept },
+    Linear {
+        conv_q: Kept,
+        conv_k: Kept,
+        conv_v: Kept,
+        state: Kept,
+    },
+    Full {
+        k: Kept,
+        v: Kept,
+    },
 }
 
 struct StepState<'a> {
@@ -564,16 +604,25 @@ fn run<R: Routed>(
                 let [mixed, inj] = l.attn_hc.pre(&h_in, &lead, c.eps);
                 let [attn_out] = m.composite(Composite::Attention, || {
                     let out = match (&l.mixer, step.map(|s| (&s.layers[i], s.slots))) {
-                        (Mixer::Linear(net), Some((LayerCache::Linear { conv, state }, sl))) => {
-                            apply_gdn(
-                                net,
-                                m,
-                                c,
-                                &mixed,
-                                &lead,
-                                Some((conv, state, [sl, positions])),
-                            )
-                        }
+                        (
+                            Mixer::Linear(net),
+                            Some((
+                                LayerCache::Linear {
+                                    conv_q,
+                                    conv_k,
+                                    conv_v,
+                                    state,
+                                },
+                                sl,
+                            )),
+                        ) => apply_gdn(
+                            net,
+                            m,
+                            c,
+                            &mixed,
+                            &lead,
+                            Some((conv_q, conv_k, conv_v, state, [sl, positions])),
+                        ),
                         (Mixer::Linear(net), None) => apply_gdn(net, m, c, &mixed, &lead, None),
                         (Mixer::Full(attn), Some((LayerCache::Full { k, v }, sl))) => {
                             apply_full(attn, m, c, &mixed, positions, &lead, Some((k, v, sl)))
@@ -698,13 +747,22 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
             DType::F32,
         ))
     });
-    let qkv_width = KEY_HEADS * KEY_DIM * 2u64 + VALUE_HEADS * VALUE_DIM;
+    let key_width = KEY_HEADS * KEY_DIM;
+    let val_width = VALUE_HEADS * VALUE_DIM;
     let mut layers = Vec::with_capacity(c.layers.len());
     for kind in &c.layers {
         layers.push(match kind {
             Mixing::Linear => LayerCache::Linear {
-                conv: m.kept(TensorType::new(
-                    vec![Seqs.into(), GDN_HIST.into(), qkv_width.clone()],
+                conv_q: m.kept(TensorType::new(
+                    vec![Seqs.into(), GDN_HIST.into(), key_width.clone()],
+                    DType::F32,
+                )),
+                conv_k: m.kept(TensorType::new(
+                    vec![Seqs.into(), GDN_HIST.into(), key_width.clone()],
+                    DType::F32,
+                )),
+                conv_v: m.kept(TensorType::new(
+                    vec![Seqs.into(), GDN_HIST.into(), val_width.clone()],
                     DType::F32,
                 )),
                 state: m.kept(TensorType::new(

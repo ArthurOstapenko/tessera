@@ -145,6 +145,25 @@ fn ranks_feed_ple() {
         assert_eq!(lead.step(&rows).unwrap(), alone.step(&rows).unwrap());
     }
     assert!(lead.kernels().contains_key("all_reduce"));
+    let g = stepper::<Moe>(&Config::tiny());
+    let at = |name: &str| {
+        g.weights
+            .iter()
+            .position(|w| tessera_engine::PathSeg::dotted(&w.path) == name)
+            .unwrap() as u32
+    };
+    for name in [
+        "layers.0.linear.q",
+        "layers.0.linear.k",
+        "layers.0.linear.v",
+        "layers.0.linear.conv_q",
+        "layers.0.linear.dt_bias",
+        "layers.0.linear.a_log",
+        "layers.0.linear.out",
+    ] {
+        assert!(lead.share(at(name)).is_some(), "expected {name} split");
+    }
+    assert!(lead.share(at("layers.0.linear.norm")).is_none());
     lead.dismiss().unwrap();
     follower.join().unwrap();
 }

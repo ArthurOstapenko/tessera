@@ -253,7 +253,7 @@ fn misfit(g: &Graph, fit: &Fit) -> Option<String> {
 /// A matmul of a whole weight, read by an add.
 fn returns(g: &Graph, id: NodeId) -> bool {
     let node = g.node(id);
-    node.op == Op::Matmul && whole_weight(g, node.args[1]) && summed(g, id)
+    node.op == Op::Matmul && whole_weight(g, node.args[1], 2) && summed(g, id)
 }
 
 /// Whether a non-bias add reads `id` through linear ops.
@@ -441,7 +441,7 @@ fn gather(g: &Graph) -> Graph {
         let Some(weight) = weight.filter(|_| returned && node.op == Op::Matmul) else {
             continue;
         };
-        if !whole_weight(&out, weight) || !lone(&out, weight, id) {
+        if !whole_weight(&out, weight, 2) || !lone(&out, weight, id) {
             continue;
         }
         place(&mut out, weight, 0);
@@ -566,13 +566,21 @@ fn set_of(g: &Graph, mut id: NodeId) -> NodeId {
     id
 }
 
-/// A rank-two weight that earlier splits left unclaimed.
-fn whole_weight(g: &Graph, id: NodeId) -> bool {
+/// A weight of `rank` that earlier splits left unclaimed.
+fn whole_weight(g: &Graph, id: NodeId, rank: usize) -> bool {
     let Op::Weight(w) = g.node(id).op else {
         return false;
     };
     let ty = &g.weights[w as usize].ty;
-    ty.rank() == 2 && ty.placement == Placement::Replicated
+    ty.rank() == rank && ty.placement == Placement::Replicated
+}
+
+/// Whether `id` sits on row ops directly above a matmul.
+fn matmul_tail(g: &Graph, mut id: NodeId) -> bool {
+    while let Op::Row(_) = &g.node(id).op {
+        id = g.node(id).args[0];
+    }
+    g.node(id).op == Op::Matmul
 }
 
 /// `g` with `id` split over rows, its feeders over columns.
@@ -586,13 +594,13 @@ fn split(g: &Graph, id: NodeId) -> Option<Graph> {
             continue;
         }
         let node = g.node(n);
-        if node.op == Op::Matmul && whole_weight(g, node.args[1]) {
+        if node.op == Op::Matmul && whole_weight(g, node.args[1], 2) {
             place(&mut out, node.args[1], 0);
             feeders += 1;
             continue;
         }
-        // A weight read through views splits with its readers.
-        if whole_weight(g, n) {
+        // Weights read through views or vectors split with readers.
+        if whole_weight(g, n, 2) || whole_weight(g, n, 1) {
             place(&mut out, n, 0);
             feeders += 1;
             continue;
@@ -602,6 +610,24 @@ fn split(g: &Graph, id: NodeId) -> Option<Graph> {
         }
         if node.op == Op::Select(Select::Gather) {
             pending.push(node.args[0]);
+            continue;
+        }
+        // Keep per-head norm weights replicated.
+        if let Op::Row(r) = &node.op {
+            pending.push(node.args[0]);
+            let mut arg_at = 1usize;
+            for s in &r.0 {
+                let operand = s.facts().operand;
+                if operand != crate::stages::Takes::Nothing {
+                    if operand != crate::stages::Takes::RowWeight
+                        && let Some(&arg) = node.args.get(arg_at)
+                        && (g.node(arg).ty.rank() != 1 || matmul_tail(g, node.args[0]))
+                    {
+                        pending.push(arg);
+                    }
+                    arg_at += 1;
+                }
+            }
             continue;
         }
         pending.extend(node.args.iter().copied());
@@ -697,6 +723,14 @@ pub(crate) fn retype_node(out: &mut Graph, i: usize) -> Result<(), crate::infer:
             // Kept rows never follow a share of the rows.
             Placement::Owned { .. } => out.kept[k as usize].placement,
             p => p,
+        };
+    } else if let Op::Conv(c) = out.nodes[i].op
+        && let Some(k) = c.state
+    {
+        out.kept[k as usize].placement = match out.node(out.nodes[i].args[0]).ty.placement {
+            Placement::Split { axis: 1 } => Placement::Split { axis: 2 },
+            Placement::Owned { .. } => out.kept[k as usize].placement,
+            other => other,
         };
     } else if let Op::Delta(d) = out.nodes[i].op
         && let Some(k) = d.state

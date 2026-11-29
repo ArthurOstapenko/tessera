@@ -341,7 +341,11 @@ fn conv_rows(
         )
     })?;
     conv_types(x, w)?;
-    side("conv state", kept, DType::F32, Placement::Replicated)?;
+    let want_kept = match x.placement {
+        Placement::Split { axis: 1 } => Placement::Split { axis: 2 },
+        other => other,
+    };
+    side("conv state", kept, DType::F32, want_kept)?;
     row_ids(dims, &x.shape, slots, positions)?;
     Ok(x.clone())
 }
@@ -370,10 +374,14 @@ fn conv_types(x: &TensorType, w: &TensorType) -> Result<(), TypeError> {
             )
         },
     )?;
-    let whole = [x, w].iter().all(|t| t.placement == Placement::Replicated);
-    need(whole, ErrorKind::Placement, || {
+    let last = x.rank() as u32 - 1;
+    let w_axis = if w.rank() == 2 { 0 } else { last };
+    let ok = (x.placement == Placement::Replicated && w.placement == Placement::Replicated)
+        || (x.placement == Placement::Split { axis: last }
+            && w.placement == Placement::Split { axis: w_axis });
+    need(ok, ErrorKind::Placement, || {
         format!(
-            "conv takes whole tensors, got {:?} and {:?}",
+            "conv takes whole or channel-split tensors, got {:?} and {:?}",
             x.placement, w.placement
         )
     })

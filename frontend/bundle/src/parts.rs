@@ -108,9 +108,6 @@ pub(crate) fn from_streamed<C>(
     from_opened(cut, cfg, layers, make_rules, traces, crate::offer)
 }
 
-/// How a part opens its checkpoint.
-pub(crate) type Open = fn(&Path, Option<&str>) -> Result<Box<dyn Offer>>;
-
 /// `from_streamed`, its checkpoint opened by `open`.
 pub(crate) fn from_opened<C>(
     cut: &Cut,
@@ -118,7 +115,7 @@ pub(crate) fn from_opened<C>(
     layers: u64,
     make_rules: impl FnOnce(&C, bool) -> Vec<Rule>,
     traces: [fn(&C) -> Graph; 2],
-    open: Open,
+    open: impl Fn(&Path, Option<&str>) -> Result<Box<dyn Offer>> + Send + Sync + 'static,
 ) -> Result<Part> {
     let offer = open(&cut.dir, cut.manifest)?;
     let rotated = crate::family::mla::has_rotated_experts(&offer.slices());

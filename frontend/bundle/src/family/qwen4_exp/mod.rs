@@ -1,25 +1,34 @@
 //! Qwen3.8-Flash-Next (`qwen4_exp`) directory loading, rules and PLE config.
 
+#[cfg(test)]
+mod qwen4_exp_test;
+
 use crate::Weights;
-use crate::arch::{Arch, Ask, Built, Spot, arch, open_streamed, parse_keys, push_routed_mlp};
+use crate::arch::{Arch, Ask, Built, Spot, arch, parse_keys, push_routed_mlp, streamed};
 use crate::names::Rule;
-use crate::parts::{Cut, Part, from_streamed};
+use crate::parts::{Cut, Part, from_opened};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use tessera_checkpoint::{Offer, Shards};
+use std::sync::Arc;
+use tessera_checkpoint::{Error as CpError, Offer, Shards, Slice, Stored};
+use tessera_engine::Filed;
 use tessera_engine::qwen4_exp::{Config, Moe, RotatedMoe, program, stepper};
 use tessera_engine::qwen35::Mixing;
 use tessera_engine::{PleConfig, PleRowFormat, PleTable};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+type Read<T> = std::result::Result<T, CpError>;
 
 const CLASS: &str = "Qwen4ExpForConditionalGeneration";
 const LM: &str = "model.language_model";
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {
     let cfg = parse_config(ask.json, ask.sizes)?;
-    open_streamed(
+    let offer = SplitQkvOffer::wrap(crate::offer(ask.dir, ask.manifest)?, &cfg);
+    streamed(
+        offer,
         ask,
         true,
         cfg,
@@ -37,12 +46,21 @@ fn step(_: &Arch, ask: &Ask) -> Result<Built> {
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let cfg = parse_config(cut.json, cut.sized(256))?;
     let layers = cfg.stack.layers;
-    from_streamed(
+    let keys = (cfg.linear.key_heads * cfg.linear.key_dim) as usize;
+    let values = (cfg.linear.value_heads * cfg.linear.value_dim) as usize;
+    from_opened(
         cut,
         cfg,
         layers,
         rules,
         [stepper::<Moe>, stepper::<RotatedMoe>],
+        move |dir, manifest| {
+            Ok(SplitQkvOffer::wrap_sizes(
+                crate::offer(dir, manifest)?,
+                keys,
+                values,
+            ))
+        },
     )
 }
 
@@ -99,11 +117,15 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
         match kind {
             Mixing::Linear => {
                 for (f, s) in [
-                    ("qkv", "in_proj_qkv"),
+                    ("q", "in_proj_q"),
+                    ("k", "in_proj_k"),
+                    ("v", "in_proj_v"),
                     ("z", "in_proj_z"),
                     ("b", "in_proj_b"),
                     ("a", "in_proj_a"),
-                    ("conv", "conv1d"),
+                    ("conv_q", "conv1d_q"),
+                    ("conv_k", "conv1d_k"),
+                    ("conv_v", "conv1d_v"),
                     ("dt_bias", "dt_bias"),
                     ("a_log", "A_log"),
                     ("norm", "norm"),
@@ -149,6 +171,228 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
 
 pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
     parse_keys(json, |keys| Config::read(keys, seqs, context))
+}
+
+struct QkvPart {
+    src: String,
+    off: usize,
+    len: usize,
+    total: usize,
+    row_elems: usize,
+    stored: Stored,
+}
+
+impl QkvPart {
+    fn range(&self, name: &str, (start, count): (usize, usize)) -> Read<(usize, usize)> {
+        let ok = start.checked_add(count).is_some_and(|end| end <= self.len);
+        if !ok {
+            return Err(CpError::Format(format!(
+                "{name} rows {start}..+{count} exceed {}",
+                self.len
+            )));
+        }
+        Ok((self.off + start, count))
+    }
+}
+
+/// Splits fused `in_proj_qkv` and `conv1d` into Q, K, V.
+pub(crate) struct SplitQkvOffer {
+    inner: Box<dyn Offer>,
+    slices: Vec<Slice>,
+    parts: HashMap<String, QkvPart>,
+}
+
+impl SplitQkvOffer {
+    pub(crate) fn wrap(inner: Box<dyn Offer>, c: &Config) -> Box<dyn Offer> {
+        let keys = (c.linear.key_heads * c.linear.key_dim) as usize;
+        let values = (c.linear.value_heads * c.linear.value_dim) as usize;
+        Self::wrap_sizes(inner, keys, values)
+    }
+
+    pub(crate) fn wrap_sizes(inner: Box<dyn Offer>, keys: usize, values: usize) -> Box<dyn Offer> {
+        let total = keys * 2 + values;
+        let mut slices = Vec::new();
+        let mut parts = HashMap::new();
+        for s in inner.slices() {
+            let split_kind = if s.name.ends_with(".linear_attn.in_proj_qkv.weight") {
+                Some((
+                    ".in_proj_qkv.weight",
+                    [
+                        ".in_proj_q.weight",
+                        ".in_proj_k.weight",
+                        ".in_proj_v.weight",
+                    ],
+                ))
+            } else if s.name.ends_with(".linear_attn.conv1d.weight") {
+                Some((
+                    ".conv1d.weight",
+                    [".conv1d_q.weight", ".conv1d_k.weight", ".conv1d_v.weight"],
+                ))
+            } else {
+                None
+            };
+            if let Some((suffix, outs)) = split_kind
+                && s.shape.first().copied() == Some(total)
+            {
+                let stem = &s.name[..s.name.len() - suffix.len()];
+                let row_elems: usize = s.shape[1..].iter().product();
+                let ranges = [(0, keys), (keys, keys), (keys * 2, values)];
+                for (out_suf, (off, len)) in outs.into_iter().zip(ranges) {
+                    let mut shape = s.shape.clone();
+                    shape[0] = len;
+                    let vname = format!("{stem}{out_suf}");
+                    parts.insert(
+                        vname.clone(),
+                        QkvPart {
+                            src: s.name.clone(),
+                            off,
+                            len,
+                            total,
+                            row_elems,
+                            stored: s.stored,
+                        },
+                    );
+                    slices.push(Slice {
+                        name: vname,
+                        shape,
+                        stored: s.stored,
+                    });
+                }
+            } else {
+                slices.push(s);
+            }
+        }
+        Box::new(Self {
+            inner,
+            slices,
+            parts,
+        })
+    }
+
+    fn slice_packed(&self, part: &QkvPart, first: usize, count: usize) -> Read<Vec<u8>> {
+        match self.inner.packed_rows(&part.src, (first, count)) {
+            Ok(rows) => return Ok(rows),
+            Err(CpError::DType(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let raw = self.inner.packed(&part.src)?;
+        let Stored::Form(form) = part.stored else {
+            return Err(CpError::DType(format!("{} has non-form storage", part.src)));
+        };
+        let total_elems = part
+            .total
+            .checked_mul(part.row_elems)
+            .ok_or_else(|| CpError::Format(format!("{} element count overflow", part.src)))?;
+        let need = form.bytes(total_elems);
+        if raw.len() < need {
+            return Err(CpError::Format(format!(
+                "{} has {} bytes, need {need}",
+                part.src,
+                raw.len()
+            )));
+        }
+        form.share(&raw, [1, part.total, part.row_elems], [first, count])
+            .ok_or_else(|| {
+                CpError::Format(format!(
+                    "{} rows {first}..+{count} cut {} blocks",
+                    part.src,
+                    form.name()
+                ))
+            })
+    }
+}
+
+impl Offer for SplitQkvOffer {
+    fn slices(&self) -> Vec<Slice> {
+        self.slices.clone()
+    }
+
+    fn floats(&self, name: &str) -> Read<Vec<f32>> {
+        if let Some(p) = self.parts.get(name) {
+            let all = self.inner.floats(&p.src)?;
+            let start = p.off.checked_mul(p.row_elems);
+            let end = p
+                .off
+                .checked_add(p.len)
+                .and_then(|r| r.checked_mul(p.row_elems));
+            let (Some(start), Some(end)) = (start, end) else {
+                return Err(CpError::Format(format!("{name} float slice overflow")));
+            };
+            if end > all.len() {
+                return Err(CpError::Format(format!(
+                    "{name} float slice {start}..{end} exceeds {}",
+                    all.len()
+                )));
+            }
+            return Ok(all[start..end].to_vec());
+        }
+        self.inner.floats(name)
+    }
+
+    fn packed(&self, name: &str) -> Read<Vec<u8>> {
+        if let Some(p) = self.parts.get(name) {
+            return self.slice_packed(p, p.off, p.len);
+        }
+        self.inner.packed(name)
+    }
+
+    fn i64s(&self, name: &str) -> Read<Vec<i64>> {
+        self.inner.i64s(name)
+    }
+
+    fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
+        if self.parts.contains_key(name) {
+            return None;
+        }
+        self.inner.filed(name)
+    }
+
+    fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
+        if let Some(p) = self.parts.get(name) {
+            let (first, count) = p.range(name, rows)?;
+            return self.slice_packed(p, first, count);
+        }
+        self.inner.packed_rows(name, rows)
+    }
+
+    fn packed_share(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
+        if let Some(p) = self.parts.get(name) {
+            let (first, count) = p.range(name, rows)?;
+            return self.slice_packed(p, first, count);
+        }
+        self.inner.packed_share(name, rows)
+    }
+
+    fn packed_axis(&self, name: &str, axis: u32, range: (usize, usize)) -> Read<Vec<u8>> {
+        if let Some(p) = self.parts.get(name) {
+            if axis == 0 {
+                let (first, count) = p.range(name, range)?;
+                return self.slice_packed(p, first, count);
+            }
+            return self.slice_packed(p, p.off, p.len);
+        }
+        self.inner.packed_axis(name, axis, range)
+    }
+
+    fn packed_axes(
+        &self,
+        name: &str,
+        axis0: (usize, usize),
+        inner: (u32, usize, usize),
+    ) -> Read<Vec<u8>> {
+        if let Some(p) = self.parts.get(name) {
+            return self.slice_packed(p, p.off, p.len);
+        }
+        self.inner.packed_axes(name, axis0, inner)
+    }
+
+    fn origin(&self) -> Option<String> {
+        self.inner.origin()
+    }
+
+    fn notes(&self) -> Vec<String> {
+        self.inner.notes()
+    }
 }
 
 #[derive(Deserialize)]

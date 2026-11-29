@@ -532,7 +532,10 @@ fn run_on(
                         outs[0].clone()
                     } else {
                         let idx = c.state.expect("checked") as usize;
-                        let shape = sizes.shape(&g.kept[idx].shape)?;
+                        let mut shape = sizes.shape(&g.kept[idx].shape)?;
+                        if let Placement::Split { axis } = g.kept[idx].placement {
+                            shape[axis as usize] = part(parts, axis, shape[axis as usize], r)?.1;
+                        }
                         let seqs = shape[0];
                         let a = [args[0], args[1], args[2], args[3]];
                         store.rank(r).state(idx, shape, |s| {
