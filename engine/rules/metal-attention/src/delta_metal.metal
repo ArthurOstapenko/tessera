@@ -87,7 +87,6 @@ static inline void dm_delta_body(
     uint kv_heads,
     uint width,
     uint rows,
-    uint write_keep,
     uint tg_x,
     uint tid,
     threadgroup DmSmem<DK> &sm) {
@@ -206,7 +205,7 @@ static inline void dm_delta_body(
         if (cursor < rows) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (write_keep != 0u && loaded && active_j) {
+    if (loaded && active_j) {
         #pragma unroll
         for (uint u = 0u; u < I_PER; u++) {
             *(device float2 *)(keep + state_base + ulong(i_base + u) * ulong(width) + ulong(j_col)) = S[u];
@@ -232,7 +231,6 @@ kernel void dm_dec_128(
     constant uint &kv_heads [[buffer(13)]],
     constant uint &width [[buffer(14)]],
     constant uint &rows [[buffer(15)]],
-    constant uint &write_keep [[buffer(16)]],
     uint tg_x [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint sm_r[16];
@@ -324,11 +322,9 @@ kernel void dm_dec_128(
         }
     }
 
-    if (write_keep != 0u) {
-        #pragma unroll
-        for (uint u = 0u; u < 16u; u++) {
-            *(device float4 *)(keep + state_base + ulong(i_base + u) * ulong(width) + ulong(j_col)) = S[u];
-        }
+    #pragma unroll
+    for (uint u = 0u; u < 16u; u++) {
+        *(device float4 *)(keep + state_base + ulong(i_base + u) * ulong(width) + ulong(j_col)) = S[u];
     }
 }
 
@@ -350,13 +346,12 @@ kernel void NAME(                                                               
     constant uint &kv_heads [[buffer(13)]],                                        \
     constant uint &width [[buffer(14)]],                                           \
     constant uint &rows [[buffer(15)]],                                            \
-    constant uint &write_keep [[buffer(16)]],                                      \
     uint tg_x [[threadgroup_position_in_grid]],                                    \
     uint tid [[thread_index_in_threadgroup]]) {                                    \
     threadgroup DmSmem<DK> sm;                                                     \
     dm_delta_body<DK>(                                                             \
         q, k, v, decay, rate, slots, positions, state, out, keep,                  \
-        scale, seqs, heads, kv_heads, width, rows, write_keep, tg_x, tid, sm);     \
+        scale, seqs, heads, kv_heads, width, rows, tg_x, tid, sm);                 \
 }
 
 DM_DELTA_ENTRY(dm_delta_64, 64u)
@@ -516,7 +511,6 @@ static inline void cm_conv_body(
     uint rows,
     uint mode,
     uint w_bf16,
-    uint write_keep,
     uint post_mode,
     float post_scale,
     uint2 tg,
@@ -576,7 +570,7 @@ static inline void cm_conv_body(
             if (post_mode == 2u) val += *(device const float4 *)(res + at);
             *(device float4 *)(out + at) = val;
         }
-        if (write_keep != 0u && loaded) {
+        if (loaded) {
             for (uint k = 0u; k < hist_len; k++) {
                 *(device float4 *)(keep + sbase + ulong(k) * ulong(width)) = hist[k];
             }
@@ -631,7 +625,6 @@ static inline void cm_conv_body(
     }
 
     // Mode 1 writes each slot's final kept history.
-    if (write_keep == 0u) return;
     uint s = tg.y;
     if (s >= seqs) return;
     int my_last = -1;
@@ -675,16 +668,15 @@ kernel void NAME(                                                               
     constant uint &rows [[buffer(12)]],                                            \
     constant uint &mode [[buffer(13)]],                                            \
     constant uint &w_bf16 [[buffer(14)]],                                          \
-    constant uint &write_keep [[buffer(15)]],                                      \
-    constant uint &post_mode [[buffer(16)]],                                       \
-    constant float &post_scale [[buffer(17)]],                                     \
+    constant uint &post_mode [[buffer(15)]],                                       \
+    constant float &post_scale [[buffer(16)]],                                     \
     uint2 tg [[threadgroup_position_in_grid]],                                     \
     uint tid [[thread_index_in_threadgroup]],                                      \
     uint2 tg_threads [[threads_per_threadgroup]]) {                                \
     threadgroup int tg_last_sg[8];                                                 \
     cm_conv_body<MT>(                                                              \
         x, w_raw, slots, positions, state, res, out, keep, seqs, width, taps,      \
-        dilation, rows, mode, w_bf16, write_keep, post_mode, post_scale,           \
+        dilation, rows, mode, w_bf16, post_mode, post_scale,                       \
         tg, tid, tg_threads.x, tg_last_sg);                                        \
 }
 

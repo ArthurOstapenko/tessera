@@ -95,7 +95,6 @@ fn delta_launches(k: &MetalDeltaRows, step: &Step) -> Vec<Launch> {
         Arg::count(d.kv_heads),
         Arg::count(d.width),
         Arg::size(k.keeping.rows(d.rows)),
-        Arg::count(usize::from(k.keeping != Keeping::Peeks)),
     ];
     vec![Launch {
         args,
@@ -219,7 +218,6 @@ fn conv_launches(k: &MetalConvRows, step: &Step) -> Vec<Launch> {
             Arg::size(k.keeping.rows(k.rows)),
             Arg::count(mode),
             Arg::count(usize::from(k.w_bf16)),
-            Arg::count(usize::from(k.keeping != Keeping::Peeks)),
             Arg::count(k.post_mode as usize),
             Arg::value(&k.post_scale),
         ],
