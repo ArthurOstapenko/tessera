@@ -136,6 +136,32 @@ impl Weights {
     }
 }
 
+/// Vision tower descriptor paired with a multimodal decoder bundle.
+#[derive(Clone, Debug)]
+pub struct DecoderVision {
+    pub dir: std::path::PathBuf,
+    pub manifest: Option<String>,
+    pub json: String,
+    pub pos_grid: usize,
+    pub min_pixels: usize,
+    pub max_pixels: usize,
+    pub image_token: u32,
+    pub max_merged: usize,
+}
+
+/// Vision tower graph, weights, pins, and optional newline.
+pub struct LoadedVision {
+    pub graph: Graph,
+    pub weights: Vec<Weight>,
+    pub pins: Pins,
+    pub newline: Option<Vec<f32>>,
+}
+
+/// Loads vision tower weights from a `DecoderVision` descriptor.
+pub fn load_vision(vis: &DecoderVision) -> Result<LoadedVision, Box<dyn Error + Send + Sync>> {
+    family::hy4::load_vision(vis)
+}
+
 pub struct Bundle {
     pub graph: Graph,
     pub weights: Weights,
@@ -149,6 +175,8 @@ pub struct Bundle {
     pub config: Option<String>,
     /// Host PLE table config, when needed.
     pub ple: Option<PleConfig>,
+    /// Loaded vision tower for multimodal chat models.
+    pub vision: Option<DecoderVision>,
 }
 
 /// `tokenizer_config.json` text and its folder.
@@ -591,7 +619,11 @@ pub fn load_tapped(
         Some(ple) => ple(&ask, &built.1)?,
         None => None,
     };
-    dressed(dir, built, Some(json), ple, overrides)
+    let vision = match arch.vision {
+        Some(vis) => vis(&ask)?,
+        None => None,
+    };
+    dressed(dir, built, Some(json), ple, vision, overrides)
 }
 
 /// Weights streamed one tensor at a time from an `Offer`.
@@ -682,7 +714,7 @@ pub fn load_module(
     let layers = layers.map_or(0, |d| d.size.max());
     let ask = module_ask(dir, sizes, user, overrides, &json, manifest);
     let built = held(&ask, graph, layers, &[])?;
-    dressed(dir, built, Some(json), None, overrides).map(Some)
+    dressed(dir, built, Some(json), None, None, overrides).map(Some)
 }
 
 /// `dir`'s whole-prompt graph, its weights and their forms.
@@ -704,6 +736,7 @@ fn dressed(
     (graph, weights, pins): arch::Built,
     config: Option<String>,
     ple: Option<PleConfig>,
+    vision: Option<DecoderVision>,
     overrides: &Overrides,
 ) -> Result<Bundle, Box<dyn Error + Send + Sync>> {
     let tokenizer = Hf::open(&dir.join("tokenizer.json"))?;
@@ -735,5 +768,6 @@ fn dressed(
         stop,
         config,
         ple,
+        vision,
     })
 }

@@ -241,11 +241,12 @@ impl Mask {
 pub struct Row(pub Vec<Stage>);
 
 /// Which two elements of a row rotate together.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pairs {
     /// Elements `2j` and `2j + 1`.
     Adjacent,
     /// Elements `j` and `j + width / 2`.
+    #[default]
     Halves,
 }
 
@@ -418,6 +419,12 @@ pub enum Role {
     Taps,
     /// Per-layer n-gram embedding rows from the host.
     Ple,
+    /// Per-row 3D M-RoPE coordinates `(t, h, w)`.
+    Mrope,
+    /// Pre-encoded visual embeddings spliced at image rows.
+    Visual,
+    /// Per-row text keep mask: 1 for text, 0 for visual.
+    VisualMask,
     /// Per-layer Hessian calibration tap.
     Calib(CalibTap),
 }

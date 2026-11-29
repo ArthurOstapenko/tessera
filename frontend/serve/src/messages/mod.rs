@@ -248,6 +248,7 @@ fn push_blocks(out: &mut Vec<Message>, role: String, blocks: Vec<Block>) -> Resu
         out.push(Message {
             role: "tool".into(),
             content: Some(body),
+            parts: None,
             reasoning: None,
             tool_calls: None,
             tool_call_id: Some(id),
@@ -261,6 +262,7 @@ fn push_blocks(out: &mut Vec<Message>, role: String, blocks: Vec<Block>) -> Resu
         out.push(Message {
             role,
             content,
+            parts: None,
             reasoning,
             tool_calls,
             tool_call_id: None,

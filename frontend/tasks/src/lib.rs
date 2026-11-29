@@ -45,6 +45,7 @@ pub use generate::{Generate, Job, Queued, Steer};
 pub use guided::{Guides, guides};
 pub use tag::Tagger;
 pub(crate) use text::{Spool, Stops};
+pub use vision::hy4::Hy4Vision;
 pub use worker::Worker;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

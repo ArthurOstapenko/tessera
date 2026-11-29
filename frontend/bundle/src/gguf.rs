@@ -200,6 +200,7 @@ pub(crate) fn load(
         stop,
         config: None,
         ple: None,
+        vision: None,
     })
 }
 

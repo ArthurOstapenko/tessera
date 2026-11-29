@@ -389,21 +389,13 @@ impl Bagged for Completion {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum Part {
-    Text {
-        text: String,
-        #[serde(flatten)]
-        extra: Bag,
-    },
-}
+use crate::images::{ChatPart, decode_chat_parts};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Content {
     Text(String),
-    Parts(Vec<Part>),
+    Parts(Vec<ChatPart>),
 }
 
 #[derive(Deserialize)]
@@ -443,14 +435,12 @@ pub(crate) struct Said {
 }
 
 impl Said {
-    pub(crate) fn into_message(self) -> Result<Message, Refusal> {
-        let content = self.content.map(|c| match c {
-            Content::Text(text) => text,
-            Content::Parts(parts) => parts
-                .into_iter()
-                .map(|Part::Text { text, .. }| text)
-                .collect(),
-        });
+    pub(crate) fn into_message(self) -> Result<(Message, Vec<Vec<u8>>), Refusal> {
+        let (content, parts, images) = match self.content {
+            None => (None, None, Vec::new()),
+            Some(Content::Text(text)) => (Some(text), None, Vec::new()),
+            Some(Content::Parts(parts)) => decode_chat_parts(parts)?,
+        };
         let tool_calls = match self.tool_calls {
             None => None,
             Some(calls) => {
@@ -461,18 +451,22 @@ impl Said {
                 Some(out)
             }
         };
-        let content = match (content, &tool_calls) {
-            (None, None) => Some(String::new()),
-            (other, _) => other,
+        let content = match (content, &parts, &tool_calls) {
+            (None, None, None) => Some(String::new()),
+            (other, _, _) => other,
         };
-        Ok(Message {
-            role: self.role,
-            content,
-            reasoning: self.reasoning,
-            tool_calls,
-            tool_call_id: self.tool_call_id,
-            name: self.name,
-        })
+        Ok((
+            Message {
+                role: self.role,
+                content,
+                parts,
+                reasoning: self.reasoning,
+                tool_calls,
+                tool_call_id: self.tool_call_id,
+                name: self.name,
+            },
+            images,
+        ))
     }
 }
 
@@ -649,8 +643,8 @@ impl Messages {
             let Some(Content::Parts(parts)) = &said.content else {
                 continue;
             };
-            for (j, Part::Text { extra, .. }) in parts.iter().enumerate() {
-                out.extend(paths(&format!("messages[{i}].content[{j}]"), extra));
+            for (j, part) in parts.iter().enumerate() {
+                part.extra_paths(&format!("messages[{i}].content[{j}]"), &mut out);
             }
         }
         out

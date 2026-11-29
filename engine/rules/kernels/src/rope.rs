@@ -958,6 +958,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             theta,
             sections,
             interleaved,
+            pairs,
         } => {
             let axes = *tree.node(op).shape.last()?;
             let positions = op_len / axes.max(1);
@@ -974,7 +975,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             (
                 Draft::new(angles, [op], positions * width),
                 positions,
-                false,
+                pairs == Pairs::Adjacent,
             )
         }
         _ => return None,

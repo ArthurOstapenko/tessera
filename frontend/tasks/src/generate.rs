@@ -3,10 +3,11 @@
 use crate::api::{Chat, Finish, Generator, Params, Refused, Score, Sink, Step, Tokens, ToolChoice};
 use crate::guided::Guides;
 use crate::scopes;
+use crate::vision::hy4::Hy4Vision;
 use crate::{Error, Spool, Stops};
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::{Message, RenderOptions, ResponseParser, Template};
-use tessera_engine::{Event, Read, Reason, Request, Stacked};
+use tessera_engine::{Event, Read, Reason, Request, Stacked, VisualPrompt};
 use tessera_tokenize::hf::Hf;
 
 /// A request for the engine thread, and its sink.
@@ -22,6 +23,8 @@ pub struct Generate {
     /// Whether the engine samples. `false` refuses a temperature
     /// above zero.
     pub sampling: bool,
+    /// Vision tower runner for multimodal chat prompts.
+    pub vision: Option<Arc<Hy4Vision>>,
 }
 
 /// The guides an engine thread applies.
@@ -111,7 +114,30 @@ impl Generator for Queued {
         matches!(self.generate.steer, Steer::Guided(_))
     }
 
-    fn generate(&self, prompt: Vec<u32>, params: Params, mut sink: Sink) -> Result<(), Error> {
+    fn prepare_visual(
+        &self,
+        prompt: Vec<u32>,
+        images: &[Vec<u8>],
+    ) -> Result<(Vec<u32>, VisualPrompt), Error> {
+        let vis = self
+            .generate
+            .vision
+            .as_ref()
+            .ok_or("this model has no vision tower")?;
+        vis.encode(prompt, images)
+    }
+
+    fn generate(&self, prompt: Vec<u32>, params: Params, sink: Sink) -> Result<(), Error> {
+        self.generate_visual(prompt, None, params, sink)
+    }
+
+    fn generate_visual(
+        &self,
+        prompt: Vec<u32>,
+        visual: Option<VisualPrompt>,
+        params: Params,
+        mut sink: Sink,
+    ) -> Result<(), Error> {
         let mut guides = Vec::new();
         let key = match params.penalties.neutral() {
             true => params.thinking.key().or(params.sequence.key()),
@@ -171,6 +197,7 @@ impl Generator for Queued {
             stop: self.generate.stop.clone(),
             guide: Stacked::of(guides),
             sampling: params.sampling,
+            visual,
             ..Request::default()
         };
         let generate = self.generate.clone();

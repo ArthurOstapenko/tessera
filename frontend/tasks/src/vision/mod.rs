@@ -1,5 +1,7 @@
 //! Qwen3-VL vision preprocessing, M-RoPE positions, and multimodal chat formatting.
 
+pub mod hy4;
+
 use crate::Error;
 use crate::api::{EmbedMessage, EmbedPart};
 use std::borrow::Cow;
@@ -392,10 +394,38 @@ struct Coeffs {
     kk: Vec<i32>,
 }
 
-fn build_coeffs(in_size: usize, out_size: usize) -> Coeffs {
+#[derive(Clone, Copy)]
+enum Filter {
+    Bicubic,
+    Lanczos,
+}
+
+fn sinc(x: f64) -> f64 {
+    if x == 0.0 {
+        1.0
+    } else {
+        let px = x * std::f64::consts::PI;
+        px.sin() / px
+    }
+}
+
+fn lanczos_tap(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 3.0 {
+        sinc(ax) * sinc(ax / 3.0)
+    } else {
+        0.0
+    }
+}
+
+fn build_coeffs(in_size: usize, out_size: usize, filter: Filter) -> Coeffs {
     let scale = (in_size as f32) as f64 / out_size as f64;
     let filter_scale = scale.max(1.0);
-    let support = 2.0 * filter_scale;
+    let base_support = match filter {
+        Filter::Bicubic => 2.0,
+        Filter::Lanczos => 3.0,
+    };
+    let support = base_support * filter_scale;
     let ksize = support.ceil() as usize * 2 + 1;
     let mut bounds = Vec::with_capacity(out_size);
     let mut kk = vec![0i32; out_size * ksize];
@@ -408,7 +438,11 @@ fn build_coeffs(in_size: usize, out_size: usize) -> Coeffs {
         let xmax = ((center + support + 0.5) as i32).min(in_size as i32) - xmin;
         let mut sum = 0.0;
         for x in 0..xmax {
-            let w = bicubic_tap(((x + xmin) as f64 - center + 0.5) * inv);
+            let d = ((x + xmin) as f64 - center + 0.5) * inv;
+            let w = match filter {
+                Filter::Bicubic => bicubic_tap(d),
+                Filter::Lanczos => lanczos_tap(d),
+            };
             tmp[x as usize] = w;
             sum += w;
         }
@@ -481,12 +515,21 @@ fn vert_band(tmp: &[u8], out: &mut [u8], tw: usize, y_start: usize, cv: &Coeffs,
 
 /// Pillow-exact 8-bit fixed-point bicubic resize on packed RGB.
 pub(crate) fn resize_bicubic(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
+    resize_rgb(src, w, h, ow, oh, Filter::Bicubic)
+}
+
+/// Pillow-exact 8-bit fixed-point Lanczos resize on packed RGB.
+pub(crate) fn resize_lanczos(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
+    resize_rgb(src, w, h, ow, oh, Filter::Lanczos)
+}
+
+fn resize_rgb(src: &[u8], w: usize, h: usize, ow: usize, oh: usize, f: Filter) -> Vec<u8> {
     assert_eq!(src.len(), w * h * 3);
     if (w, h) == (ow, oh) {
         return src.to_vec();
     }
-    let ch = build_coeffs(w, ow);
-    let mut cv = build_coeffs(h, oh);
+    let ch = build_coeffs(w, ow, f);
+    let mut cv = build_coeffs(h, oh, f);
     let y_first = cv.bounds[0].0;
     let y_last = cv.bounds[oh - 1].0 + cv.bounds[oh - 1].1;
     let (tmp, tw) = if ow != w {

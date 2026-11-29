@@ -188,6 +188,8 @@ macro_rules! stages {
                 sections: [u32; 3] = [2, 2, 0],
                 /// Interleaved uses global frequencies. Contiguous resets per axis.
                 interleaved: bool = false,
+                #[serde(default)]
+                pairs: Pairs = Pairs::Halves,
             } => "rope" {
                 operand: Axes,
                 check: Positive(theta, "mrope base"),

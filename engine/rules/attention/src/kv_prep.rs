@@ -43,15 +43,19 @@ fn kv_scatter(
     #[form(w_form)] w: Buf<Dyn>,
     slots: Buf<U32>,
     positions: Buf<U32>,
+    mrope_pos: Buf<U32>,
     #[form(out_form)] mut out: BufMut<Dyn>,
     rows: u32,
     latent: u32,
     rope: u32,
     turned: u32,
+    s1: u32,
+    s2: u32,
     eps: f32,
     theta: f32,
     #[build] lanes: bool,
     #[build] adjacent: bool,
+    #[build] mrope: bool,
     #[build] cached: u32,
     #[build] x_form: &'static dyn Stored,
     #[build] w_form: &'static dyn Stored,
@@ -135,7 +139,18 @@ fn kv_scatter(
     let first = if lanes { lane() } else { 0u32 };
     let step = if lanes { LANES as u32 } else { 1u32 };
     for p in (first..pairs).by(step) {
-        let angle = rope_angle(pos, p, rope, turned, theta);
+        let mut rpos = pos;
+        if mrope {
+            let rem = p % 3;
+            let mut axis = 0u32;
+            if rem == 1 && p < s1 * 3 {
+                axis = 1u32;
+            } else if rem == 2 && p < s2 * 3 {
+                axis = 2u32;
+            }
+            rpos = mrope_pos[row as u64 * 3 + axis as u64];
+        }
+        let angle = rope_angle(rpos, p, rope, turned, theta);
         let c = cos(angle);
         let sn = sin(angle);
         let a = if adjacent { 2 * p } else { p };
@@ -172,6 +187,9 @@ pub(crate) struct KvScatter {
     pub context: usize,
     pub lanes: bool,
     pub adjacent: bool,
+    pub mrope: bool,
+    pub s1: usize,
+    pub s2: usize,
     pub kept: &'static dyn Layout,
     pub sparse: bool,
     pub x_form: &'static dyn Stored,
@@ -190,18 +208,21 @@ fn kv_emits(k: &KvScatter, form: &dyn Stored) -> bool {
 fn kv_source(k: &KvScatter) -> Source {
     let cached = if k.lanes { cache_trips(k.latent) } else { 0 };
     let body = kept::attach(
-        kv_scatter_ir(k.lanes, k.adjacent, cached, k.x_form, k.w_form, k.out_form),
+        kv_scatter_ir(
+            k.lanes, k.adjacent, k.mrope, cached, k.x_form, k.w_form, k.out_form,
+        ),
         k.kept,
     );
     let mode = if k.lanes { "l" } else { "p" };
     let pair = if k.adjacent { "a" } else { "h" };
+    let mr = if k.mrope { "_m" } else { "" };
     let tag = if cached > 0 {
         format!("_c{cached}")
     } else {
         String::new()
     };
     let entry = format!(
-        "plan_mla_kv_{mode}_{pair}{tag}_{}_{}_{}_{}",
+        "plan_mla_kv_{mode}_{pair}{mr}{tag}_{}_{}_{}_{}",
         k.kept.name(),
         k.x_form.name(),
         k.w_form.name(),
@@ -216,10 +237,11 @@ fn kv_launches(k: &KvScatter, step: &Step) -> Vec<Launch> {
         step.read(1),
         step.read(2),
         step.read(3),
+        step.read(4),
         step.out(),
     ];
     args.extend(step.kept_for(k.kept, !k.sparse));
-    args.extend([k.rows, k.latent, k.rope, k.turned].map(Arg::count));
+    args.extend([k.rows, k.latent, k.rope, k.turned, k.s1, k.s2].map(Arg::count));
     args.push(Arg::value(&k.eps));
     args.push(Arg::value(&k.theta));
     let kept = k.kept.values(k.slots, k.context);
@@ -248,7 +270,7 @@ fn last_slice(tree: &Tree, t: T, want_start: usize) -> Option<(T, usize)> {
 }
 
 /// Matches MLA KV-prep concatenated and appended to a kept cache.
-fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 4])> {
+fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 5])> {
     let node = tree.node(at);
     let Term::Op(Op::Append(index)) = node.term else {
         return None;
@@ -281,20 +303,45 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 4])> {
     };
     let (kv_src, latent) = last_slice(tree, left_slice, 0)?;
     let right = tree.node(right_t);
-    let Term::Stage(Stage::Rope {
-        theta,
-        pairs,
-        turned,
-    }) = right.term
-    else {
-        return None;
+    let (theta, pairs, turned, mrope, sections, right_slice, rope_pos) = match right.term {
+        Term::Stage(Stage::Rope {
+            theta,
+            pairs,
+            turned,
+        }) => {
+            let [right_slice, rope_pos] = right.args[..] else {
+                return None;
+            };
+            if rope_pos != positions {
+                return None;
+            }
+            (
+                theta,
+                pairs,
+                turned,
+                false,
+                [0, 0, 0],
+                right_slice,
+                rope_pos,
+            )
+        }
+        Term::Stage(Stage::Mrope {
+            theta,
+            sections,
+            interleaved: true,
+            pairs,
+        }) => {
+            let [right_slice, rope_pos] = right.args[..] else {
+                return None;
+            };
+            let pos_node = tree.node(rope_pos);
+            if pos_node.form.dtype() != DType::U32 || pos_node.shape.last() != Some(&3) {
+                return None;
+            }
+            (theta, pairs, None, true, sections, right_slice, rope_pos)
+        }
+        _ => return None,
     };
-    let [right_slice, rope_pos] = right.args[..] else {
-        return None;
-    };
-    if rope_pos != positions {
-        return None;
-    }
     let (kv_src2, rope) = last_slice(tree, right_slice, latent)?;
     if kv_src != kv_src2 || latent == 0 || rope == 0 || !rope.is_multiple_of(2) {
         return None;
@@ -310,7 +357,12 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 4])> {
         return None;
     }
     let rows = tree.elements(kv_src) / width;
-    if rows == 0 || tree.elements(slots) != rows || tree.elements(positions) != rows {
+    let want_rpos = if mrope { rows * 3 } else { rows };
+    if rows == 0
+        || tree.elements(slots) != rows
+        || tree.elements(positions) != rows
+        || tree.elements(rope_pos) != want_rpos
+    {
         return None;
     }
     let kv = KvScatter {
@@ -324,13 +376,16 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 4])> {
         context,
         lanes: true,
         adjacent: pairs == Pairs::Adjacent,
+        mrope,
+        s1: sections[1] as usize,
+        s2: sections[2] as usize,
         kept,
         sparse: tree.is_sparse_kept(index),
         x_form: plain(kv_node.form),
         w_form: plain(tree.node(norm_w).form),
         out_form: writable(node.form),
     };
-    Some((kv, [kv_src, norm_w, slots, positions]))
+    Some((kv, [kv_src, norm_w, slots, positions, rope_pos]))
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {

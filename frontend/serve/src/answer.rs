@@ -128,10 +128,12 @@ fn budget(model: &Model, prompt: usize, asked: Option<usize>) -> Result<usize, R
 }
 
 /// Starts the answer to `prompt` on the model's generator.
+#[allow(clippy::too_many_arguments)]
 fn start(
     model: &Model,
     kind: Kind,
     prompt: Vec<u32>,
+    images: Vec<Vec<u8>>,
     asked: Option<usize>,
     common: Common,
     parsing: Parsing,
@@ -148,6 +150,14 @@ fn start(
     let penalties = common.penalties()?;
     let thinking = common.thinking()?;
     let sequence = common.sequence()?;
+    let (prompt, visual) = if images.is_empty() {
+        (prompt, None)
+    } else {
+        let (expanded, vis) = generator
+            .prepare_visual(prompt, &images)
+            .map_err(|e| bad(e.to_string(), "messages"))?;
+        (expanded, Some(vis))
+    };
     let max_tokens = budget(model, prompt.len(), asked)?;
     let min_tokens = common.min_tokens.unwrap_or(0);
     if min_tokens > max_tokens {
@@ -179,7 +189,7 @@ fn start(
         sent
     };
     generator
-        .generate(prompt, params, Box::new(each))
+        .generate_visual(prompt, visual, params, Box::new(each))
         .map_err(|e| match e.downcast_ref::<Refused>() {
             Some(why) => bad(why.0.clone(), why.1),
             None => refuse(500, e.to_string(), None),
@@ -212,6 +222,7 @@ fn complete(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Ref
         model,
         Kind::Text,
         prompt,
+        Vec::new(),
         c.common.max_tokens,
         c.common,
         Parsing::plain(),
@@ -241,7 +252,7 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
     if has_tools && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(bad("this model does not support tool calling", "tools"));
     }
-    let (mut prompt, tools) = crate::render(model, c.messages, allow_tools)?;
+    let (mut prompt, images, tools) = crate::render(model, c.messages, allow_tools)?;
     let mut thinking = parser.as_ref().is_some_and(|p| p.starts_thinking(&prompt));
     let mut forced_prefix = String::new();
     let mut guide_choice = tool_choice.clone();
@@ -288,7 +299,16 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
         allowed_tools,
         forced_prefix,
     };
-    start(model, Kind::Chat, prompt, asked, c.common, parsing, ask)
+    start(
+        model,
+        Kind::Chat,
+        prompt,
+        images,
+        asked,
+        c.common,
+        parsing,
+        ask,
+    )
 }
 
 impl Started {

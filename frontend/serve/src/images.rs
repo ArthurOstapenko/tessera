@@ -158,3 +158,83 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
         Ok(json!({"created": wire::now(), "data": data}))
     })
 }
+
+/// One OpenAI `image_url` object inside a chat content array.
+#[derive(serde::Deserialize)]
+pub(crate) struct ChatImageUrl {
+    pub(crate) url: String,
+    #[serde(flatten)]
+    pub(crate) extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// One typed part inside an OpenAI chat message `content` array.
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ChatPart {
+    Text {
+        text: String,
+        #[serde(flatten)]
+        extra: std::collections::BTreeMap<String, serde_json::Value>,
+    },
+    ImageUrl {
+        image_url: ChatImageUrl,
+        #[serde(flatten)]
+        extra: std::collections::BTreeMap<String, serde_json::Value>,
+    },
+}
+
+pub(crate) type DecodedParts = (
+    Option<String>,
+    Option<Vec<tessera_chat::MessagePart>>,
+    Vec<Vec<u8>>,
+);
+
+/// Decodes OpenAI chat `content` parts into text or multimodal parts.
+pub(crate) fn decode_chat_parts(parts: Vec<ChatPart>) -> Result<DecodedParts, crate::Refusal> {
+    let has_img = parts.iter().any(|p| matches!(p, ChatPart::ImageUrl { .. }));
+    if !has_img {
+        let text: String = parts
+            .into_iter()
+            .map(|p| match p {
+                ChatPart::Text { text, .. } => text,
+                ChatPart::ImageUrl { .. } => String::new(),
+            })
+            .collect();
+        return Ok((Some(text), None, Vec::new()));
+    }
+    let mut out_parts = Vec::with_capacity(parts.len());
+    let mut images = Vec::new();
+    for part in parts {
+        match part {
+            ChatPart::Text { text, .. } => {
+                out_parts.push(tessera_chat::MessagePart::Text { text });
+            }
+            ChatPart::ImageUrl { image_url, .. } => {
+                let bytes = tessera_tasks::vision::decode_uri(&image_url.url)
+                    .map_err(|e| crate::bad(e.to_string(), "messages"))?;
+                images.push(bytes);
+                out_parts.push(tessera_chat::MessagePart::ImageUrl {});
+            }
+        }
+    }
+    Ok((None, Some(out_parts), images))
+}
+
+impl ChatPart {
+    pub(crate) fn extra_paths(&self, base: &str, out: &mut Vec<String>) {
+        let push = |prefix: &str,
+                    bag: &std::collections::BTreeMap<String, serde_json::Value>,
+                    out: &mut Vec<String>| {
+            for k in bag.keys() {
+                out.push(format!("{prefix}.{k}"));
+            }
+        };
+        match self {
+            Self::Text { extra, .. } => push(base, extra, out),
+            Self::ImageUrl { image_url, extra } => {
+                push(base, extra, out);
+                push(&format!("{base}.image_url"), &image_url.extra, out);
+            }
+        }
+    }
+}

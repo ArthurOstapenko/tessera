@@ -46,3 +46,17 @@ fn base64_matches_rfc() {
     assert!(encoded.ends_with("=="));
     assert!(encoded.is_ascii());
 }
+
+#[test]
+fn chat_image_url_parts() {
+    let b64 = crate::base64(b"pngdata");
+    let raw = serde_json::json!([
+        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}},
+        {"type": "text", "text": "describe"},
+    ]);
+    let parts: Vec<crate::images::ChatPart> = serde_json::from_value(raw).unwrap();
+    let (content, mp, imgs) = crate::images::decode_chat_parts(parts).unwrap();
+    assert!(content.is_none());
+    assert_eq!(mp.unwrap().len(), 2);
+    assert_eq!(imgs, vec![b"pngdata".to_vec()]);
+}

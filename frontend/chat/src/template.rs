@@ -36,12 +36,23 @@ pub struct ToolCall {
     pub function: FunctionCall,
 }
 
+/// One block inside a multimodal chat message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MessagePart {
+    Text { text: String },
+    ImageUrl {},
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
     /// Null, not absent, when unset: templates test `is none`.
     #[serde(default)]
     pub content: Option<String>,
+    /// Multimodal content parts when present (rendered in place of `content`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Vec<MessagePart>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,11 +74,18 @@ impl Message {
     }
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ShownContent<'a> {
+    Text(&'a str),
+    Parts(&'a [MessagePart]),
+}
+
 /// A message with `reasoning` also as `reasoning_content`.
 #[derive(Serialize)]
 struct Shown<'a> {
     role: &'a str,
-    content: Option<&'a str>,
+    content: Option<ShownContent<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -537,7 +555,10 @@ impl Template {
             .iter()
             .map(|m| Shown {
                 role: &m.role,
-                content: m.content.as_deref(),
+                content: match &m.parts {
+                    Some(p) => Some(ShownContent::Parts(p)),
+                    None => m.content.as_deref().map(ShownContent::Text),
+                },
                 reasoning: m.reasoning.as_deref(),
                 tool_calls: m.tool_calls.as_deref(),
                 tool_call_id: m.tool_call_id.as_deref(),

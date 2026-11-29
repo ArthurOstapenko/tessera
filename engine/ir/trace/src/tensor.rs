@@ -126,11 +126,24 @@ impl Tensor {
         sections: [u32; 3],
         interleaved: bool,
     ) -> Tensor {
+        self.mrope_pairs(coords, theta, sections, interleaved, Pairs::Halves)
+    }
+
+    /// Multi-axis rotary positions with explicit rotary pairing.
+    pub fn mrope_pairs(
+        &self,
+        coords: &Tensor,
+        theta: f32,
+        sections: [u32; 3],
+        interleaved: bool,
+        pairs: Pairs,
+    ) -> Tensor {
         self.stage(
             Stage::Mrope {
                 theta,
                 sections,
                 interleaved,
+                pairs,
             },
             &[coords],
         )

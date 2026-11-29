@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tessera_chat::{Message, RenderOptions, ResponseParser};
 pub use tessera_engine::Read;
-use tessera_engine::{Penalties, Sampling};
+use tessera_engine::{Penalties, Sampling, VisualPrompt};
 
 /// The served model's name and context size.
 #[derive(Clone, Debug)]
@@ -136,6 +136,30 @@ pub type Sink = Box<dyn FnMut(Step) -> bool + Send>;
 /// Answers a prompt, a step at a time, into `sink`.
 pub trait Generator: Send + Sync {
     fn generate(&self, prompt: Vec<u32>, params: Params, sink: Sink) -> Result<(), Error>;
+
+    /// Encodes images and expands placeholder tokens before generation.
+    fn prepare_visual(
+        &self,
+        _prompt: Vec<u32>,
+        _images: &[Vec<u8>],
+    ) -> Result<(Vec<u32>, VisualPrompt), Error> {
+        Err("this model has no vision tower".into())
+    }
+
+    /// Generates with optional pre-encoded visual embeddings.
+    fn generate_visual(
+        &self,
+        prompt: Vec<u32>,
+        visual: Option<VisualPrompt>,
+        params: Params,
+        sink: Sink,
+    ) -> Result<(), Error> {
+        if visual.is_some() {
+            return Err("this model has no vision tower".into());
+        }
+        self.generate(prompt, params, sink)
+    }
+
     fn supports_guides(&self) -> bool {
         true
     }

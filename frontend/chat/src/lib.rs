@@ -6,7 +6,7 @@ mod template;
 mod template_test;
 
 pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream};
-pub use template::{FunctionCall, Message, RenderOptions, Template, ToolCall};
+pub use template::{FunctionCall, Message, MessagePart, RenderOptions, Template, ToolCall};
 
 use std::error::Error;
 use std::path::Path;

@@ -4,9 +4,12 @@ use crate::keys::{At, Keys};
 use crate::shared::{
     CalibTaps, NOPE, ROPE, Stack, Steps, Swiglu, cat, declare_parts, each_part, part, rows,
 };
+use indexer::CompressedIndexer;
 use moe::LatentMoe;
 
+mod indexer;
 mod moe;
+pub mod vision;
 pub use moe::{LatentExperts, PlainLatent, RotatedLatent};
 use serde_json::json;
 use std::marker::PhantomData;
@@ -15,13 +18,14 @@ use tessera_trace::hf::{
     ATTENTION_BIAS, EPS, HEADS, HIDDEN, HIDDEN_ACT, LAYERS, TIED, TOP_K, VOCAB,
 };
 use tessera_trace::{
-    Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, GroupIndex,
-    Kept, Linear, Mask, Model, Norm, Pairs, PathSeg, Port, Role, Shape, Size, Tensor, TensorType,
-    Vector, Weights,
+    Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear,
+    Mask, Model, Norm, Pairs, PathSeg, Port, Role, Shape, Size, Tensor, TensorType, Vector,
+    Weights,
 };
-use tessera_trace::{pick, step_ports_with, tokens};
+use tessera_trace::{mask_port, pick};
+pub use vision::{VisionConfig, vision_program};
 
-const Q_LATENT: DimName = DimName::named("QLatent");
+pub(super) const Q_LATENT: DimName = DimName::named("QLatent");
 const LATENT: DimName = DimName::named("Latent");
 const SWA_HEADS: DimName = DimName::named("SwaHeads");
 const DENSE_FFN: DimName = DimName::named("DenseFfn");
@@ -37,10 +41,10 @@ const ENGRAM_LAYERS: DimName = DimName::named("EngramLayers");
 const ENGRAM_HEADS: DimName = DimName::named("EngramHeads");
 const ENGRAM_HEAD_DIM: DimName = DimName::named("EngramHeadDim");
 const ENGRAM_DIM: DimName = DimName::named("EngramDim");
-const IDX_HEADS: DimName = DimName::named("IdxHeads");
-const IDX_DIM: DimName = DimName::named("IdxDim");
-const IDX_NOPE: DimName = DimName::named("IdxNope");
-const IDX_RATIO: DimName = DimName::named("IdxRatio");
+pub(super) const IDX_HEADS: DimName = DimName::named("IdxHeads");
+pub(super) const IDX_DIM: DimName = DimName::named("IdxDim");
+pub(super) const IDX_NOPE: DimName = DimName::named("IdxNope");
+pub(super) const IDX_RATIO: DimName = DimName::named("IdxRatio");
 const IDX_RAW_DIM: DimName = DimName::named("IdxRawDim");
 const IDX_GRP_DIM: DimName = DimName::named("IdxGrpDim");
 
@@ -99,6 +103,8 @@ pub struct Config {
     pub eps: f32,
     pub engram: Option<Engram>,
     pub index: Option<CompressedIndex>,
+    pub mrope_section: [u32; 3],
+    pub multimodal: bool,
     pub tied: bool,
 }
 
@@ -126,6 +132,11 @@ impl Config {
         }
         let dsa_theta = read_rope_theta(k, &at, "deepseek_sparse_attention", 1e7);
         let swa_theta = read_rope_theta(k, &at, "sliding_attention", 1e4);
+        let mrope_section: [u32; 3] = k.read_or(
+            &at,
+            "rope_parameters.deepseek_sparse_attention.mrope_section",
+            [12, 10, 10],
+        );
         let limit: f32 = k.read_or(&at, "swiglu_limit", 10.0);
         let engram_ids: Vec<u64> = k.read_or(&at, "engram_layer_ids", Vec::new());
         let engram = (!engram_ids.is_empty()).then(|| {
@@ -180,6 +191,8 @@ impl Config {
             eps: k.read(&at, EPS),
             engram,
             index,
+            mrope_section,
+            multimodal: false,
             tied: k.read_or(&at, TIED, false),
         }
     }
@@ -221,6 +234,8 @@ impl Config {
                 group_topk: 512,
                 candidate_topk: 2048,
             }),
+            mrope_section: [12, 10, 10],
+            multimodal: false,
             tied: false,
         }
     }
@@ -440,7 +455,14 @@ impl EngramBlock {
         }
     }
 
-    fn apply(&self, c: &Config, hyper: &Tensor, raw: &Tensor, lead: &[DimExpr]) -> Tensor {
+    fn apply(
+        &self,
+        c: &Config,
+        hyper: &Tensor,
+        raw: &Tensor,
+        lead: &[DimExpr],
+        vis_mask: Option<&Tensor>,
+    ) -> Tensor {
         let axis = lead.len() as u32;
         let head_shape = cat(lead, [ENGRAM_HEADS.into(), ENGRAM_HEAD_DIM.into()]);
         let emb = raw
@@ -469,7 +491,11 @@ impl EngramBlock {
                 .reshape(scalar.clone())
                 .expand(axis, Hidden);
             let branch = main_sig.mul_vector(&self.hc_scales[hc]);
-            let out = h_hc.add(&main_sig.mul(&gate)).add(&branch);
+            let delta = main_sig.mul(&gate).add(&branch);
+            let out = match vis_mask {
+                Some(mask) => h_hc.add(&delta.mul(mask)),
+                None => h_hc.add(&delta),
+            };
             joined = Some(match joined {
                 None => out,
                 Some(prev) => prev.concat(&out),
@@ -494,94 +520,6 @@ impl HeadCount for Dsa {
 
 impl HeadCount for Swa {
     const DIM: DimName = SWA_HEADS;
-}
-
-/// Compressed group DSA indexer weights.
-struct CompressedIndexer {
-    q_proj: Linear,
-    head_w: Linear,
-    tk_proj: Linear,
-    tk_norm: Norm,
-    kv_proj: Linear,
-    kg_proj: Linear,
-    ape: Tensor,
-    k_norm: Vector,
-}
-
-impl CompressedIndexer {
-    fn declare(m: &Model, path: &mut Vec<PathSeg>) -> Self {
-        let hid: DimExpr = Hidden.into();
-        let ql: DimExpr = Q_LATENT.into();
-        let d: DimExpr = IDX_DIM.into();
-        path.push(PathSeg::Field("ape".into()));
-        let ape = m.weight(path, TensorType::new([IDX_RATIO, IDX_DIM], DType::F32));
-        path.pop();
-        Self {
-            q_proj: part(m, path, "q_proj", &[ql, IDX_HEADS * IDX_DIM]),
-            head_w: part(m, path, "head_w", &[hid.clone(), IDX_HEADS.into()]),
-            tk_proj: part(m, path, "tk_proj", &[hid, d.clone()]),
-            tk_norm: part(m, path, "tk_norm", std::slice::from_ref(&d)),
-            kv_proj: part(m, path, "kv_proj", &[d.clone(), d.clone()]),
-            kg_proj: part(m, path, "kg_proj", &[d.clone(), d.clone()]),
-            ape,
-            k_norm: part(m, path, "k_norm", std::slice::from_ref(&d)),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn pick(
-        &self,
-        m: &Model,
-        c: &Config,
-        h: &Tensor,
-        qr: &Tensor,
-        positions: &Tensor,
-        lead: &[DimExpr],
-        slots: Option<&Tensor>,
-        caches: Option<(&Kept, &Kept)>,
-    ) -> Tensor {
-        let ix = c.index.expect("indexer configured");
-        let q_raw = qr
-            .matmul(&self.q_proj)
-            .reshape(cat(lead, [IDX_HEADS.into(), IDX_DIM.into()]));
-        let last = lead.len() as u32 + 1;
-        let q = if c.rope == 0 || c.rope >= ix.dim {
-            q_raw.rope(positions, c.rope_theta_dsa, Pairs::Adjacent)
-        } else {
-            let front = q_raw.slice(last, 0u64, IDX_NOPE);
-            let back = q_raw.slice(last, IDX_NOPE, ROPE).rope(
-                positions,
-                c.rope_theta_dsa,
-                Pairs::Adjacent,
-            );
-            front.concat(&back)
-        };
-        let hw_scale = 1.0 / ((ix.heads * ix.dim) as f32).sqrt();
-        let hw = h.matmul(&self.head_w).scale(hw_scale);
-        let tk = h.matmul(&self.tk_proj).rms_norm(&self.tk_norm, c.eps);
-        let kv = tk.matmul(&self.kv_proj);
-        let kg = tk.matmul(&self.kg_proj);
-        let cfg = GroupIndex {
-            ratio: ix.ratio as u32,
-            rope: c.rope as u32,
-            theta: c.rope_theta_dsa,
-            eps: c.eps,
-            group_topk: ix.group_topk as u32,
-            candidate_topk: ix.candidate_topk as u32,
-            raw_state: None,
-            group_cache: None,
-        };
-        let kn = self.k_norm.stored();
-        match (slots, caches) {
-            (Some(sl), Some((raw, grp))) => m.group_index_rows(
-                cfg,
-                [&q, &hw, &kv, &kg, &self.ape, kn],
-                [sl, positions],
-                [raw, grp],
-            ),
-            _ => m.group_index(cfg, [&q, &hw, &kv, &kg, &self.ape, kn, positions]),
-        }
-    }
 }
 
 /// Gated absorbed MLA block with per-head sinks.
@@ -634,6 +572,7 @@ impl<H: HeadCount> GatedMla<H> {
         c: &Config,
         h_in: &Tensor,
         positions: &Tensor,
+        mrope: Option<&Tensor>,
         lead: &[DimExpr],
         mask: Mask,
         theta: f32,
@@ -648,21 +587,31 @@ impl<H: HeadCount> GatedMla<H> {
         let qr = h.matmul(&self.q_a).rms_norm(&self.q_norm, c.eps);
         taps.note(CalibTap::QResid, &qr);
         let picked = idx.map(|(ix, caches)| {
-            ix.pick(m, c, &h, &qr, positions, lead, step.map(|(_, s)| s), caches)
+            ix.pick(
+                m,
+                c,
+                &h,
+                &qr,
+                positions,
+                mrope,
+                lead,
+                step.map(|(_, s)| s),
+                caches,
+            )
         });
+        let turn = |t: Tensor| match mrope {
+            Some(mr) => t.mrope_pairs(mr, theta, c.mrope_section, true, Pairs::Adjacent),
+            None => t.rope(positions, theta, Pairs::Adjacent),
+        };
         let q = qr
             .matmul(&self.q_b)
             .reshape(cat(lead, [nh.into(), NOPE + ROPE]));
         let q_nope = q.slice(head_ax, 0u64, NOPE);
-        let q_rope = q
-            .slice(head_ax, NOPE, ROPE)
-            .rope(positions, theta, Pairs::Adjacent);
+        let q_rope = turn(q.slice(head_ax, NOPE, ROPE));
         let kv = h.matmul(&self.kv_a);
         let latent = kv.slice(feat, 0u64, LATENT).rms_norm(&self.kv_norm, c.eps);
         taps.note(CalibTap::KvLatent, &latent);
-        let shared = kv
-            .slice(feat, LATENT, ROPE)
-            .rope(positions, theta, Pairs::Adjacent);
+        let shared = turn(kv.slice(feat, LATENT, ROPE));
         let scale = 1.0 / ((c.nope + c.rope) as f32).sqrt();
         let sinks = self.sinks.stored();
         let out = match step {
@@ -783,12 +732,20 @@ struct StepState<'a> {
     idx_grp: Vec<Kept>,
 }
 
+struct VisInputs<'a> {
+    mrope: &'a Tensor,
+    embeds: &'a Tensor,
+    mask: &'a Tensor,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run<E: LatentExperts>(
     m: &Model,
     c: &Config,
     w: &Hy4<E>,
     [tokens, positions]: [&Tensor; 2],
     ple: Option<&Tensor>,
+    vis: Option<VisInputs<'_>>,
     step: Option<&StepState>,
     calib: &CalibTaps,
 ) -> (Tensor, Option<Tensor>) {
@@ -797,7 +754,13 @@ fn run<E: LatentExperts>(
         None => rows([]),
     };
     let axis = lead.len() as u32;
-    let emb = m.embed(tokens, &w.embed);
+    let base_emb = m.embed(tokens, &w.embed);
+    let vis_mask = vis.as_ref().map(|v| v.mask.expand(axis, Hidden));
+    let mrope = vis.as_ref().map(|v| v.mrope);
+    let emb = match (&vis, &vis_mask) {
+        (Some(v), Some(mask)) => base_emb.mul(mask).add(v.embeds),
+        _ => base_emb,
+    };
     let mut hyper = emb
         .reshape(cat(&lead, [1u64.into(), Hidden.into()]))
         .expand(axis, HC);
@@ -811,7 +774,13 @@ fn run<E: LatentExperts>(
                 let mut h = hyper.clone();
                 if let (Some(slot), Some(ple_t)) = (c.engram_slot(l), ple) {
                     let off = slot as u64 * c.engram.as_ref().expect("engram configured").dim();
-                    h = w.engram[slot].apply(c, &h, &ple_t.slice(axis, off, ENGRAM_DIM), &lead);
+                    h = w.engram[slot].apply(
+                        c,
+                        &h,
+                        &ple_t.slice(axis, off, ENGRAM_DIM),
+                        &lead,
+                        vis_mask.as_ref(),
+                    );
                 }
                 let [a_in, a_post] = w.attn_hc[l].pre(&h, &lead, c);
                 let cache = step.map(|st| (&st.kv[l], st.slots));
@@ -824,6 +793,7 @@ fn run<E: LatentExperts>(
                             c,
                             &a_in,
                             positions,
+                            mrope,
                             &lead,
                             swa_mask,
                             c.rope_theta_swa,
@@ -843,6 +813,7 @@ fn run<E: LatentExperts>(
                             c,
                             &a_in,
                             positions,
+                            mrope,
                             &lead,
                             Mask::Causal,
                             c.rope_theta_dsa,
@@ -896,22 +867,41 @@ fn port(role: Role, shape: impl Into<tessera_trace::Shape>, dtype: DType) -> Por
 pub fn program<E: LatentExperts>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
     let w = Hy4::<E>::declare(&m, c);
-    let (tokens, positions, ple) = if c.engram.is_some() {
-        let tp = port(Role::Tokens, [Seqs, Context], DType::U32);
-        let pp = port(Role::Positions, [Seqs, Context], DType::U32);
-        let ep = port(
-            Role::Ple,
-            vec![Seqs.into(), Context.into(), ENGRAM_LAYERS * ENGRAM_DIM],
+    let mut ports = vec![
+        port(Role::Tokens, [Seqs, Context], DType::U32),
+        port(Role::Positions, [Seqs, Context], DType::U32),
+    ];
+    if c.engram.is_some() {
+        let s = vec![Seqs.into(), Context.into(), ENGRAM_LAYERS * ENGRAM_DIM];
+        ports.push(port(Role::Ple, s, DType::F32));
+    }
+    if c.multimodal {
+        ports.push(port(
+            Role::Mrope,
+            vec![Seqs.into(), Context.into(), 3u64.into()],
+            DType::U32,
+        ));
+        ports.push(port(Role::Visual, [Seqs, Context, Hidden], DType::F32));
+        ports.push(port(
+            Role::VisualMask,
+            vec![Seqs.into(), Context.into(), 1u64.into()],
             DType::F32,
-        );
-        let [t, p, ple] = m.entry(EntryKind::Forward, [tp, pp, ep]);
-        (t, p, Some(ple))
-    } else {
-        let [t, p] = tokens(&m);
-        (t, p, None)
-    };
+        ));
+    }
+    let ins = m.entry_many(EntryKind::Forward, &ports);
+    let mut at = 2usize;
+    let ple = c.engram.is_some().then(|| {
+        let t = &ins[at];
+        at += 1;
+        t
+    });
+    let vis = c.multimodal.then(|| VisInputs {
+        mrope: &ins[at],
+        embeds: &ins[at + 1],
+        mask: &ins[at + 2],
+    });
     let calib = CalibTaps::default();
-    let (logits, _) = run(&m, c, &w, [&tokens, &positions], ple.as_ref(), None, &calib);
+    let (logits, _) = run(&m, c, &w, [&ins[0], &ins[1]], ple, vis, None, &calib);
     calib.finish(&m, &logits)
 }
 
@@ -924,12 +914,53 @@ pub fn stepper<E: LatentExperts>(c: &Config) -> Graph {
     });
     let m = Model::new(dims);
     let w = Hy4::<E>::declare(&m, c);
-    let ple = c.engram.is_some().then(|| {
-        let shape = vec![Rows.into(), ENGRAM_LAYERS * ENGRAM_DIM];
-        port(Role::Ple, shape, DType::F32)
-    });
     let masked = c.stack.steps == Steps::Masked;
-    let ([tokens, positions, slots], ple_in, allowed) = step_ports_with(&m, masked, ple);
+    let mut ports = vec![
+        port(Role::Tokens, [Rows], DType::U32),
+        port(Role::Positions, [Rows], DType::U32),
+        port(Role::Slots, [Rows], DType::U32),
+    ];
+    if c.engram.is_some() {
+        ports.push(port(
+            Role::Ple,
+            vec![Rows.into(), ENGRAM_LAYERS * ENGRAM_DIM],
+            DType::F32,
+        ));
+    }
+    if c.multimodal {
+        ports.push(port(
+            Role::Mrope,
+            vec![Rows.into(), 3u64.into()],
+            DType::U32,
+        ));
+        ports.push(port(Role::Visual, [Rows, Hidden], DType::F32));
+        ports.push(port(
+            Role::VisualMask,
+            vec![Rows.into(), 1u64.into()],
+            DType::F32,
+        ));
+    }
+    if masked {
+        ports.push(mask_port());
+    }
+    let ins = m.entry_many(EntryKind::Step, &ports);
+    let mut at = 3usize;
+    let ple_in = c.engram.is_some().then(|| {
+        let t = &ins[at];
+        at += 1;
+        t
+    });
+    let vis = c.multimodal.then(|| {
+        let v = VisInputs {
+            mrope: &ins[at],
+            embeds: &ins[at + 1],
+            mask: &ins[at + 2],
+        };
+        at += 3;
+        v
+    });
+    let allowed = masked.then(|| &ins[at]);
+    let [tokens, positions, slots] = [&ins[0], &ins[1], &ins[2]];
     let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
     let kv = (0..c.stack.layers).map(|_| m.kept(kv_ty.clone())).collect();
     let (idx_raw, idx_grp) = if c.index.is_some() {
@@ -944,7 +975,7 @@ pub fn stepper<E: LatentExperts>(c: &Config) -> Graph {
         (Vec::new(), Vec::new())
     };
     let state = StepState {
-        slots: &slots,
+        slots,
         taps: &c.stack.taps,
         kv,
         idx_raw,
@@ -954,12 +985,13 @@ pub fn stepper<E: LatentExperts>(c: &Config) -> Graph {
         &m,
         c,
         &w,
-        [&tokens, &positions],
-        ple_in.as_ref(),
+        [tokens, positions],
+        ple_in,
+        vis,
         Some(&state),
         &CalibTaps::default(),
     );
-    pick(&m, &logits, allowed.as_ref(), taps.as_ref())
+    pick(&m, &logits, allowed, taps.as_ref())
 }
 
 crate::preset::traced!("hy4", Config::hy4_small, Config::hy4_flash, [PlainLatent]);

@@ -103,11 +103,15 @@ fn turn_mrope(
     theta: f32,
     sections: [u32; 3],
     interleaved: bool,
+    pairs: Pairs,
 ) {
     let half = row.len() / 2;
     for j in 0..half {
         let (sin, cos) = mrope_angle(coords, j, row.len(), theta, sections, interleaved).sin_cos();
-        let (a, b) = (j, j + half);
+        let (a, b) = match pairs {
+            Pairs::Adjacent => (2 * j, 2 * j + 1),
+            Pairs::Halves => (j, j + half),
+        };
         (row[a], row[b]) = (row[a] * cos - row[b] * sin, row[a] * sin + row[b] * cos);
     }
 }
@@ -725,6 +729,7 @@ pub(crate) fn stage(
             theta,
             sections,
             interleaved,
+            pairs,
         } => {
             let op = operand()?;
             let axes = *op.shape.last().unwrap_or(&1);
@@ -733,7 +738,7 @@ pub(crate) fn stage(
             let span = out.len() / positions.max(1);
             for (block, coords) in out.chunks_mut(span.max(1)).zip(at.chunks(axes.max(1))) {
                 for row in block.chunks_mut(width) {
-                    turn_mrope(row, coords, *theta, *sections, *interleaved);
+                    turn_mrope(row, coords, *theta, *sections, *interleaved, *pairs);
                 }
             }
         }

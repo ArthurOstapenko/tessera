@@ -3,14 +3,17 @@
 #[cfg(test)]
 mod hy4_test;
 
-use crate::Weights;
 use crate::arch::{Arch, Ask, Built, Spot, arch, open_streamed, parse_keys, push_routed_mlp};
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_streamed};
+use crate::{DecoderVision, Loaded, LoadedVision, Weights, pull_raw};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::error::Error;
-use tessera_engine::hy4::{Config, PlainLatent, RotatedLatent, program, stepper};
+use tessera_engine::Linear;
+use tessera_engine::hy4::{
+    Config, PlainLatent, RotatedLatent, VisionConfig, program, stepper, vision_program,
+};
 use tessera_engine::{PleConfig, PleRowFormat, PleTable};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -26,6 +29,7 @@ arch!(
     forward: forward,
     part: part,
     ple: ple,
+    vision: vision,
 );
 
 const MLP: [(&str, &str); 3] = [
@@ -34,8 +38,41 @@ const MLP: [(&str, &str); 3] = [
     ("down", "down_proj"),
 ];
 
+const VISION_SIDECARS: [&str; 2] = ["dense/vision-bf16.safetensors", "vision-bf16.safetensors"];
+
+fn vision_offer(
+    dir: &std::path::Path,
+    manifest: Option<&str>,
+) -> Option<Box<dyn tessera_checkpoint::Offer>> {
+    for rel in VISION_SIDECARS {
+        let sidecar = dir.join(rel);
+        if sidecar.is_file()
+            && let Ok(offer) = tessera_checkpoint::open(&sidecar, None)
+            && offer
+                .slices()
+                .iter()
+                .any(|s| s.name == "vit.embeddings.patch_embedding.weight")
+        {
+            return Some(offer);
+        }
+    }
+    let offer = tessera_checkpoint::open(dir, manifest).ok()?;
+    offer
+        .slices()
+        .iter()
+        .any(|s| s.name == "vit.embeddings.patch_embedding.weight")
+        .then_some(offer)
+}
+
+fn has_vision(ask: &Ask) -> bool {
+    vision_offer(ask.dir, ask.manifest).is_some()
+}
+
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
-    let cfg = parse_config(ask.json, ask.sizes)?;
+    let mut cfg = parse_config(ask.json, ask.sizes)?;
+    if is_step && has_vision(ask) {
+        cfg.multimodal = true;
+    }
     open_streamed(
         ask,
         is_step,
@@ -60,7 +97,10 @@ fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
-    let cfg = parse_config(cut.json, cut.sized(256))?;
+    let mut cfg = parse_config(cut.json, cut.sized(256))?;
+    if vision_offer(&cut.dir, cut.manifest).is_some() {
+        cfg.multimodal = true;
+    }
     let layers = cfg.stack.layers;
     from_streamed(
         cut,
@@ -394,4 +434,95 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
         row_dim,
         cache_rows: PleConfig::DEFAULT_CACHE_ROWS,
     }))
+}
+
+fn vision_rules(depth: u64) -> Vec<Rule> {
+    let mut r = vec![
+        ("patch_proj".into(), "vit.embeddings.patch_embedding".into()),
+        (
+            "patch_bias".into(),
+            "vit.embeddings.patch_embedding.bias".into(),
+        ),
+        (
+            "pos_embed".into(),
+            "vit.embeddings.position_embedding".into(),
+        ),
+        ("perceive.norm".into(), "vit.perceive.norm".into()),
+        ("perceive.fc1".into(), "vit.perceive.proj.0".into()),
+        (
+            "perceive.fc1_bias".into(),
+            "vit.perceive.proj.0.bias".into(),
+        ),
+        ("perceive.fc2".into(), "vit.perceive.proj.2".into()),
+        (
+            "perceive.fc2_bias".into(),
+            "vit.perceive.proj.2.bias".into(),
+        ),
+    ];
+    for l in 0..depth {
+        let (p, s) = (format!("layers.{l}"), format!("vit.layers.{l}"));
+        for (k, v) in [
+            ("ln1", "input_layernorm"),
+            ("ln1_bias", "input_layernorm.bias"),
+            ("q", "self_attn.q_proj"),
+            ("q_bias", "self_attn.q_proj.bias"),
+            ("k", "self_attn.k_proj"),
+            ("k_bias", "self_attn.k_proj.bias"),
+            ("v", "self_attn.v_proj"),
+            ("v_bias", "self_attn.v_proj.bias"),
+            ("o", "self_attn.o_proj"),
+            ("o_bias", "self_attn.o_proj.bias"),
+            ("ln2", "post_attention_layernorm"),
+            ("ln2_bias", "post_attention_layernorm.bias"),
+            ("fc1", "mlp.dense_h_to_4h"),
+            ("fc1_bias", "mlp.dense_h_to_4h.bias"),
+            ("fc2", "mlp.dense_4h_to_h"),
+            ("fc2_bias", "mlp.dense_4h_to_h.bias"),
+        ] {
+            r.push((format!("{p}.{k}"), format!("{s}.{v}")));
+        }
+    }
+    r
+}
+
+/// Describes the Hy4-flash vision tower when present in the checkpoint.
+pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
+    const MAX_MERGED: u64 = 4_096;
+    let Some(vcfg) = parse_keys(ask.json, |k| VisionConfig::read(k, MAX_MERGED))? else {
+        return Ok(None);
+    };
+    if !has_vision(ask) {
+        return Ok(None);
+    }
+    let root: serde_json::Value = serde_json::from_str(ask.json)?;
+    let image_token = root["image_token_id"].as_u64().unwrap_or(120_120) as u32;
+    Ok(Some(DecoderVision {
+        dir: ask.dir.to_path_buf(),
+        manifest: ask.manifest.map(str::to_string),
+        json: ask.json.to_string(),
+        pos_grid: vcfg.pos_grid() as usize,
+        min_pixels: 4_096,
+        max_pixels: 4_194_304,
+        image_token,
+        max_merged: MAX_MERGED as usize,
+    }))
+}
+
+/// Loads Hy4-flash vision weights and `image_newline` on worker.
+pub(crate) fn load_vision(vis: &DecoderVision) -> Result<LoadedVision> {
+    let vcfg = parse_keys(&vis.json, |k| VisionConfig::read(k, vis.max_merged as u64))?
+        .ok_or("missing vision_config in config.json")?;
+    let offer = vision_offer(&vis.dir, vis.manifest.as_deref())
+        .ok_or("missing vision weights in checkpoint")?;
+    let graph = vision_program::<Linear>(&vcfg);
+    let rules = vision_rules(vcfg.depth);
+    let (raw, pins) = pull_raw(&graph, offer.as_ref(), vcfg.depth, &[&rules], &|_| None)?;
+    let weights = raw.into_iter().map(Loaded::into_weight).collect();
+    let newline = offer.floats("vit.perceive.image_newline").ok();
+    Ok(LoadedVision {
+        graph,
+        weights,
+        pins,
+        newline,
+    })
 }

@@ -15,7 +15,7 @@ use tessera_engine::turns::{Asker, Seated, Turn};
 use tessera_engine::{Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore};
 use tessera_engine::{Recipe, Settings, Steps};
 use tessera_tasks::api::Score;
-use tessera_tasks::{Generate, Guides, Job, Queued, Steer};
+use tessera_tasks::{Generate, Guides, Hy4Vision, Job, Queued, Steer};
 
 pub static ENTRY: Entry = Entry {
     task: "generate",
@@ -555,6 +555,14 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         return engine.follow().map_err(|e| e.to_string());
     }
     let chat = chat(loaded.chat.as_ref())?;
+    let vision = match loaded.vision {
+        Some(vis) => Some(Arc::new(
+            phase(&o.progress, "vision tower", |_| {
+                Hy4Vision::open(vis, settings.clone()).map_err(|e| e.to_string())
+            })?,
+        )),
+        None => None,
+    };
     let generate = Generate {
         steer: Steer::Guided(guides(load, &engine, &loaded.tokenizer, &loaded.stop)?),
         tokenizer: loaded.tokenizer,
@@ -562,6 +570,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         response: chat.response,
         stop: loaded.stop,
         sampling: true,
+        vision,
     };
     let mut jobs = seated(load, generate, scores, Some(seat.asker()));
     let mut parked = Parked::default();

@@ -103,14 +103,21 @@ fn with_model<T>(slot: &Slot, f: impl FnOnce(&Model) -> Result<T, Refusal>) -> R
 }
 
 /// The messages as one prompt, by the model's template.
-fn render(model: &Model, m: Messages, allow_tools: bool) -> Result<(String, bool), Refusal> {
+fn render(
+    model: &Model,
+    m: Messages,
+    allow_tools: bool,
+) -> Result<(String, Vec<Vec<u8>>, bool), Refusal> {
     let chat = model
         .chat
         .as_ref()
         .ok_or_else(|| bad("the model has no chat template", "messages"))?;
     let mut messages = Vec::with_capacity(m.messages.len());
+    let mut images = Vec::new();
     for said in m.messages {
-        messages.push(said.into_message()?);
+        let (msg, imgs) = said.into_message()?;
+        messages.push(msg);
+        images.extend(imgs);
     }
     let mut tools = Vec::new();
     if allow_tools && let Some(given) = m.tools {
@@ -135,7 +142,7 @@ fn render(model: &Model, m: Messages, allow_tools: bool) -> Result<(String, bool
     let prompt = chat
         .render_options(&messages, &options)
         .map_err(|e| bad(e.to_string(), "messages"))?;
-    Ok((prompt, !tools.is_empty()))
+    Ok((prompt, images, !tools.is_empty()))
 }
 
 /// A JSON answer, or the refusal.

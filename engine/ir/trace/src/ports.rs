@@ -36,7 +36,7 @@ pub fn ports(m: &Model, kind: EntryKind, rows: DimName) -> [Tensor; 2] {
 }
 
 /// Each pick's mask words, then its packed logit edits.
-fn mask_port() -> Port {
+pub fn mask_port() -> Port {
     let words = DimExpr::Add(Box::new(VocabWords.into()), Box::new(EditWords.into()));
     Port {
         role: Role::Allowed,

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
 use std::time::Instant;
 use tessera_engine_hooks::{Head, context_bucket, row_bucket, stored_device};
-use tessera_engine_hooks::{guide, kept, lanes, sample};
+use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
 use tessera_graph::DimName::{
     Candidates, Context, EditWords, Picks, Rows, Segments, Seqs, VocabWords,
 };
@@ -47,7 +47,9 @@ pub use schedule::{Batch, Fair, Parked};
 pub use spec_len::{CostModel, ModeTokens, SpecLen};
 pub use speculate::{Drafter, SpecStats, Speculate};
 pub(crate) use tessera_engine_hooks::Hooks;
-pub use tessera_engine_hooks::{Error, Event, Place, Read, Reason, Request, Row, Sink};
+pub use tessera_engine_hooks::{
+    Error, Event, Place, Read, Reason, Request, Row, Sink, VisualPrompt, VisualSpan,
+};
 
 // The front end reaches the engine crates only through these.
 pub use tessera_device_grid::{arx, p2p, sums, whole};
@@ -94,20 +96,6 @@ fn width(g: &Graph, entry: usize, role: Role) -> Option<usize> {
     last.value(&g.dims, &|_| None).map(|n| n as usize)
 }
 
-/// Whether the engine fills input ports of `role`.
-fn fillable(role: Role) -> bool {
-    matches!(
-        role,
-        Role::Tokens
-            | Role::Positions
-            | Role::Slots
-            | Role::Picks
-            | Role::Allowed
-            | Role::Candidates
-            | Role::Ple
-    )
-}
-
 /// The first plain and the first scoring step entries.
 fn steps(g: &Graph) -> Result<(Option<usize>, Option<usize>), Error> {
     let (mut full, mut sparse) = (None, None);
@@ -120,7 +108,7 @@ fn steps(g: &Graph) -> Result<(Option<usize>, Option<usize>), Error> {
         if found.is_some() {
             continue;
         }
-        if let Some(p) = e.inputs.iter().find(|p| !fillable(p.role)) {
+        if let Some(p) = e.inputs.iter().find(|p| !visual::fillable(p.role)) {
             return Err(Error::Port {
                 entry: at,
                 role: p.role,
@@ -177,6 +165,8 @@ pub struct Engine {
     ranks: Option<tessera_run::Ranks>,
     /// Host n-gram embedding table for models with a PLE port.
     ple: Option<PleStore>,
+    /// Per-slot pre-encoded visual prompt state for multimodal models.
+    slot_visual: Vec<Option<VisualPrompt>>,
     disk: Option<tessera_kv::DiskKv>,
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
@@ -452,6 +442,7 @@ impl Engine {
             carried: None,
             ranks: None,
             ple: None,
+            slot_visual: vec![None; slots],
             disk: None,
             pending_copies: Vec::new(),
             stateful,
@@ -466,6 +457,13 @@ impl Engine {
     pub fn set_ple(&mut self, store: PleStore) {
         self.ple = Some(store);
         self.stateful = true;
+    }
+
+    /// Sets or clears pre-encoded visual embeddings for `slot`.
+    pub fn set_slot_visual(&mut self, slot: u32, visual: Option<VisualPrompt>) {
+        if let Some(cell) = self.slot_visual.get_mut(slot as usize) {
+            *cell = visual;
+        }
     }
 
     /// Whether slots carry state that a kept prefix cannot restore.
@@ -914,6 +912,10 @@ impl Engine {
                         role: Role::Ple,
                     })?
                     .fill(rows, filled)?,
+                Role::Mrope | Role::Visual | Role::VisualMask => {
+                    let perm = order.as_ref().map(|(p, _)| p.as_slice());
+                    visual::fill_port(&self.graph, port, &self.slot_visual, rows, filled, perm)
+                }
                 role => return Err(Error::Port { entry, role }),
             };
             feeds.push(feed);

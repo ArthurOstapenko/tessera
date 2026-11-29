@@ -117,3 +117,95 @@ fn pack_vision_and_text() {
     assert_eq!(packed[1].shape, [6, 3]);
     assert_eq!(packed[3].shape, [1]);
 }
+
+#[test]
+fn hy4_mrope_and_lanczos() {
+    use super::vision::resize_lanczos;
+    use tessera_engine::{VisualPrompt, VisualSpan};
+
+    // Uniform image remains uniform under Lanczos resampling.
+    let solid = vec![123u8; 64 * 48 * 3];
+    let out = resize_lanczos(&solid, 64, 48, 32, 32);
+    assert_eq!(out.len(), 32 * 32 * 3);
+    assert!(out.iter().all(|&b| b == 123));
+
+    // Two images with newline stride W+1: 2x(2+1)=6 (delta=3-6=-3), 2x(1+1)=4 (delta=2-4=-2).
+    let vp = VisualPrompt {
+        embeddings: vec![1.0; 10 * 4],
+        hidden: 4,
+        spans: vec![
+            VisualSpan {
+                pos: 2,
+                len: 6,
+                embed_off: 0,
+                grid_h: 2,
+                grid_w: 2,
+                row_stride: 3,
+            },
+            VisualSpan {
+                pos: 10,
+                len: 4,
+                embed_off: 6,
+                grid_h: 2,
+                grid_w: 1,
+                row_stride: 2,
+            },
+        ],
+    };
+    assert_eq!(vp.mrope_at(1), [1, 1, 1]);
+    assert_eq!(vp.mrope_at(2), [2, 2, 2]);
+    assert_eq!(vp.mrope_at(4), [2, 2, 4]); // newline col of row 0
+    assert_eq!(vp.mrope_at(5), [2, 3, 2]); // row 1 col 0
+    assert_eq!(vp.mrope_at(8), [5, 5, 5]); // text after img1: 8 + (3-6) = 5
+    assert_eq!(vp.mrope_at(10), [7, 7, 7]); // start of img2: 10 - 3 = 7
+    assert_eq!(vp.mrope_at(14), [9, 9, 9]); // text after img2: 14 - 5 = 9
+    assert!(vp.embed_at(1).is_none());
+    assert!(vp.embed_at(2).is_some());
+    assert!(vp.embed_at(8).is_none());
+}
+
+#[test]
+fn hy4_vision_graph_runs() {
+    use tessera_engine::hy4::{VisionConfig, vision_program};
+    use tessera_engine::progress::Progress;
+    use tessera_engine::{Linear, Model, Pick, Recipe, Settings, Tensor, Weight};
+
+    let vc = VisionConfig::small();
+    let g = vision_program::<Linear>(&vc);
+    let ws: Vec<Weight> = g
+        .weights
+        .iter()
+        .map(|w| {
+            let n: usize =
+                w.ty.shape
+                    .0
+                    .iter()
+                    .map(|d| d.value(&g.dims, &|_| None).unwrap() as usize)
+                    .product();
+            let shape: Vec<usize> =
+                w.ty.shape
+                    .0
+                    .iter()
+                    .map(|d| d.value(&g.dims, &|_| None).unwrap() as usize)
+                    .collect();
+            Weight::Floats(Tensor::f32(shape, vec![0.01f32; n]))
+        })
+        .collect();
+    let host = Settings {
+        backend: Pick::Host,
+        ..Settings::default()
+    };
+    let mut model =
+        Model::open_loaded(g, &Recipe::default(), &host, &ws, &Progress::default()).unwrap();
+    let ins = [
+        Tensor::f32(
+            vec![2, 4, vc.patch_dim() as usize],
+            vec![0.1f32; 8 * vc.patch_dim() as usize],
+        ),
+        Tensor::u32(vec![2, 4, 4], vec![1u32; 32]),
+        Tensor::f32(vec![2, 4, 4], vec![0.25f32; 32]),
+        Tensor::u32(vec![2, 4, 2], (0..8).flat_map(|_| [0u32, 8]).collect()),
+    ];
+    let out = model.run(&ins).unwrap();
+    assert_eq!(out[0].floats().unwrap().len(), 2 * vc.out_hidden as usize);
+}
