@@ -126,6 +126,8 @@ jobs:
         with:
           ref: ${{ needs.release.outputs.commit }}
       - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Embed the published model catalog
+        run: tools/scripts/embed-catalog.sh
       - run: cargo run -q -p tessera-publish -- --version "$VERSION"
       - uses: PyO3/maturin-action@v1
         with:
@@ -170,6 +172,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release
+      - name: Embed the published model catalog
+        run: tools/scripts/embed-catalog.sh
       - run: cargo run -q -p tessera-publish -- --version "$VERSION"
       - name: Publish the merged crates, macros first
         env:
