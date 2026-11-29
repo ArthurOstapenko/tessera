@@ -336,6 +336,8 @@ pub struct Plan {
     pub index_table: Option<Slot>,
     /// Physical pages in the index pool, when split.
     pub index_pool_pages: usize,
+    /// Zeroed counter buffer shared by in-kernel split-K reductions.
+    pub counters: Option<Slot>,
     /// One per input port of the entry.
     pub inputs: Vec<Slot>,
     pub outputs: Vec<Output>,
@@ -442,6 +444,9 @@ impl Plan {
             owned[s.buffer as usize] = true;
         }
         if let Some(s) = self.table {
+            owned[s.buffer as usize] = true;
+        }
+        if let Some(s) = self.counters {
             owned[s.buffer as usize] = true;
         }
         let mut total = 0;

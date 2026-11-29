@@ -65,10 +65,52 @@ static __device__ void trellis_dispatch(u32 bits, u32 book, A&&... a) {
 using dtr_smem = trellis::stage_smem<float[32][128]>;
 using ptr_smem = trellis::stage_smem<float[128]>;
 
+static __device__ __forceinline__ void dtr_reduce_rows(
+    const float* part, const float* svh, trellis::y_t* out, u32 ob, u32 r0, u32 nr, u32 m, u32 n,
+    u32 ks, bool turned, u32 j, u32 lane) {
+    u32 base = (ob << 7u) + (lane << 2u);
+    float sc[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    if (turned) trellis::load4(svh + base, sc);
+    u64 ob_base = u64(ob) * ks * m * 128u + (lane << 2u);
+    u64 p_stride = u64(m) * 128u;
+    for (u32 dr = j; dr < nr; dr += 8u) {
+        u32 r = r0 + dr;
+        const float* pb = part + ob_base + u64(r) * 128u;
+        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (u32 p = 0u; p < ks; p++) {
+            float4 w = trellis::ld_cg_f4(pb + u64(p) * p_stride);
+            v[0] += w.x; v[1] += w.y; v[2] += w.z; v[3] += w.w;
+        }
+        if (turned) {
+            trellis::wht128(v, trellis::INV_SQRT128);
+            v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
+        }
+        trellis::store_y4(out + u64(r) * n + base, make_float4(v[0], v[1], v[2], v[3]));
+    }
+}
+
+template <bool TURNED>
+static __device__ __forceinline__ void dtr_finish_split(
+    const float* part, const float* svh, trellis::y_t* out, u32* cnt, u32& is_last,
+    u32 ob, u32 nblk, u32 r0, u32 nr, u32 m, u32 n, u32 ks, u32 tid, u32 j, u32 lane) {
+    __threadfence();
+    prim::block_sync();
+    u32 cidx = blockIdx.y * nblk + ob;
+    if (tid == 0u) {
+        u32 done = prim::fetch_add_gpu(cnt + cidx, 1u) + 1u;
+        is_last = (done == ks) ? 1u : 0u;
+        if (is_last) prim::store_relaxed_gpu(cnt + cidx, 0u);
+    }
+    prim::block_sync();
+    if (!is_last) return;
+    dtr_reduce_rows(part, svh, out, ob, r0, nr, m, n, ks, TURNED, j, lane);
+}
+
 template <u32 K, u32 BOOK, u32 NT, bool TURNED, bool SPLIT>
 static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8* w, const float* suh,
-                                                const float* svh, trellis::y_t* out, u32 m, u32 n,
-                                                u32 k, u32 ks, dtr_smem& sm) {
+                                                const float* svh, trellis::y_t* out, float* part,
+                                                u32* cnt, u32 m, u32 n, u32 k, u32 ks,
+                                                dtr_smem& sm, u32& is_last) {
     constexpr u32 TB = 32u * K;
     constexpr u32 CHUNK = 4u / NT;
     u32 nblk = n >> 7u;
@@ -110,8 +152,20 @@ static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8*
     }
     u32 col = (j << 4u) + (lane >> 2u), c = lane & 3u;
     if constexpr (SPLIT) {
-        trellis::y_t* pp = out + (u64(ob) * ks + p) * m * 128u;
-        trellis::store_tile<NT>(pp, r0, m, 128u, 0u, col, c << 1u, acc);
+        float* pp = part + (u64(ob) * ks + p) * m * 128u;
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            u32 r = r0 + (ti << 3u) + (c << 1u);
+            if (r < m) {
+                pp[u64(r) * 128u + col] = acc[ti][0];
+                pp[u64(r) * 128u + col + 8u] = acc[ti][2];
+            }
+            if (r + 1u < m) {
+                pp[u64(r + 1u) * 128u + col] = acc[ti][1];
+                pp[u64(r + 1u) * 128u + col + 8u] = acc[ti][3];
+            }
+        }
+        dtr_finish_split<TURNED>(part, svh, out, cnt, is_last, ob, nblk, r0, nr, m, n, ks, tid, j, lane);
     } else if constexpr (!TURNED) {
         trellis::store_tile<NT>(out, r0, m, n, ob << 7u, col, c << 1u, acc);
     } else {
@@ -141,14 +195,15 @@ struct dtr_run {
     template <u32 K, u32 BOOK>
     struct at {
         static __device__ __noinline__ void run(const trellis::x_t* x, const u8* w, const float* suh,
-                                                const float* svh, trellis::y_t* out, u32 m, u32 n,
-                                                u32 k, u32 ks, u32 turned, dtr_smem& sm) {
+                                                const float* svh, trellis::y_t* out, float* part,
+                                                u32* cnt, u32 m, u32 n, u32 k, u32 ks, u32 turned,
+                                                dtr_smem& sm, u32& is_last) {
             if (ks > 1u) {
-                if (turned != 0u) dtr_body<K, BOOK, NT, true, true>(x, w, suh, svh, out, m, n, k, ks, sm);
-                else dtr_body<K, BOOK, NT, false, true>(x, w, suh, svh, out, m, n, k, ks, sm);
+                if (turned != 0u) dtr_body<K, BOOK, NT, true, true>(x, w, suh, svh, out, part, cnt, m, n, k, ks, sm, is_last);
+                else dtr_body<K, BOOK, NT, false, true>(x, w, suh, svh, out, part, cnt, m, n, k, ks, sm, is_last);
             } else {
-                if (turned != 0u) dtr_body<K, BOOK, NT, true, false>(x, w, suh, svh, out, m, n, k, 1u, sm);
-                else dtr_body<K, BOOK, NT, false, false>(x, w, suh, svh, out, m, n, k, 1u, sm);
+                if (turned != 0u) dtr_body<K, BOOK, NT, true, false>(x, w, suh, svh, out, part, cnt, m, n, k, 1u, sm, is_last);
+                else dtr_body<K, BOOK, NT, false, false>(x, w, suh, svh, out, part, cnt, m, n, k, 1u, sm, is_last);
             }
         }
     };
@@ -157,12 +212,15 @@ struct dtr_run {
 #define DTR_DEF(NAME, K, BOOK, NT, TURNED, SPLIT, MIN_BLK)                                    \
     extern "C" __global__ __launch_bounds__(256, MIN_BLK) void NAME(                          \
         const trellis::x_t* x, const u8* w, const float* suh, const float* svh,               \
-        trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, u32 bits, u32 book, u32 turned) {     \
+        trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, u32 bits, u32 book, u32 turned,       \
+        float* part, u32* cnt) {                                                              \
         (void)bits;                                                                           \
         (void)book;                                                                           \
         (void)turned;                                                                         \
         __shared__ dtr_smem sm;                                                               \
-        dtr_body<K, BOOK, NT, TURNED, SPLIT>(x, w, suh, svh, out, m, n, k, ks, sm);           \
+        __shared__ u32 is_last;                                                               \
+        dtr_body<K, BOOK, NT, TURNED, SPLIT>(x, w, suh, svh, out, part, cnt, m, n, k, ks, sm, \
+                                             is_last);                                        \
     }
 
 DTR_DEF(dtr_k4_t1s, 4u, trellis::BOOK_MCG, 1u, true, true, DTR_T1_BLK)
@@ -177,10 +235,12 @@ DTR_DEF(dtr_k4_t4, 4u, trellis::BOOK_MCG, 4u, true, false, DTR_T4_BLK)
 #define DTR_GEN_DEF(NAME, NT)                                                                 \
     extern "C" __global__ __launch_bounds__(256, DTR_GEN_BLK) void NAME(                      \
         const trellis::x_t* x, const u8* w, const float* suh, const float* svh,               \
-        trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, u32 bits, u32 book, u32 turned) {     \
+        trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, u32 bits, u32 book, u32 turned,       \
+        float* part, u32* cnt) {                                                              \
         __shared__ dtr_smem sm;                                                               \
-        trellis_dispatch<dtr_run<NT>::at>(bits, book, x, w, suh, svh, out, m, n, k, ks,       \
-                                          turned, sm);                                        \
+        __shared__ u32 is_last;                                                               \
+        trellis_dispatch<dtr_run<NT>::at>(bits, book, x, w, suh, svh, out, part, cnt, m, n,   \
+                                          k, ks, turned, sm, is_last);                        \
     }
 
 // Generic dense trellis matmul, 8, 16 or 32 rows.
@@ -193,33 +253,8 @@ extern "C" __global__ __launch_bounds__(256, DTR_RED_BLK) void dtr_reduce(
     const float* part, const float* svh, trellis::y_t* out, u32 m, u32 n, u32 ks, u32 turned) {
     u32 ob = blockIdx.x;
     if (ob >= (n >> 7u)) return;
-    u32 warp = threadIdx.x >> 5u;
-    u32 lane = threadIdx.x & 31u;
-    u32 base = (ob << 7u) + (lane << 2u);
-    float sc[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    if (turned != 0u) trellis::load4(svh + base, sc);
-    for (u32 r = warp; r < m; r += 8u) {
-        const float* pb = part + u64(ob) * ks * m * 128u + u64(r) * 128u + (lane << 2u);
-        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        u32 p = 0u;
-        for (; p + 4u <= ks; p += 4u) {
-            float4 w0 = trellis::ld_cg_f4(pb + u64(p) * m * 128u);
-            float4 w1 = trellis::ld_cg_f4(pb + u64(p + 1u) * m * 128u);
-            float4 w2 = trellis::ld_cg_f4(pb + u64(p + 2u) * m * 128u);
-            float4 w3 = trellis::ld_cg_f4(pb + u64(p + 3u) * m * 128u);
-            v[0] += w0.x + w1.x + w2.x + w3.x; v[1] += w0.y + w1.y + w2.y + w3.y;
-            v[2] += w0.z + w1.z + w2.z + w3.z; v[3] += w0.w + w1.w + w2.w + w3.w;
-        }
-        for (; p < ks; p++) {
-            float4 w = trellis::ld_cg_f4(pb + u64(p) * m * 128u);
-            v[0] += w.x; v[1] += w.y; v[2] += w.z; v[3] += w.w;
-        }
-        if (turned != 0u) {
-            trellis::wht128(v, trellis::INV_SQRT128);
-            v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
-        }
-        trellis::store_y4(out + u64(r) * n + base, make_float4(v[0], v[1], v[2], v[3]));
-    }
+    dtr_reduce_rows(part, svh, out, ob, 0u, m, m, n, ks, turned != 0u, threadIdx.x >> 5u,
+                    threadIdx.x & 31u);
 }
 
 template <u32 K, u32 BOOK, bool TURNED>

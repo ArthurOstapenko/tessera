@@ -65,6 +65,8 @@ pub struct Op {
     pub write: Val,
     /// Extra values this launch also writes.
     pub also: Vec<Val>,
+    /// Zeroed `u32` counter elements this launch uses.
+    pub counters: usize,
     pub covers: Vec<NodeId>,
     pub zone: u32,
 }
@@ -84,6 +86,8 @@ pub struct Selected {
     pub index_table: usize,
     /// Physical pages in the dense index pool.
     pub index_pool_pages: usize,
+    /// Peak zeroed `u32` counter elements across ops.
+    pub counters: usize,
     /// Dynamic paged KV allocates one buffer per tensor.
     pub dynamic_kept: bool,
     /// Rules that competed with another at some site.

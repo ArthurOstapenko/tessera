@@ -651,10 +651,16 @@ fn cuda_trellis_selection() {
             .map(|s| s.kernel.name())
             .collect()
     };
+    let split = lower(&g, 0, &[(Rows, 24)], &dev).unwrap();
     assert_eq!(
-        step_names(&g, 24, &dev),
-        ["trellis_turned_trellis_k4", "trellis_reduce"]
+        split
+            .steps
+            .iter()
+            .map(|s| s.kernel.name())
+            .collect::<Vec<_>>(),
+        ["trellis_turned_trellis_k4"]
     );
+    assert!(split.counters.is_some());
     assert_eq!(
         step_names(&g, 64, &dev),
         ["trellis_prep_f16", "trellis_turned_f16_trellis_k4"]

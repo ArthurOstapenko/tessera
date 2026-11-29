@@ -788,6 +788,7 @@ fn arenas_pack_zones() {
         reads,
         write,
         also: Vec::new(),
+        counters: 0,
         covers: Vec::new(),
         zone,
     };
@@ -920,6 +921,7 @@ fn comm_overlaps_compute() {
         reads,
         write,
         also: Vec::new(),
+        counters: 0,
         covers: Vec::new(),
         zone: 0,
     };
@@ -972,14 +974,12 @@ fn comm_overlaps_compute() {
     let (ar_a, comp_b) = (&plan.steps[pos(2)], &plan.steps[pos(5)]);
     assert_eq!((ar_a.lane, comp_b.lane), (1, 0));
     let (a_in, b_out) = (ar_a.reads[0], comp_b.write);
-    assert!(
-        a_in.buffer != b_out.buffer
-            || a_in.offset >= b_out.offset + b_out.bytes()
-            || b_out.offset >= a_in.offset + a_in.bytes()
-    );
+    let disjoint = a_in.buffer != b_out.buffer
+        || a_in.offset >= b_out.offset + b_out.bytes()
+        || b_out.offset >= a_in.offset + a_in.bytes();
+    assert!(disjoint);
     // Repeated comm layers must free inputs at join.
-    let mut vals = vec![val(Input(0))];
-    let mut ops = Vec::new();
+    let (mut vals, mut ops) = (vec![val(Input(0))], Vec::new());
     for k in 0..8u32 {
         vals.extend([val(Temp), val(Temp)]);
         ops.push(op(map(), vec![Val(2 * k)], Val(2 * k + 1)));
@@ -994,7 +994,7 @@ fn comm_overlaps_compute() {
         outputs: vec![(Val(17), vec![16])],
         ..selected
     };
-    let chain_plan = assign(&chain, &schedule(&chain));
-    assert!(chain_plan.steps.iter().all(|s| s.lane == 0));
-    assert!(chain_plan.buffers[chain_plan.steps[0].write.buffer as usize] <= 1024);
+    let cp = assign(&chain, &schedule(&chain));
+    let b0 = cp.steps[0].write.buffer as usize;
+    assert!(cp.steps.iter().all(|s| s.lane == 0) && cp.buffers[b0] <= 1024);
 }

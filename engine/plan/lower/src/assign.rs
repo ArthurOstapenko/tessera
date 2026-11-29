@@ -210,6 +210,10 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
     };
     b.pack_weights();
     b.pack_kept();
+    if s.counters > 0 {
+        let buf = b.buffer(s.counters * 4, 0);
+        b.plan.counters = Some(Slot::floats(buf, s.counters));
+    }
     if waves {
         b.kept_bufs.resize(b.plan.buffers.len(), false);
         for (_, slot) in &b.plan.kept {
@@ -572,7 +576,7 @@ impl Buffers<'_> {
             let held = self.slots[op.write.0 as usize];
             held.unwrap_or_else(|| self.alloc_scratch(op.write))
         };
-        let also: Vec<Slot> = op
+        let mut also: Vec<Slot> = op
             .also
             .iter()
             .map(|&v| {
@@ -580,6 +584,10 @@ impl Buffers<'_> {
                 held.unwrap_or_else(|| self.alloc_scratch(v))
             })
             .collect();
+        if op.counters > 0 {
+            let cnt = self.plan.counters.expect("counters buffer");
+            also.push(Slot::floats(cnt.buffer, op.counters));
+        }
         self.plan.steps.push(Step {
             kernel: op.kernel.clone(),
             rule: op.rule,

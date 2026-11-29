@@ -244,6 +244,9 @@ impl Counter {
         if let Some(s) = plan.table {
             owned[s.buffer as usize] = 2;
         }
+        if let Some(s) = plan.counters {
+            owned[s.buffer as usize] = 2;
+        }
         let mut sizes = Sizes::default();
         let mut seen: HashMap<u32, usize> = HashMap::new();
         for (b, (&bytes, kind)) in plan.buffers.iter().zip(owned).enumerate() {

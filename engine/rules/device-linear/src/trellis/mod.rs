@@ -196,21 +196,19 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         bits: d.bits,
         book: d.book,
         turned,
-        y_bf16: ks == 1 && d.y_bf16,
+        y_bf16: d.y_bf16,
         rocm: RocmSource(None),
         x_bf16: d.x_bf16,
         form: d.form,
     };
-    let red = TrellisReduce {
-        m,
-        n,
-        ks,
-        min_blocks: tree.knobs.get(rule, "reduce_min_blocks").map(|v| v as u32),
-        turned,
-        y_bf16: d.y_bf16,
-        rocm: RocmSource(None),
-    };
-    Some(Ok(d.drafts(mma, ks, red)))
+    let reads = [d.x, d.w].into_iter().chain(d.turn.into_iter().flatten());
+    let mut draft = Draft::new(mma, reads, m * n);
+    if ks > 1 {
+        draft = draft
+            .scratch(ks * m * n)
+            .counters((n / BLOCK) * m.div_ceil(tile));
+    }
+    Some(Ok(vec![draft]))
 }
 
 pub(crate) fn dense_pick(tree: &Tree, at: T) -> Option<Dense> {

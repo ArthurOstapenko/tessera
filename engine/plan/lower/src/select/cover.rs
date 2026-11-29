@@ -617,7 +617,10 @@ fn stand_in(d: &Draft) -> Step {
         site: None,
         reads: vec![slot; d.reads.len()],
         write: slot,
-        also: vec![slot; d.also.len() + 1],
+        also: vec![
+            slot;
+            d.also.len() + usize::from(d.scratch > 0) + usize::from(d.counters > 0) + 1
+        ],
         covers: Vec::new(),
         zone: 0,
         lane: 0,

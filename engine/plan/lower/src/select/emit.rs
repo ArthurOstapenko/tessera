@@ -76,6 +76,7 @@ impl<'a> Emit<'a> {
             reads: vec![v],
             write,
             also: Vec::new(),
+            counters: 0,
             covers: Vec::new(),
             zone,
         });
@@ -116,6 +117,7 @@ impl<'a> Emit<'a> {
             reads: vec![v],
             write,
             also: Vec::new(),
+            counters: 0,
             covers: Vec::new(),
             zone,
         });
@@ -140,6 +142,7 @@ impl<'a> Emit<'a> {
             reads: vec![v],
             write,
             also: Vec::new(),
+            counters: 0,
             covers: Vec::new(),
             zone,
         });
@@ -180,6 +183,9 @@ impl<'a> Emit<'a> {
             taken.push(self.widen(v, i, &*d.kernel));
         }
         let reads = taken;
+        self.out.counters = self.out.counters.max(d.counters);
+        let scratch = (d.scratch > 0)
+            .then(|| self.value(d.scratch, Home::Temp, zone, form::F32_FORM, (0, [0; 4])));
         if let Some(write) = target {
             self.out.ops.push(Op {
                 kernel: d.kernel,
@@ -187,14 +193,15 @@ impl<'a> Emit<'a> {
                 site: site.map(str::to_string),
                 reads,
                 write,
-                also: Vec::new(),
+                also: scratch.into_iter().collect(),
+                counters: d.counters,
                 covers: covers.to_vec(),
                 zone,
             });
             return (write, Vec::new());
         }
         // Printing kernels is slow, so shared ones alone are keyed.
-        let key = (d.kernel.shared() && also_specs.is_empty())
+        let key = (d.kernel.shared() && also_specs.is_empty() && d.scratch == 0 && d.counters == 0)
             .then(|| (format!("{:?}", d.kernel), reads.clone()));
         if let Some(same) = key.as_ref().and_then(|k| self.shared.get(k)) {
             return (*same, Vec::new());
@@ -206,7 +213,7 @@ impl<'a> Emit<'a> {
         let native = (!form.narrow() || d.kernel.emits_at(0, form)) && same_in;
         let out_form = if native { form } else { form::F32_FORM };
         let write = self.value(d.len, Home::Temp, zone, out_form, shape);
-        let mut also = Vec::with_capacity(also_specs.len());
+        let mut also = Vec::with_capacity(also_specs.len() + usize::from(scratch.is_some()));
         let mut also_native = Vec::with_capacity(also_specs.len());
         for (k, &(len, extra_form, extra_shape)) in also_specs.iter().enumerate() {
             let ok = !extra_form.narrow() || d.kernel.emits_at(k + 1, extra_form);
@@ -214,13 +221,18 @@ impl<'a> Emit<'a> {
             also.push(self.value(len, Home::Temp, zone, stored, extra_shape));
             also_native.push((ok, extra_form));
         }
+        let mut op_also = also.clone();
+        if let Some(s) = scratch {
+            op_also.push(s);
+        }
         self.out.ops.push(Op {
             kernel: d.kernel,
             rule,
             site: site.map(str::to_string),
             reads,
             write,
-            also: also.clone(),
+            also: op_also,
+            counters: d.counters,
             covers: covers.to_vec(),
             zone,
         });
@@ -365,6 +377,7 @@ impl<'a> Emit<'a> {
             reads: vec![rows, slots, positions],
             write,
             also: Vec::new(),
+            counters: 0,
             covers: vec![tree.node(t).from],
             zone: EDGE,
         });

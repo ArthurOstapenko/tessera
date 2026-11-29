@@ -61,6 +61,8 @@ pub struct Held {
     kept_spans: HashMap<(usize, usize), usize>,
     /// The page table, when kept rows are paged.
     table: Option<usize>,
+    /// Zero-initialized counter buffer shared across split-K kernels.
+    counters: Option<usize>,
     /// Grow-only scratch buffers in `all`, per zone.
     scratch: HashMap<u32, Vec<usize>>,
     /// Where each of the plan's buffers lies in `all`.
@@ -496,6 +498,7 @@ impl Held {
         for (b, &bytes) in plan.buffers.iter().enumerate() {
             let zone = plan.zone(b as u32);
             let is_table = plan.table.is_some_and(|s| s.buffer as usize == b);
+            let is_counters = plan.counters.is_some_and(|s| s.buffer as usize == b);
             let at = if !weights[b].is_empty() {
                 self.bind_weights(zone, bytes, &weights[b], &mut alloc)?
             } else if !kept[b].is_empty() {
@@ -503,6 +506,8 @@ impl Held {
                 self.bind_kept(zone, bytes, &entries, &mut alloc, &mut replaced)?
             } else if is_table {
                 self.bind_table(zone, bytes, &mut alloc)?
+            } else if is_counters {
+                self.bind_counters(zone, bytes, &mut alloc, retired)?
             } else {
                 let slot = seen.entry(zone).or_insert(0);
                 let idx = *slot;
@@ -563,6 +568,9 @@ impl Held {
         if let Some(at) = self.table {
             keep[at] = true;
         }
+        if let Some(at) = self.counters {
+            keep[at] = true;
+        }
         for slots in self.scratch.values() {
             for &at in slots {
                 keep[at] = true;
@@ -594,6 +602,9 @@ impl Held {
             p.buffer = remap[p.buffer];
         }
         if let Some(at) = &mut self.table {
+            *at = remap[*at];
+        }
+        if let Some(at) = &mut self.counters {
             *at = remap[*at];
         }
         for slots in self.scratch.values_mut() {
@@ -752,6 +763,34 @@ impl Held {
         self.all.push(alloc(zone, need, Holds::Other)?);
         self.generation = self.generation.wrapping_add(1);
         self.table = Some(at);
+        Ok(at)
+    }
+
+    /// Reuses the zeroed counter buffer, growing on demand.
+    fn bind_counters(
+        &mut self,
+        zone: u32,
+        plan_bytes: usize,
+        alloc: &mut impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
+        retired: &mut Vec<Buffer>,
+    ) -> Result<usize, Error> {
+        let need = plan_bytes.max(LEAST);
+        if let Some(at) = self.counters
+            && self.all[at].zone == zone
+            && self.all[at].bytes() >= need
+        {
+            return Ok(at);
+        }
+        let want = need.next_power_of_two();
+        let fresh = alloc(zone, want, Holds::Other)?;
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(at) = self.counters {
+            retired.push(std::mem::replace(&mut self.all[at], fresh));
+            return Ok(at);
+        }
+        let at = self.all.len();
+        self.all.push(fresh);
+        self.counters = Some(at);
         Ok(at)
     }
 }

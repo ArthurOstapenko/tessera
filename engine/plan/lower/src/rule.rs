@@ -174,6 +174,10 @@ pub struct Draft {
     pub writes: Option<T>,
     /// Extra tree outputs `(node, len)` this launch also writes.
     pub also: Vec<(T, usize)>,
+    /// Temporary scratch elements (`f32`) freed after this launch.
+    pub scratch: usize,
+    /// Zeroed `u32` counter elements needed by this launch.
+    pub counters: usize,
 }
 
 impl Draft {
@@ -189,12 +193,26 @@ impl Draft {
             choice: 0,
             writes: None,
             also: Vec::new(),
+            scratch: 0,
+            counters: 0,
         }
     }
 
     /// The same draft, also writing node `t` (`len` elements).
     pub fn also(mut self, t: T, len: usize) -> Self {
         self.also.push((t, len));
+        self
+    }
+
+    /// The same draft, with `len` temporary `f32` scratch elements.
+    pub fn scratch(mut self, len: usize) -> Self {
+        self.scratch = len;
+        self
+    }
+
+    /// The same draft, with `len` zeroed `u32` arrival counters.
+    pub fn counters(mut self, len: usize) -> Self {
+        self.counters = len;
         self
     }
 

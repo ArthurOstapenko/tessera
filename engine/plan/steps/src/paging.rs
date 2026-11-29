@@ -524,6 +524,7 @@ impl Layout {
         }
         out.table = out.table.map(move_slot);
         out.index_table = out.index_table.map(move_slot);
+        out.counters = out.counters.map(move_slot);
         for s in &mut out.inputs {
             *s = move_slot(*s);
         }
