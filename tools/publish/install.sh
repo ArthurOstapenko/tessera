@@ -95,6 +95,14 @@ main() {
     mv -f "$tmp/tesserax" "$dir/tesserax"
     say "installed $dir/tesserax ($line)"
 
+    # A file named tessera that is not a link is kept.
+    if [ -e "$dir/tessera" ] && [ ! -L "$dir/tessera" ]; then
+        say "$dir/tessera exists and is not a link, so it was not changed"
+    else
+        ln -sf tesserax "$dir/tessera"
+        say "linked $dir/tessera to tesserax"
+    fi
+
     case ":$PATH:" in
     *":$dir:"*) ;;
     *) say "$dir is not in PATH. Add this line to your shell profile: export PATH=\"$dir:\$PATH\"" ;;

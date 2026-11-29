@@ -7,7 +7,7 @@ use serde_json::{Value as Json, json};
 use toml::{Table, Value};
 
 use crate::Result;
-use crate::plan::{BIN, NPM, Out};
+use crate::plan::{BIN, BIN_ALIAS, NPM, Out};
 
 /// Names a release puts in every package it writes.
 pub(crate) struct Release {
@@ -70,7 +70,8 @@ pub(crate) fn npm(out: &Out, rel: &Release, launcher: &Path, base: &Path) -> Res
         optional.insert(pkg, rel.version.clone().into());
     }
     let mut doc = common(name, out, rel);
-    doc["bin"] = json!({ bin: format!("bin/{bin}.js") });
+    let launch = format!("bin/{bin}.js");
+    doc["bin"] = json!({ bin: launch, BIN_ALIAS: launch });
     doc["files"] = json!(["bin/"]);
     doc["optionalDependencies"] = optional.into();
     let dir = base.join(name);

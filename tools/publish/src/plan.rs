@@ -11,6 +11,8 @@ pub(crate) const FRONTEND: &str = "tessera-frontend";
 pub(crate) const CLI: &str = "tessera-cli";
 /// The command the CLI crate installs.
 pub(crate) const BIN: &str = "tesserax";
+/// A second npm command that runs the same launcher.
+pub(crate) const BIN_ALIAS: &str = "tessera";
 /// The npm launcher. Platform packages add `-<os>-<cpu>`.
 pub(crate) const NPM: &str = "@kindlingai/tessera";
 const CLI_SOURCE: &str = "tessera-cli";

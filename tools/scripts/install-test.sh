@@ -37,6 +37,12 @@ echo changed >> "$work/releases/download/v6.6.6/tesserax-darwin-arm64"
 
 run "$work/a"
 [ "$("$work/a/tesserax")" = latest ]
+[ "$("$work/a/tessera")" = latest ]
+
+mkdir -p "$work/d"
+echo mine > "$work/d/tessera"
+run "$work/d"
+[ "$(cat "$work/d/tessera")" = mine ]
 
 run "$work/b" TESSERA_VERSION=1.2.3
 [ "$("$work/b/tesserax")" = pinned ]
