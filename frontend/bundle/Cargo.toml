@@ -13,7 +13,6 @@ fancy-regex = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 rmp-serde = "1"
-rmpv = "1"
 scattered-collect = "0.22"
 tokenizers = { version = "0.22", default-features = false, features = ["unstable_wasm"] }
 
