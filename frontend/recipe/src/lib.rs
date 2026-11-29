@@ -1,6 +1,9 @@
 //! A recipe: weights, lowering choices and serve flags.
 
 mod build;
+mod catalog;
+#[cfg(test)]
+mod catalog_test;
 mod hub;
 #[cfg(test)]
 mod hub_test;
@@ -10,6 +13,7 @@ mod source;
 #[cfg(test)]
 mod source_test;
 
+pub use catalog::{Catalog, Miss, Pick};
 pub use hub::{Files, check_hf, fetch as fetch_hf, fetch_as, safe_path, search_hf};
 pub use source::Source;
 pub use tessera_engine::progress;
@@ -32,6 +36,8 @@ pub enum Error {
     Command(String, String),
     #[error("{0}: {1}")]
     Http(String, String),
+    #[error("model catalog: {0}")]
+    Catalog(String),
     #[error("weights need exactly one of path or hf")]
     Weights,
     #[error("no cache directory: set TESSERA_RECIPES")]
@@ -39,7 +45,7 @@ pub enum Error {
 }
 
 /// Where a recipe's weights come from.
-#[derive(Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Weights {
     /// A local directory, relative to the recipe.
@@ -55,7 +61,7 @@ pub struct Weights {
 }
 
 /// One `recipe.toml`.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
     pub name: String,

@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal};
 use tessera_chat::{FunctionCall, Message, ToolCall};
 use tessera_frontend_settings::{KNOBS, knob_var};
-use tessera_recipe::Recipe;
+use tessera_recipe::{Catalog, Recipe};
 use tessera_serve::{Model, Slot};
 use tessera_tasks::api::Format;
 use tessera_tasks::task::{Chat, Collect, Sink, Task};
@@ -153,7 +153,7 @@ fn example(catalog: &[Recipe], t: &Entry) -> (String, Value) {
 }
 
 /// The routing prompt for `request`.
-pub fn prompt(catalog: &[Recipe], tools: &[&Entry], request: &str) -> String {
+pub fn prompt(catalog: &[Recipe], known: &Catalog, tools: &[&Entry], request: &str) -> String {
     let mut out = String::from("Turn the request into one tesserax command, as JSON.\nTools:\n");
     out += "- reply: answer in text. Use it for questions, chat and anything else.\n";
     for t in tools {
@@ -170,6 +170,11 @@ pub fn prompt(catalog: &[Recipe], tools: &[&Entry], request: &str) -> String {
     for r in catalog {
         let about = r.about.as_deref().unwrap_or_default();
         out += &format!("- {} ({}): {about}\n", r.name, kind(r));
+    }
+    for family in &known.families {
+        if catalog.iter().all(|r| r.name != family.family) {
+            out += &format!("- {} (also {})\n", family.family, family.aliases.join(", "));
+        }
     }
     out += "model is a name from this list. For any other model, hub holds the words\n";
     out += "the request uses for it, and tesserax finds it on Hugging Face.\n";
@@ -223,7 +228,7 @@ fn by_kind<'a>(catalog: &'a [Recipe], words: &str) -> Option<&'a str> {
 pub fn argv(
     pick: &Value,
     catalog: &[Recipe],
-    find: impl Fn(&str) -> Result<String, Stop>,
+    find: impl Fn(&str) -> Result<Vec<String>, Stop>,
 ) -> Result<Option<Vec<String>>, Stop> {
     let field = |k: &str| pick.get(k).and_then(Value::as_str);
     let bad = || Stop::Failed(format!("the model picked {pick}"));
@@ -243,8 +248,9 @@ pub fn argv(
         (_, Some(hub)) => match by_kind(catalog, hub) {
             Some(name) => vec!["--recipe".to_string(), name.to_string()],
             // `find` turns outside words into a Hub id.
-            None => vec!["--model".to_string(), format!("hf:{}", find(hub)?)],
+            None => find(hub)?,
         },
+        (Some(model), None) => find(model)?,
         _ => return Err(bad()),
     };
     out.extend(tool.words());
@@ -464,12 +470,32 @@ fn short(result: &Value) -> String {
     }
 }
 
-/// The Hub id for `words`: checked as given, or searched.
-fn find(words: &str, token: Option<&str>) -> Result<String, Stop> {
-    let words = words.trim().trim_start_matches("hf:");
+/// Model arguments for `words`: catalog family or Hub id.
+fn find(words: &str, token: Option<&str>) -> Result<Vec<String>, Stop> {
+    let words = words.trim();
+    if !words.starts_with("hf:")
+        && let Some(family) = Catalog::current().find(words)
+    {
+        let (pick, recipe) = source::choose(&family.family)?;
+        let size = source::gb(pick.needs.bytes);
+        let tested = match pick.tested.is_empty() {
+            true => "no test on record".to_string(),
+            false => format!("tested on {}", pick.tested.join(", ")),
+        };
+        eprintln!(
+            "tesserax: {words:?} is {} from the model catalog: {} ({size:.1} GB, {tested})",
+            family.family,
+            recipe.weights.hf.as_deref().unwrap_or_default(),
+        );
+        return Ok(vec![
+            "--recipe".into(),
+            format!("{}{}", source::CATALOG_PREFIX, family.family),
+        ]);
+    }
+    let words = words.trim_start_matches("hf:");
     if words.contains('/') && !words.contains(' ') {
         tessera_recipe::check_hf(words, token)?;
-        return Ok(words.into());
+        return Ok(vec!["--model".into(), format!("hf:{words}")]);
     }
     let found = tessera_recipe::search_hf(words, token)?;
     let none = || {
@@ -478,15 +504,16 @@ fn find(words: &str, token: Option<&str>) -> Result<String, Stop> {
         ))
     };
     let id = found.ok_or_else(none)?;
-    eprintln!("tesserax: {words:?} is {id} on Hugging Face");
-    Ok(id)
+    eprintln!("tesserax: {words:?} is {id} on Hugging Face, not in the model catalog (untested)");
+    Ok(vec!["--model".into(), format!("hf:{id}")])
 }
 
 /// The default model's pick. A bad pick is a reply.
 fn pick(model: &Model, max_tokens: Option<usize>, request: &str) -> Result<Value, Stop> {
     let catalog = source::catalog();
     let tools = tools(&catalog);
-    let user = Message::text("user", prompt(&catalog, &tools, request));
+    let known = Catalog::current();
+    let user = Message::text("user", prompt(&catalog, known, &tools, request));
     let format = Some(Format::Schema(schema(&catalog, &tools)));
     let failed = |e: tessera_tasks::Error| Stop::Failed(e.to_string());
     let text = model.render(&[user]).map_err(failed)?;

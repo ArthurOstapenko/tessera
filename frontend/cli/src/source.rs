@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_engine::progress::Progress;
 use tessera_engine::wasm::{Module, Trace};
-use tessera_recipe::{Files, Recipe};
+use tessera_recipe::{Catalog, Files, Miss, Pick, Recipe};
 use tessera_serve::start::Options;
 
 /// Why a run stops early.
@@ -41,6 +41,8 @@ pub enum Origin {
     Hub(String),
     /// A recipe built into tesserax, by catalog name.
     Builtin(&'static str),
+    /// A catalog family's first pick that fits this machine.
+    Catalog(String),
     /// A recipe paired with overriding weights.
     Paired(Box<Origin>, Box<Origin>),
 }
@@ -59,11 +61,49 @@ pub const CATALOG: [(&str, &str); 4] = catalog![
     "embeddinggemma-2",
 ];
 
+/// The `--recipe` prefix that names a model catalog family.
+pub const CATALOG_PREFIX: &str = "catalog:";
+
 /// Catalog recipe `name`.
 pub fn builtin(name: &str) -> Option<Result<Recipe, Stop>> {
     let (_, text) = CATALOG.iter().find(|(n, _)| *n == name)?;
     let path = PathBuf::from(format!("builtin/{name}.toml"));
     Some(Recipe::parse(text, &path).map_err(Stop::from))
+}
+
+/// Catalog family `name`'s first pick that fits this machine.
+pub fn choose(name: &str) -> Result<(&'static Pick, Recipe), Stop> {
+    let none = || Stop::Failed(format!("{name:?} is not in the model catalog"));
+    let family = Catalog::current().find(name).ok_or_else(none)?;
+    let available = crate::size::available();
+    let version = release();
+    family.pick(version, available).map_err(|miss| match miss {
+        Miss::Memory(least) => Stop::Failed(format!(
+            "{} needs {:.1} GB for its weights and this machine has {:.1} GB: \
+             pick a smaller model",
+            family.family,
+            gb(least),
+            gb(available)
+        )),
+        Miss::Version => Stop::Failed(format!(
+            "{} has no pick that tesserax {} runs",
+            family.family,
+            env!("CARGO_PKG_VERSION")
+        )),
+    })
+}
+
+/// The version of a build the release tool never stamped.
+const UNSTAMPED: &str = "0.1.0";
+
+/// This build's release number. Unstamped builds skip version gates.
+fn release() -> Option<&'static str> {
+    Some(env!("CARGO_PKG_VERSION")).filter(|v| *v != UNSTAMPED)
+}
+
+/// Bytes in decimal GB.
+pub fn gb(bytes: u64) -> f64 {
+    bytes as f64 / 1e9
 }
 
 /// A recipe's kind: its serve task, or text generation.
@@ -126,7 +166,10 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
             "--recipe" => {
                 let found = match CATALOG.iter().find(|(n, _)| *n == value) {
                     Some((name, _)) if !Path::new(&value).exists() => Origin::Builtin(name),
-                    _ => Origin::Recipe(value),
+                    _ => match value.strip_prefix(CATALOG_PREFIX) {
+                        Some(family) => Origin::Catalog(family.into()),
+                        None => Origin::Recipe(value),
+                    },
                 };
                 if recipe.replace(found).is_some() {
                     return Err(Stop::Usage);
@@ -183,12 +226,13 @@ impl Source {
         let (cache, token, dump_sites) = (settings.recipes, settings.hf_token, settings.dump_sites);
         let (recipe_side, model_side) = match &origin {
             Origin::Paired(r, m) => (Some(r.as_ref()), Some(m.as_ref())),
-            Origin::Recipe(_) | Origin::Builtin(_) => (Some(&origin), None),
+            Origin::Recipe(_) | Origin::Builtin(_) | Origin::Catalog(_) => (Some(&origin), None),
             Origin::Model(_) | Origin::Hub(_) => (None, Some(&origin)),
         };
         let recipe = match recipe_side {
             Some(Origin::Recipe(src)) => Some(Recipe::open(src, cache.as_deref())?),
             Some(Origin::Builtin(name)) => Some(builtin(name).ok_or(Stop::Usage)??),
+            Some(Origin::Catalog(family)) => Some(choose(family)?.1),
             _ => None,
         };
         let manifest = manifest.or_else(|| {

@@ -87,6 +87,16 @@ pub fn specs(settings: &Settings) -> Specs {
     }
 }
 
+/// Bytes of memory that weights can fill on this machine.
+pub fn available() -> u64 {
+    let specs = specs(&tessera_frontend_settings::read());
+    let free = specs.free.unwrap_or(specs.memory);
+    match specs.integrated {
+        true => free.min(specs.host[1]),
+        false => free,
+    }
+}
+
 /// Loads with runners that count bytes, then compares with `free`.
 fn plan(
     options: tessera_serve::start::Options,

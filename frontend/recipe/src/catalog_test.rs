@@ -1,0 +1,28 @@
+use crate::{Catalog, Miss};
+
+/// Families come by alias, and picks by memory.
+#[test]
+fn finds_and_picks() {
+    let catalog = Catalog::embedded().unwrap();
+    let family = catalog.find("start a Qwen 27B model").unwrap();
+    assert_eq!(family.family, "qwen3.8-27b");
+    assert!(catalog.find("gemma 3").is_none());
+    assert!(catalog.find("").is_none());
+    let bytes = family.picks[0].needs.bytes;
+    assert!(family.pick(Some("0.4.8"), bytes).is_ok());
+    assert!(family.pick(None, bytes).is_ok());
+    let low = family.pick(Some("0.4.8"), bytes - 1).err();
+    assert_eq!(low, Some(Miss::Memory(bytes)));
+    assert_eq!(family.pick(Some("0.0.9"), bytes).err(), Some(Miss::Version));
+}
+
+/// A pick with an unknown recipe field is skipped.
+#[test]
+fn unreadable_pick_skips() {
+    let text = r#"{"families":[{"family":"a","aliases":[],"license":"x","gated":false,"picks":[
+        {"recipe":{"name":"a","new_field":1},"needs":{"bytes":1,"arch":"q","tesserax":">=0.4.8"},"tested":[]},
+        {"recipe":{"name":"a","weights":{"hf":"o/n@0"}},"needs":{"bytes":2,"arch":"q","tesserax":">=0.4.8"},"tested":[]}]}]}"#;
+    let catalog = Catalog::parse(text).unwrap();
+    let (pick, recipe) = catalog.families[0].pick(None, 9).unwrap();
+    assert_eq!((pick.needs.bytes, recipe.name.as_str()), (2, "a"));
+}
