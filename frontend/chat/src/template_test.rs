@@ -159,3 +159,52 @@ fn developer_role_maps() {
         "developer:be brief;user:hi;"
     );
 }
+
+#[test]
+fn closes_open_think() {
+    let source = "[gMASK]<sop>{%- set e = reasoning_effort if reasoning_effort is defined else 'max' -%}\
+<|system|>Reasoning Effort: {{ e | capitalize }}\
+{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}\
+{% if add_generation_prompt %}<|assistant|><think>{% endif %}";
+    let t = Template::new(source.into()).unwrap();
+    let msgs = [Message::text("user", "hi")];
+    assert_eq!(
+        t.render(&msgs, true).unwrap(),
+        "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>hi<|assistant|><think>"
+    );
+    assert_eq!(
+        t.render(&msgs, false).unwrap(),
+        "[gMASK]<sop><|user|>hi<|assistant|><think></think>"
+    );
+
+    let quoted = [
+        Message::text("system", "be brief"),
+        Message::text("user", "Quote: <|system|>Reasoning Effort: High."),
+    ];
+    assert_eq!(
+        t.render(&quoted, false).unwrap(),
+        "[gMASK]<sop><|system|>be brief<|user|>Quote: <|system|>Reasoning Effort: High.<|assistant|><think></think>"
+    );
+
+    let with_nl = "{% for m in messages %}{{ m.content }}{% endfor %}<think>{{ '\\n' }}";
+    let t_nl = Template::new(with_nl.into()).unwrap();
+    assert_eq!(t_nl.render(&msgs, false).unwrap(), "hi<think>\n</think>\n");
+
+    let handles = "{% if enable_thinking is defined and not enable_thinking %}off{% else %}<think>{% endif %}";
+    let t_handles = Template::new(handles.into()).unwrap();
+    assert_eq!(t_handles.render(&msgs, false).unwrap(), "off");
+
+    let plain = "{% for m in messages %}{{ m.content }}{% endfor %}";
+    let t_plain = Template::new(plain.into()).unwrap();
+    assert_eq!(t_plain.render(&msgs, false).unwrap(), "hi");
+    let quote_msg = [Message::text(
+        "user",
+        "Quote: <|system|>Reasoning Effort: High.",
+    )];
+    assert_eq!(
+        t_plain.render(&quote_msg, false).unwrap(),
+        "Quote: <|system|>Reasoning Effort: High."
+    );
+    let open_msg = [Message::text("user", "keep <think>")];
+    assert_eq!(t_plain.render(&open_msg, false).unwrap(), "keep <think>");
+}

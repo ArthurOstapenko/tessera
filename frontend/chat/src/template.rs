@@ -381,12 +381,16 @@ fn strip_generation(source: String) -> String {
     }
 }
 
+const EFFORT_HEADER: &str = "<|system|>Reasoning Effort: ";
+
 pub struct Template {
     env: Environment<'static>,
     bos_token: Option<String>,
     eos_token: Option<String>,
     tool_prompt: bool,
     has_developer: bool,
+    closes_open_think: bool,
+    has_effort_header: bool,
 }
 
 impl Template {
@@ -421,6 +425,9 @@ impl Template {
         );
         let stripped = strip_generation(source);
         let has_developer = stripped.contains("developer");
+        let closes_open_think =
+            !stripped.contains("enable_thinking") && stripped.contains("<think>");
+        let has_effort_header = stripped.contains(EFFORT_HEADER);
         env.add_template_owned("chat", stripped)?;
         Ok(Self {
             env,
@@ -428,6 +435,8 @@ impl Template {
             eos_token: None,
             tool_prompt: false,
             has_developer,
+            closes_open_think,
+            has_effort_header,
         })
     }
 
@@ -546,7 +555,11 @@ impl Template {
             reasoning_effort: options.reasoning_effort,
             tools: (!options.tools.is_empty()).then_some(options.tools),
         };
-        template.render(Serde(ctx))
+        let mut text = template.render(Serde(ctx))?;
+        if options.think == Some(false) && self.closes_open_think {
+            close_open_think(&mut text, self.has_effort_header);
+        }
+        Ok(text)
     }
 
     /// `messages` with `developer` normalized and any tool prompt added.
@@ -607,4 +620,30 @@ fn text_arguments(messages: &[Message]) -> Option<Vec<Message>> {
         }
     }
     Some(out)
+}
+
+/// Closes a trailing open think block when thinking is disabled.
+fn close_open_think(text: &mut String, strip_effort: bool) {
+    if text.ends_with("<think>") {
+        text.push_str("</think>");
+    } else if text.ends_with("<think>\n") {
+        text.push_str("</think>\n");
+    } else {
+        return;
+    }
+    if !strip_effort {
+        return;
+    }
+    let prefix = "[gMASK]<sop>";
+    let mut i = usize::from(text.starts_with(prefix)) * prefix.len();
+    if text[i..].starts_with('\n') {
+        i += 1;
+    }
+    if text[i..].starts_with(EFFORT_HEADER) {
+        let start = i + EFFORT_HEADER.len();
+        let end = text[start..]
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .map_or(text.len(), |n| start + n);
+        text.replace_range(i..end, "");
+    }
 }
