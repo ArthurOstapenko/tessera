@@ -356,10 +356,21 @@ where
             let r_cnt = (rows - r0).min(step_rows);
             let f = from + (r0 * width * 4) as u64;
             let t = to + (r0 * cols * 4) as u64;
+            let bytes = r_cnt * width * 4;
+            let single = self.mem.mesh && bytes <= SINGLE_LANE_BYTES;
+            let lanes = if single {
+                self.mem.lanes | LANES_SINGLE_BIT
+            } else {
+                self.mem.lanes
+            };
             let mut args = self.base_args();
             args.u64(f).u64(t).u32(r_cnt as u32).u32(width as u32);
-            self.finish_args(&mut args);
-            let grid = self.grid((r_cnt * cols) as u32 / (THREADS * 4), 64);
+            self.finish_args_with(&mut args, lanes);
+            let grid = if bytes <= SINGLE_CTA_BYTES {
+                1
+            } else {
+                self.grid((r_cnt * cols) as u32 / (THREADS * 4), 64)
+            };
             self.ctx.programmatic(false);
             self.ctx
                 .launch(&self.allgather, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
@@ -442,19 +453,27 @@ where
         while off < part {
             let n = (part - off).min(max_part);
             let off4 = (off * 4) as u64;
+            let use_pipe = pipelined
+                && n.is_multiple_of(part_align)
+                && wire_bytes(wire, n * ranks) > PIPE_GATHER_BYTES;
+            let wbytes = wire_bytes(wire, n);
+            let single = !use_pipe && self.mem.mesh && wbytes <= SINGLE_LANE_BYTES;
+            let lanes = if single {
+                self.mem.lanes | LANES_SINGLE_BIT
+            } else {
+                self.mem.lanes
+            };
             let mut args = self.base_args();
             args.u64(from + off4)
                 .u64(to + off4)
                 .u32(part_stride)
                 .u32(n as u32);
-            self.finish_args(&mut args);
-            let use_pipe = pipelined
-                && n.is_multiple_of(part_align)
-                && wire_bytes(wire, n * ranks) > PIPE_GATHER_BYTES;
+            self.finish_args_with(&mut args, lanes);
             let elems = (n * ranks) as u32;
-            let grid = match use_pipe {
-                true => self.grid(elems.div_ceil(pipe_step(wire)), self.max_grid_cap),
-                false => self.grid(elems.div_ceil(pipe_step(wire)), self.gather_max_grid),
+            let grid = match (use_pipe, wbytes <= SINGLE_CTA_BYTES) {
+                (true, _) => self.grid(elems.div_ceil(pipe_step(wire)), self.max_grid_cap),
+                (false, true) => 1,
+                (false, false) => self.grid(elems.div_ceil(pipe_step(wire)), self.gather_max_grid),
             };
             let kernel = if use_pipe {
                 &self.gr[slot(wire)]

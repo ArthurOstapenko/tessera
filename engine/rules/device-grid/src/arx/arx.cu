@@ -621,8 +621,10 @@ TESSERA_FN void unpack_one_rank(const u8* rp, float* dst_r, u32 n, bool is_me, b
 template <Wire W>
 TESSERA_FN void gather_rows_one_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state,
                                      u32* blocks, u64 from_p, u64 to_p, u32 part_stride, u32 n,
-                                     u32 me, u32 nr, u32 lanes, u64 timeout) {
+                                     u32 me, u32 nr, u32 lanes_arg, u64 timeout) {
     if (prim::leader()) prim::timing_begin(timing_of(state));
+    bool single_lane = (lanes_arg & LANES_SINGLE_BIT) != 0u;
+    u32 lanes = lanes_arg & 0xFFFFu;
     u64 seq = state[ST_SEQ] + 1ull;
     u64 par = seq & 1ull;
     u8* mine_b = reinterpret_cast<u8*>(send_p) + par * SEND_BYTES;
@@ -631,7 +633,9 @@ TESSERA_FN void gather_rows_one_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl
     const float* src = reinterpret_cast<const float*>(from_p);
     float* out = reinterpret_cast<float*>(to_p);
     u64 bytes = stage_in<W>(src, mine_b, n);
-    publish_piece(c, blocks, state, BLK_ONE, MODE_GATHER, seq, PIECES - 1u, 0ull, 0ull, bytes);
+    u64 tail_off = (bytes + 7ull) & ~7ull;
+    u64 op = single_lane ? MODE_FULL_SINGLE : MODE_GATHER;
+    publish_piece(c, blocks, state, BLK_ONE, op, seq, PIECES - 1u, 0ull, 0ull, bytes);
     bool aligned = (part_stride & 3u) == 0u && (to_p & 15ull) == 0ull;
     u64 dst_bytes = u64(nr) * u64(part_stride) * 4ull;
     u64 src_bytes = u64(n) * 4ull;
@@ -640,7 +644,7 @@ TESSERA_FN void gather_rows_one_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl
         copy_self_one<W>(src, out + u64(me) * part_stride, n, (from_p & 15ull) == 0ull, aligned);
     }
     if (!wait_flags(c, reinterpret_cast<const u64*>(flag_p), state, flag_of(seq, PIECES - 1u), me,
-                    nr, lanes, timeout))
+                    nr, lanes, timeout, single_lane, recv, par, tail_off))
         return;
     for (u32 r = 0u; r < nr; r++) {
         if (r == me && direct_self) continue;
@@ -724,9 +728,11 @@ ARX_GR_DEF(tessera_arx_gr1_fp8, gather_rows_one_body, Fp8)
 // Even-width row-major all-gather over F32.
 extern "C" __global__ void tessera_arx_allgather(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p,
                                                  u64* state, u32* blocks, u64 from_p, u64 to_p,
-                                                 u32 rows, u32 width, u32 me, u32 nr, u32 lanes,
-                                                 u64 timeout) {
+                                                 u32 rows, u32 width, u32 me, u32 nr,
+                                                 u32 lanes_arg, u64 timeout) {
     if (prim::leader()) prim::timing_begin(arx::timing_of(state));
+    bool single_lane = (lanes_arg & arx::LANES_SINGLE_BIT) != 0u;
+    u32 lanes = lanes_arg & 0xFFFFu;
     u64 seq = state[arx::ST_SEQ] + 1ull;
     u64 par = seq & 1ull;
     u8* mine_b = reinterpret_cast<u8*>(send_p) + par * arx::SEND_BYTES;
@@ -736,14 +742,17 @@ extern "C" __global__ void tessera_arx_allgather(u64 send_p, u64 recv_p, u64 fla
     const float* src_f = reinterpret_cast<const float*>(from_p);
     float* out = reinterpret_cast<float*>(to_p);
     arx::stage_in<arx::Wire::F32>(src_f, mine_b, n);
-    arx::publish_piece(c, blocks, state, arx::BLK_ONE, arx::MODE_GATHER, seq, arx::PIECES - 1u,
-                       0ull, 0ull, u64(n) * 4ull);
     u64 src_bytes = u64(n) * 4ull;
+    u64 tail_off = (src_bytes + 7ull) & ~7ull;
+    u64 op = single_lane ? arx::MODE_FULL_SINGLE : arx::MODE_GATHER;
+    arx::publish_piece(c, blocks, state, arx::BLK_ONE, op, seq, arx::PIECES - 1u, 0ull, 0ull,
+                       src_bytes);
     u64 dst_bytes = u64(rows) * u64(width) * u64(nr) * 4ull;
     bool direct_self = arx::ranges_disjoint(to_p, dst_bytes, from_p, src_bytes);
     if (direct_self) arx::copy_self_rows(src_f, out, rows, width, me, nr);
     if (!arx::wait_flags(c, reinterpret_cast<const u64*>(flag_p), state,
-                         arx::flag_of(seq, arx::PIECES - 1u), me, nr, lanes, timeout))
+                         arx::flag_of(seq, arx::PIECES - 1u), me, nr, lanes, timeout, single_lane,
+                         recv, par, tail_off))
         return;
     const float* mine = reinterpret_cast<const float*>(mine_b);
     u32 cols = width * nr;
