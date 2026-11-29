@@ -1,4 +1,4 @@
-//! Single-row Metal GEMV tests across all regimes.
+//! Small-batch Metal GEMV tests across all regimes.
 
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -47,32 +47,38 @@ fn lanes_metal_matches_cpu() {
         for form in [BF16_FORM, F32_FORM] {
             let rounded = form.roundtrip(w.floats().unwrap());
             let weights = [Tensor::f32(w.shape.clone(), rounded)];
-            let x = noise(vec![1, k as usize], &mut draws);
-            let want = run(&g, &weights, 0, std::slice::from_ref(&x)).unwrap();
-            for settings in runs() {
-                let device = Device::guess(&settings)
-                    .favoring("lanes_metal")
-                    .pinned(Pins::all(form));
-                let plan = lower(&g, 0, &[(Rows, 1)], &device).unwrap();
-                let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-                if settings.gpu().is_none() || settings.gpu() == Some(Backend::Metal) {
-                    assert_eq!(names, [form.suffixed("lanes_metal")]);
-                } else {
+            let x_full = noise(vec![8, k as usize], &mut draws);
+            for rows in [1usize, 4, 8] {
+                let x = Tensor::f32(
+                    vec![rows, k as usize],
+                    x_full.floats().unwrap()[..rows * k as usize].to_vec(),
+                );
+                let want = run(&g, &weights, 0, std::slice::from_ref(&x)).unwrap();
+                for settings in runs() {
+                    let device = Device::guess(&settings)
+                        .favoring("lanes_metal")
+                        .pinned(Pins::all(form));
+                    let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
+                    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                    if settings.gpu().is_none() || settings.gpu() == Some(Backend::Metal) {
+                        assert_eq!(names, [form.suffixed("lanes_metal")]);
+                    } else {
+                        assert!(
+                            names.iter().all(|n| !n.starts_with("lanes_metal")),
+                            "non-Metal runner picked lanes_metal: {names:?}"
+                        );
+                    }
+                    let mut runner = open(plan, &settings).unwrap();
+                    runner.load(0, weights[0].view()).unwrap();
+                    let got = runner.run(&[x.view()]).unwrap().remove(0);
+                    let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
                     assert!(
-                        names.iter().all(|n| !n.starts_with("lanes_metal")),
-                        "non-Metal runner picked lanes_metal: {names:?}"
+                        off < 5e-3,
+                        "{rows}x{k}->{n} {} on {}: off {off:e}",
+                        form.name(),
+                        runner.device()
                     );
                 }
-                let mut runner = open(plan, &settings).unwrap();
-                runner.load(0, weights[0].view()).unwrap();
-                let got = runner.run(&[x.view()]).unwrap().remove(0);
-                let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-                assert!(
-                    off < 5e-3,
-                    "1x{k}->{n} {} on {}: off {off:e}",
-                    form.name(),
-                    runner.device()
-                );
             }
         }
     }
@@ -93,20 +99,26 @@ fn lanes_metal_fuses_after() {
         let w = noise(vec![n as usize, k as usize], &mut draws);
         let rounded = BF16_FORM.roundtrip(w.floats().unwrap());
         let weights = [Tensor::f32(w.shape.clone(), rounded)];
-        let x = noise(vec![1, k as usize], &mut draws);
-        let want = run(&g, &weights, 0, std::slice::from_ref(&x)).unwrap();
+        let x_full = noise(vec![8, k as usize], &mut draws);
         let settings = host();
         let device = Device::guess(&settings)
             .favoring("lanes_metal")
             .pinned(Pins::all(BF16_FORM));
-        let plan = lower(&g, 0, &[(Rows, 1)], &device).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert_eq!(names, ["lanes_metal_bf16"]);
-        let mut runner = open(plan, &settings).unwrap();
-        runner.load(0, weights[0].view()).unwrap();
-        let got = runner.run(&[x.view()]).unwrap().remove(0);
-        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(off < 5e-3, "fused 1x{k}->{n}: off {off:e}");
+        for rows in [1usize, 4, 8] {
+            let x = Tensor::f32(
+                vec![rows, k as usize],
+                x_full.floats().unwrap()[..rows * k as usize].to_vec(),
+            );
+            let want = run(&g, &weights, 0, std::slice::from_ref(&x)).unwrap();
+            let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
+            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            assert_eq!(names, ["lanes_metal_bf16"]);
+            let mut runner = open(plan, &settings).unwrap();
+            runner.load(0, weights[0].view()).unwrap();
+            let got = runner.run(&[x.view()]).unwrap().remove(0);
+            let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+            assert!(off < 5e-3, "fused {rows}x{k}->{n}: off {off:e}");
+        }
     }
 }
 
@@ -127,18 +139,29 @@ fn metal_picks_lanes_metal() {
         (2304, 24),
         (4608, 64),
         (2304, 128),
+        (2304, 384),
         (2304, 1024),
         (3072, 2304),
         (2304, 3072),
         (2304, 201024),
     ];
     let mut missed = Vec::new();
-    for (k, n) in shapes {
-        let g = linear(k, n);
-        let plan = lower(&g, 0, &[(Rows, 1)], &apple).unwrap();
+    for rows in [1u64, 4, 7, 8] {
+        for (k, n) in shapes {
+            let g = linear(k, n);
+            let plan = lower(&g, 0, &[(Rows, rows)], &apple).unwrap();
+            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            if names != ["lanes_metal_bf16"] {
+                missed.push((rows, k, n, names));
+            }
+        }
+    }
+    let fused = finished(2304, 3072, |_x, product| product.act(Act::Tanh));
+    for rows in [1u64, 4, 8] {
+        let plan = lower(&fused, 0, &[(Rows, rows)], &apple).unwrap();
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
         if names != ["lanes_metal_bf16"] {
-            missed.push((k, n, names));
+            missed.push((rows, 2304, 3072, names));
         }
     }
     assert!(missed.is_empty(), "missed: {missed:?}");
@@ -171,32 +194,38 @@ fn multi_row_exact() {
     let device = Device::guess(&settings)
         .favoring("lanes_metal")
         .pinned(Pins::all(BF16_FORM));
-    for (k, n) in [(64, 32), (256, 128), (256, 520)] {
+    for (k, n) in [(64, 32), (256, 128), (256, 520), (260, 515)] {
         let g = linear(k, n);
         let w = noise(vec![n as usize, k as usize], &mut draws);
         let rounded = BF16_FORM.roundtrip(w.floats().unwrap());
         let weights = [Tensor::f32(w.shape.clone(), rounded)];
-        let x4 = noise(vec![4, k as usize], &mut draws);
+        let x8 = noise(vec![8, k as usize], &mut draws);
         let x1 = Tensor::f32(
             vec![1, k as usize],
-            x4.floats().unwrap()[..k as usize].to_vec(),
+            x8.floats().unwrap()[..k as usize].to_vec(),
         );
-        let plan4 = lower(&g, 0, &[(Rows, 4)], &device).unwrap();
         let plan1 = lower(&g, 0, &[(Rows, 1)], &device).unwrap();
-        assert_eq!(plan4.steps[0].kernel.name(), "lanes_metal_bf16");
         assert_eq!(plan1.steps[0].kernel.name(), "lanes_metal_bf16");
-        let mut run4 = open(plan4, &settings).unwrap();
         let mut run1 = open(plan1, &settings).unwrap();
-        run4.load(0, weights[0].view()).unwrap();
         run1.load(0, weights[0].view()).unwrap();
-        let out4 = run4.run(&[x4.view()]).unwrap().remove(0);
         let out1 = run1.run(&[x1.view()]).unwrap().remove(0);
-        let bits4: Vec<u32> = out4.floats().unwrap()[..n as usize]
-            .iter()
-            .map(|v| v.to_bits())
-            .collect();
         let bits1: Vec<u32> = out1.floats().unwrap().iter().map(|v| v.to_bits()).collect();
-        assert_eq!(bits4, bits1, "m=4 row 0 diverged from m=1 on {k}->{n}");
+        for rows in [4usize, 8] {
+            let xm = Tensor::f32(
+                vec![rows, k as usize],
+                x8.floats().unwrap()[..rows * k as usize].to_vec(),
+            );
+            let planm = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
+            assert_eq!(planm.steps[0].kernel.name(), "lanes_metal_bf16");
+            let mut runm = open(planm, &settings).unwrap();
+            runm.load(0, weights[0].view()).unwrap();
+            let outm = runm.run(&[xm.view()]).unwrap().remove(0);
+            let bitsm: Vec<u32> = outm.floats().unwrap()[..n as usize]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(bitsm, bits1, "m={rows} row 0 diverged from m=1 on {k}->{n}");
+        }
     }
 }
 

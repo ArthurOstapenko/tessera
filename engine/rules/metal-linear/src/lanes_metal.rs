@@ -3,7 +3,7 @@
 use tessera_codegen::ir::{BinOp, Body, Expr, Stmt, Ty};
 use tessera_codegen::prelude::*;
 use tessera_graph::Order;
-use tessera_linear::{Product, Variant, place};
+use tessera_linear::{Product, Variant};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kernels::finish;
 use tessera_lower::{Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
@@ -29,84 +29,106 @@ const SMALL_K: usize = 128;
 /// Maximum `n` for cooperative TG-per-column mode.
 const SMALL_N: usize = 512;
 
-/// Columns computed per SIMD group in wide-N mode.
+/// Columns computed per SIMD group in single-row wide-N mode.
 const WIDE_COLS: u32 = 4;
 
-/// SIMD groups per threadgroup in wide-N mode.
+/// SIMD groups per threadgroup in single-row wide-N mode.
 const WIDE_SIMDS: u32 = 2;
 
-/// Threadgroup size for wide-N mode.
+/// Threadgroup size for single-row wide-N mode.
 const WIDE_THREADS: u32 = WIDE_SIMDS * LANES as u32;
+
+/// SIMD groups per threadgroup in multi-row wide-N mode.
+const MROW_SIMDS: u32 = 4;
+
+/// Threadgroup size for multi-row wide-N mode.
+const MROW_THREADS: u32 = MROW_SIMDS * LANES as u32;
 
 /// Metal GEMV schedule for `(n, k)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     /// 8 lanes per column, 128 threads per group.
-    SmallK,
+    SmallK { pair: bool },
     /// One group per column, shared warp reduction.
-    SmallN { simds: u32 },
-    /// 4 columns per SIMD group, reusing `x`.
+    SmallN { simds: u32, pair: bool },
+    /// Wide-N: 4 cols/SIMD for `m == 1`, weight-sharing for `m > 1`.
     WideN { pair: bool },
 }
 
 impl Mode {
     fn tag(self) -> u8 {
         match self {
-            Self::SmallK => 0,
-            Self::SmallN { simds: 2 } => 1,
-            Self::SmallN { .. } => 2,
-            Self::WideN { pair: false } => 3,
-            Self::WideN { pair: true } => 4,
+            Self::SmallK { pair: false } => 0,
+            Self::SmallK { pair: true } => 1,
+            Self::SmallN {
+                simds: 4,
+                pair: false,
+            } => 2,
+            Self::SmallN {
+                simds: 4,
+                pair: true,
+            } => 3,
+            Self::SmallN { pair: false, .. } => 4,
+            Self::SmallN { pair: true, .. } => 5,
+            Self::WideN { pair: false } => 6,
+            Self::WideN { pair: true } => 7,
         }
     }
 
-    fn threads(self) -> usize {
+    fn pair(self) -> bool {
         match self {
-            Self::SmallK => SUB_THREADS as usize,
-            Self::SmallN { simds } => simds as usize * LANES,
+            Self::SmallK { pair } | Self::SmallN { pair, .. } | Self::WideN { pair } => pair,
+        }
+    }
+
+    fn threads(self, m: usize) -> usize {
+        match self {
+            Self::SmallK { .. } => SUB_THREADS as usize,
+            Self::SmallN { simds, .. } => simds as usize * LANES,
+            Self::WideN { .. } if m > 1 => MROW_THREADS as usize,
             Self::WideN { .. } => WIDE_THREADS as usize,
         }
     }
 
-    fn group_bytes(self) -> usize {
+    fn group_bytes(self, m: usize) -> usize {
         match self {
-            Self::SmallN { simds } => 4 * simds.max(4) as usize,
+            Self::SmallN { simds, .. } => 4 * m * simds.max(4) as usize,
             _ => 0,
         }
     }
 
-    fn groups_per_row(self, n: usize) -> usize {
+    fn groups(self, m: usize, n: usize) -> usize {
         match self {
-            Self::SmallK => n.div_ceil((SUB_THREADS / SUB) as usize),
+            Self::SmallK { .. } => n.div_ceil((SUB_THREADS / SUB) as usize),
             Self::SmallN { .. } => n,
+            Self::WideN { .. } if m > 1 => n.div_ceil(MROW_SIMDS as usize),
             Self::WideN { .. } => n.div_ceil((WIDE_SIMDS * WIDE_COLS) as usize),
         }
     }
 
     fn total_threads(self, m: usize, n: usize) -> Option<usize> {
-        self.groups_per_row(n)
-            .checked_mul(m)?
-            .checked_mul(self.threads())
+        self.groups(m, n).checked_mul(self.threads(m))
     }
 
     fn k_step(self) -> usize {
+        let elems = if self.pair() { 2 * WIDE } else { WIDE } as usize;
         match self {
-            Self::SmallK => (SUB * WIDE) as usize,
-            Self::SmallN { simds } => simds as usize * LANES * WIDE as usize,
-            Self::WideN { pair } => LANES * if pair { 2 * WIDE } else { WIDE } as usize,
+            Self::SmallK { .. } => SUB as usize * elems,
+            Self::SmallN { simds, .. } => simds as usize * LANES * elems,
+            Self::WideN { .. } => LANES * elems,
         }
     }
 
     fn shape(self, m: usize, n: usize) -> Shape {
         Shape::Grid {
-            across: self.groups_per_row(n) * m,
+            across: self.groups(m, n),
             down: 1,
-            threads: self.threads(),
+            threads: self.threads(m),
         }
     }
 }
 
-/// Single-column GEMV: sub-warp or cooperative group.
+/// Weight-sharing single-column GEMV across sub-warp, single-SIMD and cooperative modes.
 #[kernel]
 #[allow(clippy::too_many_arguments)]
 fn gemv_col(
@@ -117,78 +139,124 @@ fn gemv_col(
     k: u32,
     #[build] m: usize,
     #[build] simds: u32,
+    #[build] stride: u32,
+    #[build] pair: bool,
     #[build] x_form: &'static dyn Stored,
     #[build] form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
 ) {
-    let mut row = 0u32;
     let mut col = 0u32;
-    let mut s = 0.0f32;
+    let mut tid = 0u32;
     if simds == 0 {
-        let sub_lane = lane() % SUB;
-        let mut blk = gid() / SUB_THREADS;
-        if m > 1 {
-            row = blk % m as u32;
-            blk /= m as u32;
+        tid = lane() % SUB;
+        col = (gid() / SUB_THREADS) * (SUB_THREADS / SUB) + (lid() / SUB);
+    } else {
+        if simds == 1 {
+            tid = lane();
+            col = gid() / LANES as u32;
+        } else {
+            tid = lid();
+            col = gid() / stride;
         }
-        col = blk * (SUB_THREADS / SUB) + (lid() / SUB);
-        if col >= n {
-            return;
+    }
+    if col >= n {
+        return;
+    }
+    let at = col as u64 * k as u64;
+    let mut s = local::<f32>(m);
+    for r in 0..m as u32 {
+        s[r as usize] = 0.0;
+    }
+    if pair {
+        for i in (tid * (2 * WIDE)..k).by(stride * 2 * WIDE) {
+            let c0 = w.load4(at + i as u64);
+            let c1 = w.load4(at + (i + WIDE) as u64);
+            let a0 = c0.x;
+            let a1 = c0.y;
+            let a2 = c0.z;
+            let a3 = c0.w;
+            for r in 0..m as u32 {
+                let v0 = x.load4(r as u64 * k as u64 + i as u64);
+                s[r as usize] += v0.x * a0;
+                s[r as usize] += v0.y * a1;
+                s[r as usize] += v0.z * a2;
+                s[r as usize] += v0.w * a3;
+            }
+            let b0 = c1.x;
+            let b1 = c1.y;
+            let b2 = c1.z;
+            let b3 = c1.w;
+            for r in 0..m as u32 {
+                let v1 = x.load4(r as u64 * k as u64 + (i + WIDE) as u64);
+                s[r as usize] += v1.x * b0;
+                s[r as usize] += v1.y * b1;
+                s[r as usize] += v1.z * b2;
+                s[r as usize] += v1.w * b3;
+            }
         }
-        let at = col as u64 * k as u64;
-        let mut x_base = 0u64;
-        if m > 1 {
-            x_base = row as u64 * k as u64;
-        }
-        for i in (sub_lane * WIDE..k).by(SUB * WIDE).unroll(4) {
+    } else {
+        for i in (tid * WIDE..k).by(stride * WIDE) {
             let c = w.load4(at + i as u64);
-            let v = x.load4(x_base + i as u64);
-            s += v.x * c.x + v.y * c.y + v.z * c.z + v.w * c.w;
+            let a0 = c.x;
+            let a1 = c.y;
+            let a2 = c.z;
+            let a3 = c.w;
+            for r in 0..m as u32 {
+                let v = x.load4(r as u64 * k as u64 + i as u64);
+                s[r as usize] += v.x * a0;
+                s[r as usize] += v.y * a1;
+                s[r as usize] += v.z * a2;
+                s[r as usize] += v.w * a3;
+            }
         }
-        s += shfl_xor(s, 4);
-        s += shfl_xor(s, 2);
-        s += shfl_xor(s, 1);
-        if sub_lane != 0 {
+    }
+    if simds == 0 {
+        for r in 0..m as u32 {
+            let mut acc = s[r as usize];
+            acc += shfl_xor(acc, 4);
+            acc += shfl_xor(acc, 2);
+            acc += shfl_xor(acc, 1);
+            s[r as usize] = acc;
+        }
+        if tid != 0 {
             return;
         }
     } else {
-        let mut smem = shared::<f32>(simds.max(4));
-        let threads = simds * LANES as u32;
-        let mut blk = gid() / threads;
-        if m > 1 {
-            row = blk % m as u32;
-            blk /= m as u32;
-        }
-        col = blk;
-        if col >= n {
-            return;
-        }
-        let at = col as u64 * k as u64;
-        let mut x_base = 0u64;
-        if m > 1 {
-            x_base = row as u64 * k as u64;
-        }
-        for i in (lid() * WIDE..k).by(threads * WIDE).unroll(4) {
-            let c = w.load4(at + i as u64);
-            let v = x.load4(x_base + i as u64);
-            s += v.x * c.x + v.y * c.y + v.z * c.z + v.w * c.w;
-        }
-        s = sum32(s);
-        if lane() == 0 {
-            smem[lid() / LANES as u32] = s;
-        }
-        barrier();
-        if lid() != 0 {
-            return;
-        }
-        s = 0.0f32;
-        for j in 0..simds {
-            s += smem[j];
+        if simds == 1 {
+            for r in 0..m as u32 {
+                let mut v = s[r as usize];
+                v = sum32(v);
+                s[r as usize] = v;
+            }
+            if lane() != 0 {
+                return;
+            }
+        } else {
+            let mut smem = shared::<f32>(m as u32 * simds);
+            let sg = lid() / LANES as u32;
+            for r in 0..m as u32 {
+                let mut v = s[r as usize];
+                v = sum32(v);
+                if lane() == 0 {
+                    smem[r * simds + sg] = v;
+                }
+            }
+            barrier();
+            if lid() != 0 {
+                return;
+            }
+            for r in 0..m as u32 {
+                let mut tot = 0.0f32;
+                for j in 0..simds {
+                    tot += smem[r * simds + j];
+                }
+                s[r as usize] = tot;
+            }
         }
     }
 }
 
-/// 4 columns per SIMD group, reusing `x`.
+/// Single-row wide-N GEMV: 4 columns per SIMD group, reusing `x`.
 #[kernel]
 #[allow(clippy::too_many_arguments)]
 fn gemv_wide_n(
@@ -197,97 +265,53 @@ fn gemv_wide_n(
     #[form(out_form)] out: BufMut<Dyn>,
     n: u32,
     k: u32,
-    #[build] m: usize,
-    #[build] pair: bool,
+    #[build] chunks: u32,
     #[build] x_form: &'static dyn Stored,
     #[build] form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
 ) {
-    let mut row = 0u32;
-    let mut blk = gid() / WIDE_THREADS;
-    if m > 1 {
-        row = blk % m as u32;
-        blk /= m as u32;
-    }
+    let blk = gid() / WIDE_THREADS;
     let simd = blk * WIDE_SIMDS + lid() / LANES as u32;
     let col0 = simd * WIDE_COLS;
     if col0 >= n {
         return;
     }
-    let mut col1 = col0;
-    if col0 + 1 < n {
-        col1 = col0 + 1;
-    }
-    let mut col2 = col0;
-    if col0 + 2 < n {
-        col2 = col0 + 2;
-    }
-    let mut col3 = col0;
-    if col0 + 3 < n {
-        col3 = col0 + 3;
-    }
-    let at0 = col0 as u64 * k as u64;
-    let at1 = col1 as u64 * k as u64;
-    let at2 = col2 as u64 * k as u64;
-    let at3 = col3 as u64 * k as u64;
-    let mut x_base = 0u64;
-    if m > 1 {
-        x_base = row as u64 * k as u64;
-    }
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
-    if pair {
-        // Two contiguous load4s per lane coalesce into 128-bit loads.
-        for i in (lane() * (2 * WIDE)..k)
-            .by(LANES as u32 * 2 * WIDE)
-            .unroll(2)
-        {
-            let v0 = x.load4(x_base + i as u64);
-            let v1 = x.load4(x_base + (i + WIDE) as u64);
-            let w0a = w.load4(at0 + i as u64);
-            let w0b = w.load4(at0 + (i + WIDE) as u64);
-            s0 += v0.x * w0a.x + v0.y * w0a.y + v0.z * w0a.z + v0.w * w0a.w;
-            s0 += v1.x * w0b.x + v1.y * w0b.y + v1.z * w0b.z + v1.w * w0b.w;
-            let w1a = w.load4(at1 + i as u64);
-            let w1b = w.load4(at1 + (i + WIDE) as u64);
-            s1 += v0.x * w1a.x + v0.y * w1a.y + v0.z * w1a.z + v0.w * w1a.w;
-            s1 += v1.x * w1b.x + v1.y * w1b.y + v1.z * w1b.z + v1.w * w1b.w;
-            let w2a = w.load4(at2 + i as u64);
-            let w2b = w.load4(at2 + (i + WIDE) as u64);
-            s2 += v0.x * w2a.x + v0.y * w2a.y + v0.z * w2a.z + v0.w * w2a.w;
-            s2 += v1.x * w2b.x + v1.y * w2b.y + v1.z * w2b.z + v1.w * w2b.w;
-            let w3a = w.load4(at3 + i as u64);
-            let w3b = w.load4(at3 + (i + WIDE) as u64);
-            s3 += v0.x * w3a.x + v0.y * w3a.y + v0.z * w3a.z + v0.w * w3a.w;
-            s3 += v1.x * w3b.x + v1.y * w3b.y + v1.z * w3b.z + v1.w * w3b.w;
+    let mut ats = local::<u64>(WIDE_COLS as usize);
+    let mut vals = local::<f32>(WIDE_COLS as usize);
+    for c in (0..WIDE_COLS).unroll(4) {
+        let mut col = col0 + c;
+        if col >= n {
+            col = col0;
         }
-    } else {
-        for i in (lane() * WIDE..k).by(LANES as u32 * WIDE).unroll(4) {
-            let v = x.load4(x_base + i as u64);
-            let w0 = w.load4(at0 + i as u64);
-            s0 += v.x * w0.x + v.y * w0.y + v.z * w0.z + v.w * w0.w;
-            let w1 = w.load4(at1 + i as u64);
-            s1 += v.x * w1.x + v.y * w1.y + v.z * w1.z + v.w * w1.w;
-            let w2 = w.load4(at2 + i as u64);
-            s2 += v.x * w2.x + v.y * w2.y + v.z * w2.z + v.w * w2.w;
-            let w3 = w.load4(at3 + i as u64);
-            s3 += v.x * w3.x + v.y * w3.y + v.z * w3.z + v.w * w3.w;
+        ats[c as usize] = col as u64 * k as u64;
+        vals[c as usize] = 0.0;
+    }
+    let step = chunks * WIDE;
+    for i in (lane() * step..k).by(LANES as u32 * step).unroll(2) {
+        for p in (0..chunks).unroll(2) {
+            let off = (i + p * WIDE) as u64;
+            let v = x.load4(off);
+            let a0 = v.x;
+            let a1 = v.y;
+            let a2 = v.z;
+            let a3 = v.w;
+            for c in (0..WIDE_COLS).unroll(4) {
+                let wc = w.load4(ats[c as usize] + off);
+                vals[c as usize] += a0 * wc.x;
+                vals[c as usize] += a1 * wc.y;
+                vals[c as usize] += a2 * wc.z;
+                vals[c as usize] += a3 * wc.w;
+            }
         }
     }
-    s0 = sum32(s0);
-    s1 = sum32(s1);
-    s2 = sum32(s2);
-    s3 = sum32(s3);
+    for c in (0..WIDE_COLS).unroll(4) {
+        let mut v = vals[c as usize];
+        v = sum32(v);
+        vals[c as usize] = v;
+    }
     if lane() != 0 {
         return;
     }
-    let mut vals = local::<f32>(WIDE_COLS as usize);
-    vals[0] = s0;
-    vals[1] = s1;
-    vals[2] = s2;
-    vals[3] = s3;
 }
 
 /// Small-batch Metal GEMV across small-K, small-N and wide-N regimes.
@@ -298,12 +322,13 @@ fn gemv_wide_n(
     work = self.product.work(),
     accepts = self.product.accepts(input, form),
     emits = self.product.emits(form),
-    needs = lanes_metal_needs(self.mode),
+    needs = lanes_metal_needs(self.mode, self.product.m),
     order = Order::PerConfig,
     source = self.product.source(self.tree(), "lanes_metal"),
     launches = lanes_metal_launches,
     shape = self.mode.shape(self.product.m, self.product.n),
     load = lanes_metal_load,
+    load_key = self.product.key_with(self.mode.tag()),
     guess = GUESS,
 )]
 pub(crate) struct LanesMetal {
@@ -323,9 +348,16 @@ impl LanesMetal {
         } = self.product;
         let mode = self.mode;
         let build = || match mode {
-            Mode::SmallK => gemv_col_ir(m, 0, x_form, form, out_form),
-            Mode::SmallN { simds } => gemv_col_ir(m, simds, x_form, form, out_form),
-            Mode::WideN { pair } => gemv_wide_n_ir(m, pair, x_form, form, out_form),
+            Mode::SmallK { pair } => gemv_col_ir(m, 0, SUB, pair, x_form, form, out_form),
+            Mode::SmallN { simds, pair } => {
+                gemv_col_ir(m, simds, simds * LANES as u32, pair, x_form, form, out_form)
+            }
+            Mode::WideN { pair } if m > 1 => {
+                gemv_col_ir(m, 1, LANES as u32, pair, x_form, form, out_form)
+            }
+            Mode::WideN { pair } => {
+                gemv_wide_n_ir(if pair { 2 } else { 1 }, x_form, form, out_form)
+            }
         };
         let key: Variant = (
             "lanes_metal",
@@ -338,22 +370,9 @@ impl LanesMetal {
         );
         let mut body = self.product.tree(key, build);
         match mode {
-            Mode::SmallK | Mode::SmallN { .. } => {
-                let at = if m > 1 {
-                    place(Expr::var("row"), Expr::var("col"))
-                } else {
-                    Expr::cast(Ty::U64, Expr::var("col"))
-                };
-                body.stmts
-                    .extend(finish(&self.product.after, Expr::var("s"), at));
-            }
-            Mode::WideN { .. } => {
+            Mode::WideN { .. } if m == 1 => {
                 let col = Expr::bin(BinOp::Add, Expr::var("col0"), Expr::var("c"));
-                let at = if m > 1 {
-                    place(Expr::var("row"), col.clone())
-                } else {
-                    Expr::cast(Ty::U64, col.clone())
-                };
+                let at = Expr::cast(Ty::U64, col.clone());
                 let val = Expr::index(Expr::var("vals"), Expr::var("c"));
                 let then = finish(&self.product.after, val, at);
                 body.stmts.push(Stmt::For {
@@ -369,16 +388,20 @@ impl LanesMetal {
                     }],
                 });
             }
+            _ => {
+                body.stmts
+                    .push(self.product.rows("r", "s", Expr::var("col")));
+            }
         }
         body
     }
 }
 
-fn lanes_metal_needs(mode: Mode) -> Needs {
+fn lanes_metal_needs(mode: Mode, m: usize) -> Needs {
     Needs {
         lanes: LANES,
-        group_bytes: mode.group_bytes(),
-        group_threads: mode.threads(),
+        group_bytes: mode.group_bytes(m),
+        group_threads: mode.threads(m),
         lacks: LACKS,
         ..Needs::default()
     }
@@ -393,35 +416,44 @@ fn lanes_metal_load(k: &LanesMetal, _: usize) -> Option<Load> {
         out_form,
         ..
     } = k.product;
-    let group = k.mode.threads();
+    let group = k.mode.threads(m);
     let threads = k.mode.total_threads(m, n)?;
+    let elems = if k.mode.pair() { 2 * WIDE } else { WIDE } as usize;
     let (trips, flight) = match k.mode {
-        Mode::SmallK => (
-            depth.div_ceil((SUB * WIDE) as usize) as f64,
-            (form.bytes(WIDE as usize) * 4) as f64,
+        Mode::SmallK { .. } => (
+            depth.div_ceil(SUB as usize * elems) as f64,
+            (form.bytes(elems) * 4) as f64,
         ),
-        Mode::SmallN { simds } => (
-            depth.div_ceil(simds as usize * LANES * WIDE as usize) as f64,
-            (form.bytes(WIDE as usize) * 4) as f64,
+        Mode::SmallN { simds, .. } => (
+            depth.div_ceil(simds as usize * LANES * elems) as f64,
+            (form.bytes(elems) * 4) as f64,
         ),
-        Mode::WideN { pair } => {
-            let elems = if pair { 2 * WIDE } else { WIDE } as usize;
-            let cols = WIDE_COLS as usize;
+        Mode::WideN { .. } => {
+            let cols = if m == 1 { WIDE_COLS as usize } else { 1 };
             (
                 depth.div_ceil(LANES * elems) as f64,
                 (form.bytes(elems) * cols * 2) as f64,
             )
         }
     };
+    let mut trip = k.tree().trip();
+    // Hardware bf16 loads overlap `m` rows with cached `x`.
+    trip.decode = 0.0;
+    if m > 1 {
+        trip.float /= m as f64;
+        trip.loads = if k.mode.pair() { 2.0 } else { 1.0 };
+        trip.width = form.bytes(WIDE as usize) as f64;
+        trip.fresh = 1.0;
+    }
     Some(Load {
         threads,
         group,
         trips,
-        trip: k.tree().trip(),
+        trip,
         reads: k.product.read_bytes(),
         written: out_form.bytes(m * n) as f64,
         flight,
-        group_bytes: k.mode.group_bytes() as f64,
+        group_bytes: k.mode.group_bytes(m) as f64,
     })
 }
 
@@ -431,15 +463,14 @@ fn lanes_metal_launches(k: &LanesMetal, step: &Step) -> Vec<Launch> {
 }
 
 fn pick_mode(n: usize, k: usize) -> Mode {
+    let pair = k.is_multiple_of((2 * WIDE) as usize);
     if k <= SMALL_K {
-        Mode::SmallK
+        Mode::SmallK { pair }
     } else if n <= SMALL_N {
-        let simds = if n <= 128 { 8 } else { 2 };
-        Mode::SmallN { simds }
+        let simds = if n <= 128 { 8 } else { 4 };
+        Mode::SmallN { simds, pair }
     } else {
-        Mode::WideN {
-            pair: k.is_multiple_of((2 * WIDE) as usize),
-        }
+        Mode::WideN { pair }
     }
 }
 

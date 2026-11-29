@@ -11,7 +11,7 @@ mod tiled;
 mod turned;
 
 pub use dense::{Dense, launch_args};
-pub use product::{Product, Variant, place};
+pub use product::{Product, Variant};
 pub use site::{
     Epi, MatmulBase, MmDims, check_mm_base, check_mm_base_with, gemv_epilogue, is_io,
     match_cuda_site, match_epi_site, match_mm_site,
