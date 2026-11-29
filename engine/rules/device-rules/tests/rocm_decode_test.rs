@@ -1,9 +1,9 @@
-//! Selection and ROCm GPU parity tests for `rocm_decode_sunk`.
+//! Selection and GPU parity tests for split-K sunk decode attention.
 
 use tessera_attention as _;
 
 mod common;
-use tessera_device_rules::rocm_decode_source;
+use tessera_device_rules::{cuda_decode_source, rocm_decode_source};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
@@ -31,19 +31,19 @@ struct Case {
     fused_rel: bool,
 }
 
-fn rocm_platform(arch: &str) -> Platform {
+fn test_platform(backend: &'static str, arch: &str, group_bytes: usize) -> Platform {
     Platform::new(Asked {
-        backend: "rocm",
+        backend,
         arch: arch.into(),
         name: arch.into(),
         driver: String::new(),
         limits: Limits {
-            group_bytes: 64 * 1024,
+            group_bytes,
             ..Limits::assumed()
         },
-        units: 40,
-        bandwidth: 256e9,
-        integrated: true,
+        units: if backend == "cuda" { 188 } else { 40 },
+        bandwidth: if backend == "cuda" { 1792e9 } else { 256e9 },
+        integrated: backend != "cuda",
         memory: 64 << 30,
     })
 }
@@ -159,9 +159,8 @@ fn rocm_decode_entries() {
     }
 }
 
-#[test]
-fn rocm_decode_selection() {
-    let dev = Device::guess(&Settings::default()).on(rocm_platform("gfx1151"));
+fn check_selection(platform: Platform, prefix: &str) {
+    let dev = Device::guess(&Settings::default()).on(platform);
     let base = Case {
         seqs: 2,
         ctx: 128,
@@ -173,10 +172,10 @@ fn rocm_decode_selection() {
         rel_win: 1024,
         fused_rel: true,
     };
-    // Short context -> single-launch rocm_decode_sunk + fused rel_proj.
+    // Short context -> single-launch decode_sunk + fused rel_proj.
     let plan = lower(&decode_graph(base), 0, &[(Context, 64), (Rows, 1)], &dev).unwrap();
     assert_eq!(plan.steps.len(), 1, "expected fused single step");
-    assert_eq!(plan.steps[0].kernel.name(), "rocm_decode_sunk");
+    assert_eq!(plan.steps[0].kernel.name(), format!("{prefix}_sunk"));
 
     // Long context -> split-K + merge, still absorbing rel_proj.
     let g_long = decode_graph(Case {
@@ -187,8 +186,8 @@ fn rocm_decode_selection() {
     for rows in [1u64, 2, 4] {
         let p = lower(&g_long, 0, &[(Context, 1024), (Rows, rows)], &dev).unwrap();
         assert_eq!(p.steps.len(), 2, "rows={rows}: expected split + merge");
-        assert_eq!(p.steps[0].kernel.name(), "rocm_decode_split");
-        assert_eq!(p.steps[1].kernel.name(), "rocm_decode_merge");
+        assert_eq!(p.steps[0].kernel.name(), format!("{prefix}_split"));
+        assert_eq!(p.steps[1].kernel.name(), format!("{prefix}_merge"));
     }
 
     // Prefill rows >= 16 must not pick decode rule.
@@ -202,8 +201,8 @@ fn rocm_decode_selection() {
     assert!(
         p_pf.steps
             .iter()
-            .all(|s| !s.kernel.name().starts_with("rocm_decode_")),
-        "prefill should not pick rocm_decode"
+            .all(|s| !s.kernel.name().starts_with(prefix)),
+        "prefill should not pick {prefix}"
     );
 
     // Unfused rel_bias and width=64/256 cases must also beat listed_attend.
@@ -225,7 +224,7 @@ fn rocm_decode_selection() {
         });
         let p = lower(&g, 0, &[(Context, ctx), (Rows, rows)], &dev).unwrap();
         assert!(
-            p.steps[0].kernel.name().starts_with("rocm_decode_"),
+            p.steps[0].kernel.name().starts_with(prefix),
             "w={width} ctx={ctx}: got {}",
             p.steps[0].kernel.name()
         );
@@ -236,20 +235,43 @@ fn rocm_decode_selection() {
         let gk = common::kept_graph(mask, 512, 16);
         let pk = lower(&gk, 0, &[(Context, 512), (Rows, 1)], &dev).unwrap();
         assert!(
-            pk.steps
-                .iter()
-                .any(|s| s.kernel.name().starts_with("rocm_decode_")),
-            "mask={mask:?}: expected rocm_decode on kept KV"
+            pk.steps.iter().any(|s| s.kernel.name().starts_with(prefix)),
+            "mask={mask:?}: expected {prefix} on kept KV"
         );
     }
 }
 
 #[test]
-fn rocm_decode_parity() {
-    if picked() != Some(Backend::Rocm) {
+fn cuda_decode_entries() {
+    let src = cuda_decode_source();
+    for entry in [
+        "rocm_dec_sunk_64_f32",
+        "rocm_dec_sunk_64_bf16",
+        "rocm_dec_sunk_128_f32",
+        "rocm_dec_sunk_128_bf16",
+        "rocm_dec_sunk_256_f32",
+        "rocm_dec_sunk_256_bf16",
+        "rocm_dec_merge",
+    ] {
+        assert!(src.contains(entry), "missing {entry}");
+    }
+}
+
+#[test]
+fn cuda_decode_selection() {
+    check_selection(test_platform("cuda", "sm_120", 48 * 1024), "cuda_decode");
+}
+
+#[test]
+fn rocm_decode_selection() {
+    check_selection(test_platform("rocm", "gfx1151", 64 * 1024), "rocm_decode");
+}
+
+fn check_gpu_parity(backend: Backend, prefix: &str) {
+    if picked() != Some(backend) {
         return;
     }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)) else {
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(backend)) else {
         return;
     };
     let probe_case = Case {
@@ -309,7 +331,7 @@ fn rocm_decode_parity() {
         let g = decode_graph(c);
         let plan = lower(&g, 0, &[(Context, c.ctx), (Rows, rows as u64)], &dev).unwrap();
         assert!(
-            plan.steps[0].kernel.name().starts_with("rocm_decode_"),
+            plan.steps[0].kernel.name().starts_with(prefix),
             "unexpected kernel {}",
             plan.steps[0].kernel.name()
         );
@@ -376,4 +398,14 @@ fn rocm_decode_parity() {
             assert!(diff < 1e-4, "kept {mask:?} step={step}: diff={diff:.3e}");
         }
     }
+}
+
+#[test]
+fn cuda_decode_parity() {
+    check_gpu_parity(Backend::Cuda, "cuda_decode_");
+}
+
+#[test]
+fn rocm_decode_parity() {
+    check_gpu_parity(Backend::Rocm, "rocm_decode_");
 }

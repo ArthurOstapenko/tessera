@@ -1,7 +1,7 @@
-//! Native ROCm wave32 fused MoE router and small-width top-k rule.
+//! Wave32 fused MoE router and small-width top-k rule.
 
 use std::sync::OnceLock;
-use tessera_device::{Backend, ROCM_LACKS, f32_only, flatten_for, rocm_rule};
+use tessera_device::{Backend, cuda_rule, f32_only, flatten_for, needs, rocm_rule};
 use tessera_graph::{Op, Order, Select, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
@@ -15,6 +15,11 @@ const WAVE_MAX_WIDTH: usize = 256;
 const TOPK_MAX_WIDTH: usize = 2048;
 const WAVE_SMEM: usize = MAX_K * 4;
 const WIDE_SMEM: usize = (8 + MAX_K) * 8;
+
+pub fn cuda_route_source() -> &'static str {
+    static CUDA: OnceLock<&'static str> = OnceLock::new();
+    CUDA.get_or_init(|| flatten_for(Backend::Cuda, "rocm_route.kernel", KERNEL))
+}
 
 pub fn rocm_route_source() -> &'static str {
     static ROCM: OnceLock<&'static str> = OnceLock::new();
@@ -33,6 +38,7 @@ struct RouteSpec {
     route_mode: bool,
     write_ids: bool,
     route_scale: f32,
+    cuda: bool,
 }
 
 impl RouteSpec {
@@ -59,11 +65,28 @@ impl RouteSpec {
             WIDE_SMEM
         }
     }
+
+    fn kernel_name(&self) -> &'static str {
+        match (self.cuda, self.route_mode) {
+            (true, true) => "cuda_moe_route",
+            (true, false) => "cuda_topk_small",
+            (false, true) => "rocm_moe_route",
+            (false, false) => "rocm_topk_small",
+        }
+    }
+
+    fn source(&self) -> Source {
+        if self.cuda {
+            Source::cuda(cuda_route_source(), self.entry())
+        } else {
+            Source::rocm(rocm_route_source(), self.entry())
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.0.route_mode { "rocm_moe_route" } else { "rocm_topk_small" },
+    name = self.0.kernel_name(),
     sizes = [self.0.rows, self.0.width, self.0.k],
     work = self.0.rows * self.0.width * self.0.k,
     guess = GUESS * 0.25,
@@ -71,7 +94,7 @@ impl RouteSpec {
     emits = route_emits,
     needs = route_needs(&self.0),
     order = Order::PerConfig,
-    source = Source::rocm(rocm_route_source(), self.0.entry()),
+    source = self.0.source(),
     launches = route_launches,
     load = route_load,
     load_key = load_key((
@@ -82,11 +105,12 @@ impl RouteSpec {
         self.0.bias_bf16,
         self.0.route_mode,
         self.0.write_ids,
+        self.0.cuda,
     )),
 )]
-struct RocmRoute(RouteSpec);
+struct DeviceRoute(RouteSpec);
 
-fn route_accepts(k: &RocmRoute, input: usize, form: &dyn Stored) -> bool {
+fn route_accepts(k: &DeviceRoute, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form.name() == F32_FORM.name(),
         1 if k.0.has_bias => {
@@ -101,7 +125,7 @@ fn route_accepts(k: &RocmRoute, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn route_emits(k: &RocmRoute, form: &dyn Stored) -> bool {
+fn route_emits(k: &DeviceRoute, form: &dyn Stored) -> bool {
     if k.0.route_mode {
         f32_only(k, form)
     } else {
@@ -110,17 +134,11 @@ fn route_emits(k: &RocmRoute, form: &dyn Stored) -> bool {
 }
 
 fn route_needs(s: &RouteSpec) -> Needs {
-    Needs {
-        lanes: 32,
-        group_bytes: s.smem(),
-        group_threads: s.threads(),
-        compiler: true,
-        lacks: ROCM_LACKS,
-        ..Needs::default()
-    }
+    let backend = if s.cuda { Backend::Cuda } else { Backend::Rocm };
+    needs(backend, s.smem(), s.threads())
 }
 
-fn route_load(k: &RocmRoute, _: usize) -> Option<Load> {
+fn route_load(k: &DeviceRoute, _: usize) -> Option<Load> {
     let s = &k.0;
     let threads = s.threads();
     let trips = if s.width <= WAVE_MAX_WIDTH {
@@ -146,7 +164,7 @@ fn route_load(k: &RocmRoute, _: usize) -> Option<Load> {
     })
 }
 
-fn route_launches(k: &RocmRoute, step: &Step) -> Vec<Launch> {
+fn route_launches(k: &DeviceRoute, step: &Step) -> Vec<Launch> {
     let s = &k.0;
     let bias = if s.has_bias {
         step.read(1)
@@ -214,7 +232,7 @@ fn match_bias(tree: &Tree, top_x: T, scores: T, width: usize) -> Option<Option<(
 }
 
 /// Matches `[Scale(s)] -> UnitSum -> Take(scores, TopK(scores [+ bias]))`.
-fn match_fused_route(tree: &Tree, at: T) -> Option<Draft> {
+fn match_fused_route(tree: &Tree, at: T, cuda: bool) -> Option<Draft> {
     let node = tree.node(at);
     if node.form.name() != F32_FORM.name() {
         return None;
@@ -276,16 +294,17 @@ fn match_fused_route(tree: &Tree, at: T) -> Option<Draft> {
         route_mode: true,
         write_ids,
         route_scale,
+        cuda,
     };
-    let mut draft = Draft::new(RocmRoute(spec), reads, top.rows * top.k);
+    let mut draft = Draft::new(DeviceRoute(spec), reads, top.rows * top.k);
     if write_ids {
         draft = draft.also(ids, top.rows * top.k);
     }
     Some(draft)
 }
 
-fn check_route(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    if let Some(draft) = match_fused_route(tree, at) {
+fn check_route_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>, String>> {
+    if let Some(draft) = match_fused_route(tree, at, cuda) {
         return Some(Ok(vec![draft]));
     }
     let top: sites::Top = tree.site(at)?;
@@ -299,7 +318,7 @@ fn check_route(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         )));
     }
     if tree.node(top.x).form.name() != F32_FORM.name() {
-        return Some(Err("rocm_route requires f32 input".into()));
+        return Some(Err("route requires f32 input".into()));
     }
     let spec = RouteSpec {
         rows: top.rows,
@@ -312,12 +331,22 @@ fn check_route(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         route_mode: false,
         write_ids: true,
         route_scale: 1.0,
+        cuda,
     };
     Some(Ok(vec![Draft::new(
-        RocmRoute(spec),
+        DeviceRoute(spec),
         [top.x],
         top.rows * top.k,
     )]))
 }
 
-rocm_rule!("rocm_route", check = check_route);
+fn check_route_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_route_for(tree, at, true)
+}
+
+fn check_route_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_route_for(tree, at, false)
+}
+
+cuda_rule!("cuda_route", check = check_route_cuda);
+rocm_rule!("rocm_route", check = check_route_rocm);

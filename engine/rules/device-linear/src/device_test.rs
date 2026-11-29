@@ -225,6 +225,9 @@ fn linear_mm_entries() {
         "DTR_DEF(dtr_k4_t4,",
         "DTR_GEN_DEF(dtr_gen4,",
         "dtr_reduce(",
+        "PTR_PMCGX_DEF(ptr_k3_pmcgx_t,",
+        "PTR_PMCGX_DEF(ptr_k4_pmcgx_t,",
+        "ptr_pmcgx_t(",
         "ptr_gen(",
     ] {
         assert!(trellis_source().contains(entry), "missing {entry}");

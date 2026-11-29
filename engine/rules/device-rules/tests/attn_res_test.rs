@@ -1,9 +1,9 @@
-//! Lowering selection and ROCm GPU parity tests for fused `attn_res`.
+//! Lowering selection and CUDA/ROCm GPU parity tests for fused `attn_res`.
 
 use tessera_device_rules as _;
 use tessera_kernels as _;
 
-use tessera_device_rules::attn_res_rocm_source;
+use tessera_device_rules::{attn_res_cuda_source, attn_res_rocm_source};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
@@ -225,12 +225,25 @@ fn rocm_platform(lanes: usize) -> Platform {
     })
 }
 
-#[test]
-fn rocm_attn_res_selection() {
-    let src = attn_res_rocm_source();
-    assert!(src.contains("attn_res_rocm_n1"));
-    assert!(src.contains("attn_res_rocm_n3"));
-    let rdna = rocm_platform(32);
+fn cuda_platform() -> Platform {
+    Platform::new(Asked {
+        backend: "cuda",
+        arch: "sm_120".into(),
+        name: "NVIDIA RTX PRO 6000".into(),
+        driver: String::new(),
+        limits: Limits {
+            lanes: 32,
+            group_bytes: 48 * 1024,
+            ..Limits::assumed()
+        },
+        units: 188,
+        bandwidth: 1792e9,
+        integrated: false,
+        memory: 96 << 30,
+    })
+}
+
+fn check_selection(platform: Platform, prefix: &str) {
     for (q_form, rms_last, queries, prev, width, m) in [
         (BF16_FORM, true, 1u64, 4u64, 2304u64, 1u64),
         (BF16_FORM, true, 3, 6, 2304, 4),
@@ -239,13 +252,13 @@ fn rocm_attn_res_selection() {
     ] {
         let g = attn_res_graph(prev, width, queries, rms_last);
         let dev = Device::guess(&Settings::default())
-            .on(rdna.clone())
+            .on(platform.clone())
             .pinned(Pins::default().pin("q", q_form));
         let p = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let want = if queries == 3 {
-            "attn_res_rocm_n3"
+            format!("{prefix}_n3")
         } else {
-            "attn_res_rocm"
+            prefix.to_string()
         };
         assert_eq!(
             p.steps.len(),
@@ -256,6 +269,22 @@ fn rocm_attn_res_selection() {
         assert_eq!(p.steps[0].kernel.name(), want);
         assert!(!explain(&g, 0, &[(Rows, m)], &dev).unwrap().has_fallbacks());
     }
+}
+
+#[test]
+fn cuda_attn_res_selection() {
+    let src = attn_res_cuda_source();
+    assert!(src.contains("attn_res_rocm_n1"));
+    assert!(src.contains("attn_res_rocm_n3"));
+    check_selection(cuda_platform(), "attn_res_cuda");
+}
+
+#[test]
+fn rocm_attn_res_selection() {
+    let src = attn_res_rocm_source();
+    assert!(src.contains("attn_res_rocm_n1"));
+    assert!(src.contains("attn_res_rocm_n3"));
+    check_selection(rocm_platform(32), "attn_res_rocm");
     // Wave64 CDNA skips wave32 ROCm rule.
     let cdna_dev = Device::default()
         .on(rocm_platform(64))
@@ -272,12 +301,11 @@ fn rocm_attn_res_selection() {
     ));
 }
 
-#[test]
-fn rocm_attn_res_parity() {
-    if picked() != Some(Backend::Rocm) {
+fn check_gpu_parity(backend: Backend, prefix: &str) {
+    if picked() != Some(backend) {
         return;
     }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)) else {
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(backend)) else {
         return;
     };
     let probe_g = attn_res_graph(1, 256, 1, true);
@@ -302,7 +330,7 @@ fn rocm_attn_res_parity() {
             .pinned(Pins::default().pin("q", q_form));
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         assert_eq!(plan.steps.len(), 1);
-        assert!(plan.steps[0].kernel.name().starts_with("attn_res_rocm"));
+        assert!(plan.steps[0].kernel.name().starts_with(prefix));
         let j = Tensor::f32(
             vec![m as usize, (prev * width) as usize],
             (0..(m * prev * width) as usize)
@@ -333,4 +361,14 @@ fn rocm_attn_res_parity() {
             "q={queries} prev={prev} w={width} m={m} rms={rms_last}: cos={cos} diff={diff}"
         );
     }
+}
+
+#[test]
+fn cuda_attn_res_parity() {
+    check_gpu_parity(Backend::Cuda, "attn_res_cuda");
+}
+
+#[test]
+fn rocm_attn_res_parity() {
+    check_gpu_parity(Backend::Rocm, "attn_res_rocm");
 }

@@ -13,18 +13,6 @@ TESSERA_FN float f16_to_f32(u16 h) {
     return static_cast<float>(__builtin_bit_cast(_Float16, h));
 }
 
-TESSERA_FN float apply_gemv_act(float v, u32 mode, float a, float b, const float* other, u32 row) {
-    if (mode == 1u) {
-        float t = a * v;
-        return t / (1.0f + expf(-t));
-    }
-    if (mode == 2u) return b / (1.0f + expf(-(a * v)));
-    if (mode == 3u) return tanhf(a * v);
-    if (mode == 4u) return (1.0f / (1.0f + expf(-v))) * other[row];
-    if (mode == 5u) return tanhf(v) * other[row];
-    return v;
-}
-
 TESSERA_FN float dot8_bf16(uint4 wv, const float* xp) {
     float wf[8];
     unpack8_bf16(wv, wf);
@@ -123,7 +111,7 @@ TESSERA_FN void gemv_bf16_narrow_run(const float* x, const u16* w, const float* 
         float total = 0.0f;
 #pragma unroll
         for (u32 i = 0u; i < NW; i++) total += partial[i];
-        y[row] = apply_gemv_act(total, mode, a, b, other, row);
+        y[row] = dl_gemv_act(total, mode, a, b, other, row);
     }
 }
 
@@ -153,7 +141,7 @@ extern "C" __global__ __launch_bounds__(64) void rocm_gemv_bf16(
 #pragma unroll
         for (u32 r = 0u; r < 4u; r++) {
             float v = wave_sum(s[r]);
-            if (lane == 0u && r < cnt) y[r0 + r] = apply_gemv_act(v, mode, a, b, other, r0 + r);
+            if (lane == 0u && r < cnt) y[r0 + r] = dl_gemv_act(v, mode, a, b, other, r0 + r);
         }
     }
 }

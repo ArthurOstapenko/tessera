@@ -5,12 +5,9 @@ use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Stage};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
-    Arg, Backend, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape,
-    Step, T, Term, Tree, source,
+    Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape, Step, T,
+    Term, Tree, source,
 };
-
-/// One thread per row suits Metal and ROCm.
-const LACKS: &[Backend] = &[Backend::Cuda];
 
 /// Fewer rows scan as fast per slot.
 const SPAN_ROWS: usize = 32;
@@ -376,11 +373,8 @@ impl ConvRows {
     }
 }
 
-fn rows_needs(k: &ConvRows) -> Needs {
-    Needs {
-        lacks: if k.span { LACKS } else { &[] },
-        ..Needs::default()
-    }
+fn rows_needs(_: &ConvRows) -> Needs {
+    Needs::default()
 }
 
 fn rows_accepts(k: &ConvRows, input: usize, form: &dyn Stored) -> bool {

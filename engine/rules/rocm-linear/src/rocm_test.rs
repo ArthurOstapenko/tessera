@@ -4,8 +4,7 @@ use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Entry, EntryKind, F16, Graph, NodeId, Op, Output, PathSeg, Port,
-    Role, Row, Select, Shape, Stage, TensorType, View,
+    Act, DType, Dim, DimExpr, F16, Graph, NodeId, Op, PathSeg, Row, Select, Stage, TensorType,
 };
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
@@ -206,113 +205,7 @@ pub(crate) fn rotated_matmul(
     row_stage(g, Stage::Mul, vec![yr, sv_p], out_ty)
 }
 
-pub(crate) fn picked_trellis_graph(dims: [u64; 4], turned: bool, repeat: bool, post: u32) -> Graph {
-    let [experts, top_k, inp, out] = dims;
-    let mut g = Graph::new(vec![Dim::bounded(Rows, 2048)]);
-    let row = DimExpr::from(Rows);
-    let tk = DimExpr::Const(top_k);
-    let k_d = DimExpr::Const(inp);
-    let n_d = DimExpr::Const(out);
-    let x_ty = if repeat {
-        TensorType::new(vec![row.clone(), k_d.clone()], DType::F32)
-    } else {
-        TensorType::new(vec![row.clone(), tk.clone(), k_d.clone()], DType::F32)
-    };
-    let ids_ty = TensorType::new(vec![row.clone(), tk.clone()], DType::U32);
-    let mut inputs = vec![
-        Port {
-            role: Role::Logits,
-            ty: x_ty.clone(),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: ids_ty.clone(),
-        },
-    ];
-    let x_in = push_node(&mut g, Op::Input { entry: 0, port: 0 }, Vec::new(), x_ty);
-    let ids_in = push_node(&mut g, Op::Input { entry: 0, port: 1 }, Vec::new(), ids_ty);
-    let x_exp = if repeat && turned {
-        let rsh = push_node(
-            &mut g,
-            Op::View(View::Reshape(Shape(vec![
-                row.clone(),
-                DimExpr::Const(1),
-                k_d.clone(),
-            ]))),
-            vec![x_in],
-            TensorType::new(
-                vec![row.clone(), DimExpr::Const(1), k_d.clone()],
-                DType::F32,
-            ),
-        );
-        push_node(
-            &mut g,
-            Op::View(View::Expand {
-                axis: 1,
-                to: tk.clone(),
-            }),
-            vec![rsh],
-            TensorType::new(vec![row.clone(), tk.clone(), k_d.clone()], DType::F32),
-        )
-    } else {
-        x_in
-    };
-    let out_ty = TensorType::new(vec![row.clone(), tk.clone(), n_d.clone()], DType::F32);
-    let mut cur = if turned {
-        rotated_matmul(&mut g, x_exp, ids_in, "", dims)
-    } else {
-        let ex = DimExpr::Const(experts);
-        let w = add_weight(&mut g, "w", vec![ex, n_d.clone(), k_d.clone()]);
-        let w_pick = push_node(
-            &mut g,
-            Op::Select(Select::Gather),
-            vec![w, ids_in],
-            TensorType::new(vec![row, tk, n_d.clone(), k_d], DType::F32),
-        );
-        push_node(&mut g, Op::Matmul, vec![x_exp, w_pick], out_ty.clone())
-    };
-    if post == 1 {
-        let s_out = add_weight(&mut g, "signs_out", vec![n_d]);
-        cur = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Mul])),
-            vec![cur, s_out],
-            out_ty,
-        );
-    } else if post == 2 {
-        inputs.push(Port {
-            role: Role::Logits,
-            ty: out_ty.clone(),
-        });
-        let extra = push_node(
-            &mut g,
-            Op::Input { entry: 0, port: 2 },
-            Vec::new(),
-            out_ty.clone(),
-        );
-        let act = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Act(Act::Silu)])),
-            vec![cur],
-            out_ty.clone(),
-        );
-        cur = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Mul])),
-            vec![act, extra],
-            out_ty,
-        );
-    }
-    g.entries.push(Entry {
-        kind: EntryKind::Forward,
-        inputs,
-        outputs: vec![Output {
-            role: Role::Logits,
-            node: cur,
-        }],
-    });
-    g
-}
+pub(crate) use tessera_testkit::graphs::picked_trellis as picked_trellis_graph;
 
 #[test]
 fn rocm_rdna3_selection() {

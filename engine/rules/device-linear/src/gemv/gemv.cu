@@ -59,27 +59,21 @@ static __device__ __forceinline__ float fg_dot8_bf16(const trellis::x_t* x, cons
     return fg_warp_sum(acc);
 }
 
-static __device__ __forceinline__ float fg_gemv_act(float s, u32 mode, float a, float b) {
-    if (mode == 1u) return epi::silu(s * a);
-    if (mode == 2u) return (1.0f / (1.0f + expf(-(s * a)))) * b;
-    return s;
-}
-
 // Streaming 8-BF16 decode GEMV, one warp per output row.
 extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) void tessera_gemv_bf16(
-    const trellis::x_t* x, const u16* w, trellis::y_t* out, u32 n, u32 k, u32 mode, float a,
-    float b) {
+    const trellis::x_t* x, const u16* w, const float* other, trellis::y_t* out, u32 n, u32 k,
+    u32 mode, float a, float b) {
     u32 row = blockIdx.x * GEMV_BF16_WARPS + (threadIdx.x >> 5);
     if (row >= n) return;
     u32 lane = threadIdx.x & 31u;
     float s = fg_dot8_bf16(x, w + u64(row) * k, k, lane);
-    if (lane == 0u) trellis::store_y(out, row, fg_gemv_act(s, mode, a, b));
+    if (lane == 0u) trellis::store_y(out, row, dl_gemv_act(s, mode, a, b, other, row));
 }
 
 // Streaming 8-BF16 narrow decode GEMV, one block per output row.
 extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) void tessera_gemv_bf16_narrow(
-    const trellis::x_t* x, const u16* w, trellis::y_t* out, u32 n, u32 k, u32 mode, float a,
-    float b) {
+    const trellis::x_t* x, const u16* w, const float* other, trellis::y_t* out, u32 n, u32 k,
+    u32 mode, float a, float b) {
     __shared__ float part[GEMV_BF16_WARPS];
     u32 row = blockIdx.x;
     if (row >= n) return;
@@ -94,7 +88,7 @@ extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) voi
         float s = 0.0f;
 #pragma unroll
         for (u32 wi = 0u; wi < GEMV_BF16_WARPS; wi++) s += part[wi];
-        trellis::store_y(out, row, fg_gemv_act(s, mode, a, b));
+        trellis::store_y(out, row, dl_gemv_act(s, mode, a, b, other, row));
     }
 }
 

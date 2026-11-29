@@ -1,6 +1,6 @@
-//! Selection and ROCm GPU parity tests for `rocm_route`.
+//! Selection and GPU parity tests for wave32 MoE router.
 
-use tessera_device_rules::rocm_route_source;
+use tessera_device_rules::{cuda_route_source, rocm_route_source};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Rows, TopK};
@@ -64,6 +64,14 @@ fn topk_graph(width: u64, k: u64) -> Graph {
 }
 
 #[test]
+fn cuda_route_entries() {
+    let src = cuda_route_source();
+    for entry in ["rocm_route_wave", "rocm_route_wide"] {
+        assert!(src.contains(entry), "missing {entry}");
+    }
+}
+
+#[test]
 fn rocm_route_entries() {
     let src = rocm_route_source();
     for entry in ["rocm_route_wave", "rocm_route_wide"] {
@@ -71,18 +79,19 @@ fn rocm_route_entries() {
     }
 }
 
-#[test]
-fn rocm_route_selection() {
+fn check_selection(backend: &str, arch: &str, prefix: &str) {
     let mut plat = Platform::assumed(Limits {
-        group_bytes: 64 * 1024,
+        group_bytes: if backend == "cuda" { 48 } else { 64 } * 1024,
         ..Limits::assumed()
     });
-    plat.backend = "rocm".into();
-    plat.arch = "gfx1151".into();
-    plat.name = "gfx1151".into();
-    plat.units = 40;
+    plat.backend = backend.into();
+    plat.arch = arch.into();
+    plat.name = arch.into();
+    plat.units = if backend == "cuda" { 188 } else { 40 };
     let dev = Device::guess(&Settings::default()).on(plat);
     let dev_bf16 = dev.clone().pinned(Pins::all(BF16_FORM));
+    let route_name = format!("{prefix}_moe_route");
+    let topk_name = format!("{prefix}_topk_small");
 
     // Fused biased and unbiased routers collapse to one step.
     for (width, k, bias, scale, rows, use_bf16) in [
@@ -96,30 +105,37 @@ fn rocm_route_selection() {
         let d = if use_bf16 { &dev_bf16 } else { &dev };
         let plan = lower(&g, 0, &[(Rows, rows)], d).unwrap();
         assert_eq!(plan.steps.len(), 1, "w={width} k={k} rows={rows}");
-        assert_eq!(plan.steps[0].kernel.name(), "rocm_moe_route");
+        assert_eq!(plan.steps[0].kernel.name(), route_name);
     }
 
-    // Standalone small-width top_k picks rocm_topk_small, wide declines.
+    // Standalone small-width top_k picks wave top-k, wide declines.
     for (width, k) in [(128u64, 8u64), (512, 16)] {
         let plan = lower(&topk_graph(width, k), 0, &[(Rows, 4)], &dev).unwrap();
         assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].kernel.name(), "rocm_topk_small");
+        assert_eq!(plan.steps[0].kernel.name(), topk_name);
     }
     let big = lower(&topk_graph(4096, 8), 0, &[(Rows, 2)], &dev).unwrap();
     assert!(
-        big.steps
-            .iter()
-            .all(|s| s.kernel.name() != "rocm_topk_small"),
-        "width=4096 must not pick rocm_topk_small"
+        big.steps.iter().all(|s| s.kernel.name() != topk_name),
+        "width=4096 must not pick {topk_name}"
     );
 }
 
 #[test]
-fn rocm_route_parity() {
-    if picked() != Some(Backend::Rocm) {
+fn cuda_route_selection() {
+    check_selection("cuda", "sm_120", "cuda");
+}
+
+#[test]
+fn rocm_route_selection() {
+    check_selection("rocm", "gfx1151", "rocm");
+}
+
+fn check_gpu_parity(backend: Backend, prefix: &str) {
+    if picked() != Some(backend) {
         return;
     }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)) else {
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(backend)) else {
         return;
     };
     let probe = lower(
@@ -133,6 +149,8 @@ fn rocm_route_parity() {
     let dev = Device::guess(&settings).on(platform);
     let dev_bf16 = dev.clone().pinned(Pins::all(BF16_FORM));
     let mut rng = Noise(7331);
+    let route_name = format!("{prefix}_moe_route");
+    let topk_name = format!("{prefix}_topk_small");
 
     for (rows, width, k, bias, scale, use_bf16) in [
         (1usize, 128usize, 8usize, true, 8.0f32, false),
@@ -145,7 +163,7 @@ fn rocm_route_parity() {
         let d = if use_bf16 { &dev_bf16 } else { &dev };
         let plan = lower(&g, 0, &[(Rows, rows as u64)], d).unwrap();
         assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].kernel.name(), "rocm_moe_route");
+        assert_eq!(plan.steps[0].kernel.name(), route_name);
 
         let mut sc: Vec<f32> = (0..rows * width)
             .map(|_| 0.1 + 0.8 * rng.draw().abs())
@@ -191,7 +209,7 @@ fn rocm_route_parity() {
         let g = topk_graph(width as u64, k as u64);
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].kernel.name(), "rocm_topk_small");
+        assert_eq!(plan.steps[0].kernel.name(), topk_name);
 
         let mut sc: Vec<f32> = (0..rows * width).map(|_| rng.draw()).collect();
         sc[0] = 1.0;
@@ -210,4 +228,14 @@ fn rocm_route_parity() {
             "topk w={width} k={k} mismatch"
         );
     }
+}
+
+#[test]
+fn cuda_route_parity() {
+    check_gpu_parity(Backend::Cuda, "cuda");
+}
+
+#[test]
+fn rocm_route_parity() {
+    check_gpu_parity(Backend::Rocm, "rocm");
 }

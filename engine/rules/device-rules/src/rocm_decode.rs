@@ -1,7 +1,7 @@
-//! Native ROCm GQA-shared split-K decode attention with sinks and bias.
+//! GQA-shared split-K decode attention with sinks and bias.
 
 use std::sync::OnceLock;
-use tessera_device::{Backend, ROCM_LACKS, f32_only, flatten_for, rocm_rule};
+use tessera_device::{Backend, cuda_rule, f32_only, flatten_for, needs, rocm_rule};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
 use tessera_lower::kept::{Dense, Layout};
@@ -16,7 +16,13 @@ const THREADS: usize = WARPS * 32;
 const MAX_ROWS: usize = 16;
 const REL_DIM: usize = 16;
 
+knob!("cuda_decode_sunk", "splits", 1, 32);
 knob!("rocm_decode_sunk", "splits", 1, 32);
+
+pub fn cuda_decode_source() -> &'static str {
+    static CUDA: OnceLock<&'static str> = OnceLock::new();
+    CUDA.get_or_init(|| flatten_for(Backend::Cuda, "rocm_decode.kernel", KERNEL))
+}
 
 pub fn rocm_decode_source() -> &'static str {
     static ROCM: OnceLock<&'static str> = OnceLock::new();
@@ -58,12 +64,17 @@ pub(crate) fn kept_mode(
     }
 }
 
-fn pick_splits(rows: usize, kv_heads: usize, seen: usize) -> usize {
+fn pick_splits(rows: usize, kv_heads: usize, seen: usize, cuda: bool) -> usize {
     if seen < 256 {
         return 1;
     }
-    let goal = if seen >= 2048 { 128usize } else { 80usize };
-    let cap = (seen / 64).clamp(1, 16);
+    let goal = match (cuda, seen >= 2048) {
+        (true, true) => 192usize,
+        (true, false) => 128usize,
+        (false, true) => 128usize,
+        (false, false) => 80usize,
+    };
+    let cap = (seen / 64).clamp(1, if cuda { 32 } else { 16 });
     goal.div_ceil((rows * kv_heads).max(1)).clamp(1, cap)
 }
 
@@ -246,17 +257,51 @@ struct DecodeSpec {
     m: RaggedMeta,
     splits: usize,
     entry: &'static str,
+    cuda: bool,
 }
 
 impl DecodeSpec {
     fn smem(&self) -> usize {
         4 * (WARPS * self.m.width + 2 * WARPS)
     }
+
+    fn backend(&self) -> Backend {
+        if self.cuda {
+            Backend::Cuda
+        } else {
+            Backend::Rocm
+        }
+    }
+
+    fn source(&self, entry: &'static str) -> Source {
+        if self.cuda {
+            Source::cuda(cuda_decode_source(), entry)
+        } else {
+            Source::rocm(rocm_decode_source(), entry)
+        }
+    }
+
+    fn decode_name(&self) -> &'static str {
+        match (self.cuda, self.splits == 1) {
+            (true, true) => "cuda_decode_sunk",
+            (true, false) => "cuda_decode_split",
+            (false, true) => "rocm_decode_sunk",
+            (false, false) => "rocm_decode_split",
+        }
+    }
+
+    fn merge_name(&self) -> &'static str {
+        if self.cuda {
+            "cuda_decode_merge"
+        } else {
+            "rocm_decode_merge"
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.0.splits == 1 { "rocm_decode_sunk" } else { "rocm_decode_split" },
+    name = self.0.decode_name(),
     sizes = [self.0.m.rows.most(), self.0.m.keys.most(), self.0.m.heads, self.0.m.width, self.0.splits],
     work = self.0.m.rows.most() * self.0.m.heads * self.0.m.seen() * self.0.m.width,
     guess = GUESS * 0.5,
@@ -264,7 +309,7 @@ impl DecodeSpec {
     emits = f32_only,
     needs = sunk_needs(&self.0),
     order = Order::PerConfig,
-    source = Source::rocm(rocm_decode_source(), self.0.entry),
+    source = self.0.source(self.0.entry),
     launches = sunk_launches,
     load = sunk_load,
     load_key = load_key((
@@ -276,13 +321,14 @@ impl DecodeSpec {
         self.0.m.window,
         self.0.splits,
         self.0.m.kv_form.name(),
+        self.0.cuda,
     )),
 )]
-struct RocmDecodeSunk(DecodeSpec);
+struct DecodeSunk(DecodeSpec);
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "rocm_decode_merge",
+    name = self.0.merge_name(),
     sizes = [self.0.m.rows.most() * self.0.m.heads, self.0.m.width, self.0.splits],
     work = self.0.m.rows.most() * self.0.m.heads * self.0.m.width * self.0.splits,
     guess = GUESS * 0.5,
@@ -290,14 +336,14 @@ struct RocmDecodeSunk(DecodeSpec);
     emits = f32_only,
     needs = merge_needs(&self.0),
     order = Order::PerConfig,
-    source = Source::rocm(rocm_decode_source(), "rocm_dec_merge"),
+    source = self.0.source("rocm_dec_merge"),
     launches = merge_launches,
     load = merge_load,
-    load_key = load_key((self.0.m.rows, self.0.m.heads, self.0.m.width, self.0.splits)),
+    load_key = load_key((self.0.m.rows, self.0.m.heads, self.0.m.width, self.0.splits, self.0.cuda)),
 )]
-struct RocmDecodeMerge(DecodeSpec);
+struct DecodeMerge(DecodeSpec);
 
-fn merge_accepts(k: &RocmDecodeMerge, input: usize, form: &dyn Stored) -> bool {
+fn merge_accepts(k: &DecodeMerge, input: usize, form: &dyn Stored) -> bool {
     match input {
         1 if k.0.m.sink_mode == 0 => true,
         _ => form.name() == F32_FORM.name(),
@@ -305,28 +351,14 @@ fn merge_accepts(k: &RocmDecodeMerge, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn sunk_needs(s: &DecodeSpec) -> Needs {
-    Needs {
-        lanes: 32,
-        group_bytes: s.smem(),
-        group_threads: THREADS,
-        compiler: true,
-        lacks: ROCM_LACKS,
-        ..Needs::default()
-    }
+    needs(s.backend(), s.smem(), THREADS)
 }
 
 fn merge_needs(s: &DecodeSpec) -> Needs {
-    Needs {
-        lanes: 32,
-        group_bytes: 0,
-        group_threads: s.m.width,
-        compiler: true,
-        lacks: ROCM_LACKS,
-        ..Needs::default()
-    }
+    needs(s.backend(), 0, s.m.width)
 }
 
-fn sunk_load(k: &RocmDecodeSunk, _: usize) -> Option<Load> {
+fn sunk_load(k: &DecodeSunk, _: usize) -> Option<Load> {
     let s = &k.0;
     let m = &s.m;
     let rows = m.rows.most().max(1);
@@ -351,7 +383,7 @@ fn sunk_load(k: &RocmDecodeSunk, _: usize) -> Option<Load> {
     })
 }
 
-fn merge_load(k: &RocmDecodeMerge, _: usize) -> Option<Load> {
+fn merge_load(k: &DecodeMerge, _: usize) -> Option<Load> {
     let s = &k.0;
     let m = &s.m;
     let lists = m.rows.most().max(1) * m.heads;
@@ -397,7 +429,7 @@ pub(crate) fn sunk_args(
     args
 }
 
-fn sunk_launches(k: &RocmDecodeSunk, step: &Step) -> Vec<Launch> {
+fn sunk_launches(k: &DecodeSunk, step: &Step) -> Vec<Launch> {
     let s = &k.0;
     let m = &s.m;
     let sink = if s.splits > 1 { 0 } else { m.sink_mode };
@@ -410,7 +442,7 @@ fn sunk_launches(k: &RocmDecodeSunk, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-fn merge_launches(k: &RocmDecodeMerge, step: &Step) -> Vec<Launch> {
+fn merge_launches(k: &DecodeMerge, step: &Step) -> Vec<Launch> {
     let m = &k.0.m;
     let lists = m.rows.times(m.heads);
     let args = vec![
@@ -431,7 +463,7 @@ fn merge_launches(k: &RocmDecodeMerge, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-fn check_decode(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>, String>> {
     let (m, reads) = match parse_ragged(tree, at)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
@@ -440,6 +472,16 @@ fn check_decode(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if rows_n == 0 || rows_n >= MAX_ROWS {
         return Some(Err(format!("rows {rows_n} outside 1..{MAX_ROWS}")));
     }
+    let gqa = m.heads / m.kv_heads;
+    if cuda
+        && m.rel_win == 0
+        && m.sink_mode <= 1
+        && m.width == 128
+        && gqa >= 4
+        && (gqa <= 16 || gqa.is_multiple_of(16))
+    {
+        return Some(Err("handled by fast_gqa_attend".into()));
+    }
     let Some(entry) = decode_entry(m.width, m.kv_form.name()) else {
         return Some(Err(format!(
             "unsupported width {} or kv form {}",
@@ -447,23 +489,42 @@ fn check_decode(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             m.kv_form.name()
         )));
     };
+    let rule = if cuda {
+        "cuda_decode_sunk"
+    } else {
+        "rocm_decode_sunk"
+    };
     let splits = tree
         .knobs
-        .get("rocm_decode_sunk", "splits")
-        .unwrap_or_else(|| pick_splits(rows_n, m.kv_heads, m.seen()));
-    let spec = DecodeSpec { m, splits, entry };
+        .get(rule, "splits")
+        .unwrap_or_else(|| pick_splits(rows_n, m.kv_heads, m.seen(), cuda));
+    let spec = DecodeSpec {
+        m,
+        splits,
+        entry,
+        cuda,
+    };
     let lists = rows_n * m.heads;
     let out_len = lists * m.width;
     if splits == 1 {
-        Some(Ok(vec![Draft::new(RocmDecodeSunk(spec), reads, out_len)]))
+        Some(Ok(vec![Draft::new(DecodeSunk(spec), reads, out_len)]))
     } else {
         let parts = lists * splits * (m.width + 2);
         let merge = [Read::Draft(0), Read::Node(reads[5])];
         Some(Ok(vec![
-            Draft::new(RocmDecodeSunk(spec), reads, parts),
-            Draft::new(RocmDecodeMerge(spec), merge, out_len),
+            Draft::new(DecodeSunk(spec), reads, parts),
+            Draft::new(DecodeMerge(spec), merge, out_len),
         ]))
     }
 }
 
-rocm_rule!("rocm_decode_sunk", check = check_decode);
+fn check_decode_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_decode_for(tree, at, true)
+}
+
+fn check_decode_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_decode_for(tree, at, false)
+}
+
+cuda_rule!("cuda_decode_sunk", check = check_decode_cuda);
+rocm_rule!("rocm_decode_sunk", check = check_decode_rocm);

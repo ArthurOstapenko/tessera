@@ -155,7 +155,7 @@ fn span_matches_interp() {
     }
 }
 
-/// Metal and ROCm span long launches. CUDA scans each slot.
+/// GPU backends span long launches and scan short ones.
 #[test]
 fn span_backends() {
     let on = |backend: &str, arch: &str, rows| {
@@ -173,7 +173,8 @@ fn span_backends() {
     assert_eq!(on("metal", "apple9", 8), "conv_rows");
     assert_eq!(on("rocm", "gfx11_5", 64), RULE);
     assert_eq!(on("rocm", "gfx11_5", 8), "conv_rows");
-    assert_eq!(on("cuda", "sm_121", 64), "conv_rows");
+    assert_eq!(on("cuda", "sm_121", 64), RULE);
+    assert_eq!(on("cuda", "sm_121", 8), "conv_rows");
 }
 
 #[test]

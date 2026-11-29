@@ -6,7 +6,7 @@ use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
-use tessera_mem::trellis::parse_form;
+use tessera_mem::trellis::{parse_form, parse_mix_form};
 
 const BLOCK: usize = 128;
 const THREADS: usize = 256;
@@ -46,14 +46,20 @@ fn rocm_entry(k: &PickedTrellis) -> &'static str {
 }
 
 fn entry_name(k: &PickedTrellis) -> &'static str {
-    let fast = k.site.turned && k.bits == 3 && k.book == 2;
-    match (k.bm, fast) {
-        (Some(16), true) => "ptr_pf2_t",
-        (Some(_), true) => "ptr_pf4_t",
-        (Some(16), false) => "ptr_pf2_gen",
-        (Some(_), false) => "ptr_pf4_gen",
-        (None, true) => "ptr_k3_pmcgx_t",
-        (None, false) => "ptr_gen",
+    let pmcgx = k.site.turned && k.book == 2;
+    match (k.bm, pmcgx, k.bits) {
+        (Some(16), true, 3) => "ptr_pf2_t",
+        (Some(16), true, 4) => "ptr_pf2_k4_t",
+        (Some(16), true, _) => "ptr_pf2_pmcgx_t",
+        (Some(16), false, _) => "ptr_pf2_gen",
+        (Some(_), true, 3) => "ptr_pf4_t",
+        (Some(_), true, 4) => "ptr_pf4_k4_t",
+        (Some(_), true, _) => "ptr_pf4_pmcgx_t",
+        (Some(_), false, _) => "ptr_pf4_gen",
+        (None, true, 3) => "ptr_k3_pmcgx_t",
+        (None, true, 4) => "ptr_k4_pmcgx_t",
+        (None, true, _) => "ptr_pmcgx_t",
+        (None, false, _) => "ptr_gen",
     }
 }
 
@@ -64,7 +70,7 @@ fn picked_source(k: &PickedTrellis) -> Source {
         if let Some(c) = k.chunk {
             defs.push(("PTR_CHUNK", c as usize));
         }
-        if entry == "ptr_k3_pmcgx_t" {
+        if entry != "ptr_gen" {
             if let Some(mb) = k.min_blocks {
                 defs.push(("PTR_K3_MIN_BLOCKS", mb as usize));
             }
@@ -222,7 +228,8 @@ fn group_launches(g: &PickGroup, step: &Step) -> Vec<Launch> {
 /// Matches rotated or plain picked trellis MoE matmuls.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, reads) = Coded::find(tree, at, BLOCK)?;
-    let (bits, book) = parse_form(site.form.name())?;
+    let name = site.form.name();
+    let (bits, book) = parse_form(name).or_else(|| parse_mix_form(name).map(|b| (0, b)))?;
     let grouped = site.rows >= 64 && site.rows >= site.count * 2;
     let bm = grouped.then(|| if site.rows > site.count * 16 { 32 } else { 16 });
     let kernel = PickedTrellis {

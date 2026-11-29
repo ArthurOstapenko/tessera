@@ -14,11 +14,11 @@ mod topk;
 #[cfg(test)]
 mod topk_test;
 
-pub use attn_res::attn_res_rocm_source;
+pub use attn_res::{attn_res_cuda_source, attn_res_rocm_source};
 pub use packed::{packed_cuda_source, packed_rocm_source};
-pub use rocm_decode::rocm_decode_source;
+pub use rocm_decode::{cuda_decode_source, rocm_decode_source};
 pub use rocm_gate::rocm_gate_source;
-pub use rocm_route::rocm_route_source;
+pub use rocm_route::{cuda_route_source, rocm_route_source};
 pub use rocm_sunk::rocm_sunk_source;
 
 use tessera_device::{Backend, flatten_for};

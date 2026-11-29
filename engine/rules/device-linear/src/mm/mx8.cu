@@ -43,7 +43,7 @@ using mx8_y_t = trellis::y_t;
 
 static __device__ __forceinline__ float mx8_epilogue(float v, const mx8_o_t* other, u64 off,
                                                      u32 col, u32 mode) {
-    if (mode > EPI_SILU) return v;
+    if (mode >= EPI_GELU_TANH && mode <= EPI_BIAS_ADD) return v;
     float o = 0.0f;
     if (epi::per_out(mode)) o = mx8_load_o(other, off);
     else if (epi::per_col(mode)) o = mx8_load_o(other, col);

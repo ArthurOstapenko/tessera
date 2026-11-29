@@ -40,7 +40,7 @@ template <bool VIT = true>
 static __device__ __forceinline__ float dl_epilogue(float v, const trellis::o_t* other, u64 off,
                                                     u32 col, u32 mode, const u8* bias_p = nullptr) {
     u32 code = VIT ? epi::code(mode) : mode;
-    if (!VIT && code > EPI_SILU) return v;
+    if (!VIT && code >= EPI_GELU_TANH && code <= EPI_BIAS_ADD) return v;
     if (code == EPI_BIAS_ADD) v = v + dl_load_b1(bias_p, col, epi::bias_bf16(mode));
     float o = 0.0f;
     if (epi::per_out(code)) o = trellis::load_o(other, off);
@@ -156,7 +156,9 @@ static __device__ __forceinline__ float2 fg_epilogue2(float v0, float v1, const 
                                                       u64 off, u32 col, u32 mode) {
     if (mode == EPI_NONE) return make_float2(v0, v1);
     float2 o = make_float2(0.0f, 0.0f);
-    if (mode != EPI_SILU) o = trellis::load_o2(other + (epi::per_col(mode) ? u64(col) : off));
+    if (epi::per_out(mode) || epi::per_col(mode)) {
+        o = trellis::load_o2(other + (epi::per_col(mode) ? u64(col) : off));
+    }
     return make_float2(epi::apply(v0, mode, o.x), epi::apply(v1, mode, o.y));
 }
 
@@ -382,6 +384,19 @@ TESSERA_FN float fma8(float s, const float (&w)[8], float4 x0, float4 x1) {
     s = fmaf(w[5], x1.y, s);
     s = fmaf(w[6], x1.z, s);
     return fmaf(w[7], x1.w, s);
+}
+
+#endif
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
+
+// Scalar activation or gated multiply epilogue for GEMV.
+TESSERA_FN float dl_gemv_act(float v, u32 mode, float a, float b, const float* other, u32 row) {
+    if (mode == 1u) return epi::silu(a * v);
+    if (mode == 2u) return b / (1.0f + expf(-(a * v)));
+    if (mode == 3u) return tanhf(a * v);
+    if (mode == 4u) return (1.0f / (1.0f + expf(-v))) * other[row];
+    if (mode == 5u) return tanhf(v) * other[row];
+    return v;
 }
 
 #endif

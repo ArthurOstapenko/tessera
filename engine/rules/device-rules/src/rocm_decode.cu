@@ -1,10 +1,10 @@
-// RDNA 3/3.5 HIP GQA-shared split-K decode attention kernels.
+// CUDA and RDNA 3/3.5 HIP GQA-shared split-K decode attention kernels.
 
 #include <tessera/1/core>
 
 using namespace tessera;
 
-#if defined(TESSERA_HIP)
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 namespace {
 
@@ -26,17 +26,29 @@ TESSERA_FN bool dec_neg_inf_bits(float v) {
 }
 
 TESSERA_FN float dec_exp2(float x) {
+#if defined(TESSERA_CUDA)
+    return exp2f(x);
+#else
     float r;
     asm("v_exp_f32 %0, %1" : "=v"(r) : "v"(x));
     return r;
+#endif
 }
 
 TESSERA_FN float dec_warp_sum(float v) {
+#if defined(TESSERA_CUDA)
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+#else
     v += __shfl_xor(v, 16);
     v += __shfl_xor(v, 8);
     v += __shfl_xor(v, 4);
     v += __shfl_xor(v, 2);
     v += __shfl_xor(v, 1);
+#endif
     return v;
 }
 

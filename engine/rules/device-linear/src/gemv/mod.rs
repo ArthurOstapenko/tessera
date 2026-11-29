@@ -193,9 +193,9 @@ impl FastGemv {
     }
 }
 
-/// Whether the ROCm mode reads one value per output.
+/// Whether the GEMV mode reads one value per output.
 fn gemv_has_other(k: &FastGemv) -> bool {
-    k.rocm && k.mode >= 4
+    k.mode >= 4
 }
 
 fn gemv_accepts(k: &FastGemv, input: usize, form: &dyn Stored) -> bool {
@@ -264,7 +264,7 @@ fn gemv_launches(k: &FastGemv, step: &Step) -> Vec<Launch> {
     )
     .then_some((k.mode, k.a, k.b));
     let mut launches = gemv_launch(k.shape().expect("a grid"), k.n, k.k, act, step);
-    if k.rocm && act.is_some() {
+    if act.is_some() {
         let other = step.read(if gemv_has_other(k) { 2 } else { 0 });
         launches[0].args.insert(2, other);
     }
@@ -440,17 +440,12 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     if !matches!(y_name, "f32" | "bf16") || (rocm && y_name != "f32") {
         return None;
     }
-    let site = if rocm {
-        rocm_gemv_epi(tree, at)?
-    } else {
-        let (mat, mode, a, b) = gemv_epilogue(tree, at)?;
-        (mat, mode, a, b, None)
-    };
+    let site = gemv_epi(tree, at)?;
     check_gemv(tree, site, y_name == "bf16", rocm)?.ok()
 }
 
 /// Shared epilogues, `tanh`, and gated `sigmoid` or `tanh`.
-fn rocm_gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
+fn gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
     let node = tree.node(at);
     if node.term == Term::Stage(Stage::Mul)
         && let Some(&b) = node.args.get(1)

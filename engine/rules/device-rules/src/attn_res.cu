@@ -1,10 +1,10 @@
-// Fused intra-workgroup depth attention residual kernels for ROCm.
+// Fused intra-workgroup depth attention residual kernels for CUDA and ROCm.
 
 #include <tessera/1/core>
 
 using namespace tessera;
 
-#if defined(TESSERA_HIP)
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 namespace {
 
@@ -14,7 +14,13 @@ constexpr u32 AR_TRIPS = 2u;
 
 TESSERA_FN float ar_wave_sum(float v) {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off);
+    for (int off = 16; off > 0; off >>= 1) {
+#if defined(TESSERA_CUDA)
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+#else
+        v += __shfl_xor(v, off);
+#endif
+    }
     return v;
 }
 

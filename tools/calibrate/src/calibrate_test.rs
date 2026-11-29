@@ -81,9 +81,12 @@ fn grid_reaches_rules() {
         "flash_packed_cuda",
         "flash_packed_rocm",
         "flash_sunk_rocm",
+        "cuda_decode_sunk",
         "rocm_decode_sunk",
         "rocm_gate",
+        "cuda_route",
         "rocm_route",
+        "attn_res_cuda",
         "attn_res_rocm",
     ];
     // The grid reaches picked trellis on CUDA and Metal.

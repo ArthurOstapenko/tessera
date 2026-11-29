@@ -457,6 +457,48 @@ fn graphs_lower() {
     }
 }
 
+/// Experts at mixed widths take the fast CUDA launch.
+#[test]
+fn cuda_experts_fast() {
+    let small = Config::small();
+    let wide = Config {
+        stack: tessera_models::Stack::sized([64, 128, small.stack.layers, 4, 4, 128], 2, 16),
+        ..small
+    };
+    let g = stepper::<Coded>(&wide);
+    let mixed = tessera_lower::form::named("trellis_mix_pmcgx").unwrap();
+    let mut pins = tessera_lower::Pins::default();
+    for set in ["gate", "up", "down"] {
+        pins = pins.pin(&format!("*.{set}"), mixed);
+    }
+    let cuda = Platform::new(Asked {
+        backend: "cuda",
+        arch: "sm_120".into(),
+        name: "NVIDIA RTX PRO 6000".into(),
+        driver: String::new(),
+        limits: tessera_gpukit::Limits {
+            group_bytes: 48 * 1024,
+            dynamic_group_bytes: 99 * 1024,
+            ..tessera_gpukit::Limits::assumed()
+        },
+        units: 188,
+        bandwidth: 1792e9,
+        integrated: false,
+        memory: 96 << 30,
+    });
+    let device = Device::guess(&host()).on(cuda).pinned(pins);
+    let plan = lower(&g, 0, &[(Seqs, 2), (Rows, 4), (Context, 16)], &device).unwrap();
+    let fast = |s: &&tessera_lower::Step| match s.kernel.source() {
+        tessera_lower::Source::Fixed { entry, .. } => entry == "ptr_pmcgx_t",
+        tessera_lower::Source::Made(_) => false,
+    };
+    // Gate, up and down of each layer pass.
+    let count = plan.steps.iter().filter(fast).count() as u64;
+    assert!(count >= 3 * wide.stack.layers && count.is_multiple_of(3));
+    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    assert!(!names.iter().any(|n| n.ends_with("picked")), "{names:?}");
+}
+
 /// Experts at mixed widths take the fast Metal launch.
 #[test]
 fn metal_experts_fast() {

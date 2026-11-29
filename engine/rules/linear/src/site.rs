@@ -396,7 +396,7 @@ pub fn match_mm_site<S: MmDims>(
     at: T,
     pick: fn(&Tree, T) -> Option<S>,
 ) -> Option<(S, Epi)> {
-    match_mm_site_with(tree, at, pick, true, false, true, false)
+    match_mm_site_with(tree, at, pick, true, false, true, true)
 }
 
 pub fn match_cuda_site<S: MmDims>(
@@ -404,7 +404,7 @@ pub fn match_cuda_site<S: MmDims>(
     at: T,
     pick: fn(&Tree, T) -> Option<S>,
 ) -> Option<(S, Epi)> {
-    match_epi_with(tree, at, pick, true, false)
+    match_epi_with(tree, at, pick, true, true)
 }
 
 pub fn match_epi_site<S: MmDims>(

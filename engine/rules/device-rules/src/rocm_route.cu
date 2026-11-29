@@ -1,10 +1,10 @@
-// Wave32 HIP fused MoE top-k router and small-width top-k kernels.
+// Wave32 CUDA and HIP fused MoE router and top-k kernels.
 
 #include <tessera/1/core>
 
 using namespace tessera;
 
-#if defined(TESSERA_HIP)
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 namespace {
 
@@ -16,8 +16,12 @@ constexpr u32 ROUTE_WIDE_WARPS = ROUTE_WIDE_THREADS / 32u;
 
 // Value of `v` held by `lane` in this wave.
 TESSERA_FN float route_lane(float v, u32 lane) {
+#if defined(TESSERA_CUDA)
+    return __shfl_sync(0xffffffffu, v, static_cast<int>(lane));
+#else
     return __builtin_bit_cast(
         float, __builtin_amdgcn_ds_bpermute(int(lane << 2u), __builtin_bit_cast(int, v)));
+#endif
 }
 
 TESSERA_FN float route_neg_inf() {
@@ -39,8 +43,13 @@ TESSERA_FN bool route_better(float av, u32 ai, float bv, u32 bi) {
 TESSERA_FN void route_wave_best(float& val, u32& idx) {
     #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) {
+#if defined(TESSERA_CUDA)
+        float ov = __shfl_xor_sync(0xffffffffu, val, mask);
+        u32 oi = __shfl_xor_sync(0xffffffffu, idx, mask);
+#else
         float ov = __shfl_xor(val, mask);
         u32 oi = __shfl_xor(idx, mask);
+#endif
         if (route_better(ov, oi, val, idx)) {
             val = ov;
             idx = oi;
