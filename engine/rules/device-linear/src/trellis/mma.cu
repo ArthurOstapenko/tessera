@@ -87,7 +87,7 @@ static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8*
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * u64(TB);
     const u8* gb = trellis::tile_ptr<K>(w, k, n, 0u, ib0 << 3u, ob, input_side);
     u32 nw[8];
-    trellis::blk_load<K>(gb, tid, aligned, nw);
+    trellis::blk_load<K, true>(gb, tid, aligned, nw);
     trellis::word_map wm = trellis::map_word<K>(lane);
     float acc[NT][4];
 #pragma unroll
@@ -105,8 +105,8 @@ static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8*
                                   sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
             }
         }
-        trellis::blk_stream<K, BOOK, NT>(gb, sG, c0, nb, blk_per, tid, j, lane, aligned, wm, nw,
-                                         sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, acc);
+        trellis::blk_stream<K, BOOK, NT, true>(gb, sG, c0, nb, blk_per, tid, j, lane, aligned, wm, nw,
+                                               sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, acc);
     }
     u32 col = (j << 4u) + (lane >> 2u), c = lane & 3u;
     if constexpr (SPLIT) {
@@ -249,7 +249,7 @@ static __device__ __forceinline__ void ptr_body(
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * u64(TB);
     const u8* gb = trellis::tile_ptr<K>(w, k, n, e, 0u, ob, input_side);
     u32 nw[8];
-    trellis::blk_load<K>(gb, tid, aligned, nw);
+    trellis::blk_load<K, true>(gb, tid, aligned, nw);
     trellis::word_map wm = trellis::map_word<K>(lane);
     float acc[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
     const trellis::x_t* xr = x + u64(r / repeat) * k;
@@ -263,8 +263,8 @@ static __device__ __forceinline__ void ptr_body(
             if constexpr (TURNED) trellis::load4(sur + col, sc);
             stage_row<TURNED>(xr + col, sc, sm.k.btab + j * 512u, 0u, lane);
         }
-        trellis::blk_stream<K, BOOK, 1u>(gb, sG, c0, nb, blk_per, tid, j, lane, aligned, wm, nw,
-                                         sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, acc);
+        trellis::blk_stream<K, BOOK, 1u, true>(gb, sG, c0, nb, blk_per, tid, j, lane, aligned, wm, nw,
+                                               sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, acc);
     }
     trellis::picked_epilogue<TURNED>(
         sm.out, acc[0][0], acc[0][2], sv, n, post, raw, ob, r, j, lane,

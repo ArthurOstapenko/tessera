@@ -183,7 +183,18 @@ TESSERA_FN u32 ld_nc_u32(const u8* p) {
     return out;
 }
 
+template <bool EVICT = false>
 TESSERA_FN void ld_nc_v4(const u8* p, u32 dst[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (EVICT) {
+        u64 pol;
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                     : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
+                     : "l"(p), "l"(pol));
+        return;
+    }
+#endif
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
                  : "l"(p));
@@ -292,12 +303,10 @@ TESSERA_FN u32 ld_nc_u32(const u8* p) {
     return *reinterpret_cast<const u32*>(p);
 }
 
+template <bool EVICT = false>
 TESSERA_FN void ld_nc_v4(const u8* p, u32 dst[4]) {
     uint4 v = *reinterpret_cast<const uint4*>(p);
-    dst[0] = v.x;
-    dst[1] = v.y;
-    dst[2] = v.z;
-    dst[3] = v.w;
+    dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
 }
 
 // Branchless SWAR packed f16x2-to-E4M3 RNE for bounded codebook pairs.
@@ -390,30 +399,21 @@ TESSERA_FN u32 decode_pmcgx(u32 w) {
 }
 
 // Loads one 64-tile block (2048*K bytes) cooperatively with 128-bit loads.
-template <u32 K>
+template <u32 K, bool EVICT = false>
 TESSERA_FN void blk_load(const u8* blk, u32 tid, bool aligned, u32 reg[8]) {
     if (aligned) {
-        ld_nc_v4(blk + (tid << 4u), reg);
-        if constexpr (K == 3u) {
-            if (tid < 128u) ld_nc_v4(blk + 4096u + (tid << 4u), reg + 4u);
-        } else if constexpr (K == 4u) {
-            ld_nc_v4(blk + 4096u + (tid << 4u), reg + 4u);
+        ld_nc_v4<EVICT>(blk + (tid << 4u), reg);
+        if constexpr (K >= 3u) {
+            if (K == 4u || tid < 128u) ld_nc_v4<EVICT>(blk + 4096u + (tid << 4u), reg + 4u);
         }
         return;
     }
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) reg[i] = ld_nc_u32(blk + (tid << 4u) + (i << 2u));
-    if constexpr (K == 3u) {
-        if (tid < 128u) {
+    if constexpr (K >= 3u) {
+        if (K == 4u || tid < 128u) {
 #pragma unroll
-            for (u32 i = 0u; i < 4u; i++) {
-                reg[4u + i] = ld_nc_u32(blk + 4096u + (tid << 4u) + (i << 2u));
-            }
-        }
-    } else if constexpr (K == 4u) {
-#pragma unroll
-        for (u32 i = 0u; i < 4u; i++) {
-            reg[4u + i] = ld_nc_u32(blk + 4096u + (tid << 4u) + (i << 2u));
+            for (u32 i = 0u; i < 4u; i++) reg[4u + i] = ld_nc_u32(blk + 4096u + (tid << 4u) + (i << 2u));
         }
     }
 }
@@ -677,7 +677,7 @@ TESSERA_FN void blk_mma(const u32* wtiles, const u32* xb, u32 xts, u32 j, u32 la
 }
 
 // Streams `nb` 64-tile blocks through shared memory into MMA.
-template <u32 K, u32 BOOK, u32 NT>
+template <u32 K, u32 BOOK, u32 NT, bool EVICT = false>
 TESSERA_FN void blk_stream(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, u32 tid, u32 j,
                            u32 lane, bool aligned, const word_map& wm, u32 nw[8], u32* wtiles,
                            const u32* xb, u32 xts, float acc[NT][4]) {
@@ -687,7 +687,7 @@ TESSERA_FN void blk_stream(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, u32
         prim::block_sync();
         if (c0 + g + 1u < total) {
             gb += sG;
-            blk_load<K>(gb, tid, aligned, nw);
+            blk_load<K, EVICT>(gb, tid, aligned, nw);
         }
         blk_mma<K, BOOK, NT>(wtiles, xb, xts, j, lane, wm, acc);
         xb += 512u;

@@ -258,7 +258,7 @@ static __device__ __forceinline__ void fc1_stream(
   bytes gb = trellis::tile_ptr<K>(W.base, W.inp, W.out, m, blk0 << 3u, c, W.input_side);
   bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
   u32 nw[8];
-  trellis::blk_load<K>(gb, tid, aligned, nw);
+  trellis::blk_load<K, true>(gb, tid, aligned, nw);
   trellis::word_map wm = trellis::map_word<K>(lane);
 #pragma unroll
   for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.f;
@@ -280,7 +280,7 @@ static __device__ __forceinline__ void fc1_stream(
         trellis::store_bfrag(btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane, v);
       }
     }
-    trellis::blk_stream<K, BOOK, NT>(
+    trellis::blk_stream<K, BOOK, NT, true>(
         gb, sG, c0, nb, nblk, tid, j, lane, aligned, wm, nw, wtiles, btab + (lane << 1u),
         NT > 1u ? nb * 512u : 0u, acc);
   }
@@ -355,7 +355,7 @@ static __device__ __forceinline__ void fc2_body(
   bytes gb = trellis::tile_ptr<K>(D.base, D.inp, D.out, m, c << 3u, ob0, D.input_side);
   bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
   u32 nw[8];
-  trellis::blk_load<K>(gb, tid, aligned, nw);
+  trellis::blk_load<K, true>(gb, tid, aligned, nw);
   if (j < n) {
     float g[4] = {}, u[4] = {};
     u64 base_gp = ((u64)slot * chunks + c) * 2u * ks1 * max_col * 128u;
@@ -384,7 +384,7 @@ static __device__ __forceinline__ void fc2_body(
     if (idx > 0u) prim::block_sync();
     trellis::blk_store<K>(nw, tid, sm.wtiles);
     prim::block_sync();
-    if (idx + 1u < ob_per) { gb += sO; trellis::blk_load<K>(gb, tid, aligned, nw); }
+    if (idx + 1u < ob_per) { gb += sO; trellis::blk_load<K, true>(gb, tid, aligned, nw); }
     float acc[1][4] = {{0.f, 0.f, 0.f, 0.f}};
     trellis::blk_mma<K, BOOK, 1u>(sm.wtiles, ha, 0u, j, lane, wm, acc);
     u32 out_base = ((ob0 + idx) << 7u) + (j << 4u) + nl;
