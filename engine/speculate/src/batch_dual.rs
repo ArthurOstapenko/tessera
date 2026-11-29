@@ -301,9 +301,6 @@ impl<'a> BatchMtp<'a> {
         self.ensure_pages(&rows)?;
         let sampling = !self.active[0].sampler.greedy();
         let (mut out, taps) = self.core.target.step_verify_local(&rows, sampling)?;
-        let (d_all, m_all) = self.split_dual_taps(taps, rows.len())?;
-        let d_width = self.dual.as_ref().expect("dual peer").d_width;
-        let m_width = self.drafter.hidden();
         let ranked = self.core.target.rank().is_some();
         let (accepted, committed, done) =
             self.active[0].apply_verify(k, 0, &mut out, self.core.max_ctx, &mut self.core.hash);
@@ -328,20 +325,21 @@ impl<'a> BatchMtp<'a> {
             return Ok(());
         }
         let seq = &mut self.active[0];
+        if seq.room(self.core.max_ctx) == 0 {
+            seq.drafts.clear();
+            return Ok(());
+        }
         let solo = seq.solo.as_mut().expect("solo state");
-        solo.observe(
-            k,
-            accepted,
-            &committed,
-            &d_all[..commit * d_width],
-            &m_all[..commit * m_width],
-            None,
-        );
-        self.solo_draft(0)
+        solo.observe_tokens(k, accepted, &committed, None);
+        self.solo_draft_live(0, Some((taps, commit)))
     }
 
     /// Proposes next drafts for solo sequence `idx` via `DualSelector`.
     pub(crate) fn solo_draft(&mut self, idx: usize) -> Result<(), Error> {
+        self.solo_draft_live(idx, None)
+    }
+
+    fn solo_draft_live(&mut self, idx: usize, live: Option<(TapsBuf, usize)>) -> Result<(), Error> {
         let room = self.active[idx].room(self.core.max_ctx);
         if room == 0 {
             self.active[idx].drafts.clear();
@@ -363,7 +361,8 @@ impl<'a> BatchMtp<'a> {
             max_ctx: self.core.max_ctx,
             chunk: self.core.prefill_chunk,
         };
-        let (drafts, mtp_valid) = solo.draft(self.core.target, peer.dflash, self.drafter, step)?;
+        let (drafts, mtp_valid) =
+            solo.draft_live(self.core.target, peer.dflash, self.drafter, step, live)?;
         seq.drafts = drafts;
         if let Some(valid) = mtp_valid {
             seq.mtp_valid = valid;

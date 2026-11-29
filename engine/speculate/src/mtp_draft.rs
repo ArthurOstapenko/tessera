@@ -641,6 +641,7 @@ pub(crate) fn draft_mtp(
     start_pos: u32,
     tokens: &[u32],
     taps: &TapsBuf,
+    dual_stride: Option<(usize, usize)>,
     start: usize,
     avail: usize,
 ) -> Result<Vec<u32>, Error> {
@@ -652,7 +653,7 @@ pub(crate) fn draft_mtp(
         tokens,
         tap_row_off: 0,
     };
-    let mut drafts = draft_mtp_batch(target, drafter, &[job], taps, None, chain_n)?
+    let mut drafts = draft_mtp_batch(target, drafter, &[job], taps, dual_stride, chain_n)?
         .pop()
         .unwrap_or_default();
     let k = spec.choose(None, drafts.len(), drafts.len());
@@ -750,6 +751,7 @@ fn run_mtp_req(
                 *pending_start,
                 pending_tokens,
                 pending_taps,
+                None,
                 start,
                 avail,
             )?;

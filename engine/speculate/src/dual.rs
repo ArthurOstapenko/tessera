@@ -233,6 +233,29 @@ pub(crate) fn split_taps(
     (d_out, m_out)
 }
 
+fn read_dev_cols(
+    runner: &dyn tessera_run::Run,
+    slot: tessera_lower::Slot,
+    rows: usize,
+    stride: usize,
+    col_off: usize,
+    width: usize,
+) -> Result<Vec<f32>, Error> {
+    let mut out = Vec::with_capacity(rows * width);
+    for r in 0..rows {
+        let sub = tessera_lower::Slot {
+            offset: slot.offset + (r * stride + col_off) * 4,
+            len: width,
+            dims: 1,
+            shape: [width as u32, 0, 0, 0],
+            ..slot
+        };
+        let t = runner.read(sub)?;
+        out.extend_from_slice(t.floats().map_err(tessera_run::Error::from)?);
+    }
+    Ok(out)
+}
+
 pub(crate) fn run_dflash(
     dflash: &mut Drafter,
     anchor: u32,
@@ -324,6 +347,18 @@ impl DualState {
         mtp: &mut MtpDrafter,
         step: DualStep,
     ) -> Result<(Vec<u32>, Option<usize>), Error> {
+        self.draft_live(target, dflash, mtp, step, None)
+    }
+
+    /// Proposes drafts, keeping `live` device taps on GPU when possible.
+    pub(crate) fn draft_live(
+        &mut self,
+        target: &mut dyn Hooks,
+        dflash: &mut Drafter,
+        mtp: &mut MtpDrafter,
+        step: DualStep,
+        live: Option<(TapsBuf, usize)>,
+    ) -> Result<(Vec<u32>, Option<usize>), Error> {
         let block = dflash.block();
         let d_start = step.start - self.d_base;
         let can_dflash = step.start + block <= step.max_ctx && d_start + block <= dflash.context();
@@ -331,14 +366,45 @@ impl DualState {
         self.round_mtp = use_mtp;
         self.switched = switched;
         self.last_mtp_d1 = None;
+        let (d_w, m_w) = (dflash.tap_width(), mtp.hidden());
+        let total = d_w + m_w;
         if !use_mtp {
             let mut mtp_valid = None;
+            let live_dev = match live {
+                Some((TapsBuf::Device { slot, addr, .. }, commit)) if self.d_pending.is_empty() => {
+                    let mt = read_dev_cols(target.runner(), slot, commit, total, d_w, m_w)?;
+                    self.m_taps.extend_from_slice(&mt);
+                    Some((addr, commit))
+                }
+                Some((taps, commit)) => {
+                    let raw = taps.into_host(target.runner(), total)?;
+                    let (dt, mt) = split_taps(&raw, commit, d_w, m_w);
+                    self.d_pending.extend_from_slice(&dt);
+                    self.m_taps.extend_from_slice(&mt);
+                    None
+                }
+                None => None,
+            };
             if self.selector.should_probe_mtp() {
                 let (ms, toks, taps) = self.take_mtp(step.start);
                 self.last_mtp_d1 = flush_mtp(mtp, step.slot, ms, &toks, &taps, step.chunk)?;
                 mtp_valid = Some(ms as usize + toks.len());
             }
-            let (mut drafts, lp) = self.step_dflash(dflash, step.anchor, d_start)?;
+            let (mut drafts, lp) = match live_dev {
+                Some((addr, commit)) => {
+                    let wants = dflash.draft_wants();
+                    let inp = TapsIn::Device {
+                        addr,
+                        rows: commit,
+                        stride: total,
+                    };
+                    let out =
+                        dflash.run_taps(0, step.anchor, d_start, self.d_ctx_pos, inp, wants)?;
+                    self.d_ctx_pos = d_start;
+                    dflash.read_draft(&out)?
+                }
+                None => self.step_dflash(dflash, step.anchor, d_start)?,
+            };
             let k = self.selector.dflash.choose(
                 lp.as_deref(),
                 drafts.len().min(step.room),
@@ -348,12 +414,46 @@ impl DualState {
             drafts.truncate(k);
             return Ok((drafts, mtp_valid));
         }
+        let live_mtp = match live {
+            Some((taps @ TapsBuf::Device { slot, .. }, commit))
+                if self.m_taps.is_empty()
+                    && self.m_tokens.len() == commit
+                    && commit <= step.chunk =>
+            {
+                let dt = read_dev_cols(target.runner(), slot, commit, total, 0, d_w)?;
+                self.d_pending.extend_from_slice(&dt);
+                Some(taps)
+            }
+            Some((taps, commit)) => {
+                let raw = taps.into_host(target.runner(), total)?;
+                let (dt, mt) = split_taps(&raw, commit, d_w, m_w);
+                self.d_pending.extend_from_slice(&dt);
+                self.m_taps.extend_from_slice(&mt);
+                None
+            }
+            None => None,
+        };
         if self.selector.should_probe(can_dflash) {
             let (probe, lp) = self.step_dflash(dflash, step.anchor, d_start)?;
             self.selector.start_probe(probe, lp);
         }
         let (ms, toks, taps) = self.take_mtp(step.start);
-        let hidden = mtp.hidden();
+        let avail = step.depth.min(self.selector.mtp.max_k()).min(step.room);
+        if let Some(dev_taps) = live_mtp {
+            let drafts = draft_mtp(
+                target,
+                mtp,
+                &self.selector.mtp,
+                step.slot,
+                ms,
+                &toks,
+                &dev_taps,
+                Some((d_w, total)),
+                step.start,
+                avail,
+            )?;
+            return Ok((drafts, Some(step.start)));
+        }
         let split = toks.len().saturating_sub(step.chunk);
         if split > 0 {
             flush_mtp(
@@ -361,12 +461,11 @@ impl DualState {
                 step.slot,
                 ms,
                 &toks[..split],
-                &taps[..split * hidden],
+                &taps[..split * m_w],
                 step.chunk,
             )?;
         }
-        let avail = step.depth.min(self.selector.mtp.max_k()).min(step.room);
-        let tail_taps = TapsBuf::Host(taps[split * hidden..].to_vec());
+        let tail_taps = TapsBuf::Host(taps[split * m_w..].to_vec());
         let drafts = draft_mtp(
             target,
             mtp,
@@ -375,20 +474,19 @@ impl DualState {
             ms + split as u32,
             &toks[split..],
             &tail_taps,
+            None,
             step.start,
             avail,
         )?;
         Ok((drafts, Some(step.start)))
     }
 
-    /// Records verified tokens and queues committed taps for next round.
-    pub(crate) fn observe(
+    /// Records verified tokens without copying taps to host yet.
+    pub(crate) fn observe_tokens(
         &mut self,
         drafted: usize,
         accepted: usize,
         committed: &[u32],
-        d_taps: &[f32],
-        m_taps: &[f32],
         stats: Option<&mut SpecStats>,
     ) {
         if let Some(stats) = stats {
@@ -414,8 +512,21 @@ impl DualState {
                 );
             }
         }
-        self.d_pending.extend_from_slice(d_taps);
         self.m_tokens.extend_from_slice(committed);
+    }
+
+    /// Records verified tokens and queues committed taps for next round.
+    pub(crate) fn observe(
+        &mut self,
+        drafted: usize,
+        accepted: usize,
+        committed: &[u32],
+        d_taps: &[f32],
+        m_taps: &[f32],
+        stats: Option<&mut SpecStats>,
+    ) {
+        self.observe_tokens(drafted, accepted, committed, stats);
+        self.d_pending.extend_from_slice(d_taps);
         self.m_taps.extend_from_slice(m_taps);
     }
 }

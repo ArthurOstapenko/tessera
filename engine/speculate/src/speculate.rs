@@ -773,19 +773,33 @@ impl Drafter {
                     }
                     host.extend_from_slice(h);
                 }
-                TapsIn::Device { addr, rows, .. } if is_device => {
+                TapsIn::Device { addr, rows, stride } if is_device => {
                     if rows != n_new {
                         return Err(Error::Rows);
                     }
-                    let pad_to = if idx + 1 == jobs.len() { filled } else { 0 };
-                    d2d.push(D2dCopy {
-                        input: 4,
-                        src: addr,
-                        dst_row,
-                        rows,
-                        pad_to,
-                        width: self.tap_width,
-                    });
+                    let is_last = idx + 1 == jobs.len();
+                    if stride > self.tap_width {
+                        for r in 0..rows {
+                            let pad_to = if is_last && r + 1 == rows { filled } else { 0 };
+                            d2d.push(D2dCopy {
+                                input: 4,
+                                src: addr + (r * stride * 4) as u64,
+                                dst_row: dst_row + r,
+                                rows: 1,
+                                pad_to,
+                                width: self.tap_width,
+                            });
+                        }
+                    } else {
+                        d2d.push(D2dCopy {
+                            input: 4,
+                            src: addr,
+                            dst_row,
+                            rows,
+                            pad_to: if is_last { filled } else { 0 },
+                            width: self.tap_width,
+                        });
+                    }
                 }
                 _ => return Err(Error::Rows),
             }
