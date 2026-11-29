@@ -133,6 +133,93 @@ pub(crate) fn stream(
     })
 }
 
+/// Wraps any weight stream, repacking weights to match `pins`.
+struct RepackStream {
+    inner: Box<dyn Stream>,
+    graph: Graph,
+    pins: Pins,
+}
+
+impl Stream for RepackStream {
+    fn stream(
+        &self,
+        shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
+        take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        self.inner.stream(shares, &mut |at, w| {
+            let weight = &self.graph.weights[at as usize];
+            let want = self.pins.form(&weight.path);
+            let dims = fixed_2d(&self.graph, &weight.ty.shape.0);
+            take(at, repack_weight(w, dims, shares(at), want)?)
+        })
+    }
+
+    fn i64s(&self, name: &str) -> Result<Vec<i64>, Failure> {
+        self.inner.i64s(name)
+    }
+}
+
+fn keep_float(path: &[PathSeg]) -> bool {
+    matches!(path.last(), Some(PathSeg::Field(f)) if f == "router")
+}
+
+/// Repacks eligible float 2D weights of `bundle` into `form`.
+pub fn repack_bundle(
+    mut bundle: crate::Bundle,
+    form: &str,
+    ranks: usize,
+) -> Result<crate::Bundle, Failure> {
+    let target = match form {
+        "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable")?,
+        other => return Err(format!("unsupported --weight-dtype `{other}` (use mxfp8)").into()),
+    };
+    let ranks = ranks.max(1);
+    let matmuls = bundle.graph.matmul_weights();
+    let mut pins = bundle
+        .pins
+        .unwrap_or_else(|| Pins::all(tessera_engine::form::BF16_FORM));
+    let mut forms: Vec<&'static dyn Load> = Vec::with_capacity(bundle.graph.weights.len());
+    let mut layers = 0u64;
+    for (idx, w) in bundle.graph.weights.iter().enumerate() {
+        for seg in &w.path {
+            if let PathSeg::Index(i) = *seg {
+                layers = layers.max(u64::from(i) + 1);
+            }
+        }
+        let src = pins.form(&w.path);
+        let upgrade = matmuls[idx]
+            && matches!(src.name(), "bf16" | "f32" | "f16")
+            && src.name() != target.form.name()
+            && !keep_float(&w.path)
+            && fixed_2d(&bundle.graph, &w.ty.shape.0).is_some_and(|[r, c]| {
+                target.fits([r, c]) && r.is_multiple_of(target.align[0] * ranks)
+            });
+        forms.push(if upgrade { target.form } else { src });
+    }
+    let rebuilt = crate::gguf::pins(&bundle.graph, &forms, layers);
+    pins.weights = rebuilt.weights;
+    pins.named = rebuilt.named;
+    bundle.weights = match bundle.weights {
+        crate::Weights::Streamed(inner) => crate::Weights::Streamed(Box::new(RepackStream {
+            inner,
+            graph: bundle.graph.clone(),
+            pins: pins.clone(),
+        })),
+        crate::Weights::Held(all) => {
+            let mut out = Vec::with_capacity(all.len());
+            for (at, w) in all.into_iter().enumerate() {
+                let weight = &bundle.graph.weights[at];
+                let want = pins.form(&weight.path);
+                let dims = fixed_2d(&bundle.graph, &weight.ty.shape.0);
+                out.push(repack_weight(w, dims, None, want)?);
+            }
+            crate::Weights::Held(out)
+        }
+    };
+    bundle.pins = Some(pins);
+    Ok(bundle)
+}
+
 /// Source view for row-parallel unpacking into f32 batches.
 #[derive(Clone, Copy)]
 enum Source<'a> {

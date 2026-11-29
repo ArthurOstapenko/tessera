@@ -24,6 +24,7 @@ pub static ENTRY: Entry = Entry {
         Flag::switch("--guided"),
         Flag::switch("--reuse-prefix"),
         Flag::text("--manifest", "<name>"),
+        Flag::text("--weight-dtype", "<form>"),
     ],
     open,
 };
@@ -537,6 +538,12 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
                 .map_err(|e| e.to_string()),
         }
     })?;
+    let loaded = match load.given("--weight-dtype") {
+        Some(form) => {
+            tessera_bundle::repack_bundle(loaded, form, o.ranks.count()).map_err(|e| e.to_string())?
+        }
+        None => loaded,
+    };
     let scores = loaded.graph.entries.len() > 1;
     let mut recipe = lowering(o, loaded.pins);
     if wants_paged(o, &settings) && recipe.kept.page().is_none() {

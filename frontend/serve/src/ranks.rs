@@ -96,6 +96,11 @@ impl Ranks {
         self.peers.is_empty() && self.rank == 0
     }
 
+    /// Total ranks in this run.
+    pub(crate) fn count(&self) -> usize {
+        self.peers.len().max(1)
+    }
+
     /// This rank runs rank 0's launches and serves nothing.
     pub(crate) fn follows(&self) -> bool {
         self.rank != 0 && !tessera_engine::sizer::counting()

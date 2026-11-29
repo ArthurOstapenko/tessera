@@ -106,6 +106,10 @@
           "takes": true
         },
         {
+          "flag": "--weight-dtype",
+          "takes": true
+        },
+        {
           "flag": "--draft",
           "takes": true
         },

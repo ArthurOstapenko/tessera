@@ -51,6 +51,31 @@ impl Graph {
         }
         out
     }
+
+    /// Which weights feed only the right side of matmuls.
+    pub fn matmul_weights(&self) -> Vec<bool> {
+        let mut of = vec![None; self.nodes.len()];
+        for (i, n) in self.nodes.iter().enumerate() {
+            if let Op::Weight(w) = n.op {
+                of[i] = Some(w as usize);
+            }
+        }
+        let mut direct = vec![true; self.weights.len()];
+        let mut used = vec![false; self.weights.len()];
+        for n in &self.nodes {
+            for (pos, &a) in n.args.iter().enumerate() {
+                if let Some(w) = of[a.0 as usize] {
+                    used[w] = true;
+                    if n.op != Op::Matmul || pos != 1 {
+                        direct[w] = false;
+                    }
+                }
+            }
+        }
+        (0..self.weights.len())
+            .map(|i| used[i] && direct[i])
+            .collect()
+    }
 }
 
 /// A weight the loader binds by path.
