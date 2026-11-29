@@ -8,8 +8,8 @@ use tessera_graph::{
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::rule::ProposeFn;
 use tessera_lower::{
-    ByBackend, Cluster, Device, Draft, Kernel, Launch, Limits, Link, Load, Needs, Platform, Rule,
-    Source, Step, T, Term, Tree, Zone, ZoneKind, lower,
+    ByBackend, Cluster, Device, Draft, Error, Kernel, Launch, Limits, Link, Load, Needs, Platform,
+    Rule, Source, Step, T, Term, Tree, Unsupported, Zone, ZoneKind, lower,
 };
 use tessera_sim::Tag;
 
@@ -81,39 +81,57 @@ fn propose_heavy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(vec![Draft::new(FixedGpu { heavy: true }, [x], len)])
 }
 
-fn softmax_graph(dims: Vec<Dim>) -> Graph {
+fn stage_chain(dims: Vec<Dim>, stages: &[Stage]) -> Graph {
     let mut g = Graph::new(dims);
     let ty = TensorType {
         dtype: DType::F32,
         shape: Shape(vec![Rows.into(), 16u64.into()]),
         placement: Placement::Replicated,
     };
-    let x = NodeId(0);
     g.nodes.push(Node {
         op: Op::Input { entry: 0, port: 0 },
         args: vec![],
         ty: ty.clone(),
         numerics: None,
     });
-    let out = NodeId(1);
-    g.nodes.push(Node {
-        op: Op::Row(Row(vec![Stage::Softmax])),
-        args: vec![x],
-        ty: ty.clone(),
-        numerics: None,
-    });
+    for (i, stage) in stages.iter().enumerate() {
+        g.nodes.push(Node {
+            op: Op::Row(Row(vec![stage.clone()])),
+            args: vec![NodeId(i as u32)],
+            ty: ty.clone(),
+            numerics: None,
+        });
+    }
     g.entries.push(Entry {
         kind: EntryKind::Forward,
         inputs: vec![Port {
             role: Role::Tokens,
-            ty: ty.clone(),
+            ty,
         }],
         outputs: vec![Output {
             role: Role::Logits,
-            node: out,
+            node: NodeId(stages.len() as u32),
         }],
     });
     g
+}
+
+fn propose_fused(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let node = tree.node(at);
+    if !matches!(node.term, Term::Stage(Stage::UnitSum)) {
+        return None;
+    }
+    let mid = node.args[0];
+    if !matches!(tree.node(mid).term, Term::Stage(Stage::Center)) {
+        return None;
+    }
+    let len = tree.elements(at);
+    let x = tree.node(mid).args[0];
+    Some(vec![Draft::new(
+        Map::plain(vec![MapStage::Scale(1.0)]),
+        [x],
+        len,
+    )])
 }
 
 fn gb10_platform() -> Platform {
@@ -126,7 +144,7 @@ fn gb10_platform() -> Platform {
 
 #[test]
 fn cpu_keeps_made() {
-    let g = softmax_graph(vec![Dim::bounded(Rows, 8)]);
+    let g = stage_chain(vec![Dim::bounded(Rows, 8)], &[Stage::Softmax]);
     let rule = Rule::made("mixed_ways", "way_zone_test", propose_mixed as ProposeFn);
     let cpu = Device::default().zoned(Cluster::cpu("cpu")).adding(rule);
     let plan = lower(&g, 0, &[(Rows, 4)], &cpu).unwrap();
@@ -138,7 +156,10 @@ fn cpu_keeps_made() {
 
 #[test]
 fn gpu_zones_match() {
-    let g = softmax_graph(vec![Dim::bounded(Seqs, 30), Dim::bounded(Rows, 240)]);
+    let g = stage_chain(
+        vec![Dim::bounded(Seqs, 30), Dim::bounded(Rows, 240)],
+        &[Stage::Softmax],
+    );
     let rule = Rule::made("heavy_gpu", "way_zone_test", propose_heavy as ProposeFn);
     let dev = Device::default()
         .on(gb10_platform())
@@ -158,7 +179,10 @@ fn gpu_zones_match() {
 
 #[test]
 fn ranked_plans_one_zone() {
-    let g = softmax_graph(vec![Dim::bounded(Seqs, 30), Dim::bounded(Rows, 240)]);
+    let g = stage_chain(
+        vec![Dim::bounded(Seqs, 30), Dim::bounded(Rows, 240)],
+        &[Stage::Softmax],
+    );
     let rule = Rule::made("heavy_gpu", "way_zone_test", propose_heavy as ProposeFn);
     let ranked_mesh = Device::default()
         .on(gb10_platform())
@@ -194,4 +218,33 @@ fn ranked_plans_one_zone() {
     let plan = lower(&g, 0, &[(Seqs, 30), (Rows, 240)], &ranked_mixed).unwrap();
     assert!(!plan.zoned());
     assert!(plan.zones.iter().all(|&z| z == 0));
+}
+
+#[test]
+fn deep_chain_stack() {
+    let depth = 1500;
+    let g = stage_chain(vec![Dim::bounded(Rows, 8)], &vec![Stage::Softmax; depth]);
+    let rule = Rule::made("mixed_ways", "way_zone_test", propose_mixed as ProposeFn);
+    let cpu = Device::default().zoned(Cluster::cpu("cpu")).adding(rule);
+    let handle = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || lower(&g, 0, &[(Rows, 4)], &cpu).unwrap())
+        .unwrap();
+    let plan = handle.join().expect("deep chain overflowed 2 MiB stack");
+    assert_eq!(plan.steps.len(), depth);
+}
+
+#[test]
+fn uncovered_skips_covered() {
+    let stages = [Stage::Center, Stage::UnitSum, Stage::Softmax];
+    let g = stage_chain(vec![Dim::bounded(Rows, 8)], &stages);
+    let rule = Rule::made("fused_center", "way_zone_test", propose_fused as ProposeFn);
+    let cpu = Device::default().zoned(Cluster::cpu("cpu")).adding(rule);
+    let Err(Error::Unsupported(what)) = lower(&g, 0, &[(Rows, 4)], &cpu) else {
+        panic!("expected uncovered error");
+    };
+    let Unsupported::Uncovered(u) = what else {
+        panic!("expected Uncovered, got {what:?}");
+    };
+    assert_eq!(u.term, Term::Stage(Stage::Softmax));
 }
