@@ -277,8 +277,13 @@ jobs:
 
   github-release:
     # Uploads binaries, SHA256SUMS and provenance attestations to the GitHub Release.
+    # Runs when crates or npm fail, so that install.sh still has its assets.
+    # Re-running a failed crates or npm job also re-runs this job to update the notes.
     needs: [release, build, crates, npm]
-    if: needs.release.outputs.publish == 'true'
+    if: >-
+      !cancelled()
+      && needs.release.outputs.publish == 'true'
+      && needs.build.result == 'success'
     runs-on: ubuntu-latest
     concurrency:
       group: release-github-${{ needs.release.outputs.tag }}
@@ -320,14 +325,20 @@ jobs:
           COMMIT: ${{ needs.release.outputs.commit }}
           PRERELEASE: ${{ needs.release.outputs.prerelease }}
           PUBLIC: ${{ github.event.repository.visibility == 'public' }}
+          CRATES: ${{ needs.crates.result }}
+          NPM: ${{ needs.npm.result }}
         run: |
           set -euo pipefail
           {
             echo "<!-- tessera-artifacts:start -->"
             echo "### Artifacts"
             echo
-            echo "- crates.io: \`tessera-engine\`, \`tessera-frontend\`, \`tessera-cli\`, \`tessera-trace-derive\`, \`tessera-kernel-macro\` (\`$VERSION\`)"
-            echo "- npm: \`npx @kindlingai/tessera@$VERSION\`"
+            if [ "$CRATES" = success ]; then
+              echo "- crates.io: \`tessera-engine\`, \`tessera-frontend\`, \`tessera-cli\`, \`tessera-trace-derive\`, \`tessera-kernel-macro\` (\`$VERSION\`)"
+            fi
+            if [ "$NPM" = success ]; then
+              echo "- npm: \`npx @kindlingai/tessera@$VERSION\`"
+            fi
             echo "- Install: \`curl --proto '=https' --tlsv1.2 -LsSf https://github.com/$GH_REPO/releases/latest/download/install.sh | sh\`"
             echo "- Binaries: \`tesserax-linux-x64\`, \`tesserax-linux-arm64\`, \`tesserax-darwin-arm64\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
             if [ "$PUBLIC" = true ]; then
