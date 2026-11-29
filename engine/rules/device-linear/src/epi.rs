@@ -4,7 +4,7 @@ use super::{Backend, THREADS, needs};
 use tessera_graph::{Act, Op, Stage};
 use tessera_linear::Dense;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Draft, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree};
+use tessera_lower::{Arg, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree};
 
 /// One thread's trip. Bf16 widens with one integer op.
 pub(crate) fn trip(float: usize, int: usize, loads: usize, bytes: usize) -> Ops {
@@ -593,14 +593,4 @@ pub(crate) fn gemv_epilogue(tree: &Tree, mut at: T) -> Option<(T, u32, f32, f32)
         (a, at) = (s, tree.node(at).args[0]);
     }
     (mode == 0 || !tree.root(at)).then_some((at, mode, a, b))
-}
-
-pub(crate) type GemvCheck = fn(&Tree, T, u32, f32, f32) -> Option<Result<Vec<Draft>, String>>;
-
-pub(crate) fn gemv_propose(tree: &Tree, at: T, check: GemvCheck) -> Option<Vec<Draft>> {
-    if tree.node(at).form.name() != "f32" {
-        return None;
-    }
-    let (mat, mode, a, b) = gemv_epilogue(tree, at)?;
-    check(tree, mat, mode, a, b)?.ok()
 }
