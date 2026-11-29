@@ -330,7 +330,7 @@ pub(crate) fn pull_raw(
     shares: &dyn Fn(u32) -> Option<(u32, usize, usize)>,
 ) -> Result<(Vec<Loaded>, Pins), Failure> {
     let slices = offer.slices();
-    let claims = names::resolve(graph, &slices, rules)?;
+    let claims = names::resolve_offer(graph, offer, &slices, rules)?;
     let by_name: std::collections::HashMap<&str, &tessera_checkpoint::Slice> =
         slices.iter().map(|s| (s.name.as_str(), s)).collect();
     let count = claims.len();
@@ -397,7 +397,7 @@ pub fn pins(
     rules: &[&[Rule]],
 ) -> Result<Pins, Box<dyn Error + Send + Sync>> {
     let slices = offer.slices();
-    let claims = names::resolve(graph, &slices, rules)?;
+    let claims = names::resolve_offer(graph, offer, &slices, rules)?;
     let by_name: std::collections::HashMap<&str, &tessera_checkpoint::Slice> =
         slices.iter().map(|s| (s.name.as_str(), s)).collect();
     let mut forms: Vec<&'static dyn Load> = Vec::with_capacity(claims.len());
@@ -450,7 +450,7 @@ pub fn each(
     mut take: impl FnMut(Weight, &'static dyn Load) -> Result<(), Box<dyn Error + Send + Sync>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let slices = offer.slices();
-    let claims = names::resolve(graph, &slices, rules)?;
+    let claims = names::resolve_offer(graph, offer, &slices, rules)?;
     let by_name: std::collections::HashMap<&str, &tessera_checkpoint::Slice> =
         slices.iter().map(|s| (s.name.as_str(), s)).collect();
     for (at, c) in claims.iter().enumerate() {
@@ -587,7 +587,7 @@ pub fn load_tapped(
         taps,
         json: &json,
     };
-    let built = step(arch, &ask)?;
+    let built = step(arch, &ask).map_err(|e| names::context(e, arch.name, None))?;
     let ple = match arch.ple {
         Some(ple) => ple(&ask, &built.1)?,
         None => None,

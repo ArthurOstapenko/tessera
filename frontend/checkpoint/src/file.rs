@@ -381,6 +381,13 @@ impl Offer for File {
             bytes: (end - start) as usize,
         }))
     }
+
+    fn origin(&self) -> Option<String> {
+        Some(match &self.backing {
+            Backing::Disk(disk) => disk.path().display().to_string(),
+            Backing::Web(url) => url.clone(),
+        })
+    }
 }
 
 /// One safetensors file, or a split one's shards.
@@ -461,5 +468,19 @@ impl Offer for Shards {
 
     fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
         self.holding(name).ok()?.filed(name)
+    }
+
+    fn origin(&self) -> Option<String> {
+        let first = self.0.first()?;
+        if self.0.len() == 1 {
+            return first.origin();
+        }
+        match &first.backing {
+            Backing::Disk(disk) => {
+                let dir = disk.path().parent().unwrap_or(disk.path());
+                Some(format!("{} ({} shards)", dir.display(), self.0.len()))
+            }
+            Backing::Web(url) => Some(url.clone()),
+        }
     }
 }

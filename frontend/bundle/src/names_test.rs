@@ -141,6 +141,19 @@ fn rules_decide() {
     let user = rules(r#"{"layers.*.q": "elsewhere.*"}"#).unwrap();
     let failed = resolve(&g, &slices, &[&repo, &user]).unwrap_err();
     assert_eq!(failed.missing, ["layers.0.q", "layers.1.q"]);
+    let text = failed.to_string();
+    assert!(
+        text.contains("layers.0.q (expected elsewhere.0): in no slice"),
+        "{text}"
+    );
+    let wrapped = crate::names::context(
+        Box::new(failed),
+        "MTP layer 78",
+        Some("drop --mtp to serve the target model alone."),
+    );
+    let shown = wrapped.to_string();
+    assert!(shown.contains("MTP layer 78:"), "{shown}");
+    assert!(shown.contains("hint: drop --mtp"), "{shown}");
     let wrong = rules(r#"{"norm": "model.layers.0.self_attn.query"}"#).unwrap();
     let failed = resolve(&g, &slices, &[&repo, &wrong]).unwrap_err();
     assert!(

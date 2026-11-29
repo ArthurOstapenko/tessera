@@ -770,4 +770,12 @@ impl Offer for Quant {
         }
         self.shards.filed(name)
     }
+
+    fn origin(&self) -> Option<String> {
+        self.shards.origin()
+    }
+
+    fn notes(&self) -> Vec<String> {
+        self.shards.notes()
+    }
 }

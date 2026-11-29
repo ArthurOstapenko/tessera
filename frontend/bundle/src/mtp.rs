@@ -72,7 +72,12 @@ pub fn load(
     let slices = offer.slices();
     let eh = format!("model.layers.{layer}.eh_proj.weight");
     if !slices.iter().any(|s| s.name == eh) {
-        return Err(format!("checkpoint has no MTP layer {layer} (missing {eh})").into());
+        return Err(format!(
+            "MTP layer {layer} (in {}): missing {eh}\n\
+             hint: checkpoint has no MTP weights. Drop --mtp to serve the target model alone.",
+            dir.display()
+        )
+        .into());
     }
     let idx_prefix = format!("model.layers.{layer}.self_attn.indexer.");
     let indexed =
@@ -86,7 +91,12 @@ pub fn load(
     };
     let mut all_rules = rules(layer, indexed, rotated);
     all_rules.extend_from_slice(user);
-    let mtp_pins = mtp_pins(&graph, offer.as_ref(), &[&all_rules])?;
+    let label = format!("MTP layer {layer}");
+    let hint = format!(
+        "checkpoint lacks complete MTP layer {layer} weights. Drop --mtp to serve the target model alone."
+    );
+    let mtp_pins = mtp_pins(&graph, offer.as_ref(), &[&all_rules])
+        .map_err(|e| crate::names::context(e, &label, Some(&hint)))?;
     let tap = [mtp_model::tap_layer(&target_cfg)];
     let target = load_tapped(
         dir,
@@ -96,7 +106,8 @@ pub fn load(
         overrides,
         manifest,
         &tap,
-    )?;
+    )
+    .map_err(|e| crate::names::context(e, "target", None))?;
     let weights = Weights::Streamed(Box::new(Streamed {
         graph: graph.clone(),
         offer,

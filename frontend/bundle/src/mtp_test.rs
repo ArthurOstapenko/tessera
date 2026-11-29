@@ -141,6 +141,109 @@ fn check_head_mxfp8() {
     );
 }
 
+/// Writes one minimal safetensors file with zero-filled tensors.
+fn write_st(path: &std::path::Path, entries: &[(&str, &str, &[usize])]) {
+    let (mut hdr, mut data) = (serde_json::Map::new(), Vec::new());
+    for &(name, dtype, shape) in entries {
+        let width = match dtype {
+            "F32" => 4,
+            "F16" | "BF16" => 2,
+            _ => 1,
+        };
+        let len: usize = shape.iter().product::<usize>() * width;
+        let from = data.len();
+        data.resize(from + len, 0);
+        hdr.insert(
+            name.into(),
+            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [from, data.len()]}),
+        );
+    }
+    let text = serde_json::to_string(&hdr).unwrap();
+    let mut bytes = (text.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.extend_from_slice(&data);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Checks MTP load diagnostics for absent layer and missing codes.
+fn check_missing_mtp() {
+    let dir = tessera_testkit::scratch(&format!("{}-mtp-diag", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), GLM_CONFIG).unwrap();
+    let zero = [
+        ("embed_tokens.weight", "F32", [64, 128].as_slice()),
+        ("norm.weight", "F32", [128].as_slice()),
+        ("lm_head.weight", "F32", [64, 128].as_slice()),
+    ];
+    write_st(&dir.join("dense/exlr8-vocab.safetensors"), &zero);
+    let absent = crate::mtp::load(
+        &dir,
+        ([1, 8], tessera_engine::Steps::Plain),
+        &[],
+        &crate::Overrides::default(),
+        None,
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(absent.contains("MTP layer 78"), "{absent}");
+    assert!(absent.contains(&dir.display().to_string()), "{absent}");
+    assert!(
+        absent.contains("model.layers.78.eh_proj.weight"),
+        "{absent}"
+    );
+    assert!(absent.contains("Drop --mtp"), "{absent}");
+    // Present MTP dense shard and expert index, missing expert codes.
+    let target = config(GLM_CONFIG, 1, 8).unwrap();
+    let g = mtp_model::stepper::<Moe>(&mtp_model::config(&target, false));
+    let r = rules(78, false, false);
+    let mut dense = Vec::new();
+    for s in mock_slices(&g, &r, Stored::F32, Stored::F32) {
+        if let Some(local) = s.name.strip_prefix("model.layers.78.")
+            && !local.starts_with("mlp.experts.")
+            && !local.starts_with("mlp.shared_experts.")
+        {
+            dense.push((s.name, s.shape));
+        }
+    }
+    let full_refs: Vec<(&str, &str, &[usize])> = dense
+        .iter()
+        .map(|(n, sh)| (n.as_str(), "F32", sh.as_slice()))
+        .collect();
+    write_st(&dir.join("dense/exlr8-dense.safetensors"), &full_refs);
+    write_st(
+        &dir.join("experts/exlr8-layer-078.index.safetensors"),
+        &[
+            ("signs.in", "I8", &[128]),
+            ("k3.gate.svh", "F16", &[2, 128]),
+        ],
+    );
+    let err = crate::mtp::load(
+        &dir,
+        ([1, 8], tessera_engine::Steps::Plain),
+        &[],
+        &crate::Overrides::default(),
+        None,
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(err.contains("MTP layer 78"), "{err}");
+    assert!(err.contains(&dir.display().to_string()), "{err}");
+    assert!(
+        err.contains("moe.gate (expected model.layers.78.mlp.experts.{}.gate_proj): in no slice"),
+        "{err}"
+    );
+    assert!(
+        err.contains("experts/exlr8-layer-078.index.safetensors has no experts/exlr8-layer-078.k3.safetensors"),
+        "{err}"
+    );
+    assert!(err.contains("Drop --mtp"), "{err}");
+}
+
 #[test]
 fn mtp_names_resolve() {
     let target = config(GLM_CONFIG, 1, 8).unwrap();
@@ -172,4 +275,5 @@ fn mtp_names_resolve() {
         std_g.weights.len()
     );
     check_head_mxfp8();
+    check_missing_mtp();
 }

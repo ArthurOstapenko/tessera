@@ -87,6 +87,14 @@ pub trait Offer: Send + Sync {
         }
         self.packed(name)
     }
+    /// Checkpoint path, folder or URL, if known.
+    fn origin(&self) -> Option<String> {
+        None
+    }
+    /// Notes on missing or skipped weight files found on scan.
+    fn notes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A float's bf16 bytes.

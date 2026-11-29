@@ -206,6 +206,19 @@ impl Offer for Overlay<'_> {
         }
         self.source(name).packed_axis(name, axis, range)
     }
+
+    fn origin(&self) -> Option<String> {
+        match (self.primary.origin(), self.fallback.origin()) {
+            (Some(a), Some(b)) => Some(format!("{a}, {b}")),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let mut out = self.primary.notes();
+        out.extend(self.fallback.notes());
+        out
+    }
 }
 
 fn has_index(name: &str) -> bool {
@@ -358,7 +371,8 @@ pub fn load(
         overrides,
         manifest,
         &tap_layers,
-    )?;
+    )
+    .map_err(|e| crate::names::context(e, "target", None))?;
     let draft_exlr8 = exlr8::is_release(draft_dir);
     let draft_offer = offer(draft_dir, None)?;
     let draft_slices = draft_offer.slices();
@@ -379,7 +393,8 @@ pub fn load(
             config.stack.layers,
             &[&rules],
             config.quant,
-        )?
+        )
+        .map_err(|e| crate::names::context(e, "DFlash drafter", None))?
     };
     let weights = Weights::Streamed(Box::new(DraftWeights {
         graph: graph.clone(),

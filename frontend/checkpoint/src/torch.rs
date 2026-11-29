@@ -6,12 +6,13 @@ use crate::pickle::{self, DType, MAX_PICKLE, Value, View};
 use crate::zip::{self, Entry};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tessera_engine::storage::Form;
 use tessera_engine::{Bf16, F16};
 
 /// A `torch.save` file. Nested dict keys join with `.`.
 pub struct Torch {
+    path: PathBuf,
     file: fs::File,
     size: u64,
     views: BTreeMap<String, (View, Entry)>,
@@ -216,7 +217,12 @@ impl Torch {
             }
             views.insert(name, (view, entry));
         }
-        Ok(Self { file, size, views })
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+            size,
+            views,
+        })
     }
 
     pub fn shape(&self, name: &str) -> Option<&[usize]> {
@@ -323,5 +329,9 @@ impl Offer for Torch {
         let stride = 2 * row_elems;
         let all = self.packed(name)?;
         Ok(all[first * stride..(first + count) * stride].to_vec())
+    }
+
+    fn origin(&self) -> Option<String> {
+        Some(self.path.display().to_string())
     }
 }

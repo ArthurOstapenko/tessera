@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tessera_engine::block;
 use tessera_engine::storage::{self, Form};
 
@@ -205,6 +205,7 @@ struct Entry {
 }
 
 pub struct Gguf {
+    path: PathBuf,
     file: File,
     data: u64,
     metadata: BTreeMap<String, Meta>,
@@ -269,6 +270,7 @@ impl Gguf {
             }
         }
         Ok(Self {
+            path: path.to_path_buf(),
             file: reader.file.into_inner(),
             data,
             metadata,
@@ -444,5 +446,9 @@ impl Offer for Gguf {
             GgufType::F32 => Err(Error::DType(format!("{name} holds floats, not a form"))),
             _ => Ok(self.bytes(name)?.2),
         }
+    }
+
+    fn origin(&self) -> Option<String> {
+        Some(self.path.display().to_string())
     }
 }

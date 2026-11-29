@@ -84,7 +84,7 @@ pub(super) fn open_target(
     let shares = |at: u32| shares[at as usize];
     (target.weights)
         .each_counted(&o.progress, count, shares, |at, w| engine.load_weight(at, w))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("target weights: {e}"))?;
     engine.ready().map_err(|e| e.to_string())?;
     Ok((engine, target))
 }
@@ -215,7 +215,7 @@ pub(super) fn open_drafter(
     let take = |at, w: &_| drafter.load_weight(at, w);
     pair.weights
         .each_counted(&o.progress, count, |at| shares[at as usize], take)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("DFlash drafter weights: {e}"))?;
     Ok(drafter)
 }
 

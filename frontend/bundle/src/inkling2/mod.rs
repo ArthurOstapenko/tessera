@@ -278,4 +278,12 @@ impl Offer for Inkling2Offer {
         self.refuse(name)?;
         self.inner.packed_axis(name, axis, range)
     }
+
+    fn origin(&self) -> Option<String> {
+        self.inner.origin()
+    }
+
+    fn notes(&self) -> Vec<String> {
+        self.inner.notes()
+    }
 }

@@ -73,7 +73,7 @@ pub(super) fn open_mtp(
     let take = |at, w: &_| drafter.load_weight(at, w);
     pair.weights
         .each_counted(&o.progress, count, |at| shares[at as usize], take)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("MTP layer {} weights: {e}", pair.layer))?;
     Ok(drafter)
 }
 

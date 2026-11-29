@@ -59,7 +59,7 @@ pub(crate) fn pins(
     select: impl Fn(&[PathSeg]) -> bool,
 ) -> Result<Pins, Failure> {
     let slices = offer.slices();
-    let claims = crate::names::resolve(graph, &slices, rules)?;
+    let claims = crate::names::resolve_offer(graph, offer, &slices, rules)?;
     let mut forms: Vec<&'static dyn Load> = Vec::with_capacity(claims.len());
     for (c, w) in claims.iter().zip(&graph.weights) {
         let slice = slices.iter().find(|s| s.name == c.name).expect("resolved");

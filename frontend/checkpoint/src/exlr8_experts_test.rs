@@ -415,6 +415,26 @@ fn check_mixed_widths(dir: &Path) {
     assert!(short.packed(&format!("{at}down.weight"), None).is_err());
 }
 
+/// Reports missing codes files when an expert index exists alone.
+fn check_missing_codes(dir: &Path) {
+    write_dense_stubs(dir, 1);
+    let idx = vec![
+        ("signs.in", "I8", vec![128], vec![1u8; 128]),
+        ("k3.gate.svh", "F16", vec![2, 128], halves(&vec![1.0; 256])),
+    ];
+    write(&dir.join("experts/exlr8-layer-078.index.safetensors"), &idx);
+    let rel = Release::open(dir).width(3);
+    assert_eq!(rel.origin().as_deref(), Some(dir.to_str().unwrap()));
+    assert!(rel.slices().iter().all(|s| !s.name.contains("layers.78.")));
+    let notes = rel.notes();
+    assert_eq!(
+        notes,
+        [
+            "layer 78: experts/exlr8-layer-078.index.safetensors has no experts/exlr8-layer-078.k3.safetensors"
+        ]
+    );
+}
+
 #[test]
 fn experts_and_manifests() {
     let dir = tessera_testkit::scratch(&format!("{}-exlr8-experts", std::process::id()));
@@ -423,6 +443,7 @@ fn experts_and_manifests() {
     check_manifest_widths(&dir.join("manifest"));
     check_latent_moe(&dir.join("latent"));
     check_mixed_widths(&dir.join("mixed"));
+    check_missing_codes(&dir.join("missing"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

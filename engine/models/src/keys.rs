@@ -2,7 +2,7 @@
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use tessera_trace::hf::{Key, Named, Object, TEXT_CONFIG};
 
@@ -26,6 +26,14 @@ impl Offered {
     }
 }
 
+/// Optional context, expected names and notes on a failure.
+#[derive(Debug, Default, PartialEq)]
+struct Detail {
+    context: Option<String>,
+    expected: BTreeMap<String, String>,
+    notes: Vec<String>,
+}
+
 /// Why read paths and offered sources do not pair off.
 #[derive(Debug, PartialEq)]
 pub struct Unresolved {
@@ -37,6 +45,7 @@ pub struct Unresolved {
     pub ambiguous: Vec<(String, Vec<String>)>,
     /// Paths whose value the model cannot take, and why.
     pub misfit: Vec<(String, String)>,
+    detail: Option<Box<Detail>>,
 }
 
 impl Unresolved {
@@ -46,7 +55,41 @@ impl Unresolved {
             missing: Vec::new(),
             ambiguous: Vec::new(),
             misfit: Vec::new(),
+            detail: None,
         }
+    }
+
+    fn detail(&mut self) -> &mut Detail {
+        self.detail.get_or_insert_with(Default::default)
+    }
+
+    /// Component and source label attached to this failure.
+    pub fn context(&self) -> Option<&str> {
+        self.detail.as_deref()?.context.as_deref()
+    }
+
+    /// Sets the component and source label on this failure.
+    pub fn set_context(&mut self, context: impl Into<String>) {
+        self.detail().context = Some(context.into());
+    }
+
+    /// Appends one note or recovery hint.
+    pub fn push_note(&mut self, note: impl Into<String>) {
+        self.detail().notes.push(note.into());
+    }
+
+    /// Appends notes on missing sources or recovery.
+    pub fn extend_notes(&mut self, notes: impl IntoIterator<Item = String>) {
+        let mut iter = notes.into_iter().peekable();
+        if iter.peek().is_some() {
+            self.detail().notes.extend(iter);
+        }
+    }
+
+    /// Records a missing `path` and the `expected` name.
+    pub fn missing_as(&mut self, path: String, expected: String) {
+        self.detail().expected.insert(path.clone(), expected);
+        self.missing.push(path);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -56,14 +99,40 @@ impl Unresolved {
 
 impl fmt::Display for Unresolved {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        let ctx = self.context();
+        let indent = if ctx.is_some() { "  " } else { "" };
+        if let Some(ctx) = ctx {
+            write!(f, "{ctx}:")?;
+            first = false;
+        }
+        let mut line = |args: fmt::Arguments<'_>| -> fmt::Result {
+            if !first {
+                writeln!(f)?;
+            }
+            first = false;
+            write!(f, "{indent}{args}")
+        };
+        let expected = self.detail.as_deref().map(|d| &d.expected);
         for path in &self.missing {
-            writeln!(f, "{path}: in no {}", self.source)?;
+            match expected.and_then(|e| e.get(path)) {
+                Some(want) => line(format_args!(
+                    "{path} (expected {want}): in no {}",
+                    self.source
+                ))?,
+                None => line(format_args!("{path}: in no {}", self.source))?,
+            }
         }
         for (path, held) in &self.ambiguous {
-            writeln!(f, "{path}: ambiguous across {}", held.join(", "))?;
+            line(format_args!("{path}: ambiguous across {}", held.join(", ")))?;
         }
         for (path, why) in &self.misfit {
-            writeln!(f, "{path}: {why}")?;
+            line(format_args!("{path}: {why}"))?;
+        }
+        if let Some(detail) = &self.detail {
+            for note in &detail.notes {
+                line(format_args!("{note}"))?;
+            }
         }
         Ok(())
     }
@@ -159,8 +228,13 @@ impl<'a> Keys<'a> {
     }
 
     /// Values beside read ones that nothing read, else the failures.
-    pub fn finish(self) -> Result<Vec<String>, Unresolved> {
+    pub fn finish(mut self) -> Result<Vec<String>, Unresolved> {
         if !self.unresolved.is_empty() {
+            if !self.offers.is_empty() {
+                let names: Vec<&str> = self.offers.iter().map(|o| o.name.as_str()).collect();
+                self.unresolved
+                    .set_context(format!("in {}", names.join(", ")));
+            }
             return Err(self.unresolved);
         }
         let mut unread = Vec::new();

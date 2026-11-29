@@ -1,7 +1,7 @@
 //! Pairs the graph's weights with the slices a checkpoint offers.
 
 use std::collections::BTreeMap;
-use tessera_checkpoint::Slice;
+use tessera_checkpoint::{Offer, Slice};
 use tessera_engine::keys::Unresolved;
 use tessera_engine::{Graph, PathSeg};
 
@@ -289,7 +289,7 @@ pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Cla
                 });
                 match claim {
                     Some(c) => out.push(c),
-                    None => failed.missing.push(r.text),
+                    None => failed.missing_as(r.text, expected_name(&stem, r.part)),
                 }
                 continue;
             }
@@ -307,7 +307,7 @@ pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Cla
                 (None, Some(s)) => {
                     (failed.misfit).push((r.text, format!("{} has another shape", s.name)))
                 }
-                (None, None) => failed.missing.push(r.text),
+                (None, None) => failed.missing_as(r.text, expected_name(&stem, r.part)),
             }
             continue;
         }
@@ -338,6 +338,52 @@ pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Cla
     match failed.is_empty() {
         true => Ok(out),
         false => Err(failed),
+    }
+}
+
+/// Expected tensor stem for a missing ruled weight.
+fn expected_name(stem: &str, part: Option<&str>) -> String {
+    match part {
+        Some("w") | None => stem.into(),
+        Some(p) => format!("{stem}.{p}"),
+    }
+}
+
+/// Resolves weights against `offer`, adding source and notes on failure.
+pub(crate) fn resolve_offer(
+    g: &Graph,
+    offer: &dyn Offer,
+    slices: &[Slice],
+    rules: &[&[Rule]],
+) -> Result<Vec<Claim>, Unresolved> {
+    resolve(g, slices, rules).map_err(|mut err| {
+        if let Some(origin) = offer.origin() {
+            err.set_context(format!("in {origin}"));
+        }
+        err.extend_notes(offer.notes());
+        err
+    })
+}
+
+/// Attaches component `label` and optional `hint` to a load error.
+pub(crate) fn context(err: crate::Failure, label: &str, hint: Option<&str>) -> crate::Failure {
+    match err.downcast::<Unresolved>() {
+        Ok(mut u) => {
+            let next = match u.context() {
+                Some(loc) if loc.starts_with("in ") => format!("{label} ({loc})"),
+                Some(prev) => format!("{label} {prev}"),
+                None => label.into(),
+            };
+            u.set_context(next);
+            if let Some(hint) = hint {
+                u.push_note(format!("hint: {hint}"));
+            }
+            u
+        }
+        Err(e) => match hint {
+            Some(hint) => format!("{label}: {e}\nhint: {hint}").into(),
+            None => format!("{label}: {e}").into(),
+        },
     }
 }
 

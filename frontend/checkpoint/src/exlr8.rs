@@ -32,8 +32,8 @@ pub struct Release {
     /// A directory, or a URL prefix ending in `/`.
     at: Where,
     files: Mutex<HashMap<String, Arc<File>>>,
-    /// Cached slice inventory across all shards.
-    slices: Mutex<Option<Vec<Slice>>>,
+    /// Cached slice inventory and scan notes across all shards.
+    slices: Mutex<Option<(Vec<Slice>, Vec<String>)>>,
     /// Release layout: `dense/` single-group or multi-group.
     layout: Layout,
     /// Fallback trellis width for routed experts without a manifest.
@@ -323,28 +323,41 @@ impl Release {
     }
 
     /// Trellis forms for one routed layer's projections.
-    fn expert_forms(&self, layer: usize) -> Option<experts::Forms> {
+    fn expert_forms(&self, layer: usize) -> Result<experts::Forms, String> {
+        let index = experts::index_file(layer);
         let mut routed = Vec::with_capacity(3);
         let mut shared = Vec::with_capacity(3);
         for p in experts::Proj::ALL {
             let kr = self.expert_width(layer, false, p);
             let ks = self.expert_width(layer, true, p);
-            let book = |k: u32| {
+            let book = |k: u32| -> Result<Codebook, String> {
                 let file = experts::codes_file(layer, k);
-                let book = self.with(&file, |f| experts::codebook(f, false, p)).ok()?;
-                trellis::form_for(k, book).map(|_| book)
+                if !self.exists(&file) {
+                    return Err(format!(
+                        "layer {layer}: {index}.safetensors has no {file}.safetensors"
+                    ));
+                }
+                let book = self
+                    .with(&file, |f| experts::codebook(f, false, p))
+                    .map_err(|e| format!("layer {layer}: {file}.safetensors: {e}"))?;
+                trellis::form_for(k, book)
+                    .map(|_| book)
+                    .ok_or_else(|| format!("layer {layer}: {file}.safetensors lacks k{k} {book:?}"))
             };
             let rbook = book(kr)?;
             routed.push(match self.expert_mix(layer, p) {
                 // Every width's file must use one codebook.
                 Some(each) => {
-                    let all = experts::distinct(each);
-                    if all.iter().any(|k| book(*k) != Some(rbook)) {
-                        return None;
+                    for k in experts::distinct(each) {
+                        if book(k)? != rbook {
+                            return Err(format!("layer {layer}: mixed {} codebooks", p.name()));
+                        }
                     }
-                    trellis::mixed_for(rbook)?
+                    trellis::mixed_for(rbook)
+                        .ok_or_else(|| format!("layer {layer}: mixed {rbook:?} unsupported"))?
                 }
-                None => trellis::form_for(kr, rbook)?,
+                None => trellis::form_for(kr, rbook)
+                    .ok_or_else(|| format!("layer {layer}: k{kr} {rbook:?} unsupported"))?,
             });
             let sform = self
                 .with(&experts::codes_file(layer, ks), |f| {
@@ -356,8 +369,10 @@ impl Release {
                 shared.push(f);
             }
         }
-        Some(experts::Forms {
-            routed: routed.try_into().ok()?,
+        Ok(experts::Forms {
+            routed: routed
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("three projections")),
             shared: shared.try_into().ok(),
         })
     }
@@ -715,26 +730,27 @@ impl Release {
         }
         out
     }
-}
-
-impl Offer for Release {
-    fn slices(&self) -> Vec<Slice> {
+    /// Scans shards once, returning offered slices and gap notes.
+    fn scan(&self) -> (Vec<Slice>, Vec<String>) {
         if let Some(cached) = self.slices.lock().expect("exlr8 slices").as_ref() {
             return cached.clone();
         }
         let shards = self.shards();
         self.open_shards(&shards);
         let mut out = Vec::new();
+        let mut notes = Vec::new();
         for shard in shards {
             let slices = self.with(&shard.file, |f| Ok(Self::offered(f, &shard)));
             out.extend(slices.unwrap_or_default());
         }
         let Some(dense) = self.dense() else {
-            *self.slices.lock().expect("exlr8 slices") = Some(out.clone());
-            return out;
+            let pair = (out, notes);
+            *self.slices.lock().expect("exlr8 slices") = Some(pair.clone());
+            return pair;
         };
         // Routed layers keep their experts apart.
-        let mut layers = dense.experts.layers();
+        let listed = dense.experts.layers();
+        let mut layers = listed.clone();
         for s in &out {
             if let Some(n) = s
                 .name
@@ -743,6 +759,20 @@ impl Offer for Release {
                 .and_then(|d| d.parse::<usize>().ok())
             {
                 layers.push(n);
+            }
+        }
+        if let Where::Dir(dir) = &self.at
+            && let Ok(entries) = std::fs::read_dir(dir.join("experts"))
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(n) = name
+                    .strip_prefix("exlr8-layer-")
+                    .and_then(|s| s.strip_suffix(".index.safetensors"))
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    layers.push(n);
+                }
             }
         }
         for layer in 0.. {
@@ -761,19 +791,40 @@ impl Offer for Release {
         for layer in layers {
             let index = experts::index_file(layer);
             if !self.has(&index) {
+                if listed.contains(&layer) {
+                    notes.push(format!("layer {layer}: missing {index}.safetensors"));
+                }
                 continue;
             }
-            let Some(forms) = self.expert_forms(layer) else {
-                continue;
+            let forms = match self.expert_forms(layer) {
+                Ok(forms) => forms,
+                Err(why) => {
+                    notes.push(why);
+                    continue;
+                }
             };
             let gate_k = self.expert_width(layer, false, experts::Proj::Gate);
-            let found = self.with(&index, |f| {
-                Ok(experts::offered(f, &dense.prefix, layer, gate_k, forms))
-            });
-            out.extend(found.unwrap_or_default());
+            let found = self
+                .with(&index, |f| {
+                    Ok(experts::offered(f, &dense.prefix, layer, gate_k, forms))
+                })
+                .unwrap_or_default();
+            if found.is_empty() {
+                notes.push(format!(
+                    "layer {layer}: {index}.safetensors lacks k{gate_k} metadata"
+                ));
+            }
+            out.extend(found);
         }
-        *self.slices.lock().expect("exlr8 slices") = Some(out.clone());
-        out
+        let pair = (out, notes);
+        *self.slices.lock().expect("exlr8 slices") = Some(pair.clone());
+        pair
+    }
+}
+
+impl Offer for Release {
+    fn slices(&self) -> Vec<Slice> {
+        self.scan().0
     }
 
     fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
@@ -810,5 +861,16 @@ impl Offer for Release {
             .starts_with("experts.")
             .then_some((axis, range.0, range.1));
         self.expert_codes(layer, local, slice)
+    }
+
+    fn origin(&self) -> Option<String> {
+        Some(match &self.at {
+            Where::Dir(dir) => dir.display().to_string(),
+            Where::Url(url) => url.clone(),
+        })
+    }
+
+    fn notes(&self) -> Vec<String> {
+        self.scan().1
     }
 }
