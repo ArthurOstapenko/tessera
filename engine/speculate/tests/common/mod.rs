@@ -1,54 +1,14 @@
 #![allow(dead_code)]
-//! Shared helpers for engine and speculative decoding integration tests.
+//! Helpers for speculative decoding tests.
 
-use std::time::Duration;
-use tessera_engine::comm::{Sockets, Transport};
-use tessera_engine::{
-    Drafter, Engine, Error, Event, MtpDrafter, Place, Reason, Recipe, Request, Row, SpecStats,
-};
+use tessera_engine::comm::Transport;
+pub use tessera_engine::testing::*;
+use tessera_engine::{Engine, Error, Event, Reason, Recipe, Request};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::{DimName, Graph, Parts, PathSeg};
 use tessera_interp::{Tensor, run, run_ranks};
-use tessera_lower::{Cache, Cluster, Device, Pick, Settings, Wants, Weight};
-use tessera_testkit::{Noise, tcp_pair, tcp_timeouts, weights};
-
-pub fn row(slot: u32, token: u32, position: u32) -> Row {
-    Row {
-        slot,
-        token,
-        position,
-    }
-}
-
-pub fn step_feeds(rows: &[Row]) -> Vec<Tensor> {
-    let col = |of: fn(&Row) -> u32| Tensor::u32(vec![rows.len()], rows.iter().map(of).collect());
-    vec![col(|r| r.token), col(|r| r.position), col(|r| r.slot)]
-}
-
-pub fn host_settings() -> Settings {
-    Settings {
-        backend: Pick::Host,
-        ..Settings::default()
-    }
-}
-
-pub fn req(tokens: &[u32], max_tokens: usize) -> Request {
-    Request {
-        tokens: tokens.to_vec(),
-        max_tokens,
-        ..Request::default()
-    }
-}
-
-pub fn collect_ids(events: &[Event]) -> Vec<u32> {
-    let mut out = Vec::new();
-    for e in events {
-        if let Event::Token(id) = e {
-            out.push(*id);
-        }
-    }
-    out
-}
+use tessera_lower::{Cache, Cluster, Device, Settings, Wants, Weight};
+use tessera_speculate::{Drafter, MtpDrafter, SpecStats};
 
 pub fn kept_count(events: &[Event]) -> usize {
     events
@@ -58,16 +18,6 @@ pub fn kept_count(events: &[Event]) -> usize {
             _ => None,
         })
         .unwrap_or(0)
-}
-
-pub fn gen_events(engine: &mut Engine, request: Request) -> Vec<Event> {
-    let mut out = Vec::new();
-    engine.generate(request, &mut |e| out.push(e)).unwrap();
-    out
-}
-
-pub fn gen_ids(engine: &mut Engine, request: Request) -> Vec<u32> {
-    collect_ids(&gen_events(engine, request))
 }
 
 pub fn spec_events(
@@ -82,18 +32,6 @@ pub fn spec_events(
     (out, stats)
 }
 
-pub fn float_weights(g: &Graph, seed: u64) -> Vec<Weight> {
-    weights(g, &mut Noise(seed))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect()
-}
-
-pub fn zero_last(w: &mut [Tensor]) {
-    let last = w.last_mut().unwrap();
-    *last = Tensor::f32(last.shape.clone(), vec![0.0; last.len()]);
-}
-
 pub fn zero_weight(g: &Graph, w: &mut [Tensor], field: &str) {
     let at = g
         .weights
@@ -101,17 +39,6 @@ pub fn zero_weight(g: &Graph, w: &mut [Tensor], field: &str) {
         .position(|wt| matches!(wt.path.last(), Some(PathSeg::Field(f)) if f == field))
         .unwrap();
     w[at] = Tensor::f32(w[at].shape.clone(), vec![0.0; w[at].len()]);
-}
-
-pub fn open_engine(g: &Graph, w: &[Tensor], ctx: usize, recipe: &Recipe, s: &Settings) -> Engine {
-    let mut engine = Engine::open(g.clone(), ctx, recipe, s).unwrap();
-    let stored: Vec<Weight> = w.iter().cloned().map(Weight::Floats).collect();
-    engine.load(&stored).unwrap();
-    engine
-}
-
-pub fn open_target(g: &Graph, w: &[Tensor], ctx: usize, s: &Settings) -> Engine {
-    open_engine(g, w, ctx, &Recipe::default(), s)
 }
 
 pub fn open_drafter(
@@ -133,44 +60,6 @@ pub fn open_mtp(g: &Graph, w: &[Tensor], ctx: usize, s: &Settings) -> MtpDrafter
     let stored: Vec<Weight> = w.iter().cloned().map(Weight::Floats).collect();
     drafter.load(&stored).unwrap();
     drafter
-}
-
-pub fn two_place(moe_tp: bool) -> Place {
-    Place::new(Cluster::two("a", "b"), Parts::even(2)).with_moe_tp(moe_tp)
-}
-
-pub fn loopback_links() -> [[Sockets; 2]; 2] {
-    let wait = Duration::from_secs(20);
-    std::array::from_fn(|_| {
-        let (a, b) = tcp_pair().unwrap();
-        tcp_timeouts(&a, wait).unwrap();
-        tcp_timeouts(&b, wait).unwrap();
-        [
-            Sockets::over(0, vec![None, Some(a)]).unwrap(),
-            Sockets::over(1, vec![Some(b), None]).unwrap(),
-        ]
-    })
-}
-
-pub fn open_ranked_target<C: Transport + 'static>(
-    g: Graph,
-    ctx: usize,
-    settings: &Settings,
-    place: Place,
-    (sums, control): (Box<dyn Transport>, C),
-    w: &[Weight],
-) -> Engine {
-    let mut engine = Engine::open_ranked(
-        g,
-        ctx,
-        (&Recipe::default(), settings),
-        place,
-        sums,
-        Box::new(control),
-    )
-    .unwrap();
-    engine.load(w).unwrap();
-    engine
 }
 
 pub fn dim_max(g: &Graph, name: DimName) -> usize {

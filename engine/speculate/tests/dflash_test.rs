@@ -13,9 +13,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use tessera_engine::comm::{Error as CommError, Sockets, Transport};
-use tessera_engine::{
-    BatchDFlash, Drafter, Engine, Event, Reason, Recipe, Request, SpecStats, Speculate,
-};
+use tessera_engine::{Engine, Event, Reason, Recipe, Request};
 use tessera_graph::DimName::{Embedding, Vocab};
 use tessera_graph::{Graph, Parts, PathSeg, Role};
 use tessera_interp::{Store, Tensor, run_kept};
@@ -24,6 +22,7 @@ use tessera_models::decoder::{Config, Swiglu, stepper};
 use tessera_models::dflash::{self, TargetSpec};
 use tessera_models::mla;
 use tessera_run::testing::runs;
+use tessera_speculate::{BatchDFlash, Drafter, SpecStats, Speculate};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

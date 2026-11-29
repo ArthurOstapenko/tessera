@@ -134,6 +134,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/rules">rules/</a></td><td>tessera-rules</td><td>Links every lowering rule crate</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/wasm">wasm/</a></td><td>tessera-wasm</td><td>Lowering rules a sandboxed wasm module proposes, over JSON</td></tr>
 <tr><td>&emsp;<a href="engine/settings">settings/</a></td><td>tessera-engine-settings</td><td>Knobs the front end sets once and the engine reads</td></tr>
+<tr><td>&emsp;<a href="engine/speculate">speculate/</a></td><td>tessera-speculate</td><td>Speculative decoders that draft tokens and verify them on a target</td></tr>
 <tr><td colspan="3"><a href="examples"><b>examples/</b></a></td></tr>
 <tr><td colspan="3">&emsp;<a href="examples/recipes"><b>recipes/</b></a></td></tr>
 <tr><td colspan="3">&emsp;&emsp;<a href="examples/recipes/glm53-moe"><b>glm53-moe/</b></a></td></tr>

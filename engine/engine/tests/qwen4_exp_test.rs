@@ -1,47 +1,14 @@
 //! End-to-end parity between qwen4_exp forward and ragged stepper.
 
-mod common;
-
-use common::{
-    collect_ids, float_weights, gen_ids, host_settings, loopback_links, open_drafter,
-    open_ranked_target, open_target, req, row, spec_events, two_place,
-};
-use std::io::Write;
 use tessera_engine::comm::Sockets;
 use tessera_engine::qwen4_exp::{Config, Moe, program, stepper};
-use tessera_engine::{
-    Batch, Bf16, E4M3, Engine, Event, Fair, Penalties, PleConfig, PleRowFormat, PleStore, PleTable,
-    Request, Row, Settings, Speculate, Steps, Tensor,
+use tessera_engine::testing::{
+    collect_ids, float_weights, host_settings, loopback_links, open_ranked_target, open_target,
+    ple_table, req, row, two_place,
 };
-use tessera_models::dflash::{self, TargetSpec};
+use tessera_engine::{Batch, Engine, Event, Fair, PleStore, Row, Settings, Tensor};
 use tessera_run::testing::runs;
 use tessera_testkit::{Noise, weights};
-
-fn make_ple_table() -> (std::path::PathBuf, PleConfig) {
-    let dir = tessera_testkit::scratch(&format!("{}-ple-test", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("ple.bin");
-    let rows = 128usize;
-    let row_dim = 1usize;
-    let mut bytes = Vec::with_capacity(rows * row_dim * 2);
-    for r in 0..rows {
-        let v = ((r as f32) * 0.037).sin() * 0.2;
-        bytes.extend_from_slice(&Bf16::from(v).0.to_le_bytes());
-    }
-    let mut f = std::fs::File::create(&path).unwrap();
-    f.write_all(&bytes).unwrap();
-    let table = PleTable {
-        path: path.clone(),
-        data_offset: 0,
-        format: PleRowFormat::Bf16,
-        multipliers: vec![100003, 200003, 300007],
-        offsets: (0..16).map(|h| h * 8).collect(),
-        vocab_sizes: vec![8; 16],
-        token_map: None,
-    };
-    let cfg = PleConfig::single(table, 15, row_dim, 64);
-    (path, cfg)
-}
 
 fn push_rows(out: &mut Vec<Row>, slot: u32, seq: &[u32], range: std::ops::Range<usize>) {
     for (t, &token) in seq[range.clone()].iter().enumerate() {
@@ -55,7 +22,7 @@ fn step_matches_forward() {
     let fwd = program::<Moe>(&c);
     let step = stepper::<Moe>(&c);
     let w = weights(&fwd, &mut Noise(7));
-    let (ple_path, ple_cfg) = make_ple_table();
+    let (ple_path, ple_cfg) = ple_table();
 
     let seq0 = [1u32, 3, 5, 2, 7, 4, 9, 6, 15, 2, 8];
     let seq1 = [4u32, 0, 11, 13, 2, 1, 6, 3, 5, 7, 10];
@@ -143,79 +110,6 @@ fn step_matches_forward() {
     let _ = std::fs::remove_file(ple_path);
 }
 
-#[test]
-fn ple_slot_reuse() {
-    let (_, cfg) = make_ple_table();
-    let fresh = [row(0, 5, 0), row(0, 7, 1)];
-    let want = PleStore::open(cfg.clone())
-        .unwrap()
-        .fill(&fresh, 2)
-        .unwrap();
-    let mut reused = PleStore::open(cfg).unwrap();
-    reused.fill(&[row(0, 3, 0)], 1).unwrap();
-    let got = reused.fill(&fresh, 2).unwrap();
-    assert_eq!(got.floats().unwrap(), want.floats().unwrap());
-    // FP8 E4M3 PLE table read at a non-zero file offset.
-    let dir = tessera_testkit::scratch(&format!("{}-ple-fp8", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let fp8_path = dir.join("ple_fp8.bin");
-    let mut raw = vec![0xAAu8; 32];
-    for r in 0..128usize {
-        raw.push(E4M3::from((r % 16) as f32 * 0.25).0);
-    }
-    std::fs::write(&fp8_path, &raw).unwrap();
-    let fp8_cfg = PleConfig::single(
-        PleTable {
-            path: fp8_path.clone(),
-            data_offset: 32,
-            format: PleRowFormat::Fp8(0.5),
-            multipliers: vec![100003, 200003, 300007],
-            offsets: (0..16).map(|h| h * 8).collect(),
-            vocab_sizes: vec![8; 16],
-            token_map: None,
-        },
-        15,
-        1,
-        32,
-    );
-    let mut store = PleStore::open(fp8_cfg).unwrap();
-    let mut ids = [0u64; 16];
-    store.hash_token(&[5], &mut ids);
-    let out = store.fill(&[row(0, 5, 0)], 1).unwrap();
-    let expected: Vec<f32> = ids
-        .iter()
-        .map(|&id| f32::from(E4M3(raw[32 + id as usize])) * 0.5)
-        .collect();
-    assert_eq!(out.floats().unwrap(), expected);
-    let _ = std::fs::remove_file(fp8_path);
-}
-
-#[test]
-fn ple_hash_orders() {
-    let (_, base) = make_ple_table();
-    let mut cfg = base.clone();
-    cfg.tables[0].multipliers = vec![3, 5, 7, 11];
-    cfg.tables[0].offsets = vec![0, 10, 20, 30, 40, 50];
-    cfg.tables[0].vocab_sizes = vec![7, 9, 7, 9, 7, 9];
-    let store = PleStore::open(cfg).unwrap();
-    // The 4-gram reaches back to the EOS.
-    let mut ids = [0u64; 6];
-    store.hash_token(&[15, 4, 6, 8], &mut ids);
-    let two = (8 * 3) ^ (6 * 5);
-    let three = two ^ (4 * 7);
-    let four = three ^ (15 * 11);
-    let want = [two, two, three, three, four, four].map(|m: i64| m as u64);
-    let got: Vec<u64> = (0..6)
-        .map(|h| ids[h] - [0, 10, 20, 30, 40, 50][h])
-        .collect();
-    let sizes = [7, 9, 7, 9, 7, 9];
-    assert_eq!(got, (0..6).map(|h| want[h] % sizes[h]).collect::<Vec<_>>());
-    let mut uneven = base;
-    uneven.tables[0].offsets = vec![0; 5];
-    uneven.tables[0].vocab_sizes = vec![1; 5];
-    assert!(PleStore::open(uneven).is_err());
-}
-
 /// A tiny model rank with its own PLE store.
 fn ple_engine(links: Option<[Sockets; 2]>) -> Engine {
     let g = stepper::<Moe>(&Config::tiny());
@@ -233,7 +127,7 @@ fn ple_engine(links: Option<[Sockets; 2]>) -> Engine {
         }
         None => open_target(&g, &weights(&g, &mut Noise(3)), 16, &host_settings()),
     };
-    engine.set_ple(PleStore::open(make_ple_table().1).unwrap());
+    engine.set_ple(PleStore::open(ple_table().1).unwrap());
     engine
 }
 
@@ -288,7 +182,7 @@ fn bits(floats: &[f32]) -> Vec<u32> {
 /// A tapped tiny model with its own PLE store.
 fn tapped_engine(g: &tessera_engine::Graph, settings: &Settings) -> Engine {
     let mut engine = open_target(g, &weights(g, &mut Noise(3)), 16, settings);
-    engine.set_ple(PleStore::open(make_ple_table().1).unwrap());
+    engine.set_ple(PleStore::open(ple_table().1).unwrap());
     engine
 }
 
@@ -322,46 +216,6 @@ fn commit_matches_steps() {
             assert_eq!(bits(&taps[..want_taps.len()]), bits(&want_taps));
             let (got, want) = (spec.recurrent_state(), plain.recurrent_state());
             assert_eq!(bits(&got.unwrap()), bits(&want.unwrap()));
-        }
-    }
-}
-
-/// Guided or not, stateful DFlash decodes as greedy does.
-#[test]
-fn stateful_dflash_greedy() {
-    let mut c = Config::tiny();
-    c.stack.steps = Steps::Masked;
-    let spec = TargetSpec {
-        vocab: c.stack.vocab,
-        hidden: c.stack.hidden,
-        layers: c.stack.layers,
-        tied: c.tied,
-    };
-    let d_cfg = dflash::Config::toy(&spec, 4, 0, 1, 16);
-    c.stack.taps = d_cfg.tap_layers();
-    let g = stepper::<Moe>(&c);
-    let d_graph = dflash::stepper::<()>(&d_cfg);
-    let penalties = Penalties {
-        presence: 2.0,
-        ..Penalties::default()
-    };
-    let request = |guided: bool| Request {
-        tokens: vec![1, 3, 5, 2],
-        max_tokens: 10,
-        guide: penalties.guide(&[1, 3, 5, 2]).filter(|_| guided),
-        ..Request::default()
-    };
-    for settings in runs() {
-        for guided in [false, true] {
-            let mut baseline = tapped_engine(&g, &settings);
-            let mut target = tapped_engine(&g, &settings);
-            let dw = weights(&d_graph, &mut Noise(23));
-            let mut drafter = open_drafter(&d_graph, &dw, 16, 4, 0, &settings);
-            let want = gen_ids(&mut baseline, request(guided));
-            let mut run = Speculate::new(&mut target, &mut drafter).unwrap();
-            let (got, stats) = spec_events(|emit| run.generate(request(guided), emit));
-            assert_eq!(collect_ids(&got), want);
-            assert!(stats.steps > 0);
         }
     }
 }

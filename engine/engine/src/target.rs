@@ -10,9 +10,6 @@ use tessera_graph::{DimName, Role};
 use tessera_lower::{Slot, Wants};
 use tessera_run::{Error as RunError, Profile, Run};
 
-#[cfg(test)]
-mod vote_test;
-
 /// Plan availability and preference bits exchanged across ranks.
 const CAN_OFF: u8 = 1;
 const CAN_ON: u8 = 2;
@@ -24,7 +21,7 @@ const FAST_ON: u8 = 2;
 const NEED_BOTH: u8 = 3;
 
 /// Coordinates `(headless, with_head)` plan selection across ranks before launch.
-fn decide_plan(
+pub(crate) fn decide_plan(
     control: Option<&mut (dyn Transport + '_)>,
     off: Result<usize, Error>,
     on: Result<usize, Error>,

@@ -147,7 +147,7 @@ layers = [
     ["engine/plan/jit/", "engine/plan/profile/"],
     ["engine/plan/run/"],
     ["engine/rules/"],
-    ["engine/engine/", "engine/hooks/", "engine/models/"],
+    ["engine/engine/", "engine/hooks/", "engine/models/", "engine/speculate/"],
     ["frontend/"],
     ["tools/"],
     ["examples/"],

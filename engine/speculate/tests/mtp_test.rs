@@ -8,8 +8,8 @@ use common::{
     req, spec_events, two_place, zero_last,
 };
 use tessera_engine::{
-    Allowed, BatchMtp, Drafter, Engine, Event, Fault, Guide, MtpDrafter, MtpSpeculate, Penalties,
-    Prefix, Program, Reason, Recipe, Request, Scoped, SpecStats, Stacked, Steps, Term,
+    Allowed, Engine, Event, Fault, Guide, Penalties, Prefix, Program, Reason, Recipe, Request,
+    Scoped, Stacked, Steps, Term,
 };
 use tessera_graph::DimName::{Context, Hidden, Picks, Rows, Segments, Seqs, Vocab};
 use tessera_graph::{DType, Graph, Parts, PathSeg, Role, shard_mode, trim};
@@ -18,6 +18,7 @@ use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Cache, Cluster, Device, Limits, Pins, Platform, Wants, ZoneKind};
 use tessera_models::{mla, mtp};
 use tessera_run::testing::runs;
+use tessera_speculate::{BatchMtp, Drafter, MtpDrafter, MtpSpeculate, SpecStats};
 use tessera_testkit::{Noise, weights};
 
 fn mla_cfg(indexed: bool, ffn: u64) -> mla::Config {

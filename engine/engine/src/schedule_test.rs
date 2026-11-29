@@ -9,7 +9,7 @@ use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
 #[test]
-fn dynamic_kv_grows_shrinks() {
+fn pool_grows_shrinks() {
     let c = Config::toy(4, 64);
     let g = stepper::<Norm, Swiglu>(&c);
     let w = weights(&g, &mut Noise(19));

@@ -1,7 +1,8 @@
-//! Page-table wire patch codec and `Lanes` re-export.
+//! Page-table wire patches, paged pool sizing and `Lanes`.
 
 use tessera_engine_comm::{Reader, Writer};
 pub use tessera_kv::Lanes;
+use tessera_lower::{Device, Recipe};
 
 /// Writes dirty table patches to `w`.
 pub fn encode_patches(w: &mut Writer, patches: &[(u32, &[u32])]) {
@@ -19,4 +20,39 @@ pub fn decode_patches(r: &mut Reader) -> Option<Vec<(u32, Vec<u32>)>> {
         out.push((r.u32()?, r.u32s()?));
     }
     Some(out)
+}
+
+/// Initial physical paged KV rows on Metal before growing.
+const INITIAL_DYNAMIC_KV_ROWS: usize = 32_768;
+
+/// Computes `(initial_alloc_rows, min_pool_pages, max_pool_pages)` for paged layouts.
+pub fn dynamic_kv_bounds(
+    recipe: &Recipe,
+    slots: usize,
+    context: usize,
+    device: &Device,
+) -> (Option<usize>, usize, usize) {
+    let Some(page) = recipe.kept.page() else {
+        return (None, 0, 0);
+    };
+    if recipe.index_rows.is_some() {
+        return (None, 0, 0);
+    }
+    let max_rows = match recipe.kept_rows {
+        Some(cap) => cap.max(context),
+        None => slots * context,
+    };
+    let max_pages = max_rows.div_ceil(page);
+    if tessera_run::sizer::counting() {
+        return (None, max_pages, max_pages);
+    }
+    if let Some(explicit) = device.kept_alloc_rows {
+        let min_pages = explicit.max(page).div_ceil(page).min(max_pages);
+        return (Some(min_pages * page), min_pages, max_pages);
+    }
+    if device.platform.backend == "metal" && max_pages > INITIAL_DYNAMIC_KV_ROWS / page {
+        let min_pages = INITIAL_DYNAMIC_KV_ROWS.div_ceil(page).min(max_pages);
+        return (Some(min_pages * page), min_pages, max_pages);
+    }
+    (None, max_pages, max_pages)
 }

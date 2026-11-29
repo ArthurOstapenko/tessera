@@ -1,9 +1,9 @@
 //! Two engines as ranks against one engine alone.
 
-mod common;
-
-use common::{collect_ids, float_weights, host_settings, loopback_links, req, row, two_place};
 use tessera_engine::comm::{Sockets, Transport};
+use tessera_engine::testing::{
+    collect_ids, float_weights, host_settings, loopback_links, req, row, two_place,
+};
 use tessera_engine::{Batch, Engine, Fair};
 use tessera_graph::Graph;
 use tessera_lower::{Recipe, Settings, kept};

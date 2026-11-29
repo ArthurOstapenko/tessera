@@ -1,7 +1,7 @@
 use super::mode::{Flight, Lone, Mode};
 
 #[test]
-fn lone_needs_one_answer() {
+fn lone_runs_solo() {
     let mode = Lone::default();
     let flight = |active, prefilling| Flight { active, prefilling };
     assert!(mode.solo(flight(0, 0), 1));

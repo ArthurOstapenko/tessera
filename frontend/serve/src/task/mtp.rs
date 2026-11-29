@@ -9,10 +9,8 @@ use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
 use tessera_bundle::mtp::Mtp;
-use tessera_engine::{
-    BatchMtp, CostModel, Drafter, DualSelector, DualSpeculate, Engine, MtpDrafter, MtpSpeculate,
-    Place, Settings,
-};
+use tessera_engine::{Engine, Place, Settings};
+use tessera_engine::{BatchMtp, CostModel, Drafter, DualSelector, DualSpeculate, MtpDrafter, MtpSpeculate};
 use tessera_tasks::Generate;
 
 pub static ENTRY: Entry = Entry {

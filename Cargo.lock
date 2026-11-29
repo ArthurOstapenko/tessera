@@ -2027,6 +2027,7 @@ dependencies = [
  "tessera-models",
  "tessera-rules",
  "tessera-run",
+ "tessera-speculate",
  "tessera-testkit",
  "tessera-trace",
  "tessera-turns",
@@ -2055,6 +2056,7 @@ dependencies = [
  "tessera-lower",
  "tessera-models",
  "tessera-run",
+ "tessera-testkit",
  "thiserror",
 ]
 
@@ -2565,6 +2567,24 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "tessera-work",
+]
+
+[[package]]
+name = "tessera-speculate"
+version = "0.1.0"
+dependencies = [
+ "tessera-engine",
+ "tessera-engine-comm",
+ "tessera-engine-hooks",
+ "tessera-engine-settings",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kv",
+ "tessera-lower",
+ "tessera-models",
+ "tessera-run",
+ "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]

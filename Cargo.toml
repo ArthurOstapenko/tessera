@@ -9,6 +9,7 @@ members = [
     "engine/plan/*",
     "engine/rules/*",
     "engine/settings",
+    "engine/speculate",
     "examples/recipes/*/model",
     "frontend/*",
     "tools/calibrate",
@@ -73,6 +74,7 @@ tessera-profile = { path = "engine/plan/profile" }
 tessera-run = { path = "engine/plan/run" }
 tessera-serve = { path = "frontend/serve" }
 tessera-sim = { path = "engine/plan/sim" }
+tessera-speculate = { path = "engine/speculate" }
 tessera-steps = { path = "engine/plan/steps" }
 tessera-work = { path = "engine/gpu/work" }
 tessera-tasks = { path = "frontend/tasks" }

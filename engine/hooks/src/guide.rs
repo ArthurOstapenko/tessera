@@ -756,7 +756,7 @@ struct Log {
 }
 
 /// The newest positions of an id that `Runs` tracks.
-pub const DEPTH: usize = 128;
+pub(crate) const DEPTH: usize = 128;
 /// Tail length that moves into the shared part.
 const TAIL: usize = 512;
 /// Prompt ids at the end that `Runs::new` tracks.

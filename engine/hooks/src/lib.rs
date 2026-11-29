@@ -9,6 +9,8 @@ pub mod adaptive;
 #[cfg(test)]
 mod adaptive_test;
 pub mod guide;
+#[cfg(test)]
+mod guide_test;
 pub mod kept;
 #[cfg(test)]
 mod kept_test;

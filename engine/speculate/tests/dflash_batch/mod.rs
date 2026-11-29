@@ -106,9 +106,9 @@ fn with_tp_batch<R>(
         );
         let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
         if adaptive {
-            batch = batch.with_spec_len(tessera_engine::SpecLen::adaptive(
+            batch = batch.with_spec_len(tessera_speculate::SpecLen::adaptive(
                 3,
-                tessera_engine::CostModel::dflash(),
+                tessera_speculate::CostModel::dflash(),
             ));
         }
         if let Some(c) = chunk {
@@ -130,9 +130,9 @@ fn with_tp_batch<R>(
     let out = {
         let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
         if adaptive {
-            batch = batch.with_spec_len(tessera_engine::SpecLen::adaptive(
+            batch = batch.with_spec_len(tessera_speculate::SpecLen::adaptive(
                 3,
-                tessera_engine::CostModel::dflash(),
+                tessera_speculate::CostModel::dflash(),
             ));
         }
         if let Some(c) = chunk {

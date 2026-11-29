@@ -6,13 +6,13 @@ use common::{
     collect_ids, gen_ids, host_settings, loopback_links, open_drafter, open_mtp, open_target,
     open_tp_dual, req, spec_events, zero_last,
 };
-use tessera_engine::{
-    BatchMtp, CostModel, DualSelector, DualSpeculate, Event, MtpSpeculate, Reason, SpecLen,
-    Speculate,
-};
+use tessera_engine::{Event, Reason};
 use tessera_graph::Graph;
 use tessera_models::dflash::{self, TargetSpec};
 use tessera_models::{mla, mtp};
+use tessera_speculate::{
+    BatchMtp, CostModel, DualSelector, DualSpeculate, MtpSpeculate, SpecLen, Speculate,
+};
 use tessera_testkit::{Noise, weights};
 
 fn toy_dual_cfgs(seqs: u64, ctx: u64) -> (mla::Config, dflash::Config) {

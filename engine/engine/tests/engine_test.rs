@@ -1,12 +1,10 @@
 //! The engine's decode loop against the interpreter.
 
-mod common;
-
-use common::{
+use std::sync::{Arc, Mutex};
+use tessera_engine::testing::{
     collect_ids as ids, gen_events as events, open_engine, open_target, req, row,
     step_feeds as feeds,
 };
-use std::sync::{Arc, Mutex};
 use tessera_engine::{
     Allowed, Asks, Batch, Compute, Engine, Event, Fair, Fault, Guide, Launch, Prefix, Read, Reason,
     Request, Row, Site, Steps,
@@ -150,72 +148,6 @@ fn profile_counts_launches() {
     }
 }
 
-/// A profile sink takes the profile that settling would print.
-#[test]
-fn profile_goes_to_sink() {
-    let (_, _, mut engine) = open(17, 1, &Settings::default());
-    let asks = Asks::default();
-    let (send, got) = std::sync::mpsc::channel();
-    let sink = move |ranks| send.send(ranks).unwrap();
-    engine.profile_into(asks.clone(), Box::new(sink));
-    let request = Request {
-        tokens: vec![3, 9, 4],
-        max_tokens: 3,
-        ..Request::default()
-    };
-    let ask = asks.hold();
-    events(&mut engine, request);
-    drop(ask);
-    engine.settle().unwrap();
-    let ranks: tessera_engine::Ranks = got.try_recv().unwrap();
-    let profile = ranks.profiles[0].as_ref().unwrap();
-    assert_eq!(profile.spent["engine: launch"].count, 3);
-}
-
-/// Dropping the last ask flushes profile on idle.
-#[test]
-fn profile_flushes_on_drop() {
-    let (_, _, mut engine) = open(17, 1, &Settings::default());
-    let asks = Asks::default();
-    let (send, got) = std::sync::mpsc::channel();
-    engine.profile_into(
-        asks.clone(),
-        Box::new(move |ranks| send.send(ranks).unwrap()),
-    );
-    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
-    asks.on_empty(move || _ = wake_tx.send(()));
-    let mut batch = Batch::new(&mut engine, Box::new(Fair));
-    let ask = asks.hold();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    batch.submit(
-        Request {
-            tokens: vec![3, 9, 4],
-            max_tokens: 2,
-            ..Request::default()
-        },
-        Box::new(move |ev| {
-            if matches!(ev, Event::Done(_)) {
-                let _ = done_tx.send(());
-            }
-            true
-        }),
-    );
-    while batch.step().unwrap() {}
-    done_rx.try_recv().unwrap();
-    assert!(got.try_recv().is_err());
-    drop(ask);
-    wake_rx.try_recv().unwrap();
-    assert!(!batch.step().unwrap());
-    let ranks = got.try_recv().unwrap();
-    let profile = ranks.profiles[0].as_ref().unwrap();
-    assert!(
-        profile
-            .spent
-            .keys()
-            .any(|k| k.contains('[') && k.contains('|'))
-    );
-}
-
 /// Parking mid-request preserves and flushes profile samples across eviction.
 #[test]
 fn profile_survives_park() {
@@ -261,6 +193,11 @@ fn profile_survives_park() {
     let prof = ranks.profiles[0].as_ref().unwrap();
     assert_eq!(ranks.launches, 4);
     assert_eq!(prof.spent["engine: launch"].count, 4);
+    assert!(
+        prof.spent
+            .keys()
+            .any(|k| k.contains('[') && k.contains('|'))
+    );
 
     // Ask dropped while parked still flushes on resume.
     let ask2 = asks.hold();

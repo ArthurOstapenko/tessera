@@ -1,0 +1,130 @@
+use crate::testing::{engram_tables, ple_table, row};
+use crate::{PleConfig, PleRowFormat, PleStore, PleTable, Row};
+use tessera_graph::{Bf16, E4M3};
+
+#[test]
+fn ple_slot_reuse() {
+    let (_, cfg) = ple_table();
+    let fresh = [row(0, 5, 0), row(0, 7, 1)];
+    let want = PleStore::open(cfg.clone())
+        .unwrap()
+        .fill(&fresh, 2)
+        .unwrap();
+    let mut reused = PleStore::open(cfg).unwrap();
+    reused.fill(&[row(0, 3, 0)], 1).unwrap();
+    let got = reused.fill(&fresh, 2).unwrap();
+    assert_eq!(got.floats().unwrap(), want.floats().unwrap());
+    // FP8 E4M3 PLE table read at a non-zero file offset.
+    let dir = tessera_testkit::scratch(&format!("{}-ple-fp8", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fp8_path = dir.join("ple_fp8.bin");
+    let mut raw = vec![0xAAu8; 32];
+    for r in 0..128usize {
+        raw.push(E4M3::from((r % 16) as f32 * 0.25).0);
+    }
+    std::fs::write(&fp8_path, &raw).unwrap();
+    let fp8_cfg = PleConfig::single(
+        PleTable {
+            path: fp8_path.clone(),
+            data_offset: 32,
+            format: PleRowFormat::Fp8(0.5),
+            multipliers: vec![100003, 200003, 300007],
+            offsets: (0..16).map(|h| h * 8).collect(),
+            vocab_sizes: vec![8; 16],
+            token_map: None,
+        },
+        15,
+        1,
+        32,
+    );
+    let mut store = PleStore::open(fp8_cfg).unwrap();
+    let mut ids = [0u64; 16];
+    store.hash_token(&[5], &mut ids);
+    let out = store.fill(&[row(0, 5, 0)], 1).unwrap();
+    let expected: Vec<f32> = ids
+        .iter()
+        .map(|&id| f32::from(E4M3(raw[32 + id as usize])) * 0.5)
+        .collect();
+    assert_eq!(out.floats().unwrap(), expected);
+    let _ = std::fs::remove_file(fp8_path);
+}
+
+#[test]
+fn ple_hash_orders() {
+    let (_, base) = ple_table();
+    let mut cfg = base.clone();
+    cfg.tables[0].multipliers = vec![3, 5, 7, 11];
+    cfg.tables[0].offsets = vec![0, 10, 20, 30, 40, 50];
+    cfg.tables[0].vocab_sizes = vec![7, 9, 7, 9, 7, 9];
+    let store = PleStore::open(cfg).unwrap();
+    // The 4-gram reaches back to the EOS.
+    let mut ids = [0u64; 6];
+    store.hash_token(&[15, 4, 6, 8], &mut ids);
+    let two = (8 * 3) ^ (6 * 5);
+    let three = two ^ (4 * 7);
+    let four = three ^ (15 * 11);
+    let want = [two, two, three, three, four, four].map(|m: i64| m as u64);
+    let got: Vec<u64> = (0..6)
+        .map(|h| ids[h] - [0, 10, 20, 30, 40, 50][h])
+        .collect();
+    let sizes = [7, 9, 7, 9, 7, 9];
+    assert_eq!(got, (0..6).map(|h| want[h] % sizes[h]).collect::<Vec<_>>());
+    let mut uneven = base;
+    uneven.tables[0].offsets = vec![0; 5];
+    uneven.tables[0].vocab_sizes = vec![1; 5];
+    assert!(PleStore::open(uneven).is_err());
+}
+
+#[test]
+fn engram_row_scale() {
+    let dir = tessera_testkit::scratch(&format!("{}-hy4-ple", std::process::id()));
+    let cfg = engram_tables(&dir, 2);
+    let mut store = PleStore::open(cfg.clone()).unwrap();
+
+    // Out-of-range token 99 falls back to `pad_token`.
+    let seq = [3u32, 31, 7, 99];
+    let rows: Vec<Row> = seq
+        .iter()
+        .enumerate()
+        .map(|(p, &tok)| row(0, tok, p as u32))
+        .collect();
+    let got = store.fill(&rows, rows.len()).unwrap();
+    let vals = got.floats().unwrap();
+    assert_eq!(got.shape, [4, 2 * 4 * 4]);
+
+    // With `stop_at_eos=false`, `pad_token` does not truncate history.
+    let mut ids = [0u64; 8];
+    store.hash_token(&[3, 31, 7], &mut ids);
+    for (ti, tbl) in cfg.tables.iter().enumerate() {
+        let lut = tbl.token_map.as_ref().unwrap();
+        let m0 = i64::from(lut[7]) * tbl.multipliers[0];
+        let m1 = i64::from(lut[31]) * tbl.multipliers[1];
+        let m2 = i64::from(lut[3]) * tbl.multipliers[2];
+        let x2 = m0 ^ m1;
+        let x3 = x2 ^ m2;
+        for h in 0..2 {
+            assert_eq!(
+                ids[ti * 4 + h],
+                (x2.rem_euclid(tbl.vocab_sizes[h]) + tbl.offsets[h]) as u64
+            );
+        }
+        for h in 2..4 {
+            assert_eq!(
+                ids[ti * 4 + h],
+                (x3.rem_euclid(tbl.vocab_sizes[h]) + tbl.offsets[h]) as u64
+            );
+        }
+        let bytes = std::fs::read(&tbl.path).unwrap();
+        for h in 0..4 {
+            let rid = ids[ti * 4 + h] as usize;
+            let raw = &bytes[rid * 128..rid * 128 + 6];
+            let scale = f32::from(Bf16(u16::from_le_bytes([raw[4], raw[5]])));
+            for d in 0..4 {
+                let want = f32::from(E4M3(raw[d])) * scale;
+                let got_v = vals[2 * 32 + ti * 16 + h * 4 + d];
+                assert_eq!(got_v, want);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

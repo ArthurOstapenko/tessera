@@ -183,7 +183,7 @@ impl DraftCore {
             device = place.device(device);
         }
         let (alloc_rows, min_pool_pages, max_pool_pages) =
-            crate::dynamic_kv_bounds(recipe, slots, context, &device);
+            tessera_engine_hooks::lanes::dynamic_kv_bounds(recipe, slots, context, &device);
         let device = match alloc_rows {
             Some(rows) => device.with_kept_alloc(Some(rows)),
             None => device,
