@@ -44,10 +44,7 @@ impl Default for Spinning {
 
 impl Pace for Spinning {
     fn worked(&mut self) {
-        // Reads the clock only after a poll.
-        if self.spins >= self.every {
-            self.busy = Instant::now();
-        }
+        self.busy = Instant::now();
         self.spins = 0;
     }
 

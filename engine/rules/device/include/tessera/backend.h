@@ -184,20 +184,20 @@ struct Timing {
 };
 
 TESSERA_FN void timing_begin(Timing* t) {
-    if (t != nullptr && load_acquire_sys(&t->enabled) != 0ull) {
+    if (t != nullptr && t->enabled != 0ull) {
         t->t0 = clock_ticks();
         t->t1 = 0ull;
     }
 }
 
 TESSERA_FN void timing_mark(Timing* t) {
-    if (t != nullptr && load_acquire_sys(&t->enabled) != 0ull && t->t1 == 0ull) {
+    if (t != nullptr && t->enabled != 0ull && t->t1 == 0ull) {
         t->t1 = clock_ticks();
     }
 }
 
 TESSERA_FN void timing_end(Timing* t) {
-    if (t != nullptr && load_acquire_sys(&t->enabled) != 0ull) {
+    if (t != nullptr && t->enabled != 0ull) {
         u64 t0 = t->t0;
         if (t0 != 0ull) {
             u64 t2 = clock_ticks();

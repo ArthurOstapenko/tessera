@@ -199,7 +199,7 @@ TESSERA_FN void publish_piece(ctl* c, u32* blocks, u64* state, u32 slot, u64 op,
     }
 }
 
-TESSERA_FN void finish_seq(ctl* c, u32* blocks, u64* state, u64 seq) {
+TESSERA_FN void finish_seq(u32* blocks, u64* state, u64 seq) {
     prim::block_sync();
     bool last = prim::leader_thread() &&
                 (prim::blocks() == 1u ||
@@ -208,7 +208,6 @@ TESSERA_FN void finish_seq(ctl* c, u32* blocks, u64* state, u64 seq) {
         if (prim::blocks() > 1u) prim::store_relaxed_gpu(blocks + BLK_DONE, 0u);
         prim::timing_end(timing_of(state));
         state[ST_SEQ] = seq;
-        prim::store_release_sys(&c->done, seq);
     }
 }
 
@@ -505,7 +504,7 @@ TESSERA_FN void one_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* sta
                     nr, lanes, timeout, single_lane))
         return;
     reduce_range<W>(mine, recv, par, reinterpret_cast<float*>(to_p), n, me, nr);
-    finish_seq(c, blocks, state, seq);
+    finish_seq(blocks, state, seq);
 }
 
 // Stages scatter pieces to send0 and publishes RS work.
@@ -712,14 +711,14 @@ TESSERA_FN void scatter_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64*
     }
 
     if constexpr (!GATHER) {
-        finish_seq(c, blocks, state, seq0);
+        finish_seq(blocks, state, seq0);
         return;
     }
 
     if (!unpack_gather<W>(c, flag, state, send1, recv, dst, seq1, par1, slice, slice_chunks,
                           v_per_chunk, me, nr, lanes, timeout))
         return;
-    finish_seq(c, blocks, state, seq1);
+    finish_seq(blocks, state, seq1);
 }
 
 // Pipelined 8-piece contiguous row gather over any wire dtype.
@@ -784,7 +783,7 @@ TESSERA_FN void gather_rows_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, 
     if (!unpack_gather<W>(c, flag, state, send, recv, dst, seq, par, slice, slice_chunks,
                           dst_v_stride, me, nr, lanes, timeout, direct_self))
         return;
-    finish_seq(c, blocks, state, seq);
+    finish_seq(blocks, state, seq);
 }
 
 // Unpacks one rank's wire buffer into a contiguous float destination.
@@ -865,7 +864,7 @@ TESSERA_FN void gather_rows_one_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl
         const u8* rp = is_me ? mine_b : recv + recv_off(par, r, nr);
         unpack_one_rank<W>(rp, out + u64(r) * part_stride, n, is_me, aligned);
     }
-    finish_seq(c, blocks, state, seq);
+    finish_seq(blocks, state, seq);
 }
 
 template <Wire W>
@@ -985,5 +984,5 @@ extern "C" __global__ void tessera_arx_allgather(u64 send_p, u64 recv_p, u64 fla
             out[i] = src == me ? sp[off] : prim::load_fresh(sp + off);
         }
     }
-    arx::finish_seq(c, blocks, state, seq);
+    arx::finish_seq(blocks, state, seq);
 }
