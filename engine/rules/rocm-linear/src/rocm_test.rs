@@ -4,8 +4,8 @@ use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Entry, EntryKind, F16, Graph, Op, Output, PathSeg, Port, Role, Row,
-    Select, Shape, Stage, TensorType, View,
+    Act, DType, Dim, DimExpr, Entry, EntryKind, F16, Graph, NodeId, Op, Output, PathSeg, Port,
+    Role, Row, Select, Shape, Stage, TensorType, View,
 };
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
@@ -160,6 +160,51 @@ fn rocm_sources_list_entries() {
     }
 }
 
+pub(crate) fn add_weight(g: &mut Graph, name: &str, shape: Vec<DimExpr>) -> NodeId {
+    let id = g.weights.len() as u32;
+    let ty = TensorType::new(shape, DType::F32);
+    g.weights.push(tessera_graph::Weight {
+        path: vec![PathSeg::Field(name.into())],
+        ty: ty.clone(),
+    });
+    push_node(g, Op::Weight(id), Vec::new(), ty)
+}
+
+pub(crate) fn row_stage(g: &mut Graph, stage: Stage, args: Vec<NodeId>, ty: TensorType) -> NodeId {
+    push_node(g, Op::Row(Row(vec![stage])), args, ty)
+}
+
+/// Picked-expert matmul between two Hadamard rotations.
+pub(crate) fn rotated_matmul(
+    g: &mut Graph,
+    x: NodeId,
+    ids: NodeId,
+    prefix: &str,
+    dims: [u64; 4],
+) -> NodeId {
+    let [experts, top_k, inp, out] = dims.map(DimExpr::Const);
+    let row = DimExpr::from(Rows);
+    let in_ty = TensorType::new(vec![row.clone(), top_k.clone(), inp.clone()], DType::F32);
+    let out_ty = TensorType::new(vec![row.clone(), top_k.clone(), out.clone()], DType::F32);
+    let w_shape = vec![experts.clone(), out.clone(), inp.clone()];
+    let w = add_weight(g, &format!("{prefix}w"), w_shape);
+    let su = add_weight(
+        g,
+        &format!("{prefix}su"),
+        vec![experts.clone(), inp.clone()],
+    );
+    let sv = add_weight(g, &format!("{prefix}sv"), vec![experts, out.clone()]);
+    let picked_ty = TensorType::new(vec![row, top_k, out, inp], DType::F32);
+    let w_p = push_node(g, Op::Select(Select::Gather), vec![w, ids], picked_ty);
+    let su_p = push_node(g, Op::Select(Select::Gather), vec![su, ids], in_ty.clone());
+    let sv_p = push_node(g, Op::Select(Select::Gather), vec![sv, ids], out_ty.clone());
+    let xs = row_stage(g, Stage::Mul, vec![x, su_p], in_ty.clone());
+    let xr = row_stage(g, Stage::Hadamard { block: 128 }, vec![xs], in_ty);
+    let mm = push_node(g, Op::Matmul, vec![xr, w_p], out_ty.clone());
+    let yr = row_stage(g, Stage::Hadamard { block: 128 }, vec![mm], out_ty.clone());
+    row_stage(g, Stage::Mul, vec![yr, sv_p], out_ty)
+}
+
 pub(crate) fn picked_trellis_graph(dims: [u64; 4], turned: bool, repeat: bool, post: u32) -> Graph {
     let [experts, top_k, inp, out] = dims;
     let mut g = Graph::new(vec![Dim::bounded(Rows, 2048)]);
@@ -211,73 +256,22 @@ pub(crate) fn picked_trellis_graph(dims: [u64; 4], turned: bool, repeat: bool, p
     } else {
         x_in
     };
-    let add_w = |g: &mut Graph, name: &str, shape: Vec<DimExpr>| {
-        let id = g.weights.len() as u32;
-        let ty = TensorType::new(shape, DType::F32);
-        g.weights.push(tessera_graph::Weight {
-            path: vec![PathSeg::Field(name.into())],
-            ty: ty.clone(),
-        });
-        push_node(g, Op::Weight(id), Vec::new(), ty)
-    };
-    let ex = DimExpr::Const(experts);
-    let w = add_w(&mut g, "w", vec![ex.clone(), n_d.clone(), k_d.clone()]);
-    let w_pick = push_node(
-        &mut g,
-        Op::Select(Select::Gather),
-        vec![w, ids_in],
-        TensorType::new(
-            vec![row.clone(), tk.clone(), n_d.clone(), k_d.clone()],
-            DType::F32,
-        ),
-    );
     let out_ty = TensorType::new(vec![row.clone(), tk.clone(), n_d.clone()], DType::F32);
     let mut cur = if turned {
-        let su = add_w(&mut g, "su", vec![ex.clone(), k_d.clone()]);
-        let sv = add_w(&mut g, "sv", vec![ex, n_d.clone()]);
-        let su_ty = TensorType::new(vec![row.clone(), tk.clone(), k_d], DType::F32);
-        let su_p = push_node(
-            &mut g,
-            Op::Select(Select::Gather),
-            vec![su, ids_in],
-            su_ty.clone(),
-        );
-        let xs = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Mul])),
-            vec![x_exp, su_p],
-            su_ty.clone(),
-        );
-        let xr = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
-            vec![xs],
-            su_ty,
-        );
-        let mm = push_node(&mut g, Op::Matmul, vec![xr, w_pick], out_ty.clone());
-        let yr = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
-            vec![mm],
-            out_ty.clone(),
-        );
-        let sv_p = push_node(
-            &mut g,
-            Op::Select(Select::Gather),
-            vec![sv, ids_in],
-            out_ty.clone(),
-        );
-        push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Mul])),
-            vec![yr, sv_p],
-            out_ty.clone(),
-        )
+        rotated_matmul(&mut g, x_exp, ids_in, "", dims)
     } else {
+        let ex = DimExpr::Const(experts);
+        let w = add_weight(&mut g, "w", vec![ex, n_d.clone(), k_d.clone()]);
+        let w_pick = push_node(
+            &mut g,
+            Op::Select(Select::Gather),
+            vec![w, ids_in],
+            TensorType::new(vec![row, tk, n_d.clone(), k_d], DType::F32),
+        );
         push_node(&mut g, Op::Matmul, vec![x_exp, w_pick], out_ty.clone())
     };
     if post == 1 {
-        let s_out = add_w(&mut g, "signs_out", vec![n_d]);
+        let s_out = add_weight(&mut g, "signs_out", vec![n_d]);
         cur = push_node(
             &mut g,
             Op::Row(Row(vec![Stage::Mul])),

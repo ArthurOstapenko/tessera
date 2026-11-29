@@ -5,7 +5,7 @@ use tessera_device_linear::{BLOCK, PickedTrellis, RocmSource, THREADS, rocm_need
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Coded, group_launch, group_load};
-use tessera_lower::{Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree};
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
 const MAX_GROUP_EXPERTS: usize = 2047;
@@ -91,7 +91,7 @@ fn prefill_load(k: &RocmPickedPrefill, _: usize) -> Option<Load> {
     }
     if s.post == 1 {
         reads.push((4 * s.n) as f64);
-    } else if s.post == 2 {
+    } else if s.post == 2 || s.post == 4 {
         reads.push((4 * out) as f64);
     }
     Some(Load {
@@ -112,7 +112,8 @@ fn prefill_launches(k: &RocmPickedPrefill, step: &Step) -> Vec<Launch> {
         down: max_pick_tiles(k.site.rows, k.site.count, k.bm),
         threads: THREADS,
     };
-    let args = k.site.args(step, k.bits, k.book);
+    let mut args = k.site.args(step, k.bits, k.book);
+    args.push(Arg::value(&k.site.cap));
     vec![Launch { args, shape }]
 }
 
@@ -168,7 +169,7 @@ fn prefill_bm(site: &Coded) -> Option<usize> {
 
 /// Matches rotated or plain picked trellis matmuls on ROCm.
 fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, reads) = Coded::find(tree, at, BLOCK)?;
+    let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
     if site.any_bf16() {
         return None;
     }

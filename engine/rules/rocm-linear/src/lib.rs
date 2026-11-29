@@ -8,4 +8,6 @@ mod moe;
 mod moe_test;
 #[cfg(test)]
 mod rocm_test;
+#[cfg(test)]
+mod softcap_test;
 mod trellis;
