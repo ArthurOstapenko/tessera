@@ -1,0 +1,14 @@
+[task.profile-lowering]
+steps = [
+  { do = "run", pkg = "tessera-cli", mode = "bin", args = ["--model", "<dir>", "serve", "--explain-lowering", "--require-fast-path", "--layers", "<n>"] },
+  { do = "run", pkg = "tessera-cli", mode = "bin", env = { TESSERA_PROFILE = "<n>", TESSERA_COSTS = "<dir>" }, args = ["--model", "<dir>", "serve", "--explain-lowering"] },
+  { do = "run", pkg = "tessera-cli", mode = "bin", env = { TESSERA_EMULATE = "<backend>", TESSERA_CHECK = "<dir>" }, args = ["--model", "<dir>", "serve", "--explain-lowering", "--require-fast-path"] },
+  { do = "define", with = "tessera_lower::Report", like = "engine/plan/lower/src/select/report.rs" },
+  { do = "define", with = "tessera_lower::Propose", like = "engine/plan/lower/src/rule.rs" },
+  { do = "define", with = "tessera_steps::Needs", like = "engine/plan/steps/src/kernel.rs" },
+  { do = "implement", with = "tessera_lower::Kernel", like = "engine/rules/kernels/src/softmax.rs" },
+  { do = "register", with = "tessera_lower::rule!", like = "engine/rules/kernels/src/softmax.rs" },
+  { do = "run", pkg = "tessera-cli", mode = "bin", args = ["--model", "<dir>", "check-kernels", "--arch", "<sm_XX>", "--max-spills", "0"] },
+  { do = "run", pkg = "tessera-calibrate", mode = "bin" },
+  { do = "run", pkg = "tessera-lower", mode = "test" },
+]
