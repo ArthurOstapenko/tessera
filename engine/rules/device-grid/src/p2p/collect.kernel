@@ -39,7 +39,7 @@ TESSERA_FN float peer_elem(u64 slot_ptr, const float* src, u32 idx, u32 base, bo
 
 // Sums `[rel_lo, rel_hi)` across all ranks into `dst`.
 template <Wire W>
-TESSERA_FN void sum_range(const u64* areas, u64 seq, u32 me, u32 nr, const float* src, float* dst,
+__device__ __noinline__ void sum_range(const u64* areas, u64 seq, u32 me, u32 nr, const float* src, float* dst,
                           u32 n, u32 rel_lo, u32 rel_hi, u32 blocks, bool al_src, bool al_dst) {
     u64 mine = areas[me];
     u32 base = tail_base<W>(n);
@@ -84,6 +84,187 @@ TESSERA_FN void sum_range(const u64* areas, u64 seq, u32 me, u32 nr, const float
     }
 }
 
+TESSERA_FN void store_fp8_local(u64 slot_ptr, u32 b, Fp8Blk blk) {
+    reinterpret_cast<uint4*>(slot_ptr)[b] = blk.q;
+    reinterpret_cast<u16*>(slot_ptr + FP8_SCALE_OFF)[b] = blk.s;
+}
+
+template <Wire W>
+TESSERA_FN void rs_accum_peer(u64 peer_slot, float* dst, u32 n, u32 lo4, u32 hi4, bool al_dst) {
+    if constexpr (W == Wire::Fp8) {
+        for (u32 b = (lo4 >> 2) + threadIdx.x; b < (hi4 >> 2); b += blockDim.x) {
+            float4 a0, a1, a2, a3, p0, p1, p2, p3;
+            load_blk4(dst, b, al_dst, a0, a1, a2, a3);
+            unpack_fp8_blk(load_fp8_blk(peer_slot, b), p0, p1, p2, p3);
+            store_blk4(dst, b, al_dst, add4(a0, p0), add4(a1, p1), add4(a2, p2), add4(a3, p3));
+        }
+    } else {
+        for (u32 j = lo4 + threadIdx.x; j < hi4; j += blockDim.x) {
+            float4 a = load_vec4(dst, j, al_dst);
+            store_out4(dst, j, add4(a, load_peer4<W>(peer_slot, j)), al_dst);
+        }
+    }
+    if (prim::leader_block()) {
+        u32 base = tail_base<W>(n);
+        if (threadIdx.x < n - base) {
+            const float* tp = tail_floats<W>(peer_slot, base);
+            dst[base + threadIdx.x] += prim::load_fresh(tp + threadIdx.x);
+        }
+    }
+}
+
+template <Wire W, bool ACCUM>
+TESSERA_FN void rs_send_round(u64 rem, u64 prev_slot, const float* ps, const float* my_src,
+                              float* dst, u32 n, u32 lo4, u32 hi4, bool al_ps, bool al_my,
+                              bool al_dst) {
+    if constexpr (W == Wire::Fp8) {
+        for (u32 b = (lo4 >> 2) + threadIdx.x; b < (hi4 >> 2); b += blockDim.x) {
+            float4 a0, a1, a2, a3;
+            load_blk4(ps, b, al_ps, a0, a1, a2, a3);
+            store_fp8_blk(rem, b, pack_fp8_blk(a0, a1, a2, a3));
+            if constexpr (ACCUM) {
+                float4 p0, p1, p2, p3;
+                load_blk4(dst, b, al_dst, a0, a1, a2, a3);
+                unpack_fp8_blk(load_fp8_blk(prev_slot, b), p0, p1, p2, p3);
+                store_blk4(dst, b, al_dst, add4(a0, p0), add4(a1, p1), add4(a2, p2), add4(a3, p3));
+            } else {
+                load_blk4(my_src, b, al_my, a0, a1, a2, a3);
+                unpack_fp8_blk(pack_fp8_blk(a0, a1, a2, a3), a0, a1, a2, a3);
+                store_blk4(dst, b, al_dst, a0, a1, a2, a3);
+            }
+        }
+    } else if constexpr (W != Wire::F32) {
+        u32 p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
+        u32 p1 = hi4 & ~1u;
+        auto one = [&](u32 j) {
+            store_peer4<W>(rem, j, load_vec4(ps, j, al_ps));
+            float4 out = ACCUM ? add4(load_vec4(dst, j, al_dst), load_peer4<W>(prev_slot, j))
+                               : round_wire4<W>(load_vec4(my_src, j, al_my));
+            store_out4(dst, j, out, al_dst);
+        };
+        if (lo4 < hi4 && (lo4 & 1u) != 0u && threadIdx.x == 0u) one(lo4);
+        for (u32 q = (p0 >> 1) + threadIdx.x; q < (p1 >> 1); q += blockDim.x) {
+            u32 j = q << 1;
+            {
+                uint2 a = pack_wire4<W>(load_vec4(ps, j, al_ps));
+                uint2 b = pack_wire4<W>(load_vec4(ps, j + 1u, al_ps));
+                store_u4(reinterpret_cast<u32*>(rem) + (q << 2), make_uint4(a.x, a.y, b.x, b.y));
+            }
+            if constexpr (ACCUM) {
+                uint4 raw = load_fresh_u4(reinterpret_cast<const u32*>(prev_slot) + (q << 2));
+                store_out4(dst, j,
+                           add4(load_vec4(dst, j, al_dst),
+                                unpack_wire4<W>(make_uint2(raw.x, raw.y))),
+                           al_dst);
+                store_out4(dst, j + 1u,
+                           add4(load_vec4(dst, j + 1u, al_dst),
+                                unpack_wire4<W>(make_uint2(raw.z, raw.w))),
+                           al_dst);
+            } else {
+                store_out4(dst, j, round_wire4<W>(load_vec4(my_src, j, al_my)), al_dst);
+                store_out4(dst, j + 1u, round_wire4<W>(load_vec4(my_src, j + 1u, al_my)), al_dst);
+            }
+        }
+        if (p1 < hi4 && p1 >= p0 && threadIdx.x == 0u) one(p1);
+    } else {
+        for (u32 j = lo4 + threadIdx.x; j < hi4; j += blockDim.x) {
+            store_peer4<W>(rem, j, load_vec4(ps, j, al_ps));
+            float4 out = ACCUM ? add4(load_vec4(dst, j, al_dst), load_peer4<W>(prev_slot, j))
+                               : load_vec4(my_src, j, al_my);
+            store_out4(dst, j, out, al_dst);
+        }
+    }
+    if (prim::leader_block()) {
+        u32 base = tail_base<W>(n);
+        if (threadIdx.x < n - base) {
+            u32 idx = base + threadIdx.x;
+            tail_floats<W>(rem, base)[threadIdx.x] = round_wire<W>(ps[idx]);
+            if constexpr (ACCUM) {
+                dst[idx] += prim::load_fresh(tail_floats<W>(prev_slot, base) + threadIdx.x);
+            } else {
+                dst[idx] = round_wire<W>(my_src[idx]);
+            }
+        }
+    }
+}
+
+template <typename Body>
+TESSERA_FN bool pipe_ring_step(const u64* areas, u32* ci, u64 mine, u64 seq, u32 me, u32 nr, u32 k,
+                               u64 meta, u64 deadline, u32* fault, int* stop, prim::Timing* tm,
+                               u32& peer_out, Body body) {
+    u32 dst_r = (me + k) % nr;
+    u32 peer = (me + nr - k) % nr;
+    if (!spin_ge(ack_of(mine, nr, dst_r), seq - 2, deadline, fault, stop)) return false;
+    body(dst_r, areas[dst_r] + slot_off(seq, me, nr));
+    if (last_cta(ci + 2 + k) && prim::leader_thread()) {
+        if (meta != 0ull) prim::store_release_sys(size_of(areas[dst_r], seq, me, nr), meta);
+        prim::store_release_sys(tail_of(areas[dst_r], seq, me, nr), seq);
+    }
+    if (!spin_ge(tail_of(mine, seq, peer, nr), seq, deadline, fault, stop)) return false;
+    if (k == 1u && prim::leader()) prim::timing_mark(tm);
+    peer_out = peer;
+    return true;
+}
+
+template <Wire W>
+TESSERA_FN bool rs_pipe_chunk(const u64* areas, u32* ci, u64 mine, u64 seq, u32 me, u32 nr,
+                              const float* base_src, const float* my_src, float* dst_buf, u32 len,
+                              u32 n, u32 lo4, u32 hi4, bool al_my, bool al_dst, u64 deadline,
+                              u32* fault, int* stop, prim::Timing* tm) {
+    u32 prev_peer = 0u;
+    for (u32 k = 1u; k < nr; k++) {
+        auto step = [&](u32 dst_r, u64 rem) {
+            const float* ps = base_src + u64(dst_r) * len;
+            bool al_ps = (reinterpret_cast<u64>(ps) & 15ull) == 0ull;
+            if (k == 1u) {
+                rs_send_round<W, false>(rem, 0ull, ps, my_src, dst_buf, n, lo4, hi4, al_ps, al_my,
+                                        al_dst);
+            } else {
+                rs_send_round<W, true>(rem, mine + slot_off(seq, prev_peer, nr), ps, my_src,
+                                       dst_buf, n, lo4, hi4, al_ps, al_my, al_dst);
+            }
+        };
+        if (!pipe_ring_step(areas, ci, mine, seq, me, nr, k, 0ull, deadline, fault, stop, tm,
+                            prev_peer, step))
+            return false;
+    }
+    if (nr > 1u) {
+        rs_accum_peer<W>(mine + slot_off(seq, prev_peer, nr), dst_buf, n, lo4, hi4, al_dst);
+    }
+    return true;
+}
+
+template <Wire W>
+__device__ __noinline__ bool rs_fallback(const u64* areas, u32* ci, u64 mine, u64 seq, u32 me,
+                                         u32 nr, u32 sched, bool pow2, bool even, u32 start,
+                                         u32 len, u32 off, u32 n, u32 lo4, u32 hi4, u32 blocks,
+                                         u64 from_ptr, u64 to_ptr, u64 deadline, u32* fault,
+                                         int* stop, prim::Timing* tm) {
+    const float* base_src = reinterpret_cast<const float*>(from_ptr) + off;
+    const float* src_in = even ? (base_src + u64(me) * len) : base_src;
+    bool al_src = (reinterpret_cast<u64>(src_in) & 15ull) == 0ull;
+    if (!exchange_all<W>(areas, ci, mine, seq, me, nr, sched, pow2, base_src, n, lo4, hi4,
+                         even ? false : al_src, 0ull, deadline, fault, stop,
+                         even ? u64(len) : 0ull))
+        return false;
+    if (prim::leader()) prim::timing_mark(tm);
+    if (even) {
+        float* dst_buf = reinterpret_cast<float*>(to_ptr) + off;
+        bool al_dst = (reinterpret_cast<u64>(dst_buf) & 15ull) == 0ull;
+        sum_slice<W>(areas, seq, me, nr, src_in, dst_buf, n, lo4, hi4, al_src, al_dst);
+    } else {
+        u32 s_lo = (off > start) ? off : start;
+        u32 s_hi = (off + n < start + len) ? (off + n) : (start + len);
+        if (s_lo < s_hi) {
+            float* dst_out = reinterpret_cast<float*>(to_ptr) + (s_lo - start);
+            bool al_dst = (reinterpret_cast<u64>(dst_out) & 15ull) == 0ull;
+            sum_range<W>(areas, seq, me, nr, src_in, dst_out, n, s_lo - off, s_hi - off, blocks,
+                         al_src, al_dst);
+        }
+    }
+    return true;
+}
+
 template <Wire W>
 TESSERA_FN void rs_body(const u64* areas, u32* counters, u32* fault, u64* seq_ptr, u64 from_ptr,
                         u64 to_ptr, u32 start, u32 len, u32 total, u32 nr, u32 me, u32 sched,
@@ -98,33 +279,27 @@ TESSERA_FN void rs_body(const u64* areas, u32* counters, u32* fault, u64* seq_pt
     u32 blocks = prim::blocks();
     constexpr u32 CHUNK = chunk_floats<W>();
     bool even = len > 0u && u64(start) == u64(me) * u64(len) && u64(len) * u64(nr) == u64(total);
+    bool alias = to_ptr + u64(len) * 4ull > from_ptr && from_ptr + u64(total) * 4ull > to_ptr;
+    bool pipe = even && !alias && sched != 0u && nr >= 2u;
     u32 span = even ? len : total;
     for (u32 off = 0u; off < span; off += CHUNK, seq++) {
         u32 n = min(CHUNK, span - off);
-        const float* base_src = reinterpret_cast<const float*>(from_ptr) + off;
-        const float* src_in = even ? (base_src + u64(me) * len) : base_src;
-        bool al_src = (reinterpret_cast<u64>(src_in) & 15ull) == 0ull;
         u32 vec4s, lo4, hi4;
         chunk_slice<W>(n, blocks, vec4s, lo4, hi4);
         u32* ci = counters + u32(seq & (RING - 1u)) * CNT_STRIDE;
-        if (!exchange_all<W>(areas, ci, mine, seq, me, nr, sched, pow2, base_src, n, lo4, hi4,
-                             even ? false : al_src, 0ull, deadline, fault, &stop,
-                             even ? u64(len) : 0ull))
-            return;
-        if (prim::leader()) prim::timing_mark(tm);
-        if (even) {
+        if (pipe) {
+            const float* base_src = reinterpret_cast<const float*>(from_ptr) + off;
+            const float* src_in = base_src + u64(me) * len;
             float* dst_buf = reinterpret_cast<float*>(to_ptr) + off;
+            bool al_src = (reinterpret_cast<u64>(src_in) & 15ull) == 0ull;
             bool al_dst = (reinterpret_cast<u64>(dst_buf) & 15ull) == 0ull;
-            sum_slice<W>(areas, seq, me, nr, src_in, dst_buf, n, lo4, hi4, al_src, al_dst);
-        } else {
-            u32 s_lo = (off > start) ? off : start;
-            u32 s_hi = (off + n < start + len) ? (off + n) : (start + len);
-            if (s_lo < s_hi) {
-                float* dst_out = reinterpret_cast<float*>(to_ptr) + (s_lo - start);
-                bool al_dst = (reinterpret_cast<u64>(dst_out) & 15ull) == 0ull;
-                sum_range<W>(areas, seq, me, nr, src_in, dst_out, n, s_lo - off, s_hi - off,
-                             blocks, al_src, al_dst);
-            }
+            if (!rs_pipe_chunk<W>(areas, ci, mine, seq, me, nr, base_src, src_in, dst_buf, len, n,
+                                  lo4, hi4, al_src, al_dst, deadline, fault, &stop, tm))
+                return;
+        } else if (!rs_fallback<W>(areas, ci, mine, seq, me, nr, sched, pow2, even, start, len, off,
+                                   n, lo4, hi4, blocks, from_ptr, to_ptr, deadline, fault, &stop,
+                                   tm)) {
+            return;
         }
         finish_chunk(areas, ci, seq_ptr, seq, me, nr, span - off <= CHUNK);
     }
@@ -179,6 +354,203 @@ TESSERA_FN void copy_gathered(u64 mine, u64 seq, u32 r, u32 me, u32 nr, const fl
 }
 
 template <Wire W>
+TESSERA_FN void gr_send_self(u64 rem, u64 self_slot, const float* src, float* my_dst, u32 n,
+                             u32 lo4, u32 hi4, bool al_src, bool al_dst) {
+    if constexpr (W == Wire::Fp8) {
+        for (u32 b = (lo4 >> 2) + threadIdx.x; b < (hi4 >> 2); b += blockDim.x) {
+            float4 v0, v1, v2, v3;
+            load_blk4(src, b, al_src, v0, v1, v2, v3);
+            Fp8Blk blk = pack_fp8_blk(v0, v1, v2, v3);
+            store_fp8_blk(rem, b, blk);
+            store_fp8_local(self_slot, b, blk);
+            unpack_fp8_blk(blk, v0, v1, v2, v3);
+            store_blk4(my_dst, b, al_dst, v0, v1, v2, v3);
+        }
+    } else if constexpr (W != Wire::F32) {
+        u32 p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
+        u32 p1 = hi4 & ~1u;
+        if (lo4 < hi4 && (lo4 & 1u) != 0u && threadIdx.x == 0u) {
+            uint2 w = pack_wire4<W>(load_vec4(src, lo4, al_src));
+            store_u2(reinterpret_cast<u32*>(rem) + lo4 * 2u, w);
+            reinterpret_cast<uint2*>(self_slot)[lo4] = w;
+            store_out4(my_dst, lo4, unpack_wire4<W>(w), al_dst);
+        }
+        for (u32 q = (p0 >> 1) + threadIdx.x; q < (p1 >> 1); q += blockDim.x) {
+            u32 j = q << 1;
+            uint2 a = pack_wire4<W>(load_vec4(src, j, al_src));
+            uint2 b = pack_wire4<W>(load_vec4(src, j + 1u, al_src));
+            uint4 pk = make_uint4(a.x, a.y, b.x, b.y);
+            store_u4(reinterpret_cast<u32*>(rem) + (q << 2), pk);
+            reinterpret_cast<uint4*>(self_slot)[q] = pk;
+            store_out4(my_dst, j, unpack_wire4<W>(a), al_dst);
+            store_out4(my_dst, j + 1u, unpack_wire4<W>(b), al_dst);
+        }
+        if (p1 < hi4 && p1 >= p0 && threadIdx.x == 0u) {
+            uint2 w = pack_wire4<W>(load_vec4(src, p1, al_src));
+            store_u2(reinterpret_cast<u32*>(rem) + p1 * 2u, w);
+            reinterpret_cast<uint2*>(self_slot)[p1] = w;
+            store_out4(my_dst, p1, unpack_wire4<W>(w), al_dst);
+        }
+    } else {
+        for (u32 j = lo4 + threadIdx.x; j < hi4; j += blockDim.x) {
+            float4 v = load_vec4(src, j, al_src);
+            store_peer4<W>(rem, j, v);
+            store_out4(my_dst, j, v, al_dst);
+        }
+    }
+    if (prim::leader_block()) {
+        u32 base = tail_base<W>(n);
+        if (threadIdx.x < n - base) {
+            float v = round_wire<W>(src[base + threadIdx.x]);
+            tail_floats<W>(rem, base)[threadIdx.x] = v;
+            tail_floats<W>(self_slot, base)[threadIdx.x] = v;
+            my_dst[base + threadIdx.x] = v;
+        }
+    }
+}
+
+template <Wire W>
+TESSERA_FN void gr_send_cached(u64 rem, u64 self_slot, const float* src, u32 n, u32 lo4, u32 hi4,
+                               bool al_src) {
+    if constexpr (W == Wire::Fp8) {
+        for (u32 b = (lo4 >> 2) + threadIdx.x; b < (hi4 >> 2); b += blockDim.x) {
+            store_fp8_blk(rem, b, load_fp8_local(self_slot, b));
+        }
+    } else if constexpr (W != Wire::F32) {
+        u32 p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
+        u32 p1 = hi4 & ~1u;
+        if (lo4 < hi4 && (lo4 & 1u) != 0u && threadIdx.x == 0u) {
+            store_u2(reinterpret_cast<u32*>(rem) + lo4 * 2u,
+                     reinterpret_cast<const uint2*>(self_slot)[lo4]);
+        }
+        for (u32 q = (p0 >> 1) + threadIdx.x; q < (p1 >> 1); q += blockDim.x) {
+            store_u4(reinterpret_cast<u32*>(rem) + (q << 2),
+                     reinterpret_cast<const uint4*>(self_slot)[q]);
+        }
+        if (p1 < hi4 && p1 >= p0 && threadIdx.x == 0u) {
+            store_u2(reinterpret_cast<u32*>(rem) + p1 * 2u,
+                     reinterpret_cast<const uint2*>(self_slot)[p1]);
+        }
+    } else {
+        for (u32 j = lo4 + threadIdx.x; j < hi4; j += blockDim.x) {
+            store_peer4<W>(rem, j, load_vec4(src, j, al_src));
+        }
+    }
+    if (prim::leader_block()) {
+        u32 base = tail_base<W>(n);
+        if (threadIdx.x < n - base) {
+            tail_floats<W>(rem, base)[threadIdx.x] =
+                tail_floats<W>(self_slot, base)[threadIdx.x];
+        }
+    }
+}
+
+template <Wire W>
+TESSERA_FN void gr_send_unpack(u64 rem, u64 self_slot, u64 prev_slot, const float* src,
+                               float* pdst, u32 n, u32 lo4, u32 hi4, u32 prev_rn, u32 blocks,
+                               bool al_src, bool al_pdst) {
+    u32 pvec4s = 0u, plo4 = 0u, phi4 = 0u;
+    if (prev_rn > 0u) chunk_slice<W>(prev_rn, blocks, pvec4s, plo4, phi4);
+    bool fused = prev_rn > 0u && plo4 == lo4 && phi4 == hi4;
+    if (!fused) {
+        gr_send_cached<W>(rem, self_slot, src, n, lo4, hi4, al_src);
+        if (prev_rn > 0u) {
+            ag_copy<W, false>(0ull, prev_slot, pdst, plo4, phi4, al_pdst);
+            if (prim::leader_block()) {
+                u32 pbase = tail_base<W>(prev_rn);
+                if (threadIdx.x < prev_rn - pbase) {
+                    const float* tp = tail_floats<W>(prev_slot, pbase);
+                    pdst[pbase + threadIdx.x] = prim::load_fresh(tp + threadIdx.x);
+                }
+            }
+        }
+        return;
+    }
+    if constexpr (W == Wire::Fp8) {
+        for (u32 b = (lo4 >> 2) + threadIdx.x; b < (hi4 >> 2); b += blockDim.x) {
+            store_fp8_blk(rem, b, load_fp8_local(self_slot, b));
+            float4 v0, v1, v2, v3;
+            unpack_fp8_blk(load_fp8_blk(prev_slot, b), v0, v1, v2, v3);
+            store_blk4(pdst, b, al_pdst, v0, v1, v2, v3);
+        }
+    } else if constexpr (W != Wire::F32) {
+        u32 p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
+        u32 p1 = hi4 & ~1u;
+        if (lo4 < hi4 && (lo4 & 1u) != 0u && threadIdx.x == 0u) {
+            store_u2(reinterpret_cast<u32*>(rem) + lo4 * 2u,
+                     reinterpret_cast<const uint2*>(self_slot)[lo4]);
+            store_out4(pdst, lo4, load_peer4<W>(prev_slot, lo4), al_pdst);
+        }
+        for (u32 q = (p0 >> 1) + threadIdx.x; q < (p1 >> 1); q += blockDim.x) {
+            u32 j = q << 1;
+            store_u4(reinterpret_cast<u32*>(rem) + (q << 2),
+                     reinterpret_cast<const uint4*>(self_slot)[q]);
+            uint4 raw = load_fresh_u4(reinterpret_cast<const u32*>(prev_slot) + (q << 2));
+            store_out4(pdst, j, unpack_wire4<W>(make_uint2(raw.x, raw.y)), al_pdst);
+            store_out4(pdst, j + 1u, unpack_wire4<W>(make_uint2(raw.z, raw.w)), al_pdst);
+        }
+        if (p1 < hi4 && p1 >= p0 && threadIdx.x == 0u) {
+            store_u2(reinterpret_cast<u32*>(rem) + p1 * 2u,
+                     reinterpret_cast<const uint2*>(self_slot)[p1]);
+            store_out4(pdst, p1, load_peer4<W>(prev_slot, p1), al_pdst);
+        }
+    } else {
+        for (u32 j = lo4 + threadIdx.x; j < hi4; j += blockDim.x) {
+            store_peer4<W>(rem, j, load_vec4(src, j, al_src));
+            store_out4(pdst, j, load_peer4<W>(prev_slot, j), al_pdst);
+        }
+    }
+    if (prim::leader_block()) {
+        u32 base = tail_base<W>(n);
+        if (threadIdx.x < n - base) {
+            tail_floats<W>(rem, base)[threadIdx.x] =
+                tail_floats<W>(self_slot, base)[threadIdx.x];
+        }
+        u32 pbase = tail_base<W>(prev_rn);
+        if (threadIdx.x < prev_rn - pbase) {
+            const float* tp = tail_floats<W>(prev_slot, pbase);
+            pdst[pbase + threadIdx.x] = prim::load_fresh(tp + threadIdx.x);
+        }
+    }
+}
+
+template <Wire W>
+TESSERA_FN bool gr_pipe_chunk(const u64* areas, u32* ci, u64 mine, u64 seq, u32 me, u32 nr,
+                              const float* src_chunk, float* to, u32 n, u32 my_off, u32 blocks,
+                              bool al_src, u64 deadline, u32* fault, int* stop, prim::Timing* tm) {
+    u32 vec4s, lo4, hi4;
+    chunk_slice<W>(n, blocks, vec4s, lo4, hi4);
+    u64 my_meta = u64(n) | (u64(my_off) << 32);
+    float* my_dst = to + my_off;
+    bool al_my = (reinterpret_cast<u64>(my_dst) & 15ull) == 0ull;
+    u64 self_slot = mine + slot_off(seq, me, nr);
+    u32 prev_peer = 0u, prev_rn = 0u, prev_rdst = 0u;
+    for (u32 k = 1u; k < nr; k++) {
+        auto step = [&](u32, u64 rem) {
+            if (k == 1u) {
+                gr_send_self<W>(rem, self_slot, src_chunk, my_dst, n, lo4, hi4, al_src, al_my);
+            } else {
+                float* pdst = to + prev_rdst;
+                bool al_pdst = (reinterpret_cast<u64>(pdst) & 15ull) == 0ull;
+                gr_send_unpack<W>(rem, self_slot, mine + slot_off(seq, prev_peer, nr), src_chunk,
+                                  pdst, n, lo4, hi4, prev_rn, blocks, al_src, al_pdst);
+            }
+        };
+        if (!pipe_ring_step(areas, ci, mine, seq, me, nr, k, my_meta, deadline, fault, stop, tm,
+                            prev_peer, step))
+            return false;
+        u64 pmeta = prim::load_acquire_sys(size_of(mine, seq, prev_peer, nr));
+        prev_rn = u32(pmeta);
+        prev_rdst = u32(pmeta >> 32);
+    }
+    if (nr > 1u && prev_rn > 0u) {
+        copy_gathered<W>(mine, seq, prev_peer, me, nr, src_chunk, to + prev_rdst, prev_rn, blocks,
+                         al_src);
+    }
+    return true;
+}
+
+template <Wire W>
 TESSERA_FN void gather_rows_body(const u64* areas, u32* counters, u32* fault, u64* seq_ptr,
                                  u64 from_ptr, u64 to_ptr, u32 start, u32 part, u32 limit, u32 nr,
                                  u32 me, u32 sched, u64 timeout_ticks) {
@@ -193,21 +565,28 @@ TESSERA_FN void gather_rows_body(const u64* areas, u32* counters, u32* fault, u6
     float* to = reinterpret_cast<float*>(to_ptr);
     u32 blocks = prim::blocks();
     constexpr u32 CHUNK = chunk_floats<W>();
+    bool pipe = sched != 0u && nr >= 2u && from_ptr != to_ptr;
     for (u32 off = 0u; off < limit; off += CHUNK, seq++) {
         u32 n = (limit == 1u) ? part : min(CHUNK, part - off);
         const float* src_chunk = from + off;
         bool al_src = (reinterpret_cast<u64>(src_chunk) & 15ull) == 0ull;
         u32* ci = counters + u32(seq & (RING - 1u)) * CNT_STRIDE;
-        u64 my_meta = u64(n) | (u64(start + off) << 32);
-        if (!gather_step<W>(areas, ci, mine, seq, me, nr, sched, pow2, src_chunk, n, blocks,
-                            my_meta, deadline, fault, &stop, tm))
-            return;
-        for (u32 r = 0u; r < nr; r++) {
-            u64 meta = (r == me) ? my_meta
-                                 : prim::load_acquire_sys(size_of(mine, seq, r, nr));
-            u32 rn = u32(meta);
-            u32 rdst = u32(meta >> 32);
-            copy_gathered<W>(mine, seq, r, me, nr, src_chunk, to + rdst, rn, blocks, al_src);
+        if (pipe) {
+            if (!gr_pipe_chunk<W>(areas, ci, mine, seq, me, nr, src_chunk, to, n, start + off,
+                                  blocks, al_src, deadline, fault, &stop, tm))
+                return;
+        } else {
+            u64 my_meta = u64(n) | (u64(start + off) << 32);
+            if (!gather_step<W>(areas, ci, mine, seq, me, nr, sched, pow2, src_chunk, n, blocks,
+                                my_meta, deadline, fault, &stop, tm))
+                return;
+            for (u32 r = 0u; r < nr; r++) {
+                u64 meta = (r == me) ? my_meta
+                                     : prim::load_acquire_sys(size_of(mine, seq, r, nr));
+                u32 rn = u32(meta);
+                u32 rdst = u32(meta >> 32);
+                copy_gathered<W>(mine, seq, r, me, nr, src_chunk, to + rdst, rn, blocks, al_src);
+            }
         }
         finish_chunk(areas, ci, seq_ptr, seq, me, nr, off + CHUNK >= limit);
     }
