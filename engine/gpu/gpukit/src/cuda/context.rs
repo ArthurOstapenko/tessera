@@ -347,14 +347,25 @@ impl Api for Driver {
         flags: &[&str],
     ) -> Result<Vec<u8>, Error> {
         let (major, minor) = ctx.compute_capability();
-        compile_ptx_with(&format!("sm_{major}{minor}"), name, source, flags)
+        let target = format!("sm_{major}{minor}");
+        if driver::NVRTC.has_cubin() {
+            compile_cubin_with(&target, name, source, flags)
+        } else {
+            compile_ptx_with(&target, name, source, flags)
+        }
     }
 }
 
-/// Normalizes a target string to `compute_XY[a|f]` for NVRTC.
+/// Normalizes a target string to `compute_XY[a|f]` for NVRTC PTX output.
 pub(super) fn compute_arch(target: &str) -> Result<String, Error> {
     let (major, minor, suffix) = crate::backend::cuda_arch(target)?;
     Ok(format!("compute_{major}{minor}{suffix}"))
+}
+
+/// Normalizes a target string to `sm_XY[a|f]` for NVRTC CUBIN output.
+pub(super) fn sm_arch(target: &str) -> Result<String, Error> {
+    let (major, minor, suffix) = crate::backend::cuda_arch(target)?;
+    Ok(format!("sm_{major}{minor}{suffix}"))
 }
 
 /// Reports the loaded NVRTC `(major, minor)` version, if present.
@@ -362,14 +373,14 @@ pub fn nvrtc_version() -> Option<(i32, i32)> {
     driver::NVRTC.version()
 }
 
-/// Compiles CUDA `source` to PTX with extra NVRTC flags.
-pub fn compile_ptx_with(
-    target: &str,
+fn compile_cached(
+    arch: &str,
+    ext: &str,
     name: &str,
     source: &str,
     extra: &[&str],
+    build: impl FnOnce(&str, &str, &[&str]) -> Result<Vec<u8>, Error>,
 ) -> Result<Vec<u8>, Error> {
-    let arch = compute_arch(target)?;
     let gpu_arch = format!("--gpu-architecture={arch}");
     let mut opts = vec![gpu_arch.as_str(), "--std=c++17", "--diag-suppress=177"];
     opts.extend_from_slice(extra);
@@ -382,12 +393,36 @@ pub fn compile_ptx_with(
     let key = cache::CacheKey {
         backend: "cuda",
         compiler: &compiler,
-        arch: &arch,
+        arch,
         unit: &unit,
         base: &opts,
         source,
     };
-    cache::current().load_or(key, "ptx", |opts| {
-        driver::NVRTC.compile(&unit, source, opts)
+    cache::current().load_or(key, ext, |opts| build(&unit, source, opts))
+}
+
+/// Compiles CUDA `source` to PTX with extra NVRTC flags.
+pub fn compile_ptx_with(
+    target: &str,
+    name: &str,
+    source: &str,
+    extra: &[&str],
+) -> Result<Vec<u8>, Error> {
+    let arch = compute_arch(target)?;
+    compile_cached(&arch, "ptx", name, source, extra, |u, s, opts| {
+        driver::NVRTC.compile(u, s, opts)
+    })
+}
+
+/// Compiles CUDA `source` to native CUBIN with extra flags.
+fn compile_cubin_with(
+    target: &str,
+    name: &str,
+    source: &str,
+    extra: &[&str],
+) -> Result<Vec<u8>, Error> {
+    let arch = sm_arch(target)?;
+    compile_cached(&arch, "cubin", name, source, extra, |u, s, opts| {
+        driver::NVRTC.compile_cubin(u, s, opts)
     })
 }

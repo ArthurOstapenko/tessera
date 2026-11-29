@@ -22,7 +22,7 @@ use tessera_tasks::api::Info;
 pub fn flags() -> String {
     let head = "[--host <addr>] [--port <n>] [--port-file <path>] [--max-model-len <tokens>] [--slots <n>] \
 [--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--served-model-name <name>]";
-    let tail = "[--max-connections <n>] [--api-key <key>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--attic] \
+    let tail = "[--max-connections <n>] [--api-key <key>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--attic] [--kernel-cache <dir|off>] \
 [--priority <n>] [--swap-quantum <x>] [--also <model and its flags>]...";
     format!("{head} {} {tail}", task::usage())
 }
@@ -70,6 +70,8 @@ pub struct Options {
     pub allow_weight_streaming: bool,
     /// Borrow GB10 display carveout from `spark-attic` `atticd`.
     pub attic: bool,
+    /// Compiled kernel image cache directory, or `off`.
+    pub kernel_cache: Option<String>,
     pub max_connections: usize,
     /// Optional API key required on non-health routes.
     pub api_key: Option<String>,
@@ -121,6 +123,7 @@ impl Default for Options {
             require_fast_path: false,
             allow_weight_streaming: false,
             attic: false,
+            kernel_cache: None,
             max_connections: 64,
             api_key: None,
             cors_origin: None,
@@ -229,6 +232,12 @@ impl Options {
                     return None;
                 }
                 self.cors_origin = Some(value);
+            }
+            "--kernel-cache" => {
+                if value.is_empty() {
+                    return None;
+                }
+                self.kernel_cache = Some(value);
             }
             // Keeps the first n layers, for quick kernel timing.
             "--layers" => {
@@ -510,6 +519,12 @@ fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), Stri
     settings.weight_streaming |= options.allow_weight_streaming;
     if options.attic && settings.attic.is_none() {
         settings.attic = Some(tessera_frontend_settings::attic_default());
+    }
+    if let Some(cache) = options.kernel_cache.as_deref() {
+        settings.kernel_cache = match cache {
+            "off" => None,
+            path => Some(PathBuf::from(path)),
+        };
     }
     let info = Info {
         name: options.served(),

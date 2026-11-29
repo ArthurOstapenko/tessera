@@ -1,4 +1,4 @@
-use super::context::compute_arch;
+use super::context::{compute_arch, sm_arch};
 use super::{compile_ptx_with, nvrtc_version};
 
 #[test]
@@ -10,6 +10,9 @@ fn normalizes_cuda_targets() {
     assert_eq!(compute_arch("sm_121").unwrap(), "compute_121a");
     assert_eq!(compute_arch("compute_121a").unwrap(), "compute_121a");
     assert_eq!(compute_arch("12.1").unwrap(), "compute_121a");
+    assert_eq!(sm_arch("sm_80").unwrap(), "sm_80");
+    assert_eq!(sm_arch("sm_121").unwrap(), "sm_121a");
+    assert_eq!(sm_arch("compute_121a").unwrap(), "sm_121a");
     assert!(compute_arch("").is_err());
     assert!(compute_arch("sm_bad").is_err());
     assert!(compute_arch("0.1").is_err());

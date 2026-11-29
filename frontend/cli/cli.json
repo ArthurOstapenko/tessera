@@ -166,6 +166,10 @@
           "takes": false
         },
         {
+          "flag": "--kernel-cache",
+          "takes": true
+        },
+        {
           "flag": "--priority",
           "takes": true
         },

@@ -44,6 +44,10 @@ pub(crate) struct Fns {
     compile: Compile,
     code_size: Size,
     code: Read,
+    #[cfg(feature = "cuda")]
+    cubin_size: Option<Size>,
+    #[cfg(feature = "cuda")]
+    cubin: Option<Read>,
     log_size: Size,
     log: Read,
     destroy: Destroy,
@@ -64,6 +68,10 @@ impl Rtc {
             compile: self.sym(&lib, "CompileProgram")?,
             code_size: self.sym(&lib, &format!("Get{}Size", self.code))?,
             code: self.sym(&lib, &format!("Get{}", self.code))?,
+            #[cfg(feature = "cuda")]
+            cubin_size: self.sym(&lib, "GetCUBINSize").ok(),
+            #[cfg(feature = "cuda")]
+            cubin: self.sym(&lib, "GetCUBIN").ok(),
             log_size: self.sym(&lib, "GetProgramLogSize")?,
             log: self.sym(&lib, "GetProgramLog")?,
             destroy: self.sym(&lib, "DestroyProgram")?,
@@ -105,6 +113,14 @@ impl Rtc {
         }
     }
 
+    /// Whether this runtime compiler can emit native CUBIN images directly.
+    #[cfg(feature = "cuda")]
+    pub fn has_cubin(&'static self) -> bool {
+        self.library()
+            .ok()
+            .is_some_and(|lib| lib.cubin_size.is_some() && lib.cubin.is_some())
+    }
+
     /// Compiles `source` named `name` with `options` to code.
     pub fn compile(
         &'static self,
@@ -113,6 +129,46 @@ impl Rtc {
         options: &[&str],
     ) -> Result<Vec<u8>, Error> {
         let lib = self.library()?;
+        self.compile_with(
+            lib,
+            name,
+            source,
+            options,
+            self.code,
+            lib.code_size,
+            lib.code,
+        )
+    }
+
+    /// Compiles `source` named `name` with `options` directly to a CUBIN.
+    #[cfg(feature = "cuda")]
+    pub fn compile_cubin(
+        &'static self,
+        name: &str,
+        source: &str,
+        options: &[&str],
+    ) -> Result<Vec<u8>, Error> {
+        let lib = self.library()?;
+        let (Some(size), Some(read)) = (lib.cubin_size, lib.cubin) else {
+            return Err((self.error)(format!(
+                "{} does not support CUBIN output",
+                self.name
+            )));
+        };
+        self.compile_with(lib, name, source, options, "CUBIN", size, read)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_with(
+        &self,
+        lib: &Fns,
+        name: &str,
+        source: &str,
+        options: &[&str],
+        kind: &str,
+        get_size: Size,
+        get_code: Read,
+    ) -> Result<Vec<u8>, Error> {
         let c_src = CString::new(source)
             .map_err(|e| (self.error)(format!("kernel source has a NUL: {e}")))?;
         let unit = if name.is_empty() { "kernel.cu" } else { name };
@@ -132,14 +188,22 @@ impl Rtc {
         if code != SUCCESS {
             return Err(self.fail("CreateProgram", code));
         }
-        let result = self.build(lib, program, options);
+        let result = self.build(lib, program, options, kind, get_size, get_code);
         unsafe {
             (lib.destroy)(&mut program);
         }
         result
     }
 
-    fn build(&self, lib: &Fns, program: Program, options: &[&str]) -> Result<Vec<u8>, Error> {
+    fn build(
+        &self,
+        lib: &Fns,
+        program: Program,
+        options: &[&str],
+        kind: &str,
+        get_size: Size,
+        get_code: Read,
+    ) -> Result<Vec<u8>, Error> {
         let mut c_opts = Vec::with_capacity(options.len());
         for opt in options {
             let c_opt = CString::new(*opt)
@@ -156,14 +220,14 @@ impl Rtc {
             )));
         }
         let mut size = 0usize;
-        let code = unsafe { (lib.code_size)(program, &mut size) };
+        let code = unsafe { get_size(program, &mut size) };
         if code != SUCCESS {
-            return Err(self.fail(&format!("Get{}Size", self.code), code));
+            return Err(self.fail(&format!("Get{kind}Size"), code));
         }
         let mut image = vec![0u8; size];
-        let code = unsafe { (lib.code)(program, image.as_mut_ptr().cast()) };
+        let code = unsafe { get_code(program, image.as_mut_ptr().cast()) };
         if code != SUCCESS {
-            return Err(self.fail(&format!("Get{}", self.code), code));
+            return Err(self.fail(&format!("Get{kind}"), code));
         }
         Ok(image)
     }
