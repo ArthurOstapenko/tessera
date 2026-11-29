@@ -30,7 +30,12 @@ pub const CAPACITY: usize = 64 << 20;
 /// Binds `listen`, or this rank's address. Joins the ranks.
 pub fn meet(rank: u32, addrs: &[SocketAddr], listen: Option<SocketAddr>) -> Result<Sockets, Error> {
     let listen = listen.unwrap_or(addrs[rank as usize]);
-    let listener = TcpListener::bind(listen)?;
+    let listener = TcpListener::bind(listen).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("rank {rank} failed binding {listen}: {e}"),
+        )
+    })?;
     eprintln!("rank {rank}: listening on {listen}");
     sockets(rank, listener, addrs)
 }
@@ -196,21 +201,36 @@ pub fn sockets_within(
     let deadline = Instant::now() + wait;
     let mut peers: Vec<Option<TcpStream>> = (0..addrs.len()).map(|_| None).collect();
     for (r, addr) in addrs.iter().enumerate().take(rank as usize) {
-        let mut stream = call(*addr, deadline, abort)?;
-        stream.set_write_timeout(Some(remaining(deadline, abort)?))?;
-        stream.write_all(&rank.to_le_bytes())?;
-        stream.set_write_timeout(None)?;
+        let target = format!("rank {r} at {addr}");
+        let mut stream = call(*addr, deadline, abort).map_err(|(e, last)| {
+            peer_error(e, rank, "connecting to", &target, wait, last.as_ref())
+        })?;
+        send_rank(&mut stream, rank, deadline, abort)
+            .map_err(|e| peer_error(e, rank, "writing handshake to", &target, wait, None))?;
         peers[r] = Some(stream);
     }
     if rank as usize + 1 < addrs.len() {
         listener.set_nonblocking(true)?;
     }
+    let listen = listener
+        .local_addr()
+        .ok()
+        .or_else(|| addrs.get(rank as usize).copied());
     for _ in rank as usize + 1..addrs.len() {
-        let mut stream = accept(&listener, deadline, abort)?;
-        stream.set_read_timeout(Some(remaining(deadline, abort)?))?;
+        let mut stream = accept(&listener, deadline, abort).map_err(|e| {
+            let target = accept_target(listen, rank, addrs, &peers);
+            peer_error(e, rank, "accepting peers on", &target, wait, None)
+        })?;
         let mut who = [0u8; 4];
-        stream.read_exact(&mut who)?;
-        stream.set_read_timeout(None)?;
+        if let Err(e) = read_rank(&mut stream, &mut who, deadline, abort) {
+            let remote = stream
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|_| "unknown".into());
+            let missing = pending_peers(rank, addrs, &peers);
+            let target = format!("{remote} (missing: {missing})");
+            return Err(peer_error(e, rank, "reading handshake from", &target, wait, None).into());
+        }
         let who = u32::from_le_bytes(who) as usize;
         if who <= rank as usize || who >= addrs.len() || peers[who].is_some() {
             return Err(Error::Fit(format!("rank {who} called rank {rank}")));
@@ -218,6 +238,76 @@ pub fn sockets_within(
         peers[who] = Some(stream);
     }
     Sockets::over(rank, peers)
+}
+
+/// Sends `rank` over `stream` before `deadline`.
+fn send_rank(
+    stream: &mut TcpStream,
+    rank: u32,
+    deadline: Instant,
+    abort: Option<&AtomicBool>,
+) -> io::Result<()> {
+    stream.set_write_timeout(Some(remaining(deadline, abort)?))?;
+    stream.write_all(&rank.to_le_bytes())?;
+    stream.set_write_timeout(None)
+}
+
+/// Reads a peer rank from `stream` before `deadline`.
+fn read_rank(
+    stream: &mut TcpStream,
+    who: &mut [u8; 4],
+    deadline: Instant,
+    abort: Option<&AtomicBool>,
+) -> io::Result<()> {
+    stream.set_read_timeout(Some(remaining(deadline, abort)?))?;
+    stream.read_exact(who)?;
+    stream.set_read_timeout(None)
+}
+
+/// Formats the listen address and missing higher peers.
+fn accept_target(
+    listen: Option<SocketAddr>,
+    rank: u32,
+    addrs: &[SocketAddr],
+    peers: &[Option<TcpStream>],
+) -> String {
+    let missing = pending_peers(rank, addrs, peers);
+    match listen {
+        Some(addr) => format!("{addr} (missing: {missing})"),
+        None => format!("listener (missing: {missing})"),
+    }
+}
+
+/// Lists higher ranks that have not joined yet.
+fn pending_peers(rank: u32, addrs: &[SocketAddr], peers: &[Option<TcpStream>]) -> String {
+    let mut out = Vec::new();
+    for (r, addr) in addrs.iter().enumerate().skip(rank as usize + 1) {
+        if peers[r].is_none() {
+            out.push(format!("rank {r} at {addr}"));
+        }
+    }
+    out.join(", ")
+}
+
+/// Adds rank, operation, peer, and wait context to `err`.
+fn peer_error(
+    err: io::Error,
+    rank: u32,
+    op: &str,
+    target: &str,
+    wait: Duration,
+    detail: Option<&io::Error>,
+) -> io::Error {
+    let kind = err.kind();
+    let msg = if matches!(kind, ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+        match detail {
+            Some(last) => format!("rank {rank} timed out after {wait:?} {op} {target}: {last}"),
+            None => format!("rank {rank} timed out after {wait:?} {op} {target}"),
+        }
+    } else {
+        format!("rank {rank} failed {op} {target}: {err}")
+    };
+    io::Error::new(kind, msg)
 }
 
 /// Whether a connect failure may clear once the peer binds.
@@ -263,19 +353,31 @@ fn accept(
 }
 
 /// Connects to `addr`, retrying while it is not up yet.
-fn call(addr: SocketAddr, deadline: Instant, abort: Option<&AtomicBool>) -> io::Result<TcpStream> {
+fn call(
+    addr: SocketAddr,
+    deadline: Instant,
+    abort: Option<&AtomicBool>,
+) -> Result<TcpStream, (io::Error, Option<io::Error>)> {
+    let mut last: Option<io::Error> = None;
     loop {
-        let left = remaining(deadline, abort)?;
+        let left = match remaining(deadline, abort) {
+            Ok(left) => left,
+            Err(e) => return Err((e, last)),
+        };
         match TcpStream::connect_timeout(&addr, left) {
             Ok(stream) => {
-                stream.set_nodelay(true)?;
+                stream.set_nodelay(true).map_err(|e| (e, None))?;
                 return Ok(stream);
             }
             Err(e) if transient(&e) => {
-                let left = remaining(deadline, abort)?;
+                last = Some(e);
+                let left = match remaining(deadline, abort) {
+                    Ok(left) => left,
+                    Err(e) => return Err((e, last)),
+                };
                 thread::sleep(Duration::from_millis(20).min(left));
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err((e, None)),
         }
     }
 }
