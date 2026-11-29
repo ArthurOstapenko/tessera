@@ -1,7 +1,7 @@
 //! Dense trellis matmul rules: small-batch MMA, prefill, and picked experts.
 
 mod mma;
-mod moe;
+pub(crate) mod moe;
 mod prep_fuse;
 #[cfg(test)]
 mod prep_fuse_test;
