@@ -12,10 +12,29 @@ use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, ReduceScatter};
 use tessera_lower::{Launching, Plan, Step};
 use tessera_mem::{DType, Tensor};
 
+/// Parameters for a fused all-reduce, residual add, and RMS norm.
+#[derive(Clone, Copy, Debug)]
+pub struct AddNorm {
+    pub from: u64,
+    pub resid: u64,
+    pub weight: u64,
+    pub out: u64,
+    pub save: Option<u64>,
+    pub rows: usize,
+    pub width: usize,
+    pub eps: f32,
+    pub wire: DType,
+    pub w_bf16: bool,
+}
+
 /// A sum or gather across ranks between two device addresses.
 pub trait Sum {
     /// Queues `len` floats as `wire` parts. Zero starts the grid.
     fn sum(&mut self, from: u64, to: u64, len: usize, wire: DType) -> Result<(), Error>;
+    /// Queues a fused all-reduce, residual add, and RMS norm.
+    fn sum_add_norm(&mut self, _args: AddNorm) -> Result<bool, Error> {
+        Ok(false)
+    }
     /// The wire dtype for sums the model leaves unpinned.
     fn wire(&self) -> DType {
         DType::F32

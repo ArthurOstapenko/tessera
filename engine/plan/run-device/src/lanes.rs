@@ -163,6 +163,10 @@ impl LaneSync {
         Ok(())
     }
 
+    pub(crate) fn has_wait(&self, rel: usize) -> bool {
+        self.active && self.waits.get(rel).is_some_and(|w| !w.is_empty())
+    }
+
     pub(crate) fn finish<D: Device>(&self, ctx: &D) -> Result<(), tessera_gpukit::Error> {
         if !self.active {
             return Ok(());

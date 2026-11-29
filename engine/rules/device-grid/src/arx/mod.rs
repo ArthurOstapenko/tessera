@@ -9,10 +9,11 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
-use tessera_run::Sum;
+use tessera_run::{AddNorm, Sum};
 
 const KERNEL: &str = include_str!("arx.cu");
 const SELF_COPY: &str = include_str!("self_copy.cuh");
+const WIRE: &str = include_str!("arx_wire.cuh");
 const THREADS: u32 = 256;
 /// Byte threshold switching from one-shot to two-shot RS/AG.
 const TWO_SHOT_BYTES: usize = 256 << 10;
@@ -84,6 +85,7 @@ pub struct Arx<D: Device> {
     link: ArxLink,
     mem: ArxMem,
     one: [D::Kernel; 3],
+    one_norm: [D::Kernel; 3],
     two: [D::Kernel; 3],
     rs: [D::Kernel; 3],
     gr: [D::Kernel; 3],
@@ -120,7 +122,11 @@ where
         let mut text = flatten(
             "arx.cu",
             KERNEL,
-            &|name| (name == "self_copy.cuh").then(|| SELF_COPY.to_string()),
+            &|name| match name {
+                "self_copy.cuh" => Some(SELF_COPY.to_string()),
+                "arx_wire.cuh" => Some(WIRE.to_string()),
+                _ => None,
+            },
             &options,
         )?
         .text;
@@ -145,6 +151,7 @@ where
             Ok([k("bf16")?, k("f32")?, k("fp8")?])
         };
         let one = wired("one")?;
+        let one_norm = wired("one_norm")?;
         let two = wired("two")?;
         let rs = wired("rs")?;
         let gr = wired("gr")?;
@@ -162,6 +169,7 @@ where
             link,
             mem,
             one,
+            one_norm,
             two,
             rs,
             gr,
@@ -242,6 +250,55 @@ where
         Ok(self
             .ctx
             .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?)
+    }
+
+    fn launch_sum_add_norm(&mut self, a: AddNorm) -> Result<bool, Error> {
+        let cap = if self.ctx.active_lane() != 0 {
+            (self.ctx.platform().units as u32 / 6).clamp(4, 8)
+        } else {
+            self.ctx.platform().units as u32
+        };
+        let Some(len) = a.rows.checked_mul(a.width) else {
+            return Ok(false);
+        };
+        let wbytes = wire_bytes(a.wire, len);
+        let max_elems = match a.wire {
+            DType::Fp8 => wire_elems(a.wire, ArxLink::SLOT_BYTES - 4096),
+            _ => wire_elems(a.wire, ArxLink::SLOT_BYTES),
+        };
+        let fits = !self.broken
+            && a.rows > 0
+            && a.rows <= cap as usize
+            && a.width > 0
+            && a.width.is_multiple_of(16)
+            && u32::try_from(len).is_ok()
+            && wbytes <= self.two_shot_bytes
+            && len <= max_elems;
+        if !fits {
+            return Ok(false);
+        }
+        let single = self.mem.mesh && self.mem.lanes > 1 && wbytes <= SINGLE_LANE_BYTES;
+        let lanes = if single {
+            self.mem.lanes | LANES_SINGLE_BIT
+        } else {
+            self.mem.lanes
+        };
+        let mut args = self.base_args();
+        args.u64(a.from)
+            .u64(a.resid)
+            .u64(a.weight)
+            .u64(a.out)
+            .u64(a.save.unwrap_or(0))
+            .u32(a.rows as u32)
+            .u32(a.width as u32)
+            .u32(a.eps.to_bits())
+            .u32(u32::from(a.w_bf16));
+        self.finish_args_with(&mut args, lanes);
+        let kernel = &self.one_norm[slot(a.wire)];
+        self.ctx.programmatic(false);
+        self.ctx
+            .launch(kernel, (a.rows as u32, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+        Ok(true)
     }
 
     fn launch_sum(&mut self, from: u64, to: u64, len: usize, wire: DType) -> Result<(), Error> {
@@ -471,8 +528,7 @@ where
         if len == 0 {
             return Ok(());
         }
-        self.launch_sum(from, to, len, wire)
-            .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+        arx_err(self.launch_sum(from, to, len, wire))
     }
 
     fn gather(
@@ -514,6 +570,13 @@ where
             return Err(tessera_run::Error::Wire(wire));
         }
         arx_err(self.launch_rs(from, to, start, len, total, wire))
+    }
+
+    fn sum_add_norm(&mut self, args: AddNorm) -> Result<bool, tessera_run::Error> {
+        if !self.carries(args.wire) {
+            return Err(tessera_run::Error::Wire(args.wire));
+        }
+        arx_err(self.launch_sum_add_norm(args))
     }
 }
 

@@ -26,6 +26,9 @@ use tessera_run::run::{Base, Reload, Run};
 use tessera_run::{Backed, Error, HostPool};
 use tessera_steps::hazard::Waves;
 
+mod fuse_ar;
+#[cfg(test)]
+mod fuse_ar_test;
 mod replan;
 mod tally;
 mod timing;
@@ -576,13 +579,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         let bar = |ok: bool| if ok { self.ctx.barrier() } else { Ok(()) };
         let run = (|| -> Result<(), Capture> {
-            for (at, &(rel, i, step)) in order.iter().enumerate() {
+            let mut at = 0usize;
+            while at < order.len() {
+                let (rel, i, step) = order[at];
                 sync.before(self.ctx, at, step.lane)?;
                 let Some(i) = i else {
                     bar(waves.before(&ordered, at, true))?;
                     self.stage(step, stamps.map(|st| (st, rel)))?;
                     bar(waves.reset(at + 1))?;
                     sync.after(self.ctx, at, step.lane)?;
+                    at += 1;
                     continue;
                 };
                 if let Some(st) = stamps.filter(|_| sync.active) {
@@ -591,12 +597,21 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 let sp =
                     step.kernel.crosses() || step.kernel.staged().is_some() || self.resident[i];
                 bar(waves.before(&ordered, at, sp))?;
+                let mut fused_next: Option<usize> = None;
                 if step.kernel.crosses()
                     && let Some(grid) = sums.as_deref_mut()
                 {
-                    let at = |s: Slot| self.buffer(s).device_ptr() + s.at(0) as u64;
-                    if !grid_cross(step, at(step.reads[0]), at(step.write), grid)? {
-                        return Err(Capture::Split(i));
+                    if !sync.has_wait(at + 1)
+                        && let Some((next_rel, args)) = fuse_ar::match_add_norm(self, &order, at)?
+                        && grid.sum_add_norm(args)?
+                    {
+                        fused_next = Some(next_rel);
+                    }
+                    if fused_next.is_none() {
+                        let addr = |s: Slot| self.buffer(s).device_ptr() + s.at(0) as u64;
+                        if !grid_cross(step, addr(step.reads[0]), addr(step.write), grid)? {
+                            return Err(Capture::Split(i));
+                        }
                     }
                 } else {
                     for (k, launch) in self.base.launches(i)?.iter().enumerate() {
@@ -604,7 +619,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                         self.launch(i, launch)?;
                     }
                 }
-                bar(sp && waves.reset(at + 1))?;
+                let advance = if fused_next.is_some() { 2 } else { 1 };
+                bar(sp && waves.reset(at + advance))?;
                 if let Some(st) = stamps {
                     let mode = match (sync.active, rel + 1 == len) {
                         (true, _) => marks::LANE_END,
@@ -612,8 +628,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                         (false, false) => marks::STEP,
                     };
                     st.emit(self.ctx, rel, mode)?;
+                    if !sync.active && fused_next.is_some_and(|n| n + 1 == len) {
+                        st.emit(self.ctx, len, marks::END)?;
+                    }
                 }
                 sync.after(self.ctx, at, step.lane)?;
+                if fused_next.is_some() {
+                    sync.after(self.ctx, at + 1, step.lane)?;
+                }
+                at += advance;
             }
             sync.finish(self.ctx)?;
             if let Some(st) = stamps.filter(|_| sync.active) {

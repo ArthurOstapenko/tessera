@@ -1,4 +1,4 @@
-use super::{KERNEL, SELF_COPY};
+use super::{KERNEL, SELF_COPY, WIRE};
 
 #[test]
 fn arx_kernel_flattens() {
@@ -6,7 +6,11 @@ fn arx_kernel_flattens() {
     let text = tessera_device::flatten(
         "arx.cu",
         KERNEL,
-        &|name| (name == "self_copy.cuh").then(|| SELF_COPY.to_string()),
+        &|name| match name {
+            "self_copy.cuh" => Some(SELF_COPY.to_string()),
+            "arx_wire.cuh" => Some(WIRE.to_string()),
+            _ => None,
+        },
         &options,
     )
     .unwrap()
@@ -15,6 +19,7 @@ fn arx_kernel_flattens() {
         text.contains("copy_self_one")
             && text.contains("copy_self_rows")
             && text.contains("ranges_disjoint")
+            && text.contains("tessera_arx_one_norm_fp8")
     );
     let disjoint =
         |a: u64, al: u64, b: u64, bl: u64| (a <= b && al <= b - a) || (b <= a && bl <= a - b);
