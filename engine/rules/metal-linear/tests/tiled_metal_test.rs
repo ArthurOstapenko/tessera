@@ -598,20 +598,7 @@ fn gate2_graph(k: u64, n: u64, sliced: bool, scoped_gain: bool) -> Graph {
         let ts = TensorType::new([Rows, slots, Ffn], DType::F32);
         let [g_in, hs, ms] = m.entry(
             EntryKind::Forward,
-            [
-                Port {
-                    role: Role::Logits,
-                    ty: tg,
-                },
-                Port {
-                    role: Role::Logits,
-                    ty: ts.clone(),
-                },
-                Port {
-                    role: Role::Logits,
-                    ty: ts,
-                },
-            ],
+            [logit_port(tg), logit_port(ts.clone()), logit_port(ts)],
         );
         let h = hs.slice(1, 1u64, 1u64).reshape([Rows, Ffn]);
         let msg = ms.slice(1, 0u64, 1u64).reshape([Rows, Ffn]);
@@ -620,20 +607,7 @@ fn gate2_graph(k: u64, n: u64, sliced: bool, scoped_gain: bool) -> Graph {
         let th = TensorType::new([Rows, Ffn], DType::F32);
         let [g_in, h, msg] = m.entry(
             EntryKind::Forward,
-            [
-                Port {
-                    role: Role::Logits,
-                    ty: tg,
-                },
-                Port {
-                    role: Role::Logits,
-                    ty: th.clone(),
-                },
-                Port {
-                    role: Role::Logits,
-                    ty: th,
-                },
-            ],
+            [logit_port(tg), logit_port(th.clone()), logit_port(th)],
         );
         (g_in, h, msg)
     };
@@ -651,39 +625,51 @@ fn gate2_graph(k: u64, n: u64, sliced: bool, scoped_gain: bool) -> Graph {
 #[test]
 fn gate2_wins_unfavored() {
     let plain = gate2_graph(64, 2304, false, false);
-    for rows_n in [2048u64, 1472] {
+    for (rows_n, want, smem, tile) in [
+        (2048u64, "tiled_metal_gate2_32x64", 12_800usize, true),
+        (1472, "tiled_metal_gate2_32x64", 12_800, true),
+        (1, "tiled_metal_gate2_small_m4", 2048, false),
+        (4, "tiled_metal_gate2_small_m4", 2048, false),
+        (5, "tiled_metal_gate2_small_m8", 4096, false),
+        (8, "tiled_metal_gate2_small_m8", 4096, false),
+    ] {
         let p = lower(&plain, 0, &[(Rows, rows_n)], &device(m4_pro())).unwrap();
         assert_eq!(rules(&p), [RULE], "gate2 rows={rows_n}");
-        assert_eq!(entries(&p), ["tiled_metal_gate2_32x64"], "rows={rows_n}");
+        assert_eq!(entries(&p), [want], "rows={rows_n}");
         let step = &p.steps[0];
-        assert_eq!(step.kernel.needs().group_bytes, 12_800);
+        assert_eq!(step.kernel.needs().group_bytes, smem);
+        assert_eq!(step.kernel.needs().tile, tile);
         assert_eq!(step.kernel.work(0), (4 * rows_n * 2304 * 64) as f64);
-        let load = step.kernel.load(0).unwrap();
-        assert_eq!(load.trip.width, 16.0);
-        assert_eq!(
-            (load.trip.loads * load.trip.width) as usize * load.group,
-            12_288
-        );
+        if tile {
+            let load = step.kernel.load(0).unwrap();
+            assert_eq!(load.trip.width, 16.0);
+            assert_eq!(
+                (load.trip.loads * load.trip.width) as usize * load.group,
+                12_288
+            );
+        }
     }
-
-    let sliced = gate2_graph(64, 256, true, false);
-    let p = lower(&sliced, 0, &[(Rows, 2048)], &device(m4_pro())).unwrap();
-    assert_eq!(rules(&p), [RULE], "sliced gate2 peels row slices");
-    assert_eq!(entries(&p), ["tiled_metal_gate2_32x64"]);
-    let launch = p.steps[0].kernel.launches(&p.steps[0]).remove(0);
-    let counts: Vec<_> = launch.args[6..].iter().map(|a| a.u32()).collect();
-    assert_eq!(
-        counts,
-        [
-            Some(2048),
-            Some(256),
-            Some(64),
-            Some(256),
-            Some(512),
-            Some(0),
-            Some(512)
-        ]
+    let p9 = lower(&plain, 0, &[(Rows, 9)], &device(m4_pro())).unwrap();
+    assert!(
+        !entries(&p9)
+            .iter()
+            .any(|e| e.starts_with("tiled_metal_gate2"))
     );
+
+    for (rows_n, n, want) in [
+        (2048u64, 256u64, "tiled_metal_gate2_32x64"),
+        (4, 2304, "tiled_metal_gate2_small_m4"),
+        (8, 2304, "tiled_metal_gate2_small_m8"),
+    ] {
+        let sliced = gate2_graph(64, n, true, false);
+        let p = lower(&sliced, 0, &[(Rows, rows_n)], &device(m4_pro())).unwrap();
+        assert_eq!(rules(&p), [RULE], "sliced gate2 rows={rows_n}");
+        assert_eq!(entries(&p), [want]);
+        let launch = p.steps[0].kernel.launches(&p.steps[0]).remove(0);
+        let counts: Vec<_> = launch.args[6..].iter().map(|a| a.u32()).collect();
+        let (r, w) = (rows_n as u32, n as u32);
+        assert_eq!(counts, [r, w, 64, w, 2 * w, 0, 2 * w].map(Some));
+    }
 
     let scoped_graph = gate2_graph(64, 256, false, true);
     let recipe = Recipe {
@@ -698,12 +684,17 @@ fn gate2_wins_unfavored() {
         ..Recipe::default()
     };
     let dev = Device::guess(&host()).on(m4_pro()).with(&recipe);
-    let sp = lower(&scoped_graph, 0, &[(Rows, 64)], &dev).unwrap();
-    assert!(
-        !entries(&sp).contains(&"tiled_metal_gate2_32x64"),
-        "Exact gain matmul must skip gate2: {:?}",
-        entries(&sp)
-    );
+    for (rows_n, banned) in [
+        (64u64, "tiled_metal_gate2_32x64"),
+        (4, "tiled_metal_gate2_small_m4"),
+    ] {
+        let sp = lower(&scoped_graph, 0, &[(Rows, rows_n)], &dev).unwrap();
+        assert!(
+            !entries(&sp).contains(&banned),
+            "Exact must skip gate2: {:?}",
+            entries(&sp)
+        );
+    }
 }
 
 #[test]
@@ -717,6 +708,11 @@ fn metal_gate2_matches_cpu() {
         (37, 67, 40, false),
         (64, 128, 64, true),
         (37, 67, 40, true),
+        (1, 2304, 64, false),
+        (3, 31, 8, false),
+        (4, 2304, 64, true),
+        (5, 67, 40, false),
+        (8, 67, 160, true),
     ] {
         let g = gate2_graph(k, n, sliced, false);
         let wf = fill(vec![n as usize, k as usize], &mut draws);
@@ -739,10 +735,15 @@ fn metal_gate2_matches_cpu() {
             .pinned(Pins::all(BF16_FORM))
             .with_compute(Compute::Bf16);
         let p = lower(&g, 0, &[(Rows, m_rows)], &dev).unwrap();
+        let want_entry = match m_rows {
+            1..=4 => "tiled_metal_gate2_small_m4",
+            5..=8 => "tiled_metal_gate2_small_m8",
+            _ => "tiled_metal_gate2_32x64",
+        };
         if dev.platform.backend == "metal" && dev.platform.limits.msl_bfloat {
             assert_eq!(
                 entries(&p),
-                ["tiled_metal_gate2_32x64"],
+                [want_entry],
                 "gate2 {m_rows}x{n}x{k} sliced={sliced}"
             );
         }

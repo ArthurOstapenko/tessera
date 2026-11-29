@@ -32,11 +32,16 @@ const WIDE_N_MIN: usize = 8192;
 const SMALL_M_TILE_MAX: usize = 16;
 const SMALL_M_MIN_N: usize = 1024;
 const SMALL_M_MIN_K: usize = 256;
+const SMALL_GATE_MAX_M: usize = 8;
+const SMALL_GATE_SUB: usize = 4;
+const SMALL_GATE_COLS: usize = THREADS / SMALL_GATE_SUB;
+const SMALL_GATE_K_TILE: usize = 128;
 const CAT_RMS_MIN_ROWS: usize = 512;
 const THIN_MIN_ROWS: usize = 16;
 const THIN_MAX_W_BYTES: usize = 64;
 const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
 const SOURCE: &str = include_str!("tiled_metal.metal");
+const GATE2_SMALL_SOURCE: &str = include_str!("gate2_small.metal");
 
 /// Tile shape variant for `TiledMetal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -404,9 +409,9 @@ fn cat_rms_launches(t: &TiledMetalCatRms, step: &Step) -> Vec<Launch> {
     guess = GUESS,
     accepts = gate2_accepts(input, form),
     emits = form.name() == F32_FORM.name(),
-    needs = needs(GATE2_SMEM, true),
+    needs = gate2_needs(self),
     order = Order::PerConfig,
-    source = Source::metal(SOURCE, "tiled_metal_gate2_32x64"),
+    source = gate2_source(self),
     launches = gate2_launches,
     load = gate2_load,
     load_key = tessera_lower::load_key((
@@ -415,6 +420,7 @@ fn cat_rms_launches(t: &TiledMetalCatRms, step: &Step) -> Vec<Launch> {
         self.k,
         self.h_off != 0 || self.h_stride != self.n,
         self.m_off != 0 || self.m_stride != self.n,
+        self.small,
     )),
 )]
 struct TiledMetalGate2 {
@@ -425,6 +431,30 @@ struct TiledMetalGate2 {
     h_stride: usize,
     m_off: usize,
     m_stride: usize,
+    small: bool,
+}
+
+fn small_gate_smem(m: usize) -> usize {
+    let rows = if m <= 4 { 4 } else { SMALL_GATE_MAX_M };
+    rows * SMALL_GATE_K_TILE * 4
+}
+
+fn gate2_needs(t: &TiledMetalGate2) -> Needs {
+    if t.small {
+        needs(small_gate_smem(t.m), false)
+    } else {
+        needs(GATE2_SMEM, true)
+    }
+}
+
+fn gate2_source(t: &TiledMetalGate2) -> Source {
+    if !t.small {
+        Source::metal(SOURCE, "tiled_metal_gate2_32x64")
+    } else if t.m <= 4 {
+        Source::metal(GATE2_SMALL_SOURCE, "tiled_metal_gate2_small_m4")
+    } else {
+        Source::metal(GATE2_SMALL_SOURCE, "tiled_metal_gate2_small_m8")
+    }
 }
 
 fn gate2_accepts(input: usize, form: &dyn Stored) -> bool {
@@ -435,6 +465,29 @@ fn gate2_accepts(input: usize, form: &dyn Stored) -> bool {
 }
 
 fn gate2_load(t: &TiledMetalGate2, _: usize) -> Option<Load> {
+    if t.small {
+        let groups = t.n.div_ceil(SMALL_GATE_COLS);
+        let mut load = Load {
+            threads: groups * THREADS,
+            group: THREADS,
+            trips: t.k.div_ceil(SMALL_GATE_SUB * 8) as f64,
+            reads: vec![
+                (4 * t.m * t.k) as f64,
+                (2 * t.n * t.k) as f64,
+                (2 * t.n * t.k) as f64,
+                (4 * t.m * t.n) as f64,
+                (4 * t.m * t.n) as f64,
+            ],
+            written: (4 * t.m * t.n) as f64,
+            flight: 32.0,
+            group_bytes: small_gate_smem(t.m) as f64,
+            ..Load::default()
+        };
+        load.trip.loads = 4.0;
+        load.trip.width = 8.0;
+        load.trip.fresh = 1.0;
+        return Some(load);
+    }
     let gm = t.m.div_ceil(BLOCK_32X64.0);
     let band = if t.n >= 2 * t.m { gm } else { BAND.min(gm) };
     let bands = gm.div_ceil(band);
@@ -447,8 +500,13 @@ fn gate2_load(t: &TiledMetalGate2, _: usize) -> Option<Load> {
 }
 
 fn gate2_launches(t: &TiledMetalGate2, step: &Step) -> Vec<Launch> {
+    let across = if t.small {
+        t.n.div_ceil(SMALL_GATE_COLS)
+    } else {
+        t.m.div_ceil(BLOCK_32X64.0) * t.n.div_ceil(BLOCK_32X64.1)
+    };
     let shape = Shape::Grid {
-        across: t.m.div_ceil(BLOCK_32X64.0) * t.n.div_ceil(BLOCK_32X64.1),
+        across,
         down: 1,
         threads: THREADS,
     };
@@ -745,7 +803,7 @@ fn push_cat_drafts(
 }
 
 /// Matches dual-projection residual gate when gain term is unshared.
-fn match_gate2(tree: &Tree, product: &Product, reads: &[Read]) -> Option<Vec<Draft>> {
+fn match_gate2(tree: &Tree, product: &Product, reads: &[Read], small: bool) -> Option<Vec<Draft>> {
     if product.after.sum != 0
         || product.other_forms.len() != 3
         || !product
@@ -803,6 +861,7 @@ fn match_gate2(tree: &Tree, product: &Product, reads: &[Read]) -> Option<Vec<Dra
         h_stride: product.n,
         m_off: 0,
         m_stride: product.n,
+        small,
     };
     let mut drafts = vec![Draft::new(plain_kernel, fused_reads, product.outputs()).choice(0)];
     let (h_read, h_off, h_stride, h_peeled) = match reads[2] {
@@ -829,6 +888,7 @@ fn match_gate2(tree: &Tree, product: &Product, reads: &[Read]) -> Option<Vec<Dra
             h_stride,
             m_off,
             m_stride,
+            small,
         };
         drafts.push(Draft::new(strided_kernel, strided_reads, product.outputs()).choice(1));
     }
@@ -857,6 +917,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.compute_at(mm) != Compute::Bf16 {
         return None;
     }
+    if w_form == BF16_FORM.name()
+        && product.m >= 1
+        && product.m <= SMALL_GATE_MAX_M
+        && product.k > 0
+        && product.k.is_multiple_of(8)
+        && let Some(drafts) = match_gate2(tree, &product, &reads, true)
+    {
+        return Some(drafts);
+    }
     let small_m = product.m < MIN_ROWS
         && product.k >= SMALL_M_MIN_K
         && ((product.m >= SMALL_M_MIN && product.n >= SMALL_M_MIN_N)
@@ -868,7 +937,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     if product.m >= MIN_ROWS
-        && let Some(drafts) = match_gate2(tree, &product, &reads)
+        && let Some(drafts) = match_gate2(tree, &product, &reads, false)
     {
         return Some(drafts);
     }
