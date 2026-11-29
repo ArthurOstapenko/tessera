@@ -62,6 +62,10 @@ pub(crate) struct Prepared<K> {
     pub(crate) planned_marked: Vec<bool>,
     pub(crate) attrs: Vec<Option<KernelAttrs>>,
     pub(crate) range_dims: HashMap<(usize, usize), Vec<DimName>>,
+    pub(crate) bound: Vec<usize>,
+    pub(crate) ptrs: Vec<u64>,
+    pub(crate) bound_gen: Option<u64>,
+    pub(crate) beside: u64,
 }
 
 /// Bounded map evicting the least recently used entry.

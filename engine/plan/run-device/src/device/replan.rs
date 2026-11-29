@@ -15,7 +15,13 @@ use tessera_run::rank::Sum;
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Moves the active plan's tables into the plan cache.
-    fn stash_plan(&mut self) {
+    fn stash_plan(
+        &mut self,
+        bound: Vec<usize>,
+        ptrs: Vec<u64>,
+        bound_gen: Option<u64>,
+        beside: u64,
+    ) {
         let id = self.base.plan.id;
         if id == 0 {
             return;
@@ -35,12 +41,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             planned_marked: std::mem::take(&mut self.planned_marked),
             attrs: std::mem::take(&mut self.attrs),
             range_dims: std::mem::take(&mut self.range_dims),
+            bound,
+            ptrs,
+            bound_gen,
+            beside,
         };
         self.plans.insert(id, saved);
     }
 
     /// Installs a cached plan's tables as active.
-    fn restore_plan(&mut self, mut cached: Prepared<<D as Device>::Kernel>) {
+    fn restore_plan(&mut self, mut cached: Prepared<<D as Device>::Kernel>, reuse_bound: bool) {
         self.base.swap(&mut cached.plan, &mut cached.launches);
         self.kernels = cached.kernels;
         self.planned = cached.planned;
@@ -51,6 +61,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.planned_marked = cached.planned_marked;
         self.attrs = cached.attrs;
         self.range_dims = cached.range_dims;
+        if reuse_bound {
+            self.base.held.restore_bound(cached.bound);
+            self.ptrs = cached.ptrs;
+            self.base.beside = cached.beside;
+        }
     }
 
     /// Reads each step's compiled resource counts.
@@ -89,6 +104,35 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !self.dirty {
             self.flush_stamps()?;
         }
+        self.base.shared_bus |= sum.as_deref().is_some_and(|s| s.shares_bus());
+        if !pending
+            && self.pager.is_none()
+            && plan.id != 0
+            && self.plans.get(&plan.id).is_some_and(|c| {
+                c.bound_gen == Some(self.base.held.generation()) && c.beside == self.base.beside
+            })
+        {
+            let cached = self.plans.remove(&plan.id).expect("cached plan present");
+            let prev_bound = self.base.held.bound_indices().to_vec();
+            let prev_ptrs = std::mem::take(&mut self.ptrs);
+            let prev_gen = Some(self.base.held.generation());
+            let prev_beside = self.base.beside;
+            self.stash_plan(prev_bound, prev_ptrs, prev_gen, prev_beside);
+            self.restore_plan(cached, true);
+            self.kv.bind(&self.base.plan);
+            self.apply();
+            if self.overrides.is_some() || self.grid.get_mut().is_some() {
+                let active = std::mem::take(&mut self.base.plan);
+                if self.overrides.is_some() {
+                    self.read_attrs(&active);
+                }
+                let res = self.ready(&active);
+                self.base.plan = active;
+                res?;
+            }
+            self.sync_grid();
+            return Ok(());
+        }
         if self.pager.is_none()
             && self
                 .base
@@ -98,7 +142,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         {
             g.pause()?;
         }
-        self.base.shared_bus |= sum.as_deref().is_some_and(|s| s.shares_bus());
+        let prev_bound = self.base.held.bound_indices().to_vec();
+        let prev_ptrs = self.ptrs.clone();
+        let prev_gen = (!self.dirty).then_some(self.base.held.generation());
+        let prev_beside = self.base.beside;
         let (plan, extra) = paged::prepare(&mut self.pager, self.ctx, plan, &self.base)?;
         self.base.beside = extra;
         let pager = self.pager.as_ref();
@@ -166,8 +213,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if plan.id != 0
             && let Some(cached) = self.plans.remove(&plan.id)
         {
-            self.stash_plan();
-            self.restore_plan(cached);
+            self.stash_plan(prev_bound, prev_ptrs, prev_gen, prev_beside);
+            self.restore_plan(cached, false);
             return self.rebind(plan);
         }
         let compile_start = self.base.profile.is_some().then(Instant::now);
@@ -204,7 +251,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             waits.push(generated);
         }
         if self.base.plan.id != plan.id {
-            self.stash_plan();
+            self.stash_plan(prev_bound, prev_ptrs, prev_gen, prev_beside);
         }
         self.range_dims.clear();
         self.planned = kernels.clone();

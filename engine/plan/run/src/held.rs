@@ -65,11 +65,28 @@ pub struct Held {
     scratch: HashMap<u32, Vec<usize>>,
     /// Where each of the plan's buffers lies in `all`.
     bound: Vec<usize>,
+    /// Bumped whenever `all` allocates, replaces, or compacts a buffer.
+    generation: u64,
 }
 
 impl Held {
     pub fn get(&self, slot: Slot) -> &Buffer {
         &self.all[self.bound[slot.buffer as usize]]
+    }
+
+    /// Current buffer-layout generation for cached-plan reuse.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Current buffer-index mapping into `all`.
+    pub fn bound_indices(&self) -> &[usize] {
+        &self.bound
+    }
+
+    /// Installs a saved buffer-index mapping from the same generation.
+    pub fn restore_bound(&mut self, bound: Vec<usize>) {
+        self.bound = bound;
     }
 
     /// The plan's largest scratch buffer, and the bytes it writes.
@@ -521,11 +538,13 @@ impl Held {
             let want = bytes.max(LEAST).next_power_of_two();
             let fresh = alloc(zone, want, Holds::Other)?;
             retired.push(std::mem::replace(&mut self.all[at], fresh));
+            self.generation = self.generation.wrapping_add(1);
             return Ok(at);
         }
         let want = bytes.max(LEAST).next_power_of_two();
         let at = self.all.len();
         self.all.push(alloc(zone, want, Holds::Other)?);
+        self.generation = self.generation.wrapping_add(1);
         slots.push(at);
         Ok(at)
     }
@@ -555,6 +574,7 @@ impl Held {
         if keep.iter().all(|&k| k) {
             return;
         }
+        self.generation = self.generation.wrapping_add(1);
         let old = std::mem::take(&mut self.all);
         let mut remap = vec![0usize; old.len()];
         for (at, buf) in old.into_iter().enumerate() {
@@ -629,6 +649,7 @@ impl Held {
         }
         let at = self.all.len();
         self.all.push(buf);
+        self.generation = self.generation.wrapping_add(1);
         for &(key, offset, bytes) in entries {
             let list = self.weights.entry(key).or_default();
             let place = Place {
@@ -699,6 +720,7 @@ impl Held {
                 self.all.len() - 1
             }
         };
+        self.generation = self.generation.wrapping_add(1);
         for &(index, offset, bytes) in entries {
             self.kept.insert(
                 index,
@@ -728,6 +750,7 @@ impl Held {
         }
         let at = self.all.len();
         self.all.push(alloc(zone, need, Holds::Other)?);
+        self.generation = self.generation.wrapping_add(1);
         self.table = Some(at);
         Ok(at)
     }
