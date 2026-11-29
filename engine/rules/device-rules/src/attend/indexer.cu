@@ -101,65 +101,56 @@ static __device__ __forceinline__ void idx_relu_accum(float acc[2], const float 
     acc[0] += fmaxf(s[0], 0.f) * w0 + fmaxf(s[2], 0.f) * w1;
     acc[1] += fmaxf(s[1], 0.f) * w0 + fmaxf(s[3], 0.f) * w1;
 }
-static __device__ __forceinline__ void idx_qt_reduce_store(
-    float acc[8], trellis::y_t* out, u64 out_off, u32 j0, u32 j_end, u32 my_to, u32 g, u32 t) {
-    bool hi1 = (g & 1u) != 0u;
-    float p0 = hi1 ? acc[4] : acc[0], p1 = hi1 ? acc[5] : acc[1];
-    float p2 = hi1 ? acc[6] : acc[2], p3 = hi1 ? acc[7] : acc[3];
-    p0 += __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[0] : acc[4], 4u);
-    p1 += __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[1] : acc[5], 4u);
-    p2 += __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[2] : acc[6], 4u);
-    p3 += __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[3] : acc[7], 4u);
-    bool hi2 = (g & 2u) != 0u;
-    float q0 = hi2 ? p2 : p0, q1 = hi2 ? p3 : p1;
-    q0 += __shfl_xor_sync(0xFFFFFFFFu, hi2 ? p0 : p2, 8u);
-    q1 += __shfl_xor_sync(0xFFFFFFFFu, hi2 ? p1 : p3, 8u);
-    q0 += __shfl_xor_sync(0xFFFFFFFFu, q0, 16u);
-    q1 += __shfl_xor_sync(0xFFFFFFFFu, q1, 16u);
-    if (g < 4u) {
-        u32 c = ((g & 1u) << 1u) | (g >> 1u);
-        u32 k0 = j0 + (c << 3u) + (t << 1u);
-        float neg = attn_neg_inf();
-        if (k0 + 1u < j_end && ((out_off + k0) & 1ull) == 0ull) {
-            trellis::store_y2(out + out_off + k0, (k0 < my_to) ? q0 : neg,
-                              (k0 + 1u < my_to) ? q1 : neg);
-        } else {
-            if (k0 < j_end) trellis::store_y(out, out_off + k0, (k0 < my_to) ? q0 : neg);
-            if (k0 + 1u < j_end) trellis::store_y(out, out_off + k0 + 1u, (k0 + 1u < my_to) ? q1 : neg);
+static __device__ __forceinline__ void idx_fill_neg_inf(
+    trellis::y_t* out, u64 out_off, u32 j_begin, u32 j_end, u32 lane, u32 step) {
+    float neg = attn_neg_inf();
+    u32 j = j_begin;
+    if (((out_off + j) & 3ull) == 0ull) {
+        u32 j4_end = j_begin + ((j_end - j_begin) & ~3u);
+        float4 nv = make_float4(neg, neg, neg, neg);
+        for (u32 p = j_begin + (lane << 2u); p < j4_end; p += step << 2u) {
+            trellis::store_y4(out + out_off + p, nv);
         }
+        j = j4_end;
+    }
+    for (u32 p = j + lane; p < j_end; p += step) trellis::store_y(out, out_off + p, neg);
+}
+
+static __device__ __forceinline__ void idx_qt_store_pair(
+    trellis::y_t* out, u64 out_off, u32 j0, u32 j_end, u32 my_to, u32 g, u32 t, float q0, float q1) {
+    if (g >= 4u) return;
+    u32 c = ((g & 1u) << 1u) | (g >> 1u);
+    u32 k0 = j0 + (c << 3u) + (t << 1u);
+    float neg = attn_neg_inf();
+    if (k0 + 1u < j_end && ((out_off + k0) & 1ull) == 0ull) {
+        trellis::store_y2(out + out_off + k0, (k0 < my_to) ? q0 : neg,
+                          (k0 + 1u < my_to) ? q1 : neg);
+    } else {
+        if (k0 < j_end) trellis::store_y(out, out_off + k0, (k0 < my_to) ? q0 : neg);
+        if (k0 + 1u < j_end) trellis::store_y(out, out_off + k0 + 1u, (k0 + 1u < my_to) ? q1 : neg);
     }
 }
 
-struct idx_qt_ctx { u32 r0, row, nr, j_begin, j_end, max_to, same_slot, my_to; u64 out_off; };
-static __device__ __forceinline__ bool idx_qt_setup(
-    const u32* slots, const u32* positions, trellis::y_t* out, u32 rows, u32 out_keys, u32 live_keys,
-    u32 masked, u32 tile_keys, u32 tid, u32 warp, u32 lane,
-    u32& sm_max_to, u32& sm_same_slot, idx_qt_ctx& c) {
-    c.r0 = blockIdx.y << 3u; c.row = c.r0 + warp;
-    c.j_begin = blockIdx.x * tile_keys; c.j_end = min(c.j_begin + tile_keys, out_keys);
-    if (c.r0 >= rows || c.j_begin >= c.j_end) return false;
-    c.nr = min(rows - c.r0, 8u);
-    if (tid < 8u) {
-        u32 r = c.r0 + tid, ok = tid < c.nr;
-        u32 to = ok ? ((masked == 1u && positions[r] < live_keys) ? (positions[r] + 1u) : live_keys) : 0u;
-        u32 same = ok ? (slots[r] == slots[c.r0] ? 1u : 0u) : 1u;
-        for (u32 o = 1u; o < 8u; o <<= 1u) { to = max(to, __shfl_xor_sync(0xFFu, to, o)); same &= __shfl_xor_sync(0xFFu, same, o); }
-        if (tid == 0u) { sm_max_to = to; sm_same_slot = same; }
-    }
-    prim::block_sync();
-    c.max_to = sm_max_to; c.same_slot = sm_same_slot;
-    c.my_to = (c.row < rows) ? ((masked == 1u && positions[c.row] < live_keys) ? (positions[c.row] + 1u) : live_keys) : 0u;
-    c.out_off = u64(c.row) * out_keys;
-    if (c.j_begin >= c.max_to) {
-        if (c.row < rows) for (u32 j = c.j_begin + lane; j < c.j_end; j += 32u) trellis::store_y(out, c.out_off + j, attn_neg_inf());
-        return false;
-    }
-    return true;
+static __device__ __forceinline__ void idx_qt_reduce_store(
+    float acc[8], trellis::y_t* out, u64 out_off, u32 j0, u32 j_end, u32 my_to, u32 g, u32 t) {
+    bool hi1 = (g & 1u) != 0u;
+    float p0 = (hi1 ? acc[4] : acc[0]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[0] : acc[4], 4u);
+    float p1 = (hi1 ? acc[5] : acc[1]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[1] : acc[5], 4u);
+    float p2 = (hi1 ? acc[6] : acc[2]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[2] : acc[6], 4u);
+    float p3 = (hi1 ? acc[7] : acc[3]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[3] : acc[7], 4u);
+    bool hi2 = (g & 2u) != 0u;
+    float q0 = (hi2 ? p2 : p0) + __shfl_xor_sync(0xFFFFFFFFu, hi2 ? p0 : p2, 8u);
+    float q1 = (hi2 ? p3 : p1) + __shfl_xor_sync(0xFFFFFFFFu, hi2 ? p1 : p3, 8u);
+    q0 += __shfl_xor_sync(0xFFFFFFFFu, q0, 16u);
+    q1 += __shfl_xor_sync(0xFFFFFFFFu, q1, 16u);
+    idx_qt_store_pair(out, out_off, j0, j_end, my_to, g, t, q0, q1);
 }
 
 struct alignas(16) idx_qt_smem {
     u16 k[2][32][136];
-    u32 max_to, same_slot;
+    float w[8][32];
+    float a_tmp[256][2];
+    u32 my_to[8], max_to, same_slot, r0, nr, j_begin, j_end, cur_slot, lim, j_lim;
 };
 
 template <u32 KV_FMT>
@@ -196,81 +187,105 @@ static __device__ __forceinline__ void idx_qtile_body(
     const trellis::x_t* q, const void* k_ptr, const trellis::o_t* weights, const u32* slots,
     const u32* positions, trellis::y_t* out, u32 rows, u32 out_keys, u32 live_keys, u32 context,
     u32 masked, u32 tile_keys, const u32* page_table, u32 page_shift, idx_qt_smem& sm) {
-    u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
-    idx_qt_ctx c;
-    if (!idx_qt_setup(slots, positions, out, rows, out_keys, live_keys, masked, tile_keys, tid, warp, lane, sm.max_to, sm.same_slot, c)) return;
-    u32 r0 = c.r0, row = c.row, nr = c.nr, j_begin = c.j_begin, j_end = c.j_end, max_to = c.max_to, same_slot = c.same_slot, my_to = c.my_to;
-    u64 out_off = c.out_off;
-    float neg = attn_neg_inf();
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 r0 = blockIdx.y << 3u, row = r0 + warp;
+    u32 j_begin = blockIdx.x * tile_keys, j_end = min(j_begin + tile_keys, out_keys);
+    if (r0 >= rows || j_begin >= j_end) return;
+    u32 nr = min(rows - r0, 8u);
+    if (tid < 8u) {
+        u32 r = r0 + tid, ok = tid < nr;
+        u32 to = ok ? ((masked == 1u && positions[r] < live_keys) ? (positions[r] + 1u) : live_keys) : 0u;
+        sm.my_to[tid] = to;
+        u32 same = ok ? (slots[r] == slots[r0] ? 1u : 0u) : 1u;
+        for (u32 o = 1u; o < 8u; o <<= 1u) { to = max(to, __shfl_xor_sync(0xFFu, to, o)); same &= __shfl_xor_sync(0xFFu, same, o); }
+        if (tid == 0u) { sm.max_to = to; sm.same_slot = same; sm.r0 = r0; sm.nr = nr; sm.j_begin = j_begin; sm.j_end = j_end; }
+    }
+    if (row < rows) sm.w[warp][lane] = trellis::load_o(weights, u64(row) * 32ull + lane);
+    prim::block_sync();
+    if (sm.j_begin >= sm.max_to) {
+        if (row < rows) idx_fill_neg_inf(out, u64(row) * out_keys, sm.j_begin, sm.j_end, lane, 32u);
+        return;
+    }
     u32 q_reg[2][8][4];
-    float w_reg[2][2];
     if (row < rows) {
         const trellis::x_t* qb = q + u64(row) * 4096ull;
-        const trellis::o_t* wb = weights + u64(row) * 32ull;
 #pragma unroll
         for (u32 hi = 0u; hi < 2u; hi++) {
             u32 h0 = hi * 16u;
-            w_reg[hi][0] = trellis::load_o(wb, h0 + g); w_reg[hi][1] = trellis::load_o(wb, h0 + g + 8u);
-            const trellis::x_t* q0 = qb + u64(h0 + g) * 128ull;
-            const trellis::x_t* q8 = qb + u64(h0 + g + 8u) * 128ull;
+            const trellis::x_t* q0 = qb + u64(h0 + (lane >> 2u)) * 128ull;
+            const trellis::x_t* q8 = qb + u64(h0 + (lane >> 2u) + 8u) * 128ull;
 #pragma unroll
             for (u32 ds = 0u; ds < 8u; ds++) {
-                u32 k0 = ds * 16u + (t << 1);
+                u32 k0 = ds * 16u + ((lane & 3u) << 1u);
                 q_reg[hi][ds][0] = attn_load_pack2<true>(q0 + k0); q_reg[hi][ds][1] = attn_load_pack2<true>(q8 + k0);
                 q_reg[hi][ds][2] = attn_load_pack2<true>(q0 + k0 + 8u); q_reg[hi][ds][3] = attn_load_pack2<true>(q8 + k0 + 8u);
             }
         }
     }
-    u32 krow0 = ((lane >> 4) << 3) + (lane & 7u), krow1 = 16u + krow0, kcol = ((lane >> 3) & 1u) * 8u;
-    u32 passes = same_slot ? 1u : nr;
-    for (u32 pass = 0u; pass < passes; pass++) {
-        u32 cur_slot = slots[r0 + pass];
-        bool active = same_slot ? (row < rows) : (warp == pass);
-        u32 lim = same_slot ? max_to : ((masked == 1u && positions[r0 + pass] < live_keys) ? (positions[r0 + pass] + 1u) : live_keys);
-        u32 st = 0u;
-        idx_qt_load_k<KV_FMT>(k_ptr, sm.k[0], cur_slot, context, j_begin, lim, page_table, page_shift, tid);
+    for (u32 pass = 0u; pass < (sm.same_slot ? 1u : sm.nr); pass++) {
+        if (tid == 0u) {
+            sm.cur_slot = slots[sm.r0 + pass];
+            sm.lim = sm.same_slot ? sm.max_to : sm.my_to[pass];
+            sm.j_lim = min(sm.lim, sm.j_end);
+        }
         prim::block_sync();
-        for (u32 j0 = j_begin; j0 < j_end; j0 += 32u) {
+        u32 st = 0u, j0 = sm.j_begin;
+        if (j0 < sm.j_lim) idx_qt_load_k<KV_FMT>(k_ptr, sm.k[0], sm.cur_slot, context, j0, sm.lim, page_table, page_shift, tid);
+        prim::block_sync();
+        for (; j0 < sm.j_lim; j0 += 32u) {
             u32 nst = st ^ 1u;
-            bool has_next = (j0 + 32u < j_end && j0 + 32u < lim);
-            if (has_next) idx_qt_load_k<KV_FMT>(k_ptr, sm.k[nst], cur_slot, context, j0 + 32u, lim, page_table, page_shift, tid);
-            if (active) {
+            bool has_next = (j0 + 32u < sm.j_lim);
+            if (has_next) idx_qt_load_k<KV_FMT>(k_ptr, sm.k[nst], sm.cur_slot, context, j0 + 32u, sm.lim, page_table, page_shift, tid);
+            if (sm.same_slot ? (row < rows) : (warp == pass)) {
+                u32 my_to = sm.my_to[warp];
+                u64 out_off = u64(row) * out_keys;
                 if (j0 >= my_to) {
-                    if (j0 + lane < j_end) trellis::store_y(out, out_off + j0 + lane, neg);
+                    if (j0 + lane < sm.j_end) trellis::store_y(out, out_off + j0 + lane, attn_neg_inf());
                 } else {
-                    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                    float acc[8] = {};
+                    u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u), kcol = ((lane >> 3u) & 1u) * 8u;
 #pragma unroll
                     for (u32 hi = 0u; hi < 2u; hi++) {
-                        float s0[4] = {0.f, 0.f, 0.f, 0.f}, s1[4] = {0.f, 0.f, 0.f, 0.f};
-                        float s2[4] = {0.f, 0.f, 0.f, 0.f}, s3[4] = {0.f, 0.f, 0.f, 0.f};
+                        float s0[4] = {}, s1[4] = {}, s2[4] = {}, s3[4] = {};
 #pragma unroll
                         for (u32 ds = 0u; ds < 8u; ds++) {
-                            u32 b01[4], b23[4];
-                            attn_ldm_x4(b01, &sm.k[st][krow0][ds * 16u + kcol]);
-                            attn_ldm_x4(b23, &sm.k[st][krow1][ds * 16u + kcol]);
-                            u32 b0[2] = {b01[0], b01[1]}, b1[2] = {b01[2], b01[3]};
-                            u32 b2[2] = {b23[0], b23[1]}, b3[2] = {b23[2], b23[3]};
-                            attn_mma<true>(s0, q_reg[hi][ds], b0); attn_mma<true>(s1, q_reg[hi][ds], b1);
-                            attn_mma<true>(s2, q_reg[hi][ds], b2); attn_mma<true>(s3, q_reg[hi][ds], b3);
+                            u32 b[4];
+                            attn_ldm_x4(b, &sm.k[st][krow0][ds * 16u + kcol]);
+                            attn_mma<true>(s0, q_reg[hi][ds], b);
+                            attn_mma<true>(s1, q_reg[hi][ds], b + 2u);
+                            attn_ldm_x4(b, &sm.k[st][krow0 + 16u][ds * 16u + kcol]);
+                            attn_mma<true>(s2, q_reg[hi][ds], b);
+                            attn_mma<true>(s3, q_reg[hi][ds], b + 2u);
                         }
-                        float w0 = w_reg[hi][0], w1 = w_reg[hi][1];
+                        float w0 = sm.w[warp][hi * 16u + (lane >> 2u)], w1 = sm.w[warp][hi * 16u + (lane >> 2u) + 8u];
                         idx_relu_accum(acc + 0u, s0, w0, w1); idx_relu_accum(acc + 2u, s1, w0, w1);
-                        idx_relu_accum(acc + 4u, s2, w0, w1); idx_relu_accum(acc + 6u, s3, w0, w1);
+                        if (hi == 0u) {
+                            float t2[2] = {};
+                            idx_relu_accum(t2, s2, w0, w1);
+                            sm.a_tmp[tid][0] = t2[0]; sm.a_tmp[tid][1] = t2[1];
+                        } else {
+                            acc[4] = sm.a_tmp[tid][0]; acc[5] = sm.a_tmp[tid][1];
+                            idx_relu_accum(acc + 4u, s2, w0, w1);
+                        }
+                        idx_relu_accum(acc + 6u, s3, w0, w1);
                     }
-                    idx_qt_reduce_store(acc, out, out_off, j0, j_end, my_to, g, t);
+                    idx_qt_reduce_store(acc, out, out_off, j0, sm.j_end, my_to, lane >> 2u, lane & 3u);
                 }
             }
             if (has_next) prim::block_sync();
             st = nst;
         }
-        if (pass + 1u < passes) prim::block_sync();
+        if ((sm.same_slot ? (row < rows) : (warp == pass)) && j0 < sm.j_end) {
+            idx_fill_neg_inf(out, u64(row) * out_keys, j0, sm.j_end, lane, 32u);
+        }
+        if (pass + 1u < (sm.same_slot ? 1u : sm.nr)) prim::block_sync();
     }
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 struct alignas(16) idx_qt_fp8_smem {
-    u8 k[2][32][128];
-    u32 max_to, same_slot;
+    u8 k[3][64][128];
+    u32 max_to, same_slot, r0, nr, j_begin, j_end;
 };
 struct alignas(16) idx_fp8_smem {
     u8 q[64][128];
@@ -278,48 +293,164 @@ struct alignas(16) idx_fp8_smem {
     u32 q_sc[64][4];
     float w[64];
 };
-static __device__ __forceinline__ void idx_qt_stage_fp8(
-    const void* kp, u8 dst[32][128], u32 slot, u32 ctx, u32 j0, u32 lim, const u32* pt, u32 sh, u32 tid) {
-    u32 kr = tid >> 3u, c = tid & 7u, j = j0 + kr, bytes = (j < lim) ? 16u : 0u;
+static __device__ __forceinline__ void idx_qt_stage64_fp8(
+    const void* kp, u8 dst[64][128], u32 slot, u32 ctx, u32 j0, u32 lim, const u32* pt, u32 sh, u32 tid) {
+    u32 kr0 = tid >> 3u, c = tid & 7u;
     const u8* base = static_cast<const u8*>(kp);
-    const u8* src = (j < lim) ? (base + kv_row_at(pt, slot, j, ctx, sh) * 128ull + u64(c) * 16ull) : base;
-    attn_cp_async16(&dst[kr][(c ^ (kr & 7u)) << 4u], src, bytes);
+    bool one_page = ((j0 & 63u) == 0u) && sh >= 6u && sh < 32u;
+    u32 page0 = (one_page && j0 < lim) ? __ldg(pt + u64(slot) * ctx + (j0 >> sh)) : 0u;
+#pragma unroll
+    for (u32 half = 0u; half < 2u; half++) {
+        u32 kr = kr0 + (half << 5u), j = j0 + kr, bytes = (j < lim) ? 16u : 0u;
+        u64 row_idx = 0ull;
+        if (j < lim) {
+            row_idx = one_page ? ((u64(page0) << sh) | u64(j & ((1u << sh) - 1u)))
+                               : kv_row_at(pt, slot, j, ctx, sh);
+        }
+        const u8* src = (j < lim) ? (base + row_idx * 128ull + u64(c) * 16ull) : base;
+        attn_cp_async16(&dst[kr][(c ^ (kr & 7u)) << 4u], src, bytes);
+    }
     attn_cp_commit();
 }
-static __device__ __forceinline__ void idx_qt_fp8_score(
+template <bool FLUSH_PREV>
+static __device__ __forceinline__ void idx_qt_fp8_score_pipe(
     const u8 tile[32][128], const u32 qa[2][4][4], const u32 q_sa[2], const float w_reg[2][2],
-    u32 krow0, u32 krow1, u32 l_ch, u32 l_row7, float acc[8]) {
+    u32 krow0, u32 krow1, u32 l_ch, u32 l_row7, float acc[8],
+    trellis::y_t* out, u64 out_off, u32 prev_j0, u32 j_end, u32 my_to, u32 g, u32 t) {
     float s0[4][4] = {}, s1[4][4] = {};
     u32 kb0[4], kb1[4], sw0 = (l_ch ^ l_row7) << 4u;
     attn_ldm_x4(kb0, &tile[krow0][sw0]);
     attn_ldm_x4(kb1, &tile[krow1][sw0]);
-#pragma unroll
-    for (u32 ds = 0u; ds < 4u; ds++) {
-        u32 sa0 = q_sa[0] >> (ds << 3u), sa1 = q_sa[1] >> (ds << 3u);
-        u32 sw_n = ((((ds + 1u) << 1u) | l_ch) ^ l_row7) << 4u;
-        trellis::mma_mx8(s0[0], qa[0][ds], kb0, sa0, 0x7F7F7F7Fu); trellis::mma_mx8(s1[0], qa[1][ds], kb0, sa1, 0x7F7F7F7Fu);
-        trellis::mma_mx8(s0[1], qa[0][ds], kb0 + 2u, sa0, 0x7F7F7F7Fu); trellis::mma_mx8(s1[1], qa[1][ds], kb0 + 2u, sa1, 0x7F7F7F7Fu);
-        if (ds + 1u < 4u) attn_ldm_x4(kb0, &tile[krow0][sw_n]);
-        trellis::mma_mx8(s0[2], qa[0][ds], kb1, sa0, 0x7F7F7F7Fu); trellis::mma_mx8(s1[2], qa[1][ds], kb1, sa1, 0x7F7F7F7Fu);
-        trellis::mma_mx8(s0[3], qa[0][ds], kb1 + 2u, sa0, 0x7F7F7F7Fu); trellis::mma_mx8(s1[3], qa[1][ds], kb1 + 2u, sa1, 0x7F7F7F7Fu);
-        if (ds + 1u < 4u) attn_ldm_x4(kb1, &tile[krow1][sw_n]);
+    float p0, p1, p2, p3, q0, q1;
+    // ds = 0: interleave previous tile's first shuffle stage.
+    {
+        u32 sa0 = q_sa[0], sa1 = q_sa[1], sw_n = ((2u | l_ch) ^ l_row7) << 4u;
+        trellis::mma_mx8(s0[0], qa[0][0], kb0, sa0, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s1[0], qa[1][0], kb0, sa1, 0x7F7F7F7Fu);
+        if constexpr (FLUSH_PREV) {
+            bool hi1 = (g & 1u) != 0u;
+            p0 = (hi1 ? acc[4] : acc[0]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[0] : acc[4], 4u);
+            p1 = (hi1 ? acc[5] : acc[1]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[1] : acc[5], 4u);
+        }
+        trellis::mma_mx8(s0[1], qa[0][0], kb0 + 2u, sa0, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s1[1], qa[1][0], kb0 + 2u, sa1, 0x7F7F7F7Fu);
+        attn_ldm_x4(kb0, &tile[krow0][sw_n]);
+        if constexpr (FLUSH_PREV) {
+            bool hi1 = (g & 1u) != 0u;
+            p2 = (hi1 ? acc[6] : acc[2]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[2] : acc[6], 4u);
+            p3 = (hi1 ? acc[7] : acc[3]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[3] : acc[7], 4u);
+        }
+        trellis::mma_mx8(s0[2], qa[0][0], kb1, sa0, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s1[2], qa[1][0], kb1, sa1, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s0[3], qa[0][0], kb1 + 2u, sa0, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s1[3], qa[1][0], kb1 + 2u, sa1, 0x7F7F7F7Fu);
+        attn_ldm_x4(kb1, &tile[krow1][sw_n]);
     }
-    float w00 = w_reg[0][0], w01 = w_reg[0][1], w10 = w_reg[1][0], w11 = w_reg[1][1];
-#pragma unroll
-    for (u32 q = 0u; q < 4u; q++) { idx_relu_accum(acc + (q << 1u), s0[q], w00, w01); idx_relu_accum(acc + (q << 1u), s1[q], w10, w11); }
+    // ds = 1: interleave remaining warp reduction shuffles.
+    {
+        u32 sa0 = q_sa[0] >> 8u, sa1 = q_sa[1] >> 8u, sw_n = ((4u | l_ch) ^ l_row7) << 4u;
+        trellis::mma_mx8(s0[0], qa[0][1], kb0, sa0, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s1[0], qa[1][1], kb0, sa1, 0x7F7F7F7Fu);
+        if constexpr (FLUSH_PREV) {
+            bool hi2 = (g & 2u) != 0u;
+            q0 = (hi2 ? p2 : p0) + __shfl_xor_sync(0xFFFFFFFFu, hi2 ? p0 : p2, 8u);
+            q1 = (hi2 ? p3 : p1) + __shfl_xor_sync(0xFFFFFFFFu, hi2 ? p1 : p3, 8u);
+        }
+        trellis::mma_mx8(s0[1], qa[0][1], kb0 + 2u, sa0, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s1[1], qa[1][1], kb0 + 2u, sa1, 0x7F7F7F7Fu);
+        attn_ldm_x4(kb0, &tile[krow0][sw_n]);
+        if constexpr (FLUSH_PREV) {
+            q0 += __shfl_xor_sync(0xFFFFFFFFu, q0, 16u);
+            q1 += __shfl_xor_sync(0xFFFFFFFFu, q1, 16u);
+        }
+        trellis::mma_mx8(s0[2], qa[0][1], kb1, sa0, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s1[2], qa[1][1], kb1, sa1, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s0[3], qa[0][1], kb1 + 2u, sa0, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s1[3], qa[1][1], kb1 + 2u, sa1, 0x7F7F7F7Fu);
+        attn_ldm_x4(kb1, &tile[krow1][sw_n]);
+    }
+    // ds = 2: overlap previous tile's output store with MMAs.
+    {
+        u32 sa0 = q_sa[0] >> 16u, sa1 = q_sa[1] >> 16u, sw_n = ((6u | l_ch) ^ l_row7) << 4u;
+        trellis::mma_mx8(s0[0], qa[0][2], kb0, sa0, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s1[0], qa[1][2], kb0, sa1, 0x7F7F7F7Fu);
+        if constexpr (FLUSH_PREV) idx_qt_store_pair(out, out_off, prev_j0, j_end, my_to, g, t, q0, q1);
+        trellis::mma_mx8(s0[1], qa[0][2], kb0 + 2u, sa0, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s1[1], qa[1][2], kb0 + 2u, sa1, 0x7F7F7F7Fu);
+        attn_ldm_x4(kb0, &tile[krow0][sw_n]);
+        trellis::mma_mx8(s0[2], qa[0][2], kb1, sa0, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s1[2], qa[1][2], kb1, sa1, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s0[3], qa[0][2], kb1 + 2u, sa0, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s1[3], qa[1][2], kb1 + 2u, sa1, 0x7F7F7F7Fu);
+        attn_ldm_x4(kb1, &tile[krow1][sw_n]);
+    }
+    // ds = 3: overwrite acc in place with peeled ReLU.
+    {
+        u32 sa0 = q_sa[0] >> 24u, sa1 = q_sa[1] >> 24u;
+        float w00 = w_reg[0][0], w01 = w_reg[0][1], w10 = w_reg[1][0], w11 = w_reg[1][1];
+        trellis::mma_mx8(s0[0], qa[0][3], kb0, sa0, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s1[0], qa[1][3], kb0, sa1, 0x7F7F7F7Fu);
+        trellis::mma_mx8(s0[1], qa[0][3], kb0 + 2u, sa0, 0x7F7F7F7Fu);
+        acc[0] = fmaxf(s0[0][0], 0.f) * w00 + fmaxf(s0[0][2], 0.f) * w01;
+        acc[1] = fmaxf(s0[0][1], 0.f) * w00 + fmaxf(s0[0][3], 0.f) * w01;
+        trellis::mma_mx8(s1[1], qa[1][3], kb0 + 2u, sa1, 0x7F7F7F7Fu);
+        idx_relu_accum(acc + 0u, s1[0], w10, w11);
+        trellis::mma_mx8(s0[2], qa[0][3], kb1, sa0, 0x7F7F7F7Fu);
+        acc[2] = fmaxf(s0[1][0], 0.f) * w00 + fmaxf(s0[1][2], 0.f) * w01;
+        acc[3] = fmaxf(s0[1][1], 0.f) * w00 + fmaxf(s0[1][3], 0.f) * w01;
+        trellis::mma_mx8(s1[2], qa[1][3], kb1, sa1, 0x7F7F7F7Fu);
+        idx_relu_accum(acc + 2u, s1[1], w10, w11);
+        trellis::mma_mx8(s0[3], qa[0][3], kb1 + 2u, sa0, 0x7F7F7F7Fu);
+        acc[4] = fmaxf(s0[2][0], 0.f) * w00 + fmaxf(s0[2][2], 0.f) * w01;
+        acc[5] = fmaxf(s0[2][1], 0.f) * w00 + fmaxf(s0[2][3], 0.f) * w01;
+        trellis::mma_mx8(s1[3], qa[1][3], kb1 + 2u, sa1, 0x7F7F7F7Fu);
+        idx_relu_accum(acc + 4u, s1[2], w10, w11);
+        acc[6] = fmaxf(s0[3][0], 0.f) * w00 + fmaxf(s0[3][2], 0.f) * w01;
+        acc[7] = fmaxf(s0[3][1], 0.f) * w00 + fmaxf(s0[3][3], 0.f) * w01;
+        idx_relu_accum(acc + 6u, s1[3], w10, w11);
+    }
+}
+static __device__ __forceinline__ void idx_qtile_fp8_subtile(
+    const u8 tile[32][128], const u32 qa[2][4][4], const u32 q_sa[2], const float w_reg[2][2],
+    u32 krow0, u32 krow1, u32 l_ch, u32 l_row7, float acc[8], bool& has_prev, u32& prev_j,
+    trellis::y_t* out, u64 out_off, u32 j, u32 je, u32 my_to, u32 lane, u32 g, u32 t) {
+    if (j < my_to) {
+        if (has_prev) idx_qt_fp8_score_pipe<true>(tile, qa, q_sa, w_reg, krow0, krow1, l_ch, l_row7, acc, out, out_off, prev_j, je, my_to, g, t);
+        else idx_qt_fp8_score_pipe<false>(tile, qa, q_sa, w_reg, krow0, krow1, l_ch, l_row7, acc, out, out_off, 0u, je, my_to, g, t);
+        prev_j = j; has_prev = true;
+    } else {
+        if (has_prev) { idx_qt_reduce_store(acc, out, out_off, prev_j, je, my_to, g, t); has_prev = false; }
+        if (j + lane < je) trellis::store_y(out, out_off + j + lane, attn_neg_inf());
+    }
 }
 static __device__ __forceinline__ void idx_qtile_fp8_body(
     const trellis::x_t* q, const void* k_ptr, const trellis::o_t* weights, const u32* slots, const u32* positions,
     trellis::y_t* out, u32 rows, u32 out_keys, u32 live_keys, u32 context, u32 masked, u32 tile_keys,
     const u32* page_table, u32 page_shift, idx_qt_fp8_smem& sm) {
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
-    idx_qt_ctx cx;
-    if (!idx_qt_setup(slots, positions, out, rows, out_keys, live_keys, masked, tile_keys, tid, warp, lane, sm.max_to, sm.same_slot, cx)) return;
+    u32 r0 = blockIdx.y << 3u, row = r0 + warp;
+    u32 j_begin = blockIdx.x * tile_keys, j_end = min(j_begin + tile_keys, out_keys);
+    if (r0 >= rows || j_begin >= j_end) return;
+    u32 nr = min(rows - r0, 8u);
+    if (tid < 8u) {
+        u32 r = r0 + tid, ok = tid < nr;
+        u32 to = ok ? ((masked == 1u && positions[r] < live_keys) ? (positions[r] + 1u) : live_keys) : 0u;
+        u32 same = ok ? (slots[r] == slots[r0] ? 1u : 0u) : 1u;
+        for (u32 o = 1u; o < 8u; o <<= 1u) { to = max(to, __shfl_xor_sync(0xFFu, to, o)); same &= __shfl_xor_sync(0xFFu, same, o); }
+        if (tid == 0u) { sm.max_to = to; sm.same_slot = same; sm.r0 = r0; sm.nr = nr; sm.j_begin = j_begin; sm.j_end = j_end; }
+    }
+    prim::block_sync();
+    u32 my_to = (row < rows) ? ((masked == 1u && positions[row] < live_keys) ? (positions[row] + 1u) : live_keys) : 0u;
+    u64 out_off = u64(row) * out_keys;
+    if (sm.j_begin >= sm.max_to) {
+        if (row < rows) idx_fill_neg_inf(out, out_off, sm.j_begin, sm.j_end, lane, 32u);
+        return;
+    }
     u32 qa[2][4][4], q_sa[2];
     float w_reg[2][2];
-    if (cx.row < rows) {
-        const trellis::x_t* qb = q + u64(cx.row) * 4096ull;
-        const trellis::o_t* wb = weights + u64(cx.row) * 32ull;
+    if (row < rows) {
+        const trellis::x_t* qb = q + u64(row) * 4096ull;
+        const trellis::o_t* wb = weights + u64(row) * 32ull;
 #pragma unroll
         for (u32 hi = 0u; hi < 2u; hi++) {
             u32 h0 = hi * 16u, sa_pack = 0u;
@@ -343,31 +474,35 @@ static __device__ __forceinline__ void idx_qtile_fp8_body(
         }
     }
     u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u), krow1 = 16u + krow0, l_ch = (lane >> 3u) & 1u, l_row7 = lane & 7u;
-    u32 passes = cx.same_slot ? 1u : cx.nr;
+    u32 passes = sm.same_slot ? 1u : sm.nr;
     for (u32 pass = 0u; pass < passes; pass++) {
-        u32 cur_slot = slots[cx.r0 + pass];
-        bool active = cx.same_slot ? (cx.row < rows) : (warp == pass);
-        u32 lim = cx.same_slot ? cx.max_to : ((masked == 1u && positions[cx.r0 + pass] < live_keys) ? (positions[cx.r0 + pass] + 1u) : live_keys);
-        u32 j_lim = min(lim, cx.j_end), st = 0u, j0 = cx.j_begin;
-        if (cx.j_begin < j_lim) idx_qt_stage_fp8(k_ptr, sm.k[0], cur_slot, context, cx.j_begin, lim, page_table, page_shift, tid);
-        for (; j0 < j_lim; j0 += 32u) {
-            u32 nst = st ^ 1u;
-            bool has_next = (j0 + 32u < j_lim);
-            if (has_next) { idx_qt_stage_fp8(k_ptr, sm.k[nst], cur_slot, context, j0 + 32u, lim, page_table, page_shift, tid); attn_cp_wait1(); }
+        u32 cur_slot = slots[sm.r0 + pass];
+        bool active = sm.same_slot ? (row < rows) : (warp == pass);
+        u32 lim = sm.same_slot ? sm.max_to : ((masked == 1u && positions[sm.r0 + pass] < live_keys) ? (positions[sm.r0 + pass] + 1u) : live_keys);
+        u32 je = sm.j_end, jb = sm.j_begin, j_lim = min(lim, je);
+        if (jb < j_lim) idx_qt_stage64_fp8(k_ptr, sm.k[0], cur_slot, context, jb, lim, page_table, page_shift, tid);
+        if (jb + 64u < j_lim) idx_qt_stage64_fp8(k_ptr, sm.k[1], cur_slot, context, jb + 64u, lim, page_table, page_shift, tid);
+        u32 st = 0u, j0 = jb, prev_j = 0u;
+        bool has_prev = false;
+        float acc[8];
+        for (; j0 < j_lim; j0 += 64u) {
+            if (j0 + 64u < j_lim) attn_cp_wait1();
             else attn_cp_wait0();
             prim::block_sync();
+            if (j0 + 128u < j_lim) {
+                u32 wr = (st == 0u) ? 2u : (st - 1u);
+                idx_qt_stage64_fp8(k_ptr, sm.k[wr], cur_slot, context, j0 + 128u, lim, page_table, page_shift, tid);
+            }
             if (active) {
-                if (j0 >= cx.my_to) { if (j0 + lane < cx.j_end) trellis::store_y(out, cx.out_off + j0 + lane, attn_neg_inf()); }
-                else {
-                    float acc[8] = {};
-                    idx_qt_fp8_score(sm.k[st], qa, q_sa, w_reg, krow0, krow1, l_ch, l_row7, acc);
-                    idx_qt_reduce_store(acc, out, cx.out_off, j0, cx.j_end, cx.my_to, g, t);
+                idx_qtile_fp8_subtile(sm.k[st], qa, q_sa, w_reg, krow0, krow1, l_ch, l_row7, acc, has_prev, prev_j, out, out_off, j0, je, my_to, lane, g, t);
+                if (j0 + 32u < je) {
+                    idx_qtile_fp8_subtile(sm.k[st] + 32u, qa, q_sa, w_reg, krow0, krow1, l_ch, l_row7, acc, has_prev, prev_j, out, out_off, j0 + 32u, je, my_to, lane, g, t);
                 }
             }
-            if (has_next) prim::block_sync();
-            st = nst;
+            st = (st == 2u) ? 0u : (st + 1u);
         }
-        if (active && j0 < cx.j_end) for (u32 j = j0 + lane; j < cx.j_end; j += 32u) trellis::store_y(out, cx.out_off + j, attn_neg_inf());
+        if (active && has_prev) idx_qt_reduce_store(acc, out, out_off, prev_j, je, my_to, g, t);
+        if (active && j0 < je) idx_fill_neg_inf(out, out_off, j0, je, lane, 32u);
         if (pass + 1u < passes) prim::block_sync();
     }
 }

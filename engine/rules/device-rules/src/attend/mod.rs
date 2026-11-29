@@ -666,7 +666,7 @@ cuda_rule!("fast_gqa_attend", check = check_gqa);
 
 const IDX_SM_WORDS: usize = 4608;
 const IDX_SMEM: usize = IDX_SM_WORDS * 8 + 128 * 4;
-const IDX_QT_SMEM: usize = 2 * 32 * 136 * 2 + 16;
+const IDX_QT_SMEM: usize = 3 * 64 * 128 + 32;
 const IDX_MAX_HEADS: usize = 128;
 
 fn idx_kv_entry(kv: &str, qt: bool, fp8_q: bool, heads: usize, dim: usize) -> Option<&'static str> {
@@ -883,7 +883,13 @@ fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let tile_keys = if let Some(v) = tree.knobs.get("fast_indexer", "tile_keys") {
         v
     } else if qt {
-        let default_qt = if rows <= 8 { 256 } else { 1024 };
+        let default_qt = if rows <= 8 {
+            256
+        } else if out_keys > 32_768 {
+            2048
+        } else {
+            1024
+        };
         tree.knobs
             .get("fast_indexer", "qt_tile_keys")
             .unwrap_or(default_qt)
@@ -904,7 +910,7 @@ fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         tile_keys >= align && tile_keys.is_multiple_of(align),
         "tile_keys={tile_keys} (requires a multiple of {align})"
     );
-    let fp8_q = tree.knobs.get("fast_indexer", "fp8_q").unwrap_or(0) != 0;
+    let fp8_q = tree.knobs.get("fast_indexer", "fp8_q").unwrap_or(1) != 0;
     let entry = idx_kv_entry(kf, qt, fp8_q, heads, dim);
     require!(entry.is_some(), "key form {kf} (supports fp8, bf16, f32)");
     let paged = kept_stride(tree.kept, raw_ctx);

@@ -375,20 +375,20 @@ fn indexer_knobs() {
     });
     let base_dev = Device::default().pinned(Pins::default().kept(FP8_FORM));
     let mut opt_dev = base_dev.clone();
-    opt_dev.knobs.parse("fast_indexer:fp8_q=1").unwrap();
+    opt_dev.knobs.parse("fast_indexer:fp8_q=0").unwrap();
     opt_dev.knobs.parse("fast_indexer:min_blocks=2").unwrap();
     opt_dev.knobs.parse("fast_indexer:qt_min_blocks=3").unwrap();
     for (rows, def_entry, opt_entry, macro_def) in [
         (
             1,
-            "tessera_indexer_fp8",
             "tessera_indexer_mx8",
+            "tessera_indexer_fp8",
             "#define IDX_MIN_BLOCKS 2",
         ),
         (
             8,
-            "tessera_indexer_qt_fp8",
             "tessera_indexer_qt_mx8",
+            "tessera_indexer_qt_fp8",
             "#define IDX_QT_MIN_BLOCKS 3",
         ),
     ] {
