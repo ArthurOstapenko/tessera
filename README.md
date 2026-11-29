@@ -33,7 +33,7 @@ Join us on discord (https://discord.gg/8EAvYPV2rE) to discuss larger features to
 
 ## Supported Models
 
-Each recipe pins a Hugging Face commit that runs. Run one with `tesserax --recipe <recipe>`.
+Each recipe pins a supported Hugging Face weight set. Run it with `tesserax --recipe <recipe>`.
 
 | Recipe | Weights | About |
 | --- | --- | --- |
@@ -46,7 +46,7 @@ Each recipe pins a Hugging Face commit that runs. Run one with `tesserax --recip
 | `examples/recipes/smollm2` | [HuggingFaceTB/SmolLM2-1.7B-Instruct@31b70e2](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct/tree/31b70e2e869a7173562077fd711b654946d38674) | SmolLM2 1.7B Instruct: chat with OpenAI tool calling |
 | `examples/recipes/tessera-small` | [thejagstudio/tessera-small@e019edd](https://huggingface.co/thejagstudio/tessera-small/tree/e019edd7b29367821c05e6261bc40294ce6f8d27) | tessera-small: 16x16 palette sprites from a text prompt (CC BY-NC 4.0) |
 
-Other weights load with `tesserax --model hf:<owner>/<name>` when their `config.json` names one of these architectures.
+Other weights can be automatically loaded with `tesserax --model hf:<owner>/<name>` based on their `config.json` architecture.
 
 | Architecture | `model_type` | `architectures` or `_class_name` |
 | --- | --- | --- |

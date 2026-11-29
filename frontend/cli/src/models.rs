@@ -59,8 +59,8 @@ pub fn examples(root: &Path) -> Result<Vec<(String, Recipe)>, Stop> {
 /// Markdown: built-in recipes, `examples`, then architectures.
 pub fn table(examples: &[(String, Recipe)]) -> String {
     let mut out = String::new();
-    out.push_str("Each recipe pins a Hugging Face commit that runs. ");
-    out.push_str("Run one with `tesserax --recipe <recipe>`.\n\n");
+    out.push_str("Each recipe pins a supported Hugging Face weight set. ");
+    out.push_str("Run it with `tesserax --recipe <recipe>`.\n\n");
     out.push_str("| Recipe | Weights | About |\n| --- | --- | --- |\n");
     for recipe in catalog() {
         row(&mut out, &recipe.name, &recipe);
@@ -68,8 +68,9 @@ pub fn table(examples: &[(String, Recipe)]) -> String {
     for (path, recipe) in examples {
         row(&mut out, path, recipe);
     }
-    out.push_str("\nOther weights load with `tesserax --model hf:<owner>/<name>` ");
-    out.push_str("when their `config.json` names one of these architectures.\n\n");
+    out.push_str("\nOther weights can be automatically loaded with ");
+    out.push_str("`tesserax --model hf:<owner>/<name>` ");
+    out.push_str("based on their `config.json` architecture.\n\n");
     out.push_str("| Architecture | `model_type` | `architectures` or `_class_name` |\n");
     out.push_str("| --- | --- | --- |\n");
     for known in tessera_bundle::architectures() {
