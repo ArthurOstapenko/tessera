@@ -190,3 +190,38 @@ fn moe_split_knobs() {
             .any(|(k, v)| k == "FC1_MIN_BLOCKS" && v == "6")
     );
 }
+
+#[test]
+fn route_gemv_dispatch() {
+    for rows in 1..=4 {
+        let got = offer(&site(rows, 256, 512, 256)).expect("must accept");
+        assert_eq!(got[0].kernel, ROUTE_GEMV);
+        assert_eq!(got[0].len, SCORES_OFF + rows * 256);
+        assert!(matches!(
+            got[0].shape,
+            Shape::Grid {
+                across: 128,
+                down: 1,
+                threads: 256
+            }
+        ));
+    }
+    let r5 = offer(&site(5, 256, 512, 256)).expect("must accept");
+    assert_eq!(r5[0].kernel, ROUTE);
+    let mut f32_router = site(3, 256, 512, 256);
+    if let Site::Region { inputs, .. } = &mut f32_router {
+        inputs[1].form = "f32".into();
+    }
+    assert_eq!(offer(&f32_router).unwrap()[0].kernel, ROUTE);
+    let small_exp = offer(&site(3, 32, 512, 256)).expect("must accept");
+    assert_eq!(small_exp[0].kernel, ROUTE_GEMV);
+    assert_eq!(small_exp[0].len, SCORES_OFF + 3 * 32);
+    assert!(matches!(
+        small_exp[0].shape,
+        Shape::Grid {
+            across: 16,
+            down: 1,
+            threads: 256
+        }
+    ));
+}

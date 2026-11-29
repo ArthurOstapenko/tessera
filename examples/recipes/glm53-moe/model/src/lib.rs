@@ -4,6 +4,7 @@ use tessera_guest::site::{Found, Kind, Offer, Place, Shape, Site, Weights, fixed
 
 const NAME: &str = "glm53_moe";
 const ROUTE: &str = "glm53_route";
+const ROUTE_GEMV: &str = "glm53_route_gemv";
 const FC1: &str = "glm53_fc1";
 const FC2: &str = "glm53_fc2";
 const FC1_TURN: &str = "glm53_fc1_turn";
@@ -204,7 +205,13 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     let total_slots = n_sh + max_routed;
     let max_col = rows.min(8);
     let pf64_rows = r.knob(NAME, "route_pf64_rows").unwrap_or(512);
-    let (route_x, route_y, rks) = if rows == 1 && bf16 == 1 && experts % 2 == 0 && hidden % 8 == 0 {
+    let use_gemv = rows <= 4 && bf16 == 1 && experts % 2 == 0 && hidden % 8 == 0;
+    let route_kernel = if use_gemv && count <= 256 {
+        ROUTE_GEMV
+    } else {
+        ROUTE
+    };
+    let (route_x, route_y, rks) = if use_gemv {
         (experts / 2, 1, 1)
     } else if rows >= 64 && bf16 == 1 && experts == 256 && hidden % 64 == 0 {
         (1, rows.div_ceil(32), 1)
@@ -253,17 +260,23 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     };
     let plan_words = 1 + max_slots * 50 + max_rows * PICKS * 2;
     let scores_off = (plan_words + 3) & !3;
+    let mut route_defs = defs_with(
+        r.knob(NAME, "route_min_blocks")
+            .map(|v| ("ROUTE_MIN_BLOCKS", v)),
+    );
+    if route_kernel == ROUTE_GEMV
+        && let Some(v) = r.knob(NAME, "route_min_blocks")
+    {
+        route_defs.push(("ROUTE_GEMV_MIN_BLOCKS".into(), v.to_string()));
+    }
     let route = Offer {
-        kernel: ROUTE,
+        kernel: route_kernel,
         reads: vec![Place::Read(0), router.read(), bias.read()],
         len: scores_off + rows * experts * rks,
         counts: fixed(&[rows, hidden, experts, bf16, picks, first, count]),
         shape: Shape::grid(route_x, route_y, 256),
         work: (rows * experts * hidden) as f64,
-        defines: defs_with(
-            r.knob(NAME, "route_min_blocks")
-                .map(|v| ("ROUTE_MIN_BLOCKS", v)),
-        ),
+        defines: route_defs,
         ..Offer::default()
     };
     let codes1 = [k1, sh_k1, book1, sh_book1].map(|b| b as usize);
@@ -454,7 +467,7 @@ fn grid_offer(
 
 tessera_guest::exports! {
     rules: { NAME => Kind::Moe },
-    kernels: { "moe.cu": [ROUTE, FC1, FC2, FC1_TURN, FC1_PF, FC2_PF, FINISH] },
+    kernels: { "moe.cu": [ROUTE, ROUTE_GEMV, FC1, FC2, FC1_TURN, FC1_PF, FC2_PF, FINISH] },
     files: ["mx8.cuh", "shared.cuh", "route.cuh"],
     knobs: [
         (NAME, "prefill", 0, 2048),

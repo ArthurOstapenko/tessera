@@ -84,7 +84,10 @@ static __device__ inline float4 weights4(const void* router, u64 at, u32 bf16) {
       __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
 }
 
-struct PlanSmem { u16 ids[8][PICKS], slot_of[128]; float gates[8][PICKS]; u32 emask[ROW_WORDS][128], wsum[8], total; };
+template <u32 CHUNK, u32 RW_MAX>
+struct PlanSmemT { u16 ids[8][PICKS], slot_of[CHUNK]; float gates[8][PICKS]; u32 emask[RW_MAX][CHUNK], wsum[8], total; };
+using PlanSmem = PlanSmemT<128u, ROW_WORDS>;
+using SmallPlanSmem = PlanSmemT<256u, 1u>;
 struct RouteTcSmem { u32 sxh[4][16][36], sxl[4][16][36]; union { struct { u32 h[8][8][36], l[8][8][36]; } sw; float4 red[4][2][32]; } u; };
 struct RoutePfSmem { u32 sx[64][36], sw[64][36]; };
 union RouteBfSmem {
@@ -92,6 +95,7 @@ union RouteBfSmem {
   struct { float sc[32][256]; u16 ids[8][PICKS]; float gates[8][PICKS]; } p;
 };
 union alignas(16) RouteSmem { float wsum[2][8][8]; RouteTcSmem tc; RoutePfSmem pf; RouteBfSmem bf; PlanSmem plan; };
+union alignas(16) RouteGemvSmem { float wsum[2][8][8]; SmallPlanSmem plan; };
 
 static __device__ inline void split_f32x4(float4 v, uint2& hi, uint2& lo) {
   hi.x = prim::to_bf16x2(v.x, v.y); hi.y = prim::to_bf16x2(v.z, v.w);
@@ -116,27 +120,42 @@ static __device__ inline void stage_x_bf16(
   *reinterpret_cast<uint2*>(dst_h) = hi; *reinterpret_cast<uint2*>(dst_l) = lo;
 }
 
-// Streaming 8-BF16 decode router GEMV, 2 experts per CTA.
+// Streaming 8-BF16 router GEMV, 1..4 rows, 2 experts/CTA.
 static __device__ __noinline__ void route_gemv(
     const float* x, const u16* router, float* scores, float wsum[2][8][8],
-    u32 hidden, u32 experts) {
+    u32 rows, u32 hidden, u32 experts) {
   u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, grp = warp >> 2u, gw = warp & 3u, e = blockIdx.x * 2u + grp;
-  if (e >= experts) return;
-  bool aligned = (reinterpret_cast<u64>(router) & 15ull) == 0ull;
-  const u16* wr = router + (u64)e * hidden;
-  u32 stid = (gw << 5u) | lane;
-  float acc = 0.0f;
-  for (u32 i = stid << 3u; i < hidden; i += 1024u) {
-    uint4 h = load_bf16x8(wr + i, aligned);
-    float4 x0 = *reinterpret_cast<const float4*>(x + i), x1 = *reinterpret_cast<const float4*>(x + i + 4u);
-    acc = fmaf(__uint_as_float(h.x << 16u), x0.x, fmaf(__uint_as_float(h.x & 0xFFFF0000u), x0.y, fmaf(__uint_as_float(h.y << 16u), x0.z, fmaf(__uint_as_float(h.y & 0xFFFF0000u), x0.w, acc))));
-    acc = fmaf(__uint_as_float(h.z << 16u), x1.x, fmaf(__uint_as_float(h.z & 0xFFFF0000u), x1.y, fmaf(__uint_as_float(h.w << 16u), x1.z, fmaf(__uint_as_float(h.w & 0xFFFF0000u), x1.w, acc))));
-  }
+  if (e < experts) {
+    bool aligned = (reinterpret_cast<u64>(router) & 15ull) == 0ull;
+    const u16* wr = router + (u64)e * hidden;
+    u32 stid = (gw << 5u) | lane;
+    float acc[4] = {};
+    for (u32 i = stid << 3u; i < hidden; i += 1024u) {
+      uint4 h = load_bf16x8(wr + i, aligned);
+      float w0 = __uint_as_float(h.x << 16u), w1 = __uint_as_float(h.x & 0xFFFF0000u);
+      float w2 = __uint_as_float(h.y << 16u), w3 = __uint_as_float(h.y & 0xFFFF0000u);
+      float w4 = __uint_as_float(h.z << 16u), w5 = __uint_as_float(h.z & 0xFFFF0000u);
+      float w6 = __uint_as_float(h.w << 16u), w7 = __uint_as_float(h.w & 0xFFFF0000u);
 #pragma unroll
-  for (u32 off = 16u; off > 0u; off >>= 1u) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
-  if (lane == 0u) wsum[grp][0][gw] = acc;
+      for (u32 r = 0u; r < 4u; r++) {
+        if (r >= rows) break;
+        const float* xr = x + (u64)r * hidden + i;
+        float4 x0 = *reinterpret_cast<const float4*>(xr), x1 = *reinterpret_cast<const float4*>(xr + 4u);
+        acc[r] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x0.z, fmaf(w3, x0.w, acc[r]))));
+        acc[r] = fmaf(w4, x1.x, fmaf(w5, x1.y, fmaf(w6, x1.z, fmaf(w7, x1.w, acc[r]))));
+      }
+    }
+#pragma unroll
+    for (u32 r = 0u; r < 4u; r++) {
+      if (r >= rows) break;
+      for (u32 off = 16u; off > 0u; off >>= 1u) acc[r] += __shfl_xor_sync(0xFFFFFFFFu, acc[r], off);
+      if (lane == 0u) wsum[grp][r][gw] = acc[r];
+    }
+  }
   prim::block_sync();
-  if (lane == 0u && gw == 0u) scores[e] = sigmoid(wsum[grp][0][0] + wsum[grp][0][1] + wsum[grp][0][2] + wsum[grp][0][3]);
+  if (e < experts && lane < rows && gw == 0u) {
+    scores[(u64)lane * experts + e] = sigmoid(wsum[grp][lane][0] + wsum[grp][lane][1] + wsum[grp][lane][2] + wsum[grp][lane][3]);
+  }
 }
 
 static __device__ inline void load_w_tf32(

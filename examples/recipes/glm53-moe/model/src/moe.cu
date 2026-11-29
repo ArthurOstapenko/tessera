@@ -5,9 +5,14 @@
 #include "shared.cuh"
 #include "route.cuh"
 
+#ifndef ROUTE_GEMV_MIN_BLOCKS
+#define ROUTE_GEMV_MIN_BLOCKS 4
+#endif
+
 // Builds compact deduplicated expert slots across all rows.
+template <u32 CHUNK, u32 RW_MAX>
 static __device__ __noinline__ void route_plan(
-    const float* scores, const float* bias, float* plan_out, PlanSmem& sm,
+    const float* scores, const float* bias, float* plan_out, PlanSmemT<CHUNK, RW_MAX>& sm,
     u32 rows, u32 experts, u32 picks, u32 first, u32 count, u32 rks, bool fused, bool have_picks, u32 cap) {
   Plan* plan = reinterpret_cast<Plan*>(plan_out);
   u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
@@ -25,10 +30,12 @@ static __device__ __noinline__ void route_plan(
   }
   if (tid == 0u) sm.total = 0u;
   prim::block_sync();
-  u32 rw = (rows + 31u) >> 5u, cap_sh = (cap == 64u) ? 6u : ((cap == 32u) ? 5u : 3u);
-  for (u32 base = 0u; base < count; base += 128u) {
-    u32 chunk_n = min(128u, count - base), le = tid, cnt = 0u;
-    for (u32 idx = tid; idx < rw * 128u; idx += 256u) sm.emask[idx >> 7u][idx & 127u] = 0u;
+  u32 rw = (RW_MAX == 1u) ? 1u : ((rows + 31u) >> 5u);
+  u32 cap_sh = (cap == 64u) ? 6u : ((cap == 32u) ? 5u : 3u);
+  constexpr u32 CHUNK_SH = (CHUNK == 256u) ? 8u : 7u;
+  for (u32 base = 0u; base < count; base += CHUNK) {
+    u32 chunk_n = min(CHUNK, count - base), le = tid, cnt = 0u;
+    for (u32 idx = tid; idx < rw * CHUNK; idx += 256u) sm.emask[idx >> CHUNK_SH][idx & (CHUNK - 1u)] = 0u;
     prim::block_sync();
     for (u32 i = tid; i < rows * picks; i += 256u) {
       u32 r = i / picks, p = i % picks;
@@ -88,13 +95,13 @@ extern "C" __global__ __launch_bounds__(256, ROUTE_MIN_BLOCKS) void glm53_route(
   __shared__ u32 is_last;
   float* scores = plan_out + SCORES_OFF;
   u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-  bool use_gemv = rows == 1u && bf16 && (experts & 1u) == 0u && (hidden & 7u) == 0u;
+  bool use_gemv = rows <= 4u && bf16 && (experts & 1u) == 0u && (hidden & 7u) == 0u;
   bool use_pf_bf = rows >= 64u && bf16 && experts == 256u && picks == PICKS && (hidden & 63u) == 0u;
   bool use_pf = !use_pf_bf && rows >= 64u && (experts & 63u) == 0u && (hidden & 31u) == 0u;
-  bool use_tc = !use_pf_bf && !use_pf && rows > 1u && (experts & 15u) == 0u && (hidden & 255u) == 0u;
+  bool use_tc = !use_gemv && !use_pf_bf && !use_pf && rows > 1u && (experts & 15u) == 0u && (hidden & 255u) == 0u;
   u32 nb = use_pf ? (experts >> 6u) : (experts >> 4u);
   u32 rks = (use_tc || use_pf) ? (gridDim.x / nb) : 1u;
-  if (use_gemv) route_gemv(x, reinterpret_cast<const u16*>(router), scores, sm.wsum, hidden, experts);
+  if (use_gemv) route_gemv(x, reinterpret_cast<const u16*>(router), scores, sm.wsum, rows, hidden, experts);
   else if (use_pf_bf) route_pf_bf16(x, reinterpret_cast<const u16*>(router), bias, plan_out, sm.bf, rows, hidden, picks, first, count);
   else if (use_pf && rows >= ROUTE_PF64_MIN_ROWS) route_pf<64u>(x, router, scores, sm.pf, rows, hidden, experts, bf16, nb, rks);
   else if (use_pf) route_pf<32u>(x, router, scores, sm.pf, rows, hidden, experts, bf16, nb, rks);
@@ -159,6 +166,27 @@ extern "C" __global__ __launch_bounds__(256, ROUTE_MIN_BLOCKS) void glm53_route(
   }
   route_plan(scores, bias, plan_out, sm.plan, rows, experts, picks, first, count, rks, fused,
              use_pf_bf, GLM53_SLOT_CAP);
+}
+
+// Low-smem decode router for 1..4 rows with bf16 weights.
+extern "C" __global__ __launch_bounds__(256, ROUTE_GEMV_MIN_BLOCKS) void glm53_route_gemv(
+    const float* x, const void* router, const float* bias, float* plan_out,
+    u32 rows, u32 hidden, u32 experts, u32 bf16, u32 picks, u32 first, u32 count) {
+  (void)bf16;
+  __shared__ RouteGemvSmem sm;
+  __shared__ u32 is_last;
+  float* scores = plan_out + SCORES_OFF;
+  route_gemv(x, reinterpret_cast<const u16*>(router), scores, sm.wsum, rows, hidden, experts);
+  __threadfence();
+  prim::block_sync();
+  if (threadIdx.x == 0u) {
+    u32 done = prim::fetch_add_gpu(&route_done, 1u) + 1u;
+    is_last = done == gridDim.x * gridDim.y ? 1u : 0u;
+    if (is_last) prim::store_relaxed_gpu(&route_done, 0u);
+  }
+  prim::block_sync();
+  if (!is_last) return;
+  route_plan(scores, bias, plan_out, sm.plan, rows, experts, picks, first, count, 1u, false, false, GLM53_SLOT_CAP);
 }
 
 struct alignas(16) Fc1Smem { u32 btab[2048], wtiles[2048]; };
