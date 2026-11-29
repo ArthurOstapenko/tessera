@@ -40,7 +40,7 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
 arch!(
     "flux2",
     [Spot::Class("Flux2Transformer2DModel")],
-    rules: include_str!("../names/flux2.json"),
+    rules: include_str!("../../names/flux2.json"),
     part: part,
 );
 

@@ -9,7 +9,7 @@ use crate::state::{
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use tessera_bundle::mla::{config as mla_config, rules as mla_rules};
+use tessera_bundle::family::mla::{config as mla_config, rules as mla_rules};
 use tessera_checkpoint::hessian::{HessianMeta, valid_hex, weights_id};
 use tessera_checkpoint::{Offer, open as open_ckpt};
 use tessera_graph::{CalibTap, Composite, Graph, Op, PathSeg, Role};

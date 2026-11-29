@@ -1,21 +1,15 @@
 //! A Hugging Face model directory: graph, weights, tokenizer, template.
 
 mod arch;
-mod decoder;
 pub mod dflash;
 #[cfg(test)]
 mod dflash_test;
-pub mod encoder;
 #[cfg(test)]
 mod exlr8_test;
-pub mod flux2;
-mod gemma4;
+pub mod family;
 mod gguf;
 #[cfg(test)]
 mod gguf_test;
-pub mod hy4;
-mod inkling2;
-pub mod mla;
 pub mod mtp;
 #[cfg(test)]
 mod mtp_test;
@@ -23,21 +17,16 @@ pub mod names;
 #[cfg(test)]
 mod names_test;
 pub mod parts;
-pub mod qwen35;
-mod qwen3_vl;
-pub mod qwen4_exp;
 pub(crate) mod repack;
 #[cfg(test)]
 mod repack_test;
 mod response;
-pub mod spacy;
 pub mod sprite;
 pub mod taps;
 mod template;
 #[cfg(test)]
 mod template_test;
 pub mod tokenize;
-pub mod vae;
 
 pub use arch::architectures;
 pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream};

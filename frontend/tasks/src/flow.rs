@@ -3,7 +3,7 @@
 use crate::Error;
 use std::path::Path;
 use tessera_bundle::Overrides;
-use tessera_bundle::flux2::transformer;
+use tessera_bundle::family::flux2::transformer;
 use tessera_engine::flux2::{AXES, LATENT, TIME};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{Model, Recipe, Settings, Tensor};

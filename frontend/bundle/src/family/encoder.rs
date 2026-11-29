@@ -23,7 +23,7 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
 arch!(
     "eg2",
     [Spot::Class("EmbeddingGemma2Model")],
-    rules: include_str!("../names/eg2.json"),
+    rules: include_str!("../../names/eg2.json"),
     part: part,
     embed: Embeds {
         shape: Shape {

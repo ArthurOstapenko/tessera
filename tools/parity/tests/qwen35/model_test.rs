@@ -2,7 +2,7 @@
 
 use super::{LEN, SEQS, part, positions, tiny, tokens};
 use tessera_bundle::Overrides;
-use tessera_bundle::qwen35::config;
+use tessera_bundle::family::qwen35::config;
 use tessera_engine::{Model, Recipe, Tensor, Weight};
 use tessera_models::qwen35::{Config, program};
 use tessera_run::testing::runs;

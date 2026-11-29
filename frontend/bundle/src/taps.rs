@@ -1,6 +1,6 @@
 //! A decoder's residual rows after chosen layers, as text features.
 
-use crate::decoder::family;
+use crate::family::decoder::family;
 use crate::tokenize::hf::Hf;
 use crate::{Overrides, Stream, Template, Weights, config, numbered, pins};
 use std::error::Error;

@@ -64,7 +64,7 @@ macro_rules! decoders {
 decoders! {
     "qwen2": (), Swiglu, Vector;
     "qwen3": Norm, Swiglu, ();
-    "qwen3_moe": Norm, SparseMoe, (), rules: include_str!("../names/qwen3_moe.json");
+    "qwen3_moe": Norm, SparseMoe, (), rules: include_str!("../../names/qwen3_moe.json");
     "llama": (), Swiglu, ();
     "granite": (), Swiglu, ();
     "granitemoe": (), Moe, ();

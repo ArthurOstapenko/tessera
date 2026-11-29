@@ -1,6 +1,6 @@
 //! Native MTP speculative bundle: tapped MLA target plus MTP layer.
 
-use crate::mla::{self, attn_rules, moe_rules};
+use crate::family::mla::{self, attn_rules, moe_rules};
 use crate::names::Rule;
 use crate::repack::{self, Repack, Streamed};
 use crate::{Bundle, Overrides, Weights, load_tapped, offer};

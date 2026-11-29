@@ -214,12 +214,13 @@ type Loaded = (tessera_graph::Graph, Weights, tessera_lower::Pins);
 fn model(name: &str, fixture: &Path, n: u64) -> Result<Loaded, Box<dyn std::error::Error>> {
     let g = match name {
         "deepseek" | "glm53" => {
-            let r = tessera_bundle::mla::release(fixture, 1, n, 3).map_err(|e| e.to_string())?;
+            let r = tessera_bundle::family::mla::release(fixture, 1, n, 3)
+                .map_err(|e| e.to_string())?;
             let (graph, pins) = (r.graph.clone(), r.pins.clone());
             return Ok((graph, Weights::Streamed(Box::new(r)), pins));
         }
         "eg2" => {
-            let e = tessera_bundle::encoder::encoder(
+            let e = tessera_bundle::family::encoder::encoder(
                 &fixture.join("exlr8"),
                 [1, n],
                 false,

@@ -1,4 +1,4 @@
-use crate::mla::config;
+use crate::family::mla::config;
 use crate::mtp::{mtp_pins, rules};
 use crate::names::resolve;
 use crate::repack::Streamed;
@@ -264,12 +264,12 @@ fn mtp_names_resolve() {
     ] {
         assert!(rot_slices.iter().any(|s| s.name == expected), "{expected}");
     }
-    assert!(crate::mla::has_rotated_experts(&rot_slices));
+    assert!(crate::family::mla::has_rotated_experts(&rot_slices));
     let std_cfg = mtp_model::config(&target, false);
     let std_g = mtp_model::stepper::<Moe>(&std_cfg);
     let std_rules = rules(layer, false, false);
     let std_slices = mock_slices(&std_g, &std_rules, Stored::F32, Stored::F32);
-    assert!(!crate::mla::has_rotated_experts(&std_slices));
+    assert!(!crate::family::mla::has_rotated_experts(&std_slices));
     assert_eq!(
         resolve(&std_g, &std_slices, &[&std_rules]).unwrap().len(),
         std_g.weights.len()

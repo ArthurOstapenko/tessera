@@ -121,7 +121,7 @@ pub(crate) fn from_opened<C>(
     open: Open,
 ) -> Result<Part> {
     let offer = open(&cut.dir, cut.manifest)?;
-    let rotated = crate::mla::has_rotated_experts(&offer.slices());
+    let rotated = crate::family::mla::has_rotated_experts(&offer.slices());
     let rules = make_rules(&cfg, rotated);
     let graph = traces[usize::from(rotated)](&cfg);
     let pins = crate::pins(&graph, offer.as_ref(), layers, &[&rules, cut.user])?;

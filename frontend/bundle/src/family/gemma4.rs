@@ -36,7 +36,7 @@ fn part(arch: &Arch, cut: &Cut) -> Result<Part> {
 arch!(
     "gemma4",
     [Spot::Type("gemma4"), Spot::Type("gemma4_unified")],
-    rules: include_str!("../names/gemma4.json"),
+    rules: include_str!("../../names/gemma4.json"),
     step: step,
     part: part,
 );

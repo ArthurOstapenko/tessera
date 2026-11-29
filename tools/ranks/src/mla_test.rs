@@ -35,8 +35,8 @@ fn path(segs: &[PathSeg]) -> String {
 
 /// `weights` as HF slices in one bf16 file, experts apart.
 fn write(dir: &Path, g: &Graph, weights: &[Tensor]) {
-    let c = tessera_bundle::mla::config(CONFIG, 1, ROWS as u64).unwrap();
-    let rules = tessera_bundle::mla::rules(&c, false);
+    let c = tessera_bundle::family::mla::config(CONFIG, 1, ROWS as u64).unwrap();
+    let rules = tessera_bundle::family::mla::rules(&c, false);
     let (mut header, mut data) = (Vec::new(), Vec::new());
     let mut slice = |name: String, shape: &[usize], values: &[f32]| {
         let at = data.len();
@@ -83,7 +83,7 @@ fn write(dir: &Path, g: &Graph, weights: &[Tensor]) {
 /// Read back by name, run over two ranks, checked.
 #[test]
 fn mla_run() {
-    let c = tessera_bundle::mla::config(CONFIG, 1, ROWS as u64).unwrap();
+    let c = tessera_bundle::family::mla::config(CONFIG, 1, ROWS as u64).unwrap();
     let g = tessera_models::mla::program::<tessera_models::mla::Moe>(&c);
     let half = |t: Tensor| Tensor::f32(t.shape.clone(), BF16_FORM.roundtrip(t.floats().unwrap()));
     let floats: Vec<Tensor> = weights(&g, &mut Noise(9)).into_iter().map(half).collect();
@@ -121,7 +121,7 @@ fn mla_run() {
 /// The bundle reads the release as a step graph.
 #[test]
 fn mla_bundle() {
-    let c = tessera_bundle::mla::config(CONFIG, 1, ROWS as u64).unwrap();
+    let c = tessera_bundle::family::mla::config(CONFIG, 1, ROWS as u64).unwrap();
     let g = tessera_models::mla::program::<tessera_models::mla::Moe>(&c);
     let floats = weights(&g, &mut Noise(9));
     let dir = tessera_testkit::scratch(&format!("{}-mla-bundle", std::process::id()));

@@ -4,7 +4,7 @@ use crate::Error;
 use crate::api::Image;
 use std::path::Path;
 use tessera_bundle::Overrides;
-use tessera_bundle::vae::decoder;
+use tessera_bundle::family::vae::decoder;
 use tessera_engine::vae::{TAPS, TOKEN};
 use tessera_engine::{Model, Recipe, Settings, Tensor};
 

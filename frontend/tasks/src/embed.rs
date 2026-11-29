@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use tessera_bundle::Overrides;
-use tessera_bundle::encoder::{self, Shape};
+use tessera_bundle::family::encoder::{self, Shape};
 use tessera_bundle::tokenize::hf::Hf;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{DType, Model, Recipe, Settings, Tensor};

@@ -1,6 +1,6 @@
 //! Model architectures, one record each, registered in their own files.
 
-use crate::encoder::Embeds;
+use crate::family::encoder::Embeds;
 use crate::names::Rule;
 use crate::parts::{Cut, Part};
 use crate::{Overrides, Stream, Weights, numbered, pins};
@@ -270,7 +270,7 @@ pub(crate) fn streamed<C>(
     make_rules: impl FnOnce(&C, bool) -> Vec<Rule>,
     traces: [fn(&C) -> Graph; 4],
 ) -> Result<Built> {
-    let rotated = crate::mla::has_rotated_experts(&offer.slices());
+    let rotated = crate::family::mla::has_rotated_experts(&offer.slices());
     let mut rules = make_rules(&cfg, rotated);
     let st = stack(&mut cfg);
     let layers = st.layers;

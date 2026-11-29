@@ -174,7 +174,7 @@ pub(crate) fn load(
     // An output table unlike the embedding is the head's own.
     config.tied =
         !gguf.has("output.weight") || gguf.same_bytes("output.weight", "token_embd.weight")?;
-    let graph = (crate::decoder::family(arch)?.step)(&config);
+    let graph = (crate::family::decoder::family(arch)?.step)(&config);
     let layers = config.stack.layers;
     let mut template = gguf
         .str("tokenizer.chat_template")

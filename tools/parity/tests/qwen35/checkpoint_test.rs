@@ -2,7 +2,7 @@
 
 use super::{LEN, SEQS, matches, part, positions, read, tokens};
 use tessera_bundle::Overrides;
-use tessera_bundle::qwen35::open;
+use tessera_bundle::family::qwen35::open;
 use tessera_lower::Pins;
 use tessera_lower::form::BF16_FORM;
 use tessera_parity::tensor;

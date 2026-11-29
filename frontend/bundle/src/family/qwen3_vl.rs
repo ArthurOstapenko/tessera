@@ -1,7 +1,7 @@
 //! Qwen3-VL-Embedding bundle loader: vision tower and packed text backbone.
 
 use crate::arch::{Spot, arch};
-use crate::encoder::{Embeds, Encoder, Shape, Vision};
+use crate::family::encoder::{Embeds, Encoder, Shape, Vision};
 use crate::names::repo;
 use crate::tokenize::hf::Hf;
 use crate::{Loaded, Overrides, pull_raw};
@@ -20,7 +20,7 @@ const MAX_MERGED: u64 = 4_096;
 arch!(
     "qwen3_vl",
     [Spot::Type("qwen3_vl")],
-    rules: include_str!("../names/qwen3_vl.json"),
+    rules: include_str!("../../names/qwen3_vl.json"),
     embed: Embeds {
         shape: Shape {
             max_tokens: 32_768,

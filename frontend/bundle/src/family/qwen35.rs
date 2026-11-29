@@ -59,7 +59,7 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
 arch!(
     "qwen35",
     [Spot::Class(CLASS), Spot::Type("qwen3_5"), Spot::Type("qwen3_5_text")],
-    rules: include_str!("../names/qwen35.json"),
+    rules: include_str!("../../names/qwen35.json"),
     step: step,
     forward: forward,
     part: part,
