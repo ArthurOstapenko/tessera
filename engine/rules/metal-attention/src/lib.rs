@@ -4,4 +4,5 @@ mod attn_metal;
 mod delta_metal;
 mod indexer_metal;
 mod mla_metal;
+mod sunk_dec_metal;
 mod sunk_metal;

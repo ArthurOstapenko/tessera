@@ -84,15 +84,15 @@ fn launches(k: &SunkMetal, step: &Step) -> Vec<Launch> {
 }
 
 /// Peels unshared `rel = q_rel @ k_rel^T` into attention.
-fn peel_rel(tree: &Tree, sunk: &FlashSunk, rel: T) -> Option<(T, T, u32)> {
-    if sunk.0.rel_win == 0 || tree.root(rel) {
+pub(crate) fn peel_rel(tree: &Tree, sizes: &Sizes, rel: T) -> Option<(T, T, u32)> {
+    if sizes.rel_win == 0 || tree.root(rel) {
         return None;
     }
     let m = tree.site::<sites::Matmul>(rel)?;
     if m.picked.is_some()
         || m.k != REL_DIM
-        || m.n != sunk.0.rel_win
-        || m.m != sunk.0.len / sunk.0.width
+        || m.n != sizes.rel_win
+        || m.m != sizes.len / sizes.width
         || tree.node(m.x).form.name() != F32_FORM.name()
     {
         return None;
@@ -114,11 +114,14 @@ fn fits(s: &Sizes) -> bool {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if let Some(drafts) = crate::sunk_dec_metal::propose(tree, at) {
+        return Some(drafts);
+    }
     let (sunk, reads) = sited(tree, at, |s| check_sunk(s, BK).is_ok() && fits(s))?;
     let len = sunk.0.len;
     let [q, k, v, slots, pos, sinks, rel] = reads;
     let (rel_a, rel_b, rel_mode) = match rel {
-        Read::Node(t) => match peel_rel(tree, &sunk, t) {
+        Read::Node(t) => match peel_rel(tree, &sunk.0, t) {
             Some((qr, kr, mode)) => (Read::Node(qr), Read::Node(kr), mode),
             None => (rel, rel, 0),
         },
