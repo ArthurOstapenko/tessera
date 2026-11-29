@@ -208,7 +208,8 @@ pub enum Head {
 
 /// Rounds a causal context length up to a power-of-two bucket.
 pub fn context_bucket(needed: usize, cap: usize) -> u64 {
-    needed.max(256).next_power_of_two().min(cap) as u64
+    let floor = if cap > 2048 { 2048 } else { 256 };
+    needed.max(floor).next_power_of_two().min(cap) as u64
 }
 
 /// Rounds a launch row count up to compact buckets.
