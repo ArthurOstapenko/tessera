@@ -42,6 +42,52 @@ struct Env {
     own_rows: Option<usize>,
 }
 
+/// Every environment variable `read` accepts, sorted.
+pub fn env_vars() -> Vec<String> {
+    struct Probe(&'static [&'static str]);
+    impl<'de> serde::Deserializer<'de> for &mut Probe {
+        type Error = serde::de::value::Error;
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0 = fields;
+            Err(serde::de::Error::custom(""))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes
+            byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom(""))
+        }
+    }
+    let mut probe = Probe(&[]);
+    let _ = <Env as Deserialize>::deserialize(&mut probe);
+    let mut vars: Vec<String> = probe
+        .0
+        .iter()
+        .map(|f| format!("TESSERA_{}", f.to_ascii_uppercase()))
+        .collect();
+    for extra in [
+        "HF_HOME",
+        "HF_HUB_CACHE",
+        "HF_TOKEN",
+        "SPARK_ATTIC_KEY_FILE",
+        "SPARK_ATTIC_SOCK",
+    ] {
+        vars.push(extra.to_string());
+    }
+    vars.sort();
+    vars
+}
+
 /// Reads `TESSERA_` variables. Bad values panic, empty ones are unset.
 #[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
 pub fn read() -> Settings {

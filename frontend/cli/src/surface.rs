@@ -110,5 +110,7 @@ pub fn json() -> Value {
         top.commands.insert(word.into(), command.json());
     }
     top.commands.extend(groups);
-    top.json()
+    let mut out = top.json();
+    out["env"] = json!(tessera_frontend_settings::env_vars());
+    out
 }
