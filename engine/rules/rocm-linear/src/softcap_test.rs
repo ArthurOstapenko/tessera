@@ -104,13 +104,14 @@ fn rocm_softcap_selection() {
         .on(rdna3_platform())
         .pinned(mix_pins());
     let g = inkling_moe_graph([128, 8, 2304, 1152], 4.0, 25.0);
-    for (m, want_n, want_prep, want_prefix) in [
-        (1u64, 4usize, 0usize, "rocm_picked_trellis_t"),
-        (2, 5, 0, "rocm_picked_trellis_grp_t"),
-        (4, 5, 0, "rocm_picked_trellis_grp_t"),
-        (32, 8, 3, "rocm_picked_pf_t"),
-        (256, 8, 3, "rocm_picked_pf_t"),
-        (600, 8, 3, "rocm_picked_pf_t"),
+    for (m, want_n, want_prep, want_red, want_prefix) in [
+        (1u64, 7usize, 0usize, 3usize, "rocm_picked_trellis_sk_t"),
+        (2, 7, 0, 2, "rocm_picked_trellis_grp"),
+        (4, 5, 0, 0, "rocm_picked_trellis_grp_t"),
+        (32, 8, 3, 0, "rocm_picked_pf_t"),
+        (256, 8, 3, 0, "rocm_picked_pf_t"),
+        (600, 8, 3, 0, "rocm_picked_pf_t"),
+        (900, 8, 3, 0, "rocm_picked_pf_t"),
     ] {
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -123,10 +124,12 @@ fn rocm_softcap_selection() {
             !names.iter().any(|nm| nm.starts_with("map")),
             "m={m}: unfused map launch in {names:?}"
         );
-        let prep_count = names.iter().filter(|&&nm| nm == "rocm_picked_prep").count();
+        let count = |want: &str| names.iter().filter(|&&nm| nm == want).count();
+        let found = (count("rocm_picked_prep"), count("rocm_picked_reduce"));
         assert_eq!(
-            prep_count, want_prep,
-            "m={m}: expected {want_prep} rocm_picked_prep, got {names:?}"
+            found,
+            (want_prep, want_red),
+            "m={m}: expected (prep, reduce) counts, got {names:?}"
         );
         let pick_count = names
             .iter()
@@ -157,8 +160,7 @@ fn pack_mix(
     (bytes, w)
 }
 
-#[test]
-fn rocm_softcap_gpu_parity() {
+fn check_softcap_parity(cases: &[(u64, f32, f32)]) {
     let Some((settings, platform)) = rocm_gpu_setup() else {
         return;
     };
@@ -167,14 +169,7 @@ fn rocm_softcap_gpu_parity() {
     let widths = [2u32, 3, 4, 3, 2, 4, 3, 4];
     let mut rng = Noise(0x50F7_CA99);
 
-    for (m, gcap, ucap) in [
-        (1u64, 4.0f32, 25.0f32),
-        (4, 6.5, 15.0),
-        (9, 3.5, 18.0),
-        (16, 4.0, 25.0),
-        (32, 4.0, 25.0),
-        (65, 5.0, 20.0),
-    ] {
+    for &(m, gcap, ucap) in cases {
         let [ex, tk, h, f] = [8usize, 4, 256, 256];
         let g = inkling_moe_graph([ex as u64, tk as u64, h as u64, f as u64], gcap, ucap);
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
@@ -231,4 +226,19 @@ fn rocm_softcap_gpu_parity() {
         let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
         assert!(cos >= 0.9999, "m={m} gcap={gcap} ucap={ucap}: cos={cos}");
     }
+}
+
+#[test]
+fn rocm_softcap_decode_parity() {
+    check_softcap_parity(&[(1, 4.0, 25.0), (4, 6.5, 15.0), (9, 3.5, 18.0)]);
+}
+
+#[test]
+fn rocm_softcap_prefill_parity() {
+    check_softcap_parity(&[
+        (16, 4.0, 25.0),
+        (32, 4.0, 25.0),
+        (65, 5.0, 20.0),
+        (100, 4.5, 22.0),
+    ]);
 }
