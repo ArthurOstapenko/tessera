@@ -143,7 +143,7 @@ impl MmKind {
     fn smem(self, x_bf16: bool) -> usize {
         let xp = if x_bf16 { 1 } else { 2 };
         match self {
-            MmKind::Bf16 => (xp * 16 * 36 + 4 * 8 * 36) * 4,
+            MmKind::Bf16 => ((xp * 16 * 36 + 4 * 8 * 36) * 4).max(16 * 132 * 4),
             MmKind::Bf16Split | MmKind::Bf16SplitK => (xp * 2 * 16 * 36 + 4 * 8 * 36) * 4,
             MmKind::Bf16Tall | MmKind::Bf16TallSplit => ((2 + xp) * 64 * 20) * 4,
             MmKind::Bf16Wide => (2 * 128 * 20 + 2 * 128 * 20) * 4,
@@ -156,9 +156,16 @@ impl MmKind {
         }
     }
 
-    fn grid(self, m: usize, n: usize, ks: usize) -> (usize, usize) {
+    fn grid(self, m: usize, n: usize, k: usize, ks: usize) -> (usize, usize) {
         match self {
-            MmKind::Bf16 => (n / 32, m.div_ceil(16)),
+            MmKind::Bf16 => (
+                if k.is_multiple_of(256) {
+                    n / 16
+                } else {
+                    n / 32
+                },
+                m.div_ceil(16),
+            ),
             MmKind::Bf16Split | MmKind::Mxfp8Wide | MmKind::Int4 => (n / 16, m.div_ceil(16)),
             MmKind::Bf16SplitK | MmKind::Int4Split => ((n / 16) * ks, m.div_ceil(16)),
             MmKind::Bf16Wide => (n.div_ceil(128), m.div_ceil(128)),
@@ -336,7 +343,7 @@ fn mxfp8_tile_ks(
     order = Order::PerConfig,
     source = self.kind.source(self.min_blocks, self.x_bf16, self.y_bf16, self.o_bf16),
     launches = mm_launches,
-    shape = Shape::grid(self.kind.grid(self.m, self.n, self.ks), self.kind.threads()),
+    shape = Shape::grid(self.kind.grid(self.m, self.n, self.k, self.ks), self.kind.threads()),
     load = mm_load,
     load_key = tessera_lower::load_key((
         self.m, self.n, self.k, self.ks, self.mode, self.min_blocks, self.kind, self.form.name(),
@@ -377,7 +384,7 @@ fn mm_needs(k: &FastMm) -> Needs {
 }
 
 fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
-    let (across, down) = k.kind.grid(k.m, k.n, k.ks);
+    let (across, down) = k.kind.grid(k.m, k.n, k.k, k.ks);
     let groups = across * down;
     let threads = k.kind.threads();
     let x_elem = if k.x_bf16 { 2 } else { 4 };
