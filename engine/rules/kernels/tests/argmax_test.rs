@@ -329,3 +329,31 @@ fn take_narrow_parity() {
         }
     }
 }
+
+#[test]
+fn peaks_chunk_parity() {
+    for (width, k) in [(8192usize, 1usize), (8195, 1), (8192, 8), (8195, 8)] {
+        let rows = 10usize;
+        let g = top_k_graph(rows as u64, width as u64, k as u64, false);
+        let sizes = [(Rows, rows as u64), (Context, width as u64)];
+        let input = Tensor::f32(vec![rows, width], edge_rows(width, k));
+        let want = run(&g, &[], 0, std::slice::from_ref(&input)).unwrap();
+        for settings in runs() {
+            let plan = lower(&g, 0, &sizes, &Device::guess(&settings)).unwrap();
+            assert_eq!(plan.steps[0].kernel.name(), "peaks_chunk");
+            if let Source::Made(body) = plan.steps[0].kernel.source() {
+                let _ = body.text().render(Dialect::Cuda);
+                let _ = body.text().render(Dialect::Metal);
+                body.wgsl().expect("peaks_chunk wgsl renders");
+            }
+            let mut runner = open(plan, &settings).unwrap();
+            let got = runner.run(&[input.view()]).unwrap().remove(0);
+            assert_eq!(
+                got.indices().unwrap(),
+                want[0].indices().unwrap(),
+                "width={width} k={k} backend={:?}",
+                settings.backend
+            );
+        }
+    }
+}

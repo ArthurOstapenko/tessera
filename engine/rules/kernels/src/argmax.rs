@@ -77,6 +77,30 @@ pub(crate) struct Peaks {
     pub parts: usize,
 }
 
+/// Coalesced warp-per-chunk peaks scan matching `Peaks` layout.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    peaks_chunk,
+    sizes = [self.rows, self.width, self.parts],
+    work = self.rows * self.width,
+    needs = group_needs(8 * 128, 128),
+    launches = peaks_chunk_launches,
+)]
+pub(crate) struct PeaksChunk {
+    pub rows: usize,
+    pub width: usize,
+    pub parts: usize,
+}
+
+fn peaks_chunk_launches(p: &PeaksChunk, step: &Step) -> Vec<Launch> {
+    grid_launch(
+        step,
+        &[p.rows, p.width, p.parts],
+        p.rows * p.parts.div_ceil(4),
+        128,
+    )
+}
+
 /// The best of each row's peaks.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -276,6 +300,63 @@ fn peaks(x: Buf<F32>, mut out: BufMut<U32>, rows: u32, width: u32, parts: u32) {
     out[gid() as u64] = arg;
 }
 
+/// Coalesced warp-per-chunk peaks scan with lowest-index tie breaking.
+#[kernel]
+fn peaks_chunk(x: Buf<F32>, mut out: BufMut<U32>, rows: u32, width: u32, parts: u32) {
+    let blk = gid() / 128;
+    let groups = (parts + 3) / 4;
+    let row = blk / groups;
+    if row >= rows {
+        return;
+    }
+    let l = lid();
+    let warp = l / 32;
+    let lane = l % 32;
+    let p = (blk % groups) * 4 + warp;
+    let mut arg = width;
+    let mut best = f32::NEG_INFINITY;
+    if p < parts {
+        let span = (width + parts - 1) / parts;
+        let from = p * span;
+        let to = if from + span < width {
+            from + span
+        } else {
+            width
+        };
+        let at = row as u64 * width as u64;
+        for i in (from + lane..to).by(32) {
+            let v = x[at + i as u64];
+            if v > best {
+                best = v;
+                arg = i;
+            }
+        }
+    }
+    let mut val_s = shared::<f32>(128);
+    let mut idx_s = shared::<u32>(128);
+    val_s[l] = best;
+    idx_s[l] = arg;
+    barrier();
+    let base = warp * 32;
+    for shift in 0..5u32 {
+        let s = 16u32 >> shift;
+        if lane < s {
+            let ov = val_s[base + lane + s];
+            let oi = idx_s[base + lane + s];
+            let cv = val_s[l];
+            let ci = idx_s[l];
+            if ov > cv || (ov == cv && oi < ci) {
+                val_s[l] = ov;
+                idx_s[l] = oi;
+            }
+        }
+        barrier();
+    }
+    if lane == 0 && p < parts {
+        out[(row * parts + p) as u64] = idx_s[base];
+    }
+}
+
 /// A piece with nothing finite holds `whole`.
 #[kernel]
 fn argmax(
@@ -459,6 +540,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } = tree.site(at)?;
     let cfg = ArgmaxCfg::of(&tree.knobs)?;
     let parts = cfg.parts.min(width);
+    let first_peaks = |parts| {
+        if width >= parts * 16 {
+            Draft::new(PeaksChunk { rows, width, parts }, [x], rows * parts)
+        } else {
+            Draft::new(Peaks { rows, width, parts }, [x], rows * parts)
+        }
+    };
     if k > 1 {
         let can_chunk = width > cfg.chunk_min_width
             && k <= cfg.chunk_max_k
@@ -483,7 +571,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 )
             };
             return Some(vec![
-                Draft::new(Peaks { rows, width, parts }, [x], rows * parts),
+                first_peaks(parts),
                 merge(parts, 0, width, 0),
                 Draft::new(
                     ChunkTop {
@@ -533,7 +621,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let parts = parts.max(1);
     let both = [Read::Node(x), Read::Draft(0)];
     Some(vec![
-        Draft::new(Peaks { rows, width, parts }, [x], rows * parts),
+        first_peaks(parts),
         Draft::new(
             Argmax {
                 rows,
