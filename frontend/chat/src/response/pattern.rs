@@ -1,356 +1,110 @@
-//! Block and tag closer matching with literal and lookahead support.
+//! The literal text inside closer and tag regexes.
 
-use fancy_regex::Regex;
-use std::error::Error;
+use super::closer::{Closer, StreamRule};
 
-/// One literal closer: consuming or zero-width positive lookahead.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Closer {
-    pub needle: String,
-    pub consume: bool,
+/// Literal tag boundaries extracted from a `tags` body regex.
+#[derive(Clone, Debug)]
+pub(super) struct TagDelims {
+    pub key_open: String,
+    pub key_close: String,
+    pub val_open: String,
+    pub val_close: Vec<Closer>,
+    pub trim_lead_nl: bool,
+    pub trim_trail_nl: bool,
+    pub key_nonempty: bool,
+    pub key_forbid_nl: bool,
 }
 
-impl Closer {
-    pub(super) fn consume(needle: String) -> Self {
-        Self {
-            needle,
-            consume: true,
-        }
-    }
-
-    pub(super) fn peek(needle: String) -> Self {
-        Self {
-            needle,
-            consume: false,
-        }
-    }
-
-    pub(super) fn consumed_len(&self) -> usize {
-        if self.consume { self.needle.len() } else { 0 }
-    }
-}
-
-/// Streaming settlement rule for regex closers.
-#[derive(Clone)]
-pub(super) enum StreamRule {
-    AfterEnd,
-    NotPrefixes(Vec<String>),
-    TrailingChars(usize),
-    DeferEof,
-}
-
-impl StreamRule {
-    fn settled(&self, text: &str, end: usize) -> bool {
-        let after = &text[end..];
-        match self {
-            Self::AfterEnd => !after.is_empty(),
-            Self::NotPrefixes(guards) => {
-                !after.is_empty() && !guards.iter().any(|g| g.starts_with(after))
+impl TagDelims {
+    /// Extracts literal delimiters from an allowlisted `key`/`value` regex.
+    pub(super) fn from_pattern(pattern: &str) -> Option<Self> {
+        let (rest, dotall) = strip_dotall_flag(pattern);
+        let key_at = rest.find("(?P<key>")?;
+        let key_open = unescape_lit(&rest[..key_at])?;
+        let key_end = matching_paren(rest, key_at)?;
+        let key_body = &rest[key_at + 8..key_end];
+        let after_key = &rest[key_end + 1..];
+        let val_at = after_key.find("(?P<value>")?;
+        let mid = &after_key[..val_at];
+        let val_end = matching_paren(after_key, val_at)?;
+        is_lazy_any(&after_key[val_at + 10..val_end], dotall).then_some(())?;
+        let (key_close, val_open, trim_lead_nl) = match mid.split_once("\\s*") {
+            Some((kc, vo)) => {
+                let (vo, nl) = strip_opt_nl_end(vo);
+                let val_open = unescape_lit(vo)?;
+                (!val_open.is_empty() && !val_open.starts_with(char::is_whitespace))
+                    .then_some(())?;
+                (unescape_lit(kc)?, val_open, nl)
             }
-            Self::TrailingChars(need) => {
-                !after.is_empty() && after.chars().nth(need.saturating_sub(1)).is_some()
+            None => {
+                let (kc, nl) = strip_opt_nl_end(mid);
+                (unescape_lit(kc)?, String::new(), nl)
             }
-            Self::DeferEof => false,
-        }
-    }
-}
-
-/// Compiled close condition for a block or content field.
-#[derive(Clone)]
-pub(super) enum Closers {
-    Literals(Vec<Closer>),
-    Pattern {
-        regex: Regex,
-        needles: Vec<String>,
-        consuming: Vec<String>,
-        unanchored: bool,
-        rule: StreamRule,
-    },
-}
-
-impl Closers {
-    pub(super) fn empty() -> Self {
-        Self::Literals(Vec::new())
-    }
-
-    pub(super) fn compile(
-        close: Vec<String>,
-        pattern: Option<String>,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        if !close.is_empty() {
-            return Ok(Self::Literals(
-                close.into_iter().map(Closer::consume).collect(),
-            ));
-        }
-        let Some(pat) = pattern else {
-            return Ok(Self::empty());
         };
-        if let Some(list) = parse_literal_closers(&pat) {
-            return Ok(Self::Literals(list));
+        let (key_nonempty, key_forbid_nl) =
+            allow_key_body(key_body, &key_close, &val_open, dotall)?;
+        let after_val = &after_key[val_end + 1..];
+        if has_top_level_alt(after_val) {
+            return None;
         }
-        let regex = Regex::new(&pat)?;
-        let rule = stream_rule(&pat);
-        let mut needles = Vec::new();
-        let mut consuming = Vec::new();
-        let mut unanchored = needs_left_context(&pat);
-        for branch in split_alt(strip_group(&pat)) {
-            let b = strip_group(branch);
-            if let Some(inner) = strip_lookahead(b) {
-                let p = literal_prefix(inner);
-                if p.is_empty() {
-                    unanchored = true;
-                } else {
-                    needles.push(p);
-                }
-            } else if b.starts_with("(?") {
-                unanchored = true;
-            } else {
-                let p = literal_prefix(b);
-                if p.is_empty() {
-                    unanchored = true;
-                } else {
-                    needles.push(p);
-                }
-                if let Some(lit) = unescape_lit(b)
-                    && !lit.is_empty()
-                {
-                    consuming.push(lit);
-                }
-            }
+        let (vc, trim_trail_nl) = strip_opt_nl_start(after_val);
+        let val_close = parse_literal_closers(vc)?;
+        let nl_closer = val_close.iter().any(|c| c.needle.starts_with('\n'));
+        if key_open.is_empty()
+            || key_close.is_empty()
+            || val_close.is_empty()
+            || ((trim_lead_nl || trim_trail_nl) && nl_closer)
+        {
+            return None;
         }
-        Ok(Self::Pattern {
-            regex,
-            needles,
-            consuming,
-            unanchored,
-            rule,
+        Some(Self {
+            key_open,
+            key_close,
+            val_open,
+            val_close,
+            trim_lead_nl,
+            trim_trail_nl,
+            key_nonempty,
+            key_forbid_nl,
         })
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        matches!(self, Self::Literals(list) if list.is_empty())
+    pub(super) fn val_needles(&self) -> Vec<&str> {
+        self.val_close.iter().map(|c| c.needle.as_str()).collect()
     }
+}
 
-    pub(super) fn needs_buffer(&self) -> bool {
-        self.is_empty()
-            || matches!(
-                self,
-                Self::Pattern {
-                    rule: StreamRule::DeferEof,
-                    ..
-                } | Self::Pattern {
-                    unanchored: true,
-                    ..
-                }
-            )
-    }
-
-    pub(super) fn find_for(&self, text: &str, eof: bool) -> Option<(usize, usize)> {
-        self.find_from_for(text, 0, eof)
-    }
-
-    pub(super) fn find_from_for(
-        &self,
-        text: &str,
-        from: usize,
-        eof: bool,
-    ) -> Option<(usize, usize)> {
-        if from > text.len() {
-            return None;
-        }
-        match self {
-            Self::Literals(list) => {
-                find_closers_for(&text[from..], list, eof).map(|(at, len)| (from + at, len))
+/// Branch starts, branch literals, and whether a start can vary.
+pub(super) fn branches(pat: &str) -> (Vec<String>, Vec<String>, bool) {
+    let mut needles = Vec::new();
+    let mut consuming = Vec::new();
+    let mut unanchored = needs_left_context(pat);
+    for branch in split_alt(strip_group(pat)) {
+        let b = strip_group(branch);
+        if let Some(inner) = strip_lookahead(b) {
+            let p = literal_prefix(inner);
+            if p.is_empty() {
+                unanchored = true;
+            } else {
+                needles.push(p);
             }
-            Self::Pattern { regex, rule, .. } => {
-                if !eof && matches!(rule, StreamRule::DeferEof) {
-                    return None;
-                }
-                let m = regex.find_from_pos(text, from).ok().flatten()?;
-                if !eof && !rule.settled(text, m.end()) {
-                    return None;
-                }
-                Some((m.start(), m.end() - m.start()))
-            }
-        }
-    }
-
-    /// Trailing bytes held to match closers across chunk boundaries.
-    pub(super) fn tail_hold(&self, buf: &str) -> usize {
-        match self {
-            Self::Literals(list) => {
-                let needles: Vec<&str> = list.iter().map(|c| c.needle.as_str()).collect();
-                super::tail_hold(buf, &needles)
-            }
-            Self::Pattern {
-                needles,
-                unanchored,
-                ..
-            } => {
-                if *unanchored {
-                    return buf.len();
-                }
-                let refs: Vec<&str> = needles.iter().map(String::as_str).collect();
-                let mut hold = super::tail_hold(buf, &refs);
-                for needle in needles {
-                    if let Some(at) = buf.find(needle.as_str()) {
-                        hold = hold.max(buf.len() - at);
-                    }
-                }
-                hold
-            }
-        }
-    }
-
-    pub(super) fn consuming(&self) -> Vec<&str> {
-        match self {
-            Self::Literals(list) => list
-                .iter()
-                .filter(|c| c.consume)
-                .map(|c| c.needle.as_str())
-                .collect(),
-            Self::Pattern { consuming, .. } => consuming.iter().map(String::as_str).collect(),
-        }
-    }
-}
-
-/// Selected tag boundary action against a block closer.
-pub(super) struct TagHit {
-    pub at: usize,
-    pub drain: usize,
-    pub done: bool,
-    pub trim: bool,
-}
-
-/// Resolves value and block closer hits without consuming overlap.
-pub(super) fn pick_tag_hit(
-    val_hit: Option<(usize, usize)>,
-    blk_hit: Option<(usize, usize)>,
-    safe_end: usize,
-    val_safe: usize,
-    eof: bool,
-) -> Option<TagHit> {
-    if let Some((at, len)) = val_hit {
-        let end = at + len;
-        if blk_hit.is_none_or(|(b, _)| end <= b) && (eof || blk_hit.is_some() || end <= safe_end) {
-            return Some(TagHit {
-                at,
-                drain: end,
-                done: false,
-                trim: true,
-            });
-        }
-    }
-    let (b_at, b_len) = blk_hit?;
-    if !eof && val_hit.is_none() && val_safe <= b_at {
-        return None;
-    }
-    let (at, trim) = match val_hit {
-        Some((v_at, _)) if v_at <= b_at => (v_at, true),
-        _ => (b_at, false),
-    };
-    Some(TagHit {
-        at,
-        drain: b_at + b_len,
-        done: true,
-        trim,
-    })
-}
-
-/// Caps safe emission before any held closer match.
-pub(super) fn cap_tag_emit(
-    buf: &str,
-    emit: usize,
-    val_hit: Option<(usize, usize)>,
-    blk_hit: Option<(usize, usize)>,
-    trim_nl: bool,
-) -> usize {
-    let mut out = emit;
-    for (mut cap, _) in [val_hit, blk_hit].into_iter().flatten() {
-        if trim_nl && cap > 0 && buf.as_bytes()[cap - 1] == b'\n' {
-            cap -= 1;
-        }
-        out = out.min(cap);
-    }
-    out
-}
-
-/// Next tag capture bounded inside `body_len`.
-pub(super) fn next_tag<'a>(
-    regex: &Regex,
-    text: &'a str,
-    pos: usize,
-    body_len: usize,
-) -> Option<Option<(usize, usize, &'a str, &'a str)>> {
-    let Some(caps) = regex.captures_from_pos(text, pos).ok()? else {
-        return Some(None);
-    };
-    let whole = caps.get(0)?;
-    if whole.start() >= body_len {
-        return Some(None);
-    }
-    let (key, value) = (caps.name("key")?, caps.name("value")?);
-    if key.end() > body_len || value.end() > body_len {
-        return Some(None);
-    }
-    Some(Some((
-        whole.start(),
-        whole.end(),
-        key.as_str(),
-        value.as_str(),
-    )))
-}
-
-/// Finds the earliest match among literal and lookahead closers.
-pub(super) fn find_closers(text: &str, closers: &[Closer]) -> Option<(usize, usize)> {
-    find_closers_for(text, closers, true)
-}
-
-/// Finds a settled literal or lookahead match for streaming/EOF.
-pub(super) fn find_closers_for(
-    text: &str,
-    closers: &[Closer],
-    eof: bool,
-) -> Option<(usize, usize)> {
-    let mut best: Option<(usize, usize, usize)> = None;
-    for (idx, c) in closers.iter().enumerate() {
-        if let Some(at) = text.find(c.needle.as_str())
-            && best.is_none_or(|(b_at, _, _)| at < b_at)
-        {
-            best = Some((at, c.consumed_len(), idx));
-        }
-    }
-    let (best_at, best_len, best_idx) = best?;
-    if !eof && has_pending_better(text, closers, best_at, best_idx) {
-        return None;
-    }
-    Some((best_at, best_len))
-}
-
-fn has_pending_better(text: &str, closers: &[Closer], best_at: usize, best_idx: usize) -> bool {
-    for (idx, c) in closers.iter().enumerate() {
-        let max_len = c.needle.len().saturating_sub(1);
-        if max_len == 0 {
-            continue;
-        }
-        let lo = text.len().saturating_sub(max_len);
-        let hi = if idx < best_idx {
-            best_at
-        } else if best_at > 0 {
-            best_at - 1
+        } else if b.starts_with("(?") {
+            unanchored = true;
         } else {
-            continue;
-        };
-        if lo > hi {
-            continue;
-        }
-        for p in lo..=hi {
-            if text.is_char_boundary(p) && c.needle.starts_with(&text[p..]) {
-                return true;
+            let p = literal_prefix(b);
+            if p.is_empty() {
+                unanchored = true;
+            } else {
+                needles.push(p);
+            }
+            if let Some(lit) = unescape_lit(b)
+                && !lit.is_empty()
+            {
+                consuming.push(lit);
             }
         }
     }
-    false
+    (needles, consuming, unanchored)
 }
 
 /// Parses an alternation of literal and `(?=literal)` closer branches.
@@ -373,6 +127,23 @@ pub(super) fn parse_literal_closers(pat: &str) -> Option<Vec<Closer>> {
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// Splits an optional leading `(?:...)?` prefix from `pat`.
+pub(super) fn split_opt_prefix(pat: &str) -> (Option<String>, String) {
+    let prefix = literal_prefix(pat);
+    if !prefix.is_empty() {
+        return (None, prefix);
+    }
+    if pat.starts_with("(?:")
+        && let Some(end) = matching_paren(pat, 0)
+        && pat.as_bytes().get(end + 1) == Some(&b'?')
+    {
+        let opt = literal_prefix(&pat[3..end]);
+        let req = literal_prefix(&pat[end + 2..]);
+        return ((!opt.is_empty()).then_some(opt), req);
+    }
+    (None, String::new())
 }
 
 fn strip_group(mut s: &str) -> &str {
@@ -569,7 +340,7 @@ fn needs_left_context(pat: &str) -> bool {
 }
 
 /// Determines when a regex closer match settles mid-stream.
-fn stream_rule(pat: &str) -> StreamRule {
+pub(super) fn stream_rule(pat: &str) -> StreamRule {
     if let Some(guards) = parse_neg_guards(pat) {
         return StreamRule::NotPrefixes(guards);
     }
@@ -976,4 +747,55 @@ fn parse_quant_max(s: &str, start: usize) -> Option<(usize, usize)> {
         None => body.parse::<usize>().ok()?,
     };
     Some((max, start + 2 + close))
+}
+
+fn is_lazy_any(body: &str, dotall: bool) -> bool {
+    body == r"[\s\S]*?" || (dotall && body == ".*?")
+}
+
+fn allow_key_body(
+    body: &str,
+    key_close: &str,
+    val_open: &str,
+    dotall: bool,
+) -> Option<(bool, bool)> {
+    if is_lazy_any(body, dotall) {
+        return Some((false, false));
+    }
+    if !val_open.is_empty() {
+        return None;
+    }
+    let rest = body.strip_prefix("[^")?;
+    let (inner, nonempty) = match rest.strip_suffix("]+?").or(rest.strip_suffix("]+")) {
+        Some(s) => (s, true),
+        None => (rest.strip_suffix("]*?").or(rest.strip_suffix("]*"))?, false),
+    };
+    let ch = key_close.chars().next()?;
+    if key_close.len() != ch.len_utf8() || matches!(ch, '\\' | '[' | ']' | '-' | '^' | '\n') {
+        return None;
+    }
+    if inner == key_close {
+        Some((nonempty, false))
+    } else if inner == format!("{ch}\\n") || inner == format!("\\n{ch}") {
+        Some((nonempty, true))
+    } else {
+        None
+    }
+}
+
+fn strip_dotall_flag(mut s: &str) -> (&str, bool) {
+    let mut dotall = false;
+    while let Some(rest) = s.strip_prefix("(?s)") {
+        s = rest;
+        dotall = true;
+    }
+    (s, dotall)
+}
+
+fn strip_opt_nl_end(s: &str) -> (&str, bool) {
+    s.strip_suffix("\\n?").map_or((s, false), |r| (r, true))
+}
+
+fn strip_opt_nl_start(s: &str) -> (&str, bool) {
+    s.strip_prefix("\\n?").map_or((s, false), |r| (r, true))
 }

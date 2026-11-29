@@ -1,12 +1,13 @@
-//! Relaxed JSON parser and incremental streaming normalizer.
+//! JSON scanning: relaxed values, streamed bodies and call headers.
 
-use super::super::close::Closers;
-use super::super::{BlockSpec, Body, ContentArgs, ResponseEvent};
-use super::{StepOutcome, json_escape_inner, json_str, safe_value_emit};
+use super::ResponseEvent;
+use super::closer::{Closers, safe_value_emit};
+use super::spec::{BlockSpec, Body, ContentArgs};
+use super::tool_stream::StepOutcome;
 use serde_json::{Map, Value};
 
 /// Parses JSON with optional custom string delimiters and bare keys.
-pub(in crate::response) fn parse_json(input: &str, args: &ContentArgs) -> Option<Value> {
+pub(super) fn parse_json(input: &str, args: &ContentArgs) -> Option<Value> {
     if args.string_delims.is_empty() && !args.unquoted_keys {
         return serde_json::from_str(input).ok();
     }
@@ -84,23 +85,11 @@ impl<'a> Cursor<'a> {
     }
 
     fn quoted(&mut self) -> Option<String> {
-        let bytes = self.rest().as_bytes();
-        if bytes.first() != Some(&b'"') {
+        let QuotedScan::Done(text, end) = scan_quoted(self.src, self.pos) else {
             return None;
-        }
-        let mut i = 1;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\\' => i += 2,
-                b'"' => {
-                    let text: String = serde_json::from_str(&self.rest()[..=i]).ok()?;
-                    self.pos += i + 1;
-                    return Some(text);
-                }
-                _ => i += 1,
-            }
-        }
-        None
+        };
+        self.pos = end;
+        Some(text)
     }
 
     fn key(&mut self) -> Option<String> {
@@ -206,7 +195,7 @@ impl<'a> Cursor<'a> {
 
 /// Incremental normalizer state for delimited or bare-key JSON.
 #[derive(Default)]
-pub(in crate::response) struct RelaxedState {
+pub(super) struct RelaxedState {
     stack: Vec<bool>,
     expect_key: bool,
     pending_comma: bool,
@@ -523,4 +512,137 @@ pub(super) fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
         pos += 1;
     }
     pos
+}
+
+pub(super) fn is_json_start(b: u8) -> bool {
+    matches!(
+        b,
+        b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'
+    )
+}
+
+pub(super) fn encode_tag_value(raw: &str) -> String {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(val) => serde_json::to_string(&val).unwrap_or_else(|_| json_str(raw)),
+        Err(_) => json_str(raw),
+    }
+}
+
+pub(super) fn json_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
+pub(super) fn json_escape_inner(s: &str) -> String {
+    let quoted = json_str(s);
+    quoted[1..quoted.len() - 1].to_string()
+}
+
+/// Whether `s` could still become a valid JSON value.
+pub(super) fn could_be_json_prefix(s: &str) -> bool {
+    let t = s.trim_start();
+    let Some(&first) = t.as_bytes().first() else {
+        return true;
+    };
+    match first {
+        b'{' | b'[' | b'"' => true,
+        b't' => {
+            "true".starts_with(t) || t.strip_prefix("true").is_some_and(|r| r.trim().is_empty())
+        }
+        b'f' => {
+            "false".starts_with(t) || t.strip_prefix("false").is_some_and(|r| r.trim().is_empty())
+        }
+        b'n' => {
+            "null".starts_with(t) || t.strip_prefix("null").is_some_and(|r| r.trim().is_empty())
+        }
+        b'-' | b'0'..=b'9' => is_json_number_prefix(t),
+        _ => false,
+    }
+}
+
+pub(super) enum HeaderScan {
+    Wait,
+    Fallback,
+    Ready {
+        id: Option<String>,
+        kind: String,
+        name: String,
+        args_offset: usize,
+    },
+}
+
+/// Scans a JSON wrapper object up to `"<args_key>": {`.
+pub(super) fn scan_json_header(src: &str, name_key: &str, args_key: &str) -> HeaderScan {
+    let bytes = src.as_bytes();
+    let mut pos = skip_ws(bytes, 0);
+    if pos >= bytes.len() {
+        return HeaderScan::Wait;
+    }
+    if bytes[pos] != b'{' {
+        return HeaderScan::Fallback;
+    }
+    pos += 1;
+    let mut name: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut kind = String::from("function");
+    loop {
+        pos = skip_ws(bytes, pos);
+        if pos >= bytes.len() {
+            return HeaderScan::Wait;
+        }
+        if bytes[pos] == b'}' {
+            return HeaderScan::Fallback;
+        }
+        let (key, next) = match scan_quoted(src, pos) {
+            QuotedScan::Done(s, n) => (s, n),
+            QuotedScan::Wait => return HeaderScan::Wait,
+            QuotedScan::Invalid => return HeaderScan::Fallback,
+        };
+        pos = skip_ws(bytes, next);
+        if pos >= bytes.len() {
+            return HeaderScan::Wait;
+        }
+        if bytes[pos] != b':' {
+            return HeaderScan::Fallback;
+        }
+        pos = skip_ws(bytes, pos + 1);
+        if pos >= bytes.len() {
+            return HeaderScan::Wait;
+        }
+        if key == args_key {
+            if bytes[pos] == b'{'
+                && let Some(name) = name
+            {
+                return HeaderScan::Ready {
+                    id,
+                    kind,
+                    name,
+                    args_offset: pos,
+                };
+            }
+            return HeaderScan::Fallback;
+        }
+        let (val, next) = match scan_quoted(src, pos) {
+            QuotedScan::Done(s, n) => (s, n),
+            QuotedScan::Wait => return HeaderScan::Wait,
+            QuotedScan::Invalid => return HeaderScan::Fallback,
+        };
+        if key == name_key {
+            name = Some(val);
+        } else if key == "id" {
+            id = Some(val);
+        } else if key == "type" {
+            kind = val;
+        } else {
+            return HeaderScan::Fallback;
+        }
+        pos = skip_ws(bytes, next);
+        if pos >= bytes.len() {
+            return HeaderScan::Wait;
+        }
+        if bytes[pos] == b',' {
+            pos += 1;
+        } else {
+            return HeaderScan::Fallback;
+        }
+    }
 }

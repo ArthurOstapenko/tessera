@@ -1,4 +1,4 @@
-use super::stream::stream_test::collect_calls;
+use super::stream_test::collect_calls;
 use crate::{ResponseEvent, ResponseParser};
 use serde_json::json;
 
