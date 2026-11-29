@@ -366,6 +366,42 @@ impl Engine {
         Ok(())
     }
 
+    /// Writes a slice and inline tail in one WR.
+    pub(crate) fn post_lane_raw(
+        &mut self,
+        channel: usize,
+        lane: usize,
+        from: (usize, usize),
+        total: usize,
+        slot: usize,
+    ) -> Result<(), Error> {
+        let (which, at) = from;
+        let region = &self.regions[which];
+        let c = &self.wiring.channels[channel];
+        let peer = &self.peers[c.peer as usize];
+        let link = &mut self.links[channel][lane];
+        let far = &peer.channels[c.meets][lane];
+        let lkey = unsafe { (*self.opened[link.port].mrs[which]).lkey };
+        let mut data = Sge {
+            addr: region.at(at) as u64,
+            length: total as u32,
+            lkey,
+        };
+        link.posted += 1;
+        let bits = match link.posted.is_multiple_of(32) {
+            true => ibv::SEND_SIGNALED,
+            false => 0,
+        };
+        let to = peer.regions[RECV] + slot as u64;
+        let mut write = SendWr::write(&mut data, to, far.rkeys[RECV], bits);
+        let e = unsafe { self.lib.post_send(link.qp, &mut write) };
+        if e != 0 {
+            let why = std::io::Error::from_raw_os_error(e);
+            return Err(Error::Link(format!("post to rank {}: {why}", c.peer)));
+        }
+        Ok(())
+    }
+
     /// Writes a region's bytes to the peer, then flags `seq`.
     pub(crate) fn post(
         &mut self,

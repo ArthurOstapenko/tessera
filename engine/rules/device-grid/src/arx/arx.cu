@@ -22,6 +22,7 @@ constexpr u64 MODE_SCATTER_PIECE = 3;
 constexpr u64 MODE_GATHER_PIECE = 4;
 constexpr u64 MODE_FULL_SINGLE = 5;
 constexpr u32 LANES_SINGLE_BIT = 1u << 16;
+constexpr u64 TAIL_TAG = 0x7FF5D1A900000000ull;
 
 // State buffer slots: 0=seq_dev, 1=go, 2=pub, 3=work_next, 4..8=Timing.
 constexpr u32 ST_SEQ = 0;
@@ -117,13 +118,20 @@ TESSERA_FN bool check_abort(ctl* c, u64 deadline, u32 spin) {
     return false;
 }
 
-// Polls peer flag slot for this thread.
-TESSERA_FN bool poll_my_flag(ctl* c, const u64* flag, u64 want, u32 me, u32 nr, u32 lanes,
-                             bool single_lane, u64 deadline) {
-    u32 idx = single_lane ? (threadIdx.x * lanes + ((threadIdx.x + me) % lanes)) : threadIdx.x;
-    bool active = single_lane ? (threadIdx.x < nr && threadIdx.x != me)
-                              : (threadIdx.x < nr * lanes && (threadIdx.x / lanes) != me);
-    if (!active) return true;
+TESSERA_FN bool poll_wait(ctl* c, const u64* flag, const u8* recv, u64 par, u64 tail_off, u64 want,
+                          u32 me, u32 nr, u32 lanes, bool single_lane, u64 deadline) {
+    if (single_lane) {
+        u32 peer = threadIdx.x;
+        if (peer >= nr || peer == me) return true;
+        const u64* tail = reinterpret_cast<const u64*>(recv + recv_off(par, peer, nr) + tail_off);
+        for (u32 spin = 1; prim::load_acquire_sys(tail) != (want ^ TAIL_TAG); spin++) {
+            if (check_abort(c, deadline, spin)) return false;
+            if (spin >= 4096u) prim::pause();
+        }
+        return true;
+    }
+    u32 idx = threadIdx.x;
+    if (idx >= nr * lanes || (idx / lanes) == me) return true;
     for (u32 spin = 1; prim::load_acquire_sys(flag + idx) < want; spin++) {
         if (check_abort(c, deadline, spin)) return false;
         if (spin >= 4096u) prim::pause();
@@ -131,21 +139,24 @@ TESSERA_FN bool poll_my_flag(ctl* c, const u64* flag, u64 want, u32 me, u32 nr, 
     return true;
 }
 
-// Block 0 polls NIC flags, then releases peers via `go`.
+// Block 0 polls flags or tails, then releases peers.
 TESSERA_FN bool wait_flags(ctl* c, const u64* flag, u64* state, u64 want, u32 me, u32 nr,
-                           u32 lanes, u64 timeout, bool single_lane = false) {
+                           u32 lanes, u64 timeout, bool single_lane = false,
+                           const u8* recv = nullptr, u64 par = 0ull, u64 tail_off = 0ull) {
     __shared__ int bad;
     if (prim::leader_thread()) bad = 0;
     prim::block_sync();
     u64 deadline = timeout != 0ull ? prim::clock_ticks() + timeout : 0ull;
     if (prim::blocks() == 1u) {
-        if (!poll_my_flag(c, flag, want, me, nr, lanes, single_lane, deadline)) atomicExch(&bad, 1);
+        if (!poll_wait(c, flag, recv, par, tail_off, want, me, nr, lanes, single_lane, deadline))
+            atomicExch(&bad, 1);
         prim::block_sync();
         if (prim::leader_thread()) prim::timing_mark(timing_of(state));
         return bad == 0;
     }
     if (prim::leader_block()) {
-        if (!poll_my_flag(c, flag, want, me, nr, lanes, single_lane, deadline)) atomicExch(&bad, 1);
+        if (!poll_wait(c, flag, recv, par, tail_off, want, me, nr, lanes, single_lane, deadline))
+            atomicExch(&bad, 1);
         if (prim::leader_thread()) {
             for (u32 spin = 1; prim::load_acquire_gpu64(state + ST_PUB) < want; spin++) {
                 if (check_abort(c, deadline, spin)) { atomicExch(&bad, 1); break; }
@@ -155,22 +166,17 @@ TESSERA_FN bool wait_flags(ctl* c, const u64* flag, u64* state, u64 want, u32 me
         prim::block_sync();
         if (prim::leader_thread()) {
             prim::timing_mark(timing_of(state));
-            prim::store_release_gpu64(state + ST_GO, bad != 0 ? (want | FAULT_BIT) : want);
+            prim::store_release_sys(state + ST_GO, bad != 0 ? (want | FAULT_BIT) : want);
         }
         return bad == 0;
     }
     if (prim::leader_thread()) {
         for (u32 spin = 1;; spin++) {
-            u64 g = prim::load_acquire_gpu64(state + ST_GO);
+            u64 g = prim::load_acquire_sys(state + ST_GO);
             if ((g & ~FAULT_BIT) >= want) { if ((g & FAULT_BIT) != 0ull) bad = 1; break; }
             if (check_abort(c, deadline, spin)) { bad = 1; break; }
             if (spin >= 4096u) prim::pause();
         }
-    }
-    prim::block_sync();
-    // System-scope reads order recv after NIC writes.
-    if (bad == 0 && !poll_my_flag(c, flag, want, me, nr, lanes, single_lane, deadline)) {
-        atomicExch(&bad, 1);
     }
     prim::block_sync();
     return bad == 0;
@@ -498,10 +504,11 @@ TESSERA_FN void one_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* sta
     const u8* recv = reinterpret_cast<const u8*>(recv_p);
     ctl* c = reinterpret_cast<ctl*>(ctl_p);
     u64 bytes = stage_in<W>(reinterpret_cast<const float*>(from_p), mine, n);
+    u64 tail_off = (bytes + 7ull) & ~7ull;
     u64 op = single_lane ? MODE_FULL_SINGLE : MODE_FULL;
     publish_piece(c, blocks, state, BLK_ONE, op, seq, PIECES - 1u, 0ull, 0ull, bytes);
     if (!wait_flags(c, reinterpret_cast<const u64*>(flag_p), state, flag_of(seq, PIECES - 1u), me,
-                    nr, lanes, timeout, single_lane))
+                    nr, lanes, timeout, single_lane, recv, par, tail_off))
         return;
     reduce_range<W>(mine, recv, par, reinterpret_cast<float*>(to_p), n, me, nr);
     finish_seq(blocks, state, seq);

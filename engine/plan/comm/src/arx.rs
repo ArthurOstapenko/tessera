@@ -3,9 +3,10 @@
 use crate::fabric::Fabric;
 use crate::pace::{Pace, Spinning, Step};
 use crate::pin::Pinning;
+use crate::pin_cpu;
 use crate::verbs::{Engine, Region};
 use crate::{Error, Transport};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -29,6 +30,8 @@ const WORK_WORDS: usize = 7;
 const MODE_SCATTER_PIECE: u64 = 3;
 /// Single-lane full send op for small mesh collectives.
 const MODE_FULL_SINGLE: u64 = 5;
+/// Non-canonical NaN prefix tagging inline RDMA tail words.
+const TAIL_TAG: u64 = 0x7FF5_D1A9_0000_0000;
 
 /// Flag value encoding matching arx.cu (`seq * 16 + piece + 1`).
 const FLAG_STRIDE: u64 = 16;
@@ -99,9 +102,14 @@ impl ArxLink {
         let ctl = engine.regions[3].base as *const AtomicU64;
         let fault = Arc::new(Mutex::new(None));
         let shared = Arc::clone(&fault);
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_tx = Arc::clone(&ready);
         let thread = thread::Builder::new()
             .name(format!("arx-proxy-{rank}"))
-            .spawn(move || run_proxy(engine, shared))?;
+            .spawn(move || run_proxy(engine, shared, ready_tx))?;
+        while !ready.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
         Ok(Self {
             mem,
             ctl,
@@ -158,7 +166,9 @@ fn record_fault(engine: &Engine, fault: &Mutex<Option<String>>, err: Error) {
     engine.regions[3].word(CTL_ERR).store(1, Ordering::Release);
 }
 
-fn run_proxy(mut engine: Engine, fault: Arc<Mutex<Option<String>>>) {
+fn run_proxy(mut engine: Engine, fault: Arc<Mutex<Option<String>>>, ready: Arc<AtomicBool>) {
+    let _ = pin_cpu::isolate_current_thread();
+    ready.store(true, Ordering::Release);
     if let Err(err) = proxy_loop(&mut engine, Spinning::default()) {
         record_fault(&engine, &fault, err);
     }
@@ -186,13 +196,20 @@ fn post_work(
     let rank = engine.rank;
     let slot = engine.slot(par, rank) + lo;
     let flag = flag_val(seq, piece);
+    let send_base = par * SEND_BYTES + lo;
+    let tail_off = (len + 7) & !7;
+    if op == MODE_FULL_SINGLE {
+        engine.regions[0]
+            .word((send_base + tail_off) / 8)
+            .store(flag ^ TAIL_TAG, Ordering::Release);
+    }
     let count = sends.len();
     for k in 0..count {
         let c = sends[(k + rank as usize) % count];
         let peer = engine.wiring.channels[c].peer as usize;
         if op == MODE_FULL_SINGLE {
             let lane = (rank as usize + peer) % engine.lanes;
-            engine.post_lane(c, lane, (0, par * SEND_BYTES + lo), len, slot, rank, flag)?;
+            engine.post_lane_raw(c, lane, (0, send_base), tail_off + 8, slot)?;
         } else {
             let src = match op == MODE_SCATTER_PIECE {
                 true => peer * slice + lo,

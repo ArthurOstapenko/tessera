@@ -7,6 +7,9 @@ mod link;
 mod memory;
 mod pace;
 mod pin;
+mod pin_cpu;
+#[cfg(test)]
+mod pin_cpu_test;
 mod shared;
 mod shm;
 #[cfg(test)]

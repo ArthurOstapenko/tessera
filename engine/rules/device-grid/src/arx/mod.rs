@@ -16,8 +16,8 @@ const SELF_COPY: &str = include_str!("self_copy.cuh");
 const THREADS: u32 = 256;
 /// Byte threshold switching from one-shot to two-shot RS/AG.
 const TWO_SHOT_BYTES: usize = 256 << 10;
-/// Single-lane threshold for small one-shot mesh sums.
-const SINGLE_LANE_BYTES: usize = 32 << 10;
+/// Single-lane inline-tail threshold for small one-shot mesh sums.
+const SINGLE_LANE_BYTES: usize = 128 << 10;
 /// Single-CTA threshold for tiny one-shot sums.
 const SINGLE_CTA_BYTES: usize = 16 << 10;
 /// Flag bit in `lanes` arg selecting single-lane small-message send.
@@ -221,7 +221,7 @@ where
         let mut args = self.base_args();
         args.u64(from).u64(to).u32(n);
         let wbytes = wire_bytes(wire, n as usize);
-        let single = !two && self.mem.mesh && self.mem.lanes > 1 && wbytes <= SINGLE_LANE_BYTES;
+        let single = !two && self.mem.mesh && wbytes <= SINGLE_LANE_BYTES;
         let lanes = if single {
             self.mem.lanes | LANES_SINGLE_BIT
         } else {
