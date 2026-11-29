@@ -3,7 +3,7 @@
 // Linking the crates registers their rules.
 use tessera_rules as _;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
 use std::time::Instant;
 use tessera_engine_hooks::{Head, context_bucket, row_bucket, stored_device};
@@ -184,6 +184,8 @@ pub struct Engine {
     ring_chunk: usize,
     /// Rows a pending verify can promote, if any.
     verified: Option<usize>,
+    /// Cached headless-vs-head preference keyed without Context.
+    head_pref: HashMap<(usize, usize, Wants, Wants, u64), bool>,
     /// Takes each finished profile in place of printing it.
     profiled: Option<Box<dyn FnMut(Ranks) + Send>>,
 }
@@ -455,6 +457,7 @@ impl Engine {
             stateful,
             ring_chunk,
             verified: None,
+            head_pref: HashMap::new(),
             profiled: None,
         })
     }
@@ -608,7 +611,7 @@ impl Engine {
     pub fn fill(&mut self, rows: &[Row]) -> Result<(), Error> {
         let tokens = Wants::role(&self.graph, self.full, Role::Tokens);
         // A whole-step kernel declines a step without the head.
-        if self.steps(rows, &[], Wants::NONE)? > self.steps(rows, &ends(rows), tokens)? {
+        if self.prefer_head(rows, &ends(rows), Wants::NONE, tokens, false)? {
             return self.last(rows).map(drop);
         }
         self.run(rows, &[], Head::Full(None), Wants::NONE)?;

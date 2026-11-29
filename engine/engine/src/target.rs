@@ -18,6 +18,11 @@ const CAN_OFF: u8 = 1;
 const CAN_ON: u8 = 2;
 const PREF_ON: u8 = 4;
 
+/// Fast-path consensus votes when cached preference avoids double lowering.
+const FAST_OFF: u8 = 1;
+const FAST_ON: u8 = 2;
+const NEED_BOTH: u8 = 3;
+
 /// Coordinates `(headless, with_head)` plan selection across ranks before launch.
 fn decide_plan(
     control: Option<&mut (dyn Transport + '_)>,
@@ -57,19 +62,85 @@ impl Engine {
         Ok((ids, taps.expect("taps were asked for")))
     }
 
+    pub(crate) fn fill_wants(&self) -> Wants {
+        match self.taps.is_some() {
+            true => Wants::role(&self.graph, self.full, Role::Taps),
+            false => Wants::NONE,
+        }
+    }
+
+    pub(crate) fn head_pref_key(
+        &self,
+        rows: &[Row],
+        picks: &[u32],
+        headless: Wants,
+        with_head: Wants,
+    ) -> (usize, usize, Wants, Wants, u64) {
+        (
+            tessera_engine_hooks::row_bucket(rows.len()),
+            tessera_engine_hooks::row_bucket(picks.len()),
+            headless,
+            with_head,
+            self.device.generation(),
+        )
+    }
+
     /// Whether all ranks should run `with_head` instead of `headless`.
-    fn prefer_head(
+    pub(crate) fn prefer_head(
         &mut self,
         rows: &[Row],
         last: &[u32],
         headless: Wants,
         with_head: Wants,
+        sync: bool,
     ) -> Result<bool, Error> {
+        let key = self.head_pref_key(rows, last, headless, with_head);
+        let (mut off, mut on, fast) = match self.head_pref.get(&key).copied() {
+            Some(false) => {
+                let r = self.steps(rows, &[], headless);
+                let v = if r.is_ok() { FAST_OFF } else { NEED_BOTH };
+                (Some(r), None, v)
+            }
+            Some(true) => {
+                let r = self.steps(rows, last, with_head);
+                let v = if r.is_ok() { FAST_ON } else { NEED_BOTH };
+                (None, Some(r), v)
+            }
+            None => (None, None, NEED_BOTH),
+        };
+        let agreed = match self.control.as_mut().filter(|_| sync) {
+            Some(c) => {
+                let vs = c
+                    .exchange(&[fast])
+                    .map_err(RunError::from)?
+                    .iter()
+                    .map(|p| (p.len() == 1).then(|| p[0]))
+                    .collect::<Option<Vec<u8>>>()
+                    .unwrap_or_default();
+                (!vs.is_empty() && vs.iter().all(|&v| v == FAST_OFF))
+                    .then_some(false)
+                    .or_else(|| {
+                        (!vs.is_empty() && vs.iter().all(|&v| v == FAST_ON)).then_some(true)
+                    })
+            }
+            None => (fast == FAST_OFF)
+                .then_some(false)
+                .or((fast == FAST_ON).then_some(true)),
+        };
+        if let Some(pref) = agreed {
+            return Ok(pref);
+        }
         // Probe both plans before voting across ranks.
-        let off = self.steps(rows, &[], headless);
-        let on = self.steps(rows, last, with_head);
-        let ctl = self.control.as_mut().map(|c| c.as_mut());
-        decide_plan(ctl, off, on)
+        let off = off
+            .take()
+            .unwrap_or_else(|| self.steps(rows, &[], headless));
+        let on = on
+            .take()
+            .unwrap_or_else(|| self.steps(rows, last, with_head));
+        let ctl = self.control.as_mut().filter(|_| sync).map(|c| c.as_mut());
+        let pref = decide_plan(ctl, off, on)?;
+        self.head_pref.insert(key, pref);
+        Ok(pref)
     }
 
     /// Local launch picking the last row with taps.
@@ -282,13 +353,14 @@ impl Hooks for Engine {
 
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error> {
         self.check_rows(rows)?;
-        let tokens = Wants::role(&self.graph, self.full, Role::Tokens);
+        let headless = self.fill_wants();
+        let with_head = self.wants_full();
         let last = [rows.len() as u32 - 1];
-        if self.prefer_head(rows, &last, Wants::NONE, tokens)? {
-            self.launch_local(rows, &last, Head::Full(None), false, false)?;
+        if self.prefer_head(rows, &last, headless, with_head, true)? {
+            self.launch_local(rows, &last, Head::Full(None), self.taps.is_some(), false)?;
             return Ok(());
         }
-        self.run_local(rows, &[], Head::Full(None), Wants::NONE, false)?;
+        self.run_local(rows, &[], Head::Full(None), headless, false)?;
         self.report();
         Ok(())
     }
@@ -299,7 +371,7 @@ impl Hooks for Engine {
         let wants = Wants::role(&self.graph, self.full, Role::Taps);
         let both = Wants::roles(&self.graph, self.full, &[Role::Tokens, Role::Taps]);
         let last = [rows.len() as u32 - 1];
-        if self.prefer_head(rows, &last, wants, both)? {
+        if self.prefer_head(rows, &last, wants, both, true)? {
             let (_, buf) = self.launch_local(rows, &last, Head::Full(None), true, false)?;
             return Ok(buf.expect("taps were asked for"));
         }

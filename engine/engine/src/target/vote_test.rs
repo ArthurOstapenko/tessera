@@ -95,3 +95,36 @@ fn ranked_taps_plans() {
     assert!(out0 == out1 && matches!(err0, Some(Error::Run(Re::OutputsDisagree))));
     assert!(matches!(err1, Some(Error::Lower(Le::FavoredUnused(_)))));
 }
+
+#[test]
+fn cached_prefill_plans() {
+    let mut cfg = mla::Config::deepseek_small();
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 1024);
+    cfg.stack.taps = vec![mtp::tap_layer(&cfg)];
+    let g = mla::stepper::<mla::Moe>(&cfg);
+    let w: Vec<_> = weights(&g, &mut Noise(11))
+        .into_iter()
+        .map(Weight::Floats)
+        .collect();
+    let mut e = Engine::open(g, 1024, &Recipe::default(), &Settings::default()).unwrap();
+    e.load(&w).unwrap();
+    e.warm(4, true).unwrap();
+    let warmed = e.plans.len();
+    let span = |base: u32| -> Vec<Row> {
+        (0..4)
+            .map(|i| Row {
+                slot: 0,
+                token: i + 1,
+                position: base + i,
+            })
+            .collect()
+    };
+    // Warmed Context=256 reuses Taps for fill and taps.
+    e.fill_local(&span(0)).unwrap();
+    let _ = e.step_taps_only(&span(4)).unwrap();
+    assert_eq!(e.plans.len(), warmed);
+    // Next Context=512 bucket lowers one plan, not two.
+    e.fill_local(&span(256)).unwrap();
+    let _ = e.step_taps_only(&span(260)).unwrap();
+    assert_eq!(e.plans.len(), warmed + 1);
+}

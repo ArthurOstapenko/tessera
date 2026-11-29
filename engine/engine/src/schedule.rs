@@ -231,7 +231,7 @@ impl Engine {
         rows.min(self.context).max(1)
     }
 
-    fn wants_full(&self) -> Wants {
+    pub(crate) fn wants_full(&self) -> Wants {
         match self.taps.is_some() {
             true => Wants::roles(&self.graph, self.full, &[Role::Tokens, Role::Taps]),
             false => Wants::role(&self.graph, self.full, Role::Tokens),
@@ -272,11 +272,14 @@ impl Engine {
             crate::probe::sample_at(rows, prefill, self.slots, self.context, context);
         let wants = self.wants_full();
         self.replan_for(&sample, &picks, wants)?;
-        if prefill
-            && sample.len() > 1
-            && self.steps(&sample, &[], Wants::NONE)? <= self.steps(&sample, &picks, wants)?
-        {
-            self.replan_for(&sample, &[], Wants::NONE)?;
+        if prefill && sample.len() > 1 {
+            let headless = self.fill_wants();
+            let pref = self.steps(&sample, &[], headless)? > self.steps(&sample, &picks, wants)?;
+            let key = self.head_pref_key(&sample, &picks, headless, wants);
+            self.head_pref.insert(key, pref);
+            if !pref {
+                self.replan_for(&sample, &[], headless)?;
+            }
         }
         Ok(())
     }
