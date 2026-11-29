@@ -1,4 +1,4 @@
-use super::route::{argv, brief, prompt, schema, tools};
+use super::route::{argv, brief, knobs, prompt, schema, tools};
 use crate::source::{CATALOG, Origin, catalog, split};
 use serde_json::json;
 
@@ -34,7 +34,8 @@ fn picks_become_commands() {
     let given: Vec<String> = args.iter().map(String::from).collect();
     let origin = split(&given).ok().and_then(|(origin, _)| origin);
     assert!(matches!(origin, Some(Origin::Builtin("flux2-klein"))));
-    let hub = json!({ "tool": "serve", "hub": "qwen 27b" });
+    let hub = json!({ "tool": "serve", "hub": "qwen 27b", "knobs": { "profile": "1" } });
+    assert_eq!(knobs(&hub), [("profile".to_string(), "1".to_string())]);
     let args = argv(&hub, &catalog, found)
         .ok()
         .flatten()

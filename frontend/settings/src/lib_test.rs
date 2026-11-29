@@ -37,4 +37,13 @@ fn reads_variables() {
             key_file: std::path::PathBuf::from("/tmp/attic.key"),
         })
     );
+    // Knobs replace the settings until an empty list restores them.
+    let set = |k: &str, v: &str| crate::knobs(&[(k.to_string(), v.to_string())]);
+    assert!(set("profile", "dynamic").is_ok());
+    assert!(crate::read().asks.is_some());
+    assert!(set("profile", "lots").is_err());
+    assert!(set("lanes", "4").is_err());
+    assert!(crate::knobs(&[]).is_ok());
+    assert!(crate::read().asks.is_none());
+    assert_eq!(crate::read().host_lanes, 8);
 }

@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::sync::RwLock;
 use tessera_engine::{Asks, Attic, Backend, Memory, Pick, Reads, Settings};
 
 /// The `TESSERA_` variables.
@@ -40,6 +41,39 @@ struct Env {
     split_rows: Option<usize>,
     /// Minimum batch rows for row ownership, or `0`.
     own_rows: Option<usize>,
+}
+
+/// A variable a request may set for one command.
+pub struct Knob {
+    /// The `Env` field, so `TESSERA_` plus this in capitals.
+    pub name: &'static str,
+    /// The knob's effect, for the model that picks commands.
+    pub about: &'static str,
+    /// A JSON schema `pattern` that values must match.
+    pub pattern: &'static str,
+    /// Whether `read` takes a value.
+    pub takes: fn(&str) -> bool,
+}
+
+/// The variables a request may set.
+pub const KNOBS: [Knob; 2] = [
+    Knob {
+        name: "profile",
+        about: "a count times kernels, one report per that many launches. dynamic times requests that ask",
+        pattern: "^([1-9][0-9]{0,8}|dynamic)$",
+        takes: |v| v == "dynamic" || v.parse::<u32>().is_ok_and(|n| n > 0),
+    },
+    Knob {
+        name: "allow_weight_streaming",
+        about: "true lets weights page from the host when the model does not fit",
+        pattern: "^true$",
+        takes: |v| v == "true",
+    },
+];
+
+/// The `TESSERA_` name of knob `name`.
+pub fn knob_var(name: &str) -> String {
+    format!("TESSERA_{}", name.to_ascii_uppercase())
 }
 
 /// Every environment variable `read` accepts, sorted.
@@ -88,10 +122,45 @@ pub fn env_vars() -> Vec<String> {
     vars
 }
 
+/// The settings for `read`, filled on the first call.
+static CURRENT: RwLock<Option<Settings>> = RwLock::new(None);
+
+/// `TESSERA_` variables, with any knobs over them.
+pub fn read() -> Settings {
+    if let Some(current) = CURRENT.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return current.clone();
+    }
+    let mut current = CURRENT.write().unwrap_or_else(|e| e.into_inner());
+    current.get_or_insert_with(|| parse(&[])).clone()
+}
+
+/// Sets knobs over the environment. `[]` clears all knobs.
+pub fn knobs(knobs: &[(String, String)]) -> Result<(), String> {
+    for (name, value) in knobs {
+        let Some(knob) = KNOBS.iter().find(|k| k.name == name) else {
+            return Err(format!("{name} is not a knob"));
+        };
+        if !(knob.takes)(value) {
+            return Err(format!(
+                "{}={value} does not match the knob pattern",
+                knob_var(name)
+            ));
+        }
+    }
+    let settings = parse(knobs);
+    *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = Some(settings);
+    Ok(())
+}
+
 /// Reads `TESSERA_` variables. Bad values panic, empty ones are unset.
 #[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
-pub fn read() -> Settings {
-    let set = std::env::vars().filter(|(_, v)| !v.is_empty());
+fn parse(knobs: &[(String, String)]) -> Settings {
+    let mut set: Vec<(String, String)> = std::env::vars().filter(|(_, v)| !v.is_empty()).collect();
+    for (name, value) in knobs {
+        let var = knob_var(name);
+        set.retain(|(k, _)| *k != var);
+        set.push((var, value.clone()));
+    }
     let env: Env = envy::prefixed("TESSERA_")
         .from_iter(set)
         .unwrap_or_else(|e| panic!("TESSERA_ environment: {e}"));

@@ -5,6 +5,7 @@ use crate::source::{self, Source, Stop, kind};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal};
 use tessera_chat::{FunctionCall, Message, ToolCall};
+use tessera_frontend_settings::{KNOBS, knob_var};
 use tessera_recipe::Recipe;
 use tessera_serve::{Model, Slot};
 use tessera_tasks::api::Format;
@@ -76,12 +77,25 @@ pub fn schema(catalog: &[Recipe], tools: &[&Entry]) -> Value {
     json!({ "anyOf": branches })
 }
 
-/// Tool `t`, its model under `key`, and its arguments.
+/// The optional `knobs` object, with a value pattern per knob.
+fn knobs_schema() -> Value {
+    let mut props = Map::new();
+    for k in &KNOBS {
+        props.insert(
+            k.name.into(),
+            json!({ "type": "string", "pattern": k.pattern }),
+        );
+    }
+    json!({ "type": "object", "properties": props, "additionalProperties": false })
+}
+
+/// Tool `t`, its model under `key`, knobs, and its arguments.
 fn branch(t: &Entry, key: &str, model: Value) -> Value {
     let mut schema = (t.schema)();
     let mut props = Map::new();
     props.insert("tool".into(), json!({ "enum": [t.name] }));
     props.insert(key.into(), model);
+    props.insert("knobs".into(), knobs_schema());
     if let Value::Object(args) = schema["properties"].take() {
         props.extend(args);
     }
@@ -143,6 +157,10 @@ pub fn prompt(catalog: &[Recipe], tools: &[&Entry], request: &str) -> String {
     out += "model is a name from this list. For any other model, hub holds the words\n";
     out += "the request uses for it, and tesserax finds it on Hugging Face.\n";
     out += "A request for a kind of model, such as an image model, takes model.\n";
+    out += "knobs is optional. Set a knob only when the request asks for it:\n";
+    for k in &KNOBS {
+        out += &format!("- {}: {}\n", k.name, k.about);
+    }
     out += "Request: what is the capital of France?\n{\"tool\":\"reply\"}\n";
     for t in tools {
         let (asked, pick) = example(catalog, t);
@@ -151,6 +169,11 @@ pub fn prompt(catalog: &[Recipe], tools: &[&Entry], request: &str) -> String {
     if let Some(serve) = tools.iter().find(|t| t.kind == Some("generate")) {
         let pick = json!({ "tool": serve.name, "hub": HUB_EXAMPLE.1 });
         out += &format!("Request: {}\n{pick}\n", HUB_EXAMPLE.0);
+        let (_, mut pick) = example(catalog, serve);
+        if let Some(model) = pick["model"].as_str().map(str::to_string) {
+            pick["knobs"] = json!({ "profile": "1" });
+            out += &format!("Request: profile the {model} boot\n{pick}\n");
+        }
     }
     out + &format!("Request: {request}\n")
 }
@@ -208,12 +231,25 @@ pub fn argv(
     };
     out.extend(tool.words());
     let mut args = pick.as_object().cloned().unwrap_or_default();
-    for key in ["tool", "model", "hub"] {
+    for key in ["tool", "model", "hub", "knobs"] {
         args.remove(key);
     }
     let args = (tool.tool_args)(&Value::Object(args));
     out.extend(args.map_err(|e| Stop::Failed(format!("the model picked {pick}: {e}")))?);
     Ok(Some(out))
+}
+
+/// The knobs in `pick`, as names and values.
+pub fn knobs(pick: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(Value::Object(set)) = pick.get("knobs") {
+        for (name, value) in set {
+            if let Some(value) = value.as_str() {
+                out.push((name.clone(), value.to_string()));
+            }
+        }
+    }
+    out
 }
 
 /// Answers `words`, or runs the task the default model picks.
@@ -291,16 +327,20 @@ impl Session {
         let name = pick.get("tool").and_then(Value::as_str).unwrap_or_default();
         let entry = ENTRIES.iter().find(|e| e.name == name);
         let entry = entry.ok_or_else(|| Stop::Failed(format!("the model picked {pick}")))?;
-        if !confirm(args, self.yes)? {
+        let knobs = knobs(pick);
+        if !confirm(&knobs, args, self.yes)? {
             return Ok(false);
         }
         if entry.stays {
-            return replace(args).map(|()| true);
+            return replace(&knobs, args).map(|()| true);
         }
         let (origin, words) = source::split(args)?;
         let rest = words.get(entry.words().len()..).unwrap_or_default();
         let mut out = Both::default();
-        let result = match (entry.call)(origin, rest, &mut out) {
+        tessera_frontend_settings::knobs(&knobs).map_err(Stop::Failed)?;
+        let called = (entry.call)(origin, rest, &mut out);
+        tessera_frontend_settings::knobs(&[]).map_err(Stop::Failed)?;
+        let result = match called {
             Ok(()) => out.collect.value(),
             Err(e) => json!({ "error": describe(&e) }),
         };
@@ -437,14 +477,19 @@ fn pick(model: &Model, max_tokens: Option<usize>, request: &str) -> Result<Value
     Ok(serde_json::from_str(json.trim()).unwrap_or_else(|_| json!({ "tool": "reply" })))
 }
 
-/// Shows `args`, then asks on a terminal unless `yes`.
-fn confirm(args: &[String], yes: bool) -> Result<bool, Stop> {
+/// Shows the command, then asks on a terminal unless `yes`.
+fn confirm(knobs: &[(String, String)], args: &[String], yes: bool) -> Result<bool, Stop> {
     let quoted = |a: &String| match a.contains(' ') {
         true => format!("{a:?}"),
         false => a.clone(),
     };
-    let shown: Vec<String> = args.iter().map(quoted).collect();
-    eprintln!("tesserax: the model picked `tesserax {}`", shown.join(" "));
+    let mut shown: Vec<String> = knobs
+        .iter()
+        .map(|(k, v)| format!("{}={v}", knob_var(k)))
+        .collect();
+    shown.push("tesserax".into());
+    shown.extend(args.iter().map(quoted));
+    eprintln!("tesserax: the model picked `{}`", shown.join(" "));
     let stdin = std::io::stdin();
     if yes || !stdin.is_terminal() {
         return Ok(true);
@@ -460,21 +505,25 @@ fn confirm(args: &[String], yes: bool) -> Result<bool, Stop> {
 
 /// Replaces this process with tesserax `args` to free the model.
 #[cfg(unix)]
-fn replace(args: &[String]) -> Result<(), Stop> {
+fn replace(knobs: &[(String, String)], args: &[String]) -> Result<(), Stop> {
     use std::os::unix::process::CommandExt;
+    Err(Stop::Failed(command(knobs, args)?.exec().to_string()))
+}
+
+/// Tesserax with `args`, and `knobs` in its environment.
+fn command(knobs: &[(String, String)], args: &[String]) -> Result<std::process::Command, Stop> {
     let exe = std::env::current_exe().map_err(|e| Stop::Failed(e.to_string()))?;
-    Err(Stop::Failed(
-        std::process::Command::new(exe)
-            .args(args)
-            .exec()
-            .to_string(),
-    ))
+    let mut command = std::process::Command::new(exe);
+    command.args(args);
+    for (name, value) in knobs {
+        command.env(knob_var(name), value);
+    }
+    Ok(command)
 }
 
 #[cfg(not(unix))]
-fn replace(args: &[String]) -> Result<(), Stop> {
-    let exe = std::env::current_exe().map_err(|e| Stop::Failed(e.to_string()))?;
-    let status = std::process::Command::new(exe).args(args).status();
+fn replace(knobs: &[(String, String)], args: &[String]) -> Result<(), Stop> {
+    let status = command(knobs, args)?.status();
     let status = status.map_err(|e| Stop::Failed(e.to_string()))?;
     match status.success() {
         true => Ok(()),
