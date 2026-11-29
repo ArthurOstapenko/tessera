@@ -29,11 +29,13 @@ static __device__ __forceinline__ float fg_dot4(u32 h0, u32 h1, uint2 xh) {
 }
 
 static __device__ __forceinline__ void fg_stage_chunk(u32 x_h[512], const trellis::x_t* x,
-                                                      u32 base) {
-    float4 xv = trellis::load_x4(x + base + (threadIdx.x << 2));
-    u32 p0 = trellis::f32x2_to_f16x2(xv.x, xv.y);
-    u32 p1 = trellis::f32x2_to_f16x2(xv.z, xv.w);
-    *reinterpret_cast<uint2*>(x_h + (threadIdx.x << 1)) = make_uint2(p0, p1);
+                                                      u32 base, u32 threads = 256u) {
+    if (threadIdx.x < threads) {
+        float4 xv = trellis::load_x4(x + base + (threadIdx.x << 2));
+        u32 p0 = trellis::f32x2_to_f16x2(xv.x, xv.y);
+        u32 p1 = trellis::f32x2_to_f16x2(xv.z, xv.w);
+        *reinterpret_cast<uint2*>(x_h + (threadIdx.x << 1)) = make_uint2(p0, p1);
+    }
     prim::block_sync();
 }
 
@@ -96,6 +98,19 @@ extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) voi
     }
 }
 
+static __device__ __forceinline__ float fg_mxfp8_dot(float acc, const u32* sm_u32, const u8* sm_u8,
+                                                     uint2 xq, u32 step, u32 lane) {
+    u32 b_off = ((step << 2) + (lane >> 3)) * 33u;
+    u32 eb = sm_u8[b_off];
+    float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb << 23));
+    u32 qw = fg_unaligned_u32(sm_u32, b_off + 1u + ((lane & 7u) << 2));
+    u32 h0, h1;
+    u16 q0 = static_cast<u16>(qw), q1 = static_cast<u16>(qw >> 16);
+    asm("{.reg .b16 t; mov.b16 t, %1; cvt.rn.f16x2.e4m3x2 %0, t;}" : "=r"(h0) : "h"(q0));
+    asm("{.reg .b16 t; mov.b16 t, %1; cvt.rn.f16x2.e4m3x2 %0, t;}" : "=r"(h1) : "h"(q1));
+    return fmaf(sc, fg_dot4(h0, h1, xq), acc);
+}
+
 // Streaming chunk-tiled MXFP8 or 2-row INT4_G32 decode GEMV.
 template <bool INT4>
 __device__ __forceinline__ void fg_gemv_blk(const trellis::x_t* x, const u8* w, trellis::y_t* out,
@@ -149,15 +164,7 @@ __device__ __forceinline__ void fg_gemv_blk(const trellis::x_t* x, const u8* w, 
             for (u32 step = 0u; step < 8u; step++) {
                 uint2 xq = *reinterpret_cast<const uint2*>(x_h + (((step << 7) + (lane << 2)) >> 1));
                 if constexpr (!INT4) {
-                    u32 b_off = ((step << 2) + (lane >> 3)) * 33u;
-                    u32 eb = sm_u8[b_off];
-                    float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb << 23));
-                    u32 qw = fg_unaligned_u32(sm_u32, b_off + 1u + ((lane & 7u) << 2));
-                    u32 h0, h1;
-                    u16 q0 = static_cast<u16>(qw), q1 = static_cast<u16>(qw >> 16);
-                    asm("{.reg .b16 t; mov.b16 t, %1; cvt.rn.f16x2.e4m3x2 %0, t;}" : "=r"(h0) : "h"(q0));
-                    asm("{.reg .b16 t; mov.b16 t, %1; cvt.rn.f16x2.e4m3x2 %0, t;}" : "=r"(h1) : "h"(q1));
-                    acc0 = fmaf(sc, fg_dot4(h0, h1, xq), acc0);
+                    acc0 = fg_mxfp8_dot(acc0, sm_u32, sm_u8, xq, step, lane);
                 } else {
                     u32 b0 = ((step << 2) + (lane >> 3)) * 18u, b1 = 576u + b0;
                     u32 q_off = 2u + ((lane & 7u) << 1);
@@ -176,6 +183,22 @@ __device__ __forceinline__ void fg_gemv_blk(const trellis::x_t* x, const u8* w, 
             }
         }
         prim::block_sync();
+    }
+    if constexpr (!INT4) {
+        if ((k & 512u) != 0u) {
+            fg_stage_chunk(x_h, x, chunks << 10, 128u);
+            if (live) {
+                const u8* p = w0 + u64(chunks) * 1056ull;
+                *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = fg_ld_nc4(p + (lane << 4));
+                if (lane == 0u) *reinterpret_cast<uint4*>(sm_u32 + 128u) = fg_ld_nc4(p + 512u);
+                __syncwarp();
+#pragma unroll
+                for (u32 step = 0u; step < 4u; step++) {
+                    uint2 xq = *reinterpret_cast<const uint2*>(x_h + (((step << 7) + (lane << 2)) >> 1));
+                    acc0 = fg_mxfp8_dot(acc0, sm_u32, sm_u8, xq, step, lane);
+                }
+            }
+        }
     }
     if (live) {
         float s0 = fg_warp_sum(acc0);

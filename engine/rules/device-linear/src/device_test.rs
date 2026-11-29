@@ -374,7 +374,7 @@ fn lowering_report_diagnostics() {
     assert!(r.has_fallbacks());
     let msg = r.format(10);
     assert!(msg.contains("fast_gemv"), "{msg}");
-    assert!(msg.contains("k=768 is not a multiple of 1024"), "{msg}");
+    assert!(msg.contains("k=768 is not a multiple of 512"), "{msg}");
     let warn = r.warning("--explain-lowering").expect("warning");
     assert!(
         warn.contains("warning: lowering fell off fast path"),

@@ -247,7 +247,7 @@ fn gemv_load(k: &FastGemv, _: usize) -> Option<Load> {
         k.form,
         [k.n, k.k],
         [spec.groups, k.warps * 32],
-        if k.rocm { trips.max(1.0) } else { trips },
+        trips.max(1.0),
         spec.trip,
         [if k.x_bf16 { 2 } else { 4 }, if k.y_bf16 { 2 } else { 4 }],
     )?;
@@ -312,9 +312,9 @@ fn cuda_kind(
         // A part trip leaves warp lanes idle: lanes is faster.
         "bf16" if k.is_multiple_of(8) => return None,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
-        "mxfp8" if mode == 0 && k.is_multiple_of(1024) => GemvKind::Mxfp8,
+        "mxfp8" if mode == 0 && k.is_multiple_of(512) => GemvKind::Mxfp8,
         "mxfp8" if mode != 0 => return None,
-        "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 1024 for mxfp8"))),
+        "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 512 for mxfp8"))),
         "int4_g32" if mode == 0 && k.is_multiple_of(1024) && n.is_multiple_of(2) => GemvKind::Int4,
         "int4_g32" if mode != 0 => return None,
         "int4_g32" if !k.is_multiple_of(1024) => {
