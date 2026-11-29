@@ -1,19 +1,9 @@
 use crate::Error;
-use crate::device::Runner;
-use crate::grid::{Grid, Item, KeptDesc, Layout};
 use crate::overrides::{LaunchOverride, Overrides, apply_launch, set_flattener};
-use crate::run::{Outcome, Run};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use tessera_engine_settings::{ByBackend, Settings};
+use crate::run::Outcome;
+use tessera_engine_settings::ByBackend;
 use tessera_gpukit::backend::Backend;
-use tessera_gpukit::device::{Caches, Device, KernelStats};
-use tessera_gpukit::launch::{KernelArgs, Launch};
-use tessera_gpukit::platform::Platform;
-use tessera_gpukit::{Error as GpuError, Limits};
-use tessera_lower::{
-    Kernel, KernelRef, Launch as Call, Needs, Plan, Resident, Shape, Slot, Source, Step,
-};
+use tessera_lower::{Kernel, KernelRef, Launch as Call, Shape, Slot, Source, Step};
 
 fn check(files: &mut Overrides<(String, Vec<String>)>) -> Option<Outcome> {
     let compile = |text: &str, flags: &[&str]| match text.contains("bad") {
@@ -164,330 +154,42 @@ fn sidecar_and_flattener_work() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[derive(Default)]
-struct DispatchState {
-    next_ptr: u64,
-    bufs: HashMap<u64, Vec<u8>>,
-    compiled: Vec<(String, Vec<String>)>,
-    attrs_asked: Vec<(u32, u32)>,
-    launched: Vec<(u32, u32, u32, u32)>,
-}
-
-#[derive(Clone)]
-struct DispatchDev(Arc<Mutex<DispatchState>>);
-
-#[derive(Clone)]
-struct DispatchKernel;
-
-impl Device for DispatchDev {
-    const BACKEND: Backend = Backend::Cuda;
-    type Kernel = DispatchKernel;
-    type Graph = ();
-
-    fn compile(&self, _source: &str, entry: &str) -> Result<DispatchKernel, GpuError> {
-        self.0
-            .lock()
-            .unwrap()
-            .compiled
-            .push((entry.into(), Vec::new()));
-        Ok(DispatchKernel)
-    }
-    fn compile_with(
-        &self,
-        _source: &str,
-        entry: &str,
-        flags: &[&str],
-    ) -> Result<DispatchKernel, GpuError> {
-        self.0.lock().unwrap().compiled.push((
-            entry.into(),
-            flags.iter().map(|s| (*s).to_string()).collect(),
-        ));
-        Ok(DispatchKernel)
-    }
-    fn resident(&self, _: &DispatchKernel, threads: u32, shared: u32) -> Result<u32, GpuError> {
-        self.0.lock().unwrap().attrs_asked.push((threads, shared));
-        Ok(2)
-    }
-    fn stats(&self, _: &DispatchKernel) -> Option<KernelStats> {
-        Some(KernelStats {
-            regs: 32,
-            shared_bytes: 0,
-            local_bytes: 0,
-            max_threads: 512,
-        })
-    }
-    fn open() -> Result<Self, GpuError> {
-        Ok(Self(Arc::new(Mutex::new(DispatchState::default()))))
-    }
-    fn error(msg: String) -> GpuError {
-        GpuError::Cuda(msg)
-    }
-    fn caches() -> &'static Caches<Self> {
-        static CACHE: Caches<DispatchDev> = Caches::new();
-        &CACHE
-    }
-    fn name(&self) -> String {
-        "dispatch".into()
-    }
-    fn platform(&self) -> Platform {
-        Platform::assumed(Limits::assumed())
-    }
-    fn graphs(&self) -> bool {
-        false
-    }
-    fn finish(&self) -> Result<Option<f64>, GpuError> {
-        Ok(None)
-    }
-    fn alloc(&self, size: usize) -> Result<u64, GpuError> {
-        let mut s = self.0.lock().unwrap();
-        let ptr = s.next_ptr.max(0x1000);
-        s.next_ptr = ptr + size.max(64) as u64;
-        s.bufs.insert(ptr, vec![0; size]);
-        Ok(ptr)
-    }
-    fn free(&self, ptr: u64) {
-        self.0.lock().unwrap().bufs.remove(&ptr);
-    }
-    fn zero(&self, ptr: u64, len: usize) -> Result<(), GpuError> {
-        self.0.lock().unwrap().bufs.get_mut(&ptr).unwrap()[..len].fill(0);
-        Ok(())
-    }
-    fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), GpuError> {
-        self.0.lock().unwrap().bufs.get_mut(&ptr).unwrap()[..bytes.len()].copy_from_slice(bytes);
-        Ok(())
-    }
-    fn download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), GpuError> {
-        bytes.copy_from_slice(&self.0.lock().unwrap().bufs[&ptr][..bytes.len()]);
-        Ok(())
-    }
-    fn capture<E: From<GpuError>>(&self, record: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
-        record()
-    }
-    fn replay(&self, _: &()) -> Result<(), GpuError> {
-        Ok(())
-    }
-}
-
-impl Launch for DispatchDev {
-    type Kernel = DispatchKernel;
-
-    fn launch(
-        &self,
-        _: &DispatchKernel,
-        grid: (u32, u32, u32),
-        block: (u32, u32, u32),
-        shared: u32,
-        _: &mut KernelArgs,
-    ) -> Result<(), GpuError> {
-        self.0
-            .lock()
-            .unwrap()
-            .launched
-            .push((grid.0, grid.1, block.0, shared));
-        Ok(())
-    }
-}
-
 #[derive(Debug)]
-struct TestKernel {
-    entry: &'static str,
-    body: &'static str,
-    resident: Option<Resident>,
-}
+struct BodyKernel(&'static str);
 
-impl Kernel for TestKernel {
+impl Kernel for BodyKernel {
     fn name(&self) -> &'static str {
-        self.entry
+        "same"
     }
     fn source(&self) -> Source {
         Source::Fixed {
-            text: ByBackend::from_fn(|_| self.body),
-            entry: self.entry,
+            text: ByBackend::from_fn(|_| self.0),
+            entry: "same",
         }
     }
-    fn launches(&self, step: &Step) -> Vec<Call> {
-        vec![Call {
-            args: vec![step.read(0), step.out()],
-            shape: Shape::Grid {
-                across: 2,
-                down: 1,
-                threads: 32,
-            },
-        }]
+    fn launches(&self, _: &Step) -> Vec<Call> {
+        Vec::new()
     }
-    fn needs(&self) -> Needs {
-        Needs::text()
-    }
-    fn resident(&self) -> Option<Resident> {
-        self.resident.clone()
-    }
-}
-
-type ReplacedLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
-
-struct MockGrid {
-    launches: Arc<Mutex<usize>>,
-    replaced: ReplacedLog,
-}
-
-impl Grid for MockGrid {
-    fn open(&mut self, _: &KernelRef, _: Layout) -> Result<(), Error> {
-        Ok(())
-    }
-    fn launch(
-        &mut self,
-        _: &KernelRef,
-        _: &[Item],
-        _: &[KeptDesc],
-        _: &[u32],
-    ) -> Result<(), Error> {
-        *self.launches.lock().unwrap() += 1;
-        Ok(())
-    }
-    fn replace(&mut self, entry: &str, source: Option<String>) {
-        self.replaced
-            .lock()
-            .unwrap()
-            .push((entry.to_string(), source));
-    }
-}
-
-fn single_step_with(entry: &'static str, body: &'static str, resident: Option<Resident>) -> Plan {
-    let slot_in = Slot::floats(0, 16);
-    let slot_out = Slot::floats(1, 16);
-    Plan {
-        id: Plan::fresh(),
-        zones: vec![0, 0],
-        buffers: vec![64, 64],
-        inputs: vec![slot_in],
-        steps: vec![Step {
-            zone: 0,
-            reads: vec![slot_in],
-            write: slot_out,
-            also: Vec::new(),
-            covers: Vec::new(),
-            kernel: KernelRef::new(TestKernel {
-                entry,
-                body,
-                resident,
-            }),
-            rule: "test",
-            site: None,
-            lane: 0,
-            table: None,
-            index_table: None,
-        }],
-        ..Plan::default()
-    }
-}
-
-fn single_step_plan(entry: &'static str, resident: Option<Resident>) -> Plan {
-    single_step_with(entry, "__global__ void k() {}", resident)
-}
-
-#[test]
-fn launch_override_dispatch_resident() {
-    let dir = tessera_testkit::scratch(&format!("overrides-dispatch-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let settings = Settings {
-        kernels: Some(dir.clone()),
-        ..Settings::default()
-    };
-
-    // Non-resident launch.toml updates compile flags, attrs, and actual grid dispatch.
-    let plan = single_step_plan("disp_k", None);
-    let mut runner = Runner::<DispatchDev>::new(plan, &settings).unwrap();
-    let state = tessera_gpukit::device::cached_context::<DispatchDev>()
-        .unwrap()
-        .0
-        .clone();
-    state.lock().unwrap().launched.clear();
-    runner.submit(0..1).unwrap();
-    assert_eq!(state.lock().unwrap().launched, vec![(2, 1, 32, 0)]);
-
-    std::fs::write(
-        dir.join("disp_k.launch.toml"),
-        "threads = 64\ndynamic_shared = 2048\nnvrtc_flags = [\"-DMY_OPT=1\"]\n",
-    )
-    .unwrap();
-    state.lock().unwrap().compiled.clear();
-    state.lock().unwrap().attrs_asked.clear();
-    state.lock().unwrap().launched.clear();
-    let reloads = runner.refresh().unwrap();
-    assert_eq!(reloads.len(), 1);
-    assert_eq!(reloads[0].outcome, Outcome::Loaded);
-    assert!(
-        state
-            .lock()
-            .unwrap()
-            .compiled
-            .contains(&("disp_k".into(), vec!["-DMY_OPT=1".into()]))
-    );
-    assert_eq!(state.lock().unwrap().attrs_asked.last(), Some(&(64, 2048)));
-    runner.submit(0..1).unwrap();
-    assert_eq!(state.lock().unwrap().launched, vec![(2, 1, 64, 2048)]);
-
-    // Resident step rejects launch.toml explicitly and dispatches via Grid.
-    let rdir = dir.join("res");
-    std::fs::create_dir_all(&rdir).unwrap();
-    let rsettings = Settings {
-        kernels: Some(rdir.clone()),
-        ..Settings::default()
-    };
-    let rplan = single_step_plan(
-        "res_k",
-        Some(Resident {
-            threads: 128,
-            shared: 1024,
-            scratch: 0,
-            lanes: Vec::new(),
-        }),
-    );
-    let mut rrunner = Runner::<DispatchDev>::new(rplan, &rsettings).unwrap();
-    let launches = Arc::new(Mutex::new(0usize));
-    let replaced = Arc::new(Mutex::new(Vec::new()));
-    rrunner
-        .persist(Box::new(MockGrid {
-            launches: launches.clone(),
-            replaced: replaced.clone(),
-        }))
-        .unwrap();
-    std::fs::write(rdir.join("res_k.launch.toml"), "threads = 64\n").unwrap();
-    let rreloads = rrunner.refresh().unwrap();
-    assert_eq!(rreloads.len(), 1);
-    match &rreloads[0].outcome {
-        Outcome::Failed(why) => assert!(why.contains("resident"), "{why}"),
-        other => panic!("expected resident launch override rejection, got {other:?}"),
-    }
-    rrunner.submit(0..1).unwrap();
-    assert_eq!(*launches.lock().unwrap(), 1);
-
-    // Removing launch.toml and editing source reloads resident kernel cleanly.
-    std::fs::remove_file(rdir.join("res_k.launch.toml")).unwrap();
-    std::fs::write(
-        rdir.join("res_k.cu"),
-        "__global__ void res_k() { /* v2 */ }",
-    )
-    .unwrap();
-    let ok = rrunner.refresh().unwrap();
-    assert_eq!(ok.len(), 1);
-    assert_eq!(ok[0].outcome, Outcome::Loaded);
-    assert!(
-        replaced
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(e, s)| e == "res_k" && s.as_deref().is_some_and(|t| t.contains("v2")))
-    );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn cache_key_hash() {
     let mut cache = crate::kernels::Kernels::<usize>::default();
     let mut count = 0usize;
-    let step = |body| single_step_with("same", body, None).steps.pop().unwrap();
+    let slot = Slot::floats(0, 16);
+    let step = |body| Step {
+        zone: 0,
+        reads: vec![slot],
+        write: slot,
+        also: Vec::new(),
+        covers: Vec::new(),
+        kernel: KernelRef::new(BodyKernel(body)),
+        rule: "test",
+        site: None,
+        lane: 0,
+        table: None,
+        index_table: None,
+    };
     let mut compile = |body| {
         cache
             .get(

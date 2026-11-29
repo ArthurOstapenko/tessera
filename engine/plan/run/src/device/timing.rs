@@ -9,13 +9,25 @@ use crate::overrides::{self, Pending, Ready};
 use crate::profile::Marks;
 use crate::rank::Sum;
 use crate::run::{Reload, Run};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::time::Instant;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Step;
+
+struct PreparedMarks<K> {
+    steps: HashMap<usize, (String, K)>,
+    ledger: Option<u64>,
+}
+
+struct WalkState {
+    stamped: bool,
+    waited: Vec<f64>,
+    owners: Vec<Option<usize>>,
+    marks: Vec<(String, Marks)>,
+}
 
 impl<D: Device> Runner<D> {
     pub(super) fn override_launch(&self, step: usize) -> Option<&overrides::LaunchOverride> {
@@ -94,33 +106,137 @@ impl<D: Device> Drop for Runner<D> {
 }
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
-    /// Each step's seconds by waiting, or `None` when stamped.
-    pub(super) fn walk(&self, steps: Range<usize>) -> Result<Option<Vec<f64>>, Error> {
+    /// Compiles and binds marked steps before profiled execution.
+    fn prepare_step_marks(
+        &mut self,
+        steps: &Range<usize>,
+        sums: &mut Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<PreparedMarks<<D as Device>::Kernel>, Error> {
+        let mut out = PreparedMarks {
+            steps: HashMap::new(),
+            ledger: None,
+        };
+        if !self.has_marked_step(steps) {
+            return Ok(out);
+        }
+        if let Some(grid) = sums.as_deref_mut() {
+            grid.pause()?;
+        }
+        for i in steps.clone() {
+            if !self.step_marked[i] {
+                continue;
+            }
+            let (entry, text, over) = self.step_source(i);
+            let flags = over
+                .as_ref()
+                .map_or_else(Vec::new, overrides::LaunchOverride::flags);
+            let prepared = marks::prepare_marked(
+                self.ctx,
+                &mut self.marked,
+                &mut self.ledger,
+                &entry,
+                &text,
+                &flags,
+            )?;
+            if let Some((kernel, ptr)) = prepared {
+                out.ledger = Some(ptr);
+                out.steps.insert(i, (entry, kernel));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Runs a marked step and gathers its `TS_MARK()` regions.
+    fn walk_marked(
+        &self,
+        step: usize,
+        seq: usize,
+        (entry, kernel): &(String, <D as Device>::Kernel),
+        ptr: u64,
+        state: &mut WalkState,
+    ) -> Result<(), Error> {
+        let launches = self.base.launches(step)?;
+        if launches.is_empty() {
+            return Ok(());
+        }
+        self.open();
+        let base_shared = self.base.plan.steps[step].kernel.needs().dynamic_shared as u32;
+        for launch in &launches {
+            self.ctx.zero(ptr, marks::COUNTS)?;
+            if state.stamped {
+                self.ctx.stamp()?;
+                state.owners.push(None);
+            }
+            let start = Instant::now();
+            let (shape, shared) =
+                overrides::apply_launch(launch.shape, base_shared, self.override_launch(step));
+            let mut args = self.bound(&launch.args)?;
+            self.ctx.programmatic(false);
+            self.fire(kernel, shape, shared, &mut args).map_err(|e| {
+                let name = self.base.plan.steps[step].kernel.name().to_string();
+                Error::Launch(step, name, Box::new(e))
+            })?;
+            if state.stamped {
+                self.ctx.stamp()?;
+                state.owners.push(Some(seq));
+            }
+            let clocked = self.ctx.finish()?;
+            if !state.stamped {
+                state.waited[seq] += clocked.unwrap_or_else(|| start.elapsed().as_secs_f64());
+            }
+            let mut found = Marks::default();
+            marks::collect(self.ctx, ptr, &mut found)?;
+            state.marks.push((entry.clone(), found));
+        }
+        if state.stamped {
+            self.ctx.stamp()?;
+            state.owners.push(None);
+        }
+        Ok(())
+    }
+
+    /// Walks `steps`, timing each step and gathering step marks.
+    fn walk(
+        &self,
+        steps: Range<usize>,
+        prepared: &PreparedMarks<<D as Device>::Kernel>,
+    ) -> Result<WalkState, Error> {
+        let order = self.base.plan.sequence(steps);
         let stamped = self.ctx.stamp()?;
-        let mut waited = Vec::new();
-        for (i, step) in self.base.plan.sequence(steps) {
+        let mut state = WalkState {
+            stamped,
+            waited: vec![0.0; order.len()],
+            owners: Vec::with_capacity(order.len()),
+            marks: Vec::new(),
+        };
+        for (seq, (i, step)) in order.into_iter().enumerate() {
             let start = Instant::now();
             let Some(i) = i else {
                 self.stage(step, None)?;
-                self.clock(stamped, start, &mut waited)?;
+                self.clock(start, seq, &mut state)?;
                 continue;
             };
+            if let (Some(mark), Some(ptr)) = (prepared.steps.get(&i), prepared.ledger) {
+                self.walk_marked(i, seq, mark, ptr, &mut state)?;
+                continue;
+            }
             for launch in self.base.launches(i)? {
                 self.launch(i, &launch)?;
             }
-            self.clock(stamped, start, &mut waited)?;
+            self.clock(start, seq, &mut state)?;
         }
-        Ok((!stamped).then_some(waited))
+        Ok(state)
     }
 
     /// Ends one step's time: a stamp, else a wait.
-    fn clock(&self, stamped: bool, start: Instant, waited: &mut Vec<f64>) -> Result<(), Error> {
-        if stamped {
+    fn clock(&self, start: Instant, seq: usize, state: &mut WalkState) -> Result<(), Error> {
+        if state.stamped {
             self.ctx.stamp()?;
+            state.owners.push(Some(seq));
             return Ok(());
         }
         let clocked = self.ctx.finish()?;
-        waited.push(clocked.unwrap_or_else(|| start.elapsed().as_secs_f64()));
+        state.waited[seq] = clocked.unwrap_or_else(|| start.elapsed().as_secs_f64());
         Ok(())
     }
 
@@ -161,26 +277,50 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .map_or_else(Vec::new, |g| g.take_marks())
     }
 
-    /// Times each step by device stamps, else by waiting.
-    pub(super) fn profiled(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.close()?;
-        let walked = self.walk(steps.clone());
-        let (waited, stamps) = self.opened(walked)?;
-        let base = &mut self.base;
-        if let Some(p) = base.profile.as_mut() {
-            let order = base.plan.sequence(steps);
-            for ((i, step), s) in order.into_iter().zip(waited.unwrap_or(stamps)) {
-                let attr = i.and_then(|i| self.attrs.get(i).copied().flatten());
-                p.step_with(step, s, 1, attr);
-            }
-        }
-        for (entry, found) in self.grid_marks() {
+    /// Records collected `TS_MARK()` regions into the active profile.
+    fn record_marks(&mut self, taken: Vec<(String, Marks)>) {
+        for (entry, found) in taken {
             for region in &found.regions {
                 let (middle, _) = region.spread();
                 let label = format!("mark {entry}: L{}-L{}", region.from, region.to);
                 self.note(&label, middle);
             }
         }
+    }
+
+    /// Times each step by device stamps, else by waiting.
+    pub(super) fn profiled(
+        &mut self,
+        steps: Range<usize>,
+        mut sums: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), Error> {
+        let prepared = self.prepare_step_marks(&steps, &mut sums)?;
+        self.close()?;
+        let walked = self.walk(steps.clone(), &prepared);
+        let (state, stamps) = self.opened(walked)?;
+        let times = match state.stamped {
+            true => {
+                let mut sum = vec![0.0; state.waited.len()];
+                for (owner, s) in state.owners.into_iter().zip(stamps) {
+                    if let Some(seq) = owner {
+                        sum[seq] += s;
+                    }
+                }
+                sum
+            }
+            false => state.waited,
+        };
+        let base = &mut self.base;
+        if let Some(p) = base.profile.as_mut() {
+            let order = base.plan.sequence(steps);
+            for ((i, step), s) in order.into_iter().zip(times) {
+                let attr = i.and_then(|i| self.attrs.get(i).copied().flatten());
+                p.step_with(step, s, 1, attr);
+            }
+        }
+        self.record_marks(state.marks);
+        let grid = self.grid_marks();
+        self.record_marks(grid);
         Ok(())
     }
 
@@ -388,6 +528,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
         }
         if changed {
+            self.flush_stamps()?;
             // Recorded launches and eager kernels must finish before unload.
             if self.graphs.is_empty() && self.evicted.is_empty() {
                 if let Err(e) = self.ctx.finish() {
@@ -397,6 +538,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             } else {
                 self.clear_graphs()?;
             }
+            self.marked.clear();
         }
         let files = self.overrides.as_mut().expect("checked above");
         let mut reloads = Vec::new();

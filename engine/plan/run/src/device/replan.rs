@@ -32,6 +32,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             uses: std::mem::take(&mut self.uses),
             waits: std::mem::take(&mut self.waits),
             resident: std::mem::take(&mut self.resident),
+            planned_marked: std::mem::take(&mut self.planned_marked),
             attrs: std::mem::take(&mut self.attrs),
             range_dims: std::mem::take(&mut self.range_dims),
         };
@@ -47,6 +48,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.uses = cached.uses;
         self.waits = cached.waits;
         self.resident = cached.resident;
+        self.planned_marked = cached.planned_marked;
         self.attrs = cached.attrs;
         self.range_dims = cached.range_dims;
     }
@@ -177,6 +179,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .iter()
             .map(|s| s.kernel.resident().is_some())
             .collect();
+        let can_mark = tessera_codegen::Dialect::of(D::BACKEND) != tessera_codegen::Dialect::Metal;
+        let mut planned_marked = Vec::with_capacity(plan.steps.len());
+        for (i, step) in plan.steps.iter().enumerate() {
+            let marked = can_mark
+                && !resident[i]
+                && kernels::fixed_text(&step.kernel.source(), D::BACKEND)
+                    .is_some_and(|(text, _)| text.contains("TS_MARK"));
+            planned_marked.push(marked);
+        }
         let mut kernels = Vec::with_capacity(plan.steps.len());
         let mut waits = Vec::with_capacity(plan.steps.len());
         for step in &plan.steps {
@@ -200,6 +211,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.kernels = kernels;
         self.waits = waits;
         self.resident = resident;
+        self.planned_marked = planned_marked;
         self.index(plan);
         self.apply();
         self.read_attrs(plan);

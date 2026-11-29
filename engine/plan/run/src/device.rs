@@ -44,7 +44,7 @@ pub(crate) struct Runner<D: Device> {
     /// Each step's place in `entries`.
     uses: Vec<usize>,
     /// Kernels compiled with marks, by their marked text.
-    marked: HashMap<String, D::Kernel>,
+    marked: HashMap<String, Option<D::Kernel>>,
     /// Where marked kernels write, made on first use.
     ledger: Option<DeviceBuffer<D>>,
     /// In-graph GPU clock accumulators, made on first profiled graph.
@@ -75,6 +75,10 @@ pub(crate) struct Runner<D: Device> {
     grid: RefCell<Option<Box<dyn Grid>>>,
     /// Which steps a persistent grid runs.
     resident: Vec<bool>,
+    /// Which planned steps carry `TS_MARK()` on this backend.
+    planned_marked: Vec<bool>,
+    /// Which active steps carry `TS_MARK()` after overrides.
+    step_marked: Vec<bool>,
     /// Compiled resource counts and occupancy for each step.
     attrs: Vec<Option<KernelAttrs>>,
     /// Runtime dims read by each cached step range.
@@ -156,6 +160,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             gated: Cell::new(0),
             grid: RefCell::new(None),
             resident: Vec::new(),
+            planned_marked: Vec::new(),
+            step_marked: Vec::new(),
             attrs: Vec::new(),
             range_dims: HashMap::new(),
             log_attrs: settings.profile.is_some() || settings.kernels.is_some(),
@@ -283,14 +289,41 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.ctx.finish().map(|_| ()).map_err(Into::into)
     }
 
+    /// Whether any step in `steps` has active `TS_MARK()` calls.
+    pub(super) fn has_marked_step(&self, steps: &Range<usize>) -> bool {
+        self.step_marked
+            .get(steps.clone())
+            .is_some_and(|s| s.contains(&true))
+    }
+
+    /// Entry name, active source text, and launch override for `step`.
+    pub(super) fn step_source(
+        &self,
+        step: usize,
+    ) -> (String, String, Option<overrides::LaunchOverride>) {
+        let source = self.base.plan.steps[step].kernel.source();
+        let entry = overrides::entry(&source).to_string();
+        let over = self
+            .overrides
+            .as_ref()
+            .and_then(|f| f.launch(&entry))
+            .cloned();
+        let loaded = self.overrides.as_ref().and_then(|f| f.text(&entry));
+        let planned = || overrides::text(&self.base.plan.steps[step], D::BACKEND);
+        let text = loaded.map_or_else(planned, str::to_string);
+        (entry, text, over)
+    }
+
     /// Whether `steps` can record into one device graph.
     pub(crate) fn can_record(&self, steps: &Range<usize>) -> bool {
         // Skip Metal graphs when profiling or paging.
         let metal_skip =
             D::BACKEND == Backend::Metal && (self.base.profile.is_some() || self.pager.is_some());
+        let marked_skip = self.base.profile.is_some() && self.has_marked_step(steps);
         self.launching.graphs
             && self.ctx.graphs()
             && !metal_skip
+            && !marked_skip
             && !self.resident[steps.clone()].contains(&true)
             && self.base.plan.id != 0
     }
@@ -330,7 +363,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         if !self.can_record(&steps) {
             if profiled {
-                self.profiled(steps)?;
+                self.flush_stamps()?;
+                self.profiled(steps, sums)?;
                 self.maintain_pager(wait, end)?;
                 return Ok((None, None));
             }
@@ -456,17 +490,28 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
 
     /// Gives each step its file's kernel, else the plan's.
     fn apply(&mut self) {
+        self.step_marked.clone_from(&self.planned_marked);
         let Some(files) = &self.overrides else {
             return;
         };
+        let can_mark = Dialect::of(D::BACKEND) != Dialect::Metal;
         for (i, kernel) in self.kernels.iter_mut().enumerate() {
             let entry = &self.entries[self.uses[i]].0;
             *kernel = files.kernel(entry).unwrap_or(&self.planned[i]).clone();
+            if can_mark
+                && !self.resident[i]
+                && let Some(text) = files.text(entry)
+            {
+                self.step_marked[i] = text.contains("TS_MARK");
+            }
         }
     }
 
     /// Rereads changed files before a launch, pausing `sum` if needed.
-    fn reread_with(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> {
+    pub(crate) fn reread_with(
+        &mut self,
+        sum: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), Error> {
         let found = self.reload_with(sum)?;
         for reload in &found {
             kernels::log_reload(reload, &self.entries, &self.attrs);
@@ -642,19 +687,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         if self.resident[step] {
             return self.resident_marks(step);
         }
-        let source = self.base.plan.steps[step].kernel.source();
-        let entry = overrides::entry(&source).to_string();
-        let over = self
-            .overrides
-            .as_ref()
-            .and_then(|f| f.launch(&entry))
-            .cloned();
+        let (entry, text, over) = self.step_source(step);
         let flags = over
             .as_ref()
             .map_or_else(Vec::new, overrides::LaunchOverride::flags);
-        let loaded = self.overrides.as_ref().and_then(|f| f.text(&entry));
-        let planned = || overrides::text(&self.base.plan.steps[step], D::BACKEND);
-        let text = loaded.map_or_else(planned, str::to_string);
         let launches = self.base.launches(step)?;
         let args: Result<Vec<_>, _> = launches.iter().map(|l| self.bound(&l.args)).collect();
         let mut args = args?;

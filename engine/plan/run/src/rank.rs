@@ -117,6 +117,7 @@ impl From<Error> for Capture {
 /// A device runner that captures crossing steps in one graph.
 pub(crate) trait RankRun: Run {
     fn can_graph(&self, steps: Range<usize>) -> bool;
+    fn refresh_with(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error>;
     fn replan_with(
         &mut self,
         plan: &Plan,
@@ -136,6 +137,10 @@ pub(crate) trait RankRun: Run {
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RankRun for crate::device::Runner<D> {
     fn can_graph(&self, steps: Range<usize>) -> bool {
         self.can_record(&steps)
+    }
+
+    fn refresh_with(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> {
+        self.reread_with(sum)
     }
 
     fn replan_with(
@@ -369,6 +374,7 @@ impl<T: Transport> Rank<T> {
         let Inner::Device(dev) = &mut self.runner else {
             return Ok(false);
         };
+        dev.refresh_with(self.grid.as_deref_mut())?;
         if !dev.can_graph(steps.clone()) {
             return Ok(false);
         }
@@ -436,9 +442,7 @@ impl<T: Transport> Rank<T> {
 
     /// Runs a plain span, pausing the grid on cold capture.
     fn run_span(&mut self, span: Range<usize>, wait: bool) -> Result<(), Error> {
-        if self.base().profile.is_none()
-            && let (Inner::Device(dev), Some(grid)) = (&mut self.runner, self.grid.as_deref_mut())
-        {
+        if let (Inner::Device(dev), Some(grid)) = (&mut self.runner, self.grid.as_deref_mut()) {
             return dev.run_with(span, wait, false, grid).map(|_| ());
         }
         match wait {

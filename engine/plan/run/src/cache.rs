@@ -59,6 +59,7 @@ pub(crate) struct Prepared<K> {
     pub(crate) uses: Vec<usize>,
     pub(crate) waits: Vec<bool>,
     pub(crate) resident: Vec<bool>,
+    pub(crate) planned_marked: Vec<bool>,
     pub(crate) attrs: Vec<Option<KernelAttrs>>,
     pub(crate) range_dims: HashMap<(usize, usize), Vec<DimName>>,
 }

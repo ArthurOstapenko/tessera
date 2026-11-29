@@ -1,298 +1,33 @@
-//! Occupancy attrs, scoped GraphKeys, targeted invalidation, overrides, caching and sizer.
+//! Occupancy attrs, scoped GraphKeys, targeted invalidation, overrides, caching and marks.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+mod common;
+
+use common::{CountTransport, TinyDevice, graphed, lock_ctx, settings, step_of};
+use std::collections::VecDeque;
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use tessera_codegen::ir::Body;
-use tessera_engine_comm::{Error as CommError, Transport};
-use tessera_engine_settings::{Backend, ByBackend, Memory, Settings};
-use tessera_gpukit::device::{
-    Caches, Device, KernelAttrs, KernelStats, cached_context, cached_prefixed, cached_source,
-};
-use tessera_gpukit::launch::{Bound, KernelArgs, Launch};
-use tessera_gpukit::{Error as GpuError, Limits, Platform};
+use tessera_engine_settings::ByBackend;
+use tessera_gpukit::device::{Device, KernelAttrs, cached_prefixed, cached_source};
 use tessera_graph::DimName::{self, Context};
 use tessera_lower::kernels::AllReduce;
 use tessera_lower::{
-    Arg, COMMIT, Extent, Kernel, KernelRef, Launch as Call, Launching, Needs, Plan, Resident,
-    Shape, Slot, Source, Step,
+    Arg, COMMIT, Extent, Kernel, KernelRef, Launch as Call, Needs, Plan, Resident, Shape, Slot,
+    Source, Step,
 };
 use tessera_mem::DType;
 use tessera_run::testing::{device, host};
-use tessera_run::{Error as RunError, Grid, Item, KeptDesc, Layout, Rank, Run, Sum, sizer};
-
-#[derive(Default)]
-struct MockState {
-    events: Vec<String>,
-    fail_alloc: Option<usize>,
-    fail_finish: usize,
-    grid_running: bool,
-    attr_calls: Vec<(u32, u32)>,
-    recording: Option<Vec<u64>>,
-    mem: HashMap<u64, Vec<u8>>,
-    next_ptr: u64,
-    modules: HashSet<u64>,
-    next_mod: u64,
-    allocs: usize,
-    frees: usize,
-    compiles: usize,
-    captures: usize,
-    replays: usize,
-}
-
-#[derive(Clone)]
-struct TinyDevice(Arc<Mutex<MockState>>);
-
-struct TinyModule {
-    state: Arc<Mutex<MockState>>,
-    id: u64,
-}
-
-impl Drop for TinyModule {
-    fn drop(&mut self) {
-        let mut s = self.state.lock().unwrap();
-        assert!(!s.grid_running, "dropped module while grid ran");
-        assert!(s.modules.remove(&self.id), "double module drop {}", self.id);
-        s.events.push(format!("drop_module:{}", self.id));
-    }
-}
-
-#[derive(Clone)]
-struct TinyKernel(Arc<TinyModule>);
-
-struct TinyGraph {
-    state: Arc<Mutex<MockState>>,
-    ptrs: Vec<u64>,
-}
-
-impl Drop for TinyGraph {
-    fn drop(&mut self) {
-        let mut s = self.state.lock().unwrap();
-        assert!(!s.grid_running, "dropped graph while grid ran");
-        let first = self.ptrs.first().copied().unwrap_or(0);
-        s.events.push(format!("drop_graph:{first:#x}"));
-    }
-}
-
-impl MockState {
-    fn alloc_buf(&mut self, size: usize) -> Result<u64, GpuError> {
-        assert!(!self.grid_running, "alloc while grid ran");
-        if let Some(left) = self.fail_alloc {
-            if left == 0 {
-                self.fail_alloc = None;
-                self.events.push("alloc_err".into());
-                return Err(GpuError::Cuda("oom".into()));
-            }
-            self.fail_alloc = Some(left - 1);
-        }
-        let ptr = self.next_ptr;
-        self.next_ptr += (size.max(4096) as u64).next_multiple_of(4096) + 4096;
-        self.mem.insert(ptr, vec![0u8; size.max(1)]);
-        self.allocs += 1;
-        self.events.push(format!("alloc:{ptr:#x}"));
-        Ok(ptr)
-    }
-
-    fn span_mut(&mut self, ptr: u64, len: usize) -> &mut [u8] {
-        for (&base, buf) in &mut self.mem {
-            if ptr >= base && (ptr - base) as usize + len <= buf.len() {
-                let off = (ptr - base) as usize;
-                return &mut buf[off..off + len];
-            }
-        }
-        panic!("access outside live buffer at {ptr:#x} len {len}");
-    }
-
-    fn free_buf(&mut self, ptr: u64) {
-        assert!(!self.grid_running, "free while grid ran");
-        assert!(self.mem.remove(&ptr).is_some(), "double free {ptr:#x}");
-        self.frees += 1;
-        self.events.push(format!("free:{ptr:#x}"));
-    }
-
-    fn finish_stream(&mut self) -> Result<Option<f64>, GpuError> {
-        if self.fail_finish > 0 {
-            self.fail_finish -= 1;
-            self.events.push("finish_err".into());
-            return Err(GpuError::Cuda("finish failed".into()));
-        }
-        self.events.push("finish_ok".into());
-        Ok(None)
-    }
-
-    fn compile_module(&mut self) -> u64 {
-        assert!(!self.grid_running, "compile while grid ran");
-        self.compiles += 1;
-        self.next_mod += 1;
-        self.modules.insert(self.next_mod);
-        self.next_mod
-    }
-
-    fn occupancy(&mut self, threads: u32, shared: u32) -> u32 {
-        self.attr_calls.push((threads, shared));
-        let total = 1024u32.saturating_add(shared);
-        (98_304 / total.max(1)).clamp(1, 6)
-    }
-
-    fn check_replay(&mut self, ptrs: &[u64]) {
-        for &ptr in ptrs {
-            let live = self
-                .mem
-                .iter()
-                .any(|(&b, m)| ptr >= b && ptr < b + m.len() as u64);
-            assert!(live, "replayed stale pointer {ptr:#x}");
-        }
-        self.replays += 1;
-    }
-}
-
-impl TinyDevice {
-    fn state(&self) -> MutexGuard<'_, MockState> {
-        self.0.lock().unwrap()
-    }
-
-    fn reset(&self) {
-        let mut s = self.state();
-        (s.allocs, s.frees, s.compiles, s.captures, s.replays) = (0, 0, 0, 0, 0);
-        (s.recording, s.grid_running, s.fail_alloc, s.fail_finish) = (None, false, None, 0);
-        s.attr_calls.clear();
-        s.events.clear();
-    }
-
-    fn take_events(&self) -> Vec<String> {
-        std::mem::take(&mut self.state().events)
-    }
-
-    fn stats_snapshot(&self) -> (usize, usize, usize, usize, usize) {
-        let s = self.state();
-        (s.allocs, s.frees, s.compiles, s.captures, s.replays)
-    }
-}
-
-impl Launch for TinyDevice {
-    type Kernel = TinyKernel;
-
-    fn launch(
-        &self,
-        kernel: &TinyKernel,
-        _: (u32, u32, u32),
-        _: (u32, u32, u32),
-        _: u32,
-        args: &mut KernelArgs,
-    ) -> Result<(), GpuError> {
-        let mut s = self.state();
-        assert!(s.modules.contains(&kernel.0.id), "launched unloaded module");
-        if let Some(rec) = &mut s.recording {
-            rec.extend(args.bound().filter_map(|b| match b {
-                Bound::Pointer(p) => Some(p),
-                Bound::Bytes(_) => None,
-            }));
-        }
-        Ok(())
-    }
-}
-
-impl Device for TinyDevice {
-    type Kernel = TinyKernel;
-    type Graph = TinyGraph;
-    const BACKEND: Backend = Backend::Cuda;
-
-    fn compile(&self, _: &str, _: &str) -> Result<TinyKernel, GpuError> {
-        let id = self.state().compile_module();
-        Ok(TinyKernel(Arc::new(TinyModule {
-            state: self.0.clone(),
-            id,
-        })))
-    }
-    fn resident(&self, _: &TinyKernel, threads: u32, shared: u32) -> Result<u32, GpuError> {
-        Ok(self.state().occupancy(threads, shared))
-    }
-    fn stats(&self, _: &TinyKernel) -> Option<KernelStats> {
-        Some(KernelStats {
-            regs: 32,
-            shared_bytes: 1024,
-            local_bytes: 0,
-            max_threads: 512,
-        })
-    }
-    fn replay(&self, graph: &TinyGraph) -> Result<(), GpuError> {
-        self.state().check_replay(&graph.ptrs);
-        Ok(())
-    }
-    fn capture<E: From<GpuError>>(
-        &self,
-        record: impl FnOnce() -> Result<(), E>,
-    ) -> Result<TinyGraph, E> {
-        {
-            let mut s = self.state();
-            assert!(!s.grid_running, "capture while grid ran");
-            s.recording = Some(Vec::new());
-        }
-        let res = record();
-        let mut s = self.state();
-        let ptrs = s.recording.take().unwrap_or_default();
-        res?;
-        s.captures += 1;
-        Ok(TinyGraph {
-            state: self.0.clone(),
-            ptrs,
-        })
-    }
-    fn alloc(&self, size: usize) -> Result<u64, GpuError> {
-        self.state().alloc_buf(size)
-    }
-    fn free(&self, ptr: u64) {
-        self.state().free_buf(ptr);
-    }
-    fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), GpuError> {
-        self.state()
-            .span_mut(ptr, bytes.len())
-            .copy_from_slice(bytes);
-        Ok(())
-    }
-    fn download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), GpuError> {
-        bytes.copy_from_slice(self.state().span_mut(ptr, bytes.len()));
-        Ok(())
-    }
-    fn zero(&self, ptr: u64, len: usize) -> Result<(), GpuError> {
-        let mut s = self.state();
-        assert!(!s.grid_running, "zero while grid ran");
-        s.span_mut(ptr, len).fill(0);
-        Ok(())
-    }
-    fn finish(&self) -> Result<Option<f64>, GpuError> {
-        self.state().finish_stream()
-    }
-    fn graphs(&self) -> bool {
-        true
-    }
-    fn platform(&self) -> Platform {
-        Platform::assumed(Limits::assumed())
-    }
-    fn name(&self) -> String {
-        "tiny".into()
-    }
-    fn caches() -> &'static Caches<Self> {
-        static CACHE: Caches<TinyDevice> = Caches::new();
-        &CACHE
-    }
-    fn error(msg: String) -> GpuError {
-        GpuError::Cuda(msg)
-    }
-    fn open() -> Result<Self, GpuError> {
-        let state = MockState {
-            next_ptr: 0x10_0000,
-            ..Default::default()
-        };
-        Ok(Self(Arc::new(Mutex::new(state))))
-    }
-}
+use tessera_run::{
+    Error as RunError, Grid, Item, KeptDesc, Layout, Outcome, Profile, Rank, Run, Sum, sizer,
+};
 
 #[derive(Debug)]
 struct FixedKernel {
     name: &'static str,
     entry: &'static str,
     source: &'static str,
+    across: usize,
     threads: usize,
     dyn_shared: usize,
     resident: Option<Resident>,
@@ -332,7 +67,7 @@ impl Kernel for FixedKernel {
             }));
         }
         let shape = Shape::Grid {
-            across: 1,
+            across: self.across,
             down: 1,
             threads: self.threads,
         };
@@ -351,7 +86,13 @@ impl Kernel for FixedKernel {
     }
 }
 
-struct NoopGrid;
+type ReplacedLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+#[derive(Default)]
+struct NoopGrid {
+    launches: Arc<Mutex<usize>>,
+    replaced: ReplacedLog,
+}
 
 impl Grid for NoopGrid {
     fn open(&mut self, _: &KernelRef, _: Layout) -> Result<(), RunError> {
@@ -365,23 +106,15 @@ impl Grid for NoopGrid {
         _: &[KeptDesc],
         _: &[u32],
     ) -> Result<(), RunError> {
+        *self.launches.lock().unwrap() += 1;
         Ok(())
     }
-}
 
-struct NullTransport;
-
-impl Transport for NullTransport {
-    fn rank(&self) -> u32 {
-        0
-    }
-
-    fn ranks(&self) -> u32 {
-        2
-    }
-
-    fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
-        Ok(vec![mine.to_vec(), mine.to_vec()])
+    fn replace(&mut self, entry: &str, source: Option<String>) {
+        self.replaced
+            .lock()
+            .unwrap()
+            .push((entry.to_string(), source));
     }
 }
 
@@ -432,7 +165,7 @@ impl Drop for TinySum {
 
 impl Sum for TinySum {
     fn sum(&mut self, _: u64, _: u64, len: usize, _: DType) -> Result<(), RunError> {
-        if len == 0 {
+        if len == 0 || !self.ctx.capturing() {
             self.set_running(true);
         }
         Ok(())
@@ -453,29 +186,8 @@ impl Sum for TinySum {
     }
 }
 
-static LOCK: Mutex<()> = Mutex::new(());
-
-fn lock_ctx() -> (MutexGuard<'static, ()>, &'static TinyDevice) {
-    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let ctx = cached_context::<TinyDevice>().unwrap();
-    ctx.reset();
-    (guard, ctx)
-}
-
-fn step_of(kernel: KernelRef, rule: &'static str, read: Slot, write: Slot, lane: u8) -> Step {
-    Step {
-        kernel,
-        rule,
-        site: None,
-        reads: vec![read],
-        write,
-        also: Vec::new(),
-        covers: Vec::new(),
-        zone: 0,
-        lane,
-        table: None,
-        index_table: None,
-    }
+fn take_events(ctx: &TinyDevice) -> Vec<String> {
+    std::mem::take(&mut ctx.state().events)
 }
 
 fn make_step(kernel: FixedKernel, buf: u32, len: usize) -> Step {
@@ -499,6 +211,7 @@ fn plain_kernel(name: &'static str, entry: &'static str, dim: Option<DimName>) -
         name,
         entry,
         source: "__global__ void plain_k() {}",
+        across: 1,
         threads: 128,
         dyn_shared: 0,
         resident: None,
@@ -528,14 +241,61 @@ fn one_plan(bytes: usize, name: &'static str, entry: &'static str) -> Plan {
     )
 }
 
-fn open_runner(plan: Plan, graphs: bool) -> Box<dyn Run> {
-    let settings = Settings {
-        memory: Memory::Off,
-        ..host()
-    };
-    let mut runner = device::<TinyDevice>(plan, &settings).unwrap();
-    runner.launching(Launching { graphs, pdl: false });
+fn open_runner_with(plan: Plan, graphs: bool, kernels: Option<PathBuf>) -> Box<dyn Run> {
+    let mut runner = device::<TinyDevice>(plan, &settings(kernels)).unwrap();
+    runner.launching(graphed(graphs));
     runner
+}
+
+fn open_runner(plan: Plan, graphs: bool) -> Box<dyn Run> {
+    open_runner_with(plan, graphs, None)
+}
+
+fn scratch_dir(tag: &str) -> PathBuf {
+    let dir = tessera_testkit::scratch(&format!("{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn open_rank(
+    ctx: &'static TinyDevice,
+    plan: Plan,
+    kernels: Option<PathBuf>,
+) -> (Rank<CountTransport>, PauseLog, PauseFaults) {
+    let (sum, log, fails) = TinySum::with_faults(ctx);
+    let transport = CountTransport(Arc::new(Mutex::new(0)));
+    let mut rank = Rank::open_device::<TinyDevice>(plan, &settings(kernels), transport)
+        .unwrap()
+        .with_grid(Some(Box::new(sum)))
+        .unwrap();
+    rank.launching(graphed(true));
+    (rank, log, fails)
+}
+
+fn ranked_kernel(buffers: Vec<usize>, k: FixedKernel) -> Plan {
+    let s0 = make_step(k, 0, 16);
+    let ar = KernelRef::new(AllReduce {
+        len: 16,
+        wire: DType::F32,
+    });
+    let s1 = step_of(
+        ar,
+        "all_reduce",
+        Slot::floats(0, 16),
+        Slot::floats(1, 16),
+        1,
+    );
+    let mut plan = make_plan(buffers, vec![s0, s1]);
+    (plan.rank, plan.ranks) = (0, 2);
+    plan
+}
+
+fn ranked_plan(buffers: Vec<usize>, entry: &'static str) -> Plan {
+    ranked_kernel(buffers, plain_kernel("ov", entry, None))
+}
+
+fn ranked_made(buffers: Vec<usize>, entry: &'static str) -> Plan {
+    ranked_kernel(buffers, made_kernel("rm", entry))
 }
 
 #[test]
@@ -559,7 +319,7 @@ fn attrs_use_shared() {
     let steps = vec![make_step(dyn_k, 0, 16), make_step(res_k, 0, 16)];
     let mut runner = open_runner(make_plan(vec![64], steps), false);
     assert_eq!(ctx.state().attr_calls, [(256, 49_152), (128, 16_384)]);
-    runner.persist(Box::new(NoopGrid)).unwrap();
+    runner.persist(Box::new(NoopGrid::default())).unwrap();
     runner.profiling(true);
     runner.submit(0..2).unwrap();
     let prof = runner.take_profile().unwrap();
@@ -624,12 +384,6 @@ fn growth_keeps_unrelated() {
     runner.replan(&plan_b).unwrap();
     runner.submit(0..2).unwrap();
     assert_eq!((ctx.stats_snapshot().3, ctx.stats_snapshot().4), (4, 5));
-}
-
-fn scratch_dir(tag: &str) -> std::path::PathBuf {
-    let dir = tessera_testkit::scratch(&format!("{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
 }
 
 #[test]
@@ -716,54 +470,6 @@ fn sizer_scope_isolated() {
     assert!(!sizer::counting());
 }
 
-fn open_rank(
-    ctx: &'static TinyDevice,
-    plan: Plan,
-    kernels: Option<std::path::PathBuf>,
-) -> (Rank<NullTransport>, PauseLog, PauseFaults) {
-    let settings = Settings {
-        memory: Memory::Off,
-        kernels,
-        ..host()
-    };
-    let (sum, log, fails) = TinySum::with_faults(ctx);
-    let mut rank = Rank::open_device::<TinyDevice>(plan, &settings, NullTransport)
-        .unwrap()
-        .with_grid(Some(Box::new(sum)))
-        .unwrap();
-    rank.launching(Launching {
-        graphs: true,
-        pdl: false,
-    });
-    (rank, log, fails)
-}
-
-fn ranked_kernel(buffers: Vec<usize>, k: FixedKernel) -> Plan {
-    let s0 = make_step(k, 0, 16);
-    let ar = KernelRef::new(AllReduce {
-        len: 16,
-        wire: DType::F32,
-    });
-    let s1 = step_of(
-        ar,
-        "all_reduce",
-        Slot::floats(0, 16),
-        Slot::floats(1, 16),
-        1,
-    );
-    let mut plan = make_plan(buffers, vec![s0, s1]);
-    (plan.rank, plan.ranks) = (0, 2);
-    plan
-}
-
-fn ranked_plan(buffers: Vec<usize>, entry: &'static str) -> Plan {
-    ranked_kernel(buffers, plain_kernel("ov", entry, None))
-}
-
-fn ranked_made(buffers: Vec<usize>, entry: &'static str) -> Plan {
-    ranked_kernel(buffers, made_kernel("rm", entry))
-}
-
 fn pos(events: &[String], needle: &str) -> usize {
     events
         .iter()
@@ -807,11 +513,11 @@ fn retire_partial_bind() {
     let mut runner = open_runner(p1.clone(), true);
     runner.submit(0..2).unwrap();
     let old0 = runner.address(Slot::floats(0, 16)).unwrap();
-    ctx.take_events();
+    take_events(ctx);
     // Grow slot 0, then fail slot 1 allocation.
     ctx.state().fail_alloc = Some(1);
     assert!(runner.replan(&p2).is_err());
-    let ev = ctx.take_events();
+    let ev = take_events(ctx);
     assert!(pos(&ev, "alloc_err") < pos(&ev, "finish_ok"));
     assert_retired_order(&ev, old0);
     assert!(matches!(runner.submit(0..2), Err(RunError::Inconsistent)));
@@ -839,11 +545,11 @@ fn retire_pause_error() {
     let (mut rank, _, fails) = open_rank(ctx, p1, None);
     rank.submit(0..2).unwrap();
     let old0 = rank.address(Slot::floats(0, 16)).unwrap();
-    ctx.take_events();
+    take_events(ctx);
     // First pause succeeds, then retire pause fails.
     fails.lock().unwrap().extend([false, true]);
     assert!(rank.replan(&p2).is_err());
-    let ev = ctx.take_events();
+    let ev = take_events(ctx);
     assert!(ev.iter().any(|e| e == "pause_err"));
     assert_retained(&ev);
     assert!(ctx.state().mem.contains_key(&old0));
@@ -853,7 +559,7 @@ fn retire_pause_error() {
     assert_dirty(&mut rank, s0, &data);
     // Retry replan once pause recovers.
     rank.replan(&p2).unwrap();
-    let ev = ctx.take_events();
+    let ev = take_events(ctx);
     assert!(pos(&ev, "pause_ok") < pos(&ev, "finish_ok"));
     assert_retired_order(&ev, old0);
     assert!(!ctx.state().mem.contains_key(&old0));
@@ -869,17 +575,17 @@ fn retire_finish_error() {
     let p2 = one_plan(65_536, "f", "f_k");
     runner.submit(0..1).unwrap();
     let old0 = runner.address(Slot::floats(0, 16)).unwrap();
-    ctx.take_events();
+    take_events(ctx);
     ctx.state().fail_finish = 1;
     assert!(runner.replan(&p2).is_err());
-    let ev = ctx.take_events();
+    let ev = take_events(ctx);
     assert!(ev.iter().any(|e| e == "finish_err"));
     assert_retained(&ev);
     assert!(ctx.state().mem.contains_key(&old0));
     assert!(matches!(runner.submit(0..1), Err(RunError::Inconsistent)));
     // Retry once stream synchronization succeeds.
     runner.replan(&p2).unwrap();
-    let ev = ctx.take_events();
+    let ev = take_events(ctx);
     assert_retired_order(&ev, old0);
     assert!(!ctx.state().mem.contains_key(&old0));
     runner.submit(0..1).unwrap();
@@ -970,11 +676,11 @@ fn drop_retains_unquiesced() {
     let m1 = ctx.state().next_mod;
     runner.submit(0..1).unwrap();
     let old0 = runner.address(Slot::floats(0, 16)).unwrap();
-    ctx.take_events();
+    take_events(ctx);
     ctx.state().fail_finish = 2;
     assert!(runner.replan(&made_plan(65_536, "d1", "d1_k")).is_err());
     drop(runner);
-    let ev = ctx.take_events();
+    let ev = take_events(ctx);
     assert_eq!(ev.iter().filter(|e| *e == "finish_err").count(), 2);
     assert_retained(&ev);
     assert!(ctx.state().mem.contains_key(&old0) && live_mod(m0) && live_mod(m1));
@@ -987,13 +693,209 @@ fn drop_retains_unquiesced() {
     let ov_mod = ctx.state().next_mod;
     assert_ne!(rm0, ov_mod);
     let r_old = rank.address(Slot::floats(0, 16)).unwrap();
-    ctx.take_events();
+    take_events(ctx);
     fails.lock().unwrap().extend([false, true, true]);
     assert!(rank.replan(&ranked_made(vec![65_536, 64], "dp_k")).is_err());
     drop(rank);
-    let ev = ctx.take_events();
+    let ev = take_events(ctx);
     assert_eq!(ev.iter().filter(|e| *e == "pause_err").count(), 2);
     assert_retained(&ev);
     assert!(ctx.state().mem.contains_key(&r_old) && live_mod(rm0) && live_mod(ov_mod));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn launch_override_dispatch_resident() {
+    let (_g, ctx) = lock_ctx();
+    let dir = scratch_dir("overrides-dispatch");
+    std::fs::create_dir_all(&dir).unwrap();
+    let disp = FixedKernel {
+        across: 2,
+        threads: 32,
+        ..plain_kernel("disp_k", "disp_k", None)
+    };
+    let mut runner = open_runner_with(
+        make_plan(vec![64], vec![make_step(disp, 0, 16)]),
+        false,
+        Some(dir.clone()),
+    );
+    ctx.state().launched.clear();
+    runner.submit(0..1).unwrap();
+    assert_eq!(ctx.state().launched, vec![(2, 1, 32, 0)]);
+    std::fs::write(
+        dir.join("disp_k.launch.toml"),
+        "threads = 64\ndynamic_shared = 2048\nnvrtc_flags = [\"-DMY_OPT=1\"]\n",
+    )
+    .unwrap();
+    ctx.state().compiled.clear();
+    ctx.state().attr_calls.clear();
+    ctx.state().launched.clear();
+    let reloads = runner.refresh().unwrap();
+    assert_eq!(reloads.len(), 1);
+    assert_eq!(reloads[0].outcome, Outcome::Loaded);
+    assert!(
+        ctx.state()
+            .compiled
+            .contains(&("disp_k".into(), vec!["-DMY_OPT=1".into()], false))
+    );
+    assert_eq!(ctx.state().attr_calls.last(), Some(&(64, 2048)));
+    runner.submit(0..1).unwrap();
+    assert_eq!(ctx.state().launched, vec![(2, 1, 64, 2048)]);
+
+    // Resident step rejects launch.toml and reloads source via Grid.
+    let rdir = dir.join("res");
+    std::fs::create_dir_all(&rdir).unwrap();
+    let res = FixedKernel {
+        resident: Some(Resident {
+            threads: 128,
+            shared: 1024,
+            scratch: 0,
+            lanes: Vec::new(),
+        }),
+        ..plain_kernel("res_k", "res_k", None)
+    };
+    let mut rrunner = open_runner_with(
+        make_plan(vec![64], vec![make_step(res, 0, 16)]),
+        false,
+        Some(rdir.clone()),
+    );
+    let grid = NoopGrid::default();
+    let (launches, replaced) = (grid.launches.clone(), grid.replaced.clone());
+    rrunner.persist(Box::new(grid)).unwrap();
+    std::fs::write(rdir.join("res_k.launch.toml"), "threads = 64\n").unwrap();
+    let rreloads = rrunner.refresh().unwrap();
+    assert_eq!(rreloads.len(), 1);
+    assert!(matches!(&rreloads[0].outcome, Outcome::Failed(w) if w.contains("resident")));
+    rrunner.submit(0..1).unwrap();
+    assert_eq!(*launches.lock().unwrap(), 1);
+    std::fs::remove_file(rdir.join("res_k.launch.toml")).unwrap();
+    std::fs::write(
+        rdir.join("res_k.cu"),
+        "__global__ void res_k() { /* v2 */ }",
+    )
+    .unwrap();
+    assert_eq!(rrunner.refresh().unwrap()[0].outcome, Outcome::Loaded);
+    assert!(
+        replaced
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(e, s)| e == "res_k" && s.as_deref().is_some_and(|t| t.contains("v2")))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn profile_collects_step_marks() {
+    let (_g, ctx) = lock_ctx();
+    ctx.state().use_stamps = true;
+    let marked = FixedKernel {
+        source: "__global__ void mid_k() { TS_MARK(); TS_MARK(); }",
+        ..plain_kernel("mid", "mid_k", None)
+    };
+    let plan = make_plan(
+        vec![64],
+        vec![
+            make_step(plain_kernel("pre", "pre_k", None), 0, 16),
+            make_step(marked, 0, 16),
+            make_step(plain_kernel("post", "post_k", None), 0, 16),
+        ],
+    );
+    let mut runner = open_runner(plan.clone(), true);
+
+    // Profiling off captures a graph without marked compiles.
+    runner.submit(0..3).unwrap();
+    assert_eq!((ctx.stats_snapshot().3, ctx.stats_snapshot().4), (1, 1));
+    assert_eq!(ctx.state().marked_launches, 0);
+
+    // Profiling on collects marks and drops zero/collect stamp gaps.
+    runner.profiling(true);
+    runner.submit(0..3).unwrap();
+    runner.submit(0..3).unwrap();
+    let prof = runner.take_profile().unwrap();
+    let (m1, m2) = (
+        prof.spent["mark mid_k: L10-L20"],
+        prof.spent["mark mid_k: L20-L35"],
+    );
+    assert_eq!((m1.count, m2.count), (2, 2));
+    assert!((m1.seconds - 6e-6).abs() < 1e-12);
+    assert!((m2.seconds - 10e-6).abs() < 1e-12);
+    let pre = prof.spent[&Profile::key(&plan.steps[0])];
+    let mid = prof.spent[&Profile::key(&plan.steps[1])];
+    let post = prof.spent[&Profile::key(&plan.steps[2])];
+    assert!((pre.seconds - 20e-6).abs() < 1e-12);
+    assert!((mid.seconds - 50e-6).abs() < 1e-12);
+    assert!((post.seconds - 20e-6).abs() < 1e-12);
+    assert_eq!(
+        ctx.state().compiled.iter().filter(|(_, _, m)| *m).count(),
+        1
+    );
+    assert_eq!(ctx.state().marked_launches, 2);
+
+    // Turning profiling off resumes cached graph replay.
+    runner.profiling(false);
+    runner.submit(0..3).unwrap();
+    assert_eq!((ctx.stats_snapshot().3, ctx.stats_snapshot().4), (1, 2));
+    assert_eq!(ctx.state().marked_launches, 2);
+}
+
+#[test]
+fn profile_collects_override_marks() {
+    let (_g, ctx) = lock_ctx();
+    ctx.state().use_stamps = true;
+    let dir = scratch_dir("profile-override-marks");
+    let ar = KernelRef::new(AllReduce {
+        len: 16,
+        wire: DType::F32,
+    });
+    let mut plan = make_plan(
+        vec![64, 64],
+        vec![
+            make_step(plain_kernel("ov", "ov_k", None), 0, 16),
+            step_of(
+                ar,
+                "all_reduce",
+                Slot::floats(0, 16),
+                Slot::floats(1, 16),
+                1,
+            ),
+            make_step(plain_kernel("tail", "tail_k", None), 1, 16),
+        ],
+    );
+    (plan.rank, plan.ranks) = (0, 2);
+    let (mut rank, _, _) = open_rank(ctx, plan, Some(dir.clone()));
+
+    // Unmarked profiled run captures a stamped graph.
+    rank.profiling(true);
+    rank.submit(0..3).unwrap();
+    assert_eq!(ctx.stats_snapshot().3, 1);
+
+    // Hot-reloading TS_MARK() pauses the grid and collects marks.
+    let put = |name, body| std::fs::write(dir.join(name), body).unwrap();
+    put(
+        "tail_k.cu",
+        "__global__ void tail_k() { TS_MARK(); TS_MARK(); }",
+    );
+    put("tail_k.launch.toml", "nvrtc_flags = [\"-DMARK\"]\n");
+    rank.submit(0..3).unwrap();
+    let prof = rank.take_profile().unwrap();
+    assert_eq!(prof.spent["gpu: graph"].count, 2);
+    assert_eq!(prof.spent["mark tail_k: L10-L20"].count, 1);
+    assert_eq!(prof.spent["mark tail_k: L20-L35"].count, 1);
+    assert!(
+        ctx.state()
+            .compiled
+            .contains(&("tail_k".into(), vec!["-DMARK".into()], true))
+    );
+
+    // Reverting the override resumes graphed profiling without marks.
+    for name in ["tail_k.cu", "tail_k.launch.toml"] {
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
+    rank.submit(0..3).unwrap();
+    let prof = rank.take_profile().unwrap();
+    assert!(!prof.spent.contains_key("mark tail_k: L10-L20"));
+    assert_eq!(prof.spent["gpu: graph"].count, 1);
+    drop(rank);
     let _ = std::fs::remove_dir_all(&dir);
 }

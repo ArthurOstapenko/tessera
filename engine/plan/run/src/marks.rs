@@ -180,31 +180,32 @@ pub(crate) fn merge(taken: impl IntoIterator<Item = Marks>) -> Marks {
     merged
 }
 
-/// Runs `step`'s marked kernel and gathers `TS_MARK()` samples.
-pub(crate) fn step_marks<D: Device>(
+/// Compiles and binds a marked kernel to `ledger`, when supported.
+pub(crate) fn prepare_marked<D: Device>(
     ctx: &D,
-    marked: &mut std::collections::HashMap<String, D::Kernel>,
+    marked: &mut std::collections::HashMap<String, Option<D::Kernel>>,
     ledger: &mut Option<DeviceBuffer<D>>,
-    (entry, text, flags): (&str, &str, &[&str]),
-    mut run: impl FnMut(&D::Kernel) -> Result<(), Error>,
-) -> Result<Option<Marks>, Error> {
+    entry: &str,
+    text: &str,
+    flags: &[&str],
+) -> Result<Option<(D::Kernel, u64)>, Error> {
     if !text.contains("TS_MARK") {
-        return Ok(Some(Marks::default()));
+        return Ok(None);
     }
     let src = format!("{ON}{text}");
     let key = match flags.is_empty() {
         true => src.clone(),
         false => format!("{}\0{src}", flags.join("\x1f")),
     };
-    let kernel = match marked.get(&key) {
-        Some(k) => k.clone(),
-        None => {
-            let k = ctx.compile_with(&src, entry, flags)?;
-            marked.insert(key, k.clone());
-            k
-        }
-    };
+    if let Some(cached) = marked.get(&key) {
+        return Ok(cached.as_ref().map(|k| {
+            let ptr = ledger.as_ref().map_or(0, DeviceBuffer::device_ptr);
+            (k.clone(), ptr)
+        }));
+    }
+    let kernel = ctx.compile_with(&src, entry, flags)?;
     let Some(at) = ctx.global(&kernel, "tessera_marks")? else {
+        marked.insert(key, None);
         return Ok(None);
     };
     if ledger.is_none() {
@@ -213,6 +214,25 @@ pub(crate) fn step_marks<D: Device>(
     let ptr = ledger.as_ref().map_or(0, DeviceBuffer::device_ptr);
     ctx.finish()?;
     ctx.upload(at, &ptr.to_ne_bytes())?;
+    marked.insert(key, Some(kernel.clone()));
+    Ok(Some((kernel, ptr)))
+}
+
+/// Runs `step`'s marked kernel and gathers `TS_MARK()` samples.
+pub(crate) fn step_marks<D: Device>(
+    ctx: &D,
+    marked: &mut std::collections::HashMap<String, Option<D::Kernel>>,
+    ledger: &mut Option<DeviceBuffer<D>>,
+    (entry, text, flags): (&str, &str, &[&str]),
+    mut run: impl FnMut(&D::Kernel) -> Result<(), Error>,
+) -> Result<Option<Marks>, Error> {
+    if !text.contains("TS_MARK") {
+        return Ok(Some(Marks::default()));
+    }
+    let Some((kernel, ptr)) = prepare_marked(ctx, marked, ledger, entry, text, flags)? else {
+        return Ok(None);
+    };
+    ctx.finish()?;
     ctx.zero(ptr, COUNTS)?;
     run(&kernel)?;
     ctx.finish()?;
