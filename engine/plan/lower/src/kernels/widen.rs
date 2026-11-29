@@ -1,9 +1,9 @@
 //! A narrow value as floats, for kernels that read floats.
 
 use crate::Kernel;
-use crate::abi::{Arg, Launch, Shape, Source};
+use crate::Step;
 use crate::form::Load as Stored;
-use crate::plan::Step;
+use crate::{Arg, Launch, Shape, Source};
 use tessera_codegen::prelude::*;
 use tessera_work::Load;
 

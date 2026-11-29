@@ -1,12 +1,12 @@
 //! Rules propose kernels for a site, collected at link time.
 
-use crate::abi::{Arg, Launch, Shape};
-use crate::extent::Extent;
+use crate::Extent;
+use crate::Step;
 use crate::form::Load;
-use crate::kernel::{Kernel, KernelRef};
-use crate::plan::Step;
 use crate::tree::{T, Tree};
+use crate::{Arg, Launch, Shape};
 use crate::{Error, Unsupported};
+use crate::{Kernel, KernelRef};
 use std::fmt;
 use tessera_codegen::kept::Layout;
 use tessera_engine_settings::Backend;

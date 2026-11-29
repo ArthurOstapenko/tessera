@@ -12,6 +12,7 @@ use tessera_graph::DType;
     sizes = [],
     source = Map::plain(Vec::new()).source(),
     launches = Vec::new(),
+    crosses,
     work = self.len,
     wire = self.wire,
 )]
@@ -34,6 +35,7 @@ impl AllReduce {
     sizes = [self.rows],
     source = Map::plain(Vec::new()).source(),
     launches = Vec::new(),
+    crosses,
     work = self.len,
 )]
 pub struct AllGather {
@@ -54,6 +56,7 @@ impl AllGather {
     sizes = [self.start, self.total],
     source = Map::plain(Vec::new()).source(),
     launches = Vec::new(),
+    crosses,
     work = self.total,
     wire = self.wire,
 )]
@@ -77,6 +80,7 @@ impl ReduceScatter {
     sizes = [self.start],
     source = Map::plain(Vec::new()).source(),
     launches = Vec::new(),
+    crosses,
     work = self.len,
     wire = self.wire,
 )]
@@ -95,12 +99,4 @@ impl GatherRows {
 /// Bytes a crossing step moves, at any wire dtype.
 pub fn moved(kernel: &dyn Kernel, len: usize, stored: usize) -> usize {
     kernel.wire().map_or(stored, |w| w.bytes() * len)
-}
-
-/// Whether a step of kernel `name` crosses ranks.
-pub fn crosses(name: &str) -> bool {
-    matches!(
-        name,
-        AllReduce::NAME | AllGather::NAME | ReduceScatter::NAME | GatherRows::NAME
-    )
 }

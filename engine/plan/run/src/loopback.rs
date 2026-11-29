@@ -5,7 +5,7 @@ use crate::Run;
 use crate::open;
 use tessera_engine_comm::{gathered, gathered_rows, summed};
 use tessera_engine_settings::Settings;
-use tessera_lower::kernels::{AllGather, GatherRows, ReduceScatter, crosses};
+use tessera_lower::kernels::{AllGather, GatherRows, ReduceScatter};
 use tessera_lower::{Plan, Weight};
 use tessera_mem::{Tensor, View};
 
@@ -150,6 +150,6 @@ impl Loopback {
 /// The steps of `plan` that cross ranks, in order.
 fn sums(plan: &Plan) -> Vec<usize> {
     let steps = plan.steps.iter().enumerate();
-    let sums = steps.filter(|(_, s)| crosses(s.kernel.name()));
+    let sums = steps.filter(|(_, s)| s.kernel.crosses());
     sums.map(|(i, _)| i).collect()
 }

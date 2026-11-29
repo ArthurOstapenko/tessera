@@ -3,19 +3,17 @@
 use crate::abi::{Arg, Launch, Shape, Source};
 use crate::extent::Extent;
 use crate::plan::Step;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use tessera_engine_settings::Backend;
 use tessera_graph::{DType, DimName, Order};
 use tessera_platform::Platform;
 use tessera_sim::ZoneKind;
 use tessera_work::Load;
-
-/// Seconds per unit of work for an unmeasured kernel.
-pub const UNPROVEN: f64 = 1e-9;
 
 /// Hashes explicit `load()` inputs into a cache key.
 pub fn load_key(inputs: impl Hash) -> u64 {
@@ -51,6 +49,10 @@ pub trait Kernel: fmt::Debug + Send + Sync {
     fn order(&self) -> Order {
         Order::Fixed
     }
+    /// Whether a step of this kernel crosses ranks.
+    fn crosses(&self) -> bool {
+        false
+    }
     /// A cross-rank sum's part dtype on the wire.
     fn wire(&self) -> Option<DType> {
         None
@@ -76,16 +78,16 @@ pub trait Kernel: fmt::Debug + Send + Sync {
         ZoneKind::Gpu
     }
     /// Whether it reads input `input` stored as `form`.
-    fn accepts(&self, input: usize, form: &dyn crate::form::Load) -> bool {
+    fn accepts(&self, input: usize, form: &dyn tessera_codegen::form::Load) -> bool {
         let _ = input;
         !form.narrow()
     }
     /// Whether it writes its output stored as `form`.
-    fn emits(&self, form: &dyn crate::form::Load) -> bool {
+    fn emits(&self, form: &dyn tessera_codegen::form::Load) -> bool {
         !form.narrow()
     }
     /// Whether it writes output `output` as `form`.
-    fn emits_at(&self, output: usize, form: &dyn crate::form::Load) -> bool {
+    fn emits_at(&self, output: usize, form: &dyn tessera_codegen::form::Load) -> bool {
         match output {
             0 => self.emits(form),
             _ => !form.narrow(),
@@ -127,14 +129,6 @@ pub const PEEK: DimName = DimName::named("Peek");
 pub const COMMIT: DimName = DimName::named("Commit");
 
 impl Keeping {
-    /// How `tree`'s launch treats recurrent state.
-    pub fn of(tree: &crate::Tree) -> Self {
-        match tree.size(PEEK) {
-            Some(_) => Keeping::Peeks,
-            None => Keeping::Stores,
-        }
-    }
-
     /// The rows to scan, out of a launch's `rows`.
     pub fn rows(self, rows: Extent) -> Extent {
         match self {
@@ -323,7 +317,7 @@ impl KernelRef {
     pub fn identity(&self) -> (Arc<str>, u64) {
         self.0
             .identity
-            .get_or_init(|| crate::cost::kernel_identity(&*self.0.kernel))
+            .get_or_init(|| kernel_identity(&*self.0.kernel))
             .clone()
     }
 
@@ -334,7 +328,7 @@ impl KernelRef {
         }
         self.0
             .entry
-            .get_or_init(|| crate::cost::kernel_entry(&*self.0.kernel))
+            .get_or_init(|| kernel_entry(&*self.0.kernel))
             .clone()
     }
 }
@@ -357,5 +351,39 @@ impl fmt::Debug for KernelRef {
 impl PartialEq for KernelRef {
     fn eq(&self, other: &Self) -> bool {
         format!("{self:?}") == format!("{other:?}")
+    }
+}
+
+type FixedKey = (usize, usize, [(usize, usize); Backend::ALL.len()]);
+type FixedIds = HashMap<FixedKey, (Arc<str>, u64)>;
+
+/// Cached `(entry, source_hash)` for `k`, distinguishing variants and sources.
+pub fn kernel_identity(k: &dyn Kernel) -> (Arc<str>, u64) {
+    static FIXED_IDS: OnceLock<Mutex<FixedIds>> = OnceLock::new();
+    let source = k.source();
+    match &source {
+        Source::Fixed { text, entry } => {
+            let fk = (
+                entry.as_ptr() as usize,
+                entry.len(),
+                text.0.map(|s| (s.as_ptr() as usize, s.len())),
+            );
+            let cache = FIXED_IDS.get_or_init(Mutex::default);
+            if let Some(id) = cache.lock().expect("kernel ids").get(&fk) {
+                return id.clone();
+            }
+            let id: (Arc<str>, u64) = (Arc::from(*entry), source.hash());
+            cache.lock().expect("kernel ids").insert(fk, id.clone());
+            id
+        }
+        Source::Made(body) => (Arc::from(body.entry.as_str()), source.hash()),
+    }
+}
+
+/// Entry symbol name for `k` without hashing generated source.
+fn kernel_entry(k: &dyn Kernel) -> Arc<str> {
+    match k.source() {
+        Source::Fixed { entry, .. } => Arc::from(entry),
+        Source::Made(body) => Arc::from(body.entry),
     }
 }

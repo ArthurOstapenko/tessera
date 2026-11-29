@@ -71,6 +71,7 @@ tessera-parity = { path = "tools/parity" }
 tessera-run = { path = "engine/plan/run" }
 tessera-serve = { path = "frontend/serve" }
 tessera-sim = { path = "engine/plan/sim" }
+tessera-steps = { path = "engine/plan/steps" }
 tessera-work = { path = "engine/gpu/work" }
 tessera-tasks = { path = "frontend/tasks" }
 tessera-task-derive = { path = "frontend/task-derive" }

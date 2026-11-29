@@ -1,10 +1,10 @@
 //! Writes rows into kept rows by slot and position.
 
 use crate::Kernel;
-use crate::abi::{Arg, Launch, Shape, Source};
+use crate::Step;
 use crate::form::{Load as Stored, plain, writable};
-use crate::plan::Step;
 use crate::tree::{T, Tree};
+use crate::{Arg, Launch, Shape, Source};
 use tessera_codegen::kept::{self, Layout};
 use tessera_codegen::prelude::*;
 

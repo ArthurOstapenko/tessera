@@ -220,7 +220,7 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         reads.extend([Read::Node(slots), Read::Node(positions), Read::Kept(idx)]);
     }
     let keeping = match site.state {
-        Some(_) => Keeping::of(tree),
+        Some(_) => tree.keeping(),
         None => Keeping::Stores,
     };
     let threads = tree.knobs.get("delta", "threads").unwrap_or(THREADS);

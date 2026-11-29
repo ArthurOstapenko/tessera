@@ -1,13 +1,13 @@
 //! Generated elementwise kernels, one per chain of stages.
 
 use crate::Kernel;
-use crate::abi::{Arg, Launch, Shape, Source};
+use crate::Step;
 use crate::form::{F32_FORM, Load as Stored, plain, writable};
-use crate::plan::Step;
 use crate::rule::Draft;
 use crate::sites;
 use crate::sites::After;
 use crate::tree::{T, Tree};
+use crate::{Arg, Launch, Shape, Source};
 use std::cmp::Ordering;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use tessera_codegen::ir::{BinOp, Body, Expr, Intrinsic, Param, Stmt, Ty};

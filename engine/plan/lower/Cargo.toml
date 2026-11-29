@@ -20,4 +20,5 @@ tessera-codegen = { workspace = true }
 tessera-kernel-macro = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-mem = { workspace = true }
+tessera-steps = { workspace = true }
 

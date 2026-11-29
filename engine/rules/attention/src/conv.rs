@@ -422,7 +422,7 @@ fn rows_drafts(tree: &Tree, at: T, span: bool) -> Option<Vec<Draft>> {
             taps,
             dilation,
             dynamic,
-            keeping: Keeping::of(tree),
+            keeping: tree.keeping(),
             span,
             w_form: plain(tree.node(w).form),
         };

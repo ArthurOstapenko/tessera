@@ -9,12 +9,12 @@ use tessera_engine_comm::SharedPool;
 use tessera_gpukit::device::{COPY_LANE, Device, DeviceBuffer};
 use tessera_kv::Move;
 use tessera_lower::kernels::{Ring, place};
-use tessera_lower::paging::{
+use tessera_lower::{Plan, Slot};
+use tessera_mem::Backing;
+use tessera_steps::paging::{
     Decayed, Dense, Forecast, HEAD, Layout, Moves, Paged, Promote, Spec, TABLE, Unknown, aligned,
     shares,
 };
-use tessera_lower::{Plan, Slot};
-use tessera_mem::Backing;
 
 const PAGED_FLAG: u32 = 0x8000_0000;
 const RESERVE: u64 = 512 << 20;

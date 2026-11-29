@@ -1,9 +1,9 @@
 //! A plan: kernel launches over buffers that stay on device.
 
 use crate::abi::{Arg, Launch};
-use crate::form::{F32_FORM, Load};
 use crate::kernel::KernelRef;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tessera_codegen::form::{F32_FORM, Load};
 use tessera_codegen::kept::Layout;
 use tessera_graph::{NodeId, Order};
 
@@ -19,7 +19,7 @@ pub struct Slot {
 }
 
 /// Packs up to four tensor axes.
-pub(crate) fn pack_shape(axes: &[usize], len: usize) -> (u8, [u32; 4]) {
+pub fn pack_shape(axes: &[usize], len: usize) -> (u8, [u32; 4]) {
     if axes.is_empty() || axes.len() > 4 {
         return match u32::try_from(len) {
             Ok(n) if len > 0 => (1, [n, 0, 0, 0]),

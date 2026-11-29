@@ -22,10 +22,9 @@ use tessera_gpukit::backend::{Backend, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
 use tessera_graph::DimName;
-use tessera_lower::hazard::Waves;
-use tessera_lower::kernels::crosses;
 use tessera_lower::{Arg, Extent, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType};
+use tessera_steps::hazard::Waves;
 
 mod replan;
 mod timing;
@@ -588,11 +587,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 if let Some(st) = stamps.filter(|_| sync.active) {
                     st.emit(self.ctx, rel, marks::LANE_BEGIN)?;
                 }
-                let sp = crosses(step.kernel.name())
-                    || step.kernel.staged().is_some()
-                    || self.resident[i];
+                let sp =
+                    step.kernel.crosses() || step.kernel.staged().is_some() || self.resident[i];
                 bar(waves.before(&ordered, at, sp))?;
-                if crosses(step.kernel.name())
+                if step.kernel.crosses()
                     && let Some(grid) = sums.as_deref_mut()
                 {
                     let at = |s: Slot| self.buffer(s).device_ptr() + s.at(0) as u64;

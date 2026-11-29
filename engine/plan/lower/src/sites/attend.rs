@@ -1,7 +1,7 @@
 use super::Pattern;
-use crate::extent::Extent;
+use crate::Extent;
+use crate::Kernel;
 use crate::form::{Load, plain, writable};
-use crate::kernel::Kernel;
 use crate::kernels::Map;
 use crate::rule::{Attn, Draft, Read};
 use crate::tree::{T, Term, Tree};

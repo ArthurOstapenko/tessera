@@ -9,14 +9,14 @@ use emit::Emit;
 pub use report::Report;
 use report::{finish_report, scan_cover};
 
+use crate::KernelRef;
 use crate::cost::Device;
 use crate::error::Uncovered;
 use crate::form::{self, Load};
-use crate::kernel::KernelRef;
-use crate::plan::{KeptInfo, Share, pack_shape};
 use crate::rule::{Read, Rule, linked};
 use crate::tree::{T, Term, Tree, Wants};
 use crate::{Error, Unsupported};
+use crate::{KeptInfo, Share, pack_shape};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tessera_graph::{DimName, Graph, NodeId};
 

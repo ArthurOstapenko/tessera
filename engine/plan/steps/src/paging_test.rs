@@ -1,7 +1,7 @@
-use crate::form::{F32_FORM, named};
 use crate::paging::{Decayed, Dense, Forecast, Lent, Moves, Moving, Paged, Promote, Swap};
 use crate::paging::{Layout, desc_bytes, is_pageable};
 use crate::plan::{Loaded, Plan, Slot};
+use tessera_codegen::form::{F32_FORM, named};
 
 #[test]
 fn decayed_swaps_expert() {

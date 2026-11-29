@@ -1,19 +1,19 @@
 //! Launch costs on one device, from timed samples.
 
-use crate::abi::Source;
 use crate::form::Pins;
-use crate::kernel::{Kernel, KernelRef};
-use crate::kernels::{crosses, moved};
-use crate::plan::{Plan, Step};
+use crate::kernel_identity;
+use crate::kernels::moved;
 use crate::recipe::{Compute, Knobs, Recipe, Scoped};
 use crate::rule::{Rule, gather, rules_with};
+use crate::{Kernel, KernelRef};
+use crate::{Plan, Step};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Once};
 use tessera_codegen::kept::Layout;
 use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_graph::Parts;
@@ -106,39 +106,8 @@ pub struct Device {
     model_memo: RefCell<ModelMemo>,
 }
 
-type FixedKey = (usize, usize, [(usize, usize); Backend::ALL.len()]);
-type FixedIds = HashMap<FixedKey, (Arc<str>, u64)>;
-
-/// Cached `(entry, source_hash)` for `k`, distinguishing variants and sources.
-pub fn kernel_identity(k: &dyn Kernel) -> (Arc<str>, u64) {
-    static FIXED_IDS: OnceLock<Mutex<FixedIds>> = OnceLock::new();
-    let source = k.source();
-    match &source {
-        Source::Fixed { text, entry } => {
-            let fk = (
-                entry.as_ptr() as usize,
-                entry.len(),
-                text.0.map(|s| (s.as_ptr() as usize, s.len())),
-            );
-            let cache = FIXED_IDS.get_or_init(Mutex::default);
-            if let Some(id) = cache.lock().expect("kernel ids").get(&fk) {
-                return id.clone();
-            }
-            let id: (Arc<str>, u64) = (Arc::from(*entry), source.hash());
-            cache.lock().expect("kernel ids").insert(fk, id.clone());
-            id
-        }
-        Source::Made(body) => (Arc::from(body.entry.as_str()), source.hash()),
-    }
-}
-
-/// Entry symbol name for `k` without hashing generated source.
-pub(crate) fn kernel_entry(k: &dyn Kernel) -> Arc<str> {
-    match k.source() {
-        Source::Fixed { entry, .. } => Arc::from(entry),
-        Source::Made(body) => Arc::from(body.entry),
-    }
-}
+/// Seconds per unit of work for an unmeasured kernel.
+pub const UNPROVEN: f64 = 1e-9;
 
 /// A timed launch of `step`.
 fn sample(step: &Step, seconds: f64) -> Sample {
@@ -581,7 +550,7 @@ impl Device {
         let cold = plan.reads_weight(step) && self.streams(plan.weight_bytes());
         match from.filter(|z| *z != step.zone) {
             Some(from) => self.transfer(from, step.zone, step.write.bytes()),
-            None if crosses(step.kernel.name()) => match step.kernel.name() {
+            None if step.kernel.crosses() => match step.kernel.name() {
                 "reduce_scatter" => {
                     let total = step.kernel.sizes()[1];
                     let stored = step.reads.first().map_or(step.write.bytes(), |r| r.bytes());

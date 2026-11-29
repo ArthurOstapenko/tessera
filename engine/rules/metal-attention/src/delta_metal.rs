@@ -137,7 +137,7 @@ fn propose_delta(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     reads.extend([Read::Node(slots), Read::Node(positions), Read::Kept(idx)]);
     let kernel = MetalDeltaRows {
         site,
-        keeping: Keeping::of(tree),
+        keeping: tree.keeping(),
         entry,
         dec_f4,
     };
@@ -334,7 +334,7 @@ fn propose_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         taps,
         dilation,
         w_bf16,
-        keeping: Keeping::of(tree),
+        keeping: tree.keeping(),
         entry,
         post_mode,
         post_scale,

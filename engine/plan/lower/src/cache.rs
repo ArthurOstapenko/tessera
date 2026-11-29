@@ -1,7 +1,7 @@
 //! Plans kept by their sizes, for launches that repeat.
 
+use crate::Plan;
 use crate::cost::Device;
-use crate::plan::Plan;
 use crate::{Error, Report, Wants, explain_upto, lower_upto};
 use std::collections::HashMap;
 use tessera_graph::{DimName, Graph, Size};

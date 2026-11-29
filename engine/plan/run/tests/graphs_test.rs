@@ -275,7 +275,7 @@ fn ranked_plan(scratch_bytes: usize) -> Plan {
     let b = Slot::floats(1, 4);
     let c = Slot::floats(2, 8);
     let step = |kernel: KernelRef, rule, reads, write| {
-        let lane = u8::from(tessera_lower::kernels::crosses(kernel.name()));
+        let lane = u8::from(kernel.crosses());
         Step {
             kernel,
             rule,

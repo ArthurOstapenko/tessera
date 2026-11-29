@@ -1,8 +1,8 @@
 //! Owned rows, rotated weights, kept state, ring size.
 
-use crate::extent::Extent;
+use crate::Extent;
+use crate::Share;
 use crate::form::{F32_FORM, Load};
-use crate::plan::Share;
 use crate::select::Home;
 use crate::tree::{Node, RING_CHUNK, T, Term, Tree};
 use crate::{Error, Size};

@@ -4,13 +4,13 @@ use crate::Error;
 use crate::Unsupported;
 use crate::form::{self, Load};
 use crate::kept;
-use crate::kernel::{Kernel, KernelRef};
 use crate::kernels::{Move, Narrow, Scatter, Widen};
-use crate::plan::{KeptInfo, pack_shape};
 use crate::rule::Draft;
 use crate::select::cover::{EDGE, graph_site};
 use crate::select::{Home, Op, Selected, Val, Value};
 use crate::tree::{T, Tree};
+use crate::{KeptInfo, pack_shape};
+use crate::{Kernel, KernelRef};
 use std::collections::HashMap;
 use tessera_graph::NodeId;
 

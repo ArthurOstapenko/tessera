@@ -1,6 +1,5 @@
 //! Orders ops so the fewest temporary elements are live.
 
-use crate::kernels::crosses;
 use crate::select::{Home, Selected, Val};
 
 /// Facts an order needs about each value.
@@ -102,7 +101,7 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
             last_writer[v.0 as usize] = Some(i);
         }
     }
-    let is_comm: Vec<bool> = s.ops.iter().map(|op| crosses(op.kernel.name())).collect();
+    let is_comm: Vec<bool> = s.ops.iter().map(|op| op.kernel.crosses()).collect();
     let mut comm_seq = vec![0u32; s.values.len()];
     let mut next_seq = 0u32;
     let mut min_wave = vec![0u32; s.ops.len()];

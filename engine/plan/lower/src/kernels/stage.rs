@@ -1,11 +1,11 @@
 //! Host bytes copied to the device ahead of their reader.
 
-use crate::abi::{Launch, Source};
-use crate::hazard::{self, earliest};
 use crate::kernels::Map;
-use crate::plan::{Plan, Slot, Step};
 use crate::{Kernel, KernelRef};
+use crate::{Launch, Source};
+use crate::{Plan, Slot, Step};
 use std::collections::HashMap;
+use tessera_steps::hazard::{self, earliest};
 
 /// Copies host bytes for the weights its slots name.
 #[derive(Clone, Copy, Debug)]

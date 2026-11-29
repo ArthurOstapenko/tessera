@@ -1,15 +1,15 @@
 //! Covers each tree node with the cheapest rule, per zone.
 
-use crate::abi::{Shape, Source};
 use crate::cost::Device;
 use crate::form::{F32_FORM, in_scope};
 use crate::kernels::{
     AllGather, AllReduce, GatherRows, Narrow, ReduceScatter, Scatter, Widen, moved,
 };
-use crate::plan::{Slot, Step};
 use crate::rule::{Draft, Read, Rule, ways};
 use crate::select::Home;
 use crate::tree::{T, Term, Tree};
+use crate::{Shape, Source};
+use crate::{Slot, Step};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use tessera_graph::{Op, PathSeg, Stage};

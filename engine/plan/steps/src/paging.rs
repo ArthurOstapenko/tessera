@@ -3,9 +3,6 @@
 use crate::plan::{Loaded, Plan, Slot};
 use std::collections::{BTreeMap, HashMap};
 
-#[cfg(test)]
-mod paging_test;
-
 /// The policy's view of one paged weight.
 pub struct Paged<'a> {
     /// Each expert's VRAM slot. `None`: host memory.
@@ -391,7 +388,7 @@ pub fn aligned(bytes: usize) -> usize {
 }
 
 /// Whether `l` is a pageable stacked trellis weight.
-fn is_pageable(l: &Loaded) -> bool {
+pub(crate) fn is_pageable(l: &Loaded) -> bool {
     let name = l.slot.form.name();
     l.part.is_none()
         && l.slot.dims == 3
@@ -401,7 +398,7 @@ fn is_pageable(l: &Loaded) -> bool {
 }
 
 /// Bytes reserved in the descriptor buffer for `experts` entries.
-fn desc_bytes(experts: usize) -> usize {
+pub(crate) fn desc_bytes(experts: usize) -> usize {
     aligned(TABLE + experts * 8)
 }
 

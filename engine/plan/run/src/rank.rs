@@ -12,7 +12,7 @@ use tessera_gpukit::backend::OnGpu;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_kv::Move;
-use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, ReduceScatter, crosses};
+use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, ReduceScatter};
 use tessera_lower::{Launching, Plan, Step};
 use tessera_mem::{DType, Tensor};
 
@@ -396,7 +396,7 @@ impl<T: Transport> Rank<T> {
                 let span = from..end;
                 let has_cross = span
                     .clone()
-                    .any(|i| crosses(self.runner.run().plan().steps[i].kernel.name()));
+                    .any(|i| self.runner.run().plan().steps[i].kernel.crosses());
                 let Inner::Device(dev) = &mut self.runner else {
                     unreachable!()
                 };
@@ -547,7 +547,7 @@ impl<T: Transport> Rank<T> {
         let mut sum_secs = 0.0f64;
         for i in steps.clone() {
             let step = &self.runner.run().plan().steps[i];
-            if !crosses(step.kernel.name()) {
+            if !step.kernel.crosses() {
                 continue;
             }
             let step = step.clone();
@@ -696,8 +696,7 @@ impl<T: Transport> Run for Rank<T> {
     }
 
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {
-        let name = self.runner.run().plan().steps[step].kernel.name();
-        if crosses(name) {
+        if self.runner.run().plan().steps[step].kernel.crosses() {
             let start = Instant::now();
             for _ in 0..times {
                 self.submit(step..step + 1)?;
@@ -726,7 +725,7 @@ impl<T: Transport> Run for Rank<T> {
     fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {
         let has_cross = steps
             .clone()
-            .any(|i| crosses(self.runner.run().plan().steps[i].kernel.name()));
+            .any(|i| self.runner.run().plan().steps[i].kernel.crosses());
         if !has_cross {
             return self.runner.run_mut().clocked(steps);
         }

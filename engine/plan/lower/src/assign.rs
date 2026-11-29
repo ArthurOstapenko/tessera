@@ -1,12 +1,12 @@
 //! Packs values into contiguous arenas, for one op order.
 
-use crate::hazard::{COMM_LANE, overlaps};
-use crate::kernel::KernelRef;
-use crate::kernels::{Map, crosses};
-use crate::plan::{KeptInfo, Loaded, Output, Plan, Share, Slot, Step, pack_shape};
+use crate::KernelRef;
+use crate::kernels::Map;
 use crate::select::{Home, Selected, Val, Value};
+use crate::{KeptInfo, Loaded, Output, Plan, Share, Slot, Step, pack_shape};
 use std::collections::BTreeMap;
 use tessera_graph::DType;
+use tessera_steps::hazard::{COMM_LANE, overlaps};
 
 /// A last use that never comes: weights, inputs and outputs.
 const FOREVER: usize = usize::MAX;
@@ -136,7 +136,7 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
     let mut extended = vec![false; s.values.len()];
     for (at, &i) in order.iter().enumerate() {
         let op = &s.ops[i];
-        if !crosses(op.kernel.name()) {
+        if !op.kernel.crosses() {
             continue;
         }
         let join = order[at + 1..]
@@ -146,13 +146,13 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
                 let later = &s.ops[j];
                 let reads_out = later.reads.contains(&op.write)
                     || op.also.iter().any(|w| later.reads.contains(w));
-                (!crosses(later.kernel.name()) && reads_out).then_some(at + 1 + d)
+                (!later.kernel.crosses() && reads_out).then_some(at + 1 + d)
             })
             .unwrap_or(FOREVER);
         let end = join.min(order.len());
         if !order[at + 1..end]
             .iter()
-            .any(|&j| !crosses(s.ops[j].kernel.name()))
+            .any(|&j| !s.ops[j].kernel.crosses())
         {
             continue;
         }
@@ -484,7 +484,7 @@ impl Buffers<'_> {
             return false;
         }
         let op = &self.s.ops[i];
-        if self.lanes[at] != 0 || crosses(op.kernel.name()) {
+        if self.lanes[at] != 0 || op.kernel.crosses() {
             return true;
         }
         let active = &self.plan.steps[self.wave_start..];

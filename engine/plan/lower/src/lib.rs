@@ -5,20 +5,13 @@
     reason = "the workspace dead code check removes unused is_empty"
 )]
 
-mod abi;
 mod assign;
-mod body;
 mod cache;
 mod cost;
 mod cut;
 mod error;
-mod extent;
 pub mod form;
-pub mod hazard;
-mod kernel;
 pub mod kernels;
-pub mod paging;
-mod plan;
 mod recipe;
 pub mod rule;
 mod schedule;
@@ -26,19 +19,12 @@ mod select;
 pub mod sites;
 mod tree;
 
-pub use abi::{Arg, Launch, Shape, Source, ToArg, define_prefix, prefixed};
 pub use assign::{assign, assign_waves};
-pub use body::{GUESS, small, source};
 pub use cache::Cache;
-pub use cost::{ASKERS, Ask, Device, kernel_identity};
+pub use cost::{ASKERS, Ask, Device, UNPROVEN};
 pub use cut::{cut, cut_region};
 pub use error::{Size, Unsupported};
-pub use extent::Extent;
 pub use form::{Filed, Pins, Site, Weight};
-pub use kernel::{
-    COMMIT, Collective, Keeping, Kernel, KernelRef, Needs, PEEK, Resident, UNPROVEN, load_key,
-};
-pub use plan::{KeptInfo, Loaded, Output, Plan, Share, Slot, Step};
 pub use recipe::{
     Compute, Dtype, KNOBS, Knob, Knobs, Launching, Recipe, Scoped, Wires, find_knob, labels,
     register_knob,
@@ -53,10 +39,16 @@ pub use tessera_kernel_macro::Kernel;
 pub use tessera_mem::{Buffer, DType, Tensor, View};
 pub use tessera_platform::{Limits, Platform};
 pub use tessera_sim::{Cluster, Fit, Link, Zone, ZoneKind};
+pub use tessera_steps::{
+    Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, Launch, Loaded,
+    Needs, Output, PEEK, Plan, Resident, Shape, Share, Slot, Source, Step, ToArg, define_prefix,
+    kernel_identity, load_key, prefixed, small, source,
+};
 pub use tessera_work::{Load, Ops};
 pub use tree::{RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring};
 
 use tessera_graph::{DimName, Graph};
+use tessera_steps::pack_shape;
 
 /// Selects kernels, orders them, then assigns buffers.
 pub fn lower(

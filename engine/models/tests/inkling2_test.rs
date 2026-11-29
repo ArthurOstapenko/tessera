@@ -487,8 +487,8 @@ fn metal_experts_fast() {
 /// Metal lowering compacts independent ops into concurrent waves.
 #[test]
 fn metal_waves_compact() {
-    use tessera_lower::hazard::{hazards, overlaps};
     use tessera_lower::{assign, assign_waves, schedule, schedule_waves, select};
+    use tessera_steps::hazard::{hazards, overlaps};
 
     let c = Config::mini(1, 4096);
     let g = stepper::<Coded>(&c);

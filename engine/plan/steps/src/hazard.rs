@@ -1,10 +1,9 @@
 //! Which steps must keep their order, on any lane.
 
-use crate::kernels::{Stage, crosses};
 use crate::plan::{Plan, Slot, Step};
 
 /// The lane cross-rank steps run on beside compute.
-pub(crate) const COMM_LANE: u8 = 1;
+pub const COMM_LANE: u8 = 1;
 /// The lane host copies run on beside compute.
 pub const COPY_LANE: u8 = 2;
 
@@ -31,14 +30,14 @@ fn stages(copy: &Step, other: &Step) -> bool {
 
 /// Whether `later` waits for `earlier`. `turns`: copies wait for sums.
 pub fn hazards(earlier: &Step, later: &Step, turns: bool) -> bool {
-    if crosses(earlier.kernel.name()) && crosses(later.kernel.name()) {
+    if earlier.kernel.crosses() && later.kernel.crosses() {
         return true;
     }
-    if earlier.kernel.name() == Stage::NAME {
-        return (turns && crosses(later.kernel.name())) || stages(earlier, later);
+    if earlier.kernel.staged().is_some() {
+        return (turns && later.kernel.crosses()) || stages(earlier, later);
     }
-    if later.kernel.name() == Stage::NAME {
-        return (turns && crosses(earlier.kernel.name())) || stages(later, earlier);
+    if later.kernel.staged().is_some() {
+        return (turns && earlier.kernel.crosses()) || stages(later, earlier);
     }
     let raw = writes(earlier).any(|w| later.reads.iter().any(|&r| overlaps(w, r)));
     let war = earlier

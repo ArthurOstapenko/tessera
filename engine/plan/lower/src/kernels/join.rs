@@ -1,6 +1,6 @@
 //! Joins rows of two inputs along the last axis.
 
-use crate::abi::Source;
+use crate::Source;
 use crate::form::Load as Stored;
 use crate::{Extent, Kernel};
 use tessera_codegen::prelude::*;

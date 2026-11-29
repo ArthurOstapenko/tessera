@@ -4,14 +4,14 @@ use crate::Error;
 use tessera_gpukit::device::COPY_LANE;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_lower::Step;
-use tessera_lower::hazard::hazards;
 use tessera_lower::kernels::{Batches, Ring};
-use tessera_lower::paging::{Forecast, Unknown};
-use tessera_lower::paging::{Lent, Loan};
 use tessera_mem::Backing;
+use tessera_steps::hazard::hazards;
+use tessera_steps::paging::{Forecast, Unknown};
+use tessera_steps::paging::{Lent, Loan};
 
 // The plan's copy lane is the device's copy stream.
-const _: () = assert!(tessera_lower::hazard::COPY_LANE == tessera_gpukit::device::COPY_LANE);
+const _: () = assert!(tessera_steps::hazard::COPY_LANE == tessera_gpukit::device::COPY_LANE);
 
 /// Maximum distinct execution lanes tracked per plan.
 const MAX_LANES: usize = 4;

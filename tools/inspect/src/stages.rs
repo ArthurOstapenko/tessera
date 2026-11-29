@@ -157,7 +157,7 @@ impl Setup<'_> {
                     covers,
                     bytes: step.write.bytes() + step.also.iter().map(|s| s.bytes()).sum::<usize>(),
                     seconds: device.step_seconds(&plan, step).unwrap_or(0.0),
-                    sum: tessera_lower::kernels::crosses(step.kernel.name()),
+                    sum: step.kernel.crosses(),
                     text: at,
                 });
             }

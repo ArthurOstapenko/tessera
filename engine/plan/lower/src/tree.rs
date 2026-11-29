@@ -2,10 +2,10 @@
 
 mod own;
 
-use crate::extent::Extent;
+use crate::Extent;
+use crate::Share;
 use crate::form::{F32_FORM, Load, Pins, Site};
 use crate::kernels::MapStage;
-use crate::plan::Share;
 use crate::recipe::{Compute, Knobs};
 use crate::rule::Rule;
 use crate::select::Home;
@@ -336,6 +336,14 @@ fn sized(
 }
 
 impl<'a> Tree<'a> {
+    /// How this launch treats recurrent state.
+    pub fn keeping(&self) -> crate::Keeping {
+        match self.size(crate::PEEK) {
+            Some(_) => crate::Keeping::Peeks,
+            None => crate::Keeping::Stores,
+        }
+    }
+
     /// Views `entry` at these sizes, one node per row stage.
     pub fn new(
         g: &'a Graph,
