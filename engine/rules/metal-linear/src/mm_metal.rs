@@ -7,6 +7,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, 
 
 const THREADS_32: usize = 128;
 const THREADS_64: usize = 256;
+const BN_16: usize = 32;
 const BN: usize = 64;
 const BK: usize = 32;
 const STRIDE: usize = 36;
@@ -19,6 +20,7 @@ struct EntrySet {
     form: &'static str,
     block: bool,
     min_m: usize,
+    e16: Option<&'static str>,
     e32: &'static str,
     e64: &'static str,
 }
@@ -28,6 +30,7 @@ const ENTRIES: &[EntrySet] = &[
         form: "f16",
         block: false,
         min_m: 64,
+        e16: None,
         e32: "mm32_f16",
         e64: "mm64_f16",
     },
@@ -35,6 +38,7 @@ const ENTRIES: &[EntrySet] = &[
         form: "fp8",
         block: false,
         min_m: 32,
+        e16: None,
         e32: "mm32_fp8",
         e64: "mm64_fp8",
     },
@@ -42,6 +46,7 @@ const ENTRIES: &[EntrySet] = &[
         form: "mxfp8",
         block: true,
         min_m: 9,
+        e16: Some("mm16_mxfp8"),
         e32: "mm32_mxfp8",
         e64: "mm64_mxfp8",
     },
@@ -49,6 +54,7 @@ const ENTRIES: &[EntrySet] = &[
         form: "q8_0",
         block: true,
         min_m: 9,
+        e16: Some("mm16_q8_0"),
         e32: "mm32_q8_0",
         e64: "mm64_q8_0",
     },
@@ -56,6 +62,7 @@ const ENTRIES: &[EntrySet] = &[
         form: "int4_g32",
         block: true,
         min_m: 9,
+        e16: Some("mm16_int4_g32"),
         e32: "mm32_int4_g32",
         e64: "mm64_int4_g32",
     },
@@ -63,6 +70,7 @@ const ENTRIES: &[EntrySet] = &[
         form: "q4_0",
         block: true,
         min_m: 9,
+        e16: Some("mm16_q4_0"),
         e32: "mm32_q4_0",
         e64: "mm64_q4_0",
     },
@@ -87,6 +95,7 @@ struct MetalMm {
     n: usize,
     k: usize,
     bm: usize,
+    bn: usize,
     form: &'static dyn Stored,
     entry: &'static str,
 }
@@ -100,13 +109,13 @@ fn mm_accepts(k: &MetalMm, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn mm_threads(bm: usize) -> usize {
-    if bm == 32 { THREADS_32 } else { THREADS_64 }
+    if bm <= 32 { THREADS_32 } else { THREADS_64 }
 }
 
 fn mm_needs(k: &MetalMm) -> Needs {
     Needs {
         lanes: 32,
-        group_bytes: (k.bm + BN) * STRIDE * 4,
+        group_bytes: (k.bm + k.bn) * STRIDE * 4,
         group_threads: mm_threads(k.bm),
         tile: true,
         compiler: true,
@@ -117,7 +126,7 @@ fn mm_needs(k: &MetalMm) -> Needs {
 
 fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
     let gm = k.m.div_ceil(k.bm);
-    let gn = k.n.div_ceil(BN);
+    let gn = k.n.div_ceil(k.bn);
     let bands = gm.div_ceil(8);
     let threads = mm_threads(k.bm);
     Some(Load {
@@ -130,13 +139,13 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
         ],
         written: (4 * k.m * k.n) as f64,
         flight: 64.0,
-        group_bytes: ((k.bm + BN) * STRIDE * 4) as f64,
+        group_bytes: ((k.bm + k.bn) * STRIDE * 4) as f64,
         ..Load::default()
     })
 }
 
 fn mm_launches(k: &MetalMm, step: &Step) -> Vec<Launch> {
-    let across = k.m.div_ceil(k.bm) * k.n.div_ceil(BN);
+    let across = k.m.div_ceil(k.bm) * k.n.div_ceil(k.bn);
     vec![Launch {
         args: vec![
             step.read(0),
@@ -166,16 +175,21 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if site.m < set.min_m || (set.block && !site.k.is_multiple_of(BK)) {
         return None;
     }
-    let (bm, entry) = if site.m <= 32 {
-        (32, set.e32)
+    let (bm, bn, entry) = if let Some(e16) = set.e16
+        && site.m <= 16
+    {
+        (16, BN_16, e16)
+    } else if site.m <= 32 {
+        (32, BN, set.e32)
     } else {
-        (64, set.e64)
+        (64, BN, set.e64)
     };
     let kernel = MetalMm {
         m: site.m,
         n: site.n,
         k: site.k,
         bm,
+        bn,
         form: site.form,
         entry,
     };

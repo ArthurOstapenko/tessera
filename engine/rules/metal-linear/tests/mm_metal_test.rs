@@ -7,9 +7,9 @@ use tessera_graph::DimName::{Hidden, Rows, Vocab};
 use tessera_graph::{DType, Dim, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
-use tessera_lower::{Backend, Device, Pick, Pins, View, lower};
+use tessera_lower::{Backend, Device, Limits, Pick, Pins, Platform, Shape, Source, View, lower};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Linear, Model, Weights};
 
@@ -32,6 +32,7 @@ fn mm_metal_matches() {
     ];
     let shapes = [
         (11usize, 19usize, 32usize),
+        (16, 128, 64),
         (32, 64, 64),
         (37, 131, 96),
         (71, 73, 37),
@@ -102,5 +103,64 @@ fn mm_metal_matches() {
                 "{fname} {m}x{n}x{k}: off vs interp {off_ref:e}"
             );
         }
+    }
+}
+
+#[test]
+fn small_tile_select() {
+    let model = Model::new(vec![
+        Dim::bounded(Rows, 64),
+        Dim::fixed(Hidden, 2304),
+        Dim::fixed(Vocab, 1024),
+    ]);
+    let [x] = model.entry(
+        EntryKind::Step,
+        [Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Rows, Hidden], DType::F32),
+        }],
+    );
+    let mut path = vec![PathSeg::Field("w".into())];
+    let w_sym = Linear::declare(&model, &mut path, &[Hidden.into(), Vocab.into()]);
+    let out = x.matmul(&w_sym);
+    let g = model.finish([(Role::Logits, &out)]);
+    let m4 = Platform {
+        backend: "metal".into(),
+        arch: "apple9".into(),
+        name: "Apple M4 Pro".into(),
+        units: 20,
+        bandwidth: 273e9,
+        ..Platform::assumed(Limits::assumed())
+    };
+    let cases = [
+        ("int4_g32", 9u64, "mm16_int4_g32", 32usize, 6_912usize),
+        ("int4_g32", 16, "mm16_int4_g32", 32, 6_912),
+        ("mxfp8", 12, "mm16_mxfp8", 32, 6_912),
+        ("q8_0", 15, "mm16_q8_0", 32, 6_912),
+        ("q4_0", 16, "mm16_q4_0", 32, 6_912),
+        ("int4_g32", 17, "mm32_int4_g32", 16, 13_824),
+        ("int4_g32", 33, "mm64_int4_g32", 16, 18_432),
+    ];
+    for (fname, m, want_entry, want_across, want_smem) in cases {
+        let dev = Device::guess(&host())
+            .on(m4.clone())
+            .favoring("mm_metal")
+            .pinned(Pins {
+                weights: named(fname).unwrap(),
+                ..Default::default()
+            });
+        let p = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        let step = &p.steps[0];
+        assert_eq!(step.rule, "mm_metal", "{fname} m={m}");
+        let Source::Fixed { entry, .. } = step.kernel.source() else {
+            panic!("fixed metal source");
+        };
+        assert_eq!(entry, want_entry, "{fname} m={m}");
+        assert_eq!(step.kernel.needs().group_bytes, want_smem, "{fname} m={m}");
+        let launch = step.kernel.launches(step).remove(0);
+        let Shape::Grid { across, .. } = launch.shape else {
+            panic!("grid launch");
+        };
+        assert_eq!(across, want_across, "{fname} m={m}");
     }
 }
