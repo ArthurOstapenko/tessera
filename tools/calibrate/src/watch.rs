@@ -16,11 +16,11 @@ use tessera_bundle::names::Rule as NameRule;
 use tessera_bundle::parts::{self, Part, Spec};
 use tessera_engine::comm::{Error as CommError, Transport};
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
-use tessera_graph::{DType, Graph, Op, Parts, PathSeg, Region, Size, shard_mode};
+use tessera_graph::{DType, Graph, Op, Parts, PathSeg, Region, Size, cut_region, shard_mode};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, named};
 use tessera_lower::{
     Cluster, Device, Launching, Pins, Plan, Recipe, Settings, Source, Step, Tensor, View, Weight,
-    Wires, ZoneKind, cut_region, lower,
+    Wires, ZoneKind, lower,
 };
 use tessera_run::{Outcome, Rank, Reload, Run, open};
 use tessera_serve::start::Options;

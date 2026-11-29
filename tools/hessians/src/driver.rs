@@ -12,9 +12,9 @@ use std::path::PathBuf;
 use tessera_bundle::family::mla::{config as mla_config, rules as mla_rules};
 use tessera_checkpoint::hessian::{HessianMeta, valid_hex, weights_id};
 use tessera_checkpoint::{Offer, open as open_ckpt};
-use tessera_graph::{CalibTap, Composite, Graph, Op, PathSeg, Role};
+use tessera_graph::{CalibTap, Composite, Graph, Op, PathSeg, Role, cut_region};
 use tessera_interp::{Tensor, run};
-use tessera_lower::{Weight, cut_region};
+use tessera_lower::Weight;
 use tessera_models::mla;
 
 /// Validated metadata, token batches, and resume state for one run.

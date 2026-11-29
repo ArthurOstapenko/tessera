@@ -1,8 +1,8 @@
 //! Checks per-layer calibration Gram taps against the CPU interpreter.
 
 use tessera_graph::{CalibTap, Composite, Op, Role};
+use tessera_graph::{cut, cut_region};
 use tessera_interp::{Tensor, run};
-use tessera_lower::{cut, cut_region};
 use tessera_models::{Stack, mla, qwen4_exp, qwen35};
 use tessera_testkit::{Noise, weights};
 

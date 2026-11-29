@@ -5,11 +5,10 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 use std::collections::{BTreeMap, BTreeSet};
 use tessera_engine::trellis;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Composite, NodeId, Op, verify};
+use tessera_graph::{Composite, NodeId, Op, cut_region, verify};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{
-    Backend, Cluster, Device, Pick, Pins, Settings, Source, Zone, ZoneKind, cut_region, lower,
-    rules,
+    Backend, Cluster, Device, Pick, Pins, Settings, Source, Zone, ZoneKind, lower, rules,
 };
 use tessera_sim::Chip;
 use tessera_testkit::graphs::picked;

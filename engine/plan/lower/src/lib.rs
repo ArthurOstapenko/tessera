@@ -8,7 +8,6 @@
 mod assign;
 mod cache;
 mod cost;
-mod cut;
 mod error;
 pub mod form;
 pub mod kernels;
@@ -22,7 +21,6 @@ mod tree;
 pub use assign::{assign, assign_waves};
 pub use cache::Cache;
 pub use cost::{ASKERS, Ask, Device, UNPROVEN};
-pub use cut::{cut, cut_region};
 pub use error::{Size, Unsupported};
 pub use form::{Filed, Pins, Site, Weight};
 pub use recipe::{

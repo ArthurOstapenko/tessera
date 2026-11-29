@@ -103,13 +103,13 @@ fn cut_small_dense() {
         };
         g.regions.push(r.clone());
         let ids: Vec<NodeId> = (1..=n).map(|i| NodeId(i as u32)).collect();
-        let plain = tessera_lower::cut(&g, &ids);
+        let plain = tessera_graph::cut(&g, &ids);
         verify(&plain).unwrap();
         assert_eq!(
             (plain.nodes.len(), plain.entries[0].outputs.len()),
             (n + 1, 1)
         );
-        let reg = tessera_lower::cut_region(&g, &r);
+        let reg = tessera_graph::cut_region(&g, &r);
         verify(&reg).unwrap();
         assert_eq!(
             (

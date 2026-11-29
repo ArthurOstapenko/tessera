@@ -30,6 +30,7 @@ pub use node::{
 pub use numerics::{Math, Numerics, Order, sums_ranks};
 pub use own::{own_rows, own_rows_attn};
 pub use parts::Parts;
+pub use regions::{cut, cut_region};
 pub use scalar::{Bf16, E2M1, E4M3, E8M0, F16};
 pub use shard::{Sharded, Shares, Whole, shard, shard_aligned, shard_mode};
 pub use split::{HALF_ROWS, split_batch};

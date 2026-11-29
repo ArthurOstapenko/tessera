@@ -5,10 +5,10 @@ use tessera_kernels as _;
 use tessera_linear as _;
 
 use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Seqs};
-use tessera_graph::{DType, Dim, DimName, Graph, NodeId, verify};
+use tessera_graph::{DType, Dim, DimName, Graph, NodeId, cut, verify};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Limits, Pins, Plan, Platform, Settings, View, cut, lower, rules};
+use tessera_lower::{Device, Limits, Pins, Plan, Platform, Settings, View, lower, rules};
 use tessera_run::open;
 use tessera_run::testing::{host, lockstep, runs};
 use tessera_testkit::graphs::{self, floats, ids};
