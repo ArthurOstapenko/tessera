@@ -1,6 +1,6 @@
 name: PR checks
 
-# Checks the pull request itself: title, body, protected files, labels
+# Checks the pull request itself: title, body, credits, protected files, labels
 # and settings. CI's success job needs this run to pass.
 # pull_request_target runs main's copy of this file and its scripts,
 # so a PR cannot change its own checks. It never runs PR code.
@@ -47,6 +47,12 @@ jobs:
         run: |
           printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.txt"
           tools/scripts/check-coauthors.sh --message "$RUNNER_TEMP/body.txt"
+      - name: Author is listed in CREDITS.md
+        if: ${{ !cancelled() }}
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+        run: tools/scripts/credits-check.sh
       - name: Label changes to protected files
         if: ${{ !cancelled() && contains(fromJSON('["opened", "reopened", "synchronize", "ready_for_review"]'), github.event.action) }}
         env:
