@@ -8,10 +8,12 @@ set -e
 bots='anthropic|claude|openai|chatgpt|codex|z\.ai|zhipu|glm|copilot|gemini|cursor|devin|aider|\[bot\]'
 unread='<(no-?reply|bot)@|\.(invalid|example|test|localhost)>'
 pattern="^[[:space:]]*co-authored-by:.*($bots|$unread)"
+# The project's own release-please app.
+release='^[[:space:]]*co-authored-by:[[:space:]]*kindling-release-bot\[bot\][[:space:]]*<360750344\+kindling-release-bot\[bot\]@users\.noreply\.github\.com>[[:space:]]*$'
 
 # Prints offending lines from stdin. True if any.
 offending() {
-    grep -v '^#' | grep -Ei "$pattern"
+    grep -v '^#' | grep -Eiv "$release" | grep -Ei "$pattern"
 }
 
 if [ "$1" = "--message" ]; then
