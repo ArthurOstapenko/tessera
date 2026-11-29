@@ -731,7 +731,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             )
         }
         "bf16" if m <= 32 && n.is_multiple_of(32) && k.is_multiple_of(64) => (MmKind::Bf16, 1),
-        "bf16" if n.is_multiple_of(16) && k.is_multiple_of(16) => {
+        "bf16" if k.is_multiple_of(16) => {
             let steps = k.div_ceil(32);
             let set = set_ks(tree, "fast_mm_bf16_sk", steps);
             let ks = set.unwrap_or_else(|| r64_ks(m, n, steps));
@@ -742,9 +742,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             }
         }
         "bf16" => {
-            return Some(Err(format!(
-                "n={n}, k={k} not aligned for bf16 (needs n%16 & k%16)"
-            )));
+            return Some(Err(format!("k={k} is not a multiple of 16 for bf16")));
         }
         "mxfp8" if n.is_multiple_of(16) && k.is_multiple_of(512) => {
             let set = set_ks(tree, "fast_mm_mxfp8_sk", k / 512);
@@ -890,6 +888,7 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site(tree, mat)?;
     if site.form.name() != "bf16"
+        || !site.n.is_multiple_of(16)
         || site.m <= 64
         || site.m.div_ceil(128) * site.n.div_ceil(128) < 32
     {
