@@ -1,4 +1,5 @@
 {
+  "requires": ["<arg_key>"],
   "fields": {
     "content": {
       "close": [

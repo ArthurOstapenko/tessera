@@ -3,50 +3,46 @@
 use super::call::json_wrapper_keys;
 use super::{BlockSpec, Body, Opener, ResponseParser};
 use crate::template::Template;
+use serde::Deserialize;
 use std::error::Error;
 
-struct Format {
-    name: &'static str,
-    json: &'static str,
-    /// Text the chat template must hold besides the opener.
-    also: &'static [&'static str],
+/// Text the chat template must hold besides the opener.
+#[derive(Deserialize)]
+struct Needs {
+    #[serde(default)]
+    requires: Vec<String>,
 }
 
 macro_rules! formats {
-    ($($name:literal $(also $($also:literal),+)?;)*) => {
-        &[$(Format {
-            name: $name,
-            json: include_str!(concat!($name, ".json")),
-            also: &[$($($also),+)?],
-        }),*]
+    ($($name:literal),*) => {
+        &[$(($name, include_str!(concat!($name, ".json")))),*]
     };
 }
 
-/// Most specific first: a longer marker set wins.
-const FORMATS: &[Format] = formats! {
-    "inkling2";
-    "gemma4";
-    "deepseek";
-    "granite";
-    "qwen35" also "<function=";
-    "glm53" also "<arg_key>";
-    "smollm2" also "<tool_call>[";
-    "qwen3";
-};
+/// Built-in formats by name, with their JSON.
+const FORMATS: &[(&str, &str)] = formats![
+    "deepseek", "gemma4", "glm53", "granite", "inkling2", "qwen3", "qwen35", "smollm2"
+];
 
-/// The first format `chat` writes, and its name.
+/// The first format `chat` writes. Longer `requires` lists go first.
 pub(super) fn pick(
     chat: &Template,
 ) -> Result<Option<(&'static str, ResponseParser)>, Box<dyn Error + Send + Sync>> {
-    for format in FORMATS {
-        let parser = ResponseParser::compile(serde_json::from_str(format.json)?)?;
+    let mut formats = Vec::with_capacity(FORMATS.len());
+    for &(name, json) in FORMATS {
+        let needs: Needs = serde_json::from_str(json)?;
+        formats.push((needs.requires, name, json));
+    }
+    formats.sort_by_key(|(requires, name, _)| (std::cmp::Reverse(requires.len()), *name));
+    for (requires, name, json) in formats {
+        let parser = ResponseParser::compile(serde_json::from_str(json)?)?;
         let opener = parser
             .tool_calls
             .as_ref()
             .and_then(|t| t.open.triggers().first().copied());
         let Some(opener) = opener else { continue };
-        if chat.mentions(opener.trim()) && format.also.iter().all(|s| chat.mentions(s)) {
-            return Ok(Some((format.name, parser)));
+        if chat.mentions(opener.trim()) && requires.iter().all(|s| chat.mentions(s)) {
+            return Ok(Some((name, parser)));
         }
     }
     Ok(None)

@@ -1,4 +1,5 @@
 {
+  "requires": ["<function="],
   "fields": {
     "content": {"close": "<|im_end|>", "content": "text"},
     "thinking": {"open": "<think>\n", "close": "</think>", "content": "text"},
