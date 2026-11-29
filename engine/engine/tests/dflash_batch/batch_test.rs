@@ -276,3 +276,82 @@ fn taps_before_final_layer() {
     let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &s);
     assert_eq!(run_batch_reqs(&mut te, &mut dr, &[(&prompt, 8)])[0], want);
 }
+
+#[test]
+fn batch_dflash2_and_dspine() {
+    let mut cfg = Config::toy(2, 32);
+    cfg.stack.taps = vec![1, 2];
+    let spec = target_spec(
+        cfg.stack.vocab,
+        cfg.stack.hidden,
+        cfg.stack.layers,
+        cfg.tied,
+    );
+    let t_graph = stepper::<Norm, Swiglu>(&cfg);
+    let tw = weights(&t_graph, &mut Noise(157));
+    let prompts: &[(&[u32], usize)] = &[(&[2, 5, 1, 7], 8), (&[4, 2, 6, 3], 8)];
+
+    let mut d2 = dflash::Config::toy(&spec, 4, 0, 2, 32);
+    d2.conv = Some(dflash::ConvConfig {
+        taps: 2,
+        group_size: 4,
+    });
+    d2.selector = Some(dflash::SelectorConfig {
+        rank: 4,
+        top_k: 3,
+        svd_rank: None,
+    });
+    let mut d3 = dflash::Config::toy(&spec, 4, 0, 2, 32);
+    d3.conv = Some(dflash::ConvConfig {
+        taps: 2,
+        group_size: 4,
+    });
+    d3.bridge = Some(dflash::BridgeConfig {
+        code_size: 4,
+        rank: 4,
+        top_k: 3,
+        eps: 1e-6,
+    });
+
+    for (label, d_cfg, seed) in [("dflash2", d2, 163), ("dspine", d3, 167)] {
+        let d_graph = dflash::stepper::<Norm>(&d_cfg);
+        let dw = weights(&d_graph, &mut Noise(seed));
+        for settings in runs() {
+            let mut solo_launches = 0u64;
+            let mut want = Vec::with_capacity(prompts.len());
+            for &(p, max) in prompts {
+                let mut te = open_target(&t_graph, &tw, 32, &settings);
+                let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
+                let (ev, _) = spec_events(|e| {
+                    Speculate::new(&mut te, &mut dr)
+                        .unwrap()
+                        .generate(req(p, max), e)
+                });
+                solo_launches += dr.launches();
+                want.push(collect_ids(&ev));
+            }
+            let mut te = open_target(&t_graph, &tw, 32, &settings);
+            let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
+            let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
+            let chans: Vec<_> = prompts
+                .iter()
+                .map(|&(p, max)| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
+                    rx
+                })
+                .collect();
+            while batch.step().unwrap() {}
+            let got: Vec<Vec<u32>> = chans
+                .into_iter()
+                .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
+                .collect();
+            assert_eq!(got, want, "{label}");
+            assert!(
+                dr.launches() < solo_launches,
+                "{label}: batched launches {} should be fewer than solo sum {solo_launches}",
+                dr.launches()
+            );
+        }
+    }
+}

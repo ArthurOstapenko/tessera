@@ -3,13 +3,13 @@
 use crate::decoder::{HeadNorm, Layer, Mlp, Swiglu, rope_theta};
 pub use crate::dflash_shard::shard;
 use crate::keys::{At, Keys, Offered};
-use crate::shared::{Dense, PreRotated, Rotated, Stack, join_rows, with_head};
+use crate::shared::{Dense, PreRotated, Rotated, Stack, join, join_rows, with_head};
 use serde_json::json;
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, Embed, EntryKind, Graph, Kept, Linear, Mask, Model, Norm,
-    Pairs, PathSeg, Port, Role, Size, Tensor, TensorType, Vector, Weights,
+    Pairs, PathSeg, Port, Role, Tensor, TensorType, Vector, Weights,
 };
 
 /// Dynamic grouped causal convolution dimensions for DFlash2 layers.
@@ -316,10 +316,14 @@ impl Config {
         let mut dims = self
             .stack
             .dims(&[(KvHeads, self.kv_heads), (Embedding, self.tap_width())]);
-        dims.push(Dim {
-            name: Rows,
-            size: Size::Bounded(self.stack.max_context),
-        });
+        let rows = self
+            .stack
+            .max_context
+            .max(self.stack.max_seqs * self.block_size);
+        dims.extend([
+            Dim::bounded(Rows, rows),
+            Dim::bounded(Picks, self.stack.max_seqs),
+        ]);
         dims
     }
 }
@@ -358,8 +362,8 @@ fn entry_ports(m: &Model, block: u64) -> Ports {
         role,
         ty: TensorType::new(shape, dtype),
     };
-    let blk: DimExpr = block.into();
-    let kv: DimExpr = Rows + block;
+    let blk: DimExpr = Picks * block;
+    let kv: DimExpr = Rows + Picks * block;
     let [bt, bp, bs, ap, ct, kp, ks] = m.entry(
         EntryKind::Step,
         [
@@ -393,8 +397,8 @@ fn attention<N: HeadNorm, D: Dense>(
     p: &Ports,
     [keys, values]: &Cache,
 ) -> Tensor {
-    let blk: DimExpr = c.block_size.into();
-    let kv_rows: DimExpr = Rows + c.block_size;
+    let blk: DimExpr = Picks * c.block_size;
+    let kv_rows: DimExpr = Rows + Picks * c.block_size;
     let kv_in = join_rows(ctx, h);
     let q =
         l.q.apply(h)
@@ -475,25 +479,28 @@ impl ConvWeights {
     ) -> Tensor {
         let groups = hidden / conv.group_size;
         let gs = conv.group_size;
-        let x_g = x.reshape(vec![block.into(), groups.into(), gs.into()]);
+        let x3 = x.reshape(vec![Picks.into(), block.into(), Hidden.into()]);
+        let g4 = vec![Picks.into(), block.into(), groups.into(), gs.into()];
+        let x_g = x.reshape(g4.clone());
         let base = self.base.scale(1.0);
         let mut out: Option<Tensor> = None;
         for tap in 0..conv.taps {
             let b = base
                 .slice(0, side, 1u64)
                 .slice(1, tap, 1u64)
-                .reshape(vec![1u64.into(), groups.into(), gs.into()])
-                .expand(0, block);
+                .reshape(vec![1u64.into(), 1u64.into(), groups.into(), gs.into()])
+                .expand(0, Picks)
+                .expand(1, block);
             let d = delta
                 .slice(1, tap, 1u64)
-                .reshape(vec![block.into(), groups.into(), 1u64.into()])
-                .expand(2, gs);
+                .reshape(vec![Picks.into(), block.into(), groups.into(), 1u64.into()])
+                .expand(3, gs);
             let shifted = if tap == 0 {
                 x_g.clone()
             } else if tap < block {
-                let zeros = x.slice(0, 0u64, tap).scale(0.0);
-                let prev = x.slice(0, 0u64, block - tap);
-                join_rows(&zeros, &prev).reshape(vec![block.into(), groups.into(), gs.into()])
+                let zeros = x3.slice(1, 0u64, tap).scale(0.0);
+                let prev = x3.slice(1, 0u64, block - tap);
+                join(&zeros, &prev).reshape(g4.clone())
             } else {
                 x_g.scale(0.0)
             };
@@ -504,13 +511,14 @@ impl ConvWeights {
             });
         }
         out.expect("conv taps >= 1")
-            .reshape(vec![block.into(), Hidden.into()])
+            .reshape(vec![Picks * block, Hidden.into()])
     }
 
     fn prepare(&self, x: &Tensor, block: u64, hidden: u64, conv: ConvConfig) -> (Tensor, Tensor) {
         let groups = hidden / conv.group_size;
+        let blk: DimExpr = Picks * block;
         let coeff = x.matmul(&self.proj).reshape(vec![
-            block.into(),
+            blk.clone(),
             2u64.into(),
             conv.taps.into(),
             groups.into(),
@@ -518,11 +526,10 @@ impl ConvWeights {
         let d0 =
             coeff
                 .slice(1, 0u64, 1u64)
-                .reshape(vec![block.into(), conv.taps.into(), groups.into()]);
-        let d1 =
-            coeff
-                .slice(1, 1u64, 1u64)
-                .reshape(vec![block.into(), conv.taps.into(), groups.into()]);
+                .reshape(vec![blk.clone(), conv.taps.into(), groups.into()]);
+        let d1 = coeff
+            .slice(1, 1u64, 1u64)
+            .reshape(vec![blk, conv.taps.into(), groups.into()]);
         (self.convolve(x, &d0, 0, block, hidden, conv), d1)
     }
 
@@ -593,6 +600,31 @@ struct SelectorWeights {
     books: SelectorCodebooks,
 }
 
+/// Gathers predecessor token rows `[anchor, prev_0..prev_{n-2}]` per slot.
+fn gather_pred(
+    tbl: &Tensor,
+    block_tokens: &Tensor,
+    cands_flat: &Tensor,
+    (block, n, k, w): (u64, u64, u64, u64),
+) -> Tensor {
+    let anchor = tbl
+        .gather(block_tokens)
+        .reshape(vec![Picks.into(), block.into(), w.into()])
+        .slice(1, 0u64, 1u64)
+        .expand(1, k)
+        .reshape(vec![Picks.into(), 1u64.into(), (k * w).into()]);
+    let joined = if n > 1 {
+        let prev = tbl
+            .gather(cands_flat)
+            .reshape(vec![Picks.into(), n.into(), (k * w).into()])
+            .slice(1, 0u64, n - 1);
+        join(&anchor, &prev)
+    } else {
+        anchor
+    };
+    joined.reshape(vec![Picks * n, k.into(), w.into()])
+}
+
 impl SelectorWeights {
     fn declare(m: &Model, sel: SelectorConfig) -> Self {
         let wt = |leaf: &str, shape: Vec<DimExpr>| {
@@ -631,6 +663,7 @@ impl SelectorWeights {
         block_tokens: &Tensor,
     ) -> (Tensor, Tensor) {
         let (n, k, r) = (c.block_size - 1, sel.top_k, sel.rank);
+        let pn: DimExpr = Picks * n;
         let cands = logits.top_k(k);
         let mut unary = logits.take(&cands);
         if c.output_multiplier != 1.0 {
@@ -640,20 +673,14 @@ impl SelectorWeights {
             unary = unary.scale(1.0 / cap).act(Act::Tanh).scale(cap);
         }
         let proj = draft.matmul(&self.proj);
-        let cands_flat = cands.reshape(vec![(n * k).into()]);
+        let cands_flat = cands.reshape(vec![Picks * (n * k)]);
         let gather_side = |tbl: &Tensor, width: u64, with_anchor: bool| {
             if with_anchor {
-                let anchor = tbl.gather(block_tokens).slice(0, 0u64, 1u64).expand(0, k);
-                if n > 1 {
-                    let prev = tbl.gather(&cands_flat).slice(0, 0u64, (n - 1) * k);
-                    join_rows(&anchor, &prev)
-                } else {
-                    anchor
-                }
+                gather_pred(tbl, block_tokens, &cands_flat, (c.block_size, n, k, width))
             } else {
                 tbl.gather(&cands_flat)
+                    .reshape(vec![pn.clone(), k.into(), width.into()])
             }
-            .reshape(vec![n.into(), k.into(), width.into()])
         };
         let (pred, succ) = match &self.books {
             SelectorCodebooks::Dense { pred, succ } => {
@@ -672,15 +699,11 @@ impl SelectorWeights {
         };
         let lhs = pred.mul(
             &proj
-                .reshape(vec![n.into(), 1u64.into(), r.into()])
+                .reshape(vec![pn.clone(), 1u64.into(), r.into()])
                 .expand(1, k),
         );
         let pair = lhs.matmul_rows(&succ);
-        let scores = pair.add(
-            &unary
-                .reshape(vec![n.into(), 1u64.into(), k.into()])
-                .expand(1, k),
-        );
+        let scores = pair.add(&unary.reshape(vec![pn, 1u64.into(), k.into()]).expand(1, k));
         (cands_flat, scores)
     }
 }
@@ -750,31 +773,47 @@ impl BridgeWeights {
         cfg: BridgeConfig,
     ) -> (Tensor, Tensor, Tensor) {
         let (block, hidden, n) = (c.block_size, c.stack.hidden, c.block_size - 1);
+        let (blk, pn): (DimExpr, DimExpr) = (Picks * block, Picks * n);
         let normed = raw.rms(cfg.eps);
         let rms = raw
             .mul(&normed)
             .mean(1)
-            .reshape(vec![block.into(), 1u64.into()]);
+            .reshape(vec![blk.clone(), 1u64.into()]);
         let code_eps = (cfg.eps * cfg.eps / cfg.code_size as f32).max(1e-24);
         let proj = normed.matmul(&self.reads[layer]).rms(code_eps);
         let anchor = self
             .codebook
             .gather(block_tokens)
-            .slice(0, 0u64, 1u64)
+            .reshape(vec![Picks.into(), block.into(), cfg.code_size.into()])
+            .slice(1, 0u64, 1u64)
             .scale((cfg.code_size as f32).sqrt());
-        let codes = join_rows(&anchor, &proj.slice(0, 1u64, n));
+        let proj_tail = proj
+            .reshape(vec![Picks.into(), block.into(), cfg.code_size.into()])
+            .slice(1, 1u64, n);
+        let codes = join(&anchor, &proj_tail).reshape(vec![blk.clone(), cfg.code_size.into()]);
         let q = codes.matmul(&self.gate);
         let s = codes.matmul(&self.pred_gate);
         let v = codes.matmul(&self.prev);
-        let gate = q
-            .slice(0, 1u64, n)
-            .add(&s.slice(0, 0u64, n))
+        let slice_b = |t: &Tensor, start: u64, w: u64| {
+            t.reshape(vec![Picks.into(), block.into(), w.into()])
+                .slice(1, start, n)
+                .reshape(vec![pn.clone(), w.into()])
+        };
+        let gate = slice_b(&q, 1, cfg.rank)
+            .add(&slice_b(&s, 0, cfg.rank))
             .add_vector(&self.gate_bias)
             .act(Act::Sigmoid);
-        let delta = gate.mul(&v.slice(0, 0u64, n)).matmul(&self.writes[layer]);
-        let rms_tail = rms.slice(0, 1u64, n).expand(1, hidden);
-        let out_tail = raw.slice(0, 1u64, n).add(&rms_tail.mul(&delta));
-        let out = join_rows(&raw.slice(0, 0u64, 1u64), &out_tail);
+        let delta = gate
+            .mul(&slice_b(&v, 0, cfg.rank))
+            .matmul(&self.writes[layer]);
+        let rms_tail = slice_b(&rms, 1, 1).expand(1, hidden);
+        let raw3 = raw.reshape(vec![Picks.into(), block.into(), hidden.into()]);
+        let out_tail = raw3
+            .slice(1, 1u64, n)
+            .reshape(vec![pn, hidden.into()])
+            .add(&rms_tail.mul(&delta))
+            .reshape(vec![Picks.into(), n.into(), hidden.into()]);
+        let out = join(&raw3.slice(1, 0u64, 1u64), &out_tail).reshape(vec![blk, hidden.into()]);
         (out, rms, q)
     }
 
@@ -794,29 +833,23 @@ impl BridgeWeights {
             cfg.rank,
             c.stack.hidden,
         );
+        let pn: DimExpr = Picks * n;
         let cands = logits.top_k(k);
-        let cands_flat = cands.reshape(vec![(n * k).into()]);
-        let anchor = self
-            .codebook
-            .gather(block_tokens)
-            .slice(0, 0u64, 1u64)
-            .expand(0, k);
-        let e = if n > 1 {
-            let prev = self
-                .codebook
-                .gather(&cands_flat)
-                .slice(0, 0u64, (n - 1) * k);
-            join_rows(&anchor, &prev)
-        } else {
-            anchor
-        }
-        .scale((cs as f32).sqrt())
-        .reshape(vec![n.into(), k.into(), cs.into()]);
-        let q_tail = q
-            .slice(0, 1u64, n)
-            .reshape(vec![n.into(), 1u64.into(), r.into()])
-            .expand(1, k);
-        let gate = q_tail
+        let cands_flat = cands.reshape(vec![Picks * (n * k)]);
+        let e = gather_pred(
+            &self.codebook,
+            block_tokens,
+            &cands_flat,
+            (c.block_size, n, k, cs),
+        )
+        .scale((cs as f32).sqrt());
+        let tail_k = |t: &Tensor, w: u64| {
+            t.reshape(vec![Picks.into(), c.block_size.into(), w.into()])
+                .slice(1, 1u64, n)
+                .reshape(vec![pn.clone(), 1u64.into(), w.into()])
+                .expand(1, k)
+        };
+        let gate = tail_k(q, r)
             .add(&e.matmul(&self.pred_gate))
             .add_vector(&self.gate_bias)
             .act(Act::Sigmoid);
@@ -824,19 +857,13 @@ impl BridgeWeights {
         let delta = gate
             .mul(&val)
             .matmul(self.writes.last().expect("at least one layer"));
-        let rms_tail = rms
-            .slice(0, 1u64, n)
-            .reshape(vec![n.into(), 1u64.into(), 1u64.into()])
-            .expand(1, k)
-            .expand(2, h);
-        let raw_tail = raw
-            .slice(0, 1u64, n)
-            .reshape(vec![n.into(), 1u64.into(), h.into()])
-            .expand(1, k);
-        let refined = raw_tail.add(&rms_tail.mul(&delta)).rms_norm(norm, c.eps);
+        let rms_tail = tail_k(rms, 1).expand(2, h);
+        let refined = tail_k(raw, h)
+            .add(&rms_tail.mul(&delta))
+            .rms_norm(norm, c.eps);
         let head_rows = m
             .embed(&cands_flat, head)
-            .reshape(vec![n.into(), k.into(), h.into()]);
+            .reshape(vec![pn, k.into(), h.into()]);
         let scores = refined.matmul_rows(&head_rows);
         (cands_flat, scores)
     }
@@ -932,7 +959,10 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
     }
     let h = x.rms_norm(&w.norm, c.eps);
     let n = c.block_size - 1;
-    let draft = h.slice(0, 1u64, n);
+    let draft = h
+        .reshape(vec![Picks.into(), c.block_size.into(), Hidden.into()])
+        .slice(1, 1u64, n)
+        .reshape(vec![Picks * n, Hidden.into()]);
     let logits = match (c.tiered_head, &tiered) {
         (Some(th_cfg), Some(th)) => th.apply(&draft, th_cfg),
         _ => {
@@ -964,6 +994,6 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
             (Role::Logits, &logits),
         ]);
     }
-    let ids = logits.top_k(1u64).reshape(vec![DimExpr::Const(n)]);
+    let ids = logits.top_k(1u64).reshape(vec![Picks * n]);
     m.finish([(Role::Tokens, &ids), (Role::Logits, &logits)])
 }

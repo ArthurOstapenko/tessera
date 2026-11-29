@@ -9,7 +9,7 @@ use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_engine_hooks::{
     Error, Event, Hooks, Lanes, Place, TapsIn, context_bucket, open_rank, stored_device,
 };
-use tessera_graph::DimName::{Context, Embedding, Rows, Segments, Seqs};
+use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{DType, Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
@@ -189,12 +189,15 @@ impl DraftCore {
             None => device,
         };
         let mut plans = Cache::default();
-        let first = [
+        let mut first = vec![
             (Seqs, slots as u64),
             (Rows, first_rows),
             (Context, first_rows),
             (Segments, 1),
         ];
+        if graph.dims.iter().any(|d| d.name == Picks) {
+            first.push((Picks, 1));
+        }
         let (plan, _) = plans.wanting(&graph, 0, wants, &first, &[Context, Segments], &device)?;
         let lanes = plan.table.zip(recipe.kept.page());
         let pool = plan.pool_pages;
@@ -238,12 +241,15 @@ impl DraftCore {
         let old_device = self.device.clone();
         self.device = self.device.clone().with_kept_alloc(Some(new_rows));
         self.plans.clear();
-        let first = [
+        let mut first = vec![
             (Seqs, self.slots as u64),
             (Rows, self.first_rows),
             (Context, self.first_rows),
             (Segments, 1),
         ];
+        if self.graph.dims.iter().any(|d| d.name == Picks) {
+            first.push((Picks, 1));
+        }
         let res = self
             .plans
             .wanting(
@@ -341,19 +347,18 @@ impl DraftCore {
         } else {
             self.runner.queue(range)?;
         }
-        if let Some(every) = self.profile {
-            self.launches += 1;
-            if every > 0
-                && self.launches.is_multiple_of(every)
-                && let Some(p) = self.runner.take_profile()
-                && self.runner.plan().rank == 0
-            {
-                eprintln!(
-                    "{} profile of {every} launches:\n{}",
-                    self.label,
-                    p.report(every)
-                );
-            }
+        self.launches += 1;
+        if let Some(every) = self.profile
+            && every > 0
+            && self.launches.is_multiple_of(every)
+            && let Some(p) = self.runner.take_profile()
+            && self.runner.plan().rank == 0
+        {
+            eprintln!(
+                "{} profile of {every} launches:\n{}",
+                self.label,
+                p.report(every)
+            );
         }
         Ok(outputs)
     }
@@ -432,8 +437,20 @@ fn selector_top_k(graph: &Graph, block: usize) -> Option<usize> {
         .shape
         .0
         .first()?
-        .value(&graph.dims, &|_| None)? as usize;
+        .value(&graph.dims, &|d| (d == Picks).then_some(1))? as usize;
     (n > 0 && total.is_multiple_of(n)).then_some(total / n)
+}
+
+/// Drafted token ids and optional selector log-probabilities for one slot.
+pub(crate) type DraftOut = (Vec<u32>, Option<Vec<f32>>);
+
+/// One slot's inputs to a batched DFlash draft launch.
+pub(crate) struct TapJob<'a> {
+    pub(crate) slot: u32,
+    pub(crate) anchor: u32,
+    pub(crate) start: usize,
+    pub(crate) ctx_pos: usize,
+    pub(crate) taps: TapsIn<'a>,
 }
 
 impl Drafter {
@@ -586,6 +603,11 @@ impl Drafter {
         self.sliding_window
     }
 
+    /// Number of drafter launches executed so far.
+    pub fn launches(&self) -> u64 {
+        self.core.launches
+    }
+
     pub(crate) fn draft_wants(&self) -> Wants {
         match self.selector_k {
             Some(_) => Wants::roles(&self.core.graph, 0, &[Role::Candidates, Role::Taps]),
@@ -593,20 +615,35 @@ impl Drafter {
         }
     }
 
-    pub(crate) fn read_draft(
+    pub(crate) fn read_draft(&mut self, outputs: &[Slot]) -> Result<DraftOut, Error> {
+        Ok(self.read_draft_batch(outputs, 1)?.pop().expect("one draft"))
+    }
+
+    pub(crate) fn read_draft_batch(
         &mut self,
         outputs: &[Slot],
-    ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+        count: usize,
+    ) -> Result<Vec<DraftOut>, Error> {
+        let n = self.block - 1;
         if let Some(k) = self.selector_k {
             let cands = self.core.runner.ids(outputs[0])?;
             let raw = self.core.runner.read(outputs[1])?;
             let scores = raw.floats().map_err(tessera_run::Error::from)?;
-            let (out, lp) = walk_lattice(&cands, scores, self.block - 1, k);
-            return Ok((out, Some(lp)));
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let c = &cands[i * n * k..(i + 1) * n * k];
+                let s = &scores[i * n * k * k..(i + 1) * n * k * k];
+                let (ids, lp) = walk_lattice(c, s, n, k);
+                out.push((ids, Some(lp)));
+            }
+            return Ok(out);
         }
-        let mut ids = self.core.runner.ids(outputs[0])?;
-        ids.truncate(self.block - 1);
-        Ok((ids, None))
+        let ids = self.core.runner.ids(outputs[0])?;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            out.push((ids[i * n..(i + 1) * n].to_vec(), None));
+        }
+        Ok(out)
     }
 
     pub(crate) fn run_taps(
@@ -618,77 +655,89 @@ impl Drafter {
         taps: TapsIn<'_>,
         wants: Wants,
     ) -> Result<Vec<Slot>, Error> {
-        let n_new = start.checked_sub(ctx_pos).ok_or(Error::RowPlace)?;
-        if n_new == 0 {
+        let job = TapJob {
+            slot,
+            anchor,
+            start,
+            ctx_pos,
+            taps,
+        };
+        self.run_taps_batch(&[job], wants)
+    }
+
+    pub(crate) fn run_taps_batch(
+        &mut self,
+        jobs: &[TapJob<'_>],
+        wants: Wants,
+    ) -> Result<Vec<Slot>, Error> {
+        if jobs.is_empty() || jobs.len() > self.core.slots {
             return Err(Error::Rows);
         }
-        if slot as usize >= self.core.slots || start + self.block > self.core.context {
+        let mut total_new = 0usize;
+        let mut max_end = 0usize;
+        for job in jobs {
+            let n_new = job.start.checked_sub(job.ctx_pos).ok_or(Error::RowPlace)?;
+            if n_new == 0 {
+                return Err(Error::Rows);
+            }
+            if job.slot as usize >= self.core.slots || job.start + self.block > self.core.context {
+                return Err(Error::RowPlace);
+            }
+            total_new += n_new;
+            max_end = max_end.max(job.start + self.block);
+        }
+        let max_rows = self.core.context.max(self.core.slots * self.block);
+        if total_new > max_rows {
             return Err(Error::RowPlace);
         }
-        let filled = if n_new <= self.block {
+        let filled = if total_new <= self.block {
             self.block
         } else {
-            n_new.next_power_of_two().min(self.core.context)
+            total_new.next_power_of_two().min(max_rows)
         };
-        let (tap_tensor, d2d) = match taps {
-            TapsIn::Host(h) => {
-                if h.len() != n_new * self.tap_width {
-                    return Err(Error::Rows);
-                }
-                let mut ctx_taps = Vec::with_capacity(filled * self.tap_width);
-                ctx_taps.extend_from_slice(h);
-                let last = &h[(n_new - 1) * self.tap_width..];
-                for _ in n_new..filled {
-                    ctx_taps.extend_from_slice(last);
-                }
-                (
-                    Some(Tensor::f32(vec![filled, self.tap_width], ctx_taps)),
-                    None,
-                )
-            }
-            TapsIn::Device { addr, rows, .. } => {
-                if rows != n_new {
-                    return Err(Error::Rows);
-                }
-                (
-                    None,
-                    Some(D2dCopy {
-                        input: 4,
-                        src: addr,
-                        dst_row: 0,
-                        rows,
-                        pad_to: filled,
-                        width: self.tap_width,
-                    }),
-                )
-            }
-        };
-        let kv_len = filled + self.block;
+        let (tap_tensor, d2d) = self.pack_taps(jobs, filled)?;
+        let total_blk = jobs.len() * self.block;
+        let kv_len = filled + total_blk;
         let mut kv_pos = Vec::with_capacity(kv_len);
-        for p in ctx_pos..start {
-            kv_pos.push(p as u32);
+        let mut kv_slots = Vec::with_capacity(kv_len);
+        for job in jobs {
+            for p in job.ctx_pos..job.start {
+                kv_pos.push(p as u32);
+                kv_slots.push(job.slot);
+            }
         }
-        for _ in n_new..filled {
-            kv_pos.push((start - 1) as u32);
+        let last = jobs.last().expect("non-empty jobs");
+        for _ in total_new..filled {
+            kv_pos.push((last.start - 1) as u32);
+            kv_slots.push(last.slot);
         }
-        for p in start..start + self.block {
-            kv_pos.push(p as u32);
+        let mut block_tokens = Vec::with_capacity(total_blk);
+        let mut block_pos = Vec::with_capacity(total_blk);
+        let mut block_slots = Vec::with_capacity(total_blk);
+        let mut attend_pos = Vec::with_capacity(total_blk);
+        for job in jobs {
+            block_tokens.push(job.anchor);
+            for _ in 1..self.block {
+                block_tokens.push(self.mask_token);
+            }
+            for p in job.start..job.start + self.block {
+                let pu = p as u32;
+                block_pos.push(pu);
+                block_slots.push(job.slot);
+                kv_pos.push(pu);
+                kv_slots.push(job.slot);
+                attend_pos.push(if self.causal {
+                    pu
+                } else {
+                    (job.start + self.block - 1) as u32
+                });
+            }
         }
-        let mut block_tokens = vec![self.mask_token; self.block];
-        block_tokens[0] = anchor;
-        let block_pos: Vec<u32> = (start..start + self.block).map(|p| p as u32).collect();
-        let block_slots = vec![slot; self.block];
-        let attend_pos = if self.causal {
-            block_pos.clone()
-        } else {
-            vec![(start + self.block - 1) as u32; self.block]
-        };
-        let kv_slots = vec![slot; kv_len];
         let feeds = [
-            Some(Tensor::u32(vec![self.block], block_tokens)),
-            Some(Tensor::u32(vec![self.block], block_pos)),
-            Some(Tensor::u32(vec![self.block], block_slots)),
-            Some(Tensor::u32(vec![self.block], attend_pos)),
+            Some(Tensor::u32(vec![total_blk], block_tokens)),
+            Some(Tensor::u32(vec![total_blk], block_pos)),
+            Some(Tensor::u32(vec![total_blk], block_slots)),
+            Some(Tensor::u32(vec![total_blk], attend_pos)),
             tap_tensor,
             Some(Tensor::u32(vec![kv_len], kv_pos)),
             Some(Tensor::u32(vec![kv_len], kv_slots)),
@@ -696,14 +745,60 @@ impl Drafter {
         let sizes = [
             (Seqs, self.core.slots as u64),
             (Rows, filled as u64),
-            (
-                Context,
-                context_bucket(start + self.block, self.core.context),
-            ),
-            (Segments, 1),
+            (Context, context_bucket(max_end, self.core.context)),
+            (Segments, jobs.len() as u64),
+            (Picks, jobs.len() as u64),
         ];
-        self.core
-            .exec_tap(&feeds, d2d.as_slice(), &sizes, wants, true)
+        self.core.exec_tap(&feeds, &d2d, &sizes, wants, true)
+    }
+
+    fn pack_taps(
+        &self,
+        jobs: &[TapJob<'_>],
+        filled: usize,
+    ) -> Result<(Option<Tensor>, Vec<D2dCopy>), Error> {
+        let mut host = Vec::new();
+        let mut d2d = Vec::new();
+        let mut dst_row = 0usize;
+        let is_device = matches!(jobs[0].taps, TapsIn::Device { .. });
+        if !is_device {
+            host.reserve(filled * self.tap_width);
+        }
+        for (idx, job) in jobs.iter().enumerate() {
+            let n_new = job.start - job.ctx_pos;
+            match job.taps {
+                TapsIn::Host(h) if !is_device => {
+                    if h.len() != n_new * self.tap_width {
+                        return Err(Error::Rows);
+                    }
+                    host.extend_from_slice(h);
+                }
+                TapsIn::Device { addr, rows, .. } if is_device => {
+                    if rows != n_new {
+                        return Err(Error::Rows);
+                    }
+                    let pad_to = if idx + 1 == jobs.len() { filled } else { 0 };
+                    d2d.push(D2dCopy {
+                        input: 4,
+                        src: addr,
+                        dst_row,
+                        rows,
+                        pad_to,
+                        width: self.tap_width,
+                    });
+                }
+                _ => return Err(Error::Rows),
+            }
+            dst_row += n_new;
+        }
+        if is_device {
+            return Ok((None, d2d));
+        }
+        let last = host[host.len() - self.tap_width..].to_vec();
+        for _ in dst_row..filled {
+            host.extend_from_slice(&last);
+        }
+        Ok((Some(Tensor::f32(vec![filled, self.tap_width], host)), d2d))
     }
 }
 

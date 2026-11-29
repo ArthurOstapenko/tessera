@@ -6,7 +6,7 @@ use tessera_engine::comm::{Sockets, Transport};
 use tessera_engine::{
     Drafter, Engine, Error, Event, MtpDrafter, Place, Reason, Recipe, Request, Row, SpecStats,
 };
-use tessera_graph::DimName::{Context, Rows, Segments, Seqs};
+use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::{DimName, Graph, Parts, PathSeg};
 use tessera_interp::{Tensor, run, run_ranks};
 use tessera_lower::{Cache, Cluster, Device, Pick, Settings, Wants, Weight};
@@ -313,7 +313,10 @@ pub fn plan_gathers(g: &Graph, parts: &Parts, rows: u64, wants: Wants) -> Vec<us
         .uneven(parts.0.clone())
         .as_rank(0);
     let mut cache = Cache::default();
-    let dims = [(Seqs, 1), (Rows, rows), (Context, rows), (Segments, 1)];
+    let mut dims = vec![(Seqs, 1), (Rows, rows), (Context, rows), (Segments, 1)];
+    if g.dims.iter().any(|d| d.name == Picks) {
+        dims.push((Picks, 1));
+    }
     let (plan, _) = cache
         .wanting(g, 0, wants, &dims, &[Context, Segments], &dev)
         .unwrap();
