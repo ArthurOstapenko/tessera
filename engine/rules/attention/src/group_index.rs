@@ -4,7 +4,8 @@ use tessera_codegen::kept::{self, Layout};
 use tessera_codegen::prelude::*;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Launch, Read, Shape, Source, Step, T, Tree, ZoneKind, sites, small,
+    Arg, Draft, Extent, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, ZoneKind,
+    sites, small,
 };
 
 /// Compressed group pooling for whole-sequence and ragged modes.
@@ -223,7 +224,7 @@ fn pick_rows<const RAGGED: bool>(
 #[launch(
     crate = tessera_lower,
     name = self.name(),
-    sizes = [self.seqs, self.rows.most(), self.dim],
+    sizes = [self.seqs, self.rows.most(), (self.context / self.ratio).max(1), self.dim],
     work = self.rows.most() * self.dim,
     runs_on = self.zone,
     accepts = pool_accepts,
@@ -231,6 +232,8 @@ fn pick_rows<const RAGGED: bool>(
     source = pool_source(self),
     launches = pool_launches,
     shape = Shape::Line(1),
+    load = pool_load,
+    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.ratio, self.dim, self.rope), (self.kept.name(), self.g_form.name()))),
     unproven,
 )]
 struct PoolStep {
@@ -257,6 +260,11 @@ impl PoolStep {
             (_, false) => "group_pool",
         }
     }
+}
+
+/// Byte width of one `form` element.
+fn form_bytes(form: &dyn Stored) -> f64 {
+    form.bytes(2) as f64 / 2.0
 }
 
 fn pool_emits(_: &PoolStep, form: &dyn Stored) -> bool {
@@ -335,12 +343,55 @@ fn pool_launches(k: &PoolStep, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
+/// Wide loads one pool thread moves each row.
+const ROW_VECTORS: f64 = 4.0;
+/// Exponentials each pool row owes across its group.
+const ROW_EXPONENTS: f64 = 2.0;
+
+/// Pool traffic for one launch: one thread per group.
+fn pool_load(k: &PoolStep, _: usize) -> Option<Load> {
+    let max_groups = (k.context / k.ratio).max(1);
+    let threads = if k.ragged {
+        k.seqs
+    } else {
+        k.seqs * max_groups
+    };
+    if threads == 0 {
+        return None;
+    }
+    let trips = if k.ragged { k.rows.most() } else { 1 };
+    let fires = if k.ragged { trips.div_ceil(k.ratio) } else { 1 };
+    let raw = (threads * trips * k.ratio * 2 * k.dim * 4) as f64;
+    let kv = if k.ragged {
+        trips as f64 * k.dim as f64 * 8.0
+    } else {
+        k.seqs as f64 * k.rows.most() as f64 * k.dim as f64 * 8.0
+    };
+    Some(Load {
+        threads,
+        group: 256.min(threads),
+        trips: trips as f64,
+        trip: Ops {
+            loads: ROW_VECTORS,
+            stores: ROW_VECTORS,
+            special: ROW_EXPONENTS,
+            fresh: 1.0,
+            width: 16.0,
+            ..Ops::default()
+        },
+        reads: vec![kv, kv, raw],
+        written: 2.0 * raw + threads as f64 * (fires * k.dim) as f64 * form_bytes(k.g_form),
+        flight: 16.0,
+        ..Load::default()
+    })
+}
+
 /// Scoring and top-k selection step for compressed group indexing.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     crate = tessera_lower,
     name = self.name(),
-    sizes = [self.total_rows.most(), self.heads, self.dim, self.cand_topk],
+    sizes = [self.total_rows.most(), (self.context / self.ratio).max(1), self.heads, self.dim, self.cand_topk],
     work = self.total_rows.most() * self.heads * self.dim,
     runs_on = self.zone,
     accepts = pick_accepts,
@@ -348,6 +399,8 @@ fn pool_launches(k: &PoolStep, step: &Step) -> Vec<Launch> {
     source = pick_source(self),
     launches = pick_launches,
     shape = Shape::Line(1),
+    load = pick_load,
+    load_key = tessera_lower::load_key(((self.total_rows, self.context, self.ratio, self.heads, self.dim), (self.group_topk, self.cand_topk, self.kept.name(), self.g_form.name()))),
     unproven,
 )]
 struct PickStep {
@@ -452,6 +505,34 @@ fn pick_launches(k: &PickStep, step: &Step) -> Vec<Launch> {
         );
     }
     vec![Launch { args, shape }]
+}
+
+/// Wide loads one pick thread moves per group.
+const SCORE_VECTORS: f64 = 8.0;
+
+/// Pick traffic for one launch: one thread per row.
+fn pick_load(k: &PickStep, _: usize) -> Option<Load> {
+    let rows = k.total_rows.most().max(1);
+    let max_groups = (k.context / k.ratio).max(1);
+    let r = rows as f64;
+    let dim = k.dim as f64;
+    let groups = max_groups as f64;
+    let bytes = r * groups * dim * form_bytes(k.g_form);
+    Some(Load {
+        threads: rows,
+        group: 256.min(rows),
+        trips: groups,
+        trip: Ops {
+            loads: SCORE_VECTORS,
+            stores: 1.0,
+            width: 16.0,
+            ..Ops::default()
+        },
+        reads: vec![bytes, r * k.heads as f64 * dim * 4.0],
+        written: r * groups * 4.0 + r * k.cand_topk as f64 * 4.0,
+        flight: 16.0,
+        ..Load::default()
+    })
 }
 
 fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {

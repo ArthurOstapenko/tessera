@@ -7,12 +7,18 @@ use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
 use tessera_lower::{
-    Arg, ByBackend, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
-    sites,
+    Arg, ByBackend, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
+    Tree, sites,
 };
 
 const KERNEL_GI: &str = include_str!("group_index.cu");
 const SCORE_BATCH: usize = 64;
+const THREADS: usize = 128;
+
+/// Wide loads each pool thread moves per row.
+const POOL_ROW_VECTORS: f64 = 4.0;
+/// Exponentials each pool thread owes per row.
+const POOL_ROW_EXPONENTS: f64 = 2.0;
 
 tessera_device::device_module!(gi_text = Cuda("group_index.cu", KERNEL_GI, LOCAL));
 
@@ -79,14 +85,28 @@ fn gpool_accepts(k: &FastGroupPool, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn gpool_load(k: &FastGroupPool, _: usize) -> Option<Load> {
-    let bytes = (k.rows.most() * k.dim * 4) as f64;
+    let threads = k.seqs.max(1) * THREADS;
+    // Each thread walks every row on its slot.
+    let trips = k.rows.most().max(1) as f64;
+    let raw = (k.seqs.max(1) * k.rows.most().max(1) * k.ratio * 2 * k.dim * 4) as f64;
+    let g_bytes = if k.g_bf16 { 2.0 } else { 4.0 };
+    let rows = (k.seqs * (k.raw_ctx / k.ratio).max(1)) as f64;
+    let group_rows = rows * (k.dim / k.ratio) as f64 * g_bytes;
     Some(Load {
-        threads: k.seqs.max(1) * 128,
-        group: 128,
-        trips: k.rows.most().max(1) as f64,
-        reads: vec![bytes, bytes],
-        written: bytes,
-        flight: 256.0,
+        threads,
+        group: THREADS,
+        trips,
+        trip: Ops {
+            loads: POOL_ROW_VECTORS,
+            stores: POOL_ROW_VECTORS,
+            special: POOL_ROW_EXPONENTS,
+            fresh: 1.0,
+            width: 16.0,
+            ..Ops::default()
+        },
+        reads: vec![raw, raw, group_rows],
+        written: 2.0 * raw + group_rows,
+        flight: 16.0,
         ..Load::default()
     })
 }
