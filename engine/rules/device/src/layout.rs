@@ -281,6 +281,10 @@ codes!(
         EPI_GELU_TANH = 6,
         EPI_GELU = 7,
         EPI_BIAS_ADD = 8,
+        EPI_SIGMOID_MUL = 9,
+        EPI_SIGMOID = 10,
+        EPI_TANH_MUL = 11,
+        EPI_TANH = 12,
     }
 );
 

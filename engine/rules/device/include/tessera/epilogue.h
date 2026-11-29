@@ -27,7 +27,8 @@ TESSERA_FN bool rot_out(u32 mode) { return (mode & EPI_ROT_OUT) != 0u; }
 
 // Whether the operand holds one value per output.
 TESSERA_FN bool per_out(u32 code) {
-    return code == EPI_ADD || code == EPI_SILU_MUL || code == EPI_MUL || code == EPI_BIAS_ADD;
+    return code == EPI_ADD || code == EPI_SILU_MUL || code == EPI_MUL || code == EPI_BIAS_ADD ||
+           code == EPI_SIGMOID_MUL || code == EPI_TANH_MUL;
 }
 
 // Whether the operand holds one value per column.
@@ -43,6 +44,10 @@ TESSERA_FN float apply(float v, u32 code, float o) {
     if (code == EPI_SILU) return silu(v);
     if (code == EPI_GELU_TANH) return gelu_tanh(v + o);
     if (code == EPI_GELU) return gelu(v + o);
+    if (code == EPI_SIGMOID_MUL) return (1.0f / (1.0f + expf(-v))) * o;
+    if (code == EPI_SIGMOID) return 1.0f / (1.0f + expf(-v));
+    if (code == EPI_TANH_MUL) return tanhf(v) * o;
+    if (code == EPI_TANH) return tanhf(v);
     return v;
 }
 

@@ -18,7 +18,7 @@ use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, push_node, turned, with_stage};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
-fn rdna3_platform() -> Platform {
+pub(crate) fn rdna3_platform() -> Platform {
     Platform::new(Asked {
         backend: "rocm",
         arch: "gfx1151".into(),
@@ -663,7 +663,7 @@ fn check_trellis_case(
     );
 }
 
-fn check_epi_gpu(
+pub(crate) fn check_epi_gpu(
     g: &Graph,
     pins: Pins,
     m: u64,

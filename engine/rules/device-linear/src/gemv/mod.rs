@@ -4,7 +4,7 @@ use crate::epi::{gemv_launch, gemv_load_for};
 use crate::{
     Backend, THREADS, WARPS, cuda_rule, needs, rocm_rule, trip, weight_x_accepts, x_accepts,
 };
-use tessera_graph::{Op, Order};
+use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::gemv_epilogue;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree};
@@ -193,7 +193,15 @@ impl FastGemv {
     }
 }
 
+/// Whether the ROCm mode reads one value per output.
+fn gemv_has_other(k: &FastGemv) -> bool {
+    k.rocm && k.mode >= 4
+}
+
 fn gemv_accepts(k: &FastGemv, input: usize, form: &dyn Stored) -> bool {
+    if gemv_has_other(k) && input == 2 {
+        return form.name() == "f32";
+    }
     weight_x_accepts(input, k.x_bf16, k.form, form)
 }
 
@@ -235,14 +243,18 @@ fn gemv_load(k: &FastGemv, _: usize) -> Option<Load> {
     };
     let trips = k.k as f64 / step;
     let spec = k.spec();
-    gemv_load_for(
+    let mut load = gemv_load_for(
         k.form,
         [k.n, k.k],
         [spec.groups, k.warps * 32],
         if k.rocm { trips.max(1.0) } else { trips },
         spec.trip,
         [if k.x_bf16 { 2 } else { 4 }, if k.y_bf16 { 2 } else { 4 }],
-    )
+    )?;
+    if gemv_has_other(k) {
+        load.reads.push((4 * k.n) as f64);
+    }
+    Some(load)
 }
 
 fn gemv_launches(k: &FastGemv, step: &Step) -> Vec<Launch> {
@@ -251,7 +263,12 @@ fn gemv_launches(k: &FastGemv, step: &Step) -> Vec<Launch> {
         GemvKind::Bf16 | GemvKind::Bf16Narrow | GemvKind::Bf16Narrow4
     )
     .then_some((k.mode, k.a, k.b));
-    gemv_launch(k.shape().expect("a grid"), k.n, k.k, act, step)
+    let mut launches = gemv_launch(k.shape().expect("a grid"), k.n, k.k, act, step);
+    if k.rocm && act.is_some() {
+        let other = step.read(if gemv_has_other(k) { 2 } else { 0 });
+        launches[0].args.insert(2, other);
+    }
+    launches
 }
 
 /// CUDA kind and X bf16 flag, or why none fits.
@@ -346,12 +363,12 @@ fn rocm_kind(
     Some(Ok((kind, false)))
 }
 
+/// Matmul, mode, scales, and the optional other operand.
+type GemvSite = (T, u32, f32, f32, Option<T>);
+
 fn check_gemv(
     tree: &Tree,
-    mat: T,
-    mode: u32,
-    a: f32,
-    b: f32,
+    (mat, mode, a, b, other): GemvSite,
     y_bf16: bool,
     rocm: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
@@ -364,6 +381,11 @@ fn check_gemv(
         return None;
     };
     if tree.elements(x) != k || n == 0 {
+        return None;
+    }
+    if let Some(o) = other
+        && tree.elements(o) != n
+    {
         return None;
     }
     let picked = if rocm {
@@ -409,7 +431,8 @@ fn check_gemv(
         rocm,
         form: tree.node(w).form,
     };
-    Some(Ok(vec![Draft::new(kernel, [x, w], n)]))
+    let reads = [x, w].into_iter().chain(other);
+    Some(Ok(vec![Draft::new(kernel, reads, n)]))
 }
 
 fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
@@ -417,13 +440,54 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     if !matches!(y_name, "f32" | "bf16") || (rocm && y_name != "f32") {
         return None;
     }
+    let site = if rocm {
+        rocm_gemv_epi(tree, at)?
+    } else {
+        let (mat, mode, a, b) = gemv_epilogue(tree, at)?;
+        (mat, mode, a, b, None)
+    };
+    check_gemv(tree, site, y_name == "bf16", rocm)?.ok()
+}
+
+/// Shared epilogues, `tanh`, and gated `sigmoid` or `tanh`.
+fn rocm_gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
+    let node = tree.node(at);
+    if node.term == Term::Stage(Stage::Mul)
+        && let Some(&b) = node.args.get(1)
+    {
+        let a = node.args[0];
+        for (cand, other) in [(a, b), (b, a)] {
+            if cand == other || tree.root(cand) || tree.node(other).form.name() != "f32" {
+                continue;
+            }
+            if tree.node(other).shape != node.shape {
+                continue;
+            }
+            let cnode = tree.node(cand);
+            let mode = match cnode.term {
+                Term::Stage(Stage::Act(Act::Sigmoid)) => 4,
+                Term::Stage(Stage::Act(Act::Tanh)) => 5,
+                _ => continue,
+            };
+            let mat = cnode.args[0];
+            if mat != other && !tree.root(mat) && tree.node(mat).term == Term::Op(Op::Matmul) {
+                return Some((mat, mode, 1.0, 1.0, Some(other)));
+            }
+        }
+    }
+    if node.term == Term::Stage(Stage::Act(Act::Tanh)) {
+        let mat = node.args[0];
+        if !tree.root(mat) {
+            return Some((mat, 3, 1.0, 1.0, None));
+        }
+    }
     let (mat, mode, a, b) = gemv_epilogue(tree, at)?;
-    check_gemv(tree, mat, mode, a, b, y_name == "bf16", rocm)?.ok()
+    Some((mat, mode, a, b, None))
 }
 
 fn why_with(tree: &Tree, at: T, rocm: bool) -> Option<String> {
     let y_bf16 = !rocm && tree.node(at).form.name() == "bf16";
-    check_gemv(tree, at, 0, 1.0, 1.0, y_bf16, rocm)?.err()
+    check_gemv(tree, (at, 0, 1.0, 1.0, None), y_bf16, rocm)?.err()
 }
 
 fn propose_gemv(tree: &Tree, at: T) -> Option<Vec<Draft>> {

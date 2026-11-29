@@ -2,8 +2,8 @@
 
 use crate::Dense;
 use tessera_device::epilogue::{
-    EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_GELU, EPI_GELU_TANH, EPI_MUL, EPI_SILU,
-    EPI_SILU_MUL, code,
+    EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_GELU, EPI_GELU_TANH, EPI_MUL, EPI_SIGMOID,
+    EPI_SIGMOID_MUL, EPI_SILU, EPI_SILU_MUL, EPI_TANH, EPI_TANH_MUL, code,
 };
 use tessera_graph::{Act, Op, Stage};
 use tessera_lower::form::Load as Stored;
@@ -181,6 +181,7 @@ fn match_mm_mul_with<S: MmDims>(
     pick: fn(&Tree, T) -> Option<S>,
     allow_bf16_io: bool,
     allow_mx8: bool,
+    extra_acts: bool,
 ) -> Option<(S, Epi)> {
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Mul) || !is_io_with(node.form, allow_bf16_io, allow_mx8) {
@@ -189,7 +190,6 @@ fn match_mm_mul_with<S: MmDims>(
     let y_bf16 = node.form.name() == "bf16";
     let y_mx8 = node.form.name() == "mxfp8";
     let (a, b) = (node.args[0], *node.args.get(1)?);
-    let silu = Term::Stage(Stage::Act(Act::Silu));
     for (cand, other) in [(a, b), (b, a)] {
         if cand == other
             || tree.root(cand)
@@ -198,7 +198,13 @@ fn match_mm_mul_with<S: MmDims>(
             continue;
         }
         let cnode = tree.node(cand);
-        if cnode.term != silu || !is_io_with(cnode.form, allow_bf16_io, allow_mx8) {
+        let act_mode = match cnode.term {
+            Term::Stage(Stage::Act(Act::Silu)) => EPI_SILU_MUL,
+            Term::Stage(Stage::Act(Act::Sigmoid)) if extra_acts => EPI_SIGMOID_MUL,
+            Term::Stage(Stage::Act(Act::Tanh)) if extra_acts => EPI_TANH_MUL,
+            _ => continue,
+        };
+        if !is_io_with(cnode.form, allow_bf16_io, allow_mx8) {
             continue;
         }
         let mat = cnode.args[0];
@@ -214,7 +220,7 @@ fn match_mm_mul_with<S: MmDims>(
         }
         if tree.elements(other) == m * n && tree.node(other).shape == node.shape {
             let epi = Epi {
-                mode: EPI_SILU_MUL,
+                mode: act_mode,
                 other: Some(other),
                 bias2: None,
                 y_bf16,
@@ -262,15 +268,22 @@ fn match_mm_site_with<S: MmDims>(
     allow_bf16_io: bool,
     bf16_bias_bit: bool,
     allow_mx8: bool,
+    extra_acts: bool,
 ) -> Option<(S, Epi)> {
     if let Some(hit) = match_mm_add_with(tree, at, pick, allow_bf16_io, bf16_bias_bit, allow_mx8) {
         return Some(hit);
     }
-    if let Some(hit) = match_mm_mul_with(tree, at, pick, allow_bf16_io, allow_mx8) {
+    if let Some(hit) = match_mm_mul_with(tree, at, pick, allow_bf16_io, allow_mx8, extra_acts) {
         return Some(hit);
     }
     let node = tree.node(at);
-    if node.term == Term::Stage(Stage::Act(Act::Silu))
+    let unary_mode = match node.term {
+        Term::Stage(Stage::Act(Act::Silu)) => Some(EPI_SILU),
+        Term::Stage(Stage::Act(Act::Sigmoid)) if extra_acts => Some(EPI_SIGMOID),
+        Term::Stage(Stage::Act(Act::Tanh)) if extra_acts => Some(EPI_TANH),
+        _ => None,
+    };
+    if let Some(mode) = unary_mode
         && is_io_with(node.form, allow_bf16_io, allow_mx8)
     {
         let mat = node.args[0];
@@ -280,7 +293,7 @@ fn match_mm_site_with<S: MmDims>(
             && (!y_mx8 || site.dims().1.is_multiple_of(32))
         {
             let epi = Epi {
-                mode: EPI_SILU,
+                mode,
                 y_bf16: node.form.name() == "bf16",
                 y_mx8,
                 ..Epi::default()
@@ -307,6 +320,7 @@ fn match_epi_with<S: MmDims>(
     at: T,
     pick: fn(&Tree, T) -> Option<S>,
     allow_bf16_io: bool,
+    extra_acts: bool,
 ) -> Option<(S, Epi)> {
     let bf16_bias_bit = !allow_bf16_io;
     let node = tree.node(at);
@@ -366,7 +380,15 @@ fn match_epi_with<S: MmDims>(
             }
         }
     }
-    match_mm_site_with(tree, at, pick, allow_bf16_io, bf16_bias_bit, false)
+    match_mm_site_with(
+        tree,
+        at,
+        pick,
+        allow_bf16_io,
+        bf16_bias_bit,
+        false,
+        extra_acts,
+    )
 }
 
 pub fn match_mm_site<S: MmDims>(
@@ -374,7 +396,7 @@ pub fn match_mm_site<S: MmDims>(
     at: T,
     pick: fn(&Tree, T) -> Option<S>,
 ) -> Option<(S, Epi)> {
-    match_mm_site_with(tree, at, pick, true, false, true)
+    match_mm_site_with(tree, at, pick, true, false, true, false)
 }
 
 pub fn match_cuda_site<S: MmDims>(
@@ -382,7 +404,7 @@ pub fn match_cuda_site<S: MmDims>(
     at: T,
     pick: fn(&Tree, T) -> Option<S>,
 ) -> Option<(S, Epi)> {
-    match_epi_with(tree, at, pick, true)
+    match_epi_with(tree, at, pick, true, false)
 }
 
 pub fn match_epi_site<S: MmDims>(
@@ -390,7 +412,7 @@ pub fn match_epi_site<S: MmDims>(
     at: T,
     pick: fn(&Tree, T) -> Option<S>,
 ) -> Option<(S, Epi)> {
-    match_epi_with(tree, at, pick, false)
+    match_epi_with(tree, at, pick, false, true)
 }
 
 pub fn gemv_epilogue(tree: &Tree, mut at: T) -> Option<(T, u32, f32, f32)> {
