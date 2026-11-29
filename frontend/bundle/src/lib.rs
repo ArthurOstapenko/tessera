@@ -364,7 +364,13 @@ fn load_claim(
     let packed = matches!(slice.stored, Stored::Form(src) if src.name() != "f32");
     let data = match (packed, c.rows) {
         _ if !c.parts.is_empty() => stacked_raw(offer, slice.stored, &c.parts, shape)?,
-        (true, Some(rows)) => RawData::Packed(offer.packed_rows(&c.name, rows)?),
+        (true, Some((base, len))) => {
+            let rows = match share {
+                Some(s) if s.axis == 0 && s.outer.is_none() => (base + s.first, s.count),
+                _ => (base, len),
+            };
+            RawData::Packed(offer.packed_rows(&c.name, rows)?)
+        }
         (true, None) => match (share, offer.filed(&c.name)) {
             (Some(s), None) => RawData::Packed(match s.outer {
                 Some(outer) => offer.packed_axes(&c.name, outer, (s.axis, s.first, s.count))?,

@@ -127,12 +127,39 @@ fn positions() -> Tensor {
 /// `g`'s weights, each named by its dotted path.
 fn weights(g: &Graph, dir: &Path) -> Vec<Tensor> {
     let file = File::open(&dir.join("weights.safetensors")).unwrap();
+    let mut cursors: std::collections::BTreeMap<String, usize> = Default::default();
     let mut out = Vec::new();
     for w in &g.weights {
         let axis = |e: &tessera_trace::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
-        let shape = w.ty.shape.0.iter().map(axis).collect();
+        let shape: Vec<usize> = w.ty.shape.0.iter().map(axis).collect();
         let name = PathSeg::dotted(&w.path);
-        out.push(Tensor::f32(shape, file.floats(&name).unwrap()));
+        let vals = match file.floats(&name) {
+            Ok(v) => v,
+            Err(_) => {
+                let fused = if let Some(p) = name
+                    .strip_suffix(".q")
+                    .or_else(|| name.strip_suffix(".k"))
+                    .or_else(|| name.strip_suffix(".v"))
+                {
+                    format!("{p}.qkv")
+                } else if let Some(p) = name
+                    .strip_suffix(".conv_q")
+                    .or_else(|| name.strip_suffix(".conv_k"))
+                    .or_else(|| name.strip_suffix(".conv_v"))
+                {
+                    format!("{p}.conv")
+                } else {
+                    panic!("missing weight {name}");
+                };
+                let all = file.floats(&fused).unwrap();
+                let len: usize = shape.iter().product();
+                let off = cursors.entry(fused).or_insert(0);
+                let slice = all[*off..*off + len].to_vec();
+                *off += len;
+                slice
+            }
+        };
+        out.push(Tensor::f32(shape, vals));
     }
     out
 }

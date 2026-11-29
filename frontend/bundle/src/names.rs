@@ -245,12 +245,30 @@ fn fits(pattern: &str, path: &str, index: Option<usize>) -> bool {
     }
 }
 
+/// The claim on a slice, stepping through rows with `cursor`.
+fn chunked(want: Option<&Vec<usize>>, slice: &Slice, cursor: &mut usize) -> Option<Claim> {
+    let want = want?;
+    let (first, rest) = want.split_first()?;
+    let (rows, tail) = slice.shape.split_first()?;
+    let fits = *cursor + *first <= *rows && wide(rest) == wide(tail);
+    fits.then(|| {
+        let at = *cursor;
+        *cursor += *first;
+        Claim {
+            name: slice.name.clone(),
+            rows: Some((at, *first)),
+            parts: Vec::new(),
+        }
+    })
+}
+
 /// The slice for every weight, in the graph's order.
 pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Claim>, Unresolved> {
     let roles: BTreeMap<&str, &[&[&str]]> = ROLES.iter().copied().collect();
     let parsed: Vec<Words> = slices.iter().map(|s| words(&s.name)).collect();
     let mut out = Vec::with_capacity(g.weights.len());
     let mut failed = Unresolved::new("slice");
+    let mut cursors: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for w in &g.weights {
         let r = role(&w.path);
         let want = wanted(g, &w.ty.shape);
@@ -259,9 +277,12 @@ pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Cla
             .rev()
             .find(|(pattern, _)| fits(pattern, &r.text, r.index));
         if let Some((_, stem)) = ruled {
-            let (stem, layered) = match stem.strip_suffix("[*]") {
-                Some(stem) => (stem.to_string(), true),
-                None => (stem.clone(), false),
+            let (stem, mode) = if let Some(s) = stem.strip_suffix("[*]") {
+                (s.to_string(), 1u8)
+            } else if let Some(s) = stem.strip_suffix("[+]") {
+                (s.to_string(), 2u8)
+            } else {
+                (stem.clone(), 0u8)
             };
             let stem = match r.index {
                 Some(i) => stem.replace('*', &i.to_string()),
@@ -294,9 +315,14 @@ pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Cla
                 continue;
             }
             let named = named(&stem);
-            let claim = named.first().and_then(|s| match layered {
-                true => stacked(want.as_ref(), s, r.index),
-                false => shaped(want.as_ref(), s).then(|| Claim {
+            let claim = named.first().and_then(|s| match mode {
+                1 => stacked(want.as_ref(), s, r.index),
+                2 => {
+                    let total = s.shape.first().copied().unwrap_or(0);
+                    let entry = cursors.entry(s.name.clone()).or_insert((0, total));
+                    chunked(want.as_ref(), s, &mut entry.0)
+                }
+                _ => shaped(want.as_ref(), s).then(|| Claim {
                     name: s.name.clone(),
                     rows: None,
                     parts: Vec::new(),
@@ -333,6 +359,13 @@ pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Cla
             many => failed
                 .ambiguous
                 .push((r.text, many.iter().map(|s| (*s).into()).collect())),
+        }
+    }
+    for (name, (used, total)) in cursors {
+        if used != total {
+            failed
+                .misfit
+                .push((name.clone(), format!("{name} used {used} of {total} rows")));
         }
     }
     match failed.is_empty() {
