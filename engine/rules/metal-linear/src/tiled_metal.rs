@@ -1,12 +1,12 @@
 //! Metal bf16 matrix-unit matmul with adaptive tiles and fused post-ops.
 
-use tessera_graph::{Act, Order};
+use tessera_graph::{Act, Op, Order, View};
 use tessera_linear::Product;
-use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kernels::MapStage;
 use tessera_lower::{
-    Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree,
-    sites,
+    Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
+    Term, Tree, sites,
 };
 
 const BLOCK_32X32: (usize, usize, usize) = (32, 32, 32);
@@ -16,6 +16,8 @@ const BLOCK_64X64: (usize, usize, usize) = (64, 64, 32);
 const THREADS: usize = 128;
 /// Staged bf16 elements a row holds, padding included.
 const STRIDE: usize = 40;
+/// Shared bytes for `TiledMetalGate2` (`a`, `wf`, `wg`).
+const GATE2_SMEM: usize = 2 * (BLOCK_32X64.0 + 2 * BLOCK_32X64.1) * STRIDE;
 /// Row blocks in one band when `x` outweighs `w`.
 const BAND: usize = 8;
 const MIN_ROWS: usize = 32;
@@ -161,17 +163,16 @@ fn groups(t: &TiledMetal) -> (usize, usize) {
     (t.product.m.div_ceil(bm), t.product.n.div_ceil(bn))
 }
 
-fn load(t: &TiledMetal, _: usize) -> Option<Load> {
-    let Product { m, n, k, .. } = t.product;
-    let (gm, gn) = groups(t);
-    let (bm, bn, bk) = t.block();
-    // `x` stays cached. `w` streams once per band.
-    let band = if n >= 2 * m { gm } else { BAND.min(gm) };
-    let mut reads = vec![(4 * m * k) as f64];
-    reads.extend((0..gm.div_ceil(band)).map(|_| (2 * n * k) as f64));
-    if t.post.has_other() {
-        reads.push((4 * m * n) as f64);
-    }
+fn tiled_load(
+    m: usize,
+    n: usize,
+    k: usize,
+    (bm, bn, bk): (usize, usize, usize),
+    smem: usize,
+    reads: Vec<f64>,
+    w_mult: usize,
+) -> Load {
+    let (gm, gn) = (m.div_ceil(bm), n.div_ceil(bn));
     let mut load = Load {
         threads: gm * gn * THREADS,
         group: THREADS,
@@ -179,20 +180,33 @@ fn load(t: &TiledMetal, _: usize) -> Option<Load> {
         reads,
         written: (4 * m * n) as f64,
         flight: 16.0,
-        group_bytes: t.smem() as f64,
+        group_bytes: smem as f64,
         ..Load::default()
     };
-    load.trip.bf16_flops = (2 * bm * bn * bk / THREADS) as f64;
+    load.trip.bf16_flops = (2 * w_mult * bm * bn * bk / THREADS) as f64;
     // Staged bf16 pairs fill one float each.
-    load.trip.shared = ((bm + bn) * bk / 2 / THREADS) as f64;
+    load.trip.shared = ((bm + w_mult * bn) * bk / 2 / THREADS) as f64;
     let x_loads = (bm * bk / 4 / THREADS) as f64;
-    let w_loads = (bn * bk / 8 / THREADS) as f64;
+    let w_loads = (w_mult * bn * bk / 8 / THREADS) as f64;
     load.trip.loads = x_loads + w_loads;
     load.trip.width = 16.0;
     load.trip.fresh = 1.0;
     load.trip.stores = x_loads + w_loads;
-    load.trip.held = (bm * bn / THREADS) as f64;
-    Some(load)
+    load.trip.held = (w_mult * bm * bn / THREADS) as f64;
+    load
+}
+
+fn load(t: &TiledMetal, _: usize) -> Option<Load> {
+    let Product { m, n, k, .. } = t.product;
+    let (gm, _) = groups(t);
+    // `x` stays cached. `w` streams once per band.
+    let band = if n >= 2 * m { gm } else { BAND.min(gm) };
+    let mut reads = vec![(4 * m * k) as f64];
+    reads.extend((0..gm.div_ceil(band)).map(|_| (2 * n * k) as f64));
+    if t.post.has_other() {
+        reads.push((4 * m * n) as f64);
+    }
+    Some(tiled_load(m, n, k, t.block(), t.smem(), reads, 1))
 }
 
 fn launches(t: &TiledMetal, step: &Step) -> Vec<Launch> {
@@ -204,6 +218,70 @@ fn launches(t: &TiledMetal, step: &Step) -> Vec<Launch> {
         threads: THREADS,
     };
     t.product.launch(step, &[m, n, k, t.post as usize], shape)
+}
+
+/// Fused dual-projection residual gate kernel.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "tiled_metal_gate2_bf16",
+    sizes = [self.m, self.n, self.k],
+    work = 4 * self.m * self.n * self.k,
+    guess = GUESS,
+    accepts = gate2_accepts(input, form),
+    emits = form.name() == F32_FORM.name(),
+    needs = needs(GATE2_SMEM, true),
+    order = Order::PerConfig,
+    source = Source::metal(SOURCE, "tiled_metal_gate2_32x64"),
+    launches = gate2_launches,
+    load = gate2_load,
+    load_key = tessera_lower::load_key((
+        self.m,
+        self.n,
+        self.k,
+        self.h_off != 0 || self.h_stride != self.n,
+        self.m_off != 0 || self.m_stride != self.n,
+    )),
+)]
+struct TiledMetalGate2 {
+    m: usize,
+    n: usize,
+    k: usize,
+    h_off: usize,
+    h_stride: usize,
+    m_off: usize,
+    m_stride: usize,
+}
+
+fn gate2_accepts(input: usize, form: &dyn Stored) -> bool {
+    match input {
+        1 | 2 => form.name() == BF16_FORM.name(),
+        _ => form.name() == F32_FORM.name(),
+    }
+}
+
+fn gate2_load(t: &TiledMetalGate2, _: usize) -> Option<Load> {
+    let gm = t.m.div_ceil(BLOCK_32X64.0);
+    let band = if t.n >= 2 * t.m { gm } else { BAND.min(gm) };
+    let bands = gm.div_ceil(band);
+    let mut reads = vec![(4 * t.m * t.k) as f64];
+    reads.extend((0..bands).map(|_| (2 * t.n * t.k) as f64));
+    reads.extend((0..bands).map(|_| (2 * t.n * t.k) as f64));
+    reads.push((4 * t.m * t.n) as f64);
+    reads.push((4 * t.m * t.n) as f64);
+    Some(tiled_load(t.m, t.n, t.k, BLOCK_32X64, GATE2_SMEM, reads, 2))
+}
+
+fn gate2_launches(t: &TiledMetalGate2, step: &Step) -> Vec<Launch> {
+    let shape = Shape::Grid {
+        across: t.m.div_ceil(BLOCK_32X64.0) * t.n.div_ceil(BLOCK_32X64.1),
+        down: 1,
+        threads: THREADS,
+    };
+    vec![Launch::plain(
+        step,
+        &[t.m, t.n, t.k, t.h_off, t.h_stride, t.m_off, t.m_stride],
+        shape,
+    )]
 }
 
 /// Tall-skinny Metal matmul for small output columns.
@@ -303,6 +381,138 @@ fn matmul_node(tree: &Tree, at: T) -> Option<T> {
         .find(|&r| !tree.root(r) && tree.site::<sites::Matmul>(r).is_some())
 }
 
+/// Peels `Reshape -> Slice(axis, start, len = 1)` row slice.
+fn peel_row_slice(
+    tree: &Tree,
+    mut t: T,
+    rows: usize,
+    width: usize,
+    allow_top_root: bool,
+) -> Option<(T, usize, usize)> {
+    let mut first = true;
+    while (allow_top_root && first || !tree.root(t))
+        && matches!(tree.node(t).term, Term::Op(Op::View(View::Reshape(_))))
+    {
+        t = tree.node(t).args[0];
+        first = false;
+    }
+    if !(allow_top_root && first) && tree.root(t) {
+        return None;
+    }
+    let Term::Op(Op::View(View::Slice { axis, start, .. })) = &tree.node(t).term else {
+        return None;
+    };
+    let a = *axis as usize;
+    if tree.node(t).shape.get(a).copied() != Some(1) {
+        return None;
+    }
+    let q = usize::try_from(tree.eval(start)?).ok()?;
+    let src_id = tree.node(t).args[0];
+    let src = tree.node(src_id);
+    if src.form.name() != F32_FORM.name() {
+        return None;
+    }
+    let q_cnt = *src.shape.get(a)?;
+    let outer: usize = src.shape[..a].iter().product();
+    let inner: usize = src.shape[a + 1..].iter().product();
+    let stride = q_cnt.checked_mul(width)?;
+    if outer != rows || inner != width || q_cnt <= 1 || q >= q_cnt || stride > u32::MAX as usize {
+        return None;
+    }
+    Some((src_id, q * width, stride))
+}
+
+/// Matches dual-projection residual gate when gain term is unshared.
+fn match_gate2(tree: &Tree, product: &Product, reads: &[Read]) -> Option<Vec<Draft>> {
+    if product.after.sum != 0
+        || product.other_forms.len() != 3
+        || !product
+            .other_forms
+            .iter()
+            .all(|f| f.name() == F32_FORM.name())
+    {
+        return None;
+    }
+    let [
+        MapStage::Act(Act::Tanh),
+        MapStage::Mul,
+        MapStage::Scale(scale),
+        MapStage::Add,
+        MapStage::Add,
+    ] = product.after.stages.as_slice()
+    else {
+        return None;
+    };
+    if (*scale - (-1.0)).abs() > 0.0 || reads.len() != 5 || reads[2] != reads[3] {
+        return None;
+    }
+    let Read::Node(gain_node) = reads[4] else {
+        return None;
+    };
+    if tree.root(gain_node) {
+        return None;
+    }
+    let gain_mm = matmul_node(tree, gain_node)?;
+    if tree.compute_at(gain_mm) != Compute::Bf16 {
+        return None;
+    }
+    let (gain, gain_reads) = Product::find(tree, gain_node)?;
+    if gain.picked.is_some()
+        || gain.near.is_some()
+        || gain.x_form.name() != F32_FORM.name()
+        || gain.out_form.name() != F32_FORM.name()
+        || gain.form.name() != BF16_FORM.name()
+        || gain.m != product.m
+        || gain.n != product.n
+        || gain.k != product.k
+        || gain.after.sum != 0
+        || gain_reads.len() != 3
+        || gain_reads[0] != reads[0]
+        || PostOp::from_product(&gain) != Some(PostOp::TanhMul)
+    {
+        return None;
+    }
+    let fused_reads = vec![reads[0], reads[1], gain_reads[1], reads[2], gain_reads[2]];
+    let plain_kernel = TiledMetalGate2 {
+        m: product.m,
+        n: product.n,
+        k: product.k,
+        h_off: 0,
+        h_stride: product.n,
+        m_off: 0,
+        m_stride: product.n,
+    };
+    let mut drafts = vec![Draft::new(plain_kernel, fused_reads, product.outputs()).choice(0)];
+    let (h_read, h_off, h_stride, h_peeled) = match reads[2] {
+        Read::Node(h_node) => match peel_row_slice(tree, h_node, product.m, product.n, true) {
+            Some((base, off, stride)) => (Read::Node(base), off, stride, true),
+            None => (reads[2], 0, product.n, false),
+        },
+        r => (r, 0, product.n, false),
+    };
+    let (m_read, m_off, m_stride, m_peeled) = match gain_reads[2] {
+        Read::Node(m_node) => match peel_row_slice(tree, m_node, product.m, product.n, false) {
+            Some((base, off, stride)) => (Read::Node(base), off, stride, true),
+            None => (gain_reads[2], 0, product.n, false),
+        },
+        r => (r, 0, product.n, false),
+    };
+    if h_peeled || m_peeled {
+        let strided_reads = vec![reads[0], reads[1], gain_reads[1], h_read, m_read];
+        let strided_kernel = TiledMetalGate2 {
+            m: product.m,
+            n: product.n,
+            k: product.k,
+            h_off,
+            h_stride,
+            m_off,
+            m_stride,
+        };
+        drafts.push(Draft::new(strided_kernel, strided_reads, product.outputs()).choice(1));
+    }
+    Some(drafts)
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (product, reads) = Product::find(tree, at)?;
     let plain = product.picked.is_none() && product.near.is_none();
@@ -328,6 +538,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let fits = w_form == BF16_FORM.name() && product.m >= MIN_ROWS && product.k.is_multiple_of(8);
     if !fits {
         return None;
+    }
+    if let Some(drafts) = match_gate2(tree, &product, &reads) {
+        return Some(drafts);
     }
     let post = PostOp::from_product(&product)?;
     let tile = TileKind::pick(product.m, product.n);

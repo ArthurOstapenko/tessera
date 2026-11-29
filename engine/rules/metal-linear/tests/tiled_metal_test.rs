@@ -4,7 +4,7 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_metal_linear as _;
 
-use tessera_graph::DimName::{Ffn, Hidden, Rows};
+use tessera_graph::DimName::{self, Ffn, Hidden, Rows};
 use tessera_graph::{Act, Composite};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
@@ -532,4 +532,194 @@ fn metal_thin_matches_cpu() {
             (1030, 8, 256, 0, "thin_metal_bf16_n8"),
         ],
     );
+}
+
+#[derive(Weights)]
+struct GatePair {
+    #[shape(Hidden, Ffn)]
+    wf: Linear,
+    #[shape(Hidden, Ffn)]
+    wg: Linear,
+}
+
+fn gate2_graph(k: u64, n: u64, sliced: bool, scoped_gain: bool) -> Graph {
+    let rows = Dim::bounded(Rows, 4096);
+    let slots = DimName::named("Slots");
+    let mut dims = vec![rows, Dim::fixed(Hidden, k), Dim::fixed(Ffn, n)];
+    if sliced {
+        dims.push(Dim::fixed(slots, 2));
+    }
+    let m = Model::new(dims);
+    let w: GatePair = tessera_trace::declare(&m);
+    let tg = TensorType::new([Rows, Hidden], DType::F32);
+    let (g_in, h, msg) = if sliced {
+        let ts = TensorType::new([Rows, slots, Ffn], DType::F32);
+        let [g_in, hs, ms] = m.entry(
+            EntryKind::Forward,
+            [
+                Port {
+                    role: Role::Logits,
+                    ty: tg,
+                },
+                Port {
+                    role: Role::Logits,
+                    ty: ts.clone(),
+                },
+                Port {
+                    role: Role::Logits,
+                    ty: ts,
+                },
+            ],
+        );
+        let h = hs.slice(1, 1u64, 1u64).reshape([Rows, Ffn]);
+        let msg = ms.slice(1, 0u64, 1u64).reshape([Rows, Ffn]);
+        (g_in, h, msg)
+    } else {
+        let th = TensorType::new([Rows, Ffn], DType::F32);
+        let [g_in, h, msg] = m.entry(
+            EntryKind::Forward,
+            [
+                Port {
+                    role: Role::Logits,
+                    ty: tg,
+                },
+                Port {
+                    role: Role::Logits,
+                    ty: th.clone(),
+                },
+                Port {
+                    role: Role::Logits,
+                    ty: th,
+                },
+            ],
+        );
+        (g_in, h, msg)
+    };
+    let fg = g_in.matmul(&w.wf).act(Act::Tanh);
+    let mg = if scoped_gain {
+        let [mm] = m.composite(Composite::Layer, || [g_in.matmul(&w.wg)]);
+        mm.act(Act::Tanh)
+    } else {
+        g_in.matmul(&w.wg).act(Act::Tanh)
+    };
+    let out = h.add(&h.mul(&fg).scale(-1.0)).add(&msg.mul(&mg));
+    m.finish([(Role::Logits, &out)])
+}
+
+#[test]
+fn gate2_wins_unfavored() {
+    let plain = gate2_graph(64, 2304, false, false);
+    for rows_n in [2048u64, 1472] {
+        let p = lower(&plain, 0, &[(Rows, rows_n)], &device(m4_pro())).unwrap();
+        assert_eq!(rules(&p), [RULE], "gate2 rows={rows_n}");
+        assert_eq!(entries(&p), ["tiled_metal_gate2_32x64"], "rows={rows_n}");
+        let step = &p.steps[0];
+        assert_eq!(step.kernel.needs().group_bytes, 12_800);
+        assert_eq!(step.kernel.work(0), (4 * rows_n * 2304 * 64) as f64);
+        let load = step.kernel.load(0).unwrap();
+        assert_eq!(load.trip.width, 16.0);
+        assert_eq!(
+            (load.trip.loads * load.trip.width) as usize * load.group,
+            12_288
+        );
+    }
+
+    let sliced = gate2_graph(64, 256, true, false);
+    let p = lower(&sliced, 0, &[(Rows, 2048)], &device(m4_pro())).unwrap();
+    assert_eq!(rules(&p), [RULE], "sliced gate2 peels row slices");
+    assert_eq!(entries(&p), ["tiled_metal_gate2_32x64"]);
+    let launch = p.steps[0].kernel.launches(&p.steps[0]).remove(0);
+    let counts: Vec<_> = launch.args[6..].iter().map(|a| a.u32()).collect();
+    assert_eq!(
+        counts,
+        [
+            Some(2048),
+            Some(256),
+            Some(64),
+            Some(256),
+            Some(512),
+            Some(0),
+            Some(512)
+        ]
+    );
+
+    let scoped_graph = gate2_graph(64, 256, false, true);
+    let recipe = Recipe {
+        pins: Pins::all(BF16_FORM),
+        compute: Compute::Bf16,
+        favor: Some(RULE.into()),
+        scoped: vec![Scoped {
+            at: "layer.0".into(),
+            compute: Some(Compute::Exact),
+            ..Scoped::default()
+        }],
+        ..Recipe::default()
+    };
+    let dev = Device::guess(&host()).on(m4_pro()).with(&recipe);
+    let sp = lower(&scoped_graph, 0, &[(Rows, 64)], &dev).unwrap();
+    assert!(
+        !entries(&sp).contains(&"tiled_metal_gate2_32x64"),
+        "Exact gain matmul must skip gate2: {:?}",
+        entries(&sp)
+    );
+}
+
+#[test]
+fn metal_gate2_matches_cpu() {
+    let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
+        return;
+    };
+    let mut draws = Noise(211);
+    for (m_rows, n, k, sliced) in [
+        (64u64, 2304u64, 64u64, false),
+        (37, 67, 40, false),
+        (64, 128, 64, true),
+        (37, 67, 40, true),
+    ] {
+        let g = gate2_graph(k, n, sliced, false);
+        let wf = fill(vec![n as usize, k as usize], &mut draws);
+        let wg = fill(vec![n as usize, k as usize], &mut draws);
+        let weights = [
+            Tensor::f32(wf.shape.clone(), BF16_FORM.roundtrip(wf.floats().unwrap())),
+            Tensor::f32(wg.shape.clone(), BF16_FORM.roundtrip(wg.floats().unwrap())),
+        ];
+        let gv = fill(vec![m_rows as usize, k as usize], &mut draws);
+        let s_shape = if sliced {
+            vec![m_rows as usize, 2, n as usize]
+        } else {
+            vec![m_rows as usize, n as usize]
+        };
+        let hv = fill(s_shape.clone(), &mut draws);
+        let mv = fill(s_shape, &mut draws);
+        let want = run(&g, &weights, 0, &[gv.clone(), hv.clone(), mv.clone()]).unwrap();
+        let dev = Device::guess(&settings)
+            .favoring(RULE)
+            .pinned(Pins::all(BF16_FORM))
+            .with_compute(Compute::Bf16);
+        let p = lower(&g, 0, &[(Rows, m_rows)], &dev).unwrap();
+        if dev.platform.backend == "metal" && dev.platform.limits.msl_bfloat {
+            assert_eq!(
+                entries(&p),
+                ["tiled_metal_gate2_32x64"],
+                "gate2 {m_rows}x{n}x{k} sliced={sliced}"
+            );
+        }
+        let mut runner = open(p, &settings).unwrap();
+        runner.load(0, weights[0].view()).unwrap();
+        runner.load(1, weights[1].view()).unwrap();
+        let got = runner
+            .run(&[gv.view(), hv.view(), mv.view()])
+            .unwrap()
+            .remove(0);
+        let got_f = got.floats().unwrap();
+        assert!(
+            got_f.iter().all(|v| v.is_finite()),
+            "gate2 {m_rows}x{n}x{k} sliced={sliced}: non-finite"
+        );
+        let cos = cosine_f32(got_f, want[0].floats().unwrap());
+        assert!(
+            cos > 0.9995,
+            "gate2 {m_rows}x{n}x{k} sliced={sliced}: cos {cos}"
+        );
+    }
 }
