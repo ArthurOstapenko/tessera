@@ -46,6 +46,8 @@ enum MmKind {
     Mxfp8TallSplit,
     Int4,
     Int4Split,
+    Int4Wide,
+    Int4WideSplit,
     Int4Tall,
     Int4TallSplit,
 }
@@ -61,8 +63,8 @@ impl MmKind {
             MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Mxfp8TallSplit => {
                 "fast_mm_mxfp8_sk"
             }
-            MmKind::Int4 | MmKind::Int4Tall => "fast_mm_int4",
-            MmKind::Int4Split | MmKind::Int4TallSplit => "fast_mm_int4_sk",
+            MmKind::Int4 | MmKind::Int4Wide | MmKind::Int4Tall => "fast_mm_int4",
+            MmKind::Int4Split | MmKind::Int4WideSplit | MmKind::Int4TallSplit => "fast_mm_int4_sk",
         }
     }
 
@@ -80,8 +82,10 @@ impl MmKind {
             MmKind::Mxfp8WideSplit => "tessera_mm_mxfp8_r16_sk",
             MmKind::Mxfp8Tall => "tessera_mm_mxfp8_r64",
             MmKind::Mxfp8TallSplit => "tessera_mm_mxfp8_r64_sk",
-            MmKind::Int4 => "tessera_mm_int4_r16",
-            MmKind::Int4Split => "tessera_mm_int4_r16_sk",
+            MmKind::Int4 => "tessera_mm_int4_r8",
+            MmKind::Int4Split => "tessera_mm_int4_r8_sk",
+            MmKind::Int4Wide => "tessera_mm_int4_r16",
+            MmKind::Int4WideSplit => "tessera_mm_int4_r16_sk",
             MmKind::Int4Tall => "tessera_mm_int4_r64",
             MmKind::Int4TallSplit => "tessera_mm_int4_r64_sk",
         }
@@ -98,7 +102,12 @@ impl MmKind {
         self.in_bf16_mm()
             || matches!(
                 self,
-                MmKind::Int4 | MmKind::Int4Split | MmKind::Int4Tall | MmKind::Int4TallSplit
+                MmKind::Int4
+                    | MmKind::Int4Split
+                    | MmKind::Int4Wide
+                    | MmKind::Int4WideSplit
+                    | MmKind::Int4Tall
+                    | MmKind::Int4TallSplit
             )
     }
 
@@ -150,7 +159,9 @@ impl MmKind {
                 4 * 32 * 17 * 4
             }
             MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => (64 * 136 + 64 * 36) * 4,
-            MmKind::Int4 | MmKind::Int4Split => 2 * 16 * 36 * 4,
+            MmKind::Int4 | MmKind::Int4Split | MmKind::Int4Wide | MmKind::Int4WideSplit => {
+                16 * 76 * 4
+            }
             MmKind::Int4Tall | MmKind::Int4TallSplit => (128 * 36 + 2 * 64 * 32) * 4,
         }
     }
@@ -165,13 +176,13 @@ impl MmKind {
                 },
                 m.div_ceil(16),
             ),
-            MmKind::Bf16Split | MmKind::Mxfp8Wide | MmKind::Int4 => (n / 16, m.div_ceil(16)),
-            MmKind::Bf16SplitK | MmKind::Int4Split => ((n / 16) * ks, m.div_ceil(16)),
+            MmKind::Bf16Split | MmKind::Mxfp8Wide | MmKind::Int4Wide => (n / 16, m.div_ceil(16)),
+            MmKind::Bf16SplitK | MmKind::Int4WideSplit => ((n / 16) * ks, m.div_ceil(16)),
             MmKind::Bf16Wide => (n.div_ceil(128), m.div_ceil(128)),
             MmKind::Bf16Tall | MmKind::Mxfp8Tall => (n.div_ceil(64), m.div_ceil(64)),
             MmKind::Bf16TallSplit | MmKind::Mxfp8TallSplit => (n.div_ceil(64) * ks, m.div_ceil(64)),
-            MmKind::Mxfp8 => (n / 16, 1),
-            MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit => ((n / 16) * ks, 1),
+            MmKind::Mxfp8 | MmKind::Int4 => (n / 16, 1),
+            MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Int4Split => ((n / 16) * ks, 1),
             MmKind::Int4Tall => (n.div_ceil(128), m.div_ceil(64)),
             MmKind::Int4TallSplit => (n.div_ceil(128) * ks, m.div_ceil(64)),
         }
@@ -182,7 +193,12 @@ impl MmKind {
             MmKind::Bf16 => 64.0,
             MmKind::Bf16Split | MmKind::Bf16SplitK => 128.0,
             MmKind::Bf16Tall | MmKind::Bf16TallSplit | MmKind::Bf16Wide => 32.0,
-            MmKind::Int4 | MmKind::Int4Split | MmKind::Int4Tall | MmKind::Int4TallSplit => 256.0,
+            MmKind::Int4
+            | MmKind::Int4Split
+            | MmKind::Int4Wide
+            | MmKind::Int4WideSplit
+            | MmKind::Int4Tall
+            | MmKind::Int4TallSplit => 256.0,
             MmKind::Mxfp8
             | MmKind::Mxfp8Split
             | MmKind::Mxfp8Wide
@@ -208,6 +224,8 @@ impl MmKind {
             | MmKind::Bf16Wide
             | MmKind::Int4
             | MmKind::Int4Split
+            | MmKind::Int4Wide
+            | MmKind::Int4WideSplit
             | MmKind::Int4Tall
             | MmKind::Int4TallSplit => return None,
         })
@@ -222,6 +240,7 @@ impl MmKind {
                 | MmKind::Mxfp8WideSplit
                 | MmKind::Mxfp8TallSplit
                 | MmKind::Int4Split
+                | MmKind::Int4WideSplit
                 | MmKind::Int4TallSplit
         )
     }
@@ -277,6 +296,8 @@ fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
         | MmKind::Bf16Wide
         | MmKind::Int4
         | MmKind::Int4Split
+        | MmKind::Int4Wide
+        | MmKind::Int4WideSplit
         | MmKind::Int4Tall
         | MmKind::Int4TallSplit => return None,
     })
@@ -447,9 +468,14 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
             load.trip.e4m3 = 256.0;
         }
         MmKind::Int4 | MmKind::Int4Split => {
+            load.trip.bf16_flops = (2 * 2 * 8 * 16 * 256 / 128) as f64;
+            load.trip.loads = 9.0;
+            load.trip.width = 16.0;
+        }
+        MmKind::Int4Wide | MmKind::Int4WideSplit => {
             load.trip.bf16_flops = (2 * 2 * 16 * 16 * 256 / 128) as f64;
-            load.trip.loads = 17.125;
-            load.trip.width = 144.0 / 17.125;
+            load.trip.loads = 9.0;
+            load.trip.width = 16.0;
         }
         MmKind::Int4Tall | MmKind::Int4TallSplit => {
             load.trip.bf16_flops = (2 * 128 * 64 * 256 / 256) as f64;
@@ -825,11 +851,14 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                         pick_divisor(chunks, 320usize.div_ceil(nb).clamp(1, cap), cap)
                     }
                 });
-                if ks > 1 {
-                    (MmKind::Int4Split, ks)
-                } else {
-                    (MmKind::Int4, 1)
-                }
+                let wide = m > 8;
+                let kind = match (wide, ks > 1) {
+                    (false, true) => MmKind::Int4Split,
+                    (false, false) => MmKind::Int4,
+                    (true, true) => MmKind::Int4WideSplit,
+                    (true, false) => MmKind::Int4Wide,
+                };
+                (kind, ks)
             } else {
                 let base = n.div_ceil(128) * m.div_ceil(64);
                 let ks = set.unwrap_or_else(|| {

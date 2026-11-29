@@ -25,8 +25,13 @@ static __device__ __forceinline__ u32 i4_dec_s(u32 b, u32 sc_h) {
     return out;
 }
 
+union alignas(16) i4_r8_smem {
+    u32 sw[16][76];
+    float red[4][8][17];
+};
+
 union alignas(16) i4_r16_smem {
-    u32 sw[2][16][36];
+    u32 sw[16][76];
     float red[4][16][17];
 };
 
@@ -38,87 +43,132 @@ static __device__ __forceinline__ void i4_hilo_pair(const trellis::x_t* p, u32& 
         v.y - trellis::f16_to_f32(hi >> 16u));
 }
 
-template <bool SPLIT>
-static __device__ __forceinline__ void fg_int4_r16(
+template <u32 NT, u32 N_BLKS>
+static __device__ __forceinline__ void fg_int4_step(
+    const trellis::x_t* x, const u32 (&sw)[16][76], float acc[NT][4],
+    u32 m, u32 k, u32 r0, u32 k_base, u32 warp, u32 g, u32 t) {
+    const u8* sb0 = reinterpret_cast<const u8*>(sw[g]);
+    const u8* sb1 = reinterpret_cast<const u8*>(sw[g + 8u]);
+#pragma unroll
+    for (u32 bl = 0u; bl < N_BLKS; bl++) {
+        u32 blk = warp * N_BLKS + bl, b_off = blk * 18u;
+        float sc0 = trellis::f16_to_f32(*reinterpret_cast<const u16*>(sb0 + b_off));
+        float sc1 = trellis::f16_to_f32(*reinterpret_cast<const u16*>(sb1 + b_off));
+        float tmp[NT][4];
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) tmp[ti][0] = tmp[ti][1] = tmp[ti][2] = tmp[ti][3] = 0.f;
+#pragma unroll
+        for (u32 ks_i = 0u; ks_i < 2u; ks_i++) {
+            u32 q_off = b_off + 2u + (ks_i << 3u) + t;
+            u32 a[4] = {i4_dec(sb0[q_off]), i4_dec(sb1[q_off]),
+                        i4_dec(sb0[q_off + 4u]), i4_dec(sb1[q_off + 4u])};
+            u32 k_col = k_base + (blk << 5u) + (ks_i << 4u) + (t << 1u);
+#pragma unroll
+            for (u32 ti = 0u; ti < NT; ti++) {
+                u32 tok = r0 + (ti << 3u) + g, bh[2] = {0u, 0u}, blv[2] = {0u, 0u};
+                if (tok < m) {
+                    const trellis::x_t* xp = x + u64(tok) * k + k_col;
+                    i4_hilo_pair(xp, bh[0], blv[0]);
+                    i4_hilo_pair(xp + 8u, bh[1], blv[1]);
+                }
+                trellis::mma_m16n8k16(tmp[ti], a, bh);
+                trellis::mma_m16n8k16(tmp[ti], a, blv);
+            }
+        }
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            acc[ti][0] = fmaf(sc0, tmp[ti][0], acc[ti][0]);
+            acc[ti][1] = fmaf(sc0, tmp[ti][1], acc[ti][1]);
+            acc[ti][2] = fmaf(sc1, tmp[ti][2], acc[ti][2]);
+            acc[ti][3] = fmaf(sc1, tmp[ti][3], acc[ti][3]);
+        }
+    }
+}
+
+template <u32 NT, bool SPLIT, typename SM>
+static __device__ __forceinline__ void fg_int4_small(
     const trellis::x_t* x, const u8* w, const trellis::o_t* other, const u8* bias_p,
-    trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, i4_r16_smem& sm) {
+    trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, SM& sm) {
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
-    u32 r0 = blockIdx.y << 4u, nb = n >> 4u;
+    u32 r0 = blockIdx.y * (NT << 3u), nb = n >> 4u;
     u32 ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
     u32 n0 = ob << 4u, chunks = k >> 8u, ch_per = SPLIT ? (chunks / ks) : chunks;
     u32 ch0 = SPLIT ? (p * ch_per) : 0u, ch1 = ch0 + ch_per;
     u64 row_bytes = u64(k >> 5u) * 18ull;
-    u32 r_l = tid >> 3u, c_l = tid & 7u;
-    auto load_w = [&](u32 st, u32 ch) {
+    u32 r_base = warp << 2u, r_pair = lane >> 4u, c16 = lane & 15u;
+    float acc[NT][4];
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.f;
+    u32 ch = ch0;
+    if (ch + 1u < ch1) {
+        const u8* wr0 = w + u64(n0 + r_base + r_pair) * row_bytes + (c16 << 4u);
+        const u8* wr2 = wr0 + 2ull * row_bytes;
+        const u8* wt = w + u64(n0 + r_base + (lane >> 1u)) * row_bytes + 256u + ((lane & 1u) << 4u);
+        u64 off0 = u64(ch) * 144ull;
+        uint4 cur0 = fg_ld_nc4(wr0 + off0);
+        uint4 cur1 = fg_ld_nc4(wr2 + off0);
+        uint4 cur2;
+        if (lane < 8u) cur2 = fg_ld_nc4(wt + off0);
+        for (; ch + 1u < ch1; ch += 2u) {
+            if (ch > ch0) prim::block_sync();
+            *reinterpret_cast<uint4*>(&sm.sw[r_base + r_pair][c16 << 2u]) = cur0;
+            *reinterpret_cast<uint4*>(&sm.sw[r_base + 2u + r_pair][c16 << 2u]) = cur1;
+            if (lane < 8u) {
+                *reinterpret_cast<uint4*>(&sm.sw[r_base + (lane >> 1u)][64u + ((lane & 1u) << 2u)]) = cur2;
+            }
+            prim::block_sync();
+            if (ch + 3u < ch1) {
+                u64 noff = u64(ch + 2u) * 144ull;
+                cur0 = fg_ld_nc4(wr0 + noff);
+                cur1 = fg_ld_nc4(wr2 + noff);
+                if (lane < 8u) cur2 = fg_ld_nc4(wt + noff);
+            }
+            fg_int4_step<NT, 4u>(x, sm.sw, acc, m, k, r0, ch << 8u, warp, g, t);
+        }
+    }
+    if (ch < ch1) {
+        if (ch > ch0) prim::block_sync();
         u64 off = u64(ch) * 144ull;
-        dl_cp16(&sm.sw[st][r_l][c_l << 2u], w + u64(n0 + r_l) * row_bytes + off + (c_l << 4u), true);
-        if (tid < 16u) dl_cp16(&sm.sw[st][tid][32u], w + u64(n0 + tid) * row_bytes + off + 128u, true);
-        dl_cp_commit();
-    };
-    float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
-    load_w(0u, ch0);
-    for (u32 ch = ch0; ch < ch1; ch++) {
-        u32 st = (ch - ch0) & 1u;
-        bool has_nxt = (ch + 1u < ch1);
-        if (has_nxt) {
-            load_w(st ^ 1u, ch + 1u);
-            dl_cp_wait1();
-        } else {
-            dl_cp_wait0();
+        u32 rl = lane >> 3u, cl = lane & 7u;
+        *reinterpret_cast<uint4*>(&sm.sw[r_base + rl][cl << 2u]) =
+            fg_ld_nc4(w + u64(n0 + r_base + rl) * row_bytes + off + (cl << 4u));
+        if (lane < 4u) {
+            *reinterpret_cast<uint4*>(&sm.sw[r_base + lane][32u]) =
+                fg_ld_nc4(w + u64(n0 + r_base + lane) * row_bytes + off + 128u);
         }
         prim::block_sync();
-        const u8* sb0 = reinterpret_cast<const u8*>(sm.sw[st][g]);
-        const u8* sb1 = reinterpret_cast<const u8*>(sm.sw[st][g + 8u]);
-#pragma unroll
-        for (u32 bl = 0u; bl < 2u; bl++) {
-            u32 blk = (warp << 1u) + bl, b_off = blk * 18u;
-            float sc0 = trellis::f16_to_f32(*reinterpret_cast<const u16*>(sb0 + b_off));
-            float sc1 = trellis::f16_to_f32(*reinterpret_cast<const u16*>(sb1 + b_off));
-            float tmp[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
-#pragma unroll
-            for (u32 ks_i = 0u; ks_i < 2u; ks_i++) {
-                u32 q_off = b_off + 2u + (ks_i << 3u) + t;
-                u32 a[4] = {i4_dec(sb0[q_off]), i4_dec(sb1[q_off]),
-                            i4_dec(sb0[q_off + 4u]), i4_dec(sb1[q_off + 4u])};
-                u32 k_col = (ch << 8u) + (blk << 5u) + (ks_i << 4u) + (t << 1u);
-#pragma unroll
-                for (u32 ti = 0u; ti < 2u; ti++) {
-                    u32 tok = r0 + (ti << 3u) + g, bh[2] = {0u, 0u}, blv[2] = {0u, 0u};
-                    if (tok < m) {
-                        const trellis::x_t* xp = x + u64(tok) * k + k_col;
-                        i4_hilo_pair(xp, bh[0], blv[0]);
-                        i4_hilo_pair(xp + 8u, bh[1], blv[1]);
-                    }
-                    trellis::mma_m16n8k16(tmp[ti], a, bh);
-                    trellis::mma_m16n8k16(tmp[ti], a, blv);
-                }
-            }
-#pragma unroll
-            for (u32 ti = 0u; ti < 2u; ti++) {
-                acc[ti][0] = fmaf(sc0, tmp[ti][0], acc[ti][0]);
-                acc[ti][1] = fmaf(sc0, tmp[ti][1], acc[ti][1]);
-                acc[ti][2] = fmaf(sc1, tmp[ti][2], acc[ti][2]);
-                acc[ti][3] = fmaf(sc1, tmp[ti][3], acc[ti][3]);
-            }
-        }
-        if (has_nxt) prim::block_sync();
+        fg_int4_step<NT, 2u>(x, sm.sw, acc, m, k, r0, ch << 8u, warp, g, t);
     }
     prim::block_sync();
 #pragma unroll
-    for (u32 ti = 0u; ti < 2u; ti++) {
+    for (u32 ti = 0u; ti < NT; ti++) {
         u32 tr = (ti << 3u) + (t << 1u);
         sm.red[warp][tr][g] = acc[ti][0]; sm.red[warp][tr + 1u][g] = acc[ti][1];
         sm.red[warp][tr][g + 8u] = acc[ti][2]; sm.red[warp][tr + 1u][g + 8u] = acc[ti][3];
     }
     prim::block_sync();
     u32 col = tid & 15u, tr0 = tid >> 4u;
-    for (u32 tr = tr0; tr < 16u; tr += 8u) {
+    for (u32 tr = tr0; tr < (NT << 3u); tr += 8u) {
         if (r0 + tr >= m) continue;
         float v = sm.red[0][tr][col] + sm.red[1][tr][col] +
                   sm.red[2][tr][col] + sm.red[3][tr][col];
         u64 off = u64(SPLIT ? (p * m + r0 + tr) : (r0 + tr)) * n + n0 + col;
         trellis::store_y(out, off, SPLIT ? v : dl_epilogue(v, other, off, n0 + col, mode, bias_p));
     }
+}
+
+template <bool SPLIT>
+static __device__ __forceinline__ void fg_int4_r8(
+    const trellis::x_t* x, const u8* w, const trellis::o_t* other, const u8* bias_p,
+    trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, i4_r8_smem& sm) {
+    fg_int4_small<1u, SPLIT>(x, w, other, bias_p, out, m, n, k, mode, ks, sm);
+}
+
+template <bool SPLIT>
+static __device__ __forceinline__ void fg_int4_r16(
+    const trellis::x_t* x, const u8* w, const trellis::o_t* other, const u8* bias_p,
+    trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, i4_r16_smem& sm) {
+    fg_int4_small<2u, SPLIT>(x, w, other, bias_p, out, m, n, k, mode, ks, sm);
 }
 
 union alignas(16) i4_r64_smem {
@@ -294,6 +344,7 @@ static __device__ __forceinline__ void fg_int4_r64(
     }
 
 // Streaming and staged-X INT4_G32 Tensor-Core matmul entries.
+I4_PAIR(r8, 128, 5, i4_r8_smem, fg_int4_r8)
 I4_PAIR(r16, 128, 4, i4_r16_smem, fg_int4_r16)
 I4_PAIR(r64, 256, 2, i4_r64_smem, fg_int4_r64)
 
