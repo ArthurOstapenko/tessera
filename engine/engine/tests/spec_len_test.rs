@@ -87,6 +87,16 @@ fn spec_len_policy() {
         mtp_low.observe(2, 0, None);
     }
     assert!(!mtp_low.more(None, 1));
+
+    let metal = SpecLen::adaptive(5, CostModel::mtp_metal())
+        .with_mtp_seeds()
+        .with_levels(&[1, 2, 3, 4, 5])
+        .with_conf_prior()
+        .with_allow_zero();
+    assert!(metal.is_adaptive());
+    assert_eq!(metal.levels(), &[1, 2, 3, 4, 5]);
+    assert_eq!(metal.choose(Some(&[-3.0f32; 5]), 5, 1), 0);
+    assert!(metal.choose(Some(&[-0.01f32; 5]), 5, 5) >= 3);
 }
 
 #[test]

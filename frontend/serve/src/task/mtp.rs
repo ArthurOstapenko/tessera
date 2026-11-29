@@ -168,6 +168,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     if o.slots > 1 {
         return serve_batch(load, &mut engine, &mut drafter, generate, depth);
     }
+    let is_metal = engine.device().contains("metal");
     let mut spec =
         MtpSpeculate::new(&mut engine, &mut drafter, depth).map_err(|e| e.to_string())?;
     if let Some(rows) = o.max_batch_rows {
@@ -176,7 +177,16 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     if o.ranks.follows() {
         return spec.follow().map_err(|e| e.to_string());
     }
-    let sl = spec_len(load, depth, CostModel::mtp(), true);
+    let cost = if is_metal {
+        CostModel::mtp_metal()
+    } else {
+        CostModel::mtp()
+    };
+    let mut sl = spec_len(load, depth, cost, true);
+    if sl.is_adaptive() {
+        let levels: Vec<usize> = (1..=sl.max_k()).collect();
+        sl = sl.with_levels(&levels).with_conf_prior().with_allow_zero();
+    }
     let mut spec = spec.with_spec_len(sl);
     serve(load, &settings, generate, "mtp", &mut spec)?;
     let _ = engine.dismiss();

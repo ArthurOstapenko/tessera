@@ -88,6 +88,16 @@ impl CostModel {
         }
     }
 
+    /// Apple Silicon Metal cost model for unified-memory MTP drafting.
+    pub const fn mtp_metal() -> Self {
+        Self {
+            base_ms: 118.0,
+            per_row_ms: 10.5,
+            draft_round_ms: 4.5,
+            draft_each_ms: 4.2,
+        }
+    }
+
     /// Default GB10 DFlash cost inside dual-drafter mode.
     pub const fn dual_dflash() -> Self {
         Self {
@@ -137,6 +147,10 @@ pub struct SpecLen {
     pub pos_decay: f64,
     pub bucket_decay: f64,
     pub prior: f64,
+    /// Seed cold-start bucket priors from draft softmax `exp(lp)`.
+    pub(super) conf_prior: bool,
+    /// Allow adaptive `choose` to pick `k = 0` drafts.
+    pub(super) allow_zero: bool,
 }
 
 impl SpecLen {
@@ -156,6 +170,8 @@ impl SpecLen {
             pos_decay: 0.9,
             bucket_decay: 0.998,
             prior: 4.0,
+            conf_prior: false,
+            allow_zero: false,
         }
     }
 
@@ -179,6 +195,38 @@ impl SpecLen {
     pub fn with_cost(mut self, cost: CostModel) -> Self {
         self.cost = cost;
         self
+    }
+
+    /// Replaces the allowed draft lengths up to `max_k`.
+    pub fn with_levels(mut self, levels: &[usize]) -> Self {
+        let mut out: Vec<usize> = levels
+            .iter()
+            .copied()
+            .filter(|&k| k >= 1 && k <= self.max_k)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        if !out.is_empty() {
+            self.levels = out;
+        }
+        self
+    }
+
+    /// Enables confidence-seeded cold-start priors from draft softmax `exp(lp)`.
+    pub fn with_conf_prior(mut self) -> Self {
+        self.conf_prior = true;
+        self
+    }
+
+    /// Allows adaptive `choose` to pick `k = 0` drafts.
+    pub fn with_allow_zero(mut self) -> Self {
+        self.allow_zero = true;
+        self
+    }
+
+    /// Whether this policy adapts draft length online.
+    pub fn is_adaptive(&self) -> bool {
+        self.length == ADAPTIVE
     }
 
     /// Returns a fresh estimator keeping policy and costs.
@@ -240,7 +288,13 @@ impl SpecLen {
             n += self.bn[i][b];
             k += self.bk[i][b];
         }
-        let pool = (k + self.prior * r) / (n + self.prior);
+        let prior_rate = if self.conf_prior {
+            let p = (lp as f64).exp().clamp(0.05, 0.995);
+            p.min(r.max(p * 0.95))
+        } else {
+            r
+        };
+        let pool = (k + self.prior * prior_rate) / (n + self.prior);
         (self.bk[j][b] + self.prior * pool) / (self.bn[j][b] + self.prior)
     }
 
@@ -324,7 +378,8 @@ impl SpecLen {
             .f64s(&self.seed)
             .f64(self.pos_decay)
             .f64(self.bucket_decay)
-            .f64(self.prior);
+            .f64(self.prior)
+            .u32(u32::from(self.conf_prior) | (u32::from(self.allow_zero) << 1));
     }
 
     /// Decodes static policy settings sent by rank 0.
@@ -343,6 +398,7 @@ impl SpecLen {
         let pos_decay = r.f64()?;
         let bucket_decay = r.f64()?;
         let prior = r.f64()?;
+        let flags = r.u32()?;
         let mut s = Self::fixed(max_k);
         s.length = length;
         s.levels = levels;
@@ -351,6 +407,8 @@ impl SpecLen {
         s.pos_decay = pos_decay;
         s.bucket_decay = bucket_decay;
         s.prior = prior;
+        s.conf_prior = (flags & 1) != 0;
+        s.allow_zero = (flags & 2) != 0;
         Some(s)
     }
 }

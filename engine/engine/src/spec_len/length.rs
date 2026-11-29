@@ -77,6 +77,10 @@ impl Length for Adaptive {
     ) -> (usize, f64) {
         let mut best_k = 0usize;
         let mut best_r = -1.0f64;
+        if spec.allow_zero {
+            let ms0 = spec.cost.verify_ms(1) + spec.cost.draft_ms(drafted);
+            best_r = 1.0 / ms0;
+        }
         for &k in &spec.levels {
             if k > limit {
                 break;
@@ -88,7 +92,7 @@ impl Length for Adaptive {
             }
         }
         match best_k {
-            0 => (limit, spec.ratio(limit, lp, drafted).1),
+            0 if !spec.allow_zero => (limit, spec.ratio(limit, lp, drafted).1),
             _ => (best_k, best_r),
         }
     }
