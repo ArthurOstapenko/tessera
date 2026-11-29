@@ -1,10 +1,10 @@
 //! `models`: known architectures and the weights recipes pin.
 
-use crate::source::{Stop, catalog};
+use crate::source::Stop;
 use std::fmt::Write;
 use std::path::Path;
 use tessera_frontend_settings::HUB;
-use tessera_recipe::Recipe;
+use tessera_recipe::{Catalog, Recipe};
 
 /// The README heading whose section `--readme` rewrites.
 const HEADING: &str = "## Supported Models";
@@ -56,14 +56,20 @@ pub fn examples(root: &Path) -> Result<Vec<(String, Recipe)>, Stop> {
     Ok(out)
 }
 
-/// Markdown: built-in recipes, `examples`, then architectures.
+/// Markdown: catalog picks, `examples`, then architectures.
 pub fn table(examples: &[(String, Recipe)]) -> String {
     let mut out = String::new();
     out.push_str("Each recipe pins a supported Hugging Face weight set. ");
     out.push_str("Run it with `tesserax --recipe <recipe>`.\n\n");
     out.push_str("| Recipe | Weights | About |\n| --- | --- | --- |\n");
-    for recipe in catalog() {
-        row(&mut out, &recipe.name, &recipe);
+    if let Ok(catalog) = Catalog::embedded() {
+        for family in &catalog.families {
+            for pick in &family.picks {
+                if let Ok(recipe) = pick.recipe() {
+                    row(&mut out, &family.family, &recipe);
+                }
+            }
+        }
     }
     for (path, recipe) in examples {
         row(&mut out, path, recipe);

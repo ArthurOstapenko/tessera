@@ -71,6 +71,12 @@ pub fn builtin(name: &str) -> Option<Result<Recipe, Stop>> {
     Some(Recipe::parse(text, &path).map_err(Stop::from))
 }
 
+/// Whether `name` is a catalog family and no path.
+fn family_named(name: &str) -> bool {
+    let plain = !name.contains(['/', ':', '#']) && !Path::new(name).exists();
+    plain && Catalog::current().families.iter().any(|f| f.family == name)
+}
+
 /// Catalog family `name`'s first pick that fits this machine.
 pub fn choose(name: &str) -> Result<(&'static Pick, Recipe), Stop> {
     let none = || Stop::Failed(format!("{name:?} is not in the model catalog"));
@@ -168,6 +174,7 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
                     Some((name, _)) if !Path::new(&value).exists() => Origin::Builtin(name),
                     _ => match value.strip_prefix(CATALOG_PREFIX) {
                         Some(family) => Origin::Catalog(family.into()),
+                        None if family_named(&value) => Origin::Catalog(value),
                         None => Origin::Recipe(value),
                     },
                 };
