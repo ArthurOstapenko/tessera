@@ -517,6 +517,54 @@ fn wide_strided_narrow_forms() {
 }
 
 #[test]
+fn tiled_strided_unaligned() {
+    use tessera_graph::DimName::Hidden;
+    use tessera_graph::TensorType;
+    use tessera_trace::Port;
+    let slice_entry = |full: u64, start: u64, width: u64, rows: u64| {
+        let m = Model::new(vec![Dim::bounded(Rows, 16), Dim::fixed(Hidden, full)]);
+        let ty = TensorType::new([Rows, Hidden], DType::F32);
+        let [x] = m.entry(
+            EntryKind::Forward,
+            [Port {
+                role: Role::Logits,
+                ty,
+            }],
+        );
+        let y = x.slice(1, start, width);
+        let g = m.finish([(Role::Logits, &y)]);
+        let plan = lower(&g, 0, &[(Rows, rows)], &Device::default()).unwrap();
+        let step = plan.steps.iter().find(|s| s.rule == "view").unwrap();
+        let tessera_lower::Source::Made(body) = step.kernel.source() else {
+            panic!("expected Made source");
+        };
+        (g, plan, body.entry)
+    };
+    let (_, _, small) = slice_entry(320, 0, 66, 4);
+    assert_eq!(small, "plan_strided");
+    let (_, _, aligned) = slice_entry(320, 4, 256, 4);
+    assert_eq!(aligned, "plan_strided_x4");
+    let mut noise = Noise(19);
+    for (start, width, rows) in [(0u64, 258u64, 7u64), (3, 257, 5), (1, 128, 3)] {
+        let (g, plan, entry) = slice_entry(320, start, width, rows);
+        assert_eq!(entry, "plan_strided_t4", "start={start} width={width}");
+        if let tessera_lower::Source::Made(body) = plan.steps[0].kernel.source() {
+            let _ = body.text().render(tessera_codegen::Dialect::Cuda);
+            let _ = body.text().render(tessera_codegen::Dialect::Metal);
+            body.wgsl().expect("plan_strided_t4 wgsl renders");
+        }
+        let inp = fill(&g, &g.entries[0].inputs[0].ty, &[(Rows, rows)], &mut noise).unwrap();
+        let want = run(&g, &[], 0, std::slice::from_ref(&inp)).unwrap();
+        for settings in runs() {
+            let mut runner = open(plan.clone(), &settings).unwrap();
+            let got = runner.run(&[inp.view()]).unwrap();
+            let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+            assert_eq!(diff, 0.0, "start={start} width={width} diff={diff:e}");
+        }
+    }
+}
+
+#[test]
 fn kernel_launch_knobs() {
     let mut knobs = tessera_lower::Knobs::default();
     knobs.parse("lane_norm:warps=4").unwrap();

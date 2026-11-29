@@ -7,7 +7,7 @@ use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::kernels::Join;
 use tessera_lower::{Arg, Draft, Extent, Home, Kernel, Launch, Shape, Source, Step, T, Term, Tree};
 
-/// One thread per output or quad, strided reads.
+/// One thread per output, quad, or 4-element coalesced tile.
 #[kernel]
 fn strided(
     #[form(in_form)] x: Buf<Dyn>,
@@ -24,6 +24,7 @@ fn strided(
     #[build] in_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
     #[build] wide: bool,
+    #[build] tiled: bool,
 ) {
     if wide {
         if gid() >= len / 4 {
@@ -38,23 +39,64 @@ fn strided(
         let v = x.load4(at as u64);
         out.store4((gid() * 4) as u64, F32x4::new(v.x, v.y, v.z, v.w));
     } else {
-        if gid() >= len {
-            return;
+        if tiled {
+            let tiles = (inner + 127) / 128;
+            let rows = len / inner;
+            let warp = gid() / 32;
+            if warp >= rows * tiles {
+                return;
+            }
+            let lane = gid() % 32;
+            let tx = warp % tiles;
+            let row = warp / tiles;
+            let m = row % mid;
+            let u = (row / mid) % upper;
+            let o = row / (mid * upper);
+            let src = start + o * outer_step + u * upper_step + m * mid_step;
+            let dst = row * inner;
+            let i0 = tx * 128 + lane;
+            if i0 + 96 < inner {
+                let v0 = x[(src + i0) as u64];
+                let v1 = x[(src + i0 + 32) as u64];
+                let v2 = x[(src + i0 + 64) as u64];
+                let v3 = x[(src + i0 + 96) as u64];
+                out[(dst + i0) as u64] = v0;
+                out[(dst + i0 + 32) as u64] = v1;
+                out[(dst + i0 + 64) as u64] = v2;
+                out[(dst + i0 + 96) as u64] = v3;
+            } else {
+                if i0 < inner {
+                    out[(dst + i0) as u64] = x[(src + i0) as u64];
+                }
+                if i0 + 32 < inner {
+                    out[(dst + i0 + 32) as u64] = x[(src + i0 + 32) as u64];
+                }
+                if i0 + 64 < inner {
+                    out[(dst + i0 + 64) as u64] = x[(src + i0 + 64) as u64];
+                }
+                if i0 + 96 < inner {
+                    out[(dst + i0 + 96) as u64] = x[(src + i0 + 96) as u64];
+                }
+            }
+        } else {
+            if gid() >= len {
+                return;
+            }
+            let i = gid() % inner;
+            let m = (gid() / inner) % mid;
+            let u = (gid() / (inner * mid)) % upper;
+            let o = gid() / (inner * mid * upper);
+            let at = start + o * outer_step + u * upper_step + m * mid_step + i * inner_step;
+            out[gid() as u64] = x[at as u64];
         }
-        let i = gid() % inner;
-        let m = (gid() / inner) % mid;
-        let u = (gid() / (inner * mid)) % upper;
-        let o = gid() / (inner * mid * upper);
-        let at = start + o * outer_step + u * upper_step + m * mid_step + i * inner_step;
-        out[gid() as u64] = x[at as u64];
     }
 }
 
 /// A view as four nested axes over its input.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    strided(self.in_form, self.out_form, self.wide),
-    threads = if self.wide { self.len / 4 } else { self.len },
+    strided(self.in_form, self.out_form, self.wide, self.tiled),
+    threads = strided_threads(self),
     accepts = strided_accepts,
     emits = strided_emits,
     source = strided_source,
@@ -72,6 +114,17 @@ pub(crate) struct Strided {
     pub in_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
     pub wide: bool,
+    pub tiled: bool,
+}
+
+fn strided_threads(k: &Strided) -> usize {
+    if k.wide {
+        k.len / 4
+    } else if k.tiled {
+        (k.len / k.inner) * k.inner.div_ceil(128) * 32
+    } else {
+        k.len
+    }
 }
 
 fn strided_accepts(k: &Strided, _: usize, form: &dyn Stored) -> bool {
@@ -83,12 +136,18 @@ fn strided_emits(k: &Strided, form: &dyn Stored) -> bool {
 }
 
 fn strided_source(k: &Strided) -> Source {
-    let suffix = if k.wide { "_x4" } else { "" };
+    let suffix = if k.wide {
+        "_x4"
+    } else if k.tiled {
+        "_t4"
+    } else {
+        ""
+    };
     let entry = match (k.in_form.name(), k.out_form.name()) {
         ("f32", "f32") => format!("plan_strided{suffix}"),
         (a, b) => format!("plan_strided{suffix}_{a}_{b}"),
     };
-    Source::named(strided_ir(k.in_form, k.out_form, k.wide), entry)
+    Source::named(strided_ir(k.in_form, k.out_form, k.wide, k.tiled), entry)
 }
 
 /// Output axes as `(size, input step)`, neighbours merged.
@@ -157,6 +216,7 @@ fn nested(
         && mid_step.is_multiple_of(4)
         && upper_step.is_multiple_of(4)
         && outer_step.is_multiple_of(4);
+    let tiled = !wide && inner_step == 1 && (128..=u32::MAX as usize - 256).contains(&inner);
     Some(Strided {
         len,
         upper,
@@ -170,6 +230,7 @@ fn nested(
         in_form,
         out_form,
         wide,
+        tiled,
     })
 }
 
