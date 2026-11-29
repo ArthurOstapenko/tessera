@@ -318,6 +318,7 @@ impl Session {
         let switches: &[String] = if GUIDED { &["--guided".into()] } else { &[] };
         let mut options = source.options(switches)?;
         options.slots = 1;
+        options.warm = false;
         Ok(Session {
             slot: load(options)?,
             max_tokens,

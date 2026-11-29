@@ -279,6 +279,9 @@ pub(super) fn check_lowering(
 ) -> Result<(), String> {
     let show = !o.ranks.follows();
     let checking = tessera_engine::check::active();
+    if !(o.warm || checking || o.explain_lowering || o.require_fast_path) {
+        return Ok(());
+    }
     let chunk = engine.chunk(o.max_batch_rows);
     if show {
         let fell = phase(&o.progress, "check lowering", |_| {

@@ -66,6 +66,8 @@ pub struct Options {
     pub explain_lowering: bool,
     /// Refuse to boot when lowering falls off the fast path.
     pub require_fast_path: bool,
+    /// Warm plans and report lowering at load.
+    pub warm: bool,
     /// Weights may page from the host or load by stage.
     pub allow_weight_streaming: bool,
     /// Borrow GB10 display carveout from `spark-attic` `atticd`.
@@ -121,6 +123,7 @@ impl Default for Options {
             require_favored: false,
             explain_lowering: false,
             require_fast_path: false,
+            warm: true,
             allow_weight_streaming: false,
             attic: false,
             kernel_cache: None,

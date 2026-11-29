@@ -83,10 +83,10 @@ pub static ENTRIES: [Entry; 8] = [
     entry::<Serve, OnSource>("", true),
     entry::<Fetch, OnSource>("", false),
     entry::<Machine, OnMachine>("", false),
-    entry::<Ask, OnModel>(TASK, false),
-    entry::<Chat, OnModel>(TASK, false),
-    entry::<Image, OnModel>(TASK, false),
-    entry::<Embed, OnModel>(TASK, false),
+    entry::<Ask, OnModel<false>>(TASK, false),
+    entry::<Chat, OnModel<true>>(TASK, false),
+    entry::<Image, OnModel<false>>(TASK, false),
+    entry::<Embed, OnModel<false>>(TASK, false),
     entry::<Tag, OnTagger>(TASK, false),
 ];
 
@@ -111,10 +111,10 @@ trait Target<T: Task> {
     }
 }
 
-/// A model the serve loader fills.
-struct OnModel;
+/// A model the loader fills. `WARM` warms plans.
+struct OnModel<const WARM: bool>;
 
-impl<T: Task + for<'a> Run<&'a Model>> Target<T> for OnModel {
+impl<const WARM: bool, T: Task + for<'a> Run<&'a Model>> Target<T> for OnModel<WARM> {
     fn takes(flag: &str) -> Option<bool> {
         let owned = tessera_serve::task::flags_of(T::KIND?);
         owned
@@ -139,6 +139,7 @@ impl<T: Task + for<'a> Run<&'a Model>> Target<T> for OnModel {
             options.flag("--task", kind.into()).ok_or(Stop::Usage)?;
         }
         options.slots = 1;
+        options.warm = WARM;
         let slot = load(options)?;
         task.run(model(&slot), sink)
     }
