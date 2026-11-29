@@ -1,6 +1,6 @@
 //! Shared epilogue matching, split-K divisor, matmul site, and GEMV helpers.
 
-use super::{CUDA_LACKS, ROCM_LACKS, THREADS};
+use super::{Backend, THREADS, needs};
 use tessera_graph::{Act, Op, Stage};
 use tessera_linear::Dense;
 use tessera_lower::form::Load as Stored;
@@ -19,27 +19,15 @@ pub(crate) fn trip(float: usize, int: usize, loads: usize, bytes: usize) -> Ops 
 }
 
 pub(crate) fn cuda_needs(group_bytes: usize) -> Needs {
-    Needs {
-        lanes: 32,
-        group_bytes,
-        group_threads: THREADS,
-        compiler: true,
-        lacks: CUDA_LACKS,
-        ..Needs::default()
-    }
+    needs(Backend::Cuda, group_bytes, THREADS)
 }
 
 pub(crate) use tessera_device::io_defs;
 
 pub(crate) fn rocm_needs(group_bytes: usize, group_threads: usize, tile: bool) -> Needs {
     Needs {
-        lanes: 32,
-        group_bytes,
-        group_threads,
-        compiler: true,
         tile,
-        lacks: ROCM_LACKS,
-        ..Needs::default()
+        ..needs(Backend::Rocm, group_bytes, group_threads)
     }
 }
 

@@ -4,8 +4,6 @@ use super::prep_fuse::{PrepCfg, plan_trellis_pre};
 use super::{TrellisMma, TrellisPreMma, TrellisReduce};
 use crate::epi::{match_epi_site, pick_divisor};
 use crate::{BLOCK, THREADS, rocm_needs, rocm_rule};
-use std::sync::OnceLock;
-use tessera_device::{Backend, flatten_for};
 use tessera_linear::Dense;
 use tessera_lower::{Draft, Needs, T, Tree};
 
@@ -14,10 +12,7 @@ const SMEM_T1: usize = 24 * 1024;
 const SMEM_T2: usize = 32 * 1024;
 const SMEM_PRE: usize = 21_504;
 
-pub(crate) fn rocm_trellis_source() -> &'static str {
-    static ROCM: OnceLock<&'static str> = OnceLock::new();
-    ROCM.get_or_init(|| flatten_for(Backend::Rocm, "rocm_trellis.kernel", ROCM_TRELLIS))
-}
+tessera_device::device_module!(pub(crate) rocm_trellis_source = Rocm("rocm_trellis.kernel", ROCM_TRELLIS));
 
 fn dtr_ks_for(m: usize, n: usize, k: usize, narrow_m: usize, targets: [usize; 2]) -> usize {
     let ibs = k / BLOCK;

@@ -1,7 +1,7 @@
 //! Streaming decode GEMV for BF16, MXFP8 and INT4 weights.
 
 use crate::epi::{gemv_epilogue, gemv_launch, gemv_load_for};
-use crate::{WARPS, cuda_module, cuda_needs, cuda_rule, trip, weight_x_accepts, x_accepts};
+use crate::{WARPS, cuda_needs, cuda_rule, trip, weight_x_accepts, x_accepts};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree};
@@ -20,7 +20,7 @@ mod rocm;
 
 const GEMV: &str = include_str!("gemv.cu");
 
-cuda_module!(pub(crate) gemv_text, gemv_source_with, "gemv.kernel", GEMV);
+tessera_device::device_module!(pub(crate) gemv_text, gemv_source_with = Cuda("gemv.kernel", GEMV, crate::LOCAL));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum GemvKind {

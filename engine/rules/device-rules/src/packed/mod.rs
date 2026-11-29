@@ -1,9 +1,6 @@
 //! Native packed varlen FlashAttention-2 rules for CUDA and ROCm.
 
-use std::sync::OnceLock;
-use tessera_device::{
-    Backend, CUDA_LACKS, ROCM_LACKS, cuda_rule, f32_only, flatten_for, rocm_rule,
-};
+use tessera_device::{Backend, cuda_rule, f32_only, needs, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites;
@@ -36,15 +33,8 @@ fn packed_entry(width: usize) -> &'static str {
     }
 }
 
-pub fn packed_cuda_source() -> &'static str {
-    static CUDA: OnceLock<&'static str> = OnceLock::new();
-    CUDA.get_or_init(|| flatten_for(Backend::Cuda, "packed.kernel", PACKED_KERNEL))
-}
-
-pub fn packed_rocm_source() -> &'static str {
-    static ROCM: OnceLock<&'static str> = OnceLock::new();
-    ROCM.get_or_init(|| flatten_for(Backend::Rocm, "packed.kernel", PACKED_KERNEL))
-}
+tessera_device::device_module!(pub packed_cuda_source = Cuda("packed.kernel", PACKED_KERNEL));
+tessera_device::device_module!(pub packed_rocm_source = Rocm("packed.kernel", PACKED_KERNEL));
 
 fn packed_source(rocm: bool, entry: &'static str) -> Source {
     if rocm {
@@ -130,14 +120,13 @@ fn packed_accepts(_: &PackedAttend, input: usize, form: &dyn Stored) -> bool {
 
 fn packed_needs(k: &PackedAttend) -> Needs {
     Needs {
-        lanes: 32,
-        group_bytes: packed_smem(k.rocm, k.attn.width),
-        group_threads: packed_threads(k.rocm, k.attn.width),
-        compiler: true,
-        lacks: if k.rocm { ROCM_LACKS } else { CUDA_LACKS },
         tile: k.rocm,
         bf16_tile: !k.rocm,
-        ..Needs::default()
+        ..needs(
+            if k.rocm { Backend::Rocm } else { Backend::Cuda },
+            packed_smem(k.rocm, k.attn.width),
+            packed_threads(k.rocm, k.attn.width),
+        )
     }
 }
 

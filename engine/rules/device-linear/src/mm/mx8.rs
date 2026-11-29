@@ -107,13 +107,8 @@ fn mx8_prep_accepts(p: &Mxfp8Prep, _: usize, form: &dyn Stored) -> bool {
 
 fn mx8_prep_needs() -> Needs {
     Needs {
-        lanes: 32,
-        group_bytes: 0,
-        group_threads: 256,
-        compiler: true,
-        lacks: CUDA_LACKS,
         mxfp8_tile: true,
-        ..Needs::default()
+        ..needs(Backend::Cuda, 0, 256)
     }
 }
 
@@ -212,14 +207,9 @@ fn mx8_mm_emits(k: &Mxfp8Mx8, form: &dyn Stored) -> bool {
 
 fn mx8_mm_needs(k: &Mxfp8Mx8) -> Needs {
     Needs {
-        lanes: 32,
-        group_bytes: 0,
         dynamic_shared: if k.x_mx8 { MX8_SMEM_IX } else { MX8_SMEM },
-        group_threads: 256,
-        compiler: true,
-        lacks: CUDA_LACKS,
         mxfp8_tile: true,
-        ..Needs::default()
+        ..needs(Backend::Cuda, 0, 256)
     }
 }
 

@@ -8,8 +8,7 @@ mod stage_test;
 
 use stage::{StageHost, kept_context, kept_stride, page_shift};
 
-use std::sync::OnceLock;
-use tessera_device::{Backend, CUDA_LACKS, Options, cuda_rule, flatten, io_defs};
+use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Act, DType, Op, Order, Select, Stage, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
@@ -109,31 +108,17 @@ impl AttendKind {
     }
 }
 
-fn load_common(path: &str) -> Option<String> {
-    (path == "mla_common.cuh").then(|| COMMON.into())
-}
+const LOCAL: &[(&str, &str)] = &[("mla_common.cuh", COMMON)];
 
-fn flatten_attend(name: &str, source: &str) -> &'static str {
-    let flat = flatten(name, source, &load_common, &Options::plain(Backend::Cuda));
-    Box::leak(
-        flat.unwrap_or_else(|e| panic!("flatten {name}: {e}"))
-            .text
-            .into_boxed_str(),
-    )
-}
+tessera_device::device_module!(mla_source = Cuda("mla.cu", KERNEL, LOCAL));
+tessera_device::device_module!(mla64_source = Cuda("mla64.cu", KERNEL64, LOCAL));
 
 fn attend_entry(
     entry: &'static str,
     wide: bool,
     defs: impl IntoIterator<Item = (&'static str, usize)>,
 ) -> Source {
-    static CUDA_16: OnceLock<&'static str> = OnceLock::new();
-    static CUDA_64: OnceLock<&'static str> = OnceLock::new();
-    let base = if wide {
-        *CUDA_64.get_or_init(|| flatten_attend("mla64.cu", KERNEL64))
-    } else {
-        *CUDA_16.get_or_init(|| flatten_attend("mla.cu", KERNEL))
-    };
+    let base = if wide { mla64_source() } else { mla_source() };
     let text = tessera_device::cuda_prefixed(base, defs);
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
@@ -279,14 +264,9 @@ fn attend_emits(k: &SplitAttend, form: &dyn Stored) -> bool {
 
 fn attend_needs(k: &SplitAttend) -> Needs {
     Needs {
-        lanes: 32,
-        group_bytes: k.kind.smem(),
         dynamic_shared: k.kind.dynamic_smem(),
-        group_threads: k.kind.threads(),
-        compiler: true,
-        lacks: CUDA_LACKS,
         bf16_tile: true,
-        ..Needs::default()
+        ..needs(Backend::Cuda, k.kind.smem(), k.kind.threads())
     }
 }
 
@@ -424,14 +404,7 @@ fn red_emits(r: &SplitReduce, form: &dyn Stored) -> bool {
 
 fn red_needs(r: &SplitReduce) -> Needs {
     let group_bytes = if r.kind.is_mla() { 4 * 32 * 3 + 4 } else { 0 };
-    Needs {
-        lanes: 32,
-        group_bytes,
-        group_threads: r.threads,
-        compiler: true,
-        lacks: CUDA_LACKS,
-        ..Needs::default()
-    }
+    needs(Backend::Cuda, group_bytes, r.threads)
 }
 
 fn red_load(r: &SplitReduce, _: usize) -> Option<Load> {
@@ -772,13 +745,12 @@ fn idx_emits(k: &FastIndexer, form: &dyn Stored) -> bool {
 
 fn idx_needs(k: &FastIndexer) -> Needs {
     Needs {
-        lanes: 32,
-        group_bytes: if k.qt { IDX_QT_SMEM } else { IDX_SMEM },
-        group_threads: if k.qt { 256 } else { 128 },
-        compiler: true,
-        lacks: CUDA_LACKS,
         bf16_tile: true,
-        ..Needs::default()
+        ..needs(
+            Backend::Cuda,
+            if k.qt { IDX_QT_SMEM } else { IDX_SMEM },
+            if k.qt { 256 } else { 128 },
+        )
     }
 }
 

@@ -5,8 +5,7 @@ mod fused;
 mod test;
 
 use crate::{
-    THREADS, WARPS, WIDE_COLS, WIDE_THREADS, cuda_module, cuda_needs, cuda_rule, io_defs, trip,
-    x_accepts,
+    THREADS, WARPS, WIDE_COLS, WIDE_THREADS, cuda_needs, cuda_rule, io_defs, trip, x_accepts,
 };
 use tessera_graph::{DType, DimExpr, Op, Order, Pairs, Stage, View};
 use tessera_lower::form::Load as Stored;
@@ -25,8 +24,8 @@ tessera_lower::knob!("fast_stacked_lanes", "min_blocks", 1, 16);
 tessera_lower::knob!("fast_stacked_lanes", "tc_min_blocks", 1, 16);
 tessera_lower::knob!("fast_stacked_lanes", "l64_min_blocks", 1, 16);
 
-cuda_module!(pub(crate) stacked_source, stacked_source_with, "stacked.kernel", STACKED);
-cuda_module!(pub(crate) lanes_source, lanes_source_with, "lanes.kernel", LANES);
+tessera_device::device_module!(pub(crate) stacked_source, stacked_source_with = Cuda("stacked.kernel", STACKED, crate::LOCAL));
+tessera_device::device_module!(pub(crate) lanes_source, lanes_source_with = Cuda("lanes.kernel", LANES, crate::LOCAL));
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RopeTail {

@@ -9,7 +9,7 @@ mod reduce;
 mod rocm;
 
 use crate::epi::{Epi, match_cuda_site, pick_divisor};
-use crate::{BLOCK, cuda_module, cuda_needs, cuda_rule, io_defs};
+use crate::{BLOCK, cuda_needs, cuda_rule, io_defs};
 pub(crate) use mma::{TrellisMma, TrellisPreMma};
 pub(crate) use reduce::{TrellisPrep, TrellisRedEpi, TrellisReduce};
 #[cfg(test)]
@@ -21,8 +21,8 @@ const TRELLIS: &str = include_str!("mma.cu");
 const PREFILL: &str = include_str!("prefill.cu");
 const DTR_SMEM: usize = 4096 * 4;
 
-cuda_module!(pub(crate) trellis_source, pub(crate) trellis_source_with, "trellis.kernel", TRELLIS);
-cuda_module!(pub(crate) prefill_source, pub(crate) prefill_source_with, "prefill.kernel", PREFILL);
+tessera_device::device_module!(pub(crate) trellis_source, pub(crate) trellis_source_with = Cuda("trellis.kernel", TRELLIS, crate::LOCAL));
+tessera_device::device_module!(pub(crate) prefill_source, pub(crate) prefill_source_with = Cuda("prefill.kernel", PREFILL, crate::LOCAL));
 
 macro_rules! dtr_knobs {
     ($k:literal) => {

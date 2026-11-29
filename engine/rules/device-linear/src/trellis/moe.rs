@@ -1,7 +1,7 @@
 //! CUDA Tensor-Core picked trellis matmul for MoE experts.
 
 use super::trellis_source_with;
-use crate::{CUDA_LACKS, cuda_rule, io_defs};
+use crate::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree};
@@ -47,7 +47,7 @@ fn picked_source(k: &PickedTrellis) -> Source {
     work = self.site.rows * self.site.n * self.site.k,
     accepts = self.site.accepts(input, form),
     emits = self.site.emits(form),
-    needs = needs(),
+    needs = picked_needs(),
     order = Order::PerConfig,
     source = picked_source(self),
     launches = launches,
@@ -73,15 +73,10 @@ struct PickedTrellis {
     gen_min_blocks: Option<u32>,
 }
 
-fn needs() -> Needs {
+fn picked_needs() -> Needs {
     Needs {
-        lanes: 32,
-        group_bytes: SMEM,
-        group_threads: THREADS,
-        compiler: true,
         bf16_tile: true,
-        lacks: CUDA_LACKS,
-        ..Needs::default()
+        ..needs(Backend::Cuda, SMEM, THREADS)
     }
 }
 

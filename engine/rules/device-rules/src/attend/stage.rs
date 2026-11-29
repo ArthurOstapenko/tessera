@@ -1,8 +1,7 @@
 //! Transient VRAM staging of host-tier MLA KV rows.
 
-use super::{MLA_WIDTH, RING_SHIFT, flatten_attend};
-use std::sync::OnceLock;
-use tessera_device::CUDA_LACKS;
+use super::{LOCAL, MLA_WIDTH, RING_SHIFT};
+use tessera_device::{Backend, needs};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::{self, Layout};
@@ -62,9 +61,10 @@ tessera_lower::knob!("fast_mla_attend", "host_stage_mb", 1, 512);
 tessera_lower::knob!("fast_mla_attend_64", "host_stage_min_rows", 0, 4096);
 tessera_lower::knob!("fast_mla_attend_64", "host_stage_mb", 1, 512);
 
+tessera_device::device_module!(pub(super) stage_text = Cuda("stage.cu", STAGE_KERNEL, LOCAL));
+
 fn stage_source() -> Source {
-    static CUDA_STAGE: OnceLock<&'static str> = OnceLock::new();
-    let text = *CUDA_STAGE.get_or_init(|| flatten_attend("stage.cu", STAGE_KERNEL));
+    let text = stage_text();
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
         entry: STAGE_ENTRY,
@@ -182,14 +182,7 @@ fn stage_emits(_: &StageHost, form: &dyn Stored) -> bool {
 }
 
 fn stage_needs() -> Needs {
-    Needs {
-        lanes: 32,
-        group_bytes: 0,
-        group_threads: STAGE_THREADS,
-        compiler: true,
-        lacks: CUDA_LACKS,
-        ..Needs::default()
-    }
+    needs(Backend::Cuda, 0, STAGE_THREADS)
 }
 
 fn stage_load(k: &StageHost, _: usize) -> Option<Load> {

@@ -439,8 +439,7 @@ fn mla64_wins() {
 
 #[test]
 fn kernel_flattens() {
-    let options = tessera_device::Options::plain(tessera_device::Backend::Cuda);
-    let flat = tessera_device::flatten("mla.cu", KERNEL, &load_common, &options).unwrap();
+    let flat = super::mla_source();
     for entry in [
         "GQA_DEF(tessera_gqa_attend_fp8,",
         "GQA_DEF(tessera_gqa_attend_bf16,",
@@ -453,19 +452,17 @@ fn kernel_flattens() {
         "tessera_indexer_bf16",
         "tessera_indexer_f32",
     ] {
-        assert!(flat.text.contains(entry), "missing {entry}");
+        assert!(flat.contains(entry), "missing {entry}");
     }
-    let flat64 = tessera_device::flatten("mla64.cu", KERNEL64, &load_common, &options).unwrap();
+    let flat64 = super::mla64_source();
     for entry in [
         "MLA64_DEF(tessera_mla_attend_64_fp8,",
         "MLA64_DEF(tessera_mla_attend_64_bf16,",
         "MLA64_DEF(tessera_mla_attend_64_f32,",
     ] {
-        assert!(flat64.text.contains(entry), "missing {entry}");
+        assert!(flat64.contains(entry), "missing {entry}");
     }
-    let flat_st =
-        tessera_device::flatten("stage.cu", stage::STAGE_KERNEL, &load_common, &options).unwrap();
-    assert!(flat_st.text.contains("tessera_mla_stage("));
+    assert!(super::stage::stage_text().contains("tessera_mla_stage("));
 }
 
 #[test]

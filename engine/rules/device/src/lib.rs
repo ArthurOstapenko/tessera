@@ -101,12 +101,71 @@ pub fn io_defs<'a>(
 
 /// Flattens one built-in kernel source into a static string.
 pub fn flatten_for(backend: Backend, name: &str, kernel: &str) -> &'static str {
-    let flat = flatten(name, kernel, &|_| None, &Options::plain(backend));
+    flatten_local(backend, name, kernel, &[])
+}
+
+/// Flattens a built-in kernel. `local` maps included names to text.
+pub fn flatten_local(
+    backend: Backend,
+    name: &str,
+    kernel: &str,
+    local: &[(&str, &str)],
+) -> &'static str {
+    let load = |path: &str| local.iter().find(|f| f.0 == path).map(|f| f.1.to_string());
+    let flat = flatten(name, kernel, &load, &Options::plain(backend));
     Box::leak(
-        flat.expect("built-in kernel flattens")
+        flat.unwrap_or_else(|e| panic!("flatten {name}: {e}"))
             .text
             .into_boxed_str(),
     )
+}
+
+/// Defines `$src()`, flattened once. CUDA can add `$with(entry, defs)`.
+#[macro_export]
+macro_rules! device_module {
+    (@local) => {
+        &[]
+    };
+    (@local $local:expr) => {
+        $local
+    };
+    ($(#[$meta:meta])* $vis:vis $src:ident = $backend:ident($name:literal, $text:expr $(, $local:expr)?)) => {
+        $(#[$meta])*
+        $vis fn $src() -> &'static str {
+            static TEXT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+            TEXT.get_or_init(|| {
+                let local = $crate::device_module!(@local $($local)?);
+                $crate::flatten_local($crate::Backend::$backend, $name, $text, local)
+            })
+        }
+    };
+    ($vis:vis $src:ident, $with_vis:vis $with:ident = Cuda($($args:tt)*)) => {
+        $crate::device_module!($vis $src = Cuda($($args)*));
+
+        $with_vis fn $with<'a>(
+            entry: &'static str,
+            defs: impl IntoIterator<Item = (&'a str, usize)>,
+        ) -> $crate::__lower::Source {
+            $crate::cuda_source_with($src(), entry, defs)
+        }
+    };
+}
+
+/// Needs of a compiled 32-lane CUDA or ROCm kernel.
+pub fn needs(backend: Backend, group_bytes: usize, group_threads: usize) -> tessera_lower::Needs {
+    let lacks = if backend == Backend::Rocm {
+        ROCM_LACKS
+    } else {
+        CUDA_LACKS
+    };
+    tessera_lower::Needs {
+        lanes: 32,
+        group_bytes,
+        group_threads,
+        compiler: true,
+        lacks,
+        ..tessera_lower::Needs::default()
+    }
 }
 
 /// Prefixes CUDA text with `#define` overrides when non-empty.

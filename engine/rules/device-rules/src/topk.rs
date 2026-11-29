@@ -1,7 +1,7 @@
 //! Split-width CUDA radix top-k for wide rows.
 
 use crate::flatten_cuda;
-use tessera_device::{CUDA_LACKS, cuda_rule};
+use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -40,14 +40,7 @@ fn cand_stride(k: usize) -> usize {
 }
 
 fn cuda_needs(smem: usize) -> Needs {
-    Needs {
-        lanes: 32,
-        group_bytes: smem,
-        group_threads: THREADS,
-        compiler: true,
-        lacks: CUDA_LACKS,
-        ..Needs::default()
-    }
+    needs(Backend::Cuda, smem, THREADS)
 }
 
 fn u32_only<K>(_: &K, form: &dyn Stored) -> bool {

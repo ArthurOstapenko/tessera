@@ -2,18 +2,13 @@
 
 use crate::epi::{gemv_launch, gemv_load_for, gemv_propose};
 use crate::{THREADS, WARPS, f32_only, rocm_needs, rocm_rule, weight_x_accepts};
-use std::sync::OnceLock;
-use tessera_device::{Backend, flatten_for};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree};
 
 const ROCM_GEMV: &str = include_str!("rocm.cu");
 
-pub(crate) fn rocm_gemv_source() -> &'static str {
-    static ROCM: OnceLock<&'static str> = OnceLock::new();
-    ROCM.get_or_init(|| flatten_for(Backend::Rocm, "rocm_gemv.kernel", ROCM_GEMV))
-}
+tessera_device::device_module!(pub(crate) rocm_gemv_source = Rocm("rocm_gemv.kernel", ROCM_GEMV));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RocmGemvKind {

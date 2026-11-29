@@ -6,8 +6,6 @@ use crate::epi::{
     pick_divisor, push_epi_reads, rocm_o_bf16,
 };
 use crate::{THREADS, f32_only, rocm_needs, rocm_rule, weight_x_accepts};
-use std::sync::OnceLock;
-use tessera_device::{Backend, flatten_for};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Source, Step, T, Tree};
@@ -15,10 +13,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Source, Step, T, Tr
 const ROCM_MM: &str = include_str!("rocm.cu");
 const MM_THREADS: usize = 128;
 
-pub(crate) fn rocm_mm_source() -> &'static str {
-    static ROCM: OnceLock<&'static str> = OnceLock::new();
-    ROCM.get_or_init(|| flatten_for(Backend::Rocm, "rocm_mm.kernel", ROCM_MM))
-}
+tessera_device::device_module!(pub(crate) rocm_mm_source = Rocm("rocm_mm.kernel", ROCM_MM));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RocmMmForm {

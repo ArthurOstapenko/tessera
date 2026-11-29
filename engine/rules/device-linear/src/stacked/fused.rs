@@ -1,5 +1,6 @@
 //! CUDA BF16 stacked matmul with fused input/output view strides.
 
+use crate::needs;
 use tessera_graph::{Op, Order, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -8,7 +9,6 @@ use tessera_lower::{
 };
 
 const KERNEL: &str = include_str!("fused.cu");
-const LACKS: &[Backend] = &[Backend::Metal, Backend::Rocm];
 const BLOCK: usize = 128;
 const THREADS: usize = 256;
 const MMA16_THREADS: usize = 128;
@@ -104,13 +104,8 @@ fn sf_needs(k: &StackedFused) -> Needs {
         (SfKind::Scalar, false) => (0, THREADS),
     };
     Needs {
-        lanes: 32,
-        group_bytes,
-        group_threads,
-        compiler: true,
         bf16_tile: true,
-        lacks: LACKS,
-        ..Needs::default()
+        ..needs(Backend::Cuda, group_bytes, group_threads)
     }
 }
 

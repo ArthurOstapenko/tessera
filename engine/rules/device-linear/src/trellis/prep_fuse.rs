@@ -6,9 +6,7 @@ use super::{
     prefill_dtr_defs,
 };
 use crate::epi::{Epi, is_io, match_cuda_site, match_epi_site};
-use crate::{BLOCK, THREADS, cuda_module, f32_only, rocm_needs, x_accepts};
-use std::sync::OnceLock;
-use tessera_device::{Backend, flatten_for};
+use crate::{BLOCK, THREADS, f32_only, rocm_needs, x_accepts};
 use tessera_graph::{Order, Stage};
 use tessera_linear::Dense;
 use tessera_lower::form::Load as Stored;
@@ -16,17 +14,9 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step,
 
 const PREP_FUSE: &str = include_str!("prep_fuse.cu");
 
-cuda_module!(
-    pub(crate) prep_fuse_cuda,
-    prep_fuse_source_with,
-    "prep_fuse.kernel",
-    PREP_FUSE
-);
+tessera_device::device_module!(pub(crate) prep_fuse_cuda, prep_fuse_source_with = Cuda("prep_fuse.kernel", PREP_FUSE, crate::LOCAL));
 
-pub(crate) fn prep_fuse_rocm() -> &'static str {
-    static ROCM: OnceLock<&'static str> = OnceLock::new();
-    ROCM.get_or_init(|| flatten_for(Backend::Rocm, "prep_fuse.kernel", PREP_FUSE))
-}
+tessera_device::device_module!(pub(crate) prep_fuse_rocm = Rocm("prep_fuse.kernel", PREP_FUSE));
 
 fn prep_fuse_source(p: &TrellisPrepFused) -> Source {
     if p.rocm {

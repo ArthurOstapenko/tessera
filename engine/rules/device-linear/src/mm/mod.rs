@@ -4,7 +4,7 @@ use crate::epi::{
     Epi, MatmulBase, MmDims, check_mm_base_with, epi_accepts, has_bias2, has_other,
     match_cuda_site, match_mm_site, pick_divisor, push_epi_reads, r64_ks, rocm_o_bf16,
 };
-use crate::{CUDA_LACKS, cuda_module, f32_only, io_defs, rocm_needs, weight_x_accepts, x_accepts};
+use crate::{Backend, f32_only, io_defs, needs, rocm_needs, weight_x_accepts, x_accepts};
 mod mx8;
 mod norm;
 mod rocm;
@@ -22,16 +22,13 @@ const BF16: &str = include_str!("bf16.cu");
 const INT4: &str = include_str!("int4.cu");
 const MX8: &str = include_str!("mx8.cu");
 
-cuda_module!(pub(crate) linear_source, linear_source_with, "linear.kernel", LINEAR);
-cuda_module!(pub(crate) bf16_source, bf16_source_with, "bf16_mm.kernel", BF16);
-cuda_module!(pub(crate) int4_source, int4_source_with, "int4.kernel", INT4);
-cuda_module!(pub(crate) mx8_source, mx8_source_with, "mx8.kernel", MX8);
+tessera_device::device_module!(pub(crate) linear_source, linear_source_with = Cuda("linear.kernel", LINEAR, crate::LOCAL));
+tessera_device::device_module!(pub(crate) bf16_source, bf16_source_with = Cuda("bf16_mm.kernel", BF16, crate::LOCAL));
+tessera_device::device_module!(pub(crate) int4_source, int4_source_with = Cuda("int4.kernel", INT4, crate::LOCAL));
+tessera_device::device_module!(pub(crate) mx8_source, mx8_source_with = Cuda("mx8.kernel", MX8, crate::LOCAL));
 
 #[cfg(test)]
-pub(crate) fn hip_source() -> &'static str {
-    static HIP: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    HIP.get_or_init(|| crate::flatten_local(tessera_device::Backend::Rocm, "linear.kernel", LINEAR))
-}
+tessera_device::device_module!(pub(crate) hip_source = Rocm("linear.kernel", LINEAR, crate::LOCAL));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MmKind {
@@ -373,13 +370,8 @@ fn mm_emits(k: &FastMm, form: &dyn Stored) -> bool {
 
 fn mm_needs(k: &FastMm) -> Needs {
     Needs {
-        lanes: 32,
-        group_bytes: k.kind.smem(k.x_bf16),
-        group_threads: k.kind.threads(),
-        compiler: true,
-        lacks: CUDA_LACKS,
         bf16_tile: true,
-        ..Needs::default()
+        ..needs(Backend::Cuda, k.kind.smem(k.x_bf16), k.kind.threads())
     }
 }
 
@@ -541,14 +533,7 @@ fn mm_red_needs(rocm: bool) -> Needs {
     if rocm {
         return rocm_needs(0, 256, false);
     }
-    Needs {
-        lanes: 32,
-        group_bytes: 0,
-        group_threads: 256,
-        compiler: true,
-        lacks: CUDA_LACKS,
-        ..Needs::default()
-    }
+    needs(Backend::Cuda, 0, 256)
 }
 
 fn mm_red_load(r: &FastMmReduce, _: usize) -> Option<Load> {

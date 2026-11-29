@@ -1,8 +1,6 @@
 //! Grouped SYRK and deterministic expert sort kernels and CPU references.
 
-use crate::flatten_cuda;
-use std::sync::OnceLock;
-use tessera_device::{CUDA_LACKS, cuda_rule};
+use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Bf16;
 use tessera_graph::{Act, Op, Order, Select, Stage};
 use tessera_lower::form::Load as Stored;
@@ -19,11 +17,10 @@ pub const MAX_EXPERTS: usize = 1024;
 /// Tile side length for grouped SYRK and BF16 GEMM.
 pub const TILE: usize = 128;
 
-/// Flattened CUDA source for calibration SYRK and BF16 grouped MoE.
-pub fn cuda_source() -> &'static str {
-    static CUDA: OnceLock<&'static str> = OnceLock::new();
-    CUDA.get_or_init(|| flatten_cuda("calib_grouped.kernel", KERNEL))
-}
+tessera_device::device_module!(
+    /// Flattened CUDA source for calibration SYRK and BF16 grouped MoE.
+    pub cuda_source = Cuda("calib_grouped.kernel", KERNEL)
+);
 
 /// Deterministic stable counting sort matching `calib_sort_*` kernels.
 pub fn sort_cpu(ids: &[u32], experts: usize, first: u32) -> (Vec<u32>, Vec<u32>, Vec<i64>) {
@@ -142,13 +139,8 @@ fn is_plain_float(form: &dyn Stored) -> bool {
 
 fn bf16_needs(group_bytes: usize, group_threads: usize) -> Needs {
     Needs {
-        lanes: 32,
-        group_bytes,
-        group_threads,
-        compiler: true,
         bf16_tile: true,
-        lacks: CUDA_LACKS,
-        ..Needs::default()
+        ..needs(Backend::Cuda, group_bytes, group_threads)
     }
 }
 

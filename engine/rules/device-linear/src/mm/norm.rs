@@ -1,7 +1,7 @@
 //! Fused CUDA RMS norm and add emitting OCP mxfp8.
 
 use super::mx8_source_with;
-use crate::{CUDA_LACKS, cuda_rule, x_accepts};
+use crate::{Backend, cuda_rule, needs, x_accepts};
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -51,13 +51,8 @@ impl NormMxfp8 {
 
 fn norm_mx8_needs() -> Needs {
     Needs {
-        lanes: 32,
-        group_bytes: 32,
-        group_threads: 256,
-        compiler: true,
-        lacks: CUDA_LACKS,
         mxfp8_tile: true,
-        ..Needs::default()
+        ..needs(Backend::Cuda, 32, 256)
     }
 }
 
