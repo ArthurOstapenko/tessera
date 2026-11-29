@@ -40,6 +40,82 @@ fn format(message: impl ToString) -> Error {
     Error::Format(message.to_string())
 }
 
+fn align_up(n: u64, alignment: u64) -> Result<u64, Error> {
+    n.checked_add(alignment - 1)
+        .map(|v| v & !(alignment - 1))
+        .ok_or_else(|| format("GGUF alignment overflow"))
+}
+
+/// Checks that `left` bytes from `at` are zero.
+fn check_zeros(file: &File, mut at: u64, mut left: u64, why: &str) -> Result<(), Error> {
+    let mut buf = [0u8; 4096];
+    while left > 0 {
+        let n = (left as usize).min(buf.len());
+        file.read_exact_at(&mut buf[..n], at).map_err(format)?;
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Err(format(why));
+        }
+        at += n as u64;
+        left -= n as u64;
+    }
+    Ok(())
+}
+
+/// Rejects gaps, non-zero padding, and trailing GGUF bytes.
+fn check_layout(
+    file: &File,
+    (end, data, available, alignment): (u64, u64, u64, u64),
+    entries: &BTreeMap<String, Entry>,
+) -> Result<(), Error> {
+    check_zeros(file, end, data - end, "non-zero GGUF alignment padding")?;
+    let mut spans = Vec::with_capacity(entries.len());
+    for (name, entry) in entries {
+        if entry.offset % alignment != 0 {
+            return Err(format(format!("{name} is not aligned in GGUF")));
+        }
+        let span_end = entry
+            .offset
+            .checked_add(entry.bytes as u64)
+            .filter(|&e| e <= available)
+            .ok_or_else(|| format(format!("{name} lies outside the GGUF file")))?;
+        spans.push((entry.offset, span_end));
+    }
+    spans.sort_unstable();
+    let mut cursor = 0u64;
+    for (start, span_end) in spans {
+        if start < cursor {
+            cursor = cursor.max(span_end);
+            continue;
+        }
+        let aligned = align_up(cursor, alignment)?;
+        if start > aligned {
+            return Err(format("unexpected gap between GGUF tensors"));
+        }
+        if start > cursor {
+            check_zeros(
+                file,
+                data + cursor,
+                start - cursor,
+                "non-zero GGUF alignment padding",
+            )?;
+        }
+        cursor = span_end;
+    }
+    let aligned_end = align_up(cursor, alignment)?;
+    if available > aligned_end {
+        return Err(format("trailing bytes after GGUF tensors"));
+    }
+    if available > cursor {
+        check_zeros(
+            file,
+            data + cursor,
+            available - cursor,
+            "non-zero trailing GGUF bytes",
+        )?;
+    }
+    Ok(())
+}
+
 impl GgufType {
     fn parse(id: u32, name: &str) -> Result<Self, Error> {
         match id {
@@ -253,25 +329,15 @@ impl Gguf {
             }
         }
         let end = size - reader.left;
-        let data = end
-            .checked_add(alignment - 1)
-            .map(|n| n & !(alignment - 1))
-            .ok_or_else(|| format("GGUF alignment overflow"))?;
+        let data = align_up(end, alignment)?;
         let available = size
             .checked_sub(data)
             .ok_or_else(|| format("truncated GGUF data"))?;
-        for (name, entry) in &entries {
-            if entry
-                .offset
-                .checked_add(entry.bytes as u64)
-                .is_none_or(|end| end > available)
-            {
-                return Err(format(format!("{name} lies outside the GGUF file")));
-            }
-        }
+        let file = reader.file.into_inner();
+        check_layout(&file, (end, data, available, alignment), &entries)?;
         Ok(Self {
             path: path.to_path_buf(),
-            file: reader.file.into_inner(),
+            file,
             data,
             metadata,
             entries,

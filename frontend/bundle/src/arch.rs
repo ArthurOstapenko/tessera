@@ -70,6 +70,8 @@ pub(crate) struct Arch {
     pub spot: &'static [Spot],
     /// The weight name rules, as JSON.
     pub rules: Option<&'static str>,
+    /// Shipped reference chat templates for this architecture.
+    pub templates: Option<&'static [&'static str]>,
     pub step: Option<Build>,
     /// The whole-prompt logits graph.
     pub forward: Option<Build>,
@@ -84,6 +86,7 @@ impl Arch {
         name: "",
         spot: &[],
         rules: None,
+        templates: None,
         step: None,
         forward: None,
         part: None,
@@ -96,6 +99,11 @@ impl Arch {
     pub fn rules(&self) -> Vec<Rule> {
         let json = self.rules.unwrap_or("{}");
         crate::names::rules(json).expect("the repository's rules parse")
+    }
+
+    /// Reference chat templates for this architecture.
+    pub fn templates(&self) -> &'static [&'static str] {
+        self.templates.unwrap_or(&[])
     }
 
     fn spots(&self, v: &serde_json::Value, json: &str) -> bool {

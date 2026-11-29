@@ -1,7 +1,7 @@
 //! One GGUF file: graph, weights, tokenizer and template.
 
 use crate::names::Rule;
-use crate::{Bundle, ChatConfig};
+use crate::{Bundle, ChatConfig, Overrides};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -164,6 +164,7 @@ pub(crate) fn load(
     context: u64,
     user: &[Rule],
     steps: Steps,
+    overrides: &Overrides,
 ) -> Result<Bundle, Failure> {
     let gguf = Gguf::open(path)?;
     let arch = gguf
@@ -174,9 +175,20 @@ pub(crate) fn load(
     // An output table unlike the embedding is the head's own.
     config.tied =
         !gguf.has("output.weight") || gguf.same_bytes("output.weight", "token_embd.weight")?;
+    let spec = crate::arch::find(arch).ok_or_else(|| crate::arch::unknown(arch))?;
     let graph = (crate::family::decoder::family(arch)?.step)(&config);
     let layers = config.stack.layers;
-    let chat = gguf.str("tokenizer.chat_template").map(|s| ChatConfig {
+    let template = match overrides.chat_template() {
+        Some(source) => Some(source),
+        None => match gguf.str("tokenizer.chat_template") {
+            Some(source) => {
+                verify_reference(arch, source, spec.templates(), overrides.trusts_template())?;
+                Some(source)
+            }
+            None => None,
+        },
+    };
+    let chat = template.map(|s| ChatConfig {
         dir: path.parent().unwrap_or(path).to_owned(),
         text: json!({ "chat_template": s }).to_string(),
     });
@@ -207,4 +219,53 @@ pub(crate) fn load(
 /// A head's width, where a file leaves it out.
 fn head_dim(given: Option<u64>, hidden: u64, heads: u64) -> u64 {
     given.unwrap_or(hidden / heads)
+}
+
+/// Trimmed lines of `text`, normalized across line endings.
+fn norm_lines(text: &str) -> Vec<&str> {
+    text.trim()
+        .lines()
+        .map(|line| line.trim_end_matches([' ', '\t', '\r']))
+        .collect()
+}
+
+/// First differing line between `source` and `reference`, 1-based.
+fn first_diff(source: &str, reference: &str) -> (usize, String) {
+    let got = norm_lines(source);
+    let want = norm_lines(reference);
+    let at = got
+        .iter()
+        .zip(&want)
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| got.len().min(want.len()));
+    let line = got.get(at).copied().unwrap_or("<eof>");
+    let mut preview: String = line.chars().take(80).collect();
+    if line.chars().count() > 80 {
+        preview.push_str("...");
+    }
+    (at + 1, preview)
+}
+
+/// Checks `source` against `arch`'s shipped reference chat templates.
+fn verify_reference(arch: &str, source: &str, refs: &[&str], trust: bool) -> Result<(), String> {
+    if trust {
+        return Ok(());
+    }
+    if refs.is_empty() {
+        return Err(format!(
+            "gguf: no reference chat template for {arch}; pass --trust-chat-template"
+        ));
+    }
+    let got = norm_lines(source);
+    if refs.iter().any(|r| got == norm_lines(r)) {
+        return Ok(());
+    }
+    let (line, preview) = refs
+        .iter()
+        .map(|r| first_diff(source, r))
+        .max_by_key(|(line, _)| *line)
+        .unwrap_or((1, String::new()));
+    Err(format!(
+        "gguf: chat template for {arch} differs from reference at line {line} ({preview:?}); pass --trust-chat-template or set a chat_template override"
+    ))
 }

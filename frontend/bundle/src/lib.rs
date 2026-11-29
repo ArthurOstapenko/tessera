@@ -199,16 +199,42 @@ impl ChatConfig {
 
 /// Config values a recipe sets, by the file they override.
 #[derive(Clone, Debug, Default)]
-pub struct Overrides(serde_json::Map<String, serde_json::Value>);
+pub struct Overrides {
+    files: serde_json::Map<String, serde_json::Value>,
+    trust_template: bool,
+}
 
 impl Overrides {
     pub fn new(files: serde_json::Map<String, serde_json::Value>) -> Self {
-        Self(files)
+        Self {
+            files,
+            trust_template: false,
+        }
+    }
+
+    /// Allows an unverified GGUF chat template to load.
+    pub fn trust_template(&mut self) {
+        self.trust_template = true;
+    }
+
+    pub(crate) fn trusts_template(&self) -> bool {
+        self.trust_template
+    }
+
+    /// Overridden chat template from `tokenizer_config.json`, if set.
+    pub(crate) fn chat_template(&self) -> Option<&str> {
+        self.files
+            .get("tokenizer_config.json")?
+            .get("chat_template")?
+            .as_str()
     }
 
     /// Sets `key` in `file`'s table, over any value there.
     pub fn set(&mut self, file: &str, key: &str, value: serde_json::Value) {
-        let table = self.0.entry(file).or_insert_with(|| serde_json::json!({}));
+        let table = self
+            .files
+            .entry(file)
+            .or_insert_with(|| serde_json::json!({}));
         if let Some(table) = table.as_object_mut() {
             table.insert(key.into(), value);
         }
@@ -218,12 +244,15 @@ impl Overrides {
     pub fn under(&self, folder: &str) -> Self {
         let prefix = format!("{folder}/");
         let mut files = serde_json::Map::new();
-        for (key, table) in &self.0 {
+        for (key, table) in &self.files {
             if let Some(inner) = key.strip_prefix(&prefix) {
                 files.insert(inner.into(), table.clone());
             }
         }
-        Self(files)
+        Self {
+            files,
+            trust_template: self.trust_template,
+        }
     }
 
     /// The config `build` reads: the recipe's `key` table, then `path`.
@@ -234,7 +263,7 @@ impl Overrides {
         build: impl FnOnce(&mut Keys) -> T,
     ) -> Result<T, Box<dyn Error + Send + Sync>> {
         let mut offers = Vec::new();
-        if let Some(table) = self.0.get(key) {
+        if let Some(table) = self.files.get(key) {
             let (name, root) = (format!("recipe [config.\"{key}\"]"), table.clone());
             offers.push(Offered { name, root });
         }
@@ -260,7 +289,7 @@ impl Overrides {
     /// `path`'s JSON with the recipe's `key` table overlaid on top.
     pub fn merged(&self, key: &str, path: &Path) -> Result<String, Box<dyn Error + Send + Sync>> {
         let text = std::fs::read_to_string(path)?;
-        let Some(over) = self.0.get(key) else {
+        let Some(over) = self.files.get(key) else {
             return Ok(text);
         };
         let mut base: serde_json::Value = serde_json::from_str(&text)?;
@@ -599,7 +628,7 @@ pub fn load_tapped(
         if !taps.is_empty() {
             return Err("gguf checkpoints do not support step taps yet".into());
         }
-        return gguf::load(dir, sizes[0], sizes[1], user, steps);
+        return gguf::load(dir, sizes[0], sizes[1], user, steps, overrides);
     }
     let (json, arch) = arch::read(dir, overrides)?;
     let step = arch

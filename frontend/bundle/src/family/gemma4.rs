@@ -33,10 +33,13 @@ fn part(arch: &Arch, cut: &Cut) -> Result<Part> {
     )
 }
 
+const GEMMA4_REFS: &[&str] = &[include_str!("../../templates/gemma4.txt")];
+
 arch!(
     "gemma4",
     [Spot::Type("gemma4"), Spot::Type("gemma4_unified")],
     rules: include_str!("../../names/gemma4.json"),
+    templates: GEMMA4_REFS,
     step: step,
     part: part,
 );

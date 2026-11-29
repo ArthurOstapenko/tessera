@@ -51,9 +51,9 @@ pub(crate) fn read_at(file: &fs::File, at: u64, len: u64, size: u64) -> Result<V
 fn directory(file: &fs::File, size: u64) -> Result<(u64, u64, u64), Error> {
     let tail_len = size.min(22 + 65_535);
     let tail = read_at(file, size - tail_len, tail_len, size)?;
-    let found = (0..tail.len().saturating_sub(21))
-        .rev()
-        .find(|&i| u32_at(&tail, i) == END);
+    let found = (0..tail.len().saturating_sub(21)).rev().find(|&i| {
+        u32_at(&tail, i) == END && i + 22 + u16_at(&tail, i + 20) as usize == tail.len()
+    });
     let i = found.ok_or_else(|| bad("no end of central directory"))?;
     let end_at = size - tail_len + i as u64;
     let (mut count, mut len, mut at) = (
@@ -145,7 +145,9 @@ pub fn entries(file: &fs::File) -> Result<BTreeMap<String, Entry>, Error> {
             return Err(bad(format_args!("{name} has no local header")));
         }
         let skip = 30 + u16_at(&header, 26) as u64 + u16_at(&header, 28) as u64;
-        let start = local + skip;
+        let start = local
+            .checked_add(skip)
+            .ok_or_else(|| bad(format_args!("{name} runs past the end")))?;
         if start.checked_add(stored).is_none_or(|end| end > size) {
             return Err(bad(format_args!("{name} runs past the end")));
         }

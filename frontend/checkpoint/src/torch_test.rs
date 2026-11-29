@@ -84,6 +84,11 @@ fn refuses_code_globals() {
         let err = parse(bytes).unwrap_err().to_string();
         assert!(err.contains("refused"), "{err}");
     }
+    let bad_zip = archive("tail", &[("data.pkl", b"\x80\x02}.".to_vec())]);
+    let mut raw = std::fs::read(&bad_zip).unwrap();
+    raw.extend_from_slice(b"trailing");
+    std::fs::write(&bad_zip, raw).unwrap();
+    assert!(matches!(Torch::open(&bad_zip), Err(Error::Format(_))));
 }
 
 #[test]

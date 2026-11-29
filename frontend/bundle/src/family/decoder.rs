@@ -61,11 +61,28 @@ macro_rules! decoders {
     };
 }
 
+const QWEN2_REFS: &[&str] = &[
+    include_str!("../../templates/qwen25.txt"),
+    include_str!("../../templates/qwen2.txt"),
+];
+const QWEN3_REFS: &[&str] = &[include_str!("../../templates/qwen3.txt")];
+const LLAMA_REFS: &[&str] = &[
+    include_str!("../../templates/llama31.txt"),
+    include_str!("../../templates/llama3.txt"),
+    include_str!("../../templates/smollm2.txt"),
+];
+const GRANITE_REFS: &[&str] = &[
+    include_str!("../../templates/granite33.txt"),
+    include_str!("../../templates/granite31.txt"),
+];
+
 decoders! {
-    "qwen2": (), Swiglu, Vector;
-    "qwen3": Norm, Swiglu, ();
-    "qwen3_moe": Norm, SparseMoe, (), rules: include_str!("../../names/qwen3_moe.json");
-    "llama": (), Swiglu, ();
-    "granite": (), Swiglu, ();
-    "granitemoe": (), Moe, ();
+    "qwen2": (), Swiglu, Vector, templates: QWEN2_REFS;
+    "qwen3": Norm, Swiglu, (), templates: QWEN3_REFS;
+    "qwen3_moe": Norm, SparseMoe, (),
+        rules: include_str!("../../names/qwen3_moe.json"),
+        templates: QWEN3_REFS;
+    "llama": (), Swiglu, (), templates: LLAMA_REFS;
+    "granite": (), Swiglu, (), templates: GRANITE_REFS;
+    "granitemoe": (), Moe, (), templates: GRANITE_REFS;
 }

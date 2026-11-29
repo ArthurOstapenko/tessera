@@ -41,3 +41,33 @@ fn pickle_memo_containers() {
     assert_eq!(view.shape, [2, 3]);
     assert_eq!(view.stride, [3, 1]);
 }
+
+#[test]
+fn rejects_pickle_attacks() {
+    let cases: [&[u8]; 5] = [
+        b"\x80\x02cbuiltins\nexec\nX\x08\x00\x00\x00id;uname\x85R.",
+        b"\x80\x02c__builtin__\neval\nX\x09\x00\x00\x00or dict()\x85R.",
+        b"\x80\x04\x8c\x08builtins\x8c\x04exec\x93\x8c\x02id\x85R.",
+        b"\x80\x02}.extra",
+        b"\x80\x02(}K\x01q\x00.",
+    ];
+    for bytes in cases {
+        assert!(parse(bytes).is_err());
+    }
+    // Memo-put copy amplification bomb.
+    let mut bomb = vec![0x80, 4, b']', b'('];
+    bomb.extend(std::iter::repeat_n(b'N', 20_000));
+    bomb.push(b'e');
+    bomb.extend(std::iter::repeat_n(0x94, 1_000));
+    bomb.push(b'.');
+    assert!(parse(&bomb).is_err());
+    // Stride-0 shape overflow bomb.
+    let mut ov = b"\x80\x04\x8c\x0ctorch._utils\x8c\x12_rebuild_tensor_v2\x93".to_vec();
+    ov.extend(
+        b"((\x8c\x07storage\x8c\x05torch\x8c\x0cFloatStorage\x93\x8c\x010\x8c\x03cpuK\x01tQK\x00",
+    );
+    ov.extend(
+        b"J\xff\xff\xff\x7fJ\xff\xff\xff\x7fJ\xff\xff\xff\x7f\x87K\x00K\x00K\x00\x87\x89}tR.",
+    );
+    assert!(parse(&ov).is_err());
+}

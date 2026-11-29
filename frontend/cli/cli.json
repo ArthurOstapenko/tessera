@@ -162,6 +162,10 @@
           "takes": false
         },
         {
+          "flag": "--trust-chat-template",
+          "takes": false
+        },
+        {
           "flag": "--attic",
           "takes": false
         },

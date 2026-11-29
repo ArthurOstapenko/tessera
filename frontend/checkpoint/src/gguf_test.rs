@@ -152,4 +152,16 @@ fn rejects_damage() {
     let mut bad = good.clone();
     bad[at + 8] = 255;
     rejected(&bad);
+    // Trailing payload, zero-padded end, and non-zero padding.
+    let mut tail = good.clone();
+    tail.extend_from_slice(b"powershell -w hidden");
+    rejected(&tail);
+    let mut padded = good.clone();
+    padded.resize(good.len().next_multiple_of(64), 0);
+    assert!(open(&padded).is_ok());
+    padded.push(0);
+    rejected(&padded);
+    let mut dirty = good.clone();
+    dirty[good.len() - 19] = 1;
+    rejected(&dirty);
 }

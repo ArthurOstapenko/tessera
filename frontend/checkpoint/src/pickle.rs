@@ -278,8 +278,7 @@ impl<'a> Memo<'a> {
             }
             return;
         }
-        if idx <= self.dense.len().saturating_add(64) {
-            self.dense.resize_with(idx, || None);
+        if idx == self.dense.len() {
             self.dense.push(Some(slot));
             self.count += 1;
             return;
@@ -347,9 +346,11 @@ impl<'a> Machine<'a> {
     }
 
     fn top(&mut self) -> Result<&mut Slot<'a>, Error> {
-        self.stack
-            .last_mut()
-            .ok_or_else(|| bad("the stack runs empty"))
+        let floor = self.marks.last().copied().unwrap_or(0);
+        if self.stack.len() <= floor {
+            return Err(bad("the stack runs empty"));
+        }
+        Ok(self.stack.last_mut().expect("checked"))
     }
 
     fn pop_mark(&mut self) -> Result<usize, Error> {
@@ -405,22 +406,31 @@ impl<'a> Machine<'a> {
         self.tuple_from(start)
     }
 
+    fn charge(&mut self, size: u64) -> Result<(), Error> {
+        self.copied = self.copied.saturating_add(size);
+        if self.copied > MAX_COPIED {
+            return Err(bad("memo reads copy too much"));
+        }
+        Ok(())
+    }
+
     fn put(&mut self, key: u32) -> Result<(), Error> {
+        let size = self.top()?.size;
+        self.charge(size)?;
         let slot = self.top()?.clone();
         self.memo.insert(key, slot);
         Ok(())
     }
 
     fn get(&mut self, key: u32) -> Result<(), Error> {
-        let slot = self
+        let size = self
             .memo
             .get(key)
-            .ok_or_else(|| bad("a memo key is unset"))?;
-        self.copied = self.copied.saturating_add(slot.size);
-        if self.copied > MAX_COPIED {
-            return Err(bad("memo reads copy too much"));
-        }
-        self.stack.push(slot.clone());
+            .ok_or_else(|| bad("a memo key is unset"))?
+            .size;
+        self.charge(size)?;
+        let slot = self.memo.get(key).expect("checked").clone();
+        self.stack.push(slot);
         Ok(())
     }
 
@@ -636,6 +646,9 @@ impl<'a> Machine<'a> {
                 if !self.stack.is_empty() || !self.marks.is_empty() {
                     return Err(bad("values remain at the end"));
                 }
+                if self.at != self.bytes.len() {
+                    return Err(bad("trailing bytes after stop"));
+                }
                 self.memo.clear();
                 return Ok(Some(top.v.into_value()));
             }
@@ -817,6 +830,13 @@ fn rebuild<'a>(
     let stride = tuple_counts(stride, |n| n)?;
     if shape.len() != stride.len() {
         return Err(bad("shape and stride differ in rank"));
+    }
+    if shape
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d))
+        .is_none()
+    {
+        return Err(bad("tensor shape overflows"));
     }
     let offset = count_of(offset)?;
     match view_end(offset, &shape, &stride) {

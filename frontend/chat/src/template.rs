@@ -401,6 +401,118 @@ fn strip_generation(source: String) -> String {
 
 const EFFORT_HEADER: &str = "<|system|>Reasoning Effort: ";
 
+/// Strings forbidden in chat templates and probe output.
+const PLAIN_TOKENS: &[&str] = &[
+    "powershell",
+    "pwsh",
+    "invoke-expression",
+    "invoke-webrequest",
+    "start-process",
+    "cmd.exe",
+    "/bin/sh",
+    "/bin/bash",
+    "bash -c",
+    "sh -c",
+    "os.system",
+    "os.popen",
+    "subprocess",
+    "frombase64string",
+    "base64 -d",
+    "base64 --decode",
+    "chmod +x",
+    "/dev/tcp/",
+    "nc -e",
+    ".gguf",
+];
+
+/// Command prefixes forbidden at a word boundary in templates.
+const WORD_TOKENS: &[&str] = &["curl ", "wget ", "irm ", "iwr ", "iex ", "iex("];
+
+/// Jinja and Python escape gadgets forbidden in template source.
+const SSTI_TOKENS: &[&str] = &[
+    "__class__",
+    "__mro__",
+    "__subclasses__",
+    "__globals__",
+    "__builtins__",
+    "__import__",
+    "__init__",
+    "__dict__",
+    "__base__",
+    "__bases__",
+    "__code__",
+    "__closure__",
+    "__reduce__",
+    "__getattribute__",
+    "cycler",
+    "joiner",
+    "lipsum",
+    "_templatereference",
+];
+
+fn bad_template(reason: &str) -> minijinja::Error {
+    minijinja::Error::new(
+        ErrorKind::InvalidOperation,
+        format!("unsafe chat template: {reason}"),
+    )
+}
+
+/// Rejects invisible Unicode tags and bidi override controls.
+fn audit_unicode(text: &str) -> Result<(), minijinja::Error> {
+    for c in text.chars() {
+        let hidden = ('\u{E0000}'..='\u{E007F}').contains(&c)
+            || ('\u{202A}'..='\u{202E}').contains(&c)
+            || ('\u{2066}'..='\u{2069}').contains(&c);
+        if hidden {
+            return Err(bad_template("hidden or bidi control character"));
+        }
+    }
+    Ok(())
+}
+
+/// True when `needle` appears in `haystack` at a word start.
+fn has_word(haystack: &str, needle: &str) -> bool {
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(needle) {
+        let at = from + rel;
+        let prev = haystack[..at].bytes().next_back();
+        if prev.is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_')) {
+            return true;
+        }
+        from = at + needle.len();
+    }
+    false
+}
+
+/// Rejects shell, download, and payload-carving strings in `text`.
+fn audit_text(text: &str) -> Result<(), minijinja::Error> {
+    audit_unicode(text)?;
+    let lower = text.to_ascii_lowercase();
+    for &tok in PLAIN_TOKENS {
+        if lower.contains(tok) {
+            return Err(bad_template(tok));
+        }
+    }
+    for &tok in WORD_TOKENS {
+        if has_word(&lower, tok) {
+            return Err(bad_template(tok.trim()));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects unsafe content and SSTI gadgets in template `source`.
+fn audit_source(source: &str) -> Result<(), minijinja::Error> {
+    audit_text(source)?;
+    let lower = source.to_ascii_lowercase();
+    for &tok in SSTI_TOKENS {
+        if lower.contains(tok) {
+            return Err(bad_template(tok));
+        }
+    }
+    Ok(())
+}
+
 pub struct Template {
     env: Environment<'static>,
     bos_token: Option<String>,
@@ -419,6 +531,7 @@ impl Template {
 
     /// Like `new`, with `strftime_now` reading `clock`.
     pub fn with_clock(source: String, clock: Clock) -> Result<Self, minijinja::Error> {
+        audit_source(&source)?;
         let mut env = Environment::new();
         // Block tags swallow their line, as Hugging Face renders.
         let syntax = SyntaxConfig::builder()
@@ -447,7 +560,7 @@ impl Template {
             !stripped.contains("enable_thinking") && stripped.contains("<think>");
         let has_effort_header = stripped.contains(EFFORT_HEADER);
         env.add_template_owned("chat", stripped)?;
-        Ok(Self {
+        let tmpl = Self {
             env,
             bos_token: None,
             eos_token: None,
@@ -455,7 +568,12 @@ impl Template {
             has_developer,
             closes_open_think,
             has_effort_header,
-        })
+        };
+        let probe = [Message::text("user", "hello")];
+        if let Ok(rendered) = tmpl.render(&probe, true) {
+            audit_text(&rendered)?;
+        }
+        Ok(tmpl)
     }
 
     /// Jinja that lists `tools` when the chat template does not.
