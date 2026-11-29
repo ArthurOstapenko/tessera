@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.4.7](https://github.com/kindlingai/tessera/compare/v0.4.6...v0.4.7) (2026-11-29)
+
+
+### Features
+
+* **attention,kv,run:** enable TIER_HOST for non-sparse GQA and codegen attention ([#1079](https://github.com/kindlingai/tessera/issues/1079)) ([acdf19b](https://github.com/kindlingai/tessera/commit/acdf19bf0e1e296566b961ae4e9262488dafe75d))
+* **cli,settings:** export env vars in tesserax --cli-json ([#1056](https://github.com/kindlingai/tessera/issues/1056)) ([13b5227](https://github.com/kindlingai/tessera/commit/13b52273fe494eee210ca4a3dc9258f1efd01dd7))
+* **cli:** list supported models and tested weights ([#1043](https://github.com/kindlingai/tessera/issues/1043)) ([87423bd](https://github.com/kindlingai/tessera/commit/87423bd36ac2ac9a2f13bebc7b7b5a6d8104865f))
+* **engine,bundle,hy4:** multi-table per-row-scaled PLE/Engram store and runnable Hy4-flash ([#1067](https://github.com/kindlingai/tessera/issues/1067)) ([94c3f02](https://github.com/kindlingai/tessera/commit/94c3f02218736eb40ac9228764d0f5e07ce5f072))
+* **engine,serve:** add Metal MTP cost model and confidence-seeded adaptive SpecLen ([#992](https://github.com/kindlingai/tessera/issues/992)) ([a672c86](https://github.com/kindlingai/tessera/commit/a672c86158204cd2d5ffd4fe1674e50ca591feb3))
+* **hy4:** add 4-token compressed group DSA sparse indexer ([#1094](https://github.com/kindlingai/tessera/issues/1094)) ([f921fe4](https://github.com/kindlingai/tessera/commit/f921fe4862118926ec3dd557ebf34c7e95572b45))
+
+
+### Bug Fixes
+
+* **bundle:** support inkling2 chat template tojson kwargs and tool-call parsing ([#1047](https://github.com/kindlingai/tessera/issues/1047)) ([d0d30c2](https://github.com/kindlingai/tessera/commit/d0d30c24eb5d2cac7f018122f397cb6373f84547))
+* **chat:** close open think block when enable_thinking is false ([#1098](https://github.com/kindlingai/tessera/issues/1098)) ([f776c47](https://github.com/kindlingai/tessera/commit/f776c47a1aab646d3396b764970ab70a8aa7c973))
+* **lower:** load heavy weights as bf16 on the host ([#1087](https://github.com/kindlingai/tessera/issues/1087)) ([925903e](https://github.com/kindlingai/tessera/commit/925903ee8fedb37079d82f589a80696df1ababcd))
+* **serve:** boot by default when lowering falls off the fast path ([#1103](https://github.com/kindlingai/tessera/issues/1103)) ([9188239](https://github.com/kindlingai/tessera/commit/918823992c62f280d0075334cc0d9b5ec95a0691))
+* **serve:** name worker threads and fail fast with 500 on worker panic ([#1039](https://github.com/kindlingai/tessera/issues/1039)) ([1d2e2ee](https://github.com/kindlingai/tessera/commit/1d2e2ee5ccaa6e08a8e4bdcded410ec262f0f42e))
+* **serve:** report boot sub-phases and log ready state ([#1038](https://github.com/kindlingai/tessera/issues/1038)) ([6ba03c8](https://github.com/kindlingai/tessera/commit/6ba03c883a961f0d257c326c9972b92c18c9e99d))
+
+
+### Performance
+
+* **arx:** overlap local-rank copy with RDMA wait in gather and allgather ([#1052](https://github.com/kindlingai/tessera/issues/1052)) ([26fda02](https://github.com/kindlingai/tessera/commit/26fda02cff0faa524fd93fcadae90ec185b912f9))
+* **attend:** pipeline MXFP8 Lightning Indexer and remove BF16 spill ([#1097](https://github.com/kindlingai/tessera/issues/1097)) ([9efbbc6](https://github.com/kindlingai/tessera/commit/9efbbc6d9228361fc7ceb3969ae60eafd5ed7480))
+* **bundle:** stream Thinc msgpack models zero-copy, eliminate weight clones, and use fastmod in spaCy ([#1020](https://github.com/kindlingai/tessera/issues/1020)) ([ebe747b](https://github.com/kindlingai/tessera/commit/ebe747bdb160060aeed0d67f71f43f440965af4e))
+* **device-grid:** pipeline P2P gather_rows and reduce_scatter over shift ring ([#1057](https://github.com/kindlingai/tessera/issues/1057)) ([ff2cc76](https://github.com/kindlingai/tessera/commit/ff2cc7685de8792a4deea0feb2ae4e2d5474005e))
+* **device-linear:** add native ROCm picked trellis MoE kernel for uniform and mixed pmcgx ([#1048](https://github.com/kindlingai/tessera/issues/1048)) ([ef4fba0](https://github.com/kindlingai/tessera/commit/ef4fba0ecf8e9b0b33b371b6bccbf55c15e64a17))
+* **device-linear:** coalesce small-batch MXFP8 loads with evict-first and SM120 mma_mx8 ([#1045](https://github.com/kindlingai/tessera/issues/1045)) ([a02d426](https://github.com/kindlingai/tessera/commit/a02d426295671f660013d455a4ab3be84f723bc9))
+* **dflash:** batch drafter.run_taps across active slots in BatchDFlash ([#1078](https://github.com/kindlingai/tessera/issues/1078)) ([7549d74](https://github.com/kindlingai/tessera/commit/7549d749f7b5712f8805825fcda4854a45942ec3))
+* **engine:** skip MTP head and FFN on non-final prefill chunks ([#1071](https://github.com/kindlingai/tessera/issues/1071)) ([81b92d3](https://github.com/kindlingai/tessera/commit/81b92d391405681441de1d8e19a9f586de854cdb))
+* **glm53-moe:** add low-smem glm53_route_gemv for 1..4 row decode ([#1050](https://github.com/kindlingai/tessera/issues/1050)) ([9ac767d](https://github.com/kindlingai/tessera/commit/9ac767d84e94bd1ad349e8e2e674052466901863))
+* **metal-attention:** add FlashDecoding batched-query GQA=6 MMA decode ([#986](https://github.com/kindlingai/tessera/issues/986)) ([c89fe6a](https://github.com/kindlingai/tessera/commit/c89fe6a95ce7afed7e3608e607ccb13383e9b88b))
+* **metal-linear:** fuse dual-projection residual gate in TiledMetalGate2 ([#1051](https://github.com/kindlingai/tessera/issues/1051)) ([965be10](https://github.com/kindlingai/tessera/commit/965be1076b82b7f7874b038f6a1f32025daf92fa))
+* **metal-linear:** fuse K-concat and K-concat RMS matmul in TiledMetalCat ([#1065](https://github.com/kindlingai/tessera/issues/1065)) ([e24e3c9](https://github.com/kindlingai/tessera/commit/e24e3c997d5466258d8c1b7acd2ee3f008b6ed30))
+
 ## [0.4.6](https://github.com/kindlingai/tessera/compare/v0.4.5...v0.4.6) (2026-11-29)
 
 
