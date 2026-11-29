@@ -216,13 +216,13 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     });
     let ns2_want = r.knob(NAME, "ns2").unwrap_or_else(|| {
         if rows == 1 {
-            96usize.div_ceil(chunks).max(8)
-        } else if rows <= 8 {
-            96usize.div_ceil(chunks).clamp(3, 24)
-        } else if rows <= 16 {
+            64usize.div_ceil(chunks).max(8)
+        } else if rows <= 4 {
             64usize.div_ceil(chunks).clamp(3, 16)
-        } else {
+        } else if rows <= 16 {
             48usize.div_ceil(chunks).clamp(3, 12)
+        } else {
+            32usize.div_ceil(chunks).clamp(3, 8)
         }
     });
     let ks1 = split_dim(ibs, ks1_want);
