@@ -1,0 +1,12 @@
+# Add a WASM recipe lowering rule with CUDA kernels.
+[task.add-recipe-rule]
+steps = [
+  { do = "define", with = "tessera_guest::site::Offer", like = "examples/recipes/glm53-moe/model/src/lib.rs" },
+  { do = "define", with = "tessera_guest::exports!", like = "examples/recipes/glm53-moe/model/src/lib.rs" },
+  { do = "place", at = "examples/recipes/*/model/src/*.cu", like = "examples/recipes/glm53-moe/model/src/lib.rs" },
+  { do = "define", with = "tessera_wasm::Build", like = "engine/rules/wasm/src/lib.rs" },
+  { do = "define", with = "tessera_lower::Knobs", like = "engine/plan/lower/src/recipe.rs" },
+  { do = "run", pkg = "tessera-glm53-moe-module", mode = "build" },
+  { do = "run", pkg = "tessera-cli", mode = "bin", args = ["serve", "--recipe", "<dir>", "--shape", "<rule>:<knob>=<n>", "--explain-lowering"] },
+  { do = "run", pkg = "tessera-wasm", mode = "test" },
+]
