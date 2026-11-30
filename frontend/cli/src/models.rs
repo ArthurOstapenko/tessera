@@ -60,7 +60,7 @@ pub fn examples(root: &Path) -> Result<Vec<(String, Recipe)>, Stop> {
 pub fn table(examples: &[(String, Recipe)]) -> String {
     let mut out = String::new();
     out.push_str("Each recipe pins a supported Hugging Face weight set. ");
-    out.push_str("Run it with `tesserax --recipe <recipe>`.\n\n");
+    out.push_str("Run it with `tessera --recipe <recipe>`.\n\n");
     out.push_str("| Recipe | Weights | About |\n| --- | --- | --- |\n");
     if let Ok(catalog) = Catalog::embedded() {
         for family in &catalog.families {
@@ -75,7 +75,7 @@ pub fn table(examples: &[(String, Recipe)]) -> String {
         row(&mut out, path, recipe);
     }
     out.push_str("\nOther weights can be automatically loaded with ");
-    out.push_str("`tesserax --model hf:<owner>/<name>` ");
+    out.push_str("`tessera --model hf:<owner>/<name>` ");
     out.push_str("based on their `config.json` architecture.\n\n");
     out.push_str("| Architecture | `model_type` | `architectures` or `_class_name` |\n");
     out.push_str("| --- | --- | --- |\n");
