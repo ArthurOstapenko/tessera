@@ -5,10 +5,10 @@
 #if defined(TESSERA_CUDA)
 
 #ifndef MM_BF64_BLK
-#define MM_BF64_BLK 4
+#define MM_BF64_BLK 3
 #endif
 #ifndef MM_BF64_SK_BLK
-#define MM_BF64_SK_BLK 4
+#define MM_BF64_SK_BLK 3
 #endif
 #ifndef MM_BF128_BLK
 #define MM_BF128_BLK 2
@@ -26,8 +26,8 @@ static __device__ __forceinline__ void bf_ldm4(u32 (&r)[4], const void* smem_ptr
 #endif
 }
 
-static __device__ __forceinline__ u32 bf_swiz_col(u32 row, u32 c4) {
-    return (c4 ^ ((row >> 1u) & 3u)) << 2u;
+static __device__ __forceinline__ u32 bf_swiz_col(u32 row, u32 c8) {
+    return (c8 ^ (row & 7u)) << 2u;
 }
 
 #if !defined(X_BF16)
@@ -66,8 +66,8 @@ static __device__ __forceinline__ void bf_store_vec4(float4 v, const mma::o_t* o
 template <u32 BN>
 union alignas(16) bf_smem {
     struct {
-        u32 sw[2][BN][16];
-        u32 sx[2][64][16];
+        u32 sw[2][BN][32];
+        u32 sx[2][64][32];
     } k;
     float out[64][BN + 4u];
 };
@@ -87,13 +87,15 @@ static __device__ __forceinline__ void fg_bf16_tile(const mma::x_t* x, const u16
     u32 bx = ob_in, by = blockIdx.y;
     if constexpr (!SPLIT) matmul::swizzle(nb, mb, ob_in, blockIdx.y, bx, by);
     u32 n0 = bx << N_SHIFT, r0 = by << 6u, n_base = wn << W_NSHIFT, m_base = wm << 5u;
-    u32 steps = (k + 31u) >> 5u, st_per = SPLIT ? ((steps + ks - 1u) / ks) : steps;
+    u32 steps = (k + 63u) >> 6u, st_per = SPLIT ? ((steps + ks - 1u) / ks) : steps;
     u32 s0 = SPLIT ? (p * st_per) : 0u, s1 = SPLIT ? min(steps, s0 + st_per) : steps;
-    u32 tr = tid >> 2u, tc = tid & 3u, tsw = bf_swiz_col(tr, tc);
+    u32 tr = tid >> 3u, tc = tid & 7u, tsw = bf_swiz_col(tr, tc);
     u32 la_row = lane & 15u, la_half = lane >> 4u;
     u32 lb_row = ((lane >> 4u) << 3u) | (lane & 7u), lb_half = (lane >> 3u) & 1u;
-    bool w_ok0 = (n0 + tr < n), x_ok = (r0 + tr < m);
-    bool w_ok1 = (BN == 128u) && (n0 + tr + 64u < n);
+    bool w_ok0 = (n0 + tr < n), w_ok1 = (n0 + tr + 32u < n);
+    bool w_ok2 = (BN == 128u) && (n0 + tr + 64u < n);
+    bool w_ok3 = (BN == 128u) && (n0 + tr + 96u < n);
+    bool x_ok0 = (r0 + tr < m), x_ok1 = (r0 + tr + 32u < m);
     float acc[NI][4][4];
 #pragma unroll
     for (u32 ni = 0u; ni < NI; ni++)
@@ -102,28 +104,35 @@ static __device__ __forceinline__ void fg_bf16_tile(const mma::x_t* x, const u16
             acc[ni][mi][0] = acc[ni][mi][1] = acc[ni][mi][2] = acc[ni][mi][3] = 0.0f;
 
     auto issue_w = [&](u32 st, u32 s_idx) {
-        u32 kk = (s_idx << 5u) + (tc << 3u);
+        u32 kk = (s_idx << 6u) + (tc << 3u);
         bool k_ok = kk < k;
         matmul::cp16(&sm.k.sw[st][tr][tsw], w + u64(n0 + tr) * k + kk, w_ok0 && k_ok);
+        matmul::cp16(&sm.k.sw[st][tr + 32u][tsw], w + u64(n0 + tr + 32u) * k + kk, w_ok1 && k_ok);
         if constexpr (BN == 128u) {
-            matmul::cp16(&sm.k.sw[st][tr + 64u][tsw], w + u64(n0 + tr + 64u) * k + kk, w_ok1 && k_ok);
+            matmul::cp16(&sm.k.sw[st][tr + 64u][tsw], w + u64(n0 + tr + 64u) * k + kk, w_ok2 && k_ok);
+            matmul::cp16(&sm.k.sw[st][tr + 96u][tsw], w + u64(n0 + tr + 96u) * k + kk, w_ok3 && k_ok);
         }
     };
     if (s0 < s1) {
         issue_w(0u, s0);
-        u32 kk = (s0 << 5u) + (tc << 3u);
+        u32 kk = (s0 << 6u) + (tc << 3u);
+        bool k_ok = kk < k;
 #if defined(X_BF16)
-        matmul::cp16(&sm.k.sx[0][tr][tsw], x + u64(r0 + tr) * k + kk, x_ok && (kk < k));
+        matmul::cp16(&sm.k.sx[0][tr][tsw], x + u64(r0 + tr) * k + kk, x_ok0 && k_ok);
+        matmul::cp16(&sm.k.sx[0][tr + 32u][tsw], x + u64(r0 + tr + 32u) * k + kk, x_ok1 && k_ok);
         matmul::cp_commit();
 #else
         matmul::cp_commit();
-        if (x_ok && (kk < k)) {
-            const float* xp = x + u64(r0 + tr) * k + kk;
-            *reinterpret_cast<uint4*>(&sm.k.sx[0][tr][tsw]) =
-                bf_pack_x8(*reinterpret_cast<const float4*>(xp),
-                           *reinterpret_cast<const float4*>(xp + 4u));
-        } else {
-            *reinterpret_cast<uint4*>(&sm.k.sx[0][tr][tsw]) = make_uint4(0u, 0u, 0u, 0u);
+        for (u32 h = 0u; h < 2u; h++) {
+            u32 rr = tr + (h << 5u);
+            if ((h == 0u ? x_ok0 : x_ok1) && k_ok) {
+                const float* xp = x + u64(r0 + rr) * k + kk;
+                *reinterpret_cast<uint4*>(&sm.k.sx[0][rr][tsw]) =
+                    bf_pack_x8(*reinterpret_cast<const float4*>(xp),
+                               *reinterpret_cast<const float4*>(xp + 4u));
+            } else {
+                *reinterpret_cast<uint4*>(&sm.k.sx[0][rr][tsw]) = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
 #endif
     }
@@ -133,8 +142,10 @@ static __device__ __forceinline__ void fg_bf16_tile(const mma::x_t* x, const u16
         if (has_nxt) {
             issue_w(nxt, s + 1u);
 #if defined(X_BF16)
-            u32 kk = ((s + 1u) << 5u) + (tc << 3u);
-            matmul::cp16(&sm.k.sx[nxt][tr][tsw], x + u64(r0 + tr) * k + kk, x_ok && (kk < k));
+            u32 kk = ((s + 1u) << 6u) + (tc << 3u);
+            bool k_ok = kk < k;
+            matmul::cp16(&sm.k.sx[nxt][tr][tsw], x + u64(r0 + tr) * k + kk, x_ok0 && k_ok);
+            matmul::cp16(&sm.k.sx[nxt][tr + 32u][tsw], x + u64(r0 + tr + 32u) * k + kk, x_ok1 && k_ok);
 #endif
             matmul::cp_commit();
             matmul::cp_wait1();
@@ -143,17 +154,22 @@ static __device__ __forceinline__ void fg_bf16_tile(const mma::x_t* x, const u16
         }
         prim::block_sync();
 #if !defined(X_BF16)
-        float4 xv0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), xv1 = xv0;
-        u32 kn = ((s + 1u) << 5u) + (tc << 3u);
-        bool x_nxt_ok = has_nxt && x_ok && (kn < k);
-        if (x_nxt_ok) {
+        float4 xv00 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), xv01 = xv00, xv10 = xv00, xv11 = xv00;
+        u32 kn = ((s + 1u) << 6u) + (tc << 3u);
+        bool kn_ok = has_nxt && (kn < k);
+        if (kn_ok && x_ok0) {
             const float* xp = x + u64(r0 + tr) * k + kn;
-            xv0 = *reinterpret_cast<const float4*>(xp);
-            xv1 = *reinterpret_cast<const float4*>(xp + 4u);
+            xv00 = *reinterpret_cast<const float4*>(xp);
+            xv01 = *reinterpret_cast<const float4*>(xp + 4u);
+        }
+        if (kn_ok && x_ok1) {
+            const float* xp = x + u64(r0 + tr + 32u) * k + kn;
+            xv10 = *reinterpret_cast<const float4*>(xp);
+            xv11 = *reinterpret_cast<const float4*>(xp + 4u);
         }
 #endif
 #pragma unroll
-        for (u32 ks_i = 0u; ks_i < 2u; ks_i++) {
+        for (u32 ks_i = 0u; ks_i < 4u; ks_i++) {
             u32 b[4][2];
 #pragma unroll
             for (u32 q = 0u; q < 2u; q++) {
@@ -173,7 +189,9 @@ static __device__ __forceinline__ void fg_bf16_tile(const mma::x_t* x, const u16
 #if !defined(X_BF16)
         if (has_nxt) {
             *reinterpret_cast<uint4*>(&sm.k.sx[nxt][tr][tsw]) =
-                x_nxt_ok ? bf_pack_x8(xv0, xv1) : make_uint4(0u, 0u, 0u, 0u);
+                (kn_ok && x_ok0) ? bf_pack_x8(xv00, xv01) : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sm.k.sx[nxt][tr + 32u][tsw]) =
+                (kn_ok && x_ok1) ? bf_pack_x8(xv10, xv11) : make_uint4(0u, 0u, 0u, 0u);
         }
 #endif
         if (has_nxt) prim::block_sync();

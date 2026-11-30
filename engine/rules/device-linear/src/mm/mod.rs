@@ -160,8 +160,8 @@ impl MmKind {
         match self {
             MmKind::Bf16 => ((xp * 16 * 36 + 4 * 8 * 36) * 4).max(16 * 132 * 4),
             MmKind::Bf16Split | MmKind::Bf16SplitK => (xp * 2 * 16 * 36 + 4 * 8 * 36) * 4,
-            MmKind::Bf16Tall | MmKind::Bf16TallSplit => (64 * 68) * 4,
-            MmKind::Bf16Wide => (64 * 132) * 4,
+            MmKind::Bf16Tall | MmKind::Bf16TallSplit => (2 * (64 + 64) * 32) * 4,
+            MmKind::Bf16Wide => (2 * (128 + 64) * 32) * 4,
             MmKind::Mxfp8 | MmKind::Mxfp8Wide | MmKind::Mxfp8Mid => 16 * 140 * 4,
             MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Mxfp8MidSplit => 16 * 140 * 4 + 4,
             MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => (3 * 64 * 36 + 64) * 4,
@@ -202,7 +202,7 @@ impl MmKind {
         match self {
             MmKind::Bf16 => 64.0,
             MmKind::Bf16Split | MmKind::Bf16SplitK => 128.0,
-            MmKind::Bf16Tall | MmKind::Bf16TallSplit | MmKind::Bf16Wide => 32.0,
+            MmKind::Bf16Tall | MmKind::Bf16TallSplit | MmKind::Bf16Wide => 64.0,
             MmKind::Int4
             | MmKind::Int4Split
             | MmKind::Int4Wide
@@ -432,8 +432,8 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         MmKind::Bf16Wide | MmKind::Bf16Tall | MmKind::Bf16TallSplit => {
             if k.kind == MmKind::Bf16Wide || k.m > 64 {
                 let bn = if k.kind == MmKind::Bf16Wide { 128 } else { 64 };
-                load.trip.bf16_flops = (2 * 64 * bn * 32 / 256) as f64;
-                load.trip.loads = 3.0;
+                load.trip.bf16_flops = (2 * 64 * bn * 64 / 256) as f64;
+                load.trip.loads = 6.0;
                 load.trip.width = 16.0;
             }
         }
