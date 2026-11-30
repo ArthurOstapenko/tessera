@@ -171,6 +171,9 @@ fn rocm_bf16_wmma_selection() {
         (2304, 3072, 64, "rocm_mm_bf16"),
         (2304, 3072, 256, "rocm_mm_bf16"),
         (2304, 201024, 128, "rocm_mm_bf16"),
+        (2560, 6144, 1, "rocm_gemv_bf16"),
+        (6144, 2560, 4, "rocm_mm_bf16_sk"),
+        (6144, 2560, 8, "rocm_mm_bf16_sk"),
     ] {
         let got = first_kernel(&linear(&rows, k, n), m, &dev);
         assert_eq!(got, want, "k={k} n={n} m={m}");

@@ -9,6 +9,7 @@ mod dflash_conv;
 pub mod flash;
 mod flash_rows;
 mod group_index;
+pub mod hand;
 pub mod indexer;
 mod join_rope;
 mod kv_norm_scatter;

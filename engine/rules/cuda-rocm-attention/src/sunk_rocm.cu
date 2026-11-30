@@ -15,21 +15,21 @@ typedef flash_u32x8 u32x8;
 
 constexpr u32 SUNK_WARPS = 4u;
 constexpr u32 SUNK_BQ = SUNK_WARPS * 16u;
-constexpr u32 SUNK_BK = 32u;
 constexpr u32 SUNK_THREADS = SUNK_WARPS * 32u;
 constexpr u32 SUNK_NONE = 0xffffffffu;
 
 // Q stays in LDS, K/kr, rb, V share stage.
 template <u32 D>
 struct SunkSmem {
+    static constexpr u32 BK = flash_bk<D>();
     _Float16 s_q[SUNK_BQ][D + 8u];
     union {
         struct {
-            _Float16 s_k[SUNK_BK][D + 8u];
-            _Float16 kr[SUNK_BQ + SUNK_BK][FLASH_RD];
+            _Float16 s_k[BK][D + 8u];
+            _Float16 kr[SUNK_BQ + BK][FLASH_RD];
         } k;
-        float rb[SUNK_WARPS][16u][48u];
-        _Float16 s_vt[D][SUNK_BK];
+        float rb[SUNK_WARPS][16u][16u + BK];
+        _Float16 s_vt[D][BK];
     } stage;
     u32 slot_s[SUNK_BQ];
     u32 pos_s[SUNK_BQ];
@@ -37,7 +37,7 @@ struct SunkSmem {
     u32 to_s[SUNK_BQ];
 };
 
-// Stages one BK=32 K tile and optional Toeplitz rel_proj rows.
+// Stages one K tile and optional Toeplitz rel_proj rows.
 template <u32 D, u32 KV_FMT>
 TESSERA_FN void sunk_stage_k(
     SunkSmem<D>& sm,
@@ -54,9 +54,10 @@ TESSERA_FN void sunk_stage_k(
     u32 rel_win,
     u32 rel_mode,
     u32 tid) {
-    flash_stage<D, SUNK_BK, SUNK_THREADS, KV_FMT, false>(
+    constexpr u32 BK = SunkSmem<D>::BK;
+    flash_stage<D, BK, SUNK_THREADS, KV_FMT, false>(
         sm.stage.k.s_k, sm.stage.s_vt, k_buf, kept, slot, hkv, kv_heads, k0, kv_end, tid);
-    if (use_toep && tid < (SUNK_BQ + SUNK_BK)) {
+    if (use_toep && tid < (SUNK_BQ + BK)) {
         int dist = d_base + int(tid);
         u32x8 bits = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
         if (dist >= 0 && dist < int(rel_win)) {
@@ -101,9 +102,11 @@ TESSERA_FN void sunk_rocm_body(
     u32 page_shift,
     u32 page_mask) {
     constexpr u32 DT = D / 16u;
-    constexpr u32 NT_K = SUNK_BK / 16u;
+    constexpr u32 BK = SunkSmem<D>::BK;
+    constexpr u32 NT_K = BK / 16u;
+    constexpr u32 RT = (16u + BK) / 16u;
 
-    __shared__ alignas(16) SunkSmem<D> sm;
+    alignas(16) __shared__ SunkSmem<D> sm;
     FlashKept kept{kept_mode, kept_param, page_shift, page_mask, page_table};
 
     u32 tid = threadIdx.x;
@@ -248,9 +251,9 @@ TESSERA_FN void sunk_rocm_body(
         float m_max = FLASH_FLOOR;
         float l_sum = 0.0f;
 
-        for (u32 k0 = kv_start; k0 < kv_end; k0 += SUNK_BK) {
-            int d_base = block_p0 - int(k0 + SUNK_BK - 1u);
-            bool use_toep = contig && (d_base + int(SUNK_BQ + SUNK_BK) > 0) &&
+        for (u32 k0 = kv_start; k0 < kv_end; k0 += BK) {
+            int d_base = block_p0 - int(k0 + BK - 1u);
+            bool use_toep = contig && (d_base + int(SUNK_BQ + BK) > 0) &&
                             (d_base < int(rel_win));
             bool block_rel = (rel_win > 0u) && (!contig || d_base < int(rel_win));
 
@@ -259,16 +262,16 @@ TESSERA_FN void sunk_rocm_body(
                 rel_mode, tid);
             flash_sync();
 
-            bool warp_on = (w_lo < w_hi) && (k0 + SUNK_BK > w_lo) && (k0 < w_hi);
+            bool warp_on = (w_lo < w_hi) && (k0 + BK > w_lo) && (k0 < w_hi);
             f32x8 sc[NT_K];
-            flash_qk<D, NT_K, SUNK_BQ, SUNK_BK>(sm.s_q, sm.stage.k.s_k, q_local, col16, warp_on, sc);
+            flash_qk<D, NT_K, SUNK_BQ, BK>(sm.s_q, sm.stage.k.s_k, q_local, col16, warp_on, sc);
 
-            f32x8 rb_reg[3];
+            f32x8 rb_reg[RT];
             #pragma unroll
-            for (u32 rt = 0u; rt < 3u; rt++) rb_reg[rt] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+            for (u32 rt = 0u; rt < RT; rt++) rb_reg[rt] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
             if (use_toep && warp_on) {
                 #pragma unroll
-                for (u32 rt = 0u; rt < 3u; rt++) {
+                for (u32 rt = 0u; rt < RT; rt++) {
                     f16x16 kr_f = *reinterpret_cast<const f16x16*>(
                         &sm.stage.k.kr[warp * 16u + rt * 16u + col16][0]);
                     rb_reg[rt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
@@ -282,15 +285,15 @@ TESSERA_FN void sunk_rocm_body(
                 if (use_toep) {
                     if (warp_on) {
                         #pragma unroll
-                        for (u32 rt = 0u; rt < 3u; rt++) {
+                        for (u32 rt = 0u; rt < RT; rt++) {
                             #pragma unroll
                             for (u32 e = 0u; e < 8u; e++) {
                                 sm.stage.rb[warp][col16][rt * 16u + 2u * e + half] = rb_reg[rt][e];
                             }
                         }
                         flash_lds_wait();
-                        bool all_in = (k0 >= w_max_f) && (k0 + SUNK_BK <= w_min_t);
-                        u32 rb_off = 31u + col16 - half;
+                        bool all_in = (k0 >= w_max_f) && (k0 + BK <= w_min_t);
+                        u32 rb_off = (BK - 1u) + col16 - half;
                         asm volatile("" : "+v"(rb_off));
                         #pragma unroll
                         for (u32 nt = 0u; nt < NT_K; nt++) {
@@ -309,17 +312,17 @@ TESSERA_FN void sunk_rocm_body(
                         }
                     }
                 } else if (warp_on) {
-                    bool all_in = (k0 >= w_max_f) && (k0 + SUNK_BK <= w_min_t);
-                    flash_rel_bias<NT_K, 48u>(sm.stage.rb[warp], sc, rel_a, rel_b, row, k0,
+                    bool all_in = (k0 >= w_max_f) && (k0 + BK <= w_min_t);
+                    flash_rel_bias<NT_K, 16u + BK>(sm.stage.rb[warp], sc, rel_a, rel_b, row, k0,
                                               kv_end, all_in, rel_win, rel_mode, col16, half);
                 }
                 flash_sync();
             } else if (warp_on) {
-                bool all_in = (k0 >= w_max_f) && (k0 + SUNK_BK <= w_min_t);
+                bool all_in = (k0 >= w_max_f) && (k0 + BK <= w_min_t);
                 if (!all_in || !my_active) flash_mask<NT_K>(sc, row, k0, kv_end, half);
             }
 
-            flash_stage<D, SUNK_BK, SUNK_THREADS, KV_FMT, true>(
+            flash_stage<D, BK, SUNK_THREADS, KV_FMT, true>(
                 sm.stage.k.s_k, sm.stage.s_vt, v_buf, kept, slot, hkv, kv_heads, k0, kv_end, tid);
             flash_sync();
 
@@ -327,7 +330,7 @@ TESSERA_FN void sunk_rocm_body(
                 rocm_flash_pv<NT_K, DT, FlashSoft>(sc, o_acc, m_max, l_sum, sel0, sel1,
                                                    sm.stage.s_vt, col16);
             }
-            if (k0 + SUNK_BK < kv_end) flash_sync();
+            if (k0 + BK < kv_end) flash_sync();
         }
 
         if (my_active) {
@@ -360,5 +363,8 @@ ROCM_SUNK_ENTRY(rocm_flash_sunk_64_fp8, 64u, 2u)
 ROCM_SUNK_ENTRY(rocm_flash_sunk_128_f32, 128u, 0u)
 ROCM_SUNK_ENTRY(rocm_flash_sunk_128_bf16, 128u, 1u)
 ROCM_SUNK_ENTRY(rocm_flash_sunk_128_fp8, 128u, 2u)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_256_f32, 256u, 0u)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_256_bf16, 256u, 1u)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_256_fp8, 256u, 2u)
 
 #endif  // defined(TESSERA_HIP)

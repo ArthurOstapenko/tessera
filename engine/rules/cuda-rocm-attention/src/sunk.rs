@@ -1,6 +1,6 @@
 //! Native CUDA and ROCm ragged prefill attention.
 
-use crate::decode::{RaggedMeta, decode_row_cap, parse_ragged, sunk_args};
+use crate::decode::{RaggedMeta, decode_row_cap, parse_ragged, rocm_bk, sunk_args};
 use tessera_device::{Backend, ROCM_LACKS, cuda_rule, f32_only, needs, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::{
@@ -11,7 +11,6 @@ const CUDA_KERNEL: &str = include_str!("sunk_cuda.cu");
 const ROCM_KERNEL: &str = include_str!("sunk_rocm.cu");
 const WARPS: usize = 4;
 const BQ: usize = WARPS * 16;
-const BK: usize = 32;
 const CUDA_BK: usize = 64;
 const THREADS: usize = WARPS * 32;
 
@@ -32,6 +31,9 @@ fn sunk_entry(cuda: bool, width: usize, kv_form: &str) -> Option<&'static str> {
         (false, 128, "f32") => Some("rocm_flash_sunk_128_f32"),
         (false, 128, "bf16") => Some("rocm_flash_sunk_128_bf16"),
         (false, 128, "fp8") => Some("rocm_flash_sunk_128_fp8"),
+        (false, 256, "f32") => Some("rocm_flash_sunk_256_f32"),
+        (false, 256, "bf16") => Some("rocm_flash_sunk_256_bf16"),
+        (false, 256, "fp8") => Some("rocm_flash_sunk_256_fp8"),
         _ => None,
     }
 }
@@ -53,10 +55,11 @@ impl SunkSpec {
             let scratch = 128;
             return kv + rel + meta + krow + scratch;
         }
+        let bk = rocm_bk(self.m.width);
         let q = BQ * (self.m.width + 8) * 2;
-        let k_stage = (BK * (self.m.width + 8) + (BQ + BK) * 16) * 2;
-        let rb_stage = (WARPS * 16 * 48) * 4;
-        let v_stage = self.m.width * BK * 2;
+        let k_stage = (bk * (self.m.width + 8) + (BQ + bk) * 16) * 2;
+        let rb_stage = (WARPS * 16 * (16 + bk)) * 4;
+        let v_stage = self.m.width * bk * 2;
         let stage = k_stage.max(rb_stage).max(v_stage);
         q + stage + meta
     }
@@ -133,7 +136,7 @@ fn pf_load(k: &FlashSunk, len: usize) -> Option<Load> {
     let mut load = Load {
         threads: groups * THREADS,
         group: THREADS,
-        trips: seen.div_ceil(if k.0.cuda { CUDA_BK } else { BK }) as f64,
+        trips: seen.div_ceil(if k.0.cuda { CUDA_BK } else { rocm_bk(m.width) }) as f64,
         reads: vec![q_bytes, kv_bytes, kv_bytes],
         written: (4 * len) as f64,
         flight: 1024.0,

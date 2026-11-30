@@ -90,3 +90,16 @@ pub fn x_pair(m: usize, k: usize, x_bf16: bool, rng: &mut Noise) -> (Tensor, Ten
         Tensor::from_bytes(shape, DType::Bf16, &bytes),
     )
 }
+
+/// Noise rows of `width`, each scaled to unit length.
+pub fn unit_keys(shape: Vec<usize>, width: usize, noise: &mut Noise) -> Tensor {
+    let len: usize = shape.iter().product();
+    let mut vals: Vec<f32> = (0..len).map(|_| noise.draw()).collect();
+    for row in vals.chunks_mut(width) {
+        let norm = row.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+        for v in row {
+            *v /= norm;
+        }
+    }
+    Tensor::f32(shape, vals)
+}

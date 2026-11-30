@@ -758,6 +758,8 @@ ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_f32, dec_grp_body, 64u, 0u, __launch_bounds__(
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_bf16, dec_grp_body, 64u, 1u, __launch_bounds__(64))
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_f32, dec_grp_body, 128u, 0u, __launch_bounds__(64))
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_bf16, dec_grp_body, 128u, 1u, __launch_bounds__(64))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_f32, dec_grp_body, 256u, 0u, __launch_bounds__(64))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_bf16, dec_grp_body, 256u, 1u, __launch_bounds__(64))
 #endif
 
 // Merges split-K partials and folds optional sinks.

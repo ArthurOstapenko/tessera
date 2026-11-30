@@ -148,6 +148,9 @@ fn rocm_sunk_entries() {
         "rocm_flash_sunk_128_f32",
         "rocm_flash_sunk_128_bf16",
         "rocm_flash_sunk_128_fp8",
+        "rocm_flash_sunk_256_f32",
+        "rocm_flash_sunk_256_bf16",
+        "rocm_flash_sunk_256_fp8",
     ] {
         assert!(src.contains(entry), "missing {entry}");
     }
@@ -171,6 +174,7 @@ fn rocm_sunk_selection() {
     for (rows, ctx, heads, kv_heads, dim, mask, rel_win) in [
         (36u64, 128u64, 12u64, 4u64, 64u64, Mask::Back(31), 64u64),
         (20, 64, 8, 2, 128, Mask::Causal, 0),
+        (64, 256, 24, 2, 256, Mask::Causal, 0),
     ] {
         let g = sunk_graph(ctx, heads, kv_heads, dim, mask, rel_win, false);
         let plan = lower(&g, 0, &[(Context, ctx), (Rows, rows)], &dev).unwrap();
@@ -228,7 +232,7 @@ fn run_sunk_parity(
 
     // (rows, ctx, heads, kv_heads, dim, mask, rel_win, fused_rel, mixed_slots)
     let off = if backend == Backend::Cuda { 48 } else { 0 };
-    let cases = [
+    let mut cases = vec![
         (
             80usize,
             128usize,
@@ -245,6 +249,9 @@ fn run_sunk_parity(
         (36 + off, 128, 12, 4, 64, Mask::Back(31), 64, false, true),
         (20 + off, 128, 8, 2, 128, Mask::Causal, 0, false, false),
     ];
+    if backend == Backend::Rocm {
+        cases.push((48, 128, 24, 2, 256, Mask::Causal, 0, false, false));
+    }
     for (rows, ctx, heads, kv_heads, dim, mask, rel_win, fused_rel, mixed) in cases {
         let g = sunk_graph(
             ctx as u64,

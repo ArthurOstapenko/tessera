@@ -373,6 +373,17 @@ TESSERA_FN void unpack8_bf16(uint4 wv, float (&w)[8]) {
     w[7] = __uint_as_float(wv.w & 0xFFFF0000u);
 }
 
+// Block element of nibble `n`. Q4_0 puts high nibbles last.
+template <bool Q4_0>
+TESSERA_FN constexpr u32 int4_elem(u32 n) {
+    return Q4_0 ? ((n >> 1u) | ((n & 1u) << 4u)) : n;
+}
+
+// Signed value of nibble `t` in `w`.
+TESSERA_FN int int4_nib(u32 w, u32 t) {
+    return int((w >> (4u * t)) & 15u) - 8;
+}
+
 TESSERA_FN float fma8(float s, const float (&w)[8], float4 x0, float4 x1) {
     s = fmaf(w[0], x0.x, s);
     s = fmaf(w[1], x0.y, s);

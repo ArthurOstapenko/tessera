@@ -38,8 +38,15 @@ TESSERA_FN u32 flash_pack_f16(float a, float b) {
     return __builtin_bit_cast(u32, h);
 }
 
+template <u32 BK>
 TESSERA_FN u32 flash_swiz(u32 d) {
-    return ((d ^ (d >> 2u)) & 3u) << 3u;
+    return ((d ^ (d >> 2u)) & ((BK >> 3u) - 1u)) << 3u;
+}
+
+// Key tile rows. Width 256 takes 16 to avoid spills.
+template <u32 D>
+constexpr u32 flash_bk() {
+    return (D >= 256u) ? 16u : 32u;
 }
 
 // KV_FMT: 0 = f32, 1 = bf16, 2 = fp8 e4m3.
@@ -95,10 +102,10 @@ TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK]
         if constexpr (IS_V) {
             flash_f16x2 v01 = __builtin_bit_cast(flash_f16x2, p01);
             flash_f16x2 v23 = __builtin_bit_cast(flash_f16x2, p23);
-            s_vt[kc][kr ^ flash_swiz(kc)] = v01[0];
-            s_vt[kc + 1u][kr ^ flash_swiz(kc + 1u)] = v01[1];
-            s_vt[kc + 2u][kr ^ flash_swiz(kc + 2u)] = v23[0];
-            s_vt[kc + 3u][kr ^ flash_swiz(kc + 3u)] = v23[1];
+            s_vt[kc][kr ^ flash_swiz<BK>(kc)] = v01[0];
+            s_vt[kc + 1u][kr ^ flash_swiz<BK>(kc + 1u)] = v01[1];
+            s_vt[kc + 2u][kr ^ flash_swiz<BK>(kc + 2u)] = v23[0];
+            s_vt[kc + 3u][kr ^ flash_swiz<BK>(kc + 3u)] = v23[1];
         } else {
             *reinterpret_cast<uint2*>(&s_k[kr][kc]) = make_uint2(p01, p23);
         }
@@ -109,7 +116,7 @@ TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK]
 template <u32 D, u32 BK>
 TESSERA_FN flash_f16x16 flash_vf(const _Float16 (&s_vt)[D][BK], u32 dt, u32 nt, u32 col16) {
     u32 d = dt * 16u + col16;
-    u32 sw = flash_swiz(d);
+    u32 sw = flash_swiz<BK>(d);
     flash_u32x4 lo = *reinterpret_cast<const flash_u32x4*>(&s_vt[d][(nt * 16u) ^ sw]);
     flash_u32x4 hi = *reinterpret_cast<const flash_u32x4*>(&s_vt[d][(nt * 16u + 8u) ^ sw]);
     flash_u32x8 bits = {lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};

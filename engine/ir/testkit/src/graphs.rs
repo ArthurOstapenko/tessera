@@ -288,6 +288,44 @@ pub fn delta(bounded: &[Dim], [heads, kv_heads, width]: [u64; 3]) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
+/// The delta rule over ragged rows, keeping state per slot.
+pub fn ragged_delta(seqs: u64, [heads, kv_heads, dk, dv]: [u64; 4], max_rows: u64) -> Graph {
+    let fixed = [
+        (Seqs, seqs),
+        (Heads, heads),
+        (KvHeads, kv_heads),
+        (HeadDim, dk),
+        (Hidden, dv),
+    ];
+    let m = model(&[Dim::bounded(Rows, max_rows)], &fixed);
+    let port = |role, ty| Port { role, ty };
+    let q_ty = TensorType::new([Rows, KvHeads, HeadDim], DType::F32);
+    let v_ty = TensorType::new([Rows, Heads, Hidden], DType::F32);
+    let g_ty = TensorType::new([Rows, Heads], DType::F32);
+    let id_ty = TensorType::new([Rows], DType::U32);
+    let [q, k, v, decay, rate, slots, pos] = m.entry(
+        EntryKind::Step,
+        [
+            port(Role::Tokens, q_ty.clone()),
+            port(Role::Tokens, q_ty),
+            port(Role::Tokens, v_ty),
+            port(Role::Tokens, g_ty.clone()),
+            port(Role::Tokens, g_ty),
+            port(Role::Slots, id_ty.clone()),
+            port(Role::Positions, id_ty),
+        ],
+    );
+    let state = m.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
+    let out = m.delta_rows(
+        1.0 / (dk as f32).sqrt(),
+        &state,
+        [&q, &k, &v],
+        [&decay, &rate],
+        [&slots, &pos],
+    );
+    m.finish([(Role::Logits, &out)])
+}
+
 /// An attention region appends K and V, then sums both.
 pub fn appended(bounded: &[Dim], width: u64) -> Graph {
     let m = model(bounded, &[(Hidden, width)]);

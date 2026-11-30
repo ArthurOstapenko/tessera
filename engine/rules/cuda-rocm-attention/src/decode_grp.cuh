@@ -13,7 +13,6 @@ namespace {
 constexpr u32 DEC_GRP_WARPS = 2u;
 constexpr u32 DEC_GRP_THREADS = DEC_GRP_WARPS * 32u;
 constexpr u32 DEC_GRP_BQ = DEC_GRP_WARPS * 16u;
-constexpr u32 DEC_GRP_BK = 32u;
 constexpr u32 DEC_GRP_BR = 8u;
 
 template <bool MAX>
@@ -29,11 +28,12 @@ TESSERA_FN u32 dec_pick16(u32 v) {
 // Q stays in LDS. K, rb and V^T share stage.
 template <u32 D>
 struct DecGrpSmem {
+    static constexpr u32 BK = flash_bk<D>();
     _Float16 s_q[DEC_GRP_BQ][D + 8u];
     union {
-        _Float16 s_k[DEC_GRP_BK][D + 8u];
-        _Float16 s_vt[D][DEC_GRP_BK];
-        float rb[DEC_GRP_WARPS][16u][DEC_GRP_BK];
+        _Float16 s_k[BK][D + 8u];
+        _Float16 s_vt[D][BK];
+        float rb[DEC_GRP_WARPS][16u][BK];
     } stage;
 };
 
@@ -81,9 +81,10 @@ TESSERA_FN void dec_grp_stage_q(DecGrpSmem<D>& sm, const DecArgs& a, u32 r_base,
 template <u32 D, u32 KV_FMT>
 TESSERA_FN void dec_grp_body(const DecArgs& a) {
     constexpr u32 DT = D / 16u;
-    constexpr u32 NT_K = DEC_GRP_BK / 16u;
+    constexpr u32 BK = DecGrpSmem<D>::BK;
+    constexpr u32 NT_K = BK / 16u;
 
-    __shared__ alignas(16) DecGrpSmem<D> sm;
+    alignas(16) __shared__ DecGrpSmem<D> sm;
     FlashKept kept{a.kept_mode, a.kept_param, a.page_shift, a.page_mask, a.page_table};
 
     u32 sp = blockIdx.x % a.splits;
@@ -166,26 +167,26 @@ TESSERA_FN void dec_grp_body(const DecArgs& a) {
             float m_max = FLASH_FLOOR;
             float l_sum = 0.0f;
 
-            for (u32 t0 = k_start; t0 < k_end; t0 += DEC_GRP_BK) {
-                flash_stage<D, DEC_GRP_BK, DEC_GRP_THREADS, KV_FMT, false>(
+            for (u32 t0 = k_start; t0 < k_end; t0 += BK) {
+                flash_stage<D, BK, DEC_GRP_THREADS, KV_FMT, false>(
                     sm.stage.s_k, sm.stage.s_vt, a.k_buf, kept, run_slot, kvh, a.kv_heads, t0,
                     k_end, tid);
                 flash_sync();
 
-                bool warp_on = (w_lo < w_hi) && (t0 + DEC_GRP_BK > w_lo) && (t0 < w_hi);
+                bool warp_on = (w_lo < w_hi) && (t0 + BK > w_lo) && (t0 < w_hi);
                 flash_f32x8 sc[NT_K];
-                flash_qk<D, NT_K, DEC_GRP_BQ, DEC_GRP_BK>(
+                flash_qk<D, NT_K, DEC_GRP_BQ, BK>(
                     sm.s_q, sm.stage.s_k, q_local, col16, warp_on, sc);
                 // Release stage.s_k before rb or stage.s_vt.
                 flash_sync();
 
                 bool tile_rel = (a.rel_win > 0u) && (t0 <= run_max_pos) &&
-                                (u64(t0) + u64(DEC_GRP_BK) + u64(a.rel_win) > u64(run_min_pos) + 1u);
-                bool full_in = (t0 >= w_max_f) && (t0 + DEC_GRP_BK <= w_min_t) &&
-                               (t0 + DEC_GRP_BK <= k_end);
+                                (u64(t0) + u64(BK) + u64(a.rel_win) > u64(run_min_pos) + 1u);
+                bool full_in = (t0 >= w_max_f) && (t0 + BK <= w_min_t) &&
+                               (t0 + BK <= k_end);
                 if (tile_rel) {
                     if (warp_on) {
-                        flash_rel_bias<NT_K, DEC_GRP_BK>(
+                        flash_rel_bias<NT_K, BK>(
                             sm.stage.rb[warp], sc, a.rel_a, a.rel_b, row, t0, k_end, full_in,
                             a.rel_win, a.rel_mode, col16, half);
                     }
@@ -194,7 +195,7 @@ TESSERA_FN void dec_grp_body(const DecArgs& a) {
                     flash_mask<NT_K>(sc, row, t0, k_end, half);
                 }
 
-                flash_stage<D, DEC_GRP_BK, DEC_GRP_THREADS, KV_FMT, true>(
+                flash_stage<D, BK, DEC_GRP_THREADS, KV_FMT, true>(
                     sm.stage.s_k, sm.stage.s_vt, a.v_buf, kept, run_slot, kvh, a.kv_heads, t0,
                     k_end, tid);
                 flash_sync();
@@ -203,7 +204,7 @@ TESSERA_FN void dec_grp_body(const DecArgs& a) {
                     rocm_flash_pv<NT_K, DT, FlashSoft>(sc, o_acc, m_max, l_sum, sel0, sel1,
                                                        sm.stage.s_vt, col16);
                 }
-                if (t0 + DEC_GRP_BK < k_end) flash_sync();
+                if (t0 + BK < k_end) flash_sync();
             }
 
             if (row.active) {

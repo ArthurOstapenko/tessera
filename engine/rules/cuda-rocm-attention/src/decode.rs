@@ -16,10 +16,14 @@ const MAX_ROWS: usize = 16;
 const REL_DIM: usize = 16;
 const GRP_THREADS: usize = 64;
 const GRP_BQ: usize = 32;
-const GRP_BK: usize = 32;
 const GRP_BR: usize = 8;
 const GRP_MAX_ROWS: usize = 33;
 const LONG_VERIFY_SEEN: usize = 512;
+
+/// Key rows per ROCm WMMA tile at head `width`.
+pub(crate) fn rocm_bk(width: usize) -> usize {
+    if width >= 256 { 16 } else { 32 }
+}
 
 /// First row count that leaves decode for ragged prefill.
 pub(crate) fn decode_row_cap(m: &RaggedMeta, cuda: bool) -> usize {
@@ -39,6 +43,8 @@ fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
         (64, "bf16") => Some("rocm_dec_grp_64_bf16"),
         (128, "f32") => Some("rocm_dec_grp_128_f32"),
         (128, "bf16") => Some("rocm_dec_grp_128_bf16"),
+        (256, "f32") => Some("rocm_dec_grp_256_f32"),
+        (256, "bf16") => Some("rocm_dec_grp_256_bf16"),
         _ => None,
     }
 }
@@ -324,9 +330,8 @@ impl DecodeSpec {
             Path::Single => 4 * (WARPS * w + 2 * WARPS),
             Path::Verify => 4 * (2 * WARPS * w + 2 * WARPS),
             Path::Grouped => {
-                let stage = (2 * GRP_BK * (w + 8))
-                    .max(2 * w * GRP_BK)
-                    .max(2 * 16 * GRP_BK * 4);
+                let bk = rocm_bk(w);
+                let stage = (2 * bk * (w + 8)).max(2 * w * bk).max(2 * 16 * bk * 4);
                 2 * GRP_BQ * (w + 8) + stage
             }
         }
@@ -437,7 +442,7 @@ fn sunk_load(k: &DecodeSunk, _: usize) -> Option<Load> {
     let seen = m.seen();
     let groups = rblocks * m.kv_heads * s.splits;
     let span = if s.path == Path::Grouped {
-        GRP_BK
+        rocm_bk(m.width)
     } else {
         WARPS
     };

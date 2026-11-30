@@ -130,7 +130,7 @@ fn rocm_sources_list_entries() {
     for s in ["", "_r4", "_r2", "_narrow", "_narrow4"] {
         assert!(gemv.contains(&format!("rocm_gemv_bf16{s}")));
     }
-    for entry in ["rocm_gemv_int4", "rocm_gemv_mxfp8"] {
+    for entry in ["rocm_gemv_int4", "rocm_gemv_q4_0", "rocm_gemv_mxfp8"] {
         assert!(gemv.contains(entry), "missing {entry}");
     }
     let lin = rocm_mm_source();
@@ -142,7 +142,9 @@ fn rocm_sources_list_entries() {
     }
     for r in [16, 32, 64, 128] {
         assert!(lin.contains(&format!("rocm_mm_bf16_r{r}")));
-        assert!(lin.contains(&format!("rocm_mm_int4_r{r}")));
+    }
+    for form in ["rocm_mm_int4, false", "rocm_mm_q4_0, true"] {
+        assert!(lin.contains(&format!("ROCM_MM_INT4_FORM({form})")));
     }
     for r in [16, 64, 128] {
         assert!(lin.contains(&format!("rocm_mm_mxfp8_r{r}")));
@@ -345,7 +347,7 @@ fn rocm_rdna3_selection() {
         }
     }
 
-    // INT4_G32 and MXFP8 selection for GEMV and GEMM.
+    // INT4_G32, Q4_0 and MXFP8 selection for GEMV and GEMM.
     for (fname, gemv_name, mm_prefix, k, n) in [
         (
             "int4_g32",
@@ -361,6 +363,7 @@ fn rocm_rdna3_selection() {
             4096,
             12288,
         ),
+        ("q4_0", "rocm_gemv_q4_0", "rocm_mm_q4_0", 2560, 2560),
         ("mxfp8", "rocm_gemv_mxfp8", "rocm_mm_mxfp8", 2048, 2048),
     ] {
         let dev = Device::default()
@@ -738,12 +741,13 @@ fn rocm_gpu_parity() {
         }
     }
 
-    // F32 (GEMV, tiled, split-K), INT4_G32 and MXFP8 (GEMV, WMMA, split-K).
+    // F32, INT4_G32, Q4_0 and MXFP8: GEMV, tiles and split-K.
     for (fname, k, n) in [
         ("f32", 2304u64, 32u64),
         ("f32", 128, 160),
         ("int4_g32", 1024, 512),
         ("int4_g32", 512, 2048),
+        ("q4_0", 512, 256),
         ("mxfp8", 1024, 512),
     ] {
         let g = linear(&rows, k, n);

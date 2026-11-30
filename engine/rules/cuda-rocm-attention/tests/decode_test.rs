@@ -169,7 +169,11 @@ const DEC_ENTRIES: &[&str] = &[
 #[test]
 fn rocm_decode_entries() {
     let src = rocm_decode_source();
-    let grp = ["rocm_dec_grp_64_f32", "rocm_dec_grp_128_bf16"];
+    let grp = [
+        "rocm_dec_grp_64_f32",
+        "rocm_dec_grp_128_bf16",
+        "rocm_dec_grp_256_bf16",
+    ];
     for entry in DEC_ENTRIES.iter().chain(&grp) {
         assert!(src.contains(entry), "missing {entry}");
     }
@@ -251,6 +255,7 @@ fn check_selection(platform: Platform, prefix: &str) {
         (2u64, 512u64, 24u64, 8u64, 128u64, Mask::Causal, 2u8, 128u64),
         (2, 300, 12, 2, 64, Mask::Causal, 1, 0),
         (1, 300, 8, 2, 256, Mask::Back(127), 0, 0),
+        (8, 512, 24, 2, 256, Mask::Causal, 0, 0),
     ] {
         let g = decode_graph(Case {
             seqs: 2,
@@ -368,6 +373,7 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         (1, 300, 8, 2, 256, Mask::Back(127), 0, 0, false),
         (8, 512, 24, 8, 128, Mask::Back(255), 2, 1024, true),
         (6, 512, 24, 8, 128, Mask::Causal, 2, 128, false),
+        (8, 512, 24, 2, 256, Mask::Causal, 0, 0, false),
     ];
     if backend == Backend::Cuda {
         cases.push((48, 512, 24, 8, 128, Mask::Back(255), 2, 1024, true));

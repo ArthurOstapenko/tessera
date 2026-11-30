@@ -3,7 +3,7 @@
 typedef unsigned int uint;
 #define __forceinline__ __attribute__((always_inline))
 #define __align__(n) __attribute__((aligned(n)))
-#define __launch_bounds__(n) __attribute__((amdgpu_flat_work_group_size(1, n)))
+#define __launch_bounds__(n, ...) __attribute__((amdgpu_flat_work_group_size(1, n)))
 #define __shared__ __attribute__((shared))
 
 static __device__ inline float __uint_as_float(uint x) { return __builtin_bit_cast(float, x); }

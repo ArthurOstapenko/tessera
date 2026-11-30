@@ -4,14 +4,15 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
 
-use tessera_graph::DimName::{HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
+use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, Role};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, Load};
 use tessera_lower::{Backend, Device, Pick, Pins, View, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, max_abs_diff};
+use tessera_testkit::graphs::ragged_delta;
+use tessera_testkit::{Noise, max_abs_diff, unit_keys};
 use tessera_trace::{EntryKind, Model, Port, Taps, TensorType, Weights};
 
 fn metal_settings() -> Option<tessera_lower::Settings> {
@@ -20,64 +21,8 @@ fn metal_settings() -> Option<tessera_lower::Settings> {
         .find(|s| matches!(s.backend, Pick::Gpu(Backend::Metal)))
 }
 
-fn unit_keys(shape: Vec<usize>, width: usize, draws: &mut Noise) -> Tensor {
-    let len: usize = shape.iter().product();
-    let mut vals: Vec<f32> = (0..len).map(|_| draws.draw()).collect();
-    for row in vals.chunks_mut(width) {
-        let norm = row.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
-        for v in row {
-            *v /= norm;
-        }
-    }
-    Tensor::f32(shape, vals)
-}
-
 fn port(role: Role, ty: TensorType) -> Port {
     Port { role, ty }
-}
-
-fn ragged_delta_graph(
-    seqs: u64,
-    heads: u64,
-    kv_heads: u64,
-    dk: u64,
-    dv: u64,
-    max_rows: u64,
-) -> Graph {
-    let dims = vec![
-        Dim::fixed(Seqs, seqs),
-        Dim::fixed(Heads, heads),
-        Dim::fixed(KvHeads, kv_heads),
-        Dim::fixed(HeadDim, dk),
-        Dim::fixed(Hidden, dv),
-        Dim::bounded(Rows, max_rows),
-    ];
-    let m = Model::new(dims);
-    let q_ty = TensorType::new([Rows, KvHeads, HeadDim], DType::F32);
-    let v_ty = TensorType::new([Rows, Heads, Hidden], DType::F32);
-    let g_ty = TensorType::new([Rows, Heads], DType::F32);
-    let id_ty = TensorType::new([Rows], DType::U32);
-    let [q, k, v, decay, rate, slots, pos] = m.entry(
-        EntryKind::Step,
-        [
-            port(Role::Tokens, q_ty.clone()),
-            port(Role::Tokens, q_ty),
-            port(Role::Tokens, v_ty),
-            port(Role::Tokens, g_ty.clone()),
-            port(Role::Tokens, g_ty),
-            port(Role::Slots, id_ty.clone()),
-            port(Role::Positions, id_ty),
-        ],
-    );
-    let state = m.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
-    let out = m.delta_rows(
-        1.0 / (dk as f32).sqrt(),
-        &state,
-        [&q, &k, &v],
-        [&decay, &rate],
-        [&slots, &pos],
-    );
-    m.finish([(Role::Logits, &out)])
 }
 
 fn ragged_conv_graph(seqs: u64, width: u64, taps: u64, dilation: u64, max_rows: u64) -> Graph {
@@ -120,7 +65,7 @@ fn delta_metal_matches() {
     let mut draws = Noise(41);
     for &(dk, dv) in &[(64u64, 64u64), (128, 128)] {
         let (seqs, heads, kv) = (4u64, 4u64, 2u64);
-        let g = ragged_delta_graph(seqs, heads, kv, dk, dv, 32);
+        let g = ragged_delta(seqs, [heads, kv, dk, dv], 32);
         let mut store = Store::default();
         let mut runner: Option<Box<dyn Run>> = None;
         // Prefill multi-slot, then coalesced decode with filler and reset.
