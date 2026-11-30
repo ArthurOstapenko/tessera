@@ -48,7 +48,8 @@ impl SunkSpec {
             let kv = 2 * CUDA_BK * self.m.width * 2;
             let rel = (BQ + CUDA_BK) * 16 * 2;
             let krow = CUDA_BK * 4;
-            return kv + rel + meta + krow;
+            let scratch = 128;
+            return kv + rel + meta + krow + scratch;
         }
         let q = BQ * (self.m.width + 8) * 2;
         let k_stage = (BK * (self.m.width + 8) + (BQ + BK) * 16) * 2;
