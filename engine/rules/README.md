@@ -6,11 +6,11 @@
 <tr><td><a href="attention">attention/</a></td><td>tessera-attention</td><td>Attention kernels for the CPU and the GPU, registered as lowering rules</td></tr>
 <tr><td><a href="cpu">cpu/</a></td><td>tessera-cpu</td><td>CPU kernels for matmuls: short bodies over a dot primitive</td></tr>
 <tr><td><a href="cuda-rocm-attention">cuda-rocm-attention/</a></td><td>tessera-cuda-rocm-attention</td><td>CUDA and ROCm attention and indexer kernels, registered as lowering rules</td></tr>
+<tr><td><a href="cuda-rocm-kernels">cuda-rocm-kernels/</a></td><td>tessera-cuda-rocm-kernels</td><td>CUDA and ROCm top-k, router, gate, residual and calibration rules</td></tr>
 <tr><td><a href="cuda-rocm-trellis">cuda-rocm-trellis/</a></td><td>tessera-cuda-rocm-trellis</td><td>CUDA and ROCm trellis matmul kernels, registered as lowering rules</td></tr>
 <tr><td><a href="device">device/</a></td><td>tessera-device</td><td>Device headers, import scanner, host proxy and launcher for recipe kernels</td></tr>
 <tr><td><a href="device-grid">device-grid/</a></td><td>tessera-device-grid</td><td>Persistent-grid collectives and the resident whole-step decoder</td></tr>
 <tr><td><a href="device-linear">device-linear/</a></td><td>tessera-device-linear</td><td>Device CUDA linear matmul, trellis MMA, and decode GEMV rules</td></tr>
-<tr><td><a href="device-rules">device-rules/</a></td><td>tessera-device-rules</td><td>CUDA and ROCm top-k, router, gate, residual and calibration rules</td></tr>
 <tr><td><a href="guest">guest/</a></td><td>tessera-guest</td><td>The recipe module ABI: memory hand-off and the table format</td></tr>
 <tr><td><a href="kernels">kernels/</a></td><td>tessera-kernels</td><td>Kernels and the lowering rules for each</td></tr>
 <tr><td><a href="linear">linear/</a></td><td>tessera-linear</td><td>Generated matmul kernels, registered as lowering rules</td></tr>

@@ -9,7 +9,7 @@ use tessera_lower::{
     sites,
 };
 
-const KERNEL: &str = include_str!("rocm_route.cu");
+const KERNEL: &str = include_str!("route.cu");
 const MAX_K: usize = 32;
 const WAVE_MAX_WIDTH: usize = 256;
 const TOPK_MAX_WIDTH: usize = 2048;
@@ -18,12 +18,12 @@ const WIDE_SMEM: usize = (8 + MAX_K) * 8;
 
 pub fn cuda_route_source() -> &'static str {
     static CUDA: OnceLock<&'static str> = OnceLock::new();
-    CUDA.get_or_init(|| flatten_for(Backend::Cuda, "rocm_route.kernel", KERNEL))
+    CUDA.get_or_init(|| flatten_for(Backend::Cuda, "route.kernel", KERNEL))
 }
 
 pub fn rocm_route_source() -> &'static str {
     static ROCM: OnceLock<&'static str> = OnceLock::new();
-    ROCM.get_or_init(|| flatten_for(Backend::Rocm, "rocm_route.kernel", KERNEL))
+    ROCM.get_or_init(|| flatten_for(Backend::Rocm, "route.kernel", KERNEL))
 }
 
 #[derive(Clone, Copy, Debug)]

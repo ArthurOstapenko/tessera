@@ -54,11 +54,11 @@ tessera-kernels = { path = "engine/rules/kernels" }
 tessera-kv = { path = "engine/ir/kv" }
 tessera-cpu = { path = "engine/rules/cpu" }
 tessera-cuda-rocm-attention = { path = "engine/rules/cuda-rocm-attention" }
+tessera-cuda-rocm-kernels = { path = "engine/rules/cuda-rocm-kernels" }
 tessera-cuda-rocm-trellis = { path = "engine/rules/cuda-rocm-trellis" }
 tessera-device = { path = "engine/rules/device" }
 tessera-device-grid = { path = "engine/rules/device-grid" }
 tessera-device-linear = { path = "engine/rules/device-linear" }
-tessera-device-rules = { path = "engine/rules/device-rules" }
 tessera-linear = { path = "engine/rules/linear" }
 tessera-metal-attention = { path = "engine/rules/metal-attention" }
 tessera-metal-kernels = { path = "engine/rules/metal-kernels" }

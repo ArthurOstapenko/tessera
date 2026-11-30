@@ -1,9 +1,9 @@
 //! Lowering selection and CUDA/ROCm GPU parity tests for fused `attn_res`.
 
-use tessera_device_rules as _;
+use tessera_cuda_rocm_kernels as _;
 use tessera_kernels as _;
 
-use tessera_device_rules::{attn_res_cuda_source, attn_res_rocm_source};
+use tessera_cuda_rocm_kernels::{attn_res_cuda_source, attn_res_rocm_source};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;

@@ -1,6 +1,6 @@
 //! Selection and ROCm GPU parity tests for `rocm_gate`.
 
-use tessera_device_rules::rocm_gate_source;
+use tessera_cuda_rocm_kernels::rocm_gate_source;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Hidden, Rows};

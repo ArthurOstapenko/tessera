@@ -8,13 +8,13 @@ use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, load_key,
 };
 
-const KERNEL: &str = include_str!("rocm_gate.cu");
+const KERNEL: &str = include_str!("gate.cu");
 const THREADS: usize = 256;
 const SMEM: usize = 32;
 
 pub fn rocm_gate_source() -> &'static str {
     static ROCM: OnceLock<&'static str> = OnceLock::new();
-    ROCM.get_or_init(|| flatten_for(Backend::Rocm, "rocm_gate.kernel", KERNEL))
+    ROCM.get_or_init(|| flatten_for(Backend::Rocm, "gate.kernel", KERNEL))
 }
 
 fn gate_needs(smem: usize) -> Needs {

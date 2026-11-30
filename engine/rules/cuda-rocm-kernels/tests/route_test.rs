@@ -1,6 +1,6 @@
 //! Selection and GPU parity tests for wave32 MoE router.
 
-use tessera_device_rules::{cuda_route_source, rocm_route_source};
+use tessera_cuda_rocm_kernels::{cuda_route_source, rocm_route_source};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Rows, TopK};
