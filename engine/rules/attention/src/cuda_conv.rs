@@ -10,26 +10,32 @@ use tessera_lower::{
 };
 
 const KERNEL: &str = include_str!("cuda_conv.cu");
-const SPAN_ROWS: usize = 32;
+const SPAN_ROWS: usize = 65;
 const MAX_HIST: usize = 16;
 const THREADS: usize = 128;
+const ROWS_THREADS: usize = 64;
 const RTILE: usize = 16;
 const SMEM: usize = 1220;
+const ROWS_SMEM: usize = 588;
 
 tessera_device::device_module!(pub cuda_conv_source = Cuda("cuda_conv.kernel", KERNEL));
 
-fn out_entry(bf16: bool, dynamic: bool) -> &'static str {
-    match (bf16, dynamic) {
-        (false, false) => "cuda_conv_span_f32_s",
-        (true, false) => "cuda_conv_span_bf16_s",
-        (false, true) => "cuda_conv_span_f32_d",
-        (true, true) => "cuda_conv_span_bf16_d",
+fn out_entry(span: bool, bf16: bool, dynamic: bool) -> &'static str {
+    match (span, bf16, dynamic) {
+        (true, false, false) => "cuda_conv_span_f32_s",
+        (true, true, false) => "cuda_conv_span_bf16_s",
+        (true, false, true) => "cuda_conv_span_f32_d",
+        (true, true, true) => "cuda_conv_span_bf16_d",
+        (false, false, false) => "cuda_conv_rows_f32_s",
+        (false, true, false) => "cuda_conv_rows_bf16_s",
+        (false, false, true) => "cuda_conv_rows_f32_d",
+        (false, true, true) => "cuda_conv_rows_bf16_d",
     }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.w_form.suffixed("conv_span_cuda"),
+    name = self.w_form.suffixed(if self.span { "conv_span_cuda" } else { "conv_rows_cuda" }),
     sizes = [
         self.seqs,
         self.rows.most(),
@@ -42,13 +48,17 @@ fn out_entry(bf16: bool, dynamic: bool) -> &'static str {
     work = self.rows.most() * self.width * self.taps,
     guess = GUESS * 0.25,
     order = Order::PerConfig,
-    needs = conv_needs(),
+    needs = conv_needs(self),
     accepts = conv_accepts,
     emits = f32_only,
-    source = Source::cuda(cuda_conv_source(), out_entry(self.w_form.name() == "bf16", self.dynamic)),
+    source = Source::cuda(
+        cuda_conv_source(),
+        out_entry(self.span, self.w_form.name() == "bf16", self.dynamic),
+    ),
     launches = conv_launches,
     load = conv_load,
     load_key = load_key((
+        self.span,
         self.seqs,
         self.rows,
         self.width,
@@ -60,7 +70,8 @@ fn out_entry(bf16: bool, dynamic: bool) -> &'static str {
     )),
     commit = conv_commit,
 )]
-struct CudaConvSpan {
+struct CudaConv {
+    span: bool,
     seqs: usize,
     rows: Extent,
     width: usize,
@@ -73,22 +84,36 @@ struct CudaConvSpan {
     w_form: &'static dyn Stored,
 }
 
-fn conv_needs() -> Needs {
-    needs(Backend::Cuda, SMEM, THREADS)
+fn conv_needs(k: &CudaConv) -> Needs {
+    if k.span {
+        needs(Backend::Cuda, SMEM, THREADS)
+    } else {
+        needs(Backend::Cuda, ROWS_SMEM, ROWS_THREADS)
+    }
 }
 
-fn conv_accepts(k: &CudaConvSpan, input: usize, form: &dyn Stored) -> bool {
+fn conv_accepts(k: &CudaConv, input: usize, form: &dyn Stored) -> bool {
     k.w_form.taken(input, 1, form)
 }
 
-fn conv_commit(k: &CudaConvSpan) -> Option<KernelRef> {
-    k.keeping.twin(|keeping| CudaConvSpan { keeping, ..*k })
+fn conv_commit(k: &CudaConv) -> Option<KernelRef> {
+    k.keeping.twin(|keeping| CudaConv { keeping, ..*k })
 }
 
-fn conv_load(k: &CudaConvSpan, _: usize) -> Option<Load> {
+fn conv_load(k: &CudaConv, _: usize) -> Option<Load> {
     let rows = k.rows.most().max(1);
-    let c_blocks = k.width.div_ceil(THREADS * 4);
-    let groups = rows.div_ceil(RTILE) * c_blocks;
+    let (threads, smem, groups, trips) = if k.span {
+        let c_blocks = k.width.div_ceil(THREADS * 4);
+        (THREADS, SMEM, rows.div_ceil(RTILE) * c_blocks, RTILE as f64)
+    } else {
+        let c_blocks = k.width.div_ceil(ROWS_THREADS * 4);
+        (
+            ROWS_THREADS,
+            ROWS_SMEM,
+            k.seqs * c_blocks,
+            rows.div_ceil(k.seqs.max(1)) as f64,
+        )
+    };
     let row_bytes = (4 * rows * k.width) as f64;
     let w_elems = if k.dynamic {
         rows * k.width * k.taps
@@ -100,18 +125,18 @@ fn conv_load(k: &CudaConvSpan, _: usize) -> Option<Load> {
         reads.push(row_bytes);
     }
     Some(Load {
-        threads: groups * THREADS,
-        group: THREADS,
-        trips: RTILE as f64,
+        threads: groups * threads,
+        group: threads,
+        trips,
         reads,
         written: row_bytes,
         flight: 1024.0,
-        group_bytes: SMEM as f64,
+        group_bytes: smem as f64,
         ..Load::default()
     })
 }
 
-fn conv_launches(k: &CudaConvSpan, step: &Step) -> Vec<Launch> {
+fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
     let rows = k.keeping.rows(k.rows);
     let res = if k.post == 2 {
         step.read(4)
@@ -119,7 +144,6 @@ fn conv_launches(k: &CudaConvSpan, step: &Step) -> Vec<Launch> {
         step.read(0)
     };
     let state = step.read(step.reads.len() - 1);
-    let c_blocks = k.width.div_ceil(THREADS * 4);
     let mut base = vec![
         step.read(0),
         step.read(1),
@@ -137,6 +161,24 @@ fn conv_launches(k: &CudaConvSpan, step: &Step) -> Vec<Launch> {
         Arg::count(k.dilation),
         Arg::count(usize::from(k.post)),
     ];
+    if !k.span {
+        let mode = match k.keeping {
+            Keeping::Stores => 0usize,
+            Keeping::Peeks => 1,
+            Keeping::Commits => 2,
+        };
+        base.push(Arg::count(mode));
+        let c_blocks = k.width.div_ceil(ROWS_THREADS * 4);
+        return vec![Launch {
+            args: base,
+            shape: Shape::Grid {
+                across: k.seqs * c_blocks,
+                down: 1,
+                threads: ROWS_THREADS,
+            },
+        }];
+    }
+    let c_blocks = k.width.div_ceil(THREADS * 4);
     let mut state_args = base.clone();
     base.push(Arg::count(0));
     state_args.push(Arg::count(1));
@@ -173,9 +215,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     };
     let rows = tree.node(x).extents[0];
-    if rows.most() < SPAN_ROWS {
+    if rows.most() == 0 {
         return None;
     }
+    let span = rows.most() >= SPAN_ROWS;
     if node.form.name() != "f32" || tree.node(x).form.name() != "f32" {
         return None;
     }
@@ -205,7 +248,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         reads.push(Read::Node(res));
     }
     reads.push(Read::Kept(idx));
-    let k = CudaConvSpan {
+    let k = CudaConv {
+        span,
         seqs,
         rows,
         width,

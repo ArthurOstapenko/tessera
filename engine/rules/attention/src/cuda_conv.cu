@@ -9,6 +9,8 @@ using namespace tessera;
 namespace {
 
 constexpr u32 CC_THREADS = 128u;
+constexpr u32 CC_ROWS_THREADS = 64u;
+constexpr u32 CC_ROWS_MAX = 64u;
 constexpr u32 CC_RTILE = 16u;
 constexpr u32 CC_MAX_HIST = 16u;
 
@@ -386,6 +388,166 @@ TESSERA_FN void cc_span_body(
     }
 }
 
+TESSERA_FN float4 cc_ld_hist(
+    int idx, const float* x, const float* state, u64 base, u32 width, u32 c) {
+    if (idx >= 0) return cc_ld_f4(x + u64(idx) * width + c);
+    if (idx <= -2) return cc_ld_f4(state + base + u64(-2 - idx) * width);
+    return cc_f4_zero();
+}
+
+// Single-launch vectorized per-slot scan for short/multi-slot verify batches (rows <= 64).
+template <bool W_BF16, bool DYNAMIC>
+TESSERA_FN void cc_rows_body(
+    const float* x, const u8* w, const u32* slots, const u32* positions, const float* res,
+    const float* state, float* out, float* keep, float scale, u32 rows, u32 seqs, u32 width,
+    u32 taps, u32 dilation, u32 post, u32 mode) {
+    u32 c_blocks = (width + 255u) >> 8u;
+    u32 cb = blockIdx.x % c_blocks;
+    u32 s = blockIdx.x / c_blocks;
+    if (s >= seqs) return;
+
+    __shared__ u32 sm_row[CC_ROWS_MAX];
+    __shared__ u32 sm_pos[CC_ROWS_MAX];
+    __shared__ u32 sm_mask[2];
+    __shared__ int sm_h[CC_MAX_HIST];
+    __shared__ u32 sm_n;
+
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 mask = __ballot_sync(0xFFFFFFFFu, (tid < rows) && (slots[tid] == s));
+    if (lane == 0u) sm_mask[warp] = mask;
+    prim::block_sync();
+    if (tid == 0u) {
+        u32 cnt = 0u;
+        for (u32 w_i = 0u; w_i < 2u; w_i++) {
+            u32 m = sm_mask[w_i];
+            while (m != 0u) {
+                u32 r = (w_i << 5u) + u32(__ffs(int(m)) - 1);
+                m &= m - 1u;
+                sm_row[cnt] = r;
+                sm_pos[cnt++] = positions[r];
+            }
+        }
+        sm_n = cnt;
+    }
+    prim::block_sync();
+    u32 n_hit = sm_n;
+    if (n_hit == 0u) return;
+
+    u32 c = (cb * CC_ROWS_THREADS + tid) << 2u;
+    u32 hist_len = (taps - 1u) * dilation;
+    u64 base = (u64(s) * hist_len) * width + c;
+
+    if (mode == 2u) {
+        if (tid == 0u) {
+            u32 prev = 0xFFFFFFFFu;
+            for (u32 i = 0u; i < n_hit; i++) {
+                u32 r = sm_row[i], pos = sm_pos[i];
+                if (i == 0u) {
+                    for (u32 k = 0u; k < hist_len; k++) sm_h[k] = (pos == 0u) ? -1 : (-2 - int(k));
+                } else if (pos == 0u && prev != 0u) {
+                    for (u32 k = 0u; k < hist_len; k++) sm_h[k] = -1;
+                }
+                if (pos != prev) {
+                    for (u32 k = 0u; k + 1u < hist_len; k++) sm_h[k] = sm_h[k + 1u];
+                    sm_h[hist_len - 1u] = int(r);
+                    prev = pos;
+                }
+            }
+        }
+        prim::block_sync();
+        if (c < width) {
+            for (u32 k = 0u; k < hist_len; k++) {
+                cc_st_f4(keep + base + u64(k) * width, cc_ld_hist(sm_h[k], x, state, base, width, c));
+            }
+        }
+        return;
+    }
+
+    if (taps == 4u && dilation == 1u) {
+        if (c >= width) return;
+        float4 w0, w1, w2, w3;
+        if constexpr (!DYNAMIC) cc_ld_w4<W_BF16>(w, u64(c), w0, w1, w2, w3);
+        float4 h0 = cc_f4_zero(), h1 = cc_f4_zero(), h2 = cc_f4_zero();
+        if (sm_pos[0] != 0u) {
+            h0 = cc_ld_f4(state + base);
+            h1 = cc_ld_f4(state + base + width);
+            h2 = cc_ld_f4(state + base + 2ull * width);
+        }
+        u32 prev = 0xFFFFFFFFu;
+        float4 last = cc_f4_zero();
+        for (u32 i = 0u; i < n_hit; i++) {
+            u32 r = sm_row[i], pos = sm_pos[i];
+            if (i > 0u && pos == 0u && prev != 0u) h0 = h1 = h2 = cc_f4_zero();
+            u64 row_off = u64(r) * width + c;
+            if (pos != prev) {
+                if constexpr (DYNAMIC) cc_ld_w4<W_BF16>(w, row_off, w0, w1, w2, w3);
+                float4 cur = cc_ld_f4(x + row_off);
+                float4 sum = cc_fma4(h2, w2, cc_fma4(h1, w1, cc_fma4(h0, w0, cc_fma4(cur, w3, cc_f4_zero()))));
+                h0 = h1; h1 = h2; h2 = cur; last = sum; prev = pos;
+            }
+            cc_st_f4(out + row_off, cc_post4(last, x, res, row_off, scale, post));
+        }
+        if (mode == 0u) {
+            cc_st_f4(keep + base, h0);
+            cc_st_f4(keep + base + width, h1);
+            cc_st_f4(keep + base + 2ull * width, h2);
+        }
+        return;
+    }
+
+    u32 prev = 0xFFFFFFFFu;
+    float4 last = cc_f4_zero();
+    for (u32 i = 0u; i < n_hit; i++) {
+        u32 r = sm_row[i], pos = sm_pos[i];
+        if (tid == 0u) {
+            if (i == 0u) {
+                for (u32 k = 0u; k < hist_len; k++) sm_h[k] = (pos == 0u) ? -1 : (-2 - int(k));
+            } else if (pos == 0u && prev != 0u) {
+                for (u32 k = 0u; k < hist_len; k++) sm_h[k] = -1;
+            }
+        }
+        prim::block_sync();
+        u64 row_off = u64(r) * width + c;
+        if (pos != prev) {
+            if (c < width) {
+                u64 wc_base = DYNAMIC ? row_off : u64(c);
+                float4 cur = cc_ld_f4(x + row_off);
+                float4 wt = make_float4(
+                    cc_ld_w<W_BF16>(w, (wc_base + 0u) * taps + (taps - 1u)),
+                    cc_ld_w<W_BF16>(w, (wc_base + 1u) * taps + (taps - 1u)),
+                    cc_ld_w<W_BF16>(w, (wc_base + 2u) * taps + (taps - 1u)),
+                    cc_ld_w<W_BF16>(w, (wc_base + 3u) * taps + (taps - 1u)));
+                float4 sum = cc_fma4(cur, wt, cc_f4_zero());
+                for (u32 j = 0u; j + 1u < taps; j++) {
+                    float4 hv = cc_ld_hist(sm_h[j * dilation], x, state, base, width, c);
+                    float4 wv = make_float4(
+                        cc_ld_w<W_BF16>(w, (wc_base + 0u) * taps + j),
+                        cc_ld_w<W_BF16>(w, (wc_base + 1u) * taps + j),
+                        cc_ld_w<W_BF16>(w, (wc_base + 2u) * taps + j),
+                        cc_ld_w<W_BF16>(w, (wc_base + 3u) * taps + j));
+                    sum = cc_fma4(hv, wv, sum);
+                }
+                last = sum;
+            }
+            prim::block_sync();
+            if (tid == 0u) {
+                for (u32 k = 0u; k + 1u < hist_len; k++) sm_h[k] = sm_h[k + 1u];
+                sm_h[hist_len - 1u] = int(r);
+            }
+            prev = pos;
+        }
+        if (c < width) cc_st_f4(out + row_off, cc_post4(last, x, res, row_off, scale, post));
+    }
+    if (mode == 0u) {
+        prim::block_sync();
+        if (c < width) {
+            for (u32 k = 0u; k < hist_len; k++) {
+                cc_st_f4(keep + base + u64(k) * width, cc_ld_hist(sm_h[k], x, state, base, width, c));
+            }
+        }
+    }
+}
+
 }  // namespace
 
 #define CUDA_CONV_SPAN_ENTRY(NAME, W_BF16, DYNAMIC)                                                \
@@ -398,9 +560,23 @@ extern "C" __global__ __launch_bounds__(128, 4) void NAME(                      
         post, phase);                                                                              \
 }
 
+#define CUDA_CONV_ROWS_ENTRY(NAME, W_BF16, DYNAMIC)                                                \
+extern "C" __global__ __launch_bounds__(64, 4) void NAME(                                          \
+    const float* x, const u8* w, const u32* slots, const u32* positions, const float* res,         \
+    const float* state, float* out, float* keep, float scale, u32 rows, u32 seqs, u32 width,       \
+    u32 taps, u32 dilation, u32 post, u32 mode) {                                                  \
+    cc_rows_body<W_BF16, DYNAMIC>(                                                                 \
+        x, w, slots, positions, res, state, out, keep, scale, rows, seqs, width, taps, dilation,   \
+        post, mode);                                                                               \
+}
+
 CUDA_CONV_SPAN_ENTRY(cuda_conv_span_f32_s, false, false)
 CUDA_CONV_SPAN_ENTRY(cuda_conv_span_bf16_s, true, false)
 CUDA_CONV_SPAN_ENTRY(cuda_conv_span_f32_d, false, true)
 CUDA_CONV_SPAN_ENTRY(cuda_conv_span_bf16_d, true, true)
+CUDA_CONV_ROWS_ENTRY(cuda_conv_rows_f32_s, false, false)
+CUDA_CONV_ROWS_ENTRY(cuda_conv_rows_bf16_s, true, false)
+CUDA_CONV_ROWS_ENTRY(cuda_conv_rows_f32_d, false, true)
+CUDA_CONV_ROWS_ENTRY(cuda_conv_rows_bf16_d, true, true)
 
 #endif

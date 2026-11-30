@@ -292,16 +292,20 @@ fn cuda_conv_selection() {
     };
     let dev = Device::guess(&host()).on(cuda);
     let dev_bf16 = dev.clone().pinned(Pins::all(BF16_FORM));
-    for (width, dynamic, post, weight_w, d, want) in [
-        (1024u64, false, 1u8, false, &dev, "conv_span_cuda"),
-        (2304, false, 2, true, &dev_bf16, "conv_span_cuda_bf16"),
-        (1024, true, 1, false, &dev, "conv_span_cuda"),
+    for (rows, width, dynamic, post, weight_w, d, want) in [
+        (128usize, 1024u64, false, 1u8, false, &dev, "conv_span_cuda"),
+        (128, 2304, false, 2, true, &dev_bf16, "conv_span_cuda_bf16"),
+        (128, 1024, true, 1, false, &dev, "conv_span_cuda"),
+        (48, 2304, false, 2, true, &dev_bf16, "conv_rows_cuda_bf16"),
+        (32, 1024, false, 1, false, &dev, "conv_rows_cuda"),
+        (8, 2304, false, 2, true, &dev_bf16, "conv_rows_cuda_bf16"),
+        (64, 1024, true, 1, false, &dev, "conv_rows_cuda"),
     ] {
         let g = graph_with(width, 4, 1, dynamic, post, weight_w);
-        let plan = lower(&g, 0, &sizes(64), d).unwrap();
+        let plan = lower(&g, 0, &sizes(rows), d).unwrap();
         assert!(
             plan.steps.iter().any(|s| s.kernel.name() == want),
-            "width={width} dyn={dynamic} post={post}: got {:?}",
+            "rows={rows} width={width} dyn={dynamic} post={post}: got {:?}",
             plan.steps
                 .iter()
                 .map(|s| s.kernel.name())
@@ -334,11 +338,6 @@ fn cuda_conv_parity() {
         } else {
             base_dev
         };
-        let want_name = if w_bf16 {
-            "conv_span_cuda_bf16"
-        } else {
-            "conv_span_cuda"
-        };
         let mut draws = Noise(0xC001_0000 ^ (taps << 8) ^ u64::from(post));
         let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
         let static_w = w_bf16.then(|| {
@@ -351,6 +350,8 @@ fn cuda_conv_parity() {
         let mut batches = launches();
         batches.push([run_of(0, 0, 13), vec![(0, 12)], run_of(0, 13, 20)].concat());
         batches.push([run_of(0, 1, 12), vec![(1, 0), (0, 12)], run_of(0, 13, 20)].concat());
+        batches.push(run_of(2, 0, 1));
+        batches.push([run_of(0, 33, 8), run_of(1, 1, 8), run_of(3, 0, 8)].concat());
         for (bi, at) in batches.iter().enumerate() {
             let mut inputs = feeds_with(at, width, taps as usize, dynamic, &mut draws);
             if w_bf16 {
@@ -362,9 +363,16 @@ fn cuda_conv_parity() {
             let weights = static_w.as_slice();
             let want = run_kept(&g, weights, &mut store, 0, &inputs).unwrap();
             let plan = lower(&g, 0, &sizes(at.len()), &dev).unwrap();
+            let want_name = match (at.len() >= 65, w_bf16) {
+                (true, true) => "conv_span_cuda_bf16",
+                (true, false) => "conv_span_cuda",
+                (false, true) => "conv_rows_cuda_bf16",
+                (false, false) => "conv_rows_cuda",
+            };
             assert!(
                 plan.steps.iter().any(|s| s.kernel.name() == want_name),
-                "batch={bi}: expected {want_name}"
+                "batch={bi} rows={}: expected {want_name}",
+                at.len()
             );
             let r = match runner.as_mut() {
                 Some(r) => {
@@ -402,24 +410,29 @@ fn cuda_conv_commit_sentinel() {
     };
     let dev = Device::guess(&host()).on(cuda);
     let g = graph_with(64, 4, 1, false, 0, false);
-    let peek_sizes = [(Seqs, 4), (Rows, 32), (PEEK, 1)];
-    let plan = lower(&g, 0, &peek_sizes, &dev).unwrap();
-    let peek_step = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "conv_span_cuda")
-        .expect("peek conv_span_cuda");
-    assert_eq!(peek_step.kernel.launches(peek_step).len(), 2);
-    let cmt_steps = &plan.steps[plan.commit()];
-    let cmt_step = cmt_steps
-        .iter()
-        .find(|s| s.kernel.name() == "conv_span_cuda")
-        .expect("commit conv_span_cuda");
-    assert_eq!(
-        cmt_step.kernel.launches(cmt_step).len(),
-        1,
-        "commit step must only launch state update"
-    );
+    for (rows, want_name, peek_launches) in [
+        (32u64, "conv_rows_cuda", 1usize),
+        (128, "conv_span_cuda", 2),
+    ] {
+        let peek_sizes = [(Seqs, 4), (Rows, rows), (PEEK, 1)];
+        let plan = lower(&g, 0, &peek_sizes, &dev).unwrap();
+        let peek_step = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == want_name)
+            .expect("peek cuda conv");
+        assert_eq!(peek_step.kernel.launches(peek_step).len(), peek_launches);
+        let cmt_steps = &plan.steps[plan.commit()];
+        let cmt_step = cmt_steps
+            .iter()
+            .find(|s| s.kernel.name() == want_name)
+            .expect("commit cuda conv");
+        assert_eq!(
+            cmt_step.kernel.launches(cmt_step).len(),
+            1,
+            "commit step must only launch state update"
+        );
+    }
 
     if picked() != Some(Backend::Cuda) {
         return;
