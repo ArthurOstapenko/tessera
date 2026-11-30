@@ -147,6 +147,8 @@ TESSERA_FN void cc_state_body(
     u32 width,
     u32 hist_len,
     int sm_st[CC_MAX_HIST + 1u],
+    u32 sm_mask[4],
+    u32& sm_done,
     u32& sm_have) {
     u32 c_blocks = (width + 511u) >> 9u;
     u32 cb = blockIdx.x % c_blocks;
@@ -154,38 +156,63 @@ TESSERA_FN void cc_state_body(
     if (s >= seqs) return;
 
     u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    u32 m = 1u;
+    u32 have = 0u;
+    u32 cand = 0u;
+    u32 cpos = 0u;
+    u32 fresh = 0u;
     if (tid == 0u) {
         for (u32 l = 0u; l <= hist_len; l++) {
             sm_st[l] = -1;
         }
-        u32 m = 1u;
-        u32 have = 0u;
-        u32 cand = 0u;
-        u32 cpos = 0u;
-        u32 fresh = 0u;
-        for (u32 back = 0u; back < rows; back++) {
-            u32 i = rows - 1u - back;
-            if (slots[i] == s) {
-                u32 p = positions[i];
-                if (!have) {
-                    have = 1u;
-                    cand = i;
-                    cpos = p;
-                } else if (p == cpos) {
-                    cand = i;
-                } else {
-                    sm_st[m] = int(cand);
-                    if (cpos == 0u || m == hist_len) {
-                        fresh = 1u;
-                        have = 0u;
-                        break;
+        sm_done = 0u;
+    }
+    prim::block_sync();
+
+    for (u32 rem = rows; rem > 0u;) {
+        u32 chunk = (rem >= CC_THREADS) ? CC_THREADS : rem;
+        u32 base = rem - chunk;
+        rem = base;
+        bool match = (tid < chunk) && (slots[base + tid] == s);
+        u32 mask = __ballot_sync(0xFFFFFFFFu, match);
+        if (lane == 0u) sm_mask[warp] = mask;
+        prim::block_sync();
+        if (tid == 0u && (sm_mask[0] | sm_mask[1] | sm_mask[2] | sm_mask[3]) != 0u) {
+            for (int w = 3; w >= 0 && !fresh; w--) {
+                u32 wm = sm_mask[w];
+                while (wm != 0u) {
+                    u32 bit = 31u - u32(__clz(wm));
+                    wm &= ~(1u << bit);
+                    u32 i = base + (u32(w) << 5u) + bit;
+                    u32 p = positions[i];
+                    if (!have) {
+                        have = 1u;
+                        cand = i;
+                        cpos = p;
+                    } else if (p == cpos) {
+                        cand = i;
+                    } else {
+                        sm_st[m] = int(cand);
+                        if (cpos == 0u || m == hist_len) {
+                            fresh = 1u;
+                            have = 0u;
+                            break;
+                        }
+                        m++;
+                        cand = i;
+                        cpos = p;
                     }
-                    m++;
-                    cand = i;
-                    cpos = p;
                 }
             }
+            if (fresh) sm_done = 1u;
         }
+        prim::block_sync();
+        if (sm_done != 0u) break;
+    }
+
+    if (tid == 0u) {
         if (have) {
             sm_st[m] = int(cand);
             if (cpos == 0u || m == hist_len) fresh = 1u;
@@ -244,7 +271,7 @@ TESSERA_FN void cc_span_body(
     u32 hist_len = (taps - 1u) * dilation;
     if (phase != 0u) {
         cc_state_body(x, slots, positions, state, keep, rows, seqs, width, hist_len,
-                      sm_lag[0], sm_flag);
+                      sm_lag[0], sm_trow, sm_slot[0], sm_flag);
         return;
     }
 
@@ -261,8 +288,8 @@ TESSERA_FN void cc_span_body(
         u32 ok = 0u;
         if (r0 >= hist_len) {
             u32 p0 = positions[r0];
-            if (p0 >= hist_len) {
-                u32 s0 = slots[r0];
+            u32 s0 = slots[r0];
+            if (p0 >= hist_len && s0 < seqs) {
                 u32 base_r = r0 - hist_len;
                 u32 base_p = p0 - hist_len;
                 bool clean_prev =
@@ -341,7 +368,7 @@ TESSERA_FN void cc_span_body(
                 int idx = sm_lag[rt][l];
                 if (idx >= 0) {
                     xv = cc_ld_f4(x + u64(idx) * width + c);
-                } else if (idx <= -2) {
+                } else if (idx <= -2 && s < seqs) {
                     u32 st_k = u32(-2 - idx);
                     xv = cc_ld_f4(state + (u64(s) * hist_len + st_k) * width + c);
                 } else {

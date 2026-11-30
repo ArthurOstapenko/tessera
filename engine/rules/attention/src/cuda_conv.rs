@@ -156,6 +156,9 @@ fn conv_launches(k: &CudaConvSpan, step: &Step) -> Vec<Launch> {
             threads: THREADS,
         },
     };
+    if k.keeping == Keeping::Commits {
+        return vec![state_launch];
+    }
     vec![out_launch, state_launch]
 }
 

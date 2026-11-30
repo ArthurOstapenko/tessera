@@ -8,7 +8,7 @@ use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Device, Limits, Pins, Platform, lower};
+use tessera_lower::{COMMIT, Device, Limits, PEEK, Pins, Platform, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, max_abs_diff};
@@ -33,7 +33,7 @@ fn graph_with(
 ) -> Graph {
     let dims = vec![
         Dim::bounded(Seqs, 4),
-        Dim::bounded(Rows, 128),
+        Dim::bounded(Rows, 512),
         Dim::fixed(Hidden, width),
     ];
     let m = Model::new(dims);
@@ -389,4 +389,111 @@ fn cuda_conv_parity() {
             );
         }
     }
+}
+
+#[test]
+fn cuda_conv_commit_sentinel() {
+    let cuda = Platform {
+        backend: "cuda".into(),
+        arch: "sm_120".into(),
+        units: 170,
+        bandwidth: 1792e9,
+        ..Platform::assumed(Limits::assumed())
+    };
+    let dev = Device::guess(&host()).on(cuda);
+    let g = graph_with(64, 4, 1, false, 0, false);
+    let peek_sizes = [(Seqs, 4), (Rows, 32), (PEEK, 1)];
+    let plan = lower(&g, 0, &peek_sizes, &dev).unwrap();
+    let peek_step = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "conv_span_cuda")
+        .expect("peek conv_span_cuda");
+    assert_eq!(peek_step.kernel.launches(peek_step).len(), 2);
+    let cmt_steps = &plan.steps[plan.commit()];
+    let cmt_step = cmt_steps
+        .iter()
+        .find(|s| s.kernel.name() == "conv_span_cuda")
+        .expect("commit conv_span_cuda");
+    assert_eq!(
+        cmt_step.kernel.launches(cmt_step).len(),
+        1,
+        "commit step must only launch state update"
+    );
+
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let live_dev = Device::guess(&settings);
+    let mut draws = Noise(0xBEEF_1259);
+    let mut store = Store::default();
+
+    // Multi-chunk prefill exercises parallel ballot scan.
+    let prefill = run_of(0, 0, 300);
+    let prefill_in = feeds_with(&prefill, 64, 4, false, &mut draws);
+    let want_pf = run_kept(&g, &[], &mut store, 0, &prefill_in).unwrap();
+    let pf_plan = lower(&g, 0, &sizes(prefill.len()), &live_dev).unwrap();
+    let mut runner = open(pf_plan, &settings).unwrap();
+    let pf_views: Vec<_> = prefill_in.iter().map(Tensor::view).collect();
+    let got_pf = runner.run(&pf_views).unwrap().remove(0);
+    assert!(max_abs_diff(got_pf.floats().unwrap(), want_pf[0].floats().unwrap()) < 1e-4);
+
+    // Peek across slots, then commit with sentinel rejected slots.
+    let mut verify = run_of(0, 300, 16);
+    verify.extend(run_of(1, 0, 16));
+    let verify_in = feeds_with(&verify, 64, 4, false, &mut draws);
+    let peek_plan = lower(&g, 0, &[(Seqs, 4), (Rows, 32), (PEEK, 1)], &live_dev).unwrap();
+    runner.replan(&peek_plan).unwrap();
+    let v_views: Vec<_> = verify_in.iter().map(Tensor::view).collect();
+    runner.feed(&v_views).unwrap();
+    let fwd = runner.plan().forward();
+    runner.submit(fwd).unwrap();
+
+    let keep: Vec<bool> = (0..32).map(|i| i < 5 || (16..22).contains(&i)).collect();
+    let masked: Vec<u8> = verify
+        .iter()
+        .zip(&keep)
+        .flat_map(|(&(s, _), &k)| if k { s } else { u32::MAX }.to_le_bytes())
+        .collect();
+    let slots_buf = runner.plan().inputs[2];
+    runner.held_mut().upload_at(slots_buf, 0, &masked).unwrap();
+    let cmt_range = runner.plan().commit();
+    runner.bind(COMMIT, 32);
+    runner.submit(cmt_range).unwrap();
+
+    // Advance reference interpreter by only the kept rows.
+    let mut kept_x = Vec::new();
+    let mut kept_s = Vec::new();
+    let mut kept_p = Vec::new();
+    let vx = verify_in[0].floats().unwrap();
+    for (i, (&(s, p), &k)) in verify.iter().zip(&keep).enumerate() {
+        if k {
+            kept_x.extend_from_slice(&vx[i * 64..(i + 1) * 64]);
+            kept_s.push(s);
+            kept_p.push(p);
+        }
+    }
+    let kn = kept_s.len();
+    let kept_in = vec![
+        Tensor::f32(vec![kn, 64], kept_x),
+        verify_in[1].clone(),
+        Tensor::u32(vec![kn], kept_s),
+        Tensor::u32(vec![kn], kept_p),
+    ];
+    let _ = run_kept(&g, &[], &mut store, 0, &kept_in).unwrap();
+
+    // Follow-up batch checks committed state for slots 0 and 1.
+    let mut next = run_of(0, 305, 16);
+    next.extend(run_of(1, 6, 16));
+    let next_in = feeds_with(&next, 64, 4, false, &mut draws);
+    let want_next = run_kept(&g, &[], &mut store, 0, &next_in).unwrap();
+    let next_plan = lower(&g, 0, &sizes(next.len()), &live_dev).unwrap();
+    runner.replan(&next_plan).unwrap();
+    let n_views: Vec<_> = next_in.iter().map(Tensor::view).collect();
+    let got_next = runner.run(&n_views).unwrap().remove(0);
+    let off = max_abs_diff(got_next.floats().unwrap(), want_next[0].floats().unwrap());
+    assert!(off < 1e-4, "post-commit sentinel off={off:e}");
 }
