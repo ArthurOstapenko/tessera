@@ -474,7 +474,7 @@ static __device__ __forceinline__ void fc1_pf_body(
   float ag[NT][4], au[NT][4];
 #pragma unroll
   for (u32 ti = 0u; ti < NT; ti++) { ag[ti][0] = ag[ti][1] = ag[ti][2] = ag[ti][3] = 0.f; au[ti][0] = au[ti][1] = au[ti][2] = au[ti][3] = 0.f; }
-#if GLM53_USE_MX8
+#if GLM53_USE_MX8 && !GLM53_INLINE_TURN
   (void)x; (void)plan; (void)signs; (void)gsu; (void)usu; (void)is_sh; (void)r0_sh; (void)rs;
   u32 nv4 = ((n + 7u) >> 3u) * MX8_V4;
   pf_cp_one<NT>(x_slot, sm.k.btab[0], tid, nv4);
@@ -517,10 +517,17 @@ static __device__ __forceinline__ void fc1_pf_body(
     }
     trellis::blk_store<K>(nw, tid, sm.k.wtiles[0]); prim::block_sync();
     trellis::blk_load<K>(ubp, tid, ua, nw);
-    pf_blk_mma<K, BOOK, NT>(sm.k.wtiles[0], sm.k.btab[0], j, lane, wm, ag); prim::block_sync();
+    pf_blk_mma<K, BOOK, NT>(sm.k.wtiles[0], sm.k.btab[0], j, lane, wm, ag);
+#if GLM53_USE_MX8
+    trellis::blk_store<K>(nw, tid, sm.k.wtiles[1]); prim::block_sync();
+    if (c0 + 1u < nblk) { gbp += sGg; ubp += sGu; trellis::blk_load<K>(gbp, tid, ga, nw); }
+    pf_blk_mma<K, BOOK, NT>(sm.k.wtiles[1], sm.k.btab[1], j, lane, wm, au);
+#else
+    prim::block_sync();
     trellis::blk_store<K>(nw, tid, sm.k.wtiles[0]); prim::block_sync();
     if (c0 + 1u < nblk) { gbp += sGg; ubp += sGu; trellis::blk_load<K>(gbp, tid, ga, nw); }
     pf_blk_mma<K, BOOK, NT>(sm.k.wtiles[0], sm.k.btab[1], j, lane, wm, au);
+#endif
     if (c0 + 1u < nblk) prim::block_sync();
   }
 #endif

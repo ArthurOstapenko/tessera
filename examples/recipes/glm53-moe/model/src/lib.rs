@@ -182,7 +182,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     let [plan, gpart, z] = [0, 1, 2].map(|draft| Place::Draft { draft });
     let chunks = ffn / 128;
     let ibs = hidden / 128;
-    let prefill_rows = r.knob(NAME, "prefill").unwrap_or(32);
+    let prefill_rows = r.knob(NAME, "prefill").unwrap_or(16);
     let prefill = rows > prefill_rows;
     let slot_cap = match r.knob(NAME, "slot_cap") {
         Some(v) => {
@@ -315,28 +315,29 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     let codes2 = [k2, sh_k2, book2, sh_book2].map(|b| b as usize);
     let mut steps = vec![route];
     let z_src = if prefill {
-        let [x_turned, act_out, z_pf] = [1, 2, 3].map(|draft| Place::Draft { draft });
-        let r_turn = vec![
-            Place::Read(0),
-            plan,
-            signs_in.read(),
-            gate_su.read(),
-            up_su.read(),
-            shared_gate.part(1),
-            shared_up.part(1),
-        ];
+        let inline_turn = r
+            .knob(NAME, "inline_turn")
+            .map(|v| v != 0)
+            .unwrap_or(rows <= 64 && chunks <= 4);
         let c1 = [&[rows, hidden, ffn, picks][..], &codes1, &[first, wide]].concat();
         let c2 = [&[rows, hidden, ffn, picks][..], &codes2, &[first, wide]].concat();
-        let mut r1 = vec![Place::Read(0), plan, x_turned];
-        r1.extend([signs_in, gate_su, gate, gate_sv, up_su, up, up_sv, down_su].map(|f| f.read()));
-        r1.extend(
-            [shared_gate, shared_up]
-                .map(|f| [f.part(0), f.part(1), f.part(2)])
-                .concat(),
-        );
-        r1.push(shared_down.part(1));
-        steps.extend([
-            grid_offer(
+        let (x_turned, act_out, z_pf) = if inline_turn {
+            (
+                Place::Read(0),
+                Place::Draft { draft: 1 },
+                Place::Draft { draft: 2 },
+            )
+        } else {
+            let r_turn = vec![
+                Place::Read(0),
+                plan,
+                signs_in.read(),
+                gate_su.read(),
+                up_su.read(),
+                shared_gate.part(1),
+                shared_up.part(1),
+            ];
+            steps.push(grid_offer(
                 FC1_TURN,
                 r_turn,
                 total_slots * ibs * 16 * MX8_TILE,
@@ -347,7 +348,29 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                     r.knob(NAME, "turn_min_blocks")
                         .map(|v| ("FC1_TURN_MIN_BLOCKS", v)),
                 ),
-            ),
+            ));
+            (
+                Place::Draft { draft: 1 },
+                Place::Draft { draft: 2 },
+                Place::Draft { draft: 3 },
+            )
+        };
+        let mut r1 = vec![Place::Read(0), plan, x_turned];
+        r1.extend([signs_in, gate_su, gate, gate_sv, up_su, up, up_sv, down_su].map(|f| f.read()));
+        r1.extend(
+            [shared_gate, shared_up]
+                .map(|f| [f.part(0), f.part(1), f.part(2)])
+                .concat(),
+        );
+        r1.push(shared_down.part(1));
+        let mut pf1_defs = defs_with(
+            r.knob(NAME, "pf1_min_blocks")
+                .map(|v| ("FC1_PF_MIN_BLOCKS", v)),
+        );
+        if inline_turn {
+            pf1_defs.push(("GLM53_INLINE_TURN".into(), "1".into()));
+        }
+        steps.extend([
             grid_offer(
                 FC1_PF,
                 r1,
@@ -355,10 +378,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                 &c1,
                 (chunks, total_slots),
                 total_slots * 2 * hidden * ffn,
-                defs_with(
-                    r.knob(NAME, "pf1_min_blocks")
-                        .map(|v| ("FC1_PF_MIN_BLOCKS", v)),
-                ),
+                pf1_defs,
             ),
             grid_offer(
                 FC2_PF,
@@ -511,6 +531,7 @@ tessera_guest::exports! {
         (NAME, "max_rows", 1, 2048),
         (NAME, "max_slots", 1, 2048),
         (NAME, "use_mx8", 0, 1),
+        (NAME, "inline_turn", 0, 1),
         (NAME, "route_min_blocks", 1, 16),
         (NAME, "fc1_min_blocks", 1, 16),
         (NAME, "fc2_min_blocks", 1, 16),

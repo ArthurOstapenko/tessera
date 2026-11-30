@@ -9,6 +9,9 @@ namespace trellis = tessera::trellis;
 #define GLM53_USE_MX8 0
 #endif
 #endif
+#ifndef GLM53_INLINE_TURN
+#define GLM53_INLINE_TURN 0
+#endif
 #ifndef ROUTE_MIN_BLOCKS
 #define ROUTE_MIN_BLOCKS 2
 #endif
@@ -36,7 +39,7 @@ namespace trellis = tessera::trellis;
 #define ROUTE_PF64_MIN_ROWS 512u
 #endif
 #ifndef GLM53_SLOT_CAP
-#define GLM53_SLOT_CAP (rows > 32u ? 64u : 8u)
+#define GLM53_SLOT_CAP (rows > 16u ? 64u : 8u)
 #endif
 
 #if GLM53_USE_MX8
