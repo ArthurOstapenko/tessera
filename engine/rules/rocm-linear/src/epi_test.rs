@@ -96,6 +96,10 @@ fn rocm_bf16_decode_grid() {
         (2304, 3072, 4, "rocm_mm_bf16_mv4", 768),
         (2304, 1024, 4, "rocm_mm_bf16_mv4", 256),
         (2304, 201024, 4, "rocm_mm_bf16_mv4", 12564),
+        (3072, 2304, 8, "rocm_mm_bf16_r16", 36),
+        (2304, 201024, 8, "rocm_mm_bf16_r16", 3141),
+        (3072, 2304, 32, "rocm_mm_bf16_r32", 36),
+        (2304, 201024, 32, "rocm_mm_bf16_r32", 3141),
     ] {
         let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
         let kernel = &plan.steps[0].kernel;
@@ -182,8 +186,12 @@ fn rocm_bf16_wmma_parity() {
     };
     let rows = [Dim::bounded(Rows, 2048)];
     for (k, n, m, scale, gated) in [
-        (48u64, 100u64, 16u64, 1.0f32, false),
+        (40u64, 100u64, 8u64, 1.0f32, false),
+        (2304, 128, 8, 1.0, false),
+        (3072, 2304, 8, 1.0, true),
+        (48, 100, 16, 1.0, false),
         (2304, 128, 16, 1.0, false),
+        (3072, 2304, 32, 1.0, false),
         (256, 300, 47, 1.0, false),
         (2304, 128, 64, 1.0, false),
         (512, 512, 192, 1.0, false),

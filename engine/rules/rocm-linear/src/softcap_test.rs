@@ -108,7 +108,9 @@ fn rocm_softcap_selection() {
         (1u64, 6usize, 0usize, 3usize, "rocm_picked_trellis_sk_t"),
         (2, 6, 0, 2, "rocm_picked_trellis_grp"),
         (4, 4, 0, 0, "rocm_picked_trellis_grp_t"),
-        (32, 7, 3, 0, "rocm_picked_pf_t"),
+        (8, 4, 0, 0, "rocm_picked_trellis_grp_t"),
+        (32, 4, 0, 0, "rocm_picked_trellis_grp_t"),
+        (64, 7, 3, 0, "rocm_picked_pf_t"),
         (256, 7, 3, 0, "rocm_picked_pf_t"),
         (600, 7, 3, 0, "rocm_picked_pf_t"),
         (900, 7, 3, 0, "rocm_picked_pf_t"),
@@ -234,7 +236,12 @@ fn check_softcap_parity(cases: &[(u64, f32, f32)]) {
 
 #[test]
 fn rocm_softcap_decode_parity() {
-    check_softcap_parity(&[(1, 4.0, 25.0), (4, 6.5, 15.0), (9, 3.5, 18.0)]);
+    check_softcap_parity(&[
+        (1, 4.0, 25.0),
+        (4, 6.5, 15.0),
+        (8, 4.0, 25.0),
+        (9, 3.5, 18.0),
+    ]);
 }
 
 #[test]

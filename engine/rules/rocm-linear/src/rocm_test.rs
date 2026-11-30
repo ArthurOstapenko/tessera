@@ -135,12 +135,15 @@ fn rocm_sources_list_entries() {
     }
     let lin = rocm_mm_source();
     assert!(lin.contains("rocm_mm_reduce"), "missing rocm_mm_reduce");
-    for m in [2, 3, 4, 8] {
+    for m in [2, 3, 4] {
         for s in ["", "_sk"] {
             assert!(lin.contains(&format!("rocm_mm_bf16_mv{m}{s}")));
         }
     }
-    for kind in ["bf16", "int4", "mxfp8"] {
+    for r in [16, 32, 64, 128] {
+        assert!(lin.contains(&format!("rocm_mm_bf16_r{r}")));
+    }
+    for kind in ["int4", "mxfp8"] {
         for r in [16, 64, 128] {
             assert!(lin.contains(&format!("rocm_mm_{kind}_r{r}")));
         }
@@ -271,16 +274,16 @@ fn rocm_rdna3_selection() {
         (2304, 201024, 4, "rocm_mm_bf16_mv"),
         (2304, 3072, 4, "rocm_mm_bf16_mv"),
         (3072, 2304, 4, "rocm_mm_bf16_mv"),
-        (2304, 3072, 8, "rocm_mm_bf16_mv"),
+        (2304, 3072, 8, "rocm_mm_bf16"),
         (3072, 2304, 2, "rocm_mm_bf16_mv"),
         (2304, 1024, 2, "rocm_mm_bf16_mv"),
         (64, 2304, 4, "rocm_mm_bf16_mv"),
         (40, 19, 3, "rocm_mm_bf16_mv"),
-        (2304, 1024, 8, "rocm_mm_bf16_mv"),
+        (2304, 1024, 8, "rocm_mm_bf16"),
         (4608, 64, 4, "rocm_mm_bf16_mv_sk"),
         (2304, 128, 4, "rocm_mm_bf16_mv_sk"),
         (2304, 384, 4, "rocm_mm_bf16_mv_sk"),
-        (2304, 128, 8, "rocm_mm_bf16_mv_sk"),
+        (2304, 128, 8, "rocm_mm_bf16_sk"),
     ] {
         let g = linear(&rows, k, n);
         for dev in [&dev_bf, &dev_bf_apu] {
@@ -381,7 +384,7 @@ fn rocm_rdna3_selection() {
         for (m, want) in [
             (1u64, "rocm_picked_trellis"),
             (4, "rocm_picked_trellis"),
-            (32, "rocm_picked_pf"),
+            (64, "rocm_picked_pf"),
             (256, "rocm_picked_pf"),
             (600, "rocm_picked_pf"),
         ] {

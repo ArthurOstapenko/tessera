@@ -11,9 +11,9 @@ use tessera_lower::{
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
 const MAX_GROUP_EXPERTS: usize = 2047;
-const GROUPED_BM: usize = 4;
+const GROUPED_BM: usize = 8;
 const GROUP_SMEM: usize = (MAX_GROUP_EXPERTS + 1) * 2 * 4;
-const DECODE_SMEM: usize = 17 * 1024;
+const DECODE_SMEM: usize = 16 * 1024 + 512;
 const ROCM_MOE: &str = include_str!("moe.cu");
 
 tessera_device::device_module!(pub(crate) rocm_moe_source = Rocm("rocm_moe.kernel", ROCM_MOE));
@@ -198,7 +198,7 @@ fn decode_load(k: &RocmPickedDecode, _: usize) -> Option<Load> {
     Some(split_load(load, &k.site, k.ks))
 }
 
-/// Expert-grouped picked trellis decode, four rows per tile.
+/// Expert-grouped picked trellis decode, eight rows per tile.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = self.site.form.suffixed(decode_name(&self.site, true, self.ks)),
@@ -548,7 +548,7 @@ fn group_draft(site: &Coded, ids: T, bm: usize) -> Draft {
 
 /// Grouped prefill tile height, if the grouped path fits.
 fn prefill_bm(site: &Coded) -> Option<usize> {
-    if site.count > MAX_GROUP_EXPERTS || site.rows < 64 || site.rows < site.count * 2 {
+    if site.count > MAX_GROUP_EXPERTS || site.rows < 64 || site.rows < site.count * 4 {
         return None;
     }
     let over = |times: usize| site.rows > site.count * times;
