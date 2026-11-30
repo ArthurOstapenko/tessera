@@ -113,6 +113,7 @@ fn trellis_states_match() {
                     Codebook::Pmcgx => (s as usize, s),
                     Codebook::Mcg => (1 << 20 | s as usize, 65535 - s),
                     Codebook::Mul1 => ((1 << 20) + (1 << 16) + s as usize, 65535 - s),
+                    Codebook::Pmul1xF16 => continue,
                 };
                 let pair = [codebook.weight(s, false), codebook.weight(other, $pairs)];
                 let cuda = [half(words[at], false), half(words[at], true)];

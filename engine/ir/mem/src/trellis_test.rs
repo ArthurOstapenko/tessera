@@ -103,6 +103,29 @@ fn pmcgx_values() {
     }
 }
 
+/// pmul1x-f16 pairs match the exlr8 loader's table.
+#[test]
+fn pmul1x_f16_values() {
+    let want: [(u32, [i32; 2]); 7] = [
+        (0, [-510, -510]),
+        (1, [242, -104]),
+        (74565, [81, 10]),
+        (524287, [129, 103]),
+        (524288, [-140, -256]),
+        (782069, [-14, 0]),
+        (1048575, [-12, 101]),
+    ];
+    for (state, ints) in want {
+        let want_pair = ints.map(|v| v as f32 * crate::trellis::MUL1_SCALE);
+        let got = [false, true].map(|odd| Codebook::Pmul1xF16.weight(state, odd));
+        assert_eq!(
+            got.map(f32::to_bits),
+            want_pair.map(f32::to_bits),
+            "state {state}"
+        );
+    }
+}
+
 /// A tile of bytes `37j+11` decodes as exlr8's loader does.
 #[test]
 fn pmcgx_tiles() {
@@ -143,11 +166,12 @@ fn pmcgx_tiles() {
 #[test]
 fn mixed_widths_match() {
     let widths = [3u32, 2, 4, 2];
-    for (book, (inp, out, side)) in
-        Codebook::ALL
-            .into_iter()
-            .zip([(256, 128, 1), (128, 256, INPUT_SIDE), (256, 256, 1)])
-    {
+    for (book, (inp, out, side)) in Codebook::ALL.into_iter().zip([
+        (256, 128, 1),
+        (128, 256, INPUT_SIDE),
+        (256, 256, 1),
+        (128, 128, INPUT_SIDE),
+    ]) {
         let mix = mixed_for(book).unwrap();
         let (mut set, at) = alloc_mixed(inp, out, side, &widths);
         let mut want = Vec::new();
@@ -170,15 +194,17 @@ fn mixed_widths_match() {
 
 #[test]
 fn mix_names_parse() {
-    let books = [Codebook::Mcg, Codebook::Mul1, Codebook::Pmcgx];
-    for (book, codebook) in (0u32..).zip(books) {
+    let legacy = [Codebook::Mcg, Codebook::Mul1, Codebook::Pmcgx];
+    for (book, codebook) in (0u32..).zip(legacy) {
         let name = mixed_for(codebook).unwrap().name();
         assert_eq!(parse_mix_form(name), Some(book));
         assert_eq!(parse_form(name), None);
     }
     assert_eq!(parse_mix_form("trellis_k3_pmcgx"), None);
     assert_eq!(parse_mix_form("trellis_mix_rot"), None);
+    assert_eq!(parse_mix_form("trellis_mix_pmul1x_f16"), None);
     assert_eq!(parse_form("trellis_k3_pmcgx"), Some((3, 2)));
+    assert_eq!(parse_form("trellis_k3_pmul1x_f16"), None);
 }
 
 /// Validates mixed-width bounds, widths, offsets, and geometry.

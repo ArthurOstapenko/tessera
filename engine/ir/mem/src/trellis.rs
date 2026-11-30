@@ -13,6 +13,10 @@ pub const PMCG2: u32 = 0xBCA1_4C51;
 /// The mul1 codebook's multiplier.
 pub const MUL1: u32 = 0x83DC_D12D;
 
+/// pmul1x's two multipliers.
+pub const PMUL1X_1: u32 = 0x1375_5EC1;
+pub const PMUL1X_2: u32 = 0xF8D9_B559;
+
 /// mul1's scale and offset, copied from the format.
 pub const MUL1_SCALE: f32 = F16(0x1EEE).to_f32();
 pub const MUL1_OFFSET: f32 = F16(0xC931).to_f32();
@@ -54,6 +58,7 @@ macro_rules! codebooks {
             (Mcg, "mcg", "", 16, false, mcg),
             (Mul1, "mul1", ".mul1", 16, false, mul1),
             (Pmcgx, "pmcgx", ".pmcgx", 20, true, pmcgx),
+            (Pmul1xF16, "pmul1x-f16", ".pmul1x-f16", 20, true, pmul1x_f16),
         }
     };
 }
@@ -86,12 +91,20 @@ macro_rules! trellis_fns {
                 let w = state & 0xF_FFFF;
                 let x = (w.wrapping_mul(MCG) & 0x8FFF_8FFF) ^ 0x3B60_3B60;
                 let y = (w.wrapping_mul(PMCG2) & 0x8FFF_8FFF) ^ 0x3B60_3B60;
-                let raw = if odd != 0 {
-                    x.f16(16) + y.f16(0)
-                } else {
-                    x.f16(0) + y.f16(16)
-                };
+                let raw = if odd != 0 { x.f16(16) + y.f16(0) } else { x.f16(0) + y.f16(16) };
                 round_e4m3(round_f16(raw))
+            }
+
+            /// Weight `odd` of a pmul1x-f16 pair: crossed byte sums.
+            "trellis_pmul1x_f16"
+            fn pmul1x_f16(state: u32, odd: u32) -> f32 {
+                let w = state & 0xF_FFFF;
+                let x = w.wrapping_mul(PMUL1X_1);
+                let y = w.wrapping_mul(PMUL1X_2);
+                let a = if odd != 0 { x >> 16 } else { x };
+                let b = if odd != 0 { y } else { y >> 16 };
+                let sum = (a & 0xFF) + ((a >> 8) & 0xFF) + (b & 0xFF) + ((b >> 8) & 0xFF);
+                (sum as f32 - 510.0) * MUL1_SCALE
             }
 
             /// Stream position of tile element `(r, c)`.
@@ -837,6 +850,9 @@ macro_rules! trellis_forms {
             (Pmcgx, "_pmcgx", 2, TRELLIS_K2_PMCGX, TRELLIS_K2_PMCGX_ROT, 14),
             (Pmcgx, "_pmcgx", 3, TRELLIS_K3_PMCGX, TRELLIS_K3_PMCGX_ROT, 15),
             (Pmcgx, "_pmcgx", 4, TRELLIS_K4_PMCGX, TRELLIS_K4_PMCGX_ROT, 16),
+            (Pmul1xF16, "_pmul1x_f16", 2, TRELLIS_K2_PMUL1X_F16, TRELLIS_K2_PMUL1X_F16_ROT, 23),
+            (Pmul1xF16, "_pmul1x_f16", 3, TRELLIS_K3_PMUL1X_F16, TRELLIS_K3_PMUL1X_F16_ROT, 24),
+            (Pmul1xF16, "_pmul1x_f16", 4, TRELLIS_K4_PMUL1X_F16, TRELLIS_K4_PMUL1X_F16_ROT, 25),
         }
     };
 }
@@ -908,21 +924,18 @@ pub fn rotated(t: &[f32], inp: usize, out: usize, suh: &[f32], svh: &[f32]) -> V
     back
 }
 
-/// Parses `trellis_k{2,3,4}[_{mul1,pmcgx}]` into `(bits, book)`.
+/// Parses `trellis_k{2,3,4}[_{mul1,pmcgx}]` for legacy GPU decoders.
 pub fn parse_form(name: &str) -> Option<(u32, u32)> {
     let rest = name.strip_prefix("trellis_k")?;
-    let (k, book) = if let Some(k) = rest.strip_suffix("_pmcgx") {
-        (k, 2u32)
-    } else if let Some(k) = rest.strip_suffix("_mul1") {
-        (k, 1u32)
-    } else {
-        (rest, 0u32)
-    };
+    let (k, book) = [("_pmcgx", 2), ("_mul1", 1)]
+        .into_iter()
+        .find_map(|(s, b)| rest.strip_suffix(s).map(|k| (k, b)))
+        .unwrap_or((rest, 0));
     let bits: u32 = k.parse().ok()?;
     (2..=4).contains(&bits).then_some((bits, book))
 }
 
-/// Parses `trellis_mix[_{mul1,pmcgx}]` into its book.
+/// Parses `trellis_mix[_{mul1,pmcgx}]` for legacy GPU decoders.
 pub fn parse_mix_form(name: &str) -> Option<u32> {
     match name.strip_prefix("trellis_mix")? {
         "" => Some(0),
@@ -955,6 +968,7 @@ macro_rules! trellis_mixes {
             (Mcg, "", TRELLIS_MIX, 19),
             (Mul1, "_mul1", TRELLIS_MIX_MUL1, 20),
             (Pmcgx, "_pmcgx", TRELLIS_MIX_PMCGX, 21),
+            (Pmul1xF16, "_pmul1x_f16", TRELLIS_MIX_PMUL1X_F16, 26),
         }
     };
 }
