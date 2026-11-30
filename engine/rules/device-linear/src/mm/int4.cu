@@ -35,14 +35,6 @@ union alignas(16) i4_r16_smem {
     float red[4][16][17];
 };
 
-static __device__ __forceinline__ void i4_hilo_pair(const mma::x_t* p, u32& hi, u32& lo) {
-    float2 v = mma::load_x2(p);
-    hi = mma::f32x2_to_f16x2(v.x, v.y);
-    lo = mma::f32x2_to_f16x2(
-        v.x - mma::f16_to_f32(hi & 0xFFFFu),
-        v.y - mma::f16_to_f32(hi >> 16u));
-}
-
 template <u32 NT, u32 N_BLKS>
 static __device__ __forceinline__ void fg_int4_step(
     const mma::x_t* x, const u32 (&sw)[16][76], float acc[NT][4],
@@ -63,25 +55,9 @@ static __device__ __forceinline__ void fg_int4_step(
             u32 a[4] = {i4_dec(sb0[q_off]), i4_dec(sb1[q_off]),
                         i4_dec(sb0[q_off + 4u]), i4_dec(sb1[q_off + 4u])};
             u32 k_col = k_base + (blk << 5u) + (ks_i << 4u) + (t << 1u);
-#pragma unroll
-            for (u32 ti = 0u; ti < NT; ti++) {
-                u32 tok = r0 + (ti << 3u) + g, bh[2] = {0u, 0u}, blv[2] = {0u, 0u};
-                if (tok < m) {
-                    const mma::x_t* xp = x + u64(tok) * k + k_col;
-                    i4_hilo_pair(xp, bh[0], blv[0]);
-                    i4_hilo_pair(xp + 8u, bh[1], blv[1]);
-                }
-                mma::mma_m16n8k16(tmp[ti], a, bh);
-                mma::mma_m16n8k16(tmp[ti], a, blv);
-            }
+            fg_f16_dual_mma_step<NT>(x, a, m, k, r0, k_col, g, tmp);
         }
-#pragma unroll
-        for (u32 ti = 0u; ti < NT; ti++) {
-            acc[ti][0] = fmaf(sc0, tmp[ti][0], acc[ti][0]);
-            acc[ti][1] = fmaf(sc0, tmp[ti][1], acc[ti][1]);
-            acc[ti][2] = fmaf(sc1, tmp[ti][2], acc[ti][2]);
-            acc[ti][3] = fmaf(sc1, tmp[ti][3], acc[ti][3]);
-        }
+        fg_scale_acc<NT>(acc, tmp, sc0, sc1);
     }
 }
 

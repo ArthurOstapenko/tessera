@@ -17,7 +17,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step
     accepts = multi_accepts,
     emits = multi_emits,
     emits_at = multi_emits_at,
-    needs = Needs { bf16_tile: true, ..needs(Backend::Cuda, 4 * 32 * 17 * 4, 128) },
+    needs = Needs { bf16_tile: true, ..needs(Backend::Cuda, 16 * 140 * 4, 128) },
     order = Order::PerConfig,
     source = multi_source,
     load = multi_load,

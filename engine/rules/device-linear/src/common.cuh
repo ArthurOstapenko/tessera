@@ -89,6 +89,42 @@ static __device__ __forceinline__ u32 fg_unaligned_u32(const u32* s, u32 byte_of
     return out;
 }
 
+static __device__ __forceinline__ void fg_hilo_pair(const mma::x_t* p, u32& hi, u32& lo) {
+    float2 v = mma::load_x2(p);
+    hi = mma::f32x2_to_f16x2(v.x, v.y);
+    lo = mma::f32x2_to_f16x2(v.x - mma::f16_to_f32(hi & 0xFFFFu),
+                             v.y - mma::f16_to_f32(hi >> 16u));
+}
+
+template <u32 NT>
+static __device__ __forceinline__ void fg_f16_dual_mma_step(
+    const mma::x_t* x, const u32 a[4], u32 m, u32 k, u32 r0, u32 k_col, u32 g,
+    float tmp[NT][4]) {
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) {
+        u32 tok = r0 + (ti << 3u) + g, bh[2] = {0u, 0u}, bl[2] = {0u, 0u};
+        if (tok < m) {
+            const mma::x_t* xp = x + u64(tok) * k + k_col;
+            fg_hilo_pair(xp, bh[0], bl[0]);
+            fg_hilo_pair(xp + 8u, bh[1], bl[1]);
+        }
+        mma::mma_m16n8k16(tmp[ti], a, bh);
+        mma::mma_m16n8k16(tmp[ti], a, bl);
+    }
+}
+
+template <u32 NT>
+static __device__ __forceinline__ void fg_scale_acc(
+    float acc[NT][4], const float tmp[NT][4], float sc0, float sc1) {
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) {
+        acc[ti][0] = fmaf(sc0, tmp[ti][0], acc[ti][0]);
+        acc[ti][1] = fmaf(sc0, tmp[ti][1], acc[ti][1]);
+        acc[ti][2] = fmaf(sc1, tmp[ti][2], acc[ti][2]);
+        acc[ti][3] = fmaf(sc1, tmp[ti][3], acc[ti][3]);
+    }
+}
+
 static __device__ __forceinline__ float2 fg_epilogue2(float v0, float v1, const mma::o_t* other,
                                                       u64 off, u32 col, u32 mode) {
     if (mode == EPI_NONE) return make_float2(v0, v1);
