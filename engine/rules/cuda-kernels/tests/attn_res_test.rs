@@ -327,12 +327,6 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         (BF16_FORM, true, 3, 4, 3072, 8),
     ] {
         let g = attn_res_graph(prev, width, queries, rms_last);
-        let dev = Device::guess(&settings)
-            .on(platform.clone())
-            .pinned(Pins::default().pin("q", q_form));
-        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-        assert_eq!(plan.steps.len(), 1);
-        assert!(plan.steps[0].kernel.name().starts_with(prefix));
         let j = Tensor::f32(
             vec![m as usize, (prev * width) as usize],
             (0..(m * prev * width) as usize)
@@ -353,17 +347,44 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
             q_form.roundtrip(&q_raw),
         );
         let want = run(&g, std::slice::from_ref(&q), 0, &[j.clone(), p.clone()]).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        runner.load(0, q.view()).unwrap();
-        let got = runner.run(&[j.view(), p.view()]).unwrap().remove(0);
-        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-        let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(
-            cos >= 0.999999 && diff < 1e-4,
-            "q={queries} prev={prev} w={width} m={m} rms={rms_last}: cos={cos} diff={diff}"
-        );
+        for (tune, threads) in TUNES {
+            let mut dev = Device::guess(&settings)
+                .on(platform.clone())
+                .pinned(Pins::default().pin("q", q_form));
+            for knob in tune {
+                dev.knobs.parse(knob).unwrap();
+            }
+            let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+            assert_eq!(plan.steps.len(), 1);
+            assert!(plan.steps[0].kernel.name().starts_with(prefix));
+            let shape = plan.steps[0].launches()[0].shape;
+            assert!(matches!(shape, tessera_lower::Shape::Grid { threads: t, .. } if t == threads));
+            let mut runner = open(plan, &settings).unwrap();
+            runner.load(0, q.view()).unwrap();
+            let got = runner.run(&[j.view(), p.view()]).unwrap().remove(0);
+            let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+            let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+            assert!(
+                cos >= 0.999999 && diff < 1e-4,
+                "{tune:?} q={queries} prev={prev} w={width} m={m} rms={rms_last}: cos={cos} diff={diff}"
+            );
+        }
     }
 }
+
+/// Knobs to run, and the group threads each gives.
+const TUNES: [(&[&str], usize); 2] = [
+    (&[], 288),
+    (
+        &[
+            "attn_res:warps=4",
+            "attn_res:trips=5",
+            "attn_res:reg_cache=2",
+            "attn_res:min_groups=2",
+        ],
+        128,
+    ),
+];
 
 #[test]
 fn cuda_attn_res_parity() {

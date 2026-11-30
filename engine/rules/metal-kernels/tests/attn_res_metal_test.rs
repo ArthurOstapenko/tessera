@@ -142,35 +142,51 @@ fn attn_res_matches() {
         let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
             continue;
         };
-        let dev = Device::guess(&settings).pinned(Pins::all(form));
-        if !can_run_attn_res(&dev) {
-            continue;
+        for tune in [&[][..], &["attn_res:warps=4", "attn_res:trips=5"]] {
+            let mut dev = Device::guess(&settings).pinned(Pins::all(form));
+            for knob in tune {
+                dev.knobs.parse(knob).unwrap();
+            }
+            if !can_run_attn_res(&dev) {
+                continue;
+            }
+            let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+            if dev.platform.backend == "metal" {
+                let gpu_names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                assert_eq!(
+                    gpu_names,
+                    [want_name],
+                    "metal plan {tune:?} q={queries} bf16={q_bf16}: {gpu_names:?}"
+                );
+            }
+            let case = format!("{tune:?} r={rows} p={prev} w={width} q={queries} rms={rms_last}");
+            let want = want[0].floats().unwrap();
+            check_run(plan, &settings, &qv, &inputs, want, q_bf16, &case);
         }
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        if dev.platform.backend == "metal" {
-            let gpu_names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            assert_eq!(
-                gpu_names,
-                [want_name],
-                "metal plan q={queries} bf16={q_bf16}: {gpu_names:?}"
-            );
-        }
-        let mut runner = open(plan, &settings).unwrap();
-        runner.load(0, qv.view()).unwrap();
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap().remove(0);
-        let got_vals = got.floats().unwrap();
-        assert!(
-            got_vals.iter().all(|v| v.is_finite()),
-            "nonfinite output r={rows} p={prev} w={width} q={queries} rms={rms_last} bf16={q_bf16}"
-        );
-        let diff = max_abs_diff(got_vals, want[0].floats().unwrap());
-        let tol = if q_bf16 { 5e-2 } else { 1e-4 };
-        assert!(
-            diff < tol,
-            "r={rows} p={prev} w={width} q={queries} rms={rms_last} bf16={q_bf16}: {diff:e}"
-        );
     }
+}
+
+fn check_run(
+    plan: tessera_lower::Plan,
+    settings: &tessera_lower::Settings,
+    qv: &Tensor,
+    inputs: &[Tensor],
+    want: &[f32],
+    q_bf16: bool,
+    case: &str,
+) {
+    let mut runner = open(plan, settings).unwrap();
+    runner.load(0, qv.view()).unwrap();
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let got = runner.run(&views).unwrap().remove(0);
+    let got_vals = got.floats().unwrap();
+    assert!(
+        got_vals.iter().all(|v| v.is_finite()),
+        "nonfinite output {case}"
+    );
+    let diff = max_abs_diff(got_vals, want);
+    let tol = if q_bf16 { 5e-2 } else { 1e-4 };
+    assert!(diff < tol, "{case}: {diff:e}");
 }
 
 fn can_run_attn_res(dev: &Device) -> bool {

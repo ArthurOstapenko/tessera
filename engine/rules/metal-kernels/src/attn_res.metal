@@ -1,20 +1,26 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#ifndef AR_WARPS
+#define AR_WARPS 9u
+#endif
+#ifndef AR_TRIPS
+#define AR_TRIPS 2u
+#endif
+
 template <uint NQ>
 static inline void attn_res_softmax(
-    threadgroup const float (&red)[9][32][NQ],
+    threadgroup const float (&red)[AR_WARPS][32][NQ],
     uint depth,
     float scale,
     thread float (&wt)[NQ][32]) {
-    constexpr uint WARPS = 9u;
     float scores[NQ][32];
     for (uint d = 0u; d < depth; d++) {
         #pragma unroll
         for (uint q = 0u; q < NQ; q++) {
             float tot = 0.0f;
             #pragma unroll
-            for (uint w = 0u; w < WARPS; w++) tot += red[w][d][q];
+            for (uint w = 0u; w < AR_WARPS; w++) tot += red[w][d][q];
             scores[q][d] = tot * scale;
         }
     }
@@ -46,13 +52,12 @@ static inline void attn_res_body(
     uint flags,
     uint tg,
     uint tid,
-    threadgroup float (&red)[9][32][NQ],
-    threadgroup float (&rms_red)[9]) {
+    threadgroup float (&red)[AR_WARPS][32][NQ],
+    threadgroup float (&rms_red)[AR_WARPS]) {
     uint row = tg;
     if (row >= rows) return;
-    constexpr uint WARPS = 9u;
-    constexpr uint TH = 288u;
-    constexpr uint TRIPS = 2u;
+    constexpr uint TH = AR_WARPS * 32u;
+    constexpr uint TRIPS = AR_TRIPS;
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
     bool rms_last = (flags & 1u) != 0u;
@@ -83,7 +88,7 @@ static inline void attn_res_body(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float tot_sq = 0.0f;
             #pragma unroll
-            for (uint w = 0u; w < WARPS; w++) tot_sq += rms_red[w];
+            for (uint w = 0u; w < AR_WARPS; w++) tot_sq += rms_red[w];
             float inv_rms = rsqrt(tot_sq / float(width) + eps);
             #pragma unroll
             for (uint t = 0u; t < TRIPS; t++) {
@@ -194,7 +199,7 @@ static inline void attn_res_body(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tot_sq = 0.0f;
         #pragma unroll
-        for (uint w = 0u; w < WARPS; w++) tot_sq += rms_red[w];
+        for (uint w = 0u; w < AR_WARPS; w++) tot_sq += rms_red[w];
         inv_rms = rsqrt(tot_sq / float(width) + eps);
     }
 
@@ -276,8 +281,8 @@ kernel void attn_res_metal_n1(
     constant uint &flags [[buffer(9)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float red[9][32][1];
-    threadgroup float rms_red[9];
+    threadgroup float red[AR_WARPS][32][1];
+    threadgroup float rms_red[AR_WARPS];
     attn_res_body<1u>(
         joined, partial, query, out, rows, prev, width, eps, scale, flags, tg, tid, red, rms_red);
 }
@@ -296,8 +301,8 @@ kernel void attn_res_metal_n3(
     constant uint &flags [[buffer(9)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float red[9][32][3];
-    threadgroup float rms_red[9];
+    threadgroup float red[AR_WARPS][32][3];
+    threadgroup float rms_red[AR_WARPS];
     attn_res_body<3u>(
         joined, partial, query, out, rows, prev, width, eps, scale, flags, tg, tid, red, rms_red);
 }

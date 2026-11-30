@@ -4,14 +4,32 @@
 
 using namespace tessera;
 
+#ifndef AR_WARPS
+#define AR_WARPS 9u
+#endif
+#ifndef AR_REG_CACHE
+#define AR_REG_CACHE 3u
+#endif
+#ifndef AR_TRIPS
+#define AR_TRIPS 2u
+#endif
+
+#if defined(TESSERA_CUDA) && defined(AR_MIN_GROUPS)
+#define AR_BOUNDS_N1 __launch_bounds__(AR_WARPS * 32u, AR_MIN_GROUPS)
+#define AR_BOUNDS_N3 __launch_bounds__(AR_WARPS * 32u, AR_MIN_GROUPS)
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
+#define AR_BOUNDS_N1 __launch_bounds__(AR_WARPS * 32u)
+#define AR_BOUNDS_N3 __launch_bounds__(AR_WARPS * 32u, 3)
+#else
+#define AR_BOUNDS_N1 __launch_bounds__(AR_WARPS * 32u)
+#define AR_BOUNDS_N3 __launch_bounds__(AR_WARPS * 32u)
+#endif
+
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 namespace {
 
-constexpr u32 AR_WARPS = 9u;
-constexpr u32 AR_TH = 288u;
-constexpr u32 AR_TRIPS = 2u;
-constexpr u32 AR_REG_CACHE = 3u;
+constexpr u32 AR_TH = AR_WARPS * 32u;
 
 TESSERA_FN float ar_wave_sum(float v) {
 #pragma unroll
@@ -307,19 +325,13 @@ TESSERA_FN void attn_res_run(const float* joined, const float* partial, const fl
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(288) void attn_res_n1(
+extern "C" __global__ AR_BOUNDS_N1 void attn_res_n1(
     const float* joined, const float* partial, const float* query, float* out, u32 rows, u32 prev,
     u32 width, float eps, float scale, u32 flags) {
     attn_res_run<1u>(joined, partial, query, out, rows, prev, width, eps, scale, flags);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
-#define AR_N3_LAUNCH_BOUNDS __launch_bounds__(288, 3)
-#else
-#define AR_N3_LAUNCH_BOUNDS __launch_bounds__(288)
-#endif
-
-extern "C" __global__ AR_N3_LAUNCH_BOUNDS void attn_res_n3(
+extern "C" __global__ AR_BOUNDS_N3 void attn_res_n3(
     const float* joined, const float* partial, const float* query, float* out, u32 rows, u32 prev,
     u32 width, float eps, float scale, u32 flags) {
     attn_res_run<3u>(joined, partial, query, out, rows, prev, width, eps, scale, flags);

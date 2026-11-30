@@ -144,15 +144,6 @@ pub fn module_text(m: &'static Module) -> &'static str {
     })
 }
 
-/// One entry of a registered kernel file.
-pub fn module_source(m: &'static Module, entry: &'static str) -> tessera_lower::Source {
-    let text = module_text(m);
-    match gpu_backend(m) {
-        Backend::Cuda => tessera_lower::Source::cuda(text, entry),
-        _ => tessera_lower::Source::rocm(text, entry),
-    }
-}
-
 fn gpu_backend(m: &Module) -> Backend {
     match m.backend() {
         Some(tessera_lower::Backend::Cuda) => Backend::Cuda,
