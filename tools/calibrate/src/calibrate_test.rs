@@ -75,6 +75,7 @@ fn grid_reaches_rules() {
         "cpu_group_index",
         "fast_top_k",
         "picked_trellis",
+        "picked_trellis_prefill",
         "picked_trellis_metal",
         "picked_bf16",
         "rocm_gemv",

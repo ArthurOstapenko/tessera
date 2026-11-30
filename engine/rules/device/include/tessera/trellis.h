@@ -103,21 +103,43 @@ TESSERA_FN void blk_store(const u32 reg[8], u32 tid, u32* smem) {
 
 #if defined(TESSERA_CUDA)
 
-// Rounds two f16 values to E4M3, saturated at 448.
+// Rounds two codebook f16 values to E4M3 without SM89 PTX.
+TESSERA_FN u32 narrow_f16x2_e4m3_sw(u32 h) {
+    u32 norm = (h + 0x003F003Fu + ((h >> 7u) & 0x00010001u)) & 0xFF80FF80u;
+    u32 mag = h & 0x7FFF7FFFu, ge = (mag + 0x5C005C00u) & 0x80008000u;
+    if (ge == 0x80008000u) return norm;
+    u32 sub;
+    asm("{.reg .b32 t; add.rn.f16x2 t, %1, %2; sub.rn.f16x2 %0, t, %2;}"
+        : "=r"(sub)
+        : "r"(mag), "r"(0x40004000u));
+    sub |= (h & 0x80008000u);
+    u32 mask = ge | (ge - (ge >> 15u));
+    return (norm & mask) | (sub & ~mask);
+}
+
+// Rounds two codebook f16 values to E4M3.
 TESSERA_FN u32 narrow_f16x2_e4m3(u32 h) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     u32 out;
     asm("{.reg .b16 q; cvt.rn.satfinite.e4m3x2.f16x2 q, %1; cvt.rn.f16x2.e4m3x2 %0, q;}"
         : "=r"(out)
         : "r"(h));
     return out;
+#else
+    return narrow_f16x2_e4m3_sw(h);
+#endif
 }
 
 TESSERA_FN u8 f32_to_e4m3(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     u16 out;
     asm("{.reg .b16 tmp; cvt.rn.satfinite.e4m3x2.f32 tmp, %1, %1; mov.b16 %0, tmp;}"
         : "=h"(out)
         : "f"(v));
     return static_cast<u8>(out & 0xFFu);
+#else
+    return prim::to_e4m3(v);
+#endif
 }
 
 TESSERA_FN u32 shf_l(u32 lo, u32 hi, u32 shift) {
@@ -205,8 +227,16 @@ TESSERA_FN u32 narrow_pair_e4m3(u32 h) {
     return narrow_f16x2_e4m3(h);
 }
 
+TESSERA_FN float narrow_f32_sw(float v) {
+    return prim::from_e4m3(prim::to_e4m3(f16_to_f32(f32x2_to_f16x2(v, v) & 0xFFFFu)));
+}
+
 TESSERA_FN float narrow_f32(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     return f16_to_f32(narrow_f16x2_e4m3(f32x2_to_f16x2(v, v)) & 0xFFFFu);
+#else
+    return narrow_f32_sw(v);
+#endif
 }
 
 #elif defined(TESSERA_HIP)
