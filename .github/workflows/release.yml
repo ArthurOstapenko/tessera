@@ -138,6 +138,7 @@ jobs:
           # The manylinux container needs the commit for `tesserax --version`.
           docker-options: -e TESSERA_COMMIT
           rust-toolchain: 1.99.1
+          sccache: true
           args: --release --out dist ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
       - name: Take the binary out of the wheel
         run: |
