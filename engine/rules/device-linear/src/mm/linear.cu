@@ -12,7 +12,7 @@
 #define MM_BF16_SK_BLK 4
 #endif
 #ifndef MM_MX_R8_BLK
-#define MM_MX_R8_BLK 5
+#define MM_MX_R8_BLK 6
 #endif
 #ifndef MM_MX_R8_SK_BLK
 #define MM_MX_R8_SK_BLK 5
@@ -107,7 +107,7 @@ extern "C" __global__ __launch_bounds__(128, MM_BF16_SK_BLK) void tessera_mm_bf1
 }
 
 union alignas(16) fg_mx_smem {
-    u32 sw[16][72];
+    u32 sw[2][16][68];
     float red[4][32][17];
 };
 
@@ -131,22 +131,18 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
     float acc[NT][4];
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
+    u32 warp_off = warp * 66u;
+    u32 odd_g = ((k >> 8) & 1u) & (g & 1u);
     u64 off0 = u64(ch0) * 264ull;
     uint4 cur0 = fg_ld_nc4(w + ((base01 + off0) & ~15ull) + (col16 << 4));
     uint4 cur1 = fg_ld_nc4(w + ((base23 + off0) & ~15ull) + (col16 << 4));
     uint4 cur2;
     if (lane < 4u) cur2 = fg_ld_nc4(w + ((base_t + off0) & ~15ull) + 256u);
-    const u32* sw0 = sm.sw[g];
-    const u32* sw1 = sm.sw[g + 8u];
-    const u8* sb0 = reinterpret_cast<const u8*>(sw0);
-    const u8* sb1 = reinterpret_cast<const u8*>(sw1);
-    u32 warp_off = warp * 66u;
-    u32 odd_g = ((k >> 8) & 1u) & (g & 1u);
     for (u32 ch = ch0; ch < ch1; ch++) {
-        if (ch > ch0) prim::block_sync();
-        *reinterpret_cast<uint4*>(&sm.sw[r_base + h_row][col16 << 2]) = cur0;
-        *reinterpret_cast<uint4*>(&sm.sw[r_base + 2u + h_row][col16 << 2]) = cur1;
-        if (lane < 4u) *reinterpret_cast<uint4*>(&sm.sw[r_base + lane][64u]) = cur2;
+        u32 buf = (ch - ch0) & 1u;
+        *reinterpret_cast<uint4*>(&sm.sw[buf][r_base + h_row][col16 << 2]) = cur0;
+        *reinterpret_cast<uint4*>(&sm.sw[buf][r_base + 2u + h_row][col16 << 2]) = cur1;
+        if (lane < 4u) *reinterpret_cast<uint4*>(&sm.sw[buf][r_base + lane][64u]) = cur2;
         prim::block_sync();
         if (ch + 1u < ch1) {
             u64 next_off = u64(ch + 1u) * 264ull;
@@ -154,6 +150,10 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
             cur1 = fg_ld_nc4(w + ((base23 + next_off) & ~15ull) + (col16 << 4));
             if (lane < 4u) cur2 = fg_ld_nc4(w + ((base_t + next_off) & ~15ull) + 256u);
         }
+        const u32* sw0 = sm.sw[buf][g];
+        const u32* sw1 = sm.sw[buf][g + 8u];
+        const u8* sb0 = reinterpret_cast<const u8*>(sw0);
+        const u8* sb1 = reinterpret_cast<const u8*>(sw1);
         u32 row_shift = (odd_g ^ (ch & 1u)) << 3u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #pragma unroll
