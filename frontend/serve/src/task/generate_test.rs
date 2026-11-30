@@ -27,6 +27,10 @@ fn flags_pick_entries() {
     assert!(o.flag("--kv-dtype", "bogus".into()).is_none());
     o.flag("--kv-dtype", "fp8".into()).unwrap();
     assert_eq!(o.kv_dtype.as_deref(), Some("fp8"));
+    assert!(flags().contains("--head-dtype"));
+    assert!(o.flag("--head-dtype", "bogus".into()).is_none());
+    o.flag("--head-dtype", "int4_g32".into()).unwrap();
+    assert_eq!(o.head_dtype.as_deref(), Some("int4_g32"));
     let base = Pins::all(BF16_FORM).pin("*.down", BF16_FORM);
     o.lower = Some(Recipe {
         pins: Pins::all(F32_FORM).kept(BF16_FORM),

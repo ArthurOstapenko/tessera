@@ -62,6 +62,10 @@
           "takes": true
         },
         {
+          "flag": "--head-dtype",
+          "takes": true
+        },
+        {
           "flag": "--dtype",
           "takes": true
         },

@@ -578,16 +578,19 @@ fn serve(mut batch: Batch, jobs: &mut Feed<Job>, seat: &Seated) -> Result<Parked
     }
 }
 
-/// Repacks dense target weights when `--weight-dtype` is given.
+/// Repacks target weights and head for dtype overrides.
 pub(super) fn repack_target(
     load: &Load,
-    bundle: tessera_bundle::Bundle,
+    mut bundle: tessera_bundle::Bundle,
 ) -> Result<tessera_bundle::Bundle, String> {
-    match load.given("--weight-dtype") {
-        Some(form) => tessera_bundle::repack_bundle(bundle, form, load.options.ranks.count())
-            .map_err(|e| e.to_string()),
-        None => Ok(bundle),
+    let ranks = load.options.ranks.count();
+    if let Some(form) = load.given("--weight-dtype") {
+        bundle = tessera_bundle::repack_bundle(bundle, form, ranks).map_err(|e| e.to_string())?;
     }
+    if let Some(form) = load.options.head_dtype.as_deref() {
+        bundle = tessera_bundle::repack_head(bundle, form, ranks).map_err(|e| e.to_string())?;
+    }
+    Ok(bundle)
 }
 
 /// Model config overrides with any `--vision-path` or `TESSERA_VISION_PATH`.

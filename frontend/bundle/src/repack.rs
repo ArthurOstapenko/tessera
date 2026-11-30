@@ -163,18 +163,14 @@ fn keep_float(path: &[PathSeg]) -> bool {
     matches!(path.last(), Some(PathSeg::Field(f)) if f == "router")
 }
 
-/// Repacks eligible float 2D weights of `bundle` into `form`.
-pub fn repack_bundle(
+/// Repacks matching float 2D weights of `bundle` into `target`.
+fn repack_matching(
     mut bundle: crate::Bundle,
-    form: &str,
+    target: Repack,
     ranks: usize,
+    select: impl Fn(usize, &[PathSeg]) -> bool,
 ) -> Result<crate::Bundle, Failure> {
-    let target = match form {
-        "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable")?,
-        other => return Err(format!("unsupported --weight-dtype `{other}` (use mxfp8)").into()),
-    };
     let ranks = ranks.max(1);
-    let matmuls = bundle.graph.matmul_weights();
     let mut pins = bundle
         .pins
         .unwrap_or_else(|| Pins::all(tessera_engine::form::BF16_FORM));
@@ -187,10 +183,9 @@ pub fn repack_bundle(
             }
         }
         let src = pins.form(&w.path);
-        let upgrade = matmuls[idx]
+        let upgrade = select(idx, &w.path)
             && matches!(src.name(), "bf16" | "f32" | "f16")
             && src.name() != target.form.name()
-            && !keep_float(&w.path)
             && fixed_2d(&bundle.graph, &w.ty.shape.0).is_some_and(|[r, c]| {
                 target.fits([r, c]) && r.is_multiple_of(target.align[0] * ranks)
             });
@@ -218,6 +213,49 @@ pub fn repack_bundle(
     };
     bundle.pins = Some(pins);
     Ok(bundle)
+}
+
+/// Repacks eligible float 2D weights of `bundle` into `form`.
+pub fn repack_bundle(
+    bundle: crate::Bundle,
+    form: &str,
+    ranks: usize,
+) -> Result<crate::Bundle, Failure> {
+    let target = match form {
+        "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable")?,
+        other => return Err(format!("unsupported --weight-dtype `{other}` (use mxfp8)").into()),
+    };
+    let matmuls = bundle.graph.matmul_weights();
+    repack_matching(bundle, target, ranks, |idx, path| {
+        matmuls[idx] && !keep_float(path)
+    })
+}
+
+/// Repacks an untied float `head` projection of `bundle` into `form`.
+pub fn repack_head(
+    bundle: crate::Bundle,
+    form: &str,
+    ranks: usize,
+) -> Result<crate::Bundle, Failure> {
+    let target = match form {
+        "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable")?,
+        "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable")?,
+        other => {
+            let loaded = named(other)
+                .filter(|f| f.packs())
+                .ok_or_else(|| format!("unsupported --head-dtype `{other}`"))?;
+            Repack {
+                form: loaded,
+                align: [1, loaded.align().max(1)],
+            }
+        }
+    };
+    repack_matching(
+        bundle,
+        target,
+        ranks,
+        |_, path| matches!(path, [PathSeg::Field(f)] if f == "head"),
+    )
 }
 
 /// Source view for row-parallel unpacking into f32 batches.
