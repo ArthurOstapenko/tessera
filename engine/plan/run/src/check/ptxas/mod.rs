@@ -93,32 +93,48 @@ pub(super) fn resolve_ptxas(cfg: &CheckConfig) -> Result<Option<PathBuf>, Error>
     Ok(found)
 }
 
-/// Locates `ptxas` on `PATH` or under standard CUDA directories.
+/// The `ptxas` version triple named by a `--version` log line.
+fn parse_release(text: &str) -> Option<(u32, u32, u32)> {
+    let after = text.split_once("release ")?;
+    let mut numbers = after
+        .1
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse::<u32>().ok());
+    let (major, minor) = (numbers.next()?, numbers.next().unwrap_or(0));
+    Some((major, minor, numbers.next().unwrap_or(0)))
+}
+
+/// The version of `ptxas` at `path`, or none.
+fn ptxas_version(ptxas: &Path) -> Option<(u32, u32, u32)> {
+    let out = Command::new(ptxas).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_release(&String::from_utf8_lossy(&out.stdout))
+}
+
 pub(super) fn find_ptxas() -> Option<PathBuf> {
-    if Command::new("ptxas")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
-        return Some(PathBuf::from("ptxas"));
+    let mut candidates = vec![PathBuf::from("ptxas")];
+    let mut roots: Vec<PathBuf> = vec![PathBuf::from("/usr/local/cuda/bin/ptxas")];
+    if let Ok(entries) = std::fs::read_dir("/usr/local") {
+        roots.extend(
+            entries
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("cuda-"))
+                })
+                .map(|e| e.path().join("bin/ptxas")),
+        );
     }
-    let direct = PathBuf::from("/usr/local/cuda/bin/ptxas");
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let mut versions: Vec<PathBuf> = std::fs::read_dir("/usr/local")
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with("cuda-"))
-        })
-        .map(|e| e.path().join("bin/ptxas"))
-        .filter(|p| p.is_file())
-        .collect();
-    versions.sort();
-    versions.pop()
+    candidates.extend(roots.into_iter().filter(|p| p.is_file()));
+    // Old PATH ptxas (CUDA 11) rejects current PTX. Newest wins.
+    candidates
+        .into_iter()
+        .filter_map(|p| ptxas_version(&p).map(|v| (v, p)))
+        .max_by_key(|(v, _)| *v)
+        .map(|(_, p)| p)
 }
 
 pub(super) struct TempDir(pub(super) PathBuf);
@@ -179,10 +195,19 @@ pub(super) fn run_ptxas(
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(format!(
-            "ptxas ({sm_arch}) failed: {}",
-            format!("{stderr}{stdout}").trim()
-        ));
+        let log = format!("{stderr}{stdout}").trim().to_owned();
+        if log.is_empty() {
+            // No output on failure means ptxas crashed or was killed.
+            let status = match output.status.code() {
+                Some(code) => format!("exit {code}"),
+                None => "signal".into(),
+            };
+            return Err(format!(
+                "ptxas ({sm_arch}) died with {status} and no output; \
+                 it likely crashed or ran out of memory"
+            ));
+        }
+        return Err(format!("ptxas ({sm_arch}) failed: {log}"));
     }
     Ok(parse_ptxas(&stderr))
 }

@@ -60,9 +60,7 @@ static __device__ __forceinline__ u16 fg_u16_at(const u32* s, u32 byte_off) {
 }
 
 static __device__ __forceinline__ u32 fg_e4m3_f16(u16 q) {
-    u32 h;
-    asm("{.reg .b16 t; mov.b16 t, %1; cvt.rn.f16x2.e4m3x2 %0, t;}" : "=r"(h) : "h"(q));
-    return h;
+    return mma::e4m3x2_to_f16x2(q);
 }
 
 // Streaming BF16 Tensor-Core small-batch matmul.

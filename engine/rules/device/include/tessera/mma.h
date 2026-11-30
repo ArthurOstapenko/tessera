@@ -48,10 +48,24 @@ TESSERA_FN u32 f32x2_to_f16x2(float lo, float hi) {
     return packed;
 }
 
-TESSERA_FN float2 e4m3x2_to_f32x2(u32 packed) {
+TESSERA_FN u32 e4m3x2_to_f16x2(u16 q) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     u32 h;
-    u16 q = static_cast<u16>(packed);
     asm("{.reg .b16 tmp; mov.b16 tmp, %1; cvt.rn.f16x2.e4m3x2 %0, tmp;}" : "=r"(h) : "h"(q));
+    return h;
+#else
+    u32 p, h, out;
+    asm("prmt.b32 %0, %1, 0, 0x4140;" : "=r"(p) : "r"(u32(q)));
+    h = ((p << 8u) & 0x80008000u) | ((p << 7u) & 0x3F803F80u);
+    u32 nan = ((p & 0x007F007Fu) + 0x00010001u) & 0x00800080u;
+    h |= ((nan << 7u) - nan) << 1u;
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(h), "r"(0x5C005C00u));
+    return out;
+#endif
+}
+
+TESSERA_FN float2 e4m3x2_to_f32x2(u32 packed) {
+    u32 h = e4m3x2_to_f16x2(static_cast<u16>(packed));
     return make_float2(f16_to_f32(h & 0xFFFFu), f16_to_f32(h >> 16u));
 }
 

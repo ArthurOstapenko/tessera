@@ -98,10 +98,8 @@ static __device__ __forceinline__ float fg_mxfp8_dot(float acc, const u32* sm_u3
     u32 eb = sm_u8[b_off];
     float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb << 23));
     u32 qw = fg_unaligned_u32(sm_u32, b_off + 1u + ((lane & 7u) << 2));
-    u32 h0, h1;
-    u16 q0 = static_cast<u16>(qw), q1 = static_cast<u16>(qw >> 16);
-    asm("{.reg .b16 t; mov.b16 t, %1; cvt.rn.f16x2.e4m3x2 %0, t;}" : "=r"(h0) : "h"(q0));
-    asm("{.reg .b16 t; mov.b16 t, %1; cvt.rn.f16x2.e4m3x2 %0, t;}" : "=r"(h1) : "h"(q1));
+    u32 h0 = mma::e4m3x2_to_f16x2(static_cast<u16>(qw));
+    u32 h1 = mma::e4m3x2_to_f16x2(static_cast<u16>(qw >> 16));
     return fmaf(sc, fg_dot4(h0, h1, xq), acc);
 }
 

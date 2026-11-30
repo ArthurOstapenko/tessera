@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::{Asked, Platform, backend_of, rows};
-use tessera_lower::form::BF16_FORM;
+use tessera_lower::form::{BF16_FORM, FP8_FORM, named};
 use tessera_lower::{Device, Pins, lower};
 use tessera_models::decoder::{Config, Moe, Swiglu, stepper};
 use tessera_models::mla;
@@ -44,9 +44,39 @@ fn planned(backend: Backend) -> BTreeMap<String, BTreeSet<String>> {
         stepper::<Norm, Moe>(&Config::qwen3_moe_small()),
         mla::stepper::<mla::RotatedMoe>(&mla::Config::glm53_small()),
     ];
-    let pins = [Pins::default(), Pins::all(BF16_FORM).activations(BF16_FORM)];
+    // MXFP8 weights and FP8 KV cover the e4m3 kernels.
+    let mxfp8 = Pins::all(named("mxfp8").unwrap())
+        .pin("embed", BF16_FORM)
+        .pin("head", BF16_FORM)
+        .pin("*.norm", BF16_FORM)
+        .pin("*.q_norm", BF16_FORM)
+        .pin("*.kv_norm", BF16_FORM)
+        .pin("*.k_norm", BF16_FORM)
+        .pin("*.k_bias", BF16_FORM)
+        .pin("*.mlp_norm.*", BF16_FORM)
+        .pin("norm", BF16_FORM)
+        .pin("*.router", BF16_FORM)
+        .pin("*.router_bias", BF16_FORM)
+        .pin("*.weights", BF16_FORM);
+    let pins = [
+        Pins::default(),
+        Pins::all(BF16_FORM).activations(BF16_FORM),
+        mxfp8,
+        Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM),
+    ];
+    // bf16 and 8-bit forms need sm_80. Older arches use F32.
+    let arch_pins = |arch: &str| {
+        // 75 means sm_7.5: the number is major plus minor digits.
+        let num = arch.trim_start_matches("sm_").parse::<u32>().unwrap_or(0);
+        if num >= 80 {
+            pins.to_vec()
+        } else {
+            vec![Pins::default()]
+        }
+    };
     let mut texts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for platform in platforms(backend) {
+        let pins = arch_pins(&platform.arch);
         for (g, pins) in graphs.iter().flat_map(|g| pins.iter().map(move |p| (g, p))) {
             let device = Device::guess(&host())
                 .on(platform.clone())
@@ -141,12 +171,12 @@ fn cuda_kernels_compile() {
         if !known(version) {
             return words("true");
         }
-        // The runner's spelling: compute_XY, with `a` from Blackwell on.
+        // Compile to CUBIN so ptxas validates target instructions.
         let major: u32 = version[..version.len() - 1].parse().unwrap();
         let suffix = if major >= 12 { "a" } else { "" };
-        let mut args = words("nvcc --std=c++17 --diag-suppress=177 -ptx -o /dev/null");
+        let mut args = words("nvcc --std=c++17 --diag-suppress=177 -cubin -o /dev/null");
         args.extend([
-            format!("--gpu-architecture=compute_{version}{suffix}"),
+            format!("--gpu-architecture=sm_{version}{suffix}"),
             file.into(),
         ]);
         args

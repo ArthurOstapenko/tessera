@@ -106,6 +106,7 @@ fn arch_spec(major: u32, minor: u32) -> (Option<&'static str>, usize, f64, usize
         (12, 0) => (None, 170, 1792e9, 99 * 1024, false),
         (10, _) => (None, 148, 8000e9, 227 * 1024, false),
         (9, _) => (None, 132, 3350e9, 227 * 1024, false),
+        (8, 6) => (None, 82, 936e9, 99 * 1024, false),
         (8, 0) => (None, 108, 2039e9, 163 * 1024, false),
         _ => (None, 48, 273e9, 99 * 1024, false),
     }

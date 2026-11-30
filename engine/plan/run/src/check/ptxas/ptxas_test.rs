@@ -1,4 +1,4 @@
-use super::{PtxStats, TempDir, find_ptxas, parse_ptxas, ptx_entries};
+use super::{PtxStats, TempDir, find_ptxas, parse_ptxas, parse_release, ptx_entries};
 use crate::check::{CheckConfig, check_source, eval_entry};
 use std::collections::HashMap;
 
@@ -91,4 +91,14 @@ fn checks_spills_with_ptxas() {
 fn lists_entries() {
     let ptx = ".visible .entry alpha(\n)\n.entry beta (\n)\n";
     assert_eq!(ptx_entries(ptx), vec!["alpha", "beta"]);
+}
+
+#[test]
+fn parses_release_versions() {
+    assert_eq!(
+        parse_release("ptxas: Cuda compilation tools, release 12.8.93, V12.8.93"),
+        Some((12, 8, 93))
+    );
+    assert_eq!(parse_release("release 11.5"), Some((11, 5, 0)));
+    assert_eq!(parse_release("no release line"), None);
 }

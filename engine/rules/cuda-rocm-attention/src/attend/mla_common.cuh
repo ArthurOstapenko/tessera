@@ -13,9 +13,7 @@ static __device__ __forceinline__ void attn_fma4(float4& s, const float* p, floa
 }
 
 static __device__ __forceinline__ u32 attn_e4m3_f16x2(u16 q) {
-    u32 h;
-    asm("{.reg .b16 t; mov.b16 t, %1; cvt.rn.f16x2.e4m3x2 %0, t;}" : "=r"(h) : "h"(q));
-    return h;
+    return mma::e4m3x2_to_f16x2(q);
 }
 
 static __device__ __forceinline__ void attn_unpack_fp8(uint4 r, u32* d) {

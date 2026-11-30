@@ -37,7 +37,11 @@ fn checks_platform_and_config() {
     let p120 = target_platform("sm_120").unwrap();
     assert_eq!((p120.arch.as_str(), p120.integrated), ("sm_120", false));
     assert!(p120.tabled() && p120.limits.pdl);
+    let p86 = target_platform("sm_86").unwrap();
+    assert_eq!((p86.arch.as_str(), p86.integrated), ("sm_86", false));
+    assert!(p86.tabled() && p86.bf16_tile().is_some() && !p86.limits.pdl);
     assert_eq!(sm_target("sm_121").unwrap(), "sm_121a");
+    assert_eq!(sm_target("sm_86").unwrap(), "sm_86");
     assert_eq!(sm_target("sm_89").unwrap(), "sm_89");
     assert!(sm_target("sm_12é").is_err());
 
