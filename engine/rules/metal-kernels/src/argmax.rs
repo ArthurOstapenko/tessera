@@ -18,6 +18,5 @@ tessera_lower::kernel_module! {
         parts: 256,
     }),
     groups = 64,
-    bf16 = false,
     guess = UNPROVEN,
 }

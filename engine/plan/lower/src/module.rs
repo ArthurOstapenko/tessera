@@ -22,6 +22,8 @@ pub struct Define {
     pub over: Option<usize>,
     /// Recipes may set the value.
     pub knob: bool,
+    /// The base's own code reads the value.
+    pub need: bool,
 }
 
 /// Where `name` is in `defines`.
@@ -47,6 +49,16 @@ pub const fn over<const N: usize>(mut defines: [Define; N], overs: &[Over]) -> [
         let slot = at(&defines, name);
         assert!(defines[slot].base != value, "{}", same);
         defines[slot].over = Some(value);
+        i += 1;
+    }
+    defines
+}
+
+/// `defines` with each of `names` marked as needed.
+pub const fn need<const N: usize>(mut defines: [Define; N], names: &[&str]) -> [Define; N] {
+    let mut i = 0;
+    while i < names.len() {
+        defines[at(&defines, names[i])].need = true;
         i += 1;
     }
     defines
@@ -330,9 +342,12 @@ pub fn faults() -> Vec<String> {
             out.push(format!("{key} has two {} files", backend.name()));
         }
         for d in m.defines {
+            let file = m.file;
             if d.over.is_some() && !m.uses(d.define) {
-                let file = m.file;
                 out.push(format!("{}: {file} sets {}, unread", m.krate, d.define));
+            }
+            if d.need && !m.uses(d.define) {
+                out.push(format!("{}: {file} must read {}", m.krate, d.define));
             }
         }
         seen.push((key, backend));
@@ -371,7 +386,18 @@ macro_rules! kernel_base {
         true
     };
     (
+        abstract $abstract:tt
+        concrete $concrete:tt
+    ) => {
+        $crate::kernel_base! {
+            abstract $abstract
+            default {}
+            concrete $concrete
+        }
+    };
+    (
         abstract { $($aname:ident : $aty:ty),* $(,)? }
+        default { $($dname:ident : $dty:ty = $dbase:expr ;)* }
         concrete { $($cname:ident : $define:ident = $default:expr $(, knob $range:expr)? ;)* }
     ) => {
         const _: () = {
@@ -409,6 +435,7 @@ macro_rules! kernel_base {
                 base: $default,
                 over: None,
                 knob: $crate::kernel_base!(@knob $($range)?),
+                need: false,
             },
         )*];
 
@@ -417,6 +444,7 @@ macro_rules! kernel_base {
         pub struct Port {
             pub module: &'static $crate::module::Module,
             $(pub $aname: $aty,)*
+            $(pub $dname: $dty,)*
             pub defines: [$crate::module::Define; COUNT],
         }
 
@@ -424,6 +452,7 @@ macro_rules! kernel_base {
         pub struct Builder {
             module: &'static $crate::module::Module,
             $($aname: Option<$aty>,)*
+            $($dname: $dty,)*
             defines: [$crate::module::Define; COUNT],
         }
 
@@ -432,9 +461,22 @@ macro_rules! kernel_base {
                 Self {
                     module,
                     $($aname: None,)*
+                    $($dname: $dbase,)*
                     defines: DEFINES,
                 }
             }
+
+            $(
+                pub const fn $dname(mut self, value: $dty) -> Self {
+                    const BASE: $dty = $dbase;
+                    assert!(
+                        !matches!(&value, &BASE),
+                        concat!("`", stringify!($dname), "` repeats the base value"),
+                    );
+                    self.$dname = value;
+                    self
+                }
+            )*
 
             $(
                 pub const fn $aname(mut self, value: $aty) -> Self {
@@ -449,15 +491,19 @@ macro_rules! kernel_base {
                 self
             }
 
+            /// Marks each define `required` names for these values.
             pub const fn build(self) -> Port {
-                Port {
+                let mut port = Port {
                     module: self.module,
                     $($aname: match self.$aname {
                         Some(value) => value,
                         None => panic!(concat!("no value for `", stringify!($aname), "`")),
                     },)*
+                    $($dname: self.$dname,)*
                     defines: self.defines,
-                }
+                };
+                port.defines = $crate::module::need(port.defines, required(&port));
+                port
             }
         }
 

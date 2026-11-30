@@ -31,6 +31,11 @@ tessera_lower::kernel_base! {
     }
 }
 
+/// The launch shape comes from the lane group count.
+const fn required(_: &Port) -> &'static [&'static str] {
+    &["warps"]
+}
+
 /// Lane groups in one thread group.
 fn groups(tune: Tune) -> usize {
     const WARPS: usize = tessera_lower::module::at(&DEFINES, "warps");

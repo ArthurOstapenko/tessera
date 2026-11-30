@@ -658,7 +658,7 @@ const PART_MAX: usize = 64;
 const LANES: usize = 32;
 
 /// One entry in a backend kernel file.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Entry {
     pub name: &'static str,
     pub entry: &'static str,
@@ -700,7 +700,7 @@ impl Entry {
 }
 
 /// Small `k` top-k entries beside the argmax entries.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Top {
     pub small: Entry,
     pub select: Entry,
@@ -711,17 +711,29 @@ pub struct Top {
     pub parts: usize,
 }
 
+/// An entry without its own size reads the thread count.
+const fn required(port: &Port) -> &'static [&'static str] {
+    let top = match &port.top {
+        Some(top) => top.small.size.is_none() || top.select.size.is_none(),
+        None => false,
+    };
+    let bare = port.row.size.is_none() || port.part.size.is_none() || port.fin.size.is_none();
+    if bare || top { &["threads"] } else { &[] }
+}
+
 tessera_lower::kernel_base! {
     abstract {
         row: Entry,
         part: Entry,
         fin: Entry,
-        top: Option<Top>,
         // Groups a split launch aims to fill.
         groups: usize,
-        // Entries take bf16 logits and a form flag.
-        bf16: bool,
         guess: f64,
+    }
+    default {
+        top: Option<Top> = None;
+        // Entries take bf16 logits and a form flag.
+        bf16: bool = false;
     }
     concrete {
         // Threads in a group of an unsized entry.

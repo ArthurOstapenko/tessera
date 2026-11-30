@@ -10,7 +10,6 @@ tessera_lower::kernel_module! {
     row = Entry::new("rocm_argmax_row", "rocm_argmax_row"),
     part = Entry::new("rocm_argmax_part", "rocm_argmax_part"),
     fin = Entry::new("rocm_argmax_fin", "rocm_argmax_fin"),
-    top = None,
     groups = 80,
     bf16 = true,
     guess = GUESS * 0.25,
