@@ -294,6 +294,10 @@ jobs:
       fail-fast: false
       matrix:
         features: ['', cuda, rocm]
+    # The merged crates build in the cached target directory, so their
+    # dependencies do not compile again on each run.
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -301,7 +305,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: features
+          # The cuda and rocm legs also build the lint crates and their tests.
+          shared-key: features-${{ matrix.features || 'none' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --features "${{ matrix.features }}"
       # The merged crates.io crates must build with each backend too.
