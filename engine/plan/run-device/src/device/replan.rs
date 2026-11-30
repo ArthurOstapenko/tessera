@@ -11,7 +11,7 @@ use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
 use tessera_mem::Buffer;
 use tessera_run::Error;
-use tessera_run::kernels::{self, Job};
+use tessera_run::kernels::{self, Job, Pending};
 use tessera_run::rank::Sum;
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
@@ -245,38 +245,34 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             },
             Job::Made { text, entry } => ctx.image_cached(text, entry),
         };
-        let total = self.compiled.pending(&plan.steps, D::BACKEND, ready);
+        let jobs = self.compiled.pending(&plan.steps, D::BACKEND, ready);
         let tally = Tally::new(
             &self.base.building,
-            total,
-            plan.steps.len().saturating_sub(total),
+            jobs.len(),
+            plan.steps.len().saturating_sub(jobs.len()),
         );
+        let built = super::build::all(ctx, &jobs, &tally)?;
+        tally.finish();
+        for (job, kernel) in jobs.iter().zip(built) {
+            if let Pending::Made { at, .. } = job {
+                for key in at {
+                    self.compiled.adopt(key, kernel.clone());
+                }
+            }
+        }
         for step in &plan.steps {
             let fixed = |text: &'static str, entry: &'static str| -> Result<_, Error> {
-                let token = (!ready(Job::Fixed { text, entry })).then(|| tally.begin(entry));
-                let kernel = match text.contains("TS_MARK") {
-                    true => cached_prefixed::<D>(marks::OFF, text, entry)?,
-                    false => cached_source::<D>(text, entry)?,
-                };
-                if let Some(t) = token {
-                    tally.end(t);
+                match text.contains("TS_MARK") {
+                    true => Ok(cached_prefixed::<D>(marks::OFF, text, entry)?),
+                    false => Ok(cached_source::<D>(text, entry)?),
                 }
-                Ok(kernel)
             };
-            let made = |s: &str, e: &str| -> Result<_, Error> {
-                let token = (!ready(Job::Made { text: s, entry: e })).then(|| tally.begin(e));
-                let kernel = ctx.compile(s, e)?;
-                if let Some(t) = token {
-                    tally.end(t);
-                }
-                Ok(kernel)
-            };
+            let made = |s: &str, e: &str| -> Result<_, Error> { Ok(ctx.compile(s, e)?) };
             // Generated kernels wait on `griddepcontrol`. Fixed ones do not.
             let (kernel, generated) = self.compiled.get(step, D::BACKEND, fixed, made)?;
             kernels.push(kernel);
             waits.push(generated);
         }
-        tally.finish();
         if self.base.plan.id != plan.id {
             self.stash_plan(prev_bound, prev_ptrs, prev_gen, prev_beside);
         }

@@ -9,8 +9,8 @@ use tessera_run::Error;
 
 /// Put before kernel text to record its marks.
 pub const ON: &str = include_str!("marks.cuh");
-/// Put before kernel text that runs unmarked.
-pub const OFF: &str = "#ifndef TS_MARK\n#define TS_MARK()\n#endif\n#line 1\n";
+/// Put before unmarked kernel text. Static: the cache keys it.
+pub static OFF: &str = "#ifndef TS_MARK\n#define TS_MARK()\n#endif\n#line 1\n";
 
 const STAMP_ENTRY: &str = "tessera_stamp";
 const STAMP_KERNEL: &str = concat!(

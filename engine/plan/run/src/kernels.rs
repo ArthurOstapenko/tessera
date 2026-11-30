@@ -108,6 +108,52 @@ pub struct Kernels<T> {
     texts: HashMap<String, String>,
 }
 
+/// A kernel that needs a build, with its text.
+pub enum Pending {
+    Fixed {
+        text: &'static str,
+        entry: &'static str,
+    },
+    Made {
+        /// The keys that `adopt` reads. Equal texts share one build.
+        at: Vec<String>,
+        text: String,
+        entry: String,
+    },
+}
+
+impl Pending {
+    pub fn entry(&self) -> &str {
+        match self {
+            Self::Fixed { entry, .. } => entry,
+            Self::Made { entry, .. } => entry,
+        }
+    }
+}
+
+/// Folds generated kernels with equal text into the first.
+fn merge_equal(jobs: &mut Vec<Pending>) {
+    let mut first: HashMap<String, usize> = HashMap::new();
+    let mut folded = Vec::new();
+    for (i, job) in jobs.iter().enumerate() {
+        let Pending::Made { text, .. } = job else {
+            continue;
+        };
+        match first.get(text) {
+            Some(&j) => folded.push((i, j)),
+            None => drop(first.insert(text.clone(), i)),
+        }
+    }
+    for (i, j) in folded.into_iter().rev() {
+        let Pending::Made { at, .. } = jobs.remove(i) else {
+            continue;
+        };
+        if let Pending::Made { at: keys, .. } = &mut jobs[j] {
+            keys.extend(at);
+        }
+    }
+}
+
 /// One kernel the device builds.
 #[derive(Clone, Copy)]
 pub enum Job<'a> {
@@ -138,15 +184,16 @@ impl<T> Kernels<T> {
 }
 
 impl<T> Kernels<T> {
-    /// Counts distinct kernels of `steps` that need a build.
+    /// Distinct kernels of `steps` that need a build.
     pub fn pending(
         &mut self,
         steps: &[Step],
         backend: Backend,
         ready: impl Fn(Job<'_>) -> bool,
-    ) -> usize {
+    ) -> Vec<Pending> {
         let mut seen = HashSet::new();
-        let mut count = 0;
+        let mut seen_made = HashSet::new();
+        let mut out = Vec::new();
         for step in steps {
             let (_, hash) = step.kernel.identity();
             let key = format!("{:?}@{hash:016x}", step.kernel);
@@ -154,15 +201,17 @@ impl<T> Kernels<T> {
                 continue;
             }
             let source = step.kernel.source();
-            let fresh = match source {
+            match source {
                 Source::Fixed { .. } => {
                     let (text, entry) = fixed_text(&source, backend).unwrap_or_default();
                     let job = Job::Fixed { text, entry };
-                    seen.insert((text.as_ptr() as usize, entry)) && !ready(job)
+                    if seen.insert((text.as_ptr() as usize, entry)) && !ready(job) {
+                        out.push(Pending::Fixed { text, entry });
+                    }
                 }
                 Source::Made(body) => {
                     let at = format!("{}/{}/{hash:016x}", body.entry, group(step));
-                    if self.made.contains_key(&at) || self.texts.contains_key(&at) {
+                    if self.made.contains_key(&at) || !seen_made.insert(at.clone()) {
                         continue;
                     }
                     let text = body.text().bounded(Dialect::of(backend), Some(group(step)));
@@ -170,14 +219,26 @@ impl<T> Kernels<T> {
                         text: &text,
                         entry: &body.entry,
                     };
-                    let fresh = !ready(job);
-                    self.texts.insert(at, text);
-                    fresh
+                    if ready(job) {
+                        self.texts.insert(at, text);
+                    } else {
+                        let entry = body.entry.to_string();
+                        out.push(Pending::Made {
+                            at: vec![at],
+                            text,
+                            entry,
+                        });
+                    }
                 }
-            };
-            count += usize::from(fresh);
+            }
         }
-        count
+        merge_equal(&mut out);
+        out
+    }
+
+    /// Records the kernel built for a `Pending::Made` key.
+    pub fn adopt(&mut self, at: &str, kernel: T) {
+        self.made.insert(at.to_string(), kernel);
     }
 }
 

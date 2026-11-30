@@ -26,6 +26,7 @@ use tessera_run::run::{Base, Reload, Run};
 use tessera_run::{Backed, Error, HostPool};
 use tessera_steps::hazard::Waves;
 
+mod build;
 mod fuse_ar;
 #[cfg(test)]
 mod fuse_ar_test;
