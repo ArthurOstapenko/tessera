@@ -97,6 +97,8 @@ fn rules_match(settings: &Settings) -> Vec<&'static str> {
         graphs::indexed_rows(&d, [2, 16, 2]),
         graphs::residual_norm(&d, 32),
         graphs::residual_norm(&d, 600),
+        graphs::pair_rms(&d, 32),
+        graphs::pair_rms(&d, 600),
         clipped(),
         layer_norm_graph(&d, 32),
         layer_norm_graph(&d, 1024),

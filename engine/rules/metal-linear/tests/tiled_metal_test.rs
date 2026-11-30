@@ -850,7 +850,7 @@ fn cat_wins_unfavored() {
     let rms = concat_k_graph(2304, 2304, 64, true, false, None);
     let pr_small = lower(&rms, 0, &[(Rows, 256)], &device(m4_pro())).unwrap();
     assert!(!entries(&pr_small).contains(&"tiled_metal_cat_rms"));
-    assert!(entries(&pr_small).contains(&"tiled_metal_cat_32x64"));
+    assert!(entries(&pr_small).contains(&"tiled_metal_bf16"));
     for rows_n in [512u64, 2048, 4096] {
         let pr = lower(&rms, 0, &[(Rows, rows_n)], &device(m4_pro())).unwrap();
         assert_eq!(rules(&pr), [RULE], "cat_rms rows={rows_n}");
@@ -869,7 +869,7 @@ fn cat_wins_unfavored() {
     let wide_rms = concat_k_graph(2304, 2304, 256, true, false, None);
     let pwr = lower(&wide_rms, 0, &[(Rows, 2048)], &device(m4_pro())).unwrap();
     assert!(!entries(&pwr).contains(&"tiled_metal_cat_rms"));
-    assert!(entries(&pwr).contains(&"tiled_metal_cat_64x64"));
+    assert!(entries(&pwr).contains(&"tiled_metal_bf16_64x64"));
 }
 
 #[test]

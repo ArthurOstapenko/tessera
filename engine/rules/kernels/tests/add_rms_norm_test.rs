@@ -2,7 +2,7 @@
 
 use tessera_kernels as _;
 
-use tessera_graph::DimName::{Hidden, Rows};
+use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, Graph, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
@@ -348,4 +348,41 @@ fn plus_one_rms_parity() {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), "block_add_norm1_save");
     });
+}
+
+#[test]
+fn pair_rms_parity() {
+    let device = gpu_device();
+    for (rows, width) in [(1u64, 2304u64), (8, 2304), (4, 128)] {
+        let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
+        let port = || Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Rows, Hidden], DType::F32),
+        };
+        let [a, b] = m.entry(EntryKind::Forward, [port(), port()]);
+        let g = m.finish([(Role::Logits, &a.rms(1e-6).concat(&b.rms(1e-5)))]);
+        assert_parity(&g, rows, &device, 1e-5, |plan| {
+            assert_eq!(plan.steps.len(), 1);
+            assert_eq!(plan.steps[0].rule, "pair_rms_concat");
+        });
+    }
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 64),
+        Dim::fixed(Seqs, 24),
+        Dim::fixed(Hidden, 2304),
+    ]);
+    let port = || Port {
+        role: Role::Tokens,
+        ty: TensorType::new([Rows, Seqs, Hidden], DType::F32),
+    };
+    let [a, b] = m.entry(EntryKind::Forward, [port(), port()]);
+    let sa = a.slice(1, 3u64, 1u64).reshape([Rows, Hidden]);
+    let sb = b.slice(1, 17u64, 1u64).reshape([Rows, Hidden]);
+    let g = m.finish([(Role::Logits, &sa.rms(1e-6).concat(&sb.rms(1e-6)))]);
+    for rows in [1u64, 16] {
+        assert_parity(&g, rows, &device, 1e-5, |plan| {
+            assert_eq!(plan.steps.len(), 1);
+            assert_eq!(plan.steps[0].rule, "pair_rms_concat");
+        });
+    }
 }

@@ -202,6 +202,15 @@ pub fn residual_norm(bounded: &[Dim], width: u64) -> Graph {
     m.finish([(Role::Logits, &n1.add(&n2))])
 }
 
+/// Concatenated pair of RMS norms over `Hidden`.
+pub fn pair_rms(bounded: &[Dim], width: u64) -> Graph {
+    let m = model(bounded, &[(Hidden, width)]);
+    let port = || rows_of(bounded, Hidden, DType::F32);
+    let [a, b] = m.entry(EntryKind::Forward, [port(), port()]);
+    let out = a.rms(1e-6).concat(&b.rms(1e-6));
+    m.finish([(Role::Logits, &out)])
+}
+
 /// Row L2 clip followed by position-dependent log scaling.
 pub fn clipped(bounded: &[Dim], width: u64) -> Graph {
     let m = model(bounded, &[(Hidden, width)]);

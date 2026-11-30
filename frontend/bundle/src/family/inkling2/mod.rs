@@ -170,9 +170,25 @@ impl Turn {
         };
         (0..x.len()).map(|i| x[from(i)]).collect()
     }
+    fn apply_bf16(self, [a, b]: [usize; 2], raw: &[u8]) -> Option<Vec<u8>> {
+        let Turn::FlipRows(k) = self else {
+            return None;
+        };
+        let row_bytes = b * 2;
+        if raw.len() != a * row_bytes {
+            return None;
+        }
+        let mut out = vec![0u8; raw.len()];
+        for row in 0..a {
+            let src = row - row % k + (k - 1 - row % k);
+            out[row * row_bytes..(row + 1) * row_bytes]
+                .copy_from_slice(&raw[src * row_bytes..(src + 1) * row_bytes]);
+        }
+        Some(out)
+    }
 }
 
-type Turns = HashMap<String, (Turn, [usize; 2])>;
+type Turns = HashMap<String, (Turn, [usize; 2], bool)>;
 
 /// Finds each lag-ordered matrix and its turn.
 fn turns(slices: &[Slice]) -> Turns {
@@ -197,7 +213,9 @@ fn turns(slices: &[Slice]) -> Turns {
     let flat = slices.iter().filter(|s| s.shape.len() == 2);
     let turned = flat.filter_map(|s| {
         let shape = [s.shape[0], s.shape[1]];
-        Some((s.name.clone(), (turn(s)?, shape)))
+        let t = turn(s)?;
+        let keep_bf16 = matches!(t, Turn::FlipRows(_)) && s.stored == Stored::BF16;
+        Some((s.name.clone(), (t, shape, keep_bf16)))
     });
     turned.collect()
 }
@@ -205,9 +223,11 @@ fn turns(slices: &[Slice]) -> Turns {
 /// Reports turned slices in their traced layout.
 fn turn_slices(mut slices: Vec<Slice>, turned: &Turns) -> Vec<Slice> {
     for s in &mut slices {
-        if let Some((turn, _)) = turned.get(&s.name) {
+        if let Some(&(turn, _, keep_bf16)) = turned.get(&s.name) {
             s.shape = turn.shape(&s.shape);
-            s.stored = Stored::F32;
+            if !keep_bf16 {
+                s.stored = Stored::F32;
+            }
         }
     }
     slices
@@ -216,7 +236,7 @@ fn turn_slices(mut slices: Vec<Slice>, turned: &Turns) -> Vec<Slice> {
 /// An offer with Inkling-2's lag-ordered tensors turned.
 pub(crate) struct Inkling2Offer {
     inner: Box<dyn Offer>,
-    /// Each turned slice's turn and stored shape.
+    /// Turned slice transform, stored shape, and BF16 pack flag.
     turned: Turns,
 }
 
@@ -233,6 +253,22 @@ impl Inkling2Offer {
         }
         Ok(())
     }
+
+    /// Reads a BF16-preserved turned slice, optionally cropped to `rows`.
+    fn turned_bf16(&self, name: &str, rows: Option<(usize, usize)>) -> Option<Read<Vec<u8>>> {
+        let &(turn, shape, true) = self.turned.get(name)? else {
+            return None;
+        };
+        Some(self.inner.packed(name).and_then(|raw| {
+            let full = turn.apply_bf16(shape, &raw).ok_or_else(|| {
+                tessera_checkpoint::Error::DType(format!("{name} bf16 turn size"))
+            })?;
+            Ok(match rows {
+                Some((lo, hi)) => full[lo * shape[1] * 2..hi * shape[1] * 2].to_vec(),
+                None => full,
+            })
+        }))
+    }
 }
 
 type Read<T> = std::result::Result<T, tessera_checkpoint::Error>;
@@ -245,12 +281,15 @@ impl Offer for Inkling2Offer {
     fn floats(&self, name: &str) -> Read<Vec<f32>> {
         let x = self.inner.floats(name)?;
         Ok(match self.turned.get(name) {
-            Some(&(turn, shape)) => turn.apply(shape, &x),
+            Some(&(turn, shape, _)) => turn.apply(shape, &x),
             None => x,
         })
     }
 
     fn packed(&self, name: &str) -> Read<Vec<u8>> {
+        if let Some(res) = self.turned_bf16(name, None) {
+            return res;
+        }
         self.refuse(name)?;
         self.inner.packed(name)
     }
@@ -265,6 +304,9 @@ impl Offer for Inkling2Offer {
     }
 
     fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
+        if let Some(res) = self.turned_bf16(name, Some(rows)) {
+            return res;
+        }
         self.refuse(name)?;
         self.inner.packed_rows(name, rows)
     }

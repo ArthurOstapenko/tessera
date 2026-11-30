@@ -472,7 +472,7 @@ fn peel_scale_mul(tree: &Tree, x: T, len: usize, width: usize) -> Option<(T, T, 
         let w_node = tree.node(w);
         let w_len = tree.elements(w);
         if w_len >= width
-            && w_len < len
+            && (w_len < len || (w_len == len && w_node.shape.len() < x_shape.len()))
             && w_len.is_multiple_of(width)
             && x_shape.ends_with(&w_node.shape)
         {
