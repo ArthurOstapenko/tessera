@@ -185,6 +185,22 @@ pub(super) fn split_links(links: Option<Links>) -> (Option<Links>, Option<DraftL
     )
 }
 
+/// Warms DFlash drafter plans across solo and batched row buckets.
+pub(super) fn warm_drafter(
+    o: &Options,
+    engine: &Engine,
+    drafter: &mut Drafter,
+) -> Result<(), String> {
+    if !(o.warm || tessera_engine::check::active()) {
+        return Ok(());
+    }
+    phase(&o.progress, "warm drafter", |_| {
+        drafter
+            .warm(engine.chunk(o.max_batch_rows))
+            .map_err(|e| e.to_string())
+    })
+}
+
 /// Opens a single-rank or TP-sharded drafter and streams its weights.
 pub(super) fn open_drafter(
     o: &Options,
@@ -399,6 +415,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         &mut engine,
         Some((o.slots * pair.block).min(settings.own_rows)),
     )?;
+    warm_drafter(o, &engine, &mut drafter)?;
     let generate = front(load, b.mode, &engine, target, &settings)?;
     let sl = fine_conf(spec_len(
         load,

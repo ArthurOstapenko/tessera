@@ -393,6 +393,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         &mut engine,
         Some((o.slots * dflash_block).min(settings.own_rows)),
     )?;
+    super::draft::warm_drafter(o, &engine, &mut drafter)?;
     let generate = front(load, b.mode, &engine, target, &settings)?;
     let d_sl = fine_conf(spec_len(
         load,

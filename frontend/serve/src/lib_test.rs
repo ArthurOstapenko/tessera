@@ -125,12 +125,19 @@ fn retrieve_model() {
 
 #[test]
 fn warm_rows_buckets() {
-    use crate::task::warm_rows;
+    use crate::task::{warm_prefill_rows, warm_rows};
     assert_eq!(warm_rows(1, None), vec![1]);
     assert_eq!(warm_rows(8, Some(4)), vec![1, 2, 4, 8, 3]);
     assert_eq!(warm_rows(6, Some(12)), vec![1, 2, 4, 6, 3, 5, 7, 8, 10, 12]);
     assert_eq!(
         warm_rows(8, Some(32)),
         vec![1, 2, 4, 8, 3, 5, 6, 7, 10, 12, 14, 16, 20, 24, 32]
+    );
+    assert_eq!(warm_prefill_rows(1), Vec::<usize>::new());
+    assert_eq!(warm_prefill_rows(4), vec![4]);
+    assert_eq!(warm_prefill_rows(64), vec![64, 48, 32]);
+    assert_eq!(
+        warm_prefill_rows(2048),
+        vec![2048, 1024, 512, 256, 128, 64, 48, 32]
     );
 }

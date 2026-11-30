@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use tessera_engine_settings::progress::Progress;
 use tessera_graph::DimName::{Context, Segments};
 use tessera_graph::Role;
-use tessera_lower::{Report, Wants};
+use tessera_lower::{PEEK, Report, Wants};
 
 crate::metric_registry!(REQUESTS = "requests");
 crate::metric!(WAITING in REQUESTS = Gauge "tessera:requests_waiting", "Answers waiting for a slot.");
@@ -293,13 +293,32 @@ impl Engine {
         let (sample, picks) =
             crate::probe::sample_at(rows, prefill, self.slots, self.context, context);
         let wants = self.wants_full();
-        self.replan_for(&sample, &picks, wants)?;
+        self.replan_for(&sample, &picks, wants, false)?;
         if !prefill {
             let logits_wants = match self.taps.is_some() {
                 true => Wants::roles(&self.graph, self.full, &[Role::Logits, Role::Taps]),
                 false => Wants::role(&self.graph, self.full, Role::Logits),
             };
-            self.replan_for(&sample, &picks, logits_wants)?;
+            self.replan_for(&sample, &picks, logits_wants, false)?;
+            if self.taps.is_some() && rows > 1 {
+                let peek = self.stateful;
+                if peek {
+                    self.replan_for(&sample, &picks, wants, true)?;
+                    self.replan_for(&sample, &picks, logits_wants, true)?;
+                }
+                if self.slots > 1 && rows <= 8 {
+                    let (solo, solo_picks) =
+                        crate::probe::sample_at(rows, false, 1, self.context, context);
+                    self.replan_for(&solo, &solo_picks, wants, peek)?;
+                    self.replan_for(&solo, &solo_picks, logits_wants, peek)?;
+                }
+                if self.slots > 4 && rows >= 4 && rows.is_multiple_of(4) {
+                    let (quad, quad_picks) =
+                        crate::probe::sample_at(rows, false, 4, self.context, context);
+                    self.replan_for(&quad, &quad_picks, wants, peek)?;
+                    self.replan_for(&quad, &quad_picks, logits_wants, peek)?;
+                }
+            }
         }
         if prefill && sample.len() > 1 {
             let headless = self.fill_wants();
@@ -307,19 +326,29 @@ impl Engine {
             let key = self.head_pref_key(&sample, &picks, headless, wants);
             self.head_pref.insert(key, pref);
             if !pref {
-                self.replan_for(&sample, &[], headless)?;
+                self.replan_for(&sample, &[], headless, false)?;
             }
         }
         Ok(())
     }
 
-    fn replan_for(&mut self, sample: &[Row], picks: &[u32], wants: Wants) -> Result<(), Error> {
+    fn replan_for(
+        &mut self,
+        sample: &[Row],
+        picks: &[u32],
+        wants: Wants,
+        peek: bool,
+    ) -> Result<(), Error> {
         let (mut sizes, [filled, _]) = launch_of(sample, picks, self.slots, self.context);
+        let peek = self.stateful && peek;
+        if peek {
+            sizes.push((PEEK, 1));
+        }
         let upto = &[Context, Segments];
         let graph = crate::ranks::pick_graph(
             (&self.graph, &self.owned, &self.split, &self.split_owned),
             &self.device,
-            true,
+            !peek,
             filled,
             &mut sizes,
         );

@@ -259,6 +259,20 @@ pub(super) fn user_rules(settings: &Settings) -> Result<Vec<tessera_bundle::name
     }
 }
 
+/// Distinct prefill row buckets to warm at boot, largest first.
+pub(crate) fn warm_prefill_rows(chunk: usize) -> Vec<usize> {
+    if chunk <= 1 {
+        return Vec::new();
+    }
+    let mut rows = vec![chunk];
+    for r in [1024, 512, 256, 128, 64, 48, 32] {
+        if r < chunk && !rows.contains(&r) {
+            rows.push(r);
+        }
+    }
+    rows
+}
+
 /// Distinct decode row buckets to warm at boot.
 pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
     let mut rows = vec![1];
@@ -394,8 +408,8 @@ pub(super) fn check_lowering(
     }
     let decode = warm_rows(o.slots, extra_rows);
     let mut buckets = Vec::new();
-    if chunk > 1 {
-        buckets.push(("prefill", chunk, true, chunk));
+    for r in warm_prefill_rows(chunk) {
+        buckets.push(("prefill", r, true, r));
     }
     for &rows in &decode {
         buckets.push(("decode", rows, false, 1));

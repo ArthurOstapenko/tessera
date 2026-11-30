@@ -128,3 +128,50 @@ fn cached_prefill_plans() {
     let _ = e.step_taps_only(&span(260)).unwrap();
     assert_eq!(e.plans.len(), warmed + 1);
 }
+
+#[test]
+fn warm_stateful_verify() {
+    use tessera_models::qwen4_exp::{self, Moe};
+    let mut cfg = qwen4_exp::Config::tiny();
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (6, 64);
+    cfg.stack.taps = vec![1];
+    let g = qwen4_exp::stepper::<Moe>(&cfg);
+    let w: Vec<_> = weights(&g, &mut Noise(17))
+        .into_iter()
+        .map(Weight::Floats)
+        .collect();
+    let mut e = Engine::open(g, 64, &Recipe::default(), &Settings::default()).unwrap();
+    e.load(&w).unwrap();
+    e.set_ple(crate::PleStore::open(crate::testing::ple_table().1).unwrap());
+    e.warm(8, false).unwrap();
+    let warmed = e.plans.len();
+    let normal: Vec<Row> = (0..8)
+        .map(|i| Row {
+            slot: i % 6,
+            token: i + 1,
+            position: i / 6,
+        })
+        .collect();
+    let solo: Vec<Row> = (0..8)
+        .map(|i| Row {
+            slot: 0,
+            token: i + 1,
+            position: i,
+        })
+        .collect();
+    let quad: Vec<Row> = (0..4)
+        .flat_map(|s| {
+            (0..2).map(move |i| Row {
+                slot: s,
+                token: i + 1,
+                position: i,
+            })
+        })
+        .collect();
+    e.step_taps(&normal).unwrap();
+    for rows in [&normal, &solo, &quad] {
+        e.step_verify_local(rows, false).unwrap();
+        e.step_verify_local(rows, true).unwrap();
+    }
+    assert_eq!(e.plans.len(), warmed);
+}

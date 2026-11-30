@@ -612,6 +612,71 @@ impl Drafter {
         self.core.launches
     }
 
+    fn tap_bucket(block: usize, total_new: usize, max_rows: usize) -> usize {
+        if total_new <= block {
+            block
+        } else {
+            total_new.next_power_of_two().min(max_rows)
+        }
+    }
+
+    /// Warms drafter plans across solo and batched row buckets.
+    pub fn warm(&mut self, max_prefill: usize) -> Result<(), Error> {
+        let wants = self.draft_wants();
+        let max_rows = self.core.context.max(self.core.slots * self.block);
+        let block = self.block;
+        // Warm largest bucket first to allocate scratch once.
+        let buckets_desc = |hi: usize| -> Vec<usize> {
+            let cap = Self::tap_bucket(block, hi, max_rows);
+            let mut rows = vec![block];
+            let mut r = block.saturating_add(1).next_power_of_two();
+            while r < cap {
+                rows.push(r);
+                r = r.saturating_mul(2);
+            }
+            if rows.last() != Some(&cap) {
+                rows.push(cap);
+            }
+            rows.reverse();
+            rows
+        };
+        let mut replan = |filled: usize, jobs: usize, end: usize| -> Result<(), Error> {
+            let sizes = [
+                (Seqs, self.core.slots as u64),
+                (Rows, filled as u64),
+                (Context, context_bucket(end, self.core.context)),
+                (Segments, jobs as u64),
+                (Picks, jobs as u64),
+            ];
+            let (plan, _) = self.core.plans.wanting(
+                &self.core.graph,
+                0,
+                wants,
+                &sizes,
+                &[Context, Segments],
+                &self.core.device,
+            )?;
+            self.core.runner.replan(plan)?;
+            Ok(())
+        };
+        let top = max_prefill.clamp(block, max_rows);
+        for filled in buckets_desc(top) {
+            replan(filled, 1, filled.saturating_add(block))?;
+        }
+        for jobs in 2..=self.core.slots {
+            for filled in buckets_desc(jobs * block) {
+                replan(filled, jobs, block * 2)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Total compiled drafter plans cached so far.
+    #[cfg(test)]
+    pub(crate) fn cached_plans(&self) -> usize {
+        self.core.plans.len()
+    }
+
     pub(crate) fn draft_wants(&self) -> Wants {
         match self.selector_k {
             Some(_) => Wants::roles(&self.core.graph, 0, &[Role::Candidates, Role::Taps]),
@@ -694,11 +759,7 @@ impl Drafter {
         if total_new > max_rows {
             return Err(Error::RowPlace);
         }
-        let filled = if total_new <= self.block {
-            self.block
-        } else {
-            total_new.next_power_of_two().min(max_rows)
-        };
+        let filled = Self::tap_bucket(self.block, total_new, max_rows);
         let (tap_tensor, d2d) = self.pack_taps(jobs, filled)?;
         let total_blk = jobs.len() * self.block;
         let kv_len = filled + total_blk;
