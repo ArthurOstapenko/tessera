@@ -10,7 +10,7 @@ head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq .head.sha 2>/dev/null) |
 reuse=false
 if [ -n "$pr" ] && [ -n "$head" ] && git fetch -q origin "$head" 2>/dev/null &&
     [ "$(git rev-parse "HEAD^{tree}")" = "$(git rev-parse "$head^{tree}")" ]; then
-    # tiers.yml reruns only the success job, so the latest attempt
+    # pr-checks.yml reruns only the success job, so the latest attempt
     # may still run.
     reuse=$(tools/scripts/check-passed.sh "$head" success)
 fi

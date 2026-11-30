@@ -46,31 +46,11 @@ jobs:
       - if: failure() && github.event_name == 'merge_group'
         uses: ./.github/actions/cancel-on-failure
 
-  # In a merge group the tier gate runs before the build jobs, so a
-  # group that conflicts with a ranked PR fails at once. A pull request
-  # runs the gate in success, so its builds do not wait.
-  # The job runs on every event and skips its steps instead. A skipped
-  # job here would skip every job that needs `changes`.
-  tiers:
-    if: github.event.pull_request.draft != true
-    # An orble runner for this org's branches. A fork's code runs on
-    # a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
-    steps:
-      - if: github.event_name == 'merge_group'
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          filter: blob:none
-      - if: github.event_name == 'merge_group'
-        uses: ./.github/actions/tier-gate
-
   changes:
     # Whether anything changed outside Markdown, lint code, maps and lint.toml.
     # The build jobs skip when nothing did, and when a merge group holds
     # the tree its pull request already passed.
-    needs: tiers
-    if: ${{ !cancelled() && needs.tiers.result != 'failure' && github.event.pull_request.draft != true }}
+    if: github.event.pull_request.draft != true
     # An orble runner for this org's branches. A fork's code runs on
     # a hosted runner instead.
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
@@ -701,18 +681,13 @@ jobs:
     # The one check to require: every job above passed or was skipped
     # by `changes`, and no human step is pending. Skipped on a draft.
     if: always() && github.event.pull_request.draft != true
-    needs: [tiers, changes, commits, lint, linux, queue, features, grammar, macos, arm64, similarity, platforms, style]
+    needs: [changes, commits, lint, linux, queue, features, grammar, macos, arm64, similarity, platforms, style]
     # An orble runner, so success does not wait for one of the hosted
     # runners that the build jobs fill. A fork's code runs on a hosted
     # runner instead.
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
     steps:
-      # Full history without file contents, for merge bases. Test
-      # merges against ranked PRs fetch the contents they read.
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          filter: blob:none
       # Skips come only from `changes`, so it must pass itself. A job
       # left without a hosted runner counts as skipped, so a runner
       # outage does not remove a merge queue entry. On main a newer push
@@ -750,10 +725,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha }}
         run: tools/scripts/pr-checks-ran.sh
-      # Conflicts with PRs ranked by label: see tiers.yml and the
-      # tiers job above.
-      - if: github.event_name == 'pull_request'
-        uses: ./.github/actions/tier-gate
       # Shows the cause of a failed job here, as a cancelled merge group
       # hides it.
       - if: failure()
