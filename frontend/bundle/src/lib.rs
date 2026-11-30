@@ -143,6 +143,7 @@ impl Weights {
 pub enum VisionKind {
     Hy4,
     Glm53,
+    Qwen35,
 }
 
 /// Vision tower descriptor paired with a multimodal decoder bundle.
@@ -173,6 +174,7 @@ pub fn load_vision(vis: &DecoderVision) -> Result<LoadedVision, Box<dyn Error + 
     match vis.kind {
         VisionKind::Hy4 => family::hy4::load_vision(vis),
         VisionKind::Glm53 => family::mla::load_vision(vis),
+        VisionKind::Qwen35 => family::qwen35::load_vision(vis),
     }
 }
 

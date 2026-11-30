@@ -32,38 +32,40 @@ arch!(
 );
 
 /// Reads image pixel bounds from `preprocessor_config.json`, if present.
-fn pixel_bounds(dir: &Path) -> (usize, usize) {
+pub(crate) fn pixel_bounds(dir: &Path, defaults: (usize, usize)) -> (usize, usize) {
     let Ok(text) = std::fs::read_to_string(dir.join("preprocessor_config.json")) else {
-        return (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS);
+        return defaults;
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS);
+        return defaults;
     };
     let min_px = v["min_pixels"]
         .as_u64()
         .or_else(|| v["size"]["shortest_edge"].as_u64())
         .map(|n| n as usize)
-        .unwrap_or(DEFAULT_MIN_PIXELS);
+        .unwrap_or(defaults.0);
     let max_px = v["max_pixels"]
         .as_u64()
         .or_else(|| v["size"]["longest_edge"].as_u64())
         .map(|n| n as usize)
-        .unwrap_or(DEFAULT_MAX_PIXELS);
+        .unwrap_or(defaults.1);
     (min_px, max_px)
 }
 
-/// Reads `image_token_id` from `config.json`, falling back to default.
+/// Reads `image_token_id` from `config.json`, falling back to `default`.
+pub(crate) fn image_token_id_from(json: &str, default: u32) -> u32 {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v["image_token_id"].as_u64())
+        .map_or(default, |n| n as u32)
+}
+
+/// Reads `image_token_id` from `dir/config.json`, falling back to default.
 fn image_token_id(dir: &Path, overrides: &Overrides) -> u32 {
     let Ok(text) = overrides.merged("config.json", &dir.join("config.json")) else {
         return DEFAULT_IMAGE_TOKEN;
     };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return DEFAULT_IMAGE_TOKEN;
-    };
-    v["image_token_id"]
-        .as_u64()
-        .map(|n| n as u32)
-        .unwrap_or(DEFAULT_IMAGE_TOKEN)
+    image_token_id_from(&text, DEFAULT_IMAGE_TOKEN)
 }
 
 /// Loads the Qwen3-VL text backbone and vision tower from `dir`.
@@ -75,7 +77,7 @@ fn encoder(
 ) -> Result<Encoder> {
     let max_rows = max_tokens.max(16_384);
     let cfg = overrides.config(dir, |k| Config::read(k, seqs, max_rows, MAX_MERGED))?;
-    let (min_pixels, max_pixels) = pixel_bounds(dir);
+    let (min_pixels, max_pixels) = pixel_bounds(dir, (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS));
     let image_token = image_token_id(dir, overrides);
     let text_graph = text_program::<Linear>(&cfg.text);
     let vis_graph = vision_program::<Linear>(&cfg.vision);

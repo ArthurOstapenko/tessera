@@ -39,6 +39,9 @@ fn tiny() -> Config {
         },
         layers: vec![Mixing::Linear, Mixing::Linear, Mixing::Linear, Mixing::Full],
         tied: false,
+        mrope_section: [2, 1, 1],
+        mrope_interleaved: true,
+        multimodal: false,
     }
 }
 
@@ -63,6 +66,9 @@ fn clef(max_seqs: u64, max_context: u64) -> Config {
         },
         layers: (0..64).map(full).collect(),
         tied: false,
+        mrope_section: [11, 11, 10],
+        mrope_interleaved: true,
+        multimodal: false,
     }
 }
 

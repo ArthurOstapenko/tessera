@@ -9,8 +9,8 @@ use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Mask,
-    Model, Norm, Pairs, PathSeg, Port, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick,
-    step_ports_with, tokens,
+    Model, Norm, Pairs, PathSeg, Port, Role, Size, Taps, Tensor, TensorType, Vector, Weights,
+    mask_port, pick, step_ports_with, tokens,
 };
 
 /// A linear-attention layer's query and key heads.
@@ -40,6 +40,12 @@ pub struct Config {
     pub layers: Vec<Mixing>,
     /// The output head is the embedding table.
     pub tied: bool,
+    /// Multi-axis rotary sections `(t, h, w)` summing to `rotary / 2`.
+    pub mrope_section: [u32; 3],
+    /// Whether 3D M-RoPE interleaves axes across rotary pairs.
+    pub mrope_interleaved: bool,
+    /// Adds `Role::Mrope`, `Role::Visual`, and `Role::VisualMask` ports.
+    pub multimodal: bool,
 }
 
 /// How a layer mixes its rows.
@@ -92,15 +98,26 @@ impl Config {
             k.fix(&at.under(ROPE_PARAMETERS), key, json!("default"));
         }
         let sizes = sizes(k, &at);
+        let rot = rotary(k, sizes[4]);
+        let half = (rot / 2) as u32;
+        let base = half / 3;
+        let rem = half - 3 * base;
+        let def_sec = [base + rem.min(1), base + rem.saturating_sub(1), base];
+        let sec_at = at.under(ROPE_PARAMETERS).or(at.under(ROPE_SCALING));
+        let mrope_section: [u32; 3] = k.read_or(&sec_at, "mrope_section", def_sec);
+        let mrope_interleaved: bool = k.read_or(&sec_at, "mrope_interleaved", true);
         Self {
             stack: Stack::sized(sizes, max_seqs, max_context),
             kv_heads: k.read(&at, KV_HEADS),
-            rotary: rotary(k, sizes[4]),
+            rotary: rot,
             rope_theta: rope_or(k, ROPE_THETA, 1e4),
             eps: k.read(&at, EPS),
             linear: Recurrent::read(k, &at),
             layers: mixing(k, sizes[2]),
             tied: k.read_or(&at, TIED, false),
+            mrope_section,
+            mrope_interleaved,
+            multimodal: false,
         }
     }
 
@@ -154,7 +171,7 @@ pub struct Full {
 impl Full {
     /// Normed rows `h` `[Seqs, Context, Hidden]`, at `positions`.
     pub fn apply(&self, m: &Model, c: &Config, h: &Tensor, positions: &Tensor) -> Tensor {
-        self.apply_step(m, c, h, positions, None)
+        self.apply_step(m, c, h, positions, None, None)
     }
 
     /// Whole-sequence or ragged-step gated attention.
@@ -164,6 +181,7 @@ impl Full {
         c: &Config,
         h: &Tensor,
         positions: &Tensor,
+        mrope: Option<&Tensor>,
         step: Option<(&Kept, &Kept, &Tensor)>,
     ) -> Tensor {
         let lead: Vec<DimExpr> = match step {
@@ -183,7 +201,29 @@ impl Full {
         let k = heads.split(h.matmul(&self.k), KvHeads, HeadDim);
         let k = norm(&k, &self.k_norm, c.eps);
         let v = heads.split(h.matmul(&self.v), KvHeads, HeadDim);
-        let (q, k) = (heads.rotate(q), heads.rotate(k));
+        let turn = |t: Tensor| match mrope {
+            Some(mr) if c.partial() => {
+                let axis = t.ty().rank() as u32 - 1;
+                let front = t.slice(axis, 0u64, ROPE).mrope_pairs(
+                    mr,
+                    c.rope_theta,
+                    c.mrope_section,
+                    c.mrope_interleaved,
+                    Pairs::Halves,
+                );
+                let back = t.slice(axis, ROPE, NOPE);
+                front.concat(&back)
+            }
+            Some(mr) => t.mrope_pairs(
+                mr,
+                c.rope_theta,
+                c.mrope_section,
+                c.mrope_interleaved,
+                Pairs::Halves,
+            ),
+            None => heads.rotate(t),
+        };
+        let (q, k) = (turn(q), turn(k));
         let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
         let out = match step {
             Some((k_kept, v_kept, slots)) => {
@@ -452,16 +492,19 @@ pub fn hidden(m: &Model, c: &Config, w: &Qwen35, tokens: &Tensor, positions: &Te
         x,
         positions,
         None,
+        None,
         |_, _| {},
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hidden_from(
     m: &Model,
     c: &Config,
     (layers, final_norm): (&[Layer], &Vector),
     mut x: Tensor,
     positions: &Tensor,
+    mrope: Option<&Tensor>,
     step: Option<(&Tensor, &[LayerCache])>,
     mut tap: impl FnMut(u64, &Tensor),
 ) -> Tensor {
@@ -481,9 +524,9 @@ fn hidden_from(
                 ) => net.apply_step(m, c, &h, Some(([q, k, v], state, [sl, positions]))),
                 (Mixer::Linear(net), None) => net.apply(m, c, &h),
                 (Mixer::Full(a), Some((sl, LayerCache::Full { k, v }))) => {
-                    a.apply_step(m, c, &h, positions, Some((k, v, sl)))
+                    a.apply_step(m, c, &h, positions, mrope, Some((k, v, sl)))
                 }
-                (Mixer::Full(a), None) => a.apply(m, c, &h, positions),
+                (Mixer::Full(a), None) => a.apply_step(m, c, &h, positions, mrope, None),
                 _ => unreachable!("layer cache matches mixer"),
             };
             let x = x.add(&mixed);
@@ -518,6 +561,9 @@ pub fn small() -> Config {
         },
         layers: vec![Mixing::Linear, Mixing::Full],
         tied: false,
+        mrope_section: [3, 3, 2],
+        mrope_interleaved: true,
+        multimodal: false,
     }
 }
 
@@ -565,12 +611,65 @@ fn stepper_of(c: &Config, host_embed: bool) -> Graph {
         let w = Qwen35::declare(&m, c);
         (Some(w.ends.embed), w.ends.norm, w.layers, w.head)
     };
-    let ple = host_embed.then(|| Port {
-        role: Role::Ple,
-        ty: TensorType::new([Rows, Hidden], DType::F32),
-    });
-    let ([tokens, pos, slots], ple_in, allowed) =
-        step_ports_with(&m, c.stack.steps == Steps::Masked, ple);
+    let masked = c.stack.steps == Steps::Masked;
+    let ([tokens, pos, slots], ple_in, vis, allowed) = if c.multimodal {
+        let mut ports = vec![
+            Port {
+                role: Role::Tokens,
+                ty: TensorType::new([Rows], DType::U32),
+            },
+            Port {
+                role: Role::Positions,
+                ty: TensorType::new([Rows], DType::U32),
+            },
+            Port {
+                role: Role::Slots,
+                ty: TensorType::new([Rows], DType::U32),
+            },
+        ];
+        if host_embed {
+            ports.push(Port {
+                role: Role::Ple,
+                ty: TensorType::new([Rows, Hidden], DType::F32),
+            });
+        }
+        ports.push(Port {
+            role: Role::Mrope,
+            ty: TensorType::new(vec![Rows.into(), 3u64.into()], DType::U32),
+        });
+        ports.push(Port {
+            role: Role::Visual,
+            ty: TensorType::new([Rows, Hidden], DType::F32),
+        });
+        ports.push(Port {
+            role: Role::VisualMask,
+            ty: TensorType::new(vec![Rows.into(), 1u64.into()], DType::F32),
+        });
+        if masked {
+            ports.push(mask_port());
+        }
+        let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
+        let base = [
+            ins.next().unwrap(),
+            ins.next().unwrap(),
+            ins.next().unwrap(),
+        ];
+        let ple_in = host_embed.then(|| ins.next().unwrap());
+        let vis = Some((
+            ins.next().unwrap(),
+            ins.next().unwrap(),
+            ins.next().unwrap(),
+        ));
+        let allowed = masked.then(|| ins.next().unwrap());
+        (base, ple_in, vis, allowed)
+    } else {
+        let ple = host_embed.then(|| Port {
+            role: Role::Ple,
+            ty: TensorType::new([Rows, Hidden], DType::F32),
+        });
+        let (base, ple_in, allowed) = step_ports_with(&m, masked, ple);
+        (base, ple_in, None, allowed)
+    };
     let kv = || {
         m.kept(TensorType::new(
             kept_rows([KvHeads.into(), HeadDim.into()]),
@@ -587,7 +686,11 @@ fn stepper_of(c: &Config, host_embed: bool) -> Graph {
             Mixing::Full => LayerCache::Full { k: kv(), v: kv() },
         });
     }
-    let x = ple_in.unwrap_or_else(|| m.embed(&tokens, embed_w.as_ref().expect("embed")));
+    let base_x = ple_in.unwrap_or_else(|| m.embed(&tokens, embed_w.as_ref().expect("embed")));
+    let (x, mrope) = match &vis {
+        Some((mr, embeds, mask)) => (base_x.mul(&mask.expand(1, Hidden)).add(embeds), Some(mr)),
+        None => (base_x, None),
+    };
     let head_w = head.as_ref().or(embed_w.as_ref()).expect("head");
     if c.stack.taps.is_empty() {
         let [logits] = m.composite(Composite::Model, || {
@@ -597,6 +700,7 @@ fn stepper_of(c: &Config, host_embed: bool) -> Graph {
                 (&layers, &norm_w),
                 x,
                 &pos,
+                mrope,
                 Some((&slots, &caches)),
                 |_, _| {},
             );
@@ -612,6 +716,7 @@ fn stepper_of(c: &Config, host_embed: bool) -> Graph {
                 (&layers, &norm_w),
                 x,
                 &pos,
+                mrope,
                 Some((&slots, &caches)),
                 |at, row| sink.record(at, row),
             );
@@ -641,6 +746,7 @@ pub fn mtp_config(target: &Config) -> Config {
     c.stack.steps = Steps::Plain;
     c.stack.taps.clear();
     c.layers = vec![Mixing::Full];
+    c.multimodal = false;
     c
 }
 
@@ -731,9 +837,14 @@ fn mtp_stepper_of(c: &Config, host_embed: bool) -> Graph {
         let x = emb.concat(&hid).matmul(&w.fc);
         let [x] = m.composite(Composite::Layer, || {
             let h1 = norm(&x, &w.common.ln1, c.eps);
-            let mixed = w
-                .attn
-                .apply_step(&m, c, &h1, &positions, Some((&k_kept, &v_kept, &slots)));
+            let mixed = w.attn.apply_step(
+                &m,
+                c,
+                &h1,
+                &positions,
+                None,
+                Some((&k_kept, &v_kept, &slots)),
+            );
             let x = x.add(&mixed);
             let h2 = norm(&x, &w.common.ln2, c.eps);
             let [mlp] = m.composite(<Swiglu>::KIND, || [w.common.mlp.apply(&m, &h2)]);

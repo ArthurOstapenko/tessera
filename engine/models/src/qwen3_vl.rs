@@ -42,6 +42,35 @@ pub struct VisionConfig {
 }
 
 impl VisionConfig {
+    /// Parses `vision_config` from Qwen3-VL or Qwen3.5 `config.json`.
+    pub fn read(k: &mut Keys, max_merged: u64) -> Option<Self> {
+        let vis = At::top().under(VISION_CONFIG);
+        let depth: u64 = k.read_or(&vis, "depth", 0);
+        if depth == 0 {
+            return None;
+        }
+        k.fix(&vis, HIDDEN_ACT.name, json!("gelu_pytorch_tanh"));
+        let hidden: u64 = k.read(&vis, HIDDEN);
+        let text_hidden: u64 = k.read_or(&At::text_or_top(), HIDDEN, hidden);
+        let deepstack_indexes: Vec<u64> = k.read_or(&vis, "deepstack_visual_indexes", Vec::new());
+        Some(Self {
+            depth,
+            hidden,
+            intermediate: k.read(&vis, FFN),
+            heads: k.read(&vis, "num_heads"),
+            out_hidden: k.read_or(&vis, "out_hidden_size", text_hidden),
+            patch_size: k.read_or(&vis, "patch_size", 16),
+            temporal_patch_size: k.read_or(&vis, "temporal_patch_size", 2),
+            in_channels: k.read_or(&vis, "in_channels", 3),
+            merge_size: k.read_or(&vis, "spatial_merge_size", 2),
+            pos_embed_count: k.read_or(&vis, "num_position_embeddings", 2304),
+            deepstack_indexes,
+            eps: 1e-6,
+            rope_theta: 10_000.0,
+            max_merged,
+        })
+    }
+
     /// Elements per flattened spatio-temporal patch.
     pub fn patch_dim(&self) -> u64 {
         self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size
@@ -152,26 +181,10 @@ impl Config {
         let theta: f32 = k.read_or(&rope_at, ROPE_THETA, 5_000_000.0);
         let sec_at = text.under(ROPE_SCALING).or(text.under(ROPE_PARAMETERS));
         let mrope_section: [u32; 3] = k.read_or(&sec_at, "mrope_section", [24, 20, 20]);
-
-        let vis = At::top().under(VISION_CONFIG);
-        k.fix(&vis, HIDDEN_ACT.name, json!("gelu_pytorch_tanh"));
-        let deepstack_indexes: Vec<u64> = k.read_or(&vis, "deepstack_visual_indexes", Vec::new());
-        let vision = VisionConfig {
-            depth: k.read(&vis, "depth"),
-            hidden: k.read(&vis, HIDDEN),
-            intermediate: k.read(&vis, FFN),
-            heads: k.read(&vis, "num_heads"),
-            out_hidden: k.read_or(&vis, "out_hidden_size", hidden),
-            patch_size: k.read_or(&vis, "patch_size", 16),
-            temporal_patch_size: k.read_or(&vis, "temporal_patch_size", 2),
-            in_channels: k.read_or(&vis, "in_channels", 3),
-            merge_size: k.read_or(&vis, "spatial_merge_size", 2),
-            pos_embed_count: k.read_or(&vis, "num_position_embeddings", 2304),
-            deepstack_indexes,
-            eps: 1e-6,
-            rope_theta: 10_000.0,
-            max_merged,
-        };
+        let vision = VisionConfig::read(k, max_merged).unwrap_or_else(|| {
+            k.misfit(VISION_CONFIG.name, "missing vision_config.depth");
+            Self::small().vision
+        });
         let text_cfg = TextConfig {
             vocab,
             hidden,

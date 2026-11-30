@@ -1,7 +1,10 @@
 //! Shared vision tower worker thread for multimodal chat models.
 
 use crate::Error;
-use crate::vision::{MERGE, PATCH, decode_image, glm53, resize_lanczos, smart_resize};
+use crate::vision::{
+    EncodedImage, MERGE, PATCH, decode_image, encode_image, glm53, pack_vision, resize_lanczos,
+    smart_resize,
+};
 use std::sync::{Mutex, mpsc};
 use tessera_bundle::{DecoderVision, VisionKind};
 use tessera_engine::progress::Progress;
@@ -20,6 +23,7 @@ struct Hy4Packed {
 enum PackedInputs {
     Hy4(Hy4Packed),
     Glm53(glm53::PackedBatch),
+    Qwen35(Vec<EncodedImage>),
 }
 
 impl PackedInputs {
@@ -36,6 +40,10 @@ impl PackedInputs {
                 Tensor::u32(vec![b.total_m, 4, 3], b.rot_coords),
                 Tensor::u32(vec![b.total_m, 4, 2], b.bounds),
             ],
+            Self::Qwen35(images) => {
+                let refs: Vec<&EncodedImage> = images.iter().collect();
+                pack_vision(&refs)
+            }
         }
     }
 }
@@ -131,6 +139,7 @@ impl VisionTower {
         match self.kind {
             VisionKind::Hy4 => "hy4",
             VisionKind::Glm53 => "glm53v",
+            VisionKind::Qwen35 => "qwen35",
         }
     }
 
@@ -139,6 +148,10 @@ impl VisionTower {
         match self.kind {
             VisionKind::Hy4 => None,
             VisionKind::Glm53 => Some(("<|image|>", "<|begin_of_image|><|image|><|end_of_image|>")),
+            VisionKind::Qwen35 => Some((
+                "<|image_pad|>",
+                "<|vision_start|><|image_pad|><|vision_end|>",
+            )),
         }
     }
 
@@ -195,6 +208,27 @@ impl VisionTower {
                     &prepped,
                     |p| (p.vit_h / glm53::MERGE, p.vit_w / glm53::MERGE),
                     |slice| PackedInputs::Glm53(glm53::pack_batch(slice)),
+                )?
+            }
+            VisionKind::Qwen35 => {
+                let mut prepped = Vec::with_capacity(raw_images.len());
+                for bytes in raw_images {
+                    let im = decode_image(bytes)?;
+                    let enc = encode_image(&im, self.min_pixels, self.max_pixels, self.pos_grid)?;
+                    let merged = enc.tokens();
+                    if merged > self.max_merged {
+                        return Err(format!(
+                            "image needs {merged} merged tokens (max {})",
+                            self.max_merged
+                        )
+                        .into());
+                    }
+                    prepped.push(enc);
+                }
+                self.run_chunks(
+                    &prepped,
+                    |p| (p.vit_h / MERGE, p.vit_w / MERGE),
+                    |slice| PackedInputs::Qwen35(slice.to_vec()),
                 )?
             }
         };

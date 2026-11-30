@@ -39,50 +39,14 @@ const MLP: [(&str, &str); 3] = [
 ];
 
 const VISION_SIDECARS: [&str; 2] = ["dense/vision-bf16.safetensors", "vision-bf16.safetensors"];
-
-type Hy4VisionOffer = (
-    Option<std::path::PathBuf>,
-    Box<dyn tessera_checkpoint::Offer>,
-);
-
-fn has_hy4_vision(offer: &dyn tessera_checkpoint::Offer) -> bool {
-    offer
-        .slices()
-        .iter()
-        .any(|s| s.name == "vit.embeddings.patch_embedding.weight")
-}
+const VISION_PATCH: &str = "vit.embeddings.patch_embedding.weight";
 
 fn vision_offer(
     dir: &std::path::Path,
     manifest: Option<&str>,
     overrides: &crate::Overrides,
-) -> Result<Option<Hy4VisionOffer>> {
-    if let Some(path) = overrides.vision_path() {
-        let offer = tessera_checkpoint::open(path, None)?;
-        if !has_hy4_vision(offer.as_ref()) {
-            return Err(format!(
-                "{}: missing vit.embeddings.patch_embedding.weight",
-                path.display()
-            )
-            .into());
-        }
-        return Ok(Some((Some(path.to_path_buf()), offer)));
-    }
-    for rel in VISION_SIDECARS {
-        let sidecar = dir.join(rel);
-        if sidecar.is_file()
-            && let Ok(offer) = tessera_checkpoint::open(&sidecar, None)
-            && has_hy4_vision(offer.as_ref())
-        {
-            return Ok(Some((Some(sidecar), offer)));
-        }
-    }
-    if let Ok(offer) = tessera_checkpoint::open(dir, manifest)
-        && has_hy4_vision(offer.as_ref())
-    {
-        return Ok(Some((None, offer)));
-    }
-    Ok(None)
+) -> Result<Option<crate::family::VisionOffer>> {
+    crate::family::vision_offer(dir, manifest, overrides, &VISION_SIDECARS, VISION_PATCH)
 }
 
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
