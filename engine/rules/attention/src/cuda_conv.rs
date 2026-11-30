@@ -12,24 +12,24 @@ use tessera_lower::{
 const KERNEL: &str = include_str!("cuda_conv.cu");
 const SPAN_ROWS: usize = 65;
 const MAX_HIST: usize = 16;
-const THREADS: usize = 128;
-const ROWS_THREADS: usize = 64;
+const THREADS: usize = 64;
+const ROWS_THREADS: usize = 32;
 const RTILE: usize = 16;
 const SMEM: usize = 1220;
-const ROWS_SMEM: usize = 588;
+const ROWS_SMEM: usize = 576;
 
 tessera_device::device_module!(pub cuda_conv_source = Cuda("cuda_conv.kernel", KERNEL));
 
 fn out_entry(span: bool, bf16: bool, dynamic: bool) -> &'static str {
     match (span, bf16, dynamic) {
-        (true, false, false) => "cuda_conv_span_f32_s",
-        (true, true, false) => "cuda_conv_span_bf16_s",
-        (true, false, true) => "cuda_conv_span_f32_d",
-        (true, true, true) => "cuda_conv_span_bf16_d",
-        (false, false, false) => "cuda_conv_rows_f32_s",
-        (false, true, false) => "cuda_conv_rows_bf16_s",
-        (false, false, true) => "cuda_conv_rows_f32_d",
-        (false, true, true) => "cuda_conv_rows_bf16_d",
+        (true, false, false) => "cc_span64_f32_s",
+        (true, true, false) => "cc_span64_bf16_s",
+        (true, false, true) => "cc_span64_f32_d",
+        (true, true, true) => "cc_span64_bf16_d",
+        (false, false, false) => "cc_rows32_f32_s",
+        (false, true, false) => "cc_rows32_bf16_s",
+        (false, false, true) => "cc_rows32_f32_d",
+        (false, true, true) => "cc_rows32_bf16_d",
     }
 }
 

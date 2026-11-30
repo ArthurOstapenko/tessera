@@ -8,7 +8,7 @@ use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{COMMIT, Device, Limits, PEEK, Pins, Platform, lower};
+use tessera_lower::{COMMIT, Device, Limits, PEEK, Pins, Platform, Source, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, max_abs_diff};
@@ -581,4 +581,86 @@ fn cuda_conv_peek_promote() {
             "post-promote taps={taps} dil={dilation} off={off:e}"
         );
     }
+}
+
+#[test]
+fn cuda_conv_legacy_override() {
+    let cuda = Platform {
+        backend: "cuda".into(),
+        arch: "sm_120".into(),
+        units: 170,
+        bandwidth: 1792e9,
+        ..Platform::assumed(Limits::assumed())
+    };
+    let dev = Device::guess(&host()).on(cuda);
+    let dev_bf16 = dev.clone().pinned(Pins::all(BF16_FORM));
+    for (rows, bf16, dynamic, want_entry) in [
+        (80usize, false, false, "cc_span64_f32_s"),
+        (80, true, false, "cc_span64_bf16_s"),
+        (80, false, true, "cc_span64_f32_d"),
+        (16, false, false, "cc_rows32_f32_s"),
+        (16, true, false, "cc_rows32_bf16_s"),
+        (16, false, true, "cc_rows32_f32_d"),
+    ] {
+        let g = graph_with(256, 4, 1, dynamic, 0, bf16);
+        let d = if bf16 { &dev_bf16 } else { &dev };
+        let plan = lower(&g, 0, &sizes(rows), d).unwrap();
+        let entry = plan
+            .steps
+            .iter()
+            .find_map(|s| match s.kernel.source() {
+                Source::Fixed { entry, .. } if s.kernel.name().contains("conv_") => Some(entry),
+                _ => None,
+            })
+            .expect("cuda conv entry");
+        assert_eq!(entry, want_entry);
+    }
+
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(mut settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("tessera-conv-legacy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for legacy in [
+        "cuda_conv_span_f32_s",
+        "cuda_conv_span_bf16_s",
+        "cuda_conv_span_f32_d",
+        "cuda_conv_span_bf16_d",
+        "cuda_conv_rows_f32_s",
+        "cuda_conv_rows_bf16_s",
+        "cuda_conv_rows_f32_d",
+        "cuda_conv_rows_bf16_d",
+    ] {
+        std::fs::write(dir.join(format!("{legacy}.cu")), "INVALID LEGACY OVERRIDE;").unwrap();
+        std::fs::write(
+            dir.join(format!("{legacy}.launch.toml")),
+            "block = [128, 1, 1]\n",
+        )
+        .unwrap();
+    }
+    settings.kernels = Some(dir.clone());
+    let live_dev = Device::guess(&settings);
+    let g = graph_with(256, 4, 1, false, 0, false);
+    let mut draws = Noise(0x1E6A_C400);
+    for at in [run_of(0, 0, 80), run_of(0, 0, 16)] {
+        let mut store = Store::default();
+        let inputs = feeds_with(&at, 256, 4, false, &mut draws);
+        let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+        let plan = lower(&g, 0, &sizes(at.len()), &live_dev).unwrap();
+        let mut runner = open(plan, &settings).unwrap();
+        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+        let got = runner.run(&views).unwrap().remove(0);
+        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(
+            off < 1e-4,
+            "legacy override leaked rows={} off={off:e}",
+            at.len()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

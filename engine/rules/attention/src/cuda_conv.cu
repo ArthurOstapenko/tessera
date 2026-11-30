@@ -8,8 +8,8 @@ using namespace tessera;
 
 namespace {
 
-constexpr u32 CC_THREADS = 128u;
-constexpr u32 CC_ROWS_THREADS = 64u;
+constexpr u32 CC_THREADS = 64u;
+constexpr u32 CC_ROWS_THREADS = 32u;
 constexpr u32 CC_ROWS_MAX = 64u;
 constexpr u32 CC_RTILE = 16u;
 constexpr u32 CC_MAX_HIST = 16u;
@@ -149,15 +149,55 @@ TESSERA_FN void cc_state_body(
     u32 width,
     u32 hist_len,
     int sm_st[CC_MAX_HIST + 1u],
-    u32 sm_mask[4],
+    u32 sm_mask[2],
     u32& sm_done,
     u32& sm_have) {
-    u32 c_blocks = (width + 511u) >> 9u;
+    u32 c_blocks = (width + 255u) >> 8u;
     u32 cb = blockIdx.x % c_blocks;
     u32 s = blockIdx.x / c_blocks;
     if (s >= seqs) return;
 
     u32 tid = threadIdx.x;
+    u32 c = (cb * CC_THREADS + tid) << 2u;
+    u64 base = (u64(s) * hist_len) * width + c;
+
+    // Fast path for contiguous tail ending on this slot.
+    bool fast_ok = false;
+    if (rows > hist_len && slots[rows - 1u] == s) {
+        u32 p_last = positions[rows - 1u];
+        if (p_last >= hist_len) {
+            fast_ok = true;
+            if (tid <= hist_len) {
+                u32 idx = rows - 1u - tid;
+                fast_ok = (slots[idx] == s) && (positions[idx] == p_last - tid);
+            }
+        }
+    }
+    if (__syncthreads_and(fast_ok)) {
+        if (c < width) {
+            for (u32 k = 0u; k < hist_len; k++) {
+                cc_st_f4(keep + base + u64(k) * width, cc_ld_f4(x + u64(rows - hist_len + k) * width + c));
+            }
+        }
+        return;
+    }
+
+    // Vectorized early exit when slot never appears in batch.
+    bool hit = false;
+    if ((reinterpret_cast<u64>(slots) & 15ull) == 0ull) {
+        u32 vec_n = rows & ~3u;
+        for (u32 i = tid << 2u; i < vec_n; i += CC_THREADS << 2u) {
+            uint4 sv = *reinterpret_cast<const uint4*>(slots + i);
+            if (sv.x == s || sv.y == s || sv.z == s || sv.w == s) hit = true;
+        }
+        if (vec_n + tid < rows && slots[vec_n + tid] == s) hit = true;
+    } else {
+        for (u32 i = tid; i < rows; i += CC_THREADS) {
+            if (slots[i] == s) hit = true;
+        }
+    }
+    if (!__syncthreads_or(hit)) return;
+
     u32 warp = tid >> 5u;
     u32 lane = tid & 31u;
     u32 m = 1u;
@@ -175,19 +215,19 @@ TESSERA_FN void cc_state_body(
 
     for (u32 rem = rows; rem > 0u;) {
         u32 chunk = (rem >= CC_THREADS) ? CC_THREADS : rem;
-        u32 base = rem - chunk;
-        rem = base;
-        bool match = (tid < chunk) && (slots[base + tid] == s);
+        u32 b_row = rem - chunk;
+        rem = b_row;
+        bool match = (tid < chunk) && (slots[b_row + tid] == s);
         u32 mask = __ballot_sync(0xFFFFFFFFu, match);
         if (lane == 0u) sm_mask[warp] = mask;
         prim::block_sync();
-        if (tid == 0u && (sm_mask[0] | sm_mask[1] | sm_mask[2] | sm_mask[3]) != 0u) {
-            for (int w = 3; w >= 0 && !fresh; w--) {
+        if (tid == 0u && (sm_mask[0] | sm_mask[1]) != 0u) {
+            for (int w = 1; w >= 0 && !fresh; w--) {
                 u32 wm = sm_mask[w];
                 while (wm != 0u) {
                     u32 bit = 31u - u32(__clz(wm));
                     wm &= ~(1u << bit);
-                    u32 i = base + (u32(w) << 5u) + bit;
+                    u32 i = b_row + (u32(w) << 5u) + bit;
                     u32 p = positions[i];
                     if (!have) {
                         have = 1u;
@@ -229,10 +269,8 @@ TESSERA_FN void cc_state_body(
     }
     prim::block_sync();
 
-    u32 c = (cb * CC_THREADS + tid) << 2u;
     if (!sm_have || c >= width) return;
 
-    u64 base = (u64(s) * hist_len) * width + c;
     for (u32 k = 0u; k < hist_len; k++) {
         int idx = sm_st[hist_len - k];
         float4 v;
@@ -277,7 +315,7 @@ TESSERA_FN void cc_span_body(
         return;
     }
 
-    u32 c_blocks = (width + 511u) >> 9u;
+    u32 c_blocks = (width + 255u) >> 8u;
     u32 cb = blockIdx.x % c_blocks;
     u32 rb = blockIdx.x / c_blocks;
     u32 r0 = rb * CC_RTILE;
@@ -286,35 +324,30 @@ TESSERA_FN void cc_span_body(
     u32 tid = threadIdx.x;
     u32 c = (cb * CC_THREADS + tid) << 2u;
 
-    if (tid == 0u) {
-        u32 ok = 0u;
-        if (r0 >= hist_len) {
-            u32 p0 = positions[r0];
-            u32 s0 = slots[r0];
-            if (p0 >= hist_len && s0 < seqs) {
-                u32 base_r = r0 - hist_len;
-                u32 base_p = p0 - hist_len;
-                bool clean_prev =
-                    (base_r == 0u) || (slots[base_r - 1u] == s0 && positions[base_r - 1u] != base_p);
-                ok = clean_prev ? 1u : 0u;
-                for (u32 k = 0u; ok != 0u && k < rn + hist_len; k++) {
-                    if (slots[base_r + k] != s0 || positions[base_r + k] != base_p + k) {
-                        ok = 0u;
-                        break;
-                    }
-                }
+    bool ok = false;
+    if (r0 >= hist_len) {
+        u32 p0 = positions[r0];
+        u32 s0 = slots[r0];
+        if (p0 >= hist_len && s0 < seqs) {
+            u32 base_r = r0 - hist_len;
+            u32 base_p = p0 - hist_len;
+            ok = true;
+            if (tid < rn + hist_len) {
+                ok = (slots[base_r + tid] == s0) && (positions[base_r + tid] == base_p + tid);
+            }
+            if (tid == 0u && base_r > 0u) {
+                ok = ok && (slots[base_r - 1u] == s0) && (positions[base_r - 1u] != base_p);
             }
         }
-        sm_flag = ok;
     }
-    prim::block_sync();
-
-    bool contig = (sm_flag != 0u);
-    if (!contig && tid < rn) {
-        cc_resolve_row(
-            slots, positions, r0 + tid, hist_len, sm_lag[tid], sm_trow[tid], sm_slot[tid]);
+    bool contig = (__syncthreads_and(ok) != 0);
+    if (!contig) {
+        if (tid < rn) {
+            cc_resolve_row(
+                slots, positions, r0 + tid, hist_len, sm_lag[tid], sm_trow[tid], sm_slot[tid]);
+        }
+        prim::block_sync();
     }
-    prim::block_sync();
 
     if (c >= width) return;
 
@@ -395,31 +428,31 @@ TESSERA_FN float4 cc_ld_hist(
     return cc_f4_zero();
 }
 
-// Single-launch vectorized per-slot scan for short/multi-slot verify batches (rows <= 64).
+// Single-warp vectorized per-slot scan for short batches (rows <= 64).
 template <bool W_BF16, bool DYNAMIC>
 TESSERA_FN void cc_rows_body(
     const float* x, const u8* w, const u32* slots, const u32* positions, const float* res,
     const float* state, float* out, float* keep, float scale, u32 rows, u32 seqs, u32 width,
     u32 taps, u32 dilation, u32 post, u32 mode) {
-    u32 c_blocks = (width + 255u) >> 8u;
+    u32 c_blocks = (width + 127u) >> 7u;
     u32 cb = blockIdx.x % c_blocks;
     u32 s = blockIdx.x / c_blocks;
     if (s >= seqs) return;
 
     __shared__ u32 sm_row[CC_ROWS_MAX];
     __shared__ u32 sm_pos[CC_ROWS_MAX];
-    __shared__ u32 sm_mask[2];
     __shared__ int sm_h[CC_MAX_HIST];
-    __shared__ u32 sm_n;
 
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 mask = __ballot_sync(0xFFFFFFFFu, (tid < rows) && (slots[tid] == s));
-    if (lane == 0u) sm_mask[warp] = mask;
-    prim::block_sync();
+    u32 tid = threadIdx.x;
+    u32 m0 = __ballot_sync(0xFFFFFFFFu, (tid < rows) && (slots[tid] == s));
+    u32 m1 = __ballot_sync(0xFFFFFFFFu, ((tid + 32u) < rows) && (slots[tid + 32u] == s));
+    if ((m0 | m1) == 0u) return;
+
+    u32 cnt = 0u;
     if (tid == 0u) {
-        u32 cnt = 0u;
+        u32 ms[2] = {m0, m1};
         for (u32 w_i = 0u; w_i < 2u; w_i++) {
-            u32 m = sm_mask[w_i];
+            u32 m = ms[w_i];
             while (m != 0u) {
                 u32 r = (w_i << 5u) + u32(__ffs(int(m)) - 1);
                 m &= m - 1u;
@@ -427,11 +460,9 @@ TESSERA_FN void cc_rows_body(
                 sm_pos[cnt++] = positions[r];
             }
         }
-        sm_n = cnt;
     }
-    prim::block_sync();
-    u32 n_hit = sm_n;
-    if (n_hit == 0u) return;
+    u32 n_hit = __shfl_sync(0xFFFFFFFFu, cnt, 0);
+    __syncwarp();
 
     u32 c = (cb * CC_ROWS_THREADS + tid) << 2u;
     u32 hist_len = (taps - 1u) * dilation;
@@ -454,7 +485,7 @@ TESSERA_FN void cc_rows_body(
                 }
             }
         }
-        prim::block_sync();
+        __syncwarp();
         if (c < width) {
             for (u32 k = 0u; k < hist_len; k++) {
                 cc_st_f4(keep + base + u64(k) * width, cc_ld_hist(sm_h[k], x, state, base, width, c));
@@ -506,7 +537,7 @@ TESSERA_FN void cc_rows_body(
                 for (u32 k = 0u; k < hist_len; k++) sm_h[k] = -1;
             }
         }
-        prim::block_sync();
+        __syncwarp();
         u64 row_off = u64(r) * width + c;
         if (pos != prev) {
             if (c < width) {
@@ -529,7 +560,7 @@ TESSERA_FN void cc_rows_body(
                 }
                 last = sum;
             }
-            prim::block_sync();
+            __syncwarp();
             if (tid == 0u) {
                 for (u32 k = 0u; k + 1u < hist_len; k++) sm_h[k] = sm_h[k + 1u];
                 sm_h[hist_len - 1u] = int(r);
@@ -539,7 +570,7 @@ TESSERA_FN void cc_rows_body(
         if (c < width) cc_st_f4(out + row_off, cc_post4(last, x, res, row_off, scale, post));
     }
     if (mode == 0u) {
-        prim::block_sync();
+        __syncwarp();
         if (c < width) {
             for (u32 k = 0u; k < hist_len; k++) {
                 cc_st_f4(keep + base + u64(k) * width, cc_ld_hist(sm_h[k], x, state, base, width, c));
@@ -551,7 +582,7 @@ TESSERA_FN void cc_rows_body(
 }  // namespace
 
 #define CUDA_CONV_SPAN_ENTRY(NAME, W_BF16, DYNAMIC)                                                \
-extern "C" __global__ __launch_bounds__(128, 4) void NAME(                                         \
+extern "C" __global__ __launch_bounds__(64, 8) void NAME(                                          \
     const float* x, const u8* w, const u32* slots, const u32* positions, const float* res,         \
     const float* state, float* out, float* keep, float scale, u32 rows, u32 seqs, u32 width,       \
     u32 taps, u32 dilation, u32 post, u32 phase) {                                                 \
@@ -561,7 +592,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void NAME(                      
 }
 
 #define CUDA_CONV_ROWS_ENTRY(NAME, W_BF16, DYNAMIC)                                                \
-extern "C" __global__ __launch_bounds__(64, 4) void NAME(                                          \
+extern "C" __global__ __launch_bounds__(32, 8) void NAME(                                          \
     const float* x, const u8* w, const u32* slots, const u32* positions, const float* res,         \
     const float* state, float* out, float* keep, float scale, u32 rows, u32 seqs, u32 width,       \
     u32 taps, u32 dilation, u32 post, u32 mode) {                                                  \
@@ -570,13 +601,13 @@ extern "C" __global__ __launch_bounds__(64, 4) void NAME(                       
         post, mode);                                                                               \
 }
 
-CUDA_CONV_SPAN_ENTRY(cuda_conv_span_f32_s, false, false)
-CUDA_CONV_SPAN_ENTRY(cuda_conv_span_bf16_s, true, false)
-CUDA_CONV_SPAN_ENTRY(cuda_conv_span_f32_d, false, true)
-CUDA_CONV_SPAN_ENTRY(cuda_conv_span_bf16_d, true, true)
-CUDA_CONV_ROWS_ENTRY(cuda_conv_rows_f32_s, false, false)
-CUDA_CONV_ROWS_ENTRY(cuda_conv_rows_bf16_s, true, false)
-CUDA_CONV_ROWS_ENTRY(cuda_conv_rows_f32_d, false, true)
-CUDA_CONV_ROWS_ENTRY(cuda_conv_rows_bf16_d, true, true)
+CUDA_CONV_SPAN_ENTRY(cc_span64_f32_s, false, false)
+CUDA_CONV_SPAN_ENTRY(cc_span64_bf16_s, true, false)
+CUDA_CONV_SPAN_ENTRY(cc_span64_f32_d, false, true)
+CUDA_CONV_SPAN_ENTRY(cc_span64_bf16_d, true, true)
+CUDA_CONV_ROWS_ENTRY(cc_rows32_f32_s, false, false)
+CUDA_CONV_ROWS_ENTRY(cc_rows32_bf16_s, true, false)
+CUDA_CONV_ROWS_ENTRY(cc_rows32_f32_d, false, true)
+CUDA_CONV_ROWS_ENTRY(cc_rows32_bf16_d, true, true)
 
 #endif
