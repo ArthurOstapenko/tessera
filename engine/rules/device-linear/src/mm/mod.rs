@@ -162,12 +162,10 @@ impl MmKind {
             MmKind::Bf16Split | MmKind::Bf16SplitK => (xp * 2 * 16 * 36 + 4 * 8 * 36) * 4,
             MmKind::Bf16Tall | MmKind::Bf16TallSplit => (64 * 68) * 4,
             MmKind::Bf16Wide => (64 * 132) * 4,
-            MmKind::Mxfp8
-            | MmKind::Mxfp8Split
-            | MmKind::Mxfp8Wide
-            | MmKind::Mxfp8WideSplit
-            | MmKind::Mxfp8Mid
-            | MmKind::Mxfp8MidSplit => 4 * 32 * 17 * 4,
+            MmKind::Mxfp8 | MmKind::Mxfp8Wide | MmKind::Mxfp8Mid => 4 * 32 * 17 * 4,
+            MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Mxfp8MidSplit => {
+                4 * 32 * 17 * 4 + 4
+            }
             MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => (3 * 64 * 36 + 64) * 4,
             MmKind::Int4 | MmKind::Int4Split | MmKind::Int4Wide | MmKind::Int4WideSplit => {
                 16 * 76 * 4
@@ -189,15 +187,14 @@ impl MmKind {
             MmKind::Bf16Split => (n.div_ceil(16), m.div_ceil(16)),
             MmKind::Bf16SplitK => (n.div_ceil(16) * ks, m.div_ceil(16)),
             MmKind::Mxfp8Wide | MmKind::Int4Wide => (n / 16, m.div_ceil(16)),
-            MmKind::Int4WideSplit => ((n / 16) * ks, m.div_ceil(16)),
+            MmKind::Mxfp8WideSplit | MmKind::Int4WideSplit => ((n / 16) * ks, m.div_ceil(16)),
+            MmKind::Mxfp8Mid => (n / 16, m.div_ceil(32)),
+            MmKind::Mxfp8MidSplit => ((n / 16) * ks, m.div_ceil(32)),
             MmKind::Bf16Wide => (n.div_ceil(128), m.div_ceil(64)),
             MmKind::Bf16Tall | MmKind::Mxfp8Tall => (n.div_ceil(64), m.div_ceil(64)),
             MmKind::Bf16TallSplit | MmKind::Mxfp8TallSplit => (n.div_ceil(64) * ks, m.div_ceil(64)),
-            MmKind::Mxfp8 | MmKind::Mxfp8Mid | MmKind::Int4 => (n / 16, 1),
-            MmKind::Mxfp8Split
-            | MmKind::Mxfp8WideSplit
-            | MmKind::Mxfp8MidSplit
-            | MmKind::Int4Split => ((n / 16) * ks, 1),
+            MmKind::Mxfp8 | MmKind::Int4 => (n / 16, 1),
+            MmKind::Mxfp8Split | MmKind::Int4Split => ((n / 16) * ks, 1),
             MmKind::Int4Tall => (n.div_ceil(128), m.div_ceil(64)),
             MmKind::Int4TallSplit => (n.div_ceil(128) * ks, m.div_ceil(64)),
         }

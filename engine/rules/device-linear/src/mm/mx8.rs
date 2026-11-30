@@ -503,28 +503,49 @@ pub(super) fn mxfp8_small_load(load: &mut Load, kind: MmKind, ks: usize, m: usiz
 
 fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site(tree, mat)?;
-    let tall_rows = knob(tree, "fast_mm_mxfp8", "tall_rows", 16).min(16);
+    let tall_rows = knob(tree, "fast_mm_mxfp8", "tall_rows", 32).min(32);
     if site.form.name() != "mxfp8"
-        || site.m > tall_rows
+        || site.m > 64
         || set_ks(tree, "fast_mm_mxfp8_sk", site.k / 256).is_some()
     {
         return None;
     }
     let chunks = site.k / 256;
     let nb = site.n / 16;
-    if chunks <= 1 || nb >= 384 {
-        return None;
-    }
-    let cap = if nb >= 128 { 4 } else { 12 }.min(chunks);
-    let ks = pick_divisor(chunks, 576usize.div_ceil(nb).clamp(1, cap), cap);
-    if ks <= site.ks {
-        return None;
-    }
     let wide_rows = knob(tree, "fast_mm_mxfp8", "wide_rows", 8);
-    let kind = if site.m > wide_rows {
-        MmKind::Mxfp8WideSplit
+    let narrow = site.m > 16 && nb < 16;
+    let (kind, ks) = if site.m > 16 && site.m <= tall_rows && !narrow {
+        let min_g = knob(tree, "fast_mm_mxfp8", "tall_min_groups", 160);
+        let target = knob(tree, "fast_mm_mxfp8", "tall_target_groups", 192);
+        let ks = mxfp8_tile_ks(site.m, site.n, site.k, 64, min_g, 64, target);
+        let kind = if ks > 1 {
+            MmKind::Mxfp8TallSplit
+        } else {
+            MmKind::Mxfp8Tall
+        };
+        if site.kind == kind && ks <= site.ks {
+            return None;
+        }
+        (kind, ks)
     } else {
-        MmKind::Mxfp8Split
+        let (kind, down) = if site.m <= wide_rows {
+            (MmKind::Mxfp8Split, 1)
+        } else if site.m <= 16 || narrow {
+            (MmKind::Mxfp8WideSplit, site.m.div_ceil(16))
+        } else {
+            return None;
+        };
+        let base = nb * down;
+        if chunks <= 1 || base >= 384 || (site.m > tall_rows && base >= 96) {
+            return None;
+        }
+        let cap = if base >= 128 { 4 } else { 12 }.min(chunks);
+        let target: usize = if site.m > tall_rows { 192 } else { 576 };
+        let ks = pick_divisor(chunks, target.div_ceil(base).clamp(1, cap), cap);
+        if ks <= 1 || (site.kind == kind && ks <= site.ks) {
+            return None;
+        }
+        (kind, ks)
     };
     site.kind = kind;
     site.ks = ks;
@@ -542,8 +563,16 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
 pub(crate) fn propose_mm_mxfp8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_cuda_site(tree, at, mxfp8_wide_site)?;
     let code = epilogue::code(epi.mode);
-    if matches!(site.kind, MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit)
-        && (matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD) || has_bias2(epi.mode))
+    if matches!(
+        site.kind,
+        MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Mxfp8MidSplit
+    ) && (matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD) || has_bias2(epi.mode))
+    {
+        return None;
+    }
+    if !site.kind.is_split()
+        && !site.kind.takes_bias2()
+        && (code == EPI_BIAS_ADD || has_bias2(epi.mode))
     {
         return None;
     }

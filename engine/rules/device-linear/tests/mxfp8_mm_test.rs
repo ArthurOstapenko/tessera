@@ -6,7 +6,7 @@ use tessera_linear as _;
 
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, DType, Dim, Graph, Node, NodeId, Op, Port, Role, Row, Stage};
+use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Node, NodeId, Op, Port, Role, Row, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Device, Limits, Pins, Platform, Site, Source, lower};
@@ -74,11 +74,17 @@ fn mxfp8_small_batch_smem() {
         ..Platform::host(limits)
     };
     let dev = Device::default().on(cuda).pinned(Pins::all(form));
-    for (k, n, m, want) in [
-        (1024, 4096, 8, "tessera_mm_mxfp8_r8"),
-        (2048, 576, 8, "tessera_mm_mxfp8_r8_sk"),
-        (1024, 4096, 16, "tessera_mm_mxfp8_r16"),
-        (2048, 576, 16, "tessera_mm_mxfp8_r16_sk"),
+    for (k, n, m, want, smem) in [
+        (1024, 4096, 8, "tessera_mm_mxfp8_r8", 4 * 32 * 17 * 4),
+        (2048, 576, 8, "tessera_mm_mxfp8_r8_sk", 4 * 32 * 17 * 4 + 4),
+        (1024, 4096, 16, "tessera_mm_mxfp8_r16", 4 * 32 * 17 * 4),
+        (
+            2048,
+            576,
+            16,
+            "tessera_mm_mxfp8_r16_sk",
+            4 * 32 * 17 * 4 + 4,
+        ),
     ] {
         let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
         let step = &plan.steps[0];
@@ -86,7 +92,7 @@ fn mxfp8_small_batch_smem() {
             panic!("fixed source");
         };
         assert_eq!(entry, want);
-        assert_eq!(step.kernel.needs().group_bytes, 4 * 32 * 17 * 4);
+        assert_eq!(step.kernel.needs().group_bytes, smem);
     }
 }
 
@@ -126,11 +132,11 @@ fn cuda_mxfp8_mm_parity() {
         (2304, 512, 4, 0, false, false, "tessera_mm_mxfp8_r8_sk"),
         (2304, 3072, 8, 1, true, true, "tessera_mm_mxfp8_r8"),
         (2304, 512, 12, 0, true, true, "tessera_mm_mxfp8_r16_sk"),
-        (2304, 3072, 24, 0, false, false, "tessera_mm_mxfp8_r64_sk"),
+        (2304, 3072, 24, 0, false, false, "tessera_mm_mxfp8_r32"),
         (4608, 64, 48, 0, true, false, "tessera_mm_mxfp8_r64_sk"),
         (768, 10240, 48, 0, true, true, "tessera_mm_mxfp8_r64"),
         (768, 10240, 37, 1, false, false, "tessera_mm_mxfp8_r64"),
-        (2304, 10256, 32, 0, false, false, "tessera_mm_mxfp8_r64"),
+        (2304, 10256, 32, 0, false, false, "tessera_mm_mxfp8_r32"),
         (2304, 3072, 129, 0, false, false, "tessera_mm_mxfp8_prep"),
         (768, 512, 129, 0, true, true, "tessera_mm_mxfp8_prep"),
         (2304, 3072, 8, 0, true, false, "tessera_mm_mxfp8_r8_sk:wide"),
@@ -140,6 +146,26 @@ fn cuda_mxfp8_mm_parity() {
             16,
             0,
             true,
+            false,
+            "tessera_mm_mxfp8_r16_sk:wide",
+        ),
+        (
+            2304,
+            3072,
+            32,
+            0,
+            true,
+            false,
+            "tessera_mm_mxfp8_r64_sk:wide",
+        ),
+        (4608, 64, 48, 0, true, false, "tessera_mm_mxfp8_r16_sk:wide"),
+        (4608, 64, 32, 0, true, true, "tessera_mm_mxfp8_r16_sk:wide"),
+        (
+            4608,
+            64,
+            37,
+            1,
+            false,
             false,
             "tessera_mm_mxfp8_r16_sk:wide",
         ),
@@ -403,9 +429,10 @@ fn mxfp8_wide_sm_split() {
     let form = named("mxfp8").expect("mxfp8 form");
     let limits = Limits {
         group_bytes: 48 * 1024,
+        dynamic_group_bytes: 99 * 1024,
         ..Limits::assumed()
     };
-    let spark = Platform {
+    let mut spark = Platform {
         backend: "cuda".into(),
         name: "NVIDIA GB10".into(),
         arch: "sm_121".into(),
@@ -413,7 +440,8 @@ fn mxfp8_wide_sm_split() {
         bandwidth: 273e9,
         ..Platform::host(limits)
     };
-    let rtx5090 = Platform {
+    spark.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
+    let mut rtx5090 = Platform {
         backend: "cuda".into(),
         name: "NVIDIA GeForce RTX 5090".into(),
         arch: "sm_120".into(),
@@ -421,6 +449,7 @@ fn mxfp8_wide_sm_split() {
         bandwidth: 1792e9,
         ..Platform::host(limits)
     };
+    rtx5090.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
     let pick = |plat: &Platform, m: u64, n: u64, k: u64| -> (&'static str, usize) {
         let dev = Device::default().on(plat.clone()).pinned(Pins::all(form));
         let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).expect("lowers");
@@ -434,44 +463,82 @@ fn mxfp8_wide_sm_split() {
         };
         (entry, grid)
     };
+    const R8: &str = "tessera_mm_mxfp8_r8";
+    const R8_SK: &str = "tessera_mm_mxfp8_r8_sk";
+    const R16: &str = "tessera_mm_mxfp8_r16";
+    const R16_SK: &str = "tessera_mm_mxfp8_r16_sk";
+    const R64: &str = "tessera_mm_mxfp8_r64";
+    const R64_SK: &str = "tessera_mm_mxfp8_r64_sk";
     for (m, n, k, spark_want, wide_want) in [
-        (
-            8,
-            3072,
-            2304,
-            ("tessera_mm_mxfp8_r8", 192),
-            ("tessera_mm_mxfp8_r8_sk", 576),
-        ),
-        (
-            8,
-            2304,
-            3072,
-            ("tessera_mm_mxfp8_r8", 144),
-            ("tessera_mm_mxfp8_r8_sk", 576),
-        ),
-        (
-            8,
-            1024,
-            2304,
-            ("tessera_mm_mxfp8_r8_sk", 192),
-            ("tessera_mm_mxfp8_r8_sk", 576),
-        ),
-        (
-            16,
-            3072,
-            2304,
-            ("tessera_mm_mxfp8_r16", 192),
-            ("tessera_mm_mxfp8_r16_sk", 576),
-        ),
-        (
-            16,
-            2304,
-            3072,
-            ("tessera_mm_mxfp8_r16", 144),
-            ("tessera_mm_mxfp8_r16_sk", 576),
-        ),
+        (8, 3072, 2304, (R8, 192), (R8_SK, 576)),
+        (8, 2304, 3072, (R8, 144), (R8_SK, 576)),
+        (8, 1024, 2304, (R8_SK, 192), (R8_SK, 576)),
+        (16, 3072, 2304, (R16, 192), (R16_SK, 576)),
+        (16, 2304, 3072, (R16, 144), (R16_SK, 576)),
+        (32, 3072, 2304, (R64_SK, 432), (R64_SK, 432)),
+        (32, 201024, 2304, (R64, 3141), (R64, 3141)),
+        (48, 64, 4608, (R16_SK, 108), (R16_SK, 108)),
     ] {
         assert_eq!(pick(&spark, m, n, k), spark_want);
         assert_eq!(pick(&rtx5090, m, n, k), wide_want);
     }
+
+    let mut g = linear(&rows, 256, 16_384);
+    let mat = g.entries[0].outputs[0].node;
+    let mat_ty = g.nodes[mat.0 as usize].ty.clone();
+    let mut bias_ty = mat_ty.clone();
+    bias_ty.shape = vec![DimExpr::Const(16_384)].into();
+    let bias_port = g.entries[0].inputs.len() as u32;
+    g.entries[0].inputs.push(Port {
+        role: Role::Logits,
+        ty: bias_ty.clone(),
+    });
+    let bias_id = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op: Op::Input {
+            entry: 0,
+            port: bias_port,
+        },
+        args: vec![],
+        ty: bias_ty,
+        numerics: None,
+    });
+    let biased_id = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op: Op::Row(Row(vec![Stage::Add])),
+        args: vec![mat, bias_id],
+        ty: mat_ty.clone(),
+        numerics: None,
+    });
+    let resid_port = g.entries[0].inputs.len() as u32;
+    g.entries[0].inputs.push(Port {
+        role: Role::Logits,
+        ty: mat_ty.clone(),
+    });
+    let resid_id = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op: Op::Input {
+            entry: 0,
+            port: resid_port,
+        },
+        args: vec![],
+        ty: mat_ty.clone(),
+        numerics: None,
+    });
+    let out_id = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op: Op::Row(Row(vec![Stage::Add])),
+        args: vec![biased_id, resid_id],
+        ty: mat_ty,
+        numerics: None,
+    });
+    g.entries[0].outputs[0].node = out_id;
+    let dev = Device::default().on(rtx5090).pinned(Pins::all(form));
+    let plan = lower(&g, 0, &[(Rows, 32)], &dev).expect("lowers bias+residual");
+    assert!(
+        !plan.steps.iter().any(|s| {
+            matches!(s.kernel.source(), Source::Fixed { entry: R64, .. }) && s.reads.len() >= 4
+        }),
+        "direct tessera_mm_mxfp8_r64 must not fuse bias+residual without a bias pointer"
+    );
 }
