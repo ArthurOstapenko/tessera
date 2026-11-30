@@ -2,8 +2,7 @@
 
 use super::generate::{
     apply_host_tier, attach_kv, chat, check_lowering, guides, lowering, queue, ready_ranks,
-    user_rules,
-    wants_paged,
+    repack_target, user_rules, wants_paged,
 };
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
@@ -57,11 +56,13 @@ pub(super) fn spec_len(load: &Load, limit: usize, cost: CostModel, mtp_seeds: bo
 
 /// Opens a ranked target engine and loads its sharded weights.
 pub(super) fn open_target(
-    o: &Options,
+    load: &Load,
     links: Option<Links>,
     target: Bundle,
     settings: &Settings,
 ) -> Result<(Engine, Bundle), String> {
+    let o = load.options;
+    let target = repack_target(load, target)?;
     let mut recipe = lowering(o, target.pins.clone());
     if wants_paged(o, settings) && recipe.kept.page().is_none() {
         recipe.kept = Engine::paged_layout();
@@ -380,7 +381,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         .map_err(|e| e.to_string())
     })?;
     let mut drafter = open_drafter(o, draft_links, &pair, &settings)?;
-    let (mut engine, target) = open_target(o, target_links, pair.target, &settings)?;
+    let (mut engine, target) = open_target(load, target_links, pair.target, &settings)?;
     let seconds = start.elapsed().as_secs_f64();
     eprintln!(
         "{}: loaded target + dflash (block {}, slots {}) in {seconds:.1} s",

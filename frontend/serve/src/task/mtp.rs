@@ -159,7 +159,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
             .map_err(|e| e.to_string())
     })?;
     let mut drafter = open_mtp(o, draft_links, &pair, &settings)?;
-    let (mut engine, target) = open_target(o, target_links, pair.target, &settings)?;
+    let (mut engine, target) = open_target(load, target_links, pair.target, &settings)?;
     let seconds = start.elapsed().as_secs_f64();
     eprintln!(
         "{}: loaded target + mtp (layer {}, depth {depth}, slots {}) in {seconds:.1} s",
@@ -262,7 +262,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())
     })?;
-    let (mut engine, target) = open_target(o, target_links, combined, &settings)?;
+    let (mut engine, target) = open_target(load, target_links, combined, &settings)?;
     let seconds = start.elapsed().as_secs_f64();
     eprintln!(
         "{}: loaded target + dflash (block {dflash_block}) + mtp (layer {mtp_layer}, depth {depth}, slots {}) in {seconds:.1} s",
