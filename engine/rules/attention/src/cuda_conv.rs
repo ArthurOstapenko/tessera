@@ -20,7 +20,10 @@ const ROWS_SMEM: usize = 576;
 
 tessera_device::device_module!(pub cuda_conv_source = Cuda("cuda_conv.kernel", KERNEL));
 
-fn out_entry(span: bool, bf16: bool, dynamic: bool) -> &'static str {
+fn out_entry(span: bool, commit: bool, bf16: bool, dynamic: bool) -> &'static str {
+    if !span && commit {
+        return "cc_commit32";
+    }
     match (span, bf16, dynamic) {
         (true, false, false) => "cc_span64_f32_s",
         (true, true, false) => "cc_span64_bf16_s",
@@ -53,12 +56,18 @@ fn out_entry(span: bool, bf16: bool, dynamic: bool) -> &'static str {
     emits = f32_only,
     source = Source::cuda(
         cuda_conv_source(),
-        out_entry(self.span, self.w_form.name() == "bf16", self.dynamic),
+        out_entry(
+            self.span,
+            self.keeping == Keeping::Commits,
+            self.w_form.name() == "bf16",
+            self.dynamic,
+        ),
     ),
     launches = conv_launches,
     load = conv_load,
     load_key = load_key((
         self.span,
+        self.keeping == Keeping::Commits,
         self.seqs,
         self.rows,
         self.width,
@@ -138,12 +147,34 @@ fn conv_load(k: &CudaConv, _: usize) -> Option<Load> {
 
 fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
     let rows = k.keeping.rows(k.rows);
+    let state = step.read(step.reads.len() - 1);
+    if !k.span && k.keeping == Keeping::Commits {
+        let c_blocks = k.width.div_ceil(ROWS_THREADS * 4);
+        let hist_len = (k.taps - 1) * k.dilation;
+        return vec![Launch {
+            args: vec![
+                step.read(0),
+                step.read(2),
+                step.read(3),
+                state,
+                k.keeping.keep(step),
+                Arg::size(rows),
+                Arg::count(k.seqs),
+                Arg::count(k.width),
+                Arg::count(hist_len),
+            ],
+            shape: Shape::Grid {
+                across: k.seqs * c_blocks,
+                down: 1,
+                threads: ROWS_THREADS,
+            },
+        }];
+    }
     let res = if k.post == 2 {
         step.read(4)
     } else {
         step.read(0)
     };
-    let state = step.read(step.reads.len() - 1);
     let mut base = vec![
         step.read(0),
         step.read(1),
@@ -163,12 +194,8 @@ fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
     ];
     if !k.span {
         // Stores and Peeks both write outputs and `keep`.
-        let mode = match k.keeping {
-            Keeping::Stores | Keeping::Peeks => 0usize,
-            Keeping::Commits => 2,
-        };
-        base.push(Arg::count(mode));
         let c_blocks = k.width.div_ceil(ROWS_THREADS * 4);
+        base.push(Arg::count(0usize));
         return vec![Launch {
             args: base,
             shape: Shape::Grid {

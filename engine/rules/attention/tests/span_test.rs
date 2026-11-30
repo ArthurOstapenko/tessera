@@ -8,7 +8,10 @@ use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{COMMIT, Device, Limits, PEEK, Pins, Platform, Source, lower};
+use tessera_lower::{
+    Arg, COMMIT, Device, Extent, Keeping, Kernel, KernelRef, Launch, Limits, PEEK, Pins, Platform,
+    Shape, Slot, Source, Step, lower,
+};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, max_abs_diff};
@@ -509,6 +512,294 @@ fn cuda_conv_commit_sentinel() {
     let got_next = runner.run(&n_views).unwrap().remove(0);
     let off = max_abs_diff(got_next.floats().unwrap(), want_next[0].floats().unwrap());
     assert!(off < 1e-4, "post-commit sentinel off={off:e}");
+}
+
+#[test]
+fn cuda_conv_rows48_commit() {
+    let g = graph_with(64, 4, 1, false, 2, false);
+    let mut cuda = Platform::assumed(Limits::assumed());
+    cuda.backend = "cuda".into();
+    cuda.arch = "sm_120".into();
+    cuda.units = 170;
+    cuda.bandwidth = 1792e9;
+    let plan = lower(
+        &g,
+        0,
+        &[(Seqs, 4), (Rows, 48), (PEEK, 1)],
+        &Device::guess(&host()).on(cuda),
+    )
+    .unwrap();
+    let cmt_entry = plan.steps[plan.commit()]
+        .iter()
+        .find_map(|s| match s.kernel.source() {
+            Source::Fixed { entry, .. } if s.kernel.name() == "conv_rows_cuda" => Some(entry),
+            _ => None,
+        })
+        .expect("cc_commit32 step");
+    assert_eq!(cmt_entry, "cc_commit32");
+
+    let Some(settings) = runs()
+        .into_iter()
+        .find(|s| picked() == Some(Backend::Cuda) && s.gpu() == Some(Backend::Cuda))
+    else {
+        return;
+    };
+    let live_dev = Device::guess(&settings);
+    let mut draws = Noise(0xC048_2026);
+    let mut store = Store::default();
+
+    // 48-row post=2 forward parity across four slots.
+    let batch: Vec<(u32, u32)> = (0..4).flat_map(|s| run_of(s, 0, 12)).collect();
+    let mut in0 = feeds_with(&batch, 64, 4, false, &mut draws);
+    in0.push(noise(vec![batch.len(), 64], &mut draws));
+    let want0 = run_kept(&g, &[], &mut store, 0, &in0).unwrap();
+    let plan0 = lower(&g, 0, &sizes(batch.len()), &live_dev).unwrap();
+    let mut runner = open(plan0, &settings).unwrap();
+    let v0: Vec<_> = in0.iter().map(Tensor::view).collect();
+    let got0 = runner.run(&v0).unwrap().remove(0);
+    assert!(
+        max_abs_diff(got0.floats().unwrap(), want0[0].floats().unwrap()) < 1e-4,
+        "48-row post=2 forward mismatch"
+    );
+
+    // Peek and commit duplicate positions and mid-batch reset.
+    let mut verify = vec![(0, 12), (0, 12), (0, 13), (1, 12), (1, 0), (1, 0), (1, 1)];
+    verify.extend(run_of(2, 12, 8));
+    verify.extend(run_of(3, 12, 25));
+    let mut vin = feeds_with(&verify, 64, 4, false, &mut draws);
+    vin.push(noise(vec![verify.len(), 64], &mut draws));
+    let peek_plan = lower(
+        &g,
+        0,
+        &[(Seqs, 4), (Rows, verify.len() as u64), (PEEK, 1)],
+        &live_dev,
+    )
+    .unwrap();
+    runner.replan(&peek_plan).unwrap();
+    let vv: Vec<_> = vin.iter().map(Tensor::view).collect();
+    runner.feed(&vv).unwrap();
+    let fwd = runner.plan().forward();
+    runner.submit(fwd).unwrap();
+    let cmt = runner.plan().commit();
+    runner.bind(COMMIT, verify.len() as u32);
+    runner.submit(cmt).unwrap();
+    let _ = run_kept(&g, &[], &mut store, 0, &vin).unwrap();
+
+    // Follow-up verifies committed state for all four slots.
+    let next: Vec<(u32, u32)> = [(0, 14), (1, 2), (2, 20), (3, 37)]
+        .into_iter()
+        .flat_map(|(s, p)| run_of(s, p, 4))
+        .collect();
+    let mut nin = feeds_with(&next, 64, 4, false, &mut draws);
+    nin.push(noise(vec![next.len(), 64], &mut draws));
+    let want_next = run_kept(&g, &[], &mut store, 0, &nin).unwrap();
+    let next_plan = lower(&g, 0, &sizes(next.len()), &live_dev).unwrap();
+    runner.replan(&next_plan).unwrap();
+    let nv: Vec<_> = nin.iter().map(Tensor::view).collect();
+    let got_next = runner.run(&nv).unwrap().remove(0);
+    let off = max_abs_diff(got_next.floats().unwrap(), want_next[0].floats().unwrap());
+    assert!(off < 1e-4, "48-row commit edge mismatch off={off:e}");
+
+    // Partial warp width=64 with duplicate and reset past lane 15.
+    let mut late = run_of(0, 0, 16);
+    late.extend([(0, 15), (0, 16), (0, 0), (0, 1)]);
+    let mut lin = feeds_with(&late, 64, 4, false, &mut draws);
+    lin.push(noise(vec![late.len(), 64], &mut draws));
+    let want_late = run_kept(&g, &[], &mut store, 0, &lin).unwrap();
+    let late_plan = lower(&g, 0, &sizes(late.len()), &live_dev).unwrap();
+    runner.replan(&late_plan).unwrap();
+    let lv: Vec<_> = lin.iter().map(Tensor::view).collect();
+    let got_late = runner.run(&lv).unwrap().remove(0);
+    let off = max_abs_diff(got_late.floats().unwrap(), want_late[0].floats().unwrap());
+    assert!(off < 1e-4, "partial-warp forward mismatch off={off:e}");
+
+    let tail = run_of(0, 2, 4);
+    let mut tin = feeds_with(&tail, 64, 4, false, &mut draws);
+    tin.push(noise(vec![tail.len(), 64], &mut draws));
+    let want_tail = run_kept(&g, &[], &mut store, 0, &tin).unwrap();
+    let tail_plan = lower(&g, 0, &sizes(tail.len()), &live_dev).unwrap();
+    runner.replan(&tail_plan).unwrap();
+    let tv: Vec<_> = tin.iter().map(Tensor::view).collect();
+    let got_tail = runner.run(&tv).unwrap().remove(0);
+    let off = max_abs_diff(got_tail.floats().unwrap(), want_tail[0].floats().unwrap());
+    assert!(off < 1e-4, "partial-warp state mismatch off={off:e}");
+
+    // Single and duplicate u32::MAX positions match across Stores and Peek+Commit.
+    for (tag, case) in [
+        ("single-max", vec![(0, u32::MAX)]),
+        ("dup-max", vec![(0, u32::MAX), (0, u32::MAX)]),
+    ] {
+        let mut cin = feeds_with(&case, 64, 4, false, &mut draws);
+        cin.push(noise(vec![case.len(), 64], &mut draws));
+        let want_s = run_kept(&g, &[], &mut store, 0, &cin).unwrap();
+        let s_plan = lower(&g, 0, &sizes(case.len()), &live_dev).unwrap();
+        runner.replan(&s_plan).unwrap();
+        let cv: Vec<_> = cin.iter().map(Tensor::view).collect();
+        let got_s = runner.run(&cv).unwrap().remove(0);
+        let off = max_abs_diff(got_s.floats().unwrap(), want_s[0].floats().unwrap());
+        assert!(off < 1e-4, "{tag} stores forward off={off:e}");
+
+        let follow = run_of(0, 10, 4);
+        let mut fin = feeds_with(&follow, 64, 4, false, &mut draws);
+        fin.push(noise(vec![follow.len(), 64], &mut draws));
+        let want_f = run_kept(&g, &[], &mut store, 0, &fin).unwrap();
+        let f_plan = lower(&g, 0, &sizes(follow.len()), &live_dev).unwrap();
+        runner.replan(&f_plan).unwrap();
+        let fv: Vec<_> = fin.iter().map(Tensor::view).collect();
+        let got_f = runner.run(&fv).unwrap().remove(0);
+        let off = max_abs_diff(got_f.floats().unwrap(), want_f[0].floats().unwrap());
+        assert!(off < 1e-4, "{tag} stores state off={off:e}");
+
+        let mut pin = feeds_with(&case, 64, 4, false, &mut draws);
+        pin.push(noise(vec![case.len(), 64], &mut draws));
+        let want_p = run_kept(&g, &[], &mut store, 0, &pin).unwrap();
+        let p_plan = lower(
+            &g,
+            0,
+            &[(Seqs, 4), (Rows, case.len() as u64), (PEEK, 1)],
+            &live_dev,
+        )
+        .unwrap();
+        runner.replan(&p_plan).unwrap();
+        let pv: Vec<_> = pin.iter().map(Tensor::view).collect();
+        runner.feed(&pv).unwrap();
+        let fwd = runner.plan().forward();
+        runner.submit(fwd).unwrap();
+        let got_p = runner.read(runner.plan().outputs[0].slot).unwrap();
+        let off = max_abs_diff(got_p.floats().unwrap(), want_p[0].floats().unwrap());
+        assert!(off < 1e-4, "{tag} peek forward off={off:e}");
+        let cmt = runner.plan().commit();
+        runner.bind(COMMIT, case.len() as u32);
+        runner.submit(cmt).unwrap();
+
+        let mut fin2 = feeds_with(&follow, 64, 4, false, &mut draws);
+        fin2.push(noise(vec![follow.len(), 64], &mut draws));
+        let want_f2 = run_kept(&g, &[], &mut store, 0, &fin2).unwrap();
+        runner.replan(&f_plan).unwrap();
+        let fv2: Vec<_> = fin2.iter().map(Tensor::view).collect();
+        let got_f2 = runner.run(&fv2).unwrap().remove(0);
+        let off = max_abs_diff(got_f2.floats().unwrap(), want_f2[0].floats().unwrap());
+        assert!(off < 1e-4, "{tag} peek+commit state off={off:e}");
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LegacyRowsCommit {
+    fwd: KernelRef,
+    out_slot: Slot,
+    seqs: usize,
+    width: usize,
+}
+
+impl Kernel for LegacyRowsCommit {
+    fn name(&self) -> &'static str {
+        "conv_rows_cuda_legacy_commit"
+    }
+
+    fn source(&self) -> Source {
+        self.fwd.source()
+    }
+
+    fn launches(&self, step: &Step) -> Vec<Launch> {
+        let state = step.read(step.reads.len() - 1);
+        vec![Launch {
+            args: vec![
+                step.read(0),
+                step.read(1),
+                step.read(2),
+                step.read(3),
+                step.read(0),
+                state.clone(),
+                Arg::Buffer(self.out_slot, Extent::Fixed(0)),
+                state,
+                Arg::value(&1.0f32),
+                Arg::size(Keeping::Commits.rows(Extent::Fixed(16))),
+                Arg::count(self.seqs),
+                Arg::count(self.width),
+                Arg::count(4),
+                Arg::count(1),
+                Arg::count(0),
+                Arg::count(2),
+            ],
+            shape: Shape::Grid {
+                across: self.seqs * self.width.div_ceil(128),
+                down: 1,
+                threads: 32,
+            },
+        }]
+    }
+}
+
+#[test]
+fn cuda_conv_legacy_commit() {
+    let Some(settings) = runs()
+        .into_iter()
+        .find(|s| picked() == Some(Backend::Cuda) && s.gpu() == Some(Backend::Cuda))
+    else {
+        return;
+    };
+    let live_dev = Device::guess(&settings);
+    let g = graph_with(64, 4, 1, false, 0, false);
+    let mut draws = Noise(0xC022_2026);
+    let mut store = Store::default();
+
+    let batch = run_of(0, 0, 16);
+    let bin = feeds_with(&batch, 64, 4, false, &mut draws);
+    let want = run_kept(&g, &[], &mut store, 0, &bin).unwrap();
+    let mut plan = lower(&g, 0, &[(Seqs, 4), (Rows, 16), (PEEK, 1)], &live_dev).unwrap();
+    let out_slot = plan.outputs[0].slot;
+    let fwd = plan.steps[plan.forward()]
+        .iter()
+        .find(|s| {
+            matches!(
+                s.kernel.source(),
+                Source::Fixed {
+                    entry: "cc_rows32_f32_s",
+                    ..
+                }
+            )
+        })
+        .expect("cc_rows32_f32_s forward step")
+        .kernel
+        .clone();
+    let cmt_idx = plan.commit().start
+        + plan.steps[plan.commit()]
+            .iter()
+            .position(|s| s.kernel.name() == "conv_rows_cuda")
+            .expect("commit step");
+    plan.steps[cmt_idx].kernel = KernelRef::new(LegacyRowsCommit {
+        fwd,
+        out_slot,
+        seqs: 4,
+        width: 64,
+    });
+    let mut runner = open(plan, &settings).unwrap();
+    let bv: Vec<_> = bin.iter().map(Tensor::view).collect();
+    runner.feed(&bv).unwrap();
+    let fwd = runner.plan().forward();
+    runner.submit(fwd).unwrap();
+    let before = runner.read(out_slot).unwrap();
+    let cmt = runner.plan().commit();
+    runner.bind(COMMIT, 16);
+    runner.submit(cmt).unwrap();
+    let after = runner.read(out_slot).unwrap();
+    assert_eq!(
+        before.floats().unwrap(),
+        after.floats().unwrap(),
+        "mode=2 must not write out"
+    );
+    assert!(max_abs_diff(before.floats().unwrap(), want[0].floats().unwrap()) < 1e-4);
+
+    // Follow-up confirms mode=2 committed kept state.
+    let next = run_of(0, 16, 4);
+    let nin = feeds_with(&next, 64, 4, false, &mut draws);
+    let want_next = run_kept(&g, &[], &mut store, 0, &nin).unwrap();
+    let next_plan = lower(&g, 0, &sizes(next.len()), &live_dev).unwrap();
+    runner.replan(&next_plan).unwrap();
+    let nv: Vec<_> = nin.iter().map(Tensor::view).collect();
+    let got_next = runner.run(&nv).unwrap().remove(0);
+    let off = max_abs_diff(got_next.floats().unwrap(), want_next[0].floats().unwrap());
+    assert!(off < 1e-4, "legacy mode=2 state mismatch off={off:e}");
 }
 
 #[test]

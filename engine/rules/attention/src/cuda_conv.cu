@@ -65,10 +65,9 @@ TESSERA_FN float4 cc_fma4(float4 a, float4 b, float4 c) {
         fmaf(a.x, b.x, c.x), fmaf(a.y, b.y, c.y), fmaf(a.z, b.z, c.z), fmaf(a.w, b.w, c.w));
 }
 
-TESSERA_FN float4 cc_post4(
-    float4 sum, const float* x, const float* res, u64 row_off, float scale, u32 post) {
+TESSERA_FN float4 cc_post4_cur(
+    float4 sum, float4 xv, const float* __restrict__ res, u64 row_off, float scale, u32 post) {
     if (post == 0u) return sum;
-    float4 xv = cc_ld_f4(x + row_off);
     sum = make_float4(
         (xv.x + sum.x) * scale,
         (xv.y + sum.y) * scale,
@@ -79,6 +78,13 @@ TESSERA_FN float4 cc_post4(
         sum = make_float4(sum.x + rv.x, sum.y + rv.y, sum.z + rv.z, sum.w + rv.w);
     }
     return sum;
+}
+
+TESSERA_FN float4 cc_post4(
+    float4 sum, const float* __restrict__ x, const float* __restrict__ res, u64 row_off,
+    float scale, u32 post) {
+    if (post == 0u) return sum;
+    return cc_post4_cur(sum, cc_ld_f4(x + row_off), res, row_off, scale, post);
 }
 
 // Resolves lag sources for one row into shared memory.
@@ -428,12 +434,101 @@ TESSERA_FN float4 cc_ld_hist(
     return cc_f4_zero();
 }
 
-// Single-warp vectorized per-slot scan for short batches (rows <= 64).
-template <bool W_BF16, bool DYNAMIC>
-TESSERA_FN void cc_rows_body(
-    const float* x, const u8* w, const u32* slots, const u32* positions, const float* res,
-    const float* state, float* out, float* keep, float scale, u32 rows, u32 seqs, u32 width,
-    u32 taps, u32 dilation, u32 post, u32 mode) {
+// Warp-parallel scan of matching slot rows (rows <= 64) into sm_row/sm_pos.
+TESSERA_FN u32 cc_scan_slot_rows(
+    const u32* __restrict__ slots,
+    const u32* __restrict__ positions,
+    u32 rows,
+    u32 s,
+    u32 tid,
+    u32 sm_row[CC_ROWS_MAX],
+    u32 sm_pos[CC_ROWS_MAX]) {
+    bool h0 = (tid < rows) && (slots[tid] == s);
+    u32 m0 = __ballot_sync(0xFFFFFFFFu, h0);
+    bool h1 = false;
+    u32 m1 = 0u;
+    if (rows > 32u) {
+        h1 = (tid + 32u < rows) && (slots[tid + 32u] == s);
+        m1 = __ballot_sync(0xFFFFFFFFu, h1);
+    }
+    if ((m0 | m1) == 0u) return 0u;
+    u32 p0 = h0 ? positions[tid] : 0u;
+    u32 p1 = h1 ? positions[tid + 32u] : 0u;
+    u32 c0 = __popc(m0);
+    u32 n_hit = c0 + __popc(m1);
+    u32 lane_mask = (1u << tid) - 1u;
+    if (h0) {
+        u32 idx = __popc(m0 & lane_mask);
+        sm_row[idx] = tid;
+        sm_pos[idx] = p0;
+    }
+    if (h1) {
+        u32 idx = c0 + __popc(m1 & lane_mask);
+        sm_row[idx] = tid + 32u;
+        sm_pos[idx] = p1;
+    }
+    __syncwarp();
+    return n_hit;
+}
+
+// Commit kept state from scanned rows.
+TESSERA_FN void cc_commit_core(
+    const float* __restrict__ x, const float* state, float* keep, u32 n_hit, u32 tid, u32 s,
+    u32 c, u32 width, u32 hist_len, const u32* sm_row, const u32* sm_pos, int* sm_h) {
+    if (tid == 0u) {
+        for (u32 k = 0u; k < hist_len; k++) sm_h[k] = -1;
+        u32 got = 0u;
+        u32 cand = sm_row[n_hit - 1u];
+        u32 cpos = sm_pos[n_hit - 1u];
+        bool fresh = false;
+        for (int i = int(n_hit) - 2; i >= 0; i--) {
+            u32 p = sm_pos[i];
+            if (p == cpos) {
+                cand = sm_row[i];
+            } else {
+                sm_h[hist_len - 1u - got] = int(cand);
+                got++;
+                if (cpos == 0u || got == hist_len) {
+                    fresh = true;
+                    break;
+                }
+                cand = sm_row[i];
+                cpos = p;
+            }
+        }
+        if (!fresh) {
+            sm_h[hist_len - 1u - got] = int(cand);
+            got++;
+            if (cpos == 0u || got == hist_len) fresh = true;
+        }
+        if (!fresh) {
+            for (u32 k = 0u; k < hist_len - got; k++) {
+                sm_h[k] = -2 - int(k + got);
+            }
+        }
+    }
+    __syncwarp();
+
+    if (c >= width) return;
+    u64 base = (u64(s) * hist_len) * width + c;
+    if (hist_len == 3u) {
+        float4 k0 = cc_ld_hist(sm_h[0], x, state, base, width, c);
+        float4 k1 = cc_ld_hist(sm_h[1], x, state, base, width, c);
+        float4 k2 = cc_ld_hist(sm_h[2], x, state, base, width, c);
+        cc_st_f4(keep + base, k0);
+        cc_st_f4(keep + base + width, k1);
+        cc_st_f4(keep + base + 2ull * width, k2);
+        return;
+    }
+    for (u32 k = 0u; k < hist_len; k++) {
+        cc_st_f4(keep + base + u64(k) * width, cc_ld_hist(sm_h[k], x, state, base, width, c));
+    }
+}
+
+// Single-warp vectorized per-slot commit for short batches (rows <= 64).
+TESSERA_FN void cc_commit_body(
+    const float* __restrict__ x, const u32* __restrict__ slots, const u32* __restrict__ positions,
+    const float* state, float* keep, u32 rows, u32 seqs, u32 width, u32 hist_len) {
     u32 c_blocks = (width + 127u) >> 7u;
     u32 cb = blockIdx.x % c_blocks;
     u32 s = blockIdx.x / c_blocks;
@@ -444,57 +539,51 @@ TESSERA_FN void cc_rows_body(
     __shared__ int sm_h[CC_MAX_HIST];
 
     u32 tid = threadIdx.x;
-    u32 m0 = __ballot_sync(0xFFFFFFFFu, (tid < rows) && (slots[tid] == s));
-    u32 m1 = __ballot_sync(0xFFFFFFFFu, ((tid + 32u) < rows) && (slots[tid + 32u] == s));
-    if ((m0 | m1) == 0u) return;
+    u32 n_hit = cc_scan_slot_rows(slots, positions, rows, s, tid, sm_row, sm_pos);
+    if (n_hit == 0u) return;
 
-    u32 cnt = 0u;
-    if (tid == 0u) {
-        u32 ms[2] = {m0, m1};
-        for (u32 w_i = 0u; w_i < 2u; w_i++) {
-            u32 m = ms[w_i];
-            while (m != 0u) {
-                u32 r = (w_i << 5u) + u32(__ffs(int(m)) - 1);
-                m &= m - 1u;
-                sm_row[cnt] = r;
-                sm_pos[cnt++] = positions[r];
-            }
-        }
-    }
-    u32 n_hit = __shfl_sync(0xFFFFFFFFu, cnt, 0);
-    __syncwarp();
+    u32 c = (cb * CC_ROWS_THREADS + tid) << 2u;
+    cc_commit_core(x, state, keep, n_hit, tid, s, c, width, hist_len, sm_row, sm_pos, sm_h);
+}
+
+// Single-warp vectorized per-slot scan for short batches (rows <= 64).
+template <bool W_BF16, bool DYNAMIC>
+TESSERA_FN void cc_rows_body(
+    const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,
+    const u32* __restrict__ positions, const float* __restrict__ res, const float* state,
+    float* __restrict__ out, float* keep, float scale, u32 rows, u32 seqs, u32 width, u32 taps,
+    u32 dilation, u32 post, u32 mode) {
+    u32 c_blocks = (width + 127u) >> 7u;
+    u32 cb = blockIdx.x % c_blocks;
+    u32 s = blockIdx.x / c_blocks;
+    if (s >= seqs) return;
+
+    __shared__ u32 sm_row[CC_ROWS_MAX];
+    __shared__ u32 sm_pos[CC_ROWS_MAX];
+    __shared__ int sm_h[CC_MAX_HIST];
+
+    u32 tid = threadIdx.x;
+    u32 n_hit = cc_scan_slot_rows(slots, positions, rows, s, tid, sm_row, sm_pos);
+    if (n_hit == 0u) return;
 
     u32 c = (cb * CC_ROWS_THREADS + tid) << 2u;
     u32 hist_len = (taps - 1u) * dilation;
-    u64 base = (u64(s) * hist_len) * width + c;
-
     if (mode == 2u) {
-        if (tid == 0u) {
-            u32 prev = 0xFFFFFFFFu;
-            for (u32 i = 0u; i < n_hit; i++) {
-                u32 r = sm_row[i], pos = sm_pos[i];
-                if (i == 0u) {
-                    for (u32 k = 0u; k < hist_len; k++) sm_h[k] = (pos == 0u) ? -1 : (-2 - int(k));
-                } else if (pos == 0u && prev != 0u) {
-                    for (u32 k = 0u; k < hist_len; k++) sm_h[k] = -1;
-                }
-                if (pos != prev) {
-                    for (u32 k = 0u; k + 1u < hist_len; k++) sm_h[k] = sm_h[k + 1u];
-                    sm_h[hist_len - 1u] = int(r);
-                    prev = pos;
-                }
-            }
-        }
-        __syncwarp();
-        if (c < width) {
-            for (u32 k = 0u; k < hist_len; k++) {
-                cc_st_f4(keep + base + u64(k) * width, cc_ld_hist(sm_h[k], x, state, base, width, c));
-            }
-        }
+        cc_commit_core(x, state, keep, n_hit, tid, s, c, width, hist_len, sm_row, sm_pos, sm_h);
         return;
     }
+    u64 base = (u64(s) * hist_len) * width + c;
 
     if (taps == 4u && dilation == 1u) {
+        bool fast_mono = false;
+        if constexpr (!DYNAMIC) {
+            if (n_hit <= 32u) {
+                bool mono = (tid < n_hit)
+                    ? (tid == 0u || (sm_pos[tid] != 0u && sm_pos[tid] != sm_pos[tid - 1u]))
+                    : true;
+                fast_mono = __all_sync(0xFFFFFFFFu, mono);
+            }
+        }
         if (c >= width) return;
         float4 w0, w1, w2, w3;
         if constexpr (!DYNAMIC) cc_ld_w4<W_BF16>(w, u64(c), w0, w1, w2, w3);
@@ -504,19 +593,71 @@ TESSERA_FN void cc_rows_body(
             h1 = cc_ld_f4(state + base + width);
             h2 = cc_ld_f4(state + base + 2ull * width);
         }
-        u32 prev = 0xFFFFFFFFu;
+        if constexpr (!DYNAMIC) {
+            if (fast_mono) {
+                    for (u32 base_i = 0u; base_i < n_hit; base_i += 4u) {
+                        u32 rem = n_hit - base_i;
+                        u32 n4 = (rem < 4u) ? rem : 4u;
+                        u64 off0 = u64(sm_row[base_i]) * width + c;
+                        u64 off1 = (n4 > 1u) ? (u64(sm_row[base_i + 1u]) * width + c) : off0;
+                        u64 off2 = (n4 > 2u) ? (u64(sm_row[base_i + 2u]) * width + c) : off0;
+                        u64 off3 = (n4 > 3u) ? (u64(sm_row[base_i + 3u]) * width + c) : off0;
+                        float4 x0 = cc_ld_f4(x + off0);
+                        float4 x1 = (n4 > 1u) ? cc_ld_f4(x + off1) : x0;
+                        float4 x2 = (n4 > 2u) ? cc_ld_f4(x + off2) : x0;
+                        float4 x3 = (n4 > 3u) ? cc_ld_f4(x + off3) : x0;
+                        float4 r0 = (post == 2u) ? cc_ld_f4(res + off0) : cc_f4_zero();
+                        float4 r1 = (post == 2u && n4 > 1u) ? cc_ld_f4(res + off1) : cc_f4_zero();
+                        float4 r2 = (post == 2u && n4 > 2u) ? cc_ld_f4(res + off2) : cc_f4_zero();
+                        float4 r3 = (post == 2u && n4 > 3u) ? cc_ld_f4(res + off3) : cc_f4_zero();
+                        auto step_out = [&](float4 cur, float4 rv, u64 off) {
+                            float4 sum = cc_fma4(
+                                h2, w2,
+                                cc_fma4(h1, w1, cc_fma4(h0, w0, cc_fma4(cur, w3, cc_f4_zero()))));
+                            h0 = h1;
+                            h1 = h2;
+                            h2 = cur;
+                            if (post != 0u) {
+                                sum = make_float4(
+                                    (cur.x + sum.x) * scale,
+                                    (cur.y + sum.y) * scale,
+                                    (cur.z + sum.z) * scale,
+                                    (cur.w + sum.w) * scale);
+                                if (post == 2u) {
+                                    sum = make_float4(
+                                        sum.x + rv.x, sum.y + rv.y, sum.z + rv.z, sum.w + rv.w);
+                                }
+                            }
+                            cc_st_f4(out + off, sum);
+                        };
+                        step_out(x0, r0, off0);
+                        if (n4 > 1u) step_out(x1, r1, off1);
+                        if (n4 > 2u) step_out(x2, r2, off2);
+                        if (n4 > 3u) step_out(x3, r3, off3);
+                    }
+                    if (mode == 0u) {
+                        cc_st_f4(keep + base, h0);
+                        cc_st_f4(keep + base + width, h1);
+                        cc_st_f4(keep + base + 2ull * width, h2);
+                    }
+                    return;
+                }
+        }
+        u32 prev = 0u;
         float4 last = cc_f4_zero();
         for (u32 i = 0u; i < n_hit; i++) {
             u32 r = sm_row[i], pos = sm_pos[i];
             if (i > 0u && pos == 0u && prev != 0u) h0 = h1 = h2 = cc_f4_zero();
             u64 row_off = u64(r) * width + c;
-            if (pos != prev) {
+            if (i == 0u || pos != prev) {
                 if constexpr (DYNAMIC) cc_ld_w4<W_BF16>(w, row_off, w0, w1, w2, w3);
                 float4 cur = cc_ld_f4(x + row_off);
                 float4 sum = cc_fma4(h2, w2, cc_fma4(h1, w1, cc_fma4(h0, w0, cc_fma4(cur, w3, cc_f4_zero()))));
                 h0 = h1; h1 = h2; h2 = cur; last = sum; prev = pos;
+                cc_st_f4(out + row_off, cc_post4_cur(last, cur, res, row_off, scale, post));
+            } else {
+                cc_st_f4(out + row_off, cc_post4(last, x, res, row_off, scale, post));
             }
-            cc_st_f4(out + row_off, cc_post4(last, x, res, row_off, scale, post));
         }
         if (mode == 0u) {
             cc_st_f4(keep + base, h0);
@@ -526,7 +667,7 @@ TESSERA_FN void cc_rows_body(
         return;
     }
 
-    u32 prev = 0xFFFFFFFFu;
+    u32 prev = 0u;
     float4 last = cc_f4_zero();
     for (u32 i = 0u; i < n_hit; i++) {
         u32 r = sm_row[i], pos = sm_pos[i];
@@ -539,7 +680,7 @@ TESSERA_FN void cc_rows_body(
         }
         __syncwarp();
         u64 row_off = u64(r) * width + c;
-        if (pos != prev) {
+        if (i == 0u || pos != prev) {
             if (c < width) {
                 u64 wc_base = DYNAMIC ? row_off : u64(c);
                 float4 cur = cc_ld_f4(x + row_off);
@@ -593,12 +734,19 @@ extern "C" __global__ __launch_bounds__(64, 8) void NAME(                       
 
 #define CUDA_CONV_ROWS_ENTRY(NAME, W_BF16, DYNAMIC)                                                \
 extern "C" __global__ __launch_bounds__(32, 8) void NAME(                                          \
-    const float* x, const u8* w, const u32* slots, const u32* positions, const float* res,         \
-    const float* state, float* out, float* keep, float scale, u32 rows, u32 seqs, u32 width,       \
-    u32 taps, u32 dilation, u32 post, u32 mode) {                                                  \
+    const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,          \
+    const u32* __restrict__ positions, const float* __restrict__ res, const float* state,          \
+    float* __restrict__ out, float* keep, float scale, u32 rows, u32 seqs, u32 width, u32 taps,    \
+    u32 dilation, u32 post, u32 mode) {                                                            \
     cc_rows_body<W_BF16, DYNAMIC>(                                                                 \
         x, w, slots, positions, res, state, out, keep, scale, rows, seqs, width, taps, dilation,   \
         post, mode);                                                                               \
+}
+
+extern "C" __global__ __launch_bounds__(32, 8) void cc_commit32(
+    const float* __restrict__ x, const u32* __restrict__ slots, const u32* __restrict__ positions,
+    const float* state, float* keep, u32 rows, u32 seqs, u32 width, u32 hist_len) {
+    cc_commit_body(x, slots, positions, state, keep, rows, seqs, width, hist_len);
 }
 
 CUDA_CONV_SPAN_ENTRY(cc_span64_f32_s, false, false)
