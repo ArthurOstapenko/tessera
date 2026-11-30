@@ -151,6 +151,28 @@ impl Engine {
         }
     }
 
+    /// Clears visual embeddings for `slot` locally without broadcast.
+    pub(crate) fn clear_slot_visual_local(&mut self, slot: u32) {
+        if let Some(cell) = self.slot_visual.get_mut(slot as usize) {
+            *cell = None;
+        }
+    }
+
+    /// Whether `slot` currently holds a visual prompt.
+    pub(crate) fn has_slot_visual(&self, slot: u32) -> bool {
+        self.slot_visual
+            .get(slot as usize)
+            .is_some_and(Option::is_some)
+    }
+
+    /// Prefix length before `slot`'s first visual span, bounded by `len`.
+    pub(crate) fn slot_visual_cut(&self, slot: u32, len: usize) -> usize {
+        match self.slot_visual.get(slot as usize).and_then(Option::as_ref) {
+            None => len,
+            Some(v) => v.first_span_pos().min(len),
+        }
+    }
+
     fn apply_visual(&mut self, bytes: &[u8]) {
         if let Some((slot, vis)) = decode_visual(bytes)
             && let Some(cell) = self.slot_visual.get_mut(slot as usize)

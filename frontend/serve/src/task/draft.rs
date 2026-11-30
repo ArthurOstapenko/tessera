@@ -1,8 +1,8 @@
 //! Generation with a DFlash drafter, when `--draft` is given.
 
 use super::generate::{
-    apply_host_tier, attach_kv, chat, check_lowering, guides, lowering, queue, ready_ranks,
-    repack_target, user_rules, wants_paged,
+    VISION_PATH, apply_host_tier, attach_kv, chat, check_lowering, config_with_vision, guides,
+    lowering, open_vision, queue, ready_ranks, repack_target, user_rules, wants_paged,
 };
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
@@ -13,12 +13,11 @@ use tessera_bundle::Bundle;
 use tessera_bundle::dflash::DFlash;
 use tessera_engine::comm::Transport;
 use tessera_engine::sums::Sum;
-use std::sync::Arc;
 use tessera_engine::{
     BatchDFlash, CostModel, Drafter, Engine, ModeTokens, Place, PleStore, Recipe, Request,
     Settings, Sink, SpecLen, SpecStats, Speculate, Steps,
 };
-use tessera_tasks::{Generate, Steer, VisionTower};
+use tessera_tasks::{Generate, Steer};
 
 pub static ENTRY: Entry = Entry {
     task: "generate",
@@ -28,6 +27,7 @@ pub static ENTRY: Entry = Entry {
         ADAPTIVE,
         SPEC_LEN,
         Flag::switch("--reuse-prefix"),
+        VISION_PATH,
     ],
     open,
 };
@@ -153,12 +153,7 @@ pub(super) fn front(
         None => Steer::Guided(guides(load, engine, &target.tokenizer, &target.stop)?),
     };
     let chat = chat(target.chat.as_ref())?;
-    let vision = match target.vision {
-        Some(vis) => Some(Arc::new(phase(&load.options.progress, "vision tower", |_| {
-            VisionTower::open(vis, settings.clone()).map_err(|e| e.to_string())
-        })?)),
-        None => None,
-    };
+    let vision = open_vision(load.options, target.vision, settings)?;
     Ok(Generate {
         tokenizer: target.tokenizer,
         template: chat.template,
@@ -380,12 +375,13 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (target_links, draft_links) = split_links(b.links);
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];
+    let config = config_with_vision(o, &settings);
     let pair = phase(&o.progress, "read model", |_| {
         tessera_bundle::dflash::load(
             [&o.model, draft_dir],
             (at, b.steps),
             &rules,
-            &o.config,
+            &config,
             manifest,
         )
         .map_err(|e| e.to_string())

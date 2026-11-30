@@ -188,7 +188,11 @@ impl<'a> BatchDFlash<'a> {
 
     fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
         for mut item in admitted {
-            let limit = usize::from(self.reuse) * item.request.tokens.len().saturating_sub(1);
+            let limit = if self.core.target.has_slot_visual(item.slot) {
+                0
+            } else {
+                usize::from(self.reuse) * item.request.tokens.len().saturating_sub(1)
+            };
             let skip = if follower && self.core.kept.is_some() {
                 let (slot, skip) = self
                     .admit_kept(&item.request.tokens, limit)
@@ -621,11 +625,15 @@ impl<'a> RoundHost<'a> for BatchDFlash<'a> {
             self.core.grow_target_kv(front_len);
             let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
             let gated = self.core.target.lanes().is_some();
-            let Some((slot, skip)) = self.core.admit_front((gated, busy, true), |kept, toks| {
-                let limit = usize::from(reuse) * toks.len().saturating_sub(1);
+            let Some((slot, skip)) = self.core.admit_front((gated, busy, true), |kept, req| {
+                let limit = if reuse && req.visual.is_none() {
+                    req.tokens.len().saturating_sub(1)
+                } else {
+                    0
+                };
                 match exact {
-                    true => kept.admit_exact(toks, limit),
-                    false => kept.admit(toks, limit),
+                    true => kept.admit_exact(&req.tokens, limit),
+                    false => kept.admit(&req.tokens, limit),
                 }
             }) else {
                 break;

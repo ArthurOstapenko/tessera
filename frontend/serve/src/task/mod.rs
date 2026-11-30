@@ -12,7 +12,7 @@ use tessera_tasks::api::{GenerateImage, Info, Tokens};
 /// Declares each entry's module and lists its `ENTRY`.
 macro_rules! entries {
     ($($module:ident),*; $($more:path),*) => {
-        $(mod $module;)*
+        $(pub(crate) mod $module;)*
         /// Every entry, in the order the usage text lists flags.
         pub static ENTRIES: &[&Entry] = &[$(&$module::ENTRY,)* $(&$more),*];
     };
@@ -233,7 +233,11 @@ pub fn owned(name: &str) -> Option<&'static Flag> {
 pub fn flags_of(task: &str) -> Vec<&'static Flag> {
     let mut flags = Vec::new();
     for entry in ENTRIES.iter().filter(|e| e.task == task) {
-        flags.extend(entry.flags);
+        for flag in entry.flags {
+            if !flags.iter().any(|f: &&Flag| f.name == flag.name) {
+                flags.push(flag);
+            }
+        }
     }
     flags
 }

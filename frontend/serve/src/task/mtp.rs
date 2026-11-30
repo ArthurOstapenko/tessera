@@ -4,7 +4,7 @@ use super::draft::{
     ADAPTIVE, DraftLinks, SPEC_LEN, SpecBatch, SpecRun, begin, drive_batch, fine_conf, front,
     mode_tokens, open_drafter, open_target, serve, spec_len, split_links,
 };
-use super::generate::check_lowering;
+use super::generate::{VISION_PATH, check_lowering, config_with_vision};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
@@ -27,6 +27,7 @@ pub static ENTRY: Entry = Entry {
         ADAPTIVE,
         SPEC_LEN,
         Flag::switch("--reuse-prefix"),
+        VISION_PATH,
     ],
     open,
 };
@@ -118,8 +119,9 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     let (target_links, draft_links) = split_links(b.links);
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];
+    let config = config_with_vision(o, &settings);
     let pair = phase(&o.progress, "read model", |_| {
-        tessera_bundle::hy4_dfly::load(&o.model, (at, b.steps), depth, &rules, &o.config, manifest)
+        tessera_bundle::hy4_dfly::load(&o.model, (at, b.steps), depth, &rules, &config, manifest)
             .map_err(|e| e.to_string())
     })?;
     let recipe = draft_recipe(o, pair.pins.clone(), &pair.target.config, false);
@@ -260,8 +262,9 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (target_links, draft_links) = split_links(b.links);
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];
+    let config = config_with_vision(o, &settings);
     let pair = phase(&o.progress, "read model", |_| {
-        tessera_bundle::mtp::load(&o.model, (at, b.steps), &rules, &o.config, manifest)
+        tessera_bundle::mtp::load(&o.model, (at, b.steps), &rules, &config, manifest)
             .map_err(|e| e.to_string())
     })?;
     let mut drafter = open_mtp(o, draft_links, &pair, &settings)?;
@@ -336,11 +339,12 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
     let (start, rules, at_solo, manifest) = (b.start, b.rules, b.at, b.manifest);
     let at_batch = [o.slots as u64, o.max_model_len as u64];
+    let config = config_with_vision(o, &settings);
     // Drop each pair before the next, to limit open files.
     let (mut drafter, dflash_block, mut taps) = {
         let solo = (at_solo, b.steps);
         let pair = phase(&o.progress, "read dflash", |_| {
-            tessera_bundle::dflash::load([&o.model, draft_dir], solo, &rules, &o.config, manifest)
+            tessera_bundle::dflash::load([&o.model, draft_dir], solo, &rules, &config, manifest)
                 .map_err(|e| e.to_string())
         })?;
         let drafter = open_drafter(o, dflash_links, &pair, &settings)?;
@@ -349,7 +353,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     };
     let (mut mtp, mtp_layer) = {
         let pair = phase(&o.progress, "read mtp", |_| {
-            tessera_bundle::mtp::load(&o.model, (at_batch, b.steps), &rules, &o.config, manifest)
+            tessera_bundle::mtp::load(&o.model, (at_batch, b.steps), &rules, &config, manifest)
                 .map_err(|e| e.to_string())
         })?;
         let mtp = open_mtp(o, mtp_links, &pair, &settings)?;
@@ -362,7 +366,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
             at_batch,
             &rules,
             b.steps,
-            &o.config,
+            &config,
             manifest,
             &taps,
         )

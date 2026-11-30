@@ -1,9 +1,73 @@
-//! Wire codec for batched speculative round messages.
+//! Wire codec and rank loop for batched speculative rounds.
 
-use super::Admitted;
+use super::{Admitted, BatchCore};
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::Request;
 use tessera_engine_hooks::sample::Sampling;
+use tessera_engine_hooks::{Error, Request};
+use tessera_run::Error as RunError;
+
+/// Shared coordinator and follower lifecycle for batched speculative loops.
+pub(crate) trait RoundHost<'a> {
+    fn core(&mut self) -> &mut BatchCore<'a>;
+    fn is_busy(&self) -> bool;
+    fn collect_cancelled(&self) -> Vec<u32>;
+    fn admit_local(&mut self) -> Vec<Admitted>;
+    fn retire_slots(&mut self, slots: &[u32]);
+    fn take_timing(&mut self) -> Option<(u32, f64)> {
+        None
+    }
+    fn apply_timing(&mut self, _timing: Option<(u32, f64)>) {}
+    fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error>;
+}
+
+/// Executes one coordinator round on `host`.
+pub(crate) fn drive_step<'a>(host: &mut impl RoundHost<'a>) -> Result<bool, Error> {
+    host.core().target.settle()?;
+    if !host.is_busy() {
+        return Ok(false);
+    }
+    let cancelled = host.collect_cancelled();
+    let admitted = host.admit_local();
+    let timing = host.take_timing();
+    let hash = host.core().hash;
+    for a in &admitted {
+        host.core()
+            .target
+            .set_slot_visual(a.slot, a.request.visual.clone());
+    }
+    if host.core().target.rank().is_some() {
+        let msg = encode_round(hash, &cancelled, &admitted, timing);
+        let _ = host.core().target.told(&msg)?;
+    }
+    host.apply_timing(timing);
+    host.retire_slots(&cancelled);
+    host.run_round(admitted, false)?;
+    host.core().target.settle()?;
+    Ok(true)
+}
+
+/// Runs the follower rank loop on `host`.
+pub(crate) fn drive_follow<'a>(host: &mut impl RoundHost<'a>) -> Result<(), Error> {
+    loop {
+        let mine = host
+            .core()
+            .target
+            .take_held()
+            .map_or_else(Vec::new, |p| p.to_bytes());
+        let Some(told) = host.core().target.told(&mine)? else {
+            return Ok(());
+        };
+        let Some((want_hash, cancelled, admitted, timing)) = decode_round(&told) else {
+            return Ok(());
+        };
+        if want_hash != host.core().hash {
+            return Err(RunError::OutputsDisagree.into());
+        }
+        host.apply_timing(timing);
+        host.retire_slots(&cancelled);
+        host.run_round(admitted, true)?;
+    }
+}
 
 /// Wire tag identifying a batched speculative round header.
 const BATCH_STEP_TAG: u32 = 2;

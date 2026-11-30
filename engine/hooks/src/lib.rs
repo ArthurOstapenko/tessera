@@ -57,6 +57,11 @@ pub struct VisualPrompt {
 }
 
 impl VisualPrompt {
+    /// Token offset of the first visual span, or `0`.
+    pub fn first_span_pos(&self) -> usize {
+        self.spans.iter().map(|s| s.pos as usize).min().unwrap_or(0)
+    }
+
     /// Visual embedding slice when `pos` lies in a span.
     pub fn embed_at(&self, pos: u32) -> Option<&[f32]> {
         for sp in &self.spans {
@@ -277,6 +282,18 @@ pub trait Hooks {
     fn settle(&mut self) -> Result<(), Error>;
     /// Sends `mine` to the other ranks. Returns rank 0's bytes.
     fn told(&mut self, mine: &[u8]) -> Result<Option<Vec<u8>>, Error>;
+    /// Sets or clears visual embeddings for `slot` across ranks.
+    fn set_slot_visual(&mut self, _slot: u32, _visual: Option<VisualPrompt>) {}
+    /// Clears visual embeddings for `slot` on this rank only.
+    fn clear_slot_visual_local(&mut self, _slot: u32) {}
+    /// Whether `slot` currently holds a visual prompt.
+    fn has_slot_visual(&self, _slot: u32) -> bool {
+        false
+    }
+    /// Prefix length before `slot`'s first visual span, bounded by `len`.
+    fn slot_visual_cut(&self, _slot: u32, len: usize) -> usize {
+        len
+    }
     /// Takes a ranked profile that waits for a control round.
     fn take_held(&mut self) -> Option<Profile>;
     /// Checks hashes across ranks. Returns rank 0's stop.

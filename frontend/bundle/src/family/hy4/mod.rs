@@ -40,37 +40,54 @@ const MLP: [(&str, &str); 3] = [
 
 const VISION_SIDECARS: [&str; 2] = ["dense/vision-bf16.safetensors", "vision-bf16.safetensors"];
 
-fn vision_offer(
-    dir: &std::path::Path,
-    manifest: Option<&str>,
-) -> Option<Box<dyn tessera_checkpoint::Offer>> {
-    for rel in VISION_SIDECARS {
-        let sidecar = dir.join(rel);
-        if sidecar.is_file()
-            && let Ok(offer) = tessera_checkpoint::open(&sidecar, None)
-            && offer
-                .slices()
-                .iter()
-                .any(|s| s.name == "vit.embeddings.patch_embedding.weight")
-        {
-            return Some(offer);
-        }
-    }
-    let offer = tessera_checkpoint::open(dir, manifest).ok()?;
+type Hy4VisionOffer = (
+    Option<std::path::PathBuf>,
+    Box<dyn tessera_checkpoint::Offer>,
+);
+
+fn has_hy4_vision(offer: &dyn tessera_checkpoint::Offer) -> bool {
     offer
         .slices()
         .iter()
         .any(|s| s.name == "vit.embeddings.patch_embedding.weight")
-        .then_some(offer)
 }
 
-fn has_vision(ask: &Ask) -> bool {
-    vision_offer(ask.dir, ask.manifest).is_some()
+fn vision_offer(
+    dir: &std::path::Path,
+    manifest: Option<&str>,
+    overrides: &crate::Overrides,
+) -> Result<Option<Hy4VisionOffer>> {
+    if let Some(path) = overrides.vision_path() {
+        let offer = tessera_checkpoint::open(path, None)?;
+        if !has_hy4_vision(offer.as_ref()) {
+            return Err(format!(
+                "{}: missing vit.embeddings.patch_embedding.weight",
+                path.display()
+            )
+            .into());
+        }
+        return Ok(Some((Some(path.to_path_buf()), offer)));
+    }
+    for rel in VISION_SIDECARS {
+        let sidecar = dir.join(rel);
+        if sidecar.is_file()
+            && let Ok(offer) = tessera_checkpoint::open(&sidecar, None)
+            && has_hy4_vision(offer.as_ref())
+        {
+            return Ok(Some((Some(sidecar), offer)));
+        }
+    }
+    if let Ok(offer) = tessera_checkpoint::open(dir, manifest)
+        && has_hy4_vision(offer.as_ref())
+    {
+        return Ok(Some((None, offer)));
+    }
+    Ok(None)
 }
 
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let mut cfg = parse_config(ask.json, ask.sizes)?;
-    if is_step && has_vision(ask) {
+    if is_step && vision_offer(ask.dir, ask.manifest, ask.overrides)?.is_some() {
         cfg.multimodal = true;
     }
     open_streamed(
@@ -98,7 +115,7 @@ fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let mut cfg = parse_config(cut.json, cut.sized(256))?;
-    if vision_offer(&cut.dir, cut.manifest).is_some() {
+    if vision_offer(&cut.dir, cut.manifest, cut.overrides)?.is_some() {
         cfg.multimodal = true;
     }
     let layers = cfg.stack.layers;
@@ -491,15 +508,15 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
     let Some(vcfg) = parse_keys(ask.json, |k| VisionConfig::read(k, MAX_MERGED))? else {
         return Ok(None);
     };
-    if !has_vision(ask) {
+    let Some((vision_path, _)) = vision_offer(ask.dir, ask.manifest, ask.overrides)? else {
         return Ok(None);
-    }
+    };
     let root: serde_json::Value = serde_json::from_str(ask.json)?;
     let image_token = root["image_token_id"].as_u64().unwrap_or(120_120) as u32;
     Ok(Some(DecoderVision {
         kind: VisionKind::Hy4,
         dir: ask.dir.to_path_buf(),
-        vision_path: None,
+        vision_path,
         manifest: ask.manifest.map(str::to_string),
         json: ask.json.to_string(),
         pos_grid: vcfg.pos_grid() as usize,
@@ -514,7 +531,11 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
 pub(crate) fn load_vision(vis: &DecoderVision) -> Result<LoadedVision> {
     let vcfg = parse_keys(&vis.json, |k| VisionConfig::read(k, vis.max_merged as u64))?
         .ok_or("missing vision_config in config.json")?;
-    let offer = vision_offer(&vis.dir, vis.manifest.as_deref())
+    let mut overrides = crate::Overrides::default();
+    if let Some(path) = &vis.vision_path {
+        overrides.set_vision_path(path.clone());
+    }
+    let (_, offer) = vision_offer(&vis.dir, vis.manifest.as_deref(), &overrides)?
         .ok_or("missing vision weights in checkpoint")?;
     let graph = vision_program::<Linear>(&vcfg);
     let rules = vision_rules(vcfg.depth);

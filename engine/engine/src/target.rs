@@ -332,6 +332,22 @@ impl Hooks for Engine {
         Engine::told(self, mine)
     }
 
+    fn set_slot_visual(&mut self, slot: u32, visual: Option<crate::VisualPrompt>) {
+        Engine::set_slot_visual(self, slot, visual);
+    }
+
+    fn clear_slot_visual_local(&mut self, slot: u32) {
+        Engine::clear_slot_visual_local(self, slot);
+    }
+
+    fn has_slot_visual(&self, slot: u32) -> bool {
+        Engine::has_slot_visual(self, slot)
+    }
+
+    fn slot_visual_cut(&self, slot: u32, len: usize) -> usize {
+        Engine::slot_visual_cut(self, slot, len)
+    }
+
     fn take_held(&mut self) -> Option<Profile> {
         self.held.take().map(|(_, p)| p)
     }

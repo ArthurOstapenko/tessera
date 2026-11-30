@@ -165,13 +165,7 @@ impl Policy for Fair {
 fn visual_cut(visual: Option<&VisualPrompt>, len: usize) -> usize {
     match visual {
         None => len,
-        Some(v) => v
-            .spans
-            .iter()
-            .map(|s| s.pos as usize)
-            .min()
-            .unwrap_or(0)
-            .min(len),
+        Some(v) => v.first_span_pos().min(len),
     }
 }
 

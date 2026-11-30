@@ -215,3 +215,42 @@ fn sparse_rules_resolve() {
     let claims = crate::names::resolve(&g, &slices, &[&rules(&cfg, true)]).unwrap();
     assert_eq!(claims.len(), g.weights.len());
 }
+
+#[test]
+fn vision_path_override_validated() {
+    let root = tessera_testkit::scratch(&format!("hy4-vis-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let model_dir = root.join("model");
+    let external = root.join("external");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    std::fs::create_dir_all(&external).unwrap();
+
+    let write_st = |name: &str, tensor_name: &str| {
+        let header =
+            format!(r#"{{"{tensor_name}":{{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}}}"#);
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        let path = external.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+
+    let good = write_st(
+        "custom-hy4-vis.safetensors",
+        "vit.embeddings.patch_embedding.weight",
+    );
+    let bad = write_st("wrong.safetensors", "other.weight");
+
+    let mut ov = crate::Overrides::default();
+    assert!(vision_offer(&model_dir, None, &ov).unwrap().is_none());
+
+    ov.set_vision_path(good.clone());
+    let (found, _) = vision_offer(&model_dir, None, &ov).unwrap().unwrap();
+    assert_eq!(found, Some(good));
+
+    ov.set_vision_path(bad);
+    assert!(vision_offer(&model_dir, None, &ov).is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

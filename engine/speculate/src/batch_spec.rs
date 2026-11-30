@@ -10,7 +10,6 @@ use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, take};
 use tessera_engine_hooks::{Error, Event, Hooks, Reason, Request, Row, TapsBuf, TapsIn, VerifyOut};
 use tessera_lower::Wants;
-use tessera_run::Error as RunError;
 
 pub(crate) mod admit;
 #[cfg(test)]
@@ -23,65 +22,7 @@ mod mode;
 #[cfg(test)]
 mod mode_test;
 mod wire;
-use wire::{decode_round, encode_round};
-
-/// Shared coordinator and follower lifecycle for batched speculative loops.
-pub(crate) trait RoundHost<'a> {
-    fn core(&mut self) -> &mut BatchCore<'a>;
-    fn is_busy(&self) -> bool;
-    fn collect_cancelled(&self) -> Vec<u32>;
-    fn admit_local(&mut self) -> Vec<Admitted>;
-    fn retire_slots(&mut self, slots: &[u32]);
-    fn take_timing(&mut self) -> Option<(u32, f64)> {
-        None
-    }
-    fn apply_timing(&mut self, _timing: Option<(u32, f64)>) {}
-    fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error>;
-}
-
-/// Executes one coordinator round on `host`.
-pub(crate) fn drive_step<'a>(host: &mut impl RoundHost<'a>) -> Result<bool, Error> {
-    host.core().target.settle()?;
-    if !host.is_busy() {
-        return Ok(false);
-    }
-    let cancelled = host.collect_cancelled();
-    let admitted = host.admit_local();
-    let timing = host.take_timing();
-    let hash = host.core().hash;
-    if host.core().target.rank().is_some() {
-        let msg = encode_round(hash, &cancelled, &admitted, timing);
-        let _ = host.core().target.told(&msg)?;
-    }
-    host.apply_timing(timing);
-    host.retire_slots(&cancelled);
-    host.run_round(admitted, false)?;
-    host.core().target.settle()?;
-    Ok(true)
-}
-
-/// Runs the follower rank loop on `host`.
-pub(crate) fn drive_follow<'a>(host: &mut impl RoundHost<'a>) -> Result<(), Error> {
-    loop {
-        let mine = host
-            .core()
-            .target
-            .take_held()
-            .map_or_else(Vec::new, |p| p.to_bytes());
-        let Some(told) = host.core().target.told(&mine)? else {
-            return Ok(());
-        };
-        let Some((want_hash, cancelled, admitted, timing)) = decode_round(&told) else {
-            return Ok(());
-        };
-        if want_hash != host.core().hash {
-            return Err(RunError::OutputsDisagree.into());
-        }
-        host.apply_timing(timing);
-        host.retire_slots(&cancelled);
-        host.run_round(admitted, true)?;
-    }
-}
+pub(crate) use wire::{RoundHost, drive_follow, drive_step};
 
 /// Shared target, slot pool, and prefix state for batched decoders.
 pub(crate) struct BatchCore<'a> {
@@ -154,7 +95,14 @@ impl<'a> BatchCore<'a> {
             .restore_kv(self.kept.as_mut(), slot, tokens, skip, false)
     }
 
-    pub(crate) fn retire(&mut self, slot: u32, history: Vec<u32>, exact: bool) {
+    pub(crate) fn retire(&mut self, slot: u32, mut history: Vec<u32>, exact: bool) {
+        let cut = self.target.slot_visual_cut(slot, history.len());
+        if exact && cut < history.len() {
+            history.clear();
+        } else {
+            history.truncate(cut);
+        }
+        self.target.clear_slot_visual_local(slot);
         if !exact && !self.target.stateful() {
             self.target
                 .spill_kv(self.kept.as_ref(), slot, &history, false);
@@ -191,7 +139,7 @@ impl<'a> BatchCore<'a> {
     pub(crate) fn admit_front(
         &mut self,
         (gated, busy, charge): (bool, bool, bool),
-        pick: impl FnOnce(&mut Kept, &[u32]) -> Option<(u32, usize)>,
+        pick: impl FnOnce(&mut Kept, &Request) -> Option<(u32, usize)>,
     ) -> Option<(u32, usize)> {
         let Some(kept) = &mut self.kept else {
             return self.free.pop().map(|slot| (slot, 0));
@@ -205,7 +153,7 @@ impl<'a> BatchCore<'a> {
         {
             return None;
         }
-        pick(kept, &front.tokens)
+        pick(kept, front)
     }
 
     pub(crate) fn pop_admitted(&mut self, slot: u32, skip: usize) -> Admitted {
@@ -610,7 +558,12 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
         let mut out = Vec::new();
         let can_reuse = self.can_reuse();
         let paged = self.core.target.lanes().is_some();
-        while let Some(front_len) = self.core.waiting.front().map(|(r, _)| r.tokens.len()) {
+        while let Some((front_len, front_vis)) = self
+            .core
+            .waiting
+            .front()
+            .map(|(r, _)| (r.tokens.len(), r.visual.is_some()))
+        {
             if let Some(need) = self
                 .core
                 .kept
@@ -620,11 +573,15 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
                 let _ = self.grow_kv_pool(need);
             }
             let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
-            let Some((slot, skip)) = self
-                .core
-                .admit_front((paged, busy, !can_reuse), |kept, toks| {
-                    crate::batch_dual::admit_one(kept, toks, can_reuse)
-                })
+            let Some((slot, skip)) =
+                self.core
+                    .admit_front((paged, busy, !can_reuse || front_vis), |kept, req| {
+                        crate::batch_dual::admit_one(
+                            kept,
+                            &req.tokens,
+                            can_reuse && req.visual.is_none(),
+                        )
+                    })
             else {
                 break;
             };
@@ -669,8 +626,9 @@ impl BatchMtp<'_> {
             let can_reuse = self.can_reuse();
             for mut item in admitted {
                 if follower && let Some(kept) = &mut self.core.kept {
+                    let item_reuse = can_reuse && !self.core.target.has_slot_visual(item.slot);
                     let Some((slot, _)) =
-                        crate::batch_dual::admit_one(kept, &item.request.tokens, can_reuse)
+                        crate::batch_dual::admit_one(kept, &item.request.tokens, item_reuse)
                     else {
                         return Err(Error::RowPlace);
                     };

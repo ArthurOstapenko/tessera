@@ -17,6 +17,9 @@ use tessera_engine::{Recipe, Settings, Steps};
 use tessera_tasks::api::Score;
 use tessera_tasks::{Generate, Guides, Job, Queued, Steer, VisionTower};
 
+/// Explicit sidecar vision checkpoint path.
+pub(super) const VISION_PATH: Flag = Flag::text("--vision-path", "<path>");
+
 pub static ENTRY: Entry = Entry {
     task: "generate",
     pick: Pick::Plain,
@@ -25,7 +28,7 @@ pub static ENTRY: Entry = Entry {
         Flag::switch("--reuse-prefix"),
         Flag::text("--manifest", "<name>"),
         Flag::text("--weight-dtype", "<form>"),
-        Flag::text("--vision-path", "<path>"),
+        VISION_PATH,
     ],
     open,
 };
@@ -529,6 +532,40 @@ pub(super) fn repack_target(
     }
 }
 
+/// Model config overrides with any `--vision-path` or `TESSERA_VISION_PATH`.
+pub(crate) fn config_with_vision(
+    o: &Options,
+    settings: &Settings,
+) -> tessera_bundle::Overrides {
+    let mut config = o.config.clone();
+    if let Some(path) = o
+        .given
+        .get("--vision-path")
+        .map(std::path::PathBuf::from)
+        .or_else(|| settings.vision_path.clone())
+    {
+        config.set_vision_path(path);
+    }
+    config
+}
+
+/// Opens the vision tower on rank 0 when present.
+pub(crate) fn open_vision(
+    o: &Options,
+    vision: Option<tessera_bundle::DecoderVision>,
+    settings: &Settings,
+) -> Result<Option<Arc<VisionTower>>, String> {
+    if o.ranks.follows() {
+        return Ok(None);
+    }
+    match vision {
+        Some(vis) => Ok(Some(Arc::new(phase(&o.progress, "vision tower", |_| {
+            VisionTower::open(vis, settings.clone()).map_err(|e| e.to_string())
+        })?))),
+        None => Ok(None),
+    }
+}
+
 /// Loads the generator, fills the slot, then steps jobs.
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
@@ -544,14 +581,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     };
     let at = [slots, context];
     let manifest = load.given("--manifest");
-    let mut config = o.config.clone();
-    if let Some(path) = load
-        .given("--vision-path")
-        .map(std::path::PathBuf::from)
-        .or_else(|| settings.vision_path.clone())
-    {
-        config.set_vision_path(path);
-    }
+    let config = config_with_vision(o, &settings);
     let module = o.module.as_deref();
     let loaded = phase(&o.progress, "read model", |_| {
         let built =
@@ -589,14 +619,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         return engine.follow().map_err(|e| e.to_string());
     }
     let chat = chat(loaded.chat.as_ref())?;
-    let vision = match loaded.vision {
-        Some(vis) => Some(Arc::new(
-            phase(&o.progress, "vision tower", |_| {
-                VisionTower::open(vis, settings.clone()).map_err(|e| e.to_string())
-            })?,
-        )),
-        None => None,
-    };
+    let vision = open_vision(o, loaded.vision, &settings)?;
     let generate = Generate {
         steer: Steer::Guided(guides(load, &engine, &loaded.tokenizer, &loaded.stop)?),
         tokenizer: loaded.tokenizer,

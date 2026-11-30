@@ -97,6 +97,7 @@ pub(crate) fn start_req(
         let _ = emit(Event::Done(Reason::Length));
         return Ok(false);
     }
+    target.set_slot_visual(0, request.visual.clone());
     if target.rank() == Some(0) {
         let patches = target.lanes().map(Lanes::pending).unwrap_or_default();
         let mut w = Writer(Vec::new());
@@ -162,7 +163,9 @@ pub(crate) fn follow_loop<T>(
         {
             lanes.apply(&patches);
         }
-        run(target, req, policy)?;
+        let res = run(target, req, policy);
+        target.clear_slot_visual_local(0);
+        res?;
     }
 }
 
@@ -227,6 +230,7 @@ macro_rules! spec_entry {
                 }
                 let ($target, $emit) = (&mut *$this.target, emit);
                 let stats = $body;
+                $target.clear_slot_visual_local(0);
                 $target.settle()?;
                 stats
             }

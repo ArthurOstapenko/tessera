@@ -1,6 +1,12 @@
 use crate::mocks::{MockGenerator, call, json, loaded_glm53};
+use crate::start::Options;
+use crate::task::generate::{config_with_vision, open_vision};
+use crate::task::{Pick, flags_of, pick};
 use serde_json::json;
+use std::path::Path;
 use std::sync::Arc;
+use tessera_bundle::{DecoderVision, VisionKind};
+use tessera_engine::Settings;
 use tessera_tasks::api::Finish;
 
 #[test]
@@ -104,4 +110,83 @@ fn glm53_vision_chat() {
     assert_eq!(t_status, 200);
     assert_eq!(t_got["choices"][0]["message"]["reasoning_content"], "2+2=4");
     assert_eq!(t_got["choices"][0]["message"]["content"], "4");
+}
+
+#[test]
+fn vision_path_spec_flags() {
+    let mut o = Options::default();
+    o.flag("--vision-path", "/models/vis.safetensors".into())
+        .unwrap();
+    assert!(matches!(pick(&o).map(|e| &e.pick), Ok(Pick::Plain)));
+
+    o.flag("--draft", "/models/draft".into()).unwrap();
+    assert!(matches!(
+        pick(&o).map(|e| e.pick),
+        Ok(Pick::Given(flags)) if flags == ["--draft"]
+    ));
+    o.flag("--mtp", "2".into()).unwrap();
+    assert!(matches!(
+        pick(&o).map(|e| e.pick),
+        Ok(Pick::Given(flags)) if flags == ["--draft", "--mtp"]
+    ));
+
+    let mut mtp_only = Options::default();
+    mtp_only
+        .flag("--vision-path", "/models/vis.safetensors".into())
+        .unwrap();
+    mtp_only.flag("--mtp", "2".into()).unwrap();
+    assert!(matches!(
+        pick(&mtp_only).map(|e| e.pick),
+        Ok(Pick::Given(flags)) if flags == ["--mtp"]
+    ));
+
+    // Explicit `--vision-path` overrides `TESSERA_VISION_PATH`.
+    let env_settings = Settings {
+        vision_path: Some("/env/vis.safetensors".into()),
+        ..Settings::default()
+    };
+    let from_flag = config_with_vision(&o, &env_settings);
+    assert_eq!(
+        from_flag.vision_path(),
+        Some(Path::new("/models/vis.safetensors"))
+    );
+    let from_env = config_with_vision(&Options::default(), &env_settings);
+    assert_eq!(
+        from_env.vision_path(),
+        Some(Path::new("/env/vis.safetensors"))
+    );
+    assert_eq!(
+        config_with_vision(&Options::default(), &Settings::default()).vision_path(),
+        None
+    );
+
+    let gen_flags = flags_of("generate");
+    assert_eq!(
+        gen_flags
+            .iter()
+            .filter(|f| f.name == "--vision-path")
+            .count(),
+        1
+    );
+
+    // Follower ranks skip opening VisionTower.
+    let mut follower = Options::default();
+    follower.flag("--rank", "1".into()).unwrap();
+    let fake_vis = DecoderVision {
+        kind: VisionKind::Glm53,
+        dir: "/nonexistent".into(),
+        vision_path: Some("/nonexistent/vision.safetensors".into()),
+        manifest: None,
+        json: "{}".into(),
+        pos_grid: 0,
+        min_pixels: 0,
+        max_pixels: 0,
+        image_token: 0,
+        max_merged: 0,
+    };
+    assert!(
+        open_vision(&follower, Some(fake_vis), &Settings::default())
+            .unwrap()
+            .is_none()
+    );
 }
