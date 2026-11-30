@@ -70,13 +70,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     }
 
     /// Reads each step's compiled resource counts.
-    fn read_attrs(&mut self, plan: &Plan) {
+    fn read_attrs(&mut self, plan: &Plan, ids: Option<&[usize]>) {
         self.attrs = kernels::step_attrs(
             self.ctx,
             plan,
             &self.kernels,
             &self.resident,
             self.overrides.as_ref(),
+            ids,
         );
     }
 
@@ -84,7 +85,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     fn rebind(&mut self, plan: &Plan) -> Result<(), Error> {
         self.apply();
         if self.overrides.is_some() {
-            self.read_attrs(plan);
+            self.read_attrs(plan, None);
         }
         self.sync_grid();
         self.ready(plan)?;
@@ -125,7 +126,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if self.overrides.is_some() || self.grid.get_mut().is_some() {
                 let active = std::mem::take(&mut self.base.plan);
                 if self.overrides.is_some() {
-                    self.read_attrs(&active);
+                    self.read_attrs(&active, None);
                 }
                 let res = self.ready(&active);
                 self.base.plan = active;
@@ -243,16 +244,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .map(|s| s.kernel.resident().is_some())
             .collect();
         let can_mark = tessera_codegen::Dialect::of(D::BACKEND) != tessera_codegen::Dialect::Metal;
-        let mut planned_marked = Vec::with_capacity(plan.steps.len());
-        for (i, step) in plan.steps.iter().enumerate() {
-            let marked = can_mark
-                && !resident[i]
-                && kernels::fixed_text(&step.kernel.source(), D::BACKEND)
-                    .is_some_and(|(text, _)| text.contains("TS_MARK"));
-            planned_marked.push(marked);
-        }
-        let mut kernels = Vec::with_capacity(plan.steps.len());
-        let mut waits = Vec::with_capacity(plan.steps.len());
+        let n = plan.steps.len();
+        let (mut kernels, mut waits) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let (mut ids, mut planned_marked) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let ready = |job: Job| match job {
             Job::Fixed { text, entry } => match text.contains("TS_MARK") {
                 true => source_ready::<D>(marks::OFF, text, entry),
@@ -275,18 +269,21 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 }
             }
         }
-        for step in &plan.steps {
-            let fixed = |text: &'static str, entry: &'static str| -> Result<_, Error> {
-                match text.contains("TS_MARK") {
-                    true => Ok(cached_prefixed::<D>(marks::OFF, text, entry)?),
-                    false => Ok(cached_source::<D>(text, entry)?),
-                }
-            };
+        for (i, step) in plan.steps.iter().enumerate() {
+            let fixed =
+                |text: &'static str, entry: &'static str, marked: bool| -> Result<_, Error> {
+                    match marked {
+                        true => Ok(cached_prefixed::<D>(marks::OFF, text, entry)?),
+                        false => Ok(cached_source::<D>(text, entry)?),
+                    }
+                };
             let made = |s: &str, e: &str| -> Result<_, Error> { Ok(ctx.compile(s, e)?) };
             // Generated kernels wait on `griddepcontrol`. Fixed ones do not.
-            let (kernel, generated) = self.compiled.get(step, D::BACKEND, fixed, made)?;
-            kernels.push(kernel);
-            waits.push(generated);
+            let got = self.compiled.get(step, D::BACKEND, fixed, made)?;
+            kernels.push(got.kernel);
+            waits.push(got.generated);
+            ids.push(got.id);
+            planned_marked.push(can_mark && !resident[i] && got.marked);
         }
         if self.base.plan.id != plan.id {
             self.stash_plan(prev_bound, prev_ptrs, prev_gen, prev_beside);
@@ -299,7 +296,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.planned_marked = planned_marked;
         self.index(plan);
         self.apply();
-        self.read_attrs(plan);
+        self.read_attrs(plan, Some(&ids));
         if self.log_attrs || self.base.profile.is_some() {
             kernels::log_spills(plan, &self.attrs, &mut self.spills);
         }

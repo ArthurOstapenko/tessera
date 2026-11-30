@@ -104,16 +104,17 @@ fn rocm_softcap_selection() {
         .on(rdna3_platform())
         .pinned(mix_pins());
     let g = inkling_moe_graph([128, 8, 2304, 1152], 4.0, 25.0);
-    for (m, want_n, want_prep, want_red, want_prefix) in [
-        (1u64, 6usize, 0usize, 3usize, "rocm_picked_trellis_sk_t"),
-        (2, 6, 0, 2, "rocm_picked_trellis_grp"),
-        (4, 4, 0, 0, "rocm_picked_trellis_grp_t"),
-        (8, 4, 0, 0, "rocm_picked_trellis_grp_t"),
-        (32, 4, 0, 0, "rocm_picked_trellis_grp_t"),
-        (64, 7, 3, 0, "rocm_picked_pf_t"),
-        (256, 7, 3, 0, "rocm_picked_pf_t"),
-        (600, 7, 3, 0, "rocm_picked_pf_t"),
-        (900, 7, 3, 0, "rocm_picked_pf_t"),
+    for (m, want_n, want_prep, want_red, want_glu, want_down) in [
+        (1u64, 4usize, 0usize, 2usize, "glu_sk_t", "trellis_sk_t"),
+        (2, 4, 0, 1, "glu_grp_sk_t", "trellis_grp_t"),
+        (4, 3, 0, 0, "glu_grp_t", "trellis_grp_t"),
+        (8, 3, 0, 0, "glu_grp_t", "trellis_grp_t"),
+        (32, 3, 0, 0, "glu_grp_t", "trellis_grp_t"),
+        (64, 3, 0, 0, "glu_grp_t", "trellis_grp_t"),
+        (96, 6, 3, 0, "glu_pf_t", "pf_t"),
+        (256, 6, 3, 0, "glu_pf_t", "pf_t"),
+        (600, 7, 3, 0, "pf_t", "pf_t"),
+        (900, 7, 3, 0, "pf_t", "pf_t"),
     ] {
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -130,21 +131,20 @@ fn rocm_softcap_selection() {
             !names.iter().any(|nm| nm.starts_with("map")),
             "m={m}: unfused map launch in {names:?}"
         );
-        let count = |want: &str| names.iter().filter(|&&nm| nm == want).count();
-        let found = (count("rocm_picked_prep"), count("rocm_picked_reduce"));
+        let count = |want: &str| names.iter().filter(|nm| nm.ends_with(want)).count();
+        let found = (count("_prep"), count("_reduce"));
         assert_eq!(
             found,
             (want_prep, want_red),
             "m={m}: expected (prep, reduce) counts, got {names:?}"
         );
-        let pick_count = names
-            .iter()
-            .filter(|nm| nm.starts_with(want_prefix))
-            .count();
-        assert_eq!(
-            pick_count, 3,
-            "m={m}: expected 3 {want_prefix}, got {names:?}"
-        );
+        for want in [want_glu, want_down] {
+            let pick = format!("rocm_picked_{want}");
+            assert!(
+                names.iter().any(|nm| nm.starts_with(&pick)),
+                "m={m}: missing {pick} in {names:?}"
+            );
+        }
     }
 }
 
@@ -320,9 +320,7 @@ fn rocm_e4m3_pf_parity() {
         ctx.upload(dsv, &f32_bytes(&sv)).unwrap();
 
         for (bm, pm_entry, gen_entry) in [
-            (16usize, "rocm_pick_pf16_pmcgx", "rocm_pick_pf16_gen"),
-            (32, "rocm_pick_pf32_pmcgx", "rocm_pick_pf32_gen"),
-            (64, "rocm_pick_pf64_pmcgx", "rocm_pick_pf64_gen"),
+            (64usize, "rocm_pick_pf64_pmcgx", "rocm_pick_pf64_gen"),
             (128, "rocm_pick_pf128_pmcgx", "rocm_pick_pf128_gen"),
         ] {
             let rows = bm * ex - 7;

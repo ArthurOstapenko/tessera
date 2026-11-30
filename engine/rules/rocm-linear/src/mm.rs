@@ -38,6 +38,8 @@ impl RocmMmForm {
             (RocmMmForm::Bf16, _, _, true) => "rocm_mm_bf16_r128_sk",
             (RocmMmForm::Int4, 16, _, false) => "rocm_mm_int4_r16",
             (RocmMmForm::Int4, 16, _, true) => "rocm_mm_int4_r16_sk",
+            (RocmMmForm::Int4, 32, _, false) => "rocm_mm_int4_r32",
+            (RocmMmForm::Int4, 32, _, true) => "rocm_mm_int4_r32_sk",
             (RocmMmForm::Int4, 64, _, false) => "rocm_mm_int4_r64",
             (RocmMmForm::Int4, 64, _, true) => "rocm_mm_int4_r64_sk",
             (RocmMmForm::Int4, _, _, false) => "rocm_mm_int4_r128",
@@ -69,6 +71,8 @@ impl RocmMmForm {
             (RocmMmForm::Bf16, 64, 64) => 16 * 1024,
             (RocmMmForm::Bf16, 64, _) => 24 * 1024,
             (RocmMmForm::Bf16, _, _) => 32 * 1024,
+            (RocmMmForm::Int4, 16, _) => 20 * 1024,
+            (RocmMmForm::Int4, 32, _) => 24 * 1024,
             (_, 16, _) => 10 * 1024,
             (_, 64, _) => 12 * 1024,
             (_, _, _) => 22 * 1024,
@@ -151,7 +155,7 @@ fn mm_smem(kind: RocmMmForm, m: usize, n: usize) -> usize {
 fn mm_tile(kind: RocmMmForm, m: usize, n: usize) -> (usize, usize) {
     if m <= 16 {
         (16, 64)
-    } else if matches!(kind, RocmMmForm::Bf16) && m <= 32 {
+    } else if matches!(kind, RocmMmForm::Bf16 | RocmMmForm::Int4) && m <= 32 {
         (32, 64)
     } else if matches!(kind, RocmMmForm::Bf16) {
         if m >= 1536 && n >= 3072 {
@@ -173,7 +177,7 @@ fn mm_tile(kind: RocmMmForm, m: usize, n: usize) -> (usize, usize) {
 }
 
 fn mm_bk(kind: RocmMmForm, bm: usize) -> usize {
-    if matches!(kind, RocmMmForm::Bf16) && bm <= 32 {
+    if matches!(kind, RocmMmForm::Bf16 | RocmMmForm::Int4) && bm <= 32 {
         128
     } else if matches!(kind, RocmMmForm::Bf16) {
         64
@@ -324,6 +328,14 @@ fn rocm_mm_ks(kind: RocmMmForm, m: usize, n: usize, k: usize) -> usize {
     let bk = mm_bk(kind, bm);
     let chunks = k.div_ceil(bk);
     let base = n.div_ceil(bn) * m.div_ceil(bm);
+    if bk == 128 && matches!(kind, RocmMmForm::Int4) {
+        if chunks < 8 || base >= 128 {
+            return 1;
+        }
+        let cap = 4.min(chunks / 2);
+        let want = 160usize.div_ceil(base).clamp(1, cap);
+        return pick_divisor(chunks, want, cap);
+    }
     if bk == 128 {
         if chunks < 8 || base >= 16 {
             return 1;

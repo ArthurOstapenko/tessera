@@ -164,6 +164,31 @@ TESSERA_FN void gemv_bf16_run(const float* x, const u16* w, const float* other, 
     }
 }
 
+// 4-warp cooperative BF16 GEMV (2 rows/block, 2x K-unroll).
+TESSERA_FN void gemv_bf16_coop_run(const float* x, const u16* w, const float* other, float* y,
+                                   u32 n, u32 k, u32 mode, float a, float b) {
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 g = warp >> 2u, w_in = warp & 3u, row = blockIdx.x * 2u + g;
+    __shared__ float sm[2][4];
+    if (row < n) {
+        const u16* wr = w + u64(row) * k;
+        float s0 = 0.0f, s1 = 0.0f;
+        u32 kk = (w_in * 32u + lane) * 8u;
+        for (; kk + 1024u < k; kk += 2048u) {
+            s0 += dot8_bf16(*reinterpret_cast<const uint4*>(wr + kk), x + kk);
+            s1 += dot8_bf16(*reinterpret_cast<const uint4*>(wr + kk + 1024u), x + kk + 1024u);
+        }
+        if (kk < k) s0 += dot8_bf16(*reinterpret_cast<const uint4*>(wr + kk), x + kk);
+        float v = wave_sum(s0 + s1);
+        if (lane == 0u) sm[g][w_in] = v;
+    }
+    prim::block_sync();
+    if (row < n && w_in == 0u && lane == 0u) {
+        float tot = sm[g][0] + sm[g][1] + sm[g][2] + sm[g][3];
+        y[row] = dl_gemv_act(tot, mode, a, b, other, row);
+    }
+}
+
 }  // namespace
 
 #define ROCM_GEMV_BF16_DEF(NAME, RN)                                                      \
@@ -174,9 +199,14 @@ TESSERA_FN void gemv_bf16_run(const float* x, const u16* w, const float* other, 
     }
 
 ROCM_GEMV_BF16_DEF(rocm_gemv_bf16, 4u)
-ROCM_GEMV_BF16_DEF(rocm_gemv_bf16_r4, 2u)
 ROCM_GEMV_BF16_DEF(rocm_gemv_bf16_r2, 1u)
 #undef ROCM_GEMV_BF16_DEF
+
+extern "C" __global__ __launch_bounds__(256) void rocm_gemv_bf16_r4(
+    const float* x, const u16* w, const float* other, float* y, u32 n, u32 k, u32 mode, float a,
+    float b) {
+    gemv_bf16_coop_run(x, w, other, y, n, k, mode, a, b);
+}
 
 extern "C" __global__ __launch_bounds__(256) void rocm_gemv_bf16_narrow(
     const float* x, const u16* w, const float* other, float* y, u32 n, u32 k, u32 mode, float a,
@@ -191,7 +221,8 @@ extern "C" __global__ __launch_bounds__(128) void rocm_gemv_bf16_narrow4(
 }
 
 extern "C" __global__ __launch_bounds__(64) void rocm_gemv_int4(
-    const float* x, const u8* w, float* y, u32 n, u32 k) {
+    const float* x, const u8* w, const float* other, float* y, u32 n, u32 k, u32 mode, float a,
+    float b) {
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
     u32 base = blockIdx.x * 16u + warp * 8u;
@@ -201,7 +232,7 @@ extern "C" __global__ __launch_bounds__(64) void rocm_gemv_int4(
         u32 row = base + off;
         if (row >= n) return;
         float s = gemv_int4_row(x, w + u64(row) * ng * 18u, ng, lane, sb[warp]);
-        if (lane == 0u) y[row] = s;
+        if (lane == 0u) y[row] = dl_gemv_act(s, mode, a, b, other, row);
     }
 }
 

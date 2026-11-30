@@ -467,15 +467,7 @@ fn cond_at(override_p: Option<&[f64]>, fallback: &[f64; MAX_K], j: usize) -> f64
 }
 
 fn compact_row(rows: usize) -> bool {
-    if rows <= 8 {
-        true
-    } else if rows <= 16 {
-        rows.is_multiple_of(2)
-    } else if rows <= 24 {
-        rows.is_multiple_of(4)
-    } else {
-        rows == row_bucket(rows)
-    }
+    rows == row_bucket(rows)
 }
 
 fn update_rates(

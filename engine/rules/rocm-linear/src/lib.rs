@@ -4,6 +4,7 @@
 mod epi_test;
 mod mm;
 mod moe;
+mod moe_glu;
 #[cfg(test)]
 mod moe_test;
 #[cfg(test)]

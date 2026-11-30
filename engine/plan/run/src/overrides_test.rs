@@ -195,14 +195,14 @@ fn cache_key_hash() {
             .get(
                 &step(body),
                 Backend::Cuda,
-                |_, _| {
+                |_, _, _| {
                     count += 1;
                     Ok(count)
                 },
                 |_, _| unreachable!(),
             )
             .unwrap()
-            .0
+            .kernel
     };
     assert_eq!((compile("a"), compile("b"), compile("a")), (1, 2, 1));
 }

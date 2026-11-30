@@ -10,32 +10,35 @@ use tessera_lower::{
 };
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
-const MAX_GROUP_EXPERTS: usize = 2047;
-const GROUPED_BM: usize = 8;
+pub(crate) const MAX_GROUP_EXPERTS: usize = 2047;
+pub(crate) const GROUPED_BM: usize = 8;
 const GROUP_SMEM: usize = (MAX_GROUP_EXPERTS + 1) * 2 * 4;
-const DECODE_SMEM: usize = 16 * 1024 + 512;
+pub(crate) const DECODE_SMEM: usize = 16 * 1024 + 512;
 const ROCM_MOE: &str = include_str!("moe.cu");
 
-tessera_device::device_module!(pub(crate) rocm_moe_source = Rocm("rocm_moe.kernel", ROCM_MOE));
+/// Helpers that the picked trellis kernels share.
+pub(crate) const MOE_LOCAL: &[(&str, &str)] = &[("moe.cuh", include_str!("moe.cuh"))];
+
+tessera_device::device_module!(pub(crate) rocm_moe_source = Rocm("rocm_moe.kernel", ROCM_MOE, MOE_LOCAL));
 
 knob!("rocm_picked_trellis", "split_goal", 1, 4096);
 knob!("rocm_picked_trellis", "split_max_groups", 1, 4096);
 
-fn max_pick_tiles(rows: usize, count: usize, bm: usize) -> usize {
+pub(crate) fn max_pick_tiles(rows: usize, count: usize, bm: usize) -> usize {
     rows.min(rows / bm + count + 1)
 }
 
-fn max_pick_subtiles(rows: usize, count: usize) -> usize {
+pub(crate) fn max_pick_subtiles(rows: usize, count: usize) -> usize {
     rows.min(rows / 16 + count)
 }
 
 /// Group meta words: two counts, tiles of four, row order.
-fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
+pub(crate) fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
     2 + 4 * max_pick_tiles(rows, count, bm) + rows
 }
 
 /// K splits so that low-row decode fills the device.
-fn pick_ks(knobs: &Knobs, s: &Coded) -> usize {
+pub(crate) fn pick_ks(knobs: &Knobs, s: &Coded) -> usize {
     let blocks = s.k / BLOCK;
     let groups = s.rows * (s.n / BLOCK);
     let most = knobs
@@ -92,7 +95,7 @@ fn prefill_entry(k: &RocmPickedPrefill) -> &'static str {
     }
 }
 
-fn tile_smem(bm: usize) -> usize {
+pub(crate) fn tile_smem(bm: usize) -> usize {
     20 * 1024 + 4 * bm
 }
 
@@ -120,7 +123,7 @@ fn post_reads(s: &Coded, reads: &mut Vec<f64>) {
 }
 
 /// Spreads a load over `ks` K splits of partial outputs.
-fn split_load(mut load: Load, s: &Coded, ks: usize) -> Load {
+pub(crate) fn split_load(mut load: Load, s: &Coded, ks: usize) -> Load {
     load.threads *= ks;
     load.trips = ((s.k / BLOCK) / ks).max(1) as f64;
     load.written *= ks as f64;
@@ -144,7 +147,7 @@ fn tile_load(s: &Coded, bm: usize, ks: usize, mut reads: Vec<f64>) -> Load {
     split_load(load, s, ks)
 }
 
-fn tile_shape(s: &Coded, down: usize, ks: usize) -> Shape {
+pub(crate) fn tile_shape(s: &Coded, down: usize, ks: usize) -> Shape {
     Shape::Grid {
         across: (s.n / BLOCK) * ks,
         down,
@@ -342,13 +345,13 @@ fn prefill_launches(k: &RocmPickedPrefill, step: &Step) -> Vec<Launch> {
     shared,
     unproven,
 )]
-struct RocmPickPrep {
-    rows: usize,
-    k: usize,
-    count: usize,
-    repeat: usize,
-    bm: usize,
-    turned: bool,
+pub(crate) struct RocmPickPrep {
+    pub(crate) rows: usize,
+    pub(crate) k: usize,
+    pub(crate) count: usize,
+    pub(crate) repeat: usize,
+    pub(crate) bm: usize,
+    pub(crate) turned: bool,
 }
 
 fn prep_accepts(_: &RocmPickPrep, _: usize, form: &dyn Stored) -> bool {
@@ -532,7 +535,7 @@ fn pick_group_launches(g: &RocmPickGroup, step: &Step) -> Vec<Launch> {
 }
 
 /// Groups routed rows into tiles of `bm` rows.
-fn group_draft(site: &Coded, ids: T, bm: usize) -> Draft {
+pub(crate) fn group_draft(site: &Coded, ids: T, bm: usize) -> Draft {
     let group = RocmPickGroup {
         rows: site.rows,
         count: site.count,
@@ -547,8 +550,8 @@ fn group_draft(site: &Coded, ids: T, bm: usize) -> Draft {
 }
 
 /// Grouped prefill tile height, if the grouped path fits.
-fn prefill_bm(site: &Coded) -> Option<usize> {
-    if site.count > MAX_GROUP_EXPERTS || site.rows < 64 || site.rows < site.count * 4 {
+pub(crate) fn prefill_bm(site: &Coded) -> Option<usize> {
+    if site.count > MAX_GROUP_EXPERTS || site.rows < 64 || site.rows < site.count * 6 {
         return None;
     }
     let over = |times: usize| site.rows > site.count * times;
@@ -571,6 +574,9 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let name = site.form.name();
     let (bits, book) = parse_form(name).or_else(|| parse_mix_form(name).map(|b| (0, b)))?;
+    if let Some(glu) = crate::moe_glu::propose_glu(tree, &site, &reads, bits, book) {
+        return Some(glu);
+    }
     if let Some(bm) = prefill_bm(&site) {
         let kernel = RocmPickedPrefill {
             site,

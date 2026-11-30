@@ -12,7 +12,10 @@ use tessera_lower::{Launch, Plan, Shape, Source, Step};
 use tessera_profile::format_attrs;
 
 /// A fixed kernel's text for `backend`, and its entry.
-pub fn fixed_text(source: &Source, backend: Backend) -> Option<(&'static str, &'static str)> {
+pub(crate) fn fixed_text(
+    source: &Source,
+    backend: Backend,
+) -> Option<(&'static str, &'static str)> {
     let Source::Fixed { text, entry } = *source else {
         return None;
     };
@@ -45,8 +48,10 @@ pub fn step_attrs<D: Device>(
     kernels: &[D::Kernel],
     resident: &[bool],
     files: Option<&Overrides<D::Kernel>>,
+    ids: Option<&[usize]>,
 ) -> Vec<Option<KernelAttrs>> {
     let mut out = Vec::with_capacity(plan.steps.len());
+    let mut seen: HashMap<(usize, u32, u32), Option<KernelAttrs>> = HashMap::new();
     for i in 0..plan.steps.len() {
         let step = &plan.steps[i];
         let (threads, shared) = match step.kernel.resident().filter(|_| resident[i]) {
@@ -62,7 +67,13 @@ pub fn step_attrs<D: Device>(
                 (threads, shared)
             }
         };
-        out.push(ctx.attrs(&kernels[i], threads, shared));
+        let attr = match ids.filter(|_| files.is_none()) {
+            Some(ids) => *seen
+                .entry((ids[i], threads, shared))
+                .or_insert_with(|| ctx.attrs(&kernels[i], threads, shared)),
+            None => ctx.attrs(&kernels[i], threads, shared),
+        };
+        out.push(attr);
     }
     out
 }
@@ -101,11 +112,23 @@ pub fn log_reload(reload: &Reload, entries: &[(String, usize)], attrs: &[Option<
 
 /// Compiled kernels, by group size and entry.
 pub struct Kernels<T> {
-    made: HashMap<String, T>,
-    /// With whether each was generated.
-    known: HashMap<String, (T, bool)>,
+    /// With the id of each build.
+    made: HashMap<String, (T, usize)>,
+    known: HashMap<String, Got<T>>,
     /// Generated texts that `pending` made, by the key of `made`.
     texts: HashMap<String, String>,
+    next_id: usize,
+}
+
+/// A step's compiled kernel.
+#[derive(Clone)]
+pub struct Got<T> {
+    pub kernel: T,
+    pub generated: bool,
+    /// Equal for steps that share one build.
+    pub id: usize,
+    /// Whether the fixed text holds `TS_MARK`.
+    pub marked: bool,
 }
 
 /// A kernel that needs a build, with its text.
@@ -173,6 +196,7 @@ impl<T> Default for Kernels<T> {
             made: HashMap::new(),
             known: HashMap::new(),
             texts: HashMap::new(),
+            next_id: 0,
         }
     }
 }
@@ -238,19 +262,25 @@ impl<T> Kernels<T> {
 
     /// Records the kernel built for a `Pending::Made` key.
     pub fn adopt(&mut self, at: &str, kernel: T) {
-        self.made.insert(at.to_string(), kernel);
+        let id = self.fresh_id();
+        self.made.insert(at.to_string(), (kernel, id));
+    }
+
+    fn fresh_id(&mut self) -> usize {
+        self.next_id += 1;
+        self.next_id
     }
 }
 
 impl<T: Clone> Kernels<T> {
-    /// `step`'s kernel, compiled once. True when generated.
+    /// `step`'s kernel, compiled once.
     pub fn get(
         &mut self,
         step: &Step,
         backend: Backend,
-        fixed: impl FnOnce(&'static str, &'static str) -> Result<T, Error>,
+        fixed: impl FnOnce(&'static str, &'static str, bool) -> Result<T, Error>,
         made: impl FnOnce(&str, &str) -> Result<T, Error>,
-    ) -> Result<(T, bool), Error> {
+    ) -> Result<Got<T>, Error> {
         // Key compiled and generated entries on source hash.
         let (_, hash) = step.kernel.identity();
         let key = format!("{:?}@{hash:016x}", step.kernel);
@@ -261,21 +291,35 @@ impl<T: Clone> Kernels<T> {
         let found = match source {
             Source::Fixed { .. } => {
                 let (text, entry) = fixed_text(&source, backend).unwrap_or_default();
-                (fixed(text, entry)?, false)
+                let marked = text.contains("TS_MARK");
+                let kernel = fixed(text, entry, marked)?;
+                let id = self.fresh_id();
+                Got {
+                    kernel,
+                    generated: false,
+                    id,
+                    marked,
+                }
             }
             Source::Made(body) => {
                 let group = group(step);
                 let at = format!("{}/{group}/{hash:016x}", body.entry);
-                match self.made.get(&at) {
-                    Some(compiled) => (compiled.clone(), true),
+                let (kernel, id) = match self.made.get(&at) {
+                    Some(compiled) => compiled.clone(),
                     None => {
                         let text = self.texts.remove(&at).unwrap_or_else(|| {
                             body.text().bounded(Dialect::of(backend), Some(group))
                         });
-                        let compiled = made(&text, &body.entry)?;
+                        let compiled = (made(&text, &body.entry)?, self.fresh_id());
                         self.made.insert(at, compiled.clone());
-                        (compiled, true)
+                        compiled
                     }
+                };
+                Got {
+                    kernel,
+                    generated: true,
+                    id,
+                    marked: false,
                 }
             }
         };

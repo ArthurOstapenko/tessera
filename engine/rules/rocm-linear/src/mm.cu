@@ -202,13 +202,13 @@ TESSERA_FN void store_w_bf16(const uint4 rw[BN / (NT / (BK / 8u))], short s_w[BN
     }
 }
 
-// Loads one 16-element BF16 WMMA fragment from swizzled LDS.
-template <u32 BK>
-TESSERA_FN bf16x16 load_bf16_frag(const short row_p[BK], u32 sw, u32 kk) {
+// Loads one 16-element 16-bit WMMA fragment from swizzled LDS.
+template <u32 BK, typename V = bf16x16, typename E>
+TESSERA_FN V load_bf16_frag(const E row_p[BK], u32 sw, u32 kk) {
     uint4 lo = *reinterpret_cast<const uint4*>(&row_p[kk ^ sw]);
     uint4 hi = *reinterpret_cast<const uint4*>(&row_p[(kk + 8u) ^ sw]);
     u32 v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-    return __builtin_bit_cast(bf16x16, v);
+    return __builtin_bit_cast(V, v);
 }
 
 template <u32 WM, u32 WN, u32 BM, u32 BN, u32 BK>
@@ -516,6 +516,77 @@ TESSERA_FN void rocm_mm_bf16_mv_run(const float* x, const u16* w, const float* o
     }
 }
 
+// K=128 lean FP16-WMMA GEMM for INT4_G32 (BM=16 or 32, BN=64).
+template <u32 BM, bool SPLIT>
+TESSERA_FN void rocm_mm_int4_k128_run(const float* x, const u8* w, const float* other,
+                                      const u8* bias_p, float* y, u32 m, u32 n, u32 k, u32 mode,
+                                      u32 ks) {
+    typedef _Float16 f16x4 __attribute__((ext_vector_type(4)));
+    constexpr u32 BN = 64u, BK = 128u, WM = BM / 16u;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, lane16 = lane & 15u;
+    u32 bx = blockIdx.x, bn = SPLIT ? bx / ks : bx, split = SPLIT ? bx - bn * ks : 0u;
+    u32 c0 = bn * BN, r0 = blockIdx.y * BM, ng = k >> 5u, k_chunks = (ng + 3u) >> 2u;
+    u32 s0 = SPLIT ? (split * k_chunks) / ks : 0u;
+    u32 s1 = SPLIT ? ((split + 1u) * k_chunks) / ks : k_chunks;
+    __shared__ alignas(16) _Float16 s_x[BM][BK];
+    __shared__ alignas(16) _Float16 s_w[BN][BK];
+    v8f acc[WM][1] = {};
+    u32 sw = bf16_swizzle<BK>(lane16);
+    u32 tr = tid >> 5u, tc = (tid & 31u) << 2u;
+    for (u32 ch = s0; ch < s1; ch++) {
+        u32 g0 = ch * 4u, kb = g0 << 5u;
+#pragma unroll
+        for (u32 s = 0u; s < BM / 4u; s++) {
+            u32 rl = s * 4u + tr, row = r0 + rl;
+            float4 v = (row < m && kb + tc < k)
+                           ? *reinterpret_cast<const float4*>(x + u64(row) * k + kb + tc)
+                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            *reinterpret_cast<f16x4*>(&s_x[rl][tc ^ bf16_swizzle<BK>(rl)]) =
+                (f16x4){to_f16_safe(v.x), to_f16_safe(v.y), to_f16_safe(v.z), to_f16_safe(v.w)};
+        }
+#pragma unroll
+        for (u32 p = 0u; p < 2u; p++) {
+            u32 gid = p * 128u + tid, cl = gid >> 2u, gi = gid & 3u, col = c0 + cl, g = g0 + gi;
+            u32 rsw = bf16_swizzle<BK>(cl), k0 = gi << 5u;
+            if (col < n && g < ng) {
+                const u16* b16 = reinterpret_cast<const u16*>(w + (u64(col) * ng + g) * 18u);
+                _Float16 hsc = __builtin_bit_cast(_Float16, b16[0]);
+#pragma unroll
+                for (u32 q = 0u; q < 4u; q++) {
+                    u32 w4 = u32(b16[1u + q * 2u]) | (u32(b16[2u + q * 2u]) << 16u);
+                    f16x4 lo = {hsc * _Float16(int(w4 & 15u) - 8),
+                                hsc * _Float16(int((w4 >> 4u) & 15u) - 8),
+                                hsc * _Float16(int((w4 >> 8u) & 15u) - 8),
+                                hsc * _Float16(int((w4 >> 12u) & 15u) - 8)};
+                    f16x4 hi = {hsc * _Float16(int((w4 >> 16u) & 15u) - 8),
+                                hsc * _Float16(int((w4 >> 20u) & 15u) - 8),
+                                hsc * _Float16(int((w4 >> 24u) & 15u) - 8),
+                                hsc * _Float16(int((w4 >> 28u) & 15u) - 8)};
+                    *reinterpret_cast<f16x4*>(&s_w[cl][(k0 + q * 8u) ^ rsw]) = lo;
+                    *reinterpret_cast<f16x4*>(&s_w[cl][(k0 + q * 8u + 4u) ^ rsw]) = hi;
+                }
+            } else {
+#pragma unroll
+                for (u32 q = 0u; q < 8u; q++) {
+                    *reinterpret_cast<f16x4*>(&s_w[cl][(k0 + q * 4u) ^ rsw]) = (f16x4){0, 0, 0, 0};
+                }
+            }
+        }
+        lds_sync();
+#pragma clang loop unroll(disable)
+        for (u32 kk = 0u; kk < BK; kk += 16u) {
+            f16x16 wf = load_bf16_frag<BK, f16x16>(s_w[warp * 16u + lane16], sw, kk);
+#pragma unroll
+            for (u32 mi = 0u; mi < WM; mi++) {
+                f16x16 xh = load_bf16_frag<BK, f16x16>(s_x[mi * 16u + lane16], sw, kk);
+                acc[mi][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(xh, wf, acc[mi][0]);
+            }
+        }
+        lds_sync();
+    }
+    store_wmma_grid<WM, 1u, SPLIT>(acc, other, bias_p, y, r0, c0, 0u, warp, m, n, mode, split, lane);
+}
+
 }  // namespace
 
 #define ROCM_MM_BF16_MV_PAIR(NAME, SK_NAME, MT, RN)                                          \
@@ -564,8 +635,18 @@ ROCM_MM_BF16_DEF(rocm_mm_bf16_r128_sk, 128u, 128u, 64u, 256u, true, false, 4)
                                                 ks);                                      \
     }
 
-ROCM_MM_BLK_DEF(rocm_mm_int4_r16, false, 16u, 64u, 128u, false)
-ROCM_MM_BLK_DEF(rocm_mm_int4_r16_sk, false, 16u, 64u, 128u, true)
+#define ROCM_MM_INT4_K128_DEF(NAME, BM, SPLIT)                                               \
+    extern "C" __global__ __launch_bounds__(128) void NAME(                                  \
+        const float* x, const u8* w, const float* other, const u8* bias_p, float* y, u32 m,  \
+        u32 n, u32 k, u32 mode, u32 ks) {                                                    \
+        rocm_mm_int4_k128_run<BM, SPLIT>(x, w, other, bias_p, y, m, n, k, mode, ks);         \
+    }
+
+ROCM_MM_INT4_K128_DEF(rocm_mm_int4_r16, 16u, false)
+ROCM_MM_INT4_K128_DEF(rocm_mm_int4_r16_sk, 16u, true)
+ROCM_MM_INT4_K128_DEF(rocm_mm_int4_r32, 32u, false)
+ROCM_MM_INT4_K128_DEF(rocm_mm_int4_r32_sk, 32u, true)
+#undef ROCM_MM_INT4_K128_DEF
 ROCM_MM_BLK_DEF(rocm_mm_int4_r64, false, 64u, 64u, 128u, false)
 ROCM_MM_BLK_DEF(rocm_mm_int4_r64_sk, false, 64u, 64u, 128u, true)
 ROCM_MM_BLK_DEF(rocm_mm_int4_r128, false, 128u, 128u, 256u, false)
