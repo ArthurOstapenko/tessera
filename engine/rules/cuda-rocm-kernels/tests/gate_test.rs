@@ -8,7 +8,7 @@ use tessera_graph::{Act, DType, Dim, EntryKind, Graph, PathSeg, Port, Role, Tens
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Compute, Device, Limits, Pins, Settings, lower};
+use tessera_lower::{Compute, Device, Limits, Pins, Settings, Shape, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -272,13 +272,39 @@ fn gate_mm_norm_graph(width: u64, rank: u64, slots: u64, q: u64) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
-fn gate_mm_plan(g: &Graph, rows: u64, dev: &Device) -> tessera_lower::Plan {
+fn gate_mm_plan(g: &Graph, rows: u64, rank: u64, dev: &Device) -> tessera_lower::Plan {
     let plan = lower(g, 0, &[(Rows, rows)], dev).unwrap();
     let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
     assert_eq!(
         names,
         vec!["cuda_gate_mm_norm"],
         "rows={rows} got {names:?}"
+    );
+    let want_entry = match rank {
+        32 => "cuda_gate_mm_norm_r8_32_k",
+        64 => "cuda_gate_mm_norm_r8_64_k",
+        _ => "cuda_gate_mm_norm_r8_128_k",
+    };
+    let step = &plan.steps[0];
+    let Source::Fixed { entry, .. } = step.kernel.source() else {
+        panic!("expected fixed source for cuda_gate_mm_norm");
+    };
+    assert_eq!(entry, want_entry, "rows={rows} rank={rank}");
+    let launches = step.kernel.launches(step);
+    let [launch] = launches.as_slice() else {
+        panic!("expected single launch, got {}", launches.len());
+    };
+    assert!(
+        matches!(
+            launch.shape,
+            Shape::Grid {
+                across,
+                down: 1,
+                threads: 256
+            } if across == (rows as usize).div_ceil(8)
+        ),
+        "rows={rows} unexpected grid {:?}",
+        launch.shape
     );
     plan
 }
@@ -304,9 +330,9 @@ fn cuda_plat(arch: &str, name: &str, group_kb: usize, units: usize, bw_gbs: f64)
 fn cuda_gate_mm_parity() {
     let src = cuda_gate_source();
     for entry in [
-        "cuda_gate_mm_norm_32_k",
-        "cuda_gate_mm_norm_64_k",
-        "cuda_gate_mm_norm_128_k",
+        "cuda_gate_mm_norm_r8_32_k",
+        "cuda_gate_mm_norm_r8_64_k",
+        "cuda_gate_mm_norm_r8_128_k",
     ] {
         assert!(src.contains(entry), "missing {entry}");
     }
@@ -330,7 +356,7 @@ fn cuda_gate_mm_parity() {
     ] {
         let g = gate_mm_norm_graph(width, rank, slots, q);
         let d = if w_bf16 { &dev_bf16 } else { &dev_f32_norm };
-        gate_mm_plan(&g, rows, d);
+        gate_mm_plan(&g, rows, rank, d);
     }
 
     // Losing shapes below 2048 rows skip the fused kernel.
@@ -427,13 +453,14 @@ fn cuda_gate_mm_parity() {
         (2054usize, 256usize, 32usize, 0usize, 0usize, true),
         (2057, 256, 32, 4, 2, false),
         (2048, 2304, 64, 0, 0, true),
+        (2053, 192, 64, 4, 2, true),
         (2057, 256, 64, 4, 2, false),
         (2064, 256, 128, 4, 1, true),
         (2054, 256, 128, 0, 0, false),
     ] {
         let g = gate_mm_norm_graph(width as u64, rank as u64, slots as u64, q as u64);
         let d = if w_bf16 { &live_bf16 } else { &live_f32_norm };
-        let plan = gate_mm_plan(&g, rows as u64, d);
+        let plan = gate_mm_plan(&g, rows as u64, rank as u64, d);
         let msg_in = if slots > 0 {
             draw(vec![rows, slots, width], &mut rng)
         } else {

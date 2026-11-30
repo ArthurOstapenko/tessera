@@ -12,7 +12,7 @@ use tessera_lower::{
 const KERNEL: &str = include_str!("gate.cu");
 const THREADS: usize = 256;
 const SMEM: usize = 32;
-const MM_NORM_SMEM: usize = (16 * 8 + 16) * 4;
+const MM_NORM_SMEM: usize = (2 * 2 * 8 * 132) * 4;
 const MM_NORM_MIN_ROWS: usize = 2048;
 
 pub fn rocm_gate_source() -> &'static str {
@@ -557,9 +557,9 @@ struct GateMmNormSpec {
 
 fn gate_mm_norm_entry(rank: usize) -> &'static str {
     match rank {
-        32 => "cuda_gate_mm_norm_32_k",
-        64 => "cuda_gate_mm_norm_64_k",
-        _ => "cuda_gate_mm_norm_128_k",
+        32 => "cuda_gate_mm_norm_r8_32_k",
+        64 => "cuda_gate_mm_norm_r8_64_k",
+        _ => "cuda_gate_mm_norm_r8_128_k",
     }
 }
 
@@ -602,20 +602,21 @@ fn gate_mm_norm_load(k: &CudaGateMmNorm, _: usize) -> Option<Load> {
     let g_bytes = (4 * s.rows * s.rank) as f64;
     let w_bytes = (2 * s.width * s.rank) as f64;
     let nw_bytes = ((if s.w_bf16 { 2 } else { 4 }) * s.width) as f64;
-    let groups = s.rows.div_ceil(16);
+    let groups = s.rows.div_ceil(8);
     let ks = s.rank / 16;
     Some(Load {
         threads: groups * THREADS,
         group: THREADS,
-        trips: (s.width / 64) as f64,
+        trips: s.width.div_ceil(128) as f64,
         trip: Ops {
             float: 24.0,
-            int: (4 * ks + 12) as f64,
-            special: 8.0,
-            loads: (4 * ks + 5) as f64,
-            stores: 3.0,
+            int: (8 * ks + 12) as f64,
+            special: 4.0,
+            loads: (8 * ks + 4) as f64,
+            stores: 2.0,
+            shared: 10.0,
             fresh: 1.0,
-            width: 8.0,
+            width: 16.0,
             bf16_flops: (16 * s.rank) as f64,
             ..Ops::default()
         },
@@ -647,7 +648,7 @@ fn gate_mm_norm_launches(k: &CudaGateMmNorm, step: &Step) -> Vec<Launch> {
         Arg::count(usize::from(s.w_bf16)),
     ];
     let shape = Shape::Grid {
-        across: s.rows.div_ceil(16),
+        across: s.rows.div_ceil(8),
         down: 1,
         threads: THREADS,
     };
