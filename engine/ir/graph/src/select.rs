@@ -215,8 +215,16 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
             })?;
             let end = poly(dims, start)?.sum(&poly(dims, len)?);
             let size = poly(dims, &x.shape.0[a])?;
+            let max_of = |e: &DimExpr| {
+                e.value(dims, &|name| {
+                    dims.iter().find(|d| d.name == name).map(|d| d.size.max())
+                })
+            };
             let fits = match (end.as_const(), size.as_const()) {
                 (Some(e), Some(s)) => e <= s,
+                (None, Some(s)) => max_of(start)
+                    .zip(max_of(len))
+                    .is_some_and(|(st, ln)| st.saturating_add(ln) <= s),
                 _ => size.covers(&end),
             };
             need(fits, ErrorKind::Shape, || {

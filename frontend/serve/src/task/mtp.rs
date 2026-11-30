@@ -244,7 +244,15 @@ fn serve_batch(
     depth: usize,
 ) -> Result<(), String> {
     let cap = load.count("--spec-len", depth).min(depth);
-    let batch = BatchMtp::new(engine, drafter, cap).map_err(|e| e.to_string())?;
+    let cost = if engine.device().contains("metal") {
+        CostModel::mtp_metal()
+    } else {
+        CostModel::mtp()
+    };
+    let sl = fine_conf(spec_len(load, cap, cost, true));
+    let batch = BatchMtp::new(engine, drafter, cap)
+        .map_err(|e| e.to_string())?
+        .with_spec_len(sl);
     run_batch_loop(load, batch, generate)?;
     let _ = engine.dismiss();
     Ok(())

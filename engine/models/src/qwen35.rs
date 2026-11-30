@@ -2,15 +2,15 @@
 
 use crate::decoder::{Mlp, Swiglu};
 use crate::keys::{At, Keys};
-use crate::shared::{Attend, NOPE, ROPE, Stack, Steps, part, rows as kept_rows, sizes};
+use crate::shared::{Attend, NOPE, ROPE, Stack, Steps, TapSink, part, rows as kept_rows, sizes};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Mask, Model, Norm,
-    Pairs, PathSeg, Port, Role, Taps, Tensor, TensorType, Vector, Weights, pick, step_ports_with,
-    tokens,
+    Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Mask,
+    Model, Norm, Pairs, PathSeg, Port, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick,
+    step_ports_with, tokens,
 };
 
 /// A linear-attention layer's query and key heads.
@@ -23,7 +23,10 @@ pub(crate) const VALUE_DIM: DimName = DimName::named("ValueDim");
 pub(crate) const WINDOW: DimName = DimName::named("Window");
 /// Kept conv history rows per linear layer.
 const GDN_HIST: DimName = DimName::named("GdnHist");
+/// Active vocabulary prefix for headless MTP unembed.
+const DRAFT_VOCAB: DimName = DimName::named("DraftVocab");
 
+#[derive(Clone)]
 pub struct Config {
     /// `heads` and `head_dim` are the full-attention layers'.
     pub stack: Stack,
@@ -442,17 +445,25 @@ pub fn forward(m: &Model, c: &Config, w: &Qwen35, tokens: &Tensor, positions: &T
 /// Each row's state after the final norm, before the head.
 pub fn hidden(m: &Model, c: &Config, w: &Qwen35, tokens: &Tensor, positions: &Tensor) -> Tensor {
     let x = m.embed(tokens, &w.ends.embed);
-    hidden_from(m, c, &w.layers, &w.ends.norm, x, positions, None)
+    hidden_from(
+        m,
+        c,
+        (&w.layers, &w.ends.norm),
+        x,
+        positions,
+        None,
+        |_, _| {},
+    )
 }
 
 fn hidden_from(
     m: &Model,
     c: &Config,
-    layers: &[Layer],
-    final_norm: &Vector,
+    (layers, final_norm): (&[Layer], &Vector),
     mut x: Tensor,
     positions: &Tensor,
     step: Option<(&Tensor, &[LayerCache])>,
+    mut tap: impl FnMut(u64, &Tensor),
 ) -> Tensor {
     for (i, l) in layers.iter().enumerate() {
         let [out] = m.composite(Composite::Layer, || {
@@ -481,8 +492,11 @@ fn hidden_from(
             [x.add(&mlp)]
         });
         x = out;
+        tap(i as u64 + 1, &x);
     }
-    norm(&x, final_norm, c.eps)
+    let h = norm(&x, final_norm, c.eps);
+    tap(layers.len() as u64 + 1, &h);
+    h
 }
 
 /// A delta rule layer, then full attention, heads in pairs.
@@ -532,6 +546,12 @@ pub fn stepper_host_embed(c: &Config) -> Graph {
 fn stepper_of(c: &Config, host_embed: bool) -> Graph {
     let mut dims = c.dims();
     dims.push(Dim::bounded(Rows, c.stack.max_context));
+    if !c.stack.taps.is_empty() {
+        dims.push(Dim {
+            name: DRAFT_VOCAB,
+            size: Size::Bounded(c.stack.vocab),
+        });
+    }
     let m = Model::new(dims);
     let (embed_w, norm_w, layers, head) = if host_embed {
         let (layers, head) = declare_body(&m, c);
@@ -569,9 +589,157 @@ fn stepper_of(c: &Config, host_embed: bool) -> Graph {
     }
     let x = ple_in.unwrap_or_else(|| m.embed(&tokens, embed_w.as_ref().expect("embed")));
     let head_w = head.as_ref().or(embed_w.as_ref()).expect("head");
-    let [logits] = m.composite(Composite::Model, || {
-        let h = hidden_from(&m, c, &layers, &norm_w, x, &pos, Some((&slots, &caches)));
-        [h.unembed(head_w)]
+    if c.stack.taps.is_empty() {
+        let [logits] = m.composite(Composite::Model, || {
+            let h = hidden_from(
+                &m,
+                c,
+                (&layers, &norm_w),
+                x,
+                &pos,
+                Some((&slots, &caches)),
+                |_, _| {},
+            );
+            [h.unembed(head_w)]
+        });
+        pick(&m, &logits, allowed.as_ref(), None)
+    } else {
+        let [logits, tapped] = m.composite(Composite::Model, || {
+            let mut sink = TapSink::new(&c.stack.taps);
+            let h = hidden_from(
+                &m,
+                c,
+                (&layers, &norm_w),
+                x,
+                &pos,
+                Some((&slots, &caches)),
+                |at, row| sink.record(at, row),
+            );
+            let logits = h.unembed(head_w);
+            [logits, sink.join().expect("tap layers")]
+        });
+        let _ = pick(&m, &logits, allowed.as_ref(), Some(&tapped));
+        // Shared unembed entry for headless MTP drafting.
+        let [h_in] = m.entry(
+            EntryKind::Forward,
+            [Port {
+                role: Role::Taps,
+                ty: TensorType::new(vec![Rows.into(), Hidden.into()], DType::F32),
+            }],
+        );
+        let head_sub = head_w.stored().slice(0, 0u64, DRAFT_VOCAB);
+        let head_logits = h_in.matmul_rows(&head_sub);
+        let head_ids = head_logits.top_k(1u64).reshape([Rows]);
+        m.finish([(Role::Tokens, &head_ids), (Role::Logits, &head_logits)])
+    }
+}
+
+/// Single-layer MTP config derived from target `Config`.
+pub fn mtp_config(target: &Config) -> Config {
+    let mut c = target.clone();
+    c.stack.layers = 1;
+    c.stack.steps = Steps::Plain;
+    c.stack.taps.clear();
+    c.layers = vec![Mixing::Full];
+    c
+}
+
+/// Tap index capturing Qwen3.5 post-final-norm hidden state.
+pub fn mtp_tap_layer(target: &Config) -> u64 {
+    target.stack.layers + 1
+}
+
+#[derive(Weights)]
+struct MtpEmbed {
+    #[shape(Vocab, Hidden)]
+    embed: Embed,
+}
+
+#[derive(Weights)]
+struct MtpBody {
+    #[shape(Hidden)]
+    enorm: Vector,
+    #[shape(Hidden)]
+    hnorm: Vector,
+    #[shape(Hidden * 2, Hidden)]
+    fc: Linear,
+    common: Common,
+    attn: Full,
+    #[shape(Hidden)]
+    norm: Vector,
+}
+
+/// Native Qwen3.5 headless MTP drafter step graph.
+pub fn mtp_stepper(c: &Config) -> Graph {
+    mtp_stepper_of(c, false)
+}
+
+/// Native Qwen3.5 headless MTP drafter with host `Role::Ple`.
+pub fn mtp_stepper_host_embed(c: &Config) -> Graph {
+    mtp_stepper_of(c, true)
+}
+
+fn mtp_stepper_of(c: &Config, host_embed: bool) -> Graph {
+    assert_eq!(c.stack.layers, 1, "qwen35 mtp graph expects one layer");
+    let mut dims = c.dims();
+    dims.push(Dim::bounded(Rows, c.stack.max_context));
+    let m = Model::new(dims);
+    let embed_w = (!host_embed).then(|| tessera_trace::declare::<MtpEmbed>(&m).embed);
+    let w: MtpBody = tessera_trace::declare(&m);
+    let port = |role, shape: Vec<DimExpr>, dtype| Port {
+        role,
+        ty: TensorType::new(shape, dtype),
+    };
+    let ([tokens, positions, slots, hidden, scale], ple_in) = if host_embed {
+        let [tokens, positions, slots, hidden, scale, ple] = m.entry(
+            EntryKind::Step,
+            [
+                port(Role::Tokens, vec![Rows.into()], DType::U32),
+                port(Role::Positions, vec![Rows.into()], DType::U32),
+                port(Role::Slots, vec![Rows.into()], DType::U32),
+                port(Role::Taps, vec![Rows.into(), Hidden.into()], DType::F32),
+                port(Role::Taps, vec![Rows.into(), DimExpr::Const(1)], DType::F32),
+                port(Role::Ple, vec![Rows.into(), Hidden.into()], DType::F32),
+            ],
+        );
+        ([tokens, positions, slots, hidden, scale], Some(ple))
+    } else {
+        let ports = m.entry(
+            EntryKind::Step,
+            [
+                port(Role::Tokens, vec![Rows.into()], DType::U32),
+                port(Role::Positions, vec![Rows.into()], DType::U32),
+                port(Role::Slots, vec![Rows.into()], DType::U32),
+                port(Role::Taps, vec![Rows.into(), Hidden.into()], DType::F32),
+                port(Role::Taps, vec![Rows.into(), DimExpr::Const(1)], DType::F32),
+            ],
+        );
+        (ports, None)
+    };
+    let k_kept = m.kept(TensorType::new(
+        kept_rows([KvHeads.into(), HeadDim.into()]),
+        DType::F32,
+    ));
+    let v_kept = m.kept(TensorType::new(
+        kept_rows([KvHeads.into(), HeadDim.into()]),
+        DType::F32,
+    ));
+    let [out_hidden] = m.composite(Composite::Model, || {
+        let emb_raw = ple_in.unwrap_or_else(|| m.embed(&tokens, embed_w.as_ref().expect("embed")));
+        let emb = norm(&emb_raw, &w.enorm, c.eps).mul(&scale.expand(1, Hidden));
+        let hid = norm(&hidden, &w.hnorm, c.eps);
+        let x = emb.concat(&hid).matmul(&w.fc);
+        let [x] = m.composite(Composite::Layer, || {
+            let h1 = norm(&x, &w.common.ln1, c.eps);
+            let mixed = w
+                .attn
+                .apply_step(&m, c, &h1, &positions, Some((&k_kept, &v_kept, &slots)));
+            let x = x.add(&mixed);
+            let h2 = norm(&x, &w.common.ln2, c.eps);
+            let [mlp] = m.composite(<Swiglu>::KIND, || [w.common.mlp.apply(&m, &h2)]);
+            [x.add(&mlp)]
+        });
+        [norm(&x, &w.norm, c.eps)]
     });
-    pick(&m, &logits, allowed.as_ref(), None)
+    m.finish([(Role::Taps, &out_hidden)])
 }

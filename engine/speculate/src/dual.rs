@@ -508,7 +508,7 @@ impl DualState {
             };
             if self.selector.should_probe_mtp() {
                 let (ms, toks, taps) = self.take_mtp(step.start);
-                self.last_mtp_d1 = flush_mtp(mtp, step.slot, ms, &toks, &taps, step.chunk)?;
+                self.last_mtp_d1 = flush_mtp(target, mtp, step.slot, ms, &toks, &taps, step.chunk)?;
                 mtp_valid = Some(ms as usize + toks.len());
             }
             let (mut drafts, lp) = match live_dev {
@@ -579,6 +579,7 @@ impl DualState {
                 Some((d_w, total)),
                 step.start,
                 avail,
+                None,
             )?;
             self.last_lp = lp;
             return Ok((drafts, Some(step.start)));
@@ -586,6 +587,7 @@ impl DualState {
         let split = toks.len().saturating_sub(step.chunk);
         if split > 0 {
             flush_mtp(
+                target,
                 mtp,
                 step.slot,
                 ms,
@@ -606,6 +608,7 @@ impl DualState {
             None,
             step.start,
             avail,
+            None,
         )?;
         self.last_lp = lp;
         Ok((drafts, Some(step.start)))
@@ -759,7 +762,15 @@ fn run_dual_req(
             if prompt.len() <= max_ctx {
                 let shifted = &prompt[pos + 1..end + 1];
                 let wants = mtp.wants();
-                mtp.run_taps(0, pos as u32, shifted, TapsIn::Host(&m_taps), wants, true)?;
+                mtp.run_taps(
+                    target,
+                    0,
+                    pos as u32,
+                    shifted,
+                    TapsIn::Host(&m_taps),
+                    wants,
+                    true,
+                )?;
             }
             Ok(())
         },

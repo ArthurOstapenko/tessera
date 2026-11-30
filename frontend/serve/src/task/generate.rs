@@ -548,7 +548,10 @@ impl Source<'_> {
         })?;
         engine.building(progress.root());
         if let Some(ple) = self.ple.clone() {
-            let store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
+            let mut store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
+            if !engine.device().contains("sizing") {
+                let _ = store.prewarm_direct();
+            }
             engine.set_ple(store);
         }
         let shares: Vec<_> = (0..count).map(|at| engine.share(at)).collect();

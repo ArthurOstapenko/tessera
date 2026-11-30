@@ -1,8 +1,10 @@
 //! Generic continuous-batching MTP and dual speculative decoding.
 
 use crate::batch_dual::{BatchDfSeq, DualPeer};
+use crate::draft_vocab::DraftVocabState;
 use crate::dual::DualState;
-use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp_batch};
+use crate::mtp_draft::{MtpDrafter, MtpJob};
+use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{FNV_SEED, fnv_u32, span};
 use std::collections::VecDeque;
 use tessera_engine_hooks::Kept;
@@ -192,6 +194,9 @@ impl<'a> BatchCore<'a> {
             start: n,
             anchor,
             drafts: Vec::new(),
+            spec: SpecLen::fixed(1),
+            draft_lps: Vec::new(),
+            draft_vocab: DraftVocabState::default(),
             emitted: 0,
             cancelled: false,
             solo: None,
@@ -315,6 +320,12 @@ pub(crate) struct ActiveSeq {
     pub(crate) anchor: u32,
     /// Current round's proposed draft tokens.
     pub(crate) drafts: Vec<u32>,
+    /// Per-sequence adaptive draft length estimator.
+    pub(crate) spec: SpecLen,
+    /// Draft softmax log-probabilities for the current round.
+    pub(crate) draft_lps: Vec<f32>,
+    /// Adaptive draft vocab prefix tracker.
+    pub(crate) draft_vocab: DraftVocabState,
     pub(crate) emitted: usize,
     /// Set on rank 0 when client drops the stream.
     pub(crate) cancelled: bool,
@@ -450,6 +461,7 @@ pub struct BatchMtp<'a> {
     pub(crate) drafter: &'a mut MtpDrafter,
     pub(crate) dual: Option<DualPeer<'a>>,
     pub(crate) depth: usize,
+    pub(crate) spec_len: SpecLen,
     pub(crate) prefilling: VecDeque<PrefillSeq>,
     pub(crate) active: Vec<ActiveSeq>,
     pub(crate) reuse: bool,
@@ -473,16 +485,26 @@ impl<'a> BatchMtp<'a> {
             return Err(Error::Rows);
         }
         let slots = target.slots().min(drafter.slots());
+        let spec_len = SpecLen::fixed(depth)
+            .with_cost(CostModel::mtp())
+            .with_mtp_seeds();
         Ok(Self {
             core: BatchCore::new(target, slots, max_ctx, true),
             drafter,
             dual,
             depth,
+            spec_len,
             prefilling: VecDeque::new(),
             active: Vec::new(),
             reuse: false,
             mode: Box::new(mode::Lone::default()),
         })
+    }
+
+    /// Configures adaptive or fixed draft length selection.
+    pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
+        self.spec_len = spec_len;
+        self
     }
 
     /// Pairs a multi-slot tapped target engine with its MTP drafter.
@@ -494,7 +516,7 @@ impl<'a> BatchMtp<'a> {
         if depth == 0 {
             return Err(Error::Rows);
         }
-        let width = target.draft_taps()?;
+        let width = target.tap_width().ok_or(Error::Taps)?;
         if width != drafter.hidden() {
             return Err(Error::Rows);
         }
@@ -739,6 +761,7 @@ impl BatchMtp<'_> {
                         peer.push_rows(&mut seq.d_buf, &dt, 0, len);
                     }
                     self.drafter.run_taps(
+                        self.core.target,
                         seq.slot,
                         pos0 as u32,
                         shifted,
@@ -760,6 +783,7 @@ impl BatchMtp<'_> {
                 seq.mtp_valid = end;
             } else {
                 self.drafter.run_taps(
+                    self.core.target,
                     seq.slot,
                     pos0 as u32,
                     shifted,
@@ -785,6 +809,8 @@ impl BatchMtp<'_> {
             self.retire_slot(act.slot, act.history, act.mtp_valid);
             return Ok(());
         }
+        act.spec = self.spec_len.fresh();
+        act.draft_vocab = DraftVocabState::new(&act.history, self.core.target.draft_vocab_cap());
         let mut shifted = Vec::with_capacity(len);
         shifted.extend_from_slice(&act.request.tokens[pos0 + 1..]);
         shifted.push(act.anchor);
@@ -804,27 +830,7 @@ impl BatchMtp<'_> {
             return Ok(());
         }
         self.prefill_tail(&mut seq.d_buf, &taps, len)?;
-        let avail = self.depth.min(act.room(self.core.max_ctx));
-        if avail >= 2 && self.drafter.lanes().is_some() {
-            self.ensure_slot_pages(act.slot, n + avail - 1)?;
-        }
-        act.drafts = if avail > 0 {
-            let job = MtpJob {
-                slot: act.slot,
-                old_start: pos0 as u32,
-                new_start: n,
-                tokens: &shifted,
-                tap_row_off: 0,
-            };
-            let got = self
-                .draft_jobs(&[job], &taps, avail)?
-                .pop()
-                .unwrap_or_default();
-            act.mtp_valid = n;
-            got
-        } else {
-            Vec::new()
-        };
+        self.draft_prefill_final(&mut act, pos0, n, shifted, taps)?;
         act.d_tail = seq.d_buf;
         self.active.push(act);
         Ok(())
@@ -834,7 +840,8 @@ impl BatchMtp<'_> {
         let s_count = self.active.len();
         let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| s);
         self.ensure_pages(&rows)?;
-        let (mut out, raw_taps) = self.core.target.step_verify_local(&rows, sampling)?;
+        let peek = self.core.target.stateful() && spans.iter().any(|&(_, k)| k > 0);
+        let (mut out, raw_taps) = self.step_verify_batch(&rows, sampling, peek)?;
         let dual_info = self.dual.as_ref().map(|p| (p.d_width, p.block));
         let ranked = self.core.target.rank().is_some();
         let mut jobs: Vec<DraftJob> = Vec::with_capacity(s_count);
@@ -850,6 +857,12 @@ impl BatchMtp<'_> {
                 &mut self.core.hash,
             );
             let seq = &mut self.active[i];
+            if k > 0 {
+                let lp = (!seq.draft_lps.is_empty()).then_some(seq.draft_lps.as_slice());
+                seq.spec.observe(k, accepted, lp);
+                seq.draft_lps.clear();
+            }
+            seq.draft_vocab.observe(&committed);
             let fin = done.is_some() || (!ranked && seq.cancelled);
             let keep_n = if fin {
                 1 + (seq.emitted - prev_emitted).min(accepted)
@@ -875,7 +888,9 @@ impl BatchMtp<'_> {
                 });
             }
         }
-        self.core.target.commit_rows(&keep)?;
+        if peek {
+            self.core.target.commit_rows(&keep)?;
+        }
         let survivors = finished.iter().filter(|&&f| !f).count();
         let flight = mode::Flight {
             active: survivors,
@@ -930,10 +945,23 @@ impl BatchMtp<'_> {
                     self.ensure_slot_pages(j.slot, j.new_start + chain_n - 1)?;
                 }
             }
-            let drafts_all = self.draft_jobs(&mtp_jobs, &raw_taps, chain_n)?;
-            for (job, drafts) in jobs.into_iter().zip(drafts_all) {
+            let batch_specs: Vec<SpecLen> = if self.spec_len.is_adaptive() {
+                jobs.iter()
+                    .map(|j| self.active[j.active_idx].spec.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let vocab = jobs
+                .iter()
+                .filter_map(|j| self.active[j.active_idx].draft_vocab.limit())
+                .max();
+            let (drafts_all, lps_all) =
+                self.draft_jobs(&mtp_jobs, &raw_taps, chain_n, &batch_specs, vocab)?;
+            for ((job, drafts), lps) in jobs.into_iter().zip(drafts_all).zip(lps_all) {
                 let seq = &mut self.active[job.active_idx];
                 seq.drafts = drafts;
+                seq.draft_lps = lps;
                 seq.mtp_valid = job.new_start;
             }
         }
@@ -941,19 +969,5 @@ impl BatchMtp<'_> {
             self.retire_slot(seq.slot, seq.history, seq.mtp_valid);
         }
         Ok(())
-    }
-
-    /// Runs the batched MTP draft for `jobs` over `taps`.
-    fn draft_jobs(
-        &mut self,
-        jobs: &[MtpJob<'_>],
-        taps: &TapsBuf,
-        depth: usize,
-    ) -> Result<Vec<Vec<u32>>, Error> {
-        let stride = self
-            .dual
-            .as_ref()
-            .map(|p| (p.d_width, p.d_width + p.m_width));
-        draft_mtp_batch(self.core.target, self.drafter, jobs, taps, stride, depth)
     }
 }

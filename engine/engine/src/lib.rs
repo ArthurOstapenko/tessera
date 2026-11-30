@@ -147,6 +147,10 @@ pub struct Engine {
     full: usize,
     /// The step entry that picks among candidate ids, if any.
     sparse: Option<usize>,
+    /// Standalone unembed entry for headless MTP sharing.
+    pub(crate) unembed: Option<usize>,
+    /// Maximum vocab prefix width for shared unembed.
+    pub(crate) draft_vocab_cap: Option<usize>,
     /// Floats per tapped row, if the full entry emits taps.
     taps: Option<usize>,
     /// Vocabulary width of the full entry's logits output.
@@ -397,6 +401,7 @@ impl Engine {
         let edit_cap = edit_cap.map(|d| d.size.max() as usize / 3);
         let taps = width(&graph, full, Role::Taps);
         let vocab = width(&graph, full, Role::Logits);
+        let (unembed, draft_vocab_cap) = target::unembed_meta(&graph);
         let ring_chunk = schedule::ring_chunk(&graph);
         let ring_slack = tessera_lower::sliding_ring_slack(&graph);
         let stateful = graph.nodes.iter().any(|n| n.op.recurrent()) || ring_chunk > 0;
@@ -434,6 +439,8 @@ impl Engine {
             edit_cap,
             full,
             sparse,
+            unembed,
+            draft_vocab_cap,
             taps,
             vocab,
             control: None,

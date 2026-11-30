@@ -5,10 +5,27 @@ use crate::lanes::Lanes;
 use crate::sample::{Sampler, Sampling};
 use crate::{Allowed, Edit, Engine, Error, Head, Hooks, Row};
 use tessera_engine_comm::Transport;
-use tessera_engine_hooks::{Rules, TapsBuf, VerifyOut, VisualPrompt};
-use tessera_graph::{DimName, Role};
+use tessera_engine_hooks::{Rules, TapsBuf, VerifyOut, VisualPrompt, row_bucket};
+use tessera_graph::{DimName, EntryKind, Graph, Role};
+use tessera_interp::Tensor;
 use tessera_lower::{COMMIT, Slot, Wants};
 use tessera_run::{Error as RunError, Profile, Run};
+
+/// Locates the standalone unembed entry and optional `DraftVocab` cap.
+pub(crate) fn unembed_meta(graph: &Graph) -> (Option<usize>, Option<usize>) {
+    let unembed = graph.entries.iter().position(|e| {
+        e.kind == EntryKind::Forward
+            && e.inputs.len() == 1
+            && e.inputs[0].role == Role::Taps
+            && e.outputs.iter().any(|o| o.role == Role::Tokens)
+    });
+    let draft_vocab_cap = graph
+        .dims
+        .iter()
+        .find(|d| d.name == DimName::named("DraftVocab"))
+        .map(|d| d.size.max() as usize);
+    (unembed, draft_vocab_cap)
+}
 
 /// State recorded from a stateful verify awaiting commit.
 pub(crate) struct Verified {
@@ -249,6 +266,197 @@ impl Engine {
         }
         Ok(TapsBuf::Host(self.read_floats(slot, rows * width)?))
     }
+
+    fn plan_unembed(
+        &mut self,
+        rows: usize,
+        vocab_limit: Option<usize>,
+        want_lp: bool,
+    ) -> Result<(usize, usize, Slot, Slot, Option<Slot>), Error> {
+        let entry = self.unembed.ok_or(Error::Taps)?;
+        let width = self.taps.ok_or(Error::Taps)?;
+        if rows == 0 {
+            return Err(Error::Rows);
+        }
+        let filled = row_bucket(rows);
+        let mut sizes = vec![(DimName::Rows, filled as u64)];
+        if let Some(cap) = self.draft_vocab_cap {
+            let v = vocab_limit.unwrap_or(cap).clamp(1, cap);
+            sizes.push((DimName::named("DraftVocab"), v as u64));
+        }
+        let has_logits = self.graph.entries[entry]
+            .outputs
+            .iter()
+            .any(|o| o.role == Role::Logits);
+        let want_logits = want_lp && has_logits;
+        let wants = if want_logits {
+            Wants::roles(&self.graph, entry, &[Role::Tokens, Role::Logits])
+        } else {
+            Wants::role(&self.graph, entry, Role::Tokens)
+        };
+        let (plan, bound) =
+            self.plans
+                .wanting(&self.graph, entry, wants, &sizes, &[], &self.device)?;
+        let in_slot = plan.inputs[0];
+        let out_slot = plan.outputs[0].slot;
+        let logits_slot = want_logits.then(|| plan.outputs[1].slot);
+        self.runner.replan(plan)?;
+        self.runner.bind_all(&bound);
+        Ok((width, filled, in_slot, out_slot, logits_slot))
+    }
+
+    fn finish_unembed(
+        &mut self,
+        rows: usize,
+        filled: usize,
+        out_slot: Slot,
+        logits_slot: Option<Slot>,
+    ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+        self.runner.submit(self.runner.plan().forward())?;
+        let mut ids = self.runner.ids(out_slot)?;
+        ids.truncate(rows);
+        let lps = if let Some(slot) = logits_slot {
+            let row_v = slot.len / filled;
+            let mut out = Vec::with_capacity(rows);
+            let backing = self.runner.held().get(slot).backing();
+            if let Some(mapped) = backing.mapped() {
+                let base = slot.start();
+                for (r, &id) in ids.iter().enumerate() {
+                    let lo = base + r * row_v * 4;
+                    let hi = lo + row_v * 4;
+                    out.push(top1_lp_bytes(&mapped[lo..hi], id as usize));
+                }
+            } else {
+                let raw = self.runner.read(slot)?;
+                let floats = raw.floats().map_err(RunError::from)?;
+                for (r, &id) in ids.iter().enumerate() {
+                    let row = &floats[r * row_v..(r + 1) * row_v];
+                    out.push(top1_lp(row, id as usize));
+                }
+            }
+            Some(out)
+        } else {
+            None
+        };
+        Ok((ids, lps))
+    }
+
+    /// Picks top-1 tokens and optional log-probs via shared unembed.
+    pub(crate) fn pick_hidden_ext(
+        &mut self,
+        h_addr: Option<u64>,
+        h_host: Option<&[f32]>,
+        rows: usize,
+        vocab_limit: Option<usize>,
+        want_lp: bool,
+    ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+        let (width, filled, in_slot, out_slot, logits_slot) =
+            self.plan_unembed(rows, vocab_limit, want_lp)?;
+        if let Some(addr) = h_addr {
+            copy_pad_rows(&mut *self.runner, in_slot, addr, (0, rows, filled, width))?;
+        } else if let Some(floats) = h_host {
+            if floats.len() != rows * width {
+                return Err(Error::Rows);
+            }
+            let mut buf = Vec::with_capacity(filled * width);
+            buf.extend_from_slice(floats);
+            let last = &floats[(rows - 1) * width..];
+            for _ in rows..filled {
+                buf.extend_from_slice(last);
+            }
+            let tensor = Tensor::f32(vec![filled, width], buf);
+            self.runner.write(in_slot, tensor.view())?;
+        } else {
+            return Err(Error::Rows);
+        }
+        self.finish_unembed(rows, filled, out_slot, logits_slot)
+    }
+
+    /// Picks top-1 tokens for scattered device hidden rows.
+    pub(crate) fn pick_hidden_rows(
+        &mut self,
+        addrs: &[u64],
+        vocab_limit: Option<usize>,
+        want_lp: bool,
+    ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+        let rows = addrs.len();
+        if rows == 0 {
+            return Err(Error::Rows);
+        }
+        if rows == 1 {
+            return self.pick_hidden_ext(Some(addrs[0]), None, 1, vocab_limit, want_lp);
+        }
+        let (width, filled, in_slot, out_slot, logits_slot) =
+            self.plan_unembed(rows, vocab_limit, want_lp)?;
+        for (i, &addr) in addrs.iter().enumerate() {
+            let pad_to = if i + 1 == rows { filled } else { i + 1 };
+            copy_pad_rows(&mut *self.runner, in_slot, addr, (i, 1, pad_to, width))?;
+        }
+        self.finish_unembed(rows, filled, out_slot, logits_slot)
+    }
+}
+
+/// Top-1 softmax log-probability over a row of f32 logits.
+fn top1_lp(logits: &[f32], best_id: usize) -> f32 {
+    let Some(&max_v) = logits.get(best_id) else {
+        return f32::NAN;
+    };
+    if !max_v.is_finite() {
+        return f32::NAN;
+    }
+    let cutoff = max_v - 12.0;
+    let mut sum = 0.0f32;
+    for &v in logits {
+        if v > cutoff {
+            sum += (v - max_v).exp();
+        }
+    }
+    if sum > 0.0 { -sum.ln() } else { f32::NAN }
+}
+
+/// Zero-copy little-endian byte slice top-1 log-probability.
+fn top1_lp_bytes(bytes: &[u8], best_id: usize) -> f32 {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    let Some(&best_bytes) = chunks.get(best_id) else {
+        return f32::NAN;
+    };
+    let max_v = f32::from_le_bytes(best_bytes);
+    if !max_v.is_finite() {
+        return f32::NAN;
+    }
+    let cutoff = max_v - 12.0;
+    let mut sum = 0.0f32;
+    for &c in chunks {
+        let v = f32::from_le_bytes(c);
+        if v > cutoff {
+            sum += (v - max_v).exp();
+        }
+    }
+    if sum > 0.0 { -sum.ln() } else { f32::NAN }
+}
+
+/// Copies device rows into `dst` and pads tail to `pad_to`.
+fn copy_pad_rows(
+    runner: &mut dyn Run,
+    dst: Slot,
+    src: u64,
+    (dst_row, rows, pad_to, width): (usize, usize, usize, usize),
+) -> Result<(), Error> {
+    let row_bytes = width * 4;
+    runner.copy_from(dst, dst_row * row_bytes, src, rows * row_bytes)?;
+    let end = dst_row + rows;
+    if pad_to > end {
+        let base = runner.address(dst).ok_or(RunError::Unaddressed(0))?;
+        let tail = end - 1;
+        let tail_addr = base + (tail * row_bytes) as u64;
+        let mut have = 1usize;
+        while tail + have < pad_to {
+            let chunk = have.min(pad_to - (tail + have));
+            runner.copy_from(dst, (tail + have) * row_bytes, tail_addr, chunk * row_bytes)?;
+            have += chunk;
+        }
+    }
+    Ok(())
 }
 
 impl Hooks for Engine {
@@ -297,6 +505,37 @@ impl Hooks for Engine {
             return Err(Error::Stateful);
         }
         self.taps.ok_or(Error::Taps)
+    }
+
+    fn draft_vocab_cap(&self) -> Option<usize> {
+        self.draft_vocab_cap
+    }
+
+    fn fill_ple_tokens(&mut self, tokens: &[u32], filled: usize) -> Result<Option<Tensor>, Error> {
+        let Some(ple) = &mut self.ple else {
+            return Ok(None);
+        };
+        Ok(Some(ple.fill_tokens(tokens, filled)?))
+    }
+
+    fn pick_hidden_ext(
+        &mut self,
+        h_addr: Option<u64>,
+        h_host: Option<&[f32]>,
+        rows: usize,
+        vocab: Option<usize>,
+        with_lp: bool,
+    ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+        Engine::pick_hidden_ext(self, h_addr, h_host, rows, vocab, with_lp)
+    }
+
+    fn pick_hidden_rows(
+        &mut self,
+        addrs: &[u64],
+        vocab: Option<usize>,
+        with_lp: bool,
+    ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+        Engine::pick_hidden_rows(self, addrs, vocab, with_lp)
     }
 
     fn moe_shape(&self) -> Option<(usize, usize)> {

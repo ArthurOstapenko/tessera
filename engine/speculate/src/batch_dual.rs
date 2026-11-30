@@ -1,15 +1,16 @@
 //! Solo DFlash/MTP promotion and paged KV growth for `BatchMtp`.
 
-use crate::batch_spec::{BatchMtp, DraftJob, prefill_len};
+use crate::batch_spec::{ActiveSeq, BatchMtp, DraftJob, prefill_len};
 use crate::dual::{DualSelector, DualState, DualStep, split_taps};
-use crate::mtp_draft::{MtpDrafter, flush_mtp, take_cols};
+use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp_batch, flush_mtp, take_cols};
+use crate::mtp_headless::{BatchDrafts, draft_batch_headless, split_tail_prefill};
 use crate::spec_len::SpecLen;
 use crate::spec_loop::span;
 use crate::speculate::{Drafter, TapJob};
 use std::collections::VecDeque;
 use tessera_engine_hooks::Kept;
 use tessera_engine_hooks::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
-use tessera_engine_hooks::{Error, Head, Hooks, Row, TapsBuf, TapsIn};
+use tessera_engine_hooks::{Error, Head, Hooks, Row, TapsBuf, TapsIn, VerifyOut};
 use tessera_lower::Wants;
 
 mod dflash;
@@ -252,6 +253,7 @@ impl<'a> BatchMtp<'a> {
             self.ensure_slot_pages(slot, solo.m_start as usize + solo.m_tokens.len())?;
         }
         flush_mtp(
+            self.core.target,
             self.drafter,
             slot,
             solo.m_start,
@@ -349,6 +351,7 @@ impl<'a> BatchMtp<'a> {
                 && let Some(solo) = seq.solo.take()
             {
                 flush_mtp(
+                    self.core.target,
                     self.drafter,
                     seq.slot,
                     solo.m_start,
@@ -407,6 +410,112 @@ impl<'a> BatchMtp<'a> {
         Ok(())
     }
 
+    /// Runs the batched MTP draft for `jobs` over `taps`.
+    pub(crate) fn draft_jobs(
+        &mut self,
+        jobs: &[MtpJob<'_>],
+        taps: &TapsBuf,
+        depth: usize,
+        specs: &[SpecLen],
+        vocab: Option<usize>,
+    ) -> Result<BatchDrafts, Error> {
+        let stride = self
+            .dual
+            .as_ref()
+            .map(|p| (p.d_width, p.d_width + p.m_width));
+        if !self.drafter.has_head() {
+            return draft_batch_headless(
+                self.core.target,
+                self.drafter,
+                jobs,
+                taps,
+                stride,
+                depth,
+                specs,
+                vocab,
+            );
+        }
+        let drafts = draft_mtp_batch(self.core.target, self.drafter, jobs, taps, stride, depth)?;
+        Ok((drafts, vec![Vec::new(); jobs.len()]))
+    }
+
+    /// Drafts initial MTP tokens after a prompt's final prefill chunk.
+    pub(crate) fn draft_prefill_final(
+        &mut self,
+        act: &mut ActiveSeq,
+        pos0: usize,
+        n: usize,
+        shifted: Vec<u32>,
+        taps: TapsBuf,
+    ) -> Result<(), Error> {
+        let avail = self.depth.min(act.room(self.core.max_ctx));
+        if avail >= 2 && self.drafter.lanes().is_some() {
+            self.ensure_slot_pages(act.slot, n + avail - 1)?;
+        }
+        if avail == 0 {
+            act.drafts = Vec::new();
+            return Ok(());
+        }
+        let hidden = self.drafter.hidden();
+        let (old_start, tokens, taps) = if self.dual.is_none() && shifted.len() > 1 {
+            split_tail_prefill(
+                self.core.target,
+                self.drafter,
+                act.slot,
+                pos0,
+                shifted,
+                taps,
+                hidden,
+            )?
+        } else {
+            (pos0 as u32, shifted, taps)
+        };
+        let job = MtpJob {
+            slot: act.slot,
+            old_start,
+            new_start: n,
+            tokens: &tokens,
+            tap_row_off: 0,
+        };
+        let specs = if act.spec.is_adaptive() {
+            std::slice::from_ref(&act.spec)
+        } else {
+            &[]
+        };
+        let (mut got, mut lps) =
+            self.draft_jobs(&[job], &taps, avail, specs, act.draft_vocab.limit())?;
+        act.draft_lps = lps.pop().unwrap_or_default();
+        act.mtp_valid = n;
+        act.drafts = got.pop().unwrap_or_default();
+        Ok(())
+    }
+
+    /// Runs target verify, peeking stateful slots when `peek` is set.
+    pub(crate) fn step_verify_batch(
+        &mut self,
+        rows: &[Row],
+        sampling: bool,
+        peek: bool,
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        if peek || !self.core.target.stateful() {
+            return self.core.target.step_verify_local(rows, sampling);
+        }
+        let all: Vec<u32> = (0..rows.len() as u32).collect();
+        if !sampling {
+            let (ids, taps) =
+                self.core
+                    .target
+                    .launch_local(rows, &all, Head::Full(None), true, false)?;
+            Ok((VerifyOut::Ids(ids), taps.expect("taps were asked for")))
+        } else {
+            let (logits, vocab, taps) = self.core.target.logits_local(rows, &all, true, false)?;
+            Ok((
+                VerifyOut::Logits(logits, vocab),
+                taps.expect("taps were asked for"),
+            ))
+        }
+    }
+
     /// Keeps the DFlash tail of a prefill chunk.
     pub(crate) fn prefill_tail(
         &self,
@@ -426,7 +535,6 @@ impl<'a> BatchMtp<'a> {
         }
         Ok(())
     }
-
     /// Feeds one dual prefill slice at `row_off` directly into `MtpDrafter`.
     pub(crate) fn run_mtp_prefill_chunk(
         &mut self,
@@ -445,15 +553,29 @@ impl<'a> BatchMtp<'a> {
                     rows: tokens.len(),
                     stride,
                 };
-                self.drafter
-                    .run_taps(slot, pos0, tokens, h, Wants::NONE, true)?;
+                self.drafter.run_taps(
+                    self.core.target,
+                    slot,
+                    pos0,
+                    tokens,
+                    h,
+                    Wants::NONE,
+                    true,
+                )?;
             }
             TapsBuf::Host(v) => {
                 let lo = row_off * stride;
                 let hi = lo + tokens.len() * stride;
                 let mt = take_cols(&v[lo..hi], tokens.len(), stride, d_w, m_w);
-                self.drafter
-                    .run_taps(slot, pos0, tokens, TapsIn::Host(&mt), Wants::NONE, true)?;
+                self.drafter.run_taps(
+                    self.core.target,
+                    slot,
+                    pos0,
+                    tokens,
+                    TapsIn::Host(&mt),
+                    Wants::NONE,
+                    true,
+                )?;
             }
         }
         Ok(())

@@ -89,11 +89,9 @@ pub(crate) fn host_embed_dir(
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {
-    if !ask.taps.is_empty() {
-        return Err("qwen35 does not support step taps yet".into());
-    }
     let mut c = config(ask.dir, ask.sizes, ask.overrides)?;
     c.stack.steps = ask.steps;
+    c.stack.taps = ask.taps.to_vec();
     let graph = match host_embed_dir(ask.dir, ask.manifest, ask.user, c.tied)? {
         Some(_) => stepper_host_embed(&c),
         None => stepper(&c),

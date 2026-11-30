@@ -105,6 +105,13 @@ impl Vector {
     }
 }
 
+impl Embed {
+    /// The `[rows, width]` table as stored.
+    pub fn stored(&self) -> &Tensor {
+        &self.0
+    }
+}
+
 impl Weights for Linear {
     fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {
         let swapped = shape.iter().rev().cloned().collect();

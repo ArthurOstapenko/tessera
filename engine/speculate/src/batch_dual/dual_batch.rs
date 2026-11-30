@@ -551,6 +551,7 @@ impl BatchMtp<'_> {
             self.ensure_slot_pages(slot, ms as usize + toks.len())?;
         }
         flush_mtp(
+            self.core.target,
             self.drafter,
             slot,
             ms,

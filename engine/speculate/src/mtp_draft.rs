@@ -1,6 +1,10 @@
 //! Native MTP speculative decoding: one-layer MLA drafter and loop.
 
 use crate::SpecStats;
+use crate::draft_vocab::DraftVocabState;
+use crate::mtp_headless::{
+    draft_batch_headless, draft_mtp_headless, read_last_ext, run_first_batch, split_tail_prefill,
+};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{D2dCopy, SpecReq, run_speculate, spec_entry};
 use crate::speculate::{DraftCore, draft_methods};
@@ -93,10 +97,12 @@ fn mtp_conf_k(graph: &Graph) -> Option<usize> {
     (k > 0).then_some(k)
 }
 
-/// Runs an MTP one-layer MLA drafter with kept KV caches.
+/// Runs an MTP one-layer drafter with kept KV caches.
 pub struct MtpDrafter {
     core: DraftCore,
     hidden: usize,
+    has_head: bool,
+    has_ple: bool,
     conf_k: Option<usize>,
 }
 
@@ -156,16 +162,35 @@ impl MtpDrafter {
             .find(|d| d.name == Hidden)
             .map(|d| d.size.max() as usize)
             .ok_or(Error::Taps)?;
+        let has_head = graph.entries[0]
+            .outputs
+            .iter()
+            .any(|o| o.role == Role::Tokens);
+        let has_ple = graph.entries[0].inputs.iter().any(|p| p.role == Role::Ple);
         let conf_k = mtp_conf_k(&graph);
-        let wants = Wants::roles(&graph, 0, &[Role::Tokens, Role::Taps]);
+        let wants = if has_head {
+            Wants::roles(&graph, 0, &[Role::Tokens, Role::Taps])
+        } else {
+            Wants::role(&graph, 0, Role::Taps)
+        };
         let core = DraftCore::open(
             graph, context, 1, wants, recipe, settings, place, "mtp", run,
         )?;
         Ok(Self {
             core,
             hidden,
+            has_head,
+            has_ple,
             conf_k,
         })
+    }
+
+    pub(crate) fn has_head(&self) -> bool {
+        self.has_head
+    }
+
+    pub(crate) fn has_ple(&self) -> bool {
+        self.has_ple
     }
 
     pub fn hidden(&self) -> usize {
@@ -212,7 +237,11 @@ impl MtpDrafter {
     }
 
     pub(crate) fn wants(&self) -> Wants {
-        Wants::roles(&self.core.graph, 0, &[Role::Tokens, Role::Taps])
+        if self.has_head {
+            Wants::roles(&self.core.graph, 0, &[Role::Tokens, Role::Taps])
+        } else {
+            Wants::role(&self.core.graph, 0, Role::Taps)
+        }
     }
 
     pub(crate) fn wants_conf(&self) -> Option<(Wants, usize)> {
@@ -228,7 +257,7 @@ impl MtpDrafter {
     fn exec_mtp(
         &mut self,
         dims: [usize; 3],
-        feeds: [Option<Tensor>; 5],
+        feeds: &[Option<Tensor>],
         d2d: &[D2dCopy],
         wants: Wants,
         wait: bool,
@@ -240,11 +269,13 @@ impl MtpDrafter {
             (Context, context_bucket(max_end, self.core.context)),
             (Segments, segments as u64),
         ];
-        self.core.exec_tap(&feeds, d2d, &sizes, wants, wait)
+        self.core.exec_tap(feeds, d2d, &sizes, wants, wait)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_taps(
         &mut self,
+        target: &mut dyn Hooks,
         slot: u32,
         start_pos: u32,
         tokens: &[u32],
@@ -258,12 +289,13 @@ impl MtpDrafter {
             tokens,
             hidden,
         };
-        self.run_batch(&[span], wants, wait)
+        self.run_batch(target, &[span], wants, wait)
     }
 
     /// Runs one batched MTP pass across session spans.
     pub(crate) fn run_batch(
         &mut self,
+        target: &mut dyn Hooks,
         spans: &[MtpSpan<'_>],
         wants: Wants,
         wait: bool,
@@ -361,6 +393,20 @@ impl MtpDrafter {
             }
             Some(Tensor::f32(vec![filled, self.hidden], hid_buf))
         };
+        if self.has_ple {
+            let ple = target
+                .fill_ple_tokens(&tok_buf[..m], filled)?
+                .ok_or(Error::Rows)?;
+            let feeds = [
+                Some(Tensor::u32(vec![filled], tok_buf)),
+                Some(Tensor::u32(vec![filled], pos_buf)),
+                Some(Tensor::u32(vec![filled], slot_buf)),
+                hid_tensor,
+                Some(Tensor::f32(vec![filled, 1], scale_buf)),
+                Some(ple),
+            ];
+            return self.exec_mtp([filled, max_end, spans.len()], &feeds, &d2d, wants, wait);
+        }
         let feeds = [
             Some(Tensor::u32(vec![filled], tok_buf)),
             Some(Tensor::u32(vec![filled], pos_buf)),
@@ -368,7 +414,7 @@ impl MtpDrafter {
             hid_tensor,
             Some(Tensor::f32(vec![filled, 1], scale_buf)),
         ];
-        self.exec_mtp([filled, max_end, spans.len()], feeds, &d2d, wants, wait)
+        self.exec_mtp([filled, max_end, spans.len()], &feeds, &d2d, wants, wait)
     }
 
     /// Runs one chained MTP step from device buffers.
@@ -430,7 +476,7 @@ impl MtpDrafter {
             None,
             Some(Tensor::f32(vec![filled, 1], scale_buf)),
         ];
-        self.exec_mtp([filled, max_end, m], feeds, &d2d, wants, wait)
+        self.exec_mtp([filled, max_end, m], &feeds, &d2d, wants, wait)
     }
 
     pub(crate) fn ids(&self, slot: Slot) -> Result<Vec<u32>, Error> {
@@ -448,7 +494,9 @@ impl MtpDrafter {
 }
 
 /// Feeds deferred `(tokens, taps)` chunks into `drafter` for `slot`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn flush_mtp(
+    target: &mut dyn Hooks,
     drafter: &mut MtpDrafter,
     slot: u32,
     mut pos0: u32,
@@ -468,6 +516,7 @@ pub(crate) fn flush_mtp(
         let last = off + len == tokens.len();
         let h = &taps[off * width..(off + len) * width];
         let outs = drafter.run_taps(
+            target,
             slot,
             pos0,
             &tokens[off..off + len],
@@ -476,8 +525,11 @@ pub(crate) fn flush_mtp(
             true,
         )?;
         if last {
-            let ids = drafter.ids(outs[0])?;
-            last_tok = Some(ids[len - 1]);
+            last_tok = Some(if drafter.has_head() {
+                drafter.ids(outs[0])?[len - 1]
+            } else {
+                read_last_ext(target, drafter, &outs, len, false, None, false)?.0
+            });
         }
         pos0 += len as u32;
         off += len;
@@ -539,62 +591,28 @@ pub(crate) fn draft_mtp_batch(
     if n == 0 || chain_n == 0 {
         return Ok(vec![Vec::new(); n]);
     }
+    if !drafter.has_head() {
+        return draft_batch_headless(target, drafter, jobs, taps, dual_stride, chain_n, &[], None)
+            .map(|(out, _)| out);
+    }
     let hidden = drafter.hidden();
     let wants = drafter.wants();
-    let (col_off, stride) = dual_stride.unwrap_or((0, hidden));
-    let mut end_rows = Vec::with_capacity(n);
-    let mut total_rows = 0usize;
-    for j in jobs {
-        total_rows += j.tokens.len();
-        end_rows.push(total_rows - 1);
-    }
     let dev_taps = match *taps {
         TapsBuf::Device { slot, addr, .. } => Some((slot, addr)),
         TapsBuf::Host(_) => None,
     };
-    let can_gpu_chain =
-        chain_n >= 2 && dev_taps.is_some_and(|(slot, _)| slot.bytes() >= n * (chain_n - 1) * 4);
-    let host_slices: Vec<Vec<f32>> = match taps {
-        TapsBuf::Host(v) if col_off > 0 => jobs
-            .iter()
-            .map(|j| {
-                take_cols(
-                    &v[j.tap_row_off * stride..],
-                    j.tokens.len(),
-                    stride,
-                    col_off,
-                    hidden,
-                )
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    let spans: Vec<MtpSpan<'_>> = jobs
-        .iter()
-        .enumerate()
-        .map(|(i, j)| {
-            let h = match taps {
-                TapsBuf::Device { addr, .. } => TapsIn::Device {
-                    addr: *addr + ((j.tap_row_off * stride + col_off) * 4) as u64,
-                    rows: j.tokens.len(),
-                    stride: if col_off > 0 { stride } else { 0 },
-                },
-                TapsBuf::Host(_) if col_off > 0 => TapsIn::Host(&host_slices[i]),
-                TapsBuf::Host(v) => {
-                    let lo = j.tap_row_off * hidden;
-                    let hi = lo + j.tokens.len() * hidden;
-                    TapsIn::Host(&v[lo..hi])
-                }
-            };
-            MtpSpan {
-                slot: j.slot,
-                start_pos: j.old_start,
-                tokens: j.tokens,
-                hidden: h,
-            }
-        })
-        .collect();
-    let first_out = drafter.run_batch(&spans, wants, !can_gpu_chain)?;
+    let can_gpu_chain = chain_n >= 2
+        && !drafter.has_ple()
+        && dev_taps.is_some_and(|(slot, _)| slot.bytes() >= n * (chain_n - 1) * 4);
+    let (first_out, end_rows) = run_first_batch(
+        target,
+        drafter,
+        jobs,
+        taps,
+        dual_stride,
+        wants,
+        !can_gpu_chain,
+    )?;
     if can_gpu_chain
         && let Some((tap_slot, tap_addr)) = dev_taps
         && let (Some(o0), Some(o1)) = (drafter.address(first_out[0]), drafter.address(first_out[1]))
@@ -673,7 +691,7 @@ pub(crate) fn draft_mtp_batch(
                 hidden: hid.at(i),
             })
             .collect();
-        let outs = drafter.run_batch(&step_spans, wants, true)?;
+        let outs = drafter.run_batch(target, &step_spans, wants, true)?;
         let step_ids = drafter.ids(outs[0])?;
         for i in 0..n {
             out[i].push(step_ids[i]);
@@ -698,14 +716,28 @@ pub(crate) fn draft_mtp(
     dual_stride: Option<(usize, usize)>,
     start: usize,
     avail: usize,
+    vocab: Option<usize>,
 ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
     if avail == 0 {
         return Ok((Vec::new(), None));
+    }
+    if !drafter.has_head() {
+        return draft_mtp_headless(
+            target,
+            drafter,
+            spec,
+            (slot, start_pos, start, avail),
+            tokens,
+            taps,
+            dual_stride,
+            vocab,
+        );
     }
     if spec.is_adaptive()
         && let Some((wants, k)) = drafter.wants_conf()
     {
         return draft_mtp_conf(
+            target,
             drafter,
             spec,
             (slot, start_pos, start, avail),
@@ -734,6 +766,7 @@ pub(crate) fn draft_mtp(
 /// Confidence-gated adaptive MTP drafting with per-step early stop.
 #[allow(clippy::too_many_arguments)]
 fn draft_mtp_conf(
+    target: &mut dyn Hooks,
     drafter: &mut MtpDrafter,
     spec: &SpecLen,
     (slot, start_pos, start, avail): (u32, u32, usize, usize),
@@ -759,7 +792,7 @@ fn draft_mtp_conf(
         TapsBuf::Host(_) if col_off > 0 => TapsIn::Host(host_slice.as_deref().unwrap()),
         TapsBuf::Host(v) => TapsIn::Host(&v[..tokens.len() * hidden]),
     };
-    let mut outs = drafter.run_taps(slot, start_pos, tokens, h, wants, true)?;
+    let mut outs = drafter.run_taps(target, slot, start_pos, tokens, h, wants, true)?;
     let mut last_row = tokens.len() - 1;
     let cands = drafter.ids(outs[1])?;
     let vals = drafter.read_floats(outs[2])?;
@@ -771,7 +804,7 @@ fn draft_mtp_conf(
         let hid = ChainHid::read(drafter, outs[0], &[last_row], hidden)?;
         let tok = [*drafts.last().unwrap()];
         let pos = (start - 1 + drafts.len()) as u32;
-        outs = drafter.run_taps(slot, pos, &tok, hid.at(0), wants, true)?;
+        outs = drafter.run_taps(target, slot, pos, &tok, hid.at(0), wants, true)?;
         last_row = 0;
         let cands = drafter.ids(outs[1])?;
         let vals = drafter.read_floats(outs[2])?;
@@ -802,7 +835,7 @@ impl<'a> MtpSpeculate<'a> {
         if depth == 0 {
             return Err(Error::Rows);
         }
-        let width = target.draft_taps()?;
+        let width = target.tap_width().ok_or(Error::Taps)?;
         if width != drafter.hidden() {
             return Err(Error::Rows);
         }
@@ -841,20 +874,32 @@ fn run_mtp_req(
         drafter,
         req,
         emit,
-        |_, drafter, pos, prompt, len, taps| {
+        |target, drafter, pos, prompt, len, taps| {
             if prompt.len() <= max_ctx {
                 let shifted = &prompt[pos + 1..pos + len + 1];
-                drafter.run_taps(0, pos as u32, shifted, taps.as_in(), Wants::NONE, true)?;
+                drafter.run_taps(
+                    target,
+                    0,
+                    pos as u32,
+                    shifted,
+                    taps.as_in(),
+                    Wants::NONE,
+                    true,
+                )?;
             }
             Ok(())
         },
-        |_, _, pos, prompt, anchor, taps| {
+        |target, drafter, pos, prompt, anchor, taps| {
+            let mut vocab = DraftVocabState::new(prompt, target.draft_vocab_cap());
+            vocab.observe(&[anchor]);
             let pending: Vec<u32> = prompt[pos + 1..].iter().copied().chain([anchor]).collect();
-            Ok((pos as u32, pending, taps, spec, None::<Vec<f32>>))
+            let (start, pending, taps) =
+                split_tail_prefill(target, drafter, 0, pos, pending, taps, hidden)?;
+            Ok((start, pending, taps, spec, None::<Vec<f32>>, vocab))
         },
         |target,
          drafter,
-         (pending_start, pending_tokens, pending_taps, spec, last_lp),
+         (pending_start, pending_tokens, pending_taps, spec, last_lp, vocab),
          start,
          _,
          remaining| {
@@ -876,13 +921,14 @@ fn run_mtp_req(
                 None,
                 start,
                 avail,
+                vocab.limit(),
             )?;
             *last_lp = lp;
             Ok(Some(drafts))
         },
         |_,
          _,
-         (pending_start, pending_tokens, pending_taps, spec, last_lp),
+         (pending_start, pending_tokens, pending_taps, spec, last_lp, vocab),
          start,
          drafted,
          accepted,
@@ -892,6 +938,7 @@ fn run_mtp_req(
             spec.observe(drafted, accepted, last_lp.as_deref());
             stats.mtp_steps += 1;
             let commit = 1 + accepted;
+            vocab.observe(&posterior[..commit]);
             *pending_start = start as u32;
             *pending_tokens = posterior[..commit].to_vec();
             taps.keep_rows(commit, hidden);

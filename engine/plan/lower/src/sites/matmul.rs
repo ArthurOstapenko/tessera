@@ -43,10 +43,21 @@ impl Pattern for Matmul {
         let (x, w) = (node.args[0], node.args[1]);
         let k = *tree.node(w).shape.last()?;
         if let [n, _] = tree.node(w).shape[..] {
-            let (m, form) = (tree.elements(x) / k, tree.node(w).form);
+            let (w_leaf, form) = match &tree.node(w).term {
+                Term::Op(Op::View(View::Slice {
+                    axis: 0,
+                    start: tessera_graph::DimExpr::Const(0),
+                    ..
+                })) => {
+                    let base = tree.node(w).args[0];
+                    (base, tree.node(base).form)
+                }
+                _ => (w, tree.node(w).form),
+            };
+            let m = tree.elements(x) / k;
             return Some(Self {
                 x,
-                w,
+                w: w_leaf,
                 m,
                 n,
                 k,

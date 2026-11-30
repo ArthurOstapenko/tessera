@@ -150,5 +150,10 @@ fn direct_token_table() {
     assert_eq!(&vals[3..6], &[0.0, 1.0, 2.0]);
     assert_eq!(&vals[6..9], &[30.0, 31.0, 32.0]);
     assert_eq!(&vals[9..12], &[30.0, 31.0, 32.0]);
+    let by_tok = store.fill_tokens(&[1, 3], 3).unwrap();
+    let tv = by_tok.floats().unwrap();
+    assert_eq!(&tv[0..3], &[10.0, 11.0, 12.0]);
+    assert_eq!(&tv[3..6], &[30.0, 31.0, 32.0]);
+    assert_eq!(&tv[6..9], &[30.0, 31.0, 32.0]);
     let _ = std::fs::remove_dir_all(&dir);
 }

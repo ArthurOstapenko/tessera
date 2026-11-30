@@ -413,6 +413,37 @@ impl TableReader {
         }
         Ok(())
     }
+
+    fn prewarm_direct(&mut self) -> io::Result<()> {
+        if !self.cfg.multipliers.is_empty() || self.cfg.heads() != 1 {
+            return Ok(());
+        }
+        let rows = (self.cfg.vocab_sizes[0] as usize).min(self.mask + 1);
+        if rows == 0 {
+            return Ok(());
+        }
+        let rb = self.disk_bytes;
+        let chunk = (4 * 1024 * 1024 / rb).max(1).min(rows);
+        let mut buf = vec![0u8; chunk * rb];
+        let mut done = 0usize;
+        while done < rows {
+            let take = (rows - done).min(chunk);
+            let bytes = take * rb;
+            let at = self.cfg.data_offset + (done * rb) as u64;
+            self.file.read_exact_at(&mut buf[..bytes], at)?;
+            for i in 0..take {
+                let row_id = (done + i) as u64;
+                let idx = self.slot_index(row_id);
+                let dst = idx * self.cache_bytes;
+                let src = i * rb;
+                self.data[dst..dst + self.cache_bytes]
+                    .copy_from_slice(&buf[src..src + self.cache_bytes]);
+                self.tags[idx] = row_id;
+            }
+            done += take;
+        }
+        Ok(())
+    }
 }
 
 /// Direct-mapped host cache and reader for PLE tables.
@@ -450,6 +481,14 @@ impl PleStore {
             last_row: Vec::new(),
             jobs: vec![Vec::new(); n_tables],
         })
+    }
+
+    /// Sequentially fills the direct cache prefix from disk.
+    pub fn prewarm_direct(&mut self) -> io::Result<()> {
+        for table in &mut self.tables {
+            table.prewarm_direct()?;
+        }
+        Ok(())
     }
 
     /// Each head's row id for the last token of `history`.
@@ -557,6 +596,39 @@ impl PleStore {
         if let Some(last) = rows.len().checked_sub(1) {
             let last_off = last * width;
             for r in rows.len()..filled {
+                out.copy_within(last_off..last_off + width, r * width);
+            }
+        }
+        Ok(Tensor::f32(vec![filled, width], out))
+    }
+
+    /// Fills `[filled, embed_dim]` direct embeddings for `tokens`.
+    pub fn fill_tokens(&mut self, tokens: &[u32], filled: usize) -> io::Result<Tensor> {
+        let width = self.embed_dim;
+        let dim = self.row_dim;
+        let mut out = vec![0.0f32; filled * width];
+        for q in &mut self.jobs {
+            q.clear();
+        }
+        for (r, &tok) in tokens.iter().enumerate() {
+            let mut h_off = 0;
+            for (ti, table) in self.tables.iter().enumerate() {
+                let heads = table.cfg.heads();
+                let mut ids = vec![0u64; heads];
+                table.hash_token(&[tok as i32], self.pad_token, self.stop_at_eos, &mut ids);
+                let base = r * width + h_off * dim;
+                for (h, &id) in ids.iter().enumerate() {
+                    self.jobs[ti].push((id, base + h * dim));
+                }
+                h_off += heads;
+            }
+        }
+        for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
+            table.fetch_batch(jobs, &mut out)?;
+        }
+        if let Some(last) = tokens.len().checked_sub(1) {
+            let last_off = last * width;
+            for r in tokens.len()..filled {
                 out.copy_within(last_off..last_off + width, r * width);
             }
         }

@@ -265,6 +265,38 @@ pub trait Hooks {
     fn tap_width(&self) -> Option<usize>;
     /// Floats per tapped row, if drafts may rewind slots.
     fn draft_taps(&self) -> Result<usize, Error>;
+    /// Maximum vocabulary width for shared headless unembed, if any.
+    fn draft_vocab_cap(&self) -> Option<usize> {
+        None
+    }
+    /// Fills host `Role::Ple` embeddings for raw token ids, if present.
+    fn fill_ple_tokens(
+        &mut self,
+        _tokens: &[u32],
+        _filled: usize,
+    ) -> Result<Option<tessera_interp::Tensor>, Error> {
+        Ok(None)
+    }
+    /// Picks top-1 tokens and optional log-probs via shared unembed.
+    fn pick_hidden_ext(
+        &mut self,
+        _h_addr: Option<u64>,
+        _h_host: Option<&[f32]>,
+        _rows: usize,
+        _vocab: Option<usize>,
+        _with_lp: bool,
+    ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+        Err(Error::Taps)
+    }
+    /// Picks top-1 tokens from non-contiguous device hidden rows.
+    fn pick_hidden_rows(
+        &mut self,
+        _addrs: &[u64],
+        _vocab: Option<usize>,
+        _with_lp: bool,
+    ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+        Err(Error::Taps)
+    }
     /// Routed `(experts, top_k)` for MoE targets, if any.
     fn moe_shape(&self) -> Option<(usize, usize)> {
         None

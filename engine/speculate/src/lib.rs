@@ -3,8 +3,14 @@
 mod batch_dual;
 mod batch_spec;
 mod dfly_draft;
+mod draft_vocab;
+#[cfg(test)]
+mod draft_vocab_test;
 mod dual;
 mod mtp_draft;
+mod mtp_headless;
+#[cfg(test)]
+mod mtp_headless_test;
 mod spec_len;
 mod spec_loop;
 mod speculate;
