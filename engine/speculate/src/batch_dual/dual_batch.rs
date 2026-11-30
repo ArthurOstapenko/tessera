@@ -41,7 +41,14 @@ struct DualDfJob {
     committed: Vec<u32>,
 }
 
-fn batch_want_mtp(peer: &DualPeer<'_>, df: &BatchDfSeq, can_df: bool, depth: usize) -> bool {
+fn batch_want_mtp(
+    peer: &DualPeer<'_>,
+    df: &BatchDfSeq,
+    can_df: bool,
+    any_dflash: bool,
+    other_rows: usize,
+    depth: usize,
+) -> bool {
     if !can_df {
         return true;
     }
@@ -65,26 +72,31 @@ fn batch_want_mtp(peer: &DualPeer<'_>, df: &BatchDfSeq, can_df: bool, depth: usi
     for &lvl in df.selector.dflash.levels() {
         let k = lvl.min(max_k);
         let e = peer.adaptive.expected_slot(&df.rates, k);
+        let rows = other_rows + k + 1;
         let ms = if use_ekf {
-            peer.adaptive.step_cost(k + 1)
+            peer.adaptive.step_cost(rows)
         } else {
-            dcost.verify_ms(k + 1) + dcost.draft_ms(k)
+            dcost.verify_ms(rows) + dcost.draft_ms(k)
         };
         df_rate = df_rate.max(e / ms);
     }
     let mk = depth.min(df.selector.mtp.max_k());
-    let mtp_rate = if use_ekf {
-        let mut best = 0.0f64;
-        for k in 1..=mk {
-            let e = df.selector.mtp.ratio(k, None, mk).0;
-            let ms = (peer.adaptive.step_cost(k + 1) - dcost.draft_round_ms + mcost.draft_ms(mk))
-                .max(1.0);
-            best = best.max(e / ms);
-        }
-        best
+    let extra_ms = if any_dflash {
+        mcost.draft_ms(mk)
     } else {
-        df.selector.mtp.best_rate(None, mk, mk)
+        mcost.draft_ms(mk) - dcost.draft_round_ms
     };
+    let mut mtp_rate = 0.0f64;
+    for k in 1..=mk {
+        let e = df.selector.mtp.ratio(k, None, mk).0;
+        let rows = other_rows + k + 1;
+        let base = if use_ekf {
+            peer.adaptive.step_cost(rows)
+        } else {
+            dcost.verify_ms(rows) + dcost.draft_round_ms
+        };
+        mtp_rate = mtp_rate.max(e / (base + extra_ms).max(1.0));
+    }
     let gain = 1.0 + df.selector.margin();
     match use_mtp {
         true => mtp_rate * gain >= df_rate,
@@ -461,6 +473,19 @@ impl BatchMtp<'_> {
         let mut df_jobs = Vec::with_capacity(jobs.len());
         let mut mtp_jobs = Vec::new();
         let mut any_switched = false;
+        let active_rows: usize = jobs.iter().map(|j| 1 + spans[j.active_idx].1).sum();
+        let any_dflash = jobs.iter().any(|job| {
+            let df = self.active[job.active_idx]
+                .batch_df
+                .as_ref()
+                .expect("batch_df");
+            let can_df = if df.selector.use_mtp() {
+                job.commit + block <= draft_ctx
+            } else {
+                job.d_new + block <= draft_ctx
+            };
+            can_df && df.rates.mode() != Mode::Prose
+        });
         for mut job in jobs {
             let (want_mtp, switched) = {
                 let peer = self.dual.as_ref().expect("dual peer");
@@ -473,7 +498,8 @@ impl BatchMtp<'_> {
                 } else {
                     job.d_new + block <= draft_ctx
                 };
-                let want = batch_want_mtp(peer, df, can_df, self.depth);
+                let other_rows = active_rows.saturating_sub(1 + spans[job.active_idx].1);
+                let want = batch_want_mtp(peer, df, can_df, any_dflash, other_rows, self.depth);
                 let sw = df.selector.set_use_mtp(want);
                 (want, sw)
             };
@@ -514,8 +540,8 @@ impl BatchMtp<'_> {
             .is_adaptive();
         let steady = adaptive_on
             && !any_switched
-            && mtp_jobs.is_empty()
-            && df_jobs.len() == s_count
+            && !df_jobs.is_empty()
+            && df_jobs.len() + mtp_jobs.len() == s_count
             && !finished.iter().any(|&f| f);
         let mut staged_m: Vec<(usize, Vec<f32>)> = Vec::with_capacity(df_jobs.len());
         if !df_jobs.is_empty() {
