@@ -1,3 +1,4 @@
+// tessera:safe_math
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 
@@ -27,11 +28,9 @@ enum TmBook : uint {
 
 // Rounds four half values (|v| < 448) to E4M3.
 static inline half4 tm_round_e4m3_4(half4 v) {
-    // Exponents clamp at the subnormal step.
-    uint2 ebu = as_type<uint2>(fmax(fabs(v), half4(0.015625h))) & 0x7C007C00u;
-    half4 sc = as_type<half4>(0x84008400u - ebu);
-    half4 inv = as_type<half4>(ebu - 0x0C000C00u);
-    return rint(v * sc) * inv;
+    uint2 m_bits = (as_type<uint2>(v) & 0x7C007C00u) + 0x1E001E00u;
+    half4 m = max(as_type<half4>(m_bits), half4(3.0h));
+    return (v + m) - m;
 }
 
 // Register 128-point Walsh-Hadamard transform across one SIMD group.

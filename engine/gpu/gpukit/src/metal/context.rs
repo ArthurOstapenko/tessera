@@ -16,10 +16,10 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
     MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
-    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
+    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
     MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType,
-    MTLGPUFamily, MTLLibrary, MTLPipelineOption, MTLResource, MTLResourceOptions, MTLResourceUsage,
-    MTLSize,
+    MTLGPUFamily, MTLLibrary, MTLMathMode, MTLPipelineOption, MTLResource, MTLResourceOptions,
+    MTLResourceUsage, MTLSize,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -387,10 +387,15 @@ kernel void p(device bfloat *a [[buffer(0)]]) {
             return Ok(lib);
         }
         let ns_source = NSString::from_str(&expanded);
+        let opts = expanded.contains("tessera:safe_math").then(|| {
+            let o = MTLCompileOptions::new();
+            o.setMathMode(MTLMathMode::Safe);
+            o
+        });
         let lib = self
             .0
             .device
-            .newLibraryWithSource_options_error(&ns_source, None)
+            .newLibraryWithSource_options_error(&ns_source, opts.as_deref())
             .map_err(compile_error)?;
         self.0.pipelines.insert_library(expanded, lib.clone());
         Ok(lib)
