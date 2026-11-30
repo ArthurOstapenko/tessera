@@ -1,7 +1,7 @@
 # Rules that stickler checks in CI and in the pre-commit hook.
 
 # The stickler release that checks this repository.
-stickler.version = "0.4.9"
+stickler.version = "0.4.11"
 stickler.releases = "https://github.com/kindlingai/tessera-stickler/releases/download"
 
 # Words in one comment block. Adjacent comment lines are one block.
@@ -23,6 +23,14 @@ max_file_lines = 1000
 max_crate_files_base = 25
 max_crate_files_addl_module = 3
 max_crate_lines = 15000
+
+# Larger `max` lines for one file, or one crate directory ending in `/`.
+# Each needs a maintainer's approval and a reason.
+line_limits = [
+    { path = "engine/models/", max = 17500, reason = """\
+Model definitions grow with each new model. \
+This holds until they split into more crates.""" },
+]
 
 # Per language in a crate's macros/ directory, outside the crate limits.
 max_macro_files = 5
