@@ -34,6 +34,10 @@ impl Pattern for Attend {
         if wide(v).last() != wide(q).last() {
             return None;
         }
+        // INT4 MLA KV uses native MLA and listed rules.
+        if tree.node(k).form.name() == "int4" || tree.node(v).form.name() == "int4" {
+            return None;
+        }
         if a.packed() {
             let (&[queries, heads, width], &[_, kv_heads, _]) = (&wide(q)[..], &wide(k)[..]) else {
                 return None;

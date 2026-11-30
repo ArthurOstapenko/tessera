@@ -466,6 +466,7 @@ fn kernel_flattens() {
         "GQA_DEF(tessera_gqa_attend_fp8,",
         "GQA_DEF(tessera_gqa_attend_bf16,",
         "GQA_DEF(tessera_gqa_attend_f32,",
+        "MLA_DEF(tessera_mla_attend_int4,",
         "const T* k_host, const T* v_host",
         "kv_row_tier(",
         "tessera_gqa_reduce(",
@@ -483,6 +484,7 @@ fn kernel_flattens() {
         "MLA64_DEF(tessera_mla_attend_64_fp8,",
         "MLA64_DEF(tessera_mla_attend_64_bf16,",
         "MLA64_DEF(tessera_mla_attend_64_f32,",
+        "MLA64_DEF(tessera_mla_attend_64_int4,",
     ] {
         assert!(flat64.contains(entry), "missing {entry}");
     }

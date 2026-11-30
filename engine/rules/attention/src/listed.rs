@@ -7,7 +7,7 @@ use split::{load_tiered1, load_tiered1_inline, load_tiered4, load_tiered4_inline
 use tessera_codegen::kept::{self, Dense, Layout};
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Order};
-use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::form::{Load as Stored, kv_read, plain, writable};
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Needs, Read, Shape, Source, Step, T, Term, Tree, knob,
 };
@@ -957,8 +957,8 @@ pub(crate) fn site(tree: &Tree, at: T) -> Option<(Sizes, [T; 8])> {
         scale: a.scale,
         window: a.mask.window(most),
         q_form: plain(tree.node(q).form),
-        k_form: plain(tree.node(k).form),
-        v_form: plain(tree.node(v).form),
+        k_form: kv_read(tree.node(k).form),
+        v_form: kv_read(tree.node(v).form),
         out_form: writable(node.form),
     };
     Some((sizes, [q, k, v, ids, slots, positions, sinks, rel]))

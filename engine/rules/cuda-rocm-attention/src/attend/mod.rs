@@ -92,15 +92,19 @@ impl AttendKind {
             (Self::Mla, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_fp8"),
             (Self::Mla, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_bf16"),
             (Self::Mla, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_f32"),
+            (Self::Mla, "int4", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_int4"),
             (Self::Mla, "fp8", _, _, _) => Some("tessera_mla_attend_fp8"),
             (Self::Mla, "bf16", _, _, _) => Some("tessera_mla_attend_bf16"),
             (Self::Mla, "f32", _, _, _) => Some("tessera_mla_attend_f32"),
+            (Self::Mla, "int4", _, _, _) => Some("tessera_mla_attend_int4"),
             (Self::Mla64, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_fp8"),
             (Self::Mla64, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_bf16"),
             (Self::Mla64, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_f32"),
+            (Self::Mla64, "int4", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_int4"),
             (Self::Mla64, "fp8", _, _, _) => Some("tessera_mla_attend_64_fp8"),
             (Self::Mla64, "bf16", _, _, _) => Some("tessera_mla_attend_64_bf16"),
             (Self::Mla64, "f32", _, _, _) => Some("tessera_mla_attend_64_f32"),
+            (Self::Mla64, "int4", _, _, _) => Some("tessera_mla_attend_64_int4"),
             (Self::Gqa, "fp8", _, _, _) => Some("tessera_gqa_attend_fp8"),
             (Self::Gqa, "bf16", _, _, _) => Some("tessera_gqa_attend_bf16"),
             (Self::Gqa, "f32", _, _, _) => Some("tessera_gqa_attend_f32"),
@@ -510,7 +514,10 @@ fn check(tree: &Tree, at: T, kind: AttendKind) -> Option<Result<Vec<Draft>, Stri
     let rule = kind.names().0;
     let fp8_q = kind == AttendKind::Mla && tree.knobs.get(rule, "fp8_q").unwrap_or(0) != 0;
     let entry = kind.kv_entry(kv, out_width, a.sinks, fp8_q);
-    require!(entry.is_some(), "kv form {kv} (supports fp8, bf16, f32)");
+    require!(
+        entry.is_some(),
+        "kv form {kv} (supports fp8, bf16, f32, int4)"
+    );
     let want = kind.width();
     let v_width = tree.node(v).shape.last() == Some(&want);
     require!(

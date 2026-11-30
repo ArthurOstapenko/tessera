@@ -32,6 +32,26 @@ static __device__ __forceinline__ u32 attn_pack2(float lo, float hi) {
     if constexpr (BF16) { u32 o; asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(o) : "f"(lo), "f"(hi)); return o; }
     return mma::f32x2_to_f16x2(lo, hi);
 }
+
+static __device__ __forceinline__ float attn_f16_to_f32(u16 h) {
+    float r;
+    asm("{.reg .b16 t; mov.b16 t, %1; cvt.f32.f16 %0, t;}" : "=f"(r) : "h"(h));
+    return r;
+}
+
+static __device__ __forceinline__ void attn_unpack_int4_word(u32 w, float sc, u32* d) {
+    float x0 = float(int(w & 0xFu) - 8) * sc;
+    float x1 = float(int((w >> 4u) & 0xFu) - 8) * sc;
+    float x2 = float(int((w >> 8u) & 0xFu) - 8) * sc;
+    float x3 = float(int((w >> 12u) & 0xFu) - 8) * sc;
+    float x4 = float(int((w >> 16u) & 0xFu) - 8) * sc;
+    float x5 = float(int((w >> 20u) & 0xFu) - 8) * sc;
+    float x6 = float(int((w >> 24u) & 0xFu) - 8) * sc;
+    float x7 = float(int((w >> 28u) & 0xFu) - 8) * sc;
+    *reinterpret_cast<uint4*>(d) = make_uint4(
+        attn_pack2<true>(x0, x1), attn_pack2<true>(x2, x3),
+        attn_pack2<true>(x4, x5), attn_pack2<true>(x6, x7));
+}
 template <bool BF16>
 static __device__ __forceinline__ u32 attn_load_pack2(const mma::x_t* p) {
 #if defined(X_BF16)

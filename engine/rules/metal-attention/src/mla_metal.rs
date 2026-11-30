@@ -3,7 +3,7 @@
 use crate::indexer_metal::{k_fmt_idx, kept_params, plain_fmt};
 use tessera_codegen::kept::{Dense, Layout};
 use tessera_graph::{Op, Order, View};
-use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::form::{Load as Stored, kv_read, plain, writable};
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
@@ -22,6 +22,13 @@ fn select_entry(
     out_width: usize,
     kv_form: &dyn Stored,
 ) -> Option<(&'static str, usize, usize, usize)> {
+    if kv_form.name() == "int4" {
+        return match (width, out_width) {
+            (MLA_WIDTH, MLA_LATENT) => Some(("mla_mma_512_int4", 16, MMA_THREADS, 28_672)),
+            (MLA_WIDTH, MLA_WIDTH) => Some(("mla_mma_576_int4", 16, MMA_THREADS, 28_672)),
+            _ => None,
+        };
+    }
     let fi = k_fmt_idx(kv_form)?;
     if width == MLA_WIDTH && out_width == MLA_LATENT {
         const NAMES: [&str; 4] = [
@@ -319,7 +326,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let q_form = plain(tree.node(q).form);
-    let kv_form = plain(tree.node(k).form);
+    let kv_form = kv_read(tree.node(k).form);
     let out_form = writable(outer.form);
     plain_fmt(q_form)?;
     plain_fmt(out_form)?;

@@ -384,6 +384,16 @@ impl<'a> Tree<'a> {
         let needed = needed(g, &roots);
         let roles = output_roles(g, entry);
         let in_moe = moe_nodes(g);
+        let wants_int4 = pins.kept.name() == "int4"
+            || pins
+                .spots
+                .iter()
+                .any(|s| s.kept.is_some_and(|f| f.name() == "int4"));
+        let mla_int4 = if wants_int4 {
+            own::mla_int4_plan(g, sizes, entry, &needed)
+        } else {
+            own::MlaInt4Plan::default()
+        };
         let mut tree = Tree {
             g,
             nodes: Vec::new(),
@@ -514,6 +524,15 @@ impl<'a> Tree<'a> {
                 Op::Weight(w) => base_pins.form(&g.weights[*w as usize].path),
                 Op::Input { .. } => tessera_codegen::form::of(n.ty.dtype),
                 Op::View(View::Reshape(_)) => tree.node(args[0]).form,
+                Op::Append(k) if pins.kept.name() == "int4" => {
+                    if mla_int4.mla_kept.get(*k as usize).copied().unwrap_or(false) {
+                        crate::form::INT4_FORM
+                    } else if mla_int4.has_mla_kept {
+                        crate::form::FP8_FORM
+                    } else {
+                        crate::form::INT4_FORM
+                    }
+                }
                 _ if !n.ty.dtype.is_float() => tessera_codegen::form::of(n.ty.dtype),
                 op => pinned_form(pins, op, None, roles[i], in_moe[i]),
             };
@@ -543,6 +562,14 @@ impl<'a> Tree<'a> {
                 at[i] = Some(tree.turn(args[0], parts, (&shape, &extents), form, from));
                 continue;
             }
+            let int4_active = mla_int4.has_mla_kept && pins.kept.name() == "int4";
+            if int4_active {
+                if mla_int4.rot_arg0[i] {
+                    args[0] = tree.add_hadamard(args[0], from);
+                } else if mla_int4.rot_prefix_arg0[i] {
+                    args[0] = tree.rotate_mla(args[0], from);
+                }
+            }
             let bypass = matches!(
                 &n.op,
                 Op::Attend(a) if a.ragged && a.picked && a.mask == tessera_graph::Mask::Causal
@@ -552,7 +579,7 @@ impl<'a> Tree<'a> {
                 let node = Node::new(term, args, (shape, extents), node_form, from);
                 tree.add(node, share.filter(|_| matches!(n.op, Op::Weight(_))))
             };
-            at[i] = Some(match &n.op {
+            let mut built = match &n.op {
                 Op::Input { entry: e, port } if *e as usize == entry => {
                     push(Term::Leaf(Home::Input(*port)), args, form)
                 }
@@ -619,7 +646,15 @@ impl<'a> Tree<'a> {
                     push(Term::Op(Op::Attend(plain)), kept, form)
                 }
                 op => push(Term::Op(op.clone()), args, form),
-            });
+            };
+            if int4_active {
+                if mla_int4.rot_out[i] {
+                    built = tree.add_hadamard(built, from);
+                } else if mla_int4.rot_prefix_out[i] {
+                    built = tree.rotate_mla(built, from);
+                }
+            }
+            at[i] = Some(built);
         }
         tree.at = at;
         tree.ends = vec![false; tree.nodes.len()];

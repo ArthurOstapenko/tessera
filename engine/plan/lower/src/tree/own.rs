@@ -2,7 +2,7 @@
 
 use crate::Extent;
 use crate::Share;
-use crate::form::{F32_FORM, Load};
+use crate::form::{F32_FORM, Load, writable};
 use crate::select::Home;
 use crate::tree::{Node, RING_CHUNK, T, Term, Tree};
 use crate::{Error, Size};
@@ -11,6 +11,7 @@ use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{
     DimExpr, DimName, Graph, Mask, NodeId, Op, Parts, Placement, Select, Stage, View,
 };
+use tessera_mem::form::{MLA_LATENT, MLA_ROPE, MLA_WIDTH};
 
 /// Ring capacity and window size for sliding-window kept `index`.
 fn sliding_ring_window(g: &Graph, index: u32) -> Option<(usize, usize)> {
@@ -442,5 +443,241 @@ impl<'a> Tree<'a> {
             shape[a] = self.part(shape[a])?.1;
         }
         Some(shape)
+    }
+
+    /// Appends a 128-wide Walsh-Hadamard transform on `t`.
+    pub(crate) fn add_hadamard(&mut self, t: T, from: NodeId) -> T {
+        let src = self.node(t);
+        let dims = (src.shape.clone(), src.extents.clone());
+        let form = writable(src.form);
+        let term = Term::Stage(Stage::Hadamard { block: 128 });
+        self.add(Node::new(term, vec![t], dims, form, from), None)
+    }
+
+    /// Rotates the 512-dim latent prefix of a 576-dim tensor.
+    pub(crate) fn rotate_mla(&mut self, t: T, from: NodeId) -> T {
+        let src = self.node(t).clone();
+        let last = src.shape.len() - 1;
+        let form = writable(src.form);
+        let mut slice = |start: usize, len: usize| {
+            let mut shape = src.shape.clone();
+            let mut extents = src.extents.clone();
+            shape[last] = len;
+            extents[last] = Extent::Fixed(len);
+            let view = View::Slice {
+                axis: last as u32,
+                start: DimExpr::Const(start as u64),
+                len: DimExpr::Const(len as u64),
+            };
+            self.add(
+                Node::new(
+                    Term::Op(Op::View(view)),
+                    vec![t],
+                    (shape, extents),
+                    form,
+                    from,
+                ),
+                None,
+            )
+        };
+        let lat = slice(0, MLA_LATENT);
+        let rope = slice(MLA_LATENT, MLA_ROPE);
+        let rot = self.add_hadamard(lat, from);
+        self.add(
+            Node::new(
+                Term::Op(Op::View(View::Concat)),
+                vec![rot, rope],
+                (src.shape, src.extents),
+                form,
+                from,
+            ),
+            None,
+        )
+    }
+}
+
+/// Precomputed INT4 MLA caches and Hadamard rotation sites.
+#[derive(Default)]
+pub(crate) struct MlaInt4Plan {
+    pub mla_kept: Vec<bool>,
+    pub has_mla_kept: bool,
+    pub rot_arg0: Vec<bool>,
+    pub rot_prefix_arg0: Vec<bool>,
+    pub rot_out: Vec<bool>,
+    pub rot_prefix_out: Vec<bool>,
+}
+
+/// Finds MLA caches and Hadamard sites for INT4 KV.
+pub(crate) fn mla_int4_plan(
+    g: &Graph,
+    sizes: &[(DimName, u64)],
+    entry: usize,
+    needed: &[bool],
+) -> MlaInt4Plan {
+    let n_kept = g.kept.len();
+    let n_nodes = g.nodes.len();
+    if n_kept == 0 {
+        return MlaInt4Plan::default();
+    }
+    let dim_val = |expr: &DimExpr| {
+        let size = |name| {
+            sizes
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| *v)
+                .or_else(|| g.dims.iter().find(|d| d.name == name).map(|d| d.size.max()))
+        };
+        expr.value(&g.dims, &size).map(|v| v as usize)
+    };
+    let last_dim = |idx: usize| g.nodes[idx].ty.shape.0.last().and_then(dim_val);
+    let shape_ok: Vec<bool> = g
+        .kept
+        .iter()
+        .map(|k| {
+            k.shape.0.len() == 4
+                && dim_val(&k.shape.0[2]) == Some(1)
+                && dim_val(&k.shape.0[3]) == Some(MLA_WIDTH)
+        })
+        .collect();
+    let mut kept_of: Vec<Option<u32>> = vec![None; n_nodes];
+    let mut found = vec![false; n_kept];
+    let mut bad = vec![false; n_kept];
+    for (i, n) in g.nodes.iter().enumerate() {
+        if !needed[i] {
+            continue;
+        }
+        if let Op::Append(k) = n.op {
+            kept_of[i] = Some(k);
+        }
+        for (pos, a) in n.args.iter().enumerate() {
+            if let Some(k) = kept_of[a.0 as usize]
+                && (k as usize) < n_kept
+            {
+                match &n.op {
+                    Op::View(_) => kept_of[i] = Some(k),
+                    Op::Attend(att)
+                        if att.ragged
+                            && n.args.len() >= 3
+                            && n.args[1] == n.args[2]
+                            && (pos == 1 || pos == 2) =>
+                    {
+                        found[k as usize] = true;
+                    }
+                    _ => bad[k as usize] = true,
+                }
+            }
+        }
+    }
+    let mla_kept: Vec<bool> = (0..n_kept)
+        .map(|k| shape_ok[k] && found[k] && !bad[k])
+        .collect();
+    let has_mla_kept = mla_kept.iter().any(|&v| v);
+    if !has_mla_kept {
+        return MlaInt4Plan {
+            mla_kept,
+            has_mla_kept,
+            ..MlaInt4Plan::default()
+        };
+    }
+    let mut readers = vec![0usize; n_nodes];
+    let mut is_out = vec![false; n_nodes];
+    let mut users: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    for (i, n) in g.nodes.iter().enumerate() {
+        if !needed[i] {
+            continue;
+        }
+        for a in &n.args {
+            let u = a.0 as usize;
+            readers[u] += 1;
+            users[u].push(i);
+        }
+    }
+    for o in &g.entries[entry].outputs {
+        let u = o.node.0 as usize;
+        is_out[u] = true;
+        readers[u] += 1;
+    }
+    let is_mla_concat = |idx: usize| {
+        let node = &g.nodes[idx];
+        node.op == Op::View(View::Concat)
+            && node.args.len() == 2
+            && last_dim(node.args[0].0 as usize) == Some(MLA_LATENT)
+            && last_dim(node.args[1].0 as usize) == Some(MLA_ROPE)
+            && readers[idx] == 1
+    };
+    let mut rot_arg0 = vec![false; n_nodes];
+    let mut rot_prefix_arg0 = vec![false; n_nodes];
+    let mut rot_out = vec![false; n_nodes];
+    let mut rot_prefix_out = vec![false; n_nodes];
+    for (i, n) in g.nodes.iter().enumerate() {
+        if !needed[i] {
+            continue;
+        }
+        match &n.op {
+            Op::Append(k) if mla_kept.get(*k as usize).copied().unwrap_or(false) => {
+                let raw = n.args[0].0 as usize;
+                let cat = match &g.nodes[raw].op {
+                    Op::View(View::Reshape(_)) if readers[raw] == 1 => {
+                        g.nodes[raw].args[0].0 as usize
+                    }
+                    _ => raw,
+                };
+                if is_mla_concat(cat) {
+                    rot_arg0[cat] = true;
+                } else {
+                    rot_prefix_arg0[i] = true;
+                }
+            }
+            Op::Attend(att)
+                if att.ragged
+                    && n.args.len() >= 3
+                    && n.args[1] == n.args[2]
+                    && kept_of[n.args[1].0 as usize]
+                        .is_some_and(|k| mla_kept.get(k as usize).copied().unwrap_or(false)) =>
+            {
+                let q = n.args[0].0 as usize;
+                if is_mla_concat(q) {
+                    let q_lat = g.nodes[q].args[0].0 as usize;
+                    let swap = matches!(
+                        &g.nodes[q_lat].op,
+                        Op::View(View::Permute(order)) if order[..] == [1, 0, 2]
+                    );
+                    if swap && readers[q_lat] == 1 {
+                        rot_arg0[q_lat] = true;
+                    } else {
+                        rot_arg0[q] = true;
+                    }
+                } else {
+                    rot_prefix_arg0[i] = true;
+                }
+                let slices_only =
+                    !is_out[i] && !users[i].is_empty() && users[i].iter().all(|&r| {
+                        let rn = &g.nodes[r];
+                        rn.args.len() == 1
+                            && rn.args[0].0 as usize == i
+                            && matches!(
+                                &rn.op,
+                                Op::View(View::Slice { axis: 2, start, len })
+                                    if dim_val(start) == Some(0) && dim_val(len) == Some(MLA_LATENT)
+                            )
+                    });
+                if slices_only {
+                    for &r in &users[i] {
+                        rot_out[r] = true;
+                    }
+                } else {
+                    rot_prefix_out[i] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    MlaInt4Plan {
+        mla_kept,
+        has_mla_kept,
+        rot_arg0,
+        rot_prefix_arg0,
+        rot_out,
+        rot_prefix_out,
     }
 }

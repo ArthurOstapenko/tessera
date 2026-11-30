@@ -80,6 +80,35 @@ static __device__ __forceinline__ void mla64_stage_fp8(
     }
 }
 
+static __device__ __forceinline__ void mla64_stage_int4_one(const u8* r, u32 l32, u32* d) {
+    if (r != nullptr) {
+        uint2 cw = __ldg(reinterpret_cast<const uint2*>(r + u64(l32) * 8ull));
+        float sc = attn_f16_to_f32(__ldg(reinterpret_cast<const u16*>(r + 256ull + u64(l32 >> 1u) * 2ull)));
+        attn_unpack_int4_word(cw.x, sc, d + l32 * 8u);
+        attn_unpack_int4_word(cw.y, sc, d + l32 * 8u + 4u);
+        if (l32 < 8u) {
+            *reinterpret_cast<uint4*>(d + 256u + l32 * 4u) =
+                __ldg(reinterpret_cast<const uint4*>(r + 288ull + u64(l32) * 16ull));
+        }
+    } else {
+        *reinterpret_cast<uint4*>(d + l32 * 8u) = make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(d + l32 * 8u + 4u) = make_uint4(0u, 0u, 0u, 0u);
+        if (l32 < 8u) *reinterpret_cast<uint4*>(d + 256u + l32 * 4u) = make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
+static __device__ __forceinline__ void mla64_stage_int4(
+    const u8* kv, const u8* kv_host, const void* stage_kv, const u32* pt, u32 slot, u32 j0, u32 j1,
+    bool has_hi, u32 ctx, u32 sh, u32 l32, u32* d0, u32* d1) {
+    bool h0 = false, h1 = false;
+    const u8* r0 = (j0 != 0xFFFFFFFFu)
+        ? kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j0, ctx, sh, 416ull, h0) : nullptr;
+    const u8* r1 = (j1 != 0xFFFFFFFFu)
+        ? kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j1, ctx, sh, 416ull, h1) : nullptr;
+    mla64_stage_int4_one(r0, l32, d0);
+    if (has_hi) mla64_stage_int4_one(r1, l32, d1);
+}
+
 template <bool USE_BF16>
 static __device__ __forceinline__ void mla64_qk_half(
     const u16 (*kv)[584], const u32 q_reg[9][4], float red[16][36], u32 c_off,
@@ -159,6 +188,9 @@ static __device__ __forceinline__ void mla64_stage_tile(
     if constexpr (KV_FMT == 2u) {
         mla64_stage_f32(static_cast<const float*>(a.kv), static_cast<const float*>(a.kv_host),
                         st.kv, a.page_table, win.slot, j0, j1, has_hi, a.context, a.page_shift, l32, d0, d1);
+    } else if constexpr (KV_FMT == 3u) {
+        mla64_stage_int4(static_cast<const u8*>(a.kv), static_cast<const u8*>(a.kv_host),
+                         st.kv, a.page_table, win.slot, j0, j1, has_hi, a.context, a.page_shift, l32, d0, d1);
     } else {
         mla64_stage_fp8(static_cast<const u8*>(a.kv), static_cast<const u8*>(a.kv_host),
                         st.kv, a.page_table, win.slot, j0, j1, has_hi, a.context, a.page_shift, l32, d0, d1);
@@ -169,7 +201,7 @@ template <u32 KV_FMT, u32 OUT_W>
 static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla64_smem& sm) {
     constexpr u32 NT = OUT_W >> 5u;
     constexpr u32 OUT_STRIDE = OUT_W + 4u;
-    constexpr bool USE_BF16 = (KV_FMT == 1u);
+    constexpr bool USE_BF16 = (KV_FMT == 1u || KV_FMT == 3u);
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 hg = warp >> 2u, wl = warp & 3u;
     u32 q_reg[9][4];
@@ -251,5 +283,6 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
 MLA64_DEF(tessera_mla_attend_64_fp8, tessera_mla_attend_64_512_fp8, u8, 0u)
 MLA64_DEF(tessera_mla_attend_64_bf16, tessera_mla_attend_64_512_bf16, u16, 1u)
 MLA64_DEF(tessera_mla_attend_64_f32, tessera_mla_attend_64_512_f32, float, 2u)
+MLA64_DEF(tessera_mla_attend_64_int4, tessera_mla_attend_64_512_int4, u8, 3u)
 
 #endif

@@ -372,7 +372,7 @@ fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [
             && tree.node(base_node.args[1]).shape.get(2) == Some(&1)
             && matches!(
                 tree.node(base_node.args[1]).form.name(),
-                "fp8" | "bf16" | "f32"
+                "fp8" | "bf16" | "f32" | "int4"
             );
         if !mla_fused
             && let &[r, b, fk] = base_node.shape.as_slice()

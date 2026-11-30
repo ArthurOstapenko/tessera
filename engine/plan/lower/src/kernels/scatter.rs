@@ -2,7 +2,7 @@
 
 use crate::Kernel;
 use crate::Step;
-use crate::form::{Load as Stored, plain, writable};
+use crate::form::{INT4_FORM, Load as Stored, plain, writable};
 use crate::tree::{T, Tree};
 use crate::{Arg, Launch, Shape, Source};
 use tessera_codegen::kept::{self, Layout};
@@ -53,6 +53,72 @@ fn scatter(
     }
 }
 
+/// Quantizes 576-wide MLA rows into 416-byte INT4 kept rows.
+#[kernel]
+fn scatter_int4(
+    #[form(in_form)] x: Buf<Dyn>,
+    slots: Buf<U32>,
+    positions: Buf<U32>,
+    mut out: BufMut<U8>,
+    rows: u32,
+    #[build] in_form: &'static dyn Stored,
+) {
+    if gid() >= rows * 16u32 {
+        return;
+    }
+    let r = gid() >> 4u32;
+    let g = gid() & 15u32;
+    let src_row = r as u64 * 576u64;
+    let dst_row = kept_row(slots[r as u64], positions[r as u64]) as u64 * 416u64;
+    let lat_at = src_row + g as u64 * 32u64;
+    let mut vals = [0.0f32; 32];
+    let mut neg_lo = 0.0f32;
+    let mut hi = 0.0f32;
+    for j in 0..32u32 {
+        let v = x[lat_at + j as u64];
+        vals[j as usize] = v;
+        neg_lo = max(neg_lo, -v);
+        hi = max(hi, v);
+    }
+    let raw = if neg_lo >= hi {
+        max(neg_lo / 8.0f32, hi / 7.0f32)
+    } else {
+        -max(hi / 8.0f32, neg_lo / 7.0f32)
+    };
+    let s_bits = to_f16(raw);
+    let scale = s_bits.f16(0u32);
+    let inv = if scale == 0.0f32 {
+        0.0f32
+    } else {
+        1.0f32 / scale
+    };
+    let s_at = dst_row + 256u64 + g as u64 * 2u64;
+    out[s_at] = s_bits & 0xffu32;
+    out[s_at + 1u64] = (s_bits >> 8u32) & 0xffu32;
+    let c_at = dst_row + g as u64 * 16u64;
+    for j in 0..16u32 {
+        let q0 = clamp(vals[(j * 2u32) as usize] * inv + 8.5f32, 0.0f32, 15.0f32) as u32;
+        let q1 = clamp(
+            vals[(j * 2u32 + 1u32) as usize] * inv + 8.5f32,
+            0.0f32,
+            15.0f32,
+        ) as u32;
+        out[c_at + j as u64] = (q0 & 0xfu32) | ((q1 & 0xfu32) << 4u32);
+    }
+    let r_src = src_row + 512u64 + g as u64 * 4u64;
+    let p0 = bf16_pair(x[r_src + 1u64], x[r_src]);
+    let p1 = bf16_pair(x[r_src + 3u64], x[r_src + 2u64]);
+    let r_dst = dst_row + 288u64 + g as u64 * 8u64;
+    out[r_dst] = p0 & 0xffu32;
+    out[r_dst + 1u64] = (p0 >> 8u32) & 0xffu32;
+    out[r_dst + 2u64] = (p0 >> 16u32) & 0xffu32;
+    out[r_dst + 3u64] = (p0 >> 24u32) & 0xffu32;
+    out[r_dst + 4u64] = p1 & 0xffu32;
+    out[r_dst + 5u64] = (p1 >> 8u32) & 0xffu32;
+    out[r_dst + 6u64] = (p1 >> 16u32) & 0xffu32;
+    out[r_dst + 7u64] = (p1 >> 24u32) & 0xffu32;
+}
+
 /// `rows` of `width` elements into `slots` of `context` rows.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -98,7 +164,14 @@ impl Scatter {
         let width: usize = all[2..].iter().product();
         let src = node.args[0];
         let input = plain(tree.node(src).form);
-        let output = writable(node.form);
+        let output = if node.form.name() == "int4" {
+            if width != 576 {
+                return None;
+            }
+            INT4_FORM
+        } else {
+            writable(node.form)
+        };
         let wide = width.is_multiple_of(4)
             && matches!(input.name(), "f32" | "bf16" | "f16" | "fp8")
             && matches!(output.name(), "f32" | "bf16" | "fp8");
@@ -128,6 +201,11 @@ fn scatter_emits(k: &Scatter, form: &dyn Stored) -> bool {
 }
 
 fn scatter_source(k: &Scatter) -> Source {
+    if k.output.name() == "int4" {
+        let body = kept::attach(scatter_int4_ir(k.input), k.kept);
+        let entry = format!("plan_scatter_int4_{}_{}", k.kept.name(), k.input.name());
+        return Source::named(body, entry);
+    }
     let shift = k.shift();
     let body = kept::attach(scatter_ir(k.input, k.output, k.wide, shift), k.kept);
     let suffix = match (k.wide, shift) {
@@ -143,11 +221,22 @@ fn scatter_source(k: &Scatter) -> Source {
 }
 
 fn scatter_launches(k: &Scatter, step: &Step) -> Vec<Launch> {
-    let sizes = [k.rows, k.width].map(Arg::count);
     let values = k.kept.values(k.slots, k.context);
     let kept = values.into_iter().map(|v| Arg::count(v as usize));
     let args = [step.read(0), step.read(1), step.read(2), step.out()];
     let table = step.kept_for(k.kept, !k.sparse);
+    if k.output.name() == "int4" {
+        return vec![Launch {
+            args: args
+                .into_iter()
+                .chain(table)
+                .chain([Arg::count(k.rows)])
+                .chain(kept)
+                .collect(),
+            shape: Shape::Line(k.rows * 16),
+        }];
+    }
+    let sizes = [k.rows, k.width].map(Arg::count);
     let threads = if k.wide {
         k.rows * (k.width / 4)
     } else {

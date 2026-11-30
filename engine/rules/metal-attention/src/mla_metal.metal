@@ -394,14 +394,44 @@ static inline void mla_mma_body(
         if (j_id != 0xFFFFFFFFu) {
             uint kv_row = kv_kept_row(
                 r.slot, j_id, r.kept_mode, c.kept_param, c.page_shift, c.page_mask, c.page_table);
-            ulong kv_base = ulong(kv_row) * MLA_D;
-            for (uint q4 = kt; q4 < 144u; q4 += kstep) {
-                if constexpr (BK == 16u) {
-                    *(threadgroup T4 *)(sm.kv_s + kr * MLA_STRIDE + q4 * 4u) =
-                        kv_load4_h4<KV_FMT>(c.kv_buf, kv_base + q4 * 4u);
-                } else {
-                    *(threadgroup T4 *)(sm.kv_s + kr * MLA_STRIDE + q4 * 4u) =
-                        kv_load4_f32<KV_FMT>(c.kv_buf, kv_base + q4 * 4u);
+            if constexpr (KV_FMT == KV_INT4) {
+                device const uchar *row_p = c.kv_buf + ulong(kv_row) * 416ull;
+                uint2 cw = *(device const uint2 *)(row_p + kt * 8u);
+                half sc = *(device const half *)(row_p + 256u + (kt >> 1u) * 2u);
+                uint w0 = cw.x;
+                uint w1 = cw.y;
+                threadgroup T4 *dst = (threadgroup T4 *)(sm.kv_s + kr * MLA_STRIDE + kt * 16u);
+                dst[0] = (half4(half(w0 & 0xFu), half((w0 >> 4u) & 0xFu), half((w0 >> 8u) & 0xFu),
+                              half((w0 >> 12u) & 0xFu))
+                             - half4(8.0h))
+                    * sc;
+                dst[1] = (half4(half((w0 >> 16u) & 0xFu), half((w0 >> 20u) & 0xFu),
+                              half((w0 >> 24u) & 0xFu), half((w0 >> 28u) & 0xFu))
+                             - half4(8.0h))
+                    * sc;
+                dst[2] = (half4(half(w1 & 0xFu), half((w1 >> 4u) & 0xFu), half((w1 >> 8u) & 0xFu),
+                              half((w1 >> 12u) & 0xFu))
+                             - half4(8.0h))
+                    * sc;
+                dst[3] = (half4(half((w1 >> 16u) & 0xFu), half((w1 >> 20u) & 0xFu),
+                              half((w1 >> 24u) & 0xFu), half((w1 >> 28u) & 0xFu))
+                             - half4(8.0h))
+                    * sc;
+                if (kt < 16u) {
+                    ushort4 raw = *(device const ushort4 *)(row_p + 288u + kt * 8u);
+                    *(threadgroup T4 *)(sm.kv_s + kr * MLA_STRIDE + 512u + kt * 4u) =
+                        half4(as_type<float4>(uint4(raw) << 16u));
+                }
+            } else {
+                ulong kv_base = ulong(kv_row) * MLA_D;
+                for (uint q4 = kt; q4 < 144u; q4 += kstep) {
+                    if constexpr (BK == 16u) {
+                        *(threadgroup T4 *)(sm.kv_s + kr * MLA_STRIDE + q4 * 4u) =
+                            kv_load4_h4<KV_FMT>(c.kv_buf, kv_base + q4 * 4u);
+                    } else {
+                        *(threadgroup T4 *)(sm.kv_s + kr * MLA_STRIDE + q4 * 4u) =
+                            kv_load4_f32<KV_FMT>(c.kv_buf, kv_base + q4 * 4u);
+                    }
                 }
             }
         } else {
@@ -736,11 +766,13 @@ MLA_MMA_F32_ENTRY(mla_mma_512_f32, KV_F32, 512u)
 MLA_MMA_HALF_ENTRY(mla_mma_512_bf16, KV_BF16, 512u)
 MLA_MMA_HALF_ENTRY(mla_mma_512_f16, KV_F16, 512u)
 MLA_MMA_HALF_ENTRY(mla_mma_512_fp8, KV_FP8, 512u)
+MLA_MMA_HALF_ENTRY(mla_mma_512_int4, KV_INT4, 512u)
 
 MLA_MMA_F32_ENTRY(mla_mma_576_f32, KV_F32, 576u)
 MLA_MMA_HALF_ENTRY(mla_mma_576_bf16, KV_BF16, 576u)
 MLA_MMA_HALF_ENTRY(mla_mma_576_f16, KV_F16, 576u)
 MLA_MMA_HALF_ENTRY(mla_mma_576_fp8, KV_FP8, 576u)
+MLA_MMA_HALF_ENTRY(mla_mma_576_int4, KV_INT4, 576u)
 
 MLA_GEN_ENTRY(mla_gen_256_f32, KV_F32, 256u)
 MLA_GEN_ENTRY(mla_gen_256_bf16, KV_BF16, 256u)

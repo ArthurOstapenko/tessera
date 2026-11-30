@@ -6,7 +6,7 @@ use tessera_kernels as _;
 use tessera_graph::DimName::{self, Context, Heads, Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Device, Pins, Settings, View, lower};
 use tessera_run::{Run, open};
@@ -137,6 +137,7 @@ fn kv_scatter_matches() {
         (32, 16, Pairs::Adjacent, BF16_FORM, 2e-2, false),
         (32, 16, Pairs::Adjacent, FP8_FORM, 0.25, false),
         (512, 64, Pairs::Adjacent, F32_FORM, 1e-4, false),
+        (512, 64, Pairs::Adjacent, INT4_FORM, 0.45, false),
         (1152, 16, Pairs::Adjacent, F32_FORM, 1e-4, false),
     ];
     for (lat, rope, pairs, form, tol, force_plain) in cases {
@@ -148,9 +149,12 @@ fn kv_scatter_matches() {
         };
         for &layout in &layouts {
             // Odd-rope and wide-latent cases run on dense layouts.
-            if (rope == 6 && layout.name() != "dense" && layout.name() != "paged16")
-                || (lat > 32 && layout.name() != "dense")
-            {
+            let wide_skip = if form.name() == "int4" {
+                layout.name() != "dense" && layout.name() != "paged"
+            } else {
+                lat > 32 && layout.name() != "dense"
+            };
+            if (rope == 6 && layout.name() != "dense" && layout.name() != "paged16") || wide_skip {
                 continue;
             }
             for settings in runs() {
@@ -184,8 +188,10 @@ fn kv_scatter_matches() {
                     };
                     assert!(names.contains(&expect), "{names:?}");
                     assert!(!names.contains(&"scatter"), "{names:?}");
-                    assert!(!names.contains(&"join"), "{names:?}");
-                    assert!(!names.contains(&"strided"), "{names:?}");
+                    if form.name() != "int4" {
+                        assert!(!names.contains(&"join"), "{names:?}");
+                        assert!(!names.contains(&"strided"), "{names:?}");
+                    }
                     assert!(plan.kept.iter().all(|k| k.1.form == form));
                     let got = run_step(&mut runner, plan, &settings, &w, &inputs);
                     let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());

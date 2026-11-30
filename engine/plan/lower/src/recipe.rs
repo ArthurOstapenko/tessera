@@ -333,10 +333,10 @@ fn store(value: &str) -> Result<&'static dyn Load, String> {
 }
 
 fn plain_store(value: &str) -> Result<&'static dyn Load, String> {
-    let f = store(value)?;
-    match f.block() == 1 {
-        true => Ok(f),
-        false => Err(format!("form {value} is not element-writable")),
+    match named(value) {
+        Some(f) if crate::form::kept_writable(f) => Ok(f),
+        Some(_) => Err(format!("form {value} is not a writable KV form")),
+        None => Err(format!("no form called {value}")),
     }
 }
 

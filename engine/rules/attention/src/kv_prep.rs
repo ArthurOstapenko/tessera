@@ -3,7 +3,7 @@
 use tessera_codegen::kept::{self, Layout};
 use tessera_codegen::prelude::*;
 use tessera_graph::{DType, Op, Order, Pairs, Stage, View};
-use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::form::{INT4_FORM, Load as Stored, plain, writable};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Needs, Shape, Source, Step, T, Term, Tree};
 
 /// Elements one wide load brings per lane.
@@ -162,6 +162,159 @@ fn kv_scatter(
     }
 }
 
+/// Fused RMSNorm, optional Hadamard, INT4 quant, and BF16 RoPE scatter.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+fn kv_scatter_int4(
+    #[form(x_form)] x: Buf<Dyn>,
+    #[form(w_form)] w: Buf<Dyn>,
+    slots: Buf<U32>,
+    positions: Buf<U32>,
+    mrope_pos: Buf<U32>,
+    mut out: BufMut<U8>,
+    rows: u32,
+    turned: u32,
+    s1: u32,
+    s2: u32,
+    eps: f32,
+    theta: f32,
+    #[build] adjacent: bool,
+    #[build] mrope: bool,
+    #[build] hadamard: bool,
+    #[build] x_form: &'static dyn Stored,
+    #[build] w_form: &'static dyn Stored,
+) {
+    let row = gid() / LANES as u32;
+    if row >= rows {
+        return;
+    }
+    let l = lane();
+    let in_at = row as u64 * 576u64;
+    let slot = slots[row as u64];
+    let pos = positions[row as u64];
+    let dst_row = kept_row(slot, pos) as u64 * 416u64;
+    let mut vals = [0.0f32; 16];
+    let mut acc = 0.0f32;
+    for b in (0..4u32).unroll(4) {
+        let i = b * 128u32 + l * 4u32;
+        let v = x.load4(in_at + i as u64);
+        let base = (b * 4u32) as usize;
+        vals[base] = v.x;
+        vals[base + 1] = v.y;
+        vals[base + 2] = v.z;
+        vals[base + 3] = v.w;
+        acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    acc = sum32(acc);
+    let inv = rsqrt(acc / 512.0f32 + eps);
+    for b in (0..4u32).unroll(4) {
+        let i = b * 128u32 + l * 4u32;
+        let g = w.load4(i as u64);
+        let base = (b * 4u32) as usize;
+        let mut a = vals[base] * inv * g.x;
+        let mut c0 = vals[base + 1] * inv * g.y;
+        let mut c1 = vals[base + 2] * inv * g.z;
+        let mut c2 = vals[base + 3] * inv * g.w;
+        if hadamard {
+            let xy = a + c0;
+            let xy_m = a - c0;
+            let zw = c1 + c2;
+            let zw_m = c1 - c2;
+            a = xy + zw;
+            c0 = xy_m + zw_m;
+            c1 = xy - zw;
+            c2 = xy_m - zw_m;
+            for level in 0..5u32 {
+                let mask = 1u32 << level;
+                let upper = (l & mask) != 0u32;
+                let oa = shfl_xor(a, mask);
+                let ob = shfl_xor(c0, mask);
+                let oc = shfl_xor(c1, mask);
+                let od = shfl_xor(c2, mask);
+                a = if upper { oa - a } else { a + oa };
+                c0 = if upper { ob - c0 } else { c0 + ob };
+                c1 = if upper { oc - c1 } else { c1 + oc };
+                c2 = if upper { od - c2 } else { c2 + od };
+            }
+            let hsc = rsqrt(128.0f32);
+            a = a * hsc;
+            c0 = c0 * hsc;
+            c1 = c1 * hsc;
+            c2 = c2 * hsc;
+        }
+        let mut neg_lo = max(max(max(-a, -c0), max(-c1, -c2)), 0.0f32);
+        let mut hi = max(max(max(a, c0), max(c1, c2)), 0.0f32);
+        neg_lo = max(neg_lo, shfl_xor(neg_lo, 1u32));
+        hi = max(hi, shfl_xor(hi, 1u32));
+        neg_lo = max(neg_lo, shfl_xor(neg_lo, 2u32));
+        hi = max(hi, shfl_xor(hi, 2u32));
+        neg_lo = max(neg_lo, shfl_xor(neg_lo, 4u32));
+        hi = max(hi, shfl_xor(hi, 4u32));
+        let raw = if neg_lo >= hi {
+            max(neg_lo / 8.0f32, hi / 7.0f32)
+        } else {
+            -max(hi / 8.0f32, neg_lo / 7.0f32)
+        };
+        let s_bits = to_f16(raw);
+        let scale = s_bits.f16(0u32);
+        let inv_s = if scale == 0.0f32 {
+            0.0f32
+        } else {
+            1.0f32 / scale
+        };
+        let q0 = clamp(a * inv_s + 8.5f32, 0.0f32, 15.0f32) as u32;
+        let q1 = clamp(c0 * inv_s + 8.5f32, 0.0f32, 15.0f32) as u32;
+        let q2 = clamp(c1 * inv_s + 8.5f32, 0.0f32, 15.0f32) as u32;
+        let q3 = clamp(c2 * inv_s + 8.5f32, 0.0f32, 15.0f32) as u32;
+        let c_at = dst_row + b as u64 * 64u64 + l as u64 * 2u64;
+        out[c_at] = (q0 & 0xfu32) | ((q1 & 0xfu32) << 4u32);
+        out[c_at + 1u64] = (q2 & 0xfu32) | ((q3 & 0xfu32) << 4u32);
+        if (l & 7u32) == 0u32 {
+            let grp = b * 4u32 + (l >> 3u32);
+            let s_at = dst_row + 256u64 + grp as u64 * 2u64;
+            out[s_at] = s_bits & 0xffu32;
+            out[s_at + 1u64] = (s_bits >> 8u32) & 0xffu32;
+        }
+    }
+    let mut rpos = pos;
+    if mrope {
+        let rem = l % 3u32;
+        let mut axis = 0u32;
+        if rem == 1u32 && l < s1 * 3u32 {
+            axis = 1u32;
+        } else if rem == 2u32 && l < s2 * 3u32 {
+            axis = 2u32;
+        }
+        rpos = mrope_pos[row as u64 * 3u64 + axis as u64];
+    }
+    let angle = rope_angle(rpos, l, 64u32, turned, theta);
+    let c = cos(angle);
+    let sn = sin(angle);
+    let ia = if adjacent { 2u32 * l } else { l };
+    let ib = if adjacent { ia + 1u32 } else { 32u32 + l };
+    let x0 = x[in_at + 512u64 + ia as u64];
+    let x1 = x[in_at + 512u64 + ib as u64];
+    let y0 = x0 * c - x1 * sn;
+    let y1 = x0 * sn + x1 * c;
+    if adjacent {
+        let p = bf16_pair(y1, y0);
+        let r_dst = dst_row + 288u64 + ia as u64 * 2u64;
+        out[r_dst] = p & 0xffu32;
+        out[r_dst + 1u64] = (p >> 8u32) & 0xffu32;
+        out[r_dst + 2u64] = (p >> 16u32) & 0xffu32;
+        out[r_dst + 3u64] = (p >> 24u32) & 0xffu32;
+    } else {
+        let pa = bf16_pair(0.0f32, y0);
+        let pb = bf16_pair(0.0f32, y1);
+        let ra = dst_row + 288u64 + ia as u64 * 2u64;
+        let rb = dst_row + 288u64 + ib as u64 * 2u64;
+        out[ra] = pa & 0xffu32;
+        out[ra + 1u64] = (pa >> 8u32) & 0xffu32;
+        out[rb] = pb & 0xffu32;
+        out[rb + 1u64] = (pb >> 8u32) & 0xffu32;
+    }
+}
+
 /// Fused MLA KV norm, rotary key, and kept scatter.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -188,6 +341,7 @@ pub(crate) struct KvScatter {
     pub lanes: bool,
     pub adjacent: bool,
     pub mrope: bool,
+    pub hadamard: bool,
     pub s1: usize,
     pub s2: usize,
     pub kept: &'static dyn Layout,
@@ -206,6 +360,22 @@ fn kv_emits(k: &KvScatter, form: &dyn Stored) -> bool {
 }
 
 fn kv_source(k: &KvScatter) -> Source {
+    let pair = if k.adjacent { "a" } else { "h" };
+    let mr = if k.mrope { "_m" } else { "" };
+    if k.out_form.name() == "int4" {
+        let body = kept::attach(
+            kv_scatter_int4_ir(k.adjacent, k.mrope, k.hadamard, k.x_form, k.w_form),
+            k.kept,
+        );
+        let had = if k.hadamard { "_wht" } else { "" };
+        let entry = format!(
+            "plan_mla_kv_i4_{pair}{mr}{had}_{}_{}_{}",
+            k.kept.name(),
+            k.x_form.name(),
+            k.w_form.name(),
+        );
+        return Source::named(body, entry);
+    }
     let cached = if k.lanes { cache_trips(k.latent) } else { 0 };
     let body = kept::attach(
         kv_scatter_ir(
@@ -214,8 +384,6 @@ fn kv_source(k: &KvScatter) -> Source {
         k.kept,
     );
     let mode = if k.lanes { "l" } else { "p" };
-    let pair = if k.adjacent { "a" } else { "h" };
-    let mr = if k.mrope { "_m" } else { "" };
     let tag = if cached > 0 {
         format!("_c{cached}")
     } else {
@@ -241,7 +409,11 @@ fn kv_launches(k: &KvScatter, step: &Step) -> Vec<Launch> {
         step.out(),
     ];
     args.extend(step.kept_for(k.kept, !k.sparse));
-    args.extend([k.rows, k.latent, k.rope, k.turned, k.s1, k.s2].map(Arg::count));
+    if k.out_form.name() == "int4" {
+        args.extend([k.rows, k.turned, k.s1, k.s2].map(Arg::count));
+    } else {
+        args.extend([k.rows, k.latent, k.rope, k.turned, k.s1, k.s2].map(Arg::count));
+    }
     args.push(Arg::value(&k.eps));
     args.push(Arg::value(&k.theta));
     let kept = k.kept.values(k.slots, k.context);
@@ -294,6 +466,16 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 5])> {
     let [left_t, right_t] = joined.args[..] else {
         return None;
     };
+    let (left_t, hadamard) = match tree.node(left_t).term {
+        Term::Stage(Stage::Hadamard { block: 128 }) if !tree.root(left_t) => {
+            (tree.node(left_t).args[0], true)
+        }
+        _ => (left_t, false),
+    };
+    let is_int4 = node.form.name() == "int4";
+    if hadamard && !is_int4 {
+        return None;
+    }
     let left = tree.node(left_t);
     let Term::Stage(Stage::RmsNorm { eps }) = left.term else {
         return None;
@@ -346,6 +528,9 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 5])> {
     if kv_src != kv_src2 || latent == 0 || rope == 0 || !rope.is_multiple_of(2) {
         return None;
     }
+    if is_int4 && (latent != 512 || rope != 64) {
+        return None;
+    }
     let width = latent + rope;
     let kv_node = tree.node(kv_src);
     if kv_node.shape.last() != Some(&width)
@@ -377,13 +562,18 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 5])> {
         lanes: true,
         adjacent: pairs == Pairs::Adjacent,
         mrope,
+        hadamard,
         s1: sections[1] as usize,
         s2: sections[2] as usize,
         kept,
         sparse: tree.is_sparse_kept(index),
         x_form: plain(kv_node.form),
         w_form: plain(tree.node(norm_w).form),
-        out_form: writable(node.form),
+        out_form: if is_int4 {
+            INT4_FORM
+        } else {
+            writable(node.form)
+        },
     };
     Some((kv, [kv_src, norm_w, slots, positions, rope_pos]))
 }
@@ -396,9 +586,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if aligned {
         drafts.push(Draft::new(kv, reads, out).choice(0));
     }
-    let plain = KvScatter { lanes: false, ..kv };
-    drafts.push(Draft::new(plain, reads, out).choice(1));
-    Some(drafts)
+    if kv.out_form.name() != "int4" {
+        let plain = KvScatter { lanes: false, ..kv };
+        drafts.push(Draft::new(plain, reads, out).choice(1));
+    }
+    (!drafts.is_empty()).then_some(drafts)
 }
 
 tessera_lower::rule!("mla_kv_scatter", propose);

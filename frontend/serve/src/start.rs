@@ -21,7 +21,7 @@ use tessera_tasks::api::Info;
 /// The flags for `Options::flag` and `Options::switch`.
 pub fn flags() -> String {
     let head = "[--host <addr>] [--port <n>] [--port-file <path>] [--max-model-len <tokens>] [--slots <n>] \
-[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--served-model-name <name>]";
+[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--served-model-name <name>]";
     let tail = "[--max-connections <n>] [--api-key <key>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
 [--priority <n>] [--swap-quantum <x>] [--also <model and its flags>]...";
     format!("{head} {} {tail}", task::usage())
@@ -39,7 +39,7 @@ pub struct Options {
     pub slots: usize,
     /// Optional row cap per batched step.
     pub max_batch_rows: Option<usize>,
-    /// Optional KV cache float form: f32, bf16 or fp8.
+    /// Optional KV cache form: f32, bf16, fp8 or int4.
     pub kv_dtype: Option<String>,
     /// Optional lm_head weight form override (for example int4_g32, mxfp8, q8_0).
     pub head_dtype: Option<String>,
@@ -200,14 +200,14 @@ impl Options {
             }
             "--kv-dtype" => {
                 let form = tessera_engine::form::named(&value)?;
-                if !(form.stores() && form.dtype().is_float()) {
+                if !tessera_engine::form::kept_writable(form) {
                     return None;
                 }
                 self.kv_dtype = Some(form.name().into());
             }
             "--head-dtype" => {
                 let form = tessera_engine::form::named(&value)?;
-                if !form.packs() {
+                if !form.packs() || form.name() == "int4" {
                     return None;
                 }
                 self.head_dtype = Some(form.name().into());

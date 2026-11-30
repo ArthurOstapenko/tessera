@@ -8,6 +8,7 @@ enum KvFmt : uint {
     KV_BF16 = 1u,
     KV_F16 = 2u,
     KV_FP8 = 3u,
+    KV_INT4 = 4u,
 };
 
 static inline uint kv_kept_row(

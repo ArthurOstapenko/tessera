@@ -3,6 +3,7 @@
 use crate::ir::Helper;
 use std::sync::Mutex;
 
+use tessera_mem::form::MlaInt4;
 pub use tessera_mem::form::{Bf16, F16, F32, Form, Fp8, Read, U8, U32};
 pub(crate) use tessera_mem::form::{gather, scatter};
 
@@ -353,5 +354,6 @@ form!(U32);
 pub const F32_FORM: &dyn Load = &F32;
 pub const BF16_FORM: &dyn Load = &Bf16;
 pub const FP8_FORM: &dyn Load = &Fp8;
+pub const INT4_FORM: &dyn Load = &MlaInt4;
 pub const U32_FORM: &dyn Load = &U32;
 pub(crate) const U8_FORM: &dyn Load = &U8;

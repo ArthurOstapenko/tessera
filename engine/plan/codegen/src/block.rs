@@ -7,6 +7,7 @@ use crate::ir::{Expr, Helper};
 use crate::prelude::{Bits, Buf, F32x4, U8, device, helper, kernel};
 use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_mem::block::{Block, Crumb, Encode, I8, Nibble, Scale};
+use tessera_mem::form::MlaInt4;
 
 /// A code, typed for kernel text.
 pub trait LoadCode: Encode {
@@ -158,6 +159,71 @@ impl<S: LoadScale, C: LoadCode, const B: usize, const HALVES: bool, const HEAD: 
         ]
     }
 }
+
+/// Element `i` of an `int4` MLA KV buffer.
+#[helper("form_int4")]
+fn mla_int4_elem(p: Buf<U8>, i: u64) -> f32 {
+    let row = i / 576u64;
+    let col = i % 576u64;
+    let base = p + row * 416u64;
+    let mut out = 0.0f32;
+    if col < 512u64 {
+        let sc = base.half((256u64 + (col / 32u64) * 2u64) as u32).f16(0);
+        let sh = ((col & 1u64) * 4u64) as u32;
+        let nib = (base[col / 2u64] as u32).bits(sh, 4);
+        out = sc * (nib as f32 - 8.0);
+    } else {
+        let off = (288u64 + (col - 512u64) * 2u64) as u32;
+        out = f32::from_bits(base.half(off) << 16);
+    }
+    out
+}
+
+/// Elements `i..i+4` of an `int4` MLA KV buffer.
+#[helper("form_int4_x4")]
+fn mla_int4_four(p: Buf<U8>, i: u64) -> F32x4 {
+    let row = i / 576u64;
+    let col = i % 576u64;
+    let base = p + row * 416u64;
+    let mut a = 0.0f32;
+    let mut b = 0.0f32;
+    let mut c = 0.0f32;
+    let mut d = 0.0f32;
+    if col < 512u64 {
+        let sc = base.half((256u64 + (col / 32u64) * 2u64) as u32).f16(0);
+        let w = base.half((col / 2u64) as u32);
+        a = sc * (w.bits(0, 4) as f32 - 8.0);
+        b = sc * (w.bits(4, 4) as f32 - 8.0);
+        c = sc * (w.bits(8, 4) as f32 - 8.0);
+        d = sc * (w.bits(12, 4) as f32 - 8.0);
+    } else {
+        let off = (288u64 + (col - 512u64) * 2u64) as u32;
+        let w0 = base.word(off);
+        let w1 = base.word(off + 4u32);
+        a = f32::from_bits(w0 << 16);
+        b = f32::from_bits(w0 & 0xffff_0000u32);
+        c = f32::from_bits(w1 << 16);
+        d = f32::from_bits(w1 & 0xffff_0000u32);
+    }
+    F32x4::new(a, b, c, d)
+}
+
+impl Load for MlaInt4 {
+    fn ty(&self) -> &'static str {
+        "u8"
+    }
+    fn load(&self, name: &str, index: &str) -> String {
+        format!("form_int4({name}, {index})")
+    }
+    fn load4(&self, name: &str, index: &str) -> String {
+        format!("form_int4_x4({name}, {index})")
+    }
+    fn header(&self) -> Vec<Helper> {
+        vec![mla_int4_elem_ir(), mla_int4_four_ir()]
+    }
+}
+
+form!(MlaInt4);
 
 macro_rules! register_blocks {
     ($(($name:ident, $($rest:tt)*),)*) => {

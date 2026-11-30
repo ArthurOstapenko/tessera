@@ -25,10 +25,25 @@ fn flags_pick_entries() {
     assert_eq!(o.max_batch_rows, Some(64));
     assert!(o.flag("--kv-dtype", "int4_g32".into()).is_none());
     assert!(o.flag("--kv-dtype", "bogus".into()).is_none());
+    o.flag("--kv-dtype", "int4".into()).unwrap();
+    assert_eq!(o.kv_dtype.as_deref(), Some("int4"));
+    assert_eq!(
+        super::generate::draft_kv_pin(&o, Pins::default())
+            .kept
+            .name(),
+        "fp8"
+    );
     o.flag("--kv-dtype", "fp8".into()).unwrap();
     assert_eq!(o.kv_dtype.as_deref(), Some("fp8"));
+    assert_eq!(
+        super::generate::draft_kv_pin(&o, Pins::default())
+            .kept
+            .name(),
+        "fp8"
+    );
     assert!(flags().contains("--head-dtype"));
     assert!(o.flag("--head-dtype", "bogus".into()).is_none());
+    assert!(o.flag("--head-dtype", "int4".into()).is_none());
     o.flag("--head-dtype", "int4_g32".into()).unwrap();
     assert_eq!(o.head_dtype.as_deref(), Some("int4_g32"));
     let base = Pins::all(BF16_FORM).pin("*.down", BF16_FORM);

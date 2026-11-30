@@ -217,6 +217,30 @@ const HIP_ROUND_F16: &str = "f_fn float f_rounded_f16(float x) {
 }
 ";
 
+/// Metal native `half` bits for `to_f16`.
+const METAL_TO_F16: &str = "f_fn u32 f_f16_bits(float x) {
+    return (u32)as_type<u16>((half)clamp(x, -65504.0f, 65504.0f));
+}
+#define f_to_f16(x) f_f16_bits(x)
+";
+
+/// HIP native `_Float16` bits for `to_f16`.
+const HIP_TO_F16: &str = "f_fn u32 f_f16_bits(float x) {
+    return (u32)__builtin_bit_cast(u16, (_Float16)fminf(fmaxf(x, -65504.0f), 65504.0f));
+}
+#define f_to_f16(x) f_f16_bits(x)
+";
+
+/// CUDA `cvt.rn.f16.f32` bits for `to_f16`.
+const CUDA_TO_F16: &str = "f_fn u32 f_f16_bits(float x) {
+    u16 h;
+    float c = fminf(fmaxf(x, -65504.0f), 65504.0f);
+    asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(c));
+    return (u32)h;
+}
+#define f_to_f16(x) f_f16_bits(x)
+";
+
 /// `f_{call}(x)` by soft rounding, or native HIP/CUDA text.
 fn rounded_with(
     call: &str,

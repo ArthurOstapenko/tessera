@@ -212,7 +212,7 @@ pub(super) fn open_drafter(
     settings: &Settings,
 ) -> Result<Drafter, String> {
     let base = Recipe {
-        pins: super::generate::kv_pin(o, pair.pins.clone()),
+        pins: super::generate::draft_kv_pin(o, pair.pins.clone()),
         sums: o.lower.as_ref().map(|r| r.sums.clone()).unwrap_or_default(),
         ..Recipe::default()
     };

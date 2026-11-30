@@ -185,6 +185,11 @@ pub fn to_e4m3(x: f32) -> u32 {
     u32::from(E4M3::from(x).0)
 }
 
+#[inline(always)]
+pub fn to_f16(x: f32) -> u32 {
+    u32::from(F16::from(x.clamp(-65504.0, 65504.0)).0)
+}
+
 /// `hi` and `lo` to bf16, nearest even, `hi` high.
 #[inline(always)]
 pub fn bf16_pair(hi: f32, lo: f32) -> u32 {

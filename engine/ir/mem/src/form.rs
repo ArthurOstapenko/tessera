@@ -227,10 +227,24 @@ pub struct Fp8;
 pub struct U32;
 /// Raw bytes, for a decode helper to walk.
 pub struct U8;
+/// 416-byte INT4 MLA latent plus BF16 rope row.
+pub struct MlaInt4;
+
+/// Elements of an MLA latent, rope tail, and whole row.
+pub const MLA_LATENT: usize = 512;
+pub const MLA_ROPE: usize = 64;
+pub const MLA_WIDTH: usize = MLA_LATENT + MLA_ROPE;
+/// Byte offsets and total bytes of one `MlaInt4` row.
+const MLA_INT4_SCALES: usize = MLA_LATENT / 2;
+const MLA_INT4_ROPE: usize = MLA_INT4_SCALES + (MLA_LATENT / 32) * 2;
+const MLA_INT4_BYTES: usize = MLA_INT4_ROPE + MLA_ROPE * 2;
 
 /// The methods naming a form and its element.
 macro_rules! element {
     ($name:literal, $dtype:ident) => {
+        element!($name, $dtype, $dtype);
+    };
+    ($name:literal, $dtype:ident, $read:ident) => {
         fn name(&self) -> &'static str {
             $name
         }
@@ -238,7 +252,7 @@ macro_rules! element {
             DType::$dtype
         }
         fn read(&self) -> Read {
-            Read::$dtype
+            Read::$read
         }
     };
 }
@@ -339,8 +353,96 @@ impl Form for U8 {
     }
 }
 
+/// Signed f16 scale over 32 values for `[-8, 7]` nibbles.
+fn mla_scale(group: &[f32]) -> f32 {
+    let (mut hi, mut lo) = (0.0f32, 0.0f32);
+    for &x in group {
+        hi = hi.max(x);
+        lo = lo.min(x);
+    }
+    if -lo >= hi {
+        (-lo / 8.0).max(hi / 7.0)
+    } else {
+        -(hi / 8.0).max(-lo / 7.0)
+    }
+}
+
+/// Packs one 576-element MLA row into 416 bytes.
+fn pack_mla_row(row: &[f32], dst: &mut [u8]) {
+    for g in 0..(MLA_LATENT / 32) {
+        let group = &row[g * 32..(g + 1) * 32];
+        let raw = tessera_graph::F16::from(mla_scale(group));
+        let sc_at = MLA_INT4_SCALES + g * 2;
+        dst[sc_at..sc_at + 2].copy_from_slice(&raw.0.to_le_bytes());
+        let stored: f32 = raw.into();
+        let inv = if stored == 0.0 { 0.0 } else { 1.0 / stored };
+        let code_at = g * 16;
+        for k in 0..16 {
+            let q0 = (group[2 * k] * inv + 8.5).clamp(0.0, 15.0) as u8;
+            let q1 = (group[2 * k + 1] * inv + 8.5).clamp(0.0, 15.0) as u8;
+            dst[code_at + k] = q0 | (q1 << 4);
+        }
+    }
+    for r in 0..MLA_ROPE {
+        let at = MLA_INT4_ROPE + r * 2;
+        let bits = tessera_graph::Bf16::from(row[MLA_LATENT + r]).0;
+        dst[at..at + 2].copy_from_slice(&bits.to_le_bytes());
+    }
+}
+
+impl Form for MlaInt4 {
+    element!("int4", F32, Decode);
+    fn narrow(&self) -> bool {
+        true
+    }
+    fn block(&self) -> usize {
+        MLA_WIDTH
+    }
+    fn bytes(&self, elements: usize) -> usize {
+        elements.div_ceil(MLA_WIDTH) * MLA_INT4_BYTES
+    }
+    fn offset(&self, index: usize) -> usize {
+        (index / MLA_WIDTH) * MLA_INT4_BYTES
+    }
+    fn elements(&self, offset: usize) -> usize {
+        (offset / MLA_INT4_BYTES) * MLA_WIDTH
+    }
+    fn element_bytes(&self) -> f64 {
+        MLA_INT4_BYTES as f64 / MLA_WIDTH as f64
+    }
+    fn unpack(&self, bytes: &[u8], index: usize) -> f32 {
+        let (row, col) = (index / MLA_WIDTH, index % MLA_WIDTH);
+        let base = row * MLA_INT4_BYTES;
+        if col < MLA_LATENT {
+            let sc_at = base + MLA_INT4_SCALES + (col / 32) * 2;
+            let sc: f32 =
+                tessera_graph::F16(u16::from_le_bytes([bytes[sc_at], bytes[sc_at + 1]])).into();
+            let byte = bytes[base + col / 2];
+            let nib = (byte >> ((col & 1) * 4)) & 0x0f;
+            sc * (f32::from(nib) - 8.0)
+        } else {
+            let at = base + MLA_INT4_ROPE + (col - MLA_LATENT) * 2;
+            tessera_graph::Bf16(u16::from_le_bytes([bytes[at], bytes[at + 1]])).into()
+        }
+    }
+    fn pack(&self, data: &[f32]) -> Vec<u8> {
+        let mut out = vec![0u8; self.bytes(data.len())];
+        for (chunk, dst) in data.chunks(MLA_WIDTH).zip(out.chunks_mut(MLA_INT4_BYTES)) {
+            if chunk.len() == MLA_WIDTH {
+                pack_mla_row(chunk, dst);
+            } else {
+                let mut padded = [0.0f32; MLA_WIDTH];
+                padded[..chunk.len()].copy_from_slice(chunk);
+                pack_mla_row(&padded, dst);
+            }
+        }
+        out
+    }
+}
+
 form!(F32);
 form!(Bf16);
 form!(F16);
 form!(Fp8);
 form!(U32);
+form!(MlaInt4);

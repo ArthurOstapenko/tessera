@@ -808,6 +808,20 @@ f_fn u32 f_pair_bf16(float hi, float lo) {{
                 },
                 count: |c, _| c.tally(Ops { e4m3: 1.0, ..Ops::default() }, true),
             }
+            /// `to_f16(x)`: `x` encoded as IEEE f16 bits.
+            ToF16 = fn to_f16(f32) -> u32 {
+                device: spelled(
+                    METAL_TO_F16,
+                    &hip(HIP_TO_F16, CUDA_TO_F16),
+                ),
+                text: |p, args| p.spell("f_to_f16", args),
+                wgsl: None,
+                host: |g, args, mask| {
+                    let v = g.eval(&args[0], mask);
+                    v.into_iter().map(|x| Val::U(to_f16(x.f()))).collect()
+                },
+                count: |c, _| c.tally(Ops { f16: 1.0, ..Ops::default() }, true),
+            }
         }
     };
 }

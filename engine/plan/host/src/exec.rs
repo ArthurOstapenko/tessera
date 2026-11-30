@@ -2,7 +2,7 @@
 
 mod ops;
 
-use crate::lockstep::{Slabs, bf16_pair, leaders, round_e4m3, round_f16, to_e4m3};
+use crate::lockstep::{Slabs, bf16_pair, leaders, round_e4m3, round_f16, to_e4m3, to_f16};
 use ops::{
     Arg, Val, apply_bin, apply_scalar, field, load_many, read_bytes, sign_extend, store_one,
 };

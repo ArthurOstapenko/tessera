@@ -3,7 +3,7 @@
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{DType, Op, Parts, shard_mode};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, named};
+use tessera_lower::form::{BF16_FORM, INT4_FORM, named};
 use tessera_lower::{Cluster, Device, Limits, Pins, Plan, Platform, Recipe, Settings, lower};
 use tessera_models::decoder::{Config, Moe, Swiglu, stepper};
 use tessera_models::qwen4_exp::{self, Ple, RotatedMoe};
@@ -645,4 +645,121 @@ fn mxfp8_edges_stay() {
         preps <= 2,
         "expected <= 2 preps (o + down), got {preps}: {names:?}"
     );
+}
+
+#[test]
+fn mla_int4_runs() {
+    let mut cfg = mla::Config::glm53_small();
+    cfg.stack = Stack::sized([256, 256, 2, 16, 32, 64], 2, 16);
+    cfg.q_latent = 64;
+    cfg.latent = 512;
+    cfg.nope = 32;
+    cfg.rope = 64;
+    cfg.dense_ffn = 128;
+    cfg.dense_layers = 2;
+    cfg.index = Some(mla::Index {
+        heads: 4,
+        dim: 128,
+        keep: 8,
+        every: 1,
+        rope_interleave: true,
+    });
+    let g = mla::stepper::<mla::Moe>(&cfg);
+    let pins = Pins::default().activations(BF16_FORM).kept(INT4_FORM);
+    let sizes = [(Seqs, 2), (Rows, 2), (Context, 16)];
+
+    // Non-MLA models reject INT4 KV cleanly.
+    let g_gqa = stepper::<Norm, Swiglu>(&Config::qwen3_small());
+    let gqa_dev = Device::default().pinned(pins.clone());
+    assert!(lower(&g_gqa, 0, &[(Seqs, 2), (Rows, 2), (Context, 16)], &gqa_dev).is_err());
+
+    // CUDA GB10 lowers INT4 MLA and keeps indexers FP8.
+    let mut sm121 = Platform {
+        backend: "cuda".into(),
+        arch: "sm_121".into(),
+        name: "NVIDIA GB10".into(),
+        units: 48,
+        bandwidth: 273e9,
+        ..Platform::assumed(Limits {
+            group_bytes: 48 * 1024,
+            dynamic_group_bytes: 99 * 1024,
+            ..Limits::assumed()
+        })
+    };
+    sm121.row.as_mut().unwrap().bf16_tile = Some([16, 8, 16]);
+    let cuda_dev = Device::stored(sm121, &Settings::default())
+        .unwrap()
+        .pinned(pins.clone());
+    let cuda_plan = lower(&g, 0, &sizes, &cuda_dev).unwrap();
+    let kv_kept: Vec<_> = cuda_plan
+        .kept
+        .iter()
+        .filter(|(_, s)| s.form.name() == "int4")
+        .collect();
+    let idx_kept: Vec<_> = cuda_plan
+        .kept
+        .iter()
+        .filter(|(_, s)| s.form.name() == "fp8")
+        .collect();
+    assert_eq!(kv_kept.len(), 2);
+    assert_eq!(idx_kept.len(), 2);
+    assert!(kv_kept.iter().all(|(_, s)| s.bytes() == 2 * 16 * 416));
+    assert_eq!(count(&cuda_plan, "mla_kv_scatter"), 2);
+    assert_eq!(count(&cuda_plan, "fast_mla_attend"), 2);
+    let mla_entries: Vec<_> = cuda_plan
+        .steps
+        .iter()
+        .filter(|s| s.kernel.name() == "fast_mla_attend")
+        .map(|s| match s.kernel.source() {
+            tessera_lower::Source::Fixed { entry, .. } => entry,
+            _ => "",
+        })
+        .collect();
+    assert_eq!(
+        mla_entries,
+        ["tessera_mla_attend_512_int4", "tessera_mla_attend_512_int4"]
+    );
+
+    // Run on CPU and Metal, checking FP32 cosine and parity.
+    let w = weights(&g, &mut Noise(19));
+    let launches = [vec![(0, 1, 0), (1, 2, 0)], vec![(0, 3, 1), (1, 4, 1)]];
+    let mut cpu_logits: Vec<Vec<f32>> = Vec::new();
+    for settings in runs() {
+        let mut store = Store::default();
+        let dev = Device::guess(&settings).pinned(pins.clone());
+        let plan = lower(&g, 0, &sizes, &dev).unwrap();
+        assert_eq!(count(&plan, "mla_kv_scatter"), 2);
+        if settings.gpu().is_some() {
+            assert_eq!(count(&plan, "mla_metal"), 2);
+        }
+        let mut runner = tessera_run::open(plan, &settings).unwrap();
+        for (i, t) in w.iter().enumerate() {
+            runner.load(i as u32, t.view()).unwrap();
+        }
+        for (si, step) in launches.iter().enumerate() {
+            let feeds = step_feeds(step);
+            let want = run_kept(&g, &w, &mut store, 0, &feeds).unwrap();
+            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+            let got = runner.run(&views).unwrap();
+            let (g_l, w_l) = (got[1].floats().unwrap(), want[1].floats().unwrap());
+            let (mut dot, mut ng, mut nw) = (0.0f64, 0.0f64, 0.0f64);
+            for (&a, &b) in g_l.iter().zip(w_l) {
+                dot += f64::from(a) * f64::from(b);
+                ng += f64::from(a) * f64::from(a);
+                nw += f64::from(b) * f64::from(b);
+            }
+            let cos = dot / (ng.sqrt() * nw.sqrt());
+            assert!(cos > 0.96, "{:?} step {si}: cosine={cos}", settings.backend);
+            if settings.gpu().is_none() {
+                cpu_logits.push(g_l.to_vec());
+            } else if let Some(ref_l) = cpu_logits.get(si) {
+                let peak = ref_l.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+                let gpu_diff = tessera_testkit::max_abs_diff(g_l, ref_l);
+                assert!(
+                    gpu_diff / peak.max(1.0) < 0.05,
+                    "Metal vs CPU step {si}: diff={gpu_diff} peak={peak}"
+                );
+            }
+        }
+    }
 }

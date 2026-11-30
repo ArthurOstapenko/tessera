@@ -206,6 +206,14 @@ pub(super) fn kv_pin(options: &Options, pins: Pins) -> Pins {
     }
 }
 
+/// Applies `--kv-dtype` to drafter pins, mapping `int4` to `fp8`.
+pub(super) fn draft_kv_pin(options: &Options, pins: Pins) -> Pins {
+    if options.kv_dtype.as_deref() == Some("int4") {
+        return pins.kept(tessera_engine::form::FP8_FORM);
+    }
+    kv_pin(options, pins)
+}
+
 /// Folds the recipe's dtype and shape rules, then the flags'.
 pub(super) fn dtyped(options: &Options, mut recipe: Recipe) -> Recipe {
     let filed = options.lower.iter().flat_map(|r| r.dtype.iter());

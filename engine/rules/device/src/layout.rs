@@ -195,8 +195,14 @@ tessera_mem::block_forms!(block_kinds);
 tessera_mem::trellis_mixes!(mix_kinds);
 tessera_mem::trellis_forms!(trellis_kinds);
 
+const KV_KINDS: &[Kind] = &[("FORM_INT4", &tessera_mem::form::MlaInt4, 22)];
+
 fn kinds() -> impl Iterator<Item = &'static Kind> {
-    BLOCK_KINDS.iter().chain(TRELLIS_KINDS).chain(MIX_KINDS)
+    BLOCK_KINDS
+        .iter()
+        .chain(TRELLIS_KINDS)
+        .chain(MIX_KINDS)
+        .chain(KV_KINDS)
 }
 
 /// `form_kind`, in code order. Zero is no packed form.

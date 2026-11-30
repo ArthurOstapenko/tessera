@@ -7,7 +7,9 @@ use tessera_engine_settings::Reads;
 use tessera_graph::{Graph, PathSeg};
 use tessera_mem::Tensor;
 
-pub use tessera_codegen::form::{BF16_FORM, F32_FORM, FP8_FORM, LOADS, Load, U32_FORM, named};
+pub use tessera_codegen::form::{
+    BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, LOADS, Load, U32_FORM, named,
+};
 
 /// A weight in a file's layout.
 pub enum Weight {
@@ -133,8 +135,8 @@ impl Pins {
     /// Pins kept rows (KV cache) to `form`.
     pub fn kept(mut self, form: &'static dyn Load) -> Self {
         assert!(
-            form.stores() && form.block() == 1,
-            "kept form `{}` is not element-writable",
+            kept_writable(form),
+            "kept form `{}` is not writable",
             form.name()
         );
         self.kept = form;
@@ -194,6 +196,20 @@ pub fn plain(form: &'static dyn Load) -> &'static dyn Load {
         true => form,
         false => F32_FORM,
     }
+}
+
+/// `form` if a readable KV form, else `F32_FORM`.
+pub fn kv_read(form: &'static dyn Load) -> &'static dyn Load {
+    match form.name() == INT4_FORM.name() {
+        true => form,
+        false => plain(form),
+    }
+}
+
+/// Whether `form` can store kept KV cache rows.
+pub fn kept_writable(form: &'static dyn Load) -> bool {
+    (form.stores() && form.dtype().is_float() && form.block() == 1)
+        || form.name() == INT4_FORM.name()
 }
 
 /// `form` if an element-writable float form, else `F32_FORM`.
@@ -291,11 +307,11 @@ impl<'de> Deserialize<'de> for Pins {
             }
         };
         let kept_store = |name: &str| {
-            let f = store(name)?;
-            match f.block() == 1 {
+            let f = form(name)?;
+            match kept_writable(f) {
                 true => Ok(f),
                 false => Err(serde::de::Error::custom(format!(
-                    "form {name} is not element-writable"
+                    "form {name} is not a writable KV form"
                 ))),
             }
         };
