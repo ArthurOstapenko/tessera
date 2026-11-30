@@ -345,14 +345,16 @@ impl<'a> BatchDFlash<'a> {
         for job in jobs {
             in_jobs[job.active_idx] = true;
         }
-        let (mut fixed_rows, mut fixed_exp) = (0usize, 0.0f64);
+        let (mut fixed_rows, mut fixed_slots, mut fixed_inv) = (0usize, 0usize, 0.0f64);
         for (idx, item) in self.active.iter().enumerate() {
             if in_jobs[idx] || finished.is_some_and(|f| f[idx]) {
                 continue;
             }
             let k = item.seq.drafts.len().min(item.seq.room(self.core.max_ctx));
             fixed_rows += 1 + k;
-            fixed_exp += self.adaptive.expected_slot(&item.rates, k);
+            fixed_slots += 1;
+            let e = self.adaptive.expected_slot(&item.rates, k);
+            fixed_inv += 1.0 / e.max(1.0);
         }
         let items: Vec<_> = jobs
             .iter()
@@ -367,7 +369,11 @@ impl<'a> BatchDFlash<'a> {
                 )
             })
             .collect();
-        let ks = alloc_batch_drafts(&mut self.adaptive, (fixed_rows, fixed_exp), &items);
+        let ks = alloc_batch_drafts(
+            &mut self.adaptive,
+            (fixed_rows, fixed_slots, fixed_inv),
+            &items,
+        );
         for ((job, (mut drafts, lp)), k) in jobs.iter().zip(raw).zip(ks) {
             drafts.truncate(k);
             let item = &mut self.active[job.active_idx];

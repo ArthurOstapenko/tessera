@@ -778,7 +778,7 @@ impl BatchMtp<'_> {
         for job in jobs {
             in_jobs[job.active_idx] = true;
         }
-        let (mut fixed_rows, mut fixed_exp) = (0usize, 0.0f64);
+        let (mut fixed_rows, mut fixed_slots, mut fixed_inv) = (0usize, 0usize, 0.0f64);
         {
             let peer = self.dual.as_ref().expect("dual peer");
             for (idx, seq) in self.active.iter().enumerate() {
@@ -787,13 +787,17 @@ impl BatchMtp<'_> {
                 }
                 let k = seq.drafts.len().min(seq.room(self.core.max_ctx));
                 fixed_rows += 1 + k;
-                if let Some(df) = &seq.batch_df {
-                    fixed_exp += if df.selector.use_mtp() {
+                fixed_slots += 1;
+                let e = if let Some(df) = &seq.batch_df {
+                    if df.selector.use_mtp() {
                         df.selector.mtp.ratio(k, None, k).0
                     } else {
                         peer.adaptive.expected_slot(&df.rates, k)
-                    };
-                }
+                    }
+                } else {
+                    1.0
+                };
+                fixed_inv += 1.0 / e.max(1.0);
             }
         }
         let items: Vec<_> = jobs
@@ -814,7 +818,7 @@ impl BatchMtp<'_> {
             .collect();
         let ks = alloc_batch_drafts(
             &mut self.dual.as_mut().expect("dual peer").adaptive,
-            (fixed_rows, fixed_exp),
+            (fixed_rows, fixed_slots, fixed_inv),
             &items,
         );
         for ((job, (mut drafts, lp)), k) in jobs.iter().zip(raw).zip(ks) {

@@ -355,19 +355,25 @@ impl BatchAdaptive {
         }
     }
 
-    /// Allocates per-slot draft counts maximizing expected batch tokens per ms.
-    pub fn alloc_drafts(&mut self, fixed: (usize, f64), slots: &[SlotAsk<'_>]) -> Vec<usize> {
-        let (fixed_rows, fixed_expected) = fixed;
+    /// Allocates per-slot draft counts maximizing harmonic mean tokens per ms.
+    pub fn alloc_drafts(
+        &mut self,
+        fixed: (usize, usize, f64),
+        slots: &[SlotAsk<'_>],
+    ) -> Vec<usize> {
+        let (fixed_rows, fixed_slots, fixed_inv) = fixed;
         let n = slots.len();
         if n == 0 {
             return Vec::new();
         }
         let mut ks = vec![0usize; n];
         let mut caps = vec![0usize; n];
+        let mut slot_exp = vec![1.0f64; n];
         let mut next_surv = vec![0.0f64; n];
         let mut conds: Vec<[f64; MAX_K]> = Vec::with_capacity(n);
         let mut rows = fixed_rows + n;
-        let mut expected = fixed_expected + n as f64;
+        let mut inv_sum = fixed_inv;
+        let total_slots = (fixed_slots + n) as f64;
         for (si, ask) in slots.iter().enumerate() {
             let cap = ask.avail.min(self.max_k);
             caps[si] = cap;
@@ -378,6 +384,7 @@ impl BatchAdaptive {
             }
             conds.push(ps);
             if cap == 0 {
+                inv_sum += 1.0;
                 continue;
             }
             let p0 = ps[0];
@@ -386,13 +393,14 @@ impl BatchAdaptive {
             } else {
                 ks[si] = 1;
                 rows += 1;
-                expected += p0;
+                slot_exp[si] = 1.0 + p0;
                 next_surv[si] = if cap > 1 { p0 * ps[1] } else { 0.0 };
             }
+            inv_sum += 1.0 / slot_exp[si];
         }
         let mut best_ks = ks.clone();
         let mut best_rows = rows;
-        let mut best_score = expected / self.cost.cost(rows);
+        let mut best_score = (total_slots / inv_sum) / self.cost.cost(rows);
         let mut cur_ks: Option<Vec<usize>> = (rows == self.last_rows).then(|| ks.clone());
         let mut cur_score = best_score;
         let rem_total: usize = (0..n).map(|i| caps[i].saturating_sub(ks[i])).sum();
@@ -403,15 +411,20 @@ impl BatchAdaptive {
                 if ks[i] >= caps[i] {
                     continue;
                 }
-                if next_surv[i] > best_gain {
-                    best_gain = next_surv[i];
+                let e = slot_exp[i];
+                let gain = next_surv[i] / (e * (e + next_surv[i]));
+                if gain > best_gain {
+                    best_gain = gain;
                     pick = Some(i);
                 }
             }
             let Some(si) = pick else {
                 break;
             };
-            expected += next_surv[si];
+            let e = slot_exp[si];
+            let e_next = e + next_surv[si];
+            inv_sum += (1.0 / e_next) - (1.0 / e);
+            slot_exp[si] = e_next;
             ks[si] += 1;
             let k = ks[si];
             next_surv[si] = if k < caps[si] {
@@ -423,7 +436,7 @@ impl BatchAdaptive {
             if step < rem_total && !compact_row(rows) {
                 continue;
             }
-            let score = expected / self.cost.cost(rows);
+            let score = (total_slots / inv_sum) / self.cost.cost(rows);
             if rows == self.last_rows {
                 cur_ks = Some(ks.clone());
                 cur_score = score;

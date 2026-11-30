@@ -774,7 +774,7 @@ pub(crate) fn run_dflash_chunks_with<'a, T>(
 
 pub(crate) fn alloc_batch_drafts(
     adaptive: &mut BatchAdaptive,
-    fixed: (usize, f64),
+    fixed: (usize, usize, f64),
     items: &[(&SlotRates, &SpecLen, usize, Option<&[f32]>)],
 ) -> Vec<usize> {
     let conds: Vec<Option<Vec<f64>>> = items

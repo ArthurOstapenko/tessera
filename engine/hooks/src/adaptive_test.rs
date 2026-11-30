@@ -44,7 +44,7 @@ fn adaptive_budget() {
         ctl.observe(&mut hard, 2, 0);
     }
     let ks = ctl.alloc_drafts(
-        (0, 0.0),
+        (0, 0, 0.0),
         &[
             SlotAsk {
                 rates: &easy,
