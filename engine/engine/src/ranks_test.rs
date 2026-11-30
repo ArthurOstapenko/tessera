@@ -119,3 +119,72 @@ fn ranks_sync_visual() {
     lead.dismiss().unwrap();
     follower.join().unwrap();
 }
+
+#[test]
+fn multimodal_mla_ranks() {
+    use tessera_models::mla;
+    let mut c = mla::Config::glm53_small();
+    (c.stack.ffn, c.stack.max_context, c.multimodal) = (512, 64, true);
+    let hidden = c.stack.hidden as usize;
+    let g = mla::stepper::<mla::RotatedMoe>(&c);
+    let open = |g: tessera_graph::Graph, links: Option<[tessera_engine_comm::Sockets; 2]>, on| {
+        let mut settings = host_settings();
+        if on {
+            (settings.own_rows, settings.split_rows) = (4, 8);
+        }
+        let stored = float_weights(&g, 3);
+        let mut eng = match links {
+            Some([s, c]) => Engine::open_ranked(
+                g,
+                64,
+                (&Recipe::default(), &settings),
+                two_place(true),
+                s,
+                Box::new(c) as Box<dyn Transport>,
+            ),
+            None => Engine::open(g, 64, &Recipe::default(), &settings),
+        }
+        .unwrap();
+        eng.load(&stored).unwrap();
+        eng
+    };
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let g1 = g.clone();
+    let follower = std::thread::spawn(move || open(g1, Some([s1, c1]), true).follow().unwrap());
+    let (mut lead, mut alone) = (open(g.clone(), Some([s0, c0]), true), open(g, None, false));
+    let vis = VisualPrompt {
+        embeddings: (0..12 * hidden)
+            .map(|i| (((i * 37 + 11) % 29) as f32 - 14.0) * 0.25)
+            .collect(),
+        hidden,
+        spans: vec![VisualSpan {
+            pos: 3,
+            len: 12,
+            embed_off: 0,
+            grid_h: 3,
+            grid_w: 3,
+            row_stride: 4,
+        }],
+    };
+    lead.set_slot_visual(0, Some(vis.clone()));
+    alone.set_slot_visual(0, Some(vis));
+    let rows: Vec<_> = (0..28u32).map(|p| row(0, (p * 5 + 3) % 32, p)).collect();
+    let (got, want) = (
+        lead.last_logits(&rows).unwrap().0,
+        alone.last_logits(&rows).unwrap().0,
+    );
+    let norm = want.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let diff = got
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).powi(2))
+        .sum::<f32>()
+        .sqrt();
+    assert!(diff / norm < 1e-4, "rel diff {}", diff / norm);
+    assert_eq!(
+        lead.last(&[row(0, 7, 28)]).unwrap(),
+        alone.last(&[row(0, 7, 28)]).unwrap()
+    );
+    lead.dismiss().unwrap();
+    follower.join().unwrap();
+}

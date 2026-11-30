@@ -47,14 +47,20 @@ fn plan_and_pack_parity() {
         &batch.rot_coords[..12],
         [0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0]
     );
-    // Temporal frames t=0 and t=1 repeat identically per channel.
+    // Temporal frames repeat and match CLIP `(u - mean*255) / (std*255)`.
     let frame = PATCH * PATCH;
+    let mean = [0.481_454_66f64, 0.457_827_5, 0.408_210_73];
+    let stdv = [0.268_629_54f64, 0.261_302_58, 0.275_777_11];
+    let last_base = (batch.total_m * 4 - 1) * PATCH_DIM;
     for c in 0..3 {
         let base = c * 2 * frame;
         assert_eq!(
             &batch.patches[base..base + frame],
             &batch.patches[base + frame..base + 2 * frame]
         );
+        let (m, s) = ((mean[c] * 255.0) as f32, (stdv[c] * 255.0) as f32);
+        assert!((batch.patches[base] - (im.pixels[c] as f32 - m) / s).abs() < 1e-5);
+        assert!((batch.patches[last_base + base + frame - 1] + m / s).abs() < 1e-5);
     }
 
     // Row-break interleaving and placeholder expansion.

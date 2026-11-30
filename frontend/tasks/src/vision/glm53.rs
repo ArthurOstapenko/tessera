@@ -81,14 +81,18 @@ pub(crate) fn smart_resize(height: usize, width: usize) -> Result<(usize, usize)
     }
     let mut ah = align(height);
     let mut aw = align(width);
-    let budget = (TEMPORAL as u64)
+    let mut budget = (TEMPORAL as u64)
         .saturating_mul(ah as u64)
         .saturating_mul(aw as u64);
     if budget < MIN_PIXELS {
         let scale = (MIN_PIXELS as f64 / (TEMPORAL as f64 * height as f64 * width as f64)).sqrt();
         ah = align(((height as f64 * scale).ceil() as usize).max(1));
         aw = align(((width as f64 * scale).ceil() as usize).max(1));
-    } else if budget > MAX_PIXELS {
+        budget = (TEMPORAL as u64)
+            .saturating_mul(ah as u64)
+            .saturating_mul(aw as u64);
+    }
+    if budget > MAX_PIXELS {
         let fits = |ch: usize| -> Option<(usize, usize)> {
             let cw = ((width as u128 * ch as u128) / height as u128).max(1) as usize;
             let (th, tw) = (align(ch), align(cw));
