@@ -28,10 +28,21 @@ static __device__ __forceinline__ float mx8_load_o(const u8* p, u64 idx) {
     float sc = __uint_as_float(e == 0u ? 0x00400000u : (e << 23u));
     return sc * mma::e4m3_to_f32(p[base + 1u + (idx & 31u)]);
 }
+static __device__ __forceinline__ void mx8_load_o4(const u8* p, u64 idx, float o[4]) {
+    u64 base = (idx >> 5u) * 33ull;
+    u32 e = p[base];
+    float sc = __uint_as_float(e == 0u ? 0x00400000u : (e << 23u));
+    u32 q = 1u + u32(idx & 31u);
+#pragma unroll
+    for (u32 j = 0u; j < 4u; j++) o[j] = sc * mma::e4m3_to_f32(p[base + q + j]);
+}
 #else
 using mx8_o_t = mma::o_t;
 static __device__ __forceinline__ float mx8_load_o(const mma::o_t* p, u64 idx) {
     return mma::load_o(p, idx);
+}
+static __device__ __forceinline__ void mx8_load_o4(const mma::o_t* p, u64 idx, float o[4]) {
+    mma::load_o4(p + idx, o);
 }
 #endif
 
@@ -48,6 +59,41 @@ static __device__ __forceinline__ float mx8_epilogue(float v, const mx8_o_t* oth
     if (epi::per_out(mode)) o = mx8_load_o(other, off);
     else if (epi::per_col(mode)) o = mx8_load_o(other, col);
     return epi::apply(v, mode, o);
+}
+
+static __device__ __forceinline__ float4 mx8_apply_epi4(
+    float4 v, const mx8_o_t* other, u64 off, u32 col, u32 mode) {
+    if (mode >= EPI_GELU_TANH && mode <= EPI_BIAS_ADD) return v;
+    float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (epi::per_out(mode)) mx8_load_o4(other, off, o);
+    else if (epi::per_col(mode)) mx8_load_o4(other, col, o);
+    switch (mode) {
+        case EPI_ADD:
+        case EPI_BIAS:
+            return make_float4(v.x + o[0], v.y + o[1], v.z + o[2], v.w + o[3]);
+        case EPI_SILU_MUL:
+            return make_float4(epi::silu(v.x) * o[0], epi::silu(v.y) * o[1],
+                               epi::silu(v.z) * o[2], epi::silu(v.w) * o[3]);
+        case EPI_MUL:
+            return make_float4(v.x * o[0], v.y * o[1], v.z * o[2], v.w * o[3]);
+        case EPI_SILU:
+            return make_float4(epi::silu(v.x), epi::silu(v.y), epi::silu(v.z), epi::silu(v.w));
+        case EPI_SIGMOID_MUL:
+            return make_float4((1.0f / (1.0f + expf(-v.x))) * o[0],
+                               (1.0f / (1.0f + expf(-v.y))) * o[1],
+                               (1.0f / (1.0f + expf(-v.z))) * o[2],
+                               (1.0f / (1.0f + expf(-v.w))) * o[3]);
+        case EPI_SIGMOID:
+            return make_float4(1.0f / (1.0f + expf(-v.x)), 1.0f / (1.0f + expf(-v.y)),
+                               1.0f / (1.0f + expf(-v.z)), 1.0f / (1.0f + expf(-v.w)));
+        case EPI_TANH_MUL:
+            return make_float4(tanhf(v.x) * o[0], tanhf(v.y) * o[1],
+                               tanhf(v.z) * o[2], tanhf(v.w) * o[3]);
+        case EPI_TANH:
+            return make_float4(tanhf(v.x), tanhf(v.y), tanhf(v.z), tanhf(v.w));
+        default:
+            return v;
+    }
 }
 
 #if DTR_MX8
@@ -116,17 +162,12 @@ static __device__ __forceinline__ void mx8_store_vec4(
     float4 v, const mx8_o_t* other, mma::y_t* out, u64 off, u32 col, u32 n, u32 mode,
     bool vec4) {
     if (vec4 && col + 3u < n) {
-        if (!SPLIT && mode != 0u) {
-            v.x = matmul::epilogue<false>(v.x, other, off, col, mode);
-            v.y = matmul::epilogue<false>(v.y, other, off + 1u, col + 1u, mode);
-            v.z = matmul::epilogue<false>(v.z, other, off + 2u, col + 2u, mode);
-            v.w = matmul::epilogue<false>(v.w, other, off + 3u, col + 3u, mode);
-        }
+        if (!SPLIT && mode != 0u) v = mx8_apply_epi4(v, other, off, col, mode);
         mma::store_y4(out + off, v);
     } else {
         float vals[4] = {v.x, v.y, v.z, v.w};
         for (u32 j = 0u; j < 4u && col + j < n; j++) {
-            mma::store_y(out, off + j, SPLIT ? vals[j] : matmul::epilogue<false>(vals[j], other, off + j, col + j, mode));
+            mma::store_y(out, off + j, SPLIT ? vals[j] : mx8_epilogue(vals[j], other, off + j, col + j, mode));
         }
     }
 }
@@ -143,7 +184,7 @@ static __device__ __forceinline__ void mx8_epilogue_smem(
 #if !defined(Y_MXFP8)
     bool vec4 = (n & 3u) == 0u;
 #endif
-#pragma unroll
+#pragma unroll 1
     for (u32 q = 0u; q < 2u; q++) {
         if (wm == q) {
 #pragma unroll
@@ -161,7 +202,7 @@ static __device__ __forceinline__ void mx8_epilogue_smem(
         }
         prim::block_sync();
         u32 col = n0 + sc4;
-#pragma unroll
+#pragma unroll 1
         for (u32 dr = 0u; dr < Q_ROWS; dr += 8u) {
             u32 row = r0 + (q << Q_SHIFT) + sr + dr;
 #if defined(Y_MXFP8) && DTR_MX8
@@ -169,11 +210,7 @@ static __device__ __forceinline__ void mx8_epilogue_smem(
             float4 v = valid ? *reinterpret_cast<const float4*>(&out_sm[sr + dr][sc4])
                              : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (valid && !SPLIT && mode != 0u) {
-                u64 off = u64(row) * n + col;
-                v.x = mx8_epilogue(v.x, other, off, col, mode);
-                v.y = mx8_epilogue(v.y, other, off + 1u, col + 1u, mode);
-                v.z = mx8_epilogue(v.z, other, off + 2u, col + 2u, mode);
-                v.w = mx8_epilogue(v.w, other, off + 3u, col + 3u, mode);
+                v = mx8_apply_epi4(v, other, u64(row) * n + col, col, mode);
             }
             mx8_store_blk4(v, out, row, n >> 5u, col, tid & 7u, valid);
 #else
@@ -463,10 +500,7 @@ extern "C" __global__ __launch_bounds__(256, MM_PREP_BLK) void tessera_mm_reduce
             v.x += s.x; v.y += s.y; v.z += s.z; v.w += s.w;
         }
         if (mode != 0u) {
-            v.x = mx8_epilogue(v.x, other, off, col, mode);
-            v.y = mx8_epilogue(v.y, other, off + 1u, col + 1u, mode);
-            v.z = mx8_epilogue(v.z, other, off + 2u, col + 2u, mode);
-            v.w = mx8_epilogue(v.w, other, off + 3u, col + 3u, mode);
+            v = mx8_apply_epi4(v, other, off, col, mode);
         }
     }
 #if defined(Y_MXFP8)

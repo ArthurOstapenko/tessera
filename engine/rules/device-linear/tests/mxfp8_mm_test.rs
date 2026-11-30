@@ -9,13 +9,13 @@ use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Node, NodeId, Op, Port, Role, Row, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Device, Limits, Pins, Platform, Site, Source, lower};
+use tessera_lower::{Arg, Device, Limits, Pins, Platform, Site, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::linear;
 use tessera_testkit::{Noise, cosine_f32};
 
-fn mxfp8_graph(rows: &[Dim], k: u64, n: u64, mode: u8, x_bf16: bool) -> Graph {
+fn mxfp8_graph(rows: &[Dim], k: u64, n: u64, mode: u8, x_bf16: bool, o_rms: bool) -> Graph {
     let mut g = linear(rows, k, n);
     if x_bf16 {
         g.entries[0].inputs[0].ty.dtype = DType::Bf16;
@@ -40,16 +40,43 @@ fn mxfp8_graph(rows: &[Dim], k: u64, n: u64, mode: u8, x_bf16: bool) -> Graph {
         });
         id
     };
+    let mut rhs_ty = ty.clone();
+    if mode == 2 {
+        rhs_ty.shape = tessera_graph::Shape(vec![ty.shape.0.last().unwrap().clone()]);
+    }
     let port = g.entries[0].inputs.len() as u32;
     g.entries[0].inputs.push(Port {
         role: Role::Logits,
-        ty: ty.clone(),
+        ty: rhs_ty.clone(),
     });
-    let rhs = push(&mut g, Op::Input { entry: 0, port }, vec![]);
+    let rhs_in = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op: Op::Input { entry: 0, port },
+        args: vec![],
+        ty: rhs_ty,
+        numerics: None,
+    });
+    let rhs = if o_rms {
+        push(
+            &mut g,
+            Op::Row(Row(vec![Stage::Rms { eps: 1e-6 }])),
+            vec![rhs_in],
+        )
+    } else {
+        rhs_in
+    };
     let out = match mode {
-        1 => push(&mut g, Op::Row(Row(vec![Stage::Add])), vec![mat, rhs]),
+        1 | 2 => push(&mut g, Op::Row(Row(vec![Stage::Add])), vec![mat, rhs]),
         3 => {
             let act = push(&mut g, Op::Row(Row(vec![Stage::Act(Act::Silu)])), vec![mat]);
+            push(&mut g, Op::Row(Row(vec![Stage::Mul])), vec![act, rhs])
+        }
+        9 => {
+            let act = push(
+                &mut g,
+                Op::Row(Row(vec![Stage::Act(Act::Sigmoid)])),
+                vec![mat],
+            );
             push(&mut g, Op::Row(Row(vec![Stage::Mul])), vec![act, rhs])
         }
         _ => panic!("unsupported epilogue mode {mode}"),
@@ -169,8 +196,8 @@ fn cuda_mxfp8_mm_parity() {
             Some(e) => (e, true),
             None => (want_spec, false),
         };
-        let base_g = mxfp8_graph(&rows, k, n, mode, false);
-        let g = mxfp8_graph(&rows, k, n, mode, x_bf16);
+        let base_g = mxfp8_graph(&rows, k, n, mode, false, false);
+        let g = mxfp8_graph(&rows, k, n, mode, x_bf16, false);
         let mut pins = Pins::all(form);
         if y_bf16 {
             pins = pins.site(Site::Matmul, BF16_FORM).outputs(BF16_FORM);
@@ -207,10 +234,13 @@ fn cuda_mxfp8_mm_parity() {
         let mut ref_ins = vec![x_ref];
         let mut ins = vec![x_gpu];
         if mode != 0 {
-            let rhs = Tensor::f32(
-                vec![m as usize, n as usize],
-                (0..(m * n) as usize).map(|_| rng.draw() * 0.5).collect(),
-            );
+            let rhs_shape = if mode == 2 {
+                vec![n as usize]
+            } else {
+                vec![m as usize, n as usize]
+            };
+            let rhs_len: usize = rhs_shape.iter().product();
+            let rhs = Tensor::f32(rhs_shape, (0..rhs_len).map(|_| rng.draw() * 0.5).collect());
             ref_ins.push(rhs.clone());
             ins.push(rhs);
         }
@@ -300,6 +330,109 @@ fn cuda_mxfp8_mx8_k2304() {
             assert!(
                 cos >= 0.995,
                 "mxfp8 mx8 {m}x{n}x{k} x_mx8={use_x_mx8}: cos={cos}"
+            );
+        }
+        // Vectorized mx8 epilogue parity (direct and split-K reduce).
+        for &(m, n, k, mode, y_bf16, o_mx8, want_epi) in &[
+            (
+                1024u64,
+                1024u64,
+                2304u64,
+                1u8,
+                true,
+                false,
+                "tessera_mm_mxfp8_mx8",
+            ),
+            (1024, 1024, 2304, 2, true, false, "tessera_mm_mxfp8_mx8"),
+            (1024, 1024, 2304, 3, false, false, "tessera_mm_mxfp8_mx8"),
+            (1024, 1024, 2304, 9, true, true, "tessera_mm_mxfp8_mx8"),
+            (129, 512, 2304, 9, true, true, "tessera_mm_reduce_mx8"),
+        ] {
+            let g = mxfp8_graph(&rows, k, n, mode, false, o_mx8);
+            let mut pins = Pins::all(form);
+            if y_bf16 {
+                pins = pins.site(Site::Matmul, BF16_FORM).outputs(BF16_FORM);
+            }
+            if o_mx8 {
+                pins = pins.site(Site::Norm, form);
+            }
+            let dev = Device::default()
+                .on(platform.clone())
+                .pinned(pins)
+                .favoring("fast_mm_mx8");
+            let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+            let epi_step = plan
+                .steps
+                .iter()
+                .find(|s| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == want_epi))
+                .unwrap_or_else(|| {
+                    let entries: Vec<_> = plan
+                        .steps
+                        .iter()
+                        .map(|s| match s.kernel.source() {
+                            Source::Fixed { entry, .. } => entry,
+                            Source::Made(_) => "made",
+                        })
+                        .collect();
+                    panic!("expected {want_epi} for {m}x{n}x{k} mode={mode} o_mx8={o_mx8}, got {entries:?}");
+                });
+            if o_mx8 {
+                let Source::Fixed { text, .. } = epi_step.kernel.source() else {
+                    unreachable!();
+                };
+                assert!(
+                    text.0.iter().any(|src| src.contains("#define O_MXFP8")),
+                    "expected O_MXFP8 define in {want_epi}"
+                );
+            }
+            let launches = epi_step.kernel.launches(epi_step);
+            assert!(
+                launches[0].args.contains(&Arg::value(&(mode as u32))),
+                "expected mode={mode} on {want_epi}"
+            );
+            let rhs_shape = if mode == 2 {
+                vec![n as usize]
+            } else {
+                vec![m as usize, n as usize]
+            };
+            let ins = vec![
+                Tensor::f32(
+                    vec![m as usize, k as usize],
+                    (0..(m * k) as usize).map(|_| rng.draw() * 0.5).collect(),
+                ),
+                Tensor::f32(
+                    rhs_shape.clone(),
+                    (0..rhs_shape.iter().product::<usize>())
+                        .map(|_| rng.draw() * 0.5)
+                        .collect(),
+                ),
+            ];
+            let w = Tensor::f32(
+                vec![n as usize, k as usize],
+                form.roundtrip(
+                    &(0..(n * k) as usize)
+                        .map(|_| rng.draw() * 0.5)
+                        .collect::<Vec<_>>(),
+                ),
+            );
+            let want = run(&g, std::slice::from_ref(&w), 0, &ins).unwrap();
+            let mut runner = open(plan, &settings).unwrap();
+            runner.load(0, w.view()).unwrap();
+            let got = runner
+                .run(&[ins[0].view(), ins[1].view()])
+                .unwrap()
+                .remove(0);
+            let want_ref = want[0].floats().unwrap();
+            let rounded;
+            let expected = if y_bf16 {
+                rounded = BF16_FORM.roundtrip(want_ref);
+                rounded.as_slice()
+            } else {
+                want_ref
+            };
+            assert!(
+                cosine_f32(got.floats().unwrap(), expected) >= 0.995,
+                "mxfp8 mx8 epi {m}x{n}x{k} mode={mode} y_bf16={y_bf16}"
             );
         }
     }
