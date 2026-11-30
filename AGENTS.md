@@ -47,6 +47,10 @@ from the plan and the device. Crashing beyond a memory limit is not a reason
 to add a hardcoded limit - fix the memory allocation strategy instead. Remove
 any arbitrary limits you find that do not represent physical constraints.
 
+When writing kernels or other code that has hardcoded constants for lanes,
+sizes or other attributes, always look to see if those constants can become
+runtime-adjustable knobs to allow more fine-grained tuning.
+
 ## Pull Requests
 
 Agents are advised to open draft PRs early in their work so the maintainers
