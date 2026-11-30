@@ -127,6 +127,10 @@ fn cuda_mxfp8_mm_parity() {
         (2304, 3072, 8, 1, true, true, "tessera_mm_mxfp8_r8"),
         (2304, 512, 12, 0, true, true, "tessera_mm_mxfp8_r16_sk"),
         (2304, 3072, 24, 0, false, false, "tessera_mm_mxfp8_r64_sk"),
+        (4608, 64, 48, 0, true, false, "tessera_mm_mxfp8_r64_sk"),
+        (768, 10240, 48, 0, true, true, "tessera_mm_mxfp8_r64"),
+        (768, 10240, 37, 1, false, false, "tessera_mm_mxfp8_r64"),
+        (2304, 10256, 32, 0, false, false, "tessera_mm_mxfp8_r64"),
         (2304, 3072, 129, 0, false, false, "tessera_mm_mxfp8_prep"),
         (768, 512, 129, 0, true, true, "tessera_mm_mxfp8_prep"),
     ];

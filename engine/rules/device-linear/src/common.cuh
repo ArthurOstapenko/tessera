@@ -367,6 +367,64 @@ static __device__ __forceinline__ void fg_bf16_coal16(
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+struct alignas(16) fg_mx64_smem {
+    u32 sw[2][64][36];
+    u32 sx[64][36];
+    u32 sxs[64];
+};
+
+static __device__ __forceinline__ void fg_mx64_load_sw(
+    u32 (*sw_buf)[36], const u8* w, u32 n, u32 n0, u64 row_bytes, u64 w_total,
+    u32 st, u32 tid, u32 wr_row, u32 wr_col) {
+    u64 st_off = u64(st) * 132ull;
+#pragma unroll
+    for (u32 dr = 0u; dr < 64u; dr += 32u) {
+        u32 nr = wr_row + dr;
+        u64 aligned = (u64(n0 + nr) * row_bytes + st_off) & ~15ull;
+        dl_cp16(&sw_buf[nr][wr_col << 2u], w + aligned + (wr_col << 4u), n0 + nr < n);
+    }
+    if (tid < 64u) {
+        bool ok = n0 + tid < n;
+        u64 aligned = (u64(n0 + tid) * row_bytes + st_off) & ~15ull;
+        if (ok && aligned + 144ull > w_total) dl_cp8(&sw_buf[tid][32u], w + aligned + 128u, true);
+        else dl_cp16(&sw_buf[tid][32u], w + aligned + 128u, ok);
+    }
+    dl_cp_commit();
+}
+
+static __device__ __forceinline__ void fg_mx64_quant_x(
+    fg_mx64_smem& sm, const trellis::x_t* x, u32 m, u32 k, u32 r0, u32 k_st, u32 tid) {
+    u32 xr = tid >> 5u, qb = (tid >> 3u) & 3u, sub = tid & 7u;
+    u32 xcol = (qb << 3u) + sub, k_col = k_st + (xcol << 2u);
+#pragma unroll
+    for (u32 dr = 0u; dr < 64u; dr += 8u) {
+        u32 r = dr + xr;
+        if (r0 + r < m) {
+            float4 v = trellis::load_x4(x + u64(r0 + r) * k + k_col);
+            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4u));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2u));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u));
+            float inv;
+            u32 e = trellis::mx_scale(amax, inv);
+            u16 p0 = trellis::f2_e4m3x2(v.x * inv, v.y * inv);
+            u16 p1 = trellis::f2_e4m3x2(v.z * inv, v.w * inv);
+            sm.sx[r][xcol] = u32(p0) | (u32(p1) << 16u);
+            if (sub == 0u) reinterpret_cast<u8*>(&sm.sxs[r])[qb] = u8(e);
+        } else {
+            sm.sx[r][xcol] = 0u;
+            if (sub == 0u) reinterpret_cast<u8*>(&sm.sxs[r])[qb] = 0u;
+        }
+    }
+}
+#else
+struct alignas(16) fg_mx64_smem {
+    u32 sw[64][72];
+    u32 sxh[64][36];
+};
+#endif
+
 #endif
 
 #if defined(TESSERA_HIP)
