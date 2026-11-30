@@ -519,7 +519,8 @@ impl BatchMtp<'_> {
                     df.d_ctx_pos = job.d_new;
                     df.m_tokens.extend_from_slice(&job.committed);
                     df.m_taps.extend_from_slice(m_taps);
-                    df.m_tokens.len() >= self.core.prefill_chunk
+                    let cap = (self.core.prefill_chunk * 16).max(1024);
+                    df.m_tokens.len() >= cap
                 };
                 if need_flush {
                     self.flush_df_mtp(job.active_idx)?;
