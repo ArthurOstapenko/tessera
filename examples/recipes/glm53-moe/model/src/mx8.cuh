@@ -12,8 +12,14 @@ namespace trellis = tessera::trellis;
 #ifndef GLM53_INLINE_TURN
 #define GLM53_INLINE_TURN 0
 #endif
+#ifndef GLM53_PF1_SLOTS
+#define GLM53_PF1_SLOTS 8u
+#endif
 #ifndef ROUTE_MIN_BLOCKS
 #define ROUTE_MIN_BLOCKS 2
+#endif
+#ifndef ROUTE_TC_BF16_MIN_BLOCKS
+#define ROUTE_TC_BF16_MIN_BLOCKS 4
 #endif
 #ifndef FC1_MIN_BLOCKS
 #define FC1_MIN_BLOCKS 4
@@ -25,7 +31,11 @@ namespace trellis = tessera::trellis;
 #define FC1_TURN_MIN_BLOCKS 2
 #endif
 #ifndef FC1_PF_MIN_BLOCKS
+#if GLM53_PF1_SLOTS <= 4u
+#define FC1_PF_MIN_BLOCKS 3
+#else
 #define FC1_PF_MIN_BLOCKS 2
+#endif
 #endif
 #ifndef FC2_PF_MIN_BLOCKS
 #define FC2_PF_MIN_BLOCKS 3
@@ -79,9 +89,9 @@ static __device__ __forceinline__ void pf_cp_async16(void* dst, const void* src)
   u32 addr = static_cast<u32>(__cvta_generic_to_shared(dst));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src));
 }
-union alignas(16) Pf1Smem { struct { u32 btab[2][8u * MX8_TILE], wtiles[2][2048]; } k; float out[32][128]; };
+union alignas(16) Pf1Smem { struct { u32 btab[2][GLM53_PF1_SLOTS * MX8_TILE], wtiles[2][2048]; } k; float out[32][128]; };
 struct alignas(16) Pf1TurnSmem { u32 btab_g[8u * MX8_TILE], btab_u[8u * MX8_TILE]; };
-union alignas(16) Pf2Smem { struct { u32 btab[2][8u * MX8_TILE], wtiles[2048]; } k; float out[32][128]; };
+union alignas(16) Pf2Smem { struct { u32 btab[2][GLM53_PF1_SLOTS * MX8_TILE], wtiles[2048]; } k; float out[32][128]; };
 
 // Rotates and packs gate/up activations for one slot block.
 template <typename TokFn>
@@ -127,8 +137,8 @@ static __device__ __forceinline__ void pf_cp_one(
   asm volatile("cp.async.commit_group;");
 }
 #else
-union alignas(16) Pf1Smem { struct { u32 btab[2][8u * MX8_TILE], wtiles[1][2048]; } k; float out[32][128]; };
-union alignas(16) Pf2Smem { struct { u32 btab[1][8u * MX8_TILE], wtiles[2048]; } k; float out[32][128]; };
+union alignas(16) Pf1Smem { struct { u32 btab[2][GLM53_PF1_SLOTS * MX8_TILE], wtiles[1][2048]; } k; float out[32][128]; };
+union alignas(16) Pf2Smem { struct { u32 btab[1][GLM53_PF1_SLOTS * MX8_TILE], wtiles[2048]; } k; float out[32][128]; };
 #endif
 constexpr u32 ACT_CHUNK = 8u * MX8_TILE;
 

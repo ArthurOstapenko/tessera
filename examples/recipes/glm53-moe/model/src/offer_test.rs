@@ -91,7 +91,11 @@ fn offer_row_bounds() {
         for experts in [256, 32] {
             let got = offer(&site(rows, experts, 512, 256)).expect("must accept");
             assert_eq!(got.len(), if rows > 64 { 5 } else { 4 });
-            let rks = if rows >= 64 && experts == 256 {
+            let rks = if rows > 8 && rows <= 64 {
+                let nb = experts / 32;
+                let rm = rows.div_ceil(32);
+                split_dim(512 / 64, 144usize.div_ceil(nb * rm).clamp(1, 12))
+            } else if rows >= 64 && experts == 256 {
                 1
             } else if rows >= 64 && experts % 64 == 0 {
                 let rm = if rows >= 512 { 64 } else { 32 };
@@ -111,7 +115,13 @@ fn offer_row_bounds() {
             let Shape::Grid { down, .. } = got[1].shape else {
                 panic!("fc1 must be grid");
             };
-            let cap = if rows > 16 { 64 } else { 8 };
+            let cap = if rows > 64 {
+                64
+            } else if rows > 16 {
+                32
+            } else {
+                8
+            };
             assert!(down <= rows.div_ceil(cap) + MAX_SLOTS);
         }
     }
@@ -208,7 +218,7 @@ fn route_gemv_dispatch() {
         ));
     }
     let r9 = offer(&site(9, 256, 512, 256)).expect("must accept");
-    assert_eq!(r9[0].kernel, ROUTE);
+    assert_eq!(r9[0].kernel, ROUTE_TC_BF16);
     let mut f32_router = site(3, 256, 512, 256);
     if let Site::Region { inputs, .. } = &mut f32_router {
         inputs[1].form = "f32".into();

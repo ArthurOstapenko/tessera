@@ -87,12 +87,44 @@ static __device__ __noinline__ void route_plan(
   if (tid == 0u) plan->n_slots = sm.total;
 }
 
+// Reduces split-K scores on the last CTA and plans.
+template <typename PlanSm>
+static __device__ __forceinline__ void route_finish(
+    float* scores, const float* bias, float* plan_out, PlanSm& plan_sm,
+    u32 rows, u32 experts, u32 picks, u32 first, u32 count, u32 rks, bool split_k, bool have_picks) {
+  __shared__ u32 is_last;
+  u32 tid = threadIdx.x;
+  __threadfence();
+  prim::block_sync();
+  if (tid == 0u) {
+    u32 done = prim::fetch_add_gpu(&route_done, 1u) + 1u;
+    is_last = done == gridDim.x * gridDim.y ? 1u : 0u;
+    if (is_last) prim::store_relaxed_gpu(&route_done, 0u);
+  }
+  prim::block_sync();
+  if (!is_last) return;
+  bool fused = split_k && experts == 256u && picks == PICKS;
+  if (split_k && !fused) {
+    u64 re = (u64)rows * experts;
+    for (u64 idx = tid * 4ull; idx < re; idx += 1024ull) {
+      float4 tot = make_float4(0.f, 0.f, 0.f, 0.f);
+      for (u32 sp = 0u; sp < rks; sp++) {
+        float4 v = prim::load_fresh4(scores + (u64)sp * re + idx);
+        tot.x += v.x; tot.y += v.y; tot.z += v.z; tot.w += v.w;
+      }
+      *reinterpret_cast<float4*>(scores + idx) = sigmoid4(tot);
+    }
+    prim::block_sync();
+  }
+  route_plan(scores, bias, plan_out, plan_sm, rows, experts, picks, first, count, rks, fused,
+             have_picks, GLM53_SLOT_CAP);
+}
+
 // Scores via sigmoid(x router), then last CTA builds plan.
 extern "C" __global__ __launch_bounds__(256, ROUTE_MIN_BLOCKS) void glm53_route(
     const float* x, const void* router, const float* bias, float* plan_out,
     u32 rows, u32 hidden, u32 experts, u32 bf16, u32 picks, u32 first, u32 count) {
   __shared__ RouteSmem sm;
-  __shared__ u32 is_last;
   float* scores = plan_out + SCORES_OFF;
   u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
   bool use_gemv = rows <= 8u && bf16 && (experts & 1u) == 0u && (hidden & 7u) == 0u;
@@ -141,31 +173,8 @@ extern "C" __global__ __launch_bounds__(256, ROUTE_MIN_BLOCKS) void glm53_route(
       if (r0 + 8u < rows) prim::block_sync();
     }
   }
-  __threadfence();
-  prim::block_sync();
-  if (tid == 0u) {
-    u32 done = prim::fetch_add_gpu(&route_done, 1u) + 1u;
-    is_last = done == gridDim.x * gridDim.y ? 1u : 0u;
-    if (is_last) prim::store_relaxed_gpu(&route_done, 0u);
-  }
-  prim::block_sync();
-  if (!is_last) return;
-  bool split_k = (use_tc || use_pf) && rks > 1u;
-  bool fused = split_k && experts == 256u && picks == PICKS;
-  if (split_k && !fused) {
-    u64 re = (u64)rows * experts;
-    for (u64 idx = tid * 4ull; idx < re; idx += 1024ull) {
-      float4 tot = make_float4(0.f, 0.f, 0.f, 0.f);
-      for (u32 sp = 0u; sp < rks; sp++) {
-        float4 v = prim::load_fresh4(scores + (u64)sp * re + idx);
-        tot.x += v.x; tot.y += v.y; tot.z += v.z; tot.w += v.w;
-      }
-      *reinterpret_cast<float4*>(scores + idx) = sigmoid4(tot);
-    }
-    prim::block_sync();
-  }
-  route_plan(scores, bias, plan_out, sm.plan, rows, experts, picks, first, count, rks, fused,
-             use_pf_bf, GLM53_SLOT_CAP);
+  route_finish(scores, bias, plan_out, sm.plan, rows, experts, picks, first, count, rks,
+               (use_tc || use_pf) && rks > 1u, use_pf_bf);
 }
 
 // Low-smem decode router for 1..8 rows with bf16 weights.
@@ -174,19 +183,21 @@ extern "C" __global__ __launch_bounds__(256, ROUTE_GEMV_MIN_BLOCKS) void glm53_r
     u32 rows, u32 hidden, u32 experts, u32 bf16, u32 picks, u32 first, u32 count) {
   (void)bf16;
   __shared__ RouteGemvSmem sm;
-  __shared__ u32 is_last;
   float* scores = plan_out + SCORES_OFF;
   route_gemv(x, reinterpret_cast<const u16*>(router), scores, sm.wsum, rows, hidden, experts);
-  __threadfence();
-  prim::block_sync();
-  if (threadIdx.x == 0u) {
-    u32 done = prim::fetch_add_gpu(&route_done, 1u) + 1u;
-    is_last = done == gridDim.x * gridDim.y ? 1u : 0u;
-    if (is_last) prim::store_relaxed_gpu(&route_done, 0u);
-  }
-  prim::block_sync();
-  if (!is_last) return;
-  route_plan(scores, bias, plan_out, sm.plan, rows, experts, picks, first, count, 1u, false, false, GLM53_SLOT_CAP);
+  route_finish(scores, bias, plan_out, sm.plan, rows, experts, picks, first, count, 1u, false, false);
+}
+
+// Low-smem 32x32 BF16 Tensor-Core router for 9..64 rows.
+extern "C" __global__ __launch_bounds__(256, ROUTE_TC_BF16_MIN_BLOCKS) void glm53_route_tc_bf16(
+    const float* x, const void* router, const float* bias, float* plan_out,
+    u32 rows, u32 hidden, u32 experts, u32 bf16, u32 picks, u32 first, u32 count) {
+  (void)bf16;
+  __shared__ RouteTcBf16Smem sm;
+  float* scores = plan_out + SCORES_OFF;
+  u32 nb = experts >> 5u, rks = gridDim.x / nb;
+  route_tc_bf16(x, reinterpret_cast<const u16*>(router), scores, sm.k, rows, hidden, experts, nb, rks);
+  route_finish(scores, bias, plan_out, sm.plan, rows, experts, picks, first, count, rks, rks > 1u, false);
 }
 
 struct alignas(16) Fc1Smem { u32 btab[2048], wtiles[2048]; };
@@ -230,6 +241,17 @@ static __device__ __forceinline__ u32 slot_tok_at(const Plan* plan, bool is_sh, 
     else if ((NVAR) <= 32u) { BODY<K, BOOK, 4u>(__VA_ARGS__); }                            \
     else { BODY<K, BOOK, 8u>(__VA_ARGS__); }                                               \
   } while (0)
+
+#if GLM53_PF1_SLOTS <= 4u
+#define DISPATCH_PF_NT(BODY, NVAR, ...)                                                    \
+  do {                                                                                     \
+    if ((NVAR) <= 8u) { BODY<K, BOOK, 1u>(__VA_ARGS__); }                                  \
+    else if ((NVAR) <= 16u) { BODY<K, BOOK, 2u>(__VA_ARGS__); }                            \
+    else { BODY<K, BOOK, 4u>(__VA_ARGS__); }                                               \
+  } while (0)
+#else
+#define DISPATCH_PF_NT(BODY, NVAR, ...) DISPATCH_NT(BODY, NVAR, __VA_ARGS__)
+#endif
 
 #ifdef GLM53_K
 #define DISPATCH_FC(HOT, COLD, IS_SH, KVAR, BVAR, ...)                                    \
@@ -439,13 +461,13 @@ extern "C" __global__ __launch_bounds__(256, FC1_TURN_MIN_BLOCKS) void glm53_fc1
   (void)first;
 #if GLM53_USE_MX8
   const Plan* plan = reinterpret_cast<const Plan*>(plan_in);
-  u32 n_sh = (rows + 63u) >> 6u, slot = blockIdx.y, c0 = blockIdx.x, nblk = hidden >> 7u;
+  u32 cap = GLM53_SLOT_CAP, n_sh = (rows + cap - 1u) / cap, slot = blockIdx.y, c0 = blockIdx.x, nblk = hidden >> 7u;
   bool is_sh = slot < n_sh;
   if (!is_sh && slot - n_sh >= plan->n_slots) return;
   __shared__ Pf1TurnSmem sm;
-  u32 r0_sh = slot * 64u, rs = is_sh ? 0u : (slot - n_sh), n;
+  u32 r0_sh = slot * cap, rs = is_sh ? 0u : (slot - n_sh), n;
   const float *gsu, *usu, *signs;
-  if (is_sh) { n = min(rows - r0_sh, 64u); gsu = sh_gate_su; usu = sh_up_su; signs = 0; }
+  if (is_sh) { n = min(rows - r0_sh, cap); gsu = sh_gate_su; usu = sh_up_su; signs = 0; }
   else { u32 e = plan->slot_expert[rs]; n = plan->slot_count[rs]; gsu = gate_su + (u64)e * hidden; usu = up_su + (u64)e * hidden; signs = signs_in; }
   u32* dst_blk = reinterpret_cast<u32*>(x_out) + ((u64)slot * nblk + c0) * (16u * MX8_TILE);
   pf_turn_slot_blk(x, signs, gsu, usu, dst_blk, sm, c0, hidden, n,
@@ -560,25 +582,25 @@ static __device__ __forceinline__ void fc1_pf_body(
 #define FC1_PF_PARAMS (const float* x, const Plan* plan, const u32* xs, const float* signs, const float* gsu, bytes gate, const float* gsv, const float* usu, bytes up, const float* usv, const float* dsu, u32* act_dst, Pf1Smem& sm, bool is_sh, u32 r0_sh, u32 rs, u32 m, u32 c, u32 hidden, u32 n)
 #define FC1_PF_ARGS x, plan, xs, signs, gsu, gate, gsv, usu, up, usv, dsu, act_dst, sm, is_sh, r0_sh, rs, m, c, hidden, n
 template <u32 K, u32 BOOK>
-static __device__ __noinline__ void fc1_pf_hot FC1_PF_PARAMS { DISPATCH_NT(fc1_pf_body, n, FC1_PF_ARGS); }
-DEFINE_COLD(fc1_pf_cold, FC1_PF_PARAMS, (FC1_PF_ARGS), fc1_pf_body<K, BOOK, 8u>)
-// Prefill fused gate, up and SwiGLU for 64-token slots.
+static __device__ __noinline__ void fc1_pf_hot FC1_PF_PARAMS { DISPATCH_PF_NT(fc1_pf_body, n, FC1_PF_ARGS); }
+DEFINE_COLD(fc1_pf_cold, FC1_PF_PARAMS, (FC1_PF_ARGS), fc1_pf_body<K, BOOK, GLM53_PF1_SLOTS>)
+// Prefill fused gate, up and SwiGLU for routed/shared slots.
 extern "C" __global__ __launch_bounds__(256, FC1_PF_MIN_BLOCKS) void glm53_fc1_pf(
     const float* x, const float* plan_in, const float* x_turned, const float* signs_in, const float* gate_su, bytes gate, const float* gate_sv, const float* up_su, bytes up, const float* up_sv, const float* down_su, bytes sh_gate, const float* sh_gate_su, const float* sh_gate_sv, bytes sh_up, const float* sh_up_su, const float* sh_up_sv, const float* sh_down_su, float* act_out, u32 rows, u32 hidden, u32 ffn, u32 picks, u32 k, u32 shared_k, u32 book, u32 shared_book, u32 first, u32 shared_ffn) {
   (void)picks;
   const Plan* plan = reinterpret_cast<const Plan*>(plan_in);
-  u32 n_sh = (rows + 63u) >> 6u, slot = blockIdx.y, c = blockIdx.x, chunks = ffn >> 7u;
+  u32 cap = GLM53_SLOT_CAP, n_sh = (rows + cap - 1u) / cap, slot = blockIdx.y, c = blockIdx.x, chunks = ffn >> 7u;
   bool is_sh = slot < n_sh;
   if (is_sh ? (c >= (shared_ffn >> 7u)) : (slot - n_sh >= plan->n_slots)) return;
   __shared__ Pf1Smem sm;
-  u32 r0_sh = slot * 64u, rs = is_sh ? 0u : (slot - n_sh), n, m;
+  u32 r0_sh = slot * cap, rs = is_sh ? 0u : (slot - n_sh), n, m;
   bytes gb, ub;
   const float *gsu, *gsv, *usu, *usv, *dsu, *signs;
-  if (is_sh) { n = min(rows - r0_sh, 64u); m = 0u; gb = sh_gate; gsu = sh_gate_su; gsv = sh_gate_sv; ub = sh_up; usu = sh_up_su; usv = sh_up_sv; dsu = sh_down_su; signs = 0; k = shared_k; book = shared_book; }
+  if (is_sh) { n = min(rows - r0_sh, cap); m = 0u; gb = sh_gate; gsu = sh_gate_su; gsv = sh_gate_sv; ub = sh_up; usu = sh_up_su; usv = sh_up_sv; dsu = sh_down_su; signs = 0; k = shared_k; book = shared_book; }
   else { u32 e = plan->slot_expert[rs]; n = plan->slot_count[rs]; m = e - first; gb = gate; gsu = gate_su + (u64)e * hidden; gsv = gate_sv + (u64)e * ffn; ub = up; usu = up_su + (u64)e * hidden; usv = up_sv + (u64)e * ffn; dsu = down_su + (u64)e * ffn; signs = signs_in; if (c == 0u && threadIdx.x == 0u) { trellis::note_hit(gb, m); trellis::note_hit(ub, m); } }
   const u32* xs = reinterpret_cast<const u32*>(x_turned) + (u64)slot * (hidden >> 7u) * (16u * MX8_TILE);
   u32* act_dst = reinterpret_cast<u32*>(act_out) + ((u64)slot * chunks + c) * ACT_CHUNK;
-  DISPATCH_KB_HOT(fc1_pf_hot, fc1_pf_cold, k, book, x, plan, xs, signs, gsu, gb, gsv, usu, ub, usv, dsu, act_dst, sm, is_sh, r0_sh, rs, m, c, hidden, n);
+  DISPATCH_FC(fc1_pf_hot, fc1_pf_cold, is_sh, k, book, x, plan, xs, signs, gsu, gb, gsv, usu, ub, usv, dsu, act_dst, sm, is_sh, r0_sh, rs, m, c, hidden, n);
 }
 
 // Prefill down projection across all ffn chunks per ob.
@@ -607,8 +629,8 @@ static __device__ __forceinline__ void fc2_pf_body(
 #define FC2_PF_PARAMS (const Plan* plan, const u32* act_slot, bytes dbytes, const float* sv_p, const float* sg_p, u16* z, Pf2Smem& sm, bool is_sh, u32 r0_sh, u32 rs, u32 m, u32 ob, u32 upto, u32 hidden, u32 picks, u32 n)
 #define FC2_PF_ARGS plan, act_slot, dbytes, sv_p, sg_p, z, sm, is_sh, r0_sh, rs, m, ob, upto, hidden, picks, n
 template <u32 K, u32 BOOK>
-static __device__ __noinline__ void fc2_pf_hot FC2_PF_PARAMS { DISPATCH_NT(fc2_pf_body, n, FC2_PF_ARGS); }
-DEFINE_COLD(fc2_pf_cold, FC2_PF_PARAMS, (FC2_PF_ARGS), fc2_pf_body<K, BOOK, 8u>)
+static __device__ __noinline__ void fc2_pf_hot FC2_PF_PARAMS { DISPATCH_PF_NT(fc2_pf_body, n, FC2_PF_ARGS); }
+DEFINE_COLD(fc2_pf_cold, FC2_PF_PARAMS, (FC2_PF_ARGS), fc2_pf_body<K, BOOK, GLM53_PF1_SLOTS>)
 
 // Prefill down projection writing coalesced weighted fp16 partials.
 extern "C" __global__ __launch_bounds__(256, FC2_PF_MIN_BLOCKS) void glm53_fc2_pf(
@@ -617,18 +639,18 @@ extern "C" __global__ __launch_bounds__(256, FC2_PF_MIN_BLOCKS) void glm53_fc2_p
     u32 rows, u32 hidden, u32 ffn, u32 picks, u32 k, u32 shared_k, u32 book, u32 shared_book,
     u32 first, u32 shared_ffn) {
   const Plan* plan = reinterpret_cast<const Plan*>(plan_in);
-  u32 n_sh = (rows + 63u) >> 6u, slot = blockIdx.y, ob = blockIdx.x, chunks = ffn >> 7u;
+  u32 cap = GLM53_SLOT_CAP, n_sh = (rows + cap - 1u) / cap, slot = blockIdx.y, ob = blockIdx.x, chunks = ffn >> 7u;
   bool is_sh = slot < n_sh;
   if (!is_sh && slot - n_sh >= plan->n_slots) return;
   __shared__ Pf2Smem sm;
-  u32 r0_sh = slot * 64u, rs = is_sh ? 0u : (slot - n_sh), n, m, upto;
+  u32 r0_sh = slot * cap, rs = is_sh ? 0u : (slot - n_sh), n, m, upto;
   bytes dbytes;
   const float *sv_p, *sg_p;
-  if (is_sh) { n = min(rows - r0_sh, 64u); m = 0u; upto = shared_ffn >> 7u; dbytes = shared_down; sv_p = shared_down_sv; sg_p = 0; k = shared_k; book = shared_book; }
+  if (is_sh) { n = min(rows - r0_sh, cap); m = 0u; upto = shared_ffn >> 7u; dbytes = shared_down; sv_p = shared_down_sv; sg_p = 0; k = shared_k; book = shared_book; }
   else { u32 e = plan->slot_expert[rs]; n = plan->slot_count[rs]; m = e - first; upto = chunks; dbytes = down; sv_p = down_sv + (u64)e * hidden; sg_p = signs_out; if (ob == 0u && threadIdx.x == 0u) trellis::note_hit(dbytes, m); }
   const u32* act_slot = reinterpret_cast<const u32*>(act_in) + (u64)slot * chunks * ACT_CHUNK;
   u16* z = reinterpret_cast<u16*>(z_out);
-  DISPATCH_KB_HOT(fc2_pf_hot, fc2_pf_cold, k, book, FC2_PF_ARGS);
+  DISPATCH_FC(fc2_pf_hot, fc2_pf_cold, is_sh, k, book, FC2_PF_ARGS);
 }
 
 // Each row's fixed-order sum over picks, after output turn.

@@ -102,7 +102,9 @@ template <u32 CHUNK, u32 RW_MAX>
 struct PlanSmemT { u16 ids[8][PICKS], slot_of[CHUNK]; float gates[8][PICKS]; u32 emask[RW_MAX][CHUNK], wsum[8], total; };
 using PlanSmem = PlanSmemT<128u, ROW_WORDS>;
 using SmallPlanSmem = PlanSmemT<256u, 1u>;
+using MidPlanSmem = PlanSmemT<256u, 2u>;
 struct RouteTcSmem { u32 sxh[4][16][36], sxl[4][16][36]; union { struct { u32 h[8][8][36], l[8][8][36]; } sw; float4 red[4][2][32]; } u; };
+struct RouteTcBf16K { u32 sxh[32][34], sxl[32][34], sw[32][36]; };
 struct RoutePfSmem { u32 sx[64][36], sw[64][36]; };
 union RouteBfSmem {
   struct { u32 sxh[32][36], sxl[32][36], sw[64][36]; } k;
@@ -110,6 +112,7 @@ union RouteBfSmem {
 };
 union alignas(16) RouteSmem { float wsum[2][8][8]; RouteTcSmem tc; RoutePfSmem pf; RouteBfSmem bf; PlanSmem plan; };
 union alignas(16) RouteGemvSmem { float wsum[2][8][8]; SmallPlanSmem plan; };
+union alignas(16) RouteTcBf16Smem { RouteTcBf16K k; MidPlanSmem plan; };
 
 static __device__ inline void split_f32x4(float4 v, uint2& hi, uint2& lo) {
   hi.x = prim::to_bf16x2(v.x, v.y); hi.y = prim::to_bf16x2(v.z, v.w);
@@ -185,6 +188,44 @@ static __device__ inline void route_gemv(
     u32 rows, u32 hidden, u32 experts) {
   if (rows <= 4u) route_gemv_rows<4u>(x, router, scores, wsum, rows, hidden, experts);
   else route_gemv_rows<8u>(x, router, scores, wsum, rows, hidden, experts);
+}
+
+// 32x32 BF16 Tensor-Core split-K router, BK=64, 13 KiB smem.
+static __device__ __noinline__ void route_tc_bf16(
+    const float* x, const u16* router, float* scores, RouteTcBf16K& sm,
+    u32 rows, u32 hidden, u32 experts, u32 nb, u32 rks) {
+  u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
+  u32 wm = warp >> 2u, wn = warp & 3u;
+  u32 ob = blockIdx.x % nb, p = blockIdx.x / nb, r0 = blockIdx.y << 5u, n0 = ob << 5u;
+  u32 ch_per = (hidden >> 6u) / rks, k_start = (p * ch_per) << 6u, k_end = k_start + (ch_per << 6u);
+  bool aligned = (reinterpret_cast<u64>(router) & 15ull) == 0ull;
+  u32 wr = tid >> 3u, wc = (tid & 7u) << 3u;
+  u32 xr = tid >> 4u, xc = (tid & 15u) << 2u, xw = (tid & 15u) << 1u;
+  float acc[4] = {};
+  uint4 nw = load_bf16x8(router + (u64)(n0 + wr) * hidden + k_start + wc, aligned);
+  for (u32 k0 = k_start; k0 < k_end; k0 += 64u) {
+    stage_x_bf16(x, r0 + xr, rows, hidden, k0 + xc, &sm.sxh[xr][xw], &sm.sxl[xr][xw]);
+    stage_x_bf16(x, r0 + xr + 16u, rows, hidden, k0 + xc, &sm.sxh[xr + 16u][xw], &sm.sxl[xr + 16u][xw]);
+    *reinterpret_cast<uint4*>(&sm.sw[wr][wc >> 1u]) = nw;
+    prim::block_sync();
+    if (k0 + 64u < k_end) nw = load_bf16x8(router + (u64)(n0 + wr) * hidden + k0 + 64u + wc, aligned);
+#pragma unroll
+    for (u32 ks = 0u; ks < 4u; ks++) {
+      u32 o = (ks << 3u) + t, e0 = (wn << 3u) + g, mr = wm << 4u;
+      u32 b[2] = {sm.sw[e0][o], sm.sw[e0][o + 4u]};
+      u32 ah[4] = {sm.sxh[mr + g][o], sm.sxh[mr + g + 8u][o], sm.sxh[mr + g][o + 4u], sm.sxh[mr + g + 8u][o + 4u]};
+      u32 al[4] = {sm.sxl[mr + g][o], sm.sxl[mr + g + 8u][o], sm.sxl[mr + g][o + 4u], sm.sxl[mr + g + 8u][o + 4u]};
+      mma_bf16_m16n8k16(acc, ah, b);
+      mma_bf16_m16n8k16(acc, al, b);
+    }
+    prim::block_sync();
+  }
+  float v0 = acc[0], v1 = acc[1], v2 = acc[2], v3 = acc[3];
+  if (rks == 1u) { v0 = sigmoid(v0); v1 = sigmoid(v1); v2 = sigmoid(v2); v3 = sigmoid(v3); }
+  float* dst = scores + (u64)p * rows * experts;
+  u32 rr = r0 + (wm << 4u) + g, col = n0 + (wn << 3u) + (t << 1u);
+  if (rr < rows) *reinterpret_cast<float2*>(dst + (u64)rr * experts + col) = make_float2(v0, v1);
+  if (rr + 8u < rows) *reinterpret_cast<float2*>(dst + (u64)(rr + 8u) * experts + col) = make_float2(v2, v3);
 }
 
 static __device__ inline void load_w_tf32(

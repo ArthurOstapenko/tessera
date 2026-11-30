@@ -5,6 +5,7 @@ use tessera_guest::site::{Found, Kind, Offer, Place, Shape, Site, Weights, fixed
 const NAME: &str = "glm53_moe";
 const ROUTE: &str = "glm53_route";
 const ROUTE_GEMV: &str = "glm53_route_gemv";
+const ROUTE_TC_BF16: &str = "glm53_route_tc_bf16";
 const FC1: &str = "glm53_fc1";
 const FC2: &str = "glm53_fc2";
 const FC1_TURN: &str = "glm53_fc1_turn";
@@ -184,6 +185,10 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     let ibs = hidden / 128;
     let prefill_rows = r.knob(NAME, "prefill").unwrap_or(16);
     let prefill = rows > prefill_rows;
+    let inline_turn = prefill
+        && r.knob(NAME, "inline_turn")
+            .map(|v| v != 0)
+            .unwrap_or(rows <= 64 && chunks <= 4);
     let slot_cap = match r.knob(NAME, "slot_cap") {
         Some(v) => {
             let valid = if prefill {
@@ -197,7 +202,9 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             v
         }
         None => {
-            if prefill {
+            if prefill && inline_turn {
+                32
+            } else if prefill {
                 64
             } else {
                 8
@@ -238,13 +245,29 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     let max_col = rows.min(8);
     let pf64_rows = r.knob(NAME, "route_pf64_rows").unwrap_or(512);
     let use_gemv = rows <= 8 && bf16 == 1 && experts % 2 == 0 && hidden % 8 == 0;
+    let use_tc_bf16 = !use_gemv
+        && rows <= 64
+        && bf16 == 1
+        && count <= 256
+        && experts % 32 == 0
+        && hidden % 64 == 0;
     let route_kernel = if use_gemv && count <= 256 {
         ROUTE_GEMV
+    } else if use_tc_bf16 {
+        ROUTE_TC_BF16
     } else {
         ROUTE
     };
     let (route_x, route_y, rks) = if use_gemv {
         (experts / 2, 1, 1)
+    } else if use_tc_bf16 {
+        let nb = experts / 32;
+        let rtiles = rows.div_ceil(32);
+        let want = r
+            .knob(NAME, "rks")
+            .unwrap_or_else(|| 144usize.div_ceil(nb * rtiles).clamp(1, 12));
+        let rks = split_dim(hidden / 64, want);
+        (nb * rks, rtiles, rks)
     } else if rows >= 64 && bf16 == 1 && experts == 256 && hidden % 64 == 0 {
         (1, rows.div_ceil(32), 1)
     } else if rows >= 64 && experts % 64 == 0 && hidden % 32 == 0 {
@@ -274,7 +297,11 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     if max_slots != MAX_SLOTS {
         shared_defs.push(("MAX_SLOTS".into(), max_slots.to_string()));
     }
-    if r.knob(NAME, "slot_cap").is_some() || r.knob(NAME, "prefill").is_some() {
+    let default_cu_cap = if rows > 16 { 64 } else { 8 };
+    if slot_cap != default_cu_cap
+        || r.knob(NAME, "slot_cap").is_some()
+        || r.knob(NAME, "prefill").is_some()
+    {
         shared_defs.push(("GLM53_SLOT_CAP".into(), format!("{slot_cap}u")));
     }
     if let Some(mx8) = r.knob(NAME, "use_mx8") {
@@ -301,6 +328,11 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     {
         route_defs.push(("ROUTE_GEMV_MIN_BLOCKS".into(), v.to_string()));
     }
+    if route_kernel == ROUTE_TC_BF16
+        && let Some(v) = r.knob(NAME, "route_min_blocks")
+    {
+        route_defs.push(("ROUTE_TC_BF16_MIN_BLOCKS".into(), v.to_string()));
+    }
     let route = Offer {
         kernel: route_kernel,
         reads: vec![Place::Read(0), router.read(), bias.read()],
@@ -313,12 +345,20 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     };
     let codes1 = [k1, sh_k1, book1, sh_book1].map(|b| b as usize);
     let codes2 = [k2, sh_k2, book2, sh_book2].map(|b| b as usize);
+    let fc_defs = |codes: [usize; 4], extra: Option<(&str, usize)>| {
+        let mut defs = defs_with(extra);
+        for (name, val) in [
+            ("GLM53_K", codes[0]),
+            ("GLM53_SH_K", codes[1]),
+            ("GLM53_BOOK", codes[2]),
+            ("GLM53_SH_BOOK", codes[3]),
+        ] {
+            defs.push((name.into(), format!("{val}u")));
+        }
+        defs
+    };
     let mut steps = vec![route];
     let z_src = if prefill {
-        let inline_turn = r
-            .knob(NAME, "inline_turn")
-            .map(|v| v != 0)
-            .unwrap_or(rows <= 64 && chunks <= 4);
         let c1 = [&[rows, hidden, ffn, picks][..], &codes1, &[first, wide]].concat();
         let c2 = [&[rows, hidden, ffn, picks][..], &codes2, &[first, wide]].concat();
         let (x_turned, act_out, z_pf) = if inline_turn {
@@ -363,12 +403,22 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                 .concat(),
         );
         r1.push(shared_down.part(1));
-        let mut pf1_defs = defs_with(
+        let mut pf1_defs = fc_defs(
+            codes1,
             r.knob(NAME, "pf1_min_blocks")
                 .map(|v| ("FC1_PF_MIN_BLOCKS", v)),
         );
+        let mut pf2_defs = fc_defs(
+            codes2,
+            r.knob(NAME, "pf2_min_blocks")
+                .map(|v| ("FC2_PF_MIN_BLOCKS", v)),
+        );
         if inline_turn {
             pf1_defs.push(("GLM53_INLINE_TURN".into(), "1".into()));
+        }
+        if slot_cap <= 32 {
+            pf1_defs.push(("GLM53_PF1_SLOTS".into(), "4u".into()));
+            pf2_defs.push(("GLM53_PF1_SLOTS".into(), "4u".into()));
         }
         steps.extend([
             grid_offer(
@@ -395,10 +445,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                 &c2,
                 (ibs, total_slots),
                 total_slots * hidden * ffn,
-                defs_with(
-                    r.knob(NAME, "pf2_min_blocks")
-                        .map(|v| ("FC2_PF_MIN_BLOCKS", v)),
-                ),
+                pf2_defs,
             ),
         ]);
         z_pf
@@ -426,18 +473,6 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
         r2.extend([gate_sv, up_sv, down_su, down].map(|f| f.read()));
         r2.extend([shared_gate.part(2), shared_up.part(2)]);
         r2.extend([shared_down.part(0), shared_down.part(1)]);
-        let fc_defs = |codes: [usize; 4], extra: Option<(&str, usize)>| {
-            let mut defs = defs_with(extra);
-            for (name, val) in [
-                ("GLM53_K", codes[0]),
-                ("GLM53_SH_K", codes[1]),
-                ("GLM53_BOOK", codes[2]),
-                ("GLM53_SH_BOOK", codes[3]),
-            ] {
-                defs.push((name.into(), format!("{val}u")));
-            }
-            defs
-        };
         steps.extend([
             grid_offer(
                 FC1,
@@ -519,7 +554,7 @@ fn grid_offer(
 
 tessera_guest::exports! {
     rules: { NAME => Kind::Moe },
-    kernels: { "moe.cu": [ROUTE, ROUTE_GEMV, FC1, FC2, FC1_TURN, FC1_PF, FC2_PF, FINISH] },
+    kernels: { "moe.cu": [ROUTE, ROUTE_GEMV, ROUTE_TC_BF16, FC1, FC2, FC1_TURN, FC1_PF, FC2_PF, FINISH] },
     files: ["mx8.cuh", "shared.cuh", "route.cuh"],
     knobs: [
         (NAME, "prefill", 0, 2048),
