@@ -883,6 +883,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         "int4_g32" => {
             return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32")));
         }
+        "f32" if n <= 128 => return None,
         other => {
             return Some(Err(format!(
                 "weight form {other} (supports bf16, mxfp8, int4_g32)"
