@@ -99,7 +99,7 @@ extern "C" __global__ __launch_bounds__(128, MM_BF16_SK_BLK) void tessera_mm_bf1
 }
 
 union alignas(16) fg_mx_smem {
-    u32 sw[16][132];
+    u32 sw[16][72];
     float red[4][32][17];
 };
 
@@ -112,54 +112,51 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2, t = lane & 3u;
     u32 r0 = blockIdx.y * (NT << 3), nb = n >> 4;
     u32 ob = SPLIT ? (bx % nb) : bx, p = SPLIT ? (bx / nb) : 0u;
-    u32 n0 = ob << 4, chunks = k >> 9, ch_per = SPLIT ? (chunks / ks) : chunks;
-    u64 row_bytes = u64(k >> 5) * 33ull;
+    u32 n0 = ob << 4, chunks = k >> 8, ch_per = SPLIT ? (chunks / ks) : chunks;
     u32 ch0 = SPLIT ? (p * ch_per) : 0u, ch1 = ch0 + ch_per;
-    u32 r_base = warp << 2, x_off = warp << 7;
-    const u8* wr = w + u64(n0 + r_base) * row_bytes + (lane << 4);
-    u32 tail_row = r_base + lane;
-    const u8* wt = w + u64(n0 + tail_row) * row_bytes + 512u;
+    u64 row_bytes = u64(k >> 5) * 33ull;
+    u32 r_base = warp << 2, x_off = warp << 6;
+    u32 h_row = lane >> 4, col16 = lane & 15u;
+    u64 base01 = u64(n0 + r_base + h_row) * row_bytes;
+    u64 base23 = u64(n0 + r_base + 2u + h_row) * row_bytes;
+    u64 base_t = u64(n0 + r_base + (lane & 3u)) * row_bytes;
     float acc[NT][4];
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
-    u64 off0 = u64(ch0) * 528ull;
-    uint4 cur0 = fg_ld_nc4(wr + off0);
-    uint4 cur1 = fg_ld_nc4(wr + row_bytes + off0);
-    uint4 cur2 = fg_ld_nc4(wr + 2ull * row_bytes + off0);
-    uint4 cur3 = fg_ld_nc4(wr + 3ull * row_bytes + off0);
-    uint4 cur4;
-    if (lane < 4u) cur4 = fg_ld_nc4(wt + off0);
+    u64 off0 = u64(ch0) * 264ull;
+    uint4 cur0 = fg_ld_nc4(w + ((base01 + off0) & ~15ull) + (col16 << 4));
+    uint4 cur1 = fg_ld_nc4(w + ((base23 + off0) & ~15ull) + (col16 << 4));
+    uint4 cur2;
+    if (lane < 4u) cur2 = fg_ld_nc4(w + ((base_t + off0) & ~15ull) + 256u);
     const u32* sw0 = sm.sw[g];
     const u32* sw1 = sm.sw[g + 8u];
     const u8* sb0 = reinterpret_cast<const u8*>(sw0);
     const u8* sb1 = reinterpret_cast<const u8*>(sw1);
-    u32 warp_off = warp * 132u;
+    u32 warp_off = warp * 66u;
+    u32 odd_g = ((k >> 8) & 1u) & (g & 1u);
     for (u32 ch = ch0; ch < ch1; ch++) {
         if (ch > ch0) prim::block_sync();
-        *reinterpret_cast<uint4*>(&sm.sw[r_base][lane << 2]) = cur0;
-        *reinterpret_cast<uint4*>(&sm.sw[r_base + 1u][lane << 2]) = cur1;
-        *reinterpret_cast<uint4*>(&sm.sw[r_base + 2u][lane << 2]) = cur2;
-        *reinterpret_cast<uint4*>(&sm.sw[r_base + 3u][lane << 2]) = cur3;
-        if (lane < 4u) *reinterpret_cast<uint4*>(&sm.sw[tail_row][128u]) = cur4;
+        *reinterpret_cast<uint4*>(&sm.sw[r_base + h_row][col16 << 2]) = cur0;
+        *reinterpret_cast<uint4*>(&sm.sw[r_base + 2u + h_row][col16 << 2]) = cur1;
+        if (lane < 4u) *reinterpret_cast<uint4*>(&sm.sw[r_base + lane][64u]) = cur2;
         prim::block_sync();
         if (ch + 1u < ch1) {
-            u64 next_off = u64(ch + 1u) * 528ull;
-            cur0 = fg_ld_nc4(wr + next_off);
-            cur1 = fg_ld_nc4(wr + row_bytes + next_off);
-            cur2 = fg_ld_nc4(wr + 2ull * row_bytes + next_off);
-            cur3 = fg_ld_nc4(wr + 3ull * row_bytes + next_off);
-            if (lane < 4u) cur4 = fg_ld_nc4(wt + next_off);
+            u64 next_off = u64(ch + 1u) * 264ull;
+            cur0 = fg_ld_nc4(w + ((base01 + next_off) & ~15ull) + (col16 << 4));
+            cur1 = fg_ld_nc4(w + ((base23 + next_off) & ~15ull) + (col16 << 4));
+            if (lane < 4u) cur2 = fg_ld_nc4(w + ((base_t + next_off) & ~15ull) + 256u);
         }
+        u32 row_shift = (odd_g ^ (ch & 1u)) << 3u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #pragma unroll
-        for (u32 blk = 0u; blk < 4u; blk++) {
-            u32 b_off = warp_off + blk * 33u;
+        for (u32 blk = 0u; blk < 2u; blk++) {
+            u32 b_off = row_shift + warp_off + blk * 33u;
             u32 e0 = sb0[b_off], e1 = sb1[b_off];
             u32 sa = (lane & 1u) ? e1 : e0;
             u32 q_off = b_off + 1u + (t << 2);
             u32 a[4] = {fg_unaligned_u32(sw0, q_off), fg_unaligned_u32(sw1, q_off),
                         fg_unaligned_u32(sw0, q_off + 16u), fg_unaligned_u32(sw1, q_off + 16u)};
-            u32 k_col = (ch << 9) + x_off + (blk << 5) + (t << 2);
+            u32 k_col = (ch << 8) + x_off + (blk << 5) + (t << 2);
 #pragma unroll
             for (u32 ti = 0u; ti < NT; ti++) {
                 u32 tok = r0 + (ti << 3) + g;
@@ -185,8 +182,8 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
         }
 #else
 #pragma unroll
-        for (u32 blk = 0u; blk < 4u; blk++) {
-            u32 b_off = warp_off + blk * 33u;
+        for (u32 blk = 0u; blk < 2u; blk++) {
+            u32 b_off = row_shift + warp_off + blk * 33u;
             u32 e0 = sb0[b_off], e1 = sb1[b_off];
             float sc0 = __uint_as_float(e0 == 0u ? 0x00400000u : (e0 << 23));
             float sc1 = __uint_as_float(e1 == 0u ? 0x00400000u : (e1 << 23));
@@ -200,7 +197,7 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
                             fg_e4m3_f16(fg_u16_at(sw1, q_off)),
                             fg_e4m3_f16(fg_u16_at(sw0, q_off + 8u)),
                             fg_e4m3_f16(fg_u16_at(sw1, q_off + 8u))};
-                u32 k_col = (ch << 9) + x_off + (blk << 5) + (ks << 4) + (t << 1);
+                u32 k_col = (ch << 8) + x_off + (blk << 5) + (ks << 4) + (t << 1);
 #pragma unroll
                 for (u32 ti = 0u; ti < NT; ti++) {
                     u32 tok = r0 + (ti << 3) + g;
@@ -291,7 +288,7 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
 }
 
 struct alignas(16) fg_mx64_smem {
-    u32 sw[64][136];
+    u32 sw[64][72];
     u32 sxh[64][36];
 };
 
@@ -309,27 +306,33 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const trellis::x_t* x, const
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     u32 wm = warp >> 2, wn = warp & 3u, nb = (n + 63u) >> 6;
     u32 ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
-    u32 n0 = ob << 6, r0 = blockIdx.y << 6, chunks = k >> 9, ch_per = SPLIT ? (chunks / ks) : chunks;
-    u32 ch0 = SPLIT ? (p * ch_per) : 0u, ch1 = ch0 + ch_per, wr_row = tid >> 5, wr_col = tid & 31u;
+    u32 n0 = ob << 6, r0 = blockIdx.y << 6, chunks = k >> 8, ch_per = SPLIT ? (chunks / ks) : chunks;
+    u32 ch0 = SPLIT ? (p * ch_per) : 0u, ch1 = ch0 + ch_per, wr_row = tid >> 4, wr_col = tid & 15u;
     u32 xr0 = tid >> 4, xc = (tid & 15u) << 2, xw = (tid & 15u) << 1, n_base = wn << 4, m_base = wm << 5;
     u64 row_bytes = u64(k >> 5) * 33ull;
     const u32 *sw0 = sm.sw[n_base + g], *sw1 = sm.sw[n_base + g + 8u];
     const u8 *sb0 = reinterpret_cast<const u8*>(sw0), *sb1 = reinterpret_cast<const u8*>(sw1);
+    u32 odd_g = ((k >> 8) & 1u) & (g & 1u);
     float acc[4][4];
 #pragma unroll
     for (u32 ti = 0u; ti < 4u; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
     for (u32 ch = ch0; ch < ch1; ch++) {
-        u64 ch_off = u64(ch) * 528ull;
+        u64 ch_off = u64(ch) * 264ull;
 #pragma unroll
-        for (u32 dr = 0u; dr < 64u; dr += 8u) {
+        for (u32 dr = 0u; dr < 64u; dr += 16u) {
             u32 nr = wr_row + dr;
+            u64 aligned = (u64(n0 + nr) * row_bytes + ch_off) & ~15ull;
             *reinterpret_cast<uint4*>(&sm.sw[nr][wr_col << 2]) =
-                (n0 + nr < n) ? fg_ld_nc4(w + u64(n0 + nr) * row_bytes + ch_off + (wr_col << 4)) : make_uint4(0u, 0u, 0u, 0u);
+                (n0 + nr < n) ? fg_ld_nc4(w + aligned + (wr_col << 4)) : make_uint4(0u, 0u, 0u, 0u);
         }
-        if (tid < 64u) *reinterpret_cast<uint4*>(&sm.sw[tid][128u]) =
-            (n0 + tid < n) ? fg_ld_nc4(w + u64(n0 + tid) * row_bytes + ch_off + 512u) : make_uint4(0u, 0u, 0u, 0u);
-        for (u32 sub = 0u; sub < 8u; sub++) {
-            u32 k_sub = (ch << 9) + (sub << 6);
+        if (tid < 64u) {
+            u64 aligned = (u64(n0 + tid) * row_bytes + ch_off) & ~15ull;
+            *reinterpret_cast<uint4*>(&sm.sw[tid][64u]) =
+                (n0 + tid < n) ? fg_ld_nc4(w + aligned + 256u) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        u32 row_shift = (odd_g ^ (ch & 1u)) << 3u;
+        for (u32 sub = 0u; sub < 4u; sub++) {
+            u32 k_sub = (ch << 8) + (sub << 6);
 #pragma unroll
             for (u32 dr = 0u; dr < 64u; dr += 16u) {
                 u32 r = xr0 + dr;
@@ -343,7 +346,7 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const trellis::x_t* x, const
             prim::block_sync();
 #pragma unroll
             for (u32 blk = 0u; blk < 2u; blk++) {
-                u32 b_off = ((sub << 1) + blk) * 33u, e0 = sb0[b_off], e1 = sb1[b_off];
+                u32 b_off = row_shift + ((sub << 1) + blk) * 33u, e0 = sb0[b_off], e1 = sb1[b_off];
                 float sc0 = __uint_as_float(e0 == 0u ? 0x00400000u : (e0 << 23));
                 float sc1 = __uint_as_float(e1 == 0u ? 0x00400000u : (e1 << 23)), tmp[4][4];
 #pragma unroll

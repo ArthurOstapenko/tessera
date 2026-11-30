@@ -305,7 +305,17 @@ fn fast_mm_selection() {
     }
     assert_eq!(mm_entry(&linear(&rows, 6144, 576), 1, "mxfp8"), None);
     assert!(mm_entry(&linear(&rows, 6144, 576), 4096, "mxfp8").is_some());
-    assert_eq!(mm_entry(&linear(&rows, 256, 64), 8, "mxfp8"), None);
+    for (k, n, rows_n, kind, entry) in [
+        (256, 64, 8, "fast_mm_mxfp8", "tessera_mm_mxfp8_r8"),
+        (2304, 512, 8, "fast_mm_mxfp8_sk", "tessera_mm_mxfp8_r8_sk"),
+        (2304, 3072, 256, "fast_mm_mxfp8", "tessera_mm_mxfp8_r64"),
+    ] {
+        assert_eq!(
+            mm_entry(&linear(&rows, k, n), rows_n, "mxfp8"),
+            Some((kind, entry, 2))
+        );
+    }
+    assert_eq!(mm_entry(&linear(&rows, 128, 64), 8, "mxfp8"), None);
     // Fused epilogues: residual, bias, SwiGLU, mul, silu, GELU, bias+residual.
     let base = linear(&rows, 4096, 12288);
     let out_ty = base.nodes[base.entries[0].outputs[0].node.0 as usize]
@@ -371,13 +381,13 @@ fn lowering_report_diagnostics() {
     assert!(!r.has_fallbacks(), "{}", r.format(10));
     assert!(r.warning("--explain-lowering").is_none());
 
-    let g_unaligned = linear(&rows, 768, 256);
+    let g_unaligned = linear(&rows, 640, 256);
     let dev_mxfp8 = Device::default().on(cuda.clone()).pinned(Pins::all(mxfp8));
     let r = explain(&g_unaligned, 0, &[(Rows, 1)], &dev_mxfp8).unwrap();
     assert!(r.has_fallbacks());
     let msg = r.format(10);
     assert!(msg.contains("fast_gemv"), "{msg}");
-    assert!(msg.contains("k=768 is not a multiple of 512"), "{msg}");
+    assert!(msg.contains("k=640 is not a multiple of 256"), "{msg}");
     let warn = r.warning("--explain-lowering").expect("warning");
     assert!(
         warn.contains("warning: lowering fell off fast path"),

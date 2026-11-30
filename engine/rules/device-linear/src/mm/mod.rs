@@ -159,7 +159,7 @@ impl MmKind {
             MmKind::Mxfp8 | MmKind::Mxfp8Split | MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit => {
                 4 * 32 * 17 * 4
             }
-            MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => (64 * 136 + 64 * 36) * 4,
+            MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => (64 * 72 + 64 * 36) * 4,
             MmKind::Int4 | MmKind::Int4Split | MmKind::Int4Wide | MmKind::Int4WideSplit => {
                 16 * 76 * 4
             }
@@ -205,7 +205,7 @@ impl MmKind {
             | MmKind::Mxfp8Wide
             | MmKind::Mxfp8WideSplit
             | MmKind::Mxfp8Tall
-            | MmKind::Mxfp8TallSplit => 512.0,
+            | MmKind::Mxfp8TallSplit => 256.0,
         }
     }
 
@@ -326,7 +326,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
 }
 
 fn mxfp8_ks(n: usize, k: usize, wide: bool, target: usize) -> usize {
-    let chunks = k / 512;
+    let chunks = k / 256;
     let nb = n / 16;
     let max_nb = if wide { 112 } else { 128 };
     if chunks <= 1 || nb >= max_nb {
@@ -346,7 +346,7 @@ fn mxfp8_tile_ks(
     mid_groups: usize,
     target: usize,
 ) -> usize {
-    let chunks = k / 512;
+    let chunks = k / 256;
     let base = n.div_ceil(tile) * m.div_ceil(tile);
     if chunks <= 1 || base >= min_groups {
         return 1;
@@ -451,22 +451,22 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         }
         MmKind::Bf16Tall | MmKind::Bf16TallSplit => {}
         MmKind::Mxfp8 | MmKind::Mxfp8Split => {
-            load.trip.bf16_flops = (2 * 2 * 16 * 8 * 512 / 128) as f64;
-            load.trip.loads = 20.5;
-            load.trip.width = 200.0 / 20.5;
-            load.trip.e4m3 = 64.0;
+            load.trip.bf16_flops = (2 * 2 * 16 * 8 * 256 / 128) as f64;
+            load.trip.loads = 10.5;
+            load.trip.width = 104.0 / 10.5;
+            load.trip.e4m3 = 32.0;
         }
         MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit => {
-            load.trip.bf16_flops = (2 * 2 * 16 * 16 * 512 / 128) as f64;
-            load.trip.loads = 36.5;
-            load.trip.width = 328.0 / 36.5;
-            load.trip.e4m3 = 64.0;
+            load.trip.bf16_flops = (2 * 2 * 16 * 16 * 256 / 128) as f64;
+            load.trip.loads = 18.5;
+            load.trip.width = 168.0 / 18.5;
+            load.trip.e4m3 = 32.0;
         }
         MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => {
-            load.trip.bf16_flops = (2 * 64 * 64 * 512 / 256) as f64;
-            load.trip.loads = 40.25;
+            load.trip.bf16_flops = (2 * 64 * 64 * 256 / 256) as f64;
+            load.trip.loads = 20.25;
             load.trip.width = 16.0;
-            load.trip.e4m3 = 256.0;
+            load.trip.e4m3 = 128.0;
         }
         MmKind::Int4 | MmKind::Int4Split => {
             load.trip.bf16_flops = (2 * 2 * 8 * 16 * 256 / 128) as f64;
@@ -804,8 +804,8 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         "bf16" => {
             return Some(Err(format!("k={k} is not a multiple of 16 for bf16")));
         }
-        "mxfp8" if n.is_multiple_of(16) && k.is_multiple_of(512) => {
-            let set = set_ks(tree, "fast_mm_mxfp8_sk", k / 512);
+        "mxfp8" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
+            let set = set_ks(tree, "fast_mm_mxfp8_sk", k / 256);
             let wide_rows = knob(tree, "fast_mm_mxfp8", "wide_rows", 8);
             let tall_rows = knob(tree, "fast_mm_mxfp8", "tall_rows", 16);
             if m <= tall_rows {
@@ -837,7 +837,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             return Some(Err(format!("n={n} is not a multiple of 16 for mxfp8")));
         }
         "mxfp8" => {
-            return Some(Err(format!("k={k} is not a multiple of 512 for mxfp8")));
+            return Some(Err(format!("k={k} is not a multiple of 256 for mxfp8")));
         }
         "int4_g32" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let chunks = k / 256;

@@ -416,7 +416,7 @@ fn mx8_site(tree: &Tree, mat: T) -> Option<MmSite> {
     if site.form.name() != "mxfp8" || site.m < knob(tree, "fast_mm_mxfp8_mx8", "min_rows", 64) {
         return None;
     }
-    let chunks = site.k / 512;
+    let chunks = site.k / 256;
     let set = set_ks(tree, "fast_mm_mxfp8_mx8_sk", chunks)
         .or_else(|| set_ks(tree, "fast_mm_mxfp8_sk", chunks));
     let min_g = knob(tree, "fast_mm_mxfp8_mx8", "min_groups", 40);

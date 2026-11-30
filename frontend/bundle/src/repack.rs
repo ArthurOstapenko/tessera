@@ -28,7 +28,7 @@ impl Repack {
     pub(crate) fn mxfp8() -> Option<Self> {
         Some(Self {
             form: named("mxfp8")?,
-            align: [16, 512],
+            align: [16, 256],
         })
     }
 

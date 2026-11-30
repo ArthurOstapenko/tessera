@@ -241,26 +241,34 @@ static __device__ __forceinline__ void mx8_load_fb(
 static __device__ __forceinline__ void mx8_load_stage(
     mx8_128_smem& sm, u32 st, u32 ch128, const u8* xq, const u8* xs, const u8* w,
     u32 m, u32 n, u32 k, u32 nblk, u64 row_bytes, u32 n0, u32 r0, u32 tid, u32 r0_t, u32 col16) {
-    u64 aligned_off = (u64(ch128) * 132ull) & ~15ull;
+    u64 ch_off = u64(ch128) * 132ull;
 #pragma unroll
     for (u32 dr = 0u; dr < 128u; dr += 32u) {
         u32 nr = r0_t + dr;
-        dl_cp16(&sm.k.sw[st][nr][col16 << 2u],
-                 w + u64(n0 + nr) * row_bytes + aligned_off + (col16 << 4u), n0 + nr < n);
+        u64 aligned = (u64(n0 + nr) * row_bytes + ch_off) & ~15ull;
+        dl_cp16(&sm.k.sw[st][nr][col16 << 2u], w + aligned + (col16 << 4u), n0 + nr < n);
     }
     if (tid < 128u) {
-        dl_cp16(&sm.k.sw[st][tid][32u], w + u64(n0 + tid) * row_bytes + aligned_off + 128u, n0 + tid < n);
+        u64 aligned = (u64(n0 + tid) * row_bytes + ch_off) & ~15ull;
+        dl_cp16(&sm.k.sw[st][tid][32u], w + aligned + 128u, n0 + tid < n);
     }
 #if defined(X_MXFP8)
     (void)xs; (void)k; (void)nblk;
+    u64 x_total = u64(m) * row_bytes;
 #pragma unroll
     for (u32 dr = 0u; dr < 128u; dr += 32u) {
         u32 mr = r0_t + dr;
-        dl_cp16(&sm.k.sx[st][mr][col16 << 2u],
-                xq + u64(r0 + mr) * row_bytes + aligned_off + (col16 << 4u), r0 + mr < m);
+        u64 aligned = (u64(r0 + mr) * row_bytes + ch_off) & ~15ull;
+        dl_cp16(&sm.k.sx[st][mr][col16 << 2u], xq + aligned + (col16 << 4u), r0 + mr < m);
     }
     if (tid < 128u) {
-        dl_cp16(&sm.k.sx[st][tid][32u], xq + u64(r0 + tid) * row_bytes + aligned_off + 128u, r0 + tid < m);
+        bool ok = r0 + tid < m;
+        u64 aligned = (u64(r0 + tid) * row_bytes + ch_off) & ~15ull;
+        if (ok && aligned + 144ull > x_total) {
+            dl_cp8(&sm.k.sx[st][tid][32u], xq + aligned + 128u, true);
+        } else {
+            dl_cp16(&sm.k.sx[st][tid][32u], xq + aligned + 128u, ok);
+        }
     }
 #else
     u32 k_off = ch128 << 7u;
@@ -284,19 +292,21 @@ static __device__ __forceinline__ void mx8_run_blk(
 #else
     const u32 (*sw_st)[36], const u32 (*sx_st)[32], const u32 sb4[8],
 #endif
-    u32 n_base, u32 m_base, u32 g, u32 t, u32 lb_row, u32 lb_half, float acc[2][8][4]) {
-    constexpr u32 B_OFF = PH * 4u + BLK * 33u;
-    constexpr u32 Q_BASE = B_OFF + 1u;
-    constexpr u32 SH = (Q_BASE & 3u) << 3u;
-    constexpr u32 W_BASE = Q_BASE >> 2u;
+    u32 n_base, u32 m_base, u32 g, u32 t, u32 odd_g, u32 lb_row, u32 lb_half, float acc[2][8][4]) {
+    constexpr u32 B_OFF0 = PH * 4u + BLK * 33u;
+    constexpr u32 Q_BASE0 = B_OFF0 + 1u;
+    constexpr u32 SH = (Q_BASE0 & 3u) << 3u;
+    constexpr u32 W_BASE0 = Q_BASE0 >> 2u;
+    u32 b_off = (PH < 2u) ? (B_OFF0 + (odd_g << 3u)) : (B_OFF0 - (odd_g << 3u));
+    u32 w_base = (PH < 2u) ? (W_BASE0 + (odd_g << 1u)) : (W_BASE0 - (odd_g << 1u));
     u32 fb[8][2], sb[8];
 #if defined(X_MXFP8)
     (void)lb_row; (void)lb_half;
 #pragma unroll
     for (u32 mi = 0u; mi < 8u; mi++) {
         const u32* sx_mr = sx_st[m_base + (mi << 3u) + g];
-        sb[mi] = u32(reinterpret_cast<const u8*>(sx_mr)[B_OFF]);
-        mx8_load_fb<SH>(sx_mr, W_BASE, t, fb[mi]);
+        sb[mi] = u32(reinterpret_cast<const u8*>(sx_mr)[b_off]);
+        mx8_load_fb<SH>(sx_mr, w_base, t, fb[mi]);
     }
 #else
     constexpr u32 S_SH = BLK << 3u;
@@ -315,14 +325,14 @@ static __device__ __forceinline__ void mx8_run_blk(
     {
         u32 nr0 = n_base + g, nr1 = nr0 + 8u;
         const u32 *sw0 = sw_st[nr0], *sw1 = sw_st[nr1];
-        sa0 = u32(reinterpret_cast<const u8*>((t & 1u) ? sw1 : sw0)[B_OFF]);
-        mx8_load_fa<SH>(sw0, sw1, W_BASE, t, fa0);
+        sa0 = u32(reinterpret_cast<const u8*>((t & 1u) ? sw1 : sw0)[b_off]);
+        mx8_load_fa<SH>(sw0, sw1, w_base, t, fa0);
     }
     {
         u32 nr0 = n_base + 16u + g, nr1 = nr0 + 8u;
         const u32 *sw0 = sw_st[nr0], *sw1 = sw_st[nr1];
-        sa1 = u32(reinterpret_cast<const u8*>((t & 1u) ? sw1 : sw0)[B_OFF]);
-        mx8_load_fa<SH>(sw0, sw1, W_BASE, t, fa1);
+        sa1 = u32(reinterpret_cast<const u8*>((t & 1u) ? sw1 : sw0)[b_off]);
+        mx8_load_fa<SH>(sw0, sw1, w_base, t, fa1);
     }
 #pragma unroll
     for (u32 mi = 0u; mi < 8u; mi++) trellis::mma_mx8(acc[0][mi], fa0, fb[mi], sa0, sb[mi]);
@@ -335,7 +345,7 @@ static __device__ __forceinline__ void mx8_phase_step(
     mx8_128_smem& sm, u32 st, u32 nxt_ch, bool has_nxt,
     const u8* xq, const u8* xs, const u8* w, u32 m, u32 n, u32 k, u32 nblk, u64 row_bytes,
     u32 n0, u32 r0, u32 tid, u32 r0_t, u32 col16,
-    u32 n_base, u32 m_base, u32 g, u32 t, u32 lb_row, u32 lb_half, float acc[2][8][4]) {
+    u32 n_base, u32 m_base, u32 g, u32 t, u32 odd_g, u32 lb_row, u32 lb_half, float acc[2][8][4]) {
     if (has_nxt) {
         mx8_load_stage(sm, st ^ 1u, nxt_ch, xq, xs, w, m, n, k, nblk, row_bytes, n0, r0, tid, r0_t, col16);
         dl_cp_wait1();
@@ -344,18 +354,18 @@ static __device__ __forceinline__ void mx8_phase_step(
     }
     prim::block_sync();
 #if defined(X_MXFP8)
-    mx8_run_blk<PH, 0u>(sm.k.sw[st], sm.k.sx[st], n_base, m_base, g, t, lb_row, lb_half, acc);
-    mx8_run_blk<PH, 1u>(sm.k.sw[st], sm.k.sx[st], n_base, m_base, g, t, lb_row, lb_half, acc);
-    mx8_run_blk<PH, 2u>(sm.k.sw[st], sm.k.sx[st], n_base, m_base, g, t, lb_row, lb_half, acc);
-    mx8_run_blk<PH, 3u>(sm.k.sw[st], sm.k.sx[st], n_base, m_base, g, t, lb_row, lb_half, acc);
+    mx8_run_blk<PH, 0u>(sm.k.sw[st], sm.k.sx[st], n_base, m_base, g, t, odd_g, lb_row, lb_half, acc);
+    mx8_run_blk<PH, 1u>(sm.k.sw[st], sm.k.sx[st], n_base, m_base, g, t, odd_g, lb_row, lb_half, acc);
+    mx8_run_blk<PH, 2u>(sm.k.sw[st], sm.k.sx[st], n_base, m_base, g, t, odd_g, lb_row, lb_half, acc);
+    mx8_run_blk<PH, 3u>(sm.k.sw[st], sm.k.sx[st], n_base, m_base, g, t, odd_g, lb_row, lb_half, acc);
 #else
     u32 sb4[8];
 #pragma unroll
     for (u32 mi = 0u; mi < 8u; mi++) sb4[mi] = sm.k.sxs[st][m_base + (mi << 3u) + g];
-    mx8_run_blk<PH, 0u>(sm.k.sw[st], sm.k.sx[st], sb4, n_base, m_base, g, t, lb_row, lb_half, acc);
-    mx8_run_blk<PH, 1u>(sm.k.sw[st], sm.k.sx[st], sb4, n_base, m_base, g, t, lb_row, lb_half, acc);
-    mx8_run_blk<PH, 2u>(sm.k.sw[st], sm.k.sx[st], sb4, n_base, m_base, g, t, lb_row, lb_half, acc);
-    mx8_run_blk<PH, 3u>(sm.k.sw[st], sm.k.sx[st], sb4, n_base, m_base, g, t, lb_row, lb_half, acc);
+    mx8_run_blk<PH, 0u>(sm.k.sw[st], sm.k.sx[st], sb4, n_base, m_base, g, t, odd_g, lb_row, lb_half, acc);
+    mx8_run_blk<PH, 1u>(sm.k.sw[st], sm.k.sx[st], sb4, n_base, m_base, g, t, odd_g, lb_row, lb_half, acc);
+    mx8_run_blk<PH, 2u>(sm.k.sw[st], sm.k.sx[st], sb4, n_base, m_base, g, t, odd_g, lb_row, lb_half, acc);
+    mx8_run_blk<PH, 3u>(sm.k.sw[st], sm.k.sx[st], sb4, n_base, m_base, g, t, odd_g, lb_row, lb_half, acc);
 #endif
     if (has_nxt) prim::block_sync();
 }
@@ -375,14 +385,15 @@ static __device__ __forceinline__ void fg_mxfp8_mx8(
     dl_swizzle(nb, mb, ob, blockIdx.y, bx, by);
     u32 n0 = bx << 7u, r0 = by << 7u;
 
-    u32 chunks = k >> 9u, ch_per = SPLIT ? (chunks / ks) : chunks;
-    u32 c5_0 = SPLIT ? (p * ch_per) : 0u, c5_1 = c5_0 + ch_per;
+    u32 chunks = k >> 8u, ch_per = SPLIT ? (chunks / ks) : chunks;
+    u32 c2_0 = SPLIT ? (p * ch_per) : 0u, c2_1 = c2_0 + ch_per;
     u32 nblk = k >> 5u;
     u64 row_bytes = u64(nblk) * 33ull;
     const u8* xq = reinterpret_cast<const u8*>(xpre);
     const u8* xs = xq + u64(m) * k;
     u32 r0_t = tid >> 3u, col16 = tid & 7u;
     u32 n_base = wn << 5u, m_base = wm << 6u;
+    u32 odd_g = ((k >> 8u) & 1u) & (g & 1u);
     u32 lb_row = ((lane >> 4u) << 3u) | (lane & 7u), lb_half = (lane >> 3u) & 1u;
 
     float acc[2][8][4];
@@ -392,17 +403,21 @@ static __device__ __forceinline__ void fg_mxfp8_mx8(
         for (u32 mi = 0u; mi < 8u; mi++)
             acc[ni][mi][0] = acc[ni][mi][1] = acc[ni][mi][2] = acc[ni][mi][3] = 0.0f;
 
-    mx8_load_stage(sm, 0u, c5_0 << 2u, xq, xs, w, m, n, k, nblk, row_bytes, n0, r0, tid, r0_t, col16);
-    for (u32 c5 = c5_0; c5 < c5_1; c5++) {
-        u32 base = c5 << 2u;
-        mx8_phase_step<0u>(sm, 0u, base + 1u, true, xq, xs, w, m, n, k, nblk, row_bytes,
-                           n0, r0, tid, r0_t, col16, n_base, m_base, g, t, lb_row, lb_half, acc);
-        mx8_phase_step<1u>(sm, 1u, base + 2u, true, xq, xs, w, m, n, k, nblk, row_bytes,
-                           n0, r0, tid, r0_t, col16, n_base, m_base, g, t, lb_row, lb_half, acc);
-        mx8_phase_step<2u>(sm, 0u, base + 3u, true, xq, xs, w, m, n, k, nblk, row_bytes,
-                           n0, r0, tid, r0_t, col16, n_base, m_base, g, t, lb_row, lb_half, acc);
-        mx8_phase_step<3u>(sm, 1u, base + 4u, c5 + 1u < c5_1, xq, xs, w, m, n, k, nblk, row_bytes,
-                           n0, r0, tid, r0_t, col16, n_base, m_base, g, t, lb_row, lb_half, acc);
+    mx8_load_stage(sm, 0u, c2_0 << 1u, xq, xs, w, m, n, k, nblk, row_bytes, n0, r0, tid, r0_t, col16);
+    for (u32 c2 = c2_0; c2 < c2_1; c2++) {
+        u32 base = c2 << 1u;
+        bool has_nxt = c2 + 1u < c2_1;
+        if ((c2 & 1u) == 0u) {
+            mx8_phase_step<0u>(sm, 0u, base + 1u, true, xq, xs, w, m, n, k, nblk, row_bytes,
+                               n0, r0, tid, r0_t, col16, n_base, m_base, g, t, odd_g, lb_row, lb_half, acc);
+            mx8_phase_step<1u>(sm, 1u, base + 2u, has_nxt, xq, xs, w, m, n, k, nblk, row_bytes,
+                               n0, r0, tid, r0_t, col16, n_base, m_base, g, t, odd_g, lb_row, lb_half, acc);
+        } else {
+            mx8_phase_step<2u>(sm, 0u, base + 1u, true, xq, xs, w, m, n, k, nblk, row_bytes,
+                               n0, r0, tid, r0_t, col16, n_base, m_base, g, t, odd_g, lb_row, lb_half, acc);
+            mx8_phase_step<3u>(sm, 1u, base + 2u, has_nxt, xq, xs, w, m, n, k, nblk, row_bytes,
+                               n0, r0, tid, r0_t, col16, n_base, m_base, g, t, odd_g, lb_row, lb_half, acc);
+        }
     }
     prim::block_sync();
     mx8_epilogue_smem<8u, SPLIT>(sm.out, acc, other, out, m, n, r0, n0, p, mode, tid, wm, n_base, g, t);

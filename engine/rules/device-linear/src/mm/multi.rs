@@ -118,7 +118,7 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
     let mut load = Load {
         threads: gx * 128,
         group: 128,
-        trips: k.k as f64 / (512.0 * k.ks as f64),
+        trips: k.k as f64 / (256.0 * k.ks as f64),
         reads,
         written: (y_elem * k.m * total_n) as f64,
         flight: 1024.0,
@@ -126,15 +126,15 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
     };
     let rows = if k.wide { 16 } else { 8 };
     load.trip.fresh = 1.0;
-    load.trip.bf16_flops = (2 * 2 * 16 * rows * 512 / 128) as f64;
+    load.trip.bf16_flops = (2 * 2 * 16 * rows * 256 / 128) as f64;
     if k.wide {
-        load.trip.loads = 36.5;
-        load.trip.width = 328.0 / 36.5;
+        load.trip.loads = 18.25;
+        load.trip.width = 164.0 / 18.25;
     } else {
-        load.trip.loads = 20.5;
-        load.trip.width = 200.0 / 20.5;
+        load.trip.loads = 10.25;
+        load.trip.width = 100.0 / 10.25;
     }
-    load.trip.e4m3 = 64.0;
+    load.trip.e4m3 = 32.0;
     Some(load)
 }
 
@@ -189,7 +189,7 @@ pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         || first.m < 2
         || first.m > 16
         || !first.n.is_multiple_of(16)
-        || !first.k.is_multiple_of(512)
+        || !first.k.is_multiple_of(256)
     {
         return None;
     }
@@ -254,7 +254,7 @@ pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ns[idx] = n;
         reads.push(w);
     }
-    let chunks = first.k / 512;
+    let chunks = first.k / 256;
     let ks = {
         let mut d = 240usize.div_ceil(total_nb).min(3).min(chunks);
         while d > 1 && !chunks.is_multiple_of(d) {

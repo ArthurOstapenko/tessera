@@ -117,18 +117,24 @@ __device__ __forceinline__ void fg_gemv_blk(const trellis::x_t* x, const u8* w, 
     u32 chunks = k >> 10;
     bool live = INT4 ? (row0 + 1u < n) : (row0 < n);
     u64 row_bytes = u64(k >> 5) * (INT4 ? 18ull : 33ull);
-    const u8* w0 = w + u64(row0) * row_bytes;
+    u64 row_off = u64(row0) * row_bytes;
+    bool align16 = (row_off & 15ull) == 0ull;
+    const u8* w0 = w + row_off;
+    const u8* w0_a = align16 ? w0 : (w0 - 8u);
     const u8* w1 = w0 + row_bytes;
     u32* sm_u32 = sm_buf[warp];
+    u32* sm_m_u32 = (!INT4 && !align16) ? (sm_u32 + 2u) : sm_u32;
     u8* sm_u8 = reinterpret_cast<u8*>(sm_u32);
+    u8* sm_m_u8 = reinterpret_cast<u8*>(sm_m_u32);
+    u32 tail_lanes = align16 ? 2u : 3u;
     float acc0 = 0.0f, acc1 = 0.0f;
     uint4 cur0, cur1, cur2;
     auto prefetch = [&](u32 ch) {
         if constexpr (!INT4) {
-            const u8* p = w0 + u64(ch) * 1056ull;
+            const u8* p = w0_a + u64(ch) * 1056ull;
             cur0 = fg_ld_nc4(p + (lane << 4));
             cur1 = fg_ld_nc4(p + 512u + (lane << 4));
-            if (lane < 2u) cur2 = fg_ld_nc4(p + 1024u + (lane << 4));
+            if (lane < tail_lanes) cur2 = fg_ld_nc4(p + 1024u + (lane << 4));
         } else {
             u64 off = u64(ch) * 576ull;
             cur0 = fg_ld_nc4(w0 + off + (lane << 4));
@@ -144,7 +150,7 @@ __device__ __forceinline__ void fg_gemv_blk(const trellis::x_t* x, const u8* w, 
             if constexpr (!INT4) {
                 *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = cur0;
                 *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2)) = cur1;
-                if (lane < 2u) *reinterpret_cast<uint4*>(sm_u32 + 256u + (lane << 2)) = cur2;
+                if (lane < tail_lanes) *reinterpret_cast<uint4*>(sm_u32 + 256u + (lane << 2)) = cur2;
             } else {
                 *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = cur0;
                 *reinterpret_cast<uint4*>(sm_u32 + 144u + (lane << 2)) = cur1;
@@ -158,7 +164,7 @@ __device__ __forceinline__ void fg_gemv_blk(const trellis::x_t* x, const u8* w, 
             for (u32 step = 0u; step < 8u; step++) {
                 uint2 xq = *reinterpret_cast<const uint2*>(x_h + (((step << 7) + (lane << 2)) >> 1));
                 if constexpr (!INT4) {
-                    acc0 = fg_mxfp8_dot(acc0, sm_u32, sm_u8, xq, step, lane);
+                    acc0 = fg_mxfp8_dot(acc0, sm_m_u32, sm_m_u8, xq, step, lane);
                 } else {
                     u32 b0 = ((step << 2) + (lane >> 3)) * 18u, b1 = 576u + b0;
                     u32 q_off = 2u + ((lane & 7u) << 1);
@@ -182,14 +188,36 @@ __device__ __forceinline__ void fg_gemv_blk(const trellis::x_t* x, const u8* w, 
         if ((k & 512u) != 0u) {
             fg_stage_chunk(x_h, x, chunks << 10, 128u);
             if (live) {
-                const u8* p = w0 + u64(chunks) * 1056ull;
+                const u8* p = w0_a + u64(chunks) * 1056ull;
                 *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = fg_ld_nc4(p + (lane << 4));
-                if (lane == 0u) *reinterpret_cast<uint4*>(sm_u32 + 128u) = fg_ld_nc4(p + 512u);
+                u32 t512 = align16 ? 1u : 2u;
+                if (lane < t512) {
+                    *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2)) = fg_ld_nc4(p + 512u + (lane << 4));
+                }
                 __syncwarp();
 #pragma unroll
                 for (u32 step = 0u; step < 4u; step++) {
                     uint2 xq = *reinterpret_cast<const uint2*>(x_h + (((step << 7) + (lane << 2)) >> 1));
-                    acc0 = fg_mxfp8_dot(acc0, sm_u32, sm_u8, xq, step, lane);
+                    acc0 = fg_mxfp8_dot(acc0, sm_m_u32, sm_m_u8, xq, step, lane);
+                }
+            }
+            if ((k & 256u) != 0u) prim::block_sync();
+        }
+        if ((k & 256u) != 0u) {
+            fg_stage_chunk(x_h, x, (chunks << 10) + (k & 512u), 64u);
+            if (live) {
+                const u8* p = w0_a + u64(chunks) * 1056ull + ((k & 512u) ? 528ull : 0ull);
+                if (align16) {
+                    if (lane < 16u) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = fg_ld_nc4(p + (lane << 4));
+                    if (lane == 0u) *reinterpret_cast<uint2*>(sm_u32 + 64u) = fg_ld_nc2(p + 256u);
+                } else {
+                    if (lane < 17u) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = fg_ld_nc4(p + (lane << 4));
+                }
+                __syncwarp();
+#pragma unroll
+                for (u32 step = 0u; step < 2u; step++) {
+                    uint2 xq = *reinterpret_cast<const uint2*>(x_h + (((step << 7) + (lane << 2)) >> 1));
+                    acc0 = fg_mxfp8_dot(acc0, sm_m_u32, sm_m_u8, xq, step, lane);
                 }
             }
         }

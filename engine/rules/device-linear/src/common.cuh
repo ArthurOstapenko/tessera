@@ -10,12 +10,20 @@ static __device__ __forceinline__ void dl_cp16(void* smem, const void* gmem, boo
     if (pred) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(gmem));
     else *reinterpret_cast<uint4*>(smem) = make_uint4(0u, 0u, 0u, 0u);
 }
+static __device__ __forceinline__ void dl_cp8(void* smem, const void* gmem, bool pred) {
+    u32 dst = static_cast<u32>(__cvta_generic_to_shared(smem));
+    if (pred) asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(dst), "l"(gmem));
+    else *reinterpret_cast<uint2*>(smem) = make_uint2(0u, 0u);
+}
 static __device__ __forceinline__ void dl_cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 static __device__ __forceinline__ void dl_cp_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
 static __device__ __forceinline__ void dl_cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
 #else
 static __device__ __forceinline__ void dl_cp16(void* smem, const void* gmem, bool pred) {
     *reinterpret_cast<uint4*>(smem) = pred ? *reinterpret_cast<const uint4*>(gmem) : make_uint4(0u, 0u, 0u, 0u);
+}
+static __device__ __forceinline__ void dl_cp8(void* smem, const void* gmem, bool pred) {
+    *reinterpret_cast<uint2*>(smem) = pred ? *reinterpret_cast<const uint2*>(gmem) : make_uint2(0u, 0u);
 }
 static __device__ __forceinline__ void dl_cp_commit() {}
 static __device__ __forceinline__ void dl_cp_wait1() {}
@@ -118,6 +126,12 @@ static __device__ __forceinline__ uint4 fg_ld_nc4(const void* p) {
     u32 d[4];
     trellis::ld_nc_v4(static_cast<const u8*>(p), d);
     return make_uint4(d[0], d[1], d[2], d[3]);
+}
+
+static __device__ __forceinline__ uint2 fg_ld_nc2(const void* p) {
+    uint2 v;
+    asm("ld.global.nc.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
 }
 
 static __device__ __forceinline__ u64 fg_evict_pol() {
