@@ -3,6 +3,7 @@
 mod attend;
 mod conv;
 mod cpu;
+mod cuda_conv;
 mod delta;
 mod dflash_conv;
 pub mod flash;

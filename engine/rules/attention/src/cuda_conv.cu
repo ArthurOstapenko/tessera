@@ -1,0 +1,379 @@
+// Vectorized CUDA ragged causal convolution span kernels.
+
+#include <tessera/1/core>
+
+using namespace tessera;
+
+#if defined(TESSERA_CUDA)
+
+namespace {
+
+constexpr u32 CC_THREADS = 128u;
+constexpr u32 CC_RTILE = 16u;
+constexpr u32 CC_MAX_HIST = 16u;
+
+TESSERA_FN float4 cc_f4_zero() {
+    return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+TESSERA_FN float4 cc_ld_f4(const float* p) {
+    return *reinterpret_cast<const float4*>(p);
+}
+
+TESSERA_FN void cc_st_f4(float* p, float4 v) {
+    *reinterpret_cast<float4*>(p) = v;
+}
+
+template <bool W_BF16>
+TESSERA_FN float cc_ld_w(const u8* w, u64 off) {
+    if constexpr (W_BF16) {
+        return prim::from_bf16(reinterpret_cast<const u16*>(w)[off]);
+    }
+    return reinterpret_cast<const float*>(w)[off];
+}
+
+// Loads 4 channels x 4 taps transposed into tap-major float4s.
+template <bool W_BF16>
+TESSERA_FN void cc_ld_w4(const u8* w, u64 c_off, float4& w0, float4& w1, float4& w2, float4& w3) {
+    if constexpr (W_BF16) {
+        const u32* p = reinterpret_cast<const u32*>(w + (c_off << 3u));
+        uint4 a = *reinterpret_cast<const uint4*>(p);
+        uint4 b = *reinterpret_cast<const uint4*>(p + 4u);
+        auto lo = [](u32 u) { return __uint_as_float(u << 16u); };
+        auto hi = [](u32 u) { return __uint_as_float(u & 0xffff0000u); };
+        w0 = make_float4(lo(a.x), lo(a.z), lo(b.x), lo(b.z));
+        w1 = make_float4(hi(a.x), hi(a.z), hi(b.x), hi(b.z));
+        w2 = make_float4(lo(a.y), lo(a.w), lo(b.y), lo(b.w));
+        w3 = make_float4(hi(a.y), hi(a.w), hi(b.y), hi(b.w));
+    } else {
+        const float* p = reinterpret_cast<const float*>(w) + (c_off << 2u);
+        float4 r0 = cc_ld_f4(p);
+        float4 r1 = cc_ld_f4(p + 4u);
+        float4 r2 = cc_ld_f4(p + 8u);
+        float4 r3 = cc_ld_f4(p + 12u);
+        w0 = make_float4(r0.x, r1.x, r2.x, r3.x);
+        w1 = make_float4(r0.y, r1.y, r2.y, r3.y);
+        w2 = make_float4(r0.z, r1.z, r2.z, r3.z);
+        w3 = make_float4(r0.w, r1.w, r2.w, r3.w);
+    }
+}
+
+TESSERA_FN float4 cc_fma4(float4 a, float4 b, float4 c) {
+    return make_float4(
+        fmaf(a.x, b.x, c.x), fmaf(a.y, b.y, c.y), fmaf(a.z, b.z, c.z), fmaf(a.w, b.w, c.w));
+}
+
+TESSERA_FN float4 cc_post4(
+    float4 sum, const float* x, const float* res, u64 row_off, float scale, u32 post) {
+    if (post == 0u) return sum;
+    float4 xv = cc_ld_f4(x + row_off);
+    sum = make_float4(
+        (xv.x + sum.x) * scale,
+        (xv.y + sum.y) * scale,
+        (xv.z + sum.z) * scale,
+        (xv.w + sum.w) * scale);
+    if (post == 2u) {
+        float4 rv = cc_ld_f4(res + row_off);
+        sum = make_float4(sum.x + rv.x, sum.y + rv.y, sum.z + rv.z, sum.w + rv.w);
+    }
+    return sum;
+}
+
+// Resolves lag sources for one row into shared memory.
+TESSERA_FN void cc_resolve_row(
+    const u32* slots,
+    const u32* positions,
+    u32 r,
+    u32 hist_len,
+    int lag[CC_MAX_HIST + 1u],
+    u32& taps_row,
+    u32& out_slot) {
+    u32 s = slots[r];
+    out_slot = s;
+    for (u32 l = 0u; l <= hist_len; l++) {
+        lag[l] = -1;
+    }
+    u32 m = 0u;
+    u32 have = 0u;
+    u32 cand = 0u;
+    u32 cpos = 0u;
+    u32 fresh = 0u;
+    taps_row = r;
+    for (u32 back = 0u; back <= r; back++) {
+        u32 i = r - back;
+        if (slots[i] == s) {
+            u32 p = positions[i];
+            if (!have) {
+                have = 1u;
+                cand = i;
+                cpos = p;
+            } else if (p == cpos) {
+                cand = i;
+            } else {
+                lag[m] = int(cand);
+                if (m == 0u) taps_row = cand;
+                if (cpos == 0u || m == hist_len) {
+                    fresh = 1u;
+                    have = 0u;
+                    break;
+                }
+                m++;
+                cand = i;
+                cpos = p;
+            }
+        }
+    }
+    if (have) {
+        lag[m] = int(cand);
+        if (m == 0u) taps_row = cand;
+        if (cpos == 0u || m == hist_len) fresh = 1u;
+    }
+    if (!fresh) {
+        for (u32 l = m + 1u; l <= hist_len; l++) {
+            lag[l] = -2 - int(hist_len + m - l);
+        }
+    }
+}
+
+// Updates per-slot kept history after output phase finishes.
+TESSERA_FN void cc_state_body(
+    const float* x,
+    const u32* slots,
+    const u32* positions,
+    const float* state,
+    float* keep,
+    u32 rows,
+    u32 seqs,
+    u32 width,
+    u32 hist_len,
+    int sm_st[CC_MAX_HIST + 1u],
+    u32& sm_have) {
+    u32 c_blocks = (width + 511u) >> 9u;
+    u32 cb = blockIdx.x % c_blocks;
+    u32 s = blockIdx.x / c_blocks;
+    if (s >= seqs) return;
+
+    u32 tid = threadIdx.x;
+    if (tid == 0u) {
+        for (u32 l = 0u; l <= hist_len; l++) {
+            sm_st[l] = -1;
+        }
+        u32 m = 1u;
+        u32 have = 0u;
+        u32 cand = 0u;
+        u32 cpos = 0u;
+        u32 fresh = 0u;
+        for (u32 back = 0u; back < rows; back++) {
+            u32 i = rows - 1u - back;
+            if (slots[i] == s) {
+                u32 p = positions[i];
+                if (!have) {
+                    have = 1u;
+                    cand = i;
+                    cpos = p;
+                } else if (p == cpos) {
+                    cand = i;
+                } else {
+                    sm_st[m] = int(cand);
+                    if (cpos == 0u || m == hist_len) {
+                        fresh = 1u;
+                        have = 0u;
+                        break;
+                    }
+                    m++;
+                    cand = i;
+                    cpos = p;
+                }
+            }
+        }
+        if (have) {
+            sm_st[m] = int(cand);
+            if (cpos == 0u || m == hist_len) fresh = 1u;
+        }
+        u32 touched = (have != 0u || m > 1u || fresh != 0u) ? 1u : 0u;
+        if (touched && !fresh) {
+            for (u32 l = m + 1u; l <= hist_len; l++) {
+                sm_st[l] = -2 - int(hist_len + m - l);
+            }
+        }
+        sm_have = touched;
+    }
+    prim::block_sync();
+
+    u32 c = (cb * CC_THREADS + tid) << 2u;
+    if (!sm_have || c >= width) return;
+
+    u64 base = (u64(s) * hist_len) * width + c;
+    for (u32 k = 0u; k < hist_len; k++) {
+        int idx = sm_st[hist_len - k];
+        float4 v;
+        if (idx >= 0) {
+            v = cc_ld_f4(x + u64(idx) * width + c);
+        } else if (idx <= -2) {
+            v = cc_ld_f4(state + base + u64(-2 - idx) * width);
+        } else {
+            v = cc_f4_zero();
+        }
+        cc_st_f4(keep + base + u64(k) * width, v);
+    }
+}
+
+template <bool W_BF16, bool DYNAMIC>
+TESSERA_FN void cc_span_body(
+    const float* x,
+    const u8* w,
+    const u32* slots,
+    const u32* positions,
+    const float* res,
+    const float* state,
+    float* out,
+    float* keep,
+    float scale,
+    u32 rows,
+    u32 seqs,
+    u32 width,
+    u32 taps,
+    u32 dilation,
+    u32 post,
+    u32 phase) {
+    __shared__ int sm_lag[CC_RTILE][CC_MAX_HIST + 1u];
+    __shared__ u32 sm_trow[CC_RTILE];
+    __shared__ u32 sm_slot[CC_RTILE];
+    __shared__ u32 sm_flag;
+
+    u32 hist_len = (taps - 1u) * dilation;
+    if (phase != 0u) {
+        cc_state_body(x, slots, positions, state, keep, rows, seqs, width, hist_len,
+                      sm_lag[0], sm_flag);
+        return;
+    }
+
+    u32 c_blocks = (width + 511u) >> 9u;
+    u32 cb = blockIdx.x % c_blocks;
+    u32 rb = blockIdx.x / c_blocks;
+    u32 r0 = rb * CC_RTILE;
+    if (r0 >= rows) return;
+    u32 rn = (rows - r0 < CC_RTILE) ? (rows - r0) : CC_RTILE;
+    u32 tid = threadIdx.x;
+    u32 c = (cb * CC_THREADS + tid) << 2u;
+
+    if (tid == 0u) {
+        u32 ok = 0u;
+        if (r0 >= hist_len) {
+            u32 p0 = positions[r0];
+            if (p0 >= hist_len) {
+                u32 s0 = slots[r0];
+                u32 base_r = r0 - hist_len;
+                u32 base_p = p0 - hist_len;
+                bool clean_prev =
+                    (base_r == 0u) || (slots[base_r - 1u] == s0 && positions[base_r - 1u] != base_p);
+                ok = clean_prev ? 1u : 0u;
+                for (u32 k = 0u; ok != 0u && k < rn + hist_len; k++) {
+                    if (slots[base_r + k] != s0 || positions[base_r + k] != base_p + k) {
+                        ok = 0u;
+                        break;
+                    }
+                }
+            }
+        }
+        sm_flag = ok;
+    }
+    prim::block_sync();
+
+    bool contig = (sm_flag != 0u);
+    if (!contig && tid < rn) {
+        cc_resolve_row(
+            slots, positions, r0 + tid, hist_len, sm_lag[tid], sm_trow[tid], sm_slot[tid]);
+    }
+    prim::block_sync();
+
+    if (c >= width) return;
+
+    if (contig && taps == 4u && dilation == 1u) {
+        float4 w0, w1, w2, w3;
+        if constexpr (!DYNAMIC) {
+            cc_ld_w4<W_BF16>(w, u64(c), w0, w1, w2, w3);
+        }
+        float4 h0 = cc_ld_f4(x + u64(r0 - 3u) * width + c);
+        float4 h1 = cc_ld_f4(x + u64(r0 - 2u) * width + c);
+        float4 h2 = cc_ld_f4(x + u64(r0 - 1u) * width + c);
+        for (u32 rt = 0u; rt < rn; rt++) {
+            u64 row_off = u64(r0 + rt) * width + c;
+            float4 cur = cc_ld_f4(x + row_off);
+            if constexpr (DYNAMIC) {
+                cc_ld_w4<W_BF16>(w, row_off, w0, w1, w2, w3);
+            }
+            float4 sum = cc_fma4(h0, w0, cc_f4_zero());
+            sum = cc_fma4(h1, w1, sum);
+            sum = cc_fma4(h2, w2, sum);
+            sum = cc_fma4(cur, w3, sum);
+            if (post != 0u) {
+                sum = make_float4(
+                    (cur.x + sum.x) * scale,
+                    (cur.y + sum.y) * scale,
+                    (cur.z + sum.z) * scale,
+                    (cur.w + sum.w) * scale);
+                if (post == 2u) {
+                    float4 rv = cc_ld_f4(res + row_off);
+                    sum = make_float4(sum.x + rv.x, sum.y + rv.y, sum.z + rv.z, sum.w + rv.w);
+                }
+            }
+            cc_st_f4(out + row_off, sum);
+            h0 = h1;
+            h1 = h2;
+            h2 = cur;
+        }
+        return;
+    }
+
+    for (u32 rt = 0u; rt < rn; rt++) {
+        u32 r = r0 + rt;
+        u64 row_off = u64(r) * width + c;
+        u64 wc_base = DYNAMIC ? (u64(contig ? r : sm_trow[rt]) * width + c) : u64(c);
+        u32 s = contig ? 0u : sm_slot[rt];
+        float4 sum = cc_f4_zero();
+        for (u32 j = 0u; j < taps; j++) {
+            u32 l = (taps - 1u - j) * dilation;
+            float4 xv;
+            if (contig) {
+                xv = cc_ld_f4(x + u64(r - l) * width + c);
+            } else {
+                int idx = sm_lag[rt][l];
+                if (idx >= 0) {
+                    xv = cc_ld_f4(x + u64(idx) * width + c);
+                } else if (idx <= -2) {
+                    u32 st_k = u32(-2 - idx);
+                    xv = cc_ld_f4(state + (u64(s) * hist_len + st_k) * width + c);
+                } else {
+                    xv = cc_f4_zero();
+                }
+            }
+            float4 wv = make_float4(
+                cc_ld_w<W_BF16>(w, (wc_base + 0u) * taps + j),
+                cc_ld_w<W_BF16>(w, (wc_base + 1u) * taps + j),
+                cc_ld_w<W_BF16>(w, (wc_base + 2u) * taps + j),
+                cc_ld_w<W_BF16>(w, (wc_base + 3u) * taps + j));
+            sum = cc_fma4(xv, wv, sum);
+        }
+        cc_st_f4(out + row_off, cc_post4(sum, x, res, row_off, scale, post));
+    }
+}
+
+}  // namespace
+
+#define CUDA_CONV_SPAN_ENTRY(NAME, W_BF16, DYNAMIC)                                                \
+extern "C" __global__ __launch_bounds__(128, 4) void NAME(                                         \
+    const float* x, const u8* w, const u32* slots, const u32* positions, const float* res,         \
+    const float* state, float* out, float* keep, float scale, u32 rows, u32 seqs, u32 width,       \
+    u32 taps, u32 dilation, u32 post, u32 phase) {                                                 \
+    cc_span_body<W_BF16, DYNAMIC>(                                                                 \
+        x, w, slots, positions, res, state, out, keep, scale, rows, seqs, width, taps, dilation,   \
+        post, phase);                                                                              \
+}
+
+CUDA_CONV_SPAN_ENTRY(cuda_conv_span_f32_s, false, false)
+CUDA_CONV_SPAN_ENTRY(cuda_conv_span_bf16_s, true, false)
+CUDA_CONV_SPAN_ENTRY(cuda_conv_span_f32_d, false, true)
+CUDA_CONV_SPAN_ENTRY(cuda_conv_span_bf16_d, true, true)
+
+#endif

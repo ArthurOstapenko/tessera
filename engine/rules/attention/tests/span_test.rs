@@ -3,12 +3,14 @@
 use tessera_attention as _;
 use tessera_kernels as _;
 
+use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
-use tessera_graph::{DType, Dim, DimExpr, Graph, TensorType};
+use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::{Device, Limits, Platform, lower};
+use tessera_lower::form::BF16_FORM;
+use tessera_lower::{Device, Limits, Pins, Platform, lower};
 use tessera_run::{Run, open};
-use tessera_run_device::testing::host;
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
@@ -18,10 +20,21 @@ const WIDTH: usize = 6;
 
 /// Ragged conv graph: plain, skip, residual, or self.
 fn graph(taps: u64, dilation: u32, dynamic: bool, post: u8) -> Graph {
+    graph_with(WIDTH as u64, taps, dilation, dynamic, post, false)
+}
+
+fn graph_with(
+    width: u64,
+    taps: u64,
+    dilation: u32,
+    dynamic: bool,
+    post: u8,
+    weight_w: bool,
+) -> Graph {
     let dims = vec![
         Dim::bounded(Seqs, 4),
         Dim::bounded(Rows, 128),
-        Dim::fixed(Hidden, WIDTH as u64),
+        Dim::fixed(Hidden, width),
     ];
     let m = Model::new(dims);
     let port = |role, shape: Vec<DimExpr>, dtype| Port {
@@ -33,20 +46,41 @@ fn graph(taps: u64, dilation: u32, dynamic: bool, post: u8) -> Graph {
     if dynamic {
         w_shape.insert(0, rows.clone());
     }
-    let base = [
-        port(Role::Tokens, vec![rows.clone(), Hidden.into()], DType::F32),
-        port(Role::Tokens, w_shape, DType::F32),
-        port(Role::Slots, vec![rows.clone()], DType::U32),
-        port(Role::Positions, vec![rows.clone()], DType::U32),
-    ];
-    let (x, w, slots, positions, res) = if post == 2 {
-        let res_p = port(Role::Tokens, vec![rows, Hidden.into()], DType::F32);
-        let [a, b, c, d] = base;
-        let [x, w, s, p, r] = m.entry(EntryKind::Step, [a, b, c, d, res_p]);
-        (x, w, s, p, Some(r))
+    let (x, w, slots, positions, res) = if weight_w {
+        let w = m.weight(
+            &[PathSeg::Field("w".into())],
+            TensorType::new(w_shape, DType::F32),
+        );
+        let base = [
+            port(Role::Tokens, vec![rows.clone(), Hidden.into()], DType::F32),
+            port(Role::Slots, vec![rows.clone()], DType::U32),
+            port(Role::Positions, vec![rows.clone()], DType::U32),
+        ];
+        if post == 2 {
+            let res_p = port(Role::Tokens, vec![rows, Hidden.into()], DType::F32);
+            let [a, b, c] = base;
+            let [x, s, p, r] = m.entry(EntryKind::Step, [a, b, c, res_p]);
+            (x, w, s, p, Some(r))
+        } else {
+            let [x, s, p] = m.entry(EntryKind::Step, base);
+            (x, w, s, p, None)
+        }
     } else {
-        let [x, w, s, p] = m.entry(EntryKind::Step, base);
-        (x, w, s, p, None)
+        let base = [
+            port(Role::Tokens, vec![rows.clone(), Hidden.into()], DType::F32),
+            port(Role::Tokens, w_shape, DType::F32),
+            port(Role::Slots, vec![rows.clone()], DType::U32),
+            port(Role::Positions, vec![rows.clone()], DType::U32),
+        ];
+        if post == 2 {
+            let res_p = port(Role::Tokens, vec![rows, Hidden.into()], DType::F32);
+            let [a, b, c, d] = base;
+            let [x, w, s, p, r] = m.entry(EntryKind::Step, [a, b, c, d, res_p]);
+            (x, w, s, p, Some(r))
+        } else {
+            let [x, w, s, p] = m.entry(EntryKind::Step, base);
+            (x, w, s, p, None)
+        }
     };
     let hist = (taps - 1) * dilation as u64;
     let state = TensorType::new(vec![Seqs.into(), hist.into(), Hidden.into()], DType::F32);
@@ -71,13 +105,23 @@ fn noise(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
 
 /// Feeds for rows of (slot, position).
 fn feeds(at: &[(u32, u32)], taps: usize, dynamic: bool, draws: &mut Noise) -> Vec<Tensor> {
+    feeds_with(at, WIDTH, taps, dynamic, draws)
+}
+
+fn feeds_with(
+    at: &[(u32, u32)],
+    width: usize,
+    taps: usize,
+    dynamic: bool,
+    draws: &mut Noise,
+) -> Vec<Tensor> {
     let n = at.len();
     let w_shape = match dynamic {
-        true => vec![n, WIDTH, taps],
-        false => vec![WIDTH, taps],
+        true => vec![n, width, taps],
+        false => vec![width, taps],
     };
     vec![
-        noise(vec![n, WIDTH], draws),
+        noise(vec![n, width], draws),
         noise(w_shape, draws),
         Tensor::u32(vec![n], at.iter().map(|r| r.0).collect()),
         Tensor::u32(vec![n], at.iter().map(|r| r.1).collect()),
@@ -234,5 +278,115 @@ fn fused_sconv_matches() {
             .filter(|s| matches!(s.kernel.name(), "conv_rows" | "conv_span"))
             .count();
         assert_eq!(convs, 1, "rows={rows}: self-residual ran conv {convs}x");
+    }
+}
+
+#[test]
+fn cuda_conv_selection() {
+    let cuda = Platform {
+        backend: "cuda".into(),
+        arch: "sm_120".into(),
+        units: 170,
+        bandwidth: 1792e9,
+        ..Platform::assumed(Limits::assumed())
+    };
+    let dev = Device::guess(&host()).on(cuda);
+    let dev_bf16 = dev.clone().pinned(Pins::all(BF16_FORM));
+    for (width, dynamic, post, weight_w, d, want) in [
+        (1024u64, false, 1u8, false, &dev, "conv_span_cuda"),
+        (2304, false, 2, true, &dev_bf16, "conv_span_cuda_bf16"),
+        (1024, true, 1, false, &dev, "conv_span_cuda"),
+    ] {
+        let g = graph_with(width, 4, 1, dynamic, post, weight_w);
+        let plan = lower(&g, 0, &sizes(64), d).unwrap();
+        assert!(
+            plan.steps.iter().any(|s| s.kernel.name() == want),
+            "width={width} dyn={dynamic} post={post}: got {:?}",
+            plan.steps
+                .iter()
+                .map(|s| s.kernel.name())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn cuda_conv_parity() {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let width = 64usize;
+    let cases = [
+        (4u64, 1u32, false, 0u8, false),
+        (4, 1, false, 2, true),
+        (4, 1, true, 1, false),
+        (3, 2, true, 1, false),
+        (5, 3, false, 2, true),
+    ];
+    for (taps, dilation, dynamic, post, w_bf16) in cases {
+        let g = graph_with(width as u64, taps, dilation, dynamic, post, w_bf16);
+        let base_dev = Device::guess(&settings);
+        let dev = if w_bf16 {
+            base_dev.pinned(Pins::all(BF16_FORM))
+        } else {
+            base_dev
+        };
+        let want_name = if w_bf16 {
+            "conv_span_cuda_bf16"
+        } else {
+            "conv_span_cuda"
+        };
+        let mut draws = Noise(0xC001_0000 ^ (taps << 8) ^ u64::from(post));
+        let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
+        let static_w = w_bf16.then(|| {
+            let raw = noise(vec![width, taps as usize], &mut draws);
+            Tensor::f32(
+                vec![width, taps as usize],
+                BF16_FORM.roundtrip(raw.floats().unwrap()),
+            )
+        });
+        let mut batches = launches();
+        batches.push([run_of(0, 0, 13), vec![(0, 12)], run_of(0, 13, 20)].concat());
+        batches.push([run_of(0, 1, 12), vec![(1, 0), (0, 12)], run_of(0, 13, 20)].concat());
+        for (bi, at) in batches.iter().enumerate() {
+            let mut inputs = feeds_with(at, width, taps as usize, dynamic, &mut draws);
+            if w_bf16 {
+                inputs.remove(1);
+            }
+            if post == 2 {
+                inputs.push(noise(vec![at.len(), width], &mut draws));
+            }
+            let weights = static_w.as_slice();
+            let want = run_kept(&g, weights, &mut store, 0, &inputs).unwrap();
+            let plan = lower(&g, 0, &sizes(at.len()), &dev).unwrap();
+            assert!(
+                plan.steps.iter().any(|s| s.kernel.name() == want_name),
+                "batch={bi}: expected {want_name}"
+            );
+            let r = match runner.as_mut() {
+                Some(r) => {
+                    r.replan(&plan).unwrap();
+                    r
+                }
+                None => {
+                    let mut r = open(plan, &settings).unwrap();
+                    if let Some(w) = &static_w {
+                        r.load(0, w.view()).unwrap();
+                    }
+                    runner.insert(r)
+                }
+            };
+            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+            let got = r.run(&views).unwrap().remove(0);
+            let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+            let tol = if w_bf16 { 1e-2 } else { 1e-4 };
+            assert!(
+                off <= tol,
+                "batch={bi} taps={taps} dil={dilation} dyn={dynamic} post={post} bf16={w_bf16}: off={off:e}"
+            );
+        }
     }
 }

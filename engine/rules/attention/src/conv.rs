@@ -423,11 +423,11 @@ fn rows_commit(k: &ConvRows) -> Option<KernelRef> {
 }
 
 /// A fused conv site: node, post mode, scale, residual.
-struct Site {
-    conv: T,
-    post: u8,
-    scale: f32,
-    res: Option<T>,
+pub(crate) struct Site {
+    pub(crate) conv: T,
+    pub(crate) post: u8,
+    pub(crate) scale: f32,
+    pub(crate) res: Option<T>,
 }
 
 /// Unpacks `(x + conv(x)) * scale` on a stateful conv.
@@ -459,7 +459,7 @@ fn scaled_conv(tree: &Tree, at: T) -> Option<(T, f32)> {
 }
 
 /// Matches plain conv, scaled skip conv, or residual add.
-fn match_site(tree: &Tree, at: T) -> Option<Site> {
+pub(crate) fn match_site(tree: &Tree, at: T) -> Option<Site> {
     let node = tree.node(at);
     if matches!(node.term, Term::Op(Op::Conv(_))) {
         return Some(Site {
