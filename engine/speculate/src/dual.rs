@@ -4,8 +4,10 @@ use crate::mtp_draft::{MtpDrafter, draft_mtp, flush_mtp};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{SpecReq, run_speculate, spec_entry};
 use crate::speculate::{Drafter, SpecStats};
+use std::sync::Arc;
 use switch::{DWELL, SWITCHES};
 use tessera_engine_comm::{Reader, Writer};
+use tessera_engine_hooks::adaptive::{Mode, ModeState, ModeTokens};
 use tessera_engine_hooks::{Error, Event, Hooks, TapsBuf, TapsIn};
 
 mod switch;
@@ -31,7 +33,10 @@ pub struct DualSelector {
     since: usize,
     mtp_streak: usize,
     dflash_streak: usize,
+    probe_gap: usize,
     probe: Option<PendingProbe>,
+    tokens: Arc<ModeTokens>,
+    mode: ModeState,
 }
 
 impl DualSelector {
@@ -41,15 +46,29 @@ impl DualSelector {
             dflash,
             mtp,
             dwell: 8,
-            margin: 0.15,
-            probe_every: 4,
+            margin: 0.08,
+            probe_every: 8,
             switch: DWELL,
             use_mtp: false,
             since: 0,
             mtp_streak: 0,
             dflash_streak: 0,
+            probe_gap: 8,
             probe: None,
+            tokens: Arc::new(ModeTokens::default()),
+            mode: ModeState::default(),
         }
+    }
+
+    /// Configures tokenizer markers for code and tool mode tracking.
+    pub fn with_mode_tokens(mut self, tokens: ModeTokens) -> Self {
+        self.tokens = Arc::new(tokens);
+        self
+    }
+
+    pub(crate) fn with_shared_tokens(mut self, tokens: Arc<ModeTokens>) -> Self {
+        self.tokens = tokens;
+        self
     }
 
     /// Sets minimum rounds on one drafter before switching.
@@ -67,6 +86,7 @@ impl DualSelector {
     /// Sets rounds between cross-drafter probe launches.
     pub fn with_probe(mut self, probe_every: usize) -> Self {
         self.probe_every = probe_every;
+        self.probe_gap = probe_every;
         self
     }
 
@@ -75,9 +95,27 @@ impl DualSelector {
         let mut fresh = Self::new(self.dflash.fresh(), self.mtp.fresh())
             .with_dwell(self.dwell)
             .with_margin(self.margin)
-            .with_probe(self.probe_every);
+            .with_probe(self.probe_every)
+            .with_shared_tokens(Arc::clone(&self.tokens));
         fresh.switch = self.switch;
         fresh
+    }
+
+    /// Advances output mode state across committed tokens.
+    pub fn scan_tokens(&mut self, committed: &[u32]) {
+        let prev = self.mode.mode();
+        self.mode.scan(&self.tokens, committed);
+        if prev == Mode::Prose && self.mode.mode() != Mode::Prose {
+            self.probe_gap = self.probe_every;
+        }
+    }
+
+    pub(super) fn active_margin(&self) -> f64 {
+        if !self.use_mtp && self.mode.mode() != Mode::Prose {
+            self.margin.max(0.15)
+        } else {
+            self.margin
+        }
     }
 
     /// Whether the selector currently favors MTP over DFlash.
@@ -101,6 +139,8 @@ impl DualSelector {
             if switched {
                 self.use_mtp = true;
                 self.since = 0;
+                self.mtp_streak = 0;
+                self.probe_gap = self.probe_every;
                 self.probe = None;
             }
             self.since += 1;
@@ -111,7 +151,10 @@ impl DualSelector {
         if switched {
             self.use_mtp = want_mtp;
             self.since = 0;
-            if !want_mtp {
+            if want_mtp {
+                self.mtp_streak = 0;
+                self.probe_gap = self.probe_every;
+            } else {
                 self.probe = None;
             }
         }
@@ -124,8 +167,13 @@ impl DualSelector {
         if !can_dflash || self.probe_every == 0 || self.probe.is_some() {
             return false;
         }
+        let gap = self.probe_gap.max(self.probe_every);
         self.mtp_streak += 1;
-        self.mtp_streak.is_multiple_of(self.probe_every)
+        if self.mtp_streak >= gap {
+            self.mtp_streak = 0;
+            return true;
+        }
+        false
     }
 
     /// Whether this DFlash round should catch up and score MTP.
@@ -133,8 +181,20 @@ impl DualSelector {
         if self.probe_every == 0 {
             return false;
         }
+        let mk = self.mtp.max_k();
+        let mtp_ceil =
+            (1.0 + mk as f64) / (self.mtp.cost.verify_ms(1 + mk) + self.mtp.cost.draft_ms(mk));
+        let (_, rd) = self.rates();
+        if rd * (1.0 + self.active_margin()) >= mtp_ceil {
+            return false;
+        }
         self.dflash_streak += 1;
-        self.dflash_streak.is_multiple_of(self.probe_every)
+        let cadence = if self.since <= self.dwell {
+            self.probe_every.min(2)
+        } else {
+            self.probe_every.min(4)
+        };
+        self.dflash_streak.is_multiple_of(cadence)
     }
 
     /// Records DFlash probe drafts and log-probs for upcoming commits.
@@ -204,14 +264,25 @@ impl DualSelector {
             } else {
                 let k_obs = (p.matched + 1).min(p.drafts.len());
                 self.dflash.observe(k_obs, p.matched, p.lp.as_deref());
+                self.update_probe_gap();
                 return;
             }
         }
         if p.matched >= p.drafts.len() {
             self.dflash
                 .observe(p.drafts.len(), p.matched, p.lp.as_deref());
+            self.update_probe_gap();
         } else {
             self.probe = Some(p);
+        }
+    }
+
+    fn update_probe_gap(&mut self) {
+        let (rm, rd) = self.rates();
+        if rd > rm * (1.0 + self.margin) {
+            self.probe_gap = self.probe_every;
+        } else {
+            self.probe_gap = (self.probe_gap * 2).min(self.probe_every * 4);
         }
     }
 }
@@ -298,10 +369,13 @@ pub(crate) struct DualState {
 
 impl DualState {
     pub(crate) fn new(
-        selector: DualSelector,
+        mut selector: DualSelector,
         (d_base, d_ctx_pos, d_pending): (usize, usize, Vec<f32>),
         (m_start, m_tokens, m_taps): (u32, Vec<u32>, Vec<f32>),
     ) -> Self {
+        if let Some(&anchor) = m_tokens.last() {
+            selector.scan_tokens(&[anchor]);
+        }
         Self {
             selector,
             d_base,
@@ -512,6 +586,7 @@ impl DualState {
                 );
             }
         }
+        self.selector.scan_tokens(committed);
         self.m_tokens.extend_from_slice(committed);
     }
 
@@ -581,7 +656,10 @@ spec_entry!(
     DualSpeculate<'a>,
     DualSelector,
     selector,
-    |s, target, req, sel, emit| run_dual_req(target, s.dflash, s.mtp, s.depth, req, sel, emit)
+    |s, target, req, sel, emit| {
+        let sel = sel.with_shared_tokens(Arc::clone(&s.selector.tokens));
+        run_dual_req(target, s.dflash, s.mtp, s.depth, req, sel, emit)
+    }
 );
 
 fn run_dual_req(

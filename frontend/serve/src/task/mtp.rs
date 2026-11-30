@@ -1,8 +1,8 @@
 //! MTP drafting, given `--mtp`. DFlash joins when `--draft` is given.
 
 use super::draft::{
-    ADAPTIVE, DraftLinks, SPEC_LEN, SpecBatch, SpecRun, begin, drive_batch, front, open_drafter,
-    open_target, serve, spec_len, split_links,
+    ADAPTIVE, DraftLinks, SPEC_LEN, SpecBatch, SpecRun, begin, drive_batch, fine_conf, front,
+    mode_tokens, open_drafter, open_target, serve, spec_len, split_links,
 };
 use super::generate::check_lowering;
 use super::{Entry, Flag, Load, Pick, phase};
@@ -187,11 +187,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     } else {
         CostModel::mtp()
     };
-    let mut sl = spec_len(load, depth, cost, true);
-    if sl.is_adaptive() {
-        let levels: Vec<usize> = (1..=sl.max_k()).collect();
-        sl = sl.with_levels(&levels).with_conf_prior().with_allow_zero();
-    }
+    let sl = fine_conf(spec_len(load, depth, cost, true));
     let mut spec = spec.with_spec_len(sl);
     serve(load, &settings, generate, "mtp", &mut spec)?;
     let _ = engine.dismiss();
@@ -274,10 +270,15 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         o.slots,
     );
     check_lowering(o, &mut engine, Some(dflash_block.min(16)))?;
-    let d_sl = spec_len(load, dflash_block - 1, CostModel::dual_dflash(), false);
-    let m_sl = spec_len(load, depth, CostModel::dual_mtp(), true);
-    let selector = DualSelector::new(d_sl, m_sl);
     let generate = front(load, b.mode, &engine, target)?;
+    let d_sl = fine_conf(spec_len(
+        load,
+        dflash_block - 1,
+        CostModel::dual_dflash(),
+        false,
+    ));
+    let m_sl = spec_len(load, depth, CostModel::dual_mtp(), true);
+    let selector = DualSelector::new(d_sl, m_sl).with_mode_tokens(mode_tokens(&generate));
     if o.slots > 1 {
         let batch = BatchMtp::new_dual(&mut engine, &mut drafter, &mut mtp, depth, selector)
             .map_err(|e| e.to_string())?;

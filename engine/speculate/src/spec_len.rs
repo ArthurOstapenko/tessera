@@ -103,9 +103,9 @@ impl CostModel {
     /// Default GB10 DFlash cost inside dual-drafter mode.
     pub const fn dual_dflash() -> Self {
         Self {
-            base_ms: 44.0,
-            per_row_ms: 8.0,
-            draft_round_ms: 6.7,
+            base_ms: 43.0,
+            per_row_ms: 5.3,
+            draft_round_ms: 5.7,
             draft_each_ms: 0.0,
         }
     }
@@ -113,10 +113,10 @@ impl CostModel {
     /// Default GB10 MTP cost inside dual-drafter mode.
     pub const fn dual_mtp() -> Self {
         Self {
-            base_ms: 44.0,
-            per_row_ms: 8.0,
-            draft_round_ms: 4.0,
-            draft_each_ms: 2.0,
+            base_ms: 43.0,
+            per_row_ms: 5.3,
+            draft_round_ms: 1.6,
+            draft_each_ms: 1.2,
         }
     }
 

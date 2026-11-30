@@ -293,7 +293,7 @@ pub(super) fn drive_batch(
 }
 
 /// Collects backtick and tool-call marker tokens for adaptive mode tracking.
-fn mode_tokens(generate: &Generate) -> ModeTokens {
+pub(super) fn mode_tokens(generate: &Generate) -> ModeTokens {
     let tok = &generate.tokenizer;
     let mut backticks = HashMap::new();
     for id in tok.matching(|t| t.contains('`')) {
@@ -352,6 +352,15 @@ fn serve_batch(
     Ok(())
 }
 
+/// Enables per-length levels, confidence priors, and zero-draft fallback.
+pub(super) fn fine_conf(sl: SpecLen) -> SpecLen {
+    if !sl.is_adaptive() {
+        return sl;
+    }
+    let levels: Vec<usize> = (1..=sl.max_k()).collect();
+    sl.with_levels(&levels).with_conf_prior().with_allow_zero()
+}
+
 /// Loads a target and DFlash drafter, then answers requests.
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
@@ -382,7 +391,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let kv_on = attach_kv(o, &settings, &mut engine)?;
     check_lowering(o, &mut engine, Some((o.slots * pair.block).min(16)))?;
     let generate = front(load, b.mode, &engine, target)?;
-    let sl = spec_len(load, pair.block - 1, CostModel::dflash(), false);
+    let sl = fine_conf(spec_len(load, pair.block - 1, CostModel::dflash(), false));
     if o.slots > 1 {
         return serve_batch(load, &mut engine, &mut drafter, generate, sl, kv_on);
     }
