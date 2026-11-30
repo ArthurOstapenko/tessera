@@ -464,7 +464,10 @@ impl Engine {
                 .map_or(Backed::Own, Backed::Follow);
             opened = open(&mut self.runner, by)?;
         }
-        Ok(opened != HostPool::None)
+        // Wait for follower ranks to finish pinning and verify agreement.
+        let ok = u8::from(opened != HostPool::None);
+        let ready = control.exchange(&[ok]).map_err(tessera_run::Error::from)?;
+        Ok(ready.iter().all(|p| p.first().copied() == Some(1)))
     }
 
     /// Attaches a tiered KV store from `cfg`.

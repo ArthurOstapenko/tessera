@@ -201,7 +201,35 @@ fn host_tier_ratio() {
     let mut recipe = Recipe::default();
     super::generate::apply_host_tier(&opts, &cuda, &g, &mut recipe, false);
     let (kv_vram, cap) = recipe.index_rows.expect("host tier split set");
-    assert_eq!(cap, 655_360);
+    assert_eq!(cap, 1_048_576);
     assert_eq!(kv_vram, (262_144 * (kv_w + idx_w) - cap * idx_w) / kv_w);
-    assert!(kv_vram > 174_784, "got kv_vram={kv_vram}");
+    assert!(kv_vram >= 131_072, "got kv_vram={kv_vram}");
+
+    // Explicit large RAM scales past 2.5x within VRAM budget.
+    let fp8 = tessera_engine::form::named("fp8").unwrap();
+    let big = Options {
+        slots: 32,
+        kv_stores: vec!["ram:,size=500G".into()],
+        max_batch_rows: Some(2048),
+        ..opts
+    };
+    let mut r_big = Recipe::default();
+    r_big.pins = r_big.pins.kept(fp8);
+    super::generate::apply_host_tier(&big, &cuda, &g, &mut r_big, false);
+    let (kv_b, cap_b) = r_big.index_rows.expect("explicit ram split");
+    assert_eq!(cap_b, (262_144 * (kv_w + idx_w) - 16_384 * kv_w) / idx_w);
+    assert_eq!(kv_b, 16_384);
+    assert!(kv_b * kv_w + cap_b * idx_w <= 262_144 * (kv_w + idx_w));
+
+    // Smaller explicit RAM caps index rows within the budget.
+    let small_mb = (500_000 * kv_w).div_ceil(1 << 20);
+    let small = Options {
+        kv_stores: vec![format!("ram:,size={small_mb}M")],
+        ..big
+    };
+    let mut r_small = Recipe::default();
+    r_small.pins = r_small.pins.kept(fp8);
+    super::generate::apply_host_tier(&small, &cuda, &g, &mut r_small, false);
+    let (kv_s, cap_s) = r_small.index_rows.expect("small ram split");
+    assert!(cap_s < cap_b && cap_s >= 262_144 && kv_s > kv_b);
 }

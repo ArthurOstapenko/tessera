@@ -60,6 +60,24 @@ pub(super) fn wants_host_tier(o: &Options, settings: &Settings, multi_plain: boo
     })
 }
 
+/// Default discrete-GPU host RAM tier cap when `--kv-store` is omitted.
+const DEFAULT_RAM_CAP: u64 = 64u64 << 30;
+
+/// Explicit single-tier RAM capacity from `--kv-store`, if given.
+fn explicit_ram_bytes(o: &Options) -> Option<u64> {
+    if o.kv_stores.is_empty() {
+        return None;
+    }
+    let cfg = KvConfig::parse_all(&o.kv_stores, o.kv_keep).ok()?;
+    if cfg.disabled || cfg.tiers.len() != 1 {
+        return None;
+    }
+    match cfg.tiers[0].store {
+        tessera_engine::kv::StoreKind::Ram { bytes } => Some(bytes),
+        _ => None,
+    }
+}
+
 /// Splits KV and index VRAM using graph row widths.
 pub(super) fn apply_host_tier(
     o: &Options,
@@ -82,13 +100,35 @@ pub(super) fn apply_host_tier(
     if kv_w == 0 || idx_w == 0 {
         return;
     }
-    let cap = full.min(tokens.saturating_mul(5) / 2);
     let total_w = kv_w.saturating_add(idx_w);
-    let kv_vram = tokens
-        .saturating_mul(total_w)
-        .saturating_sub(cap.saturating_mul(idx_w))
-        / kv_w;
-    let kv_vram = kv_vram.max(tokens / 2).min(tokens);
+    let budget_w = tokens.saturating_mul(total_w);
+    let explicit_ram = explicit_ram_bytes(o);
+    let min_kv = match explicit_ram {
+        Some(_) => o
+            .max_batch_rows
+            .unwrap_or(4096)
+            .saturating_mul(8)
+            .max(o.slots.saturating_mul(512))
+            .max(16_384)
+            .min(tokens / 2)
+            .max(256),
+        None => (tokens / 2).max(256),
+    };
+    let vram_cap = budget_w.saturating_sub(min_kv.saturating_mul(kv_w)) / idx_w;
+    let ram_bytes = explicit_ram.unwrap_or(DEFAULT_RAM_CAP);
+    let row_bytes = recipe.pins.kept.bytes(kv_w).max(1) as u64;
+    let ram_cap = (ram_bytes / row_bytes).min(usize::MAX as u64) as usize;
+    // Lowering sizes dense index buffers to at least `max_model_len`.
+    let cap = full
+        .min(vram_cap)
+        .min(ram_cap)
+        .max(o.max_model_len)
+        .min(full);
+    if cap <= tokens {
+        return;
+    }
+    let kv_vram = budget_w.saturating_sub(cap.saturating_mul(idx_w)) / kv_w;
+    let kv_vram = kv_vram.max(min_kv).min(tokens);
     recipe.share_index(kv_vram, cap);
 }
 
@@ -111,7 +151,7 @@ pub(super) fn resolve_kv(
     let [total, avail] = tessera_engine::sizer::host();
     let floor = (8u64 << 30).min(total / 4);
     let ranks = eng.rank_count().max(1) as u64;
-    let bytes = (avail.saturating_sub(floor) / (2 * ranks)).min(64u64 << 30);
+    let bytes = (avail.saturating_sub(floor) / (2 * ranks)).min(DEFAULT_RAM_CAP);
     if bytes < (256u64 << 20) {
         return Ok(None);
     }
