@@ -443,3 +443,75 @@ pub(crate) fn propose_mm_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_mm_site(tree, at, mx8_site)?;
     Some(draft_mx8(site, epi))
 }
+
+pub(super) fn mxfp8_small_load(load: &mut Load, kind: MmKind, ks: usize, m: usize, n: usize) {
+    if kind.is_fused_split() {
+        let sk_bytes = (4 * ks * m * n) as f64;
+        load.reads.push(sk_bytes);
+        load.written += sk_bytes;
+    }
+    load.flight = 16.0;
+    load.trip.e4m3 = 32.0;
+    if matches!(kind, MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit) {
+        load.trip.held = 96.0;
+        load.trip.bf16_flops = (2 * 2 * 16 * 16 * 256 / 128) as f64;
+        load.trip.loads = 18.5;
+        load.trip.width = 168.0 / 18.5;
+    } else {
+        load.trip.held = 80.0;
+        load.trip.bf16_flops = (2 * 2 * 16 * 8 * 256 / 128) as f64;
+        load.trip.loads = 10.5;
+        load.trip.width = 104.0 / 10.5;
+    }
+}
+
+fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
+    let mut site = mm_site(tree, mat)?;
+    let tall_rows = knob(tree, "fast_mm_mxfp8", "tall_rows", 16).min(16);
+    if site.form.name() != "mxfp8"
+        || site.m > tall_rows
+        || set_ks(tree, "fast_mm_mxfp8_sk", site.k / 256).is_some()
+    {
+        return None;
+    }
+    let chunks = site.k / 256;
+    let nb = site.n / 16;
+    if chunks <= 1 || nb >= 384 {
+        return None;
+    }
+    let cap = if nb >= 128 { 4 } else { 12 }.min(chunks);
+    let ks = pick_divisor(chunks, 576usize.div_ceil(nb).clamp(1, cap), cap);
+    if ks <= site.ks {
+        return None;
+    }
+    let wide_rows = knob(tree, "fast_mm_mxfp8", "wide_rows", 8);
+    let kind = if site.m > wide_rows {
+        MmKind::Mxfp8WideSplit
+    } else {
+        MmKind::Mxfp8Split
+    };
+    site.kind = kind;
+    site.ks = ks;
+    site.min_blocks = kind
+        .min_knob()
+        .and_then(|(rule, name)| tree.knobs.get(rule, name))
+        .map(|v| v as u32);
+    site.reduce_min_blocks = tree
+        .knobs
+        .get(kind.name(), "reduce_min_blocks")
+        .map(|v| v as u32);
+    Some(site)
+}
+
+pub(crate) fn propose_mm_mxfp8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (site, epi) = match_cuda_site(tree, at, mxfp8_wide_site)?;
+    let code = epilogue::code(epi.mode);
+    if matches!(site.kind, MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit)
+        && (matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD) || has_bias2(epi.mode))
+    {
+        return None;
+    }
+    Some(site.draft(epi))
+}
+
+crate::cuda_rule!("fast_mm_mxfp8_wide", propose_mm_mxfp8_wide);

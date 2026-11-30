@@ -31,7 +31,7 @@ tessera_device::device_module!(pub(crate) mx8_source, mx8_source_with = Cuda("mx
 tessera_device::device_module!(pub(crate) hip_source = Rocm("linear.kernel", LINEAR, crate::LOCAL));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum MmKind {
+pub(super) enum MmKind {
     Bf16,
     Bf16Split,
     Bf16SplitK,
@@ -385,7 +385,7 @@ struct FastMm {
     ks: usize,
     mode: u32,
     min_blocks: Option<u32>,
-    kind: MmKind,
+    pub(super) kind: MmKind,
     x_bf16: bool,
     y_bf16: bool,
     o_bf16: bool,
@@ -419,7 +419,8 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     let passes = if k.x_bf16 { 1 } else { 2 };
     let mut reads = vec![k.form.bytes(k.n * k.k) as f64, (x_elem * k.m * k.k) as f64];
     push_epi_reads(&mut reads, k.mode, k.o_bf16, k.m, k.n);
-    let out_mult = if k.kind.is_fused_split() { 1 } else { k.ks };
+    let fused_sk = k.kind.is_fused_split();
+    let out_mult = if fused_sk { 1 } else { k.ks };
     let mut load = Load {
         threads: groups * threads,
         group: threads,
@@ -449,17 +450,8 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
                 load.trip.width = 16.0;
             }
         }
-        MmKind::Mxfp8 | MmKind::Mxfp8Split => {
-            load.trip.bf16_flops = (2 * 2 * 16 * 8 * 256 / 128) as f64;
-            load.trip.loads = 10.5;
-            load.trip.width = 104.0 / 10.5;
-            load.trip.e4m3 = 32.0;
-        }
-        MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit => {
-            load.trip.bf16_flops = (2 * 2 * 16 * 16 * 256 / 128) as f64;
-            load.trip.loads = 18.5;
-            load.trip.width = 168.0 / 18.5;
-            load.trip.e4m3 = 32.0;
+        MmKind::Mxfp8 | MmKind::Mxfp8Split | MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit => {
+            mx8::mxfp8_small_load(&mut load, k.kind, k.ks, k.m, k.n);
         }
         MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => {
             load.trip.bf16_flops = (2 * 64 * 64 * 256 / 256) as f64;
@@ -670,7 +662,7 @@ pub(super) struct MmSite {
     pub(super) n: usize,
     pub(super) k: usize,
     pub(super) ks: usize,
-    kind: MmKind,
+    pub(super) kind: MmKind,
     pub(super) min_blocks: Option<u32>,
     pub(super) prep_min_blocks: Option<u32>,
     pub(super) reduce_min_blocks: Option<u32>,
@@ -716,7 +708,7 @@ impl MmSite {
         Draft::new(red, reads, self.m * self.n)
     }
 
-    fn draft(self, epi: Epi) -> Vec<Draft> {
+    pub(super) fn draft(self, epi: Epi) -> Vec<Draft> {
         let ks = if self.kind.is_split() { self.ks } else { 1 };
         let fused = self.kind.is_fused_split();
         let direct = ks == 1 || fused;

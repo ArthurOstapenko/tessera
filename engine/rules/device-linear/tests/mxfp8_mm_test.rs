@@ -133,8 +133,22 @@ fn cuda_mxfp8_mm_parity() {
         (2304, 10256, 32, 0, false, false, "tessera_mm_mxfp8_r64"),
         (2304, 3072, 129, 0, false, false, "tessera_mm_mxfp8_prep"),
         (768, 512, 129, 0, true, true, "tessera_mm_mxfp8_prep"),
+        (2304, 3072, 8, 0, true, false, "tessera_mm_mxfp8_r8_sk:wide"),
+        (
+            3072,
+            2304,
+            16,
+            0,
+            true,
+            false,
+            "tessera_mm_mxfp8_r16_sk:wide",
+        ),
     ];
-    for &(k, n, m, mode, x_bf16, y_bf16, want_entry) in cases {
+    for &(k, n, m, mode, x_bf16, y_bf16, want_spec) in cases {
+        let (want_entry, wide) = match want_spec.strip_suffix(":wide") {
+            Some(e) => (e, true),
+            None => (want_spec, false),
+        };
         let base_g = mxfp8_graph(&rows, k, n, mode, false);
         let g = mxfp8_graph(&rows, k, n, mode, x_bf16);
         let mut pins = Pins::all(form);
@@ -146,6 +160,10 @@ fn cuda_mxfp8_mm_parity() {
             dev = dev.favoring("fast_gemv");
         } else if want_entry == "tessera_mm_mxfp8_prep" {
             dev = dev.favoring("fast_mm_mx8");
+        } else if wide {
+            dev = dev.favoring("fast_mm_mxfp8_wide");
+        } else {
+            dev = dev.favoring("fast_mm");
         }
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
@@ -376,5 +394,84 @@ fn cuda_mxfp8_multi_k2304() {
     for i in 0..3 {
         let cos = cosine_f32(got[i].floats().unwrap(), want[i].floats().unwrap());
         assert!(cos >= 0.995, "mxfp8 multi sk k=2304 out={i}: cos={cos}");
+    }
+}
+
+#[test]
+fn mxfp8_wide_sm_split() {
+    let rows = [Dim::bounded(Rows, 64)];
+    let form = named("mxfp8").expect("mxfp8 form");
+    let limits = Limits {
+        group_bytes: 48 * 1024,
+        ..Limits::assumed()
+    };
+    let spark = Platform {
+        backend: "cuda".into(),
+        name: "NVIDIA GB10".into(),
+        arch: "sm_121".into(),
+        units: 48,
+        bandwidth: 273e9,
+        ..Platform::host(limits)
+    };
+    let rtx5090 = Platform {
+        backend: "cuda".into(),
+        name: "NVIDIA GeForce RTX 5090".into(),
+        arch: "sm_120".into(),
+        units: 170,
+        bandwidth: 1792e9,
+        ..Platform::host(limits)
+    };
+    let pick = |plat: &Platform, m: u64, n: u64, k: u64| -> (&'static str, usize) {
+        let dev = Device::default().on(plat.clone()).pinned(Pins::all(form));
+        let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).expect("lowers");
+        let step = &plan.steps[0];
+        let Source::Fixed { entry, .. } = step.kernel.source() else {
+            panic!("fixed source");
+        };
+        let grid = match step.kernel.shape() {
+            Some(tessera_lower::Shape::Grid { across, down, .. }) => across * down,
+            _ => 0,
+        };
+        (entry, grid)
+    };
+    for (m, n, k, spark_want, wide_want) in [
+        (
+            8,
+            3072,
+            2304,
+            ("tessera_mm_mxfp8_r8", 192),
+            ("tessera_mm_mxfp8_r8_sk", 576),
+        ),
+        (
+            8,
+            2304,
+            3072,
+            ("tessera_mm_mxfp8_r8", 144),
+            ("tessera_mm_mxfp8_r8_sk", 576),
+        ),
+        (
+            8,
+            1024,
+            2304,
+            ("tessera_mm_mxfp8_r8_sk", 192),
+            ("tessera_mm_mxfp8_r8_sk", 576),
+        ),
+        (
+            16,
+            3072,
+            2304,
+            ("tessera_mm_mxfp8_r16", 192),
+            ("tessera_mm_mxfp8_r16_sk", 576),
+        ),
+        (
+            16,
+            2304,
+            3072,
+            ("tessera_mm_mxfp8_r16", 144),
+            ("tessera_mm_mxfp8_r16_sk", 576),
+        ),
+    ] {
+        assert_eq!(pick(&spark, m, n, k), spark_want);
+        assert_eq!(pick(&rtx5090, m, n, k), wide_want);
     }
 }
