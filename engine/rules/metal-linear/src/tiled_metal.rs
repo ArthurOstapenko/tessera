@@ -39,7 +39,7 @@ const SMALL_GATE_K_TILE: usize = 128;
 const CAT_RMS_MIN_ROWS: usize = 512;
 const THIN_MIN_ROWS: usize = 16;
 const THIN_MAX_W_BYTES: usize = 64;
-pub(crate) const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+pub(crate) const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("tiled_metal.metal");
 const GATE2_SMALL_SOURCE: &str = include_str!("gate2_small.metal");
 

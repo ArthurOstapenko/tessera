@@ -11,7 +11,7 @@ const BN_16: usize = 32;
 const BN: usize = 64;
 const BK: usize = 32;
 const STRIDE: usize = 36;
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("mm_metal.metal");
 /// Low default guess so Metal prefers native prefill matmul.
 const GUESS: f64 = 1.0e-12;

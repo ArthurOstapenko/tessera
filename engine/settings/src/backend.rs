@@ -82,6 +82,14 @@ impl Backend {
     /// In the order `ByBackend` holds them.
     pub const ALL: &'static [Backend] = &[Backend::Metal, Backend::Cuda, Backend::Rocm];
 
+    pub const fn others(self) -> &'static [Self] {
+        match self {
+            Self::Metal => &[Self::Cuda, Self::Rocm],
+            Self::Cuda => &[Self::Metal, Self::Rocm],
+            Self::Rocm => &[Self::Metal, Self::Cuda],
+        }
+    }
+
     pub fn name(self) -> &'static str {
         FACTS[self].name
     }

@@ -9,8 +9,7 @@ static REQUIRED: LazyLock<Option<Backend>> = LazyLock::new(|| {
     let name = std::env::var("TESSERA_REQUIRE_GPU")
         .ok()
         .filter(|n| !n.is_empty())?;
-    let all = [Backend::Metal, Backend::Cuda, Backend::Rocm];
-    let found = all.into_iter().find(|b| b.to_string() == name);
+    let found = Backend::named(&name);
     assert!(
         found.is_some(),
         "TESSERA_REQUIRE_GPU={name} names no backend"

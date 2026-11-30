@@ -11,7 +11,7 @@ use tessera_lower::{
 const THREADS: usize = 256;
 const BQ: usize = 16;
 const BK: usize = 32;
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("attn_metal.metal");
 /// Low default guess so Metal prefers native attention kernels.
 const GUESS: f64 = 1.0e-12;

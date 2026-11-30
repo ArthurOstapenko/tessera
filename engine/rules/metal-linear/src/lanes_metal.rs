@@ -9,7 +9,7 @@ use tessera_lower::kernels::finish;
 use tessera_lower::{Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
 
 /// Backends this rule skips (Metal / portable GPU only).
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+const LACKS: &[Backend] = Backend::Metal.others();
 
 /// Maximum rows handled per launch.
 const MAX_ROWS: usize = 8;

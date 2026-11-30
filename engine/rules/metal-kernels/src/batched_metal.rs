@@ -10,7 +10,7 @@ const METAL_THREADS: usize = 128;
 const METAL_TILE_ROWS: usize = 8;
 const METAL_MMA_MIN_ROWS: usize = 16;
 const METAL_MMA_TILE: usize = 32;
-const METAL_LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+const METAL_LACKS: &[Backend] = Backend::Metal.others();
 const METAL_SOURCE: &str = include_str!("batched_metal.metal");
 
 const DEC_ENTRIES: [&str; 8] = [

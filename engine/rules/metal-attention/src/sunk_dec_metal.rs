@@ -8,7 +8,7 @@ use tessera_lower::Backend;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
 
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+const LACKS: &[Backend] = Backend::Metal.others();
 const WIDTH: usize = 128;
 const PART_STRIDE: usize = WIDTH + 4;
 const MIN_ROWS: usize = 1;

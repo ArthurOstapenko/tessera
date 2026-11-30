@@ -14,7 +14,7 @@ const SPLIT_K_MIN_BLOCKS: usize = 8;
 const SPLIT_K_MAX_TILES: usize = 96;
 const SPLIT_K_GOAL_TGS: usize = 512;
 const SPLIT_K_MAX: usize = 8;
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("block_metal.metal");
 const GUESS: f64 = 1.0e-13;
 

@@ -504,7 +504,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let Some(files) = &self.overrides else {
             return;
         };
-        let can_mark = Dialect::of(D::BACKEND) != Dialect::Metal;
+        let can_mark = Dialect::of(D::BACKEND) == Dialect::Cuda;
         for (i, kernel) in self.kernels.iter_mut().enumerate() {
             let entry = &self.entries[self.uses[i]].0;
             *kernel = files.kernel(entry).unwrap_or(&self.planned[i]).clone();
@@ -707,7 +707,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn marks(&mut self, step: usize) -> Result<Option<Marks>, Error> {
         self.check_ready()?;
-        if Dialect::of(D::BACKEND) == Dialect::Metal {
+        if Dialect::of(D::BACKEND) != Dialect::Cuda {
             return Ok(None);
         }
         if self.resident[step] {

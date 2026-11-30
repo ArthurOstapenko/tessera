@@ -5,7 +5,7 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::sites;
 use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
 
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("argmax_metal.metal");
 const SMALL_MAX_WIDTH: usize = 2048;
 const SMALL_MAX_K: usize = 32;

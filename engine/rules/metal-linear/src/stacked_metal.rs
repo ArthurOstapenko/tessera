@@ -6,7 +6,7 @@ use tessera_lower::Backend;
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree};
 
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+const LACKS: &[Backend] = Backend::Metal.others();
 
 fn act_fmt(form: &dyn Stored) -> Option<usize> {
     tessera_lower::form::metal_code(form, false)

@@ -8,7 +8,7 @@ use tessera_lower::form::F32_FORM;
 use tessera_lower::{Backend, Shape};
 
 /// The tiles are tuned for Metal's matrix unit.
-pub const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+pub const LACKS: &[Backend] = Backend::Metal.others();
 
 /// Seconds per multiply-add, until measured.
 pub const GUESS: f64 = 1e-12;

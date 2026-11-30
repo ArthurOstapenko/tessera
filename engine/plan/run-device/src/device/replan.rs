@@ -243,7 +243,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .iter()
             .map(|s| s.kernel.resident().is_some())
             .collect();
-        let can_mark = tessera_codegen::Dialect::of(D::BACKEND) != tessera_codegen::Dialect::Metal;
+        let can_mark = tessera_codegen::Dialect::of(D::BACKEND) == tessera_codegen::Dialect::Cuda;
         let n = plan.steps.len();
         let (mut kernels, mut waits) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let (mut ids, mut planned_marked) = (Vec::with_capacity(n), Vec::with_capacity(n));

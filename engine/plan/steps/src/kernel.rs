@@ -209,7 +209,7 @@ impl Needs {
             group_bytes,
             group_threads,
             compiler: true,
-            lacks: &[Backend::Cuda, Backend::Rocm],
+            lacks: Backend::Metal.others(),
             ..Needs::default()
         }
     }

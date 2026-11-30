@@ -11,7 +11,7 @@ const TAPS: usize = 9;
 const TILE: usize = 32;
 const THREADS: usize = 128;
 const SMEM: usize = 2 * TILE * 36 * 4;
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+const LACKS: &[Backend] = Backend::Metal.others();
 
 fn act_fmt(form: &dyn Stored) -> Option<usize> {
     tessera_lower::form::metal_code(form, false)

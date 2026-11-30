@@ -17,11 +17,7 @@ use tessera_trace::Norm;
 
 /// Each table row's compiler targets on `backend`, as platforms.
 fn platforms(backend: Backend) -> Vec<Platform> {
-    let name = match backend {
-        Backend::Cuda => "cuda",
-        Backend::Rocm => "rocm",
-        Backend::Metal => "metal",
-    };
+    let name = backend.name();
     let mut out = Vec::new();
     for row in rows().iter().filter(|r| backend_of(r) == name) {
         for target in &row.check {

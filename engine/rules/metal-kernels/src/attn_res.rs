@@ -16,7 +16,7 @@ static PORT: Port = Port {
         group_threads,
         compiler: true,
         msl_bfloat: true,
-        lacks: &[Backend::Cuda, Backend::Rocm],
+        lacks: Backend::Metal.others(),
         ..Needs::default()
     },
     text: || ATTN_RES.text,

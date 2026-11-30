@@ -12,7 +12,7 @@ use tessera_mem::trellis::{parse_form, parse_mix_form};
 
 const BLOCK: usize = 128;
 const THREADS: usize = 256;
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = concat!(
     include_str!("trellis_metal.metal"),
     "\n",

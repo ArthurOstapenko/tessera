@@ -27,12 +27,10 @@ pub use tessera_gpukit::backend::Backend;
 pub(crate) use layout::EDITION;
 
 /// Non-CUDA backends skipped by CUDA-only rules.
-pub const CUDA_LACKS: &[tessera_lower::Backend] =
-    &[tessera_lower::Backend::Metal, tessera_lower::Backend::Rocm];
+pub const CUDA_LACKS: &[tessera_lower::Backend] = Backend::Cuda.others();
 
 /// Non-ROCm backends skipped by ROCm-only rules.
-pub const ROCM_LACKS: &[tessera_lower::Backend] =
-    &[tessera_lower::Backend::Metal, tessera_lower::Backend::Cuda];
+pub const ROCM_LACKS: &[tessera_lower::Backend] = Backend::Rocm.others();
 #[doc(hidden)]
 pub use tessera_lower as __lower;
 

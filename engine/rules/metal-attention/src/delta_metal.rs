@@ -10,7 +10,7 @@ use tessera_lower::{Draft, Source, T, Tree};
 const DM_THREADS: usize = 128;
 const DM_DEC_THREADS: usize = 256;
 const MAX_TAPS: usize = 16;
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("delta_metal.metal");
 /// Low default guess so Metal prefers native recurrence kernels.
 const GUESS: f64 = 1.0e-13;

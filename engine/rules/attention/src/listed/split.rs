@@ -5,7 +5,7 @@ use tessera_lower::form::F32_FORM;
 use tessera_lower::{Backend, GUESS};
 
 /// The split is tuned for Metal's many small cores.
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+const LACKS: &[Backend] = Backend::Metal.others();
 
 /// More rows go to the tiled kernel.
 const MAX_ROWS: usize = 16;

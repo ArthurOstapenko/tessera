@@ -9,7 +9,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tre
 const THREADS: usize = 128;
 const COLS_PER_TG: usize = 16;
 const BLOCK: usize = 32;
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("moe_metal.metal");
 /// Low default guess so Metal prefers coalesced MoE matmul.
 const GUESS: f64 = 1.0e-12;
