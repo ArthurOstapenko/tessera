@@ -2,11 +2,15 @@ name: Cancel on failure
 description: >
   Cancels the whole run. A merge group job calls it as its last step when
   it fails, so the success job reports at once and the queue drops the
-  group without waiting for the slowest jobs. The job needs actions: write.
+  group without waiting for the slowest jobs. The cancel also marks the
+  failing job as cancelled, so an error annotation names it first.
+  The job needs actions: write.
 runs:
   using: composite
   steps:
     - shell: sh
       env:
         GH_TOKEN: ${{ github.token }}
-      run: gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY"
+      run: |
+        echo "::error title=$GITHUB_JOB failed::$GITHUB_JOB failed. It cancels the run, so every job shows as cancelled. Read the log of $GITHUB_JOB for the cause."
+        gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY"
