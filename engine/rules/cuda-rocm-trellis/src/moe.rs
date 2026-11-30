@@ -17,7 +17,7 @@ const SMEM: usize = 4096 * 4;
 const PF_SMEM: usize = SMEM + 128;
 const PREP_SMEM: usize = SMEM + 512;
 const PREP2_SMEM: usize = 2 * SMEM + 512;
-const GROUP_SMEM: usize = 2048 * 4;
+const GROUP_SMEM: usize = 2064 * 4;
 
 const PTR_XSLOT1: u32 = 8;
 const PTR_TILE_OUT: u32 = 16;
@@ -929,7 +929,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let min_rows = tree
         .knobs
         .get("picked_trellis", "group_min_rows")
-        .unwrap_or_else(|| (site.count / 2).max(32));
+        .unwrap_or(32);
     let grouped = site.rows > site.repeat && site.rows >= min_rows;
     let bm = grouped.then(|| {
         if site.rows >= site.count * 12 {

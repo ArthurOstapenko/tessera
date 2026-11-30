@@ -427,7 +427,9 @@ extern "C" __global__ __launch_bounds__(256, PTR_GEN_MIN_BLOCKS) void ptr_gen(
 extern "C" __global__ __launch_bounds__(256) void ptr_group(
     const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
     __shared__ u32 sh[2048];
-    u32 tid = threadIdx.x, buckets = count + 1u, max_tiles = min(rows, (rows / bm) + buckets);
+    __shared__ u32 wc_tot[8], wt_tot[8];
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 buckets = count + 1u, max_tiles = min(rows, (rows / bm) + buckets);
     u32* tiles = meta + 1u;
     u32* order = tiles + 3u * max_tiles;
     u32* counts = (buckets <= 1024u) ? sh : (order + rows);
@@ -439,11 +441,10 @@ extern "C" __global__ __launch_bounds__(256) void ptr_group(
         atomicAdd(counts + ((raw >= first && raw - first < count) ? (raw - first) : count), 1u);
     }
     prim::block_sync();
-    if (buckets <= 256u) {
-        u32* wc_tot = sh + 512u;
-        u32* wt_tot = sh + 520u;
-        u32 warp = tid >> 5u, lane = tid & 31u;
-        u32 c = (tid < buckets) ? counts[tid] : 0u;
+    u32 c_carry = 0u, t_carry = 0u;
+    for (u32 base = 0u; base < buckets; base += 256u) {
+        u32 b = base + tid;
+        u32 c = (b < buckets) ? counts[b] : 0u;
         u32 nt_b = (c > 0u) ? ((c + bm - 1u) / bm) : 0u;
         u32 c_sc = c, t_sc = nt_b;
 #pragma unroll
@@ -466,32 +467,23 @@ extern "C" __global__ __launch_bounds__(256) void ptr_group(
             if (lane < 8u) { wc_tot[lane] = vc; wt_tot[lane] = vt; }
         }
         prim::block_sync();
-        u32 c_pre = c_sc - c + (warp > 0u ? wc_tot[warp - 1u] : 0u);
-        u32 t_pre = t_sc - nt_b + (warp > 0u ? wt_tot[warp - 1u] : 0u);
-        if (tid < buckets) {
-            cursor[tid] = c_pre;
+        u32 c_pre = c_carry + c_sc - c + (warp > 0u ? wc_tot[warp - 1u] : 0u);
+        u32 t_pre = t_carry + t_sc - nt_b + (warp > 0u ? wt_tot[warp - 1u] : 0u);
+        if (b < buckets) {
+            cursor[b] = c_pre;
             for (u32 i = 0u; i < nt_b; i++) {
                 u32 off = i * bm;
                 u32 t_idx = t_pre + i;
-                tiles[3u * t_idx] = tid;
+                tiles[3u * t_idx] = b;
                 tiles[3u * t_idx + 1u] = c_pre + off;
                 tiles[3u * t_idx + 2u] = min(bm, c - off);
             }
         }
-        if (tid == 0u) meta[0] = wt_tot[7];
-    } else if (tid == 0u) {
-        u32 sum = 0u, nt = 0u;
-        for (u32 b = 0u; b < buckets; b++) {
-            u32 c = counts[b];
-            cursor[b] = sum;
-            for (u32 off = 0u; off < c; off += bm) {
-                tiles[3u * nt] = b; tiles[3u * nt + 1u] = sum + off; tiles[3u * nt + 2u] = min(bm, c - off);
-                nt++;
-            }
-            sum += c;
-        }
-        meta[0] = nt;
+        c_carry += wc_tot[7];
+        t_carry += wt_tot[7];
+        if (base + 256u < buckets) prim::block_sync();
     }
+    if (tid == 0u) meta[0] = t_carry;
     prim::block_sync();
     for (u32 r = tid; r < rows; r += 256u) {
         u32 raw = ids[r];
