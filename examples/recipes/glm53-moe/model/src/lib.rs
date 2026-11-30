@@ -248,7 +248,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     let total_slots = n_sh + max_routed;
     let max_col = rows.min(8);
     let pf64_rows = r.knob(NAME, "route_pf64_rows").unwrap_or(512);
-    let use_gemv = rows <= 8 && bf16 == 1 && experts % 2 == 0 && hidden % 8 == 0;
+    let use_gemv = rows <= 6 && bf16 == 1 && experts % 2 == 0 && hidden % 8 == 0;
     let use_tc_bf16 = !use_gemv
         && rows <= 64
         && bf16 == 1

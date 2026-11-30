@@ -93,7 +93,7 @@ fn offer_row_bounds() {
             let split_pick = experts == 256 && (12..=64).contains(&rows);
             let base_len = if rows <= 32 || rows > 64 { 5 } else { 4 };
             assert_eq!(got.len(), base_len + usize::from(split_pick));
-            let rks = if rows > 8 && rows <= 64 {
+            let rks = if rows > 6 && rows <= 64 {
                 let nb = experts / 32;
                 let rm = rows.div_ceil(if rows > 32 { 64 } else { 32 });
                 split_dim(512 / 64, 144usize.div_ceil(nb * rm).clamp(1, 12))
@@ -106,7 +106,7 @@ fn offer_row_bounds() {
                     512 / 32,
                     192usize.div_ceil(nb * rows.div_ceil(rm)).clamp(1, 8),
                 )
-            } else if rows > 8 {
+            } else if rows > 6 {
                 let nb = experts / 16;
                 let rm = rows.div_ceil(16);
                 split_dim(512 / 256, 128usize.div_ceil(nb * rm).max(1))
@@ -208,7 +208,7 @@ fn moe_split_knobs() {
 
 #[test]
 fn route_gemv_dispatch() {
-    for rows in 1..=8 {
+    for rows in 1..=6 {
         let got = offer(&site(rows, 256, 512, 256)).expect("must accept");
         assert_eq!(got[0].kernel, ROUTE_GEMV);
         assert_eq!(got[0].len, SCORES_OFF + rows * 256);
@@ -221,8 +221,8 @@ fn route_gemv_dispatch() {
             }
         ));
     }
-    let r9 = offer(&site(9, 256, 512, 256)).expect("must accept");
-    assert_eq!(r9[0].kernel, ROUTE_TC_BF16);
+    let r7 = offer(&site(7, 256, 512, 256)).expect("must accept");
+    assert_eq!(r7[0].kernel, ROUTE_TC_BF16);
     let mut f32_router = site(3, 256, 512, 256);
     if let Site::Region { inputs, .. } = &mut f32_router {
         inputs[1].form = "f32".into();

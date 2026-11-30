@@ -234,8 +234,11 @@ static __device__ __noinline__ void route_tc_bf16(
   uint4 nw = load_bf16x8_evict(router + (u64)(n0 + wr) * hidden + k_start + wc, aligned);
   for (u32 k0 = k_start; k0 < k_end; k0 += 64u) {
 #pragma unroll
-    for (u32 dr = 0u; dr < RM; dr += 16u)
-      stage_x_bf16(x, r0 + xr + dr, rows, hidden, k0 + xc, &sm.sxh[xr + dr][xw], &sm.sxl[xr + dr][xw]);
+    for (u32 dr = 0u; dr < RM; dr += 16u) {
+      if (r0 + dr < rows) {
+        stage_x_bf16(x, r0 + xr + dr, rows, hidden, k0 + xc, &sm.sxh[xr + dr][xw], &sm.sxl[xr + dr][xw]);
+      }
+    }
     *reinterpret_cast<uint4*>(&sm.sw[wr][wc >> 1u]) = nw;
     prim::block_sync();
     if (k0 + 64u < k_end) nw = load_bf16x8_evict(router + (u64)(n0 + wr) * hidden + k0 + 64u + wc, aligned);
@@ -243,8 +246,11 @@ static __device__ __noinline__ void route_tc_bf16(
     for (u32 ks = 0u; ks < 4u; ks++) {
       u32 o = (ks << 3u) + t, e0 = (wn << 3u) + g;
 #pragma unroll
-      for (u32 mt = 0u; mt < MT; mt++)
-        mma_route_bf16(sm.sw, sm.sxh, sm.sxl, e0, (mt << 5u) + (wm << 4u) + g, o, acc[mt]);
+      for (u32 mt = 0u; mt < MT; mt++) {
+        if (r0 + (mt << 5u) + (wm << 4u) < rows) {
+          mma_route_bf16(sm.sw, sm.sxh, sm.sxl, e0, (mt << 5u) + (wm << 4u) + g, o, acc[mt]);
+        }
+      }
     }
     prim::block_sync();
   }
