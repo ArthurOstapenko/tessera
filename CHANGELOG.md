@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.4.13](https://github.com/kindlingai/tessera/compare/v0.4.12...v0.4.13) (2026-11-30)
+
+
+### Features
+
+* **bundle,serve:** load Hy4 DFly2 sidecar weights and wire --mtp serving with vision ([#1237](https://github.com/kindlingai/tessera/issues/1237)) ([f32cf3e](https://github.com/kindlingai/tessera/commit/f32cf3e185f3342efce3c6cad51802bb6c0d58b4))
+* **platform:** warn at load on memory pressure or a shared GPU ([#1278](https://github.com/kindlingai/tessera/issues/1278)) ([541cd82](https://github.com/kindlingai/tessera/commit/541cd825e377b901a48f5559f88e3b0e87fbb18c))
+
+
+### Bug Fixes
+
+* **release:** check usage through --help ([#1286](https://github.com/kindlingai/tessera/issues/1286)) ([22b2b62](https://github.com/kindlingai/tessera/commit/22b2b62e789372956d1e5b8dabe2db376e784b63))
+* **serve:** pass the load to open_target in the DFly2 path ([f312222](https://github.com/kindlingai/tessera/commit/f312222edbfe003c88e1e5114aa7cac052925953))
+
+
+### Performance
+
+* **attention:** add single-launch vectorized conv_rows_cuda for short and multi-slot verify batches ([#1289](https://github.com/kindlingai/tessera/issues/1289)) ([fdb355d](https://github.com/kindlingai/tessera/commit/fdb355d67e1d043f1c2de50df46f9e5b27659685))
+* **device-linear:** native MXFP8 MMA and double-buffered staging in r64 on sm_120+ ([#1282](https://github.com/kindlingai/tessera/issues/1282)) ([cc80aeb](https://github.com/kindlingai/tessera/commit/cc80aeb457cdc66005c1ad9220d13e2ff2572c24))
+* **device-rules:** guard CUDA M&lt;=64 decode-verify routing to keys&lt;=4096 ([#1280](https://github.com/kindlingai/tessera/issues/1280)) ([437e1bf](https://github.com/kindlingai/tessera/commit/437e1bf484f4bcbb553a643bcda8fbfb3aae4ff6))
+* **lower:** peel shared Expand/Reshape views in Coded picked matmuls ([#1283](https://github.com/kindlingai/tessera/issues/1283)) ([4a442e3](https://github.com/kindlingai/tessera/commit/4a442e3c78fff62465578fc4470a63a35ddd17d3))
+* **metal-attention:** support bf16 KV cache in flash_sunk_metal ([#1284](https://github.com/kindlingai/tessera/issues/1284)) ([17991a1](https://github.com/kindlingai/tessera/commit/17991a17f2bb35c7f181bf044a8324948d80e587))
+
 ## [0.4.12](https://github.com/kindlingai/tessera/compare/v0.4.11...v0.4.12) (2026-11-30)
 
 
