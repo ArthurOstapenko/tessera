@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.16](https://github.com/kindlingai/tessera/compare/v0.4.15...v0.4.16) (2026-11-30)
+
+
+### Features
+
+* **models,bundle,tasks:** add native Qwen3.5 vision support ([#1377](https://github.com/kindlingai/tessera/issues/1377)) ([7a989a7](https://github.com/kindlingai/tessera/commit/7a989a7d87b159d9df0066b5136c9011e2e5302e))
+
+
+### Performance
+
+* **cuda-rocm-attention:** add CUDA tensor-core split-K FP8 verify attention ([#1352](https://github.com/kindlingai/tessera/issues/1352)) ([bd58168](https://github.com/kindlingai/tessera/commit/bd58168b7185bb311940adb6829d3b5a45d04098))
+* **device-linear:** vectorize mx8 epilogue and stop unrolling store loop ([#1356](https://github.com/kindlingai/tessera/issues/1356)) ([4c6c4f3](https://github.com/kindlingai/tessera/commit/4c6c4f32d79ccaff75ebc963ca4c2b9213b97bbd))
+* **glm53-moe:** parallelize route top-8 pick, tile router to 64x32, and use ks1=2 at M=24..32 ([#1375](https://github.com/kindlingai/tessera/issues/1375)) ([afb6317](https://github.com/kindlingai/tessera/commit/afb63173a84ff48048a3ca4838f3108cb16f6ba7))
+* **sim:** scale nvidia compute time by active SM share ([#1357](https://github.com/kindlingai/tessera/issues/1357)) ([34f208b](https://github.com/kindlingai/tessera/commit/34f208b79b62f231ec1d7457f58afa1df908c999))
+
 ## [0.4.15](https://github.com/kindlingai/tessera/compare/v0.4.14...v0.4.15) (2026-11-30)
 
 
