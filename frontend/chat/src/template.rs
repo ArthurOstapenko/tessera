@@ -702,7 +702,11 @@ impl Template {
             prefix.push('_');
         }
         let sub = with_sentinels(messages, &prefix);
-        let raw = self.render_options(&sub, options)?;
+        let mut fallback = options.clone();
+        if fallback.think.is_none() && self.closes_open_think {
+            fallback.think = Some(false);
+        }
+        let raw = self.render_options(&sub, &fallback)?;
         replace_sentinels(&raw, &prefix, wrapped_mark, n)
     }
 

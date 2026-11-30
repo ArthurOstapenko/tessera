@@ -199,3 +199,85 @@ fn messages_image_blocks() {
     });
     assert_eq!(json(&slot, "/v1/messages", Some(req)).0, 400);
 }
+
+#[test]
+fn glm53_vision_messages() {
+    use crate::mocks::loaded_glm53;
+    use tessera_tasks::api::Finish;
+
+    let direct = Arc::new(MockGenerator {
+        pieces: vec!["TESSERA 60000 ".into(), "and blue.".into()],
+        vision_model: Some("glm53v"),
+        ..MockGenerator::default()
+    });
+    let slot = loaded_glm53(&direct);
+
+    // Default multimodal request emits text blocks on whole and SSE.
+    let img_req = json!({
+        "model": "m",
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQID"}},
+            {"type": "text", "text": "Read the bottom text."}
+        ]}]
+    });
+    let (status, whole) = json(&slot, "/v1/messages", Some(img_req.clone()));
+    assert_eq!(status, 200);
+    assert_eq!(
+        whole["content"],
+        json!([{"type": "text", "text": "TESSERA 60000 and blue."}])
+    );
+
+    let mut streamed = img_req.clone();
+    streamed["stream"] = Value::Bool(true);
+    let (s_status, sse) = call(&slot, "/v1/messages", Some(streamed));
+    assert_eq!(s_status, 200);
+    assert!(sse.contains("\"type\":\"text_delta\""));
+    assert!(!sse.contains("\"type\":\"thinking_delta\""));
+
+    // Explicit thinking=enabled without </think> recovers text on clean stop.
+    let mut enabled = img_req;
+    enabled["thinking"] = json!({"type": "enabled"});
+    let (e_status, e_whole) = json(&slot, "/v1/messages", Some(enabled.clone()));
+    assert_eq!(e_status, 200);
+    assert_eq!(
+        e_whole["content"],
+        json!([{"type": "text", "text": "TESSERA 60000 and blue."}])
+    );
+
+    // Length truncation mid-thought preserves the thinking block.
+    let cut = Arc::new(MockGenerator {
+        pieces: vec!["Reading bottom text...".into()],
+        vision_model: Some("glm53v"),
+        finish: Some(Finish::Length),
+        ..MockGenerator::default()
+    });
+    let (c_status, c_whole) = json(&loaded_glm53(&cut), "/v1/messages", Some(enabled));
+    assert_eq!(c_status, 200);
+    assert_eq!(c_whole["stop_reason"], "max_tokens");
+    assert_eq!(
+        c_whole["content"],
+        json!([{"type": "thinking", "thinking": "Reading bottom text..."}])
+    );
+
+    // Text-only GLM-5.3 still emits thinking + text when </think> is present.
+    let text_gen = Arc::new(MockGenerator {
+        pieces: vec!["plan".into(), "</think>answer".into()],
+        vision_model: Some("glm53v"),
+        ..MockGenerator::default()
+    });
+    let text_req = json!({
+        "model": "m",
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let (t_status, t_whole) = json(&loaded_glm53(&text_gen), "/v1/messages", Some(text_req));
+    assert_eq!(t_status, 200);
+    assert_eq!(
+        t_whole["content"],
+        json!([
+            {"type": "thinking", "thinking": "plan"},
+            {"type": "text", "text": "answer"}
+        ])
+    );
+}

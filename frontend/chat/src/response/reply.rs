@@ -75,6 +75,8 @@ pub struct ResponseStream<'a> {
     parser: &'a ResponseParser,
     parse_tools: bool,
     mode: Mode,
+    /// Prompt opened thinking and the closer has not appeared yet.
+    initial_thinking: bool,
     /// `buf` starts with an unstripped pattern opener.
     opening: bool,
     /// Picks each next mode.
@@ -100,6 +102,11 @@ impl<'a> ResponseStream<'a> {
     /// Number of pushed chunks that contributed to thinking blocks.
     pub fn reasoning_tokens(&self) -> usize {
         self.reasoning_tokens
+    }
+
+    /// Whether prompt-opened thinking stayed open until stream end.
+    pub fn unclosed_initial_thinking(&self) -> bool {
+        self.initial_thinking && self.mode == Mode::Thinking
     }
 
     /// Feeds raw decoded text and appends completed events.
@@ -349,6 +356,9 @@ impl<'a> ResponseStream<'a> {
             &self.parser.content
         };
         let Some(spec) = block else {
+            if reasoning {
+                self.initial_thinking = false;
+            }
             self.mode = self.turns.next(self.mode, Hit::End);
             return true;
         };
@@ -383,6 +393,9 @@ impl<'a> ResponseStream<'a> {
                 out.push(event(self.buf[..at].to_string()));
             }
             self.drain_buf(at + len, reasoning);
+            if reasoning {
+                self.initial_thinking = false;
+            }
             self.mode = self.turns.next(self.mode, Hit::End);
             self.lead = reasoning;
             return true;
@@ -498,7 +511,8 @@ impl<'a> ResponseStream<'a> {
 impl ResponseParser {
     /// Starts an incremental parser for one assistant reply.
     pub fn stream(&self, parse_tools: bool, in_thinking: bool) -> ResponseStream<'_> {
-        let mode = match in_thinking && self.thinking.is_some() {
+        let initial_thinking = in_thinking && self.thinking.is_some();
+        let mode = match initial_thinking {
             true => Mode::Thinking,
             false => Mode::Text,
         };
@@ -506,6 +520,7 @@ impl ResponseParser {
             parser: self,
             parse_tools: parse_tools && self.tool_calls.is_some(),
             mode,
+            initial_thinking,
             opening: false,
             turns: Box::new(Blocks::default()),
             buf: String::new(),

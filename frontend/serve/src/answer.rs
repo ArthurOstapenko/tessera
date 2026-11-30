@@ -394,7 +394,12 @@ impl Started {
                 "finish_reason": end.map(|f| finish(f, false)),
             }));
         };
-        let parsed = parser.parse(text, self.parsing.tools, self.parsing.thinking);
+        let parsed = parser.parse_finished(
+            text,
+            self.parsing.tools,
+            self.parsing.thinking,
+            end == Some(Finish::Stop),
+        );
         let limit = match self.parsing.parallel_tools {
             true => parsed.tool_calls.len(),
             false => 1.min(parsed.tool_calls.len()),
@@ -505,6 +510,9 @@ impl Started {
                             seen
                         });
                         feed_stream(s, tok, &rest, true, &mut events, &mut reasoning);
+                        if finish == Finish::Stop && s.unclosed_initial_thinking() {
+                            reasoning = 0;
+                        }
                     }
                     text += &rest;
                     let choice = match self.choice(&text, Some(finish)) {

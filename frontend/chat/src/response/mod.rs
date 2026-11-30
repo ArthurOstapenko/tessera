@@ -136,10 +136,24 @@ impl ResponseParser {
 
     /// Parses a complete raw reply at once.
     pub fn parse(&self, text: &str, parse_tools: bool, in_thinking: bool) -> ParsedResponse {
+        self.parse_finished(text, parse_tools, in_thinking, false)
+    }
+
+    /// Parses a reply, re-parsing unclosed prompt-opened thinking on clean stop.
+    pub fn parse_finished(
+        &self,
+        text: &str,
+        parse_tools: bool,
+        in_thinking: bool,
+        stopped: bool,
+    ) -> ParsedResponse {
         let mut stream = self.stream(parse_tools, in_thinking);
         let mut events = Vec::new();
         stream.push(text, &mut events);
         stream.finish(&mut events);
+        if stopped && stream.unclosed_initial_thinking() {
+            return self.parse(text, parse_tools, false);
+        }
         let mut out = ParsedResponse::default();
         let mut open: Option<(Option<String>, String, String, String)> = None;
         for event in events {

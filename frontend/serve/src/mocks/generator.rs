@@ -13,12 +13,39 @@ pub struct MockGenerator {
     pub pieces: Vec<String>,
     /// Optional vision tower name for `/v1/models` card tests.
     pub vision_model: Option<&'static str>,
+    /// Finish reason emitted on `Step::Done` (defaults to `Finish::Stop`).
+    pub finish: Option<Finish>,
 }
 
 impl Generator for MockGenerator {
     fn vision_model(&self) -> Option<&'static str> {
         self.vision_model
     }
+
+    fn prepare_visual(
+        &self,
+        prompt: Vec<u32>,
+        _images: &[Vec<u8>],
+    ) -> Result<(Vec<u32>, tessera_engine::VisualPrompt), Error> {
+        if self.vision_model.is_none() {
+            return Err("this model has no vision tower".into());
+        }
+        Ok((prompt, tessera_engine::VisualPrompt::default()))
+    }
+
+    fn generate_visual(
+        &self,
+        prompt: Vec<u32>,
+        visual: Option<tessera_engine::VisualPrompt>,
+        params: Params,
+        sink: Sink,
+    ) -> Result<(), Error> {
+        if visual.is_some() && self.vision_model.is_none() {
+            return Err("this model has no vision tower".into());
+        }
+        self.generate(prompt, params, sink)
+    }
+
     fn generate(&self, _prompt: Vec<u32>, params: Params, mut sink: Sink) -> Result<(), Error> {
         // Schemas that are not objects are refused, as llguidance does.
         if let Some(Format::Schema(schema)) = &params.format
@@ -30,6 +57,7 @@ impl Generator for MockGenerator {
             )));
         }
         *self.asked.lock().unwrap() = Some(params);
+        let finish = self.finish.unwrap_or(Finish::Stop);
         if let Some((last, head)) = self.pieces.split_last() {
             for (i, piece) in head.iter().enumerate() {
                 sink(Step::Token {
@@ -39,7 +67,7 @@ impl Generator for MockGenerator {
             }
             sink(Step::Done {
                 text: last.clone(),
-                finish: Finish::Stop,
+                finish,
                 tokens: self.pieces.len(),
                 cached: 0,
             });

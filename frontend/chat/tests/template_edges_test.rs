@@ -185,3 +185,93 @@ fn framed_response_parser() {
     assert_eq!(parsed.tool_calls[1].function.name, "ping");
     assert_eq!(parsed.tool_calls[1].function.arguments, json!({}));
 }
+
+#[test]
+fn glm53_multimodal_thinking() {
+    use tessera_chat::{Message, MessagePart, RenderOptions, ResponseParser, Template};
+    let glm53_src = concat!(
+        "[gMASK]<sop>",
+        "{%- set effective_reasoning_effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}",
+        "{%- if effective_reasoning_effort is not none -%}<|system|>Reasoning Effort: {{ effective_reasoning_effort | capitalize }}{%- endif -%}",
+        "{%- if tools -%}<tool_call><arg_key>{%- endif -%}",
+        "{%- for m in messages -%}",
+        "{%- if m.role == 'user' -%}<|user|>",
+        "{%- if m.content is string -%}{{ m.content }}",
+        "{%- else -%}{%- for item in m.content -%}",
+        "{%- if item.type == 'text' -%}{{ item.text }}",
+        "{%- elif item.type in ['image', 'image_url'] -%}<reminder>You are unable to process this image.</reminder>",
+        "{%- endif -%}{%- endfor -%}{%- endif -%}",
+        "{%- endif -%}{%- endfor -%}",
+        "{%- if add_generation_prompt -%}<|assistant|>{{- '<think>' -}}{%- endif -%}"
+    );
+    let t = Template::new(glm53_src.into()).unwrap();
+    let parser = ResponseParser::builtin(&t).unwrap().unwrap();
+    let mark = "<|image|>";
+    let wrap = "<|begin_of_image|><|image|><|end_of_image|>";
+
+    // Text-only keeps Reasoning Effort and trailing open <think>.
+    let text_msg = [Message::text("user", "2+2?")];
+    let low = RenderOptions {
+        reasoning_effort: Some("low"),
+        ..Default::default()
+    };
+    let (txt_out, txt_ord) = t.render_multimodal(&text_msg, &low, mark, wrap).unwrap();
+    assert!(txt_ord.is_empty());
+    assert_eq!(
+        txt_out,
+        "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>2+2?<|assistant|><think>"
+    );
+    assert!(parser.starts_thinking(&txt_out));
+
+    // Sentinel fallback closes <think> by default and with reasoning_effort.
+    let img_msg = [Message {
+        role: "user".into(),
+        parts: Some(vec![
+            MessagePart::ImageUrl {},
+            MessagePart::Text {
+                text: "List shapes".into(),
+            },
+        ]),
+        ..Message::default()
+    }];
+    let want_closed = "[gMASK]<sop><|user|><|begin_of_image|><|image|><|end_of_image|>List shapes<|assistant|><think></think>";
+    for opts in [
+        RenderOptions::default(),
+        low,
+        RenderOptions {
+            think: Some(false),
+            ..Default::default()
+        },
+    ] {
+        let (out, ord) = t.render_multimodal(&img_msg, &opts, mark, wrap).unwrap();
+        assert_eq!((out.as_str(), ord.as_slice()), (want_closed, &[0][..]));
+        assert!(!parser.starts_thinking(&out));
+    }
+
+    // Explicit enable_thinking=true preserves open <think> on multimodal prompts.
+    let force_think = RenderOptions {
+        think: Some(true),
+        reasoning_effort: Some("low"),
+        ..Default::default()
+    };
+    let (open_out, open_ord) = t
+        .render_multimodal(&img_msg, &force_think, mark, wrap)
+        .unwrap();
+    assert_eq!(open_ord, [0]);
+    assert_eq!(
+        open_out,
+        "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|><|begin_of_image|><|image|><|end_of_image|>List shapes<|assistant|><think>"
+    );
+    assert!(parser.starts_thinking(&open_out));
+
+    // Native multimodal templates keep their own <think> state.
+    let native_think = Template::new(
+        "{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% else %}<|image|>{% endif %}{% endfor %}{% endif %}{% endfor %}<|assistant|><think>".into(),
+    )
+    .unwrap();
+    let (nat_out, nat_ord) = native_think
+        .render_multimodal(&img_msg, &RenderOptions::default(), mark, wrap)
+        .unwrap();
+    assert_eq!(nat_ord, [0]);
+    assert!(parser.starts_thinking(&nat_out));
+}

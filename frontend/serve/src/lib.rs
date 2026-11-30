@@ -27,6 +27,8 @@ pub mod start;
 mod start_test;
 pub mod task;
 
+#[cfg(test)]
+mod vision_test;
 mod wire;
 #[cfg(test)]
 mod wire_test;

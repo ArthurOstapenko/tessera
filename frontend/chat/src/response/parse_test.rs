@@ -283,3 +283,59 @@ fn call_prefix_round_trips() {
         assert_eq!(parsed.tool_calls[0].function.name, "get_weather", "{name}");
     }
 }
+
+#[test]
+fn recovers_unclosed_initial_thinking() {
+    let cfg = format!(r#"{{"response_template": {}}}"#, include_str!("glm53.json"));
+    let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
+
+    // Clean stop with no </think> promotes prompt-opened thinking into content.
+    let direct = parser.parse_finished("Red square, blue circle.", true, true, true);
+    assert_eq!(
+        (direct.reasoning.as_str(), direct.content.as_str()),
+        ("", "Red square, blue circle.")
+    );
+
+    // Clean stop without </think> also parses tool calls.
+    let with_call = parser.parse_finished(
+        "Looking.<tool_call>ping<arg_key>x</arg_key><arg_value>1</arg_value></tool_call>",
+        true,
+        true,
+        true,
+    );
+    assert_eq!(
+        (with_call.reasoning.as_str(), with_call.content.as_str()),
+        ("", "Looking.")
+    );
+    assert_eq!(with_call.tool_calls.len(), 1);
+    assert_eq!(with_call.tool_calls[0].function.name, "ping");
+
+    // Truncated (stopped=false, e.g. Finish::Length) keeps text in reasoning.
+    let truncated = parser.parse_finished("Still thinking...", true, true, false);
+    assert_eq!(
+        (truncated.reasoning.as_str(), truncated.content.as_str()),
+        ("Still thinking...", "")
+    );
+
+    // Closed thinking splits normally, even with empty trailing content.
+    let closed = parser.parse_finished("plan</think>answer", true, true, true);
+    assert_eq!(
+        (closed.reasoning.as_str(), closed.content.as_str()),
+        ("plan", "answer")
+    );
+    let closed_empty = parser.parse_finished("plan</think>", true, true, true);
+    assert_eq!(
+        (
+            closed_empty.reasoning.as_str(),
+            closed_empty.content.as_str()
+        ),
+        ("plan", "")
+    );
+
+    // Explicit model-emitted <think> without </think> is not rewritten.
+    let explicit = parser.parse_finished("preface <think>draft", true, false, true);
+    assert_eq!(
+        (explicit.reasoning.as_str(), explicit.content.as_str()),
+        ("draft", "preface ")
+    );
+}

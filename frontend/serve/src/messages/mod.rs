@@ -545,7 +545,8 @@ impl Started {
         let mut content = Vec::new();
         let mut called = false;
         if let Some(parser) = &self.parser {
-            let parsed = parser.parse(text, self.tools, self.thinking);
+            let parsed =
+                parser.parse_finished(text, self.tools, self.thinking, finish == Finish::Stop);
             if !parsed.reasoning.is_empty() {
                 content.push(json!({"type": "thinking", "thinking": parsed.reasoning}));
             }

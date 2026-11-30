@@ -8,7 +8,7 @@ mod tokens;
 
 use crate::http::{Body, Request};
 use crate::{Model, Slot, route};
-pub(crate) use chat::MockChat;
+pub(crate) use chat::{Glm53Chat, MockChat};
 use embed::MockEmbed;
 pub use generator::MockGenerator;
 use image::MockImage;
@@ -42,6 +42,26 @@ pub(crate) fn loaded_with(
         image: Some(Arc::new(MockImage)),
         score: Some(generator.clone()),
         strict,
+        asks: None,
+    });
+    slot
+}
+
+/// Model `m` with the GLM-5.3 template and sentinel fallback.
+pub(crate) fn loaded_glm53(generator: &Arc<MockGenerator>) -> Slot {
+    let slot: Slot = Arc::new(OnceLock::new());
+    let _ = slot.set(Model {
+        info: Info {
+            name: "m".into(),
+            context: 256,
+        },
+        tokens: Arc::new(MockTokens),
+        chat: Some(Arc::new(Glm53Chat::new())),
+        generator: Some(generator.clone()),
+        embed: None,
+        image: None,
+        score: None,
+        strict: true,
         asks: None,
     });
     slot
