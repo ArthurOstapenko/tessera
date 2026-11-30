@@ -121,9 +121,11 @@ pub fn open_ranked_target<C: Transport + 'static>(
 
 /// A small single-table PLE file and its config.
 pub fn ple_table() -> (std::path::PathBuf, PleConfig) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = tessera_testkit::scratch(&format!("{}-ple-test", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("ple.bin");
+    let path = dir.join(format!("ple-{id}.bin"));
     let rows = 128usize;
     let row_dim = 1usize;
     let mut bytes = Vec::with_capacity(rows * row_dim * 2);

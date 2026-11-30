@@ -94,7 +94,7 @@ pub struct BatchDFlash<'a> {
 impl<'a> BatchDFlash<'a> {
     /// Pairs a multi-slot tapped target engine with its DFlash drafter.
     pub fn new(target: &'a mut dyn Hooks, drafter: &'a mut Drafter) -> Result<Self, Error> {
-        let width = target.draft_taps()?;
+        let width = target.tap_width().ok_or(Error::Taps)?;
         if width != drafter.tap_width() {
             return Err(Error::Rows);
         }
@@ -148,8 +148,17 @@ impl<'a> BatchDFlash<'a> {
         self
     }
 
-    fn admit_limit(&self, len: usize) -> usize {
-        if self.reuse { len.saturating_sub(1) } else { 0 }
+    fn exact_reuse(&self) -> bool {
+        self.reuse && self.core.target.exact_tail_reusable()
+    }
+
+    fn admit_kept(&mut self, tokens: &[u32], limit: usize) -> Option<(u32, usize)> {
+        let exact = self.exact_reuse();
+        let kept = self.core.kept.as_mut()?;
+        match exact {
+            true => kept.admit_exact(tokens, limit),
+            false => kept.admit(tokens, limit),
+        }
     }
 
     fn initial_d_base(&self, prompt_len: usize) -> usize {
@@ -165,8 +174,9 @@ impl<'a> BatchDFlash<'a> {
     }
 
     fn free_slot(&mut self, slot: u32, history: Vec<u32>) {
+        let exact = self.exact_reuse();
         self.core
-            .retire(slot, if self.reuse { history } else { Vec::new() });
+            .retire(slot, if self.reuse { history } else { Vec::new() }, exact);
     }
 
     fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
@@ -177,25 +187,19 @@ impl<'a> BatchDFlash<'a> {
     }
 
     fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
-        let mut skips = Vec::with_capacity(admitted.len());
-        for item in &admitted {
-            let limit = self.admit_limit(item.request.tokens.len());
-            let skip = if follower {
-                if let Some(kept) = &mut self.core.kept {
-                    let Some((slot, skip)) = kept.admit(&item.request.tokens, limit) else {
-                        return Err(Error::RowPlace);
-                    };
-                    debug_assert_eq!(slot, item.slot);
-                    skip
-                } else {
-                    0
-                }
+        for mut item in admitted {
+            let limit = usize::from(self.reuse) * item.request.tokens.len().saturating_sub(1);
+            let skip = if follower && self.core.kept.is_some() {
+                let (slot, skip) = self
+                    .admit_kept(&item.request.tokens, limit)
+                    .ok_or(Error::RowPlace)?;
+                debug_assert_eq!(slot, item.slot);
+                skip
+            } else if follower {
+                0
             } else {
                 self.admitted_skips.pop_front().unwrap_or(0)
             };
-            skips.push((limit, skip));
-        }
-        for (mut item, (limit, skip)) in admitted.into_iter().zip(skips) {
             let skip = self
                 .core
                 .restore_store(item.slot, &item.request.tokens[..limit], skip)?;
@@ -524,9 +528,11 @@ impl<'a> BatchDFlash<'a> {
         let ranked = self.core.target.rank().is_some();
         let mut jobs: Vec<DFlashJob> = Vec::with_capacity(s_count);
         let mut finished: Vec<bool> = vec![false; s_count];
+        let mut keep = vec![false; rows.len()];
         for (i, &(off, k)) in spans.iter().enumerate() {
             let old_start = self.active[i].seq.start;
             let old_anchor = self.active[i].seq.anchor;
+            let prev_emitted = self.active[i].seq.emitted;
             let (accepted, committed, done) = self.active[i].seq.apply_verify(
                 k,
                 off,
@@ -535,8 +541,15 @@ impl<'a> BatchDFlash<'a> {
                 &mut self.core.hash,
             );
             let item = &mut self.active[i];
+            let fin = done.is_some() || (!ranked && item.seq.cancelled);
+            let keep_n = if fin {
+                1 + (item.seq.emitted - prev_emitted).min(accepted)
+            } else {
+                1 + accepted
+            };
+            keep[off..off + keep_n].fill(true);
             item.seq.history.push(old_anchor);
-            item.seq.history.extend_from_slice(&committed[..accepted]);
+            item.seq.history.extend_from_slice(&committed[..keep_n - 1]);
             if k > 0 {
                 self.adaptive.observe(&mut item.rates, k, accepted);
                 if item.last_lp.is_some() {
@@ -544,7 +557,7 @@ impl<'a> BatchDFlash<'a> {
                 }
             }
             item.rates.scan(self.adaptive.tokens(), &committed);
-            if done.is_some() || (!ranked && item.seq.cancelled) {
+            if fin {
                 finished[i] = true;
                 continue;
             }
@@ -567,6 +580,7 @@ impl<'a> BatchDFlash<'a> {
                 });
             }
         }
+        self.core.target.commit_rows(&keep)?;
         let steady =
             self.spec_len.is_adaptive() && jobs.len() == s_count && !finished.iter().any(|&f| f);
         self.run_draft_jobs(jobs, &raw_taps, Some(&finished))?;
@@ -602,20 +616,17 @@ impl<'a> RoundHost<'a> for BatchDFlash<'a> {
             return Vec::new();
         }
         let mut out = Vec::new();
-        let reuse = self.reuse;
+        let (reuse, exact) = (self.reuse, self.exact_reuse());
         while let Some(front_len) = self.core.waiting.front().map(|(r, _)| r.tokens.len()) {
             self.core.grow_target_kv(front_len);
             let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
             let gated = self.core.target.lanes().is_some();
             let Some((slot, skip)) = self.core.admit_front((gated, busy, true), |kept, toks| {
-                kept.admit(
-                    toks,
-                    if reuse {
-                        toks.len().saturating_sub(1)
-                    } else {
-                        0
-                    },
-                )
+                let limit = usize::from(reuse) * toks.len().saturating_sub(1);
+                match exact {
+                    true => kept.admit_exact(toks, limit),
+                    false => kept.admit(toks, limit),
+                }
             }) else {
                 break;
             };

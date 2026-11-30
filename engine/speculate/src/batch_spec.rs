@@ -130,7 +130,7 @@ impl<'a> BatchCore<'a> {
     }
 
     pub(crate) fn reuse(&mut self, slots: usize) -> bool {
-        if self.target.stateful() {
+        if self.target.stateful() && !self.target.exact_tail_reusable() {
             return false;
         }
         if self.kept.is_none() {
@@ -147,14 +147,20 @@ impl<'a> BatchCore<'a> {
         tokens: &[u32],
         skip: usize,
     ) -> Result<usize, Error> {
+        if self.target.stateful() {
+            return Ok(skip);
+        }
         self.target
             .restore_kv(self.kept.as_mut(), slot, tokens, skip, false)
     }
 
-    pub(crate) fn retire(&mut self, slot: u32, history: Vec<u32>) {
-        self.target
-            .spill_kv(self.kept.as_ref(), slot, &history, false);
+    pub(crate) fn retire(&mut self, slot: u32, history: Vec<u32>, exact: bool) {
+        if !exact && !self.target.stateful() {
+            self.target
+                .spill_kv(self.kept.as_ref(), slot, &history, false);
+        }
         match &mut self.kept {
+            Some(kept) if exact => kept.finish_exact(slot, history),
             Some(kept) => kept.finish(slot, history),
             None => self.free.push(slot),
         }
@@ -644,9 +650,9 @@ impl BatchMtp<'_> {
     pub(crate) fn retire_slot(&mut self, slot: u32, mut history: Vec<u32>, mtp_valid: usize) {
         if self.can_reuse() {
             history.truncate(mtp_valid.min(self.core.max_ctx));
-            self.core.retire(slot, history);
+            self.core.retire(slot, history, false);
         } else {
-            self.core.retire(slot, Vec::new());
+            self.core.retire(slot, Vec::new(), false);
         }
         self.maybe_shrink_kv_pool();
     }

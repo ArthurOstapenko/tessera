@@ -228,7 +228,11 @@ fn conv_launches(k: &MetalConvRows, step: &Step) -> Vec<Launch> {
         },
     };
     if k.rows.most() > 16 {
-        vec![make(0, k.rows.most().div_ceil(CM_BR)), make(1, k.seqs)]
+        if k.keeping == Keeping::Commits {
+            vec![make(1, k.seqs)]
+        } else {
+            vec![make(0, k.rows.most().div_ceil(CM_BR)), make(1, k.seqs)]
+        }
     } else {
         vec![make(2, k.seqs)]
     }

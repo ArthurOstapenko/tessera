@@ -44,27 +44,27 @@ fn run_solo_refs(
         .collect()
 }
 
-fn run_batch_reqs(te: &mut Engine, dr: &mut Drafter, prompts: &[(&[u32], usize)]) -> Vec<Vec<u32>> {
-    let mut batch = BatchDFlash::new(te, dr).unwrap().with_prefill_chunk(3);
-    let got: Vec<Arc<Mutex<Vec<Event>>>> = prompts
-        .iter()
-        .map(|&(p, max)| {
-            let buf = Arc::new(Mutex::new(Vec::new()));
-            let sink = buf.clone();
-            batch.submit(
-                req(p, max),
-                Box::new(move |e| {
-                    sink.lock().unwrap().push(e);
-                    true
-                }),
-            );
-            buf
+fn run_batch(batch: &mut BatchDFlash<'_>, reqs: Vec<Request>) -> Vec<Vec<u32>> {
+    let rxs: Vec<_> = reqs
+        .into_iter()
+        .map(|r| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            batch.submit(r, Box::new(move |e| tx.send(e).is_ok()));
+            rx
         })
         .collect();
     while batch.step().unwrap() {}
-    got.iter()
-        .map(|b| collect_ids(&b.lock().unwrap()))
+    rxs.into_iter()
+        .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
         .collect()
+}
+
+fn run_batch_reqs(te: &mut Engine, dr: &mut Drafter, prompts: &[(&[u32], usize)]) -> Vec<Vec<u32>> {
+    let mut batch = BatchDFlash::new(te, dr).unwrap().with_prefill_chunk(3);
+    run_batch(
+        &mut batch,
+        prompts.iter().map(|&(p, m)| req(p, m)).collect(),
+    )
 }
 
 fn run_reuse_seq(

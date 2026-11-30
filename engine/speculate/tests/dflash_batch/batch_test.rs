@@ -364,3 +364,66 @@ fn batch_dflash2_and_dspine() {
         }
     }
 }
+
+/// Stateful `BatchDFlash` without PLE matches greedy and exact-tail reuse.
+#[test]
+fn stateful_exact_reuse() {
+    use tessera_engine::qwen4_exp::{self, Moe};
+    use tessera_engine::{Batch, Fair};
+
+    let mut cfg = qwen4_exp::Config::tiny();
+    cfg.ple = None;
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (4, 32);
+    let spec = target_spec(
+        cfg.stack.vocab,
+        cfg.stack.hidden,
+        cfg.stack.layers,
+        cfg.tied,
+    );
+    let d_cfg = dflash::Config::toy(&spec, 4, 0, 4, 32);
+    cfg.stack.taps = d_cfg.tap_layers();
+    let (t_graph, d_graph) = (
+        qwen4_exp::stepper::<Moe>(&cfg),
+        dflash::stepper::<Norm>(&d_cfg),
+    );
+    let (tw, dw, settings) = (
+        weights(&t_graph, &mut Noise(173)),
+        weights(&d_graph, &mut Noise(179)),
+        host_settings(),
+    );
+    let plain_one = |p: &[u32], max: usize| {
+        let mut e = open_target(&t_graph, &tw, 32, &settings);
+        let mut b = Batch::new(&mut e, Box::new(Fair));
+        let (tx, rx) = std::sync::mpsc::channel();
+        b.submit(req(p, max), Box::new(move |ev| tx.send(ev).is_ok()));
+        while b.step().unwrap() {}
+        collect_ids(&rx.try_iter().collect::<Vec<_>>())
+    };
+    let prompts: &[(&[u32], usize)] = &[(&[1, 3, 5, 2], 7), (&[4, 9, 2, 6, 1], 9), (&[7, 2, 8], 6)];
+    let want: Vec<Vec<u32>> = prompts.iter().map(|&(p, m)| plain_one(p, m)).collect();
+    for paged in [false, true] {
+        let recipe = paged_recipe(paged);
+        for slice in [&prompts[..1], prompts] {
+            let mut te = open_engine(&t_graph, &tw, 32, &recipe, &settings);
+            let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
+            assert_eq!(run_batch_reqs(&mut te, &mut dr, slice), want[..slice.len()]);
+        }
+        let mut te = open_engine(&t_graph, &tw, 32, &recipe, &settings);
+        assert!(te.stateful() && te.exact_tail_reusable());
+        let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
+        let mut batch = BatchDFlash::new(&mut te, &mut dr)
+            .unwrap()
+            .with_prefill_chunk(6);
+        batch.reuse();
+        let base = [1u32, 3, 5, 2, 7];
+        let (ids1, kept1) = run_reuse_seq(&mut batch, &[(&base, 4)]);
+        let longer = [&base[..], &ids1[0][..], &[9]].concat();
+        let diverged = [1, 3, 11, 2, 7];
+        let (ids2, kept2) = run_reuse_seq(&mut batch, &[(&longer, 4), (&diverged, 4)]);
+        assert_eq!((kept1[0], kept2[1]), (0, 0));
+        assert!(kept2[0] >= base.len() + ids1[0].len() - 1);
+        assert_eq!(ids1[0], plain_one(&base, 4));
+        assert_eq!(ids2[0], plain_one(&longer, 4));
+        assert_eq!(ids2[1], plain_one(&diverged, 4));
+    }
+}

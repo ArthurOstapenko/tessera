@@ -290,3 +290,45 @@ fn commit_matches_steps() {
         }
     }
 }
+
+/// Multi-slot `commit_rows` keeps per-slot counts and preserves idle slots.
+#[test]
+fn commit_rows_multi() {
+    let mut c = Config::tiny();
+    (c.stack.max_seqs, c.stack.max_context, c.stack.taps) = (5, 24, vec![1, 2]);
+    let (g, ple) = (stepper::<Moe>(&c), ple_table().1);
+    let w = weights(&g, &mut Noise(7));
+    let (mut prompt, mut drafts, mut plain_rows, mut keep) = (vec![], vec![], vec![], vec![]);
+    // Four active slots (32 rows hits `conv_span`) plus idle slot.
+    for (s, k) in [(0, 1), (1, 4), (2, 8), (3, 2), (4, 0)] {
+        let base: Vec<u32> = (0..12).map(|i| (s * 3 + i + 1) % 15 + 1).collect();
+        push_rows(&mut prompt, s, &base, 0..4);
+        if k > 0 {
+            push_rows(&mut drafts, s, &base, 4..12);
+            push_rows(&mut plain_rows, s, &base, 4..4 + k);
+            keep.extend((0..8).map(|i| i < k));
+        }
+    }
+    for settings in runs() {
+        let open = || {
+            let mut e = open_target(&g, &w, 24, &settings);
+            e.set_ple(PleStore::open(ple.clone()).unwrap());
+            e.step_taps(&prompt).unwrap();
+            e
+        };
+        let (mut spec, mut plain) = (open(), open());
+        let before = bits(&spec.recurrent_state().unwrap());
+        spec.verify(&drafts).unwrap();
+        assert_eq!(bits(&spec.recurrent_state().unwrap()), before);
+        spec.commit_rows(&keep).unwrap();
+        plain.step_taps(&plain_rows).unwrap();
+        let diff = spec
+            .recurrent_state()
+            .unwrap()
+            .iter()
+            .zip(plain.recurrent_state().unwrap())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 1e-5, "recurrent state diff {diff}");
+    }
+}
