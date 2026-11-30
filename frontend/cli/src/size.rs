@@ -52,9 +52,10 @@ pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
         out["boot"] = self::boot(options, &settings)?;
     } else {
         let free = specs.free.unwrap_or(specs.memory);
+        let metal = specs.backend == "metal";
         plan(
             options,
-            (free, specs.integrated, sizer::attic(&settings)),
+            (free, specs.integrated, metal, sizer::attic(&settings)),
             &mut out,
         )?;
     }
@@ -91,7 +92,7 @@ pub fn specs(settings: &Settings) -> Specs {
 pub fn available() -> u64 {
     let specs = specs(&tessera_frontend_settings::read());
     let free = specs.free.unwrap_or(specs.memory);
-    match specs.integrated {
+    match specs.integrated && specs.backend != "metal" {
         true => free.min(specs.host[1]),
         false => free,
     }
@@ -100,7 +101,7 @@ pub fn available() -> u64 {
 /// Loads with runners that count bytes, then compares with `free`.
 fn plan(
     options: tessera_serve::start::Options,
-    (free, integrated, attic): (u64, bool, u64),
+    (free, integrated, metal, attic): (u64, bool, bool, u64),
     out: &mut Value,
 ) -> Result<(), Stop> {
     let guard = sizer::sizing();
@@ -108,6 +109,7 @@ fn plan(
     let sizes = guard.sized();
     // Integrated devices share host memory with load copies.
     let (free, copy) = match integrated {
+        true if metal => (free, sizes.largest),
         true => (free.min(sizer::host()[1]), sizes.largest),
         false => (free, 0),
     };
