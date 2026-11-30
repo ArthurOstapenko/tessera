@@ -2,7 +2,7 @@
 
 use crate::batch_dual::DualPeer;
 use crate::dual::DualState;
-use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp_batch, take_cols};
+use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp_batch};
 use crate::spec_loop::{FNV_SEED, fnv_u32, span};
 use std::collections::VecDeque;
 use tessera_engine_hooks::Kept;
@@ -801,9 +801,10 @@ impl BatchMtp<'_> {
         let ranked = self.core.target.rank().is_some();
         let mut jobs: Vec<DraftJob> = Vec::with_capacity(s_count);
         let mut finished: Vec<bool> = vec![false; s_count];
+        let mut keep = vec![false; rows.len()];
         for (i, &(off, k)) in spans.iter().enumerate() {
-            let old_start = self.active[i].start as u32;
-            let (_, committed, done) = self.active[i].apply_verify(
+            let (old_start, prev_emitted) = (self.active[i].start as u32, self.active[i].emitted);
+            let (accepted, committed, done) = self.active[i].apply_verify(
                 k,
                 off,
                 &mut out,
@@ -811,8 +812,15 @@ impl BatchMtp<'_> {
                 &mut self.core.hash,
             );
             let seq = &mut self.active[i];
+            let fin = done.is_some() || (!ranked && seq.cancelled);
+            let keep_n = if fin {
+                1 + (seq.emitted - prev_emitted).min(accepted)
+            } else {
+                1 + accepted
+            };
+            keep[off..off + keep_n].fill(true);
             seq.history.extend_from_slice(&committed);
-            if done.is_some() || (!ranked && seq.cancelled) {
+            if fin {
                 finished[i] = true;
                 continue;
             }
@@ -829,6 +837,7 @@ impl BatchMtp<'_> {
                 });
             }
         }
+        self.core.target.commit_rows(&keep)?;
         let survivors = finished.iter().filter(|&&f| !f).count();
         let flight = mode::Flight {
             active: survivors,
@@ -921,36 +930,6 @@ impl BatchMtp<'_> {
         {
             let dt = self.read_dual_d_taps(taps, rows)?;
             peer.push_rows(buf, &dt, 0, rows);
-        }
-        Ok(())
-    }
-
-    /// Feeds one non-final dual prefill chunk directly into `MtpDrafter`.
-    fn run_mtp_prefill_chunk(
-        &mut self,
-        slot: u32,
-        pos0: u32,
-        tokens: &[u32],
-        taps: &TapsBuf,
-        d_w: usize,
-        m_w: usize,
-    ) -> Result<(), Error> {
-        let stride = d_w + m_w;
-        match taps {
-            TapsBuf::Device { addr, .. } => {
-                let h = TapsIn::Device {
-                    addr: *addr + (d_w * 4) as u64,
-                    rows: tokens.len(),
-                    stride,
-                };
-                self.drafter
-                    .run_taps(slot, pos0, tokens, h, Wants::NONE, true)?;
-            }
-            TapsBuf::Host(v) => {
-                let mt = take_cols(v, tokens.len(), stride, d_w, m_w);
-                self.drafter
-                    .run_taps(slot, pos0, tokens, TapsIn::Host(&mt), Wants::NONE, true)?;
-            }
         }
         Ok(())
     }

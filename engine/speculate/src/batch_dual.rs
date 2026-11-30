@@ -5,7 +5,8 @@ use crate::dual::{DualSelector, DualState, DualStep, split_taps};
 use crate::mtp_draft::{MtpDrafter, flush_mtp, take_cols};
 use crate::speculate::Drafter;
 use tessera_engine_hooks::Kept;
-use tessera_engine_hooks::{Error, Hooks, Row, TapsBuf};
+use tessera_engine_hooks::{Error, Hooks, Row, TapsBuf, TapsIn};
+use tessera_lower::Wants;
 
 mod dflash;
 mod interleave;
@@ -302,11 +303,19 @@ impl<'a> BatchMtp<'a> {
         let sampling = !self.active[0].sampler.greedy();
         let (mut out, taps) = self.core.target.step_verify_local(&rows, sampling)?;
         let ranked = self.core.target.rank().is_some();
+        let prev_emitted = self.active[0].emitted;
         let (accepted, committed, done) =
             self.active[0].apply_verify(k, 0, &mut out, self.core.max_ctx, &mut self.core.hash);
+        let fin = done.is_some() || (!ranked && self.active[0].cancelled);
+        let keep_n = if fin {
+            1 + (self.active[0].emitted - prev_emitted).min(accepted)
+        } else {
+            1 + accepted
+        };
+        self.core.target.commit(keep_n)?;
         self.active[0].history.extend_from_slice(&committed);
         let commit = committed.len();
-        if done.is_some() || (!ranked && self.active[0].cancelled) {
+        if fin {
             let mut seq = self.active.remove(0);
             if self.core.kept.is_some()
                 && let Some(solo) = seq.solo.take()
@@ -332,6 +341,36 @@ impl<'a> BatchMtp<'a> {
         let solo = seq.solo.as_mut().expect("solo state");
         solo.observe_tokens(k, accepted, &committed, None);
         self.solo_draft_live(0, Some((taps, commit)))
+    }
+
+    /// Feeds one non-final dual prefill chunk directly into `MtpDrafter`.
+    pub(crate) fn run_mtp_prefill_chunk(
+        &mut self,
+        slot: u32,
+        pos0: u32,
+        tokens: &[u32],
+        taps: &TapsBuf,
+        d_w: usize,
+        m_w: usize,
+    ) -> Result<(), Error> {
+        let stride = d_w + m_w;
+        match taps {
+            TapsBuf::Device { addr, .. } => {
+                let h = TapsIn::Device {
+                    addr: *addr + (d_w * 4) as u64,
+                    rows: tokens.len(),
+                    stride,
+                };
+                self.drafter
+                    .run_taps(slot, pos0, tokens, h, Wants::NONE, true)?;
+            }
+            TapsBuf::Host(v) => {
+                let mt = take_cols(v, tokens.len(), stride, d_w, m_w);
+                self.drafter
+                    .run_taps(slot, pos0, tokens, TapsIn::Host(&mt), Wants::NONE, true)?;
+            }
+        }
+        Ok(())
     }
 
     /// Proposes next drafts for solo sequence `idx` via `DualSelector`.
