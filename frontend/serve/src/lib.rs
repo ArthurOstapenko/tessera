@@ -22,6 +22,7 @@ pub mod ranks;
 #[cfg(test)]
 mod ranks_test;
 mod recover;
+pub mod responses;
 pub mod start;
 #[cfg(test)]
 mod start_test;
@@ -35,6 +36,7 @@ mod wire_test;
 
 use http::{Body, Request, Response};
 pub use images::base64;
+use responses::{MemoryStore, ResponseStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
@@ -55,6 +57,7 @@ pub(crate) struct Models {
     pub(crate) named: Vec<(String, Slot)>,
     pub(crate) fault: Fault,
     pub(crate) turns: Arc<Turns>,
+    pub(crate) responses: Arc<dyn ResponseStore>,
 }
 
 /// The one field of a request that picks its model.
@@ -93,7 +96,13 @@ impl Models {
             ("GET", path) if path.starts_with("/v1/models/") => {
                 model_card(slots, &path["/v1/models/".len()..], Some(&self.turns))
             }
-            _ => route(self.pick(&request.body), request),
+            _ => {
+                let slot = self.pick(&request.body);
+                if let Some(resp) = route_responses(slot, self.responses.clone(), request) {
+                    return resp;
+                }
+                route(slot, request)
+            }
         }
     }
 }
@@ -402,10 +411,63 @@ fn embeddings(slot: &Slot, body: &[u8]) -> Response {
 tessera_engine::metric_registry!(API = "api");
 tessera_engine::metric!(COMPLETIONS in API = Counter "tessera:completion_requests_total", "Requests to /v1/completions.");
 tessera_engine::metric!(CHATS in API = Counter "tessera:chat_requests_total", "Requests to /v1/chat/completions.");
+tessera_engine::metric!(RESPONSES in API = Counter "tessera:response_requests_total", "Requests to /v1/responses.");
 tessera_engine::metric!(MESSAGES in API = Counter "tessera:messages_requests_total", "Requests to /v1/messages.");
 tessera_engine::metric!(EMBEDS in API = Counter "tessera:embedding_requests_total", "Requests to /v1/embeddings.");
 tessera_engine::metric!(DECISIONS in API = Counter "tessera:systemone_requests_total", "Requests to /v1/systemone.");
 tessera_engine::metric!(IMAGES in API = Counter "tessera:image_requests_total", "Requests to /v1/images/generations.");
+
+/// Shared default in-memory store for `route`.
+fn default_store() -> Arc<dyn ResponseStore> {
+    static STORE: OnceLock<Arc<dyn ResponseStore>> = OnceLock::new();
+    STORE
+        .get_or_init(|| Arc::new(MemoryStore::default()))
+        .clone()
+}
+
+/// Routes stored `/v1/responses/{id}` read and delete requests.
+fn route_stored(store: &Arc<dyn ResponseStore>, method: &str, path: &str) -> Option<Response> {
+    let rest = path.strip_prefix("/v1/responses/")?;
+    match method {
+        "GET" => {
+            if let Some(raw) = rest.strip_suffix("/input_items") {
+                let id = decode_id(raw);
+                if id.is_empty() || raw.contains('/') {
+                    return Some(refuse(404, "no such route", None).into());
+                }
+                return Some(responses::input_items(&**store, &id));
+            }
+            let id = decode_id(rest);
+            if id.is_empty() || rest.contains('/') {
+                return Some(refuse(404, "no such route", None).into());
+            }
+            Some(responses::get(&**store, &id))
+        }
+        "DELETE" => {
+            let id = decode_id(rest);
+            if id.is_empty() || rest.contains('/') {
+                return Some(refuse(404, "no such route", None).into());
+            }
+            Some(responses::delete(&**store, &id))
+        }
+        _ => None,
+    }
+}
+
+/// Routes `/v1/responses` requests against `store`.
+pub(crate) fn route_responses(
+    slot: &Slot,
+    store: Arc<dyn ResponseStore>,
+    request: &Request,
+) -> Option<Response> {
+    match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/v1/responses") => {
+            RESPONSES.add(1);
+            Some(responses::create(slot, store, request))
+        }
+        (method, path) => route_stored(&store, method, path),
+    }
+}
 
 /// Answers one request.
 pub fn route(slot: &Slot, request: &Request) -> Response {
@@ -436,6 +498,10 @@ pub fn route(slot: &Slot, request: &Request) -> Response {
             CHATS.add(1);
             answer::chat_completions(slot, request)
         }
+        ("POST", "/v1/responses") => {
+            RESPONSES.add(1);
+            responses::create(slot, default_store(), request)
+        }
         ("POST", "/v1/messages") => {
             MESSAGES.add(1);
             messages::messages(slot, request)
@@ -444,6 +510,7 @@ pub fn route(slot: &Slot, request: &Request) -> Response {
             DECISIONS.add(1);
             decide::systemone(slot, body)
         }
-        _ => refuse(404, "no such route", None).into(),
+        (method, path) => route_stored(&default_store(), method, path)
+            .unwrap_or_else(|| refuse(404, "no such route", None).into()),
     }
 }

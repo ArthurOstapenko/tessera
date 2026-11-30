@@ -740,10 +740,7 @@ fn emit_event(
             if !send("content_block_start", start) {
                 return false;
             }
-            let raw = match &tc.function.arguments {
-                Value::String(s) => s.clone(),
-                other => serde_json::to_string(other).unwrap_or_else(|_| "{}".into()),
-            };
+            let raw = crate::answer::format_args(&tc.function.arguments);
             let delta = json!({"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": raw}});
             if !send("content_block_delta", delta) {
                 return false;

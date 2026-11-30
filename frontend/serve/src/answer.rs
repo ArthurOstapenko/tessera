@@ -7,8 +7,42 @@ use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use tessera_chat::{ResponseEvent, ResponseParser, ResponseStream, ToolCall};
-use tessera_engine::Ask;
+use tessera_engine::{Ask, Sampling};
 use tessera_tasks::api::{Finish, Params, Refused, Step, ToolChoice};
+
+/// Validates raw sampling knobs into engine `Sampling`.
+pub(crate) fn sampling(
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<i64>,
+    min_p: Option<f32>,
+    seed: Option<i64>,
+) -> Result<Sampling, Refusal> {
+    let temperature = temperature.unwrap_or(0.0);
+    if !temperature.is_finite() || temperature < 0.0 {
+        return Err(bad("temperature must be non-negative", "temperature"));
+    }
+    let top_p = top_p.unwrap_or(1.0);
+    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
+        return Err(bad("top_p must be in (0, 1]", "top_p"));
+    }
+    let top_k = match top_k {
+        None | Some(-1) | Some(0) => 0,
+        Some(k) if k > 0 => k as usize,
+        Some(_) => return Err(bad("top_k must be -1 or non-negative", "top_k")),
+    };
+    let min_p = min_p.unwrap_or(0.0);
+    if !min_p.is_finite() || !(0.0..=1.0).contains(&min_p) {
+        return Err(bad("min_p must be in [0, 1]", "min_p"));
+    }
+    Ok(Sampling {
+        temperature,
+        top_p,
+        top_k,
+        min_p,
+        seed: seed.map(|s| s as u64),
+    })
+}
 
 /// An answer's OpenAI shape.
 #[derive(Clone, Copy, PartialEq)]
@@ -76,7 +110,7 @@ fn fresh_id(kind: Kind) -> String {
 }
 
 /// Generates a fresh tool-call id unique within this process.
-fn next_call_id() -> String {
+pub(crate) fn next_call_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     format!("call_{:x}{n:x}", wire::now())
@@ -87,12 +121,17 @@ fn call_id(call: &ToolCall) -> String {
     call.id.clone().unwrap_or_else(next_call_id)
 }
 
-/// Formats one tool call in OpenAI's JSON shape.
-fn format_call(call: &ToolCall, index: Option<usize>) -> Value {
-    let args = match &call.function.arguments {
+/// Serializes tool call arguments into a JSON string.
+pub(crate) fn format_args(arguments: &Value) -> String {
+    match arguments {
         Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap_or_else(|_| "{}".into()),
-    };
+    }
+}
+
+/// Formats one tool call in OpenAI's JSON shape.
+fn format_call(call: &ToolCall, index: Option<usize>) -> Value {
+    let args = format_args(&call.function.arguments);
     let mut obj = Map::new();
     if let Some(i) = index {
         obj.insert("index".into(), json!(i));
@@ -107,11 +146,16 @@ fn format_call(call: &ToolCall, index: Option<usize>) -> Value {
 }
 
 /// The tokens asked for, or the room the context leaves.
-fn budget(model: &Model, prompt: usize, asked: Option<usize>) -> Result<usize, Refusal> {
+pub(crate) fn budget(
+    model: &Model,
+    prompt: usize,
+    asked: Option<usize>,
+    param: &'static str,
+) -> Result<usize, Refusal> {
     let context = model.info.context;
     let room = context.saturating_sub(prompt);
     match asked {
-        Some(0) => Err(bad("max_tokens must be at least 1", "max_tokens")),
+        Some(0) => Err(bad(format!("{param} must be at least 1"), param)),
         Some(n) if n <= room => Ok(n),
         None if room > 0 => Ok(room),
         _ => {
@@ -122,7 +166,7 @@ fn budget(model: &Model, prompt: usize, asked: Option<usize>) -> Result<usize, R
                  Please reduce the length of the messages or completion.",
                 prompt + n
             );
-            Err(bad(message, "max_tokens"))
+            Err(bad(message, param))
         }
     }
 }
@@ -146,7 +190,13 @@ fn start(
     if prompt.is_empty() {
         return Err(bad("the prompt is empty", "prompt"));
     }
-    let sampling = common.sampling()?;
+    let sampling = sampling(
+        common.temperature,
+        common.top_p,
+        common.top_k,
+        common.min_p,
+        common.seed,
+    )?;
     let penalties = common.penalties()?;
     let thinking = common.thinking()?;
     let sequence = common.sequence()?;
@@ -158,7 +208,7 @@ fn start(
             .map_err(|e| bad(e.to_string(), "messages"))?;
         (expanded, Some(vis))
     };
-    let max_tokens = budget(model, prompt.len(), asked)?;
+    let max_tokens = budget(model, prompt.len(), asked, "max_tokens")?;
     let min_tokens = common.min_tokens.unwrap_or(0);
     if min_tokens > max_tokens {
         return Err(bad("min_tokens must not exceed max_tokens", "min_tokens"));
@@ -254,36 +304,13 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
     }
     let (mut prompt, images, tools) = crate::render(model, c.messages, allow_tools)?;
     let mut thinking = parser.as_ref().is_some_and(|p| p.starts_thinking(&prompt));
-    let mut forced_prefix = String::new();
-    let mut guide_choice = tool_choice.clone();
-    if tool_choice != ToolChoice::Auto
-        && model
-            .generator
-            .as_ref()
-            .is_some_and(|g| !g.supports_guides())
-    {
-        let name = match &tool_choice {
-            ToolChoice::Function(n) => Some(n.as_str()),
-            ToolChoice::Required | ToolChoice::Auto => None,
-        };
-        let open = parser
-            .as_ref()
-            .and_then(|p| p.call_prefix(name))
-            .ok_or_else(|| bad("this model cannot force a tool call", "tool_choice"))?;
-        if thinking {
-            let close = parser
-                .as_ref()
-                .and_then(|p| p.markers().think_close.into_iter().next())
-                .ok_or_else(|| bad("this model cannot force a tool call", "tool_choice"))?;
-            prompt.push('\n');
-            prompt.push_str(close);
-            prompt.push_str("\n\n");
-            thinking = false;
-        }
-        prompt.push_str(&open);
-        forced_prefix = open;
-        guide_choice = ToolChoice::Auto;
-    }
+    let (forced_prefix, guide_choice) = force_prefix(
+        model,
+        parser.as_ref(),
+        &mut prompt,
+        &mut thinking,
+        &tool_choice,
+    )?;
     let prompt = model
         .tokens
         .encode(&prompt)
@@ -343,46 +370,19 @@ impl Started {
     }
 
     fn missing_call(&self) -> Refusal {
-        let msg = match &self.parsing.tool_choice {
-            ToolChoice::Function(name) => format!("model did not call required tool `{name}`"),
-            _ => "model did not produce the required tool call".into(),
-        };
-        refuse(500, msg, None)
+        missing_call(&self.parsing.tool_choice)
     }
 
     fn check_call_name(&self, name: &str) -> Result<(), Refusal> {
-        match &self.parsing.tool_choice {
-            ToolChoice::Auto => Ok(()),
-            ToolChoice::Required => match self.parsing.allowed_tools.iter().any(|t| t == name) {
-                true => Ok(()),
-                false => Err(refuse(
-                    500,
-                    format!("model called undeclared tool `{name}`"),
-                    None,
-                )),
-            },
-            ToolChoice::Function(want) => match name == want {
-                true => Ok(()),
-                false => Err(refuse(
-                    500,
-                    format!("model called `{name}` instead of required tool `{want}`"),
-                    None,
-                )),
-            },
-        }
+        check_call_name(&self.parsing.tool_choice, &self.parsing.allowed_tools, name)
     }
 
     fn check_calls(&self, calls: &[ToolCall]) -> Result<(), Refusal> {
-        if self.parsing.tool_choice == ToolChoice::Auto {
-            return Ok(());
-        }
-        if calls.is_empty() {
-            return Err(self.missing_call());
-        }
-        for call in calls {
-            self.check_call_name(&call.function.name)?;
-        }
-        Ok(())
+        check_calls(
+            &self.parsing.tool_choice,
+            &self.parsing.allowed_tools,
+            calls,
+        )
     }
 
     fn chat_choice(&self, text: &str, end: Option<Finish>) -> Result<Value, Refusal> {
@@ -455,76 +455,21 @@ impl Started {
 
     /// Waits for the end and answers in one body.
     fn whole(self) -> Response {
-        let mut text = self.parsing.forced_prefix.clone();
-        let mut reasoning = 0usize;
-        let mut stream = self
-            .parsing
-            .parser
-            .as_ref()
-            .map(|p| p.stream(self.parsing.tools, self.parsing.thinking));
-        let mut events = Vec::new();
-        let mut seen = 0usize;
-        if !self.parsing.forced_prefix.is_empty()
-            && let Some(s) = &mut stream
-        {
-            feed_stream(
-                s,
-                Some(0),
-                &self.parsing.forced_prefix,
-                false,
-                &mut events,
-                &mut reasoning,
-            );
-            events.clear();
-        }
-        while let Ok(step) = self.steps.recv() {
-            match step {
-                Step::Token { text: piece, .. } => {
-                    seen += 1;
-                    if let Some(s) = &mut stream {
-                        events.clear();
-                        feed_stream(s, Some(seen), &piece, false, &mut events, &mut reasoning);
-                    }
-                    text += &piece;
-                }
-                Step::Text { token, text: piece } => {
-                    seen = seen.max(token);
-                    if let Some(s) = &mut stream {
-                        events.clear();
-                        feed_stream(s, Some(token), &piece, false, &mut events, &mut reasoning);
-                    }
-                    text += &piece;
-                }
-                Step::Done {
-                    text: rest,
-                    finish,
-                    tokens,
-                    cached,
-                } => {
-                    if let Some(s) = &mut stream {
-                        events.clear();
-                        let tok = (!rest.is_empty()).then(|| {
-                            if seen < tokens {
-                                seen += 1;
-                            }
-                            seen
-                        });
-                        feed_stream(s, tok, &rest, true, &mut events, &mut reasoning);
-                        if finish == Finish::Stop && s.unclosed_initial_thinking() {
-                            reasoning = 0;
-                        }
-                    }
-                    text += &rest;
-                    let choice = match self.choice(&text, Some(finish)) {
-                        Ok(choice) => choice,
-                        Err(refused) => return refused.into(),
-                    };
-                    let usage = Some((tokens, reasoning.min(tokens), cached));
-                    return Response::json(200, &self.body(json!([choice]), usage));
-                }
-            }
-        }
-        refuse(500, "the inference worker stopped", None).into()
+        let Some((text, finish, tokens, reasoning, cached)) = collect_steps(
+            &self.steps,
+            self.parsing.parser.as_ref(),
+            self.parsing.tools,
+            self.parsing.thinking,
+            &self.parsing.forced_prefix,
+        ) else {
+            return refuse(500, "the inference worker stopped", None).into();
+        };
+        let choice = match self.choice(&text, Some(finish)) {
+            Ok(choice) => choice,
+            Err(refused) => return refused.into(),
+        };
+        let usage = Some((tokens, reasoning.min(tokens), cached));
+        Response::json(200, &self.body(json!([choice]), usage))
     }
 
     /// Sends each step as a chunk, then `[DONE]`.
@@ -622,30 +567,7 @@ impl Started {
             );
         }
         while let Ok(step) = self.steps.recv() {
-            let (tok, text, end) = match step {
-                Step::Token { text, .. } => {
-                    seen += 1;
-                    (Some(seen), text, None)
-                }
-                Step::Text { token, text } => {
-                    seen = seen.max(token);
-                    (Some(token), text, None)
-                }
-                Step::Done {
-                    text,
-                    finish,
-                    tokens,
-                    cached,
-                } => {
-                    let tok = (!text.is_empty()).then(|| {
-                        if seen < tokens {
-                            seen += 1;
-                        }
-                        seen
-                    });
-                    (tok, text, Some((finish, (tokens, cached))))
-                }
-            };
+            let (tok, text, end) = next_step(step, &mut seen);
             feed_stream(
                 &mut stream,
                 tok,
@@ -735,7 +657,7 @@ impl Started {
                     return;
                 }
             }
-            if let Some((reason, (tokens, cached))) = end {
+            if let Some((reason, tokens, cached)) = end {
                 if forced && calls == 0 {
                     send(self.missing_call().body());
                     let _ = out.send("[DONE]".into());
@@ -772,8 +694,98 @@ impl Started {
 /// Asks to profile launches while the answer runs.
 const PROFILE: &str = "x-tessera-profile";
 
+/// Forces a tool call prefix when guides are absent.
+pub(crate) fn force_prefix(
+    model: &Model,
+    parser: Option<&ResponseParser>,
+    prompt: &mut String,
+    thinking: &mut bool,
+    choice: &ToolChoice,
+) -> Result<(String, ToolChoice), Refusal> {
+    if *choice == ToolChoice::Auto
+        || !model
+            .generator
+            .as_ref()
+            .is_some_and(|g| !g.supports_guides())
+    {
+        return Ok((String::new(), choice.clone()));
+    }
+    let name = match choice {
+        ToolChoice::Function(n) => Some(n.as_str()),
+        ToolChoice::Required | ToolChoice::Auto => None,
+    };
+    let open = parser
+        .and_then(|p| p.call_prefix(name))
+        .ok_or_else(|| bad("this model cannot force a tool call", "tool_choice"))?;
+    if *thinking {
+        let close = parser
+            .and_then(|p| p.markers().think_close.into_iter().next())
+            .ok_or_else(|| bad("this model cannot force a tool call", "tool_choice"))?;
+        prompt.push('\n');
+        prompt.push_str(close);
+        prompt.push_str("\n\n");
+        *thinking = false;
+    }
+    prompt.push_str(&open);
+    Ok((open, ToolChoice::Auto))
+}
+
+/// Error when a required tool call is absent.
+pub(crate) fn missing_call(choice: &ToolChoice) -> Refusal {
+    let msg = match choice {
+        ToolChoice::Function(name) => format!("model did not call required tool `{name}`"),
+        _ => "model did not produce the required tool call".into(),
+    };
+    refuse(500, msg, None)
+}
+
+/// Validates one called tool name against `choice`.
+pub(crate) fn check_call_name(
+    choice: &ToolChoice,
+    allowed: &[String],
+    name: &str,
+) -> Result<(), Refusal> {
+    match choice {
+        ToolChoice::Auto => Ok(()),
+        ToolChoice::Required => match allowed.iter().any(|t| t == name) {
+            true => Ok(()),
+            false => Err(refuse(
+                500,
+                format!("model called undeclared tool `{name}`"),
+                None,
+            )),
+        },
+        ToolChoice::Function(want) => match name == want {
+            true => Ok(()),
+            false => Err(refuse(
+                500,
+                format!("model called `{name}` instead of required tool `{want}`"),
+                None,
+            )),
+        },
+    }
+}
+
+/// Validates all tool calls against `choice`.
+pub(crate) fn check_calls(
+    choice: &ToolChoice,
+    allowed: &[String],
+    calls: &[ToolCall],
+) -> Result<(), Refusal> {
+    if *choice == ToolChoice::Auto {
+        return Ok(());
+    }
+    if calls.is_empty() {
+        return Err(missing_call(choice));
+    }
+    for call in calls {
+        check_call_name(choice, allowed, &call.function.name)?;
+    }
+    Ok(())
+}
+
 /// A hold on the profile count, if `request` asks.
-fn ask(model: &Model, request: &Request) -> Result<Option<Ask>, Refusal> {
+pub(crate) fn ask(model: &Model, request: &Request) -> Result<Option<Ask>, Refusal> {
     let Some(value) = request.header(PROFILE).filter(|v| *v != "0") else {
         return Ok(None);
     };
@@ -801,8 +813,86 @@ pub(crate) fn chat_completions(slot: &Slot, request: &Request) -> Response {
     }
 }
 
+/// Maps one generator step into token index, text, and end.
+pub(crate) fn next_step(
+    step: Step,
+    seen: &mut usize,
+) -> (Option<usize>, String, Option<(Finish, usize, usize)>) {
+    match step {
+        Step::Token { text, .. } => {
+            *seen += 1;
+            (Some(*seen), text, None)
+        }
+        Step::Text { token, text } => {
+            *seen = (*seen).max(token);
+            (Some(token), text, None)
+        }
+        Step::Done {
+            text,
+            finish,
+            tokens,
+            cached,
+        } => {
+            let tok = (!text.is_empty()).then(|| {
+                if *seen < tokens {
+                    *seen += 1;
+                }
+                *seen
+            });
+            (tok, text, Some((finish, tokens, cached)))
+        }
+    }
+}
+
+/// Drains `steps` into full text, finish, and token counts.
+pub(crate) fn collect_steps(
+    steps: &mpsc::Receiver<Step>,
+    parser: Option<&ResponseParser>,
+    tools: bool,
+    thinking: bool,
+    forced_prefix: &str,
+) -> Option<(String, Finish, usize, usize, usize)> {
+    let mut text = forced_prefix.to_string();
+    let mut reasoning = 0usize;
+    let mut stream = parser.map(|p| p.stream(tools, thinking));
+    let mut events = Vec::new();
+    let mut seen = 0usize;
+    if !forced_prefix.is_empty()
+        && let Some(s) = &mut stream
+    {
+        feed_stream(
+            s,
+            Some(0),
+            forced_prefix,
+            false,
+            &mut events,
+            &mut reasoning,
+        );
+        events.clear();
+    }
+    while let Ok(step) = steps.recv() {
+        let (tok, piece, end) = next_step(step, &mut seen);
+        if let Some(s) = &mut stream {
+            events.clear();
+            feed_stream(s, tok, &piece, end.is_some(), &mut events, &mut reasoning);
+        }
+        text += &piece;
+        if let Some((finish, tokens, cached)) = end {
+            if finish == Finish::Stop
+                && stream
+                    .as_ref()
+                    .is_some_and(|s| s.unclosed_initial_thinking())
+            {
+                reasoning = 0;
+            }
+            return Some((text, finish, tokens, reasoning, cached));
+        }
+    }
+    None
+}
+
 /// Feeds one token's text to `stream` and updates reasoning count.
-fn feed_stream(
+pub(crate) fn feed_stream(
     stream: &mut ResponseStream<'_>,
     token: Option<usize>,
     text: &str,

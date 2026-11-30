@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tessera_chat::{FunctionCall, Message, ToolCall};
-use tessera_engine::{Penalties, Sampling};
+use tessera_engine::Penalties;
 use tessera_tasks::api::{
     EmbedInput, EmbedMessage, EmbedOptions, EmbedPart, Format, ToolChoice as TaskToolChoice,
 };
@@ -96,7 +96,7 @@ pub(crate) trait Bagged {
 }
 
 /// The keys of `bag`, under `path`.
-fn paths(path: &str, bag: &Bag) -> impl Iterator<Item = String> {
+pub(crate) fn paths(path: &str, bag: &Bag) -> impl Iterator<Item = String> {
     bag.keys().map(move |k| format!("{path}.{k}"))
 }
 
@@ -264,34 +264,6 @@ pub(crate) enum Switch {
 }
 
 impl Common {
-    /// Validated sampling parameters for this request.
-    pub(crate) fn sampling(&self) -> Result<Sampling, Refusal> {
-        let temperature = self.temperature.unwrap_or(0.0);
-        if !temperature.is_finite() || temperature < 0.0 {
-            return Err(bad("temperature must be non-negative", "temperature"));
-        }
-        let top_p = self.top_p.unwrap_or(1.0);
-        if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
-            return Err(bad("top_p must be in (0, 1]", "top_p"));
-        }
-        let top_k = match self.top_k {
-            None | Some(-1) | Some(0) => 0,
-            Some(k) if k > 0 => k as usize,
-            Some(_) => return Err(bad("top_k must be -1 or non-negative", "top_k")),
-        };
-        let min_p = self.min_p.unwrap_or(0.0);
-        if !min_p.is_finite() || !(0.0..=1.0).contains(&min_p) {
-            return Err(bad("min_p must be in [0, 1]", "min_p"));
-        }
-        Ok(Sampling {
-            temperature,
-            top_p,
-            top_k,
-            min_p,
-            seed: self.seed.map(|s| s as u64),
-        })
-    }
-
     /// Validated logit penalties for this request.
     pub(crate) fn penalties(&self) -> Result<Penalties, Refusal> {
         let repetition = self.repetition_penalty.unwrap_or(1.0);

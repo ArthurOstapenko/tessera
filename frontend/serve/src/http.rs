@@ -482,7 +482,7 @@ fn write_cors(out: &mut String, origin: &str) {
 fn preflight(stream: &mut TcpStream, origin: &str, close: bool) -> io::Result<()> {
     let mut out = format!("HTTP/1.1 204 {}\r\n", reason(204));
     write_cors(&mut out, origin);
-    out += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+    out += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n";
     out += "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\n";
     out += "Access-Control-Max-Age: 86400\r\nContent-Length: 0\r\n";
     if close {

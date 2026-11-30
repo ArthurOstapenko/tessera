@@ -42,6 +42,7 @@ fn health_boot_phases() {
         named: vec![("m".into(), slot.clone())],
         fault: Fault::default(),
         turns: turns.clone(),
+        responses: Arc::new(crate::responses::MemoryStore::default()),
     };
     let outer = Progress::new(open.clone()).step("load m", Unit::Items, None);
     let warm = outer.progress().step("warm plans", Unit::Items, Some(2));
@@ -178,6 +179,7 @@ fn models_fault_routes() {
         named: vec![("m".into(), empty)],
         fault: fault.clone(),
         turns: turns.clone(),
+        responses: Arc::new(crate::responses::MemoryStore::default()),
     };
     assert_eq!(models_call(&models, None, "/health", None).0, 503);
     assert_eq!(models_call(&models, None, "/v1/models", None).0, 503);
@@ -203,6 +205,7 @@ fn models_fault_routes() {
         named: vec![("m".into(), slot)],
         fault: crashed.clone(),
         turns,
+        responses: Arc::new(crate::responses::MemoryStore::default()),
     };
     assert_eq!(models_call(&live, None, "/health", None).0, 200);
     let _ = crashed.set(msg.into());

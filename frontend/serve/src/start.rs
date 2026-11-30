@@ -99,6 +99,8 @@ pub struct Options {
     pub quantum: f64,
     /// More models to serve beside this one.
     pub also: Vec<Options>,
+    /// Optional pluggable store for `/v1/responses`.
+    pub response_store: Option<Arc<dyn crate::responses::ResponseStore>>,
 }
 
 impl Default for Options {
@@ -142,6 +144,7 @@ impl Default for Options {
             priority: 0,
             quantum: 4.0,
             also: Vec::new(),
+            response_store: None,
         }
     }
 }
@@ -389,6 +392,10 @@ pub(crate) fn spawn_worker<F>(
 /// Loads each model on a thread and sends back failures.
 fn spawn_all(mut options: Options) -> (Models, Receiver<String>) {
     let turns = Turns::new(options.seating());
+    let responses = options
+        .response_store
+        .take()
+        .unwrap_or_else(|| Arc::new(crate::responses::MemoryStore::default()));
     let also = std::mem::take(&mut options.also);
     let count = 1 + also.len();
     let (failures, failed) = channel();
@@ -419,6 +426,7 @@ fn spawn_all(mut options: Options) -> (Models, Receiver<String>) {
             named,
             fault,
             turns,
+            responses,
         },
         failed,
     )

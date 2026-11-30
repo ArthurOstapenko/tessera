@@ -108,7 +108,7 @@ fn cors_preflight() {
     assert!(out.starts_with("HTTP/1.1 204 No Content\r\n"), "{out}");
     assert!(out.contains("Access-Control-Allow-Origin: https://app.example\r\n"));
     assert!(out.contains("Vary: Origin\r\n"));
-    assert!(out.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"));
+    assert!(out.contains("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"));
     assert!(out.contains("HTTP/1.1 200 OK\r\n"));
 }
 
