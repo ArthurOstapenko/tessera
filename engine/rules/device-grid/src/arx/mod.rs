@@ -16,7 +16,7 @@ const SELF_COPY: &str = include_str!("self_copy.cuh");
 const WIRE: &str = include_str!("arx_wire.cuh");
 const THREADS: u32 = 256;
 /// Byte threshold switching from one-shot to two-shot RS/AG.
-const TWO_SHOT_BYTES: usize = 256 << 10;
+const TWO_SHOT_BYTES: usize = 512 << 10;
 /// Single-lane inline-tail threshold for small one-shot mesh sums.
 const SINGLE_LANE_BYTES: usize = 128 << 10;
 /// Single-CTA threshold for tiny one-shot sums.
