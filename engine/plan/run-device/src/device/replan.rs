@@ -162,21 +162,35 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let (ctx, unified) = (self.ctx, self.ctx.unified());
         let alloc_start = self.base.profile.is_some().then(Instant::now);
         let mut allocated = false;
-        let pager = self.pager.as_ref();
-        let sized = |w, p| pager.and_then(|g| g.slot_bytes(w, p));
         self.dirty = true;
         let before = self.retired.len();
-        let bound =
-            self.base
+        let mut bind_once = |this: &mut Self, sum: &mut Option<&mut (dyn Sum + 'static)>| {
+            let pager = this.pager.as_ref();
+            let sized = |w, p| pager.and_then(|g| g.slot_bytes(w, p));
+            this.base
                 .held
-                .bind_sized(plan, sized, &mut self.retired, |zone, bytes, holds| {
+                .bind_sized(plan, sized, &mut this.retired, |zone, bytes, holds| {
                     allocated = true;
                     if let Some(g) = sum.as_deref_mut() {
                         g.pause()?;
                     }
                     let buffer = crate::kv::alloc_buf(ctx, unified, bytes, holds)?;
                     Ok(Buffer::new(zone, buffer))
-                });
+                })
+        };
+        let bound = match bind_once(self, &mut sum) {
+            Ok(r) => Ok(r),
+            Err(_) if self.base.held.grows_large_scratch(plan) => {
+                // Free large scratch before retrying to avoid peak overlap.
+                if let Some(pager) = &mut self.pager {
+                    pager.unlend(self.ctx, None)?;
+                }
+                self.base.held.drop_scratch(&mut self.retired);
+                self.retire(sum.as_deref_mut(), true)?;
+                bind_once(self, &mut sum)
+            }
+            Err(e) => Err(e),
+        };
         let replaced = match bound {
             Ok(r) => r,
             Err(e) => {

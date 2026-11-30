@@ -4,6 +4,8 @@ pub mod check;
 mod cpu;
 pub mod grid;
 pub mod held;
+#[cfg(test)]
+mod held_test;
 pub mod kernels;
 mod loopback;
 pub mod open;

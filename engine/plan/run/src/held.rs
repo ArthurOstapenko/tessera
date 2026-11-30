@@ -525,6 +525,50 @@ impl Held {
         Ok(replaced)
     }
 
+    /// Whether `plan` grows a large scratch slot past 256 MiB.
+    pub fn grows_large_scratch(&self, plan: &Plan) -> bool {
+        let mut special = vec![false; plan.buffers.len()];
+        for l in &plan.weights {
+            special[l.slot.buffer as usize] = true;
+        }
+        for &(_, slot) in &plan.kept {
+            special[slot.buffer as usize] = true;
+        }
+        if let Some(s) = plan.table {
+            special[s.buffer as usize] = true;
+        }
+        if let Some(s) = plan.counters {
+            special[s.buffer as usize] = true;
+        }
+        let mut seen: HashMap<u32, usize> = HashMap::new();
+        for (b, &bytes) in plan.buffers.iter().enumerate() {
+            if special[b] {
+                continue;
+            }
+            let zone = plan.zone(b as u32);
+            let slot = seen.entry(zone).or_insert(0);
+            let idx = *slot;
+            *slot += 1;
+            if let Some(&at) = self.scratch.get(&zone).and_then(|s| s.get(idx))
+                && bytes > SCRATCH_STEP_AT
+                && self.all[at].bytes() < bytes
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Retires held scratch buffers before allocating larger replacements.
+    pub fn drop_scratch(&mut self, retired: &mut Vec<Buffer>) {
+        if self.scratch.is_empty() {
+            return;
+        }
+        self.scratch.clear();
+        self.bound.clear();
+        self.compact(retired);
+    }
+
     /// Reuses a zone's `slot`-th scratch buffer, growing in place.
     fn bind_scratch(
         &mut self,
@@ -540,13 +584,13 @@ impl Held {
                 return Ok(at);
             }
             // Scratch grows in steps, so a growing context reuses it.
-            let want = bytes.max(LEAST).next_power_of_two();
+            let want = scratch_size(bytes);
             let fresh = alloc(zone, want, Holds::Other)?;
             retired.push(std::mem::replace(&mut self.all[at], fresh));
             self.generation = self.generation.wrapping_add(1);
             return Ok(at);
         }
-        let want = bytes.max(LEAST).next_power_of_two();
+        let want = scratch_size(bytes);
         let at = self.all.len();
         self.all.push(alloc(zone, want, Holds::Other)?);
         self.generation = self.generation.wrapping_add(1);
@@ -792,6 +836,19 @@ impl Held {
         self.all.push(fresh);
         self.counters = Some(at);
         Ok(at)
+    }
+}
+
+const SCRATCH_STEP_AT: usize = 256 << 20;
+
+/// Rounds scratch bytes past 256 MiB in 64 MiB steps.
+pub(crate) fn scratch_size(bytes: usize) -> usize {
+    const STEP: usize = 64 << 20;
+    let need = bytes.max(LEAST);
+    if need <= SCRATCH_STEP_AT {
+        need.next_power_of_two()
+    } else {
+        need.next_multiple_of(STEP)
     }
 }
 
