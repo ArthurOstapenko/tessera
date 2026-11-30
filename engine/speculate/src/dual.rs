@@ -329,7 +329,7 @@ pub(crate) fn read_dev_cols(
     if rows == 0 {
         return Ok(Vec::new());
     }
-    if rows == 1 || rows <= 64 || width * 2 >= stride {
+    if rows == 1 || width * 2 >= stride {
         let len = (rows - 1) * stride + width;
         let sub = tessera_lower::Slot {
             offset: slot.offset + col_off * 4,
@@ -491,11 +491,14 @@ impl DualState {
         let total = d_w + m_w;
         if !use_mtp {
             let mut mtp_valid = None;
+            let probe_mtp = self.selector.should_probe_mtp();
             let live_dev = match live {
                 Some((TapsBuf::Device { slot, addr, .. }, commit)) if self.d_pending.is_empty() => {
-                    let mt = read_dev_cols(target.runner(), slot, commit, total, d_w, m_w)?;
-                    self.m_taps.extend_from_slice(&mt);
-                    Some((addr, commit))
+                    if probe_mtp {
+                        let mt = read_dev_cols(target.runner(), slot, commit, total, d_w, m_w)?;
+                        self.m_taps.extend_from_slice(&mt);
+                    }
+                    Some((slot, addr, commit))
                 }
                 Some((taps, commit)) => {
                     let raw = taps.into_host(target.runner(), total)?;
@@ -506,13 +509,13 @@ impl DualState {
                 }
                 None => None,
             };
-            if self.selector.should_probe_mtp() {
+            if probe_mtp {
                 let (ms, toks, taps) = self.take_mtp(step.start);
                 self.last_mtp_d1 = flush_mtp(target, mtp, step.slot, ms, &toks, &taps, step.chunk)?;
                 mtp_valid = Some(ms as usize + toks.len());
             }
             let (mut drafts, lp) = match live_dev {
-                Some((addr, commit)) => {
+                Some((slot, addr, commit)) => {
                     let wants = dflash.draft_wants();
                     let inp = TapsIn::Device {
                         addr,
@@ -529,6 +532,10 @@ impl DualState {
                         wants,
                     )?;
                     self.d_ctx_pos = d_start;
+                    if !probe_mtp {
+                        let mt = read_dev_cols(target.runner(), slot, commit, total, d_w, m_w)?;
+                        self.m_taps.extend_from_slice(&mt);
+                    }
                     dflash.read_draft(&out)?
                 }
                 None => self.step_dflash(dflash, step.slot, step.anchor, d_start)?,

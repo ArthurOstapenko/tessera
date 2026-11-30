@@ -494,23 +494,16 @@ impl BatchMtp<'_> {
                 self.dual.as_mut().expect("dual peer").pending_timing =
                     Some((rows.len() as u32, ms));
             }
-            let all_m = if let Some(max_end) = jobs.iter().map(|j| j.tap_row_off + j.commit).max() {
-                read_cols_at(
+            for job in &jobs {
+                let m_taps = read_cols_at(
                     self.core.target.runner(),
                     &raw_taps,
-                    0,
-                    max_end,
+                    job.tap_row_off,
+                    job.commit,
                     total,
                     d_w,
                     m_w,
-                )?
-            } else {
-                Vec::new()
-            };
-            for job in &jobs {
-                let lo = job.tap_row_off * m_w;
-                let hi = (job.tap_row_off + job.commit) * m_w;
-                let m_taps = &all_m[lo..hi];
+                )?;
                 let need_flush = {
                     let df = self.active[job.active_idx]
                         .batch_df
@@ -518,7 +511,7 @@ impl BatchMtp<'_> {
                         .expect("batch_df");
                     df.d_ctx_pos = job.d_new;
                     df.m_tokens.extend_from_slice(&job.committed);
-                    df.m_taps.extend_from_slice(m_taps);
+                    df.m_taps.extend_from_slice(&m_taps);
                     let cap = (self.core.prefill_chunk * 16).max(1024);
                     df.m_tokens.len() >= cap
                 };
