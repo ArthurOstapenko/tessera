@@ -498,7 +498,7 @@ pub(crate) fn scan_cover(cover: &Cover<'_>, own: &[Option<u32>]) -> Scan {
         if cover.tree.alias(t) {
             continue;
         }
-        let Some(Some(choice)) = &cover.best[idx][zone as usize] else {
+        let Some(choice) = cover.get_best(t, zone) else {
             continue;
         };
         offered.push((cover.tree.node(t).from, choice.offered.clone()));

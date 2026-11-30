@@ -225,6 +225,13 @@ impl Draft {
 
 /// A rule's drafts grouped into ways, in first-seen order.
 pub(crate) fn ways(drafts: Vec<Draft>) -> Vec<Vec<Draft>> {
+    if drafts.is_empty() {
+        return Vec::new();
+    }
+    let first = drafts[0].choice;
+    if drafts.len() == 1 || drafts[1..].iter().all(|d| d.choice == first) {
+        return vec![drafts];
+    }
     let mut ways: Vec<(usize, Vec<Draft>)> = Vec::new();
     for d in drafts {
         match ways.iter_mut().find(|(c, _)| *c == d.choice) {

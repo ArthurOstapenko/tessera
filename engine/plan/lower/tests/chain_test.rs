@@ -760,3 +760,67 @@ fn derived_load_key_explicit() {
     assert_eq!(ba.seconds(&pb, len), fb);
     assert_eq!(ba.seconds(&pa, len), fa);
 }
+
+#[test]
+fn gpu_skips_lacked_rules() {
+    use tessera_lower::{Backend, Draft, Propose, Rule, T, select};
+
+    static PROBES: AtomicUsize = AtomicUsize::new(0);
+    struct MetalOnly;
+    impl Propose for MetalOnly {
+        fn at(&self, _: &Tree, _: T) -> Option<Vec<Draft>> {
+            PROBES.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        fn lacks(&self) -> &'static [Backend] {
+            &[Backend::Cuda]
+        }
+    }
+    static RULE: Rule = Rule {
+        name: "test_metal_only_lacks_cuda",
+        propose: &MetalOnly,
+        module: module_path!(),
+    };
+
+    let mut g = Graph::new(vec![Dim::bounded(Rows, 16)]);
+    let ty = TensorType::new([Rows], DType::F32);
+    g.entries.push(Entry {
+        kind: EntryKind::Forward,
+        inputs: vec![Port {
+            role: Role::Tokens,
+            ty: ty.clone(),
+        }],
+        outputs: vec![Output {
+            role: Role::Logits,
+            node: NodeId(1),
+        }],
+    });
+    g.nodes.push(Node {
+        op: Op::Input { entry: 0, port: 0 },
+        args: vec![],
+        ty: ty.clone(),
+        numerics: None,
+    });
+    g.nodes.push(Node {
+        op: Op::Row(Row(vec![Stage::Act(Act::Silu)])),
+        args: vec![NodeId(0)],
+        ty,
+        numerics: None,
+    });
+
+    PROBES.store(0, Ordering::Relaxed);
+    let cuda = gb10_device().adding(&RULE);
+    let _ = select(&g, 0, &[(Rows, 8)], &cuda);
+    assert_eq!(PROBES.load(Ordering::Relaxed), 0);
+
+    let metal = Device::default()
+        .on(tessera_lower::Platform {
+            name: "Apple M4".into(),
+            backend: "metal".into(),
+            limits: tessera_lower::Limits::assumed(),
+            ..tessera_lower::Platform::default()
+        })
+        .adding(&RULE);
+    let _ = select(&g, 0, &[(Rows, 8)], &metal);
+    assert!(PROBES.load(Ordering::Relaxed) > 0);
+}

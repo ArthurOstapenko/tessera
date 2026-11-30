@@ -108,8 +108,14 @@ pub(crate) fn lookup(sizes: &[(DimName, u64)], name: DimName) -> Option<u64> {
 pub struct Tree<'a> {
     pub g: &'a Graph,
     nodes: Vec<Node>,
+    /// Per node: product of `node.shape`.
+    elements: Vec<usize>,
     /// Per node: how many arguments and outputs name it.
     readers: Vec<u32>,
+    /// Per node: whether the node is an entry output.
+    is_output: Vec<bool>,
+    /// Per node: whether the value must have its own buffer.
+    roots: Vec<bool>,
     /// The entry's outputs, with each one's graph shape.
     pub outputs: Vec<(T, Vec<usize>)>,
     /// Elements, shape and type of each input port.
@@ -396,8 +402,11 @@ impl<'a> Tree<'a> {
         };
         let mut tree = Tree {
             g,
-            nodes: Vec::new(),
+            nodes: Vec::with_capacity(g.nodes.len()),
+            elements: Vec::with_capacity(g.nodes.len()),
             readers: Vec::new(),
+            is_output: Vec::new(),
+            roots: Vec::new(),
             outputs: Vec::new(),
             ports: Vec::new(),
             sizes: sizes.to_vec(),
@@ -411,7 +420,7 @@ impl<'a> Tree<'a> {
             config: None,
             parts: parts.clone(),
             rank,
-            shares: Vec::new(),
+            shares: Vec::with_capacity(g.nodes.len()),
             at: Vec::new(),
             ends: Vec::new(),
             kept_appends: Vec::new(),
@@ -657,8 +666,10 @@ impl<'a> Tree<'a> {
             at[i] = Some(built);
         }
         tree.at = at;
-        tree.ends = vec![false; tree.nodes.len()];
-        tree.readers = vec![0; tree.nodes.len()];
+        let len = tree.nodes.len();
+        tree.ends = vec![false; len];
+        tree.readers = vec![0; len];
+        tree.is_output = vec![false; len];
         for n in &tree.nodes {
             for a in &n.args {
                 tree.readers[a.0 as usize] += 1;
@@ -668,10 +679,17 @@ impl<'a> Tree<'a> {
         for o in outputs {
             let t = tree.at[o].expect("outputs are needed");
             tree.readers[t.0 as usize] += 1;
+            tree.is_output[t.0 as usize] = true;
             let shape = sized(g, sizes, upto, &g.nodes[o].ty.shape)?;
             tree.outputs
                 .push((t, shape.iter().map(Extent::most).collect()));
         }
+        tree.roots = (0..len)
+            .map(|i| {
+                let t = T(i as u32);
+                tree.leaf(t) || tree.appends(t) || tree.readers[i] > 1 || tree.is_output[i]
+            })
+            .collect();
         Ok(tree)
     }
 
@@ -692,6 +710,7 @@ impl<'a> Tree<'a> {
     }
 
     pub(crate) fn add(&mut self, node: Node, share: Option<Share>) -> T {
+        self.elements.push(node.shape.iter().product());
         self.nodes.push(node);
         self.shares.push(share);
         T(self.nodes.len() as u32 - 1)
@@ -752,7 +771,7 @@ impl<'a> Tree<'a> {
     }
 
     pub fn elements(&self, t: T) -> usize {
-        self.node(t).shape.iter().product()
+        self.elements[t.0 as usize]
     }
 
     pub fn bytes(&self, t: T) -> usize {
@@ -796,14 +815,12 @@ impl<'a> Tree<'a> {
     }
 
     pub(crate) fn output(&self, t: T) -> bool {
-        self.outputs.iter().any(|(o, _)| *o == t)
+        self.is_output[t.0 as usize]
     }
 
     /// Whether the value must have a buffer of its own.
     pub fn root(&self, t: T) -> bool {
-        let kept = self.leaf(t) || self.appends(t);
-        let end = self.ends[t.0 as usize];
-        kept || end || self.readers[t.0 as usize] > 1 || self.output(t)
+        self.roots[t.0 as usize]
     }
 
     /// `t`'s arguments if it is an unshared `term`.
@@ -841,6 +858,7 @@ impl<'a> Tree<'a> {
         }
         for t in ends {
             self.ends[t.0 as usize] = true;
+            self.roots[t.0 as usize] = true;
         }
     }
 
@@ -866,6 +884,15 @@ impl<'a> Tree<'a> {
 
     /// Roots inside a cover at `t`. `None` if one leaks.
     pub(crate) fn absorbs(&self, t: T, reads: &[T], writes: &[T]) -> Option<Vec<T>> {
+        if writes.is_empty()
+            && self
+                .node(t)
+                .args
+                .iter()
+                .all(|a| self.leaf(*a) || reads.contains(a))
+        {
+            return Some(Vec::new());
+        }
         if writes.iter().any(|w| *w != t && w.0 >= t.0) {
             return None;
         }

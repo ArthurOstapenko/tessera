@@ -120,8 +120,8 @@ fn sample(step: &Step, seconds: f64) -> Sample {
 /// Seconds by zone, name, entry, source, sizes, work, coldness.
 type Memo = HashMap<(ZoneKind, &'static str, Arc<str>, u64, Vec<usize>, u64, bool), f64>;
 
-/// Unmeasured chip-model estimates by zone, name, key, sizes, len, work.
-type ModelMemo = HashMap<(ZoneKind, &'static str, u64, Vec<usize>, usize, u64), Option<f64>>;
+/// Unmeasured chip-model estimates by zone, name, key and length.
+type ModelMemo = HashMap<(ZoneKind, &'static str, u64, usize), Option<f64>>;
 
 /// Each generation is handed out once per process.
 static GENERATIONS: AtomicU64 = AtomicU64::new(1);
@@ -518,22 +518,20 @@ impl Device {
         len: usize,
         cold: bool,
     ) -> f64 {
-        if self.barred.iter().any(|b| b == k.name()) {
+        if !self.barred.is_empty() && self.barred.iter().any(|b| b == k.name()) {
             return f64::INFINITY;
         }
-        let work = k.work(len);
         // A host zone beside a GPU has its own samples.
         let own = kind == self.cluster.kind(0);
         let timed = if own { &self.timed } else { &self.host };
         let chip = self.model.as_ref().filter(|_| own);
-        let modelled = || Some(chip?.estimate(&k.load(len)?).seconds);
         // Without samples, cache chip-model estimates only for keyed kernels.
         if !timed.has(k.name()) {
             let Some(chip) = chip else {
-                return FIXED + k.guess() * work;
+                return FIXED + k.guess() * k.work(len);
             };
             let est = if let Some(load_key) = k.load_key() {
-                let key = (kind, k.name(), load_key, k.sizes(), len, work.to_bits());
+                let key = (kind, k.name(), load_key, len);
                 if let Some(&hit) = self.model_memo.borrow().get(&key) {
                     hit
                 } else {
@@ -544,8 +542,10 @@ impl Device {
             } else {
                 k.load(len).map(|l| chip.estimate(&l).seconds)
             };
-            return est.unwrap_or(FIXED + k.guess() * work);
+            return est.unwrap_or_else(|| FIXED + k.guess() * k.work(len));
         }
+        let work = k.work(len);
+        let modelled = || Some(chip?.estimate(&k.load(len)?).seconds);
         let (entry, source) = identity();
         let key = (
             kind,

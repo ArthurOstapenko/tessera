@@ -28,12 +28,18 @@ pub(crate) struct Choice {
     pub(crate) ways: Vec<Way>,
 }
 
-/// One way a rule offers: its rule, then its kernels.
-pub(crate) type Way = (&'static str, Vec<&'static str>);
+/// Kernel names for one way, inline for one draft.
+pub(crate) enum WayKernels {
+    One(&'static str),
+    Many(Vec<&'static str>),
+}
 
-/// A cover's unique reads of tree nodes, in first-seen order.
-pub(crate) fn reads(drafts: &[Draft]) -> Vec<T> {
-    let mut seen = Vec::new();
+/// One way a rule offers: its rule, then its kernels.
+pub(crate) type Way = (&'static str, WayKernels);
+
+/// Appends unique tree reads into `seen` in first-seen order.
+pub(crate) fn reads_into(drafts: &[Draft], seen: &mut Vec<T>) {
+    seen.clear();
     for d in drafts {
         for r in &d.reads {
             if let Read::Node(t) = *r
@@ -43,15 +49,40 @@ pub(crate) fn reads(drafts: &[Draft]) -> Vec<T> {
             }
         }
     }
+}
+
+/// A cover's unique reads of tree nodes, in first-seen order.
+pub(crate) fn reads(drafts: &[Draft]) -> Vec<T> {
+    let cap = drafts.iter().map(|d| d.reads.len()).sum();
+    let mut seen = Vec::with_capacity(cap);
+    reads_into(drafts, &mut seen);
     seen
+}
+
+/// Writes extra outputs of a cover into `out`.
+pub(crate) fn writes_into(drafts: &[Draft], out: &mut Vec<T>) {
+    out.clear();
+    for d in drafts {
+        if let Some(w) = d.writes {
+            out.push(w);
+        }
+        for &(t, _) in &d.also {
+            out.push(t);
+        }
+    }
 }
 
 /// The outputs a cover writes, besides its own root.
 pub(crate) fn writes(drafts: &[Draft]) -> Vec<T> {
-    drafts
+    if drafts
         .iter()
-        .flat_map(|d| d.writes.into_iter().chain(d.also.iter().map(|(t, _)| *t)))
-        .collect()
+        .all(|d| d.writes.is_none() && d.also.is_empty())
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    writes_into(drafts, &mut out);
+    out
 }
 
 /// Leaves and outputs lie where the runner feeds and reads.
@@ -61,10 +92,14 @@ pub(crate) struct Cover<'a> {
     pub(crate) tree: &'a Tree<'a>,
     pub(crate) device: &'a Device,
     pub(crate) rules: Vec<&'static Rule>,
+    /// Rules that target the device's GPU backend.
+    pub(crate) gpu_rules: Vec<&'static Rule>,
     /// The rule the device favors, if it names one.
     pub(crate) favorite: Option<&'static Rule>,
-    /// Per node and zone: the choice there, if any.
-    pub(crate) best: Vec<Vec<Option<Option<Choice>>>>,
+    /// Number of zones stored per tree node in `best`.
+    pub(crate) zone_count: usize,
+    /// Per node and zone (`t * zone_count + zone`) choice.
+    pub(crate) best: Vec<Option<Option<Choice>>>,
     /// Per root: the zones its readers run in.
     pub(crate) wanted: Vec<Vec<u32>>,
     /// Nodes without a proposing rule, deepest first.
@@ -92,9 +127,20 @@ pub struct Variants {
 }
 
 impl<'a> Cover<'a> {
+    fn best_idx(&self, t: T, zone: u32) -> usize {
+        t.0 as usize * self.zone_count + zone as usize
+    }
+
+    pub(crate) fn get_best(&self, t: T, zone: u32) -> Option<&Choice> {
+        self.best[self.best_idx(t, zone)].as_ref()?.as_ref()
+    }
+
     /// The rule and kernel favored at `t`, and names barred.
     fn scope(&self, t: T) -> (Option<&'a str>, Option<&'a str>, Vec<&'a str>) {
         let (mut favor, mut pick, mut barred) = (None, None, Vec::new());
+        if self.device.scoped.is_empty() {
+            return (favor, pick, barred);
+        }
         let Some(labels) = &self.labels else {
             return (favor, pick, barred);
         };
@@ -137,6 +183,9 @@ impl<'a> Cover<'a> {
     /// Seconds to have `t` in `zone`, within one tree.
     fn need(&mut self, t: T, zone: u32) -> Option<f64> {
         if self.tree.leaf(t) {
+            if zone == EDGE {
+                return Some(0.0);
+            }
             return self.device.transfer(EDGE, zone, self.tree.bytes(t));
         }
         // Another tree's root pays its own moves once placed.
@@ -148,9 +197,20 @@ impl<'a> Cover<'a> {
 
     /// Where to make `t` cheapest for a reader in `zone`.
     fn place(&mut self, t: T, zone: u32) -> Option<(u32, f64)> {
+        let zones = self.zones();
+        if zones.len() == 1 {
+            let z = zones.start;
+            let made = self.solve(t, z)?;
+            let moved = if z == zone {
+                0.0
+            } else {
+                self.device.transfer(z, zone, self.tree.bytes(t))?
+            };
+            return Some((z, made + moved));
+        }
         let len = self.tree.bytes(t);
         let mut best: Option<(u32, f64)> = None;
-        for z in self.zones() {
+        for z in zones {
             let (Some(made), Some(moved)) = (self.solve(t, z), self.device.transfer(z, zone, len))
             else {
                 continue;
@@ -194,12 +254,12 @@ impl<'a> Cover<'a> {
 
     /// Remembers the cheapest cover of `t`'s subtree in `zone`.
     fn solve(&mut self, t: T, zone: u32) -> Option<f64> {
-        let (t, z) = (t.0 as usize, zone as usize);
-        if self.best[t][z].is_none() {
-            let choice = self.choose(T(t as u32), zone);
-            self.best[t][z] = Some(choice);
+        let idx = self.best_idx(t, zone);
+        if self.best[idx].is_none() {
+            let choice = self.choose(t, zone);
+            self.best[idx] = Some(choice);
         }
-        let solved = self.best[t][z].as_ref()?;
+        let solved = self.best[idx].as_ref()?;
         solved.as_ref().map(|c| c.cost)
     }
 
@@ -288,6 +348,8 @@ impl<'a> Cover<'a> {
         let favors = |name: &str| device.favors(name) || favor == Some(name);
         // The winning cover gets a grid check. Tall ones retry.
         let mut skip = Vec::new();
+        let mut read_buf = Vec::new();
+        let mut write_buf = Vec::new();
         let (best, offered, runnable, proposed) = loop {
             let (mut best, mut fallback): (Option<Choice>, Option<Choice>) = (None, None);
             let (mut offered, mut runnable) = (Vec::new(), Vec::new());
@@ -312,16 +374,26 @@ impl<'a> Cover<'a> {
                     });
                 }
             }
-            for ri in 0..self.rules.len() {
-                let rule = self.rules[ri];
+            let rules_len = if kind == ZoneKind::Gpu {
+                self.gpu_rules.len()
+            } else {
+                self.rules.len()
+            };
+            for ri in 0..rules_len {
+                let rule = if kind == ZoneKind::Gpu {
+                    self.gpu_rules[ri]
+                } else {
+                    self.rules[ri]
+                };
                 let Some(drafts) = rule.propose.at(self.tree, t) else {
                     continue;
                 };
                 proposed = true;
-                let fitting: Vec<Vec<Draft>> = ways(drafts)
-                    .into_iter()
-                    .filter(|w| w.iter().all(|d| fits(d, kind)))
-                    .collect();
+                if drafts.len() == 1 && !fits(&drafts[0], kind) {
+                    continue;
+                }
+                let mut fitting = ways(drafts);
+                fitting.retain(|w| w.iter().all(|d| fits(d, kind)));
                 if fitting.is_empty() {
                     continue;
                 }
@@ -350,10 +422,12 @@ impl<'a> Cover<'a> {
                             continue;
                         }
                     }
-                    let names =
-                        std::iter::once(rule.name).chain(drafts.iter().map(|d| d.kernel.name()));
-                    if names.into_iter().any(|name| barred.contains(&name)) {
-                        continue;
+                    if !barred.is_empty() {
+                        let names = std::iter::once(rule.name)
+                            .chain(drafts.iter().map(|d| d.kernel.name()));
+                        if names.into_iter().any(|name| barred.contains(&name)) {
+                            continue;
+                        }
                     }
                     // A kernel the device cannot run is not a way.
                     let platform = &self.device.platform;
@@ -362,21 +436,27 @@ impl<'a> Cover<'a> {
                     }
                     let swallowed = self.swallows(rule, t, &drafts, kind);
                     if !swallowed {
-                        runnable
-                            .push((rule.name, drafts.iter().map(|d| d.kernel.name()).collect()));
+                        let kernels = match drafts.as_slice() {
+                            [only] => WayKernels::One(only.kernel.name()),
+                            many => {
+                                WayKernels::Many(many.iter().map(|d| d.kernel.name()).collect())
+                            }
+                        };
+                        runnable.push((rule.name, kernels));
                     }
                     let Some(mut cost) = drafts.iter().map(|d| self.seconds(zone, d)).sum() else {
                         continue;
                     };
                     cost += self.widening(zone, &drafts) + self.narrowing(zone, t, &drafts);
-                    let below = reads(&drafts).into_iter().map(|r| self.need(r, zone));
+                    reads_into(&drafts, &mut read_buf);
+                    let below = read_buf.iter().map(|&r| self.need(r, zone));
                     let Some(below) = below.sum::<Option<f64>>() else {
                         continue;
                     };
                     cost += below;
                     // Roots a cover absorbs no longer cost their own.
-                    let Some(absorbed) = self.tree.absorbs(t, &reads(&drafts), &writes(&drafts))
-                    else {
+                    writes_into(&drafts, &mut write_buf);
+                    let Some(absorbed) = self.tree.absorbs(t, &read_buf, &write_buf) else {
                         continue;
                     };
                     if !rule.propose.regions() && absorbed.iter().any(|r| self.tree.end(*r)) {
@@ -388,11 +468,10 @@ impl<'a> Cover<'a> {
                         continue;
                     };
                     cost -= own;
-                    let ops = self.priced.is_some().then(|| {
-                        self.tree
-                            .covered_with(t, &reads(&drafts), &writes(&drafts))
-                            .len()
-                    });
+                    let ops = self
+                        .priced
+                        .is_some()
+                        .then(|| self.tree.covered_with(t, &read_buf, &write_buf).len());
                     if let (Some(priced), Some(ops)) = (&mut self.priced, ops) {
                         let kernels: Vec<_> = drafts.iter().map(|d| d.kernel.name()).collect();
                         let ways = priced.entry(t).or_default();
@@ -448,7 +527,8 @@ impl<'a> Cover<'a> {
 
     /// Whether any zone found a cover for `t`.
     fn covered(&self, t: T) -> bool {
-        self.best[t.0 as usize]
+        let base = t.0 as usize * self.zone_count;
+        self.best[base..base + self.zone_count]
             .iter()
             .any(|b| matches!(b, Some(Some(_))))
     }
@@ -487,12 +567,8 @@ impl<'a> Cover<'a> {
         let mut seconds = 0.0;
         for d in drafts {
             for (i, r) in d.reads.iter().enumerate() {
-                let (form, len, cold) = match r {
-                    Read::Node(t) => (
-                        self.tree.node(*t).form,
-                        self.tree.elements(*t),
-                        self.streams && self.tree.weighed(*t),
-                    ),
+                let (t, cold) = match r {
+                    Read::Node(t) => (*t, true),
                     Read::Kept(index) => match self.tree.kept_rows(*index) {
                         Some((t, _))
                             if !matches!(
@@ -500,13 +576,16 @@ impl<'a> Cover<'a> {
                                 Term::Op(tessera_graph::Op::GroupIndex(_))
                             ) =>
                         {
-                            (self.tree.node(t).form, self.tree.elements(t), false)
+                            (t, false)
                         }
                         _ => continue,
                     },
                     Read::Draft(_) => continue,
                 };
+                let form = self.tree.node(t).form;
                 if form.narrow() && !d.kernel.accepts(i, form) {
+                    let len = self.tree.elements(t);
+                    let cold = cold && self.streams && self.tree.weighed(t);
                     let widen = Widen { len, form };
                     seconds += self.device.seconds_in(zone, &widen, len, cold);
                 }
@@ -566,8 +645,8 @@ impl<'a> Cover<'a> {
 
     /// Roots the chosen cover of `t` in `zone` computes.
     pub(crate) fn absorbed(&self, t: T, zone: u32) -> Vec<T> {
-        match &self.best[t.0 as usize][zone as usize] {
-            Some(Some(c)) if !c.drafts.is_empty() => {
+        match self.get_best(t, zone) {
+            Some(c) if !c.drafts.is_empty() => {
                 let (reads, writes) = (reads(&c.drafts), writes(&c.drafts));
                 self.tree.absorbs(t, &reads, &writes).unwrap_or_default()
             }
@@ -578,9 +657,9 @@ impl<'a> Cover<'a> {
     /// The reads of `t`'s cover in `zone`, each placed.
     pub(crate) fn below(&mut self, t: T, zone: u32) -> Vec<(T, u32)> {
         let n = self.tree.node(t);
-        let reads = match &self.best[t.0 as usize][zone as usize] {
-            Some(Some(c)) if c.drafts.is_empty() => vec![n.args[0]],
-            Some(Some(c)) => reads(&c.drafts),
+        let reads = match self.get_best(t, zone) {
+            Some(c) if c.drafts.is_empty() => vec![n.args[0]],
+            Some(c) => reads(&c.drafts),
             _ => Vec::new(),
         };
         let mut placed = Vec::with_capacity(reads.len());
@@ -600,28 +679,31 @@ pub(crate) fn fits(d: &Draft, kind: ZoneKind) -> bool {
     d.kernel.runs_on() == kind || (kind == ZoneKind::Cpu && made(d))
 }
 
+/// Why a single launch shape exceeds GPU grid limits.
+fn shape_mismatch(shape: Shape) -> Option<String> {
+    let Shape::Grid { across, down, .. } = shape else {
+        return None;
+    };
+    if down > GRID_DOWN {
+        return Some(format!("grid height {down} exceeds {GRID_DOWN}"));
+    }
+    if across > GRID_ACROSS {
+        return Some(format!("grid width {across} exceeds {GRID_ACROSS}"));
+    }
+    None
+}
+
 /// Why a draft's grid is too large for a GPU.
 pub(crate) fn grid_mismatch(d: &Draft, kind: ZoneKind) -> Option<String> {
     if kind != ZoneKind::Gpu {
         return None;
     }
-    let shapes = match d.kernel.shape() {
-        Some(shape) => vec![shape],
-        None => stand_in(d)
-            .launches()
-            .into_iter()
-            .map(|l| l.shape)
-            .collect(),
-    };
-    for shape in shapes {
-        let Shape::Grid { across, down, .. } = shape else {
-            continue;
-        };
-        if down > GRID_DOWN {
-            return Some(format!("grid height {down} exceeds {GRID_DOWN}"));
-        }
-        if across > GRID_ACROSS {
-            return Some(format!("grid width {across} exceeds {GRID_ACROSS}"));
+    if let Some(shape) = d.kernel.shape() {
+        return shape_mismatch(shape);
+    }
+    for launch in stand_in(d).launches() {
+        if let Some(reason) = shape_mismatch(launch.shape) {
+            return Some(reason);
         }
     }
     None

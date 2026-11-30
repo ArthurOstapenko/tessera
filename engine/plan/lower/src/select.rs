@@ -196,13 +196,24 @@ fn select_with(
     } else {
         1
     };
+    let gpu_backend = tessera_engine_settings::Backend::named(&device.platform.backend);
+    let gpu_rules: Vec<&'static Rule> = match gpu_backend {
+        Some(b) => rules
+            .iter()
+            .copied()
+            .filter(|r| !r.propose.lacks().contains(&b))
+            .collect(),
+        None => rules.clone(),
+    };
     let mut cover = Cover {
         tree: &tree,
         device,
         favorite: rules.iter().copied().find(|r| device.favors(r.name)),
         rules,
-        best: (0..tree.len())
-            .map(|_| (0..zone_count).map(|_| None).collect())
+        gpu_rules,
+        zone_count: zone_count as usize,
+        best: (0..tree.len() * zone_count as usize)
+            .map(|_| None)
             .collect(),
         wanted: vec![Vec::new(); tree.len()],
         bare: Vec::new(),
@@ -275,7 +286,8 @@ fn select_with(
             (_, None) => continue,
             _ if tree.alias(t) => val(n.args[0]),
             (Term::Op(tessera_graph::Op::Append(index)), Some(zone)) => {
-                let choice = cover.best[t.0 as usize][zone as usize].take().flatten();
+                let idx = t.0 as usize * cover.zone_count + zone as usize;
+                let choice = cover.best[idx].take().flatten();
                 let choice = choice.expect("solved above");
                 if choice.drafts.is_empty() {
                     if choice.offered.len() > 1 {
@@ -288,7 +300,8 @@ fn select_with(
                 }
             }
             (_, Some(zone)) => {
-                let choice = cover.best[t.0 as usize][zone as usize].take().flatten();
+                let idx = t.0 as usize * cover.zone_count + zone as usize;
+                let choice = cover.best[idx].take().flatten();
                 let choice = choice.expect("solved above");
                 emit_choice(&mut e, &tree, t, choice, zone, None, &mut vals)?
             }
@@ -327,7 +340,17 @@ fn emit_choice(
         e.out.contested.extend(&choice.offered);
     }
     for (rule, way) in choice.ways {
-        e.out.ways.entry(rule).or_default().insert(way);
+        let ways = e.out.ways.entry(rule).or_default();
+        match way {
+            cover::WayKernels::One(k) => {
+                if !ways.contains(&[k][..]) {
+                    ways.insert(vec![k]);
+                }
+            }
+            cover::WayKernels::Many(ks) => {
+                ways.insert(ks);
+            }
+        }
     }
     let n = tree.node(t);
     let covers = tree.covered_with(t, &reads(&choice.drafts), &cover::writes(&choice.drafts));
