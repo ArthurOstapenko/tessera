@@ -72,33 +72,49 @@ static inline bool fs_stage_kv(
     uint live,
     uint tid,
     uint kv_bf16) {
-    uint d = (tid & 31u) << 2u;
-    uint t0 = tid >> 5u;
     bool odd = false;
     bool full = (live == FS_BK);
+    if (kv_bf16 != 0u) {
+        uint d = (tid & 15u) << 3u;
+        uint t0 = tid >> 4u;
+        #pragma unroll
+        for (uint k = 0u; k < 2u; k++) {
+            uint t = t0 + (k << 4u);
+            ulong2 out8 = ulong2(0ul);
+            if (full || t < live) {
+                ulong off = (row0 + ulong(t) * step) * FS_D + d;
+                ulong2 raw8 = *(device const ulong2 *)((device const bfloat *)src + off);
+                if constexpr (CHECK_V) {
+                    ushort4 u0 = as_type<ushort4>(raw8.x);
+                    ushort4 u1 = as_type<ushort4>(raw8.y);
+                    odd = odd
+                        || any((u0 & ushort4(0x7F80u)) == ushort4(0x7F80u))
+                        || any((u1 & ushort4(0x7F80u)) == ushort4(0x7F80u));
+                    bfloat4 b0 = bfloat4(float4(as_type<bfloat4>(raw8.x)) * 0.25f);
+                    bfloat4 b1 = bfloat4(float4(as_type<bfloat4>(raw8.y)) * 0.25f);
+                    out8 = ulong2(as_type<ulong>(b0), as_type<ulong>(b1));
+                } else {
+                    out8 = raw8;
+                }
+            }
+            *(threadgroup ulong2 *)(dst + t * FS_WIDE + d) = out8;
+        }
+        return odd;
+    }
+    uint d = (tid & 31u) << 2u;
+    uint t0 = tid >> 5u;
     #pragma unroll
     for (uint k = 0u; k < 4u; k++) {
         uint t = t0 + (k << 3u);
         bfloat4 v = bfloat4(0.0bf);
         if (full || t < live) {
             ulong off = (row0 + ulong(t) * step) * FS_D + d;
-            if (kv_bf16 != 0u) {
-                bfloat4 raw_bf = *(device const bfloat4 *)((device const bfloat *)src + off);
-                if constexpr (CHECK_V) {
-                    float4 raw = float4(raw_bf);
-                    odd = odd || any((as_type<uint4>(raw) & uint4(0x7F800000u)) == uint4(0x7F800000u));
-                    v = bfloat4(raw * 0.25f);
-                } else {
-                    v = raw_bf;
-                }
+            float4 raw = *(device const float4 *)((device const float *)src + off);
+            if constexpr (CHECK_V) {
+                odd = odd || any((as_type<uint4>(raw) & uint4(0x7F800000u)) == uint4(0x7F800000u));
+                v = bfloat4(raw * 0.25f);
             } else {
-                float4 raw = *(device const float4 *)((device const float *)src + off);
-                if constexpr (CHECK_V) {
-                    odd = odd || any((as_type<uint4>(raw) & uint4(0x7F800000u)) == uint4(0x7F800000u));
-                    v = bfloat4(raw * 0.25f);
-                } else {
-                    v = fs_bf16_hw(raw);
-                }
+                v = fs_bf16_hw(raw);
             }
         }
         *(threadgroup bfloat4 *)(dst + t * FS_WIDE + d) = v;
@@ -154,7 +170,7 @@ kernel void flash_sunk_metal(
     uint3 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup bfloat q_s[FS_BQ][FS_WIDE];   // 8192 B
-    threadgroup bfloat kv_s[FS_BK][FS_WIDE];  // 8192 B (also float[32][64] scratch for odd/epilogue)
+    alignas(16) threadgroup bfloat kv_s[FS_BK][FS_WIDE];  // 8192 B (also float[32][64] scratch for odd/epilogue)
     threadgroup bfloat qr_s[FS_BQ][FS_RD];    // 1024 B
     threadgroup float p_s[1280];              // 5120 B (32x32 QK | 4x8x40 Toeplitz | 32x32 f32 odd w)
     threadgroup bfloat w_kr[1024];            // 2048 B (kr_s[64][16] | w_s[32][32])
