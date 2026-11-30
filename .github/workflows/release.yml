@@ -1,9 +1,10 @@
 # Runs release-please on pushes to main to maintain a Release PR.
 # When a Release PR merges, release-please cuts the vX.Y.Z tag and a
 # draft GitHub Release. This workflow then builds binaries, publishes
-# crates and npm packages, and publishes the GitHub Release as a prerelease.
-# None of these is a default install yet: npm packages carry the `next` tag,
-# and the tessera-cli crate is X.Y.Z-pre. promote.yml makes them the default.
+# crates, npm packages, multi-arch Docker images, and the GitHub Release
+# as a prerelease. None of these is a default install yet: npm packages
+# and Docker images carry the `next` tag, and tessera-cli is X.Y.Z-pre.
+# promote.yml makes them the default.
 # A manual run builds and dry-runs unless `publish` is true.
 name: release
 
@@ -282,11 +283,128 @@ jobs:
             (cd "target/publish/npm/$pkg" && npm publish "${flags[@]}")
           fi
 
+  docker:
+    # Packages the release binaries into the unified CUDA/ROCm runtime image.
+    name: docker (${{ matrix.arch }})
+    needs: [release, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+            platform: linux/amd64
+            bin: bin-linux-x64
+            libs: libnvrtc.so.13 libamdhip64.so.7 libhiprtc.so.7 libibverbs.so.1
+          - arch: arm64
+            os: ubuntu-24.04-arm
+            platform: linux/arm64
+            bin: bin-linux-arm64
+            libs: libnvrtc.so.13 libibverbs.so.1
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      COMMIT: ${{ needs.release.outputs.commit }}
+      PUBLISH: ${{ needs.release.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.commit }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.bin }}
+          path: bin
+      - id: meta
+        run: |
+          chmod +x bin/tesserax
+          echo "image=ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+      - id: pkg
+        uses: ./.github/actions/docker-package
+        with:
+          arch: ${{ matrix.arch }}
+          platform: ${{ matrix.platform }}
+          libs: ${{ matrix.libs }}
+          commit: ${{ env.COMMIT }}
+          version: ${{ env.VERSION }}
+          bin-dir: bin
+          image: ${{ steps.meta.outputs.image }}
+          push: ${{ env.PUBLISH }}
+      - if: env.PUBLISH == 'true'
+        run: |
+          mkdir -p digests
+          printf '%s' '${{ steps.pkg.outputs.digest }}' > "digests/${{ matrix.arch }}"
+      - if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-docker-digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+
+  docker-manifest:
+    # Publishes the multi-arch release index under vX.Y.Z, X.Y.Z, and next.
+    # promote.yml moves the latest tag after verification.
+    needs: [release, docker]
+    if: needs.release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-docker-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      TAG: ${{ needs.release.outputs.tag }}
+      COMMIT: ${{ needs.release.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-docker-digest-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: create
+        env:
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          amd64=$(cat digests/amd64)
+          arm64=$(cat digests/arm64)
+          docker buildx imagetools create \
+            -t "$image:$TAG" \
+            -t "$image:$VERSION" \
+            -t "$image:next" \
+            --annotation "index:org.opencontainers.image.source=$SOURCE" \
+            --annotation "index:org.opencontainers.image.revision=$COMMIT" \
+            --annotation "index:org.opencontainers.image.version=$VERSION" \
+            "$image@$amd64" \
+            "$image@$arm64"
+          docker buildx imagetools inspect "$image:$TAG"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:$TAG")
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - if: github.event.repository.visibility == 'public'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.create.outputs.image }}
+          subject-digest: ${{ steps.create.outputs.digest }}
+          push-to-registry: true
+
   github-release:
     # Uploads binaries, SHA256SUMS and provenance attestations to the GitHub Release.
-    # Runs when crates or npm fail, so that install.sh still has its assets.
-    # Re-running a failed crates or npm job also re-runs this job to update the notes.
-    needs: [release, build, crates, npm]
+    # Runs when crates, npm or docker fail, so that install.sh still has its assets.
+    # Re-running a failed job also re-runs this job to update the notes.
+    needs: [release, build, crates, npm, docker-manifest]
     if: >-
       !cancelled()
       && needs.release.outputs.publish == 'true'
@@ -334,6 +452,7 @@ jobs:
           PUBLIC: ${{ github.event.repository.visibility == 'public' }}
           CRATES: ${{ needs.crates.result }}
           NPM: ${{ needs.npm.result }}
+          DOCKER: ${{ needs.docker-manifest.result }}
         run: |
           set -euo pipefail
           {
@@ -346,6 +465,10 @@ jobs:
             fi
             if [ "$NPM" = success ]; then
               echo "- npm: \`npx @kindlingai/tessera@$VERSION\`"
+            fi
+            if [ "$DOCKER" = success ]; then
+              image="ghcr.io/$(echo "$GH_REPO" | tr '[:upper:]' '[:lower:]')"
+              echo "- Docker: \`docker pull $image:$TAG\` (linux/amd64, linux/arm64)"
             fi
             echo "- Install: \`curl --proto '=https' --tlsv1.2 -LsSf https://github.com/$GH_REPO/releases/download/$TAG/install.sh | TESSERA_VERSION=$VERSION sh\`"
             echo "- Binaries: \`tesserax-linux-x64\`, \`tesserax-linux-arm64\`, \`tesserax-darwin-arm64\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"

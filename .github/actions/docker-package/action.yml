@@ -1,0 +1,112 @@
+name: Package and verify Docker image
+description: >
+  Packages a prebuilt tesserax binary into the runtime image, checks the
+  runtime libraries and binary output, and optionally pushes by digest.
+inputs:
+  arch:
+    description: Target architecture name (amd64 or arm64)
+    required: true
+  platform:
+    description: Docker platform string (linux/amd64 or linux/arm64)
+    required: true
+  libs:
+    description: Space-separated shared library sonames to verify
+    required: true
+  commit:
+    description: Expected commit hash in tesserax --version
+    required: true
+  version:
+    description: Optional OCI image version label
+    required: false
+    default: ""
+  bin-dir:
+    description: Directory holding the prebuilt tesserax binary
+    required: true
+  image:
+    description: Target image repository (lowercase)
+    required: true
+  push:
+    description: Push the verified image by digest to the registry
+    required: false
+    default: "false"
+  cache-write:
+    description: Write BuildKit registry cache layers
+    required: false
+    default: "false"
+outputs:
+  digest:
+    description: Pushed manifest digest when push is true
+    value: ${{ steps.push.outputs.digest }}
+runs:
+  using: composite
+  steps:
+    - uses: docker/setup-buildx-action@v3
+    - uses: docker/login-action@v3
+      continue-on-error: ${{ inputs.push != 'true' }}
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    - id: labels
+      shell: bash
+      env:
+        SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        REVISION: ${{ inputs.commit }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        {
+          echo "labels<<EOF"
+          echo "org.opencontainers.image.source=$SOURCE"
+          echo "org.opencontainers.image.revision=$REVISION"
+          if [ -n "$VERSION" ]; then
+            echo "org.opencontainers.image.version=$VERSION"
+          fi
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+    - uses: docker/build-push-action@v6
+      with:
+        context: .
+        target: prebuilt
+        build-contexts: bin=${{ inputs.bin-dir }}
+        platforms: ${{ inputs.platform }}
+        load: true
+        tags: tesserax:check
+        labels: ${{ steps.labels.outputs.labels }}
+        cache-from: type=registry,ref=${{ inputs.image }}:buildcache-${{ inputs.arch }}
+        cache-to: >-
+          ${{ inputs.cache-write == 'true' &&
+          format('type=registry,ref={0}:buildcache-{1},mode=max,ignore-error=true', inputs.image, inputs.arch) || '' }}
+    - shell: bash
+      run: docker image ls tesserax:check --format 'image size {{.Size}}'
+    - shell: bash
+      env:
+        LIBS: ${{ inputs.libs }}
+      run: >
+        docker run --rm -v "$PWD/tools/scripts:/scripts:ro" --entrypoint /bin/sh
+        tesserax:check /scripts/image-libs.sh $LIBS
+    # Check CLI help, embedded commit, and GPU features.
+    - shell: bash
+      env:
+        COMMIT: ${{ inputs.commit }}
+      run: |
+        set -euo pipefail
+        code=0
+        docker run --rm tesserax:check --help > "$RUNNER_TEMP/help" 2>&1 || code=$?
+        [ "$code" -eq 2 ]
+        grep -q usage "$RUNNER_TEMP/help"
+        version=$(docker run --rm tesserax:check --version)
+        echo "$version"
+        printf '%s\n' "$version" | grep -q "commit=$COMMIT"
+        printf '%s\n' "$version" | grep -q "features=cuda,rocm"
+    - if: inputs.push == 'true'
+      id: push
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        target: prebuilt
+        build-contexts: bin=${{ inputs.bin-dir }}
+        platforms: ${{ inputs.platform }}
+        provenance: false
+        sbom: false
+        labels: ${{ steps.labels.outputs.labels }}
+        outputs: type=image,name=${{ inputs.image }},push-by-digest=true,name-canonical=true,push=true

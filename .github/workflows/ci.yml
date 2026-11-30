@@ -22,8 +22,6 @@ env:
   # One toy decoder through the engine on the host, checked against the
   # interpreter, and one plan lowered for the native CPU kernels.
   SMOKE: test(=engine_matches_interpreter) | test(=engine_lowering_report)
-  # Tested images by tree, and the layer cache of the docker job.
-  CI_IMAGE: ghcr.io/${{ github.repository }}-ci
 
 jobs:
   commits:
@@ -58,8 +56,6 @@ jobs:
       build: ${{ steps.reuse.outputs.build }}
       reuse: ${{ steps.reuse.outputs.reuse }}
       macos: ${{ steps.reuse.outputs.macos }}
-      docker: ${{ steps.image.outputs.docker || steps.reuse.outputs.docker }}
-      mounts: ${{ steps.mounts.outputs.key }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -67,25 +63,15 @@ jobs:
       # A push with no earlier commit to compare builds everything.
       - id: paths
         env:
-          # Files that can change the Docker image or the Kubernetes example.
-          DOCKER_PATHS: '^(Dockerfile|\.dockerignore|deploy/|tools/scripts/image-libs\.sh$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'
-          SOURCE_PATHS: '^(engine|frontend|examples|tools)/'
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
         run: |
           build=true
-          docker=true
           if git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             git diff --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/changed"
             build=$(tools/scripts/build-needed.sh < "$RUNNER_TEMP/changed")
-            docker=false
-            if grep -qE "$DOCKER_PATHS" "$RUNNER_TEMP/changed"; then docker=true; fi
-            # Crate sources, which the image compiles.
-            if grep -E "$SOURCE_PATHS" "$RUNNER_TEMP/changed" | grep -qvE '^tools/scripts/|\.md$'; then docker=true; fi
           fi
-          # Pushes to main build the image for any change.
-          [ "$GITHUB_EVENT_NAME" != push ] || docker=$build
-          printf 'build=%s\ndocker=%s\n' "$build" "$docker" | tee -a "$GITHUB_OUTPUT"
+          printf 'build=%s\n' "$build" | tee -a "$GITHUB_OUTPUT"
       # A push to main runs the full macOS job when its merge group did
       # not, so a reused landing still gets those tests.
       - id: reuse
@@ -93,7 +79,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD_REF: ${{ github.event.merge_group.head_ref }}
           BUILD: ${{ steps.paths.outputs.build }}
-          DOCKER: ${{ steps.paths.outputs.docker }}
         run: |
           reuse=false
           macos=true
@@ -104,38 +89,7 @@ jobs:
             if [ "$(tools/scripts/check-passed.sh "$GITHUB_SHA" 'macos / build')" = true ]; then macos=false; fi
           fi
           [ "$reuse" = false ] || BUILD=false
-          [ "$reuse" = false ] || DOCKER=false
-          printf 'build=%s\nreuse=%s\nmacos=%s\ndocker=%s\n' "$BUILD" "$reuse" "$macos" "$DOCKER" | tee -a "$GITHUB_OUTPUT"
-      # The docker job's Cargo cache mounts change only with these files.
-      - id: mounts
-        run: echo "key=${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Dockerfile') }}" | tee -a "$GITHUB_OUTPUT"
-      # A push to main skips the image when its merge group built and
-      # checked the same tree, and main holds the cache mounts for it.
-      - if: github.event_name == 'push' && steps.reuse.outputs.docker == 'true'
-        id: mounts-cuda
-        uses: actions/cache/restore@v4
-        with:
-          path: cargo-mounts
-          key: docker-mounts-cuda-${{ steps.mounts.outputs.key }}
-          lookup-only: true
-      - if: github.event_name == 'push' && steps.reuse.outputs.docker == 'true'
-        id: mounts-rocm
-        uses: actions/cache/restore@v4
-        with:
-          path: cargo-mounts
-          key: docker-mounts-rocm-${{ steps.mounts.outputs.key }}
-          lookup-only: true
-      - if: >
-          github.event_name == 'push' &&
-          steps.mounts-cuda.outputs.cache-hit == 'true' &&
-          steps.mounts-rocm.outputs.cache-hit == 'true'
-        id: image
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          docker=true
-          if [ "$(tools/scripts/image-built.sh cuda rocm)" = true ]; then docker=false; fi
-          echo "docker=$docker" | tee -a "$GITHUB_OUTPUT"
+          printf 'build=%s\nreuse=%s\nmacos=%s\n' "$BUILD" "$reuse" "$macos" | tee -a "$GITHUB_OUTPUT"
 
   lint:
     # Code-shape rules and task maps (stickler lint), and formatting.
@@ -577,105 +531,6 @@ jobs:
       - run: cargo nextest run -p tessera-models --test kernels_test --profile ci --no-capture
       - if: failure() && github.event_name == 'merge_group'
         uses: ./.github/actions/cancel-on-failure
-
-  # Disabled for now. Remove the # marks and add docker back to the
-  # needs of success to run it again.
-#  docker:
-#    # Each image runs without a GPU and finds the libraries tesserax
-#    # opens. Each Kubernetes example matches its schemas.
-#    name: docker (${{ matrix.backend }})
-#    needs: changes
-#    if: needs.changes.outputs.docker == 'true'
-#    runs-on: blacksmith-4vcpu-ubuntu-2404
-#    strategy:
-#      fail-fast: false
-#      matrix:
-#        include:
-#          - backend: cuda
-#            libs: libnvrtc.so.13
-#          - backend: rocm
-#            libs: libamdhip64.so.7 libhiprtc.so.7
-#    permissions:
-#      contents: read
-#      packages: write
-#      actions: write
-#    steps:
-#      - uses: actions/checkout@v4
-#      - run: >
-#          kubectl kustomize "deploy/k8s/${{ matrix.backend }}" |
-#          docker run --rm -i ghcr.io/yannh/kubeconform:v0.6.7 -strict -summary -
-#      - uses: docker/setup-buildx-action@v3
-#      # A fork's token may not read the registry. The build then runs
-#      # without the layer cache.
-#      - uses: docker/login-action@v3
-#        continue-on-error: true
-#        with:
-#          registry: ghcr.io
-#          username: ${{ github.actor }}
-#          password: ${{ github.token }}
-#      # The Cargo registry and target/ cache mounts, from main. Only
-#      # pushes save them, so pull requests do not fill the cache. The key
-#      # changes only with the files that change the dependencies, so a
-#      # push saves it once and later pushes may skip the image.
-#      - if: github.event_name == 'push'
-#        id: mounts
-#        uses: actions/cache@v4
-#        with:
-#          path: cargo-mounts
-#          key: docker-mounts-${{ matrix.backend }}-${{ needs.changes.outputs.mounts }}
-#          restore-keys: docker-mounts-${{ matrix.backend }}-
-#      - if: github.event_name != 'push'
-#        uses: actions/cache/restore@v4
-#        with:
-#          path: cargo-mounts
-#          key: docker-mounts-${{ matrix.backend }}-${{ needs.changes.outputs.mounts }}
-#          restore-keys: docker-mounts-${{ matrix.backend }}-
-#      - uses: reproducible-containers/buildkit-cache-dance@v3
-#        with:
-#          cache-map: |
-#            {
-#              "cargo-mounts/registry": "/usr/local/cargo/registry",
-#              "cargo-mounts/target": "/src/target"
-#            }
-#          skip-extraction: ${{ github.event_name != 'push' || steps.mounts.outputs.cache-hit == 'true' }}
-#      # Layers from earlier runs, so an unchanged tree skips the build.
-#      # The registry cache is not tied to a branch, so the merge queue
-#      # and main use the same cache. Pull requests do not write to the registry.
-#      - uses: docker/build-push-action@v6
-#        with:
-#          context: .
-#          load: true
-#          tags: tesserax:ci
-#          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-#          build-args: BACKEND=${{ matrix.backend }}
-#          cache-from: type=registry,ref=${{ env.CI_IMAGE }}:cache-${{ matrix.backend }}
-#          cache-to: >-
-#            ${{ github.event_name != 'pull_request' &&
-#            format('type=registry,ref={0}:cache-{1},mode=max,ignore-error=true', env.CI_IMAGE, matrix.backend) || '' }}
-#      - run: docker image ls tesserax:ci --format 'image size {{.Size}}'
-#      - run: >
-#          docker run --rm -v "$PWD/tools/scripts:/scripts:ro" --entrypoint /bin/sh
-#          tesserax:ci /scripts/image-libs.sh ${{ matrix.libs }}
-#      # With no verb, tesserax prints its usage and exits 2.
-#      - run: |
-#          code=0
-#          docker run --rm tesserax:ci 2> "$RUNNER_TEMP/usage" || code=$?
-#          cat "$RUNNER_TEMP/usage"
-#          [ "$code" -eq 2 ]
-#          grep -q '^usage: tesserax' "$RUNNER_TEMP/usage"
-#      # The checked image, tagged by tree. A push to main with the same
-#      # tree then skips the build: see tools/scripts/image-built.sh. A
-#      # failed push only means that later build runs.
-#      - if: github.event_name != 'pull_request'
-#        continue-on-error: true
-#        env:
-#          TAG: ${{ env.CI_IMAGE }}:${{ matrix.backend }}
-#        run: |
-#          tag="$TAG-$(git rev-parse 'HEAD^{tree}')"
-#          docker tag tesserax:ci "$tag"
-#          docker push "$tag"
-#      - if: failure() && github.event_name == 'merge_group'
-#        uses: ./.github/actions/cancel-on-failure
 
   success:
     # The one check to require: every job above passed or was skipped
