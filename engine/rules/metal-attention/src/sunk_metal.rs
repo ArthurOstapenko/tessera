@@ -1,8 +1,7 @@
 //! Metal bf16 matrix-unit tiles for wide ragged prefill.
 
 use tessera_attention::flash::sunk::{
-    BK, FlashSunk, GUESS, LACKS, check_sunk, sited, sunk_accepts, sunk_emits, sunk_launches,
-    why_not,
+    FlashSunk, GUESS, LACKS, check_sunk, sited, sunk_accepts, sunk_emits, sunk_launches,
 };
 use tessera_attention::listed::Sizes;
 use tessera_codegen::prelude::*;
@@ -44,6 +43,8 @@ struct SunkMetal {
     sunk: FlashSunk,
     /// Zero for precomputed bias, one bf16, two f32.
     rel_mode: u32,
+    /// Zero for f32 KV cache, one for bf16 KV cache.
+    kv_bf16: u32,
 }
 
 fn source() -> Source {
@@ -77,6 +78,7 @@ fn accepts(k: &SunkMetal, input: usize, form: &dyn Stored) -> bool {
 fn launches(k: &SunkMetal, step: &Step) -> Vec<Launch> {
     let mut out = sunk_launches(&k.sunk, step);
     out[0].args.push(Arg::count(k.rel_mode as usize));
+    out[0].args.push(Arg::count(k.kv_bf16 as usize));
     if let Shape::Grid { threads, .. } = &mut out[0].shape {
         *threads = METAL_THREADS;
     }
@@ -107,17 +109,44 @@ pub(crate) fn peel_rel(tree: &Tree, sizes: &Sizes, rel: T) -> Option<(T, T, u32)
     Some((m.x, m.w, mode))
 }
 
-/// Dense and ring layouts read one scalar alike.
-fn fits(s: &Sizes) -> bool {
-    let plain = ["dense", "ring"].contains(&s.kept.name());
-    plain && s.width == WIDTH && check_sunk(s, BLOCK as u32).is_ok()
+/// Checks a Metal prefill site and returns `kv_bf16`.
+fn check_metal(s: &Sizes) -> Result<u32, String> {
+    if s.width != WIDTH {
+        return Err(format!("head width {} is not {WIDTH}", s.width));
+    }
+    if !["dense", "ring"].contains(&s.kept.name()) || s.context == 0 {
+        return Err("needs dense or ring kept layout".into());
+    }
+    if s.k_form.name() != s.v_form.name() {
+        return Err("needs matching key and value forms".into());
+    }
+    let kv_bf16 = if s.k_form.name() == F32_FORM.name() {
+        0
+    } else if s.k_form.name() == BF16_FORM.name() {
+        1
+    } else {
+        return Err("needs f32 or bf16 keys and values".into());
+    };
+    let mut plain = *s;
+    plain.k_form = F32_FORM;
+    plain.v_form = F32_FORM;
+    check_sunk(&plain, BLOCK as u32)?;
+    Ok(kv_bf16)
+}
+
+fn why_not(tree: &Tree, at: T) -> Option<String> {
+    let (sunk, _) = sited(tree, at, |s| {
+        s.width > 0 && s.heads > 0 && s.len / s.width >= s.heads
+    })?;
+    check_metal(&sunk.0).err()
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if let Some(drafts) = crate::sunk_dec_metal::propose(tree, at) {
         return Some(drafts);
     }
-    let (sunk, reads) = sited(tree, at, |s| check_sunk(s, BK).is_ok() && fits(s))?;
+    let (sunk, reads) = sited(tree, at, |s| check_metal(s).is_ok())?;
+    let kv_bf16 = check_metal(&sunk.0).ok()?;
     let len = sunk.0.len;
     let [q, k, v, slots, pos, sinks, rel] = reads;
     let (rel_a, rel_b, rel_mode) = match rel {
@@ -128,7 +157,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         _ => (rel, rel, 0),
     };
     Some(vec![Draft::new(
-        SunkMetal { sunk, rel_mode },
+        SunkMetal {
+            sunk,
+            rel_mode,
+            kv_bf16,
+        },
         [q, k, v, slots, pos, sinks, rel_a, rel_b],
         len,
     )])

@@ -7,7 +7,8 @@ use tessera_metal_attention as _;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, Graph, Size, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::{Device, Dialect, Limits, Platform, Source, lower};
+use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::{Device, Dialect, Limits, Pins, Platform, Source, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -352,6 +353,17 @@ fn sunk_metal_is_picked() {
         };
         assert_eq!(entry, METAL);
         assert_eq!(step.kernel.needs().group_bytes, 25_248);
+        for pins in [
+            Pins::all(F32_FORM).kept(BF16_FORM),
+            Pins::all(BF16_FORM).kept(BF16_FORM),
+        ] {
+            let bf = Device::guess(&host()).on(m4_pro()).pinned(pins);
+            let names = kernels(&lower(&g, 0, &sizes(LAUNCHES[0]), &bf).unwrap());
+            assert!(
+                names.contains(&METAL) && !names.contains(&"listed_attend"),
+                "{kept}: {names:?}"
+            );
+        }
         let few = lower(&g, 0, &sizes(&[(0, 64, 4)]), &apple).unwrap();
         assert!(!kernels(&few).contains(&METAL), "{c:?}");
         let mut old_msl = m4_pro();
@@ -943,7 +955,7 @@ fn empty_picks_zero() {
     }
 }
 
-/// Runs on a Metal GPU alone: bf16 rounds each operand.
+/// Runs on a Metal GPU with f32 and bf16 KV.
 #[test]
 fn sunk_metal_matches() {
     let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
@@ -962,24 +974,24 @@ fn sunk_metal_matches() {
     ];
     for c in wide {
         let g = graph(c);
-        let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
-        for launch in LAUNCHES {
-            let inputs = feeds(c, launch, &mut draws);
-            let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-            let device = Device::guess(&settings).favoring(METAL);
-            let plan = lower(&g, 0, &sizes(launch), &device).unwrap();
-            assert!(kernels(&plan).contains(&METAL), "{c:?}: {launch:?}");
-            let r = match runner.as_mut() {
-                Some(r) => {
-                    r.replan(&plan).unwrap();
-                    r
-                }
-                None => runner.insert(open(plan, &settings).unwrap()),
-            };
-            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-            let got = r.run(&views).unwrap().remove(0);
-            let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-            assert!(cos > 0.9999, "{c:?} on {launch:?}: cos {cos}");
+        for kv_form in [F32_FORM, BF16_FORM] {
+            let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
+            for launch in LAUNCHES {
+                let inputs = feeds(c, launch, &mut draws);
+                let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+                let device = Device::guess(&settings)
+                    .favoring(METAL)
+                    .pinned(Pins::all(F32_FORM).kept(kv_form));
+                let plan = lower(&g, 0, &sizes(launch), &device).unwrap();
+                assert!(kernels(&plan).contains(&METAL), "{c:?}: {launch:?}");
+                let got = advance(&mut runner, plan, |p| open(p, &settings).unwrap(), &inputs);
+                let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+                assert!(
+                    cos > 0.9999,
+                    "{c:?} kv={} on {launch:?}: cos {cos}",
+                    kv_form.name()
+                );
+            }
         }
     }
 }

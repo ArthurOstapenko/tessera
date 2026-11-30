@@ -66,11 +66,12 @@ static inline void fs_stage_q(
 template <bool CHECK_V>
 static inline bool fs_stage_kv(
     threadgroup bfloat *dst,
-    device const float *src,
+    device const void *src,
     ulong row0,
     uint step,
     uint live,
-    uint tid) {
+    uint tid,
+    uint kv_bf16) {
     uint d = (tid & 31u) << 2u;
     uint t0 = tid >> 5u;
     bool odd = false;
@@ -80,12 +81,24 @@ static inline bool fs_stage_kv(
         uint t = t0 + (k << 3u);
         bfloat4 v = bfloat4(0.0bf);
         if (full || t < live) {
-            float4 raw = *(device const float4 *)(src + (row0 + ulong(t) * step) * FS_D + d);
-            if constexpr (CHECK_V) {
-                odd = odd || any((as_type<uint4>(raw) & uint4(0x7F800000u)) == uint4(0x7F800000u));
-                v = bfloat4(raw * 0.25f);
+            ulong off = (row0 + ulong(t) * step) * FS_D + d;
+            if (kv_bf16 != 0u) {
+                bfloat4 raw_bf = *(device const bfloat4 *)((device const bfloat *)src + off);
+                if constexpr (CHECK_V) {
+                    float4 raw = float4(raw_bf);
+                    odd = odd || any((as_type<uint4>(raw) & uint4(0x7F800000u)) == uint4(0x7F800000u));
+                    v = bfloat4(raw * 0.25f);
+                } else {
+                    v = raw_bf;
+                }
             } else {
-                v = fs_bf16_hw(raw);
+                float4 raw = *(device const float4 *)((device const float *)src + off);
+                if constexpr (CHECK_V) {
+                    odd = odd || any((as_type<uint4>(raw) & uint4(0x7F800000u)) == uint4(0x7F800000u));
+                    v = bfloat4(raw * 0.25f);
+                } else {
+                    v = fs_bf16_hw(raw);
+                }
             }
         }
         *(threadgroup bfloat4 *)(dst + t * FS_WIDE + d) = v;
@@ -95,29 +108,31 @@ static inline bool fs_stage_kv(
 
 static inline void fs_stage_k(
     threadgroup bfloat *dst,
-    device const float *src,
+    device const void *src,
     ulong row0,
     uint step,
     uint live,
-    uint tid) {
-    (void)fs_stage_kv<false>(dst, src, row0, step, live, tid);
+    uint tid,
+    uint kv_bf16) {
+    (void)fs_stage_kv<false>(dst, src, row0, step, live, tid, kv_bf16);
 }
 
 static inline bool fs_stage_v(
     threadgroup bfloat *dst,
-    device const float *src,
+    device const void *src,
     ulong row0,
     uint step,
     uint live,
-    uint tid) {
-    return fs_stage_kv<true>(dst, src, row0, step, live, tid);
+    uint tid,
+    uint kv_bf16) {
+    return fs_stage_kv<true>(dst, src, row0, step, live, tid, kv_bf16);
 }
 
 // Ragged windowed attention, 8 simdgroups, register O, fused Toeplitz.
 kernel void flash_sunk_metal(
     device const float *q [[buffer(0)]],
-    device const float *k [[buffer(1)]],
-    device const float *values [[buffer(2)]],
+    device const void *k [[buffer(1)]],
+    device const void *values [[buffer(2)]],
     device const uint *slots [[buffer(3)]],
     device const uint *positions [[buffer(4)]],
     device const float *sinks [[buffer(5)]],
@@ -135,6 +150,7 @@ kernel void flash_sunk_metal(
     constant uint &rel_win [[buffer(17)]],
     constant uint &kept [[buffer(18)]],
     constant uint &rel_mode [[buffer(19)]],
+    constant uint &kv_bf16 [[buffer(20)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup bfloat q_s[FS_BQ][FS_WIDE];   // 8192 B
@@ -252,7 +268,7 @@ kernel void flash_sunk_metal(
             // A ring of whole blocks keeps each block unbroken.
             ulong row0 = (ulong(slot) * kept + (k0 % kept)) * kv_heads + kvh;
             uint live = min(FS_BK, hi - k0);
-            fs_stage_k(&kv_s[0][0], k, row0, kv_heads, live, tid);
+            fs_stage_k(&kv_s[0][0], k, row0, kv_heads, live, tid, kv_bf16);
 
             int d_start = p_base - int(k0) - 31;
             bool use_toep = contig && (d_start + 63 >= 0) && (d_start < int(rel_win));
@@ -329,7 +345,7 @@ kernel void flash_sunk_metal(
             }
 
             // Values replace keys while scores soften, scaled down.
-            bool odd = fs_stage_v(&kv_s[0][0], values, row0, kv_heads, live, tid);
+            bool odd = fs_stage_v(&kv_s[0][0], values, row0, kv_heads, live, tid, kv_bf16);
 
             threadgroup float *q_acc = p_s + sg_q * 320u;
             if (use_toep) {
@@ -469,7 +485,10 @@ kernel void flash_sunk_metal(
                                 uint key = k0 + tt;
                                 if (key >= from_s[r] && key < to_s[r]) {
                                     ulong vb = (row0 + ulong(tt) * kv_heads) * FS_D + col;
-                                    acc_v += p_s[r * 32u + tt] * (values[vb] * 0.25f);
+                                    float vv = (kv_bf16 != 0u)
+                                        ? float(((device const bfloat *)values)[vb])
+                                        : ((device const float *)values)[vb];
+                                    acc_v += p_s[r * 32u + tt] * (vv * 0.25f);
                                 }
                             }
                         }

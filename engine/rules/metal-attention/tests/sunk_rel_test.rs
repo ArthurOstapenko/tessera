@@ -175,17 +175,27 @@ fn sunk_fuses_rel_proj() {
     for c in cases {
         let g = fused_rel_graph(c);
         for form in [F32_FORM, BF16_FORM] {
-            let apple = Device::guess(&host()).on(m4_pro()).pinned(Pins::all(form));
-            let plan = lower(&g, 0, &sizes(LAUNCHES[0]), &apple).unwrap();
-            let names = kernels(&plan);
-            assert!(names.contains(&METAL), "{c:?} {form:?}: {names:?}");
-            assert!(
-                !names
-                    .iter()
-                    .any(|n| n.contains("tiled") || n.contains("lanes")),
-                "rel_proj was not absorbed for {c:?} {}: {names:?}",
-                form.name()
-            );
+            for kv_form in [F32_FORM, BF16_FORM] {
+                let apple = Device::guess(&host())
+                    .on(m4_pro())
+                    .pinned(Pins::all(form).kept(kv_form));
+                let plan = lower(&g, 0, &sizes(LAUNCHES[0]), &apple).unwrap();
+                let names = kernels(&plan);
+                assert!(
+                    names.contains(&METAL),
+                    "{c:?} w={} kv={}: {names:?}",
+                    form.name(),
+                    kv_form.name()
+                );
+                assert!(
+                    !names
+                        .iter()
+                        .any(|n| n.contains("tiled") || n.contains("lanes")),
+                    "rel_proj was not absorbed for {c:?} w={} kv={}: {names:?}",
+                    form.name(),
+                    kv_form.name()
+                );
+            }
         }
     }
 
@@ -200,42 +210,98 @@ fn sunk_fuses_rel_proj() {
     for c in cases {
         let g = fused_rel_graph(c);
         for form in [F32_FORM, BF16_FORM] {
-            let raw_w = noise(vec![c.win, 16], &mut draws);
-            let w_data = if form.name() == BF16_FORM.name() {
-                BF16_FORM.roundtrip(raw_w.floats().unwrap())
-            } else {
-                raw_w.floats().unwrap().to_vec()
-            };
-            let weights = [Tensor::f32(vec![c.win, 16], w_data)];
-            let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
-            for launch in LAUNCHES {
-                let inputs = feeds(c, launch, &mut draws);
-                let want = run_kept(&g, &weights, &mut store, 0, &inputs).unwrap();
-                let device = Device::guess(&settings)
-                    .favoring(METAL)
-                    .pinned(Pins::all(form));
-                let plan = lower(&g, 0, &sizes(launch), &device).unwrap();
-                assert!(kernels(&plan).contains(&METAL), "{c:?}: {launch:?}");
-                let r = match runner.as_mut() {
-                    Some(r) => {
-                        r.replan(&plan).unwrap();
-                        r
-                    }
-                    None => {
-                        let mut opened = open(plan, &settings).unwrap();
-                        opened.load(0, weights[0].view()).unwrap();
-                        runner.insert(opened)
-                    }
+            for kv_form in [F32_FORM, BF16_FORM] {
+                let raw_w = noise(vec![c.win, 16], &mut draws);
+                let w_data = if form.name() == BF16_FORM.name() {
+                    BF16_FORM.roundtrip(raw_w.floats().unwrap())
+                } else {
+                    raw_w.floats().unwrap().to_vec()
                 };
-                let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                let got = r.run(&views).unwrap().remove(0);
-                let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-                assert!(
-                    cos > 0.9999,
-                    "{c:?} {} on {launch:?}: cos {cos}",
-                    form.name()
-                );
+                let weights = [Tensor::f32(vec![c.win, 16], w_data)];
+                let (mut store, mut runner): (Store, Option<Box<dyn Run>>) =
+                    (Store::default(), None);
+                for launch in LAUNCHES {
+                    let inputs = feeds(c, launch, &mut draws);
+                    let want = run_kept(&g, &weights, &mut store, 0, &inputs).unwrap();
+                    let device = Device::guess(&settings)
+                        .favoring(METAL)
+                        .pinned(Pins::all(form).kept(kv_form));
+                    let plan = lower(&g, 0, &sizes(launch), &device).unwrap();
+                    assert!(kernels(&plan).contains(&METAL), "{c:?}: {launch:?}");
+                    let r = match runner.as_mut() {
+                        Some(r) => {
+                            r.replan(&plan).unwrap();
+                            r
+                        }
+                        None => {
+                            let mut opened = open(plan, &settings).unwrap();
+                            opened.load(0, weights[0].view()).unwrap();
+                            runner.insert(opened)
+                        }
+                    };
+                    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+                    let got = r.run(&views).unwrap().remove(0);
+                    let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+                    assert!(
+                        cos > 0.9999,
+                        "{c:?} w={} kv={} on {launch:?}: cos {cos}",
+                        form.name(),
+                        kv_form.name()
+                    );
+                }
             }
         }
+    }
+}
+
+/// Odd-V NaN propagates through bf16 KV fallback.
+#[test]
+fn sunk_bf16_odd_nan() {
+    let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
+        return;
+    };
+    let plat = Device::guess(&settings).platform;
+    if plat.backend != "metal" || !plat.limits.msl_bfloat {
+        return;
+    }
+    let c = RelCase {
+        mask: Mask::Causal,
+        heads: 2,
+        kv_heads: 1,
+        width: 128,
+        sinks: 1,
+        win: 32,
+    };
+    let g = fused_rel_graph(c);
+    let n = 64usize;
+    let weights = [Tensor::f32(vec![c.win, 16], vec![0.0f32; c.win * 16])];
+    let mut v = vec![1.0f32; n * 128];
+    v[0] = f32::NAN;
+    let inputs = vec![
+        Tensor::f32(vec![n, 2, 128], vec![0.0f32; n * 2 * 128]),
+        Tensor::f32(vec![n, 1, 128], vec![0.0f32; n * 128]),
+        Tensor::f32(vec![n, 1, 128], v),
+        Tensor::u32(vec![n], vec![0u32; n]),
+        Tensor::u32(vec![n], (0..n as u32).collect()),
+        Tensor::f32(vec![2], vec![f32::NEG_INFINITY; 2]),
+        Tensor::f32(vec![n, 2, 16], vec![0.0f32; n * 2 * 16]),
+    ];
+    let want = run_kept(&g, &weights, &mut Store::default(), 0, &inputs).unwrap();
+    let run = [(0u32, 0u32, n as u32)];
+    let device = Device::guess(&settings)
+        .favoring(METAL)
+        .pinned(Pins::all(F32_FORM).kept(BF16_FORM));
+    let plan = lower(&g, 0, &sizes(&run), &device).unwrap();
+    assert!(kernels(&plan).contains(&METAL));
+    let mut runner = open(plan, &settings).unwrap();
+    runner.load(0, weights[0].view()).unwrap();
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let got = runner.run(&views).unwrap().remove(0);
+    let at = (n - 1) * c.heads * c.width;
+    let got_last = &got.floats().unwrap()[at..];
+    let want_last = &want[0].floats().unwrap()[at..];
+    assert!(got_last[0].is_nan() && want_last[0].is_nan());
+    for i in 1..c.width {
+        assert!((got_last[i] - want_last[i]).abs() < 2e-2, "col {i}");
     }
 }
