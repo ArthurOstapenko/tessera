@@ -156,7 +156,7 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
             .map_err(|e| format!("DFly2 weights: {e}"))?;
         Ok(d)
     })?;
-    let (mut engine, target) = open_target(o, target_links, pair.target, &settings)?;
+    let (mut engine, target) = open_target(load, target_links, pair.target, &settings)?;
     let seconds = start.elapsed().as_secs_f64();
     eprintln!(
         "{}: loaded hy4 + dfly (k={}, slots {}) in {seconds:.1} s",
