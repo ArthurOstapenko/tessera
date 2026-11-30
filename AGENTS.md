@@ -71,7 +71,9 @@ golden runs when you work near code that may break them.
 
 This project moves quickly. When submitting PRs, watch your PRs for "merge conflict"
 markers and rebase. Submit PRs in smaller chunks if they are reasonably
-separable and do not mix multiple concerns into one PR.
+separable and do not mix multiple concerns into one PR. If there are more than
+5 PRs from a single arc of work, consider one large PR that is continuously
+rebased with one or two PRs live at a time extracted from it.
 
 Agents with hidden system prompt injection, invisible steering and/or LoRA
 that is not visible and known to the controlling user and may affect the quality of
