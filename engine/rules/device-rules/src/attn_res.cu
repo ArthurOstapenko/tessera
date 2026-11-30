@@ -11,6 +11,7 @@ namespace {
 constexpr u32 AR_WARPS = 9u;
 constexpr u32 AR_TH = 288u;
 constexpr u32 AR_TRIPS = 2u;
+constexpr u32 AR_REG_CACHE = 3u;
 
 TESSERA_FN float ar_wave_sum(float v) {
 #pragma unroll
@@ -48,18 +49,18 @@ TESSERA_FN void ar_softmax_lds(const float (&red)[AR_WARPS][32][NQ], u32 depth, 
                                u32 tid, float (&s_wt)[NQ][32]) {
     if (tid < NQ) {
         u32 q = tid;
-        float sc[32];
         float mx = 0.0f;
         for (u32 d = 0u; d < depth; d++) {
             float tot = 0.0f;
 #pragma unroll
             for (u32 w = 0u; w < AR_WARPS; w++) tot += red[w][d][q];
-            sc[d] = tot * scale;
-            if (d == 0u || sc[d] > mx) mx = sc[d];
+            float s = tot * scale;
+            s_wt[q][d] = s;
+            if (d == 0u || s > mx) mx = s;
         }
         float sm = 0.0f;
         for (u32 d = 0u; d < depth; d++) {
-            float e = expf(sc[d] - mx);
+            float e = expf(s_wt[q][d] - mx);
             s_wt[q][d] = e;
             sm += e;
         }
@@ -77,6 +78,41 @@ TESSERA_FN void ar_store_red(float (&acc)[NQ], u32 sg, u32 lane, u32 d,
         float s = ar_wave_sum(acc[q]);
         if (lane == 0u) red[sg][d][q] = s;
     }
+}
+
+template <u32 NQ, bool SAVE>
+TESSERA_FN void ar_score_joined(const float* joined, u64 j_off,
+                                const float4 (&q_val)[NQ][AR_TRIPS], float4* save_row, u32 tid,
+                                u32 width, u32 sg, u32 lane, u32 d,
+                                float (&red)[AR_WARPS][32][NQ]) {
+    float acc[NQ] = {};
+#pragma unroll
+    for (u32 t = 0u; t < AR_TRIPS; t++) {
+        u32 c = (tid + t * AR_TH) * 4u;
+        if (c < width) {
+            float4 jv = *reinterpret_cast<const float4*>(joined + j_off + c);
+            if constexpr (SAVE) save_row[t] = jv;
+#pragma unroll
+            for (u32 q = 0u; q < NQ; q++) acc[q] += ar_dot4(jv, q_val[q][t]);
+        }
+    }
+    ar_store_red<NQ>(acc, sg, lane, d, red);
+}
+
+template <u32 NQ>
+TESSERA_FN void ar_score_partial(const float4 (&p_val)[AR_TRIPS],
+                                 const float4 (&q_val)[NQ][AR_TRIPS], u32 tid, u32 width, u32 sg,
+                                 u32 lane, u32 prev, float (&red)[AR_WARPS][32][NQ]) {
+    float acc[NQ] = {};
+#pragma unroll
+    for (u32 t = 0u; t < AR_TRIPS; t++) {
+        u32 c = (tid + t * AR_TH) * 4u;
+        if (c < width) {
+#pragma unroll
+            for (u32 q = 0u; q < NQ; q++) acc[q] += ar_dot4(p_val[t], q_val[q][t]);
+        }
+    }
+    ar_store_red<NQ>(acc, sg, lane, prev, red);
 }
 
 template <u32 NQ>
@@ -139,32 +175,40 @@ TESSERA_FN void attn_res_run(const float* joined, const float* partial, const fl
             }
         }
 
+        if constexpr (NQ == 1u) {
+            if (prev <= AR_REG_CACHE) {
+                float4 j_val[AR_REG_CACHE][AR_TRIPS];
+#pragma unroll
+                for (u32 d = 0u; d < AR_REG_CACHE; d++) {
+                    if (d < prev) {
+                        ar_score_joined<1u, true>(joined, j_row + u64(d) * width, q_val, j_val[d],
+                                                  tid, width, sg, lane, d, red);
+                    }
+                }
+                ar_score_partial<1u>(p_val, q_val, tid, width, sg, lane, prev, red);
+                prim::block_sync();
+                ar_softmax_lds<1u>(red, prev + 1u, scale, tid, s_wt);
+#pragma unroll
+                for (u32 t = 0u; t < AR_TRIPS; t++) {
+                    u32 c = (tid + t * AR_TH) * 4u;
+                    if (c < width) {
+                        float4 ov = ar_scale4(p_val[t], s_wt[0][prev]);
+#pragma unroll
+                        for (u32 d = 0u; d < AR_REG_CACHE; d++) {
+                            if (d < prev) ov = ar_fma4(j_val[d][t], s_wt[0][d], ov);
+                        }
+                        *reinterpret_cast<float4*>(out + o_base + c) = ov;
+                    }
+                }
+                return;
+            }
+        }
+
         for (u32 d = 0u; d < prev; d++) {
-            float acc[NQ] = {};
-            u64 j_off = j_row + u64(d) * width;
-#pragma unroll
-            for (u32 t = 0u; t < AR_TRIPS; t++) {
-                u32 c = (tid + t * AR_TH) * 4u;
-                if (c < width) {
-                    float4 jv = *reinterpret_cast<const float4*>(joined + j_off + c);
-#pragma unroll
-                    for (u32 q = 0u; q < NQ; q++) acc[q] += ar_dot4(jv, q_val[q][t]);
-                }
-            }
-            ar_store_red<NQ>(acc, sg, lane, d, red);
+            ar_score_joined<NQ, false>(joined, j_row + u64(d) * width, q_val, nullptr, tid, width,
+                                       sg, lane, d, red);
         }
-        {
-            float acc[NQ] = {};
-#pragma unroll
-            for (u32 t = 0u; t < AR_TRIPS; t++) {
-                u32 c = (tid + t * AR_TH) * 4u;
-                if (c < width) {
-#pragma unroll
-                    for (u32 q = 0u; q < NQ; q++) acc[q] += ar_dot4(p_val[t], q_val[q][t]);
-                }
-            }
-            ar_store_red<NQ>(acc, sg, lane, prev, red);
-        }
+        ar_score_partial<NQ>(p_val, q_val, tid, width, sg, lane, prev, red);
         prim::block_sync();
         ar_softmax_lds<NQ>(red, prev + 1u, scale, tid, s_wt);
 
@@ -269,7 +313,13 @@ extern "C" __global__ __launch_bounds__(288) void attn_res_rocm_n1(
     attn_res_run<1u>(joined, partial, query, out, rows, prev, width, eps, scale, flags);
 }
 
-extern "C" __global__ __launch_bounds__(288) void attn_res_rocm_n3(
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
+#define AR_N3_LAUNCH_BOUNDS __launch_bounds__(288, 3)
+#else
+#define AR_N3_LAUNCH_BOUNDS __launch_bounds__(288)
+#endif
+
+extern "C" __global__ AR_N3_LAUNCH_BOUNDS void attn_res_rocm_n3(
     const float* joined, const float* partial, const float* query, float* out, u32 rows, u32 prev,
     u32 width, float eps, float scale, u32 flags) {
     attn_res_run<3u>(joined, partial, query, out, rows, prev, width, eps, scale, flags);
