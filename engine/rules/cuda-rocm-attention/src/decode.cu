@@ -218,16 +218,22 @@ TESSERA_FN void dec_score_k(
     float kb = 0.0f;
     if (has_rel && rel_mode > 0u && lane < DEC_REL_DIM) {
         u64 kr_off = u64(dist) * DEC_REL_DIM + lane;
+#if defined(TESSERA_CUDA)
+        kb = (rel_mode == 1u)
+            ? prim::from_bf16(__ldg(reinterpret_cast<const u16*>(rel_b) + kr_off))
+            : __ldg(reinterpret_cast<const float*>(rel_b) + kr_off);
+#else
         kb = (rel_mode == 1u)
             ? prim::from_bf16(reinterpret_cast<const u16*>(rel_b)[kr_off])
             : reinterpret_cast<const float*>(rel_b)[kr_off];
+#endif
     }
     #pragma unroll
     for (u32 g = 0u; g < GC; g++) {
         corr_g[g] = 1.0f;
         wt_g[g] = 0.0f;
         if (g < gn) {
-            float dot = 0.0f;
+            float dot = (has_rel && rel_mode > 0u) ? (rv[g] * kb) : 0.0f;
             #pragma unroll
             for (u32 c = 0u; c < NC; c++) {
                 #pragma unroll
@@ -236,13 +242,9 @@ TESSERA_FN void dec_score_k(
                 }
             }
             float score = dec_warp_sum(dot);
-            if (has_rel) {
-                if (rel_mode == 0u) {
-                    u64 list = u64(row) * heads + u64(kvh * gqa + g0 + g);
-                    score += rel_a[list * rel_win + dist] * DEC_LOG2E;
-                } else {
-                    score += dec_warp_sum(rv[g] * kb);
-                }
+            if (has_rel && rel_mode == 0u) {
+                u64 list = u64(row) * heads + u64(kvh * gqa + g0 + g);
+                score += rel_a[list * rel_win + dist] * DEC_LOG2E;
             }
             bool dropped = dec_neg_inf_bits(score);
             bool seen = dec_live(l_g[g]);
@@ -533,8 +535,16 @@ TESSERA_FN void dec_warp_write(
 template <u32 D, u32 KV_FMT>
 TESSERA_FN void dec_verify_body(const DecArgs& a) {
     using Dim = DecDims<D>;
-    __shared__ float sm_k[DEC_WARPS][D];
-    __shared__ float sm_v[DEC_WARPS][D];
+    __shared__ union {
+        struct {
+            float k[DEC_WARPS][D];
+            float v[DEC_WARPS][D];
+        } f;
+        struct {
+            u32 k[(KV_FMT == 2u && D == 128u) ? 16u : 1u][32u];
+            u32 v[(KV_FMT == 2u && D == 128u) ? 16u : 1u][32u];
+        } p8;
+    } sm;
     __shared__ u32 sm_slot[DEC_WARPS];
     __shared__ u32 sm_pos[DEC_WARPS];
 
@@ -592,6 +602,123 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
         }
 
         if (shared_slot) {
+            if constexpr (KV_FMT == 2u && D == 128u) {
+                for (u32 t0 = k_start; t0 < k_end; t0 += 16u) {
+                    u32 rk_v[4], rv_v[4];
+                    #pragma unroll
+                    for (u32 s = 0u; s < 4u; s++) {
+                        u32 tk = t0 + s * DEC_WARPS + warp;
+                        if (tk < k_end) {
+                            u32 kv_row = dec_kept_row(
+                                slot0, tk, a.kept_mode, a.kept_param, a.page_shift, a.page_mask,
+                                a.page_table);
+                            u64 kv_base = (u64(kv_row) * a.kv_heads + kvh) * 128ull + u64(lane * 4u);
+                            rk_v[s] = *reinterpret_cast<const u32*>(a.k_buf + kv_base);
+                            rv_v[s] = *reinterpret_cast<const u32*>(a.v_buf + kv_base);
+                        } else {
+                            rk_v[s] = 0u;
+                            rv_v[s] = 0u;
+                        }
+                    }
+                    #pragma unroll
+                    for (u32 s = 0u; s < 4u; s++) {
+                        sm.p8.k[s * DEC_WARPS + warp][lane] = rk_v[s];
+                        sm.p8.v[s * DEC_WARPS + warp][lane] = rv_v[s];
+                    }
+                    prim::block_sync();
+                    if (live) {
+                        u32 tn = (k_end - t0 < 16u) ? (k_end - t0) : 16u;
+                        for (u32 j0 = 0u; j0 < tn; j0 += 4u) {
+                            u32 jn = (tn - j0 < 4u) ? (tn - j0) : 4u;
+                            float sc[Dim::GC][4];
+                            u32 vmask = 0u;
+                            #pragma unroll
+                            for (u32 q = 0u; q < 4u; q++) {
+                                u32 j = j0 + q;
+                                u32 t = t0 + j;
+                                bool ok = (q < jn) && (t >= my_from) && (t < my_to);
+                                if (ok) {
+                                    vmask |= (1u << q);
+                                    float4 kf = prim::from_e4m3x4(sm.p8.k[j][lane]);
+                                    bool has_rel = (a.rel_win > 0u) && (t <= pos_w) && ((pos_w - t) < a.rel_win);
+                                    u32 dist = pos_w - t;
+                                    float kb = 0.0f;
+                                    if (has_rel && a.rel_mode > 0u && lane < DEC_REL_DIM) {
+                                        u64 kr_off = u64(dist) * DEC_REL_DIM + lane;
+#if defined(TESSERA_CUDA)
+                                        kb = (a.rel_mode == 1u)
+                                            ? prim::from_bf16(__ldg(reinterpret_cast<const u16*>(a.rel_b) + kr_off))
+                                            : __ldg(reinterpret_cast<const float*>(a.rel_b) + kr_off);
+#else
+                                        kb = (a.rel_mode == 1u)
+                                            ? prim::from_bf16(reinterpret_cast<const u16*>(a.rel_b)[kr_off])
+                                            : reinterpret_cast<const float*>(a.rel_b)[kr_off];
+#endif
+                                    }
+                                    #pragma unroll
+                                    for (u32 g = 0u; g < Dim::GC; g++) {
+                                        if (g < gn) {
+                                            float dot = (has_rel && a.rel_mode > 0u) ? (rv[g] * kb) : 0.0f;
+                                            dot = fmaf(qv[g][0][0], kf.x, dot);
+                                            dot = fmaf(qv[g][0][1], kf.y, dot);
+                                            dot = fmaf(qv[g][0][2], kf.z, dot);
+                                            dot = fmaf(qv[g][0][3], kf.w, dot);
+                                            float score = dec_warp_sum(dot);
+                                            if (has_rel && a.rel_mode == 0u) {
+                                                u64 list = u64(row) * a.heads + u64(kvh * gqa + g0 + g);
+                                                score += a.rel_a[list * a.rel_win + dist] * DEC_LOG2E;
+                                            }
+                                            sc[g][q] = score;
+                                        }
+                                    }
+                                }
+                            }
+                            if (vmask == 0u) continue;
+                            #pragma unroll
+                            for (u32 g = 0u; g < Dim::GC; g++) {
+                                if (g < gn) {
+                                    float bmax = dec_neg_inf();
+                                    #pragma unroll
+                                    for (u32 q = 0u; q < 4u; q++) {
+                                        if ((vmask & (1u << q)) != 0u) bmax = fmaxf(bmax, sc[g][q]);
+                                    }
+                                    bool seen = dec_live(l_g[g]);
+                                    float next = seen ? fmaxf(m_g[g], bmax) : bmax;
+                                    float corr = seen ? dec_exp2(m_g[g] - next) : 0.0f;
+                                    m_g[g] = next;
+                                    float ls = l_g[g] * corr;
+                                    #pragma unroll
+                                    for (u32 q = 0u; q < 4u; q++) {
+                                        bool active = ((vmask & (1u << q)) != 0u) && !dec_neg_inf_bits(sc[g][q]);
+                                        float w = active ? dec_exp2(sc[g][q] - next) : 0.0f;
+                                        sc[g][q] = w;
+                                        ls += w;
+                                    }
+                                    l_g[g] = ls;
+                                    #pragma unroll
+                                    for (u32 i = 0u; i < 4u; i++) acc[g][0][i] *= corr;
+                                }
+                            }
+                            #pragma unroll
+                            for (u32 q = 0u; q < 4u; q++) {
+                                if ((vmask & (1u << q)) == 0u) continue;
+                                float4 vf = prim::from_e4m3x4(sm.p8.v[j0 + q][lane]);
+                                #pragma unroll
+                                for (u32 g = 0u; g < Dim::GC; g++) {
+                                    if (g < gn) {
+                                        float w = sc[g][q];
+                                        acc[g][0][0] = fmaf(vf.x, w, acc[g][0][0]);
+                                        acc[g][0][1] = fmaf(vf.y, w, acc[g][0][1]);
+                                        acc[g][0][2] = fmaf(vf.z, w, acc[g][0][2]);
+                                        acc[g][0][3] = fmaf(vf.w, w, acc[g][0][3]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    prim::block_sync();
+                }
+            } else {
             for (u32 t0 = k_start; t0 < k_end; t0 += DEC_WARPS) {
                 u32 tk = t0 + warp;
                 if (tk < k_end) {
@@ -606,12 +733,12 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
                         dec_load<Dim::CW, KV_FMT>(a.k_buf, kv_base + u64(d0), tmp);
                         #pragma unroll
                         for (u32 i = 0u; i < Dim::CW; i++) {
-                            sm_k[warp][d0 + i] = tmp[i];
+                            sm.f.k[warp][d0 + i] = tmp[i];
                         }
                         dec_load<Dim::CW, KV_FMT>(a.v_buf, kv_base + u64(d0), tmp);
                         #pragma unroll
                         for (u32 i = 0u; i < Dim::CW; i++) {
-                            sm_v[warp][d0 + i] = tmp[i];
+                            sm.f.v[warp][d0 + i] = tmp[i];
                         }
                     }
                 }
@@ -627,7 +754,7 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
                             u32 d0 = c * 128u + lane * Dim::CW;
                             #pragma unroll
                             for (u32 i = 0u; i < Dim::CW; i++) {
-                                kv[c][i] = sm_k[j][d0 + i];
+                                kv[c][i] = sm.f.k[j][d0 + i];
                             }
                         }
                         float corr_g[Dim::GC];
@@ -642,13 +769,14 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
                             u32 d0 = c * 128u + lane * Dim::CW;
                             #pragma unroll
                             for (u32 i = 0u; i < Dim::CW; i++) {
-                                vv[c][i] = sm_v[j][d0 + i];
+                                vv[c][i] = sm.f.v[j][d0 + i];
                             }
                         }
                         dec_accum_v<Dim::GC, Dim::NC, Dim::CW>(vv, gn, corr_g, wt_g, acc);
                     }
                 }
                 prim::block_sync();
+            }
             }
         } else if (live) {
             for (u32 t = k_start; t < k_end; t++) {
