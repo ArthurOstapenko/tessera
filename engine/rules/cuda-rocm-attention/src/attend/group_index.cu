@@ -1,5 +1,5 @@
 #include <tessera/1/core>
-#include <tessera/1/trellis>
+#include <tessera/1/mma>
 #include "mla_common.cuh"
 
 #if defined(TESSERA_CUDA)

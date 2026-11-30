@@ -1,5 +1,5 @@
 #include <tessera/1/core>
-#include <tessera/1/trellis>
+#include <tessera/1/mma>
 #include "common.cuh"
 
 #ifndef TM_WARPS
@@ -16,7 +16,7 @@
 
 // Tensor-Core BF16 stacked matmul, 16x16 per block.
 extern "C" __global__ __launch_bounds__(128, ST_TC_BLK) void tessera_stacked_lanes_tc(
-    const trellis::x_t* x, const u16* w, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 block,
+    const mma::x_t* x, const u16* w, mma::y_t* out, u32 rows, u32 n, u32 k, u32 block,
     u32 first, u32 col_step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
     __shared__ union {
         fg_bf16_smem<2u> base;
@@ -25,9 +25,9 @@ extern "C" __global__ __launch_bounds__(128, ST_TC_BLK) void tessera_stacked_lan
     u32 rtiles = (rows + 15u) >> 4u;
     u32 batch = blockIdx.y / rtiles;
     u32 r0 = (blockIdx.y % rtiles) << 4u;
-    const trellis::x_t* xb = x + u64(batch) * x_bs + u64(r0) * x_rs;
+    const mma::x_t* xb = x + u64(batch) * x_bs + u64(r0) * x_rs;
     const u16* wb = w + u64(batch) * block + first;
-    trellis::y_t* ob = out + u64(batch) * o_bs + u64(r0) * o_rs;
+    mma::y_t* ob = out + u64(batch) * o_bs + u64(r0) * o_rs;
     u32 nr = min(rows - r0, 16u);
     if ((k & 255u) == 0u && (col_step & 7u) == 0u && (reinterpret_cast<u64>(wb) & 15ull) == 0ull) {
         fg_bf16_coal16<false>(xb, wb, nullptr, ob, nr, n, k, col_step, x_rs, o_rs, 0u, 0u, 1u,
@@ -40,7 +40,7 @@ extern "C" __global__ __launch_bounds__(128, ST_TC_BLK) void tessera_stacked_lan
 
 // Streaming 8-BF16 stacked matmul, up to 8 rows per warp.
 extern "C" __global__ __launch_bounds__(256, ST_LANES_BLK) void tessera_stacked_lanes(
-    const trellis::x_t* x, const u16* w, trellis::y_t* out, u32 len, u32 rows, u32 n, u32 k,
+    const mma::x_t* x, const u16* w, mma::y_t* out, u32 len, u32 rows, u32 n, u32 k,
     u32 block, u32 first, u32 col_step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
     u32 idx = blockIdx.x * TM_WARPS + (threadIdx.x >> 5);
     if (idx >= len) return;
@@ -50,7 +50,7 @@ extern "C" __global__ __launch_bounds__(256, ST_LANES_BLK) void tessera_stacked_
     u32 r0 = blockIdx.y * 8u;
     u32 nr = min(rows - r0, 8u);
     const u16* wr = w + u64(batch) * block + first + u64(col) * col_step;
-    const trellis::x_t* xb = x + u64(batch) * x_bs + u64(r0) * x_rs;
+    const mma::x_t* xb = x + u64(batch) * x_bs + u64(r0) * x_rs;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (u32 i = lane << 3; i < k; i += 256u) {
         uint4 h = fg_ld_nc4(wr + i);
@@ -61,8 +61,8 @@ extern "C" __global__ __launch_bounds__(256, ST_LANES_BLK) void tessera_stacked_
 #pragma unroll
         for (u32 r = 0u; r < 8u; r++) {
             if (r >= nr) break;
-            const trellis::x_t* xp = xb + u64(r) * x_rs + i;
-            float4 x0 = trellis::load_x4(xp), x1 = trellis::load_x4(xp + 4u);
+            const mma::x_t* xp = xb + u64(r) * x_rs + i;
+            float4 x0 = mma::load_x4(xp), x1 = mma::load_x4(xp + 4u);
             acc[r] = fmaf(a0, x0.x, fmaf(a1, x0.y, fmaf(a2, x0.z, fmaf(a3, x0.w, acc[r]))));
             acc[r] = fmaf(a4, x1.x, fmaf(a5, x1.y, fmaf(a6, x1.z, fmaf(a7, x1.w, acc[r]))));
         }
@@ -71,7 +71,7 @@ extern "C" __global__ __launch_bounds__(256, ST_LANES_BLK) void tessera_stacked_
     for (u32 r = 0u; r < 8u; r++) {
         if (r >= nr) break;
         float s = fg_warp_sum(acc[r]);
-        if (lane == 0u) trellis::store_y(out, u64(batch) * o_bs + u64(r0 + r) * o_rs + col, s);
+        if (lane == 0u) mma::store_y(out, u64(batch) * o_bs + u64(r0 + r) * o_rs + col, s);
     }
 }
 

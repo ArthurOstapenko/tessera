@@ -40,29 +40,30 @@ static __device__ __forceinline__ void dl_load_b4(const u8* p, u32 col, bool bf1
         b[0] = __uint_as_float(w.x << 16u); b[1] = __uint_as_float(w.x & 0xFFFF0000u);
         b[2] = __uint_as_float(w.y << 16u); b[3] = __uint_as_float(w.y & 0xFFFF0000u);
     } else {
-        trellis::load4(reinterpret_cast<const float*>(p) + col, b);
+        mma::load4(reinterpret_cast<const float*>(p) + col, b);
     }
 }
 
-template <bool VIT = true>
-static __device__ __forceinline__ float dl_epilogue(float v, const trellis::o_t* other, u64 off,
+// Without `ALL_CODES`, `mode` is plain and skips GELU and bias-add.
+template <bool ALL_CODES = true>
+static __device__ __forceinline__ float dl_epilogue(float v, const mma::o_t* other, u64 off,
                                                     u32 col, u32 mode, const u8* bias_p = nullptr) {
-    u32 code = VIT ? epi::code(mode) : mode;
-    if (!VIT && code >= EPI_GELU_TANH && code <= EPI_BIAS_ADD) return v;
+    u32 code = ALL_CODES ? epi::code(mode) : mode;
+    if (!ALL_CODES && code >= EPI_GELU_TANH && code <= EPI_BIAS_ADD) return v;
     if (code == EPI_BIAS_ADD) v = v + dl_load_b1(bias_p, col, epi::bias_bf16(mode));
     float o = 0.0f;
-    if (epi::per_out(code)) o = trellis::load_o(other, off);
-    else if (epi::per_col(code)) o = trellis::load_o(other, col);
+    if (epi::per_out(code)) o = mma::load_o(other, off);
+    else if (epi::per_col(code)) o = mma::load_o(other, col);
     return epi::apply(v, code, o);
 }
 
 // Bias and residual add before `v` for EPI_BIAS_ADD.
-static __device__ __forceinline__ void dl_apply_epi4(const trellis::o_t* other, u64 off,
+static __device__ __forceinline__ void dl_apply_epi4(const mma::o_t* other, u64 off,
                                                      const float b[4], float v[4], u32 mode) {
     u32 code = epi::code(mode);
     float o[4] = {b[0], b[1], b[2], b[3]};
     if (epi::per_out(code)) {
-        trellis::load_o4(other + off, o);
+        mma::load_o4(other + off, o);
         if (code == EPI_BIAS_ADD) {
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) o[i] = b[i] + o[i];
@@ -102,13 +103,13 @@ static __device__ __forceinline__ void dl_stage_bf16_x4(const float* xp, bool ok
     uint2 hi = make_uint2(0u, 0u), lo = make_uint2(0u, 0u);
     if (ok) {
         float4 xv = *reinterpret_cast<const float4*>(xp);
-        u32 h0 = trellis::f32x2_to_bf16x2(xv.x, xv.y);
-        u32 h1 = trellis::f32x2_to_bf16x2(xv.z, xv.w);
+        u32 h0 = mma::f32x2_to_bf16x2(xv.x, xv.y);
+        u32 h1 = mma::f32x2_to_bf16x2(xv.z, xv.w);
         hi = make_uint2(h0, h1);
         lo = make_uint2(
-            trellis::f32x2_to_bf16x2(xv.x - __uint_as_float(h0 << 16u),
+            mma::f32x2_to_bf16x2(xv.x - __uint_as_float(h0 << 16u),
                                      xv.y - __uint_as_float(h0 & 0xFFFF0000u)),
-            trellis::f32x2_to_bf16x2(xv.z - __uint_as_float(h1 << 16u),
+            mma::f32x2_to_bf16x2(xv.z - __uint_as_float(h1 << 16u),
                                      xv.w - __uint_as_float(h1 & 0xFFFF0000u)));
     }
     *reinterpret_cast<uint2*>(dst_h) = hi;
@@ -124,7 +125,7 @@ static __device__ __forceinline__ float fg_warp_sum(float v) {
 
 static __device__ __forceinline__ uint4 fg_ld_nc4(const void* p) {
     u32 d[4];
-    trellis::ld_nc_v4(static_cast<const u8*>(p), d);
+    mma::ld_nc_v4(static_cast<const u8*>(p), d);
     return make_uint4(d[0], d[1], d[2], d[3]);
 }
 
@@ -166,12 +167,12 @@ static __device__ __forceinline__ u32 fg_unaligned_u32(const u32* s, u32 byte_of
     return out;
 }
 
-static __device__ __forceinline__ float2 fg_epilogue2(float v0, float v1, const trellis::o_t* other,
+static __device__ __forceinline__ float2 fg_epilogue2(float v0, float v1, const mma::o_t* other,
                                                       u64 off, u32 col, u32 mode) {
     if (mode == EPI_NONE) return make_float2(v0, v1);
     float2 o = make_float2(0.0f, 0.0f);
     if (epi::per_out(mode) || epi::per_col(mode)) {
-        o = trellis::load_o2(other + (epi::per_col(mode) ? u64(col) : off));
+        o = mma::load_o2(other + (epi::per_col(mode) ? u64(col) : off));
     }
     return make_float2(epi::apply(v0, mode, o.x), epi::apply(v1, mode, o.y));
 }
@@ -189,8 +190,8 @@ struct alignas(16) fg_bf16_smem {
 };
 
 template <u32 KS, bool SPLIT>
-static __device__ __forceinline__ void fg_bf16_mm(const trellis::x_t* x, const u16* w,
-                                                  const trellis::o_t* other, trellis::y_t* out,
+static __device__ __forceinline__ void fg_bf16_mm(const mma::x_t* x, const u16* w,
+                                                  const mma::o_t* other, mma::y_t* out,
                                                   u32 m, u32 n, u32 k, u32 w_stride, u32 x_rs,
                                                   u32 o_rs, u32 r0, u32 mode, u32 ks,
                                                   fg_bf16_smem<KS>& sm) {
@@ -213,7 +214,7 @@ static __device__ __forceinline__ void fg_bf16_mm(const trellis::x_t* x, const u
 #pragma unroll
             for (u32 dr = 0u; dr < 16u; dr += 8u) {
                 u32 r = xr + dr;
-                const trellis::x_t* xp = x + u64(r0 + r) * x_rs + k0 + (s << 6) + xc;
+                const mma::x_t* xp = x + u64(r0 + r) * x_rs + k0 + (s << 6) + xc;
 #if defined(X_BF16)
                 dl_stage_bf16_x4(xp, r0 + r < m, &sm.sxh[s][r][xw]);
 #else
@@ -252,18 +253,18 @@ static __device__ __forceinline__ void fg_bf16_mm(const trellis::x_t* x, const u
     }
     u32 col = n0 + (t << 1);
     if constexpr (SPLIT) {
-        if (r0 + g < m) trellis::store_y2(out + (u64(p) * m + r0 + g) * n + col, acc[0], acc[1]);
-        if (r0 + g + 8u < m) trellis::store_y2(out + (u64(p) * m + r0 + g + 8u) * n + col, acc[2], acc[3]);
+        if (r0 + g < m) mma::store_y2(out + (u64(p) * m + r0 + g) * n + col, acc[0], acc[1]);
+        if (r0 + g + 8u < m) mma::store_y2(out + (u64(p) * m + r0 + g + 8u) * n + col, acc[2], acc[3]);
     } else {
         if (r0 + g < m) {
             u64 off = u64(r0 + g) * o_rs + col;
             float2 v = fg_epilogue2(acc[0], acc[1], other, off, col, mode);
-            trellis::store_y2(out + off, v.x, v.y);
+            mma::store_y2(out + off, v.x, v.y);
         }
         if (r0 + g + 8u < m) {
             u64 off = u64(r0 + g + 8u) * o_rs + col;
             float2 v = fg_epilogue2(acc[2], acc[3], other, off, col, mode);
-            trellis::store_y2(out + off, v.x, v.y);
+            mma::store_y2(out + off, v.x, v.y);
         }
     }
 }
@@ -274,26 +275,26 @@ union alignas(16) fg_bf16_coal_smem {
 };
 
 static __device__ __forceinline__ void fg_bf16_load_row(
-    const trellis::x_t* xp, u32& ah0, u32& ah2, u32& al0, u32& al2) {
+    const mma::x_t* xp, u32& ah0, u32& ah2, u32& al0, u32& al2) {
 #if defined(X_BF16)
     ah0 = *reinterpret_cast<const u32*>(xp);
     ah2 = *reinterpret_cast<const u32*>(xp + 8u);
     (void)al0;
     (void)al2;
 #else
-    float2 v0 = trellis::load_x2(xp), v1 = trellis::load_x2(xp + 8u);
-    ah0 = trellis::f32x2_to_bf16x2(v0.x, v0.y);
-    ah2 = trellis::f32x2_to_bf16x2(v1.x, v1.y);
-    al0 = trellis::f32x2_to_bf16x2(v0.x - __uint_as_float(ah0 << 16u),
+    float2 v0 = mma::load_x2(xp), v1 = mma::load_x2(xp + 8u);
+    ah0 = mma::f32x2_to_bf16x2(v0.x, v0.y);
+    ah2 = mma::f32x2_to_bf16x2(v1.x, v1.y);
+    al0 = mma::f32x2_to_bf16x2(v0.x - __uint_as_float(ah0 << 16u),
                                    v0.y - __uint_as_float(ah0 & 0xFFFF0000u));
-    al2 = trellis::f32x2_to_bf16x2(v1.x - __uint_as_float(ah2 << 16u),
+    al2 = mma::f32x2_to_bf16x2(v1.x - __uint_as_float(ah2 << 16u),
                                    v1.y - __uint_as_float(ah2 & 0xFFFF0000u));
 #endif
 }
 
 template <bool SPLIT>
 static __device__ __forceinline__ void fg_bf16_coal16(
-    const trellis::x_t* x, const u16* w, const trellis::o_t* other, trellis::y_t* out, u32 m,
+    const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m,
     u32 n, u32 k, u32 w_stride, u32 x_rs, u32 o_rs, u32 r0, u32 mode, u32 ks,
     fg_bf16_coal_smem& sm) {
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2, t = lane & 3u;
@@ -362,7 +363,7 @@ static __device__ __forceinline__ void fg_bf16_coal16(
             float v = sm.red[0][tr][col] + sm.red[1][tr][col] + sm.red[2][tr][col] +
                       sm.red[3][tr][col];
             u64 off = u64(SPLIT ? (p * m + r0 + tr) : (r0 + tr)) * (SPLIT ? n : o_rs) + n0 + col;
-            trellis::store_y(out, off, SPLIT ? v : dl_epilogue(v, other, off, n0 + col, mode));
+            mma::store_y(out, off, SPLIT ? v : dl_epilogue(v, other, off, n0 + col, mode));
         }
     }
 }
@@ -394,22 +395,22 @@ static __device__ __forceinline__ void fg_mx64_load_sw(
 }
 
 static __device__ __forceinline__ void fg_mx64_quant_x(
-    fg_mx64_smem& sm, const trellis::x_t* x, u32 m, u32 k, u32 r0, u32 k_st, u32 tid) {
+    fg_mx64_smem& sm, const mma::x_t* x, u32 m, u32 k, u32 r0, u32 k_st, u32 tid) {
     u32 xr = tid >> 5u, qb = (tid >> 3u) & 3u, sub = tid & 7u;
     u32 xcol = (qb << 3u) + sub, k_col = k_st + (xcol << 2u);
 #pragma unroll
     for (u32 dr = 0u; dr < 64u; dr += 8u) {
         u32 r = dr + xr;
         if (r0 + r < m) {
-            float4 v = trellis::load_x4(x + u64(r0 + r) * k + k_col);
+            float4 v = mma::load_x4(x + u64(r0 + r) * k + k_col);
             float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4u));
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2u));
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u));
             float inv;
-            u32 e = trellis::mx_scale(amax, inv);
-            u16 p0 = trellis::f2_e4m3x2(v.x * inv, v.y * inv);
-            u16 p1 = trellis::f2_e4m3x2(v.z * inv, v.w * inv);
+            u32 e = mma::mx_scale(amax, inv);
+            u16 p0 = mma::f2_e4m3x2(v.x * inv, v.y * inv);
+            u16 p1 = mma::f2_e4m3x2(v.z * inv, v.w * inv);
             sm.sx[r][xcol] = u32(p0) | (u32(p1) << 16u);
             if (sub == 0u) reinterpret_cast<u8*>(&sm.sxs[r])[qb] = u8(e);
         } else {

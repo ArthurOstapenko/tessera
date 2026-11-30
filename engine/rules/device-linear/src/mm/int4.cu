@@ -1,5 +1,5 @@
 #include <tessera/1/core>
-#include <tessera/1/trellis>
+#include <tessera/1/mma>
 #include "common.cuh"
 
 #if defined(TESSERA_CUDA)
@@ -35,25 +35,25 @@ union alignas(16) i4_r16_smem {
     float red[4][16][17];
 };
 
-static __device__ __forceinline__ void i4_hilo_pair(const trellis::x_t* p, u32& hi, u32& lo) {
-    float2 v = trellis::load_x2(p);
-    hi = trellis::f32x2_to_f16x2(v.x, v.y);
-    lo = trellis::f32x2_to_f16x2(
-        v.x - trellis::f16_to_f32(hi & 0xFFFFu),
-        v.y - trellis::f16_to_f32(hi >> 16u));
+static __device__ __forceinline__ void i4_hilo_pair(const mma::x_t* p, u32& hi, u32& lo) {
+    float2 v = mma::load_x2(p);
+    hi = mma::f32x2_to_f16x2(v.x, v.y);
+    lo = mma::f32x2_to_f16x2(
+        v.x - mma::f16_to_f32(hi & 0xFFFFu),
+        v.y - mma::f16_to_f32(hi >> 16u));
 }
 
 template <u32 NT, u32 N_BLKS>
 static __device__ __forceinline__ void fg_int4_step(
-    const trellis::x_t* x, const u32 (&sw)[16][76], float acc[NT][4],
+    const mma::x_t* x, const u32 (&sw)[16][76], float acc[NT][4],
     u32 m, u32 k, u32 r0, u32 k_base, u32 warp, u32 g, u32 t) {
     const u8* sb0 = reinterpret_cast<const u8*>(sw[g]);
     const u8* sb1 = reinterpret_cast<const u8*>(sw[g + 8u]);
 #pragma unroll
     for (u32 bl = 0u; bl < N_BLKS; bl++) {
         u32 blk = warp * N_BLKS + bl, b_off = blk * 18u;
-        float sc0 = trellis::f16_to_f32(*reinterpret_cast<const u16*>(sb0 + b_off));
-        float sc1 = trellis::f16_to_f32(*reinterpret_cast<const u16*>(sb1 + b_off));
+        float sc0 = mma::f16_to_f32(*reinterpret_cast<const u16*>(sb0 + b_off));
+        float sc1 = mma::f16_to_f32(*reinterpret_cast<const u16*>(sb1 + b_off));
         float tmp[NT][4];
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) tmp[ti][0] = tmp[ti][1] = tmp[ti][2] = tmp[ti][3] = 0.f;
@@ -67,12 +67,12 @@ static __device__ __forceinline__ void fg_int4_step(
             for (u32 ti = 0u; ti < NT; ti++) {
                 u32 tok = r0 + (ti << 3u) + g, bh[2] = {0u, 0u}, blv[2] = {0u, 0u};
                 if (tok < m) {
-                    const trellis::x_t* xp = x + u64(tok) * k + k_col;
+                    const mma::x_t* xp = x + u64(tok) * k + k_col;
                     i4_hilo_pair(xp, bh[0], blv[0]);
                     i4_hilo_pair(xp + 8u, bh[1], blv[1]);
                 }
-                trellis::mma_m16n8k16(tmp[ti], a, bh);
-                trellis::mma_m16n8k16(tmp[ti], a, blv);
+                mma::mma_m16n8k16(tmp[ti], a, bh);
+                mma::mma_m16n8k16(tmp[ti], a, blv);
             }
         }
 #pragma unroll
@@ -87,8 +87,8 @@ static __device__ __forceinline__ void fg_int4_step(
 
 template <u32 NT, bool SPLIT, typename SM>
 static __device__ __forceinline__ void fg_int4_small(
-    const trellis::x_t* x, const u8* w, const trellis::o_t* other, const u8* bias_p,
-    trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, SM& sm) {
+    const mma::x_t* x, const u8* w, const mma::o_t* other, const u8* bias_p,
+    mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, SM& sm) {
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 r0 = blockIdx.y * (NT << 3u), nb = n >> 4u;
     u32 ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
@@ -153,21 +153,21 @@ static __device__ __forceinline__ void fg_int4_small(
         float v = sm.red[0][tr][col] + sm.red[1][tr][col] +
                   sm.red[2][tr][col] + sm.red[3][tr][col];
         u64 off = u64(SPLIT ? (p * m + r0 + tr) : (r0 + tr)) * n + n0 + col;
-        trellis::store_y(out, off, SPLIT ? v : dl_epilogue(v, other, off, n0 + col, mode, bias_p));
+        mma::store_y(out, off, SPLIT ? v : dl_epilogue(v, other, off, n0 + col, mode, bias_p));
     }
 }
 
 template <bool SPLIT>
 static __device__ __forceinline__ void fg_int4_r8(
-    const trellis::x_t* x, const u8* w, const trellis::o_t* other, const u8* bias_p,
-    trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, i4_r8_smem& sm) {
+    const mma::x_t* x, const u8* w, const mma::o_t* other, const u8* bias_p,
+    mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, i4_r8_smem& sm) {
     fg_int4_small<1u, SPLIT>(x, w, other, bias_p, out, m, n, k, mode, ks, sm);
 }
 
 template <bool SPLIT>
 static __device__ __forceinline__ void fg_int4_r16(
-    const trellis::x_t* x, const u8* w, const trellis::o_t* other, const u8* bias_p,
-    trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, i4_r16_smem& sm) {
+    const mma::x_t* x, const u8* w, const mma::o_t* other, const u8* bias_p,
+    mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, i4_r16_smem& sm) {
     fg_int4_small<2u, SPLIT>(x, w, other, bias_p, out, m, n, k, mode, ks, sm);
 }
 
@@ -180,19 +180,19 @@ union alignas(16) i4_r64_smem {
 };
 
 static __device__ __forceinline__ void i4_load_x(
-    u32 (*sx_st)[32], const trellis::x_t* x, u32 r0, u32 k_sub, u32 m, u32 k, u32 r0_t, u32 col16) {
+    u32 (*sx_st)[32], const mma::x_t* x, u32 r0, u32 k_sub, u32 m, u32 k, u32 r0_t, u32 col16) {
 #pragma unroll
     for (u32 dr = 0u; dr < 64u; dr += 32u) {
         u32 r = r0_t + dr;
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
         if (r0 + r < m) {
-            const trellis::x_t* xp = x + u64(r0 + r) * k + k_sub + (col16 << 3u);
-            float4 x0 = trellis::load_x4(xp);
-            float4 x1 = trellis::load_x4(xp + 4u);
-            v = make_uint4(trellis::f32x2_to_f16x2(x0.x, x0.y),
-                           trellis::f32x2_to_f16x2(x0.z, x0.w),
-                           trellis::f32x2_to_f16x2(x1.x, x1.y),
-                           trellis::f32x2_to_f16x2(x1.z, x1.w));
+            const mma::x_t* xp = x + u64(r0 + r) * k + k_sub + (col16 << 3u);
+            float4 x0 = mma::load_x4(xp);
+            float4 x1 = mma::load_x4(xp + 4u);
+            v = make_uint4(mma::f32x2_to_f16x2(x0.x, x0.y),
+                           mma::f32x2_to_f16x2(x0.z, x0.w),
+                           mma::f32x2_to_f16x2(x1.x, x1.y),
+                           mma::f32x2_to_f16x2(x1.z, x1.w));
         }
         *reinterpret_cast<uint4*>(&sx_st[r][(col16 ^ (r & 7u)) << 2u]) = v;
     }
@@ -200,8 +200,8 @@ static __device__ __forceinline__ void i4_load_x(
 
 template <bool SPLIT>
 static __device__ __forceinline__ void fg_int4_r64(
-    const trellis::x_t* x, const u8* w, const trellis::o_t* other, const u8* bias_p,
-    trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, i4_r64_smem& sm) {
+    const mma::x_t* x, const u8* w, const mma::o_t* other, const u8* bias_p,
+    mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, i4_r64_smem& sm) {
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 g = lane >> 2u, t = lane & 3u, wn = warp & 3u, wm = warp >> 2u;
     u32 nb = (n + 127u) >> 7u, mb = (m + 63u) >> 6u;
@@ -280,7 +280,7 @@ static __device__ __forceinline__ void fg_int4_r64(
                                     i4_dec_s(sb0[ni][q_off + 4u], sc0_h[ni]),
                                     i4_dec_s(sb1[ni][q_off + 4u], sc1_h[ni])};
 #pragma unroll
-                        for (u32 mi = 0u; mi < 4u; mi++) trellis::mma_m16n8k16(acc[ni][mi], a, fb[mi]);
+                        for (u32 mi = 0u; mi < 4u; mi++) mma::mma_m16n8k16(acc[ni][mi], a, fb[mi]);
                     }
                 }
             }
@@ -314,7 +314,7 @@ static __device__ __forceinline__ void fg_int4_r64(
                 v.z = dl_epilogue(v.z, other, off + 2u, col + 2u, mode, bias_p);
                 v.w = dl_epilogue(v.w, other, off + 3u, col + 3u, mode, bias_p);
             }
-            trellis::store_y4(out + off, v);
+            mma::store_y4(out + off, v);
         }
         if (q == 0u) prim::block_sync();
     }
@@ -332,13 +332,13 @@ static __device__ __forceinline__ void fg_int4_r64(
 
 #define I4_PAIR(TAG, TH, BLK, SM, FN) \
     extern "C" __global__ __launch_bounds__(TH, BLK) void tessera_mm_int4_##TAG( \
-        const trellis::x_t* x, const u8* w, const trellis::o_t* other, const u8* bias_p, \
-        trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode) { \
+        const mma::x_t* x, const u8* w, const mma::o_t* other, const u8* bias_p, \
+        mma::y_t* out, u32 m, u32 n, u32 k, u32 mode) { \
         I4_RUN(SM, FN, false, 1u); \
     } \
     extern "C" __global__ __launch_bounds__(TH, BLK) void tessera_mm_int4_##TAG##_sk( \
-        const trellis::x_t* x, const u8* w, const trellis::o_t* other, const u8* bias_p, \
-        trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks) { \
+        const mma::x_t* x, const u8* w, const mma::o_t* other, const u8* bias_p, \
+        mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks) { \
         (void)ks; \
         I4_RUN(SM, FN, true, ks); \
     }

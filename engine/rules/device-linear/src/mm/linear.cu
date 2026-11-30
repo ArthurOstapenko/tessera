@@ -1,5 +1,5 @@
 #include <tessera/1/core>
-#include <tessera/1/trellis>
+#include <tessera/1/mma>
 #include "common.cuh"
 
 #ifndef MM_BF16_BLK
@@ -60,7 +60,7 @@ static __device__ __forceinline__ u32 fg_e4m3_f16(u16 q) {
 
 // Streaming BF16 Tensor-Core small-batch matmul.
 extern "C" __global__ __launch_bounds__(128, MM_BF16_BLK) void tessera_mm_bf16(
-    const trellis::x_t* x, const u16* w, const trellis::o_t* other, trellis::y_t* out, u32 m,
+    const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m,
     u32 n, u32 k, u32 mode) {
     __shared__ union {
         fg_bf16_smem<1u> base;
@@ -76,7 +76,7 @@ extern "C" __global__ __launch_bounds__(128, MM_BF16_BLK) void tessera_mm_bf16(
 
 // Split-K BF16 Tensor-Core small-batch matmul, 16x16 per block.
 extern "C" __global__ __launch_bounds__(128, MM_BF16_KS2_BLK) void tessera_mm_bf16_ks2(
-    const trellis::x_t* x, const u16* w, const trellis::o_t* other, trellis::y_t* out, u32 m,
+    const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m,
     u32 n, u32 k, u32 mode) {
     __shared__ union {
         fg_bf16_smem<2u> base;
@@ -92,7 +92,7 @@ extern "C" __global__ __launch_bounds__(128, MM_BF16_KS2_BLK) void tessera_mm_bf
 
 // Cross-CTA split-K BF16 Tensor-Core matmul, 16x16 per block.
 extern "C" __global__ __launch_bounds__(128, MM_BF16_SK_BLK) void tessera_mm_bf16_sk(
-    const trellis::x_t* x, const u16* w, const trellis::o_t* other, trellis::y_t* out, u32 m,
+    const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m,
     u32 n, u32 k, u32 mode, u32 ks) {
     __shared__ union {
         fg_bf16_smem<2u> base;
@@ -112,8 +112,8 @@ union alignas(16) fg_mx_smem {
 };
 
 template <u32 NT, bool SPLIT>
-static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const u8* w,
-                                                   const trellis::o_t* other, trellis::y_t* out,
+static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* w,
+                                                   const mma::o_t* other, mma::y_t* out,
                                                    float* part, u32* cnt, u32 m, u32 n, u32 k,
                                                    u32 mode, u32 ks, fg_mx_smem& sm,
                                                    u32& is_last, u32 bx = blockIdx.x) {
@@ -170,9 +170,9 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
                 u32 tok = r0 + (ti << 3) + g;
                 float v0[4] = {0.f, 0.f, 0.f, 0.f}, v1[4] = {0.f, 0.f, 0.f, 0.f};
                 if (tok < m) {
-                    const trellis::x_t* xp = x + u64(tok) * k + k_col;
-                    trellis::load_x4(xp, v0);
-                    trellis::load_x4(xp + 16u, v1);
+                    const mma::x_t* xp = x + u64(tok) * k + k_col;
+                    mma::load_x4(xp, v0);
+                    mma::load_x4(xp + 16u, v1);
                 }
                 float amax = fmaxf(
                     fmaxf(fmaxf(fabsf(v0[0]), fabsf(v0[1])), fmaxf(fabsf(v0[2]), fabsf(v0[3]))),
@@ -180,12 +180,12 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
                 amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u, 4));
                 amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2u, 4));
                 float inv;
-                u32 sb = trellis::mx_scale(amax, inv);
-                u32 b[2] = {u32(trellis::f2_e4m3x2(v0[0] * inv, v0[1] * inv)) |
-                                (u32(trellis::f2_e4m3x2(v0[2] * inv, v0[3] * inv)) << 16u),
-                            u32(trellis::f2_e4m3x2(v1[0] * inv, v1[1] * inv)) |
-                                (u32(trellis::f2_e4m3x2(v1[2] * inv, v1[3] * inv)) << 16u)};
-                trellis::mma_mx8(acc[ti], a, b, sa, sb);
+                u32 sb = mma::mx_scale(amax, inv);
+                u32 b[2] = {u32(mma::f2_e4m3x2(v0[0] * inv, v0[1] * inv)) |
+                                (u32(mma::f2_e4m3x2(v0[2] * inv, v0[3] * inv)) << 16u),
+                            u32(mma::f2_e4m3x2(v1[0] * inv, v1[1] * inv)) |
+                                (u32(mma::f2_e4m3x2(v1[2] * inv, v1[3] * inv)) << 16u)};
+                mma::mma_mx8(acc[ti], a, b, sa, sb);
             }
         }
 #else
@@ -211,19 +211,19 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
                     u32 tok = r0 + (ti << 3) + g;
                     u32 bh[2] = {0u, 0u}, bl[2] = {0u, 0u};
                     if (tok < m) {
-                        const trellis::x_t* xp = x + u64(tok) * k + k_col;
-                        float2 v0 = trellis::load_x2(xp), v1 = trellis::load_x2(xp + 8u);
-                        bh[0] = trellis::f32x2_to_f16x2(v0.x, v0.y);
-                        bh[1] = trellis::f32x2_to_f16x2(v1.x, v1.y);
-                        bl[0] = trellis::f32x2_to_f16x2(
-                            v0.x - trellis::f16_to_f32(bh[0] & 0xFFFFu),
-                            v0.y - trellis::f16_to_f32(bh[0] >> 16));
-                        bl[1] = trellis::f32x2_to_f16x2(
-                            v1.x - trellis::f16_to_f32(bh[1] & 0xFFFFu),
-                            v1.y - trellis::f16_to_f32(bh[1] >> 16));
+                        const mma::x_t* xp = x + u64(tok) * k + k_col;
+                        float2 v0 = mma::load_x2(xp), v1 = mma::load_x2(xp + 8u);
+                        bh[0] = mma::f32x2_to_f16x2(v0.x, v0.y);
+                        bh[1] = mma::f32x2_to_f16x2(v1.x, v1.y);
+                        bl[0] = mma::f32x2_to_f16x2(
+                            v0.x - mma::f16_to_f32(bh[0] & 0xFFFFu),
+                            v0.y - mma::f16_to_f32(bh[0] >> 16));
+                        bl[1] = mma::f32x2_to_f16x2(
+                            v1.x - mma::f16_to_f32(bh[1] & 0xFFFFu),
+                            v1.y - mma::f16_to_f32(bh[1] >> 16));
                     }
-                    trellis::mma_m16n8k16(tmp[ti], a, bh);
-                    trellis::mma_m16n8k16(tmp[ti], a, bl);
+                    mma::mma_m16n8k16(tmp[ti], a, bh);
+                    mma::mma_m16n8k16(tmp[ti], a, bl);
                 }
             }
 #pragma unroll
@@ -275,7 +275,7 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
                 const float* pb = part + ob_base + (u64(r0 + tr) << 4) + col;
                 for (u32 sp = 0u; sp < ks; sp++) v += __ldcg(pb + u64(sp) * p_stride);
                 u64 off = u64(r0 + tr) * n + n0 + col;
-                trellis::store_y(out, off, dl_epilogue<false>(v, other, off, n0 + col, mode));
+                mma::store_y(out, off, dl_epilogue<false>(v, other, off, n0 + col, mode));
             }
         }
     } else {
@@ -289,7 +289,7 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const trellis::x_t* x, const 
                 float v = sm.red[0][tr][col] + sm.red[1][tr][col] + sm.red[2][tr][col] +
                           sm.red[3][tr][col];
                 u64 off = u64(r0 + tr) * n + n0 + col;
-                trellis::store_y(out, off, dl_epilogue<false>(v, other, off, n0 + col, mode));
+                mma::store_y(out, off, dl_epilogue<false>(v, other, off, n0 + col, mode));
             }
         }
     }
@@ -304,8 +304,8 @@ static __device__ __forceinline__ u16 fg_u16_odd(const u32* s, u32 byte_off) {
 #endif
 
 template <bool SPLIT>
-static __device__ __forceinline__ void fg_mxfp8_r64(const trellis::x_t* x, const u8* w,
-                                                    const trellis::o_t* other, trellis::y_t* out,
+static __device__ __forceinline__ void fg_mxfp8_r64(const mma::x_t* x, const u8* w,
+                                                    const mma::o_t* other, mma::y_t* out,
                                                     u32 m, u32 n, u32 k, u32 mode, u32 ks,
                                                     fg_mx64_smem& sm) {
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
@@ -350,7 +350,7 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const trellis::x_t* x, const
             for (u32 ti = 0u; ti < 4u; ti++) {
                 u32 xr = m_base + (ti << 3u) + g;
                 u32 b[2] = {sm.sx[xr][xu], sm.sx[xr][xu + 4u]};
-                trellis::mma_mx8(acc[ti], a, b, sa, (sxs_v[ti] >> s_sh) & 0xFFu);
+                mma::mma_mx8(acc[ti], a, b, sa, (sxs_v[ti] >> s_sh) & 0xFFu);
             }
         }
         if (has_nxt) prim::block_sync();
@@ -381,8 +381,8 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const trellis::x_t* x, const
                 u32 r = xr0 + dr;
                 uint2 hi = make_uint2(0u, 0u);
                 if (r0 + r < m) {
-                    float4 xv = trellis::load_x4(x + u64(r0 + r) * k + k_sub + xc);
-                    hi = make_uint2(trellis::f32x2_to_f16x2(xv.x, xv.y), trellis::f32x2_to_f16x2(xv.z, xv.w));
+                    float4 xv = mma::load_x4(x + u64(r0 + r) * k + k_sub + xc);
+                    hi = make_uint2(mma::f32x2_to_f16x2(xv.x, xv.y), mma::f32x2_to_f16x2(xv.z, xv.w));
                 }
                 *reinterpret_cast<uint2*>(&sm.sxh[r][xw]) = hi;
             }
@@ -408,7 +408,7 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const trellis::x_t* x, const
 #pragma unroll
                     for (u32 ti = 0u; ti < 4u; ti++) {
                         u32 xr = m_base + (ti << 3) + g, bh[2] = {sm.sxh[xr][xu], sm.sxh[xr][xu + 4u]};
-                        trellis::mma_m16n8k16(tmp[ti], a, bh);
+                        mma::mma_m16n8k16(tmp[ti], a, bh);
                     }
                 }
 #pragma unroll
@@ -427,20 +427,20 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const trellis::x_t* x, const
         u32 row0 = r0 + m_base + (ti << 3) + (t << 1);
         if (row0 < m) {
             u64 off0 = u64(SPLIT ? (p * m + row0) : row0) * n;
-            if (col0 < n) trellis::store_y(out, off0 + col0, SPLIT ? acc[ti][0] : dl_epilogue(acc[ti][0], other, off0 + col0, col0, mode));
-            if (col1 < n) trellis::store_y(out, off0 + col1, SPLIT ? acc[ti][2] : dl_epilogue(acc[ti][2], other, off0 + col1, col1, mode));
+            if (col0 < n) mma::store_y(out, off0 + col0, SPLIT ? acc[ti][0] : dl_epilogue(acc[ti][0], other, off0 + col0, col0, mode));
+            if (col1 < n) mma::store_y(out, off0 + col1, SPLIT ? acc[ti][2] : dl_epilogue(acc[ti][2], other, off0 + col1, col1, mode));
         }
         if (row0 + 1u < m) {
             u64 off1 = u64(SPLIT ? (p * m + row0 + 1u) : (row0 + 1u)) * n;
-            if (col0 < n) trellis::store_y(out, off1 + col0, SPLIT ? acc[ti][1] : dl_epilogue(acc[ti][1], other, off1 + col0, col0, mode));
-            if (col1 < n) trellis::store_y(out, off1 + col1, SPLIT ? acc[ti][3] : dl_epilogue(acc[ti][3], other, off1 + col1, col1, mode));
+            if (col0 < n) mma::store_y(out, off1 + col0, SPLIT ? acc[ti][1] : dl_epilogue(acc[ti][1], other, off1 + col0, col0, mode));
+            if (col1 < n) mma::store_y(out, off1 + col1, SPLIT ? acc[ti][3] : dl_epilogue(acc[ti][3], other, off1 + col1, col1, mode));
         }
     }
 }
 
 // Sums split-K partials in order and applies matmul epilogue.
 extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
-    const float* part, const trellis::o_t* other, const u8* bias_p, trellis::y_t* out, u32 m,
+    const float* part, const mma::o_t* other, const u8* bias_p, mma::y_t* out, u32 m,
     u32 n, u32 ks, u32 mode) {
     u64 idx = u64(blockIdx.x) * 256u + threadIdx.x;
     u64 mn = u64(m) * n;
@@ -449,12 +449,12 @@ extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
     for (u32 p = 0u; p < ks; p++) {
         v += part[u64(p) * mn + idx];
     }
-    trellis::store_y(out, idx, dl_epilogue(v, other, idx, u32(idx % n), mode, bias_p));
+    mma::store_y(out, idx, dl_epilogue(v, other, idx, u32(idx % n), mode, bias_p));
 }
 
 #define FG_MX_R_DEF(NAME, TH, BLK, SMEM, RUN)                                                \
     extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                              \
-        const trellis::x_t* x, const u8* w, const trellis::o_t* other, trellis::y_t* out,    \
+        const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out,    \
         u32 m, u32 n, u32 k, u32 mode) {                                                     \
         __shared__ SMEM sm;                                                                  \
         __shared__ u32 is_last;                                                              \
@@ -463,7 +463,7 @@ extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
 
 #define FG_MX_FSK_DEF(NAME, TH, BLK, SMEM, RUN)                                              \
     extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                              \
-        const trellis::x_t* x, const u8* w, const trellis::o_t* other, trellis::y_t* out,    \
+        const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out,    \
         u32 m, u32 n, u32 k, u32 mode, u32 ks, float* part, u32* cnt) {                      \
         __shared__ SMEM sm;                                                                  \
         __shared__ u32 is_last;                                                              \
@@ -472,7 +472,7 @@ extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
 
 #define FG_MX_DEF(NAME, TH, BLK, SMEM, RUN)                                                  \
     extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                              \
-        const trellis::x_t* x, const u8* w, const trellis::o_t* other, trellis::y_t* out,    \
+        const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out,    \
         u32 m, u32 n, u32 k, u32 mode) {                                                     \
         __shared__ SMEM sm;                                                                  \
         RUN(x, w, other, out, m, n, k, mode, 1u, sm);                                        \
@@ -480,7 +480,7 @@ extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
 
 #define FG_MX_SK_DEF(NAME, TH, BLK, SMEM, RUN)                                               \
     extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                              \
-        const trellis::x_t* x, const u8* w, const trellis::o_t* other, trellis::y_t* out,    \
+        const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out,    \
         u32 m, u32 n, u32 k, u32 mode, u32 ks) {                                             \
         __shared__ SMEM sm;                                                                  \
         RUN(x, w, other, out, m, n, k, mode, ks, sm);                                        \
@@ -488,7 +488,7 @@ extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
 
 template <u32 NT, bool SPLIT>
 static __device__ __forceinline__ void fg_mxfp8_m2(
-    const trellis::x_t* x, const u8* w0, const u8* w1, trellis::y_t* y0, trellis::y_t* y1,
+    const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,
     float* part, u32* cnt, u32 m, u32 n0, u32 n1, u32 k, u32 ks) {
     __shared__ fg_mx_smem sm;
     __shared__ u32 is_last;
@@ -504,15 +504,15 @@ static __device__ __forceinline__ void fg_mxfp8_m2(
 
 template <u32 NT, bool SPLIT>
 static __device__ __forceinline__ void fg_mxfp8_m3(
-    const trellis::x_t* x, const u8* w0, const u8* w1, const u8* w2, trellis::y_t* y0,
-    trellis::y_t* y1, trellis::y_t* y2, float* part, u32* cnt, u32 m, u32 n0, u32 n1, u32 n2,
+    const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0,
+    mma::y_t* y1, mma::y_t* y2, float* part, u32* cnt, u32 m, u32 n0, u32 n1, u32 n2,
     u32 k, u32 ks) {
     __shared__ fg_mx_smem sm;
     __shared__ u32 is_last;
     u32 nb0 = n0 >> 4u, nb01 = nb0 + (n1 >> 4u), tot = nb01 + (n2 >> 4u);
     u32 p = SPLIT ? (blockIdx.x / tot) : 0u, bx = SPLIT ? (blockIdx.x % tot) : blockIdx.x;
     const u8* w = (bx < nb0) ? w0 : (bx < nb01 ? w1 : w2);
-    trellis::y_t* y = (bx < nb0) ? y0 : (bx < nb01 ? y1 : y2);
+    mma::y_t* y = (bx < nb0) ? y0 : (bx < nb01 ? y1 : y2);
     u32 n = (bx < nb0) ? n0 : (bx < nb01 ? n1 : n2);
     u32 ob_base = (bx < nb0) ? 0u : (bx < nb01 ? nb0 : nb01);
     u32 ob_l = bx - ob_base;
@@ -524,29 +524,29 @@ static __device__ __forceinline__ void fg_mxfp8_m3(
 
 #define FG_MX_M2_DEF(NAME, TH, BLK, NT)                                                            \
     extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
-        const trellis::x_t* x, const u8* w0, const u8* w1, trellis::y_t* y0, trellis::y_t* y1,     \
+        const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,     \
         u32 m, u32 n0, u32 n1, u32 k) {                                                            \
         fg_mxfp8_m2<NT, false>(x, w0, w1, y0, y1, nullptr, nullptr, m, n0, n1, k, 1u);             \
     }
 
 #define FG_MX_M3_DEF(NAME, TH, BLK, NT)                                                            \
     extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
-        const trellis::x_t* x, const u8* w0, const u8* w1, const u8* w2, trellis::y_t* y0,         \
-        trellis::y_t* y1, trellis::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k) {                \
+        const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0,         \
+        mma::y_t* y1, mma::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k) {                \
         fg_mxfp8_m3<NT, false>(x, w0, w1, w2, y0, y1, y2, nullptr, nullptr, m, n0, n1, n2, k, 1u); \
     }
 
 #define FG_MX_M2_SK_DEF(NAME, TH, BLK, NT)                                                         \
     extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
-        const trellis::x_t* x, const u8* w0, const u8* w1, trellis::y_t* y0, trellis::y_t* y1,     \
+        const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,     \
         u32 m, u32 n0, u32 n1, u32 k, u32 ks, float* part, u32* cnt) {                             \
         fg_mxfp8_m2<NT, true>(x, w0, w1, y0, y1, part, cnt, m, n0, n1, k, ks);                     \
     }
 
 #define FG_MX_M3_SK_DEF(NAME, TH, BLK, NT)                                                         \
     extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
-        const trellis::x_t* x, const u8* w0, const u8* w1, const u8* w2, trellis::y_t* y0,         \
-        trellis::y_t* y1, trellis::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks,          \
+        const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0,         \
+        mma::y_t* y1, mma::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks,          \
         float* part, u32* cnt) {                                                                   \
         fg_mxfp8_m3<NT, true>(x, w0, w1, w2, y0, y1, y2, part, cnt, m, n0, n1, n2, k, ks);         \
     }

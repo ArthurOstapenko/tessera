@@ -1,5 +1,5 @@
 #include <tessera/1/core>
-#include <tessera/1/trellis>
+#include <tessera/1/mma>
 #include "common.cuh"
 
 #if defined(TESSERA_CUDA)
@@ -33,14 +33,14 @@ static __device__ __forceinline__ u32 bf_swiz_col(u32 row, u32 c4) {
 #if !defined(X_BF16)
 static __device__ __forceinline__ uint4 bf_pack_x8(float4 v0, float4 v1) {
     return make_uint4(
-        trellis::f32x2_to_bf16x2(v0.x, v0.y), trellis::f32x2_to_bf16x2(v0.z, v0.w),
-        trellis::f32x2_to_bf16x2(v1.x, v1.y), trellis::f32x2_to_bf16x2(v1.z, v1.w));
+        mma::f32x2_to_bf16x2(v0.x, v0.y), mma::f32x2_to_bf16x2(v0.z, v0.w),
+        mma::f32x2_to_bf16x2(v1.x, v1.y), mma::f32x2_to_bf16x2(v1.z, v1.w));
 }
 #endif
 
 template <bool SPLIT>
-static __device__ __forceinline__ void bf_store_vec4(float4 v, const trellis::o_t* other,
-                                                     const u8* bias_p, trellis::y_t* out, u64 off,
+static __device__ __forceinline__ void bf_store_vec4(float4 v, const mma::o_t* other,
+                                                     const u8* bias_p, mma::y_t* out, u64 off,
                                                      u32 col, u32 n, u32 mode, bool vec4) {
     if (vec4 && col + 3u < n) {
         if (!SPLIT && mode != 0u) {
@@ -49,13 +49,13 @@ static __device__ __forceinline__ void bf_store_vec4(float4 v, const trellis::o_
             v.z = dl_epilogue(v.z, other, off + 2u, col + 2u, mode, bias_p);
             v.w = dl_epilogue(v.w, other, off + 3u, col + 3u, mode, bias_p);
         }
-        trellis::store_y4(out + off, v);
+        mma::store_y4(out + off, v);
     } else {
         float vals[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
         for (u32 j = 0u; j < 4u; j++) {
             if (col + j < n) {
-                trellis::store_y(
+                mma::store_y(
                     out, off + j,
                     SPLIT ? vals[j] : dl_epilogue(vals[j], other, off + j, col + j, mode, bias_p));
             }
@@ -73,9 +73,9 @@ union alignas(16) bf_smem {
 };
 
 template <u32 BN, bool SPLIT>
-static __device__ __forceinline__ void fg_bf16_tile(const trellis::x_t* x, const u16* w,
-                                                    const trellis::o_t* other, const u8* bias_p,
-                                                    trellis::y_t* out, u32 m, u32 n, u32 k,
+static __device__ __forceinline__ void fg_bf16_tile(const mma::x_t* x, const u16* w,
+                                                    const mma::o_t* other, const u8* bias_p,
+                                                    mma::y_t* out, u32 m, u32 n, u32 k,
                                                     u32 mode, u32 ks, bf_smem<BN>& sm) {
     constexpr u32 NI = BN >> 6u;
     constexpr u32 N_SHIFT = (BN == 128u) ? 7u : 6u;
@@ -211,24 +211,24 @@ static __device__ __forceinline__ void fg_bf16_tile(const trellis::x_t* x, const
 
 // Pipelined native BF16 Tensor-Core matmul, 64x128 per block.
 extern "C" __global__ __launch_bounds__(256, MM_BF128_BLK) void tessera_mm_bf128(
-    const trellis::x_t* x, const u16* w, const trellis::o_t* other, const u8* bias_p,
-    trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode) {
+    const mma::x_t* x, const u16* w, const mma::o_t* other, const u8* bias_p,
+    mma::y_t* out, u32 m, u32 n, u32 k, u32 mode) {
     __shared__ bf_smem<128u> sm;
     fg_bf16_tile<128u, false>(x, w, other, bias_p, out, m, n, k, mode, 1u, sm);
 }
 
 // Pipelined native BF16 Tensor-Core matmul, 64x64 per block.
 extern "C" __global__ __launch_bounds__(256, MM_BF64_BLK) void tessera_mm_bf64(
-    const trellis::x_t* x, const u16* w, const trellis::o_t* other, const u8* bias_p,
-    trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode) {
+    const mma::x_t* x, const u16* w, const mma::o_t* other, const u8* bias_p,
+    mma::y_t* out, u32 m, u32 n, u32 k, u32 mode) {
     __shared__ bf_smem<64u> sm;
     fg_bf16_tile<64u, false>(x, w, other, bias_p, out, m, n, k, mode, 1u, sm);
 }
 
 // Split-K pipelined native BF16 Tensor-Core matmul, 64x64 per block.
 extern "C" __global__ __launch_bounds__(256, MM_BF64_SK_BLK) void tessera_mm_bf64_sk(
-    const trellis::x_t* x, const u16* w, const trellis::o_t* other, const u8* bias_p,
-    trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks) {
+    const mma::x_t* x, const u16* w, const mma::o_t* other, const u8* bias_p,
+    mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks) {
     __shared__ bf_smem<64u> sm;
     fg_bf16_tile<64u, true>(x, w, other, bias_p, out, m, n, k, mode, ks, sm);
 }

@@ -1,5 +1,5 @@
 #include <tessera/1/core>
-#include <tessera/1/trellis>
+#include <tessera/1/mma>
 #include "mla_common.cuh"
 
 #if defined(TESSERA_CUDA)
@@ -40,8 +40,8 @@ static __device__ __forceinline__ void attn_qk_tile(const u32 (*q)[STRIDE], cons
         u32 a[4] = {q[g][k0 + t], q[g + 8u][k0 + t], q[g][k0 + t + 4u], q[g + 8u][k0 + t + 4u]};
         u32 b0[2] = {k[g][k0 + t], k[g][k0 + t + 4u]};
         u32 b1[2] = {k[g + 8u][k0 + t], k[g + 8u][k0 + t + 4u]};
-        trellis::mma_m16n8k16(s0, a, b0);
-        trellis::mma_m16n8k16(s1, a, b1);
+        mma::mma_m16n8k16(s0, a, b0);
+        mma::mma_m16n8k16(s1, a, b1);
     }
     red[warp][g][t * 2u] = s0[0]; red[warp][g][t * 2u + 1u] = s0[1];
     red[warp][g + 8u][t * 2u] = s0[2]; red[warp][g + 8u][t * 2u + 1u] = s0[3];
@@ -68,7 +68,7 @@ static __device__ __forceinline__ void attn_softmax_row(const float red[4][16][1
         float p0v = ((valid_mask >> c) & 1u) ? __expf(sc[c] - next_m) : 0.0f;
         float p1v = ((valid_mask >> (c + 1u)) & 1u) ? __expf(sc[c + 1u] - next_m) : 0.0f;
         psum += p0v + p1v;
-        p16[tid][c >> 1] = trellis::f32x2_to_f16x2(p0v, p1v);
+        p16[tid][c >> 1] = mma::f32x2_to_f16x2(p0v, p1v);
     }
     m[tid] = next_m; l[tid] = old_l * cval + psum; corr[tid] = cval;
 }
@@ -88,7 +88,7 @@ static __device__ __forceinline__ void attn_pv_tile(float o[NT][4], const u32 p1
             u32(v16[r0 * V_STRIDE16 + col]) | (u32(v16[(r0 + 1u) * V_STRIDE16 + col]) << 16),
             u32(v16[r1 * V_STRIDE16 + col]) | (u32(v16[(r1 + 1u) * V_STRIDE16 + col]) << 16),
         };
-        trellis::mma_m16n8k16(o[nt], a_p, b_v);
+        mma::mma_m16n8k16(o[nt], a_p, b_v);
     }
 }
 
@@ -132,7 +132,7 @@ static __device__ __forceinline__ void mla_stage_f32(const float* kv, const floa
         uint2 o2 = make_uint2(0u, 0u);
         if (rf != nullptr) {
             float4 r = *reinterpret_cast<const float4*>(rf + u64(q4) * 4ull);
-            o2 = make_uint2(trellis::f32x2_to_f16x2(r.x, r.y), trellis::f32x2_to_f16x2(r.z, r.w));
+            o2 = make_uint2(mma::f32x2_to_f16x2(r.x, r.y), mma::f32x2_to_f16x2(r.z, r.w));
         }
         *reinterpret_cast<uint2*>(dst32 + q4 * 2u) = o2;
     }
@@ -292,11 +292,11 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
 }
 
 #define MLA_DEF(NAME, NAME512, T, FMT) \
-    extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void NAME(const trellis::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off) { \
+    extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void NAME(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off) { \
         __shared__ mla_smem sm; \
         mla_attend_body<FMT, 576u>(MLA_PACK_ARGS, sm); \
     } \
-    extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void NAME512(const trellis::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off) { \
+    extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void NAME512(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off) { \
         __shared__ mla_smem sm; \
         mla_attend_body<FMT, 512u>(MLA_PACK_ARGS, sm); \
     }
@@ -307,15 +307,15 @@ MLA_DEF(tessera_mla_attend_f32, tessera_mla_attend_512_f32, float, 2u)
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 static __device__ __forceinline__ u32 mla_pack4_fp8(float4 v, float inv) {
-    return u32(trellis::f2_e4m3x2(v.x * inv, v.y * inv)) |
-           (u32(trellis::f2_e4m3x2(v.z * inv, v.w * inv)) << 16u);
+    return u32(mma::f2_e4m3x2(v.x * inv, v.y * inv)) |
+           (u32(mma::f2_e4m3x2(v.z * inv, v.w * inv)) << 16u);
 }
 static __device__ __forceinline__ u32 mla_max4_scale(float4 a, float4 b, float& inv) {
     float mx = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
     mx = fmaxf(mx, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
     mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1u, 4));
     mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2u, 4));
-    return trellis::mx_scale(mx, inv) * 0x01010101u;
+    return mma::mx_scale(mx, inv) * 0x01010101u;
 }
 static __device__ __forceinline__ u32 mla_prmt(u32 a, u32 b, u32 sel) {
     u32 out;
@@ -382,17 +382,17 @@ static __device__ __forceinline__ void mla_fp8_v512_body(const mla_args& a, mla_
     const u8* kv_host = static_cast<const u8*>(a.kv_host);
     mla_stage st = mla_stage_for(a);
     u32 qa[5][4], q_sa[5];
-    const trellis::x_t* q0 = a.q + u64(row * a.heads + h0 + g) * 576ull;
-    const trellis::x_t* q8 = a.q + u64(row * a.heads + h0 + g + 8u) * 576ull;
+    const mma::x_t* q0 = a.q + u64(row * a.heads + h0 + g) * 576ull;
+    const mma::x_t* q8 = a.q + u64(row * a.heads + h0 + g + 8u) * 576ull;
 #pragma unroll
     for (u32 s = 0u; s < 5u; s++) {
         u32 k0 = (wl * 5u + s) * 32u + (t << 2u);
         float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), b0 = a0, a1 = a0, b1 = a0;
         if (k0 < 576u) {
-            a0 = trellis::load_x4(q0 + k0);
-            b0 = trellis::load_x4(q0 + k0 + 16u);
-            a1 = trellis::load_x4(q8 + k0);
-            b1 = trellis::load_x4(q8 + k0 + 16u);
+            a0 = mma::load_x4(q0 + k0);
+            b0 = mma::load_x4(q0 + k0 + 16u);
+            a1 = mma::load_x4(q8 + k0);
+            b1 = mma::load_x4(q8 + k0 + 16u);
         }
         float inv0, inv1;
         u32 sc0 = mla_max4_scale(a0, b0, inv0);
@@ -434,8 +434,8 @@ static __device__ __forceinline__ void mla_fp8_v512_body(const mla_args& a, mla_
                 attn_ldm_x4(kb, kp);
                 u32 b0[2] = {kb[0], kb[1]}, b1[2] = {kb[2], kb[3]};
                 u32 sa = q_sa[s];
-                trellis::mma_mx8(s0, qa[s], b0, sa, 0x7F7F7F7Fu);
-                trellis::mma_mx8(s1, qa[s], b1, sa, 0x7F7F7F7Fu);
+                mma::mma_mx8(s0, qa[s], b0, sa, 0x7F7F7F7Fu);
+                mma::mma_mx8(s1, qa[s], b1, sa, 0x7F7F7F7Fu);
             }
             u32 cb = wg << 4u;
             *reinterpret_cast<float2*>(&sm.red[wl][g][cb + t * 2u]) = make_float2(s0[0], s0[1]);
@@ -464,9 +464,9 @@ static __device__ __forceinline__ void mla_fp8_v512_body(const mla_args& a, mla_
                 pmax = fmaxf(pmax, __shfl_xor_sync(0xFFFFFFFFu, pmax, off, 16));
             }
             float pinv;
-            u32 pscale = trellis::mx_scale(pmax, pinv) * 0x01010101u;
+            u32 pscale = mma::mx_scale(pmax, pinv) * 0x01010101u;
             sm.p8[h][((seg & 3u) << 1u) | ((seg >> 2u) & 1u) | ((seg >> 3u) << 3u)] =
-                trellis::f2_e4m3x2(p0v * pinv, p1v * pinv);
+                mma::f2_e4m3x2(p0v * pinv, p1v * pinv);
             if (seg == 0u) {
                 sm.m[h] = nm; sm.l[h] = old_l * corr + psum; sm.corr[h] = corr;
                 sm.p_sc[h] = pscale;
@@ -490,8 +490,8 @@ static __device__ __forceinline__ void mla_fp8_v512_body(const mla_args& a, mla_
                 even[1] = mla_prmt(raw[2], raw[3], 0x6420u);
                 odd[0] = mla_prmt(raw[0], raw[1], 0x7531u);
                 odd[1] = mla_prmt(raw[2], raw[3], 0x7531u);
-                trellis::mma_mx8(o[nt], pa, even, sa, 0x7F7F7F7Fu);
-                trellis::mma_mx8(o[nt + 1u], pa, odd, sa, 0x7F7F7F7Fu);
+                mma::mma_mx8(o[nt], pa, even, sa, 0x7F7F7F7Fu);
+                mma::mma_mx8(o[nt + 1u], pa, odd, sa, 0x7F7F7F7Fu);
             }
         }
         if (next) prim::block_sync();
@@ -508,8 +508,8 @@ static __device__ __forceinline__ void mla_fp8_v512_body(const mla_args& a, mla_
             u32 col = d_base + (nt >> 1u) * 16u + (t << 2u) + (nt & 1u);
             float ov0 = o[nt][hi * 2u] * inv, ov1 = o[nt][hi * 2u + 1u] * inv;
 #if defined(Y_BF16)
-            trellis::store_y(a.part, base + col, ov0);
-            trellis::store_y(a.part, base + col + 2u, ov1);
+            mma::store_y(a.part, base + col, ov0);
+            mma::store_y(a.part, base + col + 2u, ov1);
 #else
             asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(a.part + base + col), "f"(ov0));
             asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(a.part + base + col + 2u), "f"(ov1));
@@ -518,14 +518,14 @@ static __device__ __forceinline__ void mla_fp8_v512_body(const mla_args& a, mla_
     }
     if (a.splits > 1u && tid < 16u) {
         u64 base = (u64(row * a.heads + h0 + tid) * a.splits + split) * 516ull;
-        trellis::store_y(a.part, base + 512u, sm.m[tid]);
-        trellis::store_y(a.part, base + 513u, sm.l[tid]);
+        mma::store_y(a.part, base + 512u, sm.m[tid]);
+        mma::store_y(a.part, base + 513u, sm.l[tid]);
     }
 }
 
 extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void tessera_mla_attend_fp8_v512(
-    const trellis::x_t* q, const u8* kv, const u32* ids, const u32* slots, const u32* positions,
-    const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads,
+    const mma::x_t* q, const u8* kv, const u32* ids, const u32* slots, const u32* positions,
+    const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads,
     u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table,
     u32 page_shift, u32 has_sinks, const u8* kv_host, const u32* stage, u32 stage_ids_off,
     u32 stage_kv_off) {
@@ -534,8 +534,8 @@ extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void tessera_mla_at
 }
 #else
 extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void tessera_mla_attend_fp8_v512(
-    const trellis::x_t* q, const u8* kv, const u32* ids, const u32* slots, const u32* positions,
-    const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads,
+    const mma::x_t* q, const u8* kv, const u32* ids, const u32* slots, const u32* positions,
+    const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads,
     u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table,
     u32 page_shift, u32 has_sinks, const u8* kv_host, const u32* stage, u32 stage_ids_off,
     u32 stage_kv_off) {
@@ -546,7 +546,7 @@ extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void tessera_mla_at
 
 // Combines split-K MLA partials for one row and head.
 extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCKS) void tessera_mla_reduce(
-    const float* part, trellis::y_t* out, u32 lists, u32 splits, u32 out_w) {
+    const float* part, mma::y_t* out, u32 lists, u32 splits, u32 out_w) {
     u32 list = blockIdx.x, tid = threadIdx.x, stride = out_w + 4u;
     if (list >= lists) return;
     __shared__ float s_m[32], s_l[32], s_w[32], s_inv;
@@ -568,7 +568,7 @@ extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCK
         float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
         u32 d4 = t4 << 2;
         for (u32 s = 0u; s < splits; s++) if (s_w[s] > 0.0f) attn_fma4(sum, base + u64(s) * stride + d4, s_w[s]);
-        trellis::store_y4(out + u64(list) * out_w + d4, make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv));
+        mma::store_y4(out + u64(list) * out_w + d4, make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv));
     }
 }
 
@@ -591,11 +591,11 @@ static __device__ __forceinline__ void gqa_stage_vec(const void* ptr, u64 rb, u3
             if (valid) {
                 if constexpr (KV_FMT == 1u) {
                     uint2 r = *reinterpret_cast<const uint2*>(static_cast<const u16*>(ptr) + rb + u64(q4) * 4ull);
-                    h0 = trellis::f32x2_to_f16x2(__uint_as_float(r.x << 16), __uint_as_float(r.x & 0xFFFF0000u));
-                    h1 = trellis::f32x2_to_f16x2(__uint_as_float(r.y << 16), __uint_as_float(r.y & 0xFFFF0000u));
+                    h0 = mma::f32x2_to_f16x2(__uint_as_float(r.x << 16), __uint_as_float(r.x & 0xFFFF0000u));
+                    h1 = mma::f32x2_to_f16x2(__uint_as_float(r.y << 16), __uint_as_float(r.y & 0xFFFF0000u));
                 } else {
                     float4 r = *reinterpret_cast<const float4*>(static_cast<const float*>(ptr) + rb + u64(q4) * 4ull);
-                    h0 = trellis::f32x2_to_f16x2(r.x, r.y); h1 = trellis::f32x2_to_f16x2(r.z, r.w);
+                    h0 = mma::f32x2_to_f16x2(r.x, r.y); h1 = mma::f32x2_to_f16x2(r.z, r.w);
                 }
             }
             *reinterpret_cast<uint2*>(dst + q4 * 2u) = make_uint2(h0, h1);
@@ -605,8 +605,8 @@ static __device__ __forceinline__ void gqa_stage_vec(const void* ptr, u64 rb, u3
 
 template <u32 KV_FMT>
 static __device__ __forceinline__ void gqa_attend_body(
-    const trellis::x_t* q, const void* k_ptr, const void* v_ptr, const u32* slots,
-    const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys,
+    const mma::x_t* q, const void* k_ptr, const void* v_ptr, const u32* slots,
+    const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys,
     u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits,
     const u32* page_table, u32 page_shift, u32 has_sinks, const void* k_host, const void* v_host,
     gqa_smem& sm) {
@@ -628,13 +628,13 @@ static __device__ __forceinline__ void gqa_attend_body(
         return;
     }
     u32 tk = tid >> 3, lane8 = tid & 7u;
-    const trellis::x_t* q_row = (tk < nh) ? (q + u64(row * heads + h0 + tk) * 128ull) : nullptr;
+    const mma::x_t* q_row = (tk < nh) ? (q + u64(row * heads + h0 + tk) * 128ull) : nullptr;
 #pragma unroll
     for (u32 q4 = lane8; q4 < 32u; q4 += 8u) {
         uint2 v = make_uint2(0u, 0u);
         if (tk < nh) {
-            float4 qv = trellis::load_x4(q_row + u64(q4) * 4ull);
-            v = make_uint2(trellis::f32x2_to_f16x2(qv.x, qv.y), trellis::f32x2_to_f16x2(qv.z, qv.w));
+            float4 qv = mma::load_x4(q_row + u64(q4) * 4ull);
+            v = make_uint2(mma::f32x2_to_f16x2(qv.x, qv.y), mma::f32x2_to_f16x2(qv.z, qv.w));
         }
         *reinterpret_cast<uint2*>(&sm.q[tk][q4 * 2u]) = v;
     }
@@ -674,7 +674,7 @@ static __device__ __forceinline__ void gqa_attend_body(
 }
 
 #define GQA_DEF(NAME, T, FMT) \
-    extern "C" __global__ __launch_bounds__(128, GQA_MIN_BLOCKS) void NAME(const trellis::x_t* q, const T* k, const T* v, const u32* slots, const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* k_host, const T* v_host) { \
+    extern "C" __global__ __launch_bounds__(128, GQA_MIN_BLOCKS) void NAME(const mma::x_t* q, const T* k, const T* v, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* k_host, const T* v_host) { \
         __shared__ gqa_smem sm; \
         gqa_attend_body<FMT>(q, k, v, slots, positions, sinks, part, scale, rows, keys, context, heads, kv_heads, before, after, splits, page_table, page_shift, has_sinks, k_host, v_host, sm); \
     }
@@ -685,7 +685,7 @@ GQA_DEF(tessera_gqa_attend_f32, float, 2u)
 
 // Warp-level reduction of split-K GQA partials for head_dim 128.
 extern "C" __global__ __launch_bounds__(128, GQA_REDUCE_MIN_BLOCKS) void tessera_gqa_reduce(
-    const float* part, trellis::y_t* out, u32 lists, u32 splits) {
+    const float* part, mma::y_t* out, u32 lists, u32 splits) {
     u32 list = blockIdx.x * 4u + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
     if (list >= lists) return;
     const float* base = part + u64(list) * splits * 132ull;
@@ -704,7 +704,7 @@ extern "C" __global__ __launch_bounds__(128, GQA_REDUCE_MIN_BLOCKS) void tessera
         float w = __shfl_sync(0xFFFFFFFFu, my_w, s);
         if (w > 0.0f) attn_fma4(sum, base + u64(s) * 132ull + d4, w);
     }
-    trellis::store_y4(out + u64(list) * 128ull + d4, make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv));
+    mma::store_y4(out + u64(list) * 128ull + d4, make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv));
 }
 
 #endif

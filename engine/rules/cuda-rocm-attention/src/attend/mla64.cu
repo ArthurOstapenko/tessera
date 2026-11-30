@@ -1,5 +1,5 @@
 #include <tessera/1/core>
-#include <tessera/1/trellis>
+#include <tessera/1/mma>
 #include "mla_common.cuh"
 
 #if defined(TESSERA_CUDA)
@@ -20,7 +20,7 @@ static_assert(sizeof(mla64_smem) == 79120u, "mla64_smem size mismatch");
 
 static __device__ __forceinline__ void mla64_pack_f32(float4 v, u32* dst) {
     *reinterpret_cast<uint2*>(dst) = make_uint2(
-        trellis::f32x2_to_f16x2(v.x, v.y), trellis::f32x2_to_f16x2(v.z, v.w));
+        mma::f32x2_to_f16x2(v.x, v.y), mma::f32x2_to_f16x2(v.z, v.w));
 }
 
 static __device__ __forceinline__ float4 mla64_ldg_f4(const float* p, u32 q4) {
@@ -239,11 +239,11 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
 }
 
 #define MLA64_DEF(NAME, NAME512, T, FMT) \
-    extern "C" __global__ __launch_bounds__(512, MLA64_MIN_BLOCKS) void NAME(const trellis::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off) { \
+    extern "C" __global__ __launch_bounds__(512, MLA64_MIN_BLOCKS) void NAME(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off) { \
         extern __shared__ u8 raw_smem[]; \
         mla64_attend_body<FMT, 576u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); \
     } \
-    extern "C" __global__ __launch_bounds__(512, MLA64_MIN_BLOCKS) void NAME512(const trellis::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, trellis::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off) { \
+    extern "C" __global__ __launch_bounds__(512, MLA64_MIN_BLOCKS) void NAME512(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off) { \
         extern __shared__ u8 raw_smem[]; \
         mla64_attend_body<FMT, 512u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); \
     }

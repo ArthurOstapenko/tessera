@@ -1,5 +1,5 @@
 #include <tessera/1/core>
-#include <tessera/1/trellis>
+#include <tessera/1/mma>
 #include "common.cuh"
 
 #if defined(TESSERA_CUDA)
@@ -26,19 +26,19 @@ static __device__ __forceinline__ float mx8_load_o(const u8* p, u64 idx) {
     u64 base = (idx >> 5u) * 33ull;
     u32 e = p[base];
     float sc = __uint_as_float(e == 0u ? 0x00400000u : (e << 23u));
-    return sc * trellis::e4m3_to_f32(p[base + 1u + (idx & 31u)]);
+    return sc * mma::e4m3_to_f32(p[base + 1u + (idx & 31u)]);
 }
 #else
-using mx8_o_t = trellis::o_t;
-static __device__ __forceinline__ float mx8_load_o(const trellis::o_t* p, u64 idx) {
-    return trellis::load_o(p, idx);
+using mx8_o_t = mma::o_t;
+static __device__ __forceinline__ float mx8_load_o(const mma::o_t* p, u64 idx) {
+    return mma::load_o(p, idx);
 }
 #endif
 
 #if defined(Y_MXFP8)
 using mx8_y_t = u8;
 #else
-using mx8_y_t = trellis::y_t;
+using mx8_y_t = mma::y_t;
 #endif
 
 static __device__ __forceinline__ float mx8_epilogue(float v, const mx8_o_t* other, u64 off,
@@ -61,9 +61,9 @@ static __device__ __forceinline__ void mx8_store_blk4(
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u));
     if (!valid) return;
     float inv;
-    u32 e = trellis::mx_scale(amax, inv);
-    u16 p0 = trellis::f2_e4m3x2(v.x * inv, v.y * inv);
-    u16 p1 = trellis::f2_e4m3x2(v.z * inv, v.w * inv);
+    u32 e = mma::mx_scale(amax, inv);
+    u16 p0 = mma::f2_e4m3x2(v.x * inv, v.y * inv);
+    u16 p1 = mma::f2_e4m3x2(v.z * inv, v.w * inv);
     u8* dst = out + (row * u64(nblk) + u64(col >> 5u)) * 33ull;
     if (sub == 0u) dst[0] = u8(e);
     u32 q = 1u + (sub << 2u);
@@ -76,22 +76,22 @@ static __device__ __forceinline__ void mx8_store_blk4(
 
 // Quantizes X[m, k] once to packed E4M3 and UE8M0 scales.
 extern "C" __global__ __launch_bounds__(256, MM_PREP_BLK) void tessera_mm_mxfp8_prep(
-    const trellis::x_t* x, float* out, u32 m, u32 k) {
+    const mma::x_t* x, float* out, u32 m, u32 k) {
 #if DTR_MX8
     u32 blk = blockIdx.x * 32u + (threadIdx.x >> 3u);
     u32 row = blockIdx.y;
     u32 nblk = k >> 5u;
     if (row >= m || blk >= nblk) return;
     u32 sub = threadIdx.x & 7u;
-    float4 v = trellis::load_x4(x + u64(row) * k + (blk << 5u) + (sub << 2u));
+    float4 v = mma::load_x4(x + u64(row) * k + (blk << 5u) + (sub << 2u));
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4u));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2u));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u));
     float inv;
-    u32 e = trellis::mx_scale(amax, inv);
-    u16 p0 = trellis::f2_e4m3x2(v.x * inv, v.y * inv);
-    u16 p1 = trellis::f2_e4m3x2(v.z * inv, v.w * inv);
+    u32 e = mma::mx_scale(amax, inv);
+    u16 p0 = mma::f2_e4m3x2(v.x * inv, v.y * inv);
+    u16 p1 = mma::f2_e4m3x2(v.z * inv, v.w * inv);
     u8* xq = reinterpret_cast<u8*>(out);
     u8* xs = xq + u64(m) * k;
     *reinterpret_cast<u32*>(xq + u64(row) * k + (blk << 5u) + (sub << 2u)) =
@@ -113,7 +113,7 @@ static __device__ __forceinline__ void mx8_ldm4(u32 (&r)[4], const void* smem_pt
 #if !defined(Y_MXFP8)
 template <bool SPLIT>
 static __device__ __forceinline__ void mx8_store_vec4(
-    float4 v, const mx8_o_t* other, trellis::y_t* out, u64 off, u32 col, u32 n, u32 mode,
+    float4 v, const mx8_o_t* other, mma::y_t* out, u64 off, u32 col, u32 n, u32 mode,
     bool vec4) {
     if (vec4 && col + 3u < n) {
         if (!SPLIT && mode != 0u) {
@@ -122,11 +122,11 @@ static __device__ __forceinline__ void mx8_store_vec4(
             v.z = dl_epilogue<false>(v.z, other, off + 2u, col + 2u, mode);
             v.w = dl_epilogue<false>(v.w, other, off + 3u, col + 3u, mode);
         }
-        trellis::store_y4(out + off, v);
+        mma::store_y4(out + off, v);
     } else {
         float vals[4] = {v.x, v.y, v.z, v.w};
         for (u32 j = 0u; j < 4u && col + j < n; j++) {
-            trellis::store_y(out, off + j, SPLIT ? vals[j] : dl_epilogue<false>(vals[j], other, off + j, col + j, mode));
+            mma::store_y(out, off + j, SPLIT ? vals[j] : dl_epilogue<false>(vals[j], other, off + j, col + j, mode));
         }
     }
 }
@@ -335,9 +335,9 @@ static __device__ __forceinline__ void mx8_run_blk(
         mx8_load_fa<SH>(sw0, sw1, w_base, t, fa1);
     }
 #pragma unroll
-    for (u32 mi = 0u; mi < 8u; mi++) trellis::mma_mx8(acc[0][mi], fa0, fb[mi], sa0, sb[mi]);
+    for (u32 mi = 0u; mi < 8u; mi++) mma::mma_mx8(acc[0][mi], fa0, fb[mi], sa0, sb[mi]);
 #pragma unroll
-    for (u32 mi = 0u; mi < 8u; mi++) trellis::mma_mx8(acc[1][mi], fa1, fb[mi], sa1, sb[mi]);
+    for (u32 mi = 0u; mi < 8u; mi++) mma::mma_mx8(acc[1][mi], fa1, fb[mi], sa1, sb[mi]);
 }
 
 template <u32 PH>
@@ -472,7 +472,7 @@ extern "C" __global__ __launch_bounds__(256, MM_PREP_BLK) void tessera_mm_reduce
 #if defined(Y_MXFP8)
     mx8_store_blk4(v, out, row, n >> 5u, col, tid & 7u, valid);
 #else
-    if (valid) trellis::store_y4(out + u64(row) * n + col, v);
+    if (valid) mma::store_y4(out + u64(row) * n + col, v);
 #endif
 #else
     (void)part; (void)other; (void)out; (void)m; (void)n; (void)ks; (void)mode;
@@ -507,13 +507,13 @@ using nmx_s_t = float;
 
 static __device__ __forceinline__ float4 nmx_load_sum(
     const nmx_a_t* a, const nmx_b_t* b, const nmx_c_t* c, u64 off, u32 flags) {
-    float4 s = trellis::load_e4(a + off);
+    float4 s = mma::load_e4(a + off);
     if (flags & 1u) {
-        float4 vb = trellis::load_e4(b + off);
+        float4 vb = mma::load_e4(b + off);
         s.x += vb.x; s.y += vb.y; s.z += vb.z; s.w += vb.w;
     }
     if (flags & 2u) {
-        float4 vc = trellis::load_e4(c + off);
+        float4 vc = mma::load_e4(c + off);
         s.x += vc.x; s.y += vc.y; s.z += vc.z; s.w += vc.w;
     }
     return s;
@@ -535,7 +535,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void tessera_norm_mxfp8(
         u32 col = base + (tid << 2u);
         if (col < width) {
             float4 s = nmx_load_sum(a, b, c, row_off + col, flags);
-            if (flags & 8u) trellis::store_e4(sum_out + row_off + col, s);
+            if (flags & 8u) mma::store_e4(sum_out + row_off + col, s);
             if (trip < 8u) cache[trip] = s;
             acc += s.x * s.x + s.y * s.y + s.z * s.z + s.w * s.w;
         }
@@ -558,10 +558,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void tessera_norm_mxfp8(
         float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (valid) {
             if (use_cache) s = cache[trip];
-            else if (flags & 16u) s = trellis::load_e4(sum_out + row_off + col);
+            else if (flags & 16u) s = mma::load_e4(sum_out + row_off + col);
             else s = nmx_load_sum(a, b, c, row_off + col, flags);
             if (flags & 4u) {
-                float4 gw = trellis::load_e4(w + col);
+                float4 gw = mma::load_e4(w + col);
                 s.x *= inv * gw.x; s.y *= inv * gw.y; s.z *= inv * gw.z; s.w *= inv * gw.w;
             } else {
                 s.x *= inv; s.y *= inv; s.z *= inv; s.w *= inv;

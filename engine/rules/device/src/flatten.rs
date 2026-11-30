@@ -148,8 +148,9 @@ pub fn flatten(
     if imports.is_empty() {
         return Err(whole(Problem::NoImports));
     }
-    let no_metal =
-        |i: &&Import| i.persistent() || matches!(**i, Import::Trellis | Import::Epilogue);
+    let no_metal = |i: &&Import| {
+        i.persistent() || matches!(**i, Import::Trellis | Import::Mma | Import::Epilogue)
+    };
     if let Some(i) = imports
         .iter()
         .find(no_metal)
