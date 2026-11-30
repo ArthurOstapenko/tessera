@@ -24,6 +24,8 @@ impl Switch for Dwell {
         }
         let dwell = if !selector.use_mtp && structured {
             selector.dwell.max(12)
+        } else if !selector.use_mtp {
+            (selector.dwell / 2).max(1)
         } else {
             selector.dwell
         };

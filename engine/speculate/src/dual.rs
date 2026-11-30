@@ -296,7 +296,7 @@ impl DualSelector {
         if rd > rm * (1.0 + self.margin) {
             self.probe_gap = self.probe_every;
         } else {
-            self.probe_gap = (self.probe_gap * 2).min(self.probe_every * 4);
+            self.probe_gap = (self.probe_gap * 2).min(self.probe_every * 16);
         }
     }
 }
