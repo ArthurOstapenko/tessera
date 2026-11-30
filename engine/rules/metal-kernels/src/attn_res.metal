@@ -1,12 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-#ifndef AR_WARPS
-#define AR_WARPS 9u
-#endif
-#ifndef AR_TRIPS
-#define AR_TRIPS 2u
-#endif
+// The rule defines AR_WARPS and AR_TRIPS.
 
 template <uint NQ>
 static inline void attn_res_softmax(

@@ -270,6 +270,13 @@ fn check_selection(platform: Platform, prefix: &str) {
         );
         assert_eq!(p.steps[0].kernel.name(), want);
         assert!(!explain(&g, 0, &[(Rows, m)], &dev).unwrap().has_fallbacks());
+        let mut set = dev.clone();
+        set.knobs.parse("attn_res:warps=9").unwrap();
+        let same = lower(&g, 0, &[(Rows, m)], &set).unwrap();
+        assert_eq!(
+            same.steps[0].kernel.identity(),
+            p.steps[0].kernel.identity()
+        );
     }
 }
 

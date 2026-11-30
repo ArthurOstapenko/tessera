@@ -93,7 +93,8 @@ impl DimName {
     }
 }
 
-const fn same_text(a: &str, b: &str) -> bool {
+/// Whether two strings match, usable in `const` code.
+pub const fn same_text(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
         return false;

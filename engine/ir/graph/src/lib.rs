@@ -20,7 +20,7 @@ mod types;
 mod verify;
 
 pub use chain::layers;
-pub use dims::{Dim, DimExpr, DimName, Shape, Size};
+pub use dims::{Dim, DimExpr, DimName, Shape, Size, same_text};
 pub use infer::{ErrorKind, TypeError, infer};
 pub use json::{FormatError, VERSION};
 pub use node::{
