@@ -475,30 +475,43 @@ pub(super) fn mxfp8_tile_ks(
     pick_divisor(chunks, want, cap)
 }
 
-pub(super) fn mxfp8_small_load(load: &mut Load, kind: MmKind, ks: usize, m: usize, n: usize) {
+pub(super) fn mxfp8_tile_ops(load: &mut Load, rows: usize, m: usize, x_bf16: bool) {
+    let active = m.min(rows) as f64;
+    let x_elem = if x_bf16 { 2.0 } else { 4.0 };
+    let x_loads = 0.5 * active;
+    let loads = 2.0625 + x_loads;
+    let bytes = 33.0 + 2.0 * active * x_elem;
+    load.trip.e4m3 = 32.0;
+    load.trip.held = match rows {
+        32 => 112.0,
+        16 => 96.0,
+        _ => 80.0,
+    };
+    load.trip.bf16_flops = (2 * 2 * 16 * rows * 256 / 128) as f64;
+    load.trip.loads = loads;
+    load.trip.width = bytes / loads;
+}
+
+pub(super) fn mxfp8_small_load(
+    load: &mut Load,
+    kind: MmKind,
+    ks: usize,
+    m: usize,
+    n: usize,
+    x_bf16: bool,
+) {
     if kind.is_fused_split() {
         let sk_bytes = (4 * ks * m * n) as f64;
         load.reads.push(sk_bytes);
         load.written += sk_bytes;
     }
     load.flight = 16.0;
-    load.trip.e4m3 = 32.0;
-    if matches!(kind, MmKind::Mxfp8Mid | MmKind::Mxfp8MidSplit) {
-        load.trip.held = 112.0;
-        load.trip.bf16_flops = (2 * 2 * 16 * 32 * 256 / 128) as f64;
-        load.trip.loads = 34.5;
-        load.trip.width = 296.0 / 34.5;
-    } else if matches!(kind, MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit) {
-        load.trip.held = 96.0;
-        load.trip.bf16_flops = (2 * 2 * 16 * 16 * 256 / 128) as f64;
-        load.trip.loads = 18.5;
-        load.trip.width = 168.0 / 18.5;
-    } else {
-        load.trip.held = 80.0;
-        load.trip.bf16_flops = (2 * 2 * 16 * 8 * 256 / 128) as f64;
-        load.trip.loads = 10.5;
-        load.trip.width = 104.0 / 10.5;
-    }
+    let rows = match kind {
+        MmKind::Mxfp8Mid | MmKind::Mxfp8MidSplit => 32,
+        MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit => 16,
+        _ => 8,
+    };
+    mxfp8_tile_ops(load, rows, m, x_bf16);
 }
 
 fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {

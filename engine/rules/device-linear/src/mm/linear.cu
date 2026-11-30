@@ -30,18 +30,10 @@
 #define MM_MX_R32_SK_BLK 4
 #endif
 #ifndef MM_MX_R64_BLK
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-#define MM_MX_R64_BLK 3
-#else
 #define MM_MX_R64_BLK 2
 #endif
-#endif
 #ifndef MM_MX_R64_SK_BLK
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-#define MM_MX_R64_SK_BLK 3
-#else
 #define MM_MX_R64_SK_BLK 2
-#endif
 #endif
 #ifndef MM_RED_BLK
 #define MM_RED_BLK 4
@@ -321,7 +313,31 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
     }
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+static __device__ __forceinline__ void fg_mx64_mma_sub(
+    const u32* sw0, const u32* sw1, const u32 (*sx)[36], const u32* sxs,
+    u32 base_off, u32 m_base, u32 g, u32 t, u32 lane, float acc[4][4]) {
+    const u8 *sb0 = reinterpret_cast<const u8*>(sw0), *sb1 = reinterpret_cast<const u8*>(sw1);
+    u32 sxs_v[4];
+#pragma unroll
+    for (u32 ti = 0u; ti < 4u; ti++) sxs_v[ti] = sxs[m_base + (ti << 3u) + g];
+#pragma unroll
+    for (u32 blk = 0u; blk < 4u; blk++) {
+        u32 b_off = base_off + blk * 33u;
+        u32 sa = (lane & 1u) ? u32(sb1[b_off]) : u32(sb0[b_off]);
+        u32 q_off = b_off + 1u + (t << 2u);
+        u32 a[4] = {fg_unaligned_u32(sw0, q_off), fg_unaligned_u32(sw1, q_off),
+                    fg_unaligned_u32(sw0, q_off + 16u), fg_unaligned_u32(sw1, q_off + 16u)};
+        u32 xu = (blk << 3u) + t, s_sh = blk << 3u;
+#pragma unroll
+        for (u32 ti = 0u; ti < 4u; ti++) {
+            u32 xr = m_base + (ti << 3u) + g;
+            u32 b[2] = {sx[xr][xu], sx[xr][xu + 4u]};
+            mma::mma_mx8(acc[ti], a, b, sa, (sxs_v[ti] >> s_sh) & 0xFFu);
+        }
+    }
+}
+#else
 static __device__ __forceinline__ u16 fg_u16_odd(const u32* s, u32 byte_off) {
     u32 w = byte_off >> 2, out;
     asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(s[w]), "r"(s[w + 1u]), "r"((byte_off & 3u) << 3));
@@ -345,41 +361,77 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const mma::x_t* x, const u8*
 #pragma unroll
     for (u32 ti = 0u; ti < 4u; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    u32 st0 = ch0 << 1u, st1 = ch1 << 1u, wr_row = tid >> 3u, wr_col = tid & 7u;
-    u64 w_total = u64(n) * row_bytes;
-    fg_mx64_load_sw(sm.sw[0], w, n, n0, row_bytes, w_total, st0, tid, wr_row, wr_col);
-    for (u32 s = st0; s < st1; s++) {
-        u32 buf = (s - st0) & 1u;
-        bool has_nxt = s + 1u < st1;
-        fg_mx64_quant_x(sm, x, m, k, r0, s << 7u, tid);
-        if (has_nxt) {
-            fg_mx64_load_sw(sm.sw[buf ^ 1u], w, n, n0, row_bytes, w_total, s + 1u, tid, wr_row, wr_col);
-            matmul::cp_wait1();
-        } else {
-            matmul::cp_wait0();
+    if ((k & 511u) == 0u && (ch_per & 1u) == 0u && (ch0 & 1u) == 0u) {
+        u64 off = u64(ch0 >> 1u) * 528ull, l16 = u64(lane) << 4u;
+        uint4 cur[8];
+#pragma unroll
+        for (u32 i = 0u; i < 8u; i++) {
+            u32 nr = warp + (i << 3u);
+            cur[i] = (n0 + nr < n) ? fg_ld_nc4(w + u64(n0 + nr) * row_bytes + off + l16)
+                                   : make_uint4(0u, 0u, 0u, 0u);
         }
-        prim::block_sync();
-        const u32 *sw0 = sm.sw[buf][n_base + g], *sw1 = sm.sw[buf][n_base + g + 8u];
-        const u8 *sb0 = reinterpret_cast<const u8*>(sw0), *sb1 = reinterpret_cast<const u8*>(sw1);
-        u32 row_shift = ((s & 3u) << 2u) ^ (odd_g << 3u), sxs_v[4];
+        uint4 tail = make_uint4(0u, 0u, 0u, 0u);
+        if (tid < 64u && n0 + tid < n) tail = fg_ld_nc4(w + u64(n0 + tid) * row_bytes + off + 512ull);
+        const u32 *sw0 = sm.s512.sw[n_base + g], *sw1 = sm.s512.sw[n_base + g + 8u];
+        for (u32 ch = ch0; ch < ch1; ch += 2u) {
+            if (ch > ch0) prim::block_sync();
 #pragma unroll
-        for (u32 ti = 0u; ti < 4u; ti++) sxs_v[ti] = sm.sxs[m_base + (ti << 3u) + g];
+            for (u32 i = 0u; i < 8u; i++) {
+                u32 nr = warp + (i << 3u);
+                *reinterpret_cast<uint4*>(&sm.s512.sw[nr][lane << 2u]) = cur[i];
+            }
+            if (tid < 64u) *reinterpret_cast<uint4*>(&sm.s512.sw[tid][128u]) = tail;
+            fg_mx64_quant_x(sm.s512.sx, sm.s512.sxs, x, m, k, r0, ch << 8u, tid);
+            prim::block_sync();
+            if (ch + 2u < ch1) {
+                off += 528ull;
 #pragma unroll
-        for (u32 blk = 0u; blk < 4u; blk++) {
-            u32 b_off = row_shift + blk * 33u;
-            u32 sa = (lane & 1u) ? u32(sb1[b_off]) : u32(sb0[b_off]);
-            u32 q_off = b_off + 1u + (t << 2u);
-            u32 a[4] = {fg_unaligned_u32(sw0, q_off), fg_unaligned_u32(sw1, q_off),
-                        fg_unaligned_u32(sw0, q_off + 16u), fg_unaligned_u32(sw1, q_off + 16u)};
-            u32 xu = (blk << 3u) + t, s_sh = blk << 3u;
+                for (u32 i = 0u; i < 8u; i++) {
+                    u32 nr = warp + (i << 3u);
+                    cur[i] = (n0 + nr < n) ? fg_ld_nc4(w + u64(n0 + nr) * row_bytes + off + l16)
+                                           : make_uint4(0u, 0u, 0u, 0u);
+                }
+                if (tid < 64u && n0 + tid < n) {
+                    tail = fg_ld_nc4(w + u64(n0 + tid) * row_bytes + off + 512ull);
+                }
+            }
 #pragma unroll
-            for (u32 ti = 0u; ti < 4u; ti++) {
-                u32 xr = m_base + (ti << 3u) + g;
-                u32 b[2] = {sm.sx[xr][xu], sm.sx[xr][xu + 4u]};
-                mma::mma_mx8(acc[ti], a, b, sa, (sxs_v[ti] >> s_sh) & 0xFFu);
+            for (u32 sub = 0u; sub < 4u; sub++) {
+                if (sub > 0u) {
+                    prim::block_sync();
+                    fg_mx64_quant_x(sm.s512.sx, sm.s512.sxs, x, m, k, r0,
+                                    (ch << 8u) + (sub << 7u), tid);
+                    prim::block_sync();
+                }
+                if (r0 + m_base < m) {
+                    fg_mx64_mma_sub(sw0, sw1, sm.s512.sx, sm.s512.sxs, sub * 132u, m_base, g, t,
+                                    lane, acc);
+                }
             }
         }
-        if (has_nxt) prim::block_sync();
+    } else {
+        u32 st0 = ch0 << 1u, st1 = ch1 << 1u, wr_row = tid >> 3u, wr_col = tid & 7u;
+        u64 w_total = u64(n) * row_bytes;
+        fg_mx64_load_sw(sm.s128.sw[0], w, n, n0, row_bytes, w_total, st0, tid, wr_row, wr_col);
+        for (u32 s = st0; s < st1; s++) {
+            u32 buf = (s - st0) & 1u;
+            bool has_nxt = s + 1u < st1;
+            fg_mx64_quant_x(sm.s128.sx, sm.s128.sxs, x, m, k, r0, s << 7u, tid);
+            if (has_nxt) {
+                fg_mx64_load_sw(sm.s128.sw[buf ^ 1u], w, n, n0, row_bytes, w_total, s + 1u, tid,
+                                wr_row, wr_col);
+                matmul::cp_wait1();
+            } else {
+                matmul::cp_wait0();
+            }
+            prim::block_sync();
+            if (r0 + m_base < m) {
+                fg_mx64_mma_sub(sm.s128.sw[buf][n_base + g], sm.s128.sw[buf][n_base + g + 8u],
+                                sm.s128.sx, sm.s128.sxs, ((s & 3u) << 2u) ^ (odd_g << 3u), m_base,
+                                g, t, lane, acc);
+            }
+            if (has_nxt) prim::block_sync();
+        }
     }
 #else
     u32 wr_row = tid >> 4, wr_col = tid & 15u, xr0 = tid >> 4, xc = (tid & 15u) << 2, xw = (tid & 15u) << 1;

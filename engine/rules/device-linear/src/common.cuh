@@ -330,10 +330,17 @@ static __device__ __forceinline__ void fg_bf16_coal16(
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-struct alignas(16) fg_mx64_smem {
-    u32 sw[2][64][36];
-    u32 sx[64][36];
-    u32 sxs[64];
+union alignas(16) fg_mx64_smem {
+    struct {
+        u32 sw[2][64][36];
+        u32 sx[64][36];
+        u32 sxs[64];
+    } s128;
+    struct {
+        u32 sw[64][140];
+        u32 sx[64][36];
+        u32 sxs[64];
+    } s512;
 };
 
 static __device__ __forceinline__ void fg_mx64_load_sw(
@@ -356,11 +363,12 @@ static __device__ __forceinline__ void fg_mx64_load_sw(
 }
 
 static __device__ __forceinline__ void fg_mx64_quant_x(
-    fg_mx64_smem& sm, const mma::x_t* x, u32 m, u32 k, u32 r0, u32 k_st, u32 tid) {
+    u32 (*sx)[36], u32* sxs, const mma::x_t* x, u32 m, u32 k, u32 r0, u32 k_st, u32 tid) {
     u32 xr = tid >> 5u, qb = (tid >> 3u) & 3u, sub = tid & 7u;
     u32 xcol = (qb << 3u) + sub, k_col = k_st + (xcol << 2u);
 #pragma unroll
     for (u32 dr = 0u; dr < 64u; dr += 8u) {
+        if (dr >= 32u && r0 + 32u >= m) break;
         u32 r = dr + xr;
         if (r0 + r < m) {
             float4 v = mma::load_x4(x + u64(r0 + r) * k + k_col);
@@ -372,11 +380,11 @@ static __device__ __forceinline__ void fg_mx64_quant_x(
             u32 e = mma::mx_scale(amax, inv);
             u16 p0 = mma::f2_e4m3x2(v.x * inv, v.y * inv);
             u16 p1 = mma::f2_e4m3x2(v.z * inv, v.w * inv);
-            sm.sx[r][xcol] = u32(p0) | (u32(p1) << 16u);
-            if (sub == 0u) reinterpret_cast<u8*>(&sm.sxs[r])[qb] = u8(e);
+            sx[r][xcol] = u32(p0) | (u32(p1) << 16u);
+            if (sub == 0u) reinterpret_cast<u8*>(&sxs[r])[qb] = u8(e);
         } else {
-            sm.sx[r][xcol] = 0u;
-            if (sub == 0u) reinterpret_cast<u8*>(&sm.sxs[r])[qb] = 0u;
+            sx[r][xcol] = 0u;
+            if (sub == 0u) reinterpret_cast<u8*>(&sxs[r])[qb] = 0u;
         }
     }
 }

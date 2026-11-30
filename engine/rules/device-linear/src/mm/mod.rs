@@ -164,7 +164,7 @@ impl MmKind {
             MmKind::Bf16Wide => (2 * (128 + 64) * 32) * 4,
             MmKind::Mxfp8 | MmKind::Mxfp8Wide | MmKind::Mxfp8Mid => 16 * 140 * 4,
             MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Mxfp8MidSplit => 16 * 140 * 4 + 4,
-            MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => (3 * 64 * 36 + 64) * 4,
+            MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => (64 * 140 + 64 * 36 + 64) * 4,
             MmKind::Int4 | MmKind::Int4Split | MmKind::Int4Wide | MmKind::Int4WideSplit => {
                 16 * 76 * 4
             }
@@ -443,9 +443,10 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         | MmKind::Mxfp8WideSplit
         | MmKind::Mxfp8Mid
         | MmKind::Mxfp8MidSplit => {
-            mx8::mxfp8_small_load(&mut load, k.kind, k.ks, k.m, k.n);
+            mx8::mxfp8_small_load(&mut load, k.kind, k.ks, k.m, k.n, k.x_bf16);
         }
         MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => {
+            load.trip.held = 80.0;
             load.trip.bf16_flops = (2 * 64 * 64 * 256 / 256) as f64;
             load.trip.loads = 20.25;
             load.trip.width = 16.0;

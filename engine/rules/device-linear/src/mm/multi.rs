@@ -137,18 +137,7 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
         _ => 32,
     };
     load.trip.fresh = 1.0;
-    load.trip.bf16_flops = (2 * 2 * 16 * rows * 256 / 128) as f64;
-    if k.tier == 2 {
-        load.trip.loads = 34.25;
-        load.trip.width = 292.0 / 34.25;
-    } else if k.tier == 1 {
-        load.trip.loads = 18.25;
-        load.trip.width = 164.0 / 18.25;
-    } else {
-        load.trip.loads = 10.25;
-        load.trip.width = 100.0 / 10.25;
-    }
-    load.trip.e4m3 = 32.0;
+    super::mx8::mxfp8_tile_ops(&mut load, rows, k.m, k.x_bf16);
     Some(load)
 }
 
