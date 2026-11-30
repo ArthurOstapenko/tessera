@@ -1,4 +1,4 @@
-//! Dense trellis matmul rules: small-batch MMA, prefill, and picked experts.
+//! CUDA and ROCm trellis matmul rules. Linking registers them.
 
 mod mma;
 pub(crate) mod moe;
@@ -6,12 +6,14 @@ mod prep_fuse;
 #[cfg(test)]
 mod prep_fuse_test;
 mod reduce;
+#[cfg(test)]
+mod source_test;
 
-use crate::{cuda_rule, io_defs};
 pub use mma::{TrellisMma, TrellisPreMma};
 pub use prep_fuse::{PrepCfg, plan_trellis_pre, rocm_dense_pick};
 pub use reduce::TrellisReduce;
 pub(crate) use reduce::{TrellisPrep, TrellisRedEpi};
+pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, cuda_needs, pick_divisor};
 use tessera_linear::{Epi, match_cuda_site};

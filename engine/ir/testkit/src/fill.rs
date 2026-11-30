@@ -1,5 +1,5 @@
 use crate::Noise;
-use tessera_graph::{DType, DimExpr, DimName, Graph, TensorType, Weight};
+use tessera_graph::{Bf16, DType, DimExpr, DimName, Graph, TensorType, Weight};
 use tessera_mem::Tensor;
 
 /// The shape of `ty`, given `sizes`.
@@ -72,4 +72,21 @@ pub fn weights_with(
         out.push(Tensor::f32(shape, values.collect()));
     }
     out
+}
+
+/// Random activations: the f32 reference and the tensor kernels read.
+pub fn x_pair(m: usize, k: usize, x_bf16: bool, rng: &mut Noise) -> (Tensor, Tensor) {
+    let vals: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.5).collect();
+    let shape = vec![m, k];
+    if !x_bf16 {
+        let t = Tensor::f32(shape, vals);
+        return (t.clone(), t);
+    }
+    let half: Vec<Bf16> = vals.into_iter().map(Bf16::from).collect();
+    let wide = half.iter().map(|h| h.to_f32()).collect();
+    let bytes: Vec<u8> = half.iter().flat_map(|h| h.0.to_le_bytes()).collect();
+    (
+        Tensor::f32(shape.clone(), wide),
+        Tensor::from_bytes(shape, DType::Bf16, &bytes),
+    )
 }

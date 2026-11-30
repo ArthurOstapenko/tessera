@@ -1,5 +1,6 @@
 //! CUDA picked trellis selection and parity tests.
 
+use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;

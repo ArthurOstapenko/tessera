@@ -1,5 +1,4 @@
 use super::prep_fuse::{prep_fuse_cuda, prep_fuse_rocm};
-use crate::device_test::{with_bf16_x, x_pair};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, F16, Graph, NodeId, Op, PathSeg, Row, Stage, TensorType};
@@ -11,7 +10,9 @@ use tessera_lower::{Device, Pins, Site, Weight, lower};
 use tessera_mem::trellis;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
+use tessera_testkit::graphs::with_bf16_x;
 use tessera_testkit::graphs::{linear, push_node};
+use tessera_testkit::x_pair;
 use tessera_testkit::{Noise, cosine_f32};
 
 fn push_weight(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {

@@ -12,6 +12,7 @@ rocm = ["tessera-device/rocm"]
 
 [dependencies]
 tessera-device = { workspace = true }
+tessera-cuda-rocm-trellis = { workspace = true }
 tessera-device-linear = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-linear = { workspace = true }

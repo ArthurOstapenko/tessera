@@ -847,3 +847,14 @@ pub fn picked_trellis(dims: [u64; 4], turned: bool, repeat: bool, post: u32) -> 
     });
     g
 }
+
+/// `g` with its first input read as bf16.
+pub fn with_bf16_x(mut g: Graph) -> Graph {
+    g.entries[0].inputs[0].ty.dtype = DType::Bf16;
+    for n in &mut g.nodes {
+        if matches!(n.op, Op::Input { port: 0, .. }) {
+            n.ty.dtype = DType::Bf16;
+        }
+    }
+    g
+}

@@ -1,9 +1,9 @@
 //! RDNA 3/3.5 ROCm trellis WMMA rule dispatch.
 
-use tessera_device::rocm_rule;
-use tessera_device_linear::{
+use tessera_cuda_rocm_trellis::{
     PrepCfg, TrellisMma, TrellisReduce, plan_trellis_pre, rocm_dense_pick,
 };
+use tessera_device::rocm_rule;
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, pick_divisor};
 use tessera_linear::match_epi_site;

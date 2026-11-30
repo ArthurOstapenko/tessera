@@ -1,7 +1,7 @@
 use crate::mm::{
     bf16_source, hip_source, int4_source, linear_source, mx8_source, propose_mm, propose_mm_mx8,
 };
-use crate::trellis::{prefill_source, trellis_source};
+use tessera_cuda_rocm_trellis as _;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
@@ -17,8 +17,9 @@ use tessera_lower::{
 use tessera_mem::trellis;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
+use tessera_testkit::graphs::with_bf16_x;
 use tessera_testkit::graphs::{linear, push_node, turned, with_stage};
-use tessera_testkit::{Noise, cosine_f32};
+use tessera_testkit::{Noise, cosine_f32, x_pair};
 
 fn mm_entry(g: &Graph, rows: u64, form: &str) -> Option<(&'static str, &'static str, usize)> {
     mm_shaped(g, rows, form, Knobs::default())
@@ -112,16 +113,6 @@ fn with_mode(base: Graph, mode: u8) -> Graph {
     }
 }
 
-pub(crate) fn with_bf16_x(mut g: Graph) -> Graph {
-    g.entries[0].inputs[0].ty.dtype = DType::Bf16;
-    for n in &mut g.nodes {
-        if matches!(n.op, Op::Input { port: 0, .. }) {
-            n.ty.dtype = DType::Bf16;
-        }
-    }
-    g
-}
-
 fn extra_inputs(mode: u8, m: usize, n: usize, rng: &mut Noise) -> (Vec<Tensor>, Option<Vec<f32>>) {
     let mut bias_w = None;
     let mut ins = Vec::new();
@@ -140,20 +131,6 @@ fn extra_inputs(mode: u8, m: usize, n: usize, rng: &mut Noise) -> (Vec<Tensor>, 
         ));
     }
     (ins, bias_w)
-}
-
-pub(crate) fn x_pair(m: usize, k: usize, x_bf16: bool, rng: &mut Noise) -> (Tensor, Tensor) {
-    let vals: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.5).collect();
-    let shape = vec![m, k];
-    if x_bf16 {
-        (
-            Tensor::f32(shape.clone(), BF16_FORM.roundtrip(&vals)),
-            Tensor::from_bytes(shape, DType::Bf16, &BF16_FORM.pack(&vals)),
-        )
-    } else {
-        let t = Tensor::f32(shape, vals);
-        (t.clone(), t)
-    }
 }
 
 macro_rules! cuda_setup {
@@ -202,35 +179,12 @@ fn linear_mm_entries() {
     ] {
         assert!(bf16_source().contains(entry), "missing {entry}");
     }
-    let prefill = [prefill_source(), mx8_source()].concat();
     for entry in [
-        "dtr_prep(",
-        "DTR_PRE_DEF(dtr_pre_k4_t8,",
-        "DTR_PRE_DEF(dtr_pre_k4_t8s,",
-        "DTR_PRE_DEF(dtr_pre_k4_t8r,",
-        "DTR_PRE_DEF(dtr_pre_k4_t16,",
-        "DTR_PRE_DEF(dtr_pre_k4_t16s,",
-        "DTR_PRE_DEF(dtr_pre_k4_t16r,",
-        "DTR_PGEN_DEF(dtr_pre_gen8,",
-        "DTR_PGEN_DEF(dtr_pre_gen16,",
-        "dtr_reduce_epi(",
         "tessera_mm_mxfp8_prep(",
         "tessera_mm_mxfp8_mx8(",
         "tessera_mm_mxfp8_mx8_sk(",
     ] {
-        assert!(prefill.contains(entry), "missing {entry}");
-    }
-    for entry in [
-        "DTR_DEF(dtr_k4_t4s,",
-        "DTR_DEF(dtr_k4_t4,",
-        "DTR_GEN_DEF(dtr_gen4,",
-        "dtr_reduce(",
-        "PTR_PMCGX_DEF(ptr_k3_pmcgx_t,",
-        "PTR_PMCGX_DEF(ptr_k4_pmcgx_t,",
-        "ptr_pmcgx_t(",
-        "ptr_gen(",
-    ] {
-        assert!(trellis_source().contains(entry), "missing {entry}");
+        assert!(mx8_source().contains(entry), "missing {entry}");
     }
     for entry in ["I4_PAIR(r16,", "I4_PAIR(r64,"] {
         assert!(int4_source().contains(entry), "missing {entry}");
