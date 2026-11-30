@@ -90,7 +90,7 @@ fn offer_row_bounds() {
     for rows in [1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
         for experts in [256, 32] {
             let got = offer(&site(rows, experts, 512, 256)).expect("must accept");
-            assert_eq!(got.len(), if rows <= 16 || rows > 64 { 5 } else { 4 });
+            assert_eq!(got.len(), if rows <= 32 || rows > 64 { 5 } else { 4 });
             let rks = if rows > 8 && rows <= 64 {
                 let nb = experts / 32;
                 let rm = rows.div_ceil(32);
@@ -115,13 +115,7 @@ fn offer_row_bounds() {
             let Shape::Grid { down, .. } = got[1].shape else {
                 panic!("fc1 must be grid");
             };
-            let cap = if rows > 64 {
-                64
-            } else if rows > 16 {
-                32
-            } else {
-                8
-            };
+            let cap = if rows > 64 { 64 } else { 8 };
             assert!(down <= rows.div_ceil(cap) + MAX_SLOTS);
         }
     }

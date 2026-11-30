@@ -232,7 +232,7 @@ static __device__ __forceinline__ void pf_fc2_loop(
     const u32* act_slot, const u8* gb, u64 sG, bool aligned, u32 upto, u32 tid, u32 j, u32 lane,
     const trellis::word_map& wm, Pf2Smem& sm, float acc[NT][4]) {
   u32 nw[8];
-  trellis::blk_load<K>(gb, tid, aligned, nw);
+  trellis::blk_load<K, true>(gb, tid, aligned, nw);
 #if GLM53_USE_MX8
   pf_stage_fc2_act<NT>(act_slot, sm.k.btab[0], tid);
   for (u32 c = 0u; c < upto; c++) {
@@ -243,7 +243,7 @@ static __device__ __forceinline__ void pf_fc2_loop(
       prim::block_sync();
       if (c + 1u < upto) {
         pf_stage_fc2_act<NT>(act_slot + (u64)(c + 1u) * ACT_CHUNK, sm.k.btab[st ^ 1u], tid);
-        gb += sG; trellis::blk_load<K>(gb, tid, aligned, nw);
+        gb += sG; trellis::blk_load<K, true>(gb, tid, aligned, nw);
       }
       pf_blk_mma<K, BOOK, NT>(sm.k.wtiles[st], sm.k.btab[st], j, lane, wm, acc);
     } else {
@@ -251,7 +251,7 @@ static __device__ __forceinline__ void pf_fc2_loop(
       trellis::blk_store<K>(nw, tid, sm.k.wtiles[0]);
       if (c + 1u < upto) asm volatile("cp.async.wait_group 1;"); else asm volatile("cp.async.wait_group 0;");
       prim::block_sync();
-      if (c + 1u < upto) { gb += sG; trellis::blk_load<K>(gb, tid, aligned, nw); }
+      if (c + 1u < upto) { gb += sG; trellis::blk_load<K, true>(gb, tid, aligned, nw); }
       pf_blk_mma<K, BOOK, NT>(sm.k.wtiles[0], sm.k.btab[st], j, lane, wm, acc);
       if (c + 1u < upto) prim::block_sync();
     }
@@ -262,7 +262,7 @@ static __device__ __forceinline__ void pf_fc2_loop(
     pf_stage_fc2_act<NT>(act_slot + (u64)c * ACT_CHUNK, sm.k.btab[0], tid);
     trellis::blk_store<K>(nw, tid, sm.k.wtiles[0]);
     prim::block_sync();
-    if (c + 1u < upto) { gb += sG; trellis::blk_load<K>(gb, tid, aligned, nw); }
+    if (c + 1u < upto) { gb += sG; trellis::blk_load<K, true>(gb, tid, aligned, nw); }
     pf_blk_mma<K, BOOK, NT>(sm.k.wtiles[0], sm.k.btab[0], j, lane, wm, acc);
   }
 #endif

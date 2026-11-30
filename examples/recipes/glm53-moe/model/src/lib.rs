@@ -184,7 +184,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     let [plan, gpart, z] = [0, 1, 2].map(|draft| Place::Draft { draft });
     let chunks = ffn / 128;
     let ibs = hidden / 128;
-    let prefill_rows = r.knob(NAME, "prefill").unwrap_or(16);
+    let prefill_rows = r.knob(NAME, "prefill").unwrap_or(32);
     let prefill = rows > prefill_rows;
     let use_fc2_pf = !prefill && r.knob(NAME, "ns2").is_none();
     let inline_turn = prefill
