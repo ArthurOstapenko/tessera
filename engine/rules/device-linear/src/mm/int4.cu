@@ -205,17 +205,18 @@ static __device__ __forceinline__ void fg_int4_r64(
     const u8* sb1[2] = {reinterpret_cast<const u8*>(sm.k.sw[n_base + g + 8u]),
                         reinterpret_cast<const u8*>(sm.k.sw[n_base + 24u + g])};
 
+    u64 w_pol = matmul::evict_pol();
     for (u32 ch = ch0; ch < ch1; ch++) {
         u64 ch_off = u64(ch) * 144ull;
 #pragma unroll
         for (u32 dr = 0u; dr < 128u; dr += 32u) {
             u32 nr = r0_t + dr;
-            matmul::cp16(&sm.k.sw[nr][col16 << 2u],
-                    w + u64(n0 + nr) * row_bytes + ch_off + (col16 << 4u), n0 + nr < n);
+            matmul::cp16_evict(&sm.k.sw[nr][col16 << 2u],
+                    w + u64(n0 + nr) * row_bytes + ch_off + (col16 << 4u), n0 + nr < n, w_pol);
         }
         if (tid < 128u) {
-            matmul::cp16(&sm.k.sw[tid][32u],
-                    w + u64(n0 + tid) * row_bytes + ch_off + 128u, n0 + tid < n);
+            matmul::cp16_evict(&sm.k.sw[tid][32u],
+                    w + u64(n0 + tid) * row_bytes + ch_off + 128u, n0 + tid < n, w_pol);
         }
         matmul::cp_commit();
         i4_load_x(sm.k.sx[0], x, r0, ch << 8u, m, k, r0_t, col16);
