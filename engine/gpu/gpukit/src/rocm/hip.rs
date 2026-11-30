@@ -123,8 +123,21 @@ impl Runtime {
 /// The process-wide HIP runtime, opened on first use.
 pub fn runtime() -> Result<&'static Runtime, Error> {
     static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
-    once(&RUNTIME, Runtime::open, |msg| {
+    once(&RUNTIME, open_runtime, |msg| {
         Error::Rocm(format!("HIP runtime unavailable: {msg}"))
+    })
+}
+
+/// The runtime file name before its major version.
+const RUNTIME_STEM: &str = "libamdhip64.so.";
+
+/// Opens the runtime from the library path or ROCm.
+fn open_runtime() -> Result<Runtime, String> {
+    let (roots, found) = HIPRTC.search.newest(RUNTIME_STEM);
+    Runtime::open(&found).map_err(|e| {
+        HIPRTC
+            .search
+            .failure(&["libamdhip64.so.N"], &roots, Some(&e))
     })
 }
 
@@ -142,6 +155,10 @@ pub(crate) static HIPRTC: Rtc = Rtc {
             Root::Versions {
                 parent: "/opt",
                 prefix: "rocm-",
+            },
+            Root::Versions {
+                parent: "/opt/rocm",
+                prefix: "core-",
             },
         ],
         subdirs: &["lib"],

@@ -271,7 +271,9 @@ static LIB: OnceLock<Result<Lib, String>> = OnceLock::new();
 impl Lib {
     /// Loaded once per process.
     pub(crate) fn get() -> Result<&'static Lib, String> {
-        LIB.get_or_init(Lib::open).as_ref().map_err(Clone::clone)
+        LIB.get_or_init(|| Lib::open(&[]))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     /// Opens the device called `name`.

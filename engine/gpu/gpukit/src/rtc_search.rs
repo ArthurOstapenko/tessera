@@ -152,17 +152,40 @@ impl Search {
         best.map(|b| b.1)
     }
 
-    /// Roots that exist, and the pairs found in them.
-    pub(crate) fn find(&self) -> (Vec<PathBuf>, Vec<Pair>) {
-        let (mut checked, mut pairs) = (Vec::new(), Vec::new());
+    /// Roots that exist, and what `each` finds in their folders.
+    fn walk<T>(&self, each: impl Fn(&Path) -> Option<T>) -> (Vec<PathBuf>, Vec<T>) {
+        let (mut checked, mut found) = (Vec::new(), Vec::new());
         for root in self.roots() {
             if !root.is_dir() || checked.contains(&root) {
                 continue;
             }
-            pairs.extend(self.folder(&root).and_then(|dir| self.pair(&dir)));
+            found.extend(self.folder(&root).and_then(|dir| each(&dir)));
             checked.push(root);
         }
-        (checked, pairs)
+        (checked, found)
+    }
+
+    /// Roots that exist, and the pairs found in them.
+    pub(crate) fn find(&self) -> (Vec<PathBuf>, Vec<Pair>) {
+        self.walk(|dir| self.pair(dir))
+    }
+
+    /// Roots that exist, and the newest `<stem><version>` file in each.
+    #[cfg(feature = "rocm")]
+    pub(crate) fn newest(&self, stem: &str) -> (Vec<PathBuf>, Vec<String>) {
+        self.walk(|dir| {
+            let mut best: Option<(Vec<u32>, String)> = None;
+            for file in names(dir) {
+                let Some(rest) = file.strip_prefix(stem) else {
+                    continue;
+                };
+                let key = version_key(rest);
+                if !key.is_empty() && best.as_ref().is_none_or(|b| key > b.0) {
+                    best = Some((key, dir.join(&file).display().to_string()));
+                }
+            }
+            best.map(|b| b.1)
+        })
     }
 
     /// Words the failure: what was tried, and the fix.

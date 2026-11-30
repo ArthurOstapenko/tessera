@@ -175,9 +175,11 @@ impl Driver {
 /// The process-wide driver, opened on first use.
 pub fn driver() -> Result<&'static Driver, Error> {
     static DRIVER: OnceLock<Result<Driver, String>> = OnceLock::new();
-    once(&DRIVER, Driver::open, |msg| {
-        Error::Cuda(format!("CUDA driver unavailable: {msg}"))
-    })
+    once(
+        &DRIVER,
+        || Driver::open(&[]),
+        |msg| Error::Cuda(format!("CUDA driver unavailable: {msg}")),
+    )
 }
 
 /// NVRTC ships with the CUDA toolkit.
@@ -278,7 +280,7 @@ mod vmm_dl {
     }
 
     pub(crate) fn open() -> Result<VmmTable, String> {
-        VmmTable::open()
+        VmmTable::open(&[])
     }
 }
 
@@ -449,7 +451,7 @@ pub mod nvml {
     fn nvml() -> Option<&'static Nvml> {
         static NVML: OnceLock<Option<Nvml>> = OnceLock::new();
         let open = || {
-            let nvml = Nvml::open().ok()?;
+            let nvml = Nvml::open(&[]).ok()?;
             (unsafe { (nvml.init)() } == NVML_SUCCESS).then_some(nvml)
         };
         NVML.get_or_init(open).as_ref()

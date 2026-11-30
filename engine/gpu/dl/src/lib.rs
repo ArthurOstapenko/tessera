@@ -96,8 +96,11 @@ macro_rules! library {
         const SYMBOLS: Symbols = Symbols { $($field: $sym,)+ };
 
         impl $name {
-            fn open() -> Result<Self, String> {
-                let lib = $crate::Library::open_first(&[$($file.to_string()),+])?;
+            /// The listed names, then `more`.
+            fn open(more: &[String]) -> Result<Self, String> {
+                let mut names = vec![$($file.to_string()),+];
+                names.extend_from_slice(more);
+                let lib = $crate::Library::open_first(&names)?;
                 Ok(Self {
                     $($field: {
                         let found: Result<$ty, String> = unsafe { lib.function(SYMBOLS.$field) };

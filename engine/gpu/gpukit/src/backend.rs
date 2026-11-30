@@ -53,6 +53,33 @@ pub fn picked() -> Option<Backend> {
     available().filter(|b| ready(*b))
 }
 
+/// Whether this build can dispatch to `backend`.
+pub fn built(backend: Backend) -> bool {
+    match backend {
+        Backend::Metal => cfg!(target_os = "macos"),
+        Backend::Cuda => cfg!(feature = "cuda"),
+        Backend::Rocm => cfg!(feature = "rocm"),
+    }
+}
+
+/// Why each built GPU runtime failed to load.
+pub fn missing() -> Option<String> {
+    if picked().is_some() {
+        return None;
+    }
+    #[allow(unused_mut)]
+    let mut why: Vec<String> = Vec::new();
+    #[cfg(feature = "cuda")]
+    if let Err(e) = crate::cuda::driver::driver() {
+        why.push(e.to_string());
+    }
+    #[cfg(feature = "rocm")]
+    if let Err(e) = crate::rocm::cached_context() {
+        why.push(e.to_string());
+    }
+    (!why.is_empty()).then(|| why.join("; "))
+}
+
 /// Host memory pressure and other users of device `ordinal`.
 #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
 pub fn pressure(gpu: Option<Backend>, ordinal: usize) -> Snapshot {

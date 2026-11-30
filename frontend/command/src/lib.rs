@@ -110,6 +110,9 @@ pub fn main() -> ExitCode {
         }
         Err(Stop::Failed(e)) => {
             eprintln!("tesserax: {e}");
+            if let Some(no_gpu) = tessera_frontend_settings::no_gpu() {
+                eprintln!("tesserax: {no_gpu}");
+            }
             ExitCode::FAILURE
         }
     }
