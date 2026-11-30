@@ -8,6 +8,9 @@ use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 
+#[cfg(test)]
+mod test;
+
 const KERNEL: &str = include_str!("grouped.cu");
 
 /// Block count for deterministic chunked expert counting sort.

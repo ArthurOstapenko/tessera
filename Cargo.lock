@@ -2220,7 +2220,7 @@ dependencies = [
  "serde_json",
  "tessera-bundle",
  "tessera-checkpoint",
- "tessera-cuda-rocm-kernels",
+ "tessera-device-linear",
  "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-graph",

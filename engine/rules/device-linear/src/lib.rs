@@ -1,9 +1,10 @@
-//! Device-accelerated trellis MMA, streaming decode GEMV, and small-batch matmul rules.
+//! CUDA and ROCm dense, GEMV, stacked and grouped matmul rules.
 
 #[cfg(test)]
 mod device_test;
 mod epi;
 mod gemv;
+pub mod grouped;
 pub(crate) mod mm;
 mod stacked;
 

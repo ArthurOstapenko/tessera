@@ -1,9 +1,6 @@
-//! CUDA and ROCm top-k, router, gate, residual and calibration rules.
+//! CUDA and ROCm top-k, router, gate and depth residual rules.
 
 mod attn_res;
-pub mod calib;
-#[cfg(test)]
-mod calib_test;
 mod gate;
 mod route;
 mod topk;
