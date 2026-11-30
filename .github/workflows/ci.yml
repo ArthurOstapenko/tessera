@@ -571,14 +571,23 @@ jobs:
         with:
           shared-key: platforms
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The tests call these tools.
-      - name: Install nvcc, cuobjdump, nvdisasm and clang
+      # The tests call nvcc, cuobjdump, nvdisasm and clang++. The runner image
+      # has clang++. An apt index refresh can take more than 10 minutes when an
+      # Ubuntu mirror does not reply, so the cache keeps the CUDA tools.
+      - id: cuda
+        uses: actions/cache@v4
+        with:
+          path: ~/cuda-13.0
+          key: cuda-13.0-nvcc-cuobjdump-nvdisasm-${{ runner.os }}-${{ runner.arch }}
+      - name: Install nvcc, cuobjdump and nvdisasm
+        if: steps.cuda.outputs.cache-hit != 'true'
         run: |
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -q
-          sudo apt-get install -y -q cuda-nvcc-13-0 cuda-cuobjdump-13-0 cuda-nvdisasm-13-0 clang
-          echo /usr/local/cuda-13.0/bin >> "$GITHUB_PATH"
+          sudo apt-get install -y -q cuda-nvcc-13-0 cuda-cuobjdump-13-0 cuda-nvdisasm-13-0
+          cp -a /usr/local/cuda-13.0 ~/cuda-13.0
+      - run: echo ~/cuda-13.0/bin >> "$GITHUB_PATH"
       - run: which nvcc cuobjdump nvdisasm clang++
       - uses: taiki-e/install-action@v2
         with:
