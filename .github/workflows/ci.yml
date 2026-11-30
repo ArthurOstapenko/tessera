@@ -150,7 +150,7 @@ jobs:
     # CPU and CUDA host code. The CUDA driver loads at runtime.
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: write
@@ -191,7 +191,7 @@ jobs:
     # to main runs them again.
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name == 'merge_group'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: write
@@ -221,7 +221,7 @@ jobs:
     name: features (${{ matrix.features || 'none' }})
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: write
@@ -495,7 +495,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
     # CUDA 13.0 packages target 24.04. Newer glibc breaks nvcc.
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       actions: write
