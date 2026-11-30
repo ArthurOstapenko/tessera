@@ -220,19 +220,22 @@ static __device__ __forceinline__ void fg_bf16_coal16(
     u32 n, u32 k, u32 w_stride, u32 x_rs, u32 o_rs, u32 r0, u32 mode, u32 ks,
     fg_bf16_coal_smem& sm) {
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2, t = lane & 3u;
-    u32 nb = n >> 4;
+    u32 nb = (n + 15u) >> 4;
     u32 ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
     u32 n0 = ob << 4, chunks = k >> 8, ch_per = SPLIT ? (chunks / ks) : chunks;
     u32 k_begin = SPLIT ? (p * ch_per * 256u) : 0u, k_end = k_begin + ch_per * 256u;
     u32 r_base = warp << 2, w_off = warp << 5;
     const u16* wr = w + u64(n0 + r_base) * w_stride + (lane << 3);
+    bool v0 = n0 + r_base < n, v1 = n0 + r_base + 1u < n;
+    bool v2 = n0 + r_base + 2u < n, v3 = n0 + r_base + 3u < n;
     u64 pol = fg_evict_pol();
     float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint4 cur0 = fg_ld_evict4(wr + k_begin, pol);
-    uint4 cur1 = fg_ld_evict4(wr + w_stride + k_begin, pol);
-    uint4 cur2 = fg_ld_evict4(wr + 2ull * w_stride + k_begin, pol);
-    uint4 cur3 = fg_ld_evict4(wr + 3ull * w_stride + k_begin, pol);
+    uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 cur0 = v0 ? fg_ld_evict4(wr + k_begin, pol) : z4;
+    uint4 cur1 = v1 ? fg_ld_evict4(wr + w_stride + k_begin, pol) : z4;
+    uint4 cur2 = v2 ? fg_ld_evict4(wr + 2ull * w_stride + k_begin, pol) : z4;
+    uint4 cur3 = v3 ? fg_ld_evict4(wr + 3ull * w_stride + k_begin, pol) : z4;
     u32 row0 = r0 + g, row1 = r0 + g + 8u;
     for (u32 k0 = k_begin; k0 < k_end; k0 += 256u) {
         if (k0 > k_begin) prim::block_sync();
@@ -243,10 +246,10 @@ static __device__ __forceinline__ void fg_bf16_coal16(
         prim::block_sync();
         if (k0 + 256u < k_end) {
             const u16* wn = wr + k0 + 256u;
-            cur0 = fg_ld_evict4(wn, pol);
-            cur1 = fg_ld_evict4(wn + w_stride, pol);
-            cur2 = fg_ld_evict4(wn + 2ull * w_stride, pol);
-            cur3 = fg_ld_evict4(wn + 3ull * w_stride, pol);
+            cur0 = v0 ? fg_ld_evict4(wn, pol) : z4;
+            cur1 = v1 ? fg_ld_evict4(wn + w_stride, pol) : z4;
+            cur2 = v2 ? fg_ld_evict4(wn + 2ull * w_stride, pol) : z4;
+            cur3 = v3 ? fg_ld_evict4(wn + 3ull * w_stride, pol) : z4;
         }
 #pragma unroll
         for (u32 ki = 0u; ki < 4u; ki++) {
@@ -281,7 +284,7 @@ static __device__ __forceinline__ void fg_bf16_coal16(
 #pragma unroll
     for (u32 hi = 0u; hi < 2u; hi++) {
         u32 tr = tr0 + (hi << 3);
-        if (r0 + tr < m) {
+        if (r0 + tr < m && n0 + col < n) {
             float v = sm.red[0][tr][col] + sm.red[1][tr][col] + sm.red[2][tr][col] +
                       sm.red[3][tr][col];
             u64 off = u64(SPLIT ? (p * m + r0 + tr) : (r0 + tr)) * (SPLIT ? n : o_rs) + n0 + col;

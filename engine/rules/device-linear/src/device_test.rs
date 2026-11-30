@@ -206,6 +206,15 @@ fn fast_mm_selection() {
         mm_entry(&linear(&rows, 36864, 1536), 8, "bf16"),
         Some(("fast_mm_bf16_sk", "tessera_mm_bf16_sk", 2))
     );
+    // N%8 (non-16) with K%256 routes through fg_bf16_coal16 (split-K and non-split).
+    assert_eq!(
+        mm_entry(&linear(&rows, 2304, 24), 8, "bf16"),
+        Some(("fast_mm_bf16_sk", "tessera_mm_bf16_sk", 2))
+    );
+    assert_eq!(
+        mm_entry(&linear(&rows, 256, 24), 8, "bf16"),
+        Some(("fast_mm_bf16", "tessera_mm_bf16_ks2", 2))
+    );
     // Tall bf16 rows and K%16 shapes use bf64 / bf64_sk.
     assert_eq!(
         mm_entry(&linear(&rows, 4304, 1152), 16, "bf16"),

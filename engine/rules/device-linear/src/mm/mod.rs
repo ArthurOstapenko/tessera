@@ -176,8 +176,10 @@ impl MmKind {
                 },
                 m.div_ceil(16),
             ),
-            MmKind::Bf16Split | MmKind::Mxfp8Wide | MmKind::Int4Wide => (n / 16, m.div_ceil(16)),
-            MmKind::Bf16SplitK | MmKind::Int4WideSplit => ((n / 16) * ks, m.div_ceil(16)),
+            MmKind::Bf16Split => (n.div_ceil(16), m.div_ceil(16)),
+            MmKind::Bf16SplitK => (n.div_ceil(16) * ks, m.div_ceil(16)),
+            MmKind::Mxfp8Wide | MmKind::Int4Wide => (n / 16, m.div_ceil(16)),
+            MmKind::Int4WideSplit => ((n / 16) * ks, m.div_ceil(16)),
             MmKind::Bf16Wide => (n.div_ceil(128), m.div_ceil(64)),
             MmKind::Bf16Tall | MmKind::Mxfp8Tall => (n.div_ceil(64), m.div_ceil(64)),
             MmKind::Bf16TallSplit | MmKind::Mxfp8TallSplit => (n.div_ceil(64) * ks, m.div_ceil(64)),
@@ -314,12 +316,13 @@ fn knob(tree: &Tree, rule: &str, name: &str, default: usize) -> usize {
 }
 
 fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
-    let chunks = k / 128;
-    let base = (n / 16) * m.div_ceil(16);
-    if chunks < 4 || base >= 192 {
+    let aligned = n.is_multiple_of(16);
+    let chunks = if aligned { k / 128 } else { k / 256 };
+    let base = n.div_ceil(16) * m.div_ceil(16);
+    if chunks < 2 || base >= 192 {
         return 1;
     }
-    let cap = if base >= 48 { 6 } else { 16 }.min(chunks / 2);
+    let cap = if base >= 48 { 6 } else { 16 }.min(if aligned { chunks / 2 } else { chunks });
     let want = target.div_ceil(base).clamp(1, cap);
     pick_divisor(chunks, want, cap)
 }
@@ -770,12 +773,17 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
     let (kind, ks) = match form.name() {
         "bf16"
             if m <= 32
-                && n.is_multiple_of(16)
+                && (n.is_multiple_of(16) || (n.is_multiple_of(8) && k.is_multiple_of(256)))
                 && k.is_multiple_of(128)
                 && (!n.is_multiple_of(32) || (n / 32) * m.div_ceil(16) < split_groups) =>
         {
             let target = knob(tree, "fast_mm_bf16", "target_groups", 320);
-            let set = set_ks(tree, "fast_mm_bf16_sk", k / 128);
+            let chunks = if n.is_multiple_of(16) {
+                k / 128
+            } else {
+                k / 256
+            };
+            let set = set_ks(tree, "fast_mm_bf16_sk", chunks);
             let ks = set.unwrap_or_else(|| bf16_ks(m, n, k, target));
             (
                 if ks > 1 {

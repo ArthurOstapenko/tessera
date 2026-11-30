@@ -101,6 +101,8 @@ fn cuda_epi_gpu_parity() {
         (256, 512, 1, Act::Tanh, false),
         (2304, 3072, 4, Act::Sigmoid, true),
         (2304, 128, 4, Act::Sigmoid, false),
+        (2304, 24, 8, Act::Sigmoid, false),
+        (256, 24, 8, Act::Sigmoid, false),
         (256, 512, 64, Act::Sigmoid, true),
         (2304, 128, 64, Act::Sigmoid, false),
         (64, 256, 4, Act::Tanh, true),
