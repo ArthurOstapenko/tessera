@@ -47,6 +47,11 @@ run "$work/d"
 run "$work/b" TESSERA_VERSION=1.2.3
 [ "$("$work/b/tesserax")" = pinned ]
 
+# The API lists a draft first, and next skips it.
+printf '%s' '[{"id":2,"author":{"login":"bot","id":9},"tag_name":"v6.6.6","name":"v6.6.6","draft":true,"prerelease":false,"assets":[]},{"id":1,"author":{"login":"bot","id":9},"tag_name":"v1.2.3","name":"v1.2.3","draft":false,"prerelease":true,"assets":[{"name":"SHA256SUMS","state":"uploaded"}]}]' > "$work/api.json"
+run "$work/e" TESSERA_VERSION=next TESSERA_API="file://$work/api.json"
+[ "$("$work/e/tesserax")" = pinned ]
+
 if run "$work/c" TESSERA_VERSION=6.6.6; then
     echo "a wrong checksum did not stop the install" >&2
     exit 1

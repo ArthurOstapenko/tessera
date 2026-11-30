@@ -3,10 +3,12 @@
 # Usage: curl --proto '=https' --tlsv1.2 -LsSf <url>/install.sh | sh
 #
 # TESSERA_VERSION      the release to install, for example 0.4.3.
+#                      `next` is the newest release, prerelease included.
 #                      The default is the latest release.
 # TESSERA_INSTALL_DIR  the directory for the binary.
 #                      The default is ~/.local/bin.
 # TESSERA_RELEASES     the releases URL, for a mirror or a test.
+# TESSERA_API          the releases API URL that `next` reads.
 set -eu
 
 say() {
@@ -49,6 +51,14 @@ fetch() {
     fi
 }
 
+# newest <file>: the tag of the first release in an API reply that is not a draft.
+# The API lists releases newest first, and `tag_name` comes before `draft`.
+newest() {
+    tr ',' '\n' < "$1" | awk '
+        /^[[:space:]{]*"tag_name":/ { tag = $0; sub(/^[^:]*:[[:space:]]*"/, "", tag); sub(/".*/, "", tag) }
+        /^[[:space:]]*"draft":[[:space:]]*false/ && tag != "" { print tag; exit }'
+}
+
 # Prints the SHA-256 of a file in hex.
 sha256() {
     if command -v sha256sum >/dev/null 2>&1; then
@@ -65,18 +75,28 @@ main() {
     version=${TESSERA_VERSION:-}
     dir=${TESSERA_INSTALL_DIR:-$HOME/.local/bin}
 
+    api=${TESSERA_API:-https://api.github.com/repos/kindlingai/tessera/releases}
+
     name=$(platform)
     name=tesserax-$name
-    if [ -n "$version" ]; then
-        from=$releases/download/v${version#v}
-    else
-        from=$releases/latest/download
-    fi
 
     # The temporary directory is in $dir, so the last `mv` is atomic.
     mkdir -p "$dir"
     tmp=$(mktemp -d "$dir/.tesserax.XXXXXX")
     trap 'rm -rf "$tmp"' EXIT
+
+    if [ "$version" = next ]; then
+        fetch "$api" "$tmp/releases" ||
+            fail "cannot read $api to find the newest release. Set TESSERA_VERSION to a version"
+        version=$(newest "$tmp/releases")
+        [ -n "$version" ] || fail "$api lists no published release"
+        say "next is $version"
+    fi
+    if [ -n "$version" ]; then
+        from=$releases/download/v${version#v}
+    else
+        from=$releases/latest/download
+    fi
 
     say "downloading $from/$name"
     fetch "$from/$name" "$tmp/tesserax" ||
