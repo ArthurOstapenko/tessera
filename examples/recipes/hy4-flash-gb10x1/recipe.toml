@@ -1,14 +1,15 @@
-# Hy4-flash exlr8 k4 for 1x GB10 at 4x 1M context.
+# Hy4-flash exlr8 bit350-v3 (BF16 dense, FP8 KV, DFly2) for 1x GB10 at 3x 1M context.
 name = "hy4-flash-gb10x1"
-about = "Hy4-flash exlr8 k4 for 1x GB10 (128 GB) with 4M pooled FP8 KV"
+about = "Hy4-flash exlr8 bit350-v3 (BF16 dense) for 1x GB10 (128 GB) with 3M pooled FP8 KV and DFly2"
 
 [weights]
-path = "weights"
+hf = "bertholomus/Hy4-flash-exlr8-k2-k3-k4@5ebe6f555f0db53dbf654a537fb7645cd33dfc65"
 
 [serve]
 task = "generate"
-manifest = "k4"
+manifest = "bit350-v3"
 max_model_len = 1048576
-slots = 4
+slots = 3
 kv_dtype = "fp8"
-kv_cache_tokens = 4194304
+kv_cache_tokens = 3145728
+mtp = 5

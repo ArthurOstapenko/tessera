@@ -38,13 +38,15 @@ fn glm53_gb10x4_reads() {
 
 #[test]
 fn hy4_flash_recipes_read() {
-    for (name, slots, pool, extra) in [
-        ("hy4-flash-pro6000", "4", "1048576", &[][..]),
-        ("hy4-flash-gb10x1", "4", "4194304", &[][..]),
+    let pin = "bertholomus/Hy4-flash-exlr8-k2-k3-k4@5ebe6f555f0db53dbf654a537fb7645cd33dfc65";
+    for (name, manifest, slots, pool, extra) in [
+        ("hy4-flash-pro6000", "bit350-v3", "1", "1048576", &[][..]),
+        ("hy4-flash-gb10x1", "bit350-v3", "3", "3145728", &[][..]),
         (
             "hy4-flash-gb10x2",
-            "8",
-            "8388608",
+            "k4",
+            "6",
+            "6291456",
             &[("--moe", Some("tp")), ("--sums", Some("arx"))][..],
         ),
     ] {
@@ -53,14 +55,16 @@ fn hy4_flash_recipes_read() {
             .join(name);
         let recipe = Recipe::read(&dir).unwrap();
         assert_eq!(recipe.name, name);
+        assert_eq!(recipe.weights.hf.as_deref(), Some(pin));
         let flags = recipe.flags();
         let mut want = vec![
             ("--task", Some("generate")),
-            ("--manifest", Some("k4")),
+            ("--manifest", Some(manifest)),
             ("--max-model-len", Some("1048576")),
             ("--slots", Some(slots)),
             ("--kv-dtype", Some("fp8")),
             ("--kv-cache-tokens", Some(pool)),
+            ("--mtp", Some("5")),
         ];
         want.extend_from_slice(extra);
         for (f, v) in want {

@@ -1,16 +1,17 @@
-# Hy4-flash exlr8 k4 across 2x GB10 at 8x 1M context.
+# Hy4-flash exlr8 k4 (BF16 dense, FP8 KV, DFly2) across 2x GB10 at 6x 1M context.
 name = "hy4-flash-gb10x2"
-about = "Hy4-flash exlr8 k4 for 2x GB10 TP=2 with 8M pooled FP8 KV"
+about = "Hy4-flash exlr8 k4 (BF16 dense) for 2x GB10 TP=2 with 6M pooled FP8 KV and DFly2"
 
 [weights]
-path = "weights"
+hf = "bertholomus/Hy4-flash-exlr8-k2-k3-k4@5ebe6f555f0db53dbf654a537fb7645cd33dfc65"
 
 [serve]
 task = "generate"
 manifest = "k4"
 max_model_len = 1048576
-slots = 8
+slots = 6
 kv_dtype = "fp8"
-kv_cache_tokens = 8388608
+kv_cache_tokens = 6291456
 moe = "tp"
 sums = "arx"
+mtp = 5
