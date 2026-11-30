@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.4.17](https://github.com/kindlingai/tessera/compare/v0.4.16...v0.4.17) (2026-11-30)
+
+
+### Features
+
+* **hy4:** ship HF-pinned v3 best-default recipes with DFly2 mtp=5 ([#1391](https://github.com/kindlingai/tessera/issues/1391)) ([c259489](https://github.com/kindlingai/tessera/commit/c259489888a1a166b437f5f18d943708907e31a6))
+* **kv:** support INT4 MLA KV latent (--kv-dtype int4) ([#1381](https://github.com/kindlingai/tessera/issues/1381)) ([cc71c68](https://github.com/kindlingai/tessera/commit/cc71c68cc17555516a57675c0608a2df4f3c19e7))
+* **lower:** write the cover search to TESSERA_LOWER_REPORT ([#1400](https://github.com/kindlingai/tessera/issues/1400)) ([539a39a](https://github.com/kindlingai/tessera/commit/539a39a70e8d787c9a010380a8c12a0c08e38013))
+* **serve:** add OpenAI /v1/responses endpoint with pluggable store ([#1392](https://github.com/kindlingai/tessera/issues/1392)) ([c5752a3](https://github.com/kindlingai/tessera/commit/c5752a3e5124dd29cd3be1071013ff4e791de824))
+
+
+### Bug Fixes
+
+* **gpukit:** find HIP in ROCm core folders and name each GPU load error ([#1399](https://github.com/kindlingai/tessera/issues/1399)) ([28c35eb](https://github.com/kindlingai/tessera/commit/28c35eb4e1a079d21b1006eaf5fe7c214f941bdd))
+* **npm:** refuse a platform package of another version ([#1385](https://github.com/kindlingai/tessera/issues/1385)) ([a59483b](https://github.com/kindlingai/tessera/commit/a59483b9556b893e5532362241b80cc4cc18e0c7))
+
+
+### Performance
+
+* **cuda-rocm-kernels:** 8-row double-buffered coalesced cuda_gate_mm_norm ([#1360](https://github.com/kindlingai/tessera/issues/1360)) ([9c86520](https://github.com/kindlingai/tessera/commit/9c86520da0699fb4a99eb37da500e7902385484f))
+* **cuda:** evict streaming bf16 and trellis weights and guard NT=8 tiles ([#1390](https://github.com/kindlingai/tessera/issues/1390)) ([55fb938](https://github.com/kindlingai/tessera/commit/55fb938ecd324efe34f4e23c512cd9e87031c920))
+* **device-linear:** add pre-quantized 64x64 s512 MXFP8 kernels for M=2..64 ([#1382](https://github.com/kindlingai/tessera/issues/1382)) ([261df09](https://github.com/kindlingai/tessera/commit/261df095140b83f7048ed22184d39e3b2a9c5bab))
+* **device-linear:** avoid O(N^2) reader scans in find_multi_group ([#1395](https://github.com/kindlingai/tessera/issues/1395)) ([d20f4df](https://github.com/kindlingai/tessera/commit/d20f4df348bb6e88327acbe61b54f97dfbcea095))
+* **device-linear:** evict streaming int4_r64 weights from L2 ([#1398](https://github.com/kindlingai/tessera/issues/1398)) ([b1b1e66](https://github.com/kindlingai/tessera/commit/b1b1e665450e3b6506ab9d61b9b30c6ccc7e43cd))
+* **glm53-moe:** use TC router from M=7 and skip empty row tiles ([#1394](https://github.com/kindlingai/tessera/issues/1394)) ([674cb78](https://github.com/kindlingai/tessera/commit/674cb78cbaac7f8b96eaa9e7c90da0d739a47d71))
+* **linear:** cache loop-trip ops and speed up propose and load_key ([#1401](https://github.com/kindlingai/tessera/issues/1401)) ([d224f10](https://github.com/kindlingai/tessera/commit/d224f104d1ae478083df7353c9f094823a2ea78d))
+* **lower:** cut allocations and redundant lookups in select ([#1384](https://github.com/kindlingai/tessera/issues/1384)) ([802b925](https://github.com/kindlingai/tessera/commit/802b925fa47ee66f3d46fb85481aa09af71e864a))
+* **speculate:** maximize harmonic mean throughput in batch adaptive allocator ([#1393](https://github.com/kindlingai/tessera/issues/1393)) ([ed1c043](https://github.com/kindlingai/tessera/commit/ed1c04306812766c3ed62366fc889cf96d1ccfec))
+
 ## [0.4.16](https://github.com/kindlingai/tessera/compare/v0.4.15...v0.4.16) (2026-11-30)
 
 
