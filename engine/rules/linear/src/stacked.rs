@@ -1,9 +1,18 @@
 //! Products with blocks of a stored matrix, read in place.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Order, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
-use tessera_lower::{Draft, Kernel, Load, Needs, Source, T, Term, Tree, knob};
+use tessera_lower::{Draft, Kernel, Load, Needs, Ops, Source, T, Term, Tree, knob};
+
+type StackedTripKey = (&'static str, &'static str, &'static str, u32, u32);
+
+thread_local! {
+    /// Cached loop-trip ops per stacked kernel variant.
+    static STACKED_TRIPS: RefCell<HashMap<StackedTripKey, Ops>> = RefCell::new(HashMap::new());
+}
 
 /// Elements one wide load brings per lane.
 const WIDE: u32 = 4;
@@ -167,7 +176,19 @@ fn stacked_load(k: &Stacked, _: usize) -> Option<Load> {
     let products = k.len / k.n;
     let x_elem = k.x_form.bytes(1);
     let y_elem = k.out_form.bytes(1);
-    let mut trip = stacked_ir(k.x_form, k.form, k.out_form, k.mode, k.ahead).trip();
+    let key = (
+        k.x_form.name(),
+        k.form.name(),
+        k.out_form.name(),
+        k.mode,
+        k.ahead,
+    );
+    let mut trip = STACKED_TRIPS.with(|cache| {
+        *cache
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| stacked_ir(k.x_form, k.form, k.out_form, k.mode, k.ahead).trip())
+    });
     if k.mode != MODE_LANES {
         // Threads on columns of one row share its x.
         let shared = (x_elem * width) as f64 * (1.0 - 1.0 / k.n.min(LANES) as f64);

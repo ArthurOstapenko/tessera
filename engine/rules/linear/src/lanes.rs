@@ -97,6 +97,16 @@ pub(crate) struct Lanes {
 }
 
 impl Lanes {
+    /// Variant key shared by IR and loop-trip caches.
+    fn variant(&self) -> Variant {
+        self.product.variant(
+            "lanes",
+            self.product.m,
+            self.rows_cap as u8,
+            self.ahead as usize,
+        )
+    }
+
     /// The kernel with the chain's operands and its stores added.
     fn tree(&self) -> Body {
         let Product {
@@ -111,16 +121,7 @@ impl Lanes {
         let (rows_cap, ahead) = (self.rows_cap, self.ahead);
         let build =
             || linear_ir::<WIDE>(m, rows_cap, ahead, x_form, form, out_form, gap, per, span);
-        let key: Variant = (
-            "lanes",
-            m,
-            x_form.name(),
-            form.name(),
-            out_form.name(),
-            rows_cap as u8,
-            ahead as usize,
-        );
-        let mut body = self.product.tree(key, build);
+        let mut body = self.product.tree(self.variant(), build);
         body.stmts
             .push(self.product.rows("r", "s", Expr::var("col")));
         body
@@ -142,7 +143,7 @@ fn lanes_load(k: &Lanes, _: usize) -> Option<Load> {
         threads: n * LANES,
         group: 256,
         trips: depth.div_ceil(LANES * WIDE as usize * loads) as f64,
-        trip: k.tree().trip(),
+        trip: k.product.trip(k.variant(), || k.tree()),
         reads: k.product.read_bytes(),
         written: out_form.bytes(m * n) as f64,
         flight: (bytes * k.ahead as usize) as f64,
@@ -157,13 +158,12 @@ fn lanes_launches(k: &Lanes, step: &Step) -> Vec<Launch> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (product, reads) = Product::find(tree, at)?;
     let max_rows = tree.knobs.get("lanes", "max_rows").unwrap_or(ROWS);
-    // Wide loads need whole groups of four, pairs whole spans.
-    let span = (2 * product.form.pairs()).max(WIDE as usize);
-    if product.picked.is_some() || product.m > max_rows || !product.k.is_multiple_of(span) {
-        return None;
-    }
+    let (product, reads) = Product::find_if(tree, at, |m| {
+        // Wide loads need whole groups of four, pairs whole spans.
+        let span = (2 * m.form.pairs()).max(WIDE as usize);
+        m.picked.is_none() && m.m <= max_rows && m.k.is_multiple_of(span)
+    })?;
     let gap = product.form.pairs() as u32;
     let default_ahead = match (gap, product.form.heavy()) {
         (0, true) => 1,

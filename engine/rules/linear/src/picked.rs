@@ -70,6 +70,11 @@ impl Picked {
         self.product.picked.expect("a picked product")
     }
 
+    /// Variant key shared by IR and loop-trip caches.
+    fn variant(&self) -> Variant {
+        self.product.variant("picked", 0, 0, 0)
+    }
+
     /// The kernel with the chain's operands and its store added.
     fn tree(&self) -> Body {
         let Product {
@@ -78,16 +83,9 @@ impl Picked {
             out_form,
             ..
         } = self.product;
-        let key: Variant = (
-            "picked",
-            0,
-            x_form.name(),
-            form.name(),
-            out_form.name(),
-            0,
-            0,
-        );
-        let mut body = self.product.tree(key, || picked_ir(x_form, form, out_form));
+        let mut body = self
+            .product
+            .tree(self.variant(), || picked_ir(x_form, form, out_form));
         let gid = Expr::Call(Intrinsic::Gid, Vec::new());
         let at = Expr::cast(Ty::U64, gid);
         let sum = Expr::index(Expr::var("sums"), Expr::Int(0));
@@ -119,7 +117,7 @@ fn picked_load(k: &Picked, _: usize) -> Option<Load> {
         threads: m * n,
         group: 256,
         trips: depth as f64,
-        trip: k.tree().trip(),
+        trip: k.product.trip(k.variant(), || k.tree()),
         reads,
         written: out_form.bytes(m * n) as f64,
         flight: 64.0,
@@ -145,8 +143,7 @@ fn picked_launches(k: &Picked, step: &Step) -> Vec<Launch> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (product, reads) = Product::find(tree, at)?;
-    product.picked?;
+    let (product, reads) = Product::find_if(tree, at, |m| m.picked.is_some())?;
     let len = product.outputs();
     Some(vec![Draft::new(Picked { product }, reads, len)])
 }

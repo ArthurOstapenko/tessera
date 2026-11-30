@@ -2,14 +2,56 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use tessera_codegen::ir::{BinOp, Body, Expr, Stmt, Ty};
 use tessera_codegen::{Dialect, hash};
+use tessera_graph::{Op, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::kernels::{add_operand_forms, finish, hash_stages};
 use tessera_lower::sites;
 use tessera_lower::sites::{After, Near, Picked};
-use tessera_lower::{Launch, Read, Shape, Source, Step, T, Tree};
+use tessera_lower::{Launch, Ops, Read, Shape, Source, Step, T, Term, Tree};
+
+/// Fast non-cryptographic 64-bit FNV-1a hasher for cost keys.
+struct FnvHasher(u64);
+
+impl FnvHasher {
+    fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+
+    #[inline]
+    fn mix(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x100000001b3);
+    }
+}
+
+impl Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.mix(b as u64));
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
 
 /// Kernel, schedule, operands, flags, and extra tag.
 pub type Variant = (
@@ -22,9 +64,68 @@ pub type Variant = (
     usize,
 );
 
+/// Cached trip entry for exact collision-free lookup.
+struct TripEntry {
+    picked: bool,
+    near: bool,
+    other_forms: Vec<&'static str>,
+    after: After,
+    ops: Ops,
+}
+
 thread_local! {
     /// Each kernel per variant, built once.
     static TREES: RefCell<HashMap<Variant, Body>> = RefCell::new(HashMap::new());
+    /// Each kernel's loop-trip ops, keyed by variant and chain.
+    static TRIPS: RefCell<HashMap<(Variant, u64), Vec<TripEntry>>> = RefCell::new(HashMap::new());
+}
+
+/// Zero-allocation pre-check for nodes that can finish a matmul.
+fn may_finish_matmul(tree: &Tree, at: T) -> bool {
+    let node = tree.node(at);
+    if node.term == Term::Op(Op::Matmul) {
+        return true;
+    }
+    if !matches!(node.term, Term::Stage(_)) {
+        return false;
+    }
+    // Walk a superset of elementwise chain predecessors without allocating.
+    let mut stack = [at; 16];
+    let mut top = 1usize;
+    let mut steps = 0usize;
+    while top > 0 {
+        top -= 1;
+        let cur = stack[top];
+        steps += 1;
+        if steps > 32 {
+            return true;
+        }
+        let n = tree.node(cur);
+        let commutes = matches!(n.term, Term::Stage(Stage::Add | Stage::Mul));
+        for (i, &arg) in n.args.iter().enumerate() {
+            if tree.root(arg) {
+                continue;
+            }
+            let a = tree.node(arg);
+            if a.term == Term::Op(Op::Matmul) {
+                return true;
+            }
+            let follow = matches!(a.term, Term::Stage(_))
+                && (i == 0
+                    || (i == 1
+                        && commutes
+                        && arg != n.args[0]
+                        && tree.elements(arg) == tree.elements(cur)));
+            if follow {
+                if top == stack.len() {
+                    return true;
+                }
+                stack[top] = arg;
+                top += 1;
+            }
+        }
+    }
+    false
 }
 
 /// `x[m, k]` times `w[n, k]` transposed, then `after`.
@@ -54,7 +155,22 @@ pub fn place(row: Expr, col: Expr) -> Expr {
 impl Product {
     /// The finished matmul at `at`, with its reads.
     pub fn find(tree: &Tree, at: T) -> Option<(Self, Vec<Read>)> {
+        Self::find_if(tree, at, |_| true)
+    }
+
+    /// The finished matmul at `at` when `keep` accepts it.
+    pub(crate) fn find_if(
+        tree: &Tree,
+        at: T,
+        keep: impl FnOnce(&sites::Matmul) -> bool,
+    ) -> Option<(Self, Vec<Read>)> {
+        if !may_finish_matmul(tree, at) {
+            return None;
+        }
         let site: sites::Finished = tree.site(at)?;
+        if !keep(&site.product) {
+            return None;
+        }
         let sites::Matmul {
             x,
             m,
@@ -74,7 +190,7 @@ impl Product {
             };
             other_forms.push(form);
         }
-        let after = site.after.clone();
+        let reads = site.reads();
         Some((
             Self {
                 m,
@@ -84,12 +200,31 @@ impl Product {
                 x_form,
                 out_form,
                 other_forms,
-                after,
+                after: site.after,
                 picked,
                 near: None,
             },
-            site.reads(),
+            reads,
         ))
+    }
+
+    /// Key identifying this product's compiled IR variant.
+    pub(crate) fn variant(
+        &self,
+        kind: &'static str,
+        rows: usize,
+        flags: u8,
+        extra: usize,
+    ) -> Variant {
+        (
+            kind,
+            rows,
+            self.x_form.name(),
+            self.form.name(),
+            self.out_form.name(),
+            flags,
+            extra,
+        )
     }
 
     /// The kernel for `key`, with the chain's operands added.
@@ -99,6 +234,47 @@ impl Product {
         let at = 2 + usize::from(self.picked.is_some()) + usize::from(self.near.is_some());
         add_operand_forms(&mut body, at, &self.other_forms);
         body
+    }
+
+    /// Cached loop-trip ops for `key` and this finishing chain.
+    pub(crate) fn trip(&self, key: Variant, build: impl FnOnce() -> Body) -> Ops {
+        let (picked, near) = (self.picked.is_some(), self.near.is_some());
+        let mut h = FnvHasher::new();
+        (picked, near).hash(&mut h);
+        self.other_forms.len().hash(&mut h);
+        for form in &self.other_forms {
+            form.name().hash(&mut h);
+        }
+        self.after.sum.hash(&mut h);
+        hash_stages(&self.after.stages, &mut h);
+        let chain_key = (key, h.finish());
+        TRIPS.with(|cache| {
+            let mut map = cache.borrow_mut();
+            let bucket = map.entry(chain_key).or_default();
+            for entry in bucket.iter() {
+                if entry.picked == picked
+                    && entry.near == near
+                    && entry.other_forms.len() == self.other_forms.len()
+                    && entry
+                        .other_forms
+                        .iter()
+                        .zip(&self.other_forms)
+                        .all(|(a, b)| *a == b.name())
+                    && entry.after == self.after
+                {
+                    return entry.ops;
+                }
+            }
+            let ops = build().trip();
+            bucket.push(TripEntry {
+                picked,
+                near,
+                other_forms: self.other_forms.iter().map(|f| f.name()).collect(),
+                after: self.after.clone(),
+                ops,
+            });
+            ops
+        })
     }
 
     /// Each row's sum through the stages, into its place.
@@ -138,30 +314,35 @@ impl Product {
         (self.m * self.n * self.k) as f64
     }
 
-    /// Hash of every product field affecting `load()`.
-    pub fn load_key(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        (self.m, self.n, self.k).hash(&mut h);
-        self.form.name().hash(&mut h);
-        self.x_form.name().hash(&mut h);
-        self.out_form.name().hash(&mut h);
-        self.other_forms.len().hash(&mut h);
+    /// Hashes every product field affecting `load()` into `h`.
+    fn hash_load(&self, h: &mut FnvHasher) {
+        (self.m, self.n, self.k).hash(h);
+        self.form.name().hash(h);
+        self.x_form.name().hash(h);
+        self.out_form.name().hash(h);
+        self.other_forms.len().hash(h);
         for form in &self.other_forms {
-            form.name().hash(&mut h);
+            form.name().hash(h);
         }
-        self.after.sum.hash(&mut h);
-        hash_stages(&self.after.stages, &mut h);
+        self.after.sum.hash(h);
+        hash_stages(&self.after.stages, h);
         self.picked
             .map(|p| (p.count, p.stride, p.offset, p.repeat, p.first))
-            .hash(&mut h);
-        self.near.map(|n| (n.pixels, n.cin, n.taps)).hash(&mut h);
+            .hash(h);
+        self.near.map(|n| (n.pixels, n.cin, n.taps)).hash(h);
+    }
+
+    /// Hash of every product field affecting `load()`.
+    pub fn load_key(&self) -> u64 {
+        let mut h = FnvHasher::new();
+        self.hash_load(&mut h);
         h.finish()
     }
 
     /// Combines the product load key with kernel-specific fields.
     pub fn key_with(&self, extra: impl Hash) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.load_key().hash(&mut h);
+        let mut h = FnvHasher::new();
+        self.hash_load(&mut h);
         extra.hash(&mut h);
         h.finish()
     }

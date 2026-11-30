@@ -64,6 +64,12 @@ fn thin(
 }
 
 impl Thin {
+    /// Variant key shared by IR and loop-trip caches.
+    fn variant(&self) -> Variant {
+        self.product
+            .variant("thin", self.product.m, 0, self.rows_cap)
+    }
+
     /// The kernel with the chain's operands and its stores added.
     fn tree(&self) -> Body {
         let Product {
@@ -74,18 +80,9 @@ impl Thin {
             ..
         } = self.product;
         let rows_cap = self.rows_cap;
-        let key: Variant = (
-            "thin",
-            m,
-            x_form.name(),
-            form.name(),
-            out_form.name(),
-            0,
-            rows_cap,
-        );
-        let mut body = self
-            .product
-            .tree(key, || thin_ir(m, rows_cap, x_form, form, out_form));
+        let mut body = self.product.tree(self.variant(), || {
+            thin_ir(m, rows_cap, x_form, form, out_form)
+        });
         let gid = Expr::Call(Intrinsic::Gid, Vec::new());
         body.stmts.push(self.product.rows("row", "sums", gid));
         body
@@ -105,7 +102,7 @@ fn thin_load(k: &Thin, _: usize) -> Option<Load> {
         threads: n,
         group: 256,
         trips: depth as f64,
-        trip: k.tree().trip(),
+        trip: k.product.trip(k.variant(), || k.tree()),
         reads: k.product.read_bytes(),
         written: out_form.bytes(m * n) as f64,
         flight: 64.0,
@@ -120,11 +117,8 @@ fn thin_launches(k: &Thin, step: &Step) -> Vec<Launch> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (product, reads) = Product::find(tree, at)?;
     let max_rows = tree.knobs.get("thin", "max_rows").unwrap_or(THIN_ROWS);
-    if product.picked.is_some() || product.m > max_rows {
-        return None;
-    }
+    let (product, reads) = Product::find_if(tree, at, |m| m.picked.is_none() && m.m <= max_rows)?;
     let len = product.outputs();
     let rows_cap = product.m.max(THIN_ROWS);
     Some(vec![Draft::new(Thin { product, rows_cap }, reads, len)])

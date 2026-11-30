@@ -1,11 +1,19 @@
 //! A rotated matmul for few rows, in one launch.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_kernels::{BLOCK, spin, spin_inline};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Rotated;
-use tessera_lower::{Draft, Kernel, Load, Needs, Shape, Source, T, Tree, knob};
+use tessera_lower::{Draft, Kernel, Load, Needs, Ops, Shape, Source, T, Tree, knob};
+
+thread_local! {
+    /// Cached loop-trip ops per turned kernel variant.
+    static TURNED_TRIPS: RefCell<HashMap<(usize, usize, &'static str), Ops>> =
+        RefCell::new(HashMap::new());
+}
 
 /// Its row limit: each thread keeps one sum per row.
 const ROWS: usize = 8;
@@ -146,7 +154,12 @@ fn turned_load(t: &Turned, _: usize) -> Option<Load> {
         threads: n,
         group: BLOCK as usize,
         trips: (k / SPAN as usize) as f64,
-        trip: turned_ir(m, rows_cap, form).trip(),
+        trip: TURNED_TRIPS.with(|cache| {
+            *cache
+                .borrow_mut()
+                .entry((m, rows_cap, form.name()))
+                .or_insert_with(|| turned_ir(m, rows_cap, form).trip())
+        }),
         reads: vec![
             4.0 * (m * k) as f64 * groups,
             form.bytes(n * k) as f64,

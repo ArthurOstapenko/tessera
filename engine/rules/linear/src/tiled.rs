@@ -482,8 +482,6 @@ tiled_kernel!(
     load_key = self.product.key_with((
         self.schedule.block,
         self.schedule.simds,
-        self.schedule.name,
-        self.schedule.near,
         self.parts,
         self.band,
     )),
@@ -521,6 +519,34 @@ impl Tiled {
         (self.product.m.div_ceil(bm), self.product.n.div_ceil(bn))
     }
 
+    /// Variant key shared by IR and loop-trip caches.
+    fn variant(&self) -> Variant {
+        let Product {
+            m,
+            n,
+            k,
+            x_form,
+            form,
+            ..
+        } = self.product;
+        let wide = k.is_multiple_of(WIDE as usize);
+        let near = self.product.near.is_some();
+        let direct_x = self.parts == 1 && bf16_fits(x_form, m * k);
+        let direct_w = bf16_fits(form, n * k);
+        let kind = match (near, self.parts) {
+            (true, _) => "tiled_near",
+            (false, 0) => "tiled",
+            (false, 1) => "tiled_bf16",
+            _ => "tiled_parts",
+        };
+        let flags = u8::from(wide)
+            | (u8::from(direct_x) << 1)
+            | (u8::from(direct_w) << 2)
+            | ((self.parts as u8) << 3);
+        self.product
+            .variant(kind, self.at(), flags, self.band as usize)
+    }
+
     /// The kernel with the chain's operands and its stores added.
     fn tree(&self) -> Body {
         let Product {
@@ -555,26 +581,7 @@ impl Tiled {
                 ),
             }
         };
-        let kind = match (near, self.parts) {
-            (true, _) => "tiled_near",
-            (false, 0) => "tiled",
-            (false, 1) => "tiled_bf16",
-            _ => "tiled_parts",
-        };
-        let flags = u8::from(wide)
-            | (u8::from(direct_x) << 1)
-            | (u8::from(direct_w) << 2)
-            | ((self.parts as u8) << 3);
-        let key: Variant = (
-            kind,
-            self.at(),
-            x_form.name(),
-            form.name(),
-            out_form.name(),
-            flags,
-            self.band as usize,
-        );
-        let mut body = self.product.tree(key, build);
+        let mut body = self.product.tree(self.variant(), build);
         body.stmts.push(self.stores());
         body
     }
@@ -664,7 +671,7 @@ fn tiled_load(t: &Tiled, _: usize) -> Option<Load> {
         threads: gm * gn * t.schedule.threads(),
         group: t.schedule.threads(),
         trips: (k.div_ceil(bk)) as f64,
-        trip: t.tree().trip(),
+        trip: t.product.trip(t.variant(), || t.tree()),
         reads,
         written: out_form.bytes(m * n) as f64,
         flight: 16.0,
@@ -711,10 +718,7 @@ fn tiled_needs(schedule: &Schedule, parts: u32) -> Needs {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (product, reads) = Product::find(tree, at)?;
-    if product.picked.is_some() {
-        return None;
-    }
+    let (product, reads) = Product::find_if(tree, at, |m| m.picked.is_none())?;
     let band = tree.knobs.get("tiled", "band").map_or(BAND, |v| v as u32);
     let block_m = tree.knobs.get("tiled", "block_m");
     let block_n = tree.knobs.get("tiled", "block_n");
@@ -729,12 +733,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             parts: 0,
             band,
         };
-        Draft::new(tiled, reads.to_vec(), product.outputs()).choice(choice)
+        Draft::new(tiled, reads.iter().copied(), product.outputs()).choice(choice)
     };
-    let mut drafts: Vec<Draft> = (SCHEDULES.iter().enumerate())
-        .filter(|(_, s)| matches_block(s))
-        .map(|c| draft(&product, &reads, c))
-        .collect();
+    let mut drafts = Vec::with_capacity(SCHEDULES.len() + PARTS.len() + BF16.len());
+    drafts.extend(
+        SCHEDULES
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches_block(s))
+            .map(|c| draft(&product, &reads, c)),
+    );
     let direct_x = bf16_fits(product.x_form, product.m * product.k);
     let direct_w = bf16_fits(product.form, product.n * product.k);
     // bf16 weights multiply as stored, against `x` split exactly.
@@ -750,7 +758,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 band,
             };
             let choice = 2 * SCHEDULES.len() + i;
-            drafts.push(Draft::new(tiled, reads.to_vec(), product.outputs()).choice(choice));
+            drafts.push(Draft::new(tiled, reads.iter().copied(), product.outputs()).choice(choice));
         }
     }
     // One-pass bf16 tiles when precision allows or both are bf16.
@@ -771,7 +779,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 parts: 1,
                 band,
             };
-            drafts.push(Draft::new(tiled, reads.to_vec(), product.outputs()).choice(base + i));
+            drafts
+                .push(Draft::new(tiled, reads.iter().copied(), product.outputs()).choice(base + i));
         }
     }
     // Neighbours gathered while staged: the nine-fold input is never made.

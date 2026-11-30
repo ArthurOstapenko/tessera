@@ -5,6 +5,8 @@ pub mod io;
 mod lanes;
 mod picked;
 mod product;
+#[cfg(test)]
+mod product_test;
 mod site;
 mod stacked;
 mod thin;
