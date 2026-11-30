@@ -24,6 +24,9 @@ mod mode_test;
 mod wire;
 pub(crate) use wire::{RoundHost, drive_follow, drive_step};
 
+/// Prompt snapshot length and peak rows of a kept tail.
+pub(crate) type Snap = (Option<usize>, usize);
+
 /// Shared target, slot pool, and prefix state for batched decoders.
 pub(crate) struct BatchCore<'a> {
     pub(crate) target: &'a mut dyn Hooks,
@@ -46,11 +49,12 @@ impl<'a> BatchCore<'a> {
         if paged && let Some(lanes) = target.lanes_mut() {
             lanes.reset();
         }
+        let slack = target.exact_tail_slack();
         let kept = paged
             .then(|| {
                 target
                     .lanes()
-                    .map(|l| Kept::paged(slots, max_ctx, l.pages(), l.page))
+                    .map(|l| Kept::paged(slots, max_ctx, l.pages(), l.page).with_slack(slack))
             })
             .flatten();
         let free = if kept.is_some() {
@@ -75,7 +79,8 @@ impl<'a> BatchCore<'a> {
             return false;
         }
         if self.kept.is_none() {
-            self.kept = Some(Kept::new(slots, self.max_ctx));
+            let slack = self.target.exact_tail_slack();
+            self.kept = Some(Kept::new(slots, self.max_ctx).with_slack(slack));
             self.free.clear();
         }
         true
@@ -95,22 +100,23 @@ impl<'a> BatchCore<'a> {
             .restore_kv(self.kept.as_mut(), slot, tokens, skip, false)
     }
 
-    pub(crate) fn retire(&mut self, slot: u32, mut history: Vec<u32>, exact: bool) {
+    /// Frees `slot`, or keeps its tail when `exact` is set.
+    pub(crate) fn retire(&mut self, slot: u32, mut history: Vec<u32>, exact: Option<Snap>) {
         let cut = self.target.slot_visual_cut(slot, history.len());
-        if exact && cut < history.len() {
+        if exact.is_some() && cut < history.len() {
             history.clear();
         } else {
             history.truncate(cut);
         }
         self.target.clear_slot_visual_local(slot);
-        if !exact && !self.target.stateful() {
+        if exact.is_none() && !self.target.stateful() {
             self.target
                 .spill_kv(self.kept.as_ref(), slot, &history, false);
         }
-        match &mut self.kept {
-            Some(kept) if exact => kept.finish_exact(slot, history),
-            Some(kept) => kept.finish(slot, history),
-            None => self.free.push(slot),
+        match (&mut self.kept, exact) {
+            (Some(kept), Some((snap, peak))) => kept.finish_exact_prompt(slot, history, snap, peak),
+            (Some(kept), None) => kept.finish(slot, history),
+            (None, _) => self.free.push(slot),
         }
     }
 
@@ -136,13 +142,13 @@ impl<'a> BatchCore<'a> {
     }
 
     /// Picks a slot for the front waiting request.
-    pub(crate) fn admit_front(
+    pub(crate) fn admit_front<T: Default>(
         &mut self,
         (gated, busy, charge): (bool, bool, bool),
-        pick: impl FnOnce(&mut Kept, &Request) -> Option<(u32, usize)>,
-    ) -> Option<(u32, usize)> {
+        pick: impl FnOnce(&mut Kept, &Request) -> Option<(u32, T)>,
+    ) -> Option<(u32, T)> {
         let Some(kept) = &mut self.kept else {
-            return self.free.pop().map(|slot| (slot, 0));
+            return self.free.pop().map(|slot| (slot, T::default()));
         };
         let (front, _) = self.waiting.front()?;
         let extra = if charge { front.tokens.len() } else { 0 };
@@ -618,9 +624,9 @@ impl BatchMtp<'_> {
     pub(crate) fn retire_slot(&mut self, slot: u32, mut history: Vec<u32>, mtp_valid: usize) {
         if self.can_reuse() {
             history.truncate(mtp_valid.min(self.core.max_ctx));
-            self.core.retire(slot, history, false);
+            self.core.retire(slot, history, None);
         } else {
-            self.core.retire(slot, Vec::new(), false);
+            self.core.retire(slot, Vec::new(), None);
         }
         self.maybe_shrink_kv_pool();
     }

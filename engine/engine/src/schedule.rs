@@ -28,6 +28,10 @@ pub struct Seq {
     sink: Sink,
     /// Tokens fed: the prompt, then each answer token.
     fed: usize,
+    /// Prompt length in tokens, before any generated tokens.
+    prompt_len: usize,
+    /// Prompt length where recurrent state was saved, if any.
+    prompt_snap: Option<usize>,
     /// The tokens of the fed rows.
     history: Vec<u32>,
     /// Tokens to feed: the prompt, then picked and forced tokens.
@@ -198,6 +202,11 @@ impl Engine {
     /// Whether finished slots can adopt an exact tail in place.
     pub fn exact_tail_reusable(&self) -> bool {
         self.stateful && self.ple.is_none()
+    }
+
+    /// Saves (`save`) or restores `slot`'s recurrent kept state.
+    pub fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
+        Ok(self.runner.copy_state(slot, save)?)
     }
 }
 
@@ -429,10 +438,11 @@ impl<'a> Batch<'a> {
 
     fn init_kept(&mut self) {
         let (slots, context) = (self.engine.slots, self.engine.context);
-        self.kept = Some(match &self.engine.lanes {
+        let kept = match &self.engine.lanes {
             Some(lanes) => Kept::paged(slots, context, lanes.pages(), lanes.page),
             None => Kept::new(slots, context),
-        });
+        };
+        self.kept = Some(kept.with_slack(self.engine.ring_slack));
     }
 
     fn exact_reuse(&self) -> bool {
@@ -513,8 +523,8 @@ impl<'a> Batch<'a> {
         }
     }
 
-    /// Slot, kept rows, and limit for next answer.
-    fn place(&mut self) -> Option<(u32, usize, usize)> {
+    /// Slot, kept rows, limit and snapshot restore for next answer.
+    fn place(&mut self) -> Option<(u32, usize, usize, bool)> {
         let front_len = self.waiting.front()?.0.tokens.len();
         if let Some(need) = self
             .kept
@@ -532,12 +542,22 @@ impl<'a> Batch<'a> {
         } else {
             fed.unwrap_or(request.tokens.len() - 1)
         };
-        let (slot, skip) = match &mut self.kept {
-            Some(kept) if exact => kept.admit_exact(&request.tokens, limit)?,
-            Some(kept) => kept.admit(&request.tokens, limit)?,
-            None => (self.free.pop()?, 0),
+        let (slot, skip, restored) = match &mut self.kept {
+            Some(kept) if exact => kept.admit_exact_snap(&request.tokens, limit)?,
+            Some(kept) => kept
+                .admit(&request.tokens, limit)
+                .map(|(s, k)| (s, k, false))?,
+            None => (self.free.pop()?, 0, false),
         };
-        Some((slot, skip, limit))
+        Some((slot, skip, limit, restored))
+    }
+
+    /// Restores `slot`'s prompt-boundary state when the match needs it.
+    fn restore_state(&mut self, slot: u32, restored: bool) -> Result<(), Error> {
+        if restored && !self.engine.copy_state(slot, false)? {
+            return Err(Error::RowPlace);
+        }
+        Ok(())
     }
 
     /// Restores extra prefix pages from the KV store past `skip`.
@@ -567,16 +587,18 @@ impl<'a> Batch<'a> {
                 false => tokens.len().saturating_sub(1),
             };
             let placed = match &mut self.kept {
-                Some(kept) if exact => kept.admit_exact(&tokens, limit),
-                Some(kept) => kept.admit(&tokens, limit),
-                None => self.free.pop().map(|slot| (slot, 0)),
+                Some(kept) if exact => kept.admit_exact_snap(&tokens, limit),
+                Some(kept) => kept.admit(&tokens, limit).map(|(s, k)| (s, k, false)),
+                None => self.free.pop().map(|slot| (slot, 0, false)),
             };
-            let Some((slot, skip)) = placed else {
+            let Some((slot, skip, restored)) = placed else {
                 return Ok(());
             };
+            self.restore_state(slot, restored)?;
             let skip = self.restore_disk(slot, &tokens[..limit], skip)?;
             let mut seq = self.paused.pop_front().expect("a paused answer");
             seq.slot = slot;
+            seq.prompt_snap = None;
             seq.history = tokens[..skip].to_vec();
             seq.pending = tokens[skip..].iter().copied().collect();
             seq.fed = skip;
@@ -587,7 +609,8 @@ impl<'a> Batch<'a> {
         if self.closed {
             return Ok(());
         }
-        while let Some((slot, skip, limit)) = self.place() {
+        while let Some((slot, skip, limit, restored)) = self.place() {
+            self.restore_state(slot, restored)?;
             let (request, sink) = self.waiting.pop_front().expect("a waiting answer");
             let skip = self.restore_disk(slot, &request.tokens[..limit], skip)?;
             PROMPT.add(request.tokens.len() as u64);
@@ -596,6 +619,8 @@ impl<'a> Batch<'a> {
                 slot,
                 pending: request.tokens[skip..].iter().copied().collect(),
                 history: request.tokens[..skip].to_vec(),
+                prompt_len: request.tokens.len(),
+                prompt_snap: None,
                 request,
                 sink,
                 fed: skip,
@@ -618,7 +643,10 @@ impl<'a> Batch<'a> {
                     (seq.sink)(Event::Done(reason));
                     self.retire(seq);
                 }
-                None => self.active.push(seq),
+                None => {
+                    seq.prompt_len = seq.fed + seq.pending.len();
+                    self.active.push(seq);
+                }
             }
         }
         Ok(())
@@ -722,7 +750,7 @@ impl<'a> Batch<'a> {
         true
     }
 
-    fn release_slot(&mut self, slot: u32, history: Vec<u32>) {
+    fn release_slot(&mut self, slot: u32, history: Vec<u32>, prompt_snap: Option<usize>) {
         self.engine.set_slot_visual(slot, None);
         if !self.engine.stateful() {
             self.engine
@@ -730,7 +758,10 @@ impl<'a> Batch<'a> {
         }
         let exact = self.exact_reuse();
         match &mut self.kept {
-            Some(kept) if exact => kept.finish_exact(slot, history),
+            Some(kept) if exact => {
+                let written = history.len();
+                kept.finish_exact_prompt(slot, history, prompt_snap, written);
+            }
             Some(kept) => {
                 let kept_hist = if self.engine.stateful() {
                     Vec::new()
@@ -749,9 +780,10 @@ impl<'a> Batch<'a> {
         let cut = visual_cut(seq.request.visual.as_ref(), all.len());
         let kept_tokens = all[..cut].to_vec();
         all.extend(seq.pending.drain(..));
-        self.release_slot(seq.slot, kept_tokens);
+        self.release_slot(seq.slot, kept_tokens, seq.prompt_snap);
         seq.pending = all.into();
         seq.fed = 0;
+        seq.prompt_snap = None;
         self.paused.push_front(seq);
     }
 
@@ -759,7 +791,7 @@ impl<'a> Batch<'a> {
     fn retire(&mut self, mut seq: Seq) {
         let cut = visual_cut(seq.request.visual.as_ref(), seq.history.len());
         seq.history.truncate(cut);
-        self.release_slot(seq.slot, seq.history);
+        self.release_slot(seq.slot, seq.history, seq.prompt_snap);
         self.maybe_shrink_kv_pool();
     }
 
@@ -881,13 +913,25 @@ impl<'a> Batch<'a> {
             let mine = ends.iter().position(|e| rows[*e as usize].slot == slot);
             match mine {
                 None => i += 1,
-                Some(k) => match self.active[i].advance(n, picked.target(k)) {
-                    Some(reason) => {
-                        (self.active[i].sink)(Event::Done(reason));
-                        self.finish(i);
+                Some(k) => {
+                    let seq = &self.active[i];
+                    let at_prompt = self.exact_reuse()
+                        && seq.prompt_snap.is_none()
+                        && seq.fed + n == seq.prompt_len
+                        && seq.pending.len() == n;
+                    match self.active[i].advance(n, picked.target(k)) {
+                        Some(reason) => {
+                            (self.active[i].sink)(Event::Done(reason));
+                            self.finish(i);
+                        }
+                        None => {
+                            if at_prompt && self.engine.copy_state(slot, true)? {
+                                self.active[i].prompt_snap = Some(self.active[i].prompt_len);
+                            }
+                            i += 1;
+                        }
                     }
-                    None => i += 1,
-                },
+                }
             }
         }
         Ok(true)

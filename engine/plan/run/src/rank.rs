@@ -623,6 +623,10 @@ impl<T: Transport> Run for Rank<T> {
         self.runner.run_mut().move_kv_pages(kind, pairs)
     }
 
+    fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
+        self.runner.run_mut().copy_state(slot, save)
+    }
+
     /// Runs these steps. Sums wait for every rank.
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
         self.run_steps(steps, true)

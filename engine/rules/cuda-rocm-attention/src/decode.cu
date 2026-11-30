@@ -1,39 +1,14 @@
 // CUDA and RDNA 3/3.5 HIP GQA-shared split-K decode attention kernels.
 
 #include <tessera/1/core>
+#include "decode.cuh"
+#include "decode_grp.cuh"
 
 using namespace tessera;
 
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 namespace {
-
-constexpr u32 DEC_WARPS = 4u;
-constexpr u32 DEC_THREADS = 128u;
-constexpr u32 DEC_REL_DIM = 16u;
-constexpr float DEC_LOG2E = 1.4426950408889634f;
-
-TESSERA_FN float dec_neg_inf() {
-    return __uint_as_float(0xff800000u);
-}
-
-TESSERA_FN bool dec_live(float v) {
-    return (__float_as_uint(v) & 0x7fffffffu) != 0u;
-}
-
-TESSERA_FN bool dec_neg_inf_bits(float v) {
-    return __float_as_uint(v) == 0xff800000u;
-}
-
-TESSERA_FN float dec_exp2(float x) {
-#if defined(TESSERA_CUDA)
-    return exp2f(x);
-#else
-    float r;
-    asm("v_exp_f32 %0, %1" : "=v"(r) : "v"(x));
-    return r;
-#endif
-}
 
 TESSERA_FN float dec_warp_sum(float v) {
 #if defined(TESSERA_CUDA)
@@ -50,13 +25,6 @@ TESSERA_FN float dec_warp_sum(float v) {
     v += __shfl_xor(v, 1);
 #endif
     return v;
-}
-
-TESSERA_FN u32 dec_kept_row(u32 slot, u32 pos, u32 mode, u32 param,
-                            u32 pshift, u32 pmask, const u32* table) {
-    if (mode == 0u) return slot * param + pos;
-    if (mode == 1u) return slot * param + (pos % param);
-    return (table[u64(slot) * param + (pos >> pshift)] << pshift) | (pos & pmask);
 }
 
 // KV_FMT: 0 = f32, 1 = bf16, 2 = fp8 e4m3.
@@ -165,29 +133,6 @@ TESSERA_FN void dec_finish(
         }
     }
     prim::block_sync();
-}
-
-// Writes zero outputs for an empty split.
-template <u32 D>
-TESSERA_FN void dec_empty(
-    float* out, u32 row, u32 kvh, u32 heads, u32 gqa, u32 splits, u32 sp, u32 tid) {
-    for (u32 g = 0u; g < gqa; g++) {
-        u64 list = u64(row) * heads + u64(kvh * gqa + g);
-        if (splits == 1u) {
-            for (u32 d = tid; d < D; d += DEC_THREADS) {
-                out[list * u64(D) + d] = 0.0f;
-            }
-        } else {
-            u64 pbase = (list * splits + sp) * u64(D + 2u);
-            if (tid == 0u) {
-                out[pbase] = dec_neg_inf();
-                out[pbase + 1u] = 0.0f;
-            }
-            for (u32 d = tid; d < D; d += DEC_THREADS) {
-                out[pbase + 2u + d] = 0.0f;
-            }
-        }
-    }
 }
 
 // Updates online softmax for one key vector.
@@ -325,34 +270,6 @@ TESSERA_FN void dec_init_group(
     }
 }
 
-struct DecArgs {
-    const float* q;
-    const u8* k_buf;
-    const u8* v_buf;
-    const u32* slots;
-    const u32* positions;
-    const float* sinks;
-    const float* rel_a;
-    const u8* rel_b;
-    const u32* page_table;
-    float* out;
-    float scale;
-    u32 rows;
-    u32 keys;
-    u32 heads;
-    u32 kv_heads;
-    u32 splits;
-    u32 before;
-    u32 after;
-    u32 sink_mode;
-    u32 rel_win;
-    u32 rel_mode;
-    u32 kept_mode;
-    u32 kept_param;
-    u32 page_shift;
-    u32 page_mask;
-};
-
 // Accumulates one global-memory KV position into group state.
 template <u32 D, u32 KV_FMT, u32 GC, u32 NC, u32 CW>
 TESSERA_FN void dec_step_global(
@@ -400,13 +317,6 @@ struct DecDims {
     static constexpr u32 GC = (D == 256u) ? 2u : 4u;
 };
 
-TESSERA_FN void dec_split_span(u32 from, u32 to, u32 splits, u32 sp, u32& k_start, u32& k_end) {
-    u32 total_k = (to > from) ? (to - from) : 0u;
-    u32 chunk = (total_k + splits - 1u) / splits;
-    k_start = from + sp * chunk;
-    k_end = (k_start < to) ? ((k_start + chunk < to) ? (k_start + chunk) : to) : k_start;
-}
-
 template <u32 D, u32 KV_FMT>
 TESSERA_FN void dec_sunk_body(const DecArgs& a) {
     using Dim = DecDims<D>;
@@ -427,8 +337,8 @@ TESSERA_FN void dec_sunk_body(const DecArgs& a) {
     u32 slot = a.slots[row];
     u32 pos = a.positions[row];
 
-    u32 from = (pos > a.before) ? (pos - a.before) : 0u;
-    u32 to = (u64(pos) + u64(a.after) < u64(a.keys)) ? (pos + a.after + 1u) : a.keys;
+    u32 from, to;
+    dec_window(a, pos, from, to);
     u32 k_start, k_end;
     dec_split_span(from, to, a.splits, sp, k_start, k_end);
 
@@ -572,8 +482,8 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
     for (u32 w = 0u; w < rn; w++) {
         if (sm_slot[w] != slot0) shared_slot = false;
         u32 pw = sm_pos[w];
-        u32 fw = (pw > a.before) ? (pw - a.before) : 0u;
-        u32 tw = (u64(pw) + u64(a.after) < u64(a.keys)) ? (pw + a.after + 1u) : a.keys;
+        u32 fw, tw;
+        dec_window(a, pw, fw, tw);
         if (fw < u_from) u_from = fw;
         if (tw > u_to) u_to = tw;
     }
@@ -581,8 +491,8 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
     u32 gqa = a.heads / a.kv_heads;
     u32 slot_w = sm_slot[warp];
     u32 pos_w = sm_pos[warp];
-    u32 my_from = (pos_w > a.before) ? (pos_w - a.before) : 0u;
-    u32 my_to = (u64(pos_w) + u64(a.after) < u64(a.keys)) ? (pos_w + a.after + 1u) : a.keys;
+    u32 my_from, my_to;
+    dec_window(a, pos_w, my_from, my_to);
     u32 k_start, k_end;
     dec_split_span(
         shared_slot ? u_from : my_from, shared_slot ? u_to : my_to, a.splits, sp, k_start, k_end);
@@ -806,8 +716,10 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
 #define ROCM_DEC_BOUNDS __launch_bounds__(128)
 #endif
 
-#define ROCM_DEC_ENTRY(NAME, BODY, DIM, FMT)                                                 \
-extern "C" __global__ ROCM_DEC_BOUNDS void NAME(                                             \
+#define ROCM_DEC_ENTRY(NAME, BODY, DIM, FMT) ROCM_DEC_ENTRY_AT(NAME, BODY, DIM, FMT, ROCM_DEC_BOUNDS)
+
+#define ROCM_DEC_ENTRY_AT(NAME, BODY, DIM, FMT, BOUNDS)                                      \
+extern "C" __global__ BOUNDS void NAME(                                                      \
     const float* q, const u8* k_buf, const u8* v_buf,                                        \
     const u32* slots, const u32* positions, const float* sinks,                              \
     const float* rel_a, const u8* rel_b, const u32* page_table, float* out,                  \
@@ -840,6 +752,13 @@ ROCM_DEC_ENTRY(rocm_dec_verify_128_fp8, dec_verify_body, 128u, 2u)
 ROCM_DEC_ENTRY(rocm_dec_verify_256_f32, dec_verify_body, 256u, 0u)
 ROCM_DEC_ENTRY(rocm_dec_verify_256_bf16, dec_verify_body, 256u, 1u)
 ROCM_DEC_ENTRY(rocm_dec_verify_256_fp8, dec_verify_body, 256u, 2u)
+
+#if defined(TESSERA_HIP)
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_f32, dec_grp_body, 64u, 0u, __launch_bounds__(64))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_bf16, dec_grp_body, 64u, 1u, __launch_bounds__(64))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_f32, dec_grp_body, 128u, 0u, __launch_bounds__(64))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_bf16, dec_grp_body, 128u, 1u, __launch_bounds__(64))
+#endif
 
 // Merges split-K partials and folds optional sinks.
 extern "C" __global__ __launch_bounds__(256) void rocm_dec_merge(

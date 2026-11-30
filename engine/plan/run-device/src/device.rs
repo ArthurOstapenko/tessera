@@ -95,6 +95,8 @@ pub(crate) struct Runner<D: Device> {
     pager: Option<Pager<D>>,
     /// Pinned host staging and `TIER_HOST` KV pool.
     kv: KvMem<D>,
+    /// Per-slot device snapshots of recurrent kept state.
+    state_snaps: Vec<Option<DeviceBuffer<D>>>,
 }
 
 /// Launches a closed gate holds, under any driver queue.
@@ -172,6 +174,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             spills: HashSet::new(),
             pager: None,
             kv: KvMem::default(),
+            state_snaps: Vec::new(),
         };
         runner.replan(&plan)?;
         Ok(runner)
@@ -870,6 +873,40 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             .host
             .as_mut()
             .map_or(Ok(false), |h| h.copy(held, plan, kind, p))
+    }
+
+    fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
+        self.check_ready()?;
+        let (slices, total) = tessera_run::run::recurrent_slices(&self.base.plan, slot);
+        if total == 0 {
+            return Ok(true);
+        }
+        let idx = slot as usize;
+        if self.state_snaps.len() <= idx {
+            self.state_snaps.resize_with(idx + 1, || None);
+        }
+        if save
+            && self.state_snaps[idx]
+                .as_ref()
+                .is_none_or(|b| b.size() != total)
+        {
+            self.state_snaps[idx] = Some(DeviceBuffer::alloc(self.ctx, total)?);
+        }
+        let Some(buf) = self.state_snaps[idx].as_ref().filter(|b| b.size() == total) else {
+            return Ok(false);
+        };
+        let (snap_base, mut at) = (buf.device_ptr(), 0usize);
+        for (s, off, len) in slices {
+            let live = self.buffer(s).device_ptr() + (s.at(0) + off) as u64;
+            let (dst, src) = if save {
+                (snap_base + at as u64, live)
+            } else {
+                (live, snap_base + at as u64)
+            };
+            self.ctx.copy_d2d(dst, src, len)?;
+            at += len;
+        }
+        Ok(true)
     }
 
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {

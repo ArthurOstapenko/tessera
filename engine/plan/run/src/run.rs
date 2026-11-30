@@ -46,6 +46,25 @@ pub struct Base {
     pub extra_weights: Vec<Loaded>,
     /// Where kernel compiles report while a plan builds.
     pub building: Progress,
+    /// Per-slot host snapshots of recurrent kept state.
+    pub state_snaps: Vec<Vec<u8>>,
+}
+
+/// Byte slices of `slot`'s recurrent kept buffers and total bytes.
+pub fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, usize) {
+    let mut slices = Vec::new();
+    let mut total = 0usize;
+    for (&(_, s), info) in plan.kept.iter().zip(&plan.kept_info) {
+        if info.context == 1 && slot < info.slots {
+            let off = s.form.offset(slot as usize * info.width as usize);
+            let len = s.form.bytes(info.width as usize);
+            if len > 0 {
+                slices.push((s, off, len));
+                total += len;
+            }
+        }
+    }
+    (slices, total)
 }
 
 impl Base {
@@ -321,6 +340,44 @@ pub trait Run {
     /// Moves `(vram_phys, host_phys)` sparse KV page pairs as `kind` says.
     fn move_kv_pages(&mut self, _kind: Move, _pairs: &[(u32, u32)]) -> Result<bool, Error> {
         Ok(false)
+    }
+
+    /// Saves (`save`) or restores `slot`'s recurrent kept state.
+    fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
+        self.check_ready()?;
+        let (slices, total) = recurrent_slices(self.plan(), slot);
+        if total == 0 {
+            return Ok(true);
+        }
+        let idx = slot as usize;
+        if save {
+            let (mut buf, mut at) = (vec![0u8; total], 0);
+            for (s, off, len) in slices {
+                self.held().download(s, off, &mut buf[at..at + len])?;
+                at += len;
+            }
+            let snaps = &mut self.base_mut().state_snaps;
+            if snaps.len() <= idx {
+                snaps.resize_with(idx + 1, Vec::new);
+            }
+            snaps[idx] = buf;
+            return Ok(true);
+        }
+        let Some(buf) = self
+            .base()
+            .state_snaps
+            .get(idx)
+            .filter(|b| b.len() == total)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        let mut at = 0;
+        for (s, off, len) in slices {
+            self.held_mut().upload_at(s, off, &buf[at..at + len])?;
+            at += len;
+        }
+        Ok(true)
     }
 
     /// Takes up another plan. Weights and kept rows stay loaded.

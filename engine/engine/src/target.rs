@@ -266,6 +266,14 @@ impl Hooks for Engine {
         Engine::exact_tail_reusable(self)
     }
 
+    fn exact_tail_slack(&self) -> usize {
+        self.ring_slack
+    }
+
+    fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
+        Engine::copy_state(self, slot, save)
+    }
+
     fn tap_width(&self) -> Option<usize> {
         self.taps
     }

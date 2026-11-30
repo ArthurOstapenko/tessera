@@ -159,7 +159,7 @@ fn check_sunk_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>, S
         Err(e) => return Some(Err(e)),
     };
     let rows_n = m.rows.most();
-    let min_rows = decode_row_cap(cuda, m.keys.most());
+    let min_rows = decode_row_cap(&m, cuda);
     if rows_n < min_rows {
         return Some(Err(format!("rows {rows_n} below {min_rows}")));
     }

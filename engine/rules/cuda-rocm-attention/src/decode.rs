@@ -1,7 +1,6 @@
 //! GQA-shared split-K decode attention with sinks and bias.
 
-use std::sync::OnceLock;
-use tessera_device::{Backend, cuda_rule, f32_only, flatten_for, needs, rocm_rule};
+use tessera_device::{Backend, cuda_rule, f32_only, needs, rocm_rule};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
 use tessera_lower::kept::{Dense, Layout};
@@ -15,23 +14,40 @@ const WARPS: usize = 4;
 const THREADS: usize = WARPS * 32;
 const MAX_ROWS: usize = 16;
 const REL_DIM: usize = 16;
+const GRP_THREADS: usize = 64;
+const GRP_BQ: usize = 32;
+const GRP_BK: usize = 32;
+const GRP_BR: usize = 8;
+const GRP_MAX_ROWS: usize = 33;
+const LONG_VERIFY_SEEN: usize = 512;
 
-pub(crate) fn decode_row_cap(cuda: bool, keys: usize) -> usize {
-    if cuda && keys <= 4096 { 65 } else { MAX_ROWS }
+/// First row count that leaves decode for ragged prefill.
+pub(crate) fn decode_row_cap(m: &RaggedMeta, cuda: bool) -> usize {
+    if cuda && m.keys.most() <= 4096 {
+        65
+    } else if !cuda && grp_entry(m).is_some() && m.seen() > LONG_VERIFY_SEEN {
+        GRP_MAX_ROWS
+    } else {
+        MAX_ROWS
+    }
+}
+
+/// WMMA verify entry for f32 or bf16 KV.
+fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
+    match (m.width, m.kv_form.name()) {
+        (64, "f32") => Some("rocm_dec_grp_64_f32"),
+        (64, "bf16") => Some("rocm_dec_grp_64_bf16"),
+        (128, "f32") => Some("rocm_dec_grp_128_f32"),
+        (128, "bf16") => Some("rocm_dec_grp_128_bf16"),
+        _ => None,
+    }
 }
 
 knob!("cuda_decode_sunk", "splits", 1, 32);
 knob!("rocm_decode_sunk", "splits", 1, 32);
 
-pub fn cuda_decode_source() -> &'static str {
-    static CUDA: OnceLock<&'static str> = OnceLock::new();
-    CUDA.get_or_init(|| flatten_for(Backend::Cuda, "decode.kernel", KERNEL))
-}
-
-pub fn rocm_decode_source() -> &'static str {
-    static ROCM: OnceLock<&'static str> = OnceLock::new();
-    ROCM.get_or_init(|| flatten_for(Backend::Rocm, "decode.kernel", KERNEL))
-}
+tessera_device::device_module!(pub cuda_decode_source = Cuda("decode.kernel", KERNEL, crate::LOCAL));
+tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KERNEL, crate::LOCAL));
 
 fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {
     match (verify, width, kv_form) {
@@ -274,25 +290,46 @@ struct DecodeSpec {
     splits: usize,
     entry: &'static str,
     cuda: bool,
-    verify: bool,
+    path: Path,
+}
+
+/// Rows per block: one, four, or eight in WMMA tiles.
+#[derive(Clone, Copy, Debug, Hash, PartialEq)]
+enum Path {
+    Single,
+    Verify,
+    Grouped,
 }
 
 impl DecodeSpec {
     fn row_groups(&self, rows: usize) -> usize {
-        if self.verify {
-            rows.div_ceil(WARPS)
+        match self.path {
+            Path::Single => rows,
+            Path::Verify => rows.div_ceil(WARPS),
+            Path::Grouped => rows.div_ceil(GRP_BR),
+        }
+    }
+
+    fn threads(&self) -> usize {
+        if self.path == Path::Grouped {
+            GRP_THREADS
         } else {
-            rows
+            THREADS
         }
     }
 
     fn smem(&self) -> usize {
-        let words = if self.verify {
-            2 * WARPS * self.m.width + 2 * WARPS
-        } else {
-            WARPS * self.m.width + 2 * WARPS
-        };
-        4 * words
+        let w = self.m.width;
+        match self.path {
+            Path::Single => 4 * (WARPS * w + 2 * WARPS),
+            Path::Verify => 4 * (2 * WARPS * w + 2 * WARPS),
+            Path::Grouped => {
+                let stage = (2 * GRP_BK * (w + 8))
+                    .max(2 * w * GRP_BK)
+                    .max(2 * 16 * GRP_BK * 4);
+                2 * GRP_BQ * (w + 8) + stage
+            }
+        }
     }
 
     fn backend(&self) -> Backend {
@@ -352,7 +389,7 @@ impl DecodeSpec {
         self.0.splits,
         self.0.m.kv_form.name(),
         self.0.cuda,
-        self.0.verify,
+        self.0.path,
     )),
 )]
 struct DecodeSunk(DecodeSpec);
@@ -382,7 +419,10 @@ fn merge_accepts(k: &DecodeMerge, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn sunk_needs(s: &DecodeSpec) -> Needs {
-    needs(s.backend(), s.smem(), THREADS)
+    Needs {
+        tile: s.path == Path::Grouped,
+        ..needs(s.backend(), s.smem(), s.threads())
+    }
 }
 
 fn merge_needs(s: &DecodeSpec) -> Needs {
@@ -396,6 +436,11 @@ fn sunk_load(k: &DecodeSunk, _: usize) -> Option<Load> {
     let rblocks = s.row_groups(rows);
     let seen = m.seen();
     let groups = rblocks * m.kv_heads * s.splits;
+    let span = if s.path == Path::Grouped {
+        GRP_BK
+    } else {
+        WARPS
+    };
     let q_bytes = (4 * rows * m.heads * m.width) as f64;
     let kv_bytes = (2 * m.kv_form.bytes(rblocks * seen * m.kv_heads * m.width)) as f64;
     let out_stride = if s.splits == 1 {
@@ -404,9 +449,9 @@ fn sunk_load(k: &DecodeSunk, _: usize) -> Option<Load> {
         s.splits * (m.width + 2)
     };
     Some(Load {
-        threads: groups * THREADS,
-        group: THREADS,
-        trips: seen.div_ceil(WARPS * s.splits).max(1) as f64,
+        threads: groups * s.threads(),
+        group: s.threads(),
+        trips: seen.div_ceil(span * s.splits).max(1) as f64,
         reads: vec![kv_bytes, q_bytes],
         written: (4 * rows * m.heads * out_stride) as f64,
         flight: 1024.0,
@@ -469,7 +514,7 @@ fn sunk_launches(k: &DecodeSunk, step: &Step) -> Vec<Launch> {
     let shape = Shape::Grid {
         across: s.row_groups(m.rows.most()) * m.kv_heads * s.splits,
         down: 1,
-        threads: THREADS,
+        threads: s.threads(),
     };
     vec![Launch { args, shape }]
 }
@@ -501,7 +546,7 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
         Err(e) => return Some(Err(e)),
     };
     let rows_n = m.rows.most();
-    let max_rows = decode_row_cap(cuda, m.keys.most());
+    let max_rows = decode_row_cap(&m, cuda);
     if rows_n == 0 || rows_n >= max_rows {
         return Some(Err(format!("rows {rows_n} outside 1..{max_rows}")));
     }
@@ -515,8 +560,14 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
     {
         return Some(Err("handled by fast_gqa_attend".into()));
     }
-    let verify = rows_n > WARPS;
-    let Some(entry) = decode_entry(m.width, m.kv_form.name(), verify) else {
+    let grp = grp_entry(&m).filter(|_| !cuda && rows_n > WARPS);
+    let path = match (grp, rows_n > WARPS) {
+        (Some(_), _) => Path::Grouped,
+        (None, true) => Path::Verify,
+        (None, false) => Path::Single,
+    };
+    let Some(entry) = grp.or_else(|| decode_entry(m.width, m.kv_form.name(), path == Path::Verify))
+    else {
         return Some(Err(format!(
             "unsupported width {} or kv form {}",
             m.width,
@@ -528,22 +579,19 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
     } else {
         "rocm_decode_sunk"
     };
-    let rblocks = if verify {
-        rows_n.div_ceil(WARPS)
-    } else {
-        rows_n
+    let mut spec = DecodeSpec {
+        m,
+        splits: 1,
+        entry,
+        cuda,
+        path,
     };
-    let splits = tree
+    let rblocks = spec.row_groups(rows_n);
+    spec.splits = tree
         .knobs
         .get(rule, "splits")
         .unwrap_or_else(|| pick_splits(rblocks, m.kv_heads, m.seen(), cuda));
-    let spec = DecodeSpec {
-        m,
-        splits,
-        entry,
-        cuda,
-        verify,
-    };
+    let splits = spec.splits;
     let lists = rows_n * m.heads;
     let out_len = lists * m.width;
     if splits == 1 {

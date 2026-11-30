@@ -169,7 +169,8 @@ const DEC_ENTRIES: &[&str] = &[
 #[test]
 fn rocm_decode_entries() {
     let src = rocm_decode_source();
-    for entry in DEC_ENTRIES {
+    let grp = ["rocm_dec_grp_64_f32", "rocm_dec_grp_128_bf16"];
+    for entry in DEC_ENTRIES.iter().chain(&grp) {
         assert!(src.contains(entry), "missing {entry}");
     }
 }
@@ -212,19 +213,27 @@ fn check_selection(platform: Platform, prefix: &str) {
         fused_rel: false,
         ..base
     });
-    let pf_rows = if prefix == "cuda_decode" { 65 } else { 16 };
-    let p_pf = lower(&g_pf, 0, &[(Context, 1024), (Rows, pf_rows)], &dev).unwrap();
-    assert!(
-        p_pf.steps
-            .iter()
-            .all(|s| !s.kernel.name().starts_with(prefix)),
-        "prefill should not pick {prefix}"
-    );
-    if prefix == "cuda_decode" {
-        for rows in [16u64, 32, 48, 64] {
-            let pv = lower(&g_pf, 0, &[(Context, 1024), (Rows, rows)], &dev).unwrap();
-            assert!(pv.steps[0].kernel.name().starts_with(prefix), "rows={rows}");
-        }
+    let cuda = prefix == "cuda_decode";
+    let pf: &[(u64, u64)] = if cuda {
+        &[(1024, 65)]
+    } else {
+        &[(1024, 33), (512, 16)]
+    };
+    for &(ctx, rows) in pf {
+        let p_pf = lower(&g_pf, 0, &[(Context, ctx), (Rows, rows)], &dev).unwrap();
+        assert!(
+            p_pf.steps
+                .iter()
+                .all(|s| !s.kernel.name().starts_with(prefix)),
+            "ctx={ctx} rows={rows}: prefill should not pick {prefix}"
+        );
+    }
+    let long_rows: &[u64] = if cuda { &[16, 32, 48, 64] } else { &[16, 32] };
+    for &rows in long_rows {
+        let pv = lower(&g_pf, 0, &[(Context, 1024), (Rows, rows)], &dev).unwrap();
+        assert!(pv.steps[0].kernel.name().starts_with(prefix), "rows={rows}");
+    }
+    if cuda {
         let g_ctx = decode_graph(Case {
             ctx: 8192,
             mask: Mask::Causal,
@@ -270,6 +279,15 @@ fn check_selection(platform: Platform, prefix: &str) {
             (&dev, 1u64, "rocm_dec_sunk_128_f32"),
             (&dev_fp8, 1, "rocm_dec_sunk_128_fp8"),
             (&dev_fp8, 8, "rocm_dec_verify_128_fp8"),
+            (
+                &dev,
+                8,
+                if cuda {
+                    "rocm_dec_verify_128_f32"
+                } else {
+                    "rocm_dec_grp_128_f32"
+                },
+            ),
         ] {
             let pk = lower(&gk, 0, &[(Context, 512), (Rows, rows)], d).unwrap();
             let hit = pk
@@ -353,6 +371,8 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
     ];
     if backend == Backend::Cuda {
         cases.push((48, 512, 24, 8, 128, Mask::Back(255), 2, 1024, true));
+    } else {
+        cases.push((32, 1024, 24, 8, 128, Mask::Back(767), 2, 1024, true));
     }
     for (rows, ctx_u, h_u, kh_u, w_u, mask, sink_mode, rw_u, fused_rel) in cases {
         let c = Case {
@@ -422,8 +442,11 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
             vec![]
         };
         let (cos, diff) = common::compare(&g, plan, &settings, &weights, &inputs);
+        // ROCm verify rows run f16 WMMA tiles.
+        let f16 = backend == Backend::Rocm && rows > 4 && dim <= 128;
+        let (min_cos, max_diff) = if f16 { (0.9999, 2e-3) } else { (0.99999, 1e-4) };
         assert!(
-            cos >= 0.99999 && diff < 1e-4,
+            cos >= min_cos && diff < max_diff,
             "rows={rows} ctx={ctx} h={heads}/{kv_heads} d={dim}: cos={cos:.6} diff={diff:.3e}"
         );
     }

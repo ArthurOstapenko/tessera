@@ -43,7 +43,9 @@ pub use tessera_steps::{
     define_prefix, kernel_identity, load_key, prefixed, small, source,
 };
 pub use tessera_work::{Load, Ops};
-pub use tree::{RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring};
+pub use tree::{
+    RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring, sliding_ring_slack,
+};
 
 use tessera_graph::{DimName, Graph};
 use tessera_steps::pack_shape;

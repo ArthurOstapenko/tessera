@@ -194,7 +194,7 @@ fn stateful_skips_no_prefix() {
     assert_eq!(collect_ids(&events), collect_ids(&want));
 }
 
-/// Stateful sconv+SWA models adopt exact-tail slots in place.
+/// Stateful sconv+SWA models reuse exact tails and prompt snapshots.
 #[test]
 fn exact_tail_reuses() {
     use tessera_lower::kept as layout;
@@ -209,8 +209,14 @@ fn exact_tail_reuses() {
             kept,
             ..tessera_engine::Recipe::default()
         };
-        let mut engine = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
-        engine.load(&w).unwrap();
+        let open = || {
+            let mut e = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
+            e.load(&w).unwrap();
+            e
+        };
+        let fresh =
+            |t: Vec<u32>| collect_ids(&answer(&mut Batch::new(&mut open(), Box::new(Fair)), t));
+        let mut engine = open();
         assert!(engine.stateful());
         assert!(engine.exact_tail_reusable());
         let mut batch = Batch::new(&mut engine, Box::new(Fair));
@@ -227,22 +233,26 @@ fn exact_tail_reuses() {
                 .any(|e| matches!(e, Event::Kept(k) if *k == fed_len))
         );
         assert_eq!(batch.totals().unwrap().hits, 1);
+        assert_eq!(collect_ids(&events), fresh(longer.clone()));
 
-        let mut fresh = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
-        fresh.load(&w).unwrap();
-        let want = answer(&mut Batch::new(&mut fresh, Box::new(Fair)), longer);
-        assert_eq!(collect_ids(&events), collect_ids(&want));
+        // A reply that diverges rewinds to the prompt boundary.
+        let mut alt = [&longer[..], &collect_ids(&events)[..]].concat();
+        alt[longer.len()] = (alt[longer.len()] + 1) % 50 + 1;
+        let snap = answer(&mut batch, alt.clone());
+        assert!(
+            snap.iter()
+                .any(|e| matches!(e, Event::Kept(k) if *k == longer.len()))
+        );
+        assert_eq!(batch.totals().unwrap().hits, 2);
+        assert_eq!(collect_ids(&snap), fresh(alt));
 
         // Modified prefix safely misses without corrupting output.
         let mut diverged = base.clone();
         diverged[2] = 11;
         let miss = answer(&mut batch, diverged.clone());
         assert!(!miss.iter().any(|e| matches!(e, Event::Kept(_))));
-        assert_eq!(batch.totals().unwrap().hits, 1);
-        let mut fresh2 = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
-        fresh2.load(&w).unwrap();
-        let want2 = answer(&mut Batch::new(&mut fresh2, Box::new(Fair)), diverged);
-        assert_eq!(collect_ids(&miss), collect_ids(&want2));
+        assert_eq!(batch.totals().unwrap().hits, 2);
+        assert_eq!(collect_ids(&miss), fresh(diverged));
     }
 }
 
