@@ -52,6 +52,7 @@ fn delta_smem(key_width: usize, dec_f4: bool) -> usize {
     source = fixed(self.entry),
     launches = delta_launches,
     commit = delta_commit,
+    no_spare,
 )]
 struct MetalDeltaRows {
     site: sites::Delta,
@@ -95,6 +96,7 @@ fn delta_launches(k: &MetalDeltaRows, step: &Step) -> Vec<Launch> {
         Arg::count(d.kv_heads),
         Arg::count(d.width),
         Arg::size(k.keeping.rows(d.rows)),
+        Arg::count(usize::from(k.keeping != Keeping::Peeks)),
     ];
     vec![Launch {
         args,
@@ -156,6 +158,7 @@ fn propose_delta(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     needs = conv_needs(self),
     launches = conv_launches,
     commit = conv_commit,
+    no_spare,
 )]
 struct MetalConvRows {
     seqs: usize,
@@ -220,6 +223,7 @@ fn conv_launches(k: &MetalConvRows, step: &Step) -> Vec<Launch> {
             Arg::count(usize::from(k.w_bf16)),
             Arg::count(k.post_mode as usize),
             Arg::value(&k.post_scale),
+            Arg::count(usize::from(k.keeping != Keeping::Peeks)),
         ],
         shape: Shape::Grid {
             across: gx,
@@ -228,10 +232,10 @@ fn conv_launches(k: &MetalConvRows, step: &Step) -> Vec<Launch> {
         },
     };
     if k.rows.most() > 16 {
-        if k.keeping == Keeping::Commits {
-            vec![make(1, k.seqs)]
-        } else {
-            vec![make(0, k.rows.most().div_ceil(CM_BR)), make(1, k.seqs)]
+        match k.keeping {
+            Keeping::Commits => vec![make(1, k.seqs)],
+            Keeping::Peeks => vec![make(0, k.rows.most().div_ceil(CM_BR))],
+            Keeping::Stores => vec![make(0, k.rows.most().div_ceil(CM_BR)), make(1, k.seqs)],
         }
     } else {
         vec![make(2, k.seqs)]

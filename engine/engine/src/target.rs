@@ -62,7 +62,9 @@ pub(crate) fn decide_plan(
 impl Engine {
     fn submit_commit(&mut self, rows: usize, promote: bool) -> Result<(), Error> {
         let plan = self.runner.plan();
-        let steps = if promote {
+        let can_promote =
+            promote && !plan.promote().is_empty() && plan.promote().len() == plan.commit().len();
+        let steps = if can_promote {
             plan.promote()
         } else {
             plan.commit()

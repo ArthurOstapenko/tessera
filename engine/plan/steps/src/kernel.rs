@@ -109,6 +109,10 @@ pub trait Kernel: fmt::Debug + Send + Sync {
     fn commit(&self) -> Option<KernelRef> {
         None
     }
+    /// Whether peeking leaves kept state untouched.
+    fn no_spare(&self) -> bool {
+        false
+    }
 }
 
 /// A ragged kernel's treatment of its kept state.
