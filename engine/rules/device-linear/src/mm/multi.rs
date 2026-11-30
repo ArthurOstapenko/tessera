@@ -1,11 +1,12 @@
 //! Multi-output streaming MXFP8 matmul sharing one input activation.
 
 use super::mx8::{MX8_R64_SMEM, MxIo, Mxfp8Prep, mx8_defs, mxfp8_pre_len};
-use super::{MmSite, check_mm, linear_source_with, mx8_source_with};
+use super::{linear_source_with, mx8_source_with};
 use crate::{io_defs, needs};
 use tessera_device::Backend;
 use tessera_graph::{Order, Stage};
 use tessera_linear::io::{pick_divisor, x_accepts};
+use tessera_linear::{MatmulBase, check_mm_base_with};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
@@ -254,33 +255,26 @@ fn has_fused_reader(tree: &Tree, t: T) -> bool {
     })
 }
 
-type MultiGroup = (MmSite, Vec<(T, T, usize)>, usize);
+type MultiGroup = (MatmulBase, Vec<(T, T, usize)>, usize);
 
-fn find_multi_group(tree: &Tree, at: T) -> Option<MultiGroup> {
-    if has_fused_reader(tree, at) {
-        return None;
-    }
-    let first = check_mm(tree, at, false)?.ok()?;
+fn find_multi_group(tree: &Tree, at: T, min_m: usize, k_align: usize) -> Option<MultiGroup> {
+    let first = check_mm_base_with(tree, at, true, false)?.ok()?;
     if first.form.name() != "mxfp8"
         || first.x_mx8
-        || first.m < 2
+        || first.m < min_m
         || first.m > 64
         || !first.n.is_multiple_of(16)
-        || !first.k.is_multiple_of(256)
+        || !first.k.is_multiple_of(k_align)
+        || has_fused_reader(tree, at)
     {
         return None;
     }
     let want_c = tree.compute_at(at);
-    let mut earlier = Vec::new();
-    for i in (first.x.0 + 1)..at.0 {
+    let mut group = Vec::with_capacity(3);
+    group.push((at, first.w, first.n));
+    for i in ((first.x.0 + 1)..at.0).rev() {
         let t = T(i);
-        if tree.compute_at(t) != want_c
-            || tree.outputs.iter().any(|(o, _)| *o == t)
-            || has_fused_reader(tree, t)
-        {
-            continue;
-        }
-        let Some(Ok(s)) = check_mm(tree, t, false) else {
+        let Some(Ok(s)) = check_mm_base_with(tree, t, true, false) else {
             continue;
         };
         if s.x == first.x
@@ -290,22 +284,21 @@ fn find_multi_group(tree: &Tree, at: T) -> Option<MultiGroup> {
             && s.form.name() == "mxfp8"
             && !s.x_mx8
             && s.n.is_multiple_of(16)
-        {
-            let early_read = ((t.0 + 1)..at.0)
+            && tree.compute_at(t) == want_c
+            && !tree.outputs.iter().any(|(o, _)| *o == t)
+            && !((t.0 + 1)..at.0)
                 .map(T)
-                .any(|u| tree.node(u).args.contains(&t));
-            if !early_read {
-                earlier.push((t, s.w, s.n));
+                .any(|u| tree.node(u).args.contains(&t))
+            && !has_fused_reader(tree, t)
+        {
+            group.push((t, s.w, s.n));
+            if group.len() == 3 {
+                break;
             }
         }
     }
-    if earlier.is_empty() {
+    if group.len() < 2 {
         return None;
-    }
-    let mut group = Vec::with_capacity(3);
-    group.push((at, first.w, first.n));
-    for &sib in earlier.iter().rev().take(2) {
-        group.push(sib);
     }
     let total_nb: usize = group.iter().map(|&(_, _, n)| n / 16).sum();
     if total_nb < 96 {
@@ -338,7 +331,7 @@ fn finish_multi_draft(
 }
 
 pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (first, group, total_nb) = find_multi_group(tree, at)?;
+    let (first, group, total_nb) = find_multi_group(tree, at, 2, 256)?;
     let take = group.len();
     let all_n64 = group.iter().all(|&(_, _, n)| n.is_multiple_of(64));
     let tier = if first.m <= 8 {
@@ -415,11 +408,8 @@ pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 pub(super) fn propose_mm_multi_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (first, group, total_nb) = find_multi_group(tree, at)?;
-    if first.m <= 8
-        || !first.k.is_multiple_of(512)
-        || !group.iter().all(|&(_, _, n)| n.is_multiple_of(64))
-    {
+    let (first, group, total_nb) = find_multi_group(tree, at, 9, 512)?;
+    if !group.iter().all(|&(_, _, n)| n.is_multiple_of(64)) {
         return None;
     }
     let take = group.len();

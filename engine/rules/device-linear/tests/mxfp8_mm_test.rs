@@ -669,3 +669,148 @@ fn mxfp8_wide_sm_split() {
         "direct tessera_mm_mxfp8_r64 must not fuse bias+residual without a bias pointer"
     );
 }
+
+#[test]
+fn mxfp8_multi_siblings() {
+    let rows = [Dim::bounded(Rows, 64)];
+    let (m, k) = (8u64, 2304u64);
+    let form = named("mxfp8").expect("mxfp8 form");
+    let mut cuda = Platform {
+        backend: "cuda".into(),
+        arch: "sm_120".into(),
+        units: 170,
+        bandwidth: 1792e9,
+        ..Platform::host(Limits {
+            group_bytes: 48 * 1024,
+            dynamic_group_bytes: 99 * 1024,
+            ..Limits::assumed()
+        })
+    };
+    cuda.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
+    let dev = Device::default().on(cuda.clone()).pinned(Pins::all(form));
+    let dev_mx8 = Device::default()
+        .on(cuda)
+        .pinned(Pins::all(form))
+        .favoring("fast_mm_multi_mx8");
+
+    let build = |k: u64, ns: &[u64], early_idx: Option<usize>, fuse_last: bool| {
+        let mut g = linear(&rows, k, ns[0]);
+        let mat0_id = g.entries[0].outputs[0].node;
+        let mat0 = g.nodes[mat0_id.0 as usize].clone();
+        let x_in = mat0.args[0];
+        let w0_spec = g.weights[0].clone();
+        let w0_ty = g.nodes[mat0.args[1].0 as usize].ty.clone();
+        let out_tmpl = g.entries[0].outputs[0].clone();
+        let mut mats = vec![(mat0_id, mat0.ty.clone())];
+        let mut outs = Vec::new();
+        for (idx, &n) in ns.iter().enumerate().skip(1) {
+            if early_idx == Some(idx - 1) {
+                let (prev, prev_ty) = mats[idx - 1].clone();
+                let s_id = NodeId(g.nodes.len() as u32);
+                g.nodes.push(Node {
+                    op: Op::Row(Row(vec![Stage::Scale(1.0)])),
+                    args: vec![prev],
+                    ty: prev_ty,
+                    numerics: None,
+                });
+                outs.push(s_id);
+            }
+            let mut w_ty = w0_ty.clone();
+            w_ty.shape = vec![DimExpr::Const(n), DimExpr::Const(k)].into();
+            let mut w_spec = w0_spec.clone();
+            w_spec.path.push(tessera_graph::PathSeg::Index(idx as u32));
+            w_spec.ty = w_ty.clone();
+            g.weights.push(w_spec);
+            let w_id = NodeId(g.nodes.len() as u32);
+            g.nodes.push(Node {
+                op: Op::Weight(idx as u32),
+                args: vec![],
+                ty: w_ty,
+                numerics: None,
+            });
+            let mut m_ty = mat0.ty.clone();
+            m_ty.shape = vec![DimExpr::Dim(Rows), DimExpr::Const(n)].into();
+            let m_id = NodeId(g.nodes.len() as u32);
+            g.nodes.push(Node {
+                op: Op::Matmul,
+                args: vec![x_in, w_id],
+                ty: m_ty.clone(),
+                numerics: None,
+            });
+            mats.push((m_id, m_ty));
+        }
+        g.entries[0].outputs.clear();
+        for (idx, (m_id, m_ty)) in mats.into_iter().enumerate() {
+            if early_idx == Some(idx) {
+                continue;
+            }
+            let stage = if fuse_last && idx + 1 == ns.len() {
+                Stage::Act(Act::Silu)
+            } else {
+                Stage::Scale(1.0)
+            };
+            let s_id = NodeId(g.nodes.len() as u32);
+            g.nodes.push(Node {
+                op: Op::Row(Row(vec![stage])),
+                args: vec![m_id],
+                ty: m_ty,
+                numerics: None,
+            });
+            outs.push(s_id);
+        }
+        for s_id in outs {
+            let mut out = out_tmpl.clone();
+            out.node = s_id;
+            g.entries[0].outputs.push(out);
+        }
+        g
+    };
+
+    // Four siblings fuse the two closest preceding projections.
+    let g4 = build(k, &[256, 512, 640, 1024], None, false);
+    let p4 = lower(&g4, 0, &[(Rows, m)], &dev).expect("lowers 4 siblings");
+    let s4 = p4
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
+        .expect("expected multi on 4 siblings");
+    assert_eq!(s4.kernel.sizes(), vec![8, 512 + 640 + 1024, 2304]);
+
+    // Pre-quantized mx8 multi picks the two closest siblings.
+    let g4_mx8 = build(2560, &[256, 512, 640, 1024], None, false);
+    let p4_mx8 = lower(&g4_mx8, 0, &[(Rows, 16)], &dev_mx8).expect("lowers mx8 4 siblings");
+    assert!(
+        p4_mx8
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "fast_mm_mxfp8_prep"),
+        "expected fast_mm_mxfp8_prep on M=16 K=2560"
+    );
+    let s4_mx8 = p4_mx8
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
+        .expect("expected mx8 multi on 4 siblings");
+    assert_eq!(s4_mx8.kernel.sizes(), vec![16, 512 + 640 + 1024, 2560]);
+
+    // Early reader excludes the middle sibling from fusion.
+    let g_early = build(k, &[1024, 768, 1280], Some(1), false);
+    let p_early = lower(&g_early, 0, &[(Rows, m)], &dev).expect("lowers early read");
+    let s_early = p_early
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
+        .expect("expected multi skipping early reader");
+    assert_eq!(s_early.kernel.sizes(), vec![8, 1024 + 1280, 2304]);
+
+    // Fused activation reader blocks multi-output matmul on target.
+    let g_fused = build(k, &[1024, 1280], None, true);
+    let p_fused = lower(&g_fused, 0, &[(Rows, m)], &dev).expect("lowers fused reader");
+    assert!(
+        !p_fused
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "fast_mm_mxfp8_multi"),
+        "fused activation reader must block fast_mm_mxfp8_multi"
+    );
+}
