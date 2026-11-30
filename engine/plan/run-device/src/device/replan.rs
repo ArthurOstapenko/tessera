@@ -147,12 +147,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let prev_ptrs = self.ptrs.clone();
         let prev_gen = (!self.dirty).then_some(self.base.held.generation());
         let prev_beside = self.base.beside;
-        let (plan, extra) = paged::prepare(&mut self.pager, self.ctx, plan, &self.base)?;
-        self.base.beside = extra;
+        let plan = paged::prepare(&mut self.pager, self.ctx, plan, &self.base)?;
         let pager = self.pager.as_ref();
         let sized = |w, p| pager.and_then(|g| g.slot_bytes(w, p));
         let plan = self.base.held.reuse_weights(plan.as_ref(), sized);
         let plan = plan.as_ref();
+        let extra = paged::fit(&mut self.pager, self.ctx, plan, self.base.budget)?;
+        self.base.beside = extra;
         if pending {
             self.base.validate(plan, extra)?;
         } else if !self.base.fresh_with(plan, extra)? {

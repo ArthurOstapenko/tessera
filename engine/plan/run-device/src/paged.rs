@@ -341,7 +341,7 @@ impl<D: Device> Pager<D> {
     }
 
     /// Gives up hot slots until `plan` fits in `budget`.
-    fn fit(&mut self, ctx: &D, plan: &Plan, budget: u64) -> Result<(), Error> {
+    pub(crate) fn fit(&mut self, ctx: &D, plan: &Plan, budget: u64) -> Result<(), Error> {
         let need: u64 = plan.buffers.iter().map(|b| *b as u64).sum();
         let Some(pool) = &self.vram_pool else {
             return Ok(());
@@ -545,13 +545,13 @@ impl<D: Device> Pager<D> {
     }
 }
 
-/// Opens `pager` if needed, returning the active plan.
+/// Opens `pager` if needed, returning the rewritten plan.
 pub(crate) fn prepare<'a, D: Device>(
     pager: &mut Option<Pager<D>>,
     ctx: &D,
     plan: &'a Plan,
     base: &Base,
-) -> Result<(std::borrow::Cow<'a, Plan>, u64), Error> {
+) -> Result<std::borrow::Cow<'a, Plan>, Error> {
     if pager.is_none()
         && !ctx.unified()
         && let Some(limit) = base.budget
@@ -563,13 +563,27 @@ pub(crate) fn prepare<'a, D: Device>(
         *pager = Pager::open(ctx, plan, limit, base.streams, forecast)?;
     }
     match (pager.as_mut(), base.budget) {
-        (Some(p), Some(limit)) => {
+        (Some(p), Some(_)) => {
             p.shared_bus = base.shared_bus;
-            let plan = p.rewrite(plan);
-            p.fit(ctx, &plan, limit)?;
-            Ok((std::borrow::Cow::Owned(plan), p.vram_bytes()))
+            Ok(std::borrow::Cow::Owned(p.rewrite(plan)))
         }
-        _ => Ok((std::borrow::Cow::Borrowed(plan), 0)),
+        _ => Ok(std::borrow::Cow::Borrowed(plan)),
+    }
+}
+
+/// Fits `pager` to `plan` and `budget`, returning beside bytes.
+pub(crate) fn fit<D: Device>(
+    pager: &mut Option<Pager<D>>,
+    ctx: &D,
+    plan: &Plan,
+    budget: Option<u64>,
+) -> Result<u64, Error> {
+    match (pager.as_mut(), budget) {
+        (Some(p), Some(limit)) => {
+            p.fit(ctx, plan, limit)?;
+            Ok(p.vram_bytes())
+        }
+        _ => Ok(0),
     }
 }
 
