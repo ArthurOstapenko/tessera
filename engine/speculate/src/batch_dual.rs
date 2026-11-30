@@ -439,6 +439,61 @@ impl<'a> BatchMtp<'a> {
         Ok((drafts, vec![Vec::new(); jobs.len()]))
     }
 
+    /// Runs batched MTP drafting and writes results to active slots.
+    pub(crate) fn apply_batch_mtp<'b, T>(
+        &mut self,
+        items: &'b [T],
+        taps: &TapsBuf,
+        chain_n: usize,
+        dual_spec: bool,
+        project: impl Fn(&'b T) -> (usize, MtpJob<'b>),
+    ) -> Result<(), Error> {
+        let mut jobs = Vec::with_capacity(items.len());
+        let mut active_idxs = Vec::with_capacity(items.len());
+        for item in items {
+            let (idx, job) = project(item);
+            active_idxs.push(idx);
+            jobs.push(job);
+        }
+        if chain_n >= 2 && self.drafter.lanes().is_some() {
+            for j in &jobs {
+                self.ensure_slot_pages(j.slot, j.new_start + chain_n - 1)?;
+            }
+        }
+        let mut batch_specs = Vec::new();
+        if self.spec_len.is_adaptive() {
+            for &idx in &active_idxs {
+                let seq = &self.active[idx];
+                let spec = if dual_spec {
+                    &seq.batch_df.as_ref().expect("batch_df").selector.mtp
+                } else {
+                    &seq.spec
+                };
+                batch_specs.push(spec.clone());
+            }
+        }
+        let vocab = active_idxs
+            .iter()
+            .filter_map(|&idx| self.active[idx].draft_vocab.limit())
+            .max();
+        let (drafts_all, lps_all) = self.draft_jobs(&jobs, taps, chain_n, &batch_specs, vocab)?;
+        for (((&idx, job), drafts), lps) in
+            active_idxs.iter().zip(&jobs).zip(drafts_all).zip(lps_all)
+        {
+            let seq = &mut self.active[idx];
+            seq.drafts = drafts;
+            seq.mtp_valid = job.new_start;
+            if dual_spec {
+                let df = seq.batch_df.as_mut().expect("batch_df");
+                df.last_lp = (!lps.is_empty()).then_some(lps);
+                df.m_start = job.new_start as u32;
+            } else {
+                seq.draft_lps = lps;
+            }
+        }
+        Ok(())
+    }
+
     /// Drafts initial MTP tokens after a prompt's final prefill chunk.
     pub(crate) fn draft_prefill_final(
         &mut self,
@@ -681,6 +736,17 @@ pub(crate) fn run_dflash_chunks<'a, T>(
     jobs: &[T],
     make_job: impl Fn(&T) -> TapJob<'a>,
 ) -> Result<DraftBatch, Error> {
+    run_dflash_chunks_with(drafter, draft_ctx, block, jobs, make_job, |_| Ok(()))
+}
+
+pub(crate) fn run_dflash_chunks_with<'a, T>(
+    drafter: &mut Drafter,
+    draft_ctx: usize,
+    block: usize,
+    jobs: &[T],
+    make_job: impl Fn(&T) -> TapJob<'a>,
+    mut after_launch: impl FnMut(&[T]) -> Result<(), Error>,
+) -> Result<DraftBatch, Error> {
     let wants = drafter.draft_wants();
     let max_rows = draft_ctx.max(drafter.slots() * block);
     let mut raw = Vec::with_capacity(jobs.len());
@@ -699,6 +765,7 @@ pub(crate) fn run_dflash_chunks<'a, T>(
         }
         let tap_jobs: Vec<TapJob<'_>> = jobs[i..end].iter().map(&make_job).collect();
         let outs = drafter.run_taps_batch(&tap_jobs, wants)?;
+        after_launch(&jobs[i..end])?;
         raw.extend(drafter.read_draft_batch(&outs, end - i)?);
         i = end;
     }

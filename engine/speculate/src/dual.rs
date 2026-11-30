@@ -75,8 +75,33 @@ impl DualSelector {
         (*self.tokens).clone()
     }
 
-    pub(crate) fn skip_dwell(&mut self) {
-        self.since = self.dwell;
+    pub(crate) fn dwell(&self) -> usize {
+        self.dwell
+    }
+
+    pub(crate) fn since(&self) -> usize {
+        self.since
+    }
+
+    pub(crate) fn margin(&self) -> f64 {
+        self.margin
+    }
+
+    /// Applies an external drafter choice and returns whether it changed.
+    pub(crate) fn set_use_mtp(&mut self, want_mtp: bool) -> bool {
+        let switched = want_mtp != self.use_mtp;
+        if switched {
+            self.use_mtp = want_mtp;
+            self.since = 0;
+            if want_mtp {
+                self.mtp_streak = 0;
+                self.probe_gap = self.probe_every;
+            } else {
+                self.probe = None;
+            }
+        }
+        self.since += 1;
+        switched
     }
 
     /// Sets minimum rounds on one drafter before switching.

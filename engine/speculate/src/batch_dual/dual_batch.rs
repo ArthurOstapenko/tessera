@@ -1,23 +1,23 @@
 //! Batched multi-slot DFlash drafting inside dual-drafter `BatchMtp`.
 
 use super::{
-    alloc_batch_drafts, initial_dflash_base, pack_prefill, run_dflash_chunks, run_prefill_taps,
+    DualPeer, alloc_batch_drafts, initial_dflash_base, pack_prefill, run_dflash_chunks,
+    run_dflash_chunks_with, run_prefill_taps,
 };
 use crate::batch_spec::{BatchMtp, PrefillSeq, retire_finished, verify_rows};
-use crate::dual::{DualState, read_dev_cols, run_dflash};
-use crate::mtp_draft::{flush_mtp, take_cols};
-use crate::spec_len::SpecLen;
+use crate::dual::{DualSelector, DualState, read_dev_cols, run_dflash};
+use crate::mtp_draft::{MtpJob, flush_mtp, take_cols};
 use crate::spec_loop::span;
 use crate::speculate::TapJob;
 use std::collections::VecDeque;
 use std::time::Instant;
-use tessera_engine_hooks::adaptive::SlotRates;
+use tessera_engine_hooks::adaptive::{Mode, SlotRates};
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{Error, TapsBuf, TapsIn};
 
-/// Per-sequence DFlash + deferred MTP state during multi-slot dual decoding.
+/// Per-sequence DFlash + MTP state during multi-slot dual decoding.
 pub(crate) struct BatchDfSeq {
-    pub(crate) spec: SpecLen,
+    pub(crate) selector: DualSelector,
     pub(crate) rates: SlotRates,
     pub(crate) last_lp: Option<Vec<f32>>,
     pub(crate) d_base: usize,
@@ -30,6 +30,8 @@ pub(crate) struct BatchDfSeq {
 struct DualDfJob {
     active_idx: usize,
     slot: u32,
+    old_start: usize,
+    new_start: usize,
     d_old: usize,
     d_new: usize,
     anchor: u32,
@@ -37,6 +39,40 @@ struct DualDfJob {
     commit: usize,
     avail: usize,
     committed: Vec<u32>,
+}
+
+fn batch_want_mtp(peer: &DualPeer<'_>, df: &BatchDfSeq, can_df: bool, depth: usize) -> bool {
+    if !can_df {
+        return true;
+    }
+    if df.rates.mode() != Mode::Prose {
+        return false;
+    }
+    let use_mtp = df.selector.use_mtp();
+    let dwell = if use_mtp {
+        df.selector.dwell()
+    } else {
+        (df.selector.dwell() / 2).max(1)
+    };
+    if df.selector.since() < dwell {
+        return use_mtp;
+    }
+    let dcost = df.selector.dflash.cost;
+    let max_k = df.selector.dflash.max_k();
+    let mut df_rate = 0.0f64;
+    for &lvl in df.selector.dflash.levels() {
+        let k = lvl.min(max_k);
+        let e = peer.adaptive.expected_slot(&df.rates, k);
+        let ms = dcost.verify_ms(k + 1) + dcost.draft_ms(k);
+        df_rate = df_rate.max(e / ms);
+    }
+    let mk = depth.min(df.selector.mtp.max_k());
+    let mtp_rate = df.selector.mtp.best_rate(None, mk, mk);
+    let gain = 1.0 + df.selector.margin();
+    match use_mtp {
+        true => mtp_rate * gain >= df_rate,
+        false => mtp_rate > df_rate * gain,
+    }
 }
 
 fn is_sampled_final(seq: &PrefillSeq) -> bool {
@@ -120,27 +156,28 @@ impl BatchMtp<'_> {
         let (d_base, d_ctx_pos, rates) = {
             let peer = self.dual.as_mut().expect("dual peer");
             let d_start = start.saturating_sub(solo.d_base);
-            let (d_base, d_ctx_pos) = if d_start + peer.block <= peer.draft_ctx {
-                if !solo.d_pending.is_empty() {
-                    let _ = run_dflash(
-                        peer.dflash,
-                        slot,
-                        anchor,
-                        d_start,
-                        solo.d_ctx_pos,
-                        &solo.d_pending,
-                    )?;
-                }
-                (solo.d_base, d_start)
-            } else {
-                (start, 0)
-            };
+            let (d_base, d_ctx_pos) =
+                if !solo.selector.use_mtp() && d_start + peer.block <= peer.draft_ctx {
+                    if !solo.d_pending.is_empty() {
+                        let _ = run_dflash(
+                            peer.dflash,
+                            slot,
+                            anchor,
+                            d_start,
+                            solo.d_ctx_pos,
+                            &solo.d_pending,
+                        )?;
+                    }
+                    (solo.d_base, d_start)
+                } else {
+                    (start, 0)
+                };
             let mut rates = peer.adaptive.new_slot();
             rates.scan(peer.adaptive.tokens(), &self.active[0].history);
             (d_base, d_ctx_pos, rates)
         };
         self.active[0].batch_df = Some(BatchDfSeq {
-            spec: solo.selector.dflash,
+            selector: solo.selector,
             rates,
             last_lp: solo.last_lp.take(),
             d_base,
@@ -324,12 +361,12 @@ impl BatchMtp<'_> {
         }
         let n = act.start;
         let avail = act.room(self.core.max_ctx);
-        let (block, draft_ctx, spec, mut rates) = {
+        let (block, draft_ctx, mut selector, mut rates) = {
             let peer = self.dual.as_ref().expect("dual peer");
             (
                 peer.block,
                 peer.draft_ctx,
-                peer.selector.dflash.fresh(),
+                peer.selector.fresh(),
                 peer.adaptive.new_slot(),
             )
         };
@@ -345,10 +382,11 @@ impl BatchMtp<'_> {
             d_base = n;
         }
         let tokens_ref = self.dual.as_ref().expect("dual peer").adaptive.tokens();
+        selector.scan_tokens(&[anchor]);
         rates.scan(tokens_ref, &[anchor]);
         let (slot, anchor) = (act.slot, act.anchor);
         act.batch_df = Some(BatchDfSeq {
-            spec,
+            selector,
             rates,
             last_lp: None,
             d_base,
@@ -362,6 +400,8 @@ impl BatchMtp<'_> {
         can_df.then(|| DualDfJob {
             active_idx,
             slot,
+            old_start: start,
+            new_start: n,
             d_old: start - d_base,
             d_new: n - d_base,
             anchor,
@@ -402,11 +442,21 @@ impl BatchMtp<'_> {
                 let df = seq.batch_df.as_mut().expect("batch_df state");
                 let peer = self.dual.as_mut().expect("dual peer");
                 if k > 0 {
-                    peer.adaptive.observe(&mut df.rates, k, accepted);
-                    if df.last_lp.is_some() {
-                        df.spec.observe(k, accepted, df.last_lp.as_deref());
+                    if df.selector.use_mtp() {
+                        df.selector
+                            .observe_mtp(k, accepted, df.last_lp.as_deref(), &committed);
+                    } else {
+                        peer.adaptive.observe(&mut df.rates, k, accepted);
+                        df.selector.observe_dflash(
+                            k,
+                            accepted,
+                            df.last_lp.as_deref(),
+                            None,
+                            committed[0],
+                        );
                     }
                 }
+                df.selector.scan_tokens(&committed);
                 df.rates.scan(peer.adaptive.tokens(), &committed);
             }
             if done.is_some() || (!ranked && seq.cancelled) {
@@ -421,10 +471,12 @@ impl BatchMtp<'_> {
             }
             let d_old = old_start - df.d_base;
             let d_new = seq.start - df.d_base;
-            if d_new + block <= draft_ctx && avail > 0 {
+            if avail > 0 {
                 jobs.push(DualDfJob {
                     active_idx: i,
                     slot: seq.slot,
+                    old_start,
+                    new_start: seq.start,
                     d_old,
                     d_new,
                     anchor: seq.anchor,
@@ -465,21 +517,73 @@ impl BatchMtp<'_> {
                 d_w,
                 m_w,
             )?;
-            let mut selector = self.dual.as_ref().expect("dual peer").selector.fresh();
             let seq = &mut self.active[job.active_idx];
             let mut df = seq.batch_df.take().expect("batch_df");
-            selector.dflash = df.spec;
-            selector.skip_dwell();
-            df.m_tokens.extend_from_slice(&job.committed);
-            df.m_taps.extend_from_slice(&m_taps);
-            seq.solo = Some(DualState::new(
-                selector,
-                (df.d_base, job.d_old, d_taps),
-                (df.m_start, df.m_tokens, df.m_taps),
-            ));
+            let solo_state = if df.selector.use_mtp() {
+                DualState::new(
+                    df.selector,
+                    (job.old_start, 0, d_taps),
+                    (job.old_start as u32, job.committed, m_taps),
+                )
+            } else {
+                df.m_tokens.extend_from_slice(&job.committed);
+                df.m_taps.extend_from_slice(&m_taps);
+                DualState::new(
+                    df.selector,
+                    (df.d_base, job.d_old, d_taps),
+                    (df.m_start, df.m_tokens, df.m_taps),
+                )
+            };
+            seq.solo = Some(solo_state);
             self.solo_draft(job.active_idx)?;
         } else {
-            let host_d = host_d_taps(&raw_taps, rows.len(), d_w, total);
+            let mut df_jobs = Vec::with_capacity(jobs.len());
+            let mut mtp_jobs = Vec::new();
+            let mut any_switched = false;
+            for mut job in jobs {
+                let (want_mtp, switched) = {
+                    let peer = self.dual.as_ref().expect("dual peer");
+                    let df = self.active[job.active_idx]
+                        .batch_df
+                        .as_mut()
+                        .expect("batch_df");
+                    let can_df = if df.selector.use_mtp() {
+                        job.commit + block <= draft_ctx
+                    } else {
+                        job.d_new + block <= draft_ctx
+                    };
+                    let want = batch_want_mtp(peer, df, can_df, self.depth);
+                    let sw = df.selector.set_use_mtp(want);
+                    (want, sw)
+                };
+                any_switched |= switched;
+                if want_mtp {
+                    if switched {
+                        self.flush_df_mtp(job.active_idx)?;
+                    }
+                    mtp_jobs.push(job);
+                } else {
+                    if switched {
+                        let df = self.active[job.active_idx]
+                            .batch_df
+                            .as_mut()
+                            .expect("batch_df");
+                        df.d_base = job.old_start;
+                        df.d_ctx_pos = 0;
+                        job.d_old = 0;
+                        job.d_new = job.commit;
+                        df.m_start = job.old_start as u32;
+                        df.m_tokens.clear();
+                        df.m_taps.clear();
+                    }
+                    if job.d_new + block <= draft_ctx {
+                        df_jobs.push(job);
+                    }
+                }
+            }
+            if !mtp_jobs.is_empty() {
+                self.run_dual_mtp_jobs(&mtp_jobs, &raw_taps)?;
+            }
             let adaptive_on = self
                 .dual
                 .as_ref()
@@ -487,23 +591,60 @@ impl BatchMtp<'_> {
                 .selector
                 .dflash
                 .is_adaptive();
-            let steady = adaptive_on && jobs.len() == s_count && !finished.iter().any(|&f| f);
-            self.run_dual_df_jobs(&jobs, &raw_taps, host_d.as_deref(), Some(&finished))?;
+            let steady = adaptive_on
+                && !any_switched
+                && df_jobs.len() + mtp_jobs.len() == s_count
+                && !finished.iter().any(|&f| f);
+            let mut staged_m: Vec<(usize, Vec<f32>)> = Vec::with_capacity(df_jobs.len());
+            if !df_jobs.is_empty() {
+                let host_d = host_d_taps(&raw_taps, rows.len(), d_w, total);
+                let runner = self.core.target.runner();
+                let raw = {
+                    let p = self.dual.as_mut().expect("dual peer");
+                    run_dflash_chunks_with(
+                        p.dflash,
+                        p.draft_ctx,
+                        p.block,
+                        &df_jobs,
+                        |job| TapJob {
+                            slot: job.slot,
+                            anchor: job.anchor,
+                            start: job.d_new,
+                            ctx_pos: job.d_old,
+                            taps: dual_d_taps(
+                                &raw_taps,
+                                host_d.as_deref(),
+                                job.tap_row_off,
+                                job.commit,
+                                d_w,
+                                total,
+                            ),
+                        },
+                        |chunk| {
+                            for job in chunk {
+                                let mt = read_cols_at(
+                                    runner,
+                                    &raw_taps,
+                                    job.tap_row_off,
+                                    job.commit,
+                                    total,
+                                    d_w,
+                                    m_w,
+                                )?;
+                                staged_m.push((job.active_idx, mt));
+                            }
+                            Ok(())
+                        },
+                    )?
+                };
+                self.assign_dual_df_drafts(&df_jobs, raw, Some(&finished));
+            }
             if steady && self.core.target.rank().is_none_or(|r| r == 0) {
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
                 self.dual.as_mut().expect("dual peer").pending_timing =
                     Some((rows.len() as u32, ms));
             }
-            for job in &jobs {
-                let m_taps = read_cols_at(
-                    self.core.target.runner(),
-                    &raw_taps,
-                    job.tap_row_off,
-                    job.commit,
-                    total,
-                    d_w,
-                    m_w,
-                )?;
+            for (job, (_, m_taps)) in df_jobs.iter().zip(staged_m) {
                 let need_flush = {
                     let df = self.active[job.active_idx]
                         .batch_df
@@ -557,6 +698,29 @@ impl BatchMtp<'_> {
         Ok(())
     }
 
+    fn run_dual_mtp_jobs(&mut self, jobs: &[DualDfJob], raw_taps: &TapsBuf) -> Result<(), Error> {
+        let chain_n = jobs
+            .iter()
+            .map(|j| self.depth.min(j.avail))
+            .min()
+            .unwrap_or(0);
+        if chain_n == 0 {
+            return Ok(());
+        }
+        self.apply_batch_mtp(jobs, raw_taps, chain_n, true, |j| {
+            (
+                j.active_idx,
+                MtpJob {
+                    slot: j.slot,
+                    old_start: j.old_start as u32,
+                    new_start: j.new_start,
+                    tokens: &j.committed,
+                    tap_row_off: j.tap_row_off,
+                },
+            )
+        })
+    }
+
     fn run_dual_df_jobs(
         &mut self,
         jobs: &[DualDfJob],
@@ -600,7 +764,10 @@ impl BatchMtp<'_> {
                 let avail = drafts.len().min(job.avail);
                 let seq = &mut self.active[job.active_idx];
                 let df = seq.batch_df.as_mut().expect("batch_df");
-                let k = df.spec.choose(lp.as_deref(), avail, drafts.len());
+                let k = df
+                    .selector
+                    .dflash
+                    .choose(lp.as_deref(), avail, drafts.len());
                 drafts.truncate(k);
                 seq.drafts = drafts;
                 df.last_lp = lp;
@@ -621,7 +788,11 @@ impl BatchMtp<'_> {
                 let k = seq.drafts.len().min(seq.room(self.core.max_ctx));
                 fixed_rows += 1 + k;
                 if let Some(df) = &seq.batch_df {
-                    fixed_exp += peer.adaptive.expected_slot(&df.rates, k);
+                    fixed_exp += if df.selector.use_mtp() {
+                        df.selector.mtp.ratio(k, None, k).0
+                    } else {
+                        peer.adaptive.expected_slot(&df.rates, k)
+                    };
                 }
             }
         }
@@ -635,7 +806,7 @@ impl BatchMtp<'_> {
                     .expect("batch_df");
                 (
                     &df.rates,
-                    &df.spec,
+                    &df.selector.dflash,
                     drafts.len().min(job.avail),
                     lp.as_deref(),
                 )

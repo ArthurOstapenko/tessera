@@ -930,40 +930,18 @@ impl BatchMtp<'_> {
                 }
             }
             let chain_n = jobs.iter().map(|j| j.avail).min().unwrap_or(0);
-            let mtp_jobs: Vec<MtpJob<'_>> = jobs
-                .iter()
-                .map(|j| MtpJob {
-                    slot: j.slot,
-                    old_start: j.old_start,
-                    new_start: j.new_start,
-                    tokens: &j.committed,
-                    tap_row_off: j.tap_row_off,
-                })
-                .collect();
-            if chain_n >= 2 && self.drafter.lanes().is_some() {
-                for j in &jobs {
-                    self.ensure_slot_pages(j.slot, j.new_start + chain_n - 1)?;
-                }
-            }
-            let batch_specs: Vec<SpecLen> = if self.spec_len.is_adaptive() {
-                jobs.iter()
-                    .map(|j| self.active[j.active_idx].spec.clone())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let vocab = jobs
-                .iter()
-                .filter_map(|j| self.active[j.active_idx].draft_vocab.limit())
-                .max();
-            let (drafts_all, lps_all) =
-                self.draft_jobs(&mtp_jobs, &raw_taps, chain_n, &batch_specs, vocab)?;
-            for ((job, drafts), lps) in jobs.into_iter().zip(drafts_all).zip(lps_all) {
-                let seq = &mut self.active[job.active_idx];
-                seq.drafts = drafts;
-                seq.draft_lps = lps;
-                seq.mtp_valid = job.new_start;
-            }
+            self.apply_batch_mtp(&jobs, &raw_taps, chain_n, false, |j| {
+                (
+                    j.active_idx,
+                    MtpJob {
+                        slot: j.slot,
+                        old_start: j.old_start,
+                        new_start: j.new_start,
+                        tokens: &j.committed,
+                        tap_row_off: j.tap_row_off,
+                    },
+                )
+            })?;
         }
         for seq in retire_finished(&mut self.active, &finished) {
             self.retire_slot(seq.slot, seq.history, seq.mtp_valid);
