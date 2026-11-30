@@ -396,7 +396,11 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         o.slots,
     );
     let kv_on = attach_kv(o, &settings, &mut engine)?;
-    check_lowering(o, &mut engine, Some((o.slots * pair.block).min(16)))?;
+    check_lowering(
+        o,
+        &mut engine,
+        Some((o.slots * pair.block).min(settings.own_rows)),
+    )?;
     let generate = front(load, b.mode, &engine, target, &settings)?;
     let sl = fine_conf(spec_len(
         load,

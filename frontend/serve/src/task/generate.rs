@@ -231,10 +231,28 @@ pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
         rows.push(slots);
     }
     if let Some(extra) = extra_rows.filter(|&r| r > 1) {
-        for r in [2, 3, 4, 5, 6, 7, 10, 12, 14, extra] {
-            if r <= extra && !rows.contains(&r) {
+        let mut r = 2usize;
+        while r <= extra {
+            if !rows.contains(&r) {
                 rows.push(r);
             }
+            r += if r < 8 {
+                1
+            } else if r < 16 {
+                2
+            } else if r < 24 {
+                4
+            } else {
+                8
+            };
+        }
+        let top = if extra <= 24 {
+            extra
+        } else {
+            extra.div_ceil(8) * 8
+        };
+        if !rows.contains(&top) {
+            rows.push(top);
         }
     }
     rows

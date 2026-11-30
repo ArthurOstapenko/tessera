@@ -276,7 +276,11 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         pair.layer,
         o.slots,
     );
-    check_lowering(o, &mut engine, Some((o.slots * (depth + 1)).min(16)))?;
+    check_lowering(
+        o,
+        &mut engine,
+        Some((o.slots * (depth + 1)).min(settings.own_rows)),
+    )?;
     let generate = front(load, b.mode, &engine, target, &settings)?;
     if o.slots > 1 {
         return serve_batch(load, &mut engine, &mut drafter, generate, depth);
@@ -379,7 +383,11 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         engine.device(),
         o.slots,
     );
-    check_lowering(o, &mut engine, Some((o.slots * dflash_block).min(16)))?;
+    check_lowering(
+        o,
+        &mut engine,
+        Some((o.slots * dflash_block).min(settings.own_rows)),
+    )?;
     let generate = front(load, b.mode, &engine, target, &settings)?;
     let d_sl = fine_conf(spec_len(
         load,
