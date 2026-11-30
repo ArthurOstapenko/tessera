@@ -786,7 +786,11 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 ks,
             )
         }
-        "bf16" if m <= 32 && n.is_multiple_of(32) && k.is_multiple_of(64) => (MmKind::Bf16, 1),
+        "bf16"
+            if (m <= 16 || n < 4096) && m <= 32 && n.is_multiple_of(32) && k.is_multiple_of(64) =>
+        {
+            (MmKind::Bf16, 1)
+        }
         "bf16" if k.is_multiple_of(16) => {
             let steps = k.div_ceil(32);
             let set = set_ks(tree, "fast_mm_bf16_sk", steps);

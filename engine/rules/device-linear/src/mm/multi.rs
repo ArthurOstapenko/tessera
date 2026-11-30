@@ -256,7 +256,10 @@ pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         reads.push(w);
     }
     let chunks = first.k / 256;
-    let ks = {
+    let max_nb = if wide { 112 } else { 128 };
+    let ks = if chunks <= 1 || total_nb >= max_nb {
+        1
+    } else {
         let mut d = 240usize.div_ceil(total_nb).min(3).min(chunks);
         while d > 1 && !chunks.is_multiple_of(d) {
             d -= 1;
