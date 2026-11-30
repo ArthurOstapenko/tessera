@@ -318,20 +318,17 @@ static __device__ __forceinline__ void fc1_stream(
     if (c0 > 0u) prim::block_sync();
     u32 wpb = (nb <= 2u) ? (8u / nb) : 2u;
     u32 b = j / wpb, r_base = j - b * wpb;
-    if (b < nb) {
+    if (b < nb && r_base < n) {
       u32 at = ((blk0 + c0 + b) << 7u) + (lane << 2u);
       float4 sv = *(const float4*)(su + at);
       float4 sg = signs ? *(const float4*)(signs + at) : make_float4(1.f, 1.f, 1.f, 1.f);
       float sc[4] = {sv.x * sg.x, sv.y * sg.y, sv.z * sg.z, sv.w * sg.w};
-      for (u32 r = r_base; r < 8u; r += wpb) {
-        float v[4] = {};
-        if (r < n) {
-          u32 tok = get_tok(r);
-          float4 xv = *(const float4*)(x + (u64)tok * hidden + at);
-          v[0] = xv.x * sc[0]; v[1] = xv.y * sc[1]; v[2] = xv.z * sc[2]; v[3] = xv.w * sc[3];
-          trellis::wht128(v, trellis::INV_SQRT128);
-        }
-        pf_store_bfrag(btab, b, r, lane, r < n, v);
+      for (u32 r = r_base; r < n; r += wpb) {
+        u32 tok = get_tok(r);
+        float4 xv = *(const float4*)(x + (u64)tok * hidden + at);
+        float v[4] = {xv.x * sc[0], xv.y * sc[1], xv.z * sc[2], xv.w * sc[3]};
+        trellis::wht128(v, trellis::INV_SQRT128);
+        pf_store_bfrag(btab, b, r, lane, true, v);
       }
     }
     for (u32 g = 0u; g < nb; g++) {
@@ -425,8 +422,8 @@ static __device__ __forceinline__ void swiglu_from_gpart(
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) a[i] = (gv[i] / (1.0f + __expf(-gv[i]))) * uv[i] * ds[i];
     trellis::wht128(a, trellis::INV_SQRT128);
+    pf_store_bfrag(btab, 0u, j, lane, true, a);
   }
-  pf_store_bfrag(btab, 0u, j, lane, true, a);
 }
 
 // Reduces fc1 partials and packs bfrag tiles for fc2_pf.
@@ -649,8 +646,8 @@ static __device__ __forceinline__ void fc1_pf_body(
       a[2] = (g2 / (1.0f + __expf(-g2))) * (au[ti][2] * su.z) * sd.z;
       a[3] = (g3 / (1.0f + __expf(-g3))) * (au[ti][3] * su.w) * sd.w;
       trellis::wht128(a, trellis::INV_SQRT128);
+      pf_store_bfrag(sm.k.btab[0], ti, j, lane, true, a);
     }
-    pf_store_bfrag(sm.k.btab[0], ti, j, lane, true, a);
   }
   prim::block_sync();
   uint4* dst4 = reinterpret_cast<uint4*>(act_dst);

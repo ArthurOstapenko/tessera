@@ -63,8 +63,7 @@ constexpr u32 MX8_TILE = trellis::MX8_TILE;
 
 static __device__ __forceinline__ void pf_store_bfrag(
     u32* btab, u32 ti, u32 row, u32 lane, bool valid, const float v[4]) {
-  (void)valid;
-  trellis::store_bfrag_mx8(btab + ti * MX8_TILE, row, lane, v);
+  if (valid) trellis::store_bfrag_mx8(btab + ti * MX8_TILE, row, lane, v);
 }
 
 template <u32 K, u32 BOOK, u32 NT>
@@ -107,23 +106,24 @@ static __device__ __forceinline__ void pf_turn_slot_blk(
     const float* x, const float* signs, const float* gsu, const float* usu, u32* dst_blk,
     Pf1TurnSmem& sm, u32 c0, u32 hidden, u32 n, TokFn get_tok) {
   u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, at = (c0 << 7u) + (lane << 2u);
-  float4 gsv4 = *(const float4*)(gsu + at), usv4 = *(const float4*)(usu + at);
-  float4 sg = signs ? *(const float4*)(signs + at) : make_float4(1.f, 1.f, 1.f, 1.f);
-  float scg[4] = {gsv4.x * sg.x, gsv4.y * sg.y, gsv4.z * sg.z, gsv4.w * sg.w};
-  float scu[4] = {usv4.x * sg.x, usv4.y * sg.y, usv4.z * sg.z, usv4.w * sg.w};
   u32 nt = (n + 7u) >> 3u;
-  for (u32 ti = 0u; ti < nt; ti++) {
-    u32 r = (ti << 3u) + j;
-    float vg[4] = {}, vu[4] = {};
-    if (r < n) {
-      u32 tok = get_tok(r);
-      float4 xv = *(const float4*)(x + (u64)tok * hidden + at);
-      vg[0] = xv.x * scg[0]; vg[1] = xv.y * scg[1]; vg[2] = xv.z * scg[2]; vg[3] = xv.w * scg[3];
-      vu[0] = xv.x * scu[0]; vu[1] = xv.y * scu[1]; vu[2] = xv.z * scu[2]; vu[3] = xv.w * scu[3];
-      trellis::wht128(vg, trellis::INV_SQRT128); trellis::wht128(vu, trellis::INV_SQRT128);
+  if (j < n) {
+    float4 gsv4 = *(const float4*)(gsu + at), usv4 = *(const float4*)(usu + at);
+    float4 sg = signs ? *(const float4*)(signs + at) : make_float4(1.f, 1.f, 1.f, 1.f);
+    float scg[4] = {gsv4.x * sg.x, gsv4.y * sg.y, gsv4.z * sg.z, gsv4.w * sg.w};
+    float scu[4] = {usv4.x * sg.x, usv4.y * sg.y, usv4.z * sg.z, usv4.w * sg.w};
+    for (u32 ti = 0u; ti < nt; ti++) {
+      u32 r = (ti << 3u) + j;
+      if (r < n) {
+        u32 tok = get_tok(r);
+        float4 xv = *(const float4*)(x + (u64)tok * hidden + at);
+        float vg[4] = {xv.x * scg[0], xv.y * scg[1], xv.z * scg[2], xv.w * scg[3]};
+        float vu[4] = {xv.x * scu[0], xv.y * scu[1], xv.z * scu[2], xv.w * scu[3]};
+        trellis::wht128(vg, trellis::INV_SQRT128); trellis::wht128(vu, trellis::INV_SQRT128);
+        pf_store_bfrag(sm.btab_g, ti, j, lane, true, vg);
+        pf_store_bfrag(sm.btab_u, ti, j, lane, true, vu);
+      }
     }
-    pf_store_bfrag(sm.btab_g, ti, j, lane, r < n, vg);
-    pf_store_bfrag(sm.btab_u, ti, j, lane, r < n, vu);
   }
   prim::block_sync();
   uint4* dg = reinterpret_cast<uint4*>(dst_blk);
