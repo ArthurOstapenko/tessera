@@ -204,7 +204,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             v
         }
         None => {
-            if prefill && inline_turn && rows <= 16 {
+            if prefill && inline_turn && (rows <= 16 || (rows > 32 && rows <= 64)) {
                 8
             } else if prefill && inline_turn {
                 32
