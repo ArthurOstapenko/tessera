@@ -97,6 +97,8 @@ pub(crate) struct Runner<D: Device> {
     kv: KvMem<D>,
     /// Per-slot device snapshots of recurrent kept state.
     state_snaps: Vec<Option<DeviceBuffer<D>>>,
+    /// The ROCm token sampler, opened on the first sampled step.
+    sampler: Option<tessera_gpukit::sample::RocmSampler<D>>,
 }
 
 /// Launches a closed gate holds, under any driver queue.
@@ -175,6 +177,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             pager: None,
             kv: KvMem::default(),
             state_snaps: Vec::new(),
+            sampler: None,
         };
         runner.replan(&plan)?;
         Ok(runner)
@@ -833,6 +836,30 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn precision(&self) -> tessera_codegen::Precision {
         tessera_codegen::Precision::of(D::BACKEND)
+    }
+
+    fn can_sample_rows(&self) -> bool {
+        D::BACKEND == Backend::Rocm
+    }
+
+    fn sample_rows(
+        &mut self,
+        slot: Slot,
+        vocab: usize,
+        rows: &[tessera_run::SampleRow],
+    ) -> Result<Option<Vec<u32>>, Error> {
+        self.check_ready()?;
+        if D::BACKEND != Backend::Rocm || slot.form.dtype() != DType::F32 {
+            return Ok(None);
+        }
+        let ptr = self.buffer(slot).device_ptr() + slot.at(0) as u64;
+        let sampler = match &mut self.sampler {
+            Some(s) => s,
+            None => self
+                .sampler
+                .insert(tessera_gpukit::sample::RocmSampler::open()?),
+        };
+        Ok(Some(sampler.draw(self.ctx, ptr, vocab, rows)?))
     }
 
     fn upload_weight(&mut self, weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {

@@ -19,6 +19,7 @@ tessera_device::device_module!(pub(crate) rocm_mm_source = Rocm("rocm_mm.kernel"
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RocmMmForm {
     Bf16,
+    F32,
     Int4,
     Mxfp8,
 }
@@ -36,6 +37,7 @@ impl RocmMmForm {
             (RocmMmForm::Bf16, 64, _, true) => "rocm_mm_bf16_r64x128_sk",
             (RocmMmForm::Bf16, _, _, false) => "rocm_mm_bf16_r128",
             (RocmMmForm::Bf16, _, _, true) => "rocm_mm_bf16_r128_sk",
+            (RocmMmForm::F32, _, _, split) => self.name(split),
             (RocmMmForm::Int4, 16, _, false) => "rocm_mm_int4_r16",
             (RocmMmForm::Int4, 16, _, true) => "rocm_mm_int4_r16_sk",
             (RocmMmForm::Int4, 32, _, false) => "rocm_mm_int4_r32",
@@ -57,6 +59,8 @@ impl RocmMmForm {
         match (self, split) {
             (RocmMmForm::Bf16, false) => "rocm_mm_bf16",
             (RocmMmForm::Bf16, true) => "rocm_mm_bf16_sk",
+            (RocmMmForm::F32, false) => "rocm_mm_f32",
+            (RocmMmForm::F32, true) => "rocm_mm_f32_sk",
             (RocmMmForm::Int4, false) => "rocm_mm_int4_g32",
             (RocmMmForm::Int4, true) => "rocm_mm_int4_g32_sk",
             (RocmMmForm::Mxfp8, false) => "rocm_mm_mxfp8",
@@ -71,6 +75,7 @@ impl RocmMmForm {
             (RocmMmForm::Bf16, 64, 64) => 16 * 1024,
             (RocmMmForm::Bf16, 64, _) => 24 * 1024,
             (RocmMmForm::Bf16, _, _) => 32 * 1024,
+            (RocmMmForm::F32, _, _) => 9 * 1024,
             (RocmMmForm::Int4, 16, _) => 20 * 1024,
             (RocmMmForm::Int4, 32, _) => 24 * 1024,
             (_, 16, _) => 10 * 1024,
@@ -91,7 +96,7 @@ impl RocmMmForm {
     needs = rocm_needs(
         mm_smem(self.kind, self.m, self.n),
         mm_threads(self.kind, self.m, self.n),
-        !is_bf16_mv(self.kind, self.m),
+        !is_bf16_mv(self.kind, self.m) && self.kind != RocmMmForm::F32,
     ),
     order = Order::PerConfig,
     source = Source::rocm(
@@ -153,7 +158,9 @@ fn mm_smem(kind: RocmMmForm, m: usize, n: usize) -> usize {
 }
 
 fn mm_tile(kind: RocmMmForm, m: usize, n: usize) -> (usize, usize) {
-    if m <= 16 {
+    if kind == RocmMmForm::F32 {
+        (32, 32)
+    } else if m <= 16 {
         (16, 64)
     } else if matches!(kind, RocmMmForm::Bf16 | RocmMmForm::Int4) && m <= 32 {
         (32, 64)
@@ -371,13 +378,15 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<RocmSite, String>> {
         "bf16" if (m <= 32 && k.is_multiple_of(8)) || k.is_multiple_of(16) => RocmMmForm::Bf16,
         "bf16" if m <= 32 => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 16 for bf16"))),
+        "f32" if k.is_multiple_of(4) => RocmMmForm::F32,
+        "f32" => return Some(Err(format!("k={k} is not a multiple of 4 for f32"))),
         "int4_g32" if k.is_multiple_of(32) => RocmMmForm::Int4,
         "int4_g32" => return Some(Err(format!("k={k} is not a multiple of 32 for int4_g32"))),
         "mxfp8" if k.is_multiple_of(32) => RocmMmForm::Mxfp8,
         "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 32 for mxfp8"))),
         other => {
             return Some(Err(format!(
-                "weight form {other} (supports bf16, int4_g32, mxfp8)"
+                "weight form {other} (supports f32, bf16, int4_g32, mxfp8)"
             )));
         }
     };

@@ -80,7 +80,6 @@ TESSERA_FN void dec_grp_stage_q(DecGrpSmem<D>& sm, const DecArgs& a, u32 r_base,
 // Packs up to 8 same-slot rows into WMMA tiles.
 template <u32 D, u32 KV_FMT>
 TESSERA_FN void dec_grp_body(const DecArgs& a) {
-    constexpr bool KV_BF16 = (KV_FMT == 1u);
     constexpr u32 DT = D / 16u;
     constexpr u32 NT_K = DEC_GRP_BK / 16u;
 
@@ -168,7 +167,7 @@ TESSERA_FN void dec_grp_body(const DecArgs& a) {
             float l_sum = 0.0f;
 
             for (u32 t0 = k_start; t0 < k_end; t0 += DEC_GRP_BK) {
-                flash_stage<D, DEC_GRP_BK, DEC_GRP_THREADS, KV_BF16, false>(
+                flash_stage<D, DEC_GRP_BK, DEC_GRP_THREADS, KV_FMT, false>(
                     sm.stage.s_k, sm.stage.s_vt, a.k_buf, kept, run_slot, kvh, a.kv_heads, t0,
                     k_end, tid);
                 flash_sync();
@@ -195,7 +194,7 @@ TESSERA_FN void dec_grp_body(const DecArgs& a) {
                     flash_mask<NT_K>(sc, row, t0, k_end, half);
                 }
 
-                flash_stage<D, DEC_GRP_BK, DEC_GRP_THREADS, KV_BF16, true>(
+                flash_stage<D, DEC_GRP_BK, DEC_GRP_THREADS, KV_FMT, true>(
                     sm.stage.s_k, sm.stage.s_vt, a.v_buf, kept, run_slot, kvh, a.kv_heads, t0,
                     k_end, tid);
                 flash_sync();

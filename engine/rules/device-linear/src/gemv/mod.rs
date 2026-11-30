@@ -1,4 +1,4 @@
-//! Streaming decode GEMV for BF16, MXFP8 and INT4 weights.
+//! Streaming decode GEMV for BF16, F32, MXFP8 and INT4 weights.
 
 use crate::epi::{gemv_launch, gemv_load_for};
 use crate::{Backend, WARPS, cuda_rule, needs, rocm_rule, trip};
@@ -31,13 +31,20 @@ enum GemvKind {
     Bf16Narrow,
     /// RDNA 3/3.5 only: one 128-thread group per row.
     Bf16Narrow4,
+    /// RDNA 3/3.5 only: four rows per 128-thread group.
+    F32,
+    /// RDNA 3/3.5 only: one 256-thread group per row.
+    F32Narrow,
     Mxfp8,
     Int4,
 }
 
 impl GemvKind {
     fn is_bf16(self) -> bool {
-        !matches!(self, GemvKind::Mxfp8 | GemvKind::Int4)
+        !matches!(
+            self,
+            GemvKind::Mxfp8 | GemvKind::Int4 | GemvKind::F32 | GemvKind::F32Narrow
+        )
     }
 }
 
@@ -74,7 +81,7 @@ fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize) -> Spec {
             n.div_ceil(warps),
             trip(8, 8, 3, 48),
         ),
-        (false, Bf16Narrow | Bf16Narrow4) => (
+        (false, Bf16Narrow | Bf16Narrow4 | F32 | F32Narrow) => (
             "tessera_gemv_bf16_narrow",
             "fast_gemv_bf16",
             warps * 4,
@@ -125,6 +132,14 @@ fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize) -> Spec {
             n,
             rocm_trip(8.0, 4.0, 0.0, 0.0),
         ),
+        (true, F32 | F32Narrow) => {
+            let (entry, smem, groups) = match kind {
+                F32Narrow => ("rocm_gemv_f32_narrow", WARPS * 4, n),
+                _ => ("rocm_gemv_f32", 0, n.div_ceil(4)),
+            };
+            let trip = rocm_trip(4.0, 0.0, 0.0, 0.0);
+            (entry, "rocm_gemv_f32", smem, groups, trip)
+        }
         (true, Int4) => (
             "rocm_gemv_int4",
             "rocm_gemv_int4_g32",
@@ -250,6 +265,8 @@ fn gemv_load(k: &FastGemv, _: usize) -> Option<Load> {
     let step = match k.kind {
         GemvKind::Bf16 | GemvKind::Bf16R2 => 256.0,
         GemvKind::Bf16Narrow | GemvKind::Bf16Narrow4 => (k.warps * 256) as f64,
+        GemvKind::F32 => 128.0,
+        GemvKind::F32Narrow => (k.warps * 128) as f64,
         GemvKind::Bf16R4 | GemvKind::Mxfp8 | GemvKind::Int4 => 1024.0,
     };
     let trips = k.k as f64 / step;
@@ -356,6 +373,9 @@ fn rocm_kind(
         "bf16" if k.is_multiple_of(8) && k >= 256 && n <= 2048 => GemvKind::Bf16R2,
         "bf16" if k.is_multiple_of(8) => GemvKind::Bf16,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
+        "f32" if k.is_multiple_of(4) && n <= 128 && k >= 256 => GemvKind::F32Narrow,
+        "f32" if k.is_multiple_of(4) => GemvKind::F32,
+        "f32" => return Some(Err(format!("k={k} is not a multiple of 4 for f32"))),
         "int4_g32" if k.is_multiple_of(32) => GemvKind::Int4,
         "int4_g32" => return Some(Err(format!("k={k} is not a multiple of 32 for int4_g32"))),
         "mxfp8" if mode == 0 && k.is_multiple_of(32) => GemvKind::Mxfp8,
@@ -363,7 +383,7 @@ fn rocm_kind(
         "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 32 for mxfp8"))),
         other => {
             return Some(Err(format!(
-                "weight form {other} (supports bf16, int4_g32, mxfp8)"
+                "weight form {other} (supports f32, bf16, int4_g32, mxfp8)"
             )));
         }
     };
@@ -407,8 +427,8 @@ fn check_gemv(
     let bf16 = kind.is_bf16();
     let (warps, custom_warps, min_blocks) = if rocm {
         let threads = match kind {
-            GemvKind::Bf16Narrow | GemvKind::Bf16R4 => THREADS,
-            GemvKind::Bf16Narrow4 => 128,
+            GemvKind::Bf16Narrow | GemvKind::Bf16R4 | GemvKind::F32Narrow => THREADS,
+            GemvKind::Bf16Narrow4 | GemvKind::F32 => 128,
             _ => 64,
         };
         (threads / 32, false, None)

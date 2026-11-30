@@ -214,6 +214,10 @@ impl<'a> BatchDFlash<'a> {
             let skip = self
                 .core
                 .restore_store(item.slot, &item.request.tokens[..limit], skip)?;
+            if skip > 0 {
+                let prefix = &item.request.tokens[..skip];
+                self.core.target.seed_ple(item.slot, prefix);
+            }
             notify_kept(&mut item.sink, skip);
             let d_base = skip + self.initial_d_base(item.request.tokens.len() - skip);
             self.prefilling.push_back(DFlashPrefill {

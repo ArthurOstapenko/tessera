@@ -176,22 +176,33 @@ fn answer(batch: &mut Batch, tokens: Vec<u32>) -> Vec<Event> {
     taken.try_iter().collect()
 }
 
-/// Stateful prompts never resume from kept rows.
+fn kept_k(ev: &[Event]) -> Option<usize> {
+    ev.iter().find_map(|e| match *e {
+        Event::Kept(k) => Some(k),
+        _ => None,
+    })
+}
+
+/// Stateful PLE models reuse prompt snapshots and exact tails.
 #[test]
-fn stateful_skips_no_prefix() {
+fn stateful_ple_reuses_prefix() {
     let mut engine = ple_engine(None);
-    assert!(engine.stateful());
+    assert!(engine.stateful() && engine.exact_tail_reusable());
     let mut batch = Batch::new(&mut engine, Box::new(Fair));
     batch.reuse();
     let base = vec![1u32, 3, 5, 2, 7];
-    let first = collect_ids(&answer(&mut batch, base.clone()));
-    let longer = [&base[..], &first[..]].concat();
-    let events = answer(&mut batch, longer.clone());
-    assert!(!events.iter().any(|e| matches!(e, Event::Kept(_))));
-    assert_eq!(batch.totals().unwrap().hits, 0);
-    let mut fresh = ple_engine(None);
-    let want = answer(&mut Batch::new(&mut fresh, Box::new(Fair)), longer);
-    assert_eq!(collect_ids(&events), collect_ids(&want));
+    answer(&mut batch, base.clone());
+    let check = |b: &mut Batch<'_>, p: Vec<u32>, min_k: usize| {
+        let ev = answer(b, p.clone());
+        assert!(kept_k(&ev).is_some_and(|k| k >= min_k));
+        let (got, mut f) = (collect_ids(&ev), ple_engine(None));
+        let exp = collect_ids(&answer(&mut Batch::new(&mut f, Box::new(Fair)), p));
+        assert_eq!(got, exp);
+        got
+    };
+    let sib = [&base[..], &[9u32, 4]].concat();
+    let out = check(&mut batch, sib.clone(), base.len());
+    check(&mut batch, [&sib[..], &out[..]].concat(), sib.len());
 }
 
 /// Stateful sconv+SWA models reuse exact tails and prompt snapshots.

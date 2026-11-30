@@ -30,6 +30,14 @@ struct ts_dim3 {
 #define threadIdx TS_DIM3(__builtin_amdgcn_workitem_id)
 #define blockIdx TS_DIM3(__builtin_amdgcn_workgroup_id)
 #define blockDim TS_DIM3(__builtin_amdgcn_workgroup_size)
+#define TS_GROUPS(d)                                                                     \
+    static __device__ inline uint ts_groups_##d() {                                      \
+        return __builtin_amdgcn_grid_size_##d() / __builtin_amdgcn_workgroup_size_##d(); \
+    }
+TS_GROUPS(x)
+TS_GROUPS(y)
+TS_GROUPS(z)
+#define gridDim TS_DIM3(ts_groups)
 
 static __device__ inline void __syncthreads() { __builtin_amdgcn_s_barrier(); }
 

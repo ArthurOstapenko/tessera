@@ -28,8 +28,10 @@ fn sunk_entry(cuda: bool, width: usize, kv_form: &str) -> Option<&'static str> {
         (true, 128, "fp8") => Some("cuda_flash_sunk_128_fp8"),
         (false, 64, "f32") => Some("rocm_flash_sunk_64_f32"),
         (false, 64, "bf16") => Some("rocm_flash_sunk_64_bf16"),
+        (false, 64, "fp8") => Some("rocm_flash_sunk_64_fp8"),
         (false, 128, "f32") => Some("rocm_flash_sunk_128_f32"),
         (false, 128, "bf16") => Some("rocm_flash_sunk_128_bf16"),
+        (false, 128, "fp8") => Some("rocm_flash_sunk_128_fp8"),
         _ => None,
     }
 }

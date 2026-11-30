@@ -144,8 +144,10 @@ fn rocm_sunk_entries() {
     for entry in [
         "rocm_flash_sunk_64_f32",
         "rocm_flash_sunk_64_bf16",
+        "rocm_flash_sunk_64_fp8",
         "rocm_flash_sunk_128_f32",
         "rocm_flash_sunk_128_bf16",
+        "rocm_flash_sunk_128_fp8",
     ] {
         assert!(src.contains(entry), "missing {entry}");
     }
@@ -175,6 +177,16 @@ fn rocm_sunk_selection() {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), "flash_sunk_rocm");
     }
+
+    // FP8 kept KV picks the fp8 entry.
+    let g_kept = common::kept_graph_sunk(Mask::Back(127), 256, 256, true);
+    let dev_fp8 = dev.clone().pinned(Pins::default().kept(FP8_FORM));
+    let plan = lower(&g_kept, 0, &[(Context, 256), (Rows, 128)], &dev_fp8).unwrap();
+    let hit = plan.steps.iter().find(|s| s.rule == "flash_sunk_rocm");
+    assert_eq!(
+        &*hit.expect("flash_sunk_rocm").kernel.entry(),
+        "rocm_flash_sunk_128_fp8"
+    );
 
     // Decode rows < 16 must pick rocm_decode, not flash_sunk_rocm.
     let plan_dec = lower(&g_fused, 0, &[(Context, 512), (Rows, 4)], &dev).unwrap();

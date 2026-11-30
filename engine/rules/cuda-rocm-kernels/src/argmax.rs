@@ -50,7 +50,7 @@ fn grid(s: &Step, counts: &[usize], across: usize, down: usize) -> Vec<Launch> {
     vec![Launch::plain(s, counts, shape)]
 }
 
-fn u32_out<K>(_: &K, form: &dyn Stored) -> bool {
+pub(crate) fn u32_out<K>(_: &K, form: &dyn Stored) -> bool {
     form.name() == "u32"
 }
 

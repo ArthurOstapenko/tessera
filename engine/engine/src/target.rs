@@ -284,6 +284,10 @@ impl Hooks for Engine {
         Engine::copy_state(self, slot, save)
     }
 
+    fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
+        Engine::seed_ple(self, slot, prefix);
+    }
+
     fn tap_width(&self) -> Option<usize> {
         self.taps
     }
@@ -516,8 +520,16 @@ impl Hooks for Engine {
         if sampler.greedy() {
             return self.step_taps_last(rows);
         }
-        let (mut logits, _, taps) = self.logits_local(rows, &[0], true, false)?;
-        let anchor = sampler.draw_row(&mut logits, None, &[]);
+        let (param, vocab) = (sample_row(sampler), self.vocab.ok_or(Error::Scores)?);
+        let (out, taps) = self.tapped(rows, &[0], (Head::Full(None), false), Role::Logits, true)?;
+        let anchor = match self.runner.sample_rows(out, vocab, &[param])? {
+            Some(ids) => ids[0],
+            None => {
+                let mut logits = self.read_floats(out, vocab)?;
+                sampler.weights(&mut logits, None, &[]).draw(param.unit)
+            }
+        };
+        self.report();
         Ok((anchor, taps.expect("taps were asked for")))
     }
 
@@ -566,5 +578,33 @@ impl Hooks for Engine {
         let (mut row, _, taps) = self.logits_local(rows, &last, taps, false)?;
         let mut sampler = Sampler::new(Sampling::default());
         Ok((sampler.draw_row(&mut row, Some(&rules.0), &rules.1), taps))
+    }
+}
+
+/// One row's device sampling settings. Takes one draw from `sampler`.
+pub(crate) fn sample_row(sampler: &mut Sampler) -> tessera_run::SampleRow {
+    let c = sampler.config();
+    let unit = sampler.unit();
+    tessera_run::SampleRow::new(c.temperature, c.top_p, c.min_p, unit, c.top_k as u32)
+}
+
+impl Engine {
+    /// Whether the runner draws sampled tokens on the device.
+    pub(crate) fn can_sample_rows(&self) -> bool {
+        self.vocab.is_some() && self.runner.can_sample_rows()
+    }
+
+    /// Draws each row's last token on the device.
+    pub(crate) fn last_sampled(
+        &mut self,
+        rows: &[Row],
+        params: &[tessera_run::SampleRow],
+    ) -> Result<Vec<u32>, Error> {
+        let (picks, vocab) = (crate::ends(rows), self.vocab.ok_or(Error::Scores)?);
+        let wants = Wants::role(&self.graph, self.full, Role::Logits);
+        let out = self.run(rows, &picks, Head::Full(None), wants)?[0];
+        let ids = self.runner.sample_rows(out, vocab, params)?;
+        self.report();
+        ids.ok_or(Error::Scores)
     }
 }

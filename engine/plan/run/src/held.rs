@@ -45,6 +45,8 @@ fn copy_span(
 pub enum Holds {
     Weights,
     Kept,
+    /// Host inputs, small outputs and the page table.
+    Control,
     Other,
 }
 
@@ -63,8 +65,8 @@ pub struct Held {
     table: Option<usize>,
     /// Zero-initialized counter buffer shared across split-K kernels.
     counters: Option<usize>,
-    /// Grow-only scratch buffers in `all`, per zone.
-    scratch: HashMap<u32, Vec<usize>>,
+    /// Grow-only scratch buffers in `all`, per zone and control flag.
+    scratch: HashMap<(u32, bool), Vec<usize>>,
     /// Where each of the plan's buffers lies in `all`.
     bound: Vec<usize>,
     /// Bumped whenever `all` allocates, replaces, or compacts a buffer.
@@ -96,7 +98,11 @@ impl Held {
         let mut best: Option<(&Buffer, usize)> = None;
         for (b, &need) in plan.buffers.iter().enumerate() {
             let at = self.bound[b];
-            if !self.scratch.values().any(|slots| slots.contains(&at)) {
+            let scratch = self
+                .scratch
+                .iter()
+                .any(|(&(_, ctl), s)| !ctl && s.contains(&at));
+            if !scratch {
                 continue;
             }
             let buf = &self.all[at];
@@ -493,10 +499,11 @@ impl Held {
             kept[slot.buffer as usize].push((index, slot.start()));
         }
         let mut bound = Vec::with_capacity(count);
-        let mut seen: HashMap<u32, usize> = HashMap::new();
+        let mut seen: HashMap<(u32, bool), usize> = HashMap::new();
         let mut replaced = false;
         for (b, &bytes) in plan.buffers.iter().enumerate() {
             let zone = plan.zone(b as u32);
+            let control = is_control(plan, b);
             let is_table = plan.table.is_some_and(|s| s.buffer as usize == b);
             let is_counters = plan.counters.is_some_and(|s| s.buffer as usize == b);
             let at = if !weights[b].is_empty() {
@@ -509,10 +516,10 @@ impl Held {
             } else if is_counters {
                 self.bind_counters(zone, bytes, &mut alloc, retired)?
             } else {
-                let slot = seen.entry(zone).or_insert(0);
+                let slot = seen.entry((zone, control)).or_insert(0);
                 let idx = *slot;
                 *slot += 1;
-                self.bind_scratch(zone, idx, bytes, &mut alloc, retired)?
+                self.bind_scratch((zone, control), idx, bytes, &mut alloc, retired)?
             };
             bound.push(at);
         }
@@ -540,16 +547,16 @@ impl Held {
         if let Some(s) = plan.counters {
             special[s.buffer as usize] = true;
         }
-        let mut seen: HashMap<u32, usize> = HashMap::new();
+        let mut seen: HashMap<(u32, bool), usize> = HashMap::new();
         for (b, &bytes) in plan.buffers.iter().enumerate() {
             if special[b] {
                 continue;
             }
-            let zone = plan.zone(b as u32);
-            let slot = seen.entry(zone).or_insert(0);
+            let key = (plan.zone(b as u32), is_control(plan, b));
+            let slot = seen.entry(key).or_insert(0);
             let idx = *slot;
             *slot += 1;
-            if let Some(&at) = self.scratch.get(&zone).and_then(|s| s.get(idx))
+            if let Some(&at) = self.scratch.get(&key).and_then(|s| s.get(idx))
                 && bytes > SCRATCH_STEP_AT
                 && self.all[at].bytes() < bytes
             {
@@ -569,30 +576,35 @@ impl Held {
         self.compact(retired);
     }
 
-    /// Reuses a zone's `slot`-th scratch buffer, growing in place.
+    /// Reuses a scratch or control buffer, growing in place.
     fn bind_scratch(
         &mut self,
-        zone: u32,
+        (zone, control): (u32, bool),
         slot: usize,
         bytes: usize,
         alloc: &mut impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
         retired: &mut Vec<Buffer>,
     ) -> Result<usize, Error> {
-        let slots = self.scratch.entry(zone).or_default();
+        let holds = if control {
+            Holds::Control
+        } else {
+            Holds::Other
+        };
+        let slots = self.scratch.entry((zone, control)).or_default();
         if let Some(&at) = slots.get(slot) {
             if self.all[at].bytes() >= bytes {
                 return Ok(at);
             }
             // Scratch grows in steps, so a growing context reuses it.
             let want = scratch_size(bytes);
-            let fresh = alloc(zone, want, Holds::Other)?;
+            let fresh = alloc(zone, want, holds)?;
             retired.push(std::mem::replace(&mut self.all[at], fresh));
             self.generation = self.generation.wrapping_add(1);
             return Ok(at);
         }
         let want = scratch_size(bytes);
         let at = self.all.len();
-        self.all.push(alloc(zone, want, Holds::Other)?);
+        self.all.push(alloc(zone, want, holds)?);
         self.generation = self.generation.wrapping_add(1);
         slots.push(at);
         Ok(at)
@@ -804,7 +816,7 @@ impl Held {
             return Ok(at);
         }
         let at = self.all.len();
-        self.all.push(alloc(zone, need, Holds::Other)?);
+        self.all.push(alloc(zone, need, Holds::Control)?);
         self.generation = self.generation.wrapping_add(1);
         self.table = Some(at);
         Ok(at)
@@ -840,6 +852,11 @@ impl Held {
 }
 
 const SCRATCH_STEP_AT: usize = 256 << 20;
+
+/// Whether plan buffer `b` holds host inputs.
+fn is_control(plan: &Plan, b: usize) -> bool {
+    plan.inputs.iter().any(|s| s.buffer as usize == b)
+}
 
 /// Rounds scratch bytes past 256 MiB in 64 MiB steps.
 pub(crate) fn scratch_size(bytes: usize) -> usize {

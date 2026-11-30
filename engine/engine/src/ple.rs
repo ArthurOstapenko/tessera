@@ -478,6 +478,15 @@ impl PleStore {
         self.last_row.resize_with(n, || vec![0.0; width]);
     }
 
+    /// Seeds `slot`'s token history with an adopted cached `prefix`.
+    pub fn seed(&mut self, slot: u32, prefix: &[u32]) {
+        let s = slot as usize;
+        self.ensure_slot(s);
+        self.tokens[s].clear();
+        self.tokens[s].extend(prefix.iter().map(|&t| t as i32));
+        self.prev_pos[s] = u32::MAX;
+    }
+
     /// Fills `[filled, embed_dim]` embeddings for `rows`, padding tail.
     pub fn fill(&mut self, rows: &[Row], filled: usize) -> io::Result<Tensor> {
         let width = self.embed_dim;

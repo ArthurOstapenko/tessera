@@ -292,6 +292,17 @@ fn rocm_rdna3_selection() {
         }
     }
 
+    let dev_f32 = Device::guess(&Settings::default()).on(rdna.clone());
+    for (m, n, want) in [
+        (1u64, 32u64, "rocm_gemv_f32"),
+        (2, 24, "rocm_mm_f32_sk"),
+        (2048, 32, "rocm_mm_f32"),
+    ] {
+        let g = linear(&rows, 2304, n);
+        let p = lower(&g, 0, &[(Rows, m)], &dev_f32).unwrap();
+        assert_eq!(p.steps[0].kernel.name(), want, "f32 n={n} m={m}");
+    }
+
     // Fused epilogues on BF16 (f32/bf16 bias, gelu, residual, SwiGLU).
     let base = linear(&rows, 1152, 4304);
     let out_ty = base.nodes[base.entries[0].outputs[0].node.0 as usize]
@@ -727,9 +738,11 @@ fn rocm_gpu_parity() {
         }
     }
 
-    // INT4_G32 and MXFP8 (GEMV, WMMA r16/r64/r128, split-K).
+    // F32 (GEMV, tiled, split-K), INT4_G32 and MXFP8 (GEMV, WMMA, split-K).
     for (fname, k, n) in [
-        ("int4_g32", 1024u64, 512u64),
+        ("f32", 2304u64, 32u64),
+        ("f32", 128, 160),
+        ("int4_g32", 1024, 512),
         ("int4_g32", 512, 2048),
         ("mxfp8", 1024, 512),
     ] {

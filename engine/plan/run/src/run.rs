@@ -342,6 +342,21 @@ pub trait Run {
         Ok(false)
     }
 
+    /// Whether `sample_rows` can draw on the device.
+    fn can_sample_rows(&self) -> bool {
+        false
+    }
+
+    /// Draws one token per row from F32 logits on device.
+    fn sample_rows(
+        &mut self,
+        _slot: Slot,
+        _vocab: usize,
+        _rows: &[crate::SampleRow],
+    ) -> Result<Option<Vec<u32>>, Error> {
+        Ok(None)
+    }
+
     /// Saves (`save`) or restores `slot`'s recurrent kept state.
     fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
         self.check_ready()?;

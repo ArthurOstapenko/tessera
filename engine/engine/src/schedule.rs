@@ -201,12 +201,19 @@ impl Engine {
 
     /// Whether finished slots can adopt an exact tail in place.
     pub fn exact_tail_reusable(&self) -> bool {
-        self.stateful && self.ple.is_none()
+        self.stateful
     }
 
     /// Saves (`save`) or restores `slot`'s recurrent kept state.
     pub fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
         Ok(self.runner.copy_state(slot, save)?)
+    }
+
+    /// Seeds `slot`'s PLE token history with an adopted `prefix`.
+    pub fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
+        if let Some(p) = &mut self.ple {
+            p.seed(slot, prefix);
+        }
     }
 }
 
@@ -552,12 +559,22 @@ impl<'a> Batch<'a> {
         Some((slot, skip, limit, restored))
     }
 
-    /// Restores `slot`'s prompt-boundary state when the match needs it.
-    fn restore_state(&mut self, slot: u32, restored: bool) -> Result<(), Error> {
+    /// Restores `slot` state and pages, then seeds its PLE history.
+    fn adopt(
+        &mut self,
+        slot: u32,
+        restored: bool,
+        tokens: &[u32],
+        skip: usize,
+    ) -> Result<usize, Error> {
         if restored && !self.engine.copy_state(slot, false)? {
             return Err(Error::RowPlace);
         }
-        Ok(())
+        let skip = self.restore_disk(slot, tokens, skip)?;
+        if skip > 0 {
+            self.engine.seed_ple(slot, &tokens[..skip]);
+        }
+        Ok(skip)
     }
 
     /// Restores extra prefix pages from the KV store past `skip`.
@@ -594,8 +611,7 @@ impl<'a> Batch<'a> {
             let Some((slot, skip, restored)) = placed else {
                 return Ok(());
             };
-            self.restore_state(slot, restored)?;
-            let skip = self.restore_disk(slot, &tokens[..limit], skip)?;
+            let skip = self.adopt(slot, restored, &tokens[..limit], skip)?;
             let mut seq = self.paused.pop_front().expect("a paused answer");
             seq.slot = slot;
             seq.prompt_snap = None;
@@ -610,9 +626,8 @@ impl<'a> Batch<'a> {
             return Ok(());
         }
         while let Some((slot, skip, limit, restored)) = self.place() {
-            self.restore_state(slot, restored)?;
             let (request, sink) = self.waiting.pop_front().expect("a waiting answer");
-            let skip = self.restore_disk(slot, &request.tokens[..limit], skip)?;
+            let skip = self.adopt(slot, restored, &request.tokens[..limit], skip)?;
             PROMPT.add(request.tokens.len() as u64);
             let sampler = Sampler::new(request.sampling);
             let mut seq = Seq {
@@ -880,6 +895,13 @@ impl<'a> Batch<'a> {
             return Ok(true);
         }
         let picked = match (sampling || (edited && !fits), edited, self.allowed(&owners)) {
+            (true, false, None) if self.engine.can_sample_rows() => {
+                let mut params = Vec::with_capacity(owners.len());
+                for &(at, _) in &owners {
+                    params.push(crate::target::sample_row(&mut self.active[at].sampler));
+                }
+                Picked::Ids(self.engine.last_sampled(&rows, &params)?)
+            }
             (true, _, allowed) => {
                 let (mut logits, vocab) = self.engine.last_logits(&rows)?;
                 let mut weights = Vec::with_capacity(ends.len());

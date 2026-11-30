@@ -3,6 +3,7 @@
 mod argmax;
 mod attn_res;
 mod gate;
+mod lmhead;
 mod route;
 mod topk;
 #[cfg(test)]

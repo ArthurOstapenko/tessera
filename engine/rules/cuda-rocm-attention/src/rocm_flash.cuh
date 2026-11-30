@@ -42,9 +42,12 @@ TESSERA_FN u32 flash_swiz(u32 d) {
     return ((d ^ (d >> 2u)) & 3u) << 3u;
 }
 
-template <bool BF16>
+// KV_FMT: 0 = f32, 1 = bf16, 2 = fp8 e4m3.
+template <u32 KV_FMT>
 TESSERA_FN float4 flash_load4(const u8* buf, u64 off) {
-    if constexpr (BF16) {
+    if constexpr (KV_FMT == 2u) {
+        return prim::from_e4m3x4(*reinterpret_cast<const u32*>(buf + off));
+    } else if constexpr (KV_FMT == 1u) {
         uint2 w = *reinterpret_cast<const uint2*>(buf + (off << 1u));
         return make_float4(
             __uint_as_float(w.x << 16u),
@@ -71,7 +74,7 @@ struct FlashKept {
 };
 
 // Stages one KV tile as f16 K or swizzled V^T.
-template <u32 D, u32 BK, u32 THREADS, bool BF16, bool IS_V>
+template <u32 D, u32 BK, u32 THREADS, u32 KV_FMT, bool IS_V>
 TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK], const u8* buf,
                             const FlashKept& kept, u32 slot, u32 hkv, u32 kv_heads, u32 k0,
                             u32 kv_end, u32 tid) {
@@ -85,7 +88,7 @@ TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK]
         float4 f = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (kr < kt) {
             u64 off = (u64(kept.row(slot, k0 + kr)) * kv_heads + hkv) * u64(D) + kc;
-            f = flash_load4<BF16>(buf, off);
+            f = flash_load4<KV_FMT>(buf, off);
         }
         u32 p01 = flash_pack_f16(f.x, f.y);
         u32 p23 = flash_pack_f16(f.z, f.w);
@@ -161,8 +164,8 @@ TESSERA_FN float flash_rel_dot(
     for (u32 i = 0u; i < 4u; i++) {
         float4 qa = *reinterpret_cast<const float4*>(rel_a + q_off + i * 4u);
         float4 kb = (rel_mode == 1u)
-            ? flash_load4<true>(rel_b, k_off + i * 4u)
-            : flash_load4<false>(rel_b, k_off + i * 4u);
+            ? flash_load4<1u>(rel_b, k_off + i * 4u)
+            : flash_load4<0u>(rel_b, k_off + i * 4u);
         sum = fmaf(qa.x, kb.x, fmaf(qa.y, kb.y, fmaf(qa.z, kb.z, fmaf(qa.w, kb.w, sum))));
     }
     return sum * FLASH_LOG2E;

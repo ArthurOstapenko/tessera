@@ -14,7 +14,7 @@ pub(crate) fn alloc_buf<D: Device>(
     holds: Holds,
 ) -> Result<DeviceBuffer<D>, Error> {
     let buffer = match holds {
-        Holds::Weights if unified => DeviceBuffer::pinned(ctx, bytes)?,
+        Holds::Weights | Holds::Control if unified => DeviceBuffer::pinned(ctx, bytes)?,
         Holds::Kept => DeviceBuffer::kept(ctx, bytes)?,
         _ => DeviceBuffer::alloc(ctx, bytes)?,
     };
