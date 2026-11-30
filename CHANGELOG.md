@@ -1,5 +1,60 @@
 # Changelog
 
+## [0.4.11](https://github.com/kindlingai/tessera/compare/v0.4.10...v0.4.11) (2026-11-30)
+
+
+### Features
+
+* **bundle,serve:** add --weight-dtype mxfp8 load-time repacking ([#1199](https://github.com/kindlingai/tessera/issues/1199)) ([0826a9c](https://github.com/kindlingai/tessera/commit/0826a9ca9e6350c855d77a15e2872a238a3a17f5))
+* **bundle:** discover and load GLM-5.3 vision sidecar checkpoints ([#1242](https://github.com/kindlingai/tessera/issues/1242)) ([c23dab0](https://github.com/kindlingai/tessera/commit/c23dab02e4f92860d118c03ce327256d19a881a1))
+* **chat:** add multimodal image sentinel fallback ([#1233](https://github.com/kindlingai/tessera/issues/1233)) ([6c5136e](https://github.com/kindlingai/tessera/commit/6c5136e22807a2146e4ad23e3a64f832ab951088))
+* **engine:** broadcast slot visual prompts across TP ranks ([#1226](https://github.com/kindlingai/tessera/issues/1226)) ([ba76e84](https://github.com/kindlingai/tessera/commit/ba76e84851d8ffd0190a9a092de067fabd278a43))
+* **engine:** count only compiled kernels in build progress ([#1214](https://github.com/kindlingai/tessera/issues/1214)) ([a5f202d](https://github.com/kindlingai/tessera/commit/a5f202d7d823b239353cdec13a7deec76e7a846c))
+* **install:** add a tessera command beside tesserax ([#1210](https://github.com/kindlingai/tessera/issues/1210)) ([0214159](https://github.com/kindlingai/tessera/commit/0214159e415d837d9b902031a107dd6a587b2520))
+* **models:** add GLM-5.3 vision tower graph ([#1231](https://github.com/kindlingai/tessera/issues/1231)) ([18754a0](https://github.com/kindlingai/tessera/commit/18754a05b63e3017a26cb1f55314de1b37058f73))
+* **models:** add multimodal visual splice ports to MLA ([#1229](https://github.com/kindlingai/tessera/issues/1229)) ([635eadc](https://github.com/kindlingai/tessera/commit/635eadc94f86a48220bf190ba655eb53e19079c7))
+* **serve:** support image blocks on Anthropic /v1/messages ([#1243](https://github.com/kindlingai/tessera/issues/1243)) ([53f6f2e](https://github.com/kindlingai/tessera/commit/53f6f2eaa9ee99636c380ef2ac77e0abbb6b65d7))
+* **serve:** wire GLM-5.3 VisionTower, sentinel rendering, and /v1/models metadata ([#1256](https://github.com/kindlingai/tessera/issues/1256)) ([5988f1e](https://github.com/kindlingai/tessera/commit/5988f1e01234ba59a05fde0fbdb64d7f6f8a5b85))
+* **tasks:** add GLM-5.3 image processor and patch packer ([#1239](https://github.com/kindlingai/tessera/issues/1239)) ([75e0e77](https://github.com/kindlingai/tessera/commit/75e0e772bdf5e3976ddabc3e8f908d37c5b8c1e2))
+
+
+### Bug Fixes
+
+* **attention,device-rules:** cost portable group index by its traffic ([#1196](https://github.com/kindlingai/tessera/issues/1196)) ([c37e262](https://github.com/kindlingai/tessera/commit/c37e262fff59b4afc94eb2c80c1a64f6565f4935))
+* **engine:** isolate KV prefix cache for visual prompts ([#1224](https://github.com/kindlingai/tessera/issues/1224)) ([45ec20b](https://github.com/kindlingai/tessera/commit/45ec20b4fee29828997624576804fab4de168272))
+* **lower:** keep ranked plans single-zone and price peer GPU zones consistently ([#1189](https://github.com/kindlingai/tessera/issues/1189)) ([b590692](https://github.com/kindlingai/tessera/commit/b590692c6190ba24fc308e981d41a1a6ec98b557))
+* **lower:** solve cover bottom-up to remove stack overflow on deep graphs ([#1088](https://github.com/kindlingai/tessera/issues/1088)) ([1877973](https://github.com/kindlingai/tessera/commit/1877973a9ba3dda5a8e48294588b8793252f4443))
+
+
+### Performance
+
+* **arx,run:** fuse AllReduce with adjacent AddRmsNorm into one_norm ([#1202](https://github.com/kindlingai/tessera/issues/1202)) ([da3718b](https://github.com/kindlingai/tessera/commit/da3718b579cced934c7c6aa422d9c03e6917bc86))
+* **arx:** use single-lane inline tail for small all_gather and gather_rows ([#1225](https://github.com/kindlingai/tessera/issues/1225)) ([1b65845](https://github.com/kindlingai/tessera/commit/1b65845910b02b487958bceeb84992c6fa34ef02))
+* **attention:** add vectorized CUDA conv_span_cuda kernel ([#1259](https://github.com/kindlingai/tessera/issues/1259)) ([be5a64a](https://github.com/kindlingai/tessera/commit/be5a64aec3d2dff3f6380b42d01093352e26d54a))
+* **bundle:** quantize eligible MTP and DFlash draft lm_head weights to int4_g32 ([#1195](https://github.com/kindlingai/tessera/issues/1195)) ([1ba0bb9](https://github.com/kindlingai/tessera/commit/1ba0bb9d89b9fd648350c0ea8ec127a09d6bd9d9))
+* **codegen:** add fast native HIP intrinsics for f16, e4m3, e2m1, and exp ([#1073](https://github.com/kindlingai/tessera/issues/1073)) ([dacdb1d](https://github.com/kindlingai/tessera/commit/dacdb1d8da22ef7cf956d9208425a6bec02f04d4))
+* **comm,arx:** isolate proxy core, inline RDMA tail, and skip non-leader flag polls ([#1192](https://github.com/kindlingai/tessera/issues/1192)) ([6f52fd7](https://github.com/kindlingai/tessera/commit/6f52fd7b57daff54c954599372afd171645e0aef))
+* **cuda,bundle:** support K%256 MXFP8 GEMV, MM, and MX8 ([#1257](https://github.com/kindlingai/tessera/issues/1257)) ([d0d9da2](https://github.com/kindlingai/tessera/commit/d0d9da27f2a5f39bd3054862b454efe46155c1bc))
+* **cuda:** add TrellisMix picked trellis and Inkling-2 fusions ([#1206](https://github.com/kindlingai/tessera/issues/1206)) ([1a490c9](https://github.com/kindlingai/tessera/commit/1a490c961549ecc9e6604463ffd1df101cd39ce3))
+* **device-linear:** add CUDA grouped Tensor-Core MoE prefill ([#1193](https://github.com/kindlingai/tessera/issues/1193)) ([664fa72](https://github.com/kindlingai/tessera/commit/664fa727b25ffa5e93e172bd5d9c1baaafb31598))
+* **device-linear:** add fused split-K to fast_mm_mxfp8_multi ([#1245](https://github.com/kindlingai/tessera/issues/1245)) ([daa46be](https://github.com/kindlingai/tessera/commit/daa46be2a6ef38d6dcaead152acf72020bc74302))
+* **device-linear:** fuse sibling MXFP8 projections sharing one activation ([#1222](https://github.com/kindlingai/tessera/issues/1222)) ([d236c45](https://github.com/kindlingai/tessera/commit/d236c45d7f1f21c3c884c7c225e8eabc76539575))
+* **device-linear:** fuse softcap and softcapped SwiGLU in CUDA picked_trellis ([#1253](https://github.com/kindlingai/tessera/issues/1253)) ([f7c485e](https://github.com/kindlingai/tessera/commit/f7c485ec0ee9f6a4357deee0aa5daa7cbec0d3e5))
+* **device-linear:** fuse split-K MXFP8 reduction and drop L2 evict on unaligned chunks ([#1186](https://github.com/kindlingai/tessera/issues/1186)) ([cef97dd](https://github.com/kindlingai/tessera/commit/cef97dda8c0d19cda46c90a96a155be231f08ea4))
+* **device-linear:** stream int4_g32 GEMM with fg_ld_nc4 512-K chunks and r8 split ([#1200](https://github.com/kindlingai/tessera/issues/1200)) ([2cffbcb](https://github.com/kindlingai/tessera/commit/2cffbcbe888804ebcfebf3d53e85fdfa986cc941))
+* **device-linear:** support K multiples of 512 in fast_gemv_mxfp8 ([#1198](https://github.com/kindlingai/tessera/issues/1198)) ([a678ad5](https://github.com/kindlingai/tessera/commit/a678ad50c06784888a4437a231c0b69d0ccb9e7b))
+* **device-rules:** add CUDA BF16 MMA flash_sunk_cuda ragged prefill ([#1246](https://github.com/kindlingai/tessera/issues/1246)) ([4484f2c](https://github.com/kindlingai/tessera/commit/4484f2c3c66e533b28ab0ee8ddf2799033d08098))
+* **device-rules:** add fp8 kv and shared-kv verify to decode attention ([#1258](https://github.com/kindlingai/tessera/issues/1258)) ([72d3c66](https://github.com/kindlingai/tessera/commit/72d3c66c763a08e6bd72235bbe6ce481da481500))
+* **device-rules:** add fused wave32 ROCm dual-RMS concat and cross-pass gate kernels ([#1074](https://github.com/kindlingai/tessera/issues/1074)) ([04ba79d](https://github.com/kindlingai/tessera/commit/04ba79dce92055f92e07bccf4615a7d6539798a0))
+* **graph,models:** shard GDN (DeltaNet) across TP ranks ([#1197](https://github.com/kindlingai/tessera/issues/1197)) ([5eb6dca](https://github.com/kindlingai/tessera/commit/5eb6dca8c66556e9b081f1921c1674ca96585d9f))
+* **metal-linear:** fuse small-M K-concat RMS-norm matmul in tiled_metal ([#1216](https://github.com/kindlingai/tessera/issues/1216)) ([40724cc](https://github.com/kindlingai/tessera/commit/40724cc2d92d1ee8f7d93f0aad9af6eda800ade1))
+* **rocm-linear:** add expert-grouped multi-row picked trellis decode kernel ([#1089](https://github.com/kindlingai/tessera/issues/1089)) ([1d9636b](https://github.com/kindlingai/tessera/commit/1d9636b64a7908eac3f7d3b0dcb8fdc323feed4a))
+* **rocm-linear:** fuse softcap and softcapped SwiGLU join into picked trellis MoE ([#1072](https://github.com/kindlingai/tessera/issues/1072)) ([b211662](https://github.com/kindlingai/tessera/commit/b211662fa80d50f42280a57164978d10cc24f750))
+* **rocm-linear:** pre-rotate picked trellis prefill inputs and ping-pong wtiles ([#1075](https://github.com/kindlingai/tessera/issues/1075)) ([ec738ea](https://github.com/kindlingai/tessera/commit/ec738ea86dbdc578ebf20418cedcd72cb0e6f7f9))
+* **rocm-linear:** split-K decode, BM=128 prefill, GEMV occupancy and sunk spill fixes ([#1240](https://github.com/kindlingai/tessera/issues/1240)) ([7668803](https://github.com/kindlingai/tessera/commit/7668803986a30c9e059035251b39962a22178dc6))
+* **speculate:** enable DFlash confidence priors and calibrate dual selector ([#1230](https://github.com/kindlingai/tessera/issues/1230)) ([1d94866](https://github.com/kindlingai/tessera/commit/1d94866ad71bda4ebaf1dd5147a123af65bcf8a2))
+* **speculate:** keep live dual taps on GPU for DFlash and MTP chaining ([#1241](https://github.com/kindlingai/tessera/issues/1241)) ([beb847b](https://github.com/kindlingai/tessera/commit/beb847bcc38e1cb4bde25533f40f54afff417ac9))
+
 ## [0.4.10](https://github.com/kindlingai/tessera/compare/v0.4.9...v0.4.10) (2026-11-29)
 
 
