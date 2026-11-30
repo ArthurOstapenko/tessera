@@ -12,13 +12,15 @@ const BLOCK: usize = 128;
 const THREADS: usize = 256;
 const SMEM: usize = 4096 * 4;
 const PF_SMEM: usize = SMEM + 128;
+const GROUP_SMEM: usize = 2048 * 4;
 
 tessera_lower::knob!("picked_trellis", "chunk", 1, 4);
 tessera_lower::knob!("picked_trellis", "min_blocks", 1, 16);
 tessera_lower::knob!("picked_trellis", "gen_min_blocks", 1, 16);
+tessera_lower::knob!("picked_trellis", "group_min_rows", 16, 512);
 
 fn max_tiles(rows: usize, count: usize, bm: usize) -> usize {
-    rows / bm + count + 1
+    (rows / bm + count + 1).min(rows)
 }
 
 fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
@@ -37,6 +39,10 @@ fn picked_name(turned: bool, grouped: bool) -> &'static str {
 fn entry_name(k: &PickedTrellis) -> &'static str {
     let pmcgx = k.site.turned && k.book == 2;
     match (k.bm, pmcgx, k.bits) {
+        (Some(8), true, 3) => "ptr_pf1_t",
+        (Some(8), true, 4) => "ptr_pf1_k4_t",
+        (Some(8), true, _) => "ptr_pf1_pmcgx_t",
+        (Some(8), false, _) => "ptr_pf1_gen",
         (Some(16), true, 3) => "ptr_pf2_t",
         (Some(16), true, 4) => "ptr_pf2_k4_t",
         (Some(16), true, _) => "ptr_pf2_pmcgx_t",
@@ -164,12 +170,13 @@ fn u32_in(g: &PickGroup, _: usize, form: &dyn Stored) -> bool {
     work = self.rows + self.count,
     accepts = u32_in,
     emits = u32_form,
-    needs = needs(Backend::Cuda, 0, THREADS),
+    needs = needs(Backend::Cuda, GROUP_SMEM, THREADS),
     order = Order::PerConfig,
     source = trellis_source_with("ptr_group", []),
     launches = group_launches,
     load = group_load,
     load_key = tessera_lower::load_key((self.rows, self.count, self.first, self.bm)),
+    shared,
     unproven,
 )]
 struct PickGroup {
@@ -213,8 +220,20 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
     let name = site.form.name();
     let (bits, book) = parse_form(name).or_else(|| parse_mix_form(name).map(|b| (0, b)))?;
-    let grouped = site.rows >= 64 && site.rows >= site.count * 2;
-    let bm = grouped.then(|| if site.rows > site.count * 16 { 32 } else { 16 });
+    let min_rows = tree
+        .knobs
+        .get("picked_trellis", "group_min_rows")
+        .unwrap_or_else(|| (site.count / 2).max(32));
+    let grouped = site.rows > site.repeat && site.rows >= min_rows;
+    let bm = grouped.then(|| {
+        if site.rows > site.count * 16 {
+            32
+        } else if site.rows >= site.count * 4 {
+            16
+        } else {
+            8
+        }
+    });
     let kernel = PickedTrellis {
         site,
         bits,

@@ -426,11 +426,12 @@ extern "C" __global__ __launch_bounds__(256, PTR_GEN_MIN_BLOCKS) void ptr_gen(
 // Groups routed row indices by expert into fixed-size tiles.
 extern "C" __global__ __launch_bounds__(256) void ptr_group(
     const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
-    u32 tid = threadIdx.x, buckets = count + 1u, max_tiles = (rows / bm) + buckets;
+    __shared__ u32 sh[2048];
+    u32 tid = threadIdx.x, buckets = count + 1u, max_tiles = min(rows, (rows / bm) + buckets);
     u32* tiles = meta + 1u;
     u32* order = tiles + 3u * max_tiles;
-    u32* counts = order + rows;
-    u32* cursor = counts + buckets;
+    u32* counts = (buckets <= 1024u) ? sh : (order + rows);
+    u32* cursor = (buckets <= 1024u) ? (sh + buckets) : (counts + buckets);
     for (u32 b = tid; b < buckets; b += 256u) counts[b] = 0u;
     prim::block_sync();
     for (u32 r = tid; r < rows; r += 256u) {
@@ -467,7 +468,7 @@ static __device__ __forceinline__ bool ptr_pf_start(
     u32 t = blockIdx.y, tid = threadIdx.x;
     if (ob >= (n >> 7u) || t >= meta[0]) return false;
     const u32* tiles = meta + 1u;
-    const u32* order = tiles + 3u * ((rows / (8u * NT)) + count + 1u);
+    const u32* order = tiles + 3u * min(rows, (rows / (8u * NT)) + count + 1u);
     u32 b = tiles[3u * t], off = tiles[3u * t + 1u];
     nr = tiles[3u * t + 2u];
     if (tid < nr) sm_rids[tid] = order[off + tid];
@@ -591,12 +592,16 @@ struct ptr_pf_run {
                                              repeat, turned, post, cap, raw, ob, nr, sm, r);  \
     }
 
+PTR_PF_FAST(ptr_pf1_t, 3u, 1u, DTR_T1_BLK)
 PTR_PF_FAST(ptr_pf2_t, 3u, 2u, DTR_T2_BLK)
 PTR_PF_FAST(ptr_pf4_t, 3u, 4u, DTR_T4_BLK)
+PTR_PF_FAST(ptr_pf1_k4_t, 4u, 1u, DTR_T1_BLK)
 PTR_PF_FAST(ptr_pf2_k4_t, 4u, 2u, DTR_T2_BLK)
 PTR_PF_FAST(ptr_pf4_k4_t, 4u, 4u, DTR_T4_BLK)
+PTR_PF_PMCGX(ptr_pf1_pmcgx_t, 1u, DTR_T1_BLK)
 PTR_PF_PMCGX(ptr_pf2_pmcgx_t, 2u, DTR_T2_BLK)
 PTR_PF_PMCGX(ptr_pf4_pmcgx_t, 4u, DTR_T4_BLK)
+PTR_PF_GEN(ptr_pf1_gen, 1u)
 PTR_PF_GEN(ptr_pf2_gen, 2u)
 PTR_PF_GEN(ptr_pf4_gen, 4u)
 
