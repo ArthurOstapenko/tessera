@@ -760,7 +760,7 @@ impl<'a> Tree<'a> {
         matches!(&self.node(t).term, Term::Op(op) if op.keeps())
     }
 
-    fn output(&self, t: T) -> bool {
+    pub(crate) fn output(&self, t: T) -> bool {
         self.outputs.iter().any(|(o, _)| *o == t)
     }
 
@@ -835,29 +835,47 @@ impl<'a> Tree<'a> {
             return None;
         }
         let inside = self.inside_with(t, reads, writes);
-        let roots: Vec<T> = inside
-            .iter()
-            .copied()
-            .filter(|n| *n != t && (self.root(*n) || writes.contains(n)))
-            .collect();
         // Outside readers may read written outputs after `t`.
-        for &r in &roots {
-            if writes.contains(&r) {
-                let early = (r.0 + 1..t.0)
-                    .map(T)
-                    .any(|u| !inside.contains(&u) && self.node(u).args.contains(&r));
+        let mut absorbed = Vec::new();
+        let mut kept = Vec::new();
+        for n in inside.iter().copied().rev() {
+            if n == t {
+                continue;
+            }
+            if writes.contains(&n) {
+                let early = (n.0 + 1..t.0).map(T).any(|u| {
+                    (!inside.contains(&u) || kept.contains(&u)) && self.node(u).args.contains(&n)
+                });
                 if early {
                     return None;
                 }
+                absorbed.push(n);
             } else {
-                let args = inside.iter().flat_map(|n| &self.node(*n).args);
-                let seen = args.filter(|a| **a == r).count();
-                if seen != self.readers[r.0 as usize] as usize {
+                let seen = inside
+                    .iter()
+                    .filter(|m| !kept.contains(m))
+                    .flat_map(|m| &self.node(*m).args)
+                    .filter(|a| **a == n)
+                    .count();
+                if seen == self.readers[n.0 as usize] as usize {
+                    if self.root(n) {
+                        absorbed.push(n);
+                    }
+                } else if !self.output(n)
+                    && matches!(
+                        self.node(n).term,
+                        Term::Op(Op::View(View::Expand { .. } | View::Reshape(_)))
+                    )
+                {
+                    // Keep shared views live for outside or kept readers.
+                    kept.push(n);
+                } else {
                     return None;
                 }
             }
         }
-        Some(roots)
+        absorbed.reverse();
+        Some(absorbed)
     }
 
     /// Tree nodes a cover computes, with extra writes.

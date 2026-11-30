@@ -4,7 +4,7 @@ use super::Rotated;
 use crate::form::Load as Stored;
 use crate::tree::{T, Term, Tree};
 use crate::{Arg, Launch, Load, Shape, Step};
-use tessera_graph::{Act, Op, Select, Stage};
+use tessera_graph::{Act, Op, Select, Stage, View};
 
 /// Each output row multiplies by the coded matrix it picks.
 #[derive(Clone, Copy, Debug)]
@@ -146,22 +146,73 @@ fn match_softcap_swiglu(tree: &Tree, at: T) -> Option<(T, f32)> {
 }
 
 impl Coded {
-    fn pick(tree: &Tree, [x, pick]: [T; 2], turned: bool, block: usize) -> Option<(Self, [T; 2])> {
+    fn peel_expand(tree: &Tree, x: T, k: usize) -> T {
+        if tree.output(x) || tree.end(x) {
+            return x;
+        }
+        let node = tree.node(x);
+        let Term::Op(Op::View(View::Expand { axis, .. })) = node.term else {
+            return x;
+        };
+        let exp = axis as usize;
+        if node.shape.len() < 2 || exp != node.shape.len() - 2 || node.shape.last() != Some(&k) {
+            return x;
+        }
+        let mut src = node.args[0];
+        while !tree.output(src)
+            && !tree.end(src)
+            && matches!(tree.node(src).term, Term::Op(Op::View(View::Reshape(_))))
+            && tree.node(src).shape.last() == Some(&k)
+        {
+            src = tree.node(src).args[0];
+        }
+        let rep = node.shape[exp];
+        if rep > 0
+            && tree.elements(src) * rep == tree.elements(x)
+            && tree.node(src).form.name() == node.form.name()
+            && matches!(tree.node(src).form.name(), "f32" | "bf16")
+        {
+            src
+        } else {
+            x
+        }
+    }
+
+    fn pick(
+        tree: &Tree,
+        [orig_x, pick]: [T; 2],
+        turned: bool,
+        block: usize,
+    ) -> Option<(Self, [T; 3])> {
         let (codes, ids) = gather_of(tree, pick)?;
         let named = |t: T, name: &str| tree.node(t).form.name() == name;
-        let x_bf16 = named(x, "bf16");
-        if !tree.leaf(codes) || !(x_bf16 || named(x, "f32")) || !named(ids, "u32") {
-            return None;
-        }
         let &[count, n, k] = tree.node(codes).shape.as_slice() else {
             return None;
         };
+        let orig_bf16 = named(orig_x, "bf16");
+        if !tree.leaf(codes) || !(orig_bf16 || named(orig_x, "f32")) || !named(ids, "u32") {
+            return None;
+        }
         if !n.is_multiple_of(block) || !k.is_multiple_of(block) {
             return None;
         }
         let rows = tree.elements(ids);
-        let x_rows = tree.elements(x) / k;
-        if rows == 0 || x_rows == 0 || !rows.is_multiple_of(x_rows) {
+        let orig_elems = tree.elements(orig_x);
+        if !orig_elems.is_multiple_of(k) {
+            return None;
+        }
+        let orig_x_rows = orig_elems / k;
+        if rows == 0 || orig_x_rows == 0 || !rows.is_multiple_of(orig_x_rows) {
+            return None;
+        }
+        let x = Self::peel_expand(tree, orig_x, k);
+        let x_bf16 = named(x, "bf16");
+        let x_elems = tree.elements(x);
+        if !x_elems.is_multiple_of(k) {
+            return None;
+        }
+        let x_rows = x_elems / k;
+        if x_rows == 0 || !rows.is_multiple_of(x_rows) {
             return None;
         }
         let first = tree.share(codes).and_then(|s| s.first_axis0()).unwrap_or(0);
@@ -180,7 +231,7 @@ impl Coded {
             y_bf16: false,
             o_bf16: false,
         };
-        Some((site, [codes, ids]))
+        Some((site, [x, codes, ids]))
     }
 
     fn rotated(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
@@ -191,7 +242,7 @@ impl Coded {
         }
         let (su, su_ids) = gather_of(tree, r.suh)?;
         let (sv, sv_ids) = gather_of(tree, r.svh)?;
-        let (site, [codes, ids]) = Self::pick(tree, [r.x, r.w], true, block)?;
+        let (site, [x, codes, ids]) = Self::pick(tree, [r.x, r.w], true, block)?;
         let scale = |t: T, width: usize| {
             let node = tree.node(t);
             tree.leaf(t)
@@ -202,7 +253,7 @@ impl Coded {
                 && node.form.name() == "f32"
         };
         let ok = su_ids == ids && sv_ids == ids && scale(su, site.k) && scale(sv, site.n);
-        ok.then(|| (site, vec![r.x, codes, ids, su, sv]))
+        ok.then(|| (site, vec![x, codes, ids, su, sv]))
     }
 
     /// The site at `at` and its reads, rotating `block` channels.
@@ -225,9 +276,9 @@ impl Coded {
     fn find_any(tree: &Tree, at: T, block: usize, softcap: bool) -> Option<(Self, Vec<T>)> {
         let node = tree.node(at);
         if node.term == Term::Op(Op::Matmul) {
-            let (site, [codes, ids]) =
+            let (site, [x, codes, ids]) =
                 Self::pick(tree, [node.args[0], node.args[1]], false, block)?;
-            return Some((site, vec![node.args[0], codes, ids]));
+            return Some((site, vec![x, codes, ids]));
         }
         if softcap
             && let Some((inner, cap)) = match_softcap(tree, at)
