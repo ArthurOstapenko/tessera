@@ -12,6 +12,7 @@ const ROCM_KERNEL: &str = include_str!("rocm_sunk.cu");
 const WARPS: usize = 4;
 const BQ: usize = WARPS * 16;
 const BK: usize = 32;
+const CUDA_BK: usize = 64;
 const THREADS: usize = WARPS * 32;
 const MIN_ROWS: usize = 16;
 
@@ -45,9 +46,10 @@ impl SunkSpec {
     fn smem(&self) -> usize {
         let meta = (BQ * 4) * 4;
         if self.cuda {
-            let kv = 2 * BK * self.m.width * 2;
-            let rel = ((BQ + BK) * 16 * 2).max(WARPS * 16 * 48 * 4);
-            return kv + rel + meta;
+            let kv = 2 * CUDA_BK * self.m.width * 2;
+            let rel = (BQ + CUDA_BK) * 16 * 2;
+            let krow = CUDA_BK * 4;
+            return kv + rel + meta + krow;
         }
         let q = BQ * (self.m.width + 8) * 2;
         let k_stage = (BK * (self.m.width + 8) + (BQ + BK) * 16) * 2;
@@ -129,7 +131,7 @@ fn pf_load(k: &FlashSunk, len: usize) -> Option<Load> {
     let mut load = Load {
         threads: groups * THREADS,
         group: THREADS,
-        trips: seen.div_ceil(BK) as f64,
+        trips: seen.div_ceil(if k.0.cuda { CUDA_BK } else { BK }) as f64,
         reads: vec![q_bytes, kv_bytes, kv_bytes],
         written: (4 * len) as f64,
         flight: 1024.0,

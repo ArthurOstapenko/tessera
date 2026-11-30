@@ -1,22 +1,14 @@
 // CUDA BF16 MMA ragged prefill attention.
-
 #include <tessera/1/core>
 
 using namespace tessera;
-
 #if defined(TESSERA_CUDA)
 
 namespace {
 
-constexpr u32 CS_WARPS = 4u;
-constexpr u32 CS_BQ = CS_WARPS * 16u;
-constexpr u32 CS_BK = 32u;
-constexpr u32 CS_THREADS = CS_WARPS * 32u;
-constexpr u32 CS_RD = 16u;
-constexpr u32 CS_NONE = 0xffffffffu;
-constexpr float CS_FLOOR = -1e30f;
-constexpr float CS_CUT = -1e20f;
-constexpr float CS_LOG2E = 1.4426950408889634f;
+constexpr u32 CS_WARPS = 4u, CS_BQ = CS_WARPS * 16u, CS_BK = 64u, CS_THREADS = CS_WARPS * 32u;
+constexpr u32 CS_RD = 16u, CS_NONE = 0xffffffffu;
+constexpr float CS_FLOOR = -1e30f, CS_CUT = -1e20f, CS_LOG2E = 1.4426950408889634f;
 
 TESSERA_FN float cs_exp2(float x) {
     float y;
@@ -37,21 +29,29 @@ TESSERA_FN void cs_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-TESSERA_FN void cs_ldm_x2(u32 d[2], const void* s) {
+TESSERA_FN void cs_ldm_x4(u32 d[4], const void* s) {
     u32 a = u32(__cvta_generic_to_shared(s));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-                 : "=r"(d[0]), "=r"(d[1]) : "r"(a));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
 }
 
-TESSERA_FN void cs_ldm_x2_t(u32 d[2], const void* s) {
+TESSERA_FN void cs_ldm_x4_t(u32 d[4], const void* s) {
     u32 a = u32(__cvta_generic_to_shared(s));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
-                 : "=r"(d[0]), "=r"(d[1]) : "r"(a));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
 }
 
-TESSERA_FN u32 cs_swiz(u32 row, u32 col) {
-    return col ^ ((row & 7u) << 3u);
+TESSERA_FN void cs_cp_async(void* dst, const void* src, u32 bytes) {
+    u32 a = u32(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(a), "l"(src), "r"(bytes) : "memory");
 }
+
+TESSERA_FN void cs_cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+
+TESSERA_FN void cs_cp_wait() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
+
+TESSERA_FN u32 cs_swiz(u32 row, u32 col) { return col ^ ((row & 7u) << 3u); }
 
 TESSERA_FN float cs_row_max4(float v) {
     v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
@@ -74,23 +74,19 @@ TESSERA_FN u32 cs_kept_row(u32 slot, u32 pos, u32 mode, u32 param,
 
 template <u32 KV_FMT>
 TESSERA_FN uint4 cs_load8_bf16(const u8* buf, u64 off) {
-    if constexpr (KV_FMT == 1u) {
-        return *reinterpret_cast<const uint4*>(buf + (off << 1u));
-    }
+    if constexpr (KV_FMT == 1u) return *reinterpret_cast<const uint4*>(buf + (off << 1u));
     if constexpr (KV_FMT == 2u) {
         uint2 raw = *reinterpret_cast<const uint2*>(buf + off);
         float4 lo = prim::from_e4m3x4(raw.x);
+        u32 p0 = cs_pack_bf16(lo.x, lo.y), p1 = cs_pack_bf16(lo.z, lo.w);
         float4 hi = prim::from_e4m3x4(raw.y);
-        return make_uint4(
-            cs_pack_bf16(lo.x, lo.y), cs_pack_bf16(lo.z, lo.w),
-            cs_pack_bf16(hi.x, hi.y), cs_pack_bf16(hi.z, hi.w));
+        return make_uint4(p0, p1, cs_pack_bf16(hi.x, hi.y), cs_pack_bf16(hi.z, hi.w));
     }
     const float* fp = reinterpret_cast<const float*>(buf + (off << 2u));
     float4 v0 = *reinterpret_cast<const float4*>(fp);
+    u32 p0 = cs_pack_bf16(v0.x, v0.y), p1 = cs_pack_bf16(v0.z, v0.w);
     float4 v1 = *reinterpret_cast<const float4*>(fp + 4u);
-    return make_uint4(
-        cs_pack_bf16(v0.x, v0.y), cs_pack_bf16(v0.z, v0.w),
-        cs_pack_bf16(v1.x, v1.y), cs_pack_bf16(v1.z, v1.w));
+    return make_uint4(p0, p1, cs_pack_bf16(v1.x, v1.y), cs_pack_bf16(v1.z, v1.w));
 }
 
 // Scalar relative-bias dot product for non-contiguous query positions.
@@ -135,27 +131,15 @@ TESSERA_FN float cs_sink_inv(
 
 template <u32 D>
 struct CsSmem {
-    u16 s_k[CS_BK][D];
-    u16 s_v[CS_BK][D];
-    union {
-        u16 kr[CS_BQ + CS_BK][CS_RD];
-        float rb[CS_WARPS][16u][48u];
-    } rel;
-    u32 slot_s[CS_BQ];
-    u32 pos_s[CS_BQ];
-    u32 from_s[CS_BQ];
-    u32 to_s[CS_BQ];
+    u16 s_k[CS_BK][D], s_v[CS_BK][D], kr[CS_BQ + CS_BK][CS_RD];
+    u32 slot_s[CS_BQ], pos_s[CS_BQ], from_s[CS_BQ], to_s[CS_BQ], krow_s[CS_BK];
 };
 
 struct CsSpan {
-    u32 kv_start;
-    u32 kv_end;
+    u32 kv_start, kv_end;
     int block_p0;
     bool contig;
-    u32 w_lo;
-    u32 w_hi;
-    u32 w_max_f;
-    u32 w_min_t;
+    u32 w_lo, w_hi, w_max_f, w_min_t;
 };
 
 template <u32 D>
@@ -172,12 +156,10 @@ TESSERA_FN CsSpan cs_pass_span(
         sm.to_s[tid] = mine ? rt : 0u;
     }
     __syncthreads();
-
     CsSpan sp = {keys, 0u, 0, (rel_mode > 0u) && (rel_win > 0u), keys, 0u, 0u, 0xffffffffu};
     bool have_p = false;
     for (u32 r = 0u; r < CS_BQ; r++) {
-        u32 rf = sm.from_s[r];
-        u32 rt = sm.to_s[r];
+        u32 rf = sm.from_s[r], rt = sm.to_s[r];
         if (rt > rf) {
             sp.kv_start = min(sp.kv_start, rf);
             sp.kv_end = max(sp.kv_end, rt);
@@ -191,9 +173,7 @@ TESSERA_FN CsSpan cs_pass_span(
         }
     }
     for (u32 r = 0u; r < 16u; r++) {
-        u32 idx = warp * 16u + r;
-        u32 rf = sm.from_s[idx];
-        u32 rt = sm.to_s[idx];
+        u32 idx = warp * 16u + r, rf = sm.from_s[idx], rt = sm.to_s[idx];
         if (rt > rf) {
             sp.w_lo = min(sp.w_lo, rf);
             sp.w_hi = max(sp.w_hi, rt);
@@ -206,47 +186,117 @@ TESSERA_FN CsSpan cs_pass_span(
     return sp;
 }
 
-template <u32 D, u32 KV_FMT>
-TESSERA_FN void cs_stage_tile(
-    CsSmem<D>& sm, const u8* k_buf, const u8* v_buf, const u8* rel_b,
-    u32 slot, u32 hkv, u32 kv_heads, u32 k0, u32 kv_end,
-    u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask, const u32* page_table,
-    bool use_toep, int d_base, u32 rel_win, u32 rel_mode, u32 tid) {
-    constexpr u32 VECS = D / 8u;
-    constexpr u32 TOT = CS_BK * VECS;
+template <u32 D, u32 KV_FMT, bool RESOLVE>
+TESSERA_FN void cs_stage_kv(
+    u16 (&dst)[CS_BK][D], u32 (&krow_s)[CS_BK], const u8* buf,
+    u32 slot, u32 hkv, u32 kv_heads, u32 k0, u32 kv_end, u32 ring_k0,
+    u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask,
+    const u32* page_table, u32 tid) {
+    constexpr u32 VECS = D / 8u, ROWS_STEP = CS_THREADS / VECS, STEPS = CS_BK / ROWS_STEP;
     u32 kt = (k0 < kv_end) ? min(kv_end - k0, CS_BK) : 0u;
-    for (u32 idx = tid; idx < TOT; idx += CS_THREADS) {
-        u32 kr = idx / VECS;
-        u32 kc = (idx % VECS) * 8u;
-        uint4 kv = make_uint4(0u, 0u, 0u, 0u);
-        uint4 vv = make_uint4(0u, 0u, 0u, 0u);
-        if (kr < kt) {
-            u32 row = cs_kept_row(slot, k0 + kr, kept_mode, kept_param, page_shift, page_mask,
-                                  page_table);
-            u64 off = (u64(row) * kv_heads + hkv) * u64(D) + kc;
-            kv = cs_load8_bf16<KV_FMT>(k_buf, off);
-            vv = cs_load8_bf16<KV_FMT>(v_buf, off);
+    u32 vec_id = tid & (VECS - 1u), kc = vec_id * 8u, base_kr = tid / VECS;
+    u32 leader = (tid & 31u) & ~(VECS - 1u);
+#pragma unroll
+    for (u32 st = 0u; st < STEPS; st++) {
+        u32 kr = base_kr + st * ROWS_STEP, row = 0u;
+        if constexpr (RESOLVE) {
+            if (vec_id == 0u) {
+                if (kr < kt) {
+                    if (kept_mode == 1u && kept_param >= CS_BK) {
+                        u32 rp = ring_k0 + kr;
+                        if (rp >= kept_param) rp -= kept_param;
+                        row = slot * kept_param + rp;
+                    } else {
+                        row = cs_kept_row(slot, k0 + kr, kept_mode, kept_param,
+                                          page_shift, page_mask, page_table);
+                    }
+                }
+                krow_s[kr] = row;
+            }
+            row = __shfl_sync(0xffffffffu, row, leader);
+        } else {
+            row = krow_s[kr];
         }
         u32 sc = cs_swiz(kr, kc);
-        *reinterpret_cast<uint4*>(&sm.s_k[kr][sc]) = kv;
-        *reinterpret_cast<uint4*>(&sm.s_v[kr][sc]) = vv;
+        if constexpr (KV_FMT == 1u) {
+            u64 off = (u64(row) * kv_heads + hkv) * u64(D) + kc;
+            const void* src = (kr < kt) ? (buf + (off << 1u)) : buf;
+            cs_cp_async(&dst[kr][sc], src, (kr < kt) ? 16u : 0u);
+        } else {
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (kr < kt) {
+                u64 off = (u64(row) * kv_heads + hkv) * u64(D) + kc;
+                v = cs_load8_bf16<KV_FMT>(buf, off);
+            }
+            *reinterpret_cast<uint4*>(&dst[kr][sc]) = v;
+        }
     }
-    if (use_toep && tid < (CS_BQ + CS_BK)) {
-        int dist = d_base + int(tid);
-        uint4 b0 = make_uint4(0u, 0u, 0u, 0u);
-        uint4 b1 = make_uint4(0u, 0u, 0u, 0u);
-        if (dist >= 0 && dist < int(rel_win)) {
-            u64 base = u64(dist) * CS_RD;
-            if (rel_mode == 1u) {
-                b0 = *reinterpret_cast<const uint4*>(rel_b + (base << 1u));
-                b1 = *reinterpret_cast<const uint4*>(rel_b + ((base + 8u) << 1u));
-            } else {
+}
+
+TESSERA_FN void cs_stage_kr(
+    u16 (&kr)[CS_BQ + CS_BK][CS_RD], const u8* rel_b,
+    int d_base, u32 rel_win, u32 rel_mode, u32 tid) {
+    for (u32 idx = tid; idx < (CS_BQ + CS_BK); idx += CS_THREADS) {
+        int dist = d_base + int(idx);
+        bool ok = (dist >= 0 && dist < int(rel_win));
+        if (rel_mode == 1u) {
+            u64 base = ok ? (u64(dist) * CS_RD) : 0ull;
+            u32 bytes = ok ? 16u : 0u;
+            cs_cp_async(&kr[idx][0u], rel_b + (base << 1u), bytes);
+            cs_cp_async(&kr[idx][8u], rel_b + ((base + 8u) << 1u), bytes);
+        } else {
+            uint4 b0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 b1 = make_uint4(0u, 0u, 0u, 0u);
+            if (ok) {
+                u64 base = u64(dist) * CS_RD;
                 b0 = cs_load8_bf16<0u>(rel_b, base);
                 b1 = cs_load8_bf16<0u>(rel_b, base + 8u);
             }
+            *reinterpret_cast<uint4*>(&kr[idx][0u]) = b0;
+            *reinterpret_cast<uint4*>(&kr[idx][8u]) = b1;
         }
-        *reinterpret_cast<uint4*>(&sm.rel.kr[tid][0u]) = b0;
-        *reinterpret_cast<uint4*>(&sm.rel.kr[tid][8u]) = b1;
+    }
+}
+
+TESSERA_FN void cs_apply_rb(
+    float sc[8][4], const float rb[4], u32 rt,
+    bool odd0, bool hi0, bool hi1, u32 src0, u32 src1) {
+    float v0 = __shfl_sync(0xffffffffu, odd0 ? rb[1] : rb[0], src0);
+    float v1 = __shfl_sync(0xffffffffu, odd0 ? rb[0] : rb[1], src1);
+    float v2 = __shfl_sync(0xffffffffu, odd0 ? rb[3] : rb[2], src0);
+    float v3 = __shfl_sync(0xffffffffu, odd0 ? rb[2] : rb[3], src1);
+#pragma unroll
+    for (u32 nt = 0u; nt < 8u; nt++) {
+        if (nt + rt == 7u && !hi0) sc[nt][0] += v0;
+        if (nt + rt == 8u && hi0) sc[nt][0] += v0;
+        if (nt + rt == 7u && !hi1) sc[nt][1] += v1;
+        if (nt + rt == 8u && hi1) sc[nt][1] += v1;
+        if (nt + rt == 8u && !hi0) sc[nt][2] += v2;
+        if (nt + rt == 9u && hi0) sc[nt][2] += v2;
+        if (nt + rt == 8u && !hi1) sc[nt][3] += v3;
+        if (nt + rt == 9u && hi1) sc[nt][3] += v3;
+    }
+}
+
+// Add Toeplitz relative bias directly via quad shuffles.
+TESSERA_FN void cs_add_toep(
+    float sc[8][4], const u16 (&kr)[CS_BQ + CS_BK][CS_RD],
+    const u32 (&r_a)[4], u32 warp, u32 lane) {
+    u32 g = lane >> 2u, l = lane & 3u, d0 = 7u + g - (l << 1u), d1 = d0 - 1u;
+    bool odd0 = (d0 & 1u) != 0u, hi0 = d0 >= 8u, hi1 = d1 >= 8u;
+    u32 src0 = (g << 2u) | ((d0 & 7u) >> 1u), src1 = (g << 2u) | ((d1 & 7u) >> 1u);
+#pragma unroll
+    for (u32 bt = 0u; bt < 10u; bt += 2u) {
+        u32 kr_row = warp * 16u + (bt + (lane >> 4u)) * 8u + (lane & 7u);
+        u32 kr_col = lane & 8u;
+        u32 kb[4];
+        cs_ldm_x4(kb, &kr[kr_row][kr_col]);
+        float rb0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        cs_mma_bf16(rb0, r_a, kb);
+        cs_apply_rb(sc, rb0, bt, odd0, hi0, hi1, src0, src1);
+        float rb1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        cs_mma_bf16(rb1, r_a, kb + 2u);
+        cs_apply_rb(sc, rb1, bt + 1u, odd0, hi0, hi1, src0, src1);
     }
 }
 
@@ -260,188 +310,162 @@ TESSERA_FN void cs_attend_slot(
     u32 before, u32 after, u32 sink_mode, u32 rel_win, u32 rel_mode,
     u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask,
     u32 warp, u32 lane, u32 tid) {
-    constexpr u32 KS = D / 16u;
-    constexpr u32 DT = D / 8u;
-    constexpr u32 NT_K = CS_BK / 8u;
-    u32 g = lane >> 2u;
+    constexpr u32 KS = D / 16u, DT = D / 8u, NT_K = CS_BK / 8u;
     u32 l = lane & 3u;
-
     CsSpan sp = cs_pass_span<D>(
         sm, positions, q0, live_q, slot, keys, before, after, rel_mode, rel_win, warp, tid);
-
-    u32 from0 = sm.from_s[ql0], to0 = sm.to_s[ql0], pos0 = sm.pos_s[ql0];
-    u32 from1 = sm.from_s[ql1], to1 = sm.to_s[ql1], pos1 = sm.pos_s[ql1];
-    bool act0 = (row0 < rows) && (sm.slot_s[ql0] == slot);
-    bool act1 = (row1 < rows) && (sm.slot_s[ql1] == slot);
-
+    bool warp_full = (q0 + warp * 16u + 16u) <= rows;
     float o_acc[DT][4];
 #pragma unroll
     for (u32 dt = 0u; dt < DT; dt++) {
-        o_acc[dt][0] = 0.0f;
-        o_acc[dt][1] = 0.0f;
-        o_acc[dt][2] = 0.0f;
-        o_acc[dt][3] = 0.0f;
+        o_acc[dt][0] = o_acc[dt][1] = o_acc[dt][2] = o_acc[dt][3] = 0.0f;
     }
     float m_max0 = CS_FLOOR, m_max1 = CS_FLOOR;
     float l_sum0 = 0.0f, l_sum1 = 0.0f;
-
-    for (u32 k0 = sp.kv_start; k0 < sp.kv_end; k0 += CS_BK) {
-        int d_base = sp.block_p0 - int(k0 + CS_BK - 1u);
+    if (sp.kv_start < sp.kv_end) {
+        u32 ring_k0 = (kept_mode == 1u && kept_param >= CS_BK) ? (sp.kv_start % kept_param) : 0u;
+        int d_base = sp.block_p0 - int(sp.kv_start + CS_BK - 1u);
         bool use_toep = sp.contig && (d_base + int(CS_BQ + CS_BK) > 0) &&
                         (d_base < int(rel_win));
-
-        cs_stage_tile<D, KV_FMT>(
-            sm, k_buf, v_buf, rel_b, slot, hkv, kv_heads, k0, sp.kv_end, kept_mode, kept_param,
-            page_shift, page_mask, page_table, use_toep, d_base, rel_win, rel_mode, tid);
-        __syncthreads();
-
-        if (use_toep) {
-            float rb_reg[6][4];
-#pragma unroll
-            for (u32 rt = 0u; rt < 6u; rt++) {
-                rb_reg[rt][0] = 0.0f;
-                rb_reg[rt][1] = 0.0f;
-                rb_reg[rt][2] = 0.0f;
-                rb_reg[rt][3] = 0.0f;
-                u32 kb[2];
-                u32 kr_row = warp * 16u + rt * 8u + (lane & 7u);
-                u32 kr_col = lane & 8u;
-                cs_ldm_x2(kb, &sm.rel.kr[kr_row][kr_col]);
-                cs_mma_bf16(rb_reg[rt], r_a, kb);
-            }
-            __syncthreads();
-#pragma unroll
-            for (u32 rt = 0u; rt < 6u; rt++) {
-                u32 col = rt * 8u + (l << 1u);
-                sm.rel.rb[warp][g][col] = rb_reg[rt][0];
-                sm.rel.rb[warp][g][col + 1u] = rb_reg[rt][1];
-                sm.rel.rb[warp][g + 8u][col] = rb_reg[rt][2];
-                sm.rel.rb[warp][g + 8u][col + 1u] = rb_reg[rt][3];
-            }
-            __syncthreads();
+        cs_stage_kv<D, KV_FMT, true>(
+            sm.s_k, sm.krow_s, k_buf, slot, hkv, kv_heads, sp.kv_start, sp.kv_end, ring_k0,
+            kept_mode, kept_param, page_shift, page_mask, page_table, tid);
+        if (use_toep) cs_stage_kr(sm.kr, rel_b, d_base, rel_win, rel_mode, tid);
+        if (KV_FMT == 1u || (use_toep && rel_mode == 1u)) {
+            cs_cp_commit();
+            cs_cp_wait();
         }
-
-        bool warp_on = (sp.w_lo < sp.w_hi) && (k0 + CS_BK > sp.w_lo) && (k0 < sp.w_hi);
-        if (warp_on) {
-            bool all_in = (k0 >= sp.w_max_f) && (k0 + CS_BK <= sp.w_min_t);
-            float sc[NT_K][4];
-#pragma unroll
-            for (u32 nt = 0u; nt < NT_K; nt++) {
-                sc[nt][0] = 0.0f;
-                sc[nt][1] = 0.0f;
-                sc[nt][2] = 0.0f;
-                sc[nt][3] = 0.0f;
-            }
-#pragma unroll
-            for (u32 ks = 0u; ks < KS; ks++) {
+        __syncthreads();
+        for (u32 k0 = sp.kv_start; k0 < sp.kv_end; k0 += CS_BK) {
+            // Overlap V tile staging with QK and softmax.
+            cs_stage_kv<D, KV_FMT, false>(
+                sm.s_v, sm.krow_s, v_buf, 0u, hkv, kv_heads, k0, sp.kv_end, 0u,
+                0u, 0u, 0u, 0u, nullptr, tid);
+            if constexpr (KV_FMT == 1u) cs_cp_commit();
+            bool warp_on = (sp.w_lo < sp.w_hi) && (k0 + CS_BK > sp.w_lo) && (k0 < sp.w_hi);
+            u32 p_a[4][4];
+            if (warp_on) {
+                bool all_in = (k0 >= sp.w_max_f) && (k0 + CS_BK <= sp.w_min_t);
+                float sc[NT_K][4];
 #pragma unroll
                 for (u32 nt = 0u; nt < NT_K; nt++) {
-                    u32 kr = nt * 8u + (lane & 7u);
-                    u32 kc = cs_swiz(kr, ks * 16u + (lane & 8u));
-                    u32 kb[2];
-                    cs_ldm_x2(kb, &sm.s_k[kr][kc]);
-                    cs_mma_bf16(sc[nt], q_a[ks], kb);
+                    sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.0f;
                 }
-            }
-
-            u64 list0 = u64(row0) * heads + hq;
-            u64 list1 = u64(row1) * heads + hq;
 #pragma unroll
-            for (u32 nt = 0u; nt < NT_K; nt++) {
+                for (u32 ks = 0u; ks < KS; ks++) {
 #pragma unroll
-                for (u32 e = 0u; e < 2u; e++) {
-                    u32 k_off = nt * 8u + (l << 1u) + e;
-                    u32 kp = k0 + k_off;
-                    bool s0 = act0 && (all_in || (kp >= from0 && kp < to0));
-                    if (!s0) {
-                        sc[nt][e] = CS_FLOOR;
-                    } else if (rel_win > 0u && kp <= pos0 && (pos0 - kp) < rel_win) {
-                        if (use_toep) {
-                            sc[nt][e] += sm.rel.rb[warp][g][31u + g - k_off];
-                        } else if (rel_mode == 0u) {
-                            sc[nt][e] += rel_a[list0 * rel_win + (pos0 - kp)] * CS_LOG2E;
-                        } else {
-                            sc[nt][e] += cs_rel_dot(
-                                rel_a, rel_b, list0 * CS_RD, pos0 - kp, rel_mode);
-                        }
-                    }
-                    bool s1 = act1 && (all_in || (kp >= from1 && kp < to1));
-                    if (!s1) {
-                        sc[nt][2u + e] = CS_FLOOR;
-                    } else if (rel_win > 0u && kp <= pos1 && (pos1 - kp) < rel_win) {
-                        if (use_toep) {
-                            sc[nt][2u + e] += sm.rel.rb[warp][g + 8u][39u + g - k_off];
-                        } else if (rel_mode == 0u) {
-                            sc[nt][2u + e] += rel_a[list1 * rel_win + (pos1 - kp)] * CS_LOG2E;
-                        } else {
-                            sc[nt][2u + e] += cs_rel_dot(
-                                rel_a, rel_b, list1 * CS_RD, pos1 - kp, rel_mode);
-                        }
+                    for (u32 nt = 0u; nt < NT_K; nt += 2u) {
+                        u32 kr = (nt + (lane >> 4u)) * 8u + (lane & 7u);
+                        u32 kc = cs_swiz(kr, ks * 16u + (lane & 8u));
+                        u32 kb[4];
+                        cs_ldm_x4(kb, &sm.s_k[kr][kc]);
+                        cs_mma_bf16(sc[nt], q_a[ks], kb);
+                        cs_mma_bf16(sc[nt + 1u], q_a[ks], kb + 2u);
                     }
                 }
-            }
-
-            float tm0 = CS_FLOOR, tm1 = CS_FLOOR;
+                if (use_toep) cs_add_toep(sc, sm.kr, r_a, warp, lane);
+                bool fast_tile = all_in && warp_full && (rel_win == 0u || sp.contig);
+                if (!fast_tile) {
+                    bool act0 = (row0 < rows) && (sm.slot_s[ql0] == slot);
+                    bool act1 = (row1 < rows) && (sm.slot_s[ql1] == slot);
+                    u32 from0 = sm.from_s[ql0], to0 = sm.to_s[ql0], pos0 = sm.pos_s[ql0];
+                    u32 from1 = sm.from_s[ql1], to1 = sm.to_s[ql1], pos1 = sm.pos_s[ql1];
+                    u64 list0 = u64(row0) * heads + hq, list1 = u64(row1) * heads + hq;
 #pragma unroll
-            for (u32 nt = 0u; nt < NT_K; nt++) {
-                tm0 = fmaxf(tm0, fmaxf(sc[nt][0], sc[nt][1]));
-                tm1 = fmaxf(tm1, fmaxf(sc[nt][2], sc[nt][3]));
-            }
-            tm0 = cs_row_max4(tm0);
-            tm1 = cs_row_max4(tm1);
-            float nm0 = fmaxf(m_max0, tm0);
-            float nm1 = fmaxf(m_max1, tm1);
-            float ms0 = (nm0 > CS_CUT) ? nm0 : 0.0f;
-            float ms1 = (nm1 > CS_CUT) ? nm1 : 0.0f;
-            float a0 = (m_max0 > CS_CUT) ? cs_exp2(m_max0 - ms0) : 0.0f;
-            float a1 = (m_max1 > CS_CUT) ? cs_exp2(m_max1 - ms1) : 0.0f;
-
+                    for (u32 nt = 0u; nt < NT_K; nt++) {
 #pragma unroll
-            for (u32 dt = 0u; dt < DT; dt++) {
-                o_acc[dt][0] *= a0;
-                o_acc[dt][1] *= a0;
-                o_acc[dt][2] *= a1;
-                o_acc[dt][3] *= a1;
-            }
-
-            float rs0 = 0.0f, rs1 = 0.0f;
-            u32 p_a[2][4];
+                        for (u32 e = 0u; e < 2u; e++) {
+                            u32 kp = k0 + nt * 8u + (l << 1u) + e;
+                            bool s0 = act0 && (all_in || (kp >= from0 && kp < to0));
+                            if (!s0) sc[nt][e] = CS_FLOOR;
+                            else if (!sp.contig && rel_win > 0u && kp <= pos0 && (pos0 - kp) < rel_win) {
+                                sc[nt][e] += (rel_mode == 0u) ? (rel_a[list0 * rel_win + (pos0 - kp)] * CS_LOG2E)
+                                                              : cs_rel_dot(rel_a, rel_b, list0 * CS_RD, pos0 - kp, rel_mode);
+                            }
+                            bool s1 = act1 && (all_in || (kp >= from1 && kp < to1));
+                            if (!s1) sc[nt][2u + e] = CS_FLOOR;
+                            else if (!sp.contig && rel_win > 0u && kp <= pos1 && (pos1 - kp) < rel_win) {
+                                sc[nt][2u + e] += (rel_mode == 0u) ? (rel_a[list1 * rel_win + (pos1 - kp)] * CS_LOG2E)
+                                                                   : cs_rel_dot(rel_a, rel_b, list1 * CS_RD, pos1 - kp, rel_mode);
+                            }
+                        }
+                    }
+                }
+                float tm0 = CS_FLOOR, tm1 = CS_FLOOR;
 #pragma unroll
-            for (u32 nt = 0u; nt < NT_K; nt++) {
-                float p0 = (sc[nt][0] > CS_CUT) ? cs_exp2(sc[nt][0] - ms0) : 0.0f;
-                float p1 = (sc[nt][1] > CS_CUT) ? cs_exp2(sc[nt][1] - ms0) : 0.0f;
-                float p2 = (sc[nt][2] > CS_CUT) ? cs_exp2(sc[nt][2] - ms1) : 0.0f;
-                float p3 = (sc[nt][3] > CS_CUT) ? cs_exp2(sc[nt][3] - ms1) : 0.0f;
-                rs0 += p0 + p1;
-                rs1 += p2 + p3;
-                u32 ks = nt >> 1u;
-                u32 hi = (nt & 1u) << 1u;
-                p_a[ks][hi] = cs_pack_bf16(p0, p1);
-                p_a[ks][hi + 1u] = cs_pack_bf16(p2, p3);
-            }
-            rs0 = cs_row_sum4(rs0);
-            rs1 = cs_row_sum4(rs1);
-            l_sum0 = fmaf(l_sum0, a0, rs0);
-            l_sum1 = fmaf(l_sum1, a1, rs1);
-            m_max0 = nm0;
-            m_max1 = nm1;
-
-#pragma unroll
-            for (u32 ks = 0u; ks < 2u; ks++) {
-                u32 vr = ks * 16u + (lane & 15u);
+                for (u32 nt = 0u; nt < NT_K; nt++) {
+                    tm0 = fmaxf(tm0, fmaxf(sc[nt][0], sc[nt][1]));
+                    tm1 = fmaxf(tm1, fmaxf(sc[nt][2], sc[nt][3]));
+                }
+                tm0 = cs_row_max4(tm0); tm1 = cs_row_max4(tm1);
+                float nm0 = fmaxf(m_max0, tm0), nm1 = fmaxf(m_max1, tm1);
+                float ms0 = fast_tile ? nm0 : ((nm0 > CS_CUT) ? nm0 : 0.0f);
+                float ms1 = fast_tile ? nm1 : ((nm1 > CS_CUT) ? nm1 : 0.0f);
+                float a0 = (m_max0 > CS_CUT) ? cs_exp2(m_max0 - ms0) : 0.0f;
+                float a1 = (m_max1 > CS_CUT) ? cs_exp2(m_max1 - ms1) : 0.0f;
 #pragma unroll
                 for (u32 dt = 0u; dt < DT; dt++) {
-                    u32 vc = cs_swiz(vr, dt * 8u);
-                    u32 vb[2];
-                    cs_ldm_x2_t(vb, &sm.s_v[vr][vc]);
-                    cs_mma_bf16(o_acc[dt], p_a[ks], vb);
+                    o_acc[dt][0] *= a0; o_acc[dt][1] *= a0;
+                    o_acc[dt][2] *= a1; o_acc[dt][3] *= a1;
+                }
+                float rs0 = 0.0f, rs1 = 0.0f;
+#pragma unroll
+                for (u32 nt = 0u; nt < NT_K; nt++) {
+                    float p0 = (fast_tile || sc[nt][0] > CS_CUT) ? cs_exp2(sc[nt][0] - ms0) : 0.0f;
+                    float p1 = (fast_tile || sc[nt][1] > CS_CUT) ? cs_exp2(sc[nt][1] - ms0) : 0.0f;
+                    float p2 = (fast_tile || sc[nt][2] > CS_CUT) ? cs_exp2(sc[nt][2] - ms1) : 0.0f;
+                    float p3 = (fast_tile || sc[nt][3] > CS_CUT) ? cs_exp2(sc[nt][3] - ms1) : 0.0f;
+                    rs0 += p0 + p1;
+                    rs1 += p2 + p3;
+                    u32 ks = nt >> 1u, hi = (nt & 1u) << 1u;
+                    p_a[ks][hi] = cs_pack_bf16(p0, p1); p_a[ks][hi + 1u] = cs_pack_bf16(p2, p3);
+                }
+                rs0 = cs_row_sum4(rs0); rs1 = cs_row_sum4(rs1);
+                l_sum0 = fmaf(l_sum0, a0, rs0); l_sum1 = fmaf(l_sum1, a1, rs1);
+                m_max0 = nm0; m_max1 = nm1;
+            }
+            if constexpr (KV_FMT == 1u) cs_cp_wait();
+            __syncthreads();
+            // Overlap next K and rel tile staging with PV.
+            u32 kn = k0 + CS_BK;
+            bool has_next = (kn < sp.kv_end);
+            bool next_toep = false;
+            if (has_next) {
+                if (kept_mode == 1u && kept_param >= CS_BK) {
+                    ring_k0 += CS_BK;
+                    if (ring_k0 >= kept_param) ring_k0 -= kept_param;
+                }
+                int next_d = sp.block_p0 - int(kn + CS_BK - 1u);
+                next_toep = sp.contig && (next_d + int(CS_BQ + CS_BK) > 0) &&
+                            (next_d < int(rel_win));
+                cs_stage_kv<D, KV_FMT, true>(
+                    sm.s_k, sm.krow_s, k_buf, slot, hkv, kv_heads, kn, sp.kv_end, ring_k0,
+                    kept_mode, kept_param, page_shift, page_mask, page_table, tid);
+                if (next_toep) cs_stage_kr(sm.kr, rel_b, next_d, rel_win, rel_mode, tid);
+                if (KV_FMT == 1u || (next_toep && rel_mode == 1u)) cs_cp_commit();
+            }
+            if (warp_on) {
+#pragma unroll
+                for (u32 ks = 0u; ks < 4u; ks++) {
+                    u32 vr = ks * 16u + (lane & 15u);
+#pragma unroll
+                    for (u32 dt = 0u; dt < DT; dt += 2u) {
+                        u32 vc = cs_swiz(vr, (dt + (lane >> 4u)) * 8u);
+                        u32 vb[4];
+                        cs_ldm_x4_t(vb, &sm.s_v[vr][vc]);
+                        cs_mma_bf16(o_acc[dt], p_a[ks], vb);
+                        cs_mma_bf16(o_acc[dt + 1u], p_a[ks], vb + 2u);
+                    }
                 }
             }
+            if (has_next) {
+                if (KV_FMT == 1u || (next_toep && rel_mode == 1u)) cs_cp_wait();
+                __syncthreads();
+                use_toep = next_toep;
+            }
         }
-        if (k0 + CS_BK < sp.kv_end) __syncthreads();
     }
-
-    if (act0) {
+    if ((row0 < rows) && (sm.slot_s[ql0] == slot)) {
         u64 list0 = u64(row0) * heads + hq;
         float inv0 = cs_sink_inv(m_max0, l_sum0, sinks, sink_mode, hq, list0);
         float* op0 = out + list0 * u64(D);
@@ -451,7 +475,7 @@ TESSERA_FN void cs_attend_slot(
                 make_float2(o_acc[dt][0] * inv0, o_acc[dt][1] * inv0);
         }
     }
-    if (act1) {
+    if ((row1 < rows) && (sm.slot_s[ql1] == slot)) {
         u64 list1 = u64(row1) * heads + hq;
         float inv1 = cs_sink_inv(m_max1, l_sum1, sinks, sink_mode, hq, list1);
         float* op1 = out + list1 * u64(D);
@@ -473,90 +497,57 @@ TESSERA_FN void cs_sunk_body(
     u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask) {
     constexpr u32 KS = D / 16u;
     __shared__ __align__(16) CsSmem<D> sm;
-
-    u32 n_qblk = (rows + CS_BQ - 1u) / CS_BQ;
-    u32 gqa = heads / kv_heads;
-    u32 per_kv = n_qblk * gqa;
-    u32 hkv = (per_kv > 0u) ? (blockIdx.x / per_kv) : kv_heads;
-    if (hkv >= kv_heads) return;
-    u32 sub = blockIdx.x - hkv * per_kv;
-    u32 hq = hkv * gqa + (sub % gqa);
-    u32 q0 = ((n_qblk - 1u) - (sub / gqa)) * CS_BQ;
+    u32 n_qblk = (rows + CS_BQ - 1u) / CS_BQ, q_rev = blockIdx.x / heads;
+    if (q_rev >= n_qblk) return;
+    u32 hq = blockIdx.x - q_rev * heads, gqa = heads / kv_heads, hkv = hq / gqa;
+    u32 q0 = ((n_qblk - 1u) - q_rev) * CS_BQ;
     u32 live_q = (q0 < rows) ? min(rows - q0, CS_BQ) : 0u;
     if (live_q == 0u) return;
-
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    u32 ql0 = warp * 16u + (lane >> 2u);
-    u32 ql1 = ql0 + 8u;
-    u32 row0 = q0 + ql0;
-    u32 row1 = q0 + ql1;
-
-    if (tid < CS_BQ) {
-        sm.slot_s[tid] = (tid < live_q) ? slots[q0 + tid] : CS_NONE;
-    }
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 ql0 = warp * 16u + (lane >> 2u), ql1 = ql0 + 8u, row0 = q0 + ql0, row1 = q0 + ql1;
+    if (tid < CS_BQ) sm.slot_s[tid] = (tid < live_q) ? slots[q0 + tid] : CS_NONE;
     __syncthreads();
-
     float sc_l2 = scale * CS_LOG2E;
     u32 l = lane & 3u;
     const float* qp0 = (row0 < rows) ? (q + (u64(row0) * heads + hq) * u64(D)) : nullptr;
     const float* qp1 = (row1 < rows) ? (q + (u64(row1) * heads + hq) * u64(D)) : nullptr;
-
     u32 q_a[KS][4];
 #pragma unroll
     for (u32 ks = 0u; ks < KS; ks++) {
         u32 c0 = ks * 16u + (l << 1u);
         u32 c1 = c0 + 8u;
-        q_a[ks][0] = 0u;
-        q_a[ks][1] = 0u;
-        q_a[ks][2] = 0u;
-        q_a[ks][3] = 0u;
+        q_a[ks][0] = q_a[ks][1] = q_a[ks][2] = q_a[ks][3] = 0u;
         if (qp0 != nullptr) {
-            float2 a0 = *reinterpret_cast<const float2*>(qp0 + c0);
-            float2 a2 = *reinterpret_cast<const float2*>(qp0 + c1);
-            q_a[ks][0] = cs_pack_bf16(a0.x * sc_l2, a0.y * sc_l2);
-            q_a[ks][2] = cs_pack_bf16(a2.x * sc_l2, a2.y * sc_l2);
+            float2 a0 = *reinterpret_cast<const float2*>(qp0 + c0), a2 = *reinterpret_cast<const float2*>(qp0 + c1);
+            q_a[ks][0] = cs_pack_bf16(a0.x * sc_l2, a0.y * sc_l2); q_a[ks][2] = cs_pack_bf16(a2.x * sc_l2, a2.y * sc_l2);
         }
         if (qp1 != nullptr) {
-            float2 a1 = *reinterpret_cast<const float2*>(qp1 + c0);
-            float2 a3 = *reinterpret_cast<const float2*>(qp1 + c1);
-            q_a[ks][1] = cs_pack_bf16(a1.x * sc_l2, a1.y * sc_l2);
-            q_a[ks][3] = cs_pack_bf16(a3.x * sc_l2, a3.y * sc_l2);
+            float2 a1 = *reinterpret_cast<const float2*>(qp1 + c0), a3 = *reinterpret_cast<const float2*>(qp1 + c1);
+            q_a[ks][1] = cs_pack_bf16(a1.x * sc_l2, a1.y * sc_l2); q_a[ks][3] = cs_pack_bf16(a3.x * sc_l2, a3.y * sc_l2);
         }
     }
-
     u32 r_a[4] = {0u, 0u, 0u, 0u};
     if (rel_mode > 0u) {
         u32 c0 = l << 1u;
         u32 c1 = c0 + 8u;
         if (row0 < rows) {
             const float* rp0 = rel_a + (u64(row0) * heads + hq) * CS_RD;
-            float2 v0 = *reinterpret_cast<const float2*>(rp0 + c0);
-            float2 v2 = *reinterpret_cast<const float2*>(rp0 + c1);
-            r_a[0] = cs_pack_bf16(v0.x * CS_LOG2E, v0.y * CS_LOG2E);
-            r_a[2] = cs_pack_bf16(v2.x * CS_LOG2E, v2.y * CS_LOG2E);
+            float2 v0 = *reinterpret_cast<const float2*>(rp0 + c0), v2 = *reinterpret_cast<const float2*>(rp0 + c1);
+            r_a[0] = cs_pack_bf16(v0.x * CS_LOG2E, v0.y * CS_LOG2E); r_a[2] = cs_pack_bf16(v2.x * CS_LOG2E, v2.y * CS_LOG2E);
         }
         if (row1 < rows) {
             const float* rp1 = rel_a + (u64(row1) * heads + hq) * CS_RD;
-            float2 v1 = *reinterpret_cast<const float2*>(rp1 + c0);
-            float2 v3 = *reinterpret_cast<const float2*>(rp1 + c1);
-            r_a[1] = cs_pack_bf16(v1.x * CS_LOG2E, v1.y * CS_LOG2E);
-            r_a[3] = cs_pack_bf16(v3.x * CS_LOG2E, v3.y * CS_LOG2E);
+            float2 v1 = *reinterpret_cast<const float2*>(rp1 + c0), v3 = *reinterpret_cast<const float2*>(rp1 + c1);
+            r_a[1] = cs_pack_bf16(v1.x * CS_LOG2E, v1.y * CS_LOG2E); r_a[3] = cs_pack_bf16(v3.x * CS_LOG2E, v3.y * CS_LOG2E);
         }
     }
-
     bool uniform_slot = true;
-    for (u32 j = 1u; j < live_q; j++) {
-        uniform_slot = uniform_slot && (sm.slot_s[j] == sm.slot_s[0]);
-    }
+    for (u32 j = 1u; j < live_q; j++) uniform_slot = uniform_slot && (sm.slot_s[j] == sm.slot_s[0]);
     u32 limit = uniform_slot ? 1u : live_q;
     for (u32 pass = 0u; pass < limit; pass++) {
         u32 slot = sm.slot_s[pass];
         bool seen_before = false;
-        for (u32 j = 0u; j < pass; j++) {
-            seen_before = seen_before || (sm.slot_s[j] == slot);
-        }
+        for (u32 j = 0u; j < pass; j++) seen_before = seen_before || (sm.slot_s[j] == slot);
         if (slot == CS_NONE || seen_before) continue;
         cs_attend_slot<D, KV_FMT>(
             sm, q_a, r_a, k_buf, v_buf, positions, sinks, rel_a, rel_b, page_table, out,
@@ -568,7 +559,6 @@ TESSERA_FN void cs_sunk_body(
 }
 
 }  // namespace
-
 #define CS_SUNK_ENTRY(NAME, DIM, FMT)                                                          \
 extern "C" __global__ __launch_bounds__(128, 2) void NAME(                                     \
     const float* q, const u8* k_buf, const u8* v_buf,                                          \
@@ -589,5 +579,4 @@ CS_SUNK_ENTRY(cuda_flash_sunk_64_fp8, 64u, 2u)
 CS_SUNK_ENTRY(cuda_flash_sunk_128_f32, 128u, 0u)
 CS_SUNK_ENTRY(cuda_flash_sunk_128_bf16, 128u, 1u)
 CS_SUNK_ENTRY(cuda_flash_sunk_128_fp8, 128u, 2u)
-
 #endif  // defined(TESSERA_CUDA)
