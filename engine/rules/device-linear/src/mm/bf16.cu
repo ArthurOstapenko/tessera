@@ -103,14 +103,18 @@ static __device__ __forceinline__ void fg_bf16_tile(const mma::x_t* x, const u16
         for (u32 mi = 0u; mi < 4u; mi++)
             acc[ni][mi][0] = acc[ni][mi][1] = acc[ni][mi][2] = acc[ni][mi][3] = 0.0f;
 
+    u64 w_pol = matmul::evict_pol();
     auto issue_w = [&](u32 st, u32 s_idx) {
         u32 kk = (s_idx << 6u) + (tc << 3u);
         bool k_ok = kk < k;
-        matmul::cp16(&sm.k.sw[st][tr][tsw], w + u64(n0 + tr) * k + kk, w_ok0 && k_ok);
-        matmul::cp16(&sm.k.sw[st][tr + 32u][tsw], w + u64(n0 + tr + 32u) * k + kk, w_ok1 && k_ok);
+        matmul::cp16_evict(&sm.k.sw[st][tr][tsw], w + u64(n0 + tr) * k + kk, w_ok0 && k_ok, w_pol);
+        matmul::cp16_evict(&sm.k.sw[st][tr + 32u][tsw], w + u64(n0 + tr + 32u) * k + kk, w_ok1 && k_ok,
+                           w_pol);
         if constexpr (BN == 128u) {
-            matmul::cp16(&sm.k.sw[st][tr + 64u][tsw], w + u64(n0 + tr + 64u) * k + kk, w_ok2 && k_ok);
-            matmul::cp16(&sm.k.sw[st][tr + 96u][tsw], w + u64(n0 + tr + 96u) * k + kk, w_ok3 && k_ok);
+            matmul::cp16_evict(&sm.k.sw[st][tr + 64u][tsw], w + u64(n0 + tr + 64u) * k + kk,
+                               w_ok2 && k_ok, w_pol);
+            matmul::cp16_evict(&sm.k.sw[st][tr + 96u][tsw], w + u64(n0 + tr + 96u) * k + kk,
+                               w_ok3 && k_ok, w_pol);
         }
     };
     if (s0 < s1) {

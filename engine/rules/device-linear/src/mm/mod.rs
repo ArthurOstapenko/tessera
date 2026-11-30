@@ -757,7 +757,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
     let split_groups = knob(tree, "fast_mm_bf16", "split_groups", 144);
     let (kind, ks) = match form.name() {
         "bf16"
-            if m <= 32
+            if m <= 16
                 && (n.is_multiple_of(16) || (n.is_multiple_of(8) && k.is_multiple_of(256)))
                 && k.is_multiple_of(128)
                 && (!n.is_multiple_of(32) || (n / 32) * m.div_ceil(16) < split_groups) =>
@@ -780,7 +780,10 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             )
         }
         "bf16"
-            if (m <= 16 || n < 4096) && m <= 32 && n.is_multiple_of(32) && k.is_multiple_of(64) =>
+            if (m <= 16 || (n < 4096 && k < 8192))
+                && m <= 32
+                && n.is_multiple_of(32)
+                && k.is_multiple_of(64) =>
         {
             (MmKind::Bf16, 1)
         }

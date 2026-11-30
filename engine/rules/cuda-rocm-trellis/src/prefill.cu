@@ -82,8 +82,8 @@ static __device__ __forceinline__ void dtr_run_mma(const u32* wtiles, const u32*
     (void)active_ti;
     trellis::blk_mma_mx8<K, BOOK, NT>(wtiles, btab, j, lane, wm, acc);
 #else
-    if constexpr (NT == 16u) {
-        if (active_ti < 16u) {
+    if constexpr (NT >= 8u) {
+        if (active_ti < NT) {
             constexpr u32 TW = 8u * K;
             const u32* xb = btab + (lane << 1u);
 #pragma unroll
@@ -92,7 +92,7 @@ static __device__ __forceinline__ void dtr_run_mma(const u32* wtiles, const u32*
                 u32 fa[4];
                 trellis::decode_word<K, BOOK>(raw, wm, fa);
 #pragma unroll
-                for (u32 ti = 0u; ti < 16u; ti++) {
+                for (u32 ti = 0u; ti < NT; ti++) {
                     if (ti < active_ti) {
                         uint2 b2 = *reinterpret_cast<const uint2*>(xb + ti * 512u + u * 64u);
                         u32 fb[2] = {b2.x, b2.y};
@@ -144,13 +144,17 @@ extern "C" __global__ __launch_bounds__(256, DTR_PREP_BLK) void dtr_prep(
 #endif
 
 template <u32 K>
-static __device__ __forceinline__ void dtr_load_w(u32* dst, const u8* gb, bool aligned, u32 tid) {
+static __device__ __forceinline__ void dtr_load_w(u32* dst, const u8* gb, bool aligned, u32 tid,
+                                                  u64 w_pol) {
     if (aligned) {
-        matmul::cp16(dst + (tid << 2u), gb + (tid << 4u), true);
+        matmul::cp16_evict(dst + (tid << 2u), gb + (tid << 4u), true, w_pol);
         if constexpr (K == 3u) {
-            if (tid < 128u) matmul::cp16(dst + 1024u + (tid << 2u), gb + 4096u + (tid << 4u), true);
+            if (tid < 128u) {
+                matmul::cp16_evict(dst + 1024u + (tid << 2u), gb + 4096u + (tid << 4u), true,
+                                   w_pol);
+            }
         } else if constexpr (K == 4u) {
-            matmul::cp16(dst + 1024u + (tid << 2u), gb + 4096u + (tid << 4u), true);
+            matmul::cp16_evict(dst + 1024u + (tid << 2u), gb + 4096u + (tid << 4u), true, w_pol);
         }
         return;
     }
@@ -164,9 +168,10 @@ static __device__ __forceinline__ void dtr_kloop(
     const u8* gb, u64 sG, bool aligned, u32 blk_per, u32 active_ti, u32 tid, u32 j, u32 lane,
     const trellis::word_map& wm, u32 wtiles[2][WW], u32 btab[BS][NT * DTR_TILE],
     float acc[NT][4], LoadX load_x) {
+    u64 w_pol = matmul::evict_pol();
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
-    dtr_load_w<K>(wtiles[0], gb, aligned, tid);
+    dtr_load_w<K>(wtiles[0], gb, aligned, tid, w_pol);
     if constexpr (BS == 2u) load_x(btab[0], 0u);
     matmul::cp_commit();
     for (u32 c0 = 0u; c0 < blk_per; c0++) {
@@ -178,7 +183,7 @@ static __device__ __forceinline__ void dtr_kloop(
         }
         if (has_nxt) {
             gb += sG;
-            dtr_load_w<K>(wtiles[st ^ 1u], gb, aligned, tid);
+            dtr_load_w<K>(wtiles[st ^ 1u], gb, aligned, tid, w_pol);
             if constexpr (BS == 2u) load_x(btab[st ^ 1u], c0 + 1u);
             matmul::cp_commit();
             matmul::cp_wait1();
