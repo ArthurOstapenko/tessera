@@ -403,3 +403,135 @@ impl crate::attic::Vmm for CudaVmm<'_> {
         unsafe { (self.driver.cu_stream_synchronize)(std::ptr::null_mut()) };
     }
 }
+
+/// Other processes on a CUDA device, from NVML.
+pub mod nvml {
+    use super::driver;
+    use crate::api::Api;
+    use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+    use std::sync::OnceLock;
+    use tessera_platform::pressure::{Pressure, Process};
+
+    type Handle = *mut c_void;
+
+    const NVML_SUCCESS: c_int = 0;
+    const NVML_ERROR_INSUFFICIENT_SIZE: c_int = 7;
+    /// Linux `PATH_MAX`. NVML names a process by its path.
+    const PATH_MAX: usize = 4096;
+
+    /// `nvmlProcessInfo_t`, in the v2 and v3 layout.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Info {
+        pid: c_uint,
+        _used_memory: u64,
+        _gpu_instance: c_uint,
+        _compute_instance: c_uint,
+    }
+
+    type Init = unsafe extern "C" fn() -> c_int;
+    type ByBus = unsafe extern "C" fn(*const c_char, *mut Handle) -> c_int;
+    type Running = unsafe extern "C" fn(Handle, *mut c_uint, *mut Info) -> c_int;
+    type ProcessName = unsafe extern "C" fn(c_uint, *mut c_char, c_uint) -> c_int;
+
+    tessera_dl::library! {
+        /// NVML entry points. A missing library means unknown.
+        struct Nvml as "NVML" in ["libnvidia-ml.so.1"] {
+            init: Init = "nvmlInit_v2",
+            by_bus: ByBus = "nvmlDeviceGetHandleByPciBusId_v2",
+            compute: Running = "nvmlDeviceGetComputeRunningProcesses_v3",
+            graphics: Running = "nvmlDeviceGetGraphicsRunningProcesses_v3",
+            process_name: ProcessName = "nvmlSystemGetProcessName",
+        }
+    }
+
+    /// NVML, opened and initialized once per process.
+    fn nvml() -> Option<&'static Nvml> {
+        static NVML: OnceLock<Option<Nvml>> = OnceLock::new();
+        let open = || {
+            let nvml = Nvml::open().ok()?;
+            (unsafe { (nvml.init)() } == NVML_SUCCESS).then_some(nvml)
+        };
+        NVML.get_or_init(open).as_ref()
+    }
+
+    impl Nvml {
+        fn device(&self, bus: &CStr) -> Option<Handle> {
+            let mut handle: Handle = std::ptr::null_mut();
+            let code = unsafe { (self.by_bus)(bus.as_ptr(), &mut handle) };
+            (code == NVML_SUCCESS).then_some(handle)
+        }
+
+        /// The executable's file name, when this process may see it.
+        fn name(&self, pid: c_uint) -> Option<String> {
+            let mut buf = vec![0 as c_char; PATH_MAX];
+            let code = unsafe { (self.process_name)(pid, buf.as_mut_ptr(), PATH_MAX as c_uint) };
+            if code != NVML_SUCCESS {
+                return None;
+            }
+            let path = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
+            let name = path.rsplit('/').next().unwrap_or_default();
+            Some(name.to_string()).filter(|n| !n.is_empty())
+        }
+    }
+
+    /// Every process `list` reports, asking again while the list grows.
+    fn running(list: Running, device: Handle) -> Option<Vec<Info>> {
+        let mut infos: Vec<Info> = Vec::new();
+        loop {
+            let mut count = infos.len() as c_uint;
+            let out = match infos.is_empty() {
+                true => std::ptr::null_mut(),
+                false => infos.as_mut_ptr(),
+            };
+            match unsafe { list(device, &mut count, out) } {
+                NVML_SUCCESS => {
+                    infos.truncate(count as usize);
+                    return Some(infos);
+                }
+                NVML_ERROR_INSUFFICIENT_SIZE => infos.resize(count as usize, Info::default()),
+                _ => return None,
+            }
+        }
+    }
+
+    /// CUDA device `ordinal`'s PCI bus id, without a context.
+    fn bus_id(ordinal: usize) -> Option<std::ffi::CString> {
+        let driver = driver().ok()?;
+        driver
+            .check(unsafe { (driver.cu_init)(0) }, "cuInit")
+            .ok()?;
+        let get = |d: &mut c_int| unsafe { (driver.cu_device_get)(d, ordinal as c_int) };
+        let device = driver.int("cuDeviceGet", get).ok()?;
+        let get_bus = driver.cu_device_get_pci_bus_id;
+        let bus = driver
+            .device_name(get_bus, "cuDeviceGetPCIBusId", device)
+            .ok()?;
+        std::ffi::CString::new(bus).ok()
+    }
+
+    /// A CUDA device by ordinal, for NVML queries.
+    pub struct Gpu(pub usize);
+
+    impl Pressure for Gpu {
+        fn others(&self) -> Option<Vec<Process>> {
+            let nvml = nvml()?;
+            let device = nvml.device(&bus_id(self.0)?)?;
+            let mut infos = running(nvml.compute, device)?;
+            // Some devices fail the graphics query.
+            infos.extend(running(nvml.graphics, device).unwrap_or_default());
+            let mut others: Vec<Process> = Vec::new();
+            for info in infos {
+                if info.pid == std::process::id() || others.iter().any(|p| p.pid == info.pid) {
+                    continue;
+                }
+                let name = nvml.name(info.pid);
+                others.push(Process {
+                    pid: info.pid,
+                    name,
+                });
+            }
+            Some(others)
+        }
+    }
+}

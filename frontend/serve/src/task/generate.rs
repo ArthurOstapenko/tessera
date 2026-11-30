@@ -488,6 +488,9 @@ impl Source<'_> {
     /// Waits for room, loads, and tells the seat the cost.
     fn enter(&self, seat: &Seated, links: Option<Links>, p: &Progress) -> Result<Engine, String> {
         while seat.next() != Turn::Load {}
+        for warning in tessera_engine::pressure(&self.settings).warnings() {
+            p.note(&warning);
+        }
         let start = Instant::now();
         let engine = self.engine(links, p)?;
         let seconds = start.elapsed().as_secs_f64();

@@ -179,7 +179,7 @@ pub(crate) fn row_for(id: &str) -> Option<Row> {
 
 /// One numeric sysctl, or zero when unknown.
 #[cfg(target_os = "macos")]
-fn sysctl(name: &std::ffi::CStr) -> u64 {
+pub(crate) fn sysctl(name: &std::ffi::CStr) -> u64 {
     unsafe extern "C" {
         fn sysctlbyname(
             name: *const std::ffi::c_char,

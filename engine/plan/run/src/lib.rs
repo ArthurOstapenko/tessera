@@ -145,6 +145,11 @@ pub fn select(ordinal: usize) {
     tessera_gpukit::device::select(ordinal);
 }
 
+/// Host memory pressure and other users of the picked GPU.
+pub fn pressure(settings: &Settings) -> tessera_gpukit::pressure::Snapshot {
+    tessera_gpukit::backend::pressure(settings.gpu(), settings.device.unwrap_or(0))
+}
+
 /// Pinned memory on the GPU `settings` picks, if any.
 pub fn pinning(settings: &Settings) -> Option<Arc<dyn Pinning>> {
     configure(settings);

@@ -3,6 +3,7 @@
 use crate::device::Device;
 use crate::launch::Launch;
 pub use tessera_engine_settings::Backend;
+use tessera_platform::pressure::{Pressure, Snapshot, Unshared};
 
 /// Work generic over one backend's context type.
 pub trait OnGpu {
@@ -50,6 +51,16 @@ pub fn ready(backend: Backend) -> bool {
 /// This build's backend, when it can run kernels here.
 pub fn picked() -> Option<Backend> {
     available().filter(|b| ready(*b))
+}
+
+/// Host memory pressure and other users of device `ordinal`.
+#[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+pub fn pressure(gpu: Option<Backend>, ordinal: usize) -> Snapshot {
+    match gpu {
+        #[cfg(feature = "cuda")]
+        Some(Backend::Cuda) => crate::cuda::driver::nvml::Gpu(ordinal).snapshot(),
+        _ => Unshared.snapshot(),
+    }
 }
 
 /// Whether a CUDA driver loads on this host.
