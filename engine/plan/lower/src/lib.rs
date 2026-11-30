@@ -29,6 +29,7 @@ pub use recipe::{
 };
 pub use rule::{Attn, Draft, Propose, Read, Rule, linked, rules};
 pub use schedule::{peak, schedule, schedule_waves};
+pub use select::report_to;
 pub use select::{Home, Op, Report, Selected, Val, Value, select};
 pub use tessera_codegen::kept;
 pub use tessera_codegen::{Dialect, Terms, hip_tiles, terms};

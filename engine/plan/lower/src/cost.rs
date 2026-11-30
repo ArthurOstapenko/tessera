@@ -460,6 +460,11 @@ impl Device {
         self.favor.as_deref() == Some(rule)
     }
 
+    /// Kernels never to choose.
+    pub(crate) fn barred(&self) -> &[String] {
+        &self.barred
+    }
+
     /// The favored rule name, if one is set.
     pub fn favored(&self) -> Option<&str> {
         self.favor.as_deref()

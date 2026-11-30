@@ -349,6 +349,9 @@ impl Engine {
         tessera_run::configure(settings);
         flatten_overrides();
         tessera_wasm::configure(settings.dump_sites.clone());
+        if let Some(path) = &settings.lower_report {
+            tessera_lower::report_to(path);
+        }
         let (full, sparse) = steps(&graph)?;
         let Some(full) = full else {
             tessera_graph::trim(&graph, 0)?;

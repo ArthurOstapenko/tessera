@@ -3,11 +3,13 @@
 mod cover;
 mod emit;
 mod report;
+mod trace;
 
 use cover::{Cover, EDGE, reads};
 use emit::Emit;
 pub use report::Report;
 use report::{finish_report, scan_cover};
+pub use trace::report_to;
 
 use crate::KernelRef;
 use crate::cost::Device;
@@ -220,6 +222,7 @@ fn select_with(
         streams: device.streams(tree.weight_bytes()),
         labels,
         priced: explain.then(HashMap::new),
+        trace: trace::sink().map(|_| trace::Trace::default()),
     };
     for (t, _) in &tree.outputs {
         cover.wanted[t.0 as usize].push(EDGE);
@@ -241,7 +244,9 @@ fn select_with(
         };
         let Some(zone) = zone else {
             if tree.root(t) {
-                return Err(uncovered(&tree, cover.uncovered(t), t).into());
+                let found = cover.uncovered(t);
+                trace::write(&cover, entry, sizes, Some((found, t)));
+                return Err(uncovered(&tree, found, t).into());
             }
             continue;
         };
@@ -257,6 +262,7 @@ fn select_with(
             }
         }
     }
+    trace::write(&cover, entry, sizes, None);
     let scan = explain.then(|| scan_cover(&cover, &own));
     let mut e = Emit::with_labels(cover.labels.as_deref());
     e.out.dynamic_kept = tree.kept_alloc_rows.is_some();

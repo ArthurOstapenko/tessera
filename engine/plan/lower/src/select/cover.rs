@@ -1,5 +1,6 @@
 //! Covers each tree node with the cheapest rule, per zone.
 
+use super::trace::{Trace, Why};
 use crate::cost::Device;
 use crate::form::{F32_FORM, in_scope};
 use crate::kernels::{
@@ -110,6 +111,7 @@ pub(crate) struct Cover<'a> {
     pub(crate) labels: Option<Vec<String>>,
     /// Each way's rule, kernels and seconds by node, when explaining.
     pub(crate) priced: Option<HashMap<T, Vec<Priced>>>,
+    pub(crate) trace: Option<Trace>,
 }
 
 /// A way's rule, kernels and estimated cost.
@@ -226,16 +228,30 @@ impl<'a> Cover<'a> {
     pub(crate) fn settle(&mut self, t: T) -> Option<u32> {
         let (len, wanted) = (self.tree.bytes(t), self.wanted[t.0 as usize].clone());
         let mut best: Option<(u32, f64)> = None;
+        let mut placed = Vec::new();
         for z in self.zones() {
             let moves = wanted.iter().map(|w| self.device.transfer(z, *w, len));
-            let (Some(made), Some(moved)) = (self.solve(t, z), moves.sum::<Option<f64>>()) else {
+            let (made, moved) = (self.solve(t, z), moves.sum::<Option<f64>>());
+            placed.push((z, made, moved));
+            let (Some(made), Some(moved)) = (made, moved) else {
                 continue;
             };
             if best.is_none_or(|(_, b)| made + moved < b) {
                 best = Some((z, made + moved));
             }
         }
-        best.map(|(z, _)| z)
+        let zone = best.map(|(z, _)| z);
+        if let Some(trace) = &mut self.trace {
+            trace.settled(t, placed, zone);
+        }
+        zone
+    }
+
+    /// Records a way's cost at `t`, or why it failed.
+    fn note(&mut self, t: T, zone: u32, rule: &'static str, drafts: &[Draft], why: Why) {
+        if let Some(trace) = &mut self.trace {
+            trace.tried(t, zone, rule, drafts, why);
+        }
     }
 
     /// Solves non-leaf nodes bottom-up to bound stack depth.
@@ -257,6 +273,10 @@ impl<'a> Cover<'a> {
         let idx = self.best_idx(t, zone);
         if self.best[idx].is_none() {
             let choice = self.choose(t, zone);
+            if let Some(trace) = &mut self.trace {
+                let pick = choice.as_ref().map(|c| (c.rule, &c.drafts[..], c.cost));
+                trace.picked(t, zone, pick);
+            }
             self.best[idx] = Some(choice);
         }
         let solved = self.best[idx].as_ref()?;
@@ -390,9 +410,17 @@ impl<'a> Cover<'a> {
                 };
                 proposed = true;
                 if drafts.len() == 1 && !fits(&drafts[0], kind) {
+                    self.note(t, zone, rule.name, &drafts, Why::Kind);
                     continue;
                 }
                 let mut fitting = ways(drafts);
+                if self.trace.is_some() {
+                    for way in &fitting {
+                        if !way.iter().all(|d| fits(d, kind)) {
+                            self.note(t, zone, rule.name, way, Why::Kind);
+                        }
+                    }
+                }
                 fitting.retain(|w| w.iter().all(|d| fits(d, kind)));
                 if fitting.is_empty() {
                     continue;
@@ -403,35 +431,8 @@ impl<'a> Cover<'a> {
                     if skip.contains(&seen) {
                         continue;
                     }
-                    // Kept state lives in EDGE so mutations stay in place.
-                    let touches_kept = drafts
-                        .iter()
-                        .any(|d| d.reads.iter().any(|r| matches!(r, Read::Kept(_))));
-                    if touches_kept && zone != EDGE {
-                        continue;
-                    }
-                    // Fused appends write kept rows directly in their form.
-                    if append.is_some() {
-                        let Some(last) = drafts.last() else {
-                            continue;
-                        };
-                        if last.kernel.overwrites()
-                            || (n.form.narrow() && !last.kernel.emits_at(0, n.form))
-                            || !last.also.is_empty()
-                        {
-                            continue;
-                        }
-                    }
-                    if !barred.is_empty() {
-                        let names = std::iter::once(rule.name)
-                            .chain(drafts.iter().map(|d| d.kernel.name()));
-                        if names.into_iter().any(|name| barred.contains(&name)) {
-                            continue;
-                        }
-                    }
-                    // A kernel the device cannot run is not a way.
-                    let platform = &self.device.platform;
-                    if drafts.iter().any(|d| !d.kernel.needs().fits(platform)) {
+                    if let Err(why) = self.admit(t, zone, rule, &drafts, append, &barred) {
+                        self.note(t, zone, rule.name, &drafts, why);
                         continue;
                     }
                     let swallowed = self.swallows(rule, t, &drafts, kind);
@@ -444,30 +445,15 @@ impl<'a> Cover<'a> {
                         };
                         runnable.push((rule.name, kernels));
                     }
-                    let Some(mut cost) = drafts.iter().map(|d| self.seconds(zone, d)).sum() else {
-                        continue;
+                    let bufs = (&mut read_buf, &mut write_buf);
+                    let cost = match self.price(t, zone, rule, &drafts, bufs) {
+                        Ok(cost) => cost,
+                        Err(why) => {
+                            self.note(t, zone, rule.name, &drafts, why);
+                            continue;
+                        }
                     };
-                    cost += self.widening(zone, &drafts) + self.narrowing(zone, t, &drafts);
-                    reads_into(&drafts, &mut read_buf);
-                    let below = read_buf.iter().map(|&r| self.need(r, zone));
-                    let Some(below) = below.sum::<Option<f64>>() else {
-                        continue;
-                    };
-                    cost += below;
-                    // Roots a cover absorbs no longer cost their own.
-                    writes_into(&drafts, &mut write_buf);
-                    let Some(absorbed) = self.tree.absorbs(t, &read_buf, &write_buf) else {
-                        continue;
-                    };
-                    if !rule.propose.regions() && absorbed.iter().any(|r| self.tree.end(*r)) {
-                        continue;
-                    }
-                    // The zone must also cover each root the drafts absorb.
-                    let own = absorbed.into_iter().map(|r| self.solve(r, zone));
-                    let Some(own) = own.sum::<Option<f64>>() else {
-                        continue;
-                    };
-                    cost -= own;
+                    self.note(t, zone, rule.name, &drafts, Why::Cost(cost));
                     let ops = self
                         .priced
                         .is_some()
@@ -512,9 +498,15 @@ impl<'a> Cover<'a> {
                 Some(b) => (Some(b), won),
                 None => (fallback, fall_won),
             };
-            let tall = |c: &Choice| c.drafts.iter().any(|d| grid_mismatch(d, kind).is_some());
-            match picked_won {
-                Some(at) if picked.as_ref().is_some_and(tall) => skip.push(at),
+            let tall = |c: &Choice| c.drafts.iter().find_map(|d| grid_mismatch(d, kind));
+            let grid = picked.as_ref().and_then(tall);
+            match (picked_won, grid) {
+                (Some(at), Some(grid)) => {
+                    if let Some(c) = &picked {
+                        self.note(t, zone, c.rule, &c.drafts, Why::Grid(grid));
+                    }
+                    skip.push(at);
+                }
                 _ => break (picked, offered, runnable, proposed),
             }
         };
@@ -523,6 +515,86 @@ impl<'a> Cover<'a> {
         }
         let ways = runnable;
         best.map(|b| Choice { offered, ways, ..b })
+    }
+
+    /// Whether `drafts` may cover `t` in `zone` before costing.
+    fn admit(
+        &self,
+        t: T,
+        zone: u32,
+        rule: &Rule,
+        drafts: &[Draft],
+        append: Option<u32>,
+        barred: &[&str],
+    ) -> Result<(), Why> {
+        // Kept state lives in EDGE so mutations stay in place.
+        let touches_kept = drafts
+            .iter()
+            .any(|d| d.reads.iter().any(|r| matches!(r, Read::Kept(_))));
+        if touches_kept && zone != EDGE {
+            return Err(Why::KeptOutsideEdge);
+        }
+        // Fused appends write kept rows directly in their form.
+        if append.is_some() {
+            let form = self.tree.node(t).form;
+            let Some(last) = drafts.last() else {
+                return Err(Why::Append);
+            };
+            if last.kernel.overwrites()
+                || (form.narrow() && !last.kernel.emits_at(0, form))
+                || !last.also.is_empty()
+            {
+                return Err(Why::Append);
+            }
+        }
+        if !barred.is_empty() {
+            let names = std::iter::once(rule.name).chain(drafts.iter().map(|d| d.kernel.name()));
+            if names.into_iter().any(|name| barred.contains(&name)) {
+                return Err(Why::Barred);
+            }
+        }
+        // A kernel the device cannot run is not a way.
+        let platform = &self.device.platform;
+        if drafts.iter().any(|d| !d.kernel.needs().fits(platform)) {
+            return Err(Why::Platform);
+        }
+        Ok(())
+    }
+
+    /// Prices `drafts` and fills `bufs` with their reads and writes.
+    fn price(
+        &mut self,
+        t: T,
+        zone: u32,
+        rule: &Rule,
+        drafts: &[Draft],
+        (read_buf, write_buf): (&mut Vec<T>, &mut Vec<T>),
+    ) -> Result<f64, Why> {
+        let seconds = drafts
+            .iter()
+            .map(|d| self.seconds(zone, d))
+            .sum::<Option<f64>>();
+        let mut cost = seconds.ok_or(Why::Seconds)?;
+        cost += self.widening(zone, drafts) + self.narrowing(zone, t, drafts);
+        reads_into(drafts, read_buf);
+        let mut below = 0.0;
+        for &r in read_buf.iter() {
+            below += self.need(r, zone).ok_or(Why::Need(r.0))?;
+        }
+        cost += below;
+        // Roots a cover absorbs no longer cost their own.
+        writes_into(drafts, write_buf);
+        let absorbed = self.tree.absorbs(t, read_buf, write_buf);
+        let absorbed = absorbed.ok_or(Why::Absorbs)?;
+        if !rule.propose.regions() && absorbed.iter().any(|r| self.tree.end(*r)) {
+            return Err(Why::EndAbsorbed);
+        }
+        // The zone must also cover each root the drafts absorb.
+        let mut own = 0.0;
+        for r in absorbed {
+            own += self.solve(r, zone).ok_or(Why::Unsolved(r.0))?;
+        }
+        Ok(cost - own)
     }
 
     /// Whether any zone found a cover for `t`.

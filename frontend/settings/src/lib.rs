@@ -32,6 +32,7 @@ struct Env {
     /// Extra NVRTC or hiprtc flags, whitespace separated.
     nvrtc: Option<String>,
     dump_sites: Option<PathBuf>,
+    lower_report: Option<PathBuf>,
     device: Option<usize>,
     /// Display-carveout lender: `1`/`on`, `off`, or socket path.
     attic: Option<String>,
@@ -235,6 +236,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         toolkit_homes,
         nvrtc,
         dump_sites: env.dump_sites,
+        lower_report: env.lower_report,
         device: env.device,
         attic: parse_attic(env.attic.as_deref(), env.attic_key_file, &var),
         split_rows: env.split_rows.unwrap_or(4096),

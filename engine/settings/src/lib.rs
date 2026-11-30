@@ -185,6 +185,8 @@ pub struct Settings {
     pub nvrtc: Vec<String>,
     /// File path for wasm site and reply logs.
     pub dump_sites: Option<PathBuf>,
+    /// File path for each lowering's cover search.
+    pub lower_report: Option<PathBuf>,
     /// GPU device ordinal. `None` picks device 0.
     pub device: Option<usize>,
     /// Display-carveout lender settings. `None` turns borrowing off.
@@ -222,6 +224,7 @@ impl Default for Settings {
             toolkit_homes: Vec::new(),
             nvrtc: Vec::new(),
             dump_sites: None,
+            lower_report: None,
             device: None,
             attic: None,
             split_rows: 4096,
