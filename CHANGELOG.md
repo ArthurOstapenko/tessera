@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.15](https://github.com/kindlingai/tessera/compare/v0.4.14...v0.4.15) (2026-11-30)
+
+
+### Performance
+
+* **device-linear:** add multi-output r64 MXFP8 kernels with fused split-K for M=17..64 ([#1365](https://github.com/kindlingai/tessera/issues/1365)) ([e35e8d8](https://github.com/kindlingai/tessera/commit/e35e8d81a4d9b32310f938c1bbb58f42dae7cb9d))
+* **glm53-moe:** eliminate 56B register spill in glm53_fc1_pf ([#1363](https://github.com/kindlingai/tessera/issues/1363)) ([4205c72](https://github.com/kindlingai/tessera/commit/4205c723779948c3ec1a9e3ce1f72b2a052620e9))
+* **glm53-moe:** use L2 evict-first on weights, overlap fc1_pf loads, and raise prefill crossover to 32 ([#1374](https://github.com/kindlingai/tessera/issues/1374)) ([06fa620](https://github.com/kindlingai/tessera/commit/06fa620cc1b0f8075b04e966a616f4f69b6ca79a))
+* **glm53-moe:** use slot_cap=8 at M=32 ([#1372](https://github.com/kindlingai/tessera/issues/1372)) ([8601eba](https://github.com/kindlingai/tessera/commit/8601eba121970d52fc5c2ddd06e9a9d50cc7b37c))
+* **speculate:** add per-slot MTP fallback and overlap tap reads in batched dual mode ([#1373](https://github.com/kindlingai/tessera/issues/1373)) ([539c672](https://github.com/kindlingai/tessera/commit/539c6729ae642160a55c16c26ae8ea97313d9e32))
+
 ## [0.4.14](https://github.com/kindlingai/tessera/compare/v0.4.13...v0.4.14) (2026-11-30)
 
 
