@@ -10,7 +10,7 @@ use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs}
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::FP8_FORM;
-use tessera_lower::{Device, Limits, Pins, Settings, Source, lower};
+use tessera_lower::{Compute, Device, Limits, Pins, Settings, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -278,12 +278,22 @@ fn check_selection(platform: Platform, prefix: &str) {
 
     // Kept KV cache: ring and causal, f32/fp8 and verify.
     let dev_fp8 = dev.clone().pinned(Pins::default().kept(FP8_FORM));
+    let dev_fp8_bf16 = dev_fp8.clone().with_compute(Compute::Bf16);
     for mask in [Mask::Back(63), Mask::Causal] {
         let gk = common::kept_graph(mask, 512, 16);
         for (d, rows, want_entry) in [
             (&dev, 1u64, "rocm_dec_sunk_128_f32"),
             (&dev_fp8, 1, "rocm_dec_sunk_128_fp8"),
             (&dev_fp8, 8, "rocm_dec_verify_128_fp8"),
+            (
+                &dev_fp8_bf16,
+                8,
+                if cuda {
+                    "cuda_dec_verify_tc_128_fp8"
+                } else {
+                    "rocm_dec_verify_128_fp8"
+                },
+            ),
             (
                 &dev,
                 8,
@@ -314,11 +324,35 @@ fn cuda_decode_entries() {
     for entry in DEC_ENTRIES {
         assert!(src.contains(entry), "missing {entry}");
     }
+    assert!(
+        src.contains("cuda_dec_verify_tc_128_fp8"),
+        "missing cuda_dec_verify_tc_128_fp8"
+    );
 }
 
 #[test]
 fn cuda_decode_selection() {
     check_selection(test_platform("cuda", "sm_120", 48 * 1024), "cuda_decode");
+}
+
+#[test]
+fn cuda_decode_sm75_fallback() {
+    let sm75 = test_platform("cuda", "sm_75", 48 * 1024);
+    let dev = Device::default()
+        .on(sm75)
+        .with_compute(Compute::Bf16)
+        .pinned(Pins::default().kept(FP8_FORM));
+    let gk = common::kept_graph(Mask::Causal, 512, 16);
+    let pk = lower(&gk, 0, &[(Context, 512), (Rows, 8)], &dev).unwrap();
+    let step = pk
+        .steps
+        .iter()
+        .find(|s| s.kernel.name().starts_with("cuda_decode"))
+        .expect("missing cuda_decode on sm_75");
+    let Source::Fixed { entry, .. } = step.kernel.source() else {
+        panic!("expected fixed source");
+    };
+    assert_eq!(entry, "rocm_dec_verify_128_fp8");
 }
 
 #[test]
@@ -499,6 +533,437 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
 #[test]
 fn cuda_decode_parity() {
     check_gpu_parity(Backend::Cuda, "cuda_decode_");
+}
+
+fn cuda_live() -> Option<(tessera_lower::Settings, Platform)> {
+    if picked() != Some(Backend::Cuda) {
+        return None;
+    }
+    let settings = runs()
+        .into_iter()
+        .find(|s| s.gpu() == Some(Backend::Cuda))?;
+    let probe = lower(
+        &decode_graph(Case {
+            seqs: 1,
+            ctx: 64,
+            heads: 4,
+            kv_heads: 2,
+            width: 64,
+            mask: Mask::Causal,
+            sink_mode: 0,
+            rel_win: 0,
+            fused_rel: false,
+        }),
+        0,
+        &[(Context, 64), (Rows, 1)],
+        &Device::guess(&settings),
+    )
+    .unwrap();
+    let platform = open(probe, &settings).unwrap().platform();
+    Some((settings, platform))
+}
+
+fn cuda_bf16_live() -> Option<(Settings, Platform)> {
+    cuda_live().filter(|(_, p)| p.bf16_tile().is_some())
+}
+
+#[test]
+fn cuda_verify_tc_parity() {
+    let Some((settings, platform)) = cuda_bf16_live() else {
+        return;
+    };
+    let dev_fp8 = Device::guess(&settings)
+        .on(platform.clone())
+        .with_compute(Compute::Bf16)
+        .pinned(Pins::default().kept(FP8_FORM));
+    let dev_fp8_bf16 = Device::guess(&settings)
+        .on(platform)
+        .with_compute(Compute::Bf16)
+        .pinned(Pins::all(tessera_lower::form::BF16_FORM).kept(FP8_FORM));
+    let mut rng = Noise(12345);
+    let draw_fp8 = |shape: Vec<usize>, scale: f32, rng: &mut Noise| {
+        let n: usize = shape.iter().product();
+        let raw: Vec<f32> = (0..n).map(|_| rng.draw() * scale).collect();
+        let packed = FP8_FORM.pack(&raw);
+        Tensor::f32(shape, FP8_FORM.unpack_all(&packed))
+    };
+    let draw_scaled = |shape: Vec<usize>, scale: f32, rng: &mut Noise| {
+        let n: usize = shape.iter().product();
+        Tensor::f32(shape, (0..n).map(|_| rng.draw() * scale).collect())
+    };
+
+    for (bf16_w, mixed, rows, ctx, heads, kv_heads, mask, sink_mode, rel_win, fused_rel) in [
+        (
+            true,
+            false,
+            8usize,
+            128u64,
+            24u64,
+            8u64,
+            Mask::Causal,
+            2u8,
+            1024u64,
+            true,
+        ),
+        (true, false, 8, 512, 24, 8, Mask::Causal, 2, 1024, true),
+        (true, false, 8, 2048, 24, 8, Mask::Back(1023), 2, 1024, true),
+        (true, false, 5, 512, 24, 8, Mask::Causal, 2, 1024, true),
+        (true, false, 2, 512, 24, 8, Mask::Causal, 2, 1024, true),
+        (true, false, 8, 2048, 24, 8, Mask::Causal, 2, 1024, false),
+        (true, true, 8, 512, 24, 8, Mask::Causal, 2, 1024, true),
+        (false, false, 6, 512, 16, 2, Mask::Causal, 2, 0, false),
+    ] {
+        let dev_use = if bf16_w { &dev_fp8_bf16 } else { &dev_fp8 };
+        let mut dims = vec![
+            Dim::fixed(Seqs, 2),
+            Dim::bounded(Context, ctx),
+            Dim::bounded(Rows, 16),
+            Dim::fixed(Heads, heads),
+            Dim::fixed(KvHeads, kv_heads),
+            Dim::fixed(HeadDim, 128),
+        ];
+        if rel_win > 0 {
+            dims.push(Dim::fixed(REL_WIN, rel_win));
+            if fused_rel {
+                dims.push(Dim::fixed(REL_DIM, 16));
+            }
+        }
+        let m = Model::new(dims);
+        let q_p = Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
+        };
+        let kv_p = Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
+        };
+        let id_p = |role| Port {
+            role,
+            ty: TensorType::new([Rows], DType::U32),
+        };
+        let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+        let (kk, vk) = (m.kept(kept.clone()), m.kept(kept));
+        let scale = 128f32.sqrt().recip();
+        let mut path = vec![PathSeg::Field("rel_proj".into())];
+        let proj = (rel_win > 0 && fused_rel)
+            .then(|| Linear::declare(&m, &mut path, &[REL_DIM.into(), REL_WIN.into()]));
+        let s_p = Port {
+            role: Role::Tokens,
+            ty: if sink_mode == 1 {
+                TensorType::new([Heads], DType::F32)
+            } else {
+                TensorType::new([Rows, Heads], DType::F32)
+            },
+        };
+        let [a, b, d, e, f] = [
+            q_p,
+            kv_p.clone(),
+            kv_p,
+            id_p(Role::Slots),
+            id_p(Role::Positions),
+        ];
+        let out = if rel_win > 0 {
+            let r_dim = if fused_rel { REL_DIM } else { REL_WIN };
+            let r_p = Port {
+                role: Role::Tokens,
+                ty: TensorType::new([Rows, Heads, r_dim], DType::F32),
+            };
+            let [q, k, v, sl, po, si, r_in] = m.entry(EntryKind::Step, [a, b, d, e, f, s_p, r_p]);
+            let by = [&sl, &po];
+            let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
+            let rb = match &proj {
+                Some(p) => r_in.matmul(p),
+                None => r_in,
+            };
+            m.attend_rows_biased(
+                mask,
+                scale,
+                [&q, &ka, &va],
+                by,
+                None,
+                [(sink_mode > 0).then_some(&si), Some(&rb)],
+            )
+        } else {
+            let [q, k, v, sl, po, si] = m.entry(EntryKind::Step, [a, b, d, e, f, s_p]);
+            let by = [&sl, &po];
+            let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
+            m.attend_rows_biased(mask, scale, [&q, &ka, &va], by, None, [Some(&si), None])
+        };
+        let g = m.finish([(Role::Logits, &out)]);
+        let plan = lower(&g, 0, &[(Context, ctx), (Rows, rows as u64)], dev_use).unwrap();
+        let entry = plan
+            .steps
+            .iter()
+            .find_map(|s| {
+                if let Source::Fixed { entry, .. } = s.kernel.source()
+                    && entry.contains("dec")
+                {
+                    return Some(entry);
+                }
+                None
+            })
+            .unwrap();
+        assert_eq!(entry, "cuda_dec_verify_tc_128_fp8");
+        let weights = if rel_win > 0 && fused_rel {
+            vec![draw_f32(vec![rel_win as usize, 16], &mut rng)]
+        } else {
+            vec![]
+        };
+        let mut store = Store::default();
+        let mut runner = open(plan, &settings).unwrap();
+        for (i, w) in weights.iter().enumerate() {
+            runner.load(i as u32, w.view()).unwrap();
+        }
+        let steps = if ctx >= 512 { 16u32 } else { 12u32 };
+        for step in 0..steps {
+            let slots: Vec<u32> = if mixed {
+                (0..rows).map(|r| (r % 2) as u32).collect()
+            } else {
+                vec![0u32; rows]
+            };
+            let positions: Vec<u32> = if mixed {
+                (0..rows as u32)
+                    .map(|r| (step * (rows as u32 / 2) + r / 2) % (ctx as u32))
+                    .collect()
+            } else {
+                (0..rows as u32)
+                    .map(|r| (step * rows as u32 + r) % (ctx as u32))
+                    .collect()
+            };
+            let mut inputs = vec![
+                draw_scaled(vec![rows, heads as usize, 128], 1.5, &mut rng),
+                draw_fp8(vec![rows, kv_heads as usize, 128], 1.5, &mut rng),
+                draw_fp8(vec![rows, kv_heads as usize, 128], 1.5, &mut rng),
+                Tensor::u32(vec![rows], slots),
+                Tensor::u32(vec![rows], positions),
+                draw_scaled(
+                    if sink_mode == 1 {
+                        vec![heads as usize]
+                    } else {
+                        vec![rows, heads as usize]
+                    },
+                    4.0,
+                    &mut rng,
+                ),
+            ];
+            if rel_win > 0 {
+                let r_shape = if fused_rel {
+                    vec![rows, heads as usize, 16]
+                } else {
+                    vec![rows, heads as usize, rel_win as usize]
+                };
+                inputs.push(draw_scaled(r_shape, 1.5, &mut rng));
+            }
+            let want = run_kept(&g, &weights, &mut store, 0, &inputs).unwrap();
+            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+            let got = runner.run(&views).unwrap().remove(0);
+            let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+            let cos = tessera_testkit::cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+            assert!(
+                diff < 2e-2 && cos > 0.999,
+                "mixed={mixed} rows={rows} ctx={ctx} h={heads}/{kv_heads} {mask:?} step={step}: cos={cos:.6} diff={diff:.3e}"
+            );
+        }
+    }
+}
+
+fn fixed_entries(steps: &[tessera_lower::Step]) -> Vec<&str> {
+    steps
+        .iter()
+        .filter_map(|s| match s.kernel.source() {
+            Source::Fixed { entry, .. } => Some(entry),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn cuda_decode_cancel_exact() {
+    let g = common::kept_graph(Mask::Causal, 64, 16);
+    let dev_exact = Device::default()
+        .on(test_platform("cuda", "sm_120", 48 * 1024))
+        .with_compute(Compute::Exact)
+        .pinned(Pins::default().kept(FP8_FORM));
+    let plan = lower(&g, 0, &[(Context, 64), (Rows, 2)], &dev_exact).unwrap();
+    assert!(fixed_entries(&plan.steps).contains(&"rocm_dec_sunk_128_fp8"));
+    let plan8 = lower(&g, 0, &[(Context, 64), (Rows, 8)], &dev_exact).unwrap();
+    assert!(fixed_entries(&plan8.steps).contains(&"rocm_dec_verify_128_fp8"));
+
+    let Some((settings, platform)) = cuda_live() else {
+        return;
+    };
+    let dev = Device::guess(&settings)
+        .on(platform)
+        .with_compute(Compute::Exact)
+        .pinned(Pins::default().kept(FP8_FORM));
+    let plan = lower(&g, 0, &[(Context, 64), (Rows, 2)], &dev).unwrap();
+    let mut runner = open(plan, &settings).unwrap();
+    let mut store = Store::default();
+
+    let (rows, heads, kv_heads, dim) = (2usize, 24usize, 8usize, 128usize);
+    let mut q_vals = vec![0.0f32; rows * heads * dim];
+    for i in 0..(rows * heads) {
+        for p in 0..(dim / 2) {
+            q_vals[i * dim + 2 * p] = 1.0 + 2.0f32.powi(-12);
+            q_vals[i * dim + 2 * p + 1] = 1.0;
+        }
+    }
+    let mut k_vals = vec![0.0f32; rows * kv_heads * dim];
+    for h in 0..kv_heads {
+        for p in 0..(dim / 2) {
+            k_vals[h * dim + 2 * p] = 448.0;
+            k_vals[h * dim + 2 * p + 1] = -448.0;
+        }
+    }
+    let mut v_vals = vec![0.0f32; rows * kv_heads * dim];
+    v_vals[..kv_heads * dim].fill(1.0);
+    let inputs = vec![
+        Tensor::f32(vec![rows, heads, dim], q_vals),
+        Tensor::f32(vec![rows, kv_heads, dim], k_vals),
+        Tensor::f32(vec![rows, kv_heads, dim], v_vals),
+        Tensor::u32(vec![rows], vec![0u32, 0]),
+        Tensor::u32(vec![rows], vec![0u32, 1]),
+    ];
+    let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let got = runner.run(&views).unwrap().remove(0);
+    let (g1, w1) = (
+        got.floats().unwrap()[heads * dim],
+        want[0].floats().unwrap()[heads * dim],
+    );
+    assert!(
+        (w1 - 0.649_927).abs() < 1e-3 && (g1 - w1).abs() < 1e-4,
+        "cancellation mismatch: got={g1} want={w1}"
+    );
+}
+
+#[test]
+fn cuda_decode_bf16_range() {
+    let g = common::kept_graph(Mask::Causal, 64, 16);
+    let Some((settings, platform)) = cuda_bf16_live() else {
+        return;
+    };
+    let dev = Device::guess(&settings)
+        .on(platform)
+        .with_compute(Compute::Bf16)
+        .pinned(Pins::default().kept(FP8_FORM));
+    let plan = lower(&g, 0, &[(Context, 64), (Rows, 8)], &dev).unwrap();
+    assert!(fixed_entries(&plan.steps).contains(&"cuda_dec_verify_tc_128_fp8"));
+    let mut runner = open(plan, &settings).unwrap();
+
+    let (rows, heads, kv_heads, dim) = (8usize, 24usize, 8usize, 128usize);
+    let slots = vec![0u32, 0, 1, 1, 1, 1, 1, 1];
+    let pos = vec![0u32, 1, 0, 1, 2, 3, 4, 5];
+    let mut q_vals = vec![0.0f32; rows * heads * dim];
+    for i in 0..(rows * heads) {
+        q_vals[i * dim] = 65_536.0;
+    }
+    let mut k_vals = vec![0.0f32; rows * kv_heads * dim];
+    for i in 0..(rows * kv_heads) {
+        k_vals[i * dim] = 1.0;
+    }
+    let mut v_vals = vec![0.0f32; rows * kv_heads * dim];
+    v_vals[kv_heads * dim..2 * kv_heads * dim].fill(1.0);
+    let inputs = [
+        Tensor::f32(vec![rows, heads, dim], q_vals),
+        Tensor::f32(vec![rows, kv_heads, dim], k_vals),
+        Tensor::f32(vec![rows, kv_heads, dim], v_vals),
+        Tensor::u32(vec![rows], slots.clone()),
+        Tensor::u32(vec![rows], pos.clone()),
+    ];
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let got = runner.run(&views).unwrap().remove(0);
+    let g1 = got.floats().unwrap()[heads * dim];
+    assert!(
+        g1.is_finite() && (g1 - 0.5).abs() < 1e-3,
+        "BF16 large-Q overflow: got={g1}"
+    );
+
+    // Mixed magnitudes in one half-row: Q=(2^26, 1), K0=(0, 16).
+    let mut q_mix = vec![0.0f32; rows * heads * dim];
+    for i in 0..(rows * heads) {
+        q_mix[i * dim] = 67_108_864.0;
+        q_mix[i * dim + 1] = 1.0;
+    }
+    let mut k_mix = vec![0.0f32; rows * kv_heads * dim];
+    for h in 0..kv_heads {
+        k_mix[h * dim + 1] = 16.0;
+    }
+    let mut v_mix = vec![0.0f32; rows * kv_heads * dim];
+    v_mix[..kv_heads * dim].fill(1.0);
+    let mix_inputs = [
+        Tensor::f32(vec![rows, heads, dim], q_mix),
+        Tensor::f32(vec![rows, kv_heads, dim], k_mix),
+        Tensor::f32(vec![rows, kv_heads, dim], v_mix),
+        Tensor::u32(vec![rows], slots),
+        Tensor::u32(vec![rows], pos),
+    ];
+    let mix_views: Vec<_> = mix_inputs.iter().map(Tensor::view).collect();
+    let got_mix = runner.run(&mix_views).unwrap().remove(0);
+    let m1 = got_mix.floats().unwrap()[heads * dim];
+    assert!(
+        m1.is_finite() && (m1 - 0.804_43).abs() < 1e-3,
+        "BF16 mixed mismatch: got={m1}"
+    );
+}
+
+#[test]
+fn cuda_decode_bf16_tail() {
+    let Some((settings, platform)) = cuda_bf16_live() else {
+        return;
+    };
+    let (ctx, rows, heads, kv_heads, dim) = (32_768usize, 8usize, 24usize, 8usize, 128usize);
+    let g = common::kept_graph(Mask::Causal, ctx as u64, rows as u64);
+    let mut dev = Device::guess(&settings)
+        .on(platform)
+        .with_compute(Compute::Bf16)
+        .pinned(Pins::default().kept(FP8_FORM));
+    dev.knobs.parse("cuda_decode_sunk:splits=1").unwrap();
+    let plan = lower(&g, 0, &[(Context, ctx as u64), (Rows, rows as u64)], &dev).unwrap();
+    let entries = fixed_entries(&plan.steps);
+    assert!(entries.contains(&"cuda_dec_verify_tc_128_fp8"));
+    assert!(!entries.contains(&"rocm_dec_merge"));
+    let (k_slot, v_slot) = (plan.kept[0].1, plan.kept[1].1);
+    let mut runner = open(plan, &settings).unwrap();
+
+    // Preload 32,768 FP8 KV rows: K0=V0=0, tail K=(-160,0..), V=448.
+    let (k_neg160, v_448) = (FP8_FORM.pack(&[-160.0])[0], FP8_FORM.pack(&[448.0])[0]);
+    let mut k_bytes = vec![0u8; 2 * ctx * kv_heads * dim];
+    let mut v_bytes = vec![0u8; 2 * ctx * kv_heads * dim];
+    for t in 1..ctx {
+        for h in 0..kv_heads {
+            let off = (t * kv_heads + h) * dim;
+            k_bytes[off] = k_neg160;
+            v_bytes[off..off + dim].fill(v_448);
+        }
+    }
+    runner.held_mut().upload(k_slot, &k_bytes).unwrap();
+    runner.held_mut().upload(v_slot, &v_bytes).unwrap();
+
+    let mut q_vals = vec![0.0f32; rows * heads * dim];
+    for i in 0..(rows * heads) {
+        q_vals[i * dim] = 1.25;
+    }
+    let mut k_step = vec![0.0f32; rows * kv_heads * dim];
+    for i in 0..(rows * kv_heads) {
+        k_step[i * dim] = -160.0;
+    }
+    let v_step = vec![448.0f32; rows * kv_heads * dim];
+    let pos: Vec<u32> = ((ctx - rows)..ctx).map(|p| p as u32).collect();
+    let inputs = [
+        Tensor::f32(vec![rows, heads, dim], q_vals),
+        Tensor::f32(vec![rows, kv_heads, dim], k_step),
+        Tensor::f32(vec![rows, kv_heads, dim], v_step),
+        Tensor::u32(vec![rows], vec![0u32; rows]),
+        Tensor::u32(vec![rows], pos),
+    ];
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let got = runner.run(&views).unwrap().remove(0);
+    let g_last = got.floats().unwrap()[(rows - 1) * heads * dim];
+    assert!(
+        g_last.is_finite() && (g_last - 0.308_39).abs() < 2e-3,
+        "BF16 tail underflow mismatch: got={g_last}, want~0.30839"
+    );
 }
 
 #[test]

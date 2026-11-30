@@ -5,8 +5,8 @@ use tessera_graph::{Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
 use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term,
-    Tree, knob, load_key, sites,
+    Arg, Compute, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
+    Term, Tree, knob, load_key, sites,
 };
 
 const KERNEL: &str = include_str!("decode.cu");
@@ -19,6 +19,16 @@ const GRP_BQ: usize = 32;
 const GRP_BR: usize = 8;
 const GRP_MAX_ROWS: usize = 33;
 const LONG_VERIFY_SEEN: usize = 512;
+const TC_BK: usize = 32;
+const TC_VERIFY_SMEM: usize = 24_704;
+
+fn tc_verify_ok(m: &RaggedMeta) -> bool {
+    m.width == 128 && m.kv_form.name() == "fp8" && m.heads / m.kv_heads <= 32
+}
+
+fn tc_row_step(gqa: usize) -> usize {
+    (32 / gqa.next_power_of_two()).clamp(1, 8)
+}
 
 /// Key rows per ROCm WMMA tile at head `width`.
 pub(crate) fn rocm_bk(width: usize) -> usize {
@@ -26,10 +36,12 @@ pub(crate) fn rocm_bk(width: usize) -> usize {
 }
 
 /// First row count that leaves decode for ragged prefill.
-pub(crate) fn decode_row_cap(m: &RaggedMeta, cuda: bool) -> usize {
+pub(crate) fn decode_row_cap(m: &RaggedMeta, cuda: bool, bf16: bool) -> usize {
     if cuda && m.keys.most() <= 4096 {
         65
-    } else if !cuda && grp_entry(m).is_some() && m.seen() > LONG_VERIFY_SEEN {
+    } else if ((cuda && bf16 && tc_verify_ok(m)) || (!cuda && grp_entry(m).is_some()))
+        && m.seen() > LONG_VERIFY_SEEN
+    {
         GRP_MAX_ROWS
     } else {
         MAX_ROWS
@@ -299,12 +311,13 @@ struct DecodeSpec {
     path: Path,
 }
 
-/// Rows per block: one, four, or eight in WMMA tiles.
+/// Rows per block: one, four, or matrix-unit tiles.
 #[derive(Clone, Copy, Debug, Hash, PartialEq)]
 enum Path {
     Single,
     Verify,
     Grouped,
+    VerifyTc,
 }
 
 impl DecodeSpec {
@@ -313,6 +326,7 @@ impl DecodeSpec {
             Path::Single => rows,
             Path::Verify => rows.div_ceil(WARPS),
             Path::Grouped => rows.div_ceil(GRP_BR),
+            Path::VerifyTc => rows.div_ceil(tc_row_step(self.m.heads / self.m.kv_heads)),
         }
     }
 
@@ -334,6 +348,7 @@ impl DecodeSpec {
                 let stage = (2 * bk * (w + 8)).max(2 * w * bk).max(2 * 16 * bk * 4);
                 2 * GRP_BQ * (w + 8) + stage
             }
+            Path::VerifyTc => TC_VERIFY_SMEM,
         }
     }
 
@@ -426,6 +441,7 @@ fn merge_accepts(k: &DecodeMerge, input: usize, form: &dyn Stored) -> bool {
 fn sunk_needs(s: &DecodeSpec) -> Needs {
     Needs {
         tile: s.path == Path::Grouped,
+        bf16_tile: s.path == Path::VerifyTc,
         ..needs(s.backend(), s.smem(), s.threads())
     }
 }
@@ -441,10 +457,10 @@ fn sunk_load(k: &DecodeSunk, _: usize) -> Option<Load> {
     let rblocks = s.row_groups(rows);
     let seen = m.seen();
     let groups = rblocks * m.kv_heads * s.splits;
-    let span = if s.path == Path::Grouped {
-        rocm_bk(m.width)
-    } else {
-        WARPS
+    let span = match s.path {
+        Path::Grouped => rocm_bk(m.width),
+        Path::VerifyTc => TC_BK,
+        Path::Single | Path::Verify => WARPS,
     };
     let q_bytes = (4 * rows * m.heads * m.width) as f64;
     let kv_bytes = (2 * m.kv_form.bytes(rblocks * seen * m.kv_heads * m.width)) as f64;
@@ -453,7 +469,10 @@ fn sunk_load(k: &DecodeSunk, _: usize) -> Option<Load> {
     } else {
         s.splits * (m.width + 2)
     };
-    Some(Load {
+    let gqa = m.heads / m.kv_heads;
+    let per_group_rows = rows.div_ceil(rblocks);
+    let qk_pv_ops = (4 * per_group_rows * gqa * m.width * span) as f64 / s.threads() as f64;
+    let mut load = Load {
         threads: groups * s.threads(),
         group: s.threads(),
         trips: seen.div_ceil(span * s.splits).max(1) as f64,
@@ -462,7 +481,12 @@ fn sunk_load(k: &DecodeSunk, _: usize) -> Option<Load> {
         flight: 1024.0,
         group_bytes: s.smem() as f64,
         ..Load::default()
-    })
+    };
+    match s.path {
+        Path::Grouped | Path::VerifyTc => load.trip.bf16_flops = qk_pv_ops,
+        Path::Single | Path::Verify => load.trip.float = qk_pv_ops * 0.5,
+    }
+    Some(load)
 }
 
 fn merge_load(k: &DecodeMerge, _: usize) -> Option<Load> {
@@ -545,24 +569,63 @@ fn merge_launches(k: &DecodeMerge, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
+fn build_decode_drafts(
+    tree: &Tree,
+    rule: &str,
+    m: RaggedMeta,
+    reads: [T; 8],
+    entry: &'static str,
+    cuda: bool,
+    path: Path,
+) -> Vec<Draft> {
+    let rows_n = m.rows.most();
+    let mut spec = DecodeSpec {
+        m,
+        splits: 1,
+        entry,
+        cuda,
+        path,
+    };
+    let rblocks = spec.row_groups(rows_n);
+    spec.splits = tree
+        .knobs
+        .get(rule, "splits")
+        .unwrap_or_else(|| pick_splits(rblocks, m.kv_heads, m.seen(), cuda));
+    let splits = spec.splits;
+    let lists = rows_n * m.heads;
+    let out_len = lists * m.width;
+    if splits == 1 {
+        vec![Draft::new(DecodeSunk(spec), reads, out_len)]
+    } else {
+        let parts = lists * splits * (m.width + 2);
+        let merge = [Read::Draft(0), Read::Node(reads[5])];
+        vec![
+            Draft::new(DecodeSunk(spec), reads, parts),
+            Draft::new(DecodeMerge(spec), merge, out_len),
+        ]
+    }
+}
+
+fn handled_by_fast_gqa(m: &RaggedMeta) -> bool {
+    let gqa = m.heads / m.kv_heads;
+    m.rel_win == 0
+        && m.sink_mode <= 1
+        && m.width == 128
+        && gqa >= 4
+        && (gqa <= 16 || gqa.is_multiple_of(16))
+}
+
 fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>, String>> {
     let (m, reads) = match parse_ragged(tree, at)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };
     let rows_n = m.rows.most();
-    let max_rows = decode_row_cap(&m, cuda);
+    let max_rows = decode_row_cap(&m, cuda, false);
     if rows_n == 0 || rows_n >= max_rows {
         return Some(Err(format!("rows {rows_n} outside 1..{max_rows}")));
     }
-    let gqa = m.heads / m.kv_heads;
-    if cuda
-        && m.rel_win == 0
-        && m.sink_mode <= 1
-        && m.width == 128
-        && gqa >= 4
-        && (gqa <= 16 || gqa.is_multiple_of(16))
-    {
+    if cuda && handled_by_fast_gqa(&m) {
         return Some(Err("handled by fast_gqa_attend".into()));
     }
     let grp = grp_entry(&m).filter(|_| !cuda && rows_n > WARPS);
@@ -584,31 +647,39 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
     } else {
         "rocm_decode_sunk"
     };
-    let mut spec = DecodeSpec {
-        m,
-        splits: 1,
-        entry,
-        cuda,
-        path,
+    Some(Ok(build_decode_drafts(
+        tree, rule, m, reads, entry, cuda, path,
+    )))
+}
+
+fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    let (m, reads) = match parse_ragged(tree, at)? {
+        Ok(ok) => ok,
+        Err(e) => return Some(Err(e)),
     };
-    let rblocks = spec.row_groups(rows_n);
-    spec.splits = tree
-        .knobs
-        .get(rule, "splits")
-        .unwrap_or_else(|| pick_splits(rblocks, m.kv_heads, m.seen(), cuda));
-    let splits = spec.splits;
-    let lists = rows_n * m.heads;
-    let out_len = lists * m.width;
-    if splits == 1 {
-        Some(Ok(vec![Draft::new(DecodeSunk(spec), reads, out_len)]))
-    } else {
-        let parts = lists * splits * (m.width + 2);
-        let merge = [Read::Draft(0), Read::Node(reads[5])];
-        Some(Ok(vec![
-            Draft::new(DecodeSunk(spec), reads, parts),
-            Draft::new(DecodeMerge(spec), merge, out_len),
-        ]))
+    if tree.compute_at(at) != Compute::Bf16 {
+        return Some(Err("requires bf16 compute".into()));
     }
+    let rows_n = m.rows.most();
+    let max_rows = decode_row_cap(&m, true, true);
+    if rows_n <= 1 || rows_n >= max_rows {
+        return Some(Err(format!("rows {rows_n} outside 2..{max_rows}")));
+    }
+    if !tc_verify_ok(&m) {
+        return Some(Err("requires D=128 fp8 with gqa <= 32".into()));
+    }
+    if handled_by_fast_gqa(&m) {
+        return Some(Err("handled by fast_gqa_attend".into()));
+    }
+    Some(Ok(build_decode_drafts(
+        tree,
+        "cuda_decode_sunk",
+        m,
+        reads,
+        "cuda_dec_verify_tc_128_fp8",
+        true,
+        Path::VerifyTc,
+    )))
 }
 
 fn check_decode_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
@@ -620,4 +691,5 @@ fn check_decode_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
 }
 
 cuda_rule!("cuda_decode_sunk", check = check_decode_cuda);
+cuda_rule!("cuda_decode_verify_tc", check = check_decode_verify_tc);
 rocm_rule!("rocm_decode_sunk", check = check_decode_rocm);

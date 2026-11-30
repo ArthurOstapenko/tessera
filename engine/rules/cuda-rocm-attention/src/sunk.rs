@@ -4,7 +4,7 @@ use crate::decode::{RaggedMeta, decode_row_cap, parse_ragged, rocm_bk, sunk_args
 use tessera_device::{Backend, ROCM_LACKS, cuda_rule, f32_only, needs, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::{
-    Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
+    Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
 };
 
 const CUDA_KERNEL: &str = include_str!("sunk_cuda.cu");
@@ -164,7 +164,7 @@ fn check_sunk_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>, S
         Err(e) => return Some(Err(e)),
     };
     let rows_n = m.rows.most();
-    let min_rows = decode_row_cap(&m, cuda);
+    let min_rows = decode_row_cap(&m, cuda, tree.compute_at(at) == Compute::Bf16);
     if rows_n < min_rows {
         return Some(Err(format!("rows {rows_n} below {min_rows}")));
     }

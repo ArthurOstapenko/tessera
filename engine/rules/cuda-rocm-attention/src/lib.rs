@@ -13,4 +13,5 @@ const LOCAL: &[(&str, &str)] = &[
     ("rocm_flash.cuh", include_str!("rocm_flash.cuh")),
     ("decode.cuh", include_str!("decode.cuh")),
     ("decode_grp.cuh", include_str!("decode_grp.cuh")),
+    ("decode_tc.cuh", include_str!("decode_tc.cuh")),
 ];
