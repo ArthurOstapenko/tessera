@@ -15,11 +15,16 @@ tessera is easiest to run via npx.
 It has a full CLI (run `--help` to see every option) but it also ships with a built-in model that understands
 everything it can do:
 
-`npx @kindlingai/tessera "start a qwen 27b model"`
+```
+npx @kindlingai/tessera "start a qwen 0.6b model for me"
+```
 
 or without node.js:
 
-`curl -LsSf https://tessera.kindlingai.dev/install | sh`
+```
+curl -LsSf https://tessera.kindlingai.dev/install | sh
+tessera "start a qwen 0.6b model for me"
+```
 
 ## State
 
@@ -37,7 +42,7 @@ Join us on discord (https://discord.gg/8EAvYPV2rE) to discuss larger features to
 
 ## Supported Models
 
-Each recipe pins a supported Hugging Face weight set. Run it with `tesserax --recipe <recipe>`.
+Each recipe pins a supported Hugging Face weight set. Run it with `tessera --recipe <recipe>`.
 
 | Recipe | Weights | About |
 | --- | --- | --- |
@@ -51,7 +56,7 @@ Each recipe pins a supported Hugging Face weight set. Run it with `tesserax --re
 | `examples/recipes/smollm2` | [HuggingFaceTB/SmolLM2-1.7B-Instruct@31b70e2](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct/tree/31b70e2e869a7173562077fd711b654946d38674) | SmolLM2 1.7B Instruct: chat with OpenAI tool calling |
 | `examples/recipes/tessera-small` | [thejagstudio/tessera-small@e019edd](https://huggingface.co/thejagstudio/tessera-small/tree/e019edd7b29367821c05e6261bc40294ce6f8d27) | tessera-small: 16x16 palette sprites from a text prompt (CC BY-NC 4.0) |
 
-Other weights can be automatically loaded with `tesserax --model hf:<owner>/<name>` based on their `config.json` architecture.
+Other weights can be automatically loaded with `tessera --model hf:<owner>/<name>` based on their `config.json` architecture.
 
 | Architecture | `model_type` | `architectures` or `_class_name` |
 | --- | --- | --- |
@@ -75,7 +80,7 @@ Other weights can be automatically loaded with `tesserax --model hf:<owner>/<nam
 
 ## Development
 
-Run the `tesserax` binary from this repo to access the CLI. The codebase is 100% Rust and should
+Run the `tessera` binary from this repo to access the CLI. The codebase is 100% Rust and should
 compile on any platform.
 
 To profile, you can:
