@@ -185,3 +185,12 @@ fn metal_kernels_compile() {
         args
     });
 }
+
+#[test]
+fn kernel_files_agree() {
+    let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rules");
+    let none = Vec::<String>::new();
+    assert_eq!(tessera_lower::module::faults(), none);
+    let split = ["cuda-kernels", "rocm-kernels"];
+    assert_eq!(tessera_lower::module::orphans(&rules, &split), none);
+}

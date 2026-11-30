@@ -2,6 +2,7 @@
 
 mod allow;
 mod argmax;
+pub mod attn_res;
 pub mod batched;
 mod by_sum;
 mod cast;

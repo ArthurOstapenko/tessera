@@ -307,7 +307,7 @@ TESSERA_FN void attn_res_run(const float* joined, const float* partial, const fl
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(288) void attn_res_rocm_n1(
+extern "C" __global__ __launch_bounds__(288) void attn_res_n1(
     const float* joined, const float* partial, const float* query, float* out, u32 rows, u32 prev,
     u32 width, float eps, float scale, u32 flags) {
     attn_res_run<1u>(joined, partial, query, out, rows, prev, width, eps, scale, flags);
@@ -319,7 +319,7 @@ extern "C" __global__ __launch_bounds__(288) void attn_res_rocm_n1(
 #define AR_N3_LAUNCH_BOUNDS __launch_bounds__(288)
 #endif
 
-extern "C" __global__ AR_N3_LAUNCH_BOUNDS void attn_res_rocm_n3(
+extern "C" __global__ AR_N3_LAUNCH_BOUNDS void attn_res_n3(
     const float* joined, const float* partial, const float* query, float* out, u32 rows, u32 prev,
     u32 width, float eps, float scale, u32 flags) {
     attn_res_run<3u>(joined, partial, query, out, rows, prev, width, eps, scale, flags);

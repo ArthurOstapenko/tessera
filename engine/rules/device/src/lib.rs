@@ -15,6 +15,11 @@ pub mod proxy;
 mod proxy_test;
 pub mod resident;
 
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Mutex;
+use tessera_lower::module::{MODULES, Module};
+
 pub use flatten::{Error, Problem};
 pub use flatten::{Flat, Options, flatten};
 pub use tessera_gpukit::backend::Backend;
@@ -119,6 +124,41 @@ pub fn flatten_local(
             .text
             .into_boxed_str(),
     )
+}
+
+/// Flattened text of a registered kernel file.
+pub fn module_text(m: &'static Module) -> &'static str {
+    type Flat = BTreeMap<(&'static str, &'static str), &'static str>;
+    static FLAT: Mutex<Flat> = Mutex::new(BTreeMap::new());
+    let backend = gpu_backend(m);
+    let mut flat = FLAT.lock().unwrap();
+    flat.entry((m.krate, m.file)).or_insert_with(|| {
+        let local: Vec<_> = MODULES
+            .iter()
+            .filter(|x| x.krate == m.krate)
+            .map(|x| (x.file, x.text))
+            .collect();
+        // The flattener takes `.kernel` names for both backends.
+        let name = Path::new(m.file).with_extension("kernel");
+        flatten_local(backend, &name.to_string_lossy(), m.text, &local)
+    })
+}
+
+/// One entry of a registered kernel file.
+pub fn module_source(m: &'static Module, entry: &'static str) -> tessera_lower::Source {
+    let text = module_text(m);
+    match gpu_backend(m) {
+        Backend::Cuda => tessera_lower::Source::cuda(text, entry),
+        _ => tessera_lower::Source::rocm(text, entry),
+    }
+}
+
+fn gpu_backend(m: &Module) -> Backend {
+    match m.backend() {
+        Some(tessera_lower::Backend::Cuda) => Backend::Cuda,
+        Some(tessera_lower::Backend::Rocm) => Backend::Rocm,
+        _ => panic!("{} is not a CUDA or ROCm crate", m.krate),
+    }
 }
 
 /// Defines `$src()`, flattened once. CUDA can add `$with(entry, defs)`.

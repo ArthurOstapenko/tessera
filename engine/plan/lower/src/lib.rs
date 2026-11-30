@@ -11,6 +11,7 @@ mod cost;
 mod error;
 pub mod form;
 pub mod kernels;
+pub mod module;
 mod recipe;
 pub mod rule;
 mod schedule;

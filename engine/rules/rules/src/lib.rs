@@ -2,6 +2,7 @@
 
 use tessera_attention as _;
 use tessera_cpu as _;
+use tessera_cuda_kernels as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_cuda_rocm_kernels as _;
 use tessera_cuda_rocm_trellis as _;
@@ -11,4 +12,5 @@ use tessera_linear as _;
 use tessera_metal_attention as _;
 use tessera_metal_kernels as _;
 use tessera_metal_linear as _;
+use tessera_rocm_kernels as _;
 use tessera_rocm_linear as _;

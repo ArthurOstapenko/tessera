@@ -1960,6 +1960,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-cuda-kernels"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-rocm-kernels",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+]
+
+[[package]]
 name = "tessera-cuda-rocm-attention"
 version = "0.1.0"
 dependencies = [
@@ -2563,6 +2579,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-rocm-kernels"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-kernels",
+ "tessera-lower",
+]
+
+[[package]]
 name = "tessera-rocm-linear"
 version = "0.1.0"
 dependencies = [
@@ -2589,6 +2614,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-cpu",
+ "tessera-cuda-kernels",
  "tessera-cuda-rocm-attention",
  "tessera-cuda-rocm-kernels",
  "tessera-cuda-rocm-trellis",
@@ -2598,6 +2624,7 @@ dependencies = [
  "tessera-metal-attention",
  "tessera-metal-kernels",
  "tessera-metal-linear",
+ "tessera-rocm-kernels",
  "tessera-rocm-linear",
 ]
 

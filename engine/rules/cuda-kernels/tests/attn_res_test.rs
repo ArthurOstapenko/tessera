@@ -1,9 +1,10 @@
 //! Lowering selection and CUDA/ROCm GPU parity tests for fused `attn_res`.
 
-use tessera_cuda_rocm_kernels as _;
+use tessera_cuda_kernels as _;
 use tessera_kernels as _;
+use tessera_rocm_kernels as _;
 
-use tessera_cuda_rocm_kernels::{attn_res_cuda_source, attn_res_rocm_source};
+use tessera_device::module_text;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
@@ -13,6 +14,7 @@ use tessera_graph::{
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::module::module;
 use tessera_lower::{Device, Limits, Pins, Settings, explain, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -273,17 +275,17 @@ fn check_selection(platform: Platform, prefix: &str) {
 
 #[test]
 fn cuda_attn_res_selection() {
-    let src = attn_res_cuda_source();
-    assert!(src.contains("attn_res_rocm_n1"));
-    assert!(src.contains("attn_res_rocm_n3"));
+    let src = module_text(module("kernels/attn_res", tessera_lower::Backend::Cuda).unwrap());
+    assert!(src.contains("attn_res_n1("));
+    assert!(src.contains("attn_res_n3("));
     check_selection(cuda_platform(), "attn_res_cuda");
 }
 
 #[test]
 fn rocm_attn_res_selection() {
-    let src = attn_res_rocm_source();
-    assert!(src.contains("attn_res_rocm_n1"));
-    assert!(src.contains("attn_res_rocm_n3"));
+    let src = module_text(module("kernels/attn_res", tessera_lower::Backend::Rocm).unwrap());
+    assert!(src.contains("attn_res_n1("));
+    assert!(src.contains("attn_res_n3("));
     check_selection(rocm_platform(32), "attn_res_rocm");
     // Wave64 CDNA skips wave32 ROCm rule.
     let cdna_dev = Device::default()
