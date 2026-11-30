@@ -244,6 +244,10 @@ fn fast_mm_selection() {
     );
     assert_eq!(
         mm_entry(&linear(&rows, 12288, 6144), 24, "mxfp8"),
+        Some(("fast_mm_mxfp8", "tessera_mm_mxfp8_r32", 2))
+    );
+    assert_eq!(
+        mm_entry(&linear(&rows, 12288, 6144), 40, "mxfp8"),
         Some(("fast_mm_mxfp8_sk", "tessera_mm_mxfp8_r64_sk", 2))
     );
     assert_eq!(
@@ -256,7 +260,7 @@ fn fast_mm_selection() {
     );
     for (splits, rows_n, kind, entry) in [
         (2, 256, "fast_mm_mxfp8_sk", "tessera_mm_mxfp8_r64_sk"),
-        (1, 24, "fast_mm_mxfp8", "tessera_mm_mxfp8_r64"),
+        (1, 40, "fast_mm_mxfp8", "tessera_mm_mxfp8_r64"),
     ] {
         let mut set = Knobs::default();
         set.parse(&format!("fast_mm_mxfp8_sk:splits={splits}"))
@@ -462,8 +466,10 @@ fn fast_mm_loads() {
         (6144, 576, 8, "mxfp8", "tessera_mm_mxfp8_r8_sk", true),
         (12288, 6144, 16, "mxfp8", "tessera_mm_mxfp8_r16", true),
         (6144, 576, 16, "mxfp8", "tessera_mm_mxfp8_r16_sk", true),
+        (12288, 6144, 24, "mxfp8", "tessera_mm_mxfp8_r32", true),
+        (6144, 576, 24, "mxfp8", "tessera_mm_mxfp8_r32_sk", true),
         (2048, 4096, 256, "mxfp8", "tessera_mm_mxfp8_r64", true),
-        (12288, 6144, 24, "mxfp8", "tessera_mm_mxfp8_r64_sk", true),
+        (12288, 6144, 40, "mxfp8", "tessera_mm_mxfp8_r64_sk", true),
         (4096, 6144, 4, "int4_g32", "tessera_mm_int4_r8", false),
         (4096, 512, 8, "int4_g32", "tessera_mm_int4_r8_sk", false),
         (4096, 6144, 12, "int4_g32", "tessera_mm_int4_r16", false),

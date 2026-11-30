@@ -444,6 +444,37 @@ pub(crate) fn propose_mm_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(draft_mx8(site, epi))
 }
 
+pub(super) fn mxfp8_ks(n: usize, k: usize, wide: bool, target: usize) -> usize {
+    let chunks = k / 256;
+    let nb = n / 16;
+    let max_nb = if wide { 112 } else { 128 };
+    if chunks <= 1 || nb >= max_nb {
+        return 1;
+    }
+    let cap = if nb >= 32 { 6 } else { 12 }.min(chunks);
+    let want = target.div_ceil(nb).clamp(1, cap);
+    pick_divisor(chunks, want, cap)
+}
+
+pub(super) fn mxfp8_tile_ks(
+    m: usize,
+    n: usize,
+    k: usize,
+    tile: usize,
+    min_groups: usize,
+    mid_groups: usize,
+    target: usize,
+) -> usize {
+    let chunks = k / 256;
+    let base = n.div_ceil(tile) * m.div_ceil(tile);
+    if chunks <= 1 || base >= min_groups {
+        return 1;
+    }
+    let cap = if base >= mid_groups { 4 } else { 12 }.min(chunks);
+    let want = target.div_ceil(base).clamp(1, cap);
+    pick_divisor(chunks, want, cap)
+}
+
 pub(super) fn mxfp8_small_load(load: &mut Load, kind: MmKind, ks: usize, m: usize, n: usize) {
     if kind.is_fused_split() {
         let sk_bytes = (4 * ks * m * n) as f64;
@@ -452,7 +483,12 @@ pub(super) fn mxfp8_small_load(load: &mut Load, kind: MmKind, ks: usize, m: usiz
     }
     load.flight = 16.0;
     load.trip.e4m3 = 32.0;
-    if matches!(kind, MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit) {
+    if matches!(kind, MmKind::Mxfp8Mid | MmKind::Mxfp8MidSplit) {
+        load.trip.held = 112.0;
+        load.trip.bf16_flops = (2 * 2 * 16 * 32 * 256 / 128) as f64;
+        load.trip.loads = 34.5;
+        load.trip.width = 296.0 / 34.5;
+    } else if matches!(kind, MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit) {
         load.trip.held = 96.0;
         load.trip.bf16_flops = (2 * 2 * 16 * 16 * 256 / 128) as f64;
         load.trip.loads = 18.5;

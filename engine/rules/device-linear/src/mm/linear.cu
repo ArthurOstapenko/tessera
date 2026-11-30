@@ -23,6 +23,12 @@
 #ifndef MM_MX_R16_SK_BLK
 #define MM_MX_R16_SK_BLK 4
 #endif
+#ifndef MM_MX_R32_BLK
+#define MM_MX_R32_BLK 4
+#endif
+#ifndef MM_MX_R32_SK_BLK
+#define MM_MX_R32_SK_BLK 4
+#endif
 #ifndef MM_MX_R64_BLK
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define MM_MX_R64_BLK 3
@@ -559,16 +565,24 @@ FG_MX_FSK_DEF(tessera_mm_mxfp8_r8_sk, 128, MM_MX_R8_SK_BLK, fg_mx_smem, (fg_mxfp
 FG_MX_R_DEF(tessera_mm_mxfp8_r16, 128, MM_MX_R16_BLK, fg_mx_smem, (fg_mxfp8_mm<2u, false>))
 // Split-K MXFP8 Tensor-Core matmul, up to 16 rows per block.
 FG_MX_FSK_DEF(tessera_mm_mxfp8_r16_sk, 128, MM_MX_R16_SK_BLK, fg_mx_smem, (fg_mxfp8_mm<2u, true>))
+// Streaming MXFP8 Tensor-Core matmul, up to 32 rows per block.
+FG_MX_R_DEF(tessera_mm_mxfp8_r32, 128, MM_MX_R32_BLK, fg_mx_smem, (fg_mxfp8_mm<4u, false>))
+// Split-K MXFP8 Tensor-Core matmul, up to 32 rows per block.
+FG_MX_FSK_DEF(tessera_mm_mxfp8_r32_sk, 128, MM_MX_R32_SK_BLK, fg_mx_smem, (fg_mxfp8_mm<4u, true>))
 // Multi-output streaming MXFP8 matmul sharing one input activation.
 FG_MX_M2_DEF(tessera_mm_mxfp8_r8_m2, 128, MM_MX_R8_BLK, 1u)
 FG_MX_M3_DEF(tessera_mm_mxfp8_r8_m3, 128, MM_MX_R8_BLK, 1u)
 FG_MX_M2_DEF(tessera_mm_mxfp8_r16_m2, 128, MM_MX_R16_BLK, 2u)
 FG_MX_M3_DEF(tessera_mm_mxfp8_r16_m3, 128, MM_MX_R16_BLK, 2u)
+FG_MX_M2_DEF(tessera_mm_mxfp8_r32_m2, 128, MM_MX_R32_BLK, 4u)
+FG_MX_M3_DEF(tessera_mm_mxfp8_r32_m3, 128, MM_MX_R32_BLK, 4u)
 // Split-K multi-output streaming MXFP8 matmul sharing one input activation.
 FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r8_m2_sk, 128, MM_MX_R8_SK_BLK, 1u)
 FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r8_m3_sk, 128, MM_MX_R8_SK_BLK, 1u)
 FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r16_m2_sk, 128, MM_MX_R16_SK_BLK, 2u)
 FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r16_m3_sk, 128, MM_MX_R16_SK_BLK, 2u)
+FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r32_m2_sk, 128, MM_MX_R32_SK_BLK, 4u)
+FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r32_m3_sk, 128, MM_MX_R32_SK_BLK, 4u)
 // Staged-X MXFP8 Tensor-Core matmul, 64x64 per block.
 FG_MX_DEF(tessera_mm_mxfp8_r64, 256, MM_MX_R64_BLK, fg_mx64_smem, (fg_mxfp8_r64<false>))
 // Split-K staged-X MXFP8 Tensor-Core matmul, 64x64 per block.

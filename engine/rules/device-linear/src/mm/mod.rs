@@ -42,6 +42,8 @@ pub(super) enum MmKind {
     Mxfp8Split,
     Mxfp8Wide,
     Mxfp8WideSplit,
+    Mxfp8Mid,
+    Mxfp8MidSplit,
     Mxfp8Tall,
     Mxfp8TallSplit,
     Int4,
@@ -59,10 +61,13 @@ impl MmKind {
                 "fast_mm_bf16"
             }
             MmKind::Bf16SplitK | MmKind::Bf16TallSplit => "fast_mm_bf16_sk",
-            MmKind::Mxfp8 | MmKind::Mxfp8Wide | MmKind::Mxfp8Tall => "fast_mm_mxfp8",
-            MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Mxfp8TallSplit => {
-                "fast_mm_mxfp8_sk"
+            MmKind::Mxfp8 | MmKind::Mxfp8Wide | MmKind::Mxfp8Mid | MmKind::Mxfp8Tall => {
+                "fast_mm_mxfp8"
             }
+            MmKind::Mxfp8Split
+            | MmKind::Mxfp8WideSplit
+            | MmKind::Mxfp8MidSplit
+            | MmKind::Mxfp8TallSplit => "fast_mm_mxfp8_sk",
             MmKind::Int4 | MmKind::Int4Wide | MmKind::Int4Tall => "fast_mm_int4",
             MmKind::Int4Split | MmKind::Int4WideSplit | MmKind::Int4TallSplit => "fast_mm_int4_sk",
         }
@@ -80,6 +85,8 @@ impl MmKind {
             MmKind::Mxfp8Split => "tessera_mm_mxfp8_r8_sk",
             MmKind::Mxfp8Wide => "tessera_mm_mxfp8_r16",
             MmKind::Mxfp8WideSplit => "tessera_mm_mxfp8_r16_sk",
+            MmKind::Mxfp8Mid => "tessera_mm_mxfp8_r32",
+            MmKind::Mxfp8MidSplit => "tessera_mm_mxfp8_r32_sk",
             MmKind::Mxfp8Tall => "tessera_mm_mxfp8_r64",
             MmKind::Mxfp8TallSplit => "tessera_mm_mxfp8_r64_sk",
             MmKind::Int4 => "tessera_mm_int4_r8",
@@ -155,9 +162,12 @@ impl MmKind {
             MmKind::Bf16Split | MmKind::Bf16SplitK => (xp * 2 * 16 * 36 + 4 * 8 * 36) * 4,
             MmKind::Bf16Tall | MmKind::Bf16TallSplit => (64 * 68) * 4,
             MmKind::Bf16Wide => (64 * 132) * 4,
-            MmKind::Mxfp8 | MmKind::Mxfp8Split | MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit => {
-                4 * 32 * 17 * 4
-            }
+            MmKind::Mxfp8
+            | MmKind::Mxfp8Split
+            | MmKind::Mxfp8Wide
+            | MmKind::Mxfp8WideSplit
+            | MmKind::Mxfp8Mid
+            | MmKind::Mxfp8MidSplit => 4 * 32 * 17 * 4,
             MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => (3 * 64 * 36 + 64) * 4,
             MmKind::Int4 | MmKind::Int4Split | MmKind::Int4Wide | MmKind::Int4WideSplit => {
                 16 * 76 * 4
@@ -183,8 +193,11 @@ impl MmKind {
             MmKind::Bf16Wide => (n.div_ceil(128), m.div_ceil(64)),
             MmKind::Bf16Tall | MmKind::Mxfp8Tall => (n.div_ceil(64), m.div_ceil(64)),
             MmKind::Bf16TallSplit | MmKind::Mxfp8TallSplit => (n.div_ceil(64) * ks, m.div_ceil(64)),
-            MmKind::Mxfp8 | MmKind::Int4 => (n / 16, 1),
-            MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Int4Split => ((n / 16) * ks, 1),
+            MmKind::Mxfp8 | MmKind::Mxfp8Mid | MmKind::Int4 => (n / 16, 1),
+            MmKind::Mxfp8Split
+            | MmKind::Mxfp8WideSplit
+            | MmKind::Mxfp8MidSplit
+            | MmKind::Int4Split => ((n / 16) * ks, 1),
             MmKind::Int4Tall => (n.div_ceil(128), m.div_ceil(64)),
             MmKind::Int4TallSplit => (n.div_ceil(128) * ks, m.div_ceil(64)),
         }
@@ -205,6 +218,8 @@ impl MmKind {
             | MmKind::Mxfp8Split
             | MmKind::Mxfp8Wide
             | MmKind::Mxfp8WideSplit
+            | MmKind::Mxfp8Mid
+            | MmKind::Mxfp8MidSplit
             | MmKind::Mxfp8Tall
             | MmKind::Mxfp8TallSplit => 256.0,
         }
@@ -217,8 +232,10 @@ impl MmKind {
             MmKind::Bf16SplitK => ("fast_mm_bf16_sk", "min_blocks"),
             MmKind::Mxfp8 => ("fast_mm_mxfp8", "min_blocks"),
             MmKind::Mxfp8Split => ("fast_mm_mxfp8_sk", "min_blocks"),
-            MmKind::Mxfp8Wide => ("fast_mm_mxfp8", "wide_min_blocks"),
-            MmKind::Mxfp8WideSplit => ("fast_mm_mxfp8_sk", "wide_min_blocks"),
+            MmKind::Mxfp8Wide | MmKind::Mxfp8Mid => ("fast_mm_mxfp8", "wide_min_blocks"),
+            MmKind::Mxfp8WideSplit | MmKind::Mxfp8MidSplit => {
+                ("fast_mm_mxfp8_sk", "wide_min_blocks")
+            }
             MmKind::Mxfp8Tall => ("fast_mm_mxfp8", "tall_min_blocks"),
             MmKind::Mxfp8TallSplit => ("fast_mm_mxfp8_sk", "tall_min_blocks"),
             MmKind::Bf16Tall
@@ -240,6 +257,7 @@ impl MmKind {
                 | MmKind::Bf16TallSplit
                 | MmKind::Mxfp8Split
                 | MmKind::Mxfp8WideSplit
+                | MmKind::Mxfp8MidSplit
                 | MmKind::Mxfp8TallSplit
                 | MmKind::Int4Split
                 | MmKind::Int4WideSplit
@@ -248,7 +266,10 @@ impl MmKind {
     }
 
     fn is_fused_split(self) -> bool {
-        matches!(self, MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit)
+        matches!(
+            self,
+            MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Mxfp8MidSplit
+        )
     }
 }
 
@@ -260,7 +281,7 @@ tessera_lower::knob!("fast_mm_bf16_sk", "splits", 1, 16);
 tessera_lower::knob!("fast_mm_bf16_sk", "min_blocks", 1, 16);
 tessera_lower::knob!("fast_mm_bf16_sk", "reduce_min_blocks", 1, 16);
 tessera_lower::knob!("fast_mm_mxfp8", "wide_rows", 1, 8);
-tessera_lower::knob!("fast_mm_mxfp8", "tall_rows", 1, 16);
+tessera_lower::knob!("fast_mm_mxfp8", "tall_rows", 1, 32);
 tessera_lower::knob!("fast_mm_mxfp8", "target_groups", 1, 2048);
 tessera_lower::knob!("fast_mm_mxfp8", "tall_min_groups", 1, 2048);
 tessera_lower::knob!("fast_mm_mxfp8", "tall_target_groups", 1, 2048);
@@ -291,6 +312,8 @@ fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
         MmKind::Mxfp8Split => "MM_MX_R8_SK_BLK",
         MmKind::Mxfp8Wide => "MM_MX_R16_BLK",
         MmKind::Mxfp8WideSplit => "MM_MX_R16_SK_BLK",
+        MmKind::Mxfp8Mid => "MM_MX_R32_BLK",
+        MmKind::Mxfp8MidSplit => "MM_MX_R32_SK_BLK",
         MmKind::Mxfp8Tall => "MM_MX_R64_BLK",
         MmKind::Mxfp8TallSplit => "MM_MX_R64_SK_BLK",
         MmKind::Bf16Tall
@@ -323,37 +346,6 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
         return 1;
     }
     let cap = if base >= 48 { 6 } else { 16 }.min(if aligned { chunks / 2 } else { chunks });
-    let want = target.div_ceil(base).clamp(1, cap);
-    pick_divisor(chunks, want, cap)
-}
-
-fn mxfp8_ks(n: usize, k: usize, wide: bool, target: usize) -> usize {
-    let chunks = k / 256;
-    let nb = n / 16;
-    let max_nb = if wide { 112 } else { 128 };
-    if chunks <= 1 || nb >= max_nb {
-        return 1;
-    }
-    let cap = if nb >= 32 { 6 } else { 12 }.min(chunks);
-    let want = target.div_ceil(nb).clamp(1, cap);
-    pick_divisor(chunks, want, cap)
-}
-
-fn mxfp8_tile_ks(
-    m: usize,
-    n: usize,
-    k: usize,
-    tile: usize,
-    min_groups: usize,
-    mid_groups: usize,
-    target: usize,
-) -> usize {
-    let chunks = k / 256;
-    let base = n.div_ceil(tile) * m.div_ceil(tile);
-    if chunks <= 1 || base >= min_groups {
-        return 1;
-    }
-    let cap = if base >= mid_groups { 4 } else { 12 }.min(chunks);
     let want = target.div_ceil(base).clamp(1, cap);
     pick_divisor(chunks, want, cap)
 }
@@ -450,7 +442,12 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
                 load.trip.width = 16.0;
             }
         }
-        MmKind::Mxfp8 | MmKind::Mxfp8Split | MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit => {
+        MmKind::Mxfp8
+        | MmKind::Mxfp8Split
+        | MmKind::Mxfp8Wide
+        | MmKind::Mxfp8WideSplit
+        | MmKind::Mxfp8Mid
+        | MmKind::Mxfp8MidSplit => {
             mx8::mxfp8_small_load(&mut load, k.kind, k.ks, k.m, k.n);
         }
         MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => {
@@ -807,22 +804,30 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         "mxfp8" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let set = set_ks(tree, "fast_mm_mxfp8_sk", k / 256);
             let wide_rows = knob(tree, "fast_mm_mxfp8", "wide_rows", 8);
-            let tall_rows = knob(tree, "fast_mm_mxfp8", "tall_rows", 16);
+            let tall_rows = knob(tree, "fast_mm_mxfp8", "tall_rows", 32);
             if m <= tall_rows {
-                let wide = m > wide_rows;
+                let tier = if m <= wide_rows {
+                    0u8
+                } else if m <= 16 {
+                    1u8
+                } else {
+                    2u8
+                };
                 let target = knob(tree, "fast_mm_mxfp8", "target_groups", 144);
-                let ks = set.unwrap_or_else(|| mxfp8_ks(n, k, wide, target));
-                let kind = match (wide, ks > 1) {
-                    (false, true) => MmKind::Mxfp8Split,
-                    (false, false) => MmKind::Mxfp8,
-                    (true, true) => MmKind::Mxfp8WideSplit,
-                    (true, false) => MmKind::Mxfp8Wide,
+                let ks = set.unwrap_or_else(|| mx8::mxfp8_ks(n, k, tier > 0, target));
+                let kind = match (tier, ks > 1) {
+                    (0, true) => MmKind::Mxfp8Split,
+                    (0, false) => MmKind::Mxfp8,
+                    (1, true) => MmKind::Mxfp8WideSplit,
+                    (1, false) => MmKind::Mxfp8Wide,
+                    (_, true) => MmKind::Mxfp8MidSplit,
+                    (_, false) => MmKind::Mxfp8Mid,
                 };
                 (kind, ks)
             } else {
                 let min_g = knob(tree, "fast_mm_mxfp8", "tall_min_groups", 160);
                 let target = knob(tree, "fast_mm_mxfp8", "tall_target_groups", 192);
-                let ks = set.unwrap_or_else(|| mxfp8_tile_ks(m, n, k, 64, min_g, 64, target));
+                let ks = set.unwrap_or_else(|| mx8::mxfp8_tile_ks(m, n, k, 64, min_g, 64, target));
                 (
                     if ks > 1 {
                         MmKind::Mxfp8TallSplit
@@ -928,7 +933,12 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let code = epilogue::code(epi.mode);
     if matches!(
         site.kind,
-        MmKind::Mxfp8 | MmKind::Mxfp8Split | MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit
+        MmKind::Mxfp8
+            | MmKind::Mxfp8Split
+            | MmKind::Mxfp8Wide
+            | MmKind::Mxfp8WideSplit
+            | MmKind::Mxfp8Mid
+            | MmKind::Mxfp8MidSplit
     ) && (matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD) || has_bias2(epi.mode))
     {
         return None;

@@ -27,7 +27,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step
         self.ns,
         self.k,
         self.ks,
-        self.wide,
+        self.tier,
         self.x_bf16,
         self.y_bf16,
         self.min_blocks,
@@ -41,7 +41,7 @@ struct FastMmMulti {
     ns: [usize; 3],
     k: usize,
     ks: usize,
-    wide: bool,
+    tier: u8,
     x_bf16: bool,
     y_bf16: bool,
     min_blocks: Option<u32>,
@@ -54,15 +54,19 @@ impl FastMmMulti {
     }
 
     fn entry(self) -> &'static str {
-        match (self.wide, self.count, self.ks > 1) {
-            (false, 2, false) => "tessera_mm_mxfp8_r8_m2",
-            (false, 3, false) => "tessera_mm_mxfp8_r8_m3",
-            (true, 2, false) => "tessera_mm_mxfp8_r16_m2",
-            (true, 3, false) => "tessera_mm_mxfp8_r16_m3",
-            (false, 2, true) => "tessera_mm_mxfp8_r8_m2_sk",
-            (false, 3, true) => "tessera_mm_mxfp8_r8_m3_sk",
-            (true, 2, true) => "tessera_mm_mxfp8_r16_m2_sk",
-            (true, 3, true) => "tessera_mm_mxfp8_r16_m3_sk",
+        match (self.tier, self.count, self.ks > 1) {
+            (0, 2, false) => "tessera_mm_mxfp8_r8_m2",
+            (0, 3, false) => "tessera_mm_mxfp8_r8_m3",
+            (1, 2, false) => "tessera_mm_mxfp8_r16_m2",
+            (1, 3, false) => "tessera_mm_mxfp8_r16_m3",
+            (2, 2, false) => "tessera_mm_mxfp8_r32_m2",
+            (2, 3, false) => "tessera_mm_mxfp8_r32_m3",
+            (0, 2, true) => "tessera_mm_mxfp8_r8_m2_sk",
+            (0, 3, true) => "tessera_mm_mxfp8_r8_m3_sk",
+            (1, 2, true) => "tessera_mm_mxfp8_r16_m2_sk",
+            (1, 3, true) => "tessera_mm_mxfp8_r16_m3_sk",
+            (2, 2, true) => "tessera_mm_mxfp8_r32_m2_sk",
+            (2, 3, true) => "tessera_mm_mxfp8_r32_m3_sk",
             _ => unreachable!("multi supports 2 or 3 outputs"),
         }
     }
@@ -89,11 +93,13 @@ fn multi_emits_at(k: &FastMmMulti, output: usize, form: &dyn Stored) -> bool {
 }
 
 fn multi_source(k: &FastMmMulti) -> Source {
-    let def = match (k.wide, k.ks > 1) {
-        (false, false) => "MM_MX_R8_BLK",
-        (true, false) => "MM_MX_R16_BLK",
-        (false, true) => "MM_MX_R8_SK_BLK",
-        (true, true) => "MM_MX_R16_SK_BLK",
+    let def = match (k.tier, k.ks > 1) {
+        (0, false) => "MM_MX_R8_BLK",
+        (1, false) => "MM_MX_R16_BLK",
+        (_, false) => "MM_MX_R32_BLK",
+        (0, true) => "MM_MX_R8_SK_BLK",
+        (1, true) => "MM_MX_R16_SK_BLK",
+        (_, true) => "MM_MX_R32_SK_BLK",
     };
     linear_source_with(
         k.entry(),
@@ -125,10 +131,17 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
         flight: 1024.0,
         ..Load::default()
     };
-    let rows = if k.wide { 16 } else { 8 };
+    let rows = match k.tier {
+        0 => 8,
+        1 => 16,
+        _ => 32,
+    };
     load.trip.fresh = 1.0;
     load.trip.bf16_flops = (2 * 2 * 16 * rows * 256 / 128) as f64;
-    if k.wide {
+    if k.tier == 2 {
+        load.trip.loads = 34.25;
+        load.trip.width = 292.0 / 34.25;
+    } else if k.tier == 1 {
         load.trip.loads = 18.25;
         load.trip.width = 164.0 / 18.25;
     } else {
@@ -188,7 +201,7 @@ pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if first.form.name() != "mxfp8"
         || first.x_mx8
         || first.m < 2
-        || first.m > 16
+        || first.m > 32
         || !first.n.is_multiple_of(16)
         || !first.k.is_multiple_of(256)
     {
@@ -236,12 +249,18 @@ pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if total_nb < 96 {
         return None;
     }
-    let wide = first.m > 8;
+    let tier = if first.m <= 8 {
+        0u8
+    } else if first.m <= 16 {
+        1u8
+    } else {
+        2u8
+    };
     let min_blocks = tree
         .knobs
         .get(
             "fast_mm_mxfp8",
-            if wide {
+            if tier > 0 {
                 "wide_min_blocks"
             } else {
                 "min_blocks"
@@ -256,7 +275,7 @@ pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         reads.push(w);
     }
     let chunks = first.k / 256;
-    let max_nb = if wide { 112 } else { 128 };
+    let max_nb = if tier > 0 { 112 } else { 128 };
     let ks = if chunks <= 1 || total_nb >= max_nb {
         1
     } else {
@@ -272,7 +291,7 @@ pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ns,
         k: first.k,
         ks,
-        wide,
+        tier,
         x_bf16: first.x_bf16,
         y_bf16: false,
         min_blocks,
