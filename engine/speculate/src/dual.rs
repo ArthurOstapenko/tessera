@@ -211,7 +211,7 @@ impl DualSelector {
 
     /// Whether this DFlash round should catch up and score MTP.
     pub fn should_probe_mtp(&mut self) -> bool {
-        if self.probe_every == 0 {
+        if self.probe_every == 0 || self.mode.mode() != Mode::Prose {
             return false;
         }
         let mk = self.mtp.max_k();

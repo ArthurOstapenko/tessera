@@ -237,14 +237,11 @@ impl<'a> BatchMtp<'a> {
     }
 
     pub(crate) fn can_batch_dflash(&self) -> bool {
-        self.dual.as_ref().is_some_and(|p| p.dflash.slots() > 1)
+        !self.core.target.stateful() && self.dual.as_ref().is_some_and(|p| p.dflash.slots() > 1)
     }
 
-    /// Switches solo sequence to shared MTP or batched DFlash.
+    /// Switches solo sequence to shared MTP.
     pub(crate) fn demote_solo(&mut self) -> Result<(), Error> {
-        if self.can_batch_dflash() {
-            return self.demote_solo_df();
-        }
         let Some(solo) = self.active[0].solo.take() else {
             return Ok(());
         };

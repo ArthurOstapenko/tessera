@@ -325,6 +325,16 @@ impl BatchAdaptive {
         self.cost.observe(raw_rows, ms);
     }
 
+    /// Predicted DFlash verify + draft latency in milliseconds for `raw_rows`.
+    pub fn step_cost(&self, raw_rows: usize) -> f64 {
+        self.cost.cost(raw_rows)
+    }
+
+    /// Number of accepted step timing observations in the EKF.
+    pub fn cost_observations(&self) -> u64 {
+        self.cost.observations()
+    }
+
     /// Creates a new sequence's acceptance tracker seeded from global `g`.
     pub fn new_slot(&self) -> SlotRates {
         SlotRates {

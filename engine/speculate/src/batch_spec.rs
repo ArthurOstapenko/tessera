@@ -661,7 +661,9 @@ impl BatchMtp<'_> {
             if self.prefilling.len() == 1 && self.prefilling[0].solo_mode {
                 self.demote_prefill();
             }
-            let solo_admit = self.dual.is_some() && self.mode.solo(self.flight(), admitted.len());
+            let solo_admit = self.dual.is_some()
+                && !self.can_batch_dflash()
+                && self.mode.solo(self.flight(), admitted.len());
             let can_reuse = self.can_reuse();
             for mut item in admitted {
                 if follower && let Some(kept) = &mut self.core.kept {
