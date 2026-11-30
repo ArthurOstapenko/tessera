@@ -95,6 +95,16 @@ fn planned(backend: Backend) -> BTreeMap<String, BTreeSet<String>> {
             }
         }
     }
+    for m in tessera_lower::module::MODULES.iter() {
+        if m.backend().map(|b| b.name()) != Some(backend.name()) {
+            continue;
+        }
+        // Each knob end must compile for each target.
+        for (_, text) in m.ends() {
+            let targets = texts.entry(text.into()).or_default();
+            targets.extend(platforms(backend).into_iter().map(|p| p.arch));
+        }
+    }
     texts
 }
 
@@ -217,6 +227,7 @@ fn kernel_files_agree() {
     let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rules");
     let none = Vec::<String>::new();
     assert_eq!(tessera_lower::module::faults(), none);
+    assert_eq!(tessera_lower::knob_faults(), none);
     let split = ["cuda-kernels", "rocm-kernels"];
     assert_eq!(tessera_lower::module::orphans(&rules, &split), none);
 }

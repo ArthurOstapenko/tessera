@@ -26,8 +26,8 @@ tessera_lower::kernel_base! {
         // A thread holds four registers for each trip.
         trips: AR_TRIPS = 2, knob 1..=63;
         reg_cache: AR_REG_CACHE = 3, knob 1..=MAX_PREV as u64;
-        // Zero keeps the text's own launch bound.
-        min_groups: AR_MIN_GROUPS = 0, knob 1..=32;
+        // Unset, the text keeps its own launch bound.
+        min_groups: AR_MIN_GROUPS = 0, knob 1..=32, unset;
     }
 }
 

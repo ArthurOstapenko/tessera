@@ -323,6 +323,8 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
     if platform.limits.lanes != 32 {
         return;
     }
+    let named = tessera_lower::Backend::named(backend.name()).unwrap();
+    let tunes = module("kernels/attn_res", named).unwrap().sweep();
     let mut rng = Noise(1337);
     for (q_form, rms_last, queries, prev, width, m) in [
         (BF16_FORM, true, 1u64, 4u64, 2304u64, 1u64),
@@ -354,18 +356,26 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
             q_form.roundtrip(&q_raw),
         );
         let want = run(&g, std::slice::from_ref(&q), 0, &[j.clone(), p.clone()]).unwrap();
-        for (tune, threads) in TUNES {
+        for tune in &tunes {
             let mut dev = Device::guess(&settings)
                 .on(platform.clone())
                 .pinned(Pins::default().pin("q", q_form));
             for knob in tune {
                 dev.knobs.parse(knob).unwrap();
             }
+            let warps = dev.knobs.get("attn_res", "warps");
             let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
             assert_eq!(plan.steps.len(), 1);
             assert!(plan.steps[0].kernel.name().starts_with(prefix));
             let shape = plan.steps[0].launches()[0].shape;
-            assert!(matches!(shape, tessera_lower::Shape::Grid { threads: t, .. } if t == threads));
+            let threads = match shape {
+                tessera_lower::Shape::Grid { threads, .. } => threads,
+                _ => 0,
+            };
+            assert!(
+                warps.is_none_or(|w| threads == w * 32),
+                "{tune:?}: {threads} threads"
+            );
             let mut runner = open(plan, &settings).unwrap();
             runner.load(0, q.view()).unwrap();
             let got = runner.run(&[j.view(), p.view()]).unwrap().remove(0);
@@ -378,20 +388,6 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         }
     }
 }
-
-/// Knobs to run, and the group threads each gives.
-const TUNES: [(&[&str], usize); 2] = [
-    (&[], 288),
-    (
-        &[
-            "attn_res:warps=4",
-            "attn_res:trips=5",
-            "attn_res:reg_cache=2",
-            "attn_res:min_groups=2",
-        ],
-        128,
-    ),
-];
 
 #[test]
 fn cuda_attn_res_parity() {

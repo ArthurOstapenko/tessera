@@ -7,6 +7,7 @@ use tessera_graph::DimName::{Heads, Hidden, Rows};
 use tessera_graph::{DType, Dim, DimExpr, DimName, EntryKind, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::module::module;
 use tessera_lower::{Device, Limits, Pins, Platform, lower};
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
@@ -107,6 +108,8 @@ fn attn_res_graph(
 #[test]
 fn attn_res_matches() {
     let mut noise = Noise(211);
+    let file = module("kernels/attn_res", tessera_lower::Backend::Metal).unwrap();
+    let tunes = file.sweep();
     for &(rows, prev, width, queries, rms_last, q_bf16) in &[
         (7usize, 3usize, 128usize, 1usize, true, false),
         (5, 4, 256, 1, false, true),
@@ -142,7 +145,7 @@ fn attn_res_matches() {
         let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
             continue;
         };
-        for tune in [&[][..], &["attn_res:warps=4", "attn_res:trips=5"]] {
+        for tune in &tunes {
             let mut dev = Device::guess(&settings).pinned(Pins::all(form));
             for knob in tune {
                 dev.knobs.parse(knob).unwrap();

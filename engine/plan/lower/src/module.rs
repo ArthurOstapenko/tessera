@@ -20,8 +20,10 @@ pub struct Define {
     pub base: usize,
     /// The backend file's value.
     pub over: Option<usize>,
-    /// Recipes may set the value.
-    pub knob: bool,
+    /// The least and most a recipe may set.
+    pub knob: Option<(u64, u64)>,
+    /// The base value is outside the range and sets nothing.
+    pub unset: bool,
     /// The base's own code reads the value.
     pub need: bool,
 }
@@ -275,32 +277,71 @@ impl Module {
             if !self.uses(d.define) {
                 continue;
             }
-            let set = if d.knob {
-                knobs.get(kernel, d.name)
-            } else {
-                None
-            };
+            let set = d.knob.and_then(|_| knobs.get(kernel, d.name));
             *value = Some(set.or(d.over).unwrap_or(d.base));
         }
         Tune(out)
     }
 
-    /// The text for `entry`, after one `#define` for each value.
-    pub fn source<const N: usize>(
-        &'static self,
-        defines: &[Define; N],
-        tune: Tune<N>,
-        entry: &'static str,
-    ) -> Source {
+    /// The text after one `#define` for each of `values`.
+    fn prefixed(&'static self, values: &[Option<usize>]) -> &'static str {
         let mut defs = Vec::new();
-        for (d, value) in defines.iter().zip(tune.0) {
+        for (d, value) in self.defines.iter().zip(values) {
             if let Some(v) = value {
                 defs.push((d.define, v.to_string()));
             }
         }
         let prefix = define_prefix(defs.iter().map(|(k, v)| (*k, v.as_str())));
-        let text = prefixed(&prefix.expect("valid define"), self.text());
+        prefixed(&prefix.expect("valid define"), self.text())
+    }
+
+    /// The text for `entry`, after one `#define` for each value.
+    pub fn source<const N: usize>(&'static self, tune: Tune<N>, entry: &'static str) -> Source {
+        let text = self.prefixed(&tune.0);
         Source::only(self.backend().expect("a backend crate"), text, entry)
+    }
+
+    /// Each knob the text reads, with its ends.
+    fn knobs(&'static self) -> Vec<(usize, &'static Define, [u64; 2])> {
+        let mut out = Vec::new();
+        for (at, d) in self.defines.iter().enumerate() {
+            if let Some((least, most)) = d.knob
+                && self.uses(d.define)
+            {
+                out.push((at, d, [least, most]));
+            }
+        }
+        out
+    }
+
+    /// The text with one knob at one end, for each.
+    pub fn ends(&'static self) -> Vec<(String, &'static str)> {
+        let mut fixed = Vec::new();
+        for d in self.defines {
+            let value = d.over.unwrap_or(d.base);
+            fixed.push(self.uses(d.define).then_some(value));
+        }
+        let mut out = Vec::new();
+        for (at, d, ends) in self.knobs() {
+            for end in ends {
+                let mut values = fixed.clone();
+                values[at] = Some(end as usize);
+                out.push((format!("{}={end}", d.name), self.prefixed(&values)));
+            }
+        }
+        out
+    }
+
+    /// No flags, then one `kernel:knob=value` for each knob end.
+    pub fn sweep(&'static self) -> Vec<Vec<String>> {
+        let kernel = stem(self.file);
+        let mut out = vec![Vec::new()];
+        for (_, d, ends) in self.knobs() {
+            for end in ends {
+                out.push(vec![format!("{kernel}:{}={end}", d.name)]);
+            }
+        }
+        out
     }
 }
 
@@ -324,6 +365,19 @@ pub fn faults() -> Vec<String> {
             let read = |m: &'static Module| m.key() == key && m.uses(d.define);
             if !MODULES.iter().any(read) {
                 out.push(format!("{key}: every text omits {}", d.define));
+            }
+            let Some((least, most)) = d.knob else {
+                continue;
+            };
+            if least >= most {
+                out.push(format!("{key}: knob {} has one value", d.name));
+            }
+            let inside = (least..=most).contains(&(d.base as u64));
+            if inside && d.unset {
+                out.push(format!("{key}: {} is unset, with a base in range", d.name));
+            }
+            if !inside && !d.unset {
+                out.push(format!("{key}: base {} is outside its range", d.name));
             }
         }
         bases.push(key);
@@ -380,9 +434,15 @@ pub fn orphans(rules: &Path, crates: &[&str]) -> Vec<String> {
 #[macro_export]
 macro_rules! kernel_base {
     (@knob) => {
-        false
+        None
     };
     (@knob $range:expr) => {
+        Some((*$range.start(), *$range.end()))
+    };
+    (@unset) => {
+        false
+    };
+    (@unset unset) => {
         true
     };
     (
@@ -398,7 +458,12 @@ macro_rules! kernel_base {
     (
         abstract { $($aname:ident : $aty:ty),* $(,)? }
         default { $($dname:ident : $dty:ty = $dbase:expr ;)* }
-        concrete { $($cname:ident : $define:ident = $default:expr $(, knob $range:expr)? ;)* }
+        concrete {
+            $(
+                $cname:ident : $define:ident = $default:expr
+                $(, knob $range:expr $(, $unset:ident)?)? ;
+            )*
+        }
     ) => {
         const _: () = {
             $crate::rule::scatter! {
@@ -435,6 +500,7 @@ macro_rules! kernel_base {
                 base: $default,
                 over: None,
                 knob: $crate::kernel_base!(@knob $($range)?),
+                unset: $crate::kernel_base!(@unset $($($unset)?)?),
                 need: false,
             },
         )*];
@@ -517,7 +583,7 @@ macro_rules! kernel_base {
 
             /// The file's text for `entry`, after its defines.
             pub fn source(&self, tune: Tune, entry: &'static str) -> $crate::Source {
-                self.module.source(&self.defines, tune, entry)
+                self.module.source(tune, entry)
             }
         }
     };

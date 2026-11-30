@@ -25,8 +25,8 @@ pub use cost::{ASKERS, Ask, Device, UNPROVEN};
 pub use error::{Size, Unsupported};
 pub use form::{Filed, Pins, Site, Weight};
 pub use recipe::{
-    Compute, Dtype, KNOBS, Knob, Knobs, Launching, Recipe, Scoped, Wires, find_knob, labels,
-    register_knob,
+    Compute, Dtype, KNOBS, Knob, Knobs, Launching, Recipe, Scoped, Wires, find_knob, knob_faults,
+    labels, register_knob,
 };
 pub use rule::{Attn, Draft, Propose, Read, Rule, linked, rules};
 pub use schedule::{peak, schedule, schedule_waves};

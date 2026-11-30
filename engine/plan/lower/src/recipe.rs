@@ -532,6 +532,23 @@ pub fn find_knob(kernel: &str, name: &str) -> Option<Knob> {
         .copied()
 }
 
+/// Each empty range, and each name declared twice.
+pub fn knob_faults() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    for k in KNOBS.iter() {
+        let spot = (k.kernel, k.name);
+        if k.least > k.most {
+            out.push(format!("{}:{} has an empty range", k.kernel, k.name));
+        }
+        if seen.contains(&spot) {
+            out.push(format!("{}:{} is declared twice", k.kernel, k.name));
+        }
+        seen.push(spot);
+    }
+    out
+}
+
 /// Declares a knob that shape rules may set.
 #[macro_export]
 macro_rules! knob {
