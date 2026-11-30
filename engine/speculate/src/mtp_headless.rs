@@ -1,9 +1,133 @@
 //! Headless MTP drafting via target's shared unembed entry.
 
-use crate::mtp_draft::{MtpDrafter, MtpJob, MtpSpan, take_cols};
+use crate::mtp_draft::{MtpDrafter, MtpJob, MtpSpan};
 use crate::spec_len::SpecLen;
 use tessera_engine_hooks::{Error, Hooks, TapsBuf, TapsIn, row_bucket};
+use tessera_interp::Tensor;
 use tessera_lower::{Slot, Wants};
+
+/// Pads `v` to `filled` by repeating its last item.
+pub(crate) fn pad_tail<T: Copy>(v: &mut Vec<T>, filled: usize) {
+    if let Some(&last) = v.last() {
+        v.resize(filled, last);
+    }
+}
+
+/// Extracts `width` floats at `col_off` from each strided row.
+pub(crate) fn take_cols(
+    src: &[f32],
+    rows: usize,
+    stride: usize,
+    col_off: usize,
+    width: usize,
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(rows * width);
+    for r in 0..rows {
+        let lo = r * stride + col_off;
+        out.extend_from_slice(&src[lo..lo + width]);
+    }
+    out
+}
+
+/// Coarse row buckets for 1-layer MTP launches.
+pub(crate) fn mtp_row_bucket(m: usize) -> usize {
+    if m <= 4 {
+        m.max(1)
+    } else {
+        m.next_power_of_two()
+    }
+}
+
+/// All `mtp_row_bucket` values up to `cap`.
+pub(crate) fn mtp_buckets(cap: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    for n in 1..=4usize {
+        if n <= cap {
+            out.push(n);
+        }
+    }
+    let mut p = 8usize;
+    while p <= cap {
+        out.push(p);
+        p <<= 1;
+    }
+    out
+}
+
+/// Top-1 softmax log-probability over `k` descending logits for `row`.
+pub(crate) fn row_lp(vals: &[f32], row: usize, k: usize) -> f32 {
+    let slice = &vals[row * k..(row + 1) * k];
+    let best = slice[0];
+    if !best.is_finite() {
+        return f32::NAN;
+    }
+    let mut sum = 0.0f32;
+    for &v in slice {
+        sum += (v - best).exp();
+    }
+    if sum > 0.0 { -sum.ln() } else { f32::NAN }
+}
+
+pub(crate) fn push_picks(
+    has_head: bool,
+    wants: Wants,
+    feeds: &mut Vec<Option<Tensor>>,
+    build: impl FnOnce() -> Vec<u32>,
+) -> usize {
+    if !has_head {
+        return 1;
+    }
+    let mut picks = if wants == Wants::NONE {
+        vec![0u32]
+    } else {
+        build()
+    };
+    let n = mtp_row_bucket(picks.len());
+    pad_tail(&mut picks, n);
+    feeds.push(Some(Tensor::u32(vec![n], picks)));
+    n
+}
+
+pub(crate) enum ChainHid {
+    Dev(Vec<u64>),
+    Host(Vec<Vec<f32>>),
+}
+
+impl ChainHid {
+    pub(crate) fn read(
+        drafter: &MtpDrafter,
+        slot: Slot,
+        rows: &[usize],
+        hidden: usize,
+    ) -> Result<Self, Error> {
+        if slot.form.name() == "f32"
+            && let Some(base) = drafter.address(slot)
+        {
+            return Ok(Self::Dev(
+                rows.iter()
+                    .map(|&r| base + (r * hidden * 4) as u64)
+                    .collect(),
+            ));
+        }
+        let floats = drafter.read_floats(slot)?;
+        Ok(Self::Host(
+            rows.iter()
+                .map(|&r| floats[r * hidden..(r + 1) * hidden].to_vec())
+                .collect(),
+        ))
+    }
+
+    pub(crate) fn at(&self, i: usize) -> TapsIn<'_> {
+        match self {
+            Self::Dev(addrs) => TapsIn::Device {
+                addr: addrs[i],
+                rows: 1,
+                stride: 0,
+            },
+            Self::Host(rows) => TapsIn::Host(&rows[i]),
+        }
+    }
+}
 
 /// Runs the first batched MTP pass across `jobs`.
 pub(crate) fn run_first_batch(
