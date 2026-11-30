@@ -104,7 +104,6 @@ pub(super) struct Begin<'a> {
     pub start: Instant,
     pub links: Option<Links>,
     pub rules: Vec<tessera_bundle::names::Rule>,
-    pub at: [u64; 2],
     pub manifest: Option<&'a str>,
     /// The serving mode that refuses guides, if any.
     pub mode: Option<&'static str>,
@@ -133,7 +132,6 @@ pub(super) fn begin<'a>(load: &'a Load, settings: &Settings, batched: bool) -> R
         start,
         links,
         rules: user_rules(settings)?,
-        at: [1, load.options.max_model_len as u64],
         manifest: load.given("--manifest"),
         mode,
         steps: if guided { Steps::Masked } else { Steps::Plain },

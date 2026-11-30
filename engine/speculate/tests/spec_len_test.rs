@@ -15,7 +15,7 @@ use tessera_speculate::{
 };
 use tessera_testkit::{Noise, weights};
 
-fn toy_dual_cfgs(seqs: u64, ctx: u64) -> (mla::Config, dflash::Config) {
+fn toy_dual_cfgs_slots(seqs: u64, d_seqs: u64, ctx: u64) -> (mla::Config, dflash::Config) {
     let mut t_cfg = mla::Config::deepseek_small();
     t_cfg.stack.max_seqs = seqs;
     t_cfg.stack.max_context = ctx;
@@ -25,12 +25,20 @@ fn toy_dual_cfgs(seqs: u64, ctx: u64) -> (mla::Config, dflash::Config) {
         layers: t_cfg.stack.layers,
         tied: false,
     };
-    let d_cfg = dflash::Config::toy(&spec, 4, 0, 1, ctx);
+    let d_cfg = dflash::Config::toy(&spec, 4, 0, d_seqs, ctx);
     (t_cfg, d_cfg)
 }
 
+fn toy_dual_cfgs(seqs: u64, ctx: u64) -> (mla::Config, dflash::Config) {
+    toy_dual_cfgs_slots(seqs, 1, ctx)
+}
+
 fn toy_dual_graphs(seqs: u64, ctx: u64) -> (Graph, Graph, Graph) {
-    let (mut t_cfg, d_cfg) = toy_dual_cfgs(seqs, ctx);
+    toy_dual_graphs_slots(seqs, 1, ctx)
+}
+
+fn toy_dual_graphs_slots(seqs: u64, d_seqs: u64, ctx: u64) -> (Graph, Graph, Graph) {
+    let (mut t_cfg, d_cfg) = toy_dual_cfgs_slots(seqs, d_seqs, ctx);
     t_cfg.stack.taps = d_cfg
         .tap_layers()
         .into_iter()
@@ -255,40 +263,42 @@ fn dual_tp_matches_baseline() {
 #[test]
 fn batch_dual_matches_target() {
     let settings = host_settings();
-    let (t_graph, d_graph, m_graph) = toy_dual_graphs(2, 32);
-    let t_w = weights(&t_graph, &mut Noise(53));
-    let d_w = weights(&d_graph, &mut Noise(59));
-    let m_w = weights(&m_graph, &mut Noise(61));
-    let mut base = open_target(&t_graph, &t_w, 32, &settings);
-    let reqs: [(&[u32], usize); 2] = [(&[2, 6, 1, 4], 6), (&[7, 3, 5], 16)];
-    let wants: Vec<Vec<u32>> = reqs
-        .iter()
-        .map(|&(p, max)| gen_ids(&mut base, req(p, max)))
-        .collect();
-    let mut target = open_target(&t_graph, &t_w, 32, &settings);
-    let mut dr = open_drafter(&d_graph, &d_w, 32, 4, 0, &settings);
-    let mut mtp_dr = open_mtp(&m_graph, &m_w, 32, &settings);
-    let mut batch = BatchMtp::new_dual(&mut target, &mut dr, &mut mtp_dr, 2, dual_sel())
-        .unwrap()
-        .with_prefill_chunk(3);
-    let (tx0, rx0) = std::sync::mpsc::channel();
-    batch.submit(
-        req(reqs[0].0, reqs[0].1),
-        Box::new(move |e| tx0.send(e).is_ok()),
-    );
-    // Run solo DFlash rounds, then demote and promote tail.
-    assert!(batch.step().unwrap());
-    assert!(batch.step().unwrap());
-    let (tx1, rx1) = std::sync::mpsc::channel();
-    batch.submit(
-        req(reqs[1].0, reqs[1].1),
-        Box::new(move |e| tx1.send(e).is_ok()),
-    );
-    while batch.step().unwrap() {}
-    for (rx, want) in [rx0, rx1].into_iter().zip(&wants) {
-        let evs: Vec<_> = rx.try_iter().collect();
-        assert_eq!(&collect_ids(&evs), want);
-        assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));
+    for d_seqs in [1u64, 2u64] {
+        let (t_graph, d_graph, m_graph) = toy_dual_graphs_slots(2, d_seqs, 32);
+        let t_w = weights(&t_graph, &mut Noise(53));
+        let d_w = weights(&d_graph, &mut Noise(59));
+        let m_w = weights(&m_graph, &mut Noise(61));
+        let mut base = open_target(&t_graph, &t_w, 32, &settings);
+        let reqs: [(&[u32], usize); 2] = [(&[2, 6, 1, 4], 6), (&[7, 3, 5], 16)];
+        let wants: Vec<Vec<u32>> = reqs
+            .iter()
+            .map(|&(p, max)| gen_ids(&mut base, req(p, max)))
+            .collect();
+        let mut target = open_target(&t_graph, &t_w, 32, &settings);
+        let mut dr = open_drafter(&d_graph, &d_w, 32, 4, 0, &settings);
+        let mut mtp_dr = open_mtp(&m_graph, &m_w, 32, &settings);
+        let mut batch = BatchMtp::new_dual(&mut target, &mut dr, &mut mtp_dr, 2, dual_sel())
+            .unwrap()
+            .with_prefill_chunk(3);
+        let (tx0, rx0) = std::sync::mpsc::channel();
+        batch.submit(
+            req(reqs[0].0, reqs[0].1),
+            Box::new(move |e| tx0.send(e).is_ok()),
+        );
+        // Run solo DFlash rounds, then demote and promote tail.
+        assert!(batch.step().unwrap());
+        assert!(batch.step().unwrap());
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        batch.submit(
+            req(reqs[1].0, reqs[1].1),
+            Box::new(move |e| tx1.send(e).is_ok()),
+        );
+        while batch.step().unwrap() {}
+        for (rx, want) in [rx0, rx1].into_iter().zip(&wants) {
+            let evs: Vec<_> = rx.try_iter().collect();
+            assert_eq!(&collect_ids(&evs), want);
+            assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));
+        }
     }
 }
 

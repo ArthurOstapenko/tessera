@@ -1,19 +1,25 @@
 //! Solo DFlash/MTP promotion and paged KV growth for `BatchMtp`.
 
-use crate::batch_spec::{BatchMtp, DraftJob};
+use crate::batch_spec::{BatchMtp, DraftJob, prefill_len};
 use crate::dual::{DualSelector, DualState, DualStep, split_taps};
 use crate::mtp_draft::{MtpDrafter, flush_mtp, take_cols};
-use crate::speculate::Drafter;
+use crate::spec_len::SpecLen;
+use crate::spec_loop::span;
+use crate::speculate::{Drafter, TapJob};
+use std::collections::VecDeque;
 use tessera_engine_hooks::Kept;
-use tessera_engine_hooks::{Error, Hooks, Row, TapsBuf, TapsIn};
+use tessera_engine_hooks::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
+use tessera_engine_hooks::{Error, Head, Hooks, Row, TapsBuf, TapsIn};
 use tessera_lower::Wants;
 
 mod dflash;
+mod dual_batch;
 mod interleave;
 #[cfg(test)]
 mod interleave_test;
 
 pub use dflash::BatchDFlash;
+pub(crate) use dual_batch::BatchDfSeq;
 
 /// Context rows retained per slot for DFlash tail promotion.
 pub(crate) const DFLASH_TAIL_WIN: usize = 128;
@@ -22,9 +28,12 @@ pub(crate) const DFLASH_TAIL_WIN: usize = 128;
 pub(crate) struct DualPeer<'a> {
     pub(crate) dflash: &'a mut Drafter,
     pub(crate) selector: DualSelector,
+    pub(crate) adaptive: BatchAdaptive,
+    pub(crate) pending_timing: Option<(u32, f64)>,
     pub(crate) d_width: usize,
     pub(crate) m_width: usize,
     pub(crate) block: usize,
+    pub(crate) draft_ctx: usize,
 }
 
 impl DualPeer<'_> {
@@ -204,18 +213,37 @@ impl<'a> BatchMtp<'a> {
         }
         let max_ctx = target.context().min(drafter.context());
         let block = dflash.block();
+        let draft_ctx = dflash.context();
+        let d_sl = &selector.dflash;
+        let seed = (
+            d_sl.cost.base_ms,
+            d_sl.cost.per_row_ms,
+            d_sl.cost.draft_round_ms,
+        );
+        let mut adaptive = BatchAdaptive::new(d_sl.max_k(), seed, target.moe_shape());
+        adaptive.set_tokens(selector.mode_tokens());
         let peer = DualPeer {
             dflash,
             selector,
+            adaptive,
+            pending_timing: None,
             d_width,
             m_width,
             block,
+            draft_ctx,
         };
         Self::init(target, drafter, Some(peer), depth, max_ctx)
     }
 
-    /// Flushes deferred MTP rows and switches to shared MTP.
+    pub(crate) fn can_batch_dflash(&self) -> bool {
+        self.dual.as_ref().is_some_and(|p| p.dflash.slots() > 1)
+    }
+
+    /// Switches solo sequence to shared MTP or batched DFlash.
     pub(crate) fn demote_solo(&mut self) -> Result<(), Error> {
+        if self.can_batch_dflash() {
+            return self.demote_solo_df();
+        }
         let Some(solo) = self.active[0].solo.take() else {
             return Ok(());
         };
@@ -343,36 +371,6 @@ impl<'a> BatchMtp<'a> {
         self.solo_draft_live(0, Some((taps, commit)))
     }
 
-    /// Feeds one non-final dual prefill chunk directly into `MtpDrafter`.
-    pub(crate) fn run_mtp_prefill_chunk(
-        &mut self,
-        slot: u32,
-        pos0: u32,
-        tokens: &[u32],
-        taps: &TapsBuf,
-        d_w: usize,
-        m_w: usize,
-    ) -> Result<(), Error> {
-        let stride = d_w + m_w;
-        match taps {
-            TapsBuf::Device { addr, .. } => {
-                let h = TapsIn::Device {
-                    addr: *addr + (d_w * 4) as u64,
-                    rows: tokens.len(),
-                    stride,
-                };
-                self.drafter
-                    .run_taps(slot, pos0, tokens, h, Wants::NONE, true)?;
-            }
-            TapsBuf::Host(v) => {
-                let mt = take_cols(v, tokens.len(), stride, d_w, m_w);
-                self.drafter
-                    .run_taps(slot, pos0, tokens, TapsIn::Host(&mt), Wants::NONE, true)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Proposes next drafts for solo sequence `idx` via `DualSelector`.
     pub(crate) fn solo_draft(&mut self, idx: usize) -> Result<(), Error> {
         self.solo_draft_live(idx, None)
@@ -408,6 +406,125 @@ impl<'a> BatchMtp<'a> {
         }
         Ok(())
     }
+
+    /// Keeps the DFlash tail of a prefill chunk.
+    pub(crate) fn prefill_tail(
+        &self,
+        buf: &mut Vec<f32>,
+        taps: &TapsBuf,
+        rows: usize,
+    ) -> Result<(), Error> {
+        let Some(peer) = &self.dual else {
+            return Ok(());
+        };
+        if self
+            .mode
+            .tail(self.active.len() + self.prefilling.len() + 1)
+        {
+            let dt = self.read_dual_d_taps(taps, rows)?;
+            peer.push_rows(buf, &dt, 0, rows);
+        }
+        Ok(())
+    }
+
+    /// Feeds one dual prefill slice at `row_off` directly into `MtpDrafter`.
+    pub(crate) fn run_mtp_prefill_chunk(
+        &mut self,
+        slot: u32,
+        pos0: u32,
+        tokens: &[u32],
+        taps: &TapsBuf,
+        row_off: usize,
+        (d_w, m_w): (usize, usize),
+    ) -> Result<(), Error> {
+        let stride = d_w + m_w;
+        match taps {
+            TapsBuf::Device { addr, .. } => {
+                let h = TapsIn::Device {
+                    addr: *addr + ((row_off * stride + d_w) * 4) as u64,
+                    rows: tokens.len(),
+                    stride,
+                };
+                self.drafter
+                    .run_taps(slot, pos0, tokens, h, Wants::NONE, true)?;
+            }
+            TapsBuf::Host(v) => {
+                let lo = row_off * stride;
+                let hi = lo + tokens.len() * stride;
+                let mt = take_cols(&v[lo..hi], tokens.len(), stride, d_w, m_w);
+                self.drafter
+                    .run_taps(slot, pos0, tokens, TapsIn::Host(&mt), Wants::NONE, true)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct PackedSlice<P> {
+    pub(crate) seq: P,
+    pub(crate) pos0: usize,
+    pub(crate) off: usize,
+    pub(crate) len: usize,
+}
+
+/// Packs shortest-remaining prefill sequences into one target batch within `budget`.
+pub(crate) fn pack_prefill<P>(
+    prefilling: &mut VecDeque<P>,
+    mut budget: usize,
+    info: impl Fn(&P) -> (u32, usize, usize, bool),
+    tokens: impl Fn(&P) -> &[u32],
+) -> (Vec<Row>, Vec<PackedSlice<P>>) {
+    let mut ordered: Vec<P> = prefilling.drain(..).collect();
+    ordered.sort_by_key(|s| {
+        let (slot, pos, len, _) = info(s);
+        (len - pos, slot)
+    });
+    let mut queue: VecDeque<P> = ordered.into();
+    let mut rows = Vec::new();
+    let mut packed = Vec::new();
+    while budget > 0 {
+        let Some(seq) = queue.pop_front() else {
+            break;
+        };
+        let (slot, pos0, n, greedy) = info(&seq);
+        let len = prefill_len(n, pos0, budget, greedy);
+        let off = rows.len();
+        span(
+            &mut rows,
+            slot,
+            pos0,
+            tokens(&seq)[pos0..pos0 + len].iter().copied(),
+        );
+        budget -= len;
+        packed.push(PackedSlice {
+            seq,
+            pos0,
+            off,
+            len,
+        });
+    }
+    *prefilling = queue;
+    (rows, packed)
+}
+
+/// Runs target prefill with taps, sampling finals when present.
+pub(crate) fn run_prefill_taps<P>(
+    target: &mut dyn Hooks,
+    rows: &[Row],
+    packed: &[PackedSlice<P>],
+    tok_len: impl Fn(&P) -> usize,
+) -> Result<(Vec<u32>, TapsBuf), Error> {
+    let picks: Vec<u32> = packed
+        .iter()
+        .filter(|s| s.pos0 + s.len == tok_len(&s.seq))
+        .map(|s| (s.off + s.len - 1) as u32)
+        .collect();
+    if picks.is_empty() {
+        Ok((Vec::new(), target.step_taps_only(rows)?))
+    } else {
+        let (ids, taps) = target.launch_local(rows, &picks, Head::Full(None), true, false)?;
+        Ok((ids, taps.expect("taps were asked for")))
+    }
 }
 
 /// Admits `tokens` into `kept`, shifting when `can_reuse` is set.
@@ -418,4 +535,78 @@ pub(crate) fn admit_one(kept: &mut Kept, tokens: &[u32], can_reuse: bool) -> Opt
     } else {
         kept.admit(tokens, 0)
     }
+}
+
+pub(crate) fn initial_dflash_base(
+    rem: usize,
+    block: usize,
+    draft_ctx: usize,
+    chunk: usize,
+) -> usize {
+    if rem + block <= draft_ctx {
+        return 0;
+    }
+    let keep = draft_ctx.saturating_sub(block + chunk).min(draft_ctx / 2);
+    (rem.saturating_sub(keep) / chunk) * chunk
+}
+
+pub(crate) type DraftBatch = Vec<(Vec<u32>, Option<Vec<f32>>)>;
+
+pub(crate) fn run_dflash_chunks<'a, T>(
+    drafter: &mut Drafter,
+    draft_ctx: usize,
+    block: usize,
+    jobs: &[T],
+    make_job: impl Fn(&T) -> TapJob<'a>,
+) -> Result<DraftBatch, Error> {
+    let wants = drafter.draft_wants();
+    let max_rows = draft_ctx.max(drafter.slots() * block);
+    let mut raw = Vec::with_capacity(jobs.len());
+    let mut i = 0;
+    while i < jobs.len() {
+        let mut end = i;
+        let mut rows = 0usize;
+        while end < jobs.len() {
+            let j = make_job(&jobs[end]);
+            let n = j.start - j.ctx_pos;
+            if end > i && rows + n > max_rows {
+                break;
+            }
+            rows += n;
+            end += 1;
+        }
+        let tap_jobs: Vec<TapJob<'_>> = jobs[i..end].iter().map(&make_job).collect();
+        let outs = drafter.run_taps_batch(&tap_jobs, wants)?;
+        raw.extend(drafter.read_draft_batch(&outs, end - i)?);
+        i = end;
+    }
+    Ok(raw)
+}
+
+pub(crate) fn alloc_batch_drafts(
+    adaptive: &mut BatchAdaptive,
+    fixed: (usize, f64),
+    items: &[(&SlotRates, &SpecLen, usize, Option<&[f32]>)],
+) -> Vec<usize> {
+    let conds: Vec<Option<Vec<f64>>> = items
+        .iter()
+        .map(|&(_, spec, avail, lp)| {
+            let lps = lp?;
+            Some(
+                (1..=avail)
+                    .map(|j| spec.cond(j, lps.get(j - 1).copied()))
+                    .collect(),
+            )
+        })
+        .collect();
+    let asks: Vec<SlotAsk<'_>> = items
+        .iter()
+        .zip(&conds)
+        .map(|(&(rates, _, avail, _), cond)| SlotAsk {
+            rates,
+            avail,
+            cond: cond.as_deref(),
+        })
+        .collect();
+    adaptive.alloc_drafts(fixed, &asks)
 }

@@ -1,6 +1,6 @@
 //! Generic continuous-batching MTP and dual speculative decoding.
 
-use crate::batch_dual::DualPeer;
+use crate::batch_dual::{BatchDfSeq, DualPeer};
 use crate::dual::DualState;
 use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp_batch};
 use crate::spec_loop::{FNV_SEED, fnv_u32, span};
@@ -18,7 +18,7 @@ mod admit_test;
 /// Default maximum rows per prefill chunk.
 pub(crate) const DEFAULT_CHUNK: usize = tessera_engine_settings::FAST_MAX_ROWS;
 
-mod mode;
+pub(crate) mod mode;
 #[cfg(test)]
 mod mode_test;
 mod wire;
@@ -189,6 +189,7 @@ impl<'a> BatchCore<'a> {
             emitted: 0,
             cancelled: false,
             solo: None,
+            batch_df: None,
             d_tail: Vec::new(),
             history,
             mtp_valid: 0,
@@ -313,6 +314,8 @@ pub(crate) struct ActiveSeq {
     pub(crate) cancelled: bool,
     /// Active solo DFlash/MTP state when decoding alone.
     pub(crate) solo: Option<DualState>,
+    /// Multi-slot DFlash + deferred MTP state when `dflash.slots() > 1`.
+    pub(crate) batch_df: Option<BatchDfSeq>,
     /// Rolling recent DFlash taps for tail promotion.
     pub(crate) d_tail: Vec<f32>,
     /// Prompt plus emitted tokens for prefix reuse.
@@ -444,7 +447,7 @@ pub struct BatchMtp<'a> {
     pub(crate) prefilling: VecDeque<PrefillSeq>,
     pub(crate) active: Vec<ActiveSeq>,
     pub(crate) reuse: bool,
-    mode: Box<dyn mode::Mode>,
+    pub(crate) mode: Box<dyn mode::Mode>,
 }
 
 impl<'a> BatchMtp<'a> {
@@ -594,6 +597,14 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
             self.retire_slot(s.slot, s.history, s.mtp_valid);
         }
     }
+    fn take_timing(&mut self) -> Option<(u32, f64)> {
+        self.dual.as_mut().and_then(|p| p.pending_timing.take())
+    }
+    fn apply_timing(&mut self, timing: Option<(u32, f64)>) {
+        if let (Some(peer), Some((rows, ms))) = (self.dual.as_mut(), timing) {
+            peer.adaptive.observe_step(rows as usize, ms);
+        }
+    }
     fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
         self.exec_round(admitted, follower)
     }
@@ -639,7 +650,13 @@ impl BatchMtp<'_> {
                 let win = solo_admit
                     .then(|| self.dual.as_ref()?.dflash.sliding_window())
                     .flatten();
-                let drop_before = win.map_or(item.skip, |w| n.saturating_sub(w).max(item.skip));
+                let drop_before = if solo_admit {
+                    win.map_or(item.skip, |w| n.saturating_sub(w).max(item.skip))
+                } else if self.can_batch_dflash() {
+                    item.skip + self.initial_df_base(n.saturating_sub(item.skip))
+                } else {
+                    item.skip
+                };
                 self.prefilling.push_back(PrefillSeq {
                     slot: item.slot,
                     request: item.request,
@@ -654,7 +671,11 @@ impl BatchMtp<'_> {
             }
         }
         if !self.prefilling.is_empty() {
-            self.prefill_step()?;
+            if !self.prefilling[0].solo_mode && self.can_batch_dflash() {
+                self.dual_prefill_step()?;
+            } else {
+                self.prefill_step()?;
+            }
         }
         self.active.sort_by_key(|s| s.slot);
         if self.active.is_empty() {
@@ -662,6 +683,9 @@ impl BatchMtp<'_> {
         }
         if self.active.len() == 1 && self.active[0].solo.is_some() {
             return self.verify_solo();
+        }
+        if self.can_batch_dflash() {
+            return self.dual_verify_and_draft();
         }
         self.verify_and_draft()
     }
@@ -695,8 +719,9 @@ impl BatchMtp<'_> {
                             let (d_end, d_pos) =
                                 (end - seq.drop_before, pos0 + skip - seq.drop_before);
                             let wants = peer.dflash.draft_wants();
+                            let d_slot = if peer.dflash.slots() > 1 { seq.slot } else { 0 };
                             peer.dflash.run_taps(
-                                0,
+                                d_slot,
                                 seq.request.tokens[end],
                                 d_end,
                                 d_pos,
@@ -717,7 +742,14 @@ impl BatchMtp<'_> {
                     )?;
                 } else {
                     self.prefill_tail(&mut seq.d_buf, &taps, len)?;
-                    self.run_mtp_prefill_chunk(seq.slot, pos0 as u32, shifted, &taps, d_w, m_w)?;
+                    self.run_mtp_prefill_chunk(
+                        seq.slot,
+                        pos0 as u32,
+                        shifted,
+                        &taps,
+                        0,
+                        (d_w, m_w),
+                    )?;
                 }
                 seq.mtp_valid = end;
             } else {
@@ -917,20 +949,5 @@ impl BatchMtp<'_> {
             .as_ref()
             .map(|p| (p.d_width, p.d_width + p.m_width));
         draft_mtp_batch(self.core.target, self.drafter, jobs, taps, stride, depth)
-    }
-
-    /// Keeps the DFlash tail of a prefill chunk.
-    fn prefill_tail(&self, buf: &mut Vec<f32>, taps: &TapsBuf, rows: usize) -> Result<(), Error> {
-        let Some(peer) = &self.dual else {
-            return Ok(());
-        };
-        if self
-            .mode
-            .tail(self.active.len() + self.prefilling.len() + 1)
-        {
-            let dt = self.read_dual_d_taps(taps, rows)?;
-            peer.push_rows(buf, &dt, 0, rows);
-        }
-        Ok(())
     }
 }

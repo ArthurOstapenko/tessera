@@ -1,9 +1,12 @@
 //! Multi-slot continuous-batching DFlash decoder.
 
 use super::interleave::{Cooldown, Interleave, Work};
+use super::{
+    alloc_batch_drafts, initial_dflash_base, pack_prefill, run_dflash_chunks, run_prefill_taps,
+};
 use crate::batch_spec::{
     ActiveSeq, Admitted, BatchCore, RoundHost, batch_methods, drive_follow, drive_step,
-    notify_kept, prefill_len, queue_request, retire_finished, retire_from, verify_rows,
+    notify_kept, queue_request, retire_finished, retire_from, verify_rows,
 };
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::span;
@@ -11,9 +14,9 @@ use crate::speculate::{Drafter, TapJob};
 use std::collections::VecDeque;
 use std::time::Instant;
 use tessera_engine_hooks::Sink;
-use tessera_engine_hooks::adaptive::{BatchAdaptive, ModeTokens, SlotAsk, SlotRates};
+use tessera_engine_hooks::adaptive::{BatchAdaptive, ModeTokens, SlotRates};
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Error, Head, Hooks, Request, Row, TapsBuf, TapsIn};
+use tessera_engine_hooks::{Error, Hooks, Request, Row, TapsBuf, TapsIn};
 
 fn taps_slice(buf: &TapsBuf, row_off: usize, rows: usize, width: usize) -> TapsIn<'_> {
     match buf {
@@ -45,13 +48,6 @@ impl DFlashPrefill {
     fn is_sampled_final(&self) -> bool {
         !self.request.sampling.greedy() && self.rem() == 1
     }
-}
-
-struct PrefillSlice {
-    seq: DFlashPrefill,
-    pos0: usize,
-    off: usize,
-    len: usize,
 }
 
 struct DFlashSeq {
@@ -162,15 +158,12 @@ impl<'a> BatchDFlash<'a> {
     }
 
     fn initial_d_base(&self, prompt_len: usize) -> usize {
-        if prompt_len + self.block <= self.draft_ctx {
-            return 0;
-        }
-        let chunk = self.core.prefill_chunk;
-        let keep = self
-            .draft_ctx
-            .saturating_sub(self.block + chunk)
-            .min(self.draft_ctx / 2);
-        (prompt_len.saturating_sub(keep) / chunk) * chunk
+        initial_dflash_base(
+            prompt_len,
+            self.block,
+            self.draft_ctx,
+            self.core.prefill_chunk,
+        )
     }
 
     fn free_slot(&mut self, slot: u32, history: Vec<u32>) {
@@ -294,36 +287,16 @@ impl<'a> BatchDFlash<'a> {
         if jobs.is_empty() {
             return Ok(());
         }
-        let wants = self.drafter.draft_wants();
-        let max_rows = self.draft_ctx.max(self.drafter.slots() * self.block);
-        let mut raw = Vec::with_capacity(jobs.len());
-        let mut i = 0;
-        while i < jobs.len() {
-            let mut end = i;
-            let mut rows = 0usize;
-            while end < jobs.len() {
-                let n = jobs[end].d_new - jobs[end].d_old;
-                if end > i && rows + n > max_rows {
-                    break;
-                }
-                rows += n;
-                end += 1;
+        let tap_w = self.tap_width;
+        let raw = run_dflash_chunks(self.drafter, self.draft_ctx, self.block, &jobs, |job| {
+            TapJob {
+                slot: job.slot,
+                anchor: job.anchor,
+                start: job.d_new,
+                ctx_pos: job.d_old,
+                taps: taps_slice(raw_taps, job.tap_row_off, job.commit, tap_w),
             }
-            let chunk = &jobs[i..end];
-            let tap_jobs: Vec<TapJob<'_>> = chunk
-                .iter()
-                .map(|job| TapJob {
-                    slot: job.slot,
-                    anchor: job.anchor,
-                    start: job.d_new,
-                    ctx_pos: job.d_old,
-                    taps: taps_slice(raw_taps, job.tap_row_off, job.commit, self.tap_width),
-                })
-                .collect();
-            let outs = self.drafter.run_taps_batch(&tap_jobs, wants)?;
-            raw.extend(self.drafter.read_draft_batch(&outs, chunk.len())?);
-            i = end;
-        }
+        })?;
         self.assign_drafts(&jobs, raw, finished);
         Ok(())
     }
@@ -358,31 +331,20 @@ impl<'a> BatchDFlash<'a> {
             fixed_rows += 1 + k;
             fixed_exp += self.adaptive.expected_slot(&item.rates, k);
         }
-        let conds: Vec<Option<Vec<f64>>> = jobs
+        let items: Vec<_> = jobs
             .iter()
             .zip(&raw)
             .map(|(job, (drafts, lp))| {
-                let lps = lp.as_deref()?;
-                let avail = drafts.len().min(job.avail);
-                let spec = &self.active[job.active_idx].spec;
-                Some(
-                    (1..=avail)
-                        .map(|j| spec.cond(j, lps.get(j - 1).copied()))
-                        .collect(),
+                let item = &self.active[job.active_idx];
+                (
+                    &item.rates,
+                    &item.spec,
+                    drafts.len().min(job.avail),
+                    lp.as_deref(),
                 )
             })
             .collect();
-        let asks: Vec<SlotAsk<'_>> = jobs
-            .iter()
-            .zip(&raw)
-            .zip(&conds)
-            .map(|((job, (drafts, _)), cond)| SlotAsk {
-                rates: &self.active[job.active_idx].rates,
-                avail: drafts.len().min(job.avail),
-                cond: cond.as_deref(),
-            })
-            .collect();
-        let ks = self.adaptive.alloc_drafts((fixed_rows, fixed_exp), &asks);
+        let ks = alloc_batch_drafts(&mut self.adaptive, (fixed_rows, fixed_exp), &items);
         for ((job, (mut drafts, lp)), k) in jobs.iter().zip(raw).zip(ks) {
             drafts.truncate(k);
             let item = &mut self.active[job.active_idx];
@@ -429,35 +391,19 @@ impl<'a> BatchDFlash<'a> {
         if self.prefilling.iter().any(DFlashPrefill::is_sampled_final) {
             return self.prefill_sampled_finals();
         }
-        let mut ordered: Vec<DFlashPrefill> = self.prefilling.drain(..).collect();
-        ordered.sort_by_key(|s| (s.rem(), s.slot));
-        let mut queue: VecDeque<DFlashPrefill> = ordered.into();
-        let mut budget = self.core.prefill_chunk;
-        let mut rows = Vec::new();
-        let mut packed = Vec::new();
-        while budget > 0 {
-            let Some(seq) = queue.pop_front() else {
-                break;
-            };
-            let n = seq.request.tokens.len();
-            let pos0 = seq.pos;
-            let len = prefill_len(n, pos0, budget, seq.request.sampling.greedy());
-            let off = rows.len();
-            span(
-                &mut rows,
-                seq.slot,
-                pos0,
-                seq.request.tokens[pos0..pos0 + len].iter().copied(),
-            );
-            budget -= len;
-            packed.push(PrefillSlice {
-                seq,
-                pos0,
-                off,
-                len,
-            });
-        }
-        self.prefilling = queue;
+        let (rows, packed) = pack_prefill(
+            &mut self.prefilling,
+            self.core.prefill_chunk,
+            |s| {
+                (
+                    s.slot,
+                    s.pos,
+                    s.request.tokens.len(),
+                    s.request.sampling.greedy(),
+                )
+            },
+            |s| &s.request.tokens,
+        );
         self.ensure_pages(&rows)?;
         let need_taps = packed.iter().any(|s| {
             let end = s.pos0 + s.len;
@@ -472,20 +418,8 @@ impl<'a> BatchDFlash<'a> {
             }
             return Ok(rows.len());
         }
-        let picks: Vec<u32> = packed
-            .iter()
-            .filter(|s| s.pos0 + s.len == s.seq.request.tokens.len())
-            .map(|s| (s.off + s.len - 1) as u32)
-            .collect();
-        let (ids, raw_taps) = if picks.is_empty() {
-            (Vec::new(), self.core.target.step_taps_only(&rows)?)
-        } else {
-            let (ids, taps) =
-                self.core
-                    .target
-                    .launch_local(&rows, &picks, Head::Full(None), true, false)?;
-            (ids, taps.expect("taps were asked for"))
-        };
+        let (ids, raw_taps) =
+            run_prefill_taps(self.core.target, &rows, &packed, |s| s.request.tokens.len())?;
         let wants = self.drafter.draft_wants();
         let mut pick_i = 0usize;
         let mut jobs = Vec::new();

@@ -71,6 +71,14 @@ impl DualSelector {
         self
     }
 
+    pub(crate) fn mode_tokens(&self) -> ModeTokens {
+        (*self.tokens).clone()
+    }
+
+    pub(crate) fn skip_dwell(&mut self) {
+        self.since = self.dwell;
+    }
+
     /// Sets minimum rounds on one drafter before switching.
     pub fn with_dwell(mut self, dwell: usize) -> Self {
         self.dwell = dwell;
@@ -310,7 +318,7 @@ pub(crate) fn split_taps(
     (d_out, m_out)
 }
 
-fn read_dev_cols(
+pub(crate) fn read_dev_cols(
     runner: &dyn tessera_run::Run,
     slot: tessera_lower::Slot,
     rows: usize,
@@ -321,7 +329,7 @@ fn read_dev_cols(
     if rows == 0 {
         return Ok(Vec::new());
     }
-    if rows == 1 || width * 2 >= stride {
+    if rows == 1 || rows <= 64 || width * 2 >= stride {
         let len = (rows - 1) * stride + width;
         let sub = tessera_lower::Slot {
             offset: slot.offset + col_off * 4,
@@ -358,13 +366,15 @@ fn read_dev_cols(
 
 pub(crate) fn run_dflash(
     dflash: &mut Drafter,
+    slot: u32,
     anchor: u32,
     start: usize,
     ctx_pos: usize,
     pending: &[f32],
 ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+    let d_slot = if dflash.slots() > 1 { slot } else { 0 };
     let wants = dflash.draft_wants();
-    let outputs = dflash.run_taps(0, anchor, start, ctx_pos, TapsIn::Host(pending), wants)?;
+    let outputs = dflash.run_taps(d_slot, anchor, start, ctx_pos, TapsIn::Host(pending), wants)?;
     dflash.read_draft(&outputs)
 }
 
@@ -433,10 +443,18 @@ impl DualState {
     fn step_dflash(
         &mut self,
         dflash: &mut Drafter,
+        slot: u32,
         anchor: u32,
         d_start: usize,
     ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
-        let out = run_dflash(dflash, anchor, d_start, self.d_ctx_pos, &self.d_pending)?;
+        let out = run_dflash(
+            dflash,
+            slot,
+            anchor,
+            d_start,
+            self.d_ctx_pos,
+            &self.d_pending,
+        )?;
         self.d_ctx_pos = d_start;
         self.d_pending.clear();
         Ok(out)
@@ -501,12 +519,19 @@ impl DualState {
                         rows: commit,
                         stride: total,
                     };
-                    let out =
-                        dflash.run_taps(0, step.anchor, d_start, self.d_ctx_pos, inp, wants)?;
+                    let d_slot = if dflash.slots() > 1 { step.slot } else { 0 };
+                    let out = dflash.run_taps(
+                        d_slot,
+                        step.anchor,
+                        d_start,
+                        self.d_ctx_pos,
+                        inp,
+                        wants,
+                    )?;
                     self.d_ctx_pos = d_start;
                     dflash.read_draft(&out)?
                 }
-                None => self.step_dflash(dflash, step.anchor, d_start)?,
+                None => self.step_dflash(dflash, step.slot, step.anchor, d_start)?,
             };
             let k = self.selector.dflash.choose(
                 lp.as_deref(),
@@ -537,7 +562,7 @@ impl DualState {
             None => None,
         };
         if self.selector.should_probe(can_dflash) {
-            let (probe, lp) = self.step_dflash(dflash, step.anchor, d_start)?;
+            let (probe, lp) = self.step_dflash(dflash, step.slot, step.anchor, d_start)?;
             self.selector.start_probe(probe, lp);
         }
         let (ms, toks, taps) = self.take_mtp(step.start);

@@ -341,15 +341,20 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let depth = load.count("--mtp", 1);
     let b = begin(load, &settings, o.slots > 1)?;
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
-    let (start, rules, at_solo, manifest) = (b.start, b.rules, b.at, b.manifest);
+    let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at_batch = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);
     // Drop each pair before the next, to limit open files.
     let (mut drafter, dflash_block, mut taps) = {
-        let solo = (at_solo, b.steps);
         let pair = phase(&o.progress, "read dflash", |_| {
-            tessera_bundle::dflash::load([&o.model, draft_dir], solo, &rules, &config, manifest)
-                .map_err(|e| e.to_string())
+            tessera_bundle::dflash::load(
+                [&o.model, draft_dir],
+                (at_batch, b.steps),
+                &rules,
+                &config,
+                manifest,
+            )
+            .map_err(|e| e.to_string())
         })?;
         let drafter = open_drafter(o, dflash_links, &pair, &settings)?;
         let taps: Vec<u64> = pair.target_layers.iter().map(|&l| l + 1).collect();

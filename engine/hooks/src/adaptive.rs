@@ -33,9 +33,9 @@ impl StepCost {
                 e as f64,
                 k as f64,
                 [
-                    base_ms.max(1.0),
-                    (per_row_ms / k as f64).max(0.05),
-                    0.5,
+                    (base_ms + draft_ms).max(1.0),
+                    (per_row_ms / (k as f64 * 0.78)).max(0.05),
+                    (per_row_ms * 0.16).max(0.5),
                     1.0,
                 ],
                 diag([400.0, 0.04, 0.04, 0.1]),
@@ -363,76 +363,87 @@ impl BatchAdaptive {
             return Vec::new();
         }
         let mut ks = vec![0usize; n];
-        let mut base_drafts = 0usize;
-        let mut base_gain = 0.0f64;
-        let mut rest: Vec<(f64, usize, usize)> = Vec::new();
+        let mut caps = vec![0usize; n];
+        let mut next_surv = vec![0.0f64; n];
+        let mut conds: Vec<[f64; MAX_K]> = Vec::with_capacity(n);
+        let mut rows = fixed_rows + n;
+        let mut expected = fixed_expected + n as f64;
         for (si, ask) in slots.iter().enumerate() {
             let cap = ask.avail.min(self.max_k);
+            caps[si] = cap;
+            let active = ask.rates.active(&self.code_global, &self.tool_global);
+            let mut ps = [0.0f64; MAX_K];
+            for (j, slot_p) in ps.iter_mut().enumerate().take(cap) {
+                *slot_p = cond_at(ask.cond, active, j);
+            }
+            conds.push(ps);
             if cap == 0 {
                 continue;
             }
-            let active = ask.rates.active(&self.code_global, &self.tool_global);
-            let p0 = cond_at(ask.cond, active, 0);
-            let mut surv = p0;
-            if ask.cond.is_some() {
-                rest.push((p0, si, 0));
+            let p0 = ps[0];
+            if ask.cond.is_some() && (n == 1 || p0 < 0.25) {
+                next_surv[si] = p0;
             } else {
                 ks[si] = 1;
-                base_drafts += 1;
-                base_gain += p0;
-            }
-            for j in 1..cap {
-                surv *= cond_at(ask.cond, active, j);
-                rest.push((surv, si, j));
+                rows += 1;
+                expected += p0;
+                next_surv[si] = if cap > 1 { p0 * ps[1] } else { 0.0 };
             }
         }
-        rest.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-        let base_rows = fixed_rows + n + base_drafts;
-        let base_tok = fixed_expected + n as f64;
-        let mut best_b = 0usize;
-        let mut best_rows = base_rows;
-        let mut best_score = (base_tok + base_gain) / self.cost.cost(base_rows);
-        let mut cur_b: Option<usize> = (base_rows == self.last_rows).then_some(0);
+        let mut best_ks = ks.clone();
+        let mut best_rows = rows;
+        let mut best_score = expected / self.cost.cost(rows);
+        let mut cur_ks: Option<Vec<usize>> = (rows == self.last_rows).then(|| ks.clone());
         let mut cur_score = best_score;
-        let mut gained = base_gain;
-        let total_rest = rest.len();
-        for (idx, &(surv, _, _)) in rest.iter().enumerate() {
-            let b = idx + 1;
-            gained += surv;
-            let rows = base_rows + b;
-            if b < total_rest && !compact_row(rows) {
+        let rem_total: usize = (0..n).map(|i| caps[i].saturating_sub(ks[i])).sum();
+        for step in 1..=rem_total {
+            let mut pick = None;
+            let mut best_gain = -1.0f64;
+            for i in 0..n {
+                if ks[i] >= caps[i] {
+                    continue;
+                }
+                if next_surv[i] > best_gain {
+                    best_gain = next_surv[i];
+                    pick = Some(i);
+                }
+            }
+            let Some(si) = pick else {
+                break;
+            };
+            expected += next_surv[si];
+            ks[si] += 1;
+            let k = ks[si];
+            next_surv[si] = if k < caps[si] {
+                next_surv[si] * conds[si][k]
+            } else {
+                0.0
+            };
+            rows += 1;
+            if step < rem_total && !compact_row(rows) {
                 continue;
             }
-            let score = (base_tok + gained) / self.cost.cost(rows);
+            let score = expected / self.cost.cost(rows);
             if rows == self.last_rows {
-                cur_b = Some(b);
+                cur_ks = Some(ks.clone());
                 cur_score = score;
             }
             if score > best_score * (1.0 + 1e-9) {
                 best_score = score;
-                best_b = b;
+                best_ks.clone_from(&ks);
                 best_rows = rows;
             }
         }
-        let chosen_b = if fixed_rows == 0
-            && let Some(cb) = cur_b
+        if fixed_rows == 0
+            && let Some(ck) = cur_ks
             && best_score <= cur_score * (1.0 + MARGIN)
         {
-            cb
-        } else {
-            if fixed_rows == 0 {
-                self.last_rows = best_rows;
-            }
-            best_b
-        };
-        for &(_, si, _) in &rest[..chosen_b] {
-            ks[si] += 1;
+            return ck;
         }
-        ks
+        if fixed_rows == 0 {
+            self.last_rows = best_rows;
+        }
+        best_ks
     }
 
     /// Expected tokens committed by one slot verifying `k` drafts.
