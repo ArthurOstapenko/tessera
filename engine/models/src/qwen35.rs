@@ -9,7 +9,7 @@ use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Mask, Model, Norm,
-    Pairs, PathSeg, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick, step_ports,
+    Pairs, PathSeg, Port, Role, Taps, Tensor, TensorType, Vector, Weights, pick, step_ports_with,
     tokens,
 };
 
@@ -89,27 +89,21 @@ impl Config {
             k.fix(&at.under(ROPE_PARAMETERS), key, json!("default"));
         }
         let sizes = sizes(k, &at);
-        let layers = mixing(k, sizes[2]);
-        let rotary = rotary(k, sizes[4]);
-        let linear = Recurrent::read(k, &at);
         Self {
             stack: Stack::sized(sizes, max_seqs, max_context),
             kv_heads: k.read(&at, KV_HEADS),
-            rotary,
+            rotary: rotary(k, sizes[4]),
             rope_theta: rope_or(k, ROPE_THETA, 1e4),
             eps: k.read(&at, EPS),
-            linear,
-            layers,
+            linear: Recurrent::read(k, &at),
+            layers: mixing(k, sizes[2]),
             tied: k.read_or(&at, TIED, false),
         }
     }
 
     pub fn dims(&self) -> Vec<Dim> {
         let (width, l) = (self.stack.head_dim, &self.linear);
-        assert!(
-            self.rotary <= width && self.rotary.is_multiple_of(2),
-            "rotary width"
-        );
+        assert!(self.rotary <= width && self.rotary.is_multiple_of(2));
         let mut own = vec![
             (KvHeads, self.kv_heads),
             (KEY_HEADS, l.key_heads),
@@ -125,7 +119,6 @@ impl Config {
         self.stack.dims(&own)
     }
 
-    /// Whether only part of each full-attention head rotates.
     fn partial(&self) -> bool {
         self.rotary < self.stack.head_dim
     }
@@ -184,11 +177,8 @@ impl Full {
         let last = both.ty().rank() as u32 - 1;
         let q = norm(&both.slice(last, 0u64, HeadDim), &self.q_norm, c.eps);
         let gate = both.slice(last, HeadDim, HeadDim).act(Act::Sigmoid);
-        let k = norm(
-            &heads.split(h.matmul(&self.k), KvHeads, HeadDim),
-            &self.k_norm,
-            c.eps,
-        );
+        let k = heads.split(h.matmul(&self.k), KvHeads, HeadDim);
+        let k = norm(&k, &self.k_norm, c.eps);
         let v = heads.split(h.matmul(&self.v), KvHeads, HeadDim);
         let (q, k) = (heads.rotate(q), heads.rotate(k));
         let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
@@ -207,22 +197,16 @@ impl Full {
 /// The gated delta rule over a causal filter.
 #[derive(Weights)]
 pub struct DeltaNet {
-    /// Queries through the causal filter.
     #[shape(Hidden, KEY_HEADS * KEY_DIM)]
     pub q: Linear,
-    /// Keys through the causal filter.
     #[shape(Hidden, KEY_HEADS * KEY_DIM)]
     pub k: Linear,
-    /// Values through the causal filter.
     #[shape(Hidden, VALUE_HEADS * VALUE_DIM)]
     pub v: Linear,
-    /// The output gate.
     #[shape(Hidden, VALUE_HEADS * VALUE_DIM)]
     pub z: Linear,
-    /// Write rates, before the sigmoid.
     #[shape(Hidden, VALUE_HEADS)]
     pub b: Linear,
-    /// Decays, before the bias and softplus.
     #[shape(Hidden, VALUE_HEADS)]
     pub a: Linear,
     #[shape(KEY_HEADS * KEY_DIM, WINDOW)]
@@ -233,7 +217,6 @@ pub struct DeltaNet {
     pub conv_v: Taps,
     #[shape(VALUE_HEADS)]
     pub dt_bias: Vector,
-    /// The log of each value head's decay speed.
     #[shape(VALUE_HEADS)]
     pub a_log: Vector,
     #[shape(VALUE_DIM)]
@@ -244,9 +227,8 @@ pub struct DeltaNet {
 
 /// Allocates kept conv and recurrence states for one `DeltaNet`.
 pub(crate) fn kept_linear(m: &Model) -> ([Kept; 3], Kept) {
-    let keys = KEY_HEADS * KEY_DIM;
-    let values = VALUE_HEADS * VALUE_DIM;
-    let conv_st = |w: DimExpr| {
+    let (keys, values) = (KEY_HEADS * KEY_DIM, VALUE_HEADS * VALUE_DIM);
+    let conv_st = |w| {
         m.kept(TensorType::new(
             vec![Seqs.into(), GDN_HIST.into(), w],
             DType::F32,
@@ -254,12 +236,7 @@ pub(crate) fn kept_linear(m: &Model) -> ([Kept; 3], Kept) {
     };
     let conv = [conv_st(keys.clone()), conv_st(keys), conv_st(values)];
     let state = m.kept(TensorType::new(
-        vec![
-            Seqs.into(),
-            VALUE_HEADS.into(),
-            KEY_DIM.into(),
-            VALUE_DIM.into(),
-        ],
+        [Seqs, VALUE_HEADS, KEY_DIM, VALUE_DIM],
         DType::F32,
     ));
     (conv, state)
@@ -268,7 +245,7 @@ pub(crate) fn kept_linear(m: &Model) -> ([Kept; 3], Kept) {
 impl DeltaNet {
     /// Normed rows `h` `[Seqs, Context, Hidden]`.
     pub fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor {
-        self.apply_step(m, c, h, None)
+        self.apply_gated(m, &c.linear, c.eps, Act::Silu, h, None)
     }
 
     /// Whole-sequence or ragged-step gated delta rule.
@@ -309,36 +286,27 @@ impl DeltaNet {
             .reshape(shape(&pair))
         };
         let key = [KEY_HEADS.into(), KEY_DIM.into()];
+        let val = [VALUE_HEADS.into(), VALUE_DIM.into()];
         let q = filter(&self.q, &self.conv_q, 0, key.clone());
         let k = filter(&self.k, &self.conv_k, 1, key);
-        let v = filter(
-            &self.v,
-            &self.conv_v,
-            2,
-            [VALUE_HEADS.into(), VALUE_DIM.into()],
-        );
+        let v = filter(&self.v, &self.conv_v, 2, val.clone());
         // Unit rows: rms over the width, eps per element.
         let width = linear.key_dim as f32;
-        let (q, k) = (
-            q.rms(L2_EPS / width),
-            k.rms(L2_EPS / width).scale(width.sqrt().recip()),
-        );
-        let decay = h
+        let q = q.rms(L2_EPS / width);
+        let k = k.rms(L2_EPS / width).scale(width.sqrt().recip());
+        let a_sp = h
             .matmul(&self.a)
             .add_vector(&self.dt_bias)
             .act(Act::Softplus);
-        let decay = decay.mul(&self.a_log.stored().act(Act::Exp)).scale(-1.0);
+        let decay = a_sp.mul(&self.a_log.stored().act(Act::Exp)).scale(-1.0);
         let rate = h.matmul(&self.b).act(Act::Sigmoid);
-        // The query's unit scale and the rule's root fold together.
         let out = match step {
             Some((_, delta_st, ids)) => {
                 m.delta_rows(width.recip(), delta_st, [&q, &k, &v], [&decay, &rate], ids)
             }
             None => m.delta(width.recip(), [&q, &k, &v], [&decay, &rate]),
         };
-        let z = h
-            .matmul(&self.z)
-            .reshape(shape(&[VALUE_HEADS.into(), VALUE_DIM.into()]));
+        let z = h.matmul(&self.z).reshape(shape(&val));
         let gated = out.rms_norm(&self.norm, eps).mul(&z.act(gate));
         gated
             .reshape(shape(&[VALUE_HEADS * VALUE_DIM]))
@@ -372,12 +340,16 @@ pub(crate) fn mixing(k: &mut Keys, layers: u64) -> Vec<Mixing> {
     let at = At::text_or_top();
     let types = k.read_or(&at, LAYER_TYPES, Vec::new());
     if types.is_empty() {
-        let every: u64 = k.read_or(&at, "full_attention_interval", 4);
-        let kind = |l: u64| match (l + 1).is_multiple_of(every.max(1)) {
-            true => Mixing::Full,
-            false => Mixing::Linear,
-        };
-        return (0..layers).map(kind).collect();
+        let every: u64 = k.read_or(&at, "full_attention_interval", 4).max(1);
+        return (0..layers)
+            .map(|l| {
+                if (l + 1).is_multiple_of(every) {
+                    Mixing::Full
+                } else {
+                    Mixing::Linear
+                }
+            })
+            .collect();
     }
     let mut out = Vec::new();
     for t in &types {
@@ -429,22 +401,25 @@ pub struct Qwen35 {
     pub head: Option<Embed>,
 }
 
+fn declare_body(m: &Model, c: &Config) -> (Vec<Layer>, Option<Embed>) {
+    let mut layers = Vec::with_capacity(c.layers.len());
+    for (i, kind) in c.layers.iter().enumerate() {
+        let mut path = vec![PathSeg::Field("layers".into()), PathSeg::Index(i as u32)];
+        let common = Common::declare(m, &mut path, &[]);
+        let mixer = match kind {
+            Mixing::Linear => Mixer::Linear(Box::new(part(m, &mut path, "linear", &[]))),
+            Mixing::Full => Mixer::Full(Box::new(part(m, &mut path, "attn", &[]))),
+        };
+        layers.push(Layer { common, mixer });
+    }
+    let head = (!c.tied).then(|| part(m, &mut Vec::new(), "head", &[Vocab.into(), Hidden.into()]));
+    (layers, head)
+}
+
 impl Qwen35 {
     /// Every weight `c` names, each layer as its mixer needs.
     pub fn declare(m: &Model, c: &Config) -> Self {
-        let ends: Ends = tessera_trace::declare(m);
-        let mut layers = Vec::new();
-        for (i, kind) in c.layers.iter().enumerate() {
-            let mut path = vec![PathSeg::Field("layers".into()), PathSeg::Index(i as u32)];
-            let common = Common::declare(m, &mut path, &[]);
-            let mixer = match kind {
-                Mixing::Linear => Mixer::Linear(Box::new(part(m, &mut path, "linear", &[]))),
-                Mixing::Full => Mixer::Full(Box::new(part(m, &mut path, "attn", &[]))),
-            };
-            layers.push(Layer { common, mixer });
-        }
-        let shape = [Vocab.into(), Hidden.into()];
-        let head = (!c.tied).then(|| part(m, &mut Vec::new(), "head", &shape));
+        let (ends, (layers, head)) = (tessera_trace::declare(m), declare_body(m, c));
         Self { ends, layers, head }
     }
 }
@@ -466,34 +441,38 @@ pub fn forward(m: &Model, c: &Config, w: &Qwen35, tokens: &Tensor, positions: &T
 
 /// Each row's state after the final norm, before the head.
 pub fn hidden(m: &Model, c: &Config, w: &Qwen35, tokens: &Tensor, positions: &Tensor) -> Tensor {
-    hidden_step(m, c, w, tokens, positions, None)
+    let x = m.embed(tokens, &w.ends.embed);
+    hidden_from(m, c, &w.layers, &w.ends.norm, x, positions, None)
 }
 
-fn hidden_step(
+fn hidden_from(
     m: &Model,
     c: &Config,
-    w: &Qwen35,
-    tokens: &Tensor,
+    layers: &[Layer],
+    final_norm: &Vector,
+    mut x: Tensor,
     positions: &Tensor,
     step: Option<(&Tensor, &[LayerCache])>,
 ) -> Tensor {
-    let mut x = m.embed(tokens, &w.ends.embed);
-    for (i, l) in w.layers.iter().enumerate() {
+    for (i, l) in layers.iter().enumerate() {
         let [out] = m.composite(Composite::Layer, || {
             let h = norm(&x, &l.common.ln1, c.eps);
-            let mixed = match (&l.mixer, step.map(|(slots, c)| (slots, &c[i]))) {
-                (Mixer::Linear(net), Some((sl, LayerCache::Linear { conv, state }))) => net
-                    .apply_step(
-                        m,
-                        c,
-                        &h,
-                        Some(([&conv[0], &conv[1], &conv[2]], state, [sl, positions])),
-                    ),
+            let mixed = match (&l.mixer, step.map(|(sl, c)| (sl, &c[i]))) {
+                (
+                    Mixer::Linear(net),
+                    Some((
+                        sl,
+                        LayerCache::Linear {
+                            conv: [q, k, v],
+                            state,
+                        },
+                    )),
+                ) => net.apply_step(m, c, &h, Some(([q, k, v], state, [sl, positions]))),
                 (Mixer::Linear(net), None) => net.apply(m, c, &h),
-                (Mixer::Full(attn), Some((sl, LayerCache::Full { k, v }))) => {
-                    attn.apply_step(m, c, &h, positions, Some((k, v, sl)))
+                (Mixer::Full(a), Some((sl, LayerCache::Full { k, v }))) => {
+                    a.apply_step(m, c, &h, positions, Some((k, v, sl)))
                 }
-                (Mixer::Full(attn), None) => attn.apply(m, c, &h, positions),
+                (Mixer::Full(a), None) => a.apply(m, c, &h, positions),
                 _ => unreachable!("layer cache matches mixer"),
             };
             let x = x.add(&mixed);
@@ -503,7 +482,7 @@ fn hidden_step(
         });
         x = out;
     }
-    norm(&x, &w.ends.norm, c.eps)
+    norm(&x, final_norm, c.eps)
 }
 
 /// A delta rule layer, then full attention, heads in pairs.
@@ -541,15 +520,43 @@ pub fn program(c: &Config) -> Graph {
 
 /// Step entry with kept GDN and KV states.
 pub fn stepper(c: &Config) -> Graph {
+    stepper_of(c, false)
+}
+
+/// Step entry reading untied embeddings from host `Role::Ple`.
+pub fn stepper_host_embed(c: &Config) -> Graph {
+    assert!(!c.tied, "host embed requires untied lm_head");
+    stepper_of(c, true)
+}
+
+fn stepper_of(c: &Config, host_embed: bool) -> Graph {
     let mut dims = c.dims();
-    dims.push(Dim {
-        name: Rows,
-        size: Size::Bounded(c.stack.max_context),
-    });
+    dims.push(Dim::bounded(Rows, c.stack.max_context));
     let m = Model::new(dims);
-    let w = Qwen35::declare(&m, c);
-    let masked = c.stack.steps == Steps::Masked;
-    let ([tokens, positions, slots], allowed) = step_ports(&m, masked);
+    let (embed_w, norm_w, layers, head) = if host_embed {
+        let (layers, head) = declare_body(&m, c);
+        (
+            None,
+            part(&m, &mut Vec::new(), "norm", &[Hidden.into()]),
+            layers,
+            head,
+        )
+    } else {
+        let w = Qwen35::declare(&m, c);
+        (Some(w.ends.embed), w.ends.norm, w.layers, w.head)
+    };
+    let ple = host_embed.then(|| Port {
+        role: Role::Ple,
+        ty: TensorType::new([Rows, Hidden], DType::F32),
+    });
+    let ([tokens, pos, slots], ple_in, allowed) =
+        step_ports_with(&m, c.stack.steps == Steps::Masked, ple);
+    let kv = || {
+        m.kept(TensorType::new(
+            kept_rows([KvHeads.into(), HeadDim.into()]),
+            DType::F32,
+        ))
+    };
     let mut caches = Vec::with_capacity(c.layers.len());
     for kind in &c.layers {
         caches.push(match kind {
@@ -557,21 +564,14 @@ pub fn stepper(c: &Config) -> Graph {
                 let (conv, state) = kept_linear(&m);
                 LayerCache::Linear { conv, state }
             }
-            Mixing::Full => LayerCache::Full {
-                k: m.kept(TensorType::new(
-                    kept_rows([KvHeads.into(), HeadDim.into()]),
-                    DType::F32,
-                )),
-                v: m.kept(TensorType::new(
-                    kept_rows([KvHeads.into(), HeadDim.into()]),
-                    DType::F32,
-                )),
-            },
+            Mixing::Full => LayerCache::Full { k: kv(), v: kv() },
         });
     }
+    let x = ple_in.unwrap_or_else(|| m.embed(&tokens, embed_w.as_ref().expect("embed")));
+    let head_w = head.as_ref().or(embed_w.as_ref()).expect("head");
     let [logits] = m.composite(Composite::Model, || {
-        let h = hidden_step(&m, c, &w, &tokens, &positions, Some((&slots, &caches)));
-        [h.unembed(w.head.as_ref().unwrap_or(&w.ends.embed))]
+        let h = hidden_from(&m, c, &layers, &norm_w, x, &pos, Some((&slots, &caches)));
+        [h.unembed(head_w)]
     });
     pick(&m, &logits, allowed.as_ref(), None)
 }

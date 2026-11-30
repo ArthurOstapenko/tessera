@@ -6,17 +6,86 @@ use crate::parts::{Cut, Part, from_offer};
 use crate::{Overrides, Stream, Weights, numbered, pins};
 use std::error::Error;
 use std::path::Path;
-use tessera_checkpoint::Offer;
-use tessera_engine::qwen35::{Config, program, stepper};
-use tessera_engine::{Graph, Pins, Weight};
+use tessera_checkpoint::{Offer, Shards, exlr8};
+use tessera_engine::qwen35::{Config, program, stepper, stepper_host_embed};
+use tessera_engine::{Graph, Pins, PleConfig, PleRowFormat, Weight};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 /// The Hugging Face class of a Qwen3.5 directory.
 const CLASS: &str = "Qwen3_5ForConditionalGeneration";
 
+/// Checkpoint stems for host-backed token embeddings.
+const EMBED_STEMS: &[&str] = &[
+    "model.language_model.embed_tokens",
+    "model.embed_tokens",
+    "embed_tokens",
+];
+
+/// Host cache capacity in rows for token embeddings.
+const EMBED_CACHE_ROWS: usize = 8192;
+
 fn rules() -> Vec<Rule> {
     repo("qwen35").expect("the repository has Qwen3.5 rules")
+}
+
+fn direct_format(dtype: &str) -> Option<PleRowFormat> {
+    match dtype {
+        "BF16" => Some(PleRowFormat::Bf16),
+        "F32" => Some(PleRowFormat::F32),
+        _ => None,
+    }
+}
+
+pub(crate) fn host_embed_dir(
+    dir: &Path,
+    manifest: Option<&str>,
+    user: &[Rule],
+    tied: bool,
+) -> Result<Option<PleConfig>> {
+    if tied || !user.is_empty() || dir.is_file() {
+        return Ok(None);
+    }
+    if exlr8::is_release(dir) {
+        let release = exlr8::open_manifest(dir, manifest)?;
+        for stem in EMBED_STEMS {
+            let name = format!("{stem}.weight");
+            if let Some(span) = release.raw_location(&name)?
+                && span.shape.len() == 2
+                && let Some(fmt) = direct_format(&span.dtype)
+            {
+                return Ok(Some(PleConfig::direct(
+                    span.path,
+                    span.offset,
+                    fmt,
+                    span.shape[0],
+                    span.shape[1],
+                    EMBED_CACHE_ROWS,
+                )));
+            }
+        }
+        return Ok(None);
+    }
+    let shards = Shards::open(dir)?;
+    for stem in EMBED_STEMS {
+        let name = format!("{stem}.weight");
+        if let Some((path, offset, _)) = shards.location(&name)
+            && let Some(dtype) = shards.dtype(&name)
+            && let Some(fmt) = direct_format(dtype)
+            && let Some(shape) = shards.shape(&name)
+            && shape.len() == 2
+        {
+            return Ok(Some(PleConfig::direct(
+                path.to_path_buf(),
+                offset,
+                fmt,
+                shape[0],
+                shape[1],
+                EMBED_CACHE_ROWS,
+            )));
+        }
+    }
+    Ok(None)
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {
@@ -25,7 +94,10 @@ fn step(_: &Arch, ask: &Ask) -> Result<Built> {
     }
     let mut c = config(ask.dir, ask.sizes, ask.overrides)?;
     c.stack.steps = ask.steps;
-    let graph = stepper(&c);
+    let graph = match host_embed_dir(ask.dir, ask.manifest, ask.user, c.tied)? {
+        Some(_) => stepper_host_embed(&c),
+        None => stepper(&c),
+    };
     let (offer, rules) = (crate::offer(ask.dir, ask.manifest)?, rules());
     let pins = pins(&graph, &*offer, c.stack.layers, &[&rules])?;
     let text = Text {
@@ -35,6 +107,11 @@ fn step(_: &Arch, ask: &Ask) -> Result<Built> {
         rules,
     };
     Ok((graph, Weights::Streamed(Box::new(text)), pins))
+}
+
+fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>> {
+    let c = config(ask.dir, ask.sizes, ask.overrides)?;
+    host_embed_dir(ask.dir, ask.manifest, ask.user, c.tied)
 }
 
 fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
@@ -63,6 +140,7 @@ arch!(
     step: step,
     forward: forward,
     part: part,
+    ple: ple,
 );
 
 /// The text model's logits graph, its forms and its files.

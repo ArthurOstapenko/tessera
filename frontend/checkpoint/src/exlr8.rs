@@ -27,6 +27,15 @@ enum Layout {
     Groups(Groups),
 }
 
+/// On-disk location and shape for a plain tensor.
+#[derive(Clone, Debug)]
+pub struct RawSpan {
+    pub path: PathBuf,
+    pub offset: u64,
+    pub dtype: String,
+    pub shape: Vec<usize>,
+}
+
 /// An exlr8 release, read by HF tensor name.
 pub struct Release {
     /// A directory, or a URL prefix ending in `/`.
@@ -456,6 +465,46 @@ impl Release {
     /// Whether release file `file` opens.
     fn has(&self, file: &str) -> bool {
         self.with(file, |_| Ok(())).is_ok()
+    }
+
+    /// Byte offset, dtype and shape for a plain tensor.
+    pub fn raw_location(&self, name: &str) -> Result<Option<RawSpan>, Error> {
+        let (file, local) = self.place(name);
+        let matrix = local.strip_suffix(".weight").unwrap_or(&local).to_string();
+        let opened = self.with(&file, |f| {
+            let find = |tensor: &str| {
+                let (path, offset, _) = f.location(tensor)?;
+                let dtype = f.dtype(tensor)?;
+                let shape = f.shape(tensor)?;
+                Some(RawSpan {
+                    path: path.to_path_buf(),
+                    offset,
+                    dtype: dtype.to_string(),
+                    shape: shape.to_vec(),
+                })
+            };
+            if let Some(found) = find(&local) {
+                return Ok(Some(found));
+            }
+            if let Ok(r) = record(f, &matrix) {
+                let suffix = match r.format {
+                    BF16 => Some("bf16"),
+                    FP32 => Some("fp32"),
+                    _ => None,
+                };
+                if let Some(ext) = suffix
+                    && let Some(found) = find(&format!("{matrix}.{ext}"))
+                {
+                    return Ok(Some(found));
+                }
+            }
+            Ok(None)
+        });
+        match opened {
+            Ok(found) => Ok(found),
+            Err(Error::Missing(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Packed bytes of `name`, or `range` rows `(first, count)`.

@@ -128,3 +128,27 @@ fn engram_row_scale() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn direct_token_table() {
+    let dir = tessera_testkit::scratch(&format!("{}-ple-direct", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f32_path = dir.join("embed_f32.bin");
+    let mut raw = Vec::new();
+    for tok in 0..4u32 {
+        for d in 0..3u32 {
+            raw.extend_from_slice(&((tok * 10 + d) as f32).to_le_bytes());
+        }
+    }
+    std::fs::write(&f32_path, &raw).unwrap();
+    let cfg = crate::PleConfig::direct(f32_path, 0, crate::PleRowFormat::F32, 4, 3, 8);
+    let mut store = crate::PleStore::open(cfg).unwrap();
+    let rows = [row(0, 2, 0), row(0, 0, 1), row(0, 3, 2)];
+    let got = store.fill(&rows, 4).unwrap();
+    let vals = got.floats().unwrap();
+    assert_eq!(&vals[0..3], &[20.0, 21.0, 22.0]);
+    assert_eq!(&vals[3..6], &[0.0, 1.0, 2.0]);
+    assert_eq!(&vals[6..9], &[30.0, 31.0, 32.0]);
+    assert_eq!(&vals[9..12], &[30.0, 31.0, 32.0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

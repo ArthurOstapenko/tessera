@@ -11,6 +11,8 @@ use tessera_mem::Tensor;
 /// On-disk row encoding for a PLE table.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PleRowFormat {
+    /// Unscaled little-endian F32 values (`row_dim * 4` bytes/row).
+    F32,
     /// Unscaled little-endian BF16 values (`row_dim * 2` bytes/row).
     Bf16,
     /// FP8 E4M3 values (`row_dim` bytes/row) with one global scale.
@@ -22,6 +24,7 @@ pub enum PleRowFormat {
 impl PleRowFormat {
     fn disk_bytes(self, row_dim: usize) -> usize {
         match self {
+            Self::F32 => row_dim * 4,
             Self::Bf16 => row_dim * 2,
             Self::Fp8(_) => row_dim,
             Self::Fp8RowScale { stride } => stride,
@@ -30,6 +33,7 @@ impl PleRowFormat {
 
     fn cache_bytes(self, row_dim: usize) -> usize {
         match self {
+            Self::F32 => row_dim * 4,
             Self::Bf16 => row_dim * 2,
             Self::Fp8(_) => row_dim,
             Self::Fp8RowScale { .. } => row_dim + 2,
@@ -60,23 +64,30 @@ impl PleTable {
     }
 
     fn misfit(&self, row_dim: usize) -> Option<String> {
-        let (heads, orders) = (self.heads(), self.multipliers.len().saturating_sub(1));
-        if orders == 0 {
-            return Some(format!(
-                "{} multipliers, want 2 or more",
-                self.multipliers.len()
-            ));
-        }
+        let heads = self.heads();
         if self.vocab_sizes.len() != heads {
             return Some(format!(
                 "{heads} offsets but {} vocab sizes",
                 self.vocab_sizes.len()
             ));
         }
-        if heads == 0 || !heads.is_multiple_of(orders) {
-            return Some(format!(
-                "{heads} heads do not split over {orders} n-gram orders"
-            ));
+        if self.multipliers.is_empty() {
+            if heads != 1 {
+                return Some(format!("direct table requires 1 head, got {heads}"));
+            }
+        } else {
+            let orders = self.multipliers.len().saturating_sub(1);
+            if orders == 0 {
+                return Some(format!(
+                    "{} multipliers, want 2 or more",
+                    self.multipliers.len()
+                ));
+            }
+            if heads == 0 || !heads.is_multiple_of(orders) {
+                return Some(format!(
+                    "{heads} heads do not split over {orders} n-gram orders"
+                ));
+            }
         }
         if self.vocab_sizes.iter().any(|v| *v <= 0) {
             return Some("a head has no rows".into());
@@ -114,6 +125,32 @@ impl PleConfig {
             tables: vec![table],
             pad_token,
             stop_at_eos: true,
+            row_dim,
+            cache_rows,
+        }
+    }
+
+    /// Direct token embedding table indexed by token id.
+    pub fn direct(
+        path: PathBuf,
+        data_offset: u64,
+        format: PleRowFormat,
+        vocab: usize,
+        row_dim: usize,
+        cache_rows: usize,
+    ) -> Self {
+        Self {
+            tables: vec![PleTable {
+                path,
+                data_offset,
+                format,
+                multipliers: Vec::new(),
+                offsets: vec![0],
+                vocab_sizes: vec![vocab as i64],
+                token_map: None,
+            }],
+            pad_token: 0,
+            stop_at_eos: false,
             row_dim,
             cache_rows,
         }
@@ -251,6 +288,12 @@ impl TableReader {
 
     fn hash_token(&self, history: &[i32], pad_token: i32, stop_at_eos: bool, ids: &mut [u64]) {
         let m = &self.cfg.multipliers;
+        if m.is_empty() {
+            let raw = history.last().copied().unwrap_or(pad_token);
+            let tok = self.compress(raw, pad_token);
+            ids[0] = (tok.rem_euclid(self.cfg.vocab_sizes[0]) + self.cfg.offsets[0]) as u64;
+            return;
+        }
         let per = self.cfg.heads() / (m.len() - 1);
         let (mut mix, mut ended) = (0i64, false);
         for (j, &mj) in m.iter().enumerate() {
@@ -273,6 +316,12 @@ impl TableReader {
 
     fn decode(&self, raw: &[u8], dst: &mut [f32]) {
         match self.cfg.format {
+            PleRowFormat::F32 => {
+                let (quads, _) = raw[..self.row_dim * 4].as_chunks::<4>();
+                for (o, b) in dst.iter_mut().zip(quads) {
+                    *o = f32::from_le_bytes(*b);
+                }
+            }
             PleRowFormat::Bf16 => {
                 let (pairs, _) = raw[..self.row_dim * 2].as_chunks::<2>();
                 for (o, b) in dst.iter_mut().zip(pairs) {
