@@ -1,8 +1,8 @@
 # Add a CUDA or HIP kernel file and its lowering rule.
 [task.add-device-kernel]
 steps = [
-  { do = "place", at = "engine/rules/device-rules/src/*/*.cu", like = "engine/rules/device-rules/src/attend/mod.rs" },
-  { do = "implement", with = "tessera_lower::Kernel", like = "engine/rules/device-rules/src/attend/mod.rs" },
-  { do = "register", with = "tessera_lower::rule!", like = "engine/rules/device-rules/src/attend/mod.rs" },
-  { do = "run", pkg = "tessera-device-rules", mode = "test" },
+  { do = "place", at = "engine/rules/cuda-rocm-attention/src/*/*.cu", like = "engine/rules/cuda-rocm-attention/src/attend/mod.rs" },
+  { do = "implement", with = "tessera_lower::Kernel", like = "engine/rules/cuda-rocm-attention/src/attend/mod.rs" },
+  { do = "register", with = "tessera_lower::rule!", like = "engine/rules/cuda-rocm-attention/src/attend/mod.rs" },
+  { do = "run", pkg = "tessera-cuda-rocm-attention", mode = "test" },
 ]

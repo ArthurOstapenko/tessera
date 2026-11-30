@@ -10,7 +10,7 @@ use tessera_lower::{
     Tree, knob, load_key, sites,
 };
 
-const KERNEL: &str = include_str!("rocm_decode.cu");
+const KERNEL: &str = include_str!("decode.cu");
 const WARPS: usize = 4;
 const THREADS: usize = WARPS * 32;
 const MAX_ROWS: usize = 16;
@@ -25,12 +25,12 @@ knob!("rocm_decode_sunk", "splits", 1, 32);
 
 pub fn cuda_decode_source() -> &'static str {
     static CUDA: OnceLock<&'static str> = OnceLock::new();
-    CUDA.get_or_init(|| flatten_for(Backend::Cuda, "rocm_decode.kernel", KERNEL))
+    CUDA.get_or_init(|| flatten_for(Backend::Cuda, "decode.kernel", KERNEL))
 }
 
 pub fn rocm_decode_source() -> &'static str {
     static ROCM: OnceLock<&'static str> = OnceLock::new();
-    ROCM.get_or_init(|| flatten_for(Backend::Rocm, "rocm_decode.kernel", KERNEL))
+    ROCM.get_or_init(|| flatten_for(Backend::Rocm, "decode.kernel", KERNEL))
 }
 
 fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {

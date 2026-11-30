@@ -9,6 +9,7 @@ description = "Links every lowering rule crate"
 [dependencies]
 tessera-attention = { workspace = true }
 tessera-cpu = { workspace = true }
+tessera-cuda-rocm-attention = { workspace = true }
 tessera-device-linear = { workspace = true }
 tessera-device-rules = { workspace = true }
 tessera-kernels = { workspace = true }

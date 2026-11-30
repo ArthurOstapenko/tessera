@@ -3,7 +3,7 @@
 use tessera_attention as _;
 
 mod common;
-use tessera_device_rules::{cuda_sunk_source, rocm_sunk_source};
+use tessera_cuda_rocm_attention::{cuda_sunk_source, rocm_sunk_source};
 use tessera_gpukit::{
     backend::{Backend, picked},
     platform::{Asked, Platform},

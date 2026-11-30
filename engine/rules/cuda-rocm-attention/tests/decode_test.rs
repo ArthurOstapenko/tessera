@@ -3,7 +3,7 @@
 use tessera_attention as _;
 
 mod common;
-use tessera_device_rules::{cuda_decode_source, rocm_decode_source};
+use tessera_cuda_rocm_attention::{cuda_decode_source, rocm_decode_source};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};

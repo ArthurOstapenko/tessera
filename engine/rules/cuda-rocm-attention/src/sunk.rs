@@ -1,22 +1,22 @@
 //! Native CUDA and ROCm ragged prefill attention.
 
-use crate::rocm_decode::{RaggedMeta, decode_row_cap, parse_ragged, sunk_args};
+use crate::decode::{RaggedMeta, decode_row_cap, parse_ragged, sunk_args};
 use tessera_device::{Backend, ROCM_LACKS, cuda_rule, f32_only, needs, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::{
     Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
 };
 
-const CUDA_KERNEL: &str = include_str!("cuda_sunk.cu");
-const ROCM_KERNEL: &str = include_str!("rocm_sunk.cu");
+const CUDA_KERNEL: &str = include_str!("sunk_cuda.cu");
+const ROCM_KERNEL: &str = include_str!("sunk_rocm.cu");
 const WARPS: usize = 4;
 const BQ: usize = WARPS * 16;
 const BK: usize = 32;
 const CUDA_BK: usize = 64;
 const THREADS: usize = WARPS * 32;
 
-tessera_device::device_module!(pub cuda_sunk_source = Cuda("cuda_sunk.kernel", CUDA_KERNEL));
-tessera_device::device_module!(pub rocm_sunk_source = Rocm("rocm_sunk.kernel", ROCM_KERNEL, crate::LOCAL));
+tessera_device::device_module!(pub cuda_sunk_source = Cuda("sunk_cuda.kernel", CUDA_KERNEL));
+tessera_device::device_module!(pub rocm_sunk_source = Rocm("sunk_rocm.kernel", ROCM_KERNEL, crate::LOCAL));
 
 fn sunk_entry(cuda: bool, width: usize, kv_form: &str) -> Option<&'static str> {
     match (cuda, width, kv_form) {

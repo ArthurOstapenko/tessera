@@ -53,6 +53,7 @@ tessera-kernel-macro = { path = "engine/plan/kernel-macro" }
 tessera-kernels = { path = "engine/rules/kernels" }
 tessera-kv = { path = "engine/ir/kv" }
 tessera-cpu = { path = "engine/rules/cpu" }
+tessera-cuda-rocm-attention = { path = "engine/rules/cuda-rocm-attention" }
 tessera-device = { path = "engine/rules/device" }
 tessera-device-grid = { path = "engine/rules/device-grid" }
 tessera-device-linear = { path = "engine/rules/device-linear" }
