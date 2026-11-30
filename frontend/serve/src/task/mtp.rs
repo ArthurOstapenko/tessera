@@ -258,6 +258,16 @@ fn serve_batch(
     Ok(())
 }
 
+/// Warms MTP drafter plans up to `max_rows` at startup.
+fn warm_mtp(o: &Options, mtp: &mut MtpDrafter, max_rows: usize) -> Result<(), String> {
+    if o.warm || tessera_engine::check::active() {
+        phase(&o.progress, "warm mtp", |_| {
+            mtp.warm(max_rows).map_err(|e| e.to_string())
+        })?;
+    }
+    Ok(())
+}
+
 /// Loads an MLA target and its MTP layer, then serves.
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
@@ -284,11 +294,9 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         pair.layer,
         o.slots,
     );
-    check_lowering(
-        o,
-        &mut engine,
-        Some((o.slots * (depth + 1)).min(settings.own_rows)),
-    )?;
+    let max_decode = (o.slots * (depth + 1)).min(settings.own_rows);
+    check_lowering(o, &mut engine, Some(max_decode))?;
+    warm_mtp(o, &mut drafter, max_decode)?;
     let generate = front(load, b.mode, &engine, target, &settings)?;
     if o.slots > 1 {
         return serve_batch(load, &mut engine, &mut drafter, generate, depth);
@@ -396,12 +404,10 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         engine.device(),
         o.slots,
     );
-    check_lowering(
-        o,
-        &mut engine,
-        Some((o.slots * dflash_block).min(settings.own_rows)),
-    )?;
+    let max_decode = (o.slots * dflash_block).min(settings.own_rows);
+    check_lowering(o, &mut engine, Some(max_decode))?;
     super::draft::warm_drafter(o, &engine, &mut drafter)?;
+    warm_mtp(o, &mut mtp, max_decode)?;
     let generate = front(load, b.mode, &engine, target, &settings)?;
     let d_sl = fine_conf(spec_len(
         load,

@@ -236,6 +236,47 @@ impl MtpDrafter {
         self.core.runner.take_profile()
     }
 
+    /// Warms MTP drafter plans across decode and catchup row buckets.
+    pub fn warm(&mut self, max_rows: usize) -> Result<(), Error> {
+        let cap = mtp_row_bucket(max_rows.min(self.core.context)).min(self.core.context);
+        let mut rows = Vec::new();
+        for n in 1..=4usize {
+            if n <= cap {
+                rows.push(n);
+            }
+        }
+        let mut p = 8usize;
+        while p <= cap {
+            rows.push(p);
+            p <<= 1;
+        }
+        rows.reverse();
+        let mut want_list = vec![Wants::NONE, self.wants()];
+        if let Some((w, _)) = self.wants_conf() {
+            want_list.push(w);
+        }
+        for filled in rows {
+            let sizes = [
+                (Seqs, self.core.slots as u64),
+                (Rows, filled as u64),
+                (Context, context_bucket(filled, self.core.context)),
+                (Segments, 1),
+            ];
+            for &wants in &want_list {
+                let (plan, _) = self.core.plans.wanting(
+                    &self.core.graph,
+                    0,
+                    wants,
+                    &sizes,
+                    &[Context, Segments],
+                    &self.core.device,
+                )?;
+                self.core.runner.replan(plan)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn wants(&self) -> Wants {
         if self.has_head {
             Wants::roles(&self.core.graph, 0, &[Role::Tokens, Role::Taps])
