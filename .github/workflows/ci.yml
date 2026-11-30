@@ -739,3 +739,9 @@ jobs:
       # tiers job above.
       - if: github.event_name == 'pull_request'
         uses: ./.github/actions/tier-gate
+      # Shows the cause of a failed job here, as a cancelled merge group
+      # hides it.
+      - if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/scripts/run-failures.sh
