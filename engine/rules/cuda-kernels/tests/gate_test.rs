@@ -1,6 +1,9 @@
 //! Selection and GPU parity tests for `rocm_gate` and `cuda_gate`.
 
-use tessera_cuda_rocm_kernels::{cuda_gate_source, rocm_gate_source};
+use tessera_cuda_kernels as _;
+use tessera_rocm_kernels as _;
+
+use tessera_device::module_text;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{self, Hidden, Rows};
@@ -8,6 +11,7 @@ use tessera_graph::{Act, DType, Dim, EntryKind, Graph, PathSeg, Port, Role, Tens
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::module::module;
 use tessera_lower::{Compute, Device, Limits, Pins, Settings, Shape, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -15,6 +19,21 @@ use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Linear, Model, Norm, Weights};
 
 const SLOTS: DimName = DimName::named("Slots");
+
+/// Knobs to run, with the threads of a group.
+const TUNES: [(&[&str], usize); 3] = [
+    (&[], 256),
+    (&["gate:warps=16", "gate:regs=3"], 512),
+    (&["gate:warps=3", "gate:regs=1"], 96),
+];
+
+fn tuned(dev: &Device, knobs: &[&str]) -> Device {
+    let mut dev = dev.clone();
+    for knob in knobs {
+        dev.knobs.parse(knob).unwrap();
+    }
+    dev
+}
 
 fn rms_concat_graph(width: u64, slots: u64, q: u64) -> Graph {
     let mut dims = vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)];
@@ -74,7 +93,7 @@ fn gate_graph(width: u64, mode: u8, with_norm: bool) -> Graph {
 
 #[test]
 fn rocm_gate_entries() {
-    let src = rocm_gate_source();
+    let src = module_text(module("kernels/gate", tessera_lower::Backend::Rocm).unwrap());
     for entry in ["rocm_rms_concat_k", "rocm_gate_norm_k", "rocm_gate_blend_k"] {
         assert!(src.contains(entry), "missing {entry}");
     }
@@ -155,6 +174,12 @@ fn rocm_gate_parity() {
     let Some((settings, dev)) = live_device(Backend::Rocm) else {
         return;
     };
+    for (knobs, threads) in TUNES {
+        gate_parity(&settings, &tuned(&dev, knobs), threads);
+    }
+}
+
+fn gate_parity(settings: &Settings, dev: &Device, threads: usize) {
     let dev_bf16 = dev.clone().pinned(Pins::all(BF16_FORM));
     let mut rng = Noise(5151);
 
@@ -169,9 +194,11 @@ fn rocm_gate_parity() {
         (2, 5120, 0, 0),
     ] {
         let g = rms_concat_graph(width as u64, slots as u64, q as u64);
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], dev).unwrap();
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), "rocm_rms_concat");
+        let shape = plan.steps[0].launches()[0].shape;
+        assert!(matches!(shape, Shape::Grid { threads: t, .. } if t == threads));
         let second = if slots > 0 {
             draw(vec![rows, slots, width], &mut rng)
         } else {
@@ -179,13 +206,13 @@ fn rocm_gate_parity() {
         };
         let inputs = vec![draw(vec![rows, width], &mut rng), second];
         let want = run(&g, &[], 0, &inputs).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
+        let mut runner = open(plan, settings).unwrap();
         let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
         let got = runner.run(&views).unwrap();
         let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
         assert!(
             diff < 1e-5,
-            "rms_concat w={width} slots={slots} diff={diff}"
+            "{threads} rms_concat w={width} slots={slots} diff={diff}"
         );
     }
 
@@ -198,7 +225,7 @@ fn rocm_gate_parity() {
         (4, 256, 2, false, false),
     ] {
         let g = gate_graph(width as u64, mode, norm);
-        let d = if bf16 { &dev_bf16 } else { &dev };
+        let d = if bf16 { &dev_bf16 } else { dev };
         let plan = lower(&g, 0, &[(Rows, rows as u64)], d).unwrap();
         assert_eq!(plan.steps.len(), 1);
         let n_in = if mode == 0 { 3 } else { 4 };
@@ -212,7 +239,7 @@ fn rocm_gate_parity() {
             vec![]
         };
         let want = run(&g, &weights, 0, &inputs).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
+        let mut runner = open(plan, settings).unwrap();
         for (i, w) in weights.iter().enumerate() {
             runner.load(i as u32, w.view()).unwrap();
         }
@@ -221,7 +248,7 @@ fn rocm_gate_parity() {
         let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
         assert!(
             diff < 2e-5,
-            "gate w={width} mode={mode} norm={norm} bf16={bf16} diff={diff}"
+            "{threads} gate w={width} mode={mode} norm={norm} bf16={bf16} diff={diff}"
         );
     }
 }
@@ -326,9 +353,25 @@ fn cuda_plat(arch: &str, name: &str, group_kb: usize, units: usize, bw_gbs: f64)
     })
 }
 
+/// The plan has no fused gate.
+fn skips(g: &Graph, rows: u64, dev: &Device, why: &str) {
+    match lower(g, 0, &[(Rows, rows)], dev) {
+        Ok(plan) => assert!(
+            plan.steps
+                .iter()
+                .all(|s| s.kernel.name() != "cuda_gate_mm_norm"),
+            "{why} rows={rows} must not select cuda_gate_mm_norm"
+        ),
+        Err(e) => assert!(
+            format!("{e:?}").contains("Matmul"),
+            "{why} rows={rows} should fall through, got {e:?}"
+        ),
+    }
+}
+
 #[test]
 fn cuda_gate_mm_parity() {
-    let src = cuda_gate_source();
+    let src = module_text(module("kernels/gate_mm", tessera_lower::Backend::Cuda).unwrap());
     for entry in [
         "cuda_gate_mm_norm_r8_32_k",
         "cuda_gate_mm_norm_r8_64_k",
@@ -367,24 +410,12 @@ fn cuda_gate_mm_parity() {
         .pinned(pins_bf16.clone());
     for dev_lose in [&dev_bf16, &dev_sm120] {
         for rows in [64u64, 128, 512, 1024] {
-            match lower(
+            skips(
                 &gate_mm_norm_graph(2304, 64, 0, 0),
-                0,
-                &[(Rows, rows)],
+                rows,
                 dev_lose,
-            ) {
-                Ok(plan_lose) => assert!(
-                    plan_lose
-                        .steps
-                        .iter()
-                        .all(|s| s.kernel.name() != "cuda_gate_mm_norm"),
-                    "rows={rows} must not select cuda_gate_mm_norm"
-                ),
-                Err(e) => assert!(
-                    format!("{e:?}").contains("Matmul"),
-                    "rows={rows} should fall through, got {e:?}"
-                ),
-            }
+                "few rows",
+            );
         }
     }
 
@@ -392,24 +423,12 @@ fn cuda_gate_mm_parity() {
     let dev_f32_compute = Device::guess(&Settings::default())
         .on(plat_sm121)
         .pinned(pins_bf16.clone());
-    match lower(
+    skips(
         &gate_mm_norm_graph(256, 64, 0, 0),
-        0,
-        &[(Rows, 2048)],
+        2048,
         &dev_f32_compute,
-    ) {
-        Ok(plan_f32) => assert!(
-            plan_f32
-                .steps
-                .iter()
-                .all(|s| s.kernel.name() != "cuda_gate_mm_norm"),
-            "Compute::F32 must not select cuda_gate_mm_norm"
-        ),
-        Err(e) => assert!(
-            format!("{e:?}").contains("Matmul"),
-            "Compute::F32 should fall through, got {e:?}"
-        ),
-    }
+        "f32 compute",
+    );
 
     // Pre-Ampere GPUs without bf16_tile fall back cleanly.
     let plat_sm75 = cuda_plat("sm_75", "NVIDIA T4", 48, 40, 300.0);
@@ -417,33 +436,19 @@ fn cuda_gate_mm_parity() {
         .on(plat_sm75)
         .with_compute(Compute::Bf16)
         .pinned(pins_bf16.clone());
-    match lower(
-        &gate_mm_norm_graph(256, 64, 4, 2),
-        0,
-        &[(Rows, 2048)],
-        &dev_sm75,
-    ) {
-        Ok(plan_sm75) => assert!(
-            plan_sm75
-                .steps
-                .iter()
-                .all(|s| s.kernel.name() != "cuda_gate_mm_norm"),
-            "sm_75 must not select cuda_gate_mm_norm"
-        ),
-        Err(e) => assert!(
-            format!("{e:?}").contains("Matmul"),
-            "sm_75 should fall through to matmul lowering, got {e:?}"
-        ),
-    }
+    skips(&gate_mm_norm_graph(256, 64, 4, 2), 2048, &dev_sm75, "sm_75");
 
-    let Some((settings, live_base)) = live_device(Backend::Cuda) else {
-        return;
-    };
-    let live_bf16 = live_base
-        .clone()
-        .with_compute(Compute::Bf16)
-        .pinned(pins_bf16);
-    let live_f32_norm = live_base.with_compute(Compute::Bf16).pinned(pins_f32_norm);
+    if let Some((settings, live)) = live_device(Backend::Cuda) {
+        let live = live.with_compute(Compute::Bf16);
+        gate_mm_live(
+            &settings,
+            &live.clone().pinned(pins_bf16),
+            &live.pinned(pins_f32_norm),
+        );
+    }
+}
+
+fn gate_mm_live(settings: &Settings, live_bf16: &Device, live_f32_norm: &Device) {
     let mut rng = Noise(9191);
     let draw = |shape: Vec<usize>, r: &mut Noise| -> Tensor {
         let n: usize = shape.iter().product();
@@ -459,7 +464,7 @@ fn cuda_gate_mm_parity() {
         (2054, 256, 128, 0, 0, false),
     ] {
         let g = gate_mm_norm_graph(width as u64, rank as u64, slots as u64, q as u64);
-        let d = if w_bf16 { &live_bf16 } else { &live_f32_norm };
+        let d = if w_bf16 { live_bf16 } else { live_f32_norm };
         let plan = gate_mm_plan(&g, rows as u64, rank as u64, d);
         let msg_in = if slots > 0 {
             draw(vec![rows, slots, width], &mut rng)
@@ -480,7 +485,7 @@ fn cuda_gate_mm_parity() {
             ),
         ];
         let want = run(&g, &weights, 0, &inputs).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
+        let mut runner = open(plan, settings).unwrap();
         for (i, w) in weights.iter().enumerate() {
             runner.load(i as u32, w.view()).unwrap();
         }
