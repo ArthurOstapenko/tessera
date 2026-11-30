@@ -15,6 +15,7 @@ const BK: usize = 32;
 const CUDA_BK: usize = 64;
 const THREADS: usize = WARPS * 32;
 const MIN_ROWS: usize = 16;
+const CUDA_MIN_ROWS: usize = 65;
 
 tessera_device::device_module!(pub cuda_sunk_source = Cuda("cuda_sunk.kernel", CUDA_KERNEL));
 tessera_device::device_module!(pub rocm_sunk_source = Rocm("rocm_sunk.kernel", ROCM_KERNEL, crate::LOCAL));
@@ -159,8 +160,9 @@ fn check_sunk_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>, S
         Err(e) => return Some(Err(e)),
     };
     let rows_n = m.rows.most();
-    if rows_n < MIN_ROWS {
-        return Some(Err(format!("rows {rows_n} below {MIN_ROWS}")));
+    let min_rows = if cuda { CUDA_MIN_ROWS } else { MIN_ROWS };
+    if rows_n < min_rows {
+        return Some(Err(format!("rows {rows_n} below {min_rows}")));
     }
     let Some(entry) = sunk_entry(cuda, m.width, m.kv_form.name()) else {
         return Some(Err(format!(

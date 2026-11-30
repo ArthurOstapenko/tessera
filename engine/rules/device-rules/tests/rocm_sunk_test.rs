@@ -215,6 +215,7 @@ fn run_sunk_parity(
     let mut rng = Noise(4242);
 
     // (rows, ctx, heads, kv_heads, dim, mask, rel_win, fused_rel, mixed_slots)
+    let off = if backend == Backend::Cuda { 48 } else { 0 };
     let cases = [
         (
             80usize,
@@ -228,9 +229,9 @@ fn run_sunk_parity(
             false,
         ),
         (130, 256, 24, 8, 128, Mask::Back(63), 1024, true, false),
-        (48, 128, 24, 8, 128, Mask::Causal, 128, true, true),
-        (36, 128, 12, 4, 64, Mask::Back(31), 64, false, true),
-        (20, 64, 8, 2, 128, Mask::Causal, 0, false, false),
+        (48 + off, 128, 24, 8, 128, Mask::Causal, 128, true, true),
+        (36 + off, 128, 12, 4, 64, Mask::Back(31), 64, false, true),
+        (20 + off, 128, 8, 2, 128, Mask::Causal, 0, false, false),
     ];
     for (rows, ctx, heads, kv_heads, dim, mask, rel_win, fused_rel, mixed) in cases {
         let g = sunk_graph(
@@ -285,25 +286,29 @@ fn run_sunk_parity(
 
     // Kept KV prefill parity on Ring (SWA) and Causal layouts.
     let kept_sunk = backend == Backend::Cuda;
+    let krows = if kept_sunk { 72usize } else { 40usize };
+    let kctx = if kept_sunk { 160u64 } else { 128u64 };
     for &(kv_form, k_cos, k_diff) in kept_forms {
         let kdev = dev.clone().pinned(Pins::default().kept(kv_form));
         for mask in [Mask::Back(31), Mask::Causal] {
-            let gk = common::kept_graph_sunk(mask, 128, 64, kept_sunk);
-            let plan = lower(&gk, 0, &[(Context, 128), (Rows, 40)], &kdev).unwrap();
+            let gk = common::kept_graph_sunk(mask, kctx, krows as u64, kept_sunk);
+            let plan = lower(&gk, 0, &[(Context, kctx), (Rows, krows as u64)], &kdev).unwrap();
             assert!(plan.steps.iter().any(|s| s.kernel.name() == want_name));
             let mut store = Store::default();
             let mut runner = open(plan, &settings).unwrap();
             for chunk in 0..2u32 {
-                let pos: Vec<u32> = (0..40u32).map(|i| chunk * 40 + i).collect();
+                let pos: Vec<u32> = (0..krows as u32)
+                    .map(|i| chunk * krows as u32 + i)
+                    .collect();
                 let mut inputs = vec![
-                    fill_f32(vec![40, 24, 128], &mut rng),
-                    fill_f32(vec![40, 8, 128], &mut rng),
-                    fill_f32(vec![40, 8, 128], &mut rng),
-                    Tensor::u32(vec![40], vec![0u32; 40]),
-                    Tensor::u32(vec![40], pos),
+                    fill_f32(vec![krows, 24, 128], &mut rng),
+                    fill_f32(vec![krows, 8, 128], &mut rng),
+                    fill_f32(vec![krows, 8, 128], &mut rng),
+                    Tensor::u32(vec![krows], vec![0u32; krows]),
+                    Tensor::u32(vec![krows], pos),
                 ];
                 if kept_sunk {
-                    inputs.push(fill_f32(vec![40, 24], &mut rng));
+                    inputs.push(fill_f32(vec![krows, 24], &mut rng));
                 }
                 let want = run_kept(&gk, &[], &mut store, 0, &inputs).unwrap();
                 let views: Vec<_> = inputs.iter().map(Tensor::view).collect();

@@ -60,7 +60,7 @@ fn decode_graph(c: Case) -> Graph {
     let mut dims = vec![
         Dim::fixed(Seqs, c.seqs),
         Dim::bounded(Context, c.ctx),
-        Dim::bounded(Rows, 32),
+        Dim::bounded(Rows, 128),
         Dim::fixed(Heads, c.heads),
         Dim::fixed(KvHeads, c.kv_heads),
         Dim::fixed(HeadDim, c.width),
@@ -205,20 +205,27 @@ fn check_selection(platform: Platform, prefix: &str) {
         assert_eq!(p.steps[1].kernel.name(), format!("{prefix}_merge"));
     }
 
-    // Prefill rows >= 16 must not pick decode rule.
+    // Prefill rows above the decode limit skip decode.
     let g_pf = decode_graph(Case {
         ctx: 2048,
         mask: Mask::Back(1023),
         fused_rel: false,
         ..base
     });
-    let p_pf = lower(&g_pf, 0, &[(Context, 1024), (Rows, 16)], &dev).unwrap();
+    let pf_rows = if prefix == "cuda_decode" { 65 } else { 16 };
+    let p_pf = lower(&g_pf, 0, &[(Context, 1024), (Rows, pf_rows)], &dev).unwrap();
     assert!(
         p_pf.steps
             .iter()
             .all(|s| !s.kernel.name().starts_with(prefix)),
         "prefill should not pick {prefix}"
     );
+    if prefix == "cuda_decode" {
+        for rows in [16u64, 32, 48, 64] {
+            let pv = lower(&g_pf, 0, &[(Context, 1024), (Rows, rows)], &dev).unwrap();
+            assert!(pv.steps[0].kernel.name().starts_with(prefix), "rows={rows}");
+        }
+    }
 
     // Unfused rel_bias and width=64/256 cases must also beat listed_attend.
     for (rows, ctx, heads, kv_heads, width, mask, sink_mode, rel_win) in [
@@ -315,7 +322,7 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
     let dev = Device::guess(&settings).on(platform);
     let mut rng = Noise(9012);
 
-    let cases = [
+    let mut cases = vec![
         (
             1usize,
             64u64,
@@ -334,9 +341,12 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         (8, 512, 24, 8, 128, Mask::Back(255), 2, 1024, true),
         (6, 512, 24, 8, 128, Mask::Causal, 2, 128, false),
     ];
+    if backend == Backend::Cuda {
+        cases.push((48, 512, 24, 8, 128, Mask::Back(255), 2, 1024, true));
+    }
     for (rows, ctx_u, h_u, kh_u, w_u, mask, sink_mode, rw_u, fused_rel) in cases {
         let c = Case {
-            seqs: 2,
+            seqs: if rows >= 32 { 6 } else { 2 },
             ctx: ctx_u,
             heads: h_u,
             kv_heads: kh_u,
@@ -356,11 +366,11 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
             "unexpected kernel {}",
             plan.steps[0].kernel.name()
         );
-        // `rows=8` tests shared-slot verify, `rows=6` tests mixed-slot.
-        let (slots, positions): (Vec<u32>, Vec<u32>) = if rows == 8 {
+        // `rows=8` / `rows=48` test shared-slot verify, `rows=6` tests mixed-slot.
+        let (slots, positions): (Vec<u32>, Vec<u32>) = if rows == 8 || rows == 48 {
             (
-                vec![0u32; rows],
-                (0..rows).map(|r| (ctx - 10 + r) as u32).collect(),
+                (0..rows).map(|r| ((r / 8) % seqs) as u32).collect(),
+                (0..rows).map(|r| (ctx - 10 + (r % 8)) as u32).collect(),
             )
         } else {
             (
