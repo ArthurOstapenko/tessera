@@ -635,7 +635,7 @@ fn cuda_trellis_selection() {
             .map(|s| s.kernel.name())
             .collect()
     };
-    let split = lower(&g, 0, &[(Rows, 24)], &dev).unwrap();
+    let split = lower(&g, 0, &[(Rows, 16)], &dev).unwrap();
     assert_eq!(
         split
             .steps
@@ -645,6 +645,10 @@ fn cuda_trellis_selection() {
         ["trellis_turned_trellis_k4"]
     );
     assert!(split.counters.is_some());
+    assert_eq!(
+        step_names(&g, 24, &dev),
+        ["trellis_prep_f16", "trellis_turned_f16_trellis_k4"]
+    );
     assert_eq!(
         step_names(&g, 64, &dev),
         ["trellis_prep_f16", "trellis_turned_f16_trellis_k4"]
@@ -671,11 +675,7 @@ fn cuda_trellis_selection() {
     let g4k = linear(&rows, 4096, 4096);
     assert_eq!(
         step_names(&with_mode(g4k, 8), 65, &dev_rot),
-        [
-            "trellis_prep_f16",
-            "trellis_turned_f16_trellis_k4",
-            "trellis_reduce_epi"
-        ]
+        ["trellis_prep_f16", "trellis_turned_f16_trellis_k4"]
     );
     let mut knobs = Knobs::default();
     knobs.parse("trellis_turned:t8_min_blocks=3").unwrap();

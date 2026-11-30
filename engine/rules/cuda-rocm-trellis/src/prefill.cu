@@ -23,6 +23,9 @@ constexpr u32 DTR_TILE = 512u;
 #ifndef DTR_PREP_BLK
 #define DTR_PREP_BLK 3
 #endif
+#ifndef DTR_T4_BLK
+#define DTR_T4_BLK 2
+#endif
 #ifndef DTR_T16_BLK
 #define DTR_T16_BLK 2
 #endif
@@ -30,6 +33,9 @@ constexpr u32 DTR_TILE = 512u;
 #define PTR_T16_BLK DTR_T16_BLK
 #else
 #define PTR_T16_BLK 1
+#endif
+#ifndef DTR_GEN4_BLK
+#define DTR_GEN4_BLK 2
 #endif
 #ifndef DTR_GEN8_BLK
 #define DTR_GEN8_BLK 2
@@ -54,7 +60,7 @@ static __device__ __forceinline__ void ptr_store_cs_v4(uint4* dst, uint4 v) {
 
 template <u32 NT>
 union alignas(16) dtr_pre_smem {
-    static constexpr u32 BS = (NT == 8u) ? 2u : 1u;
+    static constexpr u32 BS = (NT <= 8u) ? 2u : 1u;
     struct { u32 btab[BS][NT * DTR_TILE]; u32 wtiles[2][2048]; } k;
     struct { float out[32][128]; u32 rot[4 * DTR_TILE]; } e;
 };
@@ -82,7 +88,7 @@ static __device__ __forceinline__ void dtr_run_mma(const u32* wtiles, const u32*
     (void)active_ti;
     trellis::blk_mma_mx8<K, BOOK, NT>(wtiles, btab, j, lane, wm, acc);
 #else
-    if constexpr (NT >= 8u) {
+    if constexpr (NT >= 2u) {
         if (active_ti < NT) {
             constexpr u32 TW = 8u * K;
             const u32* xb = btab + (lane << 1u);
@@ -201,6 +207,15 @@ template <u32 NT>
 static __device__ __forceinline__ void dtr_load_x(u32* dst_base, const u32* xpre, u32 c0,
                                                   u32 blk_total, u32 rblk, u32 active_ti,
                                                   u32 tid) {
+    if constexpr (NT < 8u) {
+        u32 r0 = rblk * (8u * NT), rt = r0 >> 6u, ti0 = (r0 >> 3u) & 7u;
+        u32 n_v4 = active_ti * (DTR_TILE >> 2u);
+        const u32* src = xpre + (u64(rt) * blk_total + c0) * DTR_STRIDE + ti0 * DTR_TILE;
+        for (u32 i = tid; i < n_v4; i += 256u) {
+            matmul::cp16(dst_base + (i << 2u), src + (i << 2u), true);
+        }
+        return;
+    }
     constexpr u32 SUBS = NT / 8u;
 #pragma unroll
     for (u32 s = 0u; s < SUBS; s++) {
@@ -293,21 +308,22 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
         if (eb == EPI_BIAS_ADD) matmul::load_b4(bias_p, base, epi::bias_bf16(mode), bias);
     }
     if constexpr (ROT_OUT) trellis::load4(reinterpret_cast<const float*>(bias_p) + base, suh_n);
+    constexpr u32 E_STEP = (NT < 4u) ? NT : 4u;
 #pragma unroll
-    for (u32 h = 0u; h < NT; h += 4u) {
+    for (u32 h = 0u; h < NT; h += E_STEP) {
         if (h >= active_ti) break;
         prim::block_sync();
 #pragma unroll
-        for (u32 ti = 0u; ti < 4u; ti++) {
+        for (u32 ti = 0u; ti < E_STEP; ti++) {
             u32 r = ((h + ti) << 3u) + rc, lr = (ti << 3u) + rc;
             if (r < nr) { sm.e.out[lr][col] = acc[h + ti][0]; sm.e.out[lr][col + 8u] = acc[h + ti][2]; }
             if (r + 1u < nr) { sm.e.out[lr + 1u][col] = acc[h + ti][1]; sm.e.out[lr + 1u][col + 8u] = acc[h + ti][3]; }
         }
         prim::block_sync();
         if constexpr (ROT_OUT) {
-            u32 n_ti = min(4u, active_ti - h);
+            u32 n_ti = min(E_STEP, active_ti - h);
 #pragma unroll
-            for (u32 ti = 0u; ti < 4u; ti++) {
+            for (u32 ti = 0u; ti < E_STEP; ti++) {
                 if (ti >= n_ti) break;
                 u32 r = ((h + ti) << 3u) + j;
                 float v[4] = {};
@@ -323,14 +339,15 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
             }
             prim::block_sync();
             u32 rt = (r0 >> 6u) + (h >> 3u), n_v4 = n_ti * (DTR_TILE >> 2u);
+            u32 sub_ti = ((r0 >> 3u) & 7u) + (h & 7u);
             uint4* dst = reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) +
                                                   (u64(rt) * nblk + ob) * DTR_STRIDE +
-                                                  (h & 4u) * DTR_TILE);
+                                                  sub_ti * DTR_TILE);
             const uint4* src = reinterpret_cast<const uint4*>(sm.e.rot);
             for (u32 i = tid; i < n_v4; i += 256u) ptr_store_cs_v4(dst + i, src[i]);
         } else {
 #pragma unroll
-            for (u32 ti = 0u; ti < 4u; ti++) {
+            for (u32 ti = 0u; ti < E_STEP; ti++) {
                 u32 r = ((h + ti) << 3u) + j;
                 if (r < nr) {
                     float v[4];
@@ -385,6 +402,9 @@ static __device__ void dtr_pre_gen(
             xpre, w, svh, other, bias_p, out, m, n, k, mode, ks, sm);                           \
     }
 
+DTR_PRE_DEF(dtr_pre_k4_t4, 4u, false, false, DTR_T4_BLK)
+DTR_PRE_DEF(dtr_pre_k4_t4s, 4u, true, false, DTR_T4_BLK)
+DTR_PRE_DEF(dtr_pre_k4_t4r, 4u, false, true, DTR_T4_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t8, 8u, false, false, DTR_T8_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t8s, 8u, true, false, DTR_T8_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t8r, 8u, false, true, DTR_T8_BLK)
@@ -403,6 +423,7 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
                                mode, ks, sm);                                                   \
     }
 
+DTR_PGEN_DEF(dtr_pre_gen4, 4u, false, DTR_GEN4_BLK)
 DTR_PGEN_DEF(dtr_pre_gen8, 8u, false, DTR_GEN8_BLK)
 DTR_PGEN_DEF(dtr_pre_gen16, 16u, false, DTR_GEN16_BLK)
 #endif

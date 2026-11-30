@@ -4,6 +4,9 @@ use crate::{prefill_source, trellis_source};
 fn trellis_entries() {
     for entry in [
         "dtr_prep(",
+        "DTR_PRE_DEF(dtr_pre_k4_t4,",
+        "DTR_PRE_DEF(dtr_pre_k4_t4s,",
+        "DTR_PRE_DEF(dtr_pre_k4_t4r,",
         "DTR_PRE_DEF(dtr_pre_k4_t8,",
         "DTR_PRE_DEF(dtr_pre_k4_t8s,",
         "DTR_PRE_DEF(dtr_pre_k4_t8r,",

@@ -34,7 +34,7 @@ macro_rules! dtr_knobs {
         tessera_lower::knob!($k, "target_large", 1, 1024);
         tessera_lower::knob!($k, "tile_rows", 8, 32);
         tessera_lower::knob!($k, "prefill_min_rows", 1, 1024);
-        tessera_lower::knob!($k, "prefill_tile", 64, 128);
+        tessera_lower::knob!($k, "prefill_tile", 32, 128);
         tessera_lower::knob!($k, "prefill_large_rows", 64, 2048);
         tessera_lower::knob!($k, "prefill_min_groups", 1, 1024);
         tessera_lower::knob!($k, "min_blocks", 1, 16);
@@ -74,7 +74,9 @@ fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
 }
 
 pub(crate) fn dtr_pre_tile(m: usize, n: usize) -> usize {
-    if (m > 64 && n >= 2048) || (m >= 128 && m.div_ceil(128) * (n / BLOCK) >= 48) {
+    if m <= 32 {
+        32
+    } else if (m > 64 && n >= 2048) || (m >= 128 && m.div_ceil(128) * (n / BLOCK) >= 48) {
         128
     } else {
         64
@@ -102,7 +104,7 @@ pub(crate) fn cuda_pre_ks(
         return 1;
     }
     let base = (n / BLOCK) * m.div_ceil(tile);
-    if base >= 96 {
+    if base >= 32 {
         return 1;
     }
     let max_k = if base <= 16 {
@@ -161,7 +163,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     } else {
         "trellis_mma"
     };
-    let pre_min_rows = tree.knobs.get(rule, "prefill_min_rows").unwrap_or(33);
+    let pre_min_rows = tree.knobs.get(rule, "prefill_min_rows").unwrap_or(17);
     if m >= pre_min_rows {
         let cfg = prep_fuse::PrepCfg {
             mx8: tree.compute_at(at) == Compute::Bf16,

@@ -249,8 +249,12 @@ fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
         (64, 4, 0, true, false, true) => "dtr_pre_k4_t8r",
         (64, 4, 0, true, true, _) => "dtr_pre_k4_t8s",
         (64, 4, 0, true, false, false) => "dtr_pre_k4_t8",
+        (32, 4, 0, true, false, true) => "dtr_pre_k4_t4r",
+        (32, 4, 0, true, true, _) => "dtr_pre_k4_t4s",
+        (32, 4, 0, true, false, false) => "dtr_pre_k4_t4",
         (128, _, _, _, _, _) => "dtr_pre_gen16",
-        (_, _, _, _, _, _) => "dtr_pre_gen8",
+        (64, _, _, _, _, _) => "dtr_pre_gen8",
+        (_, _, _, _, _, _) => "dtr_pre_gen4",
     }
 }
 
@@ -275,8 +279,10 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
     let def = match entry {
         "dtr_pre_k4_t16" | "dtr_pre_k4_t16s" | "dtr_pre_k4_t16r" => "DTR_T16_BLK",
         "dtr_pre_k4_t8" | "dtr_pre_k4_t8s" | "dtr_pre_k4_t8r" => "DTR_T8_BLK",
+        "dtr_pre_k4_t4" | "dtr_pre_k4_t4s" | "dtr_pre_k4_t4r" => "DTR_T4_BLK",
         "dtr_pre_gen16" => "DTR_GEN16_BLK",
-        _ => "DTR_GEN8_BLK",
+        "dtr_pre_gen8" => "DTR_GEN8_BLK",
+        _ => "DTR_GEN4_BLK",
     };
     let only_k4 = !entry.starts_with("dtr_pre_gen");
     prefill_source_with(
@@ -299,7 +305,12 @@ dtr_mma_kernel! {
         accepts: pre_mma_accepts,
         emits: pre_mma_emits,
         rocm_needs: |_: &TrellisPreMma| rocm_needs(ROCM_SMEM_PRE, THREADS, true),
-        cuda_smem: |t: &TrellisPreMma| if t.mx8 { 33_792 } else { 49_152 },
+        cuda_smem: |t: &TrellisPreMma| match (t.tile, t.mx8) {
+            (32, true) => 25_088,
+            (32, false) => 32_768,
+            (_, true) => 33_792,
+            (_, false) => 49_152,
+        },
         rocm_entry: rocm_pre_entry,
         cuda_source: dtr_pre_source,
         launches: pre_mma_launches,

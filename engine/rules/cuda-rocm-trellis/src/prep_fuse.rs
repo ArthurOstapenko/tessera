@@ -488,9 +488,10 @@ fn resolve_tile(tree: &Tree, rule: &str, m: usize, n: usize, rocm: bool) -> Resu
     let custom_large = tree.knobs.get(rule, "prefill_large_rows");
     let custom_groups = tree.knobs.get(rule, "prefill_min_groups");
     match tree.knobs.get(rule, "prefill_tile") {
+        Some(32) => Ok(32),
         Some(64) => Ok(64),
         Some(128) => Ok(128),
-        Some(v) => Err(format!("prefill_tile={v} (requires 64 or 128)")),
+        Some(v) => Err(format!("prefill_tile={v} (requires 32, 64, or 128)")),
         None if custom_large.is_none() && custom_groups.is_none() => Ok(dtr_pre_tile(m, n)),
         None => {
             let large = custom_large.unwrap_or(128);
