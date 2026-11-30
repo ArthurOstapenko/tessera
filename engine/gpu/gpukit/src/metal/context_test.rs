@@ -259,3 +259,43 @@ fn graph_capture_guards() {
         assert!(fresh.replay(&g1).is_err());
     }
 }
+
+/// A stored kernel loads and runs without its source.
+#[test]
+fn disk_cache_round_trip() {
+    use crate::cache::DiskCache;
+    use crate::device::Device;
+    use crate::launch::{KernelArgs, Launch};
+
+    let Ok(ctx) = Context::new() else {
+        eprintln!("skip: no Metal device");
+        return;
+    };
+    let dir = tessera_testkit::scratch(&format!("metal-disk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let disk = DiskCache::new(Some(dir.clone()), Vec::new());
+    let src = CHAIN_SRC.replace("add_one", "disk_add_one");
+    ctx.compile_cached(&disk, &src, "disk_add_one")
+        .expect("compile");
+    let stored: Vec<_> = std::fs::read_dir(&dir)
+        .expect("cache dir")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    assert_eq!(stored.len(), 1);
+    let device = objc2_metal::MTLCreateSystemDefaultDevice().expect("device");
+    let library = super::pipeline_cache::load(&device, &stored[0]).expect("stored library");
+    let kernel = ctx
+        .pipeline(&library, "disk_add_one", "disk_add_one#stored")
+        .expect("stored pipeline");
+    let ptr = ctx.alloc(16).expect("alloc");
+    let mut args = KernelArgs::new();
+    args.device_ptr(ptr).bytes(&2.0f32.to_le_bytes());
+    ctx.launch(&kernel, (1, 1, 1), (1, 1, 1), 0, &mut args)
+        .expect("launch");
+    ctx.finish().expect("finish");
+    let mut raw = [0u8; 4];
+    ctx.download(ptr, &mut raw).expect("download");
+    assert_eq!(f32::from_le_bytes(raw), 2.0);
+    ctx.free(ptr);
+    let _ = std::fs::remove_dir_all(&dir);
+}

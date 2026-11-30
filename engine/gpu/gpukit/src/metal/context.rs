@@ -1,11 +1,12 @@
 //! A Metal device on the shared device traits.
 
 use crate::backend::Backend;
+use crate::cache::{self, DiskCache};
 use crate::device::{Caches, Device};
 use crate::launch::{Bound, KernelArgs, Launch};
 use crate::metal::expand::expand;
 use crate::metal::graph::{Buf, Graph, GraphData, Op, Recording};
-use crate::metal::pipeline_cache::Pipelines;
+use crate::metal::pipeline_cache::{self as disk, Pipelines};
 use crate::pending::{Pending, PendingCmd, PendingEnc, PendingOps};
 use crate::platform::{Asked, Platform};
 use crate::{Error, Limits};
@@ -31,6 +32,20 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 unsafe extern "C" {
     fn getpagesize() -> c_int;
+}
+
+/// The chip's GPU, as `applegpu_g15p`, or its newest family.
+fn gpu_arch(device: &ProtocolObject<dyn MTLDevice>) -> String {
+    let families = [
+        (MTLGPUFamily::Apple9, "apple9"),
+        (MTLGPUFamily::Apple8, "apple8"),
+        (MTLGPUFamily::Apple7, "apple7"),
+    ];
+    let newest = families.iter().find(|(f, _)| device.supportsFamily(*f));
+    match device.architecture().name().to_string() {
+        name if name.starts_with("applegpu_") => name,
+        _ => newest.map_or("apple", |(_, n)| n).into(),
+    }
 }
 
 fn page_size() -> usize {
@@ -232,6 +247,7 @@ impl Drop for CaptureGuard {
 struct Inner {
     id: u64,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
+    arch: String,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipelines: Arc<Pipelines>,
     allocs: Mutex<Allocs>,
@@ -300,6 +316,7 @@ impl Context {
             .ok_or(Error::Gpu("failed to create Metal command queue"))?;
         Ok(Self(Arc::new(Inner {
             id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
+            arch: gpu_arch(&device),
             device,
             queue,
             pipelines: Pipelines::shared(),
@@ -359,7 +376,13 @@ kernel void p(device bfloat *a [[buffer(0)]]) {
         &self,
         source: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, Error> {
-        let expanded = expand(source, &[]);
+        self.expanded_library(expand(source, &[]))
+    }
+
+    fn expanded_library(
+        &self,
+        expanded: String,
+    ) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, Error> {
         if let Some(lib) = self.0.pipelines.get_library(&expanded) {
             return Ok(lib);
         }
@@ -375,6 +398,16 @@ kernel void p(device bfloat *a [[buffer(0)]]) {
 
     /// Compile one kernel, cached by entry and text.
     pub fn compile_kernel(&self, source: &str, entry: &str) -> Result<ComputePipeline, Error> {
+        self.compile_cached(&cache::current(), source, entry)
+    }
+
+    /// Compile one kernel, in memory and then in `disk`.
+    pub(super) fn compile_cached(
+        &self,
+        disk: &DiskCache,
+        source: &str,
+        entry: &str,
+    ) -> Result<ComputePipeline, Error> {
         // Two texts may share an entry. The label holds both.
         let mut hasher = DefaultHasher::new();
         source.hash(&mut hasher);
@@ -382,12 +415,24 @@ kernel void p(device bfloat *a [[buffer(0)]]) {
         if let Some(pipeline) = self.0.pipelines.get(&label) {
             return Ok(ComputePipeline { pipeline });
         }
-        let library = self.compile_library(source)?;
-        self.pipeline(&library, entry, &label)
+        let expanded = expand(source, &[]);
+        let path = disk.path(disk::key(&self.0.arch, &expanded, entry), "metallib");
+        if let Some(at) = &path
+            && let Some(library) = disk::load(&self.0.device, at)
+            && let Ok(pipeline) = self.pipeline(&library, entry, &label)
+        {
+            return Ok(pipeline);
+        }
+        let library = self.expanded_library(expanded)?;
+        let pipeline = self.pipeline(&library, entry, &label)?;
+        if let Some(at) = &path {
+            disk::store(&self.0.device, &library, entry, at);
+        }
+        Ok(pipeline)
     }
 
     /// `entry` in `library`, cached under `label`.
-    fn pipeline(
+    pub(super) fn pipeline(
         &self,
         library: &ProtocolObject<dyn MTLLibrary>,
         entry: &str,
@@ -685,17 +730,7 @@ impl Device for Context {
 
     fn platform(&self) -> Platform {
         let device = &self.0.device;
-        let families = [
-            (MTLGPUFamily::Apple9, "apple9"),
-            (MTLGPUFamily::Apple8, "apple8"),
-            (MTLGPUFamily::Apple7, "apple7"),
-        ];
-        let newest = families.iter().find(|(f, _)| device.supportsFamily(*f));
-        // The architecture names the chip's GPU, as `applegpu_g15p`.
-        let arch = match device.architecture().name().to_string() {
-            name if name.starts_with("applegpu_") => name,
-            _ => newest.map_or("apple", |(_, n)| n).into(),
-        };
+        let arch = self.0.arch.clone();
         let name = self.name();
         let (units, bandwidth) = apple_specs(&name);
         Platform::new(Asked {
@@ -854,6 +889,12 @@ impl Device for Context {
 
     fn compile(&self, source: &str, entry: &str) -> Result<ComputePipeline, Error> {
         self.compile_kernel(source, entry)
+    }
+
+    fn image_cached(&self, source: &str, entry: &str) -> bool {
+        let expanded = expand(source, &[]);
+        let key = disk::key(&self.0.arch, &expanded, entry);
+        cache::current().has(key, "metallib")
     }
 
     /// Shared storage, once this thread's launches finish.

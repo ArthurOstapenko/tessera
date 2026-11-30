@@ -1,4 +1,4 @@
-//! Atomic on-disk cache for compiled PTX and HSACO images.
+//! Atomic on-disk cache for compiled kernel images.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -54,6 +54,20 @@ fn hash_part(state: u128, bytes: &[u8]) -> u128 {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, |tmp| {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp)
+            .and_then(|mut file| file.write_all(bytes))
+    })
+}
+
+/// `fill` writes a temporary file, then it moves to `path`.
+pub(crate) fn write_atomic_with(
+    path: &Path,
+    fill: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let Some(dir) = path.parent() else {
         return Ok(());
     };
@@ -62,11 +76,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let pid = std::process::id();
     let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".{stem}.{pid}.{seq}.tmp"));
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut file| file.write_all(bytes));
+    let written = fill(&tmp);
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
