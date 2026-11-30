@@ -238,7 +238,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         device: env.device,
         attic: parse_attic(env.attic.as_deref(), env.attic_key_file, &var),
         split_rows: env.split_rows.unwrap_or(4096),
-        own_rows: env.own_rows.unwrap_or(16),
+        own_rows: env.own_rows.unwrap_or(64),
         vision_path: env.vision_path,
     }
 }

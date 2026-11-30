@@ -225,7 +225,7 @@ impl Default for Settings {
             device: None,
             attic: None,
             split_rows: 4096,
-            own_rows: 16,
+            own_rows: 64,
             vision_path: None,
         }
     }
