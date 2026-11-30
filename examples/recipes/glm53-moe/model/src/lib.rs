@@ -215,7 +215,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     let ks1_want = r.knob(NAME, "ks1").unwrap_or_else(|| {
         if rows == 1 {
             8
-        } else if rows <= 16 {
+        } else if rows <= 4 {
             64usize.div_ceil(chunks * 2).max(4)
         } else {
             4
@@ -226,8 +226,6 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             64usize.div_ceil(chunks).max(8)
         } else if rows <= 4 {
             64usize.div_ceil(chunks).clamp(3, 16)
-        } else if rows <= 16 {
-            48usize.div_ceil(chunks).clamp(3, 12)
         } else {
             32usize.div_ceil(chunks).clamp(3, 8)
         }
