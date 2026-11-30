@@ -216,9 +216,11 @@ impl Chip for Nvidia {
         }
         let cached = l.loaded() / through(s.cached.value, s.near.value);
         let seconds = |cycles: f64| rounds * cycles / s.clock.value;
+        // Busiest SM executes `per_sm` of `grid` groups.
+        let share = per_sm * s.sms.value / grid;
         let tiled = l.threads as f64 * l.trips * (t.tile_flops * SPLIT + t.bf16_flops);
         let fp8 = l.threads as f64 * l.trips * t.fp8_flops;
-        let compute = tiled / s.fp16.value + fp8 / s.fp8.value;
+        let compute = (tiled / s.fp16.value + fp8 / s.fp8.value) * share;
         let limits = [
             (Limit::Issue, seconds(issue)),
             (Limit::Pipe, seconds(pipe)),

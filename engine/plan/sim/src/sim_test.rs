@@ -295,3 +295,37 @@ fn timings_separate_sizes() {
             < 1e-6
     );
 }
+
+#[test]
+fn nvidia_active_sms() {
+    let chip = gb10();
+    let mma = |groups: usize, trips: f64| Load {
+        threads: groups * 256,
+        group: 256,
+        trips,
+        trip: Ops {
+            fp8_flops: 16_384.0,
+            ..Ops::default()
+        },
+        ..Load::default()
+    };
+    // Full 48-SM wave vs 24-group half-filled wave.
+    let full = chip.estimate(&mma(48, 256.0));
+    let half = chip.estimate(&mma(24, 512.0));
+    assert_eq!(full.limit, Limit::Compute);
+    assert_eq!(half.limit, Limit::Compute);
+    let full_body = full.seconds - chip.sm.floor.value;
+    let half_body = half.seconds - chip.sm.floor.value;
+    assert!(
+        (half_body / full_body - 2.0).abs() < 1e-6,
+        "half={half:?} full={full:?}"
+    );
+    // Tail wave puts 2 groups on busiest SM.
+    let tail = chip.estimate(&mma(49, 256.0));
+    assert_eq!(tail.limit, Limit::Compute);
+    let tail_body = tail.seconds - chip.sm.floor.value;
+    assert!(
+        (tail_body / full_body - 2.0).abs() < 1e-6,
+        "tail={tail:?} full={full:?}"
+    );
+}
