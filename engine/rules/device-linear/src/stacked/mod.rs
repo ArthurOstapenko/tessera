@@ -584,7 +584,11 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
     } else {
         "fast_stacked_lanes"
     };
-    let tiled64_min_rows = tree.knobs.get(rule, "tiled64_min_rows").unwrap_or(32);
+    let default_t64 = if wide { 17 } else { 32 };
+    let tiled64_min_rows = tree
+        .knobs
+        .get(rule, "tiled64_min_rows")
+        .unwrap_or(default_t64);
     let mut k = FastStacked {
         len,
         batches,
