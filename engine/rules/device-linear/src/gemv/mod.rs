@@ -1,11 +1,10 @@
 //! Streaming decode GEMV for BF16, MXFP8 and INT4 weights.
 
 use crate::epi::{gemv_launch, gemv_load_for};
-use crate::{
-    Backend, THREADS, WARPS, cuda_rule, needs, rocm_rule, trip, weight_x_accepts, x_accepts,
-};
+use crate::{Backend, WARPS, cuda_rule, needs, rocm_rule, trip};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::gemv_epilogue;
+use tessera_linear::io::{THREADS, weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree};
 

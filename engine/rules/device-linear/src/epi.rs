@@ -1,8 +1,8 @@
-//! Shared epilogue matching, split-K divisor, matmul site, and GEMV helpers.
+//! Trip costs, r64 split picks and GEMV helpers.
 
-use super::{Backend, THREADS, needs};
+use tessera_linear::io::pick_divisor;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Launch, Load, Needs, Ops, Shape, Step};
+use tessera_lower::{Arg, Launch, Load, Ops, Shape, Step};
 
 /// One thread's trip. Bf16 widens with one integer op.
 pub(crate) fn trip(float: usize, int: usize, loads: usize, bytes: usize) -> Ops {
@@ -16,62 +16,8 @@ pub(crate) fn trip(float: usize, int: usize, loads: usize, bytes: usize) -> Ops 
     }
 }
 
-pub(crate) fn cuda_needs(group_bytes: usize) -> Needs {
-    needs(Backend::Cuda, group_bytes, THREADS)
-}
-
-use tessera_device::epilogue::{bias_bf16, per_col, per_out};
 pub(crate) use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
 pub(crate) use tessera_device::io_defs;
-
-pub fn rocm_needs(group_bytes: usize, group_threads: usize, tile: bool) -> Needs {
-    Needs {
-        tile,
-        ..needs(Backend::Rocm, group_bytes, group_threads)
-    }
-}
-
-pub(crate) fn x_accepts(x_bf16: bool, form: &dyn Stored) -> bool {
-    form.name() == if x_bf16 { "bf16" } else { "f32" }
-}
-
-pub(crate) fn weight_io_accepts(
-    input: usize,
-    x_bf16: bool,
-    o_bf16: bool,
-    expected: &dyn Stored,
-    form: &dyn Stored,
-) -> bool {
-    match input {
-        0 => x_accepts(x_bf16, form),
-        1 => form.name() == expected.name(),
-        2 => x_accepts(o_bf16, form),
-        _ => form.name() == "f32",
-    }
-}
-
-pub fn weight_x_accepts(
-    input: usize,
-    x_bf16: bool,
-    expected: &dyn Stored,
-    form: &dyn Stored,
-) -> bool {
-    weight_io_accepts(input, x_bf16, false, expected, form)
-}
-
-pub fn pick_divisor(chunks: usize, want: usize, cap: usize) -> usize {
-    for d in want..=cap {
-        if chunks.is_multiple_of(d) {
-            return d;
-        }
-    }
-    for d in (1..want).rev() {
-        if chunks.is_multiple_of(d) {
-            return d;
-        }
-    }
-    1
-}
 
 pub(crate) fn r64_ks(m: usize, n: usize, chunks: usize) -> usize {
     let base = n.div_ceil(64) * m.div_ceil(64);
@@ -81,57 +27,6 @@ pub(crate) fn r64_ks(m: usize, n: usize, chunks: usize) -> usize {
     let cap = if base >= 32 { 4 } else { 8 }.min(chunks / 2);
     let want = 96usize.div_ceil(base).clamp(1, cap);
     pick_divisor(chunks, want, cap)
-}
-
-pub(crate) fn epi_args(
-    step: &Step,
-    other_at: usize,
-    mode: u32,
-    active: bool,
-    rot_out: bool,
-) -> (Arg, Arg) {
-    let has_o = active && has_other(mode);
-    let other = if has_o {
-        step.read(other_at)
-    } else {
-        step.read(0)
-    };
-    let bias = if active && (has_bias2(mode) || rot_out) {
-        step.read(other_at + usize::from(has_o))
-    } else {
-        step.read(0)
-    };
-    (other, bias)
-}
-
-pub fn epi_accepts(
-    mode: u32,
-    input: usize,
-    other_at: usize,
-    o_bf16: bool,
-    form: &dyn Stored,
-) -> bool {
-    if has_other(mode) && input == other_at {
-        return x_accepts(o_bf16, form);
-    }
-    if has_bias2(mode) && input == other_at + 1 {
-        return x_accepts(bias_bf16(mode), form);
-    }
-    form.name() == "f32"
-}
-
-pub fn push_epi_reads(reads: &mut Vec<f64>, mode: u32, o_bf16: bool, m: usize, n: usize) {
-    let o_elem = if o_bf16 { 2 } else { 4 };
-    if per_out(mode) {
-        reads.push((o_elem * m * n) as f64);
-    }
-    if per_col(mode) {
-        reads.push((o_elem * n) as f64);
-    }
-    if has_bias2(mode) {
-        let b_elem = if bias_bf16(mode) { 2 } else { 4 };
-        reads.push((b_elem * n) as f64);
-    }
 }
 
 pub(crate) fn gemv_load_for(

@@ -1,8 +1,8 @@
 //! RDNA 3/3.5 ROCm picked trellis matmul for MoE experts.
 
 use tessera_device::{f32_only, rocm_rule};
-use tessera_device_linear::{BLOCK, THREADS, rocm_needs};
 use tessera_graph::Order;
+use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Coded, group_launch, group_load};
 use tessera_lower::{

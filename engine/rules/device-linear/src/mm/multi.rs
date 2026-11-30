@@ -1,9 +1,10 @@
 //! Multi-output streaming MXFP8 matmul sharing one input activation.
 
 use super::{check_mm, linear_source_with};
-use crate::{io_defs, needs, x_accepts};
+use crate::{io_defs, needs};
 use tessera_device::Backend;
 use tessera_graph::{Order, Stage};
+use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree};
 

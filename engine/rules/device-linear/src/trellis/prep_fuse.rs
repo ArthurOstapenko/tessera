@@ -4,18 +4,18 @@ use super::{
     TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dtr_needs, dtr_pre_tile,
     prefill_dtr_defs,
 };
-use crate::epi::pick_divisor;
-use crate::{BLOCK, RocmSource, THREADS, f32_only, rocm_needs, x_accepts};
+use crate::f32_only;
 use tessera_device::epilogue::{self, EPI_ROT_OUT, EPI_SILU_MUL, EPI_SLOT_SHIFT};
 use tessera_graph::{Order, Stage};
 use tessera_linear::Dense;
+use tessera_linear::io::{BLOCK, RocmSource, THREADS, pick_divisor, rocm_needs, x_accepts};
 use tessera_linear::{Epi, is_io, match_cuda_site, match_epi_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term, Tree};
 
 const PREP_FUSE: &str = include_str!("prep_fuse.cu");
 
-tessera_device::device_module!(pub(crate) prep_fuse_cuda, prep_fuse_source_with = Cuda("prep_fuse.kernel", PREP_FUSE, crate::LOCAL));
+tessera_device::device_module!(pub(crate) prep_fuse_cuda, prep_fuse_source_with = Cuda("prep_fuse.kernel", PREP_FUSE));
 
 tessera_device::device_module!(pub(crate) prep_fuse_rocm = Rocm("prep_fuse.kernel", PREP_FUSE));
 

@@ -1,10 +1,12 @@
 //! Trellis split-K reductions and input rotation.
 
 use super::{DTR_SMEM, dtr_needs, prefill_dtr_defs, prefill_source_with, trellis_source_with};
-use crate::epi::{epi_accepts, epi_args, push_epi_reads};
-use crate::{BLOCK, RocmSource, THREADS, f32_only, io_defs, rocm_needs, x_accepts};
+use crate::{f32_only, io_defs};
 use tessera_device::epilogue::rot_out;
 use tessera_graph::Order;
+use tessera_linear::io::{
+    BLOCK, RocmSource, THREADS, epi_accepts, epi_args, push_epi_reads, rocm_needs, x_accepts,
+};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Kernel, Launch, Load, Shape, Step};
 

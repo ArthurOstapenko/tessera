@@ -7,13 +7,13 @@ mod prep_fuse;
 mod prep_fuse_test;
 mod reduce;
 
-use crate::epi::pick_divisor;
-use crate::{BLOCK, RocmSource, cuda_needs, cuda_rule, io_defs};
+use crate::{cuda_rule, io_defs};
 pub use mma::{TrellisMma, TrellisPreMma};
 pub use prep_fuse::{PrepCfg, plan_trellis_pre, rocm_dense_pick};
 pub use reduce::TrellisReduce;
 pub(crate) use reduce::{TrellisPrep, TrellisRedEpi};
 use tessera_linear::Dense;
+use tessera_linear::io::{BLOCK, RocmSource, cuda_needs, pick_divisor};
 use tessera_linear::{Epi, match_cuda_site};
 use tessera_lower::{Compute, Draft, Needs, T, Tree};
 
@@ -21,8 +21,8 @@ const TRELLIS: &str = include_str!("mma.cu");
 const PREFILL: &str = include_str!("prefill.cu");
 const DTR_SMEM: usize = 4096 * 4;
 
-tessera_device::device_module!(pub(crate) trellis_source, pub(crate) trellis_source_with = Cuda("trellis.kernel", TRELLIS, crate::LOCAL));
-tessera_device::device_module!(pub(crate) prefill_source, pub(crate) prefill_source_with = Cuda("prefill.kernel", PREFILL, crate::LOCAL));
+tessera_device::device_module!(pub(crate) trellis_source, pub(crate) trellis_source_with = Cuda("trellis.kernel", TRELLIS));
+tessera_device::device_module!(pub(crate) prefill_source, pub(crate) prefill_source_with = Cuda("prefill.kernel", PREFILL));
 
 macro_rules! dtr_knobs {
     ($k:literal) => {

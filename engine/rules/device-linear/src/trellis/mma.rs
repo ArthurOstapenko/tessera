@@ -1,9 +1,12 @@
 //! Trellis MMA kernels: small-batch and prefill from pre-rotated blocks.
 
 use super::{DTR_SMEM, dtr_needs, prefill_dtr_defs, prefill_source_with, trellis_source_with};
-use crate::epi::{epi_accepts, epi_args, push_epi_reads};
-use crate::{BLOCK, RocmSource, THREADS, io_defs, rocm_needs, weight_x_accepts, x_accepts};
+use crate::io_defs;
 use tessera_graph::Order;
+use tessera_linear::io::{
+    BLOCK, RocmSource, THREADS, epi_accepts, epi_args, push_epi_reads, rocm_needs,
+    weight_x_accepts, x_accepts,
+};
 use tessera_linear::launch_args;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Kernel, Launch, Load, Needs, Shape, Source, Step};

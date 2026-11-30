@@ -212,12 +212,14 @@ pub enum Import {
     Epilogue,
     /// Element loads, conversions and warp MMA.
     Mma,
+    /// Async copy, bias loads, epilogue apply and swizzle.
+    Matmul,
     Trellis,
     Whole,
 }
 
 impl Import {
-    const ALL: [Import; 14] = [
+    const ALL: [Import; 15] = [
         Import::Core,
         Import::Grid,
         Import::AllReduce,
@@ -230,6 +232,7 @@ impl Import {
         Import::Image,
         Import::Epilogue,
         Import::Mma,
+        Import::Matmul,
         Import::Trellis,
         Import::Whole,
     ];
@@ -248,6 +251,7 @@ impl Import {
             Import::Image => "image",
             Import::Epilogue => "epilogue",
             Import::Mma => "mma",
+            Import::Matmul => "matmul",
             Import::Trellis => "trellis",
             Import::Whole => "whole",
         }
@@ -308,7 +312,7 @@ fn device(_: &[Import], backend: Backend) -> bool {
 }
 
 /// Every header, in the order a flattened kernel holds them.
-pub(crate) static HEADERS: [Header; 15] = [
+pub(crate) static HEADERS: [Header; 16] = [
     header!("types.h", None, |_, _| true),
     Header {
         name: "tessera/1/abi.h",
@@ -359,11 +363,15 @@ pub(crate) static HEADERS: [Header; 15] = [
     header!(
         "epilogue.h",
         Some("TESSERA_CAP_EPILOGUE"),
-        |i, b| { has(i, Import::Epilogue) && b != Backend::Metal },
+        |i, b| { (has(i, Import::Epilogue) || has(i, Import::Matmul)) && b != Backend::Metal },
         layout::epilogue
     ),
     header!("mma.h", Some("TESSERA_CAP_MMA"), |i, b| {
-        (has(i, Import::Mma) || has(i, Import::Trellis)) && b != Backend::Metal
+        (has(i, Import::Mma) || has(i, Import::Trellis) || has(i, Import::Matmul))
+            && b != Backend::Metal
+    }),
+    header!("matmul.h", Some("TESSERA_CAP_MATMUL"), |i, b| {
+        has(i, Import::Matmul) && b != Backend::Metal
     }),
     header!("trellis.h", Some("TESSERA_CAP_TRELLIS"), |i, b| {
         has(i, Import::Trellis) && b != Backend::Metal

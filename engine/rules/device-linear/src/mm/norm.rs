@@ -1,8 +1,9 @@
 //! Fused CUDA RMS norm and add emitting OCP mxfp8.
 
 use super::mx8_source_with;
-use crate::{Backend, cuda_rule, needs, x_accepts};
+use crate::{Backend, cuda_rule, needs};
 use tessera_graph::{Order, Stage};
+use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, sites,

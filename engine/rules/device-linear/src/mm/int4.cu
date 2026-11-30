@@ -153,7 +153,7 @@ static __device__ __forceinline__ void fg_int4_small(
         float v = sm.red[0][tr][col] + sm.red[1][tr][col] +
                   sm.red[2][tr][col] + sm.red[3][tr][col];
         u64 off = u64(SPLIT ? (p * m + r0 + tr) : (r0 + tr)) * n + n0 + col;
-        mma::store_y(out, off, SPLIT ? v : dl_epilogue(v, other, off, n0 + col, mode, bias_p));
+        mma::store_y(out, off, SPLIT ? v : matmul::epilogue(v, other, off, n0 + col, mode, bias_p));
     }
 }
 
@@ -207,7 +207,7 @@ static __device__ __forceinline__ void fg_int4_r64(
     u32 nb = (n + 127u) >> 7u, mb = (m + 63u) >> 6u;
     u32 ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
     u32 bx, by;
-    dl_swizzle(nb, mb, ob, blockIdx.y, bx, by);
+    matmul::swizzle(nb, mb, ob, blockIdx.y, bx, by);
     u32 n0 = bx << 7u, r0 = by << 6u;
 
     u32 chunks = k >> 8u, ch_per = SPLIT ? (chunks / ks) : chunks;
@@ -234,16 +234,16 @@ static __device__ __forceinline__ void fg_int4_r64(
 #pragma unroll
         for (u32 dr = 0u; dr < 128u; dr += 32u) {
             u32 nr = r0_t + dr;
-            dl_cp16(&sm.k.sw[nr][col16 << 2u],
+            matmul::cp16(&sm.k.sw[nr][col16 << 2u],
                     w + u64(n0 + nr) * row_bytes + ch_off + (col16 << 4u), n0 + nr < n);
         }
         if (tid < 128u) {
-            dl_cp16(&sm.k.sw[tid][32u],
+            matmul::cp16(&sm.k.sw[tid][32u],
                     w + u64(n0 + tid) * row_bytes + ch_off + 128u, n0 + tid < n);
         }
-        dl_cp_commit();
+        matmul::cp_commit();
         i4_load_x(sm.k.sx[0], x, r0, ch << 8u, m, k, r0_t, col16);
-        dl_cp_wait0();
+        matmul::cp_wait0();
         prim::block_sync();
 #pragma unroll
         for (u32 sub = 0u; sub < 4u; sub++) {
@@ -309,10 +309,10 @@ static __device__ __forceinline__ void fg_int4_r64(
             float4 v = *reinterpret_cast<const float4*>(&sm.out[sr + dr][sc4]);
             u64 off = u64(SPLIT ? (p * m + row) : row) * n + col;
             if (!SPLIT && mode != 0u) {
-                v.x = dl_epilogue(v.x, other, off, col, mode, bias_p);
-                v.y = dl_epilogue(v.y, other, off + 1u, col + 1u, mode, bias_p);
-                v.z = dl_epilogue(v.z, other, off + 2u, col + 2u, mode, bias_p);
-                v.w = dl_epilogue(v.w, other, off + 3u, col + 3u, mode, bias_p);
+                v.x = matmul::epilogue(v.x, other, off, col, mode, bias_p);
+                v.y = matmul::epilogue(v.y, other, off + 1u, col + 1u, mode, bias_p);
+                v.z = matmul::epilogue(v.z, other, off + 2u, col + 2u, mode, bias_p);
+                v.w = matmul::epilogue(v.w, other, off + 3u, col + 3u, mode, bias_p);
             }
             mma::store_y4(out + off, v);
         }

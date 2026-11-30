@@ -2,11 +2,11 @@
 
 use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
 use tessera_device::{f32_only, rocm_rule};
-use tessera_device_linear::{
-    LOCAL, RocmSource, THREADS, epi_accepts, mm_draft, pick_divisor, push_epi_reads, rocm_needs,
-    weight_x_accepts,
-};
+use tessera_device_linear::{LOCAL, mm_draft};
 use tessera_graph::Order;
+use tessera_linear::io::{
+    RocmSource, THREADS, epi_accepts, pick_divisor, push_epi_reads, rocm_needs, weight_x_accepts,
+};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base, match_epi_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Source, Step, T, Tree};

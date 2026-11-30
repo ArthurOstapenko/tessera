@@ -275,7 +275,7 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
                 const float* pb = part + ob_base + (u64(r0 + tr) << 4) + col;
                 for (u32 sp = 0u; sp < ks; sp++) v += __ldcg(pb + u64(sp) * p_stride);
                 u64 off = u64(r0 + tr) * n + n0 + col;
-                mma::store_y(out, off, dl_epilogue<false>(v, other, off, n0 + col, mode));
+                mma::store_y(out, off, matmul::epilogue<false>(v, other, off, n0 + col, mode));
             }
         }
     } else {
@@ -289,7 +289,7 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
                 float v = sm.red[0][tr][col] + sm.red[1][tr][col] + sm.red[2][tr][col] +
                           sm.red[3][tr][col];
                 u64 off = u64(r0 + tr) * n + n0 + col;
-                mma::store_y(out, off, dl_epilogue<false>(v, other, off, n0 + col, mode));
+                mma::store_y(out, off, matmul::epilogue<false>(v, other, off, n0 + col, mode));
             }
         }
     }
@@ -328,9 +328,9 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const mma::x_t* x, const u8*
         fg_mx64_quant_x(sm, x, m, k, r0, s << 7u, tid);
         if (has_nxt) {
             fg_mx64_load_sw(sm.sw[buf ^ 1u], w, n, n0, row_bytes, w_total, s + 1u, tid, wr_row, wr_col);
-            dl_cp_wait1();
+            matmul::cp_wait1();
         } else {
-            dl_cp_wait0();
+            matmul::cp_wait0();
         }
         prim::block_sync();
         const u32 *sw0 = sm.sw[buf][n_base + g], *sw1 = sm.sw[buf][n_base + g + 8u];
@@ -427,13 +427,13 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const mma::x_t* x, const u8*
         u32 row0 = r0 + m_base + (ti << 3) + (t << 1);
         if (row0 < m) {
             u64 off0 = u64(SPLIT ? (p * m + row0) : row0) * n;
-            if (col0 < n) mma::store_y(out, off0 + col0, SPLIT ? acc[ti][0] : dl_epilogue(acc[ti][0], other, off0 + col0, col0, mode));
-            if (col1 < n) mma::store_y(out, off0 + col1, SPLIT ? acc[ti][2] : dl_epilogue(acc[ti][2], other, off0 + col1, col1, mode));
+            if (col0 < n) mma::store_y(out, off0 + col0, SPLIT ? acc[ti][0] : matmul::epilogue(acc[ti][0], other, off0 + col0, col0, mode));
+            if (col1 < n) mma::store_y(out, off0 + col1, SPLIT ? acc[ti][2] : matmul::epilogue(acc[ti][2], other, off0 + col1, col1, mode));
         }
         if (row0 + 1u < m) {
             u64 off1 = u64(SPLIT ? (p * m + row0 + 1u) : (row0 + 1u)) * n;
-            if (col0 < n) mma::store_y(out, off1 + col0, SPLIT ? acc[ti][1] : dl_epilogue(acc[ti][1], other, off1 + col0, col0, mode));
-            if (col1 < n) mma::store_y(out, off1 + col1, SPLIT ? acc[ti][3] : dl_epilogue(acc[ti][3], other, off1 + col1, col1, mode));
+            if (col0 < n) mma::store_y(out, off1 + col0, SPLIT ? acc[ti][1] : matmul::epilogue(acc[ti][1], other, off1 + col0, col0, mode));
+            if (col1 < n) mma::store_y(out, off1 + col1, SPLIT ? acc[ti][3] : matmul::epilogue(acc[ti][3], other, off1 + col1, col1, mode));
         }
     }
 }
@@ -449,7 +449,7 @@ extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
     for (u32 p = 0u; p < ks; p++) {
         v += part[u64(p) * mn + idx];
     }
-    mma::store_y(out, idx, dl_epilogue(v, other, idx, u32(idx % n), mode, bias_p));
+    mma::store_y(out, idx, matmul::epilogue(v, other, idx, u32(idx % n), mode, bias_p));
 }
 
 #define FG_MX_R_DEF(NAME, TH, BLK, SMEM, RUN)                                                \

@@ -4,10 +4,9 @@ mod fused;
 #[cfg(test)]
 mod test;
 
-use crate::{
-    THREADS, WARPS, WIDE_COLS, WIDE_THREADS, cuda_needs, cuda_rule, io_defs, trip, x_accepts,
-};
+use crate::{WARPS, WIDE_COLS, WIDE_THREADS, cuda_rule, io_defs, trip};
 use tessera_graph::{DType, DimExpr, Op, Order, Pairs, Stage, View};
+use tessera_linear::io::{THREADS, cuda_needs, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,

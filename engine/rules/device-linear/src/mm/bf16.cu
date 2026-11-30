@@ -44,10 +44,10 @@ static __device__ __forceinline__ void bf_store_vec4(float4 v, const mma::o_t* o
                                                      u32 col, u32 n, u32 mode, bool vec4) {
     if (vec4 && col + 3u < n) {
         if (!SPLIT && mode != 0u) {
-            v.x = dl_epilogue(v.x, other, off, col, mode, bias_p);
-            v.y = dl_epilogue(v.y, other, off + 1u, col + 1u, mode, bias_p);
-            v.z = dl_epilogue(v.z, other, off + 2u, col + 2u, mode, bias_p);
-            v.w = dl_epilogue(v.w, other, off + 3u, col + 3u, mode, bias_p);
+            v.x = matmul::epilogue(v.x, other, off, col, mode, bias_p);
+            v.y = matmul::epilogue(v.y, other, off + 1u, col + 1u, mode, bias_p);
+            v.z = matmul::epilogue(v.z, other, off + 2u, col + 2u, mode, bias_p);
+            v.w = matmul::epilogue(v.w, other, off + 3u, col + 3u, mode, bias_p);
         }
         mma::store_y4(out + off, v);
     } else {
@@ -57,7 +57,7 @@ static __device__ __forceinline__ void bf_store_vec4(float4 v, const mma::o_t* o
             if (col + j < n) {
                 mma::store_y(
                     out, off + j,
-                    SPLIT ? vals[j] : dl_epilogue(vals[j], other, off + j, col + j, mode, bias_p));
+                    SPLIT ? vals[j] : matmul::epilogue(vals[j], other, off + j, col + j, mode, bias_p));
             }
         }
     }
@@ -85,7 +85,7 @@ static __device__ __forceinline__ void fg_bf16_tile(const mma::x_t* x, const u16
     u32 ob_in = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
     if (ob_in >= nb || p >= ks || blockIdx.y >= mb) return;
     u32 bx = ob_in, by = blockIdx.y;
-    if constexpr (!SPLIT) dl_swizzle(nb, mb, ob_in, blockIdx.y, bx, by);
+    if constexpr (!SPLIT) matmul::swizzle(nb, mb, ob_in, blockIdx.y, bx, by);
     u32 n0 = bx << N_SHIFT, r0 = by << 6u, n_base = wn << W_NSHIFT, m_base = wm << 5u;
     u32 steps = (k + 31u) >> 5u, st_per = SPLIT ? ((steps + ks - 1u) / ks) : steps;
     u32 s0 = SPLIT ? (p * st_per) : 0u, s1 = SPLIT ? min(steps, s0 + st_per) : steps;
@@ -104,19 +104,19 @@ static __device__ __forceinline__ void fg_bf16_tile(const mma::x_t* x, const u16
     auto issue_w = [&](u32 st, u32 s_idx) {
         u32 kk = (s_idx << 5u) + (tc << 3u);
         bool k_ok = kk < k;
-        dl_cp16(&sm.k.sw[st][tr][tsw], w + u64(n0 + tr) * k + kk, w_ok0 && k_ok);
+        matmul::cp16(&sm.k.sw[st][tr][tsw], w + u64(n0 + tr) * k + kk, w_ok0 && k_ok);
         if constexpr (BN == 128u) {
-            dl_cp16(&sm.k.sw[st][tr + 64u][tsw], w + u64(n0 + tr + 64u) * k + kk, w_ok1 && k_ok);
+            matmul::cp16(&sm.k.sw[st][tr + 64u][tsw], w + u64(n0 + tr + 64u) * k + kk, w_ok1 && k_ok);
         }
     };
     if (s0 < s1) {
         issue_w(0u, s0);
         u32 kk = (s0 << 5u) + (tc << 3u);
 #if defined(X_BF16)
-        dl_cp16(&sm.k.sx[0][tr][tsw], x + u64(r0 + tr) * k + kk, x_ok && (kk < k));
-        dl_cp_commit();
+        matmul::cp16(&sm.k.sx[0][tr][tsw], x + u64(r0 + tr) * k + kk, x_ok && (kk < k));
+        matmul::cp_commit();
 #else
-        dl_cp_commit();
+        matmul::cp_commit();
         if (x_ok && (kk < k)) {
             const float* xp = x + u64(r0 + tr) * k + kk;
             *reinterpret_cast<uint4*>(&sm.k.sx[0][tr][tsw]) =
@@ -134,12 +134,12 @@ static __device__ __forceinline__ void fg_bf16_tile(const mma::x_t* x, const u16
             issue_w(nxt, s + 1u);
 #if defined(X_BF16)
             u32 kk = ((s + 1u) << 5u) + (tc << 3u);
-            dl_cp16(&sm.k.sx[nxt][tr][tsw], x + u64(r0 + tr) * k + kk, x_ok && (kk < k));
+            matmul::cp16(&sm.k.sx[nxt][tr][tsw], x + u64(r0 + tr) * k + kk, x_ok && (kk < k));
 #endif
-            dl_cp_commit();
-            dl_cp_wait1();
+            matmul::cp_commit();
+            matmul::cp_wait1();
         } else {
-            dl_cp_wait0();
+            matmul::cp_wait0();
         }
         prim::block_sync();
 #if !defined(X_BF16)

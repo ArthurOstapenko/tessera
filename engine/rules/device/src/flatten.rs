@@ -149,7 +149,11 @@ pub fn flatten(
         return Err(whole(Problem::NoImports));
     }
     let no_metal = |i: &&Import| {
-        i.persistent() || matches!(**i, Import::Trellis | Import::Mma | Import::Epilogue)
+        i.persistent()
+            || matches!(
+                **i,
+                Import::Trellis | Import::Mma | Import::Matmul | Import::Epilogue
+            )
     };
     if let Some(i) = imports
         .iter()

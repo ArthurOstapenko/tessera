@@ -2,10 +2,10 @@
 
 use tessera_device::rocm_rule;
 use tessera_device_linear::{
-    BLOCK, PrepCfg, RocmSource, TrellisMma, TrellisReduce, pick_divisor, plan_trellis_pre,
-    rocm_dense_pick,
+    PrepCfg, TrellisMma, TrellisReduce, plan_trellis_pre, rocm_dense_pick,
 };
 use tessera_linear::Dense;
+use tessera_linear::io::{BLOCK, RocmSource, pick_divisor};
 use tessera_linear::match_epi_site;
 use tessera_lower::{Draft, T, Tree};
 

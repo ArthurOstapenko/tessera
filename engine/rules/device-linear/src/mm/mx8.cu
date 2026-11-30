@@ -117,16 +117,16 @@ static __device__ __forceinline__ void mx8_store_vec4(
     bool vec4) {
     if (vec4 && col + 3u < n) {
         if (!SPLIT && mode != 0u) {
-            v.x = dl_epilogue<false>(v.x, other, off, col, mode);
-            v.y = dl_epilogue<false>(v.y, other, off + 1u, col + 1u, mode);
-            v.z = dl_epilogue<false>(v.z, other, off + 2u, col + 2u, mode);
-            v.w = dl_epilogue<false>(v.w, other, off + 3u, col + 3u, mode);
+            v.x = matmul::epilogue<false>(v.x, other, off, col, mode);
+            v.y = matmul::epilogue<false>(v.y, other, off + 1u, col + 1u, mode);
+            v.z = matmul::epilogue<false>(v.z, other, off + 2u, col + 2u, mode);
+            v.w = matmul::epilogue<false>(v.w, other, off + 3u, col + 3u, mode);
         }
         mma::store_y4(out + off, v);
     } else {
         float vals[4] = {v.x, v.y, v.z, v.w};
         for (u32 j = 0u; j < 4u && col + j < n; j++) {
-            mma::store_y(out, off + j, SPLIT ? vals[j] : dl_epilogue<false>(vals[j], other, off + j, col + j, mode));
+            mma::store_y(out, off + j, SPLIT ? vals[j] : matmul::epilogue<false>(vals[j], other, off + j, col + j, mode));
         }
     }
 }
@@ -246,11 +246,11 @@ static __device__ __forceinline__ void mx8_load_stage(
     for (u32 dr = 0u; dr < 128u; dr += 32u) {
         u32 nr = r0_t + dr;
         u64 aligned = (u64(n0 + nr) * row_bytes + ch_off) & ~15ull;
-        dl_cp16(&sm.k.sw[st][nr][col16 << 2u], w + aligned + (col16 << 4u), n0 + nr < n);
+        matmul::cp16(&sm.k.sw[st][nr][col16 << 2u], w + aligned + (col16 << 4u), n0 + nr < n);
     }
     if (tid < 128u) {
         u64 aligned = (u64(n0 + tid) * row_bytes + ch_off) & ~15ull;
-        dl_cp16(&sm.k.sw[st][tid][32u], w + aligned + 128u, n0 + tid < n);
+        matmul::cp16(&sm.k.sw[st][tid][32u], w + aligned + 128u, n0 + tid < n);
     }
 #if defined(X_MXFP8)
     (void)xs; (void)k; (void)nblk;
@@ -259,15 +259,15 @@ static __device__ __forceinline__ void mx8_load_stage(
     for (u32 dr = 0u; dr < 128u; dr += 32u) {
         u32 mr = r0_t + dr;
         u64 aligned = (u64(r0 + mr) * row_bytes + ch_off) & ~15ull;
-        dl_cp16(&sm.k.sx[st][mr][col16 << 2u], xq + aligned + (col16 << 4u), r0 + mr < m);
+        matmul::cp16(&sm.k.sx[st][mr][col16 << 2u], xq + aligned + (col16 << 4u), r0 + mr < m);
     }
     if (tid < 128u) {
         bool ok = r0 + tid < m;
         u64 aligned = (u64(r0 + tid) * row_bytes + ch_off) & ~15ull;
         if (ok && aligned + 144ull > x_total) {
-            dl_cp8(&sm.k.sx[st][tid][32u], xq + aligned + 128u, true);
+            matmul::cp8(&sm.k.sx[st][tid][32u], xq + aligned + 128u, true);
         } else {
-            dl_cp16(&sm.k.sx[st][tid][32u], xq + aligned + 128u, ok);
+            matmul::cp16(&sm.k.sx[st][tid][32u], xq + aligned + 128u, ok);
         }
     }
 #else
@@ -275,14 +275,14 @@ static __device__ __forceinline__ void mx8_load_stage(
 #pragma unroll
     for (u32 dr = 0u; dr < 128u; dr += 32u) {
         u32 mr = r0_t + dr;
-        dl_cp16(&sm.k.sx[st][mr][(col16 ^ (mr & 7u)) << 2u],
+        matmul::cp16(&sm.k.sx[st][mr][(col16 ^ (mr & 7u)) << 2u],
                  xq + u64(r0 + mr) * k + k_off + (col16 << 4u), r0 + mr < m);
     }
     if (tid < 128u) {
         mx8_cp4(&sm.k.sxs[st][tid], xs + u64(r0 + tid) * nblk + (ch128 << 2u), r0 + tid < m);
     }
 #endif
-    dl_cp_commit();
+    matmul::cp_commit();
 }
 
 template <u32 PH, u32 BLK>
@@ -348,9 +348,9 @@ static __device__ __forceinline__ void mx8_phase_step(
     u32 n_base, u32 m_base, u32 g, u32 t, u32 odd_g, u32 lb_row, u32 lb_half, float acc[2][8][4]) {
     if (has_nxt) {
         mx8_load_stage(sm, st ^ 1u, nxt_ch, xq, xs, w, m, n, k, nblk, row_bytes, n0, r0, tid, r0_t, col16);
-        dl_cp_wait1();
+        matmul::cp_wait1();
     } else {
-        dl_cp_wait0();
+        matmul::cp_wait0();
     }
     prim::block_sync();
 #if defined(X_MXFP8)
@@ -382,7 +382,7 @@ static __device__ __forceinline__ void fg_mxfp8_mx8(
     u32 ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x;
     u32 p = SPLIT ? (blockIdx.x / nb) : 0u;
     u32 bx, by;
-    dl_swizzle(nb, mb, ob, blockIdx.y, bx, by);
+    matmul::swizzle(nb, mb, ob, blockIdx.y, bx, by);
     u32 n0 = bx << 7u, r0 = by << 7u;
 
     u32 chunks = k >> 8u, ch_per = SPLIT ? (chunks / ks) : chunks;
