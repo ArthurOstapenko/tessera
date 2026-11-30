@@ -1,20 +1,28 @@
-//! Native ROCm fused dual-RMS concat and cross-pass gate rules.
+//! Native ROCm/CUDA fused dual-RMS concat and cross-pass gate rules.
 
 use std::sync::OnceLock;
-use tessera_device::{Backend, ROCM_LACKS, f32_only, flatten_for, rocm_rule};
+use tessera_device::{Backend, ROCM_LACKS, cuda_rule, f32_only, flatten_for, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term,
+    Tree, load_key,
 };
 
 const KERNEL: &str = include_str!("gate.cu");
 const THREADS: usize = 256;
 const SMEM: usize = 32;
+const MM_NORM_SMEM: usize = (16 * 8 + 16) * 4;
+const MM_NORM_MIN_ROWS: usize = 2048;
 
 pub fn rocm_gate_source() -> &'static str {
     static ROCM: OnceLock<&'static str> = OnceLock::new();
     ROCM.get_or_init(|| flatten_for(Backend::Rocm, "gate.kernel", KERNEL))
+}
+
+pub fn cuda_gate_source() -> &'static str {
+    static CUDA: OnceLock<&'static str> = OnceLock::new();
+    CUDA.get_or_init(|| flatten_for(Backend::Cuda, "gate.kernel", KERNEL))
 }
 
 fn gate_needs(smem: usize) -> Needs {
@@ -523,4 +531,217 @@ fn check_gate(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     (!drafts.is_empty()).then_some(Ok(drafts))
 }
 
+#[derive(Clone, Copy, Debug)]
+struct GateMmNormSpec {
+    rows: usize,
+    width: usize,
+    rank: usize,
+    stride_h: usize,
+    off_h: usize,
+    stride_m: usize,
+    off_m: usize,
+    scale_a: f32,
+    eps: f32,
+    w_bf16: bool,
+}
+
+fn gate_mm_norm_entry(rank: usize) -> &'static str {
+    match rank {
+        32 => "cuda_gate_mm_norm_32_k",
+        64 => "cuda_gate_mm_norm_64_k",
+        _ => "cuda_gate_mm_norm_128_k",
+    }
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_gate_mm_norm",
+    sizes = [self.0.rows, self.0.width, self.0.rank],
+    work = self.0.rows * self.0.width * (self.0.rank * 2 + 4),
+    guess = GUESS * 0.5,
+    accepts = gate_mm_norm_accepts,
+    emits = f32_only,
+    needs = Needs { bf16_tile: true, ..needs(Backend::Cuda, MM_NORM_SMEM, THREADS) },
+    order = Order::PerConfig,
+    source = Source::cuda(cuda_gate_source(), gate_mm_norm_entry(self.0.rank)),
+    launches = gate_mm_norm_launches,
+    load = gate_mm_norm_load,
+    load_key = load_key((self.0.rows, self.0.width, self.0.rank, self.0.w_bf16)),
+)]
+struct CudaGateMmNorm(GateMmNormSpec);
+
+fn gate_mm_norm_accepts(k: &CudaGateMmNorm, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0..=2 => form.name() == F32_FORM.name(),
+        3 | 4 => form.name() == BF16_FORM.name(),
+        5 => {
+            form.name()
+                == if k.0.w_bf16 {
+                    BF16_FORM.name()
+                } else {
+                    F32_FORM.name()
+                }
+        }
+        _ => false,
+    }
+}
+
+fn gate_mm_norm_load(k: &CudaGateMmNorm, _: usize) -> Option<Load> {
+    let s = &k.0;
+    let buf = (4 * s.rows * s.width) as f64;
+    let g_bytes = (4 * s.rows * s.rank) as f64;
+    let w_bytes = (2 * s.width * s.rank) as f64;
+    let nw_bytes = ((if s.w_bf16 { 2 } else { 4 }) * s.width) as f64;
+    let groups = s.rows.div_ceil(16);
+    let ks = s.rank / 16;
+    Some(Load {
+        threads: groups * THREADS,
+        group: THREADS,
+        trips: (s.width / 64) as f64,
+        trip: Ops {
+            float: 24.0,
+            int: (4 * ks + 12) as f64,
+            special: 8.0,
+            loads: (4 * ks + 5) as f64,
+            stores: 3.0,
+            fresh: 1.0,
+            width: 8.0,
+            bf16_flops: (16 * s.rank) as f64,
+            ..Ops::default()
+        },
+        reads: vec![buf, buf, buf, g_bytes, w_bytes, w_bytes, nw_bytes],
+        written: 2.0 * buf,
+        flight: 256.0,
+        group_bytes: MM_NORM_SMEM as f64,
+    })
+}
+
+fn gate_mm_norm_launches(k: &CudaGateMmNorm, step: &Step) -> Vec<Launch> {
+    let s = &k.0;
+    let args = vec![
+        step.read(0),
+        step.read(1),
+        step.read(2),
+        step.read(3),
+        step.read(4),
+        step.read(5),
+        step.out(),
+        Arg::value(&s.scale_a),
+        Arg::value(&s.eps),
+        Arg::count(s.rows),
+        Arg::count(s.width),
+        Arg::count(s.stride_h),
+        Arg::count(s.off_h),
+        Arg::count(s.stride_m),
+        Arg::count(s.off_m),
+        Arg::count(usize::from(s.w_bf16)),
+    ];
+    let shape = Shape::Grid {
+        across: s.rows.div_ceil(16),
+        down: 1,
+        threads: THREADS,
+    };
+    vec![Launch { args, shape }]
+}
+
+fn peel_bf16_matmul_tanh(tree: &Tree, t: T, rows: usize, width: usize) -> Option<(T, T, usize)> {
+    if tree.root(t) || tree.node(t).term != Term::Stage(Stage::Act(Act::Tanh)) {
+        return None;
+    }
+    let mm = tree.node(t).args[0];
+    if tree.root(mm) || tree.node(mm).term != Term::Op(Op::Matmul) {
+        return None;
+    }
+    if tree.compute_at(mm) != Compute::Bf16 {
+        return None;
+    }
+    let &[g, w] = tree.node(mm).args.as_slice() else {
+        return None;
+    };
+    if tree.node(g).form.name() != F32_FORM.name() || tree.node(w).form.name() != BF16_FORM.name() {
+        return None;
+    }
+    let [n, k] = tree.node(w).shape[..] else {
+        return None;
+    };
+    if n != width || !matches!(k, 32 | 64 | 128) || tree.elements(g) != rows * k {
+        return None;
+    }
+    Some((g, w, k))
+}
+
+fn check_gate_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    let node = tree.node(at);
+    let Term::Stage(Stage::RmsNorm { eps }) = node.term else {
+        return None;
+    };
+    if node.form.name() != F32_FORM.name() {
+        return None;
+    }
+    let &[inner, w_norm] = node.args.as_slice() else {
+        return None;
+    };
+    let width = *node.shape.last()?;
+    let len = tree.elements(at);
+    if width == 0 || !width.is_multiple_of(64) || len == 0 || !len.is_multiple_of(width) {
+        return None;
+    }
+    let rows = len / width;
+    if rows < MM_NORM_MIN_ROWS || tree.root(inner) || tree.elements(w_norm) != width {
+        return None;
+    }
+    let w_bf16 = match tree.node(w_norm).form.name() {
+        "f32" => false,
+        "bf16" => true,
+        _ => return None,
+    };
+    let GateMatch { h, a, b, scale_a } = match_gate_expr(tree, inner, len)?;
+    let (ax, ay) = peel_mul_pair(tree, a, len)?;
+    let (bx, by) = peel_mul_pair(tree, b, len)?;
+    let fg_raw = if ax == h {
+        ay
+    } else if ay == h {
+        ax
+    } else {
+        return None;
+    };
+    let (msg_raw, mg_raw) = if is_matmul_tanh(tree, bx) {
+        (by, bx)
+    } else {
+        (bx, by)
+    };
+    let (h_src, stride_h, off_h) = peel_slice(tree, h, rows, width);
+    let (m_src, stride_m, off_m) = peel_slice(tree, msg_raw, rows, width);
+    if !stride_h.is_multiple_of(2)
+        || !off_h.is_multiple_of(2)
+        || !stride_m.is_multiple_of(2)
+        || !off_m.is_multiple_of(2)
+    {
+        return None;
+    }
+    let (g_f, w_fg, rank) = peel_bf16_matmul_tanh(tree, fg_raw, rows, width)?;
+    let (g_m, w_mg, rank_m) = peel_bf16_matmul_tanh(tree, mg_raw, rows, width)?;
+    if g_f != g_m || rank != rank_m {
+        return None;
+    }
+    let spec = GateMmNormSpec {
+        rows,
+        width,
+        rank,
+        stride_h,
+        off_h,
+        stride_m,
+        off_m,
+        scale_a,
+        eps,
+        w_bf16,
+    };
+    Some(Ok(vec![Draft::new(
+        CudaGateMmNorm(spec),
+        vec![h_src, m_src, g_f, w_fg, w_mg, w_norm],
+        len,
+    )]))
+}
+
 rocm_rule!("rocm_gate", check = check_gate);
+cuda_rule!("cuda_gate", check = check_gate_cuda);
