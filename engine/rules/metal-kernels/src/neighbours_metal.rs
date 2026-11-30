@@ -162,4 +162,4 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(vec![Draft::new(k, [near.src, near.ids, w], len)])
 }
 
-tessera_lower::rule!("neighbours_metal", propose);
+tessera_lower::rule!("neighbours_metal", propose, lacks = LACKS);

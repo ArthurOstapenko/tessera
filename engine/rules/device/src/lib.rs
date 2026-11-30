@@ -41,12 +41,7 @@ macro_rules! device_rule {
         $crate::__lower::rule!($name, $propose, why = $why, lacks = $lacks);
     };
     ($lacks:path, $name:literal, $propose:path) => {
-        const _: () = {
-            fn why(_: &$crate::__lower::Tree, _: $crate::__lower::T) -> Option<String> {
-                None
-            }
-            $crate::device_rule!($lacks, $name, $propose, why = why);
-        };
+        $crate::__lower::rule!($name, $propose, lacks = $lacks);
     };
     ($lacks:path, $name:literal, check = $check:path) => {
         const _: () = {

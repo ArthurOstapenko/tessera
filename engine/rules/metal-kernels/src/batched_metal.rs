@@ -163,4 +163,4 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(vec![Draft::new(kernel, reads, len)])
 }
 
-tessera_lower::rule!("batched_metal", propose);
+tessera_lower::rule!("batched_metal", propose, lacks = METAL_LACKS);

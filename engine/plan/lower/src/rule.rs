@@ -355,6 +355,14 @@ macro_rules! rule {
     ($name:literal, $propose:path, why = $why:path) => {
         $crate::rule!($name, $propose, why = $why, lacks = &[]);
     };
+    ($name:literal, $propose:path, lacks = $lacks:expr) => {
+        const _: () = {
+            fn why(_: &$crate::Tree, _: $crate::T) -> Option<String> {
+                None
+            }
+            $crate::rule!($name, $propose, why = why, lacks = $lacks);
+        };
+    };
     ($name:literal, $propose:path, why = $why:path, lacks = $lacks:expr) => {
         const _: () = {
             static FAST: $crate::rule::FastRule = $crate::rule::FastRule {

@@ -82,7 +82,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     fits(&sizes).then(|| vec![Draft::new(IndexerMetal(sizes), reads, sizes.out_len())])
 }
 
-tessera_lower::rule!("indexer_metal", propose);
+tessera_lower::rule!(
+    "indexer_metal",
+    propose,
+    lacks = tessera_lower::Backend::Metal.others()
+);
 
 /// Whether `s` fits the native Metal MMA Lightning Indexer kernel.
 fn fits(s: &Sizes) -> bool {

@@ -403,4 +403,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
 }
 
-tessera_lower::rule!("mla_metal", propose);
+tessera_lower::rule!(
+    "mla_metal",
+    propose,
+    lacks = tessera_lower::Backend::Metal.others()
+);

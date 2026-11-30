@@ -31,90 +31,29 @@ fn grid_reaches_rules() {
     let mut device = Device::guess(&settings);
     let timed = Grid::tiny().run(&mut device, &settings).unwrap();
     assert!(device.samples() > 0 && !device.name.is_empty());
-    // CPU and compiled device rules need matching hardware.
-    let device_rules = [
-        "trellis_mma",
-        "trellis_metal",
-        "delta_metal",
-        "conv_metal",
-        "mm_metal",
-        "lanes_metal",
-        "tiled_metal",
-        "stacked_metal",
-        "argmax_metal",
-        "attn_res_metal",
-        "batched_metal",
-        "neighbours_metal",
-        "flash_sunk_metal",
-        "indexer_metal",
+    // The tiny grid does not build these rules' ops.
+    let unmatched = [
         "conv_span",
-        "conv_span_cuda",
         "dflash_conv",
-        "flash_sunk",
-        "listed_split",
-        "kv_norm_scatter",
-        "block_metal",
-        "moe_metal",
-        "fast_gemv",
-        "fast_mm",
-        "fast_mm_bf128",
-        "fast_mm_mx8",
-        "fast_mm_mx8_r64",
-        "fast_mm_mxfp8_wide",
-        "fast_mm_multi",
-        "fast_mm_multi_mx8",
-        "fast_norm_mxfp8",
-        "fast_stacked",
-        "stacked_fused",
-        "fast_mla_attend",
-        "fast_mla_attend_64",
-        "fast_gqa_attend",
-        "attn_metal",
-        "mla_metal",
-        "fast_indexer",
-        "fast_group_index",
         "group_index",
-        "cpu_group_index",
+        "kv_norm_scatter",
+        "listed_split",
         "qsa",
-        "fast_top_k",
-        "picked_trellis",
-        "picked_trellis_prefill",
-        "picked_trellis_metal",
-        "picked_bf16",
-        "rocm_gemv",
-        "rocm_mm",
-        "rocm_argmax",
-        "rocm_lmhead_argmax",
-        "rocm_trellis_mma",
-        "rocm_picked_trellis",
-        "flash_packed_cuda",
-        "flash_packed_rocm",
-        "flash_sunk_cuda",
-        "flash_sunk_cuda_fallback",
-        "flash_sunk_rocm",
-        "cuda_decode_sunk",
-        "cuda_decode_verify_tc",
-        "rocm_decode_sunk",
-        "rocm_delta",
-        "rocm_conv1d",
-        "rocm_gate",
-        "cuda_gate",
-        "cuda_route",
-        "rocm_route",
-        "attn_res_cuda",
-        "attn_res_rocm",
+        "stacked_fused",
     ];
-    // The grid reaches picked trellis on CUDA and Metal.
-    let cuda = device.platform.backend == "cuda";
-    let metal = device.platform.backend == "metal";
-    let picked_match =
-        |name| (cuda && name == "picked_trellis") || (metal && name == "picked_trellis_metal");
-    let device_only = |name| device_rules.contains(&name) && !picked_match(name);
-    let skipped = |r: &&&tessera_lower::Rule| r.name.starts_with("cpu_") || device_only(r.name);
-    for rule in rules().iter().filter(|r| !skipped(r)) {
-        let ran = timed.iter().any(|(step, _)| step.rule == rule.name);
-        assert!(ran, "the grid never ran {}", rule.name);
+    let mut missed = Vec::new();
+    for rule in rules().iter() {
+        // CPU and backend-only rules need matching hardware.
+        let hardware = rule.name.starts_with("cpu_") || !rule.propose.lacks().is_empty();
+        if hardware || unmatched.contains(&rule.name) {
+            continue;
+        }
+        if !timed.iter().any(|(step, _)| step.rule == rule.name) {
+            missed.push(rule.name);
+        }
     }
+    let on = &device.platform.backend;
+    assert!(missed.is_empty(), "the grid on {on} never ran {missed:?}");
     // Everything is known now, so a second pass times nothing.
     assert!(Grid::tiny().run(&mut device, &settings).unwrap().is_empty());
     // A later run on this platform reads what this stored.

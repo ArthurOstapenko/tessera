@@ -251,4 +251,4 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(vec![Draft::new(kernel, [x, b.leaf], tree.elements(at))])
 }
 
-tessera_lower::rule!("stacked_metal", propose);
+tessera_lower::rule!("stacked_metal", propose, lacks = LACKS);
