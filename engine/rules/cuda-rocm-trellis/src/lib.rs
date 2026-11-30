@@ -60,16 +60,11 @@ fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
         return 1;
     }
     let ob = n / BLOCK;
-    let custom_target = tree.knobs.get(rule, "target_small").is_some()
-        || tree.knobs.get(rule, "target_large").is_some();
-    if !custom_target && m <= 4 && ob >= 32 && ibs <= 16 {
-        return 1;
-    }
     let small = tree.knobs.get(rule, "target_small").unwrap_or(288);
     let target = if m <= 2 {
         small
     } else if m <= 16 {
-        tree.knobs.get(rule, "target_large").unwrap_or(128)
+        tree.knobs.get(rule, "target_large").unwrap_or(192)
     } else {
         tree.knobs.get(rule, "target_large").unwrap_or(96)
     };
