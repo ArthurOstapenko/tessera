@@ -31,14 +31,20 @@ namespace trellis = tessera::trellis;
 #define FC1_TURN_MIN_BLOCKS 2
 #endif
 #ifndef FC1_PF_MIN_BLOCKS
-#if GLM53_PF1_SLOTS <= 4u
+#if GLM53_PF1_SLOTS == 1u
+#define FC1_PF_MIN_BLOCKS 4
+#elif GLM53_PF1_SLOTS <= 4u
 #define FC1_PF_MIN_BLOCKS 3
 #else
 #define FC1_PF_MIN_BLOCKS 2
 #endif
 #endif
 #ifndef FC2_PF_MIN_BLOCKS
+#if GLM53_PF1_SLOTS == 1u
+#define FC2_PF_MIN_BLOCKS 4
+#else
 #define FC2_PF_MIN_BLOCKS 3
+#endif
 #endif
 #ifdef FINISH_MIN_BLOCKS
 #define FINISH_BOUNDS __launch_bounds__(256, FINISH_MIN_BLOCKS)
@@ -89,9 +95,11 @@ static __device__ __forceinline__ void pf_cp_async16(void* dst, const void* src)
   u32 addr = static_cast<u32>(__cvta_generic_to_shared(dst));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src));
 }
-union alignas(16) Pf1Smem { struct { u32 btab[2][GLM53_PF1_SLOTS * MX8_TILE], wtiles[2][2048]; } k; float out[32][128]; };
+constexpr u32 PF_OUT_ROWS = (GLM53_PF1_SLOTS == 1u) ? 8u : 32u;
+constexpr u32 PF2_WTILE_BUFS = (GLM53_PF1_SLOTS <= 4u) ? 2u : 1u;
+union alignas(16) Pf1Smem { struct { u32 btab[2][GLM53_PF1_SLOTS * MX8_TILE], wtiles[2][2048]; } k; float out[PF_OUT_ROWS][128]; };
 struct alignas(16) Pf1TurnSmem { u32 btab_g[8u * MX8_TILE], btab_u[8u * MX8_TILE]; };
-union alignas(16) Pf2Smem { struct { u32 btab[2][GLM53_PF1_SLOTS * MX8_TILE], wtiles[2048]; } k; float out[32][128]; };
+union alignas(16) Pf2Smem { struct { u32 btab[2][GLM53_PF1_SLOTS * MX8_TILE], wtiles[PF2_WTILE_BUFS][2048]; } k; float out[PF_OUT_ROWS][128]; };
 
 // Rotates and packs gate/up activations for one slot block.
 template <typename TokFn>
@@ -137,10 +145,11 @@ static __device__ __forceinline__ void pf_cp_one(
   asm volatile("cp.async.commit_group;");
 }
 #else
-union alignas(16) Pf1Smem { struct { u32 btab[2][GLM53_PF1_SLOTS * MX8_TILE], wtiles[1][2048]; } k; float out[32][128]; };
-union alignas(16) Pf2Smem { struct { u32 btab[1][GLM53_PF1_SLOTS * MX8_TILE], wtiles[2048]; } k; float out[32][128]; };
+constexpr u32 PF_OUT_ROWS = (GLM53_PF1_SLOTS == 1u) ? 8u : 32u;
+union alignas(16) Pf1Smem { struct { u32 btab[2][GLM53_PF1_SLOTS * MX8_TILE], wtiles[1][2048]; } k; float out[PF_OUT_ROWS][128]; };
+union alignas(16) Pf2Smem { struct { u32 btab[1][GLM53_PF1_SLOTS * MX8_TILE], wtiles[1][2048]; } k; float out[PF_OUT_ROWS][128]; };
 #endif
-constexpr u32 ACT_CHUNK = 8u * MX8_TILE;
+constexpr u32 ACT_CHUNK = GLM53_PF1_SLOTS * MX8_TILE;
 
 template <u32 SPAN>
 static __device__ __forceinline__ void pf_scatter_acc(
@@ -158,7 +167,7 @@ static __device__ __forceinline__ void pf_scatter_acc(
 // Transposes MMA accumulators via smem into per-warp row vectors.
 template <u32 NT>
 static __device__ __forceinline__ void transpose_acc(
-    const float acc[NT][4], float sm_out[32][128], float dst[NT][4], u32 n) {
+    const float acc[NT][4], float sm_out[][128], float dst[NT][4], u32 n) {
   u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u;
   u32 col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
 #pragma unroll
@@ -228,22 +237,33 @@ static __device__ __forceinline__ void pf_fc2_loop(
   pf_stage_fc2_act<NT>(act_slot, sm.k.btab[0], tid);
   for (u32 c = 0u; c < upto; c++) {
     u32 st = c & 1u;
-    if (c + 1u < upto) pf_stage_fc2_act<NT>(act_slot + (u64)(c + 1u) * ACT_CHUNK, sm.k.btab[st ^ 1u], tid);
-    trellis::blk_store<K>(nw, tid, sm.k.wtiles);
-    if (c + 1u < upto) asm volatile("cp.async.wait_group 1;"); else asm volatile("cp.async.wait_group 0;");
-    prim::block_sync();
-    if (c + 1u < upto) { gb += sG; trellis::blk_load<K>(gb, tid, aligned, nw); }
-    pf_blk_mma<K, BOOK, NT>(sm.k.wtiles, sm.k.btab[st], j, lane, wm, acc);
-    if (c + 1u < upto) prim::block_sync();
+    if constexpr (PF2_WTILE_BUFS > 1u) {
+      trellis::blk_store<K>(nw, tid, sm.k.wtiles[st]);
+      asm volatile("cp.async.wait_group 0;");
+      prim::block_sync();
+      if (c + 1u < upto) {
+        pf_stage_fc2_act<NT>(act_slot + (u64)(c + 1u) * ACT_CHUNK, sm.k.btab[st ^ 1u], tid);
+        gb += sG; trellis::blk_load<K>(gb, tid, aligned, nw);
+      }
+      pf_blk_mma<K, BOOK, NT>(sm.k.wtiles[st], sm.k.btab[st], j, lane, wm, acc);
+    } else {
+      if (c + 1u < upto) pf_stage_fc2_act<NT>(act_slot + (u64)(c + 1u) * ACT_CHUNK, sm.k.btab[st ^ 1u], tid);
+      trellis::blk_store<K>(nw, tid, sm.k.wtiles[0]);
+      if (c + 1u < upto) asm volatile("cp.async.wait_group 1;"); else asm volatile("cp.async.wait_group 0;");
+      prim::block_sync();
+      if (c + 1u < upto) { gb += sG; trellis::blk_load<K>(gb, tid, aligned, nw); }
+      pf_blk_mma<K, BOOK, NT>(sm.k.wtiles[0], sm.k.btab[st], j, lane, wm, acc);
+      if (c + 1u < upto) prim::block_sync();
+    }
   }
 #else
   for (u32 c = 0u; c < upto; c++) {
     if (c > 0u) prim::block_sync();
     pf_stage_fc2_act<NT>(act_slot + (u64)c * ACT_CHUNK, sm.k.btab[0], tid);
-    trellis::blk_store<K>(nw, tid, sm.k.wtiles);
+    trellis::blk_store<K>(nw, tid, sm.k.wtiles[0]);
     prim::block_sync();
     if (c + 1u < upto) { gb += sG; trellis::blk_load<K>(gb, tid, aligned, nw); }
-    pf_blk_mma<K, BOOK, NT>(sm.k.wtiles, sm.k.btab[0], j, lane, wm, acc);
+    pf_blk_mma<K, BOOK, NT>(sm.k.wtiles[0], sm.k.btab[0], j, lane, wm, acc);
   }
 #endif
 }

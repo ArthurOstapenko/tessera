@@ -7,6 +7,7 @@ const ROUTE: &str = "glm53_route";
 const ROUTE_GEMV: &str = "glm53_route_gemv";
 const ROUTE_TC_BF16: &str = "glm53_route_tc_bf16";
 const FC1: &str = "glm53_fc1";
+const SWIGLU_PACK: &str = "glm53_swiglu_pack";
 const FC2: &str = "glm53_fc2";
 const FC1_TURN: &str = "glm53_fc1_turn";
 const FC1_PF: &str = "glm53_fc1_pf";
@@ -185,6 +186,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     let ibs = hidden / 128;
     let prefill_rows = r.knob(NAME, "prefill").unwrap_or(16);
     let prefill = rows > prefill_rows;
+    let use_fc2_pf = !prefill && r.knob(NAME, "ns2").is_none();
     let inline_turn = prefill
         && r.knob(NAME, "inline_turn")
             .map(|v| v != 0)
@@ -202,7 +204,9 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             v
         }
         None => {
-            if prefill && inline_turn {
+            if prefill && inline_turn && rows <= 16 {
+                8
+            } else if prefill && inline_turn {
                 32
             } else if prefill {
                 64
@@ -211,7 +215,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             }
         }
     };
-    let z_chunks = if prefill { 0 } else { chunks };
+    let z_chunks = if prefill || use_fc2_pf { 0 } else { chunks };
     let ks1_want = r.knob(NAME, "ks1").unwrap_or_else(|| {
         if rows == 1 {
             8
@@ -355,10 +359,39 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
         }
         defs
     };
+    let fc2_pf_step = |act_out: Place| {
+        let c2 = [&[rows, hidden, ffn, picks][..], &codes2, &[first, wide]].concat();
+        let mut defs = fc_defs(
+            codes2,
+            r.knob(NAME, "pf2_min_blocks")
+                .map(|v| ("FC2_PF_MIN_BLOCKS", v)),
+        );
+        if slot_cap <= 8 {
+            defs.push(("GLM53_PF1_SLOTS".into(), "1u".into()));
+        } else if slot_cap <= 32 {
+            defs.push(("GLM53_PF1_SLOTS".into(), "4u".into()));
+        }
+        grid_offer(
+            FC2_PF,
+            vec![
+                plan,
+                act_out,
+                down.read(),
+                shared_down.part(0),
+                down_sv.read(),
+                signs_out.read(),
+                shared_down.part(2),
+            ],
+            rows * (picks + 1) * hidden / 2,
+            &c2,
+            (ibs, total_slots),
+            total_slots * hidden * ffn,
+            defs,
+        )
+    };
     let mut steps = vec![route];
     let z_src = if prefill {
         let c1 = [&[rows, hidden, ffn, picks][..], &codes1, &[first, wide]].concat();
-        let c2 = [&[rows, hidden, ffn, picks][..], &codes2, &[first, wide]].concat();
         let (x_turned, act_out, z_pf) = if inline_turn {
             (
                 Place::Read(0),
@@ -406,17 +439,13 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             r.knob(NAME, "pf1_min_blocks")
                 .map(|v| ("FC1_PF_MIN_BLOCKS", v)),
         );
-        let mut pf2_defs = fc_defs(
-            codes2,
-            r.knob(NAME, "pf2_min_blocks")
-                .map(|v| ("FC2_PF_MIN_BLOCKS", v)),
-        );
         if inline_turn {
             pf1_defs.push(("GLM53_INLINE_TURN".into(), "1".into()));
         }
-        if slot_cap <= 32 {
+        if slot_cap <= 8 {
+            pf1_defs.push(("GLM53_PF1_SLOTS".into(), "1u".into()));
+        } else if slot_cap <= 32 {
             pf1_defs.push(("GLM53_PF1_SLOTS".into(), "4u".into()));
-            pf2_defs.push(("GLM53_PF1_SLOTS".into(), "4u".into()));
         }
         steps.extend([
             grid_offer(
@@ -428,23 +457,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                 total_slots * 2 * hidden * ffn,
                 pf1_defs,
             ),
-            grid_offer(
-                FC2_PF,
-                vec![
-                    plan,
-                    act_out,
-                    down.read(),
-                    shared_down.part(0),
-                    down_sv.read(),
-                    signs_out.read(),
-                    shared_down.part(2),
-                ],
-                rows * (picks + 1) * hidden / 2,
-                &c2,
-                (ibs, total_slots),
-                total_slots * hidden * ffn,
-                pf2_defs,
-            ),
+            fc2_pf_step(act_out),
         ]);
         z_pf
     } else {
@@ -467,25 +480,46 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                 .map(|f| [f.part(0), f.part(1)])
                 .concat(),
         );
-        let mut r2 = vec![plan, gpart];
-        r2.extend([gate_sv, up_sv, down_su, down].map(|f| f.read()));
-        r2.extend([shared_gate.part(2), shared_up.part(2)]);
-        r2.extend([shared_down.part(0), shared_down.part(1)]);
-        steps.extend([
-            grid_offer(
-                FC1,
-                r1,
-                total_slots * chunks * 2 * ks1 * max_col * 128,
-                &c1,
-                (chunks * 2 * ks1, total_slots),
-                total_slots * 2 * hidden * ffn,
-                fc_defs(
-                    codes1,
-                    r.knob(NAME, "fc1_min_blocks")
-                        .map(|v| ("FC1_MIN_BLOCKS", v)),
-                ),
+        steps.push(grid_offer(
+            FC1,
+            r1,
+            total_slots * chunks * 2 * ks1 * max_col * 128,
+            &c1,
+            (chunks * 2 * ks1, total_slots),
+            total_slots * 2 * hidden * ffn,
+            fc_defs(
+                codes1,
+                r.knob(NAME, "fc1_min_blocks")
+                    .map(|v| ("FC1_MIN_BLOCKS", v)),
             ),
-            grid_offer(
+        ));
+        if use_fc2_pf {
+            let act_out = Place::Draft { draft: 2 };
+            let z_pf = Place::Draft { draft: 3 };
+            let mut r_pack = vec![plan, gpart];
+            r_pack.extend([gate_sv, up_sv, down_su].map(|f| f.read()));
+            r_pack.extend([shared_gate.part(2), shared_up.part(2), shared_down.part(1)]);
+            let mut pack_defs = defs_with(None);
+            pack_defs.push(("GLM53_PF1_SLOTS".into(), "1u".into()));
+            steps.extend([
+                grid_offer(
+                    SWIGLU_PACK,
+                    r_pack,
+                    total_slots * chunks * 512,
+                    &[rows, ffn, wide, ks1],
+                    (chunks, total_slots),
+                    total_slots * ffn * max_col,
+                    pack_defs,
+                ),
+                fc2_pf_step(act_out),
+            ]);
+            z_pf
+        } else {
+            let mut r2 = vec![plan, gpart];
+            r2.extend([gate_sv, up_sv, down_su, down].map(|f| f.read()));
+            r2.extend([shared_gate.part(2), shared_up.part(2)]);
+            r2.extend([shared_down.part(0), shared_down.part(1)]);
+            steps.push(grid_offer(
                 FC2,
                 r2,
                 rows * (picks + 1) * chunks * hidden / 2,
@@ -497,11 +531,11 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                     r.knob(NAME, "fc2_min_blocks")
                         .map(|v| ("FC2_MIN_BLOCKS", v)),
                 ),
-            ),
-        ]);
-        z
+            ));
+            z
+        }
     };
-    let finish_shape = if prefill {
+    let finish_shape = if z_chunks == 0 {
         Shape::grid(hidden / 128, rows.div_ceil(8), 256)
     } else {
         Shape::grid(hidden / 128, rows, (picks + 1) * 32)
@@ -552,7 +586,7 @@ fn grid_offer(
 
 tessera_guest::exports! {
     rules: { NAME => Kind::Moe },
-    kernels: { "moe.cu": [ROUTE, ROUTE_GEMV, ROUTE_TC_BF16, FC1, FC2, FC1_TURN, FC1_PF, FC2_PF, FINISH] },
+    kernels: { "moe.cu": [ROUTE, ROUTE_GEMV, ROUTE_TC_BF16, FC1, SWIGLU_PACK, FC2, FC1_TURN, FC1_PF, FC2_PF, FINISH] },
     files: ["mx8.cuh", "shared.cuh", "route.cuh"],
     knobs: [
         (NAME, "prefill", 0, 2048),

@@ -18,7 +18,13 @@ use tessera_testkit::{Noise, cosine_f32, max_abs_diff, weights};
 use tessera_trace::{DType, Dim, EntryKind, Graph, Model, Port, Role, TensorType, Weights};
 
 const NAME: &str = "glm53_moe";
-const KERNELS: [&str; 4] = ["glm53_route", "glm53_fc1", "glm53_fc2", "glm53_finish"];
+const KERNELS: [&str; 5] = [
+    "glm53_route",
+    "glm53_fc1",
+    "glm53_swiglu_pack",
+    "glm53_fc2_pf",
+    "glm53_finish",
+];
 const TEXT: &str = include_str!("../../../../examples/recipes/glm53-moe/model/src/moe.cu");
 const ROWS: usize = 3;
 

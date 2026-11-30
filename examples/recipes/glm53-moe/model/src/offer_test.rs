@@ -90,7 +90,7 @@ fn offer_row_bounds() {
     for rows in [1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
         for experts in [256, 32] {
             let got = offer(&site(rows, experts, 512, 256)).expect("must accept");
-            assert_eq!(got.len(), if rows > 64 { 5 } else { 4 });
+            assert_eq!(got.len(), if rows <= 16 || rows > 64 { 5 } else { 4 });
             let rks = if rows > 8 && rows <= 64 {
                 let nb = experts / 32;
                 let rm = rows.div_ceil(32);
@@ -168,7 +168,7 @@ fn mixed_fc_widths() {
         tessera_guest::site::Count::Fixed(2)
     ));
     assert!(matches!(
-        got[2].counts[4],
+        got[3].counts[4],
         tessera_guest::site::Count::Fixed(3)
     ));
 }
