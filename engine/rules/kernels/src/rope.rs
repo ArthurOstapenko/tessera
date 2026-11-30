@@ -6,7 +6,7 @@ use tessera_graph::{DType, Op, Order, Pairs, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::{
     Draft, Home, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, ToArg, Tree,
-    knob, sites,
+    knob, load_key, sites,
 };
 
 knob!("rope", "threads", 1, 1024);
@@ -333,7 +333,7 @@ fn norm_rope<const ADJACENT: bool>(
     accepts = norm_rope_accepts,
     emits = norm_rope_emits,
     source = norm_rope_source,
-    load = norm_rope_load,
+    load = norm_rope_load, load_key = load_key((self.positions, self.heads, self.width, self.adjacent, self.weighted, self.x_form.name(), self.w_form.name(), self.out_form.name())),
     unproven,
 )]
 pub(crate) struct NormRope {
@@ -545,7 +545,7 @@ fn norm_rope4(
     accepts = norm_rope4_accepts,
     emits = norm_rope4_emits,
     source = norm_rope4_source,
-    load = norm_rope4_load,
+    load = norm_rope4_load, load_key = load_key((self.positions, self.heads, self.weighted, self.x_form.name(), self.w_form.name())),
     overwrites,
     unproven,
 )]
@@ -700,7 +700,7 @@ fn slice_rope(
     accepts = slice_rope_accepts,
     emits = slice_rope_emits,
     source = slice_rope_source,
-    load = slice_rope_load,
+    load = slice_rope_load, load_key = load_key((self.positions, self.heads, self.width, self.wide, self.in_form.name(), self.out_form.name())),
     unproven,
 )]
 pub(crate) struct SliceRope {

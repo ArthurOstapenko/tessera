@@ -48,6 +48,12 @@ fn heads_per_group(positions: usize, heads: usize) -> usize {
     source = metal_source(self),
     launches = metal_launches,
     load = metal_load,
+    load_key = tessera_lower::load_key((
+        self.positions,
+        self.heads,
+        self.turned,
+        self.form.name(),
+    )),
     overwrites,
     unproven,
 )]

@@ -141,3 +141,185 @@ fn lane_softmax_neg_inf() {
         }
     }
 }
+
+#[test]
+fn load_keys_distinct() {
+    use tessera_graph::DimName::{HeadDim, Heads};
+    use tessera_graph::Pairs;
+    use tessera_lower::{Limits, Platform};
+
+    let dev_for = |backend: &str, name: &str| {
+        Device::default().on(Platform {
+            name: name.into(),
+            backend: backend.into(),
+            units: 48,
+            bandwidth: 273e9,
+            limits: Limits::assumed(),
+            ..Platform::default()
+        })
+    };
+    let cuda = dev_for("cuda", "NVIDIA GB10");
+    let metal = dev_for("metal", "Apple M4 Pro");
+
+    let key_of = |g: &Graph, sizes: &[(tessera_graph::DimName, u64)], dev: &Device, want: &str| {
+        let plan = lower(g, 0, sizes, dev).unwrap();
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == want)
+            .unwrap_or_else(|| {
+                let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                panic!("expected {want} in {names:?}");
+            });
+        let key = step
+            .kernel
+            .load_key()
+            .unwrap_or_else(|| panic!("{want} missing load_key"));
+        assert_eq!(
+            cuda.step_seconds(&plan, step),
+            cuda.step_seconds(&plan, step)
+        );
+        key
+    };
+
+    // LaneSoftmax
+    let sm = softmax_graph(128);
+    let sm_a = key_of(
+        &sm,
+        &[(Rows, 4)],
+        &cuda.clone().favoring("lane_softmax"),
+        "lane_softmax",
+    );
+    let sm_b = key_of(
+        &sm,
+        &[(Rows, 8)],
+        &cuda.clone().favoring("lane_softmax"),
+        "lane_softmax",
+    );
+    assert_ne!(sm_a, sm_b);
+
+    let p = |role, ty| Port { role, ty };
+    fn t_f32<const N: usize>(d: [tessera_graph::DimName; N]) -> TensorType {
+        TensorType::new(d, DType::F32)
+    }
+
+    // L2Clip
+    let clip_g = {
+        let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, 8)]);
+        let [x] = m.entry(EntryKind::Forward, [p(Role::Logits, t_f32([Rows, Hidden]))]);
+        m.finish([(Role::Logits, &x.l2_clip(1.0, 1e-3))])
+    };
+    let clip_a = key_of(
+        &clip_g,
+        &[(Rows, 4)],
+        &cuda.clone().favoring("l2_clip"),
+        "l2_clip",
+    );
+    let clip_b = key_of(
+        &clip_g,
+        &[(Rows, 8)],
+        &cuda.clone().favoring("l2_clip"),
+        "l2_clip",
+    );
+    assert_ne!(clip_a, clip_b);
+
+    // LayerNorm
+    let ln_g = {
+        let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, 128)]);
+        let [x] = m.entry(EntryKind::Forward, [p(Role::Logits, t_f32([Rows, Hidden]))]);
+        m.finish([(Role::Logits, &x.center().rms(1e-5))])
+    };
+    let ln_a = key_of(
+        &ln_g,
+        &[(Rows, 4)],
+        &cuda.clone().favoring("layer_norm"),
+        "lane_layer_norm",
+    );
+    let ln_b = key_of(
+        &ln_g,
+        &[(Rows, 8)],
+        &cuda.clone().favoring("layer_norm"),
+        "lane_layer_norm",
+    );
+    assert_ne!(ln_a, ln_b);
+
+    // NormRope (width=64) and NormRope4 (width=128)
+    let rope_norm_g = |w: u64| {
+        use tessera_graph::Shape;
+        let m = Model::new(vec![
+            Dim::bounded(Rows, 64),
+            Dim::fixed(Heads, 4),
+            Dim::fixed(HeadDim, w),
+        ]);
+        let pos_ty = TensorType::new(Shape(vec![Rows.into(), 3.into()]), DType::U32);
+        let [x, coords] = m.entry(
+            EntryKind::Forward,
+            [
+                p(Role::Tokens, t_f32([Rows, Heads, HeadDim])),
+                p(Role::Positions, pos_ty),
+            ],
+        );
+        let s = (w / 2) as u32;
+        let y = x.act(Act::Silu).rms(1e-6).mrope(
+            &coords,
+            10_000.0,
+            [s / 2, s / 4, s - s / 2 - s / 4],
+            false,
+        );
+        m.finish([(Role::Logits, &y)])
+    };
+    let nr_g = rope_norm_g(64);
+    assert_ne!(
+        key_of(&nr_g, &[(Rows, 4)], &cuda, "rms_rope"),
+        key_of(&nr_g, &[(Rows, 8)], &cuda, "rms_rope"),
+    );
+    let nr4_g = rope_norm_g(128);
+    assert_ne!(
+        key_of(&nr4_g, &[(Rows, 4)], &cuda, "rms_rope4"),
+        key_of(&nr4_g, &[(Rows, 8)], &cuda, "rms_rope4"),
+    );
+
+    // SliceRope
+    let sr_g = {
+        let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, 256)]);
+        let pos_ty = TensorType::new([Rows], DType::U32);
+        let [x, pos] = m.entry(
+            EntryKind::Forward,
+            [
+                p(Role::Tokens, t_f32([Rows, Hidden])),
+                p(Role::Positions, pos_ty),
+            ],
+        );
+        let q = x
+            .slice(1, 0, 128)
+            .reshape(vec![Rows.into(), 2.into(), 64.into()]);
+        m.finish([(Role::Logits, &q.rope(&pos, 10_000.0, Pairs::Halves))])
+    };
+    let no_slice = cuda.clone().without("strided_x4").without("strided");
+    assert_ne!(
+        key_of(&sr_g, &[(Rows, 4)], &no_slice, "slice_rope_x4"),
+        key_of(&sr_g, &[(Rows, 8)], &no_slice, "slice_rope_x4"),
+    );
+
+    // RopeMetal
+    let rm_g = {
+        let m = Model::new(vec![
+            Dim::bounded(Rows, 64),
+            Dim::fixed(Heads, 4),
+            Dim::fixed(HeadDim, 64),
+        ]);
+        let pos_ty = TensorType::new([Rows], DType::U32);
+        let [x, pos] = m.entry(
+            EntryKind::Forward,
+            [
+                p(Role::Tokens, t_f32([Rows, Heads, HeadDim])),
+                p(Role::Positions, pos_ty),
+            ],
+        );
+        m.finish([(Role::Logits, &x.rope(&pos, 10_000.0, Pairs::Halves))])
+    };
+    assert_ne!(
+        key_of(&rm_g, &[(Rows, 4)], &metal, "rope_metal"),
+        key_of(&rm_g, &[(Rows, 8)], &metal, "rope_metal"),
+    );
+}

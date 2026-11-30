@@ -24,6 +24,28 @@ use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, Tree};
     emits_at = ln_emits_at,
     source = ln_source,
     load = ln_load,
+    load_key = tessera_lower::load_key((
+        (
+            self.rows,
+            self.width,
+            self.eps.to_bits(),
+            self.add2,
+            self.add_bias,
+            self.weighted,
+            self.biased,
+            self.save_sum,
+        ),
+        (self.block, self.warps, self.cache_trips, self.ahead),
+        (
+            self.a_form.name(),
+            self.b_form.name(),
+            self.in_bias_form.name(),
+            self.w_form.name(),
+            self.bias_form.name(),
+            self.out_form.name(),
+            self.sum_form.name(),
+        ),
+    )),
     unproven,
 )]
 pub(crate) struct LayerNorm {

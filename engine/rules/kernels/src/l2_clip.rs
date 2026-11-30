@@ -36,6 +36,7 @@ fn l2_clip(x: Buf<F32>, mut out: BufMut<F32>, rows: u32, width: u32, threshold: 
     l2_clip,
     threads = self.rows,
     load = Some(per_row(self.rows, self.width, body.trip(), 0.0)),
+    load_key = tessera_lower::load_key((self.rows, self.width)),
 )]
 struct L2Clip {
     rows: usize,

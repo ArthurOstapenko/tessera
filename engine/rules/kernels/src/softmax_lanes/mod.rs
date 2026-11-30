@@ -256,6 +256,14 @@ fn softmax_lanes<const WIDE: u32, const AHEAD: u32>(
     emits = softmax_emits,
     source = softmax_source,
     load = softmax_load,
+    load_key = tessera_lower::load_key((
+        self.rows,
+        self.width,
+        self.block,
+        self.wide,
+        self.x_form.name(),
+        self.out_form.name(),
+    )),
     unproven,
 )]
 pub(crate) struct LaneSoftmax {
