@@ -1,6 +1,6 @@
 //! Selection and ROCm GPU parity tests for `rocm_argmax` and `rocm_lmhead_argmax`.
 
-use tessera_cuda_rocm_kernels::rocm_argmax_source;
+use tessera_device::module_text;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Hidden, Rows, TopK, Vocab};
@@ -8,7 +8,9 @@ use tessera_graph::{Act, DType, Dim, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, Pins};
+use tessera_lower::module::module;
 use tessera_lower::{Device, Limits, Settings, lower};
+use tessera_rocm_kernels as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_trace::{Embed, Model, Weights};
@@ -49,7 +51,7 @@ fn argmax_graph(rows: usize, width: usize, dtype: DType) -> Graph {
 
 #[test]
 fn rocm_argmax_lowers() {
-    let src = rocm_argmax_source();
+    let src = module_text(module("kernels/argmax", tessera_lower::Backend::Rocm).unwrap());
     assert!(src.contains("rocm_argmax_row"));
     assert!(src.contains("rocm_argmax_part"));
     assert!(src.contains("rocm_argmax_fin"));

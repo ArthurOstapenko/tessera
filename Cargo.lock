@@ -2583,8 +2583,14 @@ name = "tessera-rocm-kernels"
 version = "0.1.0"
 dependencies = [
  "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
  "tessera-kernels",
  "tessera-lower",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-trace",
 ]
 
 [[package]]

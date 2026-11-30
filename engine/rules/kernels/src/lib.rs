@@ -1,7 +1,7 @@
 //! Kernels and their lowering rules. Linking this crate registers them.
 
 mod allow;
-mod argmax;
+pub mod argmax;
 pub mod attn_res;
 pub mod batched;
 mod by_sum;
