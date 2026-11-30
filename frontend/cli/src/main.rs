@@ -52,7 +52,13 @@ const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit>>] [--mo
   --version      print version, commit, target and GPU features
   --cli-json     print the commands, flags and words as JSON";
 
+const HELP: &str = include_str!("../HELP.md");
+
 fn run(given: &[String]) -> Result<(), Stop> {
+    if given.is_empty() {
+        print!("{HELP}");
+        return Ok(());
+    }
     if given == ["--version"] {
         println!("{}", version::line());
         return Ok(());
