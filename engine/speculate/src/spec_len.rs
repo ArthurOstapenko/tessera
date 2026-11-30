@@ -292,7 +292,7 @@ impl SpecLen {
         }
         let prior_rate = if self.conf_prior {
             let p = (lp as f64).exp().clamp(0.05, 0.995);
-            p.min(r.max(p * 0.95))
+            p.min((r + 0.25).min(1.0))
         } else {
             r
         };

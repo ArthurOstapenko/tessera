@@ -6,7 +6,7 @@ use crate::spec_loop::{D2dCopy, SpecReq, run_speculate, spec_entry};
 use crate::speculate::{DraftCore, draft_methods};
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::{
-    Error, Event, Hooks, Lanes, Place, TapsBuf, TapsIn, context_bucket, open_rank, row_bucket,
+    Error, Event, Hooks, Lanes, Place, TapsBuf, TapsIn, context_bucket, open_rank,
 };
 use tessera_graph::DimName::{Context, Hidden, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
@@ -55,10 +55,49 @@ pub(crate) fn take_cols(
     out
 }
 
+/// Coarse row buckets for 1-layer MTP launches.
+fn mtp_row_bucket(m: usize) -> usize {
+    if m <= 4 {
+        m.max(1)
+    } else {
+        m.next_power_of_two()
+    }
+}
+
+/// Top-1 softmax log-probability over `k` descending logits for `row`.
+fn row_lp(vals: &[f32], row: usize, k: usize) -> f32 {
+    let slice = &vals[row * k..(row + 1) * k];
+    let best = slice[0];
+    if !best.is_finite() {
+        return f32::NAN;
+    }
+    let mut sum = 0.0f32;
+    for &v in slice {
+        sum += (v - best).exp();
+    }
+    if sum > 0.0 { -sum.ln() } else { f32::NAN }
+}
+
+/// Top-k confidence width when the MTP graph exposes it.
+fn mtp_conf_k(graph: &Graph) -> Option<usize> {
+    let entry = graph.entries.first()?;
+    let cands = entry.outputs.iter().find(|o| o.role == Role::Candidates)?;
+    let _picks = entry.outputs.iter().find(|o| o.role == Role::Picks)?;
+    let k = graph
+        .node(cands.node)
+        .ty
+        .shape
+        .0
+        .get(1)?
+        .value(&graph.dims, &|_| None)? as usize;
+    (k > 0).then_some(k)
+}
+
 /// Runs an MTP one-layer MLA drafter with kept KV caches.
 pub struct MtpDrafter {
     core: DraftCore,
     hidden: usize,
+    conf_k: Option<usize>,
 }
 
 draft_methods!(MtpDrafter);
@@ -117,11 +156,16 @@ impl MtpDrafter {
             .find(|d| d.name == Hidden)
             .map(|d| d.size.max() as usize)
             .ok_or(Error::Taps)?;
+        let conf_k = mtp_conf_k(&graph);
         let wants = Wants::roles(&graph, 0, &[Role::Tokens, Role::Taps]);
         let core = DraftCore::open(
             graph, context, 1, wants, recipe, settings, place, "mtp", run,
         )?;
-        Ok(Self { core, hidden })
+        Ok(Self {
+            core,
+            hidden,
+            conf_k,
+        })
     }
 
     pub fn hidden(&self) -> usize {
@@ -169,6 +213,16 @@ impl MtpDrafter {
 
     pub(crate) fn wants(&self) -> Wants {
         Wants::roles(&self.core.graph, 0, &[Role::Tokens, Role::Taps])
+    }
+
+    pub(crate) fn wants_conf(&self) -> Option<(Wants, usize)> {
+        let k = self.conf_k?;
+        let wants = Wants::roles(
+            &self.core.graph,
+            0,
+            &[Role::Taps, Role::Candidates, Role::Picks],
+        );
+        Some((wants, k))
     }
 
     fn exec_mtp(
@@ -229,7 +283,7 @@ impl MtpDrafter {
             }
             max_end = max_end.max(end);
         }
-        let filled = row_bucket(m).min(self.core.context);
+        let filled = mtp_row_bucket(m).min(self.core.context);
         let mut tok_buf = Vec::with_capacity(filled);
         let mut pos_buf = Vec::with_capacity(filled);
         let mut slot_buf = Vec::with_capacity(filled);
@@ -338,7 +392,7 @@ impl MtpDrafter {
             }
             max_end = max_end.max(pos as usize + 1);
         }
-        let filled = row_bucket(m).min(self.core.context);
+        let filled = mtp_row_bucket(m).min(self.core.context);
         let mut pos_buf = Vec::with_capacity(filled);
         let mut slot_buf = Vec::with_capacity(filled);
         let mut scale_buf = Vec::with_capacity(filled);
@@ -644,7 +698,23 @@ pub(crate) fn draft_mtp(
     dual_stride: Option<(usize, usize)>,
     start: usize,
     avail: usize,
-) -> Result<Vec<u32>, Error> {
+) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+    if avail == 0 {
+        return Ok((Vec::new(), None));
+    }
+    if spec.is_adaptive()
+        && let Some((wants, k)) = drafter.wants_conf()
+    {
+        return draft_mtp_conf(
+            drafter,
+            spec,
+            (slot, start_pos, start, avail),
+            tokens,
+            taps,
+            dual_stride,
+            (wants, k),
+        );
+    }
     let chain_n = spec.chain(avail);
     let job = MtpJob {
         slot,
@@ -656,9 +726,61 @@ pub(crate) fn draft_mtp(
     let mut drafts = draft_mtp_batch(target, drafter, &[job], taps, dual_stride, chain_n)?
         .pop()
         .unwrap_or_default();
-    let k = spec.choose(None, drafts.len(), drafts.len());
-    drafts.truncate(k);
-    Ok(drafts)
+    let keep = spec.choose(None, drafts.len(), drafts.len());
+    drafts.truncate(keep);
+    Ok((drafts, None))
+}
+
+/// Confidence-gated adaptive MTP drafting with per-step early stop.
+#[allow(clippy::too_many_arguments)]
+fn draft_mtp_conf(
+    drafter: &mut MtpDrafter,
+    spec: &SpecLen,
+    (slot, start_pos, start, avail): (u32, u32, usize, usize),
+    tokens: &[u32],
+    taps: &TapsBuf,
+    dual_stride: Option<(usize, usize)>,
+    (wants, k): (Wants, usize),
+) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+    let hidden = drafter.hidden();
+    let (col_off, stride) = dual_stride.unwrap_or((0, hidden));
+    let host_slice = match taps {
+        TapsBuf::Host(v) if col_off > 0 => {
+            Some(take_cols(v, tokens.len(), stride, col_off, hidden))
+        }
+        _ => None,
+    };
+    let h = match taps {
+        TapsBuf::Device { addr, .. } => TapsIn::Device {
+            addr: *addr + (col_off * 4) as u64,
+            rows: tokens.len(),
+            stride: if col_off > 0 { stride } else { 0 },
+        },
+        TapsBuf::Host(_) if col_off > 0 => TapsIn::Host(host_slice.as_deref().unwrap()),
+        TapsBuf::Host(v) => TapsIn::Host(&v[..tokens.len() * hidden]),
+    };
+    let mut outs = drafter.run_taps(slot, start_pos, tokens, h, wants, true)?;
+    let mut last_row = tokens.len() - 1;
+    let cands = drafter.ids(outs[1])?;
+    let vals = drafter.read_floats(outs[2])?;
+    let mut drafts = Vec::with_capacity(avail);
+    let mut lps = Vec::with_capacity(avail);
+    drafts.push(cands[last_row * k]);
+    lps.push(row_lp(&vals, last_row, k));
+    while drafts.len() < avail && spec.more(Some(&lps), drafts.len()) {
+        let hid = ChainHid::read(drafter, outs[0], &[last_row], hidden)?;
+        let tok = [*drafts.last().unwrap()];
+        let pos = (start - 1 + drafts.len()) as u32;
+        outs = drafter.run_taps(slot, pos, &tok, hid.at(0), wants, true)?;
+        last_row = 0;
+        let cands = drafter.ids(outs[1])?;
+        let vals = drafter.read_floats(outs[2])?;
+        drafts.push(cands[0]);
+        lps.push(row_lp(&vals, 0, k));
+    }
+    let keep = spec.choose(Some(&lps), drafts.len(), drafts.len());
+    drafts.truncate(keep);
+    Ok((drafts, Some(lps)))
 }
 
 /// Native MTP speculative decoding over a target and MTP pair.
@@ -728,11 +850,11 @@ fn run_mtp_req(
         },
         |_, _, pos, prompt, anchor, taps| {
             let pending: Vec<u32> = prompt[pos + 1..].iter().copied().chain([anchor]).collect();
-            Ok((pos as u32, pending, taps, spec))
+            Ok((pos as u32, pending, taps, spec, None::<Vec<f32>>))
         },
         |target,
          drafter,
-         (pending_start, pending_tokens, pending_taps, spec),
+         (pending_start, pending_tokens, pending_taps, spec, last_lp),
          start,
          _,
          remaining| {
@@ -743,7 +865,7 @@ fn run_mtp_req(
             if avail == 0 {
                 return Ok(None);
             }
-            let drafts = draft_mtp(
+            let (drafts, lp) = draft_mtp(
                 target,
                 drafter,
                 spec,
@@ -755,18 +877,19 @@ fn run_mtp_req(
                 start,
                 avail,
             )?;
+            *last_lp = lp;
             Ok(Some(drafts))
         },
         |_,
          _,
-         (pending_start, pending_tokens, pending_taps, spec),
+         (pending_start, pending_tokens, pending_taps, spec, last_lp),
          start,
          drafted,
          accepted,
          posterior,
          mut taps,
          stats| {
-            spec.observe(drafted, accepted, None);
+            spec.observe(drafted, accepted, last_lp.as_deref());
             stats.mtp_steps += 1;
             let commit = 1 + accepted;
             *pending_start = start as u32;

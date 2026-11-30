@@ -101,10 +101,15 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
         [h.matmul(&w.head), h]
     });
     let ids = logits.top_k(1u64).reshape([Rows]);
+    let top_k = 16u64.min(c.stack.vocab);
+    let top = logits.top_k(top_k);
+    let top_vals = logits.take(&top);
     m.finish([
         (Role::Tokens, &ids),
         (Role::Logits, &logits),
         (Role::Taps, &out_hidden),
+        (Role::Candidates, &top),
+        (Role::Picks, &top_vals),
     ])
 }
 

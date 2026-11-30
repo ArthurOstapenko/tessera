@@ -162,13 +162,20 @@ pub(crate) fn adopt_split(out: &mut Graph, mut g: Graph, parts: &Parts, shares: 
 
 /// Replaces full-logits top-k with per-rank top-k and small gather.
 pub(crate) fn shard_topk(out: &mut Graph, parts: &Parts, shares: &Shares) {
+    let mut start = 0usize;
+    while let Some(next) = shard_topk_from(out, parts, shares, start) {
+        start = next;
+    }
+}
+
+fn shard_topk_from(out: &mut Graph, parts: &Parts, shares: &Shares, start: usize) -> Option<usize> {
     let nr = parts.ranks() as u64;
     if nr <= 1 || parts.0.windows(2).any(|w| w[0] != w[1]) {
-        return;
+        return None;
     }
     let gather_op = Op::Row(GraphRow(vec![Stage::AllGather]));
     let mut found = None;
-    for (i, n) in out.nodes.iter().enumerate() {
+    for (i, n) in out.nodes.iter().enumerate().skip(start) {
         let Op::Select(Select::TopK { k }) = &n.op else {
             continue;
         };
@@ -212,9 +219,7 @@ pub(crate) fn shard_topk(out: &mut Graph, parts: &Parts, shares: &Shares) {
         found = Some((local_id, gather_id, cands_id, unary_id, n_expr, k_val));
         break;
     }
-    let Some((local_id, gather_id, cands_id, unary_id, n_expr, k_val)) = found else {
-        return;
-    };
+    let (local_id, gather_id, cands_id, unary_id, n_expr, k_val) = found?;
     let mut tried = out.clone();
     let pos = cands_id.0 as usize;
     let mut built: Vec<Node> = Vec::with_capacity(16);
@@ -317,7 +322,12 @@ pub(crate) fn shard_topk(out: &mut Graph, parts: &Parts, shares: &Shares) {
         }
         r.inputs.iter_mut().chain(&mut r.outputs).for_each(remap);
     }
-    adopt_split(out, tried, parts, shares);
+    let next = if adopt_split(out, tried, parts, shares) {
+        pos + shift as usize + 1
+    } else {
+        pos + 1
+    };
+    Some(next)
 }
 
 /// Shards a DFlash/DFlash2/DSpine graph across ranks in `parts`.

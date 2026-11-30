@@ -402,7 +402,12 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let kv_on = attach_kv(o, &settings, &mut engine)?;
     check_lowering(o, &mut engine, Some((o.slots * pair.block).min(16)))?;
     let generate = front(load, b.mode, &engine, target, &settings)?;
-    let sl = fine_conf(spec_len(load, pair.block - 1, CostModel::dflash(), false));
+    let sl = fine_conf(spec_len(
+        load,
+        pair.block - 1,
+        CostModel::dual_dflash(),
+        false,
+    ));
     if o.slots > 1 {
         return serve_batch(load, &mut engine, &mut drafter, generate, sl, kv_on);
     }

@@ -109,7 +109,7 @@ fn dual_selector_switching() {
         if !sel.decide_next(true).0 {
             sel.observe_dflash(7, 0, None, Some(9), 9);
         } else {
-            sel.observe_mtp(3, 2, &[9, 9, 9]);
+            sel.observe_mtp(3, 2, None, &[9, 9, 9]);
         }
     }
     assert!(sel.use_mtp(), "expected switch to MTP on prose");
@@ -121,7 +121,7 @@ fn dual_selector_switching() {
                 sel.start_probe(vec![7; 7], None);
                 probed = true;
             }
-            sel.observe_mtp(3, 0, &[7]);
+            sel.observe_mtp(3, 0, None, &[7]);
         } else {
             sel.observe_dflash(7, 7, None, Some(1), 7);
         }

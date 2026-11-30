@@ -228,7 +228,7 @@ pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
         rows.push(slots);
     }
     if let Some(extra) = extra_rows.filter(|&r| r > 1) {
-        for r in [2, 3, 4, 5, 6, 7, 12, extra] {
+        for r in [2, 3, 4, 5, 6, 7, 10, 12, 14, extra] {
             if r <= extra && !rows.contains(&r) {
                 rows.push(r);
             }

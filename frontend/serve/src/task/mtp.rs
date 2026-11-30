@@ -383,7 +383,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         CostModel::dual_dflash(),
         false,
     ));
-    let m_sl = spec_len(load, depth, CostModel::dual_mtp(), true);
+    let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true));
     let selector = DualSelector::new(d_sl, m_sl).with_mode_tokens(mode_tokens(&generate));
     if o.slots > 1 {
         let batch = BatchMtp::new_dual(&mut engine, &mut drafter, &mut mtp, depth, selector)

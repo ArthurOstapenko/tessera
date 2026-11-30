@@ -222,8 +222,14 @@ impl DualSelector {
     }
 
     /// Updates MTP estimates and scores any active DFlash probe.
-    pub fn observe_mtp(&mut self, drafted: usize, accepted: usize, committed: &[u32]) {
-        self.mtp.observe(drafted, accepted, None);
+    pub fn observe_mtp(
+        &mut self,
+        drafted: usize,
+        accepted: usize,
+        lp: Option<&[f32]>,
+        committed: &[u32],
+    ) {
+        self.mtp.observe(drafted, accepted, lp);
         self.feed_probe(committed);
     }
 
@@ -312,6 +318,29 @@ fn read_dev_cols(
     col_off: usize,
     width: usize,
 ) -> Result<Vec<f32>, Error> {
+    if rows == 0 {
+        return Ok(Vec::new());
+    }
+    if rows == 1 || width * 2 >= stride {
+        let len = (rows - 1) * stride + width;
+        let sub = tessera_lower::Slot {
+            offset: slot.offset + col_off * 4,
+            len,
+            dims: 1,
+            shape: [len as u32, 0, 0, 0],
+            ..slot
+        };
+        let t = runner.read(sub)?;
+        let raw = t.floats().map_err(tessera_run::Error::from)?;
+        if rows == 1 {
+            return Ok(raw[..width].to_vec());
+        }
+        let mut out = Vec::with_capacity(rows * width);
+        for r in 0..rows {
+            out.extend_from_slice(&raw[r * stride..r * stride + width]);
+        }
+        return Ok(out);
+    }
     let mut out = Vec::with_capacity(rows * width);
     for r in 0..rows {
         let sub = tessera_lower::Slot {
@@ -514,7 +543,7 @@ impl DualState {
         let (ms, toks, taps) = self.take_mtp(step.start);
         let avail = step.depth.min(self.selector.mtp.max_k()).min(step.room);
         if let Some(dev_taps) = live_mtp {
-            let drafts = draft_mtp(
+            let (drafts, lp) = draft_mtp(
                 target,
                 mtp,
                 &self.selector.mtp,
@@ -526,6 +555,7 @@ impl DualState {
                 step.start,
                 avail,
             )?;
+            self.last_lp = lp;
             return Ok((drafts, Some(step.start)));
         }
         let split = toks.len().saturating_sub(step.chunk);
@@ -540,7 +570,7 @@ impl DualState {
             )?;
         }
         let tail_taps = TapsBuf::Host(taps[split * m_w..].to_vec());
-        let drafts = draft_mtp(
+        let (drafts, lp) = draft_mtp(
             target,
             mtp,
             &self.selector.mtp,
@@ -552,6 +582,7 @@ impl DualState {
             step.start,
             avail,
         )?;
+        self.last_lp = lp;
         Ok((drafts, Some(step.start)))
     }
 
@@ -575,7 +606,8 @@ impl DualState {
         }
         if drafted > 0 {
             if self.round_mtp {
-                self.selector.observe_mtp(drafted, accepted, committed);
+                self.selector
+                    .observe_mtp(drafted, accepted, self.last_lp.as_deref(), committed);
             } else {
                 self.selector.observe_dflash(
                     drafted,
