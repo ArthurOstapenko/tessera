@@ -100,8 +100,8 @@ impl Backend {
         }
     }
 
-    pub fn name(self) -> &'static str {
-        FACTS[self].name
+    pub const fn name(self) -> &'static str {
+        FACTS.0[self as usize].name
     }
 
     /// The backend whose `name()` is `name`.
@@ -113,8 +113,8 @@ impl Backend {
         FACTS[self].extension
     }
 
-    pub fn define(self) -> &'static str {
-        FACTS[self].define
+    pub const fn define(self) -> &'static str {
+        FACTS.0[self as usize].define
     }
 
     pub fn persistent(self) -> bool {

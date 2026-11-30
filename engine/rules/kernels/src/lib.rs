@@ -26,8 +26,6 @@ pub use hadamard::{BLOCK, spin, spin_inline};
 pub use norm::rms_norm::RmsNorm;
 
 use tessera_codegen::prelude::LANES;
-#[doc(hidden)]
-pub use tessera_lower as __lower;
 use tessera_lower::form::{Load as Stored, plain, writable};
 pub(crate) use tessera_lower::knob as __knob;
 use tessera_work::{Load, Ops};

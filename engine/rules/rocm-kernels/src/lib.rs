@@ -3,3 +3,5 @@
 mod argmax;
 mod attn_res;
 mod lmhead;
+
+use tessera_device::module_text as kernel_text;

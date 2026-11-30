@@ -179,7 +179,7 @@ pub enum Collective {
 }
 
 /// A kernel's needs from the device to run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Needs {
     /// Exactly this many lanes together, or zero for any.
     pub lanes: usize,
@@ -201,7 +201,27 @@ pub struct Needs {
     pub msl_bfloat: bool,
 }
 
+impl Default for Needs {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
 impl Needs {
+    /// Nothing asked of the device.
+    pub const NONE: Self = Needs {
+        lanes: 0,
+        group_bytes: 0,
+        dynamic_shared: 0,
+        group_threads: 0,
+        compiler: false,
+        lacks: &[],
+        tile: false,
+        bf16_tile: false,
+        mxfp8_tile: false,
+        msl_bfloat: false,
+    };
+
     /// Hand-written Metal text in 32-lane SIMD groups.
     pub fn metal(group_threads: usize, group_bytes: usize) -> Self {
         Needs {

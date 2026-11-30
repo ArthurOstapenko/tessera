@@ -134,11 +134,11 @@ pub fn module_text(m: &'static Module) -> &'static str {
         let local: Vec<_> = MODULES
             .iter()
             .filter(|x| x.krate == m.krate)
-            .map(|x| (x.file, x.text))
+            .map(|x| (x.file, x.raw))
             .collect();
         // The flattener takes `.kernel` names for both backends.
         let name = Path::new(m.file).with_extension("kernel");
-        flatten_local(backend, &name.to_string_lossy(), m.text, &local)
+        flatten_local(backend, &name.to_string_lossy(), m.raw, &local)
     })
 }
 

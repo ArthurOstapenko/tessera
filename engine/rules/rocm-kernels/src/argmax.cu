@@ -8,7 +8,6 @@ using namespace tessera;
 
 namespace {
 
-constexpr u32 ARGMAX_THREADS = 256u;
 constexpr u32 ARGMAX_WARPS = ARGMAX_THREADS / 32u;
 
 TESSERA_FN float argmax_neg_inf() {
