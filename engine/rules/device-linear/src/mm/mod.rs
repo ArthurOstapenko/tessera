@@ -984,5 +984,7 @@ fn why_mm(tree: &Tree, at: T) -> Option<String> {
 
 crate::cuda_rule!("fast_mm", propose_mm, why = why_mm);
 crate::cuda_rule!("fast_mm_multi", multi::propose_mm_multi);
+crate::cuda_rule!("fast_mm_multi_mx8", multi::propose_mm_multi_mx8);
 crate::cuda_rule!("fast_mm_bf128", propose_mm_bf128);
 crate::cuda_rule!("fast_mm_mx8", propose_mm_mx8);
+crate::cuda_rule!("fast_mm_mx8_r64", mx8::propose_mm_mx8_r64);

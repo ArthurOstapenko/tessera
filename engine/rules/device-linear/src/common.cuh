@@ -395,6 +395,152 @@ struct alignas(16) fg_mx64_smem {
 };
 #endif
 
+template <u32 SH, u32 TH, bool HAS_BIAS>
+static __device__ __forceinline__ void fg_splitk_reduce_tile(
+    const float* part, u32* cnt, const mma::o_t* other, mma::y_t* out, u64 ob_base, u32 ob, u32 nb,
+    u32 ks, u32 m, u32 n, u32 n0, u32 r0, u32 max_r, u32 mode, u32& is_last) {
+    __threadfence();
+    prim::block_sync();
+    u32 cidx = blockIdx.y * nb + ob;
+    if (threadIdx.x == 0u) {
+        u32 done = prim::fetch_add_gpu(cnt + cidx, 1u) + 1u;
+        is_last = (done == ks) ? 1u : 0u;
+        if (is_last) prim::store_relaxed_gpu(cnt + cidx, 0u);
+    }
+    prim::block_sync();
+    if (!is_last) return;
+    u32 rows_t = (r0 < m) ? min(m - r0, max_r) : 0u;
+    u64 p_stride = u64(m) << SH;
+    constexpr u32 MASK = (1u << SH) - 1u;
+    for (u32 idx = threadIdx.x; idx < (rows_t << SH); idx += TH) {
+        u32 lr = idx >> SH, lc = idx & MASK;
+        if (n0 + lc < n) {
+            float v = 0.0f;
+            const float* pb = part + ob_base + (u64(r0 + lr) << SH) + lc;
+            for (u32 sp = 0u; sp < ks; sp++) v += __ldcg(pb + u64(sp) * p_stride);
+            u64 off = u64(r0 + lr) * n + n0 + lc;
+            mma::store_y(out, off, matmul::epilogue<HAS_BIAS>(v, other, off, n0 + lc, mode));
+        }
+    }
+}
+
+struct fg_mx_tile {
+    u32 ob, p, n0, ch0, ch1;
+    u64 row_bytes;
+    bool k512;
+};
+
+template <u32 SH, bool SPLIT>
+static __device__ __forceinline__ fg_mx_tile fg_mx_tile_init(u32 bx, u32 nb, u32 k, u32 ks) {
+    u32 ob = SPLIT ? (bx % nb) : bx, p = SPLIT ? (bx / nb) : 0u;
+    u32 chunks = k >> 8, ch_per = SPLIT ? (chunks / ks) : chunks;
+    u32 ch0 = SPLIT ? (p * ch_per) : 0u;
+    return {ob, p, ob << SH, ch0, ch0 + ch_per, u64(k >> 5) * 33ull,
+            (k & 511u) == 0u && (ch_per & 1u) == 0u && (ch0 & 1u) == 0u};
+}
+
+template <bool SPLIT, bool FUSED>
+static __device__ __forceinline__ void fg_r64_store(
+    const float acc[4][4], const mma::o_t* other, mma::y_t* out, float* part, u32* cnt,
+    u32 m, u32 n, u32 n0, u32 r0, u32 n_base, u32 m_base, u32 g, u32 t, u32 ob, u32 nb, u32 p,
+    u32 ks, u32 mode, u32& is_last) {
+    u32 col0 = n0 + n_base + g, col1 = col0 + 8u;
+    if constexpr (SPLIT && FUSED) {
+        u64 ob_base = u64(ob) * ks * (u64(m) << 6);
+        u32 lc0 = n_base + g, lc1 = lc0 + 8u;
+#pragma unroll
+        for (u32 ti = 0u; ti < 4u; ti++) {
+            u32 row0 = r0 + m_base + (ti << 3) + (t << 1);
+            if (row0 < m) {
+                u64 po0 = ob_base + (u64(p) * m + row0) * 64ull;
+                if (col0 < n) part[po0 + lc0] = acc[ti][0];
+                if (col1 < n) part[po0 + lc1] = acc[ti][2];
+            }
+            if (row0 + 1u < m) {
+                u64 po1 = ob_base + (u64(p) * m + row0 + 1u) * 64ull;
+                if (col0 < n) part[po1 + lc0] = acc[ti][1];
+                if (col1 < n) part[po1 + lc1] = acc[ti][3];
+            }
+        }
+        fg_splitk_reduce_tile<6u, 256u, true>(part, cnt, other, out, ob_base, ob, nb, ks, m, n, n0,
+                                              r0, 64u, mode, is_last);
+    } else {
+#pragma unroll
+        for (u32 ti = 0u; ti < 4u; ti++) {
+            u32 row0 = r0 + m_base + (ti << 3) + (t << 1);
+            if (row0 < m) {
+                u64 off0 = u64(SPLIT ? (p * m + row0) : row0) * n;
+                if (col0 < n) mma::store_y(out, off0 + col0, SPLIT ? acc[ti][0] : matmul::epilogue(acc[ti][0], other, off0 + col0, col0, mode));
+                if (col1 < n) mma::store_y(out, off0 + col1, SPLIT ? acc[ti][2] : matmul::epilogue(acc[ti][2], other, off0 + col1, col1, mode));
+            }
+            if (row0 + 1u < m) {
+                u64 off1 = u64(SPLIT ? (p * m + row0 + 1u) : (row0 + 1u)) * n;
+                if (col0 < n) mma::store_y(out, off1 + col0, SPLIT ? acc[ti][1] : matmul::epilogue(acc[ti][1], other, off1 + col0, col0, mode));
+                if (col1 < n) mma::store_y(out, off1 + col1, SPLIT ? acc[ti][3] : matmul::epilogue(acc[ti][3], other, off1 + col1, col1, mode));
+            }
+        }
+    }
+}
+
+struct fg_mx_pick {
+    const u8* w;
+    mma::y_t* y;
+    u32 n, ob_base, p, ob_l;
+};
+
+template <u32 SH, bool SPLIT>
+static __device__ __forceinline__ fg_mx_pick fg_mx_pick_m2(
+    const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1, u32 n0, u32 n1) {
+    u32 nb0 = n0 >> SH, tot = nb0 + (n1 >> SH);
+    u32 p = SPLIT ? (blockIdx.x / tot) : 0u, bx = SPLIT ? (blockIdx.x % tot) : blockIdx.x;
+    bool s1 = bx >= nb0;
+    u32 ob_base = s1 ? nb0 : 0u;
+    return {s1 ? w1 : w0, s1 ? y1 : y0, s1 ? n1 : n0, ob_base, p, bx - ob_base};
+}
+
+template <u32 SH, bool SPLIT>
+static __device__ __forceinline__ fg_mx_pick fg_mx_pick_m3(
+    const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0, mma::y_t* y1, mma::y_t* y2,
+    u32 n0, u32 n1, u32 n2) {
+    u32 nb0 = n0 >> SH, nb01 = nb0 + (n1 >> SH), tot = nb01 + (n2 >> SH);
+    u32 p = SPLIT ? (blockIdx.x / tot) : 0u, bx = SPLIT ? (blockIdx.x % tot) : blockIdx.x;
+    u32 ob_base = (bx < nb0) ? 0u : (bx < nb01 ? nb0 : nb01);
+    return {(bx < nb0) ? w0 : (bx < nb01 ? w1 : w2),
+            (bx < nb0) ? y0 : (bx < nb01 ? y1 : y2),
+            (bx < nb0) ? n0 : (bx < nb01 ? n1 : n2), ob_base, p, bx - ob_base};
+}
+
+template <bool EVICT>
+static __device__ __forceinline__ void fg_mx64_load_s512(
+    const u8* w, u32 n0, u32 n, u64 row_bytes, u64 off, u32 tid, u32 warp, u32 lane, u64 pol,
+    uint4 (&cur)[8], uint4& tail) {
+    u64 l16 = u64(lane) << 4u;
+#pragma unroll
+    for (u32 i = 0u; i < 8u; i++) {
+        u32 nr = warp + (i << 3u);
+        const u8* p = w + u64(n0 + nr) * row_bytes + off + l16;
+        cur[i] = (n0 + nr < n) ? (EVICT ? fg_ld_evict4(p, pol) : fg_ld_nc4(p))
+                               : make_uint4(0u, 0u, 0u, 0u);
+    }
+    if (tid < 64u && n0 + tid < n) {
+        const u8* tp = w + u64(n0 + tid) * row_bytes + off + 512ull;
+        tail = EVICT ? fg_ld_evict4(tp, pol) : fg_ld_nc4(tp);
+    } else {
+        tail = make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
+template <u32 SW>
+static __device__ __forceinline__ void fg_mx64_store_s512(
+    u32 sw[64][SW], u32 tid, u32 warp, u32 lane, const uint4 (&cur)[8], uint4 tail) {
+#pragma unroll
+    for (u32 i = 0u; i < 8u; i++) {
+        u32 nr = warp + (i << 3u);
+        *reinterpret_cast<uint4*>(&sw[nr][lane << 2u]) = cur[i];
+    }
+    if (tid < 64u) *reinterpret_cast<uint4*>(&sw[tid][128u]) = tail;
+}
+
 #endif
 
 #if defined(TESSERA_HIP)
