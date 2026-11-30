@@ -128,5 +128,5 @@ fn warm_rows_buckets() {
     use crate::task::warm_rows;
     assert_eq!(warm_rows(1, None), vec![1]);
     assert_eq!(warm_rows(8, Some(4)), vec![1, 2, 4, 8, 3]);
-    assert_eq!(warm_rows(6, Some(12)), vec![1, 2, 4, 6, 3, 12]);
+    assert_eq!(warm_rows(6, Some(12)), vec![1, 2, 4, 6, 3, 5, 7, 12]);
 }

@@ -373,10 +373,14 @@ impl BatchAdaptive {
             }
             let active = ask.rates.active(&self.code_global, &self.tool_global);
             let p0 = cond_at(ask.cond, active, 0);
-            ks[si] = 1;
-            base_drafts += 1;
-            base_gain += p0;
             let mut surv = p0;
+            if ask.cond.is_some() {
+                rest.push((p0, si, 0));
+            } else {
+                ks[si] = 1;
+                base_drafts += 1;
+                base_gain += p0;
+            }
             for j in 1..cap {
                 surv *= cond_at(ask.cond, active, j);
                 rest.push((surv, si, j));

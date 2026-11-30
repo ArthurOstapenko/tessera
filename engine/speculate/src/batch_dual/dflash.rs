@@ -603,7 +603,8 @@ impl<'a> RoundHost<'a> for BatchDFlash<'a> {
         }
         let mut out = Vec::new();
         let reuse = self.reuse;
-        while !self.core.waiting.is_empty() {
+        while let Some(front_len) = self.core.waiting.front().map(|(r, _)| r.tokens.len()) {
+            self.core.grow_target_kv(front_len);
             let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
             let gated = self.core.target.lanes().is_some();
             let Some((slot, skip)) = self.core.admit_front((gated, busy, true), |kept, toks| {

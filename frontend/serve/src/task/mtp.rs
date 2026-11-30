@@ -269,7 +269,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         engine.device(),
         o.slots,
     );
-    check_lowering(o, &mut engine, Some(dflash_block.min(16)))?;
+    check_lowering(o, &mut engine, Some((o.slots * dflash_block).min(16)))?;
     let generate = front(load, b.mode, &engine, target)?;
     let d_sl = fine_conf(spec_len(
         load,

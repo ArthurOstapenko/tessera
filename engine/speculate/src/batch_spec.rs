@@ -160,6 +160,27 @@ impl<'a> BatchCore<'a> {
         }
     }
 
+    /// Expands the target paged KV pool when `front_len` needs headroom.
+    pub(crate) fn grow_target_kv(&mut self, front_len: usize) {
+        let Some(kept) = &self.kept else {
+            return;
+        };
+        let Some(need) = kept.grow_needed_for_admit(front_len) else {
+            return;
+        };
+        let cur = kept.pool_pages();
+        let max = self.target.max_pool_pages();
+        if cur >= max || need <= cur {
+            return;
+        }
+        let target = (cur * 2).max(need).min(max);
+        if let Ok(got) = self.target.resize_kv_pool(target)
+            && let Some(kept) = &mut self.kept
+        {
+            kept.expand(got);
+        }
+    }
+
     /// Picks a slot for the front waiting request.
     pub(crate) fn admit_front(
         &mut self,
