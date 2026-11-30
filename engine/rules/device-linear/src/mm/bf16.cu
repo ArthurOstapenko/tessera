@@ -14,216 +14,223 @@
 #define MM_BF128_BLK 2
 #endif
 
+static __device__ __forceinline__ void bf_ldm4(u32 (&r)[4], const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 addr = static_cast<u32>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+#else
+    (void)smem_ptr;
+    r[0] = r[1] = r[2] = r[3] = 0u;
+#endif
+}
+
+static __device__ __forceinline__ u32 bf_swiz_col(u32 row, u32 c4) {
+    return (c4 ^ ((row >> 1u) & 3u)) << 2u;
+}
+
+#if !defined(X_BF16)
+static __device__ __forceinline__ uint4 bf_pack_x8(float4 v0, float4 v1) {
+    return make_uint4(
+        trellis::f32x2_to_bf16x2(v0.x, v0.y), trellis::f32x2_to_bf16x2(v0.z, v0.w),
+        trellis::f32x2_to_bf16x2(v1.x, v1.y), trellis::f32x2_to_bf16x2(v1.z, v1.w));
+}
+#endif
+
 template <bool SPLIT>
-static __device__ __forceinline__ void bf_store_r64(const float acc[4][4],
-                                                    const trellis::o_t* other, const u8* bias_p,
-                                                    trellis::y_t* out, u32 m, u32 n, u32 r0,
-                                                    u32 n0, u32 m_base, u32 n_base, u32 p, u32 g,
-                                                    u32 t, u32 mode) {
-    u32 col0 = n0 + n_base + g, col1 = col0 + 8u;
-#pragma unroll
-    for (u32 ti = 0u; ti < 4u; ti++) {
-        u32 row0 = r0 + m_base + (ti << 3u) + (t << 1u);
-        if (row0 < m) {
-            u64 off0 = u64(SPLIT ? (p * m + row0) : row0) * n;
-            if (col0 < n) {
-                trellis::store_y(
-                    out, off0 + col0,
-                    SPLIT ? acc[ti][0] : dl_epilogue(acc[ti][0], other, off0 + col0, col0, mode, bias_p));
-            }
-            if (col1 < n) {
-                trellis::store_y(
-                    out, off0 + col1,
-                    SPLIT ? acc[ti][2] : dl_epilogue(acc[ti][2], other, off0 + col1, col1, mode, bias_p));
-            }
+static __device__ __forceinline__ void bf_store_vec4(float4 v, const trellis::o_t* other,
+                                                     const u8* bias_p, trellis::y_t* out, u64 off,
+                                                     u32 col, u32 n, u32 mode, bool vec4) {
+    if (vec4 && col + 3u < n) {
+        if (!SPLIT && mode != 0u) {
+            v.x = dl_epilogue(v.x, other, off, col, mode, bias_p);
+            v.y = dl_epilogue(v.y, other, off + 1u, col + 1u, mode, bias_p);
+            v.z = dl_epilogue(v.z, other, off + 2u, col + 2u, mode, bias_p);
+            v.w = dl_epilogue(v.w, other, off + 3u, col + 3u, mode, bias_p);
         }
-        if (row0 + 1u < m) {
-            u64 off1 = u64(SPLIT ? (p * m + row0 + 1u) : (row0 + 1u)) * n;
-            if (col0 < n) {
+        trellis::store_y4(out + off, v);
+    } else {
+        float vals[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (u32 j = 0u; j < 4u; j++) {
+            if (col + j < n) {
                 trellis::store_y(
-                    out, off1 + col0,
-                    SPLIT ? acc[ti][1] : dl_epilogue(acc[ti][1], other, off1 + col0, col0, mode, bias_p));
-            }
-            if (col1 < n) {
-                trellis::store_y(
-                    out, off1 + col1,
-                    SPLIT ? acc[ti][3] : dl_epilogue(acc[ti][3], other, off1 + col1, col1, mode, bias_p));
+                    out, off + j,
+                    SPLIT ? vals[j] : dl_epilogue(vals[j], other, off + j, col + j, mode, bias_p));
             }
         }
     }
 }
 
-static __device__ __forceinline__ u32 bf_bf16x2_f16x2(u32 bw) {
-    return trellis::f32x2_to_f16x2(__uint_as_float(bw << 16u), __uint_as_float(bw & 0xFFFF0000u));
-}
-
-struct alignas(16) bf64_smem {
-    u32 sw[2][64][20];
-    u32 sxh[64][20];
-#if !defined(X_BF16)
-    u32 sxl[64][20];
-#endif
+template <u32 BN>
+union alignas(16) bf_smem {
+    struct {
+        u32 sw[2][BN][16];
+        u32 sx[2][64][16];
+    } k;
+    float out[64][BN + 4u];
 };
 
-template <bool SPLIT>
-static __device__ __forceinline__ void fg_bf16_r64(const trellis::x_t* x, const u16* w,
-                                                   const trellis::o_t* other, const u8* bias_p,
-                                                   trellis::y_t* out, u32 m, u32 n, u32 k,
-                                                   u32 mode, u32 ks, bf64_smem& sm) {
+template <u32 BN, bool SPLIT>
+static __device__ __forceinline__ void fg_bf16_tile(const trellis::x_t* x, const u16* w,
+                                                    const trellis::o_t* other, const u8* bias_p,
+                                                    trellis::y_t* out, u32 m, u32 n, u32 k,
+                                                    u32 mode, u32 ks, bf_smem<BN>& sm) {
+    constexpr u32 NI = BN >> 6u;
+    constexpr u32 N_SHIFT = (BN == 128u) ? 7u : 6u;
+    constexpr u32 W_NSHIFT = (BN == 128u) ? 5u : 4u;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
-    u32 wm = warp >> 2u, wn = warp & 3u, nb = (n + 63u) >> 6u, mb = (m + 63u) >> 6u;
+    u32 wm = warp >> 2u, wn = warp & 3u, nb = (n + BN - 1u) >> N_SHIFT, mb = (m + 63u) >> 6u;
     u32 ob_in = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
     if (ob_in >= nb || p >= ks || blockIdx.y >= mb) return;
     u32 bx = ob_in, by = blockIdx.y;
     if constexpr (!SPLIT) dl_swizzle(nb, mb, ob_in, blockIdx.y, bx, by);
-    u32 n0 = bx << 6u, r0 = by << 6u, n_base = wn << 4u, m_base = wm << 5u;
+    u32 n0 = bx << N_SHIFT, r0 = by << 6u, n_base = wn << W_NSHIFT, m_base = wm << 5u;
     u32 steps = (k + 31u) >> 5u, st_per = SPLIT ? ((steps + ks - 1u) / ks) : steps;
     u32 s0 = SPLIT ? (p * st_per) : 0u, s1 = SPLIT ? min(steps, s0 + st_per) : steps;
-    u32 wr = tid >> 2u, wc = tid & 3u, xr0 = tid >> 3u, xc = (tid & 7u) << 2u, xw = (tid & 7u) << 1u;
-    float acc[4][4];
+    u32 tr = tid >> 2u, tc = tid & 3u, tsw = bf_swiz_col(tr, tc);
+    u32 la_row = lane & 15u, la_half = lane >> 4u;
+    u32 lb_row = ((lane >> 4u) << 3u) | (lane & 7u), lb_half = (lane >> 3u) & 1u;
+    bool w_ok0 = (n0 + tr < n), x_ok = (r0 + tr < m);
+    bool w_ok1 = (BN == 128u) && (n0 + tr + 64u < n);
+    float acc[NI][4][4];
 #pragma unroll
-    for (u32 ti = 0u; ti < 4u; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
-    if (s0 < s1) {
-        u32 k0 = s0 << 5u;
-        dl_cp16(&sm.sw[0][wr][wc << 2u], w + u64(n0 + wr) * k + k0 + (wc << 3u),
-                (n0 + wr < n) && (k0 + (wc << 3u) < k));
-        dl_cp_commit();
-    }
-    for (u32 s = s0; s < s1; s++) {
-        u32 st = (s - s0) & 1u, k0 = s << 5u;
-        bool has_nxt = (s + 1u < s1);
-        if (has_nxt) {
-            u32 kn = (s + 1u) << 5u;
-            dl_cp16(&sm.sw[st ^ 1u][wr][wc << 2u], w + u64(n0 + wr) * k + kn + (wc << 3u),
-                    (n0 + wr < n) && (kn + (wc << 3u) < k));
-            dl_cp_commit();
-        }
-#pragma unroll
-        for (u32 dr = 0u; dr < 64u; dr += 32u) {
-            u32 r = xr0 + dr;
-            bool ok = (r0 + r < m) && (k0 + xc < k);
-            const trellis::x_t* xp = x + u64(r0 + r) * k + k0 + xc;
-#if defined(X_BF16)
-            dl_stage_bf16_x4(xp, ok, &sm.sxh[r][xw]);
-#else
-            dl_stage_bf16_x4(xp, ok, &sm.sxh[r][xw], &sm.sxl[r][xw]);
-#endif
-        }
-        if (has_nxt) dl_cp_wait1(); else dl_cp_wait0();
-        prim::block_sync();
-#pragma unroll
-        for (u32 ks_i = 0u; ks_i < 2u; ks_i++) {
-            u32 off = (ks_i << 3u) + t;
-            u32 a[4] = {sm.sw[st][n_base + g][off], sm.sw[st][n_base + g + 8u][off],
-                        sm.sw[st][n_base + g][off + 4u], sm.sw[st][n_base + g + 8u][off + 4u]};
-#pragma unroll
-            for (u32 ti = 0u; ti < 4u; ti++) {
-                u32 xr = m_base + (ti << 3u) + g;
-                u32 bh[2] = {sm.sxh[xr][off], sm.sxh[xr][off + 4u]};
-                dl_mma_bf16(acc[ti], a, bh);
-#if !defined(X_BF16)
-                u32 bl[2] = {sm.sxl[xr][off], sm.sxl[xr][off + 4u]};
-                dl_mma_bf16(acc[ti], a, bl);
-#endif
-            }
-        }
-        if (has_nxt) prim::block_sync();
-    }
-    bf_store_r64<SPLIT>(acc, other, bias_p, out, m, n, r0, n0, m_base, n_base, p, g, t, mode);
-}
-
-struct alignas(16) bf128_smem {
-    u32 sw[2][128][20];
-    u32 sx[2][128][20];
-};
-
-// Staged BF16->FP16 Tensor-Core matmul, 128x128 per block.
-extern "C" __global__ __launch_bounds__(256, MM_BF128_BLK) void tessera_mm_bf128(
-    const trellis::x_t* x, const u16* w, const trellis::o_t* other, const u8* bias_p,
-    trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode) {
-    __shared__ bf128_smem sm;
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
-    u32 wm = warp >> 1u, wn = warp & 1u, nb = (n + 127u) >> 7u, mb = (m + 127u) >> 7u;
-    if (blockIdx.x >= nb || blockIdx.y >= mb) return;
-    u32 bx, by;
-    dl_swizzle(nb, mb, blockIdx.x, blockIdx.y, bx, by);
-    u32 n0 = bx << 7u, r0 = by << 7u, n_base = wn << 6u, m_base = wm << 5u;
-    u32 steps = (k + 31u) >> 5u, wr0 = tid >> 2u, wc = tid & 3u;
-    u32 xr0 = tid >> 3u, xc = (tid & 7u) << 2u, xw = (tid & 7u) << 1u;
-    float acc[4][4][4];
-#pragma unroll
-    for (u32 ni = 0u; ni < 4u; ni++)
+    for (u32 ni = 0u; ni < NI; ni++)
 #pragma unroll
         for (u32 mi = 0u; mi < 4u; mi++)
             acc[ni][mi][0] = acc[ni][mi][1] = acc[ni][mi][2] = acc[ni][mi][3] = 0.0f;
-    if (steps > 0u) {
-        dl_cp16(&sm.sw[0][wr0][wc << 2u], w + u64(n0 + wr0) * k + (wc << 3u), (n0 + wr0 < n) && ((wc << 3u) < k));
-        dl_cp16(&sm.sw[0][wr0 + 64u][wc << 2u], w + u64(n0 + wr0 + 64u) * k + (wc << 3u), (n0 + wr0 + 64u < n) && ((wc << 3u) < k));
+
+    auto issue_w = [&](u32 st, u32 s_idx) {
+        u32 kk = (s_idx << 5u) + (tc << 3u);
+        bool k_ok = kk < k;
+        dl_cp16(&sm.k.sw[st][tr][tsw], w + u64(n0 + tr) * k + kk, w_ok0 && k_ok);
+        if constexpr (BN == 128u) {
+            dl_cp16(&sm.k.sw[st][tr + 64u][tsw], w + u64(n0 + tr + 64u) * k + kk, w_ok1 && k_ok);
+        }
+    };
+    if (s0 < s1) {
+        issue_w(0u, s0);
+        u32 kk = (s0 << 5u) + (tc << 3u);
+#if defined(X_BF16)
+        dl_cp16(&sm.k.sx[0][tr][tsw], x + u64(r0 + tr) * k + kk, x_ok && (kk < k));
         dl_cp_commit();
+#else
+        dl_cp_commit();
+        if (x_ok && (kk < k)) {
+            const float* xp = x + u64(r0 + tr) * k + kk;
+            *reinterpret_cast<uint4*>(&sm.k.sx[0][tr][tsw]) =
+                bf_pack_x8(*reinterpret_cast<const float4*>(xp),
+                           *reinterpret_cast<const float4*>(xp + 4u));
+        } else {
+            *reinterpret_cast<uint4*>(&sm.k.sx[0][tr][tsw]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+#endif
     }
-    for (u32 s = 0u; s < steps; s++) {
-        u32 st = s & 1u, k0 = s << 5u;
-        bool has_nxt = (s + 1u < steps);
+    for (u32 s = s0; s < s1; s++) {
+        u32 st = (s - s0) & 1u, nxt = st ^ 1u;
+        bool has_nxt = (s + 1u < s1);
         if (has_nxt) {
-            u32 kn = (s + 1u) << 5u;
-            dl_cp16(&sm.sw[st ^ 1u][wr0][wc << 2u], w + u64(n0 + wr0) * k + kn + (wc << 3u), (n0 + wr0 < n) && (kn + (wc << 3u) < k));
-            dl_cp16(&sm.sw[st ^ 1u][wr0 + 64u][wc << 2u], w + u64(n0 + wr0 + 64u) * k + kn + (wc << 3u), (n0 + wr0 + 64u < n) && (kn + (wc << 3u) < k));
+            issue_w(nxt, s + 1u);
+#if defined(X_BF16)
+            u32 kk = ((s + 1u) << 5u) + (tc << 3u);
+            dl_cp16(&sm.k.sx[nxt][tr][tsw], x + u64(r0 + tr) * k + kk, x_ok && (kk < k));
+#endif
             dl_cp_commit();
+            dl_cp_wait1();
+        } else {
+            dl_cp_wait0();
         }
-#pragma unroll
-        for (u32 dr = 0u; dr < 128u; dr += 32u) {
-            u32 r = xr0 + dr;
-            if (r0 + r < m && k0 + xc < k) {
-                float4 xv = trellis::load_x4(x + u64(r0 + r) * k + k0 + xc);
-                *reinterpret_cast<uint2*>(&sm.sx[st][r][xw]) = make_uint2(
-                    trellis::f32x2_to_f16x2(xv.x, xv.y), trellis::f32x2_to_f16x2(xv.z, xv.w));
-            } else {
-                *reinterpret_cast<uint2*>(&sm.sx[st][r][xw]) = make_uint2(0u, 0u);
-            }
-        }
-        if (has_nxt) dl_cp_wait1(); else dl_cp_wait0();
         prim::block_sync();
+#if !defined(X_BF16)
+        float4 xv0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), xv1 = xv0;
+        u32 kn = ((s + 1u) << 5u) + (tc << 3u);
+        bool x_nxt_ok = has_nxt && x_ok && (kn < k);
+        if (x_nxt_ok) {
+            const float* xp = x + u64(r0 + tr) * k + kn;
+            xv0 = *reinterpret_cast<const float4*>(xp);
+            xv1 = *reinterpret_cast<const float4*>(xp + 4u);
+        }
+#endif
 #pragma unroll
         for (u32 ks_i = 0u; ks_i < 2u; ks_i++) {
-            u32 off = (ks_i << 3u) + t;
             u32 b[4][2];
 #pragma unroll
-            for (u32 mi = 0u; mi < 4u; mi++) {
-                u32 xr = m_base + (mi << 3u) + g;
-                b[mi][0] = sm.sx[st][xr][off]; b[mi][1] = sm.sx[st][xr][off + 4u];
+            for (u32 q = 0u; q < 2u; q++) {
+                u32 br = m_base + (q << 4u) + lb_row, tmp[4];
+                bf_ldm4(tmp, &sm.k.sx[st][br][bf_swiz_col(br, (ks_i << 1u) | lb_half)]);
+                b[q << 1u][0] = tmp[0]; b[q << 1u][1] = tmp[1];
+                b[(q << 1u) + 1u][0] = tmp[2]; b[(q << 1u) + 1u][1] = tmp[3];
             }
 #pragma unroll
-            for (u32 ni = 0u; ni < 4u; ni++) {
-                u32 nr = n_base + (ni << 4u) + g;
-                u32 a[4] = {bf_bf16x2_f16x2(sm.sw[st][nr][off]), bf_bf16x2_f16x2(sm.sw[st][nr + 8u][off]),
-                            bf_bf16x2_f16x2(sm.sw[st][nr][off + 4u]), bf_bf16x2_f16x2(sm.sw[st][nr + 8u][off + 4u])};
+            for (u32 ni = 0u; ni < NI; ni++) {
+                u32 ar = n_base + (ni << 4u) + la_row, a[4];
+                bf_ldm4(a, &sm.k.sw[st][ar][bf_swiz_col(ar, (ks_i << 1u) | la_half)]);
 #pragma unroll
-                for (u32 mi = 0u; mi < 4u; mi++) trellis::mma_m16n8k16(acc[ni][mi], a, b[mi]);
+                for (u32 mi = 0u; mi < 4u; mi++) dl_mma_bf16(acc[ni][mi], a, b[mi]);
             }
         }
+#if !defined(X_BF16)
+        if (has_nxt) {
+            *reinterpret_cast<uint4*>(&sm.k.sx[nxt][tr][tsw]) =
+                x_nxt_ok ? bf_pack_x8(xv0, xv1) : make_uint4(0u, 0u, 0u, 0u);
+        }
+#endif
         if (has_nxt) prim::block_sync();
     }
+
+    prim::block_sync();
 #pragma unroll
-    for (u32 ni = 0u; ni < 4u; ni++) {
-        bf_store_r64<false>(acc[ni], other, bias_p, out, m, n, r0, n0, m_base, n_base + (ni << 4u),
-                            0u, g, t, mode);
+    for (u32 ni = 0u; ni < NI; ni++) {
+        u32 lc0 = n_base + (ni << 4u) + g, lc1 = lc0 + 8u;
+#pragma unroll
+        for (u32 mi = 0u; mi < 4u; mi++) {
+            u32 lr = m_base + (mi << 3u) + (t << 1u);
+            sm.out[lr][lc0] = acc[ni][mi][0];
+            sm.out[lr][lc1] = acc[ni][mi][2];
+            sm.out[lr + 1u][lc0] = acc[ni][mi][1];
+            sm.out[lr + 1u][lc1] = acc[ni][mi][3];
+        }
+    }
+    prim::block_sync();
+    constexpr u32 S_SHIFT = (BN == 128u) ? 5u : 4u;
+    constexpr u32 S_MASK = (1u << S_SHIFT) - 1u;
+    constexpr u32 S_STRIDE = 256u >> S_SHIFT;
+    u32 sr = tid >> S_SHIFT, sc4 = (tid & S_MASK) << 2u, col = n0 + sc4;
+    bool vec4 = (n & 3u) == 0u;
+#pragma unroll
+    for (u32 dr = 0u; dr < 64u; dr += S_STRIDE) {
+        u32 row = r0 + sr + dr;
+        if (row < m && col < n) {
+            float4 v = *reinterpret_cast<const float4*>(&sm.out[sr + dr][sc4]);
+            u64 off = u64(SPLIT ? (p * m + row) : row) * n + col;
+            bf_store_vec4<SPLIT>(v, other, bias_p, out, off, col, n, mode, vec4);
+        }
     }
 }
 
-// Staged BF16 Tensor-Core matmul, 64x64 per block.
+// Pipelined native BF16 Tensor-Core matmul, 64x128 per block.
+extern "C" __global__ __launch_bounds__(256, MM_BF128_BLK) void tessera_mm_bf128(
+    const trellis::x_t* x, const u16* w, const trellis::o_t* other, const u8* bias_p,
+    trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode) {
+    __shared__ bf_smem<128u> sm;
+    fg_bf16_tile<128u, false>(x, w, other, bias_p, out, m, n, k, mode, 1u, sm);
+}
+
+// Pipelined native BF16 Tensor-Core matmul, 64x64 per block.
 extern "C" __global__ __launch_bounds__(256, MM_BF64_BLK) void tessera_mm_bf64(
     const trellis::x_t* x, const u16* w, const trellis::o_t* other, const u8* bias_p,
     trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode) {
-    __shared__ bf64_smem sm;
-    fg_bf16_r64<false>(x, w, other, bias_p, out, m, n, k, mode, 1u, sm);
+    __shared__ bf_smem<64u> sm;
+    fg_bf16_tile<64u, false>(x, w, other, bias_p, out, m, n, k, mode, 1u, sm);
 }
 
-// Split-K staged BF16 Tensor-Core matmul, 64x64 per block.
+// Split-K pipelined native BF16 Tensor-Core matmul, 64x64 per block.
 extern "C" __global__ __launch_bounds__(256, MM_BF64_SK_BLK) void tessera_mm_bf64_sk(
     const trellis::x_t* x, const u16* w, const trellis::o_t* other, const u8* bias_p,
     trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks) {
-    __shared__ bf64_smem sm;
-    fg_bf16_r64<true>(x, w, other, bias_p, out, m, n, k, mode, ks, sm);
+    __shared__ bf_smem<64u> sm;
+    fg_bf16_tile<64u, true>(x, w, other, bias_p, out, m, n, k, mode, ks, sm);
 }
 
 #endif

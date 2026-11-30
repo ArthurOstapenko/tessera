@@ -154,8 +154,8 @@ impl MmKind {
         match self {
             MmKind::Bf16 => ((xp * 16 * 36 + 4 * 8 * 36) * 4).max(16 * 132 * 4),
             MmKind::Bf16Split | MmKind::Bf16SplitK => (xp * 2 * 16 * 36 + 4 * 8 * 36) * 4,
-            MmKind::Bf16Tall | MmKind::Bf16TallSplit => ((2 + xp) * 64 * 20) * 4,
-            MmKind::Bf16Wide => (2 * 128 * 20 + 2 * 128 * 20) * 4,
+            MmKind::Bf16Tall | MmKind::Bf16TallSplit => (64 * 68) * 4,
+            MmKind::Bf16Wide => (64 * 132) * 4,
             MmKind::Mxfp8 | MmKind::Mxfp8Split | MmKind::Mxfp8Wide | MmKind::Mxfp8WideSplit => {
                 4 * 32 * 17 * 4
             }
@@ -179,7 +179,7 @@ impl MmKind {
             ),
             MmKind::Bf16Split | MmKind::Mxfp8Wide | MmKind::Int4Wide => (n / 16, m.div_ceil(16)),
             MmKind::Bf16SplitK | MmKind::Int4WideSplit => ((n / 16) * ks, m.div_ceil(16)),
-            MmKind::Bf16Wide => (n.div_ceil(128), m.div_ceil(128)),
+            MmKind::Bf16Wide => (n.div_ceil(128), m.div_ceil(64)),
             MmKind::Bf16Tall | MmKind::Mxfp8Tall => (n.div_ceil(64), m.div_ceil(64)),
             MmKind::Bf16TallSplit | MmKind::Mxfp8TallSplit => (n.div_ceil(64) * ks, m.div_ceil(64)),
             MmKind::Mxfp8 | MmKind::Int4 => (n / 16, 1),
@@ -439,17 +439,14 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
             load.trip.loads = 6.0;
             load.trip.width = 16.0;
         }
-        MmKind::Bf16Wide => {
-            load.trip.bf16_flops = (2 * 128 * 128 * 32 / 256) as f64;
-            load.trip.loads = 4.0;
-            load.trip.width = 16.0;
+        MmKind::Bf16Wide | MmKind::Bf16Tall | MmKind::Bf16TallSplit => {
+            if k.kind == MmKind::Bf16Wide || k.m > 64 {
+                let bn = if k.kind == MmKind::Bf16Wide { 128 } else { 64 };
+                load.trip.bf16_flops = (2 * 64 * bn * 32 / 256) as f64;
+                load.trip.loads = 3.0;
+                load.trip.width = 16.0;
+            }
         }
-        MmKind::Bf16Tall | MmKind::Bf16TallSplit if k.m > 64 => {
-            load.trip.bf16_flops = (passes * 2 * 64 * 64 * 32 / 256) as f64;
-            load.trip.loads = 3.0;
-            load.trip.width = 16.0;
-        }
-        MmKind::Bf16Tall | MmKind::Bf16TallSplit => {}
         MmKind::Mxfp8 | MmKind::Mxfp8Split => {
             load.trip.bf16_flops = (2 * 2 * 16 * 8 * 256 / 128) as f64;
             load.trip.loads = 10.5;
@@ -956,7 +953,8 @@ fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
     if site.form.name() != "bf16"
         || !site.n.is_multiple_of(16)
         || site.m <= 64
-        || site.m.div_ceil(128) * site.n.div_ceil(128) < 32
+        || site.n < 512
+        || site.m.div_ceil(64) * site.n.div_ceil(128) < 32
     {
         return None;
     }
