@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.4.12](https://github.com/kindlingai/tessera/compare/v0.4.11...v0.4.12) (2026-11-30)
+
+
+### Features
+
+* **cli:** print HELP.md when run with no arguments ([#1266](https://github.com/kindlingai/tessera/issues/1266)) ([6dc29b7](https://github.com/kindlingai/tessera/commit/6dc29b75a42ff9dcb70fbabc71fd3df21d7ddecb))
+* **models,hooks,speculate:** add Hy4 DFly2 drafter model, tap hooks, and runtime ([#1236](https://github.com/kindlingai/tessera/issues/1236)) ([2efee25](https://github.com/kindlingai/tessera/commit/2efee253a1952fe2613370f28229b8c30a78943f))
+* **models:** wire Inkling-2 virtual taps and DFlash2 after_correction/valid_vocab ([#1099](https://github.com/kindlingai/tessera/issues/1099)) ([6b5f6b7](https://github.com/kindlingai/tessera/commit/6b5f6b77dc6306ecea4cdaf96d98c01d44e90fb8))
+* **speculate,engine:** support multi-slot stateful BatchDFlash ([#1265](https://github.com/kindlingai/tessera/issues/1265)) ([b0991f6](https://github.com/kindlingai/tessera/commit/b0991f673f1d1f24a71e10d63c9db068c06ac7ad))
+
+
+### Bug Fixes
+
+* **chat,serve:** keep GLM-5.3 vision replies out of thinking blocks ([#1275](https://github.com/kindlingai/tessera/issues/1275)) ([745c22f](https://github.com/kindlingai/tessera/commit/745c22f238a4d650bfa918d36348088235602cc5))
+* **progress:** show nested compile counter under picking a command... ([#1271](https://github.com/kindlingai/tessera/issues/1271)) ([35c970b](https://github.com/kindlingai/tessera/commit/35c970b172dd36975b72fa11724cee7619af892f))
+* **serve:** apply --weight-dtype weight repack on speculative draft/MTP paths ([#1268](https://github.com/kindlingai/tessera/issues/1268)) ([b34062e](https://github.com/kindlingai/tessera/commit/b34062ee3a653a685cb59bdfe0043538f02382fb))
+
+
+### Performance
+
+* **attention:** parallelize conv_span_cuda state scan and skip output on commit ([#1264](https://github.com/kindlingai/tessera/issues/1264)) ([07196f2](https://github.com/kindlingai/tessera/commit/07196f2da0649c8d271fa7e0ce7d151fd3f05224))
+* **device-linear:** add bm=8 grouped decode/verify and shared PickGroup in CUDA picked_trellis ([#1267](https://github.com/kindlingai/tessera/issues/1267)) ([1b6c17b](https://github.com/kindlingai/tessera/commit/1b6c17b98d8581f45b8fe8b78c9b86476af728d3))
+* **device-linear:** fuse activation epilogue in MXFP8/INT4 GEMV and skip small F32 matmuls ([#1235](https://github.com/kindlingai/tessera/issues/1235)) ([78f01f8](https://github.com/kindlingai/tessera/commit/78f01f88704eb626b6576019d12ef3161684e961))
+* **device-linear:** pipeline CUDA BF16 MMA prefill GEMM with ldmatrix and 64x128 tile ([#1269](https://github.com/kindlingai/tessera/issues/1269)) ([4b4e0dd](https://github.com/kindlingai/tessera/commit/4b4e0dd02244c5ab82741cf6a9f7274b3082ec5a))
+* **device-rules:** native FP8 E4M3 MMA and 16B async staging in cuda_sunk ([#1276](https://github.com/kindlingai/tessera/issues/1276)) ([35be3e7](https://github.com/kindlingai/tessera/commit/35be3e78468364866c2238f1e62dffbb8198cc96))
+* **device-rules:** optimize CUDA flash_sunk_cuda prefill tiling and async staging ([#1261](https://github.com/kindlingai/tessera/issues/1261)) ([822f345](https://github.com/kindlingai/tessera/commit/822f34532f1acdbab0131b76abb549f8a3d53132))
+* **device-rules:** route CUDA multi-slot verify attention (M&lt;=64) to split-K decode kernel ([#1272](https://github.com/kindlingai/tessera/issues/1272)) ([ede2240](https://github.com/kindlingai/tessera/commit/ede224096674ea523006c762e36e3a734e4e881c))
+* **engine:** compile a plan's kernels in parallel ([#1238](https://github.com/kindlingai/tessera/issues/1238)) ([049ec78](https://github.com/kindlingai/tessera/commit/049ec781ae8f6310d9ad55dc2aee2b8964ca8feb))
+* **metal:** cache compiled kernels on disk ([#1270](https://github.com/kindlingai/tessera/issues/1270)) ([1f8ac95](https://github.com/kindlingai/tessera/commit/1f8ac9595ebf917e64d0a3aefcff29a659a78d40))
+* **settings:** raise default own_rows threshold from 16 to 64 ([#1273](https://github.com/kindlingai/tessera/issues/1273)) ([7799edf](https://github.com/kindlingai/tessera/commit/7799edf46e7f7d50945fa1a04ab50025f97c9440))
+* **speculate,serve:** warm M=5,7,12 decode plans, grow BatchDFlash KV, and allow k=0 with cond ([#1260](https://github.com/kindlingai/tessera/issues/1260)) ([f24ff73](https://github.com/kindlingai/tessera/commit/f24ff738524d2708d7e495980768f951b0394d4a))
+
 ## [0.4.11](https://github.com/kindlingai/tessera/compare/v0.4.10...v0.4.11) (2026-11-30)
 
 
