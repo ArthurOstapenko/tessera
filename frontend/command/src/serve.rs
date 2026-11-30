@@ -7,7 +7,7 @@ use tessera_tasks::task::{Run, Sink, Task};
 /// Start or run a text model as an OpenAI-compatible server.
 #[derive(Task)]
 #[task(kind = "generate", example = "start {model} as a server")]
-pub struct Serve {
+pub(crate) struct Serve {
     /// Flags for the server and the model load.
     #[arg(extra)]
     pub flags: Vec<String>,

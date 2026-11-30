@@ -284,7 +284,7 @@ fn model(slot: &Slot) -> &Model {
 
 /// Prints text as it comes, and results a line each.
 #[derive(Default)]
-pub struct Print {
+pub(crate) struct Print {
     /// Text ended without a newline.
     open: bool,
 }

@@ -1916,15 +1916,7 @@ dependencies = [
 name = "tessera-cli"
 version = "0.1.0"
 dependencies = [
- "serde_json",
- "tessera-bundle",
- "tessera-chat",
- "tessera-engine",
- "tessera-frontend-settings",
- "tessera-recipe",
- "tessera-serve",
- "tessera-tasks",
- "tessera-testkit",
+ "tessera-command",
 ]
 
 [[package]]
@@ -1937,6 +1929,21 @@ dependencies = [
  "tessera-kernel-macro",
  "tessera-mem",
  "tessera-work",
+]
+
+[[package]]
+name = "tessera-command"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-bundle",
+ "tessera-chat",
+ "tessera-engine",
+ "tessera-frontend-settings",
+ "tessera-recipe",
+ "tessera-serve",
+ "tessera-tasks",
+ "tessera-testkit",
 ]
 
 [[package]]

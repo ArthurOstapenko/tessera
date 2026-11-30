@@ -8,14 +8,16 @@ use crate::meta::{Meta, Package};
 
 pub(crate) const ENGINE: &str = "tessera-engine";
 pub(crate) const FRONTEND: &str = "tessera-frontend";
+/// Holds only `main`. Its version picks the `cargo install` default.
 pub(crate) const CLI: &str = "tessera-cli";
+/// The command line library that [`CLI`] runs.
+pub(crate) const COMMAND: &str = "tessera-command";
 /// The command the CLI crate installs.
 pub(crate) const BIN: &str = "tesserax";
 /// A second npm command that runs the same launcher.
 pub(crate) const BIN_ALIAS: &str = "tessera";
 /// The npm launcher. Platform packages add `-<os>-<cpu>`.
 pub(crate) const NPM: &str = "@kindlingai/tessera";
-const CLI_SOURCE: &str = "tessera-cli";
 
 #[derive(PartialEq)]
 pub(crate) enum Kind {
@@ -63,7 +65,8 @@ pub(crate) struct Member {
 pub(crate) fn plan(meta: &Meta) -> Result<Vec<Out>> {
     let find = |name: &str| meta.packages.iter().position(|p| p.name == name);
     let engine = find(ENGINE).ok_or("no tessera-engine package")?;
-    let cli = find(CLI_SOURCE).ok_or("no tessera-cli package")?;
+    let cli = find(CLI).ok_or("no tessera-cli package")?;
+    let command = find(COMMAND).ok_or("no tessera-command package")?;
     let below = closure(meta, engine);
     let macros: Vec<usize> = below
         .iter()
@@ -76,7 +79,7 @@ pub(crate) fn plan(meta: &Meta) -> Result<Vec<Out>> {
         .filter(|p| !macros.contains(p))
         .collect();
     let (front_macros, front): (Vec<usize>, Vec<usize>) = (0..meta.packages.len())
-        .filter(|&p| under(meta, p, "frontend") && p != cli && meta.packages[p].lib().is_some())
+        .filter(|&p| under(meta, p, "frontend") && p != command && meta.packages[p].lib().is_some())
         .partition(|&p| meta.packages[p].is_macro());
     let mut outs = Vec::new();
     for &m in &macros {
@@ -89,16 +92,14 @@ pub(crate) fn plan(meta: &Meta) -> Result<Vec<Out>> {
     }
     outs.push(merged(meta, ENGINE, &core, "engine")?);
     outs.push(merged(meta, FRONTEND, &front, "frontend")?);
-    let mut bin = single(
+    let to_front = |m: &str| format!("{}::{m}", FRONTEND.replace('-', "_"));
+    outs.push(single(
         meta,
-        cli,
-        Kind::Bin,
-        paths(meta, &front, |m| {
-            format!("{}::{m}", FRONTEND.replace('-', "_"))
-        }),
-    );
-    bin.name = CLI.into();
-    outs.push(bin);
+        command,
+        Kind::Lib,
+        paths(meta, &front, to_front),
+    ));
+    outs.push(single(meta, cli, Kind::Bin, BTreeMap::new()));
     Ok(outs)
 }
 

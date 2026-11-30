@@ -23,7 +23,10 @@ struct Want {
 }
 
 pub(crate) fn manifest(meta: &Meta, out: &Out, owners: &Owners, rel: &Release) -> Result<Table> {
-    let version = rel.version.as_str();
+    let version = match out.kind {
+        Kind::Bin => rel.cli.as_str(),
+        _ => rel.version.as_str(),
+    };
     let first = &meta.packages[out.members[0].pkg];
     let mut package = Table::new();
     package.insert("name".into(), out.name.clone().into());
@@ -53,7 +56,7 @@ pub(crate) fn manifest(meta: &Meta, out: &Out, owners: &Owners, rel: &Release) -
         target.insert("proc-macro".into(), (out.kind == Kind::Macro).into());
         doc.insert("lib".into(), target.into());
     }
-    let all = dependencies(meta, out, owners, version)?;
+    let all = dependencies(meta, out, owners, &rel.version)?;
     let optional: BTreeSet<String> = all
         .values()
         .flat_map(|deps| {
@@ -122,9 +125,10 @@ fn dependencies(meta: &Meta, out: &Out, owners: &Owners, version: &str) -> Resul
     Ok(all)
 }
 
+/// An exact version: a crate needs its own release.
 fn linked(d: &Dep, other: &str, version: &str) -> Want {
     let mut w = external(d);
-    w.req = version.into();
+    w.req = format!("={version}");
     w.path = Some(format!("../{other}"));
     w.package = None;
     w

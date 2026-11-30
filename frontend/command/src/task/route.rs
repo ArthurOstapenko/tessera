@@ -465,7 +465,7 @@ impl Sink for Both {
 const ITEMS: usize = 8;
 
 /// `value` with long lists cut to [`ITEMS`] and a count.
-pub fn brief(value: &Value) -> Value {
+pub(crate) fn brief(value: &Value) -> Value {
     match value {
         Value::Array(items) if items.len() > ITEMS => {
             let mut out: Vec<Value> = items[..ITEMS].iter().map(brief).collect();

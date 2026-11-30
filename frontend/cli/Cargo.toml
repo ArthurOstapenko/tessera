@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
-description = "The tesserax command: opens a recipe, then serves, fetches or runs tasks"
+description = "Installs the tesserax command from the tessera-command release it names"
 
 [[bin]]
 name = "tesserax"
@@ -13,20 +13,9 @@ path = "src/main.rs"
 
 [features]
 default = ["guided"]
-# A bare prompt picks a command through llguidance.
-guided = ["tessera-serve/guided"]
-cuda = ["tessera-serve/cuda"]
-rocm = ["tessera-serve/rocm"]
+guided = ["tessera-command/guided"]
+cuda = ["tessera-command/cuda"]
+rocm = ["tessera-command/rocm"]
 
 [dependencies]
-tessera-bundle = { workspace = true }
-tessera-chat = { workspace = true }
-tessera-engine = { workspace = true }
-tessera-frontend-settings = { workspace = true }
-tessera-recipe = { workspace = true }
-tessera-serve = { workspace = true }
-tessera-tasks = { workspace = true }
-serde_json = "1"
-
-[dev-dependencies]
-tessera-testkit = { workspace = true }
+tessera-command = { workspace = true, default-features = false }

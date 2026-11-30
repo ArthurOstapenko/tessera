@@ -54,7 +54,7 @@ macro_rules! catalog {
 }
 
 /// Built-in recipes by name. The first is the default.
-pub const CATALOG: [(&str, &str); 4] = catalog![
+pub(crate) const CATALOG: [(&str, &str); 4] = catalog![
     "gemma-4-e4b",
     "qwen3-0.6b",
     "flux2-klein",
@@ -62,7 +62,7 @@ pub const CATALOG: [(&str, &str); 4] = catalog![
 ];
 
 /// The `--recipe` prefix that names a model catalog family.
-pub const CATALOG_PREFIX: &str = "catalog:";
+pub(crate) const CATALOG_PREFIX: &str = "catalog:";
 
 /// Catalog recipe `name`.
 pub fn builtin(name: &str) -> Option<Result<Recipe, Stop>> {
@@ -127,7 +127,7 @@ pub fn catalog() -> Vec<Recipe> {
 }
 
 /// The default recipe's name and Hugging Face repository.
-pub fn default_model() -> String {
+pub(crate) fn default_model() -> String {
     let Some(Ok(recipe)) = builtin(CATALOG[0].0) else {
         return CATALOG[0].0.into();
     };

@@ -12,6 +12,8 @@ use crate::plan::{BIN, BIN_ALIAS, NPM, Out};
 /// Names a release puts in every package it writes.
 pub(crate) struct Release {
     pub version: String,
+    /// The version of [`crate::plan::CLI`]. It pins `version` exactly.
+    pub cli: String,
     pub repository: Option<String>,
 }
 

@@ -32,6 +32,7 @@ repository = "https://github.com/kindlingai/tessera"
 [workspace.dependencies]
 tessera-calibrate = { path = "tools/calibrate" }
 tessera-chat = { path = "frontend/chat" }
+tessera-command = { path = "frontend/command" }
 tessera-checkpoint = { path = "frontend/checkpoint" }
 tessera-codegen = { path = "engine/plan/codegen" }
 tessera-engine-comm = { path = "engine/plan/comm" }

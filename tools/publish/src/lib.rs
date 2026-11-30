@@ -33,8 +33,10 @@ pub fn run() -> Result<()> {
         .iter()
         .find(|p| p.name == plan::ENGINE)
         .ok_or("no engine")?;
+    let version = a.version.unwrap_or_else(|| engine.version.clone());
     let rel = dist::Release {
-        version: a.version.unwrap_or_else(|| engine.version.clone()),
+        cli: a.cli_version.unwrap_or_else(|| version.clone()),
+        version,
         repository: repository(&meta.workspace_root)?,
     };
     let mut owners = manifest::Owners::new();
@@ -49,9 +51,9 @@ pub fn run() -> Result<()> {
     for o in &outs {
         emit::emit(&meta, o, &owners, &rel, &base)?;
     }
-    if let Some(cli) = outs.iter().find(|o| o.name == plan::CLI) {
+    if let Some(command) = outs.iter().find(|o| o.name == plan::COMMAND) {
         let launcher = meta.workspace_root.join("tools/publish/npm/tesserax.js");
-        dist::npm(cli, &rel, &launcher, &base.join("npm"))?;
+        dist::npm(command, &rel, &launcher, &base.join("npm"))?;
     }
     let mut workspace = Table::new();
     workspace.insert("resolver".into(), "3".into());
@@ -75,17 +77,21 @@ pub fn run() -> Result<()> {
 #[derive(Default)]
 struct Args {
     version: Option<String>,
+    cli_version: Option<String>,
     dir: Option<PathBuf>,
     lint: bool,
 }
 
-/// `[--version <v>] [--lint] [dir]`
+/// `[--version <v>] [--cli-version <v>] [--lint] [dir]`
 fn args() -> Result<Args> {
     let mut out = Args::default();
     let mut given = std::env::args().skip(1);
     while let Some(a) = given.next() {
         match a.as_str() {
             "--version" => out.version = Some(given.next().ok_or("--version needs a value")?),
+            "--cli-version" => {
+                out.cli_version = Some(given.next().ok_or("--cli-version needs a value")?)
+            }
             "--lint" => out.lint = true,
             _ if out.dir.is_none() => out.dir = Some(PathBuf::from(a)),
             _ => return Err(format!("unexpected argument {a}").into()),

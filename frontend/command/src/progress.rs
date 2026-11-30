@@ -83,7 +83,7 @@ pub(crate) fn line(steps: &[Event]) -> (String, Option<f64>) {
 }
 
 /// MCP progress notifications for one tool call.
-pub struct Notify {
+pub(crate) struct Notify {
     token: Value,
     open: Open,
     told: Mutex<Told>,

@@ -28,7 +28,7 @@ const ORIGIN: [(&str, &str); 2] = [("recipe", "--recipe"), ("model", "--model")]
 /// Stop a server that the serve tool started.
 #[derive(Task)]
 #[task(name = "stop")]
-pub struct Halt {
+pub(crate) struct Halt {
     /// The handle that serve returned.
     #[arg(positional)]
     pub handle: String,

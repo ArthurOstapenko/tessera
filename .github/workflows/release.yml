@@ -1,8 +1,9 @@
 # Runs release-please on pushes to main to maintain a Release PR.
 # When a Release PR merges, release-please cuts the vX.Y.Z tag and a
-# draft GitHub Release, then this workflow builds binaries, publishes
-# crates and npm packages, uploads the GitHub Release assets and then
-# publishes the release.
+# draft GitHub Release. This workflow then builds binaries, publishes
+# crates and npm packages, and publishes the GitHub Release as a prerelease.
+# None of these is a default install yet: npm packages carry the `next` tag,
+# and the tessera-cli crate is X.Y.Z-pre. promote.yml makes them the default.
 # A manual run builds and dry-runs unless `publish` is true.
 name: release
 
@@ -39,7 +40,7 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       commit: ${{ steps.v.outputs.commit }}
       publish: ${{ steps.v.outputs.publish }}
-      prerelease: ${{ steps.v.outputs.prerelease }}
+      cli: ${{ steps.v.outputs.cli }}
     env:
       HAS_APP: ${{ secrets.RELEASE_PLEASE_APP_ID != '' && secrets.RELEASE_PLEASE_APP_PRIVATE_KEY != '' }}
     steps:
@@ -81,9 +82,10 @@ jobs:
             exit 1
           fi
           tag="v$v"
-          prerelease=false
+          # tessera-cli X.Y.Z-pre pins X.Y.Z, and cargo install skips it by default.
+          cli="$v-pre"
           if [[ "$v" == *-* ]]; then
-            prerelease=true
+            cli="$v"
           fi
           tag_commit=""
           if ref_json=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>/dev/null) \
@@ -104,7 +106,7 @@ jobs:
             echo "tag=$tag"
             echo "commit=$commit"
             echo "publish=$publish"
-            echo "prerelease=$prerelease"
+            echo "cli=$cli"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -165,6 +167,7 @@ jobs:
       cancel-in-progress: false
     env:
       VERSION: ${{ needs.release.outputs.version }}
+      CLI_VERSION: ${{ needs.release.outputs.cli }}
       PUBLISH: ${{ needs.release.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
@@ -176,8 +179,8 @@ jobs:
           shared-key: release
       - name: Embed the published model catalog
         run: tools/scripts/embed-catalog.sh
-      - run: cargo run -q -p tessera-publish -- --version "$VERSION"
-      - name: Publish the merged crates, macros first
+      - run: cargo run -q -p tessera-publish -- --version "$VERSION" --cli-version "$CLI_VERSION"
+      - name: Publish the merged crates, macros first, and tessera-cli as a prerelease
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
@@ -185,14 +188,14 @@ jobs:
           flags=(--manifest-path target/publish/Cargo.toml --workspace --allow-dirty)
           if [ "$PUBLISH" = true ]; then
             # Skip crates already on crates.io so a retry finishes remaining packages.
-            crates=$(cargo metadata --no-deps --format-version 1 --manifest-path target/publish/Cargo.toml | jq -r '.packages[].name')
+            crates=$(cargo metadata --no-deps --format-version 1 --manifest-path target/publish/Cargo.toml | jq -r '.packages[] | "\(.name) \(.version)"')
             excluded=0
             total=0
-            while IFS= read -r c; do
+            while read -r c v; do
               [ -n "$c" ] || continue
               total=$((total + 1))
-              if curl -sf -A "tessera-release/$VERSION" "https://crates.io/api/v1/crates/$c/$VERSION" >/dev/null 2>&1; then
-                echo "$c $VERSION is already on crates.io, skipping"
+              if curl -sf -A "tessera-release/$VERSION" "https://crates.io/api/v1/crates/$c/$v" >/dev/null 2>&1; then
+                echo "$c $v is already on crates.io, skipping"
                 flags+=(--exclude "$c")
                 excluded=$((excluded + 1))
               fi
@@ -217,7 +220,6 @@ jobs:
     env:
       VERSION: ${{ needs.release.outputs.version }}
       PUBLISH: ${{ needs.release.outputs.publish }}
-      PRERELEASE: ${{ needs.release.outputs.prerelease }}
       PUBLIC: ${{ github.event.repository.visibility == 'public' }}
     steps:
       - uses: actions/checkout@v4
@@ -233,6 +235,7 @@ jobs:
         with:
           pattern: bin-*
           path: bins
+      # Every package goes to the `next` tag. promote.yml moves `latest`.
       - name: Publish the platform packages, wait until npm serves them, then publish the launcher
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -243,9 +246,7 @@ jobs:
             flags+=(--provenance)
           fi
           if [ "$PUBLISH" = true ]; then
-            if [ "$PRERELEASE" = true ]; then
-              flags+=(--tag next)
-            fi
+            flags+=(--tag next)
           else
             flags+=(--dry-run)
           fi
@@ -329,7 +330,7 @@ jobs:
           TAG: ${{ needs.release.outputs.tag }}
           VERSION: ${{ needs.release.outputs.version }}
           COMMIT: ${{ needs.release.outputs.commit }}
-          PRERELEASE: ${{ needs.release.outputs.prerelease }}
+          CLI_VERSION: ${{ needs.release.outputs.cli }}
           PUBLIC: ${{ github.event.repository.visibility == 'public' }}
           CRATES: ${{ needs.crates.result }}
           NPM: ${{ needs.npm.result }}
@@ -340,12 +341,13 @@ jobs:
             echo "### Artifacts"
             echo
             if [ "$CRATES" = success ]; then
-              echo "- crates.io: \`tessera-engine\`, \`tessera-frontend\`, \`tessera-cli\`, \`tessera-trace-derive\`, \`tessera-kernel-macro\` (\`$VERSION\`)"
+              echo "- crates.io: \`tessera-engine\`, \`tessera-frontend\`, \`tessera-command\`, \`tessera-trace-derive\`, \`tessera-kernel-macro\`, \`tessera-task-derive\` (\`$VERSION\`)"
+              echo "- cargo: \`cargo install tessera-cli --version $CLI_VERSION\`"
             fi
             if [ "$NPM" = success ]; then
               echo "- npm: \`npx @kindlingai/tessera@$VERSION\`"
             fi
-            echo "- Install: \`curl --proto '=https' --tlsv1.2 -LsSf https://github.com/$GH_REPO/releases/latest/download/install.sh | sh\`"
+            echo "- Install: \`curl --proto '=https' --tlsv1.2 -LsSf https://github.com/$GH_REPO/releases/download/$TAG/install.sh | TESSERA_VERSION=$VERSION sh\`"
             echo "- Binaries: \`tesserax-linux-x64\`, \`tesserax-linux-arm64\`, \`tesserax-darwin-arm64\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
             if [ "$PUBLIC" = true ]; then
               echo
@@ -379,19 +381,12 @@ jobs:
           pathlib.Path("updated_body.md").write_text(updated)
           PY
             gh release edit "$TAG" --notes-file updated_body.md
-            # release-please makes a draft, so latest/download never points at a release without assets.
+            # release-please makes a draft, so no release is public before it has assets.
+            # promote.yml makes the prerelease the latest release.
             if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
-              publish=(--draft=false)
-              if [ "$PRERELEASE" != true ]; then
-                publish+=(--latest)
-              fi
-              gh release edit "$TAG" "${publish[@]}"
+              gh release edit "$TAG" --draft=false --prerelease --latest=false
             fi
           else
-            extra=()
-            if [ "$PRERELEASE" = true ]; then
-              extra+=(--prerelease)
-            fi
-            gh release create "$TAG" dist/* --verify-tag --title "$TAG" "${extra[@]}" \
+            gh release create "$TAG" dist/* --verify-tag --title "$TAG" --prerelease --latest=false \
               --generate-notes --notes-file artifacts.md
           fi

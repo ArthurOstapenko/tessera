@@ -1,0 +1,94 @@
+# Makes a release that release.yml published the default install:
+# publishes tessera-cli X.Y.Z, moves the npm `latest` tag to X.Y.Z, and
+# marks the GitHub Release as the latest release.
+# Each step skips work that is already done, so a failed run can run again.
+name: promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, with or without leading v
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    environment: release
+    concurrency:
+      group: promote
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      INPUT_VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - id: v
+        name: Find the tag and check that release.yml published it
+        run: |
+          set -euo pipefail
+          v="${INPUT_VERSION#v}"
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::not a release version: $INPUT_VERSION"
+            exit 1
+          fi
+          tag="v$v"
+          commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)
+          curl -sf --max-time 30 -A "tessera-promote/$v" "https://crates.io/api/v1/crates/tessera-command/$v" >/dev/null || {
+            echo "::error::tessera-command $v is not on crates.io"
+            exit 1
+          }
+          for p in tessera tessera-linux-x64 tessera-linux-arm64 tessera-darwin-arm64; do
+            if [ "$(npm view "@kindlingai/$p@$v" version 2>/dev/null || true)" != "$v" ]; then
+              echo "::error::@kindlingai/$p@$v is not on npm"
+              exit 1
+            fi
+          done
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true ]; then
+            echo "::error::the $tag release is still a draft"
+            exit 1
+          fi
+          {
+            echo "version=$v"
+            echo "tag=$tag"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.v.outputs.commit }}
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: Publish tessera-cli, which pins tessera-command exactly
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if curl -sf --max-time 30 -A "tessera-promote/$VERSION" "https://crates.io/api/v1/crates/tessera-cli/$VERSION" >/dev/null; then
+            echo "tessera-cli $VERSION is already on crates.io, skipping"
+            exit 0
+          fi
+          cargo run -q -p tessera-publish -- --version "$VERSION"
+          # release.yml built the same main.rs against tessera-command.
+          cargo publish --manifest-path target/publish/Cargo.toml -p tessera-cli --allow-dirty --no-verify
+      - name: Move the npm latest tag, launcher last
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          for p in tessera-linux-x64 tessera-linux-arm64 tessera-darwin-arm64 tessera; do
+            npm dist-tag add "@kindlingai/$p@$VERSION" latest
+          done
+      - name: Mark the GitHub Release as the latest release
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+        run: gh release edit "$TAG" --prerelease=false --latest
