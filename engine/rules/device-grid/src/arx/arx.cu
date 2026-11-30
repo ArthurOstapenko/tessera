@@ -231,61 +231,63 @@ TESSERA_FN void one_add_norm_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p,
     if (!wait_flags(c, reinterpret_cast<const u64*>(flag_p), state, flag_of(seq, PIECES - 1u), me,
                     nr, lanes, timeout, single_lane, recv, par, tail_off))
         return;
-    u32 row = blockIdx.x;
-    const float* resid = reinterpret_cast<const float*>(resid_p) + u64(row) * width;
-    float* out = reinterpret_cast<float*>(out_p) + u64(row) * width;
-    float* save = save_p != 0ull ? reinterpret_cast<float*>(save_p) + u64(row) * width : nullptr;
     const u8* weight = reinterpret_cast<const u8*>(weight_p);
     bool w_bf16 = w_bf16_u != 0u;
-    bool r_al = (reinterpret_cast<u64>(resid) & 15ull) == 0ull;
-    bool o_al = (reinterpret_cast<u64>(out) & 15ull) == 0ull;
-    bool s_al = save != nullptr && (reinterpret_cast<u64>(save) & 15ull) == 0ull;
     bool w_al = (reinterpret_cast<u64>(weight) & 15ull) == 0ull;
     float eps = prim::from_bits(eps_bits);
     constexpr u32 STEP = 256u * 16u;
     __shared__ float sm_red[8];
-    float sq = 0.0f;
-    u32 row_base = row * width;
-    if (width <= 2u * STEP) {
-        float4 cache[2][4];
+    for (u32 row = blockIdx.x; row < rows; row += gridDim.x) {
+        const float* resid = reinterpret_cast<const float*>(resid_p) + u64(row) * width;
+        float* out = reinterpret_cast<float*>(out_p) + u64(row) * width;
+        float* save =
+            save_p != 0ull ? reinterpret_cast<float*>(save_p) + u64(row) * width : nullptr;
+        bool r_al = (reinterpret_cast<u64>(resid) & 15ull) == 0ull;
+        bool o_al = (reinterpret_cast<u64>(out) & 15ull) == 0ull;
+        bool s_al = save != nullptr && (reinterpret_cast<u64>(save) & 15ull) == 0ull;
+        float sq = 0.0f;
+        u32 row_base = row * width;
+        if (width <= 2u * STEP) {
+            float4 cache[2][4];
 #pragma unroll
-        for (u32 iter = 0u; iter < 2u; iter++) {
-            u32 col = (iter * 256u + threadIdx.x) << 4;
-            if (col < width) {
-                add_resid_16<W>(mine, recv, par, resid, r_al, row_base, col, n, me, nr,
-                                cache[iter]);
-                if (save != nullptr) {
-                    store_f32x16(save, col >> 4, s_al, cache[iter][0], cache[iter][1],
-                                 cache[iter][2], cache[iter][3]);
+            for (u32 iter = 0u; iter < 2u; iter++) {
+                u32 col = (iter * 256u + threadIdx.x) << 4;
+                if (col < width) {
+                    add_resid_16<W>(mine, recv, par, resid, r_al, row_base, col, n, me, nr,
+                                    cache[iter]);
+                    if (save != nullptr) {
+                        store_f32x16(save, col >> 4, s_al, cache[iter][0], cache[iter][1],
+                                     cache[iter][2], cache[iter][3]);
+                    }
+                    sq += dot4_sq(cache[iter][0]) + dot4_sq(cache[iter][1]) +
+                          dot4_sq(cache[iter][2]) + dot4_sq(cache[iter][3]);
                 }
-                sq += dot4_sq(cache[iter][0]) + dot4_sq(cache[iter][1]) +
-                      dot4_sq(cache[iter][2]) + dot4_sq(cache[iter][3]);
             }
-        }
-        float inv = rsqrtf(block_sum_f32(sq, sm_red) / static_cast<float>(width) + eps);
+            float inv = rsqrtf(block_sum_f32(sq, sm_red) / static_cast<float>(width) + eps);
 #pragma unroll
-        for (u32 iter = 0u; iter < 2u; iter++) {
-            u32 col = (iter * 256u + threadIdx.x) << 4;
-            if (col < width) {
-                write_norm_16(cache[iter], weight, w_bf16, w_al, inv, out, o_al, col);
+            for (u32 iter = 0u; iter < 2u; iter++) {
+                u32 col = (iter * 256u + threadIdx.x) << 4;
+                if (col < width) {
+                    write_norm_16(cache[iter], weight, w_bf16, w_al, inv, out, o_al, col);
+                }
             }
-        }
-    } else {
-        for (u32 col = threadIdx.x << 4; col < width; col += STEP) {
-            float4 s[4];
-            add_resid_16<W>(mine, recv, par, resid, r_al, row_base, col, n, me, nr, s);
-            if (save != nullptr) store_f32x16(save, col >> 4, s_al, s[0], s[1], s[2], s[3]);
-            sq += dot4_sq(s[0]) + dot4_sq(s[1]) + dot4_sq(s[2]) + dot4_sq(s[3]);
-        }
-        float inv = rsqrtf(block_sum_f32(sq, sm_red) / static_cast<float>(width) + eps);
-        for (u32 col = threadIdx.x << 4; col < width; col += STEP) {
-            float4 s[4];
-            if (save != nullptr) {
-                load_f32x16(save, col >> 4, s_al, s[0], s[1], s[2], s[3]);
-            } else {
+        } else {
+            for (u32 col = threadIdx.x << 4; col < width; col += STEP) {
+                float4 s[4];
                 add_resid_16<W>(mine, recv, par, resid, r_al, row_base, col, n, me, nr, s);
+                if (save != nullptr) store_f32x16(save, col >> 4, s_al, s[0], s[1], s[2], s[3]);
+                sq += dot4_sq(s[0]) + dot4_sq(s[1]) + dot4_sq(s[2]) + dot4_sq(s[3]);
             }
-            write_norm_16(s, weight, w_bf16, w_al, inv, out, o_al, col);
+            float inv = rsqrtf(block_sum_f32(sq, sm_red) / static_cast<float>(width) + eps);
+            for (u32 col = threadIdx.x << 4; col < width; col += STEP) {
+                float4 s[4];
+                if (save != nullptr) {
+                    load_f32x16(save, col >> 4, s_al, s[0], s[1], s[2], s[3]);
+                } else {
+                    add_resid_16<W>(mine, recv, par, resid, r_al, row_base, col, n, me, nr, s);
+                }
+                write_norm_16(s, weight, w_bf16, w_al, inv, out, o_al, col);
+            }
         }
     }
     finish_seq(blocks, state, seq);

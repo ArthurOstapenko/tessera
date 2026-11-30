@@ -253,11 +253,6 @@ where
     }
 
     fn launch_sum_add_norm(&mut self, a: AddNorm) -> Result<bool, Error> {
-        let cap = if self.ctx.active_lane() != 0 {
-            (self.ctx.platform().units as u32 / 6).clamp(4, 8)
-        } else {
-            self.ctx.platform().units as u32
-        };
         let Some(len) = a.rows.checked_mul(a.width) else {
             return Ok(false);
         };
@@ -268,7 +263,6 @@ where
         };
         let fits = !self.broken
             && a.rows > 0
-            && a.rows <= cap as usize
             && a.width > 0
             && a.width.is_multiple_of(16)
             && u32::try_from(len).is_ok()
@@ -294,10 +288,11 @@ where
             .u32(a.eps.to_bits())
             .u32(u32::from(a.w_bf16));
         self.finish_args_with(&mut args, lanes);
+        let grid = self.grid(a.rows as u32, self.ctx.platform().units as u32);
         let kernel = &self.one_norm[slot(a.wire)];
         self.ctx.programmatic(false);
         self.ctx
-            .launch(kernel, (a.rows as u32, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+            .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
         Ok(true)
     }
 
