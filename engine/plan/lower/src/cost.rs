@@ -138,9 +138,13 @@ fn model(name: &str, fit: Option<Fit>, platform: &Platform) -> Option<Arc<dyn Ch
     if let Some(fit) = fit {
         return Some(Arc::new(fit.pool("fitted")) as Arc<dyn Chip>);
     }
-    let gb = platform.limits.group_bytes;
+    let gb = platform
+        .limits
+        .dynamic_group_bytes
+        .max(platform.limits.group_bytes);
     generic(
         &platform.backend,
+        &platform.arch,
         name,
         platform.units,
         platform.bandwidth,

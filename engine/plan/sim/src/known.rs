@@ -1,6 +1,6 @@
 //! Tables for the machines these models were fitted on.
 
-use crate::nvidia::gb10;
+use crate::nvidia::{ga10x, gb10, scaled};
 use crate::{Chip, Fit, Pool};
 
 /// The name an Apple M3 Pro reports through Metal.
@@ -108,9 +108,25 @@ pub fn known(device: &str) -> Option<Box<dyn Chip>> {
     chips.into_iter().find(|c| c.name() == device)
 }
 
+/// A CUDA capability, as 86 for "sm_86".
+fn capability(arch: &str) -> u32 {
+    let digits: String = arch
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().unwrap_or(0)
+}
+
+/// GA10x pairs about 75 KB of L2 with each SM.
+fn ga10x_l2(sms: usize) -> f64 {
+    sms as f64 * 75e3
+}
+
 /// A generic chip model from driver-reported specs.
 pub fn generic(
     backend: &str,
+    arch: &str,
     name: &str,
     units: usize,
     bandwidth: f64,
@@ -120,12 +136,13 @@ pub fn generic(
         return None;
     }
     match backend {
-        "cuda" => Some(Box::new(crate::nvidia::scaled(
-            name,
-            units,
-            bandwidth,
-            group_bytes,
-        ))),
+        "cuda" => {
+            let model = match capability(arch) {
+                86 => ga10x(name, units, bandwidth, ga10x_l2(units), group_bytes),
+                rank => scaled(name, rank, units, bandwidth, group_bytes),
+            };
+            Some(Box::new(model))
+        }
         "metal" | "rocm" => {
             let (mut fit, [r, s, w]) = match backend {
                 "metal" => (m4_fit(), [0.85, 0.60, 0.75]),

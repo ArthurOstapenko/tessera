@@ -1,6 +1,6 @@
 use crate::known::{generic, known, m3_pro, m4, strix_halo};
 use crate::nvidia::gb10;
-use crate::{Chip, Fit, Limit, Pool, Tag};
+use crate::{Chip, Const, Fit, Limit, Pool, Tag};
 use tessera_work::{Load, Ops};
 
 /// One-instruction e4m3 costs a chip fewer ops.
@@ -34,6 +34,15 @@ fn stream(bytes: f64, threads: usize) -> Load {
         flight: 4.0,
         ..Load::default()
     }
+}
+
+/// One constant of a chip, by name.
+fn constant(chip: &dyn Chip, name: &str) -> Const {
+    chip.constants()
+        .into_iter()
+        .find(|(k, _)| *k == name)
+        .unwrap()
+        .1
 }
 
 #[test]
@@ -131,22 +140,22 @@ fn known_chips_stream() {
         known("rocm Radeon 8060S Graphics").unwrap().name(),
         "rocm Radeon 8060S Graphics"
     );
-    assert!(generic("metal", "metal Apple M4 Pro", 20, 2.73e11, 32768).is_some());
+    assert!(generic("metal", "apple9", "metal Apple M4 Pro", 20, 2.73e11, 32768).is_some());
     assert!(known("rocm HIP device 0").is_none());
-    let gpu = generic("cuda", "cuda Test", 188, 1.79e12, 48 * 1024).unwrap();
+    let gpu = generic("cuda", "sm_90", "cuda Test", 188, 1.79e12, 48 * 1024).unwrap();
     assert_eq!(gpu.name(), "cuda Test");
     let wide = gpu.estimate(&stream(512e6, 188 * 1536));
     assert_eq!(wide.limit, Limit::Read);
     assert!(wide.seconds < gb10().estimate(&stream(512e6, 48 * 1536)).seconds);
-    let rocm = generic("rocm", "rocm Test", 40, 2.56e11, 64 * 1024).unwrap();
+    let rocm = generic("rocm", "gfx11_5", "rocm Test", 40, 2.56e11, 64 * 1024).unwrap();
     let rocm_empty = rocm.estimate(&Load {
         threads: 1,
         ..Load::default()
     });
     assert!(rocm_empty.seconds > 7e-6, "rocm floor: {rocm_empty:?}");
-    assert!(generic("cuda", "cuda Zero", 0, 1e12, 48 * 1024).is_none());
-    assert!(generic("cuda", "cuda Zero", 48, 0.0, 48 * 1024).is_none());
-    assert!(generic("cpu", "cpu", 8, 1e11, 0).is_none());
+    assert!(generic("cuda", "sm_86", "cuda Zero", 0, 1e12, 48 * 1024).is_none());
+    assert!(generic("cuda", "sm_86", "cuda Zero", 48, 0.0, 48 * 1024).is_none());
+    assert!(generic("cpu", "x86_64", "cpu", 8, 1e11, 0).is_none());
 }
 
 #[test]
@@ -328,4 +337,71 @@ fn nvidia_active_sms() {
         (tail_body / full_body - 2.0).abs() < 1e-6,
         "tail={tail:?} full={full:?}"
     );
+}
+
+/// The RTX 3090, from published GA10x hardware numbers.
+#[test]
+fn ga10x_tracks_published_3090() {
+    let chip = generic("cuda", "sm_86", "cuda RTX 3090", 82, 936e9, 99 * 1024).unwrap();
+    let one = |name: &str| constant(chip.as_ref(), name);
+    assert_eq!(chip.name(), "cuda RTX 3090");
+    // No 8-bit matrix unit, and e4m3 widens in software.
+    assert_eq!(one("cvt8").value, 0.0);
+    assert_eq!(one("fp8").value, 0.0);
+    // 256 fma a cycle an SM, f32 accumulate.
+    let fp16 = one("fp16").value;
+    assert!((fp16 - 512.0 * 82.0 * 1.7e9).abs() < 1e9, "{fp16}");
+    // GA10x pairs about 75 KB of L2 with each SM.
+    assert_eq!(one("cache").value, 6.15e6);
+    // Streaming runs at the bus rate.
+    let wide = chip.estimate(&stream(512e6, 82 * 1536));
+    assert_eq!(wide.limit, Limit::Read);
+    assert!(
+        (wide.seconds - 512e6 / (0.85 * 936e9)).abs() < 1e-4,
+        "{wide:?}"
+    );
+    // Tile flops without 8-bit work stay finite: no zero-rate divide.
+    let mma = Load {
+        threads: 82 * 256,
+        group: 256,
+        trips: 100.0,
+        trip: Ops {
+            tile_flops: 2048.0,
+            ..Ops::default()
+        },
+        ..Load::default()
+    };
+    let tensor = chip.estimate(&mma);
+    assert_eq!(tensor.limit, Limit::Compute);
+    assert!(tensor.seconds.is_finite(), "{tensor:?}");
+    // A scaled GB10 model priced the same mma 2.4x faster.
+    let scaled = generic("cuda", "sm_89", "cuda Scaled", 82, 936e9, 99 * 1024).unwrap();
+    let wrong = scaled.estimate(&mma);
+    assert_eq!(wrong.limit, Limit::Compute);
+    assert!(tensor.seconds > 2.0 * wrong.seconds, "{tensor:?} {wrong:?}");
+}
+
+/// Scaled models gate the 8-bit paths on the reported capability.
+#[test]
+fn scaled_gates_eight_bit() {
+    let a100 = generic("cuda", "sm_80", "cuda A100", 108, 2.039e12, 163 * 1024).unwrap();
+    assert_eq!(constant(a100.as_ref(), "cvt8").value, 0.0);
+    assert_eq!(constant(a100.as_ref(), "fp8").value, 0.0);
+    let ada = generic("cuda", "sm_89", "cuda RTX 4090", 128, 1.008e13, 99 * 1024).unwrap();
+    assert_eq!(constant(ada.as_ref(), "cvt8").value, 1.0);
+    assert!(constant(ada.as_ref(), "fp8").value > 0.0);
+    // Software e4m3 widening costs three integer ops a convert.
+    let decode = Load {
+        threads: 256,
+        group: 256,
+        trips: 1000.0,
+        trip: Ops {
+            e4m3: 32.0,
+            loads: 1.0,
+            ..Ops::default()
+        },
+        ..Load::default()
+    };
+    let (before, after) = (a100.estimate(&decode), ada.estimate(&decode));
+    assert!(before.seconds > after.seconds, "{before:?} {after:?}");
 }

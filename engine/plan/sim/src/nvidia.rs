@@ -132,11 +132,79 @@ pub(crate) fn gb10() -> Nvidia {
     }
 }
 
+/// A GA10x consumer GPU (sm_86: RTX 30x0).
+pub(crate) fn ga10x(name: &str, sms: usize, bandwidth: f64, l2: f64, group_bytes: usize) -> Nvidia {
+    let (i, a) = (Const::inferred, Const::assumed);
+    let clock = 1.7e9;
+    let sm = Sm {
+        sms: i(sms as f64, "reported by the driver"),
+        schedulers: a(4.0, "sm_86: four warp schedulers, one issue a cycle each"),
+        registers: a(65536.0, "sm_86 register file"),
+        held: a(32.0, "a small generated kernel; no disassembly read"),
+        threads: a(1536.0, "sm_86 keeps 1536 threads resident"),
+        groups: a(16.0, "sm_86 keeps 16 groups resident"),
+        clock: a(clock, "GA10x holds about 1.7 GHz under sustained load"),
+        float: a(1.0, "128 float32 lanes: one cycle per warp instruction"),
+        int: a(2.0, "64 integer lanes: two cycles per warp instruction"),
+        special: a(8.0, "16 special-function lanes"),
+        memory: a(1.0, "one issue slot per load or store"),
+        issue: a(1.0, "ceiling once enough warps are resident"),
+        lone: a(4.0, "a lone warp issues again after four cycles"),
+        chain: i(2.4e-9, "a multiply-add holds its result four cycles"),
+        gather: i(18e-9, "lines shared by a warp hit L1 in about 30 cycles"),
+        scatter: i(270e-9, "a line a thread waits about 460 cycles on GDDR6"),
+        read: i(bandwidth * 0.85, "scaled from bus bandwidth"),
+        scan: i(bandwidth * 0.50, "scaled from bus bandwidth"),
+        write: i(bandwidth * 0.70, "scaled from bus bandwidth"),
+        mixed: a(1.07, "reads and writes slow each other"),
+        wait: i(470e-9, "pointer chase over GDDR6"),
+        cache: i(l2, "L2 bytes"),
+        cached: i(
+            l2 / 128e3 * 64.0 * clock,
+            "an L2 slice of 128 KB moves 64 bytes a cycle",
+        ),
+        near: i(120e-9, "pointer chase over L2: about 200 cycles"),
+        floor: a(2.1e-6, "empty launches back to back"),
+        fill: a(
+            3.0e-6,
+            "single-row products sit this far above their byte floor",
+        ),
+        fp32: i(
+            2.0 * 128.0 * sms as f64 * clock,
+            "128 lanes x 2 flops x SMs x clock",
+        ),
+        fp16: i(
+            2.0 * 256.0 * sms as f64 * clock,
+            "m16n8k16 with f32 accumulate: 256 fma a cycle an SM",
+        ),
+        fp8: a(0.0, "sm_86 has no 8-bit matrix unit"),
+        cvt8: a(0.0, "cvt.rn.f16x2.e4m3x2 needs sm_89"),
+        group_memory: i(99e3, "sm_86 schedules 99 KB blocks"),
+        cap: a(255.0, "the PTX limit"),
+        staged: i(2e-8, "a shared load holds its result about 30 cycles"),
+        mma: i(1.8e-11, "one mma waits on the last about 30 cycles"),
+    };
+    let mut n = Nvidia {
+        name: name.into(),
+        sm,
+    };
+    if group_bytes > 0 {
+        n.sm.group_memory = i(group_bytes as f64, "reported by the driver");
+    }
+    n
+}
+
 /// An NVIDIA GPU scaled from driver-reported specs.
-pub(crate) fn scaled(name: &str, sms: usize, bandwidth: f64, group_bytes: usize) -> Nvidia {
+pub(crate) fn scaled(
+    name: &str,
+    capability: u32,
+    sms: usize,
+    bandwidth: f64,
+    group_bytes: usize,
+) -> Nvidia {
     let mut n = gb10();
     let scale = sms as f64 / n.sm.sms.value;
-    let i = Const::inferred;
+    let (i, a) = (Const::inferred, Const::assumed);
     n.name = name.into();
     n.sm.sms = i(sms as f64, "reported by the driver");
     n.sm.read = i(bandwidth * 0.85, "scaled from bus bandwidth");
@@ -146,7 +214,15 @@ pub(crate) fn scaled(name: &str, sms: usize, bandwidth: f64, group_bytes: usize)
     n.sm.cached = i(cached, "scaled by SM count");
     n.sm.fp32 = i(n.sm.fp32.value * scale, "scaled by SM count");
     n.sm.fp16 = i(n.sm.fp16.value * scale, "scaled by SM count");
-    n.sm.fp8 = i(n.sm.fp8.value * scale, "scaled by SM count");
+    let eight_bit = capability >= 89;
+    n.sm.fp8 = match eight_bit {
+        true => i(n.sm.fp8.value * scale, "scaled by SM count"),
+        false => a(0.0, "no 8-bit matrix unit before sm_89"),
+    };
+    n.sm.cvt8 = match eight_bit {
+        true => a(1.0, "cvt.rn.f16x2.e4m3x2 from sm_89"),
+        false => a(0.0, "cvt.rn.f16x2.e4m3x2 needs sm_89"),
+    };
     if group_bytes > 0 {
         n.sm.group_memory = i(group_bytes as f64, "reported by the driver");
     }
@@ -219,8 +295,12 @@ impl Chip for Nvidia {
         // Busiest SM executes `per_sm` of `grid` groups.
         let share = per_sm * s.sms.value / grid;
         let tiled = l.threads as f64 * l.trips * (t.tile_flops * SPLIT + t.bf16_flops);
-        let fp8 = l.threads as f64 * l.trips * t.fp8_flops;
-        let compute = (tiled / s.fp16.value + fp8 / s.fp8.value) * share;
+        // Zero 8-bit flops never divide by a zero rate.
+        let fp8 = match t.fp8_flops > 0.0 {
+            true => l.threads as f64 * l.trips * t.fp8_flops / s.fp8.value,
+            false => 0.0,
+        };
+        let compute = (tiled / s.fp16.value + fp8) * share;
         let limits = [
             (Limit::Issue, seconds(issue)),
             (Limit::Pipe, seconds(pipe)),
