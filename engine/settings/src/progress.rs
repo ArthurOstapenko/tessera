@@ -164,6 +164,7 @@ impl Progress {
             to: self.to.clone(),
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             parent: self.parent.or_else(|| self.scope.as_ref()?.current()),
+            scope: self.scope.clone(),
             name: Mutex::new(name.into()),
             unit,
             done: AtomicU64::new(0),
@@ -181,6 +182,7 @@ pub struct Step {
     to: Option<Arc<dyn Report>>,
     id: u64,
     parent: Option<u64>,
+    scope: Option<Arc<Scope>>,
     name: Mutex<Arc<str>>,
     unit: Unit,
     done: AtomicU64,
@@ -196,7 +198,7 @@ impl Step {
         Progress {
             to: self.to.clone(),
             parent: Some(self.id),
-            scope: None,
+            scope: self.scope.clone(),
         }
     }
 

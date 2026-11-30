@@ -343,10 +343,13 @@ impl Session {
     fn turn(&mut self, request: &str) -> Result<(), Stop> {
         let pick = match GUIDED {
             true => {
-                let step = self.progress.step("pick a command", Unit::Items, None);
+                let step = self
+                    .progress
+                    .step("picking a command...", Unit::Items, None);
                 self.scope.enter(&step);
                 let pick = pick(model(&self.slot), self.max_tokens, request);
                 self.scope.clear();
+                step.rename("picked a command");
                 step.finish();
                 pick?
             }

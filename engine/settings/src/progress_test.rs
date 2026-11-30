@@ -40,10 +40,13 @@ fn scope_nests_root_steps() {
     let pick = progress.step("pick", Unit::Items, None);
     scope.enter(&pick);
     let build = progress.root().step("build", Unit::Items, None);
+    let phase = progress.step("phase", Unit::Items, None);
+    let deep = phase.progress().root().step("deep", Unit::Items, None);
     scope.clear();
     let after = progress.root().step("after", Unit::Items, None);
     let steps = open.steps();
     assert_eq!(steps[1].parent, Some(steps[0].id));
-    assert_eq!(steps[2].parent, None);
-    drop((build, after));
+    assert_eq!(steps[3].parent, Some(steps[0].id));
+    assert_eq!(steps[4].parent, None);
+    drop((build, phase, deep, after));
 }
