@@ -29,14 +29,26 @@ pub fn rocm_decode_source() -> &'static str {
     ROCM.get_or_init(|| flatten_for(Backend::Rocm, "rocm_decode.kernel", KERNEL))
 }
 
-fn decode_entry(width: usize, kv_form: &str) -> Option<&'static str> {
-    match (width, kv_form) {
-        (64, "f32") => Some("rocm_dec_sunk_64_f32"),
-        (64, "bf16") => Some("rocm_dec_sunk_64_bf16"),
-        (128, "f32") => Some("rocm_dec_sunk_128_f32"),
-        (128, "bf16") => Some("rocm_dec_sunk_128_bf16"),
-        (256, "f32") => Some("rocm_dec_sunk_256_f32"),
-        (256, "bf16") => Some("rocm_dec_sunk_256_bf16"),
+fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {
+    match (verify, width, kv_form) {
+        (false, 64, "f32") => Some("rocm_dec_sunk_64_f32"),
+        (false, 64, "bf16") => Some("rocm_dec_sunk_64_bf16"),
+        (false, 64, "fp8") => Some("rocm_dec_sunk_64_fp8"),
+        (false, 128, "f32") => Some("rocm_dec_sunk_128_f32"),
+        (false, 128, "bf16") => Some("rocm_dec_sunk_128_bf16"),
+        (false, 128, "fp8") => Some("rocm_dec_sunk_128_fp8"),
+        (false, 256, "f32") => Some("rocm_dec_sunk_256_f32"),
+        (false, 256, "bf16") => Some("rocm_dec_sunk_256_bf16"),
+        (false, 256, "fp8") => Some("rocm_dec_sunk_256_fp8"),
+        (true, 64, "f32") => Some("rocm_dec_verify_64_f32"),
+        (true, 64, "bf16") => Some("rocm_dec_verify_64_bf16"),
+        (true, 64, "fp8") => Some("rocm_dec_verify_64_fp8"),
+        (true, 128, "f32") => Some("rocm_dec_verify_128_f32"),
+        (true, 128, "bf16") => Some("rocm_dec_verify_128_bf16"),
+        (true, 128, "fp8") => Some("rocm_dec_verify_128_fp8"),
+        (true, 256, "f32") => Some("rocm_dec_verify_256_f32"),
+        (true, 256, "bf16") => Some("rocm_dec_verify_256_bf16"),
+        (true, 256, "fp8") => Some("rocm_dec_verify_256_fp8"),
         _ => None,
     }
 }
@@ -258,11 +270,25 @@ struct DecodeSpec {
     splits: usize,
     entry: &'static str,
     cuda: bool,
+    verify: bool,
 }
 
 impl DecodeSpec {
+    fn row_groups(&self, rows: usize) -> usize {
+        if self.verify {
+            rows.div_ceil(WARPS)
+        } else {
+            rows
+        }
+    }
+
     fn smem(&self) -> usize {
-        4 * (WARPS * self.m.width + 2 * WARPS)
+        let words = if self.verify {
+            2 * WARPS * self.m.width + 2 * WARPS
+        } else {
+            WARPS * self.m.width + 2 * WARPS
+        };
+        4 * words
     }
 
     fn backend(&self) -> Backend {
@@ -322,6 +348,7 @@ impl DecodeSpec {
         self.0.splits,
         self.0.m.kv_form.name(),
         self.0.cuda,
+        self.0.verify,
     )),
 )]
 struct DecodeSunk(DecodeSpec);
@@ -362,10 +389,11 @@ fn sunk_load(k: &DecodeSunk, _: usize) -> Option<Load> {
     let s = &k.0;
     let m = &s.m;
     let rows = m.rows.most().max(1);
+    let rblocks = s.row_groups(rows);
     let seen = m.seen();
-    let groups = rows * m.kv_heads * s.splits;
+    let groups = rblocks * m.kv_heads * s.splits;
     let q_bytes = (4 * rows * m.heads * m.width) as f64;
-    let kv_bytes = (2 * m.kv_form.bytes(rows * seen * m.kv_heads * m.width)) as f64;
+    let kv_bytes = (2 * m.kv_form.bytes(rblocks * seen * m.kv_heads * m.width)) as f64;
     let out_stride = if s.splits == 1 {
         m.width
     } else {
@@ -435,7 +463,7 @@ fn sunk_launches(k: &DecodeSunk, step: &Step) -> Vec<Launch> {
     let sink = if s.splits > 1 { 0 } else { m.sink_mode };
     let args = sunk_args(m, step, Some(s.splits), sink);
     let shape = Shape::Grid {
-        across: m.rows.most() * m.kv_heads * s.splits,
+        across: s.row_groups(m.rows.most()) * m.kv_heads * s.splits,
         down: 1,
         threads: THREADS,
     };
@@ -482,7 +510,8 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
     {
         return Some(Err("handled by fast_gqa_attend".into()));
     }
-    let Some(entry) = decode_entry(m.width, m.kv_form.name()) else {
+    let verify = rows_n > WARPS;
+    let Some(entry) = decode_entry(m.width, m.kv_form.name(), verify) else {
         return Some(Err(format!(
             "unsupported width {} or kv form {}",
             m.width,
@@ -494,15 +523,21 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
     } else {
         "rocm_decode_sunk"
     };
+    let rblocks = if verify {
+        rows_n.div_ceil(WARPS)
+    } else {
+        rows_n
+    };
     let splits = tree
         .knobs
         .get(rule, "splits")
-        .unwrap_or_else(|| pick_splits(rows_n, m.kv_heads, m.seen(), cuda));
+        .unwrap_or_else(|| pick_splits(rblocks, m.kv_heads, m.seen(), cuda));
     let spec = DecodeSpec {
         m,
         splits,
         entry,
         cuda,
+        verify,
     };
     let lists = rows_n * m.heads;
     let out_len = lists * m.width;

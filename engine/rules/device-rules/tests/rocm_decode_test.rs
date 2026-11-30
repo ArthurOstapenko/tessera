@@ -9,7 +9,8 @@ use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::{Device, Limits, Settings, lower};
+use tessera_lower::form::FP8_FORM;
+use tessera_lower::{Device, Limits, Pins, Settings, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -143,18 +144,32 @@ fn decode_graph(c: Case) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
+const DEC_ENTRIES: &[&str] = &[
+    "rocm_dec_sunk_64_f32",
+    "rocm_dec_sunk_64_bf16",
+    "rocm_dec_sunk_64_fp8",
+    "rocm_dec_sunk_128_f32",
+    "rocm_dec_sunk_128_bf16",
+    "rocm_dec_sunk_128_fp8",
+    "rocm_dec_sunk_256_f32",
+    "rocm_dec_sunk_256_bf16",
+    "rocm_dec_sunk_256_fp8",
+    "rocm_dec_verify_64_f32",
+    "rocm_dec_verify_64_bf16",
+    "rocm_dec_verify_64_fp8",
+    "rocm_dec_verify_128_f32",
+    "rocm_dec_verify_128_bf16",
+    "rocm_dec_verify_128_fp8",
+    "rocm_dec_verify_256_f32",
+    "rocm_dec_verify_256_bf16",
+    "rocm_dec_verify_256_fp8",
+    "rocm_dec_merge",
+];
+
 #[test]
 fn rocm_decode_entries() {
     let src = rocm_decode_source();
-    for entry in [
-        "rocm_dec_sunk_64_f32",
-        "rocm_dec_sunk_64_bf16",
-        "rocm_dec_sunk_128_f32",
-        "rocm_dec_sunk_128_bf16",
-        "rocm_dec_sunk_256_f32",
-        "rocm_dec_sunk_256_bf16",
-        "rocm_dec_merge",
-    ] {
+    for entry in DEC_ENTRIES {
         assert!(src.contains(entry), "missing {entry}");
     }
 }
@@ -230,29 +245,33 @@ fn check_selection(platform: Platform, prefix: &str) {
         );
     }
 
-    // Kept KV cache: sliding window ring and causal layouts.
+    // Kept KV cache: ring and causal, f32/fp8 and verify.
+    let dev_fp8 = dev.clone().pinned(Pins::default().kept(FP8_FORM));
     for mask in [Mask::Back(63), Mask::Causal] {
         let gk = common::kept_graph(mask, 512, 16);
-        let pk = lower(&gk, 0, &[(Context, 512), (Rows, 1)], &dev).unwrap();
-        assert!(
-            pk.steps.iter().any(|s| s.kernel.name().starts_with(prefix)),
-            "mask={mask:?}: expected {prefix} on kept KV"
-        );
+        for (d, rows, want_entry) in [
+            (&dev, 1u64, "rocm_dec_sunk_128_f32"),
+            (&dev_fp8, 1, "rocm_dec_sunk_128_fp8"),
+            (&dev_fp8, 8, "rocm_dec_verify_128_fp8"),
+        ] {
+            let pk = lower(&gk, 0, &[(Context, 512), (Rows, rows)], d).unwrap();
+            let hit = pk
+                .steps
+                .iter()
+                .find(|s| s.kernel.name().starts_with(prefix));
+            let step = hit.unwrap_or_else(|| panic!("mask={mask:?} rows={rows}: missing {prefix}"));
+            let Source::Fixed { entry, .. } = step.kernel.source() else {
+                panic!("expected fixed source");
+            };
+            assert_eq!(entry, want_entry);
+        }
     }
 }
 
 #[test]
 fn cuda_decode_entries() {
     let src = cuda_decode_source();
-    for entry in [
-        "rocm_dec_sunk_64_f32",
-        "rocm_dec_sunk_64_bf16",
-        "rocm_dec_sunk_128_f32",
-        "rocm_dec_sunk_128_bf16",
-        "rocm_dec_sunk_256_f32",
-        "rocm_dec_sunk_256_bf16",
-        "rocm_dec_merge",
-    ] {
+    for entry in DEC_ENTRIES {
         assert!(src.contains(entry), "missing {entry}");
     }
 }
@@ -312,6 +331,8 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         (2, 512, 24, 8, 128, Mask::Causal, 2, 128, false),
         (2, 300, 12, 2, 64, Mask::Causal, 1, 0, false),
         (1, 300, 8, 2, 256, Mask::Back(127), 0, 0, false),
+        (8, 512, 24, 8, 128, Mask::Back(255), 2, 1024, true),
+        (6, 512, 24, 8, 128, Mask::Causal, 2, 128, false),
     ];
     for (rows, ctx_u, h_u, kh_u, w_u, mask, sink_mode, rw_u, fused_rel) in cases {
         let c = Case {
@@ -335,10 +356,20 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
             "unexpected kernel {}",
             plan.steps[0].kernel.name()
         );
-        let slots: Vec<u32> = (0..rows).map(|r| (r % seqs) as u32).collect();
-        let positions: Vec<u32> = (0..rows)
-            .map(|r| ((ctx - 1).saturating_sub(r * 17)) as u32)
-            .collect();
+        // `rows=8` tests shared-slot verify, `rows=6` tests mixed-slot.
+        let (slots, positions): (Vec<u32>, Vec<u32>) = if rows == 8 {
+            (
+                vec![0u32; rows],
+                (0..rows).map(|r| (ctx - 10 + r) as u32).collect(),
+            )
+        } else {
+            (
+                (0..rows).map(|r| (r % seqs) as u32).collect(),
+                (0..rows)
+                    .map(|r| ((ctx - 1).saturating_sub(r * 17)) as u32)
+                    .collect(),
+            )
+        };
         let mut inputs = vec![
             draw_f32(vec![rows, heads, dim], &mut rng),
             draw_f32(vec![seqs, ctx, kv_heads, dim], &mut rng),
@@ -377,25 +408,41 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         );
     }
 
-    // Multi-step kept KV parity on Ring (SWA) and Paged/Dense (Causal).
-    for mask in [Mask::Back(63), Mask::Causal] {
-        let gk = common::kept_graph(mask, 512, 16);
-        let mut store = Store::default();
-        let plan = lower(&gk, 0, &[(Context, 512), (Rows, 2)], &dev).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        for step in 0..8u32 {
-            let inputs = [
-                draw_f32(vec![2, 24, 128], &mut rng),
-                draw_f32(vec![2, 8, 128], &mut rng),
-                draw_f32(vec![2, 8, 128], &mut rng),
-                Tensor::u32(vec![2], vec![0, 1]),
-                Tensor::u32(vec![2], vec![step, step]),
-            ];
-            let want = run_kept(&gk, &[], &mut store, 0, &inputs).unwrap();
-            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-            let got = runner.run(&views).unwrap().remove(0);
-            let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-            assert!(diff < 1e-4, "kept {mask:?} step={step}: diff={diff:.3e}");
+    // Multi-step kept KV parity on ring and causal layouts.
+    let dev_fp8 = dev.clone().pinned(Pins::default().kept(FP8_FORM));
+    for (use_fp8, rows, tol) in [(false, 2usize, 1e-4f32), (true, 8usize, 6e-2f32)] {
+        let d = if use_fp8 { &dev_fp8 } else { &dev };
+        for mask in [Mask::Back(63), Mask::Causal] {
+            let gk = common::kept_graph(mask, 512, 16);
+            let mut store = Store::default();
+            let plan = lower(&gk, 0, &[(Context, 512), (Rows, rows as u64)], d).unwrap();
+            let mut runner = open(plan, &settings).unwrap();
+            let steps = if rows == 8 { 4u32 } else { 8u32 };
+            for step in 0..steps {
+                let (slots, positions) = if rows == 8 {
+                    (
+                        vec![0u32; rows],
+                        (0..rows as u32).map(|r| step * 8 + r).collect(),
+                    )
+                } else {
+                    (vec![0, 1], vec![step, step])
+                };
+                let inputs = [
+                    draw_f32(vec![rows, 24, 128], &mut rng),
+                    draw_f32(vec![rows, 8, 128], &mut rng),
+                    draw_f32(vec![rows, 8, 128], &mut rng),
+                    Tensor::u32(vec![rows], slots),
+                    Tensor::u32(vec![rows], positions),
+                ];
+                let want = run_kept(&gk, &[], &mut store, 0, &inputs).unwrap();
+                let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+                let got = runner.run(&views).unwrap().remove(0);
+                let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+                assert!(
+                    diff < tol,
+                    "kept fp8={use_fp8} rows={rows} {mask:?} step={step}: diff={diff:.3e}"
+                );
+            }
         }
     }
 }
