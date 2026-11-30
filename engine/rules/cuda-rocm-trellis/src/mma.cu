@@ -439,7 +439,47 @@ extern "C" __global__ __launch_bounds__(256) void ptr_group(
         atomicAdd(counts + ((raw >= first && raw - first < count) ? (raw - first) : count), 1u);
     }
     prim::block_sync();
-    if (tid == 0u) {
+    if (buckets <= 256u) {
+        u32* wc_tot = sh + 512u;
+        u32* wt_tot = sh + 520u;
+        u32 warp = tid >> 5u, lane = tid & 31u;
+        u32 c = (tid < buckets) ? counts[tid] : 0u;
+        u32 nt_b = (c > 0u) ? ((c + bm - 1u) / bm) : 0u;
+        u32 c_sc = c, t_sc = nt_b;
+#pragma unroll
+        for (u32 off = 1u; off < 32u; off <<= 1u) {
+            u32 pc = __shfl_up_sync(0xFFFFFFFFu, c_sc, off);
+            u32 pt = __shfl_up_sync(0xFFFFFFFFu, t_sc, off);
+            if (lane >= off) { c_sc += pc; t_sc += pt; }
+        }
+        if (lane == 31u) { wc_tot[warp] = c_sc; wt_tot[warp] = t_sc; }
+        prim::block_sync();
+        if (warp == 0u) {
+            u32 vc = (lane < 8u) ? wc_tot[lane] : 0u;
+            u32 vt = (lane < 8u) ? wt_tot[lane] : 0u;
+#pragma unroll
+            for (u32 off = 1u; off < 8u; off <<= 1u) {
+                u32 pc = __shfl_up_sync(0xFFFFFFFFu, vc, off);
+                u32 pt = __shfl_up_sync(0xFFFFFFFFu, vt, off);
+                if (lane >= off) { vc += pc; vt += pt; }
+            }
+            if (lane < 8u) { wc_tot[lane] = vc; wt_tot[lane] = vt; }
+        }
+        prim::block_sync();
+        u32 c_pre = c_sc - c + (warp > 0u ? wc_tot[warp - 1u] : 0u);
+        u32 t_pre = t_sc - nt_b + (warp > 0u ? wt_tot[warp - 1u] : 0u);
+        if (tid < buckets) {
+            cursor[tid] = c_pre;
+            for (u32 i = 0u; i < nt_b; i++) {
+                u32 off = i * bm;
+                u32 t_idx = t_pre + i;
+                tiles[3u * t_idx] = tid;
+                tiles[3u * t_idx + 1u] = c_pre + off;
+                tiles[3u * t_idx + 2u] = min(bm, c - off);
+            }
+        }
+        if (tid == 0u) meta[0] = wt_tot[7];
+    } else if (tid == 0u) {
         u32 sum = 0u, nt = 0u;
         for (u32 b = 0u; b < buckets; b++) {
             u32 c = counts[b];
