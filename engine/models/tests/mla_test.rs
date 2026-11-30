@@ -194,3 +194,38 @@ fn multimodal_splices_visual() {
         assert!((x - y).abs() < 1e-4, "fwd {x} != step {y}");
     }
 }
+
+/// DFly2 config parsing and TP=2 sharding.
+#[test]
+fn dfly_shards() {
+    use tessera_graph::{Parts, verify};
+    use tessera_models::hy4::Config as Hy4Config;
+    use tessera_models::hy4::dfly::{DflyConfig, shard, stepper};
+    use tessera_models::keys::{Keys, Offered};
+
+    let target = Hy4Config::hy4_small();
+    let empty = [Offered::parse("config.json", "{}").unwrap()];
+    let mut keys = Keys::new(&empty);
+    assert!(DflyConfig::read(&mut keys, &target, 3).is_none());
+
+    let json = r#"{
+        "dfly_num_hidden_layers": 2,
+        "dfly_target_kv_layers": [25, 29],
+        "dfly_mask_token_id": 120009,
+        "dfly_intermediate_size": 64
+    }"#;
+    let offered = [Offered::parse("config.json", json).unwrap()];
+    let mut keys = Keys::new(&offered);
+    let parsed = DflyConfig::read(&mut keys, &target, 3).expect("dfly config");
+    assert_eq!(parsed.layers, 2);
+    assert_eq!(parsed.target_kv_layers, vec![25, 29]);
+    assert_eq!(parsed.mask_token, 120_009);
+    assert_eq!(parsed.intermediate, 64);
+
+    let c = DflyConfig::small();
+    let g = stepper(&c);
+    verify(&g).expect("dfly stepper verifies");
+    let parts = Parts::even(2);
+    let sharded = shard(&g, &parts, &|_, _, _, _| true, false).expect("dfly shards tp=2");
+    verify(&sharded.graph).expect("sharded dfly verifies");
+}

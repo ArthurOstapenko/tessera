@@ -5,7 +5,7 @@ use crate::lanes::Lanes;
 use crate::sample::{Sampler, Sampling};
 use crate::{Allowed, Edit, Engine, Error, Head, Hooks, Row};
 use tessera_engine_comm::Transport;
-use tessera_engine_hooks::{Rules, TapsBuf, VerifyOut};
+use tessera_engine_hooks::{Rules, TapsBuf, VerifyOut, VisualPrompt};
 use tessera_graph::{DimName, Role};
 use tessera_lower::{Slot, Wants};
 use tessera_run::{Error as RunError, Profile, Run};
@@ -308,6 +308,10 @@ impl Hooks for Engine {
             self.gather(parts[1..].iter().map(|p| Profile::from_bytes(&p[5..])));
         }
         Ok(stop)
+    }
+
+    fn set_visual(&mut self, slot: usize, visual: Option<VisualPrompt>) {
+        self.set_slot_visual(slot as u32, visual);
     }
 
     fn commit(&mut self, rows: usize) -> Result<(), Error> {

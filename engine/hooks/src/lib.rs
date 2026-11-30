@@ -8,6 +8,7 @@ use tessera_run::{Profile, Run};
 pub mod adaptive;
 #[cfg(test)]
 mod adaptive_test;
+pub mod dfly;
 pub mod guide;
 #[cfg(test)]
 mod guide_test;
@@ -276,6 +277,8 @@ pub trait Hooks {
     fn take_held(&mut self) -> Option<Profile>;
     /// Checks hashes across ranks. Returns rank 0's stop.
     fn sync(&mut self, stopped: bool, hash: u32) -> Result<bool, Error>;
+    /// Installs per-slot multimodal visual prompt state.
+    fn set_visual(&mut self, _slot: usize, _visual: Option<VisualPrompt>) {}
     /// Stores state after the last verify's first `rows` rows.
     fn commit(&mut self, rows: usize) -> Result<(), Error>;
     /// Grows paged slots for `rows`, syncing host KV pages.

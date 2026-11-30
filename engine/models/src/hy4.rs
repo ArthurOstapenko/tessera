@@ -4,9 +4,12 @@ use crate::keys::{At, Keys};
 use crate::shared::{
     CalibTaps, NOPE, ROPE, Stack, Steps, Swiglu, cat, declare_parts, each_part, part, rows,
 };
+use engram::EngramBlock;
 use indexer::CompressedIndexer;
 use moe::LatentMoe;
 
+pub mod dfly;
+mod engram;
 mod indexer;
 mod moe;
 pub mod vision;
@@ -19,8 +22,7 @@ use tessera_trace::hf::{
 };
 use tessera_trace::{
     Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear,
-    Mask, Model, Norm, Pairs, PathSeg, Port, Role, Shape, Size, Tensor, TensorType, Vector,
-    Weights,
+    Mask, Model, Norm, Pairs, PathSeg, Port, Role, Size, Tensor, TensorType, Vector, Weights,
 };
 use tessera_trace::{mask_port, pick};
 pub use vision::{VisionConfig, vision_program};
@@ -30,7 +32,7 @@ const LATENT: DimName = DimName::named("Latent");
 const SWA_HEADS: DimName = DimName::named("SwaHeads");
 const DENSE_FFN: DimName = DimName::named("DenseFfn");
 const ROUTED_HIDDEN: DimName = DimName::named("RoutedHidden");
-const HC: DimName = DimName::named("Hc");
+pub(super) const HC: DimName = DimName::named("Hc");
 const HC_MIX: DimName = DimName::named("HcMix");
 const HC_SCALE: DimName = DimName::named("HcScale");
 const DSA_LAYERS: DimName = DimName::named("DsaLayers");
@@ -38,9 +40,9 @@ const SWA_LAYERS: DimName = DimName::named("SwaLayers");
 const DENSE_LAYERS: DimName = DimName::named("DenseLayers");
 const MOE_LAYERS: DimName = DimName::named("MoeLayers");
 const ENGRAM_LAYERS: DimName = DimName::named("EngramLayers");
-const ENGRAM_HEADS: DimName = DimName::named("EngramHeads");
-const ENGRAM_HEAD_DIM: DimName = DimName::named("EngramHeadDim");
-const ENGRAM_DIM: DimName = DimName::named("EngramDim");
+pub(super) const ENGRAM_HEADS: DimName = DimName::named("EngramHeads");
+pub(super) const ENGRAM_HEAD_DIM: DimName = DimName::named("EngramHeadDim");
+pub(super) const ENGRAM_DIM: DimName = DimName::named("EngramDim");
 pub(super) const IDX_HEADS: DimName = DimName::named("IdxHeads");
 pub(super) const IDX_DIM: DimName = DimName::named("IdxDim");
 pub(super) const IDX_NOPE: DimName = DimName::named("IdxNope");
@@ -49,7 +51,7 @@ const IDX_RAW_DIM: DimName = DimName::named("IdxRawDim");
 const IDX_GRP_DIM: DimName = DimName::named("IdxGrpDim");
 
 /// Epsilon for Engram RMSNorm layers.
-const ENGRAM_EPS: f32 = f32::EPSILON;
+pub(super) const ENGRAM_EPS: f32 = f32::EPSILON;
 
 /// Multi-layer Engram lookup dimensions.
 #[derive(Clone, Debug)]
@@ -415,102 +417,10 @@ impl HyperHead {
     }
 }
 
-/// Engram n-gram gated injection into hyper-streams.
-struct EngramBlock {
-    head_norms: Tensor,
-    val_w: Linear,
-    val_b: Vector,
-    key_w: Vec<Linear>,
-    key_b: Vec<Vector>,
-    norm_key: Vec<Norm>,
-    norm_query: Vec<Norm>,
-    pre_gamma: Vector,
-    hc_scales: Vec<Vector>,
-}
-
-impl EngramBlock {
-    fn declare(m: &Model, p: &mut Vec<PathSeg>, c: &Config) -> Self {
-        let hid: DimExpr = Hidden.into();
-        let edim: DimExpr = ENGRAM_DIM.into();
-        let hc = c.hc_mult as usize;
-        p.push(PathSeg::Field("head_norms".into()));
-        let head_norms = m.weight(
-            p,
-            TensorType::new(
-                Shape(vec![ENGRAM_HEADS.into(), ENGRAM_HEAD_DIM.into()]),
-                DType::F32,
-            ),
-        );
-        p.pop();
-        Self {
-            head_norms,
-            val_w: part(m, p, "val_w", &[edim.clone(), hid.clone()]),
-            val_b: part(m, p, "val_b", std::slice::from_ref(&hid)),
-            key_w: declare_parts(m, p, "key_w", hc, &[edim, hid.clone()]),
-            key_b: declare_parts(m, p, "key_b", hc, std::slice::from_ref(&hid)),
-            norm_key: declare_parts(m, p, "norm_key", hc, std::slice::from_ref(&hid)),
-            norm_query: declare_parts(m, p, "norm_query", hc, std::slice::from_ref(&hid)),
-            pre_gamma: part(m, p, "pre_gamma", std::slice::from_ref(&hid)),
-            hc_scales: declare_parts(m, p, "hc_scales", hc, &[hid]),
-        }
-    }
-
-    fn apply(
-        &self,
-        c: &Config,
-        hyper: &Tensor,
-        raw: &Tensor,
-        lead: &[DimExpr],
-        vis_mask: Option<&Tensor>,
-    ) -> Tensor {
-        let axis = lead.len() as u32;
-        let head_shape = cat(lead, [ENGRAM_HEADS.into(), ENGRAM_HEAD_DIM.into()]);
-        let emb = raw
-            .reshape(head_shape)
-            .rms(ENGRAM_EPS)
-            .mul(&self.head_norms)
-            .reshape(cat(lead, [ENGRAM_DIM.into()]));
-        let val = emb.matmul(&self.val_w).add_vector(&self.val_b);
-        let main_sig = val.rms(ENGRAM_EPS).mul_vector(&self.pre_gamma);
-
-        let flat = cat(lead, [Hidden.into()]);
-        let scalar = cat(lead, [1u64.into()]);
-        let scale = (c.stack.hidden as f32).sqrt();
-        let mut joined: Option<Tensor> = None;
-        for hc in 0..c.hc_mult as usize {
-            let key = emb.matmul(&self.key_w[hc]).add_vector(&self.key_b[hc]);
-            let key_n = key.rms_norm(&self.norm_key[hc], ENGRAM_EPS);
-            let h_hc = hyper.slice(axis, hc as u64, 1u64).reshape(flat.clone());
-            let q_n = h_hc.rms_norm(&self.norm_query[hc], ENGRAM_EPS);
-            let gate = key_n
-                .mul(&q_n)
-                .mean(axis)
-                .scale(scale)
-                .act(Act::SignedSqrt)
-                .act(Act::Sigmoid)
-                .reshape(scalar.clone())
-                .expand(axis, Hidden);
-            let branch = main_sig.mul_vector(&self.hc_scales[hc]);
-            let delta = main_sig.mul(&gate).add(&branch);
-            let out = match vis_mask {
-                Some(mask) => h_hc.add(&delta.mul(mask)),
-                None => h_hc.add(&delta),
-            };
-            joined = Some(match joined {
-                None => out,
-                Some(prev) => prev.concat(&out),
-            });
-        }
-        joined
-            .expect("hc_mult > 0")
-            .reshape(cat(lead, [HC.into(), Hidden.into()]))
-    }
-}
-
-struct Dsa;
+pub(super) struct Dsa;
 struct Swa;
 
-trait HeadCount {
+pub(super) trait HeadCount {
     const DIM: DimName;
 }
 
@@ -523,26 +433,25 @@ impl HeadCount for Swa {
 }
 
 /// Gated absorbed MLA block with per-head sinks.
-struct GatedMla<H: HeadCount> {
-    input_norm: Norm,
-    q_a: Linear,
-    q_norm: Norm,
-    q_b: Linear,
-    kv_a: Linear,
-    kv_norm: Norm,
-    kv_b: Linear,
-    linear_gate: Linear,
-    o: Linear,
-    post_proj_norm: Norm,
-    sinks: Vector,
+pub(super) struct GatedMla<H: HeadCount> {
+    pub(super) input_norm: Norm,
+    pub(super) q_a: Linear,
+    pub(super) q_norm: Norm,
+    pub(super) q_b: Linear,
+    pub(super) kv_a: Linear,
+    pub(super) kv_norm: Norm,
+    pub(super) kv_b: Linear,
+    pub(super) linear_gate: Linear,
+    pub(super) o: Linear,
+    pub(super) post_proj_norm: Norm,
+    pub(super) sinks: Vector,
     _heads: PhantomData<H>,
 }
 
-impl<H: HeadCount> Weights for GatedMla<H> {
-    fn declare(m: &Model, path: &mut Vec<PathSeg>, _shape: &[DimExpr]) -> Self {
+impl<H: HeadCount> GatedMla<H> {
+    pub(super) fn declare_with(m: &Model, path: &mut Vec<PathSeg>, q_lat: DimExpr) -> Self {
         let nh: DimExpr = H::DIM.into();
         let hid: DimExpr = Hidden.into();
-        let q_lat: DimExpr = Q_LATENT.into();
         let lat: DimExpr = LATENT.into();
         let qk = nh.clone() * (NOPE + ROPE);
         let kvb = nh.clone() * (NOPE + HeadDim);
@@ -564,6 +473,12 @@ impl<H: HeadCount> Weights for GatedMla<H> {
     }
 }
 
+impl<H: HeadCount> Weights for GatedMla<H> {
+    fn declare(m: &Model, path: &mut Vec<PathSeg>, _shape: &[DimExpr]) -> Self {
+        Self::declare_with(m, path, Q_LATENT.into())
+    }
+}
+
 impl<H: HeadCount> GatedMla<H> {
     #[allow(clippy::too_many_arguments)]
     fn apply(
@@ -578,8 +493,9 @@ impl<H: HeadCount> GatedMla<H> {
         theta: f32,
         step: Option<(&Kept, &Tensor)>,
         idx: Option<(&CompressedIndexer, Option<(&Kept, &Kept)>)>,
+        tap_kv: bool,
         taps: &CalibTaps,
-    ) -> Tensor {
+    ) -> (Tensor, Option<Tensor>) {
         let nh = H::DIM;
         let feat = lead.len() as u32;
         let head_ax = feat + 1;
@@ -614,6 +530,7 @@ impl<H: HeadCount> GatedMla<H> {
         let shared = turn(kv.slice(feat, LATENT, ROPE));
         let scale = 1.0 / ((c.nope + c.rope) as f32).sqrt();
         let sinks = self.sinks.stored();
+        let mut tapped_kv = None;
         let out = match step {
             None => {
                 let q_cat = q_nope.concat(&q_rope);
@@ -629,10 +546,12 @@ impl<H: HeadCount> GatedMla<H> {
             }
             Some((kv_cache, slots)) => {
                 let by = [slots, positions];
-                let kv_row = latent
-                    .concat(&shared)
-                    .reshape(cat(lead, [1u64.into(), LATENT + ROPE]));
+                let kv_flat = latent.concat(&shared);
+                let kv_row = kv_flat.reshape(cat(lead, [1u64.into(), LATENT + ROPE]));
                 let k_all = kv_row.append(kv_cache, by);
+                if tap_kv {
+                    tapped_kv = Some(kv_flat);
+                }
                 let set = || {
                     self.kv_b
                         .stored()
@@ -663,7 +582,10 @@ impl<H: HeadCount> GatedMla<H> {
         let gate = h.matmul(&self.linear_gate).act(Act::Sigmoid);
         let o_in = out.reshape(cat(lead, [nh * HeadDim])).mul(&gate);
         taps.note(CalibTap::OIn, &o_in);
-        o_in.matmul(&self.o).rms_norm(&self.post_proj_norm, c.eps)
+        (
+            o_in.matmul(&self.o).rms_norm(&self.post_proj_norm, c.eps),
+            tapped_kv,
+        )
     }
 }
 
@@ -768,9 +690,10 @@ fn run<E: LatentExperts>(
     let (mut di, mut si, mut mi) = (0usize, 0usize, 0usize);
     let mut tapped = Vec::new();
 
-    let mut body = || {
+    let body = || {
         for l in 0..c.stack.layers as usize {
-            let [next] = m.composite(Composite::Layer, || {
+            let want_kv = step.is_some_and(|st| st.taps.contains(&(c.stack.layers + 2 + l as u64)));
+            let mut layer_body = || {
                 let mut h = hyper.clone();
                 if let (Some(slot), Some(ple_t)) = (c.engram_slot(l), ple) {
                     let off = slot as u64 * c.engram.as_ref().expect("engram configured").dim();
@@ -784,11 +707,11 @@ fn run<E: LatentExperts>(
                 }
                 let [a_in, a_post] = w.attn_hc[l].pre(&h, &lead, c);
                 let cache = step.map(|st| (&st.kv[l], st.slots));
-                let [a_out] = m.composite(Composite::Attention, || {
+                let mut attn_body = || {
                     if c.swa_pattern[l] {
                         let block = &w.swa[si];
                         si += 1;
-                        [block.apply(
+                        block.apply(
                             m,
                             c,
                             &a_in,
@@ -799,8 +722,9 @@ fn run<E: LatentExperts>(
                             c.rope_theta_swa,
                             cache,
                             None,
+                            want_kv,
                             calib,
-                        )]
+                        )
                     } else {
                         let block = &w.dsa[di];
                         let idx = w.indexers.get(di).map(|ix| {
@@ -808,7 +732,7 @@ fn run<E: LatentExperts>(
                             (ix, ic)
                         });
                         di += 1;
-                        [block.apply(
+                        block.apply(
                             m,
                             c,
                             &a_in,
@@ -819,10 +743,21 @@ fn run<E: LatentExperts>(
                             c.rope_theta_dsa,
                             cache,
                             idx,
+                            want_kv,
                             calib,
-                        )]
+                        )
                     }
-                });
+                };
+                let (a_out, kv_tap) = if want_kv {
+                    let [ao, kt] = m.composite(Composite::Attention, || {
+                        let (ao, kt) = attn_body();
+                        [ao, kt.expect("step kv tap")]
+                    });
+                    (ao, Some(kt))
+                } else {
+                    let [ao] = m.composite(Composite::Attention, || [attn_body().0]);
+                    (ao, None)
+                };
                 h = HyperConn::post(&h, &a_out, &a_post, &lead);
                 let [m_in, m_post] = w.mlp_hc[l].pre(&h, &lead, c);
                 let [m_out] = if (l as u64) < c.dense_layers {
@@ -836,8 +771,21 @@ fn run<E: LatentExperts>(
                     mi += 1;
                     m.composite(Composite::Moe, || [moe.apply(m, c, &m_in, calib)])
                 };
-                [HyperConn::post(&h, &m_out, &m_post, &lead)]
-            });
+                (HyperConn::post(&h, &m_out, &m_post, &lead), kv_tap)
+            };
+            let (next, kv_tap) = if want_kv {
+                let [nx, kt] = m.composite(Composite::Layer, || {
+                    let (nx, kt) = layer_body();
+                    [nx, kt.expect("layer kv tap")]
+                });
+                (nx, Some(kt))
+            } else {
+                let [nx] = m.composite(Composite::Layer, || [layer_body().0]);
+                (nx, None)
+            };
+            if let Some(kt) = kv_tap {
+                tapped.push(kt);
+            }
             hyper = next;
             if let Some(st) = step
                 && st.taps.contains(&(l as u64 + 1))
@@ -846,14 +794,28 @@ fn run<E: LatentExperts>(
             }
         }
         let hidden = w.hc_head.apply(&hyper, &lead, c).rms_norm(&w.norm, c.eps);
-        match &w.head {
+        if let Some(st) = step
+            && st.taps.contains(&(c.stack.layers + 1))
+        {
+            tapped.push(hidden.clone());
+        }
+        let logits = match &w.head {
             Some(head) => hidden.matmul(head),
             None => hidden.unembed(&w.embed),
-        }
+        };
+        (logits, tapped.into_iter().reduce(|a, b| a.concat(&b)))
     };
-    let [logits] = m.composite(Composite::Model, || [body()]);
-    let tapped = tapped.into_iter().reduce(|a, b| a.concat(&b));
-    (logits, tapped)
+    let has_taps = step.is_some_and(|st| !st.taps.is_empty());
+    if has_taps {
+        let [logits, taps] = m.composite(Composite::Model, || {
+            let (l, t) = body();
+            [l, t.expect("requested taps")]
+        });
+        (logits, Some(taps))
+    } else {
+        let [logits] = m.composite(Composite::Model, || [body().0]);
+        (logits, None)
+    }
 }
 
 fn port(role: Role, shape: impl Into<tessera_trace::Shape>, dtype: DType) -> Port {
