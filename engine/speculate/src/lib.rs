@@ -8,6 +8,8 @@ mod mtp_draft;
 mod spec_len;
 mod spec_loop;
 mod speculate;
+#[cfg(test)]
+mod speculate_test;
 
 pub use batch_dual::BatchDFlash;
 pub use batch_spec::BatchMtp;

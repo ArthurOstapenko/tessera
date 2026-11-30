@@ -14,7 +14,7 @@ use tessera_graph::{DType, Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
 use tessera_models::dflash;
-use tessera_run::{Error as RunError, Run, Sum, open};
+use tessera_run::{AddNorm, Error as RunError, Run, Sum, open};
 
 /// One transport shared by target and drafter in alternation.
 struct SharedTransport(Rc<RefCell<Box<dyn Transport>>>);
@@ -34,11 +34,15 @@ impl Transport for SharedTransport {
 }
 
 /// One persistent sum grid shared by target and drafter.
-struct SharedSum(Rc<RefCell<Box<dyn Sum>>>);
+pub(crate) struct SharedSum(pub(crate) Rc<RefCell<Box<dyn Sum>>>);
 
 impl Sum for SharedSum {
     fn sum(&mut self, from: u64, to: u64, len: usize, wire: DType) -> Result<(), RunError> {
         self.0.borrow_mut().sum(from, to, len, wire)
+    }
+
+    fn sum_add_norm(&mut self, args: AddNorm) -> Result<bool, RunError> {
+        self.0.borrow_mut().sum_add_norm(args)
     }
 
     fn wire(&self) -> DType {
