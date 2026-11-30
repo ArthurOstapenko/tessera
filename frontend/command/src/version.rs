@@ -27,6 +27,9 @@ pub fn line() -> String {
     if cfg!(feature = "rocm") {
         features.push("rocm");
     }
+    if cfg!(feature = "intel") {
+        features.push("intel");
+    }
     if features.is_empty() {
         features.push("-");
     }

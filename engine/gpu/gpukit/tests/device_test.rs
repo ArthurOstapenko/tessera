@@ -131,3 +131,41 @@ fn pinned_capture_scope() {
         assert_eq!(out, want, "{name}: post-capture bytes");
     }
 }
+
+#[cfg(feature = "intel")]
+mod intel {
+    use super::{Device, Error};
+    use tessera_gpukit::launch::launch_1d;
+    use tessera_gpukit::{device::DeviceBuffer, intel, launch::KernelArgs, testing};
+
+    const SOURCE: &str = "
+kernel void add(global uint *out, uint value) {
+    out[get_global_id(0)] += value;
+}
+";
+
+    #[test]
+    fn ordered_launches() -> Result<(), Error> {
+        if !testing::intel_requested() {
+            return Ok(());
+        }
+        testing::require_gpu();
+        let ctx = intel::cached_context()?;
+        let src = DeviceBuffer::alloc(ctx, 16)?;
+        let dst = DeviceBuffer::alloc(ctx, 16)?;
+        ctx.upload(src.device_ptr(), &[0xff; 16])?;
+        ctx.zero(src.device_ptr(), 16)?;
+        let k = ctx.compile(SOURCE, "add")?;
+        for value in [2, 3] {
+            let mut args = KernelArgs::new();
+            args.device_ptr(src.device_ptr()).u32(value);
+            launch_1d(ctx, &k, 4, &mut args)?;
+        }
+        drop(k);
+        ctx.copy_d2d(dst.device_ptr(), src.device_ptr(), 16)?;
+        let mut bytes = [0u8; 16];
+        ctx.download(dst.device_ptr(), &mut bytes)?;
+        assert_eq!(bytes, [5u32.to_ne_bytes(); 4].concat().as_slice());
+        Ok(())
+    }
+}

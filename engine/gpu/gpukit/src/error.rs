@@ -15,6 +15,10 @@ pub enum Error {
     #[cfg(feature = "rocm")]
     #[error("rocm: {0}")]
     Rocm(String),
+    /// A Level Zero or ocloc error.
+    #[cfg(feature = "intel")]
+    #[error("intel: {0}")]
+    Intel(String),
     /// A Metal device, buffer or dispatch failure.
     #[cfg(target_os = "macos")]
     #[error("metal: {0}")]

@@ -10,6 +10,7 @@ description = "Text in, answers out: generation and tagging over a loaded model"
 default = []
 cuda = ["tessera-engine/cuda"]
 rocm = ["tessera-engine/rocm"]
+intel = ["tessera-engine/intel"]
 # Answers held to a JSON format, through llguidance.
 guided = ["dep:tessera-grammar", "tessera-grammar/llguidance"]
 

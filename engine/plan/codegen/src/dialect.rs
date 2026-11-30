@@ -8,6 +8,7 @@ pub enum Dialect {
     Metal,
     /// Also what hiprtc compiles for ROCm.
     Cuda,
+    OpenCl,
 }
 
 impl Dialect {
@@ -16,6 +17,7 @@ impl Dialect {
         match backend {
             Backend::Metal => Dialect::Metal,
             Backend::Cuda | Backend::Rocm => Dialect::Cuda,
+            Backend::Intel => Dialect::OpenCl,
         }
     }
 
@@ -24,6 +26,7 @@ impl Dialect {
         match self {
             Dialect::Metal => "metal",
             Dialect::Cuda => "cu",
+            Dialect::OpenCl => "cl",
         }
     }
 }
@@ -116,6 +119,62 @@ const NAMES: &[(&str, &str, &str)] = &[
         "(*(const u32 *)(p))",
     ),
 ];
+
+const OPENCL_NAMES: &str = "
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#define device global
+typedef ulong u64;
+#define f_const(ty) global const ty *
+#define f_fn static inline
+#define f_barrier() barrier(CLK_LOCAL_MEM_FENCE)
+#define f_group(ty, name, n) local ty name[n]
+#define f_atomic_group(name, n) local uint name[n]
+#define f_atomic_add(a, i, v) atomic_add(&(a)[i], v)
+#define f_atomic_load(a, i) atomic_add(&(a)[i], 0u)
+#define f_atomic_store(a, i, v) atomic_xchg(&(a)[i], v)
+#define f_u32x2(p) (*(global const uint2 *)(p))
+#define f_u32(p) (*(global const u32 *)(p))
+";
+
+fn opencl_intrinsic(i: Intrinsic) -> String {
+    let text = match i {
+        Intrinsic::ShflXor => "#define f_shfl_xor(v, m) intel_sub_group_shuffle_xor(v, m)\n",
+        Intrinsic::Log => "#define f_log(x) log(x)\n",
+        Intrinsic::Pow => "#define f_pow(a, b) pow(a, b)\n",
+        Intrinsic::Cos => "#define f_cos(x) cos(x)\n",
+        Intrinsic::Sin => "#define f_sin(x) sin(x)\n",
+        Intrinsic::FromBits => "#define f_bits(x) as_float(x)\n",
+        Intrinsic::ToBits => "#define f_asbits(x) as_uint(x)\n",
+        Intrinsic::Make4 => "#define f_make4(a, b, c, d) ((float4)(a, b, c, d))\n",
+        Intrinsic::Bits => {
+            "#define f_field(w, l, n) (((u32)(w) >> (l)) & (0xffffffffu >> (32u - (n))))\n"
+        }
+        Intrinsic::Signed => {
+            "#define f_sfield(w, l, n) ((float)(((int)((u32)(w) << (32u - (l) - (n)))) >> (32u - (n))))\n"
+        }
+        Intrinsic::F16 => "#define f_f16(w, l) ((float)as_half((u16)f_field(w, l, 16)))\n",
+        Intrinsic::E4M3 => {
+            return widen("f_e4m3_bits", 4, 3)
+                + "#define f_e4m3(w, l) f_e4m3_bits(f_field(w, l, 8))\n";
+        }
+        Intrinsic::Bf16Pair => {
+            return pair_bits("as_uint") + "#define f_bf16_pair(hi, lo) f_pair_bf16(hi, lo)\n";
+        }
+        Intrinsic::RoundE4M3 => {
+            return rounder("f_rounded_e4m3", [4, 3], 448.0, ["as_float", "as_uint"])
+                + "#define f_round_e4m3(x) f_rounded_e4m3(x)\n";
+        }
+        Intrinsic::ToF16 => {
+            "#define f_to_f16(x) ((u32)as_ushort(convert_half_rte(clamp(x, -65504.0f, 65504.0f))))\n"
+        }
+        _ => {
+            let [metal, _] = device(i);
+            return metal;
+        }
+    };
+    text.into()
+}
 
 /// Hopper on: wait for the last kernel, release the next.
 const CUDA_PDL: &str = "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -350,10 +409,11 @@ fn fast_to_e4m3(metal: bool) -> String {
 }
 
 /// Store helpers for bf16 and fp8 buffers.
-fn narrow_stores(metal: bool) -> String {
-    let (addr, make_u2) = match metal {
-        true => ("device ", "uint2"),
-        false => ("", "make_uint2"),
+fn narrow_stores(dialect: Dialect) -> String {
+    let (addr, make_u2) = match dialect {
+        Dialect::Metal => ("device ", "uint2"),
+        Dialect::Cuda => ("", "make_uint2"),
+        Dialect::OpenCl => ("global ", "(uint2)"),
     };
     let store4_bf16 = format!(
         "f_fn void f_store4_bf16({addr}u16 *p, float4 v) {{
@@ -368,8 +428,8 @@ fn narrow_stores(metal: bool) -> String {
 }}
 "
     );
-    let soft_e4m3 = fast_to_e4m3(metal);
-    if metal {
+    let soft_e4m3 = fast_to_e4m3(dialect == Dialect::Metal);
+    if dialect == Dialect::Metal {
         let metal_bf16 = format!(
             "#if __METAL_VERSION__ >= 310
 f_fn u16 f_to_bf16(float x) {{
@@ -383,6 +443,10 @@ f_fn void f_store4_bf16(device u16 *p, float4 v) {{
 "
         );
         return format!("{metal_bf16}{soft_e4m3}{soft_store4_e4m3}");
+    }
+    if dialect == Dialect::OpenCl {
+        let encode = fast_to_e4m3(false);
+        return format!("#define fmaf fma\n{SOFT_TO_BF16}{encode}{soft_store4_e4m3}{store4_bf16}");
     }
     let cuda_bf16 = format!(
         "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -429,19 +493,26 @@ fn head(dialect: Dialect) -> String {
     text.push_str(
         "typedef unsigned int u32;\ntypedef unsigned short u16;\ntypedef unsigned char u8;\n",
     );
-    for (name, for_metal, for_cuda) in NAMES {
-        let spelling = if metal { for_metal } else { for_cuda };
-        match *name {
-            "u64" => text.push_str(&format!("typedef {spelling} u64;\n")),
-            _ => text.push_str(&format!("#define {name} {spelling}\n")),
+    if dialect == Dialect::OpenCl {
+        text.push_str(OPENCL_NAMES);
+        for &intrinsic in Intrinsic::ALL {
+            text.push_str(&opencl_intrinsic(intrinsic));
+        }
+    } else {
+        for (name, for_metal, for_cuda) in NAMES {
+            let spelling = if metal { for_metal } else { for_cuda };
+            match *name {
+                "u64" => text.push_str(&format!("typedef {spelling} u64;\n")),
+                _ => text.push_str(&format!("#define {name} {spelling}\n")),
+            }
+        }
+        for i in Intrinsic::ALL {
+            let [for_metal, for_cuda] = device(*i);
+            text.push_str(if metal { &for_metal } else { &for_cuda });
         }
     }
-    for i in Intrinsic::ALL {
-        let [for_metal, for_cuda] = device(*i);
-        text.push_str(if metal { &for_metal } else { &for_cuda });
-    }
-    text.push_str(&narrow_stores(metal));
-    if !metal {
+    text.push_str(&narrow_stores(dialect));
+    if dialect == Dialect::Cuda {
         text.push_str(CUDA_PDL);
     }
     text.push('\n');
@@ -459,9 +530,10 @@ impl Text {
         let mut params = Vec::new();
         for (at, (name, ty, writes)) in self.buffers.iter().enumerate() {
             let fixed = if *writes { "" } else { "const " };
-            params.push(match metal {
-                true => format!("device {fixed}{ty} *{name} [[buffer({at})]]"),
-                false => format!("{fixed}{ty} *{name}"),
+            params.push(match dialect {
+                Dialect::Metal => format!("device {fixed}{ty} *{name} [[buffer({at})]]"),
+                Dialect::Cuda => format!("{fixed}{ty} *{name}"),
+                Dialect::OpenCl => format!("global {fixed}{ty} *{name}"),
             });
         }
         for (at, (name, ty)) in self.scalars.iter().enumerate() {
@@ -472,8 +544,8 @@ impl Text {
             });
         }
         // Bodies get `gid` and `lid`, the index in the group.
-        let (head, kind, index) = match metal {
-            true => {
+        let (head, kind, index) = match dialect {
+            Dialect::Metal => {
                 params.push("u32 gid [[thread_position_in_grid]]".into());
                 params.push("u32 lid [[thread_index_in_threadgroup]]".into());
                 (
@@ -482,7 +554,7 @@ impl Text {
                     "",
                 )
             }
-            false => {
+            Dialect::Cuda => {
                 let index = "    f_pdl_wait();\n    f_pdl_go();\n    u32 gid = blockIdx.x * blockDim.x + threadIdx.x;\n    u32 lid = threadIdx.x;\n";
                 let head = format!("{}{}", head(dialect), crate::tile::cuda());
                 let kind = match group {
@@ -491,6 +563,11 @@ impl Text {
                 };
                 (head, kind, index)
             }
+            Dialect::OpenCl => (
+                head(dialect),
+                "__attribute__((intel_reqd_sub_group_size(32))) kernel void".into(),
+                "    u32 gid = get_global_id(0);\n    u32 lid = get_local_id(0);\n",
+            ),
         };
         let (entry, params, body) = (&self.entry, params.join(",\n    "), &self.body);
         let headers = self.headers.concat();

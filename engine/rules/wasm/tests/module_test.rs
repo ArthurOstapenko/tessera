@@ -235,7 +235,10 @@ fn cuda_alone_opens() {
     let Source::Fixed { text, .. } = plan.steps[0].kernel.source() else {
         panic!("module kernels are fixed text");
     };
-    assert_eq!(text.0, ["", GEMM_CUDA, GEMM_CUDA]);
+    assert_eq!(text[Backend::Cuda], GEMM_CUDA);
+    assert_eq!(text[Backend::Rocm], GEMM_CUDA);
+    assert!(text[Backend::Metal].is_empty());
+    assert!(text[Backend::Intel].is_empty());
 }
 
 #[test]

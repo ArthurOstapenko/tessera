@@ -41,7 +41,7 @@ pub fn select(ordinal: usize) {
 }
 
 /// The GPU ordinal selected for the process-wide context.
-#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[cfg(any(feature = "cuda", feature = "rocm", feature = "intel"))]
 pub fn ordinal() -> usize {
     ORDINAL.load(Ordering::Relaxed)
 }

@@ -36,7 +36,10 @@ where
 pub fn runs() -> Vec<Settings> {
     tessera_gpukit::testing::require_gpu();
     let mut runs = vec![host()];
-    if let Some(b) = gpu() {
+    let backend = tessera_gpukit::testing::intel_requested()
+        .then_some(Backend::Intel)
+        .or_else(gpu);
+    if let Some(b) = backend {
         runs.push(Settings {
             backend: Pick::Gpu(b),
             ..host()

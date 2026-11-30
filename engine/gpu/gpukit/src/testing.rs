@@ -1,6 +1,6 @@
 //! The GPU backend a test box must use.
 
-use crate::backend::{Backend, picked};
+use crate::backend::{Backend, picked, ready};
 use std::sync::LazyLock;
 
 /// The backend `TESSERA_REQUIRE_GPU` names. GPU boxes set the variable.
@@ -17,10 +17,19 @@ static REQUIRED: LazyLock<Option<Backend>> = LazyLock::new(|| {
     found
 });
 
+/// Intel hardware tests run only when requested.
+pub fn intel_requested() -> bool {
+    *REQUIRED == Some(Backend::Intel)
+}
+
 /// Panics when this build cannot use the `TESSERA_REQUIRE_GPU` backend.
 pub fn require_gpu() {
     let Some(want) = *REQUIRED else { return };
-    let got = picked();
+    let got = if want == Backend::Intel {
+        ready(want).then_some(want)
+    } else {
+        picked()
+    };
     assert_eq!(
         got,
         Some(want),

@@ -13,6 +13,7 @@ default = ["guided"]
 guided = ["tessera-serve/guided"]
 cuda = ["tessera-serve/cuda"]
 rocm = ["tessera-serve/rocm"]
+intel = ["tessera-serve/intel"]
 
 [dependencies]
 tessera-bundle = { workspace = true }

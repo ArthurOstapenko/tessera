@@ -8,7 +8,10 @@ pub mod attic;
 #[cfg(test)]
 mod attic_test;
 pub mod backend;
-#[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "rocm", feature = "intel")),
+    allow(dead_code)
+)]
 pub mod cache;
 #[cfg(test)]
 mod cache_test;
@@ -48,3 +51,6 @@ pub mod cuda;
 
 #[cfg(feature = "rocm")]
 pub mod rocm;
+
+#[cfg(feature = "intel")]
+pub mod intel;

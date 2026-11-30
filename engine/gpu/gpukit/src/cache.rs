@@ -104,6 +104,12 @@ impl DiskCache {
         Self { dir, flags }
     }
 
+    #[cfg(feature = "intel")]
+    pub(crate) fn without_flags(mut self) -> Self {
+        self.flags.clear();
+        self
+    }
+
     /// Stable 128-bit hex key for one compile invocation.
     pub(crate) fn key(&self, input: CacheKey<'_>) -> String {
         let mut h = hash_part(OFFSET, VERSION);

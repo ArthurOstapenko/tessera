@@ -20,6 +20,8 @@ pub fn dispatch<W: OnGpu>(gpu: Option<Backend>, work: W) -> Result<W::Out, W> {
         Some(Backend::Cuda) => Ok(work.on::<crate::cuda::Context>()),
         #[cfg(feature = "rocm")]
         Some(Backend::Rocm) => Ok(work.on::<crate::rocm::Context>()),
+        #[cfg(feature = "intel")]
+        Some(Backend::Intel) => Ok(work.on::<crate::intel::Context>()),
         _ => Err(work),
     }
 }
@@ -45,6 +47,7 @@ pub fn ready(backend: Backend) -> bool {
         Backend::Metal => cfg!(target_os = "macos") && !ci(),
         Backend::Cuda => cuda_ready(),
         Backend::Rocm => rocm_ready(),
+        Backend::Intel => intel_ready(),
     }
 }
 
@@ -59,6 +62,7 @@ pub fn built(backend: Backend) -> bool {
         Backend::Metal => cfg!(target_os = "macos"),
         Backend::Cuda => cfg!(feature = "cuda"),
         Backend::Rocm => cfg!(feature = "rocm"),
+        Backend::Intel => cfg!(feature = "intel"),
     }
 }
 
@@ -103,6 +107,13 @@ fn rocm_ready() -> bool {
     #[cfg(feature = "rocm")]
     return crate::rocm::cached_context().is_ok();
     #[cfg(not(feature = "rocm"))]
+    false
+}
+
+fn intel_ready() -> bool {
+    #[cfg(feature = "intel")]
+    return crate::intel::cached_context().is_ok();
+    #[cfg(not(feature = "intel"))]
     false
 }
 

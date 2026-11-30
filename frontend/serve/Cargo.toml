@@ -17,6 +17,7 @@ path = "src/main.rs"
 default = []
 cuda = ["tessera-engine/cuda", "tessera-tasks/cuda"]
 rocm = ["tessera-engine/rocm", "tessera-tasks/rocm"]
+intel = ["tessera-engine/intel", "tessera-tasks/intel"]
 # `response_format` through llguidance. Needs `--guided` at start.
 guided = ["tessera-tasks/guided"]
 

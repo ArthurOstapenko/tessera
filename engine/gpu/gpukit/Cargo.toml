@@ -12,6 +12,7 @@ default = []
 cuda = []
 # ROCm backend. The HIP runtime and hiprtc load at runtime, like CUDA.
 rocm = []
+intel = []
 
 [dependencies]
 thiserror = "2"

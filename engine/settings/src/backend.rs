@@ -8,6 +8,7 @@ pub enum Backend {
     Metal,
     Cuda,
     Rocm,
+    Intel,
 }
 
 /// One value per backend, indexed by it.
@@ -73,20 +74,29 @@ const FACTS: ByBackend<Facts> = ByBackend([
         persistent: true,
         pins: true,
     },
+    Facts {
+        name: "intel",
+        extension: "cl",
+        define: "TESSERA_INTEL",
+        persistent: false,
+        pins: false,
+    },
 ]);
 
-/// Kernel files with this extension build for every backend.
+/// Kernel files shared by Metal, CUDA and ROCm.
 const SHARED: &str = "kernel";
 
 impl Backend {
     /// In the order `ByBackend` holds them.
-    pub const ALL: &'static [Backend] = &[Backend::Metal, Backend::Cuda, Backend::Rocm];
+    pub const ALL: &'static [Backend] =
+        &[Backend::Metal, Backend::Cuda, Backend::Rocm, Backend::Intel];
 
     pub const fn others(self) -> &'static [Self] {
         match self {
-            Self::Metal => &[Self::Cuda, Self::Rocm],
-            Self::Cuda => &[Self::Metal, Self::Rocm],
-            Self::Rocm => &[Self::Metal, Self::Cuda],
+            Self::Metal => &[Self::Cuda, Self::Rocm, Self::Intel],
+            Self::Cuda => &[Self::Metal, Self::Rocm, Self::Intel],
+            Self::Rocm => &[Self::Metal, Self::Cuda, Self::Intel],
+            Self::Intel => &[Self::Metal, Self::Cuda, Self::Rocm],
         }
     }
 
@@ -121,7 +131,7 @@ impl Backend {
             return &[];
         };
         if extension == SHARED {
-            return Self::ALL;
+            return &Self::ALL[..Backend::Intel as usize];
         }
         match Self::ALL.iter().position(|b| b.extension() == extension) {
             Some(i) => &Self::ALL[i..=i],

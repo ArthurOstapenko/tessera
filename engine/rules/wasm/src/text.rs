@@ -64,6 +64,7 @@ impl Fixed {
             ByBackend::from_fn(|b| match Dialect::of(b) {
                 Dialect::Metal => metal,
                 Dialect::Cuda => cuda,
+                Dialect::OpenCl => "",
             })
         } else {
             ByBackend(flat(&k.file, files)?.0.map(leak))

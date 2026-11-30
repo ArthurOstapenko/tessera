@@ -10,6 +10,7 @@ description = "Runs lowered plans on a live Metal, CUDA or ROCm GPU"
 default = []
 cuda = ["tessera-run/cuda", "tessera-gpukit/cuda"]
 rocm = ["tessera-run/rocm", "tessera-gpukit/rocm"]
+intel = ["tessera-run/intel", "tessera-gpukit/intel"]
 
 [dependencies]
 tessera-run = { workspace = true }
