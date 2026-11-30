@@ -510,3 +510,75 @@ fn cuda_conv_commit_sentinel() {
     let off = max_abs_diff(got_next.floats().unwrap(), want_next[0].floats().unwrap());
     assert!(off < 1e-4, "post-commit sentinel off={off:e}");
 }
+
+#[test]
+fn cuda_conv_peek_promote() {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let live_dev = Device::guess(&settings);
+    let width = 64usize;
+    for (taps, dilation) in [(4u64, 1u32), (3, 2)] {
+        let g = graph_with(width as u64, taps, dilation, false, 0, false);
+        let mut draws = Noise(0x50A7_0000 ^ (taps << 8) ^ u64::from(dilation));
+        let mut store = Store::default();
+
+        // Prefill slot 0 so kept conv state is non-zero.
+        let prefill = run_of(0, 0, 12);
+        let prefill_in = feeds_with(&prefill, width, taps as usize, false, &mut draws);
+        let want_pf = run_kept(&g, &[], &mut store, 0, &prefill_in).unwrap();
+        let pf_plan = lower(&g, 0, &sizes(prefill.len()), &live_dev).unwrap();
+        let mut runner = open(pf_plan, &settings).unwrap();
+        let pf_views: Vec<_> = prefill_in.iter().map(Tensor::view).collect();
+        let got_pf = runner.run(&pf_views).unwrap().remove(0);
+        assert!(max_abs_diff(got_pf.floats().unwrap(), want_pf[0].floats().unwrap()) < 1e-4);
+
+        // Verify under Peeks, then promote spare into state.
+        let verify = run_of(0, 12, 8);
+        let verify_in = feeds_with(&verify, width, taps as usize, false, &mut draws);
+        let peek_plan = lower(&g, 0, &[(Seqs, 4), (Rows, 8), (PEEK, 1)], &live_dev).unwrap();
+        let peek_idx = peek_plan
+            .steps
+            .iter()
+            .position(|s| s.kernel.name() == "conv_rows_cuda")
+            .expect("conv_rows_cuda peek step");
+        let spare = peek_plan.steps[peek_idx].also[0];
+        let promote = peek_plan.promote();
+        assert!(!promote.is_empty(), "expected promote step for Peeks spare");
+
+        runner.replan(&peek_plan).unwrap();
+        // Poison spare so unwritten Peeks state fails deterministically.
+        let poison: Vec<u8> = vec![123.5f32; spare.len]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        runner.held_mut().upload_at(spare, 0, &poison).unwrap();
+
+        let v_views: Vec<_> = verify_in.iter().map(Tensor::view).collect();
+        runner.feed(&v_views).unwrap();
+        let fwd = runner.plan().forward();
+        runner.submit(fwd).unwrap();
+        runner.bind(COMMIT, verify.len() as u32);
+        runner.submit(promote).unwrap();
+
+        // Advance reference interpreter by the accepted block.
+        let _ = run_kept(&g, &[], &mut store, 0, &verify_in).unwrap();
+
+        // Follow-up step reads promoted state for slot 0.
+        let next = run_of(0, 20, 8);
+        let next_in = feeds_with(&next, width, taps as usize, false, &mut draws);
+        let want_next = run_kept(&g, &[], &mut store, 0, &next_in).unwrap();
+        let next_plan = lower(&g, 0, &sizes(next.len()), &live_dev).unwrap();
+        runner.replan(&next_plan).unwrap();
+        let n_views: Vec<_> = next_in.iter().map(Tensor::view).collect();
+        let got_next = runner.run(&n_views).unwrap().remove(0);
+        let off = max_abs_diff(got_next.floats().unwrap(), want_next[0].floats().unwrap());
+        assert!(
+            off < 1e-4,
+            "post-promote taps={taps} dil={dilation} off={off:e}"
+        );
+    }
+}

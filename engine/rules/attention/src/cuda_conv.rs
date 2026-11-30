@@ -162,9 +162,9 @@ fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
         Arg::count(usize::from(k.post)),
     ];
     if !k.span {
+        // Stores and Peeks both write outputs and `keep`.
         let mode = match k.keeping {
-            Keeping::Stores => 0usize,
-            Keeping::Peeks => 1,
+            Keeping::Stores | Keeping::Peeks => 0usize,
             Keeping::Commits => 2,
         };
         base.push(Arg::count(mode));
