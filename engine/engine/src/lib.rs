@@ -43,8 +43,8 @@ pub use tessera_engine_hooks::{
     Error, Event, Place, Read, Reason, Request, Row, Sink, VisualPrompt, VisualSpan,
 };
 pub use tessera_speculate::{
-    BatchDFlash, BatchMtp, CostModel, Drafter, DualSelector, DualSpeculate, ModeTokens, MtpDrafter,
-    MtpSpeculate, SpecLen, SpecStats, Speculate,
+    BatchDFlash, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
+    DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, SpecLen, SpecStats, Speculate,
 };
 
 // The front end reaches the engine crates only through these.

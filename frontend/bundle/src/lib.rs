@@ -10,6 +10,7 @@ pub mod family;
 mod gguf;
 #[cfg(test)]
 mod gguf_test;
+pub mod hy4_dfly;
 pub mod mtp;
 #[cfg(test)]
 mod mtp_test;

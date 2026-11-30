@@ -13,9 +13,12 @@ use tessera_bundle::Bundle;
 use tessera_bundle::dflash::DFlash;
 use tessera_engine::comm::Transport;
 use tessera_engine::sums::Sum;
-use tessera_engine::{Engine, Place, PleStore, Recipe, Request, Settings, Sink, Steps};
-use tessera_engine::{BatchDFlash, CostModel, Drafter, ModeTokens, SpecLen, SpecStats, Speculate};
-use tessera_tasks::{Generate, Steer};
+use std::sync::Arc;
+use tessera_engine::{
+    BatchDFlash, CostModel, Drafter, Engine, ModeTokens, Place, PleStore, Recipe, Request,
+    Settings, Sink, SpecLen, SpecStats, Speculate, Steps,
+};
+use tessera_tasks::{Generate, Steer, VisionTower};
 
 pub static ENTRY: Entry = Entry {
     task: "generate",
@@ -143,12 +146,19 @@ pub(super) fn front(
     mode: Option<&'static str>,
     engine: &Engine,
     target: Bundle,
+    settings: &Settings,
 ) -> Result<Generate, String> {
     let steer = match mode {
         Some(mode) => Steer::Unguided(mode),
         None => Steer::Guided(guides(load, engine, &target.tokenizer, &target.stop)?),
     };
     let chat = chat(target.chat.as_ref())?;
+    let vision = match target.vision {
+        Some(vis) => Some(Arc::new(phase(&load.options.progress, "vision tower", |_| {
+            VisionTower::open(vis, settings.clone()).map_err(|e| e.to_string())
+        })?)),
+        None => None,
+    };
     Ok(Generate {
         tokenizer: target.tokenizer,
         template: chat.template,
@@ -156,7 +166,7 @@ pub(super) fn front(
         stop: target.stop,
         steer,
         sampling: true,
-        vision: None,
+        vision,
     })
 }
 
@@ -391,7 +401,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     );
     let kv_on = attach_kv(o, &settings, &mut engine)?;
     check_lowering(o, &mut engine, Some((o.slots * pair.block).min(16)))?;
-    let generate = front(load, b.mode, &engine, target)?;
+    let generate = front(load, b.mode, &engine, target, &settings)?;
     let sl = fine_conf(spec_len(load, pair.block - 1, CostModel::dflash(), false));
     if o.slots > 1 {
         return serve_batch(load, &mut engine, &mut drafter, generate, sl, kv_on);

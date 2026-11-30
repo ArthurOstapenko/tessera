@@ -245,7 +245,9 @@ fn has_index(name: &str) -> bool {
 }
 
 fn is_embed(name: &str) -> bool {
-    (name.contains("embed") || name.contains("embd") || name.contains("wte")) && !has_index(name)
+    (name.contains("embed") || name.contains("embd") || name.contains("wte"))
+        && !has_index(name)
+        && !name.contains("norm")
 }
 
 fn is_head(name: &str) -> bool {
