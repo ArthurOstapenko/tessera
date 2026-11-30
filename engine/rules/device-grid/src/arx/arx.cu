@@ -136,13 +136,13 @@ TESSERA_FN bool wait_flags(ctl* c, const u64* flag, u64* state, u64 want, u32 me
         prim::block_sync();
         if (prim::leader_thread()) {
             prim::timing_mark(timing_of(state));
-            prim::store_release_sys(state + ST_GO, bad != 0 ? (want | FAULT_BIT) : want);
+            prim::store_release_gpu64(state + ST_GO, bad != 0 ? (want | FAULT_BIT) : want);
         }
         return bad == 0;
     }
     if (prim::leader_thread()) {
         for (u32 spin = 1;; spin++) {
-            u64 g = prim::load_acquire_sys(state + ST_GO);
+            u64 g = prim::load_acquire_gpu64(state + ST_GO);
             if ((g & ~FAULT_BIT) >= want) { if ((g & FAULT_BIT) != 0ull) bad = 1; break; }
             if (check_abort(c, deadline, spin)) { bad = 1; break; }
             if (spin >= 4096u) prim::pause();
