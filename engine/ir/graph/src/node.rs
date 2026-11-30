@@ -226,6 +226,35 @@ pub struct GroupIndex {
     pub group_cache: Option<u32>,
 }
 
+/// Block-compressed sparse attention indexer.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Qsa {
+    /// Tokens pooled into one block key.
+    pub compress: u32,
+    /// Maximum tokens selected from complete blocks.
+    pub budget: u32,
+    /// Leading key channels rotated per block.
+    pub rotary: u32,
+    pub theta: f32,
+    pub eps: f32,
+    /// Query rows carry slot and position arguments.
+    #[serde(default)]
+    pub ragged: bool,
+}
+
+impl Qsa {
+    /// Expected argument count.
+    pub fn arity(&self) -> usize {
+        3 + 2 * usize::from(self.ragged)
+    }
+
+    /// Maximum tokens selected per query.
+    pub fn picks(&self) -> u64 {
+        u64::from(self.budget) + u64::from(self.compress) - 1
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mask {
     /// Query and key ends align, so queries see earlier keys.

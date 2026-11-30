@@ -516,7 +516,7 @@ pub struct Sizes {
 
 impl Sizes {
     /// Suffix for narrow forms, empty when all are f32.
-    fn form_suffix(forms: &[&'static dyn Stored]) -> String {
+    pub(crate) fn form_suffix(forms: &[&'static dyn Stored]) -> String {
         if forms.iter().all(|f| !f.narrow()) {
             return String::new();
         }

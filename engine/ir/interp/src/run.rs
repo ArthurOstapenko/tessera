@@ -1,6 +1,7 @@
 //! Walks the graph in order, binding dimensions from the inputs.
 
 use crate::cpu;
+use crate::qsa;
 use crate::tensor::Error;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -799,6 +800,10 @@ impl Context<'_> {
                     args[0], args[1], args[2], args[3], args[4], args[5], args[6],
                 ],
             ),
+            Op::Qsa(q) if q.ragged => {
+                qsa::qsa_rows(q, [args[0], args[1], args[2]], [args[3], args[4]])
+            }
+            Op::Qsa(q) => qsa::qsa(q, [args[0], args[1], args[2]]),
             Op::Mask(mask) => masked(*mask, args[0]),
             Op::Row(row) => self.stages(num, &row.0, args),
             Op::Select(Select::Gather) => cpu::gather(args[0], args[1], self.first),

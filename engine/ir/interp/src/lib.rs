@@ -9,6 +9,7 @@ mod fold_test;
 mod group_index;
 #[cfg(test)]
 mod interp_test;
+mod qsa;
 mod round;
 #[cfg(test)]
 mod round_test;

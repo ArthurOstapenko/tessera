@@ -16,6 +16,7 @@ mod kv_norm_scatter;
 mod kv_prep;
 pub mod listed;
 mod packed;
+mod qsa;
 mod slots;
 
 use tessera_lower::form::Load as Stored;

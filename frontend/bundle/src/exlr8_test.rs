@@ -1,6 +1,6 @@
-use crate::arch::Ask;
+use crate::arch::{Ask, spot};
 use crate::family::mla::{config, rules};
-use crate::family::qwen4_exp::{parse_config, ple, rules as qwen4_rules};
+use crate::family::qwen4_exp::{parse_config, ple, prefix_of, rules as qwen4_rules, rules_with};
 use crate::names::resolve;
 use crate::{Overrides, Stream, Weights};
 use std::collections::HashMap;
@@ -8,6 +8,7 @@ use tessera_checkpoint::{Slice, Stored};
 use tessera_engine::PathSeg;
 use tessera_engine::Weight;
 use tessera_engine::mla::{RotatedMoe, program};
+use tessera_engine::qwen4_exp::{DenseMlp, program as qwen4_program};
 
 /// Two layers, one routed with two experts, both indexing.
 const CONFIG: &str = r#"{
@@ -20,6 +21,17 @@ const CONFIG: &str = r#"{
   "rms_norm_eps": 1e-5, "index_n_heads": 2, "index_head_dim": 32,
   "index_topk": 4, "index_topk_freq": 1
 }"#;
+
+/// One f32 slice shaped like weight `at` in `g`.
+fn weight_slice(g: &tessera_engine::Graph, at: usize, name: String) -> Slice {
+    let axis = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
+    let shape = g.weights[at].ty.shape.0.iter().map(axis).collect();
+    Slice {
+        name,
+        shape,
+        stored: Stored::F32,
+    }
+}
 
 /// Every weight finds the slice an exlr8 release names.
 #[test]
@@ -34,7 +46,7 @@ fn rotated_names_resolve() {
     let g = program::<RotatedMoe>(&c);
     let rules = rules(&c, true);
     let mut slices = Vec::new();
-    for w in &g.weights {
+    for (at, w) in g.weights.iter().enumerate() {
         let seg = |s: &PathSeg| match s {
             PathSeg::Field(f) => f.clone(),
             PathSeg::Index(i) => i.to_string(),
@@ -55,13 +67,7 @@ fn rotated_names_resolve() {
             None if bare.iter().any(|b| stem.ends_with(b)) => stem.clone(),
             None => format!("{stem}.weight"),
         };
-        let axis = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
-        let shape = w.ty.shape.0.iter().map(axis).collect();
-        slices.push(Slice {
-            name,
-            shape,
-            stored: Stored::F32,
-        });
+        slices.push(weight_slice(&g, at, name));
     }
     let claims = resolve(&g, &slices, &[&rules]).unwrap();
     assert_eq!(claims.len(), g.weights.len());
@@ -505,4 +511,69 @@ fn nvfp4_qwen4_tp2() {
         assert_eq!(joined, full_b, "rank halves differ for {name}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const QWEN4_DENSE: &str = r#"{
+  "architectures": ["Qwen4ForCausalLM"],
+  "model_type": "qwen4",
+  "vocab_size": 64, "hidden_size": 32, "num_hidden_layers": 2,
+  "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+  "intermediate_size": 64,
+  "layer_types": ["linear_attention", "indexed_attention"],
+  "linear_num_key_heads": 2, "linear_num_value_heads": 4,
+  "linear_key_head_dim": 8, "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4,
+  "rope_parameters": {"rope_theta": 10000, "partial_rotary_factor": 0.5},
+  "rms_norm_eps": 1e-6, "hc_count": 4, "hc_lowrank": 8,
+  "indexer_n_heads": 2, "indexer_kv_heads": 1, "indexer_head_dim": 16,
+  "indexer_budget": 4, "indexer_compress_ratio": 2,
+  "hidden_act": "silu", "attention_bias": false, "output_gate_type": null,
+  "tie_word_embeddings": false
+}"#;
+
+#[test]
+fn qwen4_dense_rules() {
+    assert_eq!(spot(QWEN4_DENSE).unwrap().name, "qwen4_exp");
+    let c = parse_config(QWEN4_DENSE, [1, 16]).unwrap();
+    assert!(c.is_dense());
+    assert!(c.ple.is_none());
+    let qsa = c.qsa.unwrap();
+    assert_eq!(
+        (qsa.heads, qsa.head_dim, qsa.budget, qsa.compress),
+        (2, 16, 4, 2)
+    );
+    let g = qwen4_program::<DenseMlp>(&c);
+    for lm in ["model", "model.language_model"] {
+        let rules = rules_with(&c, false, lm);
+        let slices: Vec<Slice> = g
+            .weights
+            .iter()
+            .enumerate()
+            .map(|(at, w)| {
+                let path = PathSeg::dotted(&w.path);
+                let (_, stem) = rules.iter().find(|(p, _)| *p == path).unwrap();
+                let bare = stem.ends_with("dt_bias") || stem.ends_with("A_log");
+                let name = if bare {
+                    stem.clone()
+                } else {
+                    format!("{stem}.weight")
+                };
+                weight_slice(&g, at, name)
+            })
+            .collect();
+        assert_eq!(prefix_of(&slices), lm);
+        assert_eq!(
+            resolve(&g, &slices, &[&rules]).unwrap().len(),
+            g.weights.len()
+        );
+        assert!(
+            slices
+                .iter()
+                .any(|s| s.name == format!("{lm}.layers.0.mlp.gate_proj.weight"))
+        );
+        assert!(
+            slices
+                .iter()
+                .any(|s| s.name == format!("{lm}.layers.1.self_attn.indexer.index_qk_proj.weight"))
+        );
+    }
 }

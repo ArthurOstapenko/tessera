@@ -2,7 +2,7 @@
 
 use crate::keys::{At, Keys};
 use crate::shared::{
-    CalibTaps, NOPE, ROPE, Stack, Steps, Swiglu, cat, declare_parts, each_part, part, rows,
+    CalibTaps, NOPE, ROPE, Stack, Steps, Swiglu, cat, declare_parts, each_part, hc_post, part, rows,
 };
 use engram::EngramBlock;
 use indexer::CompressedIndexer;
@@ -374,17 +374,6 @@ impl HyperConn {
             .scale(c.hc_magnitude)
             .shift(c.hc_eps);
         [hyper.mix(axis, &pre), post]
-    }
-
-    fn post(hyper: &Tensor, y: &Tensor, post: &Tensor, lead: &[DimExpr]) -> Tensor {
-        let axis = lead.len() as u32;
-        let y_exp = y
-            .reshape(cat(lead, [1u64.into(), Hidden.into()]))
-            .expand(axis, HC);
-        let p_exp = post
-            .reshape(cat(lead, [HC.into(), 1u64.into()]))
-            .expand(axis + 1, Hidden);
-        hyper.add(&y_exp.mul(&p_exp))
     }
 }
 
@@ -758,7 +747,7 @@ fn run<E: LatentExperts>(
                     let [ao] = m.composite(Composite::Attention, || [attn_body().0]);
                     (ao, None)
                 };
-                h = HyperConn::post(&h, &a_out, &a_post, &lead);
+                h = hc_post(&h, &a_out, &a_post, &lead, HC);
                 let [m_in, m_post] = w.mlp_hc[l].pre(&h, &lead, c);
                 let [m_out] = if (l as u64) < c.dense_layers {
                     let d = &w.dense[l];
@@ -771,7 +760,7 @@ fn run<E: LatentExperts>(
                     mi += 1;
                     m.composite(Composite::Moe, || [moe.apply(m, c, &m_in, calib)])
                 };
-                (HyperConn::post(&h, &m_out, &m_post, &lead), kv_tap)
+                (hc_post(&h, &m_out, &m_post, &lead, HC), kv_tap)
             };
             let (next, kv_tap) = if want_kv {
                 let [nx, kt] = m.composite(Composite::Layer, || {

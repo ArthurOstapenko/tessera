@@ -1,182 +1,26 @@
-//! Qwen3.8-Flash-Next (`qwen4_exp`): 4-stream HC, PLE, GDN, GQA and MoE.
+//! Qwen4 (`qwen4` / `qwen4_exp`): HC, PLE, GDN, QSA, dense or MoE.
 
-use crate::keys::{At, Keys};
+mod config;
+
+pub use config::{Config, Index, Ple};
+
 use crate::qwen35::{
-    Full, KEY_DIM, KEY_HEADS, L2_EPS, Mixing, Recurrent, VALUE_DIM, VALUE_HEADS, WINDOW, mixing,
-    norm, rope_or, rotary,
+    DeltaNet, Full, KEY_DIM, KEY_HEADS, L2_EPS, Mixing, VALUE_DIM, VALUE_HEADS, norm,
 };
 use crate::shared::{
-    Attend, CalibTaps, CodedExperts, ExpertSet, NOPE, PlainExperts, ROPE, Stack, Steps, TapSink,
-    cat, part, routed_calib, rows, swiglu_tapped,
+    Attend, CalibTaps, CodedExperts, ExpertSet, NOPE, PlainExperts, ROPE, Steps, Swiglu, TapSink,
+    cat, hc_post, part, routed_calib, rows, swiglu_tapped,
 };
-use serde_json::json;
+use config::{
+    GDN_HIST, HC, HC_RANK, INDEX_DIM, INDEX_HEADS, INDEX_NOPE, PLE_DIM, PLE_HIST, PLE_WINDOW,
+    SHARED_FFN,
+};
 use tessera_trace::DimName::*;
-use tessera_trace::hf::*;
 use tessera_trace::{
-    Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear,
-    Mask, Model, Norm, Pairs, PathSeg, Port, Role, Size, Taps, Tensor, TensorType, Vector, Weights,
+    Act, CalibTap, Composite, DType, Dim, DimExpr, Embed, EntryKind, Graph, Kept, Linear, Mask,
+    Model, Pairs, PathSeg, Port, Qsa, Role, Size, Taps, Tensor, TensorType, Vector, Weights,
 };
 use tessera_trace::{pick, step_ports_with};
-
-const GDN_HIST: DimName = DimName::named("GdnHist");
-const HC: DimName = DimName::named("Hc");
-const HC_RANK: DimName = DimName::named("HcRank");
-const SHARED_FFN: DimName = DimName::named("SharedFfn");
-const PLE_DIM: DimName = DimName::named("PleDim");
-const PLE_WINDOW: DimName = DimName::named("PleWindow");
-const PLE_HIST: DimName = DimName::named("PleHist");
-
-/// Layer PLE configuration.
-#[derive(Clone, Copy, Debug)]
-pub struct Ple {
-    /// 0-based layer index receiving PLE.
-    pub layer: u64,
-    pub dim: u64,
-    pub window: u64,
-    /// The n-gram size, which is also the conv dilation.
-    pub dilation: u32,
-    /// Hash heads: one group per n-gram order past unigrams.
-    pub heads: u64,
-}
-
-#[derive(Clone, Debug)]
-pub struct Config {
-    pub stack: Stack,
-    pub kv_heads: u64,
-    pub rotary: u64,
-    pub rope_theta: f32,
-    pub eps: f32,
-    pub hc_count: u64,
-    pub hc_rank: u64,
-    pub experts: u64,
-    pub top_k: u64,
-    pub shared_ffn: u64,
-    pub linear: Recurrent,
-    pub layers: Vec<Mixing>,
-    pub ple: Option<Ple>,
-    pub eos_token: i32,
-    pub tied: bool,
-}
-
-impl Config {
-    pub fn read(k: &mut Keys, max_seqs: u64, max_context: u64) -> Self {
-        let at = At::text_or_top();
-        let fixed = [
-            (HIDDEN_ACT.name, json!("silu")),
-            (ATTENTION_BIAS.name, json!(false)),
-            (OUTPUT_GATE_TYPE.name, json!("sigmoid")),
-        ];
-        for (key, want) in fixed {
-            k.fix(&at, key, want);
-        }
-        let [vocab, hidden, layers, heads, head_dim] =
-            [VOCAB, HIDDEN, LAYERS, HEADS, HEAD_DIM].map(|key| k.read(&at, key));
-        let ffn = k.read(&at, "moe_intermediate_size");
-        let sizes = [vocab, hidden, layers, heads, head_dim, ffn];
-        let layers = mixing(k, layers);
-        let rotary = rotary(k, head_dim);
-        let linear = Recurrent::read(k, &at);
-        let ids = at.paths("ple_layer_ids");
-        let ple_ids: Vec<u64> = k.or(&ids, Vec::new());
-        if ple_ids.len() > 1 {
-            k.misfit(
-                &ids[0],
-                format!("one PLE layer is supported, not {ple_ids:?}"),
-            );
-        }
-        let ple = ple_ids.first().map(|&id| {
-            let ngram: u32 = k.read(&at, "ngram_size");
-            let per: u64 = k.read(&at, "heads_per_ngram");
-            Ple {
-                layer: id.saturating_sub(1),
-                dim: k.read(&at, "ple_embed_dim"),
-                window: k.read(&at, "ple_conv_kernel_size"),
-                dilation: ngram,
-                heads: per * u64::from(ngram.saturating_sub(1)),
-            }
-        });
-        Self {
-            stack: Stack::sized(sizes, max_seqs, max_context),
-            kv_heads: k.read(&at, KV_HEADS),
-            rotary,
-            rope_theta: rope_or(k, ROPE_THETA, 1e7),
-            eps: k.read(&at, EPS),
-            hc_count: k.read(&at, "hc_count"),
-            hc_rank: k.read(&at, "hc_lowrank"),
-            experts: k.read(&at, "num_experts"),
-            top_k: k.read(&at, TOP_K),
-            shared_ffn: k.read_or(&at, "shared_expert_intermediate_size", ffn),
-            linear,
-            layers,
-            ple,
-            eos_token: k.read(&at, "eos_token_id"),
-            tied: k.read_or(&at, TIED, false),
-        }
-    }
-
-    /// Small two-layer configuration with PLE for tests.
-    pub fn tiny() -> Self {
-        Self {
-            stack: Stack::sized([16, 16, 2, 2, 8, 8], 2, 16),
-            kv_heads: 1,
-            rotary: 4,
-            rope_theta: 1e4,
-            eps: 1e-6,
-            hc_count: 4,
-            hc_rank: 8,
-            experts: 4,
-            top_k: 2,
-            shared_ffn: 8,
-            linear: Recurrent {
-                key_heads: 2,
-                value_heads: 4,
-                key_dim: 4,
-                value_dim: 4,
-                window: 4,
-            },
-            layers: vec![Mixing::Linear, Mixing::Full],
-            ple: Some(Ple {
-                layer: 1,
-                dim: 16,
-                window: 4,
-                dilation: 3,
-                heads: 16,
-            }),
-            eos_token: 15,
-            tied: false,
-        }
-    }
-
-    pub fn dims(&self) -> Vec<Dim> {
-        let (width, l) = (self.stack.head_dim, &self.linear);
-        let mut own = vec![
-            (KvHeads, self.kv_heads),
-            (KEY_HEADS, l.key_heads),
-            (VALUE_HEADS, l.value_heads),
-            (KEY_DIM, l.key_dim),
-            (VALUE_DIM, l.value_dim),
-            (WINDOW, l.window),
-            (GDN_HIST, l.window.saturating_sub(1)),
-            (HC, self.hc_count),
-            (HC_RANK, self.hc_rank),
-            (Experts, self.experts),
-            (TopK, self.top_k),
-            (SHARED_FFN, self.shared_ffn),
-        ];
-        if self.rotary < width {
-            own.extend([(ROPE, self.rotary), (NOPE, width - self.rotary)]);
-        }
-        if let Some(p) = self.ple {
-            let hist = p.window.saturating_sub(1) * u64::from(p.dilation);
-            own.extend([(PLE_DIM, p.dim), (PLE_WINDOW, p.window), (PLE_HIST, hist)]);
-        }
-        self.stack.dims(&own)
-    }
-
-    fn partial(&self) -> bool {
-        self.rotary < self.stack.head_dim
-    }
-}
 
 /// Grouped zero-centered RMSNorm over `[..lead, HC, Hidden]`, flattened.
 fn grouped_norm(x: &Tensor, gain: &Vector, lead: &[DimExpr], eps: f32) -> Tensor {
@@ -184,7 +28,7 @@ fn grouped_norm(x: &Tensor, gain: &Vector, lead: &[DimExpr], eps: f32) -> Tensor
     r.add(&r.mul_vector(gain))
 }
 
-/// Low-rank 4-stream hyper-connection with residual injection.
+/// Low-rank multi-stream hyper-connection with residual injection.
 #[derive(Weights)]
 struct HyperConn {
     #[shape(HC * Hidden)]
@@ -198,9 +42,10 @@ struct HyperConn {
 }
 
 impl HyperConn {
-    fn pre(&self, hyper: &Tensor, lead: &[DimExpr], eps: f32) -> [Tensor; 2] {
+    fn pre(&self, hyper: &Tensor, lead: &[DimExpr], hc_count: u64, eps: f32) -> [Tensor; 2] {
+        let inv_hc = (hc_count as f32).recip();
         let hn = grouped_norm(hyper, &self.norm, lead, eps);
-        let down = hn.matmul(&self.down).scale(0.25).act(Act::Silu);
+        let down = hn.matmul(&self.down).scale(inv_hc).act(Act::Silu);
         let mix_w = down.matmul(&self.up).act(Act::Sigmoid);
         let mixed = hn
             .mul(&mix_w)
@@ -208,21 +53,10 @@ impl HyperConn {
             .mean(lead.len() as u32);
         let inj = hn
             .matmul(&self.inject)
-            .scale(0.25)
+            .scale(inv_hc)
             .act(Act::Sigmoid)
             .scale(2.0);
         [mixed, inj]
-    }
-
-    fn post(hyper: &Tensor, y: &Tensor, inj: &Tensor, lead: &[DimExpr]) -> Tensor {
-        let axis = lead.len() as u32;
-        let y_exp = y
-            .reshape(cat(lead, [1u64.into(), Hidden.into()]))
-            .expand(axis, HC);
-        let i_exp = inj
-            .reshape(cat(lead, [HC.into(), 1u64.into()]))
-            .expand(axis + 1, Hidden);
-        hyper.add(&y_exp.mul(&i_exp))
     }
 }
 
@@ -238,9 +72,10 @@ struct FinalMixer {
 }
 
 impl FinalMixer {
-    fn apply(&self, hyper: &Tensor, lead: &[DimExpr], eps: f32) -> Tensor {
+    fn apply(&self, hyper: &Tensor, lead: &[DimExpr], hc_count: u64, eps: f32) -> Tensor {
+        let inv_hc = (hc_count as f32).recip();
         let hn = grouped_norm(hyper, &self.norm, lead, eps);
-        let down = hn.matmul(&self.down).scale(0.25).act(Act::Silu);
+        let down = hn.matmul(&self.down).scale(inv_hc).act(Act::Silu);
         let mix_w = down.matmul(&self.up).act(Act::Sigmoid);
         hn.mul(&mix_w)
             .reshape(cat(lead, [HC.into(), Hidden.into()]))
@@ -303,16 +138,91 @@ impl PleBlock {
     }
 }
 
-/// Applies full GQA attention, whole-sequence or ragged step.
-fn apply_full(
-    f: &Full,
+/// QSA indexer weights for one full-attention layer.
+#[derive(Weights)]
+struct QsaIndexer {
+    #[shape(Hidden, (INDEX_HEADS + 1) * INDEX_DIM)]
+    qk: Linear,
+    #[shape(INDEX_DIM)]
+    q_norm: Vector,
+    #[shape(INDEX_DIM)]
+    k_norm: Vector,
+}
+
+/// Gated GQA attention with optional QSA block indexer.
+struct FullAttn {
+    full: Full,
+    indexer: Option<QsaIndexer>,
+}
+
+/// Rotates the leading `c.rotary` channels of an index query.
+fn rotate_index(t: Tensor, c: &Config, ix: Index, positions: &Tensor) -> Tensor {
+    if c.rotary == 0 {
+        return t;
+    }
+    if c.rotary == ix.head_dim {
+        return t.rope(positions, c.rope_theta, Pairs::Halves);
+    }
+    let last = t.ty().rank() as u32 - 1;
+    let front = t
+        .slice(last, 0u64, ROPE)
+        .rope(positions, c.rope_theta, Pairs::Halves);
+    let back = t.slice(last, ROPE, INDEX_NOPE);
+    front.concat(&back)
+}
+
+/// Selects QSA token indices for each query row.
+fn pick_qsa(
+    ix: &QsaIndexer,
     m: &Model,
     c: &Config,
     h: &Tensor,
     positions: &Tensor,
     lead: &[DimExpr],
-    step: Option<(&Kept, &Kept, &Tensor)>,
+    step: Option<(&Kept, &Tensor)>,
 ) -> Tensor {
+    let cfg = c.qsa.expect("qsa configured");
+    let axis = lead.len() as u32;
+    let q_width = INDEX_HEADS * INDEX_DIM;
+    let qk = h.matmul(&ix.qk);
+    let q_raw = qk
+        .slice(axis, 0u64, q_width.clone())
+        .reshape(cat(lead, [INDEX_HEADS.into(), INDEX_DIM.into()]));
+    let q_idx = rotate_index(norm(&q_raw, &ix.q_norm, c.eps), c, cfg, positions);
+    let k_raw = qk.slice(axis, q_width, INDEX_DIM);
+    let op = Qsa {
+        compress: cfg.compress as u32,
+        budget: cfg.budget as u32,
+        rotary: c.rotary as u32,
+        theta: c.rope_theta,
+        eps: c.eps,
+        ragged: false,
+    };
+    let kn = ix.k_norm.stored();
+    match step {
+        Some((idx_kept, slots)) => {
+            let k_all = k_raw.append(idx_kept, [slots, positions]);
+            m.qsa_rows(op, [&q_idx, &k_all, kn], [slots, positions])
+        }
+        None => m.qsa(op, [&q_idx, &k_raw, kn]),
+    }
+}
+
+/// Applies full or QSA GQA attention, whole-sequence or ragged step.
+fn apply_full(
+    a: &FullAttn,
+    m: &Model,
+    c: &Config,
+    h: &Tensor,
+    positions: &Tensor,
+    lead: &[DimExpr],
+    step: Option<(&Kept, &Kept, Option<&Kept>, &Tensor)>,
+) -> Tensor {
+    let f = &a.full;
+    let picked = a.indexer.as_ref().map(|ix| {
+        let idx_step = step.map(|(_, _, ik, sl)| (ik.expect("qsa index cache"), sl));
+        pick_qsa(ix, m, c, h, positions, lead, idx_step)
+    });
     let shape = [Heads.into(), KvHeads.into(), HeadDim.into()];
     let mut heads =
         Attend::new(&f.o, lead.to_vec(), shape).rotary(positions, c.rope_theta, Pairs::Halves);
@@ -332,52 +242,27 @@ fn apply_full(
     let (q, k) = (heads.rotate(q), heads.rotate(k));
     let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
     let out = match step {
-        Some((k_kept, v_kept, slots)) => {
+        Some((k_kept, v_kept, _, slots)) => {
             let k = k.append(k_kept, [slots, positions]);
             let v = v.append(v_kept, [slots, positions]);
-            m.attend_rows(Mask::Causal, scale, [&q, &k, &v], [slots, positions], None)
+            m.attend_rows(
+                Mask::Causal,
+                scale,
+                [&q, &k, &v],
+                [slots, positions],
+                picked.as_ref(),
+            )
         }
-        None => m.attend(Mask::Causal, scale, [&q, &k, &v], None),
+        None => m.attend(Mask::Causal, scale, [&q, &k, &v], picked.as_ref()),
     };
     heads.merge(out.mul(&gate))
 }
 
-/// GDN weights with separate `q`, `k`, `v` projections.
-#[derive(Weights)]
-struct GdnWeights {
-    #[shape(Hidden, KEY_HEADS * KEY_DIM)]
-    q: Linear,
-    #[shape(Hidden, KEY_HEADS * KEY_DIM)]
-    k: Linear,
-    #[shape(Hidden, VALUE_HEADS * VALUE_DIM)]
-    v: Linear,
-    #[shape(Hidden, VALUE_HEADS * VALUE_DIM)]
-    z: Linear,
-    #[shape(Hidden, VALUE_HEADS)]
-    b: Linear,
-    #[shape(Hidden, VALUE_HEADS)]
-    a: Linear,
-    #[shape(KEY_HEADS * KEY_DIM, WINDOW)]
-    conv_q: Taps,
-    #[shape(KEY_HEADS * KEY_DIM, WINDOW)]
-    conv_k: Taps,
-    #[shape(VALUE_HEADS * VALUE_DIM, WINDOW)]
-    conv_v: Taps,
-    #[shape(VALUE_HEADS)]
-    dt_bias: Vector,
-    #[shape(VALUE_HEADS)]
-    a_log: Vector,
-    #[shape(VALUE_DIM)]
-    norm: Norm,
-    #[shape(VALUE_HEADS * VALUE_DIM, Hidden)]
-    out: Linear,
-}
-
 type GdnStep<'a> = (&'a Kept, &'a Kept, &'a Kept, &'a Kept, [&'a Tensor; 2]);
 
-/// Applies GDN with sigmoid output gate, whole or ragged step.
+/// Applies GDN with configured output gate, whole or ragged step.
 fn apply_gdn(
-    d: &GdnWeights,
+    d: &DeltaNet,
     m: &Model,
     c: &Config,
     h: &Tensor,
@@ -422,7 +307,7 @@ fn apply_gdn(
     let z = h
         .matmul(&d.z)
         .reshape(cat(lead, [VALUE_HEADS.into(), VALUE_DIM.into()]));
-    let gated = out.rms_norm(&d.norm, c.eps).mul(&z.act(Act::Sigmoid));
+    let gated = out.rms_norm(&d.norm, c.eps).mul(&z.act(c.gate_act));
     gated.reshape(cat(lead, [values])).matmul(&d.out)
 }
 
@@ -456,14 +341,37 @@ fn route(router: &Linear, h: &Tensor) -> [Tensor; 2] {
     [ids, gates]
 }
 
-/// A layer's routed MoE block.
+/// A layer's feed-forward block (dense MLP or routed MoE).
 pub trait Routed: Weights {
+    /// Weight path segment under each layer.
+    const FIELD: &'static str;
+    /// Composite region kind for this block.
+    const KIND: Composite;
+
     /// The block's output, recording calibration taps in `taps`.
     fn apply_calib(&self, m: &Model, h: &Tensor, taps: &CalibTaps) -> Tensor;
 
     /// Rotates a tap into this layer's input gauge, when present.
     fn tap_gauge(&self, h: &Tensor) -> Tensor {
         h.clone()
+    }
+}
+
+/// Dense SwiGLU feed-forward block.
+#[derive(Weights)]
+pub struct DenseMlp {
+    #[flatten]
+    pub mlp: Swiglu,
+}
+
+impl Routed for DenseMlp {
+    const FIELD: &'static str = "mlp";
+    const KIND: Composite = Composite::Mlp;
+
+    fn apply_calib(&self, _: &Model, h: &Tensor, taps: &CalibTaps) -> Tensor {
+        let [out, inner] = self.mlp.eval_tapped(h);
+        taps.note(CalibTap::DenseDownIn, &inner);
+        out
     }
 }
 
@@ -481,6 +389,9 @@ pub type Moe = MoeOf<PlainExperts>;
 pub type RotatedMoe = MoeOf<CodedExperts>;
 
 impl<E: ExpertSet> Routed for MoeOf<E> {
+    const FIELD: &'static str = "moe";
+    const KIND: Composite = Composite::Moe;
+
     fn apply_calib(&self, m: &Model, h: &Tensor, taps: &CalibTaps) -> Tensor {
         let picks = route(&self.router, h);
         let shared = || self.shared.apply_tapped(h);
@@ -493,8 +404,8 @@ impl<E: ExpertSet> Routed for MoeOf<E> {
 }
 
 enum Mixer {
-    Linear(Box<GdnWeights>),
-    Full(Box<Full>),
+    Linear(Box<DeltaNet>),
+    Full(Box<FullAttn>),
 }
 
 struct Layer<R: Routed> {
@@ -502,7 +413,7 @@ struct Layer<R: Routed> {
     attn_hc: HyperConn,
     mixer: Mixer,
     mlp_hc: HyperConn,
-    moe: R,
+    ffn: R,
 }
 
 struct Qwen4Exp<R: Routed> {
@@ -526,16 +437,22 @@ impl<R: Routed> Qwen4Exp<R> {
             let attn_hc = part(m, &mut path, "attn_hc", &[]);
             let mixer = match kind {
                 Mixing::Linear => Mixer::Linear(Box::new(part(m, &mut path, "linear", &[]))),
-                Mixing::Full => Mixer::Full(Box::new(part(m, &mut path, "attn", &[]))),
+                Mixing::Full => {
+                    path.push(PathSeg::Field("attn".into()));
+                    let full = Full::declare(m, &mut path, &[]);
+                    let indexer = c.qsa.map(|_| part(m, &mut path, "indexer", &[]));
+                    path.pop();
+                    Mixer::Full(Box::new(FullAttn { full, indexer }))
+                }
             };
             let mlp_hc = part(m, &mut path, "mlp_hc", &[]);
-            let moe = part(m, &mut path, "moe", &[]);
+            let ffn = part(m, &mut path, R::FIELD, &[]);
             layers.push(Layer {
                 ple,
                 attn_hc,
                 mixer,
                 mlp_hc,
-                moe,
+                ffn,
             });
         }
         let final_hc = part(m, &mut Vec::new(), "final_hc", &[]);
@@ -559,6 +476,7 @@ enum LayerCache {
     Full {
         k: Kept,
         v: Kept,
+        index: Option<Kept>,
     },
 }
 
@@ -601,7 +519,7 @@ fn run<R: Routed>(
                         step.and_then(|s| s.ple.as_ref().map(|k| (k, [s.slots, positions])));
                     h_in = ple.apply(c, &h_in, ple_emb, &lead, ple_step);
                 }
-                let [mixed, inj] = l.attn_hc.pre(&h_in, &lead, c.eps);
+                let [mixed, inj] = l.attn_hc.pre(&h_in, &lead, c.hc_count, c.eps);
                 let [attn_out] = m.composite(Composite::Attention, || {
                     let out = match (&l.mixer, step.map(|s| (&s.layers[i], s.slots))) {
                         (
@@ -624,8 +542,16 @@ fn run<R: Routed>(
                             Some((conv_q, conv_k, conv_v, state, [sl, positions])),
                         ),
                         (Mixer::Linear(net), None) => apply_gdn(net, m, c, &mixed, &lead, None),
-                        (Mixer::Full(attn), Some((LayerCache::Full { k, v }, sl))) => {
-                            apply_full(attn, m, c, &mixed, positions, &lead, Some((k, v, sl)))
+                        (Mixer::Full(attn), Some((LayerCache::Full { k, v, index }, sl))) => {
+                            apply_full(
+                                attn,
+                                m,
+                                c,
+                                &mixed,
+                                positions,
+                                &lead,
+                                Some((k, v, index.as_ref(), sl)),
+                            )
                         }
                         (Mixer::Full(attn), None) => {
                             apply_full(attn, m, c, &mixed, positions, &lead, None)
@@ -634,12 +560,11 @@ fn run<R: Routed>(
                     };
                     [out]
                 });
-                let mid = HyperConn::post(&h_in, &attn_out, &inj, &lead);
-                let [mlp_in, mlp_inj] = l.mlp_hc.pre(&mid, &lead, c.eps);
+                let mid = hc_post(&h_in, &attn_out, &inj, &lead, HC);
+                let [mlp_in, mlp_inj] = l.mlp_hc.pre(&mid, &lead, c.hc_count, c.eps);
                 calib.note(CalibTap::MlpIn, &mlp_in);
-                let [mlp_out] =
-                    m.composite(Composite::Moe, || [l.moe.apply_calib(m, &mlp_in, calib)]);
-                [HyperConn::post(&mid, &mlp_out, &mlp_inj, &lead)]
+                let [mlp_out] = m.composite(R::KIND, || [l.ffn.apply_calib(m, &mlp_in, calib)]);
+                [hc_post(&mid, &mlp_out, &mlp_inj, &lead, HC)]
             });
             hyper = next;
             if !taps.is_empty() {
@@ -649,11 +574,11 @@ fn run<R: Routed>(
                     sink.record(plain_id, &hyper.mean(axis));
                 }
                 if taps.contains(&gauge_id) {
-                    sink.record(gauge_id, &l.moe.tap_gauge(&hyper.mean(axis)));
+                    sink.record(gauge_id, &l.ffn.tap_gauge(&hyper.mean(axis)));
                 }
             }
         }
-        let h = w.final_hc.apply(&hyper, &lead, c.eps);
+        let h = w.final_hc.apply(&hyper, &lead, c.hc_count, c.eps);
         let logits = h.unembed(w.head.as_ref().unwrap_or(&w.embed));
         (logits, sink.join())
     };
@@ -784,6 +709,9 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
                     rows([KvHeads.into(), HeadDim.into()]),
                     DType::F32,
                 )),
+                index: c
+                    .qsa
+                    .map(|_| m.kept(TensorType::new(rows([INDEX_DIM.into()]), DType::F32))),
             },
         });
     }
@@ -804,3 +732,10 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
     );
     pick(&m, &logits, allowed.as_ref(), taps.as_ref())
 }
+
+crate::preset::traced!(
+    "qwen4_dense",
+    Config::dense_tiny,
+    Config::qwen4_27b,
+    [DenseMlp]
+);

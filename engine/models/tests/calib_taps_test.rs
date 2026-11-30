@@ -143,6 +143,8 @@ fn qwen4_calib_taps() {
             window: 4,
         },
         layers: vec![qwen35::Mixing::Linear, qwen35::Mixing::Full],
+        gate_act: tessera_graph::Act::Sigmoid,
+        qsa: None,
         ple: None,
         eos_token: 0,
         tied: false,

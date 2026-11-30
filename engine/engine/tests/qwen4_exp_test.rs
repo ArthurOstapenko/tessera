@@ -1,7 +1,7 @@
 //! End-to-end parity between qwen4_exp forward and ragged stepper.
 
 use tessera_engine::comm::Sockets;
-use tessera_engine::qwen4_exp::{Config, Moe, program, stepper};
+use tessera_engine::qwen4_exp::{Config, DenseMlp, Moe, program, stepper};
 use tessera_engine::testing::{
     collect_ids, float_weights, host_settings, loopback_links, open_ranked_target, open_target,
     ple_table, req, row, two_place,
@@ -351,5 +351,80 @@ fn commit_rows_multi() {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(diff < 1e-5, "recurrent state diff {diff}");
+    }
+}
+
+/// Dense Qwen4 with QSA matches whole-sequence forward across chunked steps.
+#[test]
+fn dense_qsa_matches_forward() {
+    let c = Config::dense_tiny();
+    let fwd = program::<DenseMlp>(&c);
+    let step = stepper::<DenseMlp>(&c);
+    let w = weights(&fwd, &mut Noise(11));
+
+    let seq0 = [1u32, 17, 5, 22, 7, 41, 9, 6, 33, 2, 58];
+    let seq1 = [4u32, 0, 11, 53, 2, 19, 6, 31, 5, 47, 10];
+    let ctx = seq0.len();
+
+    let mut toks = Vec::new();
+    toks.extend_from_slice(&seq0);
+    toks.extend_from_slice(&seq1);
+    let pos: Vec<u32> = (0..2).flat_map(|_| 0..ctx as u32).collect();
+    let fwd_out = tessera_interp::run(
+        &fwd,
+        &w,
+        0,
+        &[
+            Tensor::u32(vec![2, ctx], toks),
+            Tensor::u32(vec![2, ctx], pos),
+        ],
+    )
+    .unwrap();
+    let ref_logits = fwd_out[0].floats().unwrap();
+    let vocab = c.stack.vocab as usize;
+    let argmax = |s: usize, t: usize| -> u32 {
+        let row = &ref_logits[(s * ctx + t) * vocab..(s * ctx + t + 1) * vocab];
+        row.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32
+    };
+
+    for settings in runs() {
+        let mut engine = open_target(&step, &w, 16, &settings);
+
+        let mut chunk1 = Vec::new();
+        push_rows(&mut chunk1, 0, &seq0, 0..5);
+        push_rows(&mut chunk1, 1, &seq1, 0..3);
+        let out1 = engine.step(&chunk1).unwrap();
+        for (t, &got) in out1[..5].iter().enumerate() {
+            assert_eq!(got, argmax(0, t), "slot 0 chunk1 pos {t}");
+        }
+        for (t, &got) in out1[5..8].iter().enumerate() {
+            assert_eq!(got, argmax(1, t), "slot 1 chunk1 pos {t}");
+        }
+
+        let mut chunk2 = Vec::new();
+        push_rows(&mut chunk2, 0, &seq0, 5..9);
+        push_rows(&mut chunk2, 1, &seq1, 3..ctx);
+        let out2 = engine.step(&chunk2).unwrap();
+        for (i, &got) in out2[..4].iter().enumerate() {
+            assert_eq!(got, argmax(0, 5 + i), "slot 0 chunk2 pos {}", 5 + i);
+        }
+        for (i, &got) in out2[4..].iter().enumerate() {
+            assert_eq!(got, argmax(1, 3 + i), "slot 1 chunk2 pos {}", 3 + i);
+        }
+
+        for (i, &token) in seq0[9..ctx].iter().enumerate() {
+            let t = 9 + i;
+            let got = engine.step(&[row(0, token, t as u32)]).unwrap();
+            assert_eq!(got[0], argmax(0, t), "slot 0 decode pos {t}");
+        }
+
+        let mut reset_rows = Vec::new();
+        push_rows(&mut reset_rows, 0, &seq0, 0..ctx);
+        let got_reset = engine.last(&reset_rows).unwrap();
+        assert_eq!(got_reset[0], argmax(0, ctx - 1), "slot 0 reset parity");
     }
 }

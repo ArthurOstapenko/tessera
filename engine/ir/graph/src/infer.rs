@@ -4,7 +4,7 @@ mod attend;
 mod rows;
 
 use crate::dims::{Dim, DimExpr, DimName, Poly, Shape};
-use crate::node::{Graph, GroupIndex, Op, View};
+use crate::node::{Graph, GroupIndex, Op, Qsa, View};
 use crate::select;
 use crate::types::{DType, Outer, Placement, TensorType};
 use attend::{attend, heads_fit};
@@ -157,6 +157,7 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
             }
         }
         Op::GroupIndex(gi) => group_index(g, *gi, args),
+        Op::Qsa(q) => qsa(&g.dims, q, args),
         Op::Row(r) => row(&g.dims, &r.0, args),
         Op::Mask(_) => select::mask(args[0]),
         Op::Append(i) => {
@@ -436,6 +437,87 @@ fn delta_rows(dims: &[Dim], kept: &TensorType, a: &[&TensorType]) -> Result<Tens
     delta_gates(dims, v, &a[3..5], 2)?;
     row_ids(dims, &v.shape, a[5], a[6])?;
     Ok(v.clone())
+}
+
+/// Block-compressed sparse attention indexer.
+fn qsa(dims: &[Dim], op: &Qsa, a: &[&TensorType]) -> Result<TensorType, TypeError> {
+    need(op.compress >= 1, ErrorKind::Value, || {
+        format!("qsa compress is {}", op.compress)
+    })?;
+    need(
+        op.budget >= op.compress && op.budget.is_multiple_of(op.compress),
+        ErrorKind::Value,
+        || format!("qsa budget {} must divide by {}", op.budget, op.compress),
+    )?;
+    need(op.rotary.is_multiple_of(2), ErrorKind::Value, || {
+        format!("qsa rotary {} must be even", op.rotary)
+    })?;
+    need(
+        op.theta.is_finite() && op.theta > 0.0,
+        ErrorKind::Value,
+        || format!("qsa rope base is {}", op.theta),
+    )?;
+    need(
+        op.eps.is_finite() && op.eps >= 0.0,
+        ErrorKind::Value,
+        || format!("qsa norm epsilon is {}", op.eps),
+    )?;
+    let (qi, kr, kn) = (a[0], a[1], a[2]);
+    let lead = if op.ragged {
+        let fits = qi.rank() == 3
+            && kr.rank() == 3
+            && kn.rank() == 1
+            && same(dims, &qi.shape.0[2], &kr.shape.0[2])?
+            && same(dims, &qi.shape.0[2], &kn.shape.0[0])?;
+        need(fits, ErrorKind::Shape, || {
+            format!(
+                "ragged qsa takes q [Rows, H, D], k [Seqs, Context, D], norm [D], got {}, {}, {}",
+                qi.shape, kr.shape, kn.shape
+            )
+        })?;
+        row_ids(dims, &qi.shape, a[3], a[4])?;
+        1
+    } else {
+        let fits = qi.rank() == 4
+            && kr.rank() == 3
+            && kn.rank() == 1
+            && same_shape(dims, &front(&qi.shape, 2), &front(&kr.shape, 2))?
+            && same(dims, &qi.shape.0[3], &kr.shape.0[2])?
+            && same(dims, &qi.shape.0[3], &kn.shape.0[0])?;
+        need(fits, ErrorKind::Shape, || {
+            format!(
+                "qsa takes q [Seqs, Context, H, D], k [Seqs, Context, D], norm [D], got {}, {}, {}",
+                qi.shape, kr.shape, kn.shape
+            )
+        })?;
+        2
+    };
+    if let Some(dim) = poly(dims, &kn.shape.0[0])?.as_const() {
+        need(u64::from(op.rotary) <= dim, ErrorKind::Value, || {
+            format!("qsa rotary {} exceeds head dim {dim}", op.rotary)
+        })?;
+    }
+    need(
+        qi.dtype.is_float() && qi.dtype == kr.dtype && kr.dtype == kn.dtype,
+        ErrorKind::DType,
+        || "qsa needs matching floats".into(),
+    )?;
+    let whole = [qi, kr, kn]
+        .iter()
+        .all(|t| t.placement == Placement::Replicated);
+    need(whole, ErrorKind::Placement, || {
+        format!(
+            "qsa takes whole tensors, got {:?}, {:?}, {:?}",
+            qi.placement, kr.placement, kn.placement
+        )
+    })?;
+    let mut shape = qi.shape.0[..lead].to_vec();
+    shape.push(DimExpr::Const(op.picks()));
+    Ok(TensorType {
+        shape: Shape(shape),
+        dtype: DType::U32,
+        placement: Placement::Replicated,
+    })
 }
 
 fn delta_gates(

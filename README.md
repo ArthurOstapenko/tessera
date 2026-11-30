@@ -77,7 +77,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `qwen35` | `qwen3_5`, `qwen3_5_text` | `Qwen3_5ForConditionalGeneration` |
 | `qwen3_moe` | `qwen3_moe` |  |
 | `qwen3_vl` | `qwen3_vl` |  |
-| `qwen4_exp` | `qwen4_exp` | `Qwen4ExpForConditionalGeneration` |
+| `qwen4_exp` | `qwen4_exp`, `qwen4_exp_text`, `qwen4`, `qwen4_text` | `Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM`, `Qwen4ForConditionalGeneration`, `Qwen4ForCausalLM` |
 | `vae` |  | `AutoencoderKLFlux2` |
 | `spacy` | a spaCy pipeline folder, for `task tag` | |
 

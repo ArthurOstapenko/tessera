@@ -12,5 +12,6 @@ mod qwen2;
 mod qwen3;
 mod qwen35;
 mod qwen3_vl;
+mod qwen4_dense;
 mod smollm2;
 mod tagger;

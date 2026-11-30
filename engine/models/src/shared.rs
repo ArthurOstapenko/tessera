@@ -637,3 +637,21 @@ impl ExpertSet for CodedExperts {
         h.mul_vector(&self.signs_in).hadamard(ROTATION)
     }
 }
+
+/// Injects residual `y` weighted by `weight` into `hyper`.
+pub(crate) fn hc_post(
+    hyper: &Tensor,
+    y: &Tensor,
+    weight: &Tensor,
+    lead: &[DimExpr],
+    hc: DimName,
+) -> Tensor {
+    let axis = lead.len() as u32;
+    let y_exp = y
+        .reshape(cat(lead, [1u64.into(), Hidden.into()]))
+        .expand(axis, hc);
+    let w_exp = weight
+        .reshape(cat(lead, [hc.into(), 1u64.into()]))
+        .expand(axis + 1, Hidden);
+    hyper.add(&y_exp.mul(&w_exp))
+}

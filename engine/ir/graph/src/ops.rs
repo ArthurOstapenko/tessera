@@ -1,7 +1,7 @@
 //! Ops: one table row each, with their facts.
 
 use crate::dims::{DimExpr, Shape};
-use crate::node::{Attend, Conv, Delta, GroupIndex, Mask, Row, Select, View};
+use crate::node::{Attend, Conv, Delta, GroupIndex, Mask, Qsa, Row, Select, View};
 use crate::stages::{Pin, Stage};
 use crate::types::DType;
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,8 @@ ops! {
         state: d.state,
         pin: Pin::Attention,
     }
+    /// Block-compressed sparse attention indexer.
+    Qsa(q: Qsa) => { args: q.arity(), reduces: true }
     /// Each channel sums its last `K` rows, weighted by taps.
     Conv(c: Conv) => { args: 2 + 2 * usize::from(c.state.is_some()), state: c.state }
     /// Compressed group DSA indexer returning candidate token indices.
@@ -155,6 +157,7 @@ impl Op {
             | Op::Matmul
             | Op::Attend(_)
             | Op::Delta(_)
+            | Op::Qsa(_)
             | Op::Conv(_)
             | Op::Mask(_)
             | Op::Append(_)

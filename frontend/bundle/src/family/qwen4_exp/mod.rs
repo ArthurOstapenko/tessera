@@ -1,4 +1,4 @@
-//! Qwen3.8-Flash-Next (`qwen4_exp`) directory loading, rules and PLE config.
+//! Qwen4 (`qwen4` / `qwen4_exp`) directory loading, rules and PLE config.
 
 #[cfg(test)]
 mod qwen4_exp_test;
@@ -14,33 +14,58 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_checkpoint::{Error as CpError, Offer, Shards, Slice, Stored};
 use tessera_engine::Filed;
-use tessera_engine::qwen4_exp::{Config, Moe, RotatedMoe, program, stepper};
+use tessera_engine::qwen4_exp::{Config, DenseMlp, Moe, RotatedMoe, program, stepper};
 use tessera_engine::qwen35::Mixing;
 use tessera_engine::{PleConfig, PleRowFormat, PleTable};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Read<T> = std::result::Result<T, CpError>;
 
-const CLASS: &str = "Qwen4ExpForConditionalGeneration";
 const LM: &str = "model.language_model";
+const PLAIN: &str = "model";
 
-fn step(_: &Arch, ask: &Ask) -> Result<Built> {
+/// Picks `model.language_model` for multimodal checkpoints, else `model`.
+pub(crate) fn prefix_of(slices: &[Slice]) -> &'static str {
+    if slices
+        .iter()
+        .any(|s| s.name.starts_with("model.language_model."))
+    {
+        LM
+    } else {
+        PLAIN
+    }
+}
+
+fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let cfg = parse_config(ask.json, ask.sizes)?;
     let offer = SplitQkvOffer::wrap(crate::offer(ask.dir, ask.manifest)?, &cfg);
-    streamed(
-        offer,
-        ask,
-        true,
-        cfg,
-        |c| &mut c.stack,
-        rules,
-        [
+    let prefix = prefix_of(&offer.slices());
+    let make = |c: &Config, rotated: bool| rules_with(c, rotated, prefix);
+    if cfg.is_dense() {
+        let traces = [
+            program::<DenseMlp>,
+            stepper::<DenseMlp>,
+            program::<DenseMlp>,
+            stepper::<DenseMlp>,
+        ];
+        streamed(offer, ask, is_step, cfg, |c| &mut c.stack, make, traces)
+    } else {
+        let traces = [
             program::<Moe>,
             stepper::<Moe>,
             program::<RotatedMoe>,
             stepper::<RotatedMoe>,
-        ],
-    )
+        ];
+        streamed(offer, ask, is_step, cfg, |c| &mut c.stack, make, traces)
+    }
+}
+
+fn step(_: &Arch, ask: &Ask) -> Result<Built> {
+    build(ask, true)
+}
+
+fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
+    build(ask, false)
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
@@ -48,34 +73,64 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let layers = cfg.stack.layers;
     let keys = (cfg.linear.key_heads * cfg.linear.key_dim) as usize;
     let values = (cfg.linear.value_heads * cfg.linear.value_dim) as usize;
-    from_opened(
-        cut,
-        cfg,
-        layers,
-        rules,
-        [stepper::<Moe>, stepper::<RotatedMoe>],
-        move |dir, manifest| {
-            Ok(SplitQkvOffer::wrap_sizes(
-                crate::offer(dir, manifest)?,
-                keys,
-                values,
-            ))
-        },
-    )
+    let probe = crate::offer(&cut.dir, cut.manifest)?;
+    let prefix = prefix_of(&probe.slices());
+    let make = move |c: &Config, rotated: bool| rules_with(c, rotated, prefix);
+    let open = move |dir: &Path, manifest: Option<&str>| {
+        Ok(SplitQkvOffer::wrap_sizes(
+            crate::offer(dir, manifest)?,
+            keys,
+            values,
+        ))
+    };
+    if cfg.is_dense() {
+        from_opened(
+            cut,
+            cfg,
+            layers,
+            make,
+            [stepper::<DenseMlp>, stepper::<DenseMlp>],
+            open,
+        )
+    } else {
+        from_opened(
+            cut,
+            cfg,
+            layers,
+            make,
+            [stepper::<Moe>, stepper::<RotatedMoe>],
+            open,
+        )
+    }
 }
 
 arch!(
     "qwen4_exp",
-    [Spot::Type("qwen4_exp"), Spot::Class(CLASS)],
+    [
+        Spot::Type("qwen4_exp"),
+        Spot::Type("qwen4_exp_text"),
+        Spot::Type("qwen4"),
+        Spot::Type("qwen4_text"),
+        Spot::Class("Qwen4ExpForConditionalGeneration"),
+        Spot::Class("Qwen4ExpForCausalLM"),
+        Spot::Class("Qwen4ForConditionalGeneration"),
+        Spot::Class("Qwen4ForCausalLM"),
+    ],
     step: step,
+    forward: forward,
     part: part,
     ple: ple,
 );
 
-/// Maps every `qwen4_exp` weight path to its HF tensor stem.
+/// Maps Qwen4 weight paths to multimodal HF stems.
 pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
+    rules_with(c, rotated, LM)
+}
+
+/// Maps Qwen4 weight paths under prefix `lm`.
+pub fn rules_with(c: &Config, rotated: bool, lm: &str) -> Vec<Rule> {
     let mut rules = Vec::new();
-    rules.push(("embed".into(), format!("{LM}.embed_tokens")));
+    rules.push(("embed".into(), format!("{lm}.embed_tokens")));
     rules.push(("head".into(), "lm_head".into()));
     for (f, s) in [
         ("norm", "hc_norm"),
@@ -84,11 +139,11 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
     ] {
         rules.push((
             format!("final_hc.{f}"),
-            format!("{LM}.hyper_connection_mixer.{s}"),
+            format!("{lm}.hyper_connection_mixer.{s}"),
         ));
     }
     for (i, kind) in c.layers.iter().enumerate() {
-        let at = format!("{LM}.layers.{i}");
+        let at = format!("{lm}.layers.{i}");
         if c.ple.is_some_and(|p| p.layer == i as u64) {
             for (f, s) in [
                 ("key_proj", "key_proj"),
@@ -151,20 +206,42 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
                         format!("{at}.self_attn.{s}"),
                     ));
                 }
+                if c.qsa.is_some() {
+                    for (f, s) in [
+                        ("qk", "index_qk_proj"),
+                        ("q_norm", "q_layernorm"),
+                        ("k_norm", "k_layernorm"),
+                    ] {
+                        rules.push((
+                            format!("layers.{i}.attn.indexer.{f}"),
+                            format!("{at}.self_attn.indexer.{s}"),
+                        ));
+                    }
+                }
             }
         }
-        let mp = format!("layers.{i}.moe");
-        rules.push((format!("{mp}.router"), format!("{at}.mlp.gate")));
-        rules.push((
-            format!("{mp}.shared.scale"),
-            format!("{at}.mlp.shared_expert_gate"),
-        ));
-        push_routed_mlp(
-            &mut rules,
-            (&format!("{mp}.shared"), &format!("{at}.mlp.shared_expert")),
-            (&mp, "", &format!("{at}.mlp.experts")),
-            rotated,
-        );
+        if c.is_dense() {
+            for (f, s) in [
+                ("gate", "gate_proj"),
+                ("up", "up_proj"),
+                ("down", "down_proj"),
+            ] {
+                rules.push((format!("layers.{i}.mlp.{f}"), format!("{at}.mlp.{s}")));
+            }
+        } else {
+            let mp = format!("layers.{i}.moe");
+            rules.push((format!("{mp}.router"), format!("{at}.mlp.gate")));
+            rules.push((
+                format!("{mp}.shared.scale"),
+                format!("{at}.mlp.shared_expert_gate"),
+            ));
+            push_routed_mlp(
+                &mut rules,
+                (&format!("{mp}.shared"), &format!("{at}.mlp.shared_expert")),
+                (&mp, "", &format!("{at}.mlp.experts")),
+                rotated,
+            );
+        }
     }
     rules
 }
@@ -457,8 +534,11 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
         return Ok(None);
     };
     let heads = ple.heads as usize;
-    let base = format!("{LM}.layers.{}.ple.ple_embedding", ple.layer);
-    let (path, data_offset, fp8_scale, row_dim) = ple_table(ask.dir, ple, &base)?;
+    let tail = format!("layers.{}.ple.ple_embedding", ple.layer);
+    let lm_base = format!("{LM}.{tail}");
+    let plain_base = format!("{PLAIN}.{tail}");
+    let (path, data_offset, fp8_scale, row_dim) =
+        ple_table(ask.dir, ple, &lm_base).or_else(|_| ple_table(ask.dir, ple, &plain_base))?;
     if row_dim * heads != ple.dim as usize {
         let dim = ple.dim;
         return Err(format!("PLE rows of {row_dim} over {heads} heads do not make {dim}").into());
@@ -467,7 +547,9 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
         return Err("PLE hash parameters need the open release".into());
     };
     let read = |field: &str, want: usize| -> Result<Vec<i64>> {
-        let v = release.i64s(&format!("{base}.{field}"))?;
+        let v = release
+            .i64s(&format!("{lm_base}.{field}"))
+            .or_else(|_| release.i64s(&format!("{plain_base}.{field}")))?;
         if v.len() != want {
             return Err(format!("{field} has {} values, want {want}", v.len()).into());
         }

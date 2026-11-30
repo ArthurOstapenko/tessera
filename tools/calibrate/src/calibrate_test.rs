@@ -75,6 +75,7 @@ fn grid_reaches_rules() {
         "fast_group_index",
         "group_index",
         "cpu_group_index",
+        "qsa",
         "fast_top_k",
         "picked_trellis",
         "picked_trellis_prefill",

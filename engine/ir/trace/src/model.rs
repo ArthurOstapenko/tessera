@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_graph::{
     Attend, Composite, Delta, Dim, DimName, Entry, EntryKind, Graph, GroupIndex, Mask, Node,
-    NodeId, Numerics, Op, Output, PathSeg, Port, Region, Role, Select, Size, TensorType, Weight,
-    infer, verify,
+    NodeId, Numerics, Op, Output, PathSeg, Port, Qsa, Region, Role, Select, Size, TensorType,
+    Weight, infer, verify,
 };
 
 /// Shared by every tensor the description creates.
@@ -290,6 +290,23 @@ impl Model {
                 inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], slots, positions,
             ],
         )
+    }
+
+    /// Block-compressed sparse attention indexer for whole sequences.
+    pub fn qsa(&self, mut qsa: Qsa, [q, k, k_norm]: [&Tensor; 3]) -> Tensor {
+        qsa.ragged = false;
+        push(&self.g, Op::Qsa(qsa), &[q, k, k_norm])
+    }
+
+    /// Block-compressed sparse attention indexer for ragged rows.
+    pub fn qsa_rows(
+        &self,
+        mut qsa: Qsa,
+        [q, k, k_norm]: [&Tensor; 3],
+        [slots, positions]: [&Tensor; 2],
+    ) -> Tensor {
+        qsa.ragged = true;
+        push(&self.g, Op::Qsa(qsa), &[q, k, k_norm, slots, positions])
     }
 
     /// Marks the nodes `body` traces as one composite region.
