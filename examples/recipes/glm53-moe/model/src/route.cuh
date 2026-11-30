@@ -22,6 +22,7 @@ static __device__ inline u32 route_key_bits(float f) {
 #endif
 
 // One warp's picks and gates for 256 experts in registers.
+template <bool CACHED = false>
 static __device__ void route_256(
     const float* scores, const float* bias, u32 row, u32 rows, u32 rks, bool fused, u16* ids,
     float* gates) {
@@ -32,7 +33,8 @@ static __device__ void route_256(
     float4 t0 = make_float4(0.f, 0.f, 0.f, 0.f), t1 = t0;
     for (u32 sp = 0u; sp < rks; sp++) {
       const float* base = scores + (u64)sp * re + (u64)row * 256ull;
-      float4 v0 = prim::load_fresh4(base + e0), v1 = prim::load_fresh4(base + e0 + 128u);
+      float4 v0 = CACHED ? *reinterpret_cast<const float4*>(base + e0) : prim::load_fresh4(base + e0);
+      float4 v1 = CACHED ? *reinterpret_cast<const float4*>(base + e0 + 128u) : prim::load_fresh4(base + e0 + 128u);
       t0.x += v0.x; t0.y += v0.y; t0.z += v0.z; t0.w += v0.w;
       t1.x += v1.x; t1.y += v1.y; t1.z += v1.z; t1.w += v1.w;
     }
@@ -41,8 +43,8 @@ static __device__ void route_256(
     raw[4] = t1.x; raw[5] = t1.y; raw[6] = t1.z; raw[7] = t1.w;
   } else {
     const float* base = scores + (u64)row * 256ull;
-    float4 v0 = (rks == 1u) ? prim::load_fresh4(base + e0) : *reinterpret_cast<const float4*>(base + e0);
-    float4 v1 = (rks == 1u) ? prim::load_fresh4(base + e0 + 128u) : *reinterpret_cast<const float4*>(base + e0 + 128u);
+    float4 v0 = (!CACHED && rks == 1u) ? prim::load_fresh4(base + e0) : *reinterpret_cast<const float4*>(base + e0);
+    float4 v1 = (!CACHED && rks == 1u) ? prim::load_fresh4(base + e0 + 128u) : *reinterpret_cast<const float4*>(base + e0 + 128u);
     raw[0] = v0.x; raw[1] = v0.y; raw[2] = v0.z; raw[3] = v0.w;
     raw[4] = v1.x; raw[5] = v1.y; raw[6] = v1.z; raw[7] = v1.w;
   }
@@ -103,8 +105,12 @@ struct PlanSmemT { u16 ids[8][PICKS], slot_of[CHUNK]; float gates[8][PICKS]; u32
 using PlanSmem = PlanSmemT<128u, ROW_WORDS>;
 using SmallPlanSmem = PlanSmemT<256u, 1u>;
 using MidPlanSmem = PlanSmemT<256u, 2u>;
+#ifndef ROUTE_TC_BF16_RM
+#define ROUTE_TC_BF16_RM 32u
+#endif
 struct RouteTcSmem { u32 sxh[4][16][36], sxl[4][16][36]; union { struct { u32 h[8][8][36], l[8][8][36]; } sw; float4 red[4][2][32]; } u; };
-struct RouteTcBf16K { u32 sxh[32][34], sxl[32][34], sw[32][36]; };
+template <u32 RM> struct RouteTcBf16KT { u32 sxh[RM][34], sxl[RM][34], sw[32][36]; };
+using RouteTcBf16K = RouteTcBf16KT<ROUTE_TC_BF16_RM>;
 struct RoutePfSmem { u32 sx[64][36], sw[64][36]; };
 union RouteBfSmem {
   struct { u32 sxh[32][36], sxl[32][36], sw[64][36]; } k;
@@ -190,42 +196,65 @@ static __device__ inline void route_gemv(
   else route_gemv_rows<8u>(x, router, scores, wsum, rows, hidden, experts);
 }
 
-// 32x32 BF16 Tensor-Core split-K router, BK=64, 13 KiB smem.
+template <u32 S>
+static __device__ __forceinline__ void load_a_frag(const u32 s[][S], u32 r, u32 o, u32 a[4]) {
+  a[0] = s[r][o]; a[1] = s[r + 8u][o]; a[2] = s[r][o + 4u]; a[3] = s[r + 8u][o + 4u];
+}
+
+template <u32 SW, u32 SX>
+static __device__ __forceinline__ void mma_route_bf16(
+    const u32 sw[][SW], const u32 sxh[][SX], const u32 sxl[][SX],
+    u32 e0, u32 mr, u32 o, float acc[4]) {
+  u32 b[2] = {sw[e0][o], sw[e0][o + 4u]}, ah[4], al[4];
+  load_a_frag(sxh, mr, o, ah); load_a_frag(sxl, mr, o, al);
+  mma_bf16_m16n8k16(acc, ah, b); mma_bf16_m16n8k16(acc, al, b);
+}
+
+static __device__ __forceinline__ void store_route_acc(
+    float* dst, u32 rr, u32 col, u32 rows, u32 experts, u32 rks, float v0, float v1, float v2, float v3) {
+  if (rks == 1u) { v0 = sigmoid(v0); v1 = sigmoid(v1); v2 = sigmoid(v2); v3 = sigmoid(v3); }
+  if (rr < rows) *reinterpret_cast<float2*>(dst + (u64)rr * experts + col) = make_float2(v0, v1);
+  if (rr + 8u < rows) *reinterpret_cast<float2*>(dst + (u64)(rr + 8u) * experts + col) = make_float2(v2, v3);
+}
+
+// RMx32 BF16 Tensor-Core split-K router, BK=64.
+template <u32 RM>
 static __device__ __noinline__ void route_tc_bf16(
-    const float* x, const u16* router, float* scores, RouteTcBf16K& sm,
+    const float* x, const u16* router, float* scores, RouteTcBf16KT<RM>& sm,
     u32 rows, u32 hidden, u32 experts, u32 nb, u32 rks) {
+  constexpr u32 MT = RM >> 5u;
   u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
   u32 wm = warp >> 2u, wn = warp & 3u;
-  u32 ob = blockIdx.x % nb, p = blockIdx.x / nb, r0 = blockIdx.y << 5u, n0 = ob << 5u;
+  u32 ob = blockIdx.x % nb, p = blockIdx.x / nb, r0 = blockIdx.y * RM, n0 = ob << 5u;
   u32 ch_per = (hidden >> 6u) / rks, k_start = (p * ch_per) << 6u, k_end = k_start + (ch_per << 6u);
   bool aligned = (reinterpret_cast<u64>(router) & 15ull) == 0ull;
   u32 wr = tid >> 3u, wc = (tid & 7u) << 3u;
   u32 xr = tid >> 4u, xc = (tid & 15u) << 2u, xw = (tid & 15u) << 1u;
-  float acc[4] = {};
-  uint4 nw = load_bf16x8(router + (u64)(n0 + wr) * hidden + k_start + wc, aligned);
+  float acc[MT][4] = {};
+  uint4 nw = load_bf16x8_evict(router + (u64)(n0 + wr) * hidden + k_start + wc, aligned);
   for (u32 k0 = k_start; k0 < k_end; k0 += 64u) {
-    stage_x_bf16(x, r0 + xr, rows, hidden, k0 + xc, &sm.sxh[xr][xw], &sm.sxl[xr][xw]);
-    stage_x_bf16(x, r0 + xr + 16u, rows, hidden, k0 + xc, &sm.sxh[xr + 16u][xw], &sm.sxl[xr + 16u][xw]);
+#pragma unroll
+    for (u32 dr = 0u; dr < RM; dr += 16u)
+      stage_x_bf16(x, r0 + xr + dr, rows, hidden, k0 + xc, &sm.sxh[xr + dr][xw], &sm.sxl[xr + dr][xw]);
     *reinterpret_cast<uint4*>(&sm.sw[wr][wc >> 1u]) = nw;
     prim::block_sync();
-    if (k0 + 64u < k_end) nw = load_bf16x8(router + (u64)(n0 + wr) * hidden + k0 + 64u + wc, aligned);
+    if (k0 + 64u < k_end) nw = load_bf16x8_evict(router + (u64)(n0 + wr) * hidden + k0 + 64u + wc, aligned);
 #pragma unroll
     for (u32 ks = 0u; ks < 4u; ks++) {
-      u32 o = (ks << 3u) + t, e0 = (wn << 3u) + g, mr = wm << 4u;
-      u32 b[2] = {sm.sw[e0][o], sm.sw[e0][o + 4u]};
-      u32 ah[4] = {sm.sxh[mr + g][o], sm.sxh[mr + g + 8u][o], sm.sxh[mr + g][o + 4u], sm.sxh[mr + g + 8u][o + 4u]};
-      u32 al[4] = {sm.sxl[mr + g][o], sm.sxl[mr + g + 8u][o], sm.sxl[mr + g][o + 4u], sm.sxl[mr + g + 8u][o + 4u]};
-      mma_bf16_m16n8k16(acc, ah, b);
-      mma_bf16_m16n8k16(acc, al, b);
+      u32 o = (ks << 3u) + t, e0 = (wn << 3u) + g;
+#pragma unroll
+      for (u32 mt = 0u; mt < MT; mt++)
+        mma_route_bf16(sm.sw, sm.sxh, sm.sxl, e0, (mt << 5u) + (wm << 4u) + g, o, acc[mt]);
     }
     prim::block_sync();
   }
-  float v0 = acc[0], v1 = acc[1], v2 = acc[2], v3 = acc[3];
-  if (rks == 1u) { v0 = sigmoid(v0); v1 = sigmoid(v1); v2 = sigmoid(v2); v3 = sigmoid(v3); }
   float* dst = scores + (u64)p * rows * experts;
-  u32 rr = r0 + (wm << 4u) + g, col = n0 + (wn << 3u) + (t << 1u);
-  if (rr < rows) *reinterpret_cast<float2*>(dst + (u64)rr * experts + col) = make_float2(v0, v1);
-  if (rr + 8u < rows) *reinterpret_cast<float2*>(dst + (u64)(rr + 8u) * experts + col) = make_float2(v2, v3);
+  u32 col = n0 + (wn << 3u) + (t << 1u);
+#pragma unroll
+  for (u32 mt = 0u; mt < MT; mt++) {
+    u32 rr = r0 + (mt << 5u) + (wm << 4u) + g;
+    store_route_acc(dst, rr, col, rows, experts, rks, acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3]);
+  }
 }
 
 static __device__ inline void load_w_tf32(
@@ -251,7 +280,7 @@ static __device__ __noinline__ void route_pf_bf16(
   u32 wr = tid >> 3u, wc = (tid & 7u) << 3u;
   bool aligned = (reinterpret_cast<u64>(router) & 15ull) == 0ull;
   float acc[2][4][4] = {};
-  uint4 nw[2] = {load_bf16x8(router + (u64)wr * hidden + wc, aligned), load_bf16x8(router + (u64)(wr + 32u) * hidden + wc, aligned)};
+  uint4 nw[2] = {load_bf16x8_evict(router + (u64)wr * hidden + wc, aligned), load_bf16x8_evict(router + (u64)(wr + 32u) * hidden + wc, aligned)};
   for (u32 k0 = 0u; k0 < hidden; k0 += 64u) {
     stage_x_bf16(x, r0 + xr, rows, hidden, k0 + xc, &sm.k.sxh[xr][xw], &sm.k.sxl[xr][xw]);
     stage_x_bf16(x, r0 + xr + 16u, rows, hidden, k0 + xc, &sm.k.sxh[xr + 16u][xw], &sm.k.sxl[xr + 16u][xw]);
@@ -259,17 +288,13 @@ static __device__ __noinline__ void route_pf_bf16(
       *reinterpret_cast<uint4*>(&sm.k.sw[wr][wc >> 1u]) = nw[0]; *reinterpret_cast<uint4*>(&sm.k.sw[wr + 32u][wc >> 1u]) = nw[1];
       prim::block_sync();
       u32 nh = (h + 1u) & 3u, nk0 = (h == 3u) ? (k0 + 64u) : k0;
-      if (nk0 < hidden) { u32 eb = (nh << 6u) + wr; nw[0] = load_bf16x8(router + (u64)eb * hidden + nk0 + wc, aligned); nw[1] = load_bf16x8(router + (u64)(eb + 32u) * hidden + nk0 + wc, aligned); }
+      if (nk0 < hidden) { u32 eb = (nh << 6u) + wr; nw[0] = load_bf16x8_evict(router + (u64)eb * hidden + nk0 + wc, aligned); nw[1] = load_bf16x8_evict(router + (u64)(eb + 32u) * hidden + nk0 + wc, aligned); }
 #pragma unroll
       for (u32 ks = 0u; ks < 4u; ks++) {
-        u32 o = (ks << 3u) + t, e0 = (warp << 3u) + g, b[2] = {sm.k.sw[e0][o], sm.k.sw[e0][o + 4u]};
+        u32 o = (ks << 3u) + t, e0 = (warp << 3u) + g;
 #pragma unroll
-        for (u32 mi = 0u; mi < 2u; mi++) {
-          u32 mr = mi << 4u;
-          u32 ah[4] = {sm.k.sxh[mr + g][o], sm.k.sxh[mr + g + 8u][o], sm.k.sxh[mr + g][o + 4u], sm.k.sxh[mr + g + 8u][o + 4u]};
-          u32 al[4] = {sm.k.sxl[mr + g][o], sm.k.sxl[mr + g + 8u][o], sm.k.sxl[mr + g][o + 4u], sm.k.sxl[mr + g + 8u][o + 4u]};
-          mma_bf16_m16n8k16(acc[mi][h], ah, b); mma_bf16_m16n8k16(acc[mi][h], al, b);
-        }
+        for (u32 mi = 0u; mi < 2u; mi++)
+          mma_route_bf16(sm.k.sw, sm.k.sxh, sm.k.sxl, e0, (mi << 4u) + g, o, acc[mi][h]);
       }
       prim::block_sync();
     }
@@ -324,8 +349,8 @@ static __device__ __noinline__ void route_pf(
       u32 o = (ks << 3u) + t, e0 = (wn << 4u) + g;
       u32 b0[2] = {sm.sw[e0][o], sm.sw[e0][o + 4u]}, b1[2] = {sm.sw[e0 + 8u][o], sm.sw[e0 + 8u][o + 4u]};
       for (u32 mt = 0u; mt < MT; mt++) {
-        u32 rr = (wr * MT + mt) * 16u + g;
-        u32 a[4] = {sm.sx[rr][o], sm.sx[rr + 8u][o], sm.sx[rr][o + 4u], sm.sx[rr + 8u][o + 4u]};
+        u32 a[4];
+        load_a_frag(sm.sx, (wr * MT + mt) * 16u + g, o, a);
         mma_tf32_m16n8k8(acc[mt][0], a, b0); mma_tf32_m16n8k8(acc[mt][1], a, b1);
       }
     }
@@ -336,12 +361,8 @@ static __device__ __noinline__ void route_pf(
     u32 rr = r0 + (wr * MT + mt) * 16u + g;
     for (u32 nt = 0u; nt < 2u; nt++) {
       u32 col = n_base + (wn << 4u) + (nt << 3u) + (t << 1u);
-      float v0 = acc[mt][nt][0], v1 = acc[mt][nt][1], v2 = acc[mt][nt][2], v3 = acc[mt][nt][3];
-      if (rks == 1u) {
-        v0 = sigmoid(v0); v1 = sigmoid(v1); v2 = sigmoid(v2); v3 = sigmoid(v3);
-      }
-      if (rr < rows) *reinterpret_cast<float2*>(dst + (u64)rr * experts + col) = make_float2(v0, v1);
-      if (rr + 8u < rows) *reinterpret_cast<float2*>(dst + (u64)(rr + 8u) * experts + col) = make_float2(v2, v3);
+      store_route_acc(dst, rr, col, rows, experts, rks,
+                      acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3]);
     }
   }
 }
@@ -372,10 +393,9 @@ static __device__ __noinline__ void route_tc(
 #pragma unroll
     for (u32 ks = 0u; ks < 4u; ks++) {
       u32 o = (ks << 3u) + t, b[2] = {sm.u.sw.h[warp][g][o], sm.u.sw.h[warp][g][o + 4u]};
-      u32 ah[4] = {sm.sxh[kp][g][o], sm.sxh[kp][g + 8u][o], sm.sxh[kp][g][o + 4u], sm.sxh[kp][g + 8u][o + 4u]};
-      mma_bf16_m16n8k16(acc, ah, b);
-      u32 al[4] = {sm.sxl[kp][g][o], sm.sxl[kp][g + 8u][o], sm.sxl[kp][g][o + 4u], sm.sxl[kp][g + 8u][o + 4u]};
-      mma_bf16_m16n8k16(acc, al, b);
+      u32 ah[4], al[4];
+      load_a_frag(sm.sxh[kp], g, o, ah); load_a_frag(sm.sxl[kp], g, o, al);
+      mma_bf16_m16n8k16(acc, ah, b); mma_bf16_m16n8k16(acc, al, b);
       if (!bf16) { u32 bl[2] = {sm.u.sw.l[warp][g][o], sm.u.sw.l[warp][g][o + 4u]}; mma_bf16_m16n8k16(acc, ah, bl); }
     }
     prim::block_sync();
@@ -384,10 +404,9 @@ static __device__ __noinline__ void route_tc(
   prim::block_sync();
   if (kp == 0u) {
     float4 s = sm.u.red[0][wt][lane], q1 = sm.u.red[1][wt][lane], q2 = sm.u.red[2][wt][lane], q3 = sm.u.red[3][wt][lane];
-    float v0 = s.x + q1.x + q2.x + q3.x, v1 = s.y + q1.y + q2.y + q3.y, v2 = s.z + q1.z + q2.z + q3.z, v3 = s.w + q1.w + q2.w + q3.w;
-    if (rks == 1u) { v0 = sigmoid(v0); v1 = sigmoid(v1); v2 = sigmoid(v2); v3 = sigmoid(v3); }
     u32 col = n0 + (wt << 3u) + (t << 1u);
-    if (r0 + g < rows) *reinterpret_cast<float2*>(dst + (u64)(r0 + g) * experts + col) = make_float2(v0, v1);
-    if (r0 + g + 8u < rows) *reinterpret_cast<float2*>(dst + (u64)(r0 + g + 8u) * experts + col) = make_float2(v2, v3);
+    store_route_acc(dst, r0 + g, col, rows, experts, rks,
+                    s.x + q1.x + q2.x + q3.x, s.y + q1.y + q2.y + q3.y,
+                    s.z + q1.z + q2.z + q3.z, s.w + q1.w + q2.w + q3.w);
   }
 }

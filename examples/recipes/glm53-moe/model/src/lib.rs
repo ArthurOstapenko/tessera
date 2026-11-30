@@ -6,6 +6,7 @@ const NAME: &str = "glm53_moe";
 const ROUTE: &str = "glm53_route";
 const ROUTE_GEMV: &str = "glm53_route_gemv";
 const ROUTE_TC_BF16: &str = "glm53_route_tc_bf16";
+const ROUTE_PICK: &str = "glm53_route_pick";
 const FC1: &str = "glm53_fc1";
 const SWIGLU_PACK: &str = "glm53_swiglu_pack";
 const FC2: &str = "glm53_fc2";
@@ -181,7 +182,6 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     let [sh_k1, sh_book1] = width(&[shared_gate, shared_up])?;
     let [sh_k2, sh_book2] = width(&[shared_down])?;
     let picks = picks(experts)? as usize;
-    let [plan, gpart, z] = [0, 1, 2].map(|draft| Place::Draft { draft });
     let chunks = ffn / 128;
     let ibs = hidden / 128;
     let prefill_rows = r.knob(NAME, "prefill").unwrap_or(32);
@@ -221,6 +221,8 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             8
         } else if rows <= 4 {
             64usize.div_ceil(chunks * 2).max(4)
+        } else if rows >= 24 {
+            2
         } else {
             4
         }
@@ -260,11 +262,12 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     } else {
         ROUTE
     };
+    let tc_rm = if rows > 32 { 64 } else { 32 };
     let (route_x, route_y, rks) = if use_gemv {
         (experts / 2, 1, 1)
     } else if use_tc_bf16 {
         let nb = experts / 32;
-        let rtiles = rows.div_ceil(32);
+        let rtiles = rows.div_ceil(tc_rm);
         let want = r
             .knob(NAME, "rks")
             .unwrap_or_else(|| 144usize.div_ceil(nb * rtiles).clamp(1, 12));
@@ -330,20 +333,46 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     {
         route_defs.push(("ROUTE_GEMV_MIN_BLOCKS".into(), v.to_string()));
     }
-    if route_kernel == ROUTE_TC_BF16
-        && let Some(v) = r.knob(NAME, "route_min_blocks")
-    {
-        route_defs.push(("ROUTE_TC_BF16_MIN_BLOCKS".into(), v.to_string()));
+    let split_pick = use_tc_bf16 && rows >= 12 && experts == 256 && picks == PICKS;
+    if route_kernel == ROUTE_TC_BF16 {
+        if tc_rm == 64 {
+            route_defs.push(("ROUTE_TC_BF16_RM".into(), "64u".into()));
+        }
+        if split_pick {
+            route_defs.push(("ROUTE_TC_BF16_SPLIT_PICK".into(), "1".into()));
+        }
+        if let Some(v) = r.knob(NAME, "route_min_blocks") {
+            route_defs.push(("ROUTE_TC_BF16_MIN_BLOCKS".into(), v.to_string()));
+        }
     }
     let route = Offer {
         kernel: route_kernel,
         reads: vec![Place::Read(0), router.read(), bias.read()],
-        len: scores_off + rows * experts * rks,
+        len: if split_pick {
+            rows * experts * rks
+        } else {
+            scores_off + rows * experts * rks
+        },
         counts: fixed(&[rows, hidden, experts, bf16, picks, first, count]),
         shape: Shape::grid(route_x, route_y, 256),
         work: (rows * experts * hidden) as f64,
         defines: route_defs,
         ..Offer::default()
+    };
+    let mut steps = vec![route];
+    if split_pick {
+        steps.push(grid_offer(
+            ROUTE_PICK,
+            vec![Place::Draft { draft: 0 }, bias.read()],
+            plan_words,
+            &[rows, experts, picks, first, count, rks],
+            (rows.div_ceil(8), 1),
+            rows * experts * rks,
+            defs_with(None),
+        ));
+    }
+    let plan = Place::Draft {
+        draft: steps.len() - 1,
     };
     let codes1 = [k1, sh_k1, book1, sh_book1].map(|b| b as usize);
     let codes2 = [k2, sh_k2, book2, sh_book2].map(|b| b as usize);
@@ -389,15 +418,14 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             defs,
         )
     };
-    let mut steps = vec![route];
     let z_src = if prefill {
         let c1 = [&[rows, hidden, ffn, picks][..], &codes1, &[first, wide]].concat();
         let (x_turned, act_out, z_pf) = if inline_turn {
-            (
-                Place::Read(0),
-                Place::Draft { draft: 1 },
-                Place::Draft { draft: 2 },
-            )
+            let act_out = Place::Draft { draft: steps.len() };
+            let z_pf = Place::Draft {
+                draft: steps.len() + 1,
+            };
+            (Place::Read(0), act_out, z_pf)
         } else {
             let r_turn = vec![
                 Place::Read(0),
@@ -408,6 +436,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                 shared_gate.part(1),
                 shared_up.part(1),
             ];
+            let x_turned = Place::Draft { draft: steps.len() };
             steps.push(grid_offer(
                 FC1_TURN,
                 r_turn,
@@ -420,11 +449,11 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                         .map(|v| ("FC1_TURN_MIN_BLOCKS", v)),
                 ),
             ));
-            (
-                Place::Draft { draft: 1 },
-                Place::Draft { draft: 2 },
-                Place::Draft { draft: 3 },
-            )
+            let act_out = Place::Draft { draft: steps.len() };
+            let z_pf = Place::Draft {
+                draft: steps.len() + 1,
+            };
+            (x_turned, act_out, z_pf)
         };
         let mut r1 = vec![Place::Read(0), plan, x_turned];
         r1.extend([signs_in, gate_su, gate, gate_sv, up_su, up, up_sv, down_su].map(|f| f.read()));
@@ -480,6 +509,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                 .map(|f| [f.part(0), f.part(1)])
                 .concat(),
         );
+        let gpart = Place::Draft { draft: steps.len() };
         steps.push(grid_offer(
             FC1,
             r1,
@@ -494,8 +524,10 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             ),
         ));
         if use_fc2_pf {
-            let act_out = Place::Draft { draft: 2 };
-            let z_pf = Place::Draft { draft: 3 };
+            let act_out = Place::Draft { draft: steps.len() };
+            let z_pf = Place::Draft {
+                draft: steps.len() + 1,
+            };
             let mut r_pack = vec![plan, gpart];
             r_pack.extend([gate_sv, up_sv, down_su].map(|f| f.read()));
             r_pack.extend([shared_gate.part(2), shared_up.part(2), shared_down.part(1)]);
@@ -515,6 +547,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             ]);
             z_pf
         } else {
+            let z = Place::Draft { draft: steps.len() };
             let mut r2 = vec![plan, gpart];
             r2.extend([gate_sv, up_sv, down_su, down].map(|f| f.read()));
             r2.extend([shared_gate.part(2), shared_up.part(2)]);
@@ -586,7 +619,7 @@ fn grid_offer(
 
 tessera_guest::exports! {
     rules: { NAME => Kind::Moe },
-    kernels: { "moe.cu": [ROUTE, ROUTE_GEMV, ROUTE_TC_BF16, FC1, SWIGLU_PACK, FC2, FC1_TURN, FC1_PF, FC2_PF, FINISH] },
+    kernels: { "moe.cu": [ROUTE, ROUTE_GEMV, ROUTE_TC_BF16, ROUTE_PICK, FC1, SWIGLU_PACK, FC2, FC1_TURN, FC1_PF, FC2_PF, FINISH] },
     files: ["mx8.cuh", "shared.cuh", "route.cuh"],
     knobs: [
         (NAME, "prefill", 0, 2048),

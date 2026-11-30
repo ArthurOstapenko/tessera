@@ -90,10 +90,12 @@ fn offer_row_bounds() {
     for rows in [1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
         for experts in [256, 32] {
             let got = offer(&site(rows, experts, 512, 256)).expect("must accept");
-            assert_eq!(got.len(), if rows <= 32 || rows > 64 { 5 } else { 4 });
+            let split_pick = experts == 256 && (12..=64).contains(&rows);
+            let base_len = if rows <= 32 || rows > 64 { 5 } else { 4 };
+            assert_eq!(got.len(), base_len + usize::from(split_pick));
             let rks = if rows > 8 && rows <= 64 {
                 let nb = experts / 32;
-                let rm = rows.div_ceil(32);
+                let rm = rows.div_ceil(if rows > 32 { 64 } else { 32 });
                 split_dim(512 / 64, 144usize.div_ceil(nb * rm).clamp(1, 12))
             } else if rows >= 64 && experts == 256 {
                 1
@@ -111,8 +113,16 @@ fn offer_row_bounds() {
             } else {
                 1
             };
-            assert_eq!(got[0].len, SCORES_OFF + rows * experts * rks);
-            let Shape::Grid { down, .. } = got[1].shape else {
+            assert_eq!(
+                got[0].len,
+                if split_pick {
+                    rows * experts * rks
+                } else {
+                    SCORES_OFF + rows * experts * rks
+                }
+            );
+            let fc1_idx = 1 + usize::from(split_pick);
+            let Shape::Grid { down, .. } = got[fc1_idx].shape else {
                 panic!("fc1 must be grid");
             };
             let cap = if rows > 64 { 64 } else { 8 };
@@ -248,7 +258,8 @@ fn grid_shard_offer() {
     inputs[15].parts = Some([512, 512]);
     inputs[16].parts = Some([512, 512]);
     let got = offer(&s).expect("must accept 2D TPxEP");
-    assert_eq!(got.len(), 5);
+    assert_eq!(got.len(), 6);
+    assert_eq!(got[1].kernel, ROUTE_PICK);
     assert!(matches!(
         got[0].counts[5],
         tessera_guest::site::Count::Fixed(128)
@@ -258,10 +269,10 @@ fn grid_shard_offer() {
         tessera_guest::site::Count::Fixed(128)
     ));
     assert!(matches!(
-        got[2].counts[2],
+        got[3].counts[2],
         tessera_guest::site::Count::Fixed(1024)
     ));
-    let Shape::Grid { across, .. } = got[2].shape else {
+    let Shape::Grid { across, .. } = got[3].shape else {
         panic!("fc1_pf must be grid");
     };
     assert_eq!(across, 8);

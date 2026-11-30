@@ -188,16 +188,44 @@ extern "C" __global__ __launch_bounds__(256, ROUTE_GEMV_MIN_BLOCKS) void glm53_r
   route_finish(scores, bias, plan_out, sm.plan, rows, experts, picks, first, count, 1u, false, false);
 }
 
-// Low-smem 32x32 BF16 Tensor-Core router for 9..64 rows.
+// Low-smem RMx32 BF16 Tensor-Core router for 9..64 rows.
 extern "C" __global__ __launch_bounds__(256, ROUTE_TC_BF16_MIN_BLOCKS) void glm53_route_tc_bf16(
     const float* x, const void* router, const float* bias, float* plan_out,
     u32 rows, u32 hidden, u32 experts, u32 bf16, u32 picks, u32 first, u32 count) {
   (void)bf16;
   __shared__ RouteTcBf16Smem sm;
-  float* scores = plan_out + SCORES_OFF;
   u32 nb = experts >> 5u, rks = gridDim.x / nb;
-  route_tc_bf16(x, reinterpret_cast<const u16*>(router), scores, sm.k, rows, hidden, experts, nb, rks);
+#ifdef ROUTE_TC_BF16_SPLIT_PICK
+  (void)bias; (void)picks; (void)first; (void)count;
+  route_tc_bf16<ROUTE_TC_BF16_RM>(
+      x, reinterpret_cast<const u16*>(router), plan_out, sm.k, rows, hidden, experts, nb, rks);
+#else
+  float* scores = plan_out + SCORES_OFF;
+  route_tc_bf16<ROUTE_TC_BF16_RM>(
+      x, reinterpret_cast<const u16*>(router), scores, sm.k, rows, hidden, experts, nb, rks);
   route_finish(scores, bias, plan_out, sm.plan, rows, experts, picks, first, count, rks, rks > 1u, false);
+#endif
+}
+
+// Parallel L2-cached top-8 routing and plan build from split-K scores.
+extern "C" __global__ __launch_bounds__(256, 4) void glm53_route_pick(
+    const float* scores, const float* bias, float* plan_out,
+    u32 rows, u32 experts, u32 picks, u32 first, u32 count, u32 rks) {
+  __shared__ MidPlanSmem sm;
+  Plan* plan = reinterpret_cast<Plan*>(plan_out);
+  u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+  u32 r = (blockIdx.x << 3u) + warp;
+  if (r < rows) {
+    route_256<true>(scores, bias, r, rows, rks, rks > 1u, sm.ids[warp], sm.gates[warp]);
+    if (lane < picks) {
+      u32 e = sm.ids[warp][lane];
+      plan->tok_expert[r][lane] = (e >= first && e < first + count) ? e : 0xFFFFFFFFu;
+      plan->tok_w[r][lane] = sm.gates[warp][lane];
+    }
+    __syncwarp();
+  }
+  route_finish(const_cast<float*>(scores), bias, plan_out, sm, rows, experts, picks, first, count,
+               rks, false, true);
 }
 
 struct alignas(16) Fc1Smem { u32 btab[4u * MX8_TILE], wtiles[2][2048]; };
