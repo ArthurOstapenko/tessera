@@ -10,9 +10,10 @@ on:
 
 # A push to main is not cancelled, so its jobs save the caches that
 # pull requests read. Newer pushes wait, and the newest replaces the others.
+# A rerun waits for the running run and does not cancel it.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  cancel-in-progress: ${{ github.event_name != 'push' && github.run_attempt == 1 }}
 
 env:
   CARGO_TERM_COLOR: always
