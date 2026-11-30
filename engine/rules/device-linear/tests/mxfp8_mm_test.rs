@@ -102,10 +102,16 @@ fn mxfp8_small_batch_smem() {
     };
     let dev = Device::default().on(cuda).pinned(Pins::all(form));
     for (k, n, m, want, smem) in [
-        (1024, 4096, 8, "tessera_mm_mxfp8_r8", 16 * 140 * 4),
-        (2048, 576, 8, "tessera_mm_mxfp8_r8_sk", 16 * 140 * 4 + 4),
-        (1024, 4096, 16, "tessera_mm_mxfp8_r16", 16 * 140 * 4),
-        (2048, 576, 16, "tessera_mm_mxfp8_r16_sk", 16 * 140 * 4 + 4),
+        (1024, 4096, 8, "tessera_mm_mxfp8_r8", 2 * 16 * 140 * 4),
+        (2048, 576, 8, "tessera_mm_mxfp8_r8_sk", 2 * 16 * 140 * 4 + 4),
+        (1024, 4096, 16, "tessera_mm_mxfp8_r16", 2 * 16 * 140 * 4),
+        (
+            2048,
+            576,
+            16,
+            "tessera_mm_mxfp8_r16_sk",
+            2 * 16 * 140 * 4 + 4,
+        ),
     ] {
         let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
         let step = &plan.steps[0];

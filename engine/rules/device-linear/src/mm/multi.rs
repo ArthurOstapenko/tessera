@@ -95,7 +95,8 @@ fn multi_needs(k: &FastMmMulti) -> Needs {
     let (smem, threads) = if k.tier == 3 {
         ((64 * 140 + 64 * 36 + 64) * 4 + 4, 256)
     } else {
-        (16 * 140 * 4 + 4, 128)
+        let mult = if k.k.is_multiple_of(512) { 2 } else { 1 };
+        (mult * 16 * 140 * 4 + 4, 128)
     };
     Needs {
         bf16_tile: true,
@@ -149,15 +150,16 @@ fn multi_source(k: &FastMmMulti) -> Source {
         (2, true) => "MM_MX_R32_SK_BLK",
         (_, true) => "MM_MX_R64_SK_BLK",
     };
-    linear_source_with(
-        k.entry(),
-        io_defs(
-            k.min_blocks.map(|v| (def, v as usize)),
-            k.x_bf16,
-            k.y_bf16,
-            false,
-        ),
-    )
+    let mut defs = io_defs(
+        k.min_blocks.map(|v| (def, v as usize)),
+        k.x_bf16,
+        k.y_bf16,
+        false,
+    );
+    if k.tier < 3 && k.k.is_multiple_of(512) {
+        defs.push(("MM_MX_DBUF", 1));
+    }
+    linear_source_with(k.entry(), defs)
 }
 
 fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {

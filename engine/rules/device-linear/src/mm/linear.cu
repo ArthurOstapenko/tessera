@@ -11,11 +11,20 @@
 #ifndef MM_BF16_SK_BLK
 #define MM_BF16_SK_BLK 4
 #endif
+#ifdef MM_MX_DBUF
+#ifndef MM_MX_R8_BLK
+#define MM_MX_R8_BLK 4
+#endif
+#ifndef MM_MX_R8_SK_BLK
+#define MM_MX_R8_SK_BLK 4
+#endif
+#else
 #ifndef MM_MX_R8_BLK
 #define MM_MX_R8_BLK 6
 #endif
 #ifndef MM_MX_R8_SK_BLK
 #define MM_MX_R8_SK_BLK 5
+#endif
 #endif
 #ifndef MM_MX_R16_BLK
 #define MM_MX_R16_BLK 4
@@ -106,7 +115,11 @@ extern "C" __global__ __launch_bounds__(128, MM_BF16_SK_BLK) void tessera_mm_bf1
 
 union alignas(16) fg_mx_smem {
     u32 sw[2][16][68];
-    u32 sw5[16][140];
+#ifdef MM_MX_DBUF
+    u32 sw5[2][16][140];
+#else
+    u32 sw5[1][16][140];
+#endif
     float red[4][32][17];
 };
 
@@ -180,35 +193,41 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
     float acc[NT][4];
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
+    u64 pol = fg_evict_pol();
     if (tl.k512) {
         const u8* w0 = w + u64(n0 + r_base) * row_bytes;
         u64 off = u64(ch0 >> 1) * 528ull;
         u64 l16 = u64(lane) << 4;
-        uint4 cur0 = fg_ld_nc4(w0 + off + l16);
-        uint4 cur1 = fg_ld_nc4(w0 + row_bytes + off + l16);
-        uint4 cur2 = fg_ld_nc4(w0 + 2ull * row_bytes + off + l16);
-        uint4 cur3 = fg_ld_nc4(w0 + 3ull * row_bytes + off + l16);
+        uint4 cur0 = fg_ld_evict4(w0 + off + l16, pol);
+        uint4 cur1 = fg_ld_evict4(w0 + row_bytes + off + l16, pol);
+        uint4 cur2 = fg_ld_evict4(w0 + 2ull * row_bytes + off + l16, pol);
+        uint4 cur3 = fg_ld_evict4(w0 + 3ull * row_bytes + off + l16, pol);
         uint4 cur4;
-        if (lane < 4u) cur4 = fg_ld_nc4(w0 + u64(lane) * row_bytes + off + 512u);
+        if (lane < 4u) cur4 = fg_ld_evict4(w0 + u64(lane) * row_bytes + off + 512u, pol);
         u32 warp_off = warp * 132u, x_off = warp << 7;
         for (u32 ch = ch0; ch < ch1; ch += 2u) {
+#ifdef MM_MX_DBUF
+            u32 buf = ((ch - ch0) >> 1) & 1u;
+#else
+            u32 buf = 0u;
             if (ch > ch0) prim::block_sync();
-            *reinterpret_cast<uint4*>(&sm.sw5[r_base][lane << 2]) = cur0;
-            *reinterpret_cast<uint4*>(&sm.sw5[r_base + 1u][lane << 2]) = cur1;
-            *reinterpret_cast<uint4*>(&sm.sw5[r_base + 2u][lane << 2]) = cur2;
-            *reinterpret_cast<uint4*>(&sm.sw5[r_base + 3u][lane << 2]) = cur3;
-            if (lane < 4u) *reinterpret_cast<uint4*>(&sm.sw5[r_base + lane][128u]) = cur4;
+#endif
+            *reinterpret_cast<uint4*>(&sm.sw5[buf][r_base][lane << 2]) = cur0;
+            *reinterpret_cast<uint4*>(&sm.sw5[buf][r_base + 1u][lane << 2]) = cur1;
+            *reinterpret_cast<uint4*>(&sm.sw5[buf][r_base + 2u][lane << 2]) = cur2;
+            *reinterpret_cast<uint4*>(&sm.sw5[buf][r_base + 3u][lane << 2]) = cur3;
+            if (lane < 4u) *reinterpret_cast<uint4*>(&sm.sw5[buf][r_base + lane][128u]) = cur4;
             prim::block_sync();
             if (ch + 2u < ch1) {
                 off += 528ull;
-                cur0 = fg_ld_nc4(w0 + off + l16);
-                cur1 = fg_ld_nc4(w0 + row_bytes + off + l16);
-                cur2 = fg_ld_nc4(w0 + 2ull * row_bytes + off + l16);
-                cur3 = fg_ld_nc4(w0 + 3ull * row_bytes + off + l16);
-                if (lane < 4u) cur4 = fg_ld_nc4(w0 + u64(lane) * row_bytes + off + 512u);
+                cur0 = fg_ld_evict4(w0 + off + l16, pol);
+                cur1 = fg_ld_evict4(w0 + row_bytes + off + l16, pol);
+                cur2 = fg_ld_evict4(w0 + 2ull * row_bytes + off + l16, pol);
+                cur3 = fg_ld_evict4(w0 + 3ull * row_bytes + off + l16, pol);
+                if (lane < 4u) cur4 = fg_ld_evict4(w0 + u64(lane) * row_bytes + off + 512u, pol);
             }
-            const u32* sw0 = sm.sw5[g];
-            const u32* sw1 = sm.sw5[g + 8u];
+            const u32* sw0 = sm.sw5[buf][g];
+            const u32* sw1 = sm.sw5[buf][g + 8u];
 #pragma unroll
             for (u32 blk = 0u; blk < 4u; blk++) {
                 u32 b_off = warp_off + blk * 33u;
@@ -225,10 +244,10 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
         u32 warp_off = warp * 66u;
         u32 odd_g = ((k >> 8) & 1u) & (g & 1u);
         u64 off0 = u64(ch0) * 264ull;
-        uint4 cur0 = fg_ld_nc4(w + ((base01 + off0) & ~15ull) + (col16 << 4));
-        uint4 cur1 = fg_ld_nc4(w + ((base23 + off0) & ~15ull) + (col16 << 4));
+        uint4 cur0 = fg_ld_evict4(w + ((base01 + off0) & ~15ull) + (col16 << 4), pol);
+        uint4 cur1 = fg_ld_evict4(w + ((base23 + off0) & ~15ull) + (col16 << 4), pol);
         uint4 cur2;
-        if (lane < 4u) cur2 = fg_ld_nc4(w + ((base_t + off0) & ~15ull) + 256u);
+        if (lane < 4u) cur2 = fg_ld_evict4(w + ((base_t + off0) & ~15ull) + 256u, pol);
         for (u32 ch = ch0; ch < ch1; ch++) {
             u32 buf = (ch - ch0) & 1u;
             *reinterpret_cast<uint4*>(&sm.sw[buf][r_base + h_row][col16 << 2]) = cur0;
@@ -237,9 +256,9 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
             prim::block_sync();
             if (ch + 1u < ch1) {
                 u64 next_off = u64(ch + 1u) * 264ull;
-                cur0 = fg_ld_nc4(w + ((base01 + next_off) & ~15ull) + (col16 << 4));
-                cur1 = fg_ld_nc4(w + ((base23 + next_off) & ~15ull) + (col16 << 4));
-                if (lane < 4u) cur2 = fg_ld_nc4(w + ((base_t + next_off) & ~15ull) + 256u);
+                cur0 = fg_ld_evict4(w + ((base01 + next_off) & ~15ull) + (col16 << 4), pol);
+                cur1 = fg_ld_evict4(w + ((base23 + next_off) & ~15ull) + (col16 << 4), pol);
+                if (lane < 4u) cur2 = fg_ld_evict4(w + ((base_t + next_off) & ~15ull) + 256u, pol);
             }
             const u32* sw0 = sm.sw[buf][g];
             const u32* sw1 = sm.sw[buf][g + 8u];

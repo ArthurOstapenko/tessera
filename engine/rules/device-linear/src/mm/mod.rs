@@ -118,28 +118,19 @@ impl MmKind {
             )
     }
 
-    fn source(
-        self,
-        min_blocks: Option<u32>,
-        x_bf16: bool,
-        y_bf16: bool,
-        o_bf16: bool,
-    ) -> tessera_lower::Source {
+    fn source(self, blk: Option<u32>, io: [bool; 3], dbuf: bool) -> tessera_lower::Source {
+        let [xb, yb, ob] = io;
         if self.in_bf16_mm() {
-            return bf16_source_with(self.entry(), io_defs(None, x_bf16, y_bf16, o_bf16));
+            return bf16_source_with(self.entry(), io_defs(None, xb, yb, ob));
         }
-        match mm_blk_def(self) {
-            None => int4_source_with(self.entry(), io_defs(None, x_bf16, y_bf16, o_bf16)),
-            Some(def) => linear_source_with(
-                self.entry(),
-                io_defs(
-                    min_blocks.map(|v| (def, v as usize)),
-                    x_bf16,
-                    y_bf16,
-                    o_bf16,
-                ),
-            ),
+        let Some(def) = mm_blk_def(self) else {
+            return int4_source_with(self.entry(), io_defs(None, xb, yb, ob));
+        };
+        let mut defs = io_defs(blk.map(|v| (def, v as usize)), xb, yb, ob);
+        if dbuf && def.starts_with("MM_MX_R") && self.threads() == 128 {
+            defs.push(("MM_MX_DBUF", 1));
         }
+        linear_source_with(self.entry(), defs)
     }
 
     fn threads(self) -> usize {
@@ -155,15 +146,16 @@ impl MmKind {
         }
     }
 
-    fn smem(self, x_bf16: bool) -> usize {
+    fn smem(self, x_bf16: bool, dbuf: bool) -> usize {
         let xp = if x_bf16 { 1 } else { 2 };
+        let mx = if dbuf { 2 } else { 1 } * 16 * 140 * 4;
         match self {
             MmKind::Bf16 => ((xp * 16 * 36 + 4 * 8 * 36) * 4).max(16 * 132 * 4),
             MmKind::Bf16Split | MmKind::Bf16SplitK => (xp * 2 * 16 * 36 + 4 * 8 * 36) * 4,
             MmKind::Bf16Tall | MmKind::Bf16TallSplit => (2 * (64 + 64) * 32) * 4,
             MmKind::Bf16Wide => (2 * (128 + 64) * 32) * 4,
-            MmKind::Mxfp8 | MmKind::Mxfp8Wide | MmKind::Mxfp8Mid => 16 * 140 * 4,
-            MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Mxfp8MidSplit => 16 * 140 * 4 + 4,
+            MmKind::Mxfp8 | MmKind::Mxfp8Wide | MmKind::Mxfp8Mid => mx,
+            MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Mxfp8MidSplit => mx + 4,
             MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => (64 * 140 + 64 * 36 + 64) * 4,
             MmKind::Int4 | MmKind::Int4Split | MmKind::Int4Wide | MmKind::Int4WideSplit => {
                 16 * 76 * 4
@@ -311,15 +303,7 @@ fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
         MmKind::Mxfp8MidSplit => "MM_MX_R32_SK_BLK",
         MmKind::Mxfp8Tall => "MM_MX_R64_BLK",
         MmKind::Mxfp8TallSplit => "MM_MX_R64_SK_BLK",
-        MmKind::Bf16Tall
-        | MmKind::Bf16TallSplit
-        | MmKind::Bf16Wide
-        | MmKind::Int4
-        | MmKind::Int4Split
-        | MmKind::Int4Wide
-        | MmKind::Int4WideSplit
-        | MmKind::Int4Tall
-        | MmKind::Int4TallSplit => return None,
+        _ => return None,
     })
 }
 
@@ -355,7 +339,11 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     emits = mm_emits,
     needs = mm_needs(self),
     order = Order::PerConfig,
-    source = self.kind.source(self.min_blocks, self.x_bf16, self.y_bf16, self.o_bf16),
+    source = self.kind.source(
+        self.min_blocks,
+        [self.x_bf16, self.y_bf16, self.o_bf16],
+        self.k.is_multiple_of(512),
+    ),
     launches = mm_launches,
     shape = Shape::grid(self.kind.grid(self.m, self.n, self.k, self.ks), self.kind.threads()),
     load = mm_load,
@@ -393,7 +381,11 @@ fn mm_emits(k: &FastMm, form: &dyn Stored) -> bool {
 fn mm_needs(k: &FastMm) -> Needs {
     Needs {
         bf16_tile: true,
-        ..needs(Backend::Cuda, k.kind.smem(k.x_bf16), k.kind.threads())
+        ..needs(
+            Backend::Cuda,
+            k.kind.smem(k.x_bf16, k.k.is_multiple_of(512)),
+            k.kind.threads(),
+        )
     }
 }
 
