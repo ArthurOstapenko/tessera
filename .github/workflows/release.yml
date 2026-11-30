@@ -144,7 +144,7 @@ jobs:
           mkdir -p bin
           unzip -j -o target/publish/tessera-cli/dist/*.whl '*.data/scripts/tesserax' -d bin
           chmod +x bin/tesserax
-          ./bin/tesserax 2>&1 | grep -q usage
+          ./bin/tesserax --help 2>&1 | grep -q usage
           ./bin/tesserax --version | grep -q "commit=$TESSERA_COMMIT"
       - uses: actions/upload-artifact@v4
         with:
