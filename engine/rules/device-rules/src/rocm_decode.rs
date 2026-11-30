@@ -14,8 +14,11 @@ const KERNEL: &str = include_str!("rocm_decode.cu");
 const WARPS: usize = 4;
 const THREADS: usize = WARPS * 32;
 const MAX_ROWS: usize = 16;
-const CUDA_MAX_ROWS: usize = 65;
 const REL_DIM: usize = 16;
+
+pub(crate) fn decode_row_cap(cuda: bool, keys: usize) -> usize {
+    if cuda && keys <= 4096 { 65 } else { MAX_ROWS }
+}
 
 knob!("cuda_decode_sunk", "splits", 1, 32);
 knob!("rocm_decode_sunk", "splits", 1, 32);
@@ -498,7 +501,7 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
         Err(e) => return Some(Err(e)),
     };
     let rows_n = m.rows.most();
-    let max_rows = if cuda { CUDA_MAX_ROWS } else { MAX_ROWS };
+    let max_rows = decode_row_cap(cuda, m.keys.most());
     if rows_n == 0 || rows_n >= max_rows {
         return Some(Err(format!("rows {rows_n} outside 1..{max_rows}")));
     }

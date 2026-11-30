@@ -225,6 +225,16 @@ fn check_selection(platform: Platform, prefix: &str) {
             let pv = lower(&g_pf, 0, &[(Context, 1024), (Rows, rows)], &dev).unwrap();
             assert!(pv.steps[0].kernel.name().starts_with(prefix), "rows={rows}");
         }
+        let g_ctx = decode_graph(Case {
+            ctx: 8192,
+            mask: Mask::Causal,
+            fused_rel: false,
+            ..base
+        });
+        let p_tail = lower(&g_ctx, 0, &[(Context, 8192), (Rows, 64)], &dev).unwrap();
+        assert_eq!(p_tail.steps[0].kernel.name(), "flash_sunk_cuda");
+        let p_dec = lower(&g_ctx, 0, &[(Context, 8192), (Rows, 8)], &dev).unwrap();
+        assert!(p_dec.steps[0].kernel.name().starts_with(prefix));
     }
 
     // Unfused rel_bias and width=64/256 cases must also beat listed_attend.
