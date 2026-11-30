@@ -17,13 +17,19 @@ pub fn kept_graph(mask: Mask, context: u64, rows: u64) -> Graph {
 /// Kept-KV attention with optional per-row sinks.
 #[allow(dead_code)]
 pub fn kept_graph_sunk(mask: Mask, context: u64, rows: u64, sunk: bool) -> Graph {
+    kept_graph_sunk_dim(mask, context, rows, 128, sunk)
+}
+
+/// Kept-KV attention with configurable head dimension and optional sinks.
+#[allow(dead_code)]
+pub fn kept_graph_sunk_dim(mask: Mask, context: u64, rows: u64, dim: u64, sunk: bool) -> Graph {
     let m = Model::new(vec![
         Dim::fixed(Seqs, 2),
         Dim::bounded(Context, context),
         Dim::bounded(Rows, rows),
         Dim::fixed(Heads, 24),
         Dim::fixed(KvHeads, 8),
-        Dim::fixed(HeadDim, 128),
+        Dim::fixed(HeadDim, dim),
     ]);
     let q_p = Port {
         role: Role::Tokens,
@@ -39,7 +45,7 @@ pub fn kept_graph_sunk(mask: Mask, context: u64, rows: u64, sunk: bool) -> Graph
     };
     let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let (kk, vk) = (m.kept(kept.clone()), m.kept(kept));
-    let scale = 128f32.sqrt().recip();
+    let scale = (dim as f32).sqrt().recip();
     let out = if sunk {
         let si_p = Port {
             role: Role::Tokens,

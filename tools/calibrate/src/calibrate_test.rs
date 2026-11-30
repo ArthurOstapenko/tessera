@@ -89,6 +89,7 @@ fn grid_reaches_rules() {
         "flash_packed_cuda",
         "flash_packed_rocm",
         "flash_sunk_cuda",
+        "flash_sunk_cuda_fallback",
         "flash_sunk_rocm",
         "cuda_decode_sunk",
         "cuda_decode_verify_tc",

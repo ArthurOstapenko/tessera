@@ -15,7 +15,7 @@ use tessera_graph::{
 };
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, Pins};
-use tessera_lower::{Device, Limits, Settings, lower};
+use tessera_lower::{Compute, Device, Limits, Settings, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -248,9 +248,11 @@ fn run_sunk_parity(
         (48 + off, 128, 24, 8, 128, Mask::Causal, 128, true, true),
         (36 + off, 128, 12, 4, 64, Mask::Back(31), 64, false, true),
         (20 + off, 128, 8, 2, 128, Mask::Causal, 0, false, false),
+        (48 + off, 128, 24, 2, 256, Mask::Causal, 0, false, false),
     ];
-    if backend == Backend::Rocm {
-        cases.push((48, 128, 24, 2, 256, Mask::Causal, 0, false, false));
+    if backend == Backend::Cuda {
+        cases.push((80, 128, 8, 2, 256, Mask::Back(63), 128, true, false));
+        cases.push((72, 128, 8, 2, 256, Mask::Causal, 64, false, true));
     }
     for (rows, ctx, heads, kv_heads, dim, mask, rel_win, fused_rel, mixed) in cases {
         let g = sunk_graph(
@@ -262,7 +264,18 @@ fn run_sunk_parity(
             rel_win as u64,
             fused_rel,
         );
-        let plan = lower(&g, 0, &[(Context, ctx as u64), (Rows, rows as u64)], &dev).unwrap();
+        let case_dev = if backend == Backend::Cuda && dim == 256 {
+            dev.clone().with_compute(Compute::Bf16)
+        } else {
+            dev.clone()
+        };
+        let plan = lower(
+            &g,
+            0,
+            &[(Context, ctx as u64), (Rows, rows as u64)],
+            &case_dev,
+        )
+        .unwrap();
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), want_name);
 
@@ -307,38 +320,52 @@ fn run_sunk_parity(
     let kept_sunk = backend == Backend::Cuda;
     let krows = if kept_sunk { 72usize } else { 40usize };
     let kctx = if kept_sunk { 160u64 } else { 128u64 };
-    for &(kv_form, k_cos, k_diff) in kept_forms {
-        let kdev = dev.clone().pinned(Pins::default().kept(kv_form));
-        for mask in [Mask::Back(31), Mask::Causal] {
-            let gk = common::kept_graph_sunk(mask, kctx, krows as u64, kept_sunk);
-            let plan = lower(&gk, 0, &[(Context, kctx), (Rows, krows as u64)], &kdev).unwrap();
-            assert!(plan.steps.iter().any(|s| s.kernel.name() == want_name));
-            let mut store = Store::default();
-            let mut runner = open(plan, &settings).unwrap();
-            for chunk in 0..2u32 {
-                let pos: Vec<u32> = (0..krows as u32)
-                    .map(|i| chunk * krows as u32 + i)
-                    .collect();
-                let mut inputs = vec![
-                    fill_f32(vec![krows, 24, 128], &mut rng),
-                    fill_f32(vec![krows, 8, 128], &mut rng),
-                    fill_f32(vec![krows, 8, 128], &mut rng),
-                    Tensor::u32(vec![krows], vec![0u32; krows]),
-                    Tensor::u32(vec![krows], pos),
-                ];
-                if kept_sunk {
-                    inputs.push(fill_f32(vec![krows, 24], &mut rng));
+    let dims: &[usize] = if backend == Backend::Cuda {
+        &[128, 256]
+    } else {
+        &[128]
+    };
+    for &dim in dims {
+        for &(kv_form, k_cos, k_diff) in kept_forms {
+            let kdev = if backend == Backend::Cuda && dim == 256 {
+                dev.clone()
+                    .with_compute(Compute::Bf16)
+                    .pinned(Pins::default().kept(kv_form))
+            } else {
+                dev.clone().pinned(Pins::default().kept(kv_form))
+            };
+            for mask in [Mask::Back(31), Mask::Causal] {
+                let gk =
+                    common::kept_graph_sunk_dim(mask, kctx, krows as u64, dim as u64, kept_sunk);
+                let plan = lower(&gk, 0, &[(Context, kctx), (Rows, krows as u64)], &kdev).unwrap();
+                assert!(plan.steps.iter().any(|s| s.kernel.name() == want_name));
+                let mut store = Store::default();
+                let mut runner = open(plan, &settings).unwrap();
+                for chunk in 0..2u32 {
+                    let pos: Vec<u32> = (0..krows as u32)
+                        .map(|i| chunk * krows as u32 + i)
+                        .collect();
+                    let mut inputs = vec![
+                        fill_f32(vec![krows, 24, dim], &mut rng),
+                        fill_f32(vec![krows, 8, dim], &mut rng),
+                        fill_f32(vec![krows, 8, dim], &mut rng),
+                        Tensor::u32(vec![krows], vec![0u32; krows]),
+                        Tensor::u32(vec![krows], pos),
+                    ];
+                    if kept_sunk {
+                        inputs.push(fill_f32(vec![krows, 24], &mut rng));
+                    }
+                    let want = run_kept(&gk, &[], &mut store, 0, &inputs).unwrap();
+                    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+                    let got = runner.run(&views).unwrap().remove(0);
+                    let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+                    let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+                    assert!(
+                        cos >= k_cos && diff < k_diff,
+                        "{want_name} kept d={dim} {} {mask:?} chunk={chunk}: cos={cos:.6} diff={diff:.3e}",
+                        kv_form.name()
+                    );
                 }
-                let want = run_kept(&gk, &[], &mut store, 0, &inputs).unwrap();
-                let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                let got = runner.run(&views).unwrap().remove(0);
-                let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-                let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-                assert!(
-                    cos >= k_cos && diff < k_diff,
-                    "{want_name} kept {} {mask:?} chunk={chunk}: cos={cos:.6} diff={diff:.3e}",
-                    kv_form.name()
-                );
             }
         }
     }
@@ -355,11 +382,11 @@ fn rocm_sunk_parity() {
     );
 }
 
-fn cuda_gpu(arch: &str) -> Platform {
+fn cuda_gpu_named(arch: &str, name: &str) -> Platform {
     Platform::new(Asked {
         backend: "cuda",
         arch: arch.into(),
-        name: arch.into(),
+        name: name.into(),
         driver: String::new(),
         limits: Limits {
             group_bytes: 96 * 1024,
@@ -372,6 +399,10 @@ fn cuda_gpu(arch: &str) -> Platform {
     })
 }
 
+fn cuda_gpu(arch: &str) -> Platform {
+    cuda_gpu_named(arch, arch)
+}
+
 #[test]
 fn cuda_sunk_entries() {
     let src = cuda_sunk_source();
@@ -382,6 +413,10 @@ fn cuda_sunk_entries() {
         "cuda_flash_sunk_128_f32",
         "cuda_flash_sunk_128_bf16",
         "cuda_flash_sunk_128_fp8",
+        "cuda_flash_sunk_256_f32",
+        "cuda_flash_sunk_256_bf16",
+        "cuda_flash_sunk_256_fp8",
+        "cuda_flash_sunk_256_fp8_bf16",
     ] {
         assert!(src.contains(entry), "missing {entry}");
     }
@@ -389,33 +424,77 @@ fn cuda_sunk_entries() {
 
 #[test]
 fn cuda_sunk_selection() {
-    let g = common::kept_graph_sunk(Mask::Back(127), 256, 256, true);
+    let g128 = common::kept_graph_sunk(Mask::Back(127), 256, 256, true);
+    let g256 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 256, true);
     let sizes = [(Context, 256), (Rows, 128)];
-    let cases: [(&str, &'static dyn Load, &str); 4] = [
-        ("sm_120", F32_FORM, "cuda_flash_sunk_128_f32"),
-        ("sm_120", BF16_FORM, "cuda_flash_sunk_128_bf16"),
-        ("sm_120", FP8_FORM, "cuda_flash_sunk_128_fp8"),
-        ("sm_80", BF16_FORM, "cuda_flash_sunk_128_bf16"),
-    ];
-    for (arch, kv_form, want_entry) in cases {
+    let (ex, bf) = (Compute::Exact, Compute::Bf16);
+    let (r_cu, r_fb) = ("flash_sunk_cuda", "flash_sunk_cuda_fallback");
+    let check_sel = |g: &Graph, arch: &str, c: Compute, kv: &'static dyn Load, rule, suf| {
         let dev = Device::guess(&Settings::default())
             .on(cuda_gpu(arch))
-            .pinned(Pins::default().kept(kv_form));
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            .with_compute(c)
+            .pinned(Pins::default().kept(kv));
+        let plan = lower(g, 0, &sizes, &dev).unwrap();
         let hit = plan
             .steps
             .iter()
-            .find(|s| s.rule == "flash_sunk_cuda")
-            .unwrap_or_else(|| panic!("expected flash_sunk_cuda on {arch} kv={}", kv_form.name()));
-        assert_eq!(&*hit.kernel.entry(), want_entry);
+            .find(|s| s.rule == rule)
+            .unwrap_or_else(|| panic!("expected {rule} on {arch} kv={}", kv.name()));
+        assert_eq!(&*hit.kernel.entry(), format!("cuda_flash_sunk_{suf}"));
+    };
+    check_sel(&g128, "sm_120", ex, F32_FORM, r_cu, "128_f32");
+    check_sel(&g128, "sm_120", ex, BF16_FORM, r_cu, "128_bf16");
+    check_sel(&g128, "sm_120", ex, FP8_FORM, r_cu, "128_fp8");
+    check_sel(&g128, "sm_80", ex, BF16_FORM, r_cu, "128_bf16");
+    check_sel(&g256, "sm_120", bf, F32_FORM, r_cu, "256_f32");
+    check_sel(&g256, "sm_120", bf, BF16_FORM, r_cu, "256_bf16");
+    check_sel(&g256, "sm_120", bf, FP8_FORM, r_cu, "256_fp8");
+    check_sel(&g256, "sm_80", bf, FP8_FORM, r_fb, "256_fp8_bf16");
+    check_sel(&g256, "sm_89", bf, FP8_FORM, r_fb, "256_fp8_bf16");
+    check_sel(&g256, "sm_90", bf, FP8_FORM, r_fb, "256_fp8_bf16");
+
+    // D=256 CUDA falls back under Compute::Exact.
+    for kv_form in [F32_FORM, BF16_FORM, FP8_FORM] {
+        let dev = Device::guess(&Settings::default())
+            .on(cuda_gpu("sm_120"))
+            .with_compute(Compute::Exact)
+            .pinned(Pins::default().kept(kv_form));
+        let plan = lower(&g256, 0, &sizes, &dev).unwrap();
+        assert!(plan.steps.iter().all(|s| s.kernel.name() != r_cu));
     }
+
+    // Modeled BK and load_key match native FP8 vs fallback arch.
+    let sizes128 = [(Context, 128), (Rows, 128)];
+    let pick_step = |plat: Platform, rule: &str| {
+        let dev = Device::guess(&Settings::default())
+            .on(plat)
+            .with_compute(Compute::Bf16)
+            .pinned(Pins::default().kept(FP8_FORM));
+        lower(&g256, 0, &sizes128, &dev)
+            .unwrap()
+            .steps
+            .into_iter()
+            .find(|s| s.rule == rule)
+            .unwrap()
+    };
+    let step_fp8 = pick_step(cuda_gpu_named("sm_121", "NVIDIA GB10"), r_cu);
+    let step_fb = pick_step(cuda_gpu("sm_80"), r_fb);
+    let step_ada = pick_step(cuda_gpu("sm_89"), r_fb);
+    assert_eq!(&*step_fp8.kernel.entry(), "cuda_flash_sunk_256_fp8");
+    assert_eq!(&*step_fb.kernel.entry(), "cuda_flash_sunk_256_fp8_bf16");
+    assert_eq!(&*step_ada.kernel.entry(), "cuda_flash_sunk_256_fp8_bf16");
+    assert_eq!(step_fp8.kernel.load(128 * 24 * 256).unwrap().trips, 4.0);
+    assert_eq!(step_fb.kernel.load(128 * 24 * 256).unwrap().trips, 8.0);
+    assert_eq!(step_ada.kernel.load(128 * 24 * 256).unwrap().trips, 8.0);
+    assert_ne!(step_fp8.kernel.load_key(), step_fb.kernel.load_key());
+    assert_eq!(step_fb.kernel.load_key(), step_ada.kernel.load_key());
 
     // sm_75 lacks BF16 MMA tiles.
     let dev75 = Device::guess(&Settings::default())
         .on(cuda_gpu("sm_75"))
         .pinned(Pins::default().kept(BF16_FORM));
-    let plan75 = lower(&g, 0, &sizes, &dev75).unwrap();
-    assert!(plan75.steps.iter().all(|s| s.rule != "flash_sunk_cuda"));
+    let plan75 = lower(&g128, 0, &sizes, &dev75).unwrap();
+    assert!(plan75.steps.iter().all(|s| s.rule != r_cu));
 }
 
 #[test]
