@@ -32,6 +32,8 @@ fn delta_rule(
     #[build] kv_heads: u32,
     #[build] key_width: u32,
     #[build] width: u32,
+    #[build] decay_stride: u32,
+    #[build] decay_step: u32,
 ) {
     if gid() >= jobs {
         return;
@@ -48,10 +50,10 @@ fn delta_rule(
     for t in 0..rows {
         let row = (s * rows + t) * heads + h;
         let at = ((s * rows + t) * kv_heads + kh) as u64 * key_width as u64;
-        let fade = exp(decay[row as u64]);
+        let d_base = row as u64 * decay_stride as u64;
         let mut seen = 0.0f32;
         for i in 0..key_width {
-            col[i as usize] = col[i as usize] * fade;
+            col[i as usize] *= exp(decay[d_base + (i * decay_step) as u64]);
             seen += col[i as usize] * k[at + i as u64];
         }
         let o = row as u64 * width as u64 + j as u64;
@@ -85,6 +87,8 @@ slot_scan!(
         #[build] kv_heads: u32,
         #[build] key_width: u32,
         #[build] width: u32,
+        #[build] decay_stride: u32,
+        #[build] decay_step: u32,
     ),
     [slots, positions, out, rows],
     [s, r, pos, o, last],
@@ -122,10 +126,10 @@ slot_scan!(
     },
     step: {
         let at = (r * kv_heads + kh) as u64 * key_width as u64;
-        let fade = exp(decay[row as u64]);
+        let d_base = row as u64 * decay_stride as u64;
         let mut seen = 0.0f32;
         for i in 0..key_width {
-            col[i as usize] = col[i as usize] * fade;
+            col[i as usize] *= exp(decay[d_base + (i * decay_step) as u64]);
             seen += col[i as usize] * k[at + i as u64];
         }
         let change = (v[o] - seen) * rate[row as u64];
@@ -176,9 +180,16 @@ impl Delta {
         let d = &self.site;
         let [heads, kv_heads] = [d.heads, d.kv_heads].map(|n| n as u32);
         let [key_width, width] = [d.key_width, d.width].map(|n| n as u32);
+        let (decay_stride, decay_step) = if d.vector_decay {
+            (key_width, 1)
+        } else {
+            (1, 0)
+        };
         match d.state {
-            Some(_) => delta_rule_rows_ir(heads, kv_heads, key_width, width),
-            None => delta_rule_ir(heads, kv_heads, key_width, width),
+            Some(_) => {
+                delta_rule_rows_ir(heads, kv_heads, key_width, width, decay_stride, decay_step)
+            }
+            None => delta_rule_ir(heads, kv_heads, key_width, width, decay_stride, decay_step),
         }
     }
 }

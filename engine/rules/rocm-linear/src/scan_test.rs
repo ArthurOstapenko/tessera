@@ -49,6 +49,59 @@ fn rocm_delta_selection() {
     }
 }
 
+/// Scalar hand rule declines KDA vector decay.
+#[test]
+fn rocm_delta_declines_kda() {
+    let dev = Device::guess(&Settings::default()).on(rdna3_platform());
+    for (dk, rows) in [(128u64, 8u64), (128, 64), (64, 1)] {
+        let scalar = ragged_delta(8, [48, 16, dk, 128], 2048);
+        let sp = lower(&scalar, 0, &[(Rows, rows)], &dev).unwrap();
+        assert_eq!(sp.steps[0].kernel.name(), "rocm_delta_rows");
+
+        let m = Model::new(vec![Dim::fixed(Seqs, 8), Dim::bounded(Rows, 2048)]);
+        let f = |s: &[u64]| {
+            let mut dims: Vec<DimExpr> = vec![Rows.into()];
+            dims.extend(s.iter().copied().map(DimExpr::Const));
+            Port {
+                role: Role::Tokens,
+                ty: TensorType::new(dims, DType::F32),
+            }
+        };
+        let ids = TensorType::new([Rows], DType::U32);
+        let [q, k, v, g, b, slots, pos] = m.entry(
+            EntryKind::Step,
+            [
+                f(&[16, dk]),
+                f(&[16, dk]),
+                f(&[48, 128]),
+                f(&[48, dk]),
+                f(&[48]),
+                Port {
+                    role: Role::Slots,
+                    ty: ids.clone(),
+                },
+                Port {
+                    role: Role::Positions,
+                    ty: ids,
+                },
+            ],
+        );
+        let kept = m.kept(TensorType::new(
+            vec![
+                DimExpr::from(Seqs),
+                DimExpr::Const(48),
+                DimExpr::Const(dk),
+                DimExpr::Const(128),
+            ],
+            DType::F32,
+        ));
+        let out = m.delta_rows(0.125, &kept, [&q, &k, &v], [&g, &b], [&slots, &pos]);
+        let vec_g = m.finish([(Role::Logits, &out)]);
+        let vp = lower(&vec_g, 0, &[(Rows, rows)], &dev).unwrap();
+        assert_eq!(vp.steps[0].kernel.name(), "delta_rows");
+    }
+}
+
 #[test]
 fn rocm_delta_parity() {
     let Some((settings, _)) = rocm_gpu_setup() else {

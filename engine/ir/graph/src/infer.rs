@@ -401,7 +401,7 @@ fn delta(dims: &[Dim], a: &[&TensorType]) -> Result<TensorType, TypeError> {
         )
     })?;
     heads_fit(dims, [v, q, k], 2, 2, false)?;
-    delta_gates(dims, v, &a[3..5], 3)?;
+    delta_gates(dims, q, v, &a[3..5], 3)?;
     Ok(v.clone())
 }
 
@@ -434,7 +434,7 @@ fn delta_rows(dims: &[Dim], kept: &TensorType, a: &[&TensorType]) -> Result<Tens
         ErrorKind::Placement,
         || format!("ragged delta needs whole or head-split tensors, got {p:?}"),
     )?;
-    delta_gates(dims, v, &a[3..5], 2)?;
+    delta_gates(dims, q, v, &a[3..5], 2)?;
     row_ids(dims, &v.shape, a[5], a[6])?;
     Ok(v.clone())
 }
@@ -522,17 +522,29 @@ fn qsa(dims: &[Dim], op: &Qsa, a: &[&TensorType]) -> Result<TensorType, TypeErro
 
 fn delta_gates(
     dims: &[Dim],
+    q: &TensorType,
     v: &TensorType,
     gates: &[&TensorType],
     lead: usize,
 ) -> Result<(), TypeError> {
-    for gate in gates {
-        let fits = same_shape(dims, &gate.shape, &front(&v.shape, lead))?;
-        need(fits, ErrorKind::Shape, || {
-            format!("gates {} do not match values {}", gate.shape, v.shape)
-        })?;
-        side("gates", gate, v.dtype, v.placement)?;
-    }
+    let base = front(&v.shape, lead);
+    let (decay, rate) = (gates[0], gates[1]);
+    let mut vec_decay = base.0.clone();
+    vec_decay.push(q.shape.0[lead].clone());
+    let decay_fits = same_shape(dims, &decay.shape, &base)?
+        || same_shape(dims, &decay.shape, &Shape(vec_decay))?;
+    need(decay_fits, ErrorKind::Shape, || {
+        format!(
+            "decay {} does not match values {} or key dim {}",
+            decay.shape, v.shape, q.shape.0[lead]
+        )
+    })?;
+    side("gates", decay, v.dtype, v.placement)?;
+    let rate_fits = same_shape(dims, &rate.shape, &base)?;
+    need(rate_fits, ErrorKind::Shape, || {
+        format!("gates {} do not match values {}", rate.shape, v.shape)
+    })?;
+    side("gates", rate, v.dtype, v.placement)?;
     Ok(())
 }
 

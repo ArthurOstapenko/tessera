@@ -104,6 +104,9 @@ fn delta_commit(k: &HandDelta) -> Option<KernelRef> {
 /// The delta rule at `at` on f32 rows, with `kernels`.
 pub fn propose_delta(kernels: &'static DeltaKernels, tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: sites::Delta = tree.site(at)?;
+    if site.vector_decay {
+        return None;
+    }
     let (idx, [slots, positions]) = site.state?;
     let dec_f4 = site.rows.most() <= 16 && site.key_width == 128 && site.width.is_multiple_of(16);
     let entry = match (site.key_width, dec_f4) {

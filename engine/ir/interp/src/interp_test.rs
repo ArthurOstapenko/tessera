@@ -113,6 +113,45 @@ fn delta_rule_replaces_values() {
 }
 
 #[test]
+fn delta_rule_vector_decay() {
+    let keys = [Seqs, Context, KvHeads, HeadDim];
+    let vec_decay = [Seqs, Context, Heads, HeadDim];
+    let rates = [Seqs, Context, Heads];
+    let ports = [
+        typed(keys, DType::F32),
+        typed(keys, DType::F32),
+        typed([Seqs, Context, Heads, HeadDim], DType::F32),
+        typed(vec_decay, DType::F32),
+        typed(rates, DType::F32),
+    ];
+    let half = 0.5f32.ln();
+    let quarter = 0.25f32.ln();
+    // Each key channel decays independently per head.
+    let inputs = [
+        Tensor::f32(vec![1, 3, 1, 2], vec![1., 0., 0., 1., 1., 1.]),
+        Tensor::f32(vec![1, 3, 1, 2], vec![1., 0., 0., 1., 0., 0.]),
+        Tensor::f32(
+            vec![1, 3, 2, 2],
+            vec![2., 4., 2., 4., 0., 8., 0., 8., 0., 0., 0., 0.],
+        ),
+        Tensor::f32(
+            vec![1, 3, 2, 2],
+            vec![
+                0., 0., 0., 0., // t=0: h0, h1
+                half, quarter, quarter, half, // t=1: h0, h1
+                quarter, half, half, quarter, // t=2: h0, h1
+            ],
+        ),
+        Tensor::f32(vec![1, 3, 2], vec![1., 1., 1., 1., 0., 0.]),
+    ];
+    let out = eval(ports, &inputs, None, |m, [q, k, v, g, b]| {
+        [m.delta(1.0, [&q, &k, &v], [&g, &b])]
+    });
+    let want = [2., 4., 2., 4., 0., 8., 0., 8., 0.25, 4.5, 0.25, 2.5];
+    close(&out.unwrap()[0], &want);
+}
+
+#[test]
 fn narrow_values() {
     let m = model();
     let shape = [Seqs, Context, Heads, HeadDim];

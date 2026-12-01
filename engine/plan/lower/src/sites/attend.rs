@@ -243,6 +243,8 @@ pub struct Delta {
     pub kv_heads: usize,
     pub key_width: usize,
     pub width: usize,
+    /// True when log-decay has per-key-channel shape `[..., Heads, Dk]` (KDA).
+    pub vector_decay: bool,
 }
 
 impl Pattern for Delta {
@@ -261,6 +263,7 @@ impl Pattern for Delta {
                 return None;
             };
             let seqs = *tree.fixed_kept(idx)?.first()?;
+            let vector_decay = tree.node(dec_t).shape.len() == 3;
             return Some(Self {
                 scale: d.scale,
                 reads: [q_t, k_t, v_t, dec_t, rate_t],
@@ -271,6 +274,7 @@ impl Pattern for Delta {
                 kv_heads,
                 key_width,
                 width,
+                vector_decay,
             });
         }
         let reads: [T; 5] = node.args[..].try_into().ok()?;
@@ -284,6 +288,7 @@ impl Pattern for Delta {
         else {
             return None;
         };
+        let vector_decay = tree.node(reads[3]).shape.len() == 4;
         Some(Self {
             scale: d.scale,
             reads,
@@ -294,6 +299,7 @@ impl Pattern for Delta {
             kv_heads,
             key_width,
             width,
+            vector_decay,
         })
     }
 }

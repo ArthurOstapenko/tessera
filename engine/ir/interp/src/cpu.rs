@@ -434,11 +434,13 @@ pub(crate) fn delta_rows(
     let group = heads / kv_heads;
     let (qs, ks, vs) = (q.floats()?, k.floats()?, v.floats()?);
     let (gs, rates) = (g.floats()?, beta.floats()?);
+    let vector_decay = g.shape.len() == 3;
     let (slots, positions) = (slots.indices()?, positions.indices()?);
     let mut out = vec![0.0; rows * heads * dv];
     let mut prev = vec![usize::MAX; seqs];
     let mut last = vec![0.0f32; seqs * heads * dv];
     let mut query = vec![0.0; dk];
+    let mut fade = vec![0.0; dk];
     let mut col = vec![0.0; dk];
     for r in 0..rows {
         let (s, pos) = (slots[r], positions[r]);
@@ -461,13 +463,19 @@ pub(crate) fn delta_rows(
             for (qi, &x) in query.iter_mut().zip(&qs[at..at + dk]) {
                 *qi = x * d.scale;
             }
-            let fade = gs[row].exp();
+            if vector_decay {
+                for (fi, &gi) in fade.iter_mut().zip(&gs[row * dk..(row + 1) * dk]) {
+                    *fi = gi.exp();
+                }
+            } else {
+                fade.fill(gs[row].exp());
+            }
             let values = &vs[row * dv..(row + 1) * dv];
             let head_st = &mut st[h * dk * dv..(h + 1) * dk * dv];
             let o = &mut dst[h * dv..(h + 1) * dv];
             for j in 0..dv {
                 for i in 0..dk {
-                    col[i] = head_st[i * dv + j] * fade;
+                    col[i] = head_st[i * dv + j] * fade[i];
                 }
                 let change = (values[j] - acc.dot(&col, key)) * rates[row];
                 for i in 0..dk {
@@ -494,9 +502,11 @@ pub(crate) fn delta(n: &Numerics, d: &Delta, args: [&Tensor; 5]) -> Result<Tenso
     let group = heads / kv_heads;
     let (qs, ks, vs) = (q.floats()?, k.floats()?, v.floats()?);
     let (gs, rates) = (g.floats()?, beta.floats()?);
+    let vector_decay = g.shape.len() == 4;
     let mut out = vec![0.0; seqs * ctx * heads * dv];
     let mut state = vec![0.0; dv * dk];
     let mut query = vec![0.0; dk];
+    let mut fade = vec![0.0; dk];
     for s in 0..seqs {
         for h in 0..heads {
             state.fill(0.0);
@@ -507,11 +517,19 @@ pub(crate) fn delta(n: &Numerics, d: &Delta, args: [&Tensor; 5]) -> Result<Tenso
                 for (qi, &x) in query.iter_mut().zip(&qs[at..at + dk]) {
                     *qi = x * d.scale;
                 }
-                let decay = gs[row].exp();
+                if vector_decay {
+                    for (fi, &gi) in fade.iter_mut().zip(&gs[row * dk..(row + 1) * dk]) {
+                        *fi = gi.exp();
+                    }
+                } else {
+                    fade.fill(gs[row].exp());
+                }
                 let values = &vs[row * dv..(row + 1) * dv];
                 let o = &mut out[row * dv..(row + 1) * dv];
                 for ((col, &value), oj) in state.chunks_mut(dk).zip(values).zip(o) {
-                    col.iter_mut().for_each(|x| *x *= decay);
+                    for (x, &f) in col.iter_mut().zip(&fade) {
+                        *x *= f;
+                    }
                     let change = (value - acc.dot(col, key)) * rates[row];
                     for (x, &ki) in col.iter_mut().zip(key) {
                         *x += ki * change;
