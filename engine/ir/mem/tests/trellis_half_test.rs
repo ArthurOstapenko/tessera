@@ -4,8 +4,8 @@ use tessera_graph::F16;
 use tessera_mem::form::Form;
 use tessera_mem::trellis::{
     Codebook, INPUT_SIDE, TRELLIS_K1P5_PMUL1X_F16, TRELLIS_K1P5_PMUL1X_F16_ROT,
-    TRELLIS_K2P5_PMUL1X_F16, form_for, form_for_half, packed, parse_form, rotated, turned_for,
-    turned_for_half,
+    TRELLIS_K2P5_PMUL1X_F16, form_for, form_for_half, packed, parse_form, parse_form_half, rotated,
+    turned_for, turned_for_half,
 };
 
 fn same_part(
@@ -113,6 +113,22 @@ fn half_width_tiles() {
             );
         }
         assert_eq!(parse_form(form.name()), None);
+        let want_book = if book == Codebook::Pmcgx { 2 } else { 3 };
+        assert_eq!(parse_form_half(form.name()), Some((k2, want_book)));
+    }
+    for (name, want) in [
+        ("trellis_k2", Some((4, 0))),
+        ("trellis_k3_mul1", Some((6, 1))),
+        ("trellis_k4_pmcgx", Some((8, 2))),
+        ("trellis_k2_pmul1x_f16", Some((4, 3))),
+        ("trellis_k3_pmul1x_f16", Some((6, 3))),
+        ("trellis_k4_pmul1x_f16", Some((8, 3))),
+        ("trellis_k1p5", None),
+        ("trellis_k2p5_mul1", None),
+        ("trellis_k5_pmul1x_f16", None),
+        ("trellis_k2_pmul1x_f16_rot", None),
+    ] {
+        assert_eq!(parse_form_half(name), want, "{name}");
     }
     for non_pair in [Codebook::Mcg, Codebook::Mul1] {
         for k2 in [3, 5] {

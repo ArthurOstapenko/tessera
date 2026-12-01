@@ -919,13 +919,21 @@ pub fn rotated(t: &[f32], inp: usize, out: usize, suh: &[f32], svh: &[f32]) -> V
 
 /// Parses `trellis_k{2,3,4}[_{mul1,pmcgx}]` for legacy GPU decoders.
 pub fn parse_form(name: &str) -> Option<(u32, u32)> {
+    let (k2, book) = parse_form_half(name)?;
+    (k2 % 2 == 0 && book <= 2).then_some((k2 / 2, book))
+}
+
+/// Parses `trellis_k{1p5,2,2p5,3,4}[_{mul1,pmcgx,pmul1x_f16}]` as `(2*k, book)`.
+pub fn parse_form_half(name: &str) -> Option<(u32, u32)> {
     let rest = name.strip_prefix("trellis_k")?;
-    let (k, book) = [("_pmcgx", 2), ("_mul1", 1)]
+    let (k, book) = [("_pmul1x_f16", 3), ("_pmcgx", 2), ("_mul1", 1)]
         .into_iter()
         .find_map(|(s, b)| rest.strip_suffix(s).map(|k| (k, b)))
         .unwrap_or((rest, 0));
-    let bits: u32 = k.parse().ok()?;
-    (2..=4).contains(&bits).then_some((bits, book))
+    let k2 = [("1p5", 3), ("2", 4), ("2p5", 5), ("3", 6), ("4", 8)]
+        .into_iter()
+        .find_map(|(s, v)| (s == k && (v % 2 == 0 || book >= 2)).then_some(v))?;
+    Some((k2, book))
 }
 
 /// Parses `trellis_mix[_{mul1,pmcgx}]` for legacy GPU decoders.
