@@ -707,7 +707,7 @@ struct PickedTrellisMetal {
 }
 
 fn picked_entry(p: &PickedTrellisMetal) -> &'static str {
-    if p.bits == 0 && p.book == 2 && p.site.turned {
+    if p.book == 2 && p.site.turned {
         "tm_pickmix_pmcgx_t"
     } else {
         "tm_picked_gen"
@@ -824,7 +824,7 @@ fn picked_pf_accepts(p: &PickedTrellisPfMetal, input: usize, form: &dyn Stored) 
 }
 
 fn picked_pf_fast(p: &PickedTrellisPfMetal) -> bool {
-    p.bits == 0 && p.book == 2 && p.site.turned
+    p.book == 2 && p.site.turned
 }
 
 fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {

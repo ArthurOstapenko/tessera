@@ -223,12 +223,12 @@ fn knobs_override_picked_schedule() {
     };
 
     // rows=4 (8 routed rows) stays ungrouped by default.
-    assert_eq!(pick(4, &[]), ["tm_picked_gen"]);
+    assert_eq!(pick(4, &[]), ["tm_pickmix_pmcgx_t"]);
 
     // group_min_rows=4 enables grouped decode at 8 routed rows.
     assert_eq!(
         pick(4, &["picked_trellis_metal:group_min_rows=4"]),
-        ["tm_pick_group", "tm_pickgrp_gen"]
+        ["tm_pick_group", "tm_pickgrp_pmcgx_t"]
     );
 
     // pf_min_rows=8 and pf_density=1 enable pf16 at 8 routed rows.
@@ -241,14 +241,14 @@ fn knobs_override_picked_schedule() {
                 "picked_trellis_metal:pf_density=1",
             ]
         ),
-        ["tm_pick_group", "tm_pick_pf16_gen"]
+        ["tm_pick_group", "tm_pickmix_pf16_pmcgx_t"]
     );
 
     // pf_bm32_per_expert=32 switches 200 routed rows from pf32 to pf16.
-    assert_eq!(pick(100, &[]), ["tm_pick_group", "tm_pick_pf32_gen"]);
+    assert_eq!(pick(100, &[]), ["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"]);
     assert_eq!(
         pick(100, &["picked_trellis_metal:pf_bm32_per_expert=32"]),
-        ["tm_pick_group", "tm_pick_pf16_gen"]
+        ["tm_pick_group", "tm_pickmix_pf16_pmcgx_t"]
     );
 }
 
@@ -297,9 +297,12 @@ fn knobs_scoped_rows_chip() {
             PICKED_RULE,
         )
     };
-    assert_eq!(pick_at("apple9", 4), ["tm_pick_group", "tm_pickgrp_gen"]);
-    assert_eq!(pick_at("apple8", 4), ["tm_picked_gen"]);
-    assert_eq!(pick_at("apple9", 5), ["tm_picked_gen"]);
+    assert_eq!(
+        pick_at("apple9", 4),
+        ["tm_pick_group", "tm_pickgrp_pmcgx_t"]
+    );
+    assert_eq!(pick_at("apple8", 4), ["tm_pickmix_pmcgx_t"]);
+    assert_eq!(pick_at("apple9", 5), ["tm_pickmix_pmcgx_t"]);
 }
 
 #[test]
