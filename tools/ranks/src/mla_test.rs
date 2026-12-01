@@ -130,13 +130,17 @@ fn mla_bundle() {
     std::fs::write(dir.join("tokenizer.json"), vocab).unwrap();
     std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
     let bundle = tessera_bundle::load(&dir, 1, ROWS as u64).unwrap();
-    let step = tessera_models::mla::stepper::<tessera_models::mla::Moe>(&c);
+    let step = tessera_models::mla::stepper_host_embed::<tessera_models::mla::Moe>(&c);
     assert_eq!(bundle.graph, step);
+    let mut ple = tessera_engine::PleStore::open(bundle.ple.expect("host embed")).unwrap();
+    let row0 = ple.fill_tokens(&[0], 1).unwrap();
+    let want0 = BF16_FORM.roundtrip(&floats[0].floats().unwrap()[..64]);
+    assert_eq!(row0.floats().unwrap(), want0.as_slice());
     assert_eq!(bundle.tokenizer.encode("a").unwrap(), [0]);
     let mut read = 0;
     let streamed = bundle.weights.each(|at, got| {
         read += 1;
-        let want = BF16_FORM.pack(floats[at as usize].floats().unwrap());
+        let want = BF16_FORM.pack(floats[at as usize + 1].floats().unwrap());
         let filed = got.held(Reads::Cached).map_err(|e| e.to_string())?;
         match filed.as_ref().unwrap_or(got) {
             Weight::Packed(_, bytes) if *bytes == want => Ok(()),
@@ -145,5 +149,5 @@ fn mla_bundle() {
     });
     streamed.unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(read, floats.len());
+    assert_eq!(read, floats.len() - 1);
 }

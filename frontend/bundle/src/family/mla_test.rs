@@ -1,8 +1,9 @@
-use super::mla::{validate_vision_slices, vision_rules};
+use super::mla::{host_embed, validate_vision_slices, vision_rules};
 use crate::names::resolve;
 use tessera_checkpoint::{Slice, Stored};
-use tessera_engine::Linear;
 use tessera_engine::glm53_vision::{Config as VisionConfig, vision_program};
+use tessera_engine::mla::Config as MlaConfig;
+use tessera_engine::{Linear, PleStore};
 
 fn released_slices(out_hidden: usize) -> Vec<Slice> {
     let s = |name: String, shape: Vec<usize>| Slice {
@@ -87,4 +88,37 @@ fn glm53_vision_rules_resolve() {
             .iter()
             .any(|c| c.name == "model.visual.row_break_embed")
     );
+}
+
+#[test]
+fn mla_host_embed_table() {
+    let mut cfg = MlaConfig::deepseek_small();
+    (cfg.stack.vocab, cfg.stack.hidden) = (4, 8);
+    let n = 4 * 8;
+    let b1: Vec<u8> = vec![1.0f32; n]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let b2: Vec<u8> = vec![2.0f32; n]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let hdr = format!(
+        r#"{{"model.language_model.embed_tokens.weight":{{"dtype":"F32","shape":[4,8],"data_offsets":[0,{s}]}},"model.embed_tokens.weight":{{"dtype":"F32","shape":[4,8],"data_offsets":[{s},{e}]}}}}"#,
+        s = b1.len(),
+        e = b1.len() + b2.len()
+    );
+    let mut raw = (hdr.len() as u64).to_le_bytes().to_vec();
+    raw.extend_from_slice(hdr.as_bytes());
+    raw.extend_from_slice(&b1);
+    raw.extend_from_slice(&b2);
+    let dir = tessera_testkit::scratch(&format!("{}-mla-emb", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), raw).unwrap();
+    let ple = host_embed(&dir, None, &[], &cfg).unwrap().unwrap();
+    let mut store = PleStore::open(ple).unwrap();
+    let row = store.fill_tokens(&[0], 1).unwrap();
+    assert_eq!(row.floats().unwrap(), &[2.0f32; 8]);
+    cfg.stack.vocab = 5;
+    assert!(host_embed(&dir, None, &[], &cfg).unwrap().is_none());
 }

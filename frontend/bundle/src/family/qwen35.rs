@@ -59,21 +59,23 @@ fn direct_format(dtype: &str) -> Option<PleRowFormat> {
     }
 }
 
-pub(crate) fn host_embed_dir(
+pub(crate) fn host_embed_named(
     dir: &Path,
     manifest: Option<&str>,
     user: &[Rule],
-    tied: bool,
+    stems: &[&str],
+    want: Option<[usize; 2]>,
 ) -> Result<Option<PleConfig>> {
-    if tied || !user.is_empty() || dir.is_file() {
+    if !user.is_empty() || dir.is_file() {
         return Ok(None);
     }
+    let shape_ok = |s: &[usize]| s.len() == 2 && want.is_none_or(|w| s == w);
     if exlr8::is_release(dir) {
         let release = exlr8::open_manifest(dir, manifest)?;
-        for stem in EMBED_STEMS {
+        for stem in stems {
             let name = format!("{stem}.weight");
             if let Some(span) = release.raw_location(&name)?
-                && span.shape.len() == 2
+                && shape_ok(&span.shape)
                 && let Some(fmt) = direct_format(&span.dtype)
             {
                 return Ok(Some(PleConfig::direct(
@@ -89,13 +91,13 @@ pub(crate) fn host_embed_dir(
         return Ok(None);
     }
     let shards = Shards::open(dir)?;
-    for stem in EMBED_STEMS {
+    for stem in stems {
         let name = format!("{stem}.weight");
         if let Some((path, offset, _)) = shards.location(&name)
             && let Some(dtype) = shards.dtype(&name)
             && let Some(fmt) = direct_format(dtype)
             && let Some(shape) = shards.shape(&name)
-            && shape.len() == 2
+            && shape_ok(shape)
         {
             return Ok(Some(PleConfig::direct(
                 path.to_path_buf(),
@@ -108,6 +110,18 @@ pub(crate) fn host_embed_dir(
         }
     }
     Ok(None)
+}
+
+pub(crate) fn host_embed_dir(
+    dir: &Path,
+    manifest: Option<&str>,
+    user: &[Rule],
+    tied: bool,
+) -> Result<Option<PleConfig>> {
+    if tied {
+        return Ok(None);
+    }
+    host_embed_named(dir, manifest, user, EMBED_STEMS, None)
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {

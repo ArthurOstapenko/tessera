@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use tessera_checkpoint::{Offer, Slice};
 use tessera_engine::glm53_vision::{Config as VisionConfig, vision_program};
 use tessera_engine::hf::ROPE_THETA;
-use tessera_engine::mla::{Config, Index, Moe, RotatedMoe, program, stepper};
-use tessera_engine::{Graph, Linear, Pins, Stack, Steps, Weight};
+use tessera_engine::mla::{Config, Index, Moe, RotatedMoe, program, stepper, stepper_host_embed};
+use tessera_engine::{Graph, Linear, Pins, PleConfig, Stack, Steps, Weight};
 
 const GLM53_HIDDEN: u64 = 6144;
 const GLM53_MERGER_FFN: u64 = 10_240;
@@ -65,11 +65,29 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part, Box<dyn Error + Send + Sync>> {
     )
 }
 
+const MLA_EMBED_STEM: &str = "model.embed_tokens";
+
+pub(crate) fn host_embed(
+    dir: &Path,
+    manifest: Option<&str>,
+    user: &[Rule],
+    cfg: &Config,
+) -> Result<Option<PleConfig>, Box<dyn Error + Send + Sync>> {
+    let want = [cfg.stack.vocab as usize, cfg.stack.hidden as usize];
+    crate::family::qwen35::host_embed_named(dir, manifest, user, &[MLA_EMBED_STEM], Some(want))
+}
+
+fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>, Box<dyn Error + Send + Sync>> {
+    let cfg = config(ask.json, ask.sizes[0], ask.sizes[1])?;
+    host_embed(ask.dir, ask.manifest, ask.user, &cfg)
+}
+
 arch!(
     "mla",
     [Spot::Probe("DeepSeek-V3 config keys", probe)],
     step: step,
     part: part,
+    ple: ple,
     vision: vision,
 );
 
@@ -233,7 +251,7 @@ pub(crate) fn moe_rules(layer: u64, moe_prefix: &str, rotated: bool, rules: &mut
 /// Each weight's HF slice. `rotated` names GLM's exlr8 experts.
 pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
     let mut rules: Vec<Rule> = Vec::new();
-    rules.push(("embed".into(), "model.embed_tokens".into()));
+    rules.push(("embed".into(), MLA_EMBED_STEM.into()));
     rules.push(("norm".into(), "model.norm".into()));
     rules.push(("head".into(), "lm_head".into()));
     let mut indexers = 0;
@@ -506,11 +524,17 @@ fn open(
         config.stack.taps = taps.to_vec();
         rules.extend(user.iter().cloned());
     }
-    let graph = match (rotated, step.is_some()) {
-        (true, true) => stepper::<RotatedMoe>(&config),
-        (true, false) => program::<RotatedMoe>(&config),
-        (false, true) => stepper::<Moe>(&config),
-        (false, false) => program::<Moe>(&config),
+    let host_embed = match step {
+        Some((user, _, _)) => host_embed(dir, manifest, user, &config)?.is_some(),
+        None => false,
+    };
+    let graph = match (rotated, step.is_some(), host_embed) {
+        (true, true, true) => stepper_host_embed::<RotatedMoe>(&config),
+        (true, true, false) => stepper::<RotatedMoe>(&config),
+        (true, false, _) => program::<RotatedMoe>(&config),
+        (false, true, true) => stepper_host_embed::<Moe>(&config),
+        (false, true, false) => stepper::<Moe>(&config),
+        (false, false, _) => program::<Moe>(&config),
     };
     let pins = pins(&graph, &*offer, config.stack.layers, &[&rules])?;
     Ok(Release {

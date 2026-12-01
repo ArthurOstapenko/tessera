@@ -242,9 +242,7 @@ pub type RotatedMoe = MoeOf<CodedExperts>;
 
 /// Layer `l` uses `dense[l]`, or `moe[l - DENSE_LAYERS]`.
 #[derive(Weights)]
-pub struct Mla<R: Routed> {
-    #[shape(Vocab, Hidden)]
-    pub embed: Embed,
+pub struct MlaBody<R: Routed> {
     #[shape(Layers)]
     pub attn: Vec<Attention>,
     /// One per indexing layer, in layer order.
@@ -260,6 +258,15 @@ pub struct Mla<R: Routed> {
     pub norm: Norm,
     #[shape(Hidden, Vocab)]
     pub head: Linear,
+}
+
+/// Full MLA weights including device token embeddings.
+#[derive(Weights)]
+pub struct Mla<R: Routed> {
+    #[shape(Vocab, Hidden)]
+    pub embed: Embed,
+    #[flatten]
+    pub body: MlaBody<R>,
 }
 
 /// One layer's kept KV cache and optional index keys.
@@ -282,6 +289,8 @@ struct Pass<'a> {
     m: &'a Model,
     c: &'a Config,
     positions: &'a Tensor,
+    /// Host-backed token embeddings when `Role::Ple` replaces `embed`.
+    ple: Option<&'a Tensor>,
     /// Optional visual embeddings and keep mask (`1` text, `0` visual).
     visual: Option<(&'a Tensor, &'a Tensor)>,
     /// When stepping: each row's slot, and every layer's kept rows.
@@ -301,11 +310,12 @@ pub fn forward<R: Routed>(
         m,
         c,
         positions,
+        ple: None,
         visual: None,
         step: None,
         calib: CalibTaps::default(),
     };
-    pass.logits(w, tokens)
+    pass.logits(&w.body, Some(&w.embed), tokens)
 }
 
 impl Pass<'_> {
@@ -313,27 +323,28 @@ impl Pass<'_> {
         self.calib.note(tap, t);
     }
 
-    fn logits<R: Routed>(&self, w: &Mla<R>, tokens: &Tensor) -> Tensor {
-        self.logits_taps(w, tokens, &[]).0
+    fn logits<R: Routed>(&self, w: &MlaBody<R>, embed: Option<&Embed>, tokens: &Tensor) -> Tensor {
+        self.logits_taps(w, embed, tokens, &[]).0
     }
 
     /// Logits, and joined tapped layers when requested.
     fn logits_taps<R: Routed>(
         &self,
-        w: &Mla<R>,
+        w: &MlaBody<R>,
+        embed: Option<&Embed>,
         tokens: &Tensor,
         layers: &[u64],
     ) -> (Tensor, Option<Tensor>) {
         if layers.is_empty() {
             let [logits] = self.m.composite(Composite::Model, || {
-                let x = self.trunk(w, tokens, |_, _| {});
+                let x = self.trunk(w, embed, tokens, |_, _| {});
                 [x.rms_norm(&w.norm, self.c.eps).matmul(&w.head)]
             });
             return (logits, None);
         }
         let [logits, tapped] = self.m.composite(Composite::Model, || {
             let mut sink = TapSink::new(layers);
-            let x = self.trunk(w, tokens, |at, row| sink.record(at, row));
+            let x = self.trunk(w, embed, tokens, |at, row| sink.record(at, row));
             let h = x.rms_norm(&w.norm, self.c.eps);
             sink.record(self.c.stack.layers + 1, &h);
             let logits = h.matmul(&w.head);
@@ -345,12 +356,16 @@ impl Pass<'_> {
     /// The residual rows. `tap` sees each layer's, counting from 1.
     fn trunk<R: Routed>(
         &self,
-        w: &Mla<R>,
+        w: &MlaBody<R>,
+        embed: Option<&Embed>,
         tokens: &Tensor,
         mut tap: impl FnMut(u64, &Tensor),
     ) -> Tensor {
         let (m, c) = (self.m, self.c);
-        let base_emb = m.embed(tokens, &w.embed);
+        let base_emb = match self.ple {
+            Some(p) => p.clone(),
+            None => m.embed(tokens, embed.expect("embed")),
+        };
         let axis = self.lead([]).len() as u32;
         let mut x = match self.visual {
             Some((embeds, mask)) => base_emb.mul(&mask.expand(axis, Hidden)).add(embeds),
@@ -380,7 +395,7 @@ impl Pass<'_> {
     /// One decoder layer, and the keys its attention picked.
     fn layer<R: Routed>(
         &self,
-        w: &Mla<R>,
+        w: &MlaBody<R>,
         l: usize,
         x: &Tensor,
         read: Keys,
@@ -643,11 +658,12 @@ pub fn program<R: Routed>(c: &Config) -> Graph {
         m: &m,
         c,
         positions: &positions,
+        ple: None,
         visual: Some((&embeds, &mask)),
         step: None,
         calib: CalibTaps::default(),
     };
-    let logits = pass.logits(&w, &tokens);
+    let logits = pass.logits(&w.body, Some(&w.embed), &tokens);
     m.finish([(Role::Logits, &logits)])
 }
 
@@ -660,27 +676,46 @@ pub fn calib_program<R: Routed>(c: &Config) -> Graph {
         m: &m,
         c,
         positions: &positions,
+        ple: None,
         visual: None,
         step: None,
         calib: CalibTaps::on(),
     };
-    let logits = pass.logits(&w, &tokens);
+    let logits = pass.logits(&w.body, Some(&w.embed), &tokens);
     pass.calib.finish(&m, &logits)
 }
 
 /// One step entry: rows in, each row's likeliest token out.
 pub fn stepper<R: Routed>(c: &Config) -> Graph {
+    stepper_of::<R>(c, false)
+}
+
+/// Step entry reading token embeddings from host `Role::Ple`.
+pub fn stepper_host_embed<R: Routed>(c: &Config) -> Graph {
+    stepper_of::<R>(c, true)
+}
+
+fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let mut dims = c.dims();
     let size = Size::Bounded(c.stack.max_context);
     dims.push(Dim { name: Rows, size });
     let m = Model::new(dims);
-    let w: Mla<R> = tessera_trace::declare(&m);
+    let (embed, body) = if host_embed {
+        (None, tessera_trace::declare::<MlaBody<R>>(&m))
+    } else {
+        let w: Mla<R> = tessera_trace::declare(&m);
+        (Some(w.embed), w.body)
+    };
     let masked = c.stack.steps == Steps::Masked;
     let mut ports = vec![
         port(Role::Tokens, [Rows], DType::U32),
         port(Role::Positions, [Rows], DType::U32),
         port(Role::Slots, [Rows], DType::U32),
     ];
+    if host_embed {
+        ports.push(port(Role::Ple, [Rows, Hidden], DType::F32));
+    }
+    let vis_at = ports.len();
     if c.multimodal {
         ports.push(port(Role::Visual, [Rows, Hidden], DType::F32));
         ports.push(port(
@@ -693,7 +728,8 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
         ports.push(mask_port());
     }
     let ins = m.entry_many(EntryKind::Step, &ports);
-    let visual = c.multimodal.then(|| (&ins[3], &ins[4]));
+    let ple = host_embed.then(|| &ins[3]);
+    let visual = c.multimodal.then(|| (&ins[vis_at], &ins[vis_at + 1]));
     let allowed = masked.then(|| ins.last().expect("mask port"));
     let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
     let idx_ty = TensorType::new(rows([INDEX_DIM.into()]), DType::F32);
@@ -705,12 +741,24 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
         m: &m,
         c,
         positions: &ins[1],
+        ple,
         visual,
         step: Some((&ins[2], (0..c.stack.layers).map(cache).collect())),
         calib: CalibTaps::default(),
     };
-    let (logits, taps) = pass.logits_taps(&w, &ins[0], &c.stack.taps);
-    pick(&m, &logits, allowed, taps.as_ref())
+    let (logits, taps) = pass.logits_taps(&body, embed.as_ref(), &ins[0], &c.stack.taps);
+    if c.stack.taps.is_empty() {
+        return pick(&m, &logits, allowed, taps.as_ref());
+    }
+    let _ = pick(&m, &logits, allowed, taps.as_ref());
+    // Shared unembed entry for headless MTP drafting.
+    let [h_in] = m.entry(
+        EntryKind::Forward,
+        [port(Role::Taps, [Rows, Hidden], DType::F32)],
+    );
+    let head_logits = h_in.matmul(&body.head);
+    let head_ids = head_logits.top_k(1u64).reshape([Rows]);
+    m.finish([(Role::Tokens, &head_ids), (Role::Logits, &head_logits)])
 }
 
 /// One cached MLA and MoE layer pass.
@@ -736,6 +784,7 @@ pub(crate) fn step_layer<R: Routed>(
         m,
         c,
         positions,
+        ple: None,
         visual: None,
         step: Some((slots, vec![cache])),
         calib: CalibTaps::default(),

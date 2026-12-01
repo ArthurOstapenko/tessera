@@ -55,6 +55,96 @@ pub struct Mtp<R: Routed> {
     pub head: Linear,
 }
 
+#[derive(Weights)]
+struct MtpEmbed {
+    #[shape(Vocab, Hidden)]
+    embed: Embed,
+}
+
+#[derive(Weights)]
+struct MtpBody<R: Routed> {
+    #[shape(Hidden)]
+    enorm: Norm,
+    #[shape(Hidden)]
+    hnorm: Norm,
+    #[shape(Hidden * 2, Hidden)]
+    eh_proj: Linear,
+    attn: Attention,
+    #[shape(INDEX_LAYERS)]
+    indexers: Vec<Indexer>,
+    #[shape(Hidden)]
+    mlp_norm: Norm,
+    moe: R,
+    #[shape(Hidden)]
+    norm: Norm,
+}
+
+/// Headless MTP step entry sharing the target output head.
+pub fn headless_stepper<R: Routed>(c: &Config) -> Graph {
+    headless_of::<R>(c, false)
+}
+
+/// Headless MTP step entry with host `Role::Ple` embeddings.
+pub fn headless_host_embed<R: Routed>(c: &Config) -> Graph {
+    headless_of::<R>(c, true)
+}
+
+fn headless_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
+    assert_eq!(c.stack.layers, 1, "mtp graph expects one layer");
+    let mut dims = c.dims();
+    dims.push(Dim {
+        name: Rows,
+        size: Size::Bounded(c.stack.max_context),
+    });
+    let m = Model::new(dims);
+    let embed_w = (!host_embed).then(|| tessera_trace::declare::<MtpEmbed>(&m).embed);
+    let w: MtpBody<R> = tessera_trace::declare(&m);
+    let port = |role, shape: Vec<DimExpr>, dtype| Port {
+        role,
+        ty: TensorType::new(shape, dtype),
+    };
+    let mut ports = vec![
+        port(Role::Tokens, vec![Rows.into()], DType::U32),
+        port(Role::Positions, vec![Rows.into()], DType::U32),
+        port(Role::Slots, vec![Rows.into()], DType::U32),
+        port(Role::Taps, vec![Rows.into(), Hidden.into()], DType::F32),
+        port(Role::Taps, vec![Rows.into(), DimExpr::Const(1)], DType::F32),
+    ];
+    if host_embed {
+        ports.push(port(
+            Role::Ple,
+            vec![Rows.into(), Hidden.into()],
+            DType::F32,
+        ));
+    }
+    let ins = m.entry_many(EntryKind::Step, &ports);
+    let ple_in = host_embed.then(|| &ins[5]);
+    let [out_hidden] = m.composite(Composite::Model, || {
+        let emb_raw = match ple_in {
+            Some(p) => p.clone(),
+            None => m.embed(&ins[0], embed_w.as_ref().expect("embed")),
+        };
+        let emb = emb_raw
+            .rms_norm(&w.enorm, c.eps)
+            .mul(&ins[4].expand(1, Hidden));
+        let hid = ins[3].rms_norm(&w.hnorm, c.eps);
+        let x = emb.concat(&hid).matmul(&w.eh_proj);
+        let x = mla::step_layer(
+            &m,
+            c,
+            &w.attn,
+            w.indexers.first(),
+            &w.mlp_norm,
+            &w.moe,
+            &x,
+            &ins[1],
+            &ins[2],
+        );
+        [x.rms_norm(&w.norm, c.eps)]
+    });
+    m.finish([(Role::Taps, &out_hidden)])
+}
+
 /// MTP step entry: tokens and hidden states in, drafts out.
 pub fn stepper<R: Routed>(c: &Config) -> Graph {
     assert_eq!(c.stack.layers, 1, "mtp graph expects one layer");

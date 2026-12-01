@@ -274,7 +274,14 @@ impl Engine {
         want_lp: bool,
     ) -> Result<(usize, usize, Slot, Slot, Option<Slot>), Error> {
         let entry = self.unembed.ok_or(Error::Taps)?;
-        let width = self.taps.ok_or(Error::Taps)?;
+        let width = self.graph.entries[entry]
+            .inputs
+            .first()
+            .and_then(|p| p.ty.shape.0.last())
+            .and_then(|d| d.value(&self.graph.dims, &|_| None))
+            .map(|n| n as usize)
+            .or(self.taps)
+            .ok_or(Error::Taps)?;
         if rows == 0 {
             return Err(Error::Rows);
         }

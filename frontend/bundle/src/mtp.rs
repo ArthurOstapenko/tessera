@@ -34,17 +34,18 @@ pub struct Mtp {
     pub layer: u64,
 }
 
-/// Weight-name rules for MLA MTP layer `layer`.
-pub fn rules(layer: u64, indexed: bool, rotated: bool) -> Vec<Rule> {
+/// Weight-name rules for headless MLA MTP layer `layer`.
+fn headless_rules(layer: u64, indexed: bool, rotated: bool, has_embed: bool) -> Vec<Rule> {
     let at = format!("model.layers.{layer}");
     let mut out = vec![
-        ("embed".into(), "model.embed_tokens".into()),
         ("enorm".into(), format!("{at}.enorm")),
         ("hnorm".into(), format!("{at}.hnorm")),
         ("eh_proj".into(), format!("{at}.eh_proj")),
         ("norm".into(), format!("{at}.shared_head.norm")),
-        ("head".into(), "lm_head".into()),
     ];
+    if has_embed {
+        out.push(("embed".into(), "model.embed_tokens".into()));
+    }
     attn_rules(
         layer,
         "attn",
@@ -53,6 +54,13 @@ pub fn rules(layer: u64, indexed: bool, rotated: bool) -> Vec<Rule> {
         &mut out,
     );
     moe_rules(layer, "moe", rotated, &mut out);
+    out
+}
+
+/// Weight-name rules for MLA MTP layer `layer`.
+pub fn rules(layer: u64, indexed: bool, rotated: bool) -> Vec<Rule> {
+    let mut out = headless_rules(layer, indexed, rotated, true);
+    out.push(("head".into(), "lm_head".into()));
     out
 }
 
@@ -187,12 +195,15 @@ pub fn load(
         target_cfg.index.is_some() && slices.iter().any(|s| s.name.starts_with(&idx_prefix));
     let signs = format!("model.layers.{layer}.mlp.experts.signs_in");
     let rotated = slices.iter().any(|s| s.name == signs);
+    let has_host_embed = mla::host_embed(dir, manifest, user, &target_cfg)?.is_some();
     let mtp_cfg = mtp_model::config(&target_cfg, indexed);
-    let graph = match rotated {
-        true => mtp_model::stepper::<RotatedMoe>(&mtp_cfg),
-        false => mtp_model::stepper::<Moe>(&mtp_cfg),
+    let graph = match (rotated, has_host_embed) {
+        (true, true) => mtp_model::headless_host_embed::<RotatedMoe>(&mtp_cfg),
+        (true, false) => mtp_model::headless_stepper::<RotatedMoe>(&mtp_cfg),
+        (false, true) => mtp_model::headless_host_embed::<Moe>(&mtp_cfg),
+        (false, false) => mtp_model::headless_stepper::<Moe>(&mtp_cfg),
     };
-    let mut all_rules = rules(layer, indexed, rotated);
+    let mut all_rules = headless_rules(layer, indexed, rotated, !has_host_embed);
     all_rules.extend_from_slice(user);
     let label = format!("MTP layer {layer}");
     let hint = format!(

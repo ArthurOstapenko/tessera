@@ -428,7 +428,7 @@ fn route(g: &Graph) -> Graph {
     out
 }
 
-/// Returned matmuls of lone weights split by rows, then gather.
+/// Returned matmuls of shared or lone weights split, then gather.
 fn gather(g: &Graph) -> Graph {
     let mut out = g.clone();
     let mut at = 0;
@@ -441,30 +441,49 @@ fn gather(g: &Graph) -> Graph {
         let Some(weight) = weight.filter(|_| returned && node.op == Op::Matmul) else {
             continue;
         };
-        if !whole_weight(&out, weight, 2) || !lone(&out, weight, id) {
+        if !whole_weight(&out, weight, 2) {
             continue;
         }
-        place(&mut out, weight, 0);
-        let joined = Node {
-            op: Op::Row(Row(vec![Stage::AllGather])),
-            args: vec![id],
-            ty: out.node(id).ty.clone(),
-            numerics: Some(Numerics::default()),
+        let Some(readers) = gather_readers(&out, weight) else {
+            continue;
         };
-        insert(&mut out, id, joined);
-        leave_region(&mut out, id);
+        place(&mut out, weight, 0);
+        for &reader in readers.iter().rev() {
+            let joined = Node {
+                op: Op::Row(Row(vec![Stage::AllGather])),
+                args: vec![reader],
+                ty: out.node(reader).ty.clone(),
+                numerics: Some(Numerics::default()),
+            };
+            insert(&mut out, reader, joined);
+            leave_region(&mut out, reader);
+        }
         at += 1;
     }
     out
 }
 
-/// Whether only `reader` reads the weight at `weight`.
-fn lone(g: &Graph, weight: NodeId, reader: NodeId) -> bool {
+/// Returned matmul readers if every reader of `weight` matches.
+fn gather_readers(g: &Graph, weight: NodeId) -> Option<Vec<NodeId>> {
     let w = &g.node(weight).op;
-    let others = (g.nodes.iter().enumerate()).filter(|(i, _)| *i != reader.0 as usize);
-    !others
-        .flat_map(|(_, n)| &n.args)
-        .any(|a| g.node(*a).op == *w)
+    let mut readers = Vec::new();
+    for (i, n) in g.nodes.iter().enumerate() {
+        if !n.args.iter().any(|a| g.node(*a).op == *w) {
+            continue;
+        }
+        let id = NodeId(i as u32);
+        let returned = (g.entries.iter().flat_map(|e| &e.outputs)).any(|o| o.node == id);
+        let ok = returned
+            && n.op == Op::Matmul
+            && n.args.len() >= 2
+            && g.node(n.args[0]).op != *w
+            && g.node(n.args[1]).op == *w;
+        if !ok {
+            return None;
+        }
+        readers.push(id);
+    }
+    (!readers.is_empty()).then_some(readers)
 }
 
 /// Whether only `reader` reads `id`.
