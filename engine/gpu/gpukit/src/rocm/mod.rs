@@ -4,7 +4,7 @@ mod context;
 pub mod hip;
 
 pub use crate::launch::{KernelArgs, launch_1d};
-pub use context::{Context, ContextConfig};
+pub use context::{Context, ContextConfig, lanes_checked};
 
 crate::device::backend_api!(Context);
 

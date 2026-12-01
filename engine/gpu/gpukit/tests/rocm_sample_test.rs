@@ -163,3 +163,16 @@ fn rocm_sample_parity() {
         "row 4 outside top-k/top-p support"
     );
 }
+
+#[cfg(feature = "rocm")]
+#[test]
+fn rocm_lane_probe() {
+    use tessera_gpukit::Error;
+    use tessera_gpukit::rocm::lanes_checked;
+    let failed = Error::Rocm("hiprtc: bad target".into());
+    let text = lanes_checked(Err(failed)).unwrap_err().to_string();
+    assert!(text.contains("warpSize read failed"), "{text}");
+    assert!(text.contains("bad target"), "{text}");
+    assert!(lanes_checked(Ok(0)).is_err());
+    assert_eq!(lanes_checked(Ok(32)).unwrap(), 32);
+}

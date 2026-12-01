@@ -105,7 +105,10 @@ fn platform(
     let integrated = props.flags & 1 != 0;
     let subgroups =
         &compute.subgroups[..(compute.subgroup_count as usize).min(compute.subgroups.len())];
-    let lanes = subgroups.iter().copied().max().unwrap_or_default() as usize;
+    let Some(lanes) = subgroups.iter().copied().max() else {
+        return Err(Error::Intel("subgroup sizes are missing".into()));
+    };
+    let lanes = lanes as usize;
     let memory = if integrated {
         crate::platform::host_memory()
     } else {
