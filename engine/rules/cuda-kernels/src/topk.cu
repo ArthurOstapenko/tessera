@@ -3,7 +3,7 @@
 
 using namespace tessera;
 
-// The rule defines TOPK_BINS, TOPK_THREADS, TOPK_MAX_SPLITS, TOPK_CAND_CAP, TOPK_ROW_BUF, TOPK_MAX_K.
+// The rule defines each TOPK_ name this text reads.
 #if defined(TESSERA_CUDA)
 
 constexpr u32 TOPK_WARPS = TOPK_THREADS / 32u;
@@ -224,7 +224,7 @@ static __device__ __forceinline__ u32 topk_block_scan_packed(u32 val, u32 tid, u
 }
 
 // Stage 1: per-split 11-bit top histogram via vectorized loads.
-extern "C" __global__ __launch_bounds__(TOPK_THREADS, 4) void tessera_topk_hist(
+extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_HIST_GROUPS) void tessera_topk_hist(
     const float* x, u32* hist_out, u32 rows, u32 width, u32 splits) {
     u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
     if (row >= rows || s >= splits) return;
@@ -253,7 +253,7 @@ struct TopkFilterSmem {
 };
 
 // Stage 2: reduce histograms and filter candidates per split.
-extern "C" __global__ __launch_bounds__(TOPK_THREADS, 4) void tessera_topk_filter(
+extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FILTER_GROUPS) void tessera_topk_filter(
     const float* x, const u32* hist_in, u32* cand_out, u32 rows, u32 width, u32 k, u32 splits) {
     u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
     if (row >= rows || s >= splits) return;
@@ -514,7 +514,7 @@ static __device__ __forceinline__ void topk_bitonic_sort(
 }
 
 // Stage 3: select tie-bucket winners and bitonic-sort top k.
-extern "C" __global__ __launch_bounds__(TOPK_THREADS, 2) void tessera_topk_finish(
+extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void tessera_topk_finish(
     const float* x, const u32* cand_in, u32* out, u32 rows, u32 width, u32 k, u32 splits, u32 first, u32 whole) {
     u32 row = blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;
@@ -684,7 +684,7 @@ struct TopkRowSmem {
 };
 
 // Single-launch 1-CTA-per-row vectorized radix top-k without global scratch.
-extern "C" __global__ __launch_bounds__(TOPK_THREADS, 3) void tessera_topk_row(
+extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_ROW_GROUPS) void tessera_topk_row(
     const float* x, u32* out, u32 rows, u32 width, u32 k, u32 first, u32 whole) {
     u32 row = blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;

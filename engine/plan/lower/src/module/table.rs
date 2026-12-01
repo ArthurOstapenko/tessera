@@ -1,5 +1,6 @@
 //! Values that depend on a plan's rows or chip.
 
+use crate::Backend;
 use std::ops::RangeInclusive;
 use tessera_graph::same_text;
 
@@ -134,6 +135,25 @@ pub const fn acts(base: Option<usize>, layers: [&[Entry]; 2], at: usize) -> bool
             j += 1;
         }
         i += 1;
+    }
+    false
+}
+
+/// Whether a platform table lists `chip`, for `backend` or any.
+pub fn tabled(chip: &str, backend: Option<Backend>) -> bool {
+    for row in tessera_platform::platform::rows() {
+        for pattern in &row.matches {
+            let Some((name, arch)) = pattern.split_once(' ') else {
+                continue;
+            };
+            let fits = match arch.strip_suffix('*') {
+                Some(lead) => chip.starts_with(lead),
+                None => chip == arch,
+            };
+            if fits && backend.is_none_or(|b| b.name() == name) {
+                return true;
+            }
+        }
     }
     false
 }

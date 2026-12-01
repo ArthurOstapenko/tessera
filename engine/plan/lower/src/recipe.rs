@@ -1,7 +1,7 @@
 //! The choices lowering takes, as data a search can edit.
 
 use crate::form::{Load, Pins, Site, Spot, in_scope, matches, named};
-use crate::module::table::{acts, value};
+use crate::module::table::{acts, tabled, value};
 use crate::module::{Entry, Target};
 use crate::rule::{Rule, gather};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -636,8 +636,15 @@ impl Knobs {
         let (kernel, entry) = Self::entry(spot, value)?;
         let mut set = self.set_for(kernel);
         set.push(entry);
+        // The flag as typed: the value, then the tests.
+        let (head, tests) = spot.split_at(spot.find(',').unwrap_or(spot.len()));
         if !acts(None, [&[], &set], set.len() - 1) {
-            return Err(format!("`{spot}={value}` changes nothing"));
+            return Err(format!("`{head}={value}{tests}` changes nothing"));
+        }
+        if let Some(chip) = entry.chip.filter(|chip| !tabled(chip, None)) {
+            return Err(format!(
+                "`{head}={value}{tests}`: chip `{chip}` is outside the platform tables"
+            ));
         }
         match find_knob(kernel, entry.name) {
             Some(k) if (k.least..=k.most).contains(&value) => {

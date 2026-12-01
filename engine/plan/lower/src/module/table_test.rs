@@ -68,7 +68,9 @@ fn flags_take_tests() {
     assert_eq!(knobs.at("table_test", "k", &at(32, "sm_100")), Some(3));
     assert_eq!(knobs.get("table_test", "k"), Some(5));
     let idle = knobs.parse("table_test:k=2,rows=20..24").unwrap_err();
-    assert!(idle.contains("changes nothing"), "{idle}");
-    assert!(knobs.parse("table_test:k=4,cols=3").is_err());
-    assert!(knobs.parse("table_test:k=4,rows=9..3").is_err());
+    assert!(idle.contains("k=2,rows=20..24` changes"), "{idle}");
+    let typo = knobs.parse("table_test:k=4,chip=sm100").unwrap_err();
+    assert!(typo.contains("chip `sm100` is outside"), "{typo}");
+    let bad = ["table_test:k=4,cols=3", "table_test:k=4,rows=9..3"];
+    assert!(bad.iter().all(|flag| knobs.parse(flag).is_err()));
 }

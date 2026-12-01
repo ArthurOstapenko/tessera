@@ -4,7 +4,7 @@
 
 using namespace tessera;
 
-// The rule defines ROUTE_MAX_K, ROUTE_PER_LANE and ROUTE_WIDE_WARPS.
+// The rule defines TESSERA_LANES and each ROUTE_ name here.
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 namespace {
@@ -57,7 +57,7 @@ TESSERA_FN void route_wave_best(float& val, u32& idx) {
 }  // namespace
 
 // Register-resident 1-wave/row fused router or top-k for narrow rows.
-extern "C" __global__ __launch_bounds__(32) void rocm_route_wave(
+extern "C" __global__ __launch_bounds__(TESSERA_LANES) void rocm_route_wave(
     const float* scores,
     const u8* bias,
     float* out_gates,

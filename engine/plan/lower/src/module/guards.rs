@@ -191,3 +191,25 @@ pub fn reads(text: &str, backend: Backend, name: &str) -> bool {
     }
     false
 }
+
+/// Launch bounds `backend` compiles from numbers alone.
+pub(super) fn bare_bounds(text: &str, backend: Backend) -> usize {
+    let mut found = 0;
+    let mut guards = Guards::new(backend);
+    for line in text.lines() {
+        let code = line.split("//").next().unwrap_or(line);
+        if !guards.line(code) {
+            continue;
+        }
+        for bound in code.split("__launch_bounds__(").skip(1) {
+            let args = bound.split(')').next().unwrap_or(bound);
+            for arg in args.split(',') {
+                let digits = arg.trim().trim_end_matches(['u', 'U', 'l', 'L']);
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    found += 1;
+                }
+            }
+        }
+    }
+    found
+}

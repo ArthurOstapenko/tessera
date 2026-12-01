@@ -16,6 +16,12 @@ use std::path::Path;
 use std::sync::Mutex;
 use tessera_graph::same_text;
 
+/// Lanes in one group of a kernel file's threads.
+pub const LANES: usize = 32;
+
+/// The define that carries `LANES` into a text.
+const LANES_DEFINE: &str = "TESSERA_LANES";
+
 /// A base value that reaches kernel text as a `#define`.
 #[derive(Clone, Copy, Debug)]
 pub struct Define {
@@ -262,10 +268,10 @@ impl Module {
         hit
     }
 
-    /// Needs of a compiled 32-lane kernel in this file.
+    /// Needs of a compiled kernel in this file.
     pub fn needs(&self, group_bytes: usize, group_threads: usize) -> Needs {
         Needs {
-            lanes: 32,
+            lanes: LANES,
             group_bytes,
             group_threads,
             compiler: true,
@@ -301,6 +307,9 @@ impl Module {
     /// The text after one `#define` for each of `values`.
     fn prefixed(&'static self, values: &[Option<usize>]) -> &'static str {
         let mut defs = Vec::new();
+        if self.uses(LANES_DEFINE) {
+            defs.push((LANES_DEFINE, LANES.to_string()));
+        }
         for (d, value) in self.defines.iter().zip(values) {
             if let Some(v) = value {
                 defs.push((d.define, v.to_string()));
@@ -440,6 +449,18 @@ pub fn faults() -> Vec<String> {
             if m.entries[1].iter().any(sets) && !m.uses(d.define) {
                 out.push(format!("{}: {file} sets {}, unread", m.krate, d.define));
             }
+        }
+        for (layer, on) in [(0, None), (1, Some(backend))] {
+            for e in m.entries[layer] {
+                let fault = format!("{key}: chip {:?} is outside the platform tables", e.chip);
+                let known = e.chip.is_none_or(|chip| table::tabled(chip, on));
+                if !known && !out.contains(&fault) {
+                    out.push(fault);
+                }
+            }
+        }
+        if guards::bare_bounds(m.text(), backend) > 0 {
+            out.push(format!("{}: {} has a bare launch bound", m.krate, m.file));
         }
         seen.push((key, backend));
     }

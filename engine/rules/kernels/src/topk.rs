@@ -43,6 +43,11 @@ tessera_lower::kernel_base! {
         // Entries the row kernel holds in shared memory.
         row_buf: TOPK_ROW_BUF = 3840;
         max_k: TOPK_MAX_K = 2048;
+        // Fewest groups one unit holds, for each kernel.
+        hist_groups: TOPK_HIST_GROUPS = 4;
+        filter_groups: TOPK_FILTER_GROUPS = 4;
+        finish_groups: TOPK_FINISH_GROUPS = 2;
+        row_groups: TOPK_ROW_GROUPS = 3;
     }
 }
 
