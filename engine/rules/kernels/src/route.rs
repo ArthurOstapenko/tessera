@@ -1,29 +1,44 @@
-//! Wave32 fused MoE router and small-width top-k rule.
+//! The fused MoE router and small-width top-k site and kernel.
 
-use std::sync::OnceLock;
-use tessera_device::{Backend, cuda_rule, f32_only, flatten_for, needs, rocm_rule};
 use tessera_graph::{Op, Order, Select, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, load_key,
-    sites,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key, sites,
 };
 
-const KERNEL: &str = include_str!("route.cu");
-const MAX_K: usize = 32;
-const WAVE_MAX_WIDTH: usize = 256;
+const LANES: usize = 32;
+/// The standalone top-k declines wider rows.
 const TOPK_MAX_WIDTH: usize = 2048;
-const WAVE_SMEM: usize = MAX_K * 4;
-const WIDE_SMEM: usize = (8 + MAX_K) * 8;
 
-pub fn cuda_route_source() -> &'static str {
-    static CUDA: OnceLock<&'static str> = OnceLock::new();
-    CUDA.get_or_init(|| flatten_for(Backend::Cuda, "route.kernel", KERNEL))
+tessera_lower::kernel_base! {
+    abstract {
+        // Kernel names for the router and the top-k.
+        names: [&'static str; 2],
+        // Entries for one lane group and for many.
+        entries: [&'static str; 2],
+    }
+    concrete {
+        // One lane writes each picked entry.
+        max_k: ROUTE_MAX_K = 32;
+        // A thread holds two registers for each slot.
+        slots: ROUTE_PER_LANE = 8, knob 1..=127;
+        // A group holds at most 1024 threads.
+        warps: ROUTE_WIDE_WARPS = 8, knob 1..=32;
+    }
 }
 
-pub fn rocm_route_source() -> &'static str {
-    static ROCM: OnceLock<&'static str> = OnceLock::new();
-    ROCM.get_or_init(|| flatten_for(Backend::Rocm, "route.kernel", KERNEL))
+/// The match, launch shape and shared memory read each value.
+const fn required(_: &Port) -> &'static [&'static str] {
+    &["max_k", "slots", "warps"]
+}
+
+const MAX_K: usize = tessera_lower::module::at(&DEFINES, "max_k");
+const SLOTS: usize = tessera_lower::module::at(&DEFINES, "slots");
+const WARPS: usize = tessera_lower::module::at(&DEFINES, "warps");
+
+/// The text's value of the define at `slot`.
+fn read(tune: Tune, slot: usize) -> usize {
+    tune.0[slot].expect("the text reads each define")
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,84 +53,75 @@ struct RouteSpec {
     route_mode: bool,
     write_ids: bool,
     route_scale: f32,
-    cuda: bool,
 }
 
 impl RouteSpec {
-    fn entry(&self) -> &'static str {
-        if self.width <= WAVE_MAX_WIDTH {
-            "rocm_route_wave"
-        } else {
-            "rocm_route_wide"
-        }
+    fn load_key(&self) -> u64 {
+        load_key((
+            self.rows,
+            self.width,
+            self.k,
+            self.has_bias,
+            self.bias_bf16,
+            self.route_mode,
+            self.write_ids,
+        ))
+    }
+}
+
+/// Fused router or top-k in one backend's file.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = self.port.names[usize::from(!self.spec.route_mode)],
+    sizes = [self.spec.rows, self.spec.width, self.spec.k],
+    work = self.spec.rows * self.spec.width * self.spec.k,
+    guess = GUESS * 0.25,
+    accepts = route_accepts,
+    emits = route_emits,
+    needs = self.port.module.needs(self.group_bytes(), self.threads()),
+    order = Order::PerConfig,
+    source = self.port.source(self.tune, self.port.entries[usize::from(self.wide())]),
+    launches = route_launches,
+    load = route_load,
+    load_key = load_key((self.spec.load_key(), self.port.names, self.tune)),
+)]
+struct Route {
+    spec: RouteSpec,
+    port: &'static Port,
+    tune: Tune,
+}
+
+impl Route {
+    /// The row exceeds one lane group's registers.
+    fn wide(&self) -> bool {
+        self.spec.width > read(self.tune, SLOTS) * LANES
     }
 
     fn threads(&self) -> usize {
-        if self.width <= WAVE_MAX_WIDTH {
-            32
+        if self.wide() {
+            read(self.tune, WARPS) * LANES
         } else {
-            256
+            LANES
         }
     }
 
-    fn smem(&self) -> usize {
-        if self.width <= WAVE_MAX_WIDTH {
-            WAVE_SMEM
+    /// The picked scores, plus the wide entry's reduction.
+    fn group_bytes(&self) -> usize {
+        let max_k = read(self.tune, MAX_K);
+        if self.wide() {
+            8 * (read(self.tune, WARPS) + max_k)
         } else {
-            WIDE_SMEM
-        }
-    }
-
-    fn kernel_name(&self) -> &'static str {
-        match (self.cuda, self.route_mode) {
-            (true, true) => "cuda_moe_route",
-            (true, false) => "cuda_topk_small",
-            (false, true) => "rocm_moe_route",
-            (false, false) => "rocm_topk_small",
-        }
-    }
-
-    fn source(&self) -> Source {
-        if self.cuda {
-            Source::cuda(cuda_route_source(), self.entry())
-        } else {
-            Source::rocm(rocm_route_source(), self.entry())
+            4 * max_k
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = self.0.kernel_name(),
-    sizes = [self.0.rows, self.0.width, self.0.k],
-    work = self.0.rows * self.0.width * self.0.k,
-    guess = GUESS * 0.25,
-    accepts = route_accepts,
-    emits = route_emits,
-    needs = route_needs(&self.0),
-    order = Order::PerConfig,
-    source = self.0.source(),
-    launches = route_launches,
-    load = route_load,
-    load_key = load_key((
-        self.0.rows,
-        self.0.width,
-        self.0.k,
-        self.0.has_bias,
-        self.0.bias_bf16,
-        self.0.route_mode,
-        self.0.write_ids,
-        self.0.cuda,
-    )),
-)]
-struct DeviceRoute(RouteSpec);
-
-fn route_accepts(k: &DeviceRoute, input: usize, form: &dyn Stored) -> bool {
+fn route_accepts(k: &Route, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form.name() == F32_FORM.name(),
-        1 if k.0.has_bias => {
+        1 if k.spec.has_bias => {
             form.name()
-                == if k.0.bias_bf16 {
+                == if k.spec.bias_bf16 {
                     BF16_FORM.name()
                 } else {
                     F32_FORM.name()
@@ -125,26 +131,21 @@ fn route_accepts(k: &DeviceRoute, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn route_emits(k: &DeviceRoute, form: &dyn Stored) -> bool {
-    if k.0.route_mode {
-        f32_only(k, form)
+fn route_emits(k: &Route, form: &dyn Stored) -> bool {
+    if k.spec.route_mode {
+        form.name() == F32_FORM.name()
     } else {
         form.name() == "u32"
     }
 }
 
-fn route_needs(s: &RouteSpec) -> Needs {
-    let backend = if s.cuda { Backend::Cuda } else { Backend::Rocm };
-    needs(backend, s.smem(), s.threads())
-}
-
-fn route_load(k: &DeviceRoute, _: usize) -> Option<Load> {
-    let s = &k.0;
-    let threads = s.threads();
-    let trips = if s.width <= WAVE_MAX_WIDTH {
-        s.k as f64
+fn route_load(k: &Route, _: usize) -> Option<Load> {
+    let s = &k.spec;
+    let threads = k.threads();
+    let trips = if k.wide() {
+        (s.k * s.width.div_ceil(threads)) as f64
     } else {
-        (s.k * s.width.div_ceil(256)) as f64
+        s.k as f64
     };
     let mut reads = vec![(4 * s.rows * s.width) as f64];
     if s.has_bias {
@@ -159,13 +160,13 @@ fn route_load(k: &DeviceRoute, _: usize) -> Option<Load> {
         reads,
         written: (4 * out_cnt * s.rows * s.k) as f64,
         flight: 256.0,
-        group_bytes: s.smem() as f64,
+        group_bytes: k.group_bytes() as f64,
         ..Load::default()
     })
 }
 
-fn route_launches(k: &DeviceRoute, step: &Step) -> Vec<Launch> {
-    let s = &k.0;
+fn route_launches(k: &Route, step: &Step) -> Vec<Launch> {
+    let s = &k.spec;
     let bias = if s.has_bias {
         step.read(1)
     } else {
@@ -197,7 +198,7 @@ fn route_launches(k: &DeviceRoute, step: &Step) -> Vec<Launch> {
     let shape = Shape::Grid {
         across: s.rows,
         down: 1,
-        threads: s.threads(),
+        threads: k.threads(),
     };
     vec![Launch { args, shape }]
 }
@@ -232,7 +233,7 @@ fn match_bias(tree: &Tree, top_x: T, scores: T, width: usize) -> Option<Option<(
 }
 
 /// Matches `[Scale(s)] -> UnitSum -> Take(scores, TopK(scores [+ bias]))`.
-fn match_fused_route(tree: &Tree, at: T, cuda: bool) -> Option<Draft> {
+fn match_fused_route(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Option<Draft> {
     let node = tree.node(at);
     if node.form.name() != F32_FORM.name() {
         return None;
@@ -265,7 +266,7 @@ fn match_fused_route(tree: &Tree, at: T, cuda: bool) -> Option<Draft> {
     if top.rows == 0
         || top.width == 0
         || top.k == 0
-        || top.k > MAX_K
+        || top.k > read(tune, MAX_K)
         || top.k > top.width
         || top.first != 0
         || top.whole != top.width
@@ -294,24 +295,25 @@ fn match_fused_route(tree: &Tree, at: T, cuda: bool) -> Option<Draft> {
         route_mode: true,
         write_ids,
         route_scale,
-        cuda,
     };
-    let mut draft = Draft::new(DeviceRoute(spec), reads, top.rows * top.k);
+    let mut draft = Draft::new(Route { spec, port, tune }, reads, top.rows * top.k);
     if write_ids {
         draft = draft.also(ids, top.rows * top.k);
     }
     Some(draft)
 }
 
-fn check_route_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>, String>> {
-    if let Some(draft) = match_fused_route(tree, at, cuda) {
+/// Drafts the router or top-k with `port`'s file.
+pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+    let tune = port.tune(&tree.knobs);
+    if let Some(draft) = match_fused_route(tree, at, port, tune) {
         return Some(Ok(vec![draft]));
     }
     let top: sites::Top = tree.site(at)?;
     if top.rows == 0 || top.width == 0 || top.k == 0 {
         return Some(Err("empty top_k dimensions".into()));
     }
-    if top.k > MAX_K || top.width > TOPK_MAX_WIDTH {
+    if top.k > read(tune, MAX_K) || top.width > TOPK_MAX_WIDTH {
         return Some(Err(format!(
             "width {} or k {} outside wave top_k",
             top.width, top.k
@@ -331,22 +333,10 @@ fn check_route_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>, 
         route_mode: false,
         write_ids: true,
         route_scale: 1.0,
-        cuda,
     };
     Some(Ok(vec![Draft::new(
-        DeviceRoute(spec),
+        Route { spec, port, tune },
         [top.x],
         top.rows * top.k,
     )]))
 }
-
-fn check_route_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check_route_for(tree, at, true)
-}
-
-fn check_route_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check_route_for(tree, at, false)
-}
-
-cuda_rule!("cuda_route", check = check_route_cuda);
-rocm_rule!("rocm_route", check = check_route_rocm);

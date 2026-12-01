@@ -40,7 +40,6 @@ and tokens.
 <tr><td>&emsp;<a href="rules/cpu">cpu/</a></td><td>tessera-cpu</td><td>CPU kernels for matmuls: short bodies over a dot primitive</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-kernels">cuda-kernels/</a></td><td>tessera-cuda-kernels</td><td>CUDA kernel files and their lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-rocm-attention">cuda-rocm-attention/</a></td><td>tessera-cuda-rocm-attention</td><td>CUDA and ROCm attention and indexer kernels, registered as lowering rules</td></tr>
-<tr><td>&emsp;<a href="rules/cuda-rocm-kernels">cuda-rocm-kernels/</a></td><td>tessera-cuda-rocm-kernels</td><td>CUDA and ROCm router rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-rocm-trellis">cuda-rocm-trellis/</a></td><td>tessera-cuda-rocm-trellis</td><td>CUDA and ROCm trellis matmul kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/device">device/</a></td><td>tessera-device</td><td>Device headers, import scanner, host proxy and launcher for recipe kernels</td></tr>
 <tr><td>&emsp;<a href="rules/device-grid">device-grid/</a></td><td>tessera-device-grid</td><td>Persistent-grid collectives and the resident whole-step decoder</td></tr>

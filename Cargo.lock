@@ -1993,22 +1993,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tessera-cuda-rocm-kernels"
-version = "0.1.0"
-dependencies = [
- "tessera-device",
- "tessera-gpukit",
- "tessera-graph",
- "tessera-interp",
- "tessera-kernels",
- "tessera-lower",
- "tessera-run",
- "tessera-run-device",
- "tessera-testkit",
- "tessera-trace",
-]
-
-[[package]]
 name = "tessera-cuda-rocm-trellis"
 version = "0.1.0"
 dependencies = [
@@ -2623,7 +2607,6 @@ dependencies = [
  "tessera-cpu",
  "tessera-cuda-kernels",
  "tessera-cuda-rocm-attention",
- "tessera-cuda-rocm-kernels",
  "tessera-cuda-rocm-trellis",
  "tessera-device-linear",
  "tessera-kernels",

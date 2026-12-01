@@ -1,6 +1,12 @@
 //! Selection and GPU parity tests for wave32 MoE router.
 
-use tessera_cuda_rocm_kernels::{cuda_route_source, rocm_route_source};
+mod common;
+
+use tessera_cuda_kernels as _;
+use tessera_rocm_kernels as _;
+
+use common::tuned;
+use tessera_device::module_text;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Rows, TopK};
@@ -8,7 +14,8 @@ use tessera_graph::{DType, Dim, EntryKind, Graph, PathSeg, Port, Role, TensorTyp
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Device, Limits, Pins, Settings, lower};
+use tessera_lower::module::module;
+use tessera_lower::{Device, Limits, Pins, Settings, Shape, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -65,7 +72,7 @@ fn topk_graph(width: u64, k: u64) -> Graph {
 
 #[test]
 fn cuda_route_entries() {
-    let src = cuda_route_source();
+    let src = module_text(module("kernels/route", tessera_lower::Backend::Cuda).unwrap());
     for entry in ["rocm_route_wave", "rocm_route_wide"] {
         assert!(src.contains(entry), "missing {entry}");
     }
@@ -73,11 +80,17 @@ fn cuda_route_entries() {
 
 #[test]
 fn rocm_route_entries() {
-    let src = rocm_route_source();
+    let src = module_text(module("kernels/route", tessera_lower::Backend::Rocm).unwrap());
     for entry in ["rocm_route_wave", "rocm_route_wide"] {
         assert!(src.contains(entry), "missing {entry}");
     }
 }
+
+/// Knobs to run, with the wave width and wide threads.
+const TUNES: [(&[&str], u64, usize); 2] = [
+    (&[], 256, 256),
+    (&["route:slots=2", "route:warps=4"], 64, 128),
+];
 
 fn check_selection(backend: &str, arch: &str, prefix: &str) {
     let mut plat = Platform::assumed(Limits {
@@ -114,6 +127,16 @@ fn check_selection(backend: &str, arch: &str, prefix: &str) {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), topk_name);
     }
+    // The knobs set the wave width and wide threads.
+    for (knobs, wave, wide) in TUNES {
+        let dev = tuned(&dev, knobs);
+        for (width, threads) in [(wave, 32), (wave + 1, wide)] {
+            let plan = lower(&topk_graph(width, 8), 0, &[(Rows, 4)], &dev).unwrap();
+            assert_eq!(plan.steps[0].kernel.name(), topk_name);
+            let shape = plan.steps[0].launches()[0].shape;
+            assert!(matches!(shape, Shape::Grid { threads: t, .. } if t == threads));
+        }
+    }
     let big = lower(&topk_graph(4096, 8), 0, &[(Rows, 2)], &dev).unwrap();
     assert!(
         big.steps.iter().all(|s| s.kernel.name() != topk_name),
@@ -148,6 +171,10 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
     let platform = open(probe, &settings).unwrap().platform();
     let dev = Device::guess(&settings).on(platform);
     let dev_bf16 = dev.clone().pinned(Pins::all(BF16_FORM));
+    let named = tessera_lower::Backend::named(backend.name()).unwrap();
+    // Each knob end alone, then the mixed set.
+    let mut tunes = module("kernels/route", named).unwrap().sweep();
+    tunes.push(TUNES[1].0.iter().map(|k| k.to_string()).collect());
     let mut rng = Noise(7331);
     let route_name = format!("{prefix}_moe_route");
     let topk_name = format!("{prefix}_topk_small");
@@ -161,9 +188,6 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
     ] {
         let g = route_graph(width as u64, k as u64, bias, scale);
         let d = if use_bf16 { &dev_bf16 } else { &dev };
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], d).unwrap();
-        assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].kernel.name(), route_name);
 
         let mut sc: Vec<f32> = (0..rows * width)
             .map(|_| 0.1 + 0.8 * rng.draw().abs())
@@ -184,20 +208,28 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
             vec![]
         };
         let want = run(&g, &weights, 0, &inputs).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        for (i, w) in weights.iter().enumerate() {
-            runner.load(i as u32, w.view()).unwrap();
-        }
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap();
+        for knobs in &tunes {
+            let plan = lower(&g, 0, &[(Rows, rows as u64)], &tuned(d, knobs)).unwrap();
+            assert_eq!(plan.steps.len(), 1);
+            assert_eq!(plan.steps[0].kernel.name(), route_name);
+            let mut runner = open(plan, &settings).unwrap();
+            for (i, w) in weights.iter().enumerate() {
+                runner.load(i as u32, w.view()).unwrap();
+            }
+            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+            let got = runner.run(&views).unwrap();
 
-        let g_diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
-        assert!(g_diff < 1e-5, "w={width} k={k} gates diff={g_diff}");
-        assert_eq!(
-            got[1].indices().unwrap(),
-            want[1].indices().unwrap(),
-            "w={width} k={k} ids mismatch"
-        );
+            let g_diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+            assert!(
+                g_diff < 1e-5,
+                "{knobs:?} w={width} k={k} gates diff={g_diff}"
+            );
+            assert_eq!(
+                got[1].indices().unwrap(),
+                want[1].indices().unwrap(),
+                "{knobs:?} w={width} k={k} ids mismatch"
+            );
+        }
     }
 
     for (rows, width, k) in [
@@ -207,9 +239,6 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         (2, 4, 6),
     ] {
         let g = topk_graph(width as u64, k as u64);
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].kernel.name(), topk_name);
 
         let mut sc: Vec<f32> = (0..rows * width).map(|_| rng.draw()).collect();
         sc[0] = 1.0;
@@ -219,14 +248,19 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         }
         let inputs = vec![Tensor::f32(vec![rows, width], sc)];
         let want = run(&g, &[], 0, &inputs).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap();
-        assert_eq!(
-            got[0].indices().unwrap(),
-            want[0].indices().unwrap(),
-            "topk w={width} k={k} mismatch"
-        );
+        for knobs in &tunes {
+            let plan = lower(&g, 0, &[(Rows, rows as u64)], &tuned(&dev, knobs)).unwrap();
+            assert_eq!(plan.steps.len(), 1);
+            assert_eq!(plan.steps[0].kernel.name(), topk_name);
+            let mut runner = open(plan, &settings).unwrap();
+            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+            let got = runner.run(&views).unwrap();
+            assert_eq!(
+                got[0].indices().unwrap(),
+                want[0].indices().unwrap(),
+                "{knobs:?} topk w={width} k={k} mismatch"
+            );
+        }
     }
 }
 

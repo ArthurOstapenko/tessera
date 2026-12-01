@@ -56,7 +56,6 @@ tessera-kv = { path = "engine/ir/kv" }
 tessera-cpu = { path = "engine/rules/cpu" }
 tessera-cuda-kernels = { path = "engine/rules/cuda-kernels" }
 tessera-cuda-rocm-attention = { path = "engine/rules/cuda-rocm-attention" }
-tessera-cuda-rocm-kernels = { path = "engine/rules/cuda-rocm-kernels" }
 tessera-cuda-rocm-trellis = { path = "engine/rules/cuda-rocm-trellis" }
 tessera-device = { path = "engine/rules/device" }
 tessera-device-grid = { path = "engine/rules/device-grid" }

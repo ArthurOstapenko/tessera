@@ -4,15 +4,12 @@
 
 using namespace tessera;
 
+// The rule defines ROUTE_MAX_K, ROUTE_PER_LANE and ROUTE_WIDE_WARPS.
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 namespace {
 
-constexpr u32 ROUTE_MAX_K = 32u;
-constexpr u32 ROUTE_REG_W = 256u;
-constexpr u32 ROUTE_PER_LANE = ROUTE_REG_W / 32u;
-constexpr u32 ROUTE_WIDE_THREADS = 256u;
-constexpr u32 ROUTE_WIDE_WARPS = ROUTE_WIDE_THREADS / 32u;
+constexpr u32 ROUTE_WIDE_THREADS = ROUTE_WIDE_WARPS * 32u;
 
 // Value of `v` held by `lane` in this wave.
 TESSERA_FN float route_lane(float v, u32 lane) {
@@ -59,7 +56,7 @@ TESSERA_FN void route_wave_best(float& val, u32& idx) {
 
 }  // namespace
 
-// Register-resident 1-wave/row fused router or top-k for width <= 256.
+// Register-resident 1-wave/row fused router or top-k for narrow rows.
 extern "C" __global__ __launch_bounds__(32) void rocm_route_wave(
     const float* scores,
     const u8* bias,
@@ -149,8 +146,8 @@ extern "C" __global__ __launch_bounds__(32) void rocm_route_wave(
     }
 }
 
-// Streaming 8-wave/row fused router or top-k for arbitrary width.
-extern "C" __global__ __launch_bounds__(256) void rocm_route_wide(
+// Streaming fused router or top-k for arbitrary width.
+extern "C" __global__ __launch_bounds__(ROUTE_WIDE_WARPS * 32u) void rocm_route_wide(
     const float* scores,
     const u8* bias,
     float* out_gates,
@@ -241,4 +238,4 @@ extern "C" __global__ __launch_bounds__(256) void rocm_route_wide(
     }
 }
 
-#endif  // defined(TESSERA_HIP)
+#endif

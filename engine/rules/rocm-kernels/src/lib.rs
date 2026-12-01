@@ -4,5 +4,6 @@ mod argmax;
 mod attn_res;
 mod gate;
 mod lmhead;
+mod route;
 
 use tessera_device::module_text as kernel_text;

@@ -19,6 +19,7 @@ mod neighbours;
 mod norm;
 mod radix;
 mod rope;
+pub mod route;
 mod softmax;
 mod softmax_lanes;
 mod take;
