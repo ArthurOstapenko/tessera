@@ -182,10 +182,15 @@ fn select_with(
     tree.chip = device.platform.arch.clone();
     tree.knobs = device.knobs.for_plan(tree.size(DimName::Rows), &tree.chip);
     tree.lanes = device.platform.limits.lanes;
+    let backend = tessera_engine_settings::Backend::named(&device.platform.backend);
     // The host plays tiles at any lane count.
-    tree.tile_lanes = match device.platform.backend == tessera_platform::Platform::HOST {
-        true => tree.lanes,
-        false => tessera_codegen::TILE_LANES,
+    tree.tile_lanes = match (
+        device.platform.backend == tessera_platform::Platform::HOST,
+        backend,
+    ) {
+        (true, _) => tree.lanes,
+        (false, Some(backend)) => tessera_codegen::tile_lanes(backend, tree.lanes),
+        (false, None) => tessera_codegen::TILE_LANES,
     };
     tree.kept_rows = device.kept_rows;
     tree.kept_alloc_rows = device.kept_alloc_rows;
