@@ -156,6 +156,63 @@ pub(crate) fn prefill_dtr_defs(
     io_defs(defs, x_bf16, y_bf16, o_bf16)
 }
 
+pub(crate) fn ptr_pre_defs(
+    mx8: bool,
+    only_pmcgx: bool,
+    blk: Option<(&'static str, u32)>,
+    x_bf16: bool,
+    y_bf16: bool,
+    o_bf16: bool,
+) -> Vec<(&'static str, usize)> {
+    let mut defs = vec![("PTR_PREFILL", 1)];
+    if !mx8 {
+        defs.push(("DTR_FORCE_FP16", 1));
+    }
+    if only_pmcgx {
+        defs.push(("PTR_PRE_ONLY_PMCGX", 1));
+    }
+    if let Some((name, val)) = blk {
+        defs.push((name, val as usize));
+    }
+    io_defs(defs, x_bf16, y_bf16, o_bf16)
+}
+
+pub(crate) fn is_k2_form(k2: u32, book: u32) -> bool {
+    book == 3 || !k2.is_multiple_of(2)
+}
+
+pub(crate) fn arg_bits(bits: u32, book: u32) -> u32 {
+    if is_k2_form(bits, book) {
+        bits
+    } else {
+        bits / 2
+    }
+}
+
+pub(crate) fn find_matmul(tree: &Tree, at: T, skip: Option<T>, depth: usize) -> Option<T> {
+    if Some(at) == skip || depth == 0 {
+        return None;
+    }
+    let node = tree.node(at);
+    if node.term == tessera_lower::Term::Op(tessera_graph::Op::Matmul) {
+        return Some(at);
+    }
+    if tree.leaf(at)
+        || matches!(
+            node.term,
+            tessera_lower::Term::Op(tessera_graph::Op::Select(_))
+        )
+    {
+        return None;
+    }
+    for &arg in &node.args {
+        if let Some(mm) = find_matmul(tree, arg, skip, depth - 1) {
+            return Some(mm);
+        }
+    }
+    None
+}
+
 fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<Draft>, String>> {
     let (m, n, k, turned) = (d.m, d.n, d.k, d.turned());
     let rule = if turned {
@@ -165,8 +222,9 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     };
     let pre_min_rows = tree.knobs.get(rule, "prefill_min_rows").unwrap_or(17);
     if m >= pre_min_rows {
+        let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
         let cfg = prep_fuse::PrepCfg {
-            mx8: tree.compute_at(at) == Compute::Bf16,
+            mx8: tree.compute_at(mm) == Compute::Bf16 && !is_k2_form(d.k2, d.book),
             rocm: RocmSource(None),
             prep_blk: tree.knobs.get(rule, "prep_min_blocks").map(|v| v as u32),
             red_blk: tree.knobs.get(rule, "reduce_min_blocks").map(|v| v as u32),
@@ -191,7 +249,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         ks,
         tile,
         min_blocks: tree.knobs.get(rule, "min_blocks").map(|v| v as u32),
-        bits: d.bits,
+        bits: d.k2,
         book: d.book,
         turned,
         y_bf16: d.y_bf16,
@@ -210,13 +268,18 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
 }
 
 pub(crate) fn dense_pick(tree: &Tree, at: T) -> Option<Dense> {
-    Dense::find_with(tree, at, BLOCK, true)?.ok()
+    let d = Dense::find_half(tree, at, BLOCK, true)?.ok()?;
+    let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
+    if tree.compute_at(mm) == Compute::Exact && is_k2_form(d.k2, d.book) {
+        return None;
+    }
+    Some(d)
 }
 
 /// Rotated or plain dense trellis matmul.
 fn eval_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let Some((d, epi)) = match_cuda_site(tree, at, dense_pick) else {
-        return Dense::find_with(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
+        return Dense::find_half(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
     trellis_drafts(tree, at, &d, epi)
 }
