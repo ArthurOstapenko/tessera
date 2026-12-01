@@ -526,7 +526,7 @@ impl<'a> Batch<'a> {
         {
             return;
         }
-        let keep = self.engine.knob("kv", "keep_percent", 0).unwrap_or(200);
+        let keep = self.engine.keep_percent();
         let min = self.engine.min_pool_pages();
         if !self.kept.as_ref().is_some_and(|k| k.oversized(min, keep)) {
             return;

@@ -4,21 +4,33 @@ use super::{Batch, Seq};
 use crate::Engine;
 use tessera_lower::module::Target;
 
-// Each step's row budget. Decodes always run, as with `Fair`.
-tessera_lower::knob!("batch", "rows", 1, 65_536);
-// Prompt rows beside decodes. Reads keep `batch:rows` chunks.
-tessera_lower::knob!("batch", "prefill_rows", 1, 65_536);
-// Pool growth, then idle pool size, as percents.
-tessera_lower::knob!("kv", "grow_percent", 101, 1_000);
-tessera_lower::knob!("kv", "keep_percent", 100, 1_000);
+tessera_lower::knob_table! {
+    kernel "batch" as BatchKnobs;
+    // Each step's row budget. Decodes always run, as with `Fair`.
+    rows = tessera_engine_settings::FAST_MAX_ROWS, knob 1..=65_536;
+    // Prompt rows beside decodes. Reads keep `batch:rows` chunks.
+    prefill_rows, knob 1..=65_536, unset;
+}
+
+tessera_lower::knob_table! {
+    kernel "kv" as KvKnobs;
+    // Pool growth, then idle pool size, as percents.
+    grow_percent = 200, knob 101..=1_000;
+    keep_percent = 200, knob 100..=1_000;
+}
 
 impl Engine {
+    fn target(&self, decoding: usize) -> Target<'_> {
+        Target {
+            rows: decoding as u64,
+            chip: &self.device.platform.arch,
+        }
+    }
+
     /// As `chunk`, while `decoding` answers decode.
     pub(crate) fn chunk_at(&self, asked: Option<usize>, decoding: usize) -> usize {
-        let set = || self.knob("batch", "rows", decoding);
-        let mut rows = asked
-            .or_else(set)
-            .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS);
+        let target = self.target(decoding);
+        let mut rows = asked.unwrap_or_else(|| BatchKnobs::at(&self.device.knobs, target).rows());
         if self.ring_chunk > 0 {
             rows = rows.min(self.ring_chunk);
         }
@@ -27,12 +39,12 @@ impl Engine {
 
     /// The recipe's runtime `kernel:name` while `decoding` answers decode.
     pub fn knob(&self, kernel: &str, name: &str, decoding: usize) -> Option<usize> {
-        let chip = &self.device.platform.arch;
-        let at = Target {
-            rows: decoding as u64,
-            chip,
-        };
-        self.device.knobs.at(kernel, name, &at)
+        self.device.knobs.at(kernel, name, &self.target(decoding))
+    }
+
+    /// Idle pool size threshold as a percent of minimum pages.
+    pub(super) fn keep_percent(&self) -> usize {
+        KvKnobs::at(&self.device.knobs, self.target(0)).keep_percent()
     }
 
     /// As `knob` with no answers decoding, apart from the engine.
@@ -67,14 +79,15 @@ impl Batch<'_> {
         };
         let cap = match decoding {
             0 => None,
-            _ => self.engine.knob("batch", "prefill_rows", decoding),
+            _ => BatchKnobs::at(&self.engine.device.knobs, self.engine.target(decoding))
+                .prefill_rows(),
         };
         (rows, cap.map_or(rows, |cap| rows.min(decoding + cap)))
     }
 
     /// `pages` grown by `kv:grow_percent`, doubled by default.
     pub(super) fn grow_percent(&self) -> usize {
-        let percent = self.engine.knob("kv", "grow_percent", self.decoding());
-        percent.unwrap_or(200)
+        let target = self.engine.target(self.decoding());
+        KvKnobs::at(&self.engine.device.knobs, target).grow_percent()
     }
 }

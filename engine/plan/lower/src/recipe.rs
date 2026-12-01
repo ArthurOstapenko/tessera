@@ -4,7 +4,10 @@ mod knobs;
 
 use crate::form::{Load, Pins, Site, Spot, in_scope, matches, named};
 use crate::rule::Rule;
-pub use knobs::{KNOBS, Knob, KnobRead, Knobs, find_knob, knob_faults, knobs, register_knob};
+pub use knobs::{
+    KNOB_TABLES, KNOBS, Knob, KnobRead, KnobTable, Knobs, find_knob, idle_knobs, knob_faults,
+    knobs, register_knob,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::path::Path;

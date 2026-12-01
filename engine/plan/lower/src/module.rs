@@ -616,6 +616,18 @@ macro_rules! kernel_base {
     (@unset unset) => {
         true
     };
+    (@getter $cname:ident, $define:ident, unset) => {
+        pub fn $cname(&self) -> Option<usize> {
+            const SLOT: usize = $crate::module::at(&DEFINES, stringify!($cname));
+            self.0.0[SLOT]
+        }
+    };
+    (@getter $cname:ident, $define:ident,) => {
+        pub fn $cname(&self) -> usize {
+            const SLOT: usize = $crate::module::at(&DEFINES, stringify!($cname));
+            self.0.0[SLOT].expect(concat!("the text reads `", stringify!($define), "`"))
+        }
+    };
     (@rows) => {
         None
     };
@@ -813,17 +825,23 @@ macro_rules! kernel_base {
         }
 
         /// Each define the file's text reads, after knobs.
-        pub type Tune = $crate::module::Tune<COUNT>;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub struct Tune($crate::module::Tune<COUNT>);
+
+        #[allow(dead_code)]
+        impl Tune {
+            $($crate::kernel_base!(@getter $cname, $define, $($($unset)?)?);)*
+        }
 
         impl Port {
             /// Each define's value for a plan at `target`.
             pub fn tune(&self, knobs: &$crate::Knobs, target: &$crate::module::Target) -> Tune {
-                self.module.tune(&self.defines, knobs, target)
+                Tune(self.module.tune(&self.defines, knobs, target))
             }
 
             /// The file's text for `entry`, after its defines.
             pub fn source(&self, tune: Tune, entry: &'static str) -> $crate::Source {
-                self.module.source(tune, entry)
+                self.module.source(tune.0, entry)
             }
         }
     };

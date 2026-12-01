@@ -821,8 +821,6 @@ const fn required(_: &Port) -> &'static [&'static str] {
     &["group"]
 }
 
-const GROUP: usize = tessera_lower::module::at(&DEFINES, "group");
-
 /// Heads per group, so short runs still fill the device.
 fn heads_per_group(positions: usize, heads: usize) -> usize {
     if positions >= 16 {
@@ -863,7 +861,7 @@ struct Ported {
 
 impl Ported {
     fn group(&self) -> usize {
-        self.tune.0[GROUP].expect("the text reads each define")
+        self.tune.group()
     }
 
     fn entry(&self) -> &'static str {

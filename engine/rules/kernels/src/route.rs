@@ -35,16 +35,6 @@ const fn required(_: &Port) -> &'static [&'static str] {
     &["max_k", "slots", "warps", "wave512_warps"]
 }
 
-const MAX_K: usize = tessera_lower::module::at(&DEFINES, "max_k");
-const SLOTS: usize = tessera_lower::module::at(&DEFINES, "slots");
-const WARPS: usize = tessera_lower::module::at(&DEFINES, "warps");
-const WAVE512_WARPS: usize = tessera_lower::module::at(&DEFINES, "wave512_warps");
-
-/// The text's value of the define at `slot`.
-fn read(tune: Tune, slot: usize) -> usize {
-    tune.0[slot].expect("the text reads each define")
-}
-
 #[derive(Clone, Copy, Debug)]
 struct RouteSpec {
     rows: usize,
@@ -111,13 +101,13 @@ struct Route {
 impl Route {
     /// Width fits the register-resident 512-wide wave path.
     fn wave512(&self) -> bool {
-        let cap = read(self.tune, SLOTS) * LANES;
+        let cap = self.tune.slots() * LANES;
         self.spec.width > cap.max(256) && self.spec.width <= 512
     }
 
     /// The row exceeds one lane group's registers.
     fn wide(&self) -> bool {
-        !self.wave512() && self.spec.width > read(self.tune, SLOTS) * LANES
+        !self.wave512() && self.spec.width > self.tune.slots() * LANES
     }
 
     fn entry_idx(&self) -> usize {
@@ -134,9 +124,9 @@ impl Route {
 
     fn threads(&self) -> usize {
         if self.wave512() {
-            read(self.tune, WAVE512_WARPS) * LANES
+            self.tune.wave512_warps() * LANES
         } else if self.wide() {
-            read(self.tune, WARPS) * LANES
+            self.tune.warps() * LANES
         } else {
             LANES
         }
@@ -144,11 +134,11 @@ impl Route {
 
     /// The picked scores, plus the wide entry's reduction.
     fn group_bytes(&self) -> usize {
-        let max_k = read(self.tune, MAX_K);
+        let max_k = self.tune.max_k();
         if self.wave512() {
             0
         } else if self.wide() {
-            8 * (read(self.tune, WARPS) + max_k)
+            8 * (self.tune.warps() + max_k)
         } else {
             4 * max_k
         }
@@ -267,7 +257,7 @@ fn route_launches(k: &Route, step: &Step) -> Vec<Launch> {
         Arg::count(usize::from(s.write_ids)),
     ];
     let across = if k.wave512() {
-        s.rows.div_ceil(read(k.tune, WAVE512_WARPS))
+        s.rows.div_ceil(k.tune.wave512_warps())
     } else {
         s.rows
     };
@@ -346,7 +336,7 @@ fn match_fused_route(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Opt
     if top.rows == 0
         || top.width == 0
         || top.k == 0
-        || top.k > read(tune, MAX_K)
+        || top.k > tune.max_k()
         || top.k > top.width
         || top.first != 0
         || top.whole != top.width
@@ -402,7 +392,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     if top.rows == 0 || top.width == 0 || top.k == 0 {
         return Some(Err("empty top_k dimensions".into()));
     }
-    if top.k > read(tune, MAX_K) || top.width > TOPK_MAX_WIDTH {
+    if top.k > tune.max_k() || top.width > TOPK_MAX_WIDTH {
         return Some(Err(format!(
             "width {} or k {} outside wave top_k",
             top.width, top.k

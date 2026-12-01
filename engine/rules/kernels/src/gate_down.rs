@@ -37,14 +37,8 @@ const fn required(_: &Port) -> &'static [&'static str] {
     &["warps"]
 }
 
-const WARPS: usize = tessera_lower::module::at(&DEFINES, "warps");
-
-fn read(tune: Tune, slot: usize) -> usize {
-    tune.0[slot].expect("the text reads each define")
-}
-
 fn threads(tune: Tune) -> usize {
-    read(tune, WARPS) * LANES
+    tune.warps() * LANES
 }
 
 #[derive(Clone, Copy, Debug)]

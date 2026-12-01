@@ -10,7 +10,8 @@ use std::time::Instant;
 use tessera_engine::turns::Asker;
 use tessera_engine::{Asks, Engine, Graph, Launch, Op, PathSeg, Plan, Probe, Profile, Ranks};
 use tessera_engine::{
-    BASES, KnobEntry, KnobRead, Knobs, LAYOUTS, MODULES, Recipe, Report, SITES, Target,
+    BASES, KNOB_TABLES, KnobEntry, KnobRead, KnobTable, Knobs, LAYOUTS, MODULES, Recipe, Report,
+    SITES, Target,
 };
 use tessera_engine::{form, labels, layers};
 use tessera_tasks::api::{Generator, Params, Step, Tokens, Tune};
@@ -450,8 +451,17 @@ fn entries_of(entries: &[KnobEntry], name: &str) -> Vec<Value> {
     out
 }
 
+/// Plain knob override entries from `tables` as JSON.
+pub(super) fn plain_entries(tables: &[KnobTable], kernel: &str, name: &str) -> Vec<Value> {
+    tables
+        .iter()
+        .filter(|t| t.kernel == kernel)
+        .flat_map(|t| entries_of(t.entries, name))
+        .collect()
+}
+
 /// A knob as JSON, with any kernel base values.
-pub(super) fn knob_row(kernel: &str, name: &str, range: (u64, u64), default: Option<u64>) -> Value {
+fn knob_row(kernel: &str, name: &str, range: (u64, u64), default: Option<u64>) -> Value {
     let mut row = json!({"kernel": kernel, "name": name, "least": range.0, "most": range.1});
     let held = BASES.iter().find_map(|b| {
         let d = b.defines.iter().find(|d| d.name == name)?;
@@ -460,6 +470,10 @@ pub(super) fn knob_row(kernel: &str, name: &str, range: (u64, u64), default: Opt
     let Some((base, d)) = held else {
         row["kind"] = json!("plain");
         row["default"] = json!(default);
+        let entries = plain_entries(&KNOB_TABLES, kernel, name);
+        if !entries.is_empty() {
+            row["entries"] = json!(entries);
+        }
         return row;
     };
     let mut files = Vec::new();

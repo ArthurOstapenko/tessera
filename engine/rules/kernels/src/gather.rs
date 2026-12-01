@@ -7,14 +7,17 @@ use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Shape, Source, Step, T, Tree};
 
-tessera_lower::knob!("gather", "vector", 1, 4);
+tessera_lower::knob_table! {
+    kernel "gather";
+    vector = 4, knob 1..=4;
+}
 
 fn vector_width(tree: &Tree, rows: usize, width: usize) -> u32 {
     let target = tessera_lower::module::Target {
         rows: rows as u64,
         chip: &tree.chip,
     };
-    match tree.knobs.at("gather", "vector", &target).unwrap_or(4) {
+    match Tune::at(&tree.knobs, target).vector() {
         n @ (2 | 4) if width.is_multiple_of(n) => n as u32,
         _ => 1,
     }

@@ -78,8 +78,9 @@ pub use tessera_kv as kv;
 pub use tessera_lower::kept::LAYOUTS;
 pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
-    Compute, Dtype, Filed, KnobRead, Knobs, Pick, Pins, Plan, Recipe, Report, SITES, Settings,
-    Site, Weight, WeightShare, form, kept_row_widths, knobs, labels, rules,
+    Compute, Dtype, Filed, KNOB_TABLES, KnobRead, KnobTable, Knobs, Pick, Pins, Plan, Recipe,
+    Report, SITES, Settings, Site, Weight, WeightShare, form, kept_row_widths, knobs, labels,
+    rules,
 };
 pub use tessera_mem::form as storage;
 pub use tessera_mem::{block, trellis};

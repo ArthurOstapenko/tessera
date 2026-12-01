@@ -7,22 +7,17 @@ use tessera_lower::{Backend, GUESS};
 /// The split is tuned for Metal's many small cores.
 const LACKS: &[Backend] = Backend::Metal.others();
 
-/// More rows go to the tiled kernel.
-const MAX_ROWS: usize = 16;
-
-/// Fewer keys leave each group too little work.
-const MIN_KEYS: usize = 256;
-
-/// Groups sharing one query row and head.
-const SPLITS: u32 = 16;
-
-/// SIMD groups in each of those groups.
-const PART_WARPS: u32 = 4;
-
-knob!("listed_split", "row_cap", 2, 128);
-knob!("listed_split", "min_keys", 32, 4096);
-knob!("listed_split", "splits", 2, 64);
-knob!("listed_split", "warps", 4, 8);
+tessera_lower::knob_table! {
+    kernel "listed_split";
+    // More rows go to the tiled kernel.
+    row_cap = 16, knob 2..=128;
+    // Fewer keys leave each group too little work.
+    min_keys = 256, knob 32..=4096;
+    // Groups sharing one query row and head.
+    splits = 16, knob 2..=64;
+    // SIMD groups in each of those groups.
+    warps = 4, knob 4..=8;
+}
 
 /// The fused kernel's cost curve, whole or split.
 pub(super) fn name(splits: u32) -> &'static str {
@@ -222,16 +217,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         rows: (sizes.lists() / sizes.heads) as u64,
         chip: &tree.chip,
     };
-    let get = |key| tree.knobs.at("listed_split", key, &target);
-    check(
-        &sizes,
-        tree.lanes,
-        get("row_cap").unwrap_or(MAX_ROWS),
-        get("min_keys").unwrap_or(MIN_KEYS),
-    )
-    .ok()?;
-    let splits = get("splits").map_or(SPLITS, |n| n as u32);
-    let warps = get("warps").map_or(PART_WARPS, |n| n as u32);
+    let tune = Tune::at(&tree.knobs, target);
+    check(&sizes, tree.lanes, tune.row_cap(), tune.min_keys()).ok()?;
+    let splits = tune.splits() as u32;
+    let warps = tune.warps() as u32;
     let parts = sizes.lists() * splits as usize * (sizes.width + 2);
     let merge = [Read::Draft(0), Read::Node(reads[6])];
     Some(vec![

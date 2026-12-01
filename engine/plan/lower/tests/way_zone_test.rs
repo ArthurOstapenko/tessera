@@ -331,9 +331,14 @@ fn turned_weight_rank() {
     }
 }
 
-tessera_lower::knob!("trace_k", "def_k", 1, 64, 16);
-tessera_lower::knob!("trace_k", "dyn_k", 1, 64, unset);
-tessera_lower::knob!("trace_k", "raw_k", 1, 64, unset);
+tessera_lower::knob_table! {
+    kernel "trace_k" as TraceTune;
+    def_k = 16, knob 1..=64;
+    dyn_k, knob 1..=64, dynamic;
+    raw_k, knob 1..=64, unset;
+    def_k = 20, rows 1..=3;
+    def_k = 24, chip "sm_100";
+}
 
 fn propose_trace_win(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
@@ -344,13 +349,12 @@ fn propose_trace_win(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         rows: tree.size(Rows).unwrap_or(0),
         chip: &tree.chip,
     };
-    assert_eq!(
-        tree.knobs.value("trace_k", "def_k"),
-        tree.knobs.value_at("trace_k", "def_k", &target)
-    );
-    let _ = tree.knobs.get_or("trace_k", "dyn_k", || 12);
-    let _ = tree.knobs.at_or("trace_k", "dyn_k", &target, || 12);
-    let _ = tree.knobs.get("trace_k", "raw_k");
+    let tune = TraceTune::of(&tree.knobs);
+    let tune_at = TraceTune::at(&tree.knobs, target);
+    assert_eq!(tune.def_k(), tune_at.def_k());
+    let _ = tune.dyn_k(|| 12);
+    let _ = tune_at.dyn_k(|| 12);
+    let _ = tune.raw_k();
     Some(vec![Draft::new(
         Map::plain(vec![MapStage::Scale(1.0)]),
         [node.args[0]],
@@ -360,7 +364,7 @@ fn propose_trace_win(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 fn propose_trace_lose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if matches!(tree.node(at).term, Term::Stage(Stage::Softmax)) {
-        let _ = tree.knobs.value("trace_k", "def_k");
+        let _ = TraceTune::of(&tree.knobs).def_k();
     }
     None
 }
@@ -424,7 +428,15 @@ fn knob_explain_trace() {
     let miss = explain(&g, 0, &[(Rows, 2)], &dev).unwrap();
     assert!(miss.knobs.iter().any(|r| r.rule == "trace_win"
         && r.name == "def_k"
-        && r.value == Some(16)
-        && r.from == "default"));
+        && r.value == Some(20)
+        && r.from == "entry"));
+    let mut plat = Platform::host(Limits::host(32));
+    plat.arch = "sm_100".into();
+    let chip_dev = dev.clone().on(plat);
+    let chip_hit = explain(&g, 0, &[(Rows, 2)], &chip_dev).unwrap();
+    assert!(chip_hit.knobs.iter().any(|r| r.rule == "trace_win"
+        && r.name == "def_k"
+        && r.value == Some(24)
+        && r.from == "entry"));
     assert!(lower(&g, 0, &[(Rows, 8)], &dev).is_ok());
 }
