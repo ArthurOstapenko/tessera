@@ -1,5 +1,6 @@
 //! Model files from Hugging Face, kept by repository and commit.
 
+use crate::dense::{self, SHARD};
 use crate::{Error, io, pinned};
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -34,11 +35,11 @@ struct Sibling {
 
 /// The token and progress each request uses.
 #[derive(Clone, Copy)]
-struct Get<'a> {
-    token: Option<&'a str>,
+pub(crate) struct Get<'a> {
+    pub token: Option<&'a str>,
     progress: &'a Progress,
     /// The repository step that file bytes add to.
-    whole: Option<&'a Step>,
+    pub whole: Option<&'a Step>,
 }
 
 /// The file that marks an exlr8 release.
@@ -51,7 +52,7 @@ const TOWERS: [&str; 2] = ["exlr8-extra-audio.", "exlr8-extra-vision."];
 const WIDTH: u32 = 3;
 
 /// Tries without progress before a download fails.
-const TRIES: u32 = 8;
+pub(crate) const TRIES: u32 = 8;
 
 /// How long a read waits before the download resumes.
 const STALL: Duration = Duration::from_secs(60);
@@ -169,7 +170,7 @@ static AGENT: LazyLock<ureq::Agent> =
     LazyLock::new(|| ureq::AgentBuilder::new().timeout_read(STALL).build());
 
 /// `url`, or a `range` of its bytes, timing out stalls.
-fn get_range(
+pub(crate) fn get_range(
     url: &str,
     token: Option<&str>,
     range: Option<&str>,
@@ -185,7 +186,12 @@ fn get_range(
 }
 
 /// `len` bytes of `url` from byte `from`.
-fn read_range(url: &str, token: Option<&str>, from: u64, len: u64) -> Result<Vec<u8>, Error> {
+pub(crate) fn read_range(
+    url: &str,
+    token: Option<&str>,
+    from: u64,
+    len: u64,
+) -> Result<Vec<u8>, Error> {
     let range = format!("bytes={from}-{}", from + len - 1);
     let response = get_range(url, token, Some(&range)).map_err(|e| http(url)(*e))?;
     if response.status() != 206 {
@@ -375,19 +381,10 @@ pub(crate) fn small_spans(header: &[u8]) -> Vec<(u64, u64)> {
         }
     }
 
-    let mut spans = serde_json::from_slice::<Table>(header)
+    let spans = serde_json::from_slice::<Table>(header)
         .map(|t| t.0)
         .unwrap_or_default();
-    spans.sort_unstable();
-    let mut joined: Vec<(u64, u64)> = Vec::new();
-    for (from, to) in spans {
-        match joined.last_mut() {
-            Some(last) if from <= last.1 + SMALL => last.1 = last.1.max(to),
-            _ => joined.push((from, to)),
-        }
-    }
-    joined.retain(|(from, to)| to > from);
-    joined
+    dense::join(spans, SMALL)
 }
 
 fn short(url: &str) -> Error {
@@ -452,18 +449,38 @@ pub(crate) fn snapshot(
     } else {
         None
     };
-    let layers = match manifest.filter(|_| names.iter().any(|n| n == EXLR8)) {
-        Some(name) => Some(read_manifest(repo, commit, name, &names, &dir, get)?),
-        None => None,
+    let (layers, widths) = match manifest.filter(|_| names.iter().any(|n| n == EXLR8)) {
+        Some(name) => {
+            let (layers, widths) = read_manifest(repo, commit, name, &names, &dir, get)?;
+            (Some(layers), widths)
+        }
+        None => Default::default(),
     };
-    let want = match names.iter().any(|n| n == EXLR8) {
+    let mut want = match names.iter().any(|n| n == EXLR8) {
         true => exlr8_files(&names, width.unwrap_or(WIDTH), layers.as_ref()),
         false => wanted(&names, folders.as_deref()),
     };
     if !want.iter().all(|name| safe_path(name)) {
         return Err(Error::Source(spec.into(), "unsafe file path in repository"));
     }
+    // A manifest's shards, or partial ones, take only tensor spans.
+    let mut shards = Vec::new();
+    for name in &want {
+        let ranged = !widths.is_empty() || dense::partial(&dir.join(name));
+        if let (true, Some(size)) = (name.starts_with(SHARD) && ranged, sizes[*name]) {
+            shards.push((*name, size));
+        }
+    }
+    let shards = match files {
+        Files::Whole => shards,
+        Files::Headers => Vec::new(),
+    };
+    let plans = dense::plan((repo, commit), &shards, &dir, &widths, token)?;
+    want.retain(|name| !shards.iter().any(|(n, _)| n == name));
     let mut left = 0;
+    for plan in &plans {
+        left += plan.missing.iter().map(|(a, b)| b - a).sum::<u64>();
+    }
     for name in &want {
         let size = sizes.get(*name).copied().flatten().unwrap_or(0);
         if !dir.join(name).is_file() && !header_only(files, name, size) {
@@ -479,6 +496,7 @@ pub(crate) fn snapshot(
     };
     let sized: Vec<_> = want.iter().map(|n| (*n, sizes[*n])).collect();
     fetch_all((repo, commit), &sized, (&dir, files), get)?;
+    dense::fill((repo, commit), &plans, &dir, get)?;
     whole.finish();
     std::fs::write(&done, b"").map_err(io(&done))?;
     Ok(dir)
@@ -491,7 +509,6 @@ fn fetch_all(
     (dir, files): (&Path, Files),
     get: Get,
 ) -> Result<(), Error> {
-    let next = AtomicUsize::new(0);
     let one = |name: &str, size: Option<u64>| match size {
         Some(size) if header_only(files, name, size) && !dir.join(name).is_file() => {
             let path = dir.join(name);
@@ -503,10 +520,19 @@ fn fetch_all(
         }
         _ => fetch_file(repo, commit, name, dir, get, size),
     };
+    in_lanes(names, |&(name, size)| one(name, size))
+}
+
+/// `each` over `items`, `LANES` at a time, stopping on errors.
+pub(crate) fn in_lanes<T: Sync>(
+    items: &[T],
+    each: impl Fn(&T) -> Result<(), Error> + Sync,
+) -> Result<(), Error> {
+    let next = AtomicUsize::new(0);
     let lane = || {
-        while let Some(&(name, size)) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
-            if let Err(e) = one(name, size) {
-                next.store(names.len(), Ordering::Relaxed);
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if let Err(e) = each(item) {
+                next.store(items.len(), Ordering::Relaxed);
                 return Err(e);
             }
         }
@@ -559,7 +585,7 @@ pub(crate) fn wanted<'a>(names: &'a [String], folders: Option<&[String]>) -> Vec
     out
 }
 
-/// Fetches one exlr8 manifest and reads its expert widths.
+/// Fetches one exlr8 manifest and reads its widths.
 fn read_manifest(
     repo: &str,
     commit: &str,
@@ -567,7 +593,7 @@ fn read_manifest(
     names: &[String],
     dir: &Path,
     get: Get,
-) -> Result<BTreeMap<usize, BTreeSet<u32>>, Error> {
+) -> Result<(BTreeMap<usize, BTreeSet<u32>>, dense::Widths), Error> {
     let file = format!("manifests/exlr8-manifest-{name}.json");
     if !names.iter().any(|n| n == &file) {
         return Err(Error::Source(
@@ -578,7 +604,8 @@ fn read_manifest(
     fetch_file(repo, commit, &file, dir, get, None)?;
     let path = dir.join(&file);
     let text = std::fs::read_to_string(&path).map_err(io(&path))?;
-    manifest_widths(&text).map_err(|e| Error::Http(path.display().to_string(), e))
+    let experts = manifest_widths(&text).map_err(|e| Error::Http(path.display().to_string(), e))?;
+    Ok((experts, dense::manifest_dense(&text)))
 }
 
 /// Accumulates positive widths in a bitmask with a `BTreeSet` fallback.
@@ -842,7 +869,7 @@ fn fetch_file(
     download(repo, commit, name, &path, get, size)
 }
 
-fn make_parent(path: &Path) -> Result<(), Error> {
+pub(crate) fn make_parent(path: &Path) -> Result<(), Error> {
     match path.parent() {
         Some(parent) => std::fs::create_dir_all(parent).map_err(io(parent)),
         None => Ok(()),
@@ -867,7 +894,7 @@ pub fn fetch_as(
     download(repo, revision, name, path, get, None)
 }
 
-fn part_of(path: &Path) -> PathBuf {
+pub(crate) fn part_of(path: &Path) -> PathBuf {
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
     PathBuf::from(part)
@@ -951,6 +978,6 @@ fn resume(url: &str, part: &Path, get: Get, file: &Step) -> Result<(), Error> {
     }
 }
 
-fn http(url: &str) -> impl FnOnce(ureq::Error) -> Error + '_ {
+pub(crate) fn http(url: &str) -> impl FnOnce(ureq::Error) -> Error + '_ {
     move |e| Error::Http(url.into(), e.to_string())
 }
