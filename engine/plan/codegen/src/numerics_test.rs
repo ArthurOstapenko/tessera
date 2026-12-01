@@ -78,6 +78,7 @@ fn dot_body(k: Expr) -> Body {
         ],
         ret: None,
         helpers: Vec::new(),
+        lanes: 32,
     }
 }
 

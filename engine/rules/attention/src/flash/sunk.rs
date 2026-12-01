@@ -480,6 +480,7 @@ fn flash_sunk(
     after: u32,
     sink_mode: u32,
     rel_win: u32,
+    #[build] lanes: u32,
     #[build] w: u32,
     #[build] bk: u32,
     #[build] held_q: bool,
@@ -611,7 +612,16 @@ fn sunk_source(k: &FlashSunk) -> Source {
         s.out_form.name(),
     );
     let make = || {
-        let mut body = flash_sunk_ir(w, BK, false, tiered, s.k_form, s.v_form, s.out_form);
+        let mut body = flash_sunk_ir(
+            LANES as u32,
+            w,
+            BK,
+            false,
+            tiered,
+            s.k_form,
+            s.v_form,
+            s.out_form,
+        );
         if !tiered {
             body.params
                 .retain(|p| !matches!(p.name(), "k_host" | "v_host"));

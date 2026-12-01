@@ -40,6 +40,7 @@ fn flash_packed<const CAUSAL: bool>(
     rows: u32,
     heads: u32,
     kv_heads: u32,
+    #[build] lanes: u32,
     #[build] cw: u32,
     #[build] w: u32,
     #[build] bk: u32,
@@ -132,11 +133,25 @@ impl FlashPacked {
                     let cw = chunk(w) as u32;
                     if causal {
                         flash_packed_ir::<true>(
-                            cw, w as u32, bk, held, a.k_form, a.v_form, a.out_form,
+                            tessera_lower::module::LANES as u32,
+                            cw,
+                            w as u32,
+                            bk,
+                            held,
+                            a.k_form,
+                            a.v_form,
+                            a.out_form,
                         )
                     } else {
                         flash_packed_ir::<false>(
-                            cw, w as u32, bk, held, a.k_form, a.v_form, a.out_form,
+                            tessera_lower::module::LANES as u32,
+                            cw,
+                            w as u32,
+                            bk,
+                            held,
+                            a.k_form,
+                            a.v_form,
+                            a.out_form,
                         )
                     }
                 })

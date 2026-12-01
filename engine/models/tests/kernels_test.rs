@@ -15,26 +15,40 @@ use tessera_testkit::{run, scratch, toolkit};
 use tessera_trace::DimName::{Context, Rows, Seqs};
 use tessera_trace::Norm;
 
+/// Compiler target `target` of `backend` with `lanes`, as a platform.
+fn platform(backend: Backend, target: &str, lanes: usize) -> Platform {
+    Platform::new(Asked {
+        backend: backend.name(),
+        arch: target.into(),
+        name: target.into(),
+        driver: String::new(),
+        limits: tessera_gpukit::Limits {
+            lanes,
+            ..tessera_gpukit::Limits::assumed()
+        },
+        units: 0,
+        bandwidth: 0.0,
+        integrated: true,
+        memory: 0,
+    })
+}
+
 /// Each table row's compiler targets on `backend`, as platforms.
 fn platforms(backend: Backend) -> Vec<Platform> {
     let name = backend.name();
+    let lanes = tessera_gpukit::Limits::assumed().lanes;
     let mut out = Vec::new();
     for row in rows().iter().filter(|r| backend_of(r) == name) {
         for target in &row.check {
-            out.push(Platform::new(Asked {
-                backend: name,
-                arch: target.clone(),
-                name: target.clone(),
-                driver: String::new(),
-                limits: tessera_gpukit::Limits::assumed(),
-                units: 0,
-                bandwidth: 0.0,
-                integrated: true,
-                memory: 0,
-            }));
+            out.push(platform(backend, target, lanes));
         }
     }
     out
+}
+
+/// A 64-lane compiler target, where `backend` has one.
+fn wide(backend: Backend) -> Option<Platform> {
+    (backend.name() == "rocm").then(|| platform(backend, "gfx942", 64))
 }
 
 /// Each kernel text small models plan, and its targets.
@@ -75,7 +89,7 @@ fn planned(backend: Backend) -> BTreeMap<String, BTreeSet<String>> {
         }
     };
     let mut texts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for platform in platforms(backend) {
+    for platform in platforms(backend).into_iter().chain(wide(backend)) {
         let pins = arch_pins(&platform.arch);
         for (g, pins) in graphs.iter().flat_map(|g| pins.iter().map(move |p| (g, p))) {
             let device = Device::guess(&host())

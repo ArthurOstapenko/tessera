@@ -8,6 +8,9 @@ use tessera_lower::{Kernel, Launch, Needs, Source, Step};
 /// Threads per row in the radix selector.
 pub(super) const RADIX_THREADS: u32 = 256;
 
+/// Threads whose counts one thread adds in a scan.
+const LANES: usize = 32;
+
 /// Eleven-bit radix buckets per histogram pass.
 pub(super) const HIST_BINS: u32 = 2048;
 

@@ -2,14 +2,20 @@ use crate as tessera_codegen;
 use crate::Dialect;
 use crate::prelude::*;
 
-/// A dot product over `k` weights by 32 lanes.
+/// A dot product over `k` weights by one SIMD group.
 #[kernel]
-fn dot<const AHEAD: u32, F: Form>(x: Buf<F32>, w: Buf<F>, mut out: BufMut<F32>, k: u32) {
-    if gid() / LANES as u32 >= 1 {
+fn dot<const AHEAD: u32, F: Form>(
+    x: Buf<F32>,
+    w: Buf<F>,
+    mut out: BufMut<F32>,
+    k: u32,
+    #[build] lanes: u32,
+) {
+    if gid() / lanes >= 1 {
         return;
     }
     let mut acc = 0.0f32;
-    for i in (lane() * 4..k).by(128).unroll(AHEAD) {
+    for i in (lane() * 4..k).by(lanes * 4).unroll(AHEAD) {
         let c = w.load4(i as u64);
         let v = x.load4(i as u64);
         acc += v.x * c.x;
@@ -26,13 +32,13 @@ fn dot<const AHEAD: u32, F: Form>(x: Buf<F32>, w: Buf<F>, mut out: BufMut<F32>, 
 
 #[test]
 fn trees_render() {
-    let body = dot_ir::<2, Bf16>();
+    let body = dot_ir::<2, Bf16>(32);
     let text = body.text();
     let metal = text.render(Dialect::Metal);
     let cuda = text.render(Dialect::Cuda);
     assert!(metal.contains("simd_shuffle_xor") && cuda.contains("__shfl_xor_sync"));
     for rendered in [&metal, &cuda] {
-        assert!(rendered.contains(&format!("u32 lane = gid % {LANES};")));
+        assert!(rendered.contains("u32 lane = gid % 32;"));
         assert!(rendered.contains("#pragma unroll 2"));
         assert!(rendered.contains("for (u32 i = (lane * 4); i < k; i += 128) {"));
         assert!(rendered.contains("uint2 c = f_u32x2(w + (u64)i);"));
@@ -53,9 +59,17 @@ fn trees_render() {
 }
 
 #[test]
+fn wide_group_renders() {
+    let cuda = dot_ir::<2, Bf16>(64).text().render(Dialect::Cuda);
+    assert!(cuda.contains("u32 lane = gid % 64;"));
+    assert!(cuda.contains("i += 256) {"));
+    assert!(cuda.contains("acc += f_shfl_xor(acc, 32);"));
+}
+
+#[test]
 fn constants_fold() {
-    let bf16 = dot_ir::<4, Bf16>();
-    let f32 = dot_ir::<4, F32>();
+    let bf16 = dot_ir::<4, Bf16>(32);
+    let f32 = dot_ir::<4, F32>(32);
     assert_ne!(bf16, f32, "the form is part of the tree");
     assert!(f32.text().body.contains("float4 c = f_f32x4(w + (u64)i);"));
     assert!(f32.text().body.contains("#pragma unroll 4"));

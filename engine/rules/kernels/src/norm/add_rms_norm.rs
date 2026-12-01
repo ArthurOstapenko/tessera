@@ -16,9 +16,9 @@ norm_knobs!("add_rms_norm");
 #[launch(
     name = add_norm_name(self),
     launches = add_norm_launches,
-    shape = row_shape(self.rows, self.block, self.warps),
+    shape = row_shape(self.rows, self.block, self.warps, self.lanes),
     work = self.rows * self.width,
-    needs = row_needs(self.block, self.warps),
+    needs = row_needs(self.block, self.warps, self.lanes),
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
     accepts = add_norm_accepts,
@@ -40,6 +40,7 @@ norm_knobs!("add_rms_norm");
     unproven,
 )]
 pub(crate) struct AddLaneNorm {
+    pub lanes: usize,
     pub rows: usize,
     pub width: usize,
     pub eps: f32,
@@ -132,6 +133,7 @@ fn add_norm_spec(k: &AddLaneNorm) -> RowSpec {
         save_sum: k.save_sum,
         reload_sum: k.reload_sum(),
         ..RowSpec::base(
+            k.lanes,
             k.width,
             k.block,
             k.warps,
@@ -157,7 +159,7 @@ fn add_norm_launches(k: &AddLaneNorm, step: &Step) -> Vec<Launch> {
 fn add_norm_source(k: &AddLaneNorm) -> Source {
     let body = add_norm_body(k);
     let base = k.name();
-    let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead);
+    let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead, k.lanes);
     let grp = if k.w_groups > 1 {
         format!("_g{}", k.w_groups)
     } else {
@@ -225,6 +227,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let warps = cfg.warps(width);
     let make = |reads: Vec<T>, forms: [&'static dyn Stored; 3], add3: bool, choice: usize| {
         let kernel = AddLaneNorm {
+            lanes: tree.lanes,
             rows,
             width,
             eps,

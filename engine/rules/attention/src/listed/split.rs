@@ -195,7 +195,7 @@ fn merge_launches(k: &ListedMerge, step: &Step) -> Vec<Launch> {
 }
 
 /// Checks the rows, keys, forms and head width.
-fn check(s: &Sizes) -> Result<(), String> {
+fn check(s: &Sizes, lanes: usize) -> Result<(), String> {
     if s.from_list {
         return Err("needs every key, not a list".into());
     }
@@ -210,13 +210,13 @@ fn check(s: &Sizes) -> Result<(), String> {
     if forms.iter().any(|f| f.name() != F32_FORM.name()) {
         return Err("needs f32 queries, keys, values and output".into());
     }
-    s.check_fused()
+    s.check_fused(lanes)
 }
 
 /// Parts of each list in their own groups, then merged.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (sizes, reads) = site(tree, at)?;
-    check(&sizes).ok()?;
+    check(&sizes, tree.lanes).ok()?;
     let knob = |name, or: u32| {
         tree.knobs
             .get("listed_split", name)
@@ -226,7 +226,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let parts = sizes.lists() * splits as usize * (sizes.width + 2);
     let merge = [Read::Draft(0), Read::Node(reads[6])];
     Some(vec![
-        Draft::new(ListedAttend(sizes, warps, splits), reads, parts),
+        Draft::new(ListedAttend(sizes, warps, splits, tree.lanes), reads, parts),
         Draft::new(ListedMerge(sizes, splits), merge, sizes.len),
     ])
 }

@@ -20,6 +20,9 @@ const ROWS: usize = 8;
 
 knob!("turned", "max_rows", 1, 16);
 
+/// `spin` holds four of a block's 128 values a lane.
+const LANES: usize = tessera_lower::module::LANES;
+
 /// SIMD groups in a group, a block of `x` each.
 const SIMDS: u32 = BLOCK / LANES as u32;
 
@@ -36,11 +39,12 @@ fn turned(
     mut out: BufMut<F32>,
     n: u32,
     k: u32,
+    #[build] lanes: u32,
     #[build] m: usize,
     #[build] rows_cap: usize,
     #[build] form: &'static dyn Stored,
 ) {
-    let simd = lid() / LANES as u32;
+    let simd = lid() / lanes;
     let four = lane() * (BLOCK / LANES as u32);
     let col = (gid() / BLOCK) * BLOCK + lid();
     let mut xs = shared::<f32>(rows_cap as u32 * SPAN);
@@ -94,7 +98,7 @@ fn turned(
 /// `x[m, k]` through a rotated `w[n, k]`, in one launch.
 #[derive(Clone, Debug, Kernel)]
 #[launch(
-    turned(self.m, self.rows_cap, self.form),
+    turned(LANES as u32, self.m, self.rows_cap, self.form),
     name = self.form.suffixed("turned"),
     threads = Shape::Grid { across: self.n / BLOCK as usize, down: 1, threads: BLOCK as usize },
     sizes = [self.m, self.n, self.k],
@@ -122,7 +126,7 @@ fn turned_source(t: &Turned) -> Source {
         format!("_r{}", t.rows_cap)
     };
     Source::named(
-        turned_ir(t.m, t.rows_cap, t.form),
+        turned_ir(LANES as u32, t.m, t.rows_cap, t.form),
         format!("plan_turned_{}_m{}{tag}", t.form.name(), t.m),
     )
 }
@@ -158,7 +162,7 @@ fn turned_load(t: &Turned, _: usize) -> Option<Load> {
             *cache
                 .borrow_mut()
                 .entry((m, rows_cap, form.name()))
-                .or_insert_with(|| turned_ir(m, rows_cap, form).trip())
+                .or_insert_with(|| turned_ir(LANES as u32, m, rows_cap, form).trip())
         }),
         reads: vec![
             4.0 * (m * k) as f64 * groups,

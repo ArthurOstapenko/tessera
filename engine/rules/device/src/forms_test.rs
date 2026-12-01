@@ -11,6 +11,9 @@ use tessera_host::exec::{self, ArgVal, Grid};
 use tessera_mem::block::{Code, Crumb, I8, Nibble, Scale};
 use tessera_mem::trellis::{Codebook, form_for_half, packed};
 
+/// Lanes the tests run with.
+const LANES: usize = 32;
+
 const MUL1_SCALE: f32 = 1774.0 / 262_144.0;
 
 const HAND: &str = r#"#include <tessera/1/core>

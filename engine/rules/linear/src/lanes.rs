@@ -28,6 +28,7 @@ fn linear<const WIDE: u32>(
     #[form(out_form)] out: BufMut<Dyn>,
     n: u32,
     k: u32,
+    #[build] lanes: u32,
     #[build] m: usize,
     #[build] rows_cap: usize,
     #[build] ahead: u32,
@@ -38,7 +39,7 @@ fn linear<const WIDE: u32>(
     #[build] per: u32,
     #[build] span: u32,
 ) {
-    let col = gid() / LANES as u32;
+    let col = gid() / lanes;
     if col >= n {
         return;
     }
@@ -49,7 +50,7 @@ fn linear<const WIDE: u32>(
     }
     // `per` lanes share a `span`, their loads `gap` apart.
     for i in ((lane() / per) * span + (lane() % per) * WIDE..k)
-        .by(LANES as u32 / per * span)
+        .by(lanes / per * span)
         .unroll(ahead)
     {
         for h in 0..span / (WIDE * per) {
@@ -80,12 +81,12 @@ fn linear<const WIDE: u32>(
     work = self.product.work(),
     accepts = self.product.accepts(input, form),
     emits = self.product.emits(form),
-    needs = Needs::lanes(),
+    needs = Needs::lanes(self.lanes),
     // The lanes sum in one fixed tree on every device.
     order = Order::PerConfig,
     source = self.product.source(self.tree(), "linear"),
     launches = lanes_launches,
-    shape = Shape::Line(self.product.n * LANES),
+    shape = Shape::Line(self.product.n * self.lanes),
     load = lanes_load,
     load_key = self.product.key_with((self.rows_cap, self.ahead)),
     unproven,
@@ -94,17 +95,20 @@ pub(crate) struct Lanes {
     pub product: Product,
     pub rows_cap: usize,
     pub ahead: u32,
+    pub lanes: usize,
 }
 
 impl Lanes {
     /// Variant key shared by IR and loop-trip caches.
     fn variant(&self) -> Variant {
-        self.product.variant(
+        let mut key = self.product.variant(
             "lanes",
             self.product.m,
             self.rows_cap as u8,
             self.ahead as usize,
-        )
+        );
+        key.7 = self.lanes;
+        key
     }
 
     /// The kernel with the chain's operands and its stores added.
@@ -118,9 +122,12 @@ impl Lanes {
         } = self.product;
         let gap = form.pairs() as u32;
         let (per, span) = ((gap / WIDE).max(1), (2 * gap).max(WIDE));
-        let (rows_cap, ahead) = (self.rows_cap, self.ahead);
-        let build =
-            || linear_ir::<WIDE>(m, rows_cap, ahead, x_form, form, out_form, gap, per, span);
+        let (rows_cap, ahead, lanes) = (self.rows_cap, self.ahead, self.lanes as u32);
+        let build = || {
+            linear_ir::<WIDE>(
+                lanes, m, rows_cap, ahead, x_form, form, out_form, gap, per, span,
+            )
+        };
         let mut body = self.product.tree(self.variant(), build);
         body.stmts
             .push(self.product.rows("r", "s", Expr::var("col")));
@@ -140,9 +147,9 @@ fn lanes_load(k: &Lanes, _: usize) -> Option<Load> {
     let loads = 1 + usize::from(form.pairs() > 0);
     let bytes = form.bytes(WIDE as usize) * loads;
     Some(Load {
-        threads: n * LANES,
+        threads: n * k.lanes,
         group: 256,
-        trips: depth.div_ceil(LANES * WIDE as usize * loads) as f64,
+        trips: depth.div_ceil(k.lanes * WIDE as usize * loads) as f64,
         trip: k.product.trip(k.variant(), || k.tree()),
         reads: k.product.read_bytes(),
         written: out_form.bytes(m * n) as f64,
@@ -165,6 +172,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         m.picked.is_none() && m.m <= max_rows && m.k.is_multiple_of(span)
     })?;
     let gap = product.form.pairs() as u32;
+    // Lanes sharing a span split the group evenly.
+    if !tree.lanes.is_multiple_of((gap / WIDE).max(1) as usize) {
+        return None;
+    }
     let default_ahead = match (gap, product.form.heavy()) {
         (0, true) => 1,
         (0, false) => AHEAD,
@@ -181,6 +192,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             product,
             rows_cap,
             ahead,
+            lanes: tree.lanes,
         },
         reads,
         len,

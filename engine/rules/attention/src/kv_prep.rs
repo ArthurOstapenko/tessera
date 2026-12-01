@@ -16,8 +16,8 @@ const CACHE_TRIPS: u32 = 8;
 const CACHE_SLOTS: usize = (CACHE_TRIPS * WIDE) as usize;
 
 /// Cached wide trip count for `latent`, or zero when uncached.
-fn cache_trips(latent: usize) -> u32 {
-    let trips = latent.div_ceil(LANES * WIDE as usize);
+fn cache_trips(latent: usize, lanes: usize) -> u32 {
+    let trips = latent.div_ceil(lanes * WIDE as usize);
     if trips <= CACHE_TRIPS as usize {
         trips as u32
     } else {
@@ -53,7 +53,7 @@ fn kv_scatter(
     s2: u32,
     eps: f32,
     theta: f32,
-    #[build] lanes: bool,
+    #[build] lanes: u32,
     #[build] adjacent: bool,
     #[build] mrope: bool,
     #[build] cached: u32,
@@ -61,7 +61,7 @@ fn kv_scatter(
     #[build] w_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
 ) {
-    let row = if lanes { gid() / LANES as u32 } else { gid() };
+    let row = if lanes != 0 { gid() / lanes } else { gid() };
     if row >= rows {
         return;
     }
@@ -70,9 +70,9 @@ fn kv_scatter(
     let slot = slots[row as u64];
     let pos = positions[row as u64];
     let out_at = kept_row(slot, pos) as u64 * width as u64;
-    if lanes {
+    if lanes != 0 {
         let l = lane();
-        let stride = LANES as u32 * WIDE;
+        let stride = lanes * WIDE;
         let mut vals = [0.0f32; CACHE_SLOTS];
         let mut acc = 0.0f32;
         if cached > 0 {
@@ -136,8 +136,8 @@ fn kv_scatter(
     let pairs = rope / 2;
     let rope_in = in_at + latent as u64;
     let rope_out = out_at + latent as u64;
-    let first = if lanes { lane() } else { 0u32 };
-    let step = if lanes { LANES as u32 } else { 1u32 };
+    let first = if lanes != 0 { lane() } else { 0u32 };
+    let step = if lanes != 0 { lanes } else { 1u32 };
     for p in (first..pairs).by(step) {
         let mut rpos = pos;
         if mrope {
@@ -178,13 +178,14 @@ fn kv_scatter_int4(
     s2: u32,
     eps: f32,
     theta: f32,
+    #[build] lanes: u32,
     #[build] adjacent: bool,
     #[build] mrope: bool,
     #[build] hadamard: bool,
     #[build] x_form: &'static dyn Stored,
     #[build] w_form: &'static dyn Stored,
 ) {
-    let row = gid() / LANES as u32;
+    let row = gid() / lanes;
     if row >= rows {
         return;
     }
@@ -318,16 +319,16 @@ fn kv_scatter_int4(
 /// Fused MLA KV norm, rotary key, and kept scatter.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.lanes { "mla_kv_scatter" } else { "mla_kv_scatter_plain" },
-    order = if self.lanes { Order::PerConfig } else { Order::Fixed },
+    name = if self.lanes != 0 { "mla_kv_scatter" } else { "mla_kv_scatter_plain" },
+    order = if self.lanes != 0 { Order::PerConfig } else { Order::Fixed },
     sizes = [self.rows, self.latent, self.rope],
-    work = self.rows * (self.latent + self.rope + usize::from(!self.lanes)),
-    needs = if self.lanes { Needs::lanes() } else { Needs::default() },
+    work = self.rows * (self.latent + self.rope + usize::from(self.lanes == 0)),
+    needs = if self.lanes != 0 { Needs::lanes(self.lanes) } else { Needs::default() },
     accepts = kv_accepts,
     emits = kv_emits,
     source = kv_source,
     launches = kv_launches,
-    shape = Shape::Line(if self.lanes { self.rows * LANES } else { self.rows }),
+    shape = Shape::Line(self.rows * self.lanes.max(1)),
 )]
 pub(crate) struct KvScatter {
     pub rows: usize,
@@ -338,7 +339,8 @@ pub(crate) struct KvScatter {
     pub theta: f32,
     pub slots: usize,
     pub context: usize,
-    pub lanes: bool,
+    /// Lanes per row, or zero for one thread.
+    pub lanes: usize,
     pub adjacent: bool,
     pub mrope: bool,
     pub hadamard: bool,
@@ -364,7 +366,14 @@ fn kv_source(k: &KvScatter) -> Source {
     let mr = if k.mrope { "_m" } else { "" };
     if k.out_form.name() == "int4" {
         let body = kept::attach(
-            kv_scatter_int4_ir(k.adjacent, k.mrope, k.hadamard, k.x_form, k.w_form),
+            kv_scatter_int4_ir(
+                k.lanes as u32,
+                k.adjacent,
+                k.mrope,
+                k.hadamard,
+                k.x_form,
+                k.w_form,
+            ),
             k.kept,
         );
         let had = if k.hadamard { "_wht" } else { "" };
@@ -376,14 +385,23 @@ fn kv_source(k: &KvScatter) -> Source {
         );
         return Source::named(body, entry);
     }
-    let cached = if k.lanes { cache_trips(k.latent) } else { 0 };
+    let cached = match k.lanes {
+        0 => 0,
+        lanes => cache_trips(k.latent, lanes),
+    };
     let body = kept::attach(
         kv_scatter_ir(
-            k.lanes, k.adjacent, k.mrope, cached, k.x_form, k.w_form, k.out_form,
+            k.lanes as u32,
+            k.adjacent,
+            k.mrope,
+            cached,
+            k.x_form,
+            k.w_form,
+            k.out_form,
         ),
         k.kept,
     );
-    let mode = if k.lanes { "l" } else { "p" };
+    let mode = if k.lanes != 0 { "l" } else { "p" };
     let tag = if cached > 0 {
         format!("_c{cached}")
     } else {
@@ -559,7 +577,11 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 5])> {
         theta,
         slots: node.shape[0],
         context,
-        lanes: true,
+        // The int4 body packs 128-wide blocks on 32 lanes.
+        lanes: match is_int4 {
+            true => tessera_lower::module::LANES,
+            false => tree.lanes,
+        },
         adjacent: pairs == Pairs::Adjacent,
         mrope,
         hadamard,
@@ -587,7 +609,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         drafts.push(Draft::new(kv, reads, out).choice(0));
     }
     if kv.out_form.name() != "int4" {
-        let plain = KvScatter { lanes: false, ..kv };
+        let plain = KvScatter { lanes: 0, ..kv };
         drafts.push(Draft::new(plain, reads, out).choice(1));
     }
     (!drafts.is_empty()).then_some(drafts)

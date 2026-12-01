@@ -26,6 +26,9 @@ const SUB_THREADS: u32 = 128;
 /// Maximum `k` for sub-warp mode.
 const SMALL_K: usize = 128;
 
+/// Metal SIMD groups hold 32 threads.
+const LANES: usize = tessera_lower::module::LANES;
+
 /// Maximum `n` for cooperative TG-per-column mode.
 const SMALL_N: usize = 512;
 
@@ -137,6 +140,7 @@ fn gemv_col(
     #[form(out_form)] out: BufMut<Dyn>,
     n: u32,
     k: u32,
+    #[build] lanes: u32,
     #[build] m: usize,
     #[build] simds: u32,
     #[build] stride: u32,
@@ -153,7 +157,7 @@ fn gemv_col(
     } else {
         if simds == 1 {
             tid = lane();
-            col = gid() / LANES as u32;
+            col = gid() / lanes;
         } else {
             tid = lid();
             col = gid() / stride;
@@ -265,13 +269,14 @@ fn gemv_wide_n(
     #[form(out_form)] out: BufMut<Dyn>,
     n: u32,
     k: u32,
+    #[build] lanes: u32,
     #[build] chunks: u32,
     #[build] x_form: &'static dyn Stored,
     #[build] form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
 ) {
     let blk = gid() / WIDE_THREADS;
-    let simd = blk * WIDE_SIMDS + lid() / LANES as u32;
+    let simd = blk * WIDE_SIMDS + lid() / lanes;
     let col0 = simd * WIDE_COLS;
     if col0 >= n {
         return;
@@ -346,17 +351,17 @@ impl LanesMetal {
             out_form,
             ..
         } = self.product;
-        let mode = self.mode;
+        let (mode, lanes) = (self.mode, LANES as u32);
         let build = || match mode {
-            Mode::SmallK { pair } => gemv_col_ir(m, 0, SUB, pair, x_form, form, out_form),
+            Mode::SmallK { pair } => gemv_col_ir(lanes, m, 0, SUB, pair, x_form, form, out_form),
             Mode::SmallN { simds, pair } => {
-                gemv_col_ir(m, simds, simds * LANES as u32, pair, x_form, form, out_form)
+                gemv_col_ir(lanes, m, simds, simds * lanes, pair, x_form, form, out_form)
             }
             Mode::WideN { pair } if m > 1 => {
-                gemv_col_ir(m, 1, LANES as u32, pair, x_form, form, out_form)
+                gemv_col_ir(lanes, m, 1, lanes, pair, x_form, form, out_form)
             }
             Mode::WideN { pair } => {
-                gemv_wide_n_ir(if pair { 2 } else { 1 }, x_form, form, out_form)
+                gemv_wide_n_ir(lanes, if pair { 2 } else { 1 }, x_form, form, out_form)
             }
         };
         let key: Variant = (
@@ -367,6 +372,7 @@ impl LanesMetal {
             out_form.name(),
             0,
             m,
+            LANES,
         );
         let mut body = self.product.tree(key, build);
         match mode {

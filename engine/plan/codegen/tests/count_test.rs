@@ -50,6 +50,7 @@ fn trip_dedups_derived() {
         }],
         ret: None,
         helpers: Vec::new(),
+        lanes: 0,
     };
     let trip = body.trip();
     assert_eq!(trip.loads, 2.0);

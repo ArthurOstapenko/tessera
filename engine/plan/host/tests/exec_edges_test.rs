@@ -73,6 +73,7 @@ fn early_return_lanes() {
         ],
         ret: None,
         helpers: vec![],
+        lanes: 0,
     };
 
     let mut out = vec![0u8; 8 * 4];
@@ -145,6 +146,7 @@ fn branch_and_select() {
         ],
         ret: None,
         helpers: vec![],
+        lanes: 0,
     };
 
     let src_vals = [1.0f32, -2.0, 3.0];
@@ -266,6 +268,7 @@ fn load_forms_parity() {
         ],
         ret: None,
         helpers: vec![],
+        lanes: 0,
     };
 
     let mut bf: Vec<u8> = [0.0f32, 1.5, -2.0, 3.0, 4.5]

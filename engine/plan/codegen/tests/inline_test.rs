@@ -37,6 +37,7 @@ fn inline_renames_inplace() {
         stmts,
         ret: Some(Expr::var("t15")),
         helpers: Vec::new(),
+        lanes: 0,
     };
     let mut inliner = Inliner::default();
     let mut pre = Vec::new();
@@ -89,6 +90,7 @@ fn attach_rewrites_inplace() {
         }],
         ret: None,
         helpers: Vec::new(),
+        lanes: 0,
     };
     let attached = kept::attach(body, &PAGED16);
     assert!(attached.params.iter().any(|p| p.name() == kept::TABLE));

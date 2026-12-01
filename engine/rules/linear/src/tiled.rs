@@ -80,8 +80,21 @@ impl Schedule {
         }
     }
 
-    fn threads(&self) -> usize {
-        self.simds.0 * self.simds.1 * LANES
+    fn threads(&self, lanes: usize) -> usize {
+        self.simds.0 * self.simds.1 * lanes
+    }
+
+    /// Whether each thread's share of a parts block is whole.
+    fn shares(&self, lanes: usize) -> bool {
+        let (bm, bn, bk) = self.block;
+        let threads = self.threads(lanes);
+        [bm, bn].iter().all(|b| {
+            let floats = b * bk / threads;
+            (b * bk / 2).is_multiple_of(threads)
+                && floats.is_multiple_of(WIDE as usize)
+                && floats <= FLOATS
+                && floats / 2 <= WORDS
+        })
     }
 
     /// The rows and columns one SIMD group owns.
@@ -314,6 +327,7 @@ macro_rules! tiled_kernel {
             $n: u32,
             $k: u32,
             $($scalars)*
+            #[build] lanes: u32,
             #[build] $bm: u32,
             #[build] $bn: u32,
             #[build] $bk: u32,
@@ -329,7 +343,7 @@ macro_rules! tiled_kernel {
             #[build] $form: &'static dyn Stored,
             #[build] $out_form: &'static dyn Stored,
         ) {
-            let simd = lid() / LANES as u32;
+            let simd = lid() / lanes;
             let group = gid() / $threads;
             // Down a band, then across: groups share a weight block.
             let tiles_m = ($m + $bm - 1) / $bm;
@@ -472,7 +486,7 @@ tiled_kernel!(
     work = self.product.work(),
     accepts = self.product.accepts(input, form),
     emits = self.product.emits(form),
-    needs = tiled_needs(&self.schedule, self.parts),
+    needs = tiled_needs(&self.schedule, self.parts, self.lanes),
     // Each device's tiles sum in their own order.
     order = Order::PerConfig,
     source = self.product.source(self.tree(), "tiled"),
@@ -493,6 +507,8 @@ pub struct Tiled {
     /// Slabs of `x` in bf16, or zero for f32.
     pub parts: u32,
     pub band: u32,
+    /// Threads per SIMD group.
+    pub lanes: usize,
 }
 
 impl Tiled {
@@ -543,8 +559,11 @@ impl Tiled {
             | (u8::from(direct_x) << 1)
             | (u8::from(direct_w) << 2)
             | ((self.parts as u8) << 3);
-        self.product
-            .variant(kind, self.at(), flags, self.band as usize)
+        let mut key = self
+            .product
+            .variant(kind, self.at(), flags, self.band as usize);
+        key.7 = self.lanes;
+        key
     }
 
     /// The kernel with the chain's operands and its stores added.
@@ -566,18 +585,21 @@ impl Tiled {
             let s = &self.schedule;
             let (bm, bn, bk) = (s.block.0 as u32, s.block.1 as u32, s.block.2 as u32);
             let (wm, wn) = (s.simd().0 as u32, s.simd().1 as u32);
-            let (simds_n, threads) = (s.simds.1 as u32, s.threads() as u32);
+            let lanes = self.lanes as u32;
+            let (simds_n, threads) = (s.simds.1 as u32, s.threads(self.lanes) as u32);
             let (wbits, parts, band) = (weight_bits(form), self.parts, self.band);
             match (near, parts) {
                 (true, _) => tiled_near_ir(
-                    bm, bn, bk, wm, wn, simds_n, threads, wide, wbits, band, x_form, form, out_form,
+                    lanes, bm, bn, bk, wm, wn, simds_n, threads, wide, wbits, band, x_form, form,
+                    out_form,
                 ),
                 (false, 0) => tiled_ir(
-                    bm, bn, bk, wm, wn, simds_n, threads, wide, wbits, band, x_form, form, out_form,
+                    lanes, bm, bn, bk, wm, wn, simds_n, threads, wide, wbits, band, x_form, form,
+                    out_form,
                 ),
                 _ => tiled_parts_ir(
-                    bm, bn, bk, wm, wn, simds_n, threads, wide, wbits, band, parts, direct_x,
-                    direct_w, x_form, form, out_form,
+                    lanes, bm, bn, bk, wm, wn, simds_n, threads, wide, wbits, band, parts,
+                    direct_x, direct_w, x_form, form, out_form,
                 ),
             }
         };
@@ -668,8 +690,8 @@ fn tiled_load(t: &Tiled, _: usize) -> Option<Load> {
         reads.push(other.bytes(m * n) as f64);
     }
     Some(Load {
-        threads: gm * gn * t.schedule.threads(),
-        group: t.schedule.threads(),
+        threads: gm * gn * t.schedule.threads(t.lanes),
+        group: t.schedule.threads(t.lanes),
         trips: (k.div_ceil(bk)) as f64,
         trip: t.product.trip(t.variant(), || t.tree()),
         reads,
@@ -684,7 +706,7 @@ fn tiled_shape(t: &Tiled) -> Shape {
     Shape::Grid {
         across: gm * gn,
         down: 1,
-        threads: t.schedule.threads(),
+        threads: t.schedule.threads(t.lanes),
     }
 }
 
@@ -700,7 +722,7 @@ fn tiled_launches(t: &Tiled, step: &Step) -> Vec<Launch> {
 }
 
 /// Staged slabs, in floats or bf16 pairs.
-fn tiled_needs(schedule: &Schedule, parts: u32) -> Needs {
+fn tiled_needs(schedule: &Schedule, parts: u32, lanes: usize) -> Needs {
     let (bm, bn, bk) = schedule.block;
     let (pad, parts) = (PAD as usize, parts as usize);
     let group_bytes = match parts {
@@ -708,9 +730,9 @@ fn tiled_needs(schedule: &Schedule, parts: u32) -> Needs {
         _ => 4 * (parts * bm + bn) * (bk / 2 + pad),
     };
     Needs {
-        lanes: LANES,
+        lanes,
         group_bytes,
-        group_threads: schedule.threads(),
+        group_threads: schedule.threads(lanes),
         tile: true,
         bf16_tile: parts > 0,
         ..Needs::default()
@@ -720,6 +742,7 @@ fn tiled_needs(schedule: &Schedule, parts: u32) -> Needs {
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (product, reads) = Product::find_if(tree, at, |m| m.picked.is_none())?;
     let band = tree.knobs.get("tiled", "band").map_or(BAND, |v| v as u32);
+    let lanes = tree.tile_lanes;
     let block_m = tree.knobs.get("tiled", "block_m");
     let block_n = tree.knobs.get("tiled", "block_n");
     let matches_block = |s: &Schedule| {
@@ -732,6 +755,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             schedule: *schedule,
             parts: 0,
             band,
+            lanes,
         };
         Draft::new(tiled, reads.iter().copied(), product.outputs()).choice(choice)
     };
@@ -748,7 +772,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     // bf16 weights multiply as stored, against `x` split exactly.
     if direct_w && product.k.is_multiple_of(WIDE as usize) {
         for (i, schedule) in PARTS.iter().enumerate() {
-            if !matches_block(schedule) {
+            if !matches_block(schedule) || !schedule.shares(lanes) {
                 continue;
             }
             let tiled = Tiled {
@@ -756,6 +780,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 schedule: *schedule,
                 parts: SLABS,
                 band,
+                lanes,
             };
             let choice = 2 * SCHEDULES.len() + i;
             drafts.push(Draft::new(tiled, reads.iter().copied(), product.outputs()).choice(choice));
@@ -770,7 +795,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if aligned && (tree.compute_at(at) == Compute::Bf16 || (direct_x && direct_w)) {
         let base = 2 * SCHEDULES.len() + PARTS.len();
         for (i, schedule) in BF16.iter().enumerate() {
-            if !matches_block(schedule) {
+            if !matches_block(schedule) || !schedule.shares(lanes) {
                 continue;
             }
             let tiled = Tiled {
@@ -778,6 +803,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 schedule: *schedule,
                 parts: 1,
                 band,
+                lanes,
             };
             drafts
                 .push(Draft::new(tiled, reads.iter().copied(), product.outputs()).choice(base + i));

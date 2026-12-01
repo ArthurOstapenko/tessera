@@ -20,11 +20,8 @@ const WARPS: u32 = 8;
 
 knob!("listed_fused", "warps", 1, 32);
 
-/// Widest head handled by the fused warp kernel.
-const MAX_WIDTH: usize = 640;
-
-/// Per-lane register slots for `MAX_WIDTH` floats.
-const MAX_SLOTS: usize = MAX_WIDTH / LANES;
+/// Floats of a head one lane holds in registers.
+const MAX_SLOTS: usize = 20;
 
 /// Unroll bound for per-lane wide-load loops.
 const MAX_QUADS: u32 = (MAX_SLOTS / WIDE as usize) as u32;
@@ -57,6 +54,7 @@ fn listed_attend(
     after: u32,
     sink_mode: u32,
     rel_win: u32,
+    #[build] lanes: u32,
     #[build] width: u32,
     #[build] warps: u32,
     #[build] splits: u32,
@@ -73,7 +71,7 @@ fn listed_attend(
     }
     let head = list % heads;
     let row = list / heads;
-    let warp = lid() / LANES as u32;
+    let warp = lid() / lanes;
     let l = lane();
     let kv_head = head / (heads / kv_heads);
     let mut slot = row / queries;
@@ -93,11 +91,11 @@ fn listed_attend(
         keys
     };
     let mut q_at = list as u64 * width as u64;
-    let quads = (width + LANES as u32 * WIDE - 1) / (LANES as u32 * WIDE);
+    let quads = (width + lanes * WIDE - 1) / (lanes * WIDE);
     let mut qr = [0.0f32; MAX_SLOTS];
     let mut acc = [0.0f32; MAX_SLOTS];
     for s in (0..quads).unroll(MAX_QUADS) {
-        let d = s * (LANES as u32 * WIDE) + l * WIDE;
+        let d = s * (lanes * WIDE) + l * WIDE;
         let b = (s * WIDE) as usize;
         if d < width {
             let qv = q.load4(q_at + d as u64);
@@ -154,7 +152,7 @@ fn listed_attend(
             }
             let mut dot = 0.0f32;
             for s in (0..quads).unroll(MAX_QUADS) {
-                let d = s * (LANES as u32 * WIDE) + l * WIDE;
+                let d = s * (lanes * WIDE) + l * WIDE;
                 let b = (s * WIDE) as usize;
                 if d < width {
                     let kv = load_tiered4(k, k_host, k_at + d as u64, host, tiered, k_form);
@@ -180,7 +178,7 @@ fn listed_attend(
             peak = next;
             total = sum_l;
             for s in (0..quads).unroll(MAX_QUADS) {
-                let d = s * (LANES as u32 * WIDE) + l * WIDE;
+                let d = s * (lanes * WIDE) + l * WIDE;
                 let b = (s * WIDE) as usize;
                 if d < width {
                     let vv = load_tiered4(v, v_host, k_at + d as u64, host, tiered, v_form);
@@ -204,7 +202,7 @@ fn listed_attend(
         l_s[warp] = total;
     }
     for s in (0..quads).unroll(MAX_QUADS) {
-        let d = s * (LANES as u32 * WIDE) + l * WIDE;
+        let d = s * (lanes * WIDE) + l * WIDE;
         let b = (s * WIDE) as usize;
         if d < width {
             let o = warp * width + d;
@@ -612,25 +610,26 @@ impl Sizes {
         ]
     }
 
-    /// Checks whether `width` fits the single-launch split-K kernel.
-    fn check_fused(&self) -> Result<(), String> {
+    /// Checks whether `width` fits `lanes` lanes' registers.
+    fn check_fused(&self, lanes: usize) -> Result<(), String> {
         if !self.width.is_multiple_of(WIDE as usize) {
             return Err(format!(
                 "head width {} is not a multiple of {WIDE}",
                 self.width
             ));
         }
-        if self.width > MAX_WIDTH {
-            return Err(format!("head width {} exceeds max {MAX_WIDTH}", self.width));
+        let most = MAX_SLOTS * lanes;
+        if self.width > most {
+            return Err(format!("head width {} exceeds max {most}", self.width));
         }
         Ok(())
     }
 
     /// Single-launch split-K attention when width fits.
-    fn fused(self, reads: [T; 8], warps: u32) -> Option<Vec<Draft>> {
-        self.check_fused().ok()?;
+    fn fused(self, reads: [T; 8], warps: u32, lanes: usize) -> Option<Vec<Draft>> {
+        self.check_fused(lanes).ok()?;
         Some(vec![Draft::new(
-            ListedAttend(self, warps, 1),
+            ListedAttend(self, warps, 1, lanes),
             reads,
             self.len,
         )])
@@ -650,9 +649,10 @@ impl Sizes {
     emits = attend_emits,
     source = attend_source,
     launches = attend_launches,
-    shape = Shape::grid((self.0.lists() * self.2 as usize, 1), (self.1 * LANES as u32) as usize),
+    shape = Shape::grid((self.0.lists() * self.2 as usize, 1), self.1 as usize * self.3),
 )]
-pub(crate) struct ListedAttend(pub Sizes, pub u32, pub u32);
+/// Sizes, SIMD groups, splits, lanes per SIMD group.
+pub(crate) struct ListedAttend(pub Sizes, pub u32, pub u32, pub usize);
 
 fn attend_accepts(k: &ListedAttend, input: usize, form: &dyn Stored) -> bool {
     match input {
@@ -674,10 +674,11 @@ fn attend_emits(k: &ListedAttend, form: &dyn Stored) -> bool {
 fn attend_source(k: &ListedAttend) -> Source {
     let (s, warps, tiered) = (&k.0, k.1, k.0.kept.page().is_some());
     let mut raw = listed_attend_ir(
+        k.3 as u32,
         s.width as u32,
         warps,
         k.2,
-        warps * LANES as u32,
+        warps * k.3 as u32,
         tiered,
         s.q_form,
         s.k_form,
@@ -709,9 +710,9 @@ fn attend_source(k: &ListedAttend) -> Source {
 fn attend_needs(k: &ListedAttend) -> Needs {
     let warps = k.1 as usize;
     Needs {
-        lanes: LANES,
+        lanes: k.3,
         group_bytes: 4 * (warps * (k.0.width + 2)),
-        group_threads: warps * LANES,
+        group_threads: warps * k.3,
         lacks: split::lacks(k.2),
         ..Needs::default()
     }
@@ -975,12 +976,12 @@ fn propose_fused(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .knobs
         .get("listed_fused", "warps")
         .map_or(WARPS, |w| w as u32);
-    sizes.fused(reads, warps)
+    sizes.fused(reads, warps, tree.lanes)
 }
 
 fn why_fused(tree: &Tree, at: T) -> Option<String> {
     let (sizes, _) = site(tree, at)?;
-    sizes.check_fused().err()
+    sizes.check_fused(tree.lanes).err()
 }
 
 tessera_lower::rule!("listed", propose);

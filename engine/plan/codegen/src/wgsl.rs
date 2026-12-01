@@ -1,6 +1,5 @@
 //! Generated kernels as WGSL modules, for WebGPU.
 
-use crate::LANES;
 use crate::dialect::{wgsl_entry, wgsl_function};
 use crate::ir::{Body, Helper, Intrinsic, Param, Ty, gather};
 use crate::print::{Kind, Printer};
@@ -108,7 +107,7 @@ fn checked(p: &Printer) -> Result<(), String> {
 impl Helper {
     /// Returns the WGSL definition and its intrinsics.
     fn wgsl(&self) -> Result<(String, Vec<Intrinsic>), String> {
-        let mut p = Printer::new(&self.body.params, true);
+        let mut p = Printer::new(&self.body.params, true, self.body.lanes);
         let mut params = Vec::new();
         for param in p.params {
             match param {
@@ -135,7 +134,7 @@ impl Body {
     /// This kernel in WGSL. Errs on the first unspelled part.
     pub fn wgsl(&self) -> Result<Wgsl, String> {
         assert!(self.ret.is_none(), "`{}` has a value: call it", self.entry);
-        let mut p = Printer::new(&self.params, true);
+        let mut p = Printer::new(&self.params, true, self.lanes);
         let (mut buffers, mut scalars, mut helpers) = (Vec::new(), Vec::new(), Vec::new());
         for param in p.params {
             match param {
@@ -167,7 +166,7 @@ impl Body {
         }
         let subgroups = used.contains(&Intrinsic::ShflXor);
         let mut text = String::new();
-        // Groups of 32 lanes return together.
+        // A group's lanes return together.
         if subgroups {
             text += "diagnostic(off, subgroup_uniformity);\n";
         }
@@ -190,7 +189,7 @@ impl Body {
         text += &defined;
         let mut lines = Vec::new();
         if p.lane {
-            lines.push(format!("    let lane = gid % {LANES}u;"));
+            lines.push(format!("    let lane = gid % {}u;", self.group()));
         }
         for (name, _) in &scalars {
             lines.push(format!("    let {name} = f_args.{name};"));

@@ -2,6 +2,9 @@ use crate::exec::{self, ArgVal, Grid};
 use tessera_codegen::prelude::*;
 use tessera_codegen::{Dialect, Precision};
 
+/// Lanes the tests run with.
+const LANES: usize = 32;
+
 /// A row's sum of squares: `n` from `at`, in order.
 #[kernel]
 fn squares(x: Buf<F32>, at: u64, n: u32) -> f32 {
@@ -106,7 +109,7 @@ fn bump(sums: &mut [f32; 2], by: f32) {
 
 /// Eight threads sum their elements through group memory.
 #[kernel]
-fn group_sum(x: Buf<F32>, mut out: BufMut<F32>) {
+fn group_sum(x: Buf<F32>, mut out: BufMut<F32>, #[build] lanes: u32) {
     let mut red = shared::<f32>(8);
     red[lid()] = x[gid() as u64];
     barrier();
@@ -124,7 +127,7 @@ fn group_sum(x: Buf<F32>, mut out: BufMut<F32>) {
 
 #[test]
 fn callers_lend_memory() {
-    let body = group_sum_ir();
+    let body = group_sum_ir(LANES as u32);
     let text = body.text().render(Dialect::Metal);
     // The callee's loop is renamed. The caller's memory is not.
     assert!(text.contains("for (u32 level__1 = 0; level__1 < 3; level__1 += 1) {"));
@@ -186,7 +189,7 @@ fn new_lent(by: f32) -> Lent {
 
 /// Builds a group, then lends it twice.
 #[kernel]
-fn lend_group(mut out: BufMut<F32>) {
+fn lend_group(mut out: BufMut<F32>, #[build] lanes: u32) {
     let mut lent = new_lent(2.0);
     take_lent(&mut lent);
     take_lent(&mut lent);
@@ -198,7 +201,7 @@ fn groups_pass_by_field() {
     let callee = take_lent_ir();
     let names: Vec<&str> = callee.params.iter().map(|p| p.name()).collect();
     assert_eq!(names, ["lent__red", "lent__acc", "lent__sums", "lent__b"]);
-    let body = lend_group_ir();
+    let body = lend_group_ir(LANES as u32);
     let text = body.text().body;
     // Each field has its own name in caller and callee.
     for line in [

@@ -7,7 +7,7 @@ use tessera_graph::{Op, Order, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{Draft, Kernel, Load, Needs, Ops, Source, T, Term, Tree, knob};
 
-type StackedTripKey = (&'static str, &'static str, &'static str, u32, u32);
+type StackedTripKey = (&'static str, &'static str, &'static str, u32, u32, u32);
 
 thread_local! {
     /// Cached loop-trip ops per stacked kernel variant.
@@ -47,9 +47,10 @@ fn stacked(
     #[build] out_form: &'static dyn Stored,
     #[build] mode: u32,
     #[build] ahead: u32,
+    #[build] lanes: u32,
 ) {
     let idx = if mode == MODE_LANES {
-        gid() / LANES as u32
+        gid() / lanes
     } else {
         gid()
     };
@@ -62,7 +63,7 @@ fn stacked(
     let from = row as u64 * k as u64;
     let mut sum = 0.0f32;
     if mode == MODE_LANES {
-        for i in (lane() * WIDE..k).by(LANES as u32 * WIDE).unroll(ahead) {
+        for i in (lane() * WIDE..k).by(lanes * WIDE).unroll(ahead) {
             let c = w.load4(at + i as u64);
             let v = x.load4(from + i as u64);
             sum += v.x * c.x;
@@ -97,18 +98,18 @@ fn stacked(
 /// `x[b, rows, k]` times block `b` of a stored matrix.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    stacked(self.x_form, self.form, self.out_form, self.mode, self.ahead),
+    stacked(self.x_form, self.form, self.out_form, self.mode, self.ahead, self.group()),
     name = self.form.suffixed(match self.mode {
         MODE_LANES => "stacked_lanes",
         MODE_WIDE => "stacked_wide",
         _ => "stacked",
     }),
-    threads = if self.mode == MODE_LANES { self.len * LANES } else { self.len },
+    threads = if self.mode == MODE_LANES { self.len * self.lanes } else { self.len },
     work = self.len * self.k,
     accepts = stacked_accepts,
     emits = stacked_emits,
     source = stacked_source,
-    needs = if self.mode == MODE_LANES { Needs::lanes() } else { Needs::default() },
+    needs = if self.mode == MODE_LANES { Needs::lanes(self.lanes) } else { Needs::default() },
     order = Order::PerConfig,
     load = stacked_load,
     load_key = tessera_lower::load_key((
@@ -132,6 +133,18 @@ pub(crate) struct Stacked {
     pub out_form: &'static dyn Stored,
     pub mode: u32,
     pub ahead: u32,
+    /// Threads per SIMD group on the device.
+    pub lanes: usize,
+}
+
+impl Stacked {
+    /// The body's lane count: zero unless it reads lanes.
+    fn group(&self) -> u32 {
+        match self.mode {
+            MODE_LANES => self.lanes as u32,
+            _ => 0,
+        }
+    }
 }
 
 fn stacked_accepts(k: &Stacked, input: usize, form: &dyn Stored) -> bool {
@@ -157,14 +170,14 @@ fn stacked_source(k: &Stacked) -> Source {
         (a, b) => format!("plan_{base}_{}_{a}_{b}", k.form.name()),
     };
     Source::named(
-        stacked_ir(k.x_form, k.form, k.out_form, k.mode, k.ahead),
+        stacked_ir(k.x_form, k.form, k.out_form, k.mode, k.ahead, k.group()),
         name,
     )
 }
 
 fn stacked_load(k: &Stacked, _: usize) -> Option<Load> {
     let (threads, step, flight) = match k.mode {
-        MODE_LANES => (k.len * LANES, LANES * WIDE as usize, k.ahead as usize),
+        MODE_LANES => (k.len * k.lanes, k.lanes * WIDE as usize, k.ahead as usize),
         MODE_WIDE => (k.len, WIDE as usize, k.ahead as usize),
         _ => (k.len, 1, 1),
     };
@@ -182,16 +195,16 @@ fn stacked_load(k: &Stacked, _: usize) -> Option<Load> {
         k.out_form.name(),
         k.mode,
         k.ahead,
+        k.group(),
     );
     let mut trip = STACKED_TRIPS.with(|cache| {
-        *cache
-            .borrow_mut()
-            .entry(key)
-            .or_insert_with(|| stacked_ir(k.x_form, k.form, k.out_form, k.mode, k.ahead).trip())
+        *cache.borrow_mut().entry(key).or_insert_with(|| {
+            stacked_ir(k.x_form, k.form, k.out_form, k.mode, k.ahead, k.group()).trip()
+        })
     });
     if k.mode != MODE_LANES {
         // Threads on columns of one row share its x.
-        let shared = (x_elem * width) as f64 * (1.0 - 1.0 / k.n.min(LANES) as f64);
+        let shared = (x_elem * width) as f64 * (1.0 - 1.0 / k.n.min(k.lanes) as f64);
         trip.width -= shared / trip.loads;
     }
     Some(Load {
@@ -291,6 +304,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         out_form,
         mode,
         ahead,
+        lanes: tree.lanes,
     };
     Some(vec![Draft::new(kernel, [x, b.leaf], kernel.len)])
 }

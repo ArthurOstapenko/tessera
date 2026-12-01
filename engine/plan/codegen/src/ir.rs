@@ -1,6 +1,5 @@
 //! A kernel body as a tree, printed and costed.
 
-use crate::LANES;
 use crate::dialect::{self, Text};
 use crate::form::Load;
 use crate::print::{Kind, Printer};
@@ -354,6 +353,20 @@ pub struct Body {
     pub ret: Option<Expr>,
     /// The helpers the body calls.
     pub helpers: Vec<Helper>,
+    /// Threads per SIMD group it was built for, or zero.
+    pub lanes: usize,
+}
+
+impl Body {
+    /// The lane count, for a body that reads lanes.
+    pub(crate) fn group(&self) -> usize {
+        assert!(
+            self.lanes != 0,
+            "`{}` reads lanes: take `lanes`",
+            self.entry
+        );
+        self.lanes
+    }
 }
 
 /// A function the text defines once and kernels call.
@@ -377,7 +390,7 @@ impl Body {
     /// The text of this body, with buffers and scalars declared.
     pub fn text(&self) -> Text {
         assert!(self.ret.is_none(), "`{}` has a value: call it", self.entry);
-        let mut p = Printer::new(&self.params, false);
+        let mut p = Printer::new(&self.params, false, self.lanes);
         let (mut buffers, mut scalars) = (Vec::new(), Vec::new());
         let mut helpers: Vec<Helper> = Vec::new();
         for param in p.params {
@@ -400,7 +413,7 @@ impl Body {
         gather(&self.helpers, &mut helpers);
         let mut lines = p.lines;
         if p.lane {
-            lines.insert(0, format!("    u32 lane = gid % {LANES};"));
+            lines.insert(0, format!("    u32 lane = gid % {};", self.group()));
         }
         Text {
             entry: self.entry.clone(),
@@ -426,7 +439,7 @@ pub fn gather(helpers: &[Helper], found: &mut Vec<Helper>) {
 impl Helper {
     /// The definition: `f_fn ret name(params) { .. }`.
     pub fn text(&self) -> String {
-        let mut p = Printer::new(&self.body.params, false);
+        let mut p = Printer::new(&self.body.params, false, self.body.lanes);
         let mut params = Vec::new();
         for param in p.params {
             match param {
@@ -565,5 +578,8 @@ impl Hash for Body {
             &self.helpers,
         )
             .hash(h);
+        if self.lanes != 0 {
+            self.lanes.hash(h);
+        }
     }
 }

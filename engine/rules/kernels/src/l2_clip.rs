@@ -260,12 +260,13 @@ fn l2_clip_lanes<const WIDE: u32, const CACHED: bool>(
     eps: f32,
     floor: f32,
     alpha: f32,
+    #[build] lanes: u32,
     #[build] w_form: &'static dyn Stored,
     #[build] scaled: bool,
     #[build] log_scaled: bool,
     #[build] ahead: u32,
 ) {
-    let row = gid() / LANES as u32;
+    let row = gid() / lanes;
     if row >= rows {
         return;
     }
@@ -288,7 +289,7 @@ fn l2_clip_lanes<const WIDE: u32, const CACHED: bool>(
         }
         acc = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
     } else {
-        for i in (col..width).by(LANES as u32 * WIDE).unroll(ahead) {
+        for i in (col..width).by(lanes * WIDE).unroll(ahead) {
             let mut s = x.load4(at + i as u64);
             if scaled {
                 let sc = w.load4(wat + i as u64);
@@ -311,7 +312,7 @@ fn l2_clip_lanes<const WIDE: u32, const CACHED: bool>(
             );
         }
     } else {
-        for i in (col..width).by(LANES as u32 * WIDE).unroll(ahead) {
+        for i in (col..width).by(lanes * WIDE).unroll(ahead) {
             let mut s = x.load4(at + i as u64);
             if scaled {
                 let sc = w.load4(wat + i as u64);
@@ -330,9 +331,9 @@ fn l2_clip_lanes<const WIDE: u32, const CACHED: bool>(
 #[launch(
     name = "lane_l2_clip",
     launches = lane_launches,
-    shape = Shape::Line(self.rows * LANES),
+    shape = Shape::Line(self.rows * self.lanes),
     work = self.rows * self.width,
-    needs = Needs::lanes(),
+    needs = Needs::lanes(self.lanes),
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
     accepts = lane_accepts,
@@ -346,6 +347,7 @@ fn l2_clip_lanes<const WIDE: u32, const CACHED: bool>(
     unproven,
 )]
 struct LaneL2Clip {
+    lanes: usize,
     rows: usize,
     width: usize,
     period: usize,
@@ -362,7 +364,7 @@ struct LaneL2Clip {
 impl LaneL2Clip {
     /// Whether one load per lane covers a row.
     fn cached(&self) -> bool {
-        self.width <= LANES * WIDE as usize
+        self.width <= self.lanes * WIDE as usize
     }
 }
 
@@ -374,9 +376,10 @@ fn lane_accepts(k: &LaneL2Clip, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn lane_body(k: &LaneL2Clip) -> tessera_codegen::ir::Body {
+    let lanes = k.lanes as u32;
     let mut body = match k.cached() {
-        true => l2_clip_lanes_ir::<WIDE, true>(k.w_form, k.scaled, k.log_scaled, AHEAD),
-        false => l2_clip_lanes_ir::<WIDE, false>(k.w_form, k.scaled, k.log_scaled, AHEAD),
+        true => l2_clip_lanes_ir::<WIDE, true>(lanes, k.w_form, k.scaled, k.log_scaled, AHEAD),
+        false => l2_clip_lanes_ir::<WIDE, false>(lanes, k.w_form, k.scaled, k.log_scaled, AHEAD),
     };
     if !k.scaled {
         body.params
@@ -405,7 +408,7 @@ fn lane_source(k: &LaneL2Clip) -> Source {
 
 fn lane_launches(k: &LaneL2Clip, step: &Step) -> Vec<Launch> {
     let body = lane_body(k);
-    let shape = Shape::Line(k.rows * LANES);
+    let shape = Shape::Line(k.rows * k.lanes);
     let scalar = |name: &str| match name {
         "rows" => k.rows.arg(),
         "width" => k.width.arg(),
@@ -434,9 +437,9 @@ fn lane_load(k: &LaneL2Clip) -> Load {
         reads.push((4 * k.rows.div_ceil(k.per.max(1))) as f64);
     }
     Load {
-        threads: k.rows * LANES,
+        threads: k.rows * k.lanes,
         group: 256,
-        trips: k.width.div_ceil(LANES * WIDE as usize) as f64,
+        trips: k.width.div_ceil(k.lanes * WIDE as usize) as f64,
         trip: body.trip(),
         reads,
         written: all,
@@ -546,6 +549,7 @@ fn build_clip_drafts(
         } else {
             Draft::new(
                 LaneL2Clip {
+                    lanes: tree.lanes,
                     rows,
                     width,
                     period,

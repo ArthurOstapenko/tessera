@@ -117,6 +117,7 @@ fn eval_decoders(form: &'static dyn Load, buf: &mut [u8], hi: u32, lo: u32) -> [
         ],
         ret: None,
         helpers: form.header(),
+        lanes: 0,
     };
     let mut out = vec![0u8; 20];
     let args = [

@@ -14,9 +14,9 @@ use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, Tree};
 #[launch(
     name = ln_name(self),
     launches = ln_launches,
-    shape = row_shape(self.rows, self.block, self.warps),
+    shape = row_shape(self.rows, self.block, self.warps, self.lanes),
     work = self.rows * self.width,
-    needs = row_needs(self.block, self.warps),
+    needs = row_needs(self.block, self.warps, self.lanes),
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
     accepts = ln_accepts,
@@ -49,6 +49,7 @@ use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, Tree};
     unproven,
 )]
 pub(crate) struct LayerNorm {
+    pub lanes: usize,
     pub rows: usize,
     pub width: usize,
     pub eps: f32,
@@ -143,6 +144,7 @@ fn ln_spec(k: &LayerNorm) -> RowSpec {
         save_sum: k.save_sum,
         reload_sum,
         ..RowSpec::base(
+            k.lanes,
             k.width,
             k.block,
             k.warps,
@@ -168,7 +170,7 @@ fn ln_launches(k: &LayerNorm, step: &Step) -> Vec<Launch> {
 fn ln_source(k: &LayerNorm) -> Source {
     let body = ln_body(k);
     let base = k.name();
-    let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead);
+    let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead, k.lanes);
     let w_tag = if k.weighted { "" } else { "_nw" };
     let b_tag = if k.add_bias { "_ib" } else { "" };
     let mut forms = vec![k.a_form.name()];
@@ -304,6 +306,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             _ => F32_FORM,
         };
         let kernel = LayerNorm {
+            lanes: tree.lanes,
             rows,
             width,
             eps,

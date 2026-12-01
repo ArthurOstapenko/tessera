@@ -4,6 +4,9 @@ use tessera_codegen::form::F32_FORM;
 use tessera_codegen::prelude::*;
 use tessera_host::exec::{self, ArgVal, Grid};
 
+/// Lanes the tests run with.
+const LANES: usize = 32;
+
 /// Threads past `n` read nothing: each guard decides first.
 #[kernel]
 fn guarded(x: Buf<F32>, mut out: BufMut<F32>, n: u32) {

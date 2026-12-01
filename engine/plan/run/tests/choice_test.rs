@@ -47,7 +47,7 @@ struct Dear {
     source = Map::plain(Vec::new()).source(),
     launches = Vec::new(),
     work = self.len,
-    needs = Needs::lanes(),
+    needs = Needs::lanes(32),
     guess = 1e-12,
 )]
 struct Lanes {

@@ -89,6 +89,8 @@ pub struct Inliner {
     calls: usize,
     /// The helpers called so far, each once.
     pub helpers: Vec<Helper>,
+    /// The lane count the inlined kernels were built for.
+    lanes: usize,
 }
 
 impl Inliner {
@@ -134,6 +136,7 @@ impl Inliner {
             body.entry,
             body.params.len()
         );
+        self.lanes = self.joined(body.lanes);
         assert!(
             !returns(&body.stmts),
             "`{}` returns; a called kernel runs to its end",
@@ -191,6 +194,16 @@ impl Inliner {
             renamer.expr(&mut e);
             e
         })
+    }
+
+    /// The one lane count of this body and `lanes`.
+    pub fn joined(&self, lanes: usize) -> usize {
+        assert!(
+            self.lanes == 0 || lanes == 0 || self.lanes == lanes,
+            "kernels built for {} and {lanes} lanes",
+            self.lanes
+        );
+        self.lanes.max(lanes)
     }
 
     fn helper(&mut self, h: Helper) {

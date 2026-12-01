@@ -16,11 +16,8 @@ const WARPS: u32 = 8;
 
 knob!("indexer", "warps", 1, 32);
 
-/// Widest key dimension for register-held warp scoring.
-const MAX_DIM: usize = 256;
-
-/// Per-lane register slots for `MAX_DIM` floats.
-const MAX_SLOTS: usize = MAX_DIM / LANES;
+/// Floats of a key one lane holds in registers.
+const MAX_SLOTS: usize = 8;
 
 /// Unroll bound for per-lane wide-load loops.
 const MAX_QUADS: u32 = (MAX_SLOTS / WIDE as usize) as u32;
@@ -37,16 +34,17 @@ fn score_warp(
     row: u32,
     k_at: u64,
     heads: u32,
+    #[build] lanes: u32,
     #[build] dim: u32,
     #[build] q_form: &'static dyn Stored,
     #[build] k_form: &'static dyn Stored,
     #[build] w_form: &'static dyn Stored,
 ) -> f32 {
     let l = lane();
-    let quads = (dim + LANES as u32 * WIDE - 1) / (LANES as u32 * WIDE);
+    let quads = (dim + lanes * WIDE - 1) / (lanes * WIDE);
     let mut kr = [0.0f32; MAX_SLOTS];
     for s in (0..quads).unroll(MAX_QUADS) {
-        let d = s * (LANES as u32 * WIDE) + l * WIDE;
+        let d = s * (lanes * WIDE) + l * WIDE;
         let b = (s * WIDE) as usize;
         if d < dim {
             let kv = k.load4(k_at + d as u64);
@@ -62,7 +60,7 @@ fn score_warp(
         let q_at = (row * heads + h) as u64 * dim as u64;
         let mut dot = 0.0f32;
         for s in (0..quads).unroll(MAX_QUADS) {
-            let d = s * (LANES as u32 * WIDE) + l * WIDE;
+            let d = s * (lanes * WIDE) + l * WIDE;
             let b = (s * WIDE) as usize;
             if d < dim {
                 let qv = q.load4(q_at + d as u64);
@@ -128,13 +126,14 @@ macro_rules! indexer_pair {
             per_row: u32,
             $masked: u32,
             $($sc: u32,)*
+            #[build] lanes: u32,
             #[build] dim: u32,
             #[build] q_form: &'static dyn Stored,
             #[build] k_form: &'static dyn Stored,
             #[build] w_form: &'static dyn Stored,
             #[build] out_form: &'static dyn Stored,
         ) {
-            let wid = gid() / LANES as u32;
+            let wid = gid() / lanes;
             if wid >= rows * per_row {
                 return;
             }
@@ -147,7 +146,7 @@ macro_rules! indexer_pair {
                 if $j >= $from && $j < $to {
                     let k_at = ($($krow)*) as u64 * dim as u64;
                     let score =
-                        score_warp(q, k, weights, $row, k_at, heads, dim, q_form, k_form, w_form);
+                        score_warp(q, k, weights, $row, k_at, heads, lanes, dim, q_form, k_form, w_form);
                     if l == 0 {
                         out[out_at] = score;
                     }
@@ -330,22 +329,23 @@ impl Sizes {
     order = Order::PerConfig,
     sizes = [self.0.rows, self.0.out_keys(), self.0.heads, self.0.dim],
     work = self.0.out_len() * self.0.heads * self.0.dim,
-    needs = warp_needs(self.1),
+    needs = warp_needs(self.1, self.2),
     accepts = warp_accepts,
     emits = warp_emits,
     source = warp_source,
     launches = warp_launches,
     shape = Shape::grid(
         ((self.0.rows * self.0.per_row()).div_ceil(self.1 as usize), 1),
-        (self.1 * LANES as u32) as usize,
+        self.1 as usize * self.2,
     ),
 )]
-pub(crate) struct IndexerWarp(pub Sizes, pub u32);
+/// Sizes, SIMD groups per block, lanes per SIMD group.
+pub(crate) struct IndexerWarp(pub Sizes, pub u32, pub usize);
 
-fn warp_needs(warps: u32) -> Needs {
+fn warp_needs(warps: u32, lanes: usize) -> Needs {
     Needs {
-        lanes: LANES,
-        group_threads: (warps * LANES as u32) as usize,
+        lanes,
+        group_threads: warps as usize * lanes,
         ..Needs::default()
     }
 }
@@ -362,12 +362,26 @@ fn warp_source(k: &IndexerWarp) -> Source {
     let s = &k.0;
     let tag = s.form_tag();
     if s.ragged {
-        let ir = rows_warp_ir(s.dim as u32, s.q_form, s.k_form, s.w_form, s.out_form);
+        let ir = rows_warp_ir(
+            k.2 as u32,
+            s.dim as u32,
+            s.q_form,
+            s.k_form,
+            s.w_form,
+            s.out_form,
+        );
         let body = kept::attach(ir, s.kept);
         let name = format!("plan_idx_rows_w_{}_{}_{tag}", s.kept.name(), s.dim);
         return Source::named(body, name);
     }
-    let ir = whole_warp_ir(s.dim as u32, s.q_form, s.k_form, s.w_form, s.out_form);
+    let ir = whole_warp_ir(
+        k.2 as u32,
+        s.dim as u32,
+        s.q_form,
+        s.k_form,
+        s.w_form,
+        s.out_form,
+    );
     Source::named(ir, format!("plan_idx_whole_w_{}_{tag}", s.dim))
 }
 
@@ -645,14 +659,22 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (sizes, reads) = find_site(tree, at)?;
     let out = sizes.out_len();
     let mut drafts = Vec::new();
-    let fits_warp =
-        sizes.dim.is_multiple_of(WIDE as usize) && sizes.dim <= MAX_DIM && sizes.rows <= MAX_WARPS;
+    let fits_warp = sizes.dim.is_multiple_of(WIDE as usize)
+        && sizes.dim <= MAX_SLOTS * tree.lanes
+        && sizes.rows <= MAX_WARPS;
     let warps = tree
         .knobs
         .get("indexer", "warps")
         .map_or(WARPS, |w| w as u32);
     if fits_warp {
-        drafts.push(Draft::new(IndexerWarp(sizes, warps), reads.iter().copied(), out).choice(0));
+        drafts.push(
+            Draft::new(
+                IndexerWarp(sizes, warps, tree.lanes),
+                reads.iter().copied(),
+                out,
+            )
+            .choice(0),
+        );
     }
     if out <= u32::MAX as usize {
         drafts.push(Draft::new(IndexerPlain(sizes), reads, out).choice(1));

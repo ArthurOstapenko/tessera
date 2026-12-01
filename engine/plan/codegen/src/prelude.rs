@@ -4,7 +4,6 @@ use crate::form;
 use std::marker::PhantomData;
 use std::ops::{Add, Index, IndexMut};
 
-pub use crate::LANES;
 pub use tessera_kernel_macro::{Group, helper, kernel};
 pub use tessera_mem::ops::Bits;
 

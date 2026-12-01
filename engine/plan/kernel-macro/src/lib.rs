@@ -206,6 +206,11 @@ fn tree(f: &mut ItemFn, helper: Option<Tokens>) -> Res {
             return Err(Error::new(f.sig.output.span(), "end with the value"));
         }
     };
+    // A build value named `lanes` is the body's lane count.
+    let lanes = match ctx.build.iter().any(|b| b == "lanes") {
+        true => quote!(lanes as usize),
+        false => quote!(0),
+    };
     let body = quote! {
         Body {
             entry: #entry.into(),
@@ -216,6 +221,7 @@ fn tree(f: &mut ItemFn, helper: Option<Tokens>) -> Res {
             },
             stmts,
             ret,
+            lanes: inl.joined(#lanes),
             helpers: inl.helpers,
         }
     };

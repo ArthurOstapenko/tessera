@@ -5,6 +5,7 @@ use tessera_lower::{Device, Limits, Platform};
 #[test]
 fn sum_form_key_order() {
     let base = AddLaneNorm {
+        lanes: 32,
         rows: 4096,
         width: 4096,
         eps: 1e-5,

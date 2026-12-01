@@ -234,10 +234,10 @@ impl Needs {
         }
     }
 
-    /// A SIMD group per row, in groups of 256 threads.
-    pub fn lanes() -> Self {
+    /// SIMD groups of `lanes`, in groups of 256 threads.
+    pub fn lanes(lanes: usize) -> Self {
         Needs {
-            lanes: tessera_codegen::LANES,
+            lanes,
             group_threads: 256,
             ..Needs::default()
         }

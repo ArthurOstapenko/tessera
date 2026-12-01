@@ -15,6 +15,7 @@ fn block_headers_render() {
         stmts: Vec::new(),
         ret: None,
         helpers: Vec::new(),
+        lanes: 0,
     };
     let text = body.text();
     assert_eq!(text.headers.len(), 2, "one element, then four");

@@ -239,14 +239,15 @@ fn limits_bar_kernels() {
     let g = graphs::rows(&dims(), 32);
     let guess = Device::guess(&host()).favoring("lane_norm");
     assert!(names(&lower(&g, 0, &SIZES, &guess).unwrap()).contains(&"lane_norm"));
-    // A 64-lane device runs none of the 32-lane kernels.
+    // A 64-lane device gets the kernel built for 64 lanes.
     let wide = Limits {
         lanes: 64,
         ..Limits::assumed()
     };
-    let narrow = guess.on(Platform::assumed(wide));
-    let picked = names(&lower(&g, 0, &SIZES, &narrow).unwrap());
-    assert!(picked.contains(&"rms_norm") && !picked.contains(&"lane_norm"));
+    let wide = guess.on(Platform::assumed(wide));
+    let plan = lower(&g, 0, &SIZES, &wide).unwrap();
+    let norm = plan.steps.iter().find(|s| s.kernel.name() == "lane_norm");
+    assert_eq!(norm.unwrap().kernel.needs().lanes, 64);
     // An uncalibrated GPU picks lane_norm on wide rows.
     let gpu = Platform {
         backend: "cuda".into(),

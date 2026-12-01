@@ -125,6 +125,7 @@ fn pair_rms_lanes<const WIDE: u32>(
     a_off: u32,
     b_stride: u32,
     b_off: u32,
+    #[build] lanes: u32,
     #[build] a_form: &'static dyn Stored,
     #[build] b_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
@@ -139,11 +140,7 @@ fn pair_rms_lanes<const WIDE: u32>(
     #[build] ahead: u32,
     #[build] exact: bool,
 ) {
-    let unit_threads = if block {
-        warps * LANES as u32
-    } else {
-        LANES as u32
-    };
+    let unit_threads = if block { warps * lanes } else { lanes };
     let unit = gid() / unit_threads;
     let row = unit >> 1;
     let side = unit & 1;
@@ -183,7 +180,7 @@ fn pair_rms_lanes<const WIDE: u32>(
     }
     sum_sq = sum32(sum_sq);
     let total = if block {
-        block_sum(sum_sq, warps, shared_cap)
+        block_sum(sum_sq, lanes, warps, shared_cap)
     } else {
         sum_sq
     };
@@ -216,9 +213,9 @@ fn pair_rms_lanes<const WIDE: u32>(
 #[launch(
     name = if self.block { "pair_block_rms" } else { "pair_lane_rms" },
     launches = pair_launches,
-    shape = row_shape(self.rows * 2, self.block, self.warps),
+    shape = row_shape(self.rows * 2, self.block, self.warps, self.lanes),
     work = self.rows * self.width * 2,
-    needs = row_needs(self.block, self.warps),
+    needs = row_needs(self.block, self.warps, self.lanes),
     order = Order::PerConfig,
     accepts = pair_accepts,
     emits = pair_emits,
@@ -238,6 +235,7 @@ fn pair_rms_lanes<const WIDE: u32>(
     unproven,
 )]
 pub(crate) struct PairRmsConcat {
+    pub lanes: usize,
     pub rows: usize,
     pub width: usize,
     pub eps_a: f32,
@@ -275,12 +273,13 @@ fn pair_emits(k: &PairRmsConcat, form: &dyn Stored) -> bool {
 }
 
 fn pair_body(k: &PairRmsConcat) -> tessera_codegen::ir::Body {
-    let cached = cache_trips(k.width, k.block, k.warps, k.cache_trips);
-    let exact = exact_trips(k.width, k.block, k.warps);
+    let cached = cache_trips(k.width, k.block, k.warps, k.cache_trips, k.lanes);
+    let exact = exact_trips(k.width, k.block, k.warps, k.lanes);
     let shared_cap = k.warps.max(MAX_WARPS);
     let cache_cap = cached.max(1);
     let cache_slots = (cache_cap * WIDE) as usize;
     let mut body = pair_rms_lanes_ir::<WIDE>(
+        k.lanes as u32,
         k.a_form,
         k.b_form,
         k.out_form,
@@ -305,7 +304,7 @@ fn pair_body(k: &PairRmsConcat) -> tessera_codegen::ir::Body {
 fn pair_source(k: &PairRmsConcat) -> Source {
     let body = pair_body(k);
     let base = k.name();
-    let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead);
+    let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead, k.lanes);
     let st = if k.strided() { "_strided" } else { "" };
     let entry = match (k.a_form.name(), k.b_form.name(), k.out_form.name()) {
         ("f32", "f32", "f32") => format!("plan_{base}{tag}{st}"),
@@ -316,7 +315,7 @@ fn pair_source(k: &PairRmsConcat) -> Source {
 
 fn pair_launches(k: &PairRmsConcat, step: &Step) -> Vec<Launch> {
     let body = pair_body(k);
-    let shape = row_shape(k.rows * 2, k.block, k.warps);
+    let shape = row_shape(k.rows * 2, k.block, k.warps, k.lanes);
     let args = [
         ("rows", k.rows.arg()),
         ("width", k.width.arg()),
@@ -339,7 +338,7 @@ fn pair_launches(k: &PairRmsConcat, step: &Step) -> Vec<Launch> {
 fn pair_load(k: &PairRmsConcat, _: usize) -> Option<Load> {
     let body = pair_body(k);
     let side_elems = k.rows * k.width;
-    let cached = cache_trips(k.width, k.block, k.warps, k.cache_trips) > 0;
+    let cached = cache_trips(k.width, k.block, k.warps, k.cache_trips, k.lanes) > 0;
     let passes = if cached { 1 } else { 2 };
     let mut reads = Vec::new();
     for _ in 0..passes {
@@ -349,8 +348,8 @@ fn pair_load(k: &PairRmsConcat, _: usize) -> Option<Load> {
     let written = k.out_form.bytes(2 * side_elems) as f64;
     let span = (WIDE * k.ahead) as usize;
     let flight = k.a_form.bytes(span).max(k.b_form.bytes(span)) as f64;
-    let threads = block_threads(k.warps) as usize;
-    let per_unit = if k.block { threads } else { LANES };
+    let threads = block_threads(k.warps, k.lanes) as usize;
+    let per_unit = if k.block { threads } else { k.lanes };
     let trips = if cached {
         1.0
     } else {
@@ -409,6 +408,7 @@ fn propose_pair(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let cfg = RowCfg::of(&tree.knobs, "pair_rms_concat");
     let block = cfg.use_block(rows * 2, width);
     let base = PairRmsConcat {
+        lanes: tree.lanes,
         rows,
         width,
         eps_a: *eps_a,

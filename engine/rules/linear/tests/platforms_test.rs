@@ -37,6 +37,7 @@ fn tiled_text(dialect: Dialect, (schedule, parts): (Schedule, u32)) -> (String, 
         schedule,
         parts,
         band: 8,
+        lanes: tessera_lower::module::LANES,
     };
     let Source::Made(body) = tiled.source() else {
         panic!("tiled is generated");

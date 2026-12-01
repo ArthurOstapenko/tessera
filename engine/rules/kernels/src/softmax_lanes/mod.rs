@@ -12,7 +12,14 @@ use tessera_lower::{
 const WARPS: u32 = 8;
 
 /// Threads per row in block mode.
-const BLOCK_THREADS: u32 = WARPS * LANES as u32;
+fn block_threads(lanes: usize) -> usize {
+    WARPS as usize * lanes
+}
+
+/// Whether `warp_max` has a shuffle chain for `lanes`.
+fn chained(lanes: usize) -> bool {
+    matches!(lanes, 32 | 64)
+}
 
 /// Minimum width to split across a whole block.
 const BLOCK_MIN: usize = 512;
@@ -35,9 +42,12 @@ const CACHE_TRIPS: u32 = 8;
 /// Per-thread register slots for cached pass-1 values.
 const CACHE_SLOTS: usize = (CACHE_TRIPS * WIDE) as usize;
 
-/// Maximum across 32 lanes via butterfly shuffles.
+/// Maximum across 32 or 64 lanes via butterfly shuffles.
 #[kernel]
-fn warp_max(mut v: f32) -> f32 {
+fn warp_max(mut v: f32, #[build] lanes: u32) -> f32 {
+    if lanes == 64 {
+        v = max(v, shfl_xor(v, 32));
+    }
     v = max(v, shfl_xor(v, 16));
     v = max(v, shfl_xor(v, 8));
     v = max(v, shfl_xor(v, 4));
@@ -48,10 +58,10 @@ fn warp_max(mut v: f32) -> f32 {
 
 /// Reduces per-warp values across a block via sum or max.
 #[kernel]
-fn block_reduce<const SUM: bool>(v: f32) -> f32 {
+fn block_reduce<const SUM: bool>(v: f32, #[build] lanes: u32) -> f32 {
     let mut red = shared::<f32>(WARPS);
     if lane() == 0 {
-        red[lid() / LANES as u32] = v;
+        red[lid() / lanes] = v;
     }
     barrier();
     let mut acc = if SUM { 0.0f32 } else { red[0] };
@@ -67,11 +77,11 @@ fn block_reduce<const SUM: bool>(v: f32) -> f32 {
 }
 
 /// Trip count cached in registers, or zero when uncached.
-fn cache_trips(width: usize, block: bool, wide: bool) -> u32 {
+fn cache_trips(width: usize, block: bool, wide: bool, lanes: usize) -> u32 {
     if !wide {
         return 0;
     }
-    let stride = if block { BLOCK_THREADS as usize } else { LANES } * WIDE as usize;
+    let stride = if block { block_threads(lanes) } else { lanes } * WIDE as usize;
     let trips = width.div_ceil(stride);
     if trips <= CACHE_TRIPS as usize {
         trips as u32
@@ -95,6 +105,7 @@ fn softmax_lanes<const WIDE: u32, const AHEAD: u32>(
     #[form(out_form)] mut out: BufMut<Dyn>,
     rows: u32,
     width: u32,
+    #[build] lanes: u32,
     #[build] x_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
     #[build] block: bool,
@@ -102,7 +113,7 @@ fn softmax_lanes<const WIDE: u32, const AHEAD: u32>(
     #[build] use_cache: bool,
     #[build] cached: u32,
 ) {
-    let group_w = if block { BLOCK_THREADS } else { LANES as u32 };
+    let group_w = if block { WARPS * lanes } else { lanes };
     let row = gid() / group_w;
     if row >= rows {
         return;
@@ -124,9 +135,9 @@ fn softmax_lanes<const WIDE: u32, const AHEAD: u32>(
                 hi = max(hi, max(max(v.x, v.y), max(v.z, v.w)));
             }
         }
-        let w_hi = warp_max(hi);
+        let w_hi = warp_max(hi, lanes);
         let top = if block {
-            block_reduce::<false>(w_hi)
+            block_reduce::<false>(w_hi, lanes)
         } else {
             w_hi
         };
@@ -148,7 +159,7 @@ fn softmax_lanes<const WIDE: u32, const AHEAD: u32>(
         }
         sum = sum32(sum);
         let tot = if block {
-            block_reduce::<true>(sum)
+            block_reduce::<true>(sum, lanes)
         } else {
             sum
         };
@@ -196,7 +207,7 @@ fn softmax_lanes<const WIDE: u32, const AHEAD: u32>(
                 }
             }
         }
-        let w_hi = warp_max(hi);
+        let w_hi = warp_max(hi, lanes);
         if sum != 0.0f32 {
             sum *= exp(hi - w_hi);
         }
@@ -207,8 +218,8 @@ fn softmax_lanes<const WIDE: u32, const AHEAD: u32>(
             let mut red_hi = shared::<f32>(WARPS);
             let mut red_sum = shared::<f32>(WARPS);
             if lane() == 0 {
-                red_hi[lid() / LANES as u32] = w_hi;
-                red_sum[lid() / LANES as u32] = sum;
+                red_hi[lid() / lanes] = w_hi;
+                red_sum[lid() / lanes] = sum;
             }
             barrier();
             top = red_hi[0];
@@ -248,9 +259,9 @@ fn softmax_lanes<const WIDE: u32, const AHEAD: u32>(
 #[launch(
     name = if self.block { "block_softmax" } else { "lane_softmax" },
     launches = softmax_launches,
-    shape = softmax_shape(self.rows, self.block),
+    shape = softmax_shape(self),
     work = self.rows * self.width,
-    needs = softmax_needs(self.block),
+    needs = softmax_needs(self),
     order = Order::PerConfig,
     accepts = softmax_accepts,
     emits = softmax_emits,
@@ -267,6 +278,7 @@ fn softmax_lanes<const WIDE: u32, const AHEAD: u32>(
     unproven,
 )]
 pub(crate) struct LaneSoftmax {
+    pub lanes: usize,
     pub rows: usize,
     pub width: usize,
     pub block: bool,
@@ -275,28 +287,28 @@ pub(crate) struct LaneSoftmax {
     pub out_form: &'static dyn Stored,
 }
 
-fn softmax_shape(rows: usize, block: bool) -> Shape {
-    if block {
+fn softmax_shape(k: &LaneSoftmax) -> Shape {
+    if k.block {
         Shape::Grid {
-            across: rows,
+            across: k.rows,
             down: 1,
-            threads: BLOCK_THREADS as usize,
+            threads: block_threads(k.lanes),
         }
     } else {
-        Shape::Line(rows * LANES)
+        Shape::Line(k.rows * k.lanes)
     }
 }
 
-fn softmax_needs(block: bool) -> Needs {
-    if block {
+fn softmax_needs(k: &LaneSoftmax) -> Needs {
+    if k.block {
         Needs {
-            lanes: LANES,
+            lanes: k.lanes,
             group_bytes: 8 * WARPS as usize,
-            group_threads: BLOCK_THREADS as usize,
+            group_threads: block_threads(k.lanes),
             ..Needs::default()
         }
     } else {
-        Needs::lanes()
+        Needs::lanes(k.lanes)
     }
 }
 
@@ -312,8 +324,16 @@ fn softmax_emits(k: &LaneSoftmax, form: &dyn Stored) -> bool {
 }
 
 fn softmax_body(k: &LaneSoftmax) -> tessera_codegen::ir::Body {
-    let cached = cache_trips(k.width, k.block, k.wide);
-    softmax_lanes_ir::<WIDE, AHEAD>(k.x_form, k.out_form, k.block, k.wide, cached > 0, cached)
+    let cached = cache_trips(k.width, k.block, k.wide, k.lanes);
+    softmax_lanes_ir::<WIDE, AHEAD>(
+        k.lanes as u32,
+        k.x_form,
+        k.out_form,
+        k.block,
+        k.wide,
+        cached > 0,
+        cached,
+    )
 }
 
 fn softmax_launches(k: &LaneSoftmax, step: &Step) -> Vec<Launch> {
@@ -323,19 +343,13 @@ fn softmax_launches(k: &LaneSoftmax, step: &Step) -> Vec<Launch> {
         "width" => k.width.arg(),
         other => panic!("LaneSoftmax has no field `{other}`"),
     };
-    vec![Launch::of(
-        &body,
-        step,
-        false,
-        &scalar,
-        softmax_shape(k.rows, k.block),
-    )]
+    vec![Launch::of(&body, step, false, &scalar, softmax_shape(k))]
 }
 
 fn softmax_source(k: &LaneSoftmax) -> Source {
     let body = softmax_body(k);
     let base = k.name();
-    let mode = match (k.wide, cache_trips(k.width, k.block, k.wide)) {
+    let mode = match (k.wide, cache_trips(k.width, k.block, k.wide, k.lanes)) {
         (true, n) if n > 0 => format!("_c{n}"),
         (true, _) => "_w4".into(),
         (false, _) => String::new(),
@@ -351,16 +365,16 @@ fn softmax_load(k: &LaneSoftmax, _: usize) -> Option<Load> {
     let body = softmax_body(k);
     let elems = k.rows * k.width;
     let x_bytes = k.x_form.bytes(elems) as f64;
-    let cached = cache_trips(k.width, k.block, k.wide) > 0;
+    let cached = cache_trips(k.width, k.block, k.wide, k.lanes) > 0;
     let reads = if cached {
         vec![x_bytes]
     } else {
         vec![x_bytes, x_bytes]
     };
     let per_row = if k.block {
-        BLOCK_THREADS as usize
+        block_threads(k.lanes)
     } else {
-        LANES
+        k.lanes
     };
     let step = if k.wide { WIDE as usize } else { 1 };
     let trips = if cached {
@@ -371,7 +385,7 @@ fn softmax_load(k: &LaneSoftmax, _: usize) -> Option<Load> {
     let flight_elems = if k.wide { (WIDE * AHEAD) as usize } else { 1 };
     Some(Load {
         threads: k.rows * per_row,
-        group: BLOCK_THREADS as usize,
+        group: block_threads(k.lanes),
         trips,
         trip: body.trip(),
         reads,
@@ -390,7 +404,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let out_form = writable(tree.node(at).form);
     let rows = site.len / site.width;
     let width = site.width;
+    if !chained(tree.lanes) {
+        return None;
+    }
     let kernel = LaneSoftmax {
+        lanes: tree.lanes,
         rows,
         width,
         block: use_block(rows, width),

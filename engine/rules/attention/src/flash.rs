@@ -6,9 +6,9 @@ use tessera_codegen::ir::Body;
 use tessera_codegen::prelude::*;
 use tessera_graph::{Mask, Order};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites;
 use tessera_lower::{
     Arg, Attn, Draft, Kernel, Launch, Load, Needs, Read, Source, Step, T, Tree, knob,
+    module::LANES, sites,
 };
 
 pub mod sunk;
@@ -578,6 +578,7 @@ fn flash(
     kv_heads: u32,
     back: u32,
     ahead: u32,
+    #[build] lanes: u32,
     #[build] cw: u32,
     #[build] w: u32,
     #[build] bk: u32,
@@ -657,6 +658,7 @@ pub(crate) fn flash_rows(
     keys: u32,
     heads: u32,
     kv_heads: u32,
+    #[build] lanes: u32,
     #[build] w: u32,
     #[build] bk: u32,
     #[build] held_q: bool,
@@ -825,6 +827,7 @@ impl Flash {
                 .entry(key)
                 .or_insert_with(|| {
                     flash_ir(
+                        LANES as u32,
                         chunk(w) as u32,
                         w as u32,
                         bk,

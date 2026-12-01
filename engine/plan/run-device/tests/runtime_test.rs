@@ -50,6 +50,7 @@ impl Kernel for FixedKernel {
                 stmts: Vec::new(),
                 ret: None,
                 helpers: Vec::new(),
+                lanes: 0,
             });
         }
         Source::Fixed {

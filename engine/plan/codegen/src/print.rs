@@ -1,6 +1,5 @@
 //! Prints a kernel body as text, in C or WGSL.
 
-use crate::LANES;
 use crate::form::{Load, U8_FORM};
 use crate::ir::{Expr, Intrinsic, Param, Stmt, Ty, element};
 use std::collections::HashMap;
@@ -29,6 +28,8 @@ pub(crate) struct Printer<'a> {
     pub(crate) lines: Vec<String>,
     indent: usize,
     pub(crate) lane: bool,
+    /// Threads per SIMD group, or zero when unset.
+    lanes: usize,
     pub(crate) params: &'a [Param],
     pub(crate) wgsl: bool,
     /// Set when WGSL has no spelling for a part.
@@ -40,12 +41,13 @@ pub(crate) struct Printer<'a> {
 }
 
 impl<'a> Printer<'a> {
-    pub(crate) fn new(params: &'a [Param], wgsl: bool) -> Self {
+    pub(crate) fn new(params: &'a [Param], wgsl: bool, lanes: usize) -> Self {
         Printer {
             scope: vec![HashMap::new()],
             lines: Vec::new(),
             indent: 1,
             lane: false,
+            lanes,
             params,
             wgsl,
             refused: None,
@@ -445,7 +447,8 @@ impl<'a> Printer<'a> {
                 assert!(op.is_none() && args[0] == *target, "`v = sum32(v)`");
                 let v = self.expr(target);
                 self.uses(Intrinsic::ShflXor);
-                let mut m = LANES / 2;
+                assert!(self.lanes.is_power_of_two(), "`sum32` needs `lanes`");
+                let mut m = self.lanes / 2;
                 while m > 0 {
                     self.line(format!("{v} += f_shfl_xor({v}, {m});"));
                     m /= 2;

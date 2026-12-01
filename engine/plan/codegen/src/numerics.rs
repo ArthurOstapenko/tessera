@@ -250,6 +250,7 @@ pub fn terms(body: &Body, params: &HashMap<String, f64>) -> Option<Terms> {
         params,
         times: 1.0,
         terms: Terms::default(),
+        lanes: body.lanes,
     };
     walk.stmts(&body.stmts)?;
     Some(walk.terms)
@@ -260,6 +261,8 @@ struct Walk<'a> {
     /// The product of enclosing loop trip counts.
     times: f64,
     terms: Terms,
+    /// Threads per SIMD group, or zero when unset.
+    lanes: usize,
 }
 
 impl Walk<'_> {
@@ -294,9 +297,10 @@ impl Walk<'_> {
 
     fn expr(&mut self, e: &Expr) {
         match e {
-            // A lane sum: a tree of five roundings.
+            // A lane sum: a tree, one rounding per level.
             Expr::Call(Intrinsic::Sum32, args) => {
-                self.terms.lane += 5.0 * self.times;
+                assert!(self.lanes.is_power_of_two(), "`sum32` needs `lanes`");
+                self.terms.lane += f64::from(self.lanes.trailing_zeros()) * self.times;
                 args.iter().for_each(|a| self.expr(a));
             }
             Expr::Call(_, args) | Expr::Fn(_, _, args) => args.iter().for_each(|a| self.expr(a)),

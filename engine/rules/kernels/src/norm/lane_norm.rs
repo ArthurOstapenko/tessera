@@ -29,48 +29,53 @@ pub(crate) use norm_knobs;
 norm_knobs!("lane_norm");
 
 /// Thread count in block mode for `warps`.
-pub(crate) fn block_threads(warps: u32) -> u32 {
-    warps * LANES as u32
+pub(crate) fn block_threads(warps: u32, lanes: usize) -> u32 {
+    warps * lanes as u32
 }
 
 /// Trip count cached in registers, or zero when too wide.
-pub(crate) fn cache_trips(width: usize, block: bool, warps: u32, max_trips: u32) -> u32 {
+pub(crate) fn cache_trips(
+    width: usize,
+    block: bool,
+    warps: u32,
+    max_trips: u32,
+    lanes: usize,
+) -> u32 {
     if max_trips == 0 {
         return 0;
     }
-    let stride = if block {
-        block_threads(warps) as usize
-    } else {
-        LANES
-    } * WIDE as usize;
-    let trips = width.div_ceil(stride);
-    if trips <= max_trips as usize {
-        trips as u32
-    } else {
-        0
-    }
+    let trips = width.div_ceil(stride(block, warps, lanes)) as u32;
+    if trips <= max_trips { trips } else { 0 }
+}
+
+/// Elements one pass of a row's threads covers.
+fn stride(block: bool, warps: u32, lanes: usize) -> usize {
+    let groups = if block { warps as usize } else { 1 };
+    groups * lanes * WIDE as usize
 }
 
 /// Whether `width` divides the row tile cleanly.
-pub(crate) fn exact_trips(width: usize, block: bool, warps: u32) -> bool {
-    let stride = if block {
-        block_threads(warps) as usize
-    } else {
-        LANES
-    } * WIDE as usize;
-    width.is_multiple_of(stride)
+pub(crate) fn exact_trips(width: usize, block: bool, warps: u32, lanes: usize) -> bool {
+    width.is_multiple_of(stride(block, warps, lanes))
 }
 
 /// Source entry tag capturing block warps, cached trips, and alignment.
-pub(crate) fn row_tag(width: usize, block: bool, warps: u32, max_trips: u32, ahead: u32) -> String {
+pub(crate) fn row_tag(
+    width: usize,
+    block: bool,
+    warps: u32,
+    max_trips: u32,
+    ahead: u32,
+    lanes: usize,
+) -> String {
     let mut tag = String::new();
     if block && warps != WARPS {
         tag.push_str(&format!("_w{warps}"));
     }
-    let cached = cache_trips(width, block, warps, max_trips);
+    let cached = cache_trips(width, block, warps, max_trips, lanes);
     if cached > 0 {
         tag.push_str(&format!("_c{cached}"));
-        if exact_trips(width, block, warps) {
+        if exact_trips(width, block, warps, lanes) {
             tag.push('x');
         }
     } else if max_trips != CACHE_TRIPS {
@@ -84,10 +89,15 @@ pub(crate) fn row_tag(width: usize, block: bool, warps: u32, max_trips: u32, ahe
 
 /// Reduces per-thread partial sums across all warps in a block.
 #[kernel]
-pub(crate) fn block_sum(acc: f32, #[build] warps: u32, #[build] cap: u32) -> f32 {
+pub(crate) fn block_sum(
+    acc: f32,
+    #[build] lanes: u32,
+    #[build] warps: u32,
+    #[build] cap: u32,
+) -> f32 {
     let mut red = shared::<f32>(cap);
     if lane() == 0 {
-        red[lid() / LANES as u32] = acc;
+        red[lid() / lanes] = acc;
     }
     barrier();
     let mut tot = 0.0f32;
@@ -256,6 +266,7 @@ fn rms_norm_lanes<const WIDE: u32>(
     eps: f32,
     in_stride: u32,
     in_off: u32,
+    #[build] lanes: u32,
     #[build] a_form: &'static dyn Stored,
     #[build] b_form: &'static dyn Stored,
     #[build] c_form: &'static dyn Stored,
@@ -285,11 +296,7 @@ fn rms_norm_lanes<const WIDE: u32>(
     #[build] ahead: u32,
     #[build] exact: bool,
 ) {
-    let group_w = if block {
-        warps * LANES as u32
-    } else {
-        LANES as u32
-    };
+    let group_w = if block { warps * lanes } else { lanes };
     let row = gid() / group_w;
     if row >= rows {
         return;
@@ -374,7 +381,7 @@ fn rms_norm_lanes<const WIDE: u32>(
     if center {
         acc = sum32(acc);
         let sum_x = if block {
-            block_sum(acc, warps, shared_cap)
+            block_sum(acc, lanes, warps, shared_cap)
         } else {
             acc
         };
@@ -428,7 +435,7 @@ fn rms_norm_lanes<const WIDE: u32>(
     }
     acc = sum32(acc);
     let tot = if block {
-        block_sum(acc, warps, shared_cap)
+        block_sum(acc, lanes, warps, shared_cap)
     } else {
         acc
     };
@@ -520,9 +527,9 @@ fn rms_norm_lanes<const WIDE: u32>(
         (false, false, _) => "lane_rms",
     },
     launches = norm_launches,
-    shape = row_shape(self.rows, self.block, self.warps),
+    shape = row_shape(self.rows, self.block, self.warps, self.lanes),
     work = self.rows * self.width,
-    needs = row_needs(self.block, self.warps),
+    needs = row_needs(self.block, self.warps, self.lanes),
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
     accepts = norm_accepts,
@@ -538,6 +545,7 @@ fn rms_norm_lanes<const WIDE: u32>(
     unproven,
 )]
 pub(crate) struct LaneNorm {
+    pub lanes: usize,
     pub rows: usize,
     pub width: usize,
     pub eps: f32,
@@ -562,29 +570,29 @@ impl LaneNorm {
 }
 
 /// Launch grid for `rows` in block or lane mode.
-pub(crate) fn row_shape(rows: usize, block: bool, warps: u32) -> Shape {
+pub(crate) fn row_shape(rows: usize, block: bool, warps: u32, lanes: usize) -> Shape {
     if block {
         Shape::Grid {
             across: rows,
             down: 1,
-            threads: block_threads(warps) as usize,
+            threads: block_threads(warps, lanes) as usize,
         }
     } else {
-        Shape::Line(rows * LANES)
+        Shape::Line(rows * lanes)
     }
 }
 
 /// Device requirements for block or lane row kernels.
-pub(crate) fn row_needs(block: bool, warps: u32) -> Needs {
+pub(crate) fn row_needs(block: bool, warps: u32, lanes: usize) -> Needs {
     if block {
         Needs {
-            lanes: LANES,
+            lanes,
             group_bytes: 4 * warps.max(MAX_WARPS) as usize,
-            group_threads: block_threads(warps) as usize,
+            group_threads: block_threads(warps, lanes) as usize,
             ..Needs::default()
         }
     } else {
-        Needs::lanes()
+        Needs::lanes(lanes)
     }
 }
 
@@ -603,6 +611,7 @@ fn norm_emits(k: &LaneNorm, form: &dyn Stored) -> bool {
 /// Parameters for lowering a row-wise RMS norm body.
 #[derive(Clone, Copy)]
 pub(crate) struct RowSpec {
+    pub lanes: usize,
     pub width: usize,
     pub block: bool,
     pub warps: u32,
@@ -634,6 +643,7 @@ impl RowSpec {
     /// Base spec for plain row norm, overridable for fused variants.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn base(
+        lanes: usize,
         width: usize,
         block: bool,
         warps: u32,
@@ -645,6 +655,7 @@ impl RowSpec {
         weighted: bool,
     ) -> Self {
         Self {
+            lanes,
             width,
             block,
             warps,
@@ -676,12 +687,13 @@ impl RowSpec {
 
 /// Builds the IR body for a row-wise RMS norm kernel.
 pub(crate) fn row_body(s: RowSpec) -> tessera_codegen::ir::Body {
-    let cached = cache_trips(s.width, s.block, s.warps, s.cache_trips);
-    let exact = exact_trips(s.width, s.block, s.warps);
+    let cached = cache_trips(s.width, s.block, s.warps, s.cache_trips, s.lanes);
+    let exact = exact_trips(s.width, s.block, s.warps, s.lanes);
     let shared_cap = s.warps.max(MAX_WARPS);
     let cache_cap = cached.max(1);
     let cache_slots = (cache_cap * WIDE) as usize;
     let mut body = rms_norm_lanes_ir::<WIDE>(
+        s.lanes as u32,
         s.a_form,
         s.b_form,
         s.c_form,
@@ -761,7 +773,7 @@ pub(crate) fn row_launches(
         step,
         false,
         &scalar,
-        row_shape(rows, block, warps),
+        row_shape(rows, block, warps, body.lanes),
     )]
 }
 
@@ -783,14 +795,14 @@ fn norm_launches(k: &LaneNorm, step: &Step) -> Vec<Launch> {
         step,
         false,
         &scalar,
-        row_shape(k.rows, k.block, k.warps),
+        row_shape(k.rows, k.block, k.warps, k.lanes),
     )]
 }
 
 fn norm_source(k: &LaneNorm) -> Source {
     let body = norm_body(k);
     let base = k.name();
-    let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead);
+    let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead, k.lanes);
     let grp = if k.w_groups > 1 {
         format!("_g{}", k.w_groups)
     } else {
@@ -808,7 +820,7 @@ fn norm_source(k: &LaneNorm) -> Source {
 pub(crate) fn row_load(s: &RowSpec, rows: usize, uncached_passes: usize) -> Option<Load> {
     let body = row_body(*s);
     let elems = rows * s.width;
-    let cached = cache_trips(s.width, s.block, s.warps, s.cache_trips) > 0;
+    let cached = cache_trips(s.width, s.block, s.warps, s.cache_trips, s.lanes) > 0;
     let passes = if cached { 1 } else { uncached_passes };
     let mut reads = Vec::new();
     for _ in 0..passes {
@@ -841,8 +853,8 @@ pub(crate) fn row_load(s: &RowSpec, rows: usize, uncached_passes: usize) -> Opti
     if s.add3 {
         flight += s.c_form.bytes(span) as f64;
     }
-    let threads = block_threads(s.warps) as usize;
-    let per_row = if s.block { threads } else { LANES };
+    let threads = block_threads(s.warps, s.lanes) as usize;
+    let per_row = if s.block { threads } else { s.lanes };
     let trips = if cached {
         1.0
     } else {
@@ -915,6 +927,7 @@ fn norm_spec(k: &LaneNorm) -> RowSpec {
         w_groups: k.w_groups,
         strided_in: k.strided_in(),
         ..RowSpec::base(
+            k.lanes,
             k.width,
             k.block,
             k.warps,
@@ -952,6 +965,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let cfg = RowCfg::of(&tree.knobs, "lane_norm");
     let block = cfg.use_block(rows, width);
     let kernel = LaneNorm {
+        lanes: tree.lanes,
         rows,
         width,
         eps,

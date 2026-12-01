@@ -5,9 +5,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use tessera_codegen::ir::Body;
 use tessera_codegen::kept;
-use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::LANES;
 use tessera_lower::{Attn, Kernel, Launch, Load, Needs, Shape, Source, Step};
 
 type Key = (u32, bool, &'static str, &'static str, &'static str);
@@ -56,8 +56,16 @@ impl FlashRows {
             t.borrow_mut()
                 .entry(key)
                 .or_insert_with(|| {
-                    let mut body =
-                        flash_rows_ir(w, WAYS[0].0, false, tiered, a.k_form, a.v_form, a.out_form);
+                    let mut body = flash_rows_ir(
+                        LANES as u32,
+                        w,
+                        WAYS[0].0,
+                        false,
+                        tiered,
+                        a.k_form,
+                        a.v_form,
+                        a.out_form,
+                    );
                     if !tiered {
                         body.params
                             .retain(|p| !matches!(p.name(), "k_host" | "v_host"));

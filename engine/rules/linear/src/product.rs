@@ -53,7 +53,7 @@ impl Hasher for FnvHasher {
     }
 }
 
-/// Kernel, schedule, operands, flags, and extra tag.
+/// Kernel, schedule, operands, flags, extra tag, and lanes.
 pub type Variant = (
     &'static str,
     usize,
@@ -61,6 +61,7 @@ pub type Variant = (
     &'static str,
     &'static str,
     u8,
+    usize,
     usize,
 );
 
@@ -208,7 +209,7 @@ impl Product {
         ))
     }
 
-    /// Key identifying this product's compiled IR variant.
+    /// Key of this product's IR variant.
     pub(crate) fn variant(
         &self,
         kind: &'static str,
@@ -224,6 +225,7 @@ impl Product {
             self.out_form.name(),
             flags,
             extra,
+            0,
         )
     }
 

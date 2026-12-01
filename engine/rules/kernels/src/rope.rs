@@ -4,6 +4,7 @@ use crate::io_name;
 use tessera_codegen::prelude::*;
 use tessera_graph::{DType, Op, Order, Pairs, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::module::LANES;
 use tessera_lower::{
     Draft, Home, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, ToArg, Tree,
     knob, load_key, sites,
@@ -29,13 +30,9 @@ const ROPE_CACHE: u32 = 8;
 const ROPE_SLOTS: usize = (ROPE_CACHE * 2) as usize;
 
 /// Trip count cached in registers, or zero when too wide.
-fn rope_trips(width: usize) -> u32 {
-    let trips = (width / 2).div_ceil(LANES);
-    if trips <= ROPE_CACHE as usize {
-        trips as u32
-    } else {
-        0
-    }
+fn rope_trips(width: usize, lanes: usize) -> u32 {
+    let trips = (width / 2).div_ceil(lanes) as u32;
+    if trips <= ROPE_CACHE { trips } else { 0 }
 }
 
 /// One thread per position, head and pair, rotating in place.
@@ -240,6 +237,7 @@ fn norm_rope<const ADJACENT: bool>(
     heads: u32,
     width: u32,
     eps: f32,
+    #[build] lanes: u32,
     #[build] x_form: &'static dyn Stored,
     #[build] w_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
@@ -248,7 +246,7 @@ fn norm_rope<const ADJACENT: bool>(
     #[build] cached: u32,
     #[build] exact: bool,
 ) {
-    let row = gid() / LANES as u32;
+    let row = gid() / lanes;
     if row >= positions * heads {
         return;
     }
@@ -260,7 +258,7 @@ fn norm_rope<const ADJACENT: bool>(
     let mut acc = 0.0f32;
     if use_cache {
         for t in (0..cached).unroll(ROPE_CACHE) {
-            let p = lane() + t * LANES as u32;
+            let p = lane() + t * lanes;
             if exact || p < pairs {
                 let a = if ADJACENT { 2 * p } else { p };
                 let b = if ADJACENT { a + 1 } else { pairs + p };
@@ -273,7 +271,7 @@ fn norm_rope<const ADJACENT: bool>(
             }
         }
     } else {
-        for p in (lane()..pairs).by(LANES as u32) {
+        for p in (lane()..pairs).by(lanes) {
             let a = if ADJACENT { 2 * p } else { p };
             let b = if ADJACENT { a + 1 } else { pairs + p };
             let x0 = x[at + a as u64];
@@ -285,7 +283,7 @@ fn norm_rope<const ADJACENT: bool>(
     let inv = rsqrt(acc / width as f32 + eps);
     if use_cache {
         for t in (0..cached).unroll(ROPE_CACHE) {
-            let p = lane() + t * LANES as u32;
+            let p = lane() + t * lanes;
             if exact || p < pairs {
                 let a = if ADJACENT { 2 * p } else { p };
                 let b = if ADJACENT { a + 1 } else { pairs + p };
@@ -303,7 +301,7 @@ fn norm_rope<const ADJACENT: bool>(
             }
         }
     } else {
-        for p in (lane()..pairs).by(LANES as u32) {
+        for p in (lane()..pairs).by(lanes) {
             let a = if ADJACENT { 2 * p } else { p };
             let b = if ADJACENT { a + 1 } else { pairs + p };
             let mut y0 = x[at + a as u64] * inv;
@@ -325,9 +323,9 @@ fn norm_rope<const ADJACENT: bool>(
 #[launch(
     name = norm_rope_name(self),
     launches = norm_rope_launch,
-    shape = Shape::Line(self.positions * self.heads * LANES),
+    shape = Shape::Line(self.positions * self.heads * self.lanes),
     work = self.positions * self.heads * self.width,
-    needs = Needs::lanes(),
+    needs = Needs::lanes(self.lanes),
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
     accepts = norm_rope_accepts,
@@ -337,6 +335,7 @@ fn norm_rope<const ADJACENT: bool>(
     unproven,
 )]
 pub(crate) struct NormRope {
+    pub lanes: usize,
     pub positions: usize,
     pub heads: usize,
     pub width: usize,
@@ -376,14 +375,15 @@ fn norm_rope_emits(k: &NormRope, form: &dyn Stored) -> bool {
 }
 
 fn norm_rope_body(k: &NormRope) -> tessera_codegen::ir::Body {
-    let cached = rope_trips(k.width);
-    let exact = (k.width / 2).is_multiple_of(LANES);
+    let cached = rope_trips(k.width, k.lanes);
+    let exact = (k.width / 2).is_multiple_of(k.lanes);
     let ir = if k.adjacent {
         norm_rope_ir::<true>
     } else {
         norm_rope_ir::<false>
     };
     let mut body = ir(
+        k.lanes as u32,
         k.x_form,
         k.w_form,
         k.out_form,
@@ -398,32 +398,38 @@ fn norm_rope_body(k: &NormRope) -> tessera_codegen::ir::Body {
     body
 }
 
-fn norm_rope_launch(k: &NormRope, step: &Step) -> Vec<Launch> {
-    let body = norm_rope_body(k);
+/// One launch of a fused body, a group per row.
+fn fused_launch(
+    body: &tessera_codegen::ir::Body,
+    step: &Step,
+    wide: bool,
+    [positions, heads, width, lanes]: [usize; 4],
+    eps: f32,
+) -> Vec<Launch> {
     let scalar = |name: &str| match name {
-        "positions" => k.positions.arg(),
-        "heads" => k.heads.arg(),
-        "width" => k.width.arg(),
-        "eps" => k.eps.arg(),
+        "positions" => positions.arg(),
+        "heads" => heads.arg(),
+        "width" => width.arg(),
+        "eps" => eps.arg(),
         other => panic!("norm_rope has no field `{other}`"),
     };
-    vec![Launch::of(
-        &body,
-        step,
-        false,
-        &scalar,
-        Shape::Line(k.positions * k.heads * LANES),
-    )]
+    let shape = Shape::Line(positions * heads * lanes);
+    vec![Launch::of(body, step, wide, &scalar, shape)]
+}
+
+fn norm_rope_launch(k: &NormRope, step: &Step) -> Vec<Launch> {
+    let sizes = [k.positions, k.heads, k.width, k.lanes];
+    fused_launch(&norm_rope_body(k), step, false, sizes, k.eps)
 }
 
 fn norm_rope_source(k: &NormRope) -> Source {
     let body = norm_rope_body(k);
     let base = k.name();
-    let cached = rope_trips(k.width);
+    let cached = rope_trips(k.width, k.lanes);
     let mut tag = String::new();
     if cached > 0 {
         tag.push_str(&format!("_c{cached}"));
-        if (k.width / 2).is_multiple_of(LANES) {
+        if (k.width / 2).is_multiple_of(k.lanes) {
             tag.push('x');
         }
     }
@@ -443,12 +449,9 @@ fn norm_rope_load(k: &NormRope, _: usize) -> Option<Load> {
     let body = norm_rope_body(k);
     let elems = k.positions * k.heads * k.width;
     let x_bytes = k.x_form.bytes(elems) as f64;
-    let cached = rope_trips(k.width) > 0;
-    let mut reads = if cached {
-        vec![x_bytes]
-    } else {
-        vec![x_bytes, x_bytes]
-    };
+    let cached = rope_trips(k.width, k.lanes) > 0;
+    // A cached row is read once, else twice.
+    let mut reads = vec![x_bytes; 2 - usize::from(cached)];
     reads.push(4.0 * (k.positions * k.width) as f64);
     if k.weighted {
         reads.push(k.w_form.bytes(k.width) as f64);
@@ -456,10 +459,10 @@ fn norm_rope_load(k: &NormRope, _: usize) -> Option<Load> {
     let trips = if cached {
         1.0
     } else {
-        (k.width / 2).div_ceil(LANES) as f64
+        (k.width / 2).div_ceil(k.lanes) as f64
     };
     Some(Load {
-        threads: k.positions * k.heads * LANES,
+        threads: k.positions * k.heads * k.lanes,
         group: 256,
         trips,
         trip: body.trip(),
@@ -488,11 +491,12 @@ fn norm_rope4(
     positions: u32,
     heads: u32,
     eps: f32,
+    #[build] lanes: u32,
     #[build] x_form: &'static dyn Stored,
     #[build] w_form: &'static dyn Stored,
     #[build] weighted: bool,
 ) {
-    let row = gid() / LANES as u32;
+    let row = gid() / lanes;
     if row >= positions * heads {
         return;
     }
@@ -539,7 +543,7 @@ fn norm_rope4(
     launches = norm_rope4_launch,
     shape = Shape::Line(self.positions * self.heads * LANES),
     work = self.positions * self.heads * 128,
-    needs = Needs::lanes(),
+    needs = Needs::lanes(LANES),
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
     accepts = norm_rope4_accepts,
@@ -567,7 +571,7 @@ fn norm_rope4_emits(k: &NormRope4, form: &dyn Stored) -> bool {
 }
 
 fn norm_rope4_body(k: &NormRope4) -> tessera_codegen::ir::Body {
-    let mut body = norm_rope4_ir(k.x_form, k.w_form, k.weighted);
+    let mut body = norm_rope4_ir(LANES as u32, k.x_form, k.w_form, k.weighted);
     if !k.weighted {
         body.params.retain(|p| p.name() != "w");
     }
@@ -575,20 +579,8 @@ fn norm_rope4_body(k: &NormRope4) -> tessera_codegen::ir::Body {
 }
 
 fn norm_rope4_launch(k: &NormRope4, step: &Step) -> Vec<Launch> {
-    let body = norm_rope4_body(k);
-    let scalar = |name: &str| match name {
-        "positions" => k.positions.arg(),
-        "heads" => k.heads.arg(),
-        "eps" => k.eps.arg(),
-        other => panic!("norm_rope4 has no field `{other}`"),
-    };
-    vec![Launch::of(
-        &body,
-        step,
-        true,
-        &scalar,
-        Shape::Line(k.positions * k.heads * LANES),
-    )]
+    let sizes = [k.positions, k.heads, 128, LANES];
+    fused_launch(&norm_rope4_body(k), step, true, sizes, k.eps)
 }
 
 fn norm_rope4_source(k: &NormRope4) -> Source {
@@ -863,6 +855,7 @@ fn push_fused(
         }
         let fast4 = !rope.adjacent
             && rope.width == 128
+            && tree.lanes == LANES
             && x_form.name() == out_form.name()
             && float_wide(x_form)
             && float_wide(w_form)
@@ -881,6 +874,7 @@ fn push_fused(
             drafts.push(Draft::new(kernel, reads, len).choice(1));
         } else {
             let kernel = NormRope {
+                lanes: tree.lanes,
                 positions: rope.positions,
                 heads: rope.heads,
                 width: rope.width,

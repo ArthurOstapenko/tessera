@@ -33,12 +33,13 @@ fn dummy_body(adds: usize) -> Body {
         }],
         ret: None,
         helpers: Vec::new(),
+        lanes: 0,
     }
 }
 
 #[test]
 fn trip_cache_separates_chains() {
-    let key: Variant = ("test_trip", 1, "f32", "f32", "f32", 0, 0);
+    let key: Variant = ("test_trip", 1, "f32", "f32", "f32", 0, 0, 0);
     let p0 = sample(After::default());
     let p1 = sample(After {
         stages: vec![MapStage::Scale(2.0)],

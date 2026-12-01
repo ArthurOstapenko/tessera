@@ -1,6 +1,5 @@
 //! A trip's operations, counted from the tree.
 
-use crate::LANES;
 use crate::form::Load;
 use crate::ir::{BinOp, Body, Expr, Helper, Intrinsic, Param, Stmt, Ty};
 use std::sync::Mutex;
@@ -75,6 +74,8 @@ struct Counter<'a> {
     tiles: Vec<(&'a str, usize, usize)>,
     /// Held slabs of A: rows and depth.
     held: Vec<(&'a str, usize, usize)>,
+    /// Threads per SIMD group, or zero when unset.
+    lanes: usize,
     /// Global loads this statement has made, which repeats share.
     seen: Vec<&'a Expr>,
     /// Ops each named helper spends per call.
@@ -320,7 +321,7 @@ impl<'a> Counter<'a> {
                 let Some((rows, depth)) = lookup_dims(&self.held, held) else {
                     panic!("`{held}` is not a held slab");
                 };
-                let held = (rows * depth) as f64 / LANES as f64;
+                let held = (rows * depth) as f64 / self.group();
                 self.add(Ops {
                     shared: held,
                     ..Ops::default()
@@ -429,7 +430,8 @@ impl<'a> Counter<'a> {
                 let Some((rows, cols)) = lookup_dims(&self.tiles, acc) else {
                     panic!("`{acc}` is not a tile block");
                 };
-                let lane = |n: usize| n as f64 / LANES as f64;
+                let lanes = self.group();
+                let lane = |n: usize| n as f64 / lanes;
                 // A held slab reads only B from group memory.
                 let held = matches!(a, Expr::Var(n) if lookup_dims(&self.held, n).is_some());
                 // Each part of A multiplies once. Words hold two bf16.
@@ -469,7 +471,7 @@ impl<'a> Counter<'a> {
                 self.expr(by);
                 if let Some((rows, cols)) = lookup_dims(&self.tiles, acc) {
                     self.add(Ops {
-                        float: (rows * cols) as f64 / LANES as f64,
+                        float: (rows * cols) as f64 / self.group(),
                         ..Ops::default()
                     });
                 }
@@ -519,6 +521,7 @@ fn helper_ops(h: &Helper) -> Ops {
     let mut c = Counter {
         times: 1.0,
         straight: true,
+        lanes: h.body.lanes,
         ..Counter::default()
     };
     for inner in &h.body.helpers {
@@ -575,6 +578,14 @@ fn runtime_loops(stmts: &[Stmt]) -> bool {
     })
 }
 
+impl Counter<'_> {
+    /// The lane count, for a body with tiles.
+    fn group(&self) -> f64 {
+        assert!(self.lanes != 0, "tiles need `lanes`");
+        self.lanes as f64
+    }
+}
+
 impl Body {
     /// One trip's operations: a runtime loop's, or the whole body's.
     pub fn trip(&self) -> Ops {
@@ -588,6 +599,7 @@ impl Body {
             times: 1.0,
             straight: !runtime_loops(&self.stmts),
             buffers,
+            lanes: self.lanes,
             ..Counter::default()
         };
         c.stmts(&self.stmts);

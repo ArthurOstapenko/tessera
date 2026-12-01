@@ -23,6 +23,7 @@ fn call(i: Intrinsic) -> Body {
         stmts: vec![stmt],
         ret: None,
         helpers: Vec::new(),
+        lanes: 32,
     }
 }
 
@@ -101,6 +102,7 @@ fn zero4_initializes() {
         ],
         ret: None,
         helpers: Vec::new(),
+        lanes: 32,
     };
     let text = body.text();
     let cuda = text.render(Dialect::Cuda);

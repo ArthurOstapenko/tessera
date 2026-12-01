@@ -4,6 +4,9 @@ use tessera_codegen::form::{BF16_FORM, F32_FORM, U32_FORM};
 use tessera_codegen::prelude::*;
 use tessera_host::exec::{self, ArgVal, Grid};
 
+/// Lanes the tests run with.
+const LANES: usize = 32;
+
 #[kernel]
 fn narrow_ops(
     x: tessera_codegen::prelude::Buf<Bf16>,
