@@ -9,7 +9,7 @@ use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::rule::ProposeFn;
 use tessera_lower::{
     ByBackend, Cluster, Device, Draft, Error, Kernel, Launch, Limits, Link, Load, Needs, Platform,
-    Rule, Source, Step, T, Term, Tree, Unsupported, Zone, ZoneKind, lower,
+    Rejection, Rule, Source, Step, T, Term, Tree, Uncovered, Unsupported, Zone, ZoneKind, lower,
 };
 use tessera_sim::Tag;
 
@@ -234,17 +234,49 @@ fn deep_chain_stack() {
     assert_eq!(plan.steps.len(), depth);
 }
 
-#[test]
-fn uncovered_skips_covered() {
-    let stages = [Stage::Center, Stage::UnitSum, Stage::Softmax];
-    let g = stage_chain(vec![Dim::bounded(Rows, 8)], &stages);
-    let rule = Rule::made("fused_center", "way_zone_test", propose_fused as ProposeFn);
-    let cpu = Device::default().zoned(Cluster::cpu("cpu")).adding(rule);
-    let Err(Error::Unsupported(what)) = lower(&g, 0, &[(Rows, 4)], &cpu) else {
+fn uncovered(stages: &[Stage], device: &Device) -> Box<Uncovered> {
+    let g = stage_chain(vec![Dim::bounded(Rows, 8)], stages);
+    let Err(Error::Unsupported(what)) = lower(&g, 0, &[(Rows, 4)], device) else {
         panic!("expected uncovered error");
     };
     let Unsupported::Uncovered(u) = what else {
         panic!("expected Uncovered, got {what:?}");
     };
+    u
+}
+
+#[test]
+fn uncovered_skips_covered() {
+    let stages = [Stage::Center, Stage::UnitSum, Stage::Softmax];
+    let rule = Rule::made("fused_center", "way_zone_test", propose_fused as ProposeFn);
+    let cpu = Device::default().zoned(Cluster::cpu("cpu")).adding(rule);
+    assert_eq!(uncovered(&stages, &cpu).term, Term::Stage(Stage::Softmax));
+}
+
+/// Names the refused node under an absorbed one.
+#[test]
+fn uncovered_names_refusal() {
+    let stages = [Stage::Softmax, Stage::Center, Stage::UnitSum];
+    let heavy = Rule::made("heavy_gpu", "way_zone_test", propose_heavy as ProposeFn);
+    let fused = Rule::made("fused_center", "way_zone_test", propose_fused as ProposeFn);
+    let platform = Platform {
+        limits: Limits {
+            compiler: false,
+            ..Limits::assumed()
+        },
+        ..gb10_platform()
+    };
+    let gpu = Device::default()
+        .on(platform)
+        .zoned(Cluster::one("gpu"))
+        .adding(heavy)
+        .adding(fused);
+    let u = uncovered(&stages, &gpu);
     assert_eq!(u.term, Term::Stage(Stage::Softmax));
+    assert_eq!(u.under, Some(Term::Stage(Stage::UnitSum)));
+    let refused = Rejection {
+        rule: "heavy_gpu",
+        reason: "requires kernel compiler".into(),
+    };
+    assert_eq!(u.refused, [refused]);
 }

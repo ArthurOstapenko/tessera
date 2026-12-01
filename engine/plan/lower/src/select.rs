@@ -7,8 +7,8 @@ mod trace;
 
 use cover::{Cover, EDGE, reads};
 use emit::Emit;
-pub use report::Report;
-use report::{finish_report, scan_cover};
+pub use report::{Rejection, Report};
+use report::{finish_report, refusals, scan_cover};
 pub use trace::report_to;
 
 use crate::KernelRef;
@@ -101,8 +101,8 @@ pub struct Selected {
     pub rank: u32,
 }
 
-/// Names node `t`, and the root above it.
-fn uncovered(tree: &Tree, t: T, root: T) -> Unsupported {
+/// Names node `t`, its root, and its refused rules.
+fn uncovered(tree: &Tree, t: T, root: T, refused: Vec<Rejection>) -> Unsupported {
     let node = tree.node(t);
     Unsupported::Uncovered(Box::new(Uncovered {
         term: node.term.clone(),
@@ -113,6 +113,7 @@ fn uncovered(tree: &Tree, t: T, root: T) -> Unsupported {
             .map(|a| tree.node(*a).shape.clone())
             .collect(),
         under: (t != root).then(|| tree.node(root).term.clone()),
+        refused,
     }))
 }
 
@@ -247,7 +248,7 @@ fn select_with(
             if tree.root(t) {
                 let found = cover.uncovered(t);
                 trace::write(&cover, entry, sizes, Some((found, t)));
-                return Err(uncovered(&tree, found, t).into());
+                return Err(uncovered(&tree, found, t, refusals(&cover, found)).into());
             }
             continue;
         };

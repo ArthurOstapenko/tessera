@@ -174,7 +174,7 @@ impl<'a> Cover<'a> {
         })
     }
 
-    fn zones(&self) -> std::ops::Range<u32> {
+    pub(crate) fn zones(&self) -> std::ops::Range<u32> {
         // Ranked plans stay on zone 0.
         if !self.device.ranks.is_empty() {
             return 0..1;
@@ -605,20 +605,42 @@ impl<'a> Cover<'a> {
             .any(|b| matches!(b, Some(Some(_))))
     }
 
-    /// The deepest node below `root` without a proposing rule.
+    /// The first node below `root` whose ways read nothing uncovered.
     pub(crate) fn uncovered(&self, root: T) -> T {
-        let mut below = vec![false; self.tree.len()];
+        // Following each way's reads skips nodes a cover absorbs.
+        let mut seen = vec![false; self.tree.len()];
         let mut stack = vec![root];
         while let Some(t) = stack.pop() {
-            below[t.0 as usize] = true;
-            for &a in &self.tree.node(t).args {
-                if !self.tree.leaf(a) && !self.tree.root(a) && !self.covered(a) {
-                    stack.push(a);
+            if std::mem::replace(&mut seen[t.0 as usize], true) {
+                continue;
+            }
+            let mut deeper = false;
+            for rule in &self.rules {
+                let Some(drafts) = rule.propose.at(self.tree, t) else {
+                    continue;
+                };
+                for way in ways(drafts) {
+                    for r in reads(&way) {
+                        if !self.tree.leaf(r) && !self.tree.root(r) && !self.covered(r) {
+                            stack.push(r);
+                            deeper = true;
+                        }
+                    }
                 }
             }
+            if !deeper {
+                return t;
+            }
         }
-        let found = self.bare.iter().find(|t| below[t.0 as usize]);
-        found.copied().unwrap_or(root)
+        root
+    }
+
+    /// The rules a zone of `kind` tries.
+    pub(crate) fn rules_in(&self, kind: ZoneKind) -> &[&'static Rule] {
+        match kind {
+            ZoneKind::Gpu => &self.gpu_rules,
+            _ => &self.rules,
+        }
     }
 
     /// Seconds for one draft. A module's sum costs the engine's.

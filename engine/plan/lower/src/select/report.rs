@@ -219,14 +219,30 @@ fn self_secs(cover: &Cover<'_>, zone: u32, t: T, drafts: &[Draft]) -> Option<f64
     Some(secs)
 }
 
+/// Why each rule proposing at `t` failed in every zone.
+pub(crate) fn refusals(cover: &Cover<'_>, t: T) -> Vec<Rejection> {
+    let mut out = Vec::new();
+    for zone in cover.zones() {
+        let kind = cover.device.cluster.kind(zone as usize);
+        for rule in cover.rules_in(kind) {
+            let Some(rejection) = check_rule(cover, rule, t, zone, None) else {
+                continue;
+            };
+            if !out.contains(&rejection) {
+                out.push(rejection);
+            }
+        }
+    }
+    out
+}
+
 /// Explains why candidate `rule` did not win at `(t, zone)`.
 fn check_rule(
     cover: &Cover<'_>,
     rule: &Rule,
     t: T,
     zone: u32,
-    chosen_rule: &'static str,
-    chosen_secs: Option<f64>,
+    chosen: Option<(&'static str, Option<f64>)>,
 ) -> Option<Rejection> {
     let kind = cover.device.cluster.kind(zone as usize);
     let platform = &cover.device.platform;
@@ -276,7 +292,9 @@ fn check_rule(
             best_secs = Some(secs);
         }
     }
-    let reason = if let Some(cand) = best_secs {
+    let reason = if best_secs.is_some() && chosen.is_none() {
+        "runs here; the plan refused its placement".into()
+    } else if let (Some(cand), Some((chosen_rule, chosen_secs))) = (best_secs, chosen) {
         if cover.device.favors(chosen_rule) {
             format!("outbid by favored rule {chosen_rule}")
         } else if let Some(ch) = chosen_secs
@@ -449,7 +467,7 @@ fn add_regions(
         }
         let mut rejections = Vec::new();
         for rule in &region_rules {
-            if let Some(rej) = check_rule(cover, rule, anchor, EDGE, "unfused", None) {
+            if let Some(rej) = check_rule(cover, rule, anchor, EDGE, Some(("unfused", None))) {
                 rejections.push(rej);
             }
         }
@@ -530,7 +548,7 @@ pub(crate) fn scan_cover(cover: &Cover<'_>, own: &[Option<u32>]) -> Scan {
             if !wants_check {
                 continue;
             }
-            if let Some(rej) = check_rule(cover, rule, t, zone, choice.rule, Some(secs)) {
+            if let Some(rej) = check_rule(cover, rule, t, zone, Some((choice.rule, Some(secs)))) {
                 rejections.push(rej);
             }
         }

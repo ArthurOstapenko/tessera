@@ -22,7 +22,7 @@ mod tree;
 pub use assign::{assign, assign_waves};
 pub use cache::Cache;
 pub use cost::{ASKERS, Ask, Device, UNPROVEN};
-pub use error::{Size, Unsupported};
+pub use error::{Size, Uncovered, Unsupported};
 pub use form::{Filed, Pins, Site, Weight};
 pub use recipe::{
     Compute, Dtype, KNOBS, Knob, Knobs, Launching, Recipe, Scoped, Wires, find_knob, knob_faults,
@@ -31,7 +31,7 @@ pub use recipe::{
 pub use rule::{Attn, Draft, Propose, Read, Rule, linked, rules};
 pub use schedule::{peak, schedule, schedule_waves};
 pub use select::report_to;
-pub use select::{Home, Op, Report, Selected, Val, Value, select};
+pub use select::{Home, Op, Rejection, Report, Selected, Val, Value, select};
 pub use tessera_codegen::kept;
 pub use tessera_codegen::{Dialect, Terms, hip_tiles, terms};
 pub use tessera_engine_settings::{Backend, ByBackend, Pick, Reads, Settings};
@@ -110,7 +110,7 @@ pub(crate) fn explain_upto(
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The graph uses something without a rule yet.
-    #[error("{0} has no lowering rule")]
+    #[error("{0}")]
     Unsupported(#[from] Unsupported),
     /// A dimension has no size for this launch.
     #[error("{0} has no size in this launch")]

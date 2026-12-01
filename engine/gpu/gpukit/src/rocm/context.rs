@@ -8,7 +8,6 @@ use super::hip::{self, Runtime};
 use crate::api::{self, Api, Call, Handle, Kernel, Kind, LaunchSpec};
 use crate::backend::Backend;
 use crate::cache;
-use crate::device::Device;
 use crate::launch::KernelArgs;
 use crate::platform::{Asked, Platform};
 use crate::{Error, Limits};
@@ -18,9 +17,8 @@ pub use crate::api::ContextConfig;
 /// A HIP device plus a cache of loaded modules.
 pub type Context = api::Context<Runtime>;
 
-/// `warpSize`, asked once, and the platform, built once.
+/// The platform, built once.
 pub struct Own {
-    lanes: OnceLock<usize>,
     platform: OnceLock<Platform>,
     e4m3: E4m3Cache,
 }
@@ -41,7 +39,6 @@ impl Context {
         }
 
         let own = Own {
-            lanes: OnceLock::new(),
             platform: OnceLock::new(),
             e4m3: E4m3Cache::default(),
         };
@@ -103,14 +100,11 @@ impl Context {
             .clone()
     }
 
-    /// Lanes come from the device. The rest are AMD constants.
+    /// Lanes from the device: 32 on RDNA, 64 on CDNA.
     pub fn limits(&self) -> Limits {
-        let lanes = *self
-            .own()
-            .lanes
-            .get_or_init(|| self.probe_lanes().unwrap_or(64));
         Limits {
-            lanes,
+            // Zero refuses every kernel that needs a SIMD group.
+            lanes: self.attr(hip::ATTR_WARP_SIZE).unwrap_or(0) as usize,
             group_bytes: 64 * 1024,
             dynamic_group_bytes: 0,
             group_threads: 1024,
@@ -118,28 +112,6 @@ impl Context {
             pdl: false,
             msl_bfloat: false,
         }
-    }
-
-    /// A kernel's `warpSize`: 32 on RDNA, 64 on CDNA.
-    fn probe_lanes(&self) -> Result<usize, Error> {
-        let source = "extern \"C\" __global__ void tessera_lanes(unsigned *out) {
-    if (threadIdx.x == 0) {
-        out[0] = warpSize;
-    }
-}
-";
-        let kernel = self.compile(source, "tessera_lanes")?;
-        let out = self.alloc(4)?;
-        let mut args = crate::launch::KernelArgs::new();
-        args.device_ptr(out);
-        let launched = crate::launch::launch_1d(self, &kernel, 64, &mut args).and_then(|_| {
-            self.synchronize()?;
-            let mut bytes = [0u8; 4];
-            self.download(out, &mut bytes)?;
-            Ok(u32::from_ne_bytes(bytes) as usize)
-        });
-        self.free(out);
-        launched
     }
 
     pub fn runtime(&self) -> &'static Runtime {

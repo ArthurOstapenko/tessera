@@ -29,6 +29,7 @@ pub(crate) const ATTR_MEMORY_BUS_WIDTH: c_int = 59;
 pub(crate) const ATTR_MEMORY_CLOCK_RATE: c_int = 60;
 pub(crate) const ATTR_COMPUTE_CAPABILITY_MINOR: c_int = 61;
 pub(crate) const ATTR_MULTIPROCESSOR_COUNT: c_int = 63;
+pub(crate) const ATTR_WARP_SIZE: c_int = 87;
 /// AMD attributes start at 10000.
 pub(crate) const ATTR_WALL_CLOCK_RATE: c_int = 10017;
 pub(crate) const HIP_STREAM_NON_BLOCKING: u32 = 1;
