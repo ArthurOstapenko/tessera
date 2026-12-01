@@ -548,3 +548,40 @@ fn tp_early_stop() {
     target.dismiss().unwrap();
     follower.join().unwrap();
 }
+
+#[test]
+fn dflash_tp3_ragged() {
+    let spec = target_spec(64, 32, 2, false);
+    let mut cfg = dflash2_cfg(&spec, 24);
+    cfg.stack.heads = 8;
+    cfg.kv_heads = 4;
+    cfg.stack.head_dim = 4;
+    cfg.stack.ffn = 64;
+    let g = dflash::stepper::<Norm>(&cfg);
+    let sharded = dflash::shard(&g, &Parts::even(3), &|_, _, _, _| true)
+        .unwrap()
+        .graph
+        .wired(tessera_graph::DType::F32);
+    let tap_w = dim_max(&g, Embedding);
+    let w = weights(&g, &mut Noise(91));
+    let feeds = vec![
+        Tensor::u32(vec![4], vec![2, 0, 0, 0]),
+        Tensor::u32(vec![4], vec![2, 3, 4, 5]),
+        Tensor::u32(vec![4], vec![0; 4]),
+        Tensor::u32(vec![4], vec![5; 4]),
+        Tensor::f32(vec![2, tap_w], vec![0.1; 2 * tap_w]),
+        Tensor::u32(vec![6], vec![0, 1, 2, 3, 4, 5]),
+        Tensor::u32(vec![6], vec![0; 6]),
+    ];
+    let want = run(&g, &w, 0, &feeds).unwrap();
+    let got = run_ranks(&sharded, &w, 0, &feeds, 3).unwrap();
+    assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
+    for (a, b) in got[1]
+        .floats()
+        .unwrap()
+        .iter()
+        .zip(want[1].floats().unwrap())
+    {
+        assert!((a - b).abs() < 1e-4, "dflash tp3 {a} vs {b}");
+    }
+}

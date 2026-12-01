@@ -82,7 +82,7 @@ fn mlp_splits_and_sums() {
     let g = shard(&mlp(Stage::Act(Act::Silu)), &Parts::even(2))
         .unwrap()
         .graph;
-    assert_eq!(placements(&g), [Split { axis: 0 }, Split { axis: 1 }]);
+    assert_eq!(placements(&g), [Placement::split(0), Placement::split(1)]);
     let sums = |n: &Node| n.op == Op::Row(Row(vec![Stage::AllReduce]));
     assert_eq!(g.nodes.iter().filter(|n| sums(n)).count(), 1);
     // Partial down, then whole sum and add.
@@ -103,20 +103,35 @@ fn whole_rows_stay_whole() {
 }
 
 #[test]
-fn uneven_stays_whole() {
-    // Six columns do not divide into four equal units.
+fn ragged_splits_uneven_parts() {
+    // Six columns split raggedly over [3, 1].
     let g = shard(&mlp(Stage::Act(Act::Silu)), &Parts(vec![3, 1])).unwrap();
-    assert_eq!(placements(&g.graph), [Replicated, Replicated]);
-    assert!(g.whole[0].why.contains("does not divide"), "{:?}", g.whole);
+    assert_eq!(
+        placements(&g.graph),
+        [Split { axis: 0, groups: 6 }, Split { axis: 1, groups: 6 }]
+    );
+    assert_eq!(Parts(vec![3, 1]).split_counts(6, 6), Some(vec![4, 2]));
 }
 
 #[test]
-fn cut_runs_stay_whole() {
-    // Three of six columns per rank cut blocks of two.
-    let even = |w, _: &[usize], _, count| w == 0 || count % 2 == 0;
-    let g = shard_aligned(&mlp(Stage::Act(Act::Silu)), &Parts::even(2), &even).unwrap();
+fn ragged_small_whole() {
+    // Six columns cannot fit blocks of four on two ranks.
+    let four = |w, _: &[usize], _, count| w == 0 || count % 4 == 0;
+    let g = shard_aligned(&mlp(Stage::Act(Act::Silu)), &Parts::even(2), &four).unwrap();
     assert_eq!(placements(&g.graph), [Replicated, Replicated]);
     assert!(g.whole[0].why.contains("cuts its form"), "{:?}", g.whole);
+}
+
+#[test]
+fn cut_runs_split_ragged() {
+    // Blocks of two split six columns into [2, 4].
+    let even = |w, _: &[usize], _, count| w == 0 || count % 2 == 0;
+    let g = shard_aligned(&mlp(Stage::Act(Act::Silu)), &Parts::even(2), &even).unwrap();
+    assert_eq!(
+        placements(&g.graph),
+        [Split { axis: 0, groups: 3 }, Split { axis: 1, groups: 3 }]
+    );
+    assert_eq!(Parts::even(2).split_counts(6, 3), Some(vec![2, 4]));
 }
 
 #[test]
@@ -132,7 +147,7 @@ fn gather_leaves_region() {
     });
     finish(&mut g, out);
     let g = shard(&g, &Parts::even(2)).unwrap().graph;
-    assert_eq!(placements(&g), [Split { axis: 0 }]);
+    assert_eq!(placements(&g), [Placement::split(0)]);
     let gather = NodeId(out.0 + 1);
     assert_eq!(g.node(gather).op, Op::Row(Row(vec![Stage::AllGather])));
     assert_eq!(g.entries[0].outputs[0].node, gather);
@@ -164,7 +179,7 @@ fn gathered_residual_splits() {
     assert!(sharded.whole.is_empty(), "{:?}", sharded.whole);
     assert_eq!(
         placements(&sharded.graph),
-        [Split { axis: 0 }, Split { axis: 1 }]
+        [Placement::split(0), Placement::split(1)]
     );
     let sums = |n: &Node| n.op == Op::Row(Row(vec![Stage::AllReduce]));
     assert_eq!(sharded.graph.nodes.iter().filter(|n| sums(n)).count(), 1);

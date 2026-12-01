@@ -9,7 +9,7 @@ use crate::{Error, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{
-    DimExpr, DimName, Graph, Mask, NodeId, Op, Parts, Placement, Select, Stage, View,
+    DimExpr, DimName, Graph, Mask, NodeId, Op, Outer, Parts, Placement, Select, Stage, View,
 };
 use tessera_mem::form::{MLA_LATENT, MLA_ROPE, MLA_WIDTH};
 
@@ -82,6 +82,84 @@ pub fn sliding_ring_slack(g: &Graph) -> usize {
         }
     }
     slack
+}
+
+/// Restricts split or group axes of `extents` to this rank.
+pub(crate) fn split_extents(
+    n: &tessera_graph::Node,
+    extents: &mut [Extent],
+    parts: &Parts,
+    rank: u32,
+) -> Result<Option<Share>, Error> {
+    if parts.ranks() <= 1 {
+        return Ok(None);
+    }
+    let bad = |ax| {
+        Error::from(Size::Split {
+            axis: ax,
+            shape: n.ty.shape.clone(),
+            parts: parts.clone(),
+        })
+    };
+    match n.ty.placement {
+        Placement::Split { axis, groups } => {
+            let a = axis as usize;
+            let whole = extents[a].most();
+            let fixed = extents[a] == Extent::Fixed(whole);
+            let (first, count) = parts
+                .split_part(whole, groups, rank as usize)
+                .filter(|_| fixed)
+                .ok_or_else(|| bad(a))?;
+            extents[a] = Extent::Fixed(count);
+            let inner = extents[a + 1..].iter().map(Extent::most).product();
+            Ok(Some(Share {
+                axis,
+                first,
+                count,
+                whole,
+                inner,
+                outer_axis: None,
+            }))
+        }
+        Placement::Group {
+            axis,
+            tp,
+            outer,
+            groups,
+        } => {
+            let a = axis as usize;
+            let (ep, tp_rank, ep_rank) = parts.group(tp, rank as usize).ok_or_else(|| bad(a))?;
+            let whole = extents[a].most();
+            let fixed = extents[a] == Extent::Fixed(whole);
+            let (first, count) = Parts::even(tp as usize)
+                .split_part(whole, groups, tp_rank)
+                .filter(|_| fixed)
+                .ok_or_else(|| bad(a))?;
+            extents[a] = Extent::Fixed(count);
+            let outer_axis = if outer == Outer::Split {
+                let whole0 = extents[0].most();
+                let fixed0 = extents[0] == Extent::Fixed(whole0);
+                let (first0, count0) = Parts::even(ep)
+                    .part(whole0, ep_rank)
+                    .filter(|_| fixed0)
+                    .ok_or_else(|| bad(0))?;
+                extents[0] = Extent::Fixed(count0);
+                Some([first0, count0, whole0])
+            } else {
+                None
+            };
+            let inner = extents[a + 1..].iter().map(Extent::most).product();
+            Ok(Some(Share {
+                axis,
+                first,
+                count,
+                whole,
+                inner,
+                outer_axis,
+            }))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Restricts the owned axis of `extents` to this rank's share.
@@ -442,11 +520,11 @@ impl<'a> Tree<'a> {
             .iter()
             .map(|e| e.value(&self.g.dims, &size).map(|n| n as usize))
             .collect::<Option<_>>()?;
-        if let Placement::Split { axis } = k.placement
+        if let Placement::Split { axis, groups } = k.placement
             && self.parts.ranks() > 1
         {
             let a = axis as usize;
-            shape[a] = self.part(shape[a])?.1;
+            shape[a] = self.split_part(shape[a], groups)?.1;
         }
         Some(shape)
     }

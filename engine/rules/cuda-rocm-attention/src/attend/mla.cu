@@ -341,7 +341,8 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
         if ((vmask >> 16u) != 0u) mla_pv_half<USE_BF16, NT>(sm.kv[1], sm.p16, 8u, d_base, vrow, vcol, g, t, o);
         if (has_next) prim::block_sync();
     }
-    attn_store_partials<NT, OUT_W, OUT_STRIDE>(a.part, o, sm.m, sm.l, row, a.heads, h0, 16u, split, a.splits,
+    u32 nh = (h0 + 16u <= a.heads) ? 16u : (a.heads - h0);
+    attn_store_partials<NT, OUT_W, OUT_STRIDE>(a.part, o, sm.m, sm.l, row, a.heads, h0, nh, split, a.splits,
                                                d_base, g, t, tid);
 }
 
@@ -496,32 +497,39 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 hg = (HG == 2u) ? (warp >> 3u) : 0u, lwarp = warp & 7u;
     u32 wg = lwarp >> 2u, wl = lwarp & 3u, split = blockIdx.x;
-    if (blockIdx.y / (a.heads >> HSHIFT) >= a.rows || split >= a.splits) return;
+    u32 hgroups = (a.heads + (16u * HG) - 1u) >> HSHIFT;
+    if (blockIdx.y / hgroups >= a.rows || split >= a.splits) return;
     if constexpr (KV_FMT == 3u) {
         if (tid < 16u) sm.nope_max[tid] = 0u;
     }
     auto win = mla_window_for<5u, HSHIFT>(a, sm);
     u32 row = win.row, h0 = win.h0 + (hg << 4u), slot = win.slot;
+    u32 nh = (win.h0 + 16u * HG <= a.heads) ? (16u * HG) : (a.heads - win.h0);
     u32 from = win.from, to = win.to, p_begin = win.p_begin, p_end = win.p_end;
     if (p_begin >= p_end) {
-        attn_store_empty<512u, 516u, NTH>(a.part, a.sinks, a.has_sinks, row, a.heads, win.h0, 16u * HG, split, a.splits, tid);
+        attn_store_empty<512u, 516u, NTH>(a.part, a.sinks, a.has_sinks, row, a.heads, win.h0, nh, split, a.splits, tid);
         return;
     }
     const u8* kv = static_cast<const u8*>(a.kv);
     const u8* kv_host = static_cast<const u8*>(a.kv_host);
     mla_stage st = mla_stage_for(a);
     u32 qa[5][4], q_sa[5];
-    const mma::x_t* q0 = a.q + u64(row * a.heads + h0 + g) * 576ull;
-    const mma::x_t* q8 = a.q + u64(row * a.heads + h0 + g + 8u) * 576ull;
+    bool ok0 = h0 + g < a.heads, ok8 = h0 + g + 8u < a.heads;
+    const mma::x_t* q0 = ok0 ? (a.q + u64(row * a.heads + h0 + g) * 576ull) : nullptr;
+    const mma::x_t* q8 = ok8 ? (a.q + u64(row * a.heads + h0 + g + 8u) * 576ull) : nullptr;
 #pragma unroll
     for (u32 s = 0u; s < 5u; s++) {
         u32 k0 = (wl * 5u + s) * 32u + (t << 2u);
         float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), b0 = a0, a1 = a0, b1 = a0;
         if (k0 < 576u) {
-            a0 = mma::load_x4(q0 + k0);
-            b0 = mma::load_x4(q0 + k0 + 16u);
-            a1 = mma::load_x4(q8 + k0);
-            b1 = mma::load_x4(q8 + k0 + 16u);
+            if (ok0) {
+                a0 = mma::load_x4(q0 + k0);
+                b0 = mma::load_x4(q0 + k0 + 16u);
+            }
+            if (ok8) {
+                a1 = mma::load_x4(q8 + k0);
+                b1 = mma::load_x4(q8 + k0 + 16u);
+            }
         }
         float inv0, inv1;
         u32 sc0 = mla_max4_scale(a0, b0, inv0);
@@ -670,6 +678,7 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
 #pragma unroll
     for (u32 hi = 0u; hi < 2u; hi++) {
         u32 head = g + (hi << 3u);
+        if (h0 + head >= a.heads) continue;
         float inv = a.splits == 1u && sm.l[h_off + head] > 0.0f ? 1.0f / sm.l[h_off + head] : 1.0f;
         u64 base = a.splits == 1u ? u64(row * a.heads + h0 + head) * 512ull
                                   : (u64(row * a.heads + h0 + head) * a.splits + split) * 516ull;
@@ -686,7 +695,7 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
 #endif
         }
     }
-    if (a.splits > 1u && tid < 16u * HG) {
+    if (a.splits > 1u && tid < nh) {
         u64 base = (u64(row * a.heads + win.h0 + tid) * a.splits + split) * 516ull;
         mma::store_y(a.part, base + 512u, sm.m[tid]);
         mma::store_y(a.part, base + 513u, sm.l[tid]);

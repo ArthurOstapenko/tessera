@@ -251,7 +251,7 @@ impl SplitAttend {
     fn hgroups(&self) -> usize {
         match self.kind {
             AttendKind::Mla if self.entry == MLA_I4_32_ENTRY => self.heads / 32,
-            AttendKind::Mla => self.heads / 16,
+            AttendKind::Mla => self.heads.div_ceil(16),
             AttendKind::Mla64 => self.heads / 64,
             AttendKind::Gqa => self.kv_heads * (self.heads / self.kv_heads).div_ceil(16),
         }
@@ -581,12 +581,16 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     };
     let (reads, picks, hgroups) = if kind.is_mla() {
         require!(kv_heads == 1, "kv_heads={kv_heads} (requires 1)");
-        let group_heads = match (kind, entry) {
-            (AttendKind::Mla64, _) => 64,
-            (_, Some(MLA_I4_32_ENTRY)) => 32,
-            _ => 16,
+        let (group_heads, exact) = match (kind, entry) {
+            (AttendKind::Mla64, _) => (64, true),
+            (_, Some(MLA_I4_32_ENTRY)) => (32, true),
+            _ => (16, false),
         };
-        let fits = heads >= group_heads && heads.is_multiple_of(group_heads);
+        let fits = if exact {
+            heads >= group_heads && heads.is_multiple_of(group_heads)
+        } else {
+            heads > 0
+        };
         require!(fits, "heads={heads} (requires a multiple of {group_heads})");
         let (ids, picks) = match a.ids_arg() {
             Some(i) => {
@@ -598,7 +602,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         (
             [q, k, ids, slots, positions, sinks],
             picks,
-            heads / group_heads,
+            heads.div_ceil(group_heads),
         )
     } else {
         let gqa = heads / kv_heads;

@@ -264,9 +264,10 @@ template <u32 TILE_SHIFT, u32 HEAD_SHIFT, typename SM>
 static __device__ __forceinline__ mla_window mla_window_for(const mla_args& a, SM& sm) {
     constexpr u32 MASK = (1u << TILE_SHIFT) - 1u;
     constexpr u32 NH = 1u << HEAD_SHIFT;
-    u32 tid = threadIdx.x, split = blockIdx.x, hgroups = a.heads >> HEAD_SHIFT;
+    u32 tid = threadIdx.x, split = blockIdx.x, hgroups = (a.heads + NH - 1u) >> HEAD_SHIFT;
     u32 row = a.rows - 1u - blockIdx.y / hgroups;
     u32 h0 = (blockIdx.y % hgroups) << HEAD_SHIFT, slot = a.slots[row], pos = a.positions[row];
+    u32 nh = (h0 + NH <= a.heads) ? NH : (a.heads - h0);
     u32 from = (pos > a.before) ? (pos - a.before) : 0u;
     u32 to = (pos + a.after < a.keys) ? (pos + a.after + 1u) : a.keys;
     u32 start = (a.from_list == 0u) ? from : 0u;
@@ -282,7 +283,12 @@ static __device__ __forceinline__ mla_window mla_window_for(const mla_args& a, S
         }
         sm.stop = stop;
     }
-    if (tid < NH) attn_init_head_state(sm.m[tid], sm.l[tid], a.sinks, a.has_sinks, split, h0 + tid);
+    if (tid < nh) {
+        attn_init_head_state(sm.m[tid], sm.l[tid], a.sinks, a.has_sinks, split, h0 + tid);
+    } else if (tid < NH) {
+        sm.m[tid] = attn_neg_inf();
+        sm.l[tid] = 0.0f;
+    }
     prim::block_sync();
     u32 stop = sm.stop, total_p = (stop > start) ? (stop - start) : 0u;
     u32 per = ((((total_p + MASK) >> TILE_SHIFT) + a.splits - 1u) / a.splits) << TILE_SHIFT;
@@ -305,15 +311,16 @@ static __device__ __forceinline__ void mla_set_mask(
 template <bool USE_BF16>
 static __device__ __forceinline__ void mla_load_q(
     const mma::x_t* q, u32 row, u32 heads, u32 h0, u32 wl, u32 g, u32 t, u32 q_reg[9][4]) {
-    const mma::x_t* q0 = q + u64(row * heads + h0 + g) * 576ull;
-    const mma::x_t* q8 = q + u64(row * heads + h0 + g + 8u) * 576ull;
+    bool ok0 = h0 + g < heads, ok8 = h0 + g + 8u < heads;
+    const mma::x_t* q0 = ok0 ? (q + u64(row * heads + h0 + g) * 576ull) : nullptr;
+    const mma::x_t* q8 = ok8 ? (q + u64(row * heads + h0 + g + 8u) * 576ull) : nullptr;
 #pragma unroll
     for (u32 s = 0u; s < 9u; s++) {
         u32 k0 = (wl * 9u + s) * 16u + (t << 1);
-        q_reg[s][0] = attn_load_pack2<USE_BF16>(q0 + k0);
-        q_reg[s][1] = attn_load_pack2<USE_BF16>(q8 + k0);
-        q_reg[s][2] = attn_load_pack2<USE_BF16>(q0 + k0 + 8u);
-        q_reg[s][3] = attn_load_pack2<USE_BF16>(q8 + k0 + 8u);
+        q_reg[s][0] = ok0 ? attn_load_pack2<USE_BF16>(q0 + k0) : 0u;
+        q_reg[s][1] = ok8 ? attn_load_pack2<USE_BF16>(q8 + k0) : 0u;
+        q_reg[s][2] = ok0 ? attn_load_pack2<USE_BF16>(q0 + k0 + 8u) : 0u;
+        q_reg[s][3] = ok8 ? attn_load_pack2<USE_BF16>(q8 + k0 + 8u) : 0u;
     }
 }
 
@@ -353,12 +360,13 @@ static __device__ __forceinline__ bool mla_attend_init(
     u32 q_reg[9][4], float o[NT][4], mla_window& win) {
     constexpr u32 NH = 1u << HEAD_SHIFT;
     constexpr u32 OUT_STRIDE = OUT_W + 4u;
-    u32 split = blockIdx.x;
-    if (blockIdx.y / (a.heads >> HEAD_SHIFT) >= a.rows || split >= a.splits) return false;
+    u32 split = blockIdx.x, hgroups = (a.heads + NH - 1u) >> HEAD_SHIFT;
+    if (blockIdx.y / hgroups >= a.rows || split >= a.splits) return false;
     win = mla_window_for<5u, HEAD_SHIFT>(a, sm);
     if (win.p_begin >= win.p_end) {
+        u32 nh = (win.h0 + NH <= a.heads) ? NH : (a.heads - win.h0);
         attn_store_empty<OUT_W, OUT_STRIDE, NTH>(
-            a.part, a.sinks, a.has_sinks, win.row, a.heads, win.h0, NH, split, a.splits, threadIdx.x);
+            a.part, a.sinks, a.has_sinks, win.row, a.heads, win.h0, nh, split, a.splits, threadIdx.x);
         return false;
     }
     mla_load_q<USE_BF16>(a.q, win.row, a.heads, win.h0 + h_off, wl, g, t, q_reg);

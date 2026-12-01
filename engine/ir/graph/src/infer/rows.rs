@@ -23,7 +23,7 @@ fn positions(
     let last = x.rank() as u32 - 1;
     let placed = pos.placement == Placement::Replicated
         && match p {
-            Placement::Split { axis } | Placement::Group { axis, .. } => axis != last,
+            Placement::Split { axis, .. } | Placement::Group { axis, .. } => axis != last,
             Placement::Owned { axis } => axis == 0 && axis != last,
             _ => true,
         };
@@ -78,7 +78,7 @@ fn mrope_axes(
     let placed = pos.placement == Placement::Replicated
         && !matches!(
             p,
-            Placement::Split { axis } | Placement::Group { axis, .. } if axis == last
+            Placement::Split { axis, .. } | Placement::Group { axis, .. } if axis == last
         );
     need(placed, ErrorKind::Placement, || {
         format!("{p:?} rows cannot follow {:?} axes", pos.placement)
@@ -224,9 +224,7 @@ fn place(
             Placement::Replicated,
         ),
         Place::Gather => (
-            p == Placement::Split {
-                axis: x.rank() as u32 - 1,
-            },
+            matches!(p, Placement::Split { axis, .. } if axis == x.rank() as u32 - 1),
             "needs a split last axis",
             Placement::Replicated,
         ),
@@ -319,19 +317,22 @@ fn combine(
                 axis: a,
                 tp: t1,
                 outer: o1,
+                groups: g1,
             },
             Group {
                 axis: b,
                 tp: t2,
                 outer: o2,
+                groups: g2,
             },
-        ) if t1 == t2 && b + lead as u32 == a => match (o1, o2) {
+        ) if t1 == t2 && g1 == g2 && b + lead as u32 == a => match (o1, o2) {
             (Outer::Routed, Outer::Routed) => Ok(p),
             (Outer::Routed, Outer::Replicated) | (Outer::Replicated, Outer::Routed) if !sum => {
                 Ok(Group {
                     axis: a,
                     tp: t1,
                     outer: Outer::Routed,
+                    groups: g1,
                 })
             }
             (Outer::Replicated, Outer::Replicated) => Ok(p),
@@ -346,7 +347,7 @@ fn combine(
         }
         (_, Group { .. }) | (Group { .. }, _) => Err(clash()),
         (a, b) if shift(b, lead) == a && a != Partial => Ok(a),
-        (Split { axis }, Replicated) if (axis as usize) < lead => Ok(p),
+        (Split { axis, .. }, Replicated) if (axis as usize) < lead => Ok(p),
         _ => Err(clash()),
     }
 }
@@ -354,8 +355,9 @@ fn combine(
 /// An operand's split axis, counted in the row input's axes.
 pub(crate) fn shift(q: Placement, lead: usize) -> Placement {
     match q {
-        Placement::Split { axis } => Placement::Split {
+        Placement::Split { axis, groups } => Placement::Split {
             axis: axis + lead as u32,
+            groups,
         },
         q => q,
     }
@@ -439,7 +441,7 @@ fn blocks(dims: &[Dim], width: &DimExpr, block: u32) -> Result<bool, TypeError> 
 fn whole(p: Placement, last: u32, s: &Stage) -> Result<(), TypeError> {
     let ok = match p {
         Placement::Replicated => true,
-        Placement::Split { axis }
+        Placement::Split { axis, .. }
         | Placement::Owned { axis }
         | Placement::Group {
             axis,
