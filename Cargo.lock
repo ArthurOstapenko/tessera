@@ -1968,6 +1968,7 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-linear",
  "tessera-lower",
  "tessera-rocm-kernels",
  "tessera-run",
