@@ -2,6 +2,10 @@ name: Stickler cache
 description: >
   Caches the stickler binary release that lint.toml names, keyed by OS,
   architecture and version.
+outputs:
+  version:
+    description: The stickler version pinned in lint.toml.
+    value: ${{ steps.pin.outputs.version }}
 runs:
   using: composite
   steps:
