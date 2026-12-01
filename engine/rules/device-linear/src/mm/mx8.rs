@@ -592,9 +592,9 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
         let target = knob(tree, "fast_mm_mxfp8", "tall_target_groups", 192);
         let ks = mxfp8_tile_ks(site.m, site.n, site.k, 64, min_g, 64, target);
         let kind = if ks > 1 {
-            MmKind::Mxfp8TallSplit
+            MmKind::Mxfp8TallDbufSplit
         } else {
-            MmKind::Mxfp8Tall
+            MmKind::Mxfp8TallDbuf
         };
         if site.kind == kind && ks <= site.ks {
             return None;
@@ -652,4 +652,18 @@ pub(crate) fn propose_mm_mxfp8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(site.draft(epi))
 }
 
+pub(crate) fn propose_mxfp8_wide_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (mut site, epi) = match_cuda_site(tree, at, mxfp8_wide_site)?;
+    site.kind = site.kind.fallback_r64()?;
+    let code = epilogue::code(epi.mode);
+    if !site.kind.is_split()
+        && !site.kind.takes_bias2()
+        && (code == EPI_BIAS_ADD || has_bias2(epi.mode))
+    {
+        return None;
+    }
+    Some(site.draft(epi))
+}
+
 crate::cuda_rule!("fast_mm_mxfp8_wide", propose_mm_mxfp8_wide);
+crate::cuda_rule!("fast_mm_mxfp8_wide_fallback", propose_mxfp8_wide_fallback);

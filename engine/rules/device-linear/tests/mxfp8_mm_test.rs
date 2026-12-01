@@ -1,5 +1,8 @@
 //! Lowering and CUDA parity tests for small-batch MXFP8 matmul.
 
+mod common;
+
+use common::multi_linear_graph;
 use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -103,14 +106,20 @@ fn mxfp8_small_batch_smem() {
     let dev = Device::default().on(cuda).pinned(Pins::all(form));
     for (k, n, m, want, smem) in [
         (1024, 4096, 8, "tessera_mm_mxfp8_r8", 2 * 16 * 140 * 4),
-        (2048, 576, 8, "tessera_mm_mxfp8_r8_sk", 2 * 16 * 140 * 4 + 4),
+        (
+            2048,
+            576,
+            8,
+            "tessera_mm_mxfp8_r8_sk",
+            2 * 16 * 140 * 4 + 16,
+        ),
         (1024, 4096, 16, "tessera_mm_mxfp8_r16", 2 * 16 * 140 * 4),
         (
             2048,
             576,
             16,
             "tessera_mm_mxfp8_r16_sk",
-            2 * 16 * 140 * 4 + 4,
+            2 * 16 * 140 * 4 + 16,
         ),
     ] {
         let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
@@ -142,6 +151,22 @@ fn cuda_mxfp8_mm_parity() {
     let platform = open(probe, &settings).unwrap().platform();
     let mut rng = Noise(0xC0DA_8F08);
     let form = named("mxfp8").unwrap();
+    let has_mx8 = platform.mxfp8_tile().is_some();
+    let r64 = if has_mx8 {
+        "tessera_mm_mxfp8_r64_dbuf"
+    } else {
+        "tessera_mm_mxfp8_r64"
+    };
+    let r64_sk = if has_mx8 {
+        "tessera_mm_mxfp8_r64_dbuf_sk"
+    } else {
+        "tessera_mm_mxfp8_r64_sk"
+    };
+    let r64_sk_wide = if has_mx8 {
+        "tessera_mm_mxfp8_r64_dbuf_sk:wide"
+    } else {
+        "tessera_mm_mxfp8_r64_sk:wide"
+    };
     let cases: &[(u64, u64, u64, u8, bool, bool, &str)] = &[
         (1024, 4096, 5, 0, false, false, "tessera_mm_mxfp8_r8"),
         (1024, 4096, 8, 1, true, true, "tessera_mm_mxfp8_r8"),
@@ -160,9 +185,9 @@ fn cuda_mxfp8_mm_parity() {
         (2304, 3072, 8, 1, true, true, "tessera_mm_mxfp8_r8"),
         (2304, 512, 12, 0, true, true, "tessera_mm_mxfp8_r16_sk"),
         (2304, 3072, 24, 0, false, false, "tessera_mm_mxfp8_r32"),
-        (4608, 64, 48, 0, true, false, "tessera_mm_mxfp8_r64_sk"),
-        (768, 10240, 48, 0, true, true, "tessera_mm_mxfp8_r64"),
-        (768, 10240, 37, 1, false, false, "tessera_mm_mxfp8_r64"),
+        (4608, 64, 48, 0, true, false, r64_sk),
+        (768, 10240, 48, 0, true, true, r64),
+        (768, 10240, 37, 1, false, false, r64),
         (2304, 10256, 32, 0, false, false, "tessera_mm_mxfp8_r32"),
         (2304, 3072, 129, 0, false, false, "tessera_mm_mxfp8_prep"),
         (768, 512, 129, 0, true, true, "tessera_mm_mxfp8_prep"),
@@ -176,15 +201,7 @@ fn cuda_mxfp8_mm_parity() {
             false,
             "tessera_mm_mxfp8_r16_sk:wide",
         ),
-        (
-            2304,
-            3072,
-            32,
-            0,
-            true,
-            false,
-            "tessera_mm_mxfp8_r64_sk:wide",
-        ),
+        (2304, 3072, 32, 0, true, false, r64_sk_wide),
         (4608, 64, 48, 0, true, false, "tessera_mm_mxfp8_r16_sk:wide"),
         (4608, 64, 32, 0, true, true, "tessera_mm_mxfp8_r16_sk:wide"),
         (
@@ -214,9 +231,19 @@ fn cuda_mxfp8_mm_parity() {
         } else if want_entry == "tessera_mm_mxfp8_prep" {
             dev = dev.favoring("fast_mm_mx8");
         } else if wide {
-            dev = dev.favoring("fast_mm_mxfp8_wide");
+            let rule = if !has_mx8 && want_entry.starts_with("tessera_mm_mxfp8_r64") {
+                "fast_mm_mxfp8_wide_fallback"
+            } else {
+                "fast_mm_mxfp8_wide"
+            };
+            dev = dev.favoring(rule);
         } else {
-            dev = dev.favoring("fast_mm");
+            let rule = if !has_mx8 && want_entry.starts_with("tessera_mm_mxfp8_r64") {
+                "fast_mm_r64_fallback"
+            } else {
+                "fast_mm"
+            };
+            dev = dev.favoring(rule);
         }
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
@@ -448,44 +475,7 @@ fn cuda_mxfp8_mx8_k2304() {
 fn cuda_mxfp8_multi_k2304() {
     let rows = [Dim::bounded(Rows, 64)];
     let (m, n, k) = (8u64, 512u64, 2304u64);
-    let mut g = linear(&rows, k, n);
-    let mat0_id = g.entries[0].outputs[0].node;
-    let mat0 = g.nodes[mat0_id.0 as usize].clone();
-    let x_in = mat0.args[0];
-    let w0_ty = g.nodes[mat0.args[1].0 as usize].ty.clone();
-    let mut mats = vec![mat0_id];
-    for idx in 1..3u32 {
-        let mut w_spec = g.weights[0].clone();
-        w_spec.path.push(tessera_graph::PathSeg::Index(idx));
-        g.weights.push(w_spec);
-        let w_id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            op: Op::Weight(idx),
-            args: vec![],
-            ty: w0_ty.clone(),
-            numerics: None,
-        });
-        let m_id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            args: vec![x_in, w_id],
-            ..mat0.clone()
-        });
-        mats.push(m_id);
-    }
-    let out_tmpl = g.entries[0].outputs[0].clone();
-    g.entries[0].outputs.clear();
-    for m_id in mats {
-        let s_id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            op: Op::Row(Row(vec![Stage::Scale(1.0)])),
-            args: vec![m_id],
-            ty: mat0.ty.clone(),
-            numerics: None,
-        });
-        let mut out = out_tmpl.clone();
-        out.node = s_id;
-        g.entries[0].outputs.push(out);
-    }
+    let g = multi_linear_graph(&rows, k, n, 3);
 
     let form = named("mxfp8").unwrap();
     let cuda = Platform {
@@ -600,8 +590,8 @@ fn mxfp8_wide_sm_split() {
     const R8_SK: &str = "tessera_mm_mxfp8_r8_sk";
     const R16: &str = "tessera_mm_mxfp8_r16";
     const R16_SK: &str = "tessera_mm_mxfp8_r16_sk";
-    const R64: &str = "tessera_mm_mxfp8_r64";
-    const R64_SK: &str = "tessera_mm_mxfp8_r64_sk";
+    const R64: &str = "tessera_mm_mxfp8_r64_dbuf";
+    const R64_SK: &str = "tessera_mm_mxfp8_r64_dbuf_sk";
     for (m, n, k, spark_want, wide_want) in [
         (8, 3072, 2304, (R8, 192), (R8_SK, 576)),
         (8, 2304, 3072, (R8, 144), (R8_SK, 576)),

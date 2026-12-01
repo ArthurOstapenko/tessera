@@ -343,6 +343,12 @@ union alignas(16) fg_mx64_smem {
     } s512;
 };
 
+struct alignas(16) fg_mx64_dbuf_smem {
+    u32 sw[2][64][68];
+    u32 sx[2][64][36];
+    u32 sxs[2][64];
+};
+
 static __device__ __forceinline__ void fg_mx64_load_sw(
     u32 (*sw_buf)[36], const u8* w, u32 n, u32 n0, u64 row_bytes, u64 w_total,
     u32 st, u32 tid, u32 wr_row, u32 wr_col) {
@@ -358,6 +364,37 @@ static __device__ __forceinline__ void fg_mx64_load_sw(
         u64 aligned = (u64(n0 + tid) * row_bytes + st_off) & ~15ull;
         if (ok && aligned + 144ull > w_total) matmul::cp8(&sw_buf[tid][32u], w + aligned + 128u, true);
         else matmul::cp16(&sw_buf[tid][32u], w + aligned + 128u, ok);
+    }
+    matmul::cp_commit();
+}
+
+static __device__ __forceinline__ void fg_mx64_cp16_ca(void* dst, const void* src, bool ok) {
+    u32 a = static_cast<u32>(__cvta_generic_to_shared(dst));
+    u32 bytes = ok ? 16u : 0u;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(a), "l"(src), "r"(bytes) : "memory");
+}
+
+static __device__ __forceinline__ void fg_mx64_load_sw256(
+    u32 (*sw_buf)[68], const u8* w, u32 n, u32 n0, u64 row_bytes, u32 ch, u32 tid) {
+    u32 wr_row = tid >> 4u, wr_col = tid & 15u;
+    u64 w_total = u64(n) * row_bytes, ch_off = u64(ch) * 264ull;
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        u32 nr = wr_row + (i << 4u);
+        bool ok = n0 + nr < n;
+        u64 aligned = (u64(n0 + nr) * row_bytes + ch_off) & ~15ull;
+        fg_mx64_cp16_ca(&sw_buf[nr][wr_col << 2u],
+                        ok ? (w + aligned + (u64(wr_col) << 4u)) : w, ok);
+    }
+    if (tid < 64u) {
+        bool ok = n0 + tid < n;
+        u64 aligned = (u64(n0 + tid) * row_bytes + ch_off) & ~15ull;
+        if (ok && aligned + 272ull > w_total) {
+            matmul::cp8(&sw_buf[tid][64u], w + aligned + 256u, true);
+        } else {
+            fg_mx64_cp16_ca(&sw_buf[tid][64u], ok ? (w + aligned + 256u) : w, ok);
+        }
     }
     matmul::cp_commit();
 }
@@ -387,6 +424,32 @@ static __device__ __forceinline__ void fg_mx64_quant_x(
             if (sub == 0u) reinterpret_cast<u8*>(&sxs[r])[qb] = 0u;
         }
     }
+}
+
+static __device__ __forceinline__ void fg_mx64_quant_dbuf(
+    u32 (*sx)[36], u32* sxs, const mma::x_t* x, u32 m, u32 k, u32 r0, u32 k_st, u32 tid) {
+    u32 xr = tid >> 5u, qb = (tid >> 3u) & 3u, sub = tid & 7u;
+    u32 xcol = (qb << 3u) + sub, k_col = k_st + (xcol << 2u);
+    auto quant_half = [&](u32 base_dr) {
+#pragma unroll
+        for (u32 dr = 0u; dr < 32u; dr += 8u) {
+            u32 r = base_dr + dr + xr;
+            float4 v = (r0 + r < m) ? mma::load_x4(x + u64(r0 + r) * k + k_col)
+                                    : make_float4(0.f, 0.f, 0.f, 0.f);
+            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4u));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2u));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u));
+            float inv;
+            u32 e = mma::mx_scale(amax, inv);
+            u16 p0 = mma::f2_e4m3x2(v.x * inv, v.y * inv);
+            u16 p1 = mma::f2_e4m3x2(v.z * inv, v.w * inv);
+            sx[r][xcol] = u32(p0) | (u32(p1) << 16u);
+            if (sub == 0u) reinterpret_cast<u8*>(&sxs[r])[qb] = u8(e);
+        }
+    };
+    quant_half(0u);
+    if (r0 + 32u < m) quant_half(32u);
 }
 #else
 struct alignas(16) fg_mx64_smem {

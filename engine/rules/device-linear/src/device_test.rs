@@ -169,6 +169,8 @@ fn linear_mm_entries() {
         "FG_MX_R_DEF(tessera_mm_mxfp8_r16,",
         "FG_MX_DEF(tessera_mm_mxfp8_r64,",
         "FG_MX_SK_DEF(tessera_mm_mxfp8_r64_sk,",
+        "FG_MX_DBUF_DEF(tessera_mm_mxfp8_r64_dbuf,",
+        "FG_MX_DBUF_SK_DEF(tessera_mm_mxfp8_r64_dbuf_sk,",
     ] {
         assert!(cuda.contains(entry), "missing {entry}");
     }
@@ -248,19 +250,19 @@ fn fast_mm_selection() {
     );
     assert_eq!(
         mm_entry(&linear(&rows, 12288, 6144), 40, "mxfp8"),
-        Some(("fast_mm_mxfp8_sk", "tessera_mm_mxfp8_r64_sk", 2))
+        Some(("fast_mm_mxfp8_sk", "tessera_mm_mxfp8_r64_dbuf_sk", 2))
     );
     assert_eq!(
         mm_entry(&linear(&rows, 6144, 576), 72, "mxfp8"),
-        Some(("fast_mm_mxfp8_sk", "tessera_mm_mxfp8_r64_sk", 2))
+        Some(("fast_mm_mxfp8_sk", "tessera_mm_mxfp8_r64_dbuf_sk", 2))
     );
     assert_eq!(
         mm_entry(&linear(&rows, 2048, 4096), 256, "mxfp8"),
-        Some(("fast_mm_mxfp8", "tessera_mm_mxfp8_r64", 2))
+        Some(("fast_mm_mxfp8", "tessera_mm_mxfp8_r64_dbuf", 2))
     );
     for (splits, rows_n, kind, entry) in [
-        (2, 256, "fast_mm_mxfp8_sk", "tessera_mm_mxfp8_r64_sk"),
-        (1, 40, "fast_mm_mxfp8", "tessera_mm_mxfp8_r64"),
+        (2, 256, "fast_mm_mxfp8_sk", "tessera_mm_mxfp8_r64_dbuf_sk"),
+        (1, 40, "fast_mm_mxfp8", "tessera_mm_mxfp8_r64_dbuf"),
     ] {
         let mut set = Knobs::default();
         set.parse(&format!("fast_mm_mxfp8_sk:splits={splits}"))
@@ -275,7 +277,13 @@ fn fast_mm_selection() {
     for (k, n, rows_n, kind, entry) in [
         (256, 64, 8, "fast_mm_mxfp8", "tessera_mm_mxfp8_r8"),
         (2304, 512, 8, "fast_mm_mxfp8_sk", "tessera_mm_mxfp8_r8_sk"),
-        (2304, 3072, 256, "fast_mm_mxfp8", "tessera_mm_mxfp8_r64"),
+        (
+            2304,
+            3072,
+            256,
+            "fast_mm_mxfp8",
+            "tessera_mm_mxfp8_r64_dbuf",
+        ),
     ] {
         assert_eq!(
             mm_entry(&linear(&rows, k, n), rows_n, "mxfp8"),
@@ -468,8 +476,15 @@ fn fast_mm_loads() {
         (6144, 576, 16, "mxfp8", "tessera_mm_mxfp8_r16_sk", true),
         (12288, 6144, 24, "mxfp8", "tessera_mm_mxfp8_r32", true),
         (6144, 576, 24, "mxfp8", "tessera_mm_mxfp8_r32_sk", true),
-        (2048, 4096, 256, "mxfp8", "tessera_mm_mxfp8_r64", true),
-        (12288, 6144, 40, "mxfp8", "tessera_mm_mxfp8_r64_sk", true),
+        (2048, 4096, 256, "mxfp8", "tessera_mm_mxfp8_r64_dbuf", true),
+        (
+            12288,
+            6144,
+            40,
+            "mxfp8",
+            "tessera_mm_mxfp8_r64_dbuf_sk",
+            true,
+        ),
         (4096, 6144, 4, "int4_g32", "tessera_mm_int4_r8", false),
         (4096, 512, 8, "int4_g32", "tessera_mm_int4_r8_sk", false),
         (4096, 6144, 12, "int4_g32", "tessera_mm_int4_r16", false),

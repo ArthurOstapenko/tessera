@@ -32,6 +32,7 @@ use tessera_lower::{
         self.k,
         self.ks,
         self.tier,
+        self.dbuf,
         self.x_bf16,
         self.y_bf16,
         self.min_blocks,
@@ -46,6 +47,7 @@ struct FastMmMulti {
     k: usize,
     ks: usize,
     tier: u8,
+    dbuf: bool,
     x_bf16: bool,
     y_bf16: bool,
     min_blocks: Option<u32>,
@@ -58,33 +60,38 @@ impl FastMmMulti {
     }
 
     fn entry(self) -> &'static str {
-        match (self.tier, self.count, self.ks > 1) {
-            (0, 2, false) => "tessera_mm_mxfp8_r8_m2",
-            (0, 3, false) => "tessera_mm_mxfp8_r8_m3",
-            (1, 2, false) => "tessera_mm_mxfp8_r16_m2",
-            (1, 3, false) => "tessera_mm_mxfp8_r16_m3",
-            (2, 2, false) => "tessera_mm_mxfp8_r32_m2",
-            (2, 3, false) => "tessera_mm_mxfp8_r32_m3",
-            (3, 2, false) => "tessera_mm_mxfp8_r64_m2",
-            (3, 3, false) => "tessera_mm_mxfp8_r64_m3",
-            (4, 2, false) => "tessera_mm_mxfp8_r64_mx8_m2",
-            (4, 3, false) => "tessera_mm_mxfp8_r64_mx8_m3",
-            (0, 2, true) => "tessera_mm_mxfp8_r8_m2_sk",
-            (0, 3, true) => "tessera_mm_mxfp8_r8_m3_sk",
-            (1, 2, true) => "tessera_mm_mxfp8_r16_m2_sk",
-            (1, 3, true) => "tessera_mm_mxfp8_r16_m3_sk",
-            (2, 2, true) => "tessera_mm_mxfp8_r32_m2_sk",
-            (2, 3, true) => "tessera_mm_mxfp8_r32_m3_sk",
-            (3, 2, true) => "tessera_mm_mxfp8_r64_m2_sk",
-            (3, 3, true) => "tessera_mm_mxfp8_r64_m3_sk",
-            (4, 2, true) => "tessera_mm_mxfp8_r64_mx8_m2_sk",
-            (4, 3, true) => "tessera_mm_mxfp8_r64_mx8_m3_sk",
+        match (self.tier, self.dbuf, self.count, self.ks > 1) {
+            (0, _, 2, false) => "tessera_mm_mxfp8_r8_m2",
+            (0, _, 3, false) => "tessera_mm_mxfp8_r8_m3",
+            (1, _, 2, false) => "tessera_mm_mxfp8_r16_m2",
+            (1, _, 3, false) => "tessera_mm_mxfp8_r16_m3",
+            (2, _, 2, false) => "tessera_mm_mxfp8_r32_m2",
+            (2, _, 3, false) => "tessera_mm_mxfp8_r32_m3",
+            (3, false, 2, false) => "tessera_mm_mxfp8_r64_m2",
+            (3, false, 3, false) => "tessera_mm_mxfp8_r64_m3",
+            (3, true, 2, false) => "tessera_mm_mxfp8_r64_dbuf_m2",
+            (3, true, 3, false) => "tessera_mm_mxfp8_r64_dbuf_m3",
+            (4, _, 2, false) => "tessera_mm_mxfp8_r64_mx8_m2",
+            (4, _, 3, false) => "tessera_mm_mxfp8_r64_mx8_m3",
+            (0, _, 2, true) => "tessera_mm_mxfp8_r8_m2_sk",
+            (0, _, 3, true) => "tessera_mm_mxfp8_r8_m3_sk",
+            (1, _, 2, true) => "tessera_mm_mxfp8_r16_m2_sk",
+            (1, _, 3, true) => "tessera_mm_mxfp8_r16_m3_sk",
+            (2, _, 2, true) => "tessera_mm_mxfp8_r32_m2_sk",
+            (2, _, 3, true) => "tessera_mm_mxfp8_r32_m3_sk",
+            (3, false, 2, true) => "tessera_mm_mxfp8_r64_m2_sk",
+            (3, false, 3, true) => "tessera_mm_mxfp8_r64_m3_sk",
+            (3, true, 2, true) => "tessera_mm_mxfp8_r64_dbuf_m2_sk",
+            (3, true, 3, true) => "tessera_mm_mxfp8_r64_dbuf_m3_sk",
+            (4, _, 2, true) => "tessera_mm_mxfp8_r64_mx8_m2_sk",
+            (4, _, 3, true) => "tessera_mm_mxfp8_r64_mx8_m3_sk",
             _ => unreachable!("multi supports 2 or 3 outputs"),
         }
     }
 }
 
 fn multi_needs(k: &FastMmMulti) -> Needs {
+    let split_pad = if k.ks > 1 { 16 } else { 0 };
     if k.tier == 4 {
         return Needs {
             dynamic_shared: MX8_R64_SMEM,
@@ -92,15 +99,24 @@ fn multi_needs(k: &FastMmMulti) -> Needs {
             ..needs(Backend::Cuda, 0, 256)
         };
     }
-    let (smem, threads) = if k.tier == 3 {
-        ((64 * 140 + 64 * 36 + 64) * 4 + 4, 256)
-    } else {
-        let mult = if k.k.is_multiple_of(512) { 2 } else { 1 };
-        (mult * 16 * 140 * 4 + 4, 128)
-    };
+    if k.tier == 3 {
+        if k.dbuf {
+            return Needs {
+                bf16_tile: true,
+                mxfp8_tile: true,
+                dynamic_shared: super::MX64_DBUF_SMEM,
+                ..needs(Backend::Cuda, split_pad, 256)
+            };
+        }
+        return Needs {
+            bf16_tile: true,
+            ..needs(Backend::Cuda, super::MX64_SMEM + split_pad, 256)
+        };
+    }
+    let mult = if k.k.is_multiple_of(512) { 2 } else { 1 };
     Needs {
         bf16_tile: true,
-        ..needs(Backend::Cuda, smem, threads)
+        ..needs(Backend::Cuda, mult * 16 * 140 * 4 + split_pad, 128)
     }
 }
 
@@ -140,15 +156,17 @@ fn multi_source(k: &FastMmMulti) -> Source {
             ),
         );
     }
-    let def = match (k.tier, k.ks > 1) {
-        (0, false) => "MM_MX_R8_BLK",
-        (1, false) => "MM_MX_R16_BLK",
-        (2, false) => "MM_MX_R32_BLK",
-        (_, false) => "MM_MX_R64_BLK",
-        (0, true) => "MM_MX_R8_SK_BLK",
-        (1, true) => "MM_MX_R16_SK_BLK",
-        (2, true) => "MM_MX_R32_SK_BLK",
-        (_, true) => "MM_MX_R64_SK_BLK",
+    let def = match (k.tier, k.dbuf, k.ks > 1) {
+        (0, _, false) => "MM_MX_R8_BLK",
+        (1, _, false) => "MM_MX_R16_BLK",
+        (2, _, false) => "MM_MX_R32_BLK",
+        (_, true, false) => "MM_MX_R64_DBUF_BLK",
+        (_, false, false) => "MM_MX_R64_BLK",
+        (0, _, true) => "MM_MX_R8_SK_BLK",
+        (1, _, true) => "MM_MX_R16_SK_BLK",
+        (2, _, true) => "MM_MX_R32_SK_BLK",
+        (_, true, true) => "MM_MX_R64_DBUF_SK_BLK",
+        (_, false, true) => "MM_MX_R64_SK_BLK",
     };
     let mut defs = io_defs(
         k.min_blocks.map(|v| (def, v as usize)),
@@ -198,12 +216,19 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
         load.trip.fp8_flops = (2 * 64 * 64 * 512 / 256) as f64;
         load.trip.loads = 10.25;
         load.trip.width = 16.0;
-    } else if k.tier == 3 {
+    } else if k.tier == 3 && k.dbuf {
         load.trip.held = 80.0;
         load.trip.bf16_flops = (2 * 64 * 64 * 256 / 256) as f64;
         load.trip.loads = 20.25;
         load.trip.width = 16.0;
         load.trip.e4m3 = 128.0;
+    } else if k.tier == 3 {
+        load.trip.held = 80.0;
+        load.trip.bf16_flops = (2 * 64 * 64 * 256 / 256) as f64;
+        load.trip.loads = 20.25;
+        load.trip.width = 16.0;
+        load.trip.float = 128.0;
+        load.trip.e4m3 = 256.0;
     } else {
         let rows = match k.tier {
             0 => 8,
@@ -332,7 +357,7 @@ fn finish_multi_draft(
     draft
 }
 
-pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>> {
     let (first, group, total_nb) = find_multi_group(tree, at, 2, 256)?;
     let take = group.len();
     let all_n64 = group.iter().all(|&(_, _, n)| n.is_multiple_of(64));
@@ -347,6 +372,9 @@ pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         return None;
     };
+    if !r64_dbuf && tier != 3 {
+        return None;
+    }
     let min_blocks = tree
         .knobs
         .get(
@@ -401,12 +429,21 @@ pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k: first.k,
         ks,
         tier,
+        dbuf: tier == 3 && r64_dbuf,
         x_bf16: first.x_bf16,
         y_bf16: false,
         min_blocks,
         form: first.form,
     };
     Some(vec![finish_multi_draft(kernel, reads, &group, total_nb)])
+}
+
+pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    propose_mm_multi_for(tree, at, true)
+}
+
+pub(super) fn propose_mm_multi_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    propose_mm_multi_for(tree, at, false)
 }
 
 pub(super) fn propose_mm_multi_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -446,6 +483,7 @@ pub(super) fn propose_mm_multi_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k: first.k,
         ks,
         tier: 4,
+        dbuf: false,
         x_bf16: first.x_bf16,
         y_bf16: false,
         min_blocks: None,

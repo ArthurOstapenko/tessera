@@ -1,18 +1,21 @@
 //! Streaming BF16 and MXFP8 Tensor-Core small-batch matmul rule.
 
-use crate::epi::{has_bias2, has_other, r64_ks, rocm_o_bf16};
+use crate::epi::{has_bias2, has_other, r64_ks};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_device::epilogue::{self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH};
 use tessera_linear::io::{
-    RocmSource, epi_accepts, pick_divisor, push_epi_reads, rocm_needs, weight_x_accepts, x_accepts,
+    RocmSource, epi_accepts, pick_divisor, push_epi_reads, weight_x_accepts, x_accepts,
 };
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_cuda_site, match_mm_site};
 mod multi;
 mod mx8;
 mod norm;
+mod reduce;
 
 pub(crate) use mx8::propose_mm_mx8;
 use mx8::{MxIo, Mxfp8Reduce};
+use reduce::FastMmReduce;
+pub use reduce::mm_draft;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
@@ -21,6 +24,8 @@ const LINEAR: &str = include_str!("linear.cu");
 const BF16: &str = include_str!("bf16.cu");
 const INT4: &str = include_str!("int4.cu");
 const MX8: &str = include_str!("mx8.cu");
+pub(super) const MX64_SMEM: usize = (64 * 140 + 64 * 36 + 64) * 4;
+pub(super) const MX64_DBUF_SMEM: usize = (2 * 64 * 68 + 2 * 64 * 36 + 2 * 64) * 4;
 
 tessera_device::device_module!(pub(crate) linear_source, linear_source_with = Cuda("linear.kernel", LINEAR, crate::LOCAL));
 tessera_device::device_module!(pub(crate) bf16_source, bf16_source_with = Cuda("bf16_mm.kernel", BF16, crate::LOCAL));
@@ -46,6 +51,8 @@ pub(super) enum MmKind {
     Mxfp8MidSplit,
     Mxfp8Tall,
     Mxfp8TallSplit,
+    Mxfp8TallDbuf,
+    Mxfp8TallDbufSplit,
     Int4,
     Int4Split,
     Int4Wide,
@@ -61,13 +68,16 @@ impl MmKind {
                 "fast_mm_bf16"
             }
             MmKind::Bf16SplitK | MmKind::Bf16TallSplit => "fast_mm_bf16_sk",
-            MmKind::Mxfp8 | MmKind::Mxfp8Wide | MmKind::Mxfp8Mid | MmKind::Mxfp8Tall => {
-                "fast_mm_mxfp8"
-            }
+            MmKind::Mxfp8
+            | MmKind::Mxfp8Wide
+            | MmKind::Mxfp8Mid
+            | MmKind::Mxfp8Tall
+            | MmKind::Mxfp8TallDbuf => "fast_mm_mxfp8",
             MmKind::Mxfp8Split
             | MmKind::Mxfp8WideSplit
             | MmKind::Mxfp8MidSplit
-            | MmKind::Mxfp8TallSplit => "fast_mm_mxfp8_sk",
+            | MmKind::Mxfp8TallSplit
+            | MmKind::Mxfp8TallDbufSplit => "fast_mm_mxfp8_sk",
             MmKind::Int4 | MmKind::Int4Wide | MmKind::Int4Tall => "fast_mm_int4",
             MmKind::Int4Split | MmKind::Int4WideSplit | MmKind::Int4TallSplit => "fast_mm_int4_sk",
         }
@@ -89,6 +99,8 @@ impl MmKind {
             MmKind::Mxfp8MidSplit => "tessera_mm_mxfp8_r32_sk",
             MmKind::Mxfp8Tall => "tessera_mm_mxfp8_r64",
             MmKind::Mxfp8TallSplit => "tessera_mm_mxfp8_r64_sk",
+            MmKind::Mxfp8TallDbuf => "tessera_mm_mxfp8_r64_dbuf",
+            MmKind::Mxfp8TallDbufSplit => "tessera_mm_mxfp8_r64_dbuf_sk",
             MmKind::Int4 => "tessera_mm_int4_r8",
             MmKind::Int4Split => "tessera_mm_int4_r8_sk",
             MmKind::Int4Wide => "tessera_mm_int4_r16",
@@ -140,6 +152,8 @@ impl MmKind {
             | MmKind::Bf16Wide
             | MmKind::Mxfp8Tall
             | MmKind::Mxfp8TallSplit
+            | MmKind::Mxfp8TallDbuf
+            | MmKind::Mxfp8TallDbufSplit
             | MmKind::Int4Tall
             | MmKind::Int4TallSplit => 256,
             _ => 128,
@@ -155,12 +169,33 @@ impl MmKind {
             MmKind::Bf16Tall | MmKind::Bf16TallSplit => (2 * (64 + 64) * 32) * 4,
             MmKind::Bf16Wide => (2 * (128 + 64) * 32) * 4,
             MmKind::Mxfp8 | MmKind::Mxfp8Wide | MmKind::Mxfp8Mid => mx,
-            MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Mxfp8MidSplit => mx + 4,
-            MmKind::Mxfp8Tall | MmKind::Mxfp8TallSplit => (64 * 140 + 64 * 36 + 64) * 4,
+            MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Mxfp8MidSplit => mx + 16,
+            MmKind::Mxfp8Tall => MX64_SMEM,
+            MmKind::Mxfp8TallSplit => MX64_SMEM + 16,
+            MmKind::Mxfp8TallDbuf | MmKind::Mxfp8TallDbufSplit => 0,
             MmKind::Int4 | MmKind::Int4Split | MmKind::Int4Wide | MmKind::Int4WideSplit => {
                 16 * 76 * 4
             }
             MmKind::Int4Tall | MmKind::Int4TallSplit => (128 * 36 + 2 * 64 * 32) * 4,
+        }
+    }
+
+    fn dynamic_smem(self) -> usize {
+        match self {
+            MmKind::Mxfp8TallDbuf | MmKind::Mxfp8TallDbufSplit => MX64_DBUF_SMEM,
+            _ => 0,
+        }
+    }
+
+    fn needs_mxfp8_tile(self) -> bool {
+        matches!(self, MmKind::Mxfp8TallDbuf | MmKind::Mxfp8TallDbufSplit)
+    }
+
+    pub(super) fn fallback_r64(self) -> Option<Self> {
+        match self {
+            MmKind::Mxfp8TallDbuf => Some(MmKind::Mxfp8Tall),
+            MmKind::Mxfp8TallDbufSplit => Some(MmKind::Mxfp8TallSplit),
+            _ => None,
         }
     }
 
@@ -181,8 +216,12 @@ impl MmKind {
             MmKind::Mxfp8Mid => (n / 16, m.div_ceil(32)),
             MmKind::Mxfp8MidSplit => ((n / 16) * ks, m.div_ceil(32)),
             MmKind::Bf16Wide => (n.div_ceil(128), m.div_ceil(64)),
-            MmKind::Bf16Tall | MmKind::Mxfp8Tall => (n.div_ceil(64), m.div_ceil(64)),
-            MmKind::Bf16TallSplit | MmKind::Mxfp8TallSplit => (n.div_ceil(64) * ks, m.div_ceil(64)),
+            MmKind::Bf16Tall | MmKind::Mxfp8Tall | MmKind::Mxfp8TallDbuf => {
+                (n.div_ceil(64), m.div_ceil(64))
+            }
+            MmKind::Bf16TallSplit | MmKind::Mxfp8TallSplit | MmKind::Mxfp8TallDbufSplit => {
+                (n.div_ceil(64) * ks, m.div_ceil(64))
+            }
             MmKind::Mxfp8 | MmKind::Int4 => (n / 16, 1),
             MmKind::Mxfp8Split | MmKind::Int4Split => ((n / 16) * ks, 1),
             MmKind::Int4Tall => (n.div_ceil(128), m.div_ceil(64)),
@@ -208,7 +247,9 @@ impl MmKind {
             | MmKind::Mxfp8Mid
             | MmKind::Mxfp8MidSplit
             | MmKind::Mxfp8Tall
-            | MmKind::Mxfp8TallSplit => 256.0,
+            | MmKind::Mxfp8TallSplit
+            | MmKind::Mxfp8TallDbuf
+            | MmKind::Mxfp8TallDbufSplit => 256.0,
         }
     }
 
@@ -223,8 +264,10 @@ impl MmKind {
             MmKind::Mxfp8WideSplit | MmKind::Mxfp8MidSplit => {
                 ("fast_mm_mxfp8_sk", "wide_min_blocks")
             }
-            MmKind::Mxfp8Tall => ("fast_mm_mxfp8", "tall_min_blocks"),
-            MmKind::Mxfp8TallSplit => ("fast_mm_mxfp8_sk", "tall_min_blocks"),
+            MmKind::Mxfp8Tall | MmKind::Mxfp8TallDbuf => ("fast_mm_mxfp8", "tall_min_blocks"),
+            MmKind::Mxfp8TallSplit | MmKind::Mxfp8TallDbufSplit => {
+                ("fast_mm_mxfp8_sk", "tall_min_blocks")
+            }
             MmKind::Bf16Tall
             | MmKind::Bf16TallSplit
             | MmKind::Bf16Wide
@@ -246,6 +289,7 @@ impl MmKind {
                 | MmKind::Mxfp8WideSplit
                 | MmKind::Mxfp8MidSplit
                 | MmKind::Mxfp8TallSplit
+                | MmKind::Mxfp8TallDbufSplit
                 | MmKind::Int4Split
                 | MmKind::Int4WideSplit
                 | MmKind::Int4TallSplit
@@ -303,6 +347,8 @@ fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
         MmKind::Mxfp8MidSplit => "MM_MX_R32_SK_BLK",
         MmKind::Mxfp8Tall => "MM_MX_R64_BLK",
         MmKind::Mxfp8TallSplit => "MM_MX_R64_SK_BLK",
+        MmKind::Mxfp8TallDbuf => "MM_MX_R64_DBUF_BLK",
+        MmKind::Mxfp8TallDbufSplit => "MM_MX_R64_DBUF_SK_BLK",
         _ => return None,
     })
 }
@@ -381,6 +427,8 @@ fn mm_emits(k: &FastMm, form: &dyn Stored) -> bool {
 fn mm_needs(k: &FastMm) -> Needs {
     Needs {
         bf16_tile: true,
+        mxfp8_tile: k.kind.needs_mxfp8_tile(),
+        dynamic_shared: k.kind.dynamic_smem(),
         ..needs(
             Backend::Cuda,
             k.kind.smem(k.x_bf16, k.k.is_multiple_of(512)),
@@ -442,6 +490,14 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
             load.trip.bf16_flops = (2 * 64 * 64 * 256 / 256) as f64;
             load.trip.loads = 20.25;
             load.trip.width = 16.0;
+            load.trip.float = 128.0;
+            load.trip.e4m3 = 256.0;
+        }
+        MmKind::Mxfp8TallDbuf | MmKind::Mxfp8TallDbufSplit => {
+            load.trip.held = 80.0;
+            load.trip.bf16_flops = (2 * 64 * 64 * 256 / 256) as f64;
+            load.trip.loads = 20.25;
+            load.trip.width = 16.0;
             load.trip.e4m3 = 128.0;
         }
         MmKind::Int4 | MmKind::Int4Split => {
@@ -494,150 +550,6 @@ fn mm_launches(k: &FastMm, step: &Step) -> Vec<Launch> {
         args.push(step.out_at(2));
     }
     vec![Launch { args, shape }]
-}
-
-/// Deterministic split-K reduction and matmul epilogue.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = if self.rocm.is_some() { "rocm_mm_reduce" } else { "fast_mm_reduce" },
-    sizes = [self.m, self.n, self.ks],
-    work = self.m * self.n * self.ks,
-    accepts = mm_red_accepts,
-    emits = mm_red_emits,
-    needs = mm_red_needs(self.rocm.is_some()),
-    order = Order::PerConfig,
-    source = if let Some(src) = self.rocm.0 {
-        tessera_lower::Source::rocm(src, "rocm_mm_reduce")
-    } else {
-        linear_source_with(
-            "tessera_mm_reduce",
-            io_defs(
-                self.min_blocks.map(|v| ("MM_RED_BLK", v as usize)),
-                false,
-                self.y_bf16,
-                self.o_bf16,
-            ),
-        )
-    },
-    launches = mm_red_launches,
-    load = mm_red_load,
-    load_key = tessera_lower::load_key((
-        self.m,
-        self.n,
-        self.ks,
-        self.mode,
-        self.rocm.is_some(),
-        self.min_blocks,
-        self.y_bf16,
-        self.o_bf16,
-    )),
-    unproven,
-)]
-struct FastMmReduce {
-    m: usize,
-    n: usize,
-    ks: usize,
-    mode: u32,
-    rocm: RocmSource,
-    min_blocks: Option<u32>,
-    y_bf16: bool,
-    o_bf16: bool,
-}
-
-fn mm_red_accepts(r: &FastMmReduce, input: usize, form: &dyn Stored) -> bool {
-    if input >= 1 {
-        return epi_accepts(r.mode, input, 1, r.o_bf16, form);
-    }
-    form.name() == "f32"
-}
-
-fn mm_red_emits(r: &FastMmReduce, form: &dyn Stored) -> bool {
-    x_accepts(r.y_bf16, form)
-}
-
-fn mm_red_needs(rocm: bool) -> Needs {
-    if rocm {
-        return rocm_needs(0, 256, false);
-    }
-    needs(Backend::Cuda, 0, 256)
-}
-
-fn mm_red_load(r: &FastMmReduce, _: usize) -> Option<Load> {
-    let y_elem = if r.y_bf16 { 2 } else { 4 };
-    let mut reads = vec![(4 * r.ks * r.m * r.n) as f64];
-    push_epi_reads(&mut reads, r.mode, r.o_bf16, r.m, r.n);
-    Some(Load {
-        threads: (r.m * r.n).div_ceil(256) * 256,
-        group: 256,
-        trips: r.ks as f64,
-        reads,
-        written: (y_elem * r.m * r.n) as f64,
-        flight: 512.0,
-        ..Load::default()
-    })
-}
-
-fn mm_red_launches(r: &FastMmReduce, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: (r.m * r.n).div_ceil(256),
-        down: 1,
-        threads: 256,
-    };
-    let other = if has_other(r.mode) {
-        step.read(1)
-    } else {
-        step.read(0)
-    };
-    let bias = if has_bias2(r.mode) {
-        step.read(2)
-    } else {
-        step.read(0)
-    };
-    let args = vec![
-        step.read(0),
-        other,
-        bias,
-        step.out(),
-        Arg::count(r.m),
-        Arg::count(r.n),
-        Arg::count(r.ks),
-        Arg::value(&r.mode),
-    ];
-    vec![Launch { args, shape }]
-}
-
-/// Drafts a matmul and, when split, its reduction.
-pub fn mm_draft<K: Kernel + 'static>(
-    mm: K,
-    [m, n]: [usize; 2],
-    [x, w]: [T; 2],
-    ks: usize,
-    mode: u32,
-    [other, bias2]: [Option<T>; 2],
-    rocm: RocmSource,
-) -> Vec<Draft> {
-    if ks > 1 {
-        let red = FastMmReduce {
-            m,
-            n,
-            ks,
-            mode,
-            rocm,
-            min_blocks: None,
-            y_bf16: false,
-            o_bf16: rocm.is_some() && rocm_o_bf16(mode),
-        };
-        let red_reads = [Read::Draft(0)]
-            .into_iter()
-            .chain(other.map(Read::Node))
-            .chain(bias2.map(Read::Node));
-        return vec![
-            Draft::new(mm, [x, w], ks * m * n),
-            Draft::new(red, red_reads, m * n),
-        ];
-    }
-    let reads = [x, w].into_iter().chain(other).chain(bias2);
-    vec![Draft::new(mm, reads, m * n)]
 }
 
 pub(super) struct MmSite {
@@ -821,9 +733,9 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 let ks = set.unwrap_or_else(|| mx8::mxfp8_tile_ks(m, n, k, 64, min_g, 64, target));
                 (
                     if ks > 1 {
-                        MmKind::Mxfp8TallSplit
+                        MmKind::Mxfp8TallDbufSplit
                     } else {
-                        MmKind::Mxfp8Tall
+                        MmKind::Mxfp8TallDbuf
                     },
                     ks,
                 )
@@ -973,12 +885,23 @@ pub(crate) fn propose_mm_bf128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(site.draft(epi))
 }
 
+fn propose_mm_r64_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (mut site, epi) = match_cuda_site(tree, at, mm_site)?;
+    site.kind = site.kind.fallback_r64()?;
+    if !site.kind.is_split() && !site.kind.takes_bias2() && has_bias2(epi.mode) {
+        return None;
+    }
+    Some(site.draft(epi))
+}
+
 fn why_mm(tree: &Tree, at: T) -> Option<String> {
     check_mm(tree, at, false)?.err()
 }
 
 crate::cuda_rule!("fast_mm", propose_mm, why = why_mm);
+crate::cuda_rule!("fast_mm_r64_fallback", propose_mm_r64_fallback);
 crate::cuda_rule!("fast_mm_multi", multi::propose_mm_multi);
+crate::cuda_rule!("fast_mm_multi_fallback", multi::propose_mm_multi_fallback);
 crate::cuda_rule!("fast_mm_multi_mx8", multi::propose_mm_multi_mx8);
 crate::cuda_rule!("fast_mm_bf128", propose_mm_bf128);
 crate::cuda_rule!("fast_mm_mx8", propose_mm_mx8);
