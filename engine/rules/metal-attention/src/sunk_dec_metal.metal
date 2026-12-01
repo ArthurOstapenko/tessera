@@ -201,26 +201,50 @@ static inline bool sd_stage_kv(
     uint kv_bf16,
     uint tid) {
     constexpr uint NSG = BQ / 4u;
+    bool odd = false;
+    if (kv_bf16 != 0u) {
+        // 16 threads per row x 8 bf16 (128-bit) = 2 rows/simdgroup.
+        constexpr uint STEP = NSG * 2u;
+        uint d8 = (tid & 15u) << 3u;
+        uint t0 = tid >> 4u;
+        uint k0_mod = (kept >= SD_BK) ? (k0 % kept) : 0u;
+        device const bfloat *src_b = (device const bfloat *)src;
+        #pragma unroll
+        for (uint t = t0; t < SD_BK; t += STEP) {
+            ulong2 raw8 = ulong2(0ul);
+            if (t < live) {
+                uint p = k0_mod + t;
+                uint pos = (kept >= SD_BK) ? ((p >= kept) ? (p - kept) : p) : ((k0 + t) % kept);
+                ulong base = (ulong(slot) * kept + pos) * kv_heads + kvh;
+                raw8 = *(device const ulong2 *)(src_b + base * SD_D + d8);
+                if constexpr (CHECK_V) {
+                    float4 f0 = float4(as_type<bfloat4>(raw8.x));
+                    float4 f1 = float4(as_type<bfloat4>(raw8.y));
+                    odd = odd
+                        || any((as_type<uint4>(f0) & uint4(0x7F800000u)) == uint4(0x7F800000u))
+                        || any((as_type<uint4>(f1) & uint4(0x7F800000u)) == uint4(0x7F800000u));
+                    raw8.x = as_type<ulong>(sd_to_bf16(f0 * 0.25f));
+                    raw8.y = as_type<ulong>(sd_to_bf16(f1 * 0.25f));
+                }
+            }
+            *(threadgroup ulong2 *)(&dst[t][d8]) = raw8;
+        }
+        return odd;
+    }
     uint d = (tid & 31u) << 2u;
     uint t0 = tid >> 5u;
-    bool odd = false;
     #pragma unroll
     for (uint t = t0; t < SD_BK; t += NSG) {
         bfloat4 v = bfloat4(0.0bf);
         if (t < live) {
             uint pos = (k0 + t) % kept;
             ulong base = (ulong(slot) * kept + pos) * kv_heads + kvh;
-            ulong elem_off = base * SD_D + d;
-            if (kv_bf16 != 0u && !CHECK_V) {
-                v = *(device const bfloat4 *)((device const bfloat *)src + elem_off);
+            float4 raw = *(device const float4 *)((device const float *)src + base * SD_D + d);
+            if constexpr (CHECK_V) {
+                odd = odd || any((as_type<uint4>(raw) & uint4(0x7F800000u)) == uint4(0x7F800000u));
+                v = sd_to_bf16(raw * 0.25f);
             } else {
-                float4 raw = sd_load_kv4(src, elem_off, kv_bf16);
-                if constexpr (CHECK_V) {
-                    odd = odd || any((as_type<uint4>(raw) & uint4(0x7F800000u)) == uint4(0x7F800000u));
-                    v = sd_to_bf16(raw * 0.25f);
-                } else {
-                    v = sd_to_bf16(raw);
-                }
+                v = sd_to_bf16(raw);
             }
         }
         *(threadgroup bfloat4 *)(&dst[t][d]) = v;
