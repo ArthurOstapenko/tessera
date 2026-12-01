@@ -179,8 +179,8 @@ fn select_with(
     )?
     .with_compute(device.compute);
     tree.config = device.config.clone();
-    tree.knobs = device.knobs.clone();
     tree.chip = device.platform.arch.clone();
+    tree.knobs = device.knobs.for_plan(tree.size(DimName::Rows), &tree.chip);
     tree.lanes = device.platform.limits.lanes;
     // The host plays tiles at any lane count.
     tree.tile_lanes = match device.platform.backend == tessera_platform::Platform::HOST {

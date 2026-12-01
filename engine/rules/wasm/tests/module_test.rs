@@ -876,4 +876,45 @@ fn module_knob_defines() {
         panic!("expected fixed source");
     };
     assert!(text[Backend::Cuda].contains("#define TILE 16"));
+    check_knob_qualifiers();
+}
+
+fn check_knob_qualifiers() {
+    let region_offers = json!([gemm(json!([0, 1]), 16, 32), act(json!({"draft": 0}), 16)]);
+    for (region, kind, offers) in [
+        (false, "matmul", json!([matmul()])),
+        (true, "mlp", region_offers),
+    ] {
+        assert_eq!(
+            dumped_knobs(region, kind, &offers, 4, "sm_121"),
+            Some(json!([["wasm_matmul:tile", 16]]))
+        );
+        assert_eq!(dumped_knobs(region, kind, &offers, 4, "sm_120"), None);
+        assert_eq!(dumped_knobs(region, kind, &offers, 16, "sm_121"), None);
+    }
+}
+
+fn dumped_knobs(region: bool, kind: &str, offers: &Value, rows: u64, chip: &str) -> Option<Value> {
+    let tag = format!("wasm-knobs-{kind}-{rows}-{chip}-{}", std::process::id());
+    let dir = tessera_testkit::scratch(&tag);
+    let _ = std::fs::remove_dir_all(&dir);
+    let dump = dir.join("sites.jsonl");
+    let mut man = manifest(ABI, kind);
+    man["knobs"] = json!([{"kernel": "wasm_matmul", "name": "tile", "least": 8, "most": 64}]);
+    let trace = tessera_wasm::Trace {
+        dump: Some(dump.clone()),
+        favor: None,
+    };
+    let loaded = tessera_wasm::Module::open_with(&module(&man, offers, ""), trace).unwrap();
+    let mut dev = compiling().adding(loaded.rules[0]);
+    dev.platform.arch = chip.into();
+    dev.knobs
+        .parse("wasm_matmul:tile=16,rows=1..8,chip=sm_121")
+        .unwrap();
+    let _ = lower(&graph(region), 0, &[(Rows, rows)], &dev).unwrap();
+    let text = std::fs::read_to_string(&dump).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let variant = if region { "region" } else { "matmul" };
+    first["ask"]["site"][variant].get("knobs").cloned()
 }

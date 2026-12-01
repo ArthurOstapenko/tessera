@@ -582,15 +582,35 @@ macro_rules! knob {
     };
 }
 
+/// The plan scope a bound `Knobs` resolves against.
+#[derive(Clone, Debug)]
+struct Scope {
+    rows: Option<u64>,
+    chip: String,
+}
+
 /// Kernel shape values by `kernel:knob`. The last match wins.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(try_from = "Vec<(String, u64)>", into = "Vec<(String, u64)>")]
-pub struct Knobs(Vec<(String, u64)>);
+pub struct Knobs {
+    entries: Vec<(String, u64)>,
+    scope: Option<Scope>,
+}
+
+impl PartialEq for Knobs {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
 
 impl Knobs {
-    /// Splits `kernel:knob=value` without validating against known knobs.
+    /// Splits `kernel:knob=value[,tests]` without checking known knobs.
     pub fn split_flag(text: &str) -> Result<(&str, &str, u64), String> {
-        let Some((spot, raw)) = text.rsplit_once('=') else {
+        let (head, tests) = match text.split_once(',') {
+            Some((head, tests)) => (head, Some(tests)),
+            None => (text, None),
+        };
+        let Some((spot, raw)) = head.rsplit_once('=') else {
             return Err(format!("`{text}` is not kernel:knob=value"));
         };
         let Some((kernel, name)) = spot.split_once(':') else {
@@ -599,6 +619,9 @@ impl Knobs {
         let value = raw
             .parse::<u64>()
             .map_err(|_| format!("`{text}` is not kernel:knob=value"))?;
+        if let Some(tests) = tests {
+            Self::entry(&format!("{spot},{tests}"), value)?;
+        }
         Ok((kernel, name, value))
     }
 
@@ -634,7 +657,7 @@ impl Knobs {
     /// Each entry set for `kernel`, in order.
     fn set_for<'a>(&'a self, kernel: &str) -> Vec<Entry<'a>> {
         let mut out = Vec::new();
-        for (spot, value) in &self.0 {
+        for (spot, value) in &self.entries {
             if let Ok((k, entry)) = Self::entry(spot, *value)
                 && k == kernel
             {
@@ -661,7 +684,7 @@ impl Knobs {
         }
         match find_knob(kernel, entry.name) {
             Some(k) if (k.least..=k.most).contains(&value) => {
-                self.0.push((spot.into(), value));
+                self.entries.push((spot.into(), value));
                 Ok(())
             }
             Some(k) => Err(format!("`{spot}` takes {} to {}", k.least, k.most)),
@@ -682,29 +705,76 @@ impl Knobs {
         }
     }
 
+    /// Binds `rows` and `chip` for `get` lookups.
+    pub fn for_plan(&self, rows: Option<u64>, chip: &str) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            scope: Some(Scope {
+                rows,
+                chip: chip.into(),
+            }),
+        }
+    }
+
     /// The last entry for `knob` that holds at `target`.
     pub fn at(&self, kernel: &str, knob: &str, target: &Target) -> Option<usize> {
         value(knob, None, [&[], &self.set_for(kernel)], None, target)
     }
 
-    /// The value set for `knob` of `kernel` in every plan.
+    /// The value of `kernel:knob` at this scope.
     pub fn get(&self, kernel: &str, knob: &str) -> Option<usize> {
-        let named = |(spot, _): &&(String, u64)| spot.split_once(':') == Some((kernel, knob));
-        self.0.iter().rev().find(named).map(|(_, v)| *v as usize)
+        let chip = match &self.scope {
+            Some(Scope {
+                rows: Some(rows),
+                chip,
+            }) => {
+                return self.at(kernel, knob, &Target { rows: *rows, chip });
+            }
+            Some(Scope { rows: None, chip }) => Some(chip.as_str()),
+            None => None,
+        };
+        let mut out = None;
+        for entry in self.set_for(kernel) {
+            if entry.name != knob || entry.rows.is_some() {
+                continue;
+            }
+            if entry.chip.is_none_or(|want| chip == Some(want)) {
+                out = Some(entry.value);
+            }
+        }
+        out
     }
 
-    /// Raw `(kernel:knob, value)` pairs in order.
-    pub fn entries(&self) -> &[(String, u64)] {
-        &self.0
+    /// Active `(kernel:knob, value)` pairs for this scope.
+    pub fn resolved(&self) -> Vec<(String, u64)> {
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        for (spot, value) in &self.entries {
+            let Ok((kernel, entry)) = Self::entry(spot, *value) else {
+                continue;
+            };
+            let key = (kernel, entry.name);
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            if let Some(got) = self.get(kernel, entry.name) {
+                out.push((format!("{kernel}:{}", entry.name), got as u64));
+            }
+        }
+        out
     }
 
     /// These values, then `later`'s.
     pub fn then(&self, later: &Knobs) -> Knobs {
-        Knobs(self.0.iter().chain(&later.0).cloned().collect())
+        Knobs {
+            entries: self.entries.iter().chain(&later.entries).cloned().collect(),
+            scope: later.scope.clone().or_else(|| self.scope.clone()),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.entries.is_empty()
     }
 }
 
@@ -722,6 +792,6 @@ impl TryFrom<Vec<(String, u64)>> for Knobs {
 
 impl From<Knobs> for Vec<(String, u64)> {
     fn from(k: Knobs) -> Self {
-        k.0
+        k.entries
     }
 }
