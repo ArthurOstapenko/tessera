@@ -494,27 +494,22 @@ pub fn rocm_dense_pick(tree: &Tree, at: T) -> Option<Dense> {
     Dense::find(tree, at, BLOCK)?.ok()
 }
 
-fn resolve_tile(tree: &Tree, rule: &str, m: usize, n: usize, rocm: bool) -> Result<usize, String> {
+pub(crate) fn resolve_tile(
+    tree: &Tree,
+    rule: &str,
+    m: usize,
+    n: usize,
+    rocm: bool,
+) -> Result<usize, String> {
     if rocm {
         return Ok(rocm_pre_tile(m, n));
     }
-    let custom_large = tree.knobs.get(rule, "prefill_large_rows");
-    let custom_groups = tree.knobs.get(rule, "prefill_min_groups");
     match tree.knobs.get(rule, "prefill_tile") {
         Some(32) => Ok(32),
         Some(64) => Ok(64),
         Some(128) => Ok(128),
         Some(v) => Err(format!("prefill_tile={v} (requires 32, 64, or 128)")),
-        None if custom_large.is_none() && custom_groups.is_none() => Ok(dtr_pre_tile(m, n)),
-        None => {
-            let large = custom_large.unwrap_or(128);
-            let groups = custom_groups.unwrap_or(48);
-            if m >= large && m.div_ceil(128) * (n / BLOCK) >= groups {
-                Ok(128)
-            } else {
-                Ok(64)
-            }
-        }
+        None => Ok(dtr_pre_tile(tree, rule, m, n)),
     }
 }
 

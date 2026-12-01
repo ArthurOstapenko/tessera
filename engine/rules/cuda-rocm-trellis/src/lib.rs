@@ -1,5 +1,7 @@
 //! CUDA and ROCm trellis matmul rules. Linking registers them.
 
+#[cfg(test)]
+mod knobs_test;
 mod mma;
 pub(crate) mod moe;
 mod prep_fuse;
@@ -30,11 +32,21 @@ macro_rules! dtr_knobs {
     ($k:literal) => {
         tessera_lower::knob!($k, "splits", 1, 16);
         tessera_lower::knob!($k, "split_max_rows", 1, 64);
+        tessera_lower::knob!($k, "small_rows", 1, 16);
+        tessera_lower::knob!($k, "mid_rows", 2, 64);
         tessera_lower::knob!($k, "target_small", 1, 1024);
+        tessera_lower::knob!($k, "target_mid", 1, 1024);
         tessera_lower::knob!($k, "target_large", 1, 1024);
+        tessera_lower::knob!($k, "split_cap_mid", 1, 16);
+        tessera_lower::knob!($k, "split_cap_large", 1, 16);
         tessera_lower::knob!($k, "tile_rows", 8, 32);
+        tessera_lower::knob!($k, "tile8_max_rows", 1, 32);
+        tessera_lower::knob!($k, "tile16_max_rows", 1, 64);
         tessera_lower::knob!($k, "prefill_min_rows", 1, 1024);
         tessera_lower::knob!($k, "prefill_tile", 32, 128);
+        tessera_lower::knob!($k, "prefill_tile32_max_rows", 1, 128);
+        tessera_lower::knob!($k, "prefill_wide_rows", 32, 2048);
+        tessera_lower::knob!($k, "prefill_wide_cols", 128, 65536);
         tessera_lower::knob!($k, "prefill_large_rows", 64, 2048);
         tessera_lower::knob!($k, "prefill_min_groups", 1, 1024);
         tessera_lower::knob!($k, "min_blocks", 1, 16);
@@ -48,6 +60,13 @@ macro_rules! dtr_knobs {
 dtr_knobs!("trellis_mma");
 dtr_knobs!("trellis_turned");
 tessera_lower::knob!("trellis_pre_sk", "splits", 1, 16);
+tessera_lower::knob!("trellis_pre_sk", "min_ibs", 2, 64);
+tessera_lower::knob!("trellis_pre_sk", "max_base", 1, 1024);
+tessera_lower::knob!("trellis_pre_sk", "mid_base", 1, 256);
+tessera_lower::knob!("trellis_pre_sk", "target", 1, 1024);
+tessera_lower::knob!("trellis_pre_sk", "cap_small", 1, 16);
+tessera_lower::knob!("trellis_pre_sk", "cap_t128", 1, 16);
+tessera_lower::knob!("trellis_pre_sk", "cap", 1, 16);
 
 /// Split groups a matmul of 16 rows or fewer targets.
 const TARGET_GROUPS: usize = 288;
@@ -63,22 +82,41 @@ fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
         return 1;
     }
     let ob = n / BLOCK;
-    let knob = if m <= 2 {
-        "target_small"
+    let small_rows = tree.knobs.get(rule, "small_rows").unwrap_or(2);
+    let mid_rows = tree.knobs.get(rule, "mid_rows").unwrap_or(16);
+    let target = if m <= small_rows {
+        tree.knobs
+            .get(rule, "target_small")
+            .unwrap_or(TARGET_GROUPS)
+    } else if m <= mid_rows {
+        tree.knobs.get(rule, "target_mid").unwrap_or(TARGET_GROUPS)
     } else {
-        "target_large"
+        tree.knobs.get(rule, "target_large").unwrap_or(96)
     };
-    let base = if m <= 16 { TARGET_GROUPS } else { 96 };
-    let target = tree.knobs.get(rule, knob).unwrap_or(base);
-    let cap = if m <= 16 { 16 } else { 8 }.min(ibs);
+    let cap_limit = if m <= mid_rows {
+        tree.knobs.get(rule, "split_cap_mid").unwrap_or(16)
+    } else {
+        tree.knobs.get(rule, "split_cap_large").unwrap_or(8)
+    };
+    let cap = cap_limit.min(ibs);
     let want = target.div_ceil(ob).clamp(1, cap);
     pick_divisor(ibs, want, cap)
 }
 
-pub(crate) fn dtr_pre_tile(m: usize, n: usize) -> usize {
-    if m <= 32 {
+pub(crate) fn dtr_pre_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> usize {
+    let tile32_max = tree
+        .knobs
+        .get(rule, "prefill_tile32_max_rows")
+        .unwrap_or(32);
+    let wide_rows = tree.knobs.get(rule, "prefill_wide_rows").unwrap_or(64);
+    let wide_cols = tree.knobs.get(rule, "prefill_wide_cols").unwrap_or(2048);
+    let large = tree.knobs.get(rule, "prefill_large_rows").unwrap_or(128);
+    let groups = tree.knobs.get(rule, "prefill_min_groups").unwrap_or(48);
+    if m <= tile32_max {
         32
-    } else if (m > 64 && n >= 2048) || (m >= 128 && m.div_ceil(128) * (n / BLOCK) >= 48) {
+    } else if (m > wide_rows && n >= wide_cols)
+        || (m >= large && m.div_ceil(128) * (n / BLOCK) >= groups)
+    {
         128
     } else {
         64
@@ -102,28 +140,34 @@ pub(crate) fn cuda_pre_ks(
         let cap = want.min((ibs / 2).max(1));
         return pick_divisor(ibs, want.min(cap), cap);
     }
-    if ibs < 8 {
+    let min_ibs = tree.knobs.get("trellis_pre_sk", "min_ibs").unwrap_or(8);
+    if ibs < min_ibs {
         return 1;
     }
     let base = (n / BLOCK) * m.div_ceil(tile);
-    if base >= 32 {
+    let max_base = tree.knobs.get("trellis_pre_sk", "max_base").unwrap_or(32);
+    if base >= max_base {
         return 1;
     }
-    let max_k = if base <= 16 {
-        8
+    let mid_base = tree.knobs.get("trellis_pre_sk", "mid_base").unwrap_or(16);
+    let max_k = if base <= mid_base {
+        tree.knobs.get("trellis_pre_sk", "cap_small").unwrap_or(8)
     } else if tile == 128 {
-        4
+        tree.knobs.get("trellis_pre_sk", "cap_t128").unwrap_or(4)
     } else {
-        6
+        tree.knobs.get("trellis_pre_sk", "cap").unwrap_or(6)
     };
-    let cap = max_k.min(ibs / 2);
-    pick_divisor(ibs, 96usize.div_ceil(base).clamp(1, cap), cap)
+    let target = tree.knobs.get("trellis_pre_sk", "target").unwrap_or(96);
+    let cap = max_k.min((ibs / 2).max(1));
+    pick_divisor(ibs, target.div_ceil(base).clamp(1, cap), cap)
 }
 
-fn dtr_tile(m: usize) -> usize {
-    if m <= 8 {
+fn dtr_tile(tree: &Tree, rule: &str, m: usize) -> usize {
+    let t8 = tree.knobs.get(rule, "tile8_max_rows").unwrap_or(8);
+    let t16 = tree.knobs.get(rule, "tile16_max_rows").unwrap_or(16);
+    if m <= t8 {
         8
-    } else if m <= 16 {
+    } else if m <= t16 {
         16
     } else {
         32
@@ -242,7 +286,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         Some(16) => 16,
         Some(32) => 32,
         Some(v) => return Some(Err(format!("tile_rows={v} (requires 8, 16, or 32)"))),
-        None => dtr_tile(m),
+        None => dtr_tile(tree, rule, m),
     };
     let mma = TrellisMma {
         m,

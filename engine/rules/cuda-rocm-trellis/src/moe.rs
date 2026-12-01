@@ -33,8 +33,12 @@ tessera_lower::knob!("picked_trellis", "chunk", 1, 4);
 tessera_lower::knob!("picked_trellis", "min_blocks", 1, 16);
 tessera_lower::knob!("picked_trellis", "gen_min_blocks", 1, 16);
 tessera_lower::knob!("picked_trellis", "group_min_rows", 16, 512);
+tessera_lower::knob!("picked_trellis", "group_bm32_per_expert", 1, 256);
+tessera_lower::knob!("picked_trellis", "group_bm16_per_expert", 1, 256);
 tessera_lower::knob!("picked_trellis", "pre_min_rows", 64, 65536);
+tessera_lower::knob!("picked_trellis", "pre_min_rows_per_expert", 1, 1024);
 tessera_lower::knob!("picked_trellis", "pre_bm", 64, 128);
+tessera_lower::knob!("picked_trellis", "pre_bm_rows_per_expert", 1, 4096);
 tessera_lower::knob!("picked_trellis", "prep_min_blocks", 1, 16);
 tessera_lower::knob!("picked_trellis", "pre_min_blocks", 1, 16);
 
@@ -619,12 +623,33 @@ fn coded_matmul_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> 
     find_matmul(tree, at, skip, 12).map(|mm| tree.compute_at(mm))
 }
 
-fn prefill_bm(tree: &Tree, rows: usize, count: usize, mx8: bool) -> usize {
+fn pt_knob(tree: &Tree, name: &str, default: usize) -> usize {
+    tree.knobs.get("picked_trellis", name).unwrap_or(default)
+}
+
+pub(crate) fn prefill_min_rows(tree: &Tree, count: usize) -> usize {
+    tree.knobs
+        .get("picked_trellis", "pre_min_rows")
+        .unwrap_or_else(|| count.saturating_mul(pt_knob(tree, "pre_min_rows_per_expert", 24)))
+}
+
+pub(crate) fn prefill_bm(tree: &Tree, rows: usize, count: usize, mx8: bool) -> usize {
+    let per = pt_knob(tree, "pre_bm_rows_per_expert", 96);
     match tree.knobs.get("picked_trellis", "pre_bm") {
         Some(v) if v >= 128 => 128,
         Some(_) => 64,
-        None if mx8 && rows >= count * 96 => 128,
+        None if mx8 && rows >= count.saturating_mul(per) => 128,
         None => 64,
+    }
+}
+
+pub(crate) fn group_bm(tree: &Tree, rows: usize, count: usize) -> usize {
+    if rows >= count.saturating_mul(pt_knob(tree, "group_bm32_per_expert", 12)) {
+        32
+    } else if rows >= count.saturating_mul(pt_knob(tree, "group_bm16_per_expert", 4)) {
+        16
+    } else {
+        8
     }
 }
 
@@ -636,10 +661,7 @@ fn try_fuse_moe_prefill(
 ) -> Option<Vec<Draft>> {
     let (mut down, down_reads) = Coded::find_capped(tree, down_at, BLOCK)?;
     let (d_bits, d_book) = parse_trellis(&down)?;
-    let pre_min = tree
-        .knobs
-        .get("picked_trellis", "pre_min_rows")
-        .unwrap_or(down.count * 24);
+    let pre_min = prefill_min_rows(tree, down.count);
     if !down.turned || !matches!(down.post, 0 | 1) || down.repeat != 1 || down.rows < pre_min {
         return None;
     }
@@ -856,10 +878,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
     let (bits, book) = parse_trellis(&site)?;
-    let pre_min = tree
-        .knobs
-        .get("picked_trellis", "pre_min_rows")
-        .unwrap_or(site.count * 24);
+    let pre_min = prefill_min_rows(tree, site.count);
     if site.rows <= site.repeat || site.rows < pre_min {
         return None;
     }
@@ -940,15 +959,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .get("picked_trellis", "group_min_rows")
         .unwrap_or(32);
     let grouped = site.rows > site.repeat && site.rows >= min_rows;
-    let bm = grouped.then(|| {
-        if site.rows >= site.count * 12 {
-            32
-        } else if site.rows >= site.count * 4 {
-            16
-        } else {
-            8
-        }
-    });
+    let bm = grouped.then(|| group_bm(tree, site.rows, site.count));
     let knob = |name| tree.knobs.get("picked_trellis", name).map(|v| v as u32);
     let kernel = PickedTrellis {
         site,
