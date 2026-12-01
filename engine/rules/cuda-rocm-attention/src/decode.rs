@@ -144,6 +144,8 @@ pub(crate) struct RaggedMeta {
     pub rel_mode: u32,
     pub kept: &'static dyn Layout,
     pub kv_form: &'static dyn Stored,
+    pub x_bf16: bool,
+    pub y_bf16: bool,
 }
 
 impl RaggedMeta {
@@ -158,7 +160,14 @@ impl RaggedMeta {
 
     pub(crate) fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
         match input {
-            0 => form.name() == F32_FORM.name(),
+            0 => {
+                form.name()
+                    == if self.x_bf16 {
+                        BF16_FORM.name()
+                    } else {
+                        F32_FORM.name()
+                    }
+            }
             1 | 2 => form.name() == self.kv_form.name(),
             3 | 4 => form.name() == "u32",
             5 => self.sink_mode == 0 || form.name() == F32_FORM.name(),
@@ -216,8 +225,17 @@ fn peel_rel(tree: &Tree, lists: usize, rel_win: usize, rel: T) -> Option<(T, T, 
     Some((m.x, m.w, mode))
 }
 
-/// Parses a ragged unpicked `Op::Attend` node for ROCm rules.
+/// Parses a ragged unpicked `Op::Attend` node (f32 I/O).
 pub(crate) fn parse_ragged(tree: &Tree, at: T) -> Option<Result<(RaggedMeta, [T; 8]), String>> {
+    parse_ragged_io(tree, at, false)
+}
+
+/// Parses a ragged `Op::Attend` node with optional BF16 I/O.
+pub(crate) fn parse_ragged_io(
+    tree: &Tree,
+    at: T,
+    allow_bf16: bool,
+) -> Option<Result<(RaggedMeta, [T; 8]), String>> {
     let node = tree.node(at);
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
@@ -240,9 +258,14 @@ pub(crate) fn parse_ragged(tree: &Tree, at: T) -> Option<Result<(RaggedMeta, [T;
     if kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
         return Some(Err("invalid gqa head counts".into()));
     }
-    if tree.node(q).form.name() != "f32" || node.form.name() != "f32" {
+    let qf = tree.node(q).form.name();
+    let yf = node.form.name();
+    let io_ok = |f: &str| f == "f32" || (allow_bf16 && f == "bf16");
+    if !io_ok(qf) || !io_ok(yf) {
         return Some(Err("rocm attention requires f32 q and output".into()));
     }
+    let x_bf16 = qf == "bf16";
+    let y_bf16 = yf == "bf16";
     let k_form = plain(tree.node(k).form);
     let v_form = plain(tree.node(v).form);
     if k_form.name() != v_form.name() {
@@ -298,6 +321,8 @@ pub(crate) fn parse_ragged(tree: &Tree, at: T) -> Option<Result<(RaggedMeta, [T;
         rel_mode,
         kept,
         kv_form: k_form,
+        x_bf16,
+        y_bf16,
     };
     Some(Ok((meta, [q, k, v, slots, positions, sinks, rel_a, rel_b])))
 }
