@@ -255,12 +255,8 @@ fn module_reaches_engine() {
     for settings in runs() {
         let engine = Engine::open(step.clone(), 16, &choices, &settings).unwrap();
         let wanted = (settings.gpu() == Some(Backend::Cuda)).then_some(&routed);
-        assert_eq!(
-            engine.kernels().get(KERNELS[0]),
-            wanted,
-            "{}",
-            engine.device()
-        );
+        let device = engine.device();
+        assert_eq!(engine.kernels().get(KERNELS[0]), wanted, "{device}");
     }
 }
 
