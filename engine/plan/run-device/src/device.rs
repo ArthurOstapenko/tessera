@@ -15,7 +15,8 @@ use tessera_gpukit::backend::{Backend, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
 use tessera_graph::DimName;
-use tessera_lower::{Arg, Extent, Launch as Call, Launching, Plan, Shape, Slot, Step};
+use tessera_lower::module::Target;
+use tessera_lower::{Arg, Extent, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType};
 use tessera_profile::Marks;
 use tessera_run::grid::{self, Grid};
@@ -31,8 +32,28 @@ mod fuse_ar;
 #[cfg(test)]
 mod fuse_ar_test;
 mod replan;
+#[cfg(test)]
+mod replay_test;
 mod tally;
 mod timing;
+
+const METAL_FIRST_CHUNK: usize = 64;
+const METAL_NEXT_CHUNK: usize = 512;
+
+tessera_lower::knob!("metal_replay", "first_chunk", 8, 256);
+tessera_lower::knob!("metal_replay", "next_chunk", 32, 2048);
+
+/// Resolves per-runner Metal replay chunk limits for `(rows, chip)`.
+pub(crate) fn replay_chunks_for(knobs: &Knobs, chip: &str, rows: u64) -> (usize, usize) {
+    let target = Target { rows, chip };
+    let first = knobs
+        .at("metal_replay", "first_chunk", &target)
+        .unwrap_or(METAL_FIRST_CHUNK);
+    let next = knobs
+        .at("metal_replay", "next_chunk", &target)
+        .unwrap_or(METAL_NEXT_CHUNK);
+    (first, next)
+}
 
 pub(crate) struct Runner<D: Device> {
     ctx: &'static D,
@@ -99,6 +120,10 @@ pub(crate) struct Runner<D: Device> {
     state_snaps: Vec<Option<DeviceBuffer<D>>>,
     /// The ROCm token sampler, opened on the first sampled step.
     sampler: Option<tessera_gpukit::sample::RocmSampler<D>>,
+    /// Per-runner recipe knobs for runtime execution policies.
+    knobs: Knobs,
+    /// Per-runner chip arch for scoped knob resolution.
+    chip: String,
 }
 
 /// Launches a closed gate holds, under any driver queue.
@@ -178,6 +203,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             kv: KvMem::default(),
             state_snaps: Vec::new(),
             sampler: None,
+            knobs: Knobs::default(),
+            chip: String::new(),
         };
         runner.replan(&plan)?;
         Ok(runner)
@@ -448,9 +475,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if cross && let Some(grid) = sums {
             grid.sum(0, 0, 0, DType::F32)?;
         }
+        let rows =
+            self.base.plan.batch_rows.unwrap_or_else(|| {
+                self.base.bound.get(&DimName::Rows).copied().unwrap_or(0) as u64
+            });
+        let chunks = replay_chunks_for(&self.knobs, &self.chip, rows);
         let replay = |r: &Self| {
             let graph = &r.graphs.get(&key).expect("captured above").ranges[&range];
-            Ok(r.ctx.replay(graph)?)
+            Ok(r.ctx.replay_chunks(graph, chunks)?)
         };
         let secs = self.waited(wait, timed, replay)?;
         if profiled && let Some(stamps) = &mut self.stamps {
@@ -757,6 +789,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn launching(&mut self, launching: Launching) {
         self.launching = launching;
         self.drop_graphs();
+    }
+
+    fn knobs(&mut self, knobs: &Knobs, chip: &str) {
+        self.knobs = knobs.clone();
+        self.chip = chip.to_owned();
     }
 
     fn persist(&mut self, grid: Box<dyn Grid>) -> Result<(), Error> {

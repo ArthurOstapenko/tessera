@@ -15,7 +15,7 @@ use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
 use tessera_lower::form::{F32_FORM, Load};
 use tessera_lower::{
-    Arg, Extent, Filed, Launch, Launching, Loaded, Plan, Shape, Share, Slot, Weight,
+    Arg, Extent, Filed, Knobs, Launch, Launching, Loaded, Plan, Shape, Share, Slot, Weight,
 };
 use tessera_mem::{Tensor, View, copy};
 use tessera_profile::Profile;
@@ -450,6 +450,8 @@ pub trait Run {
     }
     /// How to launch from now on, where the device can.
     fn launching(&mut self, _: Launching) {}
+    /// Active recipe knobs and chip arch for runtime execution.
+    fn knobs(&mut self, _: &Knobs, _: &str) {}
     /// Runs resident steps through `grid` from now on.
     fn persist(&mut self, grid: Box<dyn crate::Grid>) -> Result<(), Error> {
         drop(grid);

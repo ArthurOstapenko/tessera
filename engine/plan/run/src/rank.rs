@@ -664,6 +664,10 @@ impl<T: Transport> Run for Rank<T> {
         self.runner.run_mut().launching(how)
     }
 
+    fn knobs(&mut self, knobs: &tessera_lower::Knobs, chip: &str) {
+        self.runner.run_mut().knobs(knobs, chip)
+    }
+
     fn persist(&mut self, grid: Box<dyn crate::Grid>) -> Result<(), Error> {
         self.runner.run_mut().persist(grid)
     }

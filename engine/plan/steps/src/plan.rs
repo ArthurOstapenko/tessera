@@ -350,6 +350,8 @@ pub struct Plan {
     /// One per input port of the entry.
     pub inputs: Vec<Slot>,
     pub outputs: Vec<Output>,
+    /// Fixed plan row count, or `None` when runtime-bound.
+    pub batch_rows: Option<u64>,
 }
 
 static IDS: AtomicU64 = AtomicU64::new(1);
