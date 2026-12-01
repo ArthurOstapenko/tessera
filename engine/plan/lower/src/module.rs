@@ -370,7 +370,9 @@ impl Module {
         if !self.uses(d.define) {
             return None;
         }
-        let set = d.knob.and_then(|_| knobs.at(self.kernel(), d.name, target));
+        let set = d
+            .knob
+            .and_then(|_| knobs.lookup_at(self.kernel(), d.name, target));
         match set {
             Some(v) => Some((v, true)),
             None => self.fixed(d, target).map(|v| (v, false)),
@@ -706,6 +708,10 @@ macro_rules! kernel_base {
                         name: stringify!($cname),
                         least: *$range.start(),
                         most: *$range.end(),
+                        default: match $crate::kernel_base!(@unset $($unset)?) {
+                            true => None,
+                            false => Some($default as u64),
+                        },
                     };
                 }
             };
