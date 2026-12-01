@@ -11,6 +11,7 @@ use tessera_lower::{
 
 /// Narrowest row for lane or vec16 clipping.
 const LANE_MIN: usize = 16;
+tessera_lower::knob!("l2_clip", "lane_min", 4, 128);
 
 /// One thread per row. Summing in order keeps batches alike.
 #[kernel]
@@ -501,7 +502,15 @@ fn build_clip_drafts(
     eps: f32,
     log: Option<(T, usize, f32, f32)>,
 ) -> Option<Vec<Draft>> {
-    if width < LANE_MIN || !width.is_multiple_of(WIDE as usize) {
+    let target = tessera_lower::module::Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
+    let min = tree
+        .knobs
+        .at("l2_clip", "lane_min", &target)
+        .unwrap_or(LANE_MIN);
+    if width < min || !width.is_multiple_of(WIDE as usize) {
         return None;
     }
     let (log_scaled, pos, per, floor, alpha) = match log {
