@@ -74,6 +74,12 @@ fn flags_pick_entries() {
     assert!(!super::draft::auto_batch_adaptive(4, false, Some((8, 8))));
     assert!(!super::draft::auto_batch_adaptive(4, true, Some((128, 8))));
     assert!(super::draft::auto_batch_adaptive(4, false, Some((128, 8))));
+    let model = std::path::Path::new("/models/qwen");
+    assert_eq!(super::draft::draft_path(Some("auto"), model), model);
+    assert_eq!(
+        super::draft::draft_path(Some("/d/pack"), model),
+        std::path::Path::new("/d/pack")
+    );
 }
 
 #[test]

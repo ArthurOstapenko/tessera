@@ -11,7 +11,7 @@ use tessera_engine::Bf16;
 use tessera_engine::block::{INT4_G32, Q8_0};
 use tessera_engine::dflash::{Config, DraftQuant, TargetSpec, stepper, stepper_rotated};
 use tessera_engine::hf::{HIDDEN, LAYERS, TIED, VOCAB};
-use tessera_engine::keys::{At, Keys, Offered};
+use tessera_engine::keys::At;
 use tessera_engine::{Graph, Norm, PathSeg, Pins, Steps, Weight};
 
 const MELDED_FORMAT: &str = "gr8-ink2-dflash2-melded-v1";
@@ -813,60 +813,40 @@ pub(crate) fn melded_config_json(
         Some(raw) => serde_json::from_str(raw)?,
         None => vec![5, 23, 41, 48],
     };
-    let num_target_layers = target_layer_ids
-        .iter()
-        .copied()
-        .max()
-        .unwrap_or(target.layers)
-        .max(target.layers);
     let valid_vocab: u64 = match file.meta("valid_vocab") {
         Some(raw) => raw.parse()?,
         None => mat_rows("candidate_selector.predecessor_codebook")?,
     };
-    Ok(serde_json::json!({
-        "vocab_size": target.vocab,
-        "hidden_size": hidden,
-        "num_hidden_layers": layers,
-        "num_attention_heads": heads,
-        "num_key_value_heads": kv_heads,
-        "head_dim": head_dim,
-        "intermediate_size": ffn,
-        "rms_norm_eps": 1e-6,
-        "rope_theta": 10000.0,
-        "is_causal": false,
-        "use_sliding_window": true,
-        "sliding_window": 2048,
-        "num_target_layers": num_target_layers,
-        "block_size": 8,
-        "dflash_config": {
-            "block_size": 8,
-            "mask_token_id": 200056,
-            "target_layer_ids": target_layer_ids,
-            "conv_kernel_size": conv_taps,
-            "conv_group_size": conv_group_size,
-            "selector_rank": sel_rank,
-            "selector_top_k": 16,
-            "final_logit_softcapping": 30.0,
-            "selector_softcap_mode": "after_correction",
-            "valid_vocab": valid_vocab,
-            "embed_norm": has_embed_norm,
-            "quant": "mxfp8",
-        }
-    }))
+    let dims = crate::df2p::SynthDims {
+        hidden,
+        layers,
+        heads,
+        kv_heads,
+        head_dim,
+        ffn,
+        conv_taps,
+        conv_group_size,
+        sel_rank,
+        valid_vocab,
+        mask_token_id: 200056,
+        target_layer_ids,
+        softcap: Some((30.0, "after_correction")),
+    };
+    Ok(crate::df2p::synth_config_json(
+        &dims,
+        target,
+        has_embed_norm,
+    ))
 }
 
 fn melded_config(
     file: &File,
     target: &TargetSpec,
     has_embed_norm: bool,
-    [slots, context]: [u64; 2],
+    at: [u64; 2],
 ) -> Result<Config> {
     let json = melded_config_json(file, target, has_embed_norm)?;
-    let offered = Offered::value(MELDED_FILE, json);
-    let mut keys = Keys::new(std::slice::from_ref(&offered));
-    let cfg = Config::read(&mut keys, target, slots, context);
-    keys.finish()?;
-    Ok(cfg)
+    crate::df2p::read_synth_config(MELDED_FILE, json, target, at)
 }
 
 /// Loads a tapped target model and its DFlash drafter.
@@ -878,13 +858,18 @@ pub fn load(
     manifest: Option<&str>,
 ) -> Result<DFlash> {
     let spec = target_spec(target_dir, overrides)?;
-    let melded = open_melded(draft_dir)?;
+    let df2p = crate::df2p::open_df2p(draft_dir)?;
+    let melded = match &df2p {
+        Some(_) => None,
+        None => open_melded(draft_dir)?,
+    };
     let target_offer = offer(target_dir, manifest)?;
     let has_en = target_offer.slices().iter().any(|s| is_embed_norm(&s.name));
     let draft_over = overrides.under("draft");
-    let mut config = match &melded {
-        Some(file) => melded_config(file, &spec, has_en, [slots, context])?,
-        None => {
+    let mut config = match (&df2p, &melded) {
+        (Some(pack), _) => pack.config(target_dir, &spec, has_en, [slots, context])?,
+        (None, Some(file)) => melded_config(file, &spec, has_en, [slots, context])?,
+        (None, None) => {
             let mut cfg =
                 draft_over.config(draft_dir, |k| Config::read(k, &spec, slots, context))?;
             if has_en {
@@ -906,9 +891,10 @@ pub fn load(
         &tap_layers,
     )
     .map_err(|e| crate::names::context(e, "target", None))?;
-    let (draft_exlr8, draft_offer): (bool, Box<dyn Offer>) = match melded {
-        Some(file) => (false, Box::new(MeldedOffer::new(file)?)),
-        None => (exlr8::is_release(draft_dir), offer(draft_dir, None)?),
+    let (draft_exlr8, draft_offer): (bool, Box<dyn Offer>) = match (df2p, melded) {
+        (Some(pack), _) => (false, Box::new(pack)),
+        (None, Some(file)) => (false, Box::new(MeldedOffer::new(file)?)),
+        (None, None) => (exlr8::is_release(draft_dir), offer(draft_dir, None)?),
     };
     let draft_slices = draft_offer.slices();
     let graph = match (draft_exlr8, has_norms(&draft_slices)) {

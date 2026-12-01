@@ -1,6 +1,7 @@
 //! A Hugging Face model directory: graph, weights, tokenizer, chat config.
 
 mod arch;
+mod df2p;
 pub mod dflash;
 #[cfg(test)]
 mod dflash_test;

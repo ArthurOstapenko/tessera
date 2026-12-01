@@ -389,7 +389,7 @@ fn split_dual(links: Option<Links>) -> (Option<Links>, Option<DraftLinks>, Optio
 /// Loads an MLA target with DFlash and MTP drafters.
 fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
-    let draft_dir = std::path::Path::new(load.given("--draft").unwrap_or_default());
+    let draft_dir = super::draft::draft_path(load.given("--draft"), &o.model);
     let depth = load.count("--mtp", 1);
     let b = begin(load, &settings, o.slots > 1)?;
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
