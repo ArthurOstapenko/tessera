@@ -6,7 +6,11 @@ use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{Draft, Extent, Kernel, Source, T, Term, Tree};
 
 const WIDE: u32 = 4;
-tessera_lower::knob!("dflash_conv", "vec", 1, 4);
+
+tessera_lower::knob_table! {
+    kernel "dflash_conv";
+    vec = WIDE as usize, knob 1..=4;
+}
 
 /// One thread per channel or quad across `(picks, block, hidden)`.
 #[kernel]
@@ -387,19 +391,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let base_src = peel_base(tree, base_raw);
     let (delta_src, delta_sides, delta_side) = peel_delta(tree, delta_raw, pb_max, taps, groups);
-    let wide = tree
-        .knobs
-        .at(
-            "dflash_conv",
-            "vec",
-            &tessera_lower::module::Target {
-                rows: pb_max as u64,
-                chip: &tree.chip,
-            },
-        )
-        .unwrap_or(WIDE as usize)
-        == WIDE as usize
-        && gs.is_multiple_of(WIDE as usize);
+    let target = tessera_lower::module::Target {
+        rows: pb_max as u64,
+        chip: &tree.chip,
+    };
+    let wide =
+        Tune::at(&tree.knobs, target).vec() == WIDE as usize && gs.is_multiple_of(WIDE as usize);
     let kernel = DFlashConv {
         picks,
         block,

@@ -170,7 +170,7 @@ fn explain_plain_reads() {
     let r1 = find_lanes(0);
     assert_eq!(
         (&r1["from"], &r1["value"], &r1["default"]),
-        (&json!("unset"), &Value::Null, &Value::Null)
+        (&json!("default"), &json!(32), &json!(32))
     );
     let r4 = find_lanes(1);
     assert_eq!((&r4["from"], &r4["value"]), (&json!("recipe"), &json!(4)));

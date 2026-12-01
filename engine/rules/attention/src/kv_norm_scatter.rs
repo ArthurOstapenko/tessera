@@ -7,7 +7,11 @@ use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree};
 
 const WIDE: u32 = 4;
-tessera_lower::knob!("kv_norm_scatter", "vec", 1, 4);
+
+tessera_lower::knob_table! {
+    kernel "kv_norm_scatter";
+    vec = WIDE as usize, knob 1..=4;
+}
 
 /// Normalizes each head row and writes into kept cache.
 #[kernel]
@@ -282,10 +286,7 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvNormScatter, [T; 3])> {
         rows: tok_rows as u64,
         chip: &tree.chip,
     };
-    let cap = tree
-        .knobs
-        .at("kv_norm_scatter", "vec", &target)
-        .unwrap_or(WIDE as usize);
+    let cap = Tune::at(&tree.knobs, target).vec();
     let k = KvNormScatter {
         vec: if cap < WIDE as usize { 1 } else { WIDE },
         lanes: tree.lanes,

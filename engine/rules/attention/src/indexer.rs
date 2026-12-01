@@ -5,7 +5,7 @@ use tessera_codegen::prelude::*;
 use tessera_graph::{Act, DType, Mask, Op, Order, Select, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Launch, Needs, Shape, Source, Step, T, Term, Tree, knob,
+    Arg, Draft, Extent, Kernel, Launch, Needs, Shape, Source, Step, T, Term, Tree,
 };
 
 /// Elements one wide load brings per lane.
@@ -14,9 +14,12 @@ const WIDE: u32 = 4;
 /// SIMD groups in one warp-parallel block.
 const WARPS: u32 = 8;
 
-knob!("indexer", "warps", 1, 32);
-knob!("indexer", "max_grid_warps", 4096, 2_097_152);
-knob!("indexer", "reg_slots", 4, MAX_SLOTS as u64);
+tessera_lower::knob_table! {
+    kernel "indexer";
+    warps = WARPS as usize, knob 1..=32;
+    max_grid_warps = MAX_WARPS, knob 4096..=2_097_152;
+    reg_slots = MAX_SLOTS, knob 4..=MAX_SLOTS as u64;
+}
 
 /// Floats of a key one lane holds in registers.
 const MAX_SLOTS: usize = 8;
@@ -665,16 +668,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         rows: sizes.rows as u64,
         chip: &tree.chip,
     };
-    let get = |key| tree.knobs.at("indexer", key, &target);
-    let cap = get("max_grid_warps").unwrap_or(MAX_WARPS);
-    let slots = get("reg_slots").unwrap_or(MAX_SLOTS);
+    let tune = Tune::at(&tree.knobs, target);
+    let cap = tune.max_grid_warps();
+    let slots = tune.reg_slots();
     let fits_warp = sizes.dim.is_multiple_of(WIDE as usize)
         && sizes.dim <= slots * tree.lanes
         && sizes.rows <= cap;
-    let warps = tree
-        .knobs
-        .get("indexer", "warps")
-        .map_or(WARPS, |w| w as u32);
+    let warps = Tune::of(&tree.knobs).warps() as u32;
     if fits_warp {
         drafts.push(
             Draft::new(

@@ -8,13 +8,16 @@ use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kernels::finish;
 use tessera_lower::sites::Matmul;
-use tessera_lower::{Backend, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree, knob};
+use tessera_lower::{Backend, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
 
 /// Rows a thread sums: each row keeps one sum.
 pub(crate) const THIN_ROWS: usize = 32;
 
-knob!("thin", "max_rows", 1, 64);
-knob!("thin", "split", 0, 1);
+tessera_lower::knob_table! {
+    kernel "thin";
+    max_rows = THIN_ROWS, knob 1..=64;
+    split, knob 0..=1, unset;
+}
 
 /// Kernel names: rows whole, then rows split.
 const KINDS: [&str; 2] = ["thin", "thin_split"];
@@ -173,8 +176,9 @@ fn thin_launches(k: &Thin, step: &Step) -> Vec<Launch> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let max_rows = tree.knobs.get("thin", "max_rows").unwrap_or(THIN_ROWS);
-    let knob = tree.knobs.get("thin", "split");
+    let tune = Tune::of(&tree.knobs);
+    let max_rows = tune.max_rows();
+    let knob = tune.split();
     let keep = |m: &Matmul| {
         // `lanes` splits rows faster where it fits.
         let fallback = untiled(tree) && !lanes::fits(tree, m);

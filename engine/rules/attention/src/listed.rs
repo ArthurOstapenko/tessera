@@ -9,7 +9,7 @@ use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{Load as Stored, kv_read, plain, writable};
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Launch, Needs, Read, Shape, Source, Step, T, Term, Tree, knob,
+    Arg, Draft, Extent, Kernel, Launch, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 
 /// Elements one wide load brings per lane.
@@ -18,8 +18,11 @@ const WIDE: u32 = 4;
 /// SIMD groups sharing one query row and head.
 const WARPS: u32 = 8;
 
-knob!("listed_fused", "warps", 1, 32);
-knob!("listed_fused", "reg_slots", 4, MAX_SLOTS as u64);
+tessera_lower::knob_table! {
+    kernel "listed_fused";
+    warps = WARPS as usize, knob 1..=32;
+    reg_slots = MAX_SLOTS, knob 4..=MAX_SLOTS as u64;
+}
 
 /// Floats of a head one lane holds in registers.
 const MAX_SLOTS: usize = 20;
@@ -635,10 +638,7 @@ impl Sizes {
             rows: (self.lists() / self.heads) as u64,
             chip: &tree.chip,
         };
-        let slots = tree
-            .knobs
-            .at("listed_fused", "reg_slots", &target)
-            .unwrap_or(MAX_SLOTS);
+        let slots = Tune::at(&tree.knobs, target).reg_slots();
         self.check_fused_cap(tree.lanes, slots)
     }
 }
@@ -979,10 +979,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 fn propose_fused(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (sizes, reads) = site(tree, at)?;
-    let warps = tree
-        .knobs
-        .get("listed_fused", "warps")
-        .map_or(WARPS, |w| w as u32);
+    let warps = Tune::of(&tree.knobs).warps() as u32;
     sizes.check_slots(tree).ok()?;
     Some(vec![Draft::new(
         ListedAttend(sizes, warps, 1, tree.lanes),

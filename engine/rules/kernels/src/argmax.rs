@@ -9,31 +9,16 @@ use tessera_lower::{
 
 use crate::radix::{HIST_BINS, RADIX_MAX_K, RADIX_THREADS, RadixTopK};
 
-/// The most threads that share one row's scan.
-const PARTS: usize = 512;
-
-/// Threads per row in the final argmax reduction.
-const ARGMAX_THREADS: u32 = 256;
-
-/// Threads per winning chunk in parallel `chunk_top`.
-const CHUNK_THREADS: u32 = 128;
-
-/// Threads per row in shared-memory `merge_top`.
-const MERGE_THREADS: u32 = 256;
-
-/// Maximum candidate list cached in shared memory by `merge_top`.
-const MERGE_MAX: u32 = 1024;
-
 tessera_lower::knob_table! {
     kernel "argmax" as ArgmaxTune;
-    parts = PARTS, knob 1..=4096;
+    parts = 512, knob 1..=4096;
     chunk_min_width = 512, knob 1..=1_048_576;
     chunk_max_k = 32, knob 1..=64;
     radix_min_k = 33, knob 2..=8192;
-    argmax_threads = ARGMAX_THREADS as usize, knob 32..=1024;
-    chunk_threads = CHUNK_THREADS as usize, knob 32..=1024;
-    merge_threads = MERGE_THREADS as usize, knob 32..=1024;
-    merge_max = MERGE_MAX as usize, knob 32..=4096;
+    argmax_threads = 256, knob 32..=1024;
+    chunk_threads = 128, knob 32..=1024;
+    merge_threads = 256, knob 32..=1024;
+    merge_max = 1024, knob 32..=4096;
     radix_threads = RADIX_THREADS as usize, knob 64..=1024;
     cache_keys, knob 0..=1, unset;
 }

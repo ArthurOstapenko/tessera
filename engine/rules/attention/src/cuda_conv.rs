@@ -8,7 +8,7 @@ use tessera_graph::{Op, Order};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
     Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Read, Shape,
-    Source, Step, T, Term, Tree, knob, load_key,
+    Source, Step, T, Term, Tree, load_key,
 };
 
 const KERNEL: &str = include_str!("cuda_conv.cu");
@@ -21,11 +21,18 @@ const ROWS_THREADS: usize = 32;
 const RTILE: usize = 16;
 const ROWS_SMEM: usize = 576;
 
-knob!("conv_span_cuda", "span_rows", 1, 65);
-knob!("conv_span_cuda", "warps", 1, 16);
-knob!("conv_span_cuda", "rtile", 4, 64);
-knob!("conv_span_cuda", "min_blocks", 1, 16);
-knob!("conv_rows_cuda", "min_blocks", 1, 16);
+tessera_lower::knob_table! {
+    kernel "conv_span_cuda" as SpanTune;
+    span_rows = SPAN_ROWS, knob 1..=65;
+    warps = DEFAULT_WARPS, knob 1..=16;
+    rtile = RTILE, knob 4..=64;
+    min_blocks, knob 1..=16, unset;
+}
+
+tessera_lower::knob_table! {
+    kernel "conv_rows_cuda" as RowsTune;
+    min_blocks, knob 1..=16, unset;
+}
 
 tessera_device::device_module!(
     pub cuda_conv_source,
@@ -300,11 +307,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if rows.most() == 0 {
         return None;
     }
-    let span_rows = tree
-        .knobs
-        .get("conv_span_cuda", "span_rows")
-        .unwrap_or(SPAN_ROWS);
-    let span = rows.most() >= span_rows;
+    let span_tune = SpanTune::of(&tree.knobs);
+    let span = rows.most() >= span_tune.span_rows();
     if node.form.name() != "f32" || tree.node(x).form.name() != "f32" {
         return None;
     }
@@ -334,28 +338,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         reads.push(Read::Node(res));
     }
     reads.push(Read::Kept(idx));
-    let warps = if span {
-        tree.knobs
-            .get("conv_span_cuda", "warps")
-            .unwrap_or(DEFAULT_WARPS)
-    } else {
-        1
-    };
-    let rtile = if span {
-        tree.knobs.get("conv_span_cuda", "rtile").unwrap_or(RTILE)
-    } else {
-        RTILE
-    };
+    let warps = if span { span_tune.warps() } else { 1 };
+    let rtile = if span { span_tune.rtile() } else { RTILE };
     let threads = if span { warps * 32 } else { ROWS_THREADS };
     let max_blk = (MAX_SM_THREADS / threads).max(1);
-    let req_blk = tree.knobs.get(
-        if span {
-            "conv_span_cuda"
-        } else {
-            "conv_rows_cuda"
-        },
-        "min_blocks",
-    );
+    let req_blk = if span {
+        span_tune.min_blocks()
+    } else {
+        RowsTune::of(&tree.knobs).min_blocks()
+    };
     if let Some(mb) = req_blk
         && mb > max_blk
     {

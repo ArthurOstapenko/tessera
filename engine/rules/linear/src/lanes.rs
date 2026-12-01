@@ -6,7 +6,7 @@ use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Matmul;
-use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree, knob};
+use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
 
 /// Elements one wide load brings a lane.
 const WIDE: u32 = 4;
@@ -23,11 +23,14 @@ const SPLIT_ROWS: usize = 16;
 /// Columns one SIMD group sums when the rows split.
 const COLS: usize = 4;
 
-knob!("lanes", "max_rows", 1, 64);
-knob!("lanes", "split", 0, 1);
-knob!("lanes", "split_rows", 1, 64);
-knob!("lanes", "cols", 1, 8);
-knob!("lanes", "ahead", 1, 16);
+tessera_lower::knob_table! {
+    kernel "lanes";
+    max_rows = ROWS, knob 1..=64;
+    split, knob 0..=1, unset;
+    split_rows = SPLIT_ROWS, knob 1..=64;
+    cols = COLS, knob 1..=8;
+    ahead, knob 1..=16, dynamic;
+}
 
 /// Kernel names: rows whole, then rows split.
 const KINDS: [&str; 2] = ["lanes", "lanes_split"];
@@ -311,9 +314,9 @@ pub(crate) fn fits(tree: &Tree, m: &Matmul) -> bool {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let max_rows = tree.knobs.get("lanes", "max_rows").unwrap_or(ROWS);
-    let knob = tree.knobs.get("lanes", "split");
-    let splits = knob.map_or(untiled(tree), |v| v != 0);
+    let tune = Tune::of(&tree.knobs);
+    let max_rows = tune.max_rows();
+    let splits = tune.split().map_or(untiled(tree), |v| v != 0);
     let keep = |m: &Matmul| fits(tree, m) && (splits || m.m <= max_rows);
     let (product, reads) = Product::find_if(tree, at, keep)?;
     let gap = product.form.pairs() as u32;
@@ -322,13 +325,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         (0, false) => AHEAD,
         _ => 2,
     };
-    let ahead = tree
-        .knobs
-        .get("lanes", "ahead")
-        .map_or(default_ahead, |v| v as u32);
+    let ahead = tune.ahead(|| default_ahead as usize) as u32;
     let len = product.outputs();
-    let split_rows = tree.knobs.get("lanes", "split_rows").unwrap_or(SPLIT_ROWS);
-    let cols = tree.knobs.get("lanes", "cols").unwrap_or(COLS);
+    let split_rows = tune.split_rows();
+    let cols = tune.cols();
     let rows = Rows::of(product.m, max_rows, ROWS).chunked(product.m, split_rows, cols);
     if !product.indexed(rows, tree.lanes) {
         return None;
