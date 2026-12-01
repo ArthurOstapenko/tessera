@@ -114,15 +114,16 @@ fn split_matches_cpu() {
     let mut draws = Noise(29);
     let residual: Finish = |x, product| x.add(&product);
     let gate: Finish = |x, product| product.act(Act::Silu).mul(x);
-    // Three chunks, the last one short.
+    // Several chunks, the last one short.
     let (k, n, m) = (64usize, 64usize, 70usize);
+    // Three columns leave a short set at `n`.
     let cases = [
-        (residual, "f32", "thin"),
-        (gate, "bf16", "thin"),
-        (gate, "f32", "lanes"),
-        (residual, "bf16", "lanes"),
+        (residual, "f32", "thin", ""),
+        (gate, "bf16", "thin", ""),
+        (gate, "f32", "lanes", ""),
+        (residual, "bf16", "lanes", "lanes:cols=3"),
     ];
-    for (finish, form, rule) in cases {
+    for (finish, form, rule, knob) in cases {
         let form = named(form).unwrap();
         let g = finished(k as u64, n as u64, finish);
         let w = noise(vec![n, k], &mut draws);
@@ -139,6 +140,9 @@ fn split_matches_cpu() {
                 .favoring(rule)
                 .pinned(Pins::all(form));
             device.knobs.parse(&format!("{rule}:split=1")).unwrap();
+            if !knob.is_empty() {
+                device.knobs.parse(knob).unwrap();
+            }
             let plan = lower(&g, 0, &[(Rows, m as u64)], &device).unwrap();
             let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
             let split: &'static str = format!("{rule}_split").leak();

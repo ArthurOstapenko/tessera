@@ -135,7 +135,7 @@ impl Thin {
         if self.rows.split {
             let build = || thin_split_ir(cap, x_form, form, out_form);
             let mut body = self.product.tree(self.variant(), build);
-            body.stmts.push(self.product.split_rows(cap, "sums"));
+            body.stmts.push(self.product.split_rows(self.rows, "sums"));
             return body;
         }
         let build = || thin_ir(m, cap, x_form, form, out_form);

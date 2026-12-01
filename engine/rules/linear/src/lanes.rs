@@ -17,8 +17,16 @@ const AHEAD: u32 = 4;
 /// Rows a SIMD group sums: each row keeps one sum.
 const ROWS: usize = 32;
 
+/// Rows of one chunk when the rows split.
+const SPLIT_ROWS: usize = 16;
+
+/// Columns one SIMD group sums when the rows split.
+const COLS: usize = 4;
+
 knob!("lanes", "max_rows", 1, 64);
 knob!("lanes", "split", 0, 1);
+knob!("lanes", "split_rows", 1, 64);
+knob!("lanes", "cols", 1, 8);
 knob!("lanes", "ahead", 1, 16);
 
 /// Kernel names: rows whole, then rows split.
@@ -27,108 +35,153 @@ const KINDS: [&str; 2] = ["lanes", "lanes_split"];
 /// Entry names, in the order of `KINDS`.
 const ENTRIES: [&str; 2] = ["linear", "linear_split"];
 
-/// A lanes kernel. The caller gives column and rows.
-macro_rules! linear_kernel {
-    (
-        $(#[$doc:meta])* $name:ident,
-        [$n:ident, $k:ident, $group:ident, $col:ident, $r:ident],
-        [$cap:ident, $count:ident],
-        [$($scalars:tt)*],
-        [$($builds:tt)*],
-        [$($column:tt)*],
-        [$($from:tt)*]
-    ) => {
-        $(#[$doc])*
-        #[kernel]
-        #[allow(clippy::too_many_arguments)]
-        fn $name<const WIDE: u32>(
-            #[form(x_form)] x: Buf<Dyn>,
-            #[form(form)] w: Buf<Dyn>,
-            #[form(out_form)] out: BufMut<Dyn>,
-            $($scalars)*
-            $n: u32,
-            $k: u32,
-            #[build] lanes: u32,
-            $($builds)*
-            #[build] ahead: u32,
-            #[build] x_form: &'static dyn Stored,
-            #[build] form: &'static dyn Stored,
-            #[build] out_form: &'static dyn Stored,
-            #[build] gap: u32,
-            #[build] per: u32,
-            #[build] span: u32,
-        ) {
-            let $group = gid() / lanes;
-            $($column)*
-            let at = $col as u64 * $k as u64;
-            let mut s = local::<f32>($cap);
-            for $r in 0..$count as u32 {
-                s[$r as usize] = 0.0;
-            }
-            // `per` lanes share a `span`, their loads `gap` apart.
-            for i in ((lane() / per) * span + (lane() % per) * WIDE..$k)
-                .by(lanes / per * span)
-                .unroll(ahead)
-            {
-                for h in 0..span / (WIDE * per) {
-                    let o = i + h * gap;
-                    let c = w.load4(at + o as u64);
-                    for $r in 0..$count as u32 {
-                        let v = x.load4($($from)* $r as u64 * $k as u64 + o as u64);
-                        s[$r as usize] += v.x * c.x;
-                        s[$r as usize] += v.y * c.y;
-                        s[$r as usize] += v.z * c.z;
-                        s[$r as usize] += v.w * c.w;
-                    }
-                }
-            }
-            for $r in 0..$count as u32 {
-                s[$r as usize] = sum32(s[$r as usize]);
-            }
-            if lane() != 0 {
-                return;
+/// Lanes sum parts of every row, then the group reduces.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+fn linear<const WIDE: u32>(
+    #[form(x_form)] x: Buf<Dyn>,
+    #[form(form)] w: Buf<Dyn>,
+    #[form(out_form)] out: BufMut<Dyn>,
+    n: u32,
+    k: u32,
+    #[build] lanes: u32,
+    #[build] m: usize,
+    #[build] rows_cap: usize,
+    #[build] ahead: u32,
+    #[build] x_form: &'static dyn Stored,
+    #[build] form: &'static dyn Stored,
+    #[build] out_form: &'static dyn Stored,
+    #[build] gap: u32,
+    #[build] per: u32,
+    #[build] span: u32,
+) {
+    let col = gid() / lanes;
+    if col >= n {
+        return;
+    }
+    let at = col as u64 * k as u64;
+    let mut s = local::<f32>(rows_cap);
+    for r in 0..m as u32 {
+        s[r as usize] = 0.0;
+    }
+    // `per` lanes share a `span`, their loads `gap` apart.
+    for i in ((lane() / per) * span + (lane() % per) * WIDE..k)
+        .by(lanes / per * span)
+        .unroll(ahead)
+    {
+        for h in 0..span / (WIDE * per) {
+            let o = i + h * gap;
+            let c = w.load4(at + o as u64);
+            for r in 0..m as u32 {
+                let v = x.load4(r as u64 * k as u64 + o as u64);
+                s[r as usize] += v.x * c.x;
+                s[r as usize] += v.y * c.y;
+                s[r as usize] += v.z * c.z;
+                s[r as usize] += v.w * c.w;
             }
         }
-    };
+    }
+    for r in 0..m as u32 {
+        s[r as usize] = sum32(s[r as usize]);
+    }
+    if lane() != 0 {
+        return;
+    }
 }
 
-linear_kernel!(
-    /// Lanes sum parts of every row, then the group reduces.
-    linear,
-    [n, k, col, col, r],
-    [rows_cap, m],
-    [],
-    [#[build] m: usize, #[build] rows_cap: usize,],
-    [
-        if col >= n {
-            return;
+/// `linear` for many rows: `rows` by `cols` per SIMD group.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+fn linear_split<const WIDE: u32>(
+    #[form(x_form)] x: Buf<Dyn>,
+    #[form(form)] w: Buf<Dyn>,
+    #[form(out_form)] out: BufMut<Dyn>,
+    m: u32,
+    n: u32,
+    k: u32,
+    #[build] lanes: u32,
+    #[build] rows: usize,
+    #[build] cols: usize,
+    #[build] ahead: u32,
+    #[build] x_form: &'static dyn Stored,
+    #[build] form: &'static dyn Stored,
+    #[build] out_form: &'static dyn Stored,
+    #[build] gap: u32,
+    #[build] per: u32,
+    #[build] span: u32,
+) {
+    let group = gid() / lanes;
+    let sets = (n + cols as u32 - 1) / cols as u32;
+    let col = group % sets * cols as u32;
+    let start = group / sets * rows as u32;
+    if start >= m {
+        return;
+    }
+    // The last chunk moves back to end at `m`.
+    let mut base = start;
+    if start + rows as u32 > m {
+        base = m - rows as u32;
+    }
+    let from = base as u64 * k as u64;
+    let mut s = local::<f32>(rows * cols);
+    for j in 0..(rows * cols) as u32 {
+        s[j as usize] = 0.0;
+    }
+    // Each row's four loaded elements, one array per element.
+    let mut vx = local::<f32>(rows);
+    let mut vy = local::<f32>(rows);
+    let mut vz = local::<f32>(rows);
+    let mut vw = local::<f32>(rows);
+    // The same for each column's weights.
+    let mut bx = local::<f32>(cols);
+    let mut by = local::<f32>(cols);
+    let mut bz = local::<f32>(cols);
+    let mut bw = local::<f32>(cols);
+    for i in ((lane() / per) * span + (lane() % per) * WIDE..k)
+        .by(lanes / per * span)
+        .unroll(ahead)
+    {
+        for h in 0..span / (WIDE * per) {
+            let o = i + h * gap;
+            // All loads go out before any sum, so they overlap.
+            for c in 0..cols as u32 {
+                // Columns past `n` read the last row of `w`.
+                let mut wc = col + c;
+                if wc >= n {
+                    wc = n - 1;
+                }
+                let b = w.load4(wc as u64 * k as u64 + o as u64);
+                bx[c as usize] = b.x;
+                by[c as usize] = b.y;
+                bz[c as usize] = b.z;
+                bw[c as usize] = b.w;
+            }
+            for r in 0..rows as u32 {
+                let a = x.load4(from + r as u64 * k as u64 + o as u64);
+                vx[r as usize] = a.x;
+                vy[r as usize] = a.y;
+                vz[r as usize] = a.z;
+                vw[r as usize] = a.w;
+            }
+            // Each row's values die after its row.
+            for r in 0..rows as u32 {
+                for c in 0..cols as u32 {
+                    let j = (r * cols as u32 + c) as usize;
+                    s[j] += vx[r as usize] * bx[c as usize];
+                    s[j] += vy[r as usize] * by[c as usize];
+                    s[j] += vz[r as usize] * bz[c as usize];
+                    s[j] += vw[r as usize] * bw[c as usize];
+                }
+            }
         }
-    ],
-    []
-);
-
-linear_kernel!(
-    /// `linear` for many rows: each SIMD group sums `rows` rows.
-    linear_split,
-    [n, k, group, col, r],
-    [rows, rows],
-    [m: u32,],
-    [#[build] rows: usize,],
-    [
-        let col = group % n;
-        let start = group / n * rows as u32;
-        if start >= m {
-            return;
-        }
-        // The last chunk moves back to end at `m`.
-        let mut base = start;
-        if start + rows as u32 > m {
-            base = m - rows as u32;
-        }
-        let from = base as u64 * k as u64;
-    ],
-    [from +]
-);
+    }
+    for j in 0..(rows * cols) as u32 {
+        s[j as usize] = sum32(s[j as usize]);
+    }
+    if lane() != 0 {
+        return;
+    }
+}
 
 /// `x[m, k]` times `w[n, k]` transposed, per SIMD group.
 #[derive(Clone, Debug, Kernel)]
@@ -143,9 +196,9 @@ linear_kernel!(
     order = Order::PerConfig,
     source = self.product.source(self.tree(), self.rows.kind(ENTRIES)),
     launches = lanes_launches,
-    shape = Shape::Line(self.product.n * self.chunks() * self.lanes),
+    shape = Shape::Line(self.groups() * self.lanes),
     load = lanes_load,
-    load_key = self.product.rows_key(self.rows, (self.rows.cap, self.ahead)),
+    load_key = self.key(),
     unproven,
 )]
 pub(crate) struct Lanes {
@@ -160,15 +213,28 @@ impl Lanes {
         self.rows.kind(KINDS)
     }
 
-    fn chunks(&self) -> usize {
-        self.product.chunks(self.rows)
+    /// SIMD groups in the launch.
+    fn groups(&self) -> usize {
+        self.product.sets(self.rows) * self.product.chunks(self.rows)
+    }
+
+    fn key(&self) -> u64 {
+        let key = (self.rows.cap, self.ahead);
+        match self.rows.split {
+            true => self.product.rows_key(self.rows, (key, self.rows.cols)),
+            false => self.product.rows_key(self.rows, key),
+        }
     }
 
     /// Variant key shared by IR and loop-trip caches.
     fn variant(&self) -> Variant {
-        let rows = self.product.fixed_rows(self.rows);
+        // A split text fixes its columns, not its rows.
+        let fixed = match self.rows.split {
+            true => self.rows.cols,
+            false => self.product.m,
+        };
         let (cap, ahead) = (self.rows.cap as u8, self.ahead as usize);
-        let mut key = self.product.variant(self.kind(), rows, cap, ahead);
+        let mut key = self.product.variant(self.kind(), fixed, cap, ahead);
         key.7 = self.lanes;
         key
     }
@@ -186,11 +252,14 @@ impl Lanes {
         let (per, span) = ((gap / WIDE).max(1), (2 * gap).max(WIDE));
         let (cap, ahead, lanes) = (self.rows.cap, self.ahead, self.lanes as u32);
         if self.rows.split {
+            let cols = self.rows.cols;
             let build = || {
-                linear_split_ir::<WIDE>(lanes, cap, ahead, x_form, form, out_form, gap, per, span)
+                linear_split_ir::<WIDE>(
+                    lanes, cap, cols, ahead, x_form, form, out_form, gap, per, span,
+                )
             };
             let mut body = self.product.tree(self.variant(), build);
-            body.stmts.push(self.product.split_rows(cap, "s"));
+            body.stmts.push(self.product.split_rows(self.rows, "s"));
             return body;
         }
         let build =
@@ -213,12 +282,13 @@ fn lanes_load(k: &Lanes, _: usize) -> Option<Load> {
     } = k.product;
     let loads = 1 + usize::from(form.pairs() > 0);
     let bytes = form.bytes(WIDE as usize) * loads;
+    let chunks = k.product.chunks(k.rows);
     Some(Load {
-        threads: n * k.chunks() * k.lanes,
+        threads: k.groups() * k.lanes,
         group: 256,
         trips: depth.div_ceil(k.lanes * WIDE as usize * loads) as f64,
         trip: k.product.trip(k.variant(), || k.tree()),
-        reads: k.product.chunk_reads(k.chunks()),
+        reads: k.product.chunk_reads(chunks),
         written: out_form.bytes(m * n) as f64,
         flight: (bytes * k.ahead as usize) as f64,
         ..Load::default()
@@ -257,7 +327,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .get("lanes", "ahead")
         .map_or(default_ahead, |v| v as u32);
     let len = product.outputs();
-    let rows = Rows::of(product.m, max_rows, ROWS);
+    let split_rows = tree.knobs.get("lanes", "split_rows").unwrap_or(SPLIT_ROWS);
+    let cols = tree.knobs.get("lanes", "cols").unwrap_or(COLS);
+    let rows = Rows::of(product.m, max_rows, ROWS).chunked(product.m, split_rows, cols);
     if !product.indexed(rows, tree.lanes) {
         return None;
     }

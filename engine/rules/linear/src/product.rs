@@ -149,10 +149,12 @@ pub struct Product {
 /// How a kernel takes the rows: whole, or in chunks.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rows {
-    /// Sums one thread group keeps.
+    /// Rows one thread group sums.
     pub cap: usize,
-    /// Each group sums `cap` rows of one column.
+    /// Each group sums `cap` rows of `cols` columns.
     pub split: bool,
+    /// Columns one thread group sums.
+    pub cols: usize,
 }
 
 impl Rows {
@@ -162,11 +164,25 @@ impl Rows {
             true => Self {
                 cap: most,
                 split: true,
+                cols: 1,
             },
             false => Self {
                 cap: m.max(least),
                 split: false,
+                cols: 1,
             },
+        }
+    }
+
+    /// Chunks of `rows` rows, `cols` columns to a group.
+    pub(crate) fn chunked(self, m: usize, rows: usize, cols: usize) -> Self {
+        match self.split {
+            true => Self {
+                cap: rows.min(m),
+                cols,
+                ..self
+            },
+            false => self,
         }
     }
 
@@ -359,30 +375,49 @@ impl Product {
         }
     }
 
+    /// Column sets: one thread group each, per chunk.
+    pub(crate) fn sets(&self, rows: Rows) -> usize {
+        self.n.div_ceil(rows.cols)
+    }
+
     /// Whether 32 bits index every thread, `per` to a group.
     pub(crate) fn indexed(&self, rows: Rows, per: usize) -> bool {
-        let groups = self.n.checked_mul(self.chunks(rows));
+        let groups = self.sets(rows).checked_mul(self.chunks(rows));
         let threads = groups.and_then(|g| g.checked_mul(per));
         threads.is_some_and(|t| u32::try_from(t).is_ok())
     }
 
     /// Chunk rows from `start` on, through the stages.
-    pub(crate) fn split_rows(&self, rows: usize, sums: &str) -> Stmt {
+    pub(crate) fn split_rows(&self, rows: Rows, sums: &str) -> Stmt {
         let row = Expr::bin(BinOp::Add, Expr::var("base"), Expr::var("r"));
-        let sum = Expr::index(Expr::var(sums), Expr::var("r"));
-        let at = place(row.clone(), Expr::var("col"));
-        Stmt::For {
-            var: "r".into(),
+        let loop_over = |var: &str, to: usize, body: Vec<Stmt>| Stmt::For {
+            var: var.into(),
             from: Expr::Int(0),
-            to: Expr::Int(rows as i64),
+            to: Expr::Int(to as i64),
             step: Expr::Int(1),
             unroll: 0,
-            body: vec![Stmt::If {
-                cond: Expr::bin(BinOp::Ge, row, Expr::var("start")),
-                then: finish(&self.after, sum, at),
-                els: Vec::new(),
-            }],
+            body,
+        };
+        let when = |cond: Expr, then: Vec<Stmt>| Stmt::If {
+            cond,
+            then,
+            els: Vec::new(),
+        };
+        let own = Expr::bin(BinOp::Ge, row.clone(), Expr::var("start"));
+        if rows.cols == 1 {
+            let sum = Expr::index(Expr::var(sums), Expr::var("r"));
+            let at = place(row, Expr::var("col"));
+            return loop_over("r", rows.cap, vec![when(own, finish(&self.after, sum, at))]);
         }
+        // Sums lie row by row, `cols` to a row.
+        let cols = Expr::Int(rows.cols as i64);
+        let j = Expr::bin(BinOp::Mul, Expr::var("r"), cols);
+        let sum = Expr::index(Expr::var(sums), Expr::bin(BinOp::Add, j, Expr::var("c")));
+        let col = Expr::bin(BinOp::Add, Expr::var("col"), Expr::var("c"));
+        let inside = Expr::bin(BinOp::Lt, col.clone(), Expr::var("n"));
+        let store = when(inside, finish(&self.after, sum, place(row, col)));
+        let across = loop_over("c", rows.cols, vec![store]);
+        loop_over("r", rows.cap, vec![when(own, vec![across])])
     }
 
     /// `read_bytes`, with `w` streamed once per chunk.
