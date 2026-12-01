@@ -23,9 +23,13 @@ mod admit_test;
 pub(crate) const DEFAULT_CHUNK: usize = tessera_engine_settings::FAST_MAX_ROWS;
 
 pub(crate) mod mode;
+use mode::Mode;
 #[cfg(test)]
 mod mode_test;
 mod preempt;
+pub(crate) mod tuned;
+#[cfg(test)]
+mod tuned_test;
 mod wire;
 use preempt::{PausedActive, PausedPrefill, ResumeState};
 pub(crate) use preempt::{notify_kept, queue_request};
@@ -43,6 +47,8 @@ pub(crate) struct BatchCore<'a> {
     pub(crate) free: Vec<u32>,
     pub(crate) kept: Option<Kept>,
     pub(crate) admit: Box<dyn admit::Admit>,
+    /// KV pool growth, then idle pool size, as percents.
+    pub(crate) pool: [usize; 2],
     pub(crate) hash: u32,
 }
 
@@ -77,6 +83,7 @@ impl<'a> BatchCore<'a> {
             free,
             kept,
             admit: Box::new(admit::Headroom::default()),
+            pool: [200, 200],
             hash: FNV_SEED,
         }
     }
@@ -146,7 +153,7 @@ impl<'a> BatchCore<'a> {
         if cur >= max || need <= cur {
             return;
         }
-        let target = (cur * 2).max(need).min(max);
+        let target = self.grown(cur).max(need).min(max);
         if let Ok(got) = self.target.resize_kv_pool(target)
             && let Some(kept) = &mut self.kept
         {
@@ -451,7 +458,7 @@ pub struct BatchMtp<'a> {
     pub(crate) paused_active: VecDeque<PausedActive>,
     pub(crate) paused_prefill: VecDeque<PausedPrefill>,
     pub(crate) reuse: bool,
-    pub(crate) mode: Box<dyn mode::Mode>,
+    pub(crate) mode: mode::Lone,
 }
 
 impl<'a> BatchMtp<'a> {
@@ -485,7 +492,7 @@ impl<'a> BatchMtp<'a> {
             paused_active: VecDeque::new(),
             paused_prefill: VecDeque::new(),
             reuse: false,
-            mode: Box::new(mode::Lone::default()),
+            mode: mode::Lone::default(),
         })
     }
 
@@ -568,6 +575,9 @@ batch_methods!(BatchMtp, reuse);
 impl<'a> RoundHost<'a> for BatchMtp<'a> {
     fn core(&mut self) -> &mut BatchCore<'a> {
         &mut self.core
+    }
+    fn lone(&mut self) -> Option<&mut mode::Lone> {
+        Some(&mut self.mode)
     }
     fn is_busy(&self) -> bool {
         self.busy()

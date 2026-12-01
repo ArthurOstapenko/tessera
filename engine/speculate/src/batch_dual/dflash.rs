@@ -139,6 +139,12 @@ impl<'a> BatchDFlash<'a> {
         })
     }
 
+    /// Takes runtime knobs. `--max-batch-rows` goes after.
+    pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
+        self.core.tune(&knob);
+        self
+    }
+
     /// Configures adaptive or truncated draft length selection.
     pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
         let tokens = self.adaptive.tokens().clone();

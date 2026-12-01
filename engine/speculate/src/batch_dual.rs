@@ -1,5 +1,6 @@
 //! Solo DFlash/MTP promotion and paged KV growth for `BatchMtp`.
 
+use crate::batch_spec::mode::Mode;
 use crate::batch_spec::{ActiveSeq, BatchMtp, DraftJob, prefill_len};
 use crate::dual::{DualSelector, DualState, DualStep, split_taps};
 use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp_batch, flush_mtp, take_cols};
@@ -12,12 +13,6 @@ use tessera_engine_hooks::Kept;
 use tessera_engine_hooks::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
 use tessera_engine_hooks::{Error, Head, Hooks, Row, TapsBuf, TapsIn, VerifyOut};
 use tessera_lower::Wants;
-
-/// Pool growth, as a percent of its pages.
-const GROW_PERCENT: usize = 200;
-
-/// Idle pool size kept, as a percent of the least.
-const KEEP_PERCENT: usize = 200;
 
 mod dflash;
 mod dual_batch;
@@ -83,7 +78,8 @@ impl<'a> BatchMtp<'a> {
 
     pub(crate) fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
         let max = self.max_pool_pages();
-        let grow = |k: &Kept| k.grow_target(min_pages, max, GROW_PERCENT);
+        let percent = self.core.pool[0];
+        let grow = |k: &Kept| k.grow_target(min_pages, max, percent);
         let Some((cur, target)) = self.core.kept.as_ref().and_then(grow) else {
             return Ok(false);
         };
@@ -110,11 +106,12 @@ impl<'a> BatchMtp<'a> {
             return;
         }
         let min = self.core.target.min_pool_pages();
+        let keep = self.core.pool[1];
         if !self
             .core
             .kept
             .as_ref()
-            .is_some_and(|k| k.oversized(min, KEEP_PERCENT))
+            .is_some_and(|k| k.oversized(min, keep))
         {
             return;
         }
@@ -141,7 +138,7 @@ impl<'a> BatchMtp<'a> {
                     if cur >= max {
                         return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                     }
-                    let target = (cur * GROW_PERCENT / 100).max(cur + extra).min(max);
+                    let target = self.core.grown(cur).max(cur + extra).min(max);
                     if !self.grow_kv_pool(target)? {
                         return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                     }

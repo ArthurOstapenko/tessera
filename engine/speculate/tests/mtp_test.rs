@@ -222,6 +222,23 @@ fn batch_mtp_matches_target() {
 
 #[test]
 fn batch_mtp_ranked_matches() {
+    ranked_matches(|batch| batch.with_prefill_chunk(3));
+}
+
+#[test]
+fn batch_mtp_ranked_knobs() {
+    ranked_matches(|batch| {
+        batch.with_knobs(|kernel, name| match (kernel, name) {
+            ("batch", "rows") => Some(2),
+            ("kv", "grow_percent") => Some(150),
+            ("spec", "solo_least") => Some(1),
+            _ => None,
+        })
+    });
+}
+
+/// Leader batch rows 3. `setup` sets the follower batch.
+fn ranked_matches(setup: for<'a> fn(BatchMtp<'a>) -> BatchMtp<'a>) {
     let mut t_cfg = mla_cfg(true, 512);
     t_cfg.stack.vocab = 128;
     t_cfg.stack.max_seqs = 2;
@@ -239,9 +256,7 @@ fn batch_mtp_ranked_matches() {
             &s_f,
             (Box::new(s1), c1),
         );
-        BatchMtp::new(&mut te, &mut dr, 2)
-            .unwrap()
-            .with_prefill_chunk(3)
+        setup(BatchMtp::new(&mut te, &mut dr, 2).unwrap())
             .follow()
             .unwrap();
     });

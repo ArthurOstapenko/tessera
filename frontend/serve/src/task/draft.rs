@@ -373,9 +373,11 @@ fn serve_batch(
     kv_on: bool,
 ) -> Result<(), String> {
     let adaptive = sl.is_adaptive();
+    let knob = engine.knob_reader();
     let mut batch = BatchDFlash::new(engine, drafter)
         .map_err(|e| e.to_string())?
-        .with_spec_len(sl);
+        .with_spec_len(sl)
+        .with_knobs(knob);
     if adaptive {
         batch = batch.with_mode_tokens(mode_tokens(&generate));
     }

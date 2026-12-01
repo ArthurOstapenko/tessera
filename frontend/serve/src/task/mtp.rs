@@ -250,9 +250,11 @@ fn serve_batch(
         CostModel::mtp()
     };
     let sl = fine_conf(spec_len(load, cap, cost, true, false));
+    let knob = engine.knob_reader();
     let batch = BatchMtp::new(engine, drafter, cap)
         .map_err(|e| e.to_string())?
-        .with_spec_len(sl);
+        .with_spec_len(sl)
+        .with_knobs(knob);
     run_batch_loop(load, batch, generate)?;
     let _ = engine.dismiss();
     Ok(())
@@ -460,8 +462,10 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true, auto));
     let selector = DualSelector::new(d_sl, m_sl).with_mode_tokens(mode_tokens(&generate));
     if o.slots > 1 {
+        let knob = engine.knob_reader();
         let batch = BatchMtp::new_dual(&mut engine, &mut drafter, &mut mtp, depth, selector)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .with_knobs(knob);
         run_batch_loop(load, batch, generate)?;
         let _ = engine.dismiss();
         return Ok(());

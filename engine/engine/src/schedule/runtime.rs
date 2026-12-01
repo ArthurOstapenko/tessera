@@ -34,6 +34,21 @@ impl Engine {
         };
         self.device.knobs.at(kernel, name, &at)
     }
+
+    /// As `knob` with no answers decoding, apart from the engine.
+    pub fn knob_reader(&self) -> impl Fn(&str, &str) -> Option<usize> + Send + use<> {
+        let (knobs, chip) = (self.device.knobs.clone(), self.device.platform.arch.clone());
+        move |kernel, name| {
+            knobs.at(
+                kernel,
+                name,
+                &Target {
+                    rows: 0,
+                    chip: &chip,
+                },
+            )
+        }
+    }
 }
 
 impl Batch<'_> {
