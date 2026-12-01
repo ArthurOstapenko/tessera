@@ -177,7 +177,7 @@ fn codes_match_decode() {
             let want = run(&g, &weights, 0, std::slice::from_ref(&x)).unwrap();
             let mut device = Device::guess(&settings).pinned(Pins::all(form));
             // With no memory to widen into, host plans read codes.
-            device.platform.memory = 0;
+            device.platform.host_memory = 0;
             if fused {
                 device = device.favoring("turned");
             }

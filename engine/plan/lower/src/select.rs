@@ -190,7 +190,7 @@ fn select_with(
     let backend = tessera_engine_settings::Backend::named(&device.platform.backend);
     // The host plays tiles at any lane count.
     tree.tile_lanes = match (
-        device.platform.backend == tessera_platform::Platform::HOST,
+        device.platform.backend == tessera_platform::LowerPlatform::HOST,
         backend,
     ) {
         (true, _) => tree.lanes,

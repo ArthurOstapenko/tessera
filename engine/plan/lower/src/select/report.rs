@@ -8,7 +8,7 @@ use crate::tree::T;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use tessera_engine_settings::Backend;
-use tessera_platform::Platform;
+use tessera_platform::LowerPlatform;
 use tessera_sim::ZoneKind;
 
 /// Why one candidate fast-path rule did not cover a site.
@@ -204,7 +204,7 @@ struct GroupKey {
 type Groups = BTreeMap<GroupKey, (usize, f64)>;
 
 /// Whether `rule` targets the active `kind` and `platform` backend.
-fn applicable(rule: &Rule, kind: ZoneKind, platform: &Platform) -> bool {
+fn applicable(rule: &Rule, kind: ZoneKind, platform: &LowerPlatform) -> bool {
     if kind != ZoneKind::Gpu {
         return false;
     }

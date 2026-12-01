@@ -54,6 +54,84 @@ pub fn backend_of(row: &Row) -> &str {
     first.split(' ').next().unwrap_or("")
 }
 
+/// Platform facts that can change what lowering emits.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LowerPlatform {
+    pub backend: String,
+    /// The driver's architecture name: sm_121, gfx11_5, apple9.
+    pub arch: String,
+    pub name: String,
+    pub limits: Limits,
+    /// Streaming multiprocessors, or compute units.
+    pub units: usize,
+    /// Bytes a second from clock and bus, or zero.
+    pub bandwidth: f64,
+    /// Host RAM for CPU weight widening, zero on GPUs.
+    #[serde(default, alias = "memory")]
+    pub host_memory: u64,
+    pub row: Option<Row>,
+}
+
+impl LowerPlatform {
+    /// The host's backend name.
+    pub const HOST: &str = Platform::HOST;
+
+    /// The host, whose executor plays a small matrix unit.
+    pub fn host(limits: Limits) -> Self {
+        Platform::host(limits).into()
+    }
+
+    /// A device not asked yet, with `limits` and a unit.
+    pub fn assumed(limits: Limits) -> Self {
+        Platform::assumed(limits).into()
+    }
+
+    /// The backend and architecture, which rows and samples key on.
+    pub fn id(&self) -> String {
+        format!("{} {}", self.backend, self.arch)
+    }
+
+    /// The matrix unit's tile, if the table lists one.
+    pub fn tile(&self) -> Option<[usize; 3]> {
+        self.row.as_ref()?.tile
+    }
+
+    /// The bf16 tile, if the table lists one.
+    pub fn bf16_tile(&self) -> Option<[usize; 3]> {
+        self.row.as_ref()?.bf16_tile
+    }
+
+    /// The block-scaled mxfp8 tile, if the table lists one.
+    pub fn mxfp8_tile(&self) -> Option<[usize; 3]> {
+        self.row.as_ref()?.mxfp8_tile
+    }
+}
+
+impl From<Platform> for LowerPlatform {
+    fn from(p: Platform) -> Self {
+        let host_memory = match p.backend == Platform::HOST {
+            true => p.memory,
+            false => 0,
+        };
+        Self {
+            backend: p.backend,
+            arch: p.arch,
+            name: p.name,
+            limits: p.limits,
+            units: p.units,
+            bandwidth: p.bandwidth,
+            host_memory,
+            row: p.row,
+        }
+    }
+}
+
+impl From<&Platform> for LowerPlatform {
+    fn from(p: &Platform) -> Self {
+        p.clone().into()
+    }
+}
+
 /// A device as asked, plus its table row.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Platform {
@@ -140,19 +218,9 @@ impl Platform {
         }
     }
 
-    /// The backend and architecture, which rows and samples key on.
-    pub fn id(&self) -> String {
-        format!("{} {}", self.backend, self.arch)
-    }
-
     /// Whether the table knows this architecture.
     pub fn tabled(&self) -> bool {
         self.row.is_some()
-    }
-
-    /// The matrix unit's tile, if the table lists one.
-    pub fn tile(&self) -> Option<[usize; 3]> {
-        self.row.as_ref()?.tile
     }
 
     /// The bf16 tile, if the table lists one.
@@ -163,6 +231,11 @@ impl Platform {
     /// The block-scaled mxfp8 tile, if the table lists one.
     pub fn mxfp8_tile(&self) -> Option<[usize; 3]> {
         self.row.as_ref()?.mxfp8_tile
+    }
+
+    /// The subset of fields that can affect lowering.
+    pub fn lower(&self) -> LowerPlatform {
+        LowerPlatform::from(self)
     }
 }
 

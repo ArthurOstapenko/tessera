@@ -191,7 +191,7 @@ fn on_gpus(g: &Graph, rule: &'static Rule) {
 /// A device with a compiler, so lowering runs on CPU.
 fn compiling() -> Device {
     let mut device = Device::default();
-    device.platform = Platform::assumed(Limits::assumed());
+    device.platform = Platform::assumed(Limits::assumed()).into();
     device
 }
 

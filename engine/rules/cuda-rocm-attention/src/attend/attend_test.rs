@@ -460,7 +460,7 @@ fn mla64_wins() {
     let d64 = check_mla64(&tree, tree.outputs[0].0).unwrap().unwrap();
     assert_eq!(d64[0].kernel.name(), "fast_mla_attend_64");
     assert_eq!(d64[0].kernel.needs().dynamic_shared, MLA64_SMEM);
-    let mut plat = tessera_lower::Platform::host(tessera_lower::Limits {
+    let mut plat = tessera_lower::LowerPlatform::host(tessera_lower::Limits {
         lanes: 32,
         group_bytes: 48 * 1024,
         group_threads: 1024,

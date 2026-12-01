@@ -225,7 +225,7 @@ fn half_width_codegen_parity() {
                 .pinned(Pins::default().pin("w", load));
             // Keep coded weights on host instead of widening.
             if dev.platform.backend == Platform::HOST {
-                dev.platform.memory = 0;
+                dev.platform.host_memory = 0;
             }
             let plan = lower(&g, 0, &[(Rows, 4)], &dev).unwrap();
             assert_eq!(plan.weights[0].slot.form.name(), form.name());
