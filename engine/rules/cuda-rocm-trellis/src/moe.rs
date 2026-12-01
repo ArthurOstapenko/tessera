@@ -1,5 +1,6 @@
 //! CUDA picked trellis matmul for MoE experts.
 
+use super::moe_split::{DecodeKnobs, propose_split};
 use super::{
     arg_bits, dtr_needs, find_matmul, is_k2_form, prefill_source_with, ptr_pre_defs,
     trellis_source_with,
@@ -14,8 +15,8 @@ use tessera_lower::{
 };
 use tessera_mem::trellis::{parse_form_half, parse_mix_form};
 
-const BLOCK: usize = 128;
-const THREADS: usize = 256;
+pub(crate) const BLOCK: usize = 128;
+pub(crate) const THREADS: usize = 256;
 const SMEM: usize = 4096 * 4;
 const PF_SMEM: usize = SMEM + 128;
 const PREP_SMEM: usize = SMEM + 512;
@@ -110,19 +111,7 @@ fn entry_name(k: &PickedTrellis) -> &'static str {
 
 fn picked_source(k: &PickedTrellis) -> Source {
     let entry = entry_name(k);
-    let mut defs = Vec::new();
-    if k.bm.is_none() {
-        if let Some(c) = k.chunk {
-            defs.push(("PTR_CHUNK", c as usize));
-        }
-        if entry != "ptr_gen" && entry != "ptr_k2_gen" {
-            if let Some(mb) = k.min_blocks {
-                defs.push(("PTR_K3_MIN_BLOCKS", mb as usize));
-            }
-        } else if let Some(mb) = k.gen_min_blocks {
-            defs.push(("PTR_GEN_MIN_BLOCKS", mb as usize));
-        }
-    }
+    let mut defs = k.dk.defs(entry, k.bm);
     defs.push(("MMA_ONLY_KIND", if k.bm.is_some() { 3 } else { 2 }));
     if is_k2_form(k.bits, k.book) {
         defs.push(("MMA_ONLY_K2_GEN", 1));
@@ -152,7 +141,14 @@ fn picked_source(k: &PickedTrellis) -> Source {
         self.site.turned,
         self.site.post,
         self.site.form.name(),
-        (self.site.x_bf16, self.site.y_bf16, self.site.o_bf16, self.bm),
+        (
+            self.site.x_bf16,
+            self.site.y_bf16,
+            self.site.o_bf16,
+            self.bm,
+            self.dk.evict,
+            self.dk.pf_min_blocks,
+        ),
     )),
     unproven,
 )]
@@ -162,12 +158,10 @@ struct PickedTrellis {
     bits: u32,
     book: u32,
     bm: Option<usize>,
-    chunk: Option<u32>,
-    min_blocks: Option<u32>,
-    gen_min_blocks: Option<u32>,
+    dk: DecodeKnobs,
 }
 
-fn picked_needs(grouped: bool) -> Needs {
+pub(crate) fn picked_needs(grouped: bool) -> Needs {
     Needs {
         bf16_tile: true,
         ..needs(Backend::Cuda, if grouped { PF_SMEM } else { SMEM }, THREADS)
@@ -960,17 +954,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .unwrap_or(32);
     let grouped = site.rows > site.repeat && site.rows >= min_rows;
     let bm = grouped.then(|| group_bm(tree, site.rows, site.count));
-    let knob = |name| tree.knobs.get("picked_trellis", name).map(|v| v as u32);
-    let kernel = PickedTrellis {
-        site,
-        bits,
-        book,
-        bm,
-        chunk: knob("chunk"),
-        min_blocks: knob("min_blocks"),
-        gen_min_blocks: knob("gen_min_blocks"),
-    };
+    let dk = DecodeKnobs::read(&tree.knobs);
     if let Some(bm) = bm {
+        let kernel = PickedTrellis {
+            site,
+            bits,
+            book,
+            bm: Some(bm),
+            dk,
+        };
         let group = PickGroup {
             rows: site.rows,
             count: site.count,
@@ -988,6 +980,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Draft::new(kernel, pf_reads, site.rows * site.n),
         ]);
     }
+    if let Some(split_drafts) = propose_split(&tree.knobs, site, bits, book, dk, &reads) {
+        return Some(split_drafts);
+    }
+    let kernel = PickedTrellis {
+        site,
+        bits,
+        book,
+        bm: None,
+        dk,
+    };
     Some(vec![Draft::new(kernel, reads, site.rows * site.n)])
 }
 
