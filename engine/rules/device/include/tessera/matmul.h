@@ -13,15 +13,17 @@ namespace matmul {
 #if defined(TESSERA_CUDA)
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-TESSERA_FN u64 evict_pol() {
-    u64 pol;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-}
 TESSERA_FN void cp16(void* smem, const void* gmem, bool pred) {
     u32 dst = static_cast<u32>(__cvta_generic_to_shared(smem));
     if (pred) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(gmem));
     else *reinterpret_cast<uint4*>(smem) = make_uint4(0u, 0u, 0u, 0u);
+}
+// CUDA 13 ptxas miscompiles L2::cache_hint LDGSTS on sm_90+.
+#if __CUDA_ARCH__ < 900
+TESSERA_FN u64 evict_pol() {
+    u64 pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
 }
 TESSERA_FN void cp16_evict(void* smem, const void* gmem, bool pred, u64 pol) {
     u32 dst = static_cast<u32>(__cvta_generic_to_shared(smem));
@@ -32,6 +34,10 @@ TESSERA_FN void cp16_evict(void* smem, const void* gmem, bool pred, u64 pol) {
         *reinterpret_cast<uint4*>(smem) = make_uint4(0u, 0u, 0u, 0u);
     }
 }
+#else
+TESSERA_FN u64 evict_pol() { return 0ull; }
+TESSERA_FN void cp16_evict(void* smem, const void* gmem, bool pred, u64) { cp16(smem, gmem, pred); }
+#endif
 TESSERA_FN void cp8(void* smem, const void* gmem, bool pred) {
     u32 dst = static_cast<u32>(__cvta_generic_to_shared(smem));
     if (pred) asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(dst), "l"(gmem));
