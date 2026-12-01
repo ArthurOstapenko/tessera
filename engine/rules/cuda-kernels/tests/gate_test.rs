@@ -1,8 +1,11 @@
 //! Selection and GPU parity tests for `rocm_gate` and `cuda_gate`.
 
+mod common;
+
 use tessera_cuda_kernels as _;
 use tessera_rocm_kernels as _;
 
+use common::tuned;
 use tessera_device::module_text;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
@@ -26,14 +29,6 @@ const TUNES: [(&[&str], usize); 3] = [
     (&["gate:warps=16", "gate:regs=3"], 512),
     (&["gate:warps=3", "gate:regs=1"], 96),
 ];
-
-fn tuned(dev: &Device, knobs: &[&str]) -> Device {
-    let mut dev = dev.clone();
-    for knob in knobs {
-        dev.knobs.parse(knob).unwrap();
-    }
-    dev
-}
 
 fn rms_concat_graph(width: u64, slots: u64, q: u64) -> Graph {
     let mut dims = vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)];

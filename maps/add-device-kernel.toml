@@ -2,12 +2,12 @@
 [task.add-device-kernel]
 steps = [
   { do = "place", at = "engine/rules/cuda-rocm-attention/src/*/*.cu", like = "engine/rules/cuda-rocm-attention/src/attend/mod.rs" },
-  { do = "place", at = "engine/rules/cuda-rocm-kernels/src/*.cu", like = "engine/rules/cuda-rocm-kernels/src/topk.rs" },
+  { do = "place", at = "engine/rules/cuda-rocm-kernels/src/*.cu", like = "engine/rules/cuda-rocm-kernels/src/route.rs" },
   { do = "place", at = "engine/rules/cuda-rocm-trellis/src/*.cu", like = "engine/rules/cuda-rocm-trellis/src/lib.rs" },
   { do = "list", at = "engine/rules/cuda-kernels/src/lib.rs", like = "engine/rules/cuda-kernels/src/attn_res.rs" },
   { do = "implement", with = "tessera_lower::Kernel", like = "engine/rules/cuda-rocm-attention/src/attend/mod.rs" },
   { do = "register", with = "tessera_lower::rule!", like = "engine/rules/cuda-rocm-attention/src/attend/mod.rs" },
-  { do = "register", with = "tessera_lower::knob!", like = "engine/rules/cuda-rocm-kernels/src/topk.rs" },
+  { do = "register", with = "tessera_lower::knob!", like = "engine/rules/kernels/src/topk.rs" },
   { do = "run", pkg = "tessera-cuda-rocm-attention", mode = "test" },
   { do = "run", pkg = "tessera-cuda-rocm-kernels", mode = "test" },
   { do = "run", pkg = "tessera-cuda-rocm-trellis", mode = "test" },

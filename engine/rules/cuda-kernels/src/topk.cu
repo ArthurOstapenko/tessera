@@ -3,16 +3,12 @@
 
 using namespace tessera;
 
+// The rule defines TOPK_BINS, TOPK_THREADS, TOPK_MAX_SPLITS, TOPK_CAND_CAP, TOPK_ROW_BUF, TOPK_MAX_K.
 #if defined(TESSERA_CUDA)
 
-constexpr u32 TOPK_BINS = 2048u;
-constexpr u32 TOPK_THREADS = 256u;
-constexpr u32 TOPK_WARPS = 8u;
-constexpr u32 TOPK_MAX_SPLITS = 64u;
-constexpr u32 TOPK_CAND_CAP = 65536u;
+constexpr u32 TOPK_WARPS = TOPK_THREADS / 32u;
 constexpr u32 TOPK_HDR = 4u + 2u * TOPK_MAX_SPLITS;
-constexpr u32 TOPK_ROW_BUF = 3840u;
-constexpr u32 TOPK_ROW_EQ_MAX = 1920u;
+constexpr u32 TOPK_ROW_EQ_MAX = TOPK_ROW_BUF / 2u;
 
 static __device__ __forceinline__ u32 topk_float_key(float v) {
     u32 b = __float_as_uint(v);
@@ -228,7 +224,7 @@ static __device__ __forceinline__ u32 topk_block_scan_packed(u32 val, u32 tid, u
 }
 
 // Stage 1: per-split 11-bit top histogram via vectorized loads.
-extern "C" __global__ __launch_bounds__(256, 4) void tessera_topk_hist(
+extern "C" __global__ __launch_bounds__(TOPK_THREADS, 4) void tessera_topk_hist(
     const float* x, u32* hist_out, u32 rows, u32 width, u32 splits) {
     u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
     if (row >= rows || s >= splits) return;
@@ -257,7 +253,7 @@ struct TopkFilterSmem {
 };
 
 // Stage 2: reduce histograms and filter candidates per split.
-extern "C" __global__ __launch_bounds__(256, 4) void tessera_topk_filter(
+extern "C" __global__ __launch_bounds__(TOPK_THREADS, 4) void tessera_topk_filter(
     const float* x, const u32* hist_in, u32* cand_out, u32 rows, u32 width, u32 k, u32 splits) {
     u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
     if (row >= rows || s >= splits) return;
@@ -423,8 +419,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void tessera_topk_filter(
 }
 
 struct TopkFinishSmem {
-    u32 pool_idx[2048];
-    u32 pool_key[2048];
+    u32 pool_idx[TOPK_MAX_K];
+    u32 pool_key[TOPK_MAX_K];
     u32 hist[TOPK_BINS];
     u32 t_sum[TOPK_THREADS];
     u32 w_sum[TOPK_WARPS];
@@ -518,7 +514,7 @@ static __device__ __forceinline__ void topk_bitonic_sort(
 }
 
 // Stage 3: select tie-bucket winners and bitonic-sort top k.
-extern "C" __global__ __launch_bounds__(256, 2) void tessera_topk_finish(
+extern "C" __global__ __launch_bounds__(TOPK_THREADS, 2) void tessera_topk_finish(
     const float* x, const u32* cand_in, u32* out, u32 rows, u32 width, u32 k, u32 splits, u32 first, u32 whole) {
     u32 row = blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;
@@ -687,10 +683,8 @@ struct TopkRowSmem {
     u32 prefix, mask, need, gt_count, eq_shift, eq_count, strict_min, thresh, need_eq, mode;
 };
 
-static_assert(sizeof(TopkRowSmem) == 31848u, "TopkRowSmem size mismatch");
-
 // Single-launch 1-CTA-per-row vectorized radix top-k without global scratch.
-extern "C" __global__ __launch_bounds__(256, 3) void tessera_topk_row(
+extern "C" __global__ __launch_bounds__(TOPK_THREADS, 3) void tessera_topk_row(
     const float* x, u32* out, u32 rows, u32 width, u32 k, u32 first, u32 whole) {
     u32 row = blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;
