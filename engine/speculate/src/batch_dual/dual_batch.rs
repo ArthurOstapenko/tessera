@@ -520,6 +520,7 @@ impl BatchMtp<'_> {
         }
         let mut df_jobs = Vec::with_capacity(jobs.len());
         let mut mtp_jobs = Vec::new();
+        let mut flush_to_mtp = Vec::new();
         let mut any_switched = false;
         let active_rows: usize = jobs.iter().map(|j| 1 + spans[j.active_idx].1).sum();
         let any_dflash = jobs.iter().any(|job| {
@@ -554,7 +555,7 @@ impl BatchMtp<'_> {
             any_switched |= switched;
             if want_mtp {
                 if switched {
-                    self.flush_df_mtp(job.active_idx)?;
+                    flush_to_mtp.push(job.active_idx);
                 }
                 mtp_jobs.push(job);
             } else {
@@ -576,8 +577,58 @@ impl BatchMtp<'_> {
                 }
             }
         }
+        // Consume raw_taps for DFlash before MTP unembed replans target.
+        let mut staged_m: Vec<(usize, Vec<f32>)> = Vec::with_capacity(df_jobs.len());
+        let df_raw = if !df_jobs.is_empty() {
+            let host_d = host_d_taps(&raw_taps, rows.len(), d_w, total);
+            let runner = self.core.target.runner();
+            let p = self.dual.as_mut().expect("dual peer");
+            Some(run_dflash_chunks_with(
+                p.dflash,
+                p.draft_ctx,
+                p.block,
+                &df_jobs,
+                |job| TapJob {
+                    slot: job.slot,
+                    anchor: job.anchor,
+                    start: job.d_new,
+                    ctx_pos: job.d_old,
+                    taps: dual_d_taps(
+                        &raw_taps,
+                        host_d.as_deref(),
+                        job.tap_row_off,
+                        job.commit,
+                        d_w,
+                        total,
+                    ),
+                },
+                |chunk| {
+                    for job in chunk {
+                        let mt = read_cols_at(
+                            runner,
+                            &raw_taps,
+                            job.tap_row_off,
+                            job.commit,
+                            total,
+                            d_w,
+                            m_w,
+                        )?;
+                        staged_m.push((job.active_idx, mt));
+                    }
+                    Ok(())
+                },
+            )?)
+        } else {
+            None
+        };
+        for idx in flush_to_mtp {
+            self.flush_df_mtp(idx)?;
+        }
         if !mtp_jobs.is_empty() {
             self.run_dual_mtp_jobs(&mtp_jobs, &raw_taps)?;
+        }
+        if let Some(raw) = df_raw {
+            self.assign_dual_df_drafts(&df_jobs, raw, Some(&finished));
         }
         let adaptive_on = self
             .dual
@@ -591,50 +642,6 @@ impl BatchMtp<'_> {
             && !df_jobs.is_empty()
             && df_jobs.len() + mtp_jobs.len() == s_count
             && !finished.iter().any(|&f| f);
-        let mut staged_m: Vec<(usize, Vec<f32>)> = Vec::with_capacity(df_jobs.len());
-        if !df_jobs.is_empty() {
-            let host_d = host_d_taps(&raw_taps, rows.len(), d_w, total);
-            let runner = self.core.target.runner();
-            let raw = {
-                let p = self.dual.as_mut().expect("dual peer");
-                run_dflash_chunks_with(
-                    p.dflash,
-                    p.draft_ctx,
-                    p.block,
-                    &df_jobs,
-                    |job| TapJob {
-                        slot: job.slot,
-                        anchor: job.anchor,
-                        start: job.d_new,
-                        ctx_pos: job.d_old,
-                        taps: dual_d_taps(
-                            &raw_taps,
-                            host_d.as_deref(),
-                            job.tap_row_off,
-                            job.commit,
-                            d_w,
-                            total,
-                        ),
-                    },
-                    |chunk| {
-                        for job in chunk {
-                            let mt = read_cols_at(
-                                runner,
-                                &raw_taps,
-                                job.tap_row_off,
-                                job.commit,
-                                total,
-                                d_w,
-                                m_w,
-                            )?;
-                            staged_m.push((job.active_idx, mt));
-                        }
-                        Ok(())
-                    },
-                )?
-            };
-            self.assign_dual_df_drafts(&df_jobs, raw, Some(&finished));
-        }
         if steady && self.core.target.rank().is_none_or(|r| r == 0) {
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             self.dual.as_mut().expect("dual peer").pending_timing = Some((rows.len() as u32, ms));
@@ -687,6 +694,7 @@ impl BatchMtp<'_> {
             &toks,
             &taps,
             self.core.prefill_chunk,
+            false,
         )?;
         self.active[idx].mtp_valid = ms as usize + toks.len();
         Ok(())

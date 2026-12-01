@@ -266,6 +266,7 @@ impl<'a> BatchMtp<'a> {
             &solo.m_tokens,
             &solo.m_taps,
             self.core.prefill_chunk,
+            false,
         )?;
         self.active[0].mtp_valid = solo.m_start as usize + solo.m_tokens.len();
         self.active[0].drafts.truncate(self.depth);
@@ -364,6 +365,7 @@ impl<'a> BatchMtp<'a> {
                     &solo.m_tokens,
                     &solo.m_taps,
                     self.core.prefill_chunk,
+                    false,
                 )?;
                 seq.mtp_valid = solo.m_start as usize + solo.m_tokens.len();
             }

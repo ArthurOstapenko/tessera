@@ -511,12 +511,17 @@ pub(crate) fn flush_mtp(
     tokens: &[u32],
     taps: &[f32],
     chunk: usize,
+    want_tok: bool,
 ) -> Result<Option<u32>, Error> {
     if tokens.is_empty() {
         return Ok(None);
     }
     let width = drafter.hidden();
-    let wants = drafter.wants();
+    let wants = if want_tok {
+        drafter.wants()
+    } else {
+        Wants::NONE
+    };
     let mut off = 0usize;
     let mut last_tok = None;
     while off < tokens.len() {
@@ -532,7 +537,7 @@ pub(crate) fn flush_mtp(
             if last { wants } else { Wants::NONE },
             true,
         )?;
-        if last {
+        if want_tok && last {
             last_tok = Some(if drafter.has_head() {
                 drafter.ids(outs[0])?[0]
             } else {
