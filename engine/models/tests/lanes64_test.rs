@@ -33,31 +33,6 @@ const PRESETS: &[&str] = &[
     "qwen3_vl_text",
 ];
 
-/// Sites that stop at 64 lanes: preset, graph kind, term.
-const STOPS: &[&str] = &[
-    "deepseek step Op(Matmul)",
-    "glm53 forward Op(Matmul)",
-    "glm53 step Op(Matmul)",
-    "granite forward Op(Matmul)",
-    "granite step Op(Matmul)",
-    "hy4 forward Op(Matmul)",
-    "hy4 step Op(Matmul)",
-    "inkling2 forward Op(Matmul)",
-    "inkling2 small Op(Matmul)",
-    "inkling2 step Op(Matmul)",
-    "qwen2 forward Op(Matmul)",
-    "qwen2 step Op(Matmul)",
-    "qwen3 forward Op(Matmul)",
-    "qwen3 step Op(Matmul)",
-    "qwen3_vl_text forward Op(Matmul)",
-    "qwen3_vl_vision forward Op(Matmul)",
-    "qwen3_vl_vision small Op(Matmul)",
-    "qwen4_dense forward Op(Matmul)",
-    "qwen4_dense step Op(Matmul)",
-    "smollm2 forward Op(Matmul)",
-    "smollm2 step Op(Matmul)",
-];
-
 #[derive(Debug)]
 struct Stub(&'static str);
 
@@ -161,8 +136,7 @@ fn wide_stops() {
             }
         }
     }
-    let got: Vec<_> = stops.iter().map(String::as_str).collect();
-    assert_eq!(got, STOPS);
+    assert!(stops.is_empty(), "{stops:?}");
 }
 
 /// Token, position and sequence feeds for stepper rows.
