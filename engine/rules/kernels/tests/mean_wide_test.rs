@@ -21,7 +21,13 @@ fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
 fn mean_mix_wide_match() {
     let mut noise = Noise(113);
     let forms: [&'static dyn Stored; 2] = [F32_FORM, BF16_FORM];
-    for &(rows, count, inner) in &[(7usize, 8usize, 64usize), (5, 4, 7)] {
+    for &(rows, count, inner) in &[
+        (7usize, 8usize, 64usize),
+        (5, 4, 7),
+        (1, 3072, 1),
+        (8, 3072, 1),
+        (4, 127, 1),
+    ] {
         for &weighted in &[false, true] {
             for &form in &forms {
                 let model = Model::new(vec![
