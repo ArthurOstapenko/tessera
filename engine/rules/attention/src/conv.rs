@@ -5,8 +5,8 @@ use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Stage};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape, Step, T,
-    Term, Tree, source,
+    Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Read, Shape, Step,
+    T, Term, Tree, load_key, source,
 };
 
 /// Fewer rows scan as fast per slot.
@@ -331,6 +331,19 @@ fn conv_accepts(k: &Conv, input: usize, form: &dyn Stored) -> bool {
     accepts = rows_accepts,
     source = source(self.w_form.suffixed(self.entry()), self.body()),
     launches = rows_launches,
+    load = rows_load,
+    load_key = load_key((
+        self.span,
+        self.seqs,
+        self.rows,
+        self.width,
+        self.taps,
+        self.dilation,
+        self.dynamic,
+        self.post,
+        self.keeping == Keeping::Commits,
+        self.w_form.name(),
+    )),
     commit = rows_commit,
 )]
 pub(crate) struct ConvRows {
@@ -379,6 +392,64 @@ fn rows_needs(_: &ConvRows) -> Needs {
 
 fn rows_accepts(k: &ConvRows, input: usize, form: &dyn Stored) -> bool {
     k.w_form.taken(input, 1, form)
+}
+
+fn rows_load(k: &ConvRows, _: usize) -> Option<Load> {
+    let rows = k.rows.most().max(1);
+    let row_bytes = (4 * rows * k.width) as f64;
+    let hist = (k.taps.saturating_sub(1) * k.dilation).max(1);
+    let state_bytes = (4 * k.seqs * hist * k.width) as f64;
+    if k.span && k.keeping == Keeping::Commits {
+        let meta_bytes = (8 * rows) as f64;
+        let mut load = Load {
+            threads: k.seqs * k.width,
+            group: 256,
+            trips: hist as f64,
+            reads: vec![state_bytes, meta_bytes],
+            written: state_bytes,
+            flight: 4.0,
+            ..Load::default()
+        };
+        load.trip.loads = 1.0;
+        load.trip.stores = 1.0;
+        load.trip.width = 4.0;
+        return Some(load);
+    }
+    let w_elems = if k.dynamic {
+        rows * k.width * k.taps
+    } else {
+        k.width * k.taps
+    };
+    let mut reads = vec![
+        if k.span {
+            row_bytes * k.taps as f64
+        } else {
+            row_bytes + state_bytes
+        },
+        k.w_form.bytes(w_elems) as f64,
+    ];
+    if k.post == 2 {
+        reads.push(row_bytes);
+    }
+    let (threads, trips) = if k.span {
+        (rows * k.width, (k.taps * k.dilation).max(1) as f64)
+    } else {
+        (k.seqs * k.width, rows as f64)
+    };
+    let mut load = Load {
+        threads,
+        group: 256,
+        trips,
+        reads,
+        written: row_bytes + state_bytes,
+        flight: 4.0,
+        ..Load::default()
+    };
+    load.trip.loads = (2 + k.taps) as f64;
+    load.trip.stores = 1.0;
+    load.trip.float = (2 * k.taps) as f64;
+    load.trip.width = 4.0;
+    Some(load)
 }
 
 fn rows_launches(k: &ConvRows, step: &Step) -> Vec<Launch> {

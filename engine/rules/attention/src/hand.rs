@@ -4,8 +4,8 @@ use tessera_device::f32_only;
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Backend, Draft, Extent, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape, Source,
-    Step, T, Term, Tree, sites,
+    Arg, Backend, Draft, Extent, Keeping, Kernel, KernelRef, Launch, Load, Needs, Read, Shape,
+    Source, Step, T, Term, Tree, load_key, sites,
 };
 
 /// Conv threads per group for prefill, then for decode.
@@ -162,21 +162,37 @@ pub struct ConvKernels {
     accepts = conv_accepts,
     needs = conv_needs(self),
     launches = conv_launches,
+    load = conv_load,
+    load_key = load_key((
+        self.seqs,
+        self.rows,
+        self.width,
+        self.taps,
+        self.dilation,
+        self.w_bf16,
+        match self.keeping {
+            Keeping::Stores => 0u8,
+            Keeping::Peeks => 1,
+            Keeping::Commits => 2,
+        },
+        self.post_mode,
+        self.kernels.name,
+    )),
     commit = conv_commit,
     no_spare,
 )]
-struct HandConv {
-    seqs: usize,
-    rows: Extent,
-    width: usize,
-    taps: usize,
-    dilation: usize,
-    w_bf16: bool,
-    keeping: Keeping,
-    entry: &'static str,
-    post_mode: u32,
-    post_scale: f32,
-    kernels: &'static ConvKernels,
+pub(crate) struct HandConv {
+    pub(crate) seqs: usize,
+    pub(crate) rows: Extent,
+    pub(crate) width: usize,
+    pub(crate) taps: usize,
+    pub(crate) dilation: usize,
+    pub(crate) w_bf16: bool,
+    pub(crate) keeping: Keeping,
+    pub(crate) entry: &'static str,
+    pub(crate) post_mode: u32,
+    pub(crate) post_scale: f32,
+    pub(crate) kernels: &'static ConvKernels,
 }
 
 fn conv_accepts(k: &HandConv, input: usize, form: &dyn Stored) -> bool {
@@ -240,6 +256,84 @@ fn conv_launches(k: &HandConv, step: &Step) -> Vec<Launch> {
         Keeping::Peeks => vec![scan],
         Keeping::Stores => vec![scan, make(1, k.seqs)],
     }
+}
+
+fn conv_load(k: &HandConv, _len: usize) -> Option<Load> {
+    let rows = k.rows.most().max(1);
+    let row_bytes = (4 * rows * k.width) as f64;
+    let hist = (k.taps.saturating_sub(1) * k.dilation).max(1);
+    let state_bytes = (4 * k.seqs * hist * k.width) as f64;
+    let vec_w = (k.width / 4).max(1);
+    let group = conv_threads(k);
+    if rows > 16 && k.keeping == Keeping::Commits {
+        let mut load = Load {
+            threads: k.seqs * vec_w,
+            group,
+            trips: hist as f64,
+            reads: vec![state_bytes, (8 * rows) as f64],
+            written: state_bytes,
+            flight: 4.0,
+            ..Load::default()
+        };
+        load.trip.loads = 1.0;
+        load.trip.stores = 1.0;
+        load.trip.width = 16.0;
+        return Some(load);
+    }
+    let w_bytes = (if k.w_bf16 { 2 } else { 4 } * k.width * k.taps) as f64;
+    let mut reads = vec![row_bytes, w_bytes, state_bytes];
+    if k.post_mode == 2 {
+        reads.push(row_bytes);
+    }
+    let is_scan = rows > 16;
+    let writes_state = k.keeping != Keeping::Peeks;
+    if is_scan && writes_state {
+        // Stores emits scan and commit launches.
+        reads.push(state_bytes);
+        reads.push((8 * rows) as f64);
+    }
+    let threads = if is_scan {
+        rows.div_ceil(CONV_ROWS) * vec_w
+    } else {
+        k.seqs * vec_w
+    };
+    let trips = if is_scan {
+        let scan_trips = CONV_ROWS.min(rows) as f64;
+        if writes_state {
+            scan_trips + hist as f64
+        } else {
+            scan_trips
+        }
+    } else {
+        (rows / k.seqs.max(1)).max(1) as f64
+    };
+    let mut load = Load {
+        threads,
+        group,
+        trips,
+        reads,
+        written: if writes_state {
+            row_bytes + state_bytes
+        } else {
+            row_bytes
+        },
+        flight: 4.0,
+        ..Load::default()
+    };
+    if is_scan && writes_state {
+        let scan_tt = (threads * CONV_ROWS.min(rows)) as f64;
+        let commit_tt = (k.seqs * vec_w * hist) as f64;
+        let total_tt = threads as f64 * trips;
+        load.trip.loads = (scan_tt * (1 + k.taps) as f64 + commit_tt) / total_tt;
+        load.trip.stores = (scan_tt + commit_tt) / total_tt;
+        load.trip.float = (scan_tt * (8 * k.taps) as f64) / total_tt;
+    } else {
+        load.trip.loads = (1 + k.taps) as f64;
+        load.trip.stores = 1.0;
+        load.trip.float = (8 * k.taps) as f64;
+    }
+    load.trip.width = 16.0;
+    Some(load)
 }
 
 fn conv_commit(k: &HandConv) -> Option<KernelRef> {
