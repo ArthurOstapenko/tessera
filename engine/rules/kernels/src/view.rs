@@ -7,8 +7,11 @@ use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::kernels::Join;
 use tessera_lower::{Arg, Draft, Extent, Home, Kernel, Launch, Shape, Source, Step, T, Term, Tree};
 
-tessera_lower::knob!("view", "contiguous_tile", 64, 256);
-tessera_lower::knob!("view", "dispatch_min_inner", 32, 512);
+tessera_lower::knob_table! {
+    kernel "view";
+    contiguous_tile = 128, knob 64..=256;
+    dispatch_min_inner = 128, knob 32..=512;
+}
 
 /// Copies scalar, vectorized, or tiled views.
 #[kernel]
@@ -237,12 +240,12 @@ fn nested(
         rows: (len / inner.max(1)) as u64,
         chip: &tree.chip,
     };
-    let knob = |name| tree.knobs.at("view", name, &target).unwrap_or(128);
+    let tune = Tune::at(&tree.knobs, target);
     let tile = if !wide
         && inner_step == 1
-        && (knob("dispatch_min_inner")..=u32::MAX as usize - 256).contains(&inner)
+        && (tune.dispatch_min_inner()..=u32::MAX as usize - 256).contains(&inner)
     {
-        match knob("contiguous_tile") {
+        match tune.contiguous_tile() {
             t @ (64 | 256) => t,
             _ => 128,
         }

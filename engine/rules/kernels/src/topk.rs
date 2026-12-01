@@ -23,9 +23,12 @@ const SPLIT_WIDTH: usize = 2048;
 /// Tie words the load estimate counts.
 const TIE_WORDS: usize = 2048;
 
-tessera_lower::knob!("fast_top_k", "target_ctas", 1, 1024);
-tessera_lower::knob!("fast_top_k", "splits", 1, MAX_SPLITS as u64);
-tessera_lower::knob!("fast_top_k", "min_width", 1024, 1_048_576);
+tessera_lower::knob_table! {
+    kernel "fast_top_k" as PlanTune;
+    target_ctas = TARGET_GROUPS, knob 1..=1024;
+    splits, knob 1..=MAX_SPLITS as u64, dynamic;
+    min_width = MIN_WIDTH, knob 1024..=1_048_576;
+}
 
 tessera_lower::kernel_base! {
     abstract {
@@ -287,11 +290,8 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     if !(MIN_K..=text.tune.max_k()).contains(&k) || rows == 0 || width <= k {
         return None;
     }
-    let min_width = tree
-        .knobs
-        .get("fast_top_k", "min_width")
-        .unwrap_or(MIN_WIDTH);
-    if width < min_width {
+    let plan = PlanTune::of(&tree.knobs);
+    if width < plan.min_width() {
         return None;
     }
     if tree.node(x).form.name() != "f32" {
@@ -300,15 +300,10 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
             tree.node(x).form.name()
         )));
     }
-    let target = tree
-        .knobs
-        .get("fast_top_k", "target_ctas")
-        .unwrap_or(TARGET_GROUPS);
+    let target = plan.target_ctas();
     let max_splits = (width / SPLIT_WIDTH).clamp(1, text.tune.max_splits());
-    let splits = tree
-        .knobs
-        .get("fast_top_k", "splits")
-        .unwrap_or_else(|| (target / rows).clamp(1, max_splits.min(TARGET_SPLITS)))
+    let splits = plan
+        .splits(|| (target / rows).clamp(1, max_splits.min(TARGET_SPLITS)))
         .clamp(1, max_splits);
     let stage = |stage, splits| Topk {
         text,

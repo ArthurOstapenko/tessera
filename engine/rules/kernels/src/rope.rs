@@ -6,7 +6,7 @@ use tessera_graph::{DType, Op, Order, Pairs, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::module::{LANES, Target};
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, ToArg, Tree, knob,
+    Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, ToArg, Tree,
     load_key, sites,
 };
 
@@ -14,7 +14,10 @@ mod slice;
 
 use slice::{SliceRope, fused_slice};
 
-knob!("rope", "threads", 1, 1024);
+tessera_lower::knob_table! {
+    kernel "rope" as RopeTune;
+    threads, knob 1..=1024, unset;
+}
 
 fn line_or_grid(len: usize, threads: usize) -> Shape {
     match threads {
@@ -738,7 +741,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let xf = plain(tree.node(x).form);
     let of = writable(tree.node(at).form);
     let form = if xf.name() == of.name() { of } else { F32_FORM };
-    let threads = tree.knobs.get("rope", "threads").unwrap_or(0);
+    let threads = RopeTune::of(&tree.knobs).threads().unwrap_or(0);
     let (a_draft, positions, adjacent) = match stage {
         Stage::Rope {
             theta,
