@@ -3,13 +3,15 @@
 use tessera_graph::DimName::{Rows, Seqs};
 use tessera_graph::{
     DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Placement, Port, Role, Row,
-    Shape, Stage, TensorType,
+    Shape, Stage, TensorType, Weight,
 };
+use tessera_lower::form::named;
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::rule::ProposeFn;
 use tessera_lower::{
-    ByBackend, Cluster, Device, Draft, Error, Kernel, Launch, Limits, Link, Load, Needs, Platform,
-    Rejection, Rule, Source, Step, T, Term, Tree, Uncovered, Unsupported, Zone, ZoneKind, lower,
+    ByBackend, Cluster, Device, Draft, Error, Kernel, Launch, Limits, Link, Load, Needs, Pins,
+    Platform, Rejection, Rule, Source, Step, T, Term, Tree, Uncovered, Unsupported, Wants, Zone,
+    ZoneKind, lower,
 };
 use tessera_sim::Tag;
 
@@ -279,4 +281,52 @@ fn uncovered_names_refusal() {
         reason: "requires kernel compiler".into(),
     };
     assert_eq!(u.refused, [refused]);
+}
+
+#[test]
+fn turned_weight_rank() {
+    let rot = named("trellis_k4_rot").expect("trellis_k4_rot registered");
+    let dev = Device::default().pinned(Pins::all(rot));
+    let parts = dev.division();
+    for dims in [&[][..], &[128][..], &[2, 128, 128][..]] {
+        let ty = TensorType {
+            dtype: DType::F32,
+            shape: Shape(dims.iter().copied().map(Into::into).collect()),
+            placement: Placement::Replicated,
+        };
+        let mut g = Graph::new(Vec::new());
+        g.weights.push(Weight {
+            path: Vec::new(),
+            ty: ty.clone(),
+        });
+        g.nodes.push(Node {
+            op: Op::Weight(0),
+            args: Vec::new(),
+            ty,
+            numerics: None,
+        });
+        g.entries.push(Entry {
+            kind: EntryKind::Step,
+            inputs: Vec::new(),
+            outputs: vec![Output {
+                role: Role::Logits,
+                node: NodeId(0),
+            }],
+        });
+        let Err(err) = Tree::upto(&g, 0, Wants::ALL, &[], &[], &dev.pins, dev.kept, &parts, 0)
+        else {
+            panic!("non-2D rotated weight should fail for {dims:?}");
+        };
+        assert!(
+            matches!(
+                err,
+                Error::Unsupported(Unsupported::TurnedRank {
+                    node: 0,
+                    form: "trellis_k4_rot",
+                    rank,
+                }) if rank == dims.len()
+            ),
+            "unexpected error for {dims:?}: {err:?}"
+        );
+    }
 }
