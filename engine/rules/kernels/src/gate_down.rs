@@ -18,6 +18,12 @@ const LARGE_MIN_ROWS: usize = 128;
 const MAX_SK_H: usize = 9;
 const TARGET_CTAS: usize = 144;
 
+tessera_lower::knob!("gate_down", "small_max_rows", 8, 64);
+tessera_lower::knob!("gate_down", "large_min_rows", 9, 4096);
+tessera_lower::knob!("gate_down", "target_ctas", 1, 4096);
+tessera_lower::knob!("gate_down", "max_sk_h", 1, 64);
+tessera_lower::knob!("gate_down", "splits", 1, 64);
+
 tessera_lower::kernel_base! {
     abstract {
         name: &'static str,
@@ -27,8 +33,8 @@ tessera_lower::kernel_base! {
     concrete {
         // Four warps per block.
         warps: GD_WARPS = 4;
-        // Minimum resident blocks per SM.
-        min_groups: GD_MIN_GROUPS = 4;
+        // Minimum resident blocks per SM (7+ spills on f32_b4n16).
+        min_groups: GD_MIN_GROUPS = 4, knob 1..=6;
     }
 }
 
@@ -116,9 +122,7 @@ fn gate_down_accepts(_: &GateDown, input: usize, form: &dyn Stored) -> bool {
 fn gate_down_load(k: &GateDown, _: usize) -> Option<Load> {
     let s = &k.spec;
     let th = threads(k.tune);
-    let n_tiles = s.n / s.bn;
-    let m_tiles = s.rows.div_ceil(s.bm);
-    let total_z = 2 * s.sk_h;
+    let (n_tiles, m_tiles, total_z) = (s.n / s.bn, s.rows.div_ceil(s.bm), 2 * s.sk_h);
     let groups = n_tiles * total_z * m_tiles;
     let st_max = (s.w_a / 128).max(s.w_b / 128);
     let trips = st_max.div_ceil(s.sk_h) as f64;
@@ -159,9 +163,7 @@ fn gate_down_load(k: &GateDown, _: usize) -> Option<Load> {
 
 fn gate_down_launches(k: &GateDown, step: &Step) -> Vec<Launch> {
     let s = &k.spec;
-    let n_tiles = s.n / s.bn;
-    let m_tiles = s.rows.div_ceil(s.bm);
-    let total_z = 2 * s.sk_h;
+    let (n_tiles, m_tiles, total_z) = (s.n / s.bn, s.rows.div_ceil(s.bm), 2 * s.sk_h);
     let args = vec![
         step.read(0),
         step.read(1),
@@ -228,13 +230,10 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     let &[x_raw, w] = node.args.as_slice() else {
         return None;
     };
-    if tree.node(w).form.name() != "mxfp8" {
-        return None;
-    }
     let [n, k] = tree.node(w).shape[..] else {
         return None;
     };
-    if tree.node(x_raw).form.name() != F32_FORM.name() {
+    if tree.node(w).form.name() != "mxfp8" || tree.node(x_raw).form.name() != F32_FORM.name() {
         return None;
     }
     let concat = if !tree.root(x_raw)
@@ -253,23 +252,17 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     let &[left, right] = tree.node(concat).args.as_slice() else {
         return None;
     };
+    let (&Term::Stage(Stage::Rms { eps: eps_a }), &Term::Stage(Stage::Rms { eps: eps_b })) =
+        (&tree.node(left).term, &tree.node(right).term)
+    else {
+        return None;
+    };
+    let (a_in, b_in) = (tree.node(left).args[0], tree.node(right).args[0]);
     if tree.root(left)
         || tree.root(right)
-        || tree.node(left).form.name() != F32_FORM.name()
-        || tree.node(right).form.name() != F32_FORM.name()
-    {
-        return None;
-    }
-    let Term::Stage(Stage::Rms { eps: eps_a }) = tree.node(left).term else {
-        return None;
-    };
-    let Term::Stage(Stage::Rms { eps: eps_b }) = tree.node(right).term else {
-        return None;
-    };
-    let a_in = tree.node(left).args[0];
-    let b_in = tree.node(right).args[0];
-    if tree.node(a_in).form.name() != F32_FORM.name()
-        || tree.node(b_in).form.name() != F32_FORM.name()
+        || [left, right, a_in, b_in]
+            .into_iter()
+            .any(|id| tree.node(id).form.name() != F32_FORM.name())
     {
         return None;
     }
@@ -301,29 +294,36 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     {
         return None;
     }
-    let (bm, bn) = if rows >= LARGE_MIN_ROWS && k.is_multiple_of(256) && n.is_multiple_of(64) {
-        (16, 64)
-    } else if (rows <= SMALL_F32_MAX_ROWS || (rows <= 32 && (!k.is_multiple_of(256) || k < 512)))
+    let target = Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
+    let knob = |name, def| tree.knobs.at("gate_down", name, &target).unwrap_or(def);
+    let small_max = knob("small_max_rows", SMALL_F32_MAX_ROWS);
+    let large_min = knob("large_min_rows", LARGE_MIN_ROWS);
+    let (bm, bn) = if (rows <= small_max || (rows <= 32 && (!k.is_multiple_of(256) || k < 512)))
         && n.is_multiple_of(16)
     {
         (4, 16)
+    } else if rows >= large_min && k.is_multiple_of(256) && n.is_multiple_of(64) {
+        (16, 64)
     } else if k.is_multiple_of(256) && n.is_multiple_of(16) {
         (8, 16)
     } else {
         return None;
     };
     let st_min = (w_a / 128).min(w_b / 128);
-    let n_tiles = n / bn;
-    let m_tiles = rows.div_ceil(bm);
+    let (n_tiles, m_tiles) = (n / bn, rows.div_ceil(bm));
     let base_ctas = 2 * m_tiles * n_tiles;
-    let sk_h = TARGET_CTAS
-        .div_ceil(base_ctas)
-        .clamp(1, st_min.min(MAX_SK_H));
+    let sk_h = tree.knobs.at("gate_down", "splits", &target).map_or_else(
+        || {
+            knob("target_ctas", TARGET_CTAS)
+                .div_ceil(base_ctas)
+                .clamp(1, st_min.min(knob("max_sk_h", MAX_SK_H)))
+        },
+        |v| v.clamp(1, st_min),
+    );
     let total_z = 2 * sk_h;
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
     let tune = port.tune(&tree.knobs, &target);
     let spec = GateDownSpec {
         rows,

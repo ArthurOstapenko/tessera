@@ -12,7 +12,7 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::module::module;
-use tessera_lower::{Compute, Device, Limits, Pins, Settings, Site, Source, lower};
+use tessera_lower::{Compute, Device, Limits, Pins, Settings, Shape, Site, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -188,14 +188,13 @@ fn cuda_gate_down_selection() {
     ));
 }
 
-#[test]
-fn cuda_gate_down_parity() {
+fn cuda_mxfp8_dev() -> Option<(Settings, Device)> {
     if picked() != Some(Backend::Cuda) {
-        return;
+        return None;
     }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
-        return;
-    };
+    let settings = runs()
+        .into_iter()
+        .find(|s| s.gpu() == Some(Backend::Cuda))?;
     let mxfp8 = named("mxfp8").expect("mxfp8 form");
     let probe = lower(
         &gate_down_graph(256, 64, 0, 0),
@@ -207,13 +206,20 @@ fn cuda_gate_down_parity() {
     )
     .unwrap();
     let platform = open(probe, &settings).unwrap().platform();
-    if platform.mxfp8_tile().is_none() {
-        return;
-    }
+    platform.mxfp8_tile()?;
     let dev = Device::guess(&settings)
         .on(platform)
         .pinned(Pins::all(mxfp8))
         .with_compute(Compute::Bf16);
+    Some((settings, dev))
+}
+
+#[test]
+fn cuda_gate_down_parity() {
+    let Some((settings, dev)) = cuda_mxfp8_dev() else {
+        return;
+    };
+    let mxfp8 = named("mxfp8").expect("mxfp8 form");
     let mut rng = Noise(0x6A7E_D001);
     let draw = |shape: Vec<usize>, r: &mut Noise| -> Tensor {
         let n: usize = shape.iter().product();
@@ -568,4 +574,290 @@ fn cuda_gate_down_parity() {
         chk_declined(&g_bar, 1, &dev_nbf16, &w_nbf, &a_nbf_t, &b_nbf_t),
         0.0
     );
+}
+
+fn plan_grid(plan: &tessera_lower::Plan) -> (&'static str, &'static str, usize) {
+    assert_eq!(plan.steps.len(), 1);
+    let step = &plan.steps[0];
+    assert_eq!(step.kernel.name(), "cuda_gate_down_mxfp8");
+    let Source::Fixed { text, entry } = step.kernel.source() else {
+        panic!("expected fixed source");
+    };
+    let Shape::Grid { across, .. } = step.kernel.launches(step)[0].shape else {
+        panic!("expected grid launch");
+    };
+    (entry, text[Backend::Cuda], across)
+}
+
+fn check_knobs_select() {
+    const F32: &str = "cuda_gatedown_f32_b4n16";
+    const B8: &str = "cuda_gatedown_mx8_b8n16";
+    const B16: &str = "cuda_gatedown_mx8_b16n64";
+    let mxfp8 = named("mxfp8").expect("mxfp8 form");
+    let base = Device::guess(&Settings::default())
+        .on(cuda_plat("sm_120", "NVIDIA GeForce RTX 5090", 170))
+        .pinned(Pins::all(mxfp8))
+        .with_compute(Compute::Bf16);
+    let g = gate_down_graph(2304, 64, 0, 0);
+    let cases: &[(u64, &[&str], &str, usize, &str)] = &[
+        (1, &[], F32, 72, "#define GD_MIN_GROUPS 4"),
+        (2048, &[], B16, 2, "#define GD_MIN_GROUPS 4"),
+        (16, &["gate_down:small_max_rows=32"], F32, 40, ""),
+        (
+            16,
+            &["gate_down:small_max_rows=32", "gate_down:large_min_rows=16"],
+            F32,
+            40,
+            "",
+        ),
+        (48, &["gate_down:large_min_rows=16"], B16, 18, ""),
+        (128, &["gate_down:large_min_rows=256"], B8, 16, ""),
+        (1, &["gate_down:target_ctas=512"], F32, 72, ""),
+        (
+            1,
+            &["gate_down:target_ctas=512", "gate_down:max_sk_h=18"],
+            F32,
+            144,
+            "",
+        ),
+        (1, &["gate_down:target_ctas=8"], F32, 8, ""),
+        (1, &["gate_down:splits=18"], F32, 144, ""),
+        (
+            1,
+            &[
+                "gate_down:splits=18,rows=4..4",
+                "gate_down:min_groups=6,chip=sm_120",
+            ],
+            F32,
+            72,
+            "#define GD_MIN_GROUPS 6",
+        ),
+        (
+            4,
+            &[
+                "gate_down:splits=18,rows=1..4",
+                "gate_down:min_groups=6,chip=sm_120",
+                "gate_down:splits=4,rows=128..4096",
+            ],
+            F32,
+            144,
+            "#define GD_MIN_GROUPS 6",
+        ),
+        (
+            2048,
+            &[
+                "gate_down:splits=18,rows=1..4",
+                "gate_down:min_groups=6,chip=sm_120",
+                "gate_down:splits=4,rows=128..4096",
+            ],
+            B16,
+            8,
+            "#define GD_MIN_GROUPS 6",
+        ),
+    ];
+    for &(rows, flags, want_e, want_a, want_def) in cases {
+        let mut d = base.clone();
+        for f in flags {
+            d.knobs.parse(f).unwrap();
+        }
+        let (e, t, a) = plan_grid(&lower(&g, 0, &[(Rows, rows)], &d).unwrap());
+        assert_eq!((e, a), (want_e, want_a), "rows={rows} flags={flags:?}");
+        if !want_def.is_empty() {
+            assert!(t.contains(want_def), "missing {want_def}");
+        }
+    }
+    let mut d = base.clone();
+    d.knobs.parse("gate_down:splits=64").unwrap();
+    let g_short = gate_down_graph(256, 64, 0, 0);
+    assert_eq!(
+        plan_grid(&lower(&g_short, 0, &[(Rows, 1)], &d).unwrap()).2,
+        16
+    );
+    for bad in [
+        "gate_down:small_max_rows=7",
+        "gate_down:large_min_rows=8",
+        "gate_down:min_groups=7",
+    ] {
+        assert!(d.knobs.parse(bad).is_err(), "expected err for {bad}");
+    }
+}
+
+fn check_knobs_parity() {
+    const F32: &str = "cuda_gatedown_f32_b4n16";
+    const B8: &str = "cuda_gatedown_mx8_b8n16";
+    const B16: &str = "cuda_gatedown_mx8_b16n64";
+    let Some((settings, dev)) = cuda_mxfp8_dev() else {
+        return;
+    };
+    let mxfp8 = named("mxfp8").expect("mxfp8 form");
+    let mut rng = Noise(0x6A7E_D123);
+    let draw = |shape: Vec<usize>, r: &mut Noise| -> Tensor {
+        let n = shape.iter().product();
+        Tensor::f32(shape, (0..n).map(|_| r.draw() * 0.5).collect())
+    };
+    let g = gate_down_graph(2304, 64, 0, 0);
+    let raw_w: Vec<f32> = (0..(64 * 4608)).map(|_| rng.draw() * 0.5).collect();
+    let w = Tensor::f32(vec![64, 4608], mxfp8.roundtrip(&raw_w));
+    let cases: &[(usize, &[&str], &str, usize)] = &[
+        (1, &["gate_down:splits=1"], F32, 8),
+        (1, &["gate_down:splits=18"], F32, 144),
+        (
+            4,
+            &["gate_down:splits=5", "gate_down:min_groups=6"],
+            F32,
+            40,
+        ),
+        (
+            4,
+            &["gate_down:splits=18", "gate_down:min_groups=6"],
+            F32,
+            144,
+        ),
+        (
+            16,
+            &["gate_down:small_max_rows=32", "gate_down:splits=4"],
+            F32,
+            32,
+        ),
+        (
+            16,
+            &[
+                "gate_down:large_min_rows=16",
+                "gate_down:splits=4",
+                "gate_down:min_groups=6",
+            ],
+            B16,
+            8,
+        ),
+        (
+            128,
+            &[
+                "gate_down:large_min_rows=256",
+                "gate_down:splits=2",
+                "gate_down:min_groups=6",
+            ],
+            B8,
+            16,
+        ),
+        (
+            128,
+            &["gate_down:splits=4", "gate_down:min_groups=6"],
+            B16,
+            8,
+        ),
+    ];
+    for &(rows, flags, want_e, want_a) in cases {
+        let mut d = dev.clone();
+        for f in flags {
+            d.knobs.parse(f).unwrap();
+        }
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &d).unwrap();
+        let (e, _, a) = plan_grid(&plan);
+        assert_eq!((e, a), (want_e, want_a));
+        let ins = [
+            draw(vec![rows, 2304], &mut rng),
+            draw(vec![rows, 2304], &mut rng),
+        ];
+        let want = run(&g, std::slice::from_ref(&w), 0, &ins).unwrap();
+        let mut runner = open(plan, &settings).unwrap();
+        runner.load(0, w.view()).unwrap();
+        let got = runner
+            .run(&[ins[0].view(), ins[1].view()])
+            .unwrap()
+            .remove(0);
+        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+        let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+        let scale = want[0]
+            .floats()
+            .unwrap()
+            .iter()
+            .fold(1.0f32, |m, v| m.max(v.abs()));
+        assert!(
+            cos >= 0.995 && diff / scale < 0.05,
+            "rows={rows} cos={cos:.6} diff={diff:.3e}"
+        );
+    }
+    // Scoped recipe and uneven split preserve small-row F32 cancellation.
+    let mut raw_c = vec![0.0f32; 64 * 4608];
+    raw_c[0] = 1.0;
+    raw_c[1] = -1.0;
+    let w_c = Tensor::f32(vec![64, 4608], mxfp8.roundtrip(&raw_c));
+    let mut a_c = vec![0.0f32; 4 * 2304];
+    for r in 0..4 {
+        a_c[r * 2304] = 1.0;
+        a_c[r * 2304 + 1] = 1.0 + 1.0 / 32.0;
+    }
+    let ins_c = [
+        Tensor::f32(vec![4, 2304], a_c),
+        Tensor::f32(vec![4, 2304], vec![0.0f32; 4 * 2304]),
+    ];
+    let want_c = run(&g, std::slice::from_ref(&w_c), 0, &ins_c).unwrap();
+    let chip = dev.platform.arch.clone();
+    let mg_flag = format!("gate_down:min_groups=6,chip={chip}");
+    for (flags, want_a) in [
+        (
+            vec![
+                "gate_down:splits=18,rows=1..4".to_string(),
+                mg_flag,
+                "gate_down:splits=4,rows=128..4096".to_string(),
+            ],
+            144usize,
+        ),
+        (vec!["gate_down:splits=5,rows=1..4".to_string()], 40usize),
+    ] {
+        let mut d = dev.clone();
+        for f in &flags {
+            d.knobs.parse(f).unwrap();
+        }
+        let plan = lower(&g, 0, &[(Rows, 4)], &d).unwrap();
+        let (e, _, a) = plan_grid(&plan);
+        assert_eq!((e, a), (F32, want_a));
+        let mut runner = open(plan, &settings).unwrap();
+        runner.load(0, w_c.view()).unwrap();
+        let got = runner
+            .run(&[ins_c[0].view(), ins_c[1].view()])
+            .unwrap()
+            .remove(0);
+        let diff = max_abs_diff(got.floats().unwrap(), want_c[0].floats().unwrap());
+        assert!(
+            diff < 1e-4 && want_c[0].floats().unwrap()[0].abs() > 1.0,
+            "F32 cancellation mismatch: diff={diff:.3e}"
+        );
+    }
+    // Changing min_groups alone leaves output bit-identical.
+    for rows in [1usize, 128usize] {
+        let ins = [
+            draw(vec![rows, 2304], &mut rng),
+            draw(vec![rows, 2304], &mut rng),
+        ];
+        let mut d6 = dev.clone();
+        d6.knobs.parse("gate_down:min_groups=6").unwrap();
+        let mut r4 = open(
+            lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap(),
+            &settings,
+        )
+        .unwrap();
+        let mut r6 = open(
+            lower(&g, 0, &[(Rows, rows as u64)], &d6).unwrap(),
+            &settings,
+        )
+        .unwrap();
+        r4.load(0, w.view()).unwrap();
+        r6.load(0, w.view()).unwrap();
+        let g4 = r4.run(&[ins[0].view(), ins[1].view()]).unwrap().remove(0);
+        let g6 = r6.run(&[ins[0].view(), ins[1].view()]).unwrap().remove(0);
+        let b4: Vec<u32> = g4.floats().unwrap().iter().map(|v| v.to_bits()).collect();
+        let b6: Vec<u32> = g6.floats().unwrap().iter().map(|v| v.to_bits()).collect();
+        assert_eq!(b4, b6);
+    }
+}
+
+#[test]
+fn gate_down_knobs_select() {
+    check_knobs_select();
+}
+
+#[test]
+fn gate_down_knobs_parity() {
+    check_knobs_parity();
 }
