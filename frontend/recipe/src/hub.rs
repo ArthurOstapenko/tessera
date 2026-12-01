@@ -202,7 +202,7 @@ const LARGE: u64 = 16 << 20;
 /// Whether `files` skips bulk bytes for `name`.
 pub(crate) fn header_only(files: Files, name: &str, size: u64) -> bool {
     files == Files::Headers
-        && (name.ends_with(".safetensors") || name.ends_with(".bin"))
+        && (name.ends_with(".safetensors") || name.ends_with(".bin") || name.ends_with(".pack"))
         && size >= LARGE
 }
 
@@ -458,7 +458,7 @@ fn fetch_all(
     let one = |name: &str, size: Option<u64>| match size {
         Some(size) if header_only(files, name, size) && !dir.join(name).is_file() => {
             let path = dir.join(name);
-            if name.ends_with(".bin") {
+            if name.ends_with(".bin") || name.ends_with(".pack") {
                 make_sparse(&path, size)
             } else {
                 let url = resolve(repo, commit, name);
@@ -796,7 +796,10 @@ pub(crate) fn exlr8_files<'a>(
                 Some(want) => file.ends_with(".json") || file == want,
                 None => file.ends_with(".json") || file.ends_with(".safetensors"),
             },
-            Some(("engram", file)) => file.ends_with(".bin"),
+            Some(("engram" | "ple", file)) => file.ends_with(".bin") || file.ends_with(".json"),
+            Some(("drafter", file)) => {
+                file.ends_with(".pack") || file.ends_with(".json") || file.ends_with(".safetensors")
+            }
             Some(("experts", file)) => {
                 file.ends_with(".index.safetensors")
                     || parse_expert(file).is_some_and(|(layer, k)| {

@@ -62,6 +62,14 @@ fn exlr8_one_width() {
         "dense/exlr8-vocab.safetensors",
         "manifests/exlr8-manifest-bit309.json",
         "engram/exlr8-engram-L001.bin",
+        "engram/exlr8-engram-L001.json",
+        "ple/exlr8-ple-L001.bin",
+        "ple/exlr8-ple-L001.json",
+        "ple/exlr8-ple-L001.sha256",
+        "drafter/dflash.q4_0.pack",
+        "drafter/config.json",
+        "drafter/dflash2-melded.safetensors",
+        "drafter/notes.md",
         "experts/exlr8-layer-001.index.safetensors",
         "experts/exlr8-layer-001.k2.safetensors",
         "experts/exlr8-layer-001.k3.safetensors",
@@ -71,7 +79,9 @@ fn exlr8_one_width() {
     ]);
     let at = |k| exlr8_files(&names, k, None, None).join(" ");
     let head = "config.json dense/exlr8-dense-000.safetensors dense/exlr8-vocab.safetensors \
-                manifests/exlr8-manifest-bit309.json engram/exlr8-engram-L001.bin";
+                manifests/exlr8-manifest-bit309.json engram/exlr8-engram-L001.bin \
+                engram/exlr8-engram-L001.json ple/exlr8-ple-L001.bin ple/exlr8-ple-L001.json \
+                drafter/dflash.q4_0.pack drafter/config.json drafter/dflash2-melded.safetensors";
     let experts = "experts/exlr8-layer-001";
     assert_eq!(
         at(4),
@@ -302,11 +312,23 @@ fn check_sparse_ranges() {
         "dense/exlr8-dense-000.safetensors",
         size
     ));
+    assert!(header_only(Files::Headers, "ple/exlr8-ple-L001.bin", size));
+    assert!(!header_only(
+        Files::Headers,
+        "ple/exlr8-ple-L001.json",
+        size
+    ));
+    assert!(header_only(
+        Files::Headers,
+        "drafter/dflash.q4_0.pack",
+        size
+    ));
     assert!(!header_only(
         Files::Whole,
         "dense/exlr8-dense-000.safetensors",
         size
     ));
+    assert!(!header_only(Files::Whole, "drafter/dflash.q4_0.pack", size));
     let scale_bytes: Vec<u8> = [1.5f32, 2.5, 3.5, 4.5]
         .iter()
         .flat_map(|v| v.to_le_bytes())
