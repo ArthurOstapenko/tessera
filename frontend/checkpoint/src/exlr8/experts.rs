@@ -1,6 +1,7 @@
 //! Routed and shared exlr8 expert storage and manifest widths.
 
-use super::format::coded;
+use super::format::{Xxh64, coded, read_checksums};
+use super::qheal::View;
 use crate::file::{Error, File};
 use crate::offer::{Slice, Stored};
 use std::collections::HashMap;
@@ -239,7 +240,11 @@ pub(crate) fn sizes(idx: &File, gate_k: u32) -> Option<[usize; 4]> {
 /// A projection's codebook, from its codes file tensor names.
 pub(crate) fn codebook(codes: &File, shared: bool, proj: Proj) -> Result<Codebook, Error> {
     let head = if shared { "shared." } else { "" };
-    Ok(coded(codes, &format!("{head}trellis.{}", proj.name()))?.1)
+    Ok(coded(
+        View::plain(codes),
+        &format!("{head}trellis.{}", proj.name()),
+    )?
+    .1)
 }
 
 /// The layer's slices: codes as trellis sets, rotations as floats.
@@ -307,13 +312,13 @@ fn repeated(values: &[f32]) -> Vec<f32> {
 }
 
 /// The layer's signs, as floats.
-fn signs(idx: &File, prefix: &str, which: &str) -> Result<Vec<f32>, Error> {
+fn signs(idx: View<'_>, prefix: &str, which: &str) -> Result<Vec<f32>, Error> {
     let bytes = idx.bytes(&format!("{prefix}signs.{which}"))?;
     Ok(bytes.iter().map(|b| f32::from(*b as i8)).collect())
 }
 
 /// A rotation table or vector, from the index file.
-pub(crate) fn floats(idx: &File, local: &str, k: u32) -> Result<Vec<f32>, Error> {
+pub(crate) fn floats(idx: View<'_>, local: &str, k: u32) -> Result<Vec<f32>, Error> {
     let half = |name: String| idx.floats(&name);
     let signed = |which: &str, v: Vec<f32>| -> Result<Vec<f32>, Error> {
         let prefix = if idx.shape(&format!("shared.signs.{which}")).is_some() {
@@ -380,7 +385,7 @@ pub(crate) fn packed(
     };
     let hidden = if tensor { shared_hidden } else { routed_hidden };
     let head = if tensor { "shared." } else { "" };
-    let name = coded(codes, &format!("{head}trellis.{p}"))?.0;
+    let name = coded(View::plain(codes), &format!("{head}trellis.{p}"))?.0;
     let matrix = (hidden * ffn * k as usize / 8) as u64;
     let inner = if p == "down" { 2 } else { 1 };
     let alloc = |ffn_out: usize, body: usize| match p {
@@ -430,7 +435,7 @@ pub(crate) fn distinct(widths: &[u32]) -> Vec<u32> {
 }
 
 /// A routed table, each expert's row from its width.
-pub(crate) fn mixed_floats(idx: &File, local: &str, widths: &[u32]) -> Result<Vec<f32>, Error> {
+pub(crate) fn mixed_floats(idx: View<'_>, local: &str, widths: &[u32]) -> Result<Vec<f32>, Error> {
     let mut out = Vec::new();
     for k in distinct(widths) {
         let table = floats(idx, local, k)?;
@@ -504,7 +509,7 @@ impl Mixed {
 
     /// Reads the experts `codes` holds at width `k`.
     pub(crate) fn fill(&mut self, codes: &File, k: u32) -> Result<(), Error> {
-        let name = coded(codes, &self.stem)?.0;
+        let name = coded(View::plain(codes), &self.stem)?.0;
         let [skip, take] = self.span.map(|n| n * k as usize);
         for &(e, _, at) in self.kept.iter().filter(|kept| kept.1 == k) {
             let from = (e * self.matrix * k as usize + skip) as u64;
@@ -516,4 +521,156 @@ impl Mixed {
         }
         Ok(())
     }
+}
+
+/// Stored `(channel, block)` side vector names for one expert projection.
+pub(crate) fn side_vectors(shared: bool, k: u32, proj: Proj) -> (String, String) {
+    let pre = if shared { "shared." } else { "" };
+    let p = proj.name();
+    match proj {
+        Proj::Down => (
+            format!("{pre}k{k}.down.suh"),
+            format!("{pre}k{k}.down.sv_block"),
+        ),
+        _ => (
+            format!("{pre}k{k}.{p}.svh"),
+            format!("{pre}k{k}.{p}.su_block"),
+        ),
+    }
+}
+
+/// Identifies one expert projection for checksum verification.
+#[derive(Clone, Copy)]
+pub(crate) struct Spec {
+    pub(crate) layer: usize,
+    pub(crate) shared: bool,
+    pub(crate) k: u32,
+    pub(crate) proj: Proj,
+}
+
+/// Verifies unmodified base expert checksums for `spec`.
+pub(crate) fn verify_base(
+    spec: Spec,
+    mix: Option<&[u32]>,
+    idx: &File,
+    codes: &File,
+) -> Result<(), Error> {
+    let Spec {
+        layer,
+        shared,
+        k,
+        proj,
+    } = spec;
+    let pre = if shared { "shared." } else { "" };
+    let tag = format!("{pre}k{k}.");
+    let p = proj.name();
+    let (chan_k, block_k) = side_vectors(shared, k, proj);
+    let &[e_count, inter] = idx
+        .shape(&chan_k)
+        .ok_or_else(|| Error::Missing(chan_k.clone()))?
+    else {
+        return Err(Error::Format(format!("{chan_k}: expected 2D shape")));
+    };
+    let &[b_e, blocks] = idx
+        .shape(&block_k)
+        .ok_or_else(|| Error::Missing(block_k.clone()))?
+    else {
+        return Err(Error::Format(format!("{block_k}: expected 2D shape")));
+    };
+    if e_count == 0 || b_e != e_count || inter == 0 || !inter.is_multiple_of(128) || blocks == 0 {
+        return Err(Error::Format(format!(
+            "layer {layer} {tag}{p}: invalid expert vector shapes"
+        )));
+    }
+    if idx.dtype(&chan_k) != Some("F16") || idx.dtype(&block_k) != Some("F16") {
+        return Err(Error::Format(format!(
+            "layer {layer} {tag}{p}: expected F16 side vectors"
+        )));
+    }
+    let units = inter / 128;
+    let hidden = blocks * 128;
+    let chan = idx.bytes(&chan_k)?;
+    let block = idx.bytes(&block_k)?;
+    if chan.len() != e_count * inter * 2 || block.len() != e_count * blocks * 2 {
+        return Err(Error::Format(format!(
+            "layer {layer} {tag}{p}: wrong side vector byte length"
+        )));
+    }
+    let idx_k = format!("{tag}index");
+    if idx.dtype(&idx_k) != Some("I64") || idx.shape(&idx_k) != Some(&[e_count, 3, units, 2]) {
+        return Err(Error::Format(format!(
+            "layer {layer} {idx_k}: missing or malformed expert index"
+        )));
+    }
+    let index = idx.i64s(&idx_k)?;
+    let want = read_checksums(idx, &format!("{tag}checksum"), &[e_count, 3, units])?;
+    let mix_k = format!("{pre}trellis.{p}.mix");
+    let (tensor, cids) = if codes.shape(&mix_k).is_some() {
+        let cb_k = format!("{pre}trellis.codebook");
+        let ids = codes.bytes(&cb_k)?;
+        if ids.len() != e_count {
+            return Err(Error::Format(format!("{cb_k}: expected {e_count} ids")));
+        }
+        (mix_k, Some(ids))
+    } else {
+        (
+            coded(View::plain(codes), &format!("{pre}trellis.{p}"))?.0,
+            None,
+        )
+    };
+    let (data_a, data_b) = codes
+        .data_range(&tensor)
+        .ok_or_else(|| Error::Missing(tensor.clone()))?;
+    let unit_bytes = 16usize
+        .checked_mul(k as usize)
+        .and_then(|v| v.checked_mul(hidden))
+        .ok_or_else(|| Error::Format(format!("layer {layer} {tag}{p}: unit size overflow")))?;
+    if let Some(each) = mix
+        && each.len() != e_count
+    {
+        return Err(Error::Format(format!(
+            "layer {layer} {tag}{p}: {} widths for {e_count} experts",
+            each.len()
+        )));
+    }
+    let mut raw = vec![0u8; unit_bytes];
+    let p_idx = proj as usize;
+    for j in 0..e_count {
+        if mix.is_some_and(|each| each[j] != k) {
+            continue;
+        }
+        let blk = &block[j * blocks * 2..(j + 1) * blocks * 2];
+        for u in 0..units {
+            let slot = (j * 3 + p_idx) * units + u;
+            let off = u64::try_from(index[slot * 2])
+                .map_err(|_| Error::Format(format!("{idx_k}: negative offset")))?;
+            let len = u64::try_from(index[slot * 2 + 1])
+                .map_err(|_| Error::Format(format!("{idx_k}: negative length")))?;
+            if len != unit_bytes as u64
+                || off < data_a
+                || off.checked_add(len).is_none_or(|end| end > data_b)
+            {
+                return Err(Error::Format(format!(
+                    "layer {layer} expert {j} {p} unit {u} k{k}: lies outside {tensor}"
+                )));
+            }
+            codes.read_into(&tensor, off - data_a, &mut raw)?;
+            let c0 = (j * inter + 128 * u) * 2;
+            let mut h = Xxh64::new();
+            h.update(&raw);
+            h.update(&chan[c0..c0 + 256]);
+            h.update(blk);
+            if let Some(ids) = &cids {
+                h.update(&[ids[j]]);
+            }
+            let got = h.finish();
+            if got != want[slot] {
+                return Err(Error::Format(format!(
+                    "layer {layer} expert {j} {p} unit {u} k{k}: base checksum {got:#x} != {:#x}",
+                    want[slot]
+                )));
+            }
+        }
+    }
+    Ok(())
 }

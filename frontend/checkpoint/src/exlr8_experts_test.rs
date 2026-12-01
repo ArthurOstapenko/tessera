@@ -1,6 +1,6 @@
 use crate::exlr8::Release;
-use crate::exlr8_fixture::{Tensor, floats, halves, ramp, write};
-use crate::{Offer, Stored};
+use crate::exlr8_fixture::{Tensor, floats, halves, i64s, ramp, u64s, write, write_meta, xxh64};
+use crate::{File, Offer, Stored};
 use std::path::Path;
 use tessera_engine::storage::Form;
 use tessera_engine::trellis;
@@ -18,34 +18,7 @@ fn write_layer(dir: &Path, layer: usize, widths: &[u32], suffix: &str) {
     let signs: Vec<u8> = (0..128)
         .map(|i| if i % 3 == 0 { 0xFF } else { 1 })
         .collect();
-    let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
-    for &k in widths {
-        for (i, end) in ENDS.iter().enumerate() {
-            let width = if i < 3 { 1 } else { 128 };
-            let value = k as f32 + 0.5 * (i + 1) as f32;
-            owned.push((
-                format!("k{k}.{end}"),
-                vec![2, width],
-                halves(&vec![value; 2 * width]),
-            ));
-            if k >= 3 {
-                owned.push((
-                    format!("shared.k{k}.{end}"),
-                    vec![1, width],
-                    halves(&vec![k as f32 * 2.0; width]),
-                ));
-            }
-        }
-    }
-    let mut index: Vec<Tensor> = vec![
-        ("signs.in", "I8", vec![128], signs.clone()),
-        ("signs.out", "I8", vec![128], signs),
-    ];
-    for (name, shape, bytes) in &owned {
-        index.push((name, "F16", shape.clone(), bytes.clone()));
-    }
-    let idx_path = dir.join(format!("experts/exlr8-layer-{layer:03}.index.safetensors"));
-    write(&idx_path, &index);
+    let mut owned: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
     for &k in widths {
         let n = 128 * 128 * k as usize / 8;
         let (set, one) = (ramp(2 * n, 3 + k as usize), ramp(n, 7 + k as usize));
@@ -58,11 +31,78 @@ fn write_layer(dir: &Path, layer: usize, widths: &[u32], suffix: &str) {
         }
         let stored: Vec<Tensor> = names
             .iter()
-            .map(|(n, b)| (n.as_str(), "U8", vec![b.len()], b.clone()))
+            .map(|(nm, b)| (nm.as_str(), "U8", vec![b.len()], b.clone()))
             .collect();
         let path = dir.join(format!("experts/exlr8-layer-{layer:03}.k{k}.safetensors"));
         write(&path, &stored);
+        let code_file = File::open(&path).unwrap();
+        let mut vecs: Vec<Vec<u8>> = Vec::with_capacity(6);
+        let mut svecs: Vec<Vec<u8>> = Vec::with_capacity(6);
+        for (i, end) in ENDS.iter().enumerate() {
+            let width = if i < 3 { 1 } else { 128 };
+            let value = k as f32 + 0.5 * (i + 1) as f32;
+            let bytes = halves(&vec![value; 2 * width]);
+            owned.push((format!("k{k}.{end}"), "F16", vec![2, width], bytes.clone()));
+            vecs.push(bytes);
+            if k >= 3 {
+                let sb = halves(&vec![k as f32 * 2.0; width]);
+                owned.push((
+                    format!("shared.k{k}.{end}"),
+                    "F16",
+                    vec![1, width],
+                    sb.clone(),
+                ));
+                svecs.push(sb);
+            }
+        }
+        let (mut r_idx, mut r_ck) = (Vec::new(), Vec::new());
+        for j in 0..2 {
+            for (p_idx, p) in ["gate", "up", "down"].iter().enumerate() {
+                let (a, _) = code_file
+                    .data_range(&format!("trellis.{p}{suffix}"))
+                    .unwrap();
+                let off = a + (j * n) as u64;
+                r_idx.extend([off as i64, n as i64]);
+                let raw = &set[j * n..(j + 1) * n];
+                let chan = &vecs[3 + p_idx][j * 256..(j + 1) * 256];
+                let blk = &vecs[p_idx][j * 2..(j + 1) * 2];
+                r_ck.push(xxh64(&[raw, chan, blk]));
+            }
+        }
+        owned.push((format!("k{k}.index"), "I64", vec![2, 3, 1, 2], i64s(&r_idx)));
+        owned.push((format!("k{k}.checksum"), "U64", vec![2, 3, 1], u64s(&r_ck)));
+        if k >= 3 {
+            let (mut s_idx, mut s_ck) = (Vec::new(), Vec::new());
+            for (p_idx, p) in ["gate", "up", "down"].iter().enumerate() {
+                let (a, _) = code_file
+                    .data_range(&format!("shared.trellis.{p}{suffix}"))
+                    .unwrap();
+                s_idx.extend([a as i64, n as i64]);
+                s_ck.push(xxh64(&[&one, &svecs[3 + p_idx], &svecs[p_idx]]));
+            }
+            owned.push((
+                format!("shared.k{k}.index"),
+                "I64",
+                vec![1, 3, 1, 2],
+                i64s(&s_idx),
+            ));
+            owned.push((
+                format!("shared.k{k}.checksum"),
+                "U64",
+                vec![1, 3, 1],
+                u64s(&s_ck),
+            ));
+        }
     }
+    let mut index: Vec<Tensor> = vec![
+        ("signs.in", "I8", vec![128], signs.clone()),
+        ("signs.out", "I8", vec![128], signs),
+    ];
+    for (name, dtype, shape, bytes) in &owned {
+        index.push((name, dtype, shape.clone(), bytes.clone()));
+    }
+    let idx_path = dir.join(format!("experts/exlr8-layer-{layer:03}.index.safetensors"));
+    write(&idx_path, &index);
 }
 
 fn write_dense_stubs(dir: &Path, layers: usize) {
@@ -453,6 +493,191 @@ fn check_missing_codes(dir: &Path) {
     );
 }
 
+/// Qheal overrides apply to routed, mixed and shared experts.
+fn check_qheal_experts(dir: &Path) {
+    write_dense_stubs(dir, 2);
+    write_layer(dir, 1, &[2, 3, 4], ".mul1");
+    let mjson = r#"{
+        "format": "exlr8-v4-manifest",
+        "name": "qh",
+        "layers": {
+            "1": {
+                "gate": [[3, 3], [2, 2]],
+                "up": [[4, 4], [4, 4]],
+                "down": [3, 2],
+                "shared": {"gate": [4, 4], "up": [4, 4], "down": 4}
+            }
+        }
+    }"#;
+    let meta = [("format", "exlr8-v4-manifest"), ("manifest", mjson)];
+    let path = |n: &str| dir.join(format!("manifests/exlr8-manifest-{n}.safetensors"));
+    write_meta(
+        &path("qh"),
+        &meta,
+        &[
+            (
+                "experts.L001.k3.gate.su_block",
+                "F16",
+                vec![2, 1],
+                halves(&[9.0, 9.0]),
+            ),
+            (
+                "experts.L001.k2.gate.su_block",
+                "F16",
+                vec![2, 1],
+                halves(&[7.0, 7.0]),
+            ),
+            (
+                "experts.L001.k4.up.svh",
+                "F16",
+                vec![2, 128],
+                halves(&[11.0; 256]),
+            ),
+            (
+                "experts.L001.k3.down.suh",
+                "F16",
+                vec![2, 128],
+                halves(&[13.0; 256]),
+            ),
+            (
+                "experts.L001.k2.down.sv_block",
+                "F16",
+                vec![2, 1],
+                halves(&[15.0, 15.0]),
+            ),
+            (
+                "experts.L001.shared.k4.gate.su_block",
+                "F16",
+                vec![1, 1],
+                halves(&[17.0]),
+            ),
+            (
+                "experts.L001.shared.k4.gate.svh",
+                "F16",
+                vec![1, 128],
+                halves(&[19.0; 128]),
+            ),
+        ],
+    );
+    let r = Release::open(dir).manifest("qh").unwrap();
+    let at = "model.layers.1.mlp.";
+    let read = |s: &str| r.floats(&format!("{at}{s}")).unwrap();
+    let gate_su = read("experts.gate.su");
+    assert_eq!((gate_su[0], gate_su[128]), (9.0, 7.0));
+    let up_sv = read("experts.up.sv");
+    assert_eq!((up_sv[0], up_sv[128]), (11.0, 11.0));
+    let down_su = read("experts.down.su");
+    assert_eq!((down_su[0], down_su[128]), (13.0, 5.0));
+    let down_sv = read("experts.down.sv");
+    assert_eq!((down_sv[0], down_sv[128]), (4.5, 15.0));
+    let s_suh = read("shared_experts.gate_proj.suh");
+    assert_eq!((s_suh[0], s_suh[1]), (-17.0, 17.0));
+    assert_eq!(read("shared_experts.gate_proj.svh")[0], 19.0);
+    // Shared rotated packed bytes carry the healed suh and svh.
+    let s_gate = format!("{at}shared_experts.gate_proj.weight");
+    let packed = r.packed(&s_gate, None).unwrap();
+    let form = trellis::turned_for(4, trellis::Codebook::Mul1).unwrap();
+    let parts = form.split(&packed).unwrap();
+    assert_eq!(parts[1][..8], floats(&[-17.0, 17.0]));
+    assert_eq!(parts[2][..8], floats(&[19.0, 19.0]));
+    let bad = [
+        (
+            "experts.L001.signs.in",
+            "I8",
+            vec![128],
+            vec![1; 128],
+            "not an eligible expert side vector",
+        ),
+        (
+            "experts.L001.k4.checksum",
+            "U64",
+            vec![1],
+            vec![0; 8],
+            "not an eligible expert side vector",
+        ),
+        (
+            "experts.L001.k4.gate.bad",
+            "F16",
+            vec![2, 128],
+            halves(&[1.0; 256]),
+            "not an eligible expert side vector",
+        ),
+        (
+            "experts.L001.k4.gate.svh",
+            "F16",
+            vec![2, 64],
+            halves(&[1.0; 128]),
+            "expected",
+        ),
+        (
+            "experts.L001.k4.gate.svh",
+            "F32",
+            vec![2, 128],
+            floats(&[1.0; 256]),
+            "expected",
+        ),
+        (
+            "experts.L001.k4.gate.svh",
+            "F16",
+            vec![2, 128],
+            [0x00, 0x7E].repeat(256),
+            "non-finite",
+        ),
+    ];
+    for (i, (k, dt, sh, b, want)) in bad.iter().enumerate() {
+        let name = format!("bad{i}");
+        write_meta(&path(&name), &meta, &[(k, dt, sh.clone(), b.clone())]);
+        let err = Release::open(dir).manifest(&name).err().expect(k);
+        assert!(err.to_string().contains(want), "{k}: {err}");
+    }
+    // Corrupting unselected expert 1 in k3 leaves mixed gate valid.
+    let k3_path = dir.join("experts/exlr8-layer-001.k3.safetensors");
+    let (k3_a, k3_b) = File::open(&k3_path)
+        .unwrap()
+        .data_range("trellis.gate.mul1")
+        .unwrap();
+    let k3_mid = ((k3_a + k3_b) / 2) as usize;
+    let mut k3_bytes = std::fs::read(&k3_path).unwrap();
+    k3_bytes[k3_mid] ^= 0x01;
+    std::fs::write(&k3_path, &k3_bytes).unwrap();
+    let ok_mixed = Release::open(dir).manifest("qh").unwrap();
+    assert!(ok_mixed.floats(&format!("{at}experts.gate.su")).is_ok());
+    assert!(
+        ok_mixed
+            .packed(&format!("{at}experts.gate.weight"), None)
+            .is_ok()
+    );
+    // Corrupted selected base expert codes fail before serving healed vectors.
+    k3_bytes[k3_a as usize] ^= 0x01;
+    std::fs::write(&k3_path, &k3_bytes).unwrap();
+    let bad_routed = Release::open(dir).manifest("qh").unwrap();
+    let err = bad_routed
+        .floats(&format!("{at}experts.gate.su"))
+        .unwrap_err();
+    assert!(err.to_string().contains("base checksum"), "{err}");
+    let err = bad_routed
+        .packed(&format!("{at}experts.gate.weight"), None)
+        .unwrap_err();
+    assert!(err.to_string().contains("base checksum"), "{err}");
+    // Corrupted shared expert codes fail before serving healed scales.
+    let k4_path = dir.join("experts/exlr8-layer-001.k4.safetensors");
+    let mut k4_bytes = std::fs::read(&k4_path).unwrap();
+    let s_off = File::open(&k4_path)
+        .unwrap()
+        .data_range("shared.trellis.gate.mul1")
+        .unwrap()
+        .0 as usize;
+    k4_bytes[s_off] ^= 0x01;
+    std::fs::write(&k4_path, &k4_bytes).unwrap();
+    let bad_shared = Release::open(dir).manifest("qh").unwrap();
+    let err = bad_shared
+        .floats(&format!("{at}shared_experts.gate_proj.suh"))
+        .unwrap_err();
+    assert!(err.to_string().contains("base checksum"), "{err}");
+    let err = bad_shared.packed(&s_gate, None).unwrap_err();
+    assert!(err.to_string().contains("base checksum"), "{err}");
+}
+
 #[test]
 fn experts_and_manifests() {
     let dir = tessera_testkit::scratch(&format!("{}-exlr8-experts", std::process::id()));
@@ -462,6 +687,7 @@ fn experts_and_manifests() {
     check_latent_moe(&dir.join("latent"));
     check_mixed_widths(&dir.join("mixed"));
     check_missing_codes(&dir.join("missing"));
+    check_qheal_experts(&dir.join("qheal"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
