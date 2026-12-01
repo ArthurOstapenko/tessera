@@ -30,7 +30,7 @@ static __device__ __forceinline__ u32 gi_f32_order(float v) {
 
 extern "C" __global__ __launch_bounds__(128) void tessera_group_pool(
     const void* kv, const void* kg, const void* ape, const void* kn,
-    const u32* slots, const u32* positions, float* raw, void* grp,
+    const u32* slots, const u32* positions, const float* raw_in, float* raw_out, void* grp,
     const u32* page_table, u32 seqs, u32 rows, u32 max_groups,
     u32 ratio, u32 dim, u32 rope, u32 ctx_param, u32 page_shift,
     u32 kv_bf16, u32 kg_bf16, u32 ape_bf16, u32 kn_bf16, u32 g_bf16,
@@ -39,7 +39,14 @@ extern "C" __global__ __launch_bounds__(128) void tessera_group_pool(
     if (s >= seqs) return;
     u32 tid = threadIdx.x;
     u32 row_w = dim / ratio;
-    u64 raw_slot = u64(s) * u64(ratio) * 2ull * u64(dim);
+    u64 raw_elems = u64(ratio) * 2ull * u64(dim);
+    u64 raw_slot = u64(s) * raw_elems;
+    if (raw_out != raw_in) {
+        for (u64 i = tid; i < raw_elems; i += 128u) {
+            raw_out[raw_slot + i] = raw_in[raw_slot + i];
+        }
+        prim::block_sync();
+    }
     u32 start = dim - rope;
     __shared__ float s_sum[4];
     __shared__ float s_pool[128];
@@ -50,8 +57,8 @@ extern "C" __global__ __launch_bounds__(128) void tessera_group_pool(
         u64 rbase = raw_slot + u64(sub) * 2ull * u64(dim);
         u64 src = u64(r) * u64(dim);
         for (u32 d = tid; d < dim; d += 128u) {
-            raw[rbase + d] = gi_load_f(kv, src + d, kv_bf16);
-            raw[rbase + dim + d] = gi_load_f(kg, src + d, kg_bf16);
+            raw_out[rbase + d] = gi_load_f(kv, src + d, kv_bf16);
+            raw_out[rbase + dim + d] = gi_load_f(kg, src + d, kg_bf16);
         }
         prim::block_sync();
         u32 g = p / ratio;
@@ -62,15 +69,15 @@ extern "C" __global__ __launch_bounds__(128) void tessera_group_pool(
                 float mg = attn_neg_inf();
                 for (u32 k = 0u; k < ratio; k++) {
                     u64 kb = raw_slot + u64(k) * 2ull * u64(dim);
-                    float v = raw[kb + dim + d] + gi_load_f(ape, u64(k) * dim + d, ape_bf16);
+                    float v = raw_out[kb + dim + d] + gi_load_f(ape, u64(k) * dim + d, ape_bf16);
                     if (v > mg) mg = v;
                 }
                 float sum_e = 0.0f, acc = 0.0f;
                 for (u32 k = 0u; k < ratio; k++) {
                     u64 kb = raw_slot + u64(k) * 2ull * u64(dim);
-                    float e = __expf(raw[kb + dim + d] + gi_load_f(ape, u64(k) * dim + d, ape_bf16) - mg);
+                    float e = __expf(raw_out[kb + dim + d] + gi_load_f(ape, u64(k) * dim + d, ape_bf16) - mg);
                     sum_e += e;
-                    acc += e * raw[kb + d];
+                    acc += e * raw_out[kb + d];
                 }
                 float pooled = acc / sum_e;
                 if (dim <= 128u) s_pool[d] = pooled;

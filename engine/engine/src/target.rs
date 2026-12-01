@@ -508,7 +508,7 @@ impl Hooks for Engine {
     }
 
     fn draft_taps(&self) -> Result<usize, Error> {
-        if self.stateful {
+        if self.recurrent || (self.ring_chunk > 0 && self.ring_slack == 0) {
             return Err(Error::Stateful);
         }
         self.taps.ok_or(Error::Taps)

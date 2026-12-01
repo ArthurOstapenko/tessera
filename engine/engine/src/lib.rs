@@ -178,6 +178,7 @@ pub struct Engine {
     disk: Option<tessera_kv::DiskKv>,
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
+    recurrent: bool,
     /// Max rows per launch when sliding KV rings are active.
     ring_chunk: usize,
     /// Max tokens past a boundary before sliding rings wrap.
@@ -412,7 +413,8 @@ impl Engine {
         let (unembed, draft_vocab_cap) = target::unembed_meta(&graph);
         let ring_chunk = schedule::ring_chunk(&graph);
         let ring_slack = tessera_lower::sliding_ring_slack(&graph);
-        let stateful = graph.nodes.iter().any(|n| n.op.recurrent()) || ring_chunk > 0;
+        let recurrent = graph.nodes.iter().any(|n| n.op.recurrent());
+        let stateful = recurrent || ring_chunk > 0;
         let (owned, used_attn) = match place {
             Some(_) if settings.own_rows > 0 => stage_owned(
                 &graph,
@@ -462,6 +464,7 @@ impl Engine {
             disk: None,
             pending_copies: Vec::new(),
             stateful,
+            recurrent,
             ring_chunk,
             ring_slack,
             verified: None,
