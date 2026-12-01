@@ -882,6 +882,20 @@ impl<'a> Batch<'a> {
             .all(|&(at, keep)| !keep || self.engine.edits_fit(self.active[at].edits.len()));
         // Every pick is dropped, so skip the head.
         if owners.iter().all(|&(_, keep)| !keep) {
+            if self.engine.has_ple() && owners.len() == 1 && self.active.len() == 1 {
+                let seq = &self.active[owners[0].0];
+                let fed_now = rows.len();
+                let rem = seq.pending().saturating_sub(fed_now);
+                if rem > 0 {
+                    let take = rem.min(self.budget);
+                    let next_rows: Vec<Row> = (fed_now..fed_now + take)
+                        .filter_map(|i| seq.row(i))
+                        .collect();
+                    if !next_rows.is_empty() {
+                        self.engine.hint_next_ple(next_rows);
+                    }
+                }
+            }
             self.engine.fill(&rows)?;
             for &(at, _) in &owners {
                 let seq = &mut self.active[at];

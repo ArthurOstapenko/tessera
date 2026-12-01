@@ -375,6 +375,12 @@ pub trait Hooks {
     fn spill_kv(&mut self, kept: Option<&Kept>, slot: u32, history: &[u32], lead: bool);
     /// Local prefill step appending kept state only.
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error>;
+    /// Whether this target carries a host PLE store.
+    fn has_ple(&self) -> bool {
+        false
+    }
+    /// Hints the next prefill chunk for background PLE prefetch.
+    fn hint_next_ple(&mut self, _rows: Vec<Row>) {}
     /// Local launch returning only taps without the head.
     fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error>;
     /// Runs batched verify, reading logits when sampling.

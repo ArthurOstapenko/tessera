@@ -710,6 +710,14 @@ impl Hooks for Engine {
         Engine::spill_kv(self, kept, slot, history, lead)
     }
 
+    fn has_ple(&self) -> bool {
+        Engine::has_ple(self)
+    }
+
+    fn hint_next_ple(&mut self, rows: Vec<Row>) {
+        Engine::hint_next_ple(self, rows)
+    }
+
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error> {
         self.check_rows(rows)?;
         let headless = self.fill_wants();

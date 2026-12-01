@@ -470,12 +470,6 @@ impl Engine {
         })
     }
 
-    /// Attaches a host PLE store for `Role::Ple` graphs.
-    pub fn set_ple(&mut self, store: PleStore) {
-        self.ple = Some(store);
-        self.stateful = true;
-    }
-
     /// Whether slots carry state that a kept prefix cannot restore.
     pub fn stateful(&self) -> bool {
         self.stateful
@@ -951,6 +945,9 @@ impl Engine {
         let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
         self.runner.feed(&views)?;
         let fed = Instant::now();
+        if let Some(ple) = &mut self.ple {
+            ple.start_hint(row_bucket);
+        }
         self.runner.submit(self.runner.plan().forward())?;
         let ran = Instant::now();
         let phases = [

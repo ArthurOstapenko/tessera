@@ -157,3 +157,111 @@ fn direct_token_table() {
     assert_eq!(&tv[6..9], &[30.0, 31.0, 32.0]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ple_parallel_spans() {
+    let dir = tessera_testkit::scratch(&format!("{}-ple-spans", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f32_path = dir.join("embed_20k.bin");
+    // 20,480 rows at stride 300 exceed `COALESCE_BYTES`.
+    let vocab = 20480u32;
+    let mut raw = Vec::with_capacity((vocab as usize) * 16);
+    for tok in 0..vocab {
+        for d in 0..4u32 {
+            raw.extend_from_slice(&((tok * 7 + d) as f32).to_le_bytes());
+        }
+    }
+    std::fs::write(&f32_path, &raw).unwrap();
+    let cfg = PleConfig::direct(f32_path, 0, PleRowFormat::F32, vocab as usize, 4, 16);
+    let c0: Vec<Row> = (0..64u32).map(|p| row(0, p * 300 + 1, p)).collect();
+    let c1: Vec<Row> = (0..64u32).map(|p| row(0, p * 300 + 101, 64 + p)).collect();
+    let mut store = PleStore::open(cfg.clone()).unwrap();
+    let out0 = store.fill(&c0, 64).unwrap();
+    let v0 = out0.floats().unwrap();
+    for p in 0..64usize {
+        let tok = (p as u32) * 300 + 1;
+        for d in 0..4usize {
+            assert_eq!(v0[p * 4 + d], (tok * 7 + d as u32) as f32);
+        }
+    }
+    // Calling hash_token while prefetch is active must not panic.
+    let mut want_id = [0u64; 1];
+    PleStore::open(cfg)
+        .unwrap()
+        .hash_token(&[1234], &mut want_id);
+    store.set_hint(c1.clone());
+    store.start_hint(|n| n);
+    let mut got_id = [0u64; 1];
+    store.hash_token(&[1234], &mut got_id);
+    assert_eq!(got_id, want_id);
+    let out1 = store.fill(&c1, 64).unwrap();
+    let v1 = out1.floats().unwrap();
+    for p in 0..64usize {
+        let tok = (p as u32) * 300 + 101;
+        for d in 0..4usize {
+            assert_eq!(v1[p * 4 + d], (tok * 7 + d as u32) as f32);
+        }
+    }
+    store.hash_token(&[1234], &mut got_id);
+    assert_eq!(got_id, want_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ple_prefetch_rollback() {
+    let dir = tessera_testkit::scratch(&format!("{}-ple-rollback", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f32_path = dir.join("ngram_rows.bin");
+    let total_rows = 256u32;
+    let mut raw = Vec::with_capacity((total_rows as usize) * 16);
+    for r in 0..total_rows {
+        for d in 0..4u32 {
+            raw.extend_from_slice(&((r * 13 + d + 1) as f32).to_le_bytes());
+        }
+    }
+    std::fs::write(&f32_path, &raw).unwrap();
+    let mut cfg = PleConfig::single(
+        PleTable {
+            path: f32_path,
+            data_offset: 0,
+            format: PleRowFormat::F32,
+            multipliers: vec![3, 5, 7],
+            offsets: vec![0, 64, 128, 192],
+            vocab_sizes: vec![61, 59, 53, 47],
+            token_map: None,
+        },
+        0,
+        4,
+        16,
+    );
+    cfg.stop_at_eos = false;
+
+    let c0 = [row(0, 10, 0), row(0, 20, 1), row(0, 30, 2), row(0, 40, 3)];
+    let spec = [row(0, 99, 4), row(0, 88, 5)];
+    // Skip pos 4 so stale history changes the hash.
+    let actual = [row(0, 77, 5)];
+
+    let mut clean = PleStore::open(cfg.clone()).unwrap();
+    clean.fill(&c0, 4).unwrap();
+    let want = clean.fill(&actual, 1).unwrap();
+
+    // Confirm a leaked token at pos 4 changes output.
+    let mut polluted = PleStore::open(cfg.clone()).unwrap();
+    polluted.fill(&c0, 4).unwrap();
+    polluted.fill(&spec[..1], 1).unwrap();
+    let leaked = polluted.fill(&actual, 1).unwrap();
+    assert_ne!(want.floats().unwrap(), leaked.floats().unwrap());
+
+    let mut pref = PleStore::open(cfg.clone()).unwrap();
+    pref.fill(&c0, 4).unwrap();
+    pref.set_hint(spec.to_vec());
+    pref.start_hint(|n| n);
+    let mut ids_during = [0u64; 4];
+    let mut ids_ref = [0u64; 4];
+    pref.hash_token(&[10, 20, 30], &mut ids_during);
+    clean.hash_token(&[10, 20, 30], &mut ids_ref);
+    assert_eq!(ids_during, ids_ref);
+    let got = pref.fill(&actual, 1).unwrap();
+    assert_eq!(got.floats().unwrap(), want.floats().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}

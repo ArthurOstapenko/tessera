@@ -434,6 +434,22 @@ impl<'a> BatchDFlash<'a> {
             |s| &s.request.tokens,
         );
         self.ensure_pages(&rows)?;
+        if self.core.target.has_ple() && packed.len() == 1 && self.prefilling.is_empty() {
+            let s = &packed[0];
+            let end = s.pos0 + s.len;
+            let rem = s.seq.request.tokens.len().saturating_sub(end);
+            if rem > 0 {
+                let take = rem.min(self.core.prefill_chunk);
+                let next_rows: Vec<Row> = (end..end + take)
+                    .map(|pos| Row {
+                        slot: s.seq.slot,
+                        position: pos as u32,
+                        token: s.seq.request.tokens[pos],
+                    })
+                    .collect();
+                self.core.target.hint_next_ple(next_rows);
+            }
+        }
         let need_taps = packed.iter().any(|s| {
             let end = s.pos0 + s.len;
             end == s.seq.request.tokens.len()
