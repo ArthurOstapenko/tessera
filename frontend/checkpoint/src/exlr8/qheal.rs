@@ -271,9 +271,8 @@ pub(crate) fn apply_meta(
     for need in needs {
         let need = need.as_str().unwrap_or_default();
         let known = need.split_once(' ').is_some_and(|(width, book)| {
-            let k = width.strip_prefix('k').and_then(|k| k.parse().ok());
-            let found = k.zip(Codebook::named(book));
-            found.is_some_and(|(k, book)| trellis::form_for(k, book).is_some())
+            let found = experts::parse_tag(width).zip(Codebook::named(book));
+            found.is_some_and(|(k2, book)| trellis::form_for_half(k2, book).is_some())
         });
         if !known {
             return Err(bad(format!("needs trellis {need}: this engine lacks it")));
@@ -765,9 +764,9 @@ fn parse_expert(local: &str) -> Option<(bool, u32, experts::Proj)> {
         None => (false, local),
     };
     let (width, tail) = rest.split_once('.')?;
-    let k = width.strip_prefix('k')?.parse::<u32>().ok()?;
+    let k2 = experts::parse_tag(width)?;
     let (proj, _) = tail.split_once('.')?;
-    Some((shared, k, experts::Proj::named(proj)?))
+    Some((shared, k2, experts::Proj::named(proj)?))
 }
 
 fn expert_key(layer: usize, shared: bool, k: u32, proj: experts::Proj) -> String {

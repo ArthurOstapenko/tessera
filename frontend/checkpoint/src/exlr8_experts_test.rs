@@ -331,6 +331,44 @@ fn check_manifest_widths(dir: &Path) {
     assert!(err.to_string().contains("mixed widths"));
 }
 
+fn write_latent_index(dir: &Path, tags: &[(&str, f32)], shared_tag: &str, shared_ffn: usize) {
+    let mk = |n, m| {
+        (0..n)
+            .map(|i| if i % m == 0 { 0xFF } else { 1 })
+            .collect::<Vec<u8>>()
+    };
+    let (rs, ss) = (mk(128, 2), mk(256, 3));
+    let mut index: Vec<Tensor> = vec![
+        ("signs.in", "I8", vec![128], rs.clone()),
+        ("signs.out", "I8", vec![128], rs),
+        ("shared.signs.in", "I8", vec![256], ss.clone()),
+        ("shared.signs.out", "I8", vec![256], ss),
+    ];
+    let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+    for (i, end) in ENDS.iter().enumerate() {
+        let (rw, sw) = if i < 3 { (1, 2) } else { (128, shared_ffn) };
+        for &(rtag, rval) in tags {
+            owned.push((
+                format!("{rtag}.{end}"),
+                vec![2, rw],
+                halves(&vec![rval; 2 * rw]),
+            ));
+        }
+        owned.push((
+            format!("shared.{shared_tag}.{end}"),
+            vec![1, sw],
+            halves(&vec![2.5; sw]),
+        ));
+    }
+    for (name, shape, bytes) in &owned {
+        index.push((name, "F16", shape.clone(), bytes.clone()));
+    }
+    write(
+        &dir.join("experts/exlr8-layer-001.index.safetensors"),
+        &index,
+    );
+}
+
 fn check_latent_moe(dir: &Path) {
     let lm = "model.layers.";
     write(
@@ -354,35 +392,7 @@ fn check_latent_moe(dir: &Path) {
             ),
         ],
     );
-    let mk = |n, m| {
-        (0..n)
-            .map(|i| if i % m == 0 { 0xFF } else { 1 })
-            .collect::<Vec<u8>>()
-    };
-    let (rs, ss) = (mk(128, 2), mk(256, 3));
-    let mut index: Vec<Tensor> = vec![
-        ("signs.in", "I8", vec![128], rs.clone()),
-        ("signs.out", "I8", vec![128], rs),
-        ("shared.signs.in", "I8", vec![256], ss.clone()),
-        ("shared.signs.out", "I8", vec![256], ss),
-    ];
-    let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
-    for (i, end) in ENDS.iter().enumerate() {
-        let (rw, sw) = if i < 3 { (1, 2) } else { (128, 128) };
-        owned.push((format!("k4.{end}"), vec![2, rw], halves(&vec![1.5; 2 * rw])));
-        owned.push((
-            format!("shared.k4.{end}"),
-            vec![1, sw],
-            halves(&vec![2.5; sw]),
-        ));
-    }
-    for (name, shape, bytes) in &owned {
-        index.push((name, "F16", shape.clone(), bytes.clone()));
-    }
-    write(
-        &dir.join("experts/exlr8-layer-001.index.safetensors"),
-        &index,
-    );
+    write_latent_index(dir, &[("k4", 1.5)], "k4", 128);
     let (rset, sone) = (ramp(2 * 8192, 5), ramp(16384, 9));
     let mut names = Vec::new();
     for proj in ["gate", "up", "down"] {
@@ -719,5 +729,147 @@ fn single_file_prefix() {
     );
     assert_eq!(release.i64s(&mults).unwrap(), [3, -5, 7]);
     assert_eq!(release.floats("mtp.layers.0.norm.weight").unwrap(), [3.0]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Half-integer routed width (`k1p5`) with distinct shared FFN at `k2`.
+#[test]
+fn half_width_shared_ffn() {
+    let dir = tessera_testkit::scratch(&format!("{}-exlr8-kimi", std::process::id()));
+    let lm = "language_model.model.layers.";
+    write(
+        &dir.join("dense/exlr8-vocab.safetensors"),
+        &[("norm.weight", "F32", vec![1], floats(&[1.0]))],
+    );
+    write(
+        &dir.join("dense/exlr8-dense.safetensors"),
+        &[(
+            &format!("{lm}1.input_layernorm.weight"),
+            "F32",
+            vec![1],
+            floats(&[1.0]),
+        )],
+    );
+    write_latent_index(&dir, &[("k1p5", 1.25), ("k2p5", 1.75)], "k2", 256);
+    let write_codes = |tag: &str, pre: &str, bytes: &[u8]| {
+        let names: Vec<(String, Vec<u8>)> = ["gate", "up", "down"]
+            .into_iter()
+            .map(|p| (format!("{pre}trellis.{p}.pmul1x-f16"), bytes.to_vec()))
+            .collect();
+        let stored: Vec<Tensor> = names
+            .iter()
+            .map(|(n, b)| (n.as_str(), "U8", vec![b.len()], b.clone()))
+            .collect();
+        write(
+            &dir.join(format!("experts/exlr8-layer-001.{tag}.safetensors")),
+            &stored,
+        );
+    };
+    let r1p5 = ramp(2 * 128 * 128 * 3 / 16, 7);
+    let r2p5 = ramp(2 * 128 * 128 * 5 / 16, 13);
+    let sone = ramp(256 * 256 * 4 / 16, 11);
+    write_codes("k1p5", "", &r1p5);
+    write_codes("k2p5", "", &r2p5);
+    write_codes("k2", "shared.", &sone);
+    write_manifest(
+        &dir,
+        "k1p5",
+        r#"{
+            "requires": {"trellis": ["k1p5 pmul1x-f16", "k2 pmul1x-f16"]},
+            "layers": {
+                "1": {
+                    "gate": 1.5,
+                    "up": 1.5,
+                    "down": 1.5,
+                    "shared": {"gate": 2, "up": 2, "down": 2}
+                }
+            }
+        }"#,
+    );
+    write_manifest(
+        &dir,
+        "k2p5",
+        r#"{
+            "requires": {"trellis": ["k2p5 pmul1x-f16", "k2 pmul1x-f16"]},
+            "layers": {
+                "1": {
+                    "gate": 2.5,
+                    "up": 2.5,
+                    "down": 2.5,
+                    "shared": {"gate": 2, "up": 2, "down": 2}
+                }
+            }
+        }"#,
+    );
+    write_manifest(
+        &dir,
+        "bad-req",
+        r#"{"requires": {"trellis": ["k9 pmul1x-f16"]}, "layers": {}}"#,
+    );
+    let err = Release::open(&dir).manifest("bad-req").err().unwrap();
+    assert!(err.to_string().contains("needs trellis k9 pmul1x-f16"));
+    let r = Release::open(&dir).manifest("k1p5").unwrap();
+    let l1 = format!("{lm}1.mlp.");
+    let slices = r.slices();
+    let shape_of = |name: &str| {
+        slices
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.shape.clone())
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    assert_eq!(
+        shape_of(&format!("{l1}experts.gate.weight")),
+        vec![2, 128, 128]
+    );
+    assert_eq!(
+        shape_of(&format!("{l1}shared_experts.gate_proj.weight")),
+        vec![256, 256]
+    );
+    assert_eq!(
+        shape_of(&format!("{l1}shared_experts.down_proj.weight")),
+        vec![256, 256]
+    );
+    assert_eq!(
+        form_name(&r, &format!("{l1}experts.gate.weight")),
+        "trellis_k1p5_pmul1x_f16"
+    );
+    assert_eq!(
+        form_name(&r, &format!("{l1}shared_experts.gate_proj.weight")),
+        "trellis_k2_pmul1x_f16_rot"
+    );
+    assert_eq!(
+        r.packed(&format!("{l1}experts.gate.weight"), None).unwrap(),
+        trellis::packed(128, 128, 1, &r1p5)
+    );
+    // Shared payload: header + 16384 codes + suh + svh.
+    let shared_packed = r
+        .packed(&format!("{l1}shared_experts.gate_proj.weight"), None)
+        .unwrap();
+    assert_eq!(
+        shared_packed.len(),
+        trellis::HEAD + sone.len() + 256 * 2 + 256 * 2
+    );
+    assert_eq!(
+        &shared_packed[trellis::HEAD..trellis::HEAD + sone.len()],
+        &sone
+    );
+    assert_eq!(r.floats(&format!("{l1}experts.gate.su")).unwrap()[0], 1.25);
+    assert_eq!(
+        r.floats(&format!("{l1}shared_experts.gate_proj.svh"))
+            .unwrap()
+            .len(),
+        256
+    );
+    let r2 = Release::open(&dir).manifest("k2p5").unwrap();
+    assert_eq!(
+        form_name(&r2, &format!("{l1}experts.gate.weight")),
+        "trellis_k2p5_pmul1x_f16"
+    );
+    assert_eq!(
+        r2.packed(&format!("{l1}experts.gate.weight"), None)
+            .unwrap(),
+        trellis::packed(128, 128, 1, &r2p5)
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
