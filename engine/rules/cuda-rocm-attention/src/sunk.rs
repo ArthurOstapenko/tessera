@@ -28,32 +28,42 @@ fn sunk_entry(
     width: usize,
     kv_form: &str,
     fp8_mma: bool,
+    has_rel: bool,
     x_bf16: bool,
     y_bf16: bool,
 ) -> Option<&'static str> {
-    match (cuda, width, kv_form, fp8_mma, x_bf16, y_bf16) {
-        (true, 64, "f32", _, false, false) => Some("cuda_flash_sunk_64_f32"),
-        (true, 64, "bf16", _, false, false) => Some("cuda_flash_sunk_64_bf16"),
-        (true, 64, "fp8", _, false, false) => Some("cuda_flash_sunk_64_fp8"),
-        (true, 128, "f32", _, false, false) => Some("cuda_flash_sunk_128_f32"),
-        (true, 128, "bf16", _, false, false) => Some("cuda_flash_sunk_128_bf16"),
-        (true, 128, "fp8", _, false, false) => Some("cuda_flash_sunk_128_fp8"),
-        (true, 256, "f32", _, false, false) => Some("cuda_flash_sunk_256_f32"),
-        (true, 256, "bf16", _, false, false) => Some("cuda_flash_sunk_256_bf16"),
-        (true, 256, "fp8", true, false, false) => Some("cuda_flash_sunk_256_fp8"),
-        (true, 256, "fp8", true, true, false) => Some("cuda_flash_sunk_256_fp8_xbf16"),
-        (true, 256, "fp8", true, false, true) => Some("cuda_flash_sunk_256_fp8_ybf16"),
-        (true, 256, "fp8", true, true, true) => Some("cuda_flash_sunk_256_fp8_xbf16_ybf16"),
-        (true, 256, "fp8", false, false, false) => Some("cuda_flash_sunk_256_fp8_bf16"),
-        (false, 64, "f32", _, false, false) => Some("rocm_flash_sunk_64_f32"),
-        (false, 64, "bf16", _, false, false) => Some("rocm_flash_sunk_64_bf16"),
-        (false, 64, "fp8", _, false, false) => Some("rocm_flash_sunk_64_fp8"),
-        (false, 128, "f32", _, false, false) => Some("rocm_flash_sunk_128_f32"),
-        (false, 128, "bf16", _, false, false) => Some("rocm_flash_sunk_128_bf16"),
-        (false, 128, "fp8", _, false, false) => Some("rocm_flash_sunk_128_fp8"),
-        (false, 256, "f32", _, false, false) => Some("rocm_flash_sunk_256_f32"),
-        (false, 256, "bf16", _, false, false) => Some("rocm_flash_sunk_256_bf16"),
-        (false, 256, "fp8", _, false, false) => Some("rocm_flash_sunk_256_fp8"),
+    match (cuda, width, kv_form, fp8_mma, has_rel, x_bf16, y_bf16) {
+        (true, 64, "f32", _, _, false, false) => Some("cuda_flash_sunk_64_f32"),
+        (true, 64, "bf16", _, _, false, false) => Some("cuda_flash_sunk_64_bf16"),
+        (true, 64, "fp8", _, _, false, false) => Some("cuda_flash_sunk_64_fp8"),
+        (true, 128, "f32", _, _, false, false) => Some("cuda_flash_sunk_128_f32"),
+        (true, 128, "bf16", _, _, false, false) => Some("cuda_flash_sunk_128_bf16"),
+        (true, 128, "fp8", _, _, false, false) => Some("cuda_flash_sunk_128_fp8"),
+        (true, 256, "f32", _, _, false, false) => Some("cuda_flash_sunk_256_f32"),
+        (true, 256, "bf16", _, _, false, false) => Some("cuda_flash_sunk_256_bf16"),
+        (true, 256, "fp8", true, _, false, false) => Some("cuda_flash_sunk_256_fp8"),
+        (true, 256, "fp8", true, _, true, false) => Some("cuda_flash_sunk_256_fp8_xbf16"),
+        (true, 256, "fp8", true, _, false, true) => Some("cuda_flash_sunk_256_fp8_ybf16"),
+        (true, 256, "fp8", true, _, true, true) => Some("cuda_flash_sunk_256_fp8_xbf16_ybf16"),
+        (true, 256, "fp8", false, _, false, false) => Some("cuda_flash_sunk_256_fp8_bf16"),
+        (false, 64, "f32", _, false, false, false) => Some("rocm_flash_sunk_64_f32"),
+        (false, 64, "bf16", _, false, false, false) => Some("rocm_flash_sunk_64_bf16"),
+        (false, 64, "fp8", _, false, false, false) => Some("rocm_flash_sunk_64_fp8"),
+        (false, 128, "f32", _, false, false, false) => Some("rocm_flash_sunk_128_f32"),
+        (false, 128, "bf16", _, false, false, false) => Some("rocm_flash_sunk_128_bf16"),
+        (false, 128, "fp8", _, false, false, false) => Some("rocm_flash_sunk_128_fp8"),
+        (false, 256, "f32", _, false, false, false) => Some("rocm_flash_sunk_256_f32"),
+        (false, 256, "bf16", _, false, false, false) => Some("rocm_flash_sunk_256_bf16"),
+        (false, 256, "fp8", _, false, false, false) => Some("rocm_flash_sunk_256_fp8"),
+        (false, 64, "f32", _, true, false, false) => Some("rocm_flash_sunk_64_f32_rel"),
+        (false, 64, "bf16", _, true, false, false) => Some("rocm_flash_sunk_64_bf16_rel"),
+        (false, 64, "fp8", _, true, false, false) => Some("rocm_flash_sunk_64_fp8_rel"),
+        (false, 128, "f32", _, true, false, false) => Some("rocm_flash_sunk_128_f32_rel"),
+        (false, 128, "bf16", _, true, false, false) => Some("rocm_flash_sunk_128_bf16_rel"),
+        (false, 128, "fp8", _, true, false, false) => Some("rocm_flash_sunk_128_fp8_rel"),
+        (false, 256, "f32", _, true, false, false) => Some("rocm_flash_sunk_256_f32_rel"),
+        (false, 256, "bf16", _, true, false, false) => Some("rocm_flash_sunk_256_bf16_rel"),
+        (false, 256, "fp8", _, true, false, false) => Some("rocm_flash_sunk_256_fp8_rel"),
         _ => None,
     }
 }
@@ -100,12 +110,15 @@ impl SunkSpec {
             return body + meta + 128;
         }
         let bk = rocm_bk(self.m.width);
-        let q = BQ * (self.m.width + 8) * 2;
-        let k_stage = (bk * (self.m.width + 8) + (BQ + bk) * 16) * 2;
-        let rb_stage = (WARPS * 16 * (16 + bk)) * 4;
-        let v_stage = self.m.width * bk * 2;
-        let stage = k_stage.max(rb_stage).max(v_stage);
-        q + stage + meta
+        let q = BQ * self.m.width * 2;
+        let kv_stage = (bk * self.m.width + self.m.width * bk) * 2;
+        let rel_stage = if self.m.rel_win > 0 {
+            let rel_lo = (bk * self.m.width * 2).max((WARPS * 16 * (16 + bk)) * 4);
+            rel_lo + (BQ + bk) * 16 * 2
+        } else {
+            0
+        };
+        q + kv_stage.max(rel_stage).max(meta)
     }
 
     fn name(&self) -> &'static str {
@@ -152,6 +165,7 @@ fn pf_emits(k: &FlashSunk, form: &dyn Stored) -> bool {
         self.0.m.kv_form.name(),
         self.0.cuda,
         self.0.fp8_mma,
+        self.0.m.rel_win > 0,
         self.0.m.x_bf16,
         self.0.m.y_bf16,
     )),
@@ -250,8 +264,15 @@ fn check_sunk_for(
     if rows_n < min_rows {
         return Some(Err(format!("rows {rows_n} below {min_rows}")));
     }
-    let Some(entry) = sunk_entry(cuda, m.width, m.kv_form.name(), fp8_mma, m.x_bf16, m.y_bf16)
-    else {
+    let Some(entry) = sunk_entry(
+        cuda,
+        m.width,
+        m.kv_form.name(),
+        fp8_mma,
+        m.rel_win > 0,
+        m.x_bf16,
+        m.y_bf16,
+    ) else {
         return Some(Err(format!(
             "unsupported width {} or kv form {}",
             m.width,

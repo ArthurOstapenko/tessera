@@ -152,6 +152,15 @@ fn rocm_sunk_entries() {
         "rocm_flash_sunk_256_f32",
         "rocm_flash_sunk_256_bf16",
         "rocm_flash_sunk_256_fp8",
+        "rocm_flash_sunk_64_f32_rel",
+        "rocm_flash_sunk_64_bf16_rel",
+        "rocm_flash_sunk_64_fp8_rel",
+        "rocm_flash_sunk_128_f32_rel",
+        "rocm_flash_sunk_128_bf16_rel",
+        "rocm_flash_sunk_128_fp8_rel",
+        "rocm_flash_sunk_256_f32_rel",
+        "rocm_flash_sunk_256_bf16_rel",
+        "rocm_flash_sunk_256_fp8_rel",
     ] {
         assert!(src.contains(entry), "missing {entry}");
     }
@@ -169,6 +178,10 @@ fn rocm_sunk_selection() {
             "rows={rows}: fused rel_proj single step"
         );
         assert_eq!(plan.steps[0].kernel.name(), "flash_sunk_rocm");
+        assert_eq!(
+            &*plan.steps[0].kernel.entry(),
+            "rocm_flash_sunk_128_f32_rel"
+        );
     }
 
     // Unfused rel_bias and width=64 win under Device::guess.
