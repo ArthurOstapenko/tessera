@@ -5,7 +5,8 @@ use tessera_codegen::ir::{Body, Expr, Intrinsic};
 use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Draft, Kernel, Launch, Load, Shape, Step, T, Tree, knob};
+use tessera_lower::kernels::finish;
+use tessera_lower::{Backend, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree, knob};
 
 /// Its row limit: each thread keeps one sum per row.
 pub(crate) const THIN_ROWS: usize = 32;
@@ -125,3 +126,94 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 tessera_lower::rule!("thin", propose);
+
+/// A dot product per output on devices without tile kernels.
+#[kernel]
+fn row_dot(
+    #[form(x_form)] x: Buf<Dyn>,
+    #[form(form)] w: Buf<Dyn>,
+    #[form(out_form)] out: BufMut<Dyn>,
+    len: u32,
+    n: u32,
+    k: u32,
+    #[build] x_form: &'static dyn Stored,
+    #[build] form: &'static dyn Stored,
+    #[build] out_form: &'static dyn Stored,
+) {
+    if gid() >= len {
+        return;
+    }
+    let row = (gid() / n) as u64 * k as u64;
+    let col = (gid() % n) as u64 * k as u64;
+    let mut sum = 0.0f32;
+    for i in 0..k as u64 {
+        sum += x[row + i] * w[col + i];
+    }
+}
+
+#[derive(Clone, Debug, Kernel)]
+#[launch(
+    name = self.0.form.suffixed("row_dot"),
+    sizes = self.0.sizes(),
+    work = self.0.work(),
+    accepts = self.0.accepts(input, form),
+    emits = self.0.emits(form),
+    needs = Needs::text(),
+    source = self.0.source(self.tree(), "row_dot"),
+    launches = row_dot_launches,
+    shape = Shape::Line(self.0.outputs()),
+    load = row_dot_load,
+    load_key = self.0.load_key(),
+    unproven,
+)]
+struct RowDot(Product);
+
+impl RowDot {
+    fn variant(&self) -> Variant {
+        self.0.variant("row_dot", 0, 0, 0)
+    }
+
+    fn tree(&self) -> Body {
+        let p = &self.0;
+        let mut body = p.tree(self.variant(), || row_dot_ir(p.x_form, p.form, p.out_form));
+        let at = Expr::Call(Intrinsic::Gid, Vec::new());
+        body.stmts.extend(finish(&p.after, Expr::var("sum"), at));
+        body
+    }
+}
+
+fn row_dot_launches(k: &RowDot, step: &Step) -> Vec<Launch> {
+    let p = &k.0;
+    p.launch(step, &[p.outputs(), p.n, p.k], k.shape().expect("a line"))
+}
+
+fn row_dot_load(k: &RowDot, _: usize) -> Option<Load> {
+    let p = &k.0;
+    Some(Load {
+        threads: p.outputs(),
+        group: 256,
+        trips: p.k as f64,
+        trip: p.trip(k.variant(), || k.tree()),
+        reads: p.read_bytes(),
+        written: p.out_form.bytes(p.outputs()) as f64,
+        ..Load::default()
+    })
+}
+
+fn propose_row_dot(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (product, reads) = Product::find_if(tree, at, |p| {
+        p.picked.is_none()
+            && p.m
+                .checked_mul(p.n)
+                .is_some_and(|n| u32::try_from(n).is_ok())
+    })?;
+    if product.near.is_some() {
+        return None;
+    }
+    let len = product.outputs();
+    Some(vec![Draft::new(RowDot(product), reads, len)])
+}
+
+const ROW_DOT_LACKS: &[Backend] = Backend::Intel.others();
+
+tessera_device::device_rule!(ROW_DOT_LACKS, "row_dot", propose_row_dot);

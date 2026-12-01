@@ -54,7 +54,10 @@ fn two_rank_plan() {
     let (g, sharded, weights, inputs) = toy();
     let host = host();
     let device = Device::guess(&host).zoned(pair()).ranked(vec![0, 1]);
-    let plans = [0, 1].map(|r| lower(&sharded, 0, &SIZES, &device.clone().as_rank(r)).unwrap());
+    let lower_ranks = |device: &Device| {
+        [0, 1].map(|r| lower(&sharded, 0, &SIZES, &device.clone().as_rank(r)).unwrap())
+    };
+    let plans = lower_ranks(&device);
     let plan = &plans[0];
     let sums = plan
         .steps
@@ -72,6 +75,8 @@ fn two_rank_plan() {
     assert!(device.cost(plan).seconds.is_finite());
     // On the host, then on any ready GPU.
     for settings in runs() {
+        let device = Device::guess(&settings).zoned(pair()).ranked(vec![0, 1]);
+        let plans = lower_ranks(&device);
         let mut ranks = Loopback::open(&plans, &settings).unwrap();
         for (at, w) in weights.iter().enumerate() {
             ranks.load(at as u32, w.view()).unwrap();
