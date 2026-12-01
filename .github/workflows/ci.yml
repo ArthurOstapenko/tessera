@@ -140,10 +140,18 @@ jobs:
       # Lint reads the workspace through cargo metadata.
       - uses: dtolnay/rust-toolchain@1.99.1
       - id: stickler
-        uses: ./.github/actions/stickler
+        uses: kindlingai/tessera-stickler@v0.4.15
         with:
           exclude: simcheck
           artifact-name: checks-stickler
+      # Fork PRs get a read-only token. pr-gate.sh then fails success.
+      - if: always() && steps.stickler.outputs.review != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REVIEW: ${{ steps.stickler.outputs.review }}
+        run: echo "$REVIEW" | tr ' ' '\n' | tools/scripts/protected-label.sh
       - if: failure() && github.event_name == 'merge_group'
         uses: ./.github/actions/cancel-on-failure
 
@@ -157,7 +165,9 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/stickler-cache
+      - uses: kindlingai/tessera-stickler@v0.4.15
+        with:
+          include: none
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
@@ -175,7 +185,7 @@ jobs:
       - if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
         run: >
           mkdir -p "$RUNNER_TEMP/checks" &&
-          tools/scripts/stickler.sh tests target/nextest/ci/junit.xml "$RUNNER_TEMP/checks/tests.json"
+          stickler tests target/nextest/ci/junit.xml "$RUNNER_TEMP/checks/tests.json"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -341,7 +351,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: ./.github/actions/stickler
+      - uses: kindlingai/tessera-stickler@v0.4.15
         with:
           include: simcheck
           artifact-name: checks-simcheck
@@ -362,7 +372,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.HEAD }}
-      - uses: ./.github/actions/stickler-cache
+      - uses: kindlingai/tessera-stickler@v0.4.15
+        with:
+          include: none
       - uses: actions/download-artifact@v4
         with:
           pattern: checks-*
@@ -372,7 +384,7 @@ jobs:
       - run: |
           set -- "$RUNNER_TEMP"/checks/*.json
           [ -e "$1" ] || exit 0
-          tools/scripts/stickler.sh render "$@" --markdown "$RUNNER_TEMP/checks.md" \
+          stickler render "$@" --markdown "$RUNNER_TEMP/checks.md" \
             "https://github.com/${{ github.repository }}/blob/$HEAD"
       # Fork PRs get a read-only token and cannot comment.
       - continue-on-error: true
