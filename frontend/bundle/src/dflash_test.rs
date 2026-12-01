@@ -208,7 +208,6 @@ fn mxfp8_quant() {
     let ov = Overlay::new(&a, &b);
     let pins = draft_pins(&g, &ov, cfg.stack.layers, &[&extra], DraftQuant::MxFp8).unwrap();
     let layer_mx = [
-        "head",
         "layers.0.q",
         "layers.0.k",
         "layers.0.v",
@@ -221,7 +220,9 @@ fn mxfp8_quant() {
     ];
     for w in &g.weights {
         let dot = PathSeg::dotted(&w.path);
-        let want = if layer_mx.contains(&dot.as_str()) {
+        let want = if dot == "head" {
+            "int4_g32"
+        } else if layer_mx.contains(&dot.as_str()) {
             "mxfp8"
         } else {
             "bf16"

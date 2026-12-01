@@ -103,6 +103,11 @@ const INT4_ENTRIES: [[&str; 4]; 16] = warp_entries!(
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
 );
 
+const INT4_K256_ENTRIES: [[&str; 4]; 16] = warp_entries!(
+    "tessera_gemv_int4_k256";
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+);
+
 fn warped_entry(
     base: &'static str,
     table: &[[&'static str; 4]; 16],
@@ -117,7 +122,23 @@ fn warped_entry(
     table[warps - 1][io]
 }
 
-fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize, x_bf16: bool, y_bf16: bool) -> Spec {
+fn int4_entry(k: usize, warps: usize, x_bf16: bool, y_bf16: bool) -> &'static str {
+    if k.is_multiple_of(1024) {
+        return warped_entry("tessera_gemv_int4", &INT4_ENTRIES, warps, x_bf16, y_bf16);
+    }
+    let io = usize::from(x_bf16) * 2 + usize::from(y_bf16);
+    INT4_K256_ENTRIES[warps.clamp(1, 16) - 1][io]
+}
+
+fn spec(
+    rocm: bool,
+    kind: GemvKind,
+    n: usize,
+    k: usize,
+    warps: usize,
+    x_bf16: bool,
+    y_bf16: bool,
+) -> Spec {
     use GemvKind::*;
     let (entry, name, smem, groups, trip) = match (rocm, kind) {
         (false, Bf16 | Bf16R4 | Bf16R2) => (
@@ -153,9 +174,9 @@ fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize, x_bf16: bool, y_bf16
             },
         ),
         (false, Int4) => (
-            warped_entry("tessera_gemv_int4", &INT4_ENTRIES, warps, x_bf16, y_bf16),
+            int4_entry(k, warps, x_bf16, y_bf16),
             "fast_gemv_int4_g32",
-            512 * 4 + warps * 296 * 4,
+            1024 * 4 + warps * 296 * 4,
             (n / 2).div_ceil(warps),
             Ops {
                 shared: 40.0,
@@ -284,6 +305,7 @@ impl FastGemv {
             self.rocm,
             self.kind,
             self.n,
+            self.k,
             self.warps,
             self.x_bf16,
             self.y_bf16,
@@ -338,6 +360,9 @@ fn gemv_source(k: &FastGemv) -> Source {
     }
     if let Some(u) = k.unroll {
         defs.push(("GEMV_MXFP8_UNROLL", u as usize));
+    }
+    if k.kind == GemvKind::Int4 && !k.k.is_multiple_of(1024) {
+        defs.push(("GEMV_INT4_K256", 1));
     }
     if k.x_bf16 {
         defs.push(("X_BF16", 1));
@@ -426,9 +451,9 @@ fn cuda_kind(
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
         "mxfp8" if k.is_multiple_of(256) => GemvKind::Mxfp8,
         "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 256 for mxfp8"))),
-        "int4_g32" if k.is_multiple_of(1024) && n.is_multiple_of(2) => GemvKind::Int4,
-        "int4_g32" if !k.is_multiple_of(1024) => {
-            return Some(Err(format!("k={k} is not a multiple of 1024 for int4_g32")));
+        "int4_g32" if k.is_multiple_of(256) && n.is_multiple_of(2) => GemvKind::Int4,
+        "int4_g32" if !k.is_multiple_of(256) => {
+            return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32")));
         }
         "int4_g32" => return Some(Err(format!("n={n} is not even for int4_g32"))),
         "f32" if k.is_multiple_of(4) && n <= narrow_max_n && k >= 256 => GemvKind::F32Narrow,
@@ -524,7 +549,7 @@ fn check_gemv(
         };
         (threads / 32, false, None, None, None, None)
     } else {
-        let kname = spec(false, kind, n, WARPS, false, false).name;
+        let kname = spec(false, kind, n, k, WARPS, false, false).name;
         let min_blocks = tree.knobs.get(kname, "min_blocks").map(|v| v as u32);
         if kind == GemvKind::Mxfp8 {
             let narrow_max_n = tree

@@ -36,7 +36,7 @@ impl Repack {
     pub(crate) fn int4_g32() -> Option<Self> {
         Some(Self {
             form: named("int4_g32")?,
-            align: [16, 1024],
+            align: [16, 256],
         })
     }
 
