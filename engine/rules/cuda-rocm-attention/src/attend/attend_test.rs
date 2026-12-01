@@ -3,7 +3,7 @@ use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{
     Attend, Dim, Entry, EntryKind, Graph, Mask, Node, NodeId, Op, Output, Port, Role, TensorType,
 };
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM};
 use tessera_lower::kept;
 use tessera_lower::{Device, Pins, Tree, Wants};
 
@@ -279,6 +279,14 @@ fn mla_fp8_opt() {
         panic!("expected fixed source");
     };
     assert_eq!(entry, MLA_FP8_V512_ENTRY);
+
+    let mut i4 = Device::default().pinned(Pins::default().kept(INT4_FORM));
+    i4.knobs.parse("fast_mla_attend:fp8_q=1").unwrap();
+    let ti = ring_tree(&g, &i4, 16);
+    let oi = ti.node(ti.outputs[0].0).args[0];
+    let d32 = check_mla(&ti, oi).unwrap().unwrap();
+    let d16 = check_mla_fallback(&ti, oi).unwrap().unwrap();
+    assert!(d32[0].kernel.needs().mxfp8_tile && !d16[0].kernel.needs().mxfp8_tile);
 
     // Nonuniform Q (+8.25/-8.0) needs default F16 Q precision.
     let f16_round = |x: f32| -> f32 { f32::from_bits(x.to_bits() & !0x1FFF) };

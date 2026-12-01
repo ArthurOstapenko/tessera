@@ -27,6 +27,8 @@ const MLA64_SMEM: usize = 79_120;
 const GQA_WIDTH: usize = 128;
 const RING_SHIFT: usize = 32;
 const MLA_FP8_V512_ENTRY: &str = "tessera_mla_attend_fp8_v512";
+const MLA_I4_V512_ENTRY: &str = "tessera_mla_attend_int4_v512";
+const MLA_I4_32_ENTRY: &str = "tessera_mla_attend_int4_32_v512";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum AttendKind {
@@ -80,14 +82,8 @@ impl AttendKind {
         }
     }
 
-    fn kv_entry(
-        self,
-        kv: &str,
-        out_width: usize,
-        has_sinks: bool,
-        fp8_q: bool,
-    ) -> Option<&'static str> {
-        match (self, kv, out_width, has_sinks, fp8_q) {
+    fn kv_entry(self, kv: &str, w: usize, sink: bool, fp8: bool) -> Option<&'static str> {
+        match (self, kv, w, sink, fp8) {
             (Self::Mla, "fp8", MLA_LATENT, false, true) => Some(MLA_FP8_V512_ENTRY),
             (Self::Mla, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_fp8"),
             (Self::Mla, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_bf16"),
@@ -238,8 +234,17 @@ struct SplitAttend {
 }
 
 impl SplitAttend {
+    fn threads(&self) -> usize {
+        if self.entry == MLA_I4_32_ENTRY {
+            512
+        } else {
+            self.kind.threads()
+        }
+    }
+
     fn hgroups(&self) -> usize {
         match self.kind {
+            AttendKind::Mla if self.entry == MLA_I4_32_ENTRY => self.heads / 32,
             AttendKind::Mla => self.heads / 16,
             AttendKind::Mla64 => self.heads / 64,
             AttendKind::Gqa => self.kv_heads * (self.heads / self.kv_heads).div_ceil(16),
@@ -271,13 +276,14 @@ fn attend_needs(k: &SplitAttend) -> Needs {
     Needs {
         dynamic_shared: k.kind.dynamic_smem(),
         bf16_tile: true,
-        ..needs(Backend::Cuda, k.kind.smem(), k.kind.threads())
+        mxfp8_tile: k.entry == MLA_I4_32_ENTRY,
+        ..needs(Backend::Cuda, k.kind.smem(), k.threads())
     }
 }
 
 fn attend_load(k: &SplitAttend, _: usize) -> Option<Load> {
     let w = k.kind.width();
-    let threads = k.kind.threads();
+    let threads = k.threads();
     let groups = k.rows * k.hgroups() * k.splits;
     let seen = k.picks.min(k.keys.most()).max(1);
     let q_elem = if k.x_bf16 { 2 } else { 4 };
@@ -308,7 +314,7 @@ fn attend_launches(k: &SplitAttend, step: &Step) -> Vec<Launch> {
     let shape = Shape::Grid {
         across: k.splits,
         down: k.rows * k.hgroups(),
-        threads: k.kind.threads(),
+        threads: k.threads(),
     };
     let mut args = vec![
         step.read(0),
@@ -477,7 +483,7 @@ macro_rules! require {
     };
 }
 
-fn check(tree: &Tree, at: T, kind: AttendKind) -> Option<Result<Vec<Draft>, String>> {
+fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Draft>, String>> {
     let outer = tree.node(at);
     let (attend_t, out_width) = if kind.is_mla()
         && let Term::Op(Op::View(View::Slice { axis: 2, start, .. })) = &outer.term
@@ -513,7 +519,18 @@ fn check(tree: &Tree, at: T, kind: AttendKind) -> Option<Result<Vec<Draft>, Stri
     require!(vf == kv, "key form {kv} and value form {vf} differ");
     let rule = kind.names().0;
     let fp8_q = kind == AttendKind::Mla && tree.knobs.get(rule, "fp8_q").unwrap_or(0) != 0;
-    let entry = kind.kv_entry(kv, out_width, a.sinks, fp8_q);
+    let i4_v512 = fp8_q && kv == "int4" && out_width == MLA_LATENT && !a.sinks && rows >= 16;
+    let i4_32 = i4_v512 && heads >= 32 && heads.is_multiple_of(32);
+    if fb && !i4_32 {
+        return None;
+    }
+    let entry = if i4_32 && !fb {
+        Some(MLA_I4_32_ENTRY)
+    } else if i4_v512 {
+        Some(MLA_I4_V512_ENTRY)
+    } else {
+        kind.kv_entry(kv, out_width, a.sinks, fp8_q)
+    };
     require!(
         entry.is_some(),
         "kv form {kv} (supports fp8, bf16, f32, int4)"
@@ -547,7 +564,11 @@ fn check(tree: &Tree, at: T, kind: AttendKind) -> Option<Result<Vec<Draft>, Stri
     };
     let (reads, picks, hgroups) = if kind.is_mla() {
         require!(kv_heads == 1, "kv_heads={kv_heads} (requires 1)");
-        let group_heads = if kind == AttendKind::Mla64 { 64 } else { 16 };
+        let group_heads = match (kind, entry) {
+            (AttendKind::Mla64, _) => 64,
+            (_, Some(MLA_I4_32_ENTRY)) => 32,
+            _ => 16,
+        };
         let fits = heads >= group_heads && heads.is_multiple_of(group_heads);
         require!(fits, "heads={heads} (requires a multiple of {group_heads})");
         let (ids, picks) = match a.ids_arg() {
@@ -576,10 +597,11 @@ fn check(tree: &Tree, at: T, kind: AttendKind) -> Option<Result<Vec<Draft>, Stri
     );
     let (context, kept) = cache?;
     let entry = entry?;
+    let eff = hgroups << usize::from(entry == MLA_I4_32_ENTRY);
     let splits = tree
         .knobs
         .get(rule, "splits")
-        .unwrap_or_else(|| split_count(kind, rows, hgroups));
+        .unwrap_or_else(|| split_count(kind, rows, eff));
     let min_blocks = tree.knobs.get(rule, "min_blocks").map(|v| v as u32);
     let reduce_min_blocks = tree.knobs.get(rule, "reduce_min_blocks").map(|v| v as u32);
     let (red_threads, custom_threads) =
@@ -660,18 +682,20 @@ fn check(tree: &Tree, at: T, kind: AttendKind) -> Option<Result<Vec<Draft>, Stri
 }
 
 fn check_mla(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check(tree, at, AttendKind::Mla)
+    check(tree, at, AttendKind::Mla, false)
 }
-
+fn check_mla_fallback(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check(tree, at, AttendKind::Mla, true)
+}
 fn check_mla64(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check(tree, at, AttendKind::Mla64)
+    check(tree, at, AttendKind::Mla64, false)
 }
-
 fn check_gqa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check(tree, at, AttendKind::Gqa)
+    check(tree, at, AttendKind::Gqa, false)
 }
 
 cuda_rule!("fast_mla_attend", check = check_mla);
+cuda_rule!("fast_mla_attend_fallback", check = check_mla_fallback);
 cuda_rule!("fast_mla_attend_64", check = check_mla64);
 cuda_rule!("fast_gqa_attend", check = check_gqa);
 
