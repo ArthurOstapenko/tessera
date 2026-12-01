@@ -404,21 +404,6 @@ static __device__ __noinline__ void dtr_pre_k(
     if (turned != 0u) dtr_pre_body<K, BOOK, NT, true, SPLIT>(DTR_PRE_A, mode, ks, sm);
     else dtr_pre_body<K, BOOK, NT, false, SPLIT>(DTR_PRE_A, mode, ks, sm);
 }
-template <u32 BOOK, u32 NT, bool SPLIT>
-static __device__ void dtr_pre_book(
-    DTR_PRE_P, u32 k2, u32 turned, u32 mode, u32 ks, dtr_pre_smem<NT>& sm) {
-    if (k2 == 4u) dtr_pre_k<4u, BOOK, NT, SPLIT>(DTR_PRE_A, turned, mode, ks, sm);
-    else if (k2 == 6u) dtr_pre_k<6u, BOOK, NT, SPLIT>(DTR_PRE_A, turned, mode, ks, sm);
-    else dtr_pre_k<8u, BOOK, NT, SPLIT>(DTR_PRE_A, turned, mode, ks, sm);
-}
-template <u32 NT, bool SPLIT>
-static __device__ void dtr_pre_gen(
-    DTR_PRE_P, u32 bits, u32 book, u32 turned, u32 mode, u32 ks, dtr_pre_smem<NT>& sm) {
-    u32 k2 = 2u * bits;
-    if (book == trellis::BOOK_PMCGX) dtr_pre_book<trellis::BOOK_PMCGX, NT, SPLIT>(DTR_PRE_A, k2, turned, mode, ks, sm);
-    else if (book == trellis::BOOK_MUL1) dtr_pre_book<trellis::BOOK_MUL1, NT, SPLIT>(DTR_PRE_A, k2, turned, mode, ks, sm);
-    else if (book == trellis::BOOK_MCG) dtr_pre_book<trellis::BOOK_MCG, NT, SPLIT>(DTR_PRE_A, k2, turned, mode, ks, sm);
-}
 
 #if !defined(PRE_ONLY_DTR_GEN)
 #define DTR_PRE_DEF(NAME, NT, SPLIT, ROT, MIN_BLK)                                              \
@@ -444,33 +429,27 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #endif
 
 #if !defined(PRE_ONLY_DTR_K4)
-#define DTR_PGEN_DEF(NAME, FN, NT, SPLIT, MIN_BLK)                                              \
-    extern "C" __global__ __launch_bounds__(256, MIN_BLK) void NAME(                            \
-        const float* xpre, const u8* w, const float* svh, const trellis::o_t* other,            \
-        const u8* bias_p, trellis::y_t* out, u32 m, u32 n, u32 k, u32 bits, u32 book,           \
-        u32 turned, u32 mode, u32 ks) {                                                         \
-        __shared__ dtr_pre_smem<NT> sm;                                                         \
-        FN<NT, SPLIT>(xpre, w, svh, other, bias_p, out, m, n, k, bits, book, turned, mode, ks,  \
-                      sm);                                                                      \
-    }
-
-#if !defined(PRE_ONLY_K2_GEN)
-#if !defined(PRE_ONLY_NT) || PRE_ONLY_NT == 4
-DTR_PGEN_DEF(dtr_pre_gen4, dtr_pre_gen, 4u, false, DTR_GEN4_BLK)
-#endif
-#if !defined(PRE_ONLY_NT) || PRE_ONLY_NT == 8
-DTR_PGEN_DEF(dtr_pre_gen8, dtr_pre_gen, 8u, false, DTR_GEN8_BLK)
-#endif
-#if !defined(PRE_ONLY_NT) || PRE_ONLY_NT == 16
-DTR_PGEN_DEF(dtr_pre_gen16, dtr_pre_gen, 16u, false, PTR_GEN16_BLK)
-#endif
-#elif !DTR_MX8
 #define DTR_PK2_DEF(NAME, K2, BOOK, NT, BLK)                                                    \
     extern "C" __global__ __launch_bounds__(256, BLK) void NAME(                                \
         DTR_PRE_P, u32 bits, u32 book, u32 turned, u32 mode, u32 ks) {                          \
         (void)bits; (void)book; __shared__ dtr_pre_smem<NT> sm;                                 \
         dtr_pre_k<K2, BOOK, NT, false>(DTR_PRE_A, turned, mode, ks, sm);                        \
     }
+
+#if !defined(PRE_ONLY_K2_GEN) && defined(PRE_ONLY_BOOK)
+#define DTR_PGEN_CAT(NT, K2, BOOK) dtr_pre_gen##NT##_k##K2##_b##BOOK
+#define DTR_PGEN_NAME(NT, K2, BOOK) DTR_PGEN_CAT(NT, K2, BOOK)
+#if PRE_ONLY_NT == 16
+#define DTR_PGEN_BLK PTR_GEN16_BLK
+#elif PRE_ONLY_NT == 8
+#define DTR_PGEN_BLK DTR_GEN8_BLK
+#else
+#define DTR_PGEN_BLK DTR_GEN4_BLK
+#endif
+// Only the `bits` and `book` branch of this launch.
+DTR_PK2_DEF(DTR_PGEN_NAME(PRE_ONLY_NT, PRE_ONLY_K2, PRE_ONLY_BOOK), PRE_ONLY_K2, PRE_ONLY_BOOK,
+            PRE_ONLY_NT, DTR_PGEN_BLK)
+#elif defined(PRE_ONLY_K2_GEN) && !DTR_MX8
 #if PRE_ONLY_NT == 16
 #define DTR_PK2_T(P, K2, BOOK) DTR_PK2_DEF(P##_16, K2, BOOK, 16u, PTR_GEN16_BLK)
 #elif PRE_ONLY_NT == 8
