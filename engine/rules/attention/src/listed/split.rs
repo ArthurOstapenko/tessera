@@ -19,6 +19,8 @@ const SPLITS: u32 = 16;
 /// SIMD groups in each of those groups.
 const PART_WARPS: u32 = 4;
 
+knob!("listed_split", "row_cap", 2, 128);
+knob!("listed_split", "min_keys", 32, 4096);
 knob!("listed_split", "splits", 2, 64);
 knob!("listed_split", "warps", 4, 8);
 
@@ -195,16 +197,16 @@ fn merge_launches(k: &ListedMerge, step: &Step) -> Vec<Launch> {
 }
 
 /// Checks the rows, keys, forms and head width.
-fn check(s: &Sizes, lanes: usize) -> Result<(), String> {
+fn check(s: &Sizes, lanes: usize, max_rows: usize, min_keys: usize) -> Result<(), String> {
     if s.from_list {
         return Err("needs every key, not a list".into());
     }
     let rows = s.lists() / s.heads;
-    if rows >= MAX_ROWS {
-        return Err(format!("{rows} rows are not fewer than {MAX_ROWS}"));
+    if rows >= max_rows {
+        return Err(format!("{rows} rows are not fewer than {max_rows}"));
     }
-    if s.keys.most() < MIN_KEYS {
-        return Err(format!("{} keys are under {MIN_KEYS}", s.keys.most()));
+    if s.keys.most() < min_keys {
+        return Err(format!("{} keys are under {min_keys}", s.keys.most()));
     }
     let forms = [s.q_form, s.k_form, s.v_form, s.out_form];
     if forms.iter().any(|f| f.name() != F32_FORM.name()) {
@@ -216,13 +218,20 @@ fn check(s: &Sizes, lanes: usize) -> Result<(), String> {
 /// Parts of each list in their own groups, then merged.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (sizes, reads) = site(tree, at)?;
-    check(&sizes, tree.lanes).ok()?;
-    let knob = |name, or: u32| {
-        tree.knobs
-            .get("listed_split", name)
-            .map_or(or, |v| v as u32)
+    let target = tessera_lower::module::Target {
+        rows: (sizes.lists() / sizes.heads) as u64,
+        chip: &tree.chip,
     };
-    let (splits, warps) = (knob("splits", SPLITS), knob("warps", PART_WARPS));
+    let get = |key| tree.knobs.at("listed_split", key, &target);
+    check(
+        &sizes,
+        tree.lanes,
+        get("row_cap").unwrap_or(MAX_ROWS),
+        get("min_keys").unwrap_or(MIN_KEYS),
+    )
+    .ok()?;
+    let splits = get("splits").map_or(SPLITS, |n| n as u32);
+    let warps = get("warps").map_or(PART_WARPS, |n| n as u32);
     let parts = sizes.lists() * splits as usize * (sizes.width + 2);
     let merge = [Read::Draft(0), Read::Node(reads[6])];
     Some(vec![

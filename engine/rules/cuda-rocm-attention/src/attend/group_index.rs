@@ -13,6 +13,7 @@ use tessera_lower::{
 
 const KERNEL_GI: &str = include_str!("group_index.cu");
 const SCORE_BATCH: usize = 64;
+tessera_lower::knob!("fast_group_index", "score_batch", 1, 1024);
 const THREADS: usize = 128;
 
 /// Wide loads each pool thread moves per row.
@@ -173,6 +174,7 @@ fn gpool_launches(k: &FastGroupPool, step: &Step) -> Vec<Launch> {
     unproven,
 )]
 struct FastGroupBatch {
+    batch: usize,
     rows: usize,
     max_groups: usize,
     context: usize,
@@ -237,7 +239,7 @@ fn gbatch_launches(k: &FastGroupBatch, step: &Step) -> Vec<Launch> {
     } else {
         k.max_groups.div_ceil(128).max(1)
     };
-    let batch = k.rows.clamp(1, SCORE_BATCH);
+    let batch = k.batch;
     let mut out = Vec::new();
     let mut m0 = 0usize;
     while m0 < k.rows {
@@ -315,7 +317,8 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let kn_bf16 = tree.node(kn).form.name() == "bf16";
     let g_bf16 = q_bf16;
     let tc = site.heads == 16 && site.dim == 128 && g_bf16;
-    let batch = rows.clamp(1, SCORE_BATCH);
+    let get = super::tune::reader(tree, "fast_group_index", rows);
+    let batch = rows.clamp(1, get("score_batch").unwrap_or(SCORE_BATCH));
     let scratch_len = batch * max_groups;
     let pool = FastGroupPool {
         seqs: site.seqs,
@@ -350,6 +353,7 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         scratch_len,
     );
     let sel = FastGroupBatch {
+        batch,
         rows,
         max_groups,
         context,
