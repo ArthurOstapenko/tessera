@@ -780,6 +780,14 @@ fn rocm_gpu_parity() {
     ] {
         check_trellis_case((k_bits, book, rot, 1), [512, 512], m, &mut env);
     }
+    // Rotated K2 and K3 PMCGX small-M, split-K and direct.
+    for k_bits in [3u32, 2] {
+        for inp in [512usize, 128] {
+            for m in [1u64, 8, 16] {
+                check_trellis_case((k_bits, "_pmcgx", true, 1), [inp, 512], m, &mut env);
+            }
+        }
+    }
 
     // Fused ViT epilogues on BF16 (direct and split-K).
     let bf_base = linear(&rows, 1024, 512);
