@@ -451,7 +451,11 @@ struct TiledMetalGate2 {
 }
 
 fn small_gate_smem(m: usize) -> usize {
-    let rows = if m <= 4 { 4 } else { SMALL_GATE_MAX_M };
+    let rows = match m {
+        1 => 1,
+        2..=4 => 4,
+        _ => SMALL_GATE_MAX_M,
+    };
     rows * SMALL_GATE_K_TILE * 4
 }
 
@@ -464,12 +468,11 @@ fn gate2_needs(t: &TiledMetalGate2) -> Needs {
 }
 
 fn gate2_source(t: &TiledMetalGate2) -> Source {
-    if !t.small {
-        Source::metal(SOURCE, "tiled_metal_gate2_32x64")
-    } else if t.m <= 4 {
-        Source::metal(GATE2_SMALL_SOURCE, "tiled_metal_gate2_small_m4")
-    } else {
-        Source::metal(GATE2_SMALL_SOURCE, "tiled_metal_gate2_small_m8")
+    match (t.small, t.m) {
+        (false, _) => Source::metal(SOURCE, "tiled_metal_gate2_32x64"),
+        (true, 1) => Source::metal(GATE2_SMALL_SOURCE, "tiled_metal_gate2_small_m1"),
+        (true, 2..=4) => Source::metal(GATE2_SMALL_SOURCE, "tiled_metal_gate2_small_m4"),
+        (true, _) => Source::metal(GATE2_SMALL_SOURCE, "tiled_metal_gate2_small_m8"),
     }
 }
 

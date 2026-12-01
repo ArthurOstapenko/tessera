@@ -628,7 +628,7 @@ fn gate2_wins_unfavored() {
     for (rows_n, want, smem, tile) in [
         (2048u64, "tiled_metal_gate2_32x64", 12_800usize, true),
         (1472, "tiled_metal_gate2_32x64", 12_800, true),
-        (1, "tiled_metal_gate2_small_m4", 2048, false),
+        (1, "tiled_metal_gate2_small_m1", 512, false),
         (4, "tiled_metal_gate2_small_m4", 2048, false),
         (5, "tiled_metal_gate2_small_m8", 4096, false),
         (8, "tiled_metal_gate2_small_m8", 4096, false),
@@ -736,7 +736,8 @@ fn metal_gate2_matches_cpu() {
             .with_compute(Compute::Bf16);
         let p = lower(&g, 0, &[(Rows, m_rows)], &dev).unwrap();
         let want_entry = match m_rows {
-            1..=4 => "tiled_metal_gate2_small_m4",
+            1 => "tiled_metal_gate2_small_m1",
+            2..=4 => "tiled_metal_gate2_small_m4",
             5..=8 => "tiled_metal_gate2_small_m8",
             _ => "tiled_metal_gate2_32x64",
         };

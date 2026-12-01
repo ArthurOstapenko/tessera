@@ -29,6 +29,48 @@ static inline void gate2_small_body(
     uint sub = tid & (SUB - 1u);
     uint col = tg_x * COLS + (tid >> 2u);
 
+    if constexpr (MAX_M == 1u) {
+        float af = 0.0f;
+        float ag = 0.0f;
+        for (uint k0 = 0u; k0 < k; k0 += 128u) {
+            uint k_rem = min(128u, k - k0);
+            uint q = k_rem >> 2u;
+            if (tid < q) {
+                *(threadgroup float4 *)(&gs[0][tid << 2u]) =
+                    *(device const float4 *)(x + k0 + (tid << 2u));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (col < n) {
+                device const bfloat *wfp = wf + ulong(col) * k + k0;
+                device const bfloat *wgp = wg + ulong(col) * k + k0;
+                for (uint i = sub * 8u; i < k_rem; i += SUB * 8u) {
+                    ulong2 wf8 = *(device const ulong2 *)(wfp + i);
+                    ulong2 wg8 = *(device const ulong2 *)(wgp + i);
+                    float4 x0 = *(threadgroup const float4 *)(&gs[0][i]);
+                    float4 x1 = *(threadgroup const float4 *)(&gs[0][i + 4u]);
+                    af += dot(x0, float4(as_type<bfloat4>(wf8.x)))
+                        + dot(x1, float4(as_type<bfloat4>(wf8.y)));
+                    ag += dot(x0, float4(as_type<bfloat4>(wg8.x)))
+                        + dot(x1, float4(as_type<bfloat4>(wg8.y)));
+                }
+            }
+            if (k0 + 128u < k) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (col >= n) return;
+        af += simd_shuffle_xor(af, ushort(2u));
+        af += simd_shuffle_xor(af, ushort(1u));
+        ag += simd_shuffle_xor(ag, ushort(2u));
+        ag += simd_shuffle_xor(ag, ushort(1u));
+        if (sub == 0u) {
+            float vf0 = g2_tanh(af);
+            float vg0 = g2_tanh(ag);
+            float vh0 = h[h_off + col];
+            float vm0 = msg[m_off + col];
+            out[col] = (vh0 - vh0 * vf0) + vm0 * vg0;
+        }
+        return;
+    }
+
     float af[MAX_M];
     float ag[MAX_M];
     #pragma unroll
@@ -130,5 +172,6 @@ static inline void gate2_small_body(
             tg.x, tid, gs);                                                                  \
     }
 
+GATE2_SMALL_KERNEL(tiled_metal_gate2_small_m1, 1u)
 GATE2_SMALL_KERNEL(tiled_metal_gate2_small_m4, 4u)
 GATE2_SMALL_KERNEL(tiled_metal_gate2_small_m8, 8u)
