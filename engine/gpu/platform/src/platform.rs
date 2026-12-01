@@ -235,3 +235,33 @@ pub fn host_memory() -> u64 {
 pub fn host_available() -> u64 {
     meminfo("MemAvailable:")
 }
+
+/// Free host memory, under any cgroup v2 limit.
+#[cfg(not(target_os = "macos"))]
+pub fn host_headroom() -> u64 {
+    let free = host_available();
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let Some(group) = own.lines().find_map(|l| l.strip_prefix("0::")) else {
+        return free;
+    };
+    let dir = std::path::Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'));
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    let num = |name: &str| read(name)?.trim().parse::<u64>().ok();
+    let (Some(max), Some(used)) = (num("memory.max"), num("memory.current")) else {
+        return free;
+    };
+    // Inactive page cache is reclaimable, as in `MemAvailable`.
+    let stat = read("memory.stat").unwrap_or_default();
+    let cache = stat.lines().find_map(|l| l.strip_prefix("inactive_file "));
+    let cache = cache
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let left = max.saturating_sub(used.saturating_sub(cache));
+    if free == 0 { left } else { free.min(left) }
+}
+
+/// Free host memory.
+#[cfg(target_os = "macos")]
+pub fn host_headroom() -> u64 {
+    host_available()
+}

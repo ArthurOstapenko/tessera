@@ -1,6 +1,7 @@
 //! Work every backend's plan runner does.
 
 use crate::held::Held;
+use crate::kernels::Pending;
 use crate::{Backed, Error, HostPool};
 use std::collections::HashMap;
 use std::fmt;
@@ -400,6 +401,12 @@ pub trait Run {
 
     /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;
+    /// Adds the uncached kernels of `plan` to `jobs`.
+    fn gather(&mut self, _plan: &Plan, _jobs: &mut Vec<Pending>) {}
+    /// Builds `jobs` at once, for later plans to take up.
+    fn build(&mut self, _jobs: Vec<Pending>) -> Result<(), Error> {
+        Ok(())
+    }
     /// Stages extra weight arenas from `plan` before loading.
     fn stage_weights(&mut self, _plan: &Plan) -> Result<(), Error> {
         Ok(())

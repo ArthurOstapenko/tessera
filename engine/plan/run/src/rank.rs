@@ -588,6 +588,17 @@ impl<T: Transport> Run for Rank<T> {
         }
     }
 
+    fn gather(&mut self, plan: &Plan, jobs: &mut Vec<crate::kernels::Pending>) {
+        self.runner.run_mut().gather(plan, jobs)
+    }
+
+    fn build(&mut self, jobs: Vec<crate::kernels::Pending>) -> Result<(), Error> {
+        if let Some(grid) = &mut self.grid {
+            grid.pause()?;
+        }
+        self.runner.run_mut().build(jobs)
+    }
+
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
         if let Some(grid) = &mut self.grid {
             let _ = grid.pause();

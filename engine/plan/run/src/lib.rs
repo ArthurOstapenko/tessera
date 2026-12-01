@@ -16,6 +16,7 @@ pub mod rank;
 pub mod run;
 pub mod sizer;
 pub mod testing;
+mod watch;
 
 pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
 pub use held::Held;

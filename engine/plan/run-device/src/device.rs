@@ -28,6 +28,8 @@ use tessera_run::{Backed, Error, HostPool};
 use tessera_steps::hazard::Waves;
 
 mod build;
+#[cfg(test)]
+mod build_test;
 mod fuse_ar;
 #[cfg(test)]
 mod fuse_ar_test;
@@ -124,6 +126,8 @@ pub(crate) struct Runner<D: Device> {
     knobs: Knobs,
     /// Per-runner chip arch for scoped knob resolution.
     chip: String,
+    /// Kernel file reloads that changed kernels, so far.
+    swaps: u64,
 }
 
 /// Launches a closed gate holds, under any driver queue.
@@ -205,6 +209,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             sampler: None,
             knobs: Knobs::default(),
             chip: String::new(),
+            swaps: 0,
         };
         runner.replan(&plan)?;
         Ok(runner)
@@ -492,31 +497,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         Ok((secs, None))
     }
 
-    /// Notes each step's entry, once per distinct entry.
-    fn index(&mut self, plan: &Plan) {
-        (self.entries, self.uses) = (Vec::new(), Vec::new());
-        if self.overrides.is_none() {
-            return;
-        }
-        for (i, step) in plan.steps.iter().enumerate() {
-            let source = step.kernel.source();
-            let entry = overrides::entry(&source);
-            let at = self.entries.iter().position(|(e, _)| e == entry);
-            self.uses.push(at.unwrap_or(self.entries.len()));
-            if at.is_none() {
-                self.entries.push((entry.to_string(), i));
-            }
-        }
-        // A served model's kernels need files to edit too.
-        match self.write_files(plan) {
-            Ok(written) if !written.is_empty() => {
-                eprintln!("tessera: wrote {} kernel files", written.len())
-            }
-            Ok(_) => {}
-            Err(e) => eprintln!("tessera: kernel files: {e}"),
-        }
-    }
-
     /// Writes `plan`'s kernel text as files, keeping existing ones.
     fn write_files(&self, plan: &Plan) -> Result<Vec<PathBuf>, Error> {
         let Some(files) = &self.overrides else {
@@ -717,6 +697,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
         self.replan_with(plan, None)
+    }
+
+    fn gather(&mut self, plan: &Plan, jobs: &mut Vec<kernels::Pending>) {
+        let ctx = self.ctx;
+        jobs.extend((self.compiled).pending(&plan.steps, D::BACKEND, |j| build::ready(ctx, j)));
+    }
+
+    fn build(&mut self, mut jobs: Vec<kernels::Pending>) -> Result<(), Error> {
+        kernels::merge(&mut jobs);
+        self.build_jobs(&jobs, 0)
     }
 
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
