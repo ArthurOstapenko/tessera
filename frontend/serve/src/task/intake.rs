@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
+use tessera_engine::turns::Asker;
 
 /// Chooses the jobs a model starts before each step.
 pub(super) trait Intake<J> {
@@ -40,6 +41,23 @@ impl Wake {
         let mut pending = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
         *pending = true;
         self.0.1.notify_one();
+    }
+}
+
+/// Wakes a model's loop through its seat, else its feed.
+#[derive(Clone)]
+pub(super) enum Waker {
+    Seat(Asker),
+    Feed(Wake),
+}
+
+impl Waker {
+    /// Work or a flush is waiting for the loop.
+    pub fn asked(&self) {
+        match self {
+            Self::Seat(asker) => asker.asked(),
+            Self::Feed(wake) => wake.notify(),
+        }
     }
 }
 

@@ -19,7 +19,7 @@ macro_rules! entries {
 }
 
 entries!(generate, draft, mtp, embed, klein, sprite; mtp::DUAL);
-mod tune;
+pub(crate) mod tune;
 pub(crate) use tune::route as tune_route;
 
 #[cfg(test)]

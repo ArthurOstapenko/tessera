@@ -2,9 +2,10 @@
 
 use super::draft::{
     ADAPTIVE, DraftLinks, SPEC_LEN, SpecBatch, SpecRun, auto_batch_adaptive, begin, drive_batch,
-    fine_conf, front, mode_tokens, open_drafter, open_target, serve, spec_len, split_links,
+    fine_conf, mode_tokens, open_drafter, open_target, serve, serving, spec_len, split_links,
 };
 use super::generate::{VISION_PATH, attach_kv, check_lowering, config_with_vision, resolve_kv};
+use super::tune::Served;
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
@@ -13,7 +14,6 @@ use tessera_engine::{
     BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector, DualSpeculate, Engine,
     MtpDrafter, MtpSpeculate, Place, Settings,
 };
-use tessera_tasks::Generate;
 
 pub static ENTRY: Entry = Entry {
     task: "generate",
@@ -158,7 +158,7 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
             .map_err(|e| format!("DFly2 weights: {e}"))?;
         Ok(d)
     })?;
-    let (mut engine, target) = open_target(load, target_links, pair.target, &settings)?;
+    let (mut engine, target, recipe) = open_target(load, target_links, pair.target, &settings)?;
     let seconds = start.elapsed().as_secs_f64();
     eprintln!(
         "{}: loaded hy4 + dfly (k={}, slots {}) in {seconds:.1} s",
@@ -167,7 +167,7 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         o.slots,
     );
     check_lowering(o, &mut engine, Some((depth + 1).min(16)))?;
-    let generate = front(load, b.mode, &engine, target, &settings)?;
+    let served = serving(load, b.mode, &mut engine, (target, &recipe), &settings, false)?;
     let mut spec = DflySpeculate::new(&mut engine, &mut drafter).map_err(|e| e.to_string())?;
     if let Some(rows) = o.max_batch_rows {
         spec = spec.with_prefill_chunk(rows);
@@ -178,7 +178,7 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     }
     let sl = spec_len(load, pair.draft_k, CostModel::mtp(), false, false);
     let mut spec = spec.with_spec_len(sl);
-    serve(load, &settings, generate, "dfly", &mut spec)?;
+    serve(load, &settings, served, "dfly", &mut spec)?;
     let _ = engine.dismiss();
     Ok(())
 }
@@ -225,14 +225,14 @@ impl SpecBatch for BatchMtp<'_> {
 }
 
 /// Runs rank 0's job loop or follower loop on `batch`.
-fn run_batch_loop(load: &Load, mut batch: BatchMtp<'_>, generate: Generate) -> Result<(), String> {
+fn run_batch_loop(load: &Load, mut batch: BatchMtp<'_>, served: Served) -> Result<(), String> {
     if let Some(rows) = load.options.max_batch_rows {
         batch = batch.with_prefill_chunk(rows);
     }
     if load.on("--reuse-prefix") {
         batch.reuse();
     }
-    drive_batch(load, &mut batch, generate)
+    drive_batch(load, &mut batch, served)
 }
 
 /// Serves continuous-batching MTP decoding across many slots.
@@ -240,7 +240,7 @@ fn serve_batch(
     load: &Load,
     engine: &mut Engine,
     drafter: &mut MtpDrafter,
-    generate: Generate,
+    served: Served,
     depth: usize,
 ) -> Result<(), String> {
     let cap = load.count("--spec-len", depth).min(depth);
@@ -255,7 +255,7 @@ fn serve_batch(
         .map_err(|e| e.to_string())?
         .with_spec_len(sl)
         .with_knobs(knob);
-    run_batch_loop(load, batch, generate)?;
+    run_batch_loop(load, batch, served)?;
     let _ = engine.dismiss();
     Ok(())
 }
@@ -318,7 +318,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
             .map_err(|e| e.to_string())
     })?;
     let mut drafter = open_mtp(o, draft_links, &pair, &settings)?;
-    let (mut engine, target) = open_target(load, target_links, pair.target, &settings)?;
+    let (mut engine, target, recipe) = open_target(load, target_links, pair.target, &settings)?;
     if attach_kv(o, &settings, &mut engine)? && o.slots > 1 {
         attach_mtp_kv(o, &settings, &engine, &mut drafter)?;
     }
@@ -332,9 +332,10 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let max_decode = (o.slots * (depth + 1)).min(settings.own_rows);
     check_lowering(o, &mut engine, Some(max_decode))?;
     warm_mtp(o, &mut drafter, max_decode)?;
-    let generate = front(load, b.mode, &engine, target, &settings)?;
-    if o.slots > 1 {
-        return serve_batch(load, &mut engine, &mut drafter, generate, depth);
+    let batched = o.slots > 1;
+    let served = serving(load, b.mode, &mut engine, (target, &recipe), &settings, batched)?;
+    if batched {
+        return serve_batch(load, &mut engine, &mut drafter, served, depth);
     }
     let is_metal = engine.device().contains("metal");
     let mut spec =
@@ -353,7 +354,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     };
     let sl = fine_conf(spec_len(load, depth, cost, true, false));
     let mut spec = spec.with_spec_len(sl);
-    serve(load, &settings, generate, "mtp", &mut spec)?;
+    serve(load, &settings, served, "mtp", &mut spec)?;
     let _ = engine.dismiss();
     Ok(())
 }
@@ -432,7 +433,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())
     })?;
-    let (mut engine, target) = open_target(load, target_links, combined, &settings)?;
+    let (mut engine, target, recipe) = open_target(load, target_links, combined, &settings)?;
     if attach_kv(o, &settings, &mut engine)? && o.slots > 1 {
         attach_mtp_kv(o, &settings, &engine, &mut mtp)?;
     }
@@ -446,7 +447,8 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     check_lowering(o, &mut engine, Some(max_decode))?;
     super::draft::warm_drafter(o, &engine, &mut drafter)?;
     warm_mtp(o, &mut mtp, max_decode)?;
-    let generate = front(load, b.mode, &engine, target, &settings)?;
+    let batched = o.slots > 1;
+    let served = serving(load, b.mode, &mut engine, (target, &recipe), &settings, batched)?;
     let auto = auto_batch_adaptive(
         o.slots,
         load.given("--spec-len").is_some(),
@@ -460,13 +462,13 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         auto,
     ));
     let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true, auto));
-    let selector = DualSelector::new(d_sl, m_sl).with_mode_tokens(mode_tokens(&generate));
-    if o.slots > 1 {
+    let selector = DualSelector::new(d_sl, m_sl).with_mode_tokens(mode_tokens(&served.generate));
+    if batched {
         let knob = engine.knob_reader();
         let batch = BatchMtp::new_dual(&mut engine, &mut drafter, &mut mtp, depth, selector)
             .map_err(|e| e.to_string())?
             .with_knobs(knob);
-        run_batch_loop(load, batch, generate)?;
+        run_batch_loop(load, batch, served)?;
         let _ = engine.dismiss();
         return Ok(());
     }
@@ -480,7 +482,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         return spec.follow().map_err(|e| e.to_string());
     }
     let mut spec = spec.with_selector(selector);
-    serve(load, &settings, generate, "dual", &mut spec)?;
+    serve(load, &settings, served, "dual", &mut spec)?;
     let _ = engine.dismiss();
     Ok(())
 }

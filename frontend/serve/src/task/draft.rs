@@ -2,8 +2,9 @@
 
 use super::generate::{
     VISION_PATH, apply_host_tier, attach_kv, chat, check_lowering, config_with_vision, guides,
-    lowering, open_vision, queue, ready_ranks, repack_target, user_rules, wants_paged,
+    lowering, open_vision, ready_ranks, repack_target, user_rules, wants_paged,
 };
+use super::tune::Served;
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
@@ -78,7 +79,7 @@ pub(super) fn open_target(
     links: Option<Links>,
     target: Bundle,
     settings: &Settings,
-) -> Result<(Engine, Bundle), String> {
+) -> Result<(Engine, Bundle, Recipe), String> {
     let o = load.options;
     let target = repack_target(load, target)?;
     let mut recipe = lowering(o, target.pins.clone());
@@ -114,7 +115,7 @@ pub(super) fn open_target(
         Ok(engine)
     })?;
     ready_ranks(o, &mut engine, &o.progress)?;
-    Ok((engine, target))
+    Ok((engine, target, recipe))
 }
 
 /// The timer, links and rules a speculative entry starts with.
@@ -179,6 +180,22 @@ pub(super) fn front(
         sampling: true,
         vision,
     })
+}
+
+/// As `front`. Under `--tune`, rank 0 tunes `engine` at `recipe`.
+pub(super) fn serving(
+    load: &Load,
+    mode: Option<&'static str>,
+    engine: &mut Engine,
+    (target, recipe): (Bundle, &Recipe),
+    settings: &Settings,
+    batched: bool,
+) -> Result<Served, String> {
+    let tuned = load.on("--tune") && !load.options.ranks.follows();
+    let graph = tuned.then(|| target.graph.clone());
+    let generate = front(load, mode, engine, target, settings)?;
+    let at = graph.as_ref().map(|g| (g, recipe));
+    Ok(Served::new(load, generate, engine, at, batched))
 }
 
 /// Transport and optional sum grid handed to a ranked drafter.
@@ -288,7 +305,7 @@ impl SpecRun for Speculate<'_> {
 }
 
 /// Drives a continuous-batching speculative decoder loop.
-pub(super) trait SpecBatch {
+pub(crate) trait SpecBatch {
     fn busy(&self) -> bool;
     fn submit(&mut self, request: Request, sink: Sink);
     fn step(&mut self) -> Result<bool, tessera_engine::Error>;
@@ -311,16 +328,16 @@ impl SpecBatch for BatchDFlash<'_> {
 }
 
 /// Runs rank 0's job loop or follower loop on `batch`.
-pub(super) fn drive_batch(
+pub(crate) fn drive_batch(
     load: &Load,
     batch: &mut impl SpecBatch,
-    generate: Generate,
+    served: Served,
 ) -> Result<(), String> {
     if load.options.ranks.follows() {
         load.ready();
         return batch.follow().map_err(|e| e.to_string());
     }
-    let mut jobs = queue(load, generate, false);
+    let mut jobs = served.queue(load);
     while let Some(started) = jobs.pull(batch.busy()) {
         for (request, sink) in started {
             batch.submit(request, sink);
@@ -368,7 +385,7 @@ fn serve_batch(
     load: &Load,
     engine: &mut Engine,
     drafter: &mut Drafter,
-    generate: Generate,
+    served: Served,
     sl: SpecLen,
     kv_on: bool,
 ) -> Result<(), String> {
@@ -379,7 +396,7 @@ fn serve_batch(
         .with_spec_len(sl)
         .with_knobs(knob);
     if adaptive {
-        batch = batch.with_mode_tokens(mode_tokens(&generate));
+        batch = batch.with_mode_tokens(mode_tokens(&served.generate));
     }
     if let Some(rows) = load.options.max_batch_rows {
         batch = batch.with_prefill_chunk(rows);
@@ -387,7 +404,7 @@ fn serve_batch(
     if load.on("--reuse-prefix") || kv_on {
         batch.reuse();
     }
-    drive_batch(load, &mut batch, generate)?;
+    drive_batch(load, &mut batch, served)?;
     let _ = engine.dismiss();
     Ok(())
 }
@@ -421,7 +438,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         .map_err(|e| e.to_string())
     })?;
     let mut drafter = open_drafter(o, draft_links, &pair, &settings)?;
-    let (mut engine, target) = open_target(load, target_links, pair.target, &settings)?;
+    let (mut engine, target, recipe) = open_target(load, target_links, pair.target, &settings)?;
     let seconds = start.elapsed().as_secs_f64();
     eprintln!(
         "{}: loaded target + dflash (block {}, slots {}) in {seconds:.1} s",
@@ -436,7 +453,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         Some((o.slots * pair.block).min(settings.own_rows)),
     )?;
     warm_drafter(o, &engine, &mut drafter)?;
-    let generate = front(load, b.mode, &engine, target, &settings)?;
+    let batched = o.slots > 1;
+    let served = serving(load, b.mode, &mut engine, (target, &recipe), &settings, batched)?;
     let auto = auto_batch_adaptive(
         o.slots,
         load.given("--spec-len").is_some(),
@@ -449,8 +467,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         false,
         auto,
     ));
-    if o.slots > 1 {
-        return serve_batch(load, &mut engine, &mut drafter, generate, sl, kv_on);
+    if batched {
+        return serve_batch(load, &mut engine, &mut drafter, served, sl, kv_on);
     }
     let mut spec = Speculate::new(&mut engine, &mut drafter).map_err(|e| e.to_string())?;
     if let Some(rows) = o.max_batch_rows {
@@ -461,7 +479,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         return spec.follow().map_err(|e| e.to_string());
     }
     let mut spec = spec.with_spec_len(sl);
-    serve(load, &settings, generate, "dflash", &mut spec)?;
+    serve(load, &settings, served, "dflash", &mut spec)?;
     let _ = engine.dismiss();
     Ok(())
 }
@@ -470,11 +488,11 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
 pub(super) fn serve(
     load: &Load,
     settings: &Settings,
-    generate: Generate,
+    served: Served,
     label: &str,
     spec: &mut impl SpecRun,
 ) -> Result<(), String> {
-    let mut jobs = queue(load, generate, false);
+    let mut jobs = served.queue(load);
     while let Some(started) = jobs.pull(false) {
         if started.is_empty() {
             spec.settle().map_err(|e| e.to_string())?;

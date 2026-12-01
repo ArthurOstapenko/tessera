@@ -1,5 +1,6 @@
 //! Explains, applies and measures recipes on a running generator.
 
+use crate::task::intake::Waker;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,7 +8,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
-use tessera_engine::turns::Asker;
 use tessera_engine::{Asks, Engine, Graph, Launch, Op, PathSeg, Plan, Probe, Profile, Ranks};
 use tessera_engine::{
     BASES, KNOB_TABLES, KnobEntry, KnobRead, KnobTable, Knobs, LAYOUTS, MODULES, Recipe, Report,
@@ -245,7 +245,7 @@ pub(crate) struct Tuner {
     layers: Value,
     recipe: Mutex<Recipe>,
     reload: Mutex<Reload>,
-    asker: Asker,
+    asker: Waker,
     /// Held while a measure runs, so the engine profiles.
     asks: Asks,
     /// Profiles the engine finishes, with their launch counts.
@@ -270,13 +270,13 @@ fn panicked(e: Box<dyn std::any::Any + Send>) -> String {
 }
 
 impl Tuner {
-    pub(crate) fn new(
+    pub(in crate::task) fn new(
         model: &str,
         engine: &Engine,
         graph: &Graph,
         chunk: usize,
         recipe: &Recipe,
-        (asker, asks): (Asker, Option<Asks>),
+        (asker, asks): (Waker, Option<Asks>),
     ) -> Self {
         let (sender, profiles) = channel();
         Self {

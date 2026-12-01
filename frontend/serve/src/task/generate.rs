@@ -1,6 +1,6 @@
 //! Text generation, batched over slots and ranks.
 
-use super::intake::{Arrival, Feed, Wake};
+use super::intake::{Arrival, Feed, Wake, Waker};
 use super::tune::{Tuner, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::Links;
@@ -12,7 +12,7 @@ use tessera_bundle::{ChatConfig, Weights};
 use tessera_chat::Chat;
 use tessera_engine::kv::KvConfig;
 use tessera_engine::progress::{Progress, Unit};
-use tessera_engine::turns::{Asker, Seated, Turn};
+use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore};
 use tessera_engine::{Recipe, Settings, Steps};
 use tessera_tasks::api::{Score, Tune};
@@ -496,23 +496,18 @@ impl Drop for WakeGuard {
     }
 }
 
-/// Fills the slot with `generate`. Returns the job queue.
-pub(super) fn queue(load: &Load, generate: Generate, score: bool) -> Feed<Job> {
-    seated(load, generate, score, None, None)
-}
-
-/// As `queue`. Each job that enters the queue tells `seat`.
-fn seated(
+/// Fills the slot, giving the job queue. Jobs tell `waker`.
+pub(super) fn seated(
     load: &Load,
     generate: Generate,
     score: bool,
-    seat: Option<Asker>,
+    waker: Waker,
     tune: Option<Arc<dyn Tune>>,
 ) -> Feed<Job> {
     let generate = Arc::new(generate);
     let (queue, jobs) = mpsc::channel::<Job>();
-    let (sent, feed) = match seat {
-        Some(s) => {
+    let (sent, feed) = match waker {
+        Waker::Seat(s) => {
             if let Some(asks) = &load.asks {
                 let nudge = s.clone();
                 asks.on_empty(move || nudge.nudge());
@@ -520,8 +515,7 @@ fn seated(
             let sent = Some(Box::new(move || s.asked()) as Box<dyn Fn() + Send + Sync>);
             (sent, Feed::new(jobs, Box::new(Arrival::default())))
         }
-        None => {
-            let wake = Wake::default();
+        Waker::Feed(wake) => {
             if let Some(asks) = &load.asks {
                 let flush = wake.clone();
                 asks.on_empty(move || flush.notify());
@@ -756,7 +750,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let tuner = match load.on("--tune") {
         true => {
             let (name, chunk) = (&load.info.name, engine.chunk(o.max_batch_rows));
-            let asker = (seat.asker(), load.asks.clone());
+            let asker = (Waker::Seat(seat.asker()), load.asks.clone());
             let tuner = Tuner::new(name, &engine, &source.graph, chunk, &source.recipe, asker);
             tuner.attach(&mut engine);
             Some(Arc::new(tuner.ranked(!o.ranks.alone()).slots(o.slots)))
@@ -764,7 +758,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         false => None,
     };
     let tune = tuner.clone().map(|t| t as Arc<dyn Tune>);
-    let mut jobs = seated(load, generate, scores, Some(seat.asker()), tune);
+    let mut jobs = seated(load, generate, scores, Waker::Seat(seat.asker()), tune);
     let mut parked = Parked::default();
     loop {
         let mut batch = Batch::resumed(&mut engine, Box::new(Fair), parked);
