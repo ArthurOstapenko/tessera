@@ -172,7 +172,7 @@ macro_rules! block_kinds {
 }
 
 macro_rules! trellis_kinds {
-    ($(($book:ident, $suffix:literal, $k:literal, $plain:ident, $turned:ident, $kind:literal),)*) => {
+    ($(($book:ident, $suffix:literal, $k2:literal, $kname:literal, $plain:ident, $turned:ident, $kind:literal),)*) => {
         const TRELLIS_KINDS: &[Kind] = &[$((
             concat!("FORM_", stringify!($plain)),
             &tessera_mem::trellis::$plain,

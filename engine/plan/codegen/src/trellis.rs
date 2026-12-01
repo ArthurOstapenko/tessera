@@ -51,11 +51,11 @@ macro_rules! kernel_books {
         )*
 
         /// The one-element and four-element helpers of a form.
-        fn decoders<const K: u32>(name: &'static str, codebook: Codebook) -> [Helper; 2] {
+        fn decoders<const K2: u32>(name: &'static str, codebook: Codebook) -> [Helper; 2] {
             match codebook {
                 $(Codebook::$book => [
-                    one_ir::<book::$book, K>(name),
-                    four_ir::<book::$book, K>(name),
+                    one_ir::<book::$book, K2>(name),
+                    four_ir::<book::$book, K2>(name),
                 ],)*
             }
         }
@@ -77,140 +77,132 @@ tessera_mem::codebooks!(kernel_books);
 
 /// A swapped word pair as 32 stream bits.
 #[helper("form_{name}_pair")]
-fn pair<const K: u32>(#[build] name: &'static str, t: Buf<U8>, q: u32) -> u32 {
-    t.word(4 * (q % (8 * K)))
+fn pair<const K2: u32>(#[build] name: &'static str, t: Buf<U8>, q: u32) -> u32 {
+    t.word(4 * (q % (4 * K2)))
 }
 
 /// 32 stream bits from bit `s`, wrapping at the end.
 #[helper("form_{name}_win")]
-fn win<const K: u32>(#[build] name: &'static str, t: Buf<U8>, s: u32) -> u32 {
+fn win<const K2: u32>(#[build] name: &'static str, t: Buf<U8>, s: u32) -> u32 {
     let q = s >> 5;
     let sh = s & 31;
-    let hi = pair::<K>(name, t, q);
+    let hi = pair::<K2>(name, t, q);
     if sh == 0 {
         hi
     } else {
-        (hi << sh) | (pair::<K>(name, t, q + 1) >> (32 - sh))
+        (hi << sh) | (pair::<K2>(name, t, q + 1) >> (32 - sh))
     }
 }
 
 /// Weight `odd` of window `w`: pair half, or next code.
 #[helper("form_{name}_lane")]
-fn lane<B: LoadBook, const K: u32>(#[build] name: &'static str, w: u32, odd: u32) -> f32 {
+fn lane<B: LoadBook, const K2: u32>(#[build] name: &'static str, w: u32, odd: u32) -> f32 {
     if B::PAIRS {
         B::weight(w >> (32 - B::BITS), odd)
     } else {
-        B::weight(w >> (32 - B::BITS - K * odd), 0)
+        B::weight(w >> (32 - B::BITS - (K2 / 2) * odd), 0)
     }
 }
 
-/// Element `n`'s column: a float estimate, corrected by one.
-#[helper("form_{name}_col")]
-fn col(#[build] name: &'static str, p: Buf<U8>, n: u32, inp: u32) -> u32 {
-    let c = (n as f32 * f32::from_bits(p.word(12))) as u32;
-    let row = n - c * inp;
-    // The top bit set: the row wrapped below zero.
-    if (row >> 31) != 0 {
-        c - 1
-    } else if row >= inp {
-        c + 1
-    } else {
-        c
-    }
-}
-
-/// The tile holding `T[row][col]`, counted in the entries.
+/// The tile holding `T[row][col]` of matrix `m`.
 #[helper("form_{name}_tile")]
-fn tile<const K: u32>(#[build] name: &'static str, p: Buf<U8>, row: u32, at: u32) -> Buf<U8> {
+fn tile<const K2: u32>(
+    #[build] name: &'static str,
+    p: Buf<U8>,
+    m: u32,
+    row: u32,
+    col: u32,
+) -> Buf<U8> {
     let inp = p.word(0);
     let out = p.word(4);
     let side = p.word(8);
-    // Columns past `out` lie in later matrices of a set.
-    let col = at % out;
-    let m = at / out;
     let t = local::body(inp, out, side, row, col);
+    let entry = p + (24u64 + m as u64 * 8);
     let base = if (side & 0x8000_0000) != 0 {
-        (p.word(24 + m * 8) as u64) | ((p.word(28 + m * 8) as u64) << 32)
+        (entry.word(0) as u64) | ((entry.word(4) as u64) << 32)
     } else {
-        HEAD as u64 + m as u64 * (inp / 16) as u64 * (out / 16) as u64 * (32 * K) as u64
+        HEAD as u64 + m as u64 * (inp / 16) as u64 * (out / 16) as u64 * (16 * K2) as u64
     };
-    p + (base + t as u64 * (32 * K) as u64)
+    p + (base + t * (16 * K2) as u64)
 }
 
 /// Element `i` of a `[out][in]` matrix at `p`.
 #[helper("form_{name}")]
-fn one<B: LoadBook, const K: u32>(#[build] name: &'static str, p: Buf<U8>, i: u64) -> f32 {
+fn one<B: LoadBook, const K2: u32>(#[build] name: &'static str, p: Buf<U8>, i: u64) -> f32 {
     let inp = p.word(0);
-    let n = i as u32;
-    let c = col(name, p, n, inp);
-    let row = n - c * inp;
-    let t = tile::<K>(name, p, row, c);
+    let elems = inp as u64 * p.word(4) as u64;
+    let m = (i / elems) as u32;
+    let n = i - m as u64 * elems;
+    let c = (n / inp as u64) as u32;
+    let row = (n - c as u64 * inp as u64) as u32;
+    let t = tile::<K2>(name, p, m, row, c);
     let j = slot::body(row % 16, c % 16);
     let odd = if B::PAIRS { j % 2 } else { 0 };
-    lane::<B, K>(
+    lane::<B, K2>(
         name,
-        win::<K>(name, t, start::body::<K>(B::BITS, B::PAIRS, j)),
+        win::<K2>(name, t, start::body::<K2>(B::BITS, B::PAIRS, j)),
         odd,
     )
 }
 
 /// Four along a row: codes `j`, `j+1`, `j+8`, `j+9`.
 #[helper("form_{name}_x4")]
-fn four<B: LoadBook, const K: u32>(#[build] name: &'static str, p: Buf<U8>, i: u64) -> F32x4 {
+fn four<B: LoadBook, const K2: u32>(#[build] name: &'static str, p: Buf<U8>, i: u64) -> F32x4 {
     let inp = p.word(0);
-    let n = i as u32;
-    let c = col(name, p, n, inp);
-    let row = n - c * inp;
-    let t = tile::<K>(name, p, row, c);
+    let elems = inp as u64 * p.word(4) as u64;
+    let m = (i / elems) as u32;
+    let n = i - m as u64 * elems;
+    let c = (n / inp as u64) as u32;
+    let row = (n - c as u64 * inp as u64) as u32;
+    let t = tile::<K2>(name, p, m, row, c);
     let j = slot::body(row % 16, c % 16);
-    let a = win::<K>(name, t, start::body::<K>(B::BITS, B::PAIRS, j));
-    let b = win::<K>(name, t, start::body::<K>(B::BITS, B::PAIRS, j + 8));
+    let a = win::<K2>(name, t, start::body::<K2>(B::BITS, B::PAIRS, j));
+    let b = win::<K2>(name, t, start::body::<K2>(B::BITS, B::PAIRS, j + 8));
     F32x4::new(
-        lane::<B, K>(name, a, 0),
-        lane::<B, K>(name, a, 1),
-        lane::<B, K>(name, b, 0),
-        lane::<B, K>(name, b, 1),
+        lane::<B, K2>(name, a, 0),
+        lane::<B, K2>(name, a, 1),
+        lane::<B, K2>(name, b, 0),
+        lane::<B, K2>(name, b, 1),
     )
 }
 
 /// Code `j` of the tile at `t`.
 #[helper("form_{name}_code")]
-fn code<B: LoadBook, const K: u32>(#[build] name: &'static str, t: Buf<U8>, j: u32) -> f32 {
+fn code<B: LoadBook, const K2: u32>(#[build] name: &'static str, t: Buf<U8>, j: u32) -> f32 {
     let odd = if B::PAIRS { j % 2 } else { 0 };
-    lane::<B, K>(
+    lane::<B, K2>(
         name,
-        win::<K>(name, t, start::body::<K>(B::BITS, B::PAIRS, j)),
+        win::<K2>(name, t, start::body::<K2>(B::BITS, B::PAIRS, j)),
         odd,
     )
 }
 
 /// Codes `j`, `j+1`, `j+8`, `j+9` of the tile at `t`.
 #[helper("form_{name}_quad")]
-fn quad<B: LoadBook, const K: u32>(#[build] name: &'static str, t: Buf<U8>, j: u32) -> F32x4 {
-    let a = win::<K>(name, t, start::body::<K>(B::BITS, B::PAIRS, j));
-    let b = win::<K>(name, t, start::body::<K>(B::BITS, B::PAIRS, j + 8));
+fn quad<B: LoadBook, const K2: u32>(#[build] name: &'static str, t: Buf<U8>, j: u32) -> F32x4 {
+    let a = win::<K2>(name, t, start::body::<K2>(B::BITS, B::PAIRS, j));
+    let b = win::<K2>(name, t, start::body::<K2>(B::BITS, B::PAIRS, j + 8));
     F32x4::new(
-        lane::<B, K>(name, a, 0),
-        lane::<B, K>(name, a, 1),
-        lane::<B, K>(name, b, 0),
-        lane::<B, K>(name, b, 1),
+        lane::<B, K2>(name, a, 0),
+        lane::<B, K2>(name, a, 1),
+        lane::<B, K2>(name, b, 0),
+        lane::<B, K2>(name, b, 1),
     )
 }
 
-/// The byte of the table row for column `at`.
+/// The byte of the table row for matrix `m`.
 #[helper("form_{name}_row")]
-fn mix_row(#[build] name: &'static str, p: Buf<U8>, at: u32) -> u32 {
-    MIX_TABLE as u32 + MIX_ROW as u32 * (at / p.word(4))
+fn mix_row(#[build] name: &'static str, m: u32) -> u64 {
+    MIX_TABLE as u64 + MIX_ROW as u64 * m as u64
 }
 
-/// The tile holding `T[row][col]` in a mixed set.
+/// Tile holding `T[row][col]` of matrix `m` in a mix.
 #[helper("form_{name}_tile")]
-fn mix_tile(#[build] name: &'static str, p: Buf<U8>, row: u32, at: u32) -> Buf<U8> {
-    let out = p.word(4);
-    let e = mix_row(name, p, at);
-    let t = local::body(p.word(0), out, p.word(8), row, at % out);
-    let base = (p.word(e) as u64) | ((p.word(e + 4) as u64) << 32);
-    p + (base + t as u64 * (32 * p.word(e + 8)) as u64)
+fn mix_tile(#[build] name: &'static str, p: Buf<U8>, m: u32, row: u32, col: u32) -> Buf<U8> {
+    let entry = p + mix_row(name, m);
+    let t = local::body(p.word(0), p.word(4), p.word(8), row, col);
+    let base = (entry.word(0) as u64) | ((entry.word(4) as u64) << 32);
+    p + (base + t * (32 * entry.word(8)) as u64)
 }
 
 /// A mixed set's helpers: each picks its matrix's width.
@@ -227,18 +219,21 @@ macro_rules! mix_helpers {
             i: u64,
         ) -> $ret {
             let inp = p.word(0);
-            let n = i as u32;
-            let c = col($name, p, n, inp);
-            let row = n - c * inp;
-            let k = p.word(mix_row($name, p, c) + 8);
-            let t = mix_tile($name, p, row, c);
+            let elems = inp as u64 * p.word(4) as u64;
+            let m = (i / elems) as u32;
+            let n = i - m as u64 * elems;
+            let c = (n / inp as u64) as u32;
+            let row = (n - c as u64 * inp as u64) as u32;
+            let entry = p + mix_row($name, m);
+            let k = entry.word(8);
+            let t = mix_tile($name, p, m, row, c);
             let j = slot::body(row % 16, c % 16);
             if k == 2 {
-                $each::<B, 2>(k2, t, j)
+                $each::<B, 4>(k2, t, j)
             } else if k == 3 {
-                $each::<B, 3>(k3, t, j)
+                $each::<B, 6>(k3, t, j)
             } else {
-                $each::<B, 4>(k4, t, j)
+                $each::<B, 8>(k4, t, j)
             }
         }
     )*};
@@ -281,27 +276,32 @@ impl Load for TrellisMix {
     }
 }
 
-impl<const K: u32> Load for Trellis<K> {
+impl<const K2: u32> Load for Trellis<K2> {
     coded_load!();
     fn codes(&self) -> Option<&'static dyn Load> {
-        form_for(K, self.codebook).filter(|_| self.rotated)
+        form_for_half(K2, self.codebook).filter(|_| self.rotated)
     }
     fn decoder(&self, wide: bool) -> Option<Helper> {
-        let [one, four] = decoders::<K>(self.name, self.codebook);
+        let [one, four] = decoders::<K2>(self.name, self.codebook);
         Some(if wide { four } else { one })
     }
     fn header(&self) -> Vec<Helper> {
-        decoders::<K>(self.name, self.codebook).into()
+        decoders::<K2>(self.name, self.codebook).into()
     }
+}
+
+/// The form for `k2 / 2` bits a weight in `codebook`.
+pub fn form_for_half(k2: u32, codebook: Codebook) -> Option<&'static dyn Load> {
+    named(tessera_mem::trellis::form_for_half(k2, codebook)?.name())
 }
 
 /// The form for `k` bits a weight in `codebook`.
 pub fn form_for(k: u32, codebook: Codebook) -> Option<&'static dyn Load> {
-    named(tessera_mem::trellis::form_for(k, codebook)?.name())
+    form_for_half(k.checked_mul(2)?, codebook)
 }
 
 macro_rules! register_trellis {
-    ($(($book:ident, $suffix:literal, $k:literal, $plain:ident, $turned:ident, $kind:literal),)*) => {
+    ($(($book:ident, $suffix:literal, $k2:literal, $kname:literal, $plain:ident, $turned:ident, $kind:literal),)*) => {
         $(
             form!(tessera_mem::trellis::$plain);
             form!(tessera_mem::trellis::$turned);
