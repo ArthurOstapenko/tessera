@@ -3,34 +3,32 @@ using namespace metal;
 
 // The rule defines AR_WARPS and AR_TRIPS.
 
+// Compute softmax in simdgroup 0 and store weights in-place.
 template <uint NQ>
 static inline void attn_res_softmax(
-    threadgroup const float (&red)[AR_WARPS][32][NQ],
+    threadgroup float (&red)[AR_WARPS][32][NQ],
     uint depth,
     float scale,
-    thread float (&wt)[NQ][32]) {
-    float scores[NQ][32];
-    for (uint d = 0u; d < depth; d++) {
+    uint sg,
+    uint lane) {
+    if (sg == 0u) {
+        bool active = (lane < depth);
         #pragma unroll
         for (uint q = 0u; q < NQ; q++) {
-            float tot = 0.0f;
-            #pragma unroll
-            for (uint w = 0u; w < AR_WARPS; w++) tot += red[w][d][q];
-            scores[q][d] = tot * scale;
+            float sc = -INFINITY;
+            if (active) {
+                float tot = 0.0f;
+                #pragma unroll
+                for (uint w = 0u; w < AR_WARPS; w++) tot += red[w][lane][q];
+                sc = tot * scale;
+            }
+            float mx = simd_max(sc);
+            float e = active ? exp(sc - mx) : 0.0f;
+            float sm = simd_sum(e);
+            if (active) red[0][lane][q] = e / sm;
         }
     }
-    #pragma unroll
-    for (uint q = 0u; q < NQ; q++) {
-        float mx = scores[q][0];
-        for (uint d = 1u; d < depth; d++) mx = max(mx, scores[q][d]);
-        float sm = 0.0f;
-        for (uint d = 0u; d < depth; d++) {
-            wt[q][d] = exp(scores[q][d] - mx);
-            sm += wt[q][d];
-        }
-        float inv = 1.0f / sm;
-        for (uint d = 0u; d < depth; d++) wt[q][d] *= inv;
-    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 template <uint NQ>
@@ -61,7 +59,6 @@ static inline void attn_res_body(
     ulong p_base = ulong(row) * width;
     ulong j_row = ulong(row) * prev * width;
     ulong o_base = ulong(row) * ulong(NQ) * width;
-    float wt[NQ][32];
 
     if (width <= TH * 4u * TRIPS) {
         float4 p_val[TRIPS];
@@ -146,26 +143,29 @@ static inline void attn_res_body(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        attn_res_softmax<NQ>(red, prev + 1u, scale, wt);
+        attn_res_softmax<NQ>(red, prev + 1u, scale, sg, lane);
 
         float4 outv[NQ][TRIPS];
         #pragma unroll
-        for (uint t = 0u; t < TRIPS; t++) {
-            uint c = (tid + t * TH) * 4u;
-            if (c < width) {
-                #pragma unroll
-                for (uint q = 0u; q < NQ; q++) outv[q][t] = p_val[t] * wt[q][prev];
+        for (uint q = 0u; q < NQ; q++) {
+            float wp = red[0][prev][q];
+            #pragma unroll
+            for (uint t = 0u; t < TRIPS; t++) {
+                if ((tid + t * TH) * 4u < width) outv[q][t] = p_val[t] * wp;
             }
         }
         for (uint d = 0u; d < prev; d++) {
             ulong j_off = j_row + ulong(d) * width;
+            float wd[NQ];
+            #pragma unroll
+            for (uint q = 0u; q < NQ; q++) wd[q] = red[0][d][q];
             #pragma unroll
             for (uint t = 0u; t < TRIPS; t++) {
                 uint c = (tid + t * TH) * 4u;
                 if (c < width) {
                     float4 jv = *(device const float4 *)(joined + j_off + c);
                     #pragma unroll
-                    for (uint q = 0u; q < NQ; q++) outv[q][t] = fma(jv, wt[q][d], outv[q][t]);
+                    for (uint q = 0u; q < NQ; q++) outv[q][t] = fma(jv, wd[q], outv[q][t]);
                 }
             }
         }
@@ -243,17 +243,17 @@ static inline void attn_res_body(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    attn_res_softmax<NQ>(red, prev + 1u, scale, wt);
+    attn_res_softmax<NQ>(red, prev + 1u, scale, sg, lane);
 
     for (uint c = tid * 4u; c < width; c += TH * 4u) {
         float4 pv = *(device const float4 *)(partial + p_base + c);
         float4 acc[NQ];
         #pragma unroll
-        for (uint q = 0u; q < NQ; q++) acc[q] = pv * (wt[q][prev] * inv_rms);
+        for (uint q = 0u; q < NQ; q++) acc[q] = pv * (red[0][prev][q] * inv_rms);
         for (uint d = 0u; d < prev; d++) {
             float4 jv = *(device const float4 *)(joined + j_row + ulong(d) * width + c);
             #pragma unroll
-            for (uint q = 0u; q < NQ; q++) acc[q] = fma(jv, wt[q][d], acc[q]);
+            for (uint q = 0u; q < NQ; q++) acc[q] = fma(jv, red[0][d][q], acc[q]);
         }
         #pragma unroll
         for (uint q = 0u; q < NQ; q++) {

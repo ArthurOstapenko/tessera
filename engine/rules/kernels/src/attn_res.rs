@@ -77,11 +77,12 @@ impl AttnRes {
         usize::from(self.spec.queries == 3)
     }
 
-    /// The `red` and `rms_red` arrays, plus the port's query bytes.
+    /// Aligned `red`, `rms_red`, and port query bytes.
     fn group_bytes(&self) -> usize {
         let queries = self.spec.queries;
         let warps = groups(self.tune);
-        4 * (warps * LANES * queries + warps) + self.port.query_bytes * queries
+        let raw = 4 * (warps * LANES * queries + warps) + self.port.query_bytes * queries;
+        raw.next_multiple_of(16)
     }
 }
 
