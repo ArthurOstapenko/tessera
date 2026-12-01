@@ -237,11 +237,10 @@ static __device__ __forceinline__ void gi_topk_body(
     __shared__ u32 hist[256];
     __shared__ u32 s_prefix;
     __shared__ u32 s_rem;
-    __shared__ u32 s_out_cnt;
+    __shared__ u32 s_scan[8];
     if (tid == 0u) {
         s_prefix = 0u;
         s_rem = take;
-        s_out_cnt = 0u;
     }
     prim::block_sync();
     for (u32 pass = 0u; pass < 4u; pass++) {
@@ -270,9 +269,22 @@ static __device__ __forceinline__ void gi_topk_body(
         prim::block_sync();
     }
     u32 thr = s_prefix;
-    for (u32 g = tid; g < complete; g += 256u) {
-        if (gi_f32_order(sc[g]) > thr) {
-            u32 slot_i = atomicAdd(&s_out_cnt, 1u);
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    u32 cnt = 0u;
+    for (u32 g0 = 0u; g0 < complete; g0 += 256u) {
+        u32 g = g0 + tid;
+        u32 hit = (g < complete && gi_f32_order(sc[g]) > thr) ? 1u : 0u;
+        u32 bmask = __ballot_sync(0xFFFFFFFFu, hit != 0u);
+        u32 w_off = __popc(bmask & ((1u << lane) - 1u));
+        if (lane == 31u) s_scan[warp] = __popc(bmask);
+        prim::block_sync();
+        u32 w_base = 0u;
+        for (u32 w = 0u; w < warp; w++) w_base += s_scan[w];
+        u32 tile_tot = 0u;
+        for (u32 w = 0u; w < 8u; w++) tile_tot += s_scan[w];
+        if (hit != 0u) {
+            u32 slot_i = cnt + w_base + w_off;
             if (slot_i < take) {
                 u32 base = slot_i * ratio;
                 for (u32 sub = 0u; sub < ratio; sub++) {
@@ -280,10 +292,10 @@ static __device__ __forceinline__ void gi_topk_body(
                 }
             }
         }
+        cnt += tile_tot;
+        prim::block_sync();
     }
-    prim::block_sync();
     if (tid == 0u) {
-        u32 cnt = s_out_cnt;
         for (u32 g = 0u; g < complete && cnt < take; g++) {
             if (gi_f32_order(sc[g]) == thr) {
                 u32 base = cnt * ratio;
