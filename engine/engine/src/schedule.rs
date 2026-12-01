@@ -206,6 +206,7 @@ impl Engine {
 
     /// Saves (`save`) or restores `slot`'s recurrent kept state.
     pub fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
+        self.ensure_kept_plan()?;
         Ok(self.runner.copy_state(slot, save)?)
     }
 

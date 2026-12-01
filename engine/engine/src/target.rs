@@ -307,9 +307,23 @@ impl Engine {
         let in_slot = plan.inputs[0];
         let out_slot = plan.outputs[0].slot;
         let logits_slot = want_logits.then(|| plan.outputs[1].slot);
+        if !self.runner.plan().kept.is_empty() {
+            self.kept_plan = Some(self.runner.plan().clone());
+        }
         self.runner.replan(plan)?;
         self.runner.bind_all(&bound);
         Ok((width, filled, in_slot, out_slot, logits_slot))
+    }
+
+    /// Restores the last kept-buffer plan when unembed is active.
+    pub(crate) fn ensure_kept_plan(&mut self) -> Result<(), Error> {
+        if !self.runner.plan().kept.is_empty() {
+            return Ok(());
+        }
+        if let Some(plan) = self.kept_plan.clone() {
+            self.runner.replan(&plan)?;
+        }
+        Ok(())
     }
 
     fn finish_unembed(
@@ -606,6 +620,14 @@ impl Hooks for Engine {
         Engine::set_slot_visual(self, slot, visual);
     }
 
+    fn set_slot_visual_local(&mut self, slot: u32, visual: Option<crate::VisualPrompt>) {
+        Engine::set_slot_visual_local(self, slot, visual);
+    }
+
+    fn take_slot_visual_local(&mut self, slot: u32) -> Option<crate::VisualPrompt> {
+        Engine::take_slot_visual_local(self, slot)
+    }
+
     fn clear_slot_visual_local(&mut self, slot: u32) {
         Engine::clear_slot_visual_local(self, slot);
     }
@@ -664,9 +686,11 @@ impl Hooks for Engine {
     }
 
     fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
-        let Some(lanes) = &mut self.lanes else {
+        if self.lanes.is_none() {
             return Ok(());
-        };
+        }
+        self.ensure_kept_plan()?;
+        let lanes = self.lanes.as_mut().expect("lanes");
         let lead = self.control.as_ref().is_some_and(|c| c.rank() == 0);
         let runner = &mut self.runner;
         let copies = kept.grow_rows_tiered(rows, lanes, &mut |kind, pairs| {
@@ -689,6 +713,7 @@ impl Hooks for Engine {
         copies: &[tessera_kv::PageCopy],
         sparse: Option<bool>,
     ) -> Result<(), Error> {
+        self.ensure_kept_plan()?;
         self.runner
             .copy_kept_pages(page, copies, sparse)?
             .then_some(())
@@ -716,6 +741,24 @@ impl Hooks for Engine {
 
     fn hint_next_ple(&mut self, rows: Vec<Row>) {
         Engine::hint_next_ple(self, rows)
+    }
+
+    fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
+        Engine::sync_min(self, value)
+    }
+
+    fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)> {
+        Engine::kv_prefix_local(self, tokens, skip)
+    }
+
+    fn load_kv_pages(
+        &mut self,
+        pages: &[u32],
+        tokens: &[u32],
+        vram: usize,
+        count: usize,
+    ) -> Result<usize, Error> {
+        Engine::load_kv_pages(self, pages, tokens, vram, count)
     }
 
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error> {

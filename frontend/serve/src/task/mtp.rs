@@ -4,7 +4,7 @@ use super::draft::{
     ADAPTIVE, DraftLinks, SPEC_LEN, SpecBatch, SpecRun, begin, drive_batch, fine_conf, front,
     mode_tokens, open_drafter, open_target, serve, spec_len, split_links,
 };
-use super::generate::{VISION_PATH, check_lowering, config_with_vision};
+use super::generate::{VISION_PATH, attach_kv, check_lowering, config_with_vision, resolve_kv};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
@@ -268,6 +268,36 @@ fn warm_mtp(o: &Options, mtp: &mut MtpDrafter, max_rows: usize) -> Result<(), St
     Ok(())
 }
 
+/// Attaches a companion KV store to the MTP drafter.
+fn attach_mtp_kv(
+    o: &Options,
+    settings: &Settings,
+    engine: &Engine,
+    drafter: &mut MtpDrafter,
+) -> Result<(), String> {
+    if engine.host_tier_info().is_some() {
+        return Ok(());
+    }
+    let Some(mut cfg) = resolve_kv(o, settings, engine)? else {
+        return Ok(());
+    };
+    for tier in &mut cfg.tiers {
+        match &mut tier.store {
+            tessera_engine::kv::StoreKind::Ssd { path, bytes, .. } => {
+                path.push("mtp");
+                *bytes = (*bytes / 16).max(256 << 20);
+            }
+            tessera_engine::kv::StoreKind::Ram { bytes } => {
+                *bytes = (*bytes / 16).max(64 << 20);
+            }
+            tessera_engine::kv::StoreKind::Remote { .. } => {}
+        }
+    }
+    drafter
+        .set_kv_store(&cfg)
+        .map_err(|e| format!("mtp kv store: {e}"))
+}
+
 /// Loads an MLA target and its MTP layer, then serves.
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
@@ -287,6 +317,9 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     })?;
     let mut drafter = open_mtp(o, draft_links, &pair, &settings)?;
     let (mut engine, target) = open_target(load, target_links, pair.target, &settings)?;
+    if attach_kv(o, &settings, &mut engine)? && o.slots > 1 {
+        attach_mtp_kv(o, &settings, &engine, &mut drafter)?;
+    }
     let seconds = start.elapsed().as_secs_f64();
     eprintln!(
         "{}: loaded target + mtp (layer {}, depth {depth}, slots {}) in {seconds:.1} s",
@@ -398,6 +431,9 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         .map_err(|e| e.to_string())
     })?;
     let (mut engine, target) = open_target(load, target_links, combined, &settings)?;
+    if attach_kv(o, &settings, &mut engine)? && o.slots > 1 {
+        attach_mtp_kv(o, &settings, &engine, &mut mtp)?;
+    }
     let seconds = start.elapsed().as_secs_f64();
     eprintln!(
         "{}: loaded target + dflash (block {dflash_block}) + mtp (layer {mtp_layer}, depth {depth}, slots {}) in {seconds:.1} s",

@@ -99,7 +99,12 @@ impl<'a> BatchMtp<'a> {
     }
 
     pub(crate) fn maybe_shrink_kv_pool(&mut self) {
-        if !self.active.is_empty() || !self.prefilling.is_empty() || !self.core.waiting.is_empty() {
+        if !self.active.is_empty()
+            || !self.prefilling.is_empty()
+            || !self.paused_active.is_empty()
+            || !self.paused_prefill.is_empty()
+            || !self.core.waiting.is_empty()
+        {
             return;
         }
         let Some(kept) = &self.core.kept else {
@@ -455,9 +460,17 @@ impl<'a> BatchMtp<'a> {
             active_idxs.push(idx);
             jobs.push(job);
         }
+        let mut chain_n = chain_n;
         if chain_n >= 2 && self.drafter.lanes().is_some() {
             for j in &jobs {
-                self.ensure_slot_pages(j.slot, j.new_start + chain_n - 1)?;
+                match self.ensure_slot_pages(j.slot, j.new_start + chain_n - 1) {
+                    Ok(()) => {}
+                    Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => {
+                        chain_n = 1;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         let mut batch_specs = Vec::new();
@@ -503,9 +516,13 @@ impl<'a> BatchMtp<'a> {
         shifted: Vec<u32>,
         taps: TapsBuf,
     ) -> Result<(), Error> {
-        let avail = self.depth.min(act.room(self.core.max_ctx));
+        let mut avail = self.depth.min(act.room(self.core.max_ctx));
         if avail >= 2 && self.drafter.lanes().is_some() {
-            self.ensure_slot_pages(act.slot, n + avail - 1)?;
+            match self.ensure_slot_pages(act.slot, n + avail - 1) {
+                Ok(()) => {}
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => avail = 1,
+                Err(e) => return Err(e),
+            }
         }
         if avail == 0 {
             act.drafts = Vec::new();

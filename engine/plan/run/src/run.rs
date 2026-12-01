@@ -297,10 +297,12 @@ pub trait Run {
     ) -> Result<bool, Error> {
         self.check_ready()?;
         let (plan, mut tmp) = (self.plan().clone(), Vec::new());
+        let (mut needed, mut matched) = (false, false);
         for &c in cs {
             if c.rows == 0 || c.rows > g || c.from == c.to {
                 continue;
             }
+            needed = true;
             for (&(_, s), info) in plan.kept.iter().zip(&plan.kept_info) {
                 if info.context <= 1
                     || info.page_rows as usize != g
@@ -308,6 +310,7 @@ pub trait Run {
                 {
                     continue;
                 }
+                matched = true;
                 let (pe, ce) = (g * info.width as usize, c.rows * info.width as usize);
                 let (sb, db) = (c.from as usize * pe, c.to as usize * pe);
                 let (so, do_, cl) = (s.form.offset(sb), s.form.offset(db), s.form.bytes(ce));
@@ -329,7 +332,7 @@ pub trait Run {
                 }
             }
         }
-        Ok(true)
+        Ok(!needed || matched)
     }
 
     /// Opens a device-mapped host KV pool of `pages`.

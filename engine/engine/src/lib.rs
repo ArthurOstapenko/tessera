@@ -187,6 +187,8 @@ pub struct Engine {
     verified: Option<target::Verified>,
     /// Cached headless-vs-head preference keyed without Context.
     head_pref: HashMap<(usize, usize, Wants, Wants, u64), bool>,
+    /// Last plan carrying kept buffers before headless unembed.
+    pub(crate) kept_plan: Option<Plan>,
     /// Takes each finished profile in place of printing it.
     profiled: Option<Box<dyn FnMut(Ranks) + Send>>,
 }
@@ -469,6 +471,7 @@ impl Engine {
             ring_slack,
             verified: None,
             head_pref: HashMap::new(),
+            kept_plan: None,
             profiled: None,
         })
     }

@@ -242,6 +242,10 @@ impl<'a> BatchDFlash<'a> {
         Ok(())
     }
 
+    fn has_paused(&self) -> bool {
+        false
+    }
+
     fn work(&self) -> Work {
         let least = self.prefilling.iter().map(|s| s.rem()).min();
         Work {
@@ -606,7 +610,18 @@ impl<'a> RoundHost<'a> for BatchDFlash<'a> {
             self.core.grow_target_kv(front_len);
             let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
             let gated = self.core.target.lanes().is_some();
-            let Some((slot, skip)) = self.core.admit_front((gated, busy, true), |kept, req| {
+            let extra = match (&mut self.core.kept, self.core.waiting.front()) {
+                (Some(k), Some((req, _))) => {
+                    let limit = if reuse && req.visual.is_none() {
+                        req.tokens.len().saturating_sub(1)
+                    } else {
+                        0
+                    };
+                    k.admit_need(&req.tokens, limit, 0)
+                }
+                _ => front_len,
+            };
+            let Some((slot, skip)) = self.core.admit_front((gated, busy, extra), |kept, req| {
                 let limit = if reuse && req.visual.is_none() {
                     req.tokens.len().saturating_sub(1)
                 } else {
