@@ -871,6 +871,14 @@ impl Release {
 }
 
 impl Offer for Release {
+    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
+        let prefix = self.dense()?.prefix.as_str();
+        let (layer, local) = experts::split(name, prefix)?;
+        let (shared, proj) = experts::target(local)?;
+        (!shared && local.ends_with(".weight"))
+            .then(|| self.expert_mix(layer, proj).map(|w| w.to_vec()))?
+    }
+
     fn slices(&self) -> Vec<Slice> {
         self.scan().0
     }

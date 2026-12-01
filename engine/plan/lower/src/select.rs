@@ -54,6 +54,8 @@ pub struct Value {
     pub share: Option<Share>,
     pub dims: u8,
     pub shape: [u32; 4],
+    /// Exact byte span when tighter than `form.bytes(len)`.
+    pub bytes: Option<usize>,
 }
 
 /// One launch, before it has buffers.
@@ -294,7 +296,13 @@ fn select_with(
             (Term::Leaf(home), _) => {
                 let len = tree.elements(t);
                 let val = e.value(len, *home, EDGE, n.form, pack_shape(&n.shape, len));
-                e.out.values[val.0 as usize].share = tree.share(t);
+                let share = tree.share(t);
+                e.out.values[val.0 as usize].share = share;
+                if let Home::Weight(w) = *home {
+                    let path = tessera_graph::PathSeg::dotted(&tree.g.weights[w as usize].path);
+                    e.out.values[val.0 as usize].bytes =
+                        device.pins.mixed_bytes(&path, share, &n.shape);
+                }
                 val
             }
             (_, None) => continue,
