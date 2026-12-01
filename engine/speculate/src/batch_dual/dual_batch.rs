@@ -169,7 +169,13 @@ impl BatchMtp<'_> {
         let Some(peer) = &self.dual else {
             return 0;
         };
-        initial_dflash_base(rem, peer.block, peer.draft_ctx, self.core.prefill_chunk)
+        initial_dflash_base(
+            rem,
+            peer.block,
+            peer.draft_ctx,
+            self.core.prefill_chunk,
+            peer.dflash.sliding_window(),
+        )
     }
 
     /// Packed multi-slot prefill when `dflash.slots() > 1`.

@@ -306,61 +306,93 @@ fn tp_asym_store_preempt() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-#[test]
-fn dual_preempt_resume() {
-    let (paged, page, ctx) = tight_paged(2, 3);
+fn run_dual_preempt(
+    d_seqs: u64,
+    ctx_pages: usize,
+    window: Option<u64>,
+    p2_len: usize,
+    lens: [usize; 3],
+    tag: &str,
+) -> (u64, usize) {
+    let (paged, page, ctx) = tight_paged(2, ctx_pages);
     let settings = host_settings();
     let p0: Vec<u32> = (0..(page - 2) as u32).map(|i| (i * 3 + 1) % 16).collect();
     let p1: Vec<u32> = (0..(page - 2) as u32).map(|i| (i * 5 + 2) % 16).collect();
-    let p2: Vec<u32> = (0..(page + 2) as u32).map(|i| (i * 7 + 4) % 16).collect();
-    let prompts = [(p0, 10usize), (p1, 10), (p2, 8)];
+    let p2: Vec<u32> = (0..p2_len as u32).map(|i| (i * 7 + 4) % 16).collect();
+    let prompts = [(p0, lens[0]), (p1, lens[1]), (p2, lens[2])];
+    let mut t_cfg = mla_cfg(false, 16);
+    t_cfg.stack.max_seqs = 3;
+    t_cfg.stack.max_context = ctx as u64;
+    let spec = TargetSpec {
+        vocab: t_cfg.stack.vocab,
+        hidden: t_cfg.stack.hidden,
+        layers: t_cfg.stack.layers,
+        tied: false,
+    };
+    let mut d_cfg = dflash::Config::toy(&spec, 4, 0, d_seqs, ctx as u64);
+    d_cfg.sliding_window = window;
+    t_cfg.stack.taps = d_cfg
+        .tap_layers()
+        .into_iter()
+        .chain([mtp::tap_layer(&t_cfg)])
+        .collect();
+    let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
+    let d_graph = dflash::stepper::<()>(&d_cfg);
+    let m_graph = mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, false));
+    let t_w = weights(&t_graph, &mut Noise(241));
+    let d_w = weights(&d_graph, &mut Noise(251));
+    let (t_stored, m_stored) = (float_weights(&t_graph, 241), float_weights(&m_graph, 257));
+    let mut baseline = open_target(&t_graph, &t_w, ctx, &settings);
+    let expected = greedy_answers(&mut baseline, &prompts);
 
+    let mut target = Engine::open(t_graph, ctx, &paged, &settings).unwrap();
+    target.load(&t_stored).unwrap();
+    let mut dflash_dr = open_drafter(&d_graph, &d_w, ctx, 4, 0, &settings);
+    let mut mtp_dr = MtpDrafter::open(m_graph, ctx, &paged, &settings).unwrap();
+    mtp_dr.load(&m_stored).unwrap();
+    let sel = DualSelector::new(
+        SpecLen::adaptive(3, CostModel::dual_dflash()),
+        SpecLen::adaptive(2, CostModel::dual_mtp()).with_mtp_seeds(),
+    );
+    let mut batch = BatchMtp::new_dual(&mut target, &mut dflash_dr, &mut mtp_dr, 2, sel)
+        .unwrap()
+        .with_prefill_chunk(page / 2 + 1)
+        .with_admit_headroom(0);
+    batch.reuse();
+    run_and_check(&mut batch, &prompts, &expected, tag);
+    dflash_dr.tap_stats()
+}
+
+#[test]
+fn dual_preempt_resume() {
+    let (_, page, _) = tight_paged(2, 3);
     for d_seqs in [1u64, 3u64] {
-        let mut t_cfg = mla_cfg(false, 16);
-        t_cfg.stack.max_seqs = 3;
-        t_cfg.stack.max_context = ctx as u64;
-        let spec = TargetSpec {
-            vocab: t_cfg.stack.vocab,
-            hidden: t_cfg.stack.hidden,
-            layers: t_cfg.stack.layers,
-            tied: false,
-        };
-        let d_cfg = dflash::Config::toy(&spec, 4, 0, d_seqs, ctx as u64);
-        t_cfg.stack.taps = d_cfg
-            .tap_layers()
-            .into_iter()
-            .chain([mtp::tap_layer(&t_cfg)])
-            .collect();
-        let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
-        let d_graph = dflash::stepper::<()>(&d_cfg);
-        let m_graph = mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, false));
-        let t_w = weights(&t_graph, &mut Noise(241));
-        let d_w = weights(&d_graph, &mut Noise(251));
-        let (t_stored, m_stored) = (float_weights(&t_graph, 241), float_weights(&m_graph, 257));
-        let mut baseline = open_target(&t_graph, &t_w, ctx, &settings);
-        let expected = greedy_answers(&mut baseline, &prompts);
-
-        let mut target = Engine::open(t_graph, ctx, &paged, &settings).unwrap();
-        target.load(&t_stored).unwrap();
-        let mut dflash_dr = open_drafter(&d_graph, &d_w, ctx, 4, 0, &settings);
-        let mut mtp_dr = MtpDrafter::open(m_graph, ctx, &paged, &settings).unwrap();
-        mtp_dr.load(&m_stored).unwrap();
-        let sel = DualSelector::new(
-            SpecLen::adaptive(3, CostModel::dual_dflash()),
-            SpecLen::adaptive(2, CostModel::dual_mtp()).with_mtp_seeds(),
-        );
-        let mut batch = BatchMtp::new_dual(&mut target, &mut dflash_dr, &mut mtp_dr, 2, sel)
-            .unwrap()
-            .with_prefill_chunk(page / 2 + 1)
-            .with_admit_headroom(0);
-        batch.reuse();
-        run_and_check(
-            &mut batch,
-            &prompts,
-            &expected,
+        run_dual_preempt(
+            d_seqs,
+            3,
+            None,
+            page + 2,
+            [10, 10, 8],
             &format!("dual d_seqs={d_seqs}"),
         );
     }
+}
+
+#[test]
+fn dual_preempt_sliding_window() {
+    let (_, page, _) = tight_paged(2, 4);
+    let (tap_rows, max_tap_end) = run_dual_preempt(
+        3,
+        4,
+        Some(6),
+        (page * 2 - 2).max(28),
+        [8, 8, 6],
+        "dual sliding preempt",
+    );
+    assert!(
+        max_tap_end <= 6 + 8 && tap_rows <= 18 + 22,
+        "paused-prefill resume must preserve sliding window, got taps={tap_rows} max_tap_end={max_tap_end}"
+    );
 }
 
 fn visual_fixture() -> (Recipe, usize, usize, Graph, Graph, Vec<u32>, VisualPrompt) {

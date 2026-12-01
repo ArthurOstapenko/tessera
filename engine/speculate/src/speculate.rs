@@ -430,6 +430,8 @@ pub struct Drafter {
     causal: bool,
     selector_k: Option<usize>,
     sliding_window: Option<usize>,
+    tap_rows: u64,
+    max_tap_end: usize,
 }
 
 draft_methods!(Drafter);
@@ -588,6 +590,8 @@ impl Drafter {
             causal: false,
             selector_k,
             sliding_window,
+            tap_rows: 0,
+            max_tap_end: 0,
         })
     }
 
@@ -612,6 +616,11 @@ impl Drafter {
     /// Number of drafter launches executed so far.
     pub fn launches(&self) -> u64 {
         self.core.launches
+    }
+
+    /// Total ingested tap rows and peak drafter context end position.
+    pub fn tap_stats(&self) -> (u64, usize) {
+        (self.tap_rows, self.max_tap_end)
     }
 
     fn tap_bucket(block: usize, total_new: usize, max_rows: usize) -> usize {
@@ -746,6 +755,7 @@ impl Drafter {
         }
         let mut total_new = 0usize;
         let mut max_end = 0usize;
+        let mut max_start = 0usize;
         for job in jobs {
             let n_new = job.start.checked_sub(job.ctx_pos).ok_or(Error::RowPlace)?;
             if n_new == 0 {
@@ -755,6 +765,7 @@ impl Drafter {
                 return Err(Error::RowPlace);
             }
             total_new += n_new;
+            max_start = max_start.max(job.start);
             max_end = max_end.max(job.start + self.block);
         }
         let max_rows = self.core.context.max(self.core.slots * self.block);
@@ -816,7 +827,10 @@ impl Drafter {
             (Segments, jobs.len() as u64),
             (Picks, jobs.len() as u64),
         ];
-        self.core.exec_tap(&feeds, &d2d, &sizes, wants, true)
+        let slots = self.core.exec_tap(&feeds, &d2d, &sizes, wants, true)?;
+        self.tap_rows += total_new as u64;
+        self.max_tap_end = self.max_tap_end.max(max_start);
+        Ok(slots)
     }
 
     fn pack_taps(

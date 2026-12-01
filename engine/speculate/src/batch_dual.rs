@@ -737,7 +737,12 @@ pub(crate) fn initial_dflash_base(
     block: usize,
     draft_ctx: usize,
     chunk: usize,
+    sliding_window: Option<usize>,
 ) -> usize {
+    if let Some(w) = sliding_window {
+        let keep = w.min(draft_ctx.saturating_sub(block));
+        return rem.saturating_sub(keep);
+    }
     if rem + block <= draft_ctx {
         return 0;
     }

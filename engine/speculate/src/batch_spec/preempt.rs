@@ -387,6 +387,12 @@ impl BatchMtp<'_> {
             let paused = self.paused_prefill.pop_front().expect("paused prefill");
             self.core.target.set_slot_visual_local(slot, paused.visual);
             let skip = self.restore_store_mtp(slot, &paused.request.tokens, skip, reuse_req)?;
+            let n = paused.request.tokens.len();
+            let drop_before = if self.can_batch_dflash() {
+                skip + self.initial_df_base(n.saturating_sub(skip))
+            } else {
+                skip
+            };
             self.prefilling.push_back(PrefillSeq {
                 slot,
                 request: paused.request,
@@ -394,7 +400,7 @@ impl BatchMtp<'_> {
                 pos: skip,
                 mtp_valid: skip,
                 solo_mode: false,
-                drop_before: skip,
+                drop_before,
                 d_ctx_pos: 0,
                 d_buf: Vec::new(),
                 resumed: None,

@@ -462,3 +462,69 @@ fn batch_dflash_knobs() {
     ];
     assert_eq!(run(&pool, None).1, want);
 }
+
+#[test]
+fn sliding_window_matches_solo() {
+    let mut cfg = Config::toy(2, 48);
+    cfg.tied = false;
+    cfg.stack.taps = vec![1, 2];
+    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
+    let mut d_cfg = dflash::Config::toy(&spec, 4, 0, 2, 48);
+    d_cfg.sliding_window = Some(6);
+    let (t_graph, d_graph) = (
+        stepper::<Norm, Swiglu>(&cfg),
+        dflash::stepper::<Norm>(&d_cfg),
+    );
+    let (tw, dw) = (
+        weights(&t_graph, &mut Noise(157)),
+        weights(&d_graph, &mut Noise(163)),
+    );
+    let p1: Vec<u32> = (0..22).map(|i| (i % 7) + 1).collect();
+    let p2: Vec<u32> = (0..17).map(|i| ((i * 3) % 7) + 1).collect();
+    let mut p3 = p1.clone();
+    p3.extend_from_slice(&[5, 2, 4, 1, 6, 3, 2, 7]);
+    let prompts: &[(&[u32], usize)] = &[(&p1, 10), (&p2, 8)];
+    let settings = host_settings();
+    let want = run_solo_refs(&t_graph, &d_graph, &tw, &dw, 48, &settings, prompts);
+    for chunk in [3usize, 10] {
+        let mut te = open_target(&t_graph, &tw, 48, &settings);
+        let mut dr = open_drafter(&d_graph, &dw, 48, 4, 0, &settings);
+        assert_eq!(dr.sliding_window(), Some(6));
+        let mut batch = BatchDFlash::new(&mut te, &mut dr)
+            .unwrap()
+            .with_prefill_chunk(chunk);
+        let mut rxs = Vec::new();
+        for &(p, max) in prompts {
+            let (tx, rx) = std::sync::mpsc::channel();
+            batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
+            rxs.push(rx);
+        }
+        while batch.step().unwrap() {}
+        let got: Vec<Vec<u32>> = rxs
+            .into_iter()
+            .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(got, want, "chunk={chunk}");
+        let (tap_rows, max_tap_end) = dr.tap_stats();
+        assert!(
+            tap_rows <= 12 + 18 && max_tap_end <= 6 + 10,
+            "chunk={chunk}: expected windowed taps <= 30 / end <= 16, got {tap_rows} / {max_tap_end}"
+        );
+    }
+    let reuse_prompts: &[(&[u32], usize)] = &[(&p1, 6), (&p3, 6)];
+    let want_reuse = run_solo_refs(&t_graph, &d_graph, &tw, &dw, 48, &settings, reuse_prompts);
+    let mut te = open_target(&t_graph, &tw, 48, &settings);
+    let mut dr = open_drafter(&d_graph, &dw, 48, 4, 0, &settings);
+    let mut batch = BatchDFlash::new(&mut te, &mut dr)
+        .unwrap()
+        .with_prefill_chunk(6);
+    batch.reuse();
+    let (got_reuse, kept) = run_reuse_seq(&mut batch, reuse_prompts);
+    assert_eq!(got_reuse, want_reuse);
+    assert_eq!(kept, vec![0, 22]);
+    let (tap_rows, max_tap_end) = dr.tap_stats();
+    assert!(
+        tap_rows <= 12 + 12 && max_tap_end <= 6 + 6,
+        "reuse: expected windowed taps <= 24 / end <= 12, got {tap_rows} / {max_tap_end}"
+    );
+}

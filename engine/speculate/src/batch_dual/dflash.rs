@@ -180,6 +180,7 @@ impl<'a> BatchDFlash<'a> {
             self.block,
             self.draft_ctx,
             self.core.prefill_chunk,
+            self.drafter.sliding_window(),
         )
     }
 
@@ -264,7 +265,7 @@ impl<'a> BatchDFlash<'a> {
     fn accept_dflash_prefill(
         &mut self,
         seq: DFlashPrefill,
-        pos0: usize,
+        tap_start: usize,
         sampler: Sampler,
         anchor: u32,
         tap_row_off: usize,
@@ -281,9 +282,9 @@ impl<'a> BatchDFlash<'a> {
         let n = act.start;
         let saved = self.exact_reuse() && self.core.target.copy_state(act.slot, true)?;
         let avail = act.room(self.core.max_ctx);
-        let mut d_base = seq.d_base.min(pos0);
+        let mut d_base = seq.d_base.min(tap_start);
         if n - d_base + self.block > self.draft_ctx {
-            d_base = pos0;
+            d_base = tap_start;
         }
         let active_idx = self.active.len();
         let (slot, anchor) = (act.slot, act.anchor);
@@ -298,11 +299,11 @@ impl<'a> BatchDFlash<'a> {
             prompt_snap: saved.then_some(n),
             peak_rows: n,
         });
-        let fits = n - d_base + self.block <= self.draft_ctx && avail > 0;
+        let fits = tap_start < n && n - d_base + self.block <= self.draft_ctx && avail > 0;
         Ok(fits.then_some(DFlashJob {
             active_idx,
             slot,
-            d_old: pos0 - d_base,
+            d_old: tap_start - d_base,
             d_new: n - d_base,
             anchor,
             tap_row_off,
@@ -416,9 +417,13 @@ impl<'a> BatchDFlash<'a> {
         let mut jobs = Vec::with_capacity(ready.len());
         for (i, seq) in ready.into_iter().enumerate() {
             let pos0 = seq.pos;
+            let tap_start = pos0.max(seq.d_base);
+            let commit = usize::from(tap_start == pos0);
             let mut sampler = Sampler::new(seq.request.sampling);
             let anchor = sampler.draw_row(&mut logits[i * vocab..(i + 1) * vocab], None, &[]);
-            if let Some(job) = self.accept_dflash_prefill(seq, pos0, sampler, anchor, i, 1)? {
+            if let Some(job) =
+                self.accept_dflash_prefill(seq, tap_start, sampler, anchor, i, commit)?
+            {
                 jobs.push(job);
             }
         }
@@ -501,9 +506,16 @@ impl<'a> BatchDFlash<'a> {
                 let anchor = ids[pick_i];
                 pick_i += 1;
                 let sampler = Sampler::new(s.seq.request.sampling);
-                if let Some(job) =
-                    self.accept_dflash_prefill(s.seq, s.pos0, sampler, anchor, s.off, s.len)?
-                {
+                let tap_start = s.pos0.max(s.seq.d_base);
+                let skip = tap_start - s.pos0;
+                if let Some(job) = self.accept_dflash_prefill(
+                    s.seq,
+                    tap_start,
+                    sampler,
+                    anchor,
+                    s.off + skip,
+                    end.saturating_sub(tap_start),
+                )? {
                     jobs.push(job);
                 }
             }
