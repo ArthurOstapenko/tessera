@@ -219,12 +219,49 @@ fn block_pair(
     (logical, recipe, used)
 }
 
+/// GGUF blocks split into `.qs`/`.q8` codes and `.sc` scales.
+fn gguf_split_pair(
+    idx: &RawIndex<'_>,
+    raw_name: &str,
+    scheme: &Scheme,
+) -> Option<(String, Recipe, Vec<String>)> {
+    if *scheme != Scheme::Mixed {
+        return None;
+    }
+    let (stem, form, code_bytes): (_, &'static dyn Form, _) =
+        if let Some(stem) = raw_name.strip_suffix(".qs") {
+            (stem, &block::Q4_0, 16)
+        } else {
+            (raw_name.strip_suffix(".q8")?, &block::Q8_0, 32)
+        };
+    let scales = format!("{stem}.sc");
+    if !matches!(idx.dtype(raw_name)?, "U8" | "I8") || idx.dtype(&scales)? != "F16" {
+        return None;
+    }
+    let shape = block_shape(idx.shape(raw_name)?, idx.shape(&scales)?, 32, code_bytes)?;
+    let used = vec![raw_name.to_string(), scales.clone()];
+    let recipe = Recipe::Block {
+        form,
+        shape,
+        codes: raw_name.to_string(),
+        scales,
+        head: None,
+        scale_bytes: 2,
+        code_bytes,
+        split: Split::Whole,
+    };
+    Some((stem.to_string(), recipe, used))
+}
+
 /// Matches a raw tensor as the codes of a pair.
 pub(crate) fn match_pair(
     idx: &RawIndex<'_>,
     raw_name: &str,
     scheme: &Scheme,
 ) -> Option<(String, Recipe, Vec<String>)> {
+    if let Some(found) = gguf_split_pair(idx, raw_name, scheme) {
+        return Some(found);
+    }
     // OpenAI gpt-oss MXFP4 naming: `<stem>_blocks` + `<stem>_scales`.
     if let Some(stem) = raw_name.strip_suffix("_blocks") {
         if !scheme.allows_mxfp4() || idx.dtype(raw_name) != Some("U8") {

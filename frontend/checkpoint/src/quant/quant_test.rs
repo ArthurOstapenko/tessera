@@ -227,6 +227,41 @@ fn pairs_quant_forms() {
 }
 
 #[test]
+fn pairs_split_gguf_blocks() {
+    let vals = sample_data(4 * 64);
+    let q4_want = block::Q4_0.pack(&vals);
+    let (_, q4_s, q4_c) = split_blocks(&q4_want, 0, 2, 16);
+    let q8_want = block::Q8_0.pack(&vals);
+    let (_, q8_s, q8_c) = split_blocks(&q8_want, 0, 2, 32);
+    let dir = stage_dir(
+        "gguf_split",
+        None,
+        &[
+            spec("l0.q_proj.weight.qs", "U8", &[4, 32], q4_c),
+            spec("l0.q_proj.weight.sc", "F16", &[4, 2], q4_s),
+            spec("l0.k_proj.weight.q8", "I8", &[4, 64], q8_c),
+            spec("l0.k_proj.weight.sc", "F16", &[4, 2], q8_s),
+        ],
+    );
+
+    let offer = crate::open(&dir, None).unwrap();
+    let slices = offer.slices();
+    let find = |n: &str| slices.iter().find(|s| s.name == n).unwrap().clone();
+    assert_eq!(slices.len(), 2);
+    assert_eq!(find("l0.q_proj.weight").stored, Stored::Form(&block::Q4_0));
+    assert_eq!(find("l0.k_proj.weight").stored, Stored::Form(&block::Q8_0));
+    assert_eq!(find("l0.q_proj.weight").shape, vec![4, 64]);
+    verify_block_pair(&*offer, "l0.q_proj.weight", &q4_want, 2 * 18, 0);
+    verify_block_pair(&*offer, "l0.k_proj.weight", &q8_want, 2 * 34, 0);
+    assert_eq!(
+        offer.floats("l0.q_proj.weight").unwrap(),
+        block::Q4_0.unpack_all(&q4_want)
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn fp8_parallel_matches_scalar() {
     // Exceeds PARALLEL_ELEMS with non-multiple block edges.
     let (rows, cols, bm, bk) = (260usize, 260usize, 128usize, 128usize);
