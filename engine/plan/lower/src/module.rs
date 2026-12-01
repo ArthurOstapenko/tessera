@@ -3,6 +3,9 @@
 mod guards;
 #[cfg(test)]
 mod guards_test;
+mod include;
+#[cfg(test)]
+mod include_test;
 pub mod table;
 #[cfg(test)]
 mod table_test;
@@ -106,6 +109,30 @@ pub struct Module {
     pub defines: &'static [Define],
     /// The base's entries, then this file's.
     pub entries: [&'static [Entry<'static>]; 2],
+}
+
+/// A text that kernel files of its crate include.
+#[derive(Clone, Copy, Debug)]
+pub struct Header {
+    /// The crate's directory name.
+    pub krate: &'static str,
+    /// The file name in the crate's `src`.
+    pub file: &'static str,
+    pub raw: &'static str,
+}
+
+impl Header {
+    /// Whether `text` has an include line for this file.
+    fn read_by(&self, text: &str) -> bool {
+        let quoted = format!("\"{}\"", self.file);
+        let names = |l: &str| l.trim_start().starts_with("#include") && l.contains(&quoted);
+        text.lines().any(names)
+    }
+}
+
+gather! {
+    #[gather]
+    pub static HEADERS: scattered_collect::ScatteredSlice<Header>;
 }
 
 gather! {
@@ -227,9 +254,29 @@ fn key(krate: &str, file: &str) -> String {
     format!("{}/{}", family(krate), stem(file))
 }
 
-/// The module's own text, for a backend without a flattener.
-pub fn raw_text(m: &'static Module) -> &'static str {
-    m.raw
+/// The text of file `name` that `krate` registers.
+fn local(krate: &str, name: &str) -> Option<&'static str> {
+    let texts = MODULES.iter().filter(|m| m.krate == krate);
+    let heads = HEADERS.iter().filter(|h| h.krate == krate);
+    let mut files = texts
+        .map(|m| (m.file, m.raw))
+        .chain(heads.map(|h| (h.file, h.raw)));
+    files.find(|f| f.0 == name).map(|f| f.1)
+}
+
+/// The module's text with its include lines resolved.
+pub fn included_text(m: &'static Module) -> &'static str {
+    type Texts = BTreeMap<(&'static str, &'static str), &'static str>;
+    static TEXTS: Mutex<Texts> = Mutex::new(BTreeMap::new());
+    let mut texts = TEXTS.lock().unwrap();
+    texts.entry((m.krate, m.file)).or_insert_with(|| {
+        let local = |name: &str| local(m.krate, name);
+        match include::resolve(m.raw, &local, &mut vec![m.file.into()]) {
+            Ok(Some(text)) => Box::leak(text.into_boxed_str()),
+            Ok(None) => m.raw,
+            Err(fault) => panic!("{}: {}: {fault}", m.krate, m.file),
+        }
+    })
 }
 
 impl Base {
@@ -400,6 +447,19 @@ pub fn module(key: &str, backend: Backend) -> Option<&'static Module> {
 /// Each way the linked bases and modules disagree.
 pub fn faults() -> Vec<String> {
     let mut out = Vec::new();
+    let texts = MODULES.iter().map(|m| (m.krate, m.file, m.raw));
+    let heads = HEADERS.iter().map(|h| (h.krate, h.file, h.raw));
+    for (krate, file, raw) in texts.chain(heads) {
+        for name in include::quoted(raw) {
+            if local(krate, name).is_none() {
+                out.push(format!("{krate}: {file} includes {name}, unregistered"));
+            }
+        }
+    }
+    // A text function stops on such a file.
+    if !out.is_empty() {
+        return out;
+    }
     let mut bases = Vec::new();
     for b in BASES.iter() {
         let key = b.key();
@@ -464,10 +524,18 @@ pub fn faults() -> Vec<String> {
         }
         seen.push((key, backend));
     }
+    for h in HEADERS.iter() {
+        let texts = MODULES.iter().filter(|m| m.krate == h.krate);
+        let heads = HEADERS.iter().filter(|x| x.krate == h.krate);
+        let mut raws = texts.map(|m| m.raw).chain(heads.map(|x| x.raw));
+        if !raws.any(|raw| h.read_by(raw)) {
+            out.push(format!("{}: {} has no include line", h.krate, h.file));
+        }
+    }
     out
 }
 
-/// Kernel files in `rules/<crate>/src` that no linked module names.
+/// Kernel files in `rules/<crate>/src` that nothing linked names.
 pub fn orphans(rules: &Path, crates: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     for krate in crates {
@@ -478,8 +546,9 @@ pub fn orphans(rules: &Path, crates: &[&str]) -> Vec<String> {
         for entry in dir.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let kernel = [".cu", ".cuh", ".metal"].iter().any(|e| name.ends_with(e));
-            let named = MODULES.iter().any(|m| m.krate == *krate && m.file == name);
-            if kernel && !named {
+            let text = MODULES.iter().any(|m| m.krate == *krate && m.file == name);
+            let head = HEADERS.iter().any(|h| h.krate == *krate && h.file == name);
+            if kernel && !text && !head {
                 out.push(format!("{krate}/src/{name}"));
             }
         }
@@ -708,6 +777,23 @@ macro_rules! kernel_base {
                 self.module.source(tune, entry)
             }
         }
+    };
+}
+
+/// Registers a text that the crate's kernel files include.
+#[macro_export]
+macro_rules! kernel_header {
+    ($file:literal) => {
+        const _: () = {
+            $crate::rule::scatter! {
+                #[scatter($crate::module::HEADERS)]
+                static HEADER: $crate::module::Header = $crate::module::Header {
+                    krate: $crate::module::home(file!()),
+                    file: $file,
+                    raw: include_str!($file),
+                };
+            }
+        };
     };
 }
 

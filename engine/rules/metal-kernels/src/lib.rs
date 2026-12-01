@@ -2,7 +2,7 @@
 
 mod argmax;
 mod attn_res;
-mod batched_metal;
-mod neighbours_metal;
+mod batched;
+mod neighbours;
 
-use tessera_lower::module::raw_text as kernel_text;
+use tessera_lower::module::included_text as kernel_text;

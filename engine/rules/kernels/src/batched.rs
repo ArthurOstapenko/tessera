@@ -1,8 +1,17 @@
 //! Products of two computed values, batch by batch.
 
 use tessera_codegen::prelude::*;
-use tessera_graph::Op;
-use tessera_lower::{Draft, Kernel, T, Term, Tree};
+use tessera_graph::{Op, Order};
+use tessera_lower::module::Target;
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree};
+
+const GROUP: usize = 32;
+/// Row counts with a decode entry of their own.
+const DECODES: usize = 8;
+/// The tile entry takes this many rows or more.
+const TILE_MIN_ROWS: usize = 16;
+/// A decode entry takes rows of this width or more.
+const DECODE_MIN_K: usize = 64;
 
 /// One thread per output. Batches of `w` serve rows.
 #[kernel]
@@ -71,3 +80,205 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 tessera_lower::rule!("batched", propose);
+
+tessera_lower::kernel_base! {
+    abstract {
+        // Kernel names: decode, then tiles.
+        names: [&'static str; 2],
+        // The decode entry for each row count.
+        decode: [&'static str; DECODES],
+        tiled: &'static str,
+    }
+    concrete {
+        // A decode group holds at most 1024 threads.
+        warps: BM_WARPS = 4, knob 1..=32;
+        // A decode lane group takes this many columns.
+        cols: BM_COLS = 2;
+        // The same, for two to four rows.
+        cols_mid: BM_COLS_MID = 4;
+        // A lane group reads this many floats per decode step.
+        step: BM_STEP = 128;
+        // The tile entry's threads.
+        threads: BM_THREADS = 128;
+        // Rows and columns of one output tile.
+        tile: BM_TILE = 32;
+        // One tile step adds this many products.
+        depth: BM_TK = 16;
+        // Row pitches of the two operand tiles.
+        a_pitch: BM_AS = 20;
+        b_pitch: BM_BS = 36;
+    }
+}
+
+/// Launch shapes and loads read each value.
+const fn required(_: &Port) -> &'static [&'static str] {
+    &[
+        "warps", "cols", "cols_mid", "step", "threads", "tile", "depth", "a_pitch", "b_pitch",
+    ]
+}
+
+/// The text's value of the define `name`.
+macro_rules! read {
+    ($tune:expr, $name:literal) => {{
+        const SLOT: usize = tessera_lower::module::at(&DEFINES, $name);
+        $tune.0[SLOT].expect("the text reads each define")
+    }};
+}
+
+/// Decode rows or tiles, in one backend's file.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = self.port.names[usize::from(self.tiled)],
+    sizes = [self.batches, self.m, self.n, self.k],
+    work = self.batches * self.m * self.n * self.k,
+    needs = self.needs(),
+    order = Order::PerConfig,
+    source = self.port.source(self.tune, self.entry()),
+    launches = ported_launches,
+    load = ported_load,
+    unproven,
+)]
+struct Ported {
+    port: &'static Port,
+    tune: Tune,
+    batches: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    x_div: usize,
+    /// A decode group serves this many rows. Zero for tiles.
+    mt: usize,
+    tiled: bool,
+}
+
+impl Ported {
+    fn entry(&self) -> &'static str {
+        if self.tiled {
+            self.port.tiled
+        } else {
+            self.port.decode[self.mt - 1]
+        }
+    }
+
+    fn threads(&self) -> usize {
+        if self.tiled {
+            read!(self.tune, "threads")
+        } else {
+            read!(self.tune, "warps") * GROUP
+        }
+    }
+
+    /// Both operand tiles and one output tile of floats.
+    fn group_bytes(&self) -> usize {
+        if !self.tiled {
+            return 0;
+        }
+        let (tile, depth) = (read!(self.tune, "tile"), read!(self.tune, "depth"));
+        let (a, b) = (read!(self.tune, "a_pitch"), read!(self.tune, "b_pitch"));
+        4 * (tile * a + depth * b + tile * tile)
+    }
+
+    fn needs(&self) -> Needs {
+        Needs {
+            tile: self.tiled,
+            ..self.port.module.needs(self.group_bytes(), self.threads())
+        }
+    }
+
+    /// Groups across the columns and down one batch's rows.
+    fn grid(&self) -> (usize, usize) {
+        if self.tiled {
+            let tile = read!(self.tune, "tile");
+            return (self.n.div_ceil(tile), self.m.div_ceil(tile));
+        }
+        let cols = if (2..=4).contains(&self.mt) {
+            read!(self.tune, "cols_mid")
+        } else {
+            read!(self.tune, "cols")
+        };
+        let across = self.n.div_ceil(read!(self.tune, "warps") * cols);
+        (across, self.m.div_ceil(self.mt))
+    }
+}
+
+fn ported_load(k: &Ported, _: usize) -> Option<Load> {
+    let (across, down) = k.grid();
+    let step = if k.tiled {
+        read!(k.tune, "tile")
+    } else {
+        read!(k.tune, "step")
+    };
+    let threads = k.threads();
+    let x_rows = (k.batches * k.m) / k.x_div.max(1);
+    Some(Load {
+        threads: across * down * k.batches * threads,
+        group: threads,
+        trips: k.k.div_ceil(step) as f64,
+        reads: vec![
+            (4 * x_rows * k.k) as f64,
+            (4 * k.batches * k.n * k.k) as f64,
+        ],
+        written: (4 * k.batches * k.m * k.n) as f64,
+        flight: 512.0,
+        group_bytes: k.group_bytes() as f64,
+        ..Load::default()
+    })
+}
+
+fn ported_launches(k: &Ported, step: &Step) -> Vec<Launch> {
+    let (across, down) = k.grid();
+    vec![Launch {
+        args: vec![
+            step.read(0),
+            step.read(1),
+            step.out(),
+            Arg::count(k.m),
+            Arg::count(k.n),
+            Arg::count(k.k),
+            Arg::count(k.x_div),
+            Arg::count(k.batches),
+        ],
+        shape: Shape::Grid {
+            across,
+            down: down * k.batches,
+            threads: k.threads(),
+        },
+    }]
+}
+
+/// Drafts `port`'s decode or tile entry at `at`.
+pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+    let (site, reads) = site(tree, at)?;
+    let (len, n, k, batches) = (site.len, site.n, site.k, site.batches);
+    let rows = len / n;
+    if batches == 0 || n == 0 || k < 4 {
+        return None;
+    }
+    let m = rows / batches;
+    if m == 0 || !rows.is_multiple_of(batches) || !rows.is_multiple_of(site.x_rows) {
+        return None;
+    }
+    let (mt, tiled) = if m >= TILE_MIN_ROWS {
+        (0, true)
+    } else if k.is_multiple_of(4) && k >= DECODE_MIN_K {
+        (m.min(DECODES), false)
+    } else {
+        return None;
+    };
+    let target = Target {
+        rows: m as u64,
+        chip: &tree.chip,
+    };
+    let kernel = Ported {
+        port,
+        tune: port.tune(&tree.knobs, &target),
+        batches,
+        m,
+        n,
+        k,
+        x_div: rows / site.x_rows,
+        mt,
+        tiled,
+    };
+    Some(Ok(vec![Draft::new(kernel, reads, len)]))
+}

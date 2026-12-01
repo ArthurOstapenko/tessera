@@ -7,3 +7,5 @@ mod lmhead;
 mod route;
 
 use tessera_device::module_text as kernel_text;
+
+tessera_lower::kernel_header!("peaks.cuh");

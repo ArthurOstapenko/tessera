@@ -228,6 +228,6 @@ fn kernel_files_agree() {
     let none = Vec::<String>::new();
     assert_eq!(tessera_lower::module::faults(), none);
     assert_eq!(tessera_lower::knob_faults(), none);
-    let split = ["cuda-kernels", "rocm-kernels"];
+    let split = ["cuda-kernels", "rocm-kernels", "metal-kernels"];
     assert_eq!(tessera_lower::module::orphans(&rules, &split), none);
 }

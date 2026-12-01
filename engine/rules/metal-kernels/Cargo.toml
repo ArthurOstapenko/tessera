@@ -7,11 +7,11 @@ publish.workspace = true
 description = "Metal argmax, batched matmul and convolution kernels, registered as lowering rules"
 
 [dependencies]
-tessera-graph = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
+tessera-graph = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-run = { workspace = true }

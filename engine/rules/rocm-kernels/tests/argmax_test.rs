@@ -137,6 +137,13 @@ fn lmhead_graph(rows: u64, k: u64, vocab: u64, unpadded: u64, cap: Option<f32>) 
 
 #[test]
 fn rocm_lmhead_lowers() {
+    let own = module_text(module("kernels/lmhead", tessera_lower::Backend::Rocm).unwrap());
+    let argmax = module_text(module("kernels/argmax", tessera_lower::Backend::Rocm).unwrap());
+    assert!(own.contains("rocm_lmhead_part") && own.contains("rocm_lmhead_fin"));
+    // Both texts take the peak reductions from the header.
+    assert!(own.contains("argmax_peaks") && argmax.contains("argmax_peaks"));
+    assert!(!argmax.contains("rocm_lmhead"));
+
     let dev = rocm_device().pinned(Pins::all(BF16_FORM));
     for (rows, vocab, unpadded, cap) in [
         (1, 201_024, 200_058, Some(30.0)),
@@ -167,47 +174,53 @@ fn rocm_lmhead_parity() {
     else {
         return;
     };
-    let (rows, k, vocab, unpadded) = (8usize, 256usize, 20_104usize, 20_058usize);
-    let g = lmhead_graph(
-        rows as u64,
-        k as u64,
-        vocab as u64,
-        unpadded as u64,
-        Some(30.0),
-    );
-    let x: Vec<f32> = (0..rows * k)
-        .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02)
-        .collect();
-    let mut w: Vec<f32> = (0..vocab * k)
-        .map(|i| (((i * 19 + 7) % 89) as f32 - 44.0) * 0.015)
-        .collect();
-    // Row winners sit at chunk edges and the slice end.
-    for (r, col) in [0usize, 63, 64, 127, 10_001, 19_999, 20_056, 20_057]
-        .into_iter()
-        .enumerate()
-    {
-        for j in 0..k {
-            w[col * k + j] = if x[r * k + j] >= 0.0 { 0.5 } else { -0.5 };
+    let file = module("kernels/lmhead", tessera_lower::Backend::Rocm).unwrap();
+    let (k, vocab, unpadded) = (256usize, 20_104usize, 20_058usize);
+    for (tune, rows) in file.sweep().iter().flat_map(|t| [(t, 1), (t, 8)]) {
+        // Under a smaller `rows` knob the rule declines the site.
+        let most = tune.iter().find_map(|t| t.strip_prefix("lmhead:rows="));
+        if most.is_some_and(|v| rows > v.parse().unwrap()) {
+            continue;
         }
+        let g = lmhead_graph(
+            rows as u64,
+            k as u64,
+            vocab as u64,
+            unpadded as u64,
+            Some(30.0),
+        );
+        let x: Vec<f32> = (0..rows * k)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02)
+            .collect();
+        let mut w: Vec<f32> = (0..vocab * k)
+            .map(|i| (((i * 19 + 7) % 89) as f32 - 44.0) * 0.015)
+            .collect();
+        // Row winners sit at chunk edges and the slice end.
+        let wins = [20_057usize, 63, 64, 127, 10_001, 19_999, 20_056, 0];
+        for (r, col) in wins.into_iter().take(rows).enumerate() {
+            for j in 0..k {
+                w[col * k + j] = if x[r * k + j] >= 0.0 { 0.5 } else { -0.5 };
+            }
+        }
+        let xt = Tensor::f32(vec![rows, k], x);
+        let wt = Tensor::f32(vec![vocab, k], BF16_FORM.roundtrip(&w));
+        let want = run(&g, std::slice::from_ref(&wt), 0, std::slice::from_ref(&xt)).unwrap()[0]
+            .view()
+            .to_u32()
+            .unwrap();
+        let mut dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
+        for knob in tune {
+            dev.knobs.parse(knob).unwrap();
+        }
+        let plan = lower(&g, 0, &[], &dev).unwrap();
+        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        assert!(names.contains(&"rocm_lmhead_part"), "{tune:?}: {names:?}");
+        let mut runner = open(plan, &settings).unwrap();
+        runner.load(0, wt.view()).unwrap();
+        let got = runner.run(&[xt.view()]).unwrap()[0]
+            .view()
+            .to_u32()
+            .unwrap();
+        assert_eq!(got, want, "{tune:?} rows={rows}");
     }
-    let xt = Tensor::f32(vec![rows, k], x);
-    let wt = Tensor::f32(vec![vocab, k], BF16_FORM.roundtrip(&w));
-    let want = run(&g, std::slice::from_ref(&wt), 0, std::slice::from_ref(&xt)).unwrap()[0]
-        .view()
-        .to_u32()
-        .unwrap();
-    let plan = lower(
-        &g,
-        0,
-        &[],
-        &Device::guess(&settings).pinned(Pins::all(BF16_FORM)),
-    )
-    .unwrap();
-    let mut runner = open(plan, &settings).unwrap();
-    runner.load(0, wt.view()).unwrap();
-    let got = runner.run(&[xt.view()]).unwrap()[0]
-        .view()
-        .to_u32()
-        .unwrap();
-    assert_eq!(got, want);
 }

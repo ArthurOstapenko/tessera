@@ -126,10 +126,13 @@ pub fn module_text(m: &'static Module) -> &'static str {
     let backend = gpu_backend(m);
     let mut flat = FLAT.lock().unwrap();
     flat.entry((m.krate, m.file)).or_insert_with(|| {
-        let local: Vec<_> = MODULES
+        let texts = MODULES.iter().filter(|x| x.krate == m.krate);
+        let heads = tessera_lower::module::HEADERS
             .iter()
-            .filter(|x| x.krate == m.krate)
+            .filter(|x| x.krate == m.krate);
+        let local: Vec<_> = texts
             .map(|x| (x.file, x.raw))
+            .chain(heads.map(|x| (x.file, x.raw)))
             .collect();
         // The flattener takes `.kernel` names for both backends.
         let name = Path::new(m.file).with_extension("kernel");

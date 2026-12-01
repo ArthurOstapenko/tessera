@@ -7,6 +7,7 @@ steps = [
   { do = "implement", with = "tessera_lower::Kernel", like = "engine/rules/cuda-rocm-attention/src/attend/mod.rs" },
   { do = "register", with = "tessera_lower::rule!", like = "engine/rules/cuda-rocm-attention/src/attend/mod.rs" },
   { do = "register", with = "tessera_lower::knob!", like = "engine/rules/kernels/src/topk.rs" },
+  { do = "register", with = "tessera_lower::kernel_header!", like = "engine/rules/rocm-kernels/src/lib.rs" },
   { do = "run", pkg = "tessera-cuda-rocm-attention", mode = "test" },
   { do = "run", pkg = "tessera-cuda-rocm-trellis", mode = "test" },
   { do = "run", pkg = "tessera-cuda-kernels", mode = "test" },

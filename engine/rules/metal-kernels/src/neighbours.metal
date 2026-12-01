@@ -1,3 +1,11 @@
+// Tiled 3x3 convolution over gathered neighbours.
+
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+#include <tessera/1/e4m3>
+
+using namespace metal;
+
 static inline float nb_load_f32(device const uchar* base, ulong idx, uint fmt) {
     if (fmt == 0u) {
         return reinterpret_cast<device const float*>(base)[idx];
@@ -49,8 +57,8 @@ static inline float4 nb_load4_f32(device const uchar* base, ulong idx, uint fmt)
 }
 
 static inline void nb_mma_step(
-    threadgroup float (&As)[32][36],
-    threadgroup float (&Bs)[32][36],
+    threadgroup float (&As)[NB_TILE][NB_PITCH],
+    threadgroup float (&Bs)[NB_TILE][NB_PITCH],
     thread simdgroup_float8x8& c00,
     thread simdgroup_float8x8& c01,
     thread simdgroup_float8x8& c10,
@@ -59,12 +67,12 @@ static inline void nb_mma_step(
     uint sg_c
 ) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint kk = 0u; kk < 32u; kk += 8u) {
+    for (uint kk = 0u; kk < NB_TILE; kk += 8u) {
         simdgroup_float8x8 ma0, ma1, mb0, mb1;
-        simdgroup_load(ma0, &As[sg_r][kk], 36u);
-        simdgroup_load(ma1, &As[sg_r + 8u][kk], 36u);
-        simdgroup_load(mb0, &Bs[sg_c][kk], 36u, 0ul, true);
-        simdgroup_load(mb1, &Bs[sg_c + 8u][kk], 36u, 0ul, true);
+        simdgroup_load(ma0, &As[sg_r][kk], NB_PITCH);
+        simdgroup_load(ma1, &As[sg_r + 8u][kk], NB_PITCH);
+        simdgroup_load(mb0, &Bs[sg_c][kk], NB_PITCH, 0ul, true);
+        simdgroup_load(mb1, &Bs[sg_c + 8u][kk], NB_PITCH, 0ul, true);
         simdgroup_multiply_accumulate(c00, ma0, mb0, c00);
         simdgroup_multiply_accumulate(c01, ma0, mb1, c01);
         simdgroup_multiply_accumulate(c10, ma1, mb0, c10);
@@ -74,7 +82,7 @@ static inline void nb_mma_step(
 }
 
 static inline void nb_epilogue(
-    threadgroup float (&As)[32][36],
+    threadgroup float (&As)[NB_TILE][NB_PITCH],
     simdgroup_float8x8 c00,
     simdgroup_float8x8 c01,
     simdgroup_float8x8 c10,
@@ -90,10 +98,10 @@ static inline void nb_epilogue(
     uint o_fmt
 ) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_store(c00, &As[sg_r][sg_c], 36u);
-    simdgroup_store(c01, &As[sg_r][sg_c + 8u], 36u);
-    simdgroup_store(c10, &As[sg_r + 8u][sg_c], 36u);
-    simdgroup_store(c11, &As[sg_r + 8u][sg_c + 8u], 36u);
+    simdgroup_store(c00, &As[sg_r][sg_c], NB_PITCH);
+    simdgroup_store(c01, &As[sg_r][sg_c + 8u], NB_PITCH);
+    simdgroup_store(c10, &As[sg_r + 8u][sg_c], NB_PITCH);
+    simdgroup_store(c11, &As[sg_r + 8u][sg_c + 8u], NB_PITCH);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint r_base = tid >> 2;
     uint c_base = (tid & 3u) * 8u;
@@ -111,8 +119,8 @@ static inline void nb_epilogue(
 
 template<bool ALIGNED>
 static inline void nb_mma_run(
-    threadgroup float (&As)[32][36],
-    threadgroup float (&Bs)[32][36],
+    threadgroup float (&As)[NB_TILE][NB_PITCH],
+    threadgroup float (&Bs)[NB_TILE][NB_PITCH],
     device const uchar* x,
     device const uint* ids,
     device const uchar* w,
@@ -130,11 +138,11 @@ static inline void nb_mma_run(
     uint w_fmt = (flags >> 2) & 3u;
     uint o_fmt = (flags >> 4) & 3u;
 
-    uint col0 = tgid.x * 32u;
-    uint row0 = tgid.y * 32u;
+    uint col0 = tgid.x * NB_TILE;
+    uint row0 = tgid.y * NB_TILE;
     uint sg_r = (sg_id >> 1) * 16u;
     uint sg_c = (sg_id & 1u) * 16u;
-    uint k_total = 9u * cin;
+    uint k_total = NB_TAPS * cin;
 
     simdgroup_float8x8 c00 = simdgroup_float8x8(0.0f);
     simdgroup_float8x8 c01 = simdgroup_float8x8(0.0f);
@@ -155,11 +163,11 @@ static inline void nb_mma_run(
     ulong w_row1 = ulong(co1) * ulong(k_total);
 
     if (ALIGNED) {
-        for (uint t = 0u; t < 9u; ++t) {
-            uint id0 = (row_a0 < total_rows) ? ids[ulong(p0) * 9ul + ulong(t)] : pixels;
-            uint id1 = (row_a1 < total_rows) ? ids[ulong(p1) * 9ul + ulong(t)] : pixels;
+        for (uint t = 0u; t < NB_TAPS; ++t) {
+            uint id0 = (row_a0 < total_rows) ? ids[ulong(p0) * ulong(NB_TAPS) + ulong(t)] : pixels;
+            uint id1 = (row_a1 < total_rows) ? ids[ulong(p1) * ulong(NB_TAPS) + ulong(t)] : pixels;
             ulong tap_off = ulong(t) * ulong(cin);
-            for (uint c0 = 0u; c0 < cin; c0 += 32u) {
+            for (uint c0 = 0u; c0 < cin; c0 += NB_TILE) {
                 ulong c_idx = ulong(c0 + ld_k);
                 float4 va0 = (id0 < pixels)
                     ? nb_load4_f32(x, first0 + ulong(id0) * ulong(cin) + c_idx, x_fmt)
@@ -183,7 +191,7 @@ static inline void nb_mma_run(
             }
         }
     } else {
-        for (uint k0 = 0u; k0 < k_total; k0 += 32u) {
+        for (uint k0 = 0u; k0 < k_total; k0 += NB_TILE) {
             for (uint j = 0u; j < 4u; ++j) {
                 uint k = k0 + ld_k + j;
                 float va0 = 0.0f;
@@ -194,13 +202,13 @@ static inline void nb_mma_run(
                     uint t = k / cin;
                     uint c = k - t * cin;
                     if (row_a0 < total_rows) {
-                        uint id0 = ids[ulong(p0) * 9ul + ulong(t)];
+                        uint id0 = ids[ulong(p0) * ulong(NB_TAPS) + ulong(t)];
                         if (id0 < pixels) {
                             va0 = nb_load_f32(x, first0 + ulong(id0) * ulong(cin) + ulong(c), x_fmt);
                         }
                     }
                     if (row_a1 < total_rows) {
-                        uint id1 = ids[ulong(p1) * 9ul + ulong(t)];
+                        uint id1 = ids[ulong(p1) * ulong(NB_TAPS) + ulong(t)];
                         if (id1 < pixels) {
                             va1 = nb_load_f32(x, first1 + ulong(id1) * ulong(cin) + ulong(c), x_fmt);
                         }
@@ -233,8 +241,8 @@ kernel void nb_mma_aligned(
     constant uint& flags [[buffer(8)]], uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint sg_id [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float As[32][36];
-    threadgroup float Bs[32][36];
+    threadgroup float As[NB_TILE][NB_PITCH];
+    threadgroup float Bs[NB_TILE][NB_PITCH];
     nb_mma_run<true>(As, Bs, x, ids, w, out, total_rows, pixels, cin, cout, flags, tgid, tid, sg_id);
 }
 
@@ -247,7 +255,7 @@ kernel void nb_mma_general(
     constant uint& flags [[buffer(8)]], uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint sg_id [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float As[32][36];
-    threadgroup float Bs[32][36];
+    threadgroup float As[NB_TILE][NB_PITCH];
+    threadgroup float Bs[NB_TILE][NB_PITCH];
     nb_mma_run<false>(As, Bs, x, ids, w, out, total_rows, pixels, cin, cout, flags, tgid, tid, sg_id);
 }

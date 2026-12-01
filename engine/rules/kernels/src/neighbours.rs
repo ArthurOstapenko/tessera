@@ -1,9 +1,11 @@
 //! A 3x3 convolution: gathered neighbours and a matmul, fused.
 
 use tessera_codegen::prelude::*;
-use tessera_graph::Op;
+use tessera_graph::{Op, Order};
+use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::module::Target;
 use tessera_lower::sites::Near;
-use tessera_lower::{Draft, Kernel, Load, T, Term, Tree};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Step, T, Term, Tree};
 
 /// Pixels a 3x3 kernel reads.
 const TAPS: u32 = 9;
@@ -91,3 +93,183 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 tessera_lower::rule!("neighbours", propose);
+
+tessera_lower::kernel_base! {
+    abstract {
+        name: &'static str,
+        // The text's code for a form, with fp8 or without.
+        code: fn(&dyn Stored, bool) -> Option<usize>,
+        // Entries: channels in whole tiles, then any count.
+        entries: [&'static str; 2],
+    }
+    concrete {
+        taps: NB_TAPS = TAPS as usize;
+        // Rows, columns and depth of one tile step.
+        tile: NB_TILE = 32;
+        // The row pitch of both operand tiles.
+        pitch: NB_PITCH = 36;
+    }
+}
+
+/// Launch shapes and loads read each value.
+const fn required(_: &Port) -> &'static [&'static str] {
+    &["taps", "tile", "pitch"]
+}
+
+/// Four lane groups load and multiply one tile.
+const THREADS: usize = 128;
+const TILE: usize = tessera_lower::module::at(&DEFINES, "tile");
+const PITCH: usize = tessera_lower::module::at(&DEFINES, "pitch");
+
+/// The text's value of the define at `slot`.
+fn read(tune: Tune, slot: usize) -> usize {
+    tune.0[slot].expect("the text reads each define")
+}
+
+/// Tiled 3x3 convolution in one backend's file.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = self.port.name,
+    order = Order::PerConfig,
+    sizes = [self.rows, self.pixels, self.cin, self.cout],
+    work = self.rows * self.cout * TAPS as usize * self.cin,
+    needs = self.port.module.needs(self.group_bytes(), THREADS),
+    accepts = ported_accepts,
+    emits = ported_emits,
+    source = self.port.source(self.tune, self.entry()),
+    launches = ported_launches,
+    load = ported_load,
+    unproven,
+)]
+struct Ported {
+    port: &'static Port,
+    tune: Tune,
+    rows: usize,
+    pixels: usize,
+    cin: usize,
+    cout: usize,
+    x_form: &'static dyn Stored,
+    w_form: &'static dyn Stored,
+    out_form: &'static dyn Stored,
+}
+
+impl Ported {
+    fn tile(&self) -> usize {
+        read(self.tune, TILE)
+    }
+
+    /// Two operand tiles of floats.
+    fn group_bytes(&self) -> usize {
+        2 * self.tile() * read(self.tune, PITCH) * 4
+    }
+
+    fn entry(&self) -> &'static str {
+        let whole = self.cin.is_multiple_of(self.tile());
+        self.port.entries[usize::from(!whole)]
+    }
+
+    /// Groups across the channels and down the rows.
+    fn grid(&self) -> (usize, usize) {
+        let tile = self.tile();
+        (self.cout.div_ceil(tile), self.rows.div_ceil(tile))
+    }
+}
+
+fn ported_accepts(k: &Ported, input: usize, form: &dyn Stored) -> bool {
+    if input == 0 {
+        form.name() == k.x_form.name()
+    } else if input == 2 {
+        form.name() == k.w_form.name()
+    } else {
+        !form.narrow()
+    }
+}
+
+fn ported_emits(k: &Ported, form: &dyn Stored) -> bool {
+    form.name() == k.out_form.name()
+}
+
+fn ported_load(k: &Ported, _: usize) -> Option<Load> {
+    let (across, down) = k.grid();
+    let k_total = TAPS as usize * k.cin;
+    let x_bytes = k.x_form.bytes(k.rows * k.cin) as f64;
+    let w_bytes = k.w_form.bytes(k.cout * k_total) as f64;
+    let out_bytes = k.out_form.bytes(k.rows * k.cout) as f64;
+    Some(Load {
+        threads: across * down * THREADS,
+        group: THREADS,
+        trips: k_total.div_ceil(k.tile()) as f64,
+        reads: vec![x_bytes, w_bytes],
+        written: out_bytes,
+        flight: 512.0,
+        group_bytes: k.group_bytes() as f64,
+        ..Load::default()
+    })
+}
+
+fn ported_launches(k: &Ported, step: &Step) -> Vec<Launch> {
+    let code = k.port.code;
+    let x_fmt = code(k.x_form, false).expect("verified x_form");
+    let w_fmt = code(k.w_form, true).expect("verified w_form");
+    let o_fmt = code(k.out_form, false).expect("verified out_form");
+    let flags = x_fmt | (w_fmt << 2) | (o_fmt << 4);
+    let (across, down) = k.grid();
+    let shape = Shape::Grid {
+        across,
+        down,
+        threads: THREADS,
+    };
+    let args = vec![
+        step.read(0),
+        step.read(1),
+        step.read(2),
+        step.out(),
+        Arg::count(k.rows),
+        Arg::count(k.pixels),
+        Arg::count(k.cin),
+        Arg::count(k.cout),
+        Arg::count(flags),
+    ];
+    vec![Launch { args, shape }]
+}
+
+/// Drafts `port`'s tiled convolution at `at`.
+pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+    let node = tree.node(at);
+    if node.term != Term::Op(Op::Matmul) {
+        return None;
+    }
+    let (flat, w) = (node.args[0], node.args[1]);
+    let near: Near = tree.site(flat)?;
+    if near.taps != TAPS as usize || near.cin == 0 || near.pixels == 0 {
+        return None;
+    }
+    let x_form = plain(tree.node(near.src).form);
+    let w_form = plain(tree.node(w).form);
+    let out_form = writable(node.form);
+    (port.code)(x_form, false)?;
+    (port.code)(w_form, true)?;
+    (port.code)(out_form, false)?;
+    let len = tree.elements(at);
+    let rows = tree.elements(near.src) / near.cin;
+    let cout = len / rows.max(1);
+    if rows == 0 || cout == 0 {
+        return None;
+    }
+    let target = Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
+    let k = Ported {
+        port,
+        tune: port.tune(&tree.knobs, &target),
+        rows,
+        pixels: near.pixels,
+        cin: near.cin,
+        cout,
+        x_form,
+        w_form,
+        out_form,
+    };
+    Some(Ok(vec![Draft::new(k, [near.src, near.ids, w], len)]))
+}

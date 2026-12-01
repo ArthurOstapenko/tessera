@@ -396,12 +396,15 @@ pub(crate) fn matches(pattern: &str, name: &str) -> bool {
     rest.is_empty()
 }
 
-/// Metal includes and the shared e4m3 decode table.
-pub const METAL_PRELUDE: &str = r#"#include <metal_stdlib>
+/// The includes a Metal text with the table starts with.
+pub const METAL_HEAD: &str = "#include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
-constant float FP8_LUT[256] = {
+";
+
+/// The e4m3 decode table, in Metal.
+pub const E4M3_TABLE: &str = r#"constant float FP8_LUT[256] = {
     0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
     0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
     0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
@@ -448,13 +451,14 @@ pub fn metal_code(form: &dyn Load, fp8: bool) -> Option<usize> {
     }
 }
 
-/// The shared Metal prelude, then `body`.
+/// The Metal includes and the e4m3 table, then `body`.
 #[macro_export]
 macro_rules! metal_source {
     ($body:expr) => {{
         static TEXT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
         *TEXT.get_or_init(|| {
-            Box::leak(format!("{}{}", $crate::form::METAL_PRELUDE, $body).into_boxed_str())
+            let (head, table) = ($crate::form::METAL_HEAD, $crate::form::E4M3_TABLE);
+            Box::leak(format!("{head}{table}{}", $body).into_boxed_str())
         })
     }};
 }

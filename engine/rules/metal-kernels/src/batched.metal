@@ -3,14 +3,6 @@
 
 using namespace metal;
 
-constant uint BM_THREADS = 128u;
-constant uint BM_STEP = 128u;
-constant uint BM_TM = 32u;
-constant uint BM_TN = 32u;
-constant uint BM_TK = 16u;
-constant uint BM_AS = 20u;
-constant uint BM_BS = 36u;
-
 // Accumulates 128 floats across NC columns and MT rows.
 template <uint MT, uint NC>
 static inline void bm_step(
@@ -69,7 +61,7 @@ static inline void bm_dec_body(
     if (b >= batches) return;
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
-    uint col0 = (tg.x * 4u + sg) * NC;
+    uint col0 = (tg.x * BM_WARPS + sg) * NC;
     uint r0 = ty * MT;
     if (col0 >= n || r0 >= m) return;
 
@@ -136,14 +128,14 @@ static inline void bm_dec_body(
         bm_dec_body<MT, NC>(x, w, out, m, n, k, x_div, batches, tg, tid); \
     }
 
-BM_DEC_ENTRY(bm_dec_m1, 1u, 2u)
-BM_DEC_ENTRY(bm_dec_m2, 2u, 4u)
-BM_DEC_ENTRY(bm_dec_m3, 3u, 4u)
-BM_DEC_ENTRY(bm_dec_m4, 4u, 4u)
-BM_DEC_ENTRY(bm_dec_m5, 5u, 2u)
-BM_DEC_ENTRY(bm_dec_m6, 6u, 2u)
-BM_DEC_ENTRY(bm_dec_m7, 7u, 2u)
-BM_DEC_ENTRY(bm_dec_m8, 8u, 2u)
+BM_DEC_ENTRY(bm_dec_m1, 1u, BM_COLS)
+BM_DEC_ENTRY(bm_dec_m2, 2u, BM_COLS_MID)
+BM_DEC_ENTRY(bm_dec_m3, 3u, BM_COLS_MID)
+BM_DEC_ENTRY(bm_dec_m4, 4u, BM_COLS_MID)
+BM_DEC_ENTRY(bm_dec_m5, 5u, BM_COLS)
+BM_DEC_ENTRY(bm_dec_m6, 6u, BM_COLS)
+BM_DEC_ENTRY(bm_dec_m7, 7u, BM_COLS)
+BM_DEC_ENTRY(bm_dec_m8, 8u, BM_COLS)
 
 // Batched 32x32 simdgroup_float8x8 tiled matmul for prefill.
 kernel void bm_mma_f32(
@@ -157,15 +149,15 @@ kernel void bm_mma_f32(
     constant uint &batches [[buffer(7)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-    uint rtiles = (m + BM_TM - 1u) / BM_TM;
+    uint rtiles = (m + BM_TILE - 1u) / BM_TILE;
     uint b = tg.y / rtiles;
     uint ty = tg.y - b * rtiles;
     if (b >= batches) return;
-    uint r0 = ty * BM_TM;
-    uint c0 = tg.x * BM_TN;
+    uint r0 = ty * BM_TILE;
+    uint c0 = tg.x * BM_TILE;
     if (r0 >= m || c0 >= n) return;
 
-    threadgroup float as[BM_TM][BM_AS];
+    threadgroup float as[BM_TILE][BM_AS];
     threadgroup float bs[BM_TK][BM_BS];
 
     uint sg = tid >> 5u;
@@ -254,21 +246,21 @@ kernel void bm_mma_f32(
     }
 
     device float *obase = out + ulong(b) * ulong(m) * ulong(n);
-    if (r0 + BM_TM <= m && c0 + BM_TN <= n) {
+    if (r0 + BM_TILE <= m && c0 + BM_TILE <= n) {
         simdgroup_store(acc[0][0], obase + ulong(r0 + sr) * ulong(n) + ulong(c0 + sc), n);
         simdgroup_store(acc[0][1], obase + ulong(r0 + sr) * ulong(n) + ulong(c0 + sc + 8u), n);
         simdgroup_store(acc[1][0], obase + ulong(r0 + sr + 8u) * ulong(n) + ulong(c0 + sc), n);
         simdgroup_store(acc[1][1], obase + ulong(r0 + sr + 8u) * ulong(n) + ulong(c0 + sc + 8u), n);
     } else {
-        threadgroup float cs[BM_TM][BM_TN];
-        simdgroup_store(acc[0][0], &cs[sr][sc], BM_TN);
-        simdgroup_store(acc[0][1], &cs[sr][sc + 8u], BM_TN);
-        simdgroup_store(acc[1][0], &cs[sr + 8u][sc], BM_TN);
-        simdgroup_store(acc[1][1], &cs[sr + 8u][sc + 8u], BM_TN);
+        threadgroup float cs[BM_TILE][BM_TILE];
+        simdgroup_store(acc[0][0], &cs[sr][sc], BM_TILE);
+        simdgroup_store(acc[0][1], &cs[sr][sc + 8u], BM_TILE);
+        simdgroup_store(acc[1][0], &cs[sr + 8u][sc], BM_TILE);
+        simdgroup_store(acc[1][1], &cs[sr + 8u][sc + 8u], BM_TILE);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < BM_TM * BM_TN; i += BM_THREADS) {
-            uint r = i / BM_TN;
-            uint c = i % BM_TN;
+        for (uint i = tid; i < BM_TILE * BM_TILE; i += BM_THREADS) {
+            uint r = i / BM_TILE;
+            uint c = i % BM_TILE;
             if (r0 + r < m && c0 + c < n) {
                 obase[ulong(r0 + r) * ulong(n) + ulong(c0 + c)] = cs[r][c];
             }

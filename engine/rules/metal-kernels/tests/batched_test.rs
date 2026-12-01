@@ -6,7 +6,8 @@ use tessera_metal_kernels as _;
 use tessera_graph::DimName::{Heads, Hidden, Rows};
 use tessera_graph::{DType, Dim, DimName, EntryKind, Role, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::{Device, lower};
+use tessera_lower::module::module;
+use tessera_lower::{Backend, Device, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -61,8 +62,16 @@ fn batched_metal_matches_cpu() {
             (0..batches * n * k).map(|_| draws.draw()).collect(),
         );
         let want = run(&g, &[], 0, &[x.clone(), w.clone()]).unwrap();
-        for settings in runs() {
-            let dev = Device::guess(&settings);
+        let file = module("kernels/batched", Backend::Metal).unwrap();
+        let tunes = file.sweep();
+        for (settings, tune) in runs()
+            .iter()
+            .flat_map(|s| tunes.iter().map(move |t| (s, t)))
+        {
+            let mut dev = Device::guess(settings);
+            for knob in tune {
+                dev.knobs.parse(knob).unwrap();
+            }
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
             let kname = plan.steps[0].kernel.name();
             if settings.gpu().is_some() {
@@ -73,12 +82,13 @@ fn batched_metal_matches_cpu() {
                 };
                 assert_eq!(kname, want_name, "r={rows} k={k} picked {kname}");
             }
-            let mut runner = open(plan, &settings).unwrap();
+            let mut runner = open(plan, settings).unwrap();
             let got = runner.run(&[x.view(), w.view()]).unwrap().remove(0);
             let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
             let scale = want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
             let off = max_abs_diff(got, want) / scale;
-            assert!(off < 1e-4, "b={batches} r={rows} n={n} k={k}: off {off:e}");
+            let case = format!("{tune:?} b={batches} r={rows} n={n} k={k}");
+            assert!(off < 1e-4, "{case}: off {off:e}");
         }
     }
 }
