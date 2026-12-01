@@ -107,6 +107,7 @@ jobs:
       review: ${{ steps.gate.outputs.review }}
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/stickler-cache
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
@@ -156,6 +157,7 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/stickler-cache
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
@@ -342,6 +344,7 @@ jobs:
         with:
           ref: ${{ env.HEAD }}
           fetch-depth: 0
+      - uses: ./.github/actions/stickler-cache
       # The model revision lives in stickler, so its version keys the cache.
       - id: pin
         run: echo "stickler=$(sed -n 's/^stickler\.version = "\(.*\)"$/\1/p' lint.toml)" >> "$GITHUB_OUTPUT"
@@ -421,6 +424,8 @@ jobs:
         with:
           ref: ${{ env.HEAD || github.sha }}
           fetch-depth: ${{ env.PULL == 'true' && '0' || '1' }}
+      - if: env.PULL == 'true' || env.FILL == 'true'
+        uses: ./.github/actions/stickler-cache
       # The pipeline revision lives in stickler, so its version keys the cache.
       - if: env.PULL == 'true' || env.FILL == 'true'
         id: pin
@@ -471,6 +476,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.HEAD }}
+      - uses: ./.github/actions/stickler-cache
       - uses: actions/download-artifact@v4
         with:
           pattern: checks-*
