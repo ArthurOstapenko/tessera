@@ -65,6 +65,26 @@ fn rocm_small_needs(tile: usize) -> Needs {
     )
 }
 
+/// 32-bit registers in one SM, sm_50 through sm_12x.
+const SM_REGISTERS: usize = 64 * 1024;
+
+/// The fewest resident threads of any SM from sm_80 on.
+const SM_THREADS: usize = 1536;
+
+/// The fewest shared bytes of any SM from sm_80 on.
+const SM_SHARED: usize = 100 * 1024;
+
+/// Registers per thread `dtr_gen1` holds without spills.
+const GEN1_REGISTERS: usize = 80;
+
+/// Groups of `dtr_gen1` one SM keeps resident.
+fn gen1_groups() -> usize {
+    let by_registers = SM_REGISTERS / (THREADS * GEN1_REGISTERS);
+    by_registers
+        .min(SM_THREADS / THREADS)
+        .min(SM_SHARED / DTR_SMEM)
+}
+
 fn dtr_source(t: &TrellisMma) -> Source {
     let entry = dtr_entry(t);
     let def = match entry {
@@ -73,9 +93,10 @@ fn dtr_source(t: &TrellisMma) -> Source {
         "dtr_k4_t4s" | "dtr_k4_t4" => "DTR_T4_BLK",
         _ => "DTR_GEN_BLK",
     };
+    let fit = (entry == "dtr_gen1").then(gen1_groups);
     let mut defs = Vec::new();
-    if let Some(v) = t.min_blocks {
-        defs.push((def, v as usize));
+    if let Some(v) = t.min_blocks.map(|v| v as usize).or(fit) {
+        defs.push((def, v));
     }
     defs.push(("MMA_ONLY_KIND", 1));
     if is_k2_form(t.bits, t.book) {

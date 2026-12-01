@@ -185,8 +185,8 @@ static __device__ __forceinline__ void mma_tile(
                                   sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
             }
         }
-        trellis::blk_stream_k2<K2, BOOK, NT, true>(gb, sG, c0, nb, blk_per, tid, j, lane, aligned,
-                                                   wm, nw, sm.k.wtiles, sm.k.btab + (lane << 1u),
+        trellis::blk_stream_k2<K2, BOOK, NT, true>(gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw,
+                                                   sm.k.wtiles, sm.k.btab + (lane << 1u),
                                                    nb * 512u, acc);
     }
     scale_acc<BOOK, NT>(acc);
@@ -387,8 +387,8 @@ static __device__ __forceinline__ void ptr_body(
             if constexpr (TURNED) trellis::load4(sur + col, sc);
             stage_row<TURNED>(xr + col, sc, sm.k.btab + j * 512u, 0u, lane);
         }
-        trellis::blk_stream_k2<K2, BOOK, 1u, true>(gb, sG, c0, nb, blk_per, tid, j, lane, aligned,
-                                                   wm, nw, sm.k.wtiles, sm.k.btab + (lane << 1u),
+        trellis::blk_stream_k2<K2, BOOK, 1u, true>(gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw,
+                                                   sm.k.wtiles, sm.k.btab + (lane << 1u),
                                                    nb * 512u, acc);
     }
     scale_acc<BOOK, 1u>(acc);
