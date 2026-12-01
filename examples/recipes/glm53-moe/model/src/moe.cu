@@ -127,7 +127,7 @@ extern "C" __global__ __launch_bounds__(256, ROUTE_MIN_BLOCKS) void glm53_route(
   __shared__ RouteSmem sm;
   float* scores = plan_out + SCORES_OFF;
   u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-  bool use_gemv = rows <= 8u && bf16 && (experts & 1u) == 0u && (hidden & 7u) == 0u;
+  bool use_gemv = rows <= ROUTE_GEMV_MAX_ROWS && bf16 && (experts & 1u) == 0u && (hidden & 7u) == 0u;
   bool use_pf_bf = rows >= 64u && bf16 && experts == 256u && picks == PICKS && (hidden & 63u) == 0u;
   bool use_pf = !use_pf_bf && rows >= 64u && (experts & 63u) == 0u && (hidden & 31u) == 0u;
   bool use_tc = !use_gemv && !use_pf_bf && !use_pf && rows > 1u && (experts & 15u) == 0u && (hidden & 255u) == 0u;
@@ -208,7 +208,7 @@ extern "C" __global__ __launch_bounds__(256, ROUTE_TC_BF16_MIN_BLOCKS) void glm5
 }
 
 // Parallel L2-cached top-8 routing and plan build from split-K scores.
-extern "C" __global__ __launch_bounds__(256, 4) void glm53_route_pick(
+extern "C" __global__ __launch_bounds__(256, ROUTE_PICK_MIN_BLOCKS) void glm53_route_pick(
     const float* scores, const float* bias, float* plan_out,
     u32 rows, u32 experts, u32 picks, u32 first, u32 count, u32 rks) {
   __shared__ MidPlanSmem sm;
@@ -228,7 +228,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void glm53_route_pick(
                rks, false, true);
 }
 
-struct alignas(16) Fc1Smem { u32 btab[4u * MX8_TILE], wtiles[2][2048]; };
+struct alignas(16) Fc1Smem { u32 btab[FC1_CHUNK * MX8_TILE], wtiles[2][2048]; };
 struct alignas(16) Fc2Smem { u32 btab[MX8_TILE], wtiles[2][2048]; };
 
 static __device__ __forceinline__ u32 tok_at(uint4 t, u32 r) {
@@ -337,7 +337,7 @@ template <u32 K, u32 BOOK, typename TokFn>
 static __device__ __forceinline__ void fc1_stream(
     const float* x, const float* su, const float* signs, bytes wbytes, u32 (*wtiles)[2048], u32* btab,
     u32 m, u32 c, u32 blk0, u32 nblk, u32 hidden, u32 n, TokFn get_tok, float acc[1][4]) {
-  constexpr u32 TB = 32u * K, CHUNK = 4u;
+  constexpr u32 TB = 32u * K, CHUNK = FC1_CHUNK;
   u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u;
   Mat W = matrix(wbytes);
   u64 sG = (W.input_side ? u64(W.out >> 1u) : 64ull) * u64(TB);
@@ -350,7 +350,7 @@ static __device__ __forceinline__ void fc1_stream(
   for (u32 c0 = 0u; c0 < nblk; c0 += CHUNK) {
     u32 nb = min(CHUNK, nblk - c0);
     if (c0 > 0u) prim::block_sync();
-    u32 wpb = (nb <= 2u) ? (8u / nb) : 2u;
+    u32 wpb = (nb <= 1u) ? 8u : (nb <= 2u) ? 4u : (nb <= 4u) ? 2u : 1u;
     u32 b = j / wpb, r_base = j - b * wpb;
     if (b < nb && r_base < n) {
       u32 at = ((blk0 + c0 + b) << 7u) + (lane << 2u);
@@ -461,7 +461,7 @@ static __device__ __forceinline__ void swiglu_from_gpart(
 }
 
 // Reduces fc1 partials and packs bfrag tiles for fc2_pf.
-extern "C" __global__ void glm53_swiglu_pack(
+extern "C" __global__ PACK_BOUNDS void glm53_swiglu_pack(
     const float* plan_in, const float* gpart, const float* gate_sv, const float* up_sv,
     const float* down_su, const float* shared_gate_sv, const float* shared_up_sv,
     const float* shared_down_su, float* act_out, u32 rows, u32 ffn, u32 shared_ffn, u32 ks1) {

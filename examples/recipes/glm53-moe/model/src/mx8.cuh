@@ -21,6 +21,12 @@ namespace trellis = tessera::trellis;
 #ifndef ROUTE_TC_BF16_MIN_BLOCKS
 #define ROUTE_TC_BF16_MIN_BLOCKS 4
 #endif
+#ifndef ROUTE_PICK_MIN_BLOCKS
+#define ROUTE_PICK_MIN_BLOCKS 4
+#endif
+#ifndef FC1_CHUNK
+#define FC1_CHUNK 4u
+#endif
 #ifndef FC1_MIN_BLOCKS
 #define FC1_MIN_BLOCKS 4
 #endif
@@ -48,13 +54,24 @@ namespace trellis = tessera::trellis;
 #define FC2_PF_MIN_BLOCKS 3
 #endif
 #endif
+#ifdef PACK_MIN_BLOCKS
+#define PACK_BOUNDS __launch_bounds__(256, PACK_MIN_BLOCKS)
+#else
+#define PACK_BOUNDS
+#endif
+#ifndef FINISH_MAX_THREADS
+#define FINISH_MAX_THREADS 288
+#endif
 #ifdef FINISH_MIN_BLOCKS
-#define FINISH_BOUNDS __launch_bounds__(256, FINISH_MIN_BLOCKS)
+#define FINISH_BOUNDS __launch_bounds__(FINISH_MAX_THREADS, FINISH_MIN_BLOCKS)
 #else
 #define FINISH_BOUNDS
 #endif
 #ifndef ROUTE_PF64_MIN_ROWS
 #define ROUTE_PF64_MIN_ROWS 512u
+#endif
+#ifndef ROUTE_GEMV_MAX_ROWS
+#define ROUTE_GEMV_MAX_ROWS 6u
 #endif
 #ifndef GLM53_SLOT_CAP
 #define GLM53_SLOT_CAP (rows > 16u ? 64u : 8u)
@@ -117,13 +134,23 @@ static __device__ __forceinline__ void pf_cp_wtile(u32* dst, const u8* gb, u32 t
 constexpr u32 PF_OUT_ROWS = (GLM53_PF1_SLOTS == 1u) ? 8u : 32u;
 #if defined(GLM53_K) && GLM53_PF1_SLOTS == 8u
 constexpr u32 PF2_W_U32 = 512u * GLM53_K;
-constexpr u32 PF2_WTILE_BUFS = (GLM53_K == 2u) ? 2u : 1u;
-constexpr u32 PF2_K4_BBUFS = (GLM53_K == 3u) ? 1u : 2u;
+#ifndef PF2_WTILE_BUFS_DEF
+#define PF2_WTILE_BUFS_DEF ((GLM53_K == 2u) ? 2u : 1u)
+#endif
+#ifndef PF2_K4_BBUFS_DEF
+#define PF2_K4_BBUFS_DEF ((GLM53_K == 3u) ? 1u : 2u)
+#endif
 #else
 constexpr u32 PF2_W_U32 = 2048u;
-constexpr u32 PF2_WTILE_BUFS = (GLM53_PF1_SLOTS <= 4u) ? 2u : 1u;
-constexpr u32 PF2_K4_BBUFS = 2u;
+#ifndef PF2_WTILE_BUFS_DEF
+#define PF2_WTILE_BUFS_DEF ((GLM53_PF1_SLOTS <= 4u) ? 2u : 1u)
 #endif
+#ifndef PF2_K4_BBUFS_DEF
+#define PF2_K4_BBUFS_DEF 2u
+#endif
+#endif
+constexpr u32 PF2_WTILE_BUFS = PF2_WTILE_BUFS_DEF;
+constexpr u32 PF2_K4_BBUFS = PF2_K4_BBUFS_DEF;
 union alignas(16) Pf1Smem { struct { u32 btab[2][GLM53_PF1_SLOTS * MX8_TILE], wtiles[2][2048]; } k; float out[PF_OUT_ROWS][PF_OUT_STRIDE]; };
 struct alignas(16) Pf1TurnSmem { u32 btab_g[8u * MX8_TILE], btab_u[8u * MX8_TILE]; };
 union alignas(16) Pf2Smem {
