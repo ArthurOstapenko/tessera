@@ -110,6 +110,8 @@ struct Env {
     kernels: Option<PathBuf>,
     /// Compiled image cache directory, or `off`.
     kernel_cache: Option<String>,
+    /// Prebuilt portable kernel pack directory, or `off`.
+    kernel_pack: Option<String>,
     /// Extra NVRTC or hiprtc flags, whitespace separated.
     nvrtc: Option<String>,
     dump_sites: Option<PathBuf>,
@@ -266,6 +268,11 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         Some(path) => Some(PathBuf::from(path)),
         None => cache("kernels"),
     };
+    let kernel_pack = match env.kernel_pack.as_deref() {
+        Some("off") => None,
+        Some(path) => Some(PathBuf::from(path)),
+        None => cache("kernel-pack"),
+    };
     let nvrtc = env
         .nvrtc
         .as_deref()
@@ -311,6 +318,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         asks,
         kernels: env.kernels,
         kernel_cache,
+        kernel_pack,
         toolkit_homes,
         nvrtc,
         dump_sites: env.dump_sites,

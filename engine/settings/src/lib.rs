@@ -242,6 +242,8 @@ pub struct Settings {
     pub kernels: Option<PathBuf>,
     /// Directory for cached PTX and HSACO images.
     pub kernel_cache: Option<PathBuf>,
+    /// Read-only directory of prebuilt portable kernel images.
+    pub kernel_pack: Option<PathBuf>,
     /// Toolkit folders set by variable, as `(name, path)`.
     pub toolkit_homes: Vec<(String, PathBuf)>,
     /// Extra flags passed to NVRTC or hiprtc.
@@ -284,6 +286,7 @@ impl Default for Settings {
             asks: None,
             kernels: None,
             kernel_cache: None,
+            kernel_pack: None,
             toolkit_homes: Vec::new(),
             nvrtc: Vec::new(),
             dump_sites: None,

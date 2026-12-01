@@ -9,6 +9,7 @@ fn reads_variables() {
         std::env::set_var("TESSERA_MEMORY", "24G");
         std::env::set_var("TESSERA_READS", "direct");
         std::env::set_var("TESSERA_KERNEL_CACHE", "/tmp/kcache");
+        std::env::set_var("TESSERA_KERNEL_PACK", "/tmp/kpack");
         std::env::set_var("TESSERA_NVRTC", "--maxrregcount=128 -use_fast_math");
         std::env::set_var("TESSERA_DUMP_SITES", "/tmp/sites.jsonl");
         std::env::set_var("TESSERA_ATTIC", "/tmp/attic.sock");
@@ -25,6 +26,7 @@ fn reads_variables() {
         s.kernel_cache,
         Some(std::path::PathBuf::from("/tmp/kcache"))
     );
+    assert_eq!(s.kernel_pack, Some(std::path::PathBuf::from("/tmp/kpack")));
     assert_eq!(s.nvrtc, vec!["--maxrregcount=128", "-use_fast_math"]);
     assert_eq!(
         s.dump_sites,
