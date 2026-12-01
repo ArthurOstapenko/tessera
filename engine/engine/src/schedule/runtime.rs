@@ -58,8 +58,8 @@ impl Batch<'_> {
     }
 
     /// `pages` grown by `kv:grow_percent`, doubled by default.
-    pub(super) fn grown(&self, pages: usize) -> usize {
+    pub(super) fn grow_percent(&self) -> usize {
         let percent = self.engine.knob("kv", "grow_percent", self.decoding());
-        pages * percent.unwrap_or(200) / 100
+        percent.unwrap_or(200)
     }
 }

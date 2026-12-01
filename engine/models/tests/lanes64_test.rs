@@ -248,9 +248,9 @@ macro_rules! wide_host {
 
 wide_host! {
     wide_glm53: "glm53" => ["hadamard", "indexer_warp", "lane_add3_norm", "lane_add3_norm_save", "lane_add_norm_save", "lane_center", "lane_layer_bias", "lane_norm", "lanes", "listed_attend", "mla_kv_scatter", "stacked_lanes", "tiled_64x64"];
-    wide_qwen3: "qwen3" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lanes", "listed_attend", "tiled_64x64"];
+    wide_qwen3: "qwen3" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lanes", "listed_attend", "norm_rope", "tiled_64x64"];
     wide_granite: "granite" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lane_softmax", "lanes", "listed_attend", "tiled_64x64"];
     wide_inkling2: "inkling2" => ["l2_clip_scatter", "lane_add_norm", "lane_add_rms", "lane_add_rms_save", "lane_norm", "lane_rms", "lane_softmax", "lanes", "listed_attend", "pair_lane_rms", "rms_scatter", "tiled_64x64"];
     wide_deepseek: "deepseek" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lanes", "listed_attend", "mla_kv_scatter", "stacked_lanes", "tiled_64x64"];
-    wide_gemma4: "gemma4" => ["lane_add_norm_save", "lane_norm", "lane_rms", "lanes", "listed_attend", "rms_scatter", "tiled_64x64"];
+    wide_gemma4: "gemma4" => ["lane_add_norm_save", "lane_norm", "lane_rms", "lanes", "listed_attend", "norm_rope", "rms_scatter", "tiled_64x64"];
 }

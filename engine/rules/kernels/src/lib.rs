@@ -20,7 +20,7 @@ pub mod mean;
 pub mod neighbours;
 mod norm;
 mod radix;
-mod rope;
+pub mod rope;
 pub mod route;
 mod softmax;
 mod softmax_lanes;

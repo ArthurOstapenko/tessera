@@ -561,20 +561,36 @@ pub fn faults() -> Vec<String> {
     out
 }
 
+/// Paths under `dir`, below `at`, of each kernel text.
+fn texts(dir: &Path, at: &str, out: &mut Vec<String>) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let name = format!("{at}{}", entry.file_name().to_string_lossy());
+        if entry.path().is_dir() {
+            texts(&entry.path(), &format!("{name}/"), out);
+        } else if [".cu", ".cuh", ".metal"].iter().any(|e| name.ends_with(e)) {
+            out.push(name);
+        }
+    }
+}
+
 /// Kernel files in `rules/<crate>/src` that nothing linked names.
 pub fn orphans(rules: &Path, crates: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     for krate in crates {
-        let Ok(dir) = std::fs::read_dir(rules.join(krate).join("src")) else {
+        let src = rules.join(krate).join("src");
+        if !src.is_dir() {
             out.push(format!("{krate}: no src directory"));
             continue;
-        };
-        for entry in dir.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let kernel = [".cu", ".cuh", ".metal"].iter().any(|e| name.ends_with(e));
+        }
+        let mut names = Vec::new();
+        texts(&src, "", &mut names);
+        for name in names {
             let text = MODULES.iter().any(|m| m.krate == *krate && m.file == name);
             let head = HEADERS.iter().any(|h| h.krate == *krate && h.file == name);
-            if kernel && !text && !head {
+            if !text && !head {
                 out.push(format!("{krate}/src/{name}"));
             }
         }

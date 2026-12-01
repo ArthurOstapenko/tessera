@@ -136,6 +136,20 @@ impl Kept {
         true
     }
 
+    /// Current and grown pool sizes that fit `need`.
+    pub fn grow_target(&self, need: usize, max: usize, percent: usize) -> Option<(usize, usize)> {
+        let cur = self.pool_pages();
+        if cur >= max || need <= cur {
+            return None;
+        }
+        Some((cur, (cur * percent / 100).max(need).min(max)))
+    }
+
+    /// Whether an idle pool exceeds `percent` of `min`.
+    pub fn oversized(&self, min: usize, percent: usize) -> bool {
+        min != 0 && self.pool_pages() * 100 > min * percent && self.is_idle()
+    }
+
     /// Pages needed to admit `prompt_len` when pool is short.
     pub fn grow_needed_for_admit(&self, prompt_len: usize) -> Option<usize> {
         if self.laned.is_none() || self.free.is_empty() {

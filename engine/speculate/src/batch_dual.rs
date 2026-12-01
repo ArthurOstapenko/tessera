@@ -13,6 +13,12 @@ use tessera_engine_hooks::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
 use tessera_engine_hooks::{Error, Head, Hooks, Row, TapsBuf, TapsIn, VerifyOut};
 use tessera_lower::Wants;
 
+/// Pool growth, as a percent of its pages.
+const GROW_PERCENT: usize = 200;
+
+/// Idle pool size kept, as a percent of the least.
+const KEEP_PERCENT: usize = 200;
+
 mod dflash;
 mod dual_batch;
 mod interleave;
@@ -76,15 +82,11 @@ impl<'a> BatchMtp<'a> {
     }
 
     pub(crate) fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
-        let Some(kept) = &self.core.kept else {
+        let max = self.max_pool_pages();
+        let grow = |k: &Kept| k.grow_target(min_pages, max, GROW_PERCENT);
+        let Some((cur, target)) = self.core.kept.as_ref().and_then(grow) else {
             return Ok(false);
         };
-        let cur = kept.pool_pages();
-        let max = self.max_pool_pages();
-        if cur >= max || min_pages <= cur {
-            return Ok(false);
-        }
-        let target = (cur * 2).max(min_pages).min(max);
         let got = self.core.target.resize_kv_pool(target)?;
         if self.drafter.lanes().is_some()
             && let Err(e) = self.drafter.resize_kv_pool(got)
@@ -107,11 +109,13 @@ impl<'a> BatchMtp<'a> {
         {
             return;
         }
-        let Some(kept) = &self.core.kept else {
-            return;
-        };
         let min = self.core.target.min_pool_pages();
-        if min == 0 || kept.pool_pages() <= min * 2 || !kept.is_idle() {
+        if !self
+            .core
+            .kept
+            .as_ref()
+            .is_some_and(|k| k.oversized(min, KEEP_PERCENT))
+        {
             return;
         }
         if self.core.target.resize_kv_pool(min).is_ok() {
@@ -137,7 +141,7 @@ impl<'a> BatchMtp<'a> {
                     if cur >= max {
                         return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                     }
-                    let target = (cur * 2).max(cur + extra).min(max);
+                    let target = (cur * GROW_PERCENT / 100).max(cur + extra).min(max);
                     if !self.grow_kv_pool(target)? {
                         return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                     }
