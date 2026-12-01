@@ -415,6 +415,20 @@ impl Engine {
         }
         self.finish_unembed(rows, filled, out_slot, logits_slot)
     }
+
+    /// Routed `(experts, top_k)` for MoE targets, if any.
+    pub fn moe_shape(&self) -> Option<(usize, usize)> {
+        let mut experts = None;
+        let mut top_k = None;
+        for d in &self.graph.dims {
+            if d.name == DimName::Experts {
+                experts = Some(d.size.max() as usize);
+            } else if d.name == DimName::TopK {
+                top_k = Some(d.size.max() as usize);
+            }
+        }
+        Some((experts?, top_k?))
+    }
 }
 
 /// Top-1 softmax log-probability over a row of f32 logits.
@@ -560,16 +574,7 @@ impl Hooks for Engine {
     }
 
     fn moe_shape(&self) -> Option<(usize, usize)> {
-        let mut experts = None;
-        let mut top_k = None;
-        for d in &self.graph.dims {
-            if d.name == DimName::Experts {
-                experts = Some(d.size.max() as usize);
-            } else if d.name == DimName::TopK {
-                top_k = Some(d.size.max() as usize);
-            }
-        }
-        Some((experts?, top_k?))
+        Engine::moe_shape(self)
     }
 
     fn rank(&self) -> Option<u32> {

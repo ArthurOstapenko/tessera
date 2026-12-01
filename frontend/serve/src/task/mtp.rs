@@ -1,8 +1,8 @@
 //! MTP drafting, given `--mtp`. DFlash joins when `--draft` is given.
 
 use super::draft::{
-    ADAPTIVE, DraftLinks, SPEC_LEN, SpecBatch, SpecRun, begin, drive_batch, fine_conf, front,
-    mode_tokens, open_drafter, open_target, serve, spec_len, split_links,
+    ADAPTIVE, DraftLinks, SPEC_LEN, SpecBatch, SpecRun, auto_batch_adaptive, begin, drive_batch,
+    fine_conf, front, mode_tokens, open_drafter, open_target, serve, spec_len, split_links,
 };
 use super::generate::{VISION_PATH, attach_kv, check_lowering, config_with_vision, resolve_kv};
 use super::{Entry, Flag, Load, Pick, phase};
@@ -176,7 +176,7 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         load.ready();
         return spec.follow().map_err(|e| e.to_string());
     }
-    let sl = spec_len(load, pair.draft_k, CostModel::mtp(), false);
+    let sl = spec_len(load, pair.draft_k, CostModel::mtp(), false, false);
     let mut spec = spec.with_spec_len(sl);
     serve(load, &settings, generate, "dfly", &mut spec)?;
     let _ = engine.dismiss();
@@ -249,7 +249,7 @@ fn serve_batch(
     } else {
         CostModel::mtp()
     };
-    let sl = fine_conf(spec_len(load, cap, cost, true));
+    let sl = fine_conf(spec_len(load, cap, cost, true, false));
     let batch = BatchMtp::new(engine, drafter, cap)
         .map_err(|e| e.to_string())?
         .with_spec_len(sl);
@@ -349,7 +349,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     } else {
         CostModel::mtp()
     };
-    let sl = fine_conf(spec_len(load, depth, cost, true));
+    let sl = fine_conf(spec_len(load, depth, cost, true, false));
     let mut spec = spec.with_spec_len(sl);
     serve(load, &settings, generate, "mtp", &mut spec)?;
     let _ = engine.dismiss();
@@ -445,13 +445,19 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     super::draft::warm_drafter(o, &engine, &mut drafter)?;
     warm_mtp(o, &mut mtp, max_decode)?;
     let generate = front(load, b.mode, &engine, target, &settings)?;
+    let auto = auto_batch_adaptive(
+        o.slots,
+        load.given("--spec-len").is_some(),
+        engine.moe_shape(),
+    );
     let d_sl = fine_conf(spec_len(
         load,
         dflash_block - 1,
         CostModel::dual_dflash(),
         false,
+        auto,
     ));
-    let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true));
+    let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true, auto));
     let selector = DualSelector::new(d_sl, m_sl).with_mode_tokens(mode_tokens(&generate));
     if o.slots > 1 {
         let batch = BatchMtp::new_dual(&mut engine, &mut drafter, &mut mtp, depth, selector)
