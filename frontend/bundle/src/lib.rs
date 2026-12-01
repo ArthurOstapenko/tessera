@@ -17,6 +17,8 @@ mod mtp_test;
 pub mod names;
 #[cfg(test)]
 mod names_test;
+#[cfg(test)]
+mod overrides_test;
 pub mod parts;
 pub(crate) mod repack;
 #[cfg(test)]
@@ -297,8 +299,12 @@ impl Overrides {
             offers.push(Offered { name, root });
         }
         if let Some(path) = path {
-            let text = std::fs::read_to_string(path)?;
-            offers.push(Offered::parse(&path.display().to_string(), &text)?);
+            match std::fs::read_to_string(path) {
+                Ok(text) => offers.push(Offered::parse(&path.display().to_string(), &text)?),
+                // The recipe table alone can carry the config.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !offers.is_empty() => {}
+                Err(e) => return Err(read_error(key, path, &e).into()),
+            }
         }
         let mut keys = Keys::new(&offers);
         let config = build(&mut keys);
@@ -325,6 +331,17 @@ impl Overrides {
         overlay(&mut base, over);
         Ok(serde_json::to_string(&base)?)
     }
+}
+
+/// Why `path` could not be read, with the fix.
+fn read_error(key: &str, path: &Path, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return format!(
+            "{} is missing: write it or set the recipe [config.\"{key}\"] table",
+            path.display()
+        );
+    }
+    format!("{}: {error}", path.display())
 }
 
 /// Overlays JSON object keys from `over` onto `base`.
