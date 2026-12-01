@@ -125,9 +125,7 @@ jobs:
     # Near-copy embeddings run in `similarity` on a hosted runner.
     needs: changes
     if: needs.changes.outputs.reuse != 'true'
-    # An orble runner for this org's branches. A fork's code runs on
-    # a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
+    runs-on: ubuntu-slim
     # Labels new size limit breaches for review.
     permissions:
       contents: read
@@ -139,6 +137,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+      # Lint reads the workspace through cargo metadata.
+      - uses: dtolnay/rust-toolchain@1.99.1
       - id: stickler
         uses: ./.github/actions/stickler
         with:
@@ -352,9 +352,7 @@ jobs:
     # One PR comment for lint, similarity, style and tests (stickler).
     if: always() && github.event_name == 'pull_request' && github.event.pull_request.draft != true
     needs: [stickler, linux, similarity]
-    # An orble runner for this org's branches. A fork's code runs on
-    # a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
+    runs-on: ubuntu-slim
     permissions:
       contents: read
       pull-requests: write
