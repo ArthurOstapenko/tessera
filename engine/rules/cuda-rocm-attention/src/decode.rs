@@ -1,7 +1,7 @@
 //! GQA-shared split-K decode attention with sinks and bias.
 
 use tessera_device::{Backend, cuda_rule, f32_only, needs, rocm_rule};
-use tessera_graph::{Op, Order};
+use tessera_graph::{DimName, Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
 use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::{
@@ -19,6 +19,10 @@ const GRP_BQ: usize = 32;
 const GRP_BR: usize = 8;
 const GRP_MAX_ROWS: usize = 33;
 const LONG_VERIFY_SEEN: usize = 512;
+/// Keys past which CUDA decode keeps few rows per slot.
+const LONG_KEYS: usize = 4096;
+/// Keys one split of such a launch sums at most.
+const SPLIT_KEYS: usize = 1024;
 const TC_BK: usize = 32;
 const TC_VERIFY_SMEM: usize = 24_704;
 
@@ -36,8 +40,8 @@ pub(crate) fn rocm_bk(width: usize) -> usize {
 }
 
 /// First row count that leaves decode for ragged prefill.
-pub(crate) fn decode_row_cap(m: &RaggedMeta, cuda: bool, bf16: bool) -> usize {
-    if cuda && m.keys.most() <= 4096 {
+pub(crate) fn decode_row_cap(tree: &Tree, m: &RaggedMeta, cuda: bool, bf16: bool) -> usize {
+    if cuda && (m.keys.most() <= LONG_KEYS || slot_decode(tree, m)) {
         65
     } else if ((cuda && bf16 && tc_verify_ok(m)) || (!cuda && grp_entry(m).is_some()))
         && m.seen() > LONG_VERIFY_SEEN
@@ -46,6 +50,20 @@ pub(crate) fn decode_row_cap(m: &RaggedMeta, cuda: bool, bf16: bool) -> usize {
     } else {
         MAX_ROWS
     }
+}
+
+/// Whether scalar decode keeps long launches with few slot rows.
+fn slot_decode(tree: &Tree, m: &RaggedMeta) -> bool {
+    // Only where scalar decode alone can take the launch.
+    let decodes = !m.x_bf16 && !m.y_bf16 && !uses_fast_gqa(m) && !tc_verify_ok(m);
+    let entry = decode_entry(m.width, m.kv_form.name(), true).is_some();
+    let dense = m.kept.page().is_none();
+    // Wider heads keep the flash or listed route.
+    let narrow = m.width <= 128;
+    // At most 32 splits of `SPLIT_KEYS` keys each.
+    let short = m.seen() <= 32 * SPLIT_KEYS;
+    let few = m.slot_rows() <= CudaTune::of(&tree.knobs).slot_rows();
+    decodes && entry && dense && narrow && short && few
 }
 
 /// WMMA verify entry for f32 or bf16 KV.
@@ -64,6 +82,7 @@ fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
 tessera_lower::knob_table! {
     kernel "cuda_decode_sunk" as CudaTune;
     splits, knob 1..=32, dynamic;
+    slot_rows = 1, knob 0..=64;
 }
 
 tessera_lower::knob_table! {
@@ -140,6 +159,8 @@ fn pick_splits(rows: usize, kv_heads: usize, seen: usize, cuda: bool) -> usize {
 pub(crate) struct RaggedMeta {
     pub rows: Extent,
     pub keys: Extent,
+    /// Slots the rows span, at most `rows`.
+    pub segments: usize,
     pub context: usize,
     pub heads: usize,
     pub kv_heads: usize,
@@ -156,6 +177,11 @@ pub(crate) struct RaggedMeta {
 }
 
 impl RaggedMeta {
+    /// Rows per slot, rounded up.
+    pub(crate) fn slot_rows(&self) -> usize {
+        self.rows.most().div_ceil(self.segments)
+    }
+
     pub(crate) fn seen(&self) -> usize {
         let span = self
             .window
@@ -314,9 +340,16 @@ pub(crate) fn parse_ragged_io(
         Some((ra, rb, mode)) => (ra, rb, mode),
         None => (rel, rel, 0),
     };
+    let rows = tree.node(q).extents[0];
+    // Slots the rows span: one if the launch names none.
+    let segments = tree
+        .size(DimName::Segments)
+        .map_or(1, |n| n as usize)
+        .clamp(1, rows.most().max(1));
     let meta = RaggedMeta {
-        rows: tree.node(q).extents[0],
+        rows,
         keys: tree.node(k).extents[1],
+        segments,
         context,
         heads,
         kv_heads,
@@ -618,7 +651,13 @@ fn build_decode_drafts(
         path,
     };
     let rblocks = spec.row_groups(rows_n);
-    let fallback = || pick_splits(rblocks, m.kv_heads, m.seen(), cuda);
+    // Launches only `slot_decode` admits split every `SPLIT_KEYS` keys.
+    let wide = path == Path::Verify && rows_n >= MAX_ROWS && m.keys.most() > LONG_KEYS;
+    let least = match cuda && wide {
+        true => m.seen().div_ceil(SPLIT_KEYS),
+        false => 1,
+    };
+    let fallback = || pick_splits(rblocks, m.kv_heads, m.seen(), cuda).max(least);
     spec.splits = if cuda {
         CudaTune::of(&tree.knobs).splits(fallback)
     } else {
@@ -654,7 +693,7 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
         Err(e) => return Some(Err(e)),
     };
     let rows_n = m.rows.most();
-    let max_rows = decode_row_cap(&m, cuda, false);
+    let max_rows = decode_row_cap(tree, &m, cuda, false);
     if rows_n == 0 || rows_n >= max_rows {
         return Some(Err(format!("rows {rows_n} outside 1..{max_rows}")));
     }
@@ -687,7 +726,7 @@ fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Strin
         return Some(Err("requires bf16 compute".into()));
     }
     let rows_n = m.rows.most();
-    let max_rows = decode_row_cap(&m, true, true);
+    let max_rows = decode_row_cap(tree, &m, true, true);
     if rows_n <= 1 || rows_n >= max_rows {
         return Some(Err(format!("rows {rows_n} outside 2..{max_rows}")));
     }

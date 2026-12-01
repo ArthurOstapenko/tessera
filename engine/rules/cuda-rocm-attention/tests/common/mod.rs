@@ -1,12 +1,32 @@
 //! Graph builders shared by the ROCm attention tests.
 
+use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::{Plan, Settings};
+use tessera_lower::{Limits, Plan, Settings};
 use tessera_run::open;
 use tessera_testkit::{cosine_f32, max_abs_diff};
 use tessera_trace::Model;
+
+/// A test GPU of `backend`: CUDA discrete, others integrated.
+#[allow(dead_code)]
+pub fn test_platform(backend: &'static str, arch: &str, group_bytes: usize) -> Platform {
+    Platform::new(Asked {
+        backend,
+        arch: arch.into(),
+        name: arch.into(),
+        driver: String::new(),
+        limits: Limits {
+            group_bytes,
+            ..Limits::assumed()
+        },
+        units: if backend == "cuda" { 188 } else { 40 },
+        bandwidth: if backend == "cuda" { 1792e9 } else { 256e9 },
+        integrated: backend != "cuda",
+        memory: 64 << 30,
+    })
+}
 
 /// Kept-KV attention: append K/V by slot, then attend.
 #[allow(dead_code)]
@@ -23,8 +43,21 @@ pub fn kept_graph_sunk(mask: Mask, context: u64, rows: u64, sunk: bool) -> Graph
 /// Kept-KV attention with configurable head dimension and optional sinks.
 #[allow(dead_code)]
 pub fn kept_graph_sunk_dim(mask: Mask, context: u64, rows: u64, dim: u64, sunk: bool) -> Graph {
+    kept_graph_seqs(2, mask, context, rows, dim, sunk)
+}
+
+/// Kept-KV attention over `seqs` slots.
+#[allow(dead_code)]
+pub fn kept_graph_seqs(
+    seqs: u64,
+    mask: Mask,
+    context: u64,
+    rows: u64,
+    dim: u64,
+    sunk: bool,
+) -> Graph {
     let m = Model::new(vec![
-        Dim::fixed(Seqs, 2),
+        Dim::fixed(Seqs, seqs),
         Dim::bounded(Context, context),
         Dim::bounded(Rows, rows),
         Dim::fixed(Heads, 24),
@@ -84,6 +117,7 @@ pub fn kept_graph_sunk_dim(mask: Mask, context: u64, rows: u64, dim: u64, sunk: 
 }
 
 /// Runs `plan` and the interpreter on `g`: (cosine, max diff).
+#[allow(dead_code)]
 pub fn compare(
     g: &Graph,
     plan: Plan,
