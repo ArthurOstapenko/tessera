@@ -15,7 +15,7 @@ use tessera_engine::settings::FAST_MAX_ROWS;
 use tessera_engine::{Engine, Graph, Recipe};
 use tessera_tasks::api::{Generator, Model, Tokens, Tune};
 use tessera_tasks::{Generate, Job};
-pub(in crate::task) use tuner::{Tuner, reopen};
+pub(in crate::task) use tuner::{Asked, Tuner, prepare, reopen};
 
 /// Profiles answers on the model, as `body` asks.
 fn measure(m: &Model, tune: &dyn Tune, body: &[u8]) -> Result<Value, String> {

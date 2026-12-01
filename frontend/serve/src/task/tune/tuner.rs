@@ -181,9 +181,17 @@ enum Stage {
     #[default]
     Running,
     /// An apply waits for the generator loop.
-    Asked(Box<Recipe>),
+    Asked(Box<Asked>),
     /// The generator loop reloads the engine.
     Loading,
+}
+
+/// An apply's recipe, with the ask each rank lowers.
+#[derive(Debug)]
+pub(crate) struct Asked {
+    pub(crate) recipe: Recipe,
+    /// The request body, sent on to the other ranks.
+    pub(crate) ask: Vec<u8>,
 }
 
 /// The apply stage and the last reload, under one lock.
@@ -197,10 +205,10 @@ pub(super) struct Reload {
 
 impl Reload {
     /// Running to asked. Refused while an apply is under way.
-    pub(super) fn ask(&mut self, recipe: Recipe) -> Result<(), String> {
+    pub(super) fn ask(&mut self, asked: Asked) -> Result<(), String> {
         match self.stage {
             Stage::Running => {
-                self.stage = Stage::Asked(Box::new(recipe));
+                self.stage = Stage::Asked(Box::new(asked));
                 Ok(())
             }
             _ => Err("a reload is already running".into()),
@@ -208,11 +216,11 @@ impl Reload {
     }
 
     /// Asked to loading. Gives the recipe to load.
-    pub(super) fn take(&mut self) -> Option<Recipe> {
+    pub(super) fn take(&mut self) -> Option<Asked> {
         match std::mem::take(&mut self.stage) {
-            Stage::Asked(recipe) => {
+            Stage::Asked(asked) => {
                 self.stage = Stage::Loading;
-                Some(*recipe)
+                Some(*asked)
             }
             stage => {
                 self.stage = stage;
@@ -250,7 +258,7 @@ pub(crate) struct Tuner {
     asks: Asks,
     /// Profiles the engine finishes, with their launch counts.
     profiles: (Mutex<Receiver<Ranks>>, Sender<Ranks>),
-    /// Other ranks follow this one, so reloads are refused.
+    /// Other ranks follow this one and reload with it.
     ranked: bool,
     /// Answers the engine runs at once.
     slots: usize,
@@ -294,7 +302,7 @@ impl Tuner {
         }
     }
 
-    /// The same tuner, refusing reloads when other ranks follow.
+    /// The same tuner, leading the ranks that follow.
     pub(crate) fn ranked(mut self, ranked: bool) -> Self {
         self.ranked = ranked;
         self
@@ -316,7 +324,7 @@ impl Tuner {
     }
 
     /// The recipe an apply waits with, if any.
-    pub(crate) fn take(&self) -> Option<Recipe> {
+    pub(crate) fn take(&self) -> Option<Asked> {
         lock(&self.reload).take()
     }
 
@@ -335,61 +343,81 @@ impl Tuner {
 
     /// The running recipe with the asked fields replaced.
     fn read(&self, ask: &[u8]) -> Result<(Recipe, Lowers), String> {
-        let ask: Ask = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
-        let now = lock(&self.recipe);
-        let mut fields = serde_json::to_value(&*now).map_err(|e| e.to_string())?;
-        for (key, value) in ask.recipe {
-            fields[key] = value;
-        }
-        let mut recipe: Recipe = serde_json::from_value(fields).map_err(|e| e.to_string())?;
-        recipe.settle();
-        recipe.rules = now.rules.clone();
-        recipe.config = now.config.clone();
-        let lowers = Lowers {
-            rows: ask.rows.unwrap_or(Rows::One(1)),
-            prefill: ask.prefill_rows.unwrap_or(self.chunk),
-        };
-        Ok((recipe, lowers))
-    }
-
-    /// One report for `launch` under `recipe`.
-    fn report(&self, probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, String> {
-        let tried = catch_unwind(AssertUnwindSafe(|| probe.explain(recipe, launch)));
-        let lowered = tried.map_err(panicked)?.map_err(|e| e.to_string())?;
-        let (plan, report) = (&lowered.plan, &lowered.report);
-        let mut out = summary(report, plan);
-        out["spots"] = spots(probe.graph_of(&lowered), plan, report);
-        let rows = match launch {
-            Launch::Decode(rows) | Launch::Prefill(rows) => rows as u64,
-        };
-        let (backend, chip) = probe.chip();
-        let rules = plan.steps.iter().map(|s| s.rule).collect();
-        let mut vals = values(&rules, backend, &Target { rows, chip }, &recipe.shape);
-        if let Value::Array(list) = &mut vals {
-            list.extend(plain_values(&report.knobs));
-        }
-        out["values"] = vals;
-        out["target"] = json!({"rows": rows, "chip": chip});
-        Ok(out)
+        merged(&lock(&self.recipe), ask, self.chunk)
     }
 
     /// Decode and prefill reports for `recipe`.
     fn lowered(&self, recipe: &Recipe, lowers: &Lowers) -> Result<Value, String> {
-        let probe = lock(&self.probe);
-        let decode = |rows| self.report(&probe, recipe, Launch::Decode(rows));
-        let decode = match &lowers.rows {
-            Rows::One(rows) => decode(*rows)?,
-            Rows::Each(each) => {
-                let mut reports = Vec::new();
-                for &rows in each {
-                    reports.push(decode(rows)?);
-                }
-                Value::Array(reports)
-            }
-        };
-        let prefill = self.report(&probe, recipe, Launch::Prefill(lowers.prefill))?;
-        Ok(json!({"decode": decode, "prefill": prefill}))
+        lower(&lock(&self.probe), recipe, lowers)
     }
+}
+
+/// `now` with the asked fields replaced, and rows to lower.
+fn merged(now: &Recipe, ask: &[u8], chunk: usize) -> Result<(Recipe, Lowers), String> {
+    let ask: Ask = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
+    let mut fields = serde_json::to_value(now).map_err(|e| e.to_string())?;
+    for (key, value) in ask.recipe {
+        fields[key] = value;
+    }
+    let mut recipe: Recipe = serde_json::from_value(fields).map_err(|e| e.to_string())?;
+    recipe.settle();
+    recipe.rules = now.rules.clone();
+    recipe.config = now.config.clone();
+    let lowers = Lowers {
+        rows: ask.rows.unwrap_or(Rows::One(1)),
+        prefill: ask.prefill_rows.unwrap_or(chunk),
+    };
+    Ok((recipe, lowers))
+}
+
+/// One report for `launch` under `recipe`.
+fn report(probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, String> {
+    let tried = catch_unwind(AssertUnwindSafe(|| probe.explain(recipe, launch)));
+    let lowered = tried.map_err(panicked)?.map_err(|e| e.to_string())?;
+    let (plan, report) = (&lowered.plan, &lowered.report);
+    let mut out = summary(report, plan);
+    out["spots"] = spots(probe.graph_of(&lowered), plan, report);
+    let rows = match launch {
+        Launch::Decode(rows) | Launch::Prefill(rows) => rows as u64,
+    };
+    let (backend, chip) = probe.chip();
+    let rules = plan.steps.iter().map(|s| s.rule).collect();
+    let mut vals = values(&rules, backend, &Target { rows, chip }, &recipe.shape);
+    if let Value::Array(list) = &mut vals {
+        list.extend(plain_values(&report.knobs));
+    }
+    out["values"] = vals;
+    out["target"] = json!({"rows": rows, "chip": chip});
+    Ok(out)
+}
+
+/// Decode and prefill reports for `recipe` on `probe`.
+fn lower(probe: &Probe, recipe: &Recipe, lowers: &Lowers) -> Result<Value, String> {
+    let decode = |rows| report(probe, recipe, Launch::Decode(rows));
+    let decode = match &lowers.rows {
+        Rows::One(rows) => decode(*rows)?,
+        Rows::Each(each) => {
+            let mut reports = Vec::new();
+            for &rows in each {
+                reports.push(decode(rows)?);
+            }
+            Value::Array(reports)
+        }
+    };
+    let prefill = report(probe, recipe, Launch::Prefill(lowers.prefill))?;
+    Ok(json!({"decode": decode, "prefill": prefill}))
+}
+
+/// The recipe `ask` makes of `now`, if `engine` lowers it.
+pub(crate) fn prepare(
+    engine: &Engine,
+    now: &Recipe,
+    ask: &[u8],
+    chunk: usize,
+) -> Result<Recipe, String> {
+    let (recipe, lowers) = merged(now, ask, chunk)?;
+    lower(&engine.probe(), &recipe, &lowers)?;
+    Ok(recipe)
 }
 
 /// The row counts an explain lowers.
@@ -760,41 +788,28 @@ impl Tune for Tuner {
     }
 
     fn apply(&self, ask: &[u8]) -> Result<Value, String> {
-        if self.ranked {
-            return Err("other ranks follow this one: restart every rank with the recipe".into());
-        }
         let (recipe, lowers) = self.read(ask)?;
         // A recipe that does not lower never reaches the engine.
         let lowered = self.lowered(&recipe, &lowers)?;
-        lock(&self.reload).ask(recipe)?;
+        let ask = ask.to_vec();
+        lock(&self.reload).ask(Asked { recipe, ask })?;
         self.asker.asked();
         Ok(json!({"applying": true, "lowered": lowered}))
     }
 }
 
-/// Opens under `recipe`, else under `current`. Returns the one used.
-pub(crate) fn reopen(
-    tuner: &Tuner,
+/// Opens under `recipe`, else under `current`. Gives the one used.
+pub(crate) fn reopen<T>(
     current: &Recipe,
     recipe: Recipe,
-    open: impl Fn(&Recipe) -> Result<Engine, String>,
-) -> Result<(Engine, Recipe), String> {
-    let start = std::time::Instant::now();
+    open: impl Fn(&Recipe) -> Result<T, String>,
+) -> Result<(T, Recipe, Option<String>), String> {
     let tried = catch_unwind(AssertUnwindSafe(|| open(&recipe)));
     let failed = match tried.map_err(panicked) {
-        Ok(Ok(engine)) => {
-            tuner.loaded(&engine, &recipe, start.elapsed().as_secs_f64(), None);
-            return Ok((engine, recipe));
-        }
+        Ok(Ok(engine)) => return Ok((engine, recipe, None)),
         Ok(Err(e)) | Err(e) => e,
     };
     eprintln!("tune: reload failed, keeping the last recipe: {failed}");
     let engine = open(current)?;
-    tuner.loaded(
-        &engine,
-        current,
-        start.elapsed().as_secs_f64(),
-        Some(failed),
-    );
-    Ok((engine, current.clone()))
+    Ok((engine, current.clone(), Some(failed)))
 }
