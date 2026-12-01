@@ -53,6 +53,78 @@ FROM runtime-arch AS prebuilt
 
 COPY --from=bin /tesserax /usr/local/bin/tesserax
 
+# GPU development image. release.yml builds it with --target dev and
+# --build-context bin=<dir>. A build without --target does not build it.
+FROM runtime-base AS dev
+ARG NEXTEST_VERSION=0.9.152
+ARG SCCACHE_VERSION=0.20.1
+ARG HF_HUB_VERSION=2.5.0
+ARG REALMARK_REV=957f600d20005663b14461dfe9755a047e88e105
+
+LABEL org.opencontainers.image.title="tessera-dev" \
+    org.opencontainers.image.description="CUDA 13.0 toolkit, Nsight Compute, Nsight Systems, Rust, cargo-nextest, sccache, hf, realmark and tesserax for tessera GPU work" \
+    ai.kindling.tessera.hf-cache="/root/.cache/huggingface: mount a volume. The image has no model weights." \
+    ai.kindling.tessera.kernel-cache="/root/.cache/tessera/kernels: mount a volume. It is empty in the image." \
+    ai.kindling.tessera.sccache="/root/.cache/sccache: mount a volume to keep compiled crates."
+
+# The CUDA packages match the 13-0 release in runtime-base.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential curl git jq less libssl-dev pkg-config python3 python3-venv \
+        cuda-nvcc-13-0 cuda-nvrtc-dev-13-0 cuda-cudart-dev-13-0 cuda-cuobjdump-13-0 \
+        cuda-nvdisasm-13-0 cuda-sanitizer-13-0 cuda-nsight-compute-13-0 cuda-nsight-systems-13-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+# The Rust version matches rust-toolchain.toml.
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
+ENV PATH=/usr/local/cargo/bin:$PATH
+COPY --from=rust:1.99.1-bookworm /usr/local/rustup /usr/local/rustup
+COPY --from=rust:1.99.1-bookworm /usr/local/cargo /usr/local/cargo
+RUN rustup component add rustfmt clippy \
+    && rustup target add wasm32-unknown-unknown
+
+RUN <<'EOF'
+set -eux
+arch=$(uname -m)
+cd /tmp
+nextest="cargo-nextest-$NEXTEST_VERSION-$arch-unknown-linux-gnu"
+url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/$nextest"
+curl -fsSLO "$url.tar.gz"
+curl -fsSL "$url.b2" | b2sum -c
+tar -xzf "$nextest.tar.gz" -C /usr/local/cargo/bin cargo-nextest
+sccache="sccache-v$SCCACHE_VERSION-$arch-unknown-linux-musl"
+url="https://github.com/mozilla/sccache/releases/download/v$SCCACHE_VERSION/$sccache.tar.gz"
+curl -fsSLO "$url"
+echo "$(curl -fsSL "$url.sha256")  $sccache.tar.gz" | sha256sum -c
+tar -xzf "$sccache.tar.gz" --strip-components=1 -C /usr/local/bin "$sccache/sccache"
+printf '[build]\nrustc-wrapper = "sccache"\n' > /usr/local/cargo/config.toml
+rm -f /tmp/*.tar.gz
+python3 -m venv /opt/hf
+/opt/hf/bin/pip install --no-cache-dir "huggingface_hub==$HF_HUB_VERSION"
+ln -s /opt/hf/bin/hf /usr/local/bin/hf
+mkdir -p /root/.cache/huggingface /root/.cache/tessera/kernels /root/.cache/sccache /workspace
+EOF
+
+ADD --keep-git-dir=true https://github.com/kindlingai/realmark.git#${REALMARK_REV} /opt/realmark
+RUN ln -s /opt/realmark/ripal.py /usr/local/bin/realmark
+
+COPY <<'EOF' /etc/tessera-dev.txt
+tessera GPU development image
+
+tesserax is the release build with CUDA support.
+Mount these volumes to keep their contents across runs:
+  -v hf:/root/.cache/huggingface           Hugging Face cache. The image has no model weights.
+  -v kernels:/root/.cache/tessera/kernels  Compiled kernel cache. It is empty in the image.
+  -v sccache:/root/.cache/sccache          sccache cache for cargo builds.
+Run with --gpus all. ncu also needs --cap-add SYS_ADMIN.
+EOF
+RUN echo '[ -z "$PS1" ] || cat /etc/tessera-dev.txt' >> /etc/bash.bashrc
+
+COPY --from=bin /tesserax /usr/local/bin/tesserax
+
+WORKDIR /workspace
+CMD ["bash"]
+
 FROM runtime-arch AS runtime
 
 COPY --from=builder /usr/local/bin/tesserax /usr/local/bin/tesserax
