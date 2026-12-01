@@ -1,12 +1,14 @@
-use super::tuner::{Reload, Tuner, values};
+use super::tuner::{Measure, Reload, Tuner, prompts, run, values};
 use crate::Slot;
-use crate::mocks::{MockGenerator, json, tuned};
+use crate::mocks::{MockGenerator, MockTokens, json, tuned};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 use tessera_engine::turns::{Rules, Turns};
 use tessera_engine::{Engine, Knobs, Norm, Pick, Recipe, Settings, Target};
 use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_tasks::api::{Finish, Generator, Params, Sink, Step};
 
 /// The mocks, with a tuner over a host toy model.
 fn slot() -> Slot {
@@ -31,7 +33,8 @@ fn tuned_slot() -> (Slot, Arc<Tuner>) {
         quantum: 4.0,
     };
     let asker = Turns::new(rules).seat("m", 0, 0).asker();
-    let tuner = Arc::new(Tuner::new("m", &engine, &g, 4, &recipe, (asker, None)));
+    let tuner = Tuner::new("m", &engine, &g, 4, &recipe, (asker, None));
+    let tuner = Arc::new(tuner.slots(4));
     let generator = Arc::new(MockGenerator::default());
     (tuned(&generator, tuner.clone()), tuner)
 }
@@ -166,4 +169,93 @@ fn reload_stages() {
     reload.done(0.5, Some("failed".into()));
     assert!(!reload.applying());
     reload.ask(Recipe::default()).unwrap();
+}
+
+#[test]
+fn measure_streams() {
+    let built = |ask: Value| {
+        let ask: Measure = serde_json::from_value(ask).unwrap();
+        let each = prompts(&MockTokens, &ask).unwrap();
+        let text = |p: &Vec<u32>| p.iter().filter_map(|&c| char::from_u32(c)).collect();
+        each.iter().map(text).collect::<Vec<String>>()
+    };
+    assert_eq!(built(json!({"prompt_tokens": 5, "tokens": 1})), ["The q"]);
+    let ask = json!({"prompt_tokens": 6, "tokens": 2, "streams": 2, "text": "abcd"});
+    assert_eq!(built(ask.clone()), ["abcdab", "cdabcd"]);
+    let each = prompts(&MockTokens, &serde_json::from_value(ask).unwrap()).unwrap();
+    let ran = run(each, 2, &MockGenerator::default()).unwrap();
+    let sizes: Vec<_> = ran
+        .iter()
+        .map(|r| (r.prompt_tokens, r.tokens, r.cached))
+        .collect();
+    assert_eq!(sizes, [(6, 2, 3), (6, 2, 3)]);
+    assert!(
+        ran.iter()
+            .all(|r| r.first <= r.last && r.last <= Some(r.seconds))
+    );
+    let slot = slot();
+    let cases = [
+        (json!({"streams": 0}), "`streams` takes 1 to 4"),
+        (json!({"streams": 5}), "`streams` takes 1 to 4"),
+        (json!({"text": ""}), "`text` has no tokens"),
+    ];
+    for (extra, want) in cases {
+        let mut ask = json!({"prompt_tokens": 2, "tokens": 1});
+        ask.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, body) = json(&slot, "/tune/measure", Some(ask));
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"]["message"], want);
+    }
+}
+
+#[test]
+fn measure_prompts_differ() {
+    for streams in [8, 65] {
+        let ask = json!({"prompt_tokens": 12, "tokens": 1, "streams": streams});
+        let each = prompts(&MockTokens, &serde_json::from_value(ask).unwrap()).unwrap();
+        let firsts: BTreeSet<u32> = each.iter().map(|p| p[0]).collect();
+        assert_eq!(firsts.len(), streams);
+        assert!(each.iter().all(|p| p.len() == 12));
+    }
+}
+
+/// Shows `shown` tokens, waits, then ends at `tokens`.
+struct Delayed {
+    shown: usize,
+    tokens: usize,
+}
+
+impl Generator for Delayed {
+    fn generate(&self, _: Vec<u32>, _: Params, mut sink: Sink) -> Result<(), tessera_tasks::Error> {
+        for id in 0..self.shown as u32 {
+            sink(Step::Token {
+                id,
+                text: String::new(),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        sink(Step::Done {
+            text: String::new(),
+            finish: Finish::Stop,
+            tokens: self.tokens,
+            cached: 0,
+        });
+        Ok(())
+    }
+}
+
+#[test]
+fn measure_times_tokens() {
+    let ran = |shown, tokens| run(vec![vec![1]], 4, &Delayed { shown, tokens }).unwrap()[0];
+    // A stop id step adds time after the last token.
+    let late = ran(2, 2);
+    let (first, last) = (late.first.unwrap(), late.last.unwrap());
+    assert!(first <= last && last + 0.015 < late.seconds, "{late:?}");
+    let none = ran(0, 0);
+    assert_eq!((none.first, none.last), (None, None));
+    // A cut stop ends on a token only `Done` counts.
+    let cut = ran(1, 2);
+    assert_eq!(cut.last, Some(cut.seconds));
 }

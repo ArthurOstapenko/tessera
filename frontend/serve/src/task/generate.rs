@@ -753,7 +753,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
             let asker = (seat.asker(), load.asks.clone());
             let tuner = Tuner::new(name, &engine, &source.graph, chunk, &source.recipe, asker);
             tuner.attach(&mut engine);
-            Some(Arc::new(tuner.ranked(!o.ranks.alone())))
+            Some(Arc::new(tuner.ranked(!o.ranks.alone()).slots(o.slots)))
         }
         false => None,
     };
