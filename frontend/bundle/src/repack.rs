@@ -223,7 +223,12 @@ pub fn repack_bundle(
 ) -> Result<crate::Bundle, Failure> {
     let target = match form {
         "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable")?,
-        other => return Err(format!("unsupported --weight-dtype `{other}` (use mxfp8)").into()),
+        "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable")?,
+        other => {
+            return Err(
+                format!("unsupported --weight-dtype `{other}` (use mxfp8 or int4_g32)").into(),
+            );
+        }
     };
     let matmuls = bundle.graph.matmul_weights();
     repack_matching(bundle, target, ranks, |idx, path| {

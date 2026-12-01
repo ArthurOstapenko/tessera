@@ -129,7 +129,7 @@ fn mrope_angles<const INTERLEAVED: bool>(
         return;
     }
     let mut axis = 0u32;
-    let mut local = pair;
+    let mut section_pair = pair;
     let mut denom = width;
     if INTERLEAVED {
         let rem = pair % 3;
@@ -143,22 +143,22 @@ fn mrope_angles<const INTERLEAVED: bool>(
     } else {
         if pair < s0 {
             axis = 0;
-            local = pair;
+            section_pair = pair;
             denom = 2 * s0;
         } else {
             if pair < s0 + s1 {
                 axis = 1;
-                local = pair - s0;
+                section_pair = pair - s0;
                 denom = 2 * s1;
             } else {
                 axis = 2;
-                local = pair - s0 - s1;
+                section_pair = pair - s0 - s1;
                 denom = 2 * s2;
             }
         }
     }
     let pos = coords[(at * axes + axis) as u64] as f32;
-    let angle = pos * pow(theta, -((2 * local) as f32) / denom as f32);
+    let angle = pos * pow(theta, -((2 * section_pair) as f32) / denom as f32);
     out[(at * width + 2 * pair) as u64] = cos(angle);
     out[(at * width + 2 * pair + 1) as u64] = sin(angle);
 }
