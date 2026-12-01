@@ -403,11 +403,12 @@ fn spawn_all(mut options: Options) -> (Models, Receiver<String>) {
     let mut named = Vec::new();
     let check = tessera_engine::check::current_scope();
     let sizer = tessera_engine::sizer::current_scope();
-    if check.is_none()
-        && sizer.is_none()
-        && let Some(note) = tessera_frontend_settings::no_gpu()
-    {
-        eprintln!("warning: {note}");
+    if check.is_none() && sizer.is_none() {
+        let backend = tessera_frontend_settings::read().backend;
+        eprintln!("backend: {}", backend.name());
+        if let Some(note) = tessera_frontend_settings::no_gpu() {
+            eprintln!("warning: {note}");
+        }
     }
     for (index, options) in std::iter::once(options).chain(also).enumerate() {
         let slot = Slot::default();

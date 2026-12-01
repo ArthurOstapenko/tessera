@@ -134,7 +134,7 @@ pub fn gpu() -> Option<Backend> {
     check::backend().or_else(tessera_gpukit::backend::picked)
 }
 
-pub use tessera_gpukit::backend::built;
+pub use tessera_gpukit::backend::{built, unbuilt};
 
 /// Why each built GPU runtime failed to load.
 pub fn missing() -> Option<String> {

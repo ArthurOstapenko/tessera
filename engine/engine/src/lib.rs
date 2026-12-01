@@ -84,7 +84,7 @@ pub use tessera_mem::{block, trellis};
 pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;
 pub use tessera_run::{
-    Grid, built, check, configure, gpu, missing, pinning, pressure, select, sizer,
+    Grid, built, check, configure, gpu, missing, pinning, pressure, select, sizer, unbuilt,
 };
 pub use tessera_trace::{Linear, Norm, Vector};
 pub use tessera_turns as turns;

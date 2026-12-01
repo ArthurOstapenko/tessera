@@ -66,6 +66,26 @@ pub fn built(backend: Backend) -> bool {
     }
 }
 
+/// A GPU on this host whose backend this build lacks.
+pub fn unbuilt() -> Option<Backend> {
+    Backend::ALL
+        .iter()
+        .copied()
+        .find(|b| !built(*b) && present(*b))
+}
+
+/// Whether the driver files of a `backend` GPU exist.
+fn present(backend: Backend) -> bool {
+    let any = |paths: &[&str]| paths.iter().any(|p| std::path::Path::new(p).exists());
+    match backend {
+        Backend::Metal => cfg!(target_os = "macos"),
+        Backend::Cuda => any(&["/dev/nvidiactl", "/proc/driver/nvidia/version"]),
+        Backend::Rocm => any(&["/dev/kfd"]),
+        // Common Intel display devices must not stop a CPU run.
+        Backend::Intel => false,
+    }
+}
+
 /// Why each built GPU runtime failed to load.
 pub fn missing() -> Option<String> {
     if picked().is_some() {

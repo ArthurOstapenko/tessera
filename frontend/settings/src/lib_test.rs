@@ -1,6 +1,6 @@
 #[test]
 fn reads_variables() {
-    // SAFETY: this crate has one test, so one thread reads.
+    // SAFETY: no other test in this crate reads the environment.
     unsafe {
         std::env::set_var("TESSERA_LANES", "8");
         std::env::set_var("TESSERA_EMULATE", "cuda");
@@ -46,4 +46,17 @@ fn reads_variables() {
     assert!(crate::knobs(&[]).is_ok());
     assert!(crate::read().asks.is_none());
     assert_eq!(crate::read().host_lanes, 8);
+}
+
+#[test]
+fn decide_stops_unbuilt_gpu() {
+    use crate::decide;
+    use tessera_engine::{Backend, Pick};
+    let cuda = || Some(Backend::Cuda);
+    let err = decide(None, || None, cuda).unwrap_err();
+    assert!(err.contains("--features cuda"), "{err}");
+    assert_eq!(decide(Some(Pick::Host), || None, cuda), Ok(Pick::Host));
+    assert_eq!(decide(Some(Pick::Cpu), || None, cuda), Ok(Pick::Cpu));
+    assert_eq!(decide(None, || None, || None), Ok(Pick::Host));
+    assert_eq!(decide(None, cuda, || None), Ok(Pick::Gpu(Backend::Cuda)));
 }

@@ -31,17 +31,40 @@ fn gpus() -> impl Iterator<Item = Backend> {
         .filter(|b| tessera_engine::built(*b))
 }
 
-/// The GPU that loads, else the host and the reason.
-fn automatic(settings: &Settings) -> Pick {
+/// The GPU that loads, else `None` and the reason.
+fn automatic(settings: &Settings) -> Option<Backend> {
     // The toolkit folders, such as ROCM_PATH, guide the runtime search.
     tessera_engine::configure(settings);
-    if let Some(gpu) = tessera_engine::gpu() {
-        return Pick::Gpu(gpu);
-    }
-    if let Some(why) = tessera_engine::missing() {
+    let gpu = tessera_engine::gpu();
+    if gpu.is_none()
+        && let Some(why) = tessera_engine::missing()
+    {
         let _ = NO_GPU.set(why);
     }
-    Pick::Host
+    gpu
+}
+
+/// `chose`, else the GPU that loads, else the host.
+fn decide(
+    chose: Option<Pick>,
+    found: impl FnOnce() -> Option<Backend>,
+    unbuilt: impl FnOnce() -> Option<Backend>,
+) -> Result<Pick, String> {
+    if let Some(pick) = chose {
+        return Ok(pick);
+    }
+    if let Some(gpu) = found() {
+        return Ok(Pick::Gpu(gpu));
+    }
+    match unbuilt() {
+        None => Ok(Pick::Host),
+        Some(gpu) => Err(format!(
+            "this host has a {0} GPU, but this build has no {0} backend. \
+             Rebuild with --features {0}, or set TESSERA_BACKEND=host \
+             or TESSERA_BACKEND=cpu to run on the CPU",
+            gpu.name()
+        )),
+    }
 }
 
 /// A `TESSERA_BACKEND` value this build can use, if any.
@@ -268,7 +291,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         .or_else(|| var("HF_HOME").map(|h| h.join("hub")))
         .or_else(|| Some(std::env::home_dir()?.join(".cache/huggingface/hub")));
     let mut settings = Settings {
-        backend: chose.unwrap_or(Pick::Host),
+        backend: Pick::Host,
         host_lanes: env.lanes.unwrap_or(32),
         costs,
         check,
@@ -297,9 +320,8 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         own_rows: env.own_rows.unwrap_or(64),
         vision_path: env.vision_path,
     };
-    if chose.is_none() {
-        settings.backend = automatic(&settings);
-    }
+    let backend = decide(chose, || automatic(&settings), tessera_engine::unbuilt);
+    settings.backend = backend.unwrap_or_else(|e| panic!("{e}"));
     settings
 }
 

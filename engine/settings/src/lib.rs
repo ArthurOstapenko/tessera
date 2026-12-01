@@ -29,6 +29,17 @@ pub enum Pick {
     Gpu(Backend),
 }
 
+impl Pick {
+    /// The `TESSERA_BACKEND` spelling.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Cpu => "cpu",
+            Self::Gpu(b) => b.name(),
+        }
+    }
+}
+
 /// The most bytes one plan may use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Memory {

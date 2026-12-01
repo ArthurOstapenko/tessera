@@ -325,6 +325,8 @@ fn main() -> ExitCode {
             }
         };
     }
+    let backend = tessera_frontend_settings::read().backend;
+    eprintln!("backend: {}", backend.name());
     let report = match (&args.embed, &args.embed_bench) {
         (Some(texts), _) => {
             embed::embed(&args.model, texts, args.vectors.as_deref(), args.dimensions)
