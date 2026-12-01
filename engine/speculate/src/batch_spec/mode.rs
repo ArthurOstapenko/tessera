@@ -28,9 +28,17 @@ pub(crate) struct Lone {
     pub near: usize,
 }
 
+impl Lone {
+    pub(crate) const DEFAULT_LEAST: usize = 8;
+    pub(crate) const DEFAULT_NEAR: usize = 2;
+}
+
 impl Default for Lone {
     fn default() -> Self {
-        Self { least: 8, near: 2 }
+        Self {
+            least: Self::DEFAULT_LEAST,
+            near: Self::DEFAULT_NEAR,
+        }
     }
 }
 

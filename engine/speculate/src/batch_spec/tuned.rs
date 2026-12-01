@@ -6,9 +6,12 @@ use super::{BatchCore, BatchMtp, RoundHost};
 use tessera_engine_comm::{Reader, Writer};
 
 // Admit headroom rows, then solo mode thresholds.
-tessera_lower::knob!("spec", "headroom_rows", 0, 1_048_576);
-tessera_lower::knob!("spec", "solo_least", 1, 65_536);
-tessera_lower::knob!("spec", "tail_answers", 0, 4_096);
+tessera_lower::knob_table! {
+    kernel "spec" as SpecKnobs;
+    headroom_rows = Headroom::DEFAULT_ROWS, knob 0..=1_048_576;
+    solo_least = Lone::DEFAULT_LEAST, knob 1..=65_536;
+    tail_answers = Lone::DEFAULT_NEAR, knob 0..=4_096;
+}
 
 /// Reads `kernel:name` from the recipe of the target.
 pub(crate) type Knob<'k> = &'k dyn Fn(&str, &str) -> Option<usize>;

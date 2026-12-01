@@ -205,6 +205,7 @@ macro_rules! knob_table {
     };
     (@emit $kernel:literal, $ty:ident, [$($decl:tt)*], [$({ $($entry:tt)* })*]) => {
         /// Typed knob reader for this kernel.
+        #[allow(dead_code)]
         #[derive(Clone, Copy)]
         pub(crate) struct $ty<'a> {
             knobs: &'a $crate::Knobs,

@@ -42,19 +42,16 @@ mod timing;
 const METAL_FIRST_CHUNK: usize = 64;
 const METAL_NEXT_CHUNK: usize = 512;
 
-tessera_lower::knob!("metal_replay", "first_chunk", 8, 256);
-tessera_lower::knob!("metal_replay", "next_chunk", 32, 2048);
+tessera_lower::knob_table! {
+    kernel "metal_replay" as ReplayKnobs;
+    first_chunk = METAL_FIRST_CHUNK, knob 8..=256;
+    next_chunk = METAL_NEXT_CHUNK, knob 32..=2048;
+}
 
 /// Resolves per-runner Metal replay chunk limits for `(rows, chip)`.
 pub(crate) fn replay_chunks_for(knobs: &Knobs, chip: &str, rows: u64) -> (usize, usize) {
-    let target = Target { rows, chip };
-    let first = knobs
-        .at("metal_replay", "first_chunk", &target)
-        .unwrap_or(METAL_FIRST_CHUNK);
-    let next = knobs
-        .at("metal_replay", "next_chunk", &target)
-        .unwrap_or(METAL_NEXT_CHUNK);
-    (first, next)
+    let tune = ReplayKnobs::at(knobs, Target { rows, chip });
+    (tune.first_chunk(), tune.next_chunk())
 }
 
 pub(crate) struct Runner<D: Device> {

@@ -18,11 +18,14 @@ const LARGE_MIN_ROWS: usize = 128;
 const MAX_SK_H: usize = 9;
 const TARGET_CTAS: usize = 144;
 
-tessera_lower::knob!("gate_down", "small_max_rows", 8, 64);
-tessera_lower::knob!("gate_down", "large_min_rows", 9, 4096);
-tessera_lower::knob!("gate_down", "target_ctas", 1, 4096);
-tessera_lower::knob!("gate_down", "max_sk_h", 1, 64);
-tessera_lower::knob!("gate_down", "splits", 1, 64);
+tessera_lower::knob_table! {
+    kernel "gate_down" as PlanTune;
+    small_max_rows = SMALL_F32_MAX_ROWS, knob 8..=64;
+    large_min_rows = LARGE_MIN_ROWS, knob 9..=4096;
+    target_ctas = TARGET_CTAS, knob 1..=4096;
+    max_sk_h = MAX_SK_H, knob 1..=64;
+    splits, knob 1..=64, unset;
+}
 
 tessera_lower::kernel_base! {
     abstract {
@@ -298,9 +301,9 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         rows: rows as u64,
         chip: &tree.chip,
     };
-    let knob = |name, def| tree.knobs.at("gate_down", name, &target).unwrap_or(def);
-    let small_max = knob("small_max_rows", SMALL_F32_MAX_ROWS);
-    let large_min = knob("large_min_rows", LARGE_MIN_ROWS);
+    let plan = PlanTune::at(&tree.knobs, target);
+    let small_max = plan.small_max_rows();
+    let large_min = plan.large_min_rows();
     let (bm, bn) = if (rows <= small_max || (rows <= 32 && (!k.is_multiple_of(256) || k < 512)))
         && n.is_multiple_of(16)
     {
@@ -315,11 +318,11 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     let st_min = (w_a / 128).min(w_b / 128);
     let (n_tiles, m_tiles) = (n / bn, rows.div_ceil(bm));
     let base_ctas = 2 * m_tiles * n_tiles;
-    let sk_h = tree.knobs.at("gate_down", "splits", &target).map_or_else(
+    let sk_h = plan.splits().map_or_else(
         || {
-            knob("target_ctas", TARGET_CTAS)
+            plan.target_ctas()
                 .div_ceil(base_ctas)
-                .clamp(1, st_min.min(knob("max_sk_h", MAX_SK_H)))
+                .clamp(1, st_min.min(plan.max_sk_h()))
         },
         |v| v.clamp(1, st_min),
     );

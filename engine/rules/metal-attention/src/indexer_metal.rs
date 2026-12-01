@@ -18,9 +18,12 @@ const SOURCE: &str = concat!(
 const GUESS: f64 = 1.0e-12;
 
 // Capped at IDX_MAX_TILE = 256 to match acc_s in indexer_metal.metal.
-tessera_lower::knob!("indexer_metal", "tile_keys", 32, 256);
-tessera_lower::knob!("indexer_metal", "tiny_keys", 128, 8192);
-tessera_lower::knob!("indexer_metal", "small_rows", 1, 32);
+tessera_lower::knob_table! {
+    kernel "indexer_metal";
+    tile_keys, knob 32..=256, unset;
+    tiny_keys = TINY_KEYS, knob 128..=8192;
+    small_rows = SMALL_ROWS, knob 1..=32;
+}
 
 pub(crate) fn plain_fmt(form: &dyn Stored) -> Option<usize> {
     match form.name() {
@@ -79,17 +82,12 @@ fn tile_keys(s: &Sizes, tree: &Tree) -> usize {
         rows: s.rows as u64,
         chip: &tree.chip,
     };
-    if let Some(forced) = tree.knobs.at("indexer_metal", "tile_keys", &target) {
+    let tune = Tune::at(&tree.knobs, target);
+    if let Some(forced) = tune.tile_keys() {
         return forced;
     }
-    let tiny_keys = tree
-        .knobs
-        .at("indexer_metal", "tiny_keys", &target)
-        .unwrap_or(TINY_KEYS);
-    let small_rows = tree
-        .knobs
-        .at("indexer_metal", "small_rows", &target)
-        .unwrap_or(SMALL_ROWS);
+    let tiny_keys = tune.tiny_keys();
+    let small_rows = tune.small_rows();
     if s.rows == 1 && s.out_keys() <= tiny_keys {
         64
     } else if s.rows <= small_rows {

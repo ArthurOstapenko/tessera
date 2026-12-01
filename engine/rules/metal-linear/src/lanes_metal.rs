@@ -7,15 +7,16 @@ use tessera_linear::{Product, Variant};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kernels::finish;
 use tessera_lower::module::Target;
-use tessera_lower::{
-    Backend, Draft, GUESS, Kernel, Knobs, Launch, Load, Needs, Shape, Step, T, Tree, knob,
-};
+use tessera_lower::{Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
 
-knob!("lanes_metal", "max_rows", 1, 32);
-knob!("lanes_metal", "small_k", 32, 1024);
-knob!("lanes_metal", "small_n", 64, 4096);
-knob!("lanes_metal", "wide_simds", 1, 16);
-knob!("lanes_metal", "mrow_simds", 1, 16);
+tessera_lower::knob_table! {
+    kernel "lanes_metal";
+    max_rows = MAX_ROWS, knob 1..=32;
+    small_k = SMALL_K, knob 32..=1024;
+    small_n = SMALL_N, knob 64..=4096;
+    wide_simds = WIDE_SIMDS as usize, knob 1..=16;
+    mrow_simds = MROW_SIMDS as usize, knob 1..=16;
+}
 
 /// Backends this rule skips (Metal / portable GPU only).
 const LACKS: &[Backend] = Backend::Metal.others();
@@ -475,28 +476,18 @@ fn lanes_metal_launches(k: &LanesMetal, step: &Step) -> Vec<Launch> {
     k.product.launch(step, &[n, depth], k.mode.shape(m, n))
 }
 
-fn pick_mode(knobs: &Knobs, target: &Target, m: usize, n: usize, k: usize) -> Mode {
+fn pick_mode(tune: Tune<'_>, m: usize, n: usize, k: usize) -> Mode {
     let pair = k.is_multiple_of((2 * WIDE) as usize);
-    let small_k = knobs
-        .at("lanes_metal", "small_k", target)
-        .unwrap_or(SMALL_K);
-    let small_n = knobs
-        .at("lanes_metal", "small_n", target)
-        .unwrap_or(SMALL_N);
-    if k <= small_k {
+    if k <= tune.small_k() {
         Mode::SmallK { pair }
-    } else if n <= small_n {
+    } else if n <= tune.small_n() {
         let simds = if n <= 128 { 8 } else { 4 };
         Mode::SmallN { simds, pair }
     } else {
         let simds = if m > 1 {
-            knobs
-                .at("lanes_metal", "mrow_simds", target)
-                .map_or(MROW_SIMDS, |v| v as u32)
+            tune.mrow_simds() as u32
         } else {
-            knobs
-                .at("lanes_metal", "wide_simds", target)
-                .map_or(WIDE_SIMDS, |v| v as u32)
+            tune.wide_simds() as u32
         };
         Mode::WideN { simds, pair }
     }
@@ -504,17 +495,14 @@ fn pick_mode(knobs: &Knobs, target: &Target, m: usize, n: usize, k: usize) -> Mo
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (product, reads) = Product::find(tree, at)?;
-    let knobs = &tree.knobs;
     let target = Target {
         rows: product.m as u64,
         chip: &tree.chip,
     };
-    let max_rows = knobs
-        .at("lanes_metal", "max_rows", &target)
-        .unwrap_or(MAX_ROWS);
+    let tune = Tune::at(&tree.knobs, target);
     if product.picked.is_some()
         || product.m == 0
-        || product.m > max_rows
+        || product.m > tune.max_rows()
         || !product.k.is_multiple_of(WIDE as usize)
     {
         return None;
@@ -523,7 +511,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if name != BF16_FORM.name() && name != F32_FORM.name() {
         return None;
     }
-    let mode = pick_mode(knobs, &target, product.m, product.n, product.k);
+    let mode = pick_mode(tune, product.m, product.n, product.k);
     if u32::try_from(product.n).is_err()
         || product
             .k

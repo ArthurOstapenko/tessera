@@ -6,13 +6,15 @@ use tessera_graph::{Op, Order, View};
 use tessera_lower::form::{Load as Stored, kv_read, plain, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Term,
-    Tree, knob,
+    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 
-knob!("mla_metal", "splits", 1, 32);
-knob!("mla_metal", "split_goal", 1, 256);
-knob!("mla_metal", "split_min_keys", 64, 4096);
+tessera_lower::knob_table! {
+    kernel "mla_metal";
+    splits, knob 1..=32, unset;
+    split_goal, knob 1..=256, dynamic;
+    split_min_keys = 256, knob 64..=4096;
+}
 
 const MMA_THREADS: usize = 512;
 const GEN_THREADS: usize = 256;
@@ -77,22 +79,16 @@ fn select_entry(
     None
 }
 
-fn split_kv(knobs: &Knobs, target: &Target<'_>, rows: usize, hgroups: usize, seen: usize) -> usize {
+fn split_kv(tune: Tune<'_>, rows: usize, hgroups: usize, seen: usize) -> usize {
     let max_splits = (seen / 128).clamp(1, 32);
-    if let Some(s) = knobs.at("mla_metal", "splits", target) {
+    if let Some(s) = tune.splits() {
         return s.clamp(1, max_splits);
     }
-    let min_keys = knobs
-        .at("mla_metal", "split_min_keys", target)
-        .unwrap_or(256);
-    if seen < min_keys {
+    if seen < tune.split_min_keys() {
         return 1;
     }
     let groups = (rows * hgroups).max(1);
-    let default_goal: usize = if seen >= 4096 { 64 } else { 32 };
-    let goal = knobs
-        .at("mla_metal", "split_goal", target)
-        .unwrap_or(default_goal);
+    let goal = tune.split_goal(|| if seen >= 4096 { 64 } else { 32 });
     goal.div_ceil(groups).clamp(1, max_splits)
 }
 
@@ -379,7 +375,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         rows: rows as u64,
         chip: &tree.chip,
     };
-    let splits = split_kv(&tree.knobs, &target, rows, hgroups, seen);
+    let splits = split_kv(Tune::at(&tree.knobs, target), rows, hgroups, seen);
     let spec = Spec {
         rows,
         keys,

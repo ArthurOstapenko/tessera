@@ -17,9 +17,12 @@ const TRELLIS_LOCAL: &[(&str, &str)] = &[DOT_CUH];
 
 tessera_device::device_module!(pub(crate) rocm_trellis_source = Rocm("rocm_trellis.kernel", ROCM_TRELLIS, TRELLIS_LOCAL));
 
-tessera_lower::knob!("rocm_trellis_mma", "target_small", 1, 1024);
-tessera_lower::knob!("rocm_trellis_mma", "target_large", 1, 1024);
-tessera_lower::knob!("rocm_trellis_mma", "narrow_rows", 1, 16);
+tessera_lower::knob_table! {
+    kernel "rocm_trellis_mma";
+    target_small = 80, knob 1..=1024;
+    target_large = 96, knob 1..=1024;
+    narrow_rows = 4, knob 1..=16;
+}
 
 fn dtr_ks_for(m: usize, n: usize, k: usize, narrow_m: usize, targets: [usize; 2]) -> usize {
     let ibs = k / BLOCK;
@@ -58,9 +61,9 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         };
         return Some(plan_trellis_pre(tree, at, &d, epi, cfg));
     }
-    let knob = |name, base| tree.knobs.get("rocm_trellis_mma", name).unwrap_or(base);
-    let targets = [knob("target_small", 80), knob("target_large", 96)];
-    let ks = dtr_ks_for(m, n, k, knob("narrow_rows", 4), targets);
+    let tune = Tune::of(&tree.knobs);
+    let targets = [tune.target_small(), tune.target_large()];
+    let ks = dtr_ks_for(m, n, k, tune.narrow_rows(), targets);
     let mma = TrellisMma {
         m,
         n,

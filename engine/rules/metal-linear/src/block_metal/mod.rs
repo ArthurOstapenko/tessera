@@ -4,9 +4,7 @@ use tessera_graph::{Op, Order};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
-use tessera_lower::{
-    Arg, Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Step, T, Term, Tree,
-};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term, Tree};
 
 const THREADS: usize = 128;
 const TILE_ROWS: usize = 4;
@@ -21,37 +19,15 @@ const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("block_metal.metal");
 const GUESS: f64 = 1.0e-13;
 
-tessera_lower::knob!("block_metal", "small_n", 128, 8192);
-tessera_lower::knob!("block_metal", "splits", 1, 32);
-tessera_lower::knob!("block_metal", "split_min_k", 256, 16384);
-tessera_lower::knob!("block_metal", "min_kblocks", 1, 64);
-tessera_lower::knob!("block_metal", "max_ntiles", 1, 512);
-tessera_lower::knob!("block_metal", "goal_tgs", 1, 2048);
-tessera_lower::knob!("block_metal", "max_splits", 1, 32);
-
-struct BlockKnobs {
-    small_n: usize,
-    splits: Option<usize>,
-    split_min_k: usize,
-    min_kblocks: usize,
-    max_ntiles: usize,
-    goal_tgs: usize,
-    max_splits: usize,
-}
-
-impl BlockKnobs {
-    fn from(knobs: &Knobs, target: &Target) -> Self {
-        let get = |name, def| knobs.at("block_metal", name, target).unwrap_or(def);
-        Self {
-            small_n: get("small_n", SMALL_N),
-            splits: knobs.at("block_metal", "splits", target),
-            split_min_k: get("split_min_k", SPLIT_K_MIN_K),
-            min_kblocks: get("min_kblocks", SPLIT_K_MIN_BLOCKS),
-            max_ntiles: get("max_ntiles", SPLIT_K_MAX_TILES),
-            goal_tgs: get("goal_tgs", SPLIT_K_GOAL_TGS),
-            max_splits: get("max_splits", SPLIT_K_MAX),
-        }
-    }
+tessera_lower::knob_table! {
+    kernel "block_metal" as BlockKnobs;
+    small_n = SMALL_N, knob 128..=8192;
+    splits, knob 1..=32, unset;
+    split_min_k = SPLIT_K_MIN_K, knob 256..=16384;
+    min_kblocks = SPLIT_K_MIN_BLOCKS, knob 1..=64;
+    max_ntiles = SPLIT_K_MAX_TILES, knob 1..=512;
+    goal_tgs = SPLIT_K_GOAL_TGS, knob 1..=2048;
+    max_splits = SPLIT_K_MAX, knob 1..=32;
 }
 
 const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
@@ -117,22 +93,22 @@ fn uses_mma(m: usize) -> bool {
     (5..=8).contains(&m)
 }
 
-fn split_k(m: usize, n: usize, k: usize, cfg: &BlockKnobs) -> usize {
+fn split_k(m: usize, n: usize, k: usize, cfg: BlockKnobs<'_>) -> usize {
     if !uses_mma(m) {
         return 1;
     }
     let blocks = (k / 32).max(1);
-    if let Some(forced) = cfg.splits {
+    if let Some(forced) = cfg.splits() {
         return forced.min(blocks).max(1);
     }
     let n_tiles = n.div_ceil(32);
-    if k < cfg.split_min_k || n_tiles > cfg.max_ntiles {
+    if k < cfg.split_min_k() || n_tiles > cfg.max_ntiles() {
         return 1;
     }
-    let max_by_k = (k / 32) / cfg.min_kblocks;
-    cfg.goal_tgs
+    let max_by_k = (k / 32) / cfg.min_kblocks();
+    cfg.goal_tgs()
         .div_ceil(n_tiles)
-        .min(cfg.max_splits)
+        .min(cfg.max_splits())
         .min(max_by_k)
         .max(1)
 }
@@ -353,10 +329,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         rows: m as u64,
         chip: &tree.chip,
     };
-    let cfg = BlockKnobs::from(&tree.knobs, &target);
-    let ent = entry(form.name(), m, n, cfg.small_n)?;
-    let cols = cols_per_tg(form.name(), m, n, cfg.small_n);
-    let splits = split_k(m, n, k, &cfg);
+    let cfg = BlockKnobs::at(&tree.knobs, target);
+    let small_n = cfg.small_n();
+    let ent = entry(form.name(), m, n, small_n)?;
+    let cols = cols_per_tg(form.name(), m, n, small_n);
+    let splits = split_k(m, n, k, cfg);
     let d0 = Draft::new(
         BlockMetal {
             m,

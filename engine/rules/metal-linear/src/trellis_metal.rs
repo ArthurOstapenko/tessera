@@ -7,7 +7,7 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites::{Coded, Unscaled, group_launch, group_load};
 use tessera_lower::{
-    Arg, Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, knob,
+    Arg, Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
@@ -29,36 +29,37 @@ const GRP_BM: usize = 4;
 const GRP_SMEM: usize = 8 * BLOCK * 4 + GRP_BM * 4;
 const GUESS: f64 = 2.0e-11;
 
-knob!("trellis_metal", "splits", 1, 16);
-knob!("trellis_metal", "split_max_rows", 1, 8);
-knob!("trellis_metal", "split_goal", 1, 1024);
-knob!("trellis_metal", "split_cap", 1, 16);
-knob!("trellis_metal", "mid_rows", 8, 64);
-knob!("trellis_metal", "pf32_max_rows", 16, 2048);
+tessera_lower::knob_table! {
+    kernel "trellis_metal" as TrellisTune;
+    splits, knob 1..=16, unset;
+    split_max_rows = 8, knob 1..=8;
+    split_goal = 80, knob 1..=1024;
+    split_cap = 8, knob 1..=16;
+    mid_rows = 16, knob 8..=64;
+    pf32_max_rows = 32, knob 16..=2048;
+}
 
-knob!("picked_trellis_metal", "group_min_rows", 1, 512);
-knob!("picked_trellis_metal", "pf_min_rows", 1, 2048);
-knob!("picked_trellis_metal", "pf_density", 1, 32);
-knob!("picked_trellis_metal", "pf_bm32_per_expert", 1, 1024);
+tessera_lower::knob_table! {
+    kernel "picked_trellis_metal" as PickedTune;
+    group_min_rows = 16, knob 1..=512;
+    pf_min_rows = 64, knob 1..=2048;
+    pf_density = 2, knob 1..=32;
+    pf_bm32_per_expert = 16, knob 1..=1024;
+}
 
-fn split_k(knobs: &Knobs, target: &Target<'_>, m: usize, n: usize, k: usize) -> usize {
+fn split_k(tune: TrellisTune<'_>, m: usize, n: usize, k: usize) -> usize {
     let ibs = k / BLOCK;
-    let max_rows = knobs
-        .at("trellis_metal", "split_max_rows", target)
-        .unwrap_or(8);
-    if m > max_rows || ibs <= 1 {
+    if m > tune.split_max_rows() || ibs <= 1 {
         return 1;
     }
-    if let Some(s) = knobs.at("trellis_metal", "splits", target) {
+    if let Some(s) = tune.splits() {
         let s = s.min(ibs);
         if ibs.is_multiple_of(s) {
             return s;
         }
     }
-    let goal = knobs
-        .at("trellis_metal", "split_goal", target)
-        .unwrap_or(80);
-    let cap = knobs.at("trellis_metal", "split_cap", target).unwrap_or(8);
+    let goal = tune.split_goal();
+    let cap = tune.split_cap();
     let want = goal.div_ceil(n / BLOCK).clamp(1, cap).min(ibs);
     (1..=ibs.min(cap))
         .filter(|d| ibs.is_multiple_of(*d))
@@ -569,11 +570,10 @@ fn drafts(d: &Dense, knobs: &Knobs, chip: &str) -> Vec<Draft> {
         rows: m as u64,
         chip,
     };
-    let splits = split_k(knobs, &target, m, n, k);
-    let mid_rows = knobs.at("trellis_metal", "mid_rows", &target).unwrap_or(16);
-    let pf32_max_rows = knobs
-        .at("trellis_metal", "pf32_max_rows", &target)
-        .unwrap_or(32);
+    let tune = TrellisTune::at(knobs, target);
+    let splits = split_k(tune, m, n, k);
+    let mid_rows = tune.mid_rows();
+    let pf32_max_rows = tune.pf32_max_rows();
     let (suh, svh) = match d.turn {
         Some([u, v]) => (Some(u), Some(v)),
         None => (None, None),
@@ -634,15 +634,10 @@ fn eval_unscaled_rotated(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String
         rows: m as u64,
         chip: &tree.chip,
     };
-    let splits = split_k(&tree.knobs, &target, m, n, k);
-    let mid_rows = tree
-        .knobs
-        .at("trellis_metal", "mid_rows", &target)
-        .unwrap_or(16);
-    let pf32_max_rows = tree
-        .knobs
-        .at("trellis_metal", "pf32_max_rows", &target)
-        .unwrap_or(32);
+    let tune = TrellisTune::at(&tree.knobs, target);
+    let splits = split_k(tune, m, n, k);
+    let mid_rows = tune.mid_rows();
+    let pf32_max_rows = tune.pf32_max_rows();
     let kernel = TrellisMetal {
         shape: [m, n, k],
         splits,
@@ -936,23 +931,11 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         rows: site.rows as u64,
         chip: &tree.chip,
     };
-    let group_min = tree
-        .knobs
-        .at("picked_trellis_metal", "group_min_rows", &target)
-        .unwrap_or(16);
-    if site.count <= MAX_GROUP_EXPERTS && site.rows >= group_min {
-        let pf_min = tree
-            .knobs
-            .at("picked_trellis_metal", "pf_min_rows", &target)
-            .unwrap_or(64);
-        let pf_density = tree
-            .knobs
-            .at("picked_trellis_metal", "pf_density", &target)
-            .unwrap_or(2);
-        let bm32_per = tree
-            .knobs
-            .at("picked_trellis_metal", "pf_bm32_per_expert", &target)
-            .unwrap_or(16);
+    let tune = PickedTune::at(&tree.knobs, target);
+    if site.count <= MAX_GROUP_EXPERTS && site.rows >= tune.group_min_rows() {
+        let pf_min = tune.pf_min_rows();
+        let pf_density = tune.pf_density();
+        let bm32_per = tune.pf_bm32_per_expert();
         let prefill = site.rows >= pf_min && site.rows >= site.count.saturating_mul(pf_density);
         let bm = if !prefill {
             GRP_BM

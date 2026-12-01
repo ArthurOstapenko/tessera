@@ -6,9 +6,7 @@ use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Coded, group_launch, group_load};
-use tessera_lower::{
-    Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Tree, knob,
-};
+use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Tree};
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
 pub(crate) const MAX_GROUP_EXPERTS: usize = 2047;
@@ -22,8 +20,11 @@ pub(crate) const MOE_LOCAL: &[(&str, &str)] = &[("moe.cuh", include_str!("moe.cu
 
 tessera_device::device_module!(pub(crate) rocm_moe_source = Rocm("rocm_moe.kernel", ROCM_MOE, MOE_LOCAL));
 
-knob!("rocm_picked_trellis", "split_goal", 1, 4096);
-knob!("rocm_picked_trellis", "split_max_groups", 1, 4096);
+tessera_lower::knob_table! {
+    kernel "rocm_picked_trellis";
+    split_goal = 400, knob 1..=4096;
+    split_max_groups = 256, knob 1..=4096;
+}
 
 pub(crate) fn max_pick_tiles(rows: usize, count: usize, bm: usize) -> usize {
     rows.min(rows / bm + count + 1)
@@ -40,17 +41,14 @@ pub(crate) fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
 
 /// K splits so that low-row decode fills the device.
 pub(crate) fn pick_ks(knobs: &Knobs, s: &Coded) -> usize {
+    let tune = Tune::of(knobs);
     let blocks = s.k / BLOCK;
     let groups = s.rows * (s.n / BLOCK);
-    let most = knobs
-        .get("rocm_picked_trellis", "split_max_groups")
-        .unwrap_or(256);
+    let most = tune.split_max_groups();
     if blocks <= 1 || groups >= most {
         return 1;
     }
-    let goal = knobs
-        .get("rocm_picked_trellis", "split_goal")
-        .unwrap_or(400);
+    let goal = tune.split_goal();
     let want = goal.div_ceil(groups.max(1)).min(blocks);
     let mut best = 1;
     for d in 2..=want {
