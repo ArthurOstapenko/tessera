@@ -360,6 +360,25 @@ pub trait GenerateImage: Send + Sync {
     -> Result<Vec<Image>, Error>;
 }
 
+/// Reads and changes a running model's recipe, as JSON.
+pub trait Tune: Send + Sync {
+    /// The choices a recipe can make here.
+    fn schema(&self) -> serde_json::Value;
+    /// The running recipe and the last reload's state.
+    fn recipe(&self) -> serde_json::Value;
+    /// The lowering of `ask`, without a change to the model.
+    fn explain(&self, ask: &[u8]) -> Result<serde_json::Value, String>;
+    /// Reloads the model under the recipe in `ask`.
+    fn apply(&self, ask: &[u8]) -> Result<serde_json::Value, String>;
+    /// Answers `prompt` through `generator`, profiling each kernel.
+    fn measure(
+        &self,
+        prompt: Vec<u32>,
+        tokens: usize,
+        generator: &dyn Generator,
+    ) -> Result<serde_json::Value, String>;
+}
+
 /// A loaded model: each trait it serves.
 pub struct Model {
     pub info: Info,
@@ -373,4 +392,6 @@ pub struct Model {
     pub strict: bool,
     /// Counts requests that ask for a profile, when enabled.
     pub asks: Option<tessera_engine::Asks>,
+    /// Recipe changes at run time, under `--tune`.
+    pub tune: Option<Arc<dyn Tune>>,
 }

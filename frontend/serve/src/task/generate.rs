@@ -1,6 +1,7 @@
 //! Text generation, batched over slots and ranks.
 
 use super::intake::{Arrival, Feed, Wake};
+use super::tune::{Tuner, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::Links;
 use crate::start::Options;
@@ -14,7 +15,7 @@ use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Asker, Seated, Turn};
 use tessera_engine::{Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore};
 use tessera_engine::{Recipe, Settings, Steps};
-use tessera_tasks::api::Score;
+use tessera_tasks::api::{Score, Tune};
 use tessera_tasks::{Generate, Guides, Job, Queued, Steer, VisionTower};
 
 /// Explicit sidecar vision checkpoint path.
@@ -26,6 +27,7 @@ pub static ENTRY: Entry = Entry {
     flags: &[
         Flag::switch("--guided"),
         Flag::switch("--reuse-prefix"),
+        Flag::switch("--tune"),
         Flag::text("--manifest", "<name>"),
         Flag::text("--weight-dtype", "<form>"),
         VISION_PATH,
@@ -490,7 +492,7 @@ impl Drop for WakeGuard {
 
 /// Fills the slot with `generate`. Returns the job queue.
 pub(super) fn queue(load: &Load, generate: Generate, score: bool) -> Feed<Job> {
-    seated(load, generate, score, None)
+    seated(load, generate, score, None, None)
 }
 
 /// As `queue`. Each job that enters the queue tells `seat`.
@@ -499,6 +501,7 @@ fn seated(
     generate: Generate,
     score: bool,
     seat: Option<Asker>,
+    tune: Option<Arc<dyn Tune>>,
 ) -> Feed<Job> {
     let generate = Arc::new(generate);
     let (queue, jobs) = mpsc::channel::<Job>();
@@ -531,6 +534,7 @@ fn seated(
         m.chat = Some(generate);
         m.generator = Some(queued.clone());
         m.score = score.then_some(queued as Arc<dyn Score>);
+        m.tune = tune;
     });
     feed
 }
@@ -548,8 +552,18 @@ struct Source<'a> {
 impl Source<'_> {
     /// Opens the engine and loads every weight.
     fn engine(&self, links: Option<Links>, progress: &Progress) -> Result<Engine, String> {
+        self.engine_as(&self.recipe, links, progress)
+    }
+
+    /// As `engine`, under `recipe`.
+    fn engine_as(
+        &self,
+        recipe: &Recipe,
+        links: Option<Links>,
+        progress: &Progress,
+    ) -> Result<Engine, String> {
         let o = self.o;
-        let at = (&self.recipe, &self.settings);
+        let at = (recipe, &self.settings);
         let count = self.graph.weights.len() as u32;
         let mut engine = phase(progress, "compile", |_| {
             o.ranks.open(links, self.graph.clone(), o.max_model_len, at)
@@ -587,13 +601,31 @@ impl Source<'_> {
     }
 }
 
-/// Steps `batch` on its turns until the model must leave.
-fn serve(mut batch: Batch, jobs: &mut Feed<Job>, seat: &Seated) -> Result<Parked, String> {
+/// Why `serve` stopped stepping.
+enum Stopped {
+    /// The model must leave the device.
+    Left(Parked),
+    /// An apply asked for this recipe.
+    Retune(Parked, Box<Recipe>),
+}
+
+/// Steps `batch` until the model must leave or reload.
+fn serve(
+    mut batch: Batch,
+    jobs: &mut Feed<Job>,
+    seat: &Seated,
+    tuner: Option<&Tuner>,
+) -> Result<Stopped, String> {
+    let park = |b: Batch| b.park().map_err(|e| e.to_string());
     loop {
         match seat.next() {
             Turn::Step { admit } => batch.admitting(admit),
-            Turn::Leave => return batch.park().map_err(|e| e.to_string()),
+            Turn::Leave => return Ok(Stopped::Left(park(batch)?)),
             Turn::Load => continue,
+        }
+        if let Some(recipe) = tuner.and_then(Tuner::take) {
+            seat.stepped((false, batch.running()), batch.bytes());
+            return Ok(Stopped::Retune(park(batch)?, Box::new(recipe)));
         }
         for (request, sink) in jobs.ready(batch.busy()) {
             batch.submit(request, sink);
@@ -688,7 +720,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     if recipe.config.is_none() {
         recipe.config = loaded.config;
     }
-    let source = Source {
+    let mut source = Source {
         o,
         graph: loaded.graph,
         weights: loaded.weights,
@@ -715,7 +747,18 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         sampling: true,
         vision,
     };
-    let mut jobs = seated(load, generate, scores, Some(seat.asker()));
+    let tuner = match load.on("--tune") {
+        true => {
+            let (name, chunk) = (&load.info.name, engine.chunk(o.max_batch_rows));
+            let asker = (seat.asker(), load.asks.clone());
+            let tuner = Tuner::new(name, &engine, &source.graph, chunk, &source.recipe, asker);
+            tuner.attach(&mut engine);
+            Some(Arc::new(tuner.ranked(!o.ranks.alone())))
+        }
+        false => None,
+    };
+    let tune = tuner.clone().map(|t| t as Arc<dyn Tune>);
+    let mut jobs = seated(load, generate, scores, Some(seat.asker()), tune);
     let mut parked = Parked::default();
     loop {
         let mut batch = Batch::resumed(&mut engine, Box::new(Fair), parked);
@@ -725,10 +768,27 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         if load.on("--reuse-prefix") || kv_on {
             batch.reuse();
         }
-        parked = serve(batch, &mut jobs, &seat)?;
+        let stopped = serve(batch, &mut jobs, &seat, tuner.as_deref())?;
         drop(engine);
-        seat.left();
-        engine = source.enter(&seat, None, &Progress::default())?;
+        engine = match (stopped, &tuner) {
+            (Stopped::Retune(held, recipe), Some(tuner)) => {
+                parked = held;
+                let open = |r: &Recipe| source.engine_as(r, None, &Progress::default());
+                let start = Instant::now();
+                let (engine, now) = reopen(tuner, &source.recipe, *recipe, open)?;
+                seat.loaded(engine.bytes(), start.elapsed().as_secs_f64(), engine.memory());
+                source.recipe = now;
+                engine
+            }
+            (Stopped::Left(held) | Stopped::Retune(held, _), _) => {
+                parked = held;
+                seat.left();
+                source.enter(&seat, None, &Progress::default())?
+            }
+        };
         let _ = attach_kv(o, &settings, &mut engine)?;
+        if let Some(tuner) = &tuner {
+            tuner.attach(&mut engine);
+        }
     }
 }

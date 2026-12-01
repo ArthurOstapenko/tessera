@@ -19,6 +19,8 @@ macro_rules! entries {
 }
 
 entries!(generate, draft, mtp, embed, klein, sprite; mtp::DUAL);
+mod tune;
+pub(crate) use tune::route as tune_route;
 
 #[cfg(test)]
 mod generate_test;
@@ -197,6 +199,7 @@ impl<'a> Load<'a> {
             score: None,
             strict: self.options.strict,
             asks: self.asks.clone(),
+            tune: None,
         };
         with(&mut model);
         let _ = self.slot.set(model);

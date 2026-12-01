@@ -245,6 +245,7 @@ fn custom_slot(
         score: None,
         strict: true,
         asks: None,
+        tune: None,
         image: None,
         embed: None,
     })

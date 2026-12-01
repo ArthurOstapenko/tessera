@@ -22,6 +22,7 @@ fn make_slot(generator: &Arc<MockGenerator>, response: Option<ResponseParser>) -
         score: None,
         strict: true,
         asks: None,
+        tune: None,
     });
     slot
 }

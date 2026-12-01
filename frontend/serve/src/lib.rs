@@ -480,6 +480,7 @@ pub fn route(slot: &Slot, request: &Request) -> Response {
             model_card(std::iter::once(slot), &path["/v1/models/".len()..], None)
         }
         ("GET", "/metrics") => metrics::metrics(),
+        (method, path) if path.starts_with("/tune/") => task::tune_route(slot, method, path, body),
         ("POST", "/tokenize") => tokenize(slot, body),
         ("POST", "/detokenize") => detokenize(slot, body),
         ("POST", "/v1/embeddings") => {

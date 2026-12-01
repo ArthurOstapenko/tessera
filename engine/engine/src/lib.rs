@@ -13,7 +13,7 @@ use tessera_graph::DimName::{
 };
 use tessera_graph::{EntryKind, Role};
 use tessera_lower::{Cache, Device, PEEK, Slot, Wants};
-use tessera_run::{Ranks, Run, open};
+use tessera_run::{Run, open};
 use tessera_run_device as _;
 
 mod model;
@@ -35,7 +35,7 @@ pub use guide::{
 };
 pub use model::Model;
 pub use ple::{PleConfig, PleRowFormat, PleStore, PleTable};
-pub use probe::Launch;
+pub use probe::{Launch, Probe};
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
 pub(crate) use tessera_engine_hooks::Hooks;
@@ -70,13 +70,15 @@ macro_rules! metric {
     };
 }
 pub use tessera_graph::{
-    Bf16, DType, DimExpr, DimName, E4M3, F16, Graph, MoeShard, PathSeg, Shape,
+    Bf16, DType, DimExpr, DimName, E4M3, F16, Graph, MoeShard, Op, PathSeg, Shape, layers,
 };
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
+pub use tessera_lower::kept::LAYOUTS;
+pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
-    Compute, Dtype, Filed, Knobs, Pick, Pins, Recipe, Settings, Site, Weight, WeightShare, form,
-    kept_row_widths,
+    Compute, Dtype, Filed, Knobs, Pick, Pins, Plan, Recipe, Report, SITES, Settings, Site, Weight,
+    WeightShare, form, kept_row_widths, knobs, labels, rules,
 };
 pub use tessera_mem::form as storage;
 pub use tessera_mem::{block, trellis};
@@ -84,7 +86,8 @@ pub use tessera_mem::{block, trellis};
 pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;
 pub use tessera_run::{
-    Grid, built, check, configure, gpu, missing, pinning, pressure, select, sizer, unbuilt,
+    Grid, Profile, Ranks, built, check, configure, gpu, missing, pinning, pressure, select, sizer,
+    unbuilt,
 };
 pub use tessera_trace::{Linear, Norm, Vector};
 pub use tessera_turns as turns;

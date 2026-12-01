@@ -101,9 +101,18 @@ impl Lowering<'_> {
             true => format!("prefill rows={filled}"),
             false => format!("rows={filled}"),
         };
+        let (_, owned, split, split_owned) = self.graphs;
+        let is = |v: &Variant| v.as_ref().is_some_and(|(g, _)| std::ptr::eq(g, graph));
+        let picked = match (is(owned), is(split), is(split_owned)) {
+            (true, ..) => Picked::Owned,
+            (_, true, _) => Picked::Split,
+            (.., true) => Picked::SplitOwned,
+            _ => Picked::Base,
+        };
         Ok(Lowered {
             report,
             plan: plan.0.clone(),
+            picked,
         })
     }
 }
@@ -112,6 +121,16 @@ impl Lowering<'_> {
 pub struct Lowered {
     pub report: Report,
     pub plan: Plan,
+    pub picked: Picked,
+}
+
+/// The graph a lowered plan's nodes belong to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Picked {
+    Base,
+    Owned,
+    Split,
+    SplitOwned,
 }
 
 /// An engine's graphs and device, held apart from its runner.
@@ -125,6 +144,7 @@ pub struct Probe {
     slots: usize,
     context: usize,
     device: Device,
+    name: String,
 }
 
 impl Probe {
@@ -141,6 +161,33 @@ impl Probe {
         };
         view.explain(&mut Cache::default(), launch)
     }
+
+    /// The device's name.
+    pub fn device(&self) -> &str {
+        &self.name
+    }
+
+    /// The backend and architecture names, such as `cuda`, `sm_121`.
+    pub fn chip(&self) -> (&str, &str) {
+        let platform = &self.device.platform;
+        (&platform.backend, &platform.arch)
+    }
+
+    /// The graph lowering reads, before any row split.
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    /// The graph `lowered`'s plan nodes belong to.
+    pub fn graph_of(&self, lowered: &Lowered) -> &Graph {
+        let variant = match lowered.picked {
+            Picked::Base => &None,
+            Picked::Owned => &self.owned,
+            Picked::Split => &self.split,
+            Picked::SplitOwned => &self.split_owned,
+        };
+        variant.as_ref().map_or(&self.graph, |(g, _)| g)
+    }
 }
 
 impl Engine {
@@ -156,6 +203,7 @@ impl Engine {
             slots: self.slots,
             context: self.context,
             device: self.device.clone(),
+            name: self.device(),
         }
     }
 }

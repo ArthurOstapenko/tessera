@@ -268,7 +268,8 @@ impl Recipe {
     }
 }
 
-const SITES: [(&str, Site); 7] = [
+/// Each site a dtype rule can name, by its name.
+pub const SITES: [(&str, Site); 7] = [
     ("norm", Site::Norm),
     ("softmax", Site::Softmax),
     ("logits", Site::Logits),
@@ -517,6 +518,18 @@ pub fn register_knob(knob: Knob) {
     } else {
         guard.push(knob);
     }
+}
+
+/// Every registered knob, static and guest, by kernel and name.
+pub fn knobs() -> Vec<Knob> {
+    let mut all: Vec<Knob> = KNOBS.iter().copied().collect();
+    let guard = GUEST_KNOBS
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("knobs");
+    all.extend(guard.iter().copied());
+    all.sort_by_key(|k| (k.kernel, k.name));
+    all
 }
 
 /// Finds a registered static or guest knob.

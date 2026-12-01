@@ -106,6 +106,10 @@
           "takes": false
         },
         {
+          "flag": "--tune",
+          "takes": false
+        },
+        {
           "flag": "--manifest",
           "takes": true
         },

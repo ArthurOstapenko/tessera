@@ -21,6 +21,12 @@ fn api_key_auth() {
     assert!(o.flag("--api-key", "k".into()).is_some());
     assert_eq!(auth_status("GET", "/health", None), None);
     assert_eq!(auth_status("POST", "/v1/chat/completions", None), Some(401));
+    for (method, path) in [("GET", "/tune/schema"), ("POST", "/tune/apply")] {
+        assert_eq!(auth_status(method, path, None), Some(401));
+    }
+    let slot = loaded(&Arc::new(MockGenerator::default()), false);
+    assert_eq!(json(&slot, "/tune/schema", None).0, 404);
+    assert_eq!(json(&slot, "/tune/apply", Some(json!({}))).0, 404);
     assert_eq!(
         auth_status("POST", "/v1/messages", Some(("x-api-key", "x"))),
         Some(401)

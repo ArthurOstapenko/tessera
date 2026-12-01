@@ -1,3 +1,4 @@
+use crate::probe::{Launch, Picked};
 use crate::ranks::{decode_visual, encode_visual, zigzag_order};
 use crate::testing::{float_weights, host_settings, loopback_links, row, two_place};
 use crate::{Engine, VisualPrompt, VisualSpan};
@@ -185,6 +186,15 @@ fn multimodal_mla_ranks() {
         lead.last(&[row(0, 7, 28)]).unwrap(),
         alone.last(&[row(0, 7, 28)]).unwrap()
     );
+    // Sixteen rows split in halves of eight, each owned.
+    let probe = lead.probe();
+    let lowered = probe.explain(&Recipe::default(), Launch::Prefill(16));
+    let lowered = lowered.unwrap();
+    assert_eq!(lowered.picked, Picked::SplitOwned);
+    let graph = probe.graph_of(&lowered);
+    assert!(!std::ptr::eq(graph, probe.graph()));
+    let covered = lowered.plan.steps.iter().flat_map(|s| &s.covers);
+    assert!(covered.clone().all(|c| (c.0 as usize) < graph.nodes.len()));
     lead.dismiss().unwrap();
     follower.join().unwrap();
 }

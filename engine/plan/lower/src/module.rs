@@ -91,6 +91,8 @@ pub struct Base {
     /// The Rust file that holds the definition.
     pub file: &'static str,
     pub defines: &'static [Define],
+    /// Values of concrete names for some plans.
+    pub entries: &'static [Entry<'static>],
 }
 
 /// One backend's source file for a base.
@@ -100,6 +102,8 @@ pub struct Module {
     pub krate: &'static str,
     /// The source file name in the crate's `src`.
     pub file: &'static str,
+    /// The rule that drafts its kernels.
+    pub rule: &'static str,
     /// The file as written.
     pub raw: &'static str,
     /// Gives the text the backend compiles.
@@ -283,12 +287,22 @@ impl Base {
     pub fn key(&self) -> String {
         key(self.krate, self.file)
     }
+
+    /// The name knobs use for this kernel, such as `attn_res`.
+    pub const fn kernel(&self) -> &'static str {
+        stem(self.file)
+    }
 }
 
 impl Module {
     /// The key of the base this file implements.
     pub fn key(&self) -> String {
         key(self.krate, self.file)
+    }
+
+    /// The name knobs use for this kernel.
+    pub const fn kernel(&self) -> &'static str {
+        stem(self.file)
     }
 
     /// The backend the crate name gives.
@@ -339,16 +353,28 @@ impl Module {
         knobs: &Knobs,
         target: &Target,
     ) -> Tune<N> {
-        let kernel = stem(self.file);
         let mut out = [None; N];
         for (value, d) in out.iter_mut().zip(defines) {
-            if !self.uses(d.define) {
-                continue;
-            }
-            let set = d.knob.and_then(|_| knobs.at(kernel, d.name, target));
-            *value = set.or(self.fixed(d, target));
+            *value = self.value(d, knobs, target).map(|(v, _)| v);
         }
         Tune(out)
+    }
+
+    /// The value of `d`, and whether a knob set it.
+    pub fn value(
+        &'static self,
+        d: &Define,
+        knobs: &Knobs,
+        target: &Target,
+    ) -> Option<(usize, bool)> {
+        if !self.uses(d.define) {
+            return None;
+        }
+        let set = d.knob.and_then(|_| knobs.at(self.kernel(), d.name, target));
+        match set {
+            Some(v) => Some((v, true)),
+            None => self.fixed(d, target).map(|v| (v, false)),
+        }
     }
 
     /// The text after one `#define` for each of `values`.
@@ -413,7 +439,7 @@ impl Module {
 
     /// No flags, then one `kernel:knob=value` for each knob value.
     pub fn sweep(&'static self) -> Vec<Vec<String>> {
-        let kernel = stem(self.file);
+        let kernel = self.kernel();
         let mut out = vec![Vec::new()];
         for (_, d, value) in self.takes() {
             if d.knob.is_some() {
@@ -651,6 +677,7 @@ macro_rules! kernel_base {
                     krate: $crate::module::home(file!()),
                     file: file!(),
                     defines: &DEFINES,
+                    entries: ENTRIES,
                 };
             }
         };
@@ -812,6 +839,7 @@ macro_rules! kernel_module {
         pub(crate) static MODULE: $crate::module::Module = $crate::module::Module {
             krate: $crate::module::home(file!()),
             file: $file,
+            rule: $rule,
             raw: include_str!($file),
             // The crate root names its text function.
             flat: super::kernel_text,

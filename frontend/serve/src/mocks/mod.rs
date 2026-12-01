@@ -15,7 +15,7 @@ use image::MockImage;
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::Info;
+use tessera_tasks::api::{Info, Tune};
 pub(crate) use tokens::MockTokens;
 
 /// The mocks as model `m`, 16 tokens of context.
@@ -30,7 +30,22 @@ pub(crate) fn loaded_with(
     response: Option<ResponseParser>,
 ) -> Slot {
     let slot: Slot = Arc::new(OnceLock::new());
-    let _ = slot.set(Model {
+    let _ = slot.set(model(generator, strict, response));
+    slot
+}
+
+/// Like `loaded`, with `tune` for the `--tune` routes.
+pub(crate) fn tuned(generator: &Arc<MockGenerator>, tune: Arc<dyn Tune>) -> Slot {
+    let slot: Slot = Arc::new(OnceLock::new());
+    let mut m = model(generator, true, None);
+    m.tune = Some(tune);
+    let _ = slot.set(m);
+    slot
+}
+
+/// The mocks as one model.
+fn model(generator: &Arc<MockGenerator>, strict: bool, response: Option<ResponseParser>) -> Model {
+    Model {
         info: Info {
             name: "m".into(),
             context: 16,
@@ -43,8 +58,8 @@ pub(crate) fn loaded_with(
         score: Some(generator.clone()),
         strict,
         asks: None,
-    });
-    slot
+        tune: None,
+    }
 }
 
 /// Model `m` with the GLM-5.3 template and sentinel fallback.
@@ -63,6 +78,7 @@ pub(crate) fn loaded_glm53(generator: &Arc<MockGenerator>) -> Slot {
         score: None,
         strict: true,
         asks: None,
+        tune: None,
     });
     slot
 }

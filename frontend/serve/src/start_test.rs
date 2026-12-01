@@ -122,6 +122,7 @@ fn dead_slot(reject_enqueue: bool) -> Slot {
         score: Some(dead),
         strict: false,
         asks: None,
+        tune: None,
     });
     slot
 }
