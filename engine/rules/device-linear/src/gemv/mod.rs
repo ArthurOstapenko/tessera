@@ -21,6 +21,8 @@ tessera_lower::knob!("fast_gemv_mxfp8", "load_hint", 0, 2);
 tessera_lower::knob!("fast_gemv_mxfp8", "unroll", 1, 8);
 tessera_lower::knob!("fast_gemv_int4_g32", "min_blocks", 1, 16);
 tessera_lower::knob!("fast_gemv_int4_g32", "warps", 1, 16);
+tessera_lower::knob!("fast_gemv_f32", "warps", 1, 32);
+tessera_lower::knob!("fast_gemv_f32", "min_blocks", 1, 16);
 
 const GEMV: &str = include_str!("gemv.cu");
 const ROCM_GEMV: &str = include_str!("rocm.cu");
@@ -125,12 +127,19 @@ fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize, x_bf16: bool, y_bf16
             n.div_ceil(warps),
             trip(8, 8, 3, 48),
         ),
-        (false, Bf16Narrow | Bf16Narrow4 | F32 | F32Narrow) => (
+        (false, Bf16Narrow | Bf16Narrow4) => (
             "tessera_gemv_bf16_narrow",
             "fast_gemv_bf16",
             warps * 4,
             n,
             trip(8, 8, 3, 48),
+        ),
+        (false, F32 | F32Narrow) => (
+            "tessera_gemv_f32_narrow",
+            "fast_gemv_f32",
+            warps * 4,
+            n,
+            trip(4, 4, 2, 32),
         ),
         (false, Mxfp8) => (
             warped_entry("tessera_gemv_mxfp8", &MXFP8_ENTRIES, warps, x_bf16, y_bf16),
@@ -220,6 +229,7 @@ fn blk_def(kind: GemvKind) -> &'static str {
     match kind {
         GemvKind::Mxfp8 => "GEMV_MXFP8_BLK",
         GemvKind::Int4 => "GEMV_INT4_BLK",
+        GemvKind::F32 | GemvKind::F32Narrow => "GEMV_F32_BLK",
         _ => "GEMV_BF16_BLK",
     }
 }
@@ -312,6 +322,7 @@ fn gemv_source(k: &FastGemv) -> Source {
         let def = match k.kind {
             GemvKind::Mxfp8 => "GEMV_MXFP8_WARPS",
             GemvKind::Int4 => "GEMV_INT4_WARPS",
+            GemvKind::F32 | GemvKind::F32Narrow => "GEMV_F32_WARPS",
             _ => "GEMV_BF16_WARPS",
         };
         defs.push((def, k.warps));
@@ -420,6 +431,7 @@ fn cuda_kind(
             return Some(Err(format!("k={k} is not a multiple of 1024 for int4_g32")));
         }
         "int4_g32" => return Some(Err(format!("n={n} is not even for int4_g32"))),
+        "f32" if k.is_multiple_of(4) && n <= narrow_max_n && k >= 256 => GemvKind::F32Narrow,
         "f32" if n <= 128 => return None,
         other => {
             return Some(Err(format!(
@@ -546,6 +558,11 @@ fn check_gemv(
                 .knobs
                 .get("fast_gemv_int4_g32", "warps")
                 .unwrap_or(WARPS);
+            let custom = w != WARPS;
+            (w, custom, min_blocks, None, None, None)
+        } else if matches!(kind, GemvKind::F32 | GemvKind::F32Narrow) {
+            let def_w = if n <= 16 && k >= 4096 { 16 } else { WARPS };
+            let w = tree.knobs.get("fast_gemv_f32", "warps").unwrap_or(def_w);
             let custom = w != WARPS;
             (w, custom, min_blocks, None, None, None)
         } else {

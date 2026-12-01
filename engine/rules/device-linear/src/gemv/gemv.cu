@@ -14,6 +14,9 @@
 #ifndef GEMV_INT4_WARPS
 #define GEMV_INT4_WARPS TM_WARPS
 #endif
+#ifndef GEMV_F32_WARPS
+#define GEMV_F32_WARPS TM_WARPS
+#endif
 #ifndef GEMV_MXFP8_PREFETCH
 #define GEMV_MXFP8_PREFETCH 1
 #endif
@@ -31,6 +34,9 @@
 #endif
 #ifndef GEMV_INT4_BLK
 #define GEMV_INT4_BLK 2
+#endif
+#ifndef GEMV_F32_BLK
+#define GEMV_F32_BLK 2
 #endif
 
 #if defined(TESSERA_CUDA)
@@ -119,6 +125,35 @@ extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) voi
     u32 lane = threadIdx.x & 31u;
     float s = fg_dot8_bf16(x, w + u64(row) * k, k, lane);
     if (lane == 0u) mma::store_y(out, row, dl_gemv_act(s, mode, a, b, other, row));
+}
+
+// Streaming 4-F32 narrow decode GEMV, one block per output row.
+extern "C" __global__ __launch_bounds__(GEMV_F32_WARPS * 32, GEMV_F32_BLK) void tessera_gemv_f32_narrow(
+    const mma::x_t* x, const float* w, const float* other, mma::y_t* out, u32 n, u32 k,
+    u32 mode, float a, float b) {
+    __shared__ float part[GEMV_F32_WARPS];
+    u32 row = blockIdx.x;
+    if (row >= n) return;
+    u32 tid = threadIdx.x;
+    const float* wr = w + u64(row) * k;
+    float acc = 0.0f;
+    for (u32 i = tid << 2; i < k; i += (GEMV_F32_WARPS << 7)) {
+        uint4 wv = fg_ld_nc4(wr + i);
+        float4 xv = mma::load_x4(x + i);
+        acc = fmaf(__uint_as_float(wv.x), xv.x,
+                   fmaf(__uint_as_float(wv.y), xv.y,
+                        fmaf(__uint_as_float(wv.z), xv.z,
+                             fmaf(__uint_as_float(wv.w), xv.w, acc))));
+    }
+    float ws = fg_warp_sum(acc);
+    if ((tid & 31u) == 0u) part[tid >> 5] = ws;
+    prim::block_sync();
+    if (tid == 0u) {
+        float s = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < GEMV_F32_WARPS; wi++) s += part[wi];
+        mma::store_y(out, row, dl_gemv_act(s, mode, a, b, other, row));
+    }
 }
 
 // Streaming 8-BF16 narrow decode GEMV, one block per output row.

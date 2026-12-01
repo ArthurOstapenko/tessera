@@ -59,6 +59,7 @@ pub(super) enum MmKind {
     Int4WideSplit,
     Int4Tall,
     Int4TallSplit,
+    F32Narrow,
 }
 
 impl MmKind {
@@ -80,6 +81,7 @@ impl MmKind {
             | MmKind::Mxfp8TallDbufSplit => "fast_mm_mxfp8_sk",
             MmKind::Int4 | MmKind::Int4Wide | MmKind::Int4Tall => "fast_mm_int4",
             MmKind::Int4Split | MmKind::Int4WideSplit | MmKind::Int4TallSplit => "fast_mm_int4_sk",
+            MmKind::F32Narrow => "fast_mm_f32",
         }
     }
 
@@ -107,6 +109,7 @@ impl MmKind {
             MmKind::Int4WideSplit => "tessera_mm_int4_r16_sk",
             MmKind::Int4Tall => "tessera_mm_int4_r64",
             MmKind::Int4TallSplit => "tessera_mm_int4_r64_sk",
+            MmKind::F32Narrow => "tessera_mm_f32_narrow",
         }
     }
 
@@ -155,7 +158,8 @@ impl MmKind {
             | MmKind::Mxfp8TallDbuf
             | MmKind::Mxfp8TallDbufSplit
             | MmKind::Int4Tall
-            | MmKind::Int4TallSplit => 256,
+            | MmKind::Int4TallSplit
+            | MmKind::F32Narrow => 256,
             _ => 128,
         }
     }
@@ -177,6 +181,7 @@ impl MmKind {
                 16 * 76 * 4
             }
             MmKind::Int4Tall | MmKind::Int4TallSplit => (128 * 36 + 2 * 64 * 32) * 4,
+            MmKind::F32Narrow => 8 * 16 * 4,
         }
     }
 
@@ -226,6 +231,13 @@ impl MmKind {
             MmKind::Mxfp8Split | MmKind::Int4Split => ((n / 16) * ks, 1),
             MmKind::Int4Tall => (n.div_ceil(128), m.div_ceil(64)),
             MmKind::Int4TallSplit => (n.div_ceil(128) * ks, m.div_ceil(64)),
+            MmKind::F32Narrow => {
+                if m <= 32 {
+                    (n, m)
+                } else {
+                    (m, 1)
+                }
+            }
         }
     }
 
@@ -250,6 +262,7 @@ impl MmKind {
             | MmKind::Mxfp8TallSplit
             | MmKind::Mxfp8TallDbuf
             | MmKind::Mxfp8TallDbufSplit => 256.0,
+            MmKind::F32Narrow => 1024.0,
         }
     }
 
@@ -258,6 +271,7 @@ impl MmKind {
             MmKind::Bf16 => ("fast_mm_bf16", "min_blocks"),
             MmKind::Bf16Split => ("fast_mm_bf16", "ks2_min_blocks"),
             MmKind::Bf16SplitK => ("fast_mm_bf16_sk", "min_blocks"),
+            MmKind::F32Narrow => ("fast_mm_f32", "min_blocks"),
             MmKind::Mxfp8 => ("fast_mm_mxfp8", "min_blocks"),
             MmKind::Mxfp8Split => ("fast_mm_mxfp8_sk", "min_blocks"),
             MmKind::Mxfp8Wide | MmKind::Mxfp8Mid => ("fast_mm_mxfp8", "wide_min_blocks"),
@@ -325,6 +339,7 @@ tessera_lower::knob!("fast_mm_mxfp8_sk", "wide_min_blocks", 1, 16);
 tessera_lower::knob!("fast_mm_mxfp8_sk", "tall_min_blocks", 1, 16);
 tessera_lower::knob!("fast_mm_mxfp8_sk", "reduce_min_blocks", 1, 16);
 tessera_lower::knob!("fast_mm_int4_sk", "splits", 1, 16);
+tessera_lower::knob!("fast_mm_f32", "min_blocks", 1, 16);
 tessera_lower::knob!("fast_mm_mxfp8_mx8", "min_rows", 16, 512);
 tessera_lower::knob!("fast_mm_mxfp8_mx8", "min_groups", 1, 2048);
 tessera_lower::knob!("fast_mm_mxfp8_mx8", "target_groups", 1, 2048);
@@ -349,6 +364,7 @@ fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
         MmKind::Mxfp8TallSplit => "MM_MX_R64_SK_BLK",
         MmKind::Mxfp8TallDbuf => "MM_MX_R64_DBUF_BLK",
         MmKind::Mxfp8TallDbufSplit => "MM_MX_R64_DBUF_SK_BLK",
+        MmKind::F32Narrow => "MM_F32_NARROW_BLK",
         _ => return None,
     })
 }
@@ -426,7 +442,7 @@ fn mm_emits(k: &FastMm, form: &dyn Stored) -> bool {
 
 fn mm_needs(k: &FastMm) -> Needs {
     Needs {
-        bf16_tile: true,
+        bf16_tile: k.kind != MmKind::F32Narrow,
         mxfp8_tile: k.kind.needs_mxfp8_tile(),
         dynamic_shared: k.kind.dynamic_smem(),
         ..needs(
@@ -514,6 +530,11 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
             load.trip.bf16_flops = (2 * 128 * 64 * 256 / 256) as f64;
             load.trip.loads = 20.5;
             load.trip.width = 16.0;
+        }
+        MmKind::F32Narrow => {
+            load.trip.loads = (1 + k.n) as f64;
+            load.trip.width = 16.0;
+            load.trip.float = (4 * k.n) as f64;
         }
     }
     Some(load)
@@ -791,6 +812,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         "int4_g32" => {
             return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32")));
         }
+        "f32" if n <= 16 && k.is_multiple_of(4) && k >= 256 => (MmKind::F32Narrow, 1),
         "f32" if n <= 128 => return None,
         other => {
             return Some(Err(format!(

@@ -5,6 +5,9 @@
 #ifndef MM_BF16_BLK
 #define MM_BF16_BLK 6
 #endif
+#ifndef MM_F32_NARROW_BLK
+#define MM_F32_NARROW_BLK 4
+#endif
 #ifndef MM_BF16_KS2_BLK
 #define MM_BF16_KS2_BLK 4
 #endif
@@ -734,5 +737,96 @@ FG_MX_DBUF_SK_DEF(tessera_mm_mxfp8_r64_dbuf_sk, 256, MM_MX_R64_DBUF_SK_BLK)
 #undef FG_MX_M3_DEF
 #undef FG_MX_M2_SK_DEF
 #undef FG_MX_M3_SK_DEF
+
+template <u32 MAX_N>
+static __device__ __forceinline__ void fg_mm_f32_narrow_body(
+    const mma::x_t* x, const float* w, const mma::o_t* other, mma::y_t* out,
+    u32 m, u32 n, u32 k, u32 mode) {
+    __shared__ float sm[8][16];
+    u32 row = blockIdx.x;
+    if (row >= m) return;
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    const mma::x_t* xr = x + u64(row) * k;
+    float acc[MAX_N];
+#pragma unroll
+    for (u32 c = 0u; c < MAX_N; c++) acc[c] = 0.0f;
+    for (u32 i = tid << 2u; i < k; i += 1024u) {
+        float4 xv = mma::load_x4(xr + i);
+#pragma unroll
+        for (u32 c = 0u; c < MAX_N; c++) {
+            if (c < n) {
+                uint4 wv = fg_ld_nc4(w + u64(c) * k + i);
+                acc[c] = fmaf(__uint_as_float(wv.x), xv.x,
+                              fmaf(__uint_as_float(wv.y), xv.y,
+                                   fmaf(__uint_as_float(wv.z), xv.z,
+                                        fmaf(__uint_as_float(wv.w), xv.w, acc[c]))));
+            }
+        }
+    }
+#pragma unroll
+    for (u32 c = 0u; c < MAX_N; c++) {
+        if (c < n) {
+            float ws = fg_warp_sum(acc[c]);
+            if (lane == 0u) sm[warp][c] = ws;
+        }
+    }
+    prim::block_sync();
+    if (tid < n) {
+        float s = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < 8u; wi++) s += sm[wi][tid];
+        u64 idx = u64(row) * n + tid;
+        mma::store_y(out, idx, matmul::epilogue<false>(s, other, idx, tid, mode));
+    }
+}
+
+// Small-M 2D path: one 256-thread block per (col=blockIdx.x, row=blockIdx.y).
+static __device__ __forceinline__ void fg_mm_f32_narrow_elem(
+    const mma::x_t* x, const float* w, const mma::o_t* other, mma::y_t* out,
+    u32 m, u32 n, u32 k, u32 mode) {
+    __shared__ float sm[8];
+    u32 col = blockIdx.x;
+    u32 row = blockIdx.y;
+    if (row >= m || col >= n) return;
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    const mma::x_t* xr = x + u64(row) * k;
+    const float* wr = w + u64(col) * k;
+    float acc = 0.0f;
+    for (u32 i = tid << 2u; i < k; i += 1024u) {
+        float4 xv = mma::load_x4(xr + i);
+        uint4 wv = fg_ld_nc4(wr + i);
+        acc = fmaf(__uint_as_float(wv.x), xv.x,
+                   fmaf(__uint_as_float(wv.y), xv.y,
+                        fmaf(__uint_as_float(wv.z), xv.z,
+                             fmaf(__uint_as_float(wv.w), xv.w, acc))));
+    }
+    float ws = fg_warp_sum(acc);
+    if (lane == 0u) sm[warp] = ws;
+    prim::block_sync();
+    if (tid == 0u) {
+        float s = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < 8u; wi++) s += sm[wi];
+        u64 idx = u64(row) * n + col;
+        mma::store_y(out, idx, matmul::epilogue<false>(s, other, idx, col, mode));
+    }
+}
+
+// Streaming narrow F32 matmul: 2D small-M, 1 block/row large-M.
+extern "C" __global__ __launch_bounds__(256, MM_F32_NARROW_BLK) void tessera_mm_f32_narrow(
+    const mma::x_t* x, const float* w, const mma::o_t* other, mma::y_t* out,
+    u32 m, u32 n, u32 k, u32 mode) {
+    if (m <= 32u) {
+        fg_mm_f32_narrow_elem(x, w, other, out, m, n, k, mode);
+    } else if (n <= 8u) {
+        fg_mm_f32_narrow_body<8u>(x, w, other, out, m, n, k, mode);
+    } else {
+        fg_mm_f32_narrow_body<16u>(x, w, other, out, m, n, k, mode);
+    }
+}
 
 #endif
