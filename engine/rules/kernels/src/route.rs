@@ -2,6 +2,7 @@
 
 use tessera_graph::{Op, Order, Select, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key, sites,
 };
@@ -305,7 +306,12 @@ fn match_fused_route(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Opt
 
 /// Drafts the router or top-k with `port`'s file.
 pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-    let tune = port.tune(&tree.knobs);
+    let site: Option<sites::Top> = tree.site(at);
+    let target = Target {
+        rows: site.map_or(0, |top| top.rows as u64),
+        chip: &tree.chip,
+    };
+    let tune = port.tune(&tree.knobs, &target);
     if let Some(draft) = match_fused_route(tree, at, port, tune) {
         return Some(Ok(vec![draft]));
     }

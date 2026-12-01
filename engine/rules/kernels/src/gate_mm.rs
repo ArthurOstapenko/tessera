@@ -3,6 +3,7 @@
 use crate::gate::{GateMatch, f32_only, match_normed, peel_mul_pair, peel_slice, row_dims};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree, load_key,
 };
@@ -241,7 +242,11 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     if g_f != g_m || rank != rank_m {
         return None;
     }
-    let tune = port.tune(&tree.knobs);
+    let target = Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
+    let tune = port.tune(&tree.knobs, &target);
     let spec = GateMmNormSpec {
         rows,
         width,

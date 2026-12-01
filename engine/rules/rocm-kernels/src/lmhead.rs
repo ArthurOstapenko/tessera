@@ -5,6 +5,7 @@ use tessera_device::{Backend, needs, rocm_rule};
 use tessera_graph::{Act, DimExpr, Op, Stage, View};
 use tessera_kernels::argmax::u32_out;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Term, Tree,
     load_key, sites,
@@ -21,7 +22,7 @@ const MIN_WIDTH: usize = 8192;
 
 /// The argmax file text for `entry`, with its defines.
 fn source(entry: &'static str) -> Source {
-    PORT.source(PORT.tune(&Knobs::default()), entry)
+    PORT.source(PORT.tune(&Knobs::default(), &Target::NONE), entry)
 }
 
 /// Stage 1: fused BF16 matmul, softcap and per-chunk argmax.

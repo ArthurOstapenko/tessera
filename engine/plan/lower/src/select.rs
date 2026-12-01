@@ -177,6 +177,7 @@ fn select_with(
     .with_compute(device.compute);
     tree.config = device.config.clone();
     tree.knobs = device.knobs.clone();
+    tree.chip = device.platform.arch.clone();
     tree.kept_rows = device.kept_rows;
     tree.kept_alloc_rows = device.kept_alloc_rows;
     tree.index_rows = device.index_rows;

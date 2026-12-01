@@ -136,6 +136,8 @@ pub struct Tree<'a> {
     pub(crate) computes: Vec<Option<Compute>>,
     /// Kernel shape values the recipe set.
     pub knobs: Knobs,
+    /// The platform's architecture name, such as `sm_100`.
+    pub chip: String,
     /// Model config JSON for runtime rules.
     pub config: Option<String>,
     /// How split axes divide, and which part this plan is.
@@ -417,6 +419,7 @@ impl<'a> Tree<'a> {
             compute: Compute::default(),
             computes: Vec::new(),
             knobs: Knobs::default(),
+            chip: String::new(),
             config: None,
             parts: parts.clone(),
             rank,

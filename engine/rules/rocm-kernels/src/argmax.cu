@@ -202,7 +202,7 @@ TESSERA_FN float load_elem(const u8* x, u64 at, u32 is_bf16) {
 }  // namespace
 
 // Single-launch vectorized argmax: one 256-thread block per row.
-extern "C" __global__ __launch_bounds__(256) void rocm_argmax_row(
+extern "C" __global__ __launch_bounds__(ARGMAX_THREADS) void rocm_argmax_row(
     const u8* x,
     u32* out,
     u32 rows,
@@ -222,7 +222,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_argmax_row(
 }
 
 // Stage 1 split-width argmax: one 256-thread block per (row, part).
-extern "C" __global__ __launch_bounds__(256) void rocm_argmax_part(
+extern "C" __global__ __launch_bounds__(ARGMAX_THREADS) void rocm_argmax_part(
     const u8* x,
     u32* peaks,
     u32 rows,
@@ -246,7 +246,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_argmax_part(
 }
 
 // Stage 2 split-width argmax reduction across chunk peaks.
-extern "C" __global__ __launch_bounds__(256) void rocm_argmax_fin(
+extern "C" __global__ __launch_bounds__(ARGMAX_THREADS) void rocm_argmax_fin(
     const u8* x,
     const u32* peaks,
     u32* out,
@@ -269,7 +269,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_argmax_fin(
 }
 
 // Stage 1 fused lm_head: BF16 matmul, softcap, and per-chunk peaks.
-extern "C" __global__ __launch_bounds__(128) void rocm_lmhead_part(
+extern "C" __global__ __launch_bounds__(LM_THREADS) void rocm_lmhead_part(
     const u8* x,
     const u16* w,
     u32* pairs,
@@ -335,7 +335,7 @@ extern "C" __global__ __launch_bounds__(128) void rocm_lmhead_part(
 }
 
 // Stage 2 fused lm_head: reduces chunk peaks to token IDs.
-extern "C" __global__ __launch_bounds__(256) void rocm_lmhead_fin(
+extern "C" __global__ __launch_bounds__(ARGMAX_THREADS) void rocm_lmhead_fin(
     const u32* pairs,
     u32* out,
     u32 rows,

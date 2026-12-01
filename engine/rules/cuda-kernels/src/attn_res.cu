@@ -4,13 +4,13 @@
 
 using namespace tessera;
 
-// The rule defines AR_WARPS, AR_TRIPS, AR_REG_CACHE and, on CUDA, AR_MIN_GROUPS.
+// The rule defines each AR_ name this text reads.
 #if defined(TESSERA_CUDA) && AR_MIN_GROUPS > 0
 #define AR_BOUNDS_N1 __launch_bounds__(AR_WARPS * 32u, AR_MIN_GROUPS)
 #define AR_BOUNDS_N3 __launch_bounds__(AR_WARPS * 32u, AR_MIN_GROUPS)
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
+#elif defined(TESSERA_CUDA) && AR_MIN_GROUPS_N3 > 0
 #define AR_BOUNDS_N1 __launch_bounds__(AR_WARPS * 32u)
-#define AR_BOUNDS_N3 __launch_bounds__(AR_WARPS * 32u, 3)
+#define AR_BOUNDS_N3 __launch_bounds__(AR_WARPS * 32u, AR_MIN_GROUPS_N3)
 #else
 #define AR_BOUNDS_N1 __launch_bounds__(AR_WARPS * 32u)
 #define AR_BOUNDS_N3 __launch_bounds__(AR_WARPS * 32u)

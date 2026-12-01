@@ -1,6 +1,8 @@
 //! The choices lowering takes, as data a search can edit.
 
 use crate::form::{Load, Pins, Site, Spot, in_scope, matches, named};
+use crate::module::table::{acts, value};
+use crate::module::{Entry, Target};
 use crate::rule::{Rule, gather};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -587,10 +589,57 @@ impl Knobs {
         Ok((kernel, name, value))
     }
 
-    /// Sets `spot`, a `kernel:knob`, to `value`.
+    /// The entry a `kernel:knob[,rows=4..8][,chip=name]` spot names.
+    fn entry(spot: &str, value: u64) -> Result<(&str, Entry<'_>), String> {
+        let bad = || format!("`{spot}` is not kernel:knob[,rows=first..last][,chip=name]");
+        let mut parts = spot.split(',');
+        let (kernel, name) = parts
+            .next()
+            .and_then(|p| p.split_once(':'))
+            .ok_or_else(bad)?;
+        let mut entry = Entry {
+            name,
+            value: value as usize,
+            rows: None,
+            chip: None,
+            fault: "",
+        };
+        for part in parts {
+            match part.split_once('=') {
+                Some(("chip", chip)) if !chip.is_empty() => entry.chip = Some(chip),
+                Some(("rows", span)) => {
+                    let (from, to) = span.split_once("..").unwrap_or((span, span));
+                    let ends = from.parse::<u64>().ok().zip(to.parse::<u64>().ok());
+                    entry.rows = Some(ends.filter(|(from, to)| from <= to).ok_or_else(bad)?);
+                }
+                _ => return Err(bad()),
+            }
+        }
+        Ok((kernel, entry))
+    }
+
+    /// Each entry set for `kernel`, in order.
+    fn set_for<'a>(&'a self, kernel: &str) -> Vec<Entry<'a>> {
+        let mut out = Vec::new();
+        for (spot, value) in &self.0 {
+            if let Ok((k, entry)) = Self::entry(spot, *value)
+                && k == kernel
+            {
+                out.push(entry);
+            }
+        }
+        out
+    }
+
+    /// Sets `kernel:knob[,rows=4..8][,chip=name]`. Both rows ends count.
     pub fn set(&mut self, spot: &str, value: u64) -> Result<(), String> {
-        let found = spot.split_once(':').and_then(|(k, n)| find_knob(k, n));
-        match found {
+        let (kernel, entry) = Self::entry(spot, value)?;
+        let mut set = self.set_for(kernel);
+        set.push(entry);
+        if !acts(None, [&[], &set], set.len() - 1) {
+            return Err(format!("`{spot}={value}` changes nothing"));
+        }
+        match find_knob(kernel, entry.name) {
             Some(k) if (k.least..=k.most).contains(&value) => {
                 self.0.push((spot.into(), value));
                 Ok(())
@@ -600,16 +649,25 @@ impl Knobs {
         }
     }
 
-    /// Parses `kernel:knob=value`, the flag form.
+    /// Parses `kernel:knob=value[,rows=first..last][,chip=name]`.
     pub fn parse(&mut self, text: &str) -> Result<(), String> {
-        let pair = text.rsplit_once('=');
+        let (head, tests) = match text.split_once(',') {
+            Some((head, tests)) => (head, format!(",{tests}")),
+            None => (text, String::new()),
+        };
+        let pair = head.rsplit_once('=');
         match pair.and_then(|(spot, v)| Some((spot, v.parse().ok()?))) {
-            Some((spot, value)) => self.set(spot, value),
+            Some((spot, value)) => self.set(&format!("{spot}{tests}"), value),
             None => Err(format!("`{text}` is not kernel:knob=value")),
         }
     }
 
-    /// The value set for `knob` of `kernel`, if any.
+    /// The last entry for `knob` that holds at `target`.
+    pub fn at(&self, kernel: &str, knob: &str, target: &Target) -> Option<usize> {
+        value(knob, None, [&[], &self.set_for(kernel)], None, target)
+    }
+
+    /// The value set for `knob` of `kernel` in every plan.
     pub fn get(&self, kernel: &str, knob: &str) -> Option<usize> {
         let named = |(spot, _): &&(String, u64)| spot.split_once(':') == Some((kernel, knob));
         self.0.iter().rev().find(named).map(|(_, v)| *v as usize)

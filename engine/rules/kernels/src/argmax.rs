@@ -2,6 +2,7 @@
 
 use tessera_codegen::prelude::*;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Step, T, Tree, knob, load_key, sites,
 };
@@ -912,7 +913,11 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     if port.bf16 && !bf16 && form != F32_FORM.name() {
         return Some(Err(format!("{} unsupported form {form}", port.row.name)));
     }
-    let tune = port.tune(&tree.knobs);
+    let target = Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
+    let tune = port.tune(&tree.knobs, &target);
     let pick = |stage, entry: &'static Entry, parts| {
         let (threads, group_bytes) = entry.size(tune);
         Picked {

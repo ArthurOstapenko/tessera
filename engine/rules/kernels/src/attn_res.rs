@@ -3,6 +3,7 @@
 use crate::mean::{peel_mix_concat, strip_reshapes};
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Extent, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
 };
@@ -28,6 +29,9 @@ tessera_lower::kernel_base! {
         reg_cache: AR_REG_CACHE = 3, knob 1..=MAX_PREV as u64;
         // Unset, the text keeps its own launch bound.
         min_groups: AR_MIN_GROUPS = 0, knob 1..=32, unset;
+        // The bound of the three-query entry alone.
+        min_groups_n3: AR_MIN_GROUPS_N3 = 0, knob 1..=32, unset;
+        min_groups_n3 = 3, chip "sm_100";
     }
 }
 
@@ -100,7 +104,11 @@ fn attn_res_load(k: &AttnRes, _: usize) -> Option<Load> {
 /// Drafts the fused kernel with `port`'s file.
 pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
     let site = match_attn_res(tree, at, MAX_PREV, WIDE)?;
-    let tune = port.tune(&tree.knobs);
+    let target = Target {
+        rows: site.outer.most() as u64,
+        chip: &tree.chip,
+    };
+    let tune = port.tune(&tree.knobs, &target);
     Some(Ok(site.drafts(|spec| AttnRes { spec, port, tune })))
 }
 

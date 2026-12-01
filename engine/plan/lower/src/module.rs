@@ -3,6 +3,11 @@
 mod guards;
 #[cfg(test)]
 mod guards_test;
+pub mod table;
+#[cfg(test)]
+mod table_test;
+
+pub use table::{Entry, Target};
 
 use crate::rule::gather;
 use crate::{Backend, Knobs, Needs, Source, define_prefix, prefixed};
@@ -18,8 +23,6 @@ pub struct Define {
     pub name: &'static str,
     pub define: &'static str,
     pub base: usize,
-    /// The backend file's value.
-    pub over: Option<usize>,
     /// The least and most a recipe may set.
     pub knob: Option<(u64, u64)>,
     /// The base value is outside the range and sets nothing.
@@ -40,20 +43,21 @@ pub const fn at(defines: &[Define], name: &str) -> usize {
     panic!("no such value")
 }
 
-/// One override: the name, the value, and the fault text.
-pub type Over = (&'static str, usize, &'static str);
-
-/// `defines` with a backend file's `overs`.
-pub const fn over<const N: usize>(mut defines: [Define; N], overs: &[Over]) -> [Define; N] {
+/// The fault of the first `upper` entry that changes nothing.
+pub const fn idle(
+    defines: &[Define],
+    under: &[Entry],
+    upper: &[Entry<'static>],
+) -> Option<&'static str> {
     let mut i = 0;
-    while i < overs.len() {
-        let (name, value, same) = overs[i];
-        let slot = at(&defines, name);
-        assert!(defines[slot].base != value, "{}", same);
-        defines[slot].over = Some(value);
+    while i < upper.len() {
+        let base = defines[at(defines, upper[i].name)].base;
+        if !table::acts(Some(base), [under, upper], i) {
+            return Some(upper[i].fault);
+        }
         i += 1;
     }
-    defines
+    None
 }
 
 /// `defines` with each of `names` marked as needed.
@@ -93,8 +97,9 @@ pub struct Module {
     pub flat: fn(&'static Module) -> &'static str,
     /// Needs beside the group's size.
     pub needs: Needs,
-    /// The base's defines, with this file's values.
     pub defines: &'static [Define],
+    /// The base's entries, then this file's.
+    pub entries: [&'static [Entry<'static>]; 2],
 }
 
 gather! {
@@ -269,16 +274,26 @@ impl Module {
         }
     }
 
-    /// The base value, then the file's, then the knob's.
-    pub fn tune<const N: usize>(&'static self, defines: &[Define; N], knobs: &Knobs) -> Tune<N> {
+    /// The value of `d` at `target`, before knobs.
+    fn fixed(&self, d: &Define, target: &Target) -> Option<usize> {
+        table::value(d.name, Some(d.base), self.entries, None, target)
+    }
+
+    /// Base entries, file entries, then knobs. The last match wins.
+    pub fn tune<const N: usize>(
+        &'static self,
+        defines: &[Define; N],
+        knobs: &Knobs,
+        target: &Target,
+    ) -> Tune<N> {
         let kernel = stem(self.file);
         let mut out = [None; N];
         for (value, d) in out.iter_mut().zip(defines) {
             if !self.uses(d.define) {
                 continue;
             }
-            let set = d.knob.and_then(|_| knobs.get(kernel, d.name));
-            *value = Some(set.or(d.over).unwrap_or(d.base));
+            let set = d.knob.and_then(|_| knobs.at(kernel, d.name, target));
+            *value = set.or(self.fixed(d, target));
         }
         Tune(out)
     }
@@ -301,46 +316,67 @@ impl Module {
         Source::only(self.backend().expect("a backend crate"), text, entry)
     }
 
-    /// Each knob the text reads, with its ends.
-    fn knobs(&'static self) -> Vec<(usize, &'static Define, [u64; 2])> {
+    /// Knob ends and row values of each define read.
+    fn takes(&'static self) -> Vec<(usize, &'static Define, usize)> {
         let mut out = Vec::new();
         for (at, d) in self.defines.iter().enumerate() {
-            if let Some((least, most)) = d.knob
-                && self.uses(d.define)
-            {
-                out.push((at, d, [least, most]));
+            if !self.uses(d.define) {
+                continue;
+            }
+            let mut values = Vec::new();
+            if let Some((least, most)) = d.knob {
+                values.extend([least as usize, most as usize]);
+            }
+            for e in self.entries.iter().copied().flatten() {
+                if e.name == d.name && !values.contains(&e.value) {
+                    values.push(e.value);
+                }
+            }
+            for value in values {
+                out.push((at, d, value));
             }
         }
         out
     }
 
-    /// The text with one knob at one end, for each.
+    /// The text with one define at each such value.
     pub fn ends(&'static self) -> Vec<(String, &'static str)> {
         let mut fixed = Vec::new();
         for d in self.defines {
-            let value = d.over.unwrap_or(d.base);
-            fixed.push(self.uses(d.define).then_some(value));
+            let value = self.fixed(d, &Target::NONE);
+            fixed.push(value.filter(|_| self.uses(d.define)));
         }
         let mut out = Vec::new();
-        for (at, d, ends) in self.knobs() {
-            for end in ends {
-                let mut values = fixed.clone();
-                values[at] = Some(end as usize);
-                out.push((format!("{}={end}", d.name), self.prefixed(&values)));
+        for (at, d, value) in self.takes() {
+            let mut values = fixed.clone();
+            values[at] = Some(value);
+            out.push((format!("{}={value}", d.name), self.prefixed(&values)));
+        }
+        out
+    }
+
+    /// No flags, then one `kernel:knob=value` for each knob value.
+    pub fn sweep(&'static self) -> Vec<Vec<String>> {
+        let kernel = stem(self.file);
+        let mut out = vec![Vec::new()];
+        for (_, d, value) in self.takes() {
+            if d.knob.is_some() {
+                out.push(vec![format!("{kernel}:{}={value}", d.name)]);
             }
         }
         out
     }
 
-    /// No flags, then one `kernel:knob=value` for each knob end.
-    pub fn sweep(&'static self) -> Vec<Vec<String>> {
-        let kernel = stem(self.file);
-        let mut out = vec![Vec::new()];
-        for (_, d, ends) in self.knobs() {
-            for end in ends {
-                out.push(vec![format!("{kernel}:{}={end}", d.name)]);
+    /// The first and last rows of each entry's range.
+    pub fn row_ends(&'static self) -> Vec<u64> {
+        let mut out = Vec::new();
+        for e in self.entries.iter().copied().flatten() {
+            if let Some((from, to)) = e.rows {
+                out.extend([from, to]);
             }
         }
+        out.sort_unstable();
+        out.dedup();
         out
     }
 }
@@ -395,13 +431,14 @@ pub fn faults() -> Vec<String> {
         if seen.contains(&(key.clone(), backend)) {
             out.push(format!("{key} has two {} files", backend.name()));
         }
+        let file = m.file;
         for d in m.defines {
-            let file = m.file;
-            if d.over.is_some() && !m.uses(d.define) {
-                out.push(format!("{}: {file} sets {}, unread", m.krate, d.define));
-            }
             if d.need && !m.uses(d.define) {
                 out.push(format!("{}: {file} must read {}", m.krate, d.define));
+            }
+            let sets = |e: &Entry| e.name == d.name;
+            if m.entries[1].iter().any(sets) && !m.uses(d.define) {
+                out.push(format!("{}: {file} sets {}, unread", m.krate, d.define));
             }
         }
         seen.push((key, backend));
@@ -445,25 +482,77 @@ macro_rules! kernel_base {
     (@unset unset) => {
         true
     };
+    (@rows) => {
+        None
+    };
+    (@rows $rows:expr) => {
+        Some($crate::module::table::span($rows))
+    };
+    (@chip) => {
+        None
+    };
+    (@chip $chip:expr) => {
+        Some($chip)
+    };
+    (@entry $name:ident = $value:expr, [$($rows:expr)?], [$($chip:expr)?]) => {
+        $crate::module::Entry {
+            name: stringify!($name),
+            value: $value,
+            rows: $crate::kernel_base!(@rows $($rows)?),
+            chip: $crate::kernel_base!(@chip $($chip)?),
+            fault: concat!(
+                "the `", stringify!($name), " = ", stringify!($value), "` entry changes nothing",
+            ),
+        }
+    };
+    (abstract $abstract:tt concrete { $($lines:tt)* }) => {
+        $crate::kernel_base!(@split [$abstract {}] [] [] $($lines)*);
+    };
+    (abstract $abstract:tt default $default:tt concrete { $($lines:tt)* }) => {
+        $crate::kernel_base!(@split [$abstract $default] [] [] $($lines)*);
+    };
+    // A line with `:` declares a value.
     (
-        abstract $abstract:tt
-        concrete $concrete:tt
+        @split $head:tt [$($decl:tt)*] $entries:tt
+        $name:ident : $define:ident = $default:expr
+        $(, knob $range:expr $(, $unset:ident)?)? ; $($rest:tt)*
     ) => {
+        $crate::kernel_base!(
+            @split $head
+            [$($decl)* { $name : $define = $default $(, knob $range $(, $unset)?)? }]
+            $entries $($rest)*
+        );
+    };
+    // A line without `:` is an entry for a declared name.
+    (
+        @split $head:tt $decl:tt [$($entry:tt)*]
+        $name:ident = $value:expr $(, rows $rows:expr)? $(, chip $chip:expr)? ; $($rest:tt)*
+    ) => {
+        $crate::kernel_base!(
+            @split $head $decl
+            [$($entry)* { $name = $value, [$($rows)?], [$($chip)?] }] $($rest)*
+        );
+    };
+    (@split [$abstract:tt $default:tt] [$($decl:tt)*] [$($entry:tt)*]) => {
         $crate::kernel_base! {
+            @emit
             abstract $abstract
-            default {}
-            concrete $concrete
+            default $default
+            concrete { $($decl)* }
+            entries { $($entry)* }
         }
     };
     (
+        @emit
         abstract { $($aname:ident : $aty:ty),* $(,)? }
         default { $($dname:ident : $dty:ty = $dbase:expr ;)* }
         concrete {
-            $(
+            $({
                 $cname:ident : $define:ident = $default:expr
-                $(, knob $range:expr $(, $unset:ident)?)? ;
-            )*
+                $(, knob $range:expr $(, $unset:ident)?)?
+            })*
         }
+        entries { $({ $($entry:tt)* })* }
     ) => {
         const _: () = {
             $crate::rule::scatter! {
@@ -498,12 +587,21 @@ macro_rules! kernel_base {
                 name: stringify!($cname),
                 define: stringify!($define),
                 base: $default,
-                over: None,
                 knob: $crate::kernel_base!(@knob $($range)?),
                 unset: $crate::kernel_base!(@unset $($($unset)?)?),
                 need: false,
             },
         )*];
+
+        /// Values of concrete names for some plans.
+        pub const ENTRIES: &[$crate::module::Entry<'static>] =
+            &[$($crate::kernel_base!(@entry $($entry)*)),*];
+
+        const _: () = {
+            if let Some(fault) = $crate::module::idle(&DEFINES, &[], ENTRIES) {
+                panic!("{}", fault);
+            }
+        };
 
         /// One backend file's values.
         #[derive(Debug)]
@@ -551,9 +649,11 @@ macro_rules! kernel_base {
                 }
             )*
 
-            /// Takes the file's values for concrete names.
-            pub const fn over(mut self, overs: &[$crate::module::Over]) -> Self {
-                self.defines = $crate::module::over(self.defines, overs);
+            /// Checks the file's entries for concrete names.
+            pub const fn over(self, own: &[$crate::module::Entry<'static>]) -> Self {
+                if let Some(fault) = $crate::module::idle(&DEFINES, ENTRIES, own) {
+                    panic!("{}", fault);
+                }
                 self
             }
 
@@ -577,8 +677,9 @@ macro_rules! kernel_base {
         pub type Tune = $crate::module::Tune<COUNT>;
 
         impl Port {
-            pub fn tune(&self, knobs: &$crate::Knobs) -> Tune {
-                self.module.tune(&self.defines, knobs)
+            /// Each define's value for a plan at `target`.
+            pub fn tune(&self, knobs: &$crate::Knobs, target: &$crate::module::Target) -> Tune {
+                self.module.tune(&self.defines, knobs, target)
             }
 
             /// The file's text for `entry`, after its defines.
@@ -594,8 +695,13 @@ macro_rules! kernel_base {
 macro_rules! kernel_module {
     (
         @build $file:literal, [$($base:tt)+], $rule:literal, [$($flag:ident)*],
-        [$($okey:ident = $ovalue:expr),*], $($key:ident = $value:expr),* $(,)?
+        [$($oname:ident = $ovalue:expr $(, rows $orows:expr)? $(, chip $ochip:expr)? ;)*],
+        $($key:ident = $value:expr),* $(,)?
     ) => {
+        const OVERS: &[$crate::module::Entry<'static>] = &[$(
+            $crate::kernel_base!(@entry $oname = $ovalue, [$($orows)?], [$($ochip)?])
+        ),*];
+
         pub(crate) static MODULE: $crate::module::Module = $crate::module::Module {
             krate: $crate::module::home(file!()),
             file: $file,
@@ -607,16 +713,13 @@ macro_rules! kernel_module {
                 ..$crate::Needs::NONE
             },
             defines: &PORT.defines,
+            entries: [$($base)+::ENTRIES, OVERS],
         };
 
         pub(crate) static PORT: $($base)+::Port =
             $($base)+::Builder::new(&MODULE)
                 $(.$key($value))*
-                .over(&[$((
-                    stringify!($okey),
-                    $ovalue,
-                    concat!("`", stringify!($okey), "` repeats the base value"),
-                )),*])
+                .over(OVERS)
                 .build();
 
         const _: () = {

@@ -277,6 +277,18 @@ fn check_selection(platform: Platform, prefix: &str) {
             same.steps[0].kernel.identity(),
             p.steps[0].kernel.identity()
         );
+        // A rows entry holds for plans of 16 rows alone.
+        let mut ranged = dev.clone();
+        ranged.knobs.parse("attn_res:warps=4,rows=16..32").unwrap();
+        let ranged = lower(&g, 0, &[(Rows, m)], &ranged).unwrap();
+        let kept = ranged.steps[0].kernel.identity() == p.steps[0].kernel.identity();
+        assert_eq!(kept, m < 16, "rows={m}");
+        // The sm_100 entry reaches the CUDA text alone.
+        let mut chip = dev.clone();
+        chip.platform.arch = "sm_100".into();
+        let chip = lower(&g, 0, &[(Rows, m)], &chip).unwrap();
+        let kept = chip.steps[0].kernel.identity() == p.steps[0].kernel.identity();
+        assert_eq!(kept, prefix != "attn_res_cuda", "{want}");
     }
 }
 
@@ -324,9 +336,10 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         return;
     }
     let named = tessera_lower::Backend::named(backend.name()).unwrap();
-    let tunes = module("kernels/attn_res", named).unwrap().sweep();
+    let file = module("kernels/attn_res", named).unwrap();
+    let tunes = file.sweep();
     let mut rng = Noise(1337);
-    for (q_form, rms_last, queries, prev, width, m) in [
+    let mut cases = vec![
         (BF16_FORM, true, 1u64, 4u64, 2304u64, 1u64),
         (BF16_FORM, true, 3, 6, 2304, 1),
         (BF16_FORM, true, 1, 5, 2304, 4),
@@ -334,7 +347,12 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         (F32_FORM, false, 1, 2, 2304, 4),
         (F32_FORM, true, 1, 3, 3072, 16),
         (BF16_FORM, true, 3, 4, 3072, 8),
-    ] {
+    ];
+    // Each rows test runs at its first and last rows.
+    for m in file.row_ends() {
+        cases.push((BF16_FORM, true, 1, 4, 2304, m));
+    }
+    for (q_form, rms_last, queries, prev, width, m) in cases {
         let g = attn_res_graph(prev, width, queries, rms_last);
         let j = Tensor::f32(
             vec![m as usize, (prev * width) as usize],
