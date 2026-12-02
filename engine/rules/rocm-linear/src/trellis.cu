@@ -728,8 +728,30 @@ TESSERA_FN void rocm_dtr_pre_gen_run(pre_smem& sm, const u16* pre, const u8* w, 
 
 }  // namespace
 
+#define ROCM_DTR_THREADS 256
+#ifdef ROCM_DTR_WAVES
+#define ROCM_DTR_BOUNDS \
+    __launch_bounds__(ROCM_DTR_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_DTR_WAVES, 16)))
+#else
+#define ROCM_DTR_BOUNDS __launch_bounds__(ROCM_DTR_THREADS)
+#endif
+#ifdef ROCM_DTR_PREP_WAVES
+#define ROCM_DTR_PREP_BOUNDS                                                                 \
+    __launch_bounds__(ROCM_DTR_THREADS)                                                      \
+        __attribute__((amdgpu_waves_per_eu(ROCM_DTR_PREP_WAVES, 16)))
+#else
+#define ROCM_DTR_PREP_BOUNDS __launch_bounds__(ROCM_DTR_THREADS)
+#endif
+#ifdef ROCM_DTR_RED_WAVES
+#define ROCM_DTR_RED_BOUNDS                                                                  \
+    __launch_bounds__(ROCM_DTR_THREADS)                                                      \
+        __attribute__((amdgpu_waves_per_eu(ROCM_DTR_RED_WAVES, 16)))
+#else
+#define ROCM_DTR_RED_BOUNDS __launch_bounds__(ROCM_DTR_THREADS)
+#endif
+
 #define ROCM_DTR_ROWS(NAME, K, B, T, S, NT, R)                                              \
-    extern "C" __global__ __launch_bounds__(256) void NAME(                                 \
+    extern "C" __global__ ROCM_DTR_BOUNDS void NAME(                                        \
         const float* x, const u8* w, const float* suh, const float* svh, float* y, u32 m,   \
         u32 n, u32 k, u32 ks, u32, u32, u32) {                                              \
         __shared__ dtr_smem<NT, 512u * K, R> sm;                                            \
@@ -774,21 +796,21 @@ ROCM_DTR_ROWS(rocm_dtr_k2_pmcgx_n2s, 2u, trellis::BOOK_PMCGX, true, true, 1u, 8u
 #undef ROCM_DTR_DEF
 #undef ROCM_DTR_ROWS
 
-extern "C" __global__ __launch_bounds__(256) void rocm_dtr_gen1(
+extern "C" __global__ ROCM_DTR_BOUNDS void rocm_dtr_gen1(
     const float* x, const u8* w, const float* suh, const float* svh, float* y, u32 m, u32 n, u32 k,
     u32 ks, u32 bits, u32 book, u32 turned) {
     __shared__ dtr_smem<1u> sm;
     rocm_dtr_gen_run<1u>(sm, x, w, suh, svh, y, m, n, k, ks, bits, book, turned);
 }
 
-extern "C" __global__ __launch_bounds__(256) void rocm_dtr_gen2(
+extern "C" __global__ ROCM_DTR_BOUNDS void rocm_dtr_gen2(
     const float* x, const u8* w, const float* suh, const float* svh, float* y, u32 m, u32 n, u32 k,
     u32 ks, u32 bits, u32 book, u32 turned) {
     __shared__ dtr_smem<2u> sm;
     rocm_dtr_gen_run<2u>(sm, x, w, suh, svh, y, m, n, k, ks, bits, book, turned);
 }
 
-extern "C" __global__ __launch_bounds__(256) void rocm_dtr_reduce(
+extern "C" __global__ ROCM_DTR_RED_BOUNDS void rocm_dtr_reduce(
     const float* part, const float* svh, float* y, u32 m, u32 n, u32 ks, u32 turned) {
     u32 j = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
@@ -815,7 +837,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_dtr_reduce(
     }
 }
 
-extern "C" __global__ __launch_bounds__(256) void rocm_dtr_reduce_epi(
+extern "C" __global__ ROCM_DTR_RED_BOUNDS void rocm_dtr_reduce_epi(
     const float* part, const float* svh, const float* other, const u8* bias_p, float* y, u32 m,
     u32 n, u32 ks, u32 turned, u32 mode) {
     u32 tid = threadIdx.x;
@@ -893,7 +915,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_dtr_reduce_epi(
     }
 }
 
-extern "C" __global__ __launch_bounds__(256) void rocm_dtr_prep(
+extern "C" __global__ ROCM_DTR_PREP_BOUNDS void rocm_dtr_prep(
     const float* x, const float* suh, u16* out, u32 m, u32 k, u32 turned) {
     u32 tid = threadIdx.x;
     u32 j = tid >> 5u;
@@ -932,7 +954,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_dtr_prep(
 }
 
 #define ROCM_DTR_PRE_DEF(NAME, NT, SPLIT, ROT)                                                    \
-    extern "C" __global__ __launch_bounds__(256) void NAME(                                       \
+    extern "C" __global__ ROCM_DTR_BOUNDS void NAME(                                              \
         const u16* pre, const u8* w, const float* svh, const float* other, const u8* bias_p,      \
         float* y, u32 m, u32 n, u32 k, u32, u32, u32, u32 mode, u32 ks) {                         \
         __shared__ pre_smem sm;                                                                   \
@@ -952,7 +974,7 @@ ROCM_DTR_PRE_DEF(rocm_dtr_pre_k4_t16r, 16u, false, true)
 #undef ROCM_DTR_PRE_DEF
 
 #define ROCM_DTR_PGEN_DEF(NAME, NT)                                                             \
-    extern "C" __global__ __launch_bounds__(256) void NAME(                                     \
+    extern "C" __global__ ROCM_DTR_BOUNDS void NAME(                                            \
         const u16* pre, const u8* w, const float* svh, const float* other, const u8* bias_p,    \
         float* y, u32 m, u32 n, u32 k, u32 bits, u32 book, u32 turned, u32 mode, u32 ks) {      \
         __shared__ pre_smem sm;                                                                 \
@@ -964,5 +986,9 @@ ROCM_DTR_PGEN_DEF(rocm_dtr_pre_gen4, 4u)
 ROCM_DTR_PGEN_DEF(rocm_dtr_pre_gen8, 8u)
 ROCM_DTR_PGEN_DEF(rocm_dtr_pre_gen16, 16u)
 #undef ROCM_DTR_PGEN_DEF
+#undef ROCM_DTR_BOUNDS
+#undef ROCM_DTR_PREP_BOUNDS
+#undef ROCM_DTR_RED_BOUNDS
+#undef ROCM_DTR_THREADS
 
 #endif

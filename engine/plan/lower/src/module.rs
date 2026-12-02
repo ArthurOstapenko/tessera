@@ -10,6 +10,7 @@ pub mod table;
 #[cfg(test)]
 mod table_test;
 
+pub use guards::bare_bounds;
 pub use table::{Entry, Target};
 
 use crate::rule::gather;

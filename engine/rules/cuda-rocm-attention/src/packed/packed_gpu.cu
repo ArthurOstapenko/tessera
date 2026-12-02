@@ -735,16 +735,27 @@ TESSERA_FN void fa2_rocm_run(const float* q, const float* k, const float* v, con
 }  // namespace
 
 #if defined(TESSERA_CUDA)
+#ifdef FA2_PACKED_MIN_BLOCKS
+#define FA2_PACKED_CUDA_MIN_BLOCKS(CW) ((CW) == 4u ? (FA2_PACKED_MIN_BLOCKS) : 1)
+#else
+#define FA2_PACKED_CUDA_MIN_BLOCKS(CW) ((CW) == 4u ? 2 : 1)
+#endif
 #define FA2_PACKED_DEF(NAME, HPAD, CW, CQ, RW, RBK, RDB)                                     \
-    extern "C" __global__ __launch_bounds__(CW * 32, CW == 4u ? 2 : 1) void NAME(            \
-        const float* q, const float* k, const float* v, const u32* bounds, float* o,         \
-        float scale, u32 m, u32 heads, u32 kv_heads, u32 hd, u32 causal) {                   \
+    extern "C" __global__ __launch_bounds__(CW * 32, FA2_PACKED_CUDA_MIN_BLOCKS(CW)) void    \
+        NAME(const float* q, const float* k, const float* v, const u32* bounds, float* o,    \
+             float scale, u32 m, u32 heads, u32 kv_heads, u32 hd, u32 causal) {              \
         fa2_cuda_run<HPAD, CW, CQ>(q, k, v, bounds, o, scale, m, heads, kv_heads, hd,        \
                                    causal);                                                  \
     }
 #else
+#ifdef FA2_PACKED_WAVES
+#define FA2_ROCM_BOUNDS(RW) \
+    __launch_bounds__(RW * 32) __attribute__((amdgpu_waves_per_eu(FA2_PACKED_WAVES, 16)))
+#else
+#define FA2_ROCM_BOUNDS(RW) __launch_bounds__(RW * 32)
+#endif
 #define FA2_PACKED_DEF(NAME, HPAD, CW, CQ, RW, RBK, RDB)                                     \
-    extern "C" __global__ __launch_bounds__(RW * 32) void NAME(                              \
+    extern "C" __global__ FA2_ROCM_BOUNDS(RW) void NAME(                                     \
         const float* q, const float* k, const float* v, const u32* bounds, float* o,         \
         float scale, u32 m, u32 heads, u32 kv_heads, u32 hd, u32 causal) {                   \
         fa2_rocm_run<HPAD, RW, RBK, RDB>(q, k, v, bounds, o, scale, m, heads, kv_heads, hd,  \
@@ -758,5 +769,11 @@ FA2_PACKED_DEF(fa2_packed_d80, 80u, 8u, 2u, 16u, 32u, true)
 FA2_PACKED_DEF(fa2_packed_d128, 128u, 8u, 1u, 8u, 32u, true)
 
 #undef FA2_PACKED_DEF
+#ifdef FA2_PACKED_CUDA_MIN_BLOCKS
+#undef FA2_PACKED_CUDA_MIN_BLOCKS
+#endif
+#ifdef FA2_ROCM_BOUNDS
+#undef FA2_ROCM_BOUNDS
+#endif
 
 #endif
