@@ -6,6 +6,7 @@ use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, Load as Stored, plain};
 use tessera_lower::kernels::finish;
+use tessera_lower::module::Target;
 use tessera_lower::sites::Near;
 use tessera_lower::{Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
 
@@ -14,6 +15,8 @@ tessera_lower::knob_table! {
     band = BAND as usize, knob 1..=64;
     block_m, knob 32..=128, unset;
     block_n, knob 32..=128, unset;
+    block_m = 64, rows 256..=u64::MAX, chip "apple9";
+    block_n = 64, rows 256..=u64::MAX, chip "apple9";
 }
 
 /// How a block of the output is computed.
@@ -742,7 +745,11 @@ fn tiled_needs(schedule: &Schedule, parts: u32, lanes: usize) -> Needs {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (product, reads) = Product::find_if(tree, at, |m| m.picked.is_none())?;
-    let tune = Tune::of(&tree.knobs);
+    let target = Target {
+        rows: product.m as u64,
+        chip: &tree.chip,
+    };
+    let tune = Tune::at(&tree.knobs, target);
     let band = tune.band() as u32;
     let lanes = tree.tile_lanes;
     let block_m = tune.block_m();
