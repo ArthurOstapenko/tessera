@@ -2,6 +2,7 @@
 
 pub(crate) mod decoder;
 pub mod encoder;
+pub mod ergo;
 pub mod flux2;
 pub(crate) mod gemma4;
 pub mod hy4;

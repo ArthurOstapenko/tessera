@@ -5,6 +5,7 @@ pub mod decoder;
 pub mod dflash;
 mod dflash_shard;
 pub mod eg2;
+pub mod ergo;
 pub mod flux2;
 pub mod gemma4;
 pub mod glm53_vision;
