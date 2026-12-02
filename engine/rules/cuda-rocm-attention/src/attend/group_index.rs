@@ -12,12 +12,14 @@ use tessera_lower::{
 };
 
 const KERNEL_GI: &str = include_str!("group_index.cu");
-const SCORE_BATCH: usize = 64;
+const SCRATCH_FLOATS: usize = 2 * 1024 * 1024;
 const THREADS: usize = 128;
+const QT_SMEM: usize = 2 * 32 * 136 * 2 + 128;
 
 tessera_lower::knob_table! {
     kernel "fast_group_index";
-    score_batch = SCORE_BATCH, knob 1..=1024;
+    score_batch, knob 1..=2048, dynamic;
+    tile_groups, knob 32..=8192, dynamic;
 }
 
 /// Wide loads each pool thread moves per row.
@@ -48,7 +50,7 @@ fn gi_source(entry: &'static str) -> Source {
     launches = gpool_launches,
     commit = gpool_commit,
     load = gpool_load,
-    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.raw_ctx, self.ratio, self.dim, self.rope, self.keeping as u8), (self.kept.name(), self.kv_bf16, self.kg_bf16, self.ape_bf16, self.kn_bf16, self.g_bf16))),
+    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.max_groups, self.ratio, self.dim, self.rope, self.keeping as u8), (self.kept.name(), self.kv_bf16, self.kg_bf16, self.ape_bf16, self.kn_bf16, self.g_bf16))),
     unproven,
 )]
 struct FastGroupPool {
@@ -56,7 +58,7 @@ struct FastGroupPool {
     keeping: Keeping,
     rows: Extent,
     context: usize,
-    raw_ctx: usize,
+    max_groups: usize,
     ratio: usize,
     dim: usize,
     rope: usize,
@@ -96,13 +98,20 @@ fn gpool_accepts(k: &FastGroupPool, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn gpool_load(k: &FastGroupPool, _: usize) -> Option<Load> {
-    let threads = k.seqs.max(1) * THREADS;
-    // Each thread walks every row on its slot.
-    let trips = k.rows.most().max(1) as f64;
+    let par = k.rows.most() > 1;
+    let threads = if par {
+        k.rows.most().max(1) * THREADS
+    } else {
+        k.seqs.max(1) * THREADS
+    };
+    let trips = if par {
+        1.0
+    } else {
+        k.rows.most().max(1) as f64
+    };
     let raw = (k.seqs.max(1) * k.rows.most().max(1) * k.ratio * 2 * k.dim * 4) as f64;
     let g_bytes = if k.g_bf16 { 2.0 } else { 4.0 };
-    let rows = (k.seqs * (k.raw_ctx / k.ratio).max(1)) as f64;
-    let group_rows = rows * (k.dim / k.ratio) as f64 * g_bytes;
+    let group_rows = (k.rows.most().div_ceil(k.ratio.max(1)) * k.dim) as f64 * g_bytes;
     Some(Load {
         threads,
         group: THREADS,
@@ -115,50 +124,75 @@ fn gpool_load(k: &FastGroupPool, _: usize) -> Option<Load> {
             width: 16.0,
             ..Ops::default()
         },
-        reads: vec![raw, raw, group_rows],
-        written: 2.0 * raw + group_rows,
+        reads: vec![raw, raw],
+        written: group_rows,
         flight: 16.0,
         ..Load::default()
     })
 }
 
 fn gpool_launches(k: &FastGroupPool, step: &Step) -> Vec<Launch> {
-    let max_groups = k.raw_ctx / k.ratio;
     let table = step.kept_for(k.kept, true).unwrap_or_else(|| step.read(4));
     let pshift = page_shift(k.kept);
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
-        step.read(4),
-        step.read(5),
-        step.read(7),
-        k.keeping.keep(step),
-        step.read(6),
-        table,
-        Arg::count(k.seqs),
-        Arg::size(k.keeping.rows(k.rows)),
-        Arg::count(max_groups),
-        Arg::count(k.ratio),
-        Arg::count(k.dim),
-        Arg::count(k.rope),
-        Arg::count(k.context),
-        Arg::count(pshift),
-        Arg::count(usize::from(k.kv_bf16)),
-        Arg::count(usize::from(k.kg_bf16)),
-        Arg::count(usize::from(k.ape_bf16)),
-        Arg::count(usize::from(k.kn_bf16)),
-        Arg::count(usize::from(k.g_bf16)),
-        Arg::value(&k.eps),
-        Arg::value(&k.theta),
-    ];
-    let shape = Shape::Grid {
-        across: k.seqs.max(1),
-        down: 1,
-        threads: 128,
+    let mk_args = |mode: usize| {
+        vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.read(3),
+            step.read(4),
+            step.read(5),
+            step.read(7),
+            k.keeping.keep(step),
+            step.read(6),
+            table.clone(),
+            Arg::count(mode),
+            Arg::count(k.seqs),
+            Arg::size(k.keeping.rows(k.rows)),
+            Arg::count(k.max_groups),
+            Arg::count(k.ratio),
+            Arg::count(k.dim),
+            Arg::count(k.rope),
+            Arg::count(k.context),
+            Arg::count(pshift),
+            Arg::count(usize::from(k.kv_bf16)),
+            Arg::count(usize::from(k.kg_bf16)),
+            Arg::count(usize::from(k.ape_bf16)),
+            Arg::count(usize::from(k.kn_bf16)),
+            Arg::count(usize::from(k.g_bf16)),
+            Arg::value(&k.eps),
+            Arg::value(&k.theta),
+        ]
     };
-    vec![Launch { args, shape }]
+    if k.rows.most() > 1 {
+        vec![
+            Launch {
+                args: mk_args(1),
+                shape: Shape::Grid {
+                    across: k.rows.most().max(1),
+                    down: 1,
+                    threads: 128,
+                },
+            },
+            Launch {
+                args: mk_args(2),
+                shape: Shape::Grid {
+                    across: k.seqs.max(1),
+                    down: 1,
+                    threads: 128,
+                },
+            },
+        ]
+    } else {
+        vec![Launch {
+            args: mk_args(0),
+            shape: Shape::Grid {
+                across: k.seqs.max(1),
+                down: 1,
+                threads: 128,
+            },
+        }]
+    }
 }
 
 /// CUDA batched group scorer and radix top-k selector.
@@ -174,13 +208,14 @@ fn gpool_launches(k: &FastGroupPool, step: &Step) -> Vec<Launch> {
     source = gi_source("tessera_group_batch"),
     launches = gbatch_launches,
     load = gbatch_load,
-    load_key = tessera_lower::load_key(((self.rows, self.max_groups, self.context, self.ratio, self.heads, self.dim), (self.group_topk, self.cand_topk, self.kept.name(), self.q_bf16, self.hw_bf16, self.g_bf16, self.tc))),
+    load_key = tessera_lower::load_key(((self.rows, self.max_groups, self.context, self.ratio, self.heads, self.dim, self.tile_groups), (self.group_topk, self.cand_topk, self.kept.name(), self.q_bf16, self.hw_bf16, self.g_bf16, self.tc))),
     unproven,
 )]
 struct FastGroupBatch {
     batch: usize,
     rows: usize,
     max_groups: usize,
+    tile_groups: usize,
     context: usize,
     ratio: usize,
     heads: usize,
@@ -197,7 +232,7 @@ struct FastGroupBatch {
 fn gbatch_needs(k: &FastGroupBatch) -> Needs {
     Needs {
         bf16_tile: k.tc,
-        ..needs(Backend::Cuda, 1088, 256)
+        ..needs(Backend::Cuda, if k.tc { QT_SMEM } else { 1088 }, 256)
     }
 }
 
@@ -218,15 +253,21 @@ fn gbatch_accepts(k: &FastGroupBatch, input: usize, form: &dyn Stored) -> bool {
 
 fn gbatch_load(k: &FastGroupBatch, _: usize) -> Option<Load> {
     let bx = if k.tc {
-        k.max_groups.div_ceil(32)
+        k.max_groups.div_ceil(k.tile_groups)
     } else {
         k.max_groups.div_ceil(128)
     };
-    let bytes = (k.rows * k.max_groups * k.dim * if k.g_bf16 { 2 } else { 4 }) as f64;
+    let by = if k.tc { k.rows.div_ceil(8) } else { k.rows };
+    let group = if k.tc { 256 } else { 128 };
+    let bytes = (by * k.max_groups * k.dim * if k.g_bf16 { 2 } else { 4 }) as f64;
     Some(Load {
-        threads: bx.max(1) * k.rows.max(1) * 128,
-        group: 128,
-        trips: 8.0,
+        threads: bx.max(1) * by.max(1) * group,
+        group,
+        trips: if k.tc {
+            k.tile_groups.div_ceil(32) as f64
+        } else {
+            8.0
+        },
         reads: vec![bytes],
         written: (k.rows * k.cand_topk * 4) as f64,
         flight: 1024.0,
@@ -239,7 +280,7 @@ fn gbatch_launches(k: &FastGroupBatch, step: &Step) -> Vec<Launch> {
     let pshift = page_shift(k.kept);
     let score_mode = if k.tc { 0usize } else { 1usize };
     let score_bx = if k.tc {
-        k.max_groups.div_ceil(32).max(1)
+        k.max_groups.div_ceil(k.tile_groups).max(1)
     } else {
         k.max_groups.div_ceil(128).max(1)
     };
@@ -267,6 +308,7 @@ fn gbatch_launches(k: &FastGroupBatch, step: &Step) -> Vec<Launch> {
                 Arg::count(k.dim),
                 Arg::count(k.group_topk),
                 Arg::count(k.cand_topk),
+                Arg::count(k.tile_groups),
                 Arg::count(k.context),
                 Arg::count(pshift),
                 Arg::count(usize::from(k.q_bf16)),
@@ -278,8 +320,8 @@ fn gbatch_launches(k: &FastGroupBatch, step: &Step) -> Vec<Launch> {
             args: mk_args(score_mode),
             shape: Shape::Grid {
                 across: score_bx,
-                down: nm,
-                threads: 128,
+                down: if k.tc { nm.div_ceil(8) } else { nm },
+                threads: if k.tc { 256 } else { 128 },
             },
         });
         out.push(Launch {
@@ -312,7 +354,7 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let (context, kept) = kept_stride(tree.kept, raw_ctx)?;
     let rows = site.rows.most();
     let ratio = site.cfg.ratio as usize;
-    let max_groups = (raw_ctx / ratio).max(1);
+    let max_groups = (site.context / ratio).max(1);
     let q_bf16 = tree.node(q).form.name() == "bf16";
     let hw_bf16 = tree.node(hw).form.name() == "bf16";
     let kv_bf16 = tree.node(kv).form.name() == "bf16";
@@ -320,19 +362,30 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let ape_bf16 = tree.node(ape).form.name() == "bf16";
     let kn_bf16 = tree.node(kn).form.name() == "bf16";
     let g_bf16 = q_bf16;
-    let tc = site.heads == 16 && site.dim == 128 && g_bf16;
+    let tc = site.heads == 16 && site.dim == 128 && (128usize / ratio).is_multiple_of(8);
     let target = tessera_lower::module::Target {
         rows: rows as u64,
         chip: &tree.chip,
     };
-    let batch = rows.clamp(1, Tune::at(&tree.knobs, target).score_batch());
+    let tune = Tune::at(&tree.knobs, target);
+    let auto_batch = {
+        let b = (SCRATCH_FLOATS / max_groups).clamp(1, rows);
+        if b >= 8 { (b / 8) * 8 } else { b }
+    };
+    let batch = rows.clamp(1, tune.score_batch(|| auto_batch));
+    let down = batch.div_ceil(8).max(1);
+    let auto_tg = max_groups
+        .div_ceil(192usize.div_ceil(down).max(1))
+        .next_multiple_of(32)
+        .clamp(32, 2048);
+    let tile_groups = tune.tile_groups(|| auto_tg).next_multiple_of(32).max(32);
     let scratch_len = batch * max_groups;
     let pool = FastGroupPool {
         seqs: site.seqs,
         keeping: tree.keeping(),
         rows: site.rows,
         context,
-        raw_ctx,
+        max_groups,
         ratio,
         dim: site.dim,
         rope: site.cfg.rope as usize,
@@ -363,6 +416,7 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         batch,
         rows,
         max_groups,
+        tile_groups,
         context,
         ratio,
         heads: site.heads,
