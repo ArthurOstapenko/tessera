@@ -74,12 +74,13 @@ fn gather(
 fn kept_gather(
     #[form(form)] table: Buf<Dyn>,
     ids: Buf<U32>,
-    mut out: BufMut<F32>,
+    #[form(out_form)] mut out: BufMut<Dyn>,
     rows: u32,
     keys: u32,
     feat: u32,
     slots: u32,
     #[build] form: &'static dyn Stored,
+    #[build] out_form: &'static dyn Stored,
     #[build] vector: u32,
 ) {
     if vector == 4 {
@@ -168,6 +169,7 @@ fn gather_source(k: &Gather) -> Source {
     sizes = [],
     work = self.rows * self.keys * self.feat,
     accepts = kept_accepts,
+    emits = kept_emits,
     source = kept_source,
     launches = kept_launches,
     shape = Shape::Line(self.rows * self.keys * (self.feat / self.vector as usize)),
@@ -181,22 +183,29 @@ pub struct KeptGather {
     pub context: usize,
     pub kept: &'static dyn Layout,
     pub form: &'static dyn Stored,
+    pub out_form: &'static dyn Stored,
 }
 
 fn kept_accepts(k: &KeptGather, input: usize, form: &dyn Stored) -> bool {
     k.form.taken(input, 0, form)
 }
 
+fn kept_emits(k: &KeptGather, form: &dyn Stored) -> bool {
+    form.name() == k.out_form.name()
+}
+
 fn kept_source(k: &KeptGather) -> Source {
-    let body = kept::attach(kept_gather_ir(k.form, k.vector), k.kept);
+    let body = kept::attach(kept_gather_ir(k.form, k.out_form, k.vector), k.kept);
     let suffix = match k.vector {
         4 => "_x4",
         2 => "_x2",
         _ => "",
     };
-    let entry = match k.form.name() {
-        "f32" => format!("plan_kept_gather{suffix}_{}", k.kept.name()),
-        f => format!("plan_kept_gather{suffix}_{}_{f}", k.kept.name()),
+    let kept = k.kept.name();
+    let entry = match (k.form.name(), k.out_form.name()) {
+        ("f32", "f32") => format!("plan_kept_gather{suffix}_{kept}"),
+        (f, "f32") => format!("plan_kept_gather{suffix}_{kept}_{f}"),
+        (f, o) => format!("plan_kept_gather{suffix}_{kept}_{f}_{o}"),
     };
     Source::named(body, entry)
 }
@@ -239,6 +248,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             context: kg.context,
             kept: kg.layout,
             form,
+            out_form: writable(tree.node(at).form),
         };
         return Some(vec![Draft::new(kernel, [table, ids], rows * width)]);
     }
