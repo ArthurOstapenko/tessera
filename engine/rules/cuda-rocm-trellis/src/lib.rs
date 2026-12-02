@@ -22,7 +22,7 @@ pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, cuda_needs, pick_divisor};
 use tessera_linear::{Epi, match_cuda_site};
-use tessera_lower::{Compute, Draft, Needs, T, Tree};
+use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
 
 const TRELLIS: &str = include_str!("mma.cu");
 const PREFILL: &str = include_str!("prefill.cu");
@@ -331,6 +331,117 @@ fn eval_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         return Dense::find_half(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
     trellis_drafts(tree, at, &d, epi)
+}
+
+pub(crate) fn max_tiles(rows: usize, count: usize, bm: usize) -> usize {
+    (rows / bm + count + 1).min(rows)
+}
+
+pub(crate) fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
+    1 + 3 * max_tiles(rows, count, bm) + rows + 2 * (count + 1)
+}
+
+pub(crate) fn pre_len(rows: usize, count: usize, k: usize, bm: usize) -> usize {
+    max_tiles(rows, count, bm) * (k / BLOCK) * (bm / 8) * 512
+}
+
+pub(crate) fn pre_smem(bm: usize, mx8: bool) -> usize {
+    match (mx8, bm) {
+        (true, 128) => 2 * 16 * 272 * 4 + 2 * 1536 * 4,
+        (true, _) => 2 * 8 * 272 * 4 + 16384,
+        (false, _) => (bm / 8) * 512 * 4 + 16384,
+    }
+}
+
+pub(crate) fn pre_name(turned: bool, mx8: bool, bm: usize) -> &'static str {
+    match (bm, mx8, turned) {
+        (128, true, true) => "picked_pre16_t",
+        (128, true, false) => "picked_pre16",
+        (128, false, true) => "picked_pre16_f16_t",
+        (128, false, false) => "picked_pre16_f16",
+        (_, true, true) => "picked_pre8_t",
+        (_, true, false) => "picked_pre8",
+        (_, false, true) => "picked_pre8_f16_t",
+        (_, false, false) => "picked_pre8_f16",
+    }
+}
+
+pub(crate) fn prep_entry(dual: bool, mx8: bool, x_bf16: bool) -> &'static str {
+    match (dual, mx8, x_bf16) {
+        (true, true, true) => "ptr_prep2_bf16",
+        (true, true, false) => "ptr_prep2",
+        (true, false, true) => "ptr_prep2_f16_bf16",
+        (true, false, false) => "ptr_prep2_f16",
+        (false, true, true) => "ptr_prep_bf16",
+        (false, true, false) => "ptr_prep",
+        (false, false, true) => "ptr_prep_f16_bf16",
+        (false, false, false) => "ptr_prep_f16",
+    }
+}
+
+pub(crate) fn pre_bf16_entry(
+    base: &'static str,
+    y_bf16: bool,
+    o_bf16: bool,
+    mw_bf16: bool,
+) -> &'static str {
+    let suffix = match (mw_bf16, y_bf16, o_bf16) {
+        (true, _, true) => "_omwb",
+        (true, _, false) => "_mwb",
+        (false, true, true) => "_yob",
+        (false, true, false) => "_yb",
+        (false, false, true) => "_ob",
+        (false, false, false) => return base,
+    };
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static NAMES: OnceLock<Mutex<HashMap<(&'static str, &'static str), &'static str>>> =
+        OnceLock::new();
+    let mut map = NAMES.get_or_init(Default::default).lock().unwrap();
+    map.entry((base, suffix))
+        .or_insert_with(|| Box::leak(format!("{base}{suffix}").into_boxed_str()))
+}
+
+/// Vectorized F32-to-BF16 cast after F32-accumulated MoE Mix.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "picked_trellis_cast_bf16",
+    sizes = [self.len],
+    work = self.len,
+    accepts = form.name() == "f32",
+    emits = form.name() == "bf16",
+    needs = needs(Backend::Cuda, 0, 256),
+    source = prefill_source_with("ptr_cast_bf16", vec![("PTR_PREFILL", 1), ("PTR_CAST_ONLY", 1)]),
+    launches = cast_bf16_launches,
+    load = cast_bf16_load,
+    load_key = tessera_lower::load_key(self.len),
+)]
+pub(crate) struct PtrCastBf16 {
+    pub(crate) len: usize,
+}
+
+fn cast_bf16_launches(k: &PtrCastBf16, step: &Step) -> Vec<Launch> {
+    let n_v4 = k.len / 4;
+    vec![Launch {
+        args: vec![step.read(0), step.out(), Arg::count(n_v4)],
+        shape: Shape::Grid {
+            across: n_v4.div_ceil(256),
+            down: 1,
+            threads: 256,
+        },
+    }]
+}
+
+fn cast_bf16_load(k: &PtrCastBf16, _: usize) -> Option<Load> {
+    Some(Load {
+        reads: vec![(4 * k.len) as f64],
+        written: (2 * k.len) as f64,
+        threads: (k.len / 4).div_ceil(256) * 256,
+        group: 256,
+        trips: 1.0,
+        flight: 512.0,
+        ..Load::default()
+    })
 }
 
 cuda_rule!("trellis_mma", check = eval_trellis);

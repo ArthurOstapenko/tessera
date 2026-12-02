@@ -18,7 +18,7 @@ constexpr u32 DTR_TILE = 512u;
 #endif
 
 #ifndef DTR_PREP_BLK
-#define DTR_PREP_BLK 3
+#define DTR_PREP_BLK 4
 #endif
 #ifndef DTR_T4_BLK
 #define DTR_T4_BLK 2
@@ -97,10 +97,17 @@ static __device__ __forceinline__ void dtr_run_mma(const u32* wtiles, const u32*
                                                    const trellis::word_map& wm,
                                                    float acc[NT][4]) {
 #if DTR_MX8
-    (void)active_ti;
     if constexpr ((K2 % 2u) == 0u && BOOK != trellis::BOOK_PMUL1X_F16) {
+        if constexpr (NT >= 2u) {
+            if (active_ti < NT) {
+                trellis::blk_mma_mx8<K2 / 2u, BOOK, NT, true>(
+                    wtiles, btab, j, lane, wm, acc, active_ti);
+                return;
+            }
+        }
         trellis::blk_mma_mx8<K2 / 2u, BOOK, NT>(wtiles, btab, j, lane, wm, acc);
     }
+    (void)active_ti;
 #else
     if constexpr (NT >= 2u) {
         if (active_ti < NT) {
@@ -538,6 +545,8 @@ constexpr u32 PTR_TILE_EXTRA = 32u;
 constexpr u32 PTR_ROT_OUT = 64u;
 constexpr u32 PTR_MIX_OUT = 128u;
 constexpr u32 PTR_ZERO_PHASE = 1u << 24u;
+constexpr u32 PTR_MIX_W_BF16 = 1u << 25u;
+constexpr u32 PTR_MIX_IN_BF16 = 1u << 26u;
 
 static __device__ __forceinline__ const u8* ptr_pre_mat(
     const u8* w, u32 n, u32 k, u32 bits, u32 e, u32& ek) {
@@ -553,23 +562,37 @@ static __device__ __forceinline__ const u8* ptr_pre_mat(
     return w + trellis::HEAD + u64(e) * u64(k >> 4u) * u64(n >> 4u) * u64(16u * bits);
 }
 
-#if DTR_MX8
+#if DTR_MX8 && defined(X_BF16)
+#define PTR_PREP_FN ptr_prep_bf16
+#define PTR_PREP2_FN ptr_prep2_bf16
+#elif DTR_MX8
 #define PTR_PREP_FN ptr_prep
 #define PTR_PREP2_FN ptr_prep2
+#elif defined(X_BF16)
+#define PTR_PREP_FN ptr_prep_f16_bf16
+#define PTR_PREP2_FN ptr_prep2_f16_bf16
 #else
 #define PTR_PREP_FN ptr_prep_f16
 #define PTR_PREP2_FN ptr_prep2_f16
 #endif
+#if !defined(PTR_PRE_ONLY_GEN) && !defined(PTR_PRE_ONLY_PMCGX)
+// Vectorized F32-to-BF16 cast after F32-accumulated MoE Mix.
+extern "C" __global__ __launch_bounds__(256) void ptr_cast_bf16(const float* __restrict__ src, u16* __restrict__ dst, u32 n_v4) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i < n_v4) { float4 v = reinterpret_cast<const float4*>(src)[i]; reinterpret_cast<uint2*>(dst)[i] = make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w)); }
+}
+#endif
+#if !defined(PTR_CAST_ONLY)
 static __device__ __forceinline__ bool ptr_prep_tile(
-    const u32* meta, u32 rows, u32 k, u32 count, u32 bm, u32& c0, u32& t, u32& max_t, u32& b,
-    u32& nr, u32* sm_rids) {
+    const u32* meta, u32 rows, u32 k, u32 count, u32 repeat, u32 bm, u32& c0, u32& t, u32& max_t,
+    u32& b, u32& nr, u32* sm_rids) {
     c0 = blockIdx.x; t = blockIdx.y;
     if (c0 >= (k >> 7u) || t >= meta[0]) return false;
     max_t = min(rows, (rows / bm) + count + 1u);
     const u32 *tiles = meta + 1u, *order = tiles + 3u * max_t;
     b = tiles[3u * t]; nr = tiles[3u * t + 2u];
     if (b >= count) return false;
-    if (threadIdx.x < nr) sm_rids[threadIdx.x] = order[tiles[3u * t + 1u] + threadIdx.x];
+    if (threadIdx.x < nr) sm_rids[threadIdx.x] = order[tiles[3u * t + 1u] + threadIdx.x] / repeat;
     prim::block_sync();
     return true;
 }
@@ -579,7 +602,7 @@ extern "C" __global__ __launch_bounds__(256, DTR_PREP_BLK) void PTR_PREP_FN(
     u32 count, u32 repeat, u32 first, u32 bm, u32 turned) {
     __shared__ u32 btab[DTR_STRIDE], sm_rids[128];
     u32 c0, t, max_t, b, nr, tid = threadIdx.x, nblk = k >> 7u;
-    if (!ptr_prep_tile(meta, rows, k, count, bm, c0, t, max_t, b, nr, sm_rids)) return;
+    if (!ptr_prep_tile(meta, rows, k, count, repeat, bm, c0, t, max_t, b, nr, sm_rids)) return;
     u32 lane = tid & 31u, j = tid >> 5u, col = (c0 << 7u) + (lane << 2u);
     float sc[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     if (turned != 0u) trellis::load4(su + u64(first + b) * k + col, sc);
@@ -596,7 +619,7 @@ extern "C" __global__ __launch_bounds__(256, DTR_PREP_BLK) void PTR_PREP_FN(
             u32 lr = (ti << 3u) + j;
             float v[4] = {};
             if (lr < snr) {
-                trellis::load_x4(x + u64(sm_rids[r0 + lr] / repeat) * k + col, v);
+                trellis::load_x4(x + u64(sm_rids[r0 + lr]) * k + col, v);
                 if (turned != 0u) {
                     v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
                     trellis::wht128(v, trellis::INV_SQRT128);
@@ -617,7 +640,7 @@ extern "C" __global__ __launch_bounds__(256, DTR_PREP_BLK) void PTR_PREP2_FN(
     u32 rows, u32 k, u32 count, u32 repeat, u32 first, u32 bm) {
     __shared__ u32 btab0[DTR_STRIDE], btab1[DTR_STRIDE], sm_rids[128];
     u32 c0, t, max_t, b, nr, tid = threadIdx.x, nblk = k >> 7u;
-    if (!ptr_prep_tile(meta, rows, k, count, bm, c0, t, max_t, b, nr, sm_rids)) return;
+    if (!ptr_prep_tile(meta, rows, k, count, repeat, bm, c0, t, max_t, b, nr, sm_rids)) return;
     u32 lane = tid & 31u, j = tid >> 5u, col = (c0 << 7u) + (lane << 2u);
     u64 su_off = u64(first + b) * k + col;
     float sc0[4], sc1[4];
@@ -638,7 +661,7 @@ extern "C" __global__ __launch_bounds__(256, DTR_PREP_BLK) void PTR_PREP2_FN(
             float v0[4] = {}, v1[4] = {};
             if (lr < snr) {
                 float xv[4];
-                trellis::load_x4(x + u64(sm_rids[r0 + lr] / repeat) * k + col, xv);
+                trellis::load_x4(x + u64(sm_rids[r0 + lr]) * k + col, xv);
                 v0[0] = xv[0] * sc0[0]; v0[1] = xv[1] * sc0[1]; v0[2] = xv[2] * sc0[2]; v0[3] = xv[3] * sc0[3];
                 v1[0] = xv[0] * sc1[0]; v1[1] = xv[1] * sc1[1]; v1[2] = xv[2] * sc1[2]; v1[3] = xv[3] * sc1[3];
                 trellis::wht128(v0, trellis::INV_SQRT128);
@@ -652,7 +675,8 @@ extern "C" __global__ __launch_bounds__(256, DTR_PREP_BLK) void PTR_PREP2_FN(
         uint4 *dst0 = reinterpret_cast<uint4*>(base_out + s * DTR_STRIDE),
               *dst1 = reinterpret_cast<uint4*>(base_out + slot_stride + s * DTR_STRIDE);
         const uint4 *src0 = reinterpret_cast<const uint4*>(btab0), *src1 = reinterpret_cast<const uint4*>(btab1);
-        for (u32 i = tid; i < n_v4; i += 256u) { ptr_store_cs_v4(dst0 + i, src0[i]); ptr_store_cs_v4(dst1 + i, src1[i]); }
+        for (u32 i = tid; i < n_v4; i += 256u) ptr_store_cs_v4(dst0 + i, src0[i]);
+        for (u32 i = tid; i < n_v4; i += 256u) ptr_store_cs_v4(dst1 + i, src1[i]);
     }
 }
 
@@ -673,12 +697,10 @@ struct ptr_tile {
 static __device__ __forceinline__ bool ptr_maybe_zero(
     trellis::y_t* out, u32 rows, u32 n, u32 post) {
     if ((post & PTR_ZERO_PHASE) == 0u) return false;
-    u32 k_top = (post >> 8u) & 0xFFFFu;
-    u64 total4 = (u64(rows / k_top) * n) >> 2u;
-    u64 idx = u64(blockIdx.x) * 256ull + threadIdx.x;
-    if (idx < total4) {
-        reinterpret_cast<float4*>(out)[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    }
+#if !defined(Y_BF16)
+    u64 idx = u64(blockIdx.x) * 256ull + threadIdx.x, n_el = u64(rows / ((post >> 8u) & 0xFFFFu)) * n;
+    if (idx < (n_el >> 2u)) reinterpret_cast<float4*>(out)[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#endif
     return true;
 }
 
@@ -689,11 +711,9 @@ static __device__ __forceinline__ bool ptr_pre_start(
     u32 nblk = n >> 7u, num_t = meta[0];
     if (blockIdx.x >= nblk || blockIdx.y >= num_t) return false;
     if ((post & PTR_MIX_OUT) != 0u) {
-        matmul::swizzle(nblk, num_t, blockIdx.x, blockIdx.y, pt.ob, pt.t, 6u);
-    } else {
-        pt.ob = blockIdx.x;
-        pt.t = blockIdx.y;
-    }
+        u32 sw = (nblk >= 20u && (nblk % 5u) == 0u) ? 5u : 4u;
+        matmul::swizzle(nblk, num_t, blockIdx.x, blockIdx.y, pt.ob, pt.t, sw);
+    } else { pt.ob = blockIdx.x; pt.t = blockIdx.y; }
     u32 tid = threadIdx.x;
     pt.max_t = min(rows, (rows / (8u * NT)) + count + 1u);
     const u32* td = meta + 1u + 3u * pt.t;
@@ -750,17 +770,14 @@ static __device__ __forceinline__ void ptr_pre_body(
             load_x);
     }
     prim::block_sync();
-    bool tile_out = (post & PTR_TILE_OUT) != 0u;
-    bool tile_extra = (post & PTR_TILE_EXTRA) != 0u;
-    bool rot_out = (post & PTR_ROT_OUT) != 0u;
-    bool mix_out = (post & PTR_MIX_OUT) != 0u;
-    u32 post_op = post & 7u;
-    u32 k_top = (post >> 8u) & 0xFFFFu;
+    bool tile_out = (post & PTR_TILE_OUT) != 0u, tile_extra = (post & PTR_TILE_EXTRA) != 0u;
+    bool rot_out = (post & PTR_ROT_OUT) != 0u, mix_out = (post & PTR_MIX_OUT) != 0u;
+    u32 post_op = post & 7u, k_top = (post >> 8u) & 0xFFFFu;
     if (!tile_out && (!rot_out || !tile_extra)) {
         if (tid < pt.nr) {
             u32 rid = pt.rids[tid];
-            sm.e.rids[tid] = rid;
-            if (mix_out) sm.e.wts[tid] = aux[rid];
+            sm.e.rids[tid] = mix_out ? (rid / k_top) : rid;
+            if (mix_out) sm.e.wts[tid] = ((post & PTR_MIX_W_BF16) != 0u) ? prim::from_bf16(reinterpret_cast<const u16*>(aux)[rid]) : aux[rid];
         }
         prim::block_sync();
     }
@@ -834,21 +851,19 @@ static __device__ __forceinline__ void ptr_pre_body(
                     trellis::picked_post(v, sv, n, pt.raw, ex_row, base, post_op, cap,
                                          [&](u64 oe, float ex[4]) { trellis::load_o4(extra + oe, ex); });
                     if (mix_out) {
+#if !defined(Y_BF16)
+                        if ((post & PTR_MIX_IN_BF16) != 0u) for (u32 i = 0u; i < 4u; i++) v[i] = prim::round_bf16(v[i]);
                         float wt = sm.e.wts[lr];
-                        float* dst = reinterpret_cast<float*>(out) + u64(row_id / k_top) * n + base;
                         float a0 = v[0] * wt, a1 = v[1] * wt, a2 = v[2] * wt, a3 = v[3] * wt;
+                        float* dst = reinterpret_cast<float*>(out) + u64(row_id) * n + base;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-                        asm volatile("red.global.v4.f32.add [%0], {%1,%2,%3,%4};"
-                                     :: "l"(dst), "f"(a0), "f"(a1), "f"(a2), "f"(a3) : "memory");
+                        asm volatile("red.global.v4.f32.add [%0], {%1,%2,%3,%4};" :: "l"(dst), "f"(a0), "f"(a1), "f"(a2), "f"(a3) : "memory");
 #else
-                        atomicAdd(dst + 0u, a0);
-                        atomicAdd(dst + 1u, a1);
-                        atomicAdd(dst + 2u, a2);
-                        atomicAdd(dst + 3u, a3);
+                        atomicAdd(dst, a0); atomicAdd(dst + 1u, a1); atomicAdd(dst + 2u, a2); atomicAdd(dst + 3u, a3);
+#endif
 #endif
                     } else {
-                        trellis::store_y4(out + u64(row_id) * n + base,
-                                          make_float4(v[0], v[1], v[2], v[3]));
+                        trellis::store_y4(out + u64(row_id) * n + base, make_float4(v[0], v[1], v[2], v[3]));
                     }
                 }
             }
@@ -873,26 +888,32 @@ static __device__ void ptr_pre_pmcgx_go(
     else if (pt.ek == 6u) ptr_pre_pmcgx_k<6u, NT>(PTR_PRE_A, post, cap, pt, sm);
     else ptr_pre_pmcgx_k<8u, NT>(PTR_PRE_A, post, cap, pt, sm);
 }
-#define PTR_PRE_ARGS                                                                           \
-    const float* xpre, const u8* w, const u32* meta, const float* sv,                          \
-    const trellis::o_t* extra, const float* aux, trellis::y_t* out, u32 rows, u32 n, u32 k,    \
-    u32 count, u32 first, u32 bits, u32 book, u32 turned, u32 post, float cap
-#define PTR_PRE_FAST(NAME, K, NT, BLK)                                                         \
-    extern "C" __global__ __launch_bounds__(256, BLK) void NAME(PTR_PRE_ARGS) {                \
-        (void)bits; (void)book; (void)turned;                                                  \
-        if (ptr_maybe_zero(out, rows, n, post)) return;                                        \
-        __shared__ ptr_pre_smem<NT> sm; ptr_tile pt;                                           \
-        if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, K, post, sm.e.rids, pt)) return; \
-        ptr_pre_body<K, trellis::BOOK_PMCGX, NT, true>(PTR_PRE_A, post, cap, pt, sm);          \
-    }
-#define PTR_PRE_PMCGX(NAME, NT, BLK)                                                           \
-    extern "C" __global__ __launch_bounds__(256, BLK) void NAME(PTR_PRE_ARGS) {                \
-        (void)book; (void)turned;                                                              \
-        if (ptr_maybe_zero(out, rows, n, post)) return;                                        \
-        __shared__ ptr_pre_smem<NT> sm; ptr_tile pt;                                           \
-        if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, 2u * bits, post, sm.e.rids, pt)) return; \
-        ptr_pre_pmcgx_go<NT>(PTR_PRE_A, post, cap, pt, sm);                                    \
-    }
+#define PTR_CAT2(a, b) a##b
+#define PTR_CAT(a, b) PTR_CAT2(a, b)
+#if defined(PTR_MIX_W_BF16_KEY) && defined(O_BF16)
+#define PTR_SYM(n) PTR_CAT(n, _omwb)
+#elif defined(PTR_MIX_W_BF16_KEY)
+#define PTR_SYM(n) PTR_CAT(n, _mwb)
+#elif defined(Y_BF16) && defined(O_BF16)
+#define PTR_SYM(n) PTR_CAT(n, _yob)
+#elif defined(Y_BF16)
+#define PTR_SYM(n) PTR_CAT(n, _yb)
+#elif defined(O_BF16)
+#define PTR_SYM(n) PTR_CAT(n, _ob)
+#else
+#define PTR_SYM(n) n
+#endif
+#define PTR_PRE_ARGS const float* xpre, const u8* w, const u32* meta, const float* sv, const trellis::o_t* extra, const float* aux, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count, u32 first, u32 bits, u32 book, u32 turned, u32 post, float cap
+#define PTR_PRE_FAST(NAME, K, NT, BLK) extern "C" __global__ __launch_bounds__(256, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
+    (void)bits; (void)book; (void)turned; if (ptr_maybe_zero(out, rows, n, post)) return; \
+    __shared__ ptr_pre_smem<NT> sm; ptr_tile pt; \
+    if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, K, post, sm.e.rids, pt)) return; \
+    ptr_pre_body<K, trellis::BOOK_PMCGX, NT, true>(PTR_PRE_A, post, cap, pt, sm); }
+#define PTR_PRE_PMCGX(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(256, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
+    (void)book; (void)turned; if (ptr_maybe_zero(out, rows, n, post)) return; \
+    __shared__ ptr_pre_smem<NT> sm; ptr_tile pt; \
+    if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, 2u * bits, post, sm.e.rids, pt)) return; \
+    ptr_pre_pmcgx_go<NT>(PTR_PRE_A, post, cap, pt, sm); }
 
 #if !defined(PTR_PRE_ONLY_GEN)
 PTR_PRE_FAST(ptr_pre8_t, 6u, 8u, DTR_T8_BLK)
@@ -942,7 +963,7 @@ static __device__ void ptr_pre_k2_one(PTR_PRE_P, u32, u32 turned, u32 post, floa
 }
 #endif
 #define PTR_PRE_GEN(NAME, FN, BARG, NT, BLK)                                                   \
-    extern "C" __global__ __launch_bounds__(256, BLK) void NAME(PTR_PRE_ARGS) {                \
+    extern "C" __global__ __launch_bounds__(256, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) {       \
         if (ptr_maybe_zero(out, rows, n, post)) return;                                        \
         __shared__ ptr_pre_smem<NT> sm; ptr_tile pt;                                           \
         if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, BARG, post, sm.e.rids, pt)) return; \
@@ -969,6 +990,7 @@ PTR_PK2(pmcgx_k2, trellis::BOOK_PMCGX)
 PTR_PK2(mul1_f16, trellis::BOOK_MUL1)
 #else
 PTR_PK2(mcg_f16, trellis::BOOK_MCG)
+#endif
 #endif
 #endif
 #endif

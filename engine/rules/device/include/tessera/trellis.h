@@ -901,9 +901,9 @@ TESSERA_FN void store_bfrag_mx8(u32* tile, u32 row, u32 lane, const float v[4]) 
 }
 
 // Decodes one staged 64-tile block with Blackwell m16n8k32 MXFP8 MMA.
-template <u32 K, u32 BOOK, u32 NT>
+template <u32 K, u32 BOOK, u32 NT, bool PARTIAL = false>
 TESSERA_FN void blk_mma_mx8(const u32* wtiles, const u32* btab, u32 j, u32 lane,
-                            const word_map& wm, float acc[NT][4]) {
+                            const word_map& wm, float acc[NT][4], u32 active_ti = NT) {
     constexpr u32 TW = 8u * K;
     u32 g = lane >> 2u;
 #pragma unroll
@@ -916,6 +916,9 @@ TESSERA_FN void blk_mma_mx8(const u32* wtiles, const u32* btab, u32 j, u32 lane,
         decode_word_e4m3<K, BOOK>(raw1, wm, fa[2], fa[3]);
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
+            if constexpr (PARTIAL) {
+                if (ti >= active_ti) continue;
+            }
             const u32* tile = btab + ti * MX8_TILE;
             uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u));
             u32 fb[2] = {b2.x, b2.y};
