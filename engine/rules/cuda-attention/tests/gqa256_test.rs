@@ -1,231 +1,26 @@
 //! CUDA listed GQA-256 attention selection and parity tests.
 
+mod common;
+
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 
+use common::{
+    RaggedCase, SKIP, forward_gqa256_graph, make_ids, max_abs_diff, ragged_gqa256_graph,
+    run_ragged_case, whole_gqa256_graph,
+};
 use tessera_device::Backend;
-use tessera_gpukit::platform::{Asked, Platform};
-use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
-use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
+use tessera_graph::DimName::{Context, Rows, Seqs};
+use tessera_graph::{DType, Graph, Mask};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load};
-use tessera_lower::{Compute, Device, Limits, Pins, Source, kept, lower};
+use tessera_lower::{Compute, Device, Pins, Source, kept, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, fill};
-use tessera_trace::Model;
-
-const SKIP: u32 = u32::MAX;
-const SCALE: f32 = 1.0 / 16.0;
-
-fn gqa_model(
-    seqs: u64,
-    ctx: u64,
-    rows: Option<u64>,
-    heads: u64,
-    kv_heads: u64,
-    picks: u64,
-) -> Model {
-    let mut dims = vec![
-        Dim::fixed(HeadDim, 256),
-        Dim::fixed(Heads, heads),
-        Dim::fixed(KvHeads, kv_heads),
-        Dim::fixed(Picks, picks),
-        Dim::bounded(Seqs, seqs),
-        Dim::bounded(Context, ctx),
-    ];
-    if let Some(r) = rows {
-        dims.push(Dim::bounded(Rows, r));
-    }
-    Model::new(dims)
-}
-
-fn ragged_gqa256_graph(
-    seqs: u64,
-    ctx: u64,
-    rows: u64,
-    heads: u64,
-    kv_heads: u64,
-    picks: u64,
-    with_sinks: bool,
-) -> Graph {
-    let m = gqa_model(seqs, ctx, Some(rows), heads, kv_heads, picks);
-    let kk = m.kept(TensorType::new(
-        [Seqs, Context, KvHeads, HeadDim],
-        DType::F32,
-    ));
-    let vk = m.kept(TensorType::new(
-        [Seqs, Context, KvHeads, HeadDim],
-        DType::F32,
-    ));
-    let [q, k, v, ids, slots, pos] = m.entry(
-        EntryKind::Step,
-        [
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
-            },
-            Port {
-                role: Role::Keys,
-                ty: TensorType::new([Rows, Picks], DType::U32),
-            },
-            Port {
-                role: Role::Slots,
-                ty: TensorType::new([Rows], DType::U32),
-            },
-            Port {
-                role: Role::Positions,
-                ty: TensorType::new([Rows], DType::U32),
-            },
-        ],
-    );
-    let ka = k.append(&kk, [&slots, &pos]);
-    let va = v.append(&vk, [&slots, &pos]);
-    let out = if with_sinks {
-        let sinks = m.weight(
-            &[PathSeg::Field("sinks".into())],
-            TensorType::new([Heads], DType::F32),
-        );
-        m.attend_rows_sinks(
-            Mask::Causal,
-            SCALE,
-            [&q, &ka, &va],
-            [&slots, &pos],
-            Some(&ids),
-            &sinks,
-        )
-    } else {
-        m.attend_rows(
-            Mask::Causal,
-            SCALE,
-            [&q, &ka, &va],
-            [&slots, &pos],
-            Some(&ids),
-        )
-    };
-    m.finish([(Role::Tokens, &out)])
-}
-
-fn forward_gqa256_graph(
-    mask: Mask,
-    seqs: u64,
-    queries: Option<u64>,
-    keys: u64,
-    heads: u64,
-    kv_heads: u64,
-    picks: u64,
-) -> Graph {
-    let q_dim = if queries.is_some() { Rows } else { Context };
-    let m = gqa_model(seqs, keys, queries, heads, kv_heads, picks);
-    let [q, k, v, ids] = m.entry(
-        EntryKind::Forward,
-        [
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Seqs, q_dim, Heads, HeadDim], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32),
-            },
-            Port {
-                role: Role::Keys,
-                ty: TensorType::new([Seqs, q_dim, Picks], DType::U32),
-            },
-        ],
-    );
-    let out = m.attend(mask, SCALE, [&q, &k, &v], Some(&ids));
-    m.finish([(Role::Tokens, &out)])
-}
-
-fn whole_gqa256_graph(seqs: u64, ctx: u64, heads: u64, kv_heads: u64, picks: u64) -> Graph {
-    forward_gqa256_graph(Mask::Causal, seqs, None, ctx, heads, kv_heads, picks)
-}
-
-fn make_ids(positions: &[u32], picks: usize, ctx: usize, scatter: bool) -> Vec<u32> {
-    let mut ids = vec![SKIP; positions.len() * picks];
-    for (r, &pos) in positions.iter().enumerate() {
-        let row = &mut ids[r * picks..(r + 1) * picks];
-        if scatter && r == positions.len() - 1 {
-            continue;
-        }
-        let avail = (pos as usize + 1).min(ctx);
-        let take = if scatter && r % 3 == 1 {
-            avail.min(picks / 2)
-        } else {
-            avail.min(picks)
-        };
-        for (i, dst) in row.iter_mut().take(take).enumerate() {
-            let k = if avail <= take {
-                i
-            } else {
-                (i * 13 + r * 7) % avail
-            };
-            *dst = k as u32;
-        }
-        if scatter && r == 0 && picks >= 4 && pos + 2 < ctx as u32 {
-            row[1] = pos + 2;
-        }
-    }
-    ids
-}
-
-fn max_abs_diff(a: &[f32], b: &[f32]) -> (f32, usize) {
-    assert_eq!(a.len(), b.len());
-    let mut best = 0.0f32;
-    let mut at = 0usize;
-    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
-        assert!(
-            x.is_finite() && y.is_finite(),
-            "non-finite at {i}: {x} vs {y}"
-        );
-        let d = (x - y).abs();
-        if d > best {
-            best = d;
-            at = i;
-        }
-    }
-    (best, at)
-}
-
-fn upload_reversed_tables(runner: &mut dyn tessera_run::Run, plan: &tessera_lower::Plan) {
-    for slot in [plan.table, plan.index_table].into_iter().flatten() {
-        let pages: Vec<u8> = (0..slot.len as u32)
-            .rev()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        runner.held_mut().upload(slot, &pages).unwrap();
-    }
-}
 
 fn cuda_dev(arch: &str) -> Device {
-    let mut lim = Limits::assumed();
-    lim.group_bytes = 96 * 1024;
-    Device::default()
-        .on(Platform::new(Asked {
-            backend: "cuda",
-            arch: arch.into(),
-            name: arch.into(),
-            driver: String::new(),
-            limits: lim,
-            units: 48,
-            bandwidth: 273e9,
-            integrated: true,
-            memory: 128 << 30,
-        }))
-        .with_compute(Compute::Bf16)
+    common::cuda_dev(arch, Compute::Bf16)
 }
 
 #[test]
@@ -268,7 +63,7 @@ fn gqa256_selection_and_splitk() {
 
 #[allow(clippy::too_many_arguments)]
 fn check_ragged_case(
-    label: &str,
+    label: &'static str,
     seqs: usize,
     ctx: usize,
     rows: usize,
@@ -281,79 +76,23 @@ fn check_ragged_case(
     with_sinks: bool,
     tol: f32,
 ) {
-    let g = ragged_gqa256_graph(
-        seqs as u64,
-        ctx as u64,
-        rows as u64,
-        heads as u64,
-        kv_heads as u64,
-        picks as u64,
+    let layout: &'static dyn kept::Layout = if paged { &kept::PAGED16 } else { kept::DENSE };
+    run_ragged_case(RaggedCase {
+        label,
+        seqs,
+        ctx,
+        rows,
+        heads,
+        kv_heads,
+        picks,
+        io_form,
+        kv_form,
+        layout,
         with_sinks,
-    );
-    let sizes = [
-        (Seqs, seqs as u64),
-        (Context, ctx as u64),
-        (Rows, rows as u64),
-    ];
-    let mut noise = Noise(41 + rows as u64 + heads as u64 + u64::from(paged) * 19);
-    let w: Vec<Tensor> = g
-        .weights
-        .iter()
-        .map(|w| fill(&g, &w.ty, &sizes, &mut noise).unwrap())
-        .collect();
-    let q_t = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
-    let k_t = fill(&g, &g.entries[0].inputs[1].ty, &sizes, &mut noise).unwrap();
-    let v_t = fill(&g, &g.entries[0].inputs[2].ty, &sizes, &mut noise).unwrap();
-    let slots: Vec<u32> = (0..rows).map(|r| (r % seqs) as u32).collect();
-    let positions: Vec<u32> = (0..rows).map(|r| (r / seqs) as u32).collect();
-    let ids = make_ids(&positions, picks, ctx, rows >= 4);
-    let feeds = vec![
-        q_t,
-        k_t,
-        v_t,
-        Tensor::u32(vec![rows, picks], ids),
-        Tensor::u32(vec![rows], slots),
-        Tensor::u32(vec![rows], positions),
-    ];
-    let mut store = Store::default();
-    let want = run_kept(&g, &w, &mut store, 0, &feeds).unwrap();
-    let expected = want[0].floats().unwrap();
-    let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-
-    for settings in runs() {
-        if settings.gpu() != Some(Backend::Cuda) {
-            continue;
-        }
-        let pins = Pins::all(io_form).kept(kv_form);
-        let mut dev = Device::guess(&settings)
-            .pinned(pins)
-            .with_compute(Compute::Bf16);
-        if paged {
-            dev.kept = &kept::PAGED16;
-        }
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(
-            names.contains(&"fast_gqa256_attend"),
-            "{label}: fast_gqa256_attend not selected, got {names:?}"
-        );
-        let mut runner = open(plan.clone(), &settings).unwrap();
-        if paged {
-            upload_reversed_tables(runner.as_mut(), &plan);
-        }
-        for (i, t) in w.iter().enumerate() {
-            runner.load(i as u32, t.view()).unwrap();
-        }
-        let got_t = runner.run(&views).unwrap();
-        let got = got_t[0].floats().unwrap();
-        let (diff, at) = max_abs_diff(got, expected);
-        assert!(
-            diff <= tol,
-            "{label}: max_abs={diff:.5} > tol={tol} at {at} (got={} exp={})",
-            got[at],
-            expected[at]
-        );
-    }
+        compute: Compute::Bf16,
+        kernel: "fast_gqa256_attend",
+        tol,
+    });
 }
 
 #[test]
@@ -721,34 +460,10 @@ fn gqa256_r3_regressions() {
     }
 
     // 2. Empty sink split must not read stale partials.
-    let g_sink = ragged_gqa256_graph(1, 64, 1, 24, 2, 32, true);
+    let sink = common::empty_sink_case();
     let z1 = |h, val| Tensor::f32(vec![1, h, 256], vec![val; h * 256]);
-    let w_sink = Tensor::f32(vec![24], vec![0.0f32; 24]);
-    let mut ids0 = vec![SKIP; 32];
-    ids0[0] = 0;
-    let mut ids1 = vec![SKIP; 32];
-    ids1[23] = 0;
-    let f0 = [
-        z1(24, 0.0),
-        z1(2, 0.0),
-        z1(2, 2.0),
-        Tensor::u32(vec![1, 32], ids0),
-        Tensor::u32(vec![1], vec![0]),
-        Tensor::u32(vec![1], vec![0]),
-    ];
-    let f1 = [
-        z1(24, 0.0),
-        z1(2, 0.0),
-        z1(2, 2.0),
-        Tensor::u32(vec![1, 32], ids1),
-        Tensor::u32(vec![1], vec![0]),
-        Tensor::u32(vec![1], vec![1]),
-    ];
-    let mut store = Store::default();
-    let w0 = run_kept(&g_sink, std::slice::from_ref(&w_sink), &mut store, 0, &f0).unwrap();
-    let w1 = run_kept(&g_sink, std::slice::from_ref(&w_sink), &mut store, 0, &f1).unwrap();
-    let v0: Vec<_> = f0.iter().map(Tensor::view).collect();
-    let v1: Vec<_> = f1.iter().map(Tensor::view).collect();
+    let v0: Vec<_> = sink.f0.iter().map(Tensor::view).collect();
+    let v1: Vec<_> = sink.f1.iter().map(Tensor::view).collect();
 
     // 3. FP8 KV preserves out-of-FP16-range BF16 queries (Q=131072).
     let g_fp8 = ragged_gqa256_graph(1, 64, 1, 24, 2, 16, false);
@@ -773,7 +488,13 @@ fn gqa256_r3_regressions() {
             .pinned(Pins::all(F32_FORM))
             .with_compute(Compute::Bf16);
         dev_s.knobs.parse("fast_gqa256_attend:splits=2").unwrap();
-        let plan_s = lower(&g_sink, 0, &[(Seqs, 1), (Context, 64), (Rows, 1)], &dev_s).unwrap();
+        let plan_s = lower(
+            &sink.graph,
+            0,
+            &[(Seqs, 1), (Context, 64), (Rows, 1)],
+            &dev_s,
+        )
+        .unwrap();
         assert!(
             plan_s
                 .steps
@@ -781,11 +502,11 @@ fn gqa256_r3_regressions() {
                 .any(|s| s.kernel.name() == "fast_gqa256_reduce")
         );
         let mut runner = open(plan_s, &settings).unwrap();
-        runner.load(0, w_sink.view()).unwrap();
+        runner.load(0, sink.weight.view()).unwrap();
         let got0 = runner.run(&v0).unwrap();
         let got1 = runner.run(&v1).unwrap();
-        let (d0, a0) = max_abs_diff(got0[0].floats().unwrap(), w0[0].floats().unwrap());
-        let (d1, a1) = max_abs_diff(got1[0].floats().unwrap(), w1[0].floats().unwrap());
+        let (d0, a0) = max_abs_diff(got0[0].floats().unwrap(), sink.w0[0].floats().unwrap());
+        let (d1, a1) = max_abs_diff(got1[0].floats().unwrap(), sink.w1[0].floats().unwrap());
         assert!(d0 <= 1.0e-2, "sink call0: max_abs={d0:.5} at {a0}");
         assert!(d1 <= 1.0e-2, "sink empty split0: max_abs={d1:.5} at {a1}");
 
