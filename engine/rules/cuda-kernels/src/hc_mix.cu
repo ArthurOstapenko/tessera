@@ -78,23 +78,41 @@ TESSERA_FN float4 hc_ld_f4_cs(const float* p) {
 #endif
 }
 
+TESSERA_FN uint4 hc_ld_u4_cs(const u16* p) {
+#if defined(__CUDA_ARCH__)
+    uint4 u;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w)
+                 : "l"(p));
+    return u;
+#else
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+
+TESSERA_FN void hc_unpack8(uint4 u, float4& a, float4& b) {
+    a = make_float4(
+        prim::from_bf16(u16(u.x)), prim::from_bf16(u16(u.x >> 16u)),
+        prim::from_bf16(u16(u.y)), prim::from_bf16(u16(u.y >> 16u)));
+    b = make_float4(
+        prim::from_bf16(u16(u.z)), prim::from_bf16(u16(u.z >> 16u)),
+        prim::from_bf16(u16(u.w)), prim::from_bf16(u16(u.w >> 16u)));
+}
+
+TESSERA_FN float hc_dot8(float4 x0, float4 x1, float4 w0, float4 w1, float acc) {
+    acc = fmaf(x0.x, w0.x, acc);
+    acc = fmaf(x0.y, w0.y, acc);
+    acc = fmaf(x0.z, w0.z, acc);
+    acc = fmaf(x0.w, w0.w, acc);
+    acc = fmaf(x1.x, w1.x, acc);
+    acc = fmaf(x1.y, w1.y, acc);
+    acc = fmaf(x1.z, w1.z, acc);
+    return fmaf(x1.w, w1.w, acc);
+}
+
 TESSERA_FN void hc_ld_hn8(const void* p, u64 off, bool bf16, float4& a, float4& b) {
     if (bf16) {
-        const u16* bp = static_cast<const u16*>(p) + off;
-        uint4 u;
-#if defined(__CUDA_ARCH__)
-        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w)
-                     : "l"(bp));
-#else
-        u = *reinterpret_cast<const uint4*>(bp);
-#endif
-        a = make_float4(
-            prim::from_bf16(u16(u.x)), prim::from_bf16(u16(u.x >> 16u)),
-            prim::from_bf16(u16(u.y)), prim::from_bf16(u16(u.y >> 16u)));
-        b = make_float4(
-            prim::from_bf16(u16(u.z)), prim::from_bf16(u16(u.z >> 16u)),
-            prim::from_bf16(u16(u.w)), prim::from_bf16(u16(u.w >> 16u)));
+        hc_unpack8(hc_ld_u4_cs(static_cast<const u16*>(p) + off), a, b);
     } else {
         const float* fp = static_cast<const float*>(p) + off;
         a = hc_ld_f4_cs(fp);
@@ -500,6 +518,170 @@ TESSERA_FN void hc_up_mix_body(
     }
 }
 
+TESSERA_FN uint4 hc_ld_u4_nc(const u16* p) {
+    u32 d[4];
+    mma::ld_nc_v4(reinterpret_cast<const u8*>(p), d);
+    return make_uint4(d[0], d[1], d[2], d[3]);
+}
+
+TESSERA_FN float hc_dot8_w(uint4 w, float4 x0, float4 x1, float acc) {
+    acc = fmaf(__uint_as_float(w.x << 16u), x0.x,
+               fmaf(__uint_as_float(w.x & 0xFFFF0000u), x0.y,
+                    fmaf(__uint_as_float(w.y << 16u), x0.z,
+                         fmaf(__uint_as_float(w.y & 0xFFFF0000u), x0.w, acc))));
+    return fmaf(__uint_as_float(w.z << 16u), x1.x,
+                fmaf(__uint_as_float(w.z & 0xFFFF0000u), x1.y,
+                     fmaf(__uint_as_float(w.w << 16u), x1.z,
+                          fmaf(__uint_as_float(w.w & 0xFFFF0000u), x1.w, acc))));
+}
+
+template <bool DOWN_BF16>
+TESSERA_FN float hc_dot8_m1(uint4 w, const void* down_p, u32 i, float acc) {
+    float4 x0, x1;
+    if constexpr (DOWN_BF16) {
+        uint4 xv = __ldg(reinterpret_cast<const uint4*>(static_cast<const u16*>(down_p) + i));
+        hc_unpack8(xv, x0, x1);
+    } else {
+        const float* dp = static_cast<const float*>(down_p) + i;
+        x0 = __ldg(reinterpret_cast<const float4*>(dp));
+        x1 = __ldg(reinterpret_cast<const float4*>(dp + 4u));
+    }
+    return hc_dot8_w(w, x0, x1, acc);
+}
+
+template <bool DOWN_BF16>
+TESSERA_FN void hc_up_mix_dec_m1_body(
+    const void* __restrict__ down_p,
+    const u16* __restrict__ w_up,
+    const void* __restrict__ hn_p,
+    void* __restrict__ out_p,
+    u32 hidden,
+    u32 k,
+    bool hn_bf16,
+    bool out_bf16) {
+    static_assert(HCM_THREADS == 256, "hc_up_mix_dec_m1 assumes 256 threads (8 warps)");
+    __shared__ float sm[4][2];
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    u32 h = warp >> 1u;
+    u32 ec = warp & 1u;
+    u32 c0 = blockIdx.x << 1u;
+    u32 col = c0 + ec;
+
+    const u16* wp = w_up + (u64(h) * u64(hidden) + u64(col)) * u64(k);
+    float acc = 0.0f;
+    for (u32 kb = 0u; kb < k; kb += 512u) {
+        u32 i0 = kb + (lane << 3u);
+        u32 i1 = i0 + 256u;
+        bool ok0 = i0 < k;
+        bool ok1 = i1 < k;
+        uint4 w0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 w1 = w0;
+        if (ok0) w0 = hc_ld_u4_nc(wp + i0);
+        if (ok1) w1 = hc_ld_u4_nc(wp + i1);
+        if (ok0) acc = hc_dot8_m1<DOWN_BF16>(w0, down_p, i0, acc);
+        if (ok1) acc = hc_dot8_m1<DOWN_BF16>(w1, down_p, i1, acc);
+    }
+
+    acc += __shfl_down_sync(0xffffffffu, acc, 16);
+    acc += __shfl_down_sync(0xffffffffu, acc, 8);
+    acc += __shfl_down_sync(0xffffffffu, acc, 4);
+    acc += __shfl_down_sync(0xffffffffu, acc, 2);
+    acc += __shfl_down_sync(0xffffffffu, acc, 1);
+    if (lane == 0u) {
+        u64 hi = u64(h) * u64(hidden) + u64(col);
+        float hv = hn_bf16 ? prim::from_bf16(static_cast<const u16*>(hn_p)[hi])
+                           : static_cast<const float*>(hn_p)[hi];
+        sm[h][ec] = hv * hc_sig(acc);
+    }
+    prim::block_sync();
+
+    if (tid < 2u) {
+        float sum = sm[0][tid] + sm[1][tid] + sm[2][tid] + sm[3][tid];
+        hc_store1(out_p, u64(c0 + tid), sum * 0.25f, out_bf16);
+    }
+}
+
+template <bool DOWN_BF16, u32 MR>
+TESSERA_FN void hc_up_mix_dec_body(
+    const void* __restrict__ down_p,
+    const u16* __restrict__ w_up,
+    const void* __restrict__ hn_p,
+    void* __restrict__ out_p,
+    u32 m,
+    u32 hidden,
+    u32 k,
+    bool hn_bf16,
+    bool out_bf16) {
+    static_assert(HCM_THREADS == 256, "hc_up_mix_dec assumes 256 threads (8 warps)");
+    __shared__ float sm[MR][4][8];
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    u32 h = lane >> 3u;
+    u32 s = lane & 7u;
+    u32 c0 = blockIdx.x << 3u;
+    u32 col = c0 + warp;
+
+    float acc[MR];
+#pragma unroll
+    for (u32 r = 0u; r < MR; r++) acc[r] = 0.0f;
+
+    const u16* wp = w_up + (u64(h) * u64(hidden) + u64(col)) * u64(k);
+    for (u32 kb = 0u; kb < k; kb += 64u) {
+        u32 kk = kb + (s << 3u);
+        if (kk < k) {
+            float4 w0, w1;
+            hc_unpack8(hc_ld_u4_cs(wp + kk), w0, w1);
+#pragma unroll
+            for (u32 r = 0u; r < MR; r++) {
+                if (r < m) {
+                    u64 doff = u64(r) * u64(k) + u64(kk);
+                    float4 x0, x1;
+                    if constexpr (DOWN_BF16) {
+                        uint4 xv = __ldg(
+                            reinterpret_cast<const uint4*>(static_cast<const u16*>(down_p) + doff));
+                        hc_unpack8(xv, x0, x1);
+                    } else {
+                        const float* dp = static_cast<const float*>(down_p) + doff;
+                        x0 = __ldg(reinterpret_cast<const float4*>(dp));
+                        x1 = __ldg(reinterpret_cast<const float4*>(dp + 4u));
+                    }
+                    acc[r] = hc_dot8(x0, x1, w0, w1, acc[r]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (u32 r = 0u; r < MR; r++) {
+        if (r < m) {
+            float v = acc[r];
+            v += __shfl_down_sync(0xffffffffu, v, 4);
+            v += __shfl_down_sync(0xffffffffu, v, 2);
+            v += __shfl_down_sync(0xffffffffu, v, 1);
+            if (s == 0u) sm[r][h][warp] = v;
+        }
+    }
+    prim::block_sync();
+
+    u32 row = tid >> 3u;
+    u32 ec = tid & 7u;
+    if (row < m) {
+        u32 c = c0 + ec;
+        float sum = 0.0f;
+#pragma unroll
+        for (u32 hh = 0u; hh < 4u; hh++) {
+            u64 hi = (u64(row) * 4ull + u64(hh)) * u64(hidden) + u64(c);
+            float hv = hn_bf16 ? prim::from_bf16(static_cast<const u16*>(hn_p)[hi])
+                               : static_cast<const float*>(hn_p)[hi];
+            sum = fmaf(hv, hc_sig(sm[row][hh][ec]), sum);
+        }
+        hc_store1(out_p, u64(row) * u64(hidden) + u64(c), sum * 0.25f, out_bf16);
+    }
+}
+
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void cuda_hc_down_inject_bf16(
@@ -565,5 +747,33 @@ extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void cuda_hc_up
     hc_up_mix_body<true>(
         down_p, w_up, hn_p, out_p, m, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u, sm);
 }
+
+#define HC_UP_DEC_M1_DEF(NAME, DB)                                                                \
+    extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void NAME(                   \
+        const void* __restrict__ down_p, const u16* __restrict__ w_up,                            \
+        const void* __restrict__ hn_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k,        \
+        u32 flags) {                                                                              \
+        (void)m;                                                                                  \
+        hc_up_mix_dec_m1_body<DB>(                                                                \
+            down_p, w_up, hn_p, out_p, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u);        \
+    }
+
+#define HC_UP_DEC_DEF(NAME, DB, MR)                                                               \
+    extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void NAME(                   \
+        const void* __restrict__ down_p, const u16* __restrict__ w_up,                            \
+        const void* __restrict__ hn_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k,        \
+        u32 flags) {                                                                              \
+        hc_up_mix_dec_body<DB, MR>(                                                               \
+            down_p, w_up, hn_p, out_p, m, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u);     \
+    }
+
+HC_UP_DEC_M1_DEF(cuda_hc_up_mix_dec_f32_m1, false)
+HC_UP_DEC_DEF(cuda_hc_up_mix_dec_f32_m8, false, 8u)
+HC_UP_DEC_M1_DEF(cuda_hc_up_mix_dec_bf16_m1, true)
+HC_UP_DEC_DEF(cuda_hc_up_mix_dec_bf16_m8, true, 8u)
+HC_UP_DEC_DEF(cuda_hc_up_mix_dec_bf16_m16, true, 16u)
+
+#undef HC_UP_DEC_M1_DEF
+#undef HC_UP_DEC_DEF
 
 #endif  // defined(TESSERA_CUDA)

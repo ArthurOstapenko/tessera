@@ -3,7 +3,7 @@
 use tessera_cuda_kernels as _;
 use tessera_gpukit::{
     backend::{Backend, picked},
-    platform::Platform,
+    platform::{Asked, Platform},
 };
 use tessera_graph::{
     Act, Composite, DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, Node, NodeId, Op,
@@ -274,6 +274,11 @@ fn hc_mix_select() {
         "cuda_hc_down_inject_bf16",
         "cuda_hc_up_mix_f32",
         "cuda_hc_up_mix_bf16",
+        "cuda_hc_up_mix_dec_f32_m1",
+        "cuda_hc_up_mix_dec_f32_m8",
+        "cuda_hc_up_mix_dec_bf16_m1",
+        "cuda_hc_up_mix_dec_bf16_m8",
+        "cuda_hc_up_mix_dec_bf16_m16",
     ] {
         assert!(src.contains(sym), "missing {sym}");
     }
@@ -325,6 +330,56 @@ fn hc_mix_select() {
         plan_pre.steps.iter().map(|st| st.rule).collect::<Vec<_>>(),
         vec!["cuda_hc_down_inject", "cuda_hc_up_mix"]
     );
+
+    // Decode rows 1..=31 select exact or TC path.
+    for rows in [1u64, 2, 4, 6, 8, 12, 16, 24, 31] {
+        for (tag, graph, dev) in [
+            ("f32/bf16", &g_up_f32, &dev_bf16),
+            ("bf16/exact", &g_up_bf, &dev_exact_bf),
+            ("bf16/bf16", &g_up_bf, &dev_bf16),
+        ] {
+            let plan = lower(graph, 0, &[(Rows, rows)], dev).unwrap();
+            assert_eq!(
+                plan.steps.iter().map(|st| st.rule).collect::<Vec<_>>(),
+                vec!["cuda_hc_up_mix"],
+                "rows={rows} {tag}"
+            );
+        }
+        let p_ex = lower(&g_up_f32, 0, &[(Rows, rows)], &dev_exact).unwrap();
+        let picked_hc = p_ex.steps.iter().any(|st| st.rule == "cuda_hc_up_mix");
+        assert_eq!(picked_hc, rows <= 8, "rows={rows} f32/exact");
+    }
+
+    // Pre-Ampere sm_75 declines cuda_hc_up_mix across decode and prefill.
+    let sm75 = Platform::new(Asked {
+        backend: "cuda",
+        arch: "sm_75".into(),
+        name: "NVIDIA T4".into(),
+        driver: String::new(),
+        limits: Limits {
+            lanes: 32,
+            group_bytes: 48 * 1024,
+            ..Limits::assumed()
+        },
+        units: 40,
+        bandwidth: 320e9,
+        integrated: false,
+        memory: 16 << 30,
+    });
+    assert!(sm75.bf16_tile().is_none());
+    let dev_sm75 = Device::guess(&s)
+        .on(sm75)
+        .pinned(Pins::all(BF16_FORM))
+        .with_compute(Compute::Bf16);
+    for rows in [1u64, 2, 4, 8, 12, 16, 24, 31, 32] {
+        for (tag, graph) in [("f32", &g_up_f32), ("bf16", &g_up_bf)] {
+            let plan = lower(graph, 0, &[(Rows, rows)], &dev_sm75).unwrap();
+            assert!(
+                !plan.steps.iter().any(|st| st.rule == "cuda_hc_up_mix"),
+                "sm_75 must decline cuda_hc_up_mix for rows={rows} {tag}"
+            );
+        }
+    }
 
     // Per-node Compute::Exact override rejects each matmul.
     let scoped_recipe = Recipe {
@@ -389,10 +444,43 @@ fn hc_mix_parity() {
             .pinned(Pins::all(BF16_FORM)),
     )
     .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
+    let no_dev = |s: String| s.contains("NO_DEVICE") || s.contains("unavailable");
+    let platform = match open(probe, &settings) {
+        Ok(exe) if exe.platform().bf16_tile().is_some() => exe.platform(),
+        Ok(_) => return,
+        Err(e) if no_dev(e.to_string()) => return,
+        Err(e) => panic!("cuda probe failed: {e}"),
+    };
     let mut rng = Noise(9191);
 
     for &(rows, hidden, rank, dt_down, dt_hn, bf16_out, compute) in &[
+        (
+            1usize,
+            96usize,
+            48usize,
+            DType::F32,
+            DType::F32,
+            false,
+            Compute::Exact,
+        ),
+        (1, 2560, 320, DType::Bf16, DType::Bf16, true, Compute::Exact),
+        (1, 128, 640, DType::Bf16, DType::Bf16, true, Compute::Exact),
+        (1, 128, 640, DType::F32, DType::F32, false, Compute::Exact),
+        (6, 2560, 320, DType::Bf16, DType::Bf16, true, Compute::Exact),
+        (8, 2560, 320, DType::F32, DType::F32, false, Compute::Exact),
+        (8, 2560, 320, DType::Bf16, DType::F32, false, Compute::Exact),
+        (16, 128, 320, DType::F32, DType::F32, true, Compute::Bf16),
+        (
+            16,
+            2560,
+            320,
+            DType::Bf16,
+            DType::Bf16,
+            true,
+            Compute::Exact,
+        ),
+        (31, 96, 48, DType::F32, DType::Bf16, false, Compute::Bf16),
+        (31, 128, 320, DType::Bf16, DType::Bf16, true, Compute::Exact),
         (
             33usize,
             96usize,
