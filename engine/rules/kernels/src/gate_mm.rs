@@ -14,6 +14,12 @@ const RANKS: [usize; 3] = [32, 64, 128];
 /// Fewer rows run faster unfused.
 const MIN_ROWS: usize = 2048;
 
+tessera_lower::knob_table! {
+    kernel "gate_mm" as PlanTune;
+    min_rows = MIN_ROWS, knob 32..=8192;
+    profile = 0, knob 0..=2;
+}
+
 tessera_lower::kernel_base! {
     abstract {
         name: &'static str,
@@ -34,6 +40,10 @@ tessera_lower::kernel_base! {
 const fn required(_: &Port) -> &'static [&'static str] {
     &["warps", "cols", "pitch"]
 }
+
+const WARPS: usize = tessera_lower::module::at(&DEFINES, "warps");
+const COLS: usize = tessera_lower::module::at(&DEFINES, "cols");
+const PITCH: usize = tessera_lower::module::at(&DEFINES, "pitch");
 
 fn threads(tune: Tune) -> usize {
     tune.warps() * LANES
@@ -71,14 +81,7 @@ struct GateMmNormSpec {
     source = self.port.source(self.tune, self.entry()),
     launches = gate_mm_norm_launches,
     load = gate_mm_norm_load,
-    load_key = load_key((
-        self.spec.rows,
-        self.spec.width,
-        self.spec.rank,
-        self.spec.w_bf16,
-        self.port.name,
-        self.tune,
-    )),
+    load_key = load_key((self.spec.rows, self.spec.width, self.spec.rank, self.spec.w_bf16, self.port.name, self.tune)),
 )]
 struct GateMmNorm {
     spec: GateMmNormSpec,
@@ -88,38 +91,48 @@ struct GateMmNorm {
 
 impl GateMmNorm {
     fn entry(&self) -> &'static str {
-        let at = RANKS.iter().position(|&r| r == self.spec.rank);
-        self.port.entries[at.expect("the site matched a rank")]
+        let i = RANKS.iter().position(|&r| r == self.spec.rank).unwrap();
+        if self.tune.warps() != 4 {
+            return self.port.entries[i];
+        }
+        macro_rules! r4 {
+            ($p:literal) => {
+                [
+                    concat!($p, "32_k"),
+                    concat!($p, "64_k"),
+                    concat!($p, "128_k"),
+                ][i]
+            };
+        }
+        match (self.tune.cols(), self.spec.w_bf16) {
+            (64, false) => r4!("cuda_gate_mm_r4_c64_f32_"),
+            (64, true) => r4!("cuda_gate_mm_r4_c64_bf16_"),
+            (_, false) => r4!("cuda_gate_mm_r4_c128_f32_"),
+            (_, true) => r4!("cuda_gate_mm_r4_c128_bf16_"),
+        }
     }
 }
 
 fn gate_mm_norm_accepts(k: &GateMmNorm, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0..=2 => form.name() == F32_FORM.name(),
-        3 | 4 => form.name() == BF16_FORM.name(),
-        5 => {
-            form.name()
-                == if k.spec.w_bf16 {
-                    BF16_FORM.name()
-                } else {
-                    F32_FORM.name()
-                }
-        }
-        _ => false,
-    }
+    let expected = match input {
+        0..=2 => F32_FORM,
+        3 | 4 => BF16_FORM,
+        5 if k.spec.w_bf16 => BF16_FORM,
+        5 => F32_FORM,
+        _ => return false,
+    };
+    form.name() == expected.name()
 }
 
 fn gate_mm_norm_load(k: &GateMmNorm, _: usize) -> Option<Load> {
     let s = &k.spec;
     let threads = threads(k.tune);
     let buf = (4 * s.rows * s.width) as f64;
-    let g_bytes = (4 * s.rows * s.rank) as f64;
-    let w_bytes = (2 * s.width * s.rank) as f64;
-    let nw_bytes = ((if s.w_bf16 { 2 } else { 4 }) * s.width) as f64;
-    let groups = s.rows.div_ceil(k.tune.warps());
+    let (g_b, w_b) = ((4 * s.rows * s.rank) as f64, (2 * s.width * s.rank) as f64);
+    let nw_b = ((if s.w_bf16 { 2 } else { 4 }) * s.width) as f64;
     let ks = s.rank / 16;
     Some(Load {
-        threads: groups * threads,
+        threads: s.rows.div_ceil(k.tune.warps()) * threads,
         group: threads,
         trips: s.width.div_ceil(k.tune.cols()) as f64,
         trip: Ops {
@@ -134,7 +147,7 @@ fn gate_mm_norm_load(k: &GateMmNorm, _: usize) -> Option<Load> {
             bf16_flops: (16 * s.rank) as f64,
             ..Ops::default()
         },
-        reads: vec![buf, buf, buf, g_bytes, w_bytes, w_bytes, nw_bytes],
+        reads: vec![buf, buf, buf, g_b, w_b, w_b, nw_b],
         written: 2.0 * buf,
         flight: 256.0,
         group_bytes: group_bytes(k.tune) as f64,
@@ -143,24 +156,18 @@ fn gate_mm_norm_load(k: &GateMmNorm, _: usize) -> Option<Load> {
 
 fn gate_mm_norm_launches(k: &GateMmNorm, step: &Step) -> Vec<Launch> {
     let s = &k.spec;
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
-        step.read(4),
-        step.read(5),
-        step.out(),
-        Arg::value(&s.scale_a),
-        Arg::value(&s.eps),
-        Arg::count(s.rows),
-        Arg::count(s.width),
-        Arg::count(s.stride_h),
-        Arg::count(s.off_h),
-        Arg::count(s.stride_m),
-        Arg::count(s.off_m),
-        Arg::count(usize::from(s.w_bf16)),
+    let mut args: Vec<_> = (0..6).map(|i| step.read(i)).collect();
+    args.extend([step.out(), Arg::value(&s.scale_a), Arg::value(&s.eps)]);
+    let counts = [
+        s.rows,
+        s.width,
+        s.stride_h,
+        s.off_h,
+        s.stride_m,
+        s.off_m,
+        usize::from(s.w_bf16),
     ];
+    args.extend(counts.into_iter().map(Arg::count));
     let shape = Shape::Grid {
         across: s.rows.div_ceil(k.tune.warps()),
         down: 1,
@@ -174,22 +181,19 @@ fn peel_bf16_matmul_tanh(tree: &Tree, t: T, rows: usize, width: usize) -> Option
         return None;
     }
     let mm = tree.node(t).args[0];
-    if tree.root(mm) || tree.node(mm).term != Term::Op(Op::Matmul) {
-        return None;
-    }
-    if tree.compute_at(mm) != Compute::Bf16 {
+    let ok = !tree.root(mm) && tree.node(mm).term == Term::Op(Op::Matmul);
+    if !ok || tree.compute_at(mm) != Compute::Bf16 {
         return None;
     }
     let &[g, w] = tree.node(mm).args.as_slice() else {
         return None;
     };
-    if tree.node(g).form.name() != F32_FORM.name() || tree.node(w).form.name() != BF16_FORM.name() {
-        return None;
-    }
     let [n, k] = tree.node(w).shape[..] else {
         return None;
     };
-    if n != width || !RANKS.contains(&k) || tree.elements(g) != rows * k {
+    let forms_ok =
+        tree.node(g).form.name() == F32_FORM.name() && tree.node(w).form.name() == BF16_FORM.name();
+    if !forms_ok || n != width || !RANKS.contains(&k) || tree.elements(g) != rows * k {
         return None;
     }
     Some((g, w, k))
@@ -198,15 +202,14 @@ fn peel_bf16_matmul_tanh(tree: &Tree, t: T, rows: usize, width: usize) -> Option
 /// Drafts the fused gate with `port`'s file.
 pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
     let (rows, width) = row_dims(tree, at)?;
-    if !width.is_multiple_of(64) || rows < MIN_ROWS {
+    if !width.is_multiple_of(64) {
         return None;
     }
     let len = rows * width;
     let normed = match_normed(tree, at, rows, width)?;
     let (w_norm, eps, w_bf16) = (normed.w, normed.eps, normed.w_bf16);
     let GateMatch { h, a, b, scale_a } = normed.gate;
-    let (ax, ay) = peel_mul_pair(tree, a, len)?;
-    let (bx, by) = peel_mul_pair(tree, b, len)?;
+    let ((ax, ay), (bx, by)) = (peel_mul_pair(tree, a, len)?, peel_mul_pair(tree, b, len)?);
     let fg_raw = if ax == h {
         ay
     } else if ay == h {
@@ -221,10 +224,9 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     };
     let (h_src, stride_h, off_h) = peel_slice(tree, h, rows, width);
     let (m_src, stride_m, off_m) = peel_slice(tree, msg_raw, rows, width);
-    if !stride_h.is_multiple_of(2)
-        || !off_h.is_multiple_of(2)
-        || !stride_m.is_multiple_of(2)
-        || !off_m.is_multiple_of(2)
+    if [stride_h, off_h, stride_m, off_m]
+        .iter()
+        .any(|v| !v.is_multiple_of(2))
     {
         return None;
     }
@@ -237,7 +239,16 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         rows: rows as u64,
         chip: &tree.chip,
     };
-    let tune = port.tune(&tree.knobs, &target);
+    let plan = PlanTune::at(&tree.knobs, target);
+    if rows < plan.min_rows() {
+        return None;
+    }
+    let mut tune = port.tune(&tree.knobs, &target);
+    let profile = plan.profile();
+    if matches!(profile, 1 | 2) {
+        let cols = if profile == 1 { 128 } else { 64 };
+        (tune.0.0[WARPS], tune.0.0[COLS], tune.0.0[PITCH]) = (Some(4), Some(cols), Some(cols + 4));
+    }
     let spec = GateMmNormSpec {
         rows,
         width,
@@ -250,17 +261,17 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         eps,
         w_bf16,
     };
+    let inputs = vec![h_src, m_src, g_f, w_fg, w_mg, w_norm];
     Some(Ok(vec![Draft::new(
         GateMmNorm { spec, port, tune },
-        vec![h_src, m_src, g_f, w_fg, w_mg, w_norm],
+        inputs,
         len,
     )]))
 }
 
 fn is_matmul_tanh(tree: &Tree, t: T) -> bool {
-    if tree.root(t) || tree.node(t).term != Term::Stage(Stage::Act(Act::Tanh)) {
-        return false;
-    }
-    let inner = tree.node(t).args[0];
-    !tree.root(inner) && tree.node(inner).term == Term::Op(Op::Matmul)
+    !tree.root(t)
+        && tree.node(t).term == Term::Stage(Stage::Act(Act::Tanh))
+        && !tree.root(tree.node(t).args[0])
+        && tree.node(tree.node(t).args[0]).term == Term::Op(Op::Matmul)
 }
