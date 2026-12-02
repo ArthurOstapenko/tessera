@@ -45,10 +45,24 @@ pub(crate) struct Span {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct MultiSpan {
+    pub(crate) file: *const File,
+    pub(crate) at: u64,
+    pub(crate) bytes: usize,
+    pub(crate) dst: *mut u8,
+}
+
+// SAFETY: Shared across workers while buffers stay disjoint.
+unsafe impl Send for MultiSpan {}
+// SAFETY: Each span writes a disjoint slice of its buffer.
+unsafe impl Sync for MultiSpan {}
+
+#[derive(Clone, Copy)]
 pub(crate) struct ReadTask {
     file: *const File,
     spans: *const Span,
     buf: *mut u8,
+    multi: *const MultiSpan,
     len: usize,
 }
 
@@ -122,19 +136,30 @@ impl Drop for WaitGuard<'_> {
 }
 
 pub(crate) fn drain_spans(task: ReadTask, cursor: &AtomicUsize) -> io::Result<()> {
-    // SAFETY: Caller keeps borrowed inputs alive until `active == 0`.
-    let file = unsafe { &*task.file };
-    // SAFETY: `spans` points to `task.len` valid `Span` entries.
-    let spans = unsafe { std::slice::from_raw_parts(task.spans, task.len) };
     loop {
         let i = cursor.fetch_add(1, Ordering::Relaxed);
         if i >= task.len {
             return Ok(());
         }
-        let s = &spans[i];
-        // SAFETY: Spans partition `buf` into non-overlapping slices.
-        let dst = unsafe { std::slice::from_raw_parts_mut(task.buf.add(s.buf_off), s.bytes) };
-        if let Err(e) = file.read_exact_at(dst, s.at) {
+        let res = if task.multi.is_null() {
+            // SAFETY: Caller keeps borrowed inputs alive until `active == 0`.
+            let file = unsafe { &*task.file };
+            // SAFETY: `spans` points to `task.len` valid `Span` entries.
+            let spans = unsafe { std::slice::from_raw_parts(task.spans, task.len) };
+            let s = &spans[i];
+            // SAFETY: Spans partition `buf` into non-overlapping slices.
+            let dst = unsafe { std::slice::from_raw_parts_mut(task.buf.add(s.buf_off), s.bytes) };
+            file.read_exact_at(dst, s.at)
+        } else {
+            // SAFETY: `multi` points to `task.len` valid entries.
+            let multi = unsafe { std::slice::from_raw_parts(task.multi, task.len) };
+            let m = &multi[i];
+            // SAFETY: Each entry owns a disjoint buffer slice.
+            let dst = unsafe { std::slice::from_raw_parts_mut(m.dst, m.bytes) };
+            // SAFETY: Caller keeps table files alive during `read_multi`.
+            unsafe { &*m.file }.read_exact_at(dst, m.at)
+        };
+        if let Err(e) = res {
             cursor.store(task.len, Ordering::Relaxed);
             return Err(e);
         }
@@ -216,13 +241,7 @@ impl ReadPool {
         self.workers.len()
     }
 
-    pub(crate) fn read_spans(&self, file: &File, spans: &[Span], buf: &mut [u8]) -> io::Result<()> {
-        let task = ReadTask {
-            file,
-            spans: spans.as_ptr(),
-            buf: buf.as_mut_ptr(),
-            len: spans.len(),
-        };
+    fn run_task(&self, task: ReadTask) -> io::Result<()> {
         {
             let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
             if s.poisoned {
@@ -248,6 +267,27 @@ impl ReadPool {
             None => Ok(()),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn read_spans(&self, file: &File, spans: &[Span], buf: &mut [u8]) -> io::Result<()> {
+        self.run_task(ReadTask {
+            file,
+            spans: spans.as_ptr(),
+            buf: buf.as_mut_ptr(),
+            multi: std::ptr::null(),
+            len: spans.len(),
+        })
+    }
+
+    pub(crate) fn read_multi(&self, multi: &[MultiSpan]) -> io::Result<()> {
+        self.run_task(ReadTask {
+            file: std::ptr::null(),
+            spans: std::ptr::null(),
+            buf: std::ptr::null_mut(),
+            multi: multi.as_ptr(),
+            len: multi.len(),
+        })
+    }
 }
 
 impl Drop for ReadPool {
@@ -263,18 +303,16 @@ impl Drop for ReadPool {
     }
 }
 
-pub(super) fn read_spans(
-    pool: &mut Option<ReadPool>,
-    file: &File,
-    spans: &[Span],
-    buf: &mut [u8],
-) -> io::Result<()> {
+pub(super) fn read_multi(pool: &mut Option<ReadPool>, spans: &[MultiSpan]) -> io::Result<()> {
     if spans.len() <= 1 {
-        for s in spans {
-            file.read_exact_at(&mut buf[s.buf_off..s.buf_off + s.bytes], s.at)?;
+        for m in spans {
+            // SAFETY: Single-span fallback reads directly into owned slice.
+            let dst = unsafe { std::slice::from_raw_parts_mut(m.dst, m.bytes) };
+            // SAFETY: Caller keeps all files alive across `read_multi`.
+            unsafe { &*m.file }.read_exact_at(dst, m.at)?;
         }
         return Ok(());
     }
     pool.get_or_insert_with(|| ReadPool::new(READ_WORKERS))
-        .read_spans(file, spans, buf)
+        .read_multi(spans)
 }
