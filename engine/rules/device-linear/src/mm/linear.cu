@@ -752,6 +752,9 @@ static __device__ __forceinline__ void fg_mm_f32_narrow_body(
     const mma::x_t* x, const float* w, const mma::o_t* other, mma::y_t* out,
     u32 m, u32 n, u32 k, u32 mode) {
     __shared__ float sm[8][16];
+#ifdef RMS_EPS_BITS
+    __shared__ float sm_ss[8];
+#endif
     u32 row = blockIdx.x;
     if (row >= m) return;
     u32 tid = threadIdx.x;
@@ -761,8 +764,14 @@ static __device__ __forceinline__ void fg_mm_f32_narrow_body(
     float acc[MAX_N];
 #pragma unroll
     for (u32 c = 0u; c < MAX_N; c++) acc[c] = 0.0f;
+#ifdef RMS_EPS_BITS
+    float ss = 0.0f;
+#endif
     for (u32 i = tid << 2u; i < k; i += 1024u) {
         float4 xv = mma::load_x4(xr + i);
+#ifdef RMS_EPS_BITS
+        ss = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, ss))));
+#endif
 #pragma unroll
         for (u32 c = 0u; c < MAX_N; c++) {
             if (c < n) {
@@ -774,6 +783,10 @@ static __device__ __forceinline__ void fg_mm_f32_narrow_body(
             }
         }
     }
+#ifdef RMS_EPS_BITS
+    float wss = fg_warp_sum(ss);
+    if (lane == 0u) sm_ss[warp] = wss;
+#endif
 #pragma unroll
     for (u32 c = 0u; c < MAX_N; c++) {
         if (c < n) {
@@ -786,6 +799,12 @@ static __device__ __forceinline__ void fg_mm_f32_narrow_body(
         float s = 0.0f;
 #pragma unroll
         for (u32 wi = 0u; wi < 8u; wi++) s += sm[wi][tid];
+#ifdef RMS_EPS_BITS
+        float ss_sum = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < 8u; wi++) ss_sum += sm_ss[wi];
+        s *= rsqrtf(ss_sum / float(k) + __uint_as_float(u32(RMS_EPS_BITS)));
+#endif
         u64 idx = u64(row) * n + tid;
         mma::store_y(out, idx, matmul::epilogue<false>(s, other, idx, tid, mode));
     }
@@ -796,6 +815,9 @@ static __device__ __forceinline__ void fg_mm_f32_narrow_elem(
     const mma::x_t* x, const float* w, const mma::o_t* other, mma::y_t* out,
     u32 m, u32 n, u32 k, u32 mode) {
     __shared__ float sm[8];
+#ifdef RMS_EPS_BITS
+    __shared__ float sm_ss[8];
+#endif
     u32 col = blockIdx.x;
     u32 row = blockIdx.y;
     if (row >= m || col >= n) return;
@@ -805,8 +827,14 @@ static __device__ __forceinline__ void fg_mm_f32_narrow_elem(
     const mma::x_t* xr = x + u64(row) * k;
     const float* wr = w + u64(col) * k;
     float acc = 0.0f;
+#ifdef RMS_EPS_BITS
+    float ss = 0.0f;
+#endif
     for (u32 i = tid << 2u; i < k; i += 1024u) {
         float4 xv = mma::load_x4(xr + i);
+#ifdef RMS_EPS_BITS
+        ss = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, ss))));
+#endif
         uint4 wv = fg_ld_nc4(wr + i);
         acc = fmaf(__uint_as_float(wv.x), xv.x,
                    fmaf(__uint_as_float(wv.y), xv.y,
@@ -815,11 +843,21 @@ static __device__ __forceinline__ void fg_mm_f32_narrow_elem(
     }
     float ws = fg_warp_sum(acc);
     if (lane == 0u) sm[warp] = ws;
+#ifdef RMS_EPS_BITS
+    float wss = fg_warp_sum(ss);
+    if (lane == 0u) sm_ss[warp] = wss;
+#endif
     prim::block_sync();
     if (tid == 0u) {
         float s = 0.0f;
 #pragma unroll
         for (u32 wi = 0u; wi < 8u; wi++) s += sm[wi];
+#ifdef RMS_EPS_BITS
+        float ss_sum = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < 8u; wi++) ss_sum += sm_ss[wi];
+        s *= rsqrtf(ss_sum / float(k) + __uint_as_float(u32(RMS_EPS_BITS)));
+#endif
         u64 idx = u64(row) * n + col;
         mma::store_y(out, idx, matmul::epilogue<false>(s, other, idx, col, mode));
     }

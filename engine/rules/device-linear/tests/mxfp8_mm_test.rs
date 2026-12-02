@@ -2,32 +2,26 @@
 
 mod common;
 
-use common::multi_linear_graph;
+use common::{cuda_platform, multi_linear_graph};
 use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Node, NodeId, Op, Port, Role, Row, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Arg, Compute, Device, Limits, Pins, Platform, Site, Source, lower};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
-use tessera_testkit::graphs::linear;
+use tessera_testkit::graphs::{linear, with_bf16_x};
 use tessera_testkit::{Noise, cosine_f32};
 
 fn mxfp8_graph(rows: &[Dim], k: u64, n: u64, mode: u8, x_bf16: bool, o_rms: bool) -> Graph {
-    let mut g = linear(rows, k, n);
-    if x_bf16 {
-        g.entries[0].inputs[0].ty.dtype = DType::Bf16;
-        for node in &mut g.nodes {
-            if matches!(node.op, Op::Input { port: 0, .. }) {
-                node.ty.dtype = DType::Bf16;
-            }
-        }
-    }
+    let mut g = if x_bf16 {
+        with_bf16_x(linear(rows, k, n))
+    } else {
+        linear(rows, k, n)
+    };
     if mode == 0 {
         return g;
     }
@@ -52,34 +46,20 @@ fn mxfp8_graph(rows: &[Dim], k: u64, n: u64, mode: u8, x_bf16: bool, o_rms: bool
         role: Role::Logits,
         ty: rhs_ty.clone(),
     });
-    let rhs_in = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op: Op::Input { entry: 0, port },
-        args: vec![],
-        ty: rhs_ty,
-        numerics: None,
-    });
-    let rhs = if o_rms {
-        push(
+    let mut rhs = push(&mut g, Op::Input { entry: 0, port }, vec![]);
+    g.nodes[rhs.0 as usize].ty = rhs_ty;
+    if o_rms {
+        rhs = push(
             &mut g,
             Op::Row(Row(vec![Stage::Rms { eps: 1e-6 }])),
-            vec![rhs_in],
-        )
-    } else {
-        rhs_in
-    };
+            vec![rhs],
+        );
+    }
     let out = match mode {
         1 | 2 => push(&mut g, Op::Row(Row(vec![Stage::Add])), vec![mat, rhs]),
-        3 => {
-            let act = push(&mut g, Op::Row(Row(vec![Stage::Act(Act::Silu)])), vec![mat]);
-            push(&mut g, Op::Row(Row(vec![Stage::Mul])), vec![act, rhs])
-        }
-        9 => {
-            let act = push(
-                &mut g,
-                Op::Row(Row(vec![Stage::Act(Act::Sigmoid)])),
-                vec![mat],
-            );
+        3 | 9 => {
+            let a = if mode == 3 { Act::Silu } else { Act::Sigmoid };
+            let act = push(&mut g, Op::Row(Row(vec![Stage::Act(a)])), vec![mat]);
             push(&mut g, Op::Row(Row(vec![Stage::Mul])), vec![act, rhs])
         }
         _ => panic!("unsupported epilogue mode {mode}"),
@@ -104,23 +84,12 @@ fn mxfp8_small_batch_smem() {
         ..Platform::host(limits)
     };
     let dev = Device::default().on(cuda).pinned(Pins::all(form));
+    let sm = 2 * 16 * 140 * 4;
     for (k, n, m, want, smem) in [
-        (1024, 4096, 8, "tessera_mm_mxfp8_r8", 2 * 16 * 140 * 4),
-        (
-            2048,
-            576,
-            8,
-            "tessera_mm_mxfp8_r8_sk",
-            2 * 16 * 140 * 4 + 16,
-        ),
-        (1024, 4096, 16, "tessera_mm_mxfp8_r16", 2 * 16 * 140 * 4),
-        (
-            2048,
-            576,
-            16,
-            "tessera_mm_mxfp8_r16_sk",
-            2 * 16 * 140 * 4 + 16,
-        ),
+        (1024, 4096, 8, "tessera_mm_mxfp8_r8", sm),
+        (2048, 576, 8, "tessera_mm_mxfp8_r8_sk", sm + 16),
+        (1024, 4096, 16, "tessera_mm_mxfp8_r16", sm),
+        (2048, 576, 16, "tessera_mm_mxfp8_r16_sk", sm + 16),
     ] {
         let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
         let step = &plan.steps[0];
@@ -134,38 +103,25 @@ fn mxfp8_small_batch_smem() {
 
 #[test]
 fn cuda_mxfp8_mm_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some((settings, platform)) = cuda_platform() else {
         return;
     };
     let rows = [Dim::bounded(Rows, 2048)];
-    let probe = lower(
-        &linear(&rows, 64, 64),
-        0,
-        &[(Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
     let mut rng = Noise(0xC0DA_8F08);
     let form = named("mxfp8").unwrap();
     let has_mx8 = platform.mxfp8_tile().is_some();
-    let r64 = if has_mx8 {
-        "tessera_mm_mxfp8_r64_dbuf"
+    let (r64, r64_sk, r64_sk_wide) = if has_mx8 {
+        (
+            "tessera_mm_mxfp8_r64_dbuf",
+            "tessera_mm_mxfp8_r64_dbuf_sk",
+            "tessera_mm_mxfp8_r64_dbuf_sk:wide",
+        )
     } else {
-        "tessera_mm_mxfp8_r64"
-    };
-    let r64_sk = if has_mx8 {
-        "tessera_mm_mxfp8_r64_dbuf_sk"
-    } else {
-        "tessera_mm_mxfp8_r64_sk"
-    };
-    let r64_sk_wide = if has_mx8 {
-        "tessera_mm_mxfp8_r64_dbuf_sk:wide"
-    } else {
-        "tessera_mm_mxfp8_r64_sk:wide"
+        (
+            "tessera_mm_mxfp8_r64",
+            "tessera_mm_mxfp8_r64_sk",
+            "tessera_mm_mxfp8_r64_sk:wide",
+        )
     };
     let cases: &[(u64, u64, u64, u8, bool, bool, &str)] = &[
         (1024, 4096, 5, 0, false, false, "tessera_mm_mxfp8_r8"),
@@ -247,10 +203,7 @@ fn cuda_mxfp8_mm_parity() {
         }
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
-            let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            panic!(
-                "fixed source for {m}x{n}x{k} mode={mode} x_bf16={x_bf16} y_bf16={y_bf16}: got {names:?}"
-            );
+            panic!("fixed source for {m}x{n}x{k} mode={mode}");
         };
         assert_eq!(entry, want_entry);
         let x_vals: Vec<f32> = (0..(m * k) as usize).map(|_| rng.draw() * 0.5).collect();
@@ -299,21 +252,10 @@ fn cuda_mxfp8_mm_parity() {
 
 #[test]
 fn cuda_mxfp8_mx8_k2304() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some((settings, platform)) = cuda_platform() else {
         return;
     };
     let rows = [Dim::bounded(Rows, 2048)];
-    let probe = lower(
-        &linear(&rows, 64, 64),
-        0,
-        &[(Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
     let form = named("mxfp8").unwrap();
     let mut rng = Noise(0x2304_8F08);
 
@@ -579,20 +521,9 @@ fn cuda_mxfp8_multi_k2304() {
     };
     assert_eq!(entry, "tessera_mm_mxfp8_r8_m3_sk");
 
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some((settings, platform)) = cuda_platform() else {
         return;
     };
-    let probe = lower(
-        &linear(&rows, 64, 64),
-        0,
-        &[(Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
     let live_cases: &[(u64, Option<&str>, Option<&str>)] = if platform.arch.starts_with("sm_12") {
         &[
             (m, None, None),
@@ -854,7 +785,6 @@ fn mxfp8_multi_siblings() {
         let w0_ty = g.nodes[mat0.args[1].0 as usize].ty.clone();
         let out_tmpl = g.entries[0].outputs[0].clone();
         let mut mats = vec![(mat0_id, mat0.ty.clone())];
-        let mut outs = Vec::new();
         for (idx, &n) in ns.iter().enumerate().skip(1) {
             if early_idx == Some(idx - 1) {
                 let (prev, prev_ty) = mats[idx - 1].clone();
@@ -865,7 +795,9 @@ fn mxfp8_multi_siblings() {
                     ty: prev_ty,
                     numerics: None,
                 });
-                outs.push(s_id);
+                let mut out = out_tmpl.clone();
+                out.node = s_id;
+                g.entries[0].outputs.push(out);
             }
             let mut w_ty = w0_ty.clone();
             w_ty.shape = vec![DimExpr::Const(n), DimExpr::Const(k)].into();
@@ -908,9 +840,6 @@ fn mxfp8_multi_siblings() {
                 ty: m_ty,
                 numerics: None,
             });
-            outs.push(s_id);
-        }
-        for s_id in outs {
             let mut out = out_tmpl.clone();
             out.node = s_id;
             g.entries[0].outputs.push(out);
@@ -920,12 +849,12 @@ fn mxfp8_multi_siblings() {
 
     // Four siblings fuse the two closest preceding projections.
     let g4 = build(k, &[256, 512, 640, 1024], None, false);
-    let p4 = lower(&g4, 0, &[(Rows, m)], &dev).expect("lowers 4 siblings");
+    let p4 = lower(&g4, 0, &[(Rows, m)], &dev).unwrap();
     let s4 = p4
         .steps
         .iter()
         .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
-        .expect("expected multi on 4 siblings");
+        .unwrap();
     assert_eq!(s4.kernel.sizes(), vec![8, 512 + 640 + 1024, 2304]);
 
     // Pre-quantized mx8 multi picks the two closest siblings.
@@ -935,14 +864,13 @@ fn mxfp8_multi_siblings() {
         p4_mx8
             .steps
             .iter()
-            .any(|s| s.kernel.name() == "fast_mm_mxfp8_prep"),
-        "expected fast_mm_mxfp8_prep on M=16 K=2560"
+            .any(|s| s.kernel.name() == "fast_mm_mxfp8_prep")
     );
     let s4_mx8 = p4_mx8
         .steps
         .iter()
         .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
-        .expect("expected mx8 multi on 4 siblings");
+        .expect("mx8-4");
     assert_eq!(s4_mx8.kernel.sizes(), vec![16, 512 + 640 + 1024, 2560]);
     assert!(matches!(
         s4_mx8.kernel.source(),
@@ -953,13 +881,21 @@ fn mxfp8_multi_siblings() {
     ));
 
     // Odd chunk splits select k256 multi and static smem.
-    const K256_M3: &str = "tessera_mm_mxfp8_r64_mx8_k256_m3";
-    const K256_M2_SK: &str = "tessera_mm_mxfp8_r64_mx8_k256_m2_sk";
     assert_eq!(s4_mx8.kernel.needs().group_bytes, 0);
     assert_eq!(s4_mx8.kernel.needs().dynamic_shared, 50_688);
     for &(mk, ns, want_entry, want_static) in &[
-        (2304u64, &[256u64, 512, 640, 1024][..], K256_M3, 0usize),
-        (2560u64, &[768u64, 768][..], K256_M2_SK, 16usize),
+        (
+            2304u64,
+            &[256u64, 512, 640, 1024][..],
+            "tessera_mm_mxfp8_r64_mx8_k256_m3",
+            0usize,
+        ),
+        (
+            2560u64,
+            &[768u64, 768][..],
+            "tessera_mm_mxfp8_r64_mx8_k256_m2_sk",
+            16usize,
+        ),
     ] {
         let gm = build(mk, ns, None, false);
         let pm = lower(&gm, 0, &[(Rows, 16)], &dev_mx8).expect("lowers mx8 k256 multi");
@@ -967,30 +903,34 @@ fn mxfp8_multi_siblings() {
             .steps
             .iter()
             .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
-            .expect("expected mx8 multi step");
+            .unwrap();
         assert!(matches!(sm.kernel.source(), Source::Fixed { entry, .. } if entry == want_entry));
         assert_eq!(sm.kernel.needs().group_bytes, want_static);
         assert_eq!(sm.kernel.needs().dynamic_shared, 50_688);
     }
 
-    // Early reader excludes the middle sibling from fusion.
-    let g_early = build(k, &[1024, 768, 1280], Some(1), false);
-    let p_early = lower(&g_early, 0, &[(Rows, m)], &dev).expect("lowers early read");
-    let s_early = p_early
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
-        .expect("expected multi skipping early reader");
-    assert_eq!(s_early.kernel.sizes(), vec![8, 1024 + 1280, 2304]);
-
-    // Fused activation reader blocks multi-output matmul on target.
-    let g_fused = build(k, &[1024, 1280], None, true);
-    let p_fused = lower(&g_fused, 0, &[(Rows, m)], &dev).expect("lowers fused reader");
-    assert!(
-        !p_fused
-            .steps
+    fn find_multi(p: &tessera_lower::Plan) -> Option<&tessera_lower::Step> {
+        p.steps
             .iter()
-            .any(|s| s.kernel.name() == "fast_mm_mxfp8_multi"),
-        "fused activation reader must block fast_mm_mxfp8_multi"
+            .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
+    }
+    assert_eq!(
+        find_multi(
+            &lower(
+                &build(k, &[1024, 768, 1280], Some(1), false),
+                0,
+                &[(Rows, m)],
+                &dev
+            )
+            .unwrap()
+        )
+        .unwrap()
+        .kernel
+        .sizes(),
+        vec![8, 1024 + 1280, 2304]
+    );
+    assert!(
+        find_multi(&lower(&build(k, &[1024, 1280], None, true), 0, &[(Rows, m)], &dev).unwrap())
+            .is_none()
     );
 }

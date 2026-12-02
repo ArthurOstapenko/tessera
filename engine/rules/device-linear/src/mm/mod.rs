@@ -132,6 +132,7 @@ impl MmKind {
         [xb, yb, ob]: [bool; 3],
         dbuf: bool,
         mode: u32,
+        rms_eps: Option<f32>,
     ) -> tessera_lower::Source {
         if self.in_bf16_mm() {
             let mut defs = io_defs(None, xb, yb, ob);
@@ -154,6 +155,9 @@ impl MmKind {
         let mut defs = io_defs(blk.map(|v| (def, v as usize)), xb, yb, ob);
         if dbuf && def.starts_with("MM_MX_R") && self.threads() == 128 {
             defs.push(("MM_MX_DBUF", 1));
+        }
+        if let Some(eps) = rms_eps {
+            defs.push(("RMS_EPS_BITS", eps.to_bits() as usize));
         }
         linear_source_with(self.entry(), defs)
     }
@@ -184,7 +188,7 @@ impl MmKind {
             Mxfp8TallDbuf | Mxfp8TallDbufSplit => 0,
             Int4 | Int4Split | Int4Wide | Int4WideSplit => 16 * 76 * 4,
             Int4Tall | Int4TallSplit => (128 * 36 + 2 * 64 * 32) * 4,
-            F32Narrow => 8 * 16 * 4,
+            F32Narrow => 8 * 17 * 4,
         }
     }
 
@@ -323,13 +327,14 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
         [self.x_bf16, self.y_bf16, self.o_bf16],
         self.k.is_multiple_of(512),
         self.mode,
+        self.rms_eps,
     ),
     launches = mm_launches,
     shape = Shape::grid(self.kind.grid(self.m, self.n, self.k, self.ks), self.kind.threads()),
     load = mm_load,
     load_key = tessera_lower::load_key((
         self.m, self.n, self.k, self.ks, self.mode, self.min_blocks, self.kind, self.form.name(),
-        (self.x_bf16, self.y_bf16, self.o_bf16),
+        (self.x_bf16, self.y_bf16, self.o_bf16, self.rms_eps.map(f32::to_bits)),
     )),
     unproven,
 )]
@@ -341,6 +346,7 @@ struct FastMm {
     mode: u32,
     min_blocks: Option<u32>,
     pub(super) kind: MmKind,
+    rms_eps: Option<f32>,
     x_bf16: bool,
     y_bf16: bool,
     o_bf16: bool,
@@ -457,6 +463,7 @@ pub(super) struct MmSite {
     pub(super) min_blocks: Option<u32>,
     pub(super) prep_min_blocks: Option<u32>,
     pub(super) reduce_min_blocks: Option<u32>,
+    pub(super) rms_eps: Option<f32>,
     pub(super) x_bf16: bool,
     pub(super) x_mx8: bool,
     pub(super) form: &'static dyn Stored,
@@ -511,6 +518,7 @@ impl MmSite {
             mode: if direct { epi.mode } else { 0 },
             min_blocks: self.min_blocks,
             kind: self.kind,
+            rms_eps: self.rms_eps,
             x_bf16: self.x_bf16,
             y_bf16: direct && epi.y_bf16,
             o_bf16: direct && epi.o_bf16,
@@ -540,18 +548,19 @@ impl MmSite {
 /// Validates a multi-row 2D matmul site or explains its rejection.
 fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, String>> {
     let MatmulBase {
-        x,
+        mut x,
         w,
         m,
         n,
         k,
-        x_bf16,
+        mut x_bf16,
         x_mx8,
         form,
     } = match check_mm_base_with(tree, mat, true, allow_mx8)? {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
+    let mut rms_eps = None;
     let bf16_tune = Bf16Tune::of(&tree.knobs);
     let split_groups = bf16_tune.split_groups();
     let (kind, ks) = match form.name() {
@@ -686,8 +695,17 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         "int4_g32" if !n.is_multiple_of(16) => {
             return Some(Err(format!("n={n} is not a multiple of 16 for int4_g32")));
         }
-        "int4_g32" => return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32"))),
-        "f32" if n <= 16 && k.is_multiple_of(4) && k >= 256 => (MmKind::F32Narrow, 1),
+        "int4_g32" => {
+            return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32")));
+        }
+        "f32" if n <= 16 && k.is_multiple_of(4) && k >= 256 => {
+            if let Some((xi, eps)) = crate::gemv::peel_rms(tree, x, k) {
+                x = xi;
+                x_bf16 = tree.node(xi).form.name() == "bf16";
+                rms_eps = Some(eps);
+            }
+            (MmKind::F32Narrow, 1)
+        }
         "f32" if n <= 128 => return None,
         other => {
             return Some(Err(format!(
@@ -708,6 +726,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         min_blocks,
         prep_min_blocks: None,
         reduce_min_blocks,
+        rms_eps,
         x_bf16,
         x_mx8,
         form,

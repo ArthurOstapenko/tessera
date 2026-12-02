@@ -1,10 +1,12 @@
 //! Lowering and launch-arg tests for CUDA stacked_fused BF16 matmul.
 
+mod common;
+
+use common::cuda_platform;
 use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
-use tessera_gpukit::backend::{Backend as GpuBackend, picked};
 use tessera_graph::DimName::{Context, Rows};
 use tessera_graph::{
     DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Placement, Port, Role,
@@ -17,7 +19,6 @@ use tessera_lower::{
     Weight as PackedWeight, kept, lower,
 };
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32};
 
 type Spec = (u64, u64, u64, u64, u64, bool, bool, bool, DType);
@@ -387,18 +388,9 @@ fn stacked_fused_knobs() {
 
 #[test]
 fn stacked_fused_parity() {
-    let set = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(GpuBackend::Cuda));
-    let Some(set) = (picked() == Some(GpuBackend::Cuda))
-        .then_some(set)
-        .flatten()
-    else {
+    let Some((set, plat)) = cuda_platform() else {
         return;
     };
-    let gp = stacked_graph((2, 64, 64, 64, 0, false, true, false, F32));
-    let p0 = plan_at(&gp, 1, &Device::guess(&set).pinned(Pins::all(BF16_FORM)));
-    let plat = open(p0, &set).unwrap().platform();
     if plat.bf16_tile().is_none() {
         return;
     }

@@ -1,7 +1,10 @@
 //! Lowering and CUDA parity tests for fast_gemv_mxfp8 tunable decode knobs.
 
+mod common;
+
+use common::cuda_platform as live_cuda;
 use tessera_device_linear as _;
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, Graph, Op};
 use tessera_interp::{Tensor, run};
@@ -11,7 +14,6 @@ use tessera_lower::form::{BF16_FORM, Load as Stored, named};
 use tessera_lower::{Device, Limits, Pins, Plan, Platform, Shape, Source, Weight, lower};
 use tessera_run::open;
 use tessera_run::overrides::{Overrides, Pending, entry as override_entry};
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::linear;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
@@ -48,19 +50,9 @@ fn cuda_platform() -> Platform {
 }
 
 fn with_cuda(f: impl FnOnce(Platform, &dyn Fn(Plan, &Weight, &Tensor) -> Tensor)) {
-    let Some(settings) = (picked() == Some(Backend::Cuda))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
-        .flatten()
-    else {
+    let Some((settings, plat)) = live_cuda() else {
         return;
     };
-    let g = linear(&[Dim::bounded(Rows, 64)], 64, 64);
-    let plat = open(
-        lower(&g, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap(),
-        &settings,
-    )
-    .unwrap()
-    .platform();
     let eval = |plan: Plan, weight: &Weight, x: &Tensor| -> Tensor {
         let mut exe = open(plan, &settings).unwrap();
         exe.load_weight(0, weight).unwrap();

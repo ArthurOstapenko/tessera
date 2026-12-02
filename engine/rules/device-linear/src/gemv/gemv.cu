@@ -136,14 +136,23 @@ extern "C" __global__ __launch_bounds__(GEMV_F32_WARPS * 32, GEMV_F32_BLK) void 
     const mma::x_t* x, const float* w, const float* other, mma::y_t* out, u32 n, u32 k,
     u32 mode, float a, float b) {
     __shared__ float part[GEMV_F32_WARPS];
+#ifdef RMS_EPS_BITS
+    __shared__ float part_ss[GEMV_F32_WARPS];
+#endif
     u32 row = blockIdx.x;
     if (row >= n) return;
     u32 tid = threadIdx.x;
     const float* wr = w + u64(row) * k;
     float acc = 0.0f;
+#ifdef RMS_EPS_BITS
+    float ss = 0.0f;
+#endif
     for (u32 i = tid << 2; i < k; i += (GEMV_F32_WARPS << 7)) {
         uint4 wv = fg_ld_nc4(wr + i);
         float4 xv = mma::load_x4(x + i);
+#ifdef RMS_EPS_BITS
+        ss = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, ss))));
+#endif
         acc = fmaf(__uint_as_float(wv.x), xv.x,
                    fmaf(__uint_as_float(wv.y), xv.y,
                         fmaf(__uint_as_float(wv.z), xv.z,
@@ -151,11 +160,22 @@ extern "C" __global__ __launch_bounds__(GEMV_F32_WARPS * 32, GEMV_F32_BLK) void 
     }
     float ws = fg_warp_sum(acc);
     if ((tid & 31u) == 0u) part[tid >> 5] = ws;
+#ifdef RMS_EPS_BITS
+    float wss = fg_warp_sum(ss);
+    if ((tid & 31u) == 0u) part_ss[tid >> 5] = wss;
+#endif
     prim::block_sync();
     if (tid == 0u) {
         float s = 0.0f;
 #pragma unroll
         for (u32 wi = 0u; wi < GEMV_F32_WARPS; wi++) s += part[wi];
+#ifdef RMS_EPS_BITS
+        float ss_sum = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < GEMV_F32_WARPS; wi++) ss_sum += part_ss[wi];
+        float eps = __uint_as_float(u32(RMS_EPS_BITS));
+        s *= rsqrtf(ss_sum / float(k) + eps);
+#endif
         mma::store_y(out, row, dl_gemv_act(s, mode, a, b, other, row));
     }
 }

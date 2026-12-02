@@ -1,7 +1,9 @@
 //! CUDA sigmoid/tanh, gated epilogue, and 128x128 BF16 matmul tests.
 
+mod common;
+
+use common::cuda_platform;
 use tessera_device_linear as _;
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::{Act, Dim, DimName::Rows, Graph, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
@@ -9,7 +11,6 @@ use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Limits, Pins, Platform, Site, Weight, lower};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, with_bf16_x, with_stage};
 use tessera_testkit::{Noise, cosine_f32, x_pair};
 
@@ -83,13 +84,10 @@ fn cuda_epi_selection() {
 
 #[test]
 fn cuda_epi_gpu_parity() {
-    let cuda = || runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda));
-    let Some(set) = (picked() == Some(Backend::Cuda)).then(cuda).flatten() else {
+    let Some((set, plat)) = cuda_platform() else {
         return;
     };
-    let g0 = linear(&[Dim::bounded(Rows, 64)], 64, 64);
-    let p0 = lower(&g0, 0, &[(Rows, 1)], &Device::guess(&set)).unwrap();
-    let (plat, mut rng) = (open(p0, &set).unwrap().platform(), Noise(0xC0DA_E110));
+    let mut rng = Noise(0xC0DA_E110);
     let (sig, tan, big) = (
         Some(Act::Sigmoid),
         Some(Act::Tanh),

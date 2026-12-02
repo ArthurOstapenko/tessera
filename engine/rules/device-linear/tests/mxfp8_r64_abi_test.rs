@@ -2,35 +2,17 @@
 
 mod common;
 
-use common::multi_linear_graph;
+use common::{cuda_plat, multi_linear_graph};
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{DType, Dim, Node, NodeId, Op, Port, Role, Row, Stage};
+use tessera_graph::{Dim, Stage};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
-use tessera_lower::{Compute, Device, Limits, Pins, Platform, Shape, lower};
+use tessera_lower::{Compute, Device, Pins, Shape, lower};
 use tessera_run::overrides::{Overrides, Pending, apply_launch, entry as override_entry};
-use tessera_testkit::graphs::linear;
-
-fn cuda_plat(arch: &str, units: usize, bw: f64, dyn_bytes: usize) -> Platform {
-    let mut p = Platform {
-        backend: "cuda".into(),
-        arch: arch.into(),
-        units,
-        bandwidth: bw,
-        ..Platform::host(Limits {
-            group_bytes: 48 * 1024,
-            dynamic_group_bytes: dyn_bytes,
-            ..Limits::assumed()
-        })
-    };
-    if arch.starts_with("sm_12") {
-        p.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
-    }
-    p
-}
+use tessera_testkit::graphs::{linear, with_bf16_x, with_stage};
 
 #[test]
 fn r64_smem_override_contract() {
@@ -40,65 +22,40 @@ fn r64_smem_override_contract() {
     let form = named("mxfp8").expect("mxfp8 form");
     let make_plat = |arch: &str, dyn_bytes: usize| cuda_plat(arch, 48, 273e9, dyn_bytes);
 
-    // 48 KB-only sm_121 rejects dbuf and uses static fallback.
+    let check = |s: &tessera_lower::Step, want: &str, grp: usize, dyn_s: usize| {
+        assert_eq!(override_entry(&s.kernel.source()), want);
+        assert_eq!(s.kernel.needs().group_bytes, grp);
+        assert_eq!(s.kernel.needs().dynamic_shared, dyn_s);
+    };
     let small_dev = Device::default()
         .on(make_plat("sm_121", 0))
         .pinned(Pins::all(form));
-    for (k, n, m, want, want_smem) in [
-        (768u64, 10240u64, 48u64, "tessera_mm_mxfp8_r64", MX64_SMEM),
-        (4608, 64, 48, "tessera_mm_mxfp8_r64_sk", MX64_SMEM + 16),
-    ] {
-        let plan = lower(
-            &linear(&rows, k, n),
-            0,
-            &[(Rows, m)],
-            &small_dev.clone().favoring("fast_mm_r64_fallback"),
-        )
-        .expect("48 KB device lowers via static fallback");
-        let step = &plan.steps[0];
-        let src = step.kernel.source();
-        assert_eq!(override_entry(&src), want);
-        assert_eq!(step.kernel.needs().group_bytes, want_smem);
-        assert_eq!(step.kernel.needs().dynamic_shared, 0);
-    }
-
-    // sm_100 uses static layout without dynamic smem.
     let sm100 = Device::default()
         .on(make_plat("sm_100", 228 * 1024))
         .pinned(Pins::all(form));
-    for (k, n, m, want, want_smem) in [
-        (768u64, 10240u64, 48u64, "tessera_mm_mxfp8_r64", MX64_SMEM),
-        (4608, 64, 48, "tessera_mm_mxfp8_r64_sk", MX64_SMEM + 16),
-    ] {
-        let plan = lower(
-            &linear(&rows, k, n),
-            0,
-            &[(Rows, m)],
-            &sm100.clone().favoring("fast_mm_r64_fallback"),
-        )
-        .expect("sm_100 lowers");
-        let step = &plan.steps[0];
-        let src = step.kernel.source();
-        assert_eq!(override_entry(&src), want);
-        assert_eq!(step.kernel.needs().group_bytes, want_smem);
-        assert_eq!(step.kernel.needs().dynamic_shared, 0);
-        let (_, smem) = apply_launch(
-            step.kernel.shape().unwrap(),
-            step.kernel.needs().dynamic_shared as u32,
-            None,
-        );
-        assert_eq!(smem, 0);
+    for (i, dev) in [&small_dev, &sm100].into_iter().enumerate() {
+        for (k, n, m, want, want_smem) in [
+            (768u64, 10240u64, 48u64, "tessera_mm_mxfp8_r64", MX64_SMEM),
+            (4608, 64, 48, "tessera_mm_mxfp8_r64_sk", MX64_SMEM + 16),
+        ] {
+            let plan = lower(
+                &linear(&rows, k, n),
+                0,
+                &[(Rows, m)],
+                &dev.clone().favoring("fast_mm_r64_fallback"),
+            )
+            .expect("static fallback lowers");
+            check(&plan.steps[0], want, want_smem, 0);
+            if i == 1 {
+                let (_, smem) = apply_launch(plan.steps[0].kernel.shape().unwrap(), 0, None);
+                assert_eq!(smem, 0);
+            }
+        }
     }
 
-    // Natural unfavored sm_100 lowering never reserves 53,760 B.
     let p100_nat = lower(&linear(&rows, 768, 10240), 0, &[(Rows, 48)], &sm100)
         .expect("unfavored sm_100 lowers");
-    assert_eq!(
-        override_entry(&p100_nat.steps[0].kernel.source()),
-        "tessera_mm_mxfp8_r64"
-    );
-    assert_eq!(p100_nat.steps[0].kernel.needs().dynamic_shared, 0);
-    assert_eq!(p100_nat.steps[0].kernel.needs().group_bytes, MX64_SMEM);
+    check(&p100_nat.steps[0], "tessera_mm_mxfp8_r64", MX64_SMEM, 0);
 
     // sm_121 99 KB admits k%256 r64_mx8 under Bf16.
     let sm121 = Device::default()
@@ -115,24 +72,23 @@ fn r64_smem_override_contract() {
         p121_nat_k256.steps[0].kernel.shape(),
         Some(Shape::grid((18, 1), 256))
     );
-    let mut g_bf16 = linear(&rows, 768, 10240);
-    g_bf16.entries[0].inputs[0].ty.dtype = DType::Bf16;
-    for n in &mut g_bf16.nodes {
-        if matches!(n.op, Op::Input { port: 0, .. }) {
-            n.ty.dtype = DType::Bf16;
-        }
-    }
-    let p_bf16 = lower(&g_bf16, 0, &[(Rows, 49)], &sm121_bf16).expect("bf16 prep lowers");
+    let p_bf16 = lower(
+        &with_bf16_x(linear(&rows, 768, 10240)),
+        0,
+        &[(Rows, 49)],
+        &sm121_bf16,
+    )
+    .expect("bf16 prep lowers");
     assert_eq!(
         p_bf16.steps[0].kernel.shape(),
         Some(Shape::grid((10, 1), 256))
     );
-    assert_eq!(
-        override_entry(&p121_nat_k256.steps[1].kernel.source()),
-        "tessera_mm_mxfp8_r64_mx8_k256"
+    check(
+        &p121_nat_k256.steps[1],
+        "tessera_mm_mxfp8_r64_mx8_k256",
+        0,
+        50_688,
     );
-    assert_eq!(p121_nat_k256.steps[1].kernel.needs().group_bytes, 0);
-    assert_eq!(p121_nat_k256.steps[1].kernel.needs().dynamic_shared, 50_688);
 
     // Exact compute rejects lossy prep r64_mx8 lowering.
     for favor in [None, Some("fast_mm_mx8_r64"), Some("fast_mm_mx8_r64_wide")] {
@@ -146,7 +102,7 @@ fn r64_smem_override_contract() {
             p_ex.steps
                 .iter()
                 .all(|s| s.kernel.name() != "fast_mm_mxfp8_prep"),
-            "Exact must not pick prep with favor={favor:?}"
+            "Exact prep {favor:?}"
         );
         assert_eq!(
             override_entry(&p_ex.steps[0].kernel.source()),
@@ -155,15 +111,13 @@ fn r64_smem_override_contract() {
     }
 
     // Narrow n<256 retains natural unfavored r64_dbuf lowering.
-    let p121_nat = lower(&linear(&rows, 256, 192), 0, &[(Rows, 48)], &sm121_bf16)
-        .expect("unfavored sm_121 narrow-n lowers");
-    assert_eq!(
-        override_entry(&p121_nat.steps[0].kernel.source()),
-        "tessera_mm_mxfp8_r64_dbuf"
-    );
-    assert_eq!(
-        p121_nat.steps[0].kernel.needs().dynamic_shared,
-        MX64_DBUF_SMEM
+    let p121_nat =
+        lower(&linear(&rows, 256, 192), 0, &[(Rows, 48)], &sm121_bf16).expect("narrow-n");
+    check(
+        &p121_nat.steps[0],
+        "tessera_mm_mxfp8_r64_dbuf",
+        0,
+        MX64_DBUF_SMEM,
     );
     let mut dbuf_keys = Vec::new();
     for (k, n, m, want) in [
@@ -178,11 +132,8 @@ fn r64_smem_override_contract() {
         )
         .expect("sm_121 direct lowers");
         let step = &plan.steps[0];
-        let src = step.kernel.source();
-        let key = override_entry(&src).to_string();
-        assert_eq!(key, want);
-        assert_eq!(step.kernel.needs().group_bytes, 0);
-        assert_eq!(step.kernel.needs().dynamic_shared, MX64_DBUF_SMEM);
+        check(step, want, 0, MX64_DBUF_SMEM);
+        let key = want.to_string();
         assert!(step.kernel.needs().mxfp8_tile);
         let (_, smem) = apply_launch(
             step.kernel.shape().unwrap(),
@@ -236,13 +187,8 @@ fn r64_smem_override_contract() {
             .iter()
             .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
             .expect("expected sm_121 multi");
-        let src121 = s121.kernel.source();
-        let key = override_entry(&src121).to_string();
-        assert_eq!(key, want_dbuf);
-        assert_eq!(s121.kernel.needs().group_bytes, split_pad);
-        assert_eq!(s121.kernel.needs().dynamic_shared, MX64_DBUF_SMEM);
-        dbuf_keys.push(key);
-
+        check(s121, want_dbuf, split_pad, MX64_DBUF_SMEM);
+        dbuf_keys.push(want_dbuf.to_string());
         for dev in [&sm100, &small_dev] {
             let p_fb = lower(
                 &g,
@@ -256,10 +202,7 @@ fn r64_smem_override_contract() {
                 .iter()
                 .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
                 .expect("expected fallback multi");
-            let src_fb = s_fb.kernel.source();
-            assert_eq!(override_entry(&src_fb), want_legacy);
-            assert_eq!(s_fb.kernel.needs().group_bytes, MX64_SMEM + split_pad);
-            assert_eq!(s_fb.kernel.needs().dynamic_shared, 0);
+            check(s_fb, want_legacy, MX64_SMEM + split_pad, 0);
         }
     }
 
@@ -317,33 +260,11 @@ fn mxfp8_exact_rejects_prep() {
     let rtx5090 = cuda_plat("sm_120", 170, 1792e9, 99 * 1024);
     let dev_exact = Device::default().on(rtx5090).pinned(Pins::all(form));
 
-    // Build Matmul + Add epilogue graph.
-    let mut g_epi = linear(&rows, 2304, 2048);
-    let mat = g_epi.entries[0].outputs[0].node;
-    let ty = g_epi.nodes[mat.0 as usize].ty.clone();
-    let rhs_port = g_epi.entries[0].inputs.len() as u32;
-    g_epi.entries[0].inputs.push(Port {
-        role: Role::Logits,
-        ty: ty.clone(),
-    });
-    let rhs = NodeId(g_epi.nodes.len() as u32);
-    g_epi.nodes.push(Node {
-        op: Op::Input {
-            entry: 0,
-            port: rhs_port,
-        },
-        args: vec![],
-        ty: ty.clone(),
-        numerics: None,
-    });
-    let add = NodeId(g_epi.nodes.len() as u32);
-    g_epi.nodes.push(Node {
-        op: Op::Row(Row(vec![Stage::Add])),
-        args: vec![mat, rhs],
-        ty,
-        numerics: None,
-    });
-    g_epi.entries[0].outputs[0].node = add;
+    let base_epi = linear(&rows, 2304, 2048);
+    let epi_ty = base_epi.nodes[base_epi.entries[0].outputs[0].node.0 as usize]
+        .ty
+        .clone();
+    let g_epi = with_stage(base_epi, Stage::Add, Some(epi_ty));
 
     // Exact rejects lossy prep r64_mx8 on matmul and epilogue.
     for rule in ["fast_mm_mx8_r64", "fast_mm_mx8_r64_wide"] {

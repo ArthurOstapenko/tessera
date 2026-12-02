@@ -291,7 +291,7 @@ fn blk_def(kind: GemvKind) -> &'static str {
     load_key = tessera_lower::load_key((
         self.n, self.k, self.mode, self.a.to_bits(), self.b.to_bits(),
         self.warps, self.custom_warps, self.min_blocks, self.kind, self.form.name(),
-        (self.x_bf16, self.y_bf16, self.rocm, self.prefetch, self.load_hint, self.unroll),
+        (self.x_bf16, self.y_bf16, self.rocm, self.prefetch, self.load_hint, self.unroll, self.rms_eps.map(f32::to_bits)),
     )),
     unproven,
 )]
@@ -308,6 +308,7 @@ struct FastGemv {
     load_hint: Option<u32>,
     unroll: Option<u32>,
     kind: GemvKind,
+    rms_eps: Option<f32>,
     x_bf16: bool,
     y_bf16: bool,
     rocm: bool,
@@ -346,7 +347,11 @@ fn gemv_emits(k: &FastGemv, form: &dyn Stored) -> bool {
 
 fn gemv_needs(k: &FastGemv) -> Needs {
     let backend = if k.rocm { Backend::Rocm } else { Backend::Cuda };
-    needs(backend, k.spec().smem, k.warps * 32)
+    needs(
+        backend,
+        k.spec().smem + usize::from(k.rms_eps.is_some()) * k.warps * 4,
+        k.warps * 32,
+    )
 }
 
 fn gemv_source(k: &FastGemv) -> Source {
@@ -384,6 +389,9 @@ fn gemv_source(k: &FastGemv) -> Source {
     }
     if k.y_bf16 {
         defs.push(("Y_BF16", 1));
+    }
+    if let Some(eps) = k.rms_eps {
+        defs.push(("RMS_EPS_BITS", eps.to_bits() as usize));
     }
     gemv_source_with(entry, defs)
 }
@@ -423,16 +431,49 @@ fn gemv_launches(k: &FastGemv, step: &Step) -> Vec<Launch> {
     launches
 }
 
-/// CUDA kind and X bf16 flag, or why none fits.
+/// Peels unshared `Stage::Rms` over last dim `k`.
+pub(crate) fn peel_rms(tree: &Tree, raw_x: T, k: usize) -> Option<(T, f32)> {
+    let x_node = tree.node(raw_x);
+    if tree.root(raw_x) {
+        return None;
+    }
+    let Term::Stage(Stage::Rms { eps }) = &x_node.term else {
+        return None;
+    };
+    if *eps < 0.0 {
+        return None;
+    }
+    let &x_in = x_node.args.first()?;
+    let in_node = tree.node(x_in);
+    (matches!(in_node.form.name(), "f32" | "bf16") && in_node.shape.last() == Some(&k))
+        .then_some((x_in, *eps))
+}
+
+type GemvPick = (GemvKind, T, bool, Option<f32>);
+
+/// CUDA kind, peeled input, bf16 flag, and RMS eps.
 fn cuda_kind(
     tree: &Tree,
     mat: T,
     n: usize,
     k: usize,
     _mode: u32,
-) -> Option<Result<(GemvKind, bool), String>> {
+) -> Option<Result<GemvPick, String>> {
     let node = tree.node(mat);
-    let (x, w) = (node.args[0], node.args[1]);
+    let (raw_x, w) = (node.args[0], node.args[1]);
+    let narrow_max_n = tree
+        .knobs
+        .get("fast_gemv_bf16", "narrow_max_n")
+        .unwrap_or(64);
+    let (x, rms_eps) = if tree.node(w).form.name() == "f32"
+        && k.is_multiple_of(4)
+        && n <= narrow_max_n
+        && k >= 256
+    {
+        peel_rms(tree, raw_x, k).map_or((raw_x, None), |(xi, eps)| (xi, Some(eps)))
+    } else {
+        (raw_x, None)
+    };
     if !matches!(node.form.name(), "f32" | "bf16") {
         return Some(Err(format!(
             "output form {} (requires f32 or bf16)",
@@ -474,7 +515,7 @@ fn cuda_kind(
             )));
         }
     };
-    Some(Ok((kind, x_bf16)))
+    Some(Ok((kind, x, x_bf16, rms_eps)))
 }
 
 /// The RDNA 3/3.5 kind, or why none fits.
@@ -542,11 +583,11 @@ fn check_gemv(
         return None;
     }
     let picked = if rocm {
-        rocm_kind(tree, mat, n, k, mode)
+        rocm_kind(tree, mat, n, k, mode).map(|r| r.map(|(k, b)| (k, x, b, None)))
     } else {
         cuda_kind(tree, mat, n, k, mode)
     };
-    let (kind, x_bf16) = match picked? {
+    let (kind, x, x_bf16, rms_eps) = match picked? {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
@@ -598,6 +639,7 @@ fn check_gemv(
         load_hint,
         unroll,
         kind,
+        rms_eps,
         x_bf16,
         y_bf16,
         rocm,
