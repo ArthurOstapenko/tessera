@@ -120,7 +120,7 @@ fn split_kv(tune: Tune<'_>, rows: usize, kv_heads: usize, max_keys: usize) -> us
     goal.div_ceil((rows * kv_heads).max(1)).clamp(1, max_splits)
 }
 
-fn kept_params(
+pub(crate) fn kept_params(
     layout: &'static dyn Layout,
     context: usize,
 ) -> Option<(usize, usize, usize, usize)> {
