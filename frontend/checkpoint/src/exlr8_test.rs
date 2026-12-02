@@ -160,6 +160,7 @@ fn v4_release() {
             ("b.record", "I64", vec![8], record(4, 2, 2, 0)),
             ("b.fp8", "U8", vec![2, 2], vec![0x38, 0x40, 0x38, 0x40]),
             ("b.scale", "F32", vec![1, 1], floats(&[2.0])),
+            ("resid.scale", "F32", vec![2], floats(&[5.0, 6.0])),
         ],
     );
     let names = r#"{"embed_tokens": "model.text.embed_tokens"}"#;
@@ -189,30 +190,31 @@ fn v4_release() {
     assert!(Release::open(&dir).manifest("k5").is_err());
     let release = Release::open(&dir).manifest("k3").unwrap();
     let slices = release.slices();
-    let found = |name: &str| slices.iter().find(|s| s.name == name).map(|s| s.stored);
-    let q = "model.text.layers.0.q.weight";
-    assert_eq!(found(q), Some(Stored::Form(&trellis::TRELLIS_K3_PMCGX_ROT)));
+    let found = |n: &str| slices.iter().find(|s| s.name == n).map(|s| s.stored);
+    let at = |s: &str| format!("model.text.layers.0.{s}");
+    let fl = |n: &str| release.floats(n).unwrap();
+    let q = at("q.weight");
     assert_eq!(
-        found("model.text.layers.0.q.codes"),
+        found(&q),
+        Some(Stored::Form(&trellis::TRELLIS_K3_PMCGX_ROT))
+    );
+    assert_eq!(
+        found(&at("q.codes")),
         Some(Stored::Form(&trellis::TRELLIS_K3_PMCGX))
     );
+    assert_eq!(found(&at("b.scale")), None);
+    assert_eq!(found(&at("resid.scale")), Some(Stored::F32));
     assert!(slices.iter().all(|s| !s.name.contains(".k2")));
-    assert_eq!(
-        release.floats("model.text.embed_tokens.weight").unwrap(),
-        [1.0, 2.0]
-    );
-    assert_eq!(release.floats(extra).unwrap(), [3.0, 4.0]);
-    assert_eq!(
-        Offer::packed(&release, "model.text.layers.0.g.weight").unwrap(),
-        bf16
-    );
-    let fp8_all = Offer::packed(&release, "model.text.layers.0.b.weight").unwrap();
-    let fp8_row = Offer::packed_rows(&release, "model.text.layers.0.b.weight", (1, 1)).unwrap();
-    assert_eq!(fp8_all.len(), 8);
-    assert_eq!(fp8_row, &fp8_all[4..8]);
+    assert_eq!(fl(&at("resid.scale")), [5.0, 6.0]);
+    assert_eq!(fl("model.text.embed_tokens.weight"), [1.0, 2.0]);
+    assert_eq!(fl(extra), [3.0, 4.0]);
+    assert_eq!(Offer::packed(&release, &at("g.weight")).unwrap(), bf16);
+    let fp8_all = Offer::packed(&release, &at("b.weight")).unwrap();
+    let fp8_row = Offer::packed_rows(&release, &at("b.weight"), (1, 1)).unwrap();
+    assert_eq!((fp8_all.len(), fp8_row.as_slice()), (8, &fp8_all[4..8]));
     let codes = trellis::TRELLIS_K3_PMCGX.unpack_all(&trellis::packed(128, 128, 1, &k3));
     let want = trellis::rotated(&codes, 128, 128, &[0.5; 128], &[0.5; 128]);
-    assert_eq!(release.floats(q).unwrap(), want);
+    assert_eq!(release.floats(&q).unwrap(), want);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

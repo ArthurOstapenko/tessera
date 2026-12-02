@@ -783,9 +783,9 @@ impl Release {
             "q2", "s2", "e8m0", "bf16", "fp32",
         ];
         let part = |n: &str| {
-            n.rsplit_once('.')
-                .is_some_and(|(_, end)| parts.contains(&end))
-                || n.contains(".trellis.")
+            n.rsplit_once('.').is_some_and(|(stem, end)| {
+                parts.contains(&end) && f.shape(&format!("{stem}.record")).is_some()
+            }) || n.contains(".trellis.")
                 || n.contains(".rows.")
                 || n.starts_with("__pad")
         };
