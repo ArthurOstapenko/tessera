@@ -465,7 +465,7 @@ impl<D: Device> DeviceBuffer<D> {
         self.ctx.download(self.ptr, bytes)
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "intel"))]
     pub fn write_f32(&self, data: &[f32]) -> Result<(), Error> {
         // The byte view is exact: f32 is plain data.
         let bytes =
@@ -473,7 +473,7 @@ impl<D: Device> DeviceBuffer<D> {
         self.write_bytes(bytes)
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "intel"))]
     pub fn read_f32(&self, out: &mut [f32]) -> Result<(), Error> {
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), out.len() * 4) };

@@ -14,6 +14,7 @@ path = "src/main.rs"
 default = []
 cuda = ["tessera-run/cuda", "tessera-gpukit/cuda", "tessera-device/cuda", "tessera-device-grid/cuda"]
 rocm = ["tessera-run/rocm", "tessera-gpukit/rocm", "tessera-device/rocm", "tessera-device-grid/rocm"]
+intel = ["tessera-run/intel", "tessera-gpukit/intel", "tessera-device-grid/intel"]
 
 [dependencies]
 tessera-bundle = { workspace = true }

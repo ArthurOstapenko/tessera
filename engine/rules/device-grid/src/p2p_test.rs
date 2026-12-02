@@ -1,28 +1,33 @@
 use crate::p2p::{
-    CROSS, CROSSOVER, LARGE_GRID, SLOT_BYTES, Schedule, ack_offset, area_bytes, pick, source,
+    CROSS, CROSSOVER, LARGE_GRID, SLOT_BYTES, Schedule, ack_offset, area_bytes, intel_source, pick,
+    source,
 };
 use tessera_device::{Backend, Options, flatten};
 
 #[test]
 fn p2p_kernel_flattens() {
     let source = source();
+    let mut texts = vec![intel_source()];
     for backend in [Backend::Cuda, Backend::Rocm] {
         let options = Options::plain(backend);
         let flat = flatten("p2p.kernel", &source, &|_| None, &options).unwrap();
-        assert!(flat.text.contains("tessera_p2p_sum"));
-        assert!(flat.text.contains("tessera_p2p_sum_bf16"));
-        assert!(flat.text.contains("tessera_p2p_sum_fp16"));
-        assert!(flat.text.contains("tessera_p2p_sum_fp8"));
-        assert!(flat.text.contains("tessera_p2p_rs_fp8"));
-        assert!(flat.text.contains("tessera_p2p_gather"));
-        assert!(flat.text.contains("tessera_p2p_gather_rows"));
-        assert!(flat.text.contains("tessera_p2p_gather_rows_bf16"));
-        assert!(flat.text.contains("tessera_p2p_gather_rows_fp16"));
-        assert!(flat.text.contains("tessera_p2p_gather_rows_fp8"));
-        assert!(flat.text.contains("sum_range"));
-        assert!(flat.text.contains("add_pair"));
-        assert!(flat.text.contains("seq_ptr"));
-        assert!(flat.text.contains("timeout_ticks"));
+        texts.push(flat.text);
+    }
+    for text in &texts {
+        assert!(text.contains("tessera_p2p_sum"));
+        assert!(text.contains("tessera_p2p_sum_bf16"));
+        assert!(text.contains("tessera_p2p_sum_fp16"));
+        assert!(text.contains("tessera_p2p_sum_fp8"));
+        assert!(text.contains("tessera_p2p_rs_fp8"));
+        assert!(text.contains("tessera_p2p_gather"));
+        assert!(text.contains("tessera_p2p_gather_rows"));
+        assert!(text.contains("tessera_p2p_gather_rows_bf16"));
+        assert!(text.contains("tessera_p2p_gather_rows_fp16"));
+        assert!(text.contains("tessera_p2p_gather_rows_fp8"));
+        assert!(text.contains("sum_range"));
+        assert!(text.contains("add_pair"));
+        assert!(text.contains("seq_ptr"));
+        assert!(text.contains("timeout_ticks"));
     }
 }
 

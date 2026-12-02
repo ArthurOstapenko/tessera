@@ -33,8 +33,11 @@ pub fn run(args: &Args, rounds: u32) -> Outcome {
         tessera_run::select(settings.device.unwrap_or(args.rank as usize));
     }
     let stub = Stub(args, rounds);
-    tessera_gpukit::backend::dispatch(settings.gpu().filter(|b| b.persistent()), stub)
-        .unwrap_or_else(|_| Err("the stub needs a CUDA or ROCm GPU".into()))
+    let gpu = settings.gpu().filter(|b| {
+        b.persistent() || (args.sums == Sums::P2p && *b == tessera_gpukit::backend::Backend::Intel)
+    });
+    tessera_gpukit::backend::dispatch(gpu, stub)
+        .unwrap_or_else(|_| Err("the stub needs a CUDA, ROCm or Intel GPU".into()))
 }
 
 struct Stub<'a>(&'a Args, u32);

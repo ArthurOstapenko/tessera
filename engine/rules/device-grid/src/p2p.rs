@@ -1,10 +1,10 @@
 //! Direct GPU-to-GPU all-reduce over IPC and SM stores.
 
 use std::time::{Duration, Instant};
-use tessera_device::resident::{Error, Status, backend, persistent};
+use tessera_device::resident::{Error, Status, backend};
 use tessera_device::{Options, flatten};
 use tessera_engine_comm::{Error as CommError, Transport};
-use tessera_gpukit::backend::{Backend as Gpu, OnGpu};
+use tessera_gpukit::backend::{Backend as Gpu, OnGpu, dispatch};
 use tessera_gpukit::device::{Device, DeviceBuffer, IpcHandle, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
@@ -12,11 +12,18 @@ use tessera_mem::DType;
 use tessera_run::Sum;
 
 const KERNEL: &str = include_str!("p2p/p2p.kernel");
+const OPS: &str = include_str!("p2p/ops.kernel");
 const COLLECT: &str = include_str!("p2p/collect.kernel");
+const INTEL: &str = include_str!("p2p/intel.kernel");
 
 /// Full P2P kernel source combining sum and collective kernels.
 pub(crate) fn source() -> String {
-    format!("{KERNEL}\n{COLLECT}")
+    format!("{KERNEL}\n{OPS}\n{COLLECT}")
+}
+
+/// Full Intel OpenCL P2P kernel source.
+pub(crate) fn intel_source() -> String {
+    format!("{INTEL}\n{OPS}\n{COLLECT}")
 }
 const ENTRY: &str = "tessera_p2p_sum";
 const GATHER_ENTRY: &str = "tessera_p2p_gather";
@@ -223,18 +230,17 @@ impl<D: Device> Drop for P2p<D> {
             return;
         }
         let want = seq - 1;
+        let stride = if D::BACKEND == Gpu::Intel { 8 } else { 1 };
         let ptr = self._area.device_ptr() + ack_offset(self.ranks) as u64;
-        let mut raw = vec![0u8; self.ranks as usize * 8];
+        let mut raw = vec![0u8; self.ranks as usize * stride * 8];
         let start = Instant::now();
         while start.elapsed() < DRAIN {
             if self.ctx.download(ptr, &mut raw).is_err() {
                 break;
             }
             let (chunks, _) = raw.as_chunks::<8>();
-            let done = chunks
-                .iter()
-                .enumerate()
-                .all(|(p, b)| p == self.rank as usize || u64::from_ne_bytes(*b) >= want);
+            let done = (0..self.ranks as usize)
+                .all(|p| p == self.rank as usize || u64::from_ne_bytes(chunks[p * stride]) >= want);
             if done {
                 break;
             }
@@ -258,7 +264,6 @@ where
             let what = format!("p2p rank {rank} of {ranks} (supports 2..={MAX_RANKS})");
             return Err(Error::Comm(CommError::Fit(what)));
         }
-        let options = Options::plain(backend::<D>()?);
         let tune = Tune::of(knobs);
         let most = tune.threads() as u32;
         let limit = ctx.platform().limits.group_threads as u32;
@@ -269,32 +274,46 @@ where
         let collect_grid =
             grid_knob.unwrap_or((units / 2).clamp(LARGE_GRID, COLLECT_GRID_MAX).min(units));
         let cross = [tune.crossover(), tune.scatter_crossover()];
-        let min_blocks = tune.min_blocks();
-        let source = source();
-        let text = flatten("p2p.kernel", &source, &|_| None, &options)?.text;
-        let text = match min_blocks {
-            Some(mb) => {
-                format!("#define P2P_THREADS {threads}\n#define P2P_MIN_BLOCKS {mb}\n{text}")
-            }
-            None => format!("#define P2P_THREADS {threads}\n{text}"),
+        let (text, flags): (String, &[&str]) = if D::BACKEND == Gpu::Intel {
+            (intel_source(), &["-cl-std=CL2.0"])
+        } else {
+            let options = Options::plain(backend::<D>()?);
+            let min_blocks = tune.min_blocks();
+            let source = source();
+            let flat = flatten("p2p.kernel", &source, &|_| None, &options)?.text;
+            let text = match min_blocks {
+                Some(mb) => {
+                    format!("#define P2P_THREADS {threads}\n#define P2P_MIN_BLOCKS {mb}\n{flat}")
+                }
+                None => format!("#define P2P_THREADS {threads}\n{flat}"),
+            };
+            (text, &[])
         };
-        let kernel = ctx.compile(&text, ENTRY)?;
-        let gather_kernel = ctx.compile(&text, GATHER_ENTRY)?;
-        let gather_rows_kernel = ctx.compile(&text, GATHER_ROWS_ENTRY)?;
-        let gather_rows_bf16_kernel = ctx.compile(&text, GATHER_ROWS_BF16_ENTRY)?;
-        let gather_rows_fp16_kernel = ctx.compile(&text, GATHER_ROWS_FP16_ENTRY)?;
-        let gather_rows_fp8_kernel = ctx.compile(&text, GATHER_ROWS_FP8_ENTRY)?;
-        let bf16_kernel = ctx.compile(&text, BF16_ENTRY)?;
-        let fp16_kernel = ctx.compile(&text, FP16_ENTRY)?;
-        let fp8_kernel = ctx.compile(&text, FP8_ENTRY)?;
-        let rs_kernel = ctx.compile(&text, RS_ENTRY)?;
-        let rs_bf16_kernel = ctx.compile(&text, RS_BF16_ENTRY)?;
-        let rs_fp16_kernel = ctx.compile(&text, RS_FP16_ENTRY)?;
-        let rs_fp8_kernel = ctx.compile(&text, RS_FP8_ENTRY)?;
+        let compile = |entry| {
+            if flags.is_empty() {
+                ctx.compile(&text, entry)
+            } else {
+                ctx.compile_with(&text, entry, flags)
+            }
+        };
+        let kernel = compile(ENTRY)?;
+        let gather_kernel = compile(GATHER_ENTRY)?;
+        let gather_rows_kernel = compile(GATHER_ROWS_ENTRY)?;
+        let gather_rows_bf16_kernel = compile(GATHER_ROWS_BF16_ENTRY)?;
+        let gather_rows_fp16_kernel = compile(GATHER_ROWS_FP16_ENTRY)?;
+        let gather_rows_fp8_kernel = compile(GATHER_ROWS_FP8_ENTRY)?;
+        let bf16_kernel = compile(BF16_ENTRY)?;
+        let fp16_kernel = compile(FP16_ENTRY)?;
+        let fp8_kernel = compile(FP8_ENTRY)?;
+        let rs_kernel = compile(RS_ENTRY)?;
+        let rs_bf16_kernel = compile(RS_BF16_ENTRY)?;
+        let rs_fp16_kernel = compile(RS_FP16_ENTRY)?;
+        let rs_fp8_kernel = compile(RS_FP8_ENTRY)?;
 
         let area = DeviceBuffer::alloc(ctx, area_bytes(ranks))?;
         area.zero()?;
-        let acks = vec![BASE - 1; ranks as usize];
+        let ack_stride = if D::BACKEND == Gpu::Intel { 8 } else { 1 };
+        let acks = vec![BASE - 1; ranks as usize * ack_stride];
         ctx.upload(
             area.device_ptr() + ack_offset(ranks) as u64,
             bytes_of(&acks),
@@ -375,7 +394,7 @@ where
     }
 
     /// Overrides the schedule for tests and benchmarks.
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "intel"))]
     pub fn with_schedule(mut self, schedule: Schedule) -> Self {
         self.schedule = schedule;
         self
@@ -397,7 +416,15 @@ where
         if self.broken {
             return Err(Error::Plan("an earlier p2p sum failed".into()));
         }
-        let (sched, mut grid) = pick(bytes, self.ranks, self.schedule, self.cross);
+        let (mut sched, mut grid) = pick(bytes, self.ranks, self.schedule, self.cross);
+        if D::BACKEND == Gpu::Intel
+            && self.schedule == Schedule::Auto
+            && sched == 0
+            && self.ranks >= 4
+            && self.ranks.is_power_of_two()
+        {
+            sched = 2;
+        }
         if grid > 1 {
             grid = large_grid.unwrap_or(grid);
             if self.ctx.active_lane() != 0 {
@@ -680,7 +707,7 @@ where
     }
 
     fn spent(&mut self) -> Result<Option<[f64; 2]>, tessera_run::Error> {
-        if !self.timed {
+        if !self.timed || D::BACKEND == Gpu::Intel {
             return Ok(None);
         }
         crate::read_ticks(&self.ctx, self.seq.device_ptr() + 16, &mut self.last)
@@ -705,5 +732,7 @@ pub fn open(
     boot: &mut dyn Transport,
     knobs: &Knobs,
 ) -> Result<Box<dyn Sum>, Error> {
-    persistent(gpu, Start(boot, knobs))
+    let gpu = gpu.filter(|b| b.persistent() || *b == Gpu::Intel);
+    dispatch(gpu, Start(boot, knobs))
+        .unwrap_or_else(|_| Err(Error::Plan("p2p needs a CUDA, ROCm or Intel GPU".into())))
 }

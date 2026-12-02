@@ -10,6 +10,7 @@ description = "Persistent-grid collectives and the resident whole-step decoder"
 default = []
 cuda = ["tessera-device/cuda", "tessera-gpukit/cuda"]
 rocm = ["tessera-device/rocm", "tessera-gpukit/rocm"]
+intel = ["tessera-gpukit/intel"]
 
 [dependencies]
 tessera-run-device = { workspace = true }

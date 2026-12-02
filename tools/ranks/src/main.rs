@@ -152,16 +152,16 @@ fn parse(mut given: impl Iterator<Item = String>) -> Option<Args> {
 }
 
 mod resident;
-#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[cfg(any(feature = "cuda", feature = "rocm", feature = "intel"))]
 mod stub;
 
 /// The persistent-grid stub, where a GPU backend is built in.
 fn stub(args: &Args, rounds: u32) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "intel"))]
     return stub::run(args, rounds);
-    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+    #[cfg(not(any(feature = "cuda", feature = "rocm", feature = "intel")))]
     return Err(format!(
-        "--stub {rounds} for rank {} needs a cuda or rocm build",
+        "--stub {rounds} for rank {} needs a cuda, rocm or intel build",
         args.rank
     )
     .into());
