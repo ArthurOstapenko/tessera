@@ -361,6 +361,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         | (site.mid_flags << 3);
     let seqs = *tree.fixed_kept(idx)?.first()?;
     let dynamic = tree.node(w).shape.len() > 2;
+    // Yield single-row F32 static-weight silu(conv) to conv_silu_rms_cuda.
+    if rows.most() == 1
+        && site.post == 4
+        && !dynamic
+        && io_flags == 0
+        && node.shape.len() == 2
+        && tree.node(w).shape == [width, taps]
+    {
+        return None;
+    }
     let mut reads = vec![
         Read::Node(x),
         Read::Node(w),

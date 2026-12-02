@@ -155,6 +155,11 @@ fn row1_lowering_and_guards() {
             "cf_row1_silu_bf16",
             80,
         ),
+        (
+            Case::new(2048, 4, 1, 0, None, false),
+            "cf_row1_silu_f32",
+            16,
+        ),
     ];
 
     for (case, want_entry, want_across) in qwen_cases {
@@ -183,10 +188,32 @@ fn row1_lowering_and_guards() {
         assert_eq!(cmt_across, want_across);
     }
 
-    // Multi-row batches fall back to unfused conv_rows_cuda.
+    // Multi-row batches decline row1 and lower via conv_rows_cuda.
     let g_v = build_graph(&Case::new(2048, 4, 1, 0, None, true));
     let plan2 = lower(&g_v, 0, &[(Seqs, 6), (Rows, 2)], &dev).unwrap();
-    assert!(plan2.steps.len() > 1, "rows=2 must not pick row1 rule");
+    assert_eq!(plan2.steps.len(), 1);
+    assert!(
+        plan2
+            .steps
+            .iter()
+            .all(|s| !s.kernel.name().starts_with("conv_silu")),
+        "rows=2 must not pick row1 rule"
+    );
+    assert_eq!(
+        cuda_entry(plan2.steps[0].kernel.source()),
+        "cc_rows32_bf16_s_io"
+    );
+
+    // BF16 activations at rows=1 still lower via conv_rows_cuda (_io).
+    let bf16_act = dev
+        .clone()
+        .pinned(Pins::all(BF16_FORM).activations(BF16_FORM));
+    let plan_bf16 = lower(&g_v, 0, &[(Seqs, 6), (Rows, 1)], &bf16_act).unwrap();
+    assert_eq!(plan_bf16.steps.len(), 1);
+    assert_eq!(
+        cuda_entry(plan_bf16.steps[0].kernel.source()),
+        "cc_rows32_bf16_s_io"
+    );
 
     // Non-128-aligned width declines fused RMS cleanly.
     let g_bad = build_graph(&Case::new(192, 4, 1, 64, None, true));
