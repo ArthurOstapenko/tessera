@@ -6,6 +6,7 @@ mod bounds_test;
 mod delta;
 mod gate_down;
 mod gate_mm;
+mod hc_post;
 mod norm_gate;
 mod route;
 mod shared_mlp;
