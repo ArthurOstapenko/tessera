@@ -22,7 +22,18 @@ const SMEM: usize = 4096 * 4;
 const PF_SMEM: usize = SMEM + 128;
 const PREP_SMEM: usize = SMEM + 512;
 const PREP2_SMEM: usize = 2 * SMEM + 512;
+const PREP_MX8_SMEM: usize = 1024;
+const PREP2_MX8_SMEM: usize = 1536;
 const GROUP_SMEM: usize = 2064 * 4;
+
+fn prep_smem(dual: bool, mx8: bool) -> usize {
+    match (dual, mx8) {
+        (true, true) => PREP2_MX8_SMEM,
+        (false, true) => PREP_MX8_SMEM,
+        (true, false) => PREP2_SMEM,
+        (false, false) => PREP_SMEM,
+    }
+}
 
 const PTR_XSLOT1: u32 = 8;
 const PTR_TILE_OUT: u32 = 16;
@@ -251,7 +262,7 @@ fn group_launches(g: &PickGroup, step: &Step) -> Vec<Launch> {
     work = if self.dual { 2 } else { 1 } * self.rows * self.k,
     accepts = prep_accepts,
     emits = f32_only,
-    needs = pre_needs(if self.dual { PREP2_SMEM } else { PREP_SMEM }),
+    needs = pre_needs(prep_smem(self.dual, self.mx8)),
     order = Order::PerConfig,
     source = prefill_source_with(
         prep_entry(self.dual, self.mx8, self.x_bf16),
@@ -347,7 +358,7 @@ fn prep_load(p: &PickedPrep, _: usize) -> Option<Load> {
         group: THREADS,
         trips: 1.0,
         flight: 512.0,
-        group_bytes: if p.dual { PREP2_SMEM } else { PREP_SMEM } as f64,
+        group_bytes: prep_smem(p.dual, p.mx8) as f64,
         ..Load::default()
     })
 }

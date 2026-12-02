@@ -299,9 +299,9 @@ pub(crate) fn pre_len(rows: usize, count: usize, k: usize, bm: usize) -> usize {
 
 pub(crate) fn pre_smem(bm: usize, mx8: bool) -> usize {
     match (mx8, bm) {
-        (true, 128) => 2 * 16 * 272 * 4 + 2 * 1536 * 4,
-        (true, _) => 2 * 8 * 272 * 4 + 16384,
-        (false, _) => (bm / 8) * 512 * 4 + 16384,
+        (true, 128) => 2 * 16 * 272 * 4 + 1536 * 4,
+        (true, _) => 2 * 8 * 272 * 4 + 2048 * 4,
+        (false, _) => ((bm / 8) * 512 * 4 + 2048 * 4).max(25088),
     }
 }
 
