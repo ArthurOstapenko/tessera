@@ -24,7 +24,7 @@ mod taps;
 pub mod visual;
 
 pub use guide::{Allowed, Edit, Guide, Rules};
-pub use kept::Kept;
+pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
 pub use place::{Place, open_rank, stored_device};
 pub use sample::Sampler;
@@ -255,8 +255,8 @@ pub trait Hooks {
     fn exact_tail_slack(&self) -> usize {
         usize::MAX
     }
-    /// Saves (`save`) or restores `slot`'s recurrent kept state.
-    fn copy_state(&mut self, _slot: u32, _save: bool) -> Result<bool, Error> {
+    /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
+    fn copy_state(&mut self, _slot: u32, _snap: u32, _save: bool) -> Result<bool, Error> {
         Ok(false)
     }
     /// Seeds `slot`'s PLE token history after prefix adoption.

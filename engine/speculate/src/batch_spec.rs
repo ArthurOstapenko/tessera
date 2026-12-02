@@ -35,8 +35,8 @@ use preempt::{PausedActive, PausedPrefill, ResumeState};
 pub(crate) use preempt::{notify_kept, queue_request};
 pub(crate) use wire::{RoundHost, drive_follow, drive_step};
 
-/// Prompt snapshot length and peak rows of a kept tail.
-pub(crate) type Snap = (Option<usize>, usize);
+/// Boundary checkpoints and peak rows of a kept tail.
+pub(crate) type Snap = (Vec<(usize, u32)>, usize);
 
 /// Shared target, slot pool, and prefix state for batched decoders.
 pub(crate) struct BatchCore<'a> {
@@ -133,7 +133,9 @@ impl<'a> BatchCore<'a> {
                 .spill_kv(self.kept.as_ref(), slot, &history, false);
         }
         match (&mut self.kept, exact) {
-            (Some(kept), Some((snap, peak))) => kept.finish_exact_prompt(slot, history, snap, peak),
+            (Some(kept), Some((snaps, peak))) => {
+                kept.finish_exact_snaps(slot, history, snaps, peak)
+            }
             (Some(kept), None) => kept.finish(slot, history),
             (None, _) => self.free.push(slot),
         }

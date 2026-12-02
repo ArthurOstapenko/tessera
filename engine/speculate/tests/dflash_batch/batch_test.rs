@@ -365,27 +365,32 @@ fn batch_dflash2_and_dspine() {
     }
 }
 
-/// Stateful `BatchDFlash` without PLE matches greedy and exact-tail reuse.
-#[test]
-fn stateful_exact_reuse() {
+/// Stateful target and DFlash drafter graphs without PLE.
+fn stateful_pair(seqs: u64, ctx: u64) -> (tessera_graph::Graph, tessera_graph::Graph) {
     use tessera_engine::qwen4_exp::{self, Moe};
-    use tessera_engine::{Batch, Fair};
-
     let mut cfg = qwen4_exp::Config::tiny();
     cfg.ple = None;
-    (cfg.stack.max_seqs, cfg.stack.max_context) = (4, 32);
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (seqs, ctx);
     let spec = target_spec(
         cfg.stack.vocab,
         cfg.stack.hidden,
         cfg.stack.layers,
         cfg.tied,
     );
-    let d_cfg = dflash::Config::toy(&spec, 4, 0, 4, 32);
+    let d_cfg = dflash::Config::toy(&spec, 4, 0, seqs, ctx);
     cfg.stack.taps = d_cfg.tap_layers();
-    let (t_graph, d_graph) = (
+    (
         qwen4_exp::stepper::<Moe>(&cfg),
         dflash::stepper::<Norm>(&d_cfg),
-    );
+    )
+}
+
+/// Stateful `BatchDFlash` without PLE matches greedy and exact-tail reuse.
+#[test]
+fn stateful_exact_reuse() {
+    use tessera_engine::{Batch, Fair};
+
+    let (t_graph, d_graph) = stateful_pair(4, 32);
     let (tw, dw, settings) = (
         weights(&t_graph, &mut Noise(173)),
         weights(&d_graph, &mut Noise(179)),
@@ -425,7 +430,67 @@ fn stateful_exact_reuse() {
         assert_eq!(ids1[0], plain_one(&base, 4));
         assert_eq!(ids2[0], plain_one(&longer, 4));
         assert_eq!(ids2[1], plain_one(&diverged, 4));
+
+        // Multi-chunk prefill saves rolling boundaries preserved across queries.
+        let doc: Vec<u32> = (0..13).map(|i| (i % 7) + 1).collect();
+        let q1 = [&doc[..], &[4, 5]].concat();
+        let q2 = [&doc[..], &[6, 7]].concat();
+        let q3 = [&doc[..], &[8, 2]].concat();
+        let q4 = [&doc[..7], &[9, 8, 7]].concat();
+        let (r1, k1) = run_reuse_seq(&mut batch, &[(&q1, 4)]);
+        let (r2, k2) = run_reuse_seq(&mut batch, &[(&q2, 4)]);
+        let (r3, k3) = run_reuse_seq(&mut batch, &[(&q3, 4)]);
+        let (r4, k4) = run_reuse_seq(&mut batch, &[(&q4, 4)]);
+        assert_eq!((k1[0], k2[0], k3[0], k4[0]), (0, 12, 12, 6));
+        assert_eq!(r1[0], plain_one(&q1, 4));
+        assert_eq!(r2[0], plain_one(&q2, 4));
+        assert_eq!(r3[0], plain_one(&q3, 4));
+        assert_eq!(r4[0], plain_one(&q4, 4));
     }
+}
+
+/// Sampled stateful `BatchDFlash` preserves the 64-token tail split.
+#[test]
+fn sampled_tail_split() {
+    use tessera_engine::Sampling;
+
+    let (t_graph, d_graph) = stateful_pair(2, 600);
+    let (tw, dw, settings) = (
+        weights(&t_graph, &mut Noise(181)),
+        weights(&d_graph, &mut Noise(191)),
+        host_settings(),
+    );
+    let mut te = open_engine(&t_graph, &tw, 600, &paged_recipe(false), &settings);
+    let mut dr = open_drafter(&d_graph, &dw, 600, 4, 0, &settings);
+    let mut batch = BatchDFlash::new(&mut te, &mut dr)
+        .unwrap()
+        .with_prefill_chunk(512);
+    batch.reuse();
+    let run_sampled = |b: &mut BatchDFlash<'_>, toks: &[u32]| -> usize {
+        let mut r = req(toks, 2);
+        r.sampling = Sampling {
+            temperature: 0.8,
+            seed: Some(11),
+            ..Sampling::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        b.submit(r, Box::new(move |ev| tx.send(ev).is_ok()));
+        while b.step().unwrap() {}
+        rx.try_iter()
+            .find_map(|ev| match ev {
+                tessera_engine::Event::Kept(k) => Some(k),
+                _ => None,
+            })
+            .unwrap_or(0)
+    };
+    let base: Vec<u32> = (0..520).map(|i| ((i % 7) + 1) as u32).collect();
+    let mut q2 = base.clone();
+    q2[480] = 9;
+    let mut q3 = base.clone();
+    q3[470] = 10;
+    assert_eq!(run_sampled(&mut batch, &base), 0);
+    assert_eq!(run_sampled(&mut batch, &q2), 456);
+    assert_eq!(run_sampled(&mut batch, &q3), 456);
 }
 
 #[test]

@@ -116,7 +116,7 @@ pub(crate) struct Runner<D: Device> {
     /// Pinned host staging and `TIER_HOST` KV pool.
     kv: KvMem<D>,
     /// Per-slot device snapshots of recurrent kept state.
-    state_snaps: Vec<Option<DeviceBuffer<D>>>,
+    state_snaps: Vec<[Option<DeviceBuffer<D>>; tessera_run::run::STATE_SNAPS]>,
     /// The ROCm token sampler, opened on the first sampled step.
     sampler: Option<tessera_gpukit::sample::RocmSampler<D>>,
     /// Per-runner recipe knobs for runtime execution policies.
@@ -926,24 +926,35 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             .map_or(Ok(false), |h| h.copy(held, plan, kind, p))
     }
 
-    fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
+    fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
+        let s_idx = snap as usize;
+        if s_idx >= tessera_run::run::STATE_SNAPS {
+            return Ok(false);
+        }
         self.check_ready()?;
         let (slices, total) = tessera_run::run::recurrent_slices(&self.base.plan, slot);
         if total == 0 {
             return Ok(true);
         }
         let idx = slot as usize;
-        if self.state_snaps.len() <= idx {
-            self.state_snaps.resize_with(idx + 1, || None);
-        }
-        if save
-            && self.state_snaps[idx]
+        if save {
+            if self.state_snaps.len() <= idx {
+                self.state_snaps
+                    .resize_with(idx + 1, || std::array::from_fn(|_| None));
+            }
+            if self.state_snaps[idx][s_idx]
                 .as_ref()
                 .is_none_or(|b| b.size() != total)
-        {
-            self.state_snaps[idx] = Some(DeviceBuffer::alloc(self.ctx, total)?);
+            {
+                self.state_snaps[idx][s_idx] = Some(DeviceBuffer::alloc(self.ctx, total)?);
+            }
         }
-        let Some(buf) = self.state_snaps[idx].as_ref().filter(|b| b.size() == total) else {
+        let Some(buf) = self
+            .state_snaps
+            .get(idx)
+            .and_then(|v| v[s_idx].as_ref())
+            .filter(|b| b.size() == total)
+        else {
             return Ok(false);
         };
         let (snap_base, mut at) = (buf.device_ptr(), 0usize);

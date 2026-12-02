@@ -1,7 +1,8 @@
 //! Knobs the scheduler reads each step, scoped by decoding answers.
 
 use super::{Batch, Seq};
-use crate::Engine;
+use crate::{Engine, Error, Row};
+use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT};
 use tessera_lower::module::Target;
 
 tessera_lower::knob_table! {
@@ -89,5 +90,87 @@ impl Batch<'_> {
     pub(super) fn grow_percent(&self) -> usize {
         let target = self.engine.target(self.decoding());
         KvKnobs::at(&self.engine.device.knobs, target).grow_percent()
+    }
+
+    /// Trims near-end prompt rows so a checkpoint lands before `prompt_len`.
+    pub(super) fn split_exact_tail(&self, rows: &mut Vec<Row>) {
+        if !self.exact_reuse() {
+            return;
+        }
+        for seq in &self.active {
+            if seq.prompt_len < EXACT_SPLIT_MIN_PROMPT {
+                continue;
+            }
+            let target = seq.prompt_len - EXACT_TAIL_SPLIT;
+            if seq.fed >= target {
+                continue;
+            }
+            let mine = rows.iter().filter(|r| r.slot == seq.slot).count();
+            let over = (seq.fed + mine).saturating_sub(target);
+            if over > 0 {
+                let mut drop = over;
+                let mut i = rows.len();
+                while i > 0 && drop > 0 {
+                    i -= 1;
+                    if rows[i].slot == seq.slot {
+                        rows.remove(i);
+                        drop -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Saves a recurrent checkpoint for `active[idx]` at its current `fed`.
+    pub(super) fn save_seq_snap(&mut self, idx: usize) -> Result<(), Error> {
+        if !self.exact_reuse() {
+            return Ok(());
+        }
+        let (slot, fed, prompt_len) = {
+            let s = &self.active[idx];
+            (s.slot, s.fed, s.prompt_len)
+        };
+        if fed == 0 || fed > prompt_len {
+            return Ok(());
+        }
+        let id = self.active[idx].snaps.pick_id(fed, prompt_len);
+        if self.engine.copy_state(slot, id, true)? {
+            self.active[idx].snaps.record(fed, id);
+        }
+        Ok(())
+    }
+
+    /// Releases `slot`, dropping exact state on visual cuts.
+    pub(super) fn release_slot(
+        &mut self,
+        slot: u32,
+        mut history: Vec<u32>,
+        mut snaps: Vec<(usize, u32)>,
+        written: usize,
+    ) {
+        self.engine.set_slot_visual(slot, None);
+        let exact = self.exact_reuse();
+        if exact && history.len() < written {
+            history.clear();
+            snaps.clear();
+        }
+        if !self.engine.stateful() {
+            self.engine
+                .spill_kv(self.kept.as_ref(), slot, &history, true);
+        }
+        match &mut self.kept {
+            Some(kept) if exact => {
+                kept.finish_exact_snaps(slot, history, snaps, written);
+            }
+            Some(kept) => {
+                let kept_hist = if self.engine.stateful() {
+                    Vec::new()
+                } else {
+                    history
+                };
+                kept.finish(slot, kept_hist);
+            }
+            None => self.free.push(slot),
+        }
     }
 }

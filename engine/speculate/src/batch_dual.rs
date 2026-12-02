@@ -11,7 +11,9 @@ use crate::speculate::{Drafter, TapJob};
 use std::collections::VecDeque;
 use tessera_engine_hooks::Kept;
 use tessera_engine_hooks::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
-use tessera_engine_hooks::{Error, Head, Hooks, Row, TapsBuf, TapsIn, VerifyOut};
+use tessera_engine_hooks::{
+    EXACT_SPLIT_MIN_PROMPT, Error, Head, Hooks, Row, TapsBuf, TapsIn, VerifyOut,
+};
 use tessera_lower::Wants;
 
 mod dflash;
@@ -668,6 +670,7 @@ pub(crate) struct PackedSlice<P> {
 pub(crate) fn pack_prefill<P>(
     prefilling: &mut VecDeque<P>,
     mut budget: usize,
+    tail_split: usize,
     info: impl Fn(&P) -> (u32, usize, usize, bool),
     tokens: impl Fn(&P) -> &[u32],
 ) -> (Vec<Row>, Vec<PackedSlice<P>>) {
@@ -684,7 +687,11 @@ pub(crate) fn pack_prefill<P>(
             break;
         };
         let (slot, pos0, n, greedy) = info(&seq);
-        let len = prefill_len(n, pos0, budget, greedy);
+        let mut len = prefill_len(n, pos0, budget, greedy);
+        let target = n.saturating_sub(tail_split);
+        if tail_split > 0 && n >= EXACT_SPLIT_MIN_PROMPT && pos0 < target && pos0 + len > target {
+            len = target - pos0;
+        }
         let off = rows.len();
         span(
             &mut rows,

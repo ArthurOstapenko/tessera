@@ -1,7 +1,7 @@
 //! Many answers in flight, one step feeding them all.
 
 use crate::guide::{Edit, settle};
-use crate::kept::{Kept, Totals};
+use crate::kept::{ExactAdopt, Kept, SnapTrack, Totals};
 use crate::lanes::Lanes;
 use crate::ranks::ParkedProfile;
 use crate::sample::{Sampler, Target, Weights, accept, take};
@@ -35,8 +35,8 @@ pub struct Seq {
     fed: usize,
     /// Prompt length in tokens, before any generated tokens.
     prompt_len: usize,
-    /// Prompt length where recurrent state was saved, if any.
-    prompt_snap: Option<usize>,
+    /// Saved recurrent state checkpoints for this slot.
+    snaps: SnapTrack,
     /// The tokens of the fed rows.
     history: Vec<u32>,
     /// Tokens to feed: the prompt, then picked and forced tokens.
@@ -209,10 +209,13 @@ impl Engine {
         self.stateful
     }
 
-    /// Saves (`save`) or restores `slot`'s recurrent kept state.
-    pub fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
+    /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
+    pub fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
+        if (snap as usize) >= tessera_run::run::STATE_SNAPS {
+            return Ok(false);
+        }
         self.ensure_kept_plan()?;
-        Ok(self.runner.copy_state(slot, save)?)
+        Ok(self.runner.copy_state(slot, snap, save)?)
     }
 
     /// Seeds `slot`'s PLE token history with an adopted `prefix`.
@@ -539,7 +542,7 @@ impl<'a> Batch<'a> {
     }
 
     /// Slot, kept rows, limit and snapshot restore for next answer.
-    fn place(&mut self) -> Option<(u32, usize, usize, bool)> {
+    fn place(&mut self) -> Option<(ExactAdopt, usize)> {
         let front_len = self.waiting.front()?.0.tokens.len();
         if let Some(need) = self
             .kept
@@ -557,25 +560,27 @@ impl<'a> Batch<'a> {
         } else {
             fed.unwrap_or(request.tokens.len() - 1)
         };
-        let (slot, skip, restored) = match &mut self.kept {
+        let adopt = match &mut self.kept {
             Some(kept) if exact => kept.admit_exact_snap(&request.tokens, limit)?,
             Some(kept) => kept
                 .admit(&request.tokens, limit)
-                .map(|(s, k)| (s, k, false))?,
-            None => (self.free.pop()?, 0, false),
+                .map(|(s, k)| ExactAdopt::plain(s, k))?,
+            None => ExactAdopt::plain(self.free.pop()?, 0),
         };
-        Some((slot, skip, limit, restored))
+        Some((adopt, limit))
     }
 
     /// Restores `slot` state and pages, then seeds its PLE history.
     fn adopt(
         &mut self,
         slot: u32,
-        restored: bool,
+        restored: Option<u32>,
         tokens: &[u32],
         skip: usize,
     ) -> Result<usize, Error> {
-        if restored && !self.engine.copy_state(slot, false)? {
+        if let Some(id) = restored
+            && !self.engine.copy_state(slot, id, false)?
+        {
             return Err(Error::RowPlace);
         }
         let skip = self.restore_disk(slot, tokens, skip)?;
@@ -613,37 +618,39 @@ impl<'a> Batch<'a> {
             };
             let placed = match &mut self.kept {
                 Some(kept) if exact => kept.admit_exact_snap(&tokens, limit),
-                Some(kept) => kept.admit(&tokens, limit).map(|(s, k)| (s, k, false)),
-                None => self.free.pop().map(|slot| (slot, 0, false)),
+                Some(kept) => kept
+                    .admit(&tokens, limit)
+                    .map(|(s, k)| ExactAdopt::plain(s, k)),
+                None => self.free.pop().map(|s| ExactAdopt::plain(s, 0)),
             };
-            let Some((slot, skip, restored)) = placed else {
+            let Some(ad) = placed else {
                 return Ok(());
             };
-            let skip = self.adopt(slot, restored, &tokens[..limit], skip)?;
+            let skip = self.adopt(ad.slot, ad.restored, &tokens[..limit], ad.skip)?;
             let mut seq = self.paused.pop_front().expect("a paused answer");
-            seq.slot = slot;
-            seq.prompt_snap = None;
+            seq.slot = ad.slot;
+            seq.snaps = SnapTrack::adopted(ad.snaps, ad.restored);
             seq.history = tokens[..skip].to_vec();
             seq.pending = tokens[skip..].iter().copied().collect();
             seq.fed = skip;
             self.engine
-                .set_slot_visual(slot, seq.request.visual.clone());
+                .set_slot_visual(ad.slot, seq.request.visual.clone());
             self.active.push(seq);
         }
         if self.closed {
             return Ok(());
         }
-        while let Some((slot, skip, limit, restored)) = self.place() {
+        while let Some((ad, limit)) = self.place() {
             let (request, sink) = self.waiting.pop_front().expect("a waiting answer");
-            let skip = self.adopt(slot, restored, &request.tokens[..limit], skip)?;
+            let skip = self.adopt(ad.slot, ad.restored, &request.tokens[..limit], ad.skip)?;
             PROMPT.add(request.tokens.len() as u64);
             let sampler = Sampler::new(request.sampling);
             let mut seq = Seq {
-                slot,
+                slot: ad.slot,
                 pending: request.tokens[skip..].iter().copied().collect(),
                 history: request.tokens[..skip].to_vec(),
                 prompt_len: request.tokens.len(),
-                prompt_snap: None,
+                snaps: SnapTrack::adopted(ad.snaps, ad.restored),
                 request,
                 sink,
                 fed: skip,
@@ -653,7 +660,7 @@ impl<'a> Batch<'a> {
                 sampler,
             };
             self.engine
-                .set_slot_visual(slot, seq.request.visual.clone());
+                .set_slot_visual(ad.slot, seq.request.visual.clone());
             if skip > 0 {
                 (seq.sink)(Event::Kept(skip));
             }
@@ -773,48 +780,26 @@ impl<'a> Batch<'a> {
         true
     }
 
-    fn release_slot(&mut self, slot: u32, history: Vec<u32>, prompt_snap: Option<usize>) {
-        self.engine.set_slot_visual(slot, None);
-        if !self.engine.stateful() {
-            self.engine
-                .spill_kv(self.kept.as_ref(), slot, &history, true);
-        }
-        let exact = self.exact_reuse();
-        match &mut self.kept {
-            Some(kept) if exact => {
-                let written = history.len();
-                kept.finish_exact_prompt(slot, history, prompt_snap, written);
-            }
-            Some(kept) => {
-                let kept_hist = if self.engine.stateful() {
-                    Vec::new()
-                } else {
-                    history
-                };
-                kept.finish(slot, kept_hist);
-            }
-            None => self.free.push(slot),
-        }
-    }
-
     /// Queues an answer to feed again from its first token.
     fn pause(&mut self, mut seq: Seq) {
         let mut all = std::mem::take(&mut seq.history);
-        let cut = visual_cut(seq.request.visual.as_ref(), all.len());
+        let written = all.len();
+        let cut = visual_cut(seq.request.visual.as_ref(), written);
         let kept_tokens = all[..cut].to_vec();
         all.extend(seq.pending.drain(..));
-        self.release_slot(seq.slot, kept_tokens, seq.prompt_snap);
+        let snaps = std::mem::take(&mut seq.snaps).into_snaps();
+        self.release_slot(seq.slot, kept_tokens, snaps, written);
         seq.pending = all.into();
         seq.fed = 0;
-        seq.prompt_snap = None;
         self.paused.push_front(seq);
     }
 
     /// Frees an answer's slot, or keeps its rows.
     fn retire(&mut self, mut seq: Seq) {
-        let cut = visual_cut(seq.request.visual.as_ref(), seq.history.len());
+        let written = seq.history.len();
+        let cut = visual_cut(seq.request.visual.as_ref(), written);
         seq.history.truncate(cut);
-        self.release_slot(seq.slot, seq.history, seq.prompt_snap);
+        self.release_slot(seq.slot, seq.history, seq.snaps.into_snaps(), written);
         self.maybe_shrink_kv_pool();
     }
 
@@ -870,7 +855,8 @@ impl<'a> Batch<'a> {
         self.fit();
         let (budget, mixed) = self.rows();
         let rows = loop {
-            let rows = self.policy.pick(&self.active, mixed);
+            let mut rows = self.policy.pick(&self.active, mixed);
+            self.split_exact_tail(&mut rows);
             if rows.is_empty() {
                 return Ok(read);
             }
@@ -915,6 +901,7 @@ impl<'a> Batch<'a> {
                 }
                 let n = rows.iter().filter(|r| r.slot == seq.slot).count();
                 seq.advance(n, Target::Ids(&[]));
+                self.save_seq_snap(at)?;
             }
             return Ok(true);
         }
@@ -960,19 +947,15 @@ impl<'a> Batch<'a> {
             match mine {
                 None => i += 1,
                 Some(k) => {
-                    let seq = &self.active[i];
-                    let at_prompt = self.exact_reuse()
-                        && seq.prompt_snap.is_none()
-                        && seq.fed + n == seq.prompt_len
-                        && seq.pending.len() == n;
+                    let at_prefill = self.active[i].fed + n <= self.active[i].prompt_len;
                     match self.active[i].advance(n, picked.target(k)) {
                         Some(reason) => {
                             (self.active[i].sink)(Event::Done(reason));
                             self.finish(i);
                         }
                         None => {
-                            if at_prompt && self.engine.copy_state(slot, true)? {
-                                self.active[i].prompt_snap = Some(self.active[i].prompt_len);
+                            if at_prefill {
+                                self.save_seq_snap(i)?;
                             }
                             i += 1;
                         }

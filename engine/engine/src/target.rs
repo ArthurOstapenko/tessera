@@ -523,8 +523,8 @@ impl Hooks for Engine {
         self.ring_slack
     }
 
-    fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
-        Engine::copy_state(self, slot, save)
+    fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
+        Engine::copy_state(self, slot, snap, save)
     }
 
     fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {

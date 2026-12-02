@@ -48,8 +48,11 @@ pub struct Base {
     /// Where kernel compiles report while a plan builds.
     pub building: Progress,
     /// Per-slot host snapshots of recurrent kept state.
-    pub state_snaps: Vec<Vec<u8>>,
+    pub state_snaps: Vec<[Vec<u8>; STATE_SNAPS]>,
 }
+
+/// Fixed per-slot recurrent state snapshot capacity (`0..STATE_SNAPS`).
+pub const STATE_SNAPS: usize = 4;
 
 /// Byte slices of `slot`'s recurrent kept buffers and total bytes.
 pub fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, usize) {
@@ -361,8 +364,12 @@ pub trait Run {
         Ok(None)
     }
 
-    /// Saves (`save`) or restores `slot`'s recurrent kept state.
-    fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
+    /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
+    fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
+        let s_idx = snap as usize;
+        if s_idx >= STATE_SNAPS {
+            return Ok(false);
+        }
         self.check_ready()?;
         let (slices, total) = recurrent_slices(self.plan(), slot);
         if total == 0 {
@@ -377,15 +384,16 @@ pub trait Run {
             }
             let snaps = &mut self.base_mut().state_snaps;
             if snaps.len() <= idx {
-                snaps.resize_with(idx + 1, Vec::new);
+                snaps.resize_with(idx + 1, Default::default);
             }
-            snaps[idx] = buf;
+            snaps[idx][s_idx] = buf;
             return Ok(true);
         }
         let Some(buf) = self
             .base()
             .state_snaps
             .get(idx)
+            .map(|v| &v[s_idx])
             .filter(|b| b.len() == total)
             .cloned()
         else {
