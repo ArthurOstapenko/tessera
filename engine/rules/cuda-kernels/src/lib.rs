@@ -6,6 +6,7 @@ mod bounds_test;
 mod delta;
 mod gate_down;
 mod gate_mm;
+mod hc_mix;
 mod hc_post;
 mod mhc;
 mod mm_bf16_narrow;
