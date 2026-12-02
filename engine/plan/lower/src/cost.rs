@@ -280,6 +280,27 @@ impl Device {
         self.changed()
     }
 
+    /// Active lowering recipe captured by this device.
+    pub fn recipe(&self) -> Recipe {
+        Recipe {
+            pins: self.pins.clone(),
+            sums: Default::default(),
+            compute: self.compute,
+            dtype: Vec::new(),
+            shape: self.knobs.clone(),
+            favor: self.favor.clone(),
+            require_favored: self.require_favored,
+            barred: self.barred.clone(),
+            scoped: self.scoped.clone(),
+            launch: Default::default(),
+            kept: self.kept,
+            kept_rows: self.kept_rows,
+            index_rows: self.index_rows,
+            rules: self.made.clone(),
+            config: self.config.clone(),
+        }
+    }
+
     /// The same device, allocating `rows` physical paged KV rows.
     pub fn with_kept_alloc(mut self, rows: Option<usize>) -> Self {
         self.kept_alloc_rows = rows;

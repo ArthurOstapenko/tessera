@@ -601,7 +601,11 @@ impl Engine {
         let (r, n) = (self.runner.plan().rank, self.runner.plan().ranks);
         let meta = self.runner.kept_page_meta(page).ok_or(Error::RowPlace)?;
         let d = DiskKv::open_config(cfg, r, n, page, &meta).ok_or(Error::RowPlace)?;
-        self.disk = Some(d.map_err(Error::Store)?);
+        let mut d = d.map_err(Error::Store)?;
+        let mut recipe = self.device.recipe();
+        recipe.sums = self.sums.clone();
+        d.reseed(crate::recipe_key::recipe_words(&recipe, &self.graph).as_deref());
+        self.disk = Some(d);
         Ok(())
     }
 

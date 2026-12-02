@@ -25,6 +25,7 @@ mod probe;
 mod ranks;
 #[cfg(test)]
 mod ranks_test;
+mod recipe_key;
 mod retune;
 #[cfg(test)]
 mod retune_test;
@@ -137,6 +138,8 @@ pub struct Engine {
     used_attn: bool,
     runner: Box<dyn Run>,
     device: Device,
+    /// Cross-rank sum wire overrides applied when sharded.
+    sums: tessera_lower::Wires,
     plans: Cache,
     context: usize,
     /// Kept-row lanes the graph declares.
@@ -322,6 +325,7 @@ impl Engine {
             graph = tessera_graph::trim(&graph, at)?;
         }
         let mut device = Device::guess(settings).with(recipe);
+        let sums = place.map(|_| recipe.sums.clone()).unwrap_or_default();
         if let Some(place) = place {
             graph = place.split(&graph, (&recipe.pins, &recipe.sums))?;
             device = place.device(device);
@@ -389,6 +393,7 @@ impl Engine {
             used_attn,
             runner,
             device,
+            sums,
             plans,
             context,
             slots,
