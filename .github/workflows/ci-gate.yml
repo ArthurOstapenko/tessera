@@ -1,8 +1,8 @@
 name: CI gate
 
-# Runs PR metadata checks and evaluates completed CI runs from main's
-# trusted context. Posts the stickler comment, review labels, and the
-# required `success` check run for both org and fork pull requests.
+# Runs PR metadata checks on pull_request_target and posts stickler PR
+# comments and size-review labels on workflow_run from main's trusted
+# context, covering both org and fork pull requests.
 on:
   workflow_run:
     workflows: [CI]
@@ -12,19 +12,16 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: CI workflow run ID to evaluate
+        description: CI workflow run ID to report
         required: true
         type: string
 
 permissions:
-  actions: read
-  checks: write
+  actions: write
   contents: read
   issues: write
   pull-requests: write
 
-# Serialize runs for the same commit so pull_request_target and
-# workflow_run do not race when updating the success check run.
 concurrency:
   group: ci-gate-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.run_id }}
   cancel-in-progress: false
@@ -35,9 +32,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'workflow_run' &&
-        (github.event.workflow_run.event == 'pull_request' ||
-         github.event.workflow_run.event == 'merge_group' ||
-         github.event.workflow_run.event == 'push')) ||
+        github.event.workflow_run.event == 'pull_request') ||
       (github.event_name == 'pull_request_target' &&
         github.event.pull_request.draft != true &&
         (github.event.action != 'labeled' || startsWith(github.event.label.name, 'held-')))
@@ -51,7 +46,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_RUN_ID: ${{ inputs.run_id }}
           WR_ID: ${{ github.event.workflow_run.id }}
-          WR_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           WR_EVENT: ${{ github.event.workflow_run.event }}
           WR_SHA: ${{ github.event.workflow_run.head_sha }}
           WR_HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
@@ -73,7 +67,7 @@ jobs:
           pattern: checks-*
           path: ${{ runner.temp }}/checks
           merge-multiple: true
-      - if: steps.meta.outputs.ci_run_id != '' && steps.meta.outputs.ci_event == 'pull_request' && steps.meta.outputs.pr != ''
+      - if: steps.meta.outputs.post_comment == 'true'
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
@@ -84,15 +78,10 @@ jobs:
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
-          GATE_RUN_ID: ${{ github.run_id }}
           PR_NUMBER: ${{ steps.meta.outputs.pr }}
           PR_ACTION: ${{ steps.meta.outputs.pr_action }}
           POST_COMMENT: ${{ steps.meta.outputs.post_comment }}
-          CI_RUN_ID: ${{ steps.meta.outputs.ci_run_id }}
-          CI_RUN_ATTEMPT: ${{ steps.meta.outputs.ci_attempt }}
-          CI_EVENT: ${{ steps.meta.outputs.ci_event }}
           CI_SHA: ${{ steps.meta.outputs.sha }}
           CHECKS_DIR: ${{ runner.temp }}/checks
           REVIEW_FILE: ${{ runner.temp }}/review/review.txt
-          CHECK_NAME: success
         run: tools/scripts/ci-gate.sh

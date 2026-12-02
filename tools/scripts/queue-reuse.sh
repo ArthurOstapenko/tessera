@@ -10,7 +10,7 @@ head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq .head.sha 2>/dev/null) |
 reuse=false
 if [ -n "$pr" ] && [ -n "$head" ] && git fetch -q origin "$head" 2>/dev/null &&
     [ "$(git rev-parse "HEAD^{tree}")" = "$(git rev-parse "$head^{tree}")" ]; then
-    # ci-gate.yml posts the latest success check run atomically.
+    # ci-gate.yml reruns only the success job on label or metadata changes.
     reuse=$(tools/scripts/check-passed.sh "$head" success)
 fi
 echo "pull request: ${pr:-none}, head: ${head:-none}, reuse: $reuse" >&2

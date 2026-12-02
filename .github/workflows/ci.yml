@@ -129,6 +129,8 @@ jobs:
     permissions:
       contents: read
       actions: write
+    outputs:
+      review: ${{ steps.stickler.outputs.review }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -398,3 +400,58 @@ jobs:
       - run: cargo nextest run -p tessera-models --test kernels_test --profile ci --no-capture
       - if: failure() && github.event_name == 'merge_group'
         uses: ./.github/actions/cancel-on-failure
+
+  success:
+    # The one check to require: every job above passed or was skipped
+    # by `changes`, and no human step is pending. Skipped on a draft.
+    if: always() && github.event.pull_request.draft != true
+    needs: [changes, commits, fmt, stickler, linux, queue, features, grammar, macos, arm64, similarity, platforms]
+    # An orble runner, so success does not wait for one of the hosted
+    # runners that the build jobs fill. A fork's code runs on a hosted
+    # runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
+    steps:
+      - uses: actions/checkout@v4
+      # Skips come only from `changes`, so it must pass itself. A job
+      # left without a hosted runner counts as skipped, so a runner
+      # outage does not remove a merge queue entry. On main a newer push
+      # cancels the run, so a cancel there is not a failure.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGES: ${{ needs.changes.result }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          echo "changes: $CHANGES, job results: $RESULTS"
+          for r in $RESULTS; do
+            case "$r" in
+            success | skipped) ;;
+            # A needed job left without a runner can show as abandoned.
+            cancelled | abandoned) cancelled=1 ;;
+            *) exit 1 ;;
+            esac
+          done
+          if [ -n "$cancelled" ] && [ "$EVENT" = push ]; then
+            echo "Jobs were cancelled on main, usually by a newer push."
+            exit 0
+          fi
+          [ "$CHANGES" = success ] || exit 1
+          [ -z "$cancelled" ] || tools/scripts/runner-missing.sh
+      # Title, body, protected files and fork settings: see ci-gate.yml.
+      - if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REVIEW: ${{ needs.stickler.outputs.review }}
+        run: tools/scripts/pr-gate.sh
+      - if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: tools/scripts/pr-checks-ran.sh
+      # Shows the cause of a failed job here, as a cancelled merge group
+      # hides it.
+      - if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/scripts/run-failures.sh
