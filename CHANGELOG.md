@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.4.20](https://github.com/kindlingai/tessera/compare/v0.4.19...v0.4.20) (2026-12-02)
+
+
+### Features
+
+* **bundle:** support DF2P packed DFlash drafters and auto-discovery ([#1255](https://github.com/kindlingai/tessera/issues/1255)) ([7a48a13](https://github.com/kindlingai/tessera/commit/7a48a1394300e5b4623658f5dbb48eda62994b81))
+* **glm53-moe:** expose decode/prefill/router knobs and fix FINISH_BOUNDS ([#1518](https://github.com/kindlingai/tessera/issues/1518)) ([6754033](https://github.com/kindlingai/tessera/commit/6754033cf83e574a204bc19e35947082f815c016))
+* **shard:** support ragged tensor-parallel splits for non-divisible rank counts ([#1573](https://github.com/kindlingai/tessera/issues/1573)) ([f6dbaf3](https://github.com/kindlingai/tessera/commit/f6dbaf38c7a5c64650735717b4a88f3b93c1e34d))
+* **tune:** all-rank prepare/commit/rollback for TP /tune/apply ([#1490](https://github.com/kindlingai/tessera/issues/1490)) ([2f44b60](https://github.com/kindlingai/tessera/commit/2f44b60cfdbb063729c615239b9951feccd5cf1c))
+
+
+### Bug Fixes
+
+* **recipe:** fetch ple and drafter files for exlr8 hub snapshots ([#1583](https://github.com/kindlingai/tessera/issues/1583)) ([a7ac879](https://github.com/kindlingai/tessera/commit/a7ac879945d730721add5d23f812d797e5df6143))
+* **speculate:** consume device taps before headless MTP unembed replans target ([#1577](https://github.com/kindlingai/tessera/issues/1577)) ([70479a5](https://github.com/kindlingai/tessera/commit/70479a57f8f7bf594ede9f4d6fccc77b6cceae80))
+
+
+### Performance
+
+* **bundle:** forward mixed_widths through Inkling2Offer ([#1536](https://github.com/kindlingai/tessera/issues/1536)) ([dffc23c](https://github.com/kindlingai/tessera/commit/dffc23cecd9e69b53fcb2d75a48015cf3eb3dd41))
+* **cuda-rocm-attention:** optimize cuda_flash_sunk_256_fp8 with BK=64, Q-in-regs, and BF16 I/O ([#1451](https://github.com/kindlingai/tessera/issues/1451)) ([7cf76a5](https://github.com/kindlingai/tessera/commit/7cf76a5781eb4fe4f673d8718d8b3b80722ea41a))
+* **cuda-rocm-trellis:** add split_k, evict, and pf_min_blocks knobs to picked_trellis ([#1549](https://github.com/kindlingai/tessera/issues/1549)) ([7120f29](https://github.com/kindlingai/tessera/commit/7120f29e5dafe047d732d45ff3a57abd358f4125))
+* **device-linear:** support k % 256 in fast_gemv_int4_g32 and Repack::int4_g32 ([#1575](https://github.com/kindlingai/tessera/issues/1575)) ([2036de1](https://github.com/kindlingai/tessera/commit/2036de11c6b05255d3b5555e1a001a2874372517))
+* **engine:** reuse persistent PLE reader pool and advise random I/O ([#1578](https://github.com/kindlingai/tessera/issues/1578)) ([2d163a7](https://github.com/kindlingai/tessera/commit/2d163a7cdf51a6087a809bb0e6e8190b856aae18))
+* **rocm:** eliminate flash_sunk_rocm VGPR spills and fuse K/V staging ([#1218](https://github.com/kindlingai/tessera/issues/1218)) ([65be0b7](https://github.com/kindlingai/tessera/commit/65be0b72057271f5105275f84159e46c01248df6))
+
 ## [0.4.19](https://github.com/kindlingai/tessera/compare/v0.4.18...v0.4.19) (2026-12-01)
 
 
