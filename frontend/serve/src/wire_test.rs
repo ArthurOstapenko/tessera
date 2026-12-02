@@ -67,7 +67,7 @@ fn tool_wire_checks() {
     assert_eq!(json(&slot, "/v1/chat/completions", Some(none_body)).0, 200);
     let history = json!({"messages": [
         {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": null, "tool_calls": [
+        {"role": "assistant", "content": null, "reasoning": "a", "reasoning_content": "a", "tool_calls": [
             {"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{\"x\":1}"}}
         ]},
         {"role": "tool", "tool_call_id": "c1", "name": "ping", "content": "ok"}

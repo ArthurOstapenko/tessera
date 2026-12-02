@@ -396,8 +396,8 @@ pub(crate) struct Said {
     role: String,
     #[serde(default)]
     content: Option<Content>,
-    #[serde(rename = "reasoning", alias = "reasoning_content")]
     reasoning: Option<String>,
+    reasoning_content: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<WireToolCall>>,
     #[serde(default)]
@@ -434,7 +434,7 @@ impl Said {
                 role: self.role,
                 content,
                 parts,
-                reasoning: self.reasoning,
+                reasoning: self.reasoning_content.or(self.reasoning),
                 tool_calls,
                 tool_call_id: self.tool_call_id,
                 name: self.name,
