@@ -25,12 +25,9 @@ use tessera_engine_hooks::{
 fn admit_snap(kept: &mut Kept, exact: bool, tokens: &[u32], limit: usize) -> Option<ExactAdopt> {
     match exact {
         true => kept.admit_exact_snap(tokens, limit),
-        false => kept.admit(tokens, limit).map(|(slot, skip)| ExactAdopt {
-            slot,
-            skip,
-            restored: None,
-            snaps: Vec::new(),
-        }),
+        false => kept
+            .admit(tokens, limit)
+            .map(|(slot, skip)| ExactAdopt::plain(slot, skip)),
     }
 }
 
@@ -239,8 +236,14 @@ impl<'a> BatchDFlash<'a> {
                     .unwrap_or_else(|| ExactAdopt::plain(item.slot, 0))
             };
             let (skip, restored, inherited) = (adopt.skip, adopt.restored, adopt.snaps);
+            if skip == 0 || adopt.source_slot != item.slot {
+                self.core.target.clear_state_snaps(item.slot);
+            }
             if let Some(snap_id) = restored
-                && !self.core.target.copy_state(item.slot, snap_id, false)?
+                && !self
+                    .core
+                    .target
+                    .restore_state(item.slot, adopt.source_slot, snap_id)?
             {
                 return Err(Error::RowPlace);
             }

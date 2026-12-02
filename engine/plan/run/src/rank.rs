@@ -638,6 +638,16 @@ impl<T: Transport> Run for Rank<T> {
         self.runner.run_mut().copy_state(slot, snap, save)
     }
 
+    fn restore_state(&mut self, dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error> {
+        self.runner
+            .run_mut()
+            .restore_state(dst_slot, src_slot, snap)
+    }
+
+    fn clear_state_snaps(&mut self, slot: u32) {
+        self.runner.run_mut().clear_state_snaps(slot)
+    }
+
     /// Runs these steps. Sums wait for every rank.
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
         self.run_steps(steps, true)

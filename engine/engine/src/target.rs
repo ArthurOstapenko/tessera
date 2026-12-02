@@ -527,6 +527,14 @@ impl Hooks for Engine {
         Engine::copy_state(self, slot, snap, save)
     }
 
+    fn restore_state(&mut self, dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error> {
+        Engine::restore_state(self, dst_slot, src_slot, snap)
+    }
+
+    fn clear_state_snaps(&mut self, slot: u32) {
+        Engine::clear_state_snaps(self, slot);
+    }
+
     fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
         Engine::seed_ple(self, slot, prefix);
     }

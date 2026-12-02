@@ -37,6 +37,7 @@ pub const EXACT_SPLIT_MIN_PROMPT: usize = 512;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExactAdopt {
     pub slot: u32,
+    pub source_slot: u32,
     pub skip: usize,
     pub restored: Option<u32>,
     pub snaps: Vec<(usize, u32)>,
@@ -47,6 +48,7 @@ impl ExactAdopt {
     pub fn plain(slot: u32, skip: usize) -> Self {
         Self {
             slot,
+            source_slot: slot,
             skip,
             restored: None,
             snaps: Vec::new(),
@@ -103,6 +105,32 @@ impl SnapTrack {
         }
     }
 
+    fn landmark_bucket(pos: usize) -> usize {
+        if pos < 4096 {
+            0
+        } else if pos < 16384 {
+            pos / 4096
+        } else if pos < 65536 {
+            2 + pos / 8192
+        } else {
+            6 + pos / 16384
+        }
+    }
+
+    fn next_landmark(&self) -> u32 {
+        let next = self
+            .snaps
+            .iter()
+            .filter_map(|&(_, id)| (id >= 4).then_some(id + 1))
+            .max()
+            .unwrap_or(4);
+        if self.pinned == Some(next) {
+            next + 1
+        } else {
+            next
+        }
+    }
+
     /// Picks a snapshot ID for `end` within `prompt_len`.
     pub fn pick_id(&mut self, end: usize, prompt_len: usize) -> u32 {
         let is_tail = if prompt_len >= EXACT_SPLIT_MIN_PROMPT {
@@ -111,11 +139,25 @@ impl SnapTrack {
             prompt_len.saturating_sub(end) == 1
         };
         if end >= prompt_len {
-            self.prompt_id()
+            if prompt_len >= 4096 {
+                self.next_landmark()
+            } else {
+                self.prompt_id()
+            }
         } else if is_tail {
             self.tail_id()
         } else {
-            self.chunk_id()
+            let bucket = Self::landmark_bucket(end);
+            if bucket > 0
+                && !self
+                    .snaps
+                    .iter()
+                    .any(|&(p, id)| id >= 4 && Self::landmark_bucket(p) == bucket)
+            {
+                self.next_landmark()
+            } else {
+                self.chunk_id()
+            }
         }
     }
 
@@ -323,6 +365,7 @@ impl Kept {
                         .collect();
                     return Some(ExactAdopt {
                         slot,
+                        source_slot: slot,
                         skip,
                         restored,
                         snaps,
@@ -338,6 +381,7 @@ impl Kept {
             self.count(0);
             return Some(ExactAdopt {
                 slot,
+                source_slot: slot,
                 skip: 0,
                 restored: None,
                 snaps: Vec::new(),
@@ -351,15 +395,44 @@ impl Kept {
             false => worst,
         };
         while let Some((idx, skip, restored)) = self.best_exact_paged(prompt, limit) {
-            let slot = self.free[idx];
-            let entry = self.exact[slot as usize]
-                .take()
-                .expect("matched exact slot");
+            let src = self.free[idx];
+            let (src_run, src_len) = {
+                let e = self.exact[src as usize]
+                    .as_ref()
+                    .expect("matched exact slot");
+                (e.run, e.tail.len())
+            };
+            if skip > 0
+                && skip < src_len
+                && restored.is_some_and(|id| id >= 4)
+                && let Some(dst_idx) = self.pick_fork_slot(idx, src_len)
+            {
+                let dst = self.free[dst_idx];
+                if let Ok(forked) = self.pool.fork(src_run, skip, need) {
+                    if let Some(old) = self.exact[dst as usize].take() {
+                        let _ = self.pool.release(old.run);
+                    }
+                    self.free.remove(dst_idx);
+                    self.runs[dst as usize] = Some(forked);
+                    if let Some(laned) = &mut self.laned {
+                        laned[dst as usize] = 0;
+                    }
+                    self.count(skip);
+                    return Some(ExactAdopt {
+                        slot: dst,
+                        source_slot: src,
+                        skip,
+                        restored,
+                        snaps: Vec::new(),
+                    });
+                }
+            }
+            let entry = self.exact[src as usize].take().expect("matched exact slot");
             if let Ok(adopted) = self.pool.adopt(entry.run, skip, need) {
                 self.free.remove(idx);
-                self.runs[slot as usize] = Some(adopted);
+                self.runs[src as usize] = Some(adopted);
                 if let Some(laned) = &mut self.laned {
-                    laned[slot as usize] = 0;
+                    laned[src as usize] = 0;
                 }
                 self.count(skip);
                 let snaps = entry
@@ -368,7 +441,8 @@ impl Kept {
                     .filter(|&(p, _)| p <= skip)
                     .collect();
                 return Some(ExactAdopt {
-                    slot,
+                    slot: src,
+                    source_slot: src,
                     skip,
                     restored,
                     snaps,
@@ -389,6 +463,7 @@ impl Kept {
         self.count(0);
         Some(ExactAdopt {
             slot,
+            source_slot: slot,
             skip: 0,
             restored: None,
             snaps: Vec::new(),
@@ -431,6 +506,24 @@ impl Kept {
             }
         }
         best
+    }
+
+    /// Picks a spare free slot for non-destructive prefix forking.
+    fn pick_fork_slot(&self, exclude_idx: usize, src_len: usize) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for (i, &s) in self.free.iter().enumerate() {
+            if i == exclude_idx {
+                continue;
+            }
+            let len = self.exact[s as usize].as_ref().map_or(0, |e| e.tail.len());
+            if len == 0 {
+                return Some(i);
+            }
+            if len < src_len && best.is_none_or(|(_, bl)| len < bl) {
+                best = Some((i, len));
+            }
+        }
+        best.map(|(i, _)| i)
     }
 
     /// Prefers an unused slot over a warm exact tail.

@@ -225,15 +225,6 @@ impl Engine {
         self.stateful
     }
 
-    /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
-    pub fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
-        if (snap as usize) >= tessera_run::run::STATE_SNAPS {
-            return Ok(false);
-        }
-        self.ensure_kept_plan()?;
-        Ok(self.runner.copy_state(slot, snap, save)?)
-    }
-
     /// Seeds `slot`'s PLE token history with an adopted `prefix`.
     pub fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
         if let Some(p) = &mut self.ple {
@@ -579,22 +570,19 @@ impl<'a> Batch<'a> {
         Some((adopt, limit))
     }
 
-    /// Restores `slot` state and pages, then seeds its PLE history.
-    fn adopt(
-        &mut self,
-        slot: u32,
-        restored: Option<u32>,
-        tokens: &[u32],
-        skip: usize,
-    ) -> Result<usize, Error> {
-        if let Some(id) = restored
-            && !self.engine.copy_state(slot, id, false)?
+    /// Restores adopted slot state and pages, then seeds PLE history.
+    fn adopt(&mut self, ad: &ExactAdopt, tokens: &[u32]) -> Result<usize, Error> {
+        if ad.skip == 0 || ad.source_slot != ad.slot {
+            self.engine.clear_state_snaps(ad.slot);
+        }
+        if let Some(id) = ad.restored
+            && !self.engine.restore_state(ad.slot, ad.source_slot, id)?
         {
             return Err(Error::RowPlace);
         }
-        let skip = self.restore_disk(slot, tokens, skip)?;
+        let skip = self.restore_disk(ad.slot, tokens, ad.skip)?;
         if skip > 0 {
-            self.engine.seed_ple(slot, &tokens[..skip]);
+            self.engine.seed_ple(ad.slot, &tokens[..skip]);
         }
         Ok(skip)
     }
@@ -635,7 +623,7 @@ impl<'a> Batch<'a> {
             let Some(ad) = placed else {
                 return Ok(());
             };
-            let skip = self.adopt(ad.slot, ad.restored, &tokens[..limit], ad.skip)?;
+            let skip = self.adopt(&ad, &tokens[..limit])?;
             let mut seq = self.paused.pop_front().expect("a paused answer");
             seq.slot = ad.slot;
             seq.snaps = SnapTrack::adopted(ad.snaps, ad.restored);
@@ -651,7 +639,7 @@ impl<'a> Batch<'a> {
         }
         while let Some((ad, limit)) = self.place() {
             let (request, sink) = self.waiting.pop_front().expect("a waiting answer");
-            let skip = self.adopt(ad.slot, ad.restored, &request.tokens[..limit], ad.skip)?;
+            let skip = self.adopt(&ad, &request.tokens[..limit])?;
             PROMPT.add(request.tokens.len() as u64);
             let sampler = Sampler::new(request.sampling);
             let mut seq = Seq {

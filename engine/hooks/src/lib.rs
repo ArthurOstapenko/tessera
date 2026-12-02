@@ -306,6 +306,16 @@ pub trait Hooks {
     fn copy_state(&mut self, _slot: u32, _snap: u32, _save: bool) -> Result<bool, Error> {
         Ok(false)
     }
+    /// Restores `src_slot`'s `snap` recurrent kept state into `dst_slot`.
+    fn restore_state(&mut self, dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error> {
+        if dst_slot == src_slot {
+            self.copy_state(dst_slot, snap, false)
+        } else {
+            Ok(false)
+        }
+    }
+    /// Drops host-backed landmark snapshots owned by `slot`.
+    fn clear_state_snaps(&mut self, _slot: u32) {}
     /// Seeds `slot`'s PLE token history after prefix adoption.
     fn seed_ple(&mut self, _slot: u32, _prefix: &[u32]) {}
     /// Floats per tapped row, if the full entry emits taps.

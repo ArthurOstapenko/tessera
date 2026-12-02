@@ -457,7 +457,7 @@ fn visual_cut_clears() {
     // Out-of-range snapshot IDs are rejected without allocation.
     let mut probe = Engine::open(g.clone(), 48, &Recipe::default(), &settings).unwrap();
     probe.load(&w).unwrap();
-    assert!(!probe.copy_state(0, 4, true).unwrap());
+    assert!(!probe.copy_state(0, 4, false).unwrap());
     assert!(!probe.copy_state(0, u32::MAX, true).unwrap());
     assert!(!probe.copy_state(0, u32::MAX, false).unwrap());
 

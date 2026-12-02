@@ -115,8 +115,8 @@ pub(crate) struct Runner<D: Device> {
     pager: Option<Pager<D>>,
     /// Pinned host staging and `TIER_HOST` KV pool.
     kv: KvMem<D>,
-    /// Per-slot device snapshots of recurrent kept state.
-    state_snaps: Vec<[Option<DeviceBuffer<D>>; tessera_run::run::STATE_SNAPS]>,
+    /// Per-slot device and host-landmark snapshots of recurrent kept state.
+    snaps: crate::kv::StateSnaps<D>,
     /// The ROCm token sampler, opened on the first sampled step.
     sampler: Option<tessera_gpukit::sample::RocmSampler<D>>,
     /// Per-runner recipe knobs for runtime execution policies.
@@ -202,7 +202,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             spills: HashSet::new(),
             pager: None,
             kv: KvMem::default(),
-            state_snaps: Vec::new(),
+            snaps: crate::kv::StateSnaps::default(),
             sampler: None,
             knobs: Knobs::default(),
             chip: String::new(),
@@ -928,48 +928,37 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
-        let s_idx = snap as usize;
-        if s_idx >= tessera_run::run::STATE_SNAPS {
-            return Ok(false);
-        }
         self.check_ready()?;
-        let (slices, total) = tessera_run::run::recurrent_slices(&self.base.plan, slot);
-        if total == 0 {
-            return Ok(true);
+        if !save {
+            return self.restore_state(slot, slot, snap);
         }
-        let idx = slot as usize;
-        if save {
-            if self.state_snaps.len() <= idx {
-                self.state_snaps
-                    .resize_with(idx + 1, || std::array::from_fn(|_| None));
-            }
-            if self.state_snaps[idx][s_idx]
-                .as_ref()
-                .is_none_or(|b| b.size() != total)
-            {
-                self.state_snaps[idx][s_idx] = Some(DeviceBuffer::alloc(self.ctx, total)?);
-            }
-        }
-        let Some(buf) = self
-            .state_snaps
-            .get(idx)
-            .and_then(|v| v[s_idx].as_ref())
-            .filter(|b| b.size() == total)
-        else {
-            return Ok(false);
-        };
-        let (snap_base, mut at) = (buf.device_ptr(), 0usize);
-        for (s, off, len) in slices {
-            let live = self.buffer(s).device_ptr() + (s.at(0) + off) as u64;
-            let (dst, src) = if save {
-                (snap_base + at as u64, live)
-            } else {
-                (live, snap_base + at as u64)
-            };
-            self.ctx.copy_d2d(dst, src, len)?;
-            at += len;
-        }
-        Ok(true)
+        let held = &self.base.held;
+        crate::kv::save_dev_state(
+            self.ctx,
+            &self.base.plan,
+            slot,
+            snap,
+            &mut self.snaps,
+            |s| device_buf::<D>(held.get(s)).device_ptr(),
+        )
+    }
+
+    fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
+        self.check_ready()?;
+        let held = &self.base.held;
+        crate::kv::restore_dev_state(
+            self.ctx,
+            &self.base.plan,
+            dst,
+            src,
+            snap,
+            &self.snaps,
+            |s| device_buf::<D>(held.get(s)).device_ptr(),
+        )
+    }
+
+    fn clear_state_snaps(&mut self, slot: u32) {
+        self.snaps.host.retain(|&(s, _), _| s != slot);
     }
 
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {

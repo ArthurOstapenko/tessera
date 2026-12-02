@@ -249,4 +249,22 @@ fn multi_snap_prefix_adopt() {
     let pen = long.pick_id(511, 512);
     assert_eq!(tail, 2);
     assert_ne!(pen, tail);
+
+    // Landmarks stay separate from rolling chunks and fork without truncating.
+    let c4 = long.pick_id(4096, 16384);
+    long.record(4096, c4);
+    assert!(c4 >= 4 && long.pick_id(6144, 16384) < 2);
+    let mut fk = Kept::paged(2, 64, 16, 4);
+    let mut fl = Lanes::new(4, 16, 2, 16);
+    let p0 = fk.admit_exact_snap(&doc, 15).unwrap();
+    fk.grow_rows(&rows, &mut fl).unwrap();
+    fk.finish_exact_snaps(p0.slot, doc.clone(), vec![(8, 4)], 16);
+    let f1 = fk
+        .admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7, 8, 99], 8)
+        .unwrap();
+    assert_ne!(f1.slot, p0.slot);
+    assert_eq!(
+        (f1.source_slot, f1.skip, f1.restored),
+        (p0.slot, 8, Some(4))
+    );
 }

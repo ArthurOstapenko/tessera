@@ -98,10 +98,15 @@ impl Batch<'_> {
             return;
         }
         for seq in &self.active {
-            if seq.prompt_len < EXACT_SPLIT_MIN_PROMPT {
+            if seq.prompt_len < 2 {
                 continue;
             }
-            let target = seq.prompt_len - EXACT_TAIL_SPLIT;
+            let off = if seq.prompt_len >= EXACT_SPLIT_MIN_PROMPT {
+                EXACT_TAIL_SPLIT
+            } else {
+                1
+            };
+            let target = seq.prompt_len - off;
             if seq.fed >= target {
                 continue;
             }
@@ -172,5 +177,35 @@ impl Batch<'_> {
             }
             None => self.free.push(slot),
         }
+    }
+}
+
+impl Engine {
+    /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
+    pub fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
+        if snap == u32::MAX {
+            return Ok(false);
+        }
+        self.ensure_kept_plan()?;
+        Ok(self.runner.copy_state(slot, snap, save)?)
+    }
+
+    /// Restores `src_slot`'s `snap` recurrent kept state into `dst_slot`.
+    pub fn restore_state(
+        &mut self,
+        dst_slot: u32,
+        src_slot: u32,
+        snap: u32,
+    ) -> Result<bool, Error> {
+        if snap == u32::MAX {
+            return Ok(false);
+        }
+        self.ensure_kept_plan()?;
+        Ok(self.runner.restore_state(dst_slot, src_slot, snap)?)
+    }
+
+    /// Drops host-backed landmark snapshots owned by `slot`.
+    pub fn clear_state_snaps(&mut self, slot: u32) {
+        self.runner.clear_state_snaps(slot);
     }
 }

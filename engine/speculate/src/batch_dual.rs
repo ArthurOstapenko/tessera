@@ -688,8 +688,13 @@ pub(crate) fn pack_prefill<P>(
         };
         let (slot, pos0, n, greedy) = info(&seq);
         let mut len = prefill_len(n, pos0, budget, greedy);
-        let target = n.saturating_sub(tail_split);
-        if tail_split > 0 && n >= EXACT_SPLIT_MIN_PROMPT && pos0 < target && pos0 + len > target {
+        let off = if n >= EXACT_SPLIT_MIN_PROMPT {
+            tail_split
+        } else {
+            usize::from(n >= 2)
+        };
+        let target = n.saturating_sub(off);
+        if tail_split > 0 && n >= 2 && pos0 < target && pos0 + len > target {
             len = target - pos0;
         }
         let off = rows.len();
