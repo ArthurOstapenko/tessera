@@ -189,14 +189,11 @@ impl<'a> Load<'a> {
                     .ranks
                     .follows()
                     .then(|| self.options.ranks.rank());
-                eprintln!(
-                    "{}",
-                    ready_line(
-                        &self.info.name,
-                        follower,
-                        self.started.elapsed().as_secs_f64()
-                    )
-                );
+                self.options.progress.note(&ready_line(
+                    &self.info.name,
+                    follower,
+                    self.started.elapsed().as_secs_f64(),
+                ));
             }
         }
     }

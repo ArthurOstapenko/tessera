@@ -12,6 +12,14 @@ const UNKNOWN: u64 = u64::MAX;
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+/// Formats one note for a reporter: `note!(progress, "a {b}")`.
+#[macro_export]
+macro_rules! note {
+    ($to:expr, $($fmt:tt)+) => {
+        $to.note(&::std::format!($($fmt)+))
+    };
+}
+
 /// The thing a step counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unit {

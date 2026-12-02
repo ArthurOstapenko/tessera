@@ -8,6 +8,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
+use tessera_engine::note;
 use tessera_frontend_settings::resolve;
 
 /// Code widths by layer, then by projection.
@@ -257,7 +258,7 @@ fn copy(
         if tries >= TRIES {
             return Err(e);
         }
-        eprintln!("tesserax: {e}: resuming");
+        note!(get.progress, "tesserax: {e}: resuming");
         std::thread::sleep(Duration::from_secs(tries.into()));
     }
 }

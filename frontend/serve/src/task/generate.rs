@@ -10,6 +10,7 @@ use std::time::Instant;
 use tessera_bundle::{ChatConfig, Weights};
 use tessera_chat::Chat;
 use tessera_engine::kv::KvConfig;
+use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore};
@@ -188,11 +189,12 @@ fn attach(o: &Options, cfg: Option<KvConfig>, eng: &mut Engine) -> Result<bool, 
         Ok(()) => {
             if !o.ranks.follows() {
                 if let Some((vram, host, cap)) = eng.host_tier_info() {
-                    eprintln!(
+                    note!(
+                        o.progress,
                         "kv host tier: {vram} vram + {host} pinned host ({cap} active tokens)"
                     );
                 } else {
-                    eprintln!("kv store: {}", cfg.describe());
+                    note!(o.progress, "kv store: {}", cfg.describe());
                 }
             }
             Ok(true)
@@ -407,7 +409,8 @@ fn kv_agreed(
         return Err(format!("kv store: ranks differ, kinds {kinds:?}"));
     }
     if !o.ranks.follows() {
-        eprintln!("kv store: ranks differ, kinds {kinds:?}: attaching none");
+        let p = &o.progress;
+        note!(p, "kv store: ranks differ, kinds {kinds:?}: attaching none");
     }
     Ok(None)
 }
@@ -439,9 +442,7 @@ pub(super) fn check_lowering(
                         "offline lowering failed (phase=decode, rows=1, context=1): {e}"
                     ));
                 }
-                Err(e) => o
-                    .progress
-                    .note(&format!("warning: lowering report failed: {e}")),
+                Err(e) => note!(o.progress, "warning: lowering report failed: {e}"),
             }
             if o.explain_lowering
                 && let Some(rows) = extra_rows
@@ -464,9 +465,7 @@ pub(super) fn check_lowering(
                         "offline lowering failed (phase=prefill, rows={chunk}, context={chunk}): {e}"
                     ));
                 }
-                Err(e) => o
-                    .progress
-                    .note(&format!("warning: prefill lowering report failed: {e}")),
+                Err(e) => note!(o.progress, "warning: prefill lowering report failed: {e}"),
             }
             Ok(fell)
         })?;
@@ -496,7 +495,7 @@ pub(super) fn check_lowering(
     engine.building(inner.clone());
     match engine.prebuild(buckets.iter().map(|&(_, r, p, c)| (r, p, c))) {
         Err(e) if checking => return Err(format!("offline kernel build failed: {e}")),
-        Err(e) if show => eprintln!("warning: kernel build failed: {e}"),
+        Err(e) if show => note!(o.progress, "warning: kernel build failed: {e}"),
         _ => {}
     }
     for (kind, rows, prefill, context) in buckets {
@@ -669,10 +668,7 @@ impl Source<'_> {
         let seconds = start.elapsed().as_secs_f64();
         seat.loaded(engine.bytes(), seconds, engine.memory());
         let name = self.o.name.as_deref().unwrap_or("model");
-        p.note(&format!(
-            "{name} on {}: loaded in {seconds:.1} s",
-            engine.device()
-        ));
+        note!(p, "{name} on {}: loaded in {seconds:.1} s", engine.device());
         Ok((engine, kv_on))
     }
 }

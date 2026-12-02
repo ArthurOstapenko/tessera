@@ -14,6 +14,7 @@ use std::time::Instant;
 use tessera_bundle::dflash::DFlash;
 use tessera_bundle::{Bundle, Weights};
 use tessera_engine::comm::Transport;
+use tessera_engine::note;
 use tessera_engine::sums::Sum;
 use tessera_engine::{
     BatchDFlash, CostModel, Drafter, Engine, Graph, ModeTokens, Place, PleConfig, PleStore, Recipe,
@@ -535,7 +536,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let mut drafter = open_drafter(o, draft_links, &pair, &settings)?;
     let (mut engine, target, recipe) = open_target(load, target_links, pair.target, &settings)?;
     let seconds = start.elapsed().as_secs_f64();
-    eprintln!(
+    note!(
+        o.progress,
         "{}: loaded target + dflash (block {}, slots {}) in {seconds:.1} s",
         engine.device(),
         pair.block,

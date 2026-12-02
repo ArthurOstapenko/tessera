@@ -262,7 +262,7 @@ impl Worker<Klein> {
     ) -> Result<Self, Error> {
         Worker::spawn(move || {
             let klein = Klein::open(dir, settings, largest, config, &progress)?;
-            eprintln!("klein loaded");
+            progress.note("klein loaded");
             Ok(klein)
         })
     }

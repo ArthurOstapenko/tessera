@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use tessera_bundle::Overrides;
 use tessera_bundle::family::encoder::{self, Shape};
+use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{DType, Model, Recipe, Settings, Tensor};
 use tessera_tokenize::hf::Hf;
@@ -651,7 +652,7 @@ impl Threaded {
         let (worker, prep) = BatchWorker::spawn(
             move || {
                 let embedder = Embedder::open(&dir, &settings, &config, &progress)?;
-                eprintln!("{}: embedder loaded", embedder.device());
+                note!(progress, "{}: embedder loaded", embedder.device());
                 let prep = embedder.prep.clone();
                 let limits = prep.limits();
                 Ok((embedder, prep, limits))

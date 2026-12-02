@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tessera_bundle::mtp::Mtp;
 use tessera_bundle::{Bundle, Weights};
+use tessera_engine::note;
 use tessera_engine::{
     BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector, DualSpeculate, Engine,
     Graph, Knobs, MtpDrafter, MtpSpeculate, Pins, Place, PleConfig, Recipe, Settings, SpecLen,
@@ -168,7 +169,8 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     })?;
     let (mut engine, target, recipe) = open_target(load, target_links, pair.target, &settings)?;
     let seconds = start.elapsed().as_secs_f64();
-    eprintln!(
+    note!(
+        o.progress,
         "{}: loaded hy4 + dfly (k={}, slots {}) in {seconds:.1} s",
         engine.device(),
         pair.draft_k,
@@ -382,7 +384,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         attach_mtp_kv(o, &settings, &engine, &mut drafter)?;
     }
     let seconds = start.elapsed().as_secs_f64();
-    eprintln!(
+    note!(
+        o.progress,
         "{}: loaded target + mtp (layer {}, depth {depth}, slots {}) in {seconds:.1} s",
         engine.device(),
         layer.layer,
@@ -489,7 +492,8 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         attach_mtp_kv(o, &settings, &engine, &mut mtp)?;
     }
     let seconds = start.elapsed().as_secs_f64();
-    eprintln!(
+    note!(
+        o.progress,
         "{}: loaded target + dflash (block {dflash_block}) + mtp (layer {mtp_layer}, depth {depth}, slots {}) in {seconds:.1} s",
         engine.device(),
         o.slots,

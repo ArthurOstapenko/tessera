@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tessera_engine::note;
 use tessera_engine::progress::{Progress, Step, Unit};
 use tessera_frontend_settings::{HUB, resolve};
 
@@ -39,7 +40,7 @@ struct Sibling {
 #[derive(Clone, Copy)]
 pub(crate) struct Get<'a> {
     pub token: Option<&'a str>,
-    progress: &'a Progress,
+    pub(crate) progress: &'a Progress,
     /// The repository step that file bytes add to.
     pub whole: Option<&'a Step>,
 }
@@ -81,7 +82,7 @@ pub fn fetch(
         true => format!("{repo}@{revision}"),
         false => {
             let pinned = format!("{repo}@{}", lookup(repo, revision, token)?.sha);
-            eprintln!("tesserax: model {pinned}");
+            note!(progress, "tesserax: model {pinned}");
             pinned
         }
     };
@@ -897,7 +898,7 @@ fn download(
         } else if tries == TRIES {
             return Err(e);
         }
-        eprintln!("tesserax: {e}: resuming");
+        note!(get.progress, "tesserax: {e}: resuming");
         std::thread::sleep(Duration::from_secs(tries.into()));
         tries += 1;
     }
