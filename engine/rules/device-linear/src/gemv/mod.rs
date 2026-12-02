@@ -180,7 +180,7 @@ fn spec(
         (false, Mxfp8) => (
             warped_entry("tessera_gemv_mxfp8", &MXFP8_ENTRIES, warps, x_bf16, y_bf16),
             "fast_gemv_mxfp8",
-            512 * 4 + warps * 268 * 4,
+            1024 * 4 + warps * 268 * 4,
             n.div_ceil(warps),
             Ops {
                 shared: 24.0,
