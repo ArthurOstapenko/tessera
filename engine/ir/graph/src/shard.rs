@@ -285,22 +285,64 @@ fn returns(g: &Graph, id: NodeId) -> bool {
     node.op == Op::Matmul && whole_weight(g, node.args[1], 2) && summed(g, id)
 }
 
+/// Whether `id` is an RMS-normalized activation (optionally reshaped).
+fn is_rms(g: &Graph, mut id: NodeId) -> bool {
+    if let Op::View(View::Reshape(_)) = &g.node(id).op {
+        id = g.node(id).args[0];
+    }
+    matches!(
+        &g.node(id).op,
+        Op::Row(r) if r.0.last().is_some_and(|s| matches!(s, Stage::Rms { .. }))
+    )
+}
+
+/// Whether `args` form `r + r * weight` for an RMS-normalized `r`.
+fn gain_add(g: &Graph, args: &[NodeId]) -> bool {
+    let [a, b] = args else {
+        return false;
+    };
+    let scales = |base: NodeId, prod: NodeId| {
+        let p = g.node(prod);
+        is_rms(g, base)
+            && matches!(&p.op, Op::Row(r) if r.0 == [Stage::Mul])
+            && matches!(
+                p.args.as_slice(),
+                [x, w] if (*x == base && matches!(g.node(*w).op, Op::Weight(_)))
+                    || (*w == base && matches!(g.node(*x).op, Op::Weight(_)))
+            )
+    };
+    scales(*a, *b) || scales(*b, *a)
+}
+
 /// Whether a non-bias add reads `id` through post-ops.
 fn summed(g: &Graph, id: NodeId) -> bool {
+    let mut seen = vec![false; g.nodes.len()];
+    summed_walk(g, id, &mut seen)
+}
+
+fn summed_walk(g: &Graph, id: NodeId, seen: &mut [bool]) -> bool {
+    if std::mem::replace(&mut seen[id.0 as usize], true) {
+        return false;
+    }
     let readers = (0..g.nodes.len())
         .map(|i| NodeId(i as u32))
         .filter(|n| g.node(*n).args.contains(&id));
     for reader in readers {
         let node = g.node(reader);
         match &node.op {
-            Op::Select(Select::Gather) if node.args[0] == id && summed(g, reader) => return true,
-            Op::View(View::Reshape(_) | View::Expand { .. }) if summed(g, reader) => return true,
+            Op::Select(Select::Gather) if node.args[0] == id && summed_walk(g, reader, seen) => {
+                return true;
+            }
+            Op::View(View::Reshape(_) | View::Expand { .. }) if summed_walk(g, reader, seen) => {
+                return true;
+            }
             Op::Row(r) if r.0.contains(&Stage::Add) => {
-                let bias = node
-                    .args
-                    .iter()
-                    .any(|&a| matches!(g.node(a).op, Op::Weight(_)));
-                if !bias || summed(g, reader) {
+                let non_res = gain_add(g, &node.args)
+                    || node
+                        .args
+                        .iter()
+                        .any(|&a| matches!(g.node(a).op, Op::Weight(_)));
+                if !non_res || summed_walk(g, reader, seen) {
                     return true;
                 }
             }
@@ -315,7 +357,7 @@ fn summed(g: &Graph, id: NodeId) -> bool {
                             | Stage::RmsNorm { .. }
                             | Stage::L2Clip { .. }
                     )
-                }) && summed(g, reader) =>
+                }) && summed_walk(g, reader, seen) =>
             {
                 return true;
             }
@@ -665,12 +707,31 @@ fn matmul_tail(g: &Graph, mut id: NodeId) -> bool {
     g.node(id).op == Op::Matmul
 }
 
+/// Whether `target` sits on row ops directly feeding `from`.
+fn row_chain(g: &Graph, mut from: NodeId, target: NodeId) -> bool {
+    loop {
+        if from == target {
+            return true;
+        }
+        let node = g.node(from);
+        let Op::Row(_) = &node.op else {
+            return false;
+        };
+        let Some(&prev) = node.args.first() else {
+            return false;
+        };
+        from = prev;
+    }
+}
+
 /// `g` with `id` split over rows, its feeders over columns.
 fn split(g: &Graph, id: NodeId) -> Option<Graph> {
     let mut out = g.clone();
-    let mut pending = vec![g.node(id).args[0]];
+    let head_in = g.node(id).args[0];
+    let mut pending = vec![head_in];
     let mut seen = vec![false; g.nodes.len()];
     let mut feeders = 0usize;
+    let mut head_scales = Vec::new();
     while let Some(n) = pending.pop() {
         if std::mem::replace(&mut seen[n.0 as usize], true) {
             continue;
@@ -703,9 +764,12 @@ fn split(g: &Graph, id: NodeId) -> Option<Graph> {
                 if operand != crate::stages::Takes::Nothing {
                     if operand != crate::stages::Takes::RowWeight
                         && let Some(&arg) = node.args.get(arg_at)
-                        && (g.node(arg).ty.rank() != 1 || matmul_tail(g, node.args[0]))
                     {
-                        pending.push(arg);
+                        if g.node(arg).ty.rank() != 1 || matmul_tail(g, node.args[0]) {
+                            pending.push(arg);
+                        } else if whole_weight(g, arg, 1) && row_chain(g, head_in, n) {
+                            head_scales.push(arg);
+                        }
                     }
                     arg_at += 1;
                 }
@@ -716,6 +780,9 @@ fn split(g: &Graph, id: NodeId) -> Option<Graph> {
     }
     if feeders == 0 {
         return None;
+    }
+    for arg in head_scales {
+        place(&mut out, arg, 0);
     }
     place(&mut out, g.node(id).args[1], 1);
     let sum = Node {
