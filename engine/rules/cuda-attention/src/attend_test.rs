@@ -134,9 +134,10 @@ fn ring_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> {
 
 fn check_ring(g: &Graph, mla: bool, want: &'static str) {
     let mut offers = Vec::new();
+    let rows = if mla { 4 } else { 16 };
     for kv_form in [FP8_FORM, BF16_FORM, F32_FORM] {
         let dev = Device::default().pinned(Pins::default().kept(kv_form));
-        let tree = ring_tree(g, &dev, 4);
+        let tree = ring_tree(g, &dev, rows);
         let (_, layout, ring) = tree.kept_layout(0).unwrap();
         assert_eq!(layout.name(), "ring");
         assert!(ring < 4096);
@@ -212,6 +213,48 @@ fn ring_attend_matches() {
     check_ring(&mla, true, "fast_mla_attend");
     let gqa = ring_graph(16, 4, GQA_WIDTH as u64, false);
     check_ring(&gqa, false, "fast_gqa_attend");
+}
+
+#[test]
+fn gqa_multirow_grid() {
+    for (kv_form, heads, kv_heads, rows, want_down) in [
+        (BF16_FORM, 32u64, 8u64, 8u64, 2 * 8usize),
+        (BF16_FORM, 32, 8, 7, 2 * 8),
+        (BF16_FORM, 32, 8, 1, 8),
+        (BF16_FORM, 32, 4, 8, 4 * 4),
+        (BF16_FORM, 32, 2, 8, 8 * 2),
+        (FP8_FORM, 32, 8, 8, 2 * 8),
+        (F32_FORM, 32, 8, 8, 8 * 8),
+    ] {
+        let dev = Device::default().pinned(Pins::default().kept(kv_form));
+        let g = ring_graph(heads, kv_heads, GQA_WIDTH as u64, false);
+        let tree = ring_tree(&g, &dev, rows);
+        let drafts = check_gqa(&tree, tree.outputs[0].0).unwrap().unwrap();
+        let reads: Vec<tessera_lower::Slot> =
+            (0..6).map(|i| tessera_lower::Slot::floats(i, 16)).collect();
+        let step = tessera_lower::Step {
+            kernel: drafts[0].kernel.clone(),
+            rule: "fast_gqa_attend",
+            site: None,
+            reads,
+            write: tessera_lower::Slot::floats(6, 16),
+            also: Vec::new(),
+            covers: Vec::new(),
+            zone: 0,
+            lane: 0,
+            table: None,
+            index_table: None,
+        };
+        let Shape::Grid { down, .. } = step.launches()[0].shape else {
+            panic!("expected grid launch");
+        };
+        assert_eq!(
+            down,
+            want_down,
+            "kv={} heads={heads} kv_h={kv_heads} rows={rows}",
+            kv_form.name()
+        );
+    }
 }
 
 #[test]
