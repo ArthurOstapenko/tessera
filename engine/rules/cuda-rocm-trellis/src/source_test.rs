@@ -20,10 +20,14 @@ fn trellis_entries() {
     for entry in [
         "DTR_DEF(dtr_k4_t4s,",
         "DTR_DEF(dtr_k4_t4,",
+        "DTR_DEF(dtr_k4_mul1_t1s,",
+        "DTR_DEF(dtr_k4_mul1_t4,",
         "DTR_GEN_DEF(dtr_gen4,",
         "dtr_reduce(",
         "PTR_PMCGX_DEF(ptr_k3_pmcgx_t,",
         "PTR_PMCGX_DEF(ptr_k4_pmcgx_t,",
+        "PTR_BOOK_DEF(ptr_k2_mul1_t,",
+        "PTR_BOOK_DEF(ptr_k4_mul1_t,",
         "ptr_pmcgx_t(",
         "ptr_gen(",
     ] {

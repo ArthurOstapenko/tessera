@@ -36,6 +36,12 @@ fn dtr_entry(t: &TrellisMma) -> &'static str {
         (16, 8, 0, true, false) => "dtr_k4_t2",
         (32, 8, 0, true, true) => "dtr_k4_t4s",
         (32, 8, 0, true, false) => "dtr_k4_t4",
+        (8, 8, 1, true, true) => "dtr_k4_mul1_t1s",
+        (8, 8, 1, true, false) => "dtr_k4_mul1_t1",
+        (16, 8, 1, true, true) => "dtr_k4_mul1_t2s",
+        (16, 8, 1, true, false) => "dtr_k4_mul1_t2",
+        (32, 8, 1, true, true) => "dtr_k4_mul1_t4s",
+        (32, 8, 1, true, false) => "dtr_k4_mul1_t4",
         (8, _, _, _, _) => "dtr_gen1",
         (16, _, _, _, _) => "dtr_gen2",
         (_, _, _, _, _) => "dtr_gen4",
@@ -148,9 +154,10 @@ fn gen1_groups() -> usize {
 fn dtr_source(t: &TrellisMma) -> Source {
     let entry = dtr_entry(t);
     let def = match entry {
-        "dtr_k4_t1s" | "dtr_k4_t1" | "dtr_k4_p1s" | "dtr_k4_p1" => "DTR_T1_BLK",
-        "dtr_k4_t2s" | "dtr_k4_t2" => "DTR_T2_BLK",
-        "dtr_k4_t4s" | "dtr_k4_t4" => "DTR_T4_BLK",
+        "dtr_k4_t1s" | "dtr_k4_t1" | "dtr_k4_p1s" | "dtr_k4_p1" | "dtr_k4_mul1_t1s"
+        | "dtr_k4_mul1_t1" => "DTR_T1_BLK",
+        "dtr_k4_t2s" | "dtr_k4_t2" | "dtr_k4_mul1_t2s" | "dtr_k4_mul1_t2" => "DTR_T2_BLK",
+        "dtr_k4_t4s" | "dtr_k4_t4" | "dtr_k4_mul1_t4s" | "dtr_k4_mul1_t4" => "DTR_T4_BLK",
         _ => "DTR_GEN_BLK",
     };
     let fit = (entry == "dtr_gen1").then(gen1_groups);

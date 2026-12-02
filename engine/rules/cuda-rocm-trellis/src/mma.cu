@@ -335,6 +335,12 @@ DTR_DEF(dtr_k4_t2s, 8u, trellis::BOOK_MCG, 2u, true, true, DTR_T2_BLK)
 DTR_DEF(dtr_k4_t2, 8u, trellis::BOOK_MCG, 2u, true, false, DTR_T2_BLK)
 DTR_DEF(dtr_k4_t4s, 8u, trellis::BOOK_MCG, 4u, true, true, DTR_T4_BLK)
 DTR_DEF(dtr_k4_t4, 8u, trellis::BOOK_MCG, 4u, true, false, DTR_T4_BLK)
+DTR_DEF(dtr_k4_mul1_t1s, 8u, trellis::BOOK_MUL1, 1u, true, true, DTR_T1_BLK)
+DTR_DEF(dtr_k4_mul1_t1, 8u, trellis::BOOK_MUL1, 1u, true, false, DTR_T1_BLK)
+DTR_DEF(dtr_k4_mul1_t2s, 8u, trellis::BOOK_MUL1, 2u, true, true, DTR_T2_BLK)
+DTR_DEF(dtr_k4_mul1_t2, 8u, trellis::BOOK_MUL1, 2u, true, false, DTR_T2_BLK)
+DTR_DEF(dtr_k4_mul1_t4s, 8u, trellis::BOOK_MUL1, 4u, true, true, DTR_T4_BLK)
+DTR_DEF(dtr_k4_mul1_t4, 8u, trellis::BOOK_MUL1, 4u, true, false, DTR_T4_BLK)
 
 #define DTR_GEN_DEF(NAME, NT)                                                                 \
     extern "C" __global__ __launch_bounds__(256, DTR_GEN_BLK) void NAME(                      \
@@ -531,7 +537,7 @@ static __device__ __noinline__ void ptr_pmcgx_split_call(
 #define PTR_SK_GEN_BLK PTR_GEN_MIN_BLOCKS
 #endif
 
-#define PTR_PMCGX_SK_DEF(NAME, K2)                                                                \
+#define PTR_BOOK_SK_DEF(NAME, K2, BOOK)                                                           \
     extern "C" __global__ __launch_bounds__(256, PTR_SK_K3_BLK) void NAME(                        \
         const trellis::x_t* x, const u8* w, const u32* ids, const float* su, float* part,         \
         u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32 first, u32 bits, u32 book, u32 turned, \
@@ -544,13 +550,15 @@ static __device__ __noinline__ void ptr_pmcgx_split_call(
         const u8* mat;                                                                            \
         if (!ptr_split_start(w, ids, rows, n, k, count, first, K2, ks, ob, p, r, raw, ek, mat))   \
             return;                                                                               \
-        ptr_split_body<K2, trellis::BOOK_PMCGX, true>(x, w, mat, su, part, n, k, repeat, ks, raw, \
-                                                      ob, p, r, sm);                              \
+        ptr_split_body<K2, BOOK, true>(x, w, mat, su, part, n, k, repeat, ks, raw, ob, p, r, sm); \
     }
 
-PTR_PMCGX_SK_DEF(ptr_k3_pmcgx_sk_t, 6u)
-PTR_PMCGX_SK_DEF(ptr_k4_pmcgx_sk_t, 8u)
-#undef PTR_PMCGX_SK_DEF
+PTR_BOOK_SK_DEF(ptr_k3_pmcgx_sk_t, 6u, trellis::BOOK_PMCGX)
+PTR_BOOK_SK_DEF(ptr_k4_pmcgx_sk_t, 8u, trellis::BOOK_PMCGX)
+PTR_BOOK_SK_DEF(ptr_k2_mul1_sk, 4u, trellis::BOOK_MUL1)
+PTR_BOOK_SK_DEF(ptr_k3_mul1_sk, 6u, trellis::BOOK_MUL1)
+PTR_BOOK_SK_DEF(ptr_k4_mul1_sk, 8u, trellis::BOOK_MUL1)
+#undef PTR_BOOK_SK_DEF
 
 extern "C" __global__ __launch_bounds__(256, PTR_SK_K3_BLK) void ptr_pmcgx_sk_t(
     const trellis::x_t* x, const u8* w, const u32* ids, const float* su, float* part, u32 rows,
@@ -610,7 +618,7 @@ static __device__ __noinline__ void ptr_pmcgx_call(
                                            raw, ob, r, sm);
 }
 
-#define PTR_PMCGX_DEF(NAME, K)                                                                   \
+#define PTR_BOOK_DEF(NAME, K, BOOK)                                                              \
     extern "C" __global__ __launch_bounds__(256, PTR_K3_MIN_BLOCKS) void NAME(                   \
         const trellis::x_t* x, const u8* w, const u32* ids, const float* su, const float* sv,    \
         const trellis::o_t* extra, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count,         \
@@ -622,16 +630,21 @@ static __device__ __noinline__ void ptr_pmcgx_call(
         u32 ob, r, raw, ek;                                                                      \
         const u8* mat;                                                                           \
         if (!ptr_start(w, ids, out, rows, n, k, count, first, K, ob, r, raw, ek, mat)) return;   \
-        ptr_body<K, trellis::BOOK_PMCGX, true>(x, w, mat, su, sv, extra, out, n, k, repeat,      \
-                                               post, cap, raw, ob, r, sm);                       \
+        ptr_body<K, BOOK, true>(x, w, mat, su, sv, extra, out, n, k, repeat,                     \
+                                post, cap, raw, ob, r, sm);                                      \
     }
+#define PTR_PMCGX_DEF(NAME, K) PTR_BOOK_DEF(NAME, K, trellis::BOOK_PMCGX)
 
 #if !defined(MMA_ONLY_KIND) || MMA_ONLY_KIND == 2
 #if !defined(MMA_ONLY_K2_GEN)
-// Fast specialized PMCGX rotated picked expert matmuls.
+// Specialized rotated picked expert matmuls.
 PTR_PMCGX_DEF(ptr_k3_pmcgx_t, 6u)
 PTR_PMCGX_DEF(ptr_k4_pmcgx_t, 8u)
+PTR_BOOK_DEF(ptr_k2_mul1_t, 4u, trellis::BOOK_MUL1)
+PTR_BOOK_DEF(ptr_k3_mul1_t, 6u, trellis::BOOK_MUL1)
+PTR_BOOK_DEF(ptr_k4_mul1_t, 8u, trellis::BOOK_MUL1)
 #undef PTR_PMCGX_DEF
+#undef PTR_BOOK_DEF
 
 // Rotated PMCGX picked expert matmul for mixed or legacy widths.
 extern "C" __global__ __launch_bounds__(256, PTR_K3_MIN_BLOCKS) void ptr_pmcgx_t(
@@ -849,15 +862,16 @@ struct ptr_pf_run {
     const trellis::x_t* x, const u8* w, const u32* meta, const float* su, const float* sv,    \
     const trellis::o_t* extra, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count,          \
     u32 repeat, u32 first, u32 bits, u32 book, u32 turned, u32 post, float cap
-#define PTR_PF_FAST(NAME, K, NT, BLK)                                                         \
+#define PTR_PF_BOOK(NAME, K, BOOK, NT, BLK)                                                   \
     extern "C" __global__ __launch_bounds__(256, BLK) void NAME(PTR_PF_ARGS) {                \
         (void)bits; (void)book; (void)turned; __shared__ dtr_smem sm; __shared__ u32 r[32];   \
         u32 ob, raw, nr, ek; const u8* mat;                                                   \
         if (!ptr_pf_start<NT>(w, meta, out, rows, n, k, count, first, K, ob, raw, nr, ek,     \
                               mat, r)) return;                                                \
-        ptr_pf_body<K, trellis::BOOK_PMCGX, NT, true>(x, w, mat, su, sv, extra, out, n, k,    \
-                                                      repeat, post, cap, raw, ob, nr, sm, r); \
+        ptr_pf_body<K, BOOK, NT, true>(x, w, mat, su, sv, extra, out, n, k,                   \
+                                       repeat, post, cap, raw, ob, nr, sm, r);                \
     }
+#define PTR_PF_FAST(NAME, K, NT, BLK) PTR_PF_BOOK(NAME, K, trellis::BOOK_PMCGX, NT, BLK)
 template <u32 NT>
 static __device__ void ptr_pf_pmcgx_go(
     const trellis::x_t* x, const u8* w, const u8* mat, const float* su, const float* sv,
@@ -905,6 +919,15 @@ PTR_PF_FAST(ptr_pf4_t, 6u, 4u, DTR_T4_BLK)
 PTR_PF_FAST(ptr_pf1_k4_t, 8u, 1u, DTR_T1_BLK)
 PTR_PF_FAST(ptr_pf2_k4_t, 8u, 2u, DTR_T2_BLK)
 PTR_PF_FAST(ptr_pf4_k4_t, 8u, 4u, DTR_T4_BLK)
+PTR_PF_BOOK(ptr_pf1_k2_mul1, 4u, trellis::BOOK_MUL1, 1u, DTR_T1_BLK)
+PTR_PF_BOOK(ptr_pf2_k2_mul1, 4u, trellis::BOOK_MUL1, 2u, DTR_T2_BLK)
+PTR_PF_BOOK(ptr_pf4_k2_mul1, 4u, trellis::BOOK_MUL1, 4u, DTR_T4_BLK)
+PTR_PF_BOOK(ptr_pf1_k3_mul1, 6u, trellis::BOOK_MUL1, 1u, DTR_T1_BLK)
+PTR_PF_BOOK(ptr_pf2_k3_mul1, 6u, trellis::BOOK_MUL1, 2u, DTR_T2_BLK)
+PTR_PF_BOOK(ptr_pf4_k3_mul1, 6u, trellis::BOOK_MUL1, 4u, DTR_T4_BLK)
+PTR_PF_BOOK(ptr_pf1_k4_mul1, 8u, trellis::BOOK_MUL1, 1u, DTR_T1_BLK)
+PTR_PF_BOOK(ptr_pf2_k4_mul1, 8u, trellis::BOOK_MUL1, 2u, DTR_T2_BLK)
+PTR_PF_BOOK(ptr_pf4_k4_mul1, 8u, trellis::BOOK_MUL1, 4u, DTR_T4_BLK)
 PTR_PF_PMCGX(ptr_pf1_pmcgx_t, 1u, DTR_T1_BLK)
 PTR_PF_PMCGX(ptr_pf2_pmcgx_t, 2u, DTR_T2_BLK)
 PTR_PF_PMCGX(ptr_pf4_pmcgx_t, 4u, DTR_T4_BLK)

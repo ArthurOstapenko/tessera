@@ -72,12 +72,15 @@ pub(crate) fn pf_blk(entry: &str, bm: usize) -> (&'static str, u32) {
 const MAX_SPLIT_MIN_BLOCKS: u32 = 4;
 
 fn split_entry_name(k: &PickedTrellisSplit) -> &'static str {
-    let pmcgx = k.site.turned && k.book == 2;
-    match (pmcgx, k.bits) {
-        (true, 6) => "ptr_k3_pmcgx_sk_t",
-        (true, 8) => "ptr_k4_pmcgx_sk_t",
-        (true, _) => "ptr_pmcgx_sk_t",
-        (false, _) => "ptr_gen_sk",
+    let book = if k.site.turned { k.book } else { 0 };
+    match (book, k.bits) {
+        (2, 6) => "ptr_k3_pmcgx_sk_t",
+        (2, 8) => "ptr_k4_pmcgx_sk_t",
+        (2, _) => "ptr_pmcgx_sk_t",
+        (1, 4) => "ptr_k2_mul1_sk",
+        (1, 6) => "ptr_k3_mul1_sk",
+        (1, 8) => "ptr_k4_mul1_sk",
+        (_, _) => "ptr_gen_sk",
     }
 }
 
