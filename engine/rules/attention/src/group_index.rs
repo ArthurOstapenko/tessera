@@ -101,16 +101,18 @@ fn pool_groups<const RAGGED: bool>(
                 grp[dst + d as u64] = pooled;
                 sq += pooled * pooled;
             }
-            let inv = rsqrt(sq / dim as f32 + eps);
-            for d in 0..start {
-                grp[dst + d as u64] = grp[dst + d as u64] * inv * kn[d as u64];
+            if eps >= 0.0f32 {
+                let inv = rsqrt(sq / dim as f32 + eps);
+                for d in 0..dim {
+                    grp[dst + d as u64] = grp[dst + d as u64] * inv * kn[d as u64];
+                }
             }
             let gpos = (g * ratio) as f32;
             for pr in 0..(rope / 2) {
                 let i0 = start + 2 * pr;
                 let i1 = i0 + 1;
-                let x0 = grp[dst + i0 as u64] * inv * kn[i0 as u64];
-                let x1 = grp[dst + i1 as u64] * inv * kn[i1 as u64];
+                let x0 = grp[dst + i0 as u64];
+                let x1 = grp[dst + i1 as u64];
                 let ang = gpos * pow(theta, -((2 * pr) as f32) / rope as f32);
                 let c = cos(ang);
                 let sn = sin(ang);
