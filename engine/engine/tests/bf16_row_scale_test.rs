@@ -11,7 +11,7 @@ use tessera_interp::run;
 use tessera_lower::form::{BF16_FORM as BF, named};
 use tessera_lower::{
     Cluster, Compute, Device, Limits, LowerPlatform, Pins, Plan, Recipe, Scoped, Site, Source,
-    Weight, lower,
+    Weight, explain, lower,
 };
 use tessera_rules as _;
 use tessera_run::{gpu, open};
@@ -191,8 +191,10 @@ fn row_scale_add_selection() {
     );
     let sm75 = cuda_plat("sm_75");
     for (gr, fl) in [(&g_bf, 2), (&g_f32, 4)] {
-        let e = lower(gr, 0, &[(Rows, 512)], &dev_bf(&sm75, fl)).unwrap_err();
-        assert!(e.to_string().contains("requires bf16 tensor tiles"));
+        let d = dev_bf(&sm75, fl);
+        assert!(unfused(&low(gr, 512, &d)));
+        let r = explain(gr, 0, &[(Rows, 512)], &d).unwrap();
+        assert!(r.has_fallbacks() && r.format(10).contains("requires bf16 tensor tiles"));
     }
 }
 
