@@ -121,7 +121,7 @@ fn packed_accepts(_: &PackedAttend, input: usize, form: &dyn Stored) -> bool {
 fn packed_needs(k: &PackedAttend) -> Needs {
     Needs {
         tile: k.rocm,
-        bf16_tile: !k.rocm,
+        fp16_tile: !k.rocm,
         ..needs(
             if k.rocm { Backend::Rocm } else { Backend::Cuda },
             packed_smem(k.rocm, k.attn.width),

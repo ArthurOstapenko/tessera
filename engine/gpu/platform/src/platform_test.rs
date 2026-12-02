@@ -25,7 +25,12 @@ fn table_resolves() {
     assert!(row_for("cuda sm_90").is_some_and(|r| r.pdl));
     let bf16 = |id: &str| row_for(id).and_then(|r| r.bf16_tile);
     assert_eq!(bf16("cuda sm_121"), Some([16, 8, 16]));
+    assert_eq!(bf16("cuda sm_75"), None);
     assert_eq!(bf16("rocm gfx11_5"), None);
+    let fp16 = |id: &str| row_for(id).and_then(|r| r.fp16_tile);
+    assert_eq!(fp16("cuda sm_75"), Some([16, 8, 8]));
+    assert_eq!(fp16("cuda sm_70"), None);
+    assert_eq!(fp16("cuda sm_121"), Some([16, 8, 16]));
     let mxfp8 = |id: &str| row_for(id).and_then(|r| r.mxfp8_tile);
     assert_eq!(mxfp8("cuda sm_121"), Some([16, 8, 32]));
     assert_eq!(mxfp8("cuda sm_100"), None);

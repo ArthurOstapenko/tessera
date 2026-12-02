@@ -165,9 +165,11 @@ TESSERA_FN void blk_store(const u32 reg[8], u32 tid, u32* smem) {
 
 // Packed f16x2 max of two non-negative values.
 TESSERA_FN u32 max_f16x2(u32 a, u32 b) {
-    u32 out;
-    asm("max.f16x2 %0, %1, %2;" : "=r"(out) : "r"(a), "r"(b));
-    return out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 out; asm("max.f16x2 %0, %1, %2;" : "=r"(out) : "r"(a), "r"(b)); return out;
+#else
+    return ((a & 0xffffu) > (b & 0xffffu) ? (a & 0xffffu) : (b & 0xffffu)) | ((a & ~0xffffu) > (b & ~0xffffu) ? (a & ~0xffffu) : (b & ~0xffffu));
+#endif
 }
 
 TESSERA_FN u32 fma_f16x2(u32 a, u32 b, u32 c) {

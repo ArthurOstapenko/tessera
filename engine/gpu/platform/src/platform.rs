@@ -15,6 +15,9 @@ pub struct Row {
     /// The matrix unit's tile: rows, columns, depth. None: no unit.
     #[serde(default)]
     pub tile: Option<[usize; 3]>,
+    /// The unit's fp16 tile with f32 sums, if any.
+    #[serde(default)]
+    pub fp16_tile: Option<[usize; 3]>,
     /// The unit's bf16 tile with f32 sums, if any.
     #[serde(default)]
     pub bf16_tile: Option<[usize; 3]>,
@@ -94,6 +97,11 @@ impl LowerPlatform {
     /// The matrix unit's tile, if the table lists one.
     pub fn tile(&self) -> Option<[usize; 3]> {
         self.row.as_ref()?.tile
+    }
+
+    /// The fp16 tile, if the table lists one.
+    pub fn fp16_tile(&self) -> Option<[usize; 3]> {
+        self.row.as_ref()?.fp16_tile
     }
 
     /// The bf16 tile, if the table lists one.
@@ -197,8 +205,9 @@ impl Platform {
             memory: host_memory(),
             ..Self::assumed(limits)
         };
-        // The executor also reads bf16 parts.
+        // The executor also reads fp16 and bf16 parts.
         if let Some(row) = host.row.as_mut() {
+            row.fp16_tile = Some([16, 8, 16]);
             row.bf16_tile = Some([16, 8, 16]);
         }
         host

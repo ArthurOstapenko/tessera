@@ -188,14 +188,13 @@ fn select_with(
     };
     tree.lanes = device.platform.limits.lanes;
     let backend = tessera_engine_settings::Backend::named(&device.platform.backend);
-    // The host plays tiles at any lane count.
-    tree.tile_lanes = match (
-        device.platform.backend == tessera_platform::LowerPlatform::HOST,
-        backend,
-    ) {
-        (true, _) => tree.lanes,
-        (false, Some(backend)) => tessera_codegen::tile_lanes(backend, tree.lanes),
-        (false, None) => tessera_codegen::TILE_LANES,
+    // Devices without matrix tiles fall back to split lanes.
+    let is_host = device.platform.backend == tessera_platform::LowerPlatform::HOST;
+    tree.tile_lanes = match (device.platform.tile().is_some(), is_host, backend) {
+        (false, _, _) => 0,
+        (true, true, _) => tree.lanes,
+        (true, false, Some(b)) => tessera_codegen::tile_lanes(b, tree.lanes),
+        (true, false, None) => tessera_codegen::TILE_LANES,
     };
     tree.kept_rows = device.kept_rows;
     tree.kept_alloc_rows = device.kept_alloc_rows;

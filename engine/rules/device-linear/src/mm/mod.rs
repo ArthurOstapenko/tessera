@@ -346,8 +346,10 @@ fn mm_emits(k: &FastMm, form: &dyn Stored) -> bool {
 }
 
 fn mm_needs(k: &FastMm) -> Needs {
+    let i4 = k.form.name() == "int4_g32";
     Needs {
-        bf16_tile: k.kind != MmKind::F32Narrow,
+        fp16_tile: i4,
+        bf16_tile: !i4 && k.kind != MmKind::F32Narrow,
         mxfp8_tile: k.kind.needs_mxfp8_tile(),
         dynamic_shared: k.kind.dynamic_smem(),
         ..needs(

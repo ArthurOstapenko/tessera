@@ -27,7 +27,7 @@ constexpr u32 DTR_TILE = 512u;
 #define DTR_T8_BLK 2
 #endif
 #ifndef DTR_T16_BLK
-#define DTR_T16_BLK 2
+#define DTR_T16_BLK ((!DTR_MX8 && __CUDA_ARCH__ < 800) ? 1 : 2)
 #endif
 #ifndef DTR_GEN4_BLK
 #define DTR_GEN4_BLK 2

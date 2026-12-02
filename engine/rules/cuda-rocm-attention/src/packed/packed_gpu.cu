@@ -43,9 +43,7 @@ TESSERA_FN u32 shfl_xor_u32(u32 v, int mask) {
 }
 
 TESSERA_FN u32 pack_f16x2(float lo, float hi) {
-    u32 out;
-    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(clamp_f16(lo)), "f"(clamp_f16(hi)));
-    return out;
+    return prim::to_fp16x2(lo, hi);
 }
 
 TESSERA_FN u32 load_f16x2(const float* p) {
@@ -54,10 +52,21 @@ TESSERA_FN u32 load_f16x2(const float* p) {
 }
 
 TESSERA_FN void mma_f16(float d[4], const u32 a[4], const u32 b[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(b[0]));
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[2]), "r"(a[3]), "r"(b[1]));
+#endif
 }
 
 TESSERA_FN void ldm_x4(u32& r0, u32& r1, u32& r2, u32& r3, const void* ptr) {

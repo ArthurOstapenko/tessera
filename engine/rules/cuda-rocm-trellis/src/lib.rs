@@ -133,7 +133,7 @@ fn dtr_tile(tree: &Tree, rule: &str, m: usize) -> usize {
 
 pub(crate) fn dtr_needs(bytes: usize) -> Needs {
     Needs {
-        bf16_tile: true,
+        fp16_tile: true,
         ..cuda_needs(bytes)
     }
 }

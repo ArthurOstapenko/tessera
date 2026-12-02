@@ -744,6 +744,9 @@ fn tiled_needs(schedule: &Schedule, parts: u32, lanes: usize) -> Needs {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.tile_lanes == 0 {
+        return None;
+    }
     let (product, reads) = Product::find_if(tree, at, |m| m.picked.is_none())?;
     let target = Target {
         rows: product.m as u64,
