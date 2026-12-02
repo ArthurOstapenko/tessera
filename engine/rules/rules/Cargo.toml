@@ -7,6 +7,9 @@ publish.workspace = true
 description = "Links every lowering rule crate"
 
 [dependencies]
+tessera-codegen = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-lower = { workspace = true }
 tessera-attention = { workspace = true }
 tessera-cpu = { workspace = true }
 tessera-cuda-attention = { workspace = true }
@@ -22,3 +25,11 @@ tessera-metal-attention = { workspace = true }
 tessera-metal-kernels = { workspace = true }
 tessera-metal-linear = { workspace = true }
 tessera-rocm-linear = { workspace = true }
+
+[dev-dependencies]
+tessera-gpukit = { workspace = true }
+tessera-interp = { workspace = true }
+tessera-run = { workspace = true }
+tessera-run-device = { workspace = true }
+tessera-testkit = { workspace = true }
+tessera-trace = { workspace = true }

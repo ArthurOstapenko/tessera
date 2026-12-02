@@ -896,3 +896,47 @@ pub fn with_bf16_x(mut g: Graph) -> Graph {
     }
     g
 }
+
+/// Hyper-connection pre-mix and residual injection over `Rows`.
+pub fn hyper_conn(dims: &[Dim], hidden: u64) -> Graph {
+    let mut ds = dims.to_vec();
+    ds.push(Dim::fixed(DimName::Hidden, hidden));
+    let m = Model::new(ds);
+    let ty = |shape: Vec<DimExpr>| Port {
+        role: Role::Logits,
+        ty: TensorType::new(shape, DType::F32),
+    };
+    let [hyper, mixes, y, scale, base] = m.entry(
+        EntryKind::Forward,
+        [
+            ty(vec![Rows.into(), 4u64.into(), DimName::Hidden.into()]),
+            ty(vec![Rows.into(), 8u64.into()]),
+            ty(vec![Rows.into(), DimName::Hidden.into()]),
+            ty(vec![2u64.into()]),
+            ty(vec![8u64.into()]),
+        ],
+    );
+    let swap = [0u32, 2, 1];
+    let scaled = mixes
+        .reshape(vec![Rows.into(), 2u64.into(), 4u64.into()])
+        .permute(&swap)
+        .mul(&scale)
+        .permute(&swap)
+        .reshape(vec![Rows.into(), 8u64.into()])
+        .add(&base);
+    let pre = scaled.slice(1, 0u64, 4u64).act(Act::Sigmoid).shift(0.01);
+    let post = scaled
+        .slice(1, 4u64, 4u64)
+        .act(Act::Sigmoid)
+        .scale(2.0)
+        .shift(0.01);
+    let mixed = hyper.mix(1, &pre);
+    let y_exp = y
+        .reshape(vec![Rows.into(), 1u64.into(), DimName::Hidden.into()])
+        .expand(1, 4u64);
+    let w_exp = post
+        .reshape(vec![Rows.into(), 4u64.into(), 1u64.into()])
+        .expand(2, DimName::Hidden);
+    let next = hyper.add(&y_exp.mul(&w_exp));
+    m.finish([(Role::Logits, &next), (Role::Logits, &mixed)])
+}

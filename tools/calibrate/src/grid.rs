@@ -8,9 +8,9 @@ use tessera_lower::{Device, Pins, Settings, Step, Tensor, View, lower};
 use tessera_run::{Run, open};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{
-    attention, blocks, chain, clipped, delta, indexed, indexed_rows, indexer, layer_norm, linear,
-    mla_prep, neighbours, packed_attention, pair_rms, picked, residual_norm, rotation, routed,
-    rows, table, turned,
+    attention, blocks, chain, clipped, delta, hyper_conn, indexed, indexed_rows, indexer,
+    layer_norm, linear, mla_prep, neighbours, packed_attention, pair_rms, picked, residual_norm,
+    rotation, routed, rows, table, turned,
 };
 use tessera_trace::{Dim, Graph, TensorType};
 
@@ -292,6 +292,7 @@ impl Grid {
         }
         for &width in &self.widths {
             cases.push(by_rows(residual_norm(&one, width)));
+            cases.push(by_rows(hyper_conn(&one, width)));
             cases.push(by_rows(pair_rms(&one, width)));
             cases.push(by_rows(clipped(&one, width)));
             cases.push(by_rows(layer_norm(&one, width)));

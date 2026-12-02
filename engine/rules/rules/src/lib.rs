@@ -15,3 +15,5 @@ use tessera_metal_kernels as _;
 use tessera_metal_linear as _;
 use tessera_rocm_kernels as _;
 use tessera_rocm_linear as _;
+
+mod hc;
