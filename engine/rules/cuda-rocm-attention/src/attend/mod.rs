@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod attend_test;
+mod gqa256;
 mod group_index;
 mod stage;
 #[cfg(test)]
