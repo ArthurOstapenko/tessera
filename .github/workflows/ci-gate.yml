@@ -54,6 +54,8 @@ jobs:
           WR_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           WR_EVENT: ${{ github.event.workflow_run.event }}
           WR_SHA: ${{ github.event.workflow_run.head_sha }}
+          WR_HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_ACTION: ${{ github.event.action }}
           PR_SHA: ${{ github.event.pull_request.head.sha }}
