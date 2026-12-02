@@ -105,6 +105,11 @@ impl Route {
         self.spec.width > cap.max(256) && self.spec.width <= 512
     }
 
+    /// Small-batch 4-warp single-row path for 512-wide routing.
+    fn wave512_block(&self) -> bool {
+        self.wave512() && self.spec.rows <= 32 && self.tune.wave512_warps() == 4
+    }
+
     /// The row exceeds one lane group's registers.
     fn wide(&self) -> bool {
         !self.wave512() && self.spec.width > self.tune.slots() * LANES
@@ -135,7 +140,9 @@ impl Route {
     /// The picked scores, plus the wide entry's reduction.
     fn group_bytes(&self) -> usize {
         let max_k = self.tune.max_k();
-        if self.wave512() {
+        if self.wave512_block() {
+            4 * max_k * 12
+        } else if self.wave512() {
             0
         } else if self.wide() {
             8 * (self.tune.warps() + max_k)
@@ -200,7 +207,7 @@ fn route_load(k: &Route, _: usize) -> Option<Load> {
         0
     };
     let id_b = if s.write_ids { 4 } else { 0 };
-    let total_threads = if k.wave512() {
+    let total_threads = if k.wave512() && !k.wave512_block() {
         s.rows * LANES
     } else {
         s.rows * threads
@@ -256,7 +263,7 @@ fn route_launches(k: &Route, step: &Step) -> Vec<Launch> {
         Arg::count(mode_flags),
         Arg::count(usize::from(s.write_ids)),
     ];
-    let across = if k.wave512() {
+    let across = if k.wave512() && !k.wave512_block() {
         s.rows.div_ceil(k.tune.wave512_warps())
     } else {
         s.rows

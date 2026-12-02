@@ -199,10 +199,131 @@ extern "C" __global__ __launch_bounds__(TESSERA_LANES) void rocm_route_wave_bf16
         bias_bf16, route_mode, write_ids);
 }
 
+namespace {
+
+TESSERA_FN u32 route_f32_ord(float v) {
+    u32 b = __float_as_uint(v + 0.0f);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+TESSERA_FN u64 route_pack_key(float v, u32 idx, float neg_inf) {
+    if (!(v > neg_inf)) return 0ull;
+    return (u64(route_f32_ord(v)) << 32u) | u64(0xffffffffu - idx);
+}
+
+TESSERA_FN void route_shfl_max64(u64& key, float& sc, int start_mask) {
+#pragma unroll
+    for (int mask = start_mask; mask > 0; mask >>= 1) {
+        u32 lo = u32(key), hi = u32(key >> 32u);
+#if defined(TESSERA_CUDA)
+        u32 olo = __shfl_xor_sync(0xffffffffu, lo, mask);
+        u32 ohi = __shfl_xor_sync(0xffffffffu, hi, mask);
+        float osc = __shfl_xor_sync(0xffffffffu, sc, mask);
+#else
+        u32 olo = __shfl_xor(lo, mask);
+        u32 ohi = __shfl_xor(hi, mask);
+        float osc = __shfl_xor(sc, mask);
+#endif
+        u64 okey = (u64(ohi) << 32u) | u64(olo);
+        if (okey > key) {
+            key = okey;
+            sc = osc;
+        }
+    }
+}
+
+// 4-warp parallel single-row top-k for width <= 512.
+TESSERA_FN void route_wave512_block(
+    const float* scores, const u8* bias, float* out_gates, u32* out_ids,
+    float route_scale, u32 width, u32 k, u32 first, u32 whole, u32 has_bias,
+    u32 bias_bf16, u32 route_mode, u32 write_ids, u32 scores_bf16, u32 out_bf16,
+    u32 add_bf16, u32 unit_bf16, u32 row) {
+    __shared__ u64 sm_k[4][ROUTE_MAX_K];
+    __shared__ float sm_s[4][ROUTE_MAX_K];
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    float neg_inf = route_neg_inf();
+    u64 base = u64(row) * width;
+
+    u64 rk[4];
+    float rs[4];
+#pragma unroll
+    for (u32 j = 0u; j < 4u; j++) {
+        u32 idx = tid + (j << 7u);
+        if (idx < width) {
+            float sc = route_score_at(scores, base + idx, scores_bf16);
+            float v = (has_bias != 0u)
+                ? route_add_bias(sc, bias, idx, bias_bf16, add_bf16)
+                : sc;
+            rk[j] = route_pack_key(v, idx, neg_inf);
+            rs[j] = sc;
+        } else {
+            rk[j] = 0ull;
+            rs[j] = 0.0f;
+        }
+    }
+#define ROUTE_SWAP(a, b)                                                   if (rk[b] > rk[a]) {                                                       u64 tk = rk[a]; rk[a] = rk[b]; rk[b] = tk;                             float ts = rs[a]; rs[a] = rs[b]; rs[b] = ts;                       }
+    ROUTE_SWAP(0, 1);
+    ROUTE_SWAP(2, 3);
+    ROUTE_SWAP(0, 2);
+    ROUTE_SWAP(1, 3);
+    ROUTE_SWAP(1, 2);
+#undef ROUTE_SWAP
+
+    u32 head = 0u;
+    for (u32 p = 0u; p < k; p++) {
+        u64 bk = (head == 0u) ? rk[0] : (head == 1u) ? rk[1]
+               : (head == 2u) ? rk[2] : (head == 3u) ? rk[3] : 0ull;
+        float bs = (head == 0u) ? rs[0] : (head == 1u) ? rs[1]
+                 : (head == 2u) ? rs[2] : (head == 3u) ? rs[3] : 0.0f;
+        u64 mk = bk;
+        float ms = bs;
+        route_shfl_max64(mk, ms, 16);
+        if (bk == mk && mk != 0ull) head++;
+        if (lane == 0u) {
+            sm_k[warp][p] = mk;
+            sm_s[warp][p] = ms;
+        }
+    }
+    prim::block_sync();
+
+    if (warp == 0u) {
+        u64 out_base = u64(row) * k;
+        u32 ptr = 0u;
+        float my_sc = 0.0f;
+        float sum = 0.0f;
+        for (u32 p = 0u; p < k; p++) {
+            u64 ck = (lane < 4u && ptr < k) ? sm_k[lane][ptr] : 0ull;
+            float cs = (lane < 4u && ptr < k) ? sm_s[lane][ptr] : 0.0f;
+            u64 mk = ck;
+            float ms = cs;
+            route_shfl_max64(mk, ms, 2);
+            if (lane < 4u && ck == mk && mk != 0ull) ptr++;
+            float wsc = route_lane((mk != 0ull) ? ms : 0.0f, 0u);
+            if (lane == p) my_sc = wsc;
+            if (lane == 0u) {
+                u32 bi = (mk != 0ull) ? (0xffffffffu - u32(mk)) : 0xffffffffu;
+                if (write_ids != 0u) out_ids[out_base + p] = (bi < width) ? (first + bi) : whole;
+                if (route_mode != 0u) sum += wsc;
+            }
+        }
+        if (route_mode != 0u) {
+            sum = route_lane(sum, 0u);
+            if (lane < k) {
+                route_store_norm_gate(
+                    out_gates, out_base + lane, my_sc, sum, route_scale, unit_bf16, out_bf16);
+            }
+        }
+    }
+}
+
+}  // namespace
+
 // Safe launch bound across wave512_warps 1..=8 (max 256 threads).
 constexpr u32 ROUTE_WAVE512_MAX_WARPS = ROUTE_WAVE512_WARPS > 8u ? ROUTE_WAVE512_WARPS : 8u;
 
-// Register-resident 1-wave/row router for 256 < width <= 512.
+// Register-resident 1-wave/row or 4-warp/row router for 256 < width <= 512.
 extern "C" __global__ __launch_bounds__(ROUTE_WAVE512_MAX_WARPS * TESSERA_LANES) void
 rocm_route_wave512(ROUTE_PARAMS) {
     u32 scores_bf16 = (route_mode >> 8u) & 1u;
@@ -210,6 +331,16 @@ rocm_route_wave512(ROUTE_PARAMS) {
     u32 add_bf16 = (route_mode >> 10u) & 1u;
     u32 unit_bf16 = (route_mode >> 11u) & 1u;
     route_mode &= 0xffu;
+
+    if (gridDim.x == rows && (blockDim.x >> 5u) == 4u && k <= ROUTE_MAX_K) {
+        if (blockIdx.x < rows) {
+            route_wave512_block(
+                scores, bias, out_gates, out_ids, route_scale, width, k, first, whole, has_bias,
+                bias_bf16, route_mode, write_ids, scores_bf16, out_bf16, add_bf16, unit_bf16,
+                blockIdx.x);
+        }
+        return;
+    }
 
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
