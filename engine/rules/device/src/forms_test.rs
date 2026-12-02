@@ -8,7 +8,7 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_host::exec::{self, ArgVal, Grid};
-use tessera_mem::block::{Code, Crumb, I8, Nibble, Scale};
+use tessera_mem::block::{Code, Crumb, F32Scale, I8, Nibble, Scale};
 use tessera_mem::trellis::{Codebook, form_for_half, packed};
 
 /// Lanes the tests run with.
@@ -353,10 +353,15 @@ fn block_reads_match() {
         (scales: $(($s:ident, $repr:ty, $smax:literal, $get:ident)),*;
          codes: $(($c:ident, $bits:literal, $cmax:literal, $field:ident)),*;) => {
             $({
-                let n = 1u32 << (8 * <$s as Scale>::BYTES);
+                let (n, stride): (u32, u32) = match <$s as Scale>::BYTES {
+                    1 => (256, 1),
+                    2 => (65536, 1),
+                    _ => (65536, 0x0001_0001),
+                };
                 let mut bytes = Vec::new();
                 for s in 0..n {
-                    bytes.extend_from_slice(&s.to_le_bytes()[..<$s as Scale>::BYTES]);
+                    let word = s.wrapping_mul(stride).to_le_bytes();
+                    bytes.extend_from_slice(&word[..<$s as Scale>::BYTES]);
                 }
                 let got = host_run(&scales_ir::<$s>(), &mut bytes, n);
                 for s in 0..n as usize {

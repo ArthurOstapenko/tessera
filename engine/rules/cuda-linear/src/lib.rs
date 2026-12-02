@@ -2,8 +2,79 @@
 
 #[cfg(test)]
 mod bounds_test;
+mod fp8_g128;
 mod mxfp8_k32;
 
 use tessera_device::module_text as kernel_text;
+use tessera_graph::Op;
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
+use tessera_lower::{T, Term, Tree};
 
 tessera_lower::kernel_header!("mxfp8_k32_tc.cuh");
+
+pub(crate) struct MatmulSite {
+    pub(crate) x_t: T,
+    pub(crate) w_t: T,
+    pub(crate) form: &'static dyn Stored,
+    pub(crate) m: usize,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
+    pub(crate) x_bf16: bool,
+    pub(crate) y_bf16: bool,
+}
+
+pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
+    match form.name() {
+        n if n == F32_FORM.name() => Some(false),
+        n if n == BF16_FORM.name() => Some(true),
+        _ => None,
+    }
+}
+
+pub(crate) fn match_matmul(
+    tree: &Tree,
+    at: T,
+    form_name: &str,
+    k_mult: usize,
+) -> Option<MatmulSite> {
+    let node = tree.node(at);
+    if node.term != Term::Op(Op::Matmul) {
+        return None;
+    }
+    let [x_t, w_t] = node.args[..] else {
+        return None;
+    };
+    if !tree.leaf(w_t) {
+        return None;
+    }
+    let w_node = tree.node(w_t);
+    if w_node.form.name() != form_name {
+        return None;
+    }
+    let [n, k] = w_node.shape[..] else {
+        return None;
+    };
+    if k == 0 || !k.is_multiple_of(k_mult) {
+        return None;
+    }
+    let x_bf16 = plain_bf16(tree.node(x_t).form)?;
+    let y_bf16 = plain_bf16(writable(node.form))?;
+    let x_elems = tree.elements(x_t);
+    if !x_elems.is_multiple_of(k) {
+        return None;
+    }
+    let m = x_elems / k;
+    if tree.elements(at) != m.checked_mul(n)? {
+        return None;
+    }
+    Some(MatmulSite {
+        x_t,
+        w_t,
+        form: w_node.form,
+        m,
+        n,
+        k,
+        x_bf16,
+        y_bf16,
+    })
+}

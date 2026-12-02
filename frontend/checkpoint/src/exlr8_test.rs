@@ -4,7 +4,7 @@ use crate::exlr8_fixture::{
 };
 use crate::{Offer, Stored};
 use std::path::Path;
-use tessera_engine::block::{INT4_G32, MXFP8};
+use tessera_engine::block::{FP8_G128, INT4_G32, MXFP8};
 use tessera_engine::storage::Form;
 use tessera_engine::{Bf16, trellis};
 
@@ -590,5 +590,38 @@ fn group_profiles() {
         Offer::packed_rows(&p, "h.weight", (1, 1)).unwrap(),
         floats(&vals[4..])
     );
+    check_fp8_g128(&dir.join("g128"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn check_fp8_g128(dir: &std::path::Path) {
+    let (out, inp) = (16usize, 256usize);
+    let vc: Vec<u8> = (0..out * inp).map(|i| ((i % 7) as u8) << 4).collect();
+    let vs: Vec<f32> = (0..out).map(|r| 0.001 * (r as f32 + 1.0)).collect();
+    let meta = [
+        ("format", "exlr8-v2"),
+        ("model_profile", "nemotron_parse"),
+        ("hf_names", r#"{"embed_tokens":"decoder.embed_tokens"}"#),
+    ];
+    write_meta(
+        &dir.join("exlr8-vocab.safetensors"),
+        &meta,
+        &[
+            (
+                "embed_tokens.record",
+                "I64",
+                vec![8],
+                record(5, out, inp, 0),
+            ),
+            ("embed_tokens.fp8", "U8", vec![out, inp], vc),
+            ("embed_tokens.scale", "F32", vec![out], floats(&vs)),
+        ],
+    );
+    let r = Release::open(dir);
+    let n = "decoder.embed_tokens.weight";
+    let s = r.slices().into_iter().find(|s| s.name == n).unwrap();
+    assert_eq!(s.stored, Stored::Form(&FP8_G128));
+    let ep = Offer::packed(&r, n).unwrap();
+    assert_eq!(FP8_G128.unpack_all(&ep), r.floats(n).unwrap());
+    assert_eq!(Offer::packed_rows(&r, n, (3, 4)).unwrap(), &ep[792..1848]);
 }

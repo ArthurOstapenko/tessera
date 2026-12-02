@@ -41,6 +41,16 @@ pub struct Nibble;
 /// Symmetric int2: 2-bit levels {-1.5, -0.5, +0.5, +1.5}.
 pub struct Crumb;
 
+/// Full-precision f32 block scale stored as raw IEEE bits.
+pub struct F32Scale(pub u32);
+
+impl From<f32> for F32Scale {
+    #[inline(always)]
+    fn from(x: f32) -> Self {
+        Self(x.to_bits())
+    }
+}
+
 /// Expands `$each` over the shared host and kernel block reads.
 // Bodies use only kernel operations, inlined in kernel text.
 #[macro_export]
@@ -50,6 +60,16 @@ macro_rules! block_fns {
             /// An f16 scale: two bytes, low first.
             fn f16_scale(p: Buf<U8>) -> f32 {
                 (p[0] as u32 | ((p[1] as u32) << 8)).f16(0)
+            }
+
+            /// An f32 scale: four bytes, low first.
+            fn f32_scale(p: Buf<U8>) -> f32 {
+                f32::from_bits(
+                    p[0] as u32
+                        | ((p[1] as u32) << 8)
+                        | ((p[2] as u32) << 16)
+                        | ((p[3] as u32) << 24),
+                )
             }
 
             /// An e4m3 scale: one byte.
@@ -124,8 +144,8 @@ crate::block_fns!(host_fns);
 macro_rules! block_reads {
     ($each:ident) => {
         $each! {
-            scales: (F16, u16, 65504.0, f16_scale), (E4M3, u8, 448.0, e4m3_scale),
-                (E8M0, u8, 1.7014118e38, e8m0_scale);
+            scales: (F16, u16, 65504.0, f16_scale), (F32Scale, u32, 3.4028235e38, f32_scale),
+                (E4M3, u8, 448.0, e4m3_scale), (E8M0, u8, 1.7014118e38, e8m0_scale);
             codes: (E2M1, 4, 6.0, e2m1_field), (E4M3, 8, 448.0, e4m3_field),
                 (I8, 8, 127.0, i8_field), (Nibble, 4, 8.0, nibble_field),
                 (Crumb, 2, 1.5, crumb_field);
@@ -491,6 +511,7 @@ macro_rules! block_forms {
             (INT4_G128, "int4_g128", 7, F16, Nibble, 128, false, false, "`INT4_G32` with groups of 128."),
             (INT2_G32, "int2_g32", 17, F16, Crumb, 32, false, false, "Group-wise int2: an f16 scale, then 32 2-bit codes."),
             (INT2_G128, "int2_g128", 18, F16, Crumb, 128, false, false, "`INT2_G32` with groups of 128."),
+            (FP8_G128, "fp8_g128", 31, F32Scale, E4M3, 128, false, false, "Block fp8: an f32 scale, then 128 e4m3 codes."),
         }
     };
 }

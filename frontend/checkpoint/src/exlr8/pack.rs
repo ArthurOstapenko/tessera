@@ -66,13 +66,15 @@ pub(crate) fn pack_blocks(
     out
 }
 
-/// Rows `first..first + count` of an fp8-row matrix, as bf16.
-pub(crate) fn fp8_row_bf16(
+/// Converts fp8-row rows in parallel.
+fn fp8_row_map(
     f: View<'_>,
     name: &str,
     out_total: usize,
     inp: usize,
     (first, count): (usize, usize),
+    row_bytes: usize,
+    convert: impl Fn(&[u8], &[u8], &mut [u8]) + Sync,
 ) -> Result<Vec<u8>, Error> {
     if first + count > out_total {
         return Err(Error::DType(format!("{name}: {count} rows of {out_total}")));
@@ -90,18 +92,7 @@ pub(crate) fn fp8_row_bf16(
         (first * 4) as u64,
         Some((count * 4) as u64),
     )?;
-    let lut = e4m3_lut();
-    let mut out = vec![0u8; count * inp * 2];
-    let convert = |c_chunk: &[u8], s_chunk: &[u8], dst: &mut [u8]| {
-        let rows = c_chunk.chunks_exact(inp);
-        let scs = s_chunk.as_chunks::<4>().0;
-        for ((row, sc), dst_row) in rows.zip(scs).zip(dst.chunks_exact_mut(inp * 2)) {
-            let scale = f32::from_le_bytes(*sc);
-            for (&b, slot) in row.iter().zip(dst_row.as_chunks_mut::<2>().0) {
-                *slot = narrow(&(lut[b as usize] * scale));
-            }
-        }
-    };
+    let mut out = vec![0u8; count * row_bytes];
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(count);
@@ -116,13 +107,61 @@ pub(crate) fn fp8_row_bf16(
                 let take = per.min(s_rest.len() / 4);
                 let (c_head, c_tail) = c_rest.split_at(take * inp);
                 let (s_head, s_tail) = s_rest.split_at(take * 4);
-                let (o_head, o_tail) = o_rest.split_at_mut(take * inp * 2);
+                let (o_head, o_tail) = o_rest.split_at_mut(take * row_bytes);
                 (c_rest, s_rest, o_rest) = (c_tail, s_tail, o_tail);
-                scope.spawn(move || convert(c_head, s_head, o_head));
+                let conv = &convert;
+                scope.spawn(move || conv(c_head, s_head, o_head));
             }
         });
     }
     Ok(out)
+}
+
+/// Rows `first..first + count` of an fp8-row matrix, as bf16.
+pub(crate) fn fp8_row_bf16(
+    f: View<'_>,
+    name: &str,
+    out_total: usize,
+    inp: usize,
+    rows: (usize, usize),
+) -> Result<Vec<u8>, Error> {
+    let lut = e4m3_lut();
+    fp8_row_map(f, name, out_total, inp, rows, inp * 2, |c, s, dst| {
+        let row_iter = c.chunks_exact(inp);
+        let scs = s.as_chunks::<4>().0;
+        for ((row, sc), dst_row) in row_iter.zip(scs).zip(dst.chunks_exact_mut(inp * 2)) {
+            let scale = f32::from_le_bytes(*sc);
+            for (&b, slot) in row.iter().zip(dst_row.as_chunks_mut::<2>().0) {
+                *slot = narrow(&(lut[b as usize] * scale));
+            }
+        }
+    })
+}
+
+/// Rows `first..first + count` of an fp8-row matrix, as fp8_g128.
+pub(crate) fn fp8_row_g128(
+    f: View<'_>,
+    name: &str,
+    out_total: usize,
+    inp: usize,
+    rows: (usize, usize),
+) -> Result<Vec<u8>, Error> {
+    let row_bytes = (inp / 128) * 132;
+    fp8_row_map(f, name, out_total, inp, rows, row_bytes, |c, s, dst| {
+        let row_iter = c.chunks_exact(inp);
+        let scs = s.as_chunks::<4>().0;
+        for ((row, sc), dst_row) in row_iter.zip(scs).zip(dst.chunks_exact_mut(row_bytes)) {
+            for (src_blk, dst_blk) in row
+                .as_chunks::<128>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<132>().0)
+            {
+                dst_blk[..4].copy_from_slice(sc);
+                dst_blk[4..].copy_from_slice(src_blk);
+            }
+        }
+    })
 }
 
 /// Packs a rotated trellis matrix in one allocation.

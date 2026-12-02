@@ -18,3 +18,48 @@ fn mxfp8_k32_rejects_wrap() {
     assert!(check_bounds(1, 2560, 320, 4).is_some());
     assert!(check_bounds(2048, 2560, 320, 1).is_some());
 }
+
+#[test]
+fn fp8_g128_lowers() {
+    use tessera_graph::DimName::*;
+    use tessera_graph::{DType, Dim, Port};
+    use tessera_lower::form::named;
+    use tessera_lower::{Device, Limits, Pins, Platform, explain};
+    use tessera_trace::{EntryKind, Linear, Model, Role, Weights, declare};
+
+    #[derive(Weights)]
+    struct W {
+        #[shape(Hidden, Ffn)]
+        w: Linear,
+    }
+
+    let form = named("fp8_g128").expect("fp8_g128 form");
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 8),
+        Dim::fixed(Hidden, 256),
+        Dim::fixed(Ffn, 64),
+    ]);
+    let w: W = declare(&m);
+    let p = Port {
+        role: Role::Tokens,
+        ty: tessera_graph::TensorType::new([Rows, Hidden], DType::F32),
+    };
+    let [x] = m.entry(EntryKind::Forward, [p]);
+    let y = x.matmul(&w.w);
+    let g = m.finish([(Role::Logits, &y)]);
+    for backend in ["cuda", "rocm"] {
+        let plat = Platform {
+            backend: backend.into(),
+            ..Platform::assumed(Limits::assumed())
+        };
+        let dev = Device::default().on(plat).pinned(Pins::all(form));
+        for rows in [1u64, 2] {
+            let r = explain(&g, 0, &[(Rows, rows)], &dev).unwrap();
+            assert!(
+                !r.has_fallbacks(),
+                "{backend} rows={rows}: {}",
+                r.format(10)
+            );
+        }
+    }
+}

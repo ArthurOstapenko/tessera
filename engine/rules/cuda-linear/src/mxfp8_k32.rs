@@ -1,8 +1,9 @@
 //! Fused MXFP8 HyperConn up-mix and K%32 linear CUDA rules.
 
+use crate::{match_matmul, plain_bf16};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
+use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree,
@@ -178,14 +179,6 @@ impl ExecMode {
                 threads: MM_TC_THREADS,
             },
         }
-    }
-}
-
-fn plain_bf16(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        n if n == F32_FORM.name() => Some(false),
-        n if n == BF16_FORM.name() => Some(true),
-        _ => None,
     }
 }
 
@@ -594,60 +587,38 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
 }
 
 fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let node = tree.node(at);
-    if node.term != Term::Op(Op::Matmul) {
+    let site = match_matmul(tree, at, "mxfp8", 32)?;
+    if site.k.is_multiple_of(256) {
         return None;
     }
-    let [x_t, w_t] = node.args[..] else {
-        return None;
-    };
-    if !tree.leaf(w_t) {
-        return None;
-    }
-    let w_node = tree.node(w_t);
-    if w_node.form.name() != "mxfp8" {
-        return None;
-    }
-    let [n, k] = w_node.shape[..] else {
-        return None;
-    };
-    if !k.is_multiple_of(32) || k.is_multiple_of(256) {
-        return None;
-    }
-    let x_bf16 = plain_bf16(tree.node(x_t).form)?;
-    let y_bf16 = plain_bf16(writable(node.form))?;
-    let x_elems = tree.elements(x_t);
-    if k == 0 || !x_elems.is_multiple_of(k) {
-        return None;
-    }
-    let m = x_elems / k;
-    if tree.elements(at) != m.checked_mul(n)? {
-        return None;
-    }
-    check_bounds(m, n, k, 1)?;
+    check_bounds(site.m, site.n, site.k, 1)?;
     let mut flags = 0u32;
-    if x_bf16 {
+    if site.x_bf16 {
         flags |= FLAG_X_BF16;
     }
-    if y_bf16 {
+    if site.y_bf16 {
         flags |= FLAG_Y_BF16;
     }
     let allow_tc = tree.compute_at(at) == Compute::Bf16;
-    let mode = ExecMode::pick(m, 1, allow_tc, false);
+    let mode = ExecMode::pick(site.m, 1, allow_tc, false);
     let target = Target {
-        rows: m as u64,
+        rows: site.m as u64,
         chip: &tree.chip,
     };
     let kernel = MmMx8K32 {
-        m,
-        n,
-        k,
+        m: site.m,
+        n: site.n,
+        k: site.k,
         flags,
         mode,
-        form: w_node.form,
+        form: site.form,
         tune: PORT.tune(&tree.knobs, &target),
     };
-    Some(vec![Draft::new(kernel, [x_t, w_t], m * n)])
+    Some(vec![Draft::new(
+        kernel,
+        [site.x_t, site.w_t],
+        site.m * site.n,
+    )])
 }
 
 cuda_rule!("cuda_mm_mxfp8_k32", propose_mm_k32);

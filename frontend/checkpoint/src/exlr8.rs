@@ -12,7 +12,7 @@ use crate::file::{Error, File};
 use crate::offer::{Offer, Slice, Stored};
 #[cfg(test)]
 pub(crate) use format::Xxh64;
-use format::{BF16, FP32, ROWS, block_form, coded, codes, halves, matrix, packed_dense, record};
+use format::{BF16, FP32, ROWS, coded, codes, dense_stored, halves, matrix, packed_dense, record};
 use pack::open_local;
 use qheal::{QHeal, View};
 use shard::{Dense, Groups, Shard, layer_prefix, past};
@@ -742,14 +742,10 @@ impl Release {
             let (Some(suh), Some(svh)) = (side("suh"), side("svh")) else {
                 // Other formats decode to the HF weight.
                 if let Ok(r) = r {
-                    let stored = match r.format {
-                        FP32 => Stored::F32,
-                        format => block_form(format).map_or(Stored::BF16, Stored::Form),
-                    };
                     out.push(Slice {
                         name: name("weight"),
                         shape: vec![r.out, r.inp],
-                        stored,
+                        stored: dense_stored(&r),
                     });
                 }
                 continue;

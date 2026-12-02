@@ -1,6 +1,6 @@
 //! exlr8 matrix formats: records and their decoders.
 
-use super::pack::{e4m3_lut, fp8_row_bf16, pack_blocks, pack_turned};
+use super::pack::{e4m3_lut, fp8_row_bf16, fp8_row_g128, pack_blocks, pack_turned};
 use super::qheal::View;
 use crate::file::{Error, File};
 use crate::offer::narrow;
@@ -181,6 +181,21 @@ pub(crate) fn turned(
     pack_turned(f, name, r.out, r.inp, r.k, r.side, rows)
 }
 
+/// True if fp8-row aligns to fp8_g128 fast kernels.
+pub(crate) fn fp8_row_is_g128(out: usize, inp: usize) -> bool {
+    out.is_multiple_of(16) && inp.is_multiple_of(256)
+}
+
+/// Storage form reported for a non-trellis matrix record.
+pub(crate) fn dense_stored(r: &Record) -> crate::offer::Stored {
+    use crate::offer::Stored;
+    match r.format {
+        FP32 => Stored::F32,
+        FP8_ROW if fp8_row_is_g128(r.out, r.inp) => Stored::Form(&block::FP8_G128),
+        format => block_form(format).map_or(Stored::BF16, Stored::Form),
+    }
+}
+
 /// The block form a format's planes join into.
 pub(crate) fn block_form(format: i64) -> Option<&'static dyn Form> {
     match format {
@@ -319,6 +334,9 @@ pub(crate) fn packed_dense(
                     all.truncate(keep.end);
                     all.drain(..keep.start);
                     Ok(all.into_flattened())
+                }
+                FP8_ROW if fp8_row_is_g128(r.out, r.inp) => {
+                    fp8_row_g128(f, matrix, r.out, r.inp, range.unwrap_or((0, r.out)))
                 }
                 FP8_ROW => fp8_row_bf16(f, matrix, r.out, r.inp, range.unwrap_or((0, r.out))),
                 FP8_BLOCK => {

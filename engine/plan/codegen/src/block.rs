@@ -6,7 +6,7 @@ use crate::inline::{Inline, Pass};
 use crate::ir::{Expr, Helper};
 use crate::prelude::{Bits, Buf, F32x4, U8, device, helper, kernel};
 use tessera_graph::{E2M1, E4M3, E8M0, F16};
-use tessera_mem::block::{Block, Crumb, Encode, I8, Nibble, Scale};
+use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, Nibble, Scale};
 use tessera_mem::form::MlaInt4;
 
 /// A code, typed for kernel text.
@@ -106,6 +106,8 @@ fn four<S: LoadScale, C: LoadCode, const B: usize, const HALVES: bool, const HEA
     // Scales of two bytes keep the codes two-aligned.
     let w = if C::BITS == 2 {
         c[0] as u32
+    } else if S::BYTES == 4 && wide {
+        c.word(0)
     } else if S::BYTES == 2 && wide {
         c.half(0) | (c.half(2) << 16)
     } else if S::BYTES == 2 {

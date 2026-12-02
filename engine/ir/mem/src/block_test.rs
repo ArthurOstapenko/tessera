@@ -102,10 +102,11 @@ fn shares_round_trip() {
 
 #[test]
 fn pack_and_dot_edges() {
-    use crate::block::{INT2_G128, Nibble};
+    use crate::block::{FP8_G128, INT2_G128, Nibble};
 
     let forms: &[&dyn Form] = &[
         &Q8_0, &Q4_0, &NVFP4, &MXFP8, &MXFP4, &INT4_G32, &INT4_G128, &INT2_G32, &INT2_G128,
+        &FP8_G128,
     ];
     // Zero blocks must unpack to zero for every code bias.
     let zeros = vec![0.0f32; 128];
