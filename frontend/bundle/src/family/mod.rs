@@ -3,6 +3,9 @@
 pub(crate) mod decoder;
 pub mod encoder;
 pub mod ergo;
+pub mod ernie55;
+#[cfg(test)]
+mod ernie55_test;
 pub mod flux2;
 pub(crate) mod gemma4;
 pub mod hy4;

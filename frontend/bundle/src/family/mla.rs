@@ -30,6 +30,12 @@ const GLM53_VISION_SIDECARS: [&str; 4] = [
 
 /// Whether `json` reads as a DeepSeek-style config.
 fn probe(json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    if v["model_type"].as_str() == Some("ernie5_5_moe") || v.get("compress_ratios").is_some() {
+        return false;
+    }
     config(json, 1, 1).is_ok()
 }
 

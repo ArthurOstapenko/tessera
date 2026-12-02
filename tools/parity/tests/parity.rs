@@ -3,6 +3,7 @@
 mod deepseek;
 mod eg2;
 mod ergo;
+mod ernie55;
 mod gemma4;
 mod glm53;
 mod granite;

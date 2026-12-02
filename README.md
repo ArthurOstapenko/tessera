@@ -65,6 +65,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | --- | --- | --- |
 | `eg2` |  | `EmbeddingGemma2Model` |
 | `ergo` | `ergo` | `ErgoForCausalLM` |
+| `ernie55` | `ernie5_5_moe` | `Ernie5_5_MoeForCausalLM` |
 | `flux2` |  | `Flux2Transformer2DModel` |
 | `gemma4` | `gemma4`, `gemma4_unified` |  |
 | `granite` | `granite` |  |

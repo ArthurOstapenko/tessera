@@ -251,7 +251,7 @@ impl<D: Dense> Weights for SituMlp<D> {
     }
 }
 
-fn situ_join(gate: Tensor, up: Tensor, beta: f32, linear_beta: f32) -> Tensor {
+pub(crate) fn situ_join(gate: Tensor, up: Tensor, beta: f32, linear_beta: f32) -> Tensor {
     // Rewrite sigmoid via tanh so zero maps to zero.
     let half = gate.scale(1.0 / beta).act(Act::Tanh).scale(0.5 * beta);
     let g = half.add(&half.mul(&gate.scale(0.5).act(Act::Tanh)));
@@ -606,21 +606,17 @@ impl Pass<'_> {
                 LayerCache::Kda { .. } => panic!("expected MLA cache at layer {l}"),
             },
         };
-        let hits = q.matmul_rows(&k).act(Act::Relu);
         let by_head = h
             .matmul(&w.weights)
             .reshape(self.lead([DimExpr::Const(1), INDEX_HEADS.into()]));
-        let rank = self.lead([]).len() as u32 + 2;
-        let swap: Vec<u32> = (0..rank - 2).chain([rank - 1, rank - 2]).collect();
-        let scores = hits
-            .permute(&swap)
-            .matmul_rows(&by_head)
-            .reshape(self.lead([Context.into()]));
-        let seen = match self.step {
-            Some(_) => scores.causal(self.positions),
-            None => scores.mask(Mask::Causal),
-        };
-        seen.top_k(INDEX_KEEP)
+        score_index_keys(
+            &q,
+            &k,
+            &by_head,
+            &self.lead([]),
+            self.positions,
+            self.step.is_some(),
+        )
     }
 
     fn mla(&self, l: usize, w: &GatedMla, ix: Option<&Indexer>, h: &Tensor) -> Tensor {
@@ -760,6 +756,28 @@ fn absorbed(
     let out = out.slice(2, 0u64, LATENT).permute(&swap);
     out.matmul_rows(&set().slice(1, NOPE, HeadDim))
         .permute(&swap)
+}
+
+pub(crate) fn score_index_keys(
+    q: &Tensor,
+    k: &Tensor,
+    by_head: &Tensor,
+    lead: &[DimExpr],
+    positions: &Tensor,
+    is_step: bool,
+) -> Tensor {
+    let hits = q.matmul_rows(k).act(Act::Relu);
+    let rank = lead.len() as u32 + 2;
+    let swap: Vec<u32> = (0..rank - 2).chain([rank - 1, rank - 2]).collect();
+    let mut ctx_shape = lead.to_vec();
+    ctx_shape.push(Context.into());
+    let scores = hits.permute(&swap).matmul_rows(by_head).reshape(ctx_shape);
+    let seen = if is_step {
+        scores.causal(positions)
+    } else {
+        scores.mask(Mask::Causal)
+    };
+    seen.top_k(INDEX_KEEP)
 }
 
 /// Forward pass: tokens and positions `[Seqs, Context]` to logits.
