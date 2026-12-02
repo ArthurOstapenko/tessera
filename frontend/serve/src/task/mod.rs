@@ -24,7 +24,7 @@ pub(crate) use tune::route as tune_route;
 
 #[cfg(test)]
 mod generate_test;
-mod intake;
+pub(crate) mod intake;
 #[cfg(test)]
 mod intake_test;
 

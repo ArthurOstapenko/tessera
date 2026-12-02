@@ -4,21 +4,22 @@ use super::generate::{
     VISION_PATH, apply_host_tier, attach_kv, chat, check_lowering, config_with_vision, guides,
     lowering, open_vision, ready_ranks, repack_target, user_rules, wants_paged,
 };
-use super::tune::Served;
+use super::intake::Feed;
+use super::tune::{Asked, Served, Tuner};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
 use std::collections::HashMap;
 use std::time::Instant;
-use tessera_bundle::Bundle;
 use tessera_bundle::dflash::DFlash;
+use tessera_bundle::{Bundle, Weights};
 use tessera_engine::comm::Transport;
 use tessera_engine::sums::Sum;
 use tessera_engine::{
-    BatchDFlash, CostModel, Drafter, Engine, ModeTokens, Place, PleStore, Recipe, Request,
-    Settings, Sink, SpecLen, SpecStats, Speculate, Steps,
+    BatchDFlash, CostModel, Drafter, Engine, Graph, ModeTokens, Place, PleConfig, PleStore, Recipe,
+    Request, Settings, Sink, SpecLen, SpecStats, Speculate, Steps,
 };
-use tessera_tasks::{Generate, Steer};
+use tessera_tasks::{Generate, Job, Steer};
 
 pub static ENTRY: Entry = Entry {
     task: "generate",
@@ -80,8 +81,15 @@ pub(super) fn open_target(
     target: Bundle,
     settings: &Settings,
 ) -> Result<(Engine, Bundle, Recipe), String> {
-    let o = load.options;
     let target = repack_target(load, target)?;
+    let recipe = target_recipe(load.options, settings, &target);
+    let parts = (&target.graph, &target.weights, target.ple.as_ref());
+    let engine = open_engine(load.options, links, parts, &recipe, settings)?;
+    Ok((engine, target, recipe))
+}
+
+/// The recipe a target opens with.
+pub(super) fn target_recipe(o: &Options, settings: &Settings, target: &Bundle) -> Recipe {
     let mut recipe = lowering(o, target.pins.clone());
     if wants_paged(o, settings) && recipe.kept.page().is_none() {
         recipe.kept = Engine::paged_layout();
@@ -90,17 +98,27 @@ pub(super) fn open_target(
     if recipe.config.is_none() {
         recipe.config = target.config.clone();
     }
-    let count = target.graph.weights.len() as u32;
+    recipe
+}
+
+/// A target's graph, weights and host PLE table.
+pub(super) type Parts<'a> = (&'a Graph, &'a Weights, Option<&'a PleConfig>);
+
+/// Opens a target's graph under `recipe` and loads its weights.
+pub(super) fn open_engine(
+    o: &Options,
+    links: Option<Links>,
+    (graph, weights, ple): Parts<'_>,
+    recipe: &Recipe,
+    settings: &Settings,
+) -> Result<Engine, String> {
+    let count = graph.weights.len() as u32;
     let mut engine = phase(&o.progress, "target", |progress| {
         let mut engine = phase(progress, "compile", |_| {
-            o.ranks.open(
-                links,
-                target.graph.clone(),
-                o.max_model_len,
-                (&recipe, settings),
-            )
+            o.ranks
+                .open(links, graph.clone(), o.max_model_len, (recipe, settings))
         })?;
-        if let Some(ple) = target.ple.clone() {
+        if let Some(ple) = ple.cloned() {
             let mut store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
             if !engine.device().contains("sizing") {
                 let _ = store.prewarm_direct();
@@ -109,13 +127,13 @@ pub(super) fn open_target(
         }
         let shares: Vec<_> = (0..count).map(|at| engine.share(at)).collect();
         let shares = |at: u32| shares[at as usize];
-        (target.weights)
+        weights
             .each_counted(progress, count, shares, |at, w| engine.load_weight(at, w))
             .map_err(|e| format!("target weights: {e}"))?;
         Ok(engine)
     })?;
     ready_ranks(o, &mut engine, &o.progress)?;
-    Ok((engine, target, recipe))
+    Ok(engine)
 }
 
 /// The timer, links and rules a speculative entry starts with.
@@ -337,14 +355,36 @@ pub(crate) fn drive_batch(
         load.ready();
         return batch.follow().map_err(|e| e.to_string());
     }
-    let mut jobs = served.queue(load);
-    while let Some(started) = jobs.pull(batch.busy()) {
-        for (request, sink) in started {
-            batch.submit(request, sink);
+    drive_tuned(batch, &mut served.queue(load), None)?;
+    Ok(())
+}
+
+/// Steps `batch` until the queue closes or an apply waits.
+// A waiting apply pauses intake until running answers finish.
+pub(crate) fn drive_tuned(
+    batch: &mut impl SpecBatch,
+    jobs: &mut Feed<Job>,
+    tuner: Option<&Tuner>,
+) -> Result<Option<Asked>, String> {
+    loop {
+        if let Some(tuner) = tuner.filter(|t| t.asked()) {
+            if !batch.busy() {
+                return Ok(tuner.take());
+            }
+        } else {
+            let Some(started) = jobs.pull(batch.busy()) else {
+                return Ok(None);
+            };
+            let woke = started.is_empty();
+            for (request, sink) in started {
+                batch.submit(request, sink);
+            }
+            if woke && !batch.busy() && tuner.is_some_and(Tuner::asked) {
+                continue;
+            }
         }
         batch.step().map_err(|e| e.to_string())?;
     }
-    Ok(())
 }
 
 /// Collects backtick and tool-call marker tokens for adaptive mode tracking.
@@ -503,8 +543,25 @@ pub(super) fn serve(
     label: &str,
     spec: &mut impl SpecRun,
 ) -> Result<(), String> {
-    let mut jobs = served.queue(load);
-    while let Some(started) = jobs.pull(false) {
+    serve_tuned(settings, &mut served.queue(load), None, label, spec)?;
+    Ok(())
+}
+
+/// As `serve`, until an apply waits. Gives its recipe.
+pub(super) fn serve_tuned(
+    settings: &Settings,
+    jobs: &mut Feed<Job>,
+    tuner: Option<&Tuner>,
+    label: &str,
+    spec: &mut impl SpecRun,
+) -> Result<Option<Asked>, String> {
+    loop {
+        if let Some(tuner) = tuner.filter(|t| t.asked()) {
+            return Ok(tuner.take());
+        }
+        let Some(started) = jobs.pull(false) else {
+            return Ok(None);
+        };
         if started.is_empty() {
             spec.settle().map_err(|e| e.to_string())?;
             continue;
@@ -528,5 +585,4 @@ pub(super) fn serve(
             }
         }
     }
-    Ok(())
 }

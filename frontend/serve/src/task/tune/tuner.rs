@@ -323,6 +323,11 @@ impl Tuner {
         engine.profile_into(self.asks.clone(), Box::new(sink));
     }
 
+    /// Whether an apply waits for the loop.
+    pub(crate) fn asked(&self) -> bool {
+        lock(&self.reload).applying()
+    }
+
     /// The recipe an apply waits with, if any.
     pub(crate) fn take(&self) -> Option<Asked> {
         lock(&self.reload).take()

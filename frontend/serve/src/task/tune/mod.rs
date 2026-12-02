@@ -15,7 +15,8 @@ use tessera_engine::settings::FAST_MAX_ROWS;
 use tessera_engine::{Engine, Graph, Recipe};
 use tessera_tasks::api::{Generator, Model, Tokens, Tune};
 use tessera_tasks::{Generate, Job};
-pub(in crate::task) use tuner::{Asked, Tuner, prepare, reopen};
+pub(crate) use tuner::Tuner;
+pub(in crate::task) use tuner::{Asked, prepare, reopen};
 
 /// Profiles answers on the model, as `body` asks.
 fn measure(m: &Model, tune: &dyn Tune, body: &[u8]) -> Result<Value, String> {
@@ -82,6 +83,27 @@ pub(crate) struct Served {
     pub tune: Option<Arc<dyn Tune>>,
 }
 
+/// Builds a speculative loop's tuner on `wake`.
+fn build_tuner(
+    load: &Load,
+    engine: &mut Engine,
+    (graph, recipe): (&Graph, &Recipe),
+    wake: &Wake,
+    batched: bool,
+) -> Tuner {
+    let o = load.options;
+    // Single-slot loops skip `batch:rows` and serve one slot.
+    let (chunk, slots) = match batched {
+        true => (engine.chunk(o.max_batch_rows), o.slots),
+        false => (o.max_batch_rows.unwrap_or(FAST_MAX_ROWS), 1),
+    };
+    let waker = (Waker::Feed(wake.clone()), load.asks.clone());
+    let tuner = Tuner::new(&load.info.name, engine, graph, chunk, recipe, waker);
+    let tuner = tuner.ranked(!o.ranks.alone()).slots(slots);
+    tuner.attach(engine);
+    tuner
+}
+
 impl Served {
     /// Given `at`, a tuner profiles `engine` at that recipe.
     pub fn new(
@@ -91,17 +113,9 @@ impl Served {
         at: Option<(&Graph, &Recipe)>,
         batched: bool,
     ) -> Self {
-        let (o, wake) = (load.options, Wake::default());
-        let tune = at.map(|(graph, recipe)| {
-            // Single-slot loops skip `batch:rows` and serve one slot.
-            let (chunk, slots) = match batched {
-                true => (engine.chunk(o.max_batch_rows), o.slots),
-                false => (o.max_batch_rows.unwrap_or(FAST_MAX_ROWS), 1),
-            };
-            let waker = (Waker::Feed(wake.clone()), load.asks.clone());
-            let tuner = Tuner::new(&load.info.name, engine, graph, chunk, recipe, waker);
-            let tuner = tuner.ranked(!o.ranks.alone()).slots(slots);
-            tuner.attach(engine);
+        let wake = Wake::default();
+        let tune = at.map(|at| {
+            let tuner = build_tuner(load, engine, at, &wake, batched);
             Arc::new(Fixed(tuner)) as Arc<dyn Tune>
         });
         Self {
@@ -109,6 +123,35 @@ impl Served {
             wake,
             tune,
         }
+    }
+
+    /// Like `new`, allowing `/tune/apply` reloads on a single rank.
+    pub(crate) fn reloadable(
+        load: &Load,
+        generate: Generate,
+        engine: &mut Engine,
+        at: Option<(&Graph, &Recipe)>,
+        batched: bool,
+    ) -> (Self, Option<Arc<Tuner>>) {
+        let wake = Wake::default();
+        let (tune, live) = match at {
+            Some(at) => {
+                let tuner = build_tuner(load, engine, at, &wake, batched);
+                if load.options.ranks.alone() {
+                    let tuner = Arc::new(tuner);
+                    (Some(tuner.clone() as Arc<dyn Tune>), Some(tuner))
+                } else {
+                    (Some(Arc::new(Fixed(tuner)) as Arc<dyn Tune>), None)
+                }
+            }
+            None => (None, None),
+        };
+        let served = Self {
+            generate,
+            wake,
+            tune,
+        };
+        (served, live)
     }
 
     /// The job queue. A measure wakes the loop through it.

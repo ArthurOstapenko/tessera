@@ -2,11 +2,12 @@ use crate::Slot;
 use crate::mocks::{MockGenerator, call, json, loaded};
 use crate::start::Options;
 use crate::task::Load;
-use crate::task::draft::{SpecBatch, drive_batch};
-use crate::task::tune::Served;
+use crate::task::draft::{SpecBatch, drive_batch, drive_tuned};
+use crate::task::intake::{Arrival, Feed};
+use crate::task::tune::{Served, Tuner};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
 use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_engine::settings::FAST_MAX_ROWS;
 use tessera_engine::testing::{host_settings, open_engine};
@@ -238,9 +239,65 @@ fn spec_load(
     check(&load, &mut engine, (&g, &recipe), &slot);
 }
 
+/// Answers that each take three steps.
+#[derive(Default)]
+struct Answers {
+    left: Vec<usize>,
+    submitted: usize,
+    steps: usize,
+}
+
+impl SpecBatch for Answers {
+    fn busy(&self) -> bool {
+        !self.left.is_empty()
+    }
+
+    fn submit(&mut self, _: Request, _: Sink) {
+        self.left.push(3);
+        self.submitted += 1;
+    }
+
+    fn step(&mut self) -> Result<bool, Error> {
+        self.steps += 1;
+        for left in &mut self.left {
+            *left -= 1;
+        }
+        self.left.retain(|&l| l > 0);
+        Ok(true)
+    }
+
+    fn follow(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Verifies `drive_tuned` drains running answers while an apply waits.
+fn drain_on_apply(tuner: &Tuner) {
+    let (queue, jobs) = mpsc::channel();
+    let mut feed = Feed::new(jobs, Box::new(Arrival::default()));
+    let mut batch = Answers::default();
+    batch.submit(Request::default(), Box::new(|_| true));
+    let sink: Sink = Box::new(|_| true);
+    queue.send((Request::default(), sink)).unwrap();
+    // The running answer finishes. The queued one waits.
+    let asked = drive_tuned(&mut batch, &mut feed, Some(tuner)).unwrap();
+    assert_eq!(
+        asked.unwrap().recipe.shape.get("attn_res", "warps"),
+        Some(4)
+    );
+    assert_eq!((batch.steps, batch.submitted), (3, 1));
+    assert_eq!(feed.ready(false).len(), 1);
+    drop(queue);
+    assert!(drive_tuned(&mut batch, &mut feed, None).unwrap().is_none());
+}
+
 #[test]
 fn spec_measures() {
     spec_load(&[], None, |load, engine, at, slot| {
+        let (live, tuner) = Served::reloadable(load, words(), engine, Some(at), true);
+        let body = br#"{"recipe": {"shape": [["attn_res:warps", 4]]}}"#;
+        assert!(live.tune.unwrap().apply(body).is_ok());
+        drain_on_apply(&tuner.unwrap());
         let served = Served::new(load, words(), engine, Some(at), true);
         let stop = AtomicBool::new(false);
         let (ended, (got, refused)) = std::thread::scope(|s| {
@@ -259,6 +316,10 @@ fn spec_measures() {
 fn spec_schema() {
     let peers = Some("127.0.0.1:12001,127.0.0.1:12002");
     spec_load(&["batch:rows=2"], peers, |load, engine, at, _| {
+        let (fixed, live) = Served::reloadable(load, words(), engine, Some(at), true);
+        assert!(live.is_none());
+        let refused = fixed.tune.unwrap().apply(br#"{"recipe": {}}"#).unwrap_err();
+        assert!(refused.contains("cannot reload"), "{refused}");
         let mut schema = |batched| {
             let served = Served::new(load, words(), engine, Some(at), batched);
             served.tune.unwrap().schema()
