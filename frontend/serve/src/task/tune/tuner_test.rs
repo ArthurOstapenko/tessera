@@ -27,10 +27,11 @@ fn toy() -> (Engine, Graph, Recipe) {
         backend: Pick::Cpu,
         ..Settings::default()
     };
-    let recipe = Recipe {
+    let mut recipe = Recipe {
         barred: vec!["k".into()],
         ..Recipe::default()
     };
+    recipe.pins.mixed.insert("experts".into(), vec![2, 3]);
     let engine = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
     (engine, g, recipe)
 }
@@ -214,6 +215,7 @@ fn apply_keeps_fields() {
     assert_eq!(json(&slot, "/tune/apply", Some(ask.clone())).0, 400);
     let asked = tuner.take().unwrap();
     assert_eq!(asked.recipe.barred, ["k"]);
+    assert_eq!(asked.recipe.pins.mixed.get("experts"), Some(&vec![2, 3]));
     assert_eq!(asked.recipe.shape.get("attn_res", "warps"), Some(4));
     // Other ranks get the same ask to lower.
     let sent: Value = serde_json::from_slice(&asked.ask).unwrap();
@@ -249,6 +251,7 @@ fn prepare_lowers_ask() {
     };
     let recipe = prepare(&engine, &now, &ask(4), 4).unwrap();
     assert_eq!(recipe.barred, ["k"]);
+    assert_eq!(recipe.pins.mixed.get("experts"), Some(&vec![2, 3]));
     assert_eq!(recipe.shape.get("attn_res", "warps"), Some(4));
     let refused = prepare(&engine, &now, &ask(99), 4).unwrap_err();
     assert!(refused.contains("takes 1 to 32"), "{refused}");

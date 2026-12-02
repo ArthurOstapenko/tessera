@@ -367,6 +367,7 @@ fn merged(now: &Recipe, ask: &[u8], chunk: usize) -> Result<(Recipe, Lowers), St
     }
     let mut recipe: Recipe = serde_json::from_value(fields).map_err(|e| e.to_string())?;
     recipe.settle();
+    recipe.pins.mixed = now.pins.mixed.clone();
     recipe.rules = now.rules.clone();
     recipe.config = now.config.clone();
     let lowers = Lowers {
