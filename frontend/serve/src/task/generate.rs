@@ -832,6 +832,20 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         let start = Instant::now();
         let stopped = match (stopped, &tuner) {
             (Stopped::Retune(held, asked), Some(tuner)) => match agreed(&mut engine, &asked)? {
+                Ok(()) if o.ranks.alone() => {
+                    let fast = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        engine.retune(&asked.recipe)
+                    }));
+                    if matches!(fast, Ok(Ok(true))) {
+                        let seconds = start.elapsed().as_secs_f64();
+                        tuner.loaded(&engine, &asked.recipe, seconds, None);
+                        seat.loaded(engine.bytes(), seconds, engine.memory());
+                        source.recipe = asked.recipe;
+                        parked = held;
+                        continue;
+                    }
+                    Stopped::Retune(held, asked)
+                }
                 Ok(()) => Stopped::Retune(held, asked),
                 Err(e) => {
                     let seconds = start.elapsed().as_secs_f64();
