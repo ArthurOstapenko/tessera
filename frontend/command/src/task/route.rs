@@ -1,6 +1,6 @@
 //! A prompt or chat turn: a reply or a task.
 
-use super::{ENTRIES, Entry, Print, describe, entries, load, model};
+use super::{ENTRIES, Entry, describe, entries, load, model};
 use crate::source::{self, Source, Stop, kind};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal};
@@ -289,7 +289,7 @@ pub fn run(words: &[String]) -> Result<(), Stop> {
 pub fn chat(args: &[String]) -> Result<(), Stop> {
     let chat = Chat::parse(args, &|_| None).map_err(|_| Stop::Usage)?;
     let mut session = Session::open(chat.max_tokens, false)?;
-    let mut print = Print::default();
+    let mut print = super::terminal();
     while let Some(line) = print.turn() {
         let line = line.trim();
         if line.is_empty() {
@@ -321,7 +321,7 @@ struct Session {
 impl Session {
     fn open(max_tokens: Option<usize>, yes: bool) -> Result<Self, Stop> {
         let scope = Arc::new(Scope::default());
-        let progress = Print::default().progress().within(scope.clone());
+        let progress = super::terminal().progress().within(scope.clone());
         let source = Source::open_or_kind(None, None, progress.clone())?;
         let switches: &[String] = if GUIDED { &["--guided".into()] } else { &[] };
         let mut options = source.options(switches)?;
@@ -381,7 +381,10 @@ impl Session {
         }
         let (origin, words) = source::split(args)?;
         let rest = words.get(entry.words().len()..).unwrap_or_default();
-        let mut out = Both::default();
+        let mut out = Both {
+            print: super::terminal(),
+            collect: Collect::default(),
+        };
         tessera_frontend_settings::knobs(&knobs).map_err(Stop::Failed)?;
         let called = (entry.call)(origin, rest, &mut out);
         tessera_frontend_settings::knobs(&[]).map_err(Stop::Failed)?;
@@ -424,7 +427,7 @@ impl Session {
         let model = model(&self.slot);
         let failed = |e: tessera_tasks::Error| Stop::Failed(e.to_string());
         let text = model.render(&self.history).map_err(failed)?;
-        let mut print = Print::default();
+        let mut print = super::terminal();
         let answer = model.answer(&text, self.max_tokens, None, &mut |t| print.text(t));
         let answer = answer.map_err(failed)?;
         self.history.push(Message::text("assistant", answer.trim()));
@@ -433,13 +436,16 @@ impl Session {
 }
 
 /// Output for the person, also kept for the model.
-#[derive(Default)]
 struct Both {
-    print: Print,
+    print: Box<dyn Sink>,
     collect: Collect,
 }
 
 impl Sink for Both {
+    fn progress(&self) -> Progress {
+        self.print.progress()
+    }
+
     fn text(&mut self, piece: &str) {
         self.print.text(piece);
         self.collect.text(piece);
@@ -503,11 +509,11 @@ fn find(words: &str, token: Option<&str>) -> Result<Vec<String>, Stop> {
             true => "no test on record".to_string(),
             false => format!("tested on {}", pick.tested.join(", ")),
         };
-        eprintln!(
-            "tesserax: {words:?} is {} from the model catalog: {} ({size:.1} GB, {tested})",
+        super::terminal().note(&format!(
+            "{words:?} is {} from the model catalog: {} ({size:.1} GB, {tested})",
             family.family,
             recipe.weights.hf.as_deref().unwrap_or_default(),
-        );
+        ));
         return Ok(vec![
             "--recipe".into(),
             format!("{}{}", source::CATALOG_PREFIX, family.family),
@@ -525,7 +531,9 @@ fn find(words: &str, token: Option<&str>) -> Result<Vec<String>, Stop> {
         ))
     };
     let id = found.ok_or_else(none)?;
-    eprintln!("tesserax: {words:?} is {id} on Hugging Face, not in the model catalog (untested)");
+    super::terminal().note(&format!(
+        "{words:?} is {id} on Hugging Face, not in the model catalog (untested)"
+    ));
     Ok(vec!["--model".into(), format!("hf:{id}")])
 }
 
@@ -555,7 +563,11 @@ fn confirm(knobs: &[(String, String)], args: &[String], yes: bool) -> Result<boo
         .collect();
     shown.push("tesserax".into());
     shown.extend(args.iter().map(quoted));
-    eprintln!("tesserax: the model picked `{}`", shown.join(" "));
+    let command = shown.join(" ");
+    if !yes && let Some(answer) = super::terminal().confirm(&command) {
+        return Ok(answer);
+    }
+    super::terminal().note(&format!("the model picked `{command}`"));
     let stdin = std::io::stdin();
     if yes {
         return Ok(true);
@@ -578,6 +590,7 @@ fn confirm(knobs: &[(String, String)], args: &[String], yes: bool) -> Result<boo
 #[cfg(unix)]
 fn replace(knobs: &[(String, String)], args: &[String]) -> Result<(), Stop> {
     use std::os::unix::process::CommandExt;
+    super::leave();
     Err(Stop::Failed(command(knobs, args)?.exec().to_string()))
 }
 

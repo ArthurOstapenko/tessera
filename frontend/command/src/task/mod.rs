@@ -289,8 +289,16 @@ pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
     if origin.is_none() && name == Chat::NAME {
         return route::chat(args);
     }
-    (entry.call)(origin, args, &mut Print::default())
+    (entry.call)(origin, args, &mut *terminal())
 }
+
+/// The sink for this process's terminal.
+pub(crate) fn terminal() -> Box<dyn Sink> {
+    Box::new(Print::default())
+}
+
+/// Closes the terminal's views before the process is replaced.
+pub(crate) fn leave() {}
 
 /// Starts the load and waits for the model.
 pub(crate) fn load(options: Options) -> Result<Slot, Stop> {

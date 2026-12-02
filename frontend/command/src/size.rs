@@ -27,7 +27,11 @@ pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
     };
     let at = flags.iter().position(|f| f == "--manifest");
     let manifest = at.and_then(|at| flags.get(at + 1)).map(String::as_str);
-    let source = Source::open_as(origin, crate::progress::stderr(), (files, manifest))?;
+    let source = Source::open_as(
+        origin,
+        crate::task::terminal().progress(),
+        (files, manifest),
+    )?;
     let options = source.options(&flags)?;
     let mut settings = tessera_frontend_settings::read();
     if options.attic && settings.attic.is_none() {

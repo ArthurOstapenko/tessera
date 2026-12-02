@@ -99,7 +99,7 @@ fn run_plan(origin: Option<Origin>, parsed: &Args) -> Result<CheckReport, Stop> 
     let manifest = at.and_then(|i| parsed.serve.get(i + 1)).map(String::as_str);
     let source = Source::open_as(
         origin,
-        crate::progress::stderr(),
+        crate::task::terminal().progress(),
         (Files::Headers, manifest),
     )?;
     let options = source.options(&parsed.serve)?;

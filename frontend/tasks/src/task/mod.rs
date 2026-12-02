@@ -103,6 +103,10 @@ pub trait Sink {
     fn progress(&self) -> Progress {
         Progress::default()
     }
+    /// Asks before `command` runs. `None` cannot ask.
+    fn confirm(&mut self, _command: &str) -> Option<bool> {
+        None
+    }
 }
 
 /// Output kept for a return value or a tool result.

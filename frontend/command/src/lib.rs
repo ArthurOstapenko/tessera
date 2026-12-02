@@ -74,7 +74,7 @@ fn run(given: &[String]) -> Result<(), Stop> {
     match (verb.as_str(), task::find("", verb)) {
         // Words a command refuses may still be a prompt.
         (_, Some(command)) if origin.is_some() || (command.accepts)(rest) => {
-            (command.call)(origin, rest, &mut task::Print::default())
+            (command.call)(origin, rest, &mut *task::terminal())
         }
         ("task", _) => task::run(origin, rest),
         ("mcp", _) => mcp::run(origin, rest),
@@ -89,31 +89,36 @@ fn run(given: &[String]) -> Result<(), Stop> {
     }
 }
 
-/// Runs the command line with the process arguments.
-pub fn main() -> ExitCode {
-    let given: Vec<String> = std::env::args().skip(1).collect();
-    match run(&given) {
-        Ok(()) => ExitCode::SUCCESS,
+/// Prints why a run stopped and gives its exit code.
+fn finish(result: Result<(), Stop>) -> u8 {
+    match result {
+        Ok(()) => 0,
         Err(Stop::Usage) => {
             let default = source::default_model();
             eprintln!("{USAGE}\nwith neither flag, the model is {default}");
             eprintln!("{}", task::list());
             eprintln!("serve flags: {} {RANKS}", flags());
-            ExitCode::from(2)
+            2
         }
         Err(Stop::Tasks(message)) => {
             if let Some(message) = message {
                 eprintln!("tesserax: {message}");
             }
             eprintln!("{}", task::list());
-            ExitCode::from(2)
+            2
         }
         Err(Stop::Failed(e)) => {
             eprintln!("tesserax: {e}");
             if let Some(no_gpu) = tessera_frontend_settings::no_gpu() {
                 eprintln!("tesserax: {no_gpu}");
             }
-            ExitCode::FAILURE
+            1
         }
     }
+}
+
+/// Runs the command line with the process arguments.
+pub fn main() -> ExitCode {
+    let given: Vec<String> = std::env::args().skip(1).collect();
+    ExitCode::from(finish(run(&given)))
 }
