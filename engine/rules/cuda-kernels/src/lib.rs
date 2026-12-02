@@ -7,6 +7,7 @@ mod delta;
 mod gate_down;
 mod gate_mm;
 mod hc_post;
+mod mhc;
 mod norm_gate;
 mod route;
 mod shared_mlp;
