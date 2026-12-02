@@ -9,7 +9,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, 
 const THREADS: usize = 128;
 const TILE_ROWS: usize = 4;
 const SMALL_N: usize = 2048;
-const MMA_SMEM: usize = (8 * 36 + 32 * 36) * 4;
+const MMA_SMEM: usize = (8 * 36 + 64 * 36) * 4;
 const SPLIT_K_MIN_K: usize = 2048;
 const SPLIT_K_MIN_BLOCKS: usize = 8;
 const SPLIT_K_MAX_TILES: usize = 96;
@@ -30,18 +30,20 @@ tessera_lower::knob_table! {
     max_splits = SPLIT_K_MAX, knob 1..=32;
 }
 
-const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
+const ENTRIES: &[(&str, [&str; 10], Option<&str>)] = &[
     (
         "mxfp8",
         [
             "bm_mxfp8_m1",
             "bm_mxfp8_m2",
-            "bm_mxfp8_m3",
-            "bm_mxfp8_m4",
+            "bm_mxfp8_mma3",
+            "bm_mxfp8_mma4",
             "bm_mxfp8_m5",
             "bm_mxfp8_m6",
             "bm_mxfp8_m7",
             "bm_mxfp8_m8",
+            "bm_mxfp8_m3",
+            "bm_mxfp8_m4",
         ],
         None,
     ),
@@ -50,12 +52,14 @@ const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
         [
             "bm_q8_0_m1",
             "bm_q8_0_m2",
-            "bm_q8_0_m3",
-            "bm_q8_0_m4",
+            "bm_q8_0_mma3",
+            "bm_q8_0_mma4",
             "bm_q8_0_m5",
             "bm_q8_0_m6",
             "bm_q8_0_m7",
             "bm_q8_0_m8",
+            "bm_q8_0_m3",
+            "bm_q8_0_m4",
         ],
         None,
     ),
@@ -64,12 +68,14 @@ const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
         [
             "bm_int4_g32_m1",
             "bm_int4_g32_m2",
-            "bm_int4_g32_m3",
-            "bm_int4_g32_m4",
+            "bm_int4_g32_mma3",
+            "bm_int4_g32_mma4",
             "bm_int4_g32_m5",
             "bm_int4_g32_m6",
             "bm_int4_g32_m7",
             "bm_int4_g32_m8",
+            "bm_int4_g32_m3",
+            "bm_int4_g32_m4",
         ],
         Some("bm_int4_g32_m1_c2"),
     ),
@@ -78,23 +84,25 @@ const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
         [
             "bm_q4_0_m1",
             "bm_q4_0_m2",
-            "bm_q4_0_m3",
-            "bm_q4_0_m4",
+            "bm_q4_0_mma3",
+            "bm_q4_0_mma4",
             "bm_q4_0_m5",
             "bm_q4_0_m6",
             "bm_q4_0_m7",
             "bm_q4_0_m8",
+            "bm_q4_0_m3",
+            "bm_q4_0_m4",
         ],
         Some("bm_q4_0_m1_c2"),
     ),
 ];
 
 fn uses_mma(m: usize) -> bool {
-    (5..=8).contains(&m)
+    (3..=8).contains(&m)
 }
 
 fn split_k(m: usize, n: usize, k: usize, cfg: BlockKnobs<'_>) -> usize {
-    if !uses_mma(m) {
+    if !(5..=8).contains(&m) {
         return 1;
     }
     let blocks = (k / 32).max(1);
@@ -115,7 +123,7 @@ fn split_k(m: usize, n: usize, k: usize, cfg: BlockKnobs<'_>) -> usize {
 
 fn cols_per_tg(form: &str, m: usize, n: usize, small_n: usize) -> usize {
     if uses_mma(m) {
-        return 32;
+        return 64;
     }
     match form {
         "int4_g32" | "q4_0" if m == 1 && n <= small_n => 8,
@@ -140,11 +148,7 @@ fn entry(form: &str, m: usize, n: usize, small_n: usize) -> Option<&'static str>
     {
         return Some(ent);
     }
-    let idx = if m <= 8 {
-        m.checked_sub(1)?
-    } else {
-        TILE_ROWS - 1
-    };
+    let idx = if m <= 8 { m.checked_sub(1)? } else { 9 };
     Some(names[idx])
 }
 

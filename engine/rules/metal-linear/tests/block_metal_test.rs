@@ -66,7 +66,7 @@ fn check_cases(seed: u64, cases: &[(u64, u64)], rows: &[usize], split: bool) {
 fn block_metal_matches() {
     check_cases(
         77,
-        &[(32, 7), (96, 17), (512, 96), (64, 2112)],
+        &[(32, 7), (96, 17), (512, 96), (64, 2112), (128, 3200)],
         &[1, 2, 4, 5, 7, 8, 9],
         false,
     );
