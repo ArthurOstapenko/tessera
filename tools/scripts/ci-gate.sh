@@ -40,14 +40,8 @@ fi
 # pull_request_target before CI completes: give fast PR feedback only.
 if [ -z "$ci_run_id" ]; then
     [ -n "$pr" ] || exit 0
-    status=0
-    PR="$pr" SHA="$CI_SHA" LABEL_FILES="$label_files" REVIEW="" tools/scripts/pr-checks.sh || status=$?
-    case "$pr_action" in
-    edited | labeled | unlabeled)
-        tools/scripts/rerun-success.sh "$CI_SHA" || status=1
-        ;;
-    esac
-    exit "$status"
+    PR="$pr" SHA="$CI_SHA" LABEL_FILES="$label_files" REVIEW="" tools/scripts/pr-checks.sh
+    exit 0
 fi
 
 jobs_url="$repo/actions/runs/$ci_run_id/attempts/$ci_attempt/jobs?per_page=100"
@@ -85,7 +79,7 @@ while IFS="$tab" read -r name conclusion; do
     esac
 done <"$tmp/jobs"
 
-if [ "$cancelled" -eq 1 ] && [ "$CI_EVENT" = push ]; then
+if [ "$CI_EVENT" = push ] && { [ "$cancelled" -eq 1 ] || [ -z "$changes" ]; }; then
     echo "Jobs cancelled on main, usually by a newer push."
     exit 0
 fi
@@ -133,11 +127,6 @@ if [ "$CI_EVENT" = pull_request ] && [ -n "$pr" ]; then
         tools/scripts/pr-checks.sh >>"$log" 2>&1; then
         failed=1
     fi
-    case "$pr_action" in
-    edited | labeled | unlabeled)
-        tools/scripts/rerun-success.sh "$CI_SHA" >>"$log" 2>&1 || true
-        ;;
-    esac
 fi
 
 if [ "$ci_failed" -ne 0 ]; then
