@@ -281,3 +281,125 @@ fn owned_rows_mix() {
         .expect("mix node");
     assert_eq!(mix_node.ty.placement, Owned { axis: 0 });
 }
+
+fn row(g: &mut Graph, stages: Vec<Stage>, args: &[NodeId]) -> NodeId {
+    push(g, Op::Row(Row(stages)), args)
+}
+
+#[test]
+fn post_norm_splits() {
+    let mut g = graph(&[[Ffn, Hidden], [Hidden, Ffn]]);
+    g.weights.push(Weight {
+        path: vec![PathSeg::Index(2)],
+        ty: TensorType::new([Hidden], DType::F32),
+    });
+    let nw = push(&mut g, Op::Weight(2), &[]);
+    let [x, w1, w2] = [NodeId(0), NodeId(1), NodeId(2)];
+    let up = push(&mut g, Op::Matmul, &[x, w1]);
+    let inner = row(&mut g, vec![Stage::Act(Act::Relu)], &[up]);
+    let down = push(&mut g, Op::Matmul, &[inner, w2]);
+    let turn = row(&mut g, vec![Stage::Hadamard { block: 4 }], &[down]);
+    let norm = row(&mut g, vec![Stage::RmsNorm { eps: 1e-12 }], &[turn, nw]);
+    let out = row(&mut g, vec![Stage::Add], &[x, norm]);
+    finish(&mut g, out);
+    let s = shard(&g, &Parts::even(2)).unwrap();
+    assert!(s.whole.is_empty(), "{:?}", s.whole);
+    assert_eq!(
+        placements(&s.graph),
+        [Placement::split(0), Placement::split(1), Replicated]
+    );
+    let at = |st: Stage| {
+        let op = Op::Row(Row(vec![st]));
+        s.graph.nodes.iter().position(|n| n.op == op).unwrap()
+    };
+    assert!(at(Stage::AllReduce) < at(Stage::Hadamard { block: 4 }));
+}
+
+/// Routed MoE with post-down rotation and expert RMS norm.
+fn routed_norm() -> Graph {
+    let mut g = graph(&[]);
+    g.dims.extend([Dim::fixed(Experts, 4), Dim::fixed(TopK, 2)]);
+    let mut w = |shape: Vec<DimExpr>| {
+        let id = g.weights.len() as u32;
+        g.weights.push(Weight {
+            path: vec![PathSeg::Index(id)],
+            ty: TensorType::new(Shape(shape), DType::F32),
+        });
+        push(&mut g, Op::Weight(id), &[])
+    };
+    let router = w(vec![Experts.into(), Hidden.into()]);
+    let up = w(vec![Experts.into(), Ffn.into(), Hidden.into()]);
+    let dn = w(vec![Experts.into(), Hidden.into(), Ffn.into()]);
+    let sc = w(vec![Experts.into(), Hidden.into()]);
+    let x = NodeId(0);
+    let logits = push(&mut g, Op::Matmul, &[x, router]);
+    let ids = push(
+        &mut g,
+        Op::Select(Select::TopK { k: TopK.into() }),
+        &[logits],
+    );
+    let gates = push(&mut g, Op::Select(Select::Take), &[logits, ids]);
+    let [wu, wd, ws] = [up, dn, sc].map(|n| push(&mut g, Op::Select(Select::Gather), &[n, ids]));
+    let xk = push(
+        &mut g,
+        Op::View(View::Reshape(Shape(vec![
+            Rows.into(),
+            1u64.into(),
+            Hidden.into(),
+        ]))),
+        &[x],
+    );
+    let mut h = push(
+        &mut g,
+        Op::View(View::Expand {
+            axis: 1,
+            to: TopK.into(),
+        }),
+        &[xk],
+    );
+    h = push(&mut g, Op::Matmul, &[h, wu]);
+    h = row(&mut g, vec![Stage::Act(Act::Relu)], &[h]);
+    h = push(&mut g, Op::Matmul, &[h, wd]);
+    h = row(
+        &mut g,
+        vec![Stage::Hadamard { block: 4 }, Stage::Rms { eps: 1e-12 }],
+        &[h],
+    );
+    h = row(&mut g, vec![Stage::Mul], &[h, ws]);
+    let mixed = push(&mut g, Op::Mix(1), &[h, gates]);
+    let out = row(&mut g, vec![Stage::Add], &[x, mixed]);
+    finish(&mut g, out);
+    g
+}
+
+#[test]
+fn routed_norm_shards() {
+    let g = routed_norm();
+    for moe in [MoeShard::Ep, MoeShard::Tp] {
+        let s = shard_mode(&g, &Parts::even(2), &|_, _, _, _| true, moe).unwrap();
+        assert!(s.whole.is_empty(), "{moe:?}: {:?}", s.whole);
+        assert_eq!(
+            placements(&s.graph),
+            [
+                Replicated,
+                Placement::split(0),
+                Placement::split(0),
+                Replicated
+            ]
+        );
+        assert!(
+            s.graph
+                .nodes
+                .iter()
+                .any(|n| n.ty.placement == Routed && matches!(&n.op, Op::Row(r) if r.0.len() == 2))
+        );
+        assert_eq!(
+            s.graph
+                .nodes
+                .iter()
+                .filter(|n| n.op == Op::Row(Row(vec![Stage::AllReduce])))
+                .count(),
+            1
+        );
+    }
+}

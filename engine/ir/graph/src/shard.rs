@@ -2,7 +2,7 @@
 
 mod ragged;
 
-use crate::infer::{infer, poly};
+use crate::infer::{infer, keeps_zero, poly};
 use crate::node::{Graph, Node, NodeId, Op, Row, Select, View};
 use crate::numerics::Numerics;
 use crate::parts::Parts;
@@ -285,7 +285,7 @@ fn returns(g: &Graph, id: NodeId) -> bool {
     node.op == Op::Matmul && whole_weight(g, node.args[1], 2) && summed(g, id)
 }
 
-/// Whether a non-bias add reads `id` through linear ops.
+/// Whether a non-bias add reads `id` through post-ops.
 fn summed(g: &Graph, id: NodeId) -> bool {
     let readers = (0..g.nodes.len())
         .map(|i| NodeId(i as u32))
@@ -305,10 +305,17 @@ fn summed(g: &Graph, id: NodeId) -> bool {
                 }
             }
             Op::Row(r)
-                if r.0
-                    .iter()
-                    .all(|s| matches!(s, Stage::Scale(_) | Stage::Mul))
-                    && summed(g, reader) =>
+                if r.0.iter().all(|s| {
+                    matches!(
+                        s,
+                        Stage::Scale(_)
+                            | Stage::Mul
+                            | Stage::Hadamard { .. }
+                            | Stage::Rms { .. }
+                            | Stage::RmsNorm { .. }
+                            | Stage::L2Clip { .. }
+                    )
+                }) && summed(g, reader) =>
             {
                 return true;
             }
@@ -330,8 +337,8 @@ fn gathered(g: &Graph, id: NodeId, rank: usize) -> Option<u32> {
     (ty.rank() == rank && ty.placement == Placement::Replicated).then_some(w)
 }
 
-/// The routed down matmul feeding `id`, through linear stages.
-fn down_matmul(g: &Graph, mut id: NodeId) -> Option<(NodeId, u32)> {
+/// The routed down matmul feeding `id`.
+fn down_matmul(g: &Graph, mut id: NodeId, routed_norm: bool) -> Option<(NodeId, u32)> {
     loop {
         let node = g.node(id);
         match &node.op {
@@ -339,6 +346,7 @@ fn down_matmul(g: &Graph, mut id: NodeId) -> Option<(NodeId, u32)> {
             Op::Row(r)
                 if r.0.iter().all(|s| {
                     matches!(s, Stage::Hadamard { .. } | Stage::Mul | Stage::Scale(_))
+                        || (routed_norm && keeps_zero(s))
                 }) =>
             {
                 id = node.args[0];
@@ -353,7 +361,7 @@ fn split_moe(g: &Graph, id: NodeId, parts: &Parts, grid: Option<u32>) -> Option<
     if !matches!(g.node(id).op, Op::Mix(_)) || g.node(id).ty.placement != Placement::Replicated {
         return None;
     }
-    let (down, down_w) = down_matmul(g, g.node(id).args[0])?;
+    let (down, down_w) = down_matmul(g, g.node(id).args[0], false)?;
     let whole = poly(&g.dims, &g.weights[down_w as usize].ty.shape.0[2])
         .ok()?
         .as_const()? as usize;
@@ -444,7 +452,7 @@ fn route(g: &Graph) -> Graph {
         .filter(|&id| {
             matches!(g.node(id).op, Op::Mix(_))
                 && g.node(id).ty.placement != Placement::Partial
-                && down_matmul(g, g.node(id).args[0]).is_some()
+                && down_matmul(g, g.node(id).args[0], true).is_some()
         })
         .collect();
     for id in mixes.into_iter().rev() {

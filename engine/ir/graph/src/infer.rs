@@ -8,6 +8,7 @@ use crate::node::{Graph, GroupIndex, Op, Qsa, View};
 use crate::select;
 use crate::types::{DType, Outer, Placement, TensorType};
 use attend::{attend, heads_fit};
+pub(crate) use rows::keeps_zero;
 use rows::{mean, mix, row, shift};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

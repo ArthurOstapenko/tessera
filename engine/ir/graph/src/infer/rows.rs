@@ -437,6 +437,15 @@ fn blocks(dims: &[Dim], width: &DimExpr, block: u32) -> Result<bool, TypeError> 
         .is_none_or(|n| n.is_multiple_of(u64::from(block))))
 }
 
+/// Whether a whole-row stage maps zero rows to zeros.
+pub(crate) fn keeps_zero(s: &Stage) -> bool {
+    match *s {
+        Stage::Rms { eps } | Stage::RmsNorm { eps } => eps > 0.0,
+        Stage::L2Clip { .. } => true,
+        _ => false,
+    }
+}
+
 fn whole(p: Placement, last: u32, s: &Stage) -> Result<(), TypeError> {
     let ok = match p {
         Placement::Replicated => true,
@@ -447,7 +456,13 @@ fn whole(p: Placement, last: u32, s: &Stage) -> Result<(), TypeError> {
             outer: Outer::Replicated,
             ..
         } => axis < last,
-        Placement::Partial | Placement::Routed | Placement::Group { .. } => false,
+        Placement::Routed => keeps_zero(s),
+        Placement::Group {
+            axis,
+            outer: Outer::Routed,
+            ..
+        } => axis < last && keeps_zero(s),
+        Placement::Partial | Placement::Group { .. } => false,
     };
     need(ok, ErrorKind::Placement, || {
         format!("{s:?} needs whole rows, got {p:?}")

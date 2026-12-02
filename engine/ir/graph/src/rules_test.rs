@@ -440,3 +440,74 @@ fn attend_bias_trims() {
     // Per-head sinks stay whole.
     assert_eq!(gathers(&biased_step(f32s([Heads], Replicated))), 2);
 }
+
+#[test]
+fn routed_norms() {
+    let x = f32s([Rows, Hidden], Routed);
+    let w = f32s([Hidden], Replicated);
+    let row = |s| Op::Row(Row(vec![s]));
+    assert_eq!(
+        placed(vec![x.clone()], row(Stage::Rms { eps: 1e-12 })),
+        Ok(Routed)
+    );
+    assert_eq!(
+        placed(
+            vec![x.clone(), w.clone()],
+            row(Stage::RmsNorm { eps: 1e-12 })
+        ),
+        Ok(Routed)
+    );
+    assert_eq!(
+        placed(
+            vec![x.clone()],
+            row(Stage::L2Clip {
+                threshold: 1.0,
+                eps: 1e-6
+            })
+        ),
+        Ok(Routed)
+    );
+    for s in [
+        Stage::Rms { eps: 0.0 },
+        Stage::Softmax,
+        Stage::UnitSum,
+        Stage::Center,
+    ] {
+        assert_eq!(placed(vec![x.clone()], row(s)), Err(ErrorKind::Placement));
+    }
+    assert_eq!(
+        placed(vec![x, w], row(Stage::RmsNorm { eps: 0.0 })),
+        Err(ErrorKind::Placement)
+    );
+    let partial = f32s([Rows, Hidden], Partial);
+    assert_eq!(
+        placed(vec![partial], row(Stage::Rms { eps: 1e-6 })),
+        Err(ErrorKind::Placement)
+    );
+    let ok_grp = Group {
+        axis: 0,
+        tp: 2,
+        outer: Outer::Routed,
+        groups: 0,
+    };
+    let bad_grp = Group {
+        axis: 2,
+        tp: 2,
+        outer: Outer::Routed,
+        groups: 0,
+    };
+    assert_eq!(
+        placed(
+            vec![f32s([Seqs, Rows, Hidden], ok_grp)],
+            row(Stage::Rms { eps: 1e-6 })
+        ),
+        Ok(ok_grp)
+    );
+    assert_eq!(
+        placed(
+            vec![f32s([Seqs, Rows, Hidden], bad_grp)],
+            row(Stage::Rms { eps: 1e-6 })
+        ),
+        Err(ErrorKind::Placement)
+    );
+}
