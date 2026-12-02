@@ -13,11 +13,12 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{
-    Compute, Device, Knobs, Limits, Pins, Platform, Recipe, Scoped, Settings, Source, Weight,
-    explain, lower,
+    Compute, Device, Knobs, Limits, Pins, Platform, Recipe, Scoped, Settings, Shape, Source,
+    Weight, explain, lower,
 };
 use tessera_mem::trellis;
 use tessera_run::open;
+use tessera_run::overrides::{Overrides, Pending};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, picked_trellis, push_node};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -392,8 +393,8 @@ fn decode_moe_selection() {
             .pinned(pins_for(f, bf))
     };
     let dev = mk_dev(Compute::Bf16, "trellis_k3_pmcgx", false);
-    let k3_u = ["dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"];
-    let k3_g = ["ptr_group", "dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"];
+    let k3_u = ["dec_fc1_k3_pmcgx_v2", "dec_down_s_k3_pmcgx_v2"];
+    let k3_g = ["ptr_group", "dec_fc1_k3_pmcgx_v2", "dec_down_s_k3_pmcgx_v2"];
 
     // Ungrouped rows=1 with fused signs_in and Order::Any on down.
     let p1 = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
@@ -421,7 +422,11 @@ fn decode_moe_selection() {
     let dev_bf = mk_dev(Compute::Bf16, "trellis_k3_pmcgx", true);
     assert_eq!(
         plan_entries(&lower(&g, 0, &[(Rows, 1)], &dev_bf).unwrap()),
-        vec!["dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx", "ptr_cast_bf16"]
+        vec![
+            "dec_fc1_k3_pmcgx_v2",
+            "dec_down_s_k3_pmcgx_v2",
+            "ptr_cast_bf16"
+        ]
     );
 
     // Exact compute declines fusion for all forms.
@@ -477,16 +482,24 @@ fn decode_moe_selection() {
     for (fname, fc1, down) in [
         (
             "trellis_k4_pmcgx",
-            "dec_fc1_k4_pmcgx",
-            "dec_down_s_k4_pmcgx",
+            "dec_fc1_k4_pmcgx_v2",
+            "dec_down_s_k4_pmcgx_v2",
         ),
-        ("trellis_mix_pmcgx", "dec_fc1_pmcgx", "dec_down_s_pmcgx"),
-        ("trellis_k3_mul1", "dec_fc1_gen", "dec_down_s_gen"),
-        ("trellis_k2p5_pmcgx", "dec_fc1_k2_gen", "dec_down_s_k2_gen"),
+        (
+            "trellis_mix_pmcgx",
+            "dec_fc1_pmcgx_v2",
+            "dec_down_s_pmcgx_v2",
+        ),
+        ("trellis_k3_mul1", "dec_fc1_gen_v2", "dec_down_s_gen_v2"),
+        (
+            "trellis_k2p5_pmcgx",
+            "dec_fc1_k2_gen_v2",
+            "dec_down_s_k2_gen_v2",
+        ),
         (
             "trellis_k2p5_pmul1x_f16",
-            "dec_fc1_k2_gen",
-            "dec_down_s_k2_gen",
+            "dec_fc1_k2_gen_v2",
+            "dec_down_s_k2_gen_v2",
         ),
     ] {
         let d = mk_dev(Compute::Bf16, fname, false);
@@ -514,10 +527,10 @@ fn decode_moe_knobs() {
         dev
     };
 
-    let s_u = &["dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"][..];
-    let s_g = &["ptr_group", "dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"][..];
-    let d_u = &["dec_fc1_k3_pmcgx", "dec_down_d_k3_pmcgx"][..];
-    let d_g = &["ptr_group", "dec_fc1_k3_pmcgx", "dec_down_d_k3_pmcgx"][..];
+    let s_u = &["dec_fc1_k3_pmcgx_v2", "dec_down_s_k3_pmcgx_v2"][..];
+    let s_g = &["ptr_group", "dec_fc1_k3_pmcgx_v2", "dec_down_s_k3_pmcgx_v2"][..];
+    let d_u = &["dec_fc1_k3_pmcgx_v2", "dec_down_d_k3_pmcgx_v2"][..];
+    let d_g = &["ptr_group", "dec_fc1_k3_pmcgx_v2", "dec_down_d_k3_pmcgx_v2"][..];
     for (spec, m, want) in [
         (("picked_trellis_decode:max_rows", 4), 4u64, s_g),
         (("picked_trellis_decode:max_rows", 4), 5, &[][..]),
@@ -852,4 +865,133 @@ fn decode_moe_edges_cuda() {
             .iter()
             .all(|&v| v == 0.0)
     );
+}
+
+#[test]
+fn decode_splitk_cuda() {
+    // Verify split-K parity across dividing and non-dividing hidden sizes.
+    let Some((settings, platform)) = live_cuda() else {
+        return;
+    };
+    let mut rng = Noise(0x5B17_C0DE);
+    let cfg = MoeCfg::new([8, 4, 640, 256], [true, true], None, false);
+    let g = decode_moe_graph(cfg);
+    let weights = MoeWeights::make(cfg, "trellis_k3_pmcgx", 1, &mut rng);
+    let ref_w = weights.ref_tensors(cfg);
+
+    for m in [1usize, 4] {
+        let x = rand_f32(vec![m, 640], &mut rng);
+        let ids: Vec<u32> = (0..m * 4).map(|i| ((i * 3 + m) % 8) as u32).collect();
+        let wts: Vec<f32> = (0..m * 4).map(|i| 0.1 + 0.05 * (i % 5) as f32).collect();
+        let inputs = [
+            x,
+            Tensor::u32(vec![m, 4], ids),
+            Tensor::f32(vec![m, 4], wts),
+        ];
+        let want = run(&g, &ref_w, 0, &inputs).unwrap()[0]
+            .floats()
+            .unwrap()
+            .to_vec();
+        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+        let base = Device::default()
+            .on(platform.clone())
+            .with_compute(Compute::Bf16)
+            .pinned(pins_for("trellis_k3_pmcgx", false));
+        for sk in [1u64, 2, 4, 5] {
+            let mut dev = base.clone();
+            dev.knobs
+                .set("picked_trellis_decode:fc1_split_k", sk)
+                .unwrap();
+            let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
+            assert!(!plan_entries(&plan).is_empty(), "m={m} sk={sk}");
+            let mut runner = open(plan, &settings).unwrap();
+            weights.load_into(&mut *runner);
+            let got = runner.run(&views).unwrap().remove(0);
+            assert!(cosine_f32(got.floats().unwrap(), &want) >= 0.9999);
+        }
+    }
+}
+
+#[test]
+fn decode_splitk_sm_units() {
+    // Low-SM chips avoid over-splitting while high-SM chips split K.
+    let g = decode_moe_graph(MoeCfg::new([256, 10, 2560, 640], [true, true], None, false));
+    let fc1_across = |name: &str, units: usize, bw: f64, rows: u64, knob: u64| -> usize {
+        let mut plat = sm120_platform();
+        (plat.name, plat.units, plat.bandwidth) = (name.into(), units, bw);
+        let mut dev = Device::default()
+            .on(plat)
+            .with_compute(Compute::Bf16)
+            .pinned(pins_for("trellis_k3_pmcgx", false));
+        if knob > 0 {
+            dev.knobs
+                .set("picked_trellis_decode:fc1_split_k", knob)
+                .unwrap();
+        }
+        let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "picked_trellis_dec_fc1")
+            .unwrap();
+        let launches = step.kernel.launches(step);
+        assert_eq!(launches.len(), 1);
+        match launches[0].shape {
+            Shape::Grid { across, .. } => across,
+            _ => panic!("expected grid launch"),
+        }
+    };
+    let base = (640 / 128) * 2;
+    for r in [1u64, 3, 4, 6, 8] {
+        assert_eq!(fc1_across("NVIDIA GB10", 48, 273e9, r, 0), base);
+    }
+    assert_eq!(fc1_across("NVIDIA sm_120", 48, 273e9, 1, 0), base);
+    assert_eq!(fc1_across("NVIDIA sm_120", 170, 1792e9, 1, 0), base * 5);
+    assert_eq!(fc1_across("NVIDIA sm_120", 170, 1792e9, 3, 0), base * 4);
+    assert_eq!(fc1_across("NVIDIA GB10", 48, 273e9, 1, 4), base * 4);
+    assert_eq!(fc1_across("NVIDIA sm_120", 170, 1792e9, 1, 1), base);
+}
+
+#[test]
+fn decode_abi_override_isolation() {
+    // Versioned v2 entry keys ignore stale pre-v2 override files.
+    let dir = tessera_testkit::scratch(&format!("moe-dec-abi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for pfx in ["dec_fc1", "dec_down_s", "dec_down_d"] {
+        for suf in ["k3_pmcgx", "k4_pmcgx", "pmcgx", "gen", "k2_gen"] {
+            let p = dir.join(format!("{pfx}_{suf}"));
+            std::fs::write(p.with_extension("cu"), "INVALID;").unwrap();
+            std::fs::write(p.with_extension("launch.toml"), "threads = 999999\n").unwrap();
+        }
+    }
+    let ov = Overrides::<()>::new(dir.clone(), Backend::Cuda);
+    let g = decode_moe_graph(MoeCfg::new([512, 10, 2560, 512], [true, true], None, false));
+    let base = Device::default()
+        .on(sm120_platform())
+        .with_compute(Compute::Bf16);
+    let mut seen = std::collections::HashSet::new();
+    for suf in ["k3_pmcgx", "k4_pmcgx", "mix_pmcgx", "k3_mul1", "k2p5_pmcgx"] {
+        let mut dev = base
+            .clone()
+            .pinned(pins_for(&format!("trellis_{suf}"), false));
+        for dual_min in [33u64, 1] {
+            dev.knobs
+                .set("picked_trellis_decode:dual_ob_min_rows", dual_min)
+                .unwrap();
+            for e in plan_entries(&lower(&g, 0, &[(Rows, 1)], &dev).unwrap()) {
+                assert!(e.ends_with("_v2") && ov.scan(e, false, String::new).is_none());
+                seen.insert(e);
+            }
+        }
+    }
+    assert_eq!(seen.len(), 15);
+    for e in ["dec_fc1_k3_pmcgx_v2", "dec_down_s_k3_pmcgx_v2"] {
+        std::fs::write(dir.join(format!("{e}.launch.toml")), "threads = 256\n").unwrap();
+        assert!(matches!(
+            ov.scan(e, false, String::new),
+            Some(Pending::Compile { .. })
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
