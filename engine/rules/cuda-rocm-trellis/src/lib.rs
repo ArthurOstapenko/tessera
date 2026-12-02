@@ -4,6 +4,7 @@
 mod knobs_test;
 mod mma;
 pub(crate) mod moe;
+mod moe_decode;
 mod moe_split;
 #[cfg(test)]
 mod moe_split_test;
