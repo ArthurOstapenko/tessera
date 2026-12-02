@@ -2,7 +2,7 @@
 
 use crate::plan_target;
 use tessera_cuda_rocm_trellis::{
-    PrepCfg, TrellisMma, TrellisReduce, plan_trellis_pre, rocm_dense_pick,
+    PrepCfg, TrellisMma, plan_trellis_pre, rocm_dense_pick, trellis_mma_draft,
 };
 use tessera_device::{cuda_prefixed, rocm_rule};
 use tessera_linear::Dense;
@@ -100,16 +100,7 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         rocm,
         form: d.form,
     };
-    let red = TrellisReduce {
-        m,
-        n,
-        ks,
-        min_blocks: None,
-        turned,
-        y_bf16: false,
-        rocm,
-    };
-    Some(Ok(d.drafts(mma, ks, red)))
+    Some(Ok(vec![trellis_mma_draft(&d, mma)]))
 }
 
 rocm_rule!("rocm_trellis_mma", check = eval_rocm_trellis);

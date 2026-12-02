@@ -21,7 +21,6 @@ use tune::{DtrTune, PreSkTune};
 
 pub use mma::{TrellisMma, TrellisPreMma};
 pub use prep_fuse::{PrepCfg, plan_trellis_pre, rocm_dense_pick};
-pub use reduce::TrellisReduce;
 pub(crate) use reduce::{TrellisPrep, TrellisRedEpi};
 pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_linear::Dense;
@@ -260,6 +259,12 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         x_bf16: d.x_bf16,
         form: d.form,
     };
+    Some(Ok(vec![trellis_mma_draft(d, mma)]))
+}
+
+/// Builds a fused split-K draft for `TrellisMma`.
+pub fn trellis_mma_draft(d: &Dense, mma: TrellisMma) -> Draft {
+    let (m, n, ks, tile) = (mma.m, mma.n, mma.ks, mma.tile);
     let reads = [d.x, d.w].into_iter().chain(d.turn.into_iter().flatten());
     let mut draft = Draft::new(mma, reads, m * n);
     if ks > 1 {
@@ -267,7 +272,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
             .scratch(ks * m * n)
             .counters((n / BLOCK) * m.div_ceil(tile));
     }
-    Some(Ok(vec![draft]))
+    draft
 }
 
 pub(crate) fn dense_pick(tree: &Tree, at: T) -> Option<Dense> {

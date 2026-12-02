@@ -290,11 +290,9 @@ fn trellis_mma_load(
 }
 
 fn mma_load(t: &TrellisMma, _: usize) -> Option<Load> {
-    let fused = !t.rocm.is_some() && t.ks > 1;
-    let scales: &[usize] = match (t.turned, t.ks == 1 || fused) {
-        (true, true) => &[t.k, t.n],
-        (true, false) => &[t.k],
-        (false, _) => &[],
+    let scales: &[usize] = match t.turned {
+        true => &[t.k, t.n],
+        false => &[],
     };
     let x_elem = if t.x_bf16 { 2 } else { 4 };
     let y_elem = if t.y_bf16 { 2 } else { 4 };
@@ -321,18 +319,16 @@ fn mma_launches(t: &TrellisMma, step: &Step) -> Vec<Launch> {
         t.bits / 2
     };
     let mut args = launch_args(step, sizes, arg_bits, t.book, t.turned);
-    if !t.rocm.is_some() {
-        if t.turned && t.ks > 1 {
-            args[3] = step.read(3);
-        }
-        let (part, cnt) = if t.ks > 1 {
-            (step.out_at(1), step.out_at(2))
-        } else {
-            (step.out(), step.out())
-        };
-        args.push(part);
-        args.push(cnt);
+    if t.turned && t.ks > 1 {
+        args[3] = step.read(3);
     }
+    let (part, cnt) = if t.ks > 1 {
+        (step.out_at(1), step.out_at(2))
+    } else {
+        (step.out(), step.out())
+    };
+    args.push(part);
+    args.push(cnt);
     vec![Launch { args, shape }]
 }
 

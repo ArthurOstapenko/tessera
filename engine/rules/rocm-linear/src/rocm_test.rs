@@ -113,7 +113,6 @@ fn rocm_sources_list_entries() {
         "rocm_dtr_k4_t2",
         "rocm_dtr_gen1",
         "rocm_dtr_gen2",
-        "rocm_dtr_reduce",
         "rocm_dtr_reduce_epi",
         "rocm_dtr_prep",
         "rocm_dtr_pre_k4_t4",
@@ -234,6 +233,13 @@ fn rocm_rdna3_selection() {
             names.iter().any(|n| n.contains(want)),
             "m={m} got {names:?}"
         );
+        if m <= 16 {
+            assert_eq!(
+                names.len(),
+                1,
+                "m={m} expected single fused step: {names:?}"
+            );
+        }
         let r = explain(&g_tr, 0, &[(Rows, m)], &dev_tr).unwrap();
         assert!(!r.has_fallbacks(), "m={m}: {}", r.format(10));
     }

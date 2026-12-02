@@ -1,7 +1,7 @@
 //! Trellis split-K reductions and input rotation.
 
-use super::{DTR_SMEM, dtr_needs, prefill_dtr_defs, prefill_source_with, trellis_source_with};
-use crate::{f32_only, io_defs};
+use super::{DTR_SMEM, dtr_needs, prefill_dtr_defs, prefill_source_with};
+use crate::f32_only;
 use tessera_device::epilogue::rot_out;
 use tessera_graph::Order;
 use tessera_linear::io::{
@@ -9,54 +9,6 @@ use tessera_linear::io::{
 };
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Kernel, Launch, Load, Shape, Step};
-
-/// Deterministic split-K reduction and optional output rotation.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = if self.rocm.is_some() { "rocm_trellis_reduce" } else { "trellis_reduce" },
-    sizes = [self.m, self.n, self.ks],
-    work = self.m * self.n * self.ks,
-    accepts = reduce_accepts,
-    emits = reduce_emits,
-    needs = if self.rocm.is_some() { rocm_needs(0, THREADS, false) } else { dtr_needs(0) },
-    order = Order::PerConfig,
-    source = if let Some(src) = self.rocm.0 {
-        tessera_lower::Source::rocm(src, "rocm_dtr_reduce")
-    } else {
-        trellis_source_with(
-            "dtr_reduce",
-            io_defs(
-                self.min_blocks.map(|v| ("DTR_RED_BLK", v as usize)),
-                false,
-                self.y_bf16,
-                false,
-            ),
-        )
-    },
-    launches = reduce_launches,
-    load = reduce_load,
-    load_key = tessera_lower::load_key((
-        self.m, self.n, self.ks, self.min_blocks, self.turned, self.y_bf16, self.rocm.is_some(),
-    )),
-    unproven,
-)]
-pub struct TrellisReduce {
-    pub m: usize,
-    pub n: usize,
-    pub ks: usize,
-    pub min_blocks: Option<u32>,
-    pub turned: bool,
-    pub y_bf16: bool,
-    pub rocm: RocmSource,
-}
-
-fn reduce_accepts(_: &TrellisReduce, _: usize, form: &dyn Stored) -> bool {
-    form.name() == "f32"
-}
-
-fn reduce_emits(r: &TrellisReduce, form: &dyn Stored) -> bool {
-    x_accepts(r.y_bf16, form)
-}
 
 pub(crate) fn reduce_load_for(
     m: usize,
@@ -79,29 +31,6 @@ pub(crate) fn reduce_load_for(
         flight: 512.0,
         ..Load::default()
     })
-}
-
-fn reduce_load(r: &TrellisReduce, _: usize) -> Option<Load> {
-    reduce_load_for(r.m, r.n, r.ks, r.turned, r.y_bf16)
-}
-
-fn reduce_launches(r: &TrellisReduce, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: r.n / BLOCK,
-        down: 1,
-        threads: THREADS,
-    };
-    let svh = if r.turned { step.read(1) } else { step.read(0) };
-    let args = vec![
-        step.read(0),
-        svh,
-        step.out(),
-        Arg::count(r.m),
-        Arg::count(r.n),
-        Arg::count(r.ks),
-        Arg::count(usize::from(r.turned)),
-    ];
-    vec![Launch { args, shape }]
 }
 
 /// Split-K trellis reduction with output rotation and epilogue.

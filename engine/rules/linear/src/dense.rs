@@ -3,7 +3,7 @@
 use tessera_graph::Op;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Rotated;
-use tessera_lower::{Arg, Draft, Kernel, Read, Step, T, Term, Tree};
+use tessera_lower::{Arg, Step, T, Term, Tree};
 use tessera_mem::trellis::{parse_form, parse_form_half};
 
 /// `x` times a 2D trellis leaf `w`, maybe between rotations.
@@ -153,31 +153,6 @@ impl Dense {
 
     pub fn turned(&self) -> bool {
         self.turn.is_some()
-    }
-
-    /// One `main` launch, or `splits` partial sums `reduce` adds.
-    pub fn drafts(
-        &self,
-        main: impl Kernel + 'static,
-        splits: usize,
-        reduce: impl Kernel + 'static,
-    ) -> Vec<Draft> {
-        let len = self.m * self.n;
-        let (suh, svh) = match self.turn {
-            Some([u, v]) => (Some(u), Some(v)),
-            None => (None, None),
-        };
-        let inputs = [self.x, self.w].into_iter().map(Read::Node);
-        if splits == 1 {
-            let reads = inputs.chain([suh, svh].into_iter().flatten().map(Read::Node));
-            return vec![Draft::new(main, reads, len)];
-        }
-        let parts = inputs.chain(suh.map(Read::Node));
-        let sum = [Read::Draft(0)].into_iter().chain(svh.map(Read::Node));
-        vec![
-            Draft::new(main, parts, splits * len),
-            Draft::new(reduce, sum, len),
-        ]
     }
 }
 
