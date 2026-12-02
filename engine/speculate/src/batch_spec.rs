@@ -9,9 +9,9 @@ use crate::spec_loop::{FNV_SEED, fnv_u32, span};
 use std::collections::VecDeque;
 use tessera_engine_hooks::Kept;
 use tessera_engine_hooks::Sink;
-use tessera_engine_hooks::sample::{Sampler, Target, accept, take};
+use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
 use tessera_engine_hooks::{
-    Error, Event, Hooks, Reason, Request, Row, TapsBuf, TapsIn, VerifyOut, VisualPrompt,
+    Error, Hooks, Reason, Request, Row, TapsBuf, TapsIn, TokenLogprob, VerifyOut, VisualPrompt,
 };
 use tessera_lower::Wants;
 
@@ -201,7 +201,7 @@ impl<'a> BatchCore<'a> {
         request: Request,
         sink: Option<Sink>,
         sampler: Sampler,
-        anchor: u32,
+        (anchor, anchor_lp): (u32, Option<TokenLogprob>),
     ) -> (ActiveSeq, bool) {
         let n = request.tokens.len();
         fnv_u32(&mut self.hash, anchor);
@@ -225,7 +225,7 @@ impl<'a> BatchCore<'a> {
             mtp_valid: 0,
             sampler,
         };
-        let done = act.commit(&[anchor], self.max_ctx);
+        let done = act.commit_lps(&[anchor], &[anchor_lp], self.max_ctx);
         let ended = done.is_some() || (self.target.rank().is_none() && act.cancelled);
         (act, ended)
     }
@@ -241,8 +241,10 @@ impl<'a> BatchCore<'a> {
         push_anchor: bool,
     ) -> Result<(ActiveSeq, TapsBuf, bool), Error> {
         let mut sampler = Sampler::new(request.sampling);
-        let (anchor, taps) = self.target.prefill_pick(rows, &mut sampler)?;
-        let (mut act, ended) = self.accept_prefill(slot, request, sink, sampler, anchor);
+        let (anchor, lp, taps) = self
+            .target
+            .pick_anchor(rows, &mut sampler, request.logprobs)?;
+        let (mut act, ended) = self.accept_prefill(slot, request, sink, sampler, (anchor, lp));
         act.mtp_valid = mtp_valid;
         if push_anchor {
             act.history.push(anchor);
@@ -265,41 +267,14 @@ pub(crate) fn verify_rows<T>(
         let k = seq.drafts.len().min(seq.room(max_ctx));
         spans.push((rows.len(), k));
         seq.verify(&mut rows, k);
-        sampling |= !seq.sampler.greedy();
+        sampling |= !seq.request.fast_greedy();
     }
     (rows, spans, sampling)
 }
 
-/// Removes finished `slots` from `active` and returns them.
-pub(crate) fn retire_from<T>(
-    active: &mut Vec<T>,
-    slots: &[u32],
-    slot_of: impl Fn(&T) -> u32,
-) -> Vec<T> {
-    active
-        .extract_if(.., |t| slots.contains(&slot_of(t)))
-        .collect()
-}
+pub(crate) use tessera_engine_hooks::{retire_finished, retire_from};
 
-/// Removes `active` entries marked true in `finished` and returns them.
-pub(crate) fn retire_finished<T>(active: &mut Vec<T>, finished: &[bool]) -> Vec<T> {
-    let mut orig = 0;
-    active
-        .extract_if(.., |_| {
-            orig += 1;
-            finished[orig - 1]
-        })
-        .collect()
-}
-
-/// Prefill chunk length, keeping sampled final chunks one row.
-pub(crate) fn prefill_len(n: usize, pos: usize, chunk: usize, greedy: bool) -> usize {
-    let mut len = (n - pos).min(chunk);
-    if !greedy && pos + len == n && len > 1 {
-        len = n - 1 - pos;
-    }
-    len
-}
+pub(crate) use tessera_engine_hooks::prefill_len;
 
 /// One active request decoded inside a shared speculative batch.
 pub(crate) struct ActiveSeq {
@@ -344,13 +319,21 @@ impl ActiveSeq {
         max_ctx: usize,
         hash: &mut u32,
     ) -> (usize, Vec<u32>, Option<Reason>) {
-        let (accepted, bonus) = match out {
-            VerifyOut::Ids(ids) => accept(&self.drafts[..k], Target::Ids(&ids[off..off + 1 + k])),
+        let (accepted, bonus, lps) = match out {
+            VerifyOut::Ids(ids) => {
+                let (a, b) = accept(&self.drafts[..k], Target::Ids(&ids[off..off + 1 + k]));
+                (a, b, Vec::new())
+            }
             VerifyOut::Logits(logits, vocab) => {
-                let lo = off * *vocab;
-                let hi = (off + 1 + k) * *vocab;
-                self.sampler
-                    .verify(&self.drafts[..k], &mut logits[lo..hi], *vocab, &[], 0)
+                let (lo, hi) = (off * *vocab, (off + 1 + k) * *vocab);
+                self.sampler.verify_lps(
+                    &self.drafts[..k],
+                    &mut logits[lo..hi],
+                    *vocab,
+                    &[],
+                    0,
+                    self.request.logprobs,
+                )
             }
         };
         fnv_u32(hash, accepted as u32);
@@ -362,40 +345,28 @@ impl ActiveSeq {
         self.start += commit;
         self.anchor = bonus;
         self.drafts.clear();
-        let done = self.commit(&committed, max_ctx);
+        let done = self.commit_lps(&committed, &lps, max_ctx);
         (accepted, committed, done)
     }
 
-    /// Takes `tokens` and sends them. Returns the end, if any.
-    pub(crate) fn commit(&mut self, tokens: &[u32], max_ctx: usize) -> Option<Reason> {
-        let mut done = None;
-        for &tok in tokens {
-            done = take(&self.request, &mut self.emitted, tok, || {
-                if !self.cancelled
-                    && let Some(cb) = &mut self.sink
-                    && !cb(Event::Token(tok))
-                {
-                    self.cancelled = true;
-                    let _ = cb(Event::Done(Reason::Stop));
-                }
-                true
-            });
-            if done.is_some() {
-                break;
-            }
-        }
-        if done.is_none() && self.start >= max_ctx {
-            done = Some(Reason::Context);
-        }
-        if let Some(reason) = done
-            && !self.cancelled
-            && let Some(cb) = &mut self.sink
-        {
-            let _ = cb(Event::Done(reason));
-        }
-        done
+    /// Sends tokens with optional logprobs, returning any stop reason.
+    pub(crate) fn commit_lps(
+        &mut self,
+        tokens: &[u32],
+        lps: &[Option<TokenLogprob>],
+        max_ctx: usize,
+    ) -> Option<Reason> {
+        commit_tokens(
+            &self.request,
+            &mut self.emitted,
+            &mut self.cancelled,
+            &mut self.sink,
+            tokens,
+            lps,
+            self.start,
+            max_ctx,
+        )
     }
-
     /// The room for drafts in the next verify.
     pub(crate) fn room(&self, max_ctx: usize) -> usize {
         let rem = self.request.max_tokens.saturating_sub(self.emitted);
@@ -744,12 +715,7 @@ impl BatchMtp<'_> {
         }
         let n = seq.request.tokens.len();
         let pos0 = seq.pos;
-        let len = prefill_len(
-            n,
-            pos0,
-            self.core.prefill_chunk,
-            seq.request.sampling.greedy(),
-        );
+        let len = prefill_len(n, pos0, self.core.prefill_chunk, seq.request.fast_greedy());
         let dual_widths = self.dual.as_ref().map(|p| (p.d_width, p.m_width));
         let mut rows = Vec::with_capacity(len);
         let chunk = &seq.request.tokens[pos0..pos0 + len];

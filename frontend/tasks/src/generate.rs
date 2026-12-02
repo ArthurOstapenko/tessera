@@ -195,7 +195,6 @@ impl Generator for Queued {
                     .or(key)
                     .or((params.min_tokens > 0).then_some("min_tokens"))
                     .or((params.tool_choice != ToolChoice::Auto).then_some("tool_choice"))
-                    .or(params.logprobs.is_some().then_some("logprobs"))
                 {
                     Some(field) => {
                         let why = format!("{mode} does not support formats or penalties");

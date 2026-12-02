@@ -2,7 +2,7 @@
 
 use crate::guide::Rules;
 use crate::guide::{Edit, edit};
-use crate::{Allowed, Reason, Request, TokenLogprob};
+use crate::{Allowed, Event, Reason, Request, TokenLogprob};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -158,6 +158,44 @@ impl Sampler {
         self.weights(logits, allowed, edits).draw(u)
     }
 
+    /// Draws one token and optional logprobs from `logits`.
+    pub fn draw_lp(
+        &mut self,
+        logits: &mut [f32],
+        allowed: Option<&Allowed>,
+        edits: &[Edit],
+        top_n: Option<usize>,
+    ) -> (u32, Option<TokenLogprob>) {
+        match top_n {
+            Some(n) => {
+                let w = self.weights(logits, allowed, edits);
+                let u = self.unit();
+                let lp = TokenLogprob::drawn(&w, u, logits, n);
+                (lp.token, Some(lp))
+            }
+            None => (self.draw_row(logits, allowed, edits), None),
+        }
+    }
+
+    /// Verifies `drafts`, returning accepted count, bonus token, and optional logprobs.
+    pub fn verify_lps(
+        &mut self,
+        drafts: &[u32],
+        logits: &mut [f32],
+        vocab: usize,
+        rules: &[Rules],
+        fixed: usize,
+        top_n: Option<usize>,
+    ) -> (usize, u32, Vec<Option<TokenLogprob>>) {
+        let (acc, bonus) = self.verify(drafts, logits, vocab, rules, fixed);
+        let lps = top_n.map_or_else(Vec::new, |n| {
+            let mut toks: Vec<u32> = drafts[fixed..acc].to_vec();
+            toks.push(bonus);
+            TokenLogprob::score_rows(&toks, &logits[fixed * vocab..], vocab, n)
+        });
+        (acc, bonus, lps)
+    }
+
     /// Verifies `drafts` against sampled target `logits`.
     pub fn verify(
         &mut self,
@@ -293,6 +331,80 @@ pub fn take(
     (*made >= request.max_tokens).then_some(Reason::Length)
 }
 
+/// Takes `id` and sends optional `lp` when `lead && !*stopped`.
+pub fn take_lp(
+    request: &Request,
+    made: &mut usize,
+    counts: (&mut usize, &mut bool),
+    id: u32,
+    lp: Option<TokenLogprob>,
+    lead: bool,
+    emit: &mut dyn FnMut(Event) -> bool,
+) -> Option<Reason> {
+    let (emitted, stopped) = counts;
+    take(request, made, id, || {
+        if lead && !*stopped {
+            *emitted += 1;
+            if !emit_lp(id, lp, emit) {
+                *stopped = true;
+                let _ = emit(Event::Done(Reason::Stop));
+            }
+        }
+        true
+    })
+}
+
+/// Emits `tokens` and optional `lps` through `sink`.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_tokens(
+    request: &Request,
+    emitted: &mut usize,
+    cancelled: &mut bool,
+    sink: &mut Option<crate::Sink>,
+    tokens: &[u32],
+    lps: &[Option<TokenLogprob>],
+    start: usize,
+    max_ctx: usize,
+) -> Option<Reason> {
+    let mut done = None;
+    for (i, &tok) in tokens.iter().enumerate() {
+        let lp = lps.get(i).and_then(Clone::clone);
+        done = take(request, emitted, tok, || {
+            if !*cancelled
+                && let Some(cb) = sink
+                && !emit_lp(tok, lp, cb)
+            {
+                *cancelled = true;
+                let _ = cb(Event::Done(Reason::Stop));
+            }
+            true
+        });
+        if done.is_some() {
+            break;
+        }
+    }
+    if done.is_none() && start >= max_ctx {
+        done = Some(Reason::Context);
+    }
+    if let Some(reason) = done
+        && !*cancelled
+        && let Some(cb) = sink
+    {
+        let _ = cb(Event::Done(reason));
+    }
+    done
+}
+
+/// Sends optional logprob then token through `emit`.
+fn emit_lp(id: u32, lp: Option<TokenLogprob>, emit: &mut dyn FnMut(Event) -> bool) -> bool {
+    if let Some(entry) = lp
+        && !emit(Event::Logprob(entry))
+    {
+        return false;
+    }
+    emit(Event::Token(id))
+}
+
 /// Calls `f` for every allowed finite `(id, logit)`.
 fn each_allowed(logits: &[f32], allowed: Option<&Allowed>, mut f: impl FnMut(u32, f32)) {
     match allowed {
@@ -403,6 +515,28 @@ impl TokenLogprob {
             logprob: 0.0,
             top,
         }
+    }
+
+    /// Scores chosen tokens against each row of `logits`.
+    pub fn score_rows(
+        tokens: &[u32],
+        logits: &[f32],
+        vocab: usize,
+        top_n: usize,
+    ) -> Vec<Option<Self>> {
+        tokens
+            .iter()
+            .enumerate()
+            .map(|(i, &token)| {
+                let (logprob, top) =
+                    top_logprobs(&logits[i * vocab..(i + 1) * vocab], token, top_n);
+                Some(Self {
+                    token,
+                    logprob,
+                    top,
+                })
+            })
+            .collect()
     }
 
     /// The token `unit` draws from `weights`, scored against `logits`.

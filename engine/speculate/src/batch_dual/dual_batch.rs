@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 use tessera_engine_hooks::adaptive::{Mode, SlotRates};
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Error, TapsBuf, TapsIn};
+use tessera_engine_hooks::{Error, TapsBuf, TapsIn, TokenLogprob};
 
 /// Per-sequence DFlash + MTP state during multi-slot dual decoding.
 pub(crate) struct BatchDfSeq {
@@ -105,7 +105,7 @@ fn batch_want_mtp(
 }
 
 fn is_sampled_final(seq: &PrefillSeq) -> bool {
-    !seq.request.sampling.greedy() && seq.request.tokens.len() - seq.pos == 1
+    !seq.request.fast_greedy() && seq.request.tokens.len() - seq.pos == 1
 }
 
 fn read_cols_at(
@@ -193,7 +193,7 @@ impl BatchMtp<'_> {
                         s.slot,
                         s.pos,
                         s.request.tokens.len(),
-                        s.request.sampling.greedy(),
+                        s.request.fast_greedy(),
                     )
                 },
                 |s| &s.request.tokens,
@@ -306,9 +306,15 @@ impl BatchMtp<'_> {
                     m_w,
                 )?;
                 let sampler = Sampler::new(s.seq.request.sampling);
-                if let Some(job) =
-                    self.accept_dual_prefill(s.seq, s.pos0, sampler, anchor, s.off, s.len, last_m)
-                {
+                if let Some(job) = self.accept_dual_prefill(
+                    s.seq,
+                    s.pos0,
+                    sampler,
+                    (anchor, None),
+                    s.off,
+                    s.len,
+                    last_m,
+                ) {
                     jobs.push(job);
                 }
             }
@@ -351,7 +357,8 @@ impl BatchMtp<'_> {
         for (i, seq) in ready.into_iter().enumerate() {
             let pos0 = seq.pos;
             let mut sampler = Sampler::new(seq.request.sampling);
-            let anchor = sampler.draw_row(&mut logits[i * vocab..(i + 1) * vocab], None, &[]);
+            let top_n = seq.request.logprobs;
+            let anchor = sampler.draw_lp(&mut logits[i * vocab..(i + 1) * vocab], None, &[], top_n);
             let last_m = read_cols_at(self.core.target.runner(), &raw_taps, i, 1, total, d_w, m_w)?;
             if let Some(job) = self.accept_dual_prefill(seq, pos0, sampler, anchor, i, 1, last_m) {
                 jobs.push(job);
@@ -367,7 +374,7 @@ impl BatchMtp<'_> {
         seq: PrefillSeq,
         pos0: usize,
         sampler: Sampler,
-        anchor: u32,
+        anchor: (u32, Option<TokenLogprob>),
         off: usize,
         len: usize,
         last_m: Vec<f32>,
@@ -378,7 +385,7 @@ impl BatchMtp<'_> {
             self.core
                 .accept_prefill(seq.slot, seq.request, seq.sink, sampler, anchor);
         act.mtp_valid = mtp_valid;
-        act.history.push(anchor);
+        act.history.push(act.anchor);
         if ended {
             self.retire_slot(act.slot, act.history, act.mtp_valid);
             return None;
@@ -406,8 +413,8 @@ impl BatchMtp<'_> {
             d_base = n;
         }
         let tokens_ref = self.dual.as_ref().expect("dual peer").adaptive.tokens();
-        selector.scan_tokens(&[anchor]);
-        rates.scan(tokens_ref, &[anchor]);
+        selector.scan_tokens(&[act.anchor]);
+        rates.scan(tokens_ref, &[act.anchor]);
         let (slot, anchor) = (act.slot, act.anchor);
         act.batch_df = Some(BatchDfSeq {
             selector,

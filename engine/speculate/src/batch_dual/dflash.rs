@@ -18,6 +18,7 @@ use tessera_engine_hooks::adaptive::{BatchAdaptive, ModeTokens, SlotRates};
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Kept, Request, Row, SnapTrack, TapsBuf, TapsIn,
+    TokenLogprob,
 };
 
 /// Admits `tokens`, reporting any restored snapshot ID and inherited checkpoints.
@@ -62,7 +63,7 @@ impl DFlashPrefill {
     }
 
     fn is_sampled_final(&self) -> bool {
-        !self.request.sampling.greedy() && self.rem() == 1
+        !self.request.fast_greedy() && self.rem() == 1
     }
 }
 
@@ -293,7 +294,7 @@ impl<'a> BatchDFlash<'a> {
         seq: DFlashPrefill,
         tap_start: usize,
         sampler: Sampler,
-        anchor: u32,
+        anchor: (u32, Option<TokenLogprob>),
         tap_row_off: usize,
         commit: usize,
     ) -> Result<Option<DFlashJob>, Error> {
@@ -447,7 +448,8 @@ impl<'a> BatchDFlash<'a> {
             let tap_start = pos0.max(seq.d_base);
             let commit = usize::from(tap_start == pos0);
             let mut sampler = Sampler::new(seq.request.sampling);
-            let anchor = sampler.draw_row(&mut logits[i * vocab..(i + 1) * vocab], None, &[]);
+            let top_n = seq.request.logprobs;
+            let anchor = sampler.draw_lp(&mut logits[i * vocab..(i + 1) * vocab], None, &[], top_n);
             if let Some(job) =
                 self.accept_dflash_prefill(seq, tap_start, sampler, anchor, i, commit)?
             {
@@ -476,7 +478,7 @@ impl<'a> BatchDFlash<'a> {
                     s.slot,
                     s.pos,
                     s.request.tokens.len(),
-                    s.request.sampling.greedy(),
+                    s.request.fast_greedy(),
                 )
             },
             |s| &s.request.tokens,
@@ -549,7 +551,7 @@ impl<'a> BatchDFlash<'a> {
                     s.seq,
                     tap_start,
                     sampler,
-                    anchor,
+                    (anchor, None),
                     s.off + skip,
                     end.saturating_sub(tap_start),
                 )? {

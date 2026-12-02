@@ -129,6 +129,26 @@ fn dflash_sampling_seeded() {
     assert_eq!(a, run_solo(sampled));
     assert_eq!(a.len(), 8);
     // BatchDFlash with 2-rank TP agrees with single-rank sampled output.
+    let (evs, _) = spec_events(|e| {
+        Speculate::new(
+            &mut open_target(&t_graph, &tw, 24, &settings),
+            &mut open_drafter(&d_graph, &dw, 24, 4, 0, &settings),
+        )
+        .unwrap()
+        .generate(
+            Request {
+                logprobs: Some(3),
+                ..req(&prompt, 4)
+            },
+            e,
+        )
+    });
+    assert_eq!(
+        evs.iter()
+            .filter(|e| matches!(e, tessera_engine::Event::Logprob(lp) if lp.top.len() == 3))
+            .count(),
+        4
+    );
     let got_tp = with_tp_batch(
         (&t_graph, &d_graph),
         24,

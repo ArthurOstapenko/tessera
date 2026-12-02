@@ -339,7 +339,7 @@ impl<'a> BatchMtp<'a> {
         let mut rows = Vec::with_capacity(1 + k);
         seq.verify(&mut rows, k);
         self.ensure_pages(&rows)?;
-        let sampling = !self.active[0].sampler.greedy();
+        let sampling = !self.active[0].request.fast_greedy();
         let (mut out, taps) = self.core.target.step_verify_local(&rows, sampling)?;
         let ranked = self.core.target.rank().is_some();
         let prev_emitted = self.active[0].emitted;

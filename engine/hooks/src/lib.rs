@@ -124,6 +124,40 @@ pub struct Request {
     pub visual: Option<VisualPrompt>,
 }
 
+/// Chunks `n` prompt tokens within `chunk`, holding non-greedy finals.
+pub fn prefill_len(n: usize, pos: usize, chunk: usize, greedy: bool) -> usize {
+    let mut len = (n - pos).min(chunk);
+    if !greedy && pos + len == n && len > 1 {
+        len = n - 1 - pos;
+    }
+    len
+}
+
+/// Removes items matching `slots` and returns them.
+pub fn retire_from<T>(items: &mut Vec<T>, slots: &[u32], slot_of: impl Fn(&T) -> u32) -> Vec<T> {
+    items
+        .extract_if(.., |t| slots.contains(&slot_of(t)))
+        .collect()
+}
+
+/// Removes items marked true in `finished` and returns them.
+pub fn retire_finished<T>(items: &mut Vec<T>, finished: &[bool]) -> Vec<T> {
+    let mut orig = 0;
+    items
+        .extract_if(.., |_| {
+            orig += 1;
+            finished[orig - 1]
+        })
+        .collect()
+}
+
+impl Request {
+    /// True when fast argmax without logits satisfies the request.
+    pub fn fast_greedy(&self) -> bool {
+        self.sampling.greedy() && self.logprobs.is_none()
+    }
+}
+
 /// The logits after prompt row `row`, over `ids`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Read {
@@ -426,6 +460,22 @@ pub trait Hooks {
         rows: &[Row],
         sampling: bool,
     ) -> Result<(VerifyOut, TapsBuf), Error>;
+    /// Picks the final prefill anchor with optional logprobs.
+    fn pick_anchor(
+        &mut self,
+        rows: &[Row],
+        sampler: &mut Sampler,
+        top_n: Option<usize>,
+    ) -> Result<(u32, Option<TokenLogprob>, TapsBuf), Error> {
+        if top_n.is_none() {
+            let (id, taps) = self.prefill_pick(rows, sampler)?;
+            return Ok((id, None, taps));
+        }
+        let last = [rows.len() as u32 - 1];
+        let (mut logits, _, taps) = self.logits_local(rows, &last, true, false)?;
+        let (id, lp) = sampler.draw_lp(&mut logits, None, &[], top_n);
+        Ok((id, lp, taps.expect("taps requested")))
+    }
     /// Picks the final prefill anchor and taps.
     fn prefill_pick(
         &mut self,

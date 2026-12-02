@@ -18,6 +18,7 @@ pub struct DflyDims {
 }
 
 /// One device-to-device slice copy for a DFly2 tap input.
+#[derive(Clone, Copy)]
 pub struct DflyCopy {
     pub input: usize,
     pub src: u64,
