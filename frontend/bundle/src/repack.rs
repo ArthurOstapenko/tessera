@@ -172,12 +172,41 @@ fn keep_float(path: &[PathSeg]) -> bool {
     matches!(path.last(), Some(PathSeg::Field(f)) if f == "router")
 }
 
-/// Repacks matching float 2D weights of `bundle` into `target`.
+fn is_head(path: &[PathSeg]) -> bool {
+    matches!(path, [PathSeg::Field(f)] if f == "head")
+}
+
+fn weight_repack(form: &str) -> Result<Repack, Failure> {
+    match form {
+        "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable".into()),
+        "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
+        other => {
+            Err(format!("unsupported --weight-dtype `{other}` (use mxfp8 or int4_g32)").into())
+        }
+    }
+}
+
+fn head_repack(form: &str) -> Result<Repack, Failure> {
+    match form {
+        "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
+        "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable".into()),
+        other => {
+            let loaded = named(other)
+                .filter(|f| f.packs())
+                .ok_or_else(|| format!("unsupported --head-dtype `{other}`"))?;
+            Ok(Repack {
+                form: loaded,
+                align: [1, loaded.align().max(1)],
+            })
+        }
+    }
+}
+
+/// Repacks matching float 2D weights using `pick`.
 fn repack_matching(
     mut bundle: crate::Bundle,
-    target: Repack,
     ranks: usize,
-    select: impl Fn(usize, &[PathSeg]) -> bool,
+    pick: impl Fn(usize, &[PathSeg]) -> Option<Repack>,
 ) -> Result<crate::Bundle, Failure> {
     let ranks = ranks.max(1);
     let mut pins = bundle
@@ -192,13 +221,16 @@ fn repack_matching(
             }
         }
         let src = pins.form(&w.path);
-        let upgrade = select(idx, &w.path)
-            && matches!(src.name(), "bf16" | "f32" | "f16")
-            && src.name() != target.form.name()
-            && fixed_2d(&bundle.graph, &w.ty.shape.0).is_some_and(|[r, c]| {
-                target.fits([r, c]) && r.is_multiple_of(target.align[0] * ranks)
-            });
-        forms.push(if upgrade { target.form } else { src });
+        let next = pick(idx, &w.path)
+            .filter(|target| {
+                matches!(src.name(), "bf16" | "f32" | "f16")
+                    && src.name() != target.form.name()
+                    && fixed_2d(&bundle.graph, &w.ty.shape.0).is_some_and(|[r, c]| {
+                        target.fits([r, c]) && r.is_multiple_of(target.align[0] * ranks)
+                    })
+            })
+            .map_or(src, |target| target.form);
+        forms.push(next);
     }
     let rebuilt = crate::gguf::pins(&bundle.graph, &forms, layers);
     pins.weights = rebuilt.weights;
@@ -224,24 +256,24 @@ fn repack_matching(
     Ok(bundle)
 }
 
-/// Repacks eligible float 2D weights of `bundle` into `form`.
-pub fn repack_bundle(
+/// Repacks float 2D weights, giving `head` precedence over `weight`.
+pub fn repack_weights(
     bundle: crate::Bundle,
-    form: &str,
+    weight: Option<&str>,
+    head: Option<&str>,
     ranks: usize,
 ) -> Result<crate::Bundle, Failure> {
-    let target = match form {
-        "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable")?,
-        "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable")?,
-        other => {
-            return Err(
-                format!("unsupported --weight-dtype `{other}` (use mxfp8 or int4_g32)").into(),
-            );
+    if weight.is_none() && head.is_none() {
+        return Ok(bundle);
+    }
+    let weight = weight.map(weight_repack).transpose()?;
+    let head = head.map(head_repack).transpose()?;
+    let matmuls = weight.map(|_| bundle.graph.matmul_weights());
+    repack_matching(bundle, ranks, |idx, path| {
+        if is_head(path) {
+            return head.or_else(|| weight.filter(|_| matmuls.as_ref().is_some_and(|m| m[idx])));
         }
-    };
-    let matmuls = bundle.graph.matmul_weights();
-    repack_matching(bundle, target, ranks, |idx, path| {
-        matmuls[idx] && !keep_float(path)
+        weight.filter(|_| matmuls.as_ref().is_some_and(|m| m[idx]) && !keep_float(path))
     })
 }
 
@@ -251,25 +283,7 @@ pub fn repack_head(
     form: &str,
     ranks: usize,
 ) -> Result<crate::Bundle, Failure> {
-    let target = match form {
-        "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable")?,
-        "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable")?,
-        other => {
-            let loaded = named(other)
-                .filter(|f| f.packs())
-                .ok_or_else(|| format!("unsupported --head-dtype `{other}`"))?;
-            Repack {
-                form: loaded,
-                align: [1, loaded.align().max(1)],
-            }
-        }
-    };
-    repack_matching(
-        bundle,
-        target,
-        ranks,
-        |_, path| matches!(path, [PathSeg::Field(f)] if f == "head"),
-    )
+    repack_weights(bundle, None, Some(form), ranks)
 }
 
 /// Source view for row-parallel unpacking into f32 batches.

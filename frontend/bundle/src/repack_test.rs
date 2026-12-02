@@ -177,3 +177,67 @@ fn repacks_mxfp8_edges() {
     }
     assert_eq!(scalar, expected);
 }
+
+#[test]
+fn repacks_head_and_body() {
+    use crate::{Bundle, Weights, repack_weights};
+    use tessera_engine::decoder::{Config, Swiglu, stepper};
+    use tessera_engine::{Norm, PathSeg, Pins, Stack};
+    use tessera_testkit::{Noise, weights};
+    use tessera_tokenize::hf::Hf;
+
+    let make_bundle = || {
+        let mut cfg = Config::toy(1, 32);
+        cfg.stack = Stack::sized([32, 256, 1, 4, 64, 256], 1, 32);
+        cfg.kv_heads = 4;
+        cfg.tied = false;
+        let graph = stepper::<Norm, Swiglu>(&cfg);
+        let held = weights(&graph, &mut Noise(1))
+            .into_iter()
+            .map(|t| {
+                let bytes = BF16_FORM.pack(t.floats().unwrap());
+                Weight::Packed(BF16_FORM, bytes)
+            })
+            .collect();
+        let tokenizer =
+            Hf::from_json(br#"{"model":{"type":"WordLevel","unk_token":"a","vocab":{"a":0}}}"#)
+                .unwrap();
+        Bundle {
+            graph,
+            weights: Weights::Held(held),
+            pins: Some(Pins::all(BF16_FORM)),
+            tokenizer,
+            chat: None,
+            stop: Vec::new(),
+            config: None,
+            ple: None,
+            vision: None,
+        }
+    };
+
+    let head = [PathSeg::Field("head".into())];
+    for want_head in ["int4_g32", "bf16", "f16"] {
+        let out = repack_weights(make_bundle(), Some("mxfp8"), Some(want_head), 1).unwrap();
+        let pins = out.pins.as_ref().expect("repacked pins");
+        assert_eq!(pins.form(&head).name(), want_head);
+        let Weights::Held(ws) = &out.weights else {
+            panic!("expected held weights");
+        };
+        let (mut saw_head, mut saw_mxfp8) = (false, false);
+        for (desc, w) in out.graph.weights.iter().zip(ws) {
+            let Weight::Packed(f, _) = w else {
+                continue;
+            };
+            if desc.path == head {
+                assert_eq!(f.name(), want_head);
+                saw_head = true;
+            } else if pins.form(&desc.path).name() == "mxfp8" {
+                assert_eq!(f.name(), "mxfp8");
+                saw_mxfp8 = true;
+            }
+        }
+        assert!(saw_head && saw_mxfp8, "want_head={want_head}");
+    }
+    let body_only = repack_weights(make_bundle(), Some("mxfp8"), None, 1).unwrap();
+    assert_eq!(body_only.pins.as_ref().unwrap().form(&head).name(), "mxfp8");
+}

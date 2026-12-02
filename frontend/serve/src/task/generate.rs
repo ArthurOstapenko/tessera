@@ -699,16 +699,15 @@ fn serve(
 /// Repacks target weights and head for dtype overrides.
 pub(super) fn repack_target(
     load: &Load,
-    mut bundle: tessera_bundle::Bundle,
+    bundle: tessera_bundle::Bundle,
 ) -> Result<tessera_bundle::Bundle, String> {
-    let ranks = load.options.ranks.count();
-    if let Some(form) = load.given("--weight-dtype") {
-        bundle = tessera_bundle::repack_bundle(bundle, form, ranks).map_err(|e| e.to_string())?;
-    }
-    if let Some(form) = load.options.head_dtype.as_deref() {
-        bundle = tessera_bundle::repack_head(bundle, form, ranks).map_err(|e| e.to_string())?;
-    }
-    Ok(bundle)
+    tessera_bundle::repack_weights(
+        bundle,
+        load.given("--weight-dtype"),
+        load.options.head_dtype.as_deref(),
+        load.options.ranks.count(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Model config overrides with any `--vision-path` or `TESSERA_VISION_PATH`.

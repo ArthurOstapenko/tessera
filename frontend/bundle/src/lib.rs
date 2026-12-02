@@ -28,7 +28,7 @@ pub mod sprite;
 pub mod taps;
 
 pub use arch::architectures;
-pub use repack::{repack_bundle, repack_head};
+pub use repack::{repack_head, repack_weights};
 
 use names::Rule;
 use serde::Deserialize;
