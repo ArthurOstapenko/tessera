@@ -445,6 +445,7 @@ impl Engine {
         for (at, w) in weights.iter().enumerate() {
             self.load_weight(at as u32, w)?;
         }
+        model::trim_heap();
         Ok(())
     }
 

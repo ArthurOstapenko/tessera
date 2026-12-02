@@ -78,6 +78,7 @@ impl Engine {
 
     /// Waits for every rank to finish loading.
     pub fn ready(&mut self) -> Result<(), Error> {
+        crate::model::trim_heap();
         if let Some(control) = self.control.as_mut() {
             control.exchange(&[1]).map_err(tessera_run::Error::from)?;
         }

@@ -21,6 +21,7 @@ fn reads_variables() {
     assert_eq!(s.gpu(), None);
     assert_eq!(s.memory, tessera_engine::Memory::Bytes(24 << 30));
     assert_eq!(s.reads, tessera_engine::Reads::Direct);
+    assert_eq!(crate::current_reads(), tessera_engine::Reads::Direct);
     assert_eq!(s.check, Some(std::path::PathBuf::from("/shared/check")));
     assert_eq!(
         s.kernel_cache,

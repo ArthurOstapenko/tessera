@@ -276,6 +276,7 @@ fn evaluate(args: &Args) -> Result<Report, Failure> {
         engine.set_ple(PleStore::open(ple)?);
     }
     (loaded.weights).each(|at, w| engine.load_weight(at, w))?;
+    engine.ready()?;
     if let Ok(report) = engine.lowering_report(1) {
         if let Some(text) = report.notice(args.explain_lowering, "--explain-lowering") {
             eprintln!("{text}");

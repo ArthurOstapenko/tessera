@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tessera_engine::trellis::Codebook;
 pub use tessera_engine::trellis::rotated;
-use tessera_engine::{F16, trellis};
+use tessera_engine::{F16, Reads, trellis};
 
 /// How a release lays out its dense shards.
 enum Layout {
@@ -49,6 +49,8 @@ pub struct Release {
     layout: Layout,
     /// Fallback trellis width for routed experts without a manifest.
     width: u32,
+    /// Disk read mode for local shard files.
+    reads: Reads,
     /// Optional qheal tensor overrides from a safetensors manifest.
     qheal: Option<QHeal>,
 }
@@ -71,7 +73,12 @@ pub fn is_release(dir: &Path) -> bool {
 
 /// Opens an exlr8 release, picking `name` or its sole manifest.
 pub fn open_manifest(dir: &Path, name: Option<&str>) -> Result<Release, Error> {
-    let release = Release::open(dir);
+    open_with(dir, name, tessera_frontend_settings::current_reads())
+}
+
+/// As `open_manifest`, using `reads` for local shard reads.
+pub fn open_with(dir: &Path, name: Option<&str>, reads: Reads) -> Result<Release, Error> {
+    let release = Release::open_with(dir, reads);
     let all = release.manifests();
     let picked = match (name, all.as_slice()) {
         (Some(name), _) => name.to_string(),
@@ -89,7 +96,12 @@ pub fn open_manifest(dir: &Path, name: Option<&str>) -> Result<Release, Error> {
 
 impl Release {
     pub fn open(dir: &Path) -> Self {
-        Self::new(Where::Dir(dir.to_path_buf()))
+        Self::open_with(dir, tessera_frontend_settings::current_reads())
+    }
+
+    /// Opens `dir` using `reads` for local shard reads.
+    pub fn open_with(dir: &Path, reads: Reads) -> Self {
+        Self::new(Where::Dir(dir.to_path_buf()), reads)
     }
 
     /// Streams `owner/name` on Hugging Face at `revision`.
@@ -104,16 +116,17 @@ impl Release {
         if !url.ends_with('/') {
             url.push('/');
         }
-        Self::new(Where::Url(url))
+        Self::new(Where::Url(url), Reads::Cached)
     }
 
-    fn new(at: Where) -> Self {
+    fn new(at: Where, reads: Reads) -> Self {
         let mut release = Self {
             at,
             files: Mutex::new(HashMap::new()),
             slices: Mutex::new(None),
             layout: Layout::Groups(Groups::fallback()),
             width: 3,
+            reads,
             qheal: None,
         };
         release.layout = release.detect_layout();
@@ -247,7 +260,7 @@ impl Release {
     /// Matrices and experts at the widths manifest `name` picks.
     pub fn manifest(mut self, name: &str) -> Result<Self, Error> {
         let opened = match &self.at {
-            Where::Dir(dir) => qheal::open_dir(dir, name)?,
+            Where::Dir(dir) => qheal::open_dir(dir, name, self.reads)?,
             Where::Url(base) => qheal::open_url(base, name)?,
         };
         let (source, m, safe) = qheal::decode_opened(opened)?;
@@ -476,7 +489,7 @@ impl Release {
             None => {
                 let name = format!("{file}.safetensors");
                 let fresh = Arc::new(match &self.at {
-                    Where::Dir(dir) => File::open(&dir.join(name))?,
+                    Where::Dir(dir) => File::open_with(&dir.join(name), self.reads)?,
                     Where::Url(base) => File::remote(&format!("{base}{name}"))?,
                 });
                 let mut files = self.files.lock().expect("exlr8 files");
@@ -648,7 +661,7 @@ impl Release {
         if missing.len() <= 1 {
             return;
         }
-        let opened = open_local(dir, &missing);
+        let opened = open_local(dir, &missing, self.reads);
         let mut files = self.files.lock().expect("exlr8 files");
         for (name, f) in opened {
             files.entry(name).or_insert(f);

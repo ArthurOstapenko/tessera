@@ -6,7 +6,7 @@ use crate::file::{Error, File};
 use crate::offer::narrow;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use tessera_engine::{E4M3, trellis};
+use tessera_engine::{E4M3, Reads, trellis};
 
 /// Lookup table for all 256 E4M3 byte values.
 pub(crate) fn e4m3_lut() -> &'static [f32; 256] {
@@ -173,13 +173,15 @@ pub(crate) fn pack_turned(
 }
 
 /// Opens a batch of local safetensors shards in parallel.
-pub(crate) fn open_local(dir: &Path, missing: &[&str]) -> Vec<(String, Arc<File>)> {
+pub(crate) fn open_local(dir: &Path, missing: &[&str], reads: Reads) -> Vec<(String, Arc<File>)> {
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(missing.len());
         for &file in missing {
             handles.push(scope.spawn(move || {
                 let path = dir.join(format!("{file}.safetensors"));
-                File::open(&path).ok().map(|f| (file.into(), Arc::new(f)))
+                File::open_with(&path, reads)
+                    .ok()
+                    .map(|f| (file.into(), Arc::new(f)))
             }));
         }
         let mut out = Vec::with_capacity(handles.len());

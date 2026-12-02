@@ -225,6 +225,15 @@ pub fn read() -> Settings {
     current.get_or_insert_with(|| parse(&[])).clone()
 }
 
+/// Active `Reads` mode from loaded settings, or `Reads::Cached`.
+pub fn current_reads() -> Reads {
+    CURRENT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(Reads::Cached, |s| s.reads)
+}
+
 /// Sets knobs over the environment. `[]` clears all knobs.
 pub fn knobs(knobs: &[(String, String)]) -> Result<(), String> {
     for (name, value) in knobs {

@@ -188,7 +188,11 @@ pub(crate) fn list_manifests(dir: &Path) -> Vec<String> {
 }
 
 /// Opens a local manifest, refusing ambiguous `.json` and `.safetensors`.
-pub(crate) fn open_dir(dir: &Path, name: &str) -> Result<Opened, Error> {
+pub(crate) fn open_dir(
+    dir: &Path,
+    name: &str,
+    reads: tessera_engine::Reads,
+) -> Result<Opened, Error> {
     let json_rel = format!("manifests/exlr8-manifest-{name}.json");
     let safe_rel = format!("manifests/exlr8-manifest-{name}.safetensors");
     let (json_path, safe_path) = (dir.join(&json_rel), dir.join(&safe_rel));
@@ -201,7 +205,7 @@ pub(crate) fn open_dir(dir: &Path, name: &str) -> Result<Opened, Error> {
     if has_safe {
         return Ok(Opened::Safe(
             safe_path.display().to_string(),
-            File::open(&safe_path)?,
+            File::open_with(&safe_path, reads)?,
         ));
     }
     Ok(Opened::Json(
