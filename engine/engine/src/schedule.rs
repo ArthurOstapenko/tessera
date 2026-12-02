@@ -319,21 +319,8 @@ impl Engine {
         self.runner.base_mut().building = progress;
     }
 
-    /// Lowers and compiles plans for `rows` rows.
-    pub fn warm(&mut self, rows: usize, prefill: bool) -> Result<(), Error> {
-        let at = if prefill { rows } else { 1 };
-        self.warm_at(rows, prefill, at)
-    }
-
-    /// Lowers and compiles plans for `rows` rows at `context`.
-    pub fn warm_at(&mut self, rows: usize, prefill: bool, context: usize) -> Result<(), Error> {
-        self.warm_with(rows, prefill, context, &mut |run, plan| {
-            Ok(run.replan(plan)?)
-        })
-    }
-
     /// Lowers the plans a warm takes up for `visit`.
-    fn warm_with(
+    pub(super) fn warm_with(
         &mut self,
         rows: usize,
         prefill: bool,
@@ -350,17 +337,23 @@ impl Engine {
                 false => Wants::role(&self.graph, self.full, Role::Logits),
             };
             self.replan_for(&sample, &picks, logits_wants, false, visit)?;
+            if self.slots > 1 && rows > 1 && rows <= 8 {
+                let (solo, solo_picks) =
+                    crate::probe::sample_at(rows, false, 1, self.context, context);
+                self.replan_for(&solo, &solo_picks, wants, false, visit)?;
+                self.replan_for(&solo, &solo_picks, logits_wants, false, visit)?;
+            }
             if self.taps.is_some() && rows > 1 {
                 let peek = self.stateful;
                 if peek {
                     self.replan_for(&sample, &picks, wants, true, visit)?;
                     self.replan_for(&sample, &picks, logits_wants, true, visit)?;
-                }
-                if self.slots > 1 && rows <= 8 {
-                    let (solo, solo_picks) =
-                        crate::probe::sample_at(rows, false, 1, self.context, context);
-                    self.replan_for(&solo, &solo_picks, wants, peek, visit)?;
-                    self.replan_for(&solo, &solo_picks, logits_wants, peek, visit)?;
+                    if self.slots > 1 && rows <= 8 {
+                        let (solo, solo_picks) =
+                            crate::probe::sample_at(rows, false, 1, self.context, context);
+                        self.replan_for(&solo, &solo_picks, wants, true, visit)?;
+                        self.replan_for(&solo, &solo_picks, logits_wants, true, visit)?;
+                    }
                 }
                 if self.slots > 4 && rows >= 4 && rows.is_multiple_of(4) {
                     let (quad, quad_picks) =

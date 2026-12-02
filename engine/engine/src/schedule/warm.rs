@@ -25,3 +25,30 @@ impl Engine {
         Ok(self.runner.build(jobs)?)
     }
 }
+
+impl Engine {
+    /// Lowers and compiles plans for `rows` rows.
+    pub fn warm(&mut self, rows: usize, prefill: bool) -> Result<(), Error> {
+        let at = if prefill { rows } else { 1 };
+        self.warm_at(rows, prefill, at)
+    }
+
+    /// Lowers and compiles plans for `rows` rows at `context`.
+    pub fn warm_at(&mut self, rows: usize, prefill: bool, context: usize) -> Result<(), Error> {
+        self.warm_once(rows, prefill, context)?;
+        if context <= 2048 && (!prefill || rows >= 2048) {
+            for deep in [8192usize, 32768] {
+                if deep <= self.context && deep > context {
+                    self.warm_once(rows, prefill, deep)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn warm_once(&mut self, rows: usize, prefill: bool, context: usize) -> Result<(), Error> {
+        self.warm_with(rows, prefill, context, &mut |run, plan| {
+            Ok(run.replan(plan)?)
+        })
+    }
+}
