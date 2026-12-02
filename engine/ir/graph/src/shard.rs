@@ -538,25 +538,48 @@ fn lone_sum(g: &Graph, id: NodeId, reader: NodeId) -> bool {
     g.node(id).op == Op::Row(Row(vec![Stage::AllReduce])) && lone_use(g, id, reader)
 }
 
-/// Partial operand inside `id`, or inside a replicated mul.
+/// Partial operand inside `id`, walking linear replicated `Mul`/`Matmul` ops.
 fn sum_branch(g: &Graph, id: NodeId, reader: NodeId) -> Option<(NodeId, Option<(NodeId, usize)>)> {
     if lone_sum(g, id, reader) {
         return Some((g.node(id).args[0], None));
     }
-    let node = g.node(id);
-    if node.op != Op::Row(Row(vec![Stage::Mul])) || !lone_use(g, id, reader) {
-        return None;
+    let mut cur = id;
+    let mut parent = reader;
+    loop {
+        if !lone_use(g, cur, parent) {
+            return None;
+        }
+        let node = g.node(cur);
+        let (next, slot) = match &node.op {
+            Op::Row(r) if r.0 == [Stage::Mul] => {
+                let [x, y] = node.args[..] else {
+                    return None;
+                };
+                if g.node(y).ty.placement == Placement::Replicated {
+                    (x, 0)
+                } else if g.node(x).ty.placement == Placement::Replicated {
+                    (y, 1)
+                } else {
+                    return None;
+                }
+            }
+            Op::Matmul => {
+                let [x, w] = node.args[..] else {
+                    return None;
+                };
+                if g.node(w).ty.placement != Placement::Replicated {
+                    return None;
+                }
+                (x, 0)
+            }
+            _ => return None,
+        };
+        if lone_sum(g, next, cur) {
+            return Some((g.node(next).args[0], Some((cur, slot))));
+        }
+        parent = cur;
+        cur = next;
     }
-    let [x, y] = node.args[..] else {
-        return None;
-    };
-    if lone_sum(g, x, id) && g.node(y).ty.placement == Placement::Replicated {
-        return Some((g.node(x).args[0], Some((id, 0))));
-    }
-    if lone_sum(g, y, id) && g.node(x).ty.placement == Placement::Replicated {
-        return Some((g.node(y).args[0], Some((id, 1))));
-    }
-    None
 }
 
 /// Two sums an add reads become one, after any region.
@@ -579,16 +602,16 @@ fn merge(g: &Graph) -> Graph {
             continue;
         };
         let arg_a = match ma {
-            Some((mul, slot)) => {
-                g.nodes[mul.0 as usize].args[slot] = pa;
-                mul
+            Some((op, slot)) => {
+                g.nodes[op.0 as usize].args[slot] = pa;
+                a
             }
             None => pa,
         };
         let arg_b = match mb {
-            Some((mul, slot)) => {
-                g.nodes[mul.0 as usize].args[slot] = pb;
-                mul
+            Some((op, slot)) => {
+                g.nodes[op.0 as usize].args[slot] = pb;
+                b
             }
             None => pb,
         };
