@@ -411,11 +411,6 @@ pub(crate) fn mix(
     x: &TensorType,
     w: &TensorType,
 ) -> Result<TensorType, TypeError> {
-    need(
-        !matches!(x.placement, Placement::Owned { .. }),
-        ErrorKind::Placement,
-        || "a mix cannot read owned rows".into(),
-    )?;
     let out = collapse(axis, x)?;
     let lead = axis as usize + 1;
     let fits = w.rank() == lead && same_shape(dims, &front(&x.shape, lead), &w.shape)?;
@@ -425,7 +420,11 @@ pub(crate) fn mix(
             w.shape, x.shape
         )
     })?;
-    side("mix weights", w, x.dtype, Placement::Replicated)?;
+    let want = match x.placement {
+        Placement::Owned { axis: owned } if (owned as usize) < lead => x.placement,
+        _ => Placement::Replicated,
+    };
+    side("mix weights", w, x.dtype, want)?;
     Ok(out)
 }
 

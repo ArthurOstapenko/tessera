@@ -247,3 +247,37 @@ fn owned_rows_mean() {
         .expect("mean node");
     assert_eq!(mean_node.ty.placement, Owned { axis: 0 });
 }
+
+#[test]
+fn owned_rows_mix() {
+    let mut g = two_layers();
+    let out = g.entries[0].outputs[0].node;
+    let reshaped = push(
+        &mut g,
+        Op::View(View::Reshape(Shape(vec![
+            Rows.into(),
+            2u64.into(),
+            2u64.into(),
+        ]))),
+        &[out],
+    );
+    let w = push(
+        &mut g,
+        Op::View(View::Slice {
+            axis: 1,
+            start: 0u64.into(),
+            len: 2u64.into(),
+        }),
+        &[out],
+    );
+    let mixed = push(&mut g, Op::Mix(1), &[reshaped, w]);
+    g.entries[0].outputs[0].node = mixed;
+    let sharded = shard(&g, &Parts::even(2)).unwrap().graph;
+    let owned = own_rows(&sharded).unwrap();
+    let mix_node = owned
+        .nodes
+        .iter()
+        .find(|n| n.op == Op::Mix(1))
+        .expect("mix node");
+    assert_eq!(mix_node.ty.placement, Owned { axis: 0 });
+}
