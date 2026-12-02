@@ -117,7 +117,7 @@ impl<'a> BatchDFlash<'a> {
         let draft_ctx = drafter.context();
         let block = drafter.block();
         let moe = target.moe_shape();
-        let spec_len = SpecLen::fixed(block - 1).with_cost(CostModel::dflash());
+        let spec_len = SpecLen::fixed(drafter.draft_k()).with_cost(CostModel::dflash());
         let seed = (
             spec_len.cost.base_ms,
             spec_len.cost.per_row_ms,

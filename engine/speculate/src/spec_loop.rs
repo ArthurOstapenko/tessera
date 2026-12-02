@@ -1,15 +1,18 @@
 //! Shared SPMD speculative decode loop and device tap helpers.
 
 use crate::spec_len::SpecStats;
-use tessera_engine_comm::{Reader, Writer};
+use std::cell::RefCell;
+use std::rc::Rc;
+use tessera_engine_comm::{Error as CommError, Reader, Transport, Writer};
 use tessera_engine_hooks::guide::{MinTokens, Rules, Stacked, settle, walk};
 use tessera_engine_hooks::lanes::{Lanes, decode_patches, encode_patches};
 use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept, take};
 use tessera_engine_hooks::{
     Allowed, Error, Event, Guide, Head, Hooks, Reason, Request, Row, TapsBuf,
 };
+use tessera_graph::DType;
 use tessera_lower::Slot;
-use tessera_run::{Error as RunError, Run};
+use tessera_run::{AddNorm, Error as RunError, Run, Sum};
 
 /// Wire tag identifying an SPMD speculative request header.
 const SPEC_REQ_TAG: u32 = 1;
@@ -620,4 +623,105 @@ fn take_one(
         return Some(Reason::Guide);
     }
     accept_token(request, st, id, lead, emit).or_else(|| g.settle(request, st, lead, emit))
+}
+
+/// One transport shared by target and drafter in alternation.
+pub(crate) struct SharedTransport(pub(crate) Rc<RefCell<Box<dyn Transport>>>);
+
+impl Transport for SharedTransport {
+    fn rank(&self) -> u32 {
+        self.0.borrow().rank()
+    }
+
+    fn ranks(&self) -> u32 {
+        self.0.borrow().ranks()
+    }
+
+    fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
+        self.0.borrow_mut().exchange(mine)
+    }
+}
+
+/// One persistent sum grid shared by target and drafter.
+pub(crate) struct SharedSum(pub(crate) Rc<RefCell<Box<dyn Sum>>>);
+
+impl Sum for SharedSum {
+    fn sum(&mut self, from: u64, to: u64, len: usize, wire: DType) -> Result<(), RunError> {
+        self.0.borrow_mut().sum(from, to, len, wire)
+    }
+
+    fn sum_add_norm(&mut self, args: AddNorm) -> Result<bool, RunError> {
+        self.0.borrow_mut().sum_add_norm(args)
+    }
+
+    fn wire(&self) -> DType {
+        self.0.borrow().wire()
+    }
+
+    fn carries(&self, wire: DType) -> bool {
+        self.0.borrow().carries(wire)
+    }
+
+    fn shares_bus(&self) -> bool {
+        self.0.borrow().shares_bus()
+    }
+
+    fn gather(
+        &mut self,
+        from: u64,
+        to: u64,
+        part: usize,
+        total: usize,
+        rows: usize,
+    ) -> Result<bool, RunError> {
+        self.0.borrow_mut().gather(from, to, part, total, rows)
+    }
+
+    fn reduce_scatter(
+        &mut self,
+        from: u64,
+        to: u64,
+        start: usize,
+        len: usize,
+        total: usize,
+        wire: DType,
+    ) -> Result<bool, RunError> {
+        self.0
+            .borrow_mut()
+            .reduce_scatter(from, to, start, len, total, wire)
+    }
+
+    fn gather_rows(
+        &mut self,
+        from: u64,
+        to: u64,
+        start: usize,
+        part: usize,
+        total: usize,
+        wire: DType,
+    ) -> Result<bool, RunError> {
+        self.0
+            .borrow_mut()
+            .gather_rows(from, to, start, part, total, wire)
+    }
+
+    fn capturable(&self) -> bool {
+        self.0.borrow().capturable()
+    }
+
+    fn pause(&mut self) -> Result<(), RunError> {
+        self.0.borrow_mut().pause()
+    }
+
+    fn check(&mut self) -> Result<(), RunError> {
+        self.0.borrow_mut().check()
+    }
+
+    fn timing(&mut self, on: bool) {
+        self.0.borrow_mut().timing(on);
+    }
+
+    fn spent(&mut self) -> Result<Option<[f64; 2]>, RunError> {
+        self.0.borrow_mut().spent()
+    }
 }

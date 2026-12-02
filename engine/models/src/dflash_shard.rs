@@ -293,6 +293,43 @@ fn shard_topk_from(out: &mut Graph, parts: &Parts, shares: &Shares, start: usize
     Some(next)
 }
 
+/// Splits vocab-sharded `head` + `markov_head.markov_w2` together for DSpark.
+fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
+    let Some(w2_idx) = tried.weights.iter().position(|wt| {
+        matches!(
+            wt.path.as_slice(),
+            [PathSeg::Field(a), PathSeg::Field(b)] if a == "markov_head" && b == "markov_w2"
+        )
+    }) else {
+        return false;
+    };
+    if !split_weight(tried, head_w, 0) {
+        return false;
+    }
+    let w2_ty = &mut tried.weights[w2_idx].ty;
+    if w2_ty.rank() != 2 || w2_ty.placement != Placement::Replicated {
+        return false;
+    }
+    w2_ty.placement = Placement::split(0);
+    let mut ats: Vec<NodeId> = tried
+        .nodes
+        .iter()
+        .filter_map(|n| match &n.op {
+            Op::Select(Select::TopK { .. }) => n.args.first().copied(),
+            _ => None,
+        })
+        .collect();
+    if ats.is_empty() {
+        return false;
+    }
+    ats.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    ats.dedup();
+    for at in ats {
+        insert_stage(tried, at, Stage::AllGather);
+    }
+    true
+}
+
 /// Shards a DFlash/DFlash2/DSpine graph across ranks in `parts`.
 pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, VerifyError> {
     let mut sharded = shard_mode(g, parts, shares, false)?;
@@ -327,15 +364,22 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
                             .iter()
                             .any(|a| out.node(*a).op == Op::Weight(w))
                 });
-                if !lone || !split_weight(&mut tried, w_node, 0) {
+                if !lone {
                     continue;
                 }
-                let at = if rotated {
-                    rotated_out(&mut tried, id)
+                if role == "head" && !rotated && split_markov_head(&mut tried, w_node) {
+                    // Markov steps gather vocab logits before each top-k.
                 } else {
-                    id
-                };
-                insert_stage(&mut tried, at, Stage::AllGather);
+                    if !split_weight(&mut tried, w_node, 0) {
+                        continue;
+                    }
+                    let at = if rotated {
+                        rotated_out(&mut tried, id)
+                    } else {
+                        id
+                    };
+                    insert_stage(&mut tried, at, Stage::AllGather);
+                }
             }
             "o" | "down" => {
                 let (mut stack, mut seen) = (vec![node.args[0]], vec![false; out.nodes.len()]);

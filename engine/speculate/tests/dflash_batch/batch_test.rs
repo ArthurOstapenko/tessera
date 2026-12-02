@@ -322,7 +322,18 @@ fn batch_dflash2_and_dspine() {
         eps: 1e-6,
     });
 
-    for (label, d_cfg, seed) in [("dflash2", d2, 163), ("dspine", d3, 167)] {
+    let mut d4 = dflash::Config::toy(&spec, 4, 0, 2, 32);
+    d4.sample_from_anchor = true;
+    d4.markov = Some(dflash::MarkovConfig {
+        rank: 4,
+        confidence: Some(true),
+    });
+
+    for (label, d_cfg, seed) in [
+        ("dflash2", d2, 163),
+        ("dspine", d3, 167),
+        ("dspark", d4, 173),
+    ] {
         let d_graph = dflash::stepper::<Norm>(&d_cfg);
         let dw = weights(&d_graph, &mut Noise(seed));
         for settings in runs() {

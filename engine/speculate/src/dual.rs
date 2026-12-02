@@ -716,13 +716,13 @@ impl<'a> DualSpeculate<'a> {
             return Err(Error::Rows);
         }
         let width = target.draft_taps()?;
-        if depth.max(dflash.block().saturating_sub(1)) > target.exact_tail_slack() {
+        if depth.max(dflash.draft_k()) > target.exact_tail_slack() {
             return Err(Error::Stateful);
         }
         if width != dflash.tap_width() + mtp.hidden() {
             return Err(Error::Rows);
         }
-        let d_len = SpecLen::fixed(dflash.block() - 1).with_cost(CostModel::dual_dflash());
+        let d_len = SpecLen::fixed(dflash.draft_k()).with_cost(CostModel::dual_dflash());
         let m_len = SpecLen::fixed(depth)
             .with_cost(CostModel::dual_mtp())
             .with_mtp_seeds();

@@ -67,6 +67,17 @@ fn dspine_cfg(spec: &TargetSpec, ctx: u64) -> dflash::Config {
     cfg
 }
 
+fn dspark_cfg(spec: &TargetSpec, ctx: u64) -> dflash::Config {
+    let mut cfg = dflash::Config::toy(spec, 4, 0, 1, ctx);
+    cfg.sliding_window = Some(16);
+    cfg.sample_from_anchor = true;
+    cfg.markov = Some(dflash::MarkovConfig {
+        rank: 8,
+        confidence: Some(true),
+    });
+    cfg
+}
+
 #[test]
 fn tapped_step_matches() {
     let mut dec_cfg = Config::toy(1, 16);
@@ -246,6 +257,25 @@ fn dspine_bridge() {
     assert!(stats.emitted == 8 && stats.steps > 0);
 }
 
+#[test]
+fn dspark_markov() {
+    let mut t_cfg = Config::toy(1, 24);
+    t_cfg.tied = false;
+    t_cfg.stack.taps = vec![1, 2];
+    let t_graph = stepper::<Norm, Swiglu>(&t_cfg);
+    let t_weights = weights(&t_graph, &mut Noise(59));
+    let spec = target_spec(
+        t_cfg.stack.vocab,
+        t_cfg.stack.hidden,
+        t_cfg.stack.layers,
+        false,
+    );
+    let d_graph = dflash::stepper::<Norm>(&dspark_cfg(&spec, 24));
+    let d_weights = weights(&d_graph, &mut Noise(61));
+    let stats = verify_pair(&t_graph, &t_weights, &d_graph, &d_weights, 8, false);
+    assert!(stats.emitted == 8 && stats.steps > 0);
+}
+
 fn verify_tp_pair(
     t_graph: &Graph,
     t_seed: u64,
@@ -373,6 +403,67 @@ fn tp_drafter_matches_one() {
 
     let d3_g = dflash::stepper::<Norm>(&dspine_cfg(&spec, 24));
     verify_tp_pair(&t_graph, 61, &d3_g, 73, true, false);
+
+    let d4_g = dflash::stepper::<Norm>(&dspark_cfg(&spec, 24));
+    let parts = Parts::even(2);
+    let d4_sharded = dflash::shard(&d4_g, &parts, &|_, _, _, _| true)
+        .unwrap()
+        .graph
+        .wired(tessera_graph::DType::F32);
+    let d4_vocab = dim_max(&d4_g, Vocab);
+    let d4_tap_w = dim_max(&d4_g, Embedding);
+    let d4_w = weights(&d4_g, &mut Noise(79));
+    let d4_feeds = vec![
+        Tensor::u32(vec![4], vec![2, 0, 0, 0]),
+        Tensor::u32(vec![4], vec![2, 3, 4, 5]),
+        Tensor::u32(vec![4], vec![0; 4]),
+        Tensor::u32(vec![4], vec![5; 4]),
+        Tensor::f32(vec![2, d4_tap_w], vec![0.1; 2 * d4_tap_w]),
+        Tensor::u32(vec![6], vec![0, 1, 2, 3, 4, 5]),
+        Tensor::u32(vec![6], vec![0; 6]),
+    ];
+    let (d4_want, d4_got) = check_sharded_head(&d4_g, &d4_sharded, &d4_w, &d4_feeds);
+    for (a, b) in d4_got[1]
+        .floats()
+        .unwrap()
+        .iter()
+        .zip(d4_want[1].floats().unwrap())
+    {
+        assert!((a - b).abs() < 1e-3 * b.abs().max(1.0), "{a} vs {b}");
+    }
+    let d4_gathers = plan_gathers(
+        &d4_sharded,
+        &parts,
+        4,
+        Wants::roles(&d4_sharded, 0, &[Role::Tokens, Role::Taps]),
+    );
+    assert_eq!(
+        d4_gathers.iter().filter(|&&n| n == 4).count(),
+        4,
+        "missing per-step top-k gathers: {d4_gathers:?}"
+    );
+    assert!(
+        !d4_gathers.contains(&(4 * d4_vocab))
+            && d4_gathers.iter().filter(|&&n| n == d4_vocab).count() <= 1,
+        "full logits gather remained: {d4_gathers:?}"
+    );
+    let d4_logits_gathers = plan_gathers(
+        &d4_sharded,
+        &parts,
+        4,
+        Wants::role(&d4_sharded, 0, Role::Logits),
+    );
+    assert!(
+        d4_logits_gathers.iter().filter(|&&n| n == d4_vocab).count() >= 4,
+        "missing logits gathers: {d4_logits_gathers:?}"
+    );
+    let w2 = d4_sharded
+        .weights
+        .iter()
+        .find(|w| PathSeg::dotted(&w.path) == "markov_head.markov_w2")
+        .unwrap();
+    assert!(w2.ty.placement != tessera_graph::Placement::Replicated);
+    verify_tp_pair(&t_graph, 61, &d4_g, 79, false, true);
 
     let rot_spec = target_spec(32, 256, 2, false);
     let mut rot_cfg = dflash2_cfg(&rot_spec, 24);

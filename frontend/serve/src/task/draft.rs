@@ -501,7 +501,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     check_lowering(
         o,
         &mut engine,
-        Some((o.slots * pair.block).min(settings.own_rows)),
+        Some((o.slots * (pair.draft_k + 1)).min(settings.own_rows)),
     )?;
     warm_drafter(o, &engine, &mut drafter)?;
     let batched = o.slots > 1;
@@ -513,7 +513,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     );
     let sl = fine_conf(spec_len(
         load,
-        pair.block - 1,
+        pair.draft_k,
         CostModel::dual_dflash(),
         false,
         auto,

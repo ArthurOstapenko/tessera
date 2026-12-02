@@ -49,15 +49,21 @@ impl Stream for DraftWeights {
 fn keep_bf16(path: &[PathSeg], quant: DraftQuant) -> bool {
     if matches!(
         path.last(),
-        Some(PathSeg::Field(f)) if f == "embed" || f.ends_with("codebook")
+        Some(PathSeg::Field(f)) if f == "embed" || f == "markov_w1" || f.ends_with("codebook")
     ) {
+        return true;
+    }
+    if matches!(path.first(), Some(PathSeg::Field(f)) if f == "confidence_head") {
         return true;
     }
     if quant == DraftQuant::MxFp8 {
         return matches!(
             path.first(),
             Some(PathSeg::Field(f))
-                if f == "fc" || f == "candidate_selector" || f == "tiered_head"
+                if f == "fc"
+                    || f == "candidate_selector"
+                    || f == "tiered_head"
+                    || f == "markov_head"
         );
     }
     false
@@ -90,6 +96,8 @@ pub struct DFlash {
     pub weights: Weights,
     pub pins: Pins,
     pub block: usize,
+    /// Draft tokens predicted per block (`block` or `block - 1`).
+    pub draft_k: usize,
     pub context: usize,
     pub mask_token: u32,
     pub causal: bool,
@@ -281,10 +289,16 @@ pub(crate) fn shared_rules(slices: &[Slice]) -> Vec<Rule> {
     let (mut embed, mut head, mut enorm) = (false, false, false);
     for s in slices {
         let stem = s.name.strip_suffix(".weight").unwrap_or(&s.name);
-        if !head && is_head(&s.name) && (stem == "unembed" || stem.ends_with(".unembed")) {
+        if !head
+            && is_head(&s.name)
+            && (stem == "unembed" || stem.ends_with(".unembed") || stem == "output")
+        {
             rules.push(("head".into(), stem.into()));
             head = true;
-        } else if !embed && is_embed(&s.name) && stem.ends_with(".embed") {
+        } else if !embed
+            && is_embed(&s.name)
+            && (stem.ends_with(".embed") || stem == "tok_embeddings")
+        {
             rules.push(("embed".into(), stem.into()));
             embed = true;
         } else if !enorm && is_embed_norm(&s.name) {
@@ -356,6 +370,24 @@ pub(crate) fn extra_rules(config: &Config, slices: &[Slice]) -> Vec<Rule> {
             rules.push((
                 format!("tiered_head.{leaf}"),
                 format!("{prefix}tiered_head.{leaf}"),
+            ));
+        }
+    }
+    if let Some(mk) = config.markov {
+        for leaf in ["markov_w1", "markov_w2"] {
+            rules.push((
+                format!("markov_head.{leaf}"),
+                format!("{prefix}markov_head.{leaf}"),
+            ));
+        }
+        if mk.confidence.is_some() {
+            rules.push((
+                "confidence_head.proj".into(),
+                format!("{prefix}confidence_head.proj"),
+            ));
+            rules.push((
+                "confidence_head.bias".into(),
+                format!("{prefix}confidence_head.proj.bias"),
             ));
         }
     }
@@ -929,6 +961,7 @@ pub fn load(
         weights,
         pins: draft_pins,
         block: config.block_size as usize,
+        draft_k: config.draft_len() as usize,
         context: draft_ctx as usize,
         mask_token: config.mask_token,
         causal: config.causal,

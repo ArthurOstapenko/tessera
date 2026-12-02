@@ -155,6 +155,59 @@ fn config_and_names() {
         overlay3.packed_axis("lm_head.weight", 0, (64, 64)).unwrap(),
         b"lm_head.weight:0:64:64"
     );
+
+    let json4 = r#"{"architectures":["DSparkDraftModel"],"block_size":8,"draft_vocab_size":256,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-12,"rope_theta":1e6,"sliding_window":32768,"tie_word_embeddings":false,"use_sliding_window":true,"dflash_config":{"confidence_head_with_markov":true,"enable_confidence_head":true,"markov_head_type":"vanilla","markov_rank":32,"mask_token_id":4,"projector_type":"dspark","target_layer_ids":[1,5]}}"#;
+    let cfg4 = read_cfg(json4, &target);
+    assert!(cfg4.sample_from_anchor && cfg4.draft_len() == 8);
+    assert_eq!(cfg4.tap_layers(), vec![2, 6]);
+    assert_eq!(cfg4.sliding_window, Some(32768));
+    let mut d4 = draft_slices(2);
+    d4.push(sl("markov_head.markov_w1.weight", &[256, 32]));
+    d4.push(sl("markov_head.markov_w2.weight", &[256, 32]));
+    d4.push(sl("confidence_head.proj.weight", &[1, 96]));
+    d4.push(sl("confidence_head.proj.bias", &[1]));
+    let ergo_tgt = vec![
+        Slice {
+            name: "tok_embeddings.weight".into(),
+            shape: vec![256, 64],
+            stored: Stored::F32,
+        },
+        Slice {
+            name: "output.weight".into(),
+            shape: vec![256, 64],
+            stored: Stored::F32,
+        },
+    ];
+    let g4 = stepper::<Norm>(&cfg4);
+    let (a4, b4) = (Mock(d4.clone()), Mock(ergo_tgt));
+    let ov4 = Overlay::new(&a4, &b4);
+    let mut rules4 = extra_rules(&cfg4, &d4);
+    rules4.extend(shared_rules(&ov4.slices()));
+    let claims4 = names::resolve(&g4, &ov4.slices(), &[&rules4]).unwrap();
+    assert_eq!(claims4.len(), g4.weights.len());
+    assert_eq!(claims4[0].name, "tok_embeddings.weight");
+    let pins4 = draft_pins(&g4, &ov4, cfg4.stack.layers, &[&rules4], DraftQuant::MxFp8).unwrap();
+    for dot in [
+        "markov_head.markov_w1",
+        "markov_head.markov_w2",
+        "confidence_head.proj",
+        "confidence_head.bias",
+    ] {
+        let w = g4
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == dot)
+            .unwrap();
+        assert_eq!(pins4.form(&w.path).name(), "bf16", "{dot}");
+    }
+    let bad = Offered::parse(
+        "bad.json",
+        r#"{"block_size":8,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":1,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"markov_head_type":"rnn","markov_rank":16,"mask_token_id":4,"target_layer_ids":[1]}}"#,
+    )
+    .unwrap();
+    let mut keys = Keys::new(std::slice::from_ref(&bad));
+    let _ = Config::read(&mut keys, &target, 1, 64);
+    assert!(keys.finish().is_err());
 }
 
 fn mxfp8_slices() -> (Vec<Slice>, Vec<Slice>) {

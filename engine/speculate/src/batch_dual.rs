@@ -215,7 +215,7 @@ impl<'a> BatchMtp<'a> {
             return Err(Error::Rows);
         }
         let width = target.draft_taps()?;
-        if depth.max(dflash.block().saturating_sub(1)) > target.exact_tail_slack() {
+        if depth.max(dflash.draft_k()) > target.exact_tail_slack() {
             return Err(Error::Stateful);
         }
         let d_width = dflash.tap_width();

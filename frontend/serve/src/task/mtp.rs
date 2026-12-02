@@ -567,7 +567,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         engine.device(),
         o.slots,
     );
-    let max_decode = (o.slots * dflash_block).min(settings.own_rows);
+    let max_decode = (o.slots * (drafter.draft_k() + 1)).min(settings.own_rows);
     check_lowering(o, &mut engine, Some(max_decode))?;
     super::draft::warm_drafter(o, &engine, &mut drafter)?;
     warm_mtp(o, &mut mtp, max_decode)?;
@@ -580,7 +580,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     );
     let d_sl = fine_conf(spec_len(
         load,
-        dflash_block - 1,
+        drafter.draft_k(),
         CostModel::dual_dflash(),
         false,
         auto,
