@@ -53,13 +53,6 @@ pub(super) const STAGE_ENTRY: &str = "tessera_mla_stage";
 const STAGE_THREADS: usize = 256;
 const STAGE_HDR: usize = 4;
 const STAGE_MIN_CAP: usize = 256;
-const DEFAULT_MIN_ROWS: usize = 16;
-const DEFAULT_BUDGET_MB: usize = 48;
-
-tessera_lower::knob!("fast_mla_attend", "host_stage_min_rows", 0, 4096);
-tessera_lower::knob!("fast_mla_attend", "host_stage_mb", 1, 512);
-tessera_lower::knob!("fast_mla_attend_64", "host_stage_min_rows", 0, 4096);
-tessera_lower::knob!("fast_mla_attend_64", "host_stage_mb", 1, 512);
 
 tessera_device::device_module!(pub(super) stage_text = Cuda("stage.cu", STAGE_KERNEL, LOCAL));
 
@@ -119,8 +112,7 @@ impl StageHost {
     /// Builds a staging kernel when knobs and layout enable it.
     #[allow(clippy::too_many_arguments, reason = "matches attention site fields")]
     pub(super) fn plan(
-        tree: &Tree,
-        rule: &str,
+        tune: super::tune::AttendTune<'_>,
         rows: usize,
         keys: Extent,
         context: usize,
@@ -130,8 +122,7 @@ impl StageHost {
         kv_form: &'static dyn Stored,
     ) -> Option<(Self, usize)> {
         kept.page()?;
-        let get = super::tune::reader(tree, rule, rows);
-        let min_rows = get("host_stage_min_rows").unwrap_or(DEFAULT_MIN_ROWS);
+        let min_rows = tune.host_stage_min_rows();
         if min_rows == 0 || rows < min_rows || picks == 0 {
             return None;
         }
@@ -139,7 +130,7 @@ impl StageHost {
         if row_bytes == 0 || !row_bytes.is_multiple_of(16) {
             return None;
         }
-        let budget_mb = get("host_stage_mb").unwrap_or(DEFAULT_BUDGET_MB);
+        let budget_mb = tune.host_stage_mb();
         let cap = stage_cap(rows, picks, row_bytes, budget_mb << 20);
         if cap == 0 {
             return None;

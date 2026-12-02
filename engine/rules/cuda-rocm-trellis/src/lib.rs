@@ -13,6 +13,9 @@ mod prep_fuse_test;
 mod reduce;
 #[cfg(test)]
 mod source_test;
+mod tune;
+
+use tune::{DtrTune, PreSkTune};
 
 pub use mma::{TrellisMma, TrellisPreMma};
 pub use prep_fuse::{PrepCfg, plan_trellis_pre, rocm_dense_pick};
@@ -31,75 +34,33 @@ const DTR_SMEM: usize = 4096 * 4;
 tessera_device::device_module!(pub(crate) trellis_source, pub(crate) trellis_source_with = Cuda("trellis.kernel", TRELLIS));
 tessera_device::device_module!(pub(crate) prefill_source, pub(crate) prefill_source_with = Cuda("prefill.kernel", PREFILL));
 
-macro_rules! dtr_knobs {
-    ($k:literal) => {
-        tessera_lower::knob!($k, "splits", 1, 16);
-        tessera_lower::knob!($k, "split_max_rows", 1, 64);
-        tessera_lower::knob!($k, "small_rows", 1, 16);
-        tessera_lower::knob!($k, "mid_rows", 2, 64);
-        tessera_lower::knob!($k, "target_small", 1, 1024);
-        tessera_lower::knob!($k, "target_mid", 1, 1024);
-        tessera_lower::knob!($k, "target_large", 1, 1024);
-        tessera_lower::knob!($k, "split_cap_mid", 1, 16);
-        tessera_lower::knob!($k, "split_cap_large", 1, 16);
-        tessera_lower::knob!($k, "tile_rows", 8, 32);
-        tessera_lower::knob!($k, "tile8_max_rows", 1, 32);
-        tessera_lower::knob!($k, "tile16_max_rows", 1, 64);
-        tessera_lower::knob!($k, "prefill_min_rows", 1, 1024);
-        tessera_lower::knob!($k, "prefill_tile", 32, 128);
-        tessera_lower::knob!($k, "prefill_tile32_max_rows", 1, 128);
-        tessera_lower::knob!($k, "prefill_wide_rows", 32, 2048);
-        tessera_lower::knob!($k, "prefill_wide_cols", 128, 65536);
-        tessera_lower::knob!($k, "prefill_large_rows", 64, 2048);
-        tessera_lower::knob!($k, "prefill_min_groups", 1, 1024);
-        tessera_lower::knob!($k, "min_blocks", 1, 16);
-        tessera_lower::knob!($k, "t8_min_blocks", 1, 16);
-        tessera_lower::knob!($k, "t16_min_blocks", 1, 16);
-        tessera_lower::knob!($k, "prep_min_blocks", 1, 16);
-        tessera_lower::knob!($k, "reduce_min_blocks", 1, 16);
-    };
-}
-
-dtr_knobs!("trellis_mma");
-dtr_knobs!("trellis_turned");
-tessera_lower::knob!("trellis_pre_sk", "splits", 1, 16);
-tessera_lower::knob!("trellis_pre_sk", "min_ibs", 2, 64);
-tessera_lower::knob!("trellis_pre_sk", "max_base", 1, 1024);
-tessera_lower::knob!("trellis_pre_sk", "mid_base", 1, 256);
-tessera_lower::knob!("trellis_pre_sk", "target", 1, 1024);
-tessera_lower::knob!("trellis_pre_sk", "cap_small", 1, 16);
-tessera_lower::knob!("trellis_pre_sk", "cap_t128", 1, 16);
-tessera_lower::knob!("trellis_pre_sk", "cap", 1, 16);
-
 /// Split groups a matmul of 16 rows or fewer targets.
-const TARGET_GROUPS: usize = 288;
+pub(crate) const TARGET_GROUPS: usize = 288;
 
 fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
+    let tune = DtrTune::of(&tree.knobs, rule);
     let ibs = k / BLOCK;
-    if let Some(want) = tree.knobs.get(rule, "splits") {
+    if let Some(want) = tune.splits() {
         let cap = ibs.clamp(1, 16);
         return pick_divisor(ibs, want.clamp(1, cap), cap);
     }
-    let split_max_rows = tree.knobs.get(rule, "split_max_rows").unwrap_or(32);
-    if m > split_max_rows || ibs <= 1 {
+    if m > tune.split_max_rows() || ibs <= 1 {
         return 1;
     }
     let ob = n / BLOCK;
-    let small_rows = tree.knobs.get(rule, "small_rows").unwrap_or(2);
-    let mid_rows = tree.knobs.get(rule, "mid_rows").unwrap_or(16);
+    let small_rows = tune.small_rows();
+    let mid_rows = tune.mid_rows();
     let target = if m <= small_rows {
-        tree.knobs
-            .get(rule, "target_small")
-            .unwrap_or(TARGET_GROUPS)
+        tune.target_small()
     } else if m <= mid_rows {
-        tree.knobs.get(rule, "target_mid").unwrap_or(TARGET_GROUPS)
+        tune.target_mid()
     } else {
-        tree.knobs.get(rule, "target_large").unwrap_or(96)
+        tune.target_large()
     };
     let cap_limit = if m <= mid_rows {
-        tree.knobs.get(rule, "split_cap_mid").unwrap_or(16)
+        tune.split_cap_mid()
     } else {
-        tree.knobs.get(rule, "split_cap_large").unwrap_or(8)
+        tune.split_cap_large()
     };
     let cap = cap_limit.min(ibs);
     let want = target.div_ceil(ob).clamp(1, cap);
@@ -107,14 +68,12 @@ fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
 }
 
 pub(crate) fn dtr_pre_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> usize {
-    let tile32_max = tree
-        .knobs
-        .get(rule, "prefill_tile32_max_rows")
-        .unwrap_or(32);
-    let wide_rows = tree.knobs.get(rule, "prefill_wide_rows").unwrap_or(64);
-    let wide_cols = tree.knobs.get(rule, "prefill_wide_cols").unwrap_or(2048);
-    let large = tree.knobs.get(rule, "prefill_large_rows").unwrap_or(128);
-    let groups = tree.knobs.get(rule, "prefill_min_groups").unwrap_or(48);
+    let tune = DtrTune::of(&tree.knobs, rule);
+    let tile32_max = tune.prefill_tile32_max_rows();
+    let wide_rows = tune.prefill_wide_rows();
+    let wide_cols = tune.prefill_wide_cols();
+    let large = tune.prefill_large_rows();
+    let groups = tune.prefill_min_groups();
     if m <= tile32_max {
         32
     } else if (m > wide_rows && n >= wide_cols)
@@ -134,43 +93,36 @@ pub(crate) fn cuda_pre_ks(
     k: usize,
     tile: usize,
 ) -> usize {
+    let pre = PreSkTune::of(&tree.knobs);
+    let dtr = DtrTune::of(&tree.knobs, rule);
     let ibs = k / BLOCK;
-    if let Some(want) = tree
-        .knobs
-        .get("trellis_pre_sk", "splits")
-        .or_else(|| tree.knobs.get(rule, "splits"))
-    {
+    if let Some(want) = pre.splits().or_else(|| dtr.splits()) {
         let cap = want.min((ibs / 2).max(1));
         return pick_divisor(ibs, want.min(cap), cap);
     }
-    let min_ibs = tree.knobs.get("trellis_pre_sk", "min_ibs").unwrap_or(8);
-    if ibs < min_ibs {
+    if ibs < pre.min_ibs() {
         return 1;
     }
     let base = (n / BLOCK) * m.div_ceil(tile);
-    let max_base = tree.knobs.get("trellis_pre_sk", "max_base").unwrap_or(32);
-    if base >= max_base {
+    if base >= pre.max_base() {
         return 1;
     }
-    let mid_base = tree.knobs.get("trellis_pre_sk", "mid_base").unwrap_or(16);
-    let max_k = if base <= mid_base {
-        tree.knobs.get("trellis_pre_sk", "cap_small").unwrap_or(8)
+    let max_k = if base <= pre.mid_base() {
+        pre.cap_small()
     } else if tile == 128 {
-        tree.knobs.get("trellis_pre_sk", "cap_t128").unwrap_or(4)
+        pre.cap_t128()
     } else {
-        tree.knobs.get("trellis_pre_sk", "cap").unwrap_or(6)
+        pre.cap()
     };
-    let target = tree.knobs.get("trellis_pre_sk", "target").unwrap_or(96);
     let cap = max_k.min((ibs / 2).max(1));
-    pick_divisor(ibs, target.div_ceil(base).clamp(1, cap), cap)
+    pick_divisor(ibs, pre.target().div_ceil(base).clamp(1, cap), cap)
 }
 
 fn dtr_tile(tree: &Tree, rule: &str, m: usize) -> usize {
-    let t8 = tree.knobs.get(rule, "tile8_max_rows").unwrap_or(8);
-    let t16 = tree.knobs.get(rule, "tile16_max_rows").unwrap_or(16);
-    if m <= t8 {
+    let tune = DtrTune::of(&tree.knobs, rule);
+    if m <= tune.tile8_max_rows() {
         8
-    } else if m <= t16 {
+    } else if m <= tune.tile16_max_rows() {
         16
     } else {
         32
@@ -269,14 +221,14 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     } else {
         "trellis_mma"
     };
-    let pre_min_rows = tree.knobs.get(rule, "prefill_min_rows").unwrap_or(17);
-    if m >= pre_min_rows {
+    let tune = DtrTune::of(&tree.knobs, rule);
+    if m >= tune.prefill_min_rows() {
         let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
         let cfg = prep_fuse::PrepCfg {
             mx8: tree.compute_at(mm) == Compute::Bf16 && !is_k2_form(d.k2, d.book),
             rocm: RocmSource(None),
-            prep_blk: tree.knobs.get(rule, "prep_min_blocks").map(|v| v as u32),
-            red_blk: tree.knobs.get(rule, "reduce_min_blocks").map(|v| v as u32),
+            prep_blk: tune.prep_min_blocks().map(|v| v as u32),
+            red_blk: tune.reduce_min_blocks().map(|v| v as u32),
         };
         return Some(prep_fuse::plan_trellis_pre(tree, at, d, epi, cfg));
     }
@@ -284,7 +236,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         return None;
     }
     let ks = dtr_ks(m, n, k, tree, rule);
-    let tile = match tree.knobs.get(rule, "tile_rows") {
+    let tile = match tune.tile_rows() {
         Some(8) => 8,
         Some(16) => 16,
         Some(32) => 32,
@@ -297,7 +249,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         k,
         ks,
         tile,
-        min_blocks: tree.knobs.get(rule, "min_blocks").map(|v| v as u32),
+        min_blocks: tune.min_blocks().map(|v| v as u32),
         bits: d.k2,
         book: d.book,
         turned,

@@ -11,6 +11,9 @@ mod multi;
 mod mx8;
 mod norm;
 mod reduce;
+mod tune;
+
+use tune::{Bf16SkTune, Bf16Tune, Int4SkTune, Mxfp8SkTune, Mxfp8Tune, fit_splits};
 
 pub(crate) use mx8::propose_mm_mx8;
 use mx8::{MxIo, Mxfp8Reduce};
@@ -237,23 +240,6 @@ impl MmKind {
         }
     }
 
-    fn min_knob(self) -> Option<(&'static str, &'static str)> {
-        use MmKind::*;
-        Some(match self {
-            Bf16 => ("fast_mm_bf16", "min_blocks"),
-            Bf16Split => ("fast_mm_bf16", "ks2_min_blocks"),
-            Bf16SplitK => ("fast_mm_bf16_sk", "min_blocks"),
-            F32Narrow => ("fast_mm_f32", "min_blocks"),
-            Mxfp8 => ("fast_mm_mxfp8", "min_blocks"),
-            Mxfp8Split => ("fast_mm_mxfp8_sk", "min_blocks"),
-            Mxfp8Wide | Mxfp8Mid => ("fast_mm_mxfp8", "wide_min_blocks"),
-            Mxfp8WideSplit | Mxfp8MidSplit => ("fast_mm_mxfp8_sk", "wide_min_blocks"),
-            Mxfp8Tall | Mxfp8TallDbuf => ("fast_mm_mxfp8", "tall_min_blocks"),
-            Mxfp8TallSplit | Mxfp8TallDbufSplit => ("fast_mm_mxfp8_sk", "tall_min_blocks"),
-            _ => return None,
-        })
-    }
-
     fn is_split(self) -> bool {
         use MmKind::*;
         matches!(
@@ -277,37 +263,6 @@ impl MmKind {
     }
 }
 
-tessera_lower::knob!("fast_mm_bf16", "split_groups", 0, 2048);
-tessera_lower::knob!("fast_mm_bf16", "target_groups", 1, 2048);
-tessera_lower::knob!("fast_mm_bf16", "min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_bf16", "ks2_min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_bf16_sk", "splits", 1, 16);
-tessera_lower::knob!("fast_mm_bf16_sk", "min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_bf16_sk", "reduce_min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_mxfp8", "wide_rows", 1, 8);
-tessera_lower::knob!("fast_mm_mxfp8", "tall_rows", 1, 32);
-tessera_lower::knob!("fast_mm_mxfp8", "target_groups", 1, 2048);
-tessera_lower::knob!("fast_mm_mxfp8", "tall_min_groups", 1, 2048);
-tessera_lower::knob!("fast_mm_mxfp8", "tall_target_groups", 1, 2048);
-tessera_lower::knob!("fast_mm_mxfp8", "min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_mxfp8", "wide_min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_mxfp8", "tall_min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_mxfp8_sk", "splits", 1, 16);
-tessera_lower::knob!("fast_mm_mxfp8_sk", "min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_mxfp8_sk", "wide_min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_mxfp8_sk", "tall_min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_mxfp8_sk", "reduce_min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_int4_sk", "splits", 1, 16);
-tessera_lower::knob!("fast_mm_f32", "min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_mxfp8_mx8", "min_rows", 16, 512);
-tessera_lower::knob!("fast_mm_mxfp8_mx8", "min_groups", 1, 2048);
-tessera_lower::knob!("fast_mm_mxfp8_mx8", "target_groups", 1, 2048);
-tessera_lower::knob!("fast_mm_mxfp8_mx8", "prep_min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_mxfp8_mx8", "min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_mxfp8_mx8_sk", "splits", 1, 16);
-tessera_lower::knob!("fast_mm_mxfp8_mx8_sk", "min_blocks", 1, 16);
-tessera_lower::knob!("fast_mm_mxfp8_mx8_sk", "reduce_min_blocks", 1, 16);
-
 fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
     use MmKind::*;
     Some(match kind {
@@ -327,16 +282,6 @@ fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
         F32Narrow => "MM_F32_NARROW_BLK",
         _ => return None,
     })
-}
-
-/// The split count a rule set, fitted to `chunks`.
-fn set_ks(tree: &Tree, kernel: &str, chunks: usize) -> Option<usize> {
-    let want = tree.knobs.get(kernel, "splits")?;
-    Some(pick_divisor(chunks, want, want))
-}
-
-fn knob(tree: &Tree, rule: &str, name: &str, default: usize) -> usize {
-    tree.knobs.get(rule, name).unwrap_or(default)
 }
 
 fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
@@ -620,7 +565,8 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
-    let split_groups = knob(tree, "fast_mm_bf16", "split_groups", 144);
+    let bf16_tune = Bf16Tune::of(&tree.knobs);
+    let split_groups = bf16_tune.split_groups();
     let (kind, ks) = match form.name() {
         "bf16"
             if m <= 16
@@ -628,13 +574,13 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 && k.is_multiple_of(128)
                 && (!n.is_multiple_of(32) || (n / 32) * m.div_ceil(16) < split_groups) =>
         {
-            let target = knob(tree, "fast_mm_bf16", "target_groups", 320);
+            let target = bf16_tune.target_groups();
             let chunks = if n.is_multiple_of(16) {
                 k / 128
             } else {
                 k / 256
             };
-            let set = set_ks(tree, "fast_mm_bf16_sk", chunks);
+            let set = fit_splits(Bf16SkTune::of(&tree.knobs).splits(), chunks);
             let ks = set.unwrap_or_else(|| bf16_ks(m, n, k, target));
             (
                 if ks > 1 {
@@ -655,7 +601,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         }
         "bf16" if k.is_multiple_of(16) => {
             let steps = k.div_ceil(32);
-            let set = set_ks(tree, "fast_mm_bf16_sk", steps);
+            let set = fit_splits(Bf16SkTune::of(&tree.knobs).splits(), steps);
             let ks = set.unwrap_or_else(|| r64_ks(m, n, steps));
             if ks > 1 {
                 (MmKind::Bf16TallSplit, ks)
@@ -674,9 +620,10 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             return Some(Err(format!("k={k} is not a multiple of 16 for bf16")));
         }
         "mxfp8" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
-            let set = set_ks(tree, "fast_mm_mxfp8_sk", k / 256);
-            let wide_rows = knob(tree, "fast_mm_mxfp8", "wide_rows", 8);
-            let tall_rows = knob(tree, "fast_mm_mxfp8", "tall_rows", 32);
+            let set = fit_splits(Mxfp8SkTune::of(&tree.knobs).splits(), k / 256);
+            let mx_tune = Mxfp8Tune::of(&tree.knobs);
+            let wide_rows = mx_tune.wide_rows();
+            let tall_rows = mx_tune.tall_rows();
             if m <= tall_rows {
                 let tier = if m <= wide_rows {
                     0u8
@@ -685,7 +632,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 } else {
                     2u8
                 };
-                let target = knob(tree, "fast_mm_mxfp8", "target_groups", 144);
+                let target = mx_tune.target_groups();
                 let ks = set.unwrap_or_else(|| mx8::mxfp8_ks(n, k, tier > 0, target));
                 let kind = match (tier, ks > 1) {
                     (0, true) => MmKind::Mxfp8Split,
@@ -697,8 +644,8 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 };
                 (kind, ks)
             } else {
-                let min_g = knob(tree, "fast_mm_mxfp8", "tall_min_groups", 160);
-                let target = knob(tree, "fast_mm_mxfp8", "tall_target_groups", 192);
+                let min_g = mx_tune.tall_min_groups();
+                let target = mx_tune.tall_target_groups();
                 let ks = set.unwrap_or_else(|| mx8::mxfp8_tile_ks(m, n, k, 64, min_g, 64, target));
                 (
                     if ks > 1 {
@@ -718,7 +665,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         }
         "int4_g32" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let chunks = k / 256;
-            let set = set_ks(tree, "fast_mm_int4_sk", chunks);
+            let set = fit_splits(Int4SkTune::of(&tree.knobs).splits(), chunks);
             if m <= 16 {
                 let nb = n / 16;
                 let ks = set.unwrap_or_else(|| {
@@ -768,14 +715,8 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             )));
         }
     };
-    let min_blocks = kind
-        .min_knob()
-        .and_then(|(rule, name)| tree.knobs.get(rule, name))
-        .map(|v| v as u32);
-    let reduce_min_blocks = tree
-        .knobs
-        .get(kind.name(), "reduce_min_blocks")
-        .map(|v| v as u32);
+    let min_blocks = kind.min_blocks(&tree.knobs);
+    let reduce_min_blocks = kind.reduce_min_blocks(&tree.knobs);
     Some(Ok(MmSite {
         x,
         w,
@@ -817,8 +758,8 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             return None;
         }
         let steps = site.k.div_ceil(32);
-        let ks =
-            set_ks(tree, "fast_mm_bf16_sk", steps).unwrap_or_else(|| r64_ks(site.m, site.n, steps));
+        let ks = fit_splits(Bf16SkTune::of(&tree.knobs).splits(), steps)
+            .unwrap_or_else(|| r64_ks(site.m, site.n, steps));
         (site.ks, site.min_blocks) = (ks, None);
         site.kind = if ks > 1 { Bf16TallSplit } else { Bf16Tall };
     }

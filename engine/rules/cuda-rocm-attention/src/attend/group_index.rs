@@ -13,8 +13,12 @@ use tessera_lower::{
 
 const KERNEL_GI: &str = include_str!("group_index.cu");
 const SCORE_BATCH: usize = 64;
-tessera_lower::knob!("fast_group_index", "score_batch", 1, 1024);
 const THREADS: usize = 128;
+
+tessera_lower::knob_table! {
+    kernel "fast_group_index";
+    score_batch = SCORE_BATCH, knob 1..=1024;
+}
 
 /// Wide loads each pool thread moves per row.
 const POOL_ROW_VECTORS: f64 = 4.0;
@@ -317,8 +321,11 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let kn_bf16 = tree.node(kn).form.name() == "bf16";
     let g_bf16 = q_bf16;
     let tc = site.heads == 16 && site.dim == 128 && g_bf16;
-    let get = super::tune::reader(tree, "fast_group_index", rows);
-    let batch = rows.clamp(1, get("score_batch").unwrap_or(SCORE_BATCH));
+    let target = tessera_lower::module::Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
+    let batch = rows.clamp(1, Tune::at(&tree.knobs, target).score_batch());
     let scratch_len = batch * max_groups;
     let pool = FastGroupPool {
         seqs: site.seqs,

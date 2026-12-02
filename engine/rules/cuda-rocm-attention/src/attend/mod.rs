@@ -136,45 +136,12 @@ pub(super) fn io_match(bf16: bool, form: &dyn Stored) -> bool {
     form.name() == if bf16 { "bf16" } else { "f32" }
 }
 
-macro_rules! attend_knobs {
-    ($rule:literal) => {
-        tessera_lower::knob!($rule, "splits", 1, 32);
-        tessera_lower::knob!($rule, "split_goal", 1, 2048);
-        tessera_lower::knob!($rule, "split_cap", 1, 32);
-        tessera_lower::knob!($rule, "min_blocks", 1, 16);
-        tessera_lower::knob!($rule, "reduce_min_blocks", 1, 16);
-    };
-}
-attend_knobs!("fast_mla_attend");
-attend_knobs!("fast_mla_attend_64");
-attend_knobs!("fast_gqa_attend");
-tessera_lower::knob!("fast_gqa_attend", "reduce_threads", 32, 256);
-tessera_lower::knob!("fast_mla_attend", "i4_v512_min_rows", 1, 128);
-tessera_lower::knob!("fast_mla_attend", "i4_wide_min_heads", 32, 128);
-tessera_lower::knob!("fast_indexer", "qt_small_rows", 1, 4096);
-tessera_lower::knob!("fast_indexer", "qt_long_keys", 1024, 1048576);
-tessera_lower::knob!("fast_indexer", "qt_short_tile", 32, 4096);
-tessera_lower::knob!("fast_indexer", "qt_mid_tile", 32, 4096);
-tessera_lower::knob!("fast_indexer", "qt_long_tile", 32, 4096);
-tessera_lower::knob!("fast_mla_attend", "reduce_threads", 32, 1024);
-tessera_lower::knob!("fast_mla_attend", "fp8_q", 0, 1);
-tessera_lower::knob!("fast_mla_attend_64", "reduce_threads", 32, 1024);
-tessera_lower::knob!("fast_indexer", "min_blocks", 1, 16);
-tessera_lower::knob!("fast_indexer", "qt_min_rows", 1, 65536);
-tessera_lower::knob!("fast_indexer", "qt_min_blocks", 1, 16);
-tessera_lower::knob!("fast_indexer", "tile_keys", 16, 4096);
-tessera_lower::knob!("fast_indexer", "small_rows", 1, 4096);
-tessera_lower::knob!("fast_indexer", "small_tile_keys", 16, 4096);
-tessera_lower::knob!("fast_indexer", "large_tile_keys", 16, 4096);
-tessera_lower::knob!("fast_indexer", "qt_tile_keys", 32, 4096);
-tessera_lower::knob!("fast_indexer", "fp8_q", 0, 1);
-
-fn split_count(kind: AttendKind, groups: usize, get: impl Fn(&str) -> Option<usize>) -> usize {
-    if let Some(n) = get("splits") {
+fn split_count(kind: AttendKind, groups: usize, tune: tune::AttendTune<'_>) -> usize {
+    if let Some(n) = tune.splits() {
         return n;
     }
-    let cap = get("split_cap").unwrap_or(32);
-    if let Some(goal) = get("split_goal") {
+    let cap = tune.split_cap();
+    if let Some(goal) = tune.split_goal() {
         return goal.div_ceil(groups.max(1)).next_power_of_two().min(cap);
     }
     let ends: &[usize] = match kind {
@@ -528,16 +495,14 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     let (kv_form, vf) = (tree.node(k).form, tree.node(v).form.name());
     let kv = kv_form.name();
     require!(vf == kv, "key form {kv} and value form {vf} differ");
-    let rule = kind.names().0;
-    let get = tune::reader(tree, rule, rows);
-    let fp8_q = kind == AttendKind::Mla && get("fp8_q").unwrap_or(0) != 0;
+    let tune = tune::AttendTune::at(tree, kind, rows);
+    let fp8_q = tune.fp8_q();
     let i4_v512 = fp8_q
         && kv == "int4"
         && out_width == MLA_LATENT
         && !a.sinks
-        && rows >= get("i4_v512_min_rows").unwrap_or(16);
-    let i4_32 =
-        i4_v512 && heads >= get("i4_wide_min_heads").unwrap_or(32) && heads.is_multiple_of(32);
+        && rows >= tune.i4_v512_min_rows();
+    let i4_32 = i4_v512 && heads >= tune.i4_wide_min_heads() && heads.is_multiple_of(32);
     if fb && !i4_32 {
         return None;
     }
@@ -619,28 +584,18 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     let (context, kept) = cache?;
     let entry = entry?;
     let eff = hgroups << usize::from(entry == MLA_I4_32_ENTRY);
-    let splits = split_count(kind, rows * eff, &get);
-    let min_blocks = get("min_blocks").map(|v| v as u32);
-    let reduce_min_blocks = get("reduce_min_blocks").map(|v| v as u32);
-    let red_threads = match get("reduce_threads") {
-        Some(t) => {
-            require!(
-                t.is_multiple_of(32),
-                "reduce_threads={t} (requires a multiple of 32)"
-            );
-            t
-        }
-        None if kind.is_mla() => 160,
-        None => 128,
-    };
+    let splits = split_count(kind, rows * eff, tune);
+    let min_blocks = tune.min_blocks().map(|v| v as u32);
+    let reduce_min_blocks = tune.reduce_min_blocks().map(|v| v as u32);
+    let red_threads = tune.reduce_threads();
+    require!(
+        red_threads.is_multiple_of(32),
+        "reduce_threads={red_threads} (requires a multiple of 32)"
+    );
     let keys = tree.node(k).extents[1];
     let window = a.mask.window(most);
     let stage = (kind.is_mla() && a.picked)
-        .then(|| {
-            StageHost::plan(
-                tree, rule, rows, keys, context, kept, picks, window, kv_form,
-            )
-        })
+        .then(|| StageHost::plan(tune, rows, keys, context, kept, picks, window, kv_form))
         .flatten();
     let attend = SplitAttend {
         kind,
@@ -929,34 +884,31 @@ fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let fits = heads.max(64) * (dim / 2 + 2) <= IDX_SM_WORDS;
     require!(fits, "heads={heads}, dim={dim} exceed shared memory");
     let kf = k_node.form.name();
-    let get = tune::reader(tree, "fast_indexer", rows);
-    let qt_min_rows = get("qt_min_rows").unwrap_or(2);
-    let qt = rows >= qt_min_rows && heads == 32 && dim == 128;
-    let tile_keys = if let Some(v) = get("tile_keys") {
+    let tune = tune::indexer(tree, rows);
+    let qt = rows >= tune.qt_min_rows() && heads == 32 && dim == 128;
+    let tile_keys = if let Some(v) = tune.tile_keys() {
         v
     } else if qt {
-        let default_qt = if rows <= get("qt_small_rows").unwrap_or(8) {
-            get("qt_short_tile").unwrap_or(256)
-        } else if out_keys > get("qt_long_keys").unwrap_or(32_768) {
-            get("qt_long_tile").unwrap_or(2048)
-        } else {
-            get("qt_mid_tile").unwrap_or(1024)
-        };
-        get("qt_tile_keys").unwrap_or(default_qt)
+        tune.qt_tile_keys(|| {
+            if rows <= tune.qt_small_rows() {
+                tune.qt_short_tile()
+            } else if out_keys > tune.qt_long_keys() {
+                tune.qt_long_tile()
+            } else {
+                tune.qt_mid_tile()
+            }
+        })
+    } else if rows <= tune.small_rows() {
+        tune.small_tile_keys()
     } else {
-        let small = get("small_rows").unwrap_or(4);
-        if rows <= small {
-            get("small_tile_keys").unwrap_or(64)
-        } else {
-            get("large_tile_keys").unwrap_or(256)
-        }
+        tune.large_tile_keys()
     };
     let align = if qt { 32 } else { 16 };
     require!(
         tile_keys >= align && tile_keys.is_multiple_of(align),
         "tile_keys={tile_keys} (requires a multiple of {align})"
     );
-    let fp8_q = get("fp8_q").unwrap_or(1) != 0;
+    let fp8_q = tune.fp8_q() != 0;
     let entry = idx_kv_entry(kf, qt, fp8_q, heads, dim);
     require!(entry.is_some(), "key form {kf} (supports fp8, bf16, f32)");
     let paged = kept_stride(tree.kept, raw_ctx);
@@ -985,8 +937,8 @@ fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         masked,
         qt,
         tile_keys,
-        min_blocks: get("min_blocks").map(|v| v as u32),
-        qt_min_blocks: get("qt_min_blocks").map(|v| v as u32),
+        min_blocks: tune.min_blocks().map(|v| v as u32),
+        qt_min_blocks: tune.qt_min_blocks().map(|v| v as u32),
         x_bf16,
         y_bf16,
         o_bf16,

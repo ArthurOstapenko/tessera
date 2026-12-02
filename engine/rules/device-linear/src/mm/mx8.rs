@@ -1,6 +1,18 @@
 //! Blackwell native block-scaled MXFP8 prep and matmul kernels.
 
+use super::tune::{Mxfp8SkTune, Mxfp8Tune, fit_splits, sk_knobs};
 use super::*;
+
+tessera_lower::knob_table! {
+    kernel "fast_mm_mxfp8_mx8" as Mx8Tune;
+    min_rows = 64, knob 16..=512;
+    min_groups = 40, knob 1..=2048;
+    target_groups = 64, knob 1..=2048;
+    prep_min_blocks, knob 1..=16, unset;
+    min_blocks, knob 1..=16, unset;
+}
+
+sk_knobs!("fast_mm_mxfp8_mx8_sk" as Mx8SkTune);
 
 const MX8_SMEM: usize = 2 * (128 * 36 + 128 * 32 + 128) * 4;
 const MX8_SMEM_IX: usize = 2 * (128 * 36 + 128 * 36) * 4;
@@ -449,29 +461,25 @@ fn draft_mx8(site: MmSite, epi: Epi, r64: bool) -> Vec<Draft> {
 
 fn mx8_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site_mx8(tree, mat)?;
-    if site.form.name() != "mxfp8" || site.m < knob(tree, "fast_mm_mxfp8_mx8", "min_rows", 64) {
+    let mx_tune = Mx8Tune::of(&tree.knobs);
+    let sk_tune = Mx8SkTune::of(&tree.knobs);
+    if site.form.name() != "mxfp8" || site.m < mx_tune.min_rows() {
         return None;
     }
     let chunks = site.k / 256;
-    let set = set_ks(tree, "fast_mm_mxfp8_mx8_sk", chunks)
-        .or_else(|| set_ks(tree, "fast_mm_mxfp8_sk", chunks));
-    let min_g = knob(tree, "fast_mm_mxfp8_mx8", "min_groups", 40);
-    let target = knob(tree, "fast_mm_mxfp8_mx8", "target_groups", 64);
+    let set = fit_splits(sk_tune.splits(), chunks)
+        .or_else(|| fit_splits(Mxfp8SkTune::of(&tree.knobs).splits(), chunks));
+    let min_g = mx_tune.min_groups();
+    let target = mx_tune.target_groups();
     site.ks = set.unwrap_or_else(|| mxfp8_tile_ks(site.m, site.n, site.k, 128, min_g, 24, target));
-    let mx_rule = if site.ks > 1 {
-        "fast_mm_mxfp8_mx8_sk"
+    site.min_blocks = if site.ks > 1 {
+        sk_tune.min_blocks()
     } else {
-        "fast_mm_mxfp8_mx8"
-    };
-    site.min_blocks = tree.knobs.get(mx_rule, "min_blocks").map(|v| v as u32);
-    site.prep_min_blocks = tree
-        .knobs
-        .get("fast_mm_mxfp8_mx8", "prep_min_blocks")
-        .map(|v| v as u32);
-    site.reduce_min_blocks = tree
-        .knobs
-        .get("fast_mm_mxfp8_mx8_sk", "reduce_min_blocks")
-        .map(|v| v as u32);
+        mx_tune.min_blocks()
+    }
+    .map(|v| v as u32);
+    site.prep_min_blocks = mx_tune.prep_min_blocks().map(|v| v as u32);
+    site.reduce_min_blocks = sk_tune.reduce_min_blocks().map(|v| v as u32);
     Some(site)
 }
 
@@ -490,8 +498,9 @@ fn mx8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     if !site.x_mx8 && tree.compute_at(mat) != Compute::Bf16 {
         return None;
     }
-    if set_ks(tree, "fast_mm_mxfp8_mx8_sk", site.k / 256).is_some()
-        || set_ks(tree, "fast_mm_mxfp8_sk", site.k / 256).is_some()
+    let sk_tune = Mx8SkTune::of(&tree.knobs);
+    if fit_splits(sk_tune.splits(), site.k / 256).is_some()
+        || fit_splits(Mxfp8SkTune::of(&tree.knobs).splits(), site.k / 256).is_some()
     {
         return None;
     }
@@ -500,10 +509,7 @@ fn mx8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
         return None;
     }
     site.ks = ks;
-    site.min_blocks = tree
-        .knobs
-        .get("fast_mm_mxfp8_mx8_sk", "min_blocks")
-        .map(|v| v as u32);
+    site.min_blocks = sk_tune.min_blocks().map(|v| v as u32);
     Some(site)
 }
 
@@ -532,13 +538,9 @@ fn mx8_r64_site(tree: &Tree, mat: T) -> Option<MmSite> {
         pick_divisor(chunks, 48usize.div_ceil(base).clamp(1, cap), cap)
     };
     site.min_blocks = None;
-    site.prep_min_blocks = tree
-        .knobs
-        .get("fast_mm_mxfp8_mx8", "prep_min_blocks")
-        .map(|v| v as u32);
-    site.reduce_min_blocks = tree
-        .knobs
-        .get("fast_mm_mxfp8_mx8_sk", "reduce_min_blocks")
+    site.prep_min_blocks = Mx8Tune::of(&tree.knobs).prep_min_blocks().map(|v| v as u32);
+    site.reduce_min_blocks = Mx8SkTune::of(&tree.knobs)
+        .reduce_min_blocks()
         .map(|v| v as u32);
     Some(site)
 }
@@ -652,20 +654,21 @@ pub(super) fn mxfp8_small_load(
 
 fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site(tree, mat)?;
-    let tall_rows = knob(tree, "fast_mm_mxfp8", "tall_rows", 32).min(32);
+    let mx_tune = Mxfp8Tune::of(&tree.knobs);
+    let tall_rows = mx_tune.tall_rows().min(32);
     if site.form.name() != "mxfp8"
         || site.m > 64
-        || set_ks(tree, "fast_mm_mxfp8_sk", site.k / 256).is_some()
+        || fit_splits(Mxfp8SkTune::of(&tree.knobs).splits(), site.k / 256).is_some()
     {
         return None;
     }
     let chunks = site.k / 256;
     let nb = site.n / 16;
-    let wide_rows = knob(tree, "fast_mm_mxfp8", "wide_rows", 8);
+    let wide_rows = mx_tune.wide_rows();
     let narrow = site.m > 16 && nb < 16;
     let (kind, ks) = if site.m > 16 && site.m <= tall_rows && !narrow {
-        let min_g = knob(tree, "fast_mm_mxfp8", "tall_min_groups", 160);
-        let target = knob(tree, "fast_mm_mxfp8", "tall_target_groups", 192);
+        let min_g = mx_tune.tall_min_groups();
+        let target = mx_tune.tall_target_groups();
         let ks = mxfp8_tile_ks(site.m, site.n, site.k, 64, min_g, 64, target);
         let kind = if ks > 1 {
             MmKind::Mxfp8TallDbufSplit
@@ -698,14 +701,8 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     };
     site.kind = kind;
     site.ks = ks;
-    site.min_blocks = kind
-        .min_knob()
-        .and_then(|(rule, name)| tree.knobs.get(rule, name))
-        .map(|v| v as u32);
-    site.reduce_min_blocks = tree
-        .knobs
-        .get(kind.name(), "reduce_min_blocks")
-        .map(|v| v as u32);
+    site.min_blocks = kind.min_blocks(&tree.knobs);
+    site.reduce_min_blocks = kind.reduce_min_blocks(&tree.knobs);
     Some(site)
 }
 

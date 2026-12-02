@@ -9,11 +9,7 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T};
 
-tessera_lower::knob!("picked_trellis", "evict", 0, 1);
-tessera_lower::knob!("picked_trellis", "split_k", 1, 8);
-tessera_lower::knob!("picked_trellis", "split_k_max_blocks", 0, 1024);
-tessera_lower::knob!("picked_trellis", "reduce_min_blocks", 1, 16);
-tessera_lower::knob!("picked_trellis", "pf_min_blocks", 1, 4);
+use super::tune::PickedTune;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DecodeKnobs {
@@ -26,13 +22,13 @@ pub(crate) struct DecodeKnobs {
 
 impl DecodeKnobs {
     pub(crate) fn read(knobs: &Knobs) -> Self {
-        let u = |k| knobs.get("picked_trellis", k).map(|v| v as u32);
+        let tune = PickedTune::of(knobs);
         Self {
-            chunk: u("chunk"),
-            min_blocks: u("min_blocks"),
-            gen_min_blocks: u("gen_min_blocks"),
-            evict: u("evict"),
-            pf_min_blocks: u("pf_min_blocks"),
+            chunk: tune.chunk().map(|v| v as u32),
+            min_blocks: tune.min_blocks().map(|v| v as u32),
+            gen_min_blocks: tune.gen_min_blocks().map(|v| v as u32),
+            evict: tune.evict().map(|v| v as u32),
+            pf_min_blocks: tune.pf_min_blocks().map(|v| v as u32),
         }
     }
     pub(crate) fn defs(self, entry: &str, bm: Option<usize>) -> Vec<(&'static str, usize)> {
@@ -324,10 +320,9 @@ pub(crate) fn propose_split(
     if is_k2_form(bits, book) {
         return None;
     }
-    let want_ks = knobs.get("picked_trellis", "split_k").unwrap_or(1);
-    let max_blks = knobs
-        .get("picked_trellis", "split_k_max_blocks")
-        .unwrap_or(0);
+    let tune = PickedTune::of(knobs);
+    let want_ks = tune.split_k();
+    let max_blks = tune.split_k_max_blocks();
     let base_blks = (site.n / BLOCK) * site.rows;
     if want_ks <= 1 || (max_blks > 0 && base_blks > max_blks) {
         return None;
@@ -349,9 +344,7 @@ pub(crate) fn propose_split(
     let reduce = PickedTrellisReduce {
         site,
         ks,
-        min_blocks: knobs
-            .get("picked_trellis", "reduce_min_blocks")
-            .map(|v| v as u32),
+        min_blocks: tune.reduce_min_blocks().map(|v| v as u32),
     };
     let mut split_reads = vec![
         Read::Node(reads[0]),

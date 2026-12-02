@@ -33,18 +33,7 @@ const PTR_ZERO_PHASE: u32 = 1 << 24;
 const PTR_MIX_W_BF16: u32 = 1 << 25;
 const PTR_MIX_IN_BF16: u32 = 1 << 26;
 
-tessera_lower::knob!("picked_trellis", "chunk", 1, 4);
-tessera_lower::knob!("picked_trellis", "min_blocks", 1, 16);
-tessera_lower::knob!("picked_trellis", "gen_min_blocks", 1, 16);
-tessera_lower::knob!("picked_trellis", "group_min_rows", 16, 512);
-tessera_lower::knob!("picked_trellis", "group_bm32_per_expert", 1, 256);
-tessera_lower::knob!("picked_trellis", "group_bm16_per_expert", 1, 256);
-tessera_lower::knob!("picked_trellis", "pre_min_rows", 64, 65536);
-tessera_lower::knob!("picked_trellis", "pre_min_rows_per_expert", 1, 1024);
-tessera_lower::knob!("picked_trellis", "pre_bm", 64, 128);
-tessera_lower::knob!("picked_trellis", "pre_bm_rows_per_expert", 1, 4096);
-tessera_lower::knob!("picked_trellis", "prep_min_blocks", 1, 16);
-tessera_lower::knob!("picked_trellis", "pre_min_blocks", 1, 16);
+use super::tune::PickedTune;
 
 fn pre_needs(bytes: usize) -> Needs {
     Needs {
@@ -593,19 +582,15 @@ fn coded_matmul_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> 
     find_matmul(tree, at, skip, 12).map(|mm| tree.compute_at(mm))
 }
 
-fn pt_knob(tree: &Tree, name: &str, default: usize) -> usize {
-    tree.knobs.get("picked_trellis", name).unwrap_or(default)
-}
-
 pub(crate) fn prefill_min_rows(tree: &Tree, count: usize) -> usize {
-    tree.knobs
-        .get("picked_trellis", "pre_min_rows")
-        .unwrap_or_else(|| count.saturating_mul(pt_knob(tree, "pre_min_rows_per_expert", 24)))
+    let tune = PickedTune::of(&tree.knobs);
+    tune.pre_min_rows(|| count.saturating_mul(tune.pre_min_rows_per_expert()))
 }
 
 pub(crate) fn prefill_bm(tree: &Tree, rows: usize, count: usize, mx8: bool) -> usize {
-    let per = pt_knob(tree, "pre_bm_rows_per_expert", 96);
-    match tree.knobs.get("picked_trellis", "pre_bm") {
+    let tune = PickedTune::of(&tree.knobs);
+    let per = tune.pre_bm_rows_per_expert();
+    match tune.pre_bm() {
         Some(v) if v >= 128 => 128,
         Some(_) => 64,
         None if mx8 && rows >= count.saturating_mul(per) => 128,
@@ -614,9 +599,10 @@ pub(crate) fn prefill_bm(tree: &Tree, rows: usize, count: usize, mx8: bool) -> u
 }
 
 pub(crate) fn group_bm(tree: &Tree, rows: usize, count: usize) -> usize {
-    if rows >= count.saturating_mul(pt_knob(tree, "group_bm32_per_expert", 12)) {
+    let tune = PickedTune::of(&tree.knobs);
+    if rows >= count.saturating_mul(tune.group_bm32_per_expert()) {
         32
-    } else if rows >= count.saturating_mul(pt_knob(tree, "group_bm16_per_expert", 4)) {
+    } else if rows >= count.saturating_mul(tune.group_bm16_per_expert()) {
         16
     } else {
         8
@@ -682,8 +668,9 @@ fn try_fuse_moe_prefill(
             .iter()
             .all(|&k| k.is_multiple_of(2));
     let bm = prefill_bm(tree, down.rows, down.count, mx8);
-    let knob = |name| tree.knobs.get("picked_trellis", name).map(|v| v as u32);
-    let (prep_blk, pre_blk) = (knob("prep_min_blocks"), knob("pre_min_blocks"));
+    let tune = PickedTune::of(&tree.knobs);
+    let prep_blk = tune.prep_min_blocks().map(|v| v as u32);
+    let pre_blk = tune.pre_min_blocks().map(|v| v as u32);
 
     // Gate emits packed xpre for down.
     up.y_bf16 = gate.o_bf16;
@@ -866,7 +853,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let mx8 = book != 3 && bits.is_multiple_of(2);
     let bm = prefill_bm(tree, site.rows, site.count, mx8);
-    let knob = |name| tree.knobs.get("picked_trellis", name).map(|v| v as u32);
+    let tune = PickedTune::of(&tree.knobs);
     let group = PickGroup {
         rows: site.rows,
         count: site.count,
@@ -884,7 +871,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         dual: false,
         mx8,
         x_bf16: site.x_bf16,
-        min_blocks: knob("prep_min_blocks"),
+        min_blocks: tune.prep_min_blocks().map(|v| v as u32),
     };
     let pre = PickedPrefill {
         site,
@@ -892,7 +879,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         book,
         bm,
         mx8,
-        min_blocks: knob("pre_min_blocks"),
+        min_blocks: tune.pre_min_blocks().map(|v| v as u32),
         post_flags: 0,
         mix_k: 0,
     };
@@ -930,10 +917,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             return None;
         }
     }
-    let min_rows = tree
-        .knobs
-        .get("picked_trellis", "group_min_rows")
-        .unwrap_or(32);
+    let min_rows = PickedTune::of(&tree.knobs).group_min_rows();
     let grouped = site.rows > site.repeat && site.rows >= min_rows;
     let bm = grouped.then(|| group_bm(tree, site.rows, site.count));
     let dk = DecodeKnobs::read(&tree.knobs);

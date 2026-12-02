@@ -6,7 +6,7 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
 use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::{
     Arg, Compute, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
-    Term, Tree, knob, load_key, sites,
+    Term, Tree, load_key, sites,
 };
 
 const KERNEL: &str = include_str!("decode.cu");
@@ -61,8 +61,15 @@ fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
     }
 }
 
-knob!("cuda_decode_sunk", "splits", 1, 32);
-knob!("rocm_decode_sunk", "splits", 1, 32);
+tessera_lower::knob_table! {
+    kernel "cuda_decode_sunk" as CudaTune;
+    splits, knob 1..=32, dynamic;
+}
+
+tessera_lower::knob_table! {
+    kernel "rocm_decode_sunk" as RocmTune;
+    splits, knob 1..=32, dynamic;
+}
 
 tessera_device::device_module!(pub cuda_decode_source = Cuda("decode.kernel", KERNEL, crate::LOCAL));
 tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KERNEL, crate::LOCAL));
@@ -596,7 +603,6 @@ fn merge_launches(k: &DecodeMerge, step: &Step) -> Vec<Launch> {
 
 fn build_decode_drafts(
     tree: &Tree,
-    rule: &str,
     m: RaggedMeta,
     reads: [T; 8],
     entry: &'static str,
@@ -612,10 +618,12 @@ fn build_decode_drafts(
         path,
     };
     let rblocks = spec.row_groups(rows_n);
-    spec.splits = tree
-        .knobs
-        .get(rule, "splits")
-        .unwrap_or_else(|| pick_splits(rblocks, m.kv_heads, m.seen(), cuda));
+    let fallback = || pick_splits(rblocks, m.kv_heads, m.seen(), cuda);
+    spec.splits = if cuda {
+        CudaTune::of(&tree.knobs).splits(fallback)
+    } else {
+        RocmTune::of(&tree.knobs).splits(fallback)
+    };
     let splits = spec.splits;
     let lists = rows_n * m.heads;
     let out_len = lists * m.width;
@@ -667,14 +675,7 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
             m.kv_form.name()
         )));
     };
-    let rule = if cuda {
-        "cuda_decode_sunk"
-    } else {
-        "rocm_decode_sunk"
-    };
-    Some(Ok(build_decode_drafts(
-        tree, rule, m, reads, entry, cuda, path,
-    )))
+    Some(Ok(build_decode_drafts(tree, m, reads, entry, cuda, path)))
 }
 
 fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
@@ -698,7 +699,6 @@ fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Strin
     }
     Some(Ok(build_decode_drafts(
         tree,
-        "cuda_decode_sunk",
         m,
         reads,
         "cuda_dec_verify_tc_128_fp8",

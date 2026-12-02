@@ -8,21 +8,36 @@ use tessera_linear::io::{THREADS, weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree};
 
-tessera_lower::knob!("fast_gemv_bf16", "narrow_max_n", 1, 1024);
-tessera_lower::knob!("fast_gemv_bf16", "narrow_min_k", 256, 131072);
-tessera_lower::knob!("fast_gemv_bf16", "warps", 1, 32);
-tessera_lower::knob!("fast_gemv_bf16", "min_blocks", 1, 16);
-tessera_lower::knob!("fast_gemv_mxfp8", "min_blocks", 1, 16);
-tessera_lower::knob!("fast_gemv_mxfp8", "warps", 1, 16);
-tessera_lower::knob!("fast_gemv_mxfp8", "narrow_max_n", 0, 4096);
-tessera_lower::knob!("fast_gemv_mxfp8", "narrow_warps", 1, 16);
-tessera_lower::knob!("fast_gemv_mxfp8", "prefetch", 0, 1);
-tessera_lower::knob!("fast_gemv_mxfp8", "load_hint", 0, 2);
-tessera_lower::knob!("fast_gemv_mxfp8", "unroll", 1, 8);
-tessera_lower::knob!("fast_gemv_int4_g32", "min_blocks", 1, 16);
-tessera_lower::knob!("fast_gemv_int4_g32", "warps", 1, 16);
-tessera_lower::knob!("fast_gemv_f32", "warps", 1, 32);
-tessera_lower::knob!("fast_gemv_f32", "min_blocks", 1, 16);
+tessera_lower::knob_table! {
+    kernel "fast_gemv_bf16" as Bf16Tune;
+    narrow_max_n = 64, knob 1..=1024;
+    narrow_min_k = 1024, knob 256..=131072;
+    warps, knob 1..=32, unset;
+    min_blocks, knob 1..=16, unset;
+}
+
+tessera_lower::knob_table! {
+    kernel "fast_gemv_mxfp8" as Mxfp8Tune;
+    min_blocks, knob 1..=16, unset;
+    warps = WARPS, knob 1..=16;
+    narrow_max_n = 0, knob 0..=4096;
+    narrow_warps = 4, knob 1..=16;
+    prefetch, knob 0..=1, unset;
+    load_hint, knob 0..=2, unset;
+    unroll, knob 1..=8, unset;
+}
+
+tessera_lower::knob_table! {
+    kernel "fast_gemv_int4_g32" as Int4Tune;
+    min_blocks, knob 1..=16, unset;
+    warps = WARPS, knob 1..=16;
+}
+
+tessera_lower::knob_table! {
+    kernel "fast_gemv_f32" as F32Tune;
+    warps, knob 1..=32, dynamic;
+    min_blocks, knob 1..=16, unset;
+}
 
 const GEMV: &str = include_str!("gemv.cu");
 const ROCM_GEMV: &str = include_str!("rocm.cu");
@@ -433,14 +448,9 @@ fn cuda_kind(
         "bf16" => true,
         _ => return Some(Err(format!("input form {x_name} (requires f32 or bf16)"))),
     };
-    let narrow_max_n = tree
-        .knobs
-        .get("fast_gemv_bf16", "narrow_max_n")
-        .unwrap_or(64);
-    let narrow_min_k = tree
-        .knobs
-        .get("fast_gemv_bf16", "narrow_min_k")
-        .unwrap_or(1024);
+    let bf16_tune = Bf16Tune::of(&tree.knobs);
+    let narrow_max_n = bf16_tune.narrow_max_n();
+    let narrow_min_k = bf16_tune.narrow_min_k();
     let kind = match tree.node(w).form.name() {
         "bf16" if k.is_multiple_of(8) && n <= narrow_max_n && k >= narrow_min_k => {
             GemvKind::Bf16Narrow
@@ -541,62 +551,39 @@ fn check_gemv(
         Err(e) => return Some(Err(e)),
     };
     let bf16 = kind.is_bf16();
-    let (warps, custom_warps, min_blocks, prefetch, load_hint, unroll) = if rocm {
+    let u = |v: Option<usize>| v.map(|x| x as u32);
+    let (mut prefetch, mut load_hint, mut unroll) = (None, None, None);
+    let (warps, custom_warps, min_blocks) = if rocm {
         let threads = match kind {
             GemvKind::Bf16Narrow | GemvKind::Bf16R4 | GemvKind::F32Narrow => THREADS,
             GemvKind::Bf16Narrow4 | GemvKind::F32 => 128,
             _ => 64,
         };
-        (threads / 32, false, None, None, None, None)
-    } else {
-        let kname = spec(false, kind, n, k, WARPS, false, false).name;
-        let min_blocks = tree.knobs.get(kname, "min_blocks").map(|v| v as u32);
-        if kind == GemvKind::Mxfp8 {
-            let narrow_max_n = tree
-                .knobs
-                .get("fast_gemv_mxfp8", "narrow_max_n")
-                .unwrap_or(0);
-            let chosen_warps = if narrow_max_n > 0 && n <= narrow_max_n {
-                tree.knobs
-                    .get("fast_gemv_mxfp8", "narrow_warps")
-                    .or(Some(4))
-            } else {
-                tree.knobs.get("fast_gemv_mxfp8", "warps")
-            };
-            let w = chosen_warps.unwrap_or(WARPS);
-            let custom = w != WARPS;
-            let prefetch = tree
-                .knobs
-                .get("fast_gemv_mxfp8", "prefetch")
-                .map(|v| v as u32);
-            let load_hint = tree
-                .knobs
-                .get("fast_gemv_mxfp8", "load_hint")
-                .map(|v| v as u32);
-            let unroll = tree
-                .knobs
-                .get("fast_gemv_mxfp8", "unroll")
-                .map(|v| v as u32);
-            (w, custom, min_blocks, prefetch, load_hint, unroll)
-        } else if kind == GemvKind::Int4 {
-            let w = tree
-                .knobs
-                .get("fast_gemv_int4_g32", "warps")
-                .unwrap_or(WARPS);
-            let custom = w != WARPS;
-            (w, custom, min_blocks, None, None, None)
-        } else if matches!(kind, GemvKind::F32 | GemvKind::F32Narrow) {
-            let def_w = if n <= 16 && k >= 4096 { 16 } else { WARPS };
-            let w = tree.knobs.get("fast_gemv_f32", "warps").unwrap_or(def_w);
-            let custom = w != WARPS;
-            (w, custom, min_blocks, None, None, None)
+        (threads / 32, false, None)
+    } else if kind == GemvKind::Mxfp8 {
+        let t = Mxfp8Tune::of(&tree.knobs);
+        let w = if t.narrow_max_n() > 0 && n <= t.narrow_max_n() {
+            t.narrow_warps()
         } else {
-            let (w, custom) = match tree.knobs.get("fast_gemv_bf16", "warps") {
-                Some(w) if bf16 => (w, true),
-                _ => (WARPS, false),
-            };
-            (w, custom, min_blocks, None, None, None)
-        }
+            t.warps()
+        };
+        (prefetch, load_hint, unroll) = (u(t.prefetch()), u(t.load_hint()), u(t.unroll()));
+        (w, w != WARPS, u(t.min_blocks()))
+    } else if kind == GemvKind::Int4 {
+        let t = Int4Tune::of(&tree.knobs);
+        let w = t.warps();
+        (w, w != WARPS, u(t.min_blocks()))
+    } else if matches!(kind, GemvKind::F32 | GemvKind::F32Narrow) {
+        let t = F32Tune::of(&tree.knobs);
+        let w = t.warps(|| if n <= 16 && k >= 4096 { 16 } else { WARPS });
+        (w, w != WARPS, u(t.min_blocks()))
+    } else {
+        let t = Bf16Tune::of(&tree.knobs);
+        let (w, custom) = match t.warps() {
+            Some(w) if bf16 => (w, true),
+            _ => (WARPS, false),
+        };
+        (w, custom, u(t.min_blocks()))
     };
     let kernel = FastGemv {
         n,

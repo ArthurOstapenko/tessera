@@ -135,16 +135,19 @@ const fn gemm_smem(tile_m: usize) -> usize {
     2 * (tile_m + TILE) * GEMM_STRIDE * 2 + tile_m * 4
 }
 
-tessera_lower::knob!("picked_bf16", "min_rows", 1, 1024);
-tessera_lower::knob!("picked_bf16", "min_rows_per_expert", 0, 1024);
-tessera_lower::knob!("picked_bf16", "sort_blocks", 1, 1024);
-tessera_lower::knob!("picked_bf16", "min_blocks", 1, 16);
-tessera_lower::knob!("picked_bf16", "hist_min_blocks", 1, 16);
-tessera_lower::knob!("picked_bf16", "prefix_min_blocks", 1, 16);
-tessera_lower::knob!("picked_bf16", "scatter_min_blocks", 1, 16);
-tessera_lower::knob!("picked_bf16", "group_m", 1, 64);
-tessera_lower::knob!("picked_bf16", "bm", 64, 128);
-tessera_lower::knob!("picked_bf16", "bm128_rows_per_expert", 0, 4096);
+tessera_lower::knob_table! {
+    kernel "picked_bf16";
+    min_rows = MIN_ROWS, knob 1..=1024;
+    min_rows_per_expert = 0, knob 0..=1024;
+    sort_blocks = SORT_BLOCKS, knob 1..=1024;
+    min_blocks, knob 1..=16, unset;
+    hist_min_blocks, knob 1..=16, unset;
+    prefix_min_blocks, knob 1..=16, unset;
+    scatter_min_blocks, knob 1..=16, unset;
+    group_m, knob 1..=64, unset;
+    bm, knob 64..=128, unset;
+    bm128_rows_per_expert, knob 0..=4096, unset;
+}
 
 fn is_plain_float(form: &dyn Stored) -> bool {
     matches!(form.name(), "f32" | "bf16")
@@ -169,14 +172,11 @@ fn picked_target<'a>(tree: &'a Tree<'_>, fallback_rows: usize) -> Target<'a> {
     }
 }
 
-fn picked_bm(tree: &Tree, rows: usize, count: usize, target: &Target) -> usize {
-    match tree.knobs.at("picked_bf16", "bm", target) {
+fn picked_bm(tune: Tune<'_>, rows: usize, count: usize) -> usize {
+    match tune.bm() {
         Some(v) if v >= TILE => TILE,
         Some(_) => BM_SMALL,
-        None => match tree
-            .knobs
-            .at("picked_bf16", "bm128_rows_per_expert", target)
-        {
+        None => match tune.bm128_rows_per_expert() {
             Some(ratio) if rows < count.saturating_mul(ratio) => BM_SMALL,
             _ => TILE,
         },
@@ -551,15 +551,9 @@ fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
     }
     let rows = tree.elements(ids);
     let x_rows = tree.elements(x) / k;
-    let target = picked_target(tree, x_rows);
-    let min_rows = tree
-        .knobs
-        .at("picked_bf16", "min_rows", &target)
-        .unwrap_or(MIN_ROWS);
-    let per_expert = tree
-        .knobs
-        .at("picked_bf16", "min_rows_per_expert", &target)
-        .unwrap_or(0);
+    let tune = Tune::at(&tree.knobs, picked_target(tree, x_rows));
+    let min_rows = tune.min_rows();
+    let per_expert = tune.min_rows_per_expert();
     if rows < min_rows
         || rows < count.saturating_mul(per_expert)
         || x_rows == 0
@@ -585,15 +579,14 @@ fn build_drafts(
     out_form: &'static dyn Stored,
     w_up: Option<T>,
 ) -> Vec<Draft> {
-    let target = picked_target(tree, site.rows / site.repeat);
-    let read = |name: &str| tree.knobs.at("picked_bf16", name, &target);
-    let sort_blocks = read("sort_blocks").unwrap_or(SORT_BLOCKS);
-    let min_blocks = read("min_blocks").map(|v| v as u32);
-    let hist_min_blocks = read("hist_min_blocks").map(|v| v as u32);
-    let prefix_min_blocks = read("prefix_min_blocks").map(|v| v as u32);
-    let scatter_min_blocks = read("scatter_min_blocks").map(|v| v as u32);
-    let group_m = read("group_m").map(|v| v as u32);
-    let tile_m = picked_bm(tree, site.rows, site.count, &target);
+    let tune = Tune::at(&tree.knobs, picked_target(tree, site.rows / site.repeat));
+    let sort_blocks = tune.sort_blocks();
+    let min_blocks = tune.min_blocks().map(|v| v as u32);
+    let hist_min_blocks = tune.hist_min_blocks().map(|v| v as u32);
+    let prefix_min_blocks = tune.prefix_min_blocks().map(|v| v as u32);
+    let scatter_min_blocks = tune.scatter_min_blocks().map(|v| v as u32);
+    let group_m = tune.group_m().map(|v| v as u32);
+    let tile_m = picked_bm(tune, site.rows, site.count);
     let max_tiles = site.count + site.rows.div_ceil(tile_m);
     let hist = SortHist {
         rows: site.rows,

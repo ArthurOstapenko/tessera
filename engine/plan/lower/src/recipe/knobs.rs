@@ -254,40 +254,6 @@ macro_rules! knob_table {
     };
 }
 
-/// Declares a knob that shape rules may set.
-#[macro_export]
-macro_rules! knob {
-    ($kernel:literal, $name:literal, $least:expr, $most:expr) => {
-        $crate::knob!(@emit $kernel, $name, $least, $most, None);
-    };
-    ($kernel:literal, $name:literal, $least:expr, $most:expr, unset) => {
-        $crate::knob!(@emit $kernel, $name, $least, $most, None);
-    };
-    ($kernel:literal, $name:literal, $least:expr, $most:expr, $default:expr) => {
-        $crate::knob!(@emit $kernel, $name, $least, $most, Some($default as u64));
-    };
-    (@emit $kernel:literal, $name:literal, $least:expr, $most:expr, $default:expr) => {
-        const _: () = {
-            $crate::rule::scatter! {
-                #[scatter($crate::KNOBS)]
-                static KNOB: $crate::Knob = $crate::Knob {
-                    kernel: $kernel,
-                    name: $name,
-                    least: $least,
-                    most: $most,
-                    default: $default,
-                };
-            }
-        };
-    };
-}
-
-fn default_of(kernel: &str, knob: &str) -> usize {
-    find_knob(kernel, knob)
-        .and_then(|k| k.default)
-        .unwrap_or_else(|| panic!("knob `{kernel}:{knob}` has no registered default")) as usize
-}
-
 /// One plain knob read observed while explaining a plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KnobRead {
@@ -631,32 +597,6 @@ impl Knobs {
     /// The value of `kernel:knob` at this scope.
     pub fn get(&self, kernel: &str, knob: &str) -> Option<usize> {
         self.read_opt(kernel, knob, None, &[])
-    }
-
-    /// The value of `kernel:knob`, else its registered default.
-    pub fn value(&self, kernel: &str, knob: &str) -> usize {
-        self.read_default(kernel, knob, None, &[], default_of(kernel, knob))
-    }
-
-    /// The value at `target`, else its registered default.
-    pub fn value_at(&self, kernel: &str, knob: &str, target: &Target) -> usize {
-        self.read_default(kernel, knob, Some(target), &[], default_of(kernel, knob))
-    }
-
-    /// The value of `kernel:knob`, else `fallback()`.
-    pub fn get_or(&self, kernel: &str, knob: &str, fallback: impl FnOnce() -> usize) -> usize {
-        self.read_or(kernel, knob, None, &[], fallback)
-    }
-
-    /// The value at `target`, else `fallback()`.
-    pub fn at_or(
-        &self,
-        kernel: &str,
-        knob: &str,
-        target: &Target,
-        fallback: impl FnOnce() -> usize,
-    ) -> usize {
-        self.read_or(kernel, knob, Some(target), &[], fallback)
     }
 
     /// Active `(kernel:knob, value)` pairs for this scope.
