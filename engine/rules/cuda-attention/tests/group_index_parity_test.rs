@@ -24,18 +24,28 @@ const RATIO: u64 = 4;
 const ROPE: u64 = 64;
 
 fn index_graph(seqs: u64, capacity: u64, group_topk: u64, cand_topk: u64) -> Graph {
+    index_graph_heads(HEADS, seqs, capacity, group_topk, cand_topk)
+}
+
+fn index_graph_heads(
+    heads: u64,
+    seqs: u64,
+    capacity: u64,
+    group_topk: u64,
+    cand_topk: u64,
+) -> Graph {
     let mut g = Graph::new(vec![
         Dim::bounded(Seqs, seqs),
         Dim::bounded(Rows, 4096),
         Dim::bounded(Context, capacity),
-        Dim::fixed(Heads, HEADS),
+        Dim::fixed(Heads, heads),
         Dim::fixed(HeadDim, DIM),
     ]);
     let rows_dim = TensorType::new(vec![Rows.into(), DimExpr::Const(DIM)], DType::F32);
     let ids = TensorType::new([Rows], DType::U32);
     let spec_tys = [
         TensorType::new([Rows, Heads, HeadDim], DType::F32),
-        TensorType::new(vec![Rows.into(), DimExpr::Const(HEADS)], DType::F32),
+        TensorType::new(vec![Rows.into(), DimExpr::Const(heads)], DType::F32),
         rows_dim.clone(),
         rows_dim,
         TensorType::new(vec![DimExpr::Const(RATIO), DimExpr::Const(DIM)], DType::F32),
@@ -175,7 +185,30 @@ fn fill_bf16_exact(shape: Vec<usize>, rng: &mut Noise, scale: f32) -> Tensor {
 }
 
 #[test]
+fn tc_heads32_launch() {
+    let g = index_graph_heads(32, 1, 1_048_576, 512, 2048);
+    let dev = cuda_sm120();
+    let plan = lower(&g, 0, &[(Rows, 128), (Seqs, 1), (Context, 8192)], &dev).unwrap();
+    let batch = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "fast_group_index")
+        .expect("fast_group_index");
+    assert_eq!(batch.kernel.sizes(), &[128, 2048, 32, 128]);
+    assert!(batch.kernel.needs().bf16_tile);
+}
+
+#[test]
 fn group_index_cuda_parity() {
+    check_group_index_parity(HEADS);
+}
+
+#[test]
+fn tc_heads32_parity() {
+    check_group_index_parity(32);
+}
+
+fn check_group_index_parity(heads: u64) {
     if picked() != Some(Backend::Cuda) {
         return;
     }
@@ -186,7 +219,13 @@ fn group_index_cuda_parity() {
     let ctx = 256usize;
     let group_topk = 6usize;
     let cand_topk = 24usize;
-    let g = index_graph(seqs as u64, ctx as u64, group_topk as u64, cand_topk as u64);
+    let g = index_graph_heads(
+        heads,
+        seqs as u64,
+        ctx as u64,
+        group_topk as u64,
+        cand_topk as u64,
+    );
 
     let probe = lower(
         &g,
@@ -219,8 +258,8 @@ fn group_index_cuda_parity() {
 
     for (tag, slots_v, pos_v) in cases {
         let rows = slots_v.len();
-        let q = fill_bf16_exact(vec![rows, HEADS as usize, DIM as usize], &mut rng, 0.4);
-        let hw = fill_bf16_exact(vec![rows, HEADS as usize], &mut rng, 0.5);
+        let q = fill_bf16_exact(vec![rows, heads as usize, DIM as usize], &mut rng, 0.4);
+        let hw = fill_bf16_exact(vec![rows, heads as usize], &mut rng, 0.5);
         let kv = fill_bf16_exact(vec![rows, DIM as usize], &mut rng, 0.4);
         let kg = fill_bf16_exact(vec![rows, DIM as usize], &mut rng, 0.4);
         let slots = Tensor::u32(vec![rows], slots_v);
@@ -278,8 +317,8 @@ fn group_index_cuda_parity() {
         let mut ref_store = Store::default();
         for step_i in 0..3usize {
             let base = (step_i * rows) as u32;
-            let q = fill_bf16_exact(vec![rows, HEADS as usize, DIM as usize], &mut rng, 0.4);
-            let hw = fill_bf16_exact(vec![rows, HEADS as usize], &mut rng, 0.5);
+            let q = fill_bf16_exact(vec![rows, heads as usize, DIM as usize], &mut rng, 0.4);
+            let hw = fill_bf16_exact(vec![rows, heads as usize], &mut rng, 0.5);
             let kv = fill_bf16_exact(vec![rows, DIM as usize], &mut rng, 0.4);
             let kg = fill_bf16_exact(vec![rows, DIM as usize], &mut rng, 0.4);
             let slots = Tensor::u32(vec![rows], vec![0u32; rows]);

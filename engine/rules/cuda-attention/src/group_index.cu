@@ -373,7 +373,7 @@ static __device__ __forceinline__ void gi_score_tc_body(
     const void* q, const void* hw, const void* grp,
     const u32* slots, const u32* positions, float* scores,
     const u32* page_table, u32 m0, u32 nm, u32 max_groups,
-    u32 ratio, u32 group_topk, u32 tile_groups, u32 ctx_param, u32 page_shift,
+    u32 ratio, u32 heads, u32 group_topk, u32 tile_groups, u32 ctx_param, u32 page_shift,
     u32 q_bf16, u32 hw_bf16, u32 g_bf16) {
     __shared__ gi_qt_smem sm;
     u32 tid = threadIdx.x;
@@ -416,7 +416,7 @@ static __device__ __forceinline__ void gi_score_tc_body(
     u32 my_comp = (warp < sm.nr) ? sm.my_comp[warp] : 0u;
     if (my_comp >= group_topk && sm.j_begin < my_comp) {
         u32 m = m0 + lm;
-        u64 qbase = u64(m) * 16ull * 128ull;
+        u64 qbase = u64(m) * u64(heads) * 128ull;
         u64 qr0 = qbase + u64(rg) * 128ull;
         u64 qr8 = qbase + u64(rg + 8u) * 128ull;
 #pragma unroll
@@ -428,8 +428,8 @@ static __device__ __forceinline__ void gi_score_tc_body(
             qr[ks][2] = gi_load_bf16x2(q, qr0 + k8, q_bf16);
             qr[ks][3] = gi_load_bf16x2(q, qr8 + k8, q_bf16);
         }
-        w0 = gi_load_f(hw, u64(m) * 16ull + rg, hw_bf16);
-        w8 = gi_load_f(hw, u64(m) * 16ull + rg + 8u, hw_bf16);
+        w0 = gi_load_f(hw, u64(m) * u64(heads) + rg, hw_bf16);
+        w8 = gi_load_f(hw, u64(m) * u64(heads) + rg + 8u, hw_bf16);
     }
 
     u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u);
@@ -473,6 +473,41 @@ static __device__ __forceinline__ void gi_score_tc_body(
                 gi_relu_pair(acc + 2u, s1, w0, w8);
                 gi_relu_pair(acc + 4u, s2, w0, w8);
                 gi_relu_pair(acc + 6u, s3, w0, w8);
+                if (heads > 16u) {
+                    u32 m = m0 + lm;
+                    for (u32 h0 = 16u; h0 < heads; h0 += 16u) {
+                        u64 qb = u64(m) * u64(heads) * 128ull + u64(h0) * 128ull;
+                        u64 hr0 = qb + u64(rg) * 128ull;
+                        u64 hr8 = qb + u64(rg + 8u) * 128ull;
+                        float t0[4] = {}, t1[4] = {}, t2[4] = {}, t3[4] = {};
+#pragma unroll
+                        for (u32 ks = 0u; ks < 8u; ks++) {
+                            u32 k0 = ks * 16u + col;
+                            u32 k8 = k0 + 8u;
+                            u32 qh[4];
+                            qh[0] = gi_load_bf16x2(q, hr0 + k0, q_bf16);
+                            qh[1] = gi_load_bf16x2(q, hr8 + k0, q_bf16);
+                            qh[2] = gi_load_bf16x2(q, hr0 + k8, q_bf16);
+                            qh[3] = gi_load_bf16x2(q, hr8 + k8, q_bf16);
+                            u32 b[4];
+                            attn_ldm_x4(b, &sm.k[st][krow0][ks * 16u + kcol]);
+                            attn_mma<true>(t0, qh, b);
+                            attn_mma<true>(t1, qh, b + 2u);
+                            attn_ldm_x4(b, &sm.k[st][krow0 + 16u][ks * 16u + kcol]);
+                            attn_mma<true>(t2, qh, b);
+                            attn_mma<true>(t3, qh, b + 2u);
+                        }
+                        float hw0 = gi_load_f(hw, u64(m) * u64(heads) + h0 + rg, hw_bf16);
+                        float hw8 = gi_load_f(hw, u64(m) * u64(heads) + h0 + rg + 8u, hw_bf16);
+                        float part[8];
+                        gi_relu_pair(part + 0u, t0, hw0, hw8);
+                        gi_relu_pair(part + 2u, t1, hw0, hw8);
+                        gi_relu_pair(part + 4u, t2, hw0, hw8);
+                        gi_relu_pair(part + 6u, t3, hw0, hw8);
+#pragma unroll
+                        for (u32 u = 0u; u < 8u; u++) acc[u] += part[u];
+                    }
+                }
                 gi_qt_reduce_store(acc, scores, u64(lm) * u64(max_groups), j0, sm.j_end, my_comp, rg, t);
             }
             if (has_next) prim::block_sync();
@@ -634,7 +669,7 @@ extern "C" __global__ __launch_bounds__(256) void tessera_group_batch(
     if (mode == 0u) {
         gi_score_tc_body(
             q, hw, grp, slots, positions, scores, page_table,
-            m0, nm, max_groups, ratio, group_topk, tile_groups, ctx_param, page_shift,
+            m0, nm, max_groups, ratio, heads, group_topk, tile_groups, ctx_param, page_shift,
             q_bf16, hw_bf16, g_bf16);
     } else if (mode == 1u) {
         gi_score_gen_body(

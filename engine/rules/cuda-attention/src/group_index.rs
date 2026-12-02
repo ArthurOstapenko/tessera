@@ -362,7 +362,10 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let ape_bf16 = tree.node(ape).form.name() == "bf16";
     let kn_bf16 = tree.node(kn).form.name() == "bf16";
     let g_bf16 = q_bf16;
-    let tc = site.heads == 16 && site.dim == 128 && (128usize / ratio).is_multiple_of(8);
+    let tc = site.heads > 0
+        && site.heads.is_multiple_of(16)
+        && site.dim == 128
+        && (128usize / ratio).is_multiple_of(8);
     let target = tessera_lower::module::Target {
         rows: rows as u64,
         chip: &tree.chip,
