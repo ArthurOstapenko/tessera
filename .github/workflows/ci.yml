@@ -140,7 +140,7 @@ jobs:
       # Lint reads the workspace through cargo metadata.
       - uses: dtolnay/rust-toolchain@1.99.1
       - id: stickler
-        uses: kindlingai/tessera-stickler@v0.4.18
+        uses: kindlingai/tessera-stickler@v0.4.20
         with:
           exclude: simcheck
           artifact-name: checks-stickler
@@ -165,7 +165,7 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@v4
-      - uses: kindlingai/tessera-stickler@v0.4.18
+      - uses: kindlingai/tessera-stickler@v0.4.20
         with:
           include: none
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -351,7 +351,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: kindlingai/tessera-stickler@v0.4.18
+      - uses: kindlingai/tessera-stickler@v0.4.20
         with:
           include: simcheck
           artifact-name: checks-simcheck
@@ -372,7 +372,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.HEAD }}
-      - uses: kindlingai/tessera-stickler@v0.4.18
+      - uses: kindlingai/tessera-stickler@v0.4.20
         with:
           include: none
       - uses: actions/download-artifact@v4
