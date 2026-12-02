@@ -74,3 +74,7 @@ limits live in `lint.toml`.
 Run `tools/scripts/install-hooks.sh` once to check formatting, these rules and
 commit messages before each commit. `tools/scripts/stickler.sh fetch` adds the
 style and near-copy checks to the hook.
+
+## More Rules
+
+Agents may find more repository information in the `.agents/` directory.
