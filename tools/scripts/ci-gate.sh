@@ -1,17 +1,49 @@
 #!/bin/sh
-# Evaluates a completed CI run from main's trusted context.
-# Posts the stickler PR comment and size-review labels, runs the PR
-# gate checks, and creates a check run on the tested commit.
+# Evaluates pull request checks and completed CI runs from main's
+# trusted context. Posts the stickler comment, review labels, and the
+# required check run on the tested commit.
 # Needs GH_TOKEN, GITHUB_REPOSITORY, GITHUB_SERVER_URL, GATE_RUN_ID,
-# CI_RUN_ID, CI_RUN_ATTEMPT, CI_EVENT, CI_SHA, CHECKS_DIR, REVIEW_FILE
-# and CHECK_NAME in the environment.
+# CI_EVENT, CI_SHA, CHECKS_DIR, REVIEW_FILE and CHECK_NAME.
+# Optional: PR_NUMBER, PR_ACTION, CI_RUN_ID, CI_RUN_ATTEMPT, POST_COMMENT.
 set -eu
 
 repo="repos/$GITHUB_REPOSITORY"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-jobs_url="$repo/actions/runs/$CI_RUN_ID/attempts/$CI_RUN_ATTEMPT/jobs?per_page=100"
+pr="${PR_NUMBER:-}"
+pr_action="${PR_ACTION:-}"
+ci_run_id="${CI_RUN_ID:-}"
+ci_attempt="${CI_RUN_ATTEMPT:-1}"
+post_comment="${POST_COMMENT:-false}"
+
+label_files=false
+case "$pr_action" in
+opened | reopened | synchronize | ready_for_review | workflow_run | workflow_dispatch)
+    label_files=true
+    ;;
+esac
+
+# Verify the PR is still open, non-draft, and at CI_SHA before acting.
+if [ -n "$pr" ]; then
+    pr_state=$(gh api "$repo/pulls/$pr" --jq '[.state, (.draft | tostring), .head.sha] | join(" ")')
+    read -r state draft head_sha <<EOF
+$pr_state
+EOF
+    if [ "$state" != open ] || [ "$draft" = true ] || [ "$head_sha" != "$CI_SHA" ]; then
+        echo "PR #$pr is not open and ready at $CI_SHA (state=$state draft=$draft head=$head_sha)."
+        exit 0
+    fi
+fi
+
+# pull_request_target before CI completes: give fast PR feedback only.
+if [ -z "$ci_run_id" ]; then
+    [ -n "$pr" ] || exit 0
+    PR="$pr" SHA="$CI_SHA" LABEL_FILES="$label_files" REVIEW="" tools/scripts/pr-checks.sh
+    exit $?
+fi
+
+jobs_url="$repo/actions/runs/$ci_run_id/attempts/$ci_attempt/jobs?per_page=100"
 gh api --paginate "$jobs_url" \
     --jq '.jobs[] | select(.name != "report" and .name != "success")
         | "\(.name)\t\(.conclusion // "")"' >"$tmp/jobs"
@@ -23,7 +55,13 @@ if [ "$CI_EVENT" = pull_request ] && { [ -z "$changes" ] || [ "$changes" = skipp
     exit 0
 fi
 
-failed=0
+# Closed or superseded PRs do not receive a check run.
+if [ "$CI_EVENT" = pull_request ] && [ -z "$pr" ]; then
+    echo "No open PR at $CI_SHA."
+    exit 0
+fi
+
+ci_failed=0
 cancelled=0
 log="$tmp/summary.txt"
 : >"$log"
@@ -35,7 +73,7 @@ while IFS="$tab" read -r name conclusion; do
     cancelled) cancelled=1 ;;
     *)
         printf '%s: %s\n' "$name" "${conclusion:-incomplete}" >>"$log"
-        failed=1
+        ci_failed=1
         ;;
     esac
 done <"$tmp/jobs"
@@ -47,20 +85,20 @@ fi
 
 if [ "$changes" != success ]; then
     echo "changes job conclusion: ${changes:-missing}" >>"$log"
-    failed=1
+    ci_failed=1
 fi
 
-if [ "$cancelled" -eq 1 ] && [ "$failed" -eq 0 ]; then
-    if ! GITHUB_RUN_ID="$CI_RUN_ID" GITHUB_RUN_ATTEMPT="$CI_RUN_ATTEMPT" \
+if [ "$cancelled" -eq 1 ] && [ "$ci_failed" -eq 0 ]; then
+    if ! GITHUB_RUN_ID="$ci_run_id" GITHUB_RUN_ATTEMPT="$ci_attempt" \
         tools/scripts/runner-missing.sh >>"$log" 2>&1; then
-        failed=1
+        ci_failed=1
     fi
 fi
 
-if [ "$CI_EVENT" = pull_request ]; then
-    pr=$(gh api "$repo/commits/$CI_SHA/pulls" \
-        --jq "[.[] | select(.state == \"open\" and .head.sha == \"$CI_SHA\")][0].number // empty")
-    if [ -n "$pr" ]; then
+failed=$ci_failed
+
+if [ "$CI_EVENT" = pull_request ] && [ -n "$pr" ]; then
+    if [ "$post_comment" = true ]; then
         set -- "$CHECKS_DIR"/*.json
         if [ -e "$1" ]; then
             if stickler render "$@" --markdown "$tmp/checks.md" \
@@ -71,28 +109,31 @@ if [ "$CI_EVENT" = pull_request ]; then
                 failed=1
             fi
         fi
-        review=''
-        if [ -f "$REVIEW_FILE" ]; then
-            tr ' \t' '\n\n' <"$REVIEW_FILE" |
-                grep -Ex 'lint-(file-lines|crate-files|crate-lines)' |
-                sort -u >"$tmp/review" || true
-            if [ -s "$tmp/review" ]; then
+    fi
+    review=''
+    if [ -f "$REVIEW_FILE" ]; then
+        tr ' \t' '\n\n' <"$REVIEW_FILE" |
+            grep -Ex 'lint-(file-lines|crate-files|crate-lines)' |
+            sort -u >"$tmp/review" || true
+        if [ -s "$tmp/review" ]; then
+            if [ "$label_files" = true ]; then
                 PR="$pr" tools/scripts/protected-label.sh <"$tmp/review" >>"$log" 2>&1 || failed=1
-                review=$(tr '\n' ' ' <"$tmp/review" | sed 's/ $//')
             fi
+            review=$(tr '\n' ' ' <"$tmp/review" | sed 's/ $//')
         fi
-        if ! PR="$pr" REVIEW="$review" tools/scripts/pr-gate.sh >>"$log" 2>&1; then
-            failed=1
-        fi
-        if ! SHA="$CI_SHA" tools/scripts/pr-checks-ran.sh >>"$log" 2>&1; then
-            failed=1
-        fi
+    fi
+    if ! PR="$pr" SHA="$CI_SHA" LABEL_FILES="$label_files" REVIEW="$review" \
+        tools/scripts/pr-checks.sh >>"$log" 2>&1; then
+        failed=1
     fi
 fi
 
-if [ "$failed" -ne 0 ]; then
-    GITHUB_RUN_ID="$CI_RUN_ID" GITHUB_JOB="success" \
+if [ "$ci_failed" -ne 0 ]; then
+    GITHUB_RUN_ID="$ci_run_id" GITHUB_JOB="success" \
         tools/scripts/run-failures.sh >>"$log" 2>&1 || true
+fi
+
+if [ "$failed" -ne 0 ]; then
     conclusion=failure
     title="CI checks did not pass"
 else
@@ -104,11 +145,11 @@ if [ -s "$log" ]; then
     cat "$log"
     summary=$(head -c 60000 "$log")
 else
-    summary="CI run $CI_RUN_ID passed."
+    summary="CI run $ci_run_id passed."
 fi
 
 gh api -X POST "$repo/check-runs" \
-    -f "name=${CHECK_NAME:-ci-gate}" \
+    -f "name=${CHECK_NAME:-success}" \
     -f "head_sha=$CI_SHA" \
     -f "status=completed" \
     -f "conclusion=$conclusion" \
