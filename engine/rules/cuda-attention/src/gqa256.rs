@@ -1,12 +1,12 @@
 //! Tensor-Core CUDA listed GQA-256 attention rule.
 
-use super::stage::{kept_context, page_shift};
+use super::stage::{page_shift, parse_span};
 use super::{LOCAL, io_match, plain_io};
 
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::kept::{self, Layout};
+use tessera_lower::kept::Layout;
 use tessera_lower::{
     Arg, ByBackend, Compute, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step,
     T, Term, Tree,
@@ -283,60 +283,6 @@ fn gqa256_red_launches(r: &FastGqa256Reduce, step: &Step) -> Vec<Launch> {
     }]
 }
 
-struct Gqa256Span {
-    rows: usize,
-    queries: usize,
-    heads: usize,
-    keys: Extent,
-    context: usize,
-    kept: &'static dyn Layout,
-    slots: T,
-    positions: T,
-}
-
-fn gqa256_span(
-    tree: &Tree,
-    ragged: bool,
-    args: &[T],
-    seqs: usize,
-    most: usize,
-) -> Option<Gqa256Span> {
-    let (q, k, v) = (args[0], args[1], args[2]);
-    if ragged {
-        let &[rows, heads, GQA256_WIDTH] = &tree.node(q).shape[..] else {
-            return None;
-        };
-        let (context, kept) = kept_context(tree, k, v, most)?;
-        return Some(Gqa256Span {
-            rows,
-            queries: 1,
-            heads,
-            keys: tree.node(k).extents[1],
-            context,
-            kept,
-            slots: args[3],
-            positions: args[4],
-        });
-    }
-    let &[_, queries, heads, GQA256_WIDTH] = &tree.node(q).shape[..] else {
-        return None;
-    };
-    let ext = tree.node(k).extents[1];
-    if ext.runtime() || tree.kept.run(ext.most()) < ext.most() {
-        return None;
-    }
-    Some(Gqa256Span {
-        rows: seqs * queries,
-        queries,
-        heads,
-        keys: Extent::Fixed(most),
-        context: most,
-        kept: kept::DENSE,
-        slots: q,
-        positions: q,
-    })
-}
-
 /// Lowers listed `Op::Attend` (`D=256`) to Tensor-Core CUDA GQA.
 fn check_gqa256(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let node = tree.node(at);
@@ -353,7 +299,15 @@ fn check_gqa256(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if tree.node(v).shape.last() != Some(&GQA256_WIDTH) {
         return None;
     }
-    let span = gqa256_span(tree, a.ragged, &node.args, seqs, most)?;
+    let span = parse_span(
+        tree,
+        a.ragged,
+        &node.args,
+        seqs,
+        most,
+        Some(GQA256_WIDTH),
+        true,
+    )?;
     if span.rows == 0 || kv_heads == 0 || !span.heads.is_multiple_of(kv_heads) {
         return None;
     }

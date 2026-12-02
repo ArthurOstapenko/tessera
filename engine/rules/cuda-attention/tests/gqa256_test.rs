@@ -1,27 +1,19 @@
 //! CUDA listed GQA-256 attention selection and parity tests.
 
 use tessera_attention as _;
-use tessera_cuda_rocm_attention as _;
+use tessera_cuda_attention as _;
 
-use {
-    tessera_device::Backend,
-    tessera_gpukit::platform::{Asked, Platform},
-    tessera_graph::{
-        DType, Dim,
-        DimName::{Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs},
-        EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType,
-    },
-    tessera_interp::{Store, Tensor, run, run_kept},
-    tessera_lower::{
-        Compute, Device, Limits, Pins, Source,
-        form::{BF16_FORM, F32_FORM, FP8_FORM, Load},
-        kept, lower,
-    },
-    tessera_run::open,
-    tessera_run_device::testing::runs,
-    tessera_testkit::{Noise, fill},
-    tessera_trace::Model,
-};
+use tessera_device::Backend;
+use tessera_gpukit::platform::{Asked, Platform};
+use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
+use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
+use tessera_interp::{Store, Tensor, run, run_kept};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load};
+use tessera_lower::{Compute, Device, Limits, Pins, Source, kept, lower};
+use tessera_run::open;
+use tessera_run_device::testing::runs;
+use tessera_testkit::{Noise, fill};
+use tessera_trace::Model;
 
 const SKIP: u32 = u32::MAX;
 const SCALE: f32 = 1.0 / 16.0;

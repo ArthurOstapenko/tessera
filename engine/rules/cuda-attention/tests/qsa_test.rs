@@ -1,26 +1,18 @@
 //! CUDA QSA key, scoring, and top-k parity tests.
 
 use tessera_attention as _;
-use tessera_cuda_rocm_attention as _;
+use tessera_cuda_attention as _;
 
-use {
-    tessera_device::Backend,
-    tessera_graph::{
-        DType, Dim,
-        DimName::{self, Context, Rows, Seqs},
-        EntryKind, Graph, PathSeg, Port, Qsa, Role, TensorType,
-    },
-    tessera_interp::{Store, Tensor, run, run_kept},
-    tessera_lower::{
-        Device, Pins,
-        form::{BF16_FORM, F32_FORM, FP8_FORM},
-        kept, lower,
-    },
-    tessera_run::open,
-    tessera_run_device::testing::runs,
-    tessera_testkit::{Noise, fill},
-    tessera_trace::Model,
-};
+use tessera_device::Backend;
+use tessera_graph::DimName::{self, Context, Rows, Seqs};
+use tessera_graph::{DType, Dim, EntryKind, Graph, PathSeg, Port, Qsa, Role, TensorType};
+use tessera_interp::{Store, Tensor, run, run_kept};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
+use tessera_lower::{Device, Pins, kept, lower};
+use tessera_run::open;
+use tessera_run_device::testing::runs;
+use tessera_testkit::{Noise, fill};
+use tessera_trace::Model;
 
 const INDEX_HEADS: DimName = DimName::named("IndexHeads");
 const INDEX_DIM: DimName = DimName::named("IndexDim");

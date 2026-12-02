@@ -1,11 +1,11 @@
 //! CUDA QSA block key, tiled score, and top-k rule.
 
-use super::stage::{kept_stride, page_shift};
+use super::stage::{page_shift, parse_span};
 use super::{LOCAL, io_match, plain_io};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::kept::{self, Layout};
+use tessera_lower::kept::Layout;
 use tessera_lower::{
     Arg, ByBackend, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
     Term, Tree,
@@ -263,59 +263,6 @@ fn qbatch_launches(k: &FastQsaBatch, step: &Step) -> Vec<Launch> {
     out
 }
 
-struct QsaSpan {
-    rows: usize,
-    queries: usize,
-    heads: usize,
-    keys: Extent,
-    context: usize,
-    kept: &'static dyn kept::Layout,
-    slots: T,
-    positions: T,
-}
-
-fn qsa_span(tree: &Tree, ragged: bool, args: &[T], seqs: usize, most: usize) -> Option<QsaSpan> {
-    let (q, k) = (args[0], args[1]);
-    if ragged {
-        let &[rows, heads, _] = &tree.node(q).shape[..] else {
-            return None;
-        };
-        let (context, kept) = if let Term::Op(Op::Append(ki)) = &tree.node(k).term {
-            let (_, layout, ctx) = tree.kept_layout(*ki)?;
-            kept_stride(layout, ctx)?
-        } else {
-            (most, kept::DENSE)
-        };
-        return Some(QsaSpan {
-            rows,
-            queries: 1,
-            heads,
-            keys: tree.node(k).extents[1],
-            context,
-            kept,
-            slots: args[3],
-            positions: args[4],
-        });
-    }
-    let &[_, queries, heads, _] = &tree.node(q).shape[..] else {
-        return None;
-    };
-    let ext = tree.node(k).extents[1];
-    if ext.runtime() || tree.kept.run(ext.most()) < ext.most() {
-        return None;
-    }
-    Some(QsaSpan {
-        rows: seqs * queries,
-        queries,
-        heads,
-        keys: Extent::Fixed(most),
-        context: most,
-        kept: kept::DENSE,
-        slots: q,
-        positions: q,
-    })
-}
-
 /// Lowers `Op::Qsa` to CUDA key, score, and top-k kernels.
 fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let node = tree.node(at);
@@ -326,7 +273,7 @@ fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let &[seqs, most, dim] = &tree.node(k).shape[..] else {
         return None;
     };
-    let span = qsa_span(tree, op.ragged, &node.args, seqs, most)?;
+    let span = parse_span(tree, op.ragged, &node.args, seqs, most, None, false)?;
     let compress = op.compress as usize;
     let budget = op.budget as usize;
     let rotary = op.rotary as usize;

@@ -9,6 +9,75 @@ use tessera_lower::{
     Arg, ByBackend, Extent, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
 };
 
+pub(super) struct KeptSpan {
+    pub rows: usize,
+    pub queries: usize,
+    pub heads: usize,
+    pub keys: Extent,
+    pub context: usize,
+    pub kept: &'static dyn Layout,
+    pub slots: T,
+    pub positions: T,
+}
+
+pub(super) fn parse_span(
+    tree: &Tree,
+    ragged: bool,
+    args: &[T],
+    seqs: usize,
+    most: usize,
+    width: Option<usize>,
+    has_v: bool,
+) -> Option<KeptSpan> {
+    let (q, k) = (args[0], args[1]);
+    if ragged {
+        let &[rows, heads, w] = &tree.node(q).shape[..] else {
+            return None;
+        };
+        if width.is_some_and(|want| w != want) {
+            return None;
+        }
+        let (context, kept) = if has_v {
+            kept_context(tree, k, args[2], most)?
+        } else if let Term::Op(Op::Append(ki)) = &tree.node(k).term {
+            let (_, layout, ctx) = tree.kept_layout(*ki)?;
+            kept_stride(layout, ctx)?
+        } else {
+            (most, kept::DENSE)
+        };
+        return Some(KeptSpan {
+            rows,
+            queries: 1,
+            heads,
+            keys: tree.node(k).extents[1],
+            context,
+            kept,
+            slots: args[3],
+            positions: args[4],
+        });
+    }
+    let &[_, queries, heads, w] = &tree.node(q).shape[..] else {
+        return None;
+    };
+    if width.is_some_and(|want| w != want) {
+        return None;
+    }
+    let ext = tree.node(k).extents[1];
+    if ext.runtime() || tree.kept.run(ext.most()) < ext.most() {
+        return None;
+    }
+    Some(KeptSpan {
+        rows: seqs * queries,
+        queries,
+        heads,
+        keys: Extent::Fixed(most),
+        context: most,
+        kept: kept::DENSE,
+        slots: q,
+        positions: q,
+    })
+}
+
 pub(super) fn page_shift(kept: &'static dyn Layout) -> usize {
     if kept.name() == "ring" {
         RING_SHIFT

@@ -1,7 +1,7 @@
 //! Lowering and CUDA parity tests for `fast_group_index`.
 
 use tessera_attention as _;
-use tessera_cuda_rocm_attention as _;
+use tessera_cuda_attention as _;
 
 use std::collections::BTreeSet;
 use tessera_gpukit::backend::{Backend, picked};

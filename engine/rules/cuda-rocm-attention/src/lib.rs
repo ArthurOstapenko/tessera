@@ -1,6 +1,5 @@
 //! CUDA and ROCm attention kernels. Linking this crate registers them.
 
-mod attend;
 mod conv;
 mod decode;
 mod packed;

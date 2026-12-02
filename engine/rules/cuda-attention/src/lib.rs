@@ -112,7 +112,7 @@ impl AttendKind {
     }
 }
 
-pub(super) const LOCAL: &[(&str, &str)] = &[("mla_common.cuh", COMMON)];
+const LOCAL: &[(&str, &str)] = &[("mla_common.cuh", COMMON)];
 
 tessera_device::device_module!(mla_source = Cuda("mla.cu", KERNEL, LOCAL));
 tessera_device::device_module!(mla64_source = Cuda("mla64.cu", KERNEL64, LOCAL));
@@ -130,11 +130,11 @@ fn attend_entry(
     }
 }
 
-pub(super) fn plain_io(form: &dyn Stored) -> bool {
+fn plain_io(form: &dyn Stored) -> bool {
     matches!(form.name(), "f32" | "bf16")
 }
 
-pub(super) fn io_match(bf16: bool, form: &dyn Stored) -> bool {
+fn io_match(bf16: bool, form: &dyn Stored) -> bool {
     form.name() == if bf16 { "bf16" } else { "f32" }
 }
 

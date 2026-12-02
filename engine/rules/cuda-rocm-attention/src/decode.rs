@@ -639,7 +639,7 @@ fn build_decode_drafts(
     }
 }
 
-fn handled_by_fast_gqa(m: &RaggedMeta) -> bool {
+fn uses_fast_gqa(m: &RaggedMeta) -> bool {
     let gqa = m.heads / m.kv_heads;
     m.rel_win == 0
         && m.sink_mode <= 1
@@ -658,7 +658,7 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
     if rows_n == 0 || rows_n >= max_rows {
         return Some(Err(format!("rows {rows_n} outside 1..{max_rows}")));
     }
-    if cuda && handled_by_fast_gqa(&m) {
+    if cuda && uses_fast_gqa(&m) {
         return Some(Err("handled by fast_gqa_attend".into()));
     }
     let grp = grp_entry(&m).filter(|_| !cuda && rows_n > WARPS);
@@ -694,7 +694,7 @@ fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Strin
     if !tc_verify_ok(&m) {
         return Some(Err("requires D=128 fp8 with gqa <= 32".into()));
     }
-    if handled_by_fast_gqa(&m) {
+    if uses_fast_gqa(&m) {
         return Some(Err("handled by fast_gqa_attend".into()));
     }
     Some(Ok(build_decode_drafts(
