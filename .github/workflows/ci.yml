@@ -144,7 +144,16 @@ jobs:
         with:
           exclude: simcheck
           artifact-name: checks-stickler
-      # Fork PRs get a read-only token. pr-gate.sh then fails success.
+      # Fork PRs get a read-only token. ci-gate.yml reads this artifact.
+      - if: always() && steps.stickler.outputs.review != ''
+        env:
+          REVIEW: ${{ steps.stickler.outputs.review }}
+        run: printf '%s\n' "$REVIEW" > "$RUNNER_TEMP/review.txt"
+      - if: always() && steps.stickler.outputs.review != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: stickler-review
+          path: ${{ runner.temp }}/review.txt
       - if: always() && steps.stickler.outputs.review != ''
         continue-on-error: true
         env:
