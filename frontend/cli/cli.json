@@ -340,6 +340,20 @@
           "words": false,
           "commands": {}
         },
+        "embed": {
+          "flags": [
+            {
+              "flag": "--dimensions",
+              "takes": true
+            },
+            {
+              "flag": "--image",
+              "takes": true
+            }
+          ],
+          "words": true,
+          "commands": {}
+        },
         "image": {
           "flags": [
             {
@@ -360,20 +374,6 @@
             },
             {
               "flag": "-o",
-              "takes": true
-            }
-          ],
-          "words": true,
-          "commands": {}
-        },
-        "embed": {
-          "flags": [
-            {
-              "flag": "--dimensions",
-              "takes": true
-            },
-            {
-              "flag": "--image",
               "takes": true
             }
           ],

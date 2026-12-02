@@ -344,3 +344,15 @@ impl Offer for Torch {
         Some(self.path.display().to_string())
     }
 }
+
+fn open_torch(
+    path: &Path,
+    _: Option<&str>,
+    _: tessera_engine::Reads,
+) -> Option<Result<Box<dyn Offer>, Error>> {
+    let ext = path.extension().and_then(|e| e.to_str());
+    let is_pt = path.is_file() && matches!(ext, Some("pt" | "pth" | "bin"));
+    is_pt.then(|| Ok(Box::new(Torch::open(path)?) as Box<dyn Offer>))
+}
+
+crate::loader!(crate::SPECIFIC, open_torch);

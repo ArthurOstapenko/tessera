@@ -7,7 +7,6 @@ use crate::ranks::Links;
 use crate::start::Options;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
-use tessera_tokenize::hf::Hf;
 use tessera_bundle::{ChatConfig, Weights};
 use tessera_chat::Chat;
 use tessera_engine::kv::KvConfig;
@@ -17,11 +16,12 @@ use tessera_engine::{Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig,
 use tessera_engine::{Recipe, Settings, Steps};
 use tessera_tasks::api::{Score, Tune};
 use tessera_tasks::{Generate, Guides, Job, Queued, Steer, VisionTower};
+use tessera_tokenize::hf::Hf;
 
 /// Explicit sidecar vision checkpoint path.
 pub(super) const VISION_PATH: Flag = Flag::text("--vision-path", "<path>");
 
-pub static ENTRY: Entry = Entry {
+super::entry!(Entry {
     task: "generate",
     pick: Pick::Plain,
     flags: &[
@@ -33,7 +33,7 @@ pub static ENTRY: Entry = Entry {
         VISION_PATH,
     ],
     open,
-};
+});
 
 /// Whether KV store settings require the paged KV layout.
 pub(super) fn wants_paged(o: &Options, settings: &Settings) -> bool {
@@ -391,10 +391,15 @@ fn kv_agreed(
     engine: &mut Engine,
 ) -> Result<Option<KvConfig>, String> {
     // Kinds: 0 none, 1 store, 2 host pool.
-    let kind = cfg.as_ref().map_or(0, |c| 1 + u8::from(engine.pool_pages(c).is_some()));
+    let kind = cfg
+        .as_ref()
+        .map_or(0, |c| 1 + u8::from(engine.pool_pages(c).is_some()));
     let said = engine.exchange(&[kind, u8::from(!o.kv_stores.is_empty())]);
     let said = said.map_err(|e| e.to_string())?;
-    let kinds: Vec<u8> = said.iter().map(|m| m.first().copied().unwrap_or(0)).collect();
+    let kinds: Vec<u8> = said
+        .iter()
+        .map(|m| m.first().copied().unwrap_or(0))
+        .collect();
     if kinds.iter().all(|&k| k == kind) {
         return Ok(cfg);
     }
@@ -434,7 +439,9 @@ pub(super) fn check_lowering(
                         "offline lowering failed (phase=decode, rows=1, context=1): {e}"
                     ));
                 }
-                Err(e) => o.progress.note(&format!("warning: lowering report failed: {e}")),
+                Err(e) => o
+                    .progress
+                    .note(&format!("warning: lowering report failed: {e}")),
             }
             if o.explain_lowering
                 && let Some(rows) = extra_rows
@@ -457,7 +464,9 @@ pub(super) fn check_lowering(
                         "offline lowering failed (phase=prefill, rows={chunk}, context={chunk}): {e}"
                     ));
                 }
-                Err(e) => o.progress.note(&format!("warning: prefill lowering report failed: {e}")),
+                Err(e) => o
+                    .progress
+                    .note(&format!("warning: prefill lowering report failed: {e}")),
             }
             Ok(fell)
         })?;
@@ -571,7 +580,10 @@ pub(super) fn seated(
             }
             let guard = WakeGuard(wake.clone());
             let sent = Some(Box::new(move || guard.0.notify()) as Box<dyn Fn() + Send + Sync>);
-            (sent, Feed::with_wake(jobs, Box::new(Arrival::default()), wake))
+            (
+                sent,
+                Feed::with_wake(jobs, Box::new(Arrival::default()), wake),
+            )
         }
     };
     let queued = Arc::new(Queued {
@@ -657,7 +669,10 @@ impl Source<'_> {
         let seconds = start.elapsed().as_secs_f64();
         seat.loaded(engine.bytes(), seconds, engine.memory());
         let name = self.o.name.as_deref().unwrap_or("model");
-        p.note(&format!("{name} on {}: loaded in {seconds:.1} s", engine.device()));
+        p.note(&format!(
+            "{name} on {}: loaded in {seconds:.1} s",
+            engine.device()
+        ));
         Ok((engine, kv_on))
     }
 }
@@ -711,10 +726,7 @@ pub(super) fn repack_target(
 }
 
 /// Model config overrides with any `--vision-path` or `TESSERA_VISION_PATH`.
-pub(crate) fn config_with_vision(
-    o: &Options,
-    settings: &Settings,
-) -> tessera_bundle::Overrides {
+pub(crate) fn config_with_vision(o: &Options, settings: &Settings) -> tessera_bundle::Overrides {
     let mut config = o.config.clone();
     if let Some(path) = o
         .given

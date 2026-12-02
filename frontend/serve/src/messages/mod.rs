@@ -788,6 +788,8 @@ pub(crate) fn failed(message: &str) -> Response {
     Fail::internal(message).response()
 }
 
+crate::endpoint!("POST", "/v1/messages", "tessera:messages_requests_total", "Requests to /v1/messages." => |ctx| messages(ctx.slot, ctx.request));
+
 /// Handles `POST /v1/messages`.
 pub(crate) fn messages(slot: &Slot, request: &Request) -> Response {
     let Some(model) = slot.get() else {

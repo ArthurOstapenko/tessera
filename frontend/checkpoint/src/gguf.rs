@@ -523,3 +523,14 @@ impl Offer for Gguf {
         Some(self.path.display().to_string())
     }
 }
+
+fn open_gguf(
+    path: &Path,
+    _: Option<&str>,
+    _: tessera_engine::Reads,
+) -> Option<Result<Box<dyn Offer>, Error>> {
+    path.is_file()
+        .then(|| Ok(Box::new(Gguf::open(path)?) as Box<dyn Offer>))
+}
+
+crate::loader!(crate::FALLBACK, open_gguf);

@@ -193,3 +193,14 @@ pub(crate) fn open_local(dir: &Path, missing: &[&str], reads: Reads) -> Vec<(Str
         out
     })
 }
+
+fn open_exlr8(
+    path: &std::path::Path,
+    manifest: Option<&str>,
+    reads: tessera_engine::Reads,
+) -> crate::Opened {
+    (!path.is_file() && super::is_release(path))
+        .then(|| Ok(Box::new(super::open_with(path, manifest, reads)?) as Box<dyn crate::Offer>))
+}
+
+crate::loader!(crate::SPECIFIC, open_exlr8);

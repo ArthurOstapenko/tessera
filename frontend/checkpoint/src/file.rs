@@ -652,3 +652,19 @@ impl Offer for Shards {
         }
     }
 }
+
+fn open_file(path: &Path, _: Option<&str>, reads: Reads) -> Option<Result<Box<dyn Offer>, Error>> {
+    let is_st = path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("safetensors");
+    is_st.then(|| crate::quant::wrap_file(path, File::open_with(path, reads)?))
+}
+
+fn open_shards(
+    path: &Path,
+    _: Option<&str>,
+    reads: Reads,
+) -> Option<Result<Box<dyn Offer>, Error>> {
+    (!path.is_file()).then(|| crate::quant::wrap(path, Shards::open_with(path, reads)?))
+}
+
+crate::loader!(crate::SPECIFIC, open_file);
+crate::loader!(crate::FALLBACK, open_shards);

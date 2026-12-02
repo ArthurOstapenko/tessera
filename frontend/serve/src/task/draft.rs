@@ -21,7 +21,7 @@ use tessera_engine::{
 };
 use tessera_tasks::{Generate, Job, Steer};
 
-pub static ENTRY: Entry = Entry {
+super::entry!(Entry {
     task: "generate",
     pick: Pick::Given(&["--draft"]),
     flags: &[
@@ -32,7 +32,7 @@ pub static ENTRY: Entry = Entry {
         VISION_PATH,
     ],
     open,
-};
+});
 
 /// Picks the draft length from measured acceptance.
 pub(super) const ADAPTIVE: Flag = Flag::switch("--spec-adaptive");
@@ -104,6 +104,22 @@ pub(super) fn target_recipe(o: &Options, settings: &Settings, target: &Bundle) -
 /// A target's graph, weights and host PLE table.
 pub(super) type Parts<'a> = (&'a Graph, &'a Weights, Option<&'a PleConfig>);
 
+/// Streams `weights` into `target` using its per-weight shares.
+macro_rules! load_weights {
+    ($target:expr, $weights:expr, $progress:expr, $count:expr, $label:expr) => {{
+        let shares: Vec<_> = (0..$count).map(|at| $target.share(at)).collect();
+        $weights
+            .each_counted(
+                $progress,
+                $count,
+                |at| shares[at as usize],
+                |at, w| $target.load_weight(at, w),
+            )
+            .map_err(|e| format!("{}: {e}", $label))
+    }};
+}
+pub(super) use load_weights;
+
 /// Opens a target's graph under `recipe` and loads its weights.
 pub(super) fn open_engine(
     o: &Options,
@@ -125,11 +141,7 @@ pub(super) fn open_engine(
             }
             engine.set_ple(store);
         }
-        let shares: Vec<_> = (0..count).map(|at| engine.share(at)).collect();
-        let shares = |at: u32| shares[at as usize];
-        weights
-            .each_counted(progress, count, shares, |at, w| engine.load_weight(at, w))
-            .map_err(|e| format!("target weights: {e}"))?;
+        load_weights!(engine, weights, progress, count, "target weights")?;
         Ok(engine)
     })?;
     ready_ranks(o, &mut engine, &o.progress)?;
@@ -148,7 +160,11 @@ pub(super) struct Begin<'a> {
 }
 
 /// Refuses `--guided` where guides cannot run, then joins the ranks.
-pub(super) fn begin<'a>(load: &'a Load, settings: &Settings, batched: bool) -> Result<Begin<'a>, String> {
+pub(super) fn begin<'a>(
+    load: &'a Load,
+    settings: &Settings,
+    batched: bool,
+) -> Result<Begin<'a>, String> {
     let mode = match (batched, load.options.ranks.alone()) {
         (true, _) => Some("batched speculative decoding"),
         (false, false) => Some("speculative decoding over ranks"),
@@ -298,29 +314,50 @@ pub(super) fn open_drafter(
         })?;
         drafter.set_causal(pair.causal);
         let count = drafter.weight_count();
-        let shares: Vec<_> = (0..count).map(|at| drafter.share(at)).collect();
-        let take = |at, w: &_| drafter.load_weight(at, w);
-        pair.weights
-            .each_counted(progress, count, |at| shares[at as usize], take)
-            .map_err(|e| format!("DFlash drafter weights: {e}"))?;
+        load_weights!(
+            drafter,
+            pair.weights,
+            progress,
+            count,
+            "DFlash drafter weights"
+        )?;
         Ok(drafter)
     })
 }
 
 /// Drives a single-slot speculative decoder loop.
 pub(super) trait SpecRun {
-    fn generate(&mut self, request: Request, sink: &mut Sink) -> Result<SpecStats, tessera_engine::Error>;
+    fn generate(
+        &mut self,
+        request: Request,
+        sink: &mut Sink,
+    ) -> Result<SpecStats, tessera_engine::Error>;
     fn settle(&mut self) -> Result<(), tessera_engine::Error>;
+    fn follow(&mut self) -> Result<(), tessera_engine::Error>;
 }
 
-impl SpecRun for Speculate<'_> {
-    fn generate(&mut self, request: Request, sink: &mut Sink) -> Result<SpecStats, tessera_engine::Error> {
-        self.generate(request, sink)
-    }
-    fn settle(&mut self) -> Result<(), tessera_engine::Error> {
-        self.settle()
-    }
+macro_rules! impl_spec_run {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl $crate::task::draft::SpecRun for $ty {
+            fn generate(
+                &mut self,
+                request: tessera_engine::Request,
+                sink: &mut tessera_engine::Sink,
+            ) -> Result<tessera_engine::SpecStats, tessera_engine::Error> {
+                self.generate(request, sink)
+            }
+            fn settle(&mut self) -> Result<(), tessera_engine::Error> {
+                self.settle()
+            }
+            fn follow(&mut self) -> Result<(), tessera_engine::Error> {
+                self.follow()
+            }
+        }
+    )+};
 }
+pub(super) use impl_spec_run;
+
+impl_spec_run!(Speculate<'_>);
 
 /// Drives a continuous-batching speculative decoder loop.
 pub(crate) trait SpecBatch {
@@ -330,20 +367,27 @@ pub(crate) trait SpecBatch {
     fn follow(&mut self) -> Result<(), tessera_engine::Error>;
 }
 
-impl SpecBatch for BatchDFlash<'_> {
-    fn busy(&self) -> bool {
-        self.busy()
-    }
-    fn submit(&mut self, request: Request, sink: Sink) {
-        self.submit(request, sink);
-    }
-    fn step(&mut self) -> Result<bool, tessera_engine::Error> {
-        self.step()
-    }
-    fn follow(&mut self) -> Result<(), tessera_engine::Error> {
-        self.follow()
-    }
+macro_rules! impl_spec_batch {
+    ($ty:ty) => {
+        impl $crate::task::draft::SpecBatch for $ty {
+            fn busy(&self) -> bool {
+                self.busy()
+            }
+            fn submit(&mut self, request: tessera_engine::Request, sink: tessera_engine::Sink) {
+                self.submit(request, sink);
+            }
+            fn step(&mut self) -> Result<bool, tessera_engine::Error> {
+                self.step()
+            }
+            fn follow(&mut self) -> Result<(), tessera_engine::Error> {
+                self.follow()
+            }
+        }
+    };
 }
+pub(super) use impl_spec_batch;
+
+impl_spec_batch!(BatchDFlash<'_>);
 
 /// Runs rank 0's job loop or follower loop on `batch`.
 pub(crate) fn drive_batch(
@@ -505,7 +549,14 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     )?;
     warm_drafter(o, &engine, &mut drafter)?;
     let batched = o.slots > 1;
-    let served = serving(load, b.mode, &mut engine, (target, &recipe), &settings, batched)?;
+    let served = serving(
+        load,
+        b.mode,
+        &mut engine,
+        (target, &recipe),
+        &settings,
+        batched,
+    )?;
     let auto = auto_batch_adaptive(
         o.slots,
         load.given("--spec-len").is_some(),
@@ -521,15 +572,12 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     if batched {
         return serve_batch(load, &mut engine, &mut drafter, served, sl, kv_on);
     }
-    let mut spec = Speculate::new(&mut engine, &mut drafter).map_err(|e| e.to_string())?;
+    let mut spec = Speculate::new(&mut engine, &mut drafter)
+        .map_err(|e| e.to_string())?
+        .with_spec_len(sl);
     if let Some(rows) = o.max_batch_rows {
         spec = spec.with_prefill_chunk(rows);
     }
-    if o.ranks.follows() {
-        load.ready();
-        return spec.follow().map_err(|e| e.to_string());
-    }
-    let mut spec = spec.with_spec_len(sl);
     serve(load, &settings, served, "dflash", &mut spec)?;
     let _ = engine.dismiss();
     Ok(())
@@ -543,6 +591,10 @@ pub(super) fn serve(
     label: &str,
     spec: &mut impl SpecRun,
 ) -> Result<(), String> {
+    if load.options.ranks.follows() {
+        load.ready();
+        return spec.follow().map_err(|e| e.to_string());
+    }
     serve_tuned(settings, &mut served.queue(load), None, label, spec)?;
     Ok(())
 }
@@ -568,7 +620,9 @@ pub(super) fn serve_tuned(
         }
         for (request, mut sink) in started {
             let t0 = Instant::now();
-            let stats = spec.generate(request, &mut sink).map_err(|e| e.to_string())?;
+            let stats = spec
+                .generate(request, &mut sink)
+                .map_err(|e| e.to_string())?;
             if settings.profile.is_some() && stats.steps > 0 {
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
                 eprintln!(

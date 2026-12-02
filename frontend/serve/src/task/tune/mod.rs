@@ -27,6 +27,8 @@ fn measure(m: &Model, tune: &dyn Tune, body: &[u8]) -> Result<Value, String> {
     tune.measure(body, m.tokens.as_ref(), generator)
 }
 
+crate::endpoint!(prefix "/tune/" => |ctx| Some(route(ctx.slot, &ctx.request.method, &ctx.request.path, &ctx.request.body)));
+
 /// Answers `path` with the model's tuner, or 404 without `--tune`.
 pub(crate) fn route(slot: &Slot, method: &str, path: &str, body: &[u8]) -> crate::http::Response {
     reply(slot, |m| {

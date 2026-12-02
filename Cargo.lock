@@ -1891,6 +1891,7 @@ name = "tessera-chat"
 version = "0.1.0"
 dependencies = [
  "fancy-regex",
+ "include_dir",
  "jiff",
  "minijinja",
  "minijinja-contrib",
@@ -1903,6 +1904,7 @@ name = "tessera-checkpoint"
 version = "0.1.0"
 dependencies = [
  "ring",
+ "scattered-collect",
  "serde",
  "serde_json",
  "tessera-engine",
@@ -1935,6 +1937,8 @@ dependencies = [
 name = "tessera-command"
 version = "0.1.0"
 dependencies = [
+ "include_dir",
+ "scattered-collect",
  "serde_json",
  "tessera-bundle",
  "tessera-chat",
@@ -2710,6 +2714,7 @@ name = "tessera-serve"
 version = "0.1.0"
 dependencies = [
  "httparse",
+ "scattered-collect",
  "serde",
  "serde_json",
  "tessera-bundle",
@@ -2786,6 +2791,7 @@ name = "tessera-tasks"
 version = "0.1.0"
 dependencies = [
  "image",
+ "scattered-collect",
  "serde_json",
  "tessera-bundle",
  "tessera-chat",
