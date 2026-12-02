@@ -158,7 +158,41 @@ fn cuda_epi_gpu_parity() {
     check(16, 1024, 768, None, false, (true, false), big);
     check(32, 1024, 768, sig, true, (true, true), big);
     check(48, 768, 1024, None, false, (false, true), None);
+    check(48, 1024, 768, None, false, (true, true), big);
     check(96, 1280, 773, None, false, (true, false), big);
+    check(160, 1040, 773, None, false, (true, true), big);
+    check(192, 1040, 773, sig, true, (true, true), big);
+    check(208, 1280, 1024, None, false, (true, true), big);
     check(320, 2048, 513, sig, true, (true, false), big);
     check(512, 1408, 2048, None, false, (true, true), big);
+
+    // Multi-strip serpentine swizzle parity for M-strip and N-strip.
+    let sp = Pins::default()
+        .pin("w", BF16_FORM)
+        .site(Site::Matmul, BF16_FORM)
+        .outputs(BF16_FORM);
+    let sdev = Device::default().on(plat).pinned(sp);
+    for (k, n, m) in [(6144usize, 1152usize, 1157usize), (6144, 1168, 1152)] {
+        let g = with_bf16_x(gated_graph(k as u64, n as u64, None, false));
+        let plan = lower(&g, 0, &[(Rows, m as u64)], &sdev).unwrap();
+        assert_eq!(plan.steps[0].kernel.source().entry(), big.unwrap());
+        let wr = BF16_FORM.pack(&(0..n * k).map(|_| rng.draw() * 0.25).collect::<Vec<_>>());
+        let (wu, (xr, xg)) = (BF16_FORM.unpack_all(&wr), x_pair(m, k, true, &mut rng));
+        let mut exe = open(plan, &set).unwrap();
+        exe.load_weight(0, &Weight::Packed(BF16_FORM, wr)).unwrap();
+        let got = exe.run(&[xg.view()]).unwrap();
+        let (xu, gv) = (xr.floats().unwrap(), got[0].floats().unwrap());
+        let (mut gs, mut ws) = (Vec::new(), Vec::new());
+        for (by, bx) in
+            (0..m.div_ceil(128)).flat_map(|by| (0..n.div_ceil(128)).map(move |bx| (by, bx)))
+        {
+            let (r, c) = ((by * 128 + 37).min(m - 1), (bx * 128 + 53).min(n - 1));
+            gs.push(gv[r * n + c]);
+            ws.push((0..k).map(|t| xu[r * k + t] * wu[c * k + t]).sum::<f32>());
+        }
+        assert!(
+            cosine_f32(&gs, &BF16_FORM.roundtrip(&ws)) > 0.9999,
+            "{k}x{n}x{m}"
+        );
+    }
 }
