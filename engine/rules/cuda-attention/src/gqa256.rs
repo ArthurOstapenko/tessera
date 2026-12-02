@@ -15,7 +15,7 @@ use tessera_lower::{
 const GQA256_WIDTH: usize = 256;
 const GQA256_STRIDE: usize = GQA256_WIDTH + 4;
 const GQA256_SMEM: usize = 22_016;
-const GQA256_FP8_SMEM: usize = 28_896;
+const GQA256_FP8_SMEM: usize = 27_952;
 const GQA256_F32_FP8_SMEM: usize = 8_208;
 const GQA256_F32_SMEM: usize = 16_400;
 const GQA256_THREADS: usize = 256;
