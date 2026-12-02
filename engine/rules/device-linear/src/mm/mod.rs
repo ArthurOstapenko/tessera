@@ -2,7 +2,7 @@
 
 use crate::epi::{has_bias2, has_other, r64_ks};
 use crate::{Backend, f32_only, io_defs, needs};
-use tessera_device::epilogue::{self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH};
+use tessera_device::epilogue::{self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD};
 use tessera_linear::io::{
     RocmSource, epi_accepts, pick_divisor, push_epi_reads, weight_x_accepts, x_accepts,
 };
@@ -126,10 +126,27 @@ impl MmKind {
             )
     }
 
-    fn source(self, blk: Option<u32>, io: [bool; 3], dbuf: bool) -> tessera_lower::Source {
-        let [xb, yb, ob] = io;
+    fn source(
+        self,
+        blk: Option<u32>,
+        [xb, yb, ob]: [bool; 3],
+        dbuf: bool,
+        mode: u32,
+    ) -> tessera_lower::Source {
         if self.in_bf16_mm() {
-            return bf16_source_with(self.entry(), io_defs(None, xb, yb, ob));
+            let mut defs = io_defs(None, xb, yb, ob);
+            let entry = if epilogue::code(mode) == EPI_ROW_SCALE_ADD {
+                defs.push(("MM_ROW_SCALE_ADD", 1));
+                match self {
+                    MmKind::Bf16Tall => "tessera_mm_bf64_rsa",
+                    MmKind::Bf16Wide => "tessera_mm_bf128_rsa",
+                    MmKind::Bf16Big => "tessera_mm_bf128x128_rsa",
+                    _ => unreachable!("row-scale entry"),
+                }
+            } else {
+                self.entry()
+            };
+            return bf16_source_with(entry, defs);
         }
         let Some(def) = mm_blk_def(self) else {
             return int4_source_with(self.entry(), io_defs(None, xb, yb, ob));
@@ -196,11 +213,7 @@ impl MmKind {
         use MmKind::*;
         match self {
             Bf16 => (
-                if k.is_multiple_of(256) {
-                    n / 16
-                } else {
-                    n / 32
-                },
+                n / if k.is_multiple_of(256) { 16 } else { 32 },
                 m.div_ceil(16),
             ),
             Bf16Split => (n.div_ceil(16), m.div_ceil(16)),
@@ -209,7 +222,7 @@ impl MmKind {
             Mxfp8WideSplit | Int4WideSplit => ((n / 16) * ks, m.div_ceil(16)),
             Mxfp8Mid => (n / 16, m.div_ceil(32)),
             Mxfp8MidSplit => ((n / 16) * ks, m.div_ceil(32)),
-            Bf16Wide => (n.div_ceil(128), m.div_ceil(64)),
+            Bf16Wide | Int4Tall => (n.div_ceil(128), m.div_ceil(64)),
             Bf16Big => (n.div_ceil(128), m.div_ceil(128)),
             Bf16Tall | Mxfp8Tall | Mxfp8TallDbuf => (n.div_ceil(64), m.div_ceil(64)),
             Bf16TallSplit | Mxfp8TallSplit | Mxfp8TallDbufSplit => {
@@ -217,7 +230,6 @@ impl MmKind {
             }
             Mxfp8 | Int4 => (n / 16, 1),
             Mxfp8Split | Int4Split => ((n / 16) * ks, 1),
-            Int4Tall => (n.div_ceil(128), m.div_ceil(64)),
             Int4TallSplit => (n.div_ceil(128) * ks, m.div_ceil(64)),
             F32Narrow => {
                 if m <= 32 {
@@ -310,6 +322,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
         self.min_blocks,
         [self.x_bf16, self.y_bf16, self.o_bf16],
         self.k.is_multiple_of(512),
+        self.mode,
     ),
     launches = mm_launches,
     shape = Shape::grid(self.kind.grid(self.m, self.n, self.k, self.ks), self.kind.threads()),
@@ -361,18 +374,14 @@ fn mm_needs(k: &FastMm) -> Needs {
 }
 
 fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
-    let (across, down) = k.kind.grid(k.m, k.n, k.k, k.ks);
-    let groups = across * down;
-    let threads = k.kind.threads();
-    let x_elem = if k.x_bf16 { 2 } else { 4 };
-    let y_elem = if k.y_bf16 { 2 } else { 4 };
+    let ((across, down), threads) = (k.kind.grid(k.m, k.n, k.k, k.ks), k.kind.threads());
+    let (x_elem, y_elem) = (if k.x_bf16 { 2 } else { 4 }, if k.y_bf16 { 2 } else { 4 });
     let passes = if k.x_bf16 { 1 } else { 2 };
     let mut reads = vec![k.form.bytes(k.n * k.k) as f64, (x_elem * k.m * k.k) as f64];
     push_epi_reads(&mut reads, k.mode, k.o_bf16, k.m, k.n);
-    let fused_sk = k.kind.is_fused_split();
-    let out_mult = if fused_sk { 1 } else { k.ks };
+    let out_mult = if k.kind.is_fused_split() { 1 } else { k.ks };
     let mut load = Load {
-        threads: groups * threads,
+        threads: across * down * threads,
         group: threads,
         trips: k.k as f64 / (k.kind.step() * k.ks as f64),
         reads,
@@ -383,67 +392,40 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     use MmKind::*;
     let t = &mut load.trip;
     t.fresh = 1.0;
+    let set = |t: &mut tessera_lower::Ops, f: usize, ld: f64| {
+        (t.bf16_flops, t.loads, t.width) = (f as f64, ld, 16.0);
+    };
     match k.kind {
-        Bf16 => {
-            (t.bf16_flops, t.loads, t.width) = ((passes * 2 * 16 * 32 * 64 / 128) as f64, 4.0, 16.0)
-        }
-        Bf16Split | Bf16SplitK => {
-            (t.bf16_flops, t.loads, t.width) =
-                ((passes * 2 * 16 * 16 * 128 / 128) as f64, 6.0, 16.0)
-        }
-        Bf16Big => {
-            (t.bf16_flops, t.loads, t.width) = ((2 * 128 * 128 * 32 / 256) as f64, 4.0, 16.0)
-        }
+        Bf16 => set(t, passes * 512, 4.0),
+        Bf16Split | Bf16SplitK => set(t, passes * 512, 6.0),
+        Bf16Big => set(t, 4096, 4.0),
         Bf16Wide | Bf16Tall | Bf16TallSplit if k.kind == Bf16Wide || k.m > 64 => {
-            let bn = if k.kind == Bf16Wide { 128 } else { 64 };
-            (t.bf16_flops, t.loads, t.width) = ((2 * 64 * bn * 64 / 256) as f64, 6.0, 16.0);
+            set(t, 32 * if k.kind == Bf16Wide { 128 } else { 64 }, 6.0);
         }
         Bf16Wide | Bf16Tall | Bf16TallSplit => {}
         Mxfp8 | Mxfp8Split | Mxfp8Wide | Mxfp8WideSplit | Mxfp8Mid | Mxfp8MidSplit => {
             mx8::mxfp8_small_load(&mut load, k.kind, k.ks, k.m, k.n, k.x_bf16);
         }
         Mxfp8Tall | Mxfp8TallSplit => {
-            (t.held, t.bf16_flops, t.loads, t.width, t.float, t.e4m3) = (
-                80.0,
-                (2 * 64 * 64 * 256 / 256) as f64,
-                20.25,
-                16.0,
-                128.0,
-                256.0,
-            );
+            (t.held, t.bf16_flops, t.loads, t.width, t.float, t.e4m3) =
+                (80.0, 8192.0, 20.25, 16.0, 128.0, 256.0);
         }
         Mxfp8TallDbuf | Mxfp8TallDbufSplit => {
-            (t.held, t.bf16_flops, t.loads, t.width, t.e4m3) =
-                (80.0, (2 * 64 * 64 * 256 / 256) as f64, 20.25, 16.0, 128.0);
+            (t.held, t.bf16_flops, t.loads, t.width, t.e4m3) = (80.0, 8192.0, 20.25, 16.0, 128.0);
         }
-        Int4 | Int4Split => {
-            (t.bf16_flops, t.loads, t.width) = ((2 * 2 * 8 * 16 * 256 / 128) as f64, 9.0, 16.0)
-        }
-        Int4Wide | Int4WideSplit => {
-            (t.bf16_flops, t.loads, t.width) = ((2 * 2 * 16 * 16 * 256 / 128) as f64, 9.0, 16.0)
-        }
-        Int4Tall | Int4TallSplit => {
-            (t.bf16_flops, t.loads, t.width) = ((2 * 128 * 64 * 256 / 256) as f64, 20.5, 16.0)
-        }
+        Int4 | Int4Split => set(t, 1024, 9.0),
+        Int4Wide | Int4WideSplit => set(t, 2048, 9.0),
+        Int4Tall | Int4TallSplit => set(t, 16384, 20.5),
         F32Narrow => (t.loads, t.width, t.float) = ((1 + k.n) as f64, 16.0, (4 * k.n) as f64),
     }
     Some(load)
 }
 
 fn mm_launches(k: &FastMm, step: &Step) -> Vec<Launch> {
-    let shape = k.shape().expect("a grid");
-    let other = if has_other(k.mode) {
-        step.read(2)
-    } else {
-        step.read(0)
-    };
-    let mut args = vec![step.read(0), step.read(1), other];
+    let pick = |ok, i| step.read(if ok { i } else { 0 });
+    let mut args = vec![step.read(0), step.read(1), pick(has_other(k.mode), 2)];
     if k.kind.takes_bias2() {
-        args.push(if has_bias2(k.mode) {
-            step.read(3)
-        } else {
-            step.read(0)
-        });
+        args.push(pick(has_bias2(k.mode), 3));
     }
     args.extend([
         step.out(),
@@ -458,7 +440,10 @@ fn mm_launches(k: &FastMm, step: &Step) -> Vec<Launch> {
     if k.kind.is_fused_split() {
         args.extend([step.out_at(1), step.out_at(2)]);
     }
-    vec![Launch { args, shape }]
+    vec![Launch {
+        args,
+        shape: k.shape().expect("a grid"),
+    }]
 }
 
 pub(super) struct MmSite {
@@ -576,14 +561,13 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 && k.is_multiple_of(128)
                 && (!n.is_multiple_of(32) || (n / 32) * m.div_ceil(16) < split_groups) =>
         {
-            let target = bf16_tune.target_groups();
             let chunks = if n.is_multiple_of(16) {
                 k / 128
             } else {
                 k / 256
             };
-            let set = fit_splits(Bf16SkTune::of(&tree.knobs).splits(), chunks);
-            let ks = set.unwrap_or_else(|| bf16_ks(m, n, k, target));
+            let ks = fit_splits(Bf16SkTune::of(&tree.knobs).splits(), chunks)
+                .unwrap_or_else(|| bf16_ks(m, n, k, bf16_tune.target_groups()));
             (
                 if ks > 1 {
                     MmKind::Bf16SplitK
@@ -603,39 +587,38 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         }
         "bf16" if k.is_multiple_of(16) => {
             let steps = k.div_ceil(32);
-            let set = fit_splits(Bf16SkTune::of(&tree.knobs).splits(), steps);
-            let ks = set.unwrap_or_else(|| r64_ks(m, n, steps));
-            if ks > 1 {
-                (MmKind::Bf16TallSplit, ks)
-            } else if x_bf16
+            let ks = fit_splits(Bf16SkTune::of(&tree.knobs).splits(), steps)
+                .unwrap_or_else(|| r64_ks(m, n, steps));
+            let big = x_bf16
                 && n.is_multiple_of(16)
                 && m >= 256
                 && n >= 256
-                && m.div_ceil(128) * n.div_ceil(128) >= 48
-            {
-                (MmKind::Bf16Big, 1)
-            } else {
-                (MmKind::Bf16Tall, 1)
-            }
+                && m.div_ceil(128) * n.div_ceil(128) >= 48;
+            (
+                if ks > 1 {
+                    MmKind::Bf16TallSplit
+                } else if big {
+                    MmKind::Bf16Big
+                } else {
+                    MmKind::Bf16Tall
+                },
+                ks,
+            )
         }
-        "bf16" => {
-            return Some(Err(format!("k={k} is not a multiple of 16 for bf16")));
-        }
+        "bf16" => return Some(Err(format!("k={k} is not a multiple of 16 for bf16"))),
         "mxfp8" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let set = fit_splits(Mxfp8SkTune::of(&tree.knobs).splits(), k / 256);
             let mx_tune = Mxfp8Tune::of(&tree.knobs);
-            let wide_rows = mx_tune.wide_rows();
-            let tall_rows = mx_tune.tall_rows();
-            if m <= tall_rows {
-                let tier = if m <= wide_rows {
+            if m <= mx_tune.tall_rows() {
+                let tier = if m <= mx_tune.wide_rows() {
                     0u8
                 } else if m <= 16 {
-                    1u8
+                    1
                 } else {
-                    2u8
+                    2
                 };
-                let target = mx_tune.target_groups();
-                let ks = set.unwrap_or_else(|| mx8::mxfp8_ks(n, k, tier > 0, target));
+                let ks =
+                    set.unwrap_or_else(|| mx8::mxfp8_ks(n, k, tier > 0, mx_tune.target_groups()));
                 let kind = match (tier, ks > 1) {
                     (0, true) => MmKind::Mxfp8Split,
                     (0, false) => MmKind::Mxfp8,
@@ -646,8 +629,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 };
                 (kind, ks)
             } else {
-                let min_g = mx_tune.tall_min_groups();
-                let target = mx_tune.tall_target_groups();
+                let (min_g, target) = (mx_tune.tall_min_groups(), mx_tune.tall_target_groups());
                 let ks = set.unwrap_or_else(|| mx8::mxfp8_tile_ks(m, n, k, 64, min_g, 64, target));
                 (
                     if ks > 1 {
@@ -662,9 +644,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         "mxfp8" if !n.is_multiple_of(16) => {
             return Some(Err(format!("n={n} is not a multiple of 16 for mxfp8")));
         }
-        "mxfp8" => {
-            return Some(Err(format!("k={k} is not a multiple of 256 for mxfp8")));
-        }
+        "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 256 for mxfp8"))),
         "int4_g32" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let chunks = k / 256;
             let set = fit_splits(Int4SkTune::of(&tree.knobs).splits(), chunks);
@@ -672,14 +652,12 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 let nb = n / 16;
                 let ks = set.unwrap_or_else(|| {
                     if chunks <= 1 || nb >= 112 {
-                        1
-                    } else {
-                        let cap = if nb >= 32 { 6 } else { 12 }.min(chunks);
-                        pick_divisor(chunks, 320usize.div_ceil(nb).clamp(1, cap), cap)
+                        return 1;
                     }
+                    let cap = if nb >= 32 { 6 } else { 12 }.min(chunks);
+                    pick_divisor(chunks, 320usize.div_ceil(nb).clamp(1, cap), cap)
                 });
-                let wide = m > 8;
-                let kind = match (wide, ks > 1) {
+                let kind = match (m > 8, ks > 1) {
                     (false, true) => MmKind::Int4Split,
                     (false, false) => MmKind::Int4,
                     (true, true) => MmKind::Int4WideSplit,
@@ -690,25 +668,25 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 let base = n.div_ceil(128) * m.div_ceil(64);
                 let ks = set.unwrap_or_else(|| {
                     if chunks <= 1 || base >= 96 {
-                        1
-                    } else {
-                        let cap = if base >= 48 { 4 } else { 12 }.min(chunks);
-                        pick_divisor(chunks, 144usize.div_ceil(base).clamp(1, cap), cap)
+                        return 1;
                     }
+                    let cap = if base >= 48 { 4 } else { 12 }.min(chunks);
+                    pick_divisor(chunks, 144usize.div_ceil(base).clamp(1, cap), cap)
                 });
-                if ks > 1 {
-                    (MmKind::Int4TallSplit, ks)
-                } else {
-                    (MmKind::Int4Tall, 1)
-                }
+                (
+                    if ks > 1 {
+                        MmKind::Int4TallSplit
+                    } else {
+                        MmKind::Int4Tall
+                    },
+                    ks,
+                )
             }
         }
         "int4_g32" if !n.is_multiple_of(16) => {
             return Some(Err(format!("n={n} is not a multiple of 16 for int4_g32")));
         }
-        "int4_g32" => {
-            return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32")));
-        }
+        "int4_g32" => return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32"))),
         "f32" if n <= 16 && k.is_multiple_of(4) && k >= 256 => (MmKind::F32Narrow, 1),
         "f32" if n <= 128 => return None,
         other => {
@@ -746,19 +724,18 @@ pub(super) fn mm_site_mx8(tree: &Tree, mat: T) -> Option<MmSite> {
 
 pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     use MmKind::*;
-    let (mut site, epi) = match_cuda_site(tree, at, mm_site)?;
+    let (mut site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, mm_site)?;
     let code = epilogue::code(epi.mode);
-    if matches!(
+    if (matches!(
         site.kind,
         Mxfp8 | Mxfp8Split | Mxfp8Wide | Mxfp8WideSplit | Mxfp8Mid | Mxfp8MidSplit
-    ) && (matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD) || has_bias2(epi.mode))
+    ) && (matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD) || has_bias2(epi.mode)))
+        || (code == EPI_ROW_SCALE_ADD && site.form.name() != "bf16")
     {
         return None;
     }
     if !site.kind.is_split() && !site.kind.takes_bias2() && has_bias2(epi.mode) {
-        if site.form.name() != "bf16" {
-            return None;
-        }
+        (site.form.name() == "bf16").then_some(())?;
         let steps = site.k.div_ceil(32);
         let ks = fit_splits(Bf16SkTune::of(&tree.knobs).splits(), steps)
             .unwrap_or_else(|| r64_ks(site.m, site.n, steps));
@@ -779,21 +756,19 @@ fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
     {
         return None;
     }
-    site.kind = MmKind::Bf16Wide;
-    site.ks = 1;
-    site.min_blocks = None;
+    (site.kind, site.ks, site.min_blocks) = (MmKind::Bf16Wide, 1, None);
     Some(site)
 }
 
 pub(crate) fn propose_mm_bf128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, epi) = match_cuda_site(tree, at, bf128_site)?;
+    let (site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, bf128_site)?;
     Some(site.draft(epi))
 }
 
 fn propose_mm_r64_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (mut site, epi) = match_cuda_site(tree, at, mm_site)?;
+    let (mut site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, mm_site)?;
     site.kind = site.kind.fallback_r64()?;
-    if !site.kind.is_split() && !site.kind.takes_bias2() && has_bias2(epi.mode) {
+    if has_bias2(epi.mode) && (!site.kind.takes_bias2() || site.form.name() != "bf16") {
         return None;
     }
     Some(site.draft(epi))

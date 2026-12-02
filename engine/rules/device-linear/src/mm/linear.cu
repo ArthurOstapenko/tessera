@@ -530,7 +530,12 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const mma::x_t* x, const u8*
 }
 
 // Sums split-K partials in order and applies matmul epilogue.
-extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
+extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void
+#if defined(MM_ROW_SCALE_ADD)
+tessera_mm_reduce_rsa(
+#else
+tessera_mm_reduce(
+#endif
     const float* part, const mma::o_t* other, const u8* bias_p, mma::y_t* out, u32 m,
     u32 n, u32 ks, u32 mode) {
     u64 idx = u64(blockIdx.x) * 256u + threadIdx.x;
@@ -540,7 +545,11 @@ extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
     for (u32 p = 0u; p < ks; p++) {
         v += part[u64(p) * mn + idx];
     }
+#if defined(MM_ROW_SCALE_ADD)
+    mma::store_y(out, idx, v * matmul::load_b1(bias_p, u32(idx / n), epi::bias_bf16(mode)) + mma::load_o(other, idx));
+#else
     mma::store_y(out, idx, matmul::epilogue(v, other, idx, u32(idx % n), mode, bias_p));
+#endif
 }
 
 #define FG_MX_R_DEF(NAME, TH, BLK, SMEM, RUN)                                                \

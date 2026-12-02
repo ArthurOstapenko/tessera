@@ -119,12 +119,19 @@ static __device__ __forceinline__ void bf_drain_out(
         float vals[4] = {v.x, v.y, v.z, v.w};
         u64 off = u64(SPLIT ? (p * m + row) : row) * n + col;
         if (vec4 && col + 3u < n) {
+#if defined(MM_ROW_SCALE_ADD)
+            if (!SPLIT) {
+                float s = matmul::load_b1(bias_p, row, epi::bias_bf16(mode)), o[4]; mma::load_o4(other + off, o);
+                for (u32 j = 0u; j < 4u; j++) vals[j] = vals[j] * s + o[j];
+            }
+#else
             if (!SPLIT && mode != 0u) {
                 u32 code = epi::code(mode); float b[4] = {0, 0, 0, 0};
                 if (code == EPI_BIAS_ADD) matmul::load_b4(bias_p, col, epi::bias_bf16(mode), b);
                 else if (epi::per_col(code)) mma::load_o4(other + col, b);
                 matmul::apply_epi4(other, off, b, vals, mode);
             }
+#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #if defined(Y_BF16)
             u32 lo = mma::f32x2_to_bf16x2(vals[0], vals[1]), hi = mma::f32x2_to_bf16x2(vals[2], vals[3]);
@@ -136,9 +143,14 @@ static __device__ __forceinline__ void bf_drain_out(
             mma::store_y4(out + off, make_float4(vals[0], vals[1], vals[2], vals[3]));
 #endif
         } else {
+#if defined(MM_ROW_SCALE_ADD)
+            float s = SPLIT ? 1.0f : matmul::load_b1(bias_p, row, epi::bias_bf16(mode));
+            for (u32 j = 0u; j < 4u; j++) if (col + j < n) mma::store_y(out, off + j, SPLIT ? vals[j] : (vals[j] * s + mma::load_o(other, off + j)));
+#else
 #pragma unroll
             for (u32 j = 0u; j < 4u; j++) if (col + j < n)
                 mma::store_y(out, off + j, SPLIT ? vals[j] : matmul::epilogue(vals[j], other, off + j, col + j, mode, bias_p));
+#endif
         }
     }
 }
@@ -276,6 +288,12 @@ static __device__ __forceinline__ void fg_bf16_128x128(
     }
 }
 
+#if defined(MM_ROW_SCALE_ADD)
+// BF16 Tensor-Core matmuls with row-scaled residual add.
+extern "C" __global__ __launch_bounds__(256, MM_BF128X128_BLK) void tessera_mm_bf128x128_rsa(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf128x128_smem sm; fg_bf16_128x128(x, w, o, b, y, m, n, k, md, sm); }
+extern "C" __global__ __launch_bounds__(256, MM_BF128_BLK) void tessera_mm_bf128_rsa(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf_smem<128u> sm; fg_bf16_tile<128u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
+extern "C" __global__ __launch_bounds__(256, MM_BF64_BLK) void tessera_mm_bf64_rsa(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf_smem<64u> sm; fg_bf16_tile<64u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
+#else
 // 3-stage pipelined native BF16 Tensor-Core matmul, 128x128 per block.
 extern "C" __global__ __launch_bounds__(256, MM_BF128X128_BLK) void tessera_mm_bf128x128(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf128x128_smem sm; fg_bf16_128x128(x, w, o, b, y, m, n, k, md, sm); }
 // Pipelined native BF16 Tensor-Core matmul, 64x128 per block.
@@ -284,5 +302,6 @@ extern "C" __global__ __launch_bounds__(256, MM_BF128_BLK) void tessera_mm_bf128
 extern "C" __global__ __launch_bounds__(256, MM_BF64_BLK) void tessera_mm_bf64(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf_smem<64u> sm; fg_bf16_tile<64u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
 // Split-K pipelined native BF16 Tensor-Core matmul, 64x64 per block.
 extern "C" __global__ __launch_bounds__(256, MM_BF64_SK_BLK) void tessera_mm_bf64_sk(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md, u32 ks) { __shared__ bf_smem<64u> sm; fg_bf16_tile<64u, true>(x, w, o, b, y, m, n, k, md, ks, sm); }
+#endif
 
 #endif
