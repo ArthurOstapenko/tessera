@@ -9,7 +9,7 @@ use crate::{Error, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{
-    DimExpr, DimName, Graph, Mask, NodeId, Op, Outer, Parts, Placement, Select, Stage, View,
+    DType, DimExpr, DimName, Graph, Mask, NodeId, Op, Outer, Parts, Placement, Select, Stage, View,
 };
 use tessera_mem::form::{MLA_LATENT, MLA_ROPE, MLA_WIDTH};
 
@@ -764,4 +764,67 @@ pub(crate) fn mla_int4_plan(
         rot_out,
         rot_prefix_out,
     }
+}
+
+/// Whether `op` carries float elements unchanged without arithmetic.
+fn exact_carry(op: &Op) -> bool {
+    match op {
+        Op::View(_) | Op::Select(Select::Take | Select::Gather) => true,
+        Op::Row(r) => {
+            !r.0.is_empty()
+                && r.0
+                    .iter()
+                    .all(|s| matches!(s, Stage::AllGather | Stage::GatherRows | Stage::OwnRows))
+        }
+        _ => false,
+    }
+}
+
+/// Float nodes carrying integer round-trips that must stay f32.
+pub(super) fn exact_f32(g: &Graph) -> Vec<bool> {
+    let len = g.nodes.len();
+    let mut fwd = vec![false; len];
+    for (i, n) in g.nodes.iter().enumerate() {
+        if n.op == Op::Cast(DType::F32)
+            && n.args
+                .first()
+                .is_some_and(|a| !g.nodes[a.0 as usize].ty.dtype.is_float())
+        {
+            fwd[i] = true;
+            continue;
+        }
+        if !n.ty.dtype.is_float() || !exact_carry(&n.op) {
+            continue;
+        }
+        fwd[i] = match &n.op {
+            Op::View(_) => n.args.iter().any(|a| fwd[a.0 as usize]),
+            _ => n.args.first().is_some_and(|a| fwd[a.0 as usize]),
+        };
+    }
+    let mut bwd = vec![false; len];
+    for (i, n) in g.nodes.iter().enumerate().rev() {
+        if let Op::Cast(to) = n.op
+            && !to.is_float()
+            && let Some(a) = n.args.first()
+        {
+            bwd[a.0 as usize] = true;
+            continue;
+        }
+        if !bwd[i] || !n.ty.dtype.is_float() || !exact_carry(&n.op) {
+            continue;
+        }
+        match &n.op {
+            Op::View(_) => {
+                for a in &n.args {
+                    bwd[a.0 as usize] = true;
+                }
+            }
+            _ => {
+                if let Some(a) = n.args.first() {
+                    bwd[a.0 as usize] = true;
+                }
+            }
+        }
+    }
+    (0..len).map(|i| fwd[i] && bwd[i]).collect()
 }

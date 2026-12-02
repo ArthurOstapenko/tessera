@@ -396,6 +396,7 @@ impl<'a> Tree<'a> {
         let needed = needed(g, &roots);
         let roles = output_roles(g, entry);
         let in_moe = moe_nodes(g);
+        let exact = own::exact_f32(g);
         let wants_int4 = pins.kept.name() == "int4"
             || pins
                 .spots
@@ -485,6 +486,7 @@ impl<'a> Tree<'a> {
                     }
                 }
                 _ if !n.ty.dtype.is_float() => tessera_codegen::form::of(n.ty.dtype),
+                _ if exact[i] => F32_FORM,
                 op => pinned_form(pins, op, None, roles[i], in_moe[i]),
             };
             // Kernels read whole blocks, so a row holds whole ones.
@@ -574,6 +576,7 @@ impl<'a> Tree<'a> {
                         let stage_args = [cur].into_iter().chain(operand).collect();
                         let stage_role = (idx == last).then_some(roles[i]).flatten();
                         let stage_form = match n.ty.dtype.is_float() {
+                            true if exact[i] => F32_FORM,
                             true => pinned_form(pins, &n.op, Some(stage), stage_role, in_moe[i]),
                             false => tessera_codegen::form::of(n.ty.dtype),
                         };
