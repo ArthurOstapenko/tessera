@@ -116,6 +116,9 @@ pub struct Request {
     /// Sampling parameters. Default is greedy argmax.
     #[serde(default)]
     pub sampling: sample::Sampling,
+    /// Top alternative logprobs per generated token. `None` disables logprobs.
+    #[serde(default)]
+    pub logprobs: Option<usize>,
     /// Pre-encoded visual embeddings and M-RoPE spans.
     #[serde(skip)]
     pub visual: Option<VisualPrompt>,
@@ -139,11 +142,21 @@ pub enum Reason {
     Guide,
 }
 
+/// Log-probability data for one generated token.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TokenLogprob {
+    pub token: u32,
+    pub logprob: f32,
+    pub top: Vec<(u32, f32)>,
+}
+
 /// One decoded token, or the end.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     /// Prompt rows that kept rows cover. Sent before any token.
     Kept(usize),
+    /// Log-probabilities for the next taken token.
+    Logprob(TokenLogprob),
     Token(u32),
     /// Each read's logits, in the request's order.
     Scores(Vec<Vec<f32>>),

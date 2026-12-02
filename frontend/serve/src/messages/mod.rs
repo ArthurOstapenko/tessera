@@ -524,6 +524,7 @@ impl Started {
         let mut text = String::new();
         while let Ok(step) = self.steps.recv() {
             match step {
+                Step::Logprob(_) => continue,
                 Step::Token { text: piece, .. } | Step::Text { text: piece, .. } => {
                     text.push_str(&piece)
                 }
@@ -605,6 +606,7 @@ impl Started {
         let mut called = false;
         while let Ok(step) = self.steps.recv() {
             let (piece, end) = match step {
+                Step::Logprob(_) => continue,
                 Step::Token { text, .. } | Step::Text { text, .. } => (text, None),
                 Step::Done {
                     text,

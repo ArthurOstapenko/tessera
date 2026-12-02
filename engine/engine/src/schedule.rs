@@ -6,8 +6,8 @@ use crate::lanes::Lanes;
 use crate::ranks::ParkedProfile;
 use crate::sample::{Sampler, Target, Weights, accept, take};
 use crate::{
-    Allowed, Engine, Error, Event, Hooks, Launch, Reason, Request, Row, Sink, VisualPrompt, ends,
-    launch_of,
+    Allowed, Engine, Error, Event, Hooks, Launch, Reason, Request, Row, Sink, TokenLogprob,
+    VisualPrompt, ends, launch_of,
 };
 use std::collections::VecDeque;
 use tessera_engine_settings::progress::Progress;
@@ -71,7 +71,7 @@ impl Seq {
     }
 
     /// Counts `n` tokens fed. `target` gives the token after them.
-    fn advance(&mut self, n: usize, target: Target) -> Option<Reason> {
+    fn advance(&mut self, n: usize, target: Target, lp: Option<TokenLogprob>) -> Option<Reason> {
         self.history.extend(self.pending.drain(..n));
         self.fed += n;
         if !self.pending.is_empty() {
@@ -83,7 +83,7 @@ impl Seq {
         {
             return Some(Reason::Guide);
         }
-        if let Some(reason) = self.take(id) {
+        if let Some(reason) = self.take(id, lp) {
             return Some(reason);
         }
         self.pending.push_back(id);
@@ -91,9 +91,15 @@ impl Seq {
     }
 
     /// Takes an answer token and sends it.
-    fn take(&mut self, id: u32) -> Option<Reason> {
+    fn take(&mut self, id: u32, lp: Option<TokenLogprob>) -> Option<Reason> {
+        let mut lp = lp;
         take(&self.request, &mut self.made, id, || {
             MADE.add(1);
+            if let Some(entry) = lp.take()
+                && !(self.sink)(Event::Logprob(entry))
+            {
+                return false;
+            }
             (self.sink)(Event::Token(id))
         })
     }
@@ -101,8 +107,10 @@ impl Seq {
     /// Adds forced and single-choice tokens, then reads the next set.
     fn settle(&mut self) -> Option<Reason> {
         let mut guide = self.request.guide.take()?;
+        let logprobs = self.request.logprobs;
         let out = settle(&mut *guide, |id| {
-            let reason = self.take(id);
+            let lp = logprobs.map(|top_n| TokenLogprob::forced(id, top_n));
+            let reason = self.take(id, lp);
             if reason.is_none() {
                 self.pending.push_back(id);
             }
@@ -122,7 +130,7 @@ impl Seq {
 /// One launch's result for each pick.
 enum Picked {
     Ids(Vec<u32>),
-    Drawn(Vec<Weights>, Vec<f32>),
+    Drawn(Vec<Weights>, Vec<f32>, Vec<Option<TokenLogprob>>),
 }
 
 impl Picked {
@@ -130,7 +138,15 @@ impl Picked {
     fn target(&self, k: usize) -> Target<'_> {
         match self {
             Picked::Ids(ids) => Target::Ids(&ids[k..=k]),
-            Picked::Drawn(rows, units) => Target::Drawn(&rows[k..=k], &units[k..=k]),
+            Picked::Drawn(rows, units, _) => Target::Drawn(&rows[k..=k], &units[k..=k]),
+        }
+    }
+
+    /// Takes the logprob of pick `k`, if sampled with logprobs.
+    fn take_lp(&mut self, k: usize) -> Option<TokenLogprob> {
+        match self {
+            Picked::Ids(_) => None,
+            Picked::Drawn(_, _, lps) => lps.get_mut(k).and_then(Option::take),
         }
     }
 }
@@ -900,13 +916,20 @@ impl<'a> Batch<'a> {
                     seq.sampler.unit();
                 }
                 let n = rows.iter().filter(|r| r.slot == seq.slot).count();
-                seq.advance(n, Target::Ids(&[]));
+                seq.advance(n, Target::Ids(&[]), None);
                 self.save_seq_snap(at)?;
             }
             return Ok(true);
         }
-        let picked = match (sampling || (edited && !fits), edited, self.allowed(&owners)) {
-            (true, false, None) if self.engine.can_sample_rows() => {
+        let need_lp = owners
+            .iter()
+            .any(|&(at, keep)| keep && self.active[at].request.logprobs.is_some());
+        let mut picked = match (
+            sampling || need_lp || (edited && !fits),
+            edited,
+            self.allowed(&owners),
+        ) {
+            (true, false, None) if !need_lp && self.engine.can_sample_rows() => {
                 let mut params = Vec::with_capacity(owners.len());
                 for &(at, _) in &owners {
                     params.push(crate::target::sample_row(&mut self.active[at].sampler));
@@ -917,15 +940,22 @@ impl<'a> Batch<'a> {
                 let (mut logits, vocab) = self.engine.last_logits(&rows)?;
                 let mut weights = Vec::with_capacity(ends.len());
                 let mut units = Vec::with_capacity(ends.len());
+                let mut lps = Vec::with_capacity(ends.len());
                 for (k, &(at, keep)) in owners.iter().enumerate() {
                     let seq = &mut self.active[at];
                     let row = &mut logits[k * vocab..(k + 1) * vocab];
                     let edits: &[Edit] = if keep { &seq.edits } else { &[] };
                     let mask = allowed.as_ref().map(|a| &a[k]);
-                    weights.push(seq.sampler.weights(row, mask, edits));
-                    units.push(seq.sampler.unit());
+                    let w = seq.sampler.weights(row, mask, edits);
+                    let u = seq.sampler.unit();
+                    let lp = (seq.request.logprobs)
+                        .filter(|_| keep)
+                        .map(|top_n| TokenLogprob::drawn(&w, u, row, top_n));
+                    weights.push(w);
+                    units.push(u);
+                    lps.push(lp);
                 }
-                Picked::Drawn(weights, units)
+                Picked::Drawn(weights, units, lps)
             }
             (false, true, allowed) => {
                 let allowed = allowed.unwrap_or_else(|| vec![Allowed::Any; ends.len()]);
@@ -948,7 +978,8 @@ impl<'a> Batch<'a> {
                 None => i += 1,
                 Some(k) => {
                     let at_prefill = self.active[i].fed + n <= self.active[i].prompt_len;
-                    match self.active[i].advance(n, picked.target(k)) {
+                    let lp = picked.take_lp(k);
+                    match self.active[i].advance(n, picked.target(k), lp) {
                         Some(reason) => {
                             (self.active[i].sink)(Event::Done(reason));
                             self.finish(i);

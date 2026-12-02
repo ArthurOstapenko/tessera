@@ -21,7 +21,7 @@ macro_rules! formats {
 
 /// Built-in formats by name, with their JSON.
 const FORMATS: &[(&str, &str)] = formats![
-    "deepseek", "gemma4", "glm53", "granite", "inkling2", "qwen3", "qwen35", "smollm2"
+    "deepseek", "gemma4", "glm53", "granite", "hy4", "inkling2", "qwen3", "qwen35", "smollm2"
 ];
 
 /// The first format `chat` writes. Longer `requires` lists go first.

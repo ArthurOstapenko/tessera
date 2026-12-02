@@ -2,7 +2,7 @@
 
 use crate::guide::Rules;
 use crate::guide::{Edit, edit};
-use crate::{Allowed, Reason, Request};
+use crate::{Allowed, Reason, Request, TokenLogprob};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -388,6 +388,74 @@ fn filter_top(cands: &mut Vec<(u32, f32)>, top_k: usize, top_p: f32, max: f32, t
         }
         cands.truncate(keep.max(1));
     }
+}
+
+impl TokenLogprob {
+    /// A token the guide forced: probability one.
+    pub fn forced(token: u32, top_n: usize) -> Self {
+        let top = if top_n > 0 {
+            vec![(token, 0.0)]
+        } else {
+            Vec::new()
+        };
+        Self {
+            token,
+            logprob: 0.0,
+            top,
+        }
+    }
+
+    /// The token `unit` draws from `weights`, scored against `logits`.
+    pub fn drawn(weights: &Weights, unit: f32, logits: &[f32], top_n: usize) -> Self {
+        let token = weights.draw(unit);
+        let (logprob, top) = top_logprobs(logits, token, top_n);
+        Self {
+            token,
+            logprob,
+            top,
+        }
+    }
+}
+
+/// Returns `(chosen_logprob, top_n_desc)` via stable log-softmax.
+pub fn top_logprobs(logits: &[f32], id: u32, top_n: usize) -> (f32, Vec<(u32, f32)>) {
+    let mut max = f32::NEG_INFINITY;
+    let mut best: Vec<(u32, f32)> = Vec::with_capacity(top_n);
+    for (idx, &v) in logits.iter().enumerate() {
+        if !v.is_finite() {
+            continue;
+        }
+        if v > max {
+            max = v;
+        }
+        if top_n > 0 && (best.len() < top_n || v > best.last().unwrap().1) {
+            let pos = best.partition_point(|&(_, bv)| bv >= v);
+            if pos < top_n {
+                best.insert(pos, (idx as u32, v));
+                if best.len() > top_n {
+                    best.pop();
+                }
+            }
+        }
+    }
+    if !max.is_finite() {
+        return (0.0, Vec::new());
+    }
+    let sum_exp: f64 = logits
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(|v| ((v - max) as f64).exp())
+        .sum();
+    let lse = max as f64 + sum_exp.ln();
+    let lp = |v: f32| (v as f64 - lse) as f32;
+    let chosen = logits
+        .get(id as usize)
+        .copied()
+        .filter(|v| v.is_finite())
+        .map_or(f32::NEG_INFINITY, lp);
+    let top = best.into_iter().map(|(tid, v)| (tid, lp(v))).collect();
+    (chosen, top)
 }
 
 /// Fresh entropy seed from time and a monotonic counter.

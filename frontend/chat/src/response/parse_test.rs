@@ -270,6 +270,11 @@ fn call_prefix_round_trips() {
         ),
         ("granite", "<|tool_call|>", "{\"x\": 1}}"),
         ("smollm2", "<tool_call>[", "{\"x\": 1}}</tool_call>"),
+        (
+            "hy4",
+            "<tool_call:opensource><arg_key:opensource>",
+            "<arg_key:opensource>x</arg_key:opensource><arg_value:opensource>1</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+        ),
     ];
     for (name, hint, suffix) in cases {
         let tmpl = crate::Template::new(hint.into()).unwrap();

@@ -44,6 +44,7 @@ pub use probe::{Launch, Probe};
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
 pub(crate) use tessera_engine_hooks::Hooks;
+pub(crate) use tessera_engine_hooks::TokenLogprob;
 pub use tessera_engine_hooks::{
     Error, Event, Place, Read, Reason, Request, Row, Sink, VisualPrompt, VisualSpan,
 };

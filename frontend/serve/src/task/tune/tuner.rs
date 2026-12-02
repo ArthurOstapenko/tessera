@@ -134,6 +134,7 @@ pub(super) fn run(
             let now = start.elapsed().as_secs_f64();
             // A cut stop's last token shows only in `Done`.
             let count = match &step {
+                Step::Logprob(_) => seen,
                 Step::Token { .. } => seen + 1,
                 Step::Text { token, .. } => *token,
                 Step::Done { tokens, .. } => *tokens,
