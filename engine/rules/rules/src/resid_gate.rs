@@ -309,6 +309,18 @@ fn match_pair(tree: &Tree, bmul: T, rmul: T, shape: &[usize], width: usize) -> O
     matches_r(tree, r, b, w).then_some([branch, resid, w])
 }
 
+/// Matches a residual gate, returning `[branch, resid, gate]`.
+pub(crate) fn match_resid_gate(tree: &Tree, at: T) -> Option<[T; 3]> {
+    let node = tree.node(at);
+    if node.term != Term::Stage(Stage::Add) || node.args.len() != 2 {
+        return None;
+    }
+    let width = *node.shape.last()?;
+    let [a, b] = [node.args[0], node.args[1]];
+    match_pair(tree, a, b, &node.shape, width)
+        .or_else(|| match_pair(tree, b, a, &node.shape, width))
+}
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = match (self.has_b, self.has_next) {

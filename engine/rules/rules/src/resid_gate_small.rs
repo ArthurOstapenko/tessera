@@ -1,0 +1,561 @@
+//! Single-CTA vectorized fused RMSNorm and residual gate for CUDA decode.
+
+use crate::resid_gate::match_resid_gate;
+use tessera_device::{Backend, cuda_rule, needs};
+use tessera_graph::{Order, Stage};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::{
+    Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key, sites,
+};
+
+const SRC: &str = include_str!("resid_gate_small.cu");
+const THREADS: usize = 1024;
+const BLOCK_ELEMS: usize = THREADS * 8;
+const SMEM_BYTES: usize = 256;
+
+pub(crate) const MAX_ROWS: usize = 8;
+pub(crate) const MIN_WIDTH: usize = 2048;
+pub(crate) const MAX_WIDTH: usize = 65_536;
+
+const F_HAS_INNER: u32 = 1 << 0;
+const F_INNER_W: u32 = 1 << 1;
+const F_HAS_ADD: u32 = 1 << 2;
+const F_HAS_POST: u32 = 1 << 3;
+const F_POST_W: u32 = 1 << 4;
+const F_HAS_NEXT: u32 = 1 << 5;
+const F_NEXT_W: u32 = 1 << 6;
+const F_SAVE_X: u32 = 1 << 7;
+
+tessera_device::device_module!(
+    rgn_small_source,
+    rgn_small_source_with = Cuda("resid_gate_small.kernel", SRC, &[])
+);
+
+/// Matched fused RMSNorm and residual gate chain.
+pub(crate) struct Chain {
+    pub(crate) a: T,
+    pub(crate) b: Option<T>,
+    pub(crate) resid: T,
+    pub(crate) w_inner: Option<T>,
+    pub(crate) w_post: Option<T>,
+    pub(crate) gate: T,
+    pub(crate) w_next: Option<T>,
+    pub(crate) eps_inner: f32,
+    pub(crate) eps_post: f32,
+    pub(crate) eps_next: f32,
+    pub(crate) has_inner: bool,
+    pub(crate) has_post: bool,
+    pub(crate) has_next: bool,
+    pub(crate) save_x: Option<T>,
+}
+
+struct BranchMatch {
+    a: T,
+    b: Option<T>,
+    w_inner: Option<T>,
+    w_post: Option<T>,
+    eps_inner: f32,
+    eps_post: f32,
+    has_inner: bool,
+    has_post: bool,
+}
+
+impl BranchMatch {
+    fn plain(a: T) -> Self {
+        Self {
+            a,
+            b: None,
+            w_inner: None,
+            w_post: None,
+            eps_inner: 0.0,
+            eps_post: 0.0,
+            has_inner: false,
+            has_post: false,
+        }
+    }
+
+    fn into_chain(
+        self,
+        resid: T,
+        gate: T,
+        w_next: Option<T>,
+        eps_next: f32,
+        has_next: bool,
+        save_x: Option<T>,
+    ) -> Chain {
+        Chain {
+            a: self.a,
+            b: self.b,
+            resid,
+            w_inner: self.w_inner,
+            w_post: self.w_post,
+            gate,
+            w_next,
+            eps_inner: self.eps_inner,
+            eps_post: self.eps_post,
+            eps_next,
+            has_inner: self.has_inner,
+            has_post: self.has_post,
+            has_next,
+            save_x,
+        }
+    }
+}
+
+fn match_rms(tree: &Tree, t: T, len: usize, width: usize) -> Option<(T, Option<T>, f32)> {
+    let site: sites::Stage = tree.site(t)?;
+    let (eps, _) = site.rms()?;
+    let same = tree.node(site.x).shape == tree.node(t).shape;
+    (site.len == len && site.width == width && same)
+        .then(|| (site.x, site.operand.map(|(o, _)| o), eps))
+}
+
+fn match_add(tree: &Tree, t: T, shape: &[usize]) -> Option<(T, T)> {
+    let n = tree.node(t);
+    if n.term != Term::Stage(Stage::Add) || n.args.len() != 2 {
+        return None;
+    }
+    let [u, v] = [n.args[0], n.args[1]];
+    (tree.node(u).shape == shape && tree.node(v).shape == shape).then_some((u, v))
+}
+
+fn match_branch(tree: &Tree, branch: T, len: usize, width: usize) -> BranchMatch {
+    if tree.root(branch) {
+        return BranchMatch::plain(branch);
+    }
+    let Some((post_in, w_post, eps_post)) = match_rms(tree, branch, len, width) else {
+        return BranchMatch::plain(branch);
+    };
+    let mut bm = BranchMatch {
+        w_post,
+        eps_post,
+        has_post: true,
+        ..BranchMatch::plain(post_in)
+    };
+    let shape = tree.node(post_in).shape.clone();
+    if !tree.root(post_in)
+        && let Some((u, v)) = match_add(tree, post_in, &shape)
+    {
+        for (normed, other) in [(v, u), (u, v)] {
+            if !tree.root(normed)
+                && let Some((inner_x, w_inner, eps_inner)) = match_rms(tree, normed, len, width)
+            {
+                return BranchMatch {
+                    a: inner_x,
+                    b: Some(other),
+                    w_inner,
+                    eps_inner,
+                    has_inner: true,
+                    ..bm
+                };
+            }
+        }
+        (bm.a, bm.b) = (u, Some(v));
+    }
+    bm
+}
+
+/// Matches a fused norm and residual gate chain at `at`.
+pub(crate) fn match_chain(tree: &Tree, at: T) -> Option<(usize, usize, Chain)> {
+    if let Some(site) = tree.site::<sites::Stage>(at)
+        && let Some((eps_next, _)) = site.rms()
+    {
+        let (x, w_next, len, width) = (site.x, site.operand.map(|(o, _)| o), site.len, site.width);
+        let [branch, resid, gate] = match_resid_gate(tree, x)?;
+        if tree.elements(x) != len || tree.node(x).shape != tree.node(at).shape {
+            return None;
+        }
+        let bm = match_branch(tree, branch, len, width);
+        let save_x = tree.root(x).then_some(x);
+        return Some((
+            len,
+            width,
+            bm.into_chain(resid, gate, w_next, eps_next, true, save_x),
+        ));
+    }
+    let [branch, resid, gate] = match_resid_gate(tree, at)?;
+    let width = *tree.node(at).shape.last()?;
+    let len = tree.elements(at);
+    let bm = match_branch(tree, branch, len, width);
+    bm.has_post.then(|| {
+        (
+            len,
+            width,
+            bm.into_chain(resid, gate, None, 0.0, false, None),
+        )
+    })
+}
+
+/// Returns the nine slot forms for a matched chain.
+pub(crate) fn chain_forms(tree: &Tree, at: T, c: &Chain) -> [&'static dyn Stored; 9] {
+    let f = |t: T| plain(tree.node(t).form);
+    let opt_f = |o: Option<T>| o.map_or(F32_FORM, f);
+    [
+        f(c.a),
+        opt_f(c.b),
+        f(c.resid),
+        opt_f(c.w_inner),
+        opt_f(c.w_post),
+        f(c.gate),
+        opt_f(c.w_next),
+        writable(tree.node(at).form),
+        c.save_x.map_or(F32_FORM, |x| writable(tree.node(x).form)),
+    ]
+}
+
+/// Returns the ordered input tensors read by a chain.
+pub(crate) fn chain_reads(c: &Chain) -> Vec<T> {
+    let mut reads = vec![c.a];
+    if let Some(b) = c.b {
+        reads.push(b);
+    }
+    reads.push(c.resid);
+    if let Some(wi) = c.w_inner {
+        reads.push(wi);
+    }
+    if let Some(wp) = c.w_post {
+        reads.push(wp);
+    }
+    reads.push(c.gate);
+    if let Some(wn) = c.w_next {
+        reads.push(wn);
+    }
+    reads
+}
+
+/// Returns the canonical kernel name for a chain shape.
+pub(crate) fn chain_name(
+    has_inner: bool,
+    has_add: bool,
+    has_post: bool,
+    has_next: bool,
+    save_x: bool,
+    cuda: bool,
+) -> &'static str {
+    const NAMES: [(&str, &str); 11] = [
+        (
+            "norm_add_post_resid_gate_norm_save",
+            "cuda_norm_add_post_resid_gate_norm_save",
+        ),
+        (
+            "norm_add_post_resid_gate_norm",
+            "cuda_norm_add_post_resid_gate_norm",
+        ),
+        (
+            "add_post_resid_gate_norm_save",
+            "cuda_add_post_resid_gate_norm_save",
+        ),
+        ("add_post_resid_gate_norm", "cuda_add_post_resid_gate_norm"),
+        (
+            "post_resid_gate_norm_save",
+            "cuda_post_resid_gate_norm_save",
+        ),
+        ("post_resid_gate_norm", "cuda_post_resid_gate_norm"),
+        ("resid_gate_norm_save", "cuda_resid_gate_norm_save"),
+        ("resid_gate_norm", "cuda_resid_gate_norm"),
+        ("norm_add_post_resid_gate", "cuda_norm_add_post_resid_gate"),
+        ("add_post_resid_gate", "cuda_add_post_resid_gate"),
+        ("post_resid_gate", "cuda_post_resid_gate"),
+    ];
+    let idx = match (has_inner, has_add, has_post, has_next, save_x) {
+        (true, true, true, true, true) => 0,
+        (true, true, true, true, false) => 1,
+        (false, true, true, true, true) => 2,
+        (false, true, true, true, false) => 3,
+        (false, false, true, true, true) => 4,
+        (false, false, true, true, false) => 5,
+        (false, false, false, true, true) => 6,
+        (false, false, false, true, false) => 7,
+        (true, true, true, false, _) => 8,
+        (false, true, true, false, _) => 9,
+        _ => 10,
+    };
+    let (plain_name, cuda_name) = NAMES[idx];
+    if cuda { cuda_name } else { plain_name }
+}
+
+/// Returns whether `(rows, width)` fits the single-CTA kernel.
+pub(crate) fn check_bounds(rows: usize, width: usize) -> bool {
+    rows > 0
+        && rows <= MAX_ROWS
+        && (MIN_WIDTH..=MAX_WIDTH).contains(&width)
+        && width.is_multiple_of(8)
+        && rows
+            .checked_mul(width)
+            .and_then(|n| n.checked_mul(4))
+            .is_some()
+}
+
+fn plain_bf16(form: &dyn Stored) -> Option<bool> {
+    match form.name() {
+        n if n == F32_FORM.name() => Some(false),
+        n if n == BF16_FORM.name() => Some(true),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = rgn_name(self),
+    sizes = [self.rows, self.width],
+    work = self.rows * self.width * (8 + 2 * self.norm_count()),
+    needs = needs(Backend::Cuda, SMEM_BYTES, THREADS),
+    order = Order::PerConfig,
+    accepts = rgn_accepts,
+    emits = rgn_emits,
+    emits_at = rgn_emits_at,
+    source = rgn_source(self),
+    launches = rgn_launches,
+    shape = Shape::grid((self.rows, 1), THREADS),
+    load = rgn_load,
+    load_key = load_key((
+        self.rows,
+        self.width,
+        self.flags,
+        self.eps.map(f32::to_bits),
+        self.forms.map(|f| f.name()),
+    )),
+    unproven,
+)]
+struct CudaResidGateSmall {
+    rows: usize,
+    width: usize,
+    flags: u32,
+    eps: [f32; 3],
+    forms: [&'static dyn Stored; 9],
+}
+
+impl CudaResidGateSmall {
+    fn has(&self, bit: u32) -> bool {
+        (self.flags & bit) != 0
+    }
+
+    fn norm_count(&self) -> usize {
+        usize::from(self.has(F_HAS_INNER))
+            + usize::from(self.has(F_HAS_POST))
+            + usize::from(self.has(F_HAS_NEXT))
+    }
+
+    fn io_mode(&self) -> u8 {
+        if (self.flags >> 8) == 0 {
+            return 0;
+        }
+        let act = (1u32 << 8)
+            | (u32::from(self.has(F_HAS_ADD)) << 9)
+            | (1u32 << 10)
+            | (1u32 << 15)
+            | (u32::from(self.has(F_HAS_NEXT) && self.has(F_SAVE_X)) << 16);
+        let wt = (1u32 << 11) | (1u32 << 12) | (1u32 << 13) | (1u32 << 14);
+        if (self.flags & act) == act && (self.flags & wt) == 0 {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn input_slots(&self) -> Vec<(&'static dyn Stored, bool)> {
+        let mut out = vec![(self.forms[0], true)];
+        if self.has(F_HAS_ADD) {
+            out.push((self.forms[1], true));
+        }
+        out.push((self.forms[2], true));
+        if self.has(F_HAS_INNER) && self.has(F_INNER_W) {
+            out.push((self.forms[3], false));
+        }
+        if self.has(F_HAS_POST) && self.has(F_POST_W) {
+            out.push((self.forms[4], false));
+        }
+        out.push((self.forms[5], false));
+        if self.has(F_HAS_NEXT) && self.has(F_NEXT_W) {
+            out.push((self.forms[6], false));
+        }
+        out
+    }
+}
+
+fn rgn_name(k: &CudaResidGateSmall) -> &'static str {
+    chain_name(
+        k.has(F_HAS_INNER),
+        k.has(F_HAS_ADD),
+        k.has(F_HAS_POST),
+        k.has(F_HAS_NEXT),
+        k.has(F_SAVE_X),
+        true,
+    )
+}
+
+fn rgn_accepts(k: &CudaResidGateSmall, input: usize, form: &dyn Stored) -> bool {
+    k.input_slots()
+        .get(input)
+        .is_some_and(|(f, _)| f.name() == form.name())
+}
+
+fn rgn_emits(k: &CudaResidGateSmall, form: &dyn Stored) -> bool {
+    form.name() == k.forms[7].name()
+}
+
+fn rgn_emits_at(k: &CudaResidGateSmall, output: usize, form: &dyn Stored) -> bool {
+    match output {
+        0 => form.name() == k.forms[7].name(),
+        1 if k.has(F_HAS_NEXT) && k.has(F_SAVE_X) => form.name() == k.forms[8].name(),
+        _ => false,
+    }
+}
+
+fn rgn_source(k: &CudaResidGateSmall) -> Source {
+    let entry = if k.width > BLOCK_ELEMS {
+        if k.io_mode() == 0 {
+            "cuda_rgn_small_wide_f32"
+        } else {
+            "cuda_rgn_small_wide_mix"
+        }
+    } else {
+        match (k.flags & 0xFF, k.io_mode()) {
+            (0xFF, 1) => "cuda_rgn_small_t1_moe_bf16",
+            (0xF8, 1) => "cuda_rgn_small_t1_post_bf16",
+            (0x7F, 1) => "cuda_rgn_small_t1_moe_ns_bf16",
+            (0x78, 1) => "cuda_rgn_small_t1_post_ns_bf16",
+            (0xFC, 1) => "cuda_rgn_small_t1_add_bf16",
+            (0xFF, 0) => "cuda_rgn_small_t1_moe_f32",
+            (0xF8, 0) => "cuda_rgn_small_t1_post_f32",
+            (_, 0) => "cuda_rgn_small_t1_gen_f32",
+            _ => "cuda_rgn_small_t1_gen_mix",
+        }
+    };
+    rgn_small_source_with(entry, Vec::new())
+}
+
+fn rgn_launches(k: &CudaResidGateSmall, step: &Step) -> Vec<Launch> {
+    let dummy = step.read(0);
+    let mut idx = 0usize;
+    let mut next_read = |present: bool| {
+        if present {
+            let r = step.read(idx);
+            idx += 1;
+            r
+        } else {
+            dummy.clone()
+        }
+    };
+    let a = next_read(true);
+    let b = next_read(k.has(F_HAS_ADD));
+    let resid = next_read(true);
+    let w_inner = next_read(k.has(F_HAS_INNER) && k.has(F_INNER_W));
+    let w_post = next_read(k.has(F_HAS_POST) && k.has(F_POST_W));
+    let gate = next_read(true);
+    let w_next = next_read(k.has(F_HAS_NEXT) && k.has(F_NEXT_W));
+    let save_x = k.has(F_HAS_NEXT) && k.has(F_SAVE_X);
+    let out = step.out_at(0);
+    let out_x = if save_x { step.out_at(1) } else { out.clone() };
+    vec![Launch {
+        args: vec![
+            a,
+            b,
+            resid,
+            w_inner,
+            w_post,
+            gate,
+            w_next,
+            out,
+            out_x,
+            Arg::count(k.rows),
+            Arg::count(k.width),
+            Arg::value(&k.flags),
+            Arg::value(&k.eps[0]),
+            Arg::value(&k.eps[1]),
+            Arg::value(&k.eps[2]),
+        ],
+        shape: k.shape().expect("a grid"),
+    }]
+}
+
+fn rgn_load(k: &CudaResidGateSmall, _: usize) -> Option<Load> {
+    let elems = k.rows * k.width;
+    let slots = k.input_slots();
+    let reads: Vec<f64> = slots
+        .iter()
+        .map(|(f, is_row)| f.bytes(if *is_row { elems } else { k.width }) as f64)
+        .collect();
+    let save_x = k.has(F_HAS_NEXT) && k.has(F_SAVE_X);
+    let written = k.forms[7].bytes(elems) as f64
+        + if save_x {
+            k.forms[8].bytes(elems) as f64
+        } else {
+            0.0
+        };
+    Some(Load {
+        threads: k.rows * THREADS,
+        group: THREADS,
+        group_bytes: SMEM_BYTES as f64,
+        trips: k.width.div_ceil(BLOCK_ELEMS) as f64,
+        trip: Ops {
+            float: (14 + 6 * k.norm_count()) as f64,
+            int: 6.0,
+            special: 8.0,
+            loads: reads.len() as f64,
+            stores: if save_x { 2.0 } else { 1.0 },
+            width: 16.0,
+            fresh: 1.0,
+            held: if k.width > BLOCK_ELEMS { 64.0 } else { 56.0 },
+            ..Ops::default()
+        },
+        flight: reads.len() as f64 * 8.0,
+        reads,
+        written,
+    })
+}
+
+fn pack_flags(c: &Chain, forms: [&'static dyn Stored; 9]) -> Option<u32> {
+    debug_assert!(!c.has_inner || c.b.is_some());
+    let bits = [
+        (c.has_inner, F_HAS_INNER),
+        (c.has_inner && c.w_inner.is_some(), F_INNER_W),
+        (c.b.is_some(), F_HAS_ADD),
+        (c.has_post, F_HAS_POST),
+        (c.has_post && c.w_post.is_some(), F_POST_W),
+        (c.has_next, F_HAS_NEXT),
+        (c.has_next && c.w_next.is_some(), F_NEXT_W),
+        (c.has_next && c.save_x.is_some(), F_SAVE_X),
+    ];
+    let mut flags = bits
+        .into_iter()
+        .fold(0u32, |acc, (on, bit)| if on { acc | bit } else { acc });
+    for (i, fm) in forms.into_iter().enumerate() {
+        if plain_bf16(fm)? {
+            flags |= 1u32 << (8 + i);
+        }
+    }
+    Some(flags)
+}
+
+fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (len, width, c) = match_chain(tree, at)?;
+    if width == 0
+        || len == 0
+        || !len.is_multiple_of(width)
+        || (!c.has_inner && !c.has_post && !c.has_next)
+    {
+        return None;
+    }
+    let rows = len / width;
+    if !check_bounds(rows, width) {
+        return None;
+    }
+    let forms = chain_forms(tree, at, &c);
+    let flags = pack_flags(&c, forms)?;
+    let reads = chain_reads(&c);
+    let kernel = CudaResidGateSmall {
+        rows,
+        width,
+        flags,
+        eps: [c.eps_inner, c.eps_post, c.eps_next],
+        forms,
+    };
+    let mut draft = Draft::new(kernel, reads, len);
+    if let Some(x) = c.save_x {
+        draft = draft.also(x, len);
+    }
+    Some(vec![draft])
+}
+
+cuda_rule!("cuda_resid_gate_small", propose);

@@ -20,5 +20,9 @@ use tessera_rocm_linear as _;
 mod hc;
 mod kv_norm_scatter;
 mod resid_gate;
+mod resid_gate_small;
 mod rms_gather_mix;
 mod rms_scale_mix;
+
+#[cfg(test)]
+mod bounds_test;

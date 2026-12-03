@@ -118,6 +118,14 @@ fn verify_norm_gate(
         (true, false) => "add_norm_resid_gate",
         (false, false) => "norm_resid_gate",
     };
+    let cuda_name = match (add_pair, next_norm) {
+        (true, Some(true)) => "cuda_add_post_resid_gate_norm_save",
+        (true, Some(false)) => "cuda_add_post_resid_gate_norm",
+        (false, Some(true)) => "cuda_post_resid_gate_norm_save",
+        (false, Some(false)) => "cuda_post_resid_gate_norm",
+        (true, None) => "cuda_add_post_resid_gate",
+        (false, None) => "cuda_post_resid_gate",
+    };
     for settings in runs() {
         let mut dev = Device::guess(&settings);
         if bf16 {
@@ -126,8 +134,10 @@ fn verify_norm_gate(
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         if settings.gpu().is_some() {
             assert!(
-                plan.steps.iter().any(|s| s.kernel.name() == want_name),
-                "expected {want_name} in {:?}",
+                plan.steps
+                    .iter()
+                    .any(|s| s.kernel.name() == want_name || s.kernel.name() == cuda_name),
+                "expected {want_name} or {cuda_name} in {:?}",
                 plan.steps
                     .iter()
                     .map(|s| s.kernel.name())
