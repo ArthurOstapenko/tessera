@@ -182,6 +182,10 @@
           "takes": false
         },
         {
+          "flag": "--no-host-embed",
+          "takes": false
+        },
+        {
           "flag": "--trust-chat-template",
           "takes": false
         },

@@ -83,6 +83,9 @@ pub(crate) fn host_embed(
 }
 
 fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>, Box<dyn Error + Send + Sync>> {
+    if ask.overrides.uses_device_embed() {
+        return Ok(None);
+    }
     let cfg = config(ask.json, ask.sizes[0], ask.sizes[1])?;
     host_embed(ask.dir, ask.manifest, ask.user, &cfg)
 }
@@ -532,8 +535,10 @@ fn open(
         rules.extend(user.iter().cloned());
     }
     let host_embed = match step {
-        Some((user, _, _)) => host_embed(dir, manifest, user, &config)?.is_some(),
-        None => false,
+        Some((user, _, _)) if !overrides.is_some_and(Overrides::uses_device_embed) => {
+            host_embed(dir, manifest, user, &config)?.is_some()
+        }
+        _ => false,
     };
     let graph = match (rotated, step.is_some(), host_embed) {
         (true, true, true) => stepper_host_embed::<RotatedMoe>(&config),

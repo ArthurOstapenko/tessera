@@ -241,6 +241,7 @@ impl ChatConfig {
 pub struct Overrides {
     files: serde_json::Map<String, serde_json::Value>,
     trust_template: bool,
+    device_embed: bool,
     vision_path: Option<PathBuf>,
 }
 
@@ -249,6 +250,7 @@ impl Overrides {
         Self {
             files,
             trust_template: false,
+            device_embed: false,
             vision_path: None,
         }
     }
@@ -256,6 +258,11 @@ impl Overrides {
     /// Allows an unverified GGUF chat template to load.
     pub fn trust_template(&mut self) {
         self.trust_template = true;
+    }
+
+    /// Keeps untied token embeddings on device.
+    pub fn device_embed(&mut self) {
+        self.device_embed = true;
     }
 
     /// Sets an explicit sidecar vision checkpoint path override.
@@ -270,6 +277,10 @@ impl Overrides {
 
     pub(crate) fn trusts_template(&self) -> bool {
         self.trust_template
+    }
+
+    pub(crate) fn uses_device_embed(&self) -> bool {
+        self.device_embed
     }
 
     /// Overridden chat template from `tokenizer_config.json`, if set.
@@ -303,6 +314,7 @@ impl Overrides {
         Self {
             files,
             trust_template: self.trust_template,
+            device_embed: self.device_embed,
             vision_path: self.vision_path.clone(),
         }
     }

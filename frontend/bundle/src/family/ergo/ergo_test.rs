@@ -1,6 +1,8 @@
-use super::{ErgoOffer, host_embed, parse_config, rules};
+use super::{ErgoOffer, host_embed, parse_config, ple, rules};
+use crate::arch::Ask;
 use crate::family::mla::has_rotated_experts;
 use crate::names::resolve;
+use crate::{Overrides, Weights};
 use std::collections::HashMap;
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
 use tessera_engine::PleStore;
@@ -281,10 +283,18 @@ fn host_embed_table() {
     std::fs::write(dir.join("model.safetensors"), raw).unwrap();
     let mut c = Config::ergo_small();
     (c.stack.vocab, c.stack.hidden) = (4, 8);
-    let ple = host_embed(&dir, None, &[], &c).unwrap().unwrap();
-    let mut store = PleStore::open(ple).unwrap();
-    let row = store.fill_tokens(&[2], 1).unwrap();
+    let ple_cfg = host_embed(&dir, None, &[], &c).unwrap().unwrap();
+    let row = PleStore::open(ple_cfg)
+        .unwrap()
+        .fill_tokens(&[2], 1)
+        .unwrap();
     assert_eq!(row.floats().unwrap(), &vals[16..24]);
+    let json = r#"{"hidden_size":8,"vocab_size":4,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":4,"local_attention_window":4,"tie_word_embeddings":false}"#;
+    let (empty, mut ov) = (Weights::Held(Vec::new()), Overrides::default());
+    let ask_ple = |o: &Overrides| ple(&Ask::plain(&dir, [1, 8], o, json), &empty).unwrap();
+    assert!(ask_ple(&ov).is_some());
+    ov.device_embed();
+    assert!(ov.under("sub").uses_device_embed() && ask_ple(&ov).is_none());
     c.tied = true;
     assert!(host_embed(&dir, None, &[], &c).unwrap().is_none());
     let _ = std::fs::remove_dir_all(dir);

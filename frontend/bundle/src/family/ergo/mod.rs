@@ -55,8 +55,15 @@ pub(crate) fn host_embed(
 }
 
 fn ple(ask: &Ask, _: &crate::Weights) -> Result<Option<PleConfig>> {
-    let cfg = parse_config(ask.json, ask.sizes)?;
-    host_embed(ask.dir, ask.manifest, ask.user, &cfg)
+    if ask.overrides.uses_device_embed() {
+        return Ok(None);
+    }
+    host_embed(
+        ask.dir,
+        ask.manifest,
+        ask.user,
+        &parse_config(ask.json, ask.sizes)?,
+    )
 }
 
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
@@ -66,15 +73,18 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let hf = uses_hf_names(&slices);
     let mlp_shared = mlp_shared_layers(&slices, hf);
     let make = |c: &Config, rotated: bool| rules_with(c, rotated, hf, &mlp_shared);
-    let hosted = is_step && host_embed(ask.dir, ask.manifest, ask.user, &cfg)?.is_some();
-    let traces = match hosted {
-        true => [
+    let hosted = is_step
+        && !ask.overrides.uses_device_embed()
+        && host_embed(ask.dir, ask.manifest, ask.user, &cfg)?.is_some();
+    let traces = if hosted {
+        [
             program,
             stepper_host_embed,
             program_rotated,
             stepper_rotated_host_embed,
-        ],
-        false => [program, stepper, program_rotated, stepper_rotated],
+        ]
+    } else {
+        [program, stepper, program_rotated, stepper_rotated]
     };
     streamed(offer, ask, is_step, cfg, |c| &mut c.stack, make, traces)
 }

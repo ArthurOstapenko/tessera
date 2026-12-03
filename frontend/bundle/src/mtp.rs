@@ -195,7 +195,8 @@ pub fn load(
         target_cfg.index.is_some() && slices.iter().any(|s| s.name.starts_with(&idx_prefix));
     let signs = format!("model.layers.{layer}.mlp.experts.signs_in");
     let rotated = slices.iter().any(|s| s.name == signs);
-    let has_host_embed = mla::host_embed(dir, manifest, user, &target_cfg)?.is_some();
+    let has_host_embed = !overrides.uses_device_embed()
+        && mla::host_embed(dir, manifest, user, &target_cfg)?.is_some();
     let mtp_cfg = mtp_model::config(&target_cfg, indexed);
     let graph = match (rotated, has_host_embed) {
         (true, true) => mtp_model::headless_host_embed::<RotatedMoe>(&mtp_cfg),
@@ -231,8 +232,8 @@ fn load_qwen35(args: &LoadArgs<'_>) -> Result<Mtp> {
     if !slices.iter().any(|s| s.name == "mtp.fc.weight") {
         return Err("checkpoint lacks Qwen3.5 MTP layer (missing mtp.fc.weight)".into());
     }
-    let has_host_embed =
-        qwen35::host_embed_dir(args.dir, args.manifest, args.user, target_cfg.tied)?.is_some();
+    let has_host_embed = !args.overrides.uses_device_embed()
+        && qwen35::host_embed_dir(args.dir, args.manifest, args.user, target_cfg.tied)?.is_some();
     let mtp_cfg = qwen35_model::mtp_config(&target_cfg);
     let graph = match has_host_embed {
         true => qwen35_model::mtp_stepper_host_embed(&mtp_cfg),
