@@ -30,9 +30,9 @@ tessera_lower::knob_table! {
 
 tessera_lower::knob_table! {
     kernel "fast_gqa_attend" as GqaTune;
-    splits, knob 1..=32, unset;
+    splits, knob 1..=128, unset;
     split_goal, knob 1..=2048, unset;
-    split_cap = 32, knob 1..=32;
+    split_cap = 64, knob 1..=128;
     min_blocks, knob 1..=16, unset;
     reduce_min_blocks, knob 1..=16, unset;
     reduce_threads = 128, knob 32..=256;

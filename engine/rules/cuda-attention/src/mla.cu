@@ -963,7 +963,6 @@ static __device__ __forceinline__ void gqa_attend_body(
 GQA_DEF(tessera_gqa_attend_fp8, u8, 0u)
 GQA_DEF(tessera_gqa_attend_bf16, u16, 1u)
 GQA_DEF(tessera_gqa_attend_f32, float, 2u)
-
 // Warp-level reduction of split-K GQA partials for head_dim 128.
 #ifndef GQA_REDUCE_THREADS
 #define GQA_REDUCE_THREADS 128
@@ -978,22 +977,24 @@ extern "C" __global__ __launch_bounds__(GQA_REDUCE_THREADS, GQA_REDUCE_MIN_BLOCK
     u32 list = blockIdx.x * (GQA_REDUCE_THREADS / 32u) + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
     if (list >= lists) return;
     const float* base = part + u64(list) * splits * 132ull;
-    float my_m = (lane < splits) ? base[u64(lane) * 132ull + 128ull] : attn_neg_inf();
-    float my_l = (lane < splits) ? base[u64(lane) * 132ull + 129ull] : 0.0f;
-    float best = (my_l > 0.0f) ? my_m : attn_neg_inf();
-#pragma unroll
+    float best = attn_neg_inf(), denom = 0.0f;
+    for (u32 s = lane; s < splits; s += 32u)
+        if (base[u64(s) * 132ull + 129ull] > 0.0f) best = fmaxf(best, base[u64(s) * 132ull + 128ull]);
     for (u32 off = 16u; off > 0u; off >>= 1) best = fmaxf(best, __shfl_xor_sync(0xFFFFFFFFu, best, off));
-    float my_w = (lane < splits && my_l > 0.0f) ? __expf(my_m - best) : 0.0f, denom = my_l * my_w;
-#pragma unroll
+    for (u32 s = lane; s < splits; s += 32u) {
+        float ml = base[u64(s) * 132ull + 129ull];
+        if (ml > 0.0f) denom += ml * __expf(base[u64(s) * 132ull + 128ull] - best);
+    }
     for (u32 off = 16u; off > 0u; off >>= 1) denom += __shfl_xor_sync(0xFFFFFFFFu, denom, off);
     float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
     float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
     u32 d4 = lane << 2;
-    for (u32 s = 0u; s < splits; s++) {
-        float w = __shfl_sync(0xFFFFFFFFu, my_w, s);
-        if (w > 0.0f) attn_fma4(sum, base + u64(s) * 132ull + d4, w);
+    for (u32 s0 = 0u; s0 < splits; s0 += 32u) {
+        u32 s = s0 + lane, n = (splits - s0 < 32u) ? (splits - s0) : 32u;
+        float ml = (s < splits) ? base[u64(s) * 132ull + 129ull] : 0.0f;
+        float my_w = (ml > 0.0f) ? __expf(base[u64(s) * 132ull + 128ull] - best) : 0.0f;
+        for (u32 i = 0u; i < n; i++) { float w = __shfl_sync(0xFFFFFFFFu, my_w, i); if (w > 0.0f) attn_fma4(sum, base + u64(s0 + i) * 132ull + d4, w); }
     }
     mma::store_y4(out + u64(list) * 128ull + d4, make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv));
 }
-
 #endif

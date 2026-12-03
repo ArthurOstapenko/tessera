@@ -148,7 +148,12 @@ fn io_match(bf16: bool, form: &dyn Stored) -> bool {
     form.name() == if bf16 { "bf16" } else { "f32" }
 }
 
-fn split_count(kind: AttendKind, groups: usize, tune: tune::AttendTune<'_>) -> usize {
+fn split_count(
+    kind: AttendKind,
+    groups: usize,
+    window: usize,
+    tune: tune::AttendTune<'_>,
+) -> usize {
     if let Some(n) = tune.splits() {
         return n;
     }
@@ -159,6 +164,7 @@ fn split_count(kind: AttendKind, groups: usize, tune: tune::AttendTune<'_>) -> u
     let ends: &[usize] = match kind {
         AttendKind::Mla => &[8, 16, 64, 128],
         AttendKind::Mla64 => &[1, 2, 4, 8, 16],
+        AttendKind::Gqa if window > 2048 => &[2, 8, 16, 32, 64, 128],
         AttendKind::Gqa => &[16, 32, 64, 128],
     };
     (1usize << ends.iter().filter(|&&end| groups <= end).count()).min(cap)
@@ -598,7 +604,9 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     let entry = entry?;
     let eff = hgroups << usize::from(entry == MLA_I4_32_ENTRY);
     let r_groups = kind.row_groups(rows, heads, kv_heads, kv_form);
-    let splits = split_count(kind, r_groups * eff, tune);
+    let keys = tree.node(k).extents[1];
+    let window = a.mask.window(most);
+    let splits = split_count(kind, r_groups * eff, window.0, tune);
     let min_blocks = tune.min_blocks().map(|v| v as u32);
     let reduce_min_blocks = tune.reduce_min_blocks().map(|v| v as u32);
     let red_threads = tune.reduce_threads();
@@ -606,8 +614,6 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         red_threads.is_multiple_of(32),
         "reduce_threads={red_threads} (requires a multiple of 32)"
     );
-    let keys = tree.node(k).extents[1];
-    let window = a.mask.window(most);
     let stage = (kind.is_mla() && a.picked)
         .then(|| StageHost::plan(tune, rows, keys, context, kept, picks, window, kv_form))
         .flatten();

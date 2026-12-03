@@ -116,7 +116,7 @@ fn gqa_multirow_parity() {
             (FP8_FORM, false, "tessera_gqa_attend_fp8", 6e-3f32),
             (F32_FORM, false, "tessera_gqa_attend_f32", 6e-3f32),
         ] {
-            for splits in [1usize, 4usize] {
+            for splits in [1usize, 4usize, 64usize] {
                 let pins = if io_bf16 {
                     Pins::all(BF16_FORM).kept(kv_form)
                 } else {
@@ -197,7 +197,7 @@ fn gqa_multirow_mixed_slots() {
             (BF16_FORM, "tessera_gqa_attend_bf16"),
             (FP8_FORM, "tessera_gqa_attend_fp8"),
         ] {
-            for splits in [1usize, 4usize] {
+            for splits in [1usize, 4usize, 64usize] {
                 let mut dev = Device::guess(&settings)
                     .on(platform.clone())
                     .with_compute(Compute::Bf16)
