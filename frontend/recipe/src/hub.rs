@@ -48,6 +48,9 @@ pub(crate) struct Get<'a> {
 /// The file that marks an exlr8 release.
 const EXLR8: &str = "dense/exlr8-vocab.safetensors";
 
+/// The file prefix that marks an exlr8 release with manifests.
+const MANIFESTS: &str = "manifests/exlr8-manifest-";
+
 /// Dense files of the towers the engine does not run.
 const TOWERS: [&str; 2] = ["exlr8-extra-audio.", "exlr8-extra-vision."];
 
@@ -395,7 +398,8 @@ pub(crate) fn snapshot(
     } else {
         None
     };
-    let (layers, widths) = match manifest.filter(|_| names.iter().any(|n| n == EXLR8)) {
+    let exlr8 = names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS));
+    let (layers, widths) = match manifest.filter(|_| exlr8) {
         Some(name) => {
             let (layers, widths) =
                 read_manifest((repo, commit, name), (&names, &sizes), (&dir, files), get)?;
@@ -403,7 +407,7 @@ pub(crate) fn snapshot(
         }
         None => Default::default(),
     };
-    let mut want = match names.iter().any(|n| n == EXLR8) {
+    let mut want = match exlr8 {
         true => exlr8_files(&names, width.unwrap_or(WIDTH), manifest, layers.as_ref()),
         false => wanted(&names, folders.as_deref()),
     };

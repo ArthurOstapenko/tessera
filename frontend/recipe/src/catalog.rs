@@ -150,7 +150,7 @@ fn squash(text: &str) -> String {
 }
 
 /// The body at `url`, with redirects followed.
-fn fetch(url: &str) -> Result<String, Error> {
+pub(crate) fn fetch(url: &str) -> Result<String, Error> {
     let http = |e: ureq::Error| Error::Http(url.into(), e.to_string());
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(5))

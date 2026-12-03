@@ -10,6 +10,9 @@ mod dense_test;
 mod hub;
 #[cfg(test)]
 mod hub_test;
+pub mod kindling;
+#[cfg(test)]
+mod kindling_test;
 #[cfg(test)]
 mod lib_test;
 mod manifest;
@@ -42,6 +45,8 @@ pub enum Error {
     Http(String, String),
     #[error("model catalog: {0}")]
     Catalog(String),
+    #[error("kindling recipes: {0}")]
+    Kindling(String),
     #[error("weights need exactly one of path or hf")]
     Weights,
     #[error("no cache directory: set TESSERA_RECIPES")]

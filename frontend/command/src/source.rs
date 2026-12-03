@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_engine::progress::Progress;
 use tessera_engine::wasm::{Module, Trace};
+use tessera_recipe::kindling::Machine;
 use tessera_recipe::{Catalog, Files, Miss, Pick, Recipe};
 use tessera_serve::start::Options;
 
@@ -44,6 +45,8 @@ pub enum Origin {
     Builtin(&'static str),
     /// A catalog family's first pick that fits this machine.
     Catalog(String),
+    /// A recipe from kindlingai/recipes, as `<model>[:<backend>][:<N>x][@<ref>]`.
+    Kindling(String),
     /// A recipe paired with overriding weights.
     Paired(Box<Origin>, Box<Origin>),
 }
@@ -75,6 +78,9 @@ pub(crate) fn builtins() -> Vec<(&'static str, &'static str)> {
 
 /// The `--recipe` prefix that names a model catalog family.
 pub(crate) const CATALOG_PREFIX: &str = "catalog:";
+
+/// The `--recipe` prefix that names a kindlingai/recipes model.
+pub(crate) const KINDLING_PREFIX: &str = "kindling:";
 
 /// Catalog recipe `name`.
 pub fn builtin(name: &str) -> Option<Result<Recipe, Stop>> {
@@ -117,6 +123,17 @@ const UNSTAMPED: &str = "0.1.0";
 /// This build's release number. Unstamped builds skip version gates.
 fn release() -> Option<&'static str> {
     Some(env!("CARGO_PKG_VERSION")).filter(|v| *v != UNSTAMPED)
+}
+
+/// The kindlingai/recipes recipe `spec` names for this machine.
+fn kindling(spec: &str, cache: Option<&Path>) -> Result<Recipe, Stop> {
+    let specs = crate::size::specs(&tessera_frontend_settings::read());
+    let machine = Machine {
+        backend: &specs.backend,
+        version: release(),
+        bytes: crate::size::room(&specs),
+    };
+    Ok(tessera_recipe::kindling::open(spec, &machine, cache)?)
 }
 
 /// Bytes in decimal GB.
@@ -187,7 +204,10 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
                     _ => match value.strip_prefix(CATALOG_PREFIX) {
                         Some(family) => Origin::Catalog(family.into()),
                         None if family_named(&value) => Origin::Catalog(value),
-                        None => Origin::Recipe(value),
+                        None => match value.strip_prefix(KINDLING_PREFIX) {
+                            Some(spec) => Origin::Kindling(spec.into()),
+                            None => Origin::Recipe(value),
+                        },
                     },
                 };
                 if recipe.replace(found).is_some() {
@@ -245,13 +265,16 @@ impl Source {
         let (cache, token, dump_sites) = (settings.recipes, settings.hf_token, settings.dump_sites);
         let (recipe_side, model_side) = match &origin {
             Origin::Paired(r, m) => (Some(r.as_ref()), Some(m.as_ref())),
-            Origin::Recipe(_) | Origin::Builtin(_) | Origin::Catalog(_) => (Some(&origin), None),
+            Origin::Recipe(_) | Origin::Builtin(_) | Origin::Catalog(_) | Origin::Kindling(_) => {
+                (Some(&origin), None)
+            }
             Origin::Model(_) | Origin::Hub(_) => (None, Some(&origin)),
         };
         let recipe = match recipe_side {
             Some(Origin::Recipe(src)) => Some(Recipe::open(src, cache.as_deref())?),
             Some(Origin::Builtin(name)) => Some(builtin(name).ok_or(Stop::Usage)??),
             Some(Origin::Catalog(family)) => Some(choose(family)?.1),
+            Some(Origin::Kindling(spec)) => Some(kindling(spec, cache.as_deref())?),
             _ => None,
         };
         let manifest = manifest.or_else(|| {

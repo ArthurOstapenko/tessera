@@ -100,3 +100,12 @@ fn pairs_model_override() {
         .collect();
     assert!(split(&dup_model).is_err());
 }
+
+#[test]
+fn routes_kindling_recipes() {
+    let given: [String; 2] = ["--recipe".into(), "kindling:inkling-2-mini:metal".into()];
+    let Ok((Some(Origin::Kindling(spec)), _)) = split(&given) else {
+        panic!("a kindling: recipe routes");
+    };
+    assert_eq!(spec, "inkling-2-mini:metal");
+}

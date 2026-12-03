@@ -97,7 +97,11 @@ pub fn specs(settings: &Settings) -> Specs {
 
 /// Bytes of memory that weights can fill on this machine.
 pub fn available() -> u64 {
-    let specs = specs(&tessera_frontend_settings::read());
+    room(&specs(&tessera_frontend_settings::read()))
+}
+
+/// Bytes of memory that weights can fill on `specs`.
+pub fn room(specs: &Specs) -> u64 {
     let free = specs.free.unwrap_or(specs.memory);
     match specs.integrated && specs.backend != "metal" {
         true => free.min(specs.host[1]),

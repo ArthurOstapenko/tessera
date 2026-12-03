@@ -1,0 +1,63 @@
+use crate::kindling::{Index, Machine, Spec};
+
+#[test]
+fn parses_specs() {
+    let spec = Spec::parse("inkling-2-mini").unwrap();
+    assert_eq!(spec.model, "inkling-2-mini");
+    assert_eq!((spec.backend, spec.count), (None, None));
+    assert_eq!(spec.reference, "main");
+    let spec = Spec::parse("Hy4-Flash:2x:cuda@feat/x").unwrap();
+    assert_eq!(spec.model, "hy4-flash");
+    assert_eq!(spec.backend.as_deref(), Some("cuda"));
+    assert_eq!(spec.count, Some(2));
+    assert_eq!(spec.reference, "feat/x");
+    for bad in "|:metal|m:metal:cuda|m:1x:2x|m:|m@|m@../x|m@a b".split('|') {
+        assert!(Spec::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn picks_recipes() {
+    let mut entries = vec![
+        r#"{"path":"other/x/1x/a-gr8","model":"other","count":1,"status":"stable","kindling":{}}"#
+            .to_string(),
+    ];
+    for (path, status, backend, gb) in [
+        ("ink/mac/1x/a-tessera", "stable", "metal", 20),
+        ("ink/spark/1x/a-tessera", "stable", "cuda", 60),
+        ("ink/gpu/1x/a-tessera", "stable", "cuda", 25),
+        ("ink/old/1x/a-tessera", "retired", "cuda", 90),
+        ("ink/spark/2x/a-tessera", "stable", "cuda", 60),
+    ] {
+        let count = path.split('/').nth(2).unwrap().trim_end_matches('x');
+        entries.push(format!(
+            r#"{{"path":"{path}","model":"ink","count":{count},"status":"{status}","kindling":
+            {{"tessera":{{"backend":"{backend}","bytes":{gb}000000000,"tesserax":">=0.4.8"}}}}}}"#
+        ));
+    }
+    let index = Index::parse(&format!(r#"{{"recipes":[{}]}}"#, entries.join(","))).unwrap();
+    let v = Some("0.4.8");
+    for (spec, backend, version, gb, want) in [
+        ("ink", "metal", v, 32, "ink/mac/1x/a-tessera"),
+        ("ink", "cuda", v, 32, "ink/gpu/1x/a-tessera"),
+        ("ink", "cuda", v, 128, "ink/spark/1x/a-tessera"),
+        ("ink:cuda", "metal", v, 128, "ink/spark/1x/a-tessera"),
+        ("ink:2x", "cuda", v, 128, "ink/spark/2x/a-tessera"),
+        ("ink", "metal", v, 16, "needs 20.0 GB"),
+        ("other", "metal", v, 32, "models are ink"),
+        ("ink:rocm", "metal", v, 32, "kindling:ink:metal"),
+        ("ink", "metal", Some("0.0.9"), 32, "tesserax 0.0.9 runs"),
+    ] {
+        let bytes = gb * 1_000_000_000;
+        let machine = Machine {
+            backend,
+            version,
+            bytes,
+        };
+        let got = match index.pick(&Spec::parse(spec).unwrap(), &machine) {
+            Ok(entry) => entry.path.clone(),
+            Err(e) => e.to_string(),
+        };
+        assert!(got.contains(want), "{spec} on {backend}: {got}");
+    }
+}

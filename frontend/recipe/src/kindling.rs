@@ -1,0 +1,225 @@
+//! Recipes from the kindlingai/recipes repository.
+
+use crate::catalog::{Needs, fetch};
+use crate::{Error, Recipe, io};
+use serde::Deserialize;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// Where the repository's files are served.
+const RAW: &str = "https://raw.githubusercontent.com/kindlingai/recipes";
+
+const NO_MODEL: &str = "name a model: kindling:<model>[:<backend>][:<N>x][@<ref>]";
+const SELECTORS: &str = "give at most one backend and one <N>x count";
+const BAD_REF: &str = "a ref holds letters, digits and . _ - /";
+const NOT_ALONE: &str =
+    "this recipe needs files beside recipe.toml: clone the repository and pass the folder";
+
+/// `<model>[:<backend>][:<N>x][@<ref>]`.
+#[derive(Debug, PartialEq)]
+pub struct Spec {
+    pub model: String,
+    pub backend: Option<String>,
+    pub count: Option<u64>,
+    pub reference: String,
+}
+
+/// The machine a recipe must fit.
+pub struct Machine<'a> {
+    pub backend: &'a str,
+    /// This build's release. `None` skips version gates.
+    pub version: Option<&'a str>,
+    /// Bytes that weights can fill.
+    pub bytes: u64,
+}
+
+/// The repository's `index.json`.
+#[derive(Debug, Deserialize)]
+pub struct Index {
+    recipes: Vec<Entry>,
+}
+
+/// One recipe folder.
+#[derive(Debug, Deserialize)]
+pub struct Entry {
+    pub path: String,
+    model: String,
+    count: u64,
+    status: String,
+    kindling: Kindling,
+}
+
+#[derive(Debug, Deserialize)]
+struct Kindling {
+    tessera: Option<Tessera>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Tessera {
+    backend: String,
+    #[serde(flatten)]
+    needs: Needs,
+}
+
+impl Spec {
+    /// Reads `text`, the value after `kindling:`.
+    pub fn parse(text: &str) -> Result<Spec, Error> {
+        let bad = |why| Error::Source(format!("kindling:{text}"), why);
+        let (head, reference) = text.split_once('@').unwrap_or((text, "main"));
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b"._-/".contains(&b);
+        if reference.is_empty() || !reference.bytes().all(allowed) || !crate::safe_path(reference) {
+            return Err(bad(BAD_REF));
+        }
+        let mut parts = head.split(':');
+        let Some(model) = parts.next().filter(|m| !m.is_empty()) else {
+            return Err(bad(NO_MODEL));
+        };
+        let mut spec = Spec {
+            model: model.to_ascii_lowercase(),
+            backend: None,
+            count: None,
+            reference: reference.into(),
+        };
+        for part in parts {
+            let count = part.strip_suffix('x').and_then(|n| n.parse::<u64>().ok());
+            let fresh = match count.filter(|n| *n >= 1) {
+                Some(n) => spec.count.replace(n).is_none(),
+                None => !part.is_empty() && spec.backend.replace(part.into()).is_none(),
+            };
+            if !fresh {
+                return Err(bad(SELECTORS));
+            }
+        }
+        Ok(spec)
+    }
+}
+
+impl Index {
+    /// Reads index `text`.
+    pub fn parse(text: &str) -> Result<Index, Error> {
+        serde_json::from_str(text).map_err(|e| Error::Kindling(e.to_string()))
+    }
+
+    /// The largest recipe for `spec` that fits `machine`.
+    pub fn pick(&self, spec: &Spec, machine: &Machine) -> Result<&Entry, Error> {
+        let (model, count) = (&spec.model, spec.count.unwrap_or(1));
+        let backend = spec.backend.as_deref().unwrap_or(machine.backend);
+        let mut models = BTreeSet::new();
+        let mut choices = BTreeSet::new();
+        let mut matched = Vec::new();
+        for entry in &self.recipes {
+            let Some(tessera) = &entry.kindling.tessera else {
+                continue;
+            };
+            models.insert(entry.model.as_str());
+            if !entry.model.eq_ignore_ascii_case(model) || entry.status == "retired" {
+                continue;
+            }
+            choices.insert(match entry.count {
+                1 => format!("kindling:{}:{}", entry.model, tessera.backend),
+                n => format!("kindling:{}:{}:{n}x", entry.model, tessera.backend),
+            });
+            if tessera.backend == backend && entry.count == count {
+                matched.push((entry, &tessera.needs));
+            }
+        }
+        let fail = |text: String| Err(Error::Kindling(text));
+        if choices.is_empty() {
+            let models = Vec::from_iter(models).join(", ");
+            return fail(format!(
+                "no tessera recipe for {model}: models are {models}"
+            ));
+        }
+        if matched.is_empty() {
+            let choices = Vec::from_iter(choices).join(", ");
+            return fail(format!(
+                "no {model} recipe for {backend} at {count}x: try {choices}"
+            ));
+        }
+        if let Some(version) = machine.version {
+            matched.retain(|(_, needs)| needs.runs_on(version));
+            if matched.is_empty() {
+                return fail(format!(
+                    "{model} has no recipe that tesserax {version} runs"
+                ));
+            }
+        }
+        let mut least: Option<u64> = None;
+        let mut best: Option<(&Entry, u64)> = None;
+        let mut tie = None;
+        for (entry, needs) in matched {
+            if needs.bytes > machine.bytes {
+                least = Some(least.map_or(needs.bytes, |l| l.min(needs.bytes)));
+                continue;
+            }
+            match best {
+                Some((_, top)) if needs.bytes < top => {}
+                Some((_, top)) if needs.bytes == top => tie = Some(entry),
+                _ => (best, tie) = (Some((entry, needs.bytes)), None),
+            }
+        }
+        match (best, tie, least) {
+            (Some((a, _)), Some(b), _) => fail(format!(
+                "{} and {} need the same memory: pass one folder to --recipe",
+                a.path, b.path
+            )),
+            (Some((entry, _)), None, _) => Ok(entry),
+            (None, _, Some(need)) => fail(format!(
+                "{model} needs {:.1} GB and this machine has {:.1} GB",
+                need as f64 / 1e9,
+                machine.bytes as f64 / 1e9
+            )),
+            (None, _, None) => unreachable!("a matched recipe either fits or is too large"),
+        }
+    }
+}
+
+/// The recipe `text` names for `machine`, kept in `cache`.
+pub fn open(text: &str, machine: &Machine, cache: Option<&Path>) -> Result<Recipe, Error> {
+    let spec = Spec::parse(text)?;
+    let cache = cache.ok_or(Error::NoCache)?;
+    let index = Index::parse(&file(&spec.reference, "index.json", cache)?)?;
+    let entry = index.pick(&spec, machine)?;
+    if !crate::safe_path(&entry.path) {
+        return Err(Error::Kindling(format!("{}: unsafe path", entry.path)));
+    }
+    let name = format!("{}/recipe.toml", entry.path);
+    let text_at = file(&spec.reference, &name, cache)?;
+    let recipe = Recipe::parse(&text_at, &kept(&spec.reference, &name, cache))?;
+    if recipe.names.is_some() || recipe.module.is_some() || recipe.weights.path.is_some() {
+        return Err(Error::Source(format!("kindling:{text}"), NOT_ALONE));
+    }
+    Ok(recipe)
+}
+
+/// Where file `path` at `reference` is kept.
+fn kept(reference: &str, path: &str, cache: &Path) -> PathBuf {
+    cache.join("kindling").join(reference).join(path)
+}
+
+/// File `path` at `reference`, else its kept copy.
+fn file(reference: &str, path: &str, cache: &Path) -> Result<String, Error> {
+    let kept = kept(reference, path, cache);
+    // A commit never changes.
+    if crate::pinned(reference)
+        && let Ok(text) = std::fs::read_to_string(&kept)
+    {
+        return Ok(text);
+    }
+    match fetch(&format!("{RAW}/{reference}/{path}")) {
+        Ok(text) => {
+            if let Some(dir) = kept.parent() {
+                std::fs::create_dir_all(dir).map_err(io(dir))?;
+            }
+            std::fs::write(&kept, &text).map_err(io(&kept))?;
+            Ok(text)
+        }
+        Err(e) => match std::fs::read_to_string(&kept) {
+            Ok(text) => {
+                eprintln!("tesserax: {e}: using the kept copy");
+                Ok(text)
+            }
+            Err(_) => Err(e),
+        },
+    }
+}
