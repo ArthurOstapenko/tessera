@@ -1,8 +1,7 @@
 //! Fused CUDA RMSNorm with output activation gate.
 
-use tessera_device::f32_only;
 use tessera_graph::{Act, Op, Order, Stage, View};
-use tessera_lower::form::{Load as Stored, plain};
+use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
@@ -14,25 +13,54 @@ pub(crate) const SMALL_ROW_LIMIT: usize = 256;
 pub(crate) const MAX_ROWS: usize = (u32::MAX as usize) - 4;
 pub(crate) const MAX_WIDTH: usize = (u32::MAX as usize) - 128;
 
-fn pick_entry(warps: usize, w_bf16: bool) -> &'static str {
-    match (warps, w_bf16) {
-        (1, false) => "ng_w1_f32",
-        (1, true) => "ng_w1_bf16",
-        (_, false) => "ng_w4_f32",
-        (_, true) => "ng_w4_bf16",
+fn form_bf16(form: &dyn Stored) -> Option<bool> {
+    match form.name() {
+        "f32" => Some(false),
+        "bf16" => Some(true),
+        _ => None,
+    }
+}
+
+fn flag_bf16(flags: u8, bit: u8) -> bool {
+    (flags & (1 << bit)) != 0
+}
+
+fn flag_bytes(flags: u8, bit: u8, elems: usize) -> f64 {
+    (if flag_bf16(flags, bit) { 2 } else { 4 } * elems) as f64
+}
+
+fn pick_entry(warps: usize, flags: u8) -> &'static str {
+    match (warps, flags) {
+        (1, 0b0000) => "ng_w1_f32",
+        (1, 0b0010) => "ng_w1_wbf16",
+        (1, 0b1111) => "ng_w1_bf16",
+        (1, _) => "ng_w1_mixed",
+        (_, 0b0000) => "ng_w4_f32",
+        (_, 0b0010) => "ng_w4_wbf16",
+        (_, 0b1111) => "ng_w4_bf16",
+        (_, _) => "ng_w4_mixed",
+    }
+}
+
+fn kernel_name(flags: u8) -> &'static str {
+    match flags {
+        0b0000 => "norm_gate_cuda",
+        0b0010 => "norm_gate_cuda_wbf16",
+        0b1111 => "norm_gate_cuda_bf16",
+        _ => "norm_gate_cuda_mixed",
     }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.w_form.suffixed("norm_gate_cuda"),
+    name = kernel_name(self.flags),
     sizes = [self.rows, self.width, usize::from(self.silu)],
     work = self.rows * self.width,
     guess = GUESS * 0.2,
     order = Order::PerConfig,
     needs = ng_needs(self),
     accepts = ng_accepts,
-    emits = f32_only,
+    emits = ng_emits,
     source = ng_source(self),
     launches = ng_launches,
     shape = Shape::Grid {
@@ -46,7 +74,7 @@ fn pick_entry(warps: usize, w_bf16: bool) -> &'static str {
         self.width,
         self.warps,
         self.silu,
-        self.w_form.name(),
+        self.flags,
         self.tune,
     )),
 )]
@@ -56,7 +84,8 @@ struct NormGateCuda {
     warps: usize,
     eps: f32,
     silu: bool,
-    w_form: &'static dyn Stored,
+    /// Bitmask: bit0=x, bit1=w, bit2=z, bit3=out BF16 flags.
+    flags: u8,
     tune: base::Tune,
 }
 
@@ -65,22 +94,32 @@ fn ng_needs(k: &NormGateCuda) -> Needs {
 }
 
 fn ng_accepts(k: &NormGateCuda, input: usize, form: &dyn Stored) -> bool {
-    k.w_form.taken(input, 1, form)
+    let bit = match input {
+        0..=2 => input as u8,
+        _ => return false,
+    };
+    form_bf16(form) == Some(flag_bf16(k.flags, bit))
+}
+
+fn ng_emits(k: &NormGateCuda, form: &dyn Stored) -> bool {
+    form_bf16(form) == Some(flag_bf16(k.flags, 3))
 }
 
 fn ng_source(k: &NormGateCuda) -> Source {
-    PORT.source(k.tune, pick_entry(k.warps, k.w_form.name() == "bf16"))
+    PORT.source(k.tune, pick_entry(k.warps, k.flags))
 }
 
 fn ng_load(k: &NormGateCuda, _: usize) -> Option<Load> {
     let elems = k.rows * k.width;
-    let x_bytes = (4 * elems) as f64;
-    let w_bytes = k.w_form.bytes(k.width) as f64;
+    let x_bytes = flag_bytes(k.flags, 0, elems);
+    let w_bytes = flag_bytes(k.flags, 1, k.width);
+    let z_bytes = flag_bytes(k.flags, 2, elems);
+    let o_bytes = flag_bytes(k.flags, 3, elems);
     let trips = (k.width.div_ceil(128)) as f64;
     let reads = if k.width == 128 {
-        vec![x_bytes, w_bytes, x_bytes]
+        vec![x_bytes, w_bytes, z_bytes]
     } else {
-        vec![x_bytes, x_bytes, w_bytes, x_bytes]
+        vec![x_bytes, x_bytes, w_bytes, z_bytes]
     };
     Some(Load {
         threads: k.rows.div_ceil(k.warps) * k.warps * WARP_LANES,
@@ -89,19 +128,19 @@ fn ng_load(k: &NormGateCuda, _: usize) -> Option<Load> {
         trip: Ops {
             float: 20.0,
             loads: 3.0,
-            width: 16.0,
+            width: if k.flags == 0b1111 { 8.0 } else { 16.0 },
             fresh: 1.0,
             ..Ops::default()
         },
         reads,
-        written: x_bytes,
+        written: o_bytes,
         flight: 512.0,
         ..Load::default()
     })
 }
 
 fn ng_launches(k: &NormGateCuda, step: &Step) -> Vec<Launch> {
-    let act_silu = u32::from(k.silu);
+    let mode = u32::from(k.silu) | (u32::from(k.flags) << 1);
     vec![Launch {
         args: vec![
             step.read(0),
@@ -111,23 +150,24 @@ fn ng_launches(k: &NormGateCuda, step: &Step) -> Vec<Launch> {
             Arg::value(&k.eps),
             Arg::count(k.rows),
             Arg::count(k.width),
-            Arg::value(&act_silu),
+            Arg::value(&mode),
         ],
         shape: k.shape().expect("a grid"),
     }]
 }
 
-/// Peels unshared element-preserving reshapes off `t`.
+/// Peels unshared form-preserving reshapes off `t`.
 fn peel_reshapes(tree: &Tree, mut t: T, len: usize) -> T {
+    let want = tree.node(t).form.name();
     while !tree.root(t) {
         let node = tree.node(t);
-        if !matches!(node.term, Term::Op(Op::View(View::Reshape(_)))) || node.form.name() != "f32" {
+        if !matches!(node.term, Term::Op(Op::View(View::Reshape(_)))) || node.form.name() != want {
             break;
         }
         let Some(&inner) = node.args.first() else {
             break;
         };
-        if tree.node(inner).form.name() != "f32" || tree.elements(inner) != len {
+        if tree.node(inner).form.name() != want || tree.elements(inner) != len {
             break;
         }
         t = inner;
@@ -156,14 +196,15 @@ struct NgSite {
     silu: bool,
     rows: usize,
     width: usize,
-    w_form: &'static dyn Stored,
+    flags: u8,
 }
 
 fn match_site(tree: &Tree, at: T) -> Option<NgSite> {
     let node = tree.node(at);
-    if node.term != Term::Stage(Stage::Mul) || node.form.name() != "f32" {
+    if node.term != Term::Stage(Stage::Mul) {
         return None;
     }
+    let o_bf16 = form_bf16(writable(node.form))?;
     let [a, b] = node.args[..] else {
         return None;
     };
@@ -180,7 +221,7 @@ fn match_site(tree: &Tree, at: T) -> Option<NgSite> {
         }
         let n_node = tree.node(norm_t);
         let g_node = tree.node(gate_t);
-        if n_node.form.name() != "f32" || g_node.form.name() != "f32" {
+        if form_bf16(n_node.form).is_none() || form_bf16(g_node.form).is_none() {
             continue;
         }
         let Term::Stage(Stage::RmsNorm { eps }) = n_node.term else {
@@ -202,13 +243,13 @@ fn match_site(tree: &Tree, at: T) -> Option<NgSite> {
         };
         let z = peel_reshapes(tree, z_raw, len);
         let x_node = tree.node(x);
-        if x_node.form.name() != "f32" || tree.node(z).form.name() != "f32" {
+        let (Some(x_bf16), Some(z_bf16), Some(w_bf16)) = (
+            form_bf16(x_node.form),
+            form_bf16(tree.node(z).form),
+            form_bf16(plain(tree.node(w).form)),
+        ) else {
             continue;
-        }
-        let w_form = plain(tree.node(w).form);
-        if !matches!(w_form.name(), "f32" | "bf16") {
-            continue;
-        }
+        };
         let width = *x_node.shape.last()?;
         if width == 0
             || !width.is_multiple_of(4)
@@ -223,6 +264,10 @@ fn match_site(tree: &Tree, at: T) -> Option<NgSite> {
         if check_bounds(rows, width).is_none() {
             continue;
         }
+        let flags = u8::from(x_bf16)
+            | (u8::from(w_bf16) << 1)
+            | (u8::from(z_bf16) << 2)
+            | (u8::from(o_bf16) << 3);
         return Some(NgSite {
             x,
             w,
@@ -231,7 +276,7 @@ fn match_site(tree: &Tree, at: T) -> Option<NgSite> {
             silu,
             rows,
             width,
-            w_form,
+            flags,
         });
     }
     None
@@ -250,7 +295,7 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> 
         warps,
         eps: site.eps,
         silu: site.silu,
-        w_form: site.w_form,
+        flags: site.flags,
         tune: port.tune(&tree.knobs, &target),
     };
     Some(vec![Draft::new(
