@@ -24,6 +24,7 @@ use spec::{BlockSpec, Body, ConfigFile, Opener};
 use std::error::Error;
 
 pub use formats::Markers;
+pub use json::repair_tool_args;
 pub use reply::ResponseStream;
 
 /// One parsed piece from a model response.

@@ -5,7 +5,7 @@ mod template;
 #[cfg(test)]
 mod template_test;
 
-pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream};
+pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream, repair_tool_args};
 pub use template::{FunctionCall, Message, MessagePart, RenderOptions, Template, ToolCall};
 
 use std::error::Error;

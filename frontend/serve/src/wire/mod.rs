@@ -1,5 +1,8 @@
 //! Request bodies, their checks, and the OpenAI error object.
 
+#[cfg(test)]
+mod wire_test;
+
 use crate::Model;
 use crate::http::Response;
 use serde::Deserialize;
@@ -478,7 +481,7 @@ pub(crate) fn parse_args(value: Value) -> Result<Value, Refusal> {
         Value::String(s) => match serde_json::from_str::<Value>(&s) {
             Ok(Value::Object(map)) => Ok(Value::Object(map)),
             Err(err) if err.is_eof() && s.trim_start().starts_with('{') => {
-                Ok(crate::recover::partial_object(&s))
+                Ok(tessera_chat::repair_tool_args(&s))
             }
             _ => Err(bad("tool call arguments must be a JSON object", "messages")),
         },
