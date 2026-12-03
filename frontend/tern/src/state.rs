@@ -1,13 +1,17 @@
 //! The views' state: the transcript and the flags.
 
 use crate::compose::{Compose, Typed};
+use crate::page::Page;
 use crate::steps::Steps;
-use crate::{Msg, blocks};
+use crate::{Msg, blocks, board};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tern_sdk::ui::{self, Icon, Tone, Transition, Wrap};
 use tern_sdk::{Input, Node, View, nodes};
 use tessera_engine::progress::Event;
+use tessera_tasks::api::watch::Run;
 use tessera_tasks::task::Value;
 
 /// The chat editor's node id, from its keys.
@@ -55,6 +59,8 @@ pub(crate) enum Mode {
     #[default]
     Flow,
     Chat,
+    /// The serve page.
+    Page,
 }
 
 /// One chat answer's pieces and when they came.
@@ -107,6 +113,7 @@ pub(crate) struct State {
     tokens: usize,
     /// The model the chat talks with.
     pub(crate) model: Option<String>,
+    page: Page,
 }
 
 impl State {
@@ -240,7 +247,10 @@ impl State {
         if let Input::Key(key) = &input
             && key.is("ctrl+c")
         {
-            self.quit = true;
+            match self.mode {
+                Mode::Page => self.leave_page(now),
+                _ => self.quit = true,
+            }
         } else if self.ask.is_some() && self.answer().is_none() {
             self.reply(&input);
         } else if let Input::Msg(Msg::Focus, _) = &input {
@@ -250,7 +260,46 @@ impl State {
             && let Some(typed) = self.compose.key(key)
         {
             self.send(typed, now);
+        } else if self.mode == Mode::Page {
+            match &input {
+                Input::Key(key) if self.page.key(key) => self.leave_page(now),
+                Input::Msg(msg, _) => self.page.act(msg),
+                _ => {}
+            }
         }
+    }
+
+    /// Quits the page and keeps a line about the server.
+    fn leave_page(&mut self, now: Duration) {
+        let requests = board::metric("tessera:http_requests_total");
+        let up = board::uptime(now.saturating_sub(self.page.start));
+        self.push(
+            Block::Note(format!("served {requests} requests in {up}")),
+            now,
+        );
+        self.quit = true;
+    }
+
+    /// The server listens: the page opens.
+    pub(crate) fn bound(&mut self, addr: SocketAddr, connections: usize, now: Duration) {
+        self.mode = Mode::Page;
+        self.page.addr = Some(addr);
+        self.page.connections = connections;
+        self.page.start = now;
+    }
+
+    pub(crate) fn ready(&mut self, model: &str) {
+        self.page.model = Some(model.into());
+    }
+
+    pub(crate) fn began(&mut self, run: Arc<Run>) {
+        self.page.runs.push(run);
+    }
+
+    /// One page pass: a token sample, then old runs go.
+    pub(crate) fn tick(&mut self, now: Duration, tokens: u64) {
+        self.page.sample(now, tokens);
+        self.page.prune();
     }
 
     /// Answers the waiting `Ask` from a key or a button.
@@ -445,6 +494,17 @@ impl State {
     /// The chat's model, named before the first turn.
     pub(crate) fn model(&self) -> &str {
         self.model.as_deref().expect("a chat names its model first")
+    }
+
+    /// The serve page, with this process's steps and notes.
+    pub(crate) fn page_view(&self, now: Duration) -> View<Msg> {
+        let mut load = Vec::new();
+        for (i, entry) in self.entries.iter().enumerate() {
+            if let Block::Steps(_) | Block::Note(_) = entry.block {
+                load.push(blocks::view(&entry.block, now).key(format!("b{i}")));
+            }
+        }
+        board::view(&self.page, load, now)
     }
 }
 

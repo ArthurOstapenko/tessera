@@ -4,17 +4,16 @@
 mod messages_test;
 
 use crate::http::{Body, Request, Response};
-use crate::wire;
+use crate::wire::next_id;
 use crate::{Model, Slot};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use tessera_chat::{
     FunctionCall, Message, MessagePart, RenderOptions, ResponseEvent, ResponseParser, ToolCall,
 };
 use tessera_engine::Sampling;
-use tessera_tasks::api::{Finish, Params, Refused, Step};
+use tessera_tasks::api::{Finish, Params, Refused, Step, watch};
 use tessera_tasks::vision::decode_uri;
 
 /// Anthropic error payload with HTTP status.
@@ -188,13 +187,6 @@ struct Input {
     stop_sequences: Vec<String>,
     #[serde(default)]
     stream: bool,
-}
-
-/// Unique id for a message or tool use block.
-fn next_id(prefix: &str) -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}_{:x}{n:x}", wire::now())
 }
 
 /// Joins text blocks into one string.
@@ -504,7 +496,9 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
     };
     let (sink, steps) = mpsc::channel();
     let input_tokens = prompt.len();
-    let each = move |step: Step| sink.send(step).is_ok();
+    let id = next_id("msg");
+    let send = move |step: Step| sink.send(step).is_ok();
+    let each = watch::watched(&id, "/v1/messages", &model.info.name, input_tokens, send);
     generator
         .generate_visual(prompt, visual, params, Box::new(each))
         .map_err(|e| match e.downcast_ref::<Refused>() {
@@ -512,7 +506,7 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
             None => Fail::internal(e.to_string()),
         })?;
     Ok(Started {
-        id: next_id("msg"),
+        id,
         model: model.info.name.clone(),
         input_tokens,
         stream: input.stream,

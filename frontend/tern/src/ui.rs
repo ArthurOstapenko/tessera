@@ -4,17 +4,18 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tern_sdk::{Error, Font, Options, Session, Surface, SurfaceOptions};
 
 use crate::state::{EDITOR, Mode, State};
-use crate::{Msg, SHARED, Shared};
+use crate::{Msg, SHARED, Shared, board};
 
 /// The open surfaces.
 #[derive(Default)]
 struct Surfaces {
     flow: Option<Surface>,
     chat: Option<Surface>,
+    page: Option<Surface>,
 }
 
 /// A connected session, before the command runs.
@@ -46,6 +47,7 @@ pub fn connect() -> Option<Ui> {
         SHARED.set(shared.clone()).is_ok(),
         "one connect for each process"
     );
+    tessera_tasks::api::watch::set(shared.clone());
     Some(Ui { session, shared })
 }
 
@@ -80,35 +82,48 @@ fn read_and_blob(session: &mut Session<Msg>, path: &Path, mime: &str) -> Result<
 /// The chat composer's look: Tern draws the rest.
 const CHAT_CSS: &str = include_str!("chat.css");
 
-/// Opens or closes the chat surface, focusing its editor.
-fn chat_surface(
+/// Opens a surface when `want` turns on, closes when off.
+fn toggle(
     session: &mut Session<Msg>,
-    shared: &Shared,
-    open: &mut Surfaces,
-) -> Result<(), Error> {
-    let chat = shared.lock().mode == Mode::Chat;
-    match (chat, open.chat) {
+    slot: &mut Option<Surface>,
+    want: bool,
+    options: SurfaceOptions,
+) -> Result<bool, Error> {
+    match (want, *slot) {
         (true, None) => {
-            let sf = session.open(
-                SurfaceOptions::inline()
-                    .title("tesserax chat")
-                    .chat(true)
-                    .font(Font::Sans),
-            )?;
-            session.stylesheet(sf, "chat", Some(CHAT_CSS))?;
-            session.render(sf, shared.lock().chat_view(shared.now()))?;
-            session.focus(sf, Some(EDITOR))?;
-            // Push the title, then name the folded caption.
-            let title = format!("\x1b[22;0t\x1b]0;Chat with {}\x07", shared.lock().model());
-            session.write_raw(title.as_bytes())?;
-            open.chat = Some(sf);
+            *slot = Some(session.open(options.font(Font::Sans))?);
+            Ok(true)
         }
         (false, Some(sf)) => {
             session.close_surface(sf, false)?;
-            session.write_raw(b"\x1b[23;0t")?;
-            open.chat = None;
+            *slot = None;
+            Ok(false)
         }
-        _ => {}
+        _ => Ok(false),
+    }
+}
+
+/// Opens and closes the chat and page surfaces.
+fn surfaces(session: &mut Session<Msg>, shared: &Shared, open: &mut Surfaces) -> Result<(), Error> {
+    let mode = shared.lock().mode;
+    let chat = SurfaceOptions::inline().title("tesserax chat").chat(true);
+    let was = open.chat.is_some();
+    if toggle(session, &mut open.chat, mode == Mode::Chat, chat)? {
+        let sf = open.chat.expect("the chat surface just opened");
+        session.stylesheet(sf, "chat", Some(CHAT_CSS))?;
+        session.render(sf, shared.lock().chat_view(shared.now()))?;
+        session.focus(sf, Some(EDITOR))?;
+        // Push the title, then name the folded caption.
+        let title = format!("\x1b[22;0t\x1b]0;Chat with {}\x07", shared.lock().model());
+        session.write_raw(title.as_bytes())?;
+    } else if was && open.chat.is_none() {
+        session.write_raw(b"\x1b[23;0t")?;
+    }
+    let page = SurfaceOptions::screen().title("tesserax serve");
+    toggle(session, &mut open.page, mode == Mode::Page, page)?;
+    if open.page.is_some() {
+        let tokens = board::metric("tessera:generation_tokens_total");
+        shared.lock().tick(shared.now(), tokens);
     }
     Ok(())
 }
@@ -119,7 +134,9 @@ fn body(
     shared: &Arc<Shared>,
     open: &mut Surfaces,
 ) -> Result<(), Error> {
-    if let Some(input) = session.next(None)? {
+    // The page redraws its clocks each second.
+    let wait = open.page.map(|_| Duration::from_secs(1));
+    if let Some(input) = session.next(wait)? {
         shared.lock().input(input, shared.now());
         shared.changed.notify_all();
     }
@@ -130,7 +147,7 @@ fn body(
     if open.flow.is_none() && !shared.lock().is_empty() {
         open.flow = Some(open_flow(session)?);
     }
-    chat_surface(session, shared, open)?;
+    surfaces(session, shared, open)?;
     let previews = shared.lock().previews();
     for (index, path, mime) in previews {
         let blob = read_and_blob(session, &path, mime);
@@ -142,6 +159,10 @@ fn body(
     }
     if let Some(sf) = open.chat {
         let view = shared.lock().chat_view(shared.now());
+        session.render(sf, view)?;
+    }
+    if let Some(sf) = open.page {
+        let view = shared.lock().page_view(shared.now());
         session.render(sf, view)?;
     }
     Ok(())
@@ -170,15 +191,14 @@ impl Ui {
                 let state = shared.lock();
                 (state.done, state.quit, state.leave)
             };
-            if quit {
-                let _ = session.close();
-                return Ended::Stopped;
-            }
-            if done {
+            if quit || done {
                 if let Some(sf) = open.flow {
                     let _ = session.render(sf, shared.lock().view(shared.now()));
                 }
                 let _ = session.close();
+                if quit {
+                    return Ended::Stopped;
+                }
                 return Ended::Done(join(handle));
             }
             if leave {

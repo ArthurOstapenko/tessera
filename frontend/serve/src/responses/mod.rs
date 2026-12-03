@@ -6,17 +6,17 @@ mod stream;
 
 use crate::answer::{ask, budget, force_prefix, sampling};
 use crate::http::{Body, Request, Response};
-use crate::wire::{self, Bag, Bagged, Refusal, bad, paths, refuse};
+use crate::wire::{self, Bag, Bagged, Refusal, bad, next_id, paths, refuse};
 use crate::{Model, Slot, with_model};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::error::Error;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use stream::Meta;
 use tessera_chat::{FunctionCall, Message, RenderOptions, ResponseParser, ToolCall};
 use tessera_engine::Ask;
+use tessera_tasks::api::watch;
 use tessera_tasks::api::{Format, Params, Refused, Step, ToolChoice};
 
 /// Error returned by a response store backend.
@@ -73,13 +73,6 @@ impl ResponseStore for MemoryStore {
             .map_err(|_| "response store lock poisoned")?;
         Ok(map.remove(id).is_some())
     }
-}
-
-/// Generates a process-unique id with `prefix`.
-pub(super) fn next_id(prefix: &str) -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}_{:x}{n:x}", wire::now())
 }
 
 #[derive(Deserialize)]
@@ -650,7 +643,7 @@ fn start(
     model: &Model,
     store: Arc<dyn ResponseStore>,
     body: &[u8],
-    ask: Option<Ask>,
+    mut ask: Option<Ask>,
 ) -> Result<Started, Refusal> {
     let req: Create = wire::parse(model, body)?;
     if req.background == Some(true) {
@@ -764,7 +757,7 @@ fn start(
     };
     let input_tokens = prompt.len();
     let (sink, steps) = mpsc::channel();
-    let mut ask = ask;
+    let id = next_id("resp");
     let each = move |step: Step| {
         let last = matches!(step, Step::Done { .. });
         let sent = sink.send(step).is_ok();
@@ -773,6 +766,7 @@ fn start(
         }
         sent
     };
+    let each = watch::watched(&id, "/v1/responses", &model.info.name, input_tokens, each);
     generator
         .generate(prompt, params, Box::new(each))
         .map_err(|e| match e.downcast_ref::<Refused>() {
@@ -780,7 +774,7 @@ fn start(
             None => refuse(503, e.to_string(), None),
         })?;
     let meta = Meta {
-        id: next_id("resp"),
+        id,
         created_at: wire::now(),
         model: model.info.name.clone(),
         instructions: req.instructions,

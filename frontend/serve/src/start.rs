@@ -471,9 +471,11 @@ pub fn run(mut options: Options) -> Result<(), String> {
     }
     let key = options.api_key.take();
     let progress = options.progress.clone();
+    let max_connections = options.max_connections;
     let (models, failed) = spawn_all(options);
     let listener = TcpListener::bind((host.as_str(), port)).map_err(|e| e.to_string())?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
+    tessera_tasks::api::watch::bound(bound, max_connections);
     if let Some(path) = &port_file {
         write_port(path, bound.port()).map_err(|e| format!("{}: {e}", path.display()))?;
     }

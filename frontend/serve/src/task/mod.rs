@@ -189,11 +189,10 @@ impl<'a> Load<'a> {
                     .ranks
                     .follows()
                     .then(|| self.options.ranks.rank());
-                self.options.progress.note(&ready_line(
-                    &self.info.name,
-                    follower,
-                    self.started.elapsed().as_secs_f64(),
-                ));
+                let seconds = self.started.elapsed().as_secs_f64();
+                tessera_tasks::api::watch::ready(&self.info.name, seconds);
+                let line = ready_line(&self.info.name, follower, seconds);
+                self.options.progress.note(&line);
             }
         }
     }

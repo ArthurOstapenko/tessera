@@ -1,9 +1,13 @@
 //! Tern views for the `tesserax` command.
 
 mod blocks;
+mod board;
 mod compose;
 #[cfg(test)]
 mod compose_test;
+mod page;
+#[cfg(test)]
+mod page_test;
 mod shown;
 #[cfg(test)]
 mod shown_test;
@@ -19,11 +23,13 @@ pub use ui::{Ended, connect, leave};
 
 use shown::view;
 use state::State;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tern_sdk::Waker;
 use tessera_engine::progress::{Event, Progress, Report};
+use tessera_tasks::api::watch::{Run, Watch};
 use tessera_tasks::task::{Sink, Value};
 
 /// The views of this process, once connected.
@@ -45,6 +51,18 @@ enum Msg {
     Deny,
     /// The chat editor asked for the keys.
     Focus,
+    /// A page tab, by id.
+    Tab(String),
+    /// A requests filter, by id.
+    Filter(String),
+    /// A requests row, by run name.
+    Row(String),
+    /// Asks to cancel the selected run.
+    Cancel,
+    /// Closes the cancel prompt.
+    Keep,
+    /// Confirms the cancel.
+    Stop,
 }
 
 impl Shared {
@@ -87,6 +105,24 @@ impl Report for Shared {
 
     fn note(&self, text: &str) {
         self.change(|s, now| s.note(text, now));
+    }
+}
+
+impl Watch for Shared {
+    fn bound(&self, addr: SocketAddr, connections: usize) {
+        self.change(|s, now| s.bound(addr, connections, now));
+    }
+
+    fn ready(&self, model: &str, _seconds: f64) {
+        self.change(|s, _| s.ready(model));
+    }
+
+    fn began(&self, run: Arc<Run>) {
+        self.change(|s, _| s.began(run));
+    }
+
+    fn ended(&self) {
+        self.waker.wake();
     }
 }
 

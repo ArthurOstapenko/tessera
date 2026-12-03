@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde::de::{self, DeserializeOwned, IgnoredAny, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tessera_chat::{FunctionCall, Message, ToolCall};
 use tessera_engine::Penalties;
@@ -62,6 +63,13 @@ pub(crate) fn bad(message: impl Into<String>, param: &str) -> Refusal {
 pub(crate) fn now() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     since.map_or(0, |d| d.as_secs())
+}
+
+/// A process-unique id that starts with `prefix`.
+pub(crate) fn next_id(prefix: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}_{:x}{n:x}", now())
 }
 
 /// Whether `value` changes nothing. `None`: an unknown field.
