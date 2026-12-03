@@ -20,7 +20,7 @@ pub struct Coded {
     pub first: usize,
     /// Whether per-matrix scales and rotations wrap the product.
     pub turned: bool,
-    /// `1` vector, `2` SwiGLU, `3` softcap, `4` softcapped SwiGLU.
+    /// Post op: `1` vec, `2` SwiGLU, `3/4` cap, `5` ReLU^2.
     pub post: u32,
     /// Softcap ceiling when `post` is `3` or `4`.
     pub cap: f32,
@@ -61,23 +61,16 @@ fn match_softcap(tree: &Tree, at: T) -> Option<(T, f32)> {
     let Term::Stage(Stage::Scale(cap)) = tree.node(at).term else {
         return None;
     };
-    if !(cap > 0.0 && cap.is_finite()) {
-        return None;
-    }
-    let tanh_n = tree.node(at).args[0];
-    let &[in_scale] = tree.inner(tanh_n, &Term::Stage(Stage::Act(Act::Tanh)))? else {
+    let &[in_scale] = tree.inner(tree.node(at).args[0], &Term::Stage(Stage::Act(Act::Tanh)))?
+    else {
         return None;
     };
-    if tree.root(in_scale) {
-        return None;
-    }
     let Term::Stage(Stage::Scale(inv)) = tree.node(in_scale).term else {
         return None;
     };
-    if (inv * cap - 1.0).abs() > 1e-5 {
-        return None;
-    }
-    Some((tree.node(in_scale).args[0], cap))
+    let ok =
+        cap > 0.0 && cap.is_finite() && !tree.root(in_scale) && (inv * cap - 1.0).abs() <= 1e-5;
+    ok.then(|| (tree.node(in_scale).args[0], cap))
 }
 
 fn match_half_softcap(tree: &Tree, at: T) -> Option<(T, f32)> {
@@ -189,32 +182,25 @@ impl Coded {
         let &[count, n, k] = tree.node(codes).shape.as_slice() else {
             return None;
         };
-        let orig_bf16 = named(orig_x, "bf16");
-        if !tree.leaf(codes) || !(orig_bf16 || named(orig_x, "f32")) || !named(ids, "u32") {
-            return None;
-        }
-        if !n.is_multiple_of(block) || !k.is_multiple_of(block) {
+        let (orig_bf16, x_bf16);
+        orig_bf16 = named(orig_x, "bf16");
+        if !tree.leaf(codes)
+            || !(orig_bf16 || named(orig_x, "f32"))
+            || !named(ids, "u32")
+            || !n.is_multiple_of(block)
+            || !k.is_multiple_of(block)
+        {
             return None;
         }
         let rows = tree.elements(ids);
-        let orig_elems = tree.elements(orig_x);
-        if !orig_elems.is_multiple_of(k) {
-            return None;
-        }
-        let orig_x_rows = orig_elems / k;
-        if rows == 0 || orig_x_rows == 0 || !rows.is_multiple_of(orig_x_rows) {
-            return None;
-        }
+        let check_rows = |t: T| {
+            let (e, r) = (tree.elements(t), tree.elements(t) / k);
+            (rows > 0 && e.is_multiple_of(k) && r > 0 && rows.is_multiple_of(r)).then_some(r)
+        };
+        check_rows(orig_x)?;
         let x = Self::peel_expand(tree, orig_x, k);
-        let x_bf16 = named(x, "bf16");
-        let x_elems = tree.elements(x);
-        if !x_elems.is_multiple_of(k) {
-            return None;
-        }
-        let x_rows = x_elems / k;
-        if x_rows == 0 || !rows.is_multiple_of(x_rows) {
-            return None;
-        }
+        let x_rows = check_rows(x)?;
+        x_bf16 = named(x, "bf16");
         let first = tree.share(codes).and_then(|s| s.first_axis0()).unwrap_or(0);
         let site = Self {
             rows,
@@ -296,6 +282,17 @@ impl Coded {
             return Some(found);
         }
         let (a, b) = (node.args[0], *node.args.get(1)?);
+        if softcap
+            && a == b
+            && tree.joins_square(a)
+            && tree.node(a).term == Term::Stage(Stage::Act(Act::Relu))
+            && let &[inner] = tree.node(a).args.as_slice()
+            && !tree.root(inner)
+            && let Some((mut site, reads)) = Self::rotated(tree, inner, block)
+        {
+            site.post = 5;
+            return Some((site, reads));
+        }
         let silu = Term::Stage(Stage::Act(Act::Silu));
         for (cand, other) in [(a, b), (b, a)] {
             if cand == other || tree.root(cand) {

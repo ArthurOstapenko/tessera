@@ -39,6 +39,12 @@ TESSERA_FN void rocm_post_store(float v[4], const float sc[4], const float ex1[4
                 float half = (cap * tanhf(v[i] * inv)) * 0.5f;
                 v[i] = (half + half * tanhf(0.5f * v[i])) * ex[i];
             }
+        } else if (post == 5u) {
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) {
+                float r = fmaxf(v[i], 0.0f);
+                v[i] = r * r;
+            }
         }
     }
     *reinterpret_cast<float4*>(out + u64(row) * n + base) = make_float4(v[0], v[1], v[2], v[3]);

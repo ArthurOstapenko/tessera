@@ -189,30 +189,33 @@ fn picked_softcap_graph(dims: [u64; 4], repeat: bool, post: u32, cap: f32) -> Gr
     let row = |g: &mut Graph, st: Stage, args: Vec<NodeId>| {
         push_node(g, Op::Row(Row(vec![st])), args, ty.clone())
     };
-    let s1 = row(&mut g, Stage::Scale(cap.recip()), vec![cur]);
-    let th = row(&mut g, Stage::Act(Act::Tanh), vec![s1]);
-    let capped = row(&mut g, Stage::Scale(cap), vec![th]);
-    let out = if post == 3 {
-        capped
+    let out = if post == 5 {
+        let r = row(&mut g, Stage::Act(Act::Relu), vec![cur]);
+        row(&mut g, Stage::Mul, vec![r, r])
     } else {
-        g.entries[0].inputs.push(Port {
-            role: Role::Logits,
-            ty: ty.clone(),
-        });
-        let extra = push_node(
-            &mut g,
-            Op::Input { entry: 0, port: 2 },
-            Vec::new(),
-            ty.clone(),
-        );
-        let (half, g_half) = (
-            row(&mut g, Stage::Scale(0.5), vec![capped]),
-            row(&mut g, Stage::Scale(0.5), vec![cur]),
-        );
-        let g_th = row(&mut g, Stage::Act(Act::Tanh), vec![g_half]);
-        let swung = row(&mut g, Stage::Mul, vec![half, g_th]);
-        let lhs = row(&mut g, Stage::Add, vec![half, swung]);
-        row(&mut g, Stage::Mul, vec![lhs, extra])
+        let s1 = row(&mut g, Stage::Scale(cap.recip()), vec![cur]);
+        let th = row(&mut g, Stage::Act(Act::Tanh), vec![s1]);
+        let capped = row(&mut g, Stage::Scale(cap), vec![th]);
+        if post == 3 {
+            capped
+        } else {
+            g.entries[0].inputs.push(Port {
+                role: Role::Logits,
+                ty: ty.clone(),
+            });
+            let extra = push_node(
+                &mut g,
+                Op::Input { entry: 0, port: 2 },
+                Vec::new(),
+                ty.clone(),
+            );
+            let half = row(&mut g, Stage::Scale(0.5), vec![capped]);
+            let g_half = row(&mut g, Stage::Scale(0.5), vec![cur]);
+            let g_th = row(&mut g, Stage::Act(Act::Tanh), vec![g_half]);
+            let swung = row(&mut g, Stage::Mul, vec![half, g_th]);
+            let lhs = row(&mut g, Stage::Add, vec![half, swung]);
+            row(&mut g, Stage::Mul, vec![lhs, extra])
+        }
     };
     g.entries[0].outputs[0].node = out;
     g
@@ -226,7 +229,7 @@ fn cuda_picked_softcap_selection() {
         .on(cuda)
         .with_compute(Compute::Bf16)
         .pinned(Pins::default().pin("w", form));
-    for (post, cap) in [(3u32, 25.0f32), (4u32, 4.0f32)] {
+    for (post, cap) in [(3u32, 25.0f32), (4u32, 4.0f32), (5u32, 0.0f32)] {
         let g = picked_softcap_graph([128, 8, 2304, 1152], true, post, cap);
         for (m, want_entry) in [
             (1u64, "ptr_split_reduce"),
@@ -950,51 +953,42 @@ fn cuda_picked_trellis_parity() {
 
 #[test]
 fn cuda_picked_group_shared() {
-    let cuda = cuda_platform();
-    let form = named("trellis_mix_pmcgx").unwrap();
+    let (cuda, form) = (cuda_platform(), named("trellis_mix_pmcgx").unwrap());
     let mut g = picked_trellis([128, 8, 2304, 1152], true, true, 0);
-    let first_out = g.entries[0].outputs[0].node;
-    let ty = g.nodes[first_out.0 as usize].ty.clone();
-    // Duplicate picked_trellis sharing x and ids inputs.
-    let w_idx = g.weights.len() as u32;
+    let out0 = g.entries[0].outputs[0].node;
+    let ty = g.nodes[out0.0 as usize].ty.clone();
+    let w0 = g.weights.len() as u32;
     for i in 0..3 {
         let mut w = g.weights[i].clone();
         w.path.push(PathSeg::Field("2".into()));
         g.weights.push(w);
     }
-    let orig_len = g.nodes.len();
-    let mut remap = vec![NodeId(0); orig_len];
+    let (orig_len, mut remap) = (g.nodes.len(), vec![NodeId(0); g.nodes.len()]);
     for i in 0..orig_len {
         let n = g.nodes[i].clone();
-        if matches!(n.op, Op::Input { .. }) {
-            remap[i] = NodeId(i as u32);
-        } else {
-            let op = match n.op {
-                Op::Weight(k) => Op::Weight(k + w_idx),
-                other => other,
-            };
-            let args = n.args.iter().map(|a| remap[a.0 as usize]).collect();
-            remap[i] = push_node(&mut g, op, args, n.ty);
-        }
+        remap[i] = match n.op {
+            Op::Input { .. } => NodeId(i as u32),
+            op => {
+                let op = match op {
+                    Op::Weight(k) => Op::Weight(k + w0),
+                    o => o,
+                };
+                let args = n.args.iter().map(|a| remap[a.0 as usize]).collect();
+                push_node(&mut g, op, args, n.ty)
+            }
+        };
     }
-    let second_out = remap[first_out.0 as usize];
-    g.entries[0].outputs[0].node = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Add])),
-        vec![first_out, second_out],
-        ty,
-    );
+    let add = Op::Row(Row(vec![Stage::Add]));
+    let pair = vec![out0, remap[out0.0 as usize]];
+    g.entries[0].outputs[0].node = push_node(&mut g, add, pair, ty);
     let dev = Device::default()
         .on(cuda)
         .pinned(Pins::default().pin("w", form).pin("w.2", form));
     let plan = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
-    let is_grp = |s: &tessera_lower::Step| s.kernel.name() == "picked_trellis_group";
-    assert_eq!(plan.steps.iter().filter(|s| is_grp(s)).count(), 1);
-    assert_eq!(
-        plan.steps
-            .iter()
-            .filter(|s| s.rule == "picked_trellis" && !is_grp(s))
-            .count(),
-        2
-    );
+    let (mut g_n, mut p_n) = (0, 0);
+    for s in &plan.steps {
+        g_n += usize::from(s.kernel.name() == "picked_trellis_group");
+        p_n += usize::from(s.rule == "picked_trellis");
+    }
+    assert_eq!((g_n, p_n - g_n), (1, 2));
 }

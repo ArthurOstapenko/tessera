@@ -602,10 +602,9 @@ TESSERA_FN void picked_post(float v[4], const float* sv, u32 n, u32 e, u32 r, u3
     } else if (post == 4u) {
         float inv = 1.0f / cap;
         load_ex(u64(r) * n + base, ex);
-        for (u32 i = 0u; i < 4u; i++) {
-            float half = (cap * tanhf(v[i] * inv)) * 0.5f;
-            v[i] = (half + half * tanhf(0.5f * v[i])) * ex[i];
-        }
+        for (u32 i = 0u; i < 4u; i++) { float h = cap * tanhf(v[i] * inv) * 0.5f; v[i] = (h + h * tanhf(0.5f * v[i])) * ex[i]; }
+    } else if (post == 5u) {
+        for (u32 i = 0u; i < 4u; i++) { float r = fmaxf(v[i], 0.0f); v[i] = r * r; }
     }
 }
 
