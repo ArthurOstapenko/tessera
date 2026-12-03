@@ -2,6 +2,7 @@
 // Ported from spaCy. Copyright ExplosionAI GmbH, see LICENSE.md.
 
 use super::features::{Features, hash_string, thinc_hash, with_shape};
+use super::symbols::symbols;
 use std::collections::HashMap;
 use tessera_tokenize::spacy::Word;
 
@@ -17,7 +18,11 @@ fn hashes_match_spacy() {
     let mut lex = HashMap::new();
     lex.insert(hash_string("colour"), "color".into());
     let f = Features::new(lex);
-    assert_eq!((f.id("X"), f.id("Xxxx")), (101, 10_887_629_174_180_191_697));
+    assert_eq!(symbols().count(), 457);
+    assert_eq!(
+        (f.id(""), f.id("X"), f.id("_"), f.id("Xxxx")),
+        (0, 101, 456, 10_887_629_174_180_191_697)
+    );
     assert_eq!(
         (
             with_shape("C3PO", str::to_owned),

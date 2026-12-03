@@ -3,7 +3,7 @@
 
 //! A token's spaCy features, and their hash table rows.
 
-use super::symbols::{BASE_NORMS, SYMBOLS};
+use super::symbols::{BASE_NORMS, symbols};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use tessera_tokenize::spacy::{Word, is_space};
@@ -140,11 +140,7 @@ pub struct Features {
 impl Features {
     pub fn new(lexeme: HashMap<u64, String>) -> Self {
         Self {
-            symbols: SYMBOLS
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (*s, i as u64))
-                .collect(),
+            symbols: symbols().enumerate().map(|(i, s)| (s, i as u64)).collect(),
             base: BASE_NORMS.into_iter().collect(),
             lexeme,
         }
