@@ -2,8 +2,8 @@
 
 use super::moe_split::{DecodeKnobs, apply_decode_trip, propose_split};
 use super::{
-    PtrCastBf16, arg_bits, dtr_needs, find_matmul, is_k2_form, max_tiles, meta_len, pre_bf16_entry,
-    pre_len, pre_name, pre_smem, prefill_source_with, prep_entry, ptr_pre_defs,
+    PtrCastBf16, arg_bits, find_matmul, is_k2_form, k2_l2_ok, max_tiles, meta_len, pre_bf16_entry,
+    pre_len, pre_name, pre_needs, pre_smem, prefill_source_with, prep_entry, ptr_pre_defs,
     trellis_source_with,
 };
 use crate::{Backend, cuda_rule, f32_only, io_defs, needs};
@@ -46,11 +46,9 @@ const PTR_MIX_IN_BF16: u32 = 1 << 26;
 
 use super::tune::PickedTune;
 
-fn pre_needs(bytes: usize) -> Needs {
-    Needs {
-        mxfp8_tile: true,
-        ..dtr_needs(bytes)
-    }
+fn pre_smem_of(k: &PickedPrefill) -> usize {
+    let k2 = k.mx8 && k.site.turned && k.bits == 4 && k.book == 1;
+    pre_smem(k.bm, k.mx8, k2 && k2_l2_ok(k.bm, k.min_blocks))
 }
 
 fn picked_name(turned: bool, grouped: bool) -> &'static str {
@@ -458,7 +456,7 @@ fn pre_source(k: &PickedPrefill) -> Source {
     work = self.site.rows * self.site.n * self.site.k,
     accepts = pre_accepts,
     emits = self.site.emits(form),
-    needs = pre_needs(pre_smem(self.bm, self.mx8)),
+    needs = pre_needs(pre_smem_of(self)),
     order = if self.mix_k > 0 { Order::Any } else { Order::PerConfig },
     load_key = tessera_lower::load_key((
         (self.bm, self.mx8, self.min_blocks, self.site.y_bf16, self.site.o_bf16),
@@ -599,7 +597,7 @@ fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
         group: THREADS,
         trips: (s.k / BLOCK) as f64,
         flight: 1024.0,
-        group_bytes: pre_smem(k.bm, k.mx8) as f64,
+        group_bytes: pre_smem_of(k) as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;

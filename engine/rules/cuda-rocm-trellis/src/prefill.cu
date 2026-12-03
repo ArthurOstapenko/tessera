@@ -23,8 +23,11 @@ constexpr u32 DTR_TILE = 512u;
 #ifndef DTR_T4_BLK
 #define DTR_T4_BLK 2
 #endif
-#ifndef DTR_T8_BLK
+#ifdef DTR_T8_BLK
+#define DTR_T8_K2_BLK DTR_T8_BLK
+#else
 #define DTR_T8_BLK 2
+#define DTR_T8_K2_BLK (DTR_MX8 ? 3 : 2)
 #endif
 #ifndef DTR_T16_BLK
 #define DTR_T16_BLK ((!DTR_MX8 && __CUDA_ARCH__ < 800) ? 1 : 2)
@@ -541,23 +544,21 @@ extern "C" __global__ __launch_bounds__(256, DTR_RED_BLK) void dtr_reduce_epi(
 }
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
-template <u32 NT>
+template <u32 NT, bool K2_L2 = false>
 union alignas(16) ptr_pre_smem {
-    static constexpr u32 BS_K23 = DTR_MX8 ? 2u : 1u;
-    static constexpr u32 BS_K4 = (NT == 8u && DTR_MX8) ? 2u : 1u;
+    static constexpr u32 BS_K23 = DTR_MX8 ? 2u : 1u, BS_K4 = (NT == 8u && DTR_MX8) ? 2u : 1u;
     struct { u32 btab[BS_K23][NT * DTR_TILE]; u32 wtiles[1536]; } k23;
     struct { u32 btab[BS_K4][NT * DTR_TILE]; u32 wtiles[2048]; } k4;
     struct { float out[32][128]; u32 rot[4u * DTR_TILE]; u32 rids[8u * NT]; float wts[8u * NT]; } e;
 };
+template <u32 NT>
+union alignas(16) ptr_pre_smem<NT, true> {
+    struct { u32 btab[2][NT * DTR_TILE]; } k23;
+    struct { float out[32][128]; u32 rot[4u * DTR_TILE]; u32 rids[8u * NT]; float wts[8u * NT]; } e;
+};
 
-constexpr u32 PTR_XSLOT1 = 8u;
-constexpr u32 PTR_TILE_OUT = 16u;
-constexpr u32 PTR_TILE_EXTRA = 32u;
-constexpr u32 PTR_ROT_OUT = 64u;
-constexpr u32 PTR_MIX_OUT = 128u;
-constexpr u32 PTR_ZERO_PHASE = 1u << 24u;
-constexpr u32 PTR_MIX_W_BF16 = 1u << 25u;
-constexpr u32 PTR_MIX_IN_BF16 = 1u << 26u;
+constexpr u32 PTR_XSLOT1 = 8u, PTR_TILE_OUT = 16u, PTR_TILE_EXTRA = 32u, PTR_ROT_OUT = 64u, PTR_MIX_OUT = 128u;
+constexpr u32 PTR_ZERO_PHASE = 1u << 24u, PTR_MIX_W_BF16 = 1u << 25u, PTR_MIX_IN_BF16 = 1u << 26u;
 
 static __device__ __forceinline__ const u8* ptr_pre_mat(
     const u8* w, u32 n, u32 k, u32 bits, u32 e, u32& ek) {
@@ -700,9 +701,7 @@ static __device__ __forceinline__ void ptr_pre_load_x(
 }
 
 struct ptr_tile {
-    u32 ob, t, off, raw, nr, ek, max_t;
-    const u8* mat;
-    const u32* rids;
+    u32 ob, t, off, raw, nr, ek, max_t; const u8* mat; const u32* rids; bool keep_l2;
 };
 
 static __device__ __forceinline__ bool ptr_maybe_zero(
@@ -743,33 +742,39 @@ static __device__ __forceinline__ bool ptr_pre_start(
         return false;
     }
     pt.raw = first + b;
+    pt.keep_l2 = (pt.t + 1u < num_t && td[3] == b);
     if (bits != 0u && tid == 0u && pt.ob == 0u && (pt.t == 0u || td[-3] != b)) trellis::note_hit(w, b);
     pt.mat = ptr_pre_mat(w, n, k, bits, b, pt.ek);
     return true;
 }
 
-template <u32 K2, u32 BOOK, u32 NT, bool TURNED>
+template <u32 K2, u32 BOOK, u32 NT, bool TURNED, bool K2_L2 = false>
 static __device__ __forceinline__ void ptr_pre_body(
     const float* xpre_f, const u8* w, const float* sv, const trellis::o_t* extra,
     const float* aux, trellis::y_t* out, u32 n, u32 k, u32 post, float cap, ptr_tile pt,
-    ptr_pre_smem<NT>& sm) {
+    ptr_pre_smem<NT, K2_L2>& sm) {
     constexpr u32 TB = 16u * K2;
     u32 blk_total = k >> 7u, active_ti = (pt.nr + 7u) >> 3u;
-    u64 slot_off = ((post & PTR_XSLOT1) != 0u)
-                       ? (u64(pt.max_t) * blk_total * (NT * DTR_TILE))
-                       : 0ull;
+    u64 slot_off = ((post & PTR_XSLOT1) != 0u) ? (u64(pt.max_t) * blk_total * (NT * DTR_TILE)) : 0ull;
     const u32* xpre = reinterpret_cast<const u32*>(xpre_f) + slot_off;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     bool input_side = (*reinterpret_cast<const u32*>(w + 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
     u64 local = input_side ? (u64(pt.ob) * 64u) : (u64(pt.ob) * (k >> 1u));
     const u8* gb = pt.mat + local * TB;
-    bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * u64(TB);
-    trellis::word_map wm = dtr_map<K2, BOOK>(lane);
     float acc[NT][4];
     auto load_x = [&](u32* dst, u32 c0) { ptr_pre_load_x<NT>(dst, xpre, pt.t, c0, blk_total, active_ti, tid); };
-    if constexpr (K2 <= 6u) dtr_kloop<K2, BOOK, NT, ptr_pre_smem<NT>::BS_K23, 1536u>(gb, sG, aligned, blk_total, active_ti, tid, j, lane, wm, sm.k23.wtiles, sm.k23.btab, acc, load_x);
-    else dtr_kloop<K2, BOOK, NT, ptr_pre_smem<NT>::BS_K4, 2048u>(gb, sG, aligned, blk_total, active_ti, tid, j, lane, wm, sm.k4.wtiles, sm.k4.btab, acc, load_x);
+#if DTR_MX8
+    if constexpr (K2_L2 && K2 == 4u && BOOK == trellis::BOOK_MUL1) {
+        trellis::kloop_k2_mul1_mx8<NT>(gb, sG, blk_total, active_ti, j, lane, pt.keep_l2, sm.k23.btab, acc, load_x);
+    } else
+#endif
+    {
+        bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
+        trellis::word_map wm = dtr_map<K2, BOOK>(lane);
+        if constexpr (K2 <= 6u) dtr_kloop<K2, BOOK, NT, ptr_pre_smem<NT, K2_L2>::BS_K23, 1536u>(gb, sG, aligned, blk_total, active_ti, tid, j, lane, wm, sm.k23.wtiles, sm.k23.btab, acc, load_x);
+        else dtr_kloop<K2, BOOK, NT, ptr_pre_smem<NT, K2_L2>::BS_K4, 2048u>(gb, sG, aligned, blk_total, active_ti, tid, j, lane, wm, sm.k4.wtiles, sm.k4.btab, acc, load_x);
+    }
     prim::block_sync();
     bool tile_out = (post & PTR_TILE_OUT) != 0u, tile_extra = (post & PTR_TILE_EXTRA) != 0u;
     bool rot_out = (post & PTR_ROT_OUT) != 0u, mix_out = (post & PTR_MIX_OUT) != 0u;
@@ -789,16 +794,8 @@ static __device__ __forceinline__ void ptr_pre_body(
         for (u32 ti = 0u; ti < NT; ti++) {
             if (ti >= active_ti) break;
             u32 lr = (ti << 3u) + rc;
-            if (lr < pt.nr) {
-                u64 at = u64(sm.e.rids[lr]) * n + ob0 + col;
-                trellis::store_y(out, at, acc[ti][0]);
-                trellis::store_y(out, at + 8u, acc[ti][2]);
-            }
-            if (lr + 1u < pt.nr) {
-                u64 at = u64(sm.e.rids[lr + 1u]) * n + ob0 + col;
-                trellis::store_y(out, at, acc[ti][1]);
-                trellis::store_y(out, at + 8u, acc[ti][3]);
-            }
+            if (lr < pt.nr) { u64 at = u64(sm.e.rids[lr]) * n + ob0 + col; trellis::store_y(out, at, acc[ti][0]); trellis::store_y(out, at + 8u, acc[ti][2]); }
+            if (lr + 1u < pt.nr) { u64 at = u64(sm.e.rids[lr + 1u]) * n + ob0 + col; trellis::store_y(out, at, acc[ti][1]); trellis::store_y(out, at + 8u, acc[ti][3]); }
         }
         return;
     }
@@ -835,9 +832,7 @@ static __device__ __forceinline__ void ptr_pre_body(
             }
             prim::block_sync();
             u32 n_v4 = n_ti * (DTR_TILE >> 2u);
-            uint4* dst = reinterpret_cast<uint4*>(
-                reinterpret_cast<u32*>(out) + (u64(pt.t) * nblk + pt.ob) * (NT * DTR_TILE) +
-                h * DTR_TILE);
+            uint4* dst = reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) + (u64(pt.t) * nblk + pt.ob) * (NT * DTR_TILE) + h * DTR_TILE);
             const uint4* src = reinterpret_cast<const uint4*>(sm.e.rot);
             for (u32 i = tid; i < n_v4; i += 256u) ptr_store_cs_v4(dst + i, src[i]);
         } else {
@@ -863,9 +858,7 @@ static __device__ __forceinline__ void ptr_pre_body(
                         atomicAdd(dst, a0); atomicAdd(dst + 1u, a1); atomicAdd(dst + 2u, a2); atomicAdd(dst + 3u, a3);
 #endif
 #endif
-                    } else {
-                        trellis::store_y4(out + u64(row_id) * n + base, make_float4(v[0], v[1], v[2], v[3]));
-                    }
+                    } else trellis::store_y4(out + u64(row_id) * n + base, make_float4(v[0], v[1], v[2], v[3]));
                 }
             }
         }
@@ -903,9 +896,10 @@ static __device__ void ptr_pre_pmcgx_go(PTR_PRE_P, u32 post, float cap, const pt
 #define PTR_PRE_ARGS const float* xpre, const u8* w, const u32* meta, const float* sv, const trellis::o_t* extra, const float* aux, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count, u32 first, u32 bits, u32 book, u32 turned, u32 post, float cap
 #define PTR_PRE_FAST(NAME, K, BOOK, NT, BLK) extern "C" __global__ __launch_bounds__(256, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
     (void)bits; (void)book; (void)turned; if (ptr_maybe_zero(out, rows, n, post)) return; \
-    __shared__ ptr_pre_smem<NT> sm; ptr_tile pt; \
+    constexpr bool L2 = DTR_MX8 && (K) == 4u && (BOOK) == trellis::BOOK_MUL1 && ((NT) == 8u ? (BLK) < 4 : (BLK) < 3); \
+    __shared__ ptr_pre_smem<NT, L2> sm; ptr_tile pt; \
     if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, K, post, sm.e.rids, pt)) return; \
-    ptr_pre_body<K, BOOK, NT, true>(PTR_PRE_A, post, cap, pt, sm); }
+    ptr_pre_body<K, BOOK, NT, true, L2>(PTR_PRE_A, post, cap, pt, sm); }
 #define PTR_PRE_PMCGX(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(256, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
     (void)book; (void)turned; if (ptr_maybe_zero(out, rows, n, post)) return; \
     __shared__ ptr_pre_smem<NT> sm; ptr_tile pt; \
@@ -923,7 +917,7 @@ PTR_PRE_PMCGX(ptr_pre16_pmcgx_t, 16u, PTR_T16_BLK)
 #if PRE_ONLY_NT == 16
 #define PTR_M1(N, K) PTR_PRE_FAST(ptr_pre16_##N, K, trellis::BOOK_MUL1, 16u, PTR_T16_BLK)
 #else
-#define PTR_M1(N, K) PTR_PRE_FAST(ptr_pre8_##N, K, trellis::BOOK_MUL1, 8u, DTR_T8_BLK)
+#define PTR_M1(N, K) PTR_PRE_FAST(ptr_pre8_##N, K, trellis::BOOK_MUL1, 8u, (K == 4u ? DTR_T8_K2_BLK : DTR_T8_BLK))
 #endif
 #if PRE_ONLY_K2 == 4
 PTR_M1(k2_mul1_t, 4u)

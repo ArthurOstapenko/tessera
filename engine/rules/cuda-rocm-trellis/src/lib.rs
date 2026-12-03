@@ -310,11 +310,28 @@ pub(crate) fn pre_len(rows: usize, count: usize, k: usize, bm: usize) -> usize {
     max_tiles(rows, count, bm) * (k / BLOCK) * (bm / 8) * 512
 }
 
-pub(crate) fn pre_smem(bm: usize, mx8: bool) -> usize {
-    match (mx8, bm) {
-        (true, 128) => 2 * 16 * 272 * 4 + 1536 * 4,
-        (true, _) => 2 * 8 * 272 * 4 + 2048 * 4,
-        (false, _) => ((bm / 8) * 512 * 4 + 2048 * 4).max(25088),
+pub(crate) fn pre_needs(bytes: usize) -> Needs {
+    Needs {
+        mxfp8_tile: true,
+        ..dtr_needs(bytes)
+    }
+}
+
+pub(crate) fn k2_l2_ok(bm: usize, min_blocks: Option<u32>) -> bool {
+    match (bm, min_blocks) {
+        (128, Some(b)) => b < 3,
+        (_, Some(b)) => b < 4,
+        _ => true,
+    }
+}
+
+pub(crate) fn pre_smem(bm: usize, mx8: bool, k2_l2: bool) -> usize {
+    match (mx8, k2_l2, bm) {
+        (true, true, 128) => 2 * 16 * 272 * 4,
+        (true, true, _) => 32 * 128 * 4 + 4 * 272 * 4 + 2 * 64 * 4,
+        (true, false, 128) => 2 * 16 * 272 * 4 + 1536 * 4,
+        (true, false, _) => 2 * 8 * 272 * 4 + 2048 * 4,
+        (false, _, _) => ((bm / 8) * 512 * 4 + 2048 * 4).max(25088),
     }
 }
 

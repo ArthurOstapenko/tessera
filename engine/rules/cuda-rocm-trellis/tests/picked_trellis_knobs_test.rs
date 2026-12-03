@@ -448,3 +448,186 @@ fn picked_auto_split_lower() {
         (1, "ptr_k2_mul1_t")
     );
 }
+
+#[test]
+fn picked_k2_smem_lower() {
+    let plat = cuda_platform();
+    let g_t = picked_trellis(
+        [EXPERTS as u64, TOP_K as u64, INP as u64, OUT as u64],
+        true,
+        true,
+        0,
+    );
+    let g_u = picked_trellis(
+        [EXPERTS as u64, TOP_K as u64, INP as u64, OUT as u64],
+        false,
+        true,
+        0,
+    );
+    let pre_step = |g, form, rows, specs| {
+        let dev = dev_with(plat.clone(), form, false, specs)
+            .with_compute(Compute::Bf16)
+            .favoring("picked_trellis_prefill");
+        let plan = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
+        plan.steps
+            .into_iter()
+            .find(|s| s.rule == "picked_trellis_prefill" && s.kernel.name().contains("picked_pre"))
+            .unwrap()
+    };
+    for (g, form, rows, specs, want_entry, want_smem) in [
+        (
+            &g_t,
+            "trellis_k2_mul1",
+            48,
+            "",
+            "ptr_pre8_k2_mul1_t",
+            21_248,
+        ),
+        (
+            &g_t,
+            "trellis_k2_mul1",
+            256,
+            "",
+            "ptr_pre16_k2_mul1_t",
+            34_816,
+        ),
+        (
+            &g_t,
+            "trellis_k3_mul1",
+            48,
+            "",
+            "ptr_pre8_k3_mul1_t",
+            25_600,
+        ),
+        (
+            &g_t,
+            "trellis_k3_mul1",
+            256,
+            "",
+            "ptr_pre16_k3_mul1_t",
+            40_960,
+        ),
+        (
+            &g_t,
+            "trellis_k2_mul1",
+            48,
+            "pre_min_blocks=4",
+            "ptr_pre8_k2_mul1_t",
+            25_600,
+        ),
+        (
+            &g_t,
+            "trellis_k2_mul1",
+            256,
+            "pre_min_blocks=3",
+            "ptr_pre16_k2_mul1_t",
+            40_960,
+        ),
+        (&g_u, "trellis_k2_mul1", 48, "", "ptr_pre8_gen", 25_600),
+    ] {
+        let step = pre_step(g, form, rows, specs);
+        assert_eq!(entry_of(&step), want_entry);
+        assert_eq!(step.kernel.needs().group_bytes, want_smem, "{want_entry}");
+    }
+}
+
+#[test]
+fn picked_k2_prefill_parity() {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let tiny = linear(&[Dim::bounded(Rows, 64)], 64, 64);
+    let probe = lower(&tiny, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
+    let plat = open(probe, &settings).unwrap().platform();
+    if plat.row.as_ref().and_then(|r| r.mxfp8_tile).is_none() {
+        return;
+    }
+    let mut rng = Noise(0x2E11_4B07);
+    let stored = named("trellis_k2_mul1").unwrap();
+    let dims = [EXPERTS as u64, TOP_K as u64, INP as u64, OUT as u64];
+    for (side, post, m, bf16_out) in [
+        (1u32, 0u32, 53usize, false),
+        (2, 0, 192, false),
+        (1, 2, 53, false),
+        (2, 1, 64, true),
+    ] {
+        let graph = picked_trellis(dims, true, true, post);
+        let packed_bytes = pack_weights("trellis_k2_mul1", None, side, &mut rng);
+        let w_f32 = Tensor::f32(vec![EXPERTS, OUT, INP], stored.unpack_all(&packed_bytes));
+        let mut aux_w = vec![
+            rand_tensor(vec![EXPERTS, INP], &mut rng),
+            rand_tensor(vec![EXPERTS, OUT], &mut rng),
+        ];
+        if post == 1 {
+            aux_w.push(rand_tensor(vec![OUT], &mut rng));
+        }
+        let mut cpu_w = vec![w_f32];
+        cpu_w.extend(aux_w.iter().cloned());
+        // Skew ids to exercise partial and multi-tile paths.
+        let ids: Vec<u32> = (0..m * TOP_K)
+            .map(|i| ((i * 3 + (i / 17)) % EXPERTS) as u32)
+            .collect();
+        let mut args = vec![
+            rand_tensor(vec![m, INP], &mut rng),
+            Tensor::u32(vec![m, TOP_K], ids),
+        ];
+        if post == 2 {
+            args.push(rand_tensor(vec![m, TOP_K, OUT], &mut rng));
+        }
+        let expected = run(&graph, &cpu_w, 0, &args).unwrap();
+        let exp_f = expected[0].floats().unwrap();
+        let want = if bf16_out {
+            BF16_FORM.roundtrip(exp_f)
+        } else {
+            exp_f.to_vec()
+        };
+        let packed = Weight::Packed(stored, packed_bytes);
+        let mut runs_out = Vec::new();
+        for (bm, base_entry) in [(64, "ptr_pre8_k2_mul1_t"), (128, "ptr_pre16_k2_mul1_t")] {
+            let want_entry = if bf16_out {
+                format!("{base_entry}_yb")
+            } else {
+                base_entry.to_string()
+            };
+            let dev = dev_with(
+                plat.clone(),
+                "trellis_k2_mul1",
+                bf16_out,
+                &format!("pre_bm={bm}"),
+            )
+            .with_compute(Compute::Bf16)
+            .favoring("picked_trellis_prefill");
+            let plan = lower(&graph, 0, &[(Rows, m as u64)], &dev).unwrap();
+            let pre = plan
+                .steps
+                .iter()
+                .find(|s| {
+                    s.rule == "picked_trellis_prefill" && s.kernel.name().contains("picked_pre")
+                })
+                .unwrap();
+            assert_eq!(entry_of(pre), want_entry);
+            let mut runner = open(plan, &settings).unwrap();
+            runner.load_weight(0, &packed).unwrap();
+            for (idx, w) in aux_w.iter().enumerate() {
+                runner.load((idx + 1) as u32, w.view()).unwrap();
+            }
+            let views: Vec<_> = args.iter().map(Tensor::view).collect();
+            let got = runner.run(&views).unwrap().remove(0);
+            let got_f = got.floats().unwrap().to_vec();
+            let cos = cosine_f32(&got_f, &want);
+            assert!(
+                cos >= 0.995,
+                "k2_mul1 prefill side={side} post={post} m={m} bm={bm} bf16={bf16_out}: cos={cos}"
+            );
+            runs_out.push(got_f);
+        }
+        assert_eq!(
+            max_abs_diff(&runs_out[0], &runs_out[1]),
+            0.0,
+            "bm=64 vs bm=128 exact parity side={side} post={post} m={m} bf16={bf16_out}"
+        );
+    }
+}
