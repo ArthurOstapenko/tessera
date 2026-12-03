@@ -1,17 +1,22 @@
-# Hy4-flash exlr8 k4 (BF16 dense, FP8 KV, DFly2) across 2x GB10 at 6x 1M context.
+# Hy4-flash exlr8 k4 (MXFP8 weights, BF16 operand compute, INT4 KV, DFly2) across 2x GB10 TP=2 at 11x 1M context.
 name = "hy4-flash-gb10x2"
-about = "Hy4-flash exlr8 k4 (BF16 dense) for 2x GB10 TP=2 with 6M pooled FP8 KV and DFly2"
+about = "Hy4-flash exlr8 k4 (MXFP8, BF16 compute) for 2x GB10 TP=2 with 11M pooled INT4 KV and DFly2"
 
 [weights]
 hf = "bertholomus/Hy4-flash-exlr8-k2-k3-k4@5ebe6f555f0db53dbf654a537fb7645cd33dfc65"
 
+[lower]
+compute = "bf16"
+
 [serve]
 task = "generate"
 manifest = "k4"
+weight_dtype = "mxfp8"
 max_model_len = 1048576
-slots = 6
-kv_dtype = "fp8"
-kv_cache_tokens = 6291456
+slots = 11
+kv_dtype = "int4"
+kv_cache_tokens = 11534336
 moe = "tp"
 sums = "arx"
 mtp = 5
+spec_len = 5
