@@ -143,7 +143,7 @@ pub fn generic(
             };
             Some(Box::new(model))
         }
-        "metal" | "rocm" => {
+        "metal" | "rocm" | "intel" => {
             let (mut fit, [r, s, w]) = match backend {
                 "metal" => (m4_fit(), [0.85, 0.60, 0.75]),
                 _ => (strix_halo_fit(), [0.87, 0.46, 0.80]),
@@ -156,7 +156,7 @@ pub fn generic(
             fit.cached = (fit.cached * scale).max(bandwidth * 2.0);
             fit.rate *= scale;
             fit.tile *= scale;
-            if backend == "rocm" && group_bytes > 0 {
+            if matches!(backend, "rocm" | "intel") && group_bytes > 0 {
                 fit.store = 256e3 + group_bytes as f64;
             }
             Some(Box::new(fit.pool(name)))

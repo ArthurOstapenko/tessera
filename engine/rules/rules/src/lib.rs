@@ -8,6 +8,7 @@ use tessera_cuda_linear as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
+use tessera_intel_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_metal_attention as _;

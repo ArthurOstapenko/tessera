@@ -1,0 +1,129 @@
+// Shared Intel Xe2 OpenCL C helpers and epilogue fusion.
+
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+
+#define EPI_NONE 0u
+#define EPI_ADD 1u
+#define EPI_BIAS 2u
+#define EPI_SILU_MUL 3u
+#define EPI_MUL 4u
+#define EPI_SILU 5u
+#define EPI_GELU_TANH 6u
+#define EPI_GELU 7u
+#define EPI_BIAS_ADD 8u
+#define EPI_SIGMOID_MUL 9u
+#define EPI_SIGMOID 10u
+#define EPI_TANH_MUL 11u
+#define EPI_TANH 12u
+#define EPI_CODE_MASK 15u
+#define EPI_BIAS_BF16 16u
+
+static inline ushort f2bf(float x) {
+    uint b = as_uint(x);
+    return (ushort)((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
+}
+
+static inline uint pack2_bf(float a, float b) {
+    return (uint)f2bf(a) | ((uint)f2bf(b) << 16u);
+}
+
+static inline float bf2f(ushort x) {
+    return as_float((uint)x << 16u);
+}
+
+static inline ushort e4m3_bf(uchar x) {
+    uint s = ((uint)x & 0x80u) << 8u;
+    uint e = ((uint)x >> 3u) & 0x0fu;
+    uint m = (uint)x & 0x07u;
+    if (e != 0u) {
+        return (ushort)(s | ((e + 120u) << 7u) | (m << 4u));
+    }
+    uint b = as_uint((float)m * 0.001953125f);
+    return (ushort)(s | (b >> 16u));
+}
+
+static inline float e4m3_f32(uchar x) {
+    return bf2f(e4m3_bf(x));
+}
+
+static inline float load_f16_le(global const uchar *b) {
+    ushort sh = (ushort)b[0] | ((ushort)b[1] << 8u);
+    return (float)as_half(sh);
+}
+
+static inline float load_f16_le_local(local const uchar *b) {
+    ushort sh = (ushort)b[0] | ((ushort)b[1] << 8u);
+    return (float)as_half(sh);
+}
+
+static inline float load_bias_1(global const uchar *p, uint col, bool bf16) {
+    if (bf16) {
+        return bf2f(((global const ushort *)p)[col]);
+    }
+    return ((global const float *)p)[col];
+}
+
+static inline float apply_epi(float v, uint code, float o) {
+    if (code == EPI_ADD || code == EPI_BIAS || code == EPI_BIAS_ADD) {
+        return v + o;
+    }
+    if (code == EPI_SILU_MUL) {
+        return (v / (1.0f + exp(-v))) * o;
+    }
+    if (code == EPI_MUL) {
+        return v * o;
+    }
+    if (code == EPI_SILU) {
+        return v / (1.0f + exp(-v));
+    }
+    if (code == EPI_GELU_TANH) {
+        float x = v + o;
+        return 0.5f * x * (1.0f + tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+    }
+    if (code == EPI_GELU) {
+        float x = v + o;
+        return 0.5f * x * (1.0f + erf(x * 0.7071067811865475244f));
+    }
+    if (code == EPI_SIGMOID_MUL) {
+        return (1.0f / (1.0f + exp(-v))) * o;
+    }
+    if (code == EPI_SIGMOID) {
+        return 1.0f / (1.0f + exp(-v));
+    }
+    if (code == EPI_TANH_MUL) {
+        return tanh(v) * o;
+    }
+    if (code == EPI_TANH) {
+        return tanh(v);
+    }
+    return v;
+}
+
+static inline void store_epi_1(
+    float v,
+    global const float *other,
+    global const uchar *bias_p,
+    global float *out,
+    uint row,
+    uint col,
+    uint n,
+    uint mode) {
+    ulong idx = (ulong)row * n + col;
+    uint code = mode & EPI_CODE_MASK;
+    if (code != EPI_NONE) {
+        bool bf16 = (mode & EPI_BIAS_BF16) != 0u;
+        float o = 0.0f;
+        if (code == EPI_BIAS || code == EPI_GELU_TANH || code == EPI_GELU) {
+            o = load_bias_1((global const uchar *)other, col, bf16);
+        } else if (code == EPI_BIAS_ADD) {
+            o = load_bias_1(bias_p, col, bf16) + other[idx];
+        } else if (code == EPI_ADD || code == EPI_SILU_MUL || code == EPI_MUL ||
+                   code == EPI_SIGMOID_MUL || code == EPI_TANH_MUL) {
+            o = other[idx];
+        }
+        v = apply_epi(v, code, o);
+    }
+    out[idx] = v;
+}

@@ -1,0 +1,781 @@
+// Intel Xe2 SIMD16 decode GEMV kernels.
+
+#ifndef SG_COUNT
+#define SG_COUNT 8u
+#endif
+#define MAX_M 8u
+
+#define GEMV_SIG \
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void INTEL_GEMV_ENTRY( \
+    global const float *x, \
+    global const uchar *w_raw, \
+    global const float *other, \
+    global const uchar *bias_p, \
+    global float *out, \
+    uint m, \
+    uint n, \
+    uint k, \
+    uint mode)
+
+constant float E4M3_LUT[256] = {
+    0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
+    0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
+    0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
+    0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
+    0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,
+    0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,
+    0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,
+    1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
+    2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,
+    4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
+    8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
+    16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
+    32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,
+    64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,
+    128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f,
+    256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, 0.0f,
+    -0.0f, -0.001953125f, -0.00390625f, -0.005859375f, -0.0078125f, -0.009765625f, -0.01171875f, -0.013671875f,
+    -0.015625f, -0.017578125f, -0.01953125f, -0.021484375f, -0.0234375f, -0.025390625f, -0.02734375f, -0.029296875f,
+    -0.03125f, -0.03515625f, -0.0390625f, -0.04296875f, -0.046875f, -0.05078125f, -0.0546875f, -0.05859375f,
+    -0.0625f, -0.0703125f, -0.078125f, -0.0859375f, -0.09375f, -0.1015625f, -0.109375f, -0.1171875f,
+    -0.125f, -0.140625f, -0.15625f, -0.171875f, -0.1875f, -0.203125f, -0.21875f, -0.234375f,
+    -0.25f, -0.28125f, -0.3125f, -0.34375f, -0.375f, -0.40625f, -0.4375f, -0.46875f,
+    -0.5f, -0.5625f, -0.625f, -0.6875f, -0.75f, -0.8125f, -0.875f, -0.9375f,
+    -1.0f, -1.125f, -1.25f, -1.375f, -1.5f, -1.625f, -1.75f, -1.875f,
+    -2.0f, -2.25f, -2.5f, -2.75f, -3.0f, -3.25f, -3.5f, -3.75f,
+    -4.0f, -4.5f, -5.0f, -5.5f, -6.0f, -6.5f, -7.0f, -7.5f,
+    -8.0f, -9.0f, -10.0f, -11.0f, -12.0f, -13.0f, -14.0f, -15.0f,
+    -16.0f, -18.0f, -20.0f, -22.0f, -24.0f, -26.0f, -28.0f, -30.0f,
+    -32.0f, -36.0f, -40.0f, -44.0f, -48.0f, -52.0f, -56.0f, -60.0f,
+    -64.0f, -72.0f, -80.0f, -88.0f, -96.0f, -104.0f, -112.0f, -120.0f,
+    -128.0f, -144.0f, -160.0f, -176.0f, -192.0f, -208.0f, -224.0f, -240.0f,
+    -256.0f, -288.0f, -320.0f, -352.0f, -384.0f, -416.0f, -448.0f, 0.0f,
+};
+
+#define DEFINE_DOT8(NAME, VEC_TY, CONV) \
+static inline float NAME(VEC_TY wv, float4 x0, float4 x1) { \
+    float s = CONV(wv.s0) * x0.x; \
+    s = fma(CONV(wv.s1), x0.y, s); \
+    s = fma(CONV(wv.s2), x0.z, s); \
+    s = fma(CONV(wv.s3), x0.w, s); \
+    s = fma(CONV(wv.s4), x1.x, s); \
+    s = fma(CONV(wv.s5), x1.y, s); \
+    s = fma(CONV(wv.s6), x1.z, s); \
+    return fma(CONV(wv.s7), x1.w, s); \
+}
+
+#define CONV_F16(v) ((float)(v))
+#define CONV_FP8(v) (E4M3_LUT[(v)])
+#define CONV_F32(v) (v)
+
+DEFINE_DOT8(dot8_bf16, ushort8, bf2f)
+DEFINE_DOT8(dot8_f16, half8, CONV_F16)
+DEFINE_DOT8(dot8_fp8, uchar8, CONV_FP8)
+DEFINE_DOT8(dot8_f32, float8, CONV_F32)
+
+static inline float dot2_bf16_u32(uint u, float2 xv) {
+    return fma(bf2f((ushort)(u & 0xffffu)), xv.x, bf2f((ushort)(u >> 16u)) * xv.y);
+}
+
+static inline float dot2_f16_u32(uint u, float2 xv) {
+    float lo = (float)as_half((ushort)(u & 0xffffu));
+    float hi = (float)as_half((ushort)(u >> 16u));
+    return fma(lo, xv.x, hi * xv.y);
+}
+
+static inline float dot4_fp8_u32(uint u, float4 xv) {
+    float s = E4M3_LUT[u & 255u] * xv.x;
+    s = fma(E4M3_LUT[(u >> 8u) & 255u], xv.y, s);
+    s = fma(E4M3_LUT[(u >> 16u) & 255u], xv.z, s);
+    return fma(E4M3_LUT[u >> 24u], xv.w, s);
+}
+
+static inline void stage_blocks(
+    global const uchar *src,
+    local uint *dst_u32,
+    uint rem,
+    uint blk_bytes,
+    uint full_u32,
+    uint lane) {
+    if (rem == 16u && (((ulong)src) & 3ul) == 0ul) {
+        global const uint *s32 = (global const uint *)src;
+        if (full_u32 == 72u) {
+            uint4 v0 = intel_sub_group_block_read4(s32);
+            intel_sub_group_block_write4(dst_u32, v0);
+            if (lane < 8u) {
+                dst_u32[64u + lane] = s32[64u + lane];
+            }
+        } else {
+            uint8 v0 = intel_sub_group_block_read8(s32);
+            intel_sub_group_block_write8(dst_u32, v0);
+            uint tail = full_u32 - 128u;
+            if (lane < tail) {
+                dst_u32[128u + lane] = s32[128u + lane];
+            }
+        }
+    } else {
+        local uchar *dst_u8 = (local uchar *)dst_u32;
+        uint total = rem * blk_bytes;
+        for (uint idx = lane; idx < total; idx += 16u) {
+            dst_u8[idx] = src[idx];
+        }
+    }
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+#define DEFINE_DOT_INT4(NAME, XP_A, XP_B, LOAD_X, Q4) \
+static inline float NAME(local const uchar *bp, XP_A xp) { \
+    float sc = load_f16_le_local(bp); \
+    float part = 0.0f; \
+    _Pragma("unroll") \
+    for (uint q = 0u; q < 4u; q++) { \
+        uchar b0 = bp[2u + q * 4u + 0u]; \
+        uchar b1 = bp[2u + q * 4u + 1u]; \
+        uchar b2 = bp[2u + q * 4u + 2u]; \
+        uchar b3 = bp[2u + q * 4u + 3u]; \
+        float4 x0 = LOAD_X(xp + (Q4 ? q * 4u : q * 8u)); \
+        float4 x1 = LOAD_X(xp + (Q4 ? (16u + q * 4u) : (q * 8u + 4u))); \
+        if (Q4) { \
+            part = fma((float)((int)(b0 & 15u) - 8), x0.x, part); \
+            part = fma((float)((int)(b1 & 15u) - 8), x0.y, part); \
+            part = fma((float)((int)(b2 & 15u) - 8), x0.z, part); \
+            part = fma((float)((int)(b3 & 15u) - 8), x0.w, part); \
+            part = fma((float)((int)(b0 >> 4u) - 8), x1.x, part); \
+            part = fma((float)((int)(b1 >> 4u) - 8), x1.y, part); \
+            part = fma((float)((int)(b2 >> 4u) - 8), x1.z, part); \
+            part = fma((float)((int)(b3 >> 4u) - 8), x1.w, part); \
+        } else { \
+            part = fma((float)((int)(b0 & 15u) - 8), x0.x, part); \
+            part = fma((float)((int)(b0 >> 4u) - 8), x0.y, part); \
+            part = fma((float)((int)(b1 & 15u) - 8), x0.z, part); \
+            part = fma((float)((int)(b1 >> 4u) - 8), x0.w, part); \
+            part = fma((float)((int)(b2 & 15u) - 8), x1.x, part); \
+            part = fma((float)((int)(b2 >> 4u) - 8), x1.y, part); \
+            part = fma((float)((int)(b3 & 15u) - 8), x1.z, part); \
+            part = fma((float)((int)(b3 >> 4u) - 8), x1.w, part); \
+        } \
+    } \
+    return sc * part; \
+}
+
+#define DEFINE_DOT_BYTE32(NAME, XP_A, LOAD_X, SCALE_E, OFF, VAL_E) \
+static inline float NAME(local const uchar *bp, XP_A xp) { \
+    float sc = (SCALE_E); \
+    float part = 0.0f; \
+    _Pragma("unroll") \
+    for (uint q = 0u; q < 8u; q++) { \
+        float4 xv = LOAD_X(xp + q * 4u); \
+        uint base = (OFF) + q * 4u; \
+        part = fma(VAL_E(bp[base + 0u]), xv.x, part); \
+        part = fma(VAL_E(bp[base + 1u]), xv.y, part); \
+        part = fma(VAL_E(bp[base + 2u]), xv.z, part); \
+        part = fma(VAL_E(bp[base + 3u]), xv.w, part); \
+    } \
+    return sc * part; \
+}
+
+#define ACC4_U(part, u, xv) { \
+    uint w_ = (uint)(u); \
+    (part) = fma((float)(w_ & 15u), (xv).x, (part)); \
+    (part) = fma((float)((w_ >> 4u) & 15u), (xv).y, (part)); \
+    (part) = fma((float)((w_ >> 8u) & 15u), (xv).z, (part)); \
+    (part) = fma((float)(w_ >> 12u), (xv).w, (part)); \
+}
+
+#define ACC4_Q4(part, u0, u1, lo_x, hi_x) { \
+    uint a_ = (uint)(u0); \
+    uint b_ = (uint)(u1); \
+    (part) = fma((float)(a_ & 15u), (lo_x).x, (part)); \
+    (part) = fma((float)((a_ >> 8u) & 15u), (lo_x).y, (part)); \
+    (part) = fma((float)(b_ & 15u), (lo_x).z, (part)); \
+    (part) = fma((float)((b_ >> 8u) & 15u), (lo_x).w, (part)); \
+    (part) = fma((float)((a_ >> 4u) & 15u), (hi_x).x, (part)); \
+    (part) = fma((float)(a_ >> 12u), (hi_x).y, (part)); \
+    (part) = fma((float)((b_ >> 4u) & 15u), (hi_x).z, (part)); \
+    (part) = fma((float)(b_ >> 12u), (hi_x).w, (part)); \
+}
+
+static inline float dot_int4_x(
+    local const uchar *bp,
+    float sx,
+    float4 x0, float4 x1, float4 x2, float4 x3,
+    float4 x4, float4 x5, float4 x6, float4 x7) {
+    local const ushort *u16 = (local const ushort *)bp;
+    float sc = (float)as_half(u16[0]);
+    ushort8 q = vload8(0, u16 + 1u);
+    float part = sx;
+    ACC4_U(part, q.s0, x0); ACC4_U(part, q.s1, x1);
+    ACC4_U(part, q.s2, x2); ACC4_U(part, q.s3, x3);
+    ACC4_U(part, q.s4, x4); ACC4_U(part, q.s5, x5);
+    ACC4_U(part, q.s6, x6); ACC4_U(part, q.s7, x7);
+    return sc * part;
+}
+
+static inline float dot_q4_0_x(
+    local const uchar *bp,
+    float sx,
+    float4 x0, float4 x1, float4 x2, float4 x3,
+    float4 x4, float4 x5, float4 x6, float4 x7) {
+    local const ushort *u16 = (local const ushort *)bp;
+    float sc = (float)as_half(u16[0]);
+    ushort8 q = vload8(0, u16 + 1u);
+    float part = sx;
+    ACC4_Q4(part, q.s0, q.s1, x0, x4);
+    ACC4_Q4(part, q.s2, q.s3, x1, x5);
+    ACC4_Q4(part, q.s4, q.s5, x2, x6);
+    ACC4_Q4(part, q.s6, q.s7, x3, x7);
+    return sc * part;
+}
+
+#define DEFINE_DOT_BYTE32_X(NAME, SCALE_E, OFF, VAL_E) \
+static inline float NAME( \
+    local const uchar *bp, float sx, \
+    float4 x0, float4 x1, float4 x2, float4 x3, \
+    float4 x4, float4 x5, float4 x6, float4 x7) { \
+    (void)sx; \
+    float sc = (SCALE_E); \
+    float part = 0.0f; \
+    float4 xs[8] = {x0, x1, x2, x3, x4, x5, x6, x7}; \
+    _Pragma("unroll") \
+    for (uint q = 0u; q < 8u; q++) { \
+        uint base = (OFF) + q * 4u; \
+        part = fma(VAL_E(bp[base + 0u]), xs[q].x, part); \
+        part = fma(VAL_E(bp[base + 1u]), xs[q].y, part); \
+        part = fma(VAL_E(bp[base + 2u]), xs[q].z, part); \
+        part = fma(VAL_E(bp[base + 3u]), xs[q].w, part); \
+    } \
+    return sc * part; \
+}
+
+#define VL4(p) vload4(0, p)
+#define Q8_VAL(b) ((float)(char)(b))
+#define MX_VAL(b) (E4M3_LUT[(b)])
+
+DEFINE_DOT_INT4(dot_int4_g, global const float *, 0, VL4, 0)
+DEFINE_DOT_INT4(dot_q4_0_g, global const float *, 0, VL4, 1)
+DEFINE_DOT_BYTE32(dot_q8_0_g, global const float *, VL4, load_f16_le_local(bp), 2u, Q8_VAL)
+DEFINE_DOT_BYTE32(dot_mxfp8_g, global const float *, VL4, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
+DEFINE_DOT_BYTE32_X(dot_q8_0_x, load_f16_le_local(bp), 2u, Q8_VAL)
+DEFINE_DOT_BYTE32_X(dot_mxfp8_x, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
+
+#if defined(FORM_BF16)
+#define UNSCALED_FORM 1
+#define W_ELEM ushort
+#define W_VEC ushort8
+#define VEC_ELEMS 8u
+#define W_LOAD(p) vload8(0, p)
+#define W_SCALAR(v) bf2f(v)
+#define W_DOT(wv, xptr) dot8_bf16(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
+#define FAST_BLK_PAIR 1
+#define DOT_U32_PAIR(u, xv) dot2_bf16_u32(u, xv)
+#elif defined(FORM_F16)
+#define UNSCALED_FORM 1
+#define W_ELEM half
+#define W_VEC half8
+#define VEC_ELEMS 8u
+#define W_LOAD(p) vload8(0, p)
+#define W_SCALAR(v) ((float)(v))
+#define W_DOT(wv, xptr) dot8_f16(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
+#define FAST_BLK_PAIR 1
+#define DOT_U32_PAIR(u, xv) dot2_f16_u32(u, xv)
+#elif defined(FORM_FP8)
+#define UNSCALED_FORM 1
+#define W_ELEM uchar
+#define W_VEC uchar8
+#define VEC_ELEMS 8u
+#define W_LOAD(p) vload8(0, p)
+#define W_SCALAR(v) E4M3_LUT[v]
+#define W_DOT(wv, xptr) dot8_fp8(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
+#define FAST_BLK_FP8 1
+#elif defined(FORM_F32)
+#define UNSCALED_FORM 1
+#define W_ELEM float
+#define W_VEC float8
+#define VEC_ELEMS 8u
+#define W_LOAD(p) vload8(0, p)
+#define W_SCALAR(v) (v)
+#define W_DOT(wv, xptr) dot8_f32(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
+#elif defined(FORM_INT4)
+#define UNSCALED_FORM 0
+#define BLK_BYTES 18u
+#define SBUF_U32 72u
+#define DOT_BLK_G(bp, xp) dot_int4_g(bp, xp)
+#define DOT_BLK_X(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7) \
+    dot_int4_x(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7)
+#elif defined(FORM_Q4_0)
+#define UNSCALED_FORM 0
+#define BLK_BYTES 18u
+#define SBUF_U32 72u
+#define DOT_BLK_G(bp, xp) dot_q4_0_g(bp, xp)
+#define DOT_BLK_X(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7) \
+    dot_q4_0_x(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7)
+#elif defined(FORM_Q8_0)
+#define UNSCALED_FORM 0
+#define BLK_BYTES 34u
+#define SBUF_U32 136u
+#define DOT_BLK_G(bp, xp) dot_q8_0_g(bp, xp)
+#define DOT_BLK_X(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7) \
+    dot_q8_0_x(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7)
+#elif defined(FORM_MXFP8)
+#define UNSCALED_FORM 0
+#define BLK_BYTES 33u
+#define SBUF_U32 132u
+#define DOT_BLK_G(bp, xp) dot_mxfp8_g(bp, xp)
+#define DOT_BLK_X(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7) \
+    dot_mxfp8_x(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7)
+#endif
+
+#define GEMV_STORE_4(a0, a1, a2, a3) \
+    a0 = sub_group_reduce_add(a0); \
+    a1 = sub_group_reduce_add(a1); \
+    a2 = sub_group_reduce_add(a2); \
+    a3 = sub_group_reduce_add(a3); \
+    if (lane == 0u) { \
+        store_epi_1(a0, other, bias_p, out, 0u, col0, n, mode); \
+        if (col0 + 1u < n) { store_epi_1(a1, other, bias_p, out, 0u, col0 + 1u, n, mode); } \
+        if (col0 + 2u < n) { store_epi_1(a2, other, bias_p, out, 0u, col0 + 2u, n, mode); } \
+        if (col0 + 3u < n) { store_epi_1(a3, other, bias_p, out, 0u, col0 + 3u, n, mode); } \
+    }
+
+#define GEMV_FINISH_WIDE_M(acc_arr) \
+    for (uint r = 0u; r < m; r++) { \
+        float v = sub_group_reduce_add((acc_arr)[r]); \
+        if (lane == 0u) { store_epi_1(v, other, bias_p, out, r, col, n, mode); } \
+    }
+
+#if UNSCALED_FORM
+
+static inline float dot_unscaled_range(
+    global const float *x,
+    global const W_ELEM *wr,
+    uint k,
+    uint sg_off,
+    uint sg_step,
+    uint lane) {
+    float acc = 0.0f;
+#if defined(FAST_BLK_PAIR) || defined(FAST_BLK_FP8)
+#if defined(FAST_BLK_PAIR)
+    const uint align_mask = 1u;
+#else
+    const uint align_mask = 3u;
+#endif
+    if ((k & align_mask) == 0u) {
+        global const uint *u = (global const uint *)wr;
+#if defined(FAST_BLK_PAIR)
+        uint ku = k >> 1u;
+        for (uint p = sg_off * 128u; p + 128u <= ku; p += sg_step * 128u) {
+            uint8 v = intel_sub_group_block_read8(u + p);
+            uint d[8] = {v.s0, v.s1, v.s2, v.s3, v.s4, v.s5, v.s6, v.s7};
+            #pragma unroll
+            for (uint j = 0u; j < 8u; j++) {
+                acc += DOT_U32_PAIR(d[j], vload2(0, x + ((p + j * 16u + lane) << 1u)));
+            }
+        }
+#else
+        uint ku = k >> 2u;
+        for (uint p = sg_off * 64u; p + 64u <= ku; p += sg_step * 64u) {
+            uint4 v = intel_sub_group_block_read4(u + p);
+            uint d[4] = {v.x, v.y, v.z, v.w};
+            #pragma unroll
+            for (uint j = 0u; j < 4u; j++) {
+                acc += dot4_fp8_u32(d[j], vload4(0, x + ((p + j * 16u + lane) << 2u)));
+            }
+        }
+#endif
+        if (sg_off == 0u) {
+            for (uint i = (k & ~255u) + lane; i < k; i += 16u) {
+                acc = fma(W_SCALAR(wr[i]), x[i], acc);
+            }
+        }
+        return sub_group_reduce_add(acc);
+    }
+#endif
+    uint step = sg_step * 16u * VEC_ELEMS;
+    uint kk = (sg_off * 16u + lane) * VEC_ELEMS;
+    for (; kk + VEC_ELEMS <= k; kk += step) {
+        W_VEC wv = W_LOAD(wr + kk);
+        acc += W_DOT(wv, x + kk);
+    }
+    if (sg_off == 0u) {
+        uint tail = (k & ~(VEC_ELEMS - 1u)) + lane;
+        if (tail < k) {
+            acc = fma(W_SCALAR(wr[tail]), x[tail], acc);
+        }
+    }
+    return sub_group_reduce_add(acc);
+}
+
+#if defined(SCHED_WIDE_R2) && defined(FAST_BLK_FP8)
+
+GEMV_SIG {
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint col0 = (get_group_id(0) * SG_COUNT + sg) * 4u;
+    if (col0 >= n) {
+        return;
+    }
+    global const uchar *r0 = w_raw + (ulong)col0 * k;
+    global const uchar *r1 = (col0 + 1u < n) ? (r0 + k) : r0;
+    global const uchar *r2 = (col0 + 2u < n) ? (r0 + 2ul * k) : r0;
+    global const uchar *r3 = (col0 + 3u < n) ? (r0 + 3ul * k) : r0;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    uint kk = 0u;
+    if ((k & 3u) == 0u) {
+        global const uint *u0 = (global const uint *)r0;
+        global const uint *u1 = (global const uint *)r1;
+        global const uint *u2 = (global const uint *)r2;
+        global const uint *u3 = (global const uint *)r3;
+        uint k4 = k >> 2u;
+        uint kk4 = 0u;
+        for (; kk4 + 64u <= k4; kk4 += 64u) {
+            uint4 v0 = intel_sub_group_block_read4(u0 + kk4);
+            uint4 v1 = intel_sub_group_block_read4(u1 + kk4);
+            uint4 v2 = intel_sub_group_block_read4(u2 + kk4);
+            uint4 v3 = intel_sub_group_block_read4(u3 + kk4);
+            uint p0[4] = {v0.x, v0.y, v0.z, v0.w};
+            uint p1[4] = {v1.x, v1.y, v1.z, v1.w};
+            uint p2[4] = {v2.x, v2.y, v2.z, v2.w};
+            uint p3[4] = {v3.x, v3.y, v3.z, v3.w};
+            #pragma unroll
+            for (uint j = 0u; j < 4u; j++) {
+                float4 xv = vload4(0, x + ((kk4 + j * 16u + lane) << 2u));
+                a0 += dot4_fp8_u32(p0[j], xv);
+                a1 += dot4_fp8_u32(p1[j], xv);
+                a2 += dot4_fp8_u32(p2[j], xv);
+                a3 += dot4_fp8_u32(p3[j], xv);
+            }
+        }
+        kk = kk4 << 2u;
+    }
+    for (uint i = kk + lane; i < k; i += 16u) {
+        float xv = x[i];
+        a0 = fma(E4M3_LUT[r0[i]], xv, a0);
+        a1 = fma(E4M3_LUT[r1[i]], xv, a1);
+        a2 = fma(E4M3_LUT[r2[i]], xv, a2);
+        a3 = fma(E4M3_LUT[r3[i]], xv, a3);
+    }
+    GEMV_STORE_4(a0, a1, a2, a3)
+}
+
+#elif defined(SCHED_WIDE_R2)
+
+GEMV_SIG {
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint col0 = (get_group_id(0) * SG_COUNT + sg) * 2u;
+    if (col0 >= n) {
+        return;
+    }
+    uint col1 = col0 + 1u;
+    bool has1 = col1 < n;
+    global const W_ELEM *w = (global const W_ELEM *)w_raw;
+    global const W_ELEM *wr0 = w + (ulong)col0 * k;
+    global const W_ELEM *wr1 = has1 ? (w + (ulong)col1 * k) : wr0;
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+#if defined(FAST_BLK_PAIR)
+    uint kk = 0u;
+    if ((k & 1u) == 0u) {
+        global const uint *u0 = (global const uint *)wr0;
+        global const uint *u1 = (global const uint *)wr1;
+        uint k2 = k >> 1u;
+        uint kk2 = 0u;
+        for (; kk2 + 128u <= k2; kk2 += 128u) {
+            uint8 v0 = intel_sub_group_block_read8(u0 + kk2);
+            uint8 v1 = intel_sub_group_block_read8(u1 + kk2);
+            uint p0[8] = {v0.s0, v0.s1, v0.s2, v0.s3, v0.s4, v0.s5, v0.s6, v0.s7};
+            uint p1[8] = {v1.s0, v1.s1, v1.s2, v1.s3, v1.s4, v1.s5, v1.s6, v1.s7};
+            #pragma unroll
+            for (uint j = 0u; j < 8u; j++) {
+                float2 xv = vload2(0, x + ((kk2 + j * 16u + lane) << 1u));
+                a0 += DOT_U32_PAIR(p0[j], xv);
+                a1 += DOT_U32_PAIR(p1[j], xv);
+            }
+        }
+        kk = kk2 << 1u;
+    }
+    for (uint i = kk + lane; i < k; i += 16u) {
+        float xv = x[i];
+        a0 = fma(W_SCALAR(wr0[i]), xv, a0);
+        a1 = fma(W_SCALAR(wr1[i]), xv, a1);
+    }
+#else
+    uint step = 16u * VEC_ELEMS;
+    for (uint kk = lane * VEC_ELEMS; kk + VEC_ELEMS <= k; kk += step) {
+        W_VEC w0 = W_LOAD(wr0 + kk);
+        W_VEC w1 = W_LOAD(wr1 + kk);
+        a0 += W_DOT(w0, x + kk);
+        a1 += W_DOT(w1, x + kk);
+    }
+    uint tail = (k & ~(VEC_ELEMS - 1u)) + lane;
+    if (tail < k) {
+        float xv = x[tail];
+        a0 = fma(W_SCALAR(wr0[tail]), xv, a0);
+        a1 = fma(W_SCALAR(wr1[tail]), xv, a1);
+    }
+#endif
+    a0 = sub_group_reduce_add(a0);
+    a1 = sub_group_reduce_add(a1);
+    if (lane == 0u) {
+        store_epi_1(a0, other, bias_p, out, 0u, col0, n, mode);
+        if (has1) {
+            store_epi_1(a1, other, bias_p, out, 0u, col1, n, mode);
+        }
+    }
+}
+
+#elif defined(SCHED_WIDE_M)
+
+GEMV_SIG {
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint col = get_group_id(0) * SG_COUNT + sg;
+    if (col >= n) {
+        return;
+    }
+    global const W_ELEM *wr = ((global const W_ELEM *)w_raw) + (ulong)col * k;
+    float acc[MAX_M];
+    #pragma unroll
+    for (uint r = 0u; r < MAX_M; r++) {
+        acc[r] = 0.0f;
+    }
+    uint step = 16u * VEC_ELEMS;
+    for (uint kk = lane * VEC_ELEMS; kk + VEC_ELEMS <= k; kk += step) {
+        W_VEC wv = W_LOAD(wr + kk);
+        for (uint r = 0u; r < m; r++) {
+            acc[r] += W_DOT(wv, x + (ulong)r * k + kk);
+        }
+    }
+    uint tail = (k & ~(VEC_ELEMS - 1u)) + lane;
+    if (tail < k) {
+        float wf = W_SCALAR(wr[tail]);
+        for (uint r = 0u; r < m; r++) {
+            acc[r] = fma(wf, x[(ulong)r * k + tail], acc[r]);
+        }
+    }
+    GEMV_FINISH_WIDE_M(acc)
+}
+
+#endif
+
+#else
+
+static inline float dot_scaled_range(
+    global const float *x,
+    global const uchar *wr,
+    local uint *sbuf,
+    uint ng,
+    uint sg_off,
+    uint sg_step,
+    uint lane) {
+    float acc = 0.0f;
+    local const uchar *sb_u8 = (local const uchar *)sbuf;
+    for (uint g = sg_off * 16u; g < ng; g += sg_step * 16u) {
+        uint rem = min(16u, ng - g);
+        stage_blocks(wr + (ulong)g * BLK_BYTES, sbuf, rem, BLK_BYTES, SBUF_U32, lane);
+        if (lane < rem) {
+            acc += DOT_BLK_G(sb_u8 + lane * BLK_BYTES, x + ((ulong)(g + lane) << 5u));
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    return sub_group_reduce_add(acc);
+}
+
+#if defined(SCHED_WIDE_R2)
+
+#if SBUF_U32 == 72u
+#define PREFETCH_ROW(src_p, v_reg, t_reg, lane) \
+    global const uint *s_ = (global const uint *)(src_p); \
+    v_reg = intel_sub_group_block_read4(s_); \
+    t_reg = ((lane) < 8u) ? s_[64u + (lane)] : 0u;
+#define COMMIT_ROW(dst_p, v_reg, t_reg, lane) \
+    intel_sub_group_block_write4(dst_p, v_reg); \
+    if ((lane) < 8u) { (dst_p)[64u + (lane)] = t_reg; } \
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+#else
+#define PREFETCH_ROW(src_p, v_reg, t_reg, lane) \
+    global const uint *s_ = (global const uint *)(src_p); \
+    v_reg = intel_sub_group_block_read8(s_); \
+    t_reg = ((lane) < (SBUF_U32 - 128u)) ? s_[128u + (lane)] : 0u;
+#define COMMIT_ROW(dst_p, v_reg, t_reg, lane) \
+    intel_sub_group_block_write8(dst_p, v_reg); \
+    if ((lane) < (SBUF_U32 - 128u)) { (dst_p)[128u + (lane)] = t_reg; } \
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+#endif
+
+GEMV_SIG {
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint col0 = (get_group_id(0) * SG_COUNT + sg) * 4u;
+    if (col0 >= n) {
+        return;
+    }
+    uint ng = k >> 5u;
+    ulong stride = (ulong)ng * BLK_BYTES;
+    local uint sw[SG_COUNT * SBUF_U32];
+    local uint *my_sw = sw + sg * SBUF_U32;
+    local const uchar *my_u8 = (local const uchar *)my_sw;
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    float a2 = 0.0f;
+    float a3 = 0.0f;
+    global const uchar *wp0 = w_raw + (ulong)col0 * stride;
+    global const uchar *wp1 = w_raw + (ulong)min(col0 + 1u, n - 1u) * stride;
+    global const uchar *wp2 = w_raw + (ulong)min(col0 + 2u, n - 1u) * stride;
+    global const uchar *wp3 = w_raw + (ulong)min(col0 + 3u, n - 1u) * stride;
+    bool aligned = ((((ulong)w_raw) & 3ul) == 0ul) && ((stride & 3ul) == 0ul);
+    for (uint g = 0u; g < ng; g += 16u) {
+        uint rem = min(16u, ng - g);
+        float4 x0 = (float4)(0.0f), x1 = x0, x2 = x0, x3 = x0;
+        float4 x4 = x0, x5 = x0, x6 = x0, x7 = x0;
+        if (lane < rem) {
+            global const float *xp = x + ((ulong)(g + lane) << 5u);
+            x0 = vload4(0, xp);       x1 = vload4(0, xp + 4u);
+            x2 = vload4(0, xp + 8u);  x3 = vload4(0, xp + 12u);
+            x4 = vload4(0, xp + 16u); x5 = vload4(0, xp + 20u);
+            x6 = vload4(0, xp + 24u); x7 = vload4(0, xp + 28u);
+        }
+        float4 xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+        float sx = -8.0f * ((xs.x + xs.y) + (xs.z + xs.w));
+        ulong off = (ulong)g * BLK_BYTES;
+        if (rem == 16u && aligned) {
+#if SBUF_U32 == 72u
+            uint4 pv;
+#else
+            uint8 pv;
+#endif
+            uint pt;
+            { PREFETCH_ROW(wp0 + off, pv, pt, lane); }
+            COMMIT_ROW(my_sw, pv, pt, lane);
+            { PREFETCH_ROW(wp1 + off, pv, pt, lane); }
+            a0 += DOT_BLK_X(my_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
+            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+            COMMIT_ROW(my_sw, pv, pt, lane);
+            { PREFETCH_ROW(wp2 + off, pv, pt, lane); }
+            a1 += DOT_BLK_X(my_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
+            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+            COMMIT_ROW(my_sw, pv, pt, lane);
+            { PREFETCH_ROW(wp3 + off, pv, pt, lane); }
+            a2 += DOT_BLK_X(my_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
+            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+            COMMIT_ROW(my_sw, pv, pt, lane);
+            a3 += DOT_BLK_X(my_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
+            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        } else {
+            global const uchar *wps[4] = {wp0, wp1, wp2, wp3};
+            float ds[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (uint r = 0u; r < 4u; r++) {
+                stage_blocks(wps[r] + off, my_sw, rem, BLK_BYTES, SBUF_U32, lane);
+                if (lane < rem) {
+                    ds[r] = DOT_BLK_X(
+                        my_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
+                }
+                sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            a0 += ds[0]; a1 += ds[1]; a2 += ds[2]; a3 += ds[3];
+        }
+    }
+    GEMV_STORE_4(a0, a1, a2, a3)
+}
+
+#elif defined(SCHED_WIDE_M)
+
+GEMV_SIG {
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint col = get_group_id(0) * SG_COUNT + sg;
+    if (col >= n) {
+        return;
+    }
+    uint ng = k >> 5u;
+    global const uchar *wr = w_raw + (ulong)col * ng * BLK_BYTES;
+    local uint sbuf[SG_COUNT * SBUF_U32];
+    local uint *my_buf = sbuf + sg * SBUF_U32;
+    local const uchar *sb_u8 = (local const uchar *)my_buf;
+    float acc[MAX_M];
+    #pragma unroll
+    for (uint r = 0u; r < MAX_M; r++) {
+        acc[r] = 0.0f;
+    }
+    for (uint g = 0u; g < ng; g += 16u) {
+        uint rem = min(16u, ng - g);
+        stage_blocks(wr + (ulong)g * BLK_BYTES, my_buf, rem, BLK_BYTES, SBUF_U32, lane);
+        if (lane < rem) {
+            local const uchar *bp = sb_u8 + lane * BLK_BYTES;
+            ulong k_off = (ulong)(g + lane) << 5u;
+            for (uint r = 0u; r < m; r++) {
+                acc[r] += DOT_BLK_G(bp, x + (ulong)r * k + k_off);
+            }
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    GEMV_FINISH_WIDE_M(acc)
+}
+
+#endif
+
+#endif
+
+#if defined(SCHED_COOP)
+
+GEMV_SIG {
+    local float sm[SG_COUNT];
+#if !UNSCALED_FORM
+    local uint sbuf[SG_COUNT * SBUF_U32];
+#endif
+    uint col = get_group_id(0);
+    if (col >= n) {
+        return;
+    }
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+#if UNSCALED_FORM
+    global const W_ELEM *wr = ((global const W_ELEM *)w_raw) + (ulong)col * k;
+    float v = dot_unscaled_range(x, wr, k, sg, SG_COUNT, lane);
+#else
+    uint ng = k >> 5u;
+    global const uchar *wr = w_raw + (ulong)col * ng * BLK_BYTES;
+    float v = dot_scaled_range(x, wr, sbuf + sg * SBUF_U32, ng, sg, SG_COUNT, lane);
+#endif
+    if (lane == 0u) {
+        sm[sg] = v;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0u && lane == 0u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < SG_COUNT; i++) {
+            tot += sm[i];
+        }
+        store_epi_1(tot, other, bias_p, out, 0u, col, n, mode);
+    }
+}
+
+#elif !defined(SCHED_WIDE_R2) && !defined(SCHED_WIDE_M)
+
+GEMV_SIG {
+#if !UNSCALED_FORM
+    local uint sbuf[SG_COUNT * SBUF_U32];
+#endif
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint col = get_group_id(0) * SG_COUNT + sg;
+    if (col >= n) {
+        return;
+    }
+#if UNSCALED_FORM
+    global const W_ELEM *wr = ((global const W_ELEM *)w_raw) + (ulong)col * k;
+    float v = dot_unscaled_range(x, wr, k, 0u, 1u, lane);
+#else
+    uint ng = k >> 5u;
+    global const uchar *wr = w_raw + (ulong)col * ng * BLK_BYTES;
+    float v = dot_scaled_range(x, wr, sbuf + sg * SBUF_U32, ng, 0u, 1u, lane);
+#endif
+    if (lane == 0u) {
+        store_epi_1(v, other, bias_p, out, 0u, col, n, mode);
+    }
+}
+
+#endif

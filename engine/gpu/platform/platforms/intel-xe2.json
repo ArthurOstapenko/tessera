@@ -1,0 +1,11 @@
+{
+  "matches": [
+    "intel 0xe2*"
+  ],
+  "bf16_tile": [
+    8,
+    16,
+    16
+  ],
+  "note": "Intel Xe2 Battlemage XMX bf16 DPAS (8x16x16)"
+}

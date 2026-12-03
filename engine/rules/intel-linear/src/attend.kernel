@@ -1,0 +1,497 @@
+// Intel Xe2 XMX FlashAttention-2 prefill and split-KV decode kernels.
+
+#define IA_THREADS 128u
+#define IA_SGS 8u
+#define IA_BQ 16u
+#define IA_BK 64u
+#define IA_LOG2E 1.4426950408889634f
+#define IA_LN2 0.6931471805599453f
+
+#define IA_F32 0u
+#define IA_BF16 1u
+#define IA_F16 2u
+#define IA_FP8 3u
+
+static inline uint ia_kept_row(
+    uint slot,
+    uint pos,
+    uint kept_mode,
+    uint kept_param,
+    uint page_shift,
+    uint page_mask,
+    global const uint *page_table) {
+    if (kept_mode == 0u) {
+        return slot * kept_param + pos;
+    }
+    uint phys = page_table[slot * kept_param + (pos >> page_shift)];
+    return (phys << page_shift) | (pos & page_mask);
+}
+
+static inline float ia_load_kv1(global const uchar *base, ulong off, uint fmt) {
+    if (fmt == IA_F32) {
+        return ((global const float *)base)[off];
+    }
+    if (fmt == IA_BF16) {
+        return bf2f(((global const ushort *)base)[off]);
+    }
+    if (fmt == IA_F16) {
+        return (float)((global const half *)base)[off];
+    }
+    return e4m3_f32(base[off]);
+}
+
+static inline float4 ia_load_kv4(global const uchar *base, ulong off, uint fmt) {
+    if (fmt == IA_F32) {
+        return vload4(0, ((global const float *)base) + off);
+    }
+    if (fmt == IA_BF16) {
+        ushort4 v = vload4(0, ((global const ushort *)base) + off);
+        return (float4)(bf2f(v.x), bf2f(v.y), bf2f(v.z), bf2f(v.w));
+    }
+    if (fmt == IA_F16) {
+        half4 v = vload4(0, ((global const half *)base) + off);
+        return (float4)((float)v.x, (float)v.y, (float)v.z, (float)v.w);
+    }
+    uchar4 v = vload4(0, base + off);
+    return (float4)(e4m3_f32(v.x), e4m3_f32(v.y), e4m3_f32(v.z), e4m3_f32(v.w));
+}
+
+#define IA_ATTN_SIG \
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void INTEL_ATTN_ENTRY( \
+    global const float *q, \
+    global const uchar *k_buf, \
+    global const uchar *v_buf, \
+    global const uint *slots, \
+    global const uint *positions, \
+    global const uint *page_table, \
+    global float *out, \
+    float scale, \
+    uint rows, \
+    uint keys, \
+    uint heads, \
+    uint kv_heads, \
+    uint splits, \
+    uint kept_mode, \
+    uint kept_param, \
+    uint page_shift, \
+    uint page_mask, \
+    uint seqs)
+
+#if defined(IA_REDUCE)
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void intel_attn_reduce(
+    global const float *part,
+    global float *out,
+    uint lists,
+    uint splits,
+    uint width) {
+    uint list = get_group_id(0);
+    if (list >= lists) {
+        return;
+    }
+    local float sm_sg[IA_SGS];
+    local float sm_sc[IA_THREADS];
+    uint tid = get_local_id(0);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint stride = width + 2u;
+    ulong base = (ulong)list * (ulong)splits * (ulong)stride;
+    float best = -INFINITY;
+    for (uint s = tid; s < splits; s += IA_THREADS) {
+        ulong off = base + (ulong)s * stride;
+        if (part[off + 1u] > 0.0f) {
+            best = max(best, part[off]);
+        }
+    }
+    best = sub_group_reduce_max(best);
+    if (lane == 0u) {
+        sm_sg[sg] = best;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    best = sm_sg[0];
+    #pragma unroll
+    for (uint w = 1u; w < IA_SGS; w++) {
+        best = max(best, sm_sg[w]);
+    }
+    float denom = 0.0f;
+    for (uint s = tid; s < splits; s += IA_THREADS) {
+        ulong off = base + (ulong)s * stride;
+        float l = part[off + 1u];
+        float sc = (l > 0.0f) ? exp(part[off] - best) : 0.0f;
+        denom += l * sc;
+        if (s < IA_THREADS) {
+            sm_sc[s] = sc;
+        }
+    }
+    denom = sub_group_reduce_add(denom);
+    if (lane == 0u) {
+        sm_sg[sg] = denom;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    denom = 0.0f;
+    #pragma unroll
+    for (uint w = 0u; w < IA_SGS; w++) {
+        denom += sm_sg[w];
+    }
+    float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    uint head_n = min(splits, IA_THREADS);
+    for (uint d = tid; d < width; d += IA_THREADS) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < head_n; s++) {
+            float sc = sm_sc[s];
+            if (sc != 0.0f) {
+                acc = fma(part[base + (ulong)s * stride + 2u + d], sc, acc);
+            }
+        }
+        for (uint s = IA_THREADS; s < splits; s++) {
+            ulong off = base + (ulong)s * stride;
+            float l = part[off + 1u];
+            if (l > 0.0f) {
+                acc = fma(part[off + 2u + d], exp(part[off] - best), acc);
+            }
+        }
+        out[(ulong)list * width + d] = acc * inv;
+    }
+}
+
+#elif defined(IA_DECODE)
+
+#define IA_D_PER (IA_D / 16u)
+
+IA_ATTN_SIG {
+    uint gid = get_group_id(0);
+    uint sp = gid % splits;
+    uint rk = gid / splits;
+    uint kvh = rk % kv_heads;
+    uint row = rk / kv_heads;
+    if (row >= rows) {
+        return;
+    }
+    uint tid = get_local_id(0);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint gqa = heads / kv_heads;
+    uint slot = slots[row];
+    uint lim = min(positions[row] + 1u, keys);
+    uint chunk = (lim + splits - 1u) / splits;
+    uint k_start = sp * chunk;
+    uint k_end = min(k_start + chunk, lim);
+    float qscale = scale * IA_LOG2E;
+    local float sm_o[IA_SGS * IA_D];
+    local float sm_m[IA_SGS];
+    local float sm_l[IA_SGS];
+
+    for (uint g = 0u; g < gqa; g++) {
+        uint qh = kvh * gqa + g;
+        ulong q_base = ((ulong)row * heads + qh) * IA_D;
+        float qr[IA_D_PER];
+        float o_acc[IA_D_PER];
+        #pragma unroll
+        for (uint u = 0u; u < IA_D_PER; u++) {
+            qr[u] = q[q_base + u * 16u + lane] * qscale;
+            o_acc[u] = 0.0f;
+        }
+        float m_i = -INFINITY;
+        float l_i = 0.0f;
+        for (uint kp = k_start + sg; kp < k_end; kp += IA_SGS) {
+            uint prow = ia_kept_row(slot, kp, kept_mode, kept_param, page_shift, page_mask, page_table);
+            ulong kv_off = ((ulong)prow * kv_heads + kvh) * IA_D;
+            float qk = 0.0f;
+            #pragma unroll
+            for (uint u = 0u; u < IA_D_PER; u++) {
+                float kv = ia_load_kv1(k_buf, kv_off + u * 16u + lane, IA_FMT);
+                qk = fma(qr[u], kv, qk);
+            }
+            float score = sub_group_reduce_add(qk);
+            float m_new = max(m_i, score);
+            float alpha = (m_i == -INFINITY) ? 0.0f : exp2(m_i - m_new);
+            float p = exp2(score - m_new);
+            l_i = fma(l_i, alpha, p);
+            m_i = m_new;
+            #pragma unroll
+            for (uint u = 0u; u < IA_D_PER; u++) {
+                float vv = ia_load_kv1(v_buf, kv_off + u * 16u + lane, IA_FMT);
+                o_acc[u] = fma(o_acc[u], alpha, p * vv);
+            }
+        }
+        if (lane == 0u) {
+            sm_m[sg] = m_i;
+            sm_l[sg] = l_i;
+        }
+        #pragma unroll
+        for (uint u = 0u; u < IA_D_PER; u++) {
+            sm_o[sg * IA_D + u * 16u + lane] = o_acc[u];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float best = -INFINITY;
+        #pragma unroll
+        for (uint w = 0u; w < IA_SGS; w++) {
+            if (sm_l[w] > 0.0f) {
+                best = max(best, sm_m[w]);
+            }
+        }
+        for (uint d = tid; d < IA_D; d += IA_THREADS) {
+            float denom = 0.0f;
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint w = 0u; w < IA_SGS; w++) {
+                if (sm_l[w] > 0.0f) {
+                    float sc = exp2(sm_m[w] - best);
+                    denom += sm_l[w] * sc;
+                    sum = fma(sm_o[w * IA_D + d], sc, sum);
+                }
+            }
+            if (splits == 1u) {
+                float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+                out[((ulong)row * heads + qh) * IA_D + d] = sum * inv;
+            } else {
+                ulong pbase = (((ulong)row * heads + qh) * splits + sp) * (IA_D + 2u);
+                if (d == 0u) {
+                    out[pbase] = (best == -INFINITY) ? -INFINITY : (best * IA_LN2);
+                    out[pbase + 1u] = denom;
+                }
+                out[pbase + 2u + d] = sum;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+#else
+
+#define IA_DBLKS (IA_D / 16u)
+#define IA_DTILES (IA_D / 64u)
+
+IA_ATTN_SIG {
+    uint gid = get_group_id(0);
+    uint head = gid % heads;
+    uint qb = gid / heads;
+    uint q0 = qb * IA_BQ;
+    if (q0 >= rows) {
+        return;
+    }
+    uint kvh = head / (heads / kv_heads);
+    uint tid = get_local_id(0);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint qg = sg >> 2u;
+    uint dg = sg & 3u;
+    float qscale = scale * IA_LOG2E;
+
+    local ushort qs[IA_DBLKS * IA_BQ * 16u];
+    local uint kvs[IA_DBLKS * 4u * 128u];
+    local float ss[IA_BQ * IA_BK];
+    local ushort ps[4u * IA_BQ * 16u];
+    local float alpha_s[IA_BQ];
+    local float m_s[IA_BQ];
+    local float l_s[IA_BQ];
+    local uint to_s[IA_BQ];
+
+    uint q_quads = (IA_BQ * IA_D) >> 2u;
+    for (uint i = tid; i < q_quads; i += IA_THREADS) {
+        uint elem = i << 2u;
+        uint r = elem / IA_D;
+        uint d = elem - r * IA_D;
+        uint ds = d >> 4u;
+        uint d16 = d & 15u;
+        uint dst = (ds * IA_BQ + r) * 16u + d16;
+        if (q0 + r < rows) {
+            float4 v = vload4(0, q + ((ulong)(q0 + r) * heads + head) * IA_D + d) * qscale;
+            qs[dst + 0u] = f2bf(v.x);
+            qs[dst + 1u] = f2bf(v.y);
+            qs[dst + 2u] = f2bf(v.z);
+            qs[dst + 3u] = f2bf(v.w);
+        } else {
+            qs[dst + 0u] = 0u;
+            qs[dst + 1u] = 0u;
+            qs[dst + 2u] = 0u;
+            qs[dst + 3u] = 0u;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint pass = 0u; pass < IA_BQ; pass++) {
+        uint lead = q0 + pass;
+        bool live = (lead < rows);
+        uint slot = live ? slots[lead] : 0u;
+        bool fresh = live;
+        if (live) {
+            for (uint j = 0u; j < pass; j++) {
+                if (slots[q0 + j] == slot) {
+                    fresh = false;
+                    break;
+                }
+            }
+        }
+        if (!fresh) {
+            continue;
+        }
+        if (tid < IA_BQ) {
+            uint r = q0 + tid;
+            uint lim = (r < rows && slots[r] == slot) ? min(positions[r] + 1u, keys) : 0u;
+            to_s[tid] = lim;
+            m_s[tid] = -INFINITY;
+            l_s[tid] = 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        uint last = 0u;
+        #pragma unroll
+        for (uint r = 0u; r < IA_BQ; r++) {
+            last = max(last, to_s[r]);
+        }
+        float8 o_acc[IA_DTILES];
+        #pragma unroll
+        for (uint j = 0u; j < IA_DTILES; j++) {
+            o_acc[j] = (float8)(0.0f);
+        }
+
+        uint k_quads = (IA_BK * IA_D) >> 2u;
+        uint v_quads = (32u * IA_D) >> 2u;
+        for (uint kb = 0u; kb < last; kb += IA_BK) {
+            // Stage K[kb..kb+64, 0..D] into kvs[ds][n_blk][dp][lane].
+            for (uint i = tid; i < k_quads; i += IA_THREADS) {
+                uint elem = i << 2u;
+                uint kn = elem / IA_D;
+                uint d = elem - kn * IA_D;
+                uint ds = d >> 4u;
+                uint dp = (d & 15u) >> 1u;
+                uint n_blk = kn >> 4u;
+                uint n_lane = kn & 15u;
+                uint base = ((ds * 4u + n_blk) * 8u + dp) * 16u + n_lane;
+                if (kb + kn < last) {
+                    uint prow = ia_kept_row(slot, kb + kn, kept_mode, kept_param, page_shift, page_mask, page_table);
+                    ulong off = ((ulong)prow * kv_heads + kvh) * IA_D + d;
+                    float4 v = ia_load_kv4(k_buf, off, IA_FMT);
+                    kvs[base] = pack2_bf(v.x, v.y);
+                    kvs[base + 16u] = pack2_bf(v.z, v.w);
+                } else {
+                    kvs[base] = 0u;
+                    kvs[base + 16u] = 0u;
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            float8 s_acc = (float8)(0.0f);
+            #pragma unroll
+            for (uint ds = 0u; ds < IA_DBLKS; ds++) {
+                short8 av = as_short8(intel_sub_group_block_read_us8(
+                    qs + (ds * IA_BQ + qg * 8u) * 16u));
+                int8 bv = as_int8(intel_sub_group_block_read8(
+                    kvs + (ds * 4u + dg) * 128u));
+                s_acc = intel_sub_group_bf16_bf16_matrix_mad_k16(av, bv, s_acc);
+            }
+            float sv[8] = {s_acc.s0, s_acc.s1, s_acc.s2, s_acc.s3, s_acc.s4, s_acc.s5, s_acc.s6, s_acc.s7};
+            uint k_col = kb + dg * 16u + lane;
+            #pragma unroll
+            for (uint r = 0u; r < 8u; r++) {
+                uint qr = qg * 8u + r;
+                ss[qr * IA_BK + dg * 16u + lane] = (k_col < to_s[qr]) ? sv[r] : -INFINITY;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            // Softmax across 16 query rows, 2 per subgroup.
+            #pragma unroll
+            for (uint rr = 0u; rr < 2u; rr++) {
+                uint qr = sg * 2u + rr;
+                float s0 = ss[qr * IA_BK + 0u + lane];
+                float s1 = ss[qr * IA_BK + 16u + lane];
+                float s2 = ss[qr * IA_BK + 32u + lane];
+                float s3 = ss[qr * IA_BK + 48u + lane];
+                float row_max = sub_group_reduce_max(max(max(s0, s1), max(s2, s3)));
+                float m_old = m_s[qr];
+                float m_new = max(m_old, row_max);
+                float alpha = (m_old == -INFINITY || m_new == -INFINITY) ? 0.0f : exp2(m_old - m_new);
+                float p0 = (m_new == -INFINITY) ? 0.0f : exp2(s0 - m_new);
+                float p1 = (m_new == -INFINITY) ? 0.0f : exp2(s1 - m_new);
+                float p2 = (m_new == -INFINITY) ? 0.0f : exp2(s2 - m_new);
+                float p3 = (m_new == -INFINITY) ? 0.0f : exp2(s3 - m_new);
+                float row_sum = sub_group_reduce_add((p0 + p1) + (p2 + p3));
+                ps[(0u * IA_BQ + qr) * 16u + lane] = f2bf(p0);
+                ps[(1u * IA_BQ + qr) * 16u + lane] = f2bf(p1);
+                ps[(2u * IA_BQ + qr) * 16u + lane] = f2bf(p2);
+                ps[(3u * IA_BQ + qr) * 16u + lane] = f2bf(p3);
+                if (lane == 0u) {
+                    alpha_s[qr] = alpha;
+                    m_s[qr] = m_new;
+                    l_s[qr] = fma(l_s[qr], alpha, row_sum);
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            // Stage V[kb..kb+64, 0..D] into kvs[ks][d_blk][kp][lane].
+            for (uint i = tid; i < v_quads; i += IA_THREADS) {
+                uint elem = i << 2u;
+                uint kp_all = elem / IA_D;
+                uint d = elem - kp_all * IA_D;
+                uint ks = kp_all >> 3u;
+                uint kp = kp_all & 7u;
+                uint kn0 = kp_all << 1u;
+                uint kn1 = kn0 + 1u;
+                float4 v0 = (float4)(0.0f);
+                float4 v1 = (float4)(0.0f);
+                if (kb + kn0 < last) {
+                    uint prow0 = ia_kept_row(slot, kb + kn0, kept_mode, kept_param, page_shift, page_mask, page_table);
+                    v0 = ia_load_kv4(v_buf, ((ulong)prow0 * kv_heads + kvh) * IA_D + d, IA_FMT);
+                }
+                if (kb + kn1 < last) {
+                    uint prow1 = ia_kept_row(slot, kb + kn1, kept_mode, kept_param, page_shift, page_mask, page_table);
+                    v1 = ia_load_kv4(v_buf, ((ulong)prow1 * kv_heads + kvh) * IA_D + d, IA_FMT);
+                }
+                uint d_blk = d >> 4u;
+                uint d_lane = d & 15u;
+                uint base = ((ks * IA_DBLKS + d_blk) * 8u + kp) * 16u + d_lane;
+                kvs[base + 0u] = pack2_bf(v0.x, v1.x);
+                kvs[base + 1u] = pack2_bf(v0.y, v1.y);
+                kvs[base + 2u] = pack2_bf(v0.z, v1.z);
+                kvs[base + 3u] = pack2_bf(v0.w, v1.w);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            float8 a_vec = (float8)(
+                alpha_s[qg * 8u + 0u], alpha_s[qg * 8u + 1u],
+                alpha_s[qg * 8u + 2u], alpha_s[qg * 8u + 3u],
+                alpha_s[qg * 8u + 4u], alpha_s[qg * 8u + 5u],
+                alpha_s[qg * 8u + 6u], alpha_s[qg * 8u + 7u]);
+            #pragma unroll
+            for (uint j = 0u; j < IA_DTILES; j++) {
+                o_acc[j] *= a_vec;
+            }
+            #pragma unroll
+            for (uint ks = 0u; ks < 4u; ks++) {
+                short8 pa = as_short8(intel_sub_group_block_read_us8(
+                    ps + (ks * IA_BQ + qg * 8u) * 16u));
+                #pragma unroll
+                for (uint j = 0u; j < IA_DTILES; j++) {
+                    uint d_blk = dg * IA_DTILES + j;
+                    int8 vb = as_int8(intel_sub_group_block_read8(
+                        kvs + (ks * IA_DBLKS + d_blk) * 128u));
+                    o_acc[j] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa, vb, o_acc[j]);
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        #pragma unroll
+        for (uint j = 0u; j < IA_DTILES; j++) {
+            uint d_col = (dg * IA_DTILES + j) * 16u + lane;
+            float ov[8] = {
+                o_acc[j].s0, o_acc[j].s1, o_acc[j].s2, o_acc[j].s3,
+                o_acc[j].s4, o_acc[j].s5, o_acc[j].s6, o_acc[j].s7,
+            };
+            #pragma unroll
+            for (uint r = 0u; r < 8u; r++) {
+                uint qr = qg * 8u + r;
+                if (to_s[qr] > 0u) {
+                    float inv = (l_s[qr] > 0.0f) ? (1.0f / l_s[qr]) : 0.0f;
+                    out[((ulong)(q0 + qr) * heads + head) * IA_D + d_col] = ov[r] * inv;
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+#endif
