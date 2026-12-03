@@ -22,6 +22,7 @@ const METAL: &str = "flash_sunk_metal";
 
 /// One launch: runs of (slot, first position, count).
 type Runs = &'static [(u32, u32, u32)];
+type RulePins = (&'static str, Pins);
 
 /// One ragged site: heads, key heads, width, sinks, bias.
 #[derive(Clone, Copy, Debug)]
@@ -189,21 +190,21 @@ fn advance(
 }
 
 /// Runs `launches` under `rule`. It must take those `takes` names.
-fn parity(c: Case, launches: &[Runs], rule: &str, takes: fn(Runs) -> bool, draws: &mut Noise) {
-    let settings = host();
-    let g = graph(c);
+fn parity(c: Case, launches: &[Runs], rule: RulePins, takes: fn(Runs) -> bool, draws: &mut Noise) {
+    let ((rule, pins), settings) = (rule, host());
+    let (tol, g) = (if pins.kept.narrow() { 2e-2 } else { 1e-4 }, graph(c));
     let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
     for runs in launches {
         let inputs = feeds(c, runs, draws);
         let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-        let device = Device::guess(&settings).favoring(rule);
+        let device = Device::guess(&settings).favoring(rule).pinned(pins.clone());
         let plan = lower(&g, 0, &sizes(runs), &device).unwrap();
-        let took = kernels(&plan).contains(&rule);
+        let took = kernels(&plan).contains(&rule) && !kernels(&plan).contains(&"widen");
         assert_eq!(took, takes(runs), "{c:?}: {:?}", kernels(&plan));
-        let ring = plan.kept_info[0].context;
         let got = advance(&mut runner, plan, |p| open(p, &settings).unwrap(), &inputs);
         let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(off < 1e-4, "{c:?} ring {ring} on {runs:?}: off {off:e}");
+        let finite = got.floats().unwrap().iter().all(|x| x.is_finite());
+        assert!(finite && off < tol, "{c:?} {pins:?} {runs:?}: {off:e}");
     }
 }
 
@@ -211,7 +212,7 @@ fn parity(c: Case, launches: &[Runs], rule: &str, takes: fn(Runs) -> bool, draws
 fn sunk_matches_interp() {
     let mut draws = Noise(57);
     for c in CASES {
-        parity(c, &LAUNCHES, RULE, |_| true, &mut draws);
+        parity(c, &LAUNCHES, (RULE, Pins::default()), |_| true, &mut draws);
     }
 }
 
@@ -247,7 +248,9 @@ fn steps(runs: Runs) -> bool {
 fn split_matches_interp() {
     let mut draws = Noise(91);
     for c in SPLIT_CASES {
-        parity(c, &STEPS, SPLIT, steps, &mut draws);
+        for pins in [Pins::default(), Pins::default().kept(BF16_FORM)] {
+            parity(c, &STEPS, (SPLIT, pins), steps, &mut draws);
+        }
     }
 }
 
