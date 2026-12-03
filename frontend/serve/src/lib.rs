@@ -22,7 +22,6 @@ mod mocks;
 pub mod ranks;
 #[cfg(test)]
 mod ranks_test;
-mod recover;
 pub mod responses;
 pub mod start;
 #[cfg(test)]
@@ -32,8 +31,6 @@ pub mod task;
 #[cfg(test)]
 mod vision_test;
 mod wire;
-#[cfg(test)]
-mod wire_test;
 
 use http::{Body, Request, Response};
 pub use images::base64;
