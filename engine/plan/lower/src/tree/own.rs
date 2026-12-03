@@ -209,7 +209,7 @@ pub(crate) fn slice_axis0(
     extents[0] = Extent::Fixed(count);
     let shape = extents.iter().map(Extent::most).collect();
     let (term, args) = if src.term == Term::Op(Op::Select(Select::Gather))
-        && tree.node(src.args[1]).shape == [whole]
+        && tree.node(src.args[1]).shape.first() == Some(&whole)
     {
         let cut_ids = slice_axis0(tree, src.args[1], first, count, sliced);
         (src.term, vec![src.args[0], cut_ids])

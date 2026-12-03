@@ -400,6 +400,13 @@ fn routed_norm_shards() {
         let sum = at(|n| n.op == Op::Row(Row(vec![Stage::AllReduce])));
         let norm = at(|n| matches!(&n.op, Op::Row(r) if r.0.len() == 2));
         assert_eq!(ffn == 512, sum < norm);
+        if ffn == 512 {
+            let owned = own_rows(&s.graph).unwrap();
+            let rs = Op::Row(Row(vec![Stage::ReduceScatter]));
+            assert!(owned.nodes.iter().any(|n| n.op == rs && n.ty.rank() == 3));
+            let mix = owned.nodes.iter().find(|n| n.op == Op::Mix(1)).unwrap();
+            assert_eq!(mix.ty.placement, Owned { axis: 0 });
+        }
     }
 }
 

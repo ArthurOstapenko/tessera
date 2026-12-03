@@ -421,6 +421,9 @@ pub(crate) fn mix(
         )
     })?;
     let want = match x.placement {
+        Placement::Owned { axis: 0 } if w.placement == Placement::Replicated => {
+            Placement::Replicated
+        }
         Placement::Owned { axis: owned } if (owned as usize) < lead => x.placement,
         _ => Placement::Replicated,
     };

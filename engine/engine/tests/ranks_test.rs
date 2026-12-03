@@ -347,6 +347,15 @@ fn own_rows_matches_one() {
         false,
         true,
     );
+    agree_mode(
+        || {
+            let mut c = tessera_models::ergo::Config::ergo_small();
+            c.stack.ffn = 512;
+            tessera_models::ergo::stepper(&c)
+        },
+        true,
+        true,
+    );
 }
 
 #[test]

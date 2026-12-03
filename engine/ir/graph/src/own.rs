@@ -351,7 +351,7 @@ fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
     };
     for n in &mut out.nodes {
         if let Op::Row(r) = &mut n.op
-            && n.ty.rank() == 2
+            && n.ty.rank() >= 2
             && n.ty.shape.0[0] != DimExpr::Dim(DimName::Picks)
         {
             for s in r.0.iter_mut().filter(|s| **s == Stage::AllReduce) {
