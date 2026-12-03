@@ -213,6 +213,24 @@ impl<'a, D: Dense> Attend<'a, D> {
         t.reshape(self.shape([heads.into(), width.into()]))
     }
 
+    /// `proj` as `side`'s heads, `turn`ed, then rotated.
+    fn finish_side(
+        &self,
+        proj: Tensor,
+        side: Side,
+        turn: impl Fn(Tensor, Side) -> Tensor,
+    ) -> Tensor {
+        let heads = match side {
+            Side::Query => self.heads.clone(),
+            Side::Key | Side::Value => self.kv_heads.clone(),
+        };
+        let t = turn(self.split(proj, heads, self.head_dim.clone()), side);
+        match side {
+            Side::Query | Side::Key => self.rotate(t),
+            Side::Value => t,
+        }
+    }
+
     /// `h` through `w` as `side`'s heads, `turn`ed, then rotated.
     pub fn side(
         &self,
@@ -221,15 +239,7 @@ impl<'a, D: Dense> Attend<'a, D> {
         side: Side,
         turn: impl Fn(Tensor, Side) -> Tensor,
     ) -> Tensor {
-        let heads = match side {
-            Side::Query => self.heads.clone(),
-            Side::Key | Side::Value => self.kv_heads.clone(),
-        };
-        let t = turn(self.split(w.apply(h), heads, self.head_dim.clone()), side);
-        match side {
-            Side::Query | Side::Key => self.rotate(t),
-            Side::Value => t,
-        }
+        self.finish_side(w.apply(h), side, turn)
     }
 
     /// Shared key/value projection split into rotated keys and values.
@@ -247,8 +257,12 @@ impl<'a, D: Dense> Attend<'a, D> {
         h: &Tensor,
         turn: impl Fn(Tensor, Side) -> Tensor,
     ) -> [Tensor; 3] {
-        let sides = [(q, Side::Query), (k, Side::Key), (v, Side::Value)];
-        sides.map(|(w, side)| self.side(w, h, side, &turn))
+        let [pq, pk, pv] = [q.apply(h), k.apply(h), v.apply(h)];
+        [
+            self.finish_side(pq, Side::Query, &turn),
+            self.finish_side(pk, Side::Key, &turn),
+            self.finish_side(pv, Side::Value, &turn),
+        ]
     }
 
     /// Heads joined back into rows before `o`.
