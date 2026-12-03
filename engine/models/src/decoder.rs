@@ -3,15 +3,16 @@
 use crate::keys::{At, Keys};
 pub use crate::shared::Swiglu;
 use crate::shared::{
-    Attend, Dense, ExpertSet, PlainExperts, Side, Stack, Steps, TapSink, sparse_pick, with_head,
+    Attend, Dense, ExpertSet, PlainExperts, Side, Stack, Steps, TapSink, sparse_pick,
+    step_ports_vis, with_head,
 };
 use serde_json::json;
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Linears,
-    Mask, Model, Norm, Pairs, Port, Role, Size, Tensor, TensorType, Vector, Weights, listed,
-    mask_port, pick, sparse_ports, step_ports, tokens,
+    Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Linears, Mask, Model,
+    Norm, Pairs, Role, Size, Tensor, TensorType, Vector, Weights, listed, pick, sparse_ports,
+    tokens,
 };
 
 /// Steps a query or key head passes through before RoPE.
@@ -635,33 +636,8 @@ fn stepper_inner<N: HeadNorm, M: Mlp, B: QkvBias>(c: &Config, multimodal: bool) 
     let m = Model::new(dims);
     let (w, head) = with_head::<Decoder<N, M, B>>(&m, c.tied);
     let masked = c.stack.steps == Steps::Masked;
-    let ([tokens, positions, slots], vis, allowed) = if multimodal {
-        let p = |role, ty| Port { role, ty };
-        let u = TensorType::new([Rows], DType::U32);
-        let mut ports = vec![
-            p(Role::Tokens, u.clone()),
-            p(Role::Positions, u.clone()),
-            p(Role::Slots, u),
-            p(Role::Visual, TensorType::new([Rows, Hidden], DType::F32)),
-            p(
-                Role::VisualMask,
-                TensorType::new(vec![Rows.into(), 1u64.into()], DType::F32),
-            ),
-        ];
-        if masked {
-            ports.push(mask_port());
-        }
-        let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
-        let base = std::array::from_fn(|_| ins.next().unwrap());
-        (
-            base,
-            Some((ins.next().unwrap(), ins.next().unwrap())),
-            masked.then(|| ins.next().unwrap()),
-        )
-    } else {
-        let (base, allowed) = step_ports(&m, masked);
-        (base, None, allowed)
-    };
+    let ([tokens, positions, slots], _, vis, allowed) =
+        step_ports_vis(&m, masked, None, multimodal, false);
     let ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let cache = |_: &Layer<N, M, Linear, B>| [m.kept(ty.clone()), m.kept(ty.clone())];
     let kept: Vec<Cache> = w.layers.iter().map(cache).collect();
@@ -674,7 +650,7 @@ fn stepper_inner<N: HeadNorm, M: Mlp, B: QkvBias>(c: &Config, multimodal: bool) 
         rows,
         slots: Some(&slots),
         keys: None,
-        visual: vis.as_ref().map(|(e, k)| (e, k)),
+        visual: vis.as_ref().map(|(_, e, k)| (e, k)),
     };
     let (logits, taps) = pass.logits_taps(&w, &tokens, Some(&kept), &c.stack.taps);
     let full = pick(&m, &logits, allowed.as_ref(), taps.as_ref());

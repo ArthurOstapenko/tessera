@@ -3,8 +3,8 @@
 use crate::decoder::{Mlp, Swiglu};
 use crate::keys::{At, Keys};
 use crate::shared::{
-    Attend, NOPE, ROPE, Stack, Steps, TapSink, base_step_ports, part, port, push_visual,
-    rows as kept_rows, sizes,
+    Attend, NOPE, ROPE, Stack, Steps, TapSink, base_step_ports, part, port, rows as kept_rows,
+    sizes, step_ports_vis,
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -12,9 +12,50 @@ use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Mask,
-    Model, Norm, Pairs, PathSeg, Port, Role, Size, Taps, Tensor, TensorType, Vector, Weights,
-    mask_port, pick, step_ports_with, tokens,
+    Model, Norm, Pairs, PathSeg, Port, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick,
+    tokens,
 };
+
+/// Default 3D M-RoPE section sizes for `rot` rotary channels.
+pub(crate) fn default_mrope_section(rot: u64) -> [u32; 3] {
+    let half = (rot / 2) as u32;
+    let base = half / 3;
+    let rem = half - 3 * base;
+    [base + rem.min(1), base + rem.saturating_sub(1), base]
+}
+
+/// Parses `(mrope_section, mrope_interleaved)` from rope config blocks.
+pub(crate) fn mrope_params(k: &mut Keys, at: &At, rot: u64) -> ([u32; 3], bool) {
+    let sec_at = at.under(ROPE_PARAMETERS).or(at.under(ROPE_SCALING));
+    let section = k
+        .read_or::<Option<[u32; 3]>>(&sec_at, "mrope_section", None)
+        .unwrap_or_else(|| default_mrope_section(rot));
+    let interleaved = k
+        .read_or::<Option<bool>>(&sec_at, "mrope_interleaved", None)
+        .unwrap_or(true);
+    (section, interleaved)
+}
+
+/// Rotates leading `ROPE` channels or the whole head.
+pub(crate) fn rotate_head(
+    t: Tensor,
+    positions: &Tensor,
+    mrope: Option<(&Tensor, [u32; 3], bool)>,
+    theta: f32,
+    nope: Option<DimName>,
+) -> Tensor {
+    let turn = |x: Tensor| match mrope {
+        Some((mr, sec, inter)) => x.mrope_pairs(mr, theta, sec, inter, Pairs::Halves),
+        None => x.rope(positions, theta, Pairs::Halves),
+    };
+    let Some(back_dim) = nope else {
+        return turn(t);
+    };
+    let axis = t.ty().rank() as u32 - 1;
+    let front = t.slice(axis, 0u64, ROPE);
+    let back = t.slice(axis, ROPE, back_dim);
+    turn(front).concat(&back)
+}
 
 /// A linear-attention layer's query and key heads.
 pub(crate) const KEY_HEADS: DimName = DimName::named("KeyHeads");
@@ -102,13 +143,7 @@ impl Config {
         }
         let sizes = sizes(k, &at);
         let rot = rotary(k, sizes[4]);
-        let half = (rot / 2) as u32;
-        let base = half / 3;
-        let rem = half - 3 * base;
-        let def_sec = [base + rem.min(1), base + rem.saturating_sub(1), base];
-        let sec_at = at.under(ROPE_PARAMETERS).or(at.under(ROPE_SCALING));
-        let mrope_section: [u32; 3] = k.read_or(&sec_at, "mrope_section", def_sec);
-        let mrope_interleaved: bool = k.read_or(&sec_at, "mrope_interleaved", true);
+        let (mrope_section, mrope_interleaved) = mrope_params(k, &at, rot);
         Self {
             stack: Stack::sized(sizes, max_seqs, max_context),
             kv_heads: k.read(&at, KV_HEADS),
@@ -192,41 +227,23 @@ impl Full {
             None => vec![Seqs.into(), Context.into()],
         };
         let shape = [Heads.into(), KvHeads.into(), HeadDim.into()];
-        let mut heads =
-            Attend::new(&self.o, lead, shape).rotary(positions, c.rope_theta, Pairs::Halves);
-        if c.partial() {
-            heads = heads.partial([ROPE.into(), NOPE.into()]);
-        }
+        let heads = Attend::new(&self.o, lead, shape);
         let both = heads.split(h.matmul(&self.q), Heads, HeadDim * 2u64);
         let last = both.ty().rank() as u32 - 1;
         let q = norm(&both.slice(last, 0u64, HeadDim), &self.q_norm, c.eps);
         let gate = both.slice(last, HeadDim, HeadDim).act(Act::Sigmoid);
-        let k = heads.split(h.matmul(&self.k), KvHeads, HeadDim);
-        let k = norm(&k, &self.k_norm, c.eps);
+        let k = norm(
+            &heads.split(h.matmul(&self.k), KvHeads, HeadDim),
+            &self.k_norm,
+            c.eps,
+        );
         let v = heads.split(h.matmul(&self.v), KvHeads, HeadDim);
-        let turn = |t: Tensor| match mrope {
-            Some(mr) if c.partial() => {
-                let axis = t.ty().rank() as u32 - 1;
-                let front = t.slice(axis, 0u64, ROPE).mrope_pairs(
-                    mr,
-                    c.rope_theta,
-                    c.mrope_section,
-                    c.mrope_interleaved,
-                    Pairs::Halves,
-                );
-                let back = t.slice(axis, ROPE, NOPE);
-                front.concat(&back)
-            }
-            Some(mr) => t.mrope_pairs(
-                mr,
-                c.rope_theta,
-                c.mrope_section,
-                c.mrope_interleaved,
-                Pairs::Halves,
-            ),
-            None => heads.rotate(t),
-        };
-        let (q, k) = (turn(q), turn(k));
+        let nope = c.partial().then_some(NOPE);
+        let mr = mrope.map(|t| (t, c.mrope_section, c.mrope_interleaved));
+        let (q, k) = (
+            rotate_head(q, positions, mr, c.rope_theta, nope),
+            rotate_head(k, positions, mr, c.rope_theta, nope),
+        );
         let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
         let out = match step {
             Some((k_kept, v_kept, slots)) => {
@@ -615,26 +632,9 @@ fn stepper_of(c: &Config, host_embed: bool) -> Graph {
         (Some(w.ends.embed), w.ends.norm, w.layers, w.head)
     };
     let masked = c.stack.steps == Steps::Masked;
-    let ([tokens, pos, slots], ple_in, vis, allowed) = if c.multimodal {
-        let mut ports = base_step_ports();
-        if host_embed {
-            ports.push(port(Role::Ple, [Rows, Hidden], DType::F32));
-        }
-        push_visual(&mut ports, &[Rows.into()], true);
-        if masked {
-            ports.push(mask_port());
-        }
-        let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
-        let mut next = || ins.next().unwrap();
-        let base = [next(), next(), next()];
-        let ple_in = host_embed.then(&mut next);
-        let vis = Some((next(), next(), next()));
-        (base, ple_in, vis, ins.next())
-    } else {
-        let ple = host_embed.then(|| port(Role::Ple, [Rows, Hidden], DType::F32));
-        let (base, ple_in, allowed) = step_ports_with(&m, masked, ple);
-        (base, ple_in, None, allowed)
-    };
+    let ple = host_embed.then(|| port(Role::Ple, [Rows, Hidden], DType::F32));
+    let ([tokens, pos, slots], ple_in, vis, allowed) =
+        step_ports_vis(&m, masked, ple, c.multimodal, true);
     let kv = || {
         m.kept(TensorType::new(
             kept_rows([KvHeads.into(), HeadDim.into()]),
@@ -653,7 +653,7 @@ fn stepper_of(c: &Config, host_embed: bool) -> Graph {
     }
     let base_x = ple_in.unwrap_or_else(|| m.embed(&tokens, embed_w.as_ref().expect("embed")));
     let (x, mrope) = match &vis {
-        Some((mr, embeds, mask)) => (base_x.mul(&mask.expand(1, Hidden)).add(embeds), Some(mr)),
+        Some((mr, embeds, mask)) => (base_x.mul(&mask.expand(1, Hidden)).add(embeds), mr.as_ref()),
         None => (base_x, None),
     };
     let head_w = head.as_ref().or(embed_w.as_ref()).expect("head");

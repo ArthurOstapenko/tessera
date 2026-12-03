@@ -88,6 +88,9 @@ fn qwen38_tp2_shard_clean() {
         }),
         eos_token: 151_645,
         tied: false,
+        mrope_section: [11, 11, 10],
+        mrope_interleaved: true,
+        multimodal: false,
     };
     let g = qwen4_exp::stepper::<RotatedMoe>(&cfg);
     for (mode, want_split) in [(MoeShard::Ep, 769usize), (MoeShard::Tp, 913)] {

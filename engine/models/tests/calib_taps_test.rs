@@ -137,6 +137,9 @@ fn qwen4_calib_taps() {
         ple: None,
         eos_token: 0,
         tied: false,
+        mrope_section: [2, 1, 1],
+        mrope_interleaved: true,
+        multimodal: false,
     };
     let g = qwen4_exp::calib_program::<qwen4_exp::Moe>(&cfg);
     let w = weights(&g, &mut Noise(11));

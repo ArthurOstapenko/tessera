@@ -2,8 +2,8 @@
 
 use crate::keys::{At, Keys};
 use crate::shared::{
-    CalibTaps, HyperWeights, NOPE, ROPE, Stack, Steps, Swiglu, base_step_ports, cat, declare_parts,
-    each_part, hc_post, part, port, push_visual, rows,
+    CalibTaps, HyperWeights, NOPE, ROPE, Stack, Steps, Swiglu, cat, declare_parts, each_part,
+    hc_post, part, port, push_visual, rows, step_ports_vis,
 };
 use engram::EngramBlock;
 use indexer::CompressedIndexer;
@@ -21,11 +21,11 @@ use tessera_trace::DimName::*;
 use tessera_trace::hf::{
     ATTENTION_BIAS, EPS, HEADS, HIDDEN, HIDDEN_ACT, LAYERS, TIED, TOP_K, VOCAB,
 };
+use tessera_trace::pick;
 use tessera_trace::{
     Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear,
     Mask, Model, Norm, Pairs, PathSeg, Role, Size, Tensor, TensorType, Vector, Weights,
 };
-use tessera_trace::{mask_port, pick};
 pub use vision::{VisionConfig, vision_program};
 
 pub(super) const Q_LATENT: DimName = DimName::named("QLatent");
@@ -833,38 +833,22 @@ pub fn stepper<E: LatentExperts>(c: &Config) -> Graph {
     let m = Model::new(dims);
     let w = Hy4::<E>::declare(&m, c);
     let masked = c.stack.steps == Steps::Masked;
-    let mut ports = base_step_ports();
-    if c.engram.is_some() {
-        ports.push(port(
+    let ple = c.engram.as_ref().map(|_| {
+        port(
             Role::Ple,
             vec![Rows.into(), ENGRAM_LAYERS * ENGRAM_DIM],
             DType::F32,
-        ));
-    }
-    if c.multimodal {
-        push_visual(&mut ports, &[Rows.into()], true);
-    }
-    if masked {
-        ports.push(mask_port());
-    }
-    let ins = m.entry_many(EntryKind::Step, &ports);
-    let mut at = 3usize;
-    let ple_in = c.engram.is_some().then(|| {
-        let t = &ins[at];
-        at += 1;
-        t
+        )
     });
-    let vis = c.multimodal.then(|| {
-        let v = VisInputs {
-            mrope: &ins[at],
-            embeds: &ins[at + 1],
-            mask: &ins[at + 2],
-        };
-        at += 3;
-        v
+    let ([tokens, positions, slots], ple_in, vis_raw, allowed) =
+        step_ports_vis(&m, masked, ple, c.multimodal, true);
+    let vis = vis_raw.as_ref().map(|(mr, embeds, mask)| VisInputs {
+        mrope: mr.as_ref().expect("mrope"),
+        embeds,
+        mask,
     });
-    let allowed = masked.then(|| &ins[at]);
-    let [tokens, positions, slots] = [&ins[0], &ins[1], &ins[2]];
+    let (tokens, positions, slots) = (&tokens, &positions, &slots);
+    let (ple_in, allowed) = (ple_in.as_ref(), allowed.as_ref());
     let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
     let kv = (0..c.stack.layers).map(|_| m.kept(kv_ty.clone())).collect();
     let (idx_raw, idx_grp) = if c.index.is_some() {

@@ -143,3 +143,46 @@ fn rejects_oob_slices() {
     assert!(matches!(short.floats(V), Err(CpError::Format(_))));
     assert!(matches!(short.packed(Q), Err(CpError::Format(_))));
 }
+
+#[test]
+fn multimodal_config_and_vision() {
+    use super::parse_config;
+    use crate::Overrides;
+    use crate::arch::{Ask, spot};
+
+    let vl_json = r#"{"model_type":"qwen4","image_token_id":248056,"text_config":{"vocab_size":248320,"hidden_size":5120,"num_hidden_layers":4,"num_attention_heads":24,"num_key_value_heads":4,"head_dim":256,"intermediate_size":17408,"rms_norm_eps":1e-6,"hidden_act":"silu","attention_bias":false,"mlp_bias":false,"output_gate_type":"sigmoid","hc_count":4,"hc_lowrank":640,"linear_num_key_heads":16,"linear_num_value_heads":48,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"indexer_n_heads":4,"indexer_kv_heads":1,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4,"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"partial_rotary_factor":0.25,"rope_theta":10000000.0}},"vision_config":{"deepstack_visual_indexes":[],"depth":27,"hidden_act":"gelu_pytorch_tanh","hidden_size":1152,"in_channels":3,"intermediate_size":4304,"num_heads":16,"num_position_embeddings":2304,"out_hidden_size":5120,"patch_size":16,"spatial_merge_size":2,"temporal_patch_size":2}}"#;
+    let parsed = parse_config(vl_json, [1, 2048]).unwrap();
+    assert_eq!(parsed.mrope_section, [11, 11, 10]);
+    assert!(parsed.mrope_interleaved && !parsed.multimodal && parsed.qsa.is_some());
+
+    let sc_json = vl_json.replace(
+        r#""rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"#,
+        r#""rope_scaling":{"mrope_interleaved":false,"mrope_section":[12,10,10]},"rope_parameters":{"#,
+    );
+    let sc = parse_config(&sc_json, [1, 2048]).unwrap();
+    assert_eq!(
+        (sc.mrope_section, sc.mrope_interleaved),
+        ([12, 10, 10], false)
+    );
+
+    let arch = spot(vl_json).unwrap();
+    assert_eq!(arch.name, "qwen4_exp");
+    let vis_fn = arch.vision.expect("qwen4_exp registers vision hook");
+
+    let dir = tessera_testkit::scratch(&format!("qwen4-vis-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let header = br#"{"model.visual.patch_embed.proj.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(header);
+    bytes.extend_from_slice(&0.0f32.to_le_bytes());
+    std::fs::write(dir.join("model.safetensors"), &bytes).unwrap();
+    let ov = Overrides::default();
+    let ask = Ask::plain(&dir, [1, 2048], &ov, vl_json);
+    let vis = vis_fn(&ask).unwrap().expect("qwen4 vision detected");
+    assert_eq!(
+        (vis.kind, vis.pos_grid, vis.image_token),
+        ("qwen35", 48, 248_056)
+    );
+    assert!(crate::family::qwen35::has_vision(&dir, vl_json, None, &ov).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}

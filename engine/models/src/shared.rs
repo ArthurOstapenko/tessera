@@ -5,8 +5,9 @@ use std::cell::RefCell;
 use tessera_trace::DimName::*;
 use tessera_trace::hf::{FFN, HEAD_DIM, HEADS, HIDDEN, LAYERS, VOCAB};
 use tessera_trace::{
-    Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, FEW, Graph, Linear, Linears,
-    Model, Norm, Pairs, PathSeg, Port, Role, Shape, Tensor, TensorType, Vector, Weights,
+    Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, FEW, Graph, Linear,
+    Linears, Model, Norm, Pairs, PathSeg, Port, Role, Shape, Tensor, TensorType, Vector, Weights,
+    mask_port,
 };
 
 /// A head's width outside its rotary part.
@@ -146,8 +147,6 @@ pub struct Attend<'a, D: Dense> {
     head_dim: DimExpr,
     /// Positions, theta, pairing and pairs turned, if rotating.
     rope: Option<(&'a Tensor, f32, Pairs, Option<u32>)>,
-    /// The leading width that rotates, and the width kept after.
-    part: Option<[DimExpr; 2]>,
 }
 
 impl<'a, D: Dense> Attend<'a, D> {
@@ -161,7 +160,6 @@ impl<'a, D: Dense> Attend<'a, D> {
             kv_heads,
             head_dim,
             rope: None,
-            part: None,
         }
     }
 
@@ -179,28 +177,15 @@ impl<'a, D: Dense> Attend<'a, D> {
         self
     }
 
-    /// Only each head's first `width` rotates. The `kept` rest stays.
-    pub fn partial(mut self, [width, kept]: [DimExpr; 2]) -> Self {
-        self.part = Some([width, kept]);
-        self
-    }
-
-    /// Heads `t`, rotated as `rotary`, `turning` and `partial` set.
+    /// Heads `t`, rotated as `rotary` and `turning` set.
     pub fn rotate(&self, t: Tensor) -> Tensor {
         let Some((positions, theta, pairs, turned)) = self.rope else {
             return t;
         };
-        let spin = |t: Tensor| match turned {
+        match turned {
             Some(n) => t.rope_part(positions, theta, pairs, n),
             None => t.rope(positions, theta, pairs),
-        };
-        let Some([width, kept]) = &self.part else {
-            return spin(t);
-        };
-        let last = t.ty().rank() as u32 - 1;
-        let front = t.slice(last, 0u64, width.clone());
-        let back = t.slice(last, width.clone(), kept.clone());
-        spin(front).concat(&back)
+        }
     }
 
     /// `lead`, then `rest`.
@@ -890,4 +875,38 @@ pub(crate) fn push_visual(ports: &mut Vec<Port>, lead: &[DimExpr], mrope: bool) 
     }
     ports.push(port(Role::Visual, cat(lead, [Hidden.into()]), DType::F32));
     ports.push(port(Role::VisualMask, cat(lead, [1u64.into()]), DType::F32));
+}
+
+pub(crate) type StepPorts = (
+    [Tensor; 3],
+    Option<Tensor>,
+    Option<(Option<Tensor>, Tensor, Tensor)>,
+    Option<Tensor>,
+);
+
+/// Step ports with optional PLE, visual ports, and allowed mask.
+pub(crate) fn step_ports_vis(
+    m: &Model,
+    masked: bool,
+    ple: Option<Port>,
+    multimodal: bool,
+    mrope: bool,
+) -> StepPorts {
+    let has_ple = ple.is_some();
+    let mut ports = base_step_ports();
+    if let Some(p) = ple {
+        ports.push(p);
+    }
+    if multimodal {
+        push_visual(&mut ports, &[Rows.into()], mrope);
+    }
+    if masked {
+        ports.push(mask_port());
+    }
+    let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
+    let mut next = || ins.next().unwrap();
+    let base = [next(), next(), next()];
+    let ple_in = has_ple.then(&mut next);
+    let vis = multimodal.then(|| (mrope.then(&mut next), next(), next()));
+    (base, ple_in, vis, ins.next())
 }

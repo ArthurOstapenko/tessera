@@ -182,13 +182,20 @@ fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
     Ok((graph, Weights::Streamed(Box::new(text)), pins))
 }
 
+/// Whether `dir` has a Qwen3-VL vision config and weights.
+pub(crate) fn has_vision(
+    dir: &Path,
+    json: &str,
+    manifest: Option<&str>,
+    overrides: &Overrides,
+) -> Result<bool> {
+    Ok(parse_keys(json, |k| VisionConfig::read(k, 1))?.is_some()
+        && vision_offer(dir, manifest, overrides)?.is_some())
+}
+
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let mut c = config(&cut.dir, cut.sized(256), cut.overrides)?;
-    if parse_keys(cut.json, |k| VisionConfig::read(k, 1))?.is_some()
-        && vision_offer(&cut.dir, cut.manifest, cut.overrides)?.is_some()
-    {
-        c.multimodal = true;
-    }
+    c.multimodal = has_vision(&cut.dir, cut.json, cut.manifest, cut.overrides)?;
     from_offer(
         stepper(&c),
         cut.dir.clone(),

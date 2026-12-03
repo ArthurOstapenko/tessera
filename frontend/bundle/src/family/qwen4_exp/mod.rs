@@ -37,7 +37,8 @@ pub(crate) fn prefix_of(slices: &[Slice]) -> &'static str {
 }
 
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
-    let cfg = parse_config(ask.json, ask.sizes)?;
+    let mut cfg = parse_config(ask.json, ask.sizes)?;
+    cfg.multimodal = is_step && crate::family::qwen35::vision(ask)?.is_some();
     let offer = SplitQkvOffer::wrap(crate::offer(ask.dir, ask.manifest)?, &cfg);
     let prefix = prefix_of(&offer.slices());
     let make = |c: &Config, rotated: bool| rules_with(c, rotated, prefix);
@@ -69,7 +70,9 @@ fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
-    let cfg = parse_config(cut.json, cut.sized(256))?;
+    let mut cfg = parse_config(cut.json, cut.sized(256))?;
+    cfg.multimodal =
+        crate::family::qwen35::has_vision(&cut.dir, cut.json, cut.manifest, cut.overrides)?;
     let layers = cfg.stack.layers;
     let keys = (cfg.linear.key_heads * cfg.linear.key_dim) as usize;
     let values = (cfg.linear.value_heads * cfg.linear.value_dim) as usize;
@@ -120,6 +123,7 @@ arch!(
     forward: forward,
     part: part,
     ple: ple,
+    vision: crate::family::qwen35::vision,
 );
 
 /// Maps Qwen4 weight paths to multimodal HF stems.

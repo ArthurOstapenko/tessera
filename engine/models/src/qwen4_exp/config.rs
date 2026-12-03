@@ -2,7 +2,8 @@
 
 use crate::keys::{At, Keys};
 use crate::qwen35::{
-    KEY_DIM, KEY_HEADS, Mixing, Recurrent, VALUE_DIM, VALUE_HEADS, WINDOW, rope_or, rotary,
+    KEY_DIM, KEY_HEADS, Mixing, Recurrent, VALUE_DIM, VALUE_HEADS, WINDOW, mrope_params, rope_or,
+    rotary,
 };
 use crate::shared::{NOPE, ROPE, Stack};
 use serde_json::{Value, json};
@@ -62,6 +63,9 @@ pub struct Config {
     pub ple: Option<Ple>,
     pub eos_token: i32,
     pub tied: bool,
+    pub mrope_section: [u32; 3],
+    pub mrope_interleaved: bool,
+    pub multimodal: bool,
 }
 
 /// Layer types, accepting `indexed_attention` alongside full and linear.
@@ -233,6 +237,7 @@ impl Config {
             k.misfit(&at.path("hc_count"), "hc_count must be positive");
         }
         let eos_token = read_eos(k, &at, ple.is_some());
+        let (mrope_section, mrope_interleaved) = mrope_params(k, &at, rotary);
         Self {
             stack: Stack::sized(sizes, max_seqs, max_context),
             kv_heads: k.read(&at, KV_HEADS),
@@ -251,6 +256,9 @@ impl Config {
             ple,
             eos_token,
             tied: k.read_or(&at, TIED, false),
+            mrope_section,
+            mrope_interleaved,
+            multimodal: false,
         }
     }
 
@@ -287,6 +295,7 @@ impl Config {
                 heads: 16,
             }),
             eos_token: 15,
+            mrope_section: [1, 1, 0],
             ..Self::qwen4_27b(2, 16)
         }
     }
@@ -313,6 +322,7 @@ impl Config {
                 budget: 4,
                 compress: 2,
             }),
+            mrope_section: [2, 1, 1],
             ..Self::qwen4_27b(2, 16)
         }
     }
@@ -355,6 +365,9 @@ impl Config {
             ple: None,
             eos_token: 0,
             tied: false,
+            mrope_section: [11, 11, 10],
+            mrope_interleaved: true,
+            multimodal: false,
         }
     }
 

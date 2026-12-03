@@ -3,15 +3,14 @@
 use crate::keys::{At, Keys};
 use crate::qwen3_vl::VisBlock;
 use crate::shared::{
-    Attend, Dense, Stack, Steps, affine, base_step_ports, join_rows, layer_norm, packed_block,
-    port, push_visual, with_head,
+    Attend, Dense, Stack, Steps, affine, join_rows, layer_norm, packed_block, port, step_ports_vis,
+    with_head,
 };
 use serde_json::json;
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Mask,
-    Model, Norm, Role, Tensor, TensorType, Vector, Weights, declare, mask_port, pick, step_ports,
-    tokens,
+    Model, Norm, Role, Tensor, TensorType, Vector, Weights, declare, pick, tokens,
 };
 
 /// Merged visual tokens per page launch.
@@ -399,26 +398,15 @@ pub fn stepper(c: &Config) -> Graph {
     let m = Model::new(dims);
     let (w, head) = with_head::<Decoder>(&m, c.tied);
     let masked = c.stack.steps == Steps::Masked;
-    let ([tok, pos, slots], vis, allowed) = if c.multimodal {
-        let mut ports = base_step_ports();
-        push_visual(&mut ports, &[Rows.into()], false);
-        if masked {
-            ports.push(mask_port());
-        }
-        let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
-        let mut n = || ins.next().unwrap();
-        ([n(), n(), n()], Some((n(), n())), ins.next())
-    } else {
-        let (base, allowed) = step_ports(&m, masked);
-        (base, None, allowed)
-    };
+    let ([tok, pos, slots], _, vis, allowed) =
+        step_ports_vis(&m, masked, None, c.multimodal, false);
     let ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let kept: Vec<Cache> = (0..w.layers.len())
         .map(|_| [m.kept(ty.clone()), m.kept(ty.clone())])
         .collect();
     let head = head.as_ref().unwrap_or(&w.embed);
     let mut x = emb(&m, c, &w, &tok);
-    if let Some((e, mk)) = &vis {
+    if let Some((_, e, mk)) = &vis {
         x = x.mul(&mk.expand(1, Hidden)).add(e);
     }
     let [logits] = m.composite(Composite::Model, || {

@@ -3,14 +3,14 @@
 pub use crate::shared::Indexer;
 use crate::shared::{
     Attend, CalibTaps, CodedExperts, Dense, ExpertSet, NOPE, PlainExperts, ROPE, Stack, Steps,
-    Swiglu, TapSink, base_step_ports, port, push_visual, routed_calib, rows,
+    Swiglu, TapSink, port, push_visual, routed_calib, rows, step_ports_vis,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear,
     Mask, Model, Norm, Pairs, Role, Size, Tensor, TensorType, Vector, Weights,
 };
-use tessera_trace::{mask_port, pick, tokens};
+use tessera_trace::{pick, tokens};
 
 /// Width of the low-rank query.
 const Q_LATENT: DimName = DimName::named("QLatent");
@@ -646,21 +646,10 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         (Some(w.embed), w.body)
     };
     let masked = c.stack.steps == Steps::Masked;
-    let mut ports = base_step_ports();
-    if host_embed {
-        ports.push(port(Role::Ple, [Rows, Hidden], DType::F32));
-    }
-    let vis_at = ports.len();
-    if c.multimodal {
-        push_visual(&mut ports, &[Rows.into()], false);
-    }
-    if masked {
-        ports.push(mask_port());
-    }
-    let ins = m.entry_many(EntryKind::Step, &ports);
-    let ple = host_embed.then(|| &ins[3]);
-    let visual = c.multimodal.then(|| (&ins[vis_at], &ins[vis_at + 1]));
-    let allowed = masked.then(|| ins.last().expect("mask port"));
+    let ple = host_embed.then(|| port(Role::Ple, [Rows, Hidden], DType::F32));
+    let ([tokens, positions, slots], ple, vis, allowed) =
+        step_ports_vis(&m, masked, ple, c.multimodal, false);
+    let visual = vis.as_ref().map(|(_, e, mk)| (e, mk));
     let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
     let idx_ty = TensorType::new(rows([INDEX_DIM.into()]), DType::F32);
     let cache = |l| Cache {
@@ -670,17 +659,17 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let pass = Pass {
         m: &m,
         c,
-        positions: &ins[1],
-        ple,
+        positions: &positions,
+        ple: ple.as_ref(),
         visual,
-        step: Some((&ins[2], (0..c.stack.layers).map(cache).collect())),
+        step: Some((&slots, (0..c.stack.layers).map(cache).collect())),
         calib: CalibTaps::default(),
     };
-    let (logits, taps) = pass.logits_taps(&body, embed.as_ref(), &ins[0], &c.stack.taps);
+    let (logits, taps) = pass.logits_taps(&body, embed.as_ref(), &tokens, &c.stack.taps);
     if c.stack.taps.is_empty() {
-        return pick(&m, &logits, allowed, taps.as_ref());
+        return pick(&m, &logits, allowed.as_ref(), taps.as_ref());
     }
-    let _ = pick(&m, &logits, allowed, taps.as_ref());
+    let _ = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
     // Shared unembed entry for headless MTP drafting.
     let [h_in] = m.entry(
         EntryKind::Forward,

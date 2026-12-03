@@ -16,6 +16,47 @@ fn push_rows(out: &mut Vec<Row>, slot: u32, seq: &[u32], range: std::ops::Range<
     }
 }
 
+fn check_chunked(engine: &mut Engine, [seq0, seq1]: [&[u32]; 2], logits: &[f32], vocab: usize) {
+    let ctx = seq0.len();
+    let argmax = |s: usize, t: usize| -> u32 {
+        let row = &logits[(s * ctx + t) * vocab..(s * ctx + t + 1) * vocab];
+        row.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32
+    };
+    let mut chunk1 = Vec::new();
+    push_rows(&mut chunk1, 0, seq0, 0..5);
+    push_rows(&mut chunk1, 1, seq1, 0..3);
+    let out1 = engine.step(&chunk1).unwrap();
+    for (t, &got) in out1[..5].iter().enumerate() {
+        assert_eq!(got, argmax(0, t), "slot 0 chunk1 pos {t}");
+    }
+    for (t, &got) in out1[5..8].iter().enumerate() {
+        assert_eq!(got, argmax(1, t), "slot 1 chunk1 pos {t}");
+    }
+    let mut chunk2 = Vec::new();
+    push_rows(&mut chunk2, 0, seq0, 5..9);
+    push_rows(&mut chunk2, 1, seq1, 3..ctx);
+    let out2 = engine.step(&chunk2).unwrap();
+    for (i, &got) in out2[..4].iter().enumerate() {
+        assert_eq!(got, argmax(0, 5 + i), "slot 0 chunk2 pos {}", 5 + i);
+    }
+    for (i, &got) in out2[4..].iter().enumerate() {
+        assert_eq!(got, argmax(1, 3 + i), "slot 1 chunk2 pos {}", 3 + i);
+    }
+    for (i, &token) in seq0[9..ctx].iter().enumerate() {
+        let t = 9 + i;
+        let got = engine.step(&[row(0, token, t as u32)]).unwrap();
+        assert_eq!(got[0], argmax(0, t), "slot 0 decode pos {t}");
+    }
+    let mut reset_rows = Vec::new();
+    push_rows(&mut reset_rows, 0, seq0, 0..ctx);
+    let got_reset = engine.last(&reset_rows).unwrap();
+    assert_eq!(got_reset[0], argmax(0, ctx - 1), "slot 0 reset parity");
+}
+
 #[test]
 fn step_matches_forward() {
     let c = Config::tiny();
@@ -56,57 +97,9 @@ fn step_matches_forward() {
     )
     .unwrap();
     let ref_logits = fwd_out[0].floats().unwrap();
-    let vocab = 16usize;
-    let argmax = |s: usize, t: usize| -> u32 {
-        let row = &ref_logits[(s * ctx + t) * vocab..(s * ctx + t + 1) * vocab];
-        row.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap()
-            .0 as u32
-    };
-
-    // Run stepper on host runner with chunked prefill and decode.
     let mut engine = open_target(&step, &w, 16, &host_settings());
     engine.set_ple(PleStore::open(ple_cfg).unwrap());
-
-    // Chunk 1: 5 rows slot 0, 3 rows slot 1.
-    let mut chunk1 = Vec::new();
-    push_rows(&mut chunk1, 0, &seq0, 0..5);
-    push_rows(&mut chunk1, 1, &seq1, 0..3);
-    let out1 = engine.step(&chunk1).unwrap();
-    for (t, &got) in out1[..5].iter().enumerate() {
-        assert_eq!(got, argmax(0, t), "slot 0 chunk1 pos {t}");
-    }
-    for (t, &got) in out1[5..8].iter().enumerate() {
-        assert_eq!(got, argmax(1, t), "slot 1 chunk1 pos {t}");
-    }
-
-    // Chunk 2: remaining tokens interleaved (non-power-of-two batch!).
-    let mut chunk2 = Vec::new();
-    push_rows(&mut chunk2, 0, &seq0, 5..9);
-    push_rows(&mut chunk2, 1, &seq1, 3..ctx);
-    let out2 = engine.step(&chunk2).unwrap();
-    for (i, &got) in out2[..4].iter().enumerate() {
-        assert_eq!(got, argmax(0, 5 + i), "slot 0 chunk2 pos {}", 5 + i);
-    }
-    for (i, &got) in out2[4..].iter().enumerate() {
-        assert_eq!(got, argmax(1, 3 + i), "slot 1 chunk2 pos {}", 3 + i);
-    }
-
-    // Single-token decode exercising dilated conv and EOS reset.
-    for (i, &token) in seq0[9..ctx].iter().enumerate() {
-        let t = 9 + i;
-        let got = engine.step(&[row(0, token, t as u32)]).unwrap();
-        assert_eq!(got[0], argmax(0, t), "slot 0 decode pos {t}");
-    }
-
-    // Slot reset at position zero matches reference.
-    let mut reset_rows = Vec::new();
-    push_rows(&mut reset_rows, 0, &seq0, 0..ctx);
-    let got_reset = engine.last(&reset_rows).unwrap();
-    assert_eq!(got_reset[0], argmax(0, ctx - 1), "slot 0 reset parity");
-
+    check_chunked(&mut engine, [&seq0, &seq1], ref_logits, 16);
     let _ = std::fs::remove_file(ple_path);
 }
 
@@ -354,78 +347,131 @@ fn commit_rows_multi() {
     }
 }
 
-/// Dense Qwen4 with QSA matches whole-sequence forward across chunked steps.
+/// Dense Qwen4 with QSA (text and multimodal) matches forward.
 #[test]
 fn dense_qsa_matches_forward() {
-    let c = Config::dense_tiny();
-    let fwd = program::<DenseMlp>(&c);
-    let step = stepper::<DenseMlp>(&c);
+    use tessera_engine::{VisualPrompt, VisualSpan};
+
+    let plain_cfg = Config::dense_tiny();
+    let mut mm_cfg = plain_cfg.clone();
+    mm_cfg.multimodal = true;
+    let (fwd, step) = (
+        program::<DenseMlp>(&plain_cfg),
+        stepper::<DenseMlp>(&plain_cfg),
+    );
+    let (mm_fwd, mm_step) = (program::<DenseMlp>(&mm_cfg), stepper::<DenseMlp>(&mm_cfg));
+    let mut moe_mm = Config::tiny();
+    moe_mm.multimodal = true;
+    tessera_graph::verify(&stepper::<Moe>(&moe_mm)).unwrap();
+    tessera_graph::verify(&mm_fwd).unwrap();
+    tessera_graph::verify(&mm_step).unwrap();
     let w = weights(&fwd, &mut Noise(11));
 
     let seq0 = [1u32, 17, 5, 22, 7, 41, 9, 6, 33, 2, 58];
     let seq1 = [4u32, 0, 11, 53, 2, 19, 6, 31, 5, 47, 10];
-    let ctx = seq0.len();
-
-    let mut toks = Vec::new();
-    toks.extend_from_slice(&seq0);
-    toks.extend_from_slice(&seq1);
+    let (ctx, hidden, vocab) = (
+        seq0.len(),
+        plain_cfg.stack.hidden as usize,
+        plain_cfg.stack.vocab as usize,
+    );
+    let toks = [seq0, seq1].concat();
     let pos: Vec<u32> = (0..2).flat_map(|_| 0..ctx as u32).collect();
-    let fwd_out = tessera_interp::run(
+    let plain_out = tessera_interp::run(
         &fwd,
         &w,
         0,
         &[
-            Tensor::u32(vec![2, ctx], toks),
-            Tensor::u32(vec![2, ctx], pos),
+            Tensor::u32(vec![2, ctx], toks.clone()),
+            Tensor::u32(vec![2, ctx], pos.clone()),
         ],
     )
     .unwrap();
-    let ref_logits = fwd_out[0].floats().unwrap();
-    let vocab = c.stack.vocab as usize;
-    let argmax = |s: usize, t: usize| -> u32 {
-        let row = &ref_logits[(s * ctx + t) * vocab..(s * ctx + t + 1) * vocab];
-        row.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap()
-            .0 as u32
-    };
-
+    let plain_logits = plain_out[0].floats().unwrap();
     for settings in runs() {
         let mut engine = open_target(&step, &w, 16, &settings);
+        check_chunked(&mut engine, [&seq0, &seq1], plain_logits, vocab);
+    }
 
-        let mut chunk1 = Vec::new();
-        push_rows(&mut chunk1, 0, &seq0, 0..5);
-        push_rows(&mut chunk1, 1, &seq1, 0..3);
-        let out1 = engine.step(&chunk1).unwrap();
-        for (t, &got) in out1[..5].iter().enumerate() {
-            assert_eq!(got, argmax(0, t), "slot 0 chunk1 pos {t}");
-        }
-        for (t, &got) in out1[5..8].iter().enumerate() {
-            assert_eq!(got, argmax(1, t), "slot 1 chunk1 pos {t}");
-        }
+    // Diagonal 1D M-RoPE with mask=1 matches text-only forward.
+    let diag_mr: Vec<u32> = pos.iter().flat_map(|&p| [p, p, p]).collect();
+    let run_mm = |tok_in: Vec<u32>, mr_in: Vec<u32>, emb: Vec<f32>, mk: Vec<f32>| {
+        tessera_interp::run(
+            &mm_fwd,
+            &w,
+            0,
+            &[
+                Tensor::u32(vec![2, ctx], tok_in),
+                Tensor::u32(vec![2, ctx], pos.clone()),
+                Tensor::u32(vec![2, ctx, 3], mr_in),
+                Tensor::f32(vec![2, ctx, hidden], emb),
+                Tensor::f32(vec![2, ctx, 1], mk),
+            ],
+        )
+        .unwrap()[0]
+            .floats()
+            .unwrap()
+            .to_vec()
+    };
+    let diag = run_mm(
+        toks.clone(),
+        diag_mr.clone(),
+        vec![0.0; 2 * ctx * hidden],
+        vec![1.0; 2 * ctx],
+    );
+    let max_diag = plain_logits
+        .iter()
+        .zip(&diag)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diag < 1e-5, "diagonal mrope parity diff {max_diag}");
 
-        let mut chunk2 = Vec::new();
-        push_rows(&mut chunk2, 0, &seq0, 5..9);
-        push_rows(&mut chunk2, 1, &seq1, 3..ctx);
-        let out2 = engine.step(&chunk2).unwrap();
-        for (i, &got) in out2[..4].iter().enumerate() {
-            assert_eq!(got, argmax(0, 5 + i), "slot 0 chunk2 pos {}", 5 + i);
+    // Visual span in slot 0 tests 3D M-RoPE and QSA.
+    let vis = VisualPrompt {
+        spans: vec![VisualSpan {
+            pos: 2,
+            len: 4,
+            embed_off: 0,
+            grid_h: 2,
+            grid_w: 2,
+            row_stride: 2,
+        }],
+        embeddings: (0..4 * hidden)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.08)
+            .collect(),
+        hidden,
+    };
+    let mut mrope = Vec::with_capacity(2 * ctx * 3);
+    let mut embeds = vec![0.0f32; 2 * ctx * hidden];
+    let mut mask = vec![1.0f32; 2 * ctx];
+    for s in 0..2 {
+        for p in 0..ctx {
+            let sv = (s == 0).then_some(&vis);
+            mrope.extend_from_slice(&sv.map_or([p as u32; 3], |v| v.mrope_at(p as u32)));
+            if let Some(e) = sv.and_then(|v| v.embed_at(p as u32)) {
+                let row_idx = s * ctx + p;
+                embeds[row_idx * hidden..(row_idx + 1) * hidden].copy_from_slice(e);
+                mask[row_idx] = 0.0;
+            }
         }
-        for (i, &got) in out2[4..].iter().enumerate() {
-            assert_eq!(got, argmax(1, 3 + i), "slot 1 chunk2 pos {}", 3 + i);
-        }
-
-        for (i, &token) in seq0[9..ctx].iter().enumerate() {
-            let t = 9 + i;
-            let got = engine.step(&[row(0, token, t as u32)]).unwrap();
-            assert_eq!(got[0], argmax(0, t), "slot 0 decode pos {t}");
-        }
-
-        let mut reset_rows = Vec::new();
-        push_rows(&mut reset_rows, 0, &seq0, 0..ctx);
-        let got_reset = engine.last(&reset_rows).unwrap();
-        assert_eq!(got_reset[0], argmax(0, ctx - 1), "slot 0 reset parity");
+    }
+    let mm_logits = run_mm(toks.clone(), mrope.clone(), embeds.clone(), mask.clone());
+    let mut alt_toks = toks.clone();
+    alt_toks[2..6].copy_from_slice(&[61, 62, 63, 60]);
+    assert_eq!(
+        bits(&run_mm(alt_toks, mrope, embeds.clone(), mask.clone())),
+        bits(&mm_logits)
+    );
+    let flat = run_mm(toks, diag_mr, embeds, mask);
+    let shift = mm_logits
+        .iter()
+        .zip(&flat)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(shift > 1e-3, "3D M-RoPE should shift logits");
+    for settings in runs() {
+        let mut engine = open_target(&mm_step, &w, 16, &settings);
+        engine.set_slot_visual(0, Some(vis.clone()));
+        check_chunked(&mut engine, [&seq0, &seq1], &mm_logits, vocab);
     }
 }
 
