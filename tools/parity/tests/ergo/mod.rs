@@ -37,3 +37,5 @@ const SPEC: Spec = Spec {
 };
 
 suite!(SPEC);
+
+mod dspark_test;

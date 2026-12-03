@@ -46,14 +46,13 @@ fn draft_recipe(
     paged: bool,
 ) -> Recipe {
     let mut r = o.lower.clone().unwrap_or_default();
-    r.pins = super::generate::draft_kv_pin(o, pins);
     if share_kept && let Some(tokens) = o.kv_cache_tokens {
         r.share_kept(tokens);
     }
     if paged && r.kept.page().is_none() {
         r.kept = Engine::paged_layout();
     }
-    let mut r = super::generate::dtyped(o, r);
+    let mut r = super::generate::draft_recipe(o, pins, r);
     r.require_favored |= o.require_favored;
     if r.config.is_none() {
         r.config = config.clone();

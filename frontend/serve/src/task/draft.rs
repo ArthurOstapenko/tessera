@@ -279,11 +279,10 @@ pub(super) fn open_drafter(
     settings: &Settings,
 ) -> Result<Drafter, String> {
     let base = Recipe {
-        pins: super::generate::draft_kv_pin(o, pair.pins.clone()),
         sums: o.lower.as_ref().map(|r| r.sums.clone()).unwrap_or_default(),
         ..Recipe::default()
     };
-    let recipe = super::generate::dtyped(o, base);
+    let recipe = super::generate::draft_recipe(o, pair.pins.clone(), base);
     phase(&o.progress, "dflash", |progress| {
         let mut drafter = phase(progress, "compile", |_| {
             match links {

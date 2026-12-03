@@ -109,6 +109,22 @@ pub fn graph_stateful(graph: &Graph) -> bool {
     graph.nodes.iter().any(|n| n.op.recurrent()) || schedule::ring_chunk(graph) > 0
 }
 
+/// Restores BF16 KV when rules downgraded it to FP8/INT4.
+pub fn keep_bf16_kept(recipe: &mut Recipe) {
+    let bf16 = form::BF16_FORM;
+    if matches!(recipe.pins.kept.name(), "fp8" | "int4") {
+        recipe.pins = std::mem::take(&mut recipe.pins).kept(bf16);
+    }
+    for spot in &mut recipe.pins.spots {
+        if spot
+            .kept
+            .is_some_and(|f| matches!(f.name(), "fp8" | "int4"))
+        {
+            spot.kept = Some(bf16);
+        }
+    }
+}
+
 /// Row width of `entry`'s `role` output, if any.
 fn width(g: &Graph, entry: usize, role: Role) -> Option<usize> {
     let out = g.entries[entry].outputs.iter().find(|o| o.role == role)?;
