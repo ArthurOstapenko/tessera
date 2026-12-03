@@ -1,6 +1,6 @@
 //! CUDA picked trellis matmul for MoE experts.
 
-use super::moe_split::{DecodeKnobs, propose_split};
+use super::moe_split::{DecodeKnobs, apply_decode_trip, propose_split};
 use super::{
     PtrCastBf16, arg_bits, dtr_needs, find_matmul, is_k2_form, max_tiles, meta_len, pre_bf16_entry,
     pre_len, pre_name, pre_smem, prefill_source_with, prep_entry, ptr_pre_defs,
@@ -18,7 +18,7 @@ use tessera_mem::trellis::{parse_form_half, parse_mix_form};
 
 pub(crate) const BLOCK: usize = 128;
 pub(crate) const THREADS: usize = 256;
-const SMEM: usize = 4096 * 4;
+pub(crate) const SMEM: usize = 4096 * 4;
 const PF_SMEM: usize = SMEM + 128;
 const PREP_SMEM: usize = SMEM + 512;
 const PREP2_SMEM: usize = 2 * SMEM + 512;
@@ -165,7 +165,9 @@ pub(crate) fn picked_needs(grouped: bool) -> Needs {
 
 fn load(k: &PickedTrellis, _: usize) -> Option<Load> {
     let Some(bm) = k.bm else {
-        return Some(k.site.load(BLOCK, THREADS));
+        let mut load = k.site.load(BLOCK, THREADS);
+        apply_decode_trip(k.site, &mut load);
+        return Some(load);
     };
     let s = k.site;
     let tiles = max_tiles(s.rows, s.count, bm);
@@ -980,17 +982,18 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Draft::new(kernel, pf_reads, site.rows * site.n),
         ]);
     }
-    if let Some(split_drafts) = propose_split(&tree.knobs, site, bits, book, dk, &reads) {
-        return Some(split_drafts);
-    }
-    let kernel = PickedTrellis {
+    let unsplit = PickedTrellis {
         site,
         bits,
         book,
         bm: None,
         dk,
     };
-    Some(vec![Draft::new(kernel, reads, site.rows * site.n)])
+    let base = Draft::new(unsplit, reads.clone(), site.rows * site.n);
+    if let Some(split_drafts) = propose_split(&tree.knobs, site, bits, book, dk, &reads, base) {
+        return Some(split_drafts);
+    }
+    Some(vec![Draft::new(unsplit, reads, site.rows * site.n)])
 }
 
 cuda_rule!("picked_trellis_prefill", propose_prefill);

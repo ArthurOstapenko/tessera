@@ -151,15 +151,15 @@ fn run_gpu(
 fn cuda_picked_trellis_selection() {
     let cuda = cuda_platform();
     let cases = [
-        ("trellis_mix_pmcgx", true, true, 0u32, "ptr_pmcgx_t"),
-        ("trellis_mix_pmcgx", true, false, 1, "ptr_pmcgx_t"),
-        ("trellis_mix_pmcgx", true, true, 2, "ptr_pmcgx_t"),
-        ("trellis_k2_pmcgx", true, true, 0, "ptr_pmcgx_t"),
-        ("trellis_k3_pmcgx", true, true, 0, "ptr_k3_pmcgx_t"),
-        ("trellis_k4_pmcgx", true, true, 0, "ptr_k4_pmcgx_t"),
-        ("trellis_mix_pmcgx", false, true, 0, "ptr_gen"),
-        ("trellis_mix", true, true, 0, "ptr_gen"),
-        ("trellis_mix_mul1", true, true, 0, "ptr_gen"),
+        ("trellis_mix_pmcgx", true, true, 0u32, "ptr_pmcgx_sk_t"),
+        ("trellis_mix_pmcgx", true, false, 1, "ptr_pmcgx_sk_t"),
+        ("trellis_mix_pmcgx", true, true, 2, "ptr_pmcgx_sk_t"),
+        ("trellis_k2_pmcgx", true, true, 0, "ptr_pmcgx_sk_t"),
+        ("trellis_k3_pmcgx", true, true, 0, "ptr_k3_pmcgx_sk_t"),
+        ("trellis_k4_pmcgx", true, true, 0, "ptr_k4_pmcgx_sk_t"),
+        ("trellis_mix_pmcgx", false, true, 0, "ptr_gen_sk"),
+        ("trellis_mix", true, true, 0, "ptr_gen_sk"),
+        ("trellis_mix_mul1", true, true, 0, "ptr_gen_sk"),
     ];
     for (fname, turned, repeat, post, want_entry) in cases {
         let g = picked_trellis([128, 8, 2304, 1152], turned, repeat, post);
@@ -229,7 +229,7 @@ fn cuda_picked_softcap_selection() {
     for (post, cap) in [(3u32, 25.0f32), (4u32, 4.0f32)] {
         let g = picked_softcap_graph([128, 8, 2304, 1152], true, post, cap);
         for (m, want_entry) in [
-            (1u64, "ptr_pmcgx_t"),
+            (1u64, "ptr_split_reduce"),
             (8, "ptr_pf1_pmcgx_t"),
             (64, "ptr_pf2_pmcgx_t"),
             (256, "ptr_pf4_pmcgx_t"),

@@ -1,6 +1,6 @@
 //! Split-K decode kernels and knob helpers for `picked_trellis`.
 
-use super::moe::{BLOCK, THREADS, picked_needs};
+use super::moe::{BLOCK, SMEM, THREADS, picked_needs};
 use super::{arg_bits, is_k2_form, trellis_source_with};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_graph::Order;
@@ -113,6 +113,19 @@ fn split_accepts(k: &PickedTrellisSplit, input: usize, form: &dyn Stored) -> boo
     }
 }
 
+/// Fills per-K-block decode trip ops and occupancy bounds for `picked_trellis`.
+pub(crate) fn apply_decode_trip(site: Coded, load: &mut Load) {
+    load.group_bytes = SMEM as f64;
+    load.trip.fresh = 1.0;
+    load.trip.loads = 1.0;
+    load.trip.width = site.form.bytes(BLOCK * BLOCK) as f64 / THREADS as f64;
+    load.trip.decode = (BLOCK * BLOCK / THREADS) as f64;
+    load.trip.float = (BLOCK * BLOCK / THREADS) as f64;
+    load.trip.bf16_flops = (2 * BLOCK * BLOCK / THREADS) as f64;
+    load.trip.shared = 1.0;
+    load.trip.held = 64.0;
+}
+
 pub(super) fn split_load(k: &PickedTrellisSplit, _: usize) -> Option<Load> {
     let s = k.site;
     let out = s.rows * s.n;
@@ -134,7 +147,7 @@ pub(super) fn split_load(k: &PickedTrellisSplit, _: usize) -> Option<Load> {
         flight: 1024.0,
         ..Load::default()
     };
-    load.trip.fresh = 1.0;
+    apply_decode_trip(s, &mut load);
     Some(load)
 }
 
@@ -312,28 +325,15 @@ pub(super) struct PickedTrellisReduce {
     pub(super) min_blocks: Option<u32>,
 }
 
-pub(crate) fn propose_split(
-    knobs: &Knobs,
+fn make_split(
+    tune: &PickedTune<'_>,
     site: Coded,
     bits: u32,
     book: u32,
     dk: DecodeKnobs,
     reads: &[T],
-) -> Option<Vec<Draft>> {
-    if is_k2_form(bits, book) {
-        return None;
-    }
-    let tune = PickedTune::of(knobs);
-    let want_ks = tune.split_k();
-    let max_blks = tune.split_k_max_blocks();
-    let base_blks = (site.n / BLOCK) * site.rows;
-    if want_ks <= 1 || (max_blks > 0 && base_blks > max_blks) {
-        return None;
-    }
-    let ks = want_ks.min(site.k / BLOCK);
-    if ks <= 1 {
-        return None;
-    }
+    ks: usize,
+) -> [Draft; 2] {
     let split = PickedTrellisSplit {
         site,
         bits,
@@ -364,8 +364,57 @@ pub(crate) fn propose_split(
     if matches!(site.post, 1 | 2 | 4) {
         red_reads.push(Read::Node(reads[5]));
     }
-    Some(vec![
+    [
         Draft::new(split, split_reads, site.rows * site.n * ks),
         Draft::new(reduce, red_reads, site.rows * site.n),
-    ])
+    ]
+}
+
+pub(crate) fn propose_split(
+    knobs: &Knobs,
+    site: Coded,
+    bits: u32,
+    book: u32,
+    dk: DecodeKnobs,
+    reads: &[T],
+    base: Draft,
+) -> Option<Vec<Draft>> {
+    if is_k2_form(bits, book) {
+        return None;
+    }
+    let tune = PickedTune::of(knobs);
+    let max_blks = tune.split_k_max_blocks();
+    let base_blks = (site.n / BLOCK) * site.rows;
+    if max_blks > 0 && base_blks > max_blks {
+        return None;
+    }
+    let ibs = site.k / BLOCK;
+    if let Some(want_ks) = tune.split_k() {
+        let ks = want_ks.min(ibs);
+        if ks <= 1 {
+            return None;
+        }
+        return Some(make_split(&tune, site, bits, book, dk, reads, ks).to_vec());
+    }
+    if ibs < 2 {
+        return None;
+    }
+    let mut choices = Vec::new();
+    for ks in [2usize, 4, 8] {
+        if ks <= ibs && ibs.is_multiple_of(ks) && base_blks * ks <= 1024 {
+            choices.push(ks);
+        }
+    }
+    if choices.is_empty() {
+        return None;
+    }
+    let mut drafts = Vec::with_capacity(1 + 2 * choices.len());
+    drafts.push(base.choice(0));
+    for (i, ks) in choices.into_iter().enumerate() {
+        let [s, r] = make_split(&tune, site, bits, book, dk, reads, ks);
+        let way = i + 1;
+        drafts.push(s.choice(way));
+        drafts.push(r.choice(way));
+    }
+    Some(drafts)
 }

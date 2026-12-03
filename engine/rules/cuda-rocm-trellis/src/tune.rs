@@ -63,7 +63,7 @@ tessera_lower::knob_table! {
     prep_min_blocks, knob 1..=16, unset;
     pre_min_blocks, knob 1..=16, unset;
     evict, knob 0..=1, unset;
-    split_k = 1, knob 1..=8;
+    split_k, knob 1..=8, unset;
     split_k_max_blocks = 0, knob 0..=1024;
     reduce_min_blocks, knob 1..=16, unset;
     pf_min_blocks, knob 1..=4, unset;

@@ -389,3 +389,42 @@ fn picked_splitk_parity() {
         check_one(&plat, &eval, spec, &mut rng);
     }
 }
+
+#[test]
+fn picked_auto_split_lower() {
+    let mut sm120 = cuda_platform();
+    sm120.arch = "sm_120".into();
+    sm120.name = "NVIDIA RTX PRO 6000 Blackwell".into();
+    sm120.units = 188;
+    sm120.bandwidth = 1792e9;
+
+    // Narrow-N large-K MoE up projection auto-splits K=8.
+    let g_up = picked_trellis([256, 8, 8192, 1024], true, true, 0);
+    let up_auto = ptr_steps(&sm120, &g_up, "trellis_k2_mul1", 1, Compute::Bf16, "");
+    assert_eq!(up_auto.len(), 2);
+    assert_eq!(entry_of(&up_auto[0]), "ptr_k2_mul1_sk");
+    assert_eq!(up_auto[0].kernel.sizes(), vec![8, 1024, 8192, 8]);
+    assert_eq!(entry_of(&up_auto[1]), "ptr_split_reduce");
+
+    // Explicit split_k=1 forces the unsplit kernel.
+    let up_no_sk = ptr_steps(
+        &sm120,
+        &g_up,
+        "trellis_k2_mul1",
+        1,
+        Compute::Bf16,
+        "split_k=1",
+    );
+    assert_eq!(
+        (up_no_sk.len(), entry_of(&up_no_sk[0]).as_str()),
+        (1, "ptr_k2_mul1_t")
+    );
+
+    // Wide-N MoE down projection (512 base blocks) stays unsplit.
+    let g_down = picked_trellis([256, 8, 1024, 8192], true, true, 0);
+    let down_auto = ptr_steps(&sm120, &g_down, "trellis_k2_mul1", 1, Compute::Bf16, "");
+    assert_eq!(
+        (down_auto.len(), entry_of(&down_auto[0]).as_str()),
+        (1, "ptr_k2_mul1_t")
+    );
+}
