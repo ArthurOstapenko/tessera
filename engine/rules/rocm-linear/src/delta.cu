@@ -13,19 +13,13 @@ constexpr u32 RDL_CHUNK = 8u;
 constexpr u32 RDL_DEC_MAX = 16u;
 
 TESSERA_FN u32 rdl_warp_min(u32 v) {
-    u32 o;
-    o = __shfl_xor(v, 16); v = (o < v) ? o : v;
-    o = __shfl_xor(v, 8);  v = (o < v) ? o : v;
-    o = __shfl_xor(v, 4);  v = (o < v) ? o : v;
-    o = __shfl_xor(v, 2);  v = (o < v) ? o : v;
-    o = __shfl_xor(v, 1);  v = (o < v) ? o : v;
-    return v;
+    return prim::wave_min_u32(v);
 }
 
 TESSERA_FN float rdl_group_sum1(float x) {
-    x += __shfl_xor(x, 4);
-    x += __shfl_xor(x, 8);
-    x += __shfl_xor(x, 16);
+    x += prim::wave_xor_f32(x, 4u);
+    x += prim::wave_xor_f32(x, 8u);
+    x += prim::wave_xor_f32(x, 16u);
     return x;
 }
 

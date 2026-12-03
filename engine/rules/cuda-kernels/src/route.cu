@@ -138,8 +138,8 @@ TESSERA_FN void route_wave_best(float& val, u32& idx) {
         float ov = __shfl_xor_sync(0xffffffffu, val, mask);
         u32 oi = __shfl_xor_sync(0xffffffffu, idx, mask);
 #else
-        float ov = __shfl_xor(val, mask);
-        u32 oi = __shfl_xor(idx, mask);
+        float ov = prim::wave_xor_f32(val, static_cast<u32>(mask));
+        u32 oi = prim::wave_xor_u32(idx, static_cast<u32>(mask));
 #endif
         if (route_better(ov, oi, val, idx)) { val = ov; idx = oi; }
     }

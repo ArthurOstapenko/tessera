@@ -19,6 +19,7 @@ tessera_device::device_module!(pub(crate) rocm_mm_source = Rocm("rocm_mm.kernel"
 
 tessera_lower::knob_table! {
     kernel "rocm_mm";
+    splits = 0, knob 0..=16;
     waves_per_eu, knob 1..=16, unset;
     reduce_waves_per_eu, knob 1..=16, unset;
 }
@@ -422,8 +423,16 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<RocmSite, String>> {
             )));
         }
     };
-    let ks = rocm_mm_ks(kind, m, n, k);
     let tune = Tune::at(&tree.knobs, plan_target(tree, m));
+    let splits = tune.splits();
+    let ks = if splits == 0 {
+        rocm_mm_ks(kind, m, n, k)
+    } else if is_bf16_mv(kind, m, n, k) {
+        pick_divisor(k / 8, splits, splits)
+    } else {
+        let bk = mm_bk(kind, mm_tile(kind, m, n).0);
+        pick_divisor(k.div_ceil(bk), splits, splits)
+    };
     Some(Ok(RocmSite {
         x,
         w,

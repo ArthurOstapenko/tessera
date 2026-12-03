@@ -11,11 +11,7 @@ constexpr u32 LM_THREADS = LM_WARPS * 32u;
 constexpr u32 LM_FIN_THREADS = LM_FIN_WARPS * 32u;
 
 TESSERA_FN float lm_wave_sum(float v) {
-    #pragma unroll
-    for (u32 mask = 16u; mask > 0u; mask >>= 1u) {
-        v += __builtin_bit_cast(float, argmax_xor(__builtin_bit_cast(int, v), mask));
-    }
-    return v;
+    return prim::wave_sum_f32(v);
 }
 
 // Dot of 8 BF16 weights with 8 inputs at `k_off`.

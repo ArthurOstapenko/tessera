@@ -12,13 +12,7 @@ constexpr u32 RCV_BR = 16u;
 constexpr u32 RCV_MAX_H = 16u;
 
 TESSERA_FN int rcv_warp_max(int v) {
-    int o;
-    o = __shfl_xor(v, 16); v = (o > v) ? o : v;
-    o = __shfl_xor(v, 8);  v = (o > v) ? o : v;
-    o = __shfl_xor(v, 4);  v = (o > v) ? o : v;
-    o = __shfl_xor(v, 2);  v = (o > v) ? o : v;
-    o = __shfl_xor(v, 1);  v = (o > v) ? o : v;
-    return v;
+    return prim::wave_max_i32(v);
 }
 
 TESSERA_FN float rcv_load_w(const u8* w_raw, u64 idx, u32 w_bf16) {

@@ -85,14 +85,14 @@ TESSERA_FN void ldm_x4_t(u32& r0, u32& r1, u32& r2, u32& r3, const void* ptr) {
 
 #else
 
-typedef float v8f __attribute__((ext_vector_type(8)));
+using v8f = prim::wmma_f32;
 typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
-typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
+using f16_frag = prim::wmma_f16;
 typedef u32 u32x4 __attribute__((ext_vector_type(4)));
 typedef u32 u32x8 __attribute__((ext_vector_type(8)));
 
 TESSERA_FN void lds_barrier() {
-    asm volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+    prim::lds_barrier();
 }
 
 TESSERA_FN float exp2_fast(float x) {
@@ -102,7 +102,7 @@ TESSERA_FN float exp2_fast(float x) {
 }
 
 TESSERA_FN u32 shfl_xor_u32(u32 v, int mask) {
-    return __shfl_xor(v, mask);
+    return prim::wave_xor_u32(v, static_cast<u32>(mask));
 }
 
 TESSERA_FN float clamp_fast(float x) {
@@ -545,14 +545,20 @@ TESSERA_FN void rocm_store_kv(rocm_kv_buf<HPAD, BK>& dst, u32 tid, const float4 
 }
 
 template <u32 HPAD, u32 BK>
-TESSERA_FN f16x16 rocm_load_vf(const rocm_kv_buf<HPAD, BK>& src, u32 dt_idx, u32 nt_idx,
-                               u32 col16) {
-    u32 d = dt_idx * 16u + col16;
+TESSERA_FN f16_frag rocm_load_vf(const rocm_kv_buf<HPAD, BK>& src, u32 dt_idx, u32 nt_idx,
+                                 u32 lane) {
+    u32 d = dt_idx * 16u + (lane & 15u);
     u32 sw = vt_sw<BK>(d);
+#if defined(__GFX12__)
+    u32x4 v = *reinterpret_cast<const u32x4*>(
+        &src.s_vt[d][(nt_idx * 16u + prim::wmma_koff(lane)) ^ sw]);
+    return __builtin_bit_cast(f16_frag, v);
+#else
     u32x4 lo = *reinterpret_cast<const u32x4*>(&src.s_vt[d][(nt_idx * 16u) ^ sw]);
     u32x4 hi = *reinterpret_cast<const u32x4*>(&src.s_vt[d][(nt_idx * 16u + 8u) ^ sw]);
     u32x8 vw = {lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
-    return __builtin_bit_cast(f16x16, vw);
+    return __builtin_bit_cast(f16_frag, vw);
+#endif
 }
 
 template <u32 HPAD, u32 BK>
@@ -564,28 +570,32 @@ struct Fa2Soft {
     static TESSERA_FN float alpha(float m_max, float m_safe) { return exp2_fast(m_max - m_safe); }
     static TESSERA_FN float prob(float s, float m_safe) { return exp2_fast(s - m_safe); }
     static TESSERA_FN float lsum(float l, float alpha, float rsum) { return l * alpha + rsum; }
-    static TESSERA_FN f16x16 load_v(const rocm_kv_buf<HPAD, BK>& src, u32 dt, u32 nt, u32 col16) {
-        return rocm_load_vf<HPAD, BK>(src, dt, nt, col16);
+    static TESSERA_FN f16_frag load_v(const rocm_kv_buf<HPAD, BK>& src, u32 dt, u32 nt, u32 lane) {
+        return rocm_load_vf<HPAD, BK>(src, dt, nt, lane);
     }
 };
 
 // Runs dual-transpose QK, register-only softmax, and PV WMMA.
 template <u32 HPAD, u32 BK>
-TESSERA_FN void rocm_tile_step(const f16x16 q_frag[HPAD / 16u], const rocm_kv_buf<HPAD, BK>& src,
+TESSERA_FN void rocm_tile_step(const f16_frag q_frag[HPAD / 16u], const rocm_kv_buf<HPAD, BK>& src,
                                v8f o_acc[HPAD / 16u], float& m_max, float& l_sum,
-                               const TileRange& tr, u32 k0, u32 my_from, u32 my_to, u32 col16,
-                               u32 half, u32 sel0, u32 sel1) {
+                               const TileRange& tr, u32 k0, u32 my_from, u32 my_to, u32 lane,
+                               u32 sel0, u32 sel1) {
     constexpr u32 KS = HPAD / 16u;
     constexpr u32 DT = HPAD / 16u;
     constexpr u32 NT_K = BK / 16u;
     bool warp_on = tr.w_min_from < tr.w_max_to && (k0 + BK) > tr.w_min_from && k0 < tr.w_max_to;
     if (!warp_on) return;
 
+    u32 col16 = lane & 15u;
+    u32 half = lane >> 4u;
+    u32 koff = prim::wmma_koff(lane);
+
     v8f sc[NT_K];
 #pragma unroll
     for (u32 nt = 0u; nt < NT_K; nt++) sc[nt] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
 
-    f16x16 kf0 = *reinterpret_cast<const f16x16*>(&src.s_k[col16][0]);
+    f16_frag kf0 = *reinterpret_cast<const f16_frag*>(&src.s_k[col16][koff]);
 #pragma unroll
     for (u32 ks = 0u; ks < KS; ks++) {
 #pragma unroll
@@ -596,12 +606,12 @@ TESSERA_FN void rocm_tile_step(const f16x16 q_frag[HPAD / 16u], const rocm_kv_bu
                 next_nt = 0u;
                 next_ks = ks + 1u;
             }
-            f16x16 kf_next;
+            f16_frag kf_next;
             if (next_ks < KS) {
-                kf_next = *reinterpret_cast<const f16x16*>(
-                    &src.s_k[next_nt * 16u + col16][next_ks * 16u]);
+                kf_next = *reinterpret_cast<const f16_frag*>(
+                    &src.s_k[next_nt * 16u + col16][next_ks * 16u + koff]);
             }
-            sc[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf0, q_frag[ks], sc[nt]);
+            sc[nt] = prim::mma_f16(sc[nt], kf0, q_frag[ks]);
             kf0 = kf_next;
         }
     }
@@ -612,13 +622,13 @@ TESSERA_FN void rocm_tile_step(const f16x16 q_frag[HPAD / 16u], const rocm_kv_bu
         for (u32 nt = 0u; nt < NT_K; nt++) {
 #pragma unroll
             for (u32 e = 0u; e < 8u; e++) {
-                u32 kp = k0 + nt * 16u + 2u * e + half;
+                u32 kp = k0 + nt * 16u + prim::wmma_row(half, e);
                 if (kp < my_from || kp >= my_to) sc[nt][e] = FA2_NEG_INF;
             }
         }
     }
 
-    rocm_flash_pv<NT_K, DT, Fa2Soft<HPAD, BK>>(sc, o_acc, m_max, l_sum, sel0, sel1, src, col16);
+    rocm_flash_pv<NT_K, DT, Fa2Soft<HPAD, BK>>(sc, o_acc, m_max, l_sum, sel0, sel1, src, lane);
 }
 
 template <u32 HPAD, u32 WARPS, u32 BK, bool DBUF>
@@ -651,21 +661,23 @@ TESSERA_FN void fa2_rocm_run(const float* q, const float* k, const float* v, con
 
     u32 qa_row = tile.q0 + q_local;
     const float* qp = (qa_row < m) ? (q + (u64(qa_row) * heads + tile.hq) * hd) : nullptr;
+    u32 koff = prim::wmma_koff(lane);
 
-    f16x16 q_frag[KS];
+    constexpr u32 Q_VECS = sizeof(f16_frag) / 8u;
+    f16_frag q_frag[KS];
 #pragma unroll
     for (u32 ks = 0u; ks < KS; ks++) {
-        u32x8 qw_bits = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        u32 qw_bits[Q_VECS * 2u] = {};
 #pragma unroll
-        for (u32 i = 0u; i < 4u; i++) {
-            u32 col = ks * 16u + i * 4u;
+        for (u32 i = 0u; i < Q_VECS; i++) {
+            u32 col = ks * 16u + koff + i * 4u;
             if (qp != nullptr && col < hd) {
                 float4 fv = *reinterpret_cast<const float4*>(qp + col);
                 qw_bits[i * 2u] = pack_clamped(fv.x * tile.sc_l2, fv.y * tile.sc_l2);
                 qw_bits[i * 2u + 1u] = pack_clamped(fv.z * tile.sc_l2, fv.w * tile.sc_l2);
             }
         }
-        q_frag[ks] = __builtin_bit_cast(f16x16, qw_bits);
+        q_frag[ks] = __builtin_bit_cast(f16_frag, qw_bits);
     }
 
     v8f o_acc[DT];
@@ -692,7 +704,7 @@ TESSERA_FN void fa2_rocm_run(const float* q, const float* k, const float* v, con
                                                        tile.hkv, hd, tid, rk, rv);
                 }
                 rocm_tile_step<HPAD, BK>(q_frag, sm.kv[buf], o_acc, m_max, l_sum, tr[0], k0,
-                                         my_from, my_to, col16, half, sel0, sel1);
+                                         my_from, my_to, lane, sel0, sel1);
                 if (next_k0 < tile.kv_end) {
                     rocm_store_kv<HPAD, WARPS, BK, LP>(sm.kv[buf ^ 1u], tid, rk, rv);
                     lds_barrier();
@@ -709,7 +721,7 @@ TESSERA_FN void fa2_rocm_run(const float* q, const float* k, const float* v, con
                                                        tile.hkv, hd, tid, rk, rv);
                 }
                 rocm_tile_step<HPAD, BK>(q_frag, sm.kv[0], o_acc, m_max, l_sum, tr[0], k0, my_from,
-                                         my_to, col16, half, sel0, sel1);
+                                         my_to, lane, sel0, sel1);
                 if (next_k0 < tile.kv_end) lds_barrier();
             }
         }
@@ -723,7 +735,7 @@ TESSERA_FN void fa2_rocm_run(const float* q, const float* k, const float* v, con
         for (u32 dt = 0u; dt < DT; dt++) {
 #pragma unroll
             for (u32 e = 0u; e < 8u; e++) {
-                u32 dc = dt * 16u + 2u * e + half;
+                u32 dc = dt * 16u + prim::wmma_row(half, e);
                 if (dc < hd) op[dc] = o_acc[dt][e] * inv;
             }
         }

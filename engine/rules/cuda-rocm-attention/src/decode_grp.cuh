@@ -176,7 +176,7 @@ TESSERA_FN void dec_grp_body(const DecArgs& a) {
                 bool warp_on = (w_lo < w_hi) && (t0 + BK > w_lo) && (t0 < w_hi);
                 flash_f32x8 sc[NT_K];
                 flash_qk<D, NT_K, DEC_GRP_BQ, BK>(
-                    sm.s_q, sm.stage.s_k, q_local, col16, warp_on, sc);
+                    sm.s_q, sm.stage.s_k, q_local, lane, warp_on, sc);
                 // Release stage.s_k before rb or stage.s_vt.
                 flash_sync();
 
@@ -202,7 +202,7 @@ TESSERA_FN void dec_grp_body(const DecArgs& a) {
 
                 if (warp_on) {
                     rocm_flash_pv<NT_K, DT, FlashSoft>(sc, o_acc, m_max, l_sum, sel0, sel1,
-                                                       sm.stage.s_vt, col16);
+                                                       sm.stage.s_vt, lane);
                 }
                 if (t0 + BK < k_end) flash_sync();
             }

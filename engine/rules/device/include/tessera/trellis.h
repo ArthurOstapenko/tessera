@@ -180,9 +180,9 @@ TESSERA_FN u32 fma_f16x2(u32 a, u32 b, u32 c) {
 
 #elif defined(TESSERA_HIP)
 
-typedef float v8f __attribute__((ext_vector_type(8)));
+using v8f = prim::wmma_f32;
 typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
-typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
+using wmma_frag = prim::wmma_f16;
 typedef u16 u16x2 __attribute__((ext_vector_type(2)));
 
 // Packed f16x2 max of two non-negative values, as integers.
@@ -369,7 +369,7 @@ TESSERA_FN u32 shfl_u32(u32 v, u32 src) {
 }
 
 TESSERA_FN float shfl_xor_f32(float v, u32 mask) {
-    return __shfl_xor(v, static_cast<int>(mask));
+    return prim::wave_xor_f32(v, mask);
 }
 
 TESSERA_FN u32 ld_nc_u32(const u8* p) {
@@ -423,8 +423,8 @@ TESSERA_FN u32 decode_pmul1x_f16_int_f16x2(u32 w) {
     return f32x2_to_f16x2(float(int(s0) - 510), float(int(s1) - 510));
 }
 
-TESSERA_FN v8f wmma_f16(v8f acc, f16x16 a, f16x16 b) {
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
+TESSERA_FN v8f wmma_f16(v8f acc, wmma_frag a, wmma_frag b) {
+    return prim::mma_f16(acc, a, b);
 }
 
 #endif
@@ -637,9 +637,9 @@ TESSERA_FN void picked_epilogue(float sm_out[128], float a0, float a1, const flo
 
 #if defined(TESSERA_HIP)
 
-// Decodes the staged tile `tw` into an RDNA WMMA fragment.
+// Decodes staged tile `tw` into an RDNA WMMA fragment.
 template <u32 K, u32 BOOK>
-TESSERA_FN f16x16 decode_tile_hip(const u32* tw, const word_map& wm, u32 lane, u32* w_lds) {
+TESSERA_FN wmma_frag decode_tile_hip(const u32* tw, const word_map& wm, u32 lane, u32* w_lds) {
     u32 fa[4];
     decode_tile<K, BOOK>(tw, wm, fa);
     u32 g = lane >> 2u, p = lane & 3u;
@@ -648,7 +648,7 @@ TESSERA_FN f16x16 decode_tile_hip(const u32* tw, const word_map& wm, u32 lane, u
     w_lds[g * 12u + p + 4u] = fa[2];
     w_lds[(g + 8u) * 12u + p + 4u] = fa[3];
     asm volatile("" ::: "memory");
-    return *reinterpret_cast<const f16x16*>(w_lds + (lane & 15u) * 12u);
+    return *reinterpret_cast<const wmma_frag*>(w_lds + (lane & 15u) * 12u + (prim::wmma_koff(lane) >> 1u));
 }
 
 #elif defined(TESSERA_CUDA)

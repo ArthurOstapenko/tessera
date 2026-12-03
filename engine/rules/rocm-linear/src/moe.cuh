@@ -214,17 +214,24 @@ TESSERA_FN void rocm_ptr_stage(rocm_ptr_smem<R>& sm, u32 nr, const float (&acc0)
 }
 
 // Loads one XOR-swizzled 16x16 f16 WMMA fragment from LDS.
-TESSERA_FN trellis::f16x16 rocm_load_swizzled(const u32* base, u32 r, u32 rsw) {
+TESSERA_FN trellis::wmma_frag rocm_load_swizzled(const u32* base, u32 r, u32 rsw, u32 lane) {
+#if defined(__GFX12__)
+    uint4 v =
+        *reinterpret_cast<const uint4*>(base + r * 8u + (rsw ^ (prim::wmma_koff(lane) >> 1u)));
+    return __builtin_bit_cast(trellis::wmma_frag, v);
+#else
+    (void)lane;
     uint4 lo = *reinterpret_cast<const uint4*>(base + r * 8u + rsw);
     uint4 hi = *reinterpret_cast<const uint4*>(base + r * 8u + (rsw ^ 4u));
     u32 out[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-    return __builtin_bit_cast(trellis::f16x16, out);
+    return __builtin_bit_cast(trellis::wmma_frag, out);
+#endif
 }
 
 // Decodes one 16x16 tile into an RDNA WMMA fragment.
 template <u32 K, u32 BOOK>
-TESSERA_FN trellis::f16x16 rocm_decode_wmma(u32 raw, const trellis::word_map& wm, u32 lane,
-                                            u32* w_lds) {
+TESSERA_FN trellis::wmma_frag rocm_decode_wmma(u32 raw, const trellis::word_map& wm, u32 lane,
+                                               u32* w_lds) {
     u32 fa[4];
     trellis::decode_word<K, BOOK>(raw, wm, fa);
     u32 g = lane >> 2u, p = lane & 3u, sw = g & 4u;
@@ -234,7 +241,7 @@ TESSERA_FN trellis::f16x16 rocm_decode_wmma(u32 raw, const trellis::word_map& wm
     w_lds[(g + 8u) * 8u + ((p + 4u) ^ sw)] = fa[3];
     asm volatile("" ::: "memory");
     u32 r = lane & 15u;
-    return rocm_load_swizzled(w_lds, r, r & 4u);
+    return rocm_load_swizzled(w_lds, r, r & 4u, lane);
 }
 
 // Sums the grouped-expert WMMA tiles of packed f16 subtiles.
@@ -255,8 +262,8 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, c
     u32 rem_t = (nr + 15u) >> 4u;
     bool full_m = rem_t >= NT;
     u64 ib_stride = u64(total_sub) * 2048u;
-    const _Float16* pre_p =
-        reinterpret_cast<const _Float16*>(pre) + u64(st) * 2048u + (lane & 15u) * 16u;
+    const _Float16* pre_p = reinterpret_cast<const _Float16*>(pre) + u64(st) * 2048u +
+                            (lane & 15u) * 16u + prim::wmma_koff(lane);
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti] = (trellis::v8f){0, 0, 0, 0, 0, 0, 0, 0};
 
@@ -270,13 +277,13 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, c
 #pragma clang loop unroll(disable)
         for (u32 u = 0u; u < 8u; u++) {
             u32 raw = (K == 4u || lane < TW) ? sm.k.wtiles[cur][(u * 8u + j) * TW + lane] : 0u;
-            trellis::f16x16 wf = rocm_decode_wmma<K, BOOK>(raw, wm, lane, w_buf);
+            trellis::wmma_frag wf = rocm_decode_wmma<K, BOOK>(raw, wm, lane, w_buf);
             const _Float16* xp = pre_p + u * 256u;
 #pragma unroll
             for (u32 ti = 0u; ti < NT; ti++) {
                 if (full_m || ti < rem_t) {
-                    trellis::f16x16 xh =
-                        *reinterpret_cast<const trellis::f16x16*>(xp + u64(ti) * 2048u);
+                    trellis::wmma_frag xh =
+                        *reinterpret_cast<const trellis::wmma_frag*>(xp + u64(ti) * 2048u);
                     acc[ti] = trellis::wmma_f16(acc[ti], xh, wf);
                 }
             }
@@ -300,7 +307,7 @@ TESSERA_FN void rocm_pf_stage(rocm_pf_smem<NT>& sm, const trellis::v8f (&acc)[NT
         const trellis::v8f a = acc[q * PT + ti];
 #pragma unroll
         for (u32 el = 0u; el < 8u; el++) {
-            sm.out[ti * 16u + 2u * el + (lane >> 4u)][j * 16u + (lane & 15u)] = a[el];
+            sm.out[ti * 16u + prim::wmma_row(lane >> 4u, el)][j * 16u + (lane & 15u)] = a[el];
         }
     }
     prim::block_sync();

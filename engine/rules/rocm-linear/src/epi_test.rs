@@ -1,9 +1,10 @@
 //! ROCm epilogue and BF16 WMMA selection and parity tests.
 
 use crate::rocm_test::{GpuEnv, check_epi_gpu, check_epi_scaled, rdna3_platform, rocm_gpu_setup};
+use tessera_gpukit::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, Dim, Graph, Stage};
-use tessera_lower::form::BF16_FORM;
+use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Device, Pins, Settings, Shape, Source, lower};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{linear, with_stage};
@@ -238,5 +239,46 @@ fn rocm_bf16_wmma_parity() {
             shapes.push(vec![m as usize, n as usize]);
         }
         check_epi_scaled(&g, bf16_pins(), m, &shapes, scale, 0.99995, &mut env);
+    }
+}
+
+pub(crate) fn rdna4_platform() -> Platform {
+    let mut p = rdna3_platform();
+    p.arch = "gfx12_0".into();
+    p.name = "AMD Radeon AI PRO R9700".into();
+    p.units = 64;
+    p.bandwidth = 644.1e9;
+    p.integrated = false;
+    p.memory = 32 << 30;
+    p
+}
+
+#[test]
+fn rocm_rdna4_selection() {
+    let rows = [Dim::bounded(Rows, 2048)];
+    let rdna4 = rdna4_platform();
+    assert_eq!(rdna4.lower().tile(), Some([16, 16, 16]));
+    for (fname, k, n) in [
+        ("bf16", 1152u64, 4304u64),
+        ("bf16", 4304, 1152),
+        ("f32", 2304, 32),
+        ("f32", 128, 160),
+        ("int4_g32", 1024, 512),
+        ("int4_g32", 512, 2048),
+        ("q4_0", 512, 256),
+        ("mxfp8", 1024, 512),
+    ] {
+        let dev = Device::default()
+            .on(rdna4.clone())
+            .pinned(Pins::all(named(fname).unwrap()));
+        let g = linear(&rows, k, n);
+        for m in [1u64, 16, 64, 256] {
+            let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            assert!(
+                names.iter().any(|nm| nm.contains("rocm_")),
+                "{fname} {k}x{n} m={m} picked {names:?}"
+            );
+        }
     }
 }

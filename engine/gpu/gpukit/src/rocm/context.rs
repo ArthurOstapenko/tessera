@@ -92,14 +92,20 @@ impl Context {
         let rc = unsafe { (self.runtime().hip_device_total_mem)(&mut total, self.device()) };
         self.runtime().check(rc, "hipDeviceTotalMem")?;
         let integrated = self.attr(hip::ATTR_INTEGRATED)? != 0;
-        let units = self.attr(hip::ATTR_MULTIPROCESSOR_COUNT)? as usize;
         let lanes = lanes_checked(self.attr(hip::ATTR_WARP_SIZE))?;
+        // RDNA reports two-CU workgroup processors.
+        let raw_units = self.attr(hip::ATTR_MULTIPROCESSOR_COUNT)? as usize;
+        let units = if lanes == 32 {
+            raw_units * 2
+        } else {
+            raw_units
+        };
         // Some runtimes lack clock or bus width.
         let bandwidth = match (
             self.attr(hip::ATTR_MEMORY_CLOCK_RATE),
             self.attr(hip::ATTR_MEMORY_BUS_WIDTH),
         ) {
-            (Ok(clock), Ok(bus)) => api::bandwidth(clock, bus),
+            (Ok(clock), Ok(bus)) => rocm_bandwidth(clock, bus, lanes, integrated),
             (clock, bus) => {
                 let why = clock.err().or(bus.err()).map(|e| e.to_string());
                 eprintln!(
@@ -124,6 +130,16 @@ impl Context {
 
     pub fn runtime(&self) -> &'static Runtime {
         self.api()
+    }
+}
+
+/// Scales HIP MCLK for RDNA GDDR6 and LPDDR5.
+fn rocm_bandwidth(clock_khz: i32, bus_bits: i32, lanes: usize, integrated: bool) -> f64 {
+    let base = api::bandwidth(clock_khz, bus_bits);
+    match (lanes == 32 && clock_khz <= 3_000_000, integrated) {
+        (true, true) => 4.0 * base,
+        (true, false) => 8.0 * base,
+        (false, _) => base,
     }
 }
 

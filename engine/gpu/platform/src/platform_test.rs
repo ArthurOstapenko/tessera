@@ -20,6 +20,7 @@ fn table_resolves() {
     assert!(row_for("cuda sm_75").is_some());
     assert!(row_for("cuda sm_61").is_none(), "no row at all");
     assert_eq!(tile("rocm gfx11_5"), Some([16, 16, 16]));
+    assert_eq!(tile("rocm gfx12_0"), Some([16, 16, 16]));
     assert_eq!(tile("metal applegpu_g15p"), Some([8, 8, 8]));
     assert_eq!(tile("metal apple9"), Some([8, 8, 8]));
     assert!(row_for("cuda sm_90").is_some_and(|r| r.pdl));

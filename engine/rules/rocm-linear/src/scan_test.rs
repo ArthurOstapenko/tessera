@@ -1,5 +1,6 @@
 //! Selection and parity tests for the ROCm ragged recurrence kernels.
 
+use crate::epi_test::rdna4_platform;
 use crate::rocm_test::{rdna3_platform, rocm_gpu_setup};
 use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Role};
@@ -192,21 +193,25 @@ fn conv_graph(seqs: u64, width: u64, dilation: u32, post: &str) -> Graph {
 
 #[test]
 fn rocm_conv_selection() {
-    let dev = Device::guess(&Settings::default()).on(rdna3_platform());
-    for (dil, rows, post, want) in [
-        (1u32, 1u64, "silu", "rocm_conv_t4_d1"),
-        (1, 2048, "silu", "rocm_conv_t4_d1"),
-        (3, 8, "plain", "rocm_conv_t4_d3"),
-        (1, 8, "sconv_res", "rocm_conv_t4_d1"),
-    ] {
-        let g = conv_graph(8, 8192, dil, post);
-        let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-        assert_eq!(plan.steps.len(), 1, "d={dil} rows={rows} {post}");
-        assert_eq!(plan.steps[0].kernel.name(), "rocm_conv_rows");
-        let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
-            panic!("d={dil} rows={rows}: not a fixed source");
-        };
-        assert_eq!(entry, want, "d={dil} rows={rows} {post}");
+    for plat in [rdna3_platform(), rdna4_platform()] {
+        let dev = Device::guess(&Settings::default()).on(plat);
+        for (seqs, width, dil, rows, post, want) in [
+            (8u64, 8192u64, 1u32, 1u64, "silu", "rocm_conv_t4_d1"),
+            (8, 8192, 1, 2048, "silu", "rocm_conv_t4_d1"),
+            (8, 8192, 3, 8, "plain", "rocm_conv_t4_d3"),
+            (8, 8192, 1, 8, "sconv_res", "rocm_conv_t4_d1"),
+            (2, 64, 1, 8, "silu", "rocm_conv_t4_d1"),
+            (2, 64, 3, 64, "plain", "rocm_conv_t4_d3"),
+        ] {
+            let g = conv_graph(seqs, width, dil, post);
+            let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+            assert_eq!(plan.steps.len(), 1, "w={width} d={dil} rows={rows} {post}");
+            assert_eq!(plan.steps[0].kernel.name(), "rocm_conv_rows");
+            let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
+                panic!("w={width} d={dil} rows={rows}: not a fixed source");
+            };
+            assert_eq!(entry, want, "w={width} d={dil} rows={rows} {post}");
+        }
     }
 }
 

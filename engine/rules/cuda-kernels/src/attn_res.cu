@@ -23,15 +23,15 @@ namespace {
 constexpr u32 AR_TH = AR_WARPS * 32u;
 
 TESSERA_FN float ar_wave_sum(float v) {
+#if defined(TESSERA_CUDA)
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-#if defined(TESSERA_CUDA)
         v += __shfl_xor_sync(0xffffffffu, v, off);
-#else
-        v += __shfl_xor(v, off);
-#endif
     }
     return v;
+#else
+    return prim::wave_sum_f32(v);
+#endif
 }
 
 TESSERA_FN float ar_dot4(float4 a, float4 b) {

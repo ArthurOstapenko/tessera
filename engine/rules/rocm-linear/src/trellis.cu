@@ -1,4 +1,4 @@
-// RDNA 3/3.5 HIP trellis WMMA kernels (small-M split-K and prefill).
+// RDNA 3/3.5/4 HIP trellis WMMA kernels (small-M split-K and prefill).
 
 #include <tessera/1/core>
 #include <tessera/1/trellis>
@@ -11,8 +11,8 @@ using namespace tessera;
 
 namespace {
 
-using trellis::f16x16;
 using trellis::v8f;
+using trellis::wmma_frag;
 
 // Stores a 128-row split into `RT`-row f16 hi/lo tiles.
 template <u32 RT>
@@ -68,7 +68,7 @@ TESSERA_FN void store_out_block(const v8f* acc, float out[ROWS][128], const floa
     for (u32 ti = 0u; ti < TILES; ti++) {
 #pragma unroll
         for (u32 e = 0u; e < 8u; e++) {
-            u32 row = ti * 16u + 2u * e + (lane >> 4u);
+            u32 row = ti * 16u + prim::wmma_row(lane >> 4u, e);
             if (row < ROWS) out[row][j * 16u + (lane & 15u)] = acc[ti][e];
         }
     }
@@ -341,18 +341,19 @@ TESSERA_FN void stage_dtr_x(dtr_smem<NT, W, R>& sm, const float* x, const float*
 }
 
 template <u32 NT, u32 W, u32 R>
-TESSERA_FN void wmma_dtr_x(const dtr_smem<NT, W, R>& sm, f16x16 wf, v8f (&acc)[NT], u32 u,
+TESSERA_FN void wmma_dtr_x(const dtr_smem<NT, W, R>& sm, wmma_frag wf, v8f (&acc)[NT], u32 u,
                            u32 lane) {
     constexpr u32 RT = X_TILE<R>;
     u32 row = lane & 15u;
+    u32 koff = prim::wmma_koff(lane);
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
-        f16x16 xh = {}, xl = {};
-        u32 x_off = (ti * 8u + u) * (16u * RT) + row * 16u;
-        if (row < RT) xh = *reinterpret_cast<const f16x16*>(sm.k.x + x_off);
+        wmma_frag xh = {}, xl = {};
+        u32 x_off = (ti * 8u + u) * (16u * RT) + row * 16u + koff;
+        if (row < RT) xh = *reinterpret_cast<const wmma_frag*>(sm.k.x + x_off);
         acc[ti] = trellis::wmma_f16(acc[ti], xh, wf);
         if constexpr (X_PACKED<R>) continue;
-        if (row < RT) xl = *reinterpret_cast<const f16x16*>(sm.k.x + X_LO<R> + x_off);
+        if (row < RT) xl = *reinterpret_cast<const wmma_frag*>(sm.k.x + X_LO<R> + x_off);
         acc[ti] = trellis::wmma_f16(acc[ti], xl, wf);
     }
 }
@@ -439,14 +440,25 @@ TESSERA_FN void rocm_dtr_run(dtr_smem<NT, W, R>& sm, const float* x, const u8* w
             }
             u32 a = trellis::shfl_u32(__builtin_bit_cast(u32, dot[r][0]), src);
             u32 b = trellis::shfl_u32(__builtin_bit_cast(u32, dot[r][1]), src);
+#if defined(__GFX12__)
+            if ((c.lane >> 4u) == 0u) acc[0][r] = __builtin_bit_cast(float, (c.lane & 8u) ? b : a);
+#else
             if ((c.lane >> 4u) == (r & 1u)) {
                 acc[0][r >> 1u] = __builtin_bit_cast(float, (c.lane & 8u) ? b : a);
             }
+#endif
         }
     } else if constexpr (X_PACKED<R>) {
-        // Slot `i + R/2` holds lo row `2i + R`.
+        // Fold lo rows into hi rows per wave layout.
+#if defined(__GFX12__)
+#pragma unroll
+        for (u32 i = 0u; i < R; i++) {
+            acc[0][i] += (R == 8u) ? trellis::shfl_xor_f32(acc[0][i], 16u) : acc[0][i + R];
+        }
+#else
 #pragma unroll
         for (u32 i = 0u; i < R / 2u; i++) acc[0][i] += acc[0][i + R / 2u];
+#endif
     }
     prim::block_sync();
     store_out_block<X_DOT<R> ? R : 16u * NT, TURNED, false, false, SPLIT>(
@@ -454,9 +466,20 @@ TESSERA_FN void rocm_dtr_run(dtr_smem<NT, W, R>& sm, const float* x, const u8* w
         cnt, ks);
 }
 
-// Runtime-dispatched decode of the staged tile `tw` for non-K4 codebooks.
 template <u32 STRIDE>
-TESSERA_FN f16x16 decode_tile_dyn(const u32* tw, u32 lane, u32 bits, u32 book, u32* w_lds) {
+TESSERA_FN wmma_frag load_w_frag(const u32* w_lds, u32 lane) {
+    const u32* wp = w_lds + (lane & 15u) * STRIDE + (prim::wmma_koff(lane) >> 1u);
+    if constexpr (STRIDE != 10u) return *reinterpret_cast<const wmma_frag*>(wp);
+    constexpr u32 NW = sizeof(wmma_frag) / 8u;
+    uint2 v[NW];
+#pragma unroll
+    for (u32 i = 0u; i < NW; i++) v[i] = *reinterpret_cast<const uint2*>(wp + i * 2u);
+    return __builtin_bit_cast(wmma_frag, v);
+}
+
+// Runtime-dispatched decode of staged tile `tw` for non-K4 codebooks.
+template <u32 STRIDE>
+TESSERA_FN wmma_frag decode_tile_dyn(const u32* tw, u32 lane, u32 bits, u32 book, u32* w_lds) {
     u32 b0 = (lane * 8u + 1u) * bits + 256u * bits - 16u;
     u32 words = 8u * bits;
     u32 i0 = (b0 >> 5u) % words;
@@ -498,16 +521,7 @@ TESSERA_FN f16x16 decode_tile_dyn(const u32* tw, u32 lane, u32 bits, u32 book, u
     w_lds[g * STRIDE + p + 4u] = fa[2];
     w_lds[(g + 8u) * STRIDE + p + 4u] = fa[3];
     asm volatile("" ::: "memory");
-    if constexpr (STRIDE == 10u) {
-        const u32* wp = w_lds + (lane & 15u) * 10u;
-        uint2 v0 = *reinterpret_cast<const uint2*>(wp);
-        uint2 v1 = *reinterpret_cast<const uint2*>(wp + 2u);
-        uint2 v2 = *reinterpret_cast<const uint2*>(wp + 4u);
-        uint2 v3 = *reinterpret_cast<const uint2*>(wp + 6u);
-        u32 out[8] = {v0.x, v0.y, v1.x, v1.y, v2.x, v2.y, v3.x, v3.y};
-        return __builtin_bit_cast(f16x16, out);
-    }
-    return *reinterpret_cast<const f16x16*>(w_lds + (lane & 15u) * STRIDE);
+    return load_w_frag<STRIDE>(w_lds, lane);
 }
 
 template <u32 NT>
@@ -546,8 +560,8 @@ TESSERA_FN void rocm_dtr_gen_run(dtr_smem<NT>& sm, const float* x, const u8* w, 
 }
 
 // Decodes staged K4 MCG tile `tw` into a WMMA fragment.
-TESSERA_FN f16x16 decode_k4_mcg_hip(const u32* tw, const trellis::word_map& wm, u32 lane,
-                                    u32* w_lds) {
+TESSERA_FN wmma_frag decode_k4_mcg_hip(const u32* tw, const trellis::word_map& wm, u32 lane,
+                                       u32* w_lds) {
     u32 a = tw[wm.i0], raw = tw[wm.i1];
     u32 hi = __builtin_amdgcn_alignbit(a, raw, 12u);
     u32 lo = raw << 20u;
@@ -567,18 +581,12 @@ TESSERA_FN f16x16 decode_k4_mcg_hip(const u32* tw, const trellis::word_map& wm, 
     w_lds[g * 10u + p + 4u] = fa2;
     w_lds[(g + 8u) * 10u + p + 4u] = fa3;
     asm volatile("" ::: "memory");
-    const u32* wp = w_lds + (lane & 15u) * 10u;
-    uint2 v0 = *reinterpret_cast<const uint2*>(wp);
-    uint2 v1 = *reinterpret_cast<const uint2*>(wp + 2u);
-    uint2 v2 = *reinterpret_cast<const uint2*>(wp + 4u);
-    uint2 v3 = *reinterpret_cast<const uint2*>(wp + 6u);
-    u32 out[8] = {v0.x, v0.y, v1.x, v1.y, v2.x, v2.y, v3.x, v3.y};
-    return __builtin_bit_cast(f16x16, out);
+    return load_w_frag<10u>(w_lds, lane);
 }
 
 template <u32 K, u32 BOOK>
-TESSERA_FN f16x16 decode_pre_tile(const u32* tw, const trellis::word_map& wm, u32 lane,
-                                  u32* w_buf) {
+TESSERA_FN wmma_frag decode_pre_tile(const u32* tw, const trellis::word_map& wm, u32 lane,
+                                     u32* w_buf) {
     if constexpr (K == 4u && BOOK == trellis::BOOK_MCG) {
         return decode_k4_mcg_hip(tw, wm, lane, w_buf);
     }
@@ -586,14 +594,14 @@ TESSERA_FN f16x16 decode_pre_tile(const u32* tw, const trellis::word_map& wm, u3
 }
 
 template <u32 NT>
-TESSERA_FN void wmma_pre_tiles(const _Float16* const pre_p[NT / 4u], u32 u_off, f16x16 wf,
+TESSERA_FN void wmma_pre_tiles(const _Float16* const pre_p[NT / 4u], u32 u_off, wmma_frag wf,
                                v8f (&acc)[NT], u32 rem_t, bool full_m) {
 #pragma unroll
     for (u32 t = 0u; t < NT; t++) {
         if (full_m || t < rem_t) {
             u32 h = t >> 2u;
             u32 s = t & 3u;
-            f16x16 xh = *reinterpret_cast<const f16x16*>(pre_p[h] + u_off + s * 256u);
+            wmma_frag xh = *reinterpret_cast<const wmma_frag*>(pre_p[h] + u_off + s * 256u);
             acc[t] = trellis::wmma_f16(acc[t], xh, wf);
         }
     }
@@ -620,6 +628,7 @@ TESSERA_FN void init_pre_ptrs(const u16* pre, const dtr_cta& c, u32 m, u32 mode,
     pre += u64((mode >> EPI_SLOT_SHIFT) & 3u) * u64(n_mb) * c.ibs * 8192u;
     u32 mb0 = blockIdx.y * (NT / 4u);
     u32 lane16 = c.lane & 15u;
+    u32 koff = prim::wmma_koff(c.lane);
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
@@ -627,7 +636,7 @@ TESSERA_FN void init_pre_ptrs(const u16* pre, const dtr_cta& c, u32 m, u32 mode,
         u32 mb = mb0 + h;
         if (mb >= n_mb) mb = n_mb - 1u;
         pre_p[h] = reinterpret_cast<const _Float16*>(pre + (u64(mb) * c.ibs + c.c0) * 8192u) +
-                   lane16 * 16u;
+                   lane16 * 16u + koff;
     }
 }
 
@@ -668,51 +677,45 @@ TESSERA_FN void rocm_dtr_pre_run(pre_smem& sm, const u16* pre, const u8* w, cons
             u32 u_off = u * 1024u;
             const u32* tw = sm.k.wtiles[cur] + (u * 8u + c.j) * TW;
             if constexpr (NT == 16u) {
-                const _Float16* xp0 = pre_p[0] + u_off;
-                f16x16 x0 = *reinterpret_cast<const f16x16*>(xp0);
-                f16x16 x1 = *reinterpret_cast<const f16x16*>(xp0 + 256u);
-                f16x16 x2 = *reinterpret_cast<const f16x16*>(xp0 + 512u);
-                f16x16 x3 = *reinterpret_cast<const f16x16*>(xp0 + 768u);
-                f16x16 wf = decode_pre_tile<K, BOOK>(tw, wm, c.lane, w_buf);
+                wmma_frag x[4], nx[4];
+#pragma unroll
+                for (u32 s = 0u; s < 4u; s++) {
+                    x[s] = *reinterpret_cast<const wmma_frag*>(pre_p[0] + u_off + s * 256u);
+                }
+                wmma_frag wf = decode_pre_tile<K, BOOK>(tw, wm, c.lane, w_buf);
 #pragma unroll
                 for (u32 h = 0u; h < 4u; h++) {
-                    f16x16 nx0, nx1, nx2, nx3;
                     if (h + 1u < 4u) {
-                        const _Float16* nxp = pre_p[h + 1u] + u_off;
-                        nx0 = *reinterpret_cast<const f16x16*>(nxp);
-                        nx1 = *reinterpret_cast<const f16x16*>(nxp + 256u);
-                        nx2 = *reinterpret_cast<const f16x16*>(nxp + 512u);
-                        nx3 = *reinterpret_cast<const f16x16*>(nxp + 768u);
+#pragma unroll
+                        for (u32 s = 0u; s < 4u; s++) {
+                            nx[s] = *reinterpret_cast<const wmma_frag*>(pre_p[h + 1u] + u_off +
+                                                                        s * 256u);
+                        }
                     }
-                    acc[h * 4u + 0u] = trellis::wmma_f16(acc[h * 4u + 0u], x0, wf);
-                    acc[h * 4u + 1u] = trellis::wmma_f16(acc[h * 4u + 1u], x1, wf);
-                    acc[h * 4u + 2u] = trellis::wmma_f16(acc[h * 4u + 2u], x2, wf);
-                    acc[h * 4u + 3u] = trellis::wmma_f16(acc[h * 4u + 3u], x3, wf);
-                    if (h + 1u < 4u) {
-                        x0 = nx0;
-                        x1 = nx1;
-                        x2 = nx2;
-                        x3 = nx3;
+#pragma unroll
+                    for (u32 s = 0u; s < 4u; s++) {
+                        acc[h * 4u + s] = trellis::wmma_f16(acc[h * 4u + s], x[s], wf);
+                        if (h + 1u < 4u) x[s] = nx[s];
                     }
                 }
             } else if constexpr (NT == 8u && SPLIT) {
-                f16x16 x_cur = *reinterpret_cast<const f16x16*>(pre_p[0] + u_off);
-                f16x16 wf = decode_pre_tile<K, BOOK>(tw, wm, c.lane, w_buf);
+                wmma_frag x_cur = *reinterpret_cast<const wmma_frag*>(pre_p[0] + u_off);
+                wmma_frag wf = decode_pre_tile<K, BOOK>(tw, wm, c.lane, w_buf);
 #pragma unroll
                 for (u32 t = 0u; t < NT; t++) {
                     if (full_m || t < rem_t) {
-                        f16x16 x_nxt;
+                        wmma_frag x_nxt;
                         if (t + 1u < NT && (full_m || t + 1u < rem_t)) {
                             u32 nt = t + 1u;
-                            x_nxt = *reinterpret_cast<const f16x16*>(pre_p[nt >> 2u] + u_off +
-                                                                     (nt & 3u) * 256u);
+                            x_nxt = *reinterpret_cast<const wmma_frag*>(pre_p[nt >> 2u] + u_off +
+                                                                        (nt & 3u) * 256u);
                         }
                         acc[t] = trellis::wmma_f16(acc[t], x_cur, wf);
                         x_cur = x_nxt;
                     }
                 }
             } else {
-                f16x16 wf = decode_pre_tile<K, BOOK>(tw, wm, c.lane, w_buf);
+                wmma_frag wf = decode_pre_tile<K, BOOK>(tw, wm, c.lane, w_buf);
                 wmma_pre_tiles<NT>(pre_p, u_off, wf, acc, rem_t, full_m);
             }
         }
@@ -755,7 +758,7 @@ TESSERA_FN void rocm_dtr_pre_gen_run(pre_smem& sm, const u16* pre, const u8* w, 
 #pragma clang loop unroll(disable)
         for (u32 u = 0u; u < 8u; u++) {
             const u32* tile = sm.k.wtiles[cur] + (u * 8u + c.j) * tw;
-            f16x16 wf = decode_tile_dyn<10u>(tile, c.lane, bits, book, sm.k.w_lds[c.j]);
+            wmma_frag wf = decode_tile_dyn<10u>(tile, c.lane, bits, book, sm.k.w_lds[c.j]);
             wmma_pre_tiles<NT>(pre_p, u * 1024u, wf, acc, rem_t, false);
         }
 #pragma unroll

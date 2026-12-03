@@ -15,10 +15,7 @@ TESSERA_FN float gate_sum_block(float* sm, float val) {
     u32 tid = threadIdx.x;
     u32 warp = tid >> 5u;
     u32 lane = tid & 31u;
-    #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-        val += __shfl_xor(val, mask);
-    }
+    val = prim::wave_sum_f32(val);
     if (lane == 0u) {
         sm[warp] = val;
     }
@@ -28,7 +25,7 @@ TESSERA_FN float gate_sum_block(float* sm, float val) {
         #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) {
             if (u32(mask) < GATE_WARPS) {
-                wv += __shfl_xor(wv, mask);
+                wv += prim::wave_xor_f32(wv, static_cast<u32>(mask));
             }
         }
         if (lane == 0u) {

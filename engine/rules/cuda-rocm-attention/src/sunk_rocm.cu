@@ -1,4 +1,4 @@
-// RDNA 3/3.5 WMMA ragged prefill attention with sinks and bias.
+// RDNA 3/3.5/4 WMMA ragged prefill attention with sinks and bias.
 
 #include <tessera/1/core>
 #include "rocm_flash.cuh"
@@ -9,9 +9,9 @@ using namespace tessera;
 
 namespace {
 
-typedef flash_f32x8 f32x8;
-typedef flash_f16x16 f16x16;
-typedef flash_u32x8 u32x8;
+using f32x8 = flash_f32x8;
+using wmma_frag = flash_frag;
+using u32x8 = flash_u32x8;
 
 constexpr u32 SUNK_WARPS = 4u;
 constexpr u32 SUNK_BQ = SUNK_WARPS * 16u;
@@ -64,30 +64,38 @@ struct SunkSmem {
     } stage;
 };
 
-// Loads one 16-element Q or K fragment from swizzled LDS.
+// Loads one Q or K fragment from swizzled LDS.
 template <u32 R, u32 D>
-TESSERA_FN f16x16 sunk_frag(const _Float16 (&mat)[R][D], u32 row, u32 ks) {
+TESSERA_FN wmma_frag sunk_frag(const _Float16 (&mat)[R][D], u32 row, u32 ks, u32 lane) {
+#if defined(__GFX12__)
+    flash_u32x4 v = *reinterpret_cast<const flash_u32x4*>(
+        &mat[row][sunk_swiz_d<D>(row, ks * 16u + prim::wmma_koff(lane))]);
+    return __builtin_bit_cast(wmma_frag, v);
+#else
+    (void)lane;
     flash_u32x4 lo = *reinterpret_cast<const flash_u32x4*>(&mat[row][sunk_swiz_d<D>(row, ks * 16u)]);
     flash_u32x4 hi =
         *reinterpret_cast<const flash_u32x4*>(&mat[row][sunk_swiz_d<D>(row, ks * 16u + 8u)]);
     return __builtin_bit_cast(
-        f16x16, u32x8{lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]});
+        wmma_frag, u32x8{lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]});
+#endif
 }
 
 // Scores one 16-query warp tile from swizzled Q and K.
 template <u32 D, u32 NT_K, u32 BQ, u32 BK>
 TESSERA_FN void sunk_qk(const _Float16 (&s_q)[BQ][D], const _Float16 (&s_k)[BK][D], u32 q_local,
-                        u32 col16, bool on, f32x8 sc[NT_K]) {
+                        u32 lane, bool on, f32x8 sc[NT_K]) {
     #pragma unroll
     for (u32 nt = 0u; nt < NT_K; nt++) sc[nt] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
     if (!on) return;
+    u32 col16 = lane & 15u;
     #pragma nounroll
     for (u32 ks = 0u; ks < D / 16u; ks++) {
-        f16x16 qf = sunk_frag<BQ, D>(s_q, q_local, ks);
+        wmma_frag qf = sunk_frag<BQ, D>(s_q, q_local, ks, lane);
         #pragma unroll
         for (u32 nt = 0u; nt < NT_K; nt++) {
-            f16x16 kf = sunk_frag<BK, D>(s_k, nt * 16u + col16, ks);
-            sc[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, qf, sc[nt]);
+            wmma_frag kf = sunk_frag<BK, D>(s_k, nt * 16u + col16, ks, lane);
+            sc[nt] = prim::mma_f16(sc[nt], kf, qf);
         }
     }
 }
@@ -173,41 +181,47 @@ TESSERA_FN void sunk_toep_bias(
     bool all_in,
     u32 rel_win,
     u32 warp,
-    u32 col16,
-    u32 half) {
-    u32x8 rw = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    u32 lane) {
+    u32 col16 = lane & 15u;
+    u32 half = lane >> 4u;
+    u32 koff = prim::wmma_koff(lane);
+    constexpr u32 R_VECS = sizeof(wmma_frag) / 8u;
+    u32 rw[R_VECS * 2u] = {};
     if (my_row < rows) {
-        const float* rp = rel_a + row.list * FLASH_RD;
+        const float* rp = rel_a + row.list * FLASH_RD + koff;
         #pragma nounroll
-        for (u32 i = 0u; i < 4u; i++) {
+        for (u32 i = 0u; i < R_VECS; i++) {
             float4 rv = *reinterpret_cast<const float4*>(rp + i * 4u);
             rw[i * 2u] = flash_pack_f16(rv.x * FLASH_LOG2E, rv.y * FLASH_LOG2E);
             rw[i * 2u + 1u] = flash_pack_f16(rv.z * FLASH_LOG2E, rv.w * FLASH_LOG2E);
         }
     }
-    f16x16 r_frag = __builtin_bit_cast(f16x16, rw);
+    wmma_frag r_frag = __builtin_bit_cast(wmma_frag, rw);
     #pragma nounroll
     for (u32 rt = 0u; rt < RT; rt++) {
-        f16x16 kr_f = *reinterpret_cast<const f16x16*>(&kr[warp * 16u + rt * 16u + col16][0]);
-        f32x8 rb_one = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-            kr_f, r_frag, (f32x8){0, 0, 0, 0, 0, 0, 0, 0});
+        wmma_frag kr_f =
+            *reinterpret_cast<const wmma_frag*>(&kr[warp * 16u + rt * 16u + col16][koff]);
+        f32x8 rb_one = prim::mma_f16((f32x8){0, 0, 0, 0, 0, 0, 0, 0}, kr_f, r_frag);
         #pragma nounroll
-        for (u32 e = 0u; e < 8u; e++) rb[col16][rt * 16u + 2u * e + half] = rb_one[e];
+        for (u32 e = 0u; e < 8u; e++) {
+            rb[col16][rt * 16u + prim::wmma_row(half, e)] = rb_one[e];
+        }
     }
     flash_lds_wait();
-    u32 rb_off = (BK - 1u) + col16 - half;
+    u32 h_row = prim::wmma_row(half, 0u);
+    u32 rb_off = (BK - 1u) + col16 - h_row;
     asm volatile("" : "+v"(rb_off));
     #pragma unroll
     for (u32 nt = 0u; nt < NT_K; nt++) {
         #pragma nounroll
         for (u32 e = 0u; e < 8u; e++) {
-            u32 k_off = nt * 16u + 2u * e + half;
-            u32 kp = k0 + k_off;
+            u32 e_off = nt * 16u + prim::wmma_row(0u, e);
+            u32 kp = k0 + e_off + h_row;
             bool seen = row.active && (all_in || (kp >= row.from && kp < row.to));
             if (!seen) {
                 sc[nt][e] = FLASH_FLOOR;
             } else if (kp <= row.pos && (row.pos - kp) < rel_win) {
-                sc[nt][e] += rb[col16][rb_off - (nt * 16u + 2u * e)];
+                sc[nt][e] += rb[col16][rb_off - e_off];
             }
         }
     }
@@ -410,7 +424,7 @@ TESSERA_FN void sunk_rocm_body(
             }
 
             f32x8 sc[NT_K];
-            sunk_qk<D, NT_K, SUNK_BQ, BK>(sm.s_q, sm.stage.kv.s_k, q_local, col16, warp_on, sc);
+            sunk_qk<D, NT_K, SUNK_BQ, BK>(sm.s_q, sm.stage.kv.s_k, q_local, lane, warp_on, sc);
 
             if (HAS_REL && (use_toep || block_rel)) {
                 if constexpr (HAS_REL) {
@@ -420,7 +434,7 @@ TESSERA_FN void sunk_rocm_body(
                         if (use_toep) {
                             sunk_toep_bias<BK, NT_K, RT>(
                                 sm.stage.rel.kr, sm.stage.rel.lo.rb[warp], sc, rel_a, row, my_row,
-                                rows, k0, all_in, rel_win, warp, col16, half);
+                                rows, k0, all_in, rel_win, warp, lane);
                         } else {
                             flash_rel_bias<NT_K, 16u + BK>(
                                 sm.stage.rel.lo.rb[warp], sc, rel_a, rel_b, row, k0, kv_end, all_in,
@@ -440,7 +454,7 @@ TESSERA_FN void sunk_rocm_body(
 
             if (warp_on) {
                 rocm_flash_pv<NT_K, DT, FlashSoft>(
-                    sc, o_acc, m_max, l_sum, sel0, sel1, sm.stage.kv.s_vt, col16);
+                    sc, o_acc, m_max, l_sum, sel0, sel1, sm.stage.kv.s_vt, lane);
             }
             if (k0 + BK < kv_end) flash_sync();
         }

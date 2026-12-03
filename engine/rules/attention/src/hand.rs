@@ -275,7 +275,7 @@ fn conv_load(k: &HandConv, _len: usize) -> Option<Load> {
             trips: hist as f64,
             reads: vec![state_bytes, (8 * rows) as f64],
             written: state_bytes,
-            flight: 4.0,
+            flight: 16.0,
             ..Load::default()
         };
         load.trip.loads = 1.0;
@@ -320,7 +320,7 @@ fn conv_load(k: &HandConv, _len: usize) -> Option<Load> {
         } else {
             row_bytes
         },
-        flight: 4.0,
+        flight: 64.0,
         ..Load::default()
     };
     if is_scan && writes_state {

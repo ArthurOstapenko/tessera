@@ -610,9 +610,7 @@ static __device__ __forceinline__ void fg_mx64_store_s512(
 
 // Wave32 sum and BF16 dot helpers for HIP GEMV.
 TESSERA_FN float wave_sum(float v) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off);
-    return v;
+    return prim::wave_sum_f32(v);
 }
 
 TESSERA_FN void unpack8_bf16(uint4 wv, float (&w)[8]) {

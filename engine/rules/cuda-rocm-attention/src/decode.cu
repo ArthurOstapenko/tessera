@@ -18,14 +18,10 @@ TESSERA_FN float dec_warp_sum(float v) {
     v += __shfl_xor_sync(0xffffffffu, v, 4);
     v += __shfl_xor_sync(0xffffffffu, v, 2);
     v += __shfl_xor_sync(0xffffffffu, v, 1);
-#else
-    v += __shfl_xor(v, 16);
-    v += __shfl_xor(v, 8);
-    v += __shfl_xor(v, 4);
-    v += __shfl_xor(v, 2);
-    v += __shfl_xor(v, 1);
-#endif
     return v;
+#else
+    return prim::wave_sum_f32(v);
+#endif
 }
 
 // KV_FMT: 0 = f32, 1 = bf16, 2 = fp8 e4m3.

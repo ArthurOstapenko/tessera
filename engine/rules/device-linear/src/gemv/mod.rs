@@ -150,20 +150,14 @@ fn spec(k: &FastGemv) -> Spec {
     let (rocm, kind, n, kk, warps, x_bf16, y_bf16) =
         (k.rocm, k.kind, k.n, k.k, k.warps, k.x_bf16, k.y_bf16);
     let (entry, name, smem, groups, trip) = match (rocm, kind) {
-        (false, Bf16 | Bf16R4 | Bf16R2) => (
-            "tessera_gemv_bf16",
-            "fast_gemv_bf16",
-            0,
-            n.div_ceil(warps),
-            trip(8, 8, 3, 48),
-        ),
-        (false, Bf16Narrow | Bf16Narrow4) => (
-            "tessera_gemv_bf16_narrow",
-            "fast_gemv_bf16",
-            warps * 4,
-            n,
-            trip(8, 8, 3, 48),
-        ),
+        (false, Bf16 | Bf16R4 | Bf16R2 | Bf16Narrow | Bf16Narrow4) => {
+            let (entry, smem, groups) = if matches!(kind, Bf16Narrow | Bf16Narrow4) {
+                ("tessera_gemv_bf16_narrow", warps * 4, n)
+            } else {
+                ("tessera_gemv_bf16", 0, n.div_ceil(warps))
+            };
+            (entry, "fast_gemv_bf16", smem, groups, trip(8, 8, 3, 48))
+        }
         (false, F32 | F32Narrow) => (
             "tessera_gemv_f32_narrow",
             "fast_gemv_f32",
@@ -201,26 +195,20 @@ fn spec(k: &FastGemv) -> Spec {
             let trip = rocm_trip(8.0, 4.0, 0.0, 0.0);
             (entry, "rocm_gemv_bf16", smem, n.div_ceil(rows), trip)
         }
-        (true, Bf16Narrow) => (
-            "rocm_gemv_bf16_narrow",
-            "rocm_gemv_bf16",
-            WARPS * 4,
-            n,
-            rocm_trip(8.0, 4.0, 0.0, 0.0),
-        ),
-        (true, Bf16Narrow4) => (
-            "rocm_gemv_bf16_narrow4",
-            "rocm_gemv_bf16",
-            4 * 4,
-            n,
-            rocm_trip(8.0, 4.0, 0.0, 0.0),
-        ),
+        (true, Bf16Narrow | Bf16Narrow4) => {
+            let (entry, smem) = match kind {
+                Bf16Narrow => ("rocm_gemv_bf16_narrow", WARPS * 4),
+                _ => ("rocm_gemv_bf16_narrow4", 4 * 4),
+            };
+            let trip = rocm_trip(8.0, 4.0, 0.0, 0.0);
+            (entry, "rocm_gemv_bf16", smem, n, trip)
+        }
         (true, F32 | F32Narrow) => {
             let (entry, smem, groups) = match kind {
                 F32Narrow => ("rocm_gemv_f32_narrow", WARPS * 4, n),
                 _ => ("rocm_gemv_f32", 0, n.div_ceil(4)),
             };
-            let trip = rocm_trip(4.0, 0.0, 0.0, 0.0);
+            let trip = rocm_trip(2.0, 0.0, 0.0, 0.0);
             (entry, "rocm_gemv_f32", smem, groups, trip)
         }
         (_, Int4 | Q4_0) => {
@@ -233,7 +221,7 @@ fn spec(k: &FastGemv) -> Spec {
                 nm,
                 2 * 144 * 4,
                 n.div_ceil(16),
-                rocm_trip(32.0, 32.0, 16.0, 0.0),
+                rocm_trip(16.0, 16.0, 4.5, 0.0),
             )
         }
         (true, Mxfp8) => (
@@ -241,7 +229,7 @@ fn spec(k: &FastGemv) -> Spec {
             "rocm_gemv_mxfp8",
             (2 * 264 + 256) * 4,
             n.div_ceil(16),
-            rocm_trip(32.0, 16.0, 16.0, 32.0),
+            rocm_trip(16.0, 16.0, 8.0, 16.0),
         ),
     };
     Spec {

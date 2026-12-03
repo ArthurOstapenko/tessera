@@ -143,6 +143,53 @@ TESSERA_FN void pause() {
     __builtin_amdgcn_s_sleep(1);
 }
 
+TESSERA_FN void lds_wait() {
+#if defined(__GFX12__)
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#else
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+}
+
+TESSERA_FN void lds_barrier() {
+#if defined(__GFX12__)
+    __syncthreads();
+#else
+    asm volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+#endif
+}
+
+typedef float wmma_f32 __attribute__((ext_vector_type(8)));
+#if defined(__GFX12__)
+typedef _Float16 wmma_f16 __attribute__((ext_vector_type(8)));
+typedef short wmma_bf16 __attribute__((ext_vector_type(8)));
+typedef int wmma_fp8 __attribute__((ext_vector_type(2)));
+TESSERA_FN u32 wmma_row(u32 half, u32 e) { return half * 8u + e; }
+TESSERA_FN u32 wmma_koff(u32 lane) { return (lane >> 4u) << 3u; }
+TESSERA_FN wmma_f32 mma_f16(wmma_f32 acc, wmma_f16 a, wmma_f16 b) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+}
+TESSERA_FN wmma_f32 mma_bf16(wmma_f32 acc, wmma_bf16 a, wmma_bf16 b) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, acc);
+}
+TESSERA_FN wmma_f32 mma_fp8(wmma_f32 acc, wmma_fp8 a, wmma_fp8 b) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, acc);
+}
+#else
+typedef _Float16 wmma_f16 __attribute__((ext_vector_type(16)));
+typedef short wmma_bf16 __attribute__((ext_vector_type(16)));
+TESSERA_FN u32 wmma_row(u32 half, u32 e) { return 2u * e + half; }
+TESSERA_FN u32 wmma_koff(u32) { return 0u; }
+#if defined(__GFX11__)
+TESSERA_FN wmma_f32 mma_f16(wmma_f32 acc, wmma_f16 a, wmma_f16 b) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
+}
+TESSERA_FN wmma_f32 mma_bf16(wmma_f32 acc, wmma_bf16 a, wmma_bf16 b) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
+}
+#endif
+#endif
+
 // Wall clock ticks, at hipDeviceAttributeWallClockRate kHz.
 TESSERA_FN u64 clock_ticks() {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
@@ -362,7 +409,13 @@ TESSERA_FN float from_e4m3(u8 b) {
 
 // Packs four floats into four OCP E4M3 bytes.
 TESSERA_FN u32 to_e4m3x4(float4 v) {
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(TESSERA_HIP) && defined(__GFX12__)
+    auto clamp_e4m3 = [](float x) {
+        return x > 448.0f ? 448.0f : (x < -448.0f ? -448.0f : x);
+    };
+    u32 out = __builtin_amdgcn_cvt_pk_fp8_f32(clamp_e4m3(v.x), clamp_e4m3(v.y), 0u, false);
+    return __builtin_amdgcn_cvt_pk_fp8_f32(clamp_e4m3(v.z), clamp_e4m3(v.w), out, true);
+#elif defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     u16 lo, hi;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v.y), "f"(v.x));
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v.w), "f"(v.z));
@@ -375,7 +428,12 @@ TESSERA_FN u32 to_e4m3x4(float4 v) {
 
 // Widens four OCP E4M3 bytes into four floats.
 TESSERA_FN float4 from_e4m3x4(u32 p) {
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(TESSERA_HIP) && defined(__GFX12__)
+    typedef float v2f __attribute__((ext_vector_type(2)));
+    v2f lo = __builtin_amdgcn_cvt_pk_f32_fp8(p, false);
+    v2f hi = __builtin_amdgcn_cvt_pk_f32_fp8(p, true);
+    return make_float4(lo[0], lo[1], hi[0], hi[1]);
+#elif defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     u32 h0, h1;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"(static_cast<u16>(p)));
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"(static_cast<u16>(p >> 16)));
@@ -436,6 +494,88 @@ TESSERA_FN void unpack_fp8_blk(Fp8Blk blk, float4& v0, float4& v1, float4& v2, f
 TESSERA_FN void block_sync() {
     __syncthreads();
 }
+
+#if defined(TESSERA_HIP)
+TESSERA_FN u32 wave_xor_u32(u32 v, u32 mask) {
+#if defined(__GFX12__)
+    int x = static_cast<int>(v);
+    if (mask == 1u) return static_cast<u32>(__builtin_amdgcn_mov_dpp(x, 0xb1, 0xf, 0xf, true));
+    if (mask == 2u) return static_cast<u32>(__builtin_amdgcn_mov_dpp(x, 0x4e, 0xf, 0xf, true));
+    if (mask == 4u) {
+        return static_cast<u32>(
+            __builtin_amdgcn_permlane16(x, x, 0x32107654u, 0xba98fedcu, false, false));
+    }
+    if (mask == 8u) {
+        return static_cast<u32>(
+            __builtin_amdgcn_permlane16(x, x, 0xfedcba98u, 0x76543210u, false, false));
+    }
+    if (mask == 16u) {
+        return static_cast<u32>(
+            __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    }
+#endif
+    return __shfl_xor(v, static_cast<int>(mask));
+}
+
+TESSERA_FN float wave_xor_f32(float v, u32 mask) {
+    return __builtin_bit_cast(float, wave_xor_u32(__builtin_bit_cast(u32, v), mask));
+}
+
+TESSERA_FN float wave_sum_f32(float v) {
+#if defined(__GFX12__)
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x141, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x140, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(__builtin_bit_cast(int, v), __builtin_bit_cast(int, v), 0u, 0u, false, false));
+    return v;
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off);
+    return v;
+#endif
+}
+
+TESSERA_FN u32 wave_min_u32(u32 v) {
+#if defined(__GFX12__)
+    u32 o;
+    o = static_cast<u32>(__builtin_amdgcn_mov_dpp(static_cast<int>(v), 0xb1, 0xf, 0xf, true)); v = (o < v) ? o : v;
+    o = static_cast<u32>(__builtin_amdgcn_mov_dpp(static_cast<int>(v), 0x4e, 0xf, 0xf, true)); v = (o < v) ? o : v;
+    o = static_cast<u32>(__builtin_amdgcn_mov_dpp(static_cast<int>(v), 0x141, 0xf, 0xf, true)); v = (o < v) ? o : v;
+    o = static_cast<u32>(__builtin_amdgcn_mov_dpp(static_cast<int>(v), 0x140, 0xf, 0xf, true)); v = (o < v) ? o : v;
+    o = static_cast<u32>(__builtin_amdgcn_permlanex16(static_cast<int>(v), static_cast<int>(v), 0u, 0u, false, false)); v = (o < v) ? o : v;
+    return v;
+#else
+    u32 o;
+    o = __shfl_xor(v, 16); v = (o < v) ? o : v;
+    o = __shfl_xor(v, 8);  v = (o < v) ? o : v;
+    o = __shfl_xor(v, 4);  v = (o < v) ? o : v;
+    o = __shfl_xor(v, 2);  v = (o < v) ? o : v;
+    o = __shfl_xor(v, 1);  v = (o < v) ? o : v;
+    return v;
+#endif
+}
+
+TESSERA_FN int wave_max_i32(int v) {
+#if defined(__GFX12__)
+    int o;
+    o = __builtin_amdgcn_mov_dpp(v, 0xb1, 0xf, 0xf, true); v = (o > v) ? o : v;
+    o = __builtin_amdgcn_mov_dpp(v, 0x4e, 0xf, 0xf, true); v = (o > v) ? o : v;
+    o = __builtin_amdgcn_mov_dpp(v, 0x141, 0xf, 0xf, true); v = (o > v) ? o : v;
+    o = __builtin_amdgcn_mov_dpp(v, 0x140, 0xf, 0xf, true); v = (o > v) ? o : v;
+    o = __builtin_amdgcn_permlanex16(v, v, 0u, 0u, false, false); v = (o > v) ? o : v;
+    return v;
+#else
+    int o;
+    o = __shfl_xor(v, 16); v = (o > v) ? o : v;
+    o = __shfl_xor(v, 8);  v = (o > v) ? o : v;
+    o = __shfl_xor(v, 4);  v = (o > v) ? o : v;
+    o = __shfl_xor(v, 2);  v = (o > v) ? o : v;
+    o = __shfl_xor(v, 1);  v = (o > v) ? o : v;
+    return v;
+#endif
+}
+#endif
 
 TESSERA_FN bool leader_thread() {
     return (threadIdx.x | threadIdx.y | threadIdx.z) == 0;

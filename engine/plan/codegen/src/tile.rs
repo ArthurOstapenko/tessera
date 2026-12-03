@@ -102,15 +102,41 @@ macro_rules! hip_tile {
 typedef float tile_acc __attribute__((ext_vector_type(",
             $count,
             ")));
+#if defined(__GFX12__)
+typedef _Float16 tile_half __attribute__((ext_vector_type(",
+            $count,
+            ")));
+#define TILE_K_SPAN ",
+            $count,
+            "
+#define TILE_K_OFF(lane) (((lane) / 16) * ",
+            $count,
+            ")
+#define TILE_WMMA_OP __builtin_amdgcn_wmma_f32_16x16x16_f16_w",
+            $wave,
+            "_gfx12
+#define TILE_ROW(e) (((lane) / 16) * ",
+            $count,
+            " + (e))
+#else
 typedef _Float16 tile_half __attribute__((ext_vector_type(16)));
+#define TILE_K_SPAN 16
+#define TILE_K_OFF(lane) 0
+#define TILE_WMMA_OP __builtin_amdgcn_wmma_f32_16x16x16_f16_w",
+            $wave,
+            "
+#define TILE_ROW(e) (",
+            $rows,
+            " * (e) + lane / 16)
+#endif
 typedef struct { tile_half hi; tile_half lo; } tile_a;
 typedef tile_a tile_b;
 #define TILE_ZERO(acc) acc = (tile_acc){",
             $zero,
             "}
 __device__ __forceinline__ void tile_load_row(tile_a &f, const float *p, u32 s, u32 lane) {
-    const float *row = p + (lane % 16) * s;
-    for (u32 i = 0; i < 16; i++) {
+    const float *row = p + (lane % 16) * s + TILE_K_OFF(lane);
+    for (u32 i = 0; i < TILE_K_SPAN; i++) {
         _Float16 hi = (_Float16)row[i];
         f.hi[i] = hi;
         f.lo[i] = (_Float16)(row[i] - (float)hi);
@@ -122,21 +148,12 @@ typedef tile_a tile_held;
 #define TILE_HOLD_A(h, p, s) tile_load_row(h, p, s, lane)
 #define TILE_HELD_A(f, h) f = h
 #define TILE_MMA(c, a, b) do { \\
-    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w",
-            $wave,
-            "((a).lo, (b).hi, c); \\
-    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w",
-            $wave,
-            "((a).hi, (b).lo, c); \\
-    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w",
-            $wave,
-            "((a).hi, (b).hi, c); } while (0)
+    c = TILE_WMMA_OP((a).lo, (b).hi, c); \\
+    c = TILE_WMMA_OP((a).hi, (b).lo, c); \\
+    c = TILE_WMMA_OP((a).hi, (b).hi, c); } while (0)
 #define TILE_COUNT ",
             $count,
             "
-#define TILE_ROW(e) (",
-            $rows,
-            " * (e) + lane / 16)
 #define TILE_COL(e) (lane % 16)
 #define TILE_VAL(acc, e) ((acc)[e])
 "

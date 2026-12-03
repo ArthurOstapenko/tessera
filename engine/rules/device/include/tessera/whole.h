@@ -67,8 +67,12 @@ TESSERA_FN float block_sum(float v, float* red) {
 
 // Waves of `warpSize` lanes. Every lane gets the sum.
 TESSERA_FN float warp_sum(float v) {
+#if defined(__GFX12__)
+    return prim::wave_sum_f32(v);
+#else
     for (u32 off = warpSize / 2; off > 0; off >>= 1) v += __shfl_xor(v, off);
     return v;
+#endif
 }
 
 // Block sum, fixed order. `red` holds one float per wave.
