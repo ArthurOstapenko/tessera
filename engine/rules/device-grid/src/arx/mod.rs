@@ -23,8 +23,6 @@ const SINGLE_LANE_BYTES: usize = 128 << 10;
 const SINGLE_CTA_BYTES: usize = 16 << 10;
 /// Flag bit in `lanes` arg selecting single-lane small-message send.
 const LANES_SINGLE_BIT: u32 = 1 << 16;
-/// Flag bit in `lanes` arg forcing single-piece ring reduce-scatter.
-const LANES_RING_BIT: u32 = 1 << 17;
 /// Wire-byte threshold switching gather_rows to 8-piece pipelining.
 const PIPE_GATHER_BYTES: usize = 1 << 20;
 /// Ranks may still load when the first sum starts.
@@ -299,7 +297,7 @@ where
             _ => ranks * 8,
         };
         let aligned = (from & 15) == 0 && (to & 15) == 0;
-        let two_shot = self.mem.mesh
+        let two_shot = (self.mem.mesh || ranks == 4)
             && aligned
             && wire_bytes(wire, len) > self.two_shot_bytes
             && len.is_multiple_of(align);
@@ -408,12 +406,7 @@ where
                 .u64(to + off4)
                 .u32(part_stride)
                 .u32(step as u32);
-            let lanes = if self.mem.mesh {
-                self.mem.lanes
-            } else {
-                self.mem.lanes | LANES_RING_BIT
-            };
-            self.finish_args_with(&mut args, lanes);
+            self.finish_args_with(&mut args, self.mem.lanes);
             let elems = (step * ranks) as u32;
             let grid = self.grid(elems.div_ceil(pipe_step(wire)), self.max_grid_cap);
             let kernel = &self.rs[slot(wire)];
@@ -447,7 +440,7 @@ where
         };
         let part_align = pipe_align(wire);
         let aligned = (from & 15) == 0 && (to & 15) == 0;
-        let pipelined = self.mem.mesh
+        let pipelined = (self.mem.mesh || ranks == 4)
             && aligned
             && part.is_multiple_of(part_align)
             && wire_bytes(wire, total) > PIPE_GATHER_BYTES;

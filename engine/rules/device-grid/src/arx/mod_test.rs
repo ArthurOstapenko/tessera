@@ -22,7 +22,6 @@ fn arx_kernel_flattens() {
             && text.contains("ranges_disjoint")
             && text.contains("tessera_arx_one_norm_fp8")
             && text.contains("ARX_GR_DEF(tessera_arx_rs_fp8")
-            && text.contains("LANES_RING_BIT")
     );
     for wire in [DType::F32, DType::Bf16, DType::Fp8] {
         let align = pipe_align(wire);

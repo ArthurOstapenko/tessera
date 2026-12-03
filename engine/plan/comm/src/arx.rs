@@ -6,6 +6,7 @@ use crate::pin::Pinning;
 use crate::pin_cpu;
 use crate::verbs::{Engine, Region};
 use crate::{Error, Transport};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -35,7 +36,6 @@ const TAIL_TAG: u64 = 0x7FF5_D1A9_0000_0000;
 
 /// Flag value encoding matching arx.cu (`seq * 16 + piece + 1`).
 const FLAG_STRIDE: u64 = 16;
-const PIECES: u64 = 8;
 
 /// Device addresses and topology exposed to GPU kernels.
 #[derive(Clone, Copy, Debug)]
@@ -178,12 +178,21 @@ fn flag_val(seq: u64, piece: u64) -> u64 {
     seq * FLAG_STRIDE + piece + 1
 }
 
+#[derive(Clone, Copy)]
+struct RelayWork {
+    seq: u64,
+    piece: u64,
+    lo: usize,
+    hi: usize,
+    scatter: bool,
+}
+
 fn post_work(
     engine: &mut Engine,
     sends: &[usize],
     base: usize,
     poll: bool,
-) -> Result<(u64, usize, bool), Error> {
+) -> Result<RelayWork, Error> {
     let w = |i: usize| engine.regions[3].word(base + i).load(Ordering::Relaxed);
     let op = w(0);
     let seq = w(1);
@@ -204,17 +213,18 @@ fn post_work(
             .store(flag ^ TAIL_TAG, Ordering::Release);
     }
     let scatter = op == MODE_SCATTER_PIECE;
-    if scatter && let Some((_, to)) = engine.wiring.relay {
-        let next = engine.wiring.channels[to].peer;
+    if scatter && let Some((from, to)) = engine.wiring.relay {
+        // Balance ring links: even clockwise, odd counter-clockwise.
+        let hop = if rank.is_multiple_of(2) { to } else { from };
+        let via = engine.wiring.channels[hop].peer;
         let opp = (rank + 2) % engine.ranks;
-        // Farthest first so the relay arrives before a neighbour flag.
         let src = opp as usize * slice + lo;
         engine.post(
-            to,
+            hop,
             (0, par * SEND_BYTES + src),
             len,
-            engine.slot(par, next) + lo,
-            next,
+            engine.slot(par, via) + lo,
+            via,
             flag,
         )?;
     }
@@ -236,32 +246,41 @@ fn post_work(
     if poll {
         engine.poll()?;
     }
-    Ok((seq, len, scatter))
+    Ok(RelayWork {
+        seq,
+        piece,
+        lo,
+        hi,
+        scatter,
+    })
 }
 
 fn proxy_loop(engine: &mut Engine, mut pace: impl Pace) -> Result<(), Error> {
-    let mut seq = 0u64;
     let mut ring_done = 0u64;
-    let mut relayed = 0u64;
-    let mut own_bytes = [0usize; 2];
-    let mut own_scatter = [false; 2];
+    let mut pending: VecDeque<RelayWork> = VecDeque::with_capacity(32);
     let sends = engine.wiring.sends.clone();
     let relay = engine.wiring.relay;
     while engine.regions[3].word(CTL_STOP).load(Ordering::Acquire) == 0 {
         if let Some((from, to)) = relay {
             let prev = engine.wiring.channels[from].peer;
-            while relayed < seq {
-                let next_seq = relayed + 1;
-                let par = (next_seq & 1) as usize;
-                let flag = flag_val(next_seq, PIECES - 1);
-                let src_peer = if own_scatter[par] { engine.rank } else { prev };
+            let next = engine.wiring.channels[to].peer;
+            let rank = engine.rank;
+            while let Some(&item) = pending.front() {
+                let par = (item.seq & 1) as usize;
+                let flag = flag_val(item.seq, item.piece);
+                let (src_peer, out_ch, dst_peer) = match item.scatter {
+                    true if rank.is_multiple_of(2) => (rank, from, next),
+                    true => (rank, to, prev),
+                    false => (prev, to, prev),
+                };
                 if !engine.arrived(src_peer, flag) {
                     break;
                 }
-                relayed = next_seq;
-                let src_slot = engine.slot(par, src_peer);
-                let dst_slot = engine.slot(par, prev);
-                engine.post(to, (1, src_slot), own_bytes[par], dst_slot, prev, flag)?;
+                pending.pop_front();
+                let src_slot = engine.slot(par, src_peer) + item.lo;
+                let dst_slot = engine.slot(par, dst_peer) + item.lo;
+                let len = item.hi.saturating_sub(item.lo);
+                engine.post(out_ch, (1, src_slot), len, dst_slot, dst_peer, flag)?;
                 pace.worked();
             }
         }
@@ -272,15 +291,13 @@ fn proxy_loop(engine: &mut Engine, mut pace: impl Pace) -> Result<(), Error> {
         if tag == ring_done + 1 {
             pace.worked();
             ring_done += 1;
-            let (w_seq, len, scatter) =
-                post_work(engine, &sends, ring_base, ring_done.is_multiple_of(16))?;
-            let par = (w_seq & 1) as usize;
-            own_bytes[par] = len;
-            own_scatter[par] = scatter;
-            seq = seq.max(w_seq);
+            let item = post_work(engine, &sends, ring_base, ring_done.is_multiple_of(16))?;
+            if relay.is_some() {
+                pending.push_back(item);
+            }
             continue;
         }
-        match pace.idle(relay.is_some() && relayed < seq) {
+        match pace.idle(relay.is_some() && !pending.is_empty()) {
             Step::Spin => std::hint::spin_loop(),
             Step::Poll => engine.poll()?,
             Step::Nap(nap) => {

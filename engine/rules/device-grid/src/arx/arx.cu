@@ -19,7 +19,6 @@ constexpr u64 MODE_SCATTER_PIECE = 3;
 constexpr u64 MODE_GATHER_PIECE = 4;
 constexpr u64 MODE_FULL_SINGLE = 5;
 constexpr u32 LANES_SINGLE_BIT = 1u << 16;
-constexpr u32 LANES_RING_BIT = 1u << 17;
 constexpr u64 TAIL_TAG = 0x7FF5D1A900000000ull;
 
 // State buffer slots: 0=seq_dev, 1=go, 2=pub, 3=work_next, 4..8=Timing.
@@ -416,7 +415,6 @@ TESSERA_FN void scatter_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64*
                              u32* blocks, u64 from_p, u64 to_p, u32 part_stride, u32 chunk,
                              u32 me, u32 nr, u32 lanes_arg, u64 timeout) {
     if (prim::leader()) prim::timing_begin(timing_of(state));
-    bool force_single = (lanes_arg & LANES_RING_BIT) != 0u;
     u32 lanes = lanes_arg & 0xFFFFu;
     u64 seq0 = state[ST_SEQ] + 1ull;
     u64 seq1 = seq0 + 1ull;
@@ -436,7 +434,7 @@ TESSERA_FN void scatter_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64*
                                  : (u64(chunk) * (W == Wire::Bf16 ? 2ull : 4ull));
     u32 src_v_stride = (W == Wire::Bf16) ? (part_stride >> 3) : (part_stride >> 2);
     u32 v_per_chunk = (W == Wire::Bf16) ? (chunk >> 3) : (chunk >> 2);
-    bool single_piece = !GATHER && (force_single || slice <= ONE_PIECE_SLICE);
+    bool single_piece = !GATHER && slice <= ONE_PIECE_SLICE;
     stage_scatter<W>(c, blocks, state, send0, src, seq0, slice, slice_chunks, src_v_stride, nr,
                      single_piece);
 
