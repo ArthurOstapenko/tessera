@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.5.4](https://github.com/kindlingai/tessera/compare/v0.5.3...v0.5.4) (2026-12-03)
+
+
+### Features
+
+* **ir,attention:** support 3D M-RoPE in QSA block indexer ([#1798](https://github.com/kindlingai/tessera/issues/1798)) ([2e3f6c2](https://github.com/kindlingai/tessera/commit/2e3f6c2d3621ffd7966a000ce6bd28cf9d04ca46))
+
+
+### Bug Fixes
+
+* **lower:** canonicalize crossing-op schedule order across ranks ([#1799](https://github.com/kindlingai/tessera/issues/1799)) ([f131ce9](https://github.com/kindlingai/tessera/commit/f131ce9349cdf3a9e985627cd2657910fd8a5ce2))
+* **recipe:** fetch the vision and audio tower sidecars of exlr8 releases ([#1795](https://github.com/kindlingai/tessera/issues/1795)) ([ff470f9](https://github.com/kindlingai/tessera/commit/ff470f9dc9d078da99f05bcb64019c0df5e8929c))
+
+
+### Performance
+
+* **cuda-linear:** add warp-cooperative direct and grouped CUDA picked_mxfp4 kernels ([#1791](https://github.com/kindlingai/tessera/issues/1791)) ([cb2df6e](https://github.com/kindlingai/tessera/commit/cb2df6efbfe6ecf5ca5d2336709245ea6b3f34c4))
+* **graph:** coalesce paired MoE AllReduce sums into one collective ([#1805](https://github.com/kindlingai/tessera/issues/1805)) ([8031089](https://github.com/kindlingai/tessera/commit/8031089d1b1d56dbd09225a65a0b3348097d8a38))
+* **rules:** add single-CTA CUDA resid_gate_small decode kernel ([#1802](https://github.com/kindlingai/tessera/issues/1802)) ([cd2caa7](https://github.com/kindlingai/tessera/commit/cd2caa7a8191c0dc661f66f85e0d108d53fa1845))
+
 ## [0.5.3](https://github.com/kindlingai/tessera/compare/v0.5.2...v0.5.3) (2026-12-03)
 
 
