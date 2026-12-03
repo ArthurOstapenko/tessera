@@ -17,6 +17,11 @@ static REQUIRED: LazyLock<Option<Backend>> = LazyLock::new(|| {
     found
 });
 
+/// Whether this box must run `backend`'s GPU tests.
+pub fn gpu_required(backend: Backend) -> bool {
+    *REQUIRED == Some(backend)
+}
+
 /// Intel hardware tests run only when requested.
 pub fn intel_requested() -> bool {
     *REQUIRED == Some(Backend::Intel)
