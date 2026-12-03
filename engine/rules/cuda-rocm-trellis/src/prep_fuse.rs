@@ -494,7 +494,7 @@ pub fn rocm_dense_pick(tree: &Tree, at: T) -> Option<Dense> {
     Dense::find(tree, at, BLOCK)?.ok()
 }
 
-pub(crate) fn resolve_tile(
+pub fn resolve_tile(
     tree: &Tree,
     rule: &str,
     m: usize,

@@ -1,0 +1,540 @@
+use tessera_cuda_linear as _;
+use tessera_cuda_rocm_trellis as _;
+use tessera_gpukit::Limits;
+use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::platform::{Asked, Platform};
+use tessera_graph::DimName::Rows;
+use tessera_graph::{
+    Act, Bf16, DType, Dim, DimExpr, F16, Graph, MoeShard, NodeId, Numerics, Op, Parts, PathSeg,
+    Row, Stage, TensorType, Weight as GraphWeight, shard_mode,
+};
+use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
+use tessera_linear as _;
+use tessera_lower::form::{BF16_FORM, F32_FORM, named};
+use tessera_lower::{Cluster, Compute, Device, Pins, Plan, Site, Source, Weight, ZoneKind, lower};
+use tessera_mem::trellis;
+use tessera_run::open;
+use tessera_run_device::testing::runs;
+use tessera_testkit::graphs::{linear, moe_routed, push_node, with_bf16_x};
+use tessera_testkit::{Noise, cosine_f32, x_pair};
+
+fn plat(arch: &str, gb: usize) -> Platform {
+    let mut limits = Limits::assumed();
+    limits.group_bytes = gb;
+    Platform::new(Asked {
+        backend: "cuda",
+        arch: arch.into(),
+        name: arch.into(),
+        driver: String::new(),
+        limits,
+        units: 48,
+        bandwidth: 251e9,
+        integrated: arch.starts_with("sm_121"),
+        memory: 32 << 30,
+    })
+}
+
+fn push_r2(g: &mut Graph, x: NodeId, ty: TensorType) -> NodeId {
+    let relu = Op::Row(Row(vec![Stage::Act(Act::Relu)]));
+    let r = push_node(g, relu, vec![x], ty.clone());
+    push_node(g, Op::Row(Row(vec![Stage::Mul])), vec![r, r], ty)
+}
+
+fn add_w(g: &mut Graph, name: &str, dims: Vec<DimExpr>) -> NodeId {
+    let (ty, idx) = (TensorType::new(dims, DType::F32), g.weights.len() as u32);
+    g.weights.push(GraphWeight {
+        path: vec![PathSeg::Field(name.into())],
+        ty: ty.clone(),
+    });
+    push_node(g, Op::Weight(idx), Vec::new(), ty)
+}
+
+fn r2_graph(k: u64, h: u64, dn: bool) -> Graph {
+    let mut g = linear(&[Dim::bounded(Rows, 4096)], k, h);
+    let up = g.entries[0].outputs[0].node;
+    let h_ty = g.nodes[up.0 as usize].ty.clone();
+    let sq = push_r2(&mut g, up, h_ty.clone());
+    if dn {
+        let x_ty = g.entries[0].inputs[0].ty.clone();
+        let w = add_w(
+            &mut g,
+            "down",
+            vec![x_ty.shape.0[1].clone(), h_ty.shape.0[1].clone()],
+        );
+        g.entries[0].outputs[0].node = push_node(&mut g, Op::Matmul, vec![sq, w], x_ty);
+    } else {
+        g.entries[0].outputs[0].node = sq;
+    }
+    g
+}
+
+fn ergo_graph(hid: u64, sffn: u64, ffn: u64) -> Graph {
+    let mut g = moe_routed(&[Dim::bounded(Rows, 4096)], [8, 2, hid, ffn], true);
+    let (h, routed, h_ty) = (
+        NodeId(0),
+        g.entries[0].outputs[0].node,
+        g.nodes[0].ty.clone(),
+    );
+    let (r, hd, sd) = (
+        h_ty.shape.0[0].clone(),
+        h_ty.shape.0[1].clone(),
+        DimExpr::Const(sffn),
+    );
+    let s_ty = TensorType::new(vec![r, sd.clone()], DType::F32);
+    let w_su = add_w(&mut g, "shared_up", vec![sd.clone(), hd.clone()]);
+    let w_sd = add_w(&mut g, "shared_down", vec![hd.clone(), sd]);
+    let w_sn = add_w(&mut g, "shared_norm", vec![hd]);
+    let sh_up = push_node(&mut g, Op::Matmul, vec![h, w_su], s_ty.clone());
+    let sh_mid = push_r2(&mut g, sh_up, s_ty);
+    let sh_dn = push_node(&mut g, Op::Matmul, vec![sh_mid, w_sd], h_ty.clone());
+    let norm = Op::Row(Row(vec![Stage::RmsNorm { eps: 1e-6 }]));
+    let sh_n = push_node(&mut g, norm, vec![sh_dn, w_sn], h_ty.clone());
+    for id in [sh_up, sh_dn, sh_n] {
+        g.nodes[id.0 as usize].numerics = Some(Numerics::default());
+    }
+    let add = Op::Row(Row(vec![Stage::Add]));
+    g.entries[0].outputs[0].node = push_node(&mut g, add, vec![routed, sh_n], h_ty);
+    g
+}
+
+fn opt_bf(g: Graph, bf: bool) -> Graph {
+    if bf { with_bf16_x(g) } else { g }
+}
+
+fn check_ergo(hid: u64, sffn: u64, ffn: u64, ms: &[u64], bfs: &[bool]) {
+    let mul1 = named("trellis_k4_mul1_rot").unwrap();
+    let (base, parts) = (ergo_graph(hid, sffn, ffn), Parts::even(4));
+    let mesh = Device::default().on(plat("sm_121a", 96 * 1024));
+    let mesh = mesh.zoned(Cluster::mesh(4, ZoneKind::Gpu));
+    let mesh = mesh.ranked(vec![0, 1, 2, 3]).as_rank(0);
+    for moe in [MoeShard::Tp, MoeShard::Ep] {
+        let sh = shard_mode(&base, &parts, &|_, _, _, _| true, moe).unwrap();
+        let sh = sh.graph.wired(DType::F32);
+        for &bf in bfs {
+            let g = opt_bf(sh.clone(), bf);
+            let mut pins = Pins::all(BF16_FORM)
+                .pin("shared_up", mul1)
+                .pin("shared_down", mul1);
+            if bf {
+                pins = pins.site(Site::Matmul, BF16_FORM).outputs(BF16_FORM);
+            }
+            let dev_ex = mesh
+                .clone()
+                .pinned(pins.clone())
+                .with_compute(Compute::Exact);
+            for &m in ms {
+                let p_ex = lower(&g, 0, &[(Rows, m)], &dev_ex).unwrap();
+                assert!(
+                    p_ex.steps.iter().all(|s| s.rule != "trellis_shared_relu2"),
+                    "Compute::Exact must decline trellis_shared_relu2 (m={m})"
+                );
+            }
+            let dev = mesh.clone().pinned(pins).with_compute(Compute::Bf16);
+            for &m in ms {
+                let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+                assert!(plan.steps.iter().any(|s| s.rule == "trellis_shared_relu2"));
+                assert!(plan.steps.iter().all(|s| s.rule != "trellis_mma"));
+                let ks: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                let (a, b) = if m < 32 {
+                    ("trellis_sr2_up_rot", "trellis_sr2_dn_prerot")
+                } else {
+                    ("trellis_sr2_pre_up_rot", "trellis_sr2_pre_dn")
+                };
+                assert!(ks.iter().any(|k| k.starts_with(a)));
+                assert!(ks.iter().any(|k| k.starts_with(b)));
+            }
+        }
+    }
+}
+
+fn sr2_steps(g: &Graph, m: u64, dev: &Device) -> Vec<(String, String, usize, bool)> {
+    let plan = lower(g, 0, &[(Rows, m)], dev).unwrap();
+    let mut out = Vec::new();
+    for s in &plan.steps {
+        if let Source::Fixed { text, entry } = s.kernel.source()
+            && s.rule == "trellis_shared_relu2"
+            && entry.starts_with("dtr_sr2_")
+        {
+            let (n, t) = (s.kernel.needs(), text[Backend::Cuda].into());
+            out.push((entry.into(), t, n.group_bytes, n.mxfp8_tile));
+        }
+    }
+    out
+}
+
+fn check_defs_and_needs() {
+    let (mul1, sm121) = (
+        named("trellis_k4_mul1_rot").unwrap(),
+        plat("sm_121a", 96 * 1024),
+    );
+    for dn in [false, true] {
+        let (g, p0) = (r2_graph(1024, 256, dn), Pins::all(mul1));
+        let p1 = p0.clone().site(Site::Matmul, BF16_FORM);
+        let p2 = p0.clone().activations(BF16_FORM);
+        let p3 = p2.clone().outputs(BF16_FORM);
+        for (pins, flags) in [
+            (p0, [false; 3]),
+            (p1, [true, false, false]),
+            (p2.site(Site::Matmul, F32_FORM), [true, dn, false]),
+            (p3, [true, dn, !dn]),
+        ] {
+            let d = Device::default()
+                .on(sm121.clone())
+                .pinned(pins)
+                .with_compute(Compute::Bf16);
+            let dev = d.favoring("trellis_shared_relu2");
+            for m in [1u64, 64] {
+                let s = &sr2_steps(&g, m, &dev)[0].1;
+                let got = ["SR2_RELU_BF16 1", "SR2_SQ_BF16 1", "Y_BF16 1"].map(|k| s.contains(k));
+                assert_eq!(got, flags, "dn={dn} m={m}");
+            }
+        }
+    }
+    let (g1, g2) = (r2_graph(128, 128, true), r2_graph(1024, 256, true));
+    let d121 = Device::default()
+        .on(sm121.clone())
+        .pinned(Pins::all(mul1))
+        .with_compute(Compute::Bf16);
+    let g_gb10 = r2_graph(8192, 2048, true);
+    for m in [1u64, 4, 5, 8] {
+        let p_gb10 = lower(&g_gb10, 0, &[(Rows, m)], &d121).unwrap();
+        let ks: Vec<_> = p_gb10
+            .steps
+            .iter()
+            .filter(|s| s.rule == "trellis_shared_relu2")
+            .collect();
+        assert_eq!(ks.len(), 2, "expected fused up+dn for m={m}");
+        assert_eq!(ks[0].launches()[0].args[9], tessera_lower::Arg::count(15));
+        assert_eq!(ks[1].launches()[0].args[9], tessera_lower::Arg::count(4));
+    }
+    // Exact compute declines trellis_shared_relu2 across decode & prefill.
+    let d121_ex = Device::default()
+        .on(sm121.clone())
+        .pinned(Pins::all(mul1))
+        .with_compute(Compute::Exact);
+    for m in [1u64, 64] {
+        assert!(sr2_steps(&g2, m, &d121_ex).is_empty(), "Exact m={m}");
+    }
+    // Pre-Blackwell declines MXFP8 prefill (decode still runs).
+    let d89 = Device::default()
+        .on(plat("sm_89", 48 * 1024))
+        .pinned(Pins::all(mul1))
+        .with_compute(Compute::Bf16);
+    assert!(!sr2_steps(&g2, 1, &d89).is_empty(), "sm_89 decode");
+    assert!(sr2_steps(&g2, 64, &d89).is_empty(), "sm_89 prefill");
+
+    for (g, m) in [
+        (&g1, 1u64),
+        (&g2, 1),
+        (&g2, 16),
+        (&g2, 32),
+        (&g2, 64),
+        (&g2, 200),
+        (&g2, 256),
+    ] {
+        for (e, _src, smem, nmx) in sr2_steps(g, m, &d121) {
+            let (pre, rot) = (e.starts_with("dtr_sr2_pre_"), e.ends_with('r'));
+            let pre_s = match (e.contains("_t4"), e.contains("_t16"), rot) {
+                (true, _, true) => 21_248,
+                (true, _, false) => 16_896,
+                (false, false, true) => 21_248,
+                (false, false, false) => 17_408,
+                (false, true, true) => 42_496,
+                (false, true, false) => 34_816,
+            };
+            let dec_s = if e.starts_with("dtr_sr2_dn_mul1_t1") {
+                8_192
+            } else {
+                16_416
+            };
+            let want = if pre { pre_s } else { dec_s };
+            assert_eq!((smem, nmx), (want, pre), "m={m} {e}");
+        }
+    }
+    for gpu in [plat("sm_120a", 96 * 1024), plat("sm_121a", 96 * 1024)] {
+        for dn in [false, true] {
+            for (m, bf) in [(1, false), (4, true), (32, false), (64, true), (192, true)] {
+                parity_plans(&gpu, dn, m, bf);
+            }
+        }
+    }
+}
+
+fn parity_plans(gpu: &Platform, dn: bool, m: u64, bf: bool) -> (Graph, Plan, Plan) {
+    let mul1 = named("trellis_k4_mul1_rot").unwrap();
+    let (base, mut pins) = (r2_graph(512, 256, dn), Pins::all(mul1));
+    let g = opt_bf(base.clone(), bf);
+    if bf {
+        pins = pins.activations(BF16_FORM).site(Site::Matmul, BF16_FORM);
+        pins = pins.outputs(BF16_FORM);
+    }
+    let mut dev = Device::default()
+        .on(gpu.clone())
+        .pinned(pins)
+        .with_compute(Compute::Bf16);
+    let fav = dev.clone().favoring("trellis_shared_relu2");
+    let plan = lower(&g, 0, &[(Rows, m)], &fav).unwrap();
+    assert!(plan.steps.iter().any(|s| s.rule == "trellis_shared_relu2"));
+    if m >= 32 {
+        let pre_steps: Vec<_> = plan
+            .steps
+            .iter()
+            .filter(|s| s.kernel.name().starts_with("trellis_sr2_pre_"))
+            .collect();
+        assert!(
+            !pre_steps.is_empty(),
+            "expected trellis_sr2_pre_* for m={m}"
+        );
+        for s in pre_steps {
+            assert!(
+                s.kernel.needs().mxfp8_tile,
+                "prefill kernel {} must require mxfp8_tile",
+                s.kernel.name()
+            );
+        }
+    }
+    let uplan = loop {
+        let p = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        let hit: Vec<_> = p
+            .steps
+            .iter()
+            .filter(|s| s.kernel.name().starts_with("trellis_sr2_"))
+            .map(|s| s.kernel.name().to_string())
+            .collect();
+        if hit.is_empty() {
+            break p;
+        }
+        for name in hit {
+            dev = dev.clone().without(&name);
+        }
+    };
+    assert!(uplan.steps.iter().all(|s| s.rule != "trellis_shared_relu2"));
+    if m >= 32 {
+        assert!(
+            uplan
+                .steps
+                .iter()
+                .any(|s| s.kernel.name().starts_with("trellis_prep")),
+            "baseline for m={m} must keep trellis_prep (got {:?})",
+            uplan
+                .steps
+                .iter()
+                .map(|s| s.kernel.name())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            uplan
+                .steps
+                .iter()
+                .any(|s| s.kernel.name().starts_with("trellis_turned_pf")),
+            "baseline for m={m} must use trellis_turned_pf (got {:?})",
+            uplan
+                .steps
+                .iter()
+                .map(|s| s.kernel.name())
+                .collect::<Vec<_>>()
+        );
+    }
+    (base, plan, uplan)
+}
+
+fn make_mul1(k: usize, n: usize, side: u32, rng: &mut Noise) -> (Vec<u8>, Tensor) {
+    let form = named("trellis_k4_mul1_rot").unwrap();
+    let codes: Vec<_> = (0..n * k / 2).map(|_| rng.word() as u8).collect();
+    let mut b = trellis::packed(k, n, side, &codes);
+    b.extend((0..k + n).flat_map(|i| F16::from(0.75 + (i % 7) as f32 / 8.0).0.to_le_bytes()));
+    (b.clone(), Tensor::f32(vec![n, k], form.unpack_all(&b)))
+}
+
+fn cuda_runner() -> Option<(tessera_lower::Settings, Platform)> {
+    let set = (picked() == Some(Backend::Cuda))
+        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
+        .flatten()?;
+    let gpu = open(
+        lower(
+            &linear(&[Dim::bounded(Rows, 256)], 64, 64),
+            0,
+            &[(Rows, 1)],
+            &Device::guess(&set),
+        )
+        .unwrap(),
+        &set,
+    )
+    .unwrap()
+    .platform();
+    Some((set, gpu))
+}
+
+fn has_mx8(gpu: &Platform) -> bool {
+    gpu.mxfp8_tile().is_some()
+}
+
+fn check_cuda_parity(dn: bool, cases: &[(u64, bool)]) {
+    let Some((set, gpu)) = cuda_runner() else {
+        return;
+    };
+    let (mul1, mut rng) = (named("trellis_k4_mul1_rot").unwrap(), Noise(0x5A2E_1024));
+    for &(m, bf) in cases {
+        if m >= 32 && !has_mx8(&gpu) {
+            continue;
+        }
+        let (base, plan, uplan) = parity_plans(&gpu, dn, m, bf);
+        let (b0, w0) = make_mul1(512, 256, 0, &mut rng);
+        let (mut ws, mut pk) = (vec![w0], vec![(0u32, Weight::Packed(mul1, b0))]);
+        if dn {
+            let (b1, w1) = make_mul1(256, 512, 2, &mut rng);
+            ws.push(w1);
+            pk.push((1, Weight::Packed(mul1, b1)));
+        }
+        let (xr, xg) = x_pair(m as usize, 512, bf, &mut rng);
+        let ry = run(&base, &ws, 0, &[xr]).unwrap().remove(0);
+        let eval = |p| {
+            let mut r = open(p, &set).unwrap();
+            for (i, w) in &pk {
+                r.load_weight(*i, w).unwrap();
+            }
+            r.run(&[xg.view()]).unwrap().remove(0)
+        };
+        let (got, unf) = (eval(plan), eval(uplan));
+        let (gf, uf) = (got.floats().unwrap(), unf.floats().unwrap());
+        assert!(
+            gf.iter().all(|v| v.is_finite()),
+            "{dn} {m} {bf}: non-finite"
+        );
+        let (cu, cr) = (cosine_f32(gf, uf), cosine_f32(gf, ry.floats().unwrap()));
+        let (u_min, r_min) = if m >= 32 {
+            (0.995, 0.995)
+        } else {
+            (0.9999, 0.999)
+        };
+        assert!(cu >= u_min && cr >= r_min, "{dn} {m} {bf}: cu={cu} cr={cr}");
+    }
+}
+
+fn check_cuda_range(dn: bool, scale: f32) {
+    let Some((set, gpu)) = cuda_runner() else {
+        return;
+    };
+    let (mul1, mut rng) = (named("trellis_k4_mul1_rot").unwrap(), Noise(0x7A2E_9001));
+    let (b0, w0) = make_mul1(512, 256, 0, &mut rng);
+    let (mut ws, mut pk) = (vec![w0], vec![(0u32, Weight::Packed(mul1, b0))]);
+    if dn {
+        let (b1, w1) = make_mul1(256, 512, 2, &mut rng);
+        ws.push(w1);
+        pk.push((1, Weight::Packed(mul1, b1)));
+    }
+    // Exercises FP16 overflow (large) and underflow (tiny) scaling.
+    for (m, bf) in [(1u64, false), (1, true), (16, true), (64, true)] {
+        if m >= 32 && !has_mx8(&gpu) {
+            continue;
+        }
+        let (base, plan, _uplan) = parity_plans(&gpu, dn, m, bf);
+        let elems = m as usize * 512;
+        let x_vals: Vec<f32> = (0..elems)
+            .map(|i| scale * (1.0 + 0.125 * ((i % 5) as f32 - 2.0)))
+            .collect();
+        let (xr, xg) = if bf {
+            let b: Vec<Bf16> = x_vals.iter().map(|&v| Bf16::from(v)).collect();
+            let rf: Vec<f32> = b.iter().map(|v| f32::from(*v)).collect();
+            let raw: Vec<u8> = b.iter().flat_map(|v| v.0.to_le_bytes()).collect();
+            (
+                Tensor::f32(vec![m as usize, 512], rf),
+                Tensor::from_bytes(vec![m as usize, 512], DType::Bf16, &raw),
+            )
+        } else {
+            (
+                Tensor::f32(vec![m as usize, 512], x_vals.clone()),
+                Tensor::f32(vec![m as usize, 512], x_vals),
+            )
+        };
+        let ry = run(&base, &ws, 0, &[xr]).unwrap().remove(0);
+        let mut r = open(plan, &set).unwrap();
+        for (i, w) in &pk {
+            r.load_weight(*i, w).unwrap();
+        }
+        let got = r.run(&[xg.view()]).unwrap().remove(0);
+        let (gf, rf) = (got.floats().unwrap(), ry.floats().unwrap());
+        assert!(
+            gf.iter().all(|v| v.is_finite()),
+            "range({scale:e}) dn={dn} m={m} bf={bf}: non-finite"
+        );
+        let g_max = gf.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let r_max = rf.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        assert!(
+            g_max > 0.0 && r_max > 0.0,
+            "range({scale:e}) dn={dn} m={m}: collapsed to zero"
+        );
+        let ratio = g_max / r_max;
+        let tol = if m >= 32 { 0.15 } else { 0.05 };
+        assert!(
+            (ratio - 1.0).abs() < tol,
+            "range({scale:e}) dn={dn} m={m}: max ratio={ratio}"
+        );
+        let cr = cosine_f32(gf, rf);
+        let r_min = if m >= 32 { 0.99 } else { 0.999 };
+        assert!(cr >= r_min, "range({scale:e}) dn={dn} m={m}: cr={cr}");
+    }
+}
+
+#[test]
+fn source_entries() {
+    let src = include_str!("../src/shared_relu2.cu");
+    let want = "SR2_DEC_PAIR(dtr_sr2_up_mul1_t1, SR2_DEC_PAIR(dtr_sr2_r2_mul1_t1, \
+                SR2_DEC_PAIR(dtr_sr2_dn_mul1_t1, SR2_PRE_SET(dtr_sr2_pre_mul1_t4, \
+                SR2_PRE_SET(dtr_sr2_pre_mul1_t8, SR2_PRE_SET(dtr_sr2_pre_mul1_t16,";
+    for sym in want.split_whitespace() {
+        assert!(src.contains(sym), "missing {sym}");
+    }
+}
+
+#[test]
+fn ergo_shared_matches() {
+    check_ergo(512, 512, 512, &[1, 4, 56, 256], &[false, true]);
+    check_ergo(8192, 8192, 2048, &[1, 4, 56, 64, 192, 2048], &[true]);
+}
+
+#[test]
+fn defs_and_needs() {
+    check_defs_and_needs();
+}
+
+#[test]
+fn cuda_up_decode_parity() {
+    check_cuda_parity(false, &[(1, false), (4, true)]);
+}
+
+#[test]
+fn cuda_up_mx8_parity() {
+    check_cuda_parity(false, &[(64, false), (192, true)]);
+}
+
+#[test]
+fn cuda_fuse_decode_parity() {
+    check_cuda_parity(true, &[(1, false), (4, true)]);
+}
+
+#[test]
+fn cuda_fuse_mx8_parity() {
+    check_cuda_parity(true, &[(32, false), (64, true)]);
+}
+
+#[test]
+fn cuda_large_range_up() {
+    check_cuda_range(false, 8192.0);
+}
+
+#[test]
+fn cuda_large_range_fuse() {
+    check_cuda_range(true, 8192.0);
+}
+
+#[test]
+fn cuda_small_range_up() {
+    check_cuda_range(false, 2.0f32.powi(-32));
+}
+
+#[test]
+fn cuda_small_range_fuse() {
+    check_cuda_range(true, 2.0f32.powi(-32));
+}

@@ -176,14 +176,14 @@ fn cred_launches(r: &TrellisRedEpi, step: &Step) -> Vec<Launch> {
     shared,
     unproven,
 )]
-pub(crate) struct TrellisPrep {
-    pub(crate) m: usize,
-    pub(crate) k: usize,
-    pub(crate) min_blocks: Option<u32>,
-    pub(crate) turned: bool,
-    pub(crate) mx8: bool,
-    pub(crate) x_bf16: bool,
-    pub(crate) rocm: RocmSource,
+pub struct TrellisPrep {
+    pub m: usize,
+    pub k: usize,
+    pub min_blocks: Option<u32>,
+    pub turned: bool,
+    pub mx8: bool,
+    pub x_bf16: bool,
+    pub rocm: RocmSource,
 }
 
 fn prep_accepts(p: &TrellisPrep, input: usize, form: &dyn Stored) -> bool {

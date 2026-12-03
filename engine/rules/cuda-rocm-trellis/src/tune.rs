@@ -70,18 +70,22 @@ tessera_lower::knob_table! {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum DtrTune<'a> {
+enum DtrTuneInner<'a> {
     Mma(MmaTune<'a>),
     Turned(TurnedTune<'a>),
 }
 
+/// Dense trellis tuning knobs.
+#[derive(Clone, Copy)]
+pub struct DtrTune<'a>(DtrTuneInner<'a>);
+
 macro_rules! dtr_methods {
     ($($name:ident -> $ret:ty;)*) => {
         impl<'a> DtrTune<'a> {
-            $(pub(crate) fn $name(self) -> $ret {
-                match self {
-                    Self::Mma(t) => t.$name(),
-                    Self::Turned(t) => t.$name(),
+            $(pub fn $name(self) -> $ret {
+                match self.0 {
+                    DtrTuneInner::Mma(t) => t.$name(),
+                    DtrTuneInner::Turned(t) => t.$name(),
                 }
             })*
         }
@@ -89,13 +93,18 @@ macro_rules! dtr_methods {
 }
 
 impl<'a> DtrTune<'a> {
-    pub(crate) fn of(knobs: &'a Knobs, rule: &str) -> Self {
+    pub fn of(knobs: &'a Knobs, rule: &str) -> Self {
         if rule == "trellis_turned" {
-            Self::Turned(TurnedTune::of(knobs))
+            Self(DtrTuneInner::Turned(TurnedTune::of(knobs)))
         } else {
-            Self::Mma(MmaTune::of(knobs))
+            Self(DtrTuneInner::Mma(MmaTune::of(knobs)))
         }
     }
+}
+
+/// Prefill split-K override from `trellis_pre_sk` knobs.
+pub fn pre_sk_splits(knobs: &Knobs) -> Option<usize> {
+    PreSkTune::of(knobs).splits()
 }
 
 dtr_methods! {
