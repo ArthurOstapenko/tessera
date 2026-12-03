@@ -297,7 +297,7 @@ TESSERA_FN void one_add_norm_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p,
 // Stages scatter pieces to send0 and publishes RS work.
 template <Wire W>
 TESSERA_FN void stage_scatter(ctl* c, u32* blocks, u64* state, u8* send0, const float* src,
-                              u64 seq0, u64 slice, u64 slice_chunks, u32 v_per_chunk, u32 nr,
+                              u64 seq0, u64 slice, u64 slice_chunks, u32 src_v_stride, u32 nr,
                               bool single_piece) {
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
@@ -313,7 +313,7 @@ TESSERA_FN void stage_scatter(ctl* c, u32* blocks, u64* state, u8* send0, const 
             u32 b_lo = u32(p_lo << 6);
             u32 b_hi = u32(p_hi << 6);
             for (u32 r = 0u; r < nr; r++) {
-                const float4* src_r = reinterpret_cast<const float4*>(src) + u64(r) * v_per_chunk;
+                const float4* src_r = reinterpret_cast<const float4*>(src) + u64(r) * src_v_stride;
                 u8* send_r = send0 + u64(r) * slice;
                 for (u32 j = b_lo + tid; j < b_hi; j += stride) {
                     const float4* sp = src_r + (u64(j) << 2);
@@ -330,10 +330,10 @@ TESSERA_FN void stage_scatter(ctl* c, u32* blocks, u64* state, u8* send0, const 
             for (u32 q = tid; q < total; q += stride) {
                 u32 r = q / v_cnt;
                 u32 j = v_lo + (q - r * v_cnt);
-                u32 idx = r * v_per_chunk + j;
+                u64 idx = u64(r) * src_v_stride + j;
                 if constexpr (W == Wire::Bf16) {
-                    float4 a = reinterpret_cast<const float4*>(src)[idx * 2];
-                    float4 b = reinterpret_cast<const float4*>(src)[idx * 2 + 1];
+                    float4 a = reinterpret_cast<const float4*>(src)[idx * 2ull];
+                    float4 b = reinterpret_cast<const float4*>(src)[idx * 2ull + 1ull];
                     *reinterpret_cast<uint4*>(send0 + u64(r) * slice + u64(j) * 16ull) =
                         pack_bf16x8(a, b);
                 } else {
@@ -412,8 +412,8 @@ TESSERA_FN bool unpack_gather(ctl* c, const u64* flag, u64* state, const u8* sen
 // Pipelined reduce-scatter, optionally followed by all-gather.
 template <Wire W, bool GATHER>
 TESSERA_FN void scatter_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state,
-                             u32* blocks, u64 from_p, u64 to_p, u32 n, u32 me, u32 nr, u32 lanes,
-                             u64 timeout) {
+                             u32* blocks, u64 from_p, u64 to_p, u32 part_stride, u32 chunk,
+                             u32 me, u32 nr, u32 lanes, u64 timeout) {
     if (prim::leader()) prim::timing_begin(timing_of(state));
     u64 seq0 = state[ST_SEQ] + 1ull;
     u64 seq1 = seq0 + 1ull;
@@ -426,15 +426,15 @@ TESSERA_FN void scatter_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64*
     ctl* c = reinterpret_cast<ctl*>(ctl_p);
     const float* src = reinterpret_cast<const float*>(from_p);
     float* dst = reinterpret_cast<float*>(to_p);
-    u32 chunk = n / nr;
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
     u64 slice_chunks = u64(chunk >> 10);
     u64 slice = (W == Wire::Fp8) ? (slice_chunks * FP8_CHUNK_BYTES)
                                  : (u64(chunk) * (W == Wire::Bf16 ? 2ull : 4ull));
+    u32 src_v_stride = (W == Wire::Bf16) ? (part_stride >> 3) : (part_stride >> 2);
     u32 v_per_chunk = (W == Wire::Bf16) ? (chunk >> 3) : (chunk >> 2);
     bool single_piece = !GATHER && slice <= ONE_PIECE_SLICE;
-    stage_scatter<W>(c, blocks, state, send0, src, seq0, slice, slice_chunks, v_per_chunk, nr,
+    stage_scatter<W>(c, blocks, state, send0, src, seq0, slice, slice_chunks, src_v_stride, nr,
                      single_piece);
 
     const u8* own_rs = send0 + u64(me) * slice;
@@ -661,15 +661,17 @@ TESSERA_FN void gather_rows_one_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl
 template <Wire W>
 TESSERA_FN void two_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state, u32* blocks,
                          u64 from_p, u64 to_p, u32 n, u32 me, u32 nr, u32 lanes, u64 timeout) {
-    scatter_body<W, true>(send_p, recv_p, flag_p, ctl_p, state, blocks, from_p, to_p, n, me, nr,
-                          lanes, timeout);
+    u32 chunk = n / nr;
+    scatter_body<W, true>(send_p, recv_p, flag_p, ctl_p, state, blocks, from_p, to_p, chunk, chunk,
+                          me, nr, lanes, timeout);
 }
 
 template <Wire W>
 TESSERA_FN void rs_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state, u32* blocks,
-                        u64 from_p, u64 to_p, u32 n, u32 me, u32 nr, u32 lanes, u64 timeout) {
-    scatter_body<W, false>(send_p, recv_p, flag_p, ctl_p, state, blocks, from_p, to_p, n, me, nr,
-                           lanes, timeout);
+                        u64 from_p, u64 to_p, u32 part_stride, u32 n, u32 me, u32 nr, u32 lanes,
+                        u64 timeout) {
+    scatter_body<W, false>(send_p, recv_p, flag_p, ctl_p, state, blocks, from_p, to_p, part_stride,
+                           n, me, nr, lanes, timeout);
 }
 
 }  // namespace arx
@@ -709,9 +711,6 @@ ARX_NORM_DEF(tessera_arx_one_norm_fp8, Fp8)
 ARX_DEF(tessera_arx_two_bf16, two_body, Bf16)
 ARX_DEF(tessera_arx_two_f32, two_body, F32)
 ARX_DEF(tessera_arx_two_fp8, two_body, Fp8)
-ARX_DEF(tessera_arx_rs_bf16, rs_body, Bf16)
-ARX_DEF(tessera_arx_rs_f32, rs_body, F32)
-ARX_DEF(tessera_arx_rs_fp8, rs_body, Fp8)
 
 #define ARX_GR_DEF(NAME, BODY, WIRE)                                                            \
     extern "C" __global__ ARX_BOUNDS void NAME(                                                 \
@@ -721,6 +720,9 @@ ARX_DEF(tessera_arx_rs_fp8, rs_body, Fp8)
                                    part_stride, n, me, nr, lanes, timeout);                     \
     }
 
+ARX_GR_DEF(tessera_arx_rs_bf16, rs_body, Bf16)
+ARX_GR_DEF(tessera_arx_rs_f32, rs_body, F32)
+ARX_GR_DEF(tessera_arx_rs_fp8, rs_body, Fp8)
 ARX_GR_DEF(tessera_arx_gr_bf16, gather_rows_body, Bf16)
 ARX_GR_DEF(tessera_arx_gr_f32, gather_rows_body, F32)
 ARX_GR_DEF(tessera_arx_gr_fp8, gather_rows_body, Fp8)

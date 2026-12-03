@@ -1,4 +1,5 @@
-use super::{KERNEL, SELF_COPY, WIRE};
+use super::{KERNEL, SELF_COPY, WIRE, pipe_align, send_fit};
+use tessera_mem::DType;
 
 #[test]
 fn arx_kernel_flattens() {
@@ -20,7 +21,14 @@ fn arx_kernel_flattens() {
             && text.contains("copy_self_rows")
             && text.contains("ranges_disjoint")
             && text.contains("tessera_arx_one_norm_fp8")
+            && text.contains("ARX_GR_DEF(tessera_arx_rs_fp8")
     );
+    for wire in [DType::F32, DType::Bf16, DType::Fp8] {
+        let align = pipe_align(wire);
+        let max_part = ((send_fit(wire, 4) / 4) / align) * align;
+        assert!(max_part > 0 && max_part.is_multiple_of(align));
+        assert!(max_part * 4 <= send_fit(wire, 4));
+    }
     let disjoint =
         |a: u64, al: u64, b: u64, bl: u64| (a <= b && al <= b - a) || (b <= a && bl <= a - b);
     // Adjacent ranges and disjoint buffers.

@@ -394,20 +394,31 @@ where
         if !fits {
             return Ok(false);
         }
-        if total > send_fit(wire, ranks) {
-            return Ok(false);
-        }
-        let Ok(n) = u32::try_from(total) else {
+        let Ok(part_stride) = u32::try_from(len) else {
             return Ok(false);
         };
-        let mut args = self.base_args();
-        args.u64(from).u64(to).u32(n);
-        self.finish_args(&mut args);
-        let grid = self.grid(n.div_ceil(pipe_step(wire)), self.max_grid_cap);
-        let kernel = &self.rs[slot(wire)];
-        self.ctx.programmatic(false);
-        self.ctx
-            .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+        let max_part = ((send_fit(wire, ranks) / ranks) / part_align) * part_align;
+        if max_part == 0 {
+            return Ok(false);
+        }
+        let mut off = 0usize;
+        while off < len {
+            let step = (len - off).min(max_part);
+            let off4 = (off * 4) as u64;
+            let mut args = self.base_args();
+            args.u64(from + off4)
+                .u64(to + off4)
+                .u32(part_stride)
+                .u32(step as u32);
+            self.finish_args(&mut args);
+            let elems = (step * ranks) as u32;
+            let grid = self.grid(elems.div_ceil(pipe_step(wire)), self.max_grid_cap);
+            let kernel = &self.rs[slot(wire)];
+            self.ctx.programmatic(false);
+            self.ctx
+                .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+            off += step;
+        }
         Ok(true)
     }
 
