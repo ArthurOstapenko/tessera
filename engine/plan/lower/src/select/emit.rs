@@ -266,13 +266,7 @@ impl<'a> Emit<'a> {
                 let (all_buf, kept_form) = match &node.term {
                     crate::Term::Op(tessera_graph::Op::GroupIndex(_)) => {
                         let sh = tree.fixed_kept(index).ok_or(Unsupported::KeptRows)?;
-                        let qf = tree.node(node.args[0]).form;
-                        let kf = if qf.name() == "bf16" {
-                            form::BF16_FORM
-                        } else {
-                            form::F32_FORM
-                        };
-                        (sh, kf)
+                        (sh, tree.group_cache_form(node.args[0]))
                     }
                     _ => (node.shape.clone(), node.form),
                 };
@@ -292,25 +286,17 @@ impl<'a> Emit<'a> {
                     context
                 };
                 let alloc = split.is_none().then_some(tree.kept_alloc_rows).flatten();
-                let (rows, pool_pages) = match (layout.page(), cap, alloc) {
-                    (Some(page), Some(cap), alloc) => {
-                        let max_pages = cap.max(min_rows).div_ceil(page);
-                        let pages = match alloc {
-                            Some(a) => a.max(page).div_ceil(page).min(max_pages),
-                            None => max_pages,
+                let (rows, pool_pages) = match layout.page() {
+                    Some(page) => {
+                        let max_pages = match cap {
+                            Some(cap) => cap.max(min_rows).div_ceil(page),
+                            None => layout.rows(all[0], context) / page,
                         };
+                        let pages =
+                            alloc.map_or(max_pages, |a| a.max(page).div_ceil(page).min(max_pages));
                         (pages * page, pages)
                     }
-                    (Some(page), None, alloc) => {
-                        let max_rows = layout.rows(all[0], context);
-                        let max_pages = max_rows / page;
-                        let pages = match alloc {
-                            Some(a) => a.max(page).div_ceil(page).min(max_pages),
-                            None => max_pages,
-                        };
-                        (pages * page, pages)
-                    }
-                    (None, _, _) => (layout.rows(all[0], context), 0),
+                    None => (layout.rows(all[0], context), 0),
                 };
                 let room = rows * width;
                 let entries = kept::entries(layout, all[0], context);

@@ -36,6 +36,30 @@ fn gi_source(entry: &'static str) -> Source {
     }
 }
 
+fn g_fmt_of(form: &dyn Stored) -> u8 {
+    match form.name() {
+        "fp8" => 2,
+        "bf16" => 1,
+        _ => 0,
+    }
+}
+
+fn g_match(fmt: u8, form: &dyn Stored) -> bool {
+    match fmt {
+        2 => form.name() == "fp8",
+        1 => form.name() == "bf16",
+        _ => form.name() == "f32",
+    }
+}
+
+fn g_bytes(fmt: u8) -> usize {
+    match fmt {
+        2 => 1,
+        1 => 2,
+        _ => 4,
+    }
+}
+
 /// CUDA pooling launch updating per-slot raw state and group cache.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -50,7 +74,7 @@ fn gi_source(entry: &'static str) -> Source {
     launches = gpool_launches,
     commit = gpool_commit,
     load = gpool_load,
-    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.max_groups, self.ratio, self.dim, self.rope, self.keeping as u8), (self.kept.name(), self.kv_bf16, self.kg_bf16, self.ape_bf16, self.kn_bf16, self.g_bf16))),
+    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.max_groups, self.ratio, self.dim, self.rope, self.keeping as u8), (self.kept.name(), self.kv_bf16, self.kg_bf16, self.ape_bf16, self.kn_bf16, self.g_fmt))),
     unproven,
 )]
 struct FastGroupPool {
@@ -69,7 +93,7 @@ struct FastGroupPool {
     kg_bf16: bool,
     ape_bf16: bool,
     kn_bf16: bool,
-    g_bf16: bool,
+    g_fmt: u8,
 }
 
 fn gpool_needs() -> Needs {
@@ -91,7 +115,7 @@ fn gpool_accepts(k: &FastGroupPool, input: usize, form: &dyn Stored) -> bool {
         2 => io_match(k.ape_bf16, form),
         3 => io_match(k.kn_bf16, form),
         4 | 5 => form.name() == "u32",
-        6 => io_match(k.g_bf16, form),
+        6 => g_match(k.g_fmt, form),
         7 => form.name() == "f32",
         _ => false,
     }
@@ -110,8 +134,7 @@ fn gpool_load(k: &FastGroupPool, _: usize) -> Option<Load> {
         k.rows.most().max(1) as f64
     };
     let raw = (k.seqs.max(1) * k.rows.most().max(1) * k.ratio * 2 * k.dim * 4) as f64;
-    let g_bytes = if k.g_bf16 { 2.0 } else { 4.0 };
-    let group_rows = (k.rows.most().div_ceil(k.ratio.max(1)) * k.dim) as f64 * g_bytes;
+    let group_rows = (k.rows.most().div_ceil(k.ratio.max(1)) * k.dim * g_bytes(k.g_fmt)) as f64;
     Some(Load {
         threads,
         group: THREADS,
@@ -159,7 +182,7 @@ fn gpool_launches(k: &FastGroupPool, step: &Step) -> Vec<Launch> {
             Arg::count(usize::from(k.kg_bf16)),
             Arg::count(usize::from(k.ape_bf16)),
             Arg::count(usize::from(k.kn_bf16)),
-            Arg::count(usize::from(k.g_bf16)),
+            Arg::count(usize::from(k.g_fmt)),
             Arg::value(&k.eps),
             Arg::value(&k.theta),
         ]
@@ -208,7 +231,7 @@ fn gpool_launches(k: &FastGroupPool, step: &Step) -> Vec<Launch> {
     source = gi_source("tessera_group_batch"),
     launches = gbatch_launches,
     load = gbatch_load,
-    load_key = tessera_lower::load_key(((self.rows, self.max_groups, self.context, self.ratio, self.heads, self.dim, self.tile_groups), (self.group_topk, self.cand_topk, self.kept.name(), self.q_bf16, self.hw_bf16, self.g_bf16, self.tc))),
+    load_key = tessera_lower::load_key(((self.rows, self.max_groups, self.context, self.ratio, self.heads, self.dim, self.tile_groups), (self.group_topk, self.cand_topk, self.kept.name(), self.q_bf16, self.hw_bf16, self.g_fmt, self.tc))),
     unproven,
 )]
 struct FastGroupBatch {
@@ -225,7 +248,7 @@ struct FastGroupBatch {
     kept: &'static dyn Layout,
     q_bf16: bool,
     hw_bf16: bool,
-    g_bf16: bool,
+    g_fmt: u8,
     tc: bool,
 }
 
@@ -244,7 +267,7 @@ fn gbatch_accepts(k: &FastGroupBatch, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => io_match(k.q_bf16, form),
         1 => io_match(k.hw_bf16, form),
-        2 => io_match(k.g_bf16, form),
+        2 => g_match(k.g_fmt, form),
         3 | 4 => form.name() == "u32",
         5 => form.name() == "f32",
         _ => false,
@@ -259,7 +282,7 @@ fn gbatch_load(k: &FastGroupBatch, _: usize) -> Option<Load> {
     };
     let by = if k.tc { k.rows.div_ceil(8) } else { k.rows };
     let group = if k.tc { 256 } else { 128 };
-    let bytes = (by * k.max_groups * k.dim * if k.g_bf16 { 2 } else { 4 }) as f64;
+    let bytes = (by * k.max_groups * k.dim * g_bytes(k.g_fmt)) as f64;
     Some(Load {
         threads: bx.max(1) * by.max(1) * group,
         group,
@@ -313,7 +336,7 @@ fn gbatch_launches(k: &FastGroupBatch, step: &Step) -> Vec<Launch> {
                 Arg::count(pshift),
                 Arg::count(usize::from(k.q_bf16)),
                 Arg::count(usize::from(k.hw_bf16)),
-                Arg::count(usize::from(k.g_bf16)),
+                Arg::count(usize::from(k.g_fmt)),
             ]
         };
         out.push(Launch {
@@ -361,7 +384,7 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let kg_bf16 = tree.node(kg).form.name() == "bf16";
     let ape_bf16 = tree.node(ape).form.name() == "bf16";
     let kn_bf16 = tree.node(kn).form.name() == "bf16";
-    let g_bf16 = q_bf16;
+    let g_fmt = g_fmt_of(tree.group_cache_form(q));
     let tc = site.heads > 0
         && site.heads.is_multiple_of(16)
         && site.dim == 128
@@ -399,7 +422,7 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         kg_bf16,
         ape_bf16,
         kn_bf16,
-        g_bf16,
+        g_fmt,
     };
     let d0 = Draft::new(
         pool,
@@ -429,7 +452,7 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         kept,
         q_bf16,
         hw_bf16,
-        g_bf16,
+        g_fmt,
         tc,
     };
     let d1 = Draft::new(

@@ -2,7 +2,7 @@
 
 use tessera_codegen::kept::{self, Layout};
 use tessera_codegen::prelude::*;
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::{
     Arg, Draft, Extent, Keeping, Kernel, KernelRef, Launch, Load, Ops, Read, Shape, Source, Step,
     T, Tree, ZoneKind, sites, small,
@@ -68,56 +68,67 @@ fn pool_groups<const RAGGED: bool>(
         if fire {
             let s = if RAGGED { idx } else { idx / max_groups };
             let mut sq = 0.0f32;
-            for d in 0..dim {
-                let mut mg = -1.0e38f32;
-                for k in 0..ratio {
-                    let v = if RAGGED {
-                        raw_out[raw_slot + (k * 2 * dim + dim + d) as u64]
+            let mut inv = 1.0f32;
+            let passes = if eps >= 0.0f32 { 2u32 } else { 1u32 };
+            let gpos = (g * ratio) as f32;
+            for pass in 0..passes {
+                let write = pass + 1 == passes;
+                let mut prev = 0.0f32;
+                for d in 0..dim {
+                    let mut mg = -1.0e38f32;
+                    for k in 0..ratio {
+                        let v = if RAGGED {
+                            raw_out[raw_slot + (k * 2 * dim + dim + d) as u64]
+                        } else {
+                            kg[(s * rows + g * ratio + k) as u64 * dim as u64 + d as u64]
+                        } + ape[(k * dim + d) as u64];
+                        if v > mg {
+                            mg = v;
+                        }
+                    }
+                    let mut sum_e = 0.0f32;
+                    let mut acc = 0.0f32;
+                    for k in 0..ratio {
+                        let gk = if RAGGED {
+                            raw_out[raw_slot + (k * 2 * dim + dim + d) as u64]
+                        } else {
+                            kg[(s * rows + g * ratio + k) as u64 * dim as u64 + d as u64]
+                        };
+                        let vk = if RAGGED {
+                            raw_out[raw_slot + (k * 2 * dim + d) as u64]
+                        } else {
+                            kv[(s * rows + g * ratio + k) as u64 * dim as u64 + d as u64]
+                        };
+                        let e = exp(gk + ape[(k * dim + d) as u64] - mg);
+                        sum_e += e;
+                        acc += e * vk;
+                    }
+                    let pooled = acc / sum_e;
+                    if !write {
+                        sq += pooled * pooled;
                     } else {
-                        kg[(s * rows + g * ratio + k) as u64 * dim as u64 + d as u64]
-                    } + ape[(k * dim + d) as u64];
-                    if v > mg {
-                        mg = v;
+                        let val = if eps >= 0.0f32 {
+                            pooled * inv * kn[d as u64]
+                        } else {
+                            pooled
+                        };
+                        if d < start {
+                            grp[dst + d as u64] = val;
+                        } else if (d - start) % 2 == 0 {
+                            prev = val;
+                        } else {
+                            let pr = (d - start) / 2;
+                            let ang = gpos * pow(theta, -((2 * pr) as f32) / rope as f32);
+                            let c = cos(ang);
+                            let sn = sin(ang);
+                            grp[dst + (d - 1) as u64] = prev * c - val * sn;
+                            grp[dst + d as u64] = val * c + prev * sn;
+                        }
                     }
                 }
-                let mut sum_e = 0.0f32;
-                let mut acc = 0.0f32;
-                for k in 0..ratio {
-                    let gk = if RAGGED {
-                        raw_out[raw_slot + (k * 2 * dim + dim + d) as u64]
-                    } else {
-                        kg[(s * rows + g * ratio + k) as u64 * dim as u64 + d as u64]
-                    };
-                    let vk = if RAGGED {
-                        raw_out[raw_slot + (k * 2 * dim + d) as u64]
-                    } else {
-                        kv[(s * rows + g * ratio + k) as u64 * dim as u64 + d as u64]
-                    };
-                    let e = exp(gk + ape[(k * dim + d) as u64] - mg);
-                    sum_e += e;
-                    acc += e * vk;
+                if !write {
+                    inv = rsqrt(sq / dim as f32 + eps);
                 }
-                let pooled = acc / sum_e;
-                grp[dst + d as u64] = pooled;
-                sq += pooled * pooled;
-            }
-            if eps >= 0.0f32 {
-                let inv = rsqrt(sq / dim as f32 + eps);
-                for d in 0..dim {
-                    grp[dst + d as u64] = grp[dst + d as u64] * inv * kn[d as u64];
-                }
-            }
-            let gpos = (g * ratio) as f32;
-            for pr in 0..(rope / 2) {
-                let i0 = start + 2 * pr;
-                let i1 = i0 + 1;
-                let x0 = grp[dst + i0 as u64];
-                let x1 = grp[dst + i1 as u64];
-                let ang = gpos * pow(theta, -((2 * pr) as f32) / rope as f32);
-                let c = cos(ang);
-                let sn = sin(ang);
-                grp[dst + i0 as u64] = x0 * c - x1 * sn;
-                grp[dst + i1 as u64] = x1 * c + x0 * sn;
             }
         }
     }
@@ -568,12 +579,7 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (ragged, context, kept, g_form) = match site.state {
         Some(([_, gk], _)) => {
             let (_, kept, context) = tree.kept_layout(gk)?;
-            let g_form = if zone == ZoneKind::Gpu && tree.node(q).form.name() == "bf16" {
-                BF16_FORM
-            } else {
-                F32_FORM
-            };
-            (true, context, kept, g_form)
+            (true, context, kept, tree.group_cache_form(q))
         }
         None => (false, site.context, kept::DENSE, F32_FORM),
     };

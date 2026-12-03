@@ -489,6 +489,16 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// Storage form for `GroupIndex`'s compressed group cache.
+    pub fn group_cache_form(&self, q: T) -> &'static dyn Load {
+        match self.kept_form.name() {
+            "fp8" | "int4" => crate::form::FP8_FORM,
+            "bf16" => crate::form::BF16_FORM,
+            _ if self.node(q).form.name() == "bf16" => crate::form::BF16_FORM,
+            _ => F32_FORM,
+        }
+    }
+
     /// True if kept `index` feeds only picked attention.
     pub fn is_sparse_kept(&self, index: u32) -> bool {
         self.sparse_kept

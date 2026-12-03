@@ -188,3 +188,17 @@ fn fallback_costs_groups() {
         "more groups must cost more: {costs:?}"
     );
 }
+
+/// Compact KV stores compressed group cache in FP8 or BF16.
+#[test]
+fn group_cache_forms() {
+    let g = index_graph(4, 8192);
+    let f32_dev = portable();
+    let mut bf16_dev = portable();
+    bf16_dev.pins = bf16_dev.pins.kept(tessera_lower::form::BF16_FORM);
+    let mut fp8_dev = portable();
+    fp8_dev.pins = fp8_dev.pins.kept(tessera_lower::form::FP8_FORM);
+    assert_eq!(plan(&g, 16, 8192, &f32_dev).kept[1].1.form.name(), "f32");
+    assert_eq!(plan(&g, 16, 8192, &bf16_dev).kept[1].1.form.name(), "bf16");
+    assert_eq!(plan(&g, 16, 8192, &fp8_dev).kept[1].1.form.name(), "fp8");
+}

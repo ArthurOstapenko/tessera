@@ -12,7 +12,7 @@ use tessera_graph::{
     TensorType,
 };
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, Pins};
+use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, Pins};
 use tessera_lower::{Device, Limits, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -200,15 +200,39 @@ fn tc_heads32_launch() {
 
 #[test]
 fn group_index_cuda_parity() {
-    check_group_index_parity(HEADS);
+    check_group_index_parity(HEADS, BF16_FORM, 0.99);
 }
 
 #[test]
 fn tc_heads32_parity() {
-    check_group_index_parity(32);
+    check_group_index_parity(32, BF16_FORM, 0.99);
 }
 
-fn check_group_index_parity(heads: u64) {
+#[test]
+fn fp8_cuda_parity() {
+    check_group_index_parity(HEADS, FP8_FORM, 0.95);
+}
+
+#[test]
+fn fp8_launch() {
+    let g = index_graph(1, 1_048_576, 512, 2048);
+    let mut dev = cuda_sm120();
+    dev.pins = dev.pins.kept(FP8_FORM);
+    let plan = lower(&g, 0, &[(Rows, 128), (Seqs, 1), (Context, 8192)], &dev).unwrap();
+    assert_eq!(plan.kept[1].1.form.name(), "fp8");
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.kernel.name() == "fast_group_pool")
+    );
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.kernel.name() == "fast_group_index")
+    );
+}
+
+fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overlap: f64) {
     if picked() != Some(Backend::Cuda) {
         return;
     }
@@ -238,7 +262,7 @@ fn check_group_index_parity(heads: u64) {
     if platform.bf16_tile().is_none() {
         return;
     }
-    let mut pins = Pins::default().kept(BF16_FORM);
+    let mut pins = Pins::default().kept(kept_form);
     pins.activations = BF16_FORM;
     let dev = Device::guess(&settings).on(platform).pinned(pins);
 
@@ -296,7 +320,7 @@ fn check_group_index_parity(heads: u64) {
         let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
         let got = r.run(&views).unwrap();
         let got_ids = got[0].indices().unwrap();
-        check_candidates(&ref_ids, &got_ids, rows, cand_topk, tag);
+        check_candidates(&ref_ids, &got_ids, rows, cand_topk, tag, min_overlap);
     }
 
     // Case 3: multi-step boundary prefill + decode.
@@ -333,6 +357,7 @@ fn check_group_index_parity(heads: u64) {
                 rows,
                 cand_topk,
                 &format!("boundary_step_{step_i}"),
+                min_overlap,
             );
         }
     }
@@ -344,6 +369,7 @@ fn check_candidates(
     rows: usize,
     cand_topk: usize,
     tag: &str,
+    min_overlap: f64,
 ) {
     assert_eq!(ref_ids.len(), got_ids.len());
     let sentinel = u32::MAX as usize;
@@ -372,7 +398,7 @@ fn check_candidates(
     }
     let overlap = matched as f64 / total_valid.max(1) as f64;
     assert!(
-        overlap >= 0.99,
-        "{tag}: candidate overlap {overlap:.4} ({matched}/{total_valid}) below 0.99"
+        overlap >= min_overlap,
+        "{tag}: candidate overlap {overlap:.4} ({matched}/{total_valid}) below {min_overlap}"
     );
 }

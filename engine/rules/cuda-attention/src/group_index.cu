@@ -4,8 +4,11 @@
 
 #if defined(TESSERA_CUDA)
 
-static __device__ __forceinline__ float gi_load_f(const void* p, u64 idx, u32 is_bf16) {
-    if (is_bf16 != 0u) {
+static __device__ __forceinline__ float gi_load_f(const void* p, u64 idx, u32 fmt) {
+    if (fmt == 2u) {
+        return mma::e4m3_to_f32(static_cast<const u8*>(p)[idx]);
+    }
+    if (fmt == 1u) {
         u16 bits = static_cast<const u16*>(p)[idx];
         return __int_as_float(u32(bits) << 16u);
     }
@@ -20,8 +23,21 @@ static __device__ __forceinline__ u32 gi_load_bf16x2(const void* p, u64 idx, u32
     return attn_pack2<true>(v.x, v.y);
 }
 
-static __device__ __forceinline__ void gi_store_f(void* p, u64 idx, float v, u32 is_bf16) {
-    if (is_bf16 != 0u) {
+static __device__ __forceinline__ u32 gi_e4m3x2_bf16x2(u16 q) {
+    u32 h = attn_e4m3_f16x2(q);
+    return attn_pack2<true>(mma::f16_to_f32(h & 0xFFFFu), mma::f16_to_f32(h >> 16u));
+}
+
+static __device__ __forceinline__ void gi_store_f(void* p, u64 idx, float v, u32 fmt) {
+    if (fmt == 2u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+        u16 q;
+        asm("{.reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %1, %1; mov.b16 %0, t;}" : "=h"(q) : "f"(v));
+        static_cast<u8*>(p)[idx] = u8(q & 0xFFu);
+#else
+        static_cast<u8*>(p)[idx] = prim::to_e4m3(v);
+#endif
+    } else if (fmt == 1u) {
         u32 bits;
         asm("cvt.rn.bf16x2.f32 %0, %1, %1;" : "=r"(bits) : "f"(v));
         static_cast<u16*>(p)[idx] = u16(bits & 0xFFFFu);
@@ -309,7 +325,7 @@ struct alignas(16) gi_qt_smem {
 
 static __device__ __forceinline__ void gi_qt_load_k(
     const void* grp, u16 dst[32][136], u32 slot, u32 ratio, u32 ctx_param, u32 page_shift,
-    const u32* page_table, u32 j0, u32 lim, u32 tid, u32 g_bf16) {
+    const u32* page_table, u32 j0, u32 lim, u32 tid, u32 g_fmt) {
     u32 kr = tid >> 3u;
     u32 c = tid & 7u;
     u32 g = j0 + kr;
@@ -320,7 +336,16 @@ static __device__ __forceinline__ void gi_qt_load_k(
         return;
     }
     u64 off = kv_row_at(page_table, slot, g * ratio, ctx_param, page_shift) * (128ull / u64(ratio));
-    if (g_bf16 != 0u) {
+    if (g_fmt == 2u) {
+        const u8* p = static_cast<const u8*>(grp) + off + u64(c) * 16ull;
+        uint4 r = *reinterpret_cast<const uint4*>(p);
+        *reinterpret_cast<uint4*>(d) = make_uint4(
+            gi_e4m3x2_bf16x2(u16(r.x)), gi_e4m3x2_bf16x2(u16(r.x >> 16u)),
+            gi_e4m3x2_bf16x2(u16(r.y)), gi_e4m3x2_bf16x2(u16(r.y >> 16u)));
+        *reinterpret_cast<uint4*>(d + 4u) = make_uint4(
+            gi_e4m3x2_bf16x2(u16(r.z)), gi_e4m3x2_bf16x2(u16(r.z >> 16u)),
+            gi_e4m3x2_bf16x2(u16(r.w)), gi_e4m3x2_bf16x2(u16(r.w >> 16u)));
+    } else if (g_fmt == 1u) {
         const u16* p = static_cast<const u16*>(grp) + off + u64(c) * 16ull;
         *reinterpret_cast<uint4*>(d) = *reinterpret_cast<const uint4*>(p);
         *reinterpret_cast<uint4*>(d + 4u) = *reinterpret_cast<const uint4*>(p + 8u);

@@ -124,6 +124,8 @@ pub struct Tree<'a> {
     pub(crate) sizes: Vec<(DimName, u64)>,
     /// Where kept rows lie.
     pub kept: &'static dyn Layout,
+    /// Pinned storage form for kept KV caches.
+    pub kept_form: &'static dyn Load,
     /// Shared paged KV row capacity across all slots.
     pub kept_rows: Option<usize>,
     /// Current physical paged KV rows when growing dynamically.
@@ -418,6 +420,7 @@ impl<'a> Tree<'a> {
             ports: Vec::new(),
             sizes: sizes.to_vec(),
             kept,
+            kept_form: pins.kept,
             kept_rows: None,
             kept_alloc_rows: None,
             index_rows: None,
