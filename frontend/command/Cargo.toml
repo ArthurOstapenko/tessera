@@ -24,6 +24,7 @@ tessera-chat = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-recipe = { workspace = true }
+tessera-script = { workspace = true }
 tessera-serve = { workspace = true }
 tessera-tasks = { workspace = true }
 tessera-tern = { workspace = true, optional = true }

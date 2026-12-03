@@ -7,9 +7,7 @@ mod audio;
 mod decide;
 #[cfg(test)]
 mod decide_test;
-pub mod http;
-#[cfg(test)]
-mod http_test;
+pub use tessera_http as http;
 mod images;
 #[cfg(test)]
 mod images_test;

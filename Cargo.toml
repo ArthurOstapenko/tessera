@@ -45,6 +45,7 @@ tessera-dl = { path = "engine/gpu/dl" }
 tessera-gpukit = { path = "engine/gpu/gpukit" }
 tessera-bundle = { path = "frontend/bundle" }
 tessera-grammar = { path = "frontend/grammar" }
+tessera-http = { path = "frontend/http" }
 tessera-graph = { path = "engine/ir/graph" }
 tessera-guest = { path = "engine/rules/guest" }
 tessera-interp = { path = "engine/ir/interp" }
@@ -81,6 +82,7 @@ tessera-parity = { path = "tools/parity" }
 tessera-profile = { path = "engine/plan/profile" }
 tessera-run = { path = "engine/plan/run" }
 tessera-run-device = { path = "engine/plan/run-device" }
+tessera-script = { path = "frontend/script" }
 tessera-serve = { path = "frontend/serve" }
 tessera-sim = { path = "engine/plan/sim" }
 tessera-speculate = { path = "engine/speculate" }

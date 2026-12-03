@@ -578,5 +578,6 @@ fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), Stri
     let step = (options.progress).step(format!("load {name}"), Unit::Items, None);
     options.progress = step.progress();
     let load = Load::new(&options, info, &slot, step, settings.asks.clone(), turns);
-    task::pick(&options).and_then(|entry| (entry.open)(&load, settings))
+    let picked = task::pick(&options).and_then(|e| task::hooks(&options, e).map(|_| e));
+    picked.and_then(|entry| (entry.open)(&load, settings))
 }

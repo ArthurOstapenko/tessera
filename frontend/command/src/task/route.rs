@@ -118,7 +118,7 @@ fn branch(t: &Entry, model: Option<(&str, Value)>) -> Value {
 }
 
 /// `t`'s example request, and the pick it makes.
-fn example(catalog: &[Recipe], t: &Entry) -> (String, Value) {
+pub(super) fn example(catalog: &[Recipe], t: &Entry) -> (String, Value) {
     let asked = t.example.unwrap_or_default();
     if !t.source {
         let mut pick = json!({ "tool": t.name });
@@ -287,6 +287,9 @@ pub fn run(words: &[String]) -> Result<(), Stop> {
 
 /// `task chat` without a model flag. Turns may run tasks.
 pub fn chat(args: &[String]) -> Result<(), Stop> {
+    if args.iter().any(|a| a == "--script") {
+        return super::agent::chat(args);
+    }
     let chat = Chat::parse(args, &|_| None).map_err(|_| Stop::Usage)?;
     let mut session = Session::open(chat.max_tokens, false)?;
     let mut print = super::terminal();
@@ -305,21 +308,21 @@ pub fn chat(args: &[String]) -> Result<(), Stop> {
 }
 
 /// The default model, the chat so far, and settings.
-struct Session {
-    slot: Slot,
+pub(super) struct Session {
+    pub slot: Slot,
     /// One sink for load, picks and kernel builds.
     progress: Progress,
     /// Where kernel builds nest while a command is picked.
     scope: Arc<Scope>,
-    max_tokens: Option<usize>,
+    pub max_tokens: Option<usize>,
     yes: bool,
-    token: Option<String>,
-    catalog: Vec<Recipe>,
+    pub token: Option<String>,
+    pub catalog: Vec<Recipe>,
     history: Vec<Message>,
 }
 
 impl Session {
-    fn open(max_tokens: Option<usize>, yes: bool) -> Result<Self, Stop> {
+    pub(super) fn open(max_tokens: Option<usize>, yes: bool) -> Result<Self, Stop> {
         let scope = Arc::new(Scope::default());
         let progress = super::terminal().progress().within(scope.clone());
         let source = Source::open_or_kind(None, None, progress.clone())?;
@@ -367,17 +370,22 @@ impl Session {
         self.reply()
     }
 
-    /// Runs the picked task. `false` when the person declines.
-    fn call(&mut self, pick: &Value, args: &[String]) -> Result<bool, Stop> {
+    /// The entry `pick` names.
+    pub(super) fn entry(pick: &Value) -> Result<&'static Entry, Stop> {
         let name = pick.get("tool").and_then(Value::as_str).unwrap_or_default();
         let entry = ENTRIES.iter().find(|e| e.name == name);
-        let entry = entry.ok_or_else(|| Stop::Failed(format!("the model picked {pick}")))?;
+        entry.ok_or_else(|| Stop::Failed(format!("the model picked {pick}")))
+    }
+
+    /// Runs the picked task. `None` when the person declines.
+    pub(super) fn execute(&self, pick: &Value, args: &[String]) -> Result<Option<Value>, Stop> {
+        let entry = Self::entry(pick)?;
         let knobs = knobs(pick);
         if !confirm(&knobs, args, self.yes)? {
-            return Ok(false);
+            return Ok(None);
         }
         if entry.stays {
-            return replace(&knobs, args).map(|()| true);
+            return replace(&knobs, args).map(|()| Some(Value::Null));
         }
         let (origin, words) = source::split(args)?;
         let rest = words.get(entry.words().len()..).unwrap_or_default();
@@ -388,10 +396,18 @@ impl Session {
         tessera_frontend_settings::knobs(&knobs).map_err(Stop::Failed)?;
         let called = (entry.call)(origin, rest, &mut out);
         tessera_frontend_settings::knobs(&[]).map_err(Stop::Failed)?;
-        let result = match called {
+        Ok(Some(match called {
             Ok(()) => out.collect.value(),
             Err(e) => json!({ "error": describe(&e) }),
+        }))
+    }
+
+    /// Runs the picked task into the chat. `false` if declined.
+    fn call(&mut self, pick: &Value, args: &[String]) -> Result<bool, Stop> {
+        let Some(result) = self.execute(pick, args)? else {
+            return Ok(false);
         };
+        let name = pick.get("tool").and_then(Value::as_str).unwrap_or_default();
         let mut arguments = pick.clone();
         if let Value::Object(fields) = &mut arguments {
             fields.remove("tool");
@@ -498,7 +514,7 @@ fn short(result: &Value) -> String {
 }
 
 /// Model arguments for `words`: catalog family or Hub id.
-fn find(words: &str, token: Option<&str>) -> Result<Vec<String>, Stop> {
+pub(super) fn find(words: &str, token: Option<&str>) -> Result<Vec<String>, Stop> {
     let words = words.trim();
     if !words.starts_with("hf:")
         && let Some(family) = Catalog::current().find(words)

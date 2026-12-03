@@ -23,6 +23,7 @@ tessera-tokenize = { workspace = true }
 tessera-chat = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-grammar = { workspace = true, optional = true }
+tessera-script = { workspace = true }
 tessera-task-derive = { workspace = true }
 serde_json = { version = "1", features = ["preserve_order"] }
 

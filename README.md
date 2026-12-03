@@ -68,6 +68,7 @@ Each recipe pins a supported Hugging Face weight set. Run it with `tessera --rec
 | `gemma-4-e4b` | [kindlingai/gemma-4-e4b-exlr8@0f1e200](https://huggingface.co/kindlingai/gemma-4-e4b-exlr8/tree/0f1e200dba737d3f2162950ab04614ebce2ab501) | Google Gemma 4 E4B: chat, questions and short writing tasks |
 | `qwen3-0.6b` | [Qwen/Qwen3-0.6B@c1899de](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca) | Qwen3 0.6B: a small, fast chat model |
 | `qwen3.8-27b` | [Qwen/Qwen3.8-27B@3756181](https://huggingface.co/Qwen/Qwen3.8-27B/tree/37561816e66b5b9153b1b64c10968c18c1e6f4a0) | Qwen3.8 27B in BF16: a large chat model |
+| `examples/recipes/flux2-klein-script` | [black-forest-labs/FLUX.2-klein-4B@e7b7dc2](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) | FLUX.2 klein 4B: pictures from a text prompt, with a step script |
 | `examples/recipes/glm53-gb10x4` | [kindlingai/glm-5.3-exlr8-k2-k3-k4@9e25c28](https://huggingface.co/kindlingai/glm-5.3-exlr8-k2-k3-k4/tree/9e25c28a2e8808d8b2599d780521fd6af24e7558) | GLM-5.3 exlr8 (bit280) for four GB10 ranks with fused routed MoE |
 | `examples/recipes/hy4-flash-gb10x1` | [kindlingai/Hy4-flash-exlr8-k2-k3-k4@e423a85](https://huggingface.co/kindlingai/Hy4-flash-exlr8-k2-k3-k4/tree/e423a8517d2ea804d40bece8ec4929e6ff7f73b9) | Hy4-flash exlr8 k4 (MXFP8, BF16 compute) for 1x GB10 (128 GB) with 5M pooled INT4 KV and DFly2 |
 | `examples/recipes/hy4-flash-gb10x2` | [kindlingai/Hy4-flash-exlr8-k2-k3-k4@e423a85](https://huggingface.co/kindlingai/Hy4-flash-exlr8-k2-k3-k4/tree/e423a8517d2ea804d40bece8ec4929e6ff7f73b9) | Hy4-flash exlr8 k4 (MXFP8, BF16 compute) for 2x GB10 TP=2 with 11M pooled INT4 KV and DFly2 |
@@ -199,7 +200,9 @@ for offline analysis.
 <tr><td>&emsp;<a href="frontend/command">command/</a></td><td>tessera-command</td><td>The tesserax command: opens a recipe, then serves, fetches or runs tasks</td></tr>
 <tr><td>&emsp;<a href="frontend/eval">eval/</a></td><td>tessera-eval</td><td>Measures a recipe's model: batch speed, and parity with a reference</td></tr>
 <tr><td>&emsp;<a href="frontend/grammar">grammar/</a></td><td>tessera-grammar</td><td>Grammars that limit which tokens a decode step may pick</td></tr>
+<tr><td>&emsp;<a href="frontend/http">http/</a></td><td>tessera-http</td><td>HTTP/1.1 server on std threads with keep-alive and SSE</td></tr>
 <tr><td>&emsp;<a href="frontend/recipe">recipe/</a></td><td>tessera-recipe</td><td>A model, weights, and plan and serve settings, from disk or git</td></tr>
+<tr><td>&emsp;<a href="frontend/script">script/</a></td><td>tessera-script</td><td>Operator scripts called with plain data and float arrays</td></tr>
 <tr><td>&emsp;<a href="frontend/serve">serve/</a></td><td>tessera-serve</td><td>OpenAI-shaped HTTP routes over generation, chat and embedding</td></tr>
 <tr><td>&emsp;<a href="frontend/settings">settings/</a></td><td>tessera-frontend-settings</td><td>Settings read once from the environment, passed down</td></tr>
 <tr><td>&emsp;<a href="frontend/task-derive">task-derive/</a></td><td>tessera-task-derive</td><td>#[derive(Task)] for tesserax task and command arguments</td></tr>

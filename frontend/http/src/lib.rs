@@ -1,5 +1,8 @@
 //! HTTP/1.1 on std threads: one thread per connection.
 
+#[cfg(test)]
+mod lib_test;
+
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -69,13 +72,13 @@ pub trait Gate: Send + Sync {
 }
 
 /// Serves at most `max` connections at once.
-pub(crate) struct Capped {
+pub struct Capped {
     max: usize,
     open: AtomicUsize,
 }
 
 impl Capped {
-    pub(crate) fn new(max: usize) -> Self {
+    pub fn new(max: usize) -> Self {
         Self {
             max,
             open: AtomicUsize::new(0),

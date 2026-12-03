@@ -1,0 +1,14 @@
+[package]
+name = "tessera-script"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Operator scripts called with plain data and float arrays"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde_json = "1"
+tessera-quickjs-wasm = "0.1.1590001"
+thiserror = "2"
+wasmi = "0.51"

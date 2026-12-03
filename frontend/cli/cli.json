@@ -146,6 +146,10 @@
           "takes": true
         },
         {
+          "flag": "--script",
+          "takes": true
+        },
+        {
           "flag": "--clip",
           "takes": true
         },
@@ -374,6 +378,10 @@
             },
             {
               "flag": "--image-size",
+              "takes": true
+            },
+            {
+              "flag": "--script",
               "takes": true
             },
             {
