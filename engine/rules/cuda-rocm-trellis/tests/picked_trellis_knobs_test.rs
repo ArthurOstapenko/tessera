@@ -398,13 +398,33 @@ fn picked_auto_split_lower() {
     sm120.units = 188;
     sm120.bandwidth = 1792e9;
 
-    // Narrow-N large-K MoE up projection auto-splits K=8.
+    // Narrow-N large-K MoE up projection auto-splits at C=1 and C=2.
     let g_up = picked_trellis([256, 8, 8192, 1024], true, true, 0);
     let up_auto = ptr_steps(&sm120, &g_up, "trellis_k2_mul1", 1, Compute::Bf16, "");
     assert_eq!(up_auto.len(), 2);
     assert_eq!(entry_of(&up_auto[0]), "ptr_k2_mul1_sk");
     assert_eq!(up_auto[0].kernel.sizes(), vec![8, 1024, 8192, 8]);
     assert_eq!(entry_of(&up_auto[1]), "ptr_split_reduce");
+
+    let up_c2 = ptr_steps(&sm120, &g_up, "trellis_k2_mul1", 2, Compute::Bf16, "");
+    assert_eq!(up_c2.len(), 2);
+    assert_eq!(entry_of(&up_c2[0]), "ptr_k2_mul1_sk");
+    assert!(up_c2[0].kernel.sizes()[3] >= 2);
+    assert_eq!(entry_of(&up_c2[1]), "ptr_split_reduce");
+
+    // Small-SM GPUs stay unsplit at C=2.
+    let gb10_c2 = ptr_steps(
+        &cuda_platform(),
+        &g_up,
+        "trellis_k2_mul1",
+        2,
+        Compute::Bf16,
+        "",
+    );
+    assert_eq!(
+        (gb10_c2.len(), entry_of(&gb10_c2[0]).as_str()),
+        (1, "ptr_k2_mul1_t")
+    );
 
     // Explicit split_k=1 forces the unsplit kernel.
     let up_no_sk = ptr_steps(

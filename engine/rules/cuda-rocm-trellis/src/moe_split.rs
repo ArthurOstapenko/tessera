@@ -115,10 +115,12 @@ fn split_accepts(k: &PickedTrellisSplit, input: usize, form: &dyn Stored) -> boo
 
 /// Fills per-K-block decode trip ops and occupancy bounds for `picked_trellis`.
 pub(crate) fn apply_decode_trip(site: Coded, load: &mut Load) {
+    let block_bytes = site.form.bytes(BLOCK * BLOCK) as f64 / THREADS as f64;
     load.group_bytes = SMEM as f64;
+    load.flight = block_bytes;
     load.trip.fresh = 1.0;
     load.trip.loads = 1.0;
-    load.trip.width = site.form.bytes(BLOCK * BLOCK) as f64 / THREADS as f64;
+    load.trip.width = block_bytes;
     load.trip.decode = (BLOCK * BLOCK / THREADS) as f64;
     load.trip.float = (BLOCK * BLOCK / THREADS) as f64;
     load.trip.bf16_flops = (2 * BLOCK * BLOCK / THREADS) as f64;
