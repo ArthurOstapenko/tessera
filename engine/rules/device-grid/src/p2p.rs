@@ -54,6 +54,15 @@ fn wire_chunk(wire: DType) -> usize {
         _ => MAX_FLOATS,
     }
 }
+
+/// Wire bytes sent per rank for `elems` in `wire`.
+pub(crate) const fn wire_bytes(elems: usize, wire: DType) -> usize {
+    match wire {
+        DType::Fp8 => elems + elems.div_ceil(16) * 2,
+        DType::Bf16 | DType::F16 => elems * 2,
+        _ => elems * 4,
+    }
+}
 /// Slot stride: max payload plus a fixed tail page.
 pub(crate) const SLOT_BYTES: usize = MAX_BYTES + 4096;
 /// Byte threshold switching from fan-out to pairwise rounds.
@@ -108,15 +117,16 @@ pub(crate) const fn ack_offset(ranks: u32) -> usize {
     2 * ranks as usize * SLOT_BYTES
 }
 
-/// Picks `(sched_code, grid_blocks)` for `bytes` across `ranks`.
+/// Picks `(sched_code, grid_blocks)` from payload and wire bytes.
 pub(crate) const fn pick(
     bytes: usize,
+    scatter_bytes: usize,
     ranks: u32,
     schedule: Schedule,
     cross: [usize; 2],
 ) -> (u32, u32) {
     let large = bytes >= cross[0];
-    let huge = bytes >= cross[1];
+    let huge = scatter_bytes >= cross[1];
     let pow2 = ranks.is_power_of_two();
     let sched = match schedule {
         Schedule::Fanout => 0,
@@ -409,6 +419,7 @@ where
     fn prepare(
         &self,
         bytes: usize,
+        scatter_bytes: usize,
         from: u64,
         to: u64,
         large_grid: Option<u32>,
@@ -416,7 +427,8 @@ where
         if self.broken {
             return Err(Error::Plan("an earlier p2p sum failed".into()));
         }
-        let (mut sched, mut grid) = pick(bytes, self.ranks, self.schedule, self.cross);
+        let (mut sched, mut grid) =
+            pick(bytes, scatter_bytes, self.ranks, self.schedule, self.cross);
         if D::BACKEND == Gpu::Intel
             && self.schedule == Schedule::Auto
             && sched == 0
@@ -460,8 +472,14 @@ where
     }
 
     fn launch_sum(&mut self, from: u64, to: u64, n: u32, wire: DType) -> Result<(), Error> {
-        let (sched, grid, mut args) =
-            self.prepare(n as usize * 4, from, to, Some(self.large_grid))?;
+        let elems = n as usize;
+        let (sched, grid, mut args) = self.prepare(
+            elems * 4,
+            wire_bytes(elems, wire),
+            from,
+            to,
+            Some(self.large_grid),
+        )?;
         args.u32(n);
         let kernel = match wire {
             DType::Bf16 => &self.bf16_kernel,
@@ -480,7 +498,8 @@ where
         total: u32,
         rows: u32,
     ) -> Result<(), Error> {
-        let (sched, grid, mut args) = self.prepare(total as usize * 4, from, to, None)?;
+        let bytes = total as usize * 4;
+        let (sched, grid, mut args) = self.prepare(bytes, bytes, from, to, None)?;
         args.u32(part).u32(total).u32(rows);
         self.finish_launch(&self.gather_kernel, sched, grid, args)
     }
@@ -503,7 +522,7 @@ where
         } else {
             self.large_grid
         };
-        let (sched, grid, mut args) = self.prepare(bytes, from, to, Some(grid_hint))?;
+        let (sched, grid, mut args) = self.prepare(bytes, bytes, from, to, Some(grid_hint))?;
         args.u32(start).u32(len).u32(total);
         let kernel = match wire {
             DType::Bf16 => &self.rs_bf16_kernel,
@@ -528,7 +547,7 @@ where
         } else {
             self.large_grid
         };
-        let (sched, grid, mut args) = self.prepare(bytes, from, to, Some(grid_hint))?;
+        let (sched, grid, mut args) = self.prepare(bytes, bytes, from, to, Some(grid_hint))?;
         args.u32(start).u32(part).u32(limit);
         let kernel = match wire {
             DType::Bf16 => &self.gather_rows_bf16_kernel,
