@@ -12,7 +12,7 @@ const MOE_PREFILL: &str = include_str!("moe_prefill.cu");
 const PF_BM: usize = 64;
 const PREP_MX8_SMEM: usize = 1_792;
 const PREP_F16_SMEM: usize = 2 * 4 * 512 * 4 + 256;
-const FC1_K3_SMEM: usize = 38_912;
+const FC1_K3_SMEM: usize = 38_976;
 const FC1_K4_SMEM: usize = 42_560;
 
 const PF_X_BF16: u32 = 1 << 0;

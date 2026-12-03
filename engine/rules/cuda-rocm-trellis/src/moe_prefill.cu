@@ -105,9 +105,13 @@ static __device__ __forceinline__ const u8* pf_mat(
 static __device__ __forceinline__ void pf_cp_btab(
     u32* dst, const u32* src, u32 tid, u32 active_ti) {
     u32 n_v4 = active_ti * (PF_TILE >> 2u);
+#if PF_MX8
+    u32 tot_v4 = ((active_ti + 1u) & ~1u) * (PF_TILE >> 2u);
+    for (u32 i = tid; i < tot_v4; i += 256u) matmul::cp16(dst + (i << 2u), src + (i << 2u), i < n_v4);
+    matmul::cp_commit();
+#else
     for (u32 i = tid; i < n_v4; i += 256u) matmul::cp16(dst + (i << 2u), src + (i << 2u), true);
     matmul::cp_commit();
-#if !PF_MX8
     for (u32 i = n_v4 + tid; i < 8u * (PF_TILE >> 2u); i += 256u)
         reinterpret_cast<uint4*>(dst)[i] = make_uint4(0u, 0u, 0u, 0u);
 #endif
@@ -119,14 +123,23 @@ static __device__ __forceinline__ void pf_run_mma(
     const trellis::word_map& wm, float acc[8][4]) {
 #if PF_MX8
     if constexpr ((K2 % 2u) == 0u && BOOK != trellis::BOOK_PMUL1X_F16) {
-        if (active_ti < 8u)
-            trellis::blk_mma_mx8<K2 / 2u, BOOK, 8u, true>(wtiles, btab, j, lane, wm, acc, active_ti);
-        else trellis::blk_mma_mx8<K2 / 2u, BOOK, 8u, false>(wtiles, btab, j, lane, wm, acc);
+        constexpr u32 K = K2 / 2u;
+        if (active_ti <= 2u) trellis::blk_mma_mx8<K, BOOK, 2u, false>(wtiles, btab, j, lane, wm, acc);
+        else if (active_ti <= 4u) trellis::blk_mma_mx8<K, BOOK, 4u, false>(wtiles, btab, j, lane, wm, acc);
+        else if (active_ti <= 6u) trellis::blk_mma_mx8<K, BOOK, 6u, false>(wtiles, btab, j, lane, wm, acc);
+        else trellis::blk_mma_mx8<K, BOOK, 8u, false>(wtiles, btab, j, lane, wm, acc);
     }
 #else
     (void)active_ti;
     trellis::blk_mma_k2<K2, BOOK, 8u>(wtiles, btab + (lane << 1u), 512u, j, wm, acc);
 #endif
+}
+
+template <u32 K2>
+static __device__ __forceinline__ void pf_ld_w(
+    const u8* base, u32 tid, bool aligned, bool keep_l2, u32 pref[8]) {
+    if (keep_l2) trellis::blk_load_k2<K2, false>(base, tid, aligned, pref);
+    else trellis::blk_load_k2<K2, true>(base, tid, aligned, pref);
 }
 
 template <u32 BOOK>
@@ -319,7 +332,10 @@ union alignas(16) pf_fc1_smem {
 };
 
 struct pf_fc1_tile {
-    u32 c, t, b, raw, nr, active_ti, g_ek, u_ek;
+    u32 c, t, b, raw, g_ek, u_ek;
+    u16 nr;
+    u8 active_ti;
+    bool keep_l2;
     const u8* g_mat;
     const u8* u_mat;
     const u32* xslot;
@@ -328,14 +344,17 @@ struct pf_fc1_tile {
 static __device__ __forceinline__ bool pf_fc1_start(
     const float* xpre_f, const u32* meta, const u8* gate_w, const u8* up_w, u32 hidden, u32 ffn,
     u32 count, u32 first, u32 gk2, u32 uk2, pf_fc1_tile& pt) {
-    u32 chunks = ffn >> 7u;
+    u32 chunks = ffn >> 7u, num_t = meta[0];
     pt.c = blockIdx.x; pt.t = blockIdx.y;
-    if (pt.c >= chunks || pt.t >= meta[0]) return false;
+    if (pt.c >= chunks || pt.t >= num_t) return false;
     const u32* td = meta + 1u + 3u * pt.t;
-    pt.b = td[0]; pt.nr = td[2];
-    if (pt.b >= count || pt.nr == 0u) return false;
+    u32 nr = td[2];
+    pt.b = td[0];
+    if (pt.b >= count || nr == 0u) return false;
     pt.raw = first + pt.b;
-    pt.active_ti = (pt.nr + 7u) >> 3u;
+    pt.nr = u16(nr);
+    pt.active_ti = u8((nr + 7u) >> 3u);
+    pt.keep_l2 = (pt.t + 1u < num_t && td[3] == pt.b);
     if (threadIdx.x == 0u && pt.c == 0u && (pt.t == 0u || td[-3] != pt.b)) {
         if (gk2 != 0u) trellis::note_hit(gate_w, pt.b);
         if (uk2 != 0u) trellis::note_hit(up_w, pt.b);
@@ -403,7 +422,7 @@ static __device__ __forceinline__ void pf_fc1_epilogue(
                             float half = (gate_cap * tanhf(gs * inv_gcap)) * 0.5f;
                             act = (half + half * tanhf(0.5f * gs)) * us;
                         } else {
-                            act = (gs / (1.0f + expf(-gs))) * us;
+                            act = (gs * __frcp_rn(1.0f + __expf(-gs))) * us;
                         }
                         if (inner_bf16) act = prim::round_bf16(act);
                         a[i] = act * dsu[i];
@@ -443,7 +462,7 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
     float ag[8][4] = {}, au[8][4] = {};
     u32 pref[8];
     pf_cp_btab(sm.k.btab[0], pt.xslot, tid, pt.active_ti);
-    trellis::blk_load_k2<K2, true>(g_base, tid, g_aln, pref);
+    pf_ld_w<K2>(g_base, tid, g_aln, pt.keep_l2, pref);
 
 #if PF_MX8
     trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]);
@@ -464,7 +483,7 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
         pf_cp_btab(sm.k.btab[bs_u], pt.xslot + (u64(blk) * 2ull + 1ull) * PF_STRIDE, tid, pt.active_ti);
         matmul::cp_wait1();
         prim::block_sync();
-        trellis::blk_load_k2<K2, true>(u_base, tid, u_aln, pref);
+        pf_ld_w<K2>(u_base, tid, u_aln, pt.keep_l2, pref);
         pf_run_mma<K2, BOOK>(wg, sm.k.btab[bs_g], j, lane, pt.active_ti, wm, ag);
 #if !PF_MX8
         prim::block_sync();
@@ -478,7 +497,7 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
         prim::block_sync();
         if (blk + 1u < nblk) {
             g_base += g_stride; u_base += u_stride;
-            trellis::blk_load_k2<K2, true>(g_base, tid, g_aln, pref);
+            pf_ld_w<K2>(g_base, tid, g_aln, pt.keep_l2, pref);
         }
         pf_run_mma<K2, BOOK>(wu, sm.k.btab[bs_u], j, lane, pt.active_ti, wm, au);
         if (blk + 1u < nblk) {
@@ -671,7 +690,7 @@ union alignas(16) pf_down_smem {
 
 struct pf_down_tile {
     u32 ob0, t, b, raw, nr, active_ti, ek;
-    bool has1;
+    bool has1, keep_l2;
     const u8* mat;
     const u32* rids;
 };
@@ -692,7 +711,7 @@ static __device__ __forceinline__ bool pf_down_start(
     u32 n_ob = n >> 7u, across = DUAL ? ((n_ob + 1u) >> 1u) : n_ob, num_t = meta[0];
     if (blockIdx.x >= across || blockIdx.y >= num_t) return false;
     u32 bx;
-    matmul::swizzle(across, num_t, blockIdx.x, blockIdx.y, bx, pt.t, 4u);
+    matmul::swizzle(across, num_t, blockIdx.x, blockIdx.y, bx, pt.t, 2u);
     pt.ob0 = DUAL ? (bx << 1u) : bx;
     pt.has1 = DUAL && ((pt.ob0 + 1u) < n_ob);
     u32 max_t = min(rows, (rows >> 6u) + count + 1u);
@@ -701,6 +720,7 @@ static __device__ __forceinline__ bool pf_down_start(
     if (pt.b >= count || pt.nr == 0u) return false;
     pt.raw = first + pt.b;
     pt.active_ti = (pt.nr + 7u) >> 3u;
+    pt.keep_l2 = (pt.t + 1u < num_t && td[3] == pt.b);
     pt.rids = meta + 1u + 3u * max_t + off;
     if (dk2 != 0u && threadIdx.x == 0u && pt.ob0 == 0u && (pt.t == 0u || td[-3] != pt.b)) {
         trellis::note_hit(down_w, pt.b);
@@ -781,7 +801,7 @@ static __device__ __forceinline__ void pf_down_body(
     float acc0[8][4] = {}, acc1[8][4] = {};
     u32 pref[8];
     pf_cp_btab(sm.k.btab[0], dslot, tid, pt.active_ti);
-    trellis::blk_load_k2<K2, true>(base0, tid, aln, pref);
+    pf_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref);
 
 #if PF_MX8
     trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]);
@@ -804,7 +824,7 @@ static __device__ __forceinline__ void pf_down_body(
         } else matmul::cp_wait0();
         prim::block_sync();
         if constexpr (!DUAL) {
-            if (c + 1u < chunks) { base0 += stride; trellis::blk_load_k2<K2, true>(base0, tid, aln, pref); }
+            if (c + 1u < chunks) { base0 += stride; pf_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref); }
             pf_run_mma<K2, BOOK>(wt0, sm.k.btab[bs_cur], j, lane, pt.active_ti, wm, acc0);
             if (c + 1u < chunks) {
 #if PF_MX8
@@ -814,7 +834,7 @@ static __device__ __forceinline__ void pf_down_body(
 #endif
             }
         } else {
-            if (pt.has1) trellis::blk_load_k2<K2, true>(base0 + ob_step, tid, aln, pref);
+            if (pt.has1) pf_ld_w<K2>(base0 + ob_step, tid, aln, pt.keep_l2, pref);
             pf_run_mma<K2, BOOK>(wt0, sm.k.btab[bs_cur], j, lane, pt.active_ti, wm, acc0);
             if (pt.has1) {
 #if !PF_MX8
@@ -823,7 +843,7 @@ static __device__ __forceinline__ void pf_down_body(
                 trellis::blk_store_k2<K2>(pref, tid, wt1);
                 prim::block_sync();
             }
-            if (c + 1u < chunks) { base0 += stride; trellis::blk_load_k2<K2, true>(base0, tid, aln, pref); }
+            if (c + 1u < chunks) { base0 += stride; pf_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref); }
             if (pt.has1) pf_run_mma<K2, BOOK>(wt1, sm.k.btab[bs_cur], j, lane, pt.active_ti, wm, acc1);
             if (c + 1u < chunks) {
 #if PF_MX8

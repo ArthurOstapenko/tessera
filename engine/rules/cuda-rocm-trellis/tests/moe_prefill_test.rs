@@ -88,12 +88,24 @@ fn pf_device(plat: &Platform, fname: &str, bf16: bool, compute: Compute) -> Devi
         .pinned(pins)
 }
 
+fn is_no_cuda_device(err: &tessera_run::Error) -> bool {
+    let tessera_run::Error::Gpu(tessera_gpukit::Error::Cuda(msg)) = err else {
+        return false;
+    };
+    msg.contains("CUDA_ERROR_NO_DEVICE") || msg.contains("0 visible CUDA devices")
+}
+
 fn live_gpu() -> Option<GpuCtx> {
     let settings = (picked() == Some(Backend::Cuda))
         .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))??;
     let probe = linear(&[Dim::bounded(Rows, 64)], 64, 64);
     let plan = lower(&probe, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
-    let plat = open(plan, &settings).unwrap().platform();
+    let plat = match open(plan, &settings) {
+        Ok(runner) => runner.platform(),
+        Err(err) if is_no_cuda_device(&err) => return None,
+        Err(err) => panic!("open CUDA probe failed: {err}"),
+    };
+    plat.row.as_ref()?.bf16_tile?;
     Some(GpuCtx { settings, plat })
 }
 
@@ -808,6 +820,61 @@ fn check_gpu_edges() {
     assert_parity("mixed_off_rank_neg_zero", &got_m, &want_m, 0.998);
 }
 
+fn check_gpu_odd_tails() {
+    let Some(ctx) = live_gpu() else {
+        return;
+    };
+    // Odd MX8 tails: nr = 1, 17, 33, 49.
+    let odd_spec = PfSpec {
+        experts: 4,
+        top_k: 2,
+        hidden: 128,
+        ffn: 128,
+        out_dim: 256,
+        signs_in: true,
+        signs_out: true,
+        softcap: None,
+        bf16_io: true,
+        bf16_w: true,
+        mix_axis: 1,
+    };
+    let odd_rows = 50usize;
+    let odd_picks: Vec<u32> = (0..odd_rows)
+        .flat_map(|r| {
+            [
+                if r < 49 { 3u32 } else { 0u32 },
+                if r < 17 { 1u32 } else { 2u32 },
+            ]
+        })
+        .collect();
+    let odd_wts: Vec<f32> = (0..odd_rows * 2)
+        .map(|i| 0.25 + 0.1 * (i % 4) as f32)
+        .collect();
+    for (idx, (tag, fname, knobs)) in [
+        ("odd_mx8_k3_dual", "trellis_k3_pmcgx", &[][..]),
+        ("odd_mx8_k3_single", "trellis_k3_pmcgx", &["dual_ob=0"][..]),
+        ("odd_mx8_mix_dual", "trellis_mix_pmcgx", &[][..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (got, want) = run_case(
+            &ctx,
+            PfCase {
+                spec: odd_spec,
+                fname,
+                rows: odd_rows,
+                knobs,
+                picks: odd_picks.clone(),
+                wts: odd_wts.clone(),
+                x_in: None,
+                seed: 0x0DD7_0001 + idx as u64,
+            },
+        );
+        assert_parity(tag, &got, &want, 0.998);
+    }
+}
+
 #[test]
 fn pf_select_rules() {
     check_selection();
@@ -826,4 +893,9 @@ fn pf_cuda_parity() {
 #[test]
 fn pf_cuda_edges() {
     check_gpu_edges();
+}
+
+#[test]
+fn pf_cuda_odd_tails() {
+    check_gpu_odd_tails();
 }
