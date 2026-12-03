@@ -625,7 +625,7 @@ fn norm_rope4_load(k: &NormRope4, _: usize) -> Option<Load> {
 }
 
 /// Unshared RMS norm feeding `x`, if its row width matches.
-fn fused_norm(tree: &Tree, x: T, width: usize) -> Option<(T, Option<T>, f32)> {
+pub fn fused_norm(tree: &Tree, x: T, width: usize) -> Option<(T, Option<T>, f32)> {
     if tree.root(x) || !width.is_multiple_of(2) || width == 0 {
         return None;
     }
@@ -638,6 +638,17 @@ fn fused_norm(tree: &Tree, x: T, width: usize) -> Option<(T, Option<T>, f32)> {
         Term::Stage(Stage::Rms { eps }) => Some((node.args[0], None, eps)),
         _ => None,
     }
+}
+
+/// Whether `src` may be overwritten in place as `out_form`.
+pub fn norm_inplace(tree: &Tree, mut base: T, x_form: &dyn Stored, out_form: &dyn Stored) -> bool {
+    if x_form.name() != out_form.name() || tree.root(base) {
+        return false;
+    }
+    while !tree.root(base) && matches!(tree.node(base).term, Term::Op(Op::View(View::Reshape(_)))) {
+        base = tree.node(base).args[0];
+    }
+    !tree.root(base) && !matches!(tree.node(base).term, Term::Leaf(_))
 }
 
 /// Appends fused norm-rope or slice-rope drafts when patterns match.
@@ -655,26 +666,14 @@ fn push_fused(
         let w_form = weight.map_or(F32_FORM, |w| plain(tree.node(w).form));
         let out_form = writable(tree.node(at).form);
         let mut reads = vec![Read::Node(src), Read::Draft(0)];
-        if let Some(w) = weight {
-            reads.push(Read::Node(w));
-        }
+        reads.extend(weight.map(Read::Node));
         drafts.push(angles.clone().choice(1));
-        let mut base = src;
-        while matches!(tree.node(base).term, Term::Op(Op::View(View::Reshape(_)))) {
-            if tree.root(base) {
-                break;
-            }
-            base = tree.node(base).args[0];
-        }
         let fast4 = !rope.adjacent
             && rope.width == 128
             && tree.lanes == LANES
-            && x_form.name() == out_form.name()
             && float_wide(x_form)
             && float_wide(w_form)
-            && !tree.root(src)
-            && !tree.root(base)
-            && !matches!(tree.node(base).term, Term::Leaf(_));
+            && norm_inplace(tree, src, x_form, out_form);
         if fast4 {
             let kernel = NormRope4 {
                 positions: rope.positions,
