@@ -159,6 +159,24 @@ fn mxfp8_knobs_lower() {
             .iter()
             .all(|s| s.kernel.name() != "fast_gemv_mxfp8")
     );
+
+    let sm120 = Platform {
+        arch: "sm_120".into(),
+        name: "RTX PRO 6000".into(),
+        units: 188,
+        bandwidth: 1792e9,
+        ..cuda_platform()
+    };
+    let mut bdev = Device::default().on(sm120).pinned(Pins::all(BF16_FORM));
+    assert_eq!(
+        fixed_meta(&lower(&g_kv, 0, &[(Rows, 1)], &bdev).unwrap().steps[0]).0,
+        "tessera_gemv_bf16_narrow"
+    );
+    bdev.knobs.parse("fast_gemv_bf16:narrow_max_n=64").unwrap();
+    assert_eq!(
+        fixed_meta(&lower(&g_kv, 0, &[(Rows, 1)], &bdev).unwrap().steps[0]).0,
+        "tessera_gemv_bf16"
+    );
 }
 
 fn gemv_plan(
