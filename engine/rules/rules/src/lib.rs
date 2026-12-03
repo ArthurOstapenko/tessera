@@ -17,6 +17,7 @@ use tessera_rocm_kernels as _;
 use tessera_rocm_linear as _;
 
 mod hc;
+mod kv_norm_scatter;
 mod resid_gate;
 mod rms_gather_mix;
 mod rms_scale_mix;

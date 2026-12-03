@@ -14,7 +14,6 @@ pub mod hand;
 mod hand_test;
 pub mod indexer;
 mod join_rope;
-mod kv_norm_scatter;
 mod kv_prep;
 pub mod listed;
 mod packed;
