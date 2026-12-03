@@ -308,6 +308,52 @@ fn find_siblings(tree: &Tree, at: T, warps: usize) -> Option<SiblingGroup> {
     Some((first, group))
 }
 
+pub(crate) fn has_multi_sibling(tree: &Tree, at: T) -> bool {
+    let target = Target {
+        rows: 1,
+        chip: &tree.chip,
+    };
+    let warps = MultiTune::at(&tree.knobs, target).warps();
+    let Some(first) = match_matmul(tree, at, "mxfp8", 1024) else {
+        return false;
+    };
+    if first.m != 1 || first.n == 0 || !first.n.is_multiple_of(warps) || feeds_epilogue(tree, at) {
+        return false;
+    }
+    let want_c = tree.compute_at(at);
+    for i in (first.x_t.0 + 1)..tree.len() as u32 {
+        let t = T(i);
+        if t == at {
+            continue;
+        }
+        let Some(s) = match_matmul(tree, t, "mxfp8", 1024) else {
+            continue;
+        };
+        if s.x_t != first.x_t
+            || s.m != 1
+            || s.k != first.k
+            || s.x_bf16 != first.x_bf16
+            || s.y_bf16 != first.y_bf16
+            || s.n == 0
+            || !s.n.is_multiple_of(warps)
+            || tree.compute_at(t) != want_c
+            || feeds_epilogue(tree, t)
+            || first.n + s.n < MIN_MULTI_N
+        {
+            continue;
+        }
+        let (early, late) = if at.0 < t.0 { (at, t) } else { (t, at) };
+        if !tree.outputs.iter().any(|(o, _)| *o == early)
+            && !((early.0 + 1)..late.0)
+                .map(T)
+                .any(|u| tree.node(u).args.contains(&early))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let target = Target {
         rows: 1,

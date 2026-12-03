@@ -118,8 +118,8 @@ fn mxfp8_narrow_lower() {
     for (tag, p) in [("sm_120", sm120), ("gb10", gb10)] {
         let wide = lower_names(p, 1, &[2048], 8192, true);
         assert!(
-            wide.iter().any(|s| s == "fast_gemv_mxfp8"),
-            "{tag} 1x2048x8192 should stay fast_gemv_mxfp8, got {wide:?}"
+            wide.iter().any(|s| s == "cuda_mxfp8_decode"),
+            "{tag} 1x2048x8192 should pick cuda_mxfp8_decode, got {wide:?}"
         );
         assert!(
             !wide.iter().any(|s| s == "cuda_gemv_mxfp8_narrow"),

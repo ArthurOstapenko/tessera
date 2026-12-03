@@ -20,6 +20,27 @@ fn mxfp8_k32_rejects_wrap() {
 }
 
 #[test]
+fn mxfp8_decode_rejects_wrap() {
+    use crate::gemv_mxfp8 as r2;
+    use crate::mxfp8_decode as dec;
+
+    assert!(r2::check_bounds(0, 2048).is_none());
+    assert!(r2::check_bounds(2048, 0).is_none());
+    assert!(r2::check_bounds(2048, 128).is_none());
+    assert!(r2::check_bounds(r2::MAX_N + 1, 2048).is_none());
+    assert!(r2::check_bounds(1usize << 32, 2048).is_none());
+    assert!(r2::check_bounds(2048, r2::MAX_K + 1).is_none());
+    assert!(r2::check_bounds(2048, 1usize << 32).is_none());
+    assert!(r2::check_bounds(8192, 8192).is_some());
+
+    assert!(dec::check_bounds(0, 2048, 2048).is_none());
+    assert!(dec::check_bounds(dec::MAX_M + 1, 2048, 2048).is_none());
+    assert!(dec::check_bounds(1, dec::MAX_N + 1, 2048).is_none());
+    assert!(dec::check_bounds(1, 2048, dec::MAX_K + 1).is_none());
+    assert!(dec::check_bounds(4, 2048, 8192).is_some());
+}
+
+#[test]
 fn fp8_g128_lowers() {
     use tessera_graph::DimName::*;
     use tessera_graph::{DType, Dim, Port};
