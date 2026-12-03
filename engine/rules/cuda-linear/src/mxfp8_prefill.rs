@@ -221,7 +221,7 @@ pub(crate) fn split_red_draft(
 
 const SRC: &str = include_str!("mxfp8_prefill.cu");
 const SMEM_256: usize = 81_920;
-const SMEM_128: usize = 37_376;
+const SMEM_128: usize = 37_888;
 const MIN_ROWS_256: usize = 256;
 const MIN_ROWS_128: usize = 128;
 const MIN_GROUPS_256: usize = 48;

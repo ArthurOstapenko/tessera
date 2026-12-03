@@ -386,28 +386,33 @@ template <u32 NT, bool RELU2, bool ROT_OUT> static __device__ __forceinline__ vo
         if (has_nxt) { x0 += DTR_STRIDE; if constexpr (NT == 16u) x1 += DTR_STRIDE; sr2_load_x_ptr<NT>(sm.k.btab[bst ^ 1u], x0, x1, nv0, nv1, tid); matmul::cp_commit(); }
         sr2_blk_mma_mx8<NT>(wg, sG, has_nxt, sm.k.btab[bst], lane, prev_lane, raw0, raw1, acc);
     }
-    u32 col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u, base = (ob << 7u) + (lane << 2u);
+    u32 bx_e = blockIdx.x, by_e = blockIdx.y;
+    asm volatile("" : "+r"(bx_e), "+r"(by_e));
+    u32 nblk_e = n >> 7u, mb_e = (m + 8u * NT - 1u) / (8u * NT), ob_e, rblk_e;
+    matmul::swizzle(nblk_e, mb_e, bx_e, by_e, ob_e, rblk_e, (nblk_e > 16u) ? 8u : 16u);
+    u32 r0_e = rblk_e * (8u * NT), nr_e = min(8u * NT, m - r0_e), active_ti_e = (nr_e + 7u) >> 3u;
+    u32 col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u, base = (ob_e << 7u) + (lane << 2u);
 #pragma unroll
     for (u32 h = 0u; h < NT; h += E_STEP) {
-        if (h >= active_ti) break;
+        if (h >= active_ti_e) break;
         prim::block_sync();
 #pragma unroll
-        for (u32 ti = 0u; ti < E_STEP; ti++) { u32 r = ((h + ti) << 3u) + rc, lr = (ti << 3u) + rc; if (r < nr) { sm.e.out[lr][col] = acc[h + ti][0]; sm.e.out[lr][col + 8u] = acc[h + ti][2]; } if (r + 1u < nr) { sm.e.out[lr + 1u][col] = acc[h + ti][1]; sm.e.out[lr + 1u][col + 8u] = acc[h + ti][3]; } }
-        prim::block_sync(); u32 n_ti = min(E_STEP, active_ti - h);
+        for (u32 ti = 0u; ti < E_STEP; ti++) { u32 r = ((h + ti) << 3u) + rc, lr = (ti << 3u) + rc; if (r < nr_e) { sm.e.out[lr][col] = acc[h + ti][0]; sm.e.out[lr][col + 8u] = acc[h + ti][2]; } if (r + 1u < nr_e) { sm.e.out[lr + 1u][col] = acc[h + ti][1]; sm.e.out[lr + 1u][col + 8u] = acc[h + ti][3]; } }
+        prim::block_sync(); u32 n_ti = min(E_STEP, active_ti_e - h);
         if constexpr (ROT_OUT) {
 #pragma unroll 1
             for (u32 ti = 0u; ti < n_ti; ti++) {
                 u32 r = ((h + ti) << 3u) + j; float v[4] = {};
-                if (r < nr) { float sv[4], su_dn[4]; trellis::load4(svh + base, sv); trellis::load4(suh_dn + base, su_dn); trellis::load4(&sm.e.out[(ti << 3u) + j][lane << 2u], v); trellis::wht128(v, trellis::INV_SQRT128); v[0] *= sv[0]; v[1] *= sv[1]; v[2] *= sv[2]; v[3] *= sv[3]; if constexpr (RELU2) sr2_relu2_4(v); v[0] *= su_dn[0]; v[1] *= su_dn[1]; v[2] *= su_dn[2]; v[3] *= su_dn[3]; trellis::wht128(v, trellis::INV_SQRT128); }
-                sr2_store_bfrag_mx8(sm.e.rot + ti * DTR_TILE, j, lane, r < nr, v);
+                if (r < nr_e) { float sv[4], su_dn[4]; trellis::load4(svh + base, sv); trellis::load4(suh_dn + base, su_dn); trellis::load4(&sm.e.out[(ti << 3u) + j][lane << 2u], v); trellis::wht128(v, trellis::INV_SQRT128); v[0] *= sv[0]; v[1] *= sv[1]; v[2] *= sv[2]; v[3] *= sv[3]; if constexpr (RELU2) sr2_relu2_4(v); v[0] *= su_dn[0]; v[1] *= su_dn[1]; v[2] *= su_dn[2]; v[3] *= su_dn[3]; trellis::wht128(v, trellis::INV_SQRT128); }
+                sr2_store_bfrag_mx8(sm.e.rot + ti * DTR_TILE, j, lane, r < nr_e, v);
             }
-            prim::block_sync(); u32 rt = (r0 >> 6u) + (h >> 3u), n_v4 = n_ti * (DTR_TILE >> 2u), sub_ti = ((r0 >> 3u) & 7u) + (h & 7u); uint4* dst = reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) + (u64(rt) * nblk + ob) * DTR_STRIDE + sub_ti * DTR_TILE); const uint4* src = reinterpret_cast<const uint4*>(sm.e.rot); for (u32 i = tid; i < n_v4; i += 256u) dst[i] = src[i];
+            prim::block_sync(); u32 rt = (r0_e >> 6u) + (h >> 3u), n_v4 = n_ti * (DTR_TILE >> 2u), sub_ti = ((r0_e >> 3u) & 7u) + (h & 7u); uint4* dst = reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) + (u64(rt) * nblk_e + ob_e) * DTR_STRIDE + sub_ti * DTR_TILE); const uint4* src = reinterpret_cast<const uint4*>(sm.e.rot); for (u32 i = tid; i < n_v4; i += 256u) dst[i] = src[i];
         } else {
             float sv[4]; trellis::load4(svh + base, sv);
 #pragma unroll 1
             for (u32 ti = 0u; ti < n_ti; ti++) {
                 u32 r = ((h + ti) << 3u) + j;
-                if (r < nr) { float v[4]; trellis::load4(&sm.e.out[(ti << 3u) + j][lane << 2u], v); trellis::wht128(v, trellis::INV_SQRT128); v[0] *= sv[0]; v[1] *= sv[1]; v[2] *= sv[2]; v[3] *= sv[3]; if constexpr (RELU2) sr2_relu2_4(v); sr2_store_y4_cs(out + u64(r0 + r) * n + base, make_float4(v[0], v[1], v[2], v[3])); }
+                if (r < nr_e) { float v[4]; trellis::load4(&sm.e.out[(ti << 3u) + j][lane << 2u], v); trellis::wht128(v, trellis::INV_SQRT128); v[0] *= sv[0]; v[1] *= sv[1]; v[2] *= sv[2]; v[3] *= sv[3]; if constexpr (RELU2) sr2_relu2_4(v); sr2_store_y4_cs(out + u64(r0_e + r) * n + base, make_float4(v[0], v[1], v[2], v[3])); }
             }
         }
     }

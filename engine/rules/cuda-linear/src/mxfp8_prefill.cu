@@ -181,7 +181,7 @@ template <u32 NI, u32 QN, u32 SH, u32 C_BASE, u16 BB, bool PIPE_LDM>
 TESSERA_FN void cmx_run_k32(
     const u32 (*sw_st)[20],
     const u32 (*sx_st)[16],
-    const u32 sb4[QN * 2u],
+    const u32* sxs,
     u32 w_base,
     u32 b_off,
     const CmxIdx& idx,
@@ -197,28 +197,25 @@ TESSERA_FN void cmx_run_k32(
     u32 c16 = C_BASE | idx.lb_half;
     u32 sx_base = 0u;
     u32 fb[4];
-    if constexpr (PIPE_LDM || NI == 1u) {
-        u32 mr0 = idx.m_base + idx.lb_row;
-        sx_base = static_cast<u32>(__cvta_generic_to_shared(&sx_st[mr0][prefill_swiz16(idx.lb_row, c16)]));
-    }
+    u32 mr0 = idx.m_base + idx.lb_row;
+    sx_base = static_cast<u32>(__cvta_generic_to_shared(&sx_st[mr0][prefill_swiz16(idx.lb_row, c16)]));
     if constexpr (PIPE_LDM) cmx_ldm4_off(fb, sx_base);
 #pragma unroll
     for (u32 q = 0u; q < QN; q++) {
         u32 fb_nxt[4];
         if constexpr (PIPE_LDM) {
             if (q + 1u < QN) cmx_ldm4_off(fb_nxt, sx_base + ((q + 1u) << 10u));
-        } else if constexpr (NI == 1u) {
-            cmx_ldm4_off(fb, sx_base + (q << 10u));
         } else {
-            u32 mr = idx.m_base + (q << 4u) + idx.lb_row;
-            prefill_ldm4(fb, &sx_st[mr][prefill_swiz16(mr, c16)]);
+            cmx_ldm4_off(fb, sx_base + (q << 10u));
         }
         u32 fb0[2] = {fb[0], fb[1]};
         u32 fb1[2] = {fb[2], fb[3]};
+        u32 sb0 = sxs[idx.m_base + (q << 4u) + idx.g];
+        u32 sb1 = sxs[idx.m_base + (q << 4u) + 8u + idx.g];
 #pragma unroll
         for (u32 ni = 0u; ni < NI; ni++) {
-            prefill_mma_mx8<BB>(acc[ni][q << 1u], fa[ni], fb0, sa[ni], sb4[q << 1u]);
-            prefill_mma_mx8<BB>(acc[ni][(q << 1u) + 1u], fa[ni], fb1, sa[ni], sb4[(q << 1u) + 1u]);
+            prefill_mma_mx8<BB>(acc[ni][q << 1u], fa[ni], fb0, sa[ni], sb0);
+            prefill_mma_mx8<BB>(acc[ni][(q << 1u) + 1u], fa[ni], fb1, sa[ni], sb1);
         }
         if constexpr (PIPE_LDM) {
             if (q + 1u < QN) {
@@ -233,7 +230,7 @@ template <u32 NI, u32 QN, u32 PAR, u16 BB0, u16 BB1, bool PIPE_LDM>
 TESSERA_FN void cmx_compute_k64(
     const u32 (*sw_st)[20],
     const u32 (*sx_st)[16],
-    const u32 sb4[QN * 2u],
+    const u32* sxs,
     u32 s,
     const CmxIdx& idx,
     float acc[NI][QN * 2u][4]) {
@@ -242,8 +239,8 @@ TESSERA_FN void cmx_compute_k64(
     constexpr u32 SH0 = (PAR == 0u) ? 8u : 24u;
     constexpr u32 SH1 = (PAR == 0u) ? 16u : 0u;
     constexpr u32 W1_ADD = (PAR == 0u) ? 8u : 9u;
-    cmx_run_k32<NI, QN, SH0, 0u, BB0, PIPE_LDM>(sw_st, sx_st, sb4, w0, rem, idx, acc);
-    cmx_run_k32<NI, QN, SH1, 2u, BB1, PIPE_LDM>(sw_st, sx_st, sb4, w0 + W1_ADD, rem + 33u, idx, acc);
+    cmx_run_k32<NI, QN, SH0, 0u, BB0, PIPE_LDM>(sw_st, sx_st, sxs, w0, rem, idx, acc);
+    cmx_run_k32<NI, QN, SH1, 2u, BB1, PIPE_LDM>(sw_st, sx_st, sxs, w0 + W1_ADD, rem + 33u, idx, acc);
 }
 
 TESSERA_FN CmxIdx cmx_make_idx_n16(u32 k) {
@@ -260,9 +257,8 @@ TESSERA_FN CmxIdx cmx_make_idx_n16(u32 k) {
 // 256x128x64 3-stage MXFP8 prefill matmul (80 KiB dynamic SMEM).
 struct CmxSrc {
     const u8* __restrict__ xq;
-    const u8* __restrict__ xs;
     const u8* __restrict__ w;
-    u32 m, n, k, nblk, r0, n0;
+    u32 m, n, k, r0, n0;
     u64 row_bytes;
 };
 
@@ -270,42 +266,32 @@ TESSERA_FN CmxSrc cmx_make_src(
     const float* __restrict__ xpre, const u8* __restrict__ w,
     u32 m, u32 n, u32 k, u32 r0, u32 n0) {
     const u8* xq = reinterpret_cast<const u8*>(xpre);
-    return {xq, xq + u64(m) * k, w, m, n, k, k >> 5u, r0, n0, u64(k >> 5u) * 33ull};
-}
-
-template <u32 MI>
-TESSERA_FN void cmx_load_sb4(u32 sb4[MI], const u32* sxs, const CmxIdx& idx) {
-#pragma unroll
-    for (u32 mi = 0u; mi < MI; mi++) sb4[mi] = sxs[idx.m_base + (mi << 3u) + idx.g];
+    return {xq, w, m, n, k, r0, n0, u64(k >> 5u) * 33ull};
 }
 
 template <u32 HALF_M>
 struct CmxCopy {
-    const u8* x0;
-    u64 w0;
     // Packed (wr0, wc0, wr1, wc1, wr2, wc2).
     u32 wrc;
     u32 okm;
 };
 
-template <u32 HALF_M>
+template <u32 HALF_M, bool FULL>
 TESSERA_FN CmxCopy<HALF_M> cmx_make_copy(const CmxSrc& src, const CmxIdx& idx) {
-    u32 c_off = idx.c4 << 4u;
-    const u8* x0 = (HALF_M == 128u) ? (src.xq + u64(src.r0 + idx.r4) * src.k + c_off) : nullptr;
     u32 wr0 = idx.tid / 5u, wc0 = idx.tid - wr0 * 5u;
-    u32 i1 = (HALF_M == 128u) ? (idx.tid + 512u) : (idx.tid + 256u);
+    u32 i1 = idx.tid + 256u;
     u32 wr1 = i1 / 5u, wc1 = i1 - wr1 * 5u;
     u32 i2 = idx.tid + 512u;
     u32 wr2 = i2 / 5u, wc2 = i2 - wr2 * 5u;
-    u64 w0 = (HALF_M == 128u) ? (u64(src.n0 + wr0) * src.row_bytes) : 0ull;
     u32 wrc = wr0 | (wc0 << 7u) | (wr1 << 10u) | (wc1 << 17u) | (wr2 << 20u) | (wc2 << 27u);
-    u32 okm = u32(src.r0 + idx.r4 < src.m)
-            | (u32(src.r0 + idx.r4 + HALF_M < src.m) << 1u)
-            | (u32(src.r0 + idx.tid < src.m) << 2u)
-            | (u32(src.n0 + wr0 < src.n) << 3u)
-            | (u32(src.n0 + wr1 < src.n) << 4u)
-            | (u32(src.n0 + wr2 < src.n) << 5u);
-    return {x0, w0, wrc, okm};
+    u32 okm = FULL ? 0x3Fu
+                   : (u32(src.r0 + idx.r4 < src.m)
+                    | (u32(src.r0 + idx.r4 + HALF_M < src.m) << 1u)
+                    | (u32(src.r0 + idx.tid < src.m) << 2u)
+                    | (u32(src.n0 + wr0 < src.n) << 3u)
+                    | (u32(src.n0 + wr1 < src.n) << 4u)
+                    | (u32(src.n0 + wr2 < src.n) << 5u));
+    return {wrc, okm};
 }
 
 template <u32 HALF_M, bool LOAD_SXS, bool FULL>
@@ -340,9 +326,9 @@ TESSERA_FN void cmx_issue(
     }
     if constexpr (LOAD_SXS) {
         if (idx.tid < 128u) {
-            if constexpr (FULL) cmx_cp4_full(&sxs_dst[idx.tid], src.xs + u64(src.r0 + idx.tid) * src.nblk + (s << 1u));
+            if constexpr (FULL) cmx_cp4_full(&sxs_dst[idx.tid], (src.xq + u64(src.m) * src.k) + u64(src.r0 + idx.tid) * (src.k >> 5u) + (s << 1u));
             else prefill_cp4(
-                &sxs_dst[idx.tid], src.xs + u64(src.r0 + idx.tid) * src.nblk + (s << 1u), (cp.okm & 4u) != 0u);
+                &sxs_dst[idx.tid], (src.xq + u64(src.m) * src.k) + u64(src.r0 + idx.tid) * (src.k >> 5u) + (s << 1u), (cp.okm & 4u) != 0u);
         }
     }
     matmul::cp_commit();
@@ -362,7 +348,7 @@ TESSERA_FN Cmx256Ptrs cmx_make_256_ptrs(const CmxSrc& src, const CmxIdx& idx) {
     u32 c_off = idx.c4 << 4u;
     const u8* x0 = src.xq + u64(src.r0 + idx.r4) * src.k + c_off;
     const u8* x1 = x0 + u64(128u) * src.k;
-    const u8* xs0 = src.xs + u64(src.r0 + idx.tid) * src.nblk;
+    const u8* xs0 = (src.xq + u64(src.m) * src.k) + u64(src.r0 + idx.tid) * (src.k >> 5u);
     u64 w0_off = u64(src.n0 + idx.r4) * src.row_bytes;
     u64 w1_off = u64(src.n0 + idx.tid) * src.row_bytes;
     u32 okm = u32(src.r0 + idx.r4 < src.m)
@@ -420,7 +406,6 @@ TESSERA_FN void cmx_256_step(
     const CmxSrc& src,
     const CmxIdx& idx,
     const Cmx256Ptrs& pt,
-    u32 sb4[16],
     u32 s,
     u32 pbuf,
     bool has_nxt,
@@ -435,8 +420,7 @@ TESSERA_FN void cmx_256_step(
     } else {
         matmul::cp_commit();
     }
-    if constexpr (PAR == 0u) cmx_load_sb4<16u>(sb4, sm.k.sxs[pbuf], idx);
-    cmx_compute_k64<1u, 8u, PAR, BB0, BB1, PIPE_LDM>(sm.k.sw[st], sm.k.sx[st], sb4, s, idx, acc);
+    cmx_compute_k64<1u, 8u, PAR, BB0, BB1, PIPE_LDM>(sm.k.sw[st], sm.k.sx[st], sm.k.sxs[pbuf], s, idx, acc);
     st = (st == 2u) ? 0u : (st + 1u);
     ns = (ns == 2u) ? 0u : (ns + 1u);
 }
@@ -455,10 +439,9 @@ TESSERA_FN void cmx_256_loop(
     u32 st = 0u, ns = 2u;
 #pragma unroll 1
     for (u32 pair = 0u; pair < pairs; pair++) {
-        u32 sb4[16];
         bool has_nxt = (pair + 1u) < pairs;
-        cmx_256_step<0u, 0u, 1u, FULL, PIPE_LDM>(sm, src, idx, pt, sb4, pair << 1u, pair & 1u, has_nxt, st, ns, acc);
-        cmx_256_step<1u, 2u, 3u, FULL, PIPE_LDM>(sm, src, idx, pt, sb4, (pair << 1u) + 1u, pair & 1u, has_nxt, st, ns, acc);
+        cmx_256_step<0u, 0u, 1u, FULL, PIPE_LDM>(sm, src, idx, pt, pair << 1u, pair & 1u, has_nxt, st, ns, acc);
+        cmx_256_step<1u, 2u, 3u, FULL, PIPE_LDM>(sm, src, idx, pt, (pair << 1u) + 1u, pair & 1u, has_nxt, st, ns, acc);
     }
     matmul::cp_wait0();
 }
@@ -506,7 +489,7 @@ union alignas(16) cmx_128_smem {
     struct {
         u32 sx[2][128][16];
         u32 sw[2][128][20];
-        u32 sxs[128];
+        u32 sxs[2][128];
     } k;
     float out[64][132];
 };
@@ -516,32 +499,32 @@ TESSERA_FN void cmx_128_loop(
     cmx_128_smem& sm,
     const CmxSrc& src,
     const CmxIdx& idx,
-    const CmxCopy<64u>& cp,
     u32 pair0,
     u32 pair1,
     float acc[2][8][4]) {
-    if (pair0 < pair1) cmx_issue<64u, true, FULL>(sm.k.sx[0], sm.k.sw[0], sm.k.sxs, src, idx, cp, pair0 << 1u);
+    CmxCopy<64u> cp = cmx_make_copy<64u, FULL>(src, idx);
+    if (pair0 < pair1) {
+        cmx_issue<64u, true, FULL>(sm.k.sx[0], sm.k.sw[0], sm.k.sxs[pair0 & 1u], src, idx, cp, pair0 << 1u);
+    }
 #pragma unroll 1
     for (u32 pair = pair0; pair < pair1; pair++) {
-        u32 s0 = pair << 1u;
+        u32 s0 = pair << 1u, pbuf = pair & 1u;
         bool has_nxt = (pair + 1u) < pair1;
 
-        cmx_issue<64u, false, FULL>(sm.k.sx[1], sm.k.sw[1], sm.k.sxs, src, idx, cp, s0 + 1u);
+        cmx_issue<64u, false, FULL>(sm.k.sx[1], sm.k.sw[1], sm.k.sxs[pbuf], src, idx, cp, s0 + 1u);
         matmul::cp_wait1();
         prim::block_sync();
-        u32 sb4[8];
-        cmx_load_sb4<8u>(sb4, sm.k.sxs, idx);
-        cmx_compute_k64<2u, 4u, 0u, 0u, 1u, false>(sm.k.sw[0], sm.k.sx[0], sb4, s0, idx, acc);
+        cmx_compute_k64<2u, 4u, 0u, 0u, 1u, false>(sm.k.sw[0], sm.k.sx[0], sm.k.sxs[pbuf], s0, idx, acc);
         prim::block_sync();
 
         if (has_nxt) {
-            cmx_issue<64u, true, FULL>(sm.k.sx[0], sm.k.sw[0], sm.k.sxs, src, idx, cp, s0 + 2u);
+            cmx_issue<64u, true, FULL>(sm.k.sx[0], sm.k.sw[0], sm.k.sxs[pbuf ^ 1u], src, idx, cp, s0 + 2u);
             matmul::cp_wait1();
         } else {
             matmul::cp_wait0();
         }
         prim::block_sync();
-        cmx_compute_k64<2u, 4u, 1u, 2u, 3u, false>(sm.k.sw[1], sm.k.sx[1], sb4, s0 + 1u, idx, acc);
+        cmx_compute_k64<2u, 4u, 1u, 2u, 3u, false>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[pbuf], s0 + 1u, idx, acc);
         if (has_nxt) prim::block_sync();
     }
 }
@@ -575,14 +558,13 @@ TESSERA_FN void cmx_128_run(
     u32 pair1 = SPLIT ? (((p + 1u) * pairs) / ks) : pairs;
     CmxSrc src = cmx_make_src(xpre, w, m, n, k, r0, n0);
     CmxIdx idx = cmx_make_idx(k);
-    CmxCopy<64u> cp = cmx_make_copy<64u>(src, idx);
     float acc[2][8][4] = {};
 
     if constexpr (!EPI) {
-        if (r0 + 128u <= m && n0 + 128u <= n) cmx_128_loop<true>(sm, src, idx, cp, pair0, pair1, acc);
-        else cmx_128_loop<false>(sm, src, idx, cp, pair0, pair1, acc);
+        if (r0 + 128u <= m && n0 + 128u <= n) cmx_128_loop<true>(sm, src, idx, pair0, pair1, acc);
+        else cmx_128_loop<false>(sm, src, idx, pair0, pair1, acc);
     } else {
-        cmx_128_loop<false>(sm, src, idx, cp, pair0, pair1, acc);
+        cmx_128_loop<false>(sm, src, idx, pair0, pair1, acc);
     }
 
     u32 sr = idx.tid >> 5u, sc4 = (idx.tid & 31u) << 2u;
