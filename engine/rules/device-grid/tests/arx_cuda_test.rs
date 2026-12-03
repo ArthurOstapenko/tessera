@@ -1,0 +1,407 @@
+//! Communicating two-rank CUDA parity tests for ARX collective kernels.
+
+#![cfg(feature = "cuda")]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use tessera_device_grid::arx;
+use tessera_engine_comm::ArxLink;
+use tessera_gpukit::cuda::Context;
+use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
+use tessera_gpukit::launch::{KernelArgs, Launch};
+use tessera_mem::Backing;
+
+const CTL_RING: usize = 16;
+const RING_CAP: usize = 64;
+const WORK_WORDS: usize = 7;
+const MODE_SCATTER_PIECE: u64 = 3;
+const MODE_FULL_SINGLE: u64 = 5;
+const TAIL_TAG: u64 = 0x7FF5_D1A9_0000_0000;
+const FLAG_STRIDE: u64 = 32;
+const LANES_SINGLE_BIT: u32 = 1 << 16;
+
+fn f32_to_bf16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let lsb = (bits >> 16) & 1;
+    ((bits.wrapping_add(0x7FFF + lsb)) >> 16) as u16
+}
+
+fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits(u32::from(b) << 16)
+}
+
+struct RankArena {
+    send_h: u64,
+    send_d: u64,
+    recv_h: u64,
+    recv_d: u64,
+    flag_h: u64,
+    flag_d: u64,
+    ctl_h: u64,
+    ctl_d: u64,
+    state: DeviceBuffer<Context>,
+    blocks: DeviceBuffer<Context>,
+}
+
+impl RankArena {
+    fn new(ctx: &Context) -> Self {
+        let (send_h, send_d) = ctx.pin(2 * ArxLink::SEND_BYTES).unwrap();
+        let (recv_h, recv_d) = ctx.pin(4 * ArxLink::SLOT_BYTES).unwrap();
+        let (flag_h, flag_d) = ctx.pin(4096).unwrap();
+        let (ctl_h, ctl_d) = ctx.pin(8192).unwrap();
+        unsafe {
+            std::ptr::write_bytes(flag_h as *mut u8, 0, 4096);
+            std::ptr::write_bytes(ctl_h as *mut u8, 0, 8192);
+        }
+        let state = DeviceBuffer::alloc(ctx, 256).unwrap();
+        let blocks = DeviceBuffer::alloc(ctx, 160).unwrap();
+        state.zero().unwrap();
+        blocks.zero().unwrap();
+        Self {
+            send_h,
+            send_d,
+            recv_h,
+            recv_d,
+            flag_h,
+            flag_d,
+            ctl_h,
+            ctl_d,
+            state,
+            blocks,
+        }
+    }
+
+    fn free(&self, ctx: &Context) {
+        ctx.unpin(self.send_h);
+        ctx.unpin(self.recv_h);
+        ctx.unpin(self.flag_h);
+        ctx.unpin(self.ctl_h);
+    }
+}
+
+struct LoopbackGuard<'a> {
+    ctx: &'a Context,
+    arenas: [RankArena; 2],
+    stop: Arc<AtomicBool>,
+    proxy: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for LoopbackGuard<'_> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.proxy.take() {
+            let _ = h.join();
+        }
+        let _ = self.ctx.synchronize();
+        for a in &self.arenas {
+            a.free(self.ctx);
+        }
+    }
+}
+
+fn spawn_loopback(
+    ranks: &[(u64, u64, u64, u64); 2],
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    let info = *ranks;
+    thread::spawn(move || {
+        let mut done = [0u64; 2];
+        while !stop.load(Ordering::Acquire) {
+            let mut worked = false;
+            for r in 0..2usize {
+                let (send_h, _, _, ctl_h) = info[r];
+                let (_, peer_recv_h, peer_flag_h, _) = info[1 - r];
+                let base = CTL_RING + (done[r] as usize % RING_CAP) * WORK_WORDS;
+                let ctl = ctl_h as *const AtomicU64;
+                let tag = unsafe { (*ctl.add(base + WORK_WORDS - 1)).load(Ordering::Acquire) };
+                if tag != done[r] + 1 {
+                    continue;
+                }
+                worked = true;
+                done[r] += 1;
+                let w = |i: usize| unsafe { (*ctl.add(base + i)).load(Ordering::Relaxed) };
+                let (op, seq, piece, slice, lo, hi) = (
+                    w(0),
+                    w(1),
+                    w(2),
+                    w(3) as usize,
+                    w(4) as usize,
+                    w(5) as usize,
+                );
+                let par = (seq & 1) as usize;
+                let len = hi.saturating_sub(lo);
+                let flag = seq * FLAG_STRIDE + piece + 1;
+                let peer = 1 - r;
+                let dst_slot = (par * 2 + r) * ArxLink::SLOT_BYTES + lo;
+                let src_off = if op == MODE_SCATTER_PIECE {
+                    par * ArxLink::SEND_BYTES + peer * slice + lo
+                } else {
+                    par * ArxLink::SEND_BYTES + lo
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        (send_h as *const u8).add(src_off),
+                        (peer_recv_h as *mut u8).add(dst_slot),
+                        len,
+                    );
+                    if op == MODE_FULL_SINGLE {
+                        let tail_off = (len + 7) & !7;
+                        let tail_ptr =
+                            (peer_recv_h as *mut u8).add(dst_slot + tail_off) as *const AtomicU64;
+                        (*tail_ptr).store(flag ^ TAIL_TAG, Ordering::Release);
+                    } else {
+                        let fptr = (peer_flag_h as *const AtomicU64).add(r);
+                        (*fptr).store(flag, Ordering::Release);
+                    }
+                }
+            }
+            if !worked {
+                std::hint::spin_loop();
+            }
+        }
+    })
+}
+
+fn upload_bf16(ctx: &Context, vals: &[u16]) -> DeviceBuffer<Context> {
+    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut buf = DeviceBuffer::alloc(ctx, bytes.len()).unwrap();
+    buf.upload(0, &bytes).unwrap();
+    buf
+}
+
+fn download_bf16(buf: &DeviceBuffer<Context>, n: usize) -> Vec<u16> {
+    let mut raw = vec![0u8; n * 2];
+    buf.download(0, &mut raw).unwrap();
+    raw.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect()
+}
+
+#[test]
+fn arx_cuda_parity() {
+    let Ok(ctx) = cached_context::<Context>() else {
+        return;
+    };
+    let (kernel_src, self_copy, wire) = arx::source();
+    let options = tessera_device::Options::plain(tessera_device::Backend::Cuda);
+    let text = tessera_device::flatten(
+        "arx.cu",
+        kernel_src,
+        &|name| match name {
+            "self_copy.cuh" => Some(self_copy.to_string()),
+            "arx_wire.cuh" => Some(wire.to_string()),
+            _ => None,
+        },
+        &options,
+    )
+    .unwrap()
+    .text;
+    let k_one = ctx.compile(&text, "tessera_arx_one_bf16io_bf16").unwrap();
+    let k_two = ctx.compile(&text, "tessera_arx_two_bf16io_bf16").unwrap();
+    let k_rs = ctx.compile(&text, "tessera_arx_rs_bf16io_bf16").unwrap();
+    let k_norm = ctx
+        .compile(&text, "tessera_arx_one_norm_bf16io_bf16")
+        .unwrap();
+
+    let arenas = [RankArena::new(ctx), RankArena::new(ctx)];
+    ctx.finish().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let info = [
+        (
+            arenas[0].send_h,
+            arenas[0].recv_h,
+            arenas[0].flag_h,
+            arenas[0].ctl_h,
+        ),
+        (
+            arenas[1].send_h,
+            arenas[1].recv_h,
+            arenas[1].flag_h,
+            arenas[1].ctl_h,
+        ),
+    ];
+    let proxy = spawn_loopback(&info, stop.clone());
+    let guard = LoopbackGuard {
+        ctx,
+        arenas,
+        stop,
+        proxy: Some(proxy),
+    };
+    let timeout = (5.0 * ctx.ticks()) as u64;
+
+    let base_args = |r: usize| {
+        let mut a = KernelArgs::new();
+        a.u64(guard.arenas[r].send_d)
+            .u64(guard.arenas[r].recv_d)
+            .u64(guard.arenas[r].flag_d)
+            .u64(guard.arenas[r].ctl_d)
+            .device_ptr(guard.arenas[r].state.device_ptr())
+            .device_ptr(guard.arenas[r].blocks.device_ptr());
+        a
+    };
+
+    // One-shot and two-shot BF16 all_reduce.
+    for (label, kernel, n, grid, lanes) in [
+        ("one-single", &k_one, 64usize, 1u32, 1 | LANES_SINGLE_BIT),
+        ("one-multi", &k_one, 256usize, 1u32, 1),
+        ("two-shot", &k_two, 2048usize, 2u32, 1),
+    ] {
+        let v0: Vec<u16> = (0..n)
+            .map(|i| f32_to_bf16((i % 31) as f32 * 0.25 + 1.0))
+            .collect();
+        let v1: Vec<u16> = (0..n)
+            .map(|i| f32_to_bf16(0.5 - (i % 17) as f32 * 0.125))
+            .collect();
+        let in_b = [upload_bf16(ctx, &v0), upload_bf16(ctx, &v1)];
+        let out_b = [
+            DeviceBuffer::alloc(ctx, n * 2).unwrap(),
+            DeviceBuffer::alloc(ctx, n * 2).unwrap(),
+        ];
+        ctx.finish().unwrap();
+        for r in 0..2 {
+            ctx.set_lane(1 + r as u8);
+            let mut args = base_args(r);
+            args.u64(in_b[r].device_ptr())
+                .u64(out_b[r].device_ptr())
+                .u32(n as u32)
+                .u32(r as u32)
+                .u32(2)
+                .u32(lanes)
+                .u64(timeout);
+            ctx.launch(kernel, (grid, 1, 1), (256, 1, 1), 0, &mut args)
+                .unwrap();
+        }
+        ctx.set_lane(0);
+        ctx.synchronize().unwrap();
+        for (r, ob) in out_b.iter().enumerate() {
+            let got = download_bf16(ob, n);
+            for i in 0..n {
+                let want = f32_to_bf16(bf16_to_f32(v0[i]) + bf16_to_f32(v1[i]));
+                assert_eq!(got[i], want, "{label} r={r} i={i}");
+            }
+        }
+    }
+
+    // Multi-chunk reduce_scatter (two chunks with parity flip).
+    {
+        let part = 128usize;
+        let total = part * 2;
+        let v0: Vec<u16> = (0..total)
+            .map(|i| f32_to_bf16((i as f32) * 0.125))
+            .collect();
+        let v1: Vec<u16> = (0..total)
+            .map(|i| f32_to_bf16(1.0 + (i as f32) * 0.0625))
+            .collect();
+        let in_b = [upload_bf16(ctx, &v0), upload_bf16(ctx, &v1)];
+        let out_b = [
+            DeviceBuffer::alloc(ctx, part * 2).unwrap(),
+            DeviceBuffer::alloc(ctx, part * 2).unwrap(),
+        ];
+        ctx.finish().unwrap();
+        for r in 0..2 {
+            ctx.set_lane(1 + r as u8);
+            let mut args = base_args(r);
+            args.u64(in_b[r].device_ptr())
+                .u64(out_b[r].device_ptr())
+                .u32(part as u32)
+                .u32(64)
+                .u32(r as u32)
+                .u32(2)
+                .u32(1)
+                .u64(timeout);
+            ctx.launch(&k_rs, (2, 1, 1), (256, 1, 1), 0, &mut args)
+                .unwrap();
+        }
+        ctx.set_lane(0);
+        ctx.synchronize().unwrap();
+        for (r, ob) in out_b.iter().enumerate() {
+            let got = download_bf16(ob, part);
+            for (i, &g) in got.iter().enumerate() {
+                let idx = r * part + i;
+                let want = f32_to_bf16(bf16_to_f32(v0[idx]) + bf16_to_f32(v1[idx]));
+                assert_eq!(g, want, "rs_bf16 r={r} i={i}");
+            }
+        }
+    }
+
+    // Fused BF16 add+norm across the 8192 cache cutoff.
+    for width in [64usize, 8256usize] {
+        let mut prev_out: Option<Vec<u16>> = None;
+        for with_save in [false, true] {
+            // Sum rounds in BF16 before residual add.
+            let v0 = vec![f32_to_bf16(1.0); width];
+            let v1 = vec![f32_to_bf16(0.005859375); width];
+            let resid = vec![f32_to_bf16(-1.0); width];
+            let weight = vec![f32_to_bf16(1.0); width];
+            let in_b = [upload_bf16(ctx, &v0), upload_bf16(ctx, &v1)];
+            let res_b = upload_bf16(ctx, &resid);
+            let w_b = upload_bf16(ctx, &weight);
+            let out_b = [
+                DeviceBuffer::alloc(ctx, width * 2).unwrap(),
+                DeviceBuffer::alloc(ctx, width * 2).unwrap(),
+            ];
+            let save_b = [
+                DeviceBuffer::alloc(ctx, width * 2).unwrap(),
+                DeviceBuffer::alloc(ctx, width * 2).unwrap(),
+            ];
+            let eps = 1e-6f32;
+            ctx.finish().unwrap();
+            for r in 0..2 {
+                ctx.set_lane(1 + r as u8);
+                let mut args = base_args(r);
+                args.u64(in_b[r].device_ptr())
+                    .u64(res_b.device_ptr())
+                    .u64(w_b.device_ptr())
+                    .u64(out_b[r].device_ptr())
+                    .u64(if with_save { save_b[r].device_ptr() } else { 0 })
+                    .u32(1)
+                    .u32(width as u32)
+                    .u32(eps.to_bits())
+                    .u32(1)
+                    .u32(r as u32)
+                    .u32(2)
+                    .u32(1)
+                    .u64(timeout);
+                ctx.launch(&k_norm, (1, 1, 1), (256, 1, 1), 0, &mut args)
+                    .unwrap();
+            }
+            ctx.set_lane(0);
+            ctx.synchronize().unwrap();
+
+            // Expected: round_bf16(r0 + r1) + resid = 0.0078125.
+            let ar_rounded = bf16_to_f32(f32_to_bf16(bf16_to_f32(v0[0]) + bf16_to_f32(v1[0])));
+            let s_val = ar_rounded + bf16_to_f32(resid[0]);
+            let inv = 1.0f32 / (s_val * s_val + eps).sqrt();
+            let want_out = bf16_to_f32(f32_to_bf16(s_val * inv));
+            let want_save = f32_to_bf16(s_val);
+            // Skipping BF16 rounding shifts save by 25%.
+            for r in 0..2 {
+                let got_out = download_bf16(&out_b[r], width);
+                for i in [0, width / 2, width - 1] {
+                    let g = bf16_to_f32(got_out[i]);
+                    assert!(
+                        (g - want_out).abs() <= 1e-2,
+                        "one_norm width={width} save={with_save} r={r} i={i}: got {g} want {want_out}"
+                    );
+                }
+                if r == 0 {
+                    if let Some(ref p) = prev_out {
+                        assert_eq!(got_out, *p, "one_norm width={width} save vs no-save drift");
+                    } else {
+                        prev_out = Some(got_out);
+                    }
+                }
+                if with_save {
+                    let got_save = download_bf16(&save_b[r], width);
+                    assert_eq!(got_save[0], want_save, "one_norm save width={width} r={r}");
+                    assert_eq!(got_save[width - 1], want_save);
+                }
+            }
+        }
+    }
+
+    drop(guard);
+}

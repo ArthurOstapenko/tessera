@@ -202,10 +202,6 @@ fn pinned_form(
     if matches!(op, Op::Append(_)) {
         return pins.kept;
     }
-    let facts = stage.map(Stage::facts);
-    if facts.is_some_and(|f| f.lower == Lower::Crossing) {
-        return F32_FORM;
-    }
     if let Some(role) = role {
         if role == Role::Logits
             && let Some(form) = pins.site_form(Site::Logits)
@@ -213,6 +209,14 @@ fn pinned_form(
             return form;
         }
         return pins.outputs;
+    }
+    let facts = stage.map(Stage::facts);
+    if facts.is_some_and(|f| f.lower == Lower::Crossing) {
+        return if pins.activations.name() == "bf16" {
+            pins.activations
+        } else {
+            F32_FORM
+        };
     }
     let routed = in_moe && pins.site_form(Site::Router).is_some();
     let pin = facts.map(|f| f.pin).filter(|p| *p != Pin::Plain);

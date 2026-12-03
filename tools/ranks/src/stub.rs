@@ -14,7 +14,7 @@ use tessera_gpukit::backend::OnGpu;
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::Launch;
 use tessera_graph::DType;
-use tessera_run::Sum;
+use tessera_run::{SliceOp, Sum};
 
 const STUB: &str = include_str!("all_reduce_stub.cu");
 /// Floats per part, and threads per block.
@@ -247,7 +247,16 @@ where
     rs_out.zero()?;
     gr_out.zero()?;
     let (fp, rp, gp) = (from.device_ptr(), rs_out.device_ptr(), gr_out.device_ptr());
-    if !sum.reduce_scatter(fp, rp, start, part, n, wire)? {
+    let rs_op = SliceOp {
+        from: fp,
+        to: rp,
+        start,
+        len: part,
+        total: n,
+        wire,
+        bf16: false,
+    };
+    if !sum.reduce_scatter(rs_op)? {
         return Ok(0);
     }
     let mut wrong = 0usize;
@@ -264,19 +273,24 @@ where
     ctx.finish()?;
     sum.check()?;
     wrong += check_buf(&rs_out, part, start)?;
-    let (rs_us, rs_g_us) = time_op(ctx, boot, sum, rounds, |s| {
-        s.reduce_scatter(fp, rp, start, part, n, wire)
-    })?;
+    let (rs_us, rs_g_us) = time_op(ctx, boot, sum, rounds, |s| s.reduce_scatter(rs_op))?;
     wrong += check_buf(&rs_out, part, start)?;
-    let gr_ok = sum.gather_rows(rp, gp, start, part, n, wire)?;
+    let gr_op = SliceOp {
+        from: rp,
+        to: gp,
+        start,
+        len: part,
+        total: n,
+        wire,
+        bf16: false,
+    };
+    let gr_ok = sum.gather_rows(gr_op)?;
     let (mut gr_us, mut gr_g_us) = (0.0, 0.0);
     if gr_ok {
         ctx.finish()?;
         sum.check()?;
         wrong += check_buf(&gr_out, n, 0)?;
-        (gr_us, gr_g_us) = time_op(ctx, boot, sum, rounds, |s| {
-            s.gather_rows(rp, gp, start, part, n, wire)
-        })?;
+        (gr_us, gr_g_us) = time_op(ctx, boot, sum, rounds, |s| s.gather_rows(gr_op))?;
         wrong += check_buf(&gr_out, n, 0)?;
         // Verify peer-only overlap: from aliases a peer's output slice.
         if ranks > 1 && sums == Sums::Arx {
@@ -287,7 +301,11 @@ where
             aliased[peer * part..(peer + 1) * part].copy_from_slice(&mine_rs);
             gr_out.write_f32(&aliased)?;
             let peer_ptr = gp + (peer * part * 4) as u64;
-            if sum.gather_rows(peer_ptr, gp, start, part, n, wire)? {
+            let peer_op = SliceOp {
+                from: peer_ptr,
+                ..gr_op
+            };
+            if sum.gather_rows(peer_op)? {
                 ctx.finish()?;
                 sum.check()?;
                 wrong += check_buf(&gr_out, n, 0)?;
