@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.3](https://github.com/kindlingai/tessera/compare/v0.5.2...v0.5.3) (2026-12-03)
+
+
+### Features
+
+* **rocm:** add RDNA4 (gfx1200/gfx1201) platform, WMMA, FP8, and DPP support ([#1724](https://github.com/kindlingai/tessera/issues/1724)) ([610641b](https://github.com/kindlingai/tessera/commit/610641b0213307dd9dfa74531044ed35f6756e81))
+
+
+### Bug Fixes
+
+* **publish:** leave crates with git dependencies off crates.io ([#1794](https://github.com/kindlingai/tessera/issues/1794)) ([97cfc9a](https://github.com/kindlingai/tessera/commit/97cfc9ade795b48c1ec3f7fcdde882b84c2eccfb))
+
 ## [0.5.2](https://github.com/kindlingai/tessera/compare/v0.5.1...v0.5.2) (2026-12-03)
 
 
