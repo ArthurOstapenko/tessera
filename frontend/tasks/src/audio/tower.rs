@@ -1,8 +1,8 @@
 //! Audio encoder worker thread for speech-to-text models.
 
 use crate::Error;
-use crate::audio::{PackedAudio, log_mel, pack_audio};
-use crate::vision::tower::{ModelJob, expand_prompt, spawn_model_worker};
+use crate::audio::{PackedAudio, log_mel, longest_chunk, pack_audio};
+use crate::vision::tower::{MakeInputs, ModelJob, expand_prompt, spawn_model_worker};
 use std::sync::{Mutex, mpsc};
 use tessera_bundle::DecoderAudio;
 use tessera_engine::{Settings, VisualPrompt};
@@ -25,6 +25,8 @@ impl AudioTower {
         let n_window = aud.n_window;
         let n_window_infer = aud.n_window_infer;
         let max_frames = aud.max_frames;
+        let longest = move || longest_chunk(n_window, n_window_infer, d_model, max_frames);
+        let largest = tessera_engine::sizer::counting().then(|| Box::new(longest) as MakeInputs);
         let (jobs, ()) = spawn_model_worker(
             "tessera-audio",
             settings,
@@ -33,6 +35,7 @@ impl AudioTower {
                 Ok((l.graph, l.weights, l.pins, ()))
             },
             PackedAudio::into_tensors,
+            largest,
         )?;
         Ok(Self {
             jobs,

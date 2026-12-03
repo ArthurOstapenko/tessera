@@ -521,17 +521,9 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
         ));
         let worker_state = state.clone();
         let (ready, opened) = mpsc::channel();
-        let check = tessera_engine::check::current_scope();
-        let sizer = tessera_engine::sizer::current_scope();
+        let open = crate::worker::scoped(open);
         std::thread::spawn(move || {
-            let open = || match sizer {
-                Some(scope) => scope.run(open),
-                None => open(),
-            };
-            let result = match check {
-                Some(scope) => scope.run(open),
-                None => open(),
-            };
+            let result = open();
             let (mut target, meta, limits) = match result {
                 Ok(v) => v,
                 Err(e) => {

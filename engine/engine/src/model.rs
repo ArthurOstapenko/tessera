@@ -224,6 +224,18 @@ impl Model {
         }
     }
 
+    /// Plans a launch on `inputs` without running it.
+    pub fn plan_for(&mut self, inputs: &[Tensor]) -> Result<(), Error> {
+        let Executor::Planned(p) = &mut self.executor else {
+            return Ok(());
+        };
+        let g = &self.graph;
+        let sizes = sizes_of(g, &self.bounded, inputs)?;
+        let (plan, _) = p.plans.upto(g, 0, &sizes, &self.buckets, &p.device)?;
+        p.runner.replan(plan)?;
+        Ok(())
+    }
+
     /// One launch of the forward entry: every output, in order.
     pub fn run(&mut self, inputs: &[Tensor]) -> Result<Vec<Tensor>, Error> {
         let g = &self.graph;

@@ -54,12 +54,13 @@ pub(crate) type LoadedParts<M> = (
     M,
 );
 
-/// Spawns a dedicated worker thread hosting one loaded forward `Model`.
+/// Spawns a worker hosting one `Model`. Sizing plans `largest` too.
 pub(crate) fn spawn_model_worker<I, M, L, F>(
     thread_name: &str,
     settings: Settings,
     load: L,
     into_tensors: F,
+    largest: Option<MakeInputs>,
 ) -> Result<(ModelJobs<I>, M), Error>
 where
     I: Send + 'static,
@@ -69,32 +70,33 @@ where
 {
     let (tx, rx) = mpsc::channel::<ModelJob<I>>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<M, String>>();
+    // Sizing counts the tower: load in the caller's scopes.
+    let open = crate::worker::scoped(move || {
+        let (graph, weights, pins, meta) = load()?;
+        let recipe = Recipe {
+            pins,
+            ..Recipe::default()
+        };
+        let opened = Model::open_loaded(graph, &recipe, &settings, &weights, &Progress::default());
+        let mut model = opened.map_err(|e| e.to_string())?;
+        if let Some(make) = largest {
+            model.plan_for(&make()).map_err(|e| e.to_string())?;
+        }
+        Ok((model, meta))
+    });
     std::thread::Builder::new()
         .name(thread_name.into())
         .spawn(move || {
-            let (graph, weights, pins, meta) = match load() {
-                Ok(v) => v,
+            let mut model = match open() {
+                Ok((model, meta)) => {
+                    let _ = ready_tx.send(Ok(meta));
+                    model
+                }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
                     return;
                 }
             };
-            let recipe = Recipe {
-                pins,
-                ..Recipe::default()
-            };
-            let mut model =
-                match Model::open_loaded(graph, &recipe, &settings, &weights, &Progress::default())
-                {
-                    Ok(m) => {
-                        let _ = ready_tx.send(Ok(meta));
-                        m
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.to_string()));
-                        return;
-                    }
-                };
             while let Ok((packed, reply)) = rx.recv() {
                 let inputs = into_tensors(packed);
                 let res = model
@@ -152,6 +154,7 @@ impl VisionTower {
                 Ok((l.graph, l.weights, l.pins, (l.newline, l.pos_embed)))
             },
             |f: MakeInputs| f(),
+            None,
         )?;
         Ok(Self {
             codec,

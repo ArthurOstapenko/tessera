@@ -402,6 +402,18 @@ fn sinusoids(length: usize, channels: usize) -> Vec<f32> {
     out
 }
 
+/// Encoder inputs for the longest chunk that `transcribe_audio` sends.
+pub(crate) fn longest_chunk(
+    n_window: usize,
+    n_window_infer: usize,
+    d_model: usize,
+    max_frames: usize,
+) -> Vec<Tensor> {
+    let pcm = vec![0.0; SAMPLE_RATE as usize * MAX_CHUNK_SECS];
+    let (mel, frames) = log_mel(&pcm);
+    pack_audio(&mel, frames, n_window, n_window_infer, d_model, max_frames).into_tensors()
+}
+
 /// Packs `[N_MELS, mel_frames]` into Qwen3-ASR audio encoder inputs.
 pub(crate) fn pack_audio(
     mel: &[f32],
