@@ -1,0 +1,193 @@
+//! Lowering and CUDA parity tests for `cuda_gemv_mxfp8_narrow`.
+
+use tessera_cuda_linear as _;
+use tessera_device_linear as _;
+use tessera_kernels as _;
+use tessera_linear as _;
+
+use tessera_gpukit::backend::{Backend, picked};
+use tessera_graph::DimName::Rows;
+use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
+use tessera_interp::{Tensor, run};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
+use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, lower};
+use tessera_run::open;
+use tessera_run_device::testing::runs;
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_trace::{EntryKind, Linear, Model, Port, Role};
+
+fn narrow_graph(n: u64, k: u64) -> Graph {
+    let m = Model::new(vec![Dim::bounded(Rows, 64)]);
+    let w = Linear::of(m.weight(
+        &[PathSeg::Field("proj".into())],
+        TensorType::new(vec![n.into(), k.into()], DType::F32),
+    ));
+    let [x] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Logits,
+            ty: TensorType::new(vec![DimExpr::from(Rows), k.into()], DType::F32),
+        }],
+    );
+    m.finish([(Role::Logits, &x.matmul(&w))])
+}
+
+fn lower_names(
+    (arch, name, units, bw): (&str, &str, usize, f64),
+    (m, n, k): (u64, u64, u64),
+    bf16: bool,
+) -> Vec<String> {
+    let g = narrow_graph(n, k);
+    let mx8 = named("mxfp8").expect("mxfp8 form");
+    let act: &'static dyn Stored = if bf16 { BF16_FORM } else { F32_FORM };
+    let mut plat = Platform::host(Limits {
+        lanes: 32,
+        group_bytes: 48 * 1024,
+        ..Limits::assumed()
+    });
+    (plat.backend, plat.arch, plat.name) = ("cuda".into(), arch.into(), name.into());
+    (plat.units, plat.bandwidth) = (units, bw);
+    let dev = Device::guess(&Settings::default())
+        .on(plat)
+        .pinned(Pins::all(act).pin("proj", mx8))
+        .with_compute(if bf16 { Compute::Bf16 } else { Compute::Exact });
+    lower(&g, 0, &[(Rows, m)], &dev)
+        .expect("lower plan")
+        .steps
+        .iter()
+        .map(|s| s.kernel.name().to_string())
+        .collect()
+}
+
+#[test]
+fn mxfp8_narrow_lower() {
+    let sm120 = ("sm_120", "RTX PRO 6000", 188usize, 1792e9);
+    let gb10 = ("sm_121", "GB10", 48usize, 273e9);
+
+    for (n, k, bf16) in [
+        (256, 8192, true),
+        (256, 8192, false),
+        (512, 8192, true),
+        (128, 4096, true),
+    ] {
+        let names = lower_names(sm120, (1, n, k), bf16);
+        assert!(
+            names.iter().any(|s| s == "cuda_gemv_mxfp8_narrow"),
+            "sm_120 1x{n}x{k} bf16={bf16} got {names:?}"
+        );
+    }
+
+    let gb10_thin = lower_names(gb10, (1, 64, 8192), true);
+    assert!(
+        gb10_thin.iter().any(|s| s == "cuda_gemv_mxfp8_narrow"),
+        "gb10 1x64x8192 got {gb10_thin:?}"
+    );
+    let gb10_kv = lower_names(gb10, (1, 256, 8192), true);
+    assert!(
+        !gb10_kv.iter().any(|s| s == "lanes_mxfp8"),
+        "gb10 1x256x8192 should avoid lanes_mxfp8, got {gb10_kv:?}"
+    );
+
+    for (tag, p) in [("sm_120", sm120), ("gb10", gb10)] {
+        let wide = lower_names(p, (1, 2048, 8192), true);
+        assert!(
+            wide.iter().any(|s| s == "fast_gemv_mxfp8"),
+            "{tag} 1x2048x8192 should stay fast_gemv_mxfp8, got {wide:?}"
+        );
+        assert!(
+            !wide.iter().any(|s| s == "cuda_gemv_mxfp8_narrow"),
+            "{tag} 1x2048x8192 should stay wide, got {wide:?}"
+        );
+
+        let batch = lower_names(p, (2, 256, 8192), true);
+        assert!(
+            !batch.iter().any(|s| s == "cuda_gemv_mxfp8_narrow"),
+            "{tag} 2x256x8192 should not pick narrow m=1, got {batch:?}"
+        );
+    }
+}
+
+fn cuda_live() -> Option<Settings> {
+    if picked() != Some(Backend::Cuda) {
+        return None;
+    }
+    runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda))
+}
+
+fn check_parity(settings: &Settings, n: usize, k: usize, x_bf16: bool, y_bf16: bool) {
+    let g = narrow_graph(n as u64, k as u64);
+    let mx8 = named("mxfp8").expect("mxfp8 form");
+    let x_form: &'static dyn Stored = if x_bf16 { BF16_FORM } else { F32_FORM };
+    let y_form: &'static dyn Stored = if y_bf16 { BF16_FORM } else { F32_FORM };
+    let dev = Device::guess(settings)
+        .pinned(
+            Pins::all(y_form)
+                .pin("proj", mx8)
+                .pin("forward.in.0", x_form),
+        )
+        .with_compute(if x_bf16 || y_bf16 {
+            Compute::Bf16
+        } else {
+            Compute::Exact
+        });
+    let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lower");
+    let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    assert!(
+        names.contains(&"cuda_gemv_mxfp8_narrow"),
+        "1x{n}x{k} x_bf16={x_bf16} y_bf16={y_bf16} lowered to {names:?}"
+    );
+
+    let mut rng = Noise(1000 + n as u64 + k as u64);
+    let w_raw: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.25).collect();
+    let x_raw: Vec<f32> = (0..k).map(|_| rng.draw() * 0.5).collect();
+    let w_q = mx8.roundtrip(&w_raw);
+    let x_q = x_form.roundtrip(&x_raw);
+
+    let w_t = Tensor::f32(vec![n, k], w_q);
+    let x_t = Tensor::f32(vec![1, k], x_q);
+    let expected = run(
+        &g,
+        std::slice::from_ref(&w_t),
+        0,
+        std::slice::from_ref(&x_t),
+    )
+    .expect("interp")
+    .remove(0)
+    .floats()
+    .expect("f32")
+    .to_vec();
+
+    let mut rt = open(plan, settings).expect("open");
+    rt.load(0, w_t.view()).expect("load w");
+    let got = rt
+        .run(&[x_t.view()])
+        .expect("run")
+        .remove(0)
+        .floats()
+        .expect("f32")
+        .to_vec();
+
+    let cos = cosine_f32(&expected, &got);
+    let diff = max_abs_diff(&expected, &got);
+    let tol = if y_bf16 { 0.15 } else { 1e-3 };
+    assert!(
+        cos > 0.9999 && diff <= tol,
+        "1x{n}x{k} x_bf16={x_bf16} y_bf16={y_bf16}: cos={cos:.6} diff={diff:e}"
+    );
+}
+
+#[test]
+fn mxfp8_narrow_parity() {
+    let Some(settings) = cuda_live() else {
+        return;
+    };
+    for (n, k, x_bf16, y_bf16) in [
+        (256, 8192, true, true),
+        (256, 8192, false, false),
+        (128, 2048, true, false),
+        (64, 4096, false, true),
+        (128, 16384, true, true),
+    ] {
+        check_parity(&settings, n, k, x_bf16, y_bf16);
+    }
+}
