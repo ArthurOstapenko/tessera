@@ -203,18 +203,18 @@ fn kernels_view<M>(v: &Value) -> ui::Col<M> {
         .as_str()
         .expect("arch is a string");
     let mut note = vec![
-        ui::span("arch "),
+        ui::span("arch ").style(Token::Muted),
         ui::span(arch.to_owned()).style(Token::Mono),
     ];
     if let Some(nvrtc) = v.get("nvrtc").and_then(|n| n.as_str()) {
-        note.push(ui::span(" · nvrtc "));
+        note.push(ui::span(" · nvrtc ").style(Token::Muted));
         note.push(ui::span(nvrtc.to_owned()).style(Token::Mono));
     }
     if let Some(ptxas) = v.get("ptxas").and_then(|p| p.as_str()) {
-        note.push(ui::span(" · ptxas "));
+        note.push(ui::span(" · ptxas ").style(Token::Muted));
         note.push(ui::span(ptxas.to_owned()).style(Token::Mono));
     }
-    col = col.child(ui::text(note).tone(Tone::Muted));
+    col = col.child(ui::text(note));
     if let Some(kernels) = v.get("kernels").and_then(Value::as_array) {
         col = col.child(kernels_table(kernels));
         for (error, entries) in failures(kernels) {
@@ -359,9 +359,7 @@ fn failed_view<M>(message: &str, hint: Option<&str>) -> ui::Col<M> {
             .child(ui::code(message.to_owned())),
     );
     if let Some(hint) = hint {
-        col = col.child(
-            ui::text(spans![ui::span(hint.to_owned()).style(Token::Muted)]).tone(Tone::Muted),
-        );
+        col = col.child(crate::blocks::muted(hint));
     }
     col
 }

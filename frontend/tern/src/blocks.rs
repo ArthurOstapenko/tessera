@@ -5,14 +5,14 @@ use crate::state::Block;
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
-use tern_sdk::ui::{self, AskAlways, Bound, Extent, MessageSide, Token, Tone};
+use tern_sdk::ui::{self, AskAlways, Bound, Extent, MessageSide, Token};
 use tern_sdk::{Node, spans};
 
 /// The node for one block.
 pub(crate) fn view(block: &Block, now: Duration) -> Node<Msg> {
     match block {
         Block::Steps(steps) => steps.view(now),
-        Block::Answer { text, live } => ui::md(text.as_str()).stream(*live).into(),
+        Block::Answer { text, live } => answer(text, *live).into(),
         Block::Records(records) => records_view(records),
         Block::File { path, blob } => file_view(path, blob.as_ref()).into(),
         Block::Note(text) => note_view(text).into(),
@@ -21,17 +21,29 @@ pub(crate) fn view(block: &Block, now: Duration) -> Node<Msg> {
         Block::User(text) => ui::message()
             .side(MessageSide::End)
             .child(ui::md(text.as_str()))
+            .prop("chatPart", "prompt")
             .into(),
     }
+}
+
+/// Model text as Markdown. Its shell blocks stay text.
+fn answer(text: &str, live: bool) -> ui::Md<Msg> {
+    let md = ui::md(text.trim_start()).stream(live);
+    md.run(false).icons(true)
+}
+
+/// Text in the muted tone.
+pub(crate) fn muted<M>(text: impl Into<String>) -> ui::TextNode<M> {
+    ui::text(spans![ui::span(text.into()).style(Token::Muted)])
 }
 
 /// The node for one chat block. Answers are messages.
 pub(crate) fn chat(block: &Block, now: Duration) -> Node<Msg> {
     match block {
-        Block::Answer { text, live } => {
-            let md = ui::md(text.as_str()).stream(*live);
-            ui::message().child(md).into()
-        }
+        Block::Answer { text, live } => ui::message()
+            .child(answer(text, *live))
+            .prop("chatPart", "reply")
+            .into(),
         other => view(other, now),
     }
 }
@@ -71,13 +83,13 @@ fn file_view(path: &Path, blob: Option<&Result<String, ()>>) -> ui::Col<Msg> {
 }
 
 /// A note: `warning` in its tone, anything else muted.
-fn note_view(text: &str) -> ui::TextNode<Msg> {
+pub(crate) fn note_view<M>(text: &str) -> ui::TextNode<M> {
     match text.strip_prefix("warning") {
         Some(rest) => ui::text(spans![
             ui::span("warning").style(Token::Warning),
             ui::span(rest.to_owned()),
         ]),
-        None => ui::text(text.to_owned()).tone(Tone::Muted),
+        None => muted(text),
     }
 }
 

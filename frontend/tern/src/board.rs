@@ -77,9 +77,24 @@ fn head(page: &Page, now: Duration) -> ui::Row<Msg> {
         .child(badge.key("status"))
 }
 
+/// The model routes' counters: health checks stay out.
+const ROUTES: [&str; 6] = [
+    "tessera:chat_requests_total",
+    "tessera:completion_requests_total",
+    "tessera:embedding_requests_total",
+    "tessera:image_requests_total",
+    "tessera:messages_requests_total",
+    "tessera:response_requests_total",
+];
+
+/// Requests the model routes took.
+pub(crate) fn served() -> u64 {
+    ROUTES.iter().map(|name| metric(name)).sum()
+}
+
 /// The stats strip: requests, throughput, errors, KV rows.
 fn stats(page: &Page) -> ui::Stats<Msg> {
-    let requests = metric("tessera:http_requests_total");
+    let requests = served();
     let running = metric("tessera:requests_running");
     let waiting = metric("tessera:requests_waiting");
     let tokens = metric("tessera:generation_tokens_total");

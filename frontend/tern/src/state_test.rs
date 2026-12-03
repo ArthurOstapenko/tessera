@@ -40,7 +40,7 @@ fn text_splits_steps() {
 }
 
 #[test]
-fn warning_stands_alone() {
+fn warning_joins_card() {
     let mut state = State::default();
     state.report(&start(1), NOW);
     state.note("cache: warm", NOW);
@@ -52,7 +52,7 @@ fn warning_stands_alone() {
     };
     state.report(&done, NOW);
     state.note("ready: in 1 s", NOW);
-    assert_eq!(kinds(&mut state), [json!("card"), json!("text")]);
+    assert_eq!(kinds(&mut state), [json!("card")]);
 }
 
 #[test]

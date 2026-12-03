@@ -59,8 +59,11 @@ impl Row {
         }
         if let Some(newest) = &self.newest {
             let done = format!("{} files done · ", self.children_done);
-            let line = spans![ui::span(done), ui::span(newest).style(Token::Path)];
-            tool = tool.child(ui::text(line).tone("muted"));
+            let line = spans![
+                ui::span(done).style(Token::Muted),
+                ui::span(newest).style(Token::Path)
+            ];
+            tool = tool.child(ui::text(line));
         }
         tool
     }
@@ -74,6 +77,7 @@ pub(crate) struct Steps {
     children: HashSet<u64>,
     facts: Vec<(String, String)>,
     lines: Vec<String>,
+    warnings: Vec<String>,
     settled: Option<Duration>,
 }
 
@@ -127,6 +131,9 @@ impl Steps {
 
     /// One note. A short `key: value` is a fact.
     pub(crate) fn fact(&mut self, note: &str) {
+        if note.starts_with("warning") {
+            return self.warnings.push(note.into());
+        }
         match note.split_once(": ") {
             Some((key, value)) if key.split(' ').count() <= 3 => {
                 self.facts.push((key.into(), value.into()))
@@ -138,6 +145,12 @@ impl Steps {
     /// Ends the group: no more steps join it.
     pub(crate) fn settle(&mut self, now: Duration) {
         self.settled = Some(now);
+    }
+
+    /// The newest open step's part done, in percent.
+    pub(crate) fn percent(&self) -> Option<u8> {
+        let row = self.rows.iter().rev().find(|r| r.end.is_none())?;
+        Some((row.last.fraction()? * 100.0) as u8)
     }
 
     /// Settled, and every step in the group ended.
@@ -168,17 +181,24 @@ impl Steps {
         let mut card = ui::card().collapsible(true).head(head).status(status);
         if stopped {
             card = card.tone("error");
+        } else if !self.warnings.is_empty() {
+            card = card.tone("warning");
         }
         if self.is_settled() {
             let first = self.rows.first().expect("a group starts with a step").start;
             let last = self.rows.iter().filter_map(|r| r.end).max();
             let secs = last.expect("a settled group ended").saturating_sub(first);
             let secs = secs.as_secs_f64();
-            let steps = match self.rows.len() {
-                1 => "1 step".to_owned(),
-                n => format!("{n} steps"),
+            let mut meta = match self.rows.len() {
+                1 => format!("1 step · {secs:.1} s"),
+                n => format!("{n} steps · {secs:.1} s"),
             };
-            card = card.meta(format!("{steps} · {secs:.1} s"));
+            match self.warnings.len() {
+                0 => {}
+                1 => meta.push_str(" · 1 warning"),
+                n => meta.push_str(&format!(" · {n} warnings")),
+            }
+            card = card.meta(meta);
             card = card.collapsed(!stopped);
         }
         for row in &self.rows {
@@ -190,6 +210,13 @@ impl Steps {
     /// The facts as one list, then the other notes.
     fn notes<M>(&self) -> Vec<Node<M>> {
         let mut out = Vec::new();
+        for (i, warning) in self.warnings.iter().enumerate() {
+            out.push(
+                crate::blocks::note_view(warning)
+                    .key(format!("w{i}"))
+                    .into(),
+            );
+        }
         if !self.facts.is_empty() {
             let mut kv = ui::kv().key("facts");
             for (key, value) in &self.facts {
@@ -199,8 +226,7 @@ impl Steps {
         }
         for (i, line) in self.lines.iter().enumerate() {
             out.push(
-                ui::text(line.as_str())
-                    .tone("muted")
+                crate::blocks::muted(line.as_str())
                     .key(format!("l{i}"))
                     .into(),
             );

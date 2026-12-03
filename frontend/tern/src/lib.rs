@@ -14,6 +14,9 @@ mod shown_test;
 mod state;
 #[cfg(test)]
 mod state_test;
+mod status;
+#[cfg(test)]
+mod status_test;
 mod steps;
 #[cfg(test)]
 mod steps_test;
@@ -63,6 +66,8 @@ enum Msg {
     Keep,
     /// Confirms the cancel.
     Stop,
+    /// Tern submitted a line to the chat.
+    Send(String),
 }
 
 impl Shared {
@@ -172,10 +177,15 @@ impl Sink for Tern {
 
     fn show(&mut self, shown: tessera_tasks::task::Shown<'_>) -> bool {
         let node: tern_sdk::Node<Msg> = view(&shown);
+        let failed = match shown {
+            tessera_tasks::task::Shown::Failed(message, _) => Some(message.to_owned()),
+            _ => None,
+        };
         self.0.change(|s, now| {
             if s.closed || s.dead {
                 return false;
             }
+            s.failed = failed;
             s.show(node, now);
             true
         })

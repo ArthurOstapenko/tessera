@@ -2,13 +2,14 @@
 
 use crate::compose::{Compose, Typed};
 use crate::page::Page;
+use crate::status::Report;
 use crate::steps::Steps;
 use crate::{Msg, blocks, board};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tern_sdk::ui::{self, Icon, Tone, Transition, Wrap};
+use tern_sdk::ui::{self, Icon, Transition, Wrap};
 use tern_sdk::{Input, Node, View, nodes};
 use tessera_engine::progress::Event;
 use tessera_tasks::api::watch::Run;
@@ -114,6 +115,8 @@ pub(crate) struct State {
     /// The model the chat talks with.
     pub(crate) model: Option<String>,
     page: Page,
+    /// The command's failure, once shown.
+    pub(crate) failed: Option<String>,
 }
 
 impl State {
@@ -199,11 +202,8 @@ impl State {
         self.push(Block::File { path, blob: None }, now);
     }
 
-    /// A warning stands alone. Other notes join a `Steps` group.
+    /// Notes join the newest `Steps` group, else stand alone.
     pub(crate) fn note(&mut self, text: &str, now: Duration) {
-        if text.starts_with("warning") {
-            return self.push(Block::Note(text.into()), now);
-        }
         let tail = self
             .entries
             .iter_mut()
@@ -214,6 +214,9 @@ impl State {
         {
             entry.built = None;
             return steps.fact(text);
+        }
+        if text.starts_with("warning") {
+            return self.push(Block::Note(text.into()), now);
         }
         // The steps that follow join this note's group.
         let mut steps = Steps::default();
@@ -242,6 +245,42 @@ impl State {
         }
     }
 
+    /// The pane's status, once there is output.
+    pub(crate) fn status(&self) -> Option<Report> {
+        if let Some(i) = self.ask
+            && let Block::Ask {
+                command,
+                answer: None,
+            } = &self.entries[i].block
+        {
+            return Some(Report::Asking(format!("Run {command}?")));
+        }
+        if let Some(error) = &self.failed {
+            return Some(Report::Failed(error.clone()));
+        }
+        match self.mode {
+            Mode::Page => Some(Report::Working(None)),
+            Mode::Chat if !self.compose.waiting => Some(Report::Working(None)),
+            Mode::Chat if self.turns == 0 => Some(Report::Idle),
+            Mode::Chat => Some(Report::Done),
+            Mode::Flow if self.entries.is_empty() => None,
+            Mode::Flow if self.done => Some(Report::Done),
+            Mode::Flow => Some(Report::Working(self.percent())),
+        }
+    }
+
+    /// The newest open step's percent.
+    fn percent(&self) -> Option<u8> {
+        for entry in self.entries.iter().rev() {
+            if let Block::Steps(steps) = &entry.block
+                && !steps.is_settled()
+            {
+                return steps.percent();
+            }
+        }
+        None
+    }
+
     /// One key or control event.
     pub(crate) fn input(&mut self, input: Input<Msg>, now: Duration) {
         if let Input::Key(key) = &input
@@ -255,6 +294,11 @@ impl State {
             self.reply(&input);
         } else if let Input::Msg(Msg::Focus, _) = &input {
             self.refocus = true;
+        } else if let Input::Msg(Msg::Send(line), _) = &input
+            && self.mode == Mode::Chat
+            && self.compose.waiting
+        {
+            self.send(Typed::Line(line.clone()), now);
         } else if let Input::Key(key) = &input
             && self.mode == Mode::Chat
             && let Some(typed) = self.compose.key(key)
@@ -271,7 +315,7 @@ impl State {
 
     /// Quits the page and keeps a line about the server.
     fn leave_page(&mut self, now: Duration) {
-        let requests = board::metric("tessera:http_requests_total");
+        let requests = board::served();
         let up = board::uptime(now.saturating_sub(self.page.start));
         self.push(
             Block::Note(format!("served {requests} requests in {up}")),
@@ -435,8 +479,9 @@ impl State {
         // New turns fade in, and the blocks they push glide.
         let mut main = ui::col().transition(Transition::Layout);
         if self.turns == 0 {
-            let hint = ui::text("Enter sends · Esc ends the chat").tone(Tone::Muted);
-            main = main.child(hint.key("hint").motion_key("hint"));
+            let hint = blocks::muted("Enter sends · Esc ends the chat");
+            let hint = hint.prop("chatPart", "notice").motion_key("hint");
+            main = main.child(hint.key("hint"));
         }
         for (i, entry) in self.entries.iter().enumerate().skip(from) {
             let key = format!("b{i}");
@@ -448,6 +493,8 @@ impl State {
             .text(self.compose.draft())
             .cursor(self.compose.cursor_utf16())
             .placeholder(format!("Message {}", self.model()))
+            .sendable(self.compose.waiting)
+            .on_send(|line| Msg::Send(line.to_owned()))
             .on_focus(Msg::Focus);
         let line = ui::row().key("line").prop(PART, "fold-row").child(editor);
         let model = ui::row()

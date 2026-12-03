@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use tern_sdk::{Error, Font, Options, Session, Surface, SurfaceOptions};
 
 use crate::state::{EDITOR, Mode, State};
+use crate::status::Report;
 use crate::{Msg, SHARED, Shared, board};
 
 /// The open surfaces.
@@ -16,6 +17,8 @@ struct Surfaces {
     flow: Option<Surface>,
     chat: Option<Surface>,
     page: Option<Surface>,
+    /// The last status report written.
+    report: Option<Report>,
 }
 
 /// A connected session, before the command runs.
@@ -33,7 +36,7 @@ pub enum Ended<T> {
 
 /// Handshakes on this thread. `None` without TSP.
 pub fn connect() -> Option<Ui> {
-    let options = Options::new().app("tesserax");
+    let options = Options::new().app("tesserax").feature("send");
     let options = options.version(env!("CARGO_PKG_VERSION"));
     let session = Session::<Msg>::connect(options).ok()??;
     let waker = session.waker()?;
@@ -140,6 +143,13 @@ fn body(
         shared.lock().input(input, shared.now());
         shared.changed.notify_all();
     }
+    let status = shared.lock().status();
+    if status != open.report {
+        if let Some(report) = &status {
+            session.write_raw(report.osc().as_bytes())?;
+        }
+        open.report = status;
+    }
     let refocus = std::mem::take(&mut shared.lock().refocus);
     if refocus && let Some(sf) = open.chat {
         session.focus(sf, Some(EDITOR))?;
@@ -194,6 +204,15 @@ impl Ui {
             if quit || done {
                 if let Some(sf) = open.flow {
                     let _ = session.render(sf, shared.lock().view(shared.now()));
+                }
+                // An interrupt reports idle, an end its outcome.
+                let last = if quit {
+                    Some(Report::Idle)
+                } else {
+                    shared.lock().status()
+                };
+                if let Some(last) = last.filter(|r| open.report.as_ref() != Some(r)) {
+                    let _ = session.write_raw(last.osc().as_bytes());
                 }
                 let _ = session.close();
                 if quit {
