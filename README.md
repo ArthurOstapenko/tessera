@@ -26,6 +26,23 @@ curl -LsSf https://tessera.kindlingai.dev/install | sh
 tessera "start a qwen 0.6b model for me"
 ```
 
+### Multi-node
+
+Multi-node launches are slightly more work: add `rank` and `peers`, and `--moe tp|ep|tp2`. Use
+`--sums p2p` for single-node, multi-gpu setups and `--sums arx` with `--verbs <dev>` or
+`--ring <prev>,.../<next>,...`.
+
+Example:
+
+```
+PEERS="10.0.0.1:29500,10.0.0.2:29500,10.0.0.3:29500,10.0.0.4:29500"
+# On each host (set RANK=0, 1, 2, 3 per host; use --moe tp or --moe ep):
+tessera --model hf:<owner>/<name> serve \
+  --rank "$RANK" --peers "$PEERS" \
+  --moe tp \
+  --sums arx --verbs mlx5_0
+```
+
 ## State
 
 tessera runs models, and many of them fast. PRs are welcome to add new model support, new weight format support,
