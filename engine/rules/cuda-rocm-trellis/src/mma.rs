@@ -169,6 +169,9 @@ fn dtr_source(t: &TrellisMma) -> Source {
     if is_k2_form(t.bits, t.book) {
         defs.push(("MMA_ONLY_K2_GEN", 1));
     }
+    if t.epi != 0 {
+        defs.push(("DTR_EPI", t.epi as usize));
+    }
     trellis_source_with(entry, io_defs(defs, t.x_bf16, t.y_bf16, false))
 }
 
@@ -265,6 +268,7 @@ dtr_mma_kernel! {
         load: mma_load,
         extra: {
             x_bf16: bool,
+            epi: u32,
         }
     }
 }

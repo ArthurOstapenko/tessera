@@ -292,6 +292,7 @@ codes!(
         EPI_TANH_MUL = 11,
         EPI_TANH = 12,
         EPI_ROW_SCALE_ADD = 13,
+        EPI_RELU2 = 14,
     }
 );
 

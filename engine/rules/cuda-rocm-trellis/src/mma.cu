@@ -1,7 +1,12 @@
 #include <tessera/1/core>
+#include <tessera/1/epilogue>
 #include <tessera/1/trellis>
 
 using namespace tessera;
+
+#ifndef DTR_EPI
+#define DTR_EPI 0u
+#endif
 
 #ifndef DTR_T1_BLK
 #define DTR_T1_BLK 4
@@ -173,6 +178,9 @@ static __device__ __forceinline__ void dtr_reduce_rows(
             trellis::wht128(v, trellis::INV_SQRT128);
             v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
         }
+        if constexpr (DTR_EPI != 0u) {
+            for (u32 i = 0u; i < 4u; i++) v[i] = epi::apply(v[i], DTR_EPI, 0.0f);
+        }
         trellis::store_y4(out + u64(r) * n + base, make_float4(v[0], v[1], v[2], v[3]));
     }
 }
@@ -276,6 +284,10 @@ static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8*
         }
         dtr_finish_split<TURNED>(part, svh, out, cnt, is_last, ob, nblk, r0, nr, m, n, ks, tid, j, lane);
     } else if constexpr (!TURNED) {
+        if constexpr (DTR_EPI != 0u) {
+            for (u32 ti = 0u; ti < NT; ti++)
+                for (u32 i = 0u; i < 4u; i++) acc[ti][i] = epi::apply(acc[ti][i], DTR_EPI, 0.0f);
+        }
         trellis::store_tile<NT>(out, r0, m, n, ob << 7u, col, c << 1u, acc);
     } else {
         stage_acc<NT>(acc, nr, col, c, sm.out);
@@ -286,8 +298,12 @@ static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8*
             float v[4];
             trellis::load4(&sm.out[r][lane << 2u], v);
             trellis::wht128(v, trellis::INV_SQRT128);
+            for (u32 i = 0u; i < 4u; i++) v[i] *= sc[i];
+            if constexpr (DTR_EPI != 0u) {
+                for (u32 i = 0u; i < 4u; i++) v[i] = epi::apply(v[i], DTR_EPI, 0.0f);
+            }
             trellis::store_y4(out + u64(r0 + r) * n + base,
-                              make_float4(v[0] * sc[0], v[1] * sc[1], v[2] * sc[2], v[3] * sc[3]));
+                              make_float4(v[0], v[1], v[2], v[3]));
         }
     }
 }

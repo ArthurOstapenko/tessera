@@ -233,7 +233,11 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         };
         return Some(prep_fuse::plan_trellis_pre(tree, at, d, epi, cfg));
     }
-    if epi.mode != 0 {
+    let epi_code = tessera_device::epilogue::code(epi.mode);
+    if epi.mode != 0
+        && (tessera_device::epilogue::has_other(epi.mode)
+            || tessera_device::epilogue::rot_out(epi.mode))
+    {
         return None;
     }
     let ks = dtr_ks(m, n, k, tree, rule);
@@ -254,9 +258,10 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         bits: d.k2,
         book: d.book,
         turned,
-        y_bf16: d.y_bf16,
+        y_bf16: if epi.mode == 0 { d.y_bf16 } else { epi.y_bf16 },
         rocm: RocmSource(None),
         x_bf16: d.x_bf16,
+        epi: epi_code,
         form: d.form,
     };
     Some(Ok(vec![trellis_mma_draft(d, mma)]))

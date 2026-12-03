@@ -2,7 +2,7 @@
 
 use crate::Dense;
 use tessera_device::epilogue::{
-    EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_GELU, EPI_GELU_TANH, EPI_MUL,
+    EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_GELU, EPI_GELU_TANH, EPI_MUL, EPI_RELU2,
     EPI_ROW_SCALE_ADD, EPI_SIGMOID, EPI_SIGMOID_MUL, EPI_SILU, EPI_SILU_MUL, EPI_TANH,
     EPI_TANH_MUL, code,
 };
@@ -191,6 +191,26 @@ fn match_mm_mul_with<S: MmDims>(
     let y_bf16 = node.form.name() == "bf16";
     let y_mx8 = node.form.name() == "mxfp8";
     let (a, b) = (node.args[0], *node.args.get(1)?);
+    if extra_acts
+        && a == b
+        && tree.joins_square(a)
+        && tree.node(a).term == Term::Stage(Stage::Act(Act::Relu))
+        && is_io_with(tree.node(a).form, allow_bf16_io, allow_mx8)
+    {
+        let mat = tree.node(a).args[0];
+        if !tree.root(mat)
+            && let Some(site) = pick(tree, mat)
+            && (!y_mx8 || site.dims().1.is_multiple_of(32))
+        {
+            let epi = Epi {
+                mode: EPI_RELU2,
+                y_bf16,
+                y_mx8,
+                ..Epi::default()
+            };
+            return Some((site, epi));
+        }
+    }
     for (cand, other) in [(a, b), (b, a)] {
         if cand == other
             || tree.root(cand)

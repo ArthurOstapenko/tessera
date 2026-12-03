@@ -797,7 +797,7 @@ impl<'a> Tree<'a> {
     }
 
     /// Map stage read twice by one square.
-    pub(crate) fn joins_square(&self, t: T) -> bool {
+    pub fn joins_square(&self, t: T) -> bool {
         let map = matches!(&self.node(t).term, Term::Stage(s) if map_stage(s).is_some());
         map && !self.leaf(t)
             && !self.appends(t)

@@ -48,6 +48,10 @@ TESSERA_FN float apply(float v, u32 code, float o) {
     if (code == EPI_SIGMOID) return 1.0f / (1.0f + expf(-v));
     if (code == EPI_TANH_MUL) return tanhf(v) * o;
     if (code == EPI_TANH) return tanhf(v);
+    if (code == EPI_RELU2) {
+        float r = fmaxf(v, 0.0f);
+        return r * r;
+    }
     return v;
 }
 
