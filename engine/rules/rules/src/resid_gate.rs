@@ -42,7 +42,7 @@ fn block_rms_inv(sq: f32, width: u32, eps: f32, #[build] lanes: u32, #[build] wa
     rsqrt(tot / width as f32 + eps)
 }
 
-/// Fused optional add, RMS norm, and residual gate.
+/// Fused add, RMS norm, residual gate, and next norm.
 #[kernel]
 #[allow(clippy::too_many_arguments)]
 fn norm_resid_gate_x4(
@@ -51,13 +51,18 @@ fn norm_resid_gate_x4(
     #[form(nw_form)] norm_w: Buf<Dyn>,
     #[form(r_form)] resid: Buf<Dyn>,
     #[form(g_form)] gate: Buf<Dyn>,
+    #[form(nw2_form)] next_w: Buf<Dyn>,
     #[form(o_form)] mut out: BufMut<Dyn>,
+    #[form(no_form)] mut next_out: BufMut<Dyn>,
     rows: u32,
     width: u32,
     eps: f32,
+    next_eps: f32,
     #[build] lanes: u32,
     #[build] warps: u32,
     #[build] has_b: bool,
+    #[build] has_next: bool,
+    #[build] write_resid: bool,
     #[build] trips: u32,
     #[build] cache_slots: usize,
     #[build] exact: bool,
@@ -66,7 +71,9 @@ fn norm_resid_gate_x4(
     #[build] nw_form: &'static dyn Stored,
     #[build] r_form: &'static dyn Stored,
     #[build] g_form: &'static dyn Stored,
+    #[build] nw2_form: &'static dyn Stored,
     #[build] o_form: &'static dyn Stored,
+    #[build] no_form: &'static dyn Stored,
 ) {
     let group_w = warps * lanes;
     let row = gid() / group_w;
@@ -98,6 +105,7 @@ fn norm_resid_gate_x4(
         }
     }
     let inv = block_rms_inv(sq, width, eps, lanes, warps);
+    let mut sq2 = 0.0f32;
     for t in (0..trips).unroll(trips) {
         let col = tid * WIDE + t * (group_w * WIDE);
         if exact || col < width {
@@ -105,15 +113,39 @@ fn norm_resid_gate_x4(
             let rv = resid.load4(row_off + col as u64);
             let gv = gate.load4(col as u64);
             let idx = (t * WIDE) as usize;
-            out.store4(
-                row_off + col as u64,
-                F32x4::new(
-                    blend_one(vals[idx] * inv * nw.x, rv.x, gv.x),
-                    blend_one(vals[idx + 1] * inv * nw.y, rv.y, gv.y),
-                    blend_one(vals[idx + 2] * inv * nw.z, rv.z, gv.z),
-                    blend_one(vals[idx + 3] * inv * nw.w, rv.w, gv.w),
-                ),
-            );
+            let o0 = blend_one(vals[idx] * inv * nw.x, rv.x, gv.x);
+            let o1 = blend_one(vals[idx + 1] * inv * nw.y, rv.y, gv.y);
+            let o2 = blend_one(vals[idx + 2] * inv * nw.z, rv.z, gv.z);
+            let o3 = blend_one(vals[idx + 3] * inv * nw.w, rv.w, gv.w);
+            if write_resid {
+                out.store4(row_off + col as u64, F32x4::new(o0, o1, o2, o3));
+            }
+            if has_next {
+                vals[idx] = o0;
+                vals[idx + 1] = o1;
+                vals[idx + 2] = o2;
+                vals[idx + 3] = o3;
+                sq2 += o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3;
+            }
+        }
+    }
+    if has_next {
+        let inv2 = block_rms_inv(sq2, width, next_eps, lanes, warps);
+        for t in (0..trips).unroll(trips) {
+            let col = tid * WIDE + t * (group_w * WIDE);
+            if exact || col < width {
+                let nw2 = next_w.load4(col as u64);
+                let idx = (t * WIDE) as usize;
+                next_out.store4(
+                    row_off + col as u64,
+                    F32x4::new(
+                        vals[idx] * inv2 * nw2.x,
+                        vals[idx + 1] * inv2 * nw2.y,
+                        vals[idx + 2] * inv2 * nw2.z,
+                        vals[idx + 3] * inv2 * nw2.w,
+                    ),
+                );
+            }
         }
     }
 }
@@ -279,11 +311,17 @@ fn match_pair(tree: &Tree, bmul: T, rmul: T, shape: &[usize], width: usize) -> O
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.has_b { "add_norm_resid_gate" } else { "norm_resid_gate" },
+    name = match (self.has_b, self.has_next) {
+        (true, true) => "add_norm_resid_gate_norm",
+        (false, true) => "norm_resid_gate_norm",
+        (true, false) => "add_norm_resid_gate",
+        (false, false) => "norm_resid_gate",
+    },
     sizes = [self.rows, self.width],
-    work = self.rows * self.width * 10,
+    work = self.rows * self.width * if self.has_next { 12 } else { 10 },
     accepts = nrg_accepts,
     emits = nrg_emits,
+    emits_at = nrg_emits_at,
     needs = nrg_needs(self),
     source = nrg_source(self),
     launches = nrg_launches,
@@ -292,23 +330,31 @@ fn match_pair(tree: &Tree, bmul: T, rmul: T, shape: &[usize], width: usize) -> O
         self.rows,
         self.width,
         self.eps.to_bits(),
+        self.next_eps.to_bits(),
         self.lanes,
         self.warps,
         self.has_b,
+        self.has_next,
+        self.write_resid,
         self.forms.map(|f| f.name()),
         self.out.name(),
+        self.next_out.name(),
     )),
 )]
 struct NormResidGate {
     rows: usize,
     width: usize,
     eps: f32,
+    next_eps: f32,
     lanes: usize,
     warps: u32,
     has_b: bool,
-    // [a, b, norm_w, resid, gate] (b mirrors a when !has_b).
-    forms: [&'static dyn Stored; 5],
+    has_next: bool,
+    write_resid: bool,
+    // [a, b, norm_w, resid, gate, next_w] (b/next_w mirror when absent).
+    forms: [&'static dyn Stored; 6],
     out: &'static dyn Stored,
+    next_out: &'static dyn Stored,
 }
 
 impl NormResidGate {
@@ -324,6 +370,8 @@ impl NormResidGate {
             self.lanes as u32,
             self.warps,
             self.has_b,
+            self.has_next,
+            self.write_resid,
             trips,
             (trips * WIDE) as usize,
             self.width.is_multiple_of(stride),
@@ -332,7 +380,9 @@ impl NormResidGate {
             self.forms[2],
             self.forms[3],
             self.forms[4],
+            self.forms[5],
             self.out,
+            self.next_out,
         )
     }
 }
@@ -345,17 +395,35 @@ fn nrg_accepts(k: &NormResidGate, input: usize, form: &dyn Stored) -> bool {
     } else {
         input + 1
     };
+    if idx == 5 && !k.has_next {
+        return false;
+    }
     k.forms.get(idx).is_some_and(|f| f.name() == form.name())
 }
 
 fn nrg_emits(k: &NormResidGate, form: &dyn Stored) -> bool {
-    k.out.name() == form.name()
+    let target = if k.has_next { k.next_out } else { k.out };
+    target.name() == form.name()
+}
+
+fn nrg_emits_at(k: &NormResidGate, output: usize, form: &dyn Stored) -> bool {
+    match (k.has_next, k.write_resid, output) {
+        (true, _, 0) => k.next_out.name() == form.name(),
+        (true, true, 1) => k.out.name() == form.name(),
+        (false, _, 0) => k.out.name() == form.name(),
+        _ => true,
+    }
 }
 
 fn nrg_needs(k: &NormResidGate) -> Needs {
+    let red_bytes = if k.has_next { 8 } else { 4 };
     Needs {
         lanes: k.lanes,
-        group_bytes: if k.warps > 1 { 4 * k.warps as usize } else { 0 },
+        group_bytes: if k.warps > 1 {
+            red_bytes * k.warps as usize
+        } else {
+            0
+        },
         group_threads: k.warps as usize * k.lanes,
         ..Needs::default()
     }
@@ -374,13 +442,27 @@ fn nrg_launches(k: &NormResidGate, step: &Step) -> Vec<Launch> {
         threads: k.warps as usize * k.lanes,
     };
     let mut args = vec![step.read(0)];
-    if k.has_b {
+    let next_w_idx = if k.has_b {
         args.extend([step.read(1), step.read(2), step.read(3), step.read(4)]);
+        5
     } else {
         args.extend([step.read(0), step.read(1), step.read(2), step.read(3)]);
+        4
+    };
+    if k.has_next {
+        args.push(step.read(next_w_idx));
+        args.push(if k.write_resid {
+            step.out_at(1)
+        } else {
+            step.out()
+        });
+        args.push(step.out_at(0));
+    } else {
+        args.push(step.read(0));
+        args.push(step.out());
+        args.push(step.out());
     }
-    args.push(step.out());
-    args.extend([k.rows.arg(), k.width.arg(), k.eps.arg()]);
+    args.extend([k.rows.arg(), k.width.arg(), k.eps.arg(), k.next_eps.arg()]);
     vec![Launch { args, shape }]
 }
 
@@ -395,23 +477,29 @@ fn nrg_load(k: &NormResidGate, _: usize) -> Option<Load> {
         k.forms[3].bytes(len) as f64,
         k.forms[4].bytes(k.width) as f64,
     ]);
+    if k.has_next {
+        reads.push(k.forms[5].bytes(k.width) as f64);
+    }
     let threads = k.warps as usize * k.lanes;
     let mut flight = (k.forms[0].element_bytes() + k.forms[3].element_bytes()) * WIDE as f64;
     if k.has_b {
         flight += k.forms[1].element_bytes() * WIDE as f64;
     }
+    let written = (if k.write_resid { k.out.bytes(len) } else { 0 })
+        + if k.has_next { k.next_out.bytes(len) } else { 0 };
+    let red_bytes = if k.has_next { 8 } else { 4 };
     Some(Load {
         threads: k.rows * threads,
         group: threads,
         group_bytes: if k.warps > 1 {
-            (4 * k.warps) as f64
+            (red_bytes * k.warps) as f64
         } else {
             0.0
         },
         trips: 1.0,
         trip: k.body().trip(),
         reads,
-        written: k.out.bytes(len) as f64,
+        written: written as f64,
         flight,
     })
 }
@@ -448,7 +536,118 @@ fn match_norm(
     Some((raw, None, nw_t, eps))
 }
 
+fn build_nrg(
+    tree: &Tree,
+    gate_at: T,
+    next: Option<(T, T, f32, &'static dyn Stored)>,
+) -> Option<(NormResidGate, Vec<T>, usize)> {
+    if tree.lanes < 4 {
+        return None;
+    }
+    let node = tree.node(gate_at);
+    if node.term != Term::Stage(Stage::Add) || node.args.len() != 2 {
+        return None;
+    }
+    let width = *node.shape.last()?;
+    let len = tree.elements(gate_at);
+    if len == 0 || !width.is_multiple_of(4) || !len.is_multiple_of(4) {
+        return None;
+    }
+    let [a, b] = [node.args[0], node.args[1]];
+    let reads = match_pair(tree, a, b, &node.shape, width)
+        .or_else(|| match_pair(tree, b, a, &node.shape, width))?;
+    let forms = reads.map(|r| plain(tree.node(r).form));
+    let out = writable(node.form);
+    if !forms.iter().all(|f| float_form(*f)) || !float_form(out) {
+        return None;
+    }
+    let (ra, rb, nw, eps) = match_norm(tree, reads[0], &node.shape, len, width)?;
+    let fa = plain(tree.node(ra).form);
+    let fb = rb.map_or(fa, |t| plain(tree.node(t).form));
+    let fnw = plain(tree.node(nw).form);
+    let (has_next, fnw2, next_eps, next_out) = match next {
+        Some((_, nw2, neps, nout)) => (true, plain(tree.node(nw2).form), neps, nout),
+        None => (false, fnw, 0.0, out),
+    };
+    if !float_form(fa)
+        || !float_form(fb)
+        || !float_form(fnw)
+        || !float_form(fnw2)
+        || !float_form(next_out)
+    {
+        return None;
+    }
+    let max_warps = (1024 / tree.lanes).clamp(1, 32);
+    let need_warps = width.div_ceil(tree.lanes * WIDE as usize);
+    let warps = if width >= 8192 && tree.lanes <= 32 {
+        32
+    } else if width >= 4096 && tree.lanes <= 32 {
+        16
+    } else if width >= 1024 {
+        8
+    } else {
+        4
+    }
+    .min(need_warps)
+    .clamp(1, max_warps) as u32;
+    let k = NormResidGate {
+        rows: len / width,
+        width,
+        eps,
+        next_eps,
+        lanes: tree.lanes,
+        warps,
+        has_b: rb.is_some(),
+        has_next,
+        write_resid: !has_next || tree.root(gate_at),
+        forms: [fa, fb, fnw, forms[1], forms[2], fnw2],
+        out,
+        next_out,
+    };
+    if k.trips() > MAX_CACHE_TRIPS {
+        return None;
+    }
+    let mut nreads = vec![ra];
+    if let Some(t) = rb {
+        nreads.push(t);
+    }
+    nreads.extend([nw, reads[1], reads[2]]);
+    if let Some((_, nw2, _, _)) = next {
+        nreads.push(nw2);
+    }
+    Some((k, nreads, len))
+}
+
+fn propose_with_next_norm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let site: sites::Stage = tree.site(at)?;
+    let (next_eps, true) = site.rms()? else {
+        return None;
+    };
+    let nw2 = site.operand?.0;
+    let gate_at = site.x;
+    if tree.outputs.iter().any(|(o, _)| *o == gate_at)
+        || ((gate_at.0 + 1)..at.0)
+            .map(T)
+            .any(|u| tree.node(u).args.contains(&gate_at))
+    {
+        return None;
+    }
+    if tree.node(gate_at).shape != tree.node(at).shape {
+        return None;
+    }
+    let next_out = writable(tree.node(at).form);
+    let (k, nreads, len) = build_nrg(tree, gate_at, Some((at, nw2, next_eps, next_out)))?;
+    let mut draft = Draft::new(k, nreads, len);
+    if tree.root(gate_at) {
+        draft = draft.also(gate_at, len);
+    }
+    Some(vec![draft])
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if let Some(drafts) = propose_with_next_norm(tree, at) {
+        return Some(drafts);
+    }
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Add) || node.args.len() != 2 {
         return None;
@@ -467,45 +666,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let mut drafts = Vec::with_capacity(2);
-    if tree.lanes >= 4
-        && let Some((ra, rb, nw, eps)) = match_norm(tree, reads[0], &node.shape, len, width)
-    {
-        let fa = plain(tree.node(ra).form);
-        let fb = rb.map_or(fa, |t| plain(tree.node(t).form));
-        let fnw = plain(tree.node(nw).form);
-        if float_form(fa) && float_form(fb) && float_form(fnw) {
-            let max_warps = (1024 / tree.lanes).clamp(1, 32);
-            let need_warps = width.div_ceil(tree.lanes * WIDE as usize);
-            let warps = if width >= 8192 && tree.lanes <= 32 {
-                32
-            } else if width >= 4096 && tree.lanes <= 32 {
-                16
-            } else if width >= 1024 {
-                8
-            } else {
-                4
-            }
-            .min(need_warps)
-            .clamp(1, max_warps) as u32;
-            let k = NormResidGate {
-                rows: len / width,
-                width,
-                eps,
-                lanes: tree.lanes,
-                warps,
-                has_b: rb.is_some(),
-                forms: [fa, fb, fnw, forms[1], forms[2]],
-                out,
-            };
-            if k.trips() <= MAX_CACHE_TRIPS {
-                let mut nreads = vec![ra];
-                if let Some(t) = rb {
-                    nreads.push(t);
-                }
-                nreads.extend([nw, reads[1], reads[2]]);
-                drafts.push(Draft::new(k, nreads, len).choice(0));
-            }
-        }
+    if let Some((k, nreads, len)) = build_nrg(tree, at, None) {
+        drafts.push(Draft::new(k, nreads, len).choice(0));
     }
     drafts.push(
         Draft::new(

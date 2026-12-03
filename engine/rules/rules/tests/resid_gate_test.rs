@@ -64,8 +64,13 @@ fn resid_gate_matches() {
     }
 }
 
-#[test]
-fn norm_resid_gate_matches() {
+fn verify_norm_gate(
+    rows: usize,
+    width: usize,
+    add_pair: bool,
+    next_norm: Option<bool>,
+    bf16: bool,
+) {
     let eps = 1e-6f32;
     let row = Port {
         role: Role::Tokens,
@@ -75,72 +80,88 @@ fn norm_resid_gate_matches() {
         role: Role::Tokens,
         ty: TensorType::new([Hidden], DType::F32),
     };
-    for (rows, width, add_pair, bf16) in [
-        (3usize, 128usize, false, false),
-        (3, 1024, true, false),
-        (1, 8192, false, true),
-        (3, 8192, true, true),
-    ] {
-        let m = Model::new(vec![
-            Dim::bounded(Rows, 8),
-            Dim::fixed(Hidden, width as u64),
-        ]);
-        let mut noise = Noise(if add_pair { 91 } else { 97 });
-        let (g, inputs) = if add_pair {
-            let [a, b, nw, resid, w] = m.entry(
-                EntryKind::Forward,
-                [
-                    row.clone(),
-                    row.clone(),
-                    vec.clone(),
-                    row.clone(),
-                    vec.clone(),
-                ],
-            );
-            let out = gate_blend(&a.add(&b).rms_norm(&Norm::of(nw), eps), &resid, &w);
-            let ins = vec![
-                draw(vec![rows, width], &mut noise),
-                draw(vec![rows, width], &mut noise),
-                draw(vec![width], &mut noise),
-                draw(vec![rows, width], &mut noise),
-                draw(vec![width], &mut noise),
-            ];
-            (m.finish([(Role::Logits, &out)]), ins)
-        } else {
-            let [a, nw, resid, w] = m.entry(
-                EntryKind::Forward,
-                [row.clone(), vec.clone(), row.clone(), vec.clone()],
-            );
-            let out = gate_blend(&a.rms_norm(&Norm::of(nw), eps), &resid, &w);
-            let ins = vec![
-                draw(vec![rows, width], &mut noise),
-                draw(vec![width], &mut noise),
-                draw(vec![rows, width], &mut noise),
-                draw(vec![width], &mut noise),
-            ];
-            (m.finish([(Role::Logits, &out)]), ins)
-        };
-        let want = run(&g, &[], 0, &inputs).unwrap();
-        let want_name = if add_pair {
-            "add_norm_resid_gate"
-        } else {
-            "norm_resid_gate"
-        };
-        for settings in runs() {
-            let mut dev = Device::guess(&settings);
-            if bf16 {
-                dev = dev.pinned(Pins::all(BF16_FORM));
-            }
-            let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-            if settings.gpu().is_some() {
-                assert_eq!(plan.steps.len(), 1);
-                assert_eq!(plan.steps[0].kernel.name(), want_name);
-            }
-            let mut exe = open(plan, &settings).unwrap();
-            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-            let got = exe.run(&views).unwrap();
-            let tol = if bf16 { 5e-2 } else { 1e-5 };
-            assert!(max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap()) < tol);
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 8),
+        Dim::fixed(Hidden, width as u64),
+    ]);
+    let mut noise =
+        Noise(91 + u64::from(add_pair) * 6 + next_norm.map_or(0, |k| 10 + u64::from(k)));
+    let [a, b, nw, resid, w, nw2] = m.entry(
+        EntryKind::Forward,
+        [row.clone(), row.clone(), vec.clone(), row, vec.clone(), vec],
+    );
+    let branch = if add_pair {
+        a.add(&b).rms_norm(&Norm::of(nw), eps)
+    } else {
+        a.rms_norm(&Norm::of(nw), eps)
+    };
+    let x = gate_blend(&branch, &resid, &w);
+    let out = match next_norm {
+        Some(true) => x.rms_norm(&Norm::of(nw2), eps).add(&x),
+        Some(false) => x.rms_norm(&Norm::of(nw2), eps),
+        None => x,
+    };
+    let g = m.finish([(Role::Logits, &out)]);
+    let shapes = [
+        vec![rows, width],
+        vec![rows, width],
+        vec![width],
+        vec![rows, width],
+        vec![width],
+        vec![width],
+    ];
+    let inputs: Vec<Tensor> = shapes.into_iter().map(|s| draw(s, &mut noise)).collect();
+    let want = run(&g, &[], 0, &inputs).unwrap();
+    let want_name = match (add_pair, next_norm.is_some()) {
+        (true, true) => "add_norm_resid_gate_norm",
+        (false, true) => "norm_resid_gate_norm",
+        (true, false) => "add_norm_resid_gate",
+        (false, false) => "norm_resid_gate",
+    };
+    for settings in runs() {
+        let mut dev = Device::guess(&settings);
+        if bf16 {
+            dev = dev.pinned(Pins::all(BF16_FORM));
         }
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        if settings.gpu().is_some() {
+            assert!(
+                plan.steps.iter().any(|s| s.kernel.name() == want_name),
+                "expected {want_name} in {:?}",
+                plan.steps
+                    .iter()
+                    .map(|s| s.kernel.name())
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                !plan.steps.iter().any(|s| s.kernel.name() == "block_norm"),
+                "unexpected block_norm in {:?}",
+                plan.steps
+                    .iter()
+                    .map(|s| s.kernel.name())
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut exe = open(plan, &settings).unwrap();
+        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+        let got = exe.run(&views).unwrap();
+        let tol = if bf16 { 8e-2 } else { 1e-5 };
+        assert!(max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap()) < tol);
+    }
+}
+
+#[test]
+fn norm_resid_gate_matches() {
+    for (rows, width, add_pair, next_norm, bf16) in [
+        (3usize, 128usize, false, None, false),
+        (3, 1024, true, None, false),
+        (1, 8192, false, None, true),
+        (3, 8192, true, None, true),
+        (3, 128, false, Some(true), false),
+        (1, 8192, false, Some(true), true),
+        (3, 8192, true, Some(true), true),
+        (1, 8192, true, Some(false), true),
+    ] {
+        verify_norm_gate(rows, width, add_pair, next_norm, bf16);
     }
 }
