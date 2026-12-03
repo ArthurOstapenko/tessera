@@ -1,11 +1,10 @@
 //! Two-step RMS norm, scale multiply, and mix for small batches.
 
-use super::rms_gather_mix::is_plain_float;
+use super::rms_gather_mix::{is_plain_float, match_pair};
 use tessera_codegen::prelude::*;
-use tessera_graph::Stage;
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{
-    Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, ToArg, Tree,
+    Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, ToArg, Tree,
 };
 
 const WIDE: u32 = 4;
@@ -23,9 +22,12 @@ tessera_lower::knob_table! {
 fn rms_mix_scales(
     #[form(x_form)] x: Buf<Dyn>,
     #[form(w_form)] w: Buf<Dyn>,
+    ids: Buf<U32>,
     mut out: BufMut<F32>,
     rows: u32,
     inner: u32,
+    table_rows: u32,
+    first: u32,
     eps: f32,
     #[build] lanes: u32,
     #[build] warps: u32,
@@ -40,6 +42,13 @@ fn rms_mix_scales(
         return;
     }
     let tid = lid();
+    let id = ids[row as u64];
+    if id < first || id - first >= table_rows {
+        if tid == 0 {
+            out[row as u64] = 0.0f32;
+        }
+        return;
+    }
     let base = row as u64 * inner as u64;
     let mut sq = 0.0f32;
     for t in (0..trips).unroll(trips) {
@@ -70,18 +79,21 @@ fn rms_mix_scales(
     }
 }
 
-/// Applies precomputed row scales and per-element scales, then mixes experts.
+/// Applies row scales and gathered rows, skipping unowned slots.
 #[kernel]
 #[allow(clippy::too_many_arguments)]
 fn rms_scale_mix(
     #[form(x_form)] x: Buf<Dyn>,
-    #[form(s_form)] scale: Buf<Dyn>,
+    #[form(s_form)] table: Buf<Dyn>,
+    ids: Buf<U32>,
     row_scales: Buf<F32>,
     #[form(o_form)] mut out: BufMut<Dyn>,
     outer: u32,
     count: u32,
     inner: u32,
     bpr: u32,
+    table_rows: u32,
+    first: u32,
     #[build] group_w: u32,
     #[build] x_form: &'static dyn Stored,
     #[build] s_form: &'static dyn Stored,
@@ -103,14 +115,17 @@ fn rms_scale_mix(
     let mut a3 = 0.0f32;
     for e in 0..count {
         let pick = (o * count + e) as u64;
-        let rs = row_scales[pick];
-        let off = pick * inner as u64 + col as u64;
-        let vx = x.load4(off);
-        let vs = scale.load4(off);
-        a0 += vx.x * vs.x * rs;
-        a1 += vx.y * vs.y * rs;
-        a2 += vx.z * vs.z * rs;
-        a3 += vx.w * vs.w * rs;
+        let id = ids[pick];
+        if id >= first && id - first < table_rows {
+            let local_id = id - first;
+            let rs = row_scales[pick];
+            let vx = x.load4(pick * inner as u64 + col as u64);
+            let vs = table.load4(local_id as u64 * inner as u64 + col as u64);
+            a0 += vx.x * vs.x * rs;
+            a1 += vx.y * vs.y * rs;
+            a2 += vx.z * vs.z * rs;
+            a3 += vx.w * vs.w * rs;
+        }
     }
     out.store4(
         o as u64 * inner as u64 + col as u64,
@@ -135,6 +150,7 @@ fn rms_scale_mix(
         self.eps.to_bits(),
         self.lanes,
         self.warps,
+        self.table_rows,
         self.x_form.name(),
         self.w_form.name(),
     )),
@@ -142,6 +158,8 @@ fn rms_scale_mix(
 struct RmsMixScales {
     rows: usize,
     inner: usize,
+    table_rows: usize,
+    first: usize,
     eps: f32,
     lanes: usize,
     warps: u32,
@@ -178,13 +196,12 @@ fn made_source(mut body: tessera_codegen::ir::Body, prefix: &str) -> Source {
 }
 
 fn scales_accepts(k: &RmsMixScales, input: usize, form: &dyn Stored) -> bool {
-    matches!(
-        (input, form.name()),
-        (0, n) if n == k.x_form.name()
-    ) || matches!(
-        (input, form.name()),
-        (1, n) if n == k.w_form.name()
-    )
+    match input {
+        0 => form.name() == k.x_form.name(),
+        1 => form.name() == k.w_form.name(),
+        2 => form.name() == "u32",
+        _ => false,
+    }
 }
 
 fn scales_needs(k: &RmsMixScales) -> Needs {
@@ -196,25 +213,42 @@ fn scales_needs(k: &RmsMixScales) -> Needs {
     }
 }
 
-fn scales_launches(k: &RmsMixScales, step: &Step) -> Vec<Launch> {
-    let body = k.body();
-    let grid = Shape::Grid {
-        across: k.rows,
+fn grid_launch(
+    body: tessera_codegen::ir::Body,
+    step: &Step,
+    across: usize,
+    threads: usize,
+    scalars: &[(&str, Arg)],
+) -> Vec<Launch> {
+    let shape = Shape::Grid {
+        across,
         down: 1,
-        threads: k.warps as usize * k.lanes,
+        threads,
     };
     vec![Launch::of(
         &body,
         step,
         false,
-        &|name| match name {
-            "rows" => k.rows.arg(),
-            "inner" => k.inner.arg(),
-            "eps" => k.eps.arg(),
-            other => panic!("rms_mix_scales has no field `{other}`"),
+        &|name| {
+            scalars
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("unexpected scalar `{name}`"))
         },
-        grid,
+        shape,
     )]
+}
+
+fn scales_launches(k: &RmsMixScales, step: &Step) -> Vec<Launch> {
+    let args = [
+        ("rows", k.rows.arg()),
+        ("inner", k.inner.arg()),
+        ("table_rows", k.table_rows.arg()),
+        ("first", k.first.arg()),
+        ("eps", k.eps.arg()),
+    ];
+    grid_launch(k.body(), step, k.rows, k.warps as usize * k.lanes, &args)
 }
 
 fn scales_load(k: &RmsMixScales, _: usize) -> Option<Load> {
@@ -232,6 +266,7 @@ fn scales_load(k: &RmsMixScales, _: usize) -> Option<Load> {
         reads: vec![
             k.x_form.bytes(k.rows * k.inner) as f64,
             k.w_form.bytes(k.rows) as f64,
+            (4 * k.rows) as f64,
         ],
         written: (4 * k.rows) as f64,
         flight: k.x_form.element_bytes() * WIDE as f64,
@@ -253,6 +288,7 @@ fn scales_load(k: &RmsMixScales, _: usize) -> Option<Load> {
         self.outer,
         self.count,
         self.inner,
+        self.table_rows,
         self.group,
         self.x_form.name(),
         self.s_form.name(),
@@ -263,6 +299,8 @@ struct RmsScaleMix {
     outer: usize,
     count: usize,
     inner: usize,
+    table_rows: usize,
+    first: usize,
     group: usize,
     x_form: &'static dyn Stored,
     s_form: &'static dyn Stored,
@@ -290,36 +328,28 @@ fn mix_accepts(k: &RmsScaleMix, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form.name() == k.x_form.name(),
         1 => form.name() == k.s_form.name(),
-        2 => form.name() == "f32",
+        2 => form.name() == "u32",
+        3 => form.name() == "f32",
         _ => false,
     }
 }
 
 fn mix_launches(k: &RmsScaleMix, step: &Step) -> Vec<Launch> {
-    let body = k.body();
     let bpr = k.bpr();
-    let grid = Shape::Grid {
-        across: k.outer * bpr,
-        down: 1,
-        threads: k.group,
-    };
-    vec![Launch::of(
-        &body,
-        step,
-        false,
-        &|name| match name {
-            "outer" => k.outer.arg(),
-            "count" => k.count.arg(),
-            "inner" => k.inner.arg(),
-            "bpr" => bpr.arg(),
-            other => panic!("rms_scale_mix has no field `{other}`"),
-        },
-        grid,
-    )]
+    let args = [
+        ("outer", k.outer.arg()),
+        ("count", k.count.arg()),
+        ("inner", k.inner.arg()),
+        ("bpr", bpr.arg()),
+        ("table_rows", k.table_rows.arg()),
+        ("first", k.first.arg()),
+    ];
+    grid_launch(k.body(), step, k.outer * bpr, k.group, &args)
 }
 
 fn mix_load(k: &RmsScaleMix, _: usize) -> Option<Load> {
     let elems = k.outer * k.count * k.inner;
+    let tbl_rows = (k.outer * k.count).min(k.table_rows);
     Some(Load {
         threads: k.outer * k.bpr() * k.group,
         group: k.group,
@@ -328,31 +358,13 @@ fn mix_load(k: &RmsScaleMix, _: usize) -> Option<Load> {
         trip: k.body().trip(),
         reads: vec![
             k.x_form.bytes(elems) as f64,
-            k.s_form.bytes(elems) as f64,
+            k.s_form.bytes(tbl_rows * k.inner) as f64,
+            (4 * k.outer * k.count) as f64,
             (4 * k.outer * k.count) as f64,
         ],
         written: k.o_form.bytes(k.outer * k.inner) as f64,
         flight: (k.x_form.element_bytes() + k.s_form.element_bytes()) * WIDE as f64,
     })
-}
-
-/// Matches `rms(x)` paired with an already-materialized `scale` tensor.
-fn match_rms_scale(tree: &Tree, args: [T; 2], shape: &[usize]) -> Option<(T, f32, T)> {
-    let try_one = |rms_t: T, scale_t: T| -> Option<(T, f32, T)> {
-        if tree.root(rms_t) {
-            return None;
-        }
-        let rms = tree.node(rms_t);
-        let Term::Stage(Stage::Rms { eps }) = rms.term else {
-            return None;
-        };
-        let x = *rms.args.first()?;
-        if tree.node(x).shape != shape || tree.node(scale_t).shape != shape {
-            return None;
-        }
-        Some((x, eps, scale_t))
-    };
-    try_one(args[0], args[1]).or_else(|| try_one(args[1], args[0]))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -366,8 +378,15 @@ pub(super) fn propose_small(
     inner: usize,
     w: T,
 ) -> Option<Vec<Draft>> {
-    let (x, eps, scale) = match_rms_scale(tree, mul_args, shape)?;
-    let (xf, sf, wf) = (tree.node(x).form, tree.node(scale).form, tree.node(w).form);
+    let (x, eps, table, ids, table_rows) = match_pair(tree, mul_args[0], mul_args[1], shape)?;
+    if table_rows == 0
+        || tree.elements(table) != table_rows * inner
+        || tree.elements(ids) != outer * count
+        || tree.node(ids).form.name() != "u32"
+    {
+        return None;
+    }
+    let (xf, sf, wf) = (tree.node(x).form, tree.node(table).form, tree.node(w).form);
     if !is_plain_float(xf) || !is_plain_float(sf) || !is_plain_float(wf) {
         return None;
     }
@@ -390,9 +409,12 @@ pub(super) fn propose_small(
         plain(wf),
         writable(tree.node(at).form),
     );
+    let first = tree.share(table).and_then(|s| s.first_axis0()).unwrap_or(0);
     let scales = RmsMixScales {
         rows: outer * count,
         inner,
+        table_rows,
+        first,
         eps,
         lanes: tree.lanes,
         warps: scale_warps,
@@ -403,16 +425,27 @@ pub(super) fn propose_small(
         outer,
         count,
         inner,
+        table_rows,
+        first,
         group: mix_group,
         x_form,
         s_form,
         o_form,
     };
     Some(vec![
-        Draft::new(scales, [Read::Node(x), Read::Node(w)], outer * count),
+        Draft::new(
+            scales,
+            [Read::Node(x), Read::Node(w), Read::Node(ids)],
+            outer * count,
+        ),
         Draft::new(
             mix,
-            [Read::Node(x), Read::Node(scale), Read::Draft(0)],
+            [
+                Read::Node(x),
+                Read::Node(table),
+                Read::Node(ids),
+                Read::Draft(0),
+            ],
             outer * inner,
         ),
     ])

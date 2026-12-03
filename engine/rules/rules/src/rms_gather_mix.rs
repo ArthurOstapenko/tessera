@@ -343,7 +343,12 @@ pub(super) fn is_plain_float(form: &dyn Stored) -> bool {
 }
 
 /// Matches `rms(x)` paired with `gather(table, ids)` in either order.
-fn match_pair(tree: &Tree, a: T, b: T, shape: &[usize]) -> Option<(T, f32, T, T, usize)> {
+pub(super) fn match_pair(
+    tree: &Tree,
+    a: T,
+    b: T,
+    shape: &[usize],
+) -> Option<(T, f32, T, T, usize)> {
     let try_one = |rms_t: T, gather_t: T| -> Option<(T, f32, T, T, usize)> {
         if tree.root(rms_t) || tree.root(gather_t) {
             return None;
