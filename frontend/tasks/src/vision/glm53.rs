@@ -267,5 +267,6 @@ super::tower::codec!(super::tower::VisionCodec {
     kind: "glm53",
     model_name: "glm53v",
     image_marks: Some(("<|image|>", "<|begin_of_image|><|image|><|end_of_image|>")),
+    prepend_visual: false,
     encode: encode_glm53,
 });

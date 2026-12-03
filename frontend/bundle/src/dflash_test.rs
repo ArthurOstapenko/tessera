@@ -167,16 +167,8 @@ fn config_and_names() {
     d4.push(sl("confidence_head.proj.weight", &[1, 96]));
     d4.push(sl("confidence_head.proj.bias", &[1]));
     let ergo_tgt = vec![
-        Slice {
-            name: "tok_embeddings.weight".into(),
-            shape: vec![256, 64],
-            stored: Stored::F32,
-        },
-        Slice {
-            name: "output.weight".into(),
-            shape: vec![256, 64],
-            stored: Stored::F32,
-        },
+        slf("tok_embeddings.weight", &[256, 64], Stored::F32),
+        slf("output.weight", &[256, 64], Stored::F32),
     ];
     let g4 = stepper::<Norm>(&cfg4);
     let (a4, b4) = (Mock(d4.clone()), Mock(ergo_tgt));
@@ -211,32 +203,33 @@ fn config_and_names() {
 }
 
 fn mxfp8_slices() -> (Vec<Slice>, Vec<Slice>) {
-    let draft = vec![
+    let mut draft = vec![
         sl("fc.weight", &[512, 1024]),
         sl("hidden_norm.weight", &[512]),
         sl("norm.weight", &[512]),
-        sl("layers.0.input_layernorm.weight", &[512]),
-        sl("layers.0.post_attention_layernorm.weight", &[512]),
-        sl("layers.0.self_attn.q_norm.weight", &[128]),
-        sl("layers.0.self_attn.k_norm.weight", &[128]),
-        sl("layers.0.self_attn.q_proj.weight", &[512, 512]),
-        sl("layers.0.self_attn.k_proj.weight", &[256, 512]),
-        sl("layers.0.self_attn.v_proj.weight", &[256, 512]),
-        sl("layers.0.self_attn.o_proj.weight", &[512, 512]),
-        sl("layers.0.mlp.gate_proj.weight", &[1024, 512]),
-        sl("layers.0.mlp.up_proj.weight", &[1024, 512]),
-        sl("layers.0.mlp.down_proj.weight", &[512, 1024]),
-        sl("layers.0.attention_conv.base_kernel", &[2, 2, 512]),
-        sl(
-            "layers.0.attention_conv.kernel_projection.weight",
-            &[32, 512],
-        ),
-        sl("layers.0.mlp_conv.base_kernel", &[2, 2, 512]),
-        sl("layers.0.mlp_conv.kernel_projection.weight", &[32, 512]),
         sl("candidate_selector.hidden_projection.weight", &[16, 512]),
         sl("candidate_selector.predecessor_codebook", &[64, 16]),
         sl("candidate_selector.successor_codebook", &[64, 16]),
     ];
+    for (stem, shape) in [
+        ("input_layernorm.weight", &[512usize][..]),
+        ("post_attention_layernorm.weight", &[512]),
+        ("self_attn.q_norm.weight", &[128]),
+        ("self_attn.k_norm.weight", &[128]),
+        ("self_attn.q_proj.weight", &[512, 512]),
+        ("self_attn.k_proj.weight", &[256, 512]),
+        ("self_attn.v_proj.weight", &[256, 512]),
+        ("self_attn.o_proj.weight", &[512, 512]),
+        ("mlp.gate_proj.weight", &[1024, 512]),
+        ("mlp.up_proj.weight", &[1024, 512]),
+        ("mlp.down_proj.weight", &[512, 1024]),
+        ("attention_conv.base_kernel", &[2, 2, 512]),
+        ("attention_conv.kernel_projection.weight", &[32, 512]),
+        ("mlp_conv.base_kernel", &[2, 2, 512]),
+        ("mlp_conv.kernel_projection.weight", &[32, 512]),
+    ] {
+        draft.push(sl(format!("layers.0.{stem}"), shape));
+    }
     let tgt = vec![
         sl("model.embed_tokens.weight", &[64, 512]),
         sl("lm_head.weight", &[64, 512]),
@@ -292,53 +285,62 @@ fn mxfp8_quant() {
     assert_eq!(all_mx.form(&g.weights[1].path).name(), "mxfp8");
 }
 
+fn slf(name: impl Into<String>, shape: &[usize], stored: Stored) -> Slice {
+    Slice {
+        name: name.into(),
+        shape: shape.to_vec(),
+        stored,
+    }
+}
+
 fn rotated_slices() -> Vec<Slice> {
     let k3 = Stored::Form(form_for(3, Codebook::Pmcgx).unwrap());
     let k2 = Stored::Form(form_for(2, Codebook::Pmcgx).unwrap());
-    let slf = |name: String, shape: &[usize], stored: Stored| Slice {
-        name,
-        shape: shape.to_vec(),
-        stored,
-    };
-    let mut out = vec![
-        sl("hidden_norm.weight", &[512]),
-        sl("norm.weight", &[512]),
-        sl("layers.0.input_layernorm.weight", &[512]),
-        sl("layers.0.post_attention_layernorm.weight", &[512]),
-        sl("layers.0.self_attn.q_norm.weight", &[128]),
-        sl("layers.0.self_attn.k_norm.weight", &[128]),
-        sl("layers.0.attention_conv.base_kernel", &[2, 2, 512]),
-        sl(
+    let i4 = Stored::Form(&INT4_G32);
+    let i2 = Stored::Form(&INT2_G32);
+    let mut out: Vec<Slice> = [
+        ("hidden_norm.weight", &[512usize][..], Stored::BF16),
+        ("norm.weight", &[512], Stored::BF16),
+        ("layers.0.input_layernorm.weight", &[512], Stored::BF16),
+        (
+            "layers.0.post_attention_layernorm.weight",
+            &[512],
+            Stored::BF16,
+        ),
+        ("layers.0.self_attn.q_norm.weight", &[128], Stored::BF16),
+        ("layers.0.self_attn.k_norm.weight", &[128], Stored::BF16),
+        (
+            "layers.0.attention_conv.base_kernel",
+            &[2, 2, 512],
+            Stored::BF16,
+        ),
+        (
             "layers.0.attention_conv.kernel_projection.weight",
             &[32, 512],
+            Stored::BF16,
         ),
-        sl("layers.0.mlp_conv.base_kernel", &[2, 2, 512]),
-        sl("layers.0.mlp_conv.kernel_projection.weight", &[32, 512]),
-        sl("tiered_head.proj.weight", &[256, 512]),
-        slf(
-            "tiered_head.hi.weight".into(),
-            &[256, 128],
-            Stored::Form(&INT4_G32),
+        ("layers.0.mlp_conv.base_kernel", &[2, 2, 512], Stored::BF16),
+        (
+            "layers.0.mlp_conv.kernel_projection.weight",
+            &[32, 512],
+            Stored::BF16,
         ),
-        slf(
-            "tiered_head.lo.weight".into(),
-            &[256, 128],
-            Stored::Form(&INT2_G32),
+        ("tiered_head.proj.weight", &[256, 512], Stored::BF16),
+        ("tiered_head.hi.weight", &[256, 128], i4),
+        ("tiered_head.lo.weight", &[256, 128], i2),
+        (
+            "candidate_selector.hidden_projection.weight",
+            &[64, 512],
+            Stored::BF16,
         ),
-        sl("candidate_selector.hidden_projection.weight", &[64, 512]),
-        slf(
-            "candidate_selector.pred_u.weight".into(),
-            &[256, 32],
-            Stored::Form(&INT4_G32),
-        ),
-        sl("candidate_selector.pred_v.weight", &[64, 32]),
-        slf(
-            "candidate_selector.succ_u.weight".into(),
-            &[256, 32],
-            Stored::Form(&INT4_G32),
-        ),
-        sl("candidate_selector.succ_v.weight", &[64, 32]),
-    ];
+        ("candidate_selector.pred_u.weight", &[256, 32], i4),
+        ("candidate_selector.pred_v.weight", &[64, 32], Stored::BF16),
+        ("candidate_selector.succ_u.weight", &[256, 32], i4),
+        ("candidate_selector.succ_v.weight", &[64, 32], Stored::BF16),
+    ]
+    .into_iter()
+    .map(|(n, s, st)| slf(n, s, st))
+    .collect();
     for (stem, shape, st) in [
         ("fc", &[512usize, 1024][..], k3),
         ("layers.0.self_attn.q_proj", &[512, 512], k3),

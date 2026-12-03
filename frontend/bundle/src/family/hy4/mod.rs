@@ -6,7 +6,7 @@ mod hy4_test;
 use crate::arch::{Arch, Ask, Built, Spot, arch, open_streamed, parse_keys, push_routed_mlp};
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_streamed};
-use crate::{DecoderVision, Loaded, LoadedVision, Weights, pull_raw};
+use crate::{DecoderVision, LoadedVision, Weights};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -497,21 +497,16 @@ crate::vision!("hy4", load_vision);
 pub(crate) fn load_vision(vis: &DecoderVision) -> Result<LoadedVision> {
     let vcfg = parse_keys(&vis.json, |k| VisionConfig::read(k, vis.max_merged as u64))?
         .ok_or("missing vision_config in config.json")?;
-    let mut overrides = crate::Overrides::default();
-    if let Some(path) = &vis.vision_path {
-        overrides.set_vision_path(path.clone());
-    }
-    let (_, offer) = vision_offer(&vis.dir, vis.manifest.as_deref(), &overrides)?
-        .ok_or("missing vision weights in checkpoint")?;
     let graph = vision_program::<Linear>(&vcfg);
     let rules = vision_rules(vcfg.depth);
-    let (raw, pins) = pull_raw(&graph, offer.as_ref(), vcfg.depth, &[&rules], &|_| None)?;
-    let weights = raw.into_iter().map(Loaded::into_weight).collect();
-    let newline = offer.floats("vit.perceive.image_newline").ok();
-    Ok(LoadedVision {
+    let (mut loaded, offer) = crate::family::pull_vision(
+        vis,
+        &VISION_SIDECARS,
+        VISION_PATCH,
         graph,
-        weights,
-        pins,
-        newline,
-    })
+        vcfg.depth,
+        &rules,
+    )?;
+    loaded.newline = offer.floats("vit.perceive.image_newline").ok();
+    Ok(loaded)
 }

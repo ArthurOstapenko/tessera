@@ -16,6 +16,7 @@ mod kimi_k31_test;
 pub mod mla;
 #[cfg(test)]
 mod mla_test;
+pub mod nemotron_parse;
 pub mod qwen35;
 pub(crate) mod qwen3_asr;
 pub(crate) mod qwen3_vl;
@@ -61,4 +62,32 @@ pub(crate) fn vision_offer(
         return Ok(Some((None, offer)));
     }
     Ok(None)
+}
+
+/// Loads vision tower weights and pins from a `DecoderVision` descriptor.
+pub(crate) fn pull_vision(
+    vis: &crate::DecoderVision,
+    sidecars: &[&str],
+    sentinel: &str,
+    graph: tessera_engine::Graph,
+    depth: u64,
+    rules: &[crate::names::Rule],
+) -> Result<(crate::LoadedVision, Box<dyn Offer>), Box<dyn Error + Send + Sync>> {
+    let mut ov = Overrides::default();
+    if let Some(p) = &vis.vision_path {
+        ov.set_vision_path(p.clone());
+    }
+    let m = vis.manifest.as_deref();
+    let (_, offer) = vision_offer(&vis.dir, m, &ov, sidecars, sentinel)?
+        .ok_or("missing vision weights in checkpoint")?;
+    let (raw, pins) = crate::pull_raw(&graph, offer.as_ref(), depth, &[rules], &|_| None)?;
+    let weights = raw.into_iter().map(crate::Loaded::into_weight).collect();
+    let loaded = crate::LoadedVision {
+        graph,
+        weights,
+        pins,
+        newline: None,
+        pos_embed: None,
+    };
+    Ok((loaded, offer))
 }

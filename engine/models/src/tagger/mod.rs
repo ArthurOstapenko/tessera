@@ -3,7 +3,8 @@
 
 //! spaCy's tok2vec and tagger: hash embeddings, maxout window layers, tags.
 
-use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, PathSeg, Port, Role, TensorType};
+use crate::shared::port;
+use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, PathSeg, Role};
 use tessera_trace::DimName::{Context, Seqs};
 use tessera_trace::{Act, Embed, Linear, Model, Tensor, Vector, Weights};
 
@@ -109,25 +110,24 @@ pub fn program(c: &Config) -> Graph {
         Dim::bounded(Seqs, 1),
         Dim::bounded(Context, c.max_context),
     ]);
-    let ids = |shape: Vec<DimExpr>| TensorType::new(shape, DType::U32);
     let features = c.rows.len() as u64;
     let padded = Context + 2 * PAD;
     let ports = [
-        // Each token's table rows: `KEYS` per feature.
-        Port {
-            role: Role::Tokens,
-            ty: ids(vec![Seqs.into(), Context.into(), (features * KEYS).into()]),
-        },
-        // Each padded row's token, or any id past them.
-        Port {
-            role: Role::Positions,
-            ty: ids(vec![Seqs.into(), padded.clone()]),
-        },
-        // Each padded row's previous, own and next row.
-        Port {
-            role: Role::Slots,
-            ty: ids(vec![Seqs.into(), padded.clone(), 3u64.into()]),
-        },
+        port(
+            Role::Tokens,
+            vec![Seqs.into(), Context.into(), (features * KEYS).into()],
+            DType::U32,
+        ),
+        port(
+            Role::Positions,
+            vec![Seqs.into(), padded.clone()],
+            DType::U32,
+        ),
+        port(
+            Role::Slots,
+            vec![Seqs.into(), padded.clone(), 3u64.into()],
+            DType::U32,
+        ),
     ];
     let [keys, pad, around] = m.entry(EntryKind::Forward, ports);
     let total: u64 = c.rows.iter().sum();

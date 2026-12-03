@@ -4,9 +4,7 @@ use crate::arch::{Arch, Ask, Built, Spot, arch, parse_keys};
 use crate::family::qwen3_vl::{image_token_id_from, pixel_bounds};
 use crate::names::{Rule, repo};
 use crate::parts::{Cut, Part, from_offer};
-use crate::{
-    DecoderVision, Loaded, LoadedVision, Overrides, Stream, Weights, numbered, pins, pull_raw,
-};
+use crate::{DecoderVision, LoadedVision, Overrides, Stream, Weights, numbered, pins};
 use std::error::Error;
 use std::path::Path;
 use tessera_checkpoint::{Offer, Shards, exlr8};
@@ -165,22 +163,17 @@ crate::vision!("qwen35", load_vision);
 pub(crate) fn load_vision(vis: &DecoderVision) -> Result<LoadedVision> {
     let vcfg = parse_keys(&vis.json, |k| VisionConfig::read(k, vis.max_merged as u64))?
         .ok_or("missing vision_config in config.json")?;
-    let mut overrides = Overrides::default();
-    if let Some(path) = &vis.vision_path {
-        overrides.set_vision_path(path.clone());
-    }
-    let (_, offer) = vision_offer(&vis.dir, vis.manifest.as_deref(), &overrides)?
-        .ok_or("missing Qwen3.5 vision weights in checkpoint")?;
     let graph = vision_program::<Linear>(&vcfg);
     let rules = repo("qwen3_vl").expect("the repository has Qwen3-VL vision rules");
-    let (raw, pins) = pull_raw(&graph, offer.as_ref(), vcfg.depth, &[&rules], &|_| None)?;
-    let weights = raw.into_iter().map(Loaded::into_weight).collect();
-    Ok(LoadedVision {
+    let (loaded, _) = crate::family::pull_vision(
+        vis,
+        &VISION_SIDECARS,
+        VISION_PATCH,
         graph,
-        weights,
-        pins,
-        newline: None,
-    })
+        vcfg.depth,
+        &rules,
+    )?;
+    Ok(loaded)
 }
 
 fn forward(_: &Arch, ask: &Ask) -> Result<Built> {

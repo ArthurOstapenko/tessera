@@ -2,9 +2,10 @@
 
 mod moe;
 pub use crate::kimi_k31::Index;
-pub use moe::{FfnBlock, LatentExperts, Moe, RotatedMoe, Routed};
+pub use moe::{FfnBlock, Moe, RotatedMoe, Routed};
 
-use crate::shared::{ROPE, Stack, Steps, cat, hc_post, part, rows};
+pub use crate::shared::Indexer;
+use crate::shared::{HyperWeights, ROPE, Stack, Steps, cat, hc_post, part, rows};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Mask, Model, Norm,
@@ -269,17 +270,6 @@ pub struct Mhc {
     pub bias: Vector,
 }
 
-/// Final mHC contraction before output norm.
-#[derive(Weights)]
-pub struct MhcHead {
-    #[shape(HC * Hidden, HC)]
-    pub fn_w: Linear,
-    #[shape(HC)]
-    pub base: Vector,
-    #[shape(1)]
-    pub scale: Vector,
-}
-
 /// Output logit multimax transform parameters.
 #[derive(Weights)]
 pub struct Multimax {
@@ -317,54 +307,30 @@ pub struct Hca {
 }
 
 /// Gated MLA attention with sinks and VHA postmix.
-pub struct Mla {
-    pub q_a: Linear,
-    pub q_norm: Norm,
-    pub q_b: Linear,
-    pub gate: Linear,
-    pub kv_a: Linear,
-    pub kv_norm: Norm,
-    pub kv_b: Linear,
-    pub sinks: Vector,
-    pub vha_u: Linear,
-    pub vha_v: Linear,
-    pub o: Linear,
-}
-
-impl Weights for Mla {
-    fn declare(m: &Model, path: &mut Vec<PathSeg>, _shape: &[DimExpr]) -> Self {
-        let qk = MLA_HEADS * (MLA_NOPE + ROPE);
-        let qv = MLA_HEADS * MLA_V_DIM;
-        let kv = MLA_HEADS * (MLA_NOPE + MLA_V_DIM);
-        Self {
-            q_a: part(m, path, "q_a", &[Hidden.into(), MLA_Q_LATENT.into()]),
-            q_norm: part(m, path, "q_norm", &[MLA_Q_LATENT.into()]),
-            q_b: part(m, path, "q_b", &[MLA_Q_LATENT.into(), qk]),
-            gate: part(m, path, "gate", &[MLA_Q_LATENT.into(), qv.clone()]),
-            kv_a: part(m, path, "kv_a", &[Hidden.into(), MLA_LATENT + ROPE]),
-            kv_norm: part(m, path, "kv_norm", &[MLA_LATENT.into()]),
-            kv_b: part(m, path, "kv_b", &[MLA_LATENT.into(), kv]),
-            sinks: part(m, path, "sinks", &[MLA_HEADS.into()]),
-            vha_u: part(m, path, "vha_u", &[MLA_HEADS.into(), VHA_RANK.into()]),
-            vha_v: part(m, path, "vha_v", &[VHA_RANK.into(), MLA_HEADS.into()]),
-            o: part(m, path, "o", &[qv, Hidden.into()]),
-        }
-    }
-}
-
-/// NoPE DSA indexer for MLA layers.
 #[derive(Weights)]
-pub struct Indexer {
-    #[shape(MLA_Q_LATENT, INDEX_HEADS * INDEX_DIM)]
-    pub wq: Linear,
-    #[shape(Hidden, INDEX_DIM)]
-    pub wk: Linear,
-    #[shape(INDEX_DIM)]
-    pub k_norm: Norm,
-    #[shape(INDEX_DIM)]
-    pub k_bias: Vector,
-    #[shape(Hidden, INDEX_HEADS)]
-    pub weights: Linear,
+pub struct Mla {
+    #[shape(Hidden, MLA_Q_LATENT)]
+    pub q_a: Linear,
+    #[shape(MLA_Q_LATENT)]
+    pub q_norm: Norm,
+    #[shape(MLA_Q_LATENT, MLA_HEADS * (MLA_NOPE + ROPE))]
+    pub q_b: Linear,
+    #[shape(MLA_Q_LATENT, MLA_HEADS * MLA_V_DIM)]
+    pub gate: Linear,
+    #[shape(Hidden, MLA_LATENT + ROPE)]
+    pub kv_a: Linear,
+    #[shape(MLA_LATENT)]
+    pub kv_norm: Norm,
+    #[shape(MLA_LATENT, MLA_HEADS * (MLA_NOPE + MLA_V_DIM))]
+    pub kv_b: Linear,
+    #[shape(MLA_HEADS)]
+    pub sinks: Vector,
+    #[shape(MLA_HEADS, VHA_RANK)]
+    pub vha_u: Linear,
+    #[shape(VHA_RANK, MLA_HEADS)]
+    pub vha_v: Linear,
+    #[shape(MLA_HEADS * MLA_V_DIM, Hidden)]
+    pub o: Linear,
 }
 
 /// Layer token mixer.
@@ -390,8 +356,14 @@ impl<R: Routed> Layer<R> {
             Mixing::Hca => Mixer::Hca(Box::new(part(m, &mut path, "hca", &[]))),
             Mixing::Mla => Mixer::Mla(
                 Box::new(part(m, &mut path, "mla", &[])),
-                c.index
-                    .map(|_| Box::new(part(m, &mut path, "indexer", &[]))),
+                c.index.map(|_| {
+                    Box::new(part(
+                        m,
+                        &mut path,
+                        "indexer",
+                        &[MLA_Q_LATENT.into(), INDEX_HEADS.into(), INDEX_DIM.into()],
+                    ))
+                }),
             ),
         };
         let ffn = if (idx as u64) < c.dense_layers {
@@ -421,7 +393,7 @@ pub struct Ernie55<R: Routed> {
     pub hca_cos: Embed,
     pub hca_sin: Embed,
     pub layers: Vec<Layer<R>>,
-    pub hc_head: MhcHead,
+    pub(crate) hc_head: HyperWeights,
     pub norm: Norm,
     pub head: Linear,
     pub multimax: Option<Multimax>,
@@ -443,7 +415,12 @@ impl<R: Routed> Ernie55<R> {
             hca_cos: part(m, &mut root, "hca_cos", &rope_shape),
             hca_sin: part(m, &mut root, "hca_sin", &rope_shape),
             layers,
-            hc_head: part(m, &mut root, "hc_head", &[]),
+            hc_head: part(
+                m,
+                &mut root,
+                "hc_head",
+                &[HC * Hidden, HC.into(), 1u64.into()],
+            ),
             norm: part(m, &mut root, "norm", &[Hidden.into()]),
             head: part(m, &mut root, "head", &[Hidden.into(), Vocab.into()]),
             multimax: c.multimax.then(|| part(m, &mut root, "multimax", &[])),
@@ -542,22 +519,9 @@ fn apply_multimax(logits: &Tensor, mm: &Multimax, lead: &[DimExpr]) -> Tensor {
     logits.add(&delta)
 }
 
-struct Pass<'a> {
-    m: &'a Model,
-    c: &'a Config,
-    positions: &'a Tensor,
-    step: Option<(&'a Tensor, Vec<LayerCache>)>,
-}
+type Pass<'a> = crate::shared::Pass<'a, Config, Vec<LayerCache>>;
 
 impl Pass<'_> {
-    fn lead(&self, rest: impl IntoIterator<Item = DimExpr>) -> Vec<DimExpr> {
-        let lead = match self.step {
-            Some(_) => vec![Rows.into()],
-            None => rows([]),
-        };
-        lead.into_iter().chain(rest).collect()
-    }
-
     fn mhc_pre(&self, hc: &Mhc, norm: &Norm, state: &Tensor) -> [Tensor; 3] {
         let c = self.c;
         let lead = self.lead([]);
@@ -601,7 +565,7 @@ impl Pass<'_> {
         hc_post(&mixed, y, post, &lead, HC)
     }
 
-    fn mhc_contract(&self, head: &MhcHead, norm: &Norm, state: &Tensor) -> Tensor {
+    fn mhc_contract(&self, head: &HyperWeights, norm: &Norm, state: &Tensor) -> Tensor {
         let lead = self.lead([]);
         let axis = lead.len() as u32;
         let flat = state.reshape(cat(&lead, [HC * Hidden]));
@@ -699,51 +663,28 @@ impl Pass<'_> {
         self.group_out(&o, &w.o_group).mul(&gate).matmul(&w.o)
     }
 
-    fn turn_index(&self, t: Tensor, ix: &Index) -> Tensor {
-        let c = self.c;
-        if c.rope == 0 || c.rope > ix.dim {
-            return t;
-        }
-        if c.rope == ix.dim {
-            return t.rope(self.positions, c.mla_rope_theta, Pairs::Halves);
-        }
-        let last = t.ty().rank() as u32 - 1;
-        let front = t
-            .slice(last, 0u64, ROPE)
-            .rope(self.positions, c.mla_rope_theta, Pairs::Halves);
-        let back = t.slice(last, ROPE, INDEX_NOPE);
-        front.concat(&back)
-    }
-
     fn pick_keys(&self, l: usize, w: &Indexer, qr: &Tensor, h: &Tensor, k_proj: Tensor) -> Tensor {
-        let ix = self.c.index.as_ref().expect("an indexer config");
-        let lead = self.lead([]);
-        let q = qr
-            .matmul(&w.wq)
-            .reshape(cat(&lead, [INDEX_HEADS.into(), INDEX_DIM.into()]));
-        let q = self.turn_index(q, ix);
-        let k = k_proj
-            .center()
-            .rms_norm(&w.k_norm, self.c.eps)
-            .add_vector(&w.k_bias);
-        let mut k = self.turn_index(k, ix);
-        if let Some((slots, caches)) = &self.step {
+        let (c, ix) = (self.c, self.c.index.as_ref().expect("an indexer config"));
+        let step = self.step.as_ref().map(|(slots, caches)| {
             let LayerCache::Mla { index, .. } = &caches[l] else {
                 panic!("expected MLA cache at layer {l}");
             };
-            let kept = index.as_ref().expect("an index cache");
-            k = k.append(kept, [*slots, self.positions]).gather(slots);
-        }
-        let by_head = h
-            .matmul(&w.weights)
-            .reshape(cat(&lead, [1u64.into(), INDEX_HEADS.into()]));
-        crate::kimi_k31::score_index_keys(
-            &q,
-            &k,
-            &by_head,
-            &lead,
-            self.positions,
-            self.step.is_some(),
+            (*slots, index.as_ref().expect("an index cache"))
+        });
+        crate::kimi_k31::pick_index_keys(
+            w,
+            [qr, h, self.positions],
+            k_proj,
+            &self.lead([]),
+            step,
+            (
+                c.rope,
+                ix.dim,
+                c.mla_rope_theta,
+                Pairs::Halves,
+                c.eps,
+                INDEX_NOPE,
+            ),
         )
     }
 

@@ -1,13 +1,14 @@
 //! DeepSeek-style decoders: low-rank attention, MoE, indexed keys.
 
+pub use crate::shared::Indexer;
 use crate::shared::{
     Attend, CalibTaps, CodedExperts, Dense, ExpertSet, NOPE, PlainExperts, ROPE, Stack, Steps,
-    Swiglu, TapSink, routed_calib, rows,
+    Swiglu, TapSink, base_step_ports, port, push_visual, routed_calib, rows,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear,
-    Mask, Model, Norm, Pairs, Port, Role, Shape, Size, Tensor, TensorType, Vector, Weights,
+    Mask, Model, Norm, Pairs, Role, Size, Tensor, TensorType, Vector, Weights,
 };
 use tessera_trace::{mask_port, pick, tokens};
 
@@ -207,21 +208,6 @@ pub struct Attention {
     pub kv_b: Linear,
     #[shape(Heads * HeadDim, Hidden)]
     pub o: Linear,
-}
-
-/// Scores every key cheaply, so attention reads only the best.
-#[derive(Weights)]
-pub struct Indexer {
-    #[shape(Q_LATENT, INDEX_HEADS * INDEX_DIM)]
-    pub wq: Linear,
-    #[shape(Hidden, INDEX_DIM)]
-    pub wk: Linear,
-    #[shape(INDEX_DIM)]
-    pub k_norm: Norm,
-    #[shape(INDEX_DIM)]
-    pub k_bias: Vector,
-    #[shape(Hidden, INDEX_HEADS)]
-    pub weights: Linear,
 }
 
 /// Routed experts stored as `E`, and a shared one.
@@ -497,59 +483,26 @@ impl Pass<'_> {
         (w.o.apply(&o_in), keys)
     }
 
-    /// Rotates the rotary prefix of an indexer tensor.
-    fn turn_index(&self, t: Tensor, index: &Index) -> Tensor {
-        let c = self.c;
-        if c.rope == 0 || c.rope > index.dim {
-            return t;
-        }
-        let pairs = match index.rope_interleave {
-            true => Pairs::Adjacent,
-            false => Pairs::Halves,
-        };
-        if c.rope == index.dim {
-            return t.rope(self.positions, c.rope_theta, pairs);
-        }
-        let last = t.ty().rank() as u32 - 1;
-        let front = t
-            .slice(last, 0u64, ROPE)
-            .rope(self.positions, c.rope_theta, pairs);
-        let back = t.slice(last, ROPE, INDEX_NOPE);
-        front.concat(&back)
-    }
-
     /// Each query's best `INDEX_KEEP` visible keys.
     fn pick_keys(&self, l: usize, w: &Indexer, qr: &Tensor, h: &Tensor, k_proj: Tensor) -> Tensor {
-        let c = self.c;
-        let ix = c.index.as_ref().expect("an indexer config");
-        let q = qr
-            .matmul(&w.wq)
-            .reshape(self.lead([INDEX_HEADS.into(), INDEX_DIM.into()]));
-        let q = self.turn_index(q, ix);
-        let k = k_proj.center().rms_norm(&w.k_norm, c.eps);
-        let k = self.turn_index(k.add_vector(&w.k_bias), ix);
-        // A step reads its slot's kept keys.
-        let k = match &self.step {
-            None => k,
-            Some((slots, caches)) => {
-                let kept = caches[l].index.as_ref().expect("an index cache");
-                k.append(kept, [*slots, self.positions]).gather(slots)
-            }
+        let (c, ix) = (self.c, self.c.index.as_ref().expect("an indexer config"));
+        let pairs = if ix.rope_interleave {
+            Pairs::Adjacent
+        } else {
+            Pairs::Halves
         };
-        // Per query: one score for each head and key.
-        let hits = q.matmul_rows(&k).act(Act::Relu);
-        let by_head = h
-            .matmul(&w.weights)
-            .reshape(self.lead([DimExpr::Const(1), INDEX_HEADS.into()]));
-        let rank = self.lead([]).len() as u32 + 2;
-        let swap: Vec<u32> = (0..rank - 2).chain([rank - 1, rank - 2]).collect();
-        let scores = hits.permute(&swap).matmul_rows(&by_head);
-        let scores = scores.reshape(self.lead([Context.into()]));
-        let seen = match self.step {
-            Some(_) => scores.causal(self.positions),
-            None => scores.mask(Mask::Causal),
-        };
-        seen.top_k(INDEX_KEEP)
+        let step = self
+            .step
+            .as_ref()
+            .map(|(slots, caches)| (*slots, caches[l].index.as_ref().expect("an index cache")));
+        crate::kimi_k31::pick_index_keys(
+            w,
+            [qr, h, self.positions],
+            k_proj,
+            &self.lead([]),
+            step,
+            (c.rope, ix.dim, c.rope_theta, pairs, c.eps, INDEX_NOPE),
+        )
     }
 }
 
@@ -625,13 +578,6 @@ crate::preset::traced!(
 );
 crate::preset::traced!("glm53", Config::glm53_small, Config::glm53, [RotatedMoe]);
 
-fn port(role: Role, shape: impl Into<Shape>, dtype: DType) -> Port {
-    Port {
-        role,
-        ty: TensorType::new(shape, dtype),
-    }
-}
-
 /// One forward entry: tokens and positions in, logits out.
 pub fn program<R: Routed>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
@@ -641,29 +587,22 @@ pub fn program<R: Routed>(c: &Config) -> Graph {
         let logits = forward(&m, c, &w, &tokens, &positions);
         return m.finish([(Role::Logits, &logits)]);
     }
-    let [tokens, positions, embeds, mask] = m.entry(
-        EntryKind::Forward,
-        [
-            port(Role::Tokens, [Seqs, Context], DType::U32),
-            port(Role::Positions, [Seqs, Context], DType::U32),
-            port(Role::Visual, [Seqs, Context, Hidden], DType::F32),
-            port(
-                Role::VisualMask,
-                vec![Seqs.into(), Context.into(), 1u64.into()],
-                DType::F32,
-            ),
-        ],
-    );
+    let mut ports = vec![
+        port(Role::Tokens, [Seqs, Context], DType::U32),
+        port(Role::Positions, [Seqs, Context], DType::U32),
+    ];
+    push_visual(&mut ports, &rows([]), false);
+    let ins = m.entry_many(EntryKind::Forward, &ports);
     let pass = Pass {
         m: &m,
         c,
-        positions: &positions,
+        positions: &ins[1],
         ple: None,
-        visual: Some((&embeds, &mask)),
+        visual: Some((&ins[2], &ins[3])),
         step: None,
         calib: CalibTaps::default(),
     };
-    let logits = pass.logits(&w.body, Some(&w.embed), &tokens);
+    let logits = pass.logits(&w.body, Some(&w.embed), &ins[0]);
     m.finish([(Role::Logits, &logits)])
 }
 
@@ -707,22 +646,13 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         (Some(w.embed), w.body)
     };
     let masked = c.stack.steps == Steps::Masked;
-    let mut ports = vec![
-        port(Role::Tokens, [Rows], DType::U32),
-        port(Role::Positions, [Rows], DType::U32),
-        port(Role::Slots, [Rows], DType::U32),
-    ];
+    let mut ports = base_step_ports();
     if host_embed {
         ports.push(port(Role::Ple, [Rows, Hidden], DType::F32));
     }
     let vis_at = ports.len();
     if c.multimodal {
-        ports.push(port(Role::Visual, [Rows, Hidden], DType::F32));
-        ports.push(port(
-            Role::VisualMask,
-            vec![Rows.into(), 1u64.into()],
-            DType::F32,
-        ));
+        push_visual(&mut ports, &[Rows.into()], false);
     }
     if masked {
         ports.push(mask_port());

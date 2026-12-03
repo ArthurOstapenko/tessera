@@ -5,73 +5,41 @@ use tessera_checkpoint::{Error as CkptError, Offer, Slice, Stored};
 use tessera_engine::PathSeg;
 use tessera_engine::kimi_k31::{Config, Mixing, Moe, RotatedMoe, stepper};
 
-fn path_string(segs: &[PathSeg]) -> String {
-    segs.iter()
-        .map(|s| match s {
-            PathSeg::Field(f) => f.to_string(),
-            PathSeg::Index(i) => i.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
-const SAMPLE_VLM: &str = r#"{
-  "architectures": ["KimiK31ForConditionalGeneration"],
-  "model_type": "kimi_k31",
-  "text_config": {
-    "architectures": ["KimiLinearForCausalLM"],
-    "model_type": "kimi_linear",
-    "vocab_size": 163840,
-    "hidden_size": 7168,
-    "num_hidden_layers": 93,
-    "num_attention_heads": 96,
-    "v_head_dim": 128,
-    "intermediate_size": 33792,
-    "moe_intermediate_size": 3072,
-    "first_k_dense_replace": 1,
-    "num_shared_experts": 2,
-    "routed_expert_hidden_size": 3584,
-    "num_experts": 896,
-    "num_experts_per_token": 16,
-    "routed_scaling_factor": 1.0,
-    "q_lora_rank": 1536,
-    "kv_lora_rank": 512,
-    "qk_nope_head_dim": 128,
-    "qk_rope_head_dim": 64,
-    "attn_res_block_size": 12,
-    "activation_situ_beta": 4.0,
-    "activation_situ_linear_beta": 25.0,
-    "rms_norm_eps": 1e-5,
-    "dsa_config": {
-      "index_num_heads": 32,
-      "index_head_dim": 128,
-      "index_topk": 2048
-    },
-    "linear_attn_config": {
-      "full_attn_layers": [4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,93],
-      "short_conv_kernel_size": 4,
-      "gate_lower_bound": -5.0
-    }
-  }
-}"#;
+const SAMPLE_VLM: &str = r#"{"architectures":["KimiK31ForConditionalGeneration"],"model_type":"kimi_k31","text_config":{"architectures":["KimiLinearForCausalLM"],"model_type":"kimi_linear","vocab_size":163840,"hidden_size":7168,"num_hidden_layers":93,"num_attention_heads":96,"v_head_dim":128,"intermediate_size":33792,"moe_intermediate_size":3072,"first_k_dense_replace":1,"num_shared_experts":2,"routed_expert_hidden_size":3584,"num_experts":896,"num_experts_per_token":16,"routed_scaling_factor":1.0,"q_lora_rank":1536,"kv_lora_rank":512,"qk_nope_head_dim":128,"qk_rope_head_dim":64,"attn_res_block_size":12,"activation_situ_beta":4.0,"activation_situ_linear_beta":25.0,"rms_norm_eps":1e-5,"dsa_config":{"index_num_heads":32,"index_head_dim":128,"index_topk":2048},"linear_attn_config":{"full_attn_layers":[4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,93],"short_conv_kernel_size":4,"gate_lower_bound":-5.0}}}"#;
 
 #[test]
 fn spot_and_parse() {
     assert_eq!(spot(SAMPLE_VLM).unwrap().name, "kimi_k31");
-    let got = parse_config(SAMPLE_VLM, [4, 1024]).unwrap();
-    let want = Config::kimi_k31(4, 1024);
-    assert_eq!(got.stack.vocab, want.stack.vocab);
-    assert_eq!(got.stack.hidden, want.stack.hidden);
-    assert_eq!(got.stack.layers, want.stack.layers);
-    assert_eq!(got.dense_ffn, want.dense_ffn);
-    assert_eq!(got.shared_ffn, want.shared_ffn);
-    assert_eq!(got.routed_hidden, want.routed_hidden);
-    assert_eq!(got.experts, want.experts);
-    assert_eq!(got.top_k, want.top_k);
-    assert_eq!(got.attn_res_block, want.attn_res_block);
+    let (got, want) = (
+        parse_config(SAMPLE_VLM, [4, 1024]).unwrap(),
+        Config::kimi_k31(4, 1024),
+    );
+    assert_eq!(
+        (
+            got.stack.vocab,
+            got.stack.hidden,
+            got.stack.layers,
+            got.dense_ffn,
+            got.shared_ffn,
+            got.routed_hidden,
+            got.experts,
+            got.top_k,
+            got.attn_res_block
+        ),
+        (
+            want.stack.vocab,
+            want.stack.hidden,
+            want.stack.layers,
+            want.dense_ffn,
+            want.shared_ffn,
+            want.routed_hidden,
+            want.experts,
+            want.top_k,
+            want.attn_res_block
+        ),
+    );
     assert_eq!(got.layers, want.layers);
-    assert_eq!(got.layers[3], Mixing::Mla);
-    assert_eq!(got.layers[92], Mixing::Mla);
+    assert_eq!((got.layers[3], got.layers[92]), (Mixing::Mla, Mixing::Mla));
 }
 
 #[test]
@@ -89,7 +57,7 @@ fn rules_cover_graphs() {
                 .map(|(k, _)| k)
                 .collect();
         for w in &g.weights {
-            let p = path_string(&w.path);
+            let p = PathSeg::dotted(&w.path);
             assert!(
                 mapped.contains(&p),
                 "rotated={rotated}: unmapped weight {p}"
@@ -160,7 +128,7 @@ fn resolve_padded_and_mixed() {
     let unpadded_a: Vec<f32> = (0..heads).map(|i| -(i as f32 + 1.0)).collect();
     let (mut slices, mut floats) = (Vec::new(), HashMap::new());
     for w in &g.weights {
-        let p = path_string(&w.path);
+        let p = PathSeg::dotted(&w.path);
         let stem = &rule_map[&p];
         let shape: Vec<usize> = w.ty.shape.0.iter().map(|d| eval_dim(d, &g)).collect();
         if let Some((pre, post)) = stem.split_once("{}") {
@@ -224,7 +192,7 @@ fn resolve_padded_and_mixed() {
                     .collect(),
                 tessera_engine::Weight::Filed(_, _) => panic!("unexpected filed weight"),
             };
-            (path_string(&w.path), vals)
+            (PathSeg::dotted(&w.path), vals)
         })
         .collect();
     assert_eq!(by_path["layers.0.kda.a_log"], padded_a[..heads]);

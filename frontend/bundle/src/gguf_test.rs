@@ -66,12 +66,10 @@ impl Fixture {
                         }
                     })
                     .collect();
-                let (ty, f) = if norm {
-                    (GgufType::F32, F32_FORM)
-                } else if form.name() == "q8_0" {
-                    (GgufType::Q8_0, form)
-                } else {
-                    (GgufType::Q4_0, form)
+                let (ty, f) = match (norm, form.name()) {
+                    (true, _) => (GgufType::F32, F32_FORM),
+                    (false, "q8_0") => (GgufType::Q8_0, form),
+                    _ => (GgufType::Q4_0, form),
                 };
                 GgufTensor {
                     name,

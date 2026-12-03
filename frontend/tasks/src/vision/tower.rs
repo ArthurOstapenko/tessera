@@ -18,6 +18,7 @@ pub(crate) struct VisionCodec {
     pub kind: &'static str,
     pub model_name: &'static str,
     pub image_marks: Option<(&'static str, &'static str)>,
+    pub prepend_visual: bool,
     pub encode: fn(&VisionTower, &[Vec<u8>]) -> Result<EncodedBatch, Error>,
 }
 
@@ -121,6 +122,8 @@ pub struct VisionTower {
     codec: &'static VisionCodec,
     jobs: ModelJobs<MakeInputs>,
     newline: Option<Vec<f32>>,
+    pub(crate) pos_embed: Option<Vec<f32>>,
+    pub(crate) max_hw: [usize; 2],
     pub(crate) pos_grid: usize,
     pub(crate) min_pixels: usize,
     pub(crate) max_pixels: usize,
@@ -135,17 +138,18 @@ impl VisionTower {
             .iter()
             .find(|c| c.kind == vis.kind)
             .ok_or_else(|| format!("unknown vision kind `{}`", vis.kind))?;
+        let max_hw = DecoderVision::parse_image_hw(&vis.json);
         let pos_grid = vis.pos_grid;
         let min_pixels = vis.min_pixels;
         let max_pixels = vis.max_pixels;
         let image_token = vis.image_token;
         let max_merged = vis.max_merged;
-        let (jobs, newline) = spawn_model_worker(
+        let (jobs, (newline, pos_embed)) = spawn_model_worker(
             "tessera-vision",
             settings,
             move || {
                 let l = tessera_bundle::load_vision(&vis).map_err(|e| e.to_string())?;
-                Ok((l.graph, l.weights, l.pins, l.newline))
+                Ok((l.graph, l.weights, l.pins, (l.newline, l.pos_embed)))
             },
             |f: MakeInputs| f(),
         )?;
@@ -153,6 +157,8 @@ impl VisionTower {
             codec,
             jobs,
             newline,
+            pos_embed,
+            max_hw,
             pos_grid,
             min_pixels,
             max_pixels,
@@ -171,7 +177,7 @@ impl VisionTower {
         self.codec.image_marks
     }
 
-    fn run_batch(&self, make_inputs: MakeInputs) -> Result<Vec<f32>, Error> {
+    pub(crate) fn run_batch(&self, make_inputs: MakeInputs) -> Result<Vec<f32>, Error> {
         let (tx, rx) = mpsc::channel();
         self.jobs
             .lock()
@@ -190,6 +196,35 @@ impl VisionTower {
         raw_images: &[Vec<u8>],
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
         let (all_embeds, hidden, raw_spans) = (self.codec.encode)(self, raw_images)?;
+        if self.codec.prepend_visual {
+            let total = raw_spans.first().map_or(0, |s| s.0 as usize);
+            let text: Vec<u32> = prompt
+                .into_iter()
+                .filter(|&id| id != self.image_token)
+                .collect();
+            let mut expanded = Vec::with_capacity(total + text.len());
+            expanded.resize(total, self.image_token);
+            expanded.extend_from_slice(&text);
+            let spans = raw_spans
+                .into_iter()
+                .map(|(len, embed_off, grid_h, grid_w, row_stride)| VisualSpan {
+                    pos: 0,
+                    len,
+                    embed_off,
+                    grid_h,
+                    grid_w,
+                    row_stride,
+                })
+                .collect();
+            return Ok((
+                expanded,
+                VisualPrompt {
+                    embeddings: all_embeds,
+                    hidden,
+                    spans,
+                },
+            ));
+        }
         expand_prompt(prompt, self.image_token, raw_spans, all_embeds, hidden)
     }
 
@@ -441,5 +476,6 @@ codec!(VisionCodec {
     kind: "hy4",
     model_name: "hy4",
     image_marks: None,
+    prepend_visual: false,
     encode: encode_hy4,
 });

@@ -10,11 +10,11 @@ pub use config::{
 
 use crate::decoder::{HeadNorm, Layer, Mlp, Swiglu};
 pub use crate::dflash_shard::shard;
-use crate::shared::{Dense, PreRotated, Rotated, join, join_rows, with_head};
+use crate::shared::{Dense, PreRotated, Rotated, join, join_rows, port, with_head};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Mask, Model,
-    Norm, Pairs, PathSeg, Port, Role, Tensor, TensorType, Vector, Weights,
+    Norm, Pairs, PathSeg, Role, Tensor, TensorType, Vector, Weights,
 };
 
 /// Drafter weights. Untied output heads sit beside them.
@@ -47,10 +47,6 @@ struct Ports {
 }
 
 fn entry_ports(m: &Model, block: u64) -> Ports {
-    let port = |role, shape: Vec<DimExpr>, dtype| Port {
-        role,
-        ty: TensorType::new(shape, dtype),
-    };
     let blk: DimExpr = Picks * block;
     let kv: DimExpr = Rows + Picks * block;
     let [bt, bp, bs, ap, ct, kp, ks] = m.entry(
@@ -123,6 +119,15 @@ fn attention<N: HeadNorm, D: Dense>(
     l.o.apply(&attn.reshape(vec![blk, Heads * HeadDim]))
 }
 
+fn f32_wt(m: &Model, path: &[PathSeg], dims: impl Into<Vec<DimExpr>>) -> Tensor {
+    m.weight(path, TensorType::new(dims.into(), DType::F32))
+}
+
+fn pair_wt(m: &Model, group: &str, leaf: &str, dims: impl Into<Vec<DimExpr>>) -> Tensor {
+    let p = [PathSeg::Field(group.into()), PathSeg::Field(leaf.into())];
+    f32_wt(m, &p, dims)
+}
+
 /// Weights for one DFlash2 grouped dynamic causal convolution.
 struct ConvWeights {
     base: Tensor,
@@ -132,29 +137,26 @@ struct ConvWeights {
 impl ConvWeights {
     fn declare(m: &Model, layer: u64, kind: &str, hidden: u64, conv: ConvConfig) -> Self {
         let groups = hidden / conv.group_size;
-        let path = |leaf: &str| {
-            vec![
+        let p = |leaf: &str| {
+            [
                 PathSeg::Field("layers".into()),
                 PathSeg::Index(layer as u32),
                 PathSeg::Field(kind.into()),
                 PathSeg::Field(leaf.into()),
             ]
         };
-        let base = m.weight(
-            &path("base_kernel"),
-            TensorType::new(
-                vec![2u64.into(), conv.taps.into(), Hidden.into()],
-                DType::F32,
+        Self {
+            base: f32_wt(
+                m,
+                &p("base_kernel"),
+                [2u64.into(), conv.taps.into(), Hidden.into()],
             ),
-        );
-        let proj = Linear::of(m.weight(
-            &path("kernel_projection"),
-            TensorType::new(
-                vec![(2 * conv.taps * groups).into(), Hidden.into()],
-                DType::F32,
-            ),
-        ));
-        Self { base, proj }
+            proj: Linear::of(f32_wt(
+                m,
+                &p("kernel_projection"),
+                [(2 * conv.taps * groups).into(), Hidden.into()],
+            )),
+        }
     }
 
     fn convolve(
@@ -243,20 +245,11 @@ struct TieredHeadWeights {
 
 impl TieredHeadWeights {
     fn declare(m: &Model, cfg: TieredHeadConfig) -> Self {
-        let wt = |leaf: &str, shape: Vec<DimExpr>| {
-            let p = [
-                PathSeg::Field("tiered_head".into()),
-                PathSeg::Field(leaf.into()),
-            ];
-            Linear::of(m.weight(&p, TensorType::new(shape, DType::F32)))
-        };
+        let wt = |leaf, dims: [DimExpr; 2]| Linear::of(pair_wt(m, "tiered_head", leaf, dims));
         Self {
-            proj: wt(
-                "proj",
-                vec![(cfg.hi_dim + cfg.lo_dim).into(), Hidden.into()],
-            ),
-            hi: wt("hi", vec![Vocab.into(), cfg.hi_dim.into()]),
-            lo: wt("lo", vec![Vocab.into(), cfg.lo_dim.into()]),
+            proj: wt("proj", [(cfg.hi_dim + cfg.lo_dim).into(), Hidden.into()]),
+            hi: wt("hi", [Vocab.into(), cfg.hi_dim.into()]),
+            lo: wt("lo", [Vocab.into(), cfg.lo_dim.into()]),
         }
     }
 
@@ -316,28 +309,19 @@ fn gather_pred(
 
 impl SelectorWeights {
     fn declare(m: &Model, sel: SelectorConfig, vocab: DimName) -> Self {
-        let wt = |leaf: &str, shape: Vec<DimExpr>| {
-            let p = [
-                PathSeg::Field("candidate_selector".into()),
-                PathSeg::Field(leaf.into()),
-            ];
-            m.weight(&p, TensorType::new(shape, DType::F32))
-        };
-        let proj = Linear::of(wt(
-            "hidden_projection",
-            vec![sel.rank.into(), Hidden.into()],
-        ));
+        let wt = |leaf, dims: [DimExpr; 2]| pair_wt(m, "candidate_selector", leaf, dims);
+        let proj = Linear::of(wt("hidden_projection", [sel.rank.into(), Hidden.into()]));
         let books = match sel.svd_rank {
-            Some(r_svd) => SelectorCodebooks::Svd {
-                pred_u: wt("pred_u", vec![vocab.into(), r_svd.into()]),
-                pred_v: Linear::of(wt("pred_v", vec![sel.rank.into(), r_svd.into()])),
-                succ_u: wt("succ_u", vec![vocab.into(), r_svd.into()]),
-                succ_v: Linear::of(wt("succ_v", vec![sel.rank.into(), r_svd.into()])),
-                svd_rank: r_svd,
+            Some(r) => SelectorCodebooks::Svd {
+                pred_u: wt("pred_u", [vocab.into(), r.into()]),
+                pred_v: Linear::of(wt("pred_v", [sel.rank.into(), r.into()])),
+                succ_u: wt("succ_u", [vocab.into(), r.into()]),
+                succ_v: Linear::of(wt("succ_v", [sel.rank.into(), r.into()])),
+                svd_rank: r,
             },
             None => SelectorCodebooks::Dense {
-                pred: wt("predecessor_codebook", vec![vocab.into(), sel.rank.into()]),
-                succ: wt("successor_codebook", vec![vocab.into(), sel.rank.into()]),
+                pred: wt("predecessor_codebook", [vocab.into(), sel.rank.into()]),
+                succ: wt("successor_codebook", [vocab.into(), sel.rank.into()]),
             },
         };
         Self { proj, books }
@@ -418,44 +402,32 @@ struct BridgeWeights {
 
 impl BridgeWeights {
     fn declare(m: &Model, layers: u64, cfg: BridgeConfig) -> Self {
-        let bpath = |leaf: &str| vec![PathSeg::Field("bridge".into()), PathSeg::Field(leaf.into())];
-        let lpath = |i: u64, leaf: &str| {
-            vec![
+        let rc = || [cfg.rank.into(), cfg.code_size.into()];
+        let lwt = |i: u64, leaf: &str, dims: [DimExpr; 2]| {
+            let p = [
                 PathSeg::Field("layers".into()),
                 PathSeg::Index(i as u32),
                 PathSeg::Field(leaf.into()),
-            ]
+            ];
+            Linear::of(f32_wt(m, &p, dims))
         };
-        let codebook = m.weight(
-            &bpath("codebook"),
-            TensorType::new(vec![Vocab.into(), cfg.code_size.into()], DType::F32),
-        );
-        let rc = || TensorType::new(vec![cfg.rank.into(), cfg.code_size.into()], DType::F32);
-        let gate = Linear::of(m.weight(&bpath("gate"), rc()));
-        let gate_bias = Vector::of(m.weight(
-            &bpath("gate_bias"),
-            TensorType::new(vec![cfg.rank.into()], DType::F32),
-        ));
-        let pred_gate = Linear::of(m.weight(&bpath("pred_gate"), rc()));
-        let prev = Linear::of(m.weight(&bpath("prev"), rc()));
         let mut reads = Vec::with_capacity(layers as usize);
         let mut writes = Vec::with_capacity(layers as usize);
         for i in 0..layers {
-            reads.push(Linear::of(m.weight(
-                &lpath(i, "bridge_read"),
-                TensorType::new(vec![cfg.code_size.into(), Hidden.into()], DType::F32),
-            )));
-            writes.push(Linear::of(m.weight(
-                &lpath(i, "bridge_write"),
-                TensorType::new(vec![Hidden.into(), cfg.rank.into()], DType::F32),
-            )));
+            reads.push(lwt(i, "bridge_read", [cfg.code_size.into(), Hidden.into()]));
+            writes.push(lwt(i, "bridge_write", [Hidden.into(), cfg.rank.into()]));
         }
         Self {
-            codebook,
-            gate,
-            gate_bias,
-            pred_gate,
-            prev,
+            codebook: pair_wt(
+                m,
+                "bridge",
+                "codebook",
+                [Vocab.into(), cfg.code_size.into()],
+            ),
+            gate: Linear::of(pair_wt(m, "bridge", "gate", rc())),
+            gate_bias: Vector::of(pair_wt(m, "bridge", "gate_bias", [cfg.rank.into()])),
+            pred_gate: Linear::of(pair_wt(m, "bridge", "pred_gate", rc())),
+            prev: Linear::of(pair_wt(m, "bridge", "prev", rc())),
             reads,
             writes,
         }
@@ -575,19 +547,17 @@ struct MarkovWeights {
 
 impl MarkovWeights {
     fn declare(m: &Model, mk: MarkovConfig, vocab: DimName, hidden: u64) -> Self {
-        let mp = |leaf: &str| {
-            [
-                PathSeg::Field("markov_head".into()),
-                PathSeg::Field(leaf.into()),
-            ]
-        };
-        let w1 = m.weight(
-            &mp("markov_w1"),
-            TensorType::new(vec![Vocab.into(), mk.rank.into()], DType::F32),
+        let w1 = pair_wt(
+            m,
+            "markov_head",
+            "markov_w1",
+            [Vocab.into(), mk.rank.into()],
         );
-        let w2 = Linear::of(m.weight(
-            &mp("markov_w2"),
-            TensorType::new(vec![vocab.into(), mk.rank.into()], DType::F32),
+        let w2 = Linear::of(pair_wt(
+            m,
+            "markov_head",
+            "markov_w2",
+            [vocab.into(), mk.rank.into()],
         ));
         let conf = mk.confidence.map(|with_markov| {
             let in_dim = if with_markov {
@@ -595,18 +565,13 @@ impl MarkovWeights {
             } else {
                 hidden
             };
-            let cp = |leaf: &str| {
-                [
-                    PathSeg::Field("confidence_head".into()),
-                    PathSeg::Field(leaf.into()),
-                ]
-            };
-            let proj = Linear::of(m.weight(
-                &cp("proj"),
-                TensorType::new(vec![1u64.into(), in_dim.into()], DType::F32),
+            let proj = Linear::of(pair_wt(
+                m,
+                "confidence_head",
+                "proj",
+                [1u64.into(), in_dim.into()],
             ));
-            let bias =
-                Vector::of(m.weight(&cp("bias"), TensorType::new(vec![1u64.into()], DType::F32)));
+            let bias = Vector::of(pair_wt(m, "confidence_head", "bias", [1u64.into()]));
             (proj, bias)
         });
         Self { w1, w2, conf }

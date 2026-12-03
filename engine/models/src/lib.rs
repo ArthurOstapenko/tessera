@@ -17,6 +17,7 @@ pub mod kimi_k31;
 pub mod mla;
 pub mod mtp;
 pub mod nanogpt;
+pub mod nemotron_parse;
 pub mod preset;
 pub mod qwen35;
 pub mod qwen3_asr;

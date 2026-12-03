@@ -5,16 +5,6 @@ use tessera_checkpoint::{Error as CkptError, Offer, Slice, Stored};
 use tessera_engine::PathSeg;
 use tessera_engine::ernie55::{Config, Mixing, Moe, RotatedMoe, stepper};
 
-fn path_string(segs: &[PathSeg]) -> String {
-    segs.iter()
-        .map(|s| match s {
-            PathSeg::Field(f) => f.to_string(),
-            PathSeg::Index(i) => i.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
 const SAMPLE_CFG: &str = r#"{
   "architectures": ["Ernie5_5_MoeForCausalLM"], "model_type": "ernie5_5_moe",
   "vocab_size": 201216, "hidden_size": 4096, "num_hidden_layers": 43, "num_nextn_predict_layers": 1,
@@ -67,7 +57,8 @@ fn rules_cover_graphs() {
         (false, stepper::<Moe>(&c)),
         (true, stepper::<RotatedMoe>(&c)),
     ] {
-        let mut expected: Vec<String> = g.weights.iter().map(|w| path_string(&w.path)).collect();
+        let mut expected: Vec<String> =
+            g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
         let mut actual: Vec<String> = rules_with(&c, rotated, &HashSet::new())
             .into_iter()
             .map(|(k, _)| k)
@@ -118,10 +109,6 @@ fn transposes_mhc_projections() {
     };
     let offer = ErnieOffer::with_rope(Box::new(mock), &Config::ernie55_small());
     assert_eq!(offer.slices()[0].shape, vec![2, 3]);
-    assert_eq!(
-        offer.floats(name).unwrap(),
-        vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0]
-    );
     let to_f32 = |b: Vec<u8>| -> Vec<f32> {
         b.as_chunks::<4>()
             .0
@@ -129,24 +116,19 @@ fn transposes_mhc_projections() {
             .map(|&c| f32::from_le_bytes(c))
             .collect()
     };
-    assert_eq!(
-        to_f32(offer.packed(name).unwrap()),
-        vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0]
-    );
-    assert_eq!(
-        to_f32(offer.packed_rows(name, (0, 1)).unwrap()),
-        vec![1.0, 3.0, 5.0]
-    );
-    assert_eq!(
-        to_f32(offer.packed_rows(name, (1, 1)).unwrap()),
-        vec![2.0, 4.0, 6.0]
-    );
+    let want = vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0];
+    assert_eq!(offer.floats(name).unwrap(), want);
+    assert_eq!(to_f32(offer.packed(name).unwrap()), want);
+    assert_eq!(to_f32(offer.packed_rows(name, (0, 1)).unwrap()), want[..3]);
+    assert_eq!(to_f32(offer.packed_rows(name, (1, 1)).unwrap()), want[3..]);
     assert!(offer.packed_rows(name, (1, 2)).is_err());
     assert!(offer.packed_axis(name, 1, (0, 1)).is_err());
     assert!(offer.packed_axes(name, (0, 1), (1, 0, 1)).is_err());
     assert!(offer.packed_share(name, (0, 1)).is_err());
-    let cos = offer.floats("__ernie55.hca_cos").unwrap();
-    let sin = offer.floats("__ernie55.hca_sin").unwrap();
+    let (cos, sin) = (
+        offer.floats("__ernie55.hca_cos").unwrap(),
+        offer.floats("__ernie55.hca_sin").unwrap(),
+    );
     assert_eq!((cos.len(), sin.len(), cos[0], sin[0]), (128, 128, 1.0, 0.0));
     assert_eq!(
         to_f32(offer.packed_rows("__ernie55.hca_cos", (1, 1)).unwrap()),

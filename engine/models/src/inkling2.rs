@@ -2,13 +2,13 @@
 
 use crate::keys::{At, Keys};
 use crate::shared::{
-    CodedExperts, ExpertSet, PlainExperts, Stack, Steps, TapSink, part, rows, sizes,
+    CodedExperts, ExpertSet, PlainExperts, Stack, Steps, TapSink, cat, part, rows, sizes,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::hf::EPS;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Mask, Model, Norm,
-    PathSeg, Role, Shape, Size, Taps, Tensor, TensorType, Vector,
+    PathSeg, Role, Shape, Size, Taps, Tensor, TensorType, Vector, Weights,
 };
 use tessera_trace::{pick, step_ports, tokens};
 
@@ -225,25 +225,17 @@ impl Slot {
 }
 
 /// A cross-pass message gate.
+#[derive(Weights)]
 struct Gate {
+    #[shape(GATE_IN, GATE_RANK)]
     down: Linear,
+    #[shape(GATE_RANK, Hidden)]
     forget: Linear,
+    #[shape(GATE_RANK, Hidden)]
     gain: Linear,
 }
 
 impl Gate {
-    fn declare(m: &Model, p: &mut Vec<PathSeg>, name: &str) -> Self {
-        p.push(PathSeg::Field(name.into()));
-        let wide = [GATE_RANK.into(), Hidden.into()];
-        let gate = Self {
-            down: part(m, p, "down", &[GATE_IN.into(), GATE_RANK.into()]),
-            forget: part(m, p, "forget", &wide),
-            gain: part(m, p, "gain", &wide),
-        };
-        p.pop();
-        gate
-    }
-
     /// `(1 - forget) * h + gain * msg`.
     fn apply(&self, h: &Slot, msg: &Slot, lead: &[DimExpr], eps: f32) -> Tensor {
         let both = h.get(lead).rms(eps).concat(&msg.get(lead).rms(eps));
@@ -375,7 +367,7 @@ impl<E: ExpertSet> Layer<E> {
         p.pop();
         let ctrl = c.core().contains(&l).then(|| {
             p.push(PathSeg::Field("ctrl".into()));
-            let gates = ["q", "k", "v", "mlp"].map(|name| Gate::declare(m, p, name));
+            let gates = ["q", "k", "v", "mlp"].map(|name| part(m, p, name, &[]));
             p.pop();
             gates
         });
@@ -435,10 +427,6 @@ struct Virt {
     hist_v: Kept,
     keys: Kept,
     values: Kept,
-}
-
-fn cat<const N: usize>(lead: &[DimExpr], rest: [DimExpr; N]) -> Vec<DimExpr> {
-    lead.iter().cloned().chain(rest).collect()
 }
 
 struct Run<'a, E> {

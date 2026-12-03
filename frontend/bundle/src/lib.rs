@@ -156,12 +156,30 @@ pub struct DecoderVision {
     pub max_merged: usize,
 }
 
+impl DecoderVision {
+    /// Parses `[height, width]` bounds from `config.json`.
+    pub fn parse_image_hw(json: &str) -> [usize; 2] {
+        let r: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+        let g = |i, k, d| {
+            r["image_size"][i]
+                .as_u64()
+                .or_else(|| r[k].as_u64())
+                .unwrap_or(d) as usize
+        };
+        [
+            g(0, "virtual_canvas_height", 2048),
+            g(1, "virtual_canvas_width", 1664),
+        ]
+    }
+}
+
 /// Vision tower graph, weights, pins, and optional newline.
 pub struct LoadedVision {
     pub graph: Graph,
     pub weights: Vec<Weight>,
     pub pins: Pins,
     pub newline: Option<Vec<f32>>,
+    pub pos_embed: Option<Vec<f32>>,
 }
 
 /// One registered multimodal vision tower weight loader.

@@ -297,24 +297,9 @@ type Cache = [Kept; 2];
 /// Keys and values a layer attends over.
 type Kv = [Tensor; 2];
 
-/// State one pass over the layers shares.
-struct Pass<'a> {
-    m: &'a Model,
-    c: &'a Config,
-    positions: &'a Tensor,
-    /// Each row's slot and the kept rows, for ragged rows.
-    step: Option<(&'a Tensor, &'a [Cache])>,
-}
+type Pass<'a> = crate::shared::Pass<'a, Config, &'a [Cache]>;
 
 impl Pass<'_> {
-    /// Axes before the hidden one.
-    fn lead(&self) -> Vec<DimExpr> {
-        match self.step {
-            Some(_) => vec![Rows.into()],
-            None => vec![Seqs.into(), Context.into()],
-        }
-    }
-
     /// The residual rows after the last layer.
     fn trunk<D: Dense>(
         &self,
@@ -329,7 +314,7 @@ impl Pass<'_> {
         let (ffs, ples) = layers;
         let inputs = m.embed(tokens, &w.embed).scale(hidden.sqrt());
         let table = ple_shared.map(|p| m.embed(tokens, &p.ple_embed).scale((per as f32).sqrt()));
-        let last = self.lead().len() as u32;
+        let last = self.lead([]).len() as u32;
         let mut x = inputs.clone();
         // Each kind's latest own keys and values, sliding first.
         let mut kept: [Option<Kv>; 2] = [None, None];
@@ -395,7 +380,7 @@ impl Pass<'_> {
         };
         let h = x.rms_norm(ln, c.eps);
         let shape = [Heads.into(), c.kv_dim(l), c.width(l)];
-        let at = Attend::new(o, self.lead(), shape);
+        let at = Attend::new(o, self.lead([]), shape);
         let at = at
             .rotary(self.positions, theta, Pairs::Halves)
             .turning(turned);

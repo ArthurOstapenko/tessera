@@ -90,6 +90,7 @@ pub fn load_audio(aud: &DecoderAudio) -> Result<LoadedVision> {
         weights,
         pins,
         newline: None,
+        pos_embed: None,
     })
 }
 

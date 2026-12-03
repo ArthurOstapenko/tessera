@@ -10,8 +10,7 @@ pub use weights::declare;
 use crate::shared::{Attend, Side, join, spread};
 use tessera_trace::DimName::*;
 use tessera_trace::{
-    Act, DType, Dim, DimExpr, EntryKind, Graph, Linear, Mask, Model, Norm, Port, Role, Tensor,
-    TensorType, Vector,
+    Act, DType, Dim, DimExpr, EntryKind, Graph, Linear, Mask, Model, Norm, Role, Tensor, Vector,
 };
 
 /// Tokens before the image: registers, then text.
@@ -140,14 +139,8 @@ pub struct Inputs {
     pub draft: Tensor,
 }
 
-fn port(role: Role, shape: Vec<DimExpr>, dtype: DType) -> Port {
-    Port {
-        role,
-        ty: TensorType::new(shape, dtype),
-    }
-}
-
 fn inputs(m: &Model, c: &Config) -> Inputs {
+    let port = crate::shared::port;
     let (s, pixels): (DimExpr, DimExpr) = (Seqs.into(), c.pixels().into());
     let ports = [
         port(Role::Tokens, vec![s.clone(), pixels.clone()], DType::U32),

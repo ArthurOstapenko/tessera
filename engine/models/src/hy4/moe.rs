@@ -2,10 +2,10 @@
 
 use super::{Config, ROUTED_HIDDEN};
 use crate::shared::CalibTaps;
-use crate::shared::{Dense, ROTATION, Swiglu, cat, part, swiglu_tapped};
+use crate::shared::{Dense, ROTATION, Swiglu, cat, swiglu_tapped};
 use tessera_trace::DimName::*;
 use tessera_trace::{
-    Act, CalibTap, DimExpr, Embed, Linear, Linears, Model, Norm, PathSeg, Tensor, Vector, Weights,
+    Act, CalibTap, DimExpr, Embed, Linear, Linears, Model, Norm, Tensor, Vector, Weights,
 };
 
 /// Clamps `gate <= limit` and `-limit <= up <= limit`.
@@ -118,33 +118,23 @@ impl LatentExperts for RotatedLatent {
 }
 
 /// LatentMoE block with shared expert and combine norm.
+#[derive(Weights)]
 pub(super) struct LatentMoe<E: LatentExperts> {
+    #[shape(Hidden)]
     post_attn_norm: Norm,
+    #[shape(Hidden, Experts)]
     router: Linear,
+    #[shape(Experts)]
     router_bias: Vector,
+    #[shape(Hidden, ROUTED_HIDDEN)]
     routed_down: Linear,
     routed: E,
+    #[shape(ROUTED_HIDDEN, Hidden)]
     routed_up: Linear,
+    #[shape(Hidden, Ffn)]
     shared: Swiglu<E::Shared>,
+    #[shape(Hidden)]
     combine_norm: Norm,
-}
-
-impl<E: LatentExperts> Weights for LatentMoe<E> {
-    fn declare(m: &Model, path: &mut Vec<PathSeg>, _shape: &[DimExpr]) -> Self {
-        let hid: DimExpr = Hidden.into();
-        let r_hid: DimExpr = ROUTED_HIDDEN.into();
-        let exp: DimExpr = Experts.into();
-        Self {
-            post_attn_norm: part(m, path, "post_attn_norm", std::slice::from_ref(&hid)),
-            router: part(m, path, "router", &[hid.clone(), exp.clone()]),
-            router_bias: part(m, path, "router_bias", &[exp]),
-            routed_down: part(m, path, "routed_down", &[hid.clone(), r_hid.clone()]),
-            routed: part(m, path, "routed", &[]),
-            routed_up: part(m, path, "routed_up", &[r_hid, hid.clone()]),
-            shared: part(m, path, "shared", &[hid.clone(), Ffn.into()]),
-            combine_norm: part(m, path, "combine_norm", &[hid]),
-        }
-    }
 }
 
 impl<E: LatentExperts> LatentMoe<E> {

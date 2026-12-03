@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use tessera_trace::DimName::*;
 use tessera_trace::hf::{FFN, HEAD_DIM, HEADS, HIDDEN, LAYERS, VOCAB};
 use tessera_trace::{
-    Act, CalibTap, Dim, DimExpr, DimName, Embed, FEW, Graph, Linear, Linears, Model, Norm, Pairs,
-    PathSeg, Role, Tensor, Vector, Weights,
+    Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, FEW, Graph, Linear, Linears,
+    Model, Norm, Pairs, PathSeg, Port, Role, Shape, Tensor, TensorType, Vector, Weights,
 };
 
 /// A head's width outside its rotary part.
@@ -563,15 +563,31 @@ pub trait ExpertSet: Weights {
     }
 }
 
+fn expert_dim(path: &[PathSeg], shape: &[DimExpr]) -> DimExpr {
+    match shape {
+        [] => Hidden.into(),
+        [d] => d.clone(),
+        _ => panic!("{path:?}: experts expect empty shape or [dim]"),
+    }
+}
+
 /// Experts as plain matrices.
-#[derive(Weights)]
 pub struct PlainExperts {
-    #[shape(Experts, Hidden, Ffn)]
     pub gate: Linears,
-    #[shape(Experts, Hidden, Ffn)]
     pub up: Linears,
-    #[shape(Experts, Ffn, Hidden)]
     pub down: Linears,
+}
+
+impl Weights for PlainExperts {
+    fn declare(m: &Model, p: &mut Vec<PathSeg>, s: &[DimExpr]) -> Self {
+        let d = expert_dim(p, s);
+        let wide = [Experts.into(), d.clone(), Ffn.into()];
+        Self {
+            gate: part(m, p, "gate", &wide),
+            up: part(m, p, "up", &wide),
+            down: part(m, p, "down", &[Experts.into(), Ffn.into(), d]),
+        }
+    }
 }
 
 impl ExpertSet for PlainExperts {
@@ -592,31 +608,42 @@ impl ExpertSet for PlainExperts {
 }
 
 /// Experts as codes between 128-channel rotations.
-#[derive(Weights)]
 pub struct CodedExperts {
     /// Signs on the stream into the experts, and out.
-    #[shape(Hidden)]
     pub signs_in: Vector,
-    #[shape(Hidden)]
     pub signs_out: Vector,
-    #[shape(Experts, Hidden, Ffn)]
     pub gate: Linears,
-    #[shape(Experts, Hidden)]
     pub gate_su: Embed,
-    #[shape(Experts, Ffn)]
     pub gate_sv: Embed,
-    #[shape(Experts, Hidden, Ffn)]
     pub up: Linears,
-    #[shape(Experts, Hidden)]
     pub up_su: Embed,
-    #[shape(Experts, Ffn)]
     pub up_sv: Embed,
-    #[shape(Experts, Ffn, Hidden)]
     pub down: Linears,
-    #[shape(Experts, Ffn)]
     pub down_su: Embed,
-    #[shape(Experts, Hidden)]
     pub down_sv: Embed,
+}
+
+impl Weights for CodedExperts {
+    fn declare(m: &Model, p: &mut Vec<PathSeg>, s: &[DimExpr]) -> Self {
+        let d = expert_dim(p, s);
+        let (e, f): (DimExpr, DimExpr) = (Experts.into(), Ffn.into());
+        let wide = [e.clone(), d.clone(), f.clone()];
+        let ed = [e.clone(), d.clone()];
+        let ef = [e.clone(), f.clone()];
+        Self {
+            signs_in: part(m, p, "signs_in", std::slice::from_ref(&d)),
+            signs_out: part(m, p, "signs_out", std::slice::from_ref(&d)),
+            gate: part(m, p, "gate", &wide),
+            gate_su: part(m, p, "gate_su", &ed),
+            gate_sv: part(m, p, "gate_sv", &ef),
+            up: part(m, p, "up", &wide),
+            up_su: part(m, p, "up_su", &ed),
+            up_sv: part(m, p, "up_sv", &ef),
+            down: part(m, p, "down", &[e, f, d]),
+            down_su: part(m, p, "down_su", &ef),
+            down_sv: part(m, p, "down_sv", &ed),
+        }
+    }
 }
 
 impl ExpertSet for CodedExperts {
@@ -630,7 +657,8 @@ impl ExpertSet for CodedExperts {
         let picks = h.ty().rank() as u32 - 1;
         // One copy of each signed row per picked expert.
         let lead = h.ty().shape.0[..picks as usize].to_vec();
-        let one = lead.into_iter().chain([DimExpr::Const(1), Hidden.into()]);
+        let dim = h.ty().shape.0[picks as usize].clone();
+        let one = lead.into_iter().chain([DimExpr::Const(1), dim]);
         let slots = h
             .mul_vector(&self.signs_in)
             .reshape(one.collect::<Vec<_>>())
@@ -718,4 +746,148 @@ pub(crate) struct EncoderLayer<D: Dense = Linear> {
     pub fc2: D,
     #[shape(Hidden)]
     pub fc2_bias: Vector,
+}
+
+/// Standard affine LayerNorm along the last axis.
+pub(crate) fn layer_norm(x: &Tensor, w: &Norm, b: &Vector, eps: f32) -> Tensor {
+    x.center().rms_norm(w, eps).add_vector(b)
+}
+
+/// Affine linear projection `w(x) + b`.
+pub(crate) fn affine<D: Dense>(x: &Tensor, w: &D, b: &Vector) -> Tensor {
+    w.apply(x).add_vector(b)
+}
+
+pub(crate) type Affine<'a, D> = (&'a D, &'a Vector);
+pub(crate) type Ln<'a> = (&'a Norm, &'a Vector);
+
+/// Pre-norm packed-attention and GELU MLP residual block.
+pub(crate) fn packed_block<D: Dense>(
+    (m, bounds, flat, scale, eps): (&Model, &Tensor, &[DimExpr], f32, f32),
+    x: &Tensor,
+    qkv: impl FnOnce(&Tensor) -> [Tensor; 3],
+    lns: [Ln<'_>; 2],
+    ws: [Affine<'_, D>; 3],
+) -> Tensor {
+    let [a] = m.composite(Composite::Attention, || {
+        let [q, k, v] = qkv(&layer_norm(x, lns[0].0, lns[0].1, eps));
+        let o = m.attend_packed(false, scale, [&q, &k, &v], bounds);
+        [affine(&o.reshape(flat.to_vec()), ws[0].0, ws[0].1)]
+    });
+    let x = x.add(&a);
+    let [f] = m.composite(Composite::Mlp, || {
+        let h = affine(&layer_norm(&x, lns[1].0, lns[1].1, eps), ws[1].0, ws[1].1);
+        [affine(&h.act(Act::Gelu), ws[2].0, ws[2].1)]
+    });
+    x.add(&f)
+}
+
+/// Shared DSA indexer weights parameterized by `[q_latent, idx_heads, idx_dim]`.
+pub struct Indexer {
+    pub wq: Linear,
+    pub wk: Linear,
+    pub k_norm: Norm,
+    pub k_bias: Vector,
+    pub weights: Linear,
+}
+
+impl Weights for Indexer {
+    fn declare(m: &Model, p: &mut Vec<PathSeg>, s: &[DimExpr]) -> Self {
+        let [ql, h, d]: [DimExpr; 3] = match s {
+            [] => [
+                DimName::named("QLatent").into(),
+                DimName::named("IndexHeads").into(),
+                DimName::named("IndexDim").into(),
+            ],
+            [a, b, c] => [a.clone(), b.clone(), c.clone()],
+            _ => panic!("{p:?}: Indexer expects empty or [q_latent, heads, dim]"),
+        };
+        Self {
+            wq: part(m, p, "wq", &[ql, h.clone() * d.clone()]),
+            wk: part(m, p, "wk", &[Hidden.into(), d.clone()]),
+            k_norm: part(m, p, "k_norm", std::slice::from_ref(&d)),
+            k_bias: part(m, p, "k_bias", &[d]),
+            weights: part(m, p, "weights", &[Hidden.into(), h]),
+        }
+    }
+}
+
+/// Shared hyper-connection projection parameterized by `[in_dim, out_dim, scale_dim]`.
+pub(crate) struct HyperWeights {
+    pub fn_w: Linear,
+    pub base: Vector,
+    pub scale: Vector,
+}
+
+impl Weights for HyperWeights {
+    fn declare(m: &Model, p: &mut Vec<PathSeg>, s: &[DimExpr]) -> Self {
+        Self {
+            fn_w: part(m, p, "fn_w", &[s[0].clone(), s[1].clone()]),
+            base: part(m, p, "base", &[s[1].clone()]),
+            scale: part(m, p, "scale", &[s[2].clone()]),
+        }
+    }
+}
+
+/// Shared pass state for forward and ragged-row stepping.
+pub(crate) struct Pass<'a, C, S> {
+    pub m: &'a Model,
+    pub c: &'a C,
+    pub positions: &'a Tensor,
+    pub step: Option<(&'a Tensor, S)>,
+}
+
+impl<C, S> Pass<'_, C, S> {
+    pub(crate) fn lead(&self, rest: impl IntoIterator<Item = DimExpr>) -> Vec<DimExpr> {
+        let lead = match self.step {
+            Some(_) => vec![Rows.into()],
+            None => rows([]),
+        };
+        lead.into_iter().chain(rest).collect()
+    }
+}
+
+/// Rotates the leading `rope` channels of an indexer tensor.
+pub(crate) fn turn_index(
+    t: Tensor,
+    positions: &Tensor,
+    rope: u64,
+    dim: u64,
+    theta: f32,
+    pairs: Pairs,
+    nope: DimName,
+) -> Tensor {
+    if rope == 0 || rope > dim {
+        return t;
+    }
+    if rope == dim {
+        return t.rope(positions, theta, pairs);
+    }
+    let last = t.ty().rank() as u32 - 1;
+    let front = t.slice(last, 0u64, ROPE).rope(positions, theta, pairs);
+    front.concat(&t.slice(last, ROPE, nope))
+}
+
+/// Builds a typed entry port.
+pub(crate) fn port(role: Role, shape: impl Into<Shape>, dt: DType) -> Port {
+    Port {
+        role,
+        ty: TensorType::new(shape, dt),
+    }
+}
+
+/// Standard `[Tokens, Positions, Slots]` step entry ports.
+pub(crate) fn base_step_ports() -> Vec<Port> {
+    [Role::Tokens, Role::Positions, Role::Slots]
+        .map(|r| port(r, [Rows], DType::U32))
+        .into()
+}
+
+/// Appends multimodal visual ports (`Mrope` optional, `Visual`, `VisualMask`).
+pub(crate) fn push_visual(ports: &mut Vec<Port>, lead: &[DimExpr], mrope: bool) {
+    if mrope {
+        ports.push(port(Role::Mrope, cat(lead, [3u64.into()]), DType::U32));
+    }
+    ports.push(port(Role::Visual, cat(lead, [Hidden.into()]), DType::F32));
+    ports.push(port(Role::VisualMask, cat(lead, [1u64.into()]), DType::F32));
 }

@@ -1,7 +1,7 @@
 //! Qwen3-VL-Embedding: vision tower with DeepStack and text embedding backbone.
 
 use crate::keys::{At, Keys};
-use crate::shared::{Dense, Swiglu, part};
+use crate::shared::{Dense, Swiglu, layer_norm, part, port};
 use serde_json::json;
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
@@ -308,33 +308,33 @@ impl Config {
     }
 }
 
-/// One ViT transformer block.
+/// One ViT transformer block with fused QKV.
 #[derive(Weights)]
-struct VisBlock<D: Dense> {
+pub(crate) struct VisBlock<D: Dense> {
     #[shape(Hidden)]
-    norm1: Norm,
+    pub(crate) norm1: Norm,
     #[shape(Hidden)]
-    norm1_bias: Vector,
+    pub(crate) norm1_bias: Vector,
     #[shape(Hidden, QKV_DIM)]
-    qkv: D,
+    pub(crate) qkv: D,
     #[shape(QKV_DIM)]
-    qkv_bias: Vector,
+    pub(crate) qkv_bias: Vector,
     #[shape(Hidden, Hidden)]
-    proj: D,
+    pub(crate) proj: D,
     #[shape(Hidden)]
-    proj_bias: Vector,
+    pub(crate) proj_bias: Vector,
     #[shape(Hidden)]
-    norm2: Norm,
+    pub(crate) norm2: Norm,
     #[shape(Hidden)]
-    norm2_bias: Vector,
+    pub(crate) norm2_bias: Vector,
     #[shape(Hidden, Ffn)]
-    fc1: D,
+    pub(crate) fc1: D,
     #[shape(Ffn)]
-    fc1_bias: Vector,
+    pub(crate) fc1_bias: Vector,
     #[shape(Ffn, Hidden)]
-    fc2: D,
+    pub(crate) fc2: D,
     #[shape(Hidden)]
-    fc2_bias: Vector,
+    pub(crate) fc2_bias: Vector,
 }
 
 /// Spatial 2x2 patch merger, with norm width `S0`.
@@ -394,11 +394,6 @@ impl<D: Dense> Vision<D> {
             deepstack,
         }
     }
-}
-
-/// Standard affine LayerNorm along the last axis.
-fn layer_norm(x: &Tensor, w: &Norm, b: &Vector, eps: f32) -> Tensor {
-    x.center().rms_norm(w, eps).add_vector(b)
 }
 
 /// Applies the main or DeepStack spatial 2x2 merger.
@@ -553,36 +548,15 @@ pub fn text_program<D: Dense>(c: &TextConfig) -> Graph {
     let m = Model::new(c.dims());
     let w: Text<D> = tessera_trace::declare(&m);
     let mut ports = vec![
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows], DType::U32),
-        },
-        Port {
-            role: Role::Positions,
-            ty: TensorType::new(Shape(vec![Rows.into(), 3u64.into()]), DType::U32),
-        },
-        Port {
-            role: Role::Positions,
-            ty: TensorType::new(Shape(vec![Rows.into(), 2u64.into()]), DType::U32),
-        },
-        Port {
-            role: Role::Picks,
-            ty: TensorType::new([Picks], DType::U32),
-        },
-        Port {
-            role: Role::Positions,
-            ty: TensorType::new([Rows], DType::U32),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([VIS, Hidden], DType::F32),
-        },
+        port(Role::Tokens, [Rows], DType::U32),
+        port(Role::Positions, vec![Rows.into(), 3u64.into()], DType::U32),
+        port(Role::Positions, vec![Rows.into(), 2u64.into()], DType::U32),
+        port(Role::Picks, [Picks], DType::U32),
+        port(Role::Positions, [Rows], DType::U32),
+        port(Role::Tokens, [VIS, Hidden], DType::F32),
     ];
     for _ in 0..c.deepstack_layers {
-        ports.push(Port {
-            role: Role::Tokens,
-            ty: TensorType::new([VIS, Hidden], DType::F32),
-        });
+        ports.push(port(Role::Tokens, [VIS, Hidden], DType::F32));
     }
     let ins = m.entry_many(EntryKind::Forward, &ports);
     let (tokens, positions, bounds, picks, vis_idx, vis_main) =

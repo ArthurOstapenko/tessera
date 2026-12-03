@@ -2,13 +2,13 @@
 
 use crate::decoder::{self, Scales, Swiglu};
 use crate::keys::{At, Keys};
-use crate::shared::{Dense, EncoderLayer, Stack};
+use crate::shared::{Dense, EncoderLayer, Stack, affine, layer_norm, packed_block, port};
 use serde_json::json;
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, DimName, EntryKind, Graph, Linear, Model, Norm, Port,
-    Role, Tensor, TensorType, Vector, Weights,
+    Act, DType, Dim, DimExpr, DimName, EntryKind, Graph, Linear, Model, Norm, Role, Tensor, Vector,
+    Weights,
 };
 
 const IN_PIX: DimName = DimName::named("InPix");
@@ -199,52 +199,44 @@ struct AudioTower<D: Dense = Linear> {
     proj2_bias: Vector,
 }
 
-fn aff<D: Dense>(x: &Tensor, w: &D, b: &Vector) -> Tensor {
-    w.apply(x).add_vector(b)
-}
-
 /// Forward graph for the Qwen3-ASR audio encoder.
 pub fn audio_program<D: Dense>(c: &AudioConfig) -> Graph {
     let m = Model::new(c.dims());
     let w = AudioTower::<D>::declare(&m, &mut Vec::new(), &[]);
-    let p = |role, dims: Vec<DimExpr>, dt| Port {
-        role,
-        ty: TensorType::new(dims, dt),
-    };
     let [f3, c1, c9, d2]: [DimExpr; 4] = [F3.into(), 1u64.into(), 9u64.into(), 2u64.into()];
     let [fr, p1, p2]: [DimExpr; 3] = [FRAMES.into(), P1.into(), P2.into()];
     let [mel, c1_ids, c2_ids, c2_mask, c3_ids, c3_mask, pos, bounds] = m.entry(
         EntryKind::Forward,
         [
-            p(Role::Tokens, vec![IN_PIX.into(), c1.clone()], DType::F32),
-            p(Role::Positions, vec![p1.clone(), c9.clone()], DType::U32),
-            p(Role::Positions, vec![p2.clone(), c9.clone()], DType::U32),
-            p(Role::Allowed, vec![p2, c9.clone(), c1.clone()], DType::F32),
-            p(
+            port(Role::Tokens, vec![IN_PIX.into(), c1.clone()], DType::F32),
+            port(Role::Positions, vec![p1.clone(), c9.clone()], DType::U32),
+            port(Role::Positions, vec![p2.clone(), c9.clone()], DType::U32),
+            port(Role::Allowed, vec![p2, c9.clone(), c1.clone()], DType::F32),
+            port(
                 Role::Positions,
                 vec![fr.clone(), f3.clone(), c9.clone()],
                 DType::U32,
             ),
-            p(Role::Allowed, vec![fr.clone(), f3, c9, c1], DType::F32),
-            p(Role::Visual, vec![fr.clone(), Hidden.into()], DType::F32),
-            p(Role::Keys, vec![fr, d2], DType::U32),
+            port(Role::Allowed, vec![fr.clone(), f3, c9, c1], DType::F32),
+            port(Role::Visual, vec![fr.clone(), Hidden.into()], DType::F32),
+            port(Role::Keys, vec![fr, d2], DType::U32),
         ],
     );
 
     let g1 = mel.gather(&c1_ids).reshape(vec![p1, 9u64.into()]);
-    let h1 = aff(&g1, &w.conv1, &w.conv1_bias).act(Act::Gelu);
+    let h1 = affine(&g1, &w.conv1, &w.conv1_bias).act(Act::Gelu);
     let g2 = h1
         .gather(&c2_ids)
         .mul(&c2_mask.expand(2, CONV_DIM))
         .permute(&[0, 2, 1])
         .reshape([P2, CONV_K]);
-    let h2 = aff(&g2, &w.conv2, &w.conv2_bias).act(Act::Gelu);
+    let h2 = affine(&g2, &w.conv2, &w.conv2_bias).act(Act::Gelu);
     let g3 = h2
         .gather(&c3_ids)
         .mul(&c3_mask.expand(3, CONV_DIM))
         .permute(&[0, 1, 3, 2])
         .reshape(vec![DimExpr::from(FRAMES) * F3, CONV_K.into()]);
-    let h3 = aff(&g3, &w.conv3, &w.conv3_bias)
+    let h3 = affine(&g3, &w.conv3, &w.conv3_bias)
         .act(Act::Gelu)
         .reshape([FRAMES, F3, CONV_DIM]);
     let mut x = w
@@ -253,37 +245,25 @@ pub fn audio_program<D: Dense>(c: &AudioConfig) -> Graph {
         .add(&pos);
 
     let scale = 1.0 / (c.head_dim() as f32).sqrt();
-    let ln = |t: &Tensor, n: &Norm, b: &Vector| t.center().rms_norm(n, c.eps).add_vector(b);
-    for blk in &w.layers {
-        let [attn] = m.composite(Composite::Attention, || {
-            let h = ln(&x, &blk.ln1, &blk.ln1_bias);
-            let q = aff(&h, &blk.q, &blk.q_bias).reshape([FRAMES, Heads, HeadDim]);
-            let k = aff(&h, &blk.k, &blk.k_bias).reshape([FRAMES, Heads, HeadDim]);
-            let v = aff(&h, &blk.v, &blk.v_bias).reshape([FRAMES, Heads, HeadDim]);
-            let o = m
-                .attend_packed(false, scale, [&q, &k, &v], &bounds)
-                .reshape([FRAMES, Hidden]);
-            [aff(&o, &blk.o, &blk.o_bias)]
-        });
-        x = x.add(&attn);
-        let [mlp] = m.composite(Composite::Mlp, || {
-            let h = ln(&x, &blk.ln2, &blk.ln2_bias);
-            [aff(
-                &aff(&h, &blk.fc1, &blk.fc1_bias).act(Act::Gelu),
-                &blk.fc2,
-                &blk.fc2_bias,
-            )]
-        });
-        x = x.add(&mlp);
+    let flat = vec![FRAMES.into(), Hidden.into()];
+    let ctx = (&m, &bounds, flat.as_slice(), scale, c.eps);
+    for b in &w.layers {
+        let qkv = |h: &Tensor| {
+            [(&b.q, &b.q_bias), (&b.k, &b.k_bias), (&b.v, &b.v_bias)]
+                .map(|(w, v)| affine(h, w, v).reshape([FRAMES, Heads, HeadDim]))
+        };
+        let lns = [(&b.ln1, &b.ln1_bias), (&b.ln2, &b.ln2_bias)];
+        let ws = [
+            (&b.o, &b.o_bias),
+            (&b.fc1, &b.fc1_bias),
+            (&b.fc2, &b.fc2_bias),
+        ];
+        x = packed_block(ctx, &x, qkv, lns, ws);
     }
 
-    let p1_out = aff(
-        &ln(&x, &w.ln_post, &w.ln_post_bias),
-        &w.proj1,
-        &w.proj1_bias,
-    )
-    .act(Act::Gelu);
-    m.finish([(Role::Logits, &aff(&p1_out, &w.proj2, &w.proj2_bias))])
+    let post = layer_norm(&x, &w.ln_post, &w.ln_post_bias, c.eps);
+    let p1 = affine(&post, &w.proj1, &w.proj1_bias).act(Act::Gelu);
+    m.finish([(Role::Logits, &affine(&p1, &w.proj2, &w.proj2_bias))])
 }
 
 /// Forward graph for the Qwen3-ASR text decoder.

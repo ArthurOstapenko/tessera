@@ -11,6 +11,7 @@ mod hy4;
 mod inkling2;
 mod kimi_k31;
 mod nanogpt;
+mod nemotron_parse;
 mod qwen2;
 mod qwen3;
 mod qwen35;

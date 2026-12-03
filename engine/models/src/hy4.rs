@@ -2,7 +2,8 @@
 
 use crate::keys::{At, Keys};
 use crate::shared::{
-    CalibTaps, NOPE, ROPE, Stack, Steps, Swiglu, cat, declare_parts, each_part, hc_post, part, rows,
+    CalibTaps, HyperWeights, NOPE, ROPE, Stack, Steps, Swiglu, base_step_ports, cat, declare_parts,
+    each_part, hc_post, part, port, push_visual, rows,
 };
 use engram::EngramBlock;
 use indexer::CompressedIndexer;
@@ -22,7 +23,7 @@ use tessera_trace::hf::{
 };
 use tessera_trace::{
     Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear,
-    Mask, Model, Norm, Pairs, PathSeg, Port, Role, Size, Tensor, TensorType, Vector, Weights,
+    Mask, Model, Norm, Pairs, PathSeg, Role, Size, Tensor, TensorType, Vector, Weights,
 };
 use tessera_trace::{mask_port, pick};
 pub use vision::{VisionConfig, vision_program};
@@ -340,70 +341,41 @@ fn read_rope_theta(k: &mut Keys, at: &At, sub: &str, default: f32) -> f32 {
     k.read_or(at, key.as_str(), default)
 }
 
-/// Non-combined 4-stream iHC pre-mixer and post-injector.
-#[derive(Weights)]
-struct HyperConn {
-    #[shape(HC * Hidden, HC_MIX)]
-    fn_w: Linear,
-    #[shape(HC_MIX)]
-    base: Vector,
-    #[shape(HC_SCALE)]
-    scale: Vector,
+fn hc_pre(w: &HyperWeights, hyper: &Tensor, lead: &[DimExpr], c: &Config) -> [Tensor; 2] {
+    let axis = lead.len() as u32;
+    let flat = hyper.reshape(cat(lead, [HC * Hidden]));
+    let mixes = flat.rms(c.eps).matmul(&w.fn_w);
+    let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
+    let scaled = mixes
+        .reshape(cat(lead, [HC_SCALE.into(), HC.into()]))
+        .permute(&swap)
+        .mul_vector(&w.scale)
+        .permute(&swap)
+        .reshape(cat(lead, [HC_MIX.into()]))
+        .add_vector(&w.base);
+    let pre = scaled
+        .slice(axis, 0u64, HC)
+        .act(Act::Sigmoid)
+        .shift(c.hc_eps);
+    let post = scaled
+        .slice(axis, HC, HC)
+        .act(Act::Sigmoid)
+        .scale(c.hc_magnitude)
+        .shift(c.hc_eps);
+    [hyper.mix(axis, &pre), post]
 }
 
-impl HyperConn {
-    fn pre(&self, hyper: &Tensor, lead: &[DimExpr], c: &Config) -> [Tensor; 2] {
-        let axis = lead.len() as u32;
-        let flat = hyper.reshape(cat(lead, [HC * Hidden]));
-        let mixes = flat.rms(c.eps).matmul(&self.fn_w);
-        let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
-        let scaled = mixes
-            .reshape(cat(lead, [HC_SCALE.into(), HC.into()]))
-            .permute(&swap)
-            .mul_vector(&self.scale)
-            .permute(&swap)
-            .reshape(cat(lead, [HC_MIX.into()]))
-            .add_vector(&self.base);
-        let pre = scaled
-            .slice(axis, 0u64, HC)
-            .act(Act::Sigmoid)
-            .shift(c.hc_eps);
-        let post = scaled
-            .slice(axis, HC, HC)
-            .act(Act::Sigmoid)
-            .scale(c.hc_magnitude)
-            .shift(c.hc_eps);
-        [hyper.mix(axis, &pre), post]
-    }
-}
-
-/// Final iHC collapse before output norm.
-#[derive(Weights)]
-struct HyperHead {
-    #[shape(HC * Hidden, HC)]
-    fn_w: Linear,
-    #[shape(HC)]
-    base: Vector,
-    #[shape(1)]
-    scale: Vector,
-}
-
-impl HyperHead {
-    fn apply(&self, hyper: &Tensor, lead: &[DimExpr], c: &Config) -> Tensor {
-        let axis = lead.len() as u32;
-        let flat = hyper.reshape(cat(lead, [HC * Hidden]));
-        let mixes = flat
-            .rms(c.eps)
-            .matmul(&self.fn_w)
-            .reshape(cat(lead, [HC.into(), 1u64.into()]))
-            .mul_vector(&self.scale)
-            .reshape(cat(lead, [HC.into()]));
-        let pre = mixes
-            .add_vector(&self.base)
-            .act(Act::Sigmoid)
-            .shift(c.hc_eps);
-        hyper.mix(axis, &pre)
-    }
+fn hc_collapse(w: &HyperWeights, hyper: &Tensor, lead: &[DimExpr], c: &Config) -> Tensor {
+    let axis = lead.len() as u32;
+    let flat = hyper.reshape(cat(lead, [HC * Hidden]));
+    let mixes = flat
+        .rms(c.eps)
+        .matmul(&w.fn_w)
+        .reshape(cat(lead, [HC.into(), 1u64.into()]))
+        .mul_vector(&w.scale)
+        .reshape(cat(lead, [HC.into()]));
+    let pre = mixes.add_vector(&w.base).act(Act::Sigmoid).shift(c.hc_eps);
+    hyper.mix(axis, &pre)
 }
 
 pub(super) struct Dsa;
@@ -592,14 +564,14 @@ struct DenseMlp {
 struct Hy4<E: LatentExperts> {
     embed: Embed,
     engram: Vec<EngramBlock>,
-    attn_hc: Vec<HyperConn>,
-    mlp_hc: Vec<HyperConn>,
+    attn_hc: Vec<HyperWeights>,
+    mlp_hc: Vec<HyperWeights>,
     dsa: Vec<GatedMla<Dsa>>,
     indexers: Vec<CompressedIndexer>,
     swa: Vec<GatedMla<Swa>>,
     dense: Vec<DenseMlp>,
     moe: Vec<LatentMoe<E>>,
-    hc_head: HyperHead,
+    hc_head: HyperWeights,
     norm: Norm,
     head: Option<Linear>,
 }
@@ -619,8 +591,20 @@ impl<E: LatentExperts> Hy4<E> {
         Self {
             embed: part(m, &mut p, "embed", &[Vocab.into(), hid.clone()]),
             engram: each_part(&mut p, "engram", eng_n, |p| EngramBlock::declare(m, p, c)),
-            attn_hc: declare_parts(m, &mut p, "attn_hc", layers, &[]),
-            mlp_hc: declare_parts(m, &mut p, "mlp_hc", layers, &[]),
+            attn_hc: declare_parts(
+                m,
+                &mut p,
+                "attn_hc",
+                layers,
+                &[HC * Hidden, HC_MIX.into(), HC_SCALE.into()],
+            ),
+            mlp_hc: declare_parts(
+                m,
+                &mut p,
+                "mlp_hc",
+                layers,
+                &[HC * Hidden, HC_MIX.into(), HC_SCALE.into()],
+            ),
             dsa: declare_parts(m, &mut p, "dsa", c.dsa_count() as usize, &[]),
             indexers: each_part(&mut p, "indexers", idx_n, |p| {
                 CompressedIndexer::declare(m, p)
@@ -628,7 +612,7 @@ impl<E: LatentExperts> Hy4<E> {
             swa: declare_parts(m, &mut p, "swa", c.swa_count() as usize, &[]),
             dense: declare_parts(m, &mut p, "dense", c.dense_layers as usize, &[]),
             moe: declare_parts(m, &mut p, "moe", moe_n, &[]),
-            hc_head: part(m, &mut p, "hc_head", &[]),
+            hc_head: part(m, &mut p, "hc_head", &[HC * Hidden, HC.into(), 1u64.into()]),
             norm: part(m, &mut p, "norm", std::slice::from_ref(&hid)),
             head: (!c.tied).then(|| part(m, &mut p, "head", &[hid, Vocab.into()])),
         }
@@ -694,7 +678,7 @@ fn run<E: LatentExperts>(
                         vis_mask.as_ref(),
                     );
                 }
-                let [a_in, a_post] = w.attn_hc[l].pre(&h, &lead, c);
+                let [a_in, a_post] = hc_pre(&w.attn_hc[l], &h, &lead, c);
                 let cache = step.map(|st| (&st.kv[l], st.slots));
                 let mut attn_body = || {
                     if c.swa_pattern[l] {
@@ -748,7 +732,7 @@ fn run<E: LatentExperts>(
                     (ao, None)
                 };
                 h = hc_post(&h, &a_out, &a_post, &lead, HC);
-                let [m_in, m_post] = w.mlp_hc[l].pre(&h, &lead, c);
+                let [m_in, m_post] = hc_pre(&w.mlp_hc[l], &h, &lead, c);
                 let [m_out] = if (l as u64) < c.dense_layers {
                     let d = &w.dense[l];
                     m.composite(Composite::Mlp, || {
@@ -779,10 +763,10 @@ fn run<E: LatentExperts>(
             if let Some(st) = step
                 && st.taps.contains(&(l as u64 + 1))
             {
-                tapped.push(w.hc_head.apply(&hyper, &lead, c));
+                tapped.push(hc_collapse(&w.hc_head, &hyper, &lead, c));
             }
         }
-        let hidden = w.hc_head.apply(&hyper, &lead, c).rms_norm(&w.norm, c.eps);
+        let hidden = hc_collapse(&w.hc_head, &hyper, &lead, c).rms_norm(&w.norm, c.eps);
         if let Some(st) = step
             && st.taps.contains(&(c.stack.layers + 1))
         {
@@ -807,13 +791,6 @@ fn run<E: LatentExperts>(
     }
 }
 
-fn port(role: Role, shape: impl Into<tessera_trace::Shape>, dtype: DType) -> Port {
-    Port {
-        role,
-        ty: TensorType::new(shape, dtype),
-    }
-}
-
 /// Whole-sequence forward graph.
 pub fn program<E: LatentExperts>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
@@ -827,17 +804,7 @@ pub fn program<E: LatentExperts>(c: &Config) -> Graph {
         ports.push(port(Role::Ple, s, DType::F32));
     }
     if c.multimodal {
-        ports.push(port(
-            Role::Mrope,
-            vec![Seqs.into(), Context.into(), 3u64.into()],
-            DType::U32,
-        ));
-        ports.push(port(Role::Visual, [Seqs, Context, Hidden], DType::F32));
-        ports.push(port(
-            Role::VisualMask,
-            vec![Seqs.into(), Context.into(), 1u64.into()],
-            DType::F32,
-        ));
+        push_visual(&mut ports, &rows([]), true);
     }
     let ins = m.entry_many(EntryKind::Forward, &ports);
     let mut at = 2usize;
@@ -866,11 +833,7 @@ pub fn stepper<E: LatentExperts>(c: &Config) -> Graph {
     let m = Model::new(dims);
     let w = Hy4::<E>::declare(&m, c);
     let masked = c.stack.steps == Steps::Masked;
-    let mut ports = vec![
-        port(Role::Tokens, [Rows], DType::U32),
-        port(Role::Positions, [Rows], DType::U32),
-        port(Role::Slots, [Rows], DType::U32),
-    ];
+    let mut ports = base_step_ports();
     if c.engram.is_some() {
         ports.push(port(
             Role::Ple,
@@ -879,17 +842,7 @@ pub fn stepper<E: LatentExperts>(c: &Config) -> Graph {
         ));
     }
     if c.multimodal {
-        ports.push(port(
-            Role::Mrope,
-            vec![Rows.into(), 3u64.into()],
-            DType::U32,
-        ));
-        ports.push(port(Role::Visual, [Rows, Hidden], DType::F32));
-        ports.push(port(
-            Role::VisualMask,
-            vec![Rows.into(), 1u64.into()],
-            DType::F32,
-        ));
+        push_visual(&mut ports, &[Rows.into()], true);
     }
     if masked {
         ports.push(mask_port());

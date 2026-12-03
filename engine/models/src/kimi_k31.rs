@@ -1,10 +1,14 @@
 //! Kimi-K3.1-Pro: hybrid KDA, gated NoPE MLA-DSA, Block AttnRes, Latent MoE.
 
-use crate::shared::{Attend, Dense, NOPE, ROPE, ROTATION, Stack, Steps, cat, part, rows};
+use crate::shared::{
+    Attend, Dense, NOPE, ROPE, Stack, Steps, cat, layer_norm, part, rows, turn_index,
+};
+pub use crate::shared::{CodedExperts, ExpertSet, Indexer, PlainExperts, Swiglu};
 use tessera_trace::DimName::*;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Linears, Mask, Model,
-    Norm, PathSeg, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick, step_ports, tokens,
+    Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Mask, Model, Norm,
+    Pairs, PathSeg, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick, step_ports,
+    tokens,
 };
 
 const Q_LATENT: DimName = DimName::named("QLatent");
@@ -212,45 +216,6 @@ pub struct GatedMla {
     pub o: Linear,
 }
 
-/// NoPE DSA indexer for MLA layers.
-#[derive(Weights)]
-pub struct Indexer {
-    #[shape(Q_LATENT, INDEX_HEADS * INDEX_DIM)]
-    pub wq: Linear,
-    #[shape(Hidden, INDEX_DIM)]
-    pub wk: Linear,
-    #[shape(INDEX_DIM)]
-    pub k_norm: Norm,
-    #[shape(INDEX_DIM)]
-    pub k_bias: Vector,
-    #[shape(Hidden, INDEX_HEADS)]
-    pub weights: Linear,
-}
-
-/// Situ-gated MLP with gate, up, and down projections.
-pub struct SituMlp<D: Dense = Linear> {
-    pub gate: D,
-    pub up: D,
-    pub down: D,
-}
-
-impl<D: Dense> Weights for SituMlp<D> {
-    fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {
-        let [inp, inner]: [DimExpr; 2] = match shape {
-            [] => [Hidden.into(), DENSE_FFN.into()],
-            [inp, inner] => [inp.clone(), inner.clone()],
-            _ => panic!("{path:?}: SituMlp expects empty shape or [in, inner]"),
-        };
-        let wide = [inp.clone(), inner.clone()];
-        let narrow = [inner, inp];
-        Self {
-            gate: part(m, path, "gate", &wide),
-            up: part(m, path, "up", &wide),
-            down: part(m, path, "down", &narrow),
-        }
-    }
-}
-
 pub(crate) fn situ_join(gate: Tensor, up: Tensor, beta: f32, linear_beta: f32) -> Tensor {
     // Rewrite sigmoid via tanh so zero maps to zero.
     let half = gate.scale(1.0 / beta).act(Act::Tanh).scale(0.5 * beta);
@@ -265,102 +230,19 @@ pub(crate) fn situ_join(gate: Tensor, up: Tensor, beta: f32, linear_beta: f32) -
     g.mul(&u)
 }
 
-impl<D: Dense> SituMlp<D> {
-    fn eval(&self, c: &Config, h: &Tensor) -> Tensor {
-        let inner = situ_join(
-            self.gate.apply(h),
-            self.up.apply(h),
-            c.situ_beta,
-            c.situ_linear_beta,
-        );
-        self.down.apply(&inner)
-    }
-}
-
-/// Routed experts operating on `ROUTED_HIDDEN`.
-pub trait LatentExperts: Weights {
-    fn apply(&self, m: &Model, c: &Config, h: &Tensor, picks: [&Tensor; 2]) -> Tensor;
-}
-
-/// Plain matrices for latent routed experts.
-#[derive(Weights)]
-pub struct PlainExperts {
-    #[shape(Experts, ROUTED_HIDDEN, Ffn)]
-    pub gate: Linears,
-    #[shape(Experts, ROUTED_HIDDEN, Ffn)]
-    pub up: Linears,
-    #[shape(Experts, Ffn, ROUTED_HIDDEN)]
-    pub down: Linears,
-}
-
-impl LatentExperts for PlainExperts {
-    fn apply(&self, m: &Model, c: &Config, h: &Tensor, [ids, gates]: [&Tensor; 2]) -> Tensor {
-        let on = |set: &Linears, x: &Tensor| x.matmul_rows(&m.pick(set, ids));
-        let inner = situ_join(
-            on(&self.gate, h),
-            on(&self.up, h),
-            c.situ_beta,
-            c.situ_linear_beta,
-        );
-        let picks = h.ty().rank() as u32 - 1;
-        on(&self.down, &inner).mix(picks, gates)
-    }
-}
-
-/// Coded experts between 128-channel Hadamard rotations.
-#[derive(Weights)]
-pub struct CodedExperts {
-    #[shape(ROUTED_HIDDEN)]
-    pub signs_in: Vector,
-    #[shape(ROUTED_HIDDEN)]
-    pub signs_out: Vector,
-    #[shape(Experts, ROUTED_HIDDEN, Ffn)]
-    pub gate: Linears,
-    #[shape(Experts, ROUTED_HIDDEN)]
-    pub gate_su: Embed,
-    #[shape(Experts, Ffn)]
-    pub gate_sv: Embed,
-    #[shape(Experts, ROUTED_HIDDEN, Ffn)]
-    pub up: Linears,
-    #[shape(Experts, ROUTED_HIDDEN)]
-    pub up_su: Embed,
-    #[shape(Experts, Ffn)]
-    pub up_sv: Embed,
-    #[shape(Experts, Ffn, ROUTED_HIDDEN)]
-    pub down: Linears,
-    #[shape(Experts, Ffn)]
-    pub down_su: Embed,
-    #[shape(Experts, ROUTED_HIDDEN)]
-    pub down_sv: Embed,
-}
-
-impl LatentExperts for CodedExperts {
-    fn apply(&self, m: &Model, c: &Config, h: &Tensor, [ids, gates]: [&Tensor; 2]) -> Tensor {
-        let picks = h.ty().rank() as u32 - 1;
-        let lead = h.ty().shape.0[..picks as usize].to_vec();
-        let one = lead
-            .into_iter()
-            .chain([DimExpr::Const(1), ROUTED_HIDDEN.into()]);
-        let slots = h
-            .mul_vector(&self.signs_in)
-            .reshape(one.collect::<Vec<_>>())
-            .expand(picks, TopK);
-        let on = |x: &Tensor, codes: &Linears, [su, sv]: [&Embed; 2]| {
-            let turned = x.mul(&m.embed(ids, su)).hadamard(ROTATION);
-            let product = turned.matmul_rows(&m.pick(codes, ids));
-            product.hadamard(ROTATION).mul(&m.embed(ids, sv))
-        };
-        let gate = on(&slots, &self.gate, [&self.gate_su, &self.gate_sv]);
-        let up = on(&slots, &self.up, [&self.up_su, &self.up_sv]);
-        let inner = situ_join(gate, up, c.situ_beta, c.situ_linear_beta);
-        let out = on(&inner, &self.down, [&self.down_su, &self.down_sv]);
-        out.mul_vector(&self.signs_out).mix(picks, gates)
-    }
+pub(crate) fn eval_situ<D: Dense>(
+    mlp: &Swiglu<D>,
+    h: &Tensor,
+    beta: f32,
+    linear_beta: f32,
+) -> Tensor {
+    let inner = situ_join(mlp.gate.apply(h), mlp.up.apply(h), beta, linear_beta);
+    mlp.down.apply(&inner)
 }
 
 /// Latent MoE with down/up projections, routed norm, shared experts.
 #[derive(Weights)]
-pub struct MoeOf<E: LatentExperts> {
+pub struct MoeOf<E: ExpertSet> {
     #[shape(Hidden, Experts)]
     pub router: Linear,
     #[shape(Experts)]
@@ -368,13 +250,14 @@ pub struct MoeOf<E: LatentExperts> {
     #[shape(Hidden, ROUTED_HIDDEN)]
     pub down_proj: Linear,
     #[flatten]
+    #[shape(ROUTED_HIDDEN)]
     pub experts: E,
     #[shape(ROUTED_HIDDEN)]
     pub routed_norm: Norm,
     #[shape(ROUTED_HIDDEN, Hidden)]
     pub up_proj: Linear,
     #[shape(Hidden, SHARED_FFN)]
-    pub shared: SituMlp,
+    pub shared: Swiglu,
 }
 
 pub type Moe = MoeOf<PlainExperts>;
@@ -385,18 +268,20 @@ pub trait Routed: Weights {
     fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor;
 }
 
-impl<E: LatentExperts> Routed for MoeOf<E> {
+impl<E: ExpertSet> Routed for MoeOf<E> {
     fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor {
         let scores = h.matmul(&self.router).act(Act::Sigmoid);
         let ids = scores.add_vector(&self.router_bias).top_k(TopK);
         let gates = scores.take(&ids).unit_sum().scale(c.route_scale);
         let latent = h.matmul(&self.down_proj);
+        let join = |g, u| situ_join(g, u, c.situ_beta, c.situ_linear_beta);
         let routed = self
             .experts
-            .apply(m, c, &latent, [&ids, &gates])
+            .apply_with(m, &latent, [&ids, &gates], &join)
+            .0
             .rms_norm(&self.routed_norm, c.eps)
             .matmul(&self.up_proj);
-        routed.add(&self.shared.eval(c, h))
+        routed.add(&eval_situ(&self.shared, h, c.situ_beta, c.situ_linear_beta))
     }
 }
 
@@ -411,7 +296,7 @@ pub enum Mixer {
 
 /// Layer feed-forward block.
 pub enum FfnBlock<R: Routed> {
-    Dense(Box<SituMlp>),
+    Dense(Box<Swiglu>),
     Moe(Box<R>),
 }
 
@@ -490,22 +375,9 @@ enum LayerCache {
     Mla { kv: Kept, index: Option<Kept> },
 }
 
-struct Pass<'a> {
-    m: &'a Model,
-    c: &'a Config,
-    positions: &'a Tensor,
-    step: Option<(&'a Tensor, Vec<LayerCache>)>,
-}
+type Pass<'a> = crate::shared::Pass<'a, Config, Vec<LayerCache>>;
 
 impl Pass<'_> {
-    fn lead(&self, rest: impl IntoIterator<Item = DimExpr>) -> Vec<DimExpr> {
-        let lead = match self.step {
-            Some(_) => vec![Rows.into()],
-            None => rows([]),
-        };
-        lead.into_iter().chain(rest).collect()
-    }
-
     fn attn_res_mix(
         &self,
         prefix: &Tensor,
@@ -700,9 +572,9 @@ impl Pass<'_> {
                     let x_ffn =
                         self.attn_res_mix(&p_mid, &bank, layer.mlp_res.as_ref(), &layer.mlp_norm);
                     let [y_ffn] = match &layer.ffn {
-                        FfnBlock::Dense(mlp) => {
-                            m.composite(Composite::Mlp, || [mlp.eval(c, &x_ffn)])
-                        }
+                        FfnBlock::Dense(mlp) => m.composite(Composite::Mlp, || {
+                            [eval_situ(mlp, &x_ffn, c.situ_beta, c.situ_linear_beta)]
+                        }),
                         FfnBlock::Moe(moe) => {
                             m.composite(Composite::Moe, || [moe.apply(m, c, &x_ffn)])
                         }
@@ -756,6 +628,29 @@ fn absorbed(
     let out = out.slice(2, 0u64, LATENT).permute(&swap);
     out.matmul_rows(&set().slice(1, NOPE, HeadDim))
         .permute(&swap)
+}
+
+pub(crate) fn pick_index_keys(
+    w: &Indexer,
+    [qr, h, positions]: [&Tensor; 3],
+    k_proj: Tensor,
+    lead: &[DimExpr],
+    step: Option<(&Tensor, &Kept)>,
+    (rope, dim, theta, pairs, eps, nope): (u64, u64, f32, Pairs, f32, DimName),
+) -> Tensor {
+    let turn = |t| turn_index(t, positions, rope, dim, theta, pairs, nope);
+    let q = turn(
+        qr.matmul(&w.wq)
+            .reshape(cat(lead, [INDEX_HEADS.into(), INDEX_DIM.into()])),
+    );
+    let mut k = turn(layer_norm(&k_proj, &w.k_norm, &w.k_bias, eps));
+    if let Some((slots, kept)) = step {
+        k = k.append(kept, [slots, positions]).gather(slots);
+    }
+    let by_head = h
+        .matmul(&w.weights)
+        .reshape(cat(lead, [1u64.into(), INDEX_HEADS.into()]));
+    score_index_keys(&q, &k, &by_head, lead, positions, step.is_some())
 }
 
 pub(crate) fn score_index_keys(

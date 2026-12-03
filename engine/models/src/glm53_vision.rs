@@ -1,10 +1,10 @@
 //! GLM-5.3 vision tower (24-block ViT and 6144-dim merger).
 
-use crate::shared::{Dense, part};
+use crate::shared::{Dense, layer_norm};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, EntryKind, Graph, Linear, Model, Norm, Port,
-    Role, Shape, Tensor, TensorType, Vector, Weights, each,
+    Role, Shape, Tensor, TensorType, Vector, Weights, declare,
 };
 
 /// Merged 2x2 visual tokens per vision launch.
@@ -163,34 +163,21 @@ struct Merger<D: Dense> {
     down: D,
 }
 
+#[derive(Weights)]
 struct VitWeights<D: Dense> {
+    #[shape(PATCH_DIM, Hidden)]
     patch_proj: Linear,
+    #[shape(Hidden)]
     patch_bias: Vector,
+    #[shape(Layers)]
     blocks: Vec<VitBlock<D>>,
+    #[shape(Hidden)]
     post_norm: Norm,
+    #[shape(MERGE_DIM, MERGER_HIDDEN)]
     downsample: D,
+    #[shape(MERGER_HIDDEN)]
     downsample_bias: Vector,
     merger: Merger<D>,
-}
-
-impl<D: Dense> VitWeights<D> {
-    fn declare(m: &Model) -> Self {
-        let mut p = Vec::new();
-        Self {
-            patch_proj: part(m, &mut p, "patch_proj", &[PATCH_DIM.into(), Hidden.into()]),
-            patch_bias: part(m, &mut p, "patch_bias", &[Hidden.into()]),
-            blocks: each(m, "blocks", Layers, |_| Vec::new()),
-            post_norm: part(m, &mut p, "post_norm", &[Hidden.into()]),
-            downsample: part(
-                m,
-                &mut p,
-                "downsample",
-                &[MERGE_DIM.into(), MERGER_HIDDEN.into()],
-            ),
-            downsample_bias: part(m, &mut p, "downsample_bias", &[MERGER_HIDDEN.into()]),
-            merger: part(m, &mut p, "merger", &[]),
-        }
-    }
 }
 
 fn clamped_swiglu(gate: Tensor, up: Tensor, limit: f32) -> Tensor {
@@ -202,7 +189,7 @@ fn clamped_swiglu(gate: Tensor, up: Tensor, limit: f32) -> Tensor {
 /// Builds the GLM-5.3 vision tower graph outputting `[Merged, OutHidden]`.
 pub fn vision_program<D: Dense>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
-    let w = VitWeights::<D>::declare(&m);
+    let w: VitWeights<D> = declare(&m);
     let grid_port = |role, tail: DimExpr, dt| Port {
         role,
         ty: TensorType::new(Shape(vec![MERGED.into(), MERGE_AREA.into(), tail]), dt),
@@ -271,14 +258,13 @@ pub fn vision_program<D: Dense>(c: &Config) -> Graph {
         .permute(&[0, 2, 1])
         .reshape(vec![MERGED.into(), MERGE_DIM.into()]);
     let ds = w.downsample.apply(&merged).add_vector(&w.downsample_bias);
-    let h = w
-        .merger
-        .proj
-        .apply(&ds)
-        .center()
-        .rms_norm(&w.merger.ln_w, c.eps)
-        .add_vector(&w.merger.ln_b)
-        .act(Act::Gelu);
+    let h = layer_norm(
+        &w.merger.proj.apply(&ds),
+        &w.merger.ln_w,
+        &w.merger.ln_b,
+        c.eps,
+    )
+    .act(Act::Gelu);
     let inner = clamped_swiglu(
         w.merger.gate.apply(&h),
         w.merger.up.apply(&h),

@@ -4,8 +4,8 @@ use crate::keys::Keys;
 use serde_json::json;
 use tessera_trace::DimName::*;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, EntryKind, Graph, Linear, Mask, Model, PathSeg, Port,
-    Role, Tensor, TensorType, Vector, Weights,
+    Act, Composite, DType, Dim, DimExpr, EntryKind, Graph, Linear, Mask, Model, PathSeg, Role,
+    Tensor, Vector, Weights,
 };
 
 /// Channels per transformer token: 32 latent channels in 2x2 patches.
@@ -337,17 +337,13 @@ pub fn forward(m: &Model, c: &Config, d: &Decoder, tokens: &Tensor, ids: &[Tenso
 pub fn program(c: &Config) -> Graph {
     let m = Model::new(c.dims());
     let d = declare(&m, c);
-    let port = |role, shape: Vec<DimExpr>, dtype| Port {
-        role,
-        ty: TensorType::new(shape, dtype),
-    };
-    let mut ports = vec![port(
+    let mut ports = vec![crate::shared::port(
         Role::Tokens,
         shape(&[c.side * c.side, TOKEN]),
         DType::F32,
     )];
     for s in c.sides() {
-        ports.push(port(
+        ports.push(crate::shared::port(
             Role::Keys,
             vec![(s * s).into(), TAPS.into()],
             DType::U32,

@@ -2,15 +2,14 @@
 
 use crate::dflash_shard::{adopt_split, insert_stage, shard_topk, split_weight};
 use crate::mla::{self, Attention, Config, INDEX_LAYERS, Index, Indexer, Routed};
-use crate::shared::Steps;
+use crate::shared::{Steps, base_step_ports, port};
 use tessera_graph::{
     Graph, MoeShard, NodeId, Op, Parts, PathSeg, Placement, Sharded, Shares, Stage, VerifyError,
     shard_mode, verify,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::{
-    Composite, DType, Dim, DimExpr, Embed, EntryKind, Linear, Model, Norm, Port, Role, Size,
-    TensorType, Weights,
+    Composite, DType, Dim, Embed, EntryKind, Linear, Model, Norm, Role, Size, Weights,
 };
 
 /// Single-layer MTP config derived from a target MLA config.
@@ -99,23 +98,11 @@ fn headless_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let m = Model::new(dims);
     let embed_w = (!host_embed).then(|| tessera_trace::declare::<MtpEmbed>(&m).embed);
     let w: MtpBody<R> = tessera_trace::declare(&m);
-    let port = |role, shape: Vec<DimExpr>, dtype| Port {
-        role,
-        ty: TensorType::new(shape, dtype),
-    };
-    let mut ports = vec![
-        port(Role::Tokens, vec![Rows.into()], DType::U32),
-        port(Role::Positions, vec![Rows.into()], DType::U32),
-        port(Role::Slots, vec![Rows.into()], DType::U32),
-        port(Role::Taps, vec![Rows.into(), Hidden.into()], DType::F32),
-        port(Role::Taps, vec![Rows.into(), DimExpr::Const(1)], DType::F32),
-    ];
+    let mut ports = base_step_ports();
+    ports.push(port(Role::Taps, [Rows, Hidden], DType::F32));
+    ports.push(port(Role::Taps, vec![Rows.into(), 1u64.into()], DType::F32));
     if host_embed {
-        ports.push(port(
-            Role::Ple,
-            vec![Rows.into(), Hidden.into()],
-            DType::F32,
-        ));
+        ports.push(port(Role::Ple, [Rows, Hidden], DType::F32));
     }
     let ins = m.entry_many(EntryKind::Step, &ports);
     let ple_in = host_embed.then(|| &ins[5]);
@@ -155,18 +142,14 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
     });
     let m = Model::new(dims);
     let w: Mtp<R> = tessera_trace::declare(&m);
-    let port = |role, shape: Vec<DimExpr>, dtype| Port {
-        role,
-        ty: TensorType::new(shape, dtype),
-    };
     let [tokens, positions, slots, hidden, scale] = m.entry(
         EntryKind::Step,
         [
-            port(Role::Tokens, vec![Rows.into()], DType::U32),
-            port(Role::Positions, vec![Rows.into()], DType::U32),
-            port(Role::Slots, vec![Rows.into()], DType::U32),
-            port(Role::Taps, vec![Rows.into(), Hidden.into()], DType::F32),
-            port(Role::Taps, vec![Rows.into(), DimExpr::Const(1)], DType::F32),
+            port(Role::Tokens, [Rows], DType::U32),
+            port(Role::Positions, [Rows], DType::U32),
+            port(Role::Slots, [Rows], DType::U32),
+            port(Role::Taps, [Rows, Hidden], DType::F32),
+            port(Role::Taps, vec![Rows.into(), 1u64.into()], DType::F32),
         ],
     );
     let [logits, out_hidden] = m.composite(Composite::Model, || {

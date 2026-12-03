@@ -9,7 +9,7 @@ use crate::qwen35::{
 };
 use crate::shared::{
     Attend, CalibTaps, CodedExperts, ExpertSet, NOPE, PlainExperts, ROPE, Steps, Swiglu, TapSink,
-    cat, hc_post, part, routed_calib, rows, swiglu_tapped,
+    cat, hc_post, part, port, routed_calib, rows, swiglu_tapped,
 };
 use config::{
     GDN_HIST, HC, HC_RANK, INDEX_DIM, INDEX_HEADS, INDEX_NOPE, PLE_DIM, PLE_HIST, PLE_WINDOW,
@@ -18,7 +18,7 @@ use config::{
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, CalibTap, Composite, DType, Dim, DimExpr, Embed, EntryKind, Graph, Kept, Linear, Mask,
-    Model, Pairs, PathSeg, Port, Qsa, Role, Size, Taps, Tensor, TensorType, Vector, Weights,
+    Model, Pairs, PathSeg, Qsa, Role, Size, Taps, Tensor, TensorType, Vector, Weights,
 };
 use tessera_trace::{pick, step_ports_with};
 
@@ -594,42 +594,15 @@ fn run<R: Routed>(
 }
 
 fn forward_entry(m: &Model, c: &Config) -> (Tensor, Tensor, Option<Tensor>) {
-    let tok_ty = TensorType::new([Seqs, Context], DType::U32);
+    let mut ports = vec![
+        port(Role::Tokens, [Seqs, Context], DType::U32),
+        port(Role::Positions, [Seqs, Context], DType::U32),
+    ];
     if c.ple.is_some() {
-        let [t, p, ple] = m.entry(
-            EntryKind::Forward,
-            [
-                Port {
-                    role: Role::Tokens,
-                    ty: tok_ty.clone(),
-                },
-                Port {
-                    role: Role::Positions,
-                    ty: tok_ty,
-                },
-                Port {
-                    role: Role::Ple,
-                    ty: TensorType::new([Seqs, Context, PLE_DIM], DType::F32),
-                },
-            ],
-        );
-        (t, p, Some(ple))
-    } else {
-        let [t, p] = m.entry(
-            EntryKind::Forward,
-            [
-                Port {
-                    role: Role::Tokens,
-                    ty: tok_ty.clone(),
-                },
-                Port {
-                    role: Role::Positions,
-                    ty: tok_ty,
-                },
-            ],
-        );
-        (t, p, None)
+        ports.push(port(Role::Ple, [Seqs, Context, PLE_DIM], DType::F32));
     }
+    let mut ins = m.entry_many(EntryKind::Forward, &ports).into_iter();
+    (ins.next().unwrap(), ins.next().unwrap(), ins.next())
 }
 
 fn traced<R: Routed>(c: &Config, calib: CalibTaps) -> Graph {
@@ -660,10 +633,7 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
     });
     let m = Model::new(dims);
     let w = Qwen4Exp::<R>::declare(&m, c);
-    let ple = c.ple.map(|_| Port {
-        role: Role::Ple,
-        ty: TensorType::new([Rows, PLE_DIM], DType::F32),
-    });
+    let ple = c.ple.map(|_| port(Role::Ple, [Rows, PLE_DIM], DType::F32));
     let masked = c.stack.steps == Steps::Masked;
     let ([tokens, positions, slots], ple_in, allowed) = step_ports_with(&m, masked, ple);
     let ple_state = c.ple.map(|_| {

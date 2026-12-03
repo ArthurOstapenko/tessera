@@ -3,6 +3,7 @@
 pub(crate) mod glm53;
 #[cfg(test)]
 mod glm53_test;
+pub(crate) mod nemotron_parse;
 pub mod tower;
 
 use crate::Error;
@@ -399,8 +400,13 @@ struct Coeffs {
 
 #[derive(Clone, Copy)]
 enum Filter {
+    Bilinear,
     Bicubic,
     Lanczos,
+}
+
+fn bilinear_tap(x: f64) -> f64 {
+    (1.0 - x.abs()).max(0.0)
 }
 
 fn sinc(x: f64) -> f64 {
@@ -425,6 +431,7 @@ fn build_coeffs(in_size: usize, out_size: usize, filter: Filter) -> Coeffs {
     let scale = (in_size as f32) as f64 / out_size as f64;
     let filter_scale = scale.max(1.0);
     let base_support = match filter {
+        Filter::Bilinear => 1.0,
         Filter::Bicubic => 2.0,
         Filter::Lanczos => 3.0,
     };
@@ -443,6 +450,7 @@ fn build_coeffs(in_size: usize, out_size: usize, filter: Filter) -> Coeffs {
         for x in 0..xmax {
             let d = ((x + xmin) as f64 - center + 0.5) * inv;
             let w = match filter {
+                Filter::Bilinear => bilinear_tap(d),
                 Filter::Bicubic => bicubic_tap(d),
                 Filter::Lanczos => lanczos_tap(d),
             };
@@ -514,6 +522,11 @@ fn vert_band(tmp: &[u8], out: &mut [u8], tw: usize, y_start: usize, cv: &Coeffs,
             *o = clip8(a);
         }
     }
+}
+
+/// Pillow-exact 8-bit fixed-point bilinear resize on packed RGB.
+pub(crate) fn resize_bilinear(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
+    resize_rgb(src, w, h, ow, oh, Filter::Bilinear)
 }
 
 /// Pillow-exact 8-bit fixed-point bicubic resize on packed RGB.
@@ -943,5 +956,6 @@ tower::codec!(tower::VisionCodec {
         "<|image_pad|>",
         "<|vision_start|><|image_pad|><|vision_end|>",
     )),
+    prepend_visual: false,
     encode: encode_qwen35,
 });

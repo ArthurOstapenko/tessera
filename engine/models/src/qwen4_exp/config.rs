@@ -259,26 +259,92 @@ impl Config {
         self.experts == 0
     }
 
-    /// Builds a Qwen4 config with shared defaults.
-    #[allow(clippy::too_many_arguments)]
-    fn base(
-        stack: Stack,
-        kv_heads: u64,
-        rotary: u64,
-        rope_theta: f32,
-        hc_rank: u64,
-        linear: Recurrent,
-        layers: Vec<Mixing>,
-        qsa: Option<Index>,
-    ) -> Self {
+    /// Small two-layer MoE configuration with PLE for tests.
+    pub fn tiny() -> Self {
+        Self {
+            stack: Stack::sized([16, 16, 2, 2, 8, 8], 2, 16),
+            kv_heads: 1,
+            rotary: 4,
+            rope_theta: 1e4,
+            hc_rank: 8,
+            experts: 4,
+            top_k: 2,
+            shared_ffn: 8,
+            linear: Recurrent {
+                key_heads: 2,
+                value_heads: 4,
+                key_dim: 4,
+                value_dim: 4,
+                window: 4,
+            },
+            layers: vec![Mixing::Linear, Mixing::Full],
+            qsa: None,
+            ple: Some(Ple {
+                layer: 1,
+                dim: 16,
+                window: 4,
+                dilation: 3,
+                heads: 16,
+            }),
+            eos_token: 15,
+            ..Self::qwen4_27b(2, 16)
+        }
+    }
+
+    /// Small two-layer dense Qwen4 configuration with QSA for tests.
+    pub fn dense_tiny() -> Self {
+        Self {
+            stack: Stack::sized([64, 32, 2, 4, 16, 64], 2, 16),
+            kv_heads: 2,
+            rotary: 8,
+            rope_theta: 1e4,
+            hc_rank: 8,
+            linear: Recurrent {
+                key_heads: 2,
+                value_heads: 4,
+                key_dim: 8,
+                value_dim: 8,
+                window: 4,
+            },
+            layers: vec![Mixing::Linear, Mixing::Full],
+            qsa: Some(Index {
+                heads: 2,
+                head_dim: 16,
+                budget: 4,
+                compress: 2,
+            }),
+            ..Self::qwen4_27b(2, 16)
+        }
+    }
+
+    /// Qwen4-27B dense geometry with 4-stream HC and QSA.
+    pub fn qwen4_27b(max_seqs: u64, max_context: u64) -> Self {
+        let mut layers = vec![Mixing::Linear; 64];
+        for i in (3..64).step_by(4) {
+            layers[i] = Mixing::Full;
+        }
+        let stack = Stack::sized([248_320, 5120, 64, 24, 256, 17_408], max_seqs, max_context);
+        let linear = Recurrent {
+            key_heads: 16,
+            value_heads: 48,
+            key_dim: 128,
+            value_dim: 128,
+            window: 4,
+        };
+        let qsa = Some(Index {
+            heads: 4,
+            head_dim: 128,
+            budget: 2048,
+            compress: 4,
+        });
         Self {
             stack,
-            kv_heads,
-            rotary,
-            rope_theta,
+            kv_heads: 4,
+            rotary: 64,
+            rope_theta: 1e7,
             eps: 1e-6,
             hc_count: 4,
-            hc_rank,
+            hc_rank: 640,
             experts: 0,
             top_k: 0,
             shared_ffn: 0,
@@ -290,101 +356,6 @@ impl Config {
             eos_token: 0,
             tied: false,
         }
-    }
-
-    /// Small two-layer MoE configuration with PLE for tests.
-    pub fn tiny() -> Self {
-        let lin = Recurrent {
-            key_heads: 2,
-            value_heads: 4,
-            key_dim: 4,
-            value_dim: 4,
-            window: 4,
-        };
-        let ple = Ple {
-            layer: 1,
-            dim: 16,
-            window: 4,
-            dilation: 3,
-            heads: 16,
-        };
-        Self {
-            experts: 4,
-            top_k: 2,
-            shared_ffn: 8,
-            ple: Some(ple),
-            eos_token: 15,
-            ..Self::base(
-                Stack::sized([16, 16, 2, 2, 8, 8], 2, 16),
-                1,
-                4,
-                1e4,
-                8,
-                lin,
-                vec![Mixing::Linear, Mixing::Full],
-                None,
-            )
-        }
-    }
-
-    /// Small two-layer dense Qwen4 configuration with QSA for tests.
-    pub fn dense_tiny() -> Self {
-        let lin = Recurrent {
-            key_heads: 2,
-            value_heads: 4,
-            key_dim: 8,
-            value_dim: 8,
-            window: 4,
-        };
-        let qsa = Index {
-            heads: 2,
-            head_dim: 16,
-            budget: 4,
-            compress: 2,
-        };
-        Self::base(
-            Stack::sized([64, 32, 2, 4, 16, 64], 2, 16),
-            2,
-            8,
-            1e4,
-            8,
-            lin,
-            vec![Mixing::Linear, Mixing::Full],
-            Some(qsa),
-        )
-    }
-
-    /// Qwen4-27B dense geometry with 4-stream HC and QSA.
-    pub fn qwen4_27b(max_seqs: u64, max_context: u64) -> Self {
-        let layers = (0..64)
-            .map(|l| match (l + 1) % 4 {
-                0 => Mixing::Full,
-                _ => Mixing::Linear,
-            })
-            .collect();
-        let lin = Recurrent {
-            key_heads: 16,
-            value_heads: 48,
-            key_dim: 128,
-            value_dim: 128,
-            window: 4,
-        };
-        let qsa = Index {
-            heads: 4,
-            head_dim: 128,
-            budget: 2048,
-            compress: 4,
-        };
-        Self::base(
-            Stack::sized([248_320, 5120, 64, 24, 256, 17_408], max_seqs, max_context),
-            4,
-            64,
-            1e7,
-            640,
-            lin,
-            layers,
-            Some(qsa),
-        )
     }
 
     pub fn dims(&self) -> Vec<Dim> {

@@ -2,7 +2,10 @@
 
 use crate::decoder::{Mlp, Swiglu};
 use crate::keys::{At, Keys};
-use crate::shared::{Attend, NOPE, ROPE, Stack, Steps, TapSink, part, rows as kept_rows, sizes};
+use crate::shared::{
+    Attend, NOPE, ROPE, Stack, Steps, TapSink, base_step_ports, part, port, push_visual,
+    rows as kept_rows, sizes,
+};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use tessera_trace::DimName::*;
@@ -613,60 +616,22 @@ fn stepper_of(c: &Config, host_embed: bool) -> Graph {
     };
     let masked = c.stack.steps == Steps::Masked;
     let ([tokens, pos, slots], ple_in, vis, allowed) = if c.multimodal {
-        let mut ports = vec![
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows], DType::U32),
-            },
-            Port {
-                role: Role::Positions,
-                ty: TensorType::new([Rows], DType::U32),
-            },
-            Port {
-                role: Role::Slots,
-                ty: TensorType::new([Rows], DType::U32),
-            },
-        ];
+        let mut ports = base_step_ports();
         if host_embed {
-            ports.push(Port {
-                role: Role::Ple,
-                ty: TensorType::new([Rows, Hidden], DType::F32),
-            });
+            ports.push(port(Role::Ple, [Rows, Hidden], DType::F32));
         }
-        ports.push(Port {
-            role: Role::Mrope,
-            ty: TensorType::new(vec![Rows.into(), 3u64.into()], DType::U32),
-        });
-        ports.push(Port {
-            role: Role::Visual,
-            ty: TensorType::new([Rows, Hidden], DType::F32),
-        });
-        ports.push(Port {
-            role: Role::VisualMask,
-            ty: TensorType::new(vec![Rows.into(), 1u64.into()], DType::F32),
-        });
+        push_visual(&mut ports, &[Rows.into()], true);
         if masked {
             ports.push(mask_port());
         }
         let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
-        let base = [
-            ins.next().unwrap(),
-            ins.next().unwrap(),
-            ins.next().unwrap(),
-        ];
-        let ple_in = host_embed.then(|| ins.next().unwrap());
-        let vis = Some((
-            ins.next().unwrap(),
-            ins.next().unwrap(),
-            ins.next().unwrap(),
-        ));
-        let allowed = masked.then(|| ins.next().unwrap());
-        (base, ple_in, vis, allowed)
+        let mut next = || ins.next().unwrap();
+        let base = [next(), next(), next()];
+        let ple_in = host_embed.then(&mut next);
+        let vis = Some((next(), next(), next()));
+        (base, ple_in, vis, ins.next())
     } else {
-        let ple = host_embed.then(|| Port {
-            role: Role::Ple,
-            ty: TensorType::new([Rows, Hidden], DType::F32),
-        });
+        let ple = host_embed.then(|| port(Role::Ple, [Rows, Hidden], DType::F32));
         let (base, ple_in, allowed) = step_ports_with(&m, masked, ple);
         (base, ple_in, None, allowed)
     };
@@ -792,36 +757,16 @@ fn mtp_stepper_of(c: &Config, host_embed: bool) -> Graph {
     let m = Model::new(dims);
     let embed_w = (!host_embed).then(|| tessera_trace::declare::<MtpEmbed>(&m).embed);
     let w: MtpBody = tessera_trace::declare(&m);
-    let port = |role, shape: Vec<DimExpr>, dtype| Port {
-        role,
-        ty: TensorType::new(shape, dtype),
-    };
-    let ([tokens, positions, slots, hidden, scale], ple_in) = if host_embed {
-        let [tokens, positions, slots, hidden, scale, ple] = m.entry(
-            EntryKind::Step,
-            [
-                port(Role::Tokens, vec![Rows.into()], DType::U32),
-                port(Role::Positions, vec![Rows.into()], DType::U32),
-                port(Role::Slots, vec![Rows.into()], DType::U32),
-                port(Role::Taps, vec![Rows.into(), Hidden.into()], DType::F32),
-                port(Role::Taps, vec![Rows.into(), DimExpr::Const(1)], DType::F32),
-                port(Role::Ple, vec![Rows.into(), Hidden.into()], DType::F32),
-            ],
-        );
-        ([tokens, positions, slots, hidden, scale], Some(ple))
-    } else {
-        let ports = m.entry(
-            EntryKind::Step,
-            [
-                port(Role::Tokens, vec![Rows.into()], DType::U32),
-                port(Role::Positions, vec![Rows.into()], DType::U32),
-                port(Role::Slots, vec![Rows.into()], DType::U32),
-                port(Role::Taps, vec![Rows.into(), Hidden.into()], DType::F32),
-                port(Role::Taps, vec![Rows.into(), DimExpr::Const(1)], DType::F32),
-            ],
-        );
-        (ports, None)
-    };
+    let mut ports = base_step_ports();
+    ports.push(port(Role::Taps, [Rows, Hidden], DType::F32));
+    ports.push(port(Role::Taps, vec![Rows.into(), 1u64.into()], DType::F32));
+    if host_embed {
+        ports.push(port(Role::Ple, [Rows, Hidden], DType::F32));
+    }
+    let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
+    let mut next = || ins.next().unwrap();
+    let ([tokens, positions, slots, hidden, scale], ple_in) =
+        ([next(), next(), next(), next(), next()], ins.next());
     let k_kept = m.kept(TensorType::new(
         kept_rows([KvHeads.into(), HeadDim.into()]),
         DType::F32,

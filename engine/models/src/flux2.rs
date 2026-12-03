@@ -1,13 +1,13 @@
 //! FLUX.2's flow transformer: double-stream blocks, then single-stream.
 
 use crate::keys::{At, Keys};
-use crate::shared::{join, spread};
+use crate::shared::{join, port, spread};
 use serde_json::json;
 use tessera_trace::DimName::*;
 use tessera_trace::hf::{HEADS, ROPE_THETA};
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, EntryKind, Graph, Linear, Mask, Model, Norm, Pairs,
-    PathSeg, Port, Role, Tensor, TensorType, Weights,
+    PathSeg, Role, Tensor, Weights,
 };
 
 /// Channels per latent token.
@@ -188,10 +188,6 @@ pub struct Inputs {
 }
 
 fn inputs(m: &Model) -> Inputs {
-    let port = |role, shape: Vec<DimExpr>, dtype| Port {
-        role,
-        ty: TensorType::new(shape, dtype),
-    };
     let joint = || vec![Seqs.into(), Context + Rows];
     let ports = [
         port(
