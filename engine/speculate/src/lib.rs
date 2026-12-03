@@ -11,7 +11,6 @@ mod mtp_draft;
 mod mtp_headless;
 #[cfg(test)]
 mod mtp_headless_test;
-mod spec_len;
 mod spec_loop;
 mod speculate;
 #[cfg(test)]
@@ -22,8 +21,10 @@ pub use batch_spec::BatchMtp;
 pub use dfly_draft::{DflyDrafter, DflySpeculate};
 pub use dual::{DualSelector, DualSpeculate};
 pub use mtp_draft::{MtpDrafter, MtpSpeculate};
-pub use spec_len::{CostModel, ModeTokens, SpecLen};
+pub use spec_len::{CostModel, SpecLen};
 pub use speculate::{Drafter, SpecStats, Speculate};
+pub use tessera_engine_hooks::adaptive::ModeTokens;
+use tessera_engine_hooks::spec_len;
 
 #[doc(hidden)]
 #[allow(unused_imports)]
