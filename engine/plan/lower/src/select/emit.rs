@@ -14,8 +14,8 @@ use crate::{Kernel, KernelRef};
 use std::collections::HashMap;
 use tessera_graph::NodeId;
 
-/// Extra output `(len, form, packed_shape)` for `Emit::op`.
-pub(crate) type OutputSpec = (usize, &'static dyn Load, (u8, [u32; 4]));
+/// Extra output `(len, form, packed_shape, target)` for `Emit::op`.
+pub(crate) type OutputSpec = (usize, &'static dyn Load, (u8, [u32; 4]), Option<Val>);
 
 /// The ops written, and the values they use.
 #[derive(Default)]
@@ -187,39 +187,35 @@ impl<'a> Emit<'a> {
         self.out.counters = self.out.counters.max(d.counters);
         let scratch = (d.scratch > 0)
             .then(|| self.value(d.scratch, Home::Temp, zone, form::F32_FORM, (0, [0; 4])));
-        if let Some(write) = target {
-            self.out.ops.push(Op {
-                kernel: d.kernel,
-                rule,
-                site: site.map(str::to_string),
-                reads,
-                write,
-                also: scratch.into_iter().collect(),
-                counters: d.counters,
-                covers: covers.to_vec(),
-                zone,
-            });
-            return (write, Vec::new());
-        }
-        // Printing kernels is slow, so shared ones alone are keyed.
-        let key = (d.kernel.shared() && also_specs.is_empty() && d.scratch == 0 && d.counters == 0)
-            .then(|| (format!("{:?}", d.kernel), reads.clone()));
-        if let Some(same) = key.as_ref().and_then(|k| self.shared.get(k)) {
-            return (*same, Vec::new());
-        }
-        let same_in = !d.kernel.overwrites()
-            || reads
-                .first()
-                .is_some_and(|r| self.out.values[r.0 as usize].form.name() == form.name());
-        let native = (!form.narrow() || d.kernel.emits_at(0, form)) && same_in;
-        let out_form = if native { form } else { form::F32_FORM };
-        let write = self.value(d.len, Home::Temp, zone, out_form, shape);
+        let (write, native, key) = if let Some(write) = target {
+            (write, true, None)
+        } else {
+            // Printing kernels is slow, so shared ones alone are keyed.
+            let key =
+                (d.kernel.shared() && also_specs.is_empty() && d.scratch == 0 && d.counters == 0)
+                    .then(|| (format!("{:?}", d.kernel), reads.clone()));
+            if let Some(same) = key.as_ref().and_then(|k| self.shared.get(k)) {
+                return (*same, Vec::new());
+            }
+            let same_in = !d.kernel.overwrites()
+                || reads
+                    .first()
+                    .is_some_and(|r| self.out.values[r.0 as usize].form.name() == form.name());
+            let native = (!form.narrow() || d.kernel.emits_at(0, form)) && same_in;
+            let out_form = if native { form } else { form::F32_FORM };
+            let write = self.value(d.len, Home::Temp, zone, out_form, shape);
+            (write, native, key)
+        };
         let mut also = Vec::with_capacity(also_specs.len() + usize::from(scratch.is_some()));
         let mut also_native = Vec::with_capacity(also_specs.len());
-        for (k, &(len, extra_form, extra_shape)) in also_specs.iter().enumerate() {
-            let ok = !extra_form.narrow() || d.kernel.emits_at(k + 1, extra_form);
+        for (k, &(len, extra_form, extra_shape, extra_target)) in also_specs.iter().enumerate() {
+            let ok = extra_target.is_some()
+                || !extra_form.narrow()
+                || d.kernel.emits_at(k + 1, extra_form);
             let stored = if ok { extra_form } else { form::F32_FORM };
-            also.push(self.value(len, Home::Temp, zone, stored, extra_shape));
+            let val = extra_target
+                .unwrap_or_else(|| self.value(len, Home::Temp, zone, stored, extra_shape));
+            also.push(val);
             also_native.push((ok, extra_form));
         }
         let mut op_also = also.clone();

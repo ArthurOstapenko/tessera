@@ -423,9 +423,13 @@ fn emit_choice(
             .iter()
             .map(|&(w, len)| {
                 let node = tree.node(w);
-                (len, node.form, pack_shape(&node.shape, len))
+                let kept = match node.term {
+                    Term::Op(tessera_graph::Op::Append(index)) => Some(e.kept(tree, index)?),
+                    _ => None,
+                };
+                Ok((len, node.form, pack_shape(&node.shape, len), kept))
             })
-            .collect();
+            .collect::<Result<_, Error>>()?;
         let (primary, extras) = e.op(
             d,
             choice.rule,

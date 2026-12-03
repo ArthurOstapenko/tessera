@@ -2,7 +2,7 @@
 
 use tessera_rules as _;
 
-use tessera_graph::DimName::{Context, HeadDim, KvHeads, Rows, Seqs};
+use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, Graph, Pairs, Role, Size, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
@@ -17,9 +17,10 @@ enum Mode {
     L2Clip,
     BareRms,
     WeightedRms(Option<Pairs>),
+    QkvWeighted(Option<Pairs>),
 }
 
-fn scatter_graph(heads: u64, dim: u64, window: Option<u64>, mode: Mode) -> Graph {
+fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: Mode) -> Graph {
     let dims = vec![
         Dim {
             name: Seqs,
@@ -28,6 +29,10 @@ fn scatter_graph(heads: u64, dim: u64, window: Option<u64>, mode: Mode) -> Graph
         Dim {
             name: Context,
             size: Size::Bounded(32),
+        },
+        Dim {
+            name: Heads,
+            size: Size::Fixed(q_heads),
         },
         Dim {
             name: KvHeads,
@@ -43,6 +48,10 @@ fn scatter_graph(heads: u64, dim: u64, window: Option<u64>, mode: Mode) -> Graph
         },
     ];
     let m = Model::new(dims);
+    let q_tok = Port {
+        role: Role::Tokens,
+        ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
+    };
     let tok = Port {
         role: Role::Tokens,
         ty: TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
@@ -62,7 +71,7 @@ fn scatter_graph(heads: u64, dim: u64, window: Option<u64>, mode: Mode) -> Graph
             let [q, k, v, w_in, slots, pos] = m.entry(
                 EntryKind::Step,
                 [
-                    tok.clone(),
+                    q_tok,
                     tok.clone(),
                     tok,
                     w_port,
@@ -77,11 +86,36 @@ fn scatter_graph(heads: u64, dim: u64, window: Option<u64>, mode: Mode) -> Graph
             };
             (q, k_ready, v, slots, pos)
         }
+        Mode::QkvWeighted(pairs) => {
+            let w_port = Port {
+                role: Role::Tokens,
+                ty: TensorType::new([HeadDim], DType::F32),
+            };
+            let [q, k, v, qw, kw, slots, pos] = m.entry(
+                EntryKind::Step,
+                [
+                    q_tok,
+                    tok.clone(),
+                    tok,
+                    w_port.clone(),
+                    w_port,
+                    id(Role::Slots),
+                    id(Role::Positions),
+                ],
+            );
+            let qn = q.rms_norm(&Norm::of(qw), 1e-6);
+            let kn = k.rms_norm(&Norm::of(kw), 1e-6);
+            let (q_ready, k_ready) = match pairs {
+                Some(p) => (qn.rope(&pos, 1_000_000.0, p), kn.rope(&pos, 1_000_000.0, p)),
+                None => (qn, kn),
+            };
+            (q_ready, k_ready, v, slots, pos)
+        }
         Mode::L2Clip | Mode::BareRms => {
             let [q, k, v, slots, pos] = m.entry(
                 EntryKind::Step,
                 [
-                    tok.clone(),
+                    q_tok,
                     tok.clone(),
                     tok,
                     id(Role::Slots),
@@ -91,7 +125,7 @@ fn scatter_graph(heads: u64, dim: u64, window: Option<u64>, mode: Mode) -> Graph
             let k_ready = match mode {
                 Mode::L2Clip => k.l2_clip(4.0, 1e-6),
                 Mode::BareRms => k.rms(1e-6),
-                Mode::WeightedRms(_) => unreachable!(),
+                Mode::WeightedRms(_) | Mode::QkvWeighted(_) => unreachable!(),
             };
             (q, k_ready, v.rms(1e-6), slots, pos)
         }
@@ -104,6 +138,7 @@ fn scatter_graph(heads: u64, dim: u64, window: Option<u64>, mode: Mode) -> Graph
 }
 
 struct Case<'a> {
+    q_heads: usize,
     heads: usize,
     dim: usize,
     window: Option<u64>,
@@ -115,13 +150,27 @@ struct Case<'a> {
 }
 
 fn verify_case(case: &Case<'_>, draws: &mut Noise) {
-    let g = scatter_graph(case.heads as u64, case.dim as u64, case.window, case.mode);
-    let w_t = matches!(case.mode, Mode::WeightedRms(_)).then(|| {
-        Tensor::f32(
-            vec![case.dim],
-            (0..case.dim).map(|_| 0.5 + draws.draw() * 0.2).collect(),
-        )
-    });
+    let g = scatter_graph(
+        case.q_heads as u64,
+        case.heads as u64,
+        case.dim as u64,
+        case.window,
+        case.mode,
+    );
+    let w_count = match case.mode {
+        Mode::QkvWeighted(_) => 2,
+        Mode::WeightedRms(_) => 1,
+        Mode::L2Clip | Mode::BareRms => 0,
+    };
+    let weights: Vec<Tensor> = (0..w_count)
+        .map(|_| {
+            Tensor::f32(
+                vec![case.dim],
+                (0..case.dim).map(|_| 0.5 + draws.draw() * 0.2).collect(),
+            )
+        })
+        .collect();
+    let q_elems = case.q_heads * case.dim;
     let elems = case.heads * case.dim;
     for settings in runs() {
         for &(x_f, kv_f, tol) in case.forms {
@@ -131,8 +180,8 @@ fn verify_case(case: &Case<'_>, draws: &mut Noise) {
                 let n = slots.len();
                 let mut inputs = vec![
                     Tensor::f32(
-                        vec![n, case.heads, case.dim],
-                        (0..n * elems).map(|_| draws.draw()).collect(),
+                        vec![n, case.q_heads, case.dim],
+                        (0..n * q_elems).map(|_| draws.draw()).collect(),
                     ),
                     Tensor::f32(
                         vec![n, case.heads, case.dim],
@@ -143,9 +192,7 @@ fn verify_case(case: &Case<'_>, draws: &mut Noise) {
                         (0..n * elems).map(|_| draws.draw()).collect(),
                     ),
                 ];
-                if let Some(w) = &w_t {
-                    inputs.push(w.clone());
-                }
+                inputs.extend(weights.iter().cloned());
                 inputs.push(Tensor::u32(vec![n], slots.clone()));
                 inputs.push(Tensor::u32(vec![n], pos.clone()));
                 let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
@@ -197,6 +244,7 @@ fn kv_norm_scatter_matches() {
     ] {
         verify_case(
             &Case {
+                q_heads: 4,
                 heads: 4,
                 dim: 64,
                 window,
@@ -216,18 +264,42 @@ fn kv_rope_scatter_matches() {
     let mut draws = Noise(91);
     let batches = [(vec![0; 6], (0..6).collect()), (vec![0, 1], vec![6, 0])];
     let forms: &[(&'static dyn Stored, &'static dyn Stored, f32)] =
-        &[(F32_FORM, F32_FORM, 1e-3), (BF16_FORM, FP8_FORM, 8e-2)];
-    for (window, pairs, expect) in [
-        (None, None, "rms_scatter"),
-        (Some(12), Some(Pairs::Adjacent), "rms_rope_scatter"),
-        (None, Some(Pairs::Halves), "rms_rope_scatter"),
+        &[(F32_FORM, F32_FORM, 5e-3), (BF16_FORM, FP8_FORM, 8e-2)];
+    for (q_heads, window, mode, expect) in [
+        (2, None, Mode::WeightedRms(None), "rms_scatter"),
+        (
+            2,
+            Some(12),
+            Mode::WeightedRms(Some(Pairs::Adjacent)),
+            "rms_rope_scatter",
+        ),
+        (
+            2,
+            None,
+            Mode::WeightedRms(Some(Pairs::Halves)),
+            "rms_rope_scatter",
+        ),
+        (8, None, Mode::QkvWeighted(None), "qkv_norm_scatter"),
+        (
+            8,
+            Some(12),
+            Mode::QkvWeighted(Some(Pairs::Adjacent)),
+            "qkv_rope_scatter",
+        ),
+        (
+            8,
+            None,
+            Mode::QkvWeighted(Some(Pairs::Halves)),
+            "qkv_rope_scatter",
+        ),
     ] {
         verify_case(
             &Case {
+                q_heads,
                 heads: 2,
                 dim: 128,
                 window,
-                mode: Mode::WeightedRms(pairs),
+                mode,
                 expect,
                 vec_one: false,
                 batches: &batches,

@@ -536,24 +536,28 @@ impl<'a> Cover<'a> {
         barred: &[&str],
     ) -> Result<(), Why> {
         // Kept state lives in EDGE so mutations stay in place.
-        let touches_kept = drafts
-            .iter()
-            .any(|d| d.reads.iter().any(|r| matches!(r, Read::Kept(_))));
+        let is_app = |w: T| matches!(self.tree.node(w).term, Term::Op(Op::Append(_)));
+        let touches_kept = drafts.iter().any(|d| {
+            d.reads.iter().any(|r| matches!(r, Read::Kept(_)))
+                || d.also.iter().any(|&(w, _)| is_app(w))
+        });
         if touches_kept && zone != EDGE {
             return Err(Why::KeptOutsideEdge);
         }
         // Fused appends write kept rows directly in their form.
-        if append.is_some() {
-            let form = self.tree.node(t).form;
-            let Some(last) = drafts.last() else {
-                return Err(Why::Append);
-            };
-            if last.kernel.overwrites()
-                || (form.narrow() && !last.kernel.emits_at(0, form))
-                || !last.also.is_empty()
-            {
-                return Err(Why::Append);
-            }
+        let bad_app = |d: &Draft, slot: usize, w: T| {
+            let f = self.tree.node(w).form;
+            d.kernel.overwrites() || (f.narrow() && !d.kernel.emits_at(slot, f))
+        };
+        if (append.is_some() && drafts.last().is_none_or(|d| bad_app(d, 0, t)))
+            || drafts.iter().any(|d| {
+                d.also
+                    .iter()
+                    .enumerate()
+                    .any(|(k, &(w, _))| is_app(w) && bad_app(d, k + 1, w))
+            })
+        {
+            return Err(Why::Append);
         }
         if !barred.is_empty() {
             let names = std::iter::once(rule.name).chain(drafts.iter().map(|d| d.kernel.name()));
