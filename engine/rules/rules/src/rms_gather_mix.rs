@@ -45,6 +45,7 @@ fn rms_gather_mix(
     count: u32,
     inner: u32,
     table_rows: u32,
+    first: u32,
     eps: f32,
     #[build] lanes: u32,
     #[build] warps: u32,
@@ -77,30 +78,31 @@ fn rms_gather_mix(
         }
         for e in 0..count {
             let pick = (o * count + e) as u64;
-            let row_off = pick * inner as u64;
-            let mut sq = 0.0f32;
-            for t in (0..trips).unroll(trip_cap) {
-                let col = tid * WIDE + t * (group_w * WIDE);
-                if exact || col < inner {
-                    let v = x.load4(row_off + col as u64);
-                    let idx = (t * WIDE) as usize;
-                    vals[idx] = v.x;
-                    vals[idx + 1] = v.y;
-                    vals[idx + 2] = v.z;
-                    vals[idx + 3] = v.w;
-                    sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-                }
-            }
-            sq = sum32(sq);
-            let tot = if warps > 1 {
-                block_reduce(sq, lanes, warps)
-            } else {
-                sq
-            };
             let id = ids[pick];
-            if id < table_rows {
+            if id >= first && id - first < table_rows {
+                let local_id = id - first;
+                let row_off = pick * inner as u64;
+                let mut sq = 0.0f32;
+                for t in (0..trips).unroll(trip_cap) {
+                    let col = tid * WIDE + t * (group_w * WIDE);
+                    if exact || col < inner {
+                        let v = x.load4(row_off + col as u64);
+                        let idx = (t * WIDE) as usize;
+                        vals[idx] = v.x;
+                        vals[idx + 1] = v.y;
+                        vals[idx + 2] = v.z;
+                        vals[idx + 3] = v.w;
+                        sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+                    }
+                }
+                sq = sum32(sq);
+                let tot = if warps > 1 {
+                    block_reduce(sq, lanes, warps)
+                } else {
+                    sq
+                };
                 let scale = rsqrt(tot / inner as f32 + eps) * w[pick];
-                let tbl_off = id as u64 * inner as u64;
+                let tbl_off = local_id as u64 * inner as u64;
                 for t in (0..trips).unroll(trip_cap) {
                     let col = tid * WIDE + t * (group_w * WIDE);
                     if exact || col < inner {
@@ -125,57 +127,57 @@ fn rms_gather_mix(
             }
         }
     } else {
+        let mut wrote = 0u32;
         for e in 0..count {
             let pick = (o * count + e) as u64;
-            let row_off = pick * inner as u64;
-            let mut sq = 0.0f32;
-            for col in (tid * WIDE..inner).by(group_w * WIDE) {
-                let v = x.load4(row_off + col as u64);
-                sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-            }
-            sq = sum32(sq);
-            let tot = if warps > 1 {
-                block_reduce(sq, lanes, warps)
-            } else {
-                sq
-            };
             let id = ids[pick];
-            let valid = id < table_rows;
-            let scale = if valid {
-                rsqrt(tot / inner as f32 + eps) * w[pick]
-            } else {
-                0.0f32
-            };
-            let tbl_off = if valid {
-                id as u64 * inner as u64
-            } else {
-                0u64
-            };
-            for col in (tid * WIDE..inner).by(group_w * WIDE) {
-                let mut add = F32x4::zero();
-                if valid {
+            if id >= first && id - first < table_rows {
+                let local_id = id - first;
+                let row_off = pick * inner as u64;
+                let mut sq = 0.0f32;
+                for col in (tid * WIDE..inner).by(group_w * WIDE) {
+                    let v = x.load4(row_off + col as u64);
+                    sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+                }
+                sq = sum32(sq);
+                let tot = if warps > 1 {
+                    block_reduce(sq, lanes, warps)
+                } else {
+                    sq
+                };
+                let scale = rsqrt(tot / inner as f32 + eps) * w[pick];
+                let tbl_off = local_id as u64 * inner as u64;
+                for col in (tid * WIDE..inner).by(group_w * WIDE) {
                     let v = x.load4(row_off + col as u64);
                     let g = table.load4(tbl_off + col as u64);
-                    add.x = v.x * scale * g.x;
-                    add.y = v.y * scale * g.y;
-                    add.z = v.z * scale * g.z;
-                    add.w = v.w * scale * g.w;
-                }
-                let out_off = out_base + col as u64;
-                if e == 0 {
-                    out.store4(out_off, add);
-                } else {
-                    let prev = out.load4(out_off);
-                    out.store4(
-                        out_off,
-                        F32x4::new(
-                            prev.x + add.x,
-                            prev.y + add.y,
-                            prev.z + add.z,
-                            prev.w + add.w,
-                        ),
+                    let add = F32x4::new(
+                        v.x * scale * g.x,
+                        v.y * scale * g.y,
+                        v.z * scale * g.z,
+                        v.w * scale * g.w,
                     );
+                    let out_off = out_base + col as u64;
+                    if wrote == 0u32 {
+                        out.store4(out_off, add);
+                    } else {
+                        let prev = out.load4(out_off);
+                        out.store4(
+                            out_off,
+                            F32x4::new(
+                                prev.x + add.x,
+                                prev.y + add.y,
+                                prev.z + add.z,
+                                prev.w + add.w,
+                            ),
+                        );
+                    }
                 }
+                wrote = 1u32;
+            }
+        }
+        if wrote == 0u32 {
+            for col in (tid * WIDE..inner).by(group_w * WIDE) {
+                out.store4(out_base + col as u64, F32x4::zero());
             }
         }
     }
@@ -214,6 +216,7 @@ struct RmsGatherMix {
     count: usize,
     inner: usize,
     table_rows: usize,
+    first: usize,
     eps: f32,
     lanes: usize,
     warps: u32,
@@ -295,6 +298,7 @@ fn rgm_launches(k: &RmsGatherMix, step: &Step) -> Vec<Launch> {
         "count" => k.count.arg(),
         "inner" => k.inner.arg(),
         "table_rows" => k.table_rows.arg(),
+        "first" => k.first.arg(),
         "eps" => k.eps.arg(),
         other => panic!("rms_gather_mix has no field `{other}`"),
     };
@@ -438,11 +442,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     .min(max_warps);
     let warps = tune.warps(|| default_warps).min(max_warps) as u32;
     let cache_trips = tune.cache_trips() as u32;
+    let first = tree.share(table).and_then(|s| s.first_axis0()).unwrap_or(0);
     let kernel = RmsGatherMix {
         outer,
         count,
         inner,
         table_rows,
+        first,
         eps,
         lanes: tree.lanes,
         warps,
