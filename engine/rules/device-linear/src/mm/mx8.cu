@@ -265,6 +265,10 @@ static __device__ __forceinline__ void mx8_cp4(void* smem, const void* gmem, boo
     if (pred) asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(dst), "l"(gmem));
     else *reinterpret_cast<u32*>(smem) = 0u;
 }
+static __device__ __forceinline__ void mx8_cp16(void* smem, const void* gmem, const void* base, bool pred) {
+    u32 dst = static_cast<u32>(__cvta_generic_to_shared(smem)), sz = pred ? 16u : 0u;
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(pred ? gmem : base), "r"(sz));
+}
 
 template <u32 SH>
 static __device__ __forceinline__ void mx8_load_fa(
@@ -301,11 +305,11 @@ static __device__ __forceinline__ void mx8_load_stage(
     for (u32 dr = 0u; dr < 128u; dr += 32u) {
         u32 nr = r0_t + dr;
         u64 aligned = (u64(n0 + nr) * row_bytes + ch_off) & ~15ull;
-        matmul::cp16(&sm.k.sw[st][nr][col16 << 2u], w + aligned + (col16 << 4u), n0 + nr < n);
+        mx8_cp16(&sm.k.sw[st][nr][col16 << 2u], w + aligned + (col16 << 4u), w, n0 + nr < n);
     }
     if (tid < 128u) {
         u64 aligned = (u64(n0 + tid) * row_bytes + ch_off) & ~15ull;
-        matmul::cp16(&sm.k.sw[st][tid][32u], w + aligned + 128u, n0 + tid < n);
+        mx8_cp16(&sm.k.sw[st][tid][32u], w + aligned + 128u, w, n0 + tid < n);
     }
 #if defined(X_MXFP8)
     (void)xs; (void)k; (void)nblk;
@@ -314,23 +318,23 @@ static __device__ __forceinline__ void mx8_load_stage(
     for (u32 dr = 0u; dr < 128u; dr += 32u) {
         u32 mr = r0_t + dr;
         u64 aligned = (u64(r0 + mr) * row_bytes + ch_off) & ~15ull;
-        matmul::cp16(&sm.k.sx[st][mr][col16 << 2u], xq + aligned + (col16 << 4u), r0 + mr < m);
+        mx8_cp16(&sm.k.sx[st][mr][col16 << 2u], xq + aligned + (col16 << 4u), xq, r0 + mr < m);
     }
     if (tid < 128u) {
         bool ok = r0 + tid < m;
         u64 aligned = (u64(r0 + tid) * row_bytes + ch_off) & ~15ull;
         if (ok && aligned + 144ull > x_total) matmul::cp8(&sm.k.sx[st][tid][32u], xq + aligned + 128u, true);
-        else matmul::cp16(&sm.k.sx[st][tid][32u], xq + aligned + 128u, ok);
+        else mx8_cp16(&sm.k.sx[st][tid][32u], xq + aligned + 128u, xq, ok);
     }
 #else
     u32 k_off = ch128 << 7u;
 #pragma unroll
     for (u32 dr = 0u; dr < 128u; dr += 32u) {
         u32 mr = r0_t + dr;
-        matmul::cp16(&sm.k.sx[st][mr][(col16 ^ (mr & 7u)) << 2u],
-                 xq + u64(r0 + mr) * k + k_off + (col16 << 4u), r0 + mr < m);
+        mx8_cp16(&sm.k.sx[st][mr][(col16 ^ (mr & 7u)) << 2u],
+                 xq + u64(r0 + mr) * k + k_off + (col16 << 4u), xq, r0 + mr < m);
     }
-    if (tid < 128u) mx8_cp4(&sm.k.sxs[st][tid], xs + u64(r0 + tid) * nblk + (ch128 << 2u), r0 + tid < m);
+    if (tid >= 128u) mx8_cp4(&sm.k.sxs[st][tid - 128u], xs + u64(r0 + tid - 128u) * nblk + (ch128 << 2u), r0 + tid - 128u < m);
 #endif
     matmul::cp_commit();
 }
