@@ -1,5 +1,6 @@
 //! Allocation-free u32 loop-wrap boundary tests.
 
+use crate::bf16_n256;
 use crate::mxfp8_k32::{MAX_K, MAX_M, MAX_N, check_bounds};
 
 #[test]
@@ -17,6 +18,30 @@ fn mxfp8_k32_rejects_wrap() {
     assert!(check_bounds(1, 0x4000_0000, 32, 4).is_none());
     assert!(check_bounds(1, 2560, 320, 4).is_some());
     assert!(check_bounds(2048, 2560, 320, 1).is_some());
+}
+
+#[test]
+fn bf16_n256_bounds() {
+    assert!(bf16_n256::check_bounds(255, 256, 256, 1).is_none());
+    assert!(bf16_n256::check_bounds(256, 128, 256, 1).is_none());
+    assert!(bf16_n256::check_bounds(256, 272, 256, 1).is_none());
+    assert!(bf16_n256::check_bounds(256, 152, 256, 1).is_none());
+    assert!(bf16_n256::check_bounds(256, 256, 16, 1).is_none());
+    assert!(bf16_n256::check_bounds(256, 256, 256, 0).is_none());
+    assert!(bf16_n256::check_bounds(bf16_n256::MAX_M + 1, 256, 256, 1).is_none());
+    assert!(bf16_n256::check_bounds(256, 256, bf16_n256::MAX_K + 1, 1).is_none());
+    assert!(bf16_n256::check_bounds(1usize << 30, 256, 256, 4).is_none());
+    assert!(bf16_n256::check_bounds(256, 256, 1usize << 31, 64).is_none());
+
+    assert!(bf16_n256::check_bounds(2048, 256, 8192, 3).is_some());
+    assert!(bf16_n256::check_bounds(1536, 256, 8192, 4).is_some());
+    assert!(bf16_n256::check_bounds(512, 256, 8192, 12).is_some());
+
+    assert_eq!(bf16_n256::pick_sk(2048, 256, 8192), 3);
+    assert_eq!(bf16_n256::pick_sk(1536, 256, 8192), 4);
+    assert_eq!(bf16_n256::pick_sk(512, 256, 8192), 12);
+    assert_eq!(bf16_n256::pick_sk(6144, 256, 8192), 1);
+    assert_eq!(bf16_n256::pick_sk(2048, 256, 64), 1);
 }
 
 #[test]

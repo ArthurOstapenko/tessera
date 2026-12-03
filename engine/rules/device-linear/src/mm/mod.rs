@@ -380,11 +380,19 @@ fn mm_needs(k: &FastMm) -> Needs {
 }
 
 fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
+    use MmKind::*;
     let ((across, down), threads) = (k.kind.grid(k.m, k.n, k.k, k.ks), k.kind.threads());
-    let (x_elem, y_elem) = (if k.x_bf16 { 2 } else { 4 }, if k.y_bf16 { 2 } else { 4 });
-    let passes = if k.x_bf16 { 1 } else { 2 };
-    let x_bytes = (x_elem * k.m * k.k) as f64;
+    let x_bytes = (if k.x_bf16 { 2 } else { 4 } * k.m * k.k) as f64;
+    let (xt, xc) = match k.kind {
+        Bf16Tall | Bf16TallSplit => (64, 2),
+        Bf16Wide | Bf16Big => (128, 2),
+        Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit if k.m > 64 => (64, 63),
+        _ => (0, 0),
+    };
     let mut reads = vec![k.form.bytes(k.n * k.k) as f64, x_bytes];
+    if xt > 0 {
+        reads.resize(2 + k.n.div_ceil(xt).saturating_sub(1).min(xc), x_bytes);
+    }
     push_epi_reads(&mut reads, k.mode, k.o_bf16, k.m, k.n);
     let out_mult = if k.kind.is_fused_split() { 1 } else { k.ks };
     let mut load = Load {
@@ -392,24 +400,23 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         group: threads,
         trips: k.k as f64 / (k.kind.step() * k.ks as f64),
         reads,
-        written: (y_elem * out_mult * k.m * k.n) as f64,
+        written: (if k.y_bf16 { 2 } else { 4 } * out_mult * k.m * k.n) as f64,
         flight: 1024.0,
         ..Load::default()
     };
-    use MmKind::*;
     let t = &mut load.trip;
     t.fresh = 1.0;
     let set = |t: &mut tessera_lower::Ops, f: usize, ld: f64| {
         (t.bf16_flops, t.loads, t.width) = (f as f64, ld, 16.0);
     };
+    let bf16_f = if k.x_bf16 { 512 } else { 1024 };
     match k.kind {
-        Bf16 => set(t, passes * 512, 4.0),
-        Bf16Split | Bf16SplitK => set(t, passes * 512, 6.0),
-        Bf16Big => set(t, 4096, 4.0),
-        Bf16Wide | Bf16Tall | Bf16TallSplit if k.kind == Bf16Wide || k.m > 64 => {
-            set(t, 32 * if k.kind == Bf16Wide { 128 } else { 64 }, 6.0);
+        Bf16 => set(t, bf16_f, 4.0),
+        Bf16Split | Bf16SplitK => set(t, bf16_f, 6.0),
+        Bf16Big | Bf16Wide | Bf16Tall | Bf16TallSplit if xt == 128 || k.m > 64 => {
+            set(t, 32 * xt, if k.kind == Bf16Big { 4.0 } else { 6.0 });
         }
-        Bf16Wide | Bf16Tall | Bf16TallSplit => {}
+        Bf16Big | Bf16Wide | Bf16Tall | Bf16TallSplit => {}
         Mxfp8 | Mxfp8Split | Mxfp8Wide | Mxfp8WideSplit | Mxfp8Mid | Mxfp8MidSplit => {
             mx8::mxfp8_small_load(&mut load, k.kind, k.ks, k.m, k.n, k.x_bf16);
         }
@@ -418,10 +425,6 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
             let (fl, e4) = if dbuf { (0.0, 128.0) } else { (128.0, 256.0) };
             (t.held, t.bf16_flops, t.loads, t.width, t.float, t.e4m3) =
                 (80.0, 8192.0, 20.25, 16.0, fl, e4);
-            if k.m > 64 {
-                let extra = k.n.div_ceil(64).saturating_sub(1).min(63);
-                load.reads.extend(std::iter::repeat_n(x_bytes, extra));
-            }
         }
         Int4 | Int4Split => set(t, 1024, 9.0),
         Int4Wide | Int4WideSplit => set(t, 2048, 9.0),
@@ -574,11 +577,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 && k.is_multiple_of(128)
                 && (!n.is_multiple_of(32) || (n / 32) * m.div_ceil(16) < split_groups) =>
         {
-            let chunks = if n.is_multiple_of(16) {
-                k / 128
-            } else {
-                k / 256
-            };
+            let chunks = k / if n.is_multiple_of(16) { 128 } else { 256 };
             let ks = fit_splits(Bf16SkTune::of(&tree.knobs).splits(), chunks)
                 .unwrap_or_else(|| bf16_ks(m, n, k, bf16_tune.target_groups()));
             (

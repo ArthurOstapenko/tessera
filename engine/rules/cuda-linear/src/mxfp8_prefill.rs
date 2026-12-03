@@ -1,6 +1,7 @@
 //! Blackwell high-occupancy MXFP8 prefill prep and matmul rules.
 
-use tessera_device::epilogue::{self, EPI_ROW_SCALE_ADD, has_bias2, has_other};
+use crate::bf16_n256;
+use tessera_device::epilogue::{self, EPI_ROW_SCALE_ADD, EPI_SIGMOID, has_bias2, has_other};
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
 use tessera_linear::io::{epi_accepts, push_epi_reads, x_accepts};
@@ -28,19 +29,40 @@ impl MmDims for PrefillSite {
     }
 }
 
-fn pick_sk(m: usize, n: usize, k: usize) -> usize {
-    let base = m.div_ceil(128) * n.div_ceil(128);
-    let chunks = k / 128;
-    if base >= MIN_GROUPS_128 || chunks < 4 {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_split_k(
+    base: usize,
+    min_base: usize,
+    target: usize,
+    chunks: usize,
+    min_div: usize,
+    max_ks: usize,
+    m: usize,
+    n: usize,
+) -> usize {
+    if base >= min_base || chunks < 4 {
         return 1;
     }
     let out_bytes = m.saturating_mul(n).saturating_mul(4).max(1);
     let by_l2 = (8 * 1024 * 1024) / out_bytes;
-    let cap = (chunks / 4).min(8).min(by_l2).max(1);
-    TARGET_SK_GROUPS.div_ceil(base).clamp(1, cap)
+    let cap = (chunks / min_div).min(max_ks).min(by_l2).max(1);
+    target.div_ceil(base).clamp(1, cap)
 }
 
-fn mm_prefill_launches(
+fn pick_sk(m: usize, n: usize, k: usize) -> usize {
+    pick_split_k(
+        m.div_ceil(128) * n.div_ceil(128),
+        MIN_GROUPS_128,
+        TARGET_SK_GROUPS,
+        k / 128,
+        4,
+        8,
+        m,
+        n,
+    )
+}
+
+pub(crate) fn mm_prefill_launches(
     step: &Step,
     shape: Shape,
     m: usize,
@@ -85,30 +107,29 @@ fn mm_prefill_launches(
     vec![Launch { args, shape }]
 }
 
-/// Split-K reduction kernel for MXFP8 prefill.
+/// Split-K reduction kernel for prefill matmuls.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "cuda_mm_mxfp8_reduce",
+    name = if self.mxfp8 { "cuda_mm_mxfp8_reduce" } else { "cuda_mm_bf16_n256_reduce" },
     sizes = [self.m, self.n, self.ks],
     work = self.m * self.n * self.ks,
     accepts = split_red_accepts,
     emits = split_red_emits,
     needs = Needs {
-        mxfp8_tile: true,
+        bf16_tile: !self.mxfp8,
+        mxfp8_tile: self.mxfp8,
         ..needs(Backend::Cuda, 0, 256)
     },
     order = Order::PerConfig,
-    source = mxfp8_prefill_source_with(
-        "cuda_mxfp8_reduce",
-        io_defs(None, false, self.y_bf16, self.o_bf16),
-    ),
+    source = split_red_source(self),
     launches = split_red_launches,
     shape = Shape::grid(((self.m * (self.n / 4)).div_ceil(256), 1), 256),
     load = split_red_load,
-    load_key = load_key((self.m, self.n, self.ks, self.mode, self.y_bf16, self.o_bf16)),
+    load_key = load_key((self.mxfp8, self.m, self.n, self.ks, self.mode, self.y_bf16, self.o_bf16)),
     unproven,
 )]
-struct CudaMxfp8Reduce {
+struct CudaSplitReduce {
+    mxfp8: bool,
     m: usize,
     n: usize,
     ks: usize,
@@ -117,18 +138,31 @@ struct CudaMxfp8Reduce {
     o_bf16: bool,
 }
 
-fn split_red_accepts(r: &CudaMxfp8Reduce, input: usize, form: &dyn Stored) -> bool {
+fn split_red_source(r: &CudaSplitReduce) -> tessera_lower::Source {
+    let defs = io_defs(None, false, r.y_bf16, r.o_bf16);
+    if r.mxfp8 {
+        return mxfp8_prefill_source_with("cuda_mxfp8_reduce", defs);
+    }
+    let entry = match r.mode {
+        0 => "cuda_bf16_red_plain",
+        EPI_SIGMOID => "cuda_bf16_red_sig",
+        _ => "cuda_bf16_red_epi",
+    };
+    bf16_n256::bf16_n256_source_with(entry, defs)
+}
+
+fn split_red_accepts(r: &CudaSplitReduce, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form.name() == "f32",
         _ => epi_accepts(r.mode, input, 1, r.o_bf16, form),
     }
 }
 
-fn split_red_emits(r: &CudaMxfp8Reduce, form: &dyn Stored) -> bool {
+fn split_red_emits(r: &CudaSplitReduce, form: &dyn Stored) -> bool {
     x_accepts(r.y_bf16, form)
 }
 
-fn split_red_launches(r: &CudaMxfp8Reduce, step: &Step) -> Vec<Launch> {
+fn split_red_launches(r: &CudaSplitReduce, step: &Step) -> Vec<Launch> {
     let pick = |ok, i| step.read(if ok { i } else { 0 });
     vec![Launch {
         args: vec![
@@ -145,7 +179,7 @@ fn split_red_launches(r: &CudaMxfp8Reduce, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn split_red_load(r: &CudaMxfp8Reduce, _: usize) -> Option<Load> {
+fn split_red_load(r: &CudaSplitReduce, _: usize) -> Option<Load> {
     let y_elem = if r.y_bf16 { 2 } else { 4 };
     let mut reads = vec![(4 * r.ks * r.m * r.n) as f64];
     push_epi_reads(&mut reads, r.mode, r.o_bf16, r.m, r.n);
@@ -161,8 +195,16 @@ fn split_red_load(r: &CudaMxfp8Reduce, _: usize) -> Option<Load> {
     })
 }
 
-fn split_red_draft(m: usize, n: usize, ks: usize, epi: &Epi, partial_draft: usize) -> Draft {
-    let red = CudaMxfp8Reduce {
+pub(crate) fn split_red_draft(
+    mxfp8: bool,
+    m: usize,
+    n: usize,
+    ks: usize,
+    epi: &Epi,
+    partial_draft: usize,
+) -> Draft {
+    let red = CudaSplitReduce {
+        mxfp8,
         m,
         n,
         ks,
@@ -460,18 +502,18 @@ fn pick_site(tree: &Tree, mat: T, min_rows: usize, min_n: usize, ks: usize) -> O
     })
 }
 
-fn epi_supported(tree: &Tree, at: T, site: &PrefillSite, epi: &Epi) -> bool {
+pub(crate) fn epi_supported(tree: &Tree, at: T, mat: T, epi: &Epi) -> bool {
     if epi.y_mx8 || epi.o_mx8 || epilogue::code(epi.mode) == EPI_ROW_SCALE_ADD {
         return false;
     }
     if epi.mode == 0 {
         return true;
     }
-    if tree.node(site.mat).form.name() != "f32" {
+    if tree.node(mat).form.name() != "f32" {
         return false;
     }
     tree.node(at).args.iter().all(|&arg| {
-        arg == site.mat
+        arg == mat
             || Some(arg) == epi.other
             || Some(arg) == epi.bias2
             || tree.node(arg).form.name() == "f32"
@@ -515,7 +557,7 @@ fn propose_256(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         check_bounds(s.m, s.n, s.k, 1)?;
         Some(s)
     })?;
-    epi_supported(tree, at, &site, &epi).then(|| direct_draft(&site, &epi, true))
+    epi_supported(tree, at, site.mat, &epi).then(|| direct_draft(&site, &epi, true))
 }
 
 fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -524,7 +566,7 @@ fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         check_bounds(s.m, s.n, s.k, s.ks)?;
         Some(s)
     })?;
-    if !epi_supported(tree, at, &site, &epi) {
+    if !epi_supported(tree, at, site.mat, &epi) {
         return None;
     }
     if site.ks > 1 {
@@ -546,7 +588,7 @@ fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 [Read::Draft(0), Read::Node(site.w)],
                 site.ks * site.m * site.n,
             ),
-            split_red_draft(site.m, site.n, site.ks, &epi, 1),
+            split_red_draft(true, site.m, site.n, site.ks, &epi, 1),
         ]);
     }
     Some(direct_draft(&site, &epi, false))
