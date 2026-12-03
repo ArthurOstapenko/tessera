@@ -147,6 +147,10 @@ fn mxfp8_knobs_lower() {
     assert_eq!(e8, "tessera_gemv_mxfp8");
     assert!(!pre8.contains("GEMV_MXFP8_WARPS"));
 
+    let g_kv = linear(&[Dim::bounded(Rows, 64)], 8192, 256);
+    let p_kv = lower(&g_kv, 0, &[(Rows, 1)], &dev8).unwrap();
+    assert_eq!(p_kv.steps[0].kernel.name(), "fast_gemv_mxfp8");
+
     let g_pre = linear(&[Dim::bounded(Rows, 2048)], 2304, 3072);
     let p_pre = lower(&g_pre, 0, &[(Rows, 2048)], &dev).unwrap();
     assert!(

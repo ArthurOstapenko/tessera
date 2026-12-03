@@ -183,7 +183,7 @@ fn spec(
             1024 * 4 + warps * 268 * 4,
             n.div_ceil(warps),
             Ops {
-                shared: 24.0,
+                shared: 3.0,
                 e4m3: 32.0,
                 ..trip(40, 48, 3, 48)
             },
