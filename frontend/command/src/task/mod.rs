@@ -294,11 +294,18 @@ pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
 
 /// The sink for this process's terminal.
 pub(crate) fn terminal() -> Box<dyn Sink> {
+    #[cfg(feature = "tern")]
+    if let Some(tern) = tessera_tern::sink() {
+        return Box::new(tern);
+    }
     Box::new(Print::default())
 }
 
 /// Closes the terminal's views before the process is replaced.
-pub(crate) fn leave() {}
+pub(crate) fn leave() {
+    #[cfg(feature = "tern")]
+    tessera_tern::leave();
+}
 
 /// Starts the load and waits for the model.
 pub(crate) fn load(options: Options) -> Result<Slot, Stop> {

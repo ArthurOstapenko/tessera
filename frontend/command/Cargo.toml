@@ -8,9 +8,10 @@ repository.workspace = true
 description = "The tesserax command: opens a recipe, then serves, fetches or runs tasks"
 
 [features]
-default = ["guided"]
+default = ["guided", "tern"]
 # A bare prompt picks a command through llguidance.
 guided = ["tessera-serve/guided"]
+tern = ["dep:tessera-tern"]
 cuda = ["tessera-serve/cuda"]
 rocm = ["tessera-serve/rocm"]
 intel = ["tessera-serve/intel"]
@@ -25,6 +26,7 @@ tessera-frontend-settings = { workspace = true }
 tessera-recipe = { workspace = true }
 tessera-serve = { workspace = true }
 tessera-tasks = { workspace = true }
+tessera-tern = { workspace = true, optional = true }
 serde_json = "1"
 
 [dev-dependencies]

@@ -12,8 +12,9 @@ name = "tesserax"
 path = "src/main.rs"
 
 [features]
-default = ["guided"]
+default = ["guided", "tern"]
 guided = ["tessera-command/guided"]
+tern = ["tessera-command/tern"]
 cuda = ["tessera-command/cuda"]
 rocm = ["tessera-command/rocm"]
 intel = ["tessera-command/intel"]

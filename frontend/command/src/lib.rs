@@ -4,6 +4,8 @@ mod check;
 #[cfg(test)]
 mod check_test;
 mod fetch;
+#[cfg(all(test, feature = "tern"))]
+mod lib_test;
 mod machine;
 mod mcp;
 #[cfg(test)]
@@ -53,6 +55,23 @@ const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit>>] [--mo
   --cli-json     print the commands, flags and words as JSON";
 
 const HELP: &str = include_str!("../HELP.md");
+
+/// Whether the command may draw Tern views.
+#[cfg(feature = "tern")]
+fn views(given: &[String]) -> bool {
+    if given == ["--version"] || given == ["--cli-json"] {
+        return false;
+    }
+    let Ok((_, args)) = split(given) else {
+        return false;
+    };
+    let Some(verb) = args.first() else {
+        return true;
+    };
+    // shortcut: chat needs `Sink::turn` in the views, until then plain.
+    let chat = args.len() > 1 && args[..2] == ["task", "chat"];
+    !chat && !matches!(verb.as_str(), "mcp" | "-h" | "--help" | "help")
+}
 
 fn run(given: &[String]) -> Result<(), Stop> {
     if given.is_empty() {
@@ -120,5 +139,15 @@ fn finish(result: Result<(), Stop>) -> u8 {
 /// Runs the command line with the process arguments.
 pub fn main() -> ExitCode {
     let given: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "tern")]
+    if views(&given)
+        && let Some(ui) = tessera_tern::connect()
+    {
+        let work = given.clone();
+        return match ui.run(move || finish(run(&work))) {
+            tessera_tern::Ended::Done(code) => ExitCode::from(code),
+            tessera_tern::Ended::Stopped => ExitCode::from(130),
+        };
+    }
     ExitCode::from(finish(run(&given)))
 }

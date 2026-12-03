@@ -87,6 +87,7 @@ tessera-steps = { path = "engine/plan/steps" }
 tessera-work = { path = "engine/gpu/work" }
 tessera-tasks = { path = "frontend/tasks" }
 tessera-task-derive = { path = "frontend/task-derive" }
+tessera-tern = { path = "frontend/tern" }
 tessera-testkit = { path = "engine/ir/testkit" }
 tessera-tokenize = { path = "frontend/tokenize" }
 tessera-trace = { path = "engine/ir/trace" }
