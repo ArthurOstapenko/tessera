@@ -8,6 +8,10 @@ use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key, sites,
 };
 
+pub(crate) const RGN_LOCAL: &[(&str, &str)] = &[(
+    "resid_gate_common.cuh",
+    include_str!("resid_gate_common.cuh"),
+)];
 const SRC: &str = include_str!("resid_gate_small.cu");
 const THREADS: usize = 1024;
 const BLOCK_ELEMS: usize = THREADS * 8;
@@ -17,18 +21,18 @@ pub(crate) const MAX_ROWS: usize = 8;
 pub(crate) const MIN_WIDTH: usize = 2048;
 pub(crate) const MAX_WIDTH: usize = 65_536;
 
-const F_HAS_INNER: u32 = 1 << 0;
-const F_INNER_W: u32 = 1 << 1;
-const F_HAS_ADD: u32 = 1 << 2;
-const F_HAS_POST: u32 = 1 << 3;
-const F_POST_W: u32 = 1 << 4;
-const F_HAS_NEXT: u32 = 1 << 5;
-const F_NEXT_W: u32 = 1 << 6;
-const F_SAVE_X: u32 = 1 << 7;
+pub(crate) const F_HAS_INNER: u32 = 1 << 0;
+pub(crate) const F_INNER_W: u32 = 1 << 1;
+pub(crate) const F_HAS_ADD: u32 = 1 << 2;
+pub(crate) const F_HAS_POST: u32 = 1 << 3;
+pub(crate) const F_POST_W: u32 = 1 << 4;
+pub(crate) const F_HAS_NEXT: u32 = 1 << 5;
+pub(crate) const F_NEXT_W: u32 = 1 << 6;
+pub(crate) const F_SAVE_X: u32 = 1 << 7;
 
 tessera_device::device_module!(
     rgn_small_source,
-    rgn_small_source_with = Cuda("resid_gate_small.kernel", SRC, &[])
+    rgn_small_source_with = Cuda("resid_gate_small.kernel", SRC, RGN_LOCAL)
 );
 
 /// Matched fused RMSNorm and residual gate chain.
@@ -325,51 +329,163 @@ struct CudaResidGateSmall {
     forms: [&'static dyn Stored; 9],
 }
 
+pub(crate) fn flags_has(flags: u32, bit: u32) -> bool {
+    (flags & bit) != 0
+}
+
+pub(crate) fn flags_norm_count(flags: u32) -> usize {
+    usize::from(flags_has(flags, F_HAS_INNER))
+        + usize::from(flags_has(flags, F_HAS_POST))
+        + usize::from(flags_has(flags, F_HAS_NEXT))
+}
+
+pub(crate) fn flags_io_mode(flags: u32) -> u8 {
+    if (flags >> 8) == 0 {
+        return 0;
+    }
+    let act = (1u32 << 8)
+        | (u32::from(flags_has(flags, F_HAS_ADD)) << 9)
+        | (1u32 << 10)
+        | (1u32 << 15)
+        | (u32::from(flags_has(flags, F_HAS_NEXT) && flags_has(flags, F_SAVE_X)) << 16);
+    let wt = (1u32 << 11) | (1u32 << 12) | (1u32 << 13) | (1u32 << 14);
+    if (flags & act) == act && (flags & wt) == 0 {
+        1
+    } else {
+        2
+    }
+}
+
+pub(crate) fn chain_input_slots(
+    flags: u32,
+    forms: &[&'static dyn Stored; 9],
+) -> Vec<(&'static dyn Stored, bool)> {
+    let mut out = vec![(forms[0], true)];
+    if flags_has(flags, F_HAS_ADD) {
+        out.push((forms[1], true));
+    }
+    out.push((forms[2], true));
+    if flags_has(flags, F_HAS_INNER) && flags_has(flags, F_INNER_W) {
+        out.push((forms[3], false));
+    }
+    if flags_has(flags, F_HAS_POST) && flags_has(flags, F_POST_W) {
+        out.push((forms[4], false));
+    }
+    out.push((forms[5], false));
+    if flags_has(flags, F_HAS_NEXT) && flags_has(flags, F_NEXT_W) {
+        out.push((forms[6], false));
+    }
+    out
+}
+
+pub(crate) fn chain_launches(
+    rows: usize,
+    width: usize,
+    flags: u32,
+    eps: &[f32; 3],
+    shape: Shape,
+    step: &Step,
+) -> Vec<Launch> {
+    let dummy = step.read(0);
+    let mut idx = 0usize;
+    let mut next_read = |present: bool| {
+        if present {
+            let r = step.read(idx);
+            idx += 1;
+            r
+        } else {
+            dummy.clone()
+        }
+    };
+    let a = next_read(true);
+    let b = next_read(flags_has(flags, F_HAS_ADD));
+    let resid = next_read(true);
+    let w_inner = next_read(flags_has(flags, F_HAS_INNER) && flags_has(flags, F_INNER_W));
+    let w_post = next_read(flags_has(flags, F_HAS_POST) && flags_has(flags, F_POST_W));
+    let gate = next_read(true);
+    let w_next = next_read(flags_has(flags, F_HAS_NEXT) && flags_has(flags, F_NEXT_W));
+    let save_x = flags_has(flags, F_HAS_NEXT) && flags_has(flags, F_SAVE_X);
+    let out = step.out_at(0);
+    let out_x = if save_x { step.out_at(1) } else { out.clone() };
+    vec![Launch {
+        args: vec![
+            a,
+            b,
+            resid,
+            w_inner,
+            w_post,
+            gate,
+            w_next,
+            out,
+            out_x,
+            Arg::count(rows),
+            Arg::count(width),
+            Arg::value(&flags),
+            Arg::value(&eps[0]),
+            Arg::value(&eps[1]),
+            Arg::value(&eps[2]),
+        ],
+        shape,
+    }]
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chain_load(
+    rows: usize,
+    width: usize,
+    flags: u32,
+    forms: &[&'static dyn Stored; 9],
+    threads: usize,
+    smem_bytes: usize,
+    trips: usize,
+    held: f64,
+) -> Option<Load> {
+    let elems = rows * width;
+    let slots = chain_input_slots(flags, forms);
+    let reads: Vec<f64> = slots
+        .iter()
+        .map(|(f, is_row)| f.bytes(if *is_row { elems } else { width }) as f64)
+        .collect();
+    let save_x = flags_has(flags, F_HAS_NEXT) && flags_has(flags, F_SAVE_X);
+    let written = forms[7].bytes(elems) as f64
+        + if save_x {
+            forms[8].bytes(elems) as f64
+        } else {
+            0.0
+        };
+    Some(Load {
+        threads: rows * threads,
+        group: threads,
+        group_bytes: smem_bytes as f64,
+        trips: trips as f64,
+        trip: Ops {
+            float: (14 + 6 * flags_norm_count(flags)) as f64,
+            int: 6.0,
+            special: 8.0,
+            loads: reads.len() as f64,
+            stores: if save_x { 2.0 } else { 1.0 },
+            width: 16.0,
+            fresh: 1.0,
+            held,
+            ..Ops::default()
+        },
+        flight: reads.len() as f64 * 8.0,
+        reads,
+        written,
+    })
+}
+
 impl CudaResidGateSmall {
     fn has(&self, bit: u32) -> bool {
-        (self.flags & bit) != 0
+        flags_has(self.flags, bit)
     }
 
     fn norm_count(&self) -> usize {
-        usize::from(self.has(F_HAS_INNER))
-            + usize::from(self.has(F_HAS_POST))
-            + usize::from(self.has(F_HAS_NEXT))
+        flags_norm_count(self.flags)
     }
 
     fn io_mode(&self) -> u8 {
-        if (self.flags >> 8) == 0 {
-            return 0;
-        }
-        let act = (1u32 << 8)
-            | (u32::from(self.has(F_HAS_ADD)) << 9)
-            | (1u32 << 10)
-            | (1u32 << 15)
-            | (u32::from(self.has(F_HAS_NEXT) && self.has(F_SAVE_X)) << 16);
-        let wt = (1u32 << 11) | (1u32 << 12) | (1u32 << 13) | (1u32 << 14);
-        if (self.flags & act) == act && (self.flags & wt) == 0 {
-            1
-        } else {
-            2
-        }
-    }
-
-    fn input_slots(&self) -> Vec<(&'static dyn Stored, bool)> {
-        let mut out = vec![(self.forms[0], true)];
-        if self.has(F_HAS_ADD) {
-            out.push((self.forms[1], true));
-        }
-        out.push((self.forms[2], true));
-        if self.has(F_HAS_INNER) && self.has(F_INNER_W) {
-            out.push((self.forms[3], false));
-        }
-        if self.has(F_HAS_POST) && self.has(F_POST_W) {
-            out.push((self.forms[4], false));
-        }
-        out.push((self.forms[5], false));
-        if self.has(F_HAS_NEXT) && self.has(F_NEXT_W) {
-            out.push((self.forms[6], false));
-        }
-        out
+        flags_io_mode(self.flags)
     }
 }
 
@@ -385,7 +501,7 @@ fn rgn_name(k: &CudaResidGateSmall) -> &'static str {
 }
 
 fn rgn_accepts(k: &CudaResidGateSmall, input: usize, form: &dyn Stored) -> bool {
-    k.input_slots()
+    chain_input_slots(k.flags, &k.forms)
         .get(input)
         .is_some_and(|(f, _)| f.name() == form.name())
 }
@@ -394,12 +510,23 @@ fn rgn_emits(k: &CudaResidGateSmall, form: &dyn Stored) -> bool {
     form.name() == k.forms[7].name()
 }
 
-fn rgn_emits_at(k: &CudaResidGateSmall, output: usize, form: &dyn Stored) -> bool {
+pub(crate) fn chain_emits_at(
+    flags: u32,
+    forms: &[&'static dyn Stored; 9],
+    output: usize,
+    form: &dyn Stored,
+) -> bool {
     match output {
-        0 => form.name() == k.forms[7].name(),
-        1 if k.has(F_HAS_NEXT) && k.has(F_SAVE_X) => form.name() == k.forms[8].name(),
+        0 => form.name() == forms[7].name(),
+        1 if flags_has(flags, F_HAS_NEXT) && flags_has(flags, F_SAVE_X) => {
+            form.name() == forms[8].name()
+        }
         _ => false,
     }
+}
+
+fn rgn_emits_at(k: &CudaResidGateSmall, output: usize, form: &dyn Stored) -> bool {
+    chain_emits_at(k.flags, &k.forms, output, form)
 }
 
 fn rgn_source(k: &CudaResidGateSmall) -> Source {
@@ -426,86 +553,30 @@ fn rgn_source(k: &CudaResidGateSmall) -> Source {
 }
 
 fn rgn_launches(k: &CudaResidGateSmall, step: &Step) -> Vec<Launch> {
-    let dummy = step.read(0);
-    let mut idx = 0usize;
-    let mut next_read = |present: bool| {
-        if present {
-            let r = step.read(idx);
-            idx += 1;
-            r
-        } else {
-            dummy.clone()
-        }
-    };
-    let a = next_read(true);
-    let b = next_read(k.has(F_HAS_ADD));
-    let resid = next_read(true);
-    let w_inner = next_read(k.has(F_HAS_INNER) && k.has(F_INNER_W));
-    let w_post = next_read(k.has(F_HAS_POST) && k.has(F_POST_W));
-    let gate = next_read(true);
-    let w_next = next_read(k.has(F_HAS_NEXT) && k.has(F_NEXT_W));
-    let save_x = k.has(F_HAS_NEXT) && k.has(F_SAVE_X);
-    let out = step.out_at(0);
-    let out_x = if save_x { step.out_at(1) } else { out.clone() };
-    vec![Launch {
-        args: vec![
-            a,
-            b,
-            resid,
-            w_inner,
-            w_post,
-            gate,
-            w_next,
-            out,
-            out_x,
-            Arg::count(k.rows),
-            Arg::count(k.width),
-            Arg::value(&k.flags),
-            Arg::value(&k.eps[0]),
-            Arg::value(&k.eps[1]),
-            Arg::value(&k.eps[2]),
-        ],
-        shape: k.shape().expect("a grid"),
-    }]
+    chain_launches(
+        k.rows,
+        k.width,
+        k.flags,
+        &k.eps,
+        k.shape().expect("a grid"),
+        step,
+    )
 }
 
 fn rgn_load(k: &CudaResidGateSmall, _: usize) -> Option<Load> {
-    let elems = k.rows * k.width;
-    let slots = k.input_slots();
-    let reads: Vec<f64> = slots
-        .iter()
-        .map(|(f, is_row)| f.bytes(if *is_row { elems } else { k.width }) as f64)
-        .collect();
-    let save_x = k.has(F_HAS_NEXT) && k.has(F_SAVE_X);
-    let written = k.forms[7].bytes(elems) as f64
-        + if save_x {
-            k.forms[8].bytes(elems) as f64
-        } else {
-            0.0
-        };
-    Some(Load {
-        threads: k.rows * THREADS,
-        group: THREADS,
-        group_bytes: SMEM_BYTES as f64,
-        trips: k.width.div_ceil(BLOCK_ELEMS) as f64,
-        trip: Ops {
-            float: (14 + 6 * k.norm_count()) as f64,
-            int: 6.0,
-            special: 8.0,
-            loads: reads.len() as f64,
-            stores: if save_x { 2.0 } else { 1.0 },
-            width: 16.0,
-            fresh: 1.0,
-            held: if k.width > BLOCK_ELEMS { 64.0 } else { 56.0 },
-            ..Ops::default()
-        },
-        flight: reads.len() as f64 * 8.0,
-        reads,
-        written,
-    })
+    chain_load(
+        k.rows,
+        k.width,
+        k.flags,
+        &k.forms,
+        THREADS,
+        SMEM_BYTES,
+        k.width.div_ceil(BLOCK_ELEMS),
+        if k.width > BLOCK_ELEMS { 64.0 } else { 56.0 },
+    )
 }
 
-fn pack_flags(c: &Chain, forms: [&'static dyn Stored; 9]) -> Option<u32> {
+pub(crate) fn pack_flags(c: &Chain, forms: [&'static dyn Stored; 9]) -> Option<u32> {
     debug_assert!(!c.has_inner || c.b.is_some());
     let bits = [
         (c.has_inner, F_HAS_INNER),
