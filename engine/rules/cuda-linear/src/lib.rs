@@ -9,6 +9,7 @@ mod mxfp8_decode;
 mod mxfp8_k32;
 mod mxfp8_narrow;
 mod mxfp8_prefill;
+mod picked_mxfp4;
 mod shared_relu2;
 
 use tessera_device::module_text as kernel_text;

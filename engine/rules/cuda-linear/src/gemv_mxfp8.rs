@@ -160,7 +160,7 @@ fn relu2_launches(k: &Mxfp8GemvRelu2, step: &Step) -> Vec<Launch> {
 }
 
 /// Matches `ReLU^2` over an unshared matmul, returning `(mat, mid_bf16)`.
-fn match_relu2(tree: &Tree, at: T) -> Option<(T, bool)> {
+pub(crate) fn match_relu2(tree: &Tree, at: T) -> Option<(T, bool)> {
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Mul) || node.args.len() != 2 || node.args[0] != node.args[1]
     {
