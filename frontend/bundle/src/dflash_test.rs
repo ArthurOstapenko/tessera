@@ -156,9 +156,9 @@ fn config_and_names() {
         b"lm_head.weight:0:64:64"
     );
 
-    let json4 = r#"{"architectures":["DSparkDraftModel"],"block_size":8,"draft_vocab_size":256,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-12,"rope_theta":1e6,"sliding_window":32768,"tie_word_embeddings":false,"use_sliding_window":true,"dflash_config":{"confidence_head_with_markov":true,"enable_confidence_head":true,"markov_head_type":"vanilla","markov_rank":32,"mask_token_id":4,"projector_type":"dspark","target_layer_ids":[1,5]}}"#;
+    let json4 = r#"{"architectures":["DSparkDraftModel"],"block_size":8,"draft_vocab_size":256,"hidden_size":64,"intermediate_size":128,"layer_types":["sliding_attention","sliding_attention"],"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-12,"rope_theta":1e6,"sliding_window":32768,"tie_word_embeddings":false,"use_sliding_window":true,"dflash_config":{"confidence_head_with_markov":true,"enable_confidence_head":true,"markov_head_type":"vanilla","markov_rank":32,"mask_token_id":4,"projector_type":"dspark","target_layer_ids":[1,5]}}"#;
     let cfg4 = read_cfg(json4, &target);
-    assert!(cfg4.sample_from_anchor && cfg4.draft_len() == 8);
+    assert!(cfg4.sample_from_anchor && cfg4.draft_len() == 8 && cfg4.causal);
     assert_eq!(cfg4.tap_layers(), vec![2, 6]);
     assert_eq!(cfg4.sliding_window, Some(32768));
     let mut d4 = draft_slices(2);

@@ -1,4 +1,4 @@
-use super::generate::{Opened, check_lowering, kv_ready, lowering};
+use super::generate::{Opened, check_lowering, draft_kv_pin, kv_ready, lowering};
 use super::tune::reopen;
 use super::{Pick, pick};
 use crate::ranks::Ranks;
@@ -32,20 +32,12 @@ fn flags_pick_entries() {
     assert!(o.flag("--kv-dtype", "bogus".into()).is_none());
     o.flag("--kv-dtype", "int4".into()).unwrap();
     assert_eq!(o.kv_dtype.as_deref(), Some("int4"));
-    assert_eq!(
-        super::generate::draft_kv_pin(&o, Pins::default())
-            .kept
-            .name(),
-        "fp8"
-    );
+    assert_eq!(draft_kv_pin(&o, Pins::default()).kept.name(), "fp8");
     o.flag("--kv-dtype", "fp8".into()).unwrap();
     assert_eq!(o.kv_dtype.as_deref(), Some("fp8"));
-    assert_eq!(
-        super::generate::draft_kv_pin(&o, Pins::default())
-            .kept
-            .name(),
-        "fp8"
-    );
+    assert_eq!(draft_kv_pin(&o, Pins::default()).kept.name(), "fp8");
+    let bf16 = Pins::default().kept(BF16_FORM);
+    assert_eq!(draft_kv_pin(&o, bf16).kept.name(), "bf16");
     assert!(flags().contains("--head-dtype"));
     assert!(o.flag("--head-dtype", "bogus".into()).is_none());
     assert!(o.flag("--head-dtype", "int4".into()).is_none());

@@ -48,26 +48,11 @@ impl Stream for DraftWeights {
 }
 
 fn keep_bf16(path: &[PathSeg], quant: DraftQuant) -> bool {
-    if matches!(
-        path.last(),
-        Some(PathSeg::Field(f)) if f == "embed" || f == "markov_w1" || f.ends_with("codebook")
-    ) {
-        return true;
-    }
-    if matches!(path.first(), Some(PathSeg::Field(f)) if f == "confidence_head") {
-        return true;
-    }
-    if quant == DraftQuant::MxFp8 {
-        return matches!(
-            path.first(),
-            Some(PathSeg::Field(f))
-                if f == "fc"
-                    || f == "candidate_selector"
-                    || f == "tiered_head"
-                    || f == "markov_head"
-        );
-    }
-    false
+    let tail = matches!(path.last(), Some(PathSeg::Field(f)) if f == "embed" || f == "markov_w1" || f.ends_with("codebook"));
+    let head = matches!(path.first(), Some(PathSeg::Field(f)) if f == "confidence_head"
+        || (quant == DraftQuant::MxFp8
+            && matches!(f.as_str(), "fc" | "candidate_selector" | "tiered_head" | "markov_head")));
+    tail || head
 }
 
 /// Pins eligible float draft weights to MXFP8 or INT4/Q4_0 head.
@@ -929,6 +914,13 @@ pub fn load(
         &[&rules],
         config.quant,
     )
+    .map(|p| {
+        if config.markov.is_some() {
+            p.kept(tessera_engine::form::BF16_FORM)
+        } else {
+            p
+        }
+    })
     .map_err(|e| crate::names::context(e, "DFlash drafter", None))?;
     drop(combined);
     let weights = Weights::Streamed(Box::new(DraftWeights {

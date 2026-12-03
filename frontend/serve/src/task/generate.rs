@@ -216,12 +216,13 @@ pub(super) fn kv_pin(options: &Options, pins: Pins) -> Pins {
     }
 }
 
-/// Applies `--kv-dtype` to drafter pins, mapping `int4` to `fp8`.
+/// Applies `--kv-dtype` to drafter pins, preserving BF16 KV.
 pub(super) fn draft_kv_pin(options: &Options, pins: Pins) -> Pins {
-    if options.kv_dtype.as_deref() == Some("int4") {
-        return pins.kept(tessera_engine::form::FP8_FORM);
+    match options.kv_dtype.as_deref() {
+        Some("fp8" | "int4") if pins.kept.name() == "bf16" => pins,
+        Some("int4") => pins.kept(tessera_engine::form::FP8_FORM),
+        _ => kv_pin(options, pins),
     }
-    kv_pin(options, pins)
 }
 
 /// Folds the recipe's dtype and shape rules, then the flags'.
