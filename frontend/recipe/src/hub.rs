@@ -51,9 +51,6 @@ const EXLR8: &str = "dense/exlr8-vocab.safetensors";
 /// The file prefix that marks an exlr8 release with manifests.
 const MANIFESTS: &str = "manifests/exlr8-manifest-";
 
-/// Dense files of the towers the engine does not run.
-const TOWERS: [&str; 2] = ["exlr8-extra-audio.", "exlr8-extra-vision."];
-
 /// The expert width fetched when a recipe names none.
 const WIDTH: u32 = 3;
 
@@ -794,9 +791,7 @@ pub(crate) fn exlr8_files<'a>(
     for name in names {
         let keep = match name.split_once('/') {
             None => KEEP.iter().any(|k| name.ends_with(k)),
-            Some(("dense", file)) => {
-                file.ends_with(".safetensors") && !TOWERS.iter().any(|t| file.starts_with(t))
-            }
+            Some(("dense", file)) => file.ends_with(".safetensors"),
             Some(("manifests", file)) => match &picked {
                 Some(want) => file.ends_with(".json") || file == want,
                 None => file.ends_with(".json") || file.ends_with(".safetensors"),

@@ -78,7 +78,9 @@ fn exlr8_one_width() {
         "index-slices/tp4/k3/rank0.safetensors",
     ]);
     let at = |k| exlr8_files(&names, k, None, None).join(" ");
-    let head = "config.json dense/exlr8-dense-000.safetensors dense/exlr8-vocab.safetensors \
+    let head = "config.json dense/exlr8-dense-000.safetensors \
+                dense/exlr8-extra-audio.safetensors dense/exlr8-extra-vision.safetensors \
+                dense/exlr8-vocab.safetensors \
                 manifests/exlr8-manifest-bit309.json engram/exlr8-engram-L001.bin \
                 engram/exlr8-engram-L001.json ple/exlr8-ple-L001.bin ple/exlr8-ple-L001.json \
                 drafter/dflash.q4_0.pack drafter/config.json drafter/dflash2-melded.safetensors";
