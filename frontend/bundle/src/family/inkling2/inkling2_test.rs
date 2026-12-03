@@ -78,7 +78,7 @@ fn release_rules_resolve() {
 const H: usize = 256;
 const F: usize = 128;
 
-fn small_slices(cfg: &Config, rotated: bool) -> Vec<Slice> {
+fn small_release(cfg: &Config, rotated: bool) -> Vec<Slice> {
     let mut out = Vec::new();
     let mut s = |name: String, shape: &[usize]| {
         out.push(Slice {
@@ -160,6 +160,12 @@ fn small_slices(cfg: &Config, rotated: bool) -> Vec<Slice> {
             s(format!("{experts}.signs_out"), &[H]);
         }
     }
+    out
+}
+
+/// `small_release` in the offer's turned layout.
+fn small_slices(cfg: &Config, rotated: bool) -> Vec<Slice> {
+    let out = small_release(cfg, rotated);
     let turned = turns(&out);
     assert_eq!(turned.len(), 8 + 4 * 4);
     turn_slices(out, &turned)
@@ -238,5 +244,70 @@ fn non_looped_rules_resolve() {
         let slices = small_slices(&cfg, rotated);
         let claims = crate::names::resolve(&g, &slices, &[&rules(&cfg, rotated)]).unwrap();
         assert_eq!(claims.len(), g.weights.len());
+    }
+}
+
+/// A config with the weight shapes of `small_release`.
+const SMALL: &str = r#"{
+    "model_type": "inkling2_loop",
+    "architectures": ["Inkling2LoopForConditionalGeneration"],
+    "text_config": {
+        "vocab_size": 64,
+        "hidden_size": 256,
+        "num_hidden_layers": 8,
+        "num_attention_heads": 4,
+        "head_dim": 4,
+        "intermediate_size": 128,
+        "num_key_value_heads": 2,
+        "unpadded_vocab_size": 60,
+        "d_rel": 4,
+        "rel_extent": 8,
+        "local_layer_ids": [0, 2, 4, 6],
+        "sliding_window_size": 4,
+        "n_layers_per_attn_res_block": 2,
+        "n_routed_experts": 4,
+        "num_experts_per_tok": 2,
+        "loop_config": {"core_start": 2, "core_end": 6, "num_passes": 3, "gate_rank": 4}
+    }
+}"#;
+
+/// Header, loaded and served pins of a written small release.
+fn small_pins() -> [Pins; 3] {
+    let dir = tessera_testkit::scratch(&format!("inkling2-pins-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), SMALL).unwrap();
+    let slices = small_release(&parse_config(SMALL, [1, 16]).unwrap(), false);
+    let bytes: Vec<Vec<u8>> = slices
+        .iter()
+        .map(|s| vec![0; 4 * s.shape.iter().product::<usize>()])
+        .collect();
+    let specs: Vec<_> = slices
+        .iter()
+        .zip(&bytes)
+        .map(|(s, b)| (s.name.as_str(), "F32", &s.shape[..], &b[..]))
+        .collect();
+    crate::names_test::write_safetensors(&dir.join("model.safetensors"), None, &specs);
+    let overrides = crate::Overrides::default();
+    let spec = crate::parts::Spec {
+        overrides: &overrides,
+        user: &[],
+        manifest: None,
+        module: None,
+        size: &|_| None,
+    };
+    let part = crate::parts::open_with(&dir, "model", &spec).unwrap();
+    let loaded = part.weights(&part.graph).unwrap().1;
+    let served = build(&Ask::plain(&dir, [1, 16], &overrides, SMALL), true)
+        .unwrap()
+        .2;
+    let _ = std::fs::remove_dir_all(&dir);
+    [part.pins.unwrap(), loaded, served]
+}
+
+#[test]
+fn keeps_bf16_kv() {
+    for pins in small_pins() {
+        assert_eq!(pins.kept.name(), "bf16");
     }
 }
