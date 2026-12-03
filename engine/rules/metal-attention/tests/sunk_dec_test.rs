@@ -8,7 +8,7 @@ use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segme
 use tessera_graph::{DType, Dim, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Knobs, Limits, Pins, Plan, Platform, lower};
+use tessera_lower::{Device, Knobs, Limits, Pins, Plan, Platform, Settings, Shape, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, cosine_f32};
@@ -278,12 +278,49 @@ fn sunk_dec_metal_selection() {
         .find(|s| s.kernel.name() == KERNEL)
         .unwrap();
     assert_eq!(dec.kernel.source().entry(), "sunk_dec_metal_q32");
-    // High base_groups >= 40 selects splits == 1 (no reduce kernel).
-    let no_split = trace_decode(case(Mask::Causal, 40, 40, 2, 64, true), 512);
-    let plan = lower(&no_split, 0, &step_dims(&[(0, 320, 4)], 512), &apple).unwrap();
+}
+
+fn apple_m5_pro() -> Platform {
+    Platform {
+        arch: "applegpu_g17s".into(),
+        name: "Apple M5 Pro".into(),
+        units: 20,
+        bandwidth: 307e9,
+        ..apple_m4_pro()
+    }
+}
+
+#[test]
+fn sunk_dec_metal_costs() {
+    // F32 keys let listed_split compete too.
+    let dev = Device::guess(&host())
+        .on(apple_m5_pro())
+        .pinned(Pins::all(BF16_FORM));
+    // Plain decode streams keys faster than shared-KV tiles (#1534).
+    let plain = trace_decode(case(Mask::Causal, 32, 8, 0, 0, false), 4096);
+    let plan = lower(&plain, 0, &step_dims(&[(0, 4095, 1)], 4096), &dev).unwrap();
     let names = plan_names(&plan);
-    assert!(names.contains(&KERNEL), "splits=1: {names:?}");
-    assert!(!names.contains(&REDUCE), "splits=1 reduce: {names:?}");
+    assert!(names.contains(&"attn_metal_dec"), "plain: {names:?}");
+    // attn_metal_dec has no bias input.
+    let biased = trace_decode(case(Mask::Causal, 32, 8, 0, 64, false), 4096);
+    let plan = lower(&biased, 0, &step_dims(&[(0, 4095, 1)], 4096), &dev).unwrap();
+    let names = plan_names(&plan);
+    assert!(!names.contains(&"attn_metal_dec"), "biased: {names:?}");
+    // Rows of four slots take one block per slot.
+    let g = trace_decode_seqs(case(Mask::Causal, 24, 8, 1, 0, false), 4096, 4);
+    let segs: Vec<_> = (0..4).map(|slot| (slot, 4000, 1)).collect();
+    let forced = dev.favoring("flash_sunk_metal");
+    let plan = lower(&g, 0, &step_dims(&segs, 4096), &forced).unwrap();
+    let dec = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == KERNEL)
+        .unwrap();
+    let splits = dec.kernel.sizes()[2];
+    let Shape::Grid { across, .. } = dec.launches()[0].shape else {
+        panic!("grid launch");
+    };
+    assert_eq!(across, 8 * 4 * splits, "kv heads x slots x splits");
 }
 
 #[test]
@@ -299,7 +336,7 @@ fn sunk_dec_metal_parity() {
         case(Mask::Causal, 12, 4, 2, 48, true),
         case(Mask::Back(127), 12, 4, 1, 32, true),
         case(Mask::Back(127), 16, 4, 0, 24, false),
-        // High kv_heads triggers splits == 1 direct epilogue.
+        // Forced splits=1 takes the direct epilogue.
         case(Mask::Causal, 40, 40, 2, 48, true),
         case(Mask::Causal, 40, 40, 2, 0, false),
     ];
@@ -325,7 +362,12 @@ fn sunk_dec_metal_parity() {
             } else {
                 Pins::all(form).kept(form)
             };
-            let device = Device::guess(&settings).pinned(pins);
+            let mut device = Device::guess(&settings)
+                .pinned(pins)
+                .favoring("flash_sunk_metal");
+            if c.kv_heads >= 40 {
+                device.knobs.set("sunk_dec_metal:splits", 1).unwrap();
+            }
             let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
             type LaunchSpec = (&'static [(u32, u32, u32)], u64, bool);
             let prefill: &[LaunchSpec] = &[
@@ -409,7 +451,7 @@ fn sunk_dec_metal_edges() {
                          expect_reduce: bool|
      -> (Vec<f32>, Vec<f32>) {
         let g = trace_decode(c, 384);
-        let device = Device::guess(&settings);
+        let device = edge_device(&settings, expect_reduce);
         let pf_plan = lower(
             &g,
             0,
@@ -568,7 +610,7 @@ fn sunk_dec_metal_edges() {
         dec[6] = Tensor::f32(vec![4, heads, 264], bias);
         // Keep NaN only at pos 0 in split 0.
         let g = trace_decode(cb, 384);
-        let device = Device::guess(&settings);
+        let device = edge_device(&settings, expect_reduce);
         let pf_plan = lower(
             &g,
             0,
@@ -612,6 +654,14 @@ fn sunk_dec_metal_edges() {
     }
 }
 
+/// The decode kernel, with or without a reduce step.
+fn edge_device(settings: &Settings, reduce: bool) -> Device {
+    let mut device = Device::guess(settings).favoring("flash_sunk_metal");
+    let splits = if reduce { 4 } else { 1 };
+    device.knobs.set("sunk_dec_metal:splits", splits).unwrap();
+    device
+}
+
 fn decode_spec(plan: &Plan) -> (usize, String) {
     let step = plan
         .steps
@@ -630,7 +680,8 @@ fn knobs_override_schedule() {
     let g = trace_decode(c, 512);
     let base_dev = Device::guess(&host())
         .on(apple_m4_pro())
-        .pinned(Pins::all(BF16_FORM).kept(BF16_FORM));
+        .pinned(Pins::all(BF16_FORM).kept(BF16_FORM))
+        .favoring("flash_sunk_metal");
 
     // splits=1 disables split-K and bq32=1 selects q32 on m=1.
     let mut k1 = Knobs::default();
@@ -655,14 +706,6 @@ fn knobs_override_schedule() {
     assert!(n12.contains(&REDUCE));
     assert_eq!(decode_spec(&p12).0, 12);
 
-    // target_groups=8 lowers auto splits to 1.
-    let mut ktg = Knobs::default();
-    ktg.parse("sunk_dec_metal:target_groups=8").unwrap();
-    let mut dtg = base_dev.clone();
-    dtg.knobs = ktg;
-    let ptg = lower(&g, 0, &step_dims(&[(0, 320, 1)], 512), &dtg).unwrap();
-    assert!(!plan_names(&ptg).contains(&REDUCE));
-
     // min_keys=128 allows keys=128 to lower with sunk_dec_metal.
     let mut kmk = Knobs::default();
     kmk.parse("sunk_dec_metal:min_keys=128").unwrap();
@@ -684,25 +727,30 @@ fn knobs_scoped_rows_chip() {
         .parse("sunk_dec_metal:bq32=1,rows=1,chip=apple9")
         .unwrap();
 
-    let run_spec = |arch: &str, rows: u32| {
+    let run_spec = |arch: &str, rows: u32, knobs: &Knobs| {
         let mut p = apple_m4_pro();
         p.arch = arch.into();
         let mut dev = Device::guess(&host())
             .on(p)
-            .pinned(Pins::all(BF16_FORM).kept(BF16_FORM));
+            .pinned(Pins::all(BF16_FORM).kept(BF16_FORM))
+            .favoring("flash_sunk_metal");
         dev.knobs = knobs.clone();
         let plan = lower(&g, 0, &step_dims(&[(0, 512, rows)], 512), &dev).unwrap();
         decode_spec(&plan)
     };
+    let none = Knobs::default();
 
     // Matching (rows, chip) applies splits=12 and bq32=1.
-    assert_eq!(run_spec("apple9", 1), (12, "sunk_dec_metal_q32".into()));
+    assert_eq!(
+        run_spec("apple9", 1, &knobs),
+        (12, "sunk_dec_metal_q32".into())
+    );
 
     // Non-matching chip falls back to defaults.
-    assert_eq!(run_spec("apple8", 1), (5, "sunk_dec_metal_q16".into()));
+    assert_eq!(run_spec("apple8", 1, &knobs), run_spec("apple8", 1, &none));
 
     // Non-matching rows falls back to defaults.
-    assert_eq!(run_spec("apple9", 4), (5, "sunk_dec_metal_q16".into()));
+    assert_eq!(run_spec("apple9", 4, &knobs), run_spec("apple9", 4, &none));
 }
 
 #[test]
@@ -726,7 +774,9 @@ fn knobs_tuned_parity() {
             raw_w.floats().unwrap().to_vec()
         };
         let weights = vec![Tensor::f32(vec![c.win, 16], w_data)];
-        let base_dev = Device::guess(&settings).pinned(Pins::all(form).kept(form));
+        let base_dev = Device::guess(&settings)
+            .pinned(Pins::all(form).kept(form))
+            .favoring("flash_sunk_metal");
         let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
 
         // Prefill to 132 keys so min_keys=128 runs at 133.

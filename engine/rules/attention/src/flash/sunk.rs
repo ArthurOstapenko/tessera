@@ -573,11 +573,19 @@ fn flash_sunk(
 )]
 pub struct FlashSunk(pub Sizes, pub usize);
 
+impl Sizes {
+    /// The most keys one query sees.
+    pub fn seen(&self) -> usize {
+        let (back, ahead) = self.window;
+        let span = back.saturating_add(ahead).saturating_add(1);
+        self.keys.most().min(span)
+    }
+}
+
 impl FlashSunk {
     /// The most keys one query sees.
     pub fn seen(&self) -> usize {
-        let (keys, (back, ahead)) = (self.0.keys.most(), self.0.window);
-        keys.min(back.saturating_add(ahead).saturating_add(1))
+        self.0.seen()
     }
 
     /// A group per head and block of rows.
