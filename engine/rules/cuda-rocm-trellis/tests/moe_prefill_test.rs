@@ -13,7 +13,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
-use tessera_lower::{Compute, Device, Knobs, Platform, Settings, Source, Weight, lower};
+use tessera_lower::{Compute, Device, Platform, Settings, Source, Weight, lower};
 use tessera_run::open;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
@@ -57,6 +57,11 @@ struct PfCase<'a> {
 }
 
 fn run_case(ctx: &GpuCtx, c: PfCase<'_>) -> (Vec<f32>, Vec<f32>) {
+    let dev = pf_device(&ctx.1, c.fname, c.spec.bf16_io, Compute::Bf16);
+    run_on(ctx, c, dev, "picked_trellis_moe_prefill")
+}
+
+fn run_on(ctx: &GpuCtx, c: PfCase<'_>, mut dev: Device, rule: &str) -> (Vec<f32>, Vec<f32>) {
     let PfCase {
         spec,
         fname,
@@ -70,23 +75,18 @@ fn run_case(ctx: &GpuCtx, c: PfCase<'_>) -> (Vec<f32>, Vec<f32>) {
     let mut rng = Noise(seed);
     let g = moe_graph(spec, None);
     let form = named(fname).unwrap();
-    let mut knobs = Knobs::default();
     for ks in knob_specs {
-        knobs
+        dev.knobs
             .parse(&format!("picked_trellis_moe_prefill:{ks}"))
             .unwrap();
     }
-    let mut dev = pf_device(&ctx.1, fname, spec.bf16_io, Compute::Bf16);
-    dev.knobs = knobs;
     let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
     assert!(
-        plan.steps
-            .iter()
-            .any(|s| s.rule == "picked_trellis_moe_prefill"),
+        plan.steps.iter().any(|s| s.rule == rule),
         "{fname}: {:?}",
         plan.steps.iter().map(|s| s.rule).collect::<Vec<_>>()
     );
-    if spec.signs_in && !spec.bf16_w {
+    if rule == "picked_trellis_moe_prefill" && spec.signs_in && !spec.bf16_w {
         assert!(!plan.steps.iter().any(|s| s.rule == "map"));
     }
 
@@ -195,12 +195,33 @@ fn pf_select_rules() {
         !p_ex
             .steps
             .iter()
-            .any(|s| s.rule == "picked_trellis_moe_prefill")
+            .any(|s| s.rule.starts_with("picked_trellis_"))
     );
+    let g_f32 = moe_graph(
+        MoeSpec {
+            bf16_io: false,
+            softcap: Some(25.0),
+            ..spec
+        },
+        None,
+    );
+    let mut d_f32 = pf_device(&plat, "trellis_mix_pmcgx", false, Compute::Exact);
+    let p_f16 = lower(&g_f32, 0, &[(Rows, 128)], &d_f32).unwrap();
+    assert_entries("exact_f16", &p_f16, &["ptr_prep2_f16", "ptr_pre8_pmcgx_k2"]);
+    assert!(!p_f16.steps.iter().any(|s| s.kernel.order() == Order::Any));
+    d_f32
+        .knobs
+        .parse("picked_trellis:group_min_rows=512")
+        .unwrap();
+    let p_ug = lower(&g_f32, 0, &[(Rows, 100)], &d_f32).unwrap();
+    assert!(!entries(&p_ug, |_| true).contains(&"ptr_prep2_f16"));
 
-    for proj in ["up", "gate", "down"] {
-        let gs = moe_graph(spec, Some(proj));
-        let mut rec = dev.recipe();
+    for (proj, bf16_io) in ["up", "gate", "down"]
+        .map(|p| [(p, true), (p, false)])
+        .concat()
+    {
+        let gs = moe_graph(MoeSpec { bf16_io, ..spec }, Some(proj));
+        let mut rec = pf_device(&plat, "trellis_k3_pmcgx", bf16_io, Compute::Bf16).recipe();
         rec.scoped.push(layer_scope(Compute::Exact));
         let ps = lower(
             &gs,
@@ -209,12 +230,10 @@ fn pf_select_rules() {
             &Device::default().on(plat.clone()).with(&rec),
         )
         .unwrap();
-        assert!(
-            !ps.steps
-                .iter()
-                .any(|s| s.rule == "picked_trellis_moe_prefill"),
-            "{proj} Exact"
-        );
+        let fused = entries(&ps, |_| true)
+            .iter()
+            .any(|e| e.starts_with("ptr_prep2") || e.starts_with("pf_prep2"));
+        assert!(!fused, "{proj} Exact, bf16 io {bf16_io}");
     }
 
     let g_ax0 = moe_graph(
@@ -299,6 +318,15 @@ fn pf_knobs_route() {
     assert!(has_def("pf_dn1_k3", "#define PF_DOWN_BLK 1"));
 }
 
+// Skewed routing: expert 0 exceeds 64 rows, expert 4 empty.
+fn skewed(rows: usize) -> (Vec<u32>, Vec<f32>) {
+    let picks = (0..rows)
+        .flat_map(|r| [0u32, (1 + (r % 3)) as u32, if r % 11 == 0 { 5 } else { 2 }])
+        .collect();
+    let wts = (0..rows * 3).map(|i| 0.2 + 0.1 * (i % 5) as f32).collect();
+    (picks, wts)
+}
+
 #[test]
 fn pf_cuda_parity() {
     let Some(ctx) = live_gpu() else {
@@ -311,13 +339,7 @@ fn pf_cuda_parity() {
         out_dim: 384,
         ..MoeSpec::default()
     };
-    // Skewed routing: expert 0 exceeds 64 rows, expert 4 empty.
-    let picks: Vec<u32> = (0..rows)
-        .flat_map(|r| [0u32, (1 + (r % 3)) as u32, if r % 11 == 0 { 5 } else { 2 }])
-        .collect();
-    let wts: Vec<f32> = (0..rows * spec.top_k)
-        .map(|i| 0.2 + 0.1 * (i % 5) as f32)
-        .collect();
+    let (picks, wts) = skewed(rows);
     for (idx, fname) in [
         "trellis_k3_pmcgx",
         "trellis_k4_pmcgx",
@@ -379,6 +401,64 @@ fn pf_cuda_parity() {
         },
     );
     assert_parity("dual_vs_single", &got_d, &got_s, 0.99999);
+}
+
+#[test]
+fn pf_cuda_exact_chain() {
+    let Some(ctx) = live_gpu().filter(|c| c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some()))
+    else {
+        return;
+    };
+    let rows = 73usize;
+    let (picks, wts) = skewed(rows);
+    for (fname, softcap) in [("trellis_mix_pmcgx", Some(25.0)), ("trellis_k3_mul1", None)] {
+        let spec = MoeSpec {
+            experts: 6,
+            top_k: 3,
+            out_dim: 384,
+            softcap,
+            bf16_io: false,
+            bf16_w: false,
+            ..MoeSpec::default()
+        };
+        let lowered = |dev: Device, rule: &str| {
+            let case = PfCase {
+                spec,
+                fname,
+                rows,
+                knobs: &[],
+                picks: picks.clone(),
+                wts: wts.clone(),
+                x_in: None,
+                seed: 0xE7AC_0001,
+            };
+            run_on(&ctx, case, dev, rule)
+        };
+        let dev = pf_device(&ctx.1, fname, false, Compute::Exact);
+        let chain_dev = dev.clone().without("picked_trellis_prep2_f16");
+        let chain = lower(
+            &moe_graph(spec, None),
+            0,
+            &[(Rows, rows as u64)],
+            &chain_dev,
+        )
+        .unwrap();
+        let grouped = entries(&chain, |r| r == "picked_trellis");
+        assert_eq!(
+            grouped.iter().filter(|e| e.starts_with("ptr_pf")).count(),
+            3,
+            "{grouped:?}"
+        );
+        let (fused, want) = lowered(dev, "picked_trellis_prefill");
+        let (chain, _) = lowered(chain_dev, "picked_trellis");
+        assert_parity(fname, &fused, &want, 0.998);
+        let diff = fused
+            .iter()
+            .zip(&chain)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(diff, 0, "{fname}: {diff} of {} values differ", chain.len());
+    }
 }
 
 #[test]

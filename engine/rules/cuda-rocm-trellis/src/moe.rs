@@ -703,12 +703,15 @@ fn try_fuse_moe_prefill(
     let down_c = coded_compute(tree, down_at, down_reads.get(5).copied())?;
     let gate_c = coded_compute(tree, gate_t, Some(up_t))?;
     let up_c = coded_compute(tree, up_t, None)?;
-    if down_c != Compute::Bf16 || gate_c != Compute::Bf16 || up_c != Compute::Bf16 {
+    let k2 = !mx8_codes(&[(g_bits, g_book), (u_bits, u_book), (d_bits, d_book)]);
+    let tune = PickedTune::of(&tree.knobs);
+    // Exact fuses only chains with the grouped path's rounding.
+    let declined = k2 || mix.is_some() || down.x_bf16 || down.rows < tune.group_min_rows();
+    if gate_c != down_c || up_c != down_c || (down_c == Compute::Exact && declined) {
         return None;
     }
-    let mx8 = mx8_codes(&[(g_bits, g_book), (u_bits, u_book), (d_bits, d_book)]);
+    let mx8 = down_c == Compute::Bf16 && !k2;
     let bm = prefill_bm(tree, down.rows, down.count, mx8);
-    let tune = PickedTune::of(&tree.knobs);
     let prep_blk = tune.prep_min_blocks().map(|v| v as u32);
     let pre_blk = tune.pre_min_blocks().map(|v| v as u32);
 
