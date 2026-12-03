@@ -17,11 +17,9 @@ fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
     Tensor::f32(shape, data)
 }
 
-#[test]
-fn rms_gather_mix_matches() {
-    let (rows, topk, experts, width) = (4usize, 4usize, 8usize, 64usize);
+fn check_rms_mix(rows: usize, topk: usize, experts: usize, width: usize, want_steps: &[&str]) {
     let m = Model::new(vec![
-        Dim::bounded(Rows, 8),
+        Dim::bounded(Rows, rows.max(8) as u64),
         Dim::fixed(TopK, topk as u64),
         Dim::fixed(Experts, experts as u64),
         Dim::fixed(Hidden, width as u64),
@@ -46,7 +44,7 @@ fn rms_gather_mix_matches() {
     let out = x.rms(1e-6).mul(&tbl.gather(&ids)).mix(1, &w);
     let g = m.finish([(Role::Logits, &out)]);
 
-    let mut noise = Noise(41);
+    let mut noise = Noise(41 + rows as u64 + width as u64);
     let x_t = draw(vec![rows, topk, width], &mut noise);
     let id_t = Tensor::u32(
         vec![rows, topk],
@@ -69,13 +67,14 @@ fn rms_gather_mix_matches() {
             let dev = Device::guess(&settings).pinned(Pins::all(form));
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
             if dev.platform.limits.lanes >= 4 {
-                assert!(
-                    plan.steps
-                        .iter()
-                        .any(|s| s.kernel.name() == "rms_gather_mix"),
-                    "expected rms_gather_mix on {:?}",
-                    dev.platform.backend
-                );
+                let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                for &want_step in want_steps {
+                    assert!(
+                        names.contains(&want_step),
+                        "expected {want_step} on {:?}, got {names:?}",
+                        dev.platform.backend
+                    );
+                }
             }
             let mut exe = open(plan, &settings).unwrap();
             let got = exe
@@ -83,10 +82,21 @@ fn rms_gather_mix_matches() {
                 .unwrap();
             assert!(
                 max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap()) < tol,
-                "form={} backend={:?}",
+                "rows={rows} width={width} form={} backend={:?}",
                 form.name(),
                 dev.platform.backend
             );
         }
     }
+}
+
+#[test]
+fn rms_gather_mix_matches() {
+    check_rms_mix(4, 4, 8, 64, &["rms_gather_mix"]);
+}
+
+#[test]
+fn rms_scale_mix_small() {
+    check_rms_mix(1, 8, 16, 64, &["rms_mix_scales", "rms_scale_mix"]);
+    check_rms_mix(2, 8, 16, 8192, &["rms_mix_scales", "rms_scale_mix"]);
 }

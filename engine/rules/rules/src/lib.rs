@@ -19,3 +19,4 @@ use tessera_rocm_linear as _;
 mod hc;
 mod resid_gate;
 mod rms_gather_mix;
+mod rms_scale_mix;

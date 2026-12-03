@@ -334,7 +334,7 @@ fn rgm_load(k: &RmsGatherMix, _: usize) -> Option<Load> {
     })
 }
 
-fn is_plain_float(form: &dyn Stored) -> bool {
+pub(super) fn is_plain_float(form: &dyn Stored) -> bool {
     matches!(form.name(), "f32" | "bf16" | "f16")
 }
 
@@ -396,6 +396,23 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.elements(w) != outer * count || tree.elements(at) != outer * inner {
         return None;
     }
+    let target = tessera_lower::module::Target {
+        rows: outer as u64,
+        chip: &tree.chip,
+    };
+    let tune = Tune::at(&tree.knobs, target);
+    if outer < tune.min_rows(|| count) {
+        return super::rms_scale_mix::propose_small(
+            tree,
+            at,
+            [mul.args[0], mul.args[1]],
+            shape,
+            outer,
+            count,
+            inner,
+            w,
+        );
+    }
     let (x, eps, table, ids, table_rows) = match_pair(tree, mul.args[0], mul.args[1], shape)?;
     if table_rows == 0
         || tree.elements(table) != table_rows * inner
@@ -410,14 +427,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let (x_form, t_form, w_form) = (plain(xf), plain(tf), plain(wf));
     let o_form = writable(node.form);
-    let target = tessera_lower::module::Target {
-        rows: outer as u64,
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
-    if outer < tune.min_rows(|| count) {
-        return None;
-    }
     let max_warps = (1024 / tree.lanes).clamp(1, 32);
     let default_warps = if inner >= 4096 && tree.lanes <= 32 {
         16
