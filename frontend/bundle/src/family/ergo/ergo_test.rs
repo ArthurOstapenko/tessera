@@ -1,8 +1,9 @@
-use super::{ErgoOffer, parse_config, rules};
+use super::{ErgoOffer, host_embed, parse_config, rules};
 use crate::family::mla::has_rotated_experts;
 use crate::names::resolve;
 use std::collections::HashMap;
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
+use tessera_engine::PleStore;
 use tessera_engine::ergo::{Config, program, program_rotated, stepper, stepper_rotated};
 use tessera_engine::storage::Form;
 use tessera_engine::trellis::{self, Codebook};
@@ -261,4 +262,30 @@ fn offer_resolves_and_transforms() {
             assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
         }
     }
+}
+
+#[test]
+fn host_embed_table() {
+    let dir = tessera_testkit::scratch(&format!("{}-ergo-ple", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let vals: Vec<f32> = (0..32).map(|i| i as f32 * 0.25).collect();
+    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let hdr = format!(
+        r#"{{"tok_embeddings.weight":{{"dtype":"F32","shape":[4,8],"data_offsets":[0,{}]}}}}"#,
+        bytes.len()
+    );
+    let mut raw = (hdr.len() as u64).to_le_bytes().to_vec();
+    raw.extend_from_slice(hdr.as_bytes());
+    raw.extend_from_slice(&bytes);
+    std::fs::write(dir.join("model.safetensors"), raw).unwrap();
+    let mut c = Config::ergo_small();
+    (c.stack.vocab, c.stack.hidden) = (4, 8);
+    let ple = host_embed(&dir, None, &[], &c).unwrap().unwrap();
+    let mut store = PleStore::open(ple).unwrap();
+    let row = store.fill_tokens(&[2], 1).unwrap();
+    assert_eq!(row.floats().unwrap(), &vals[16..24]);
+    c.tied = true;
+    assert!(host_embed(&dir, None, &[], &c).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -84,6 +84,11 @@ pub const FEW: u64 = 4096;
 
 /// A sparse step entry's rows, and each row's candidate ids.
 pub fn sparse_ports(m: &Model) -> [Tensor; 4] {
+    sparse_ports_with(m, None).0
+}
+
+/// Sparse step rows, candidates, and optional extra port.
+pub fn sparse_ports_with(m: &Model, extra: Option<Port>) -> ([Tensor; 4], Option<Tensor>) {
     let port = |role, ty| Port { role, ty };
     let row = |role| port(role, TensorType::new([Rows], DType::U32));
     let [t, p, s] = [Role::Tokens, Role::Positions, Role::Slots].map(row);
@@ -91,7 +96,13 @@ pub fn sparse_ports(m: &Model) -> [Tensor; 4] {
         Role::Candidates,
         TensorType::new([Rows, Candidates], DType::U32),
     );
-    m.entry(EntryKind::Step, [t, p, s, ids])
+    match extra {
+        Some(e) => {
+            let [t, p, s, ids, e] = m.entry(EntryKind::Step, [t, p, s, ids, e]);
+            ([t, p, s, ids], Some(e))
+        }
+        None => (m.entry(EntryKind::Step, [t, p, s, ids]), None),
+    }
 }
 
 /// Each row's likeliest allowed token, logits and optional taps.

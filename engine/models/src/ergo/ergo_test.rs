@@ -1,10 +1,13 @@
 //! Coded Ergo experts match their Hadamard-folded plain weights.
 
-use super::{Config, program, program_rotated, stepper_rotated};
+use super::{
+    Config, program, program_rotated, stepper_host_embed, stepper_rotated,
+    stepper_rotated_host_embed,
+};
 use std::collections::BTreeMap;
 use tessera_interp::{Tensor, run};
 use tessera_testkit::{Noise, cosine_f32, weights_with};
-use tessera_trace::PathSeg;
+use tessera_trace::{PathSeg, Role};
 
 fn fwht128(v: &mut [f32]) {
     let mut step = 1;
@@ -34,11 +37,8 @@ fn fold_set(w: &[f32], n: usize, su: &[f32], sv: &[f32], signs: [Option<&[f32]>;
                 row[i] *= a[i] * signs[0].map_or(1.0, |s| s[i]);
             }
         }
-        let mut col = [0.0f32; 128];
         for c in 0..128 {
-            for r in 0..128 {
-                col[r] = m[r * 128 + c];
-            }
+            let mut col: [f32; 128] = std::array::from_fn(|r| m[r * 128 + c]);
             fwht128(&mut col);
             for r in 0..128 {
                 m[r * 128 + c] = col[r] * b[r] * signs[1].map_or(1.0, |s| s[r]);
@@ -56,6 +56,17 @@ fn rotated_matches_plain() {
     (c.dense_ffn, c.shared_ffn, c.experts) = (128, 128, 4);
     let (turned, plain) = (program_rotated(&c), program(&c));
     assert_eq!(stepper_rotated(&c).weights.len(), turned.weights.len());
+    for (g, w) in [
+        (stepper_host_embed(&c), &plain),
+        (stepper_rotated_host_embed(&c), &turned),
+    ] {
+        assert!(
+            g.entries
+                .iter()
+                .all(|e| e.inputs.iter().any(|p| p.role == Role::Ple))
+        );
+        assert_eq!(g.weights.len() + 1, w.weights.len());
+    }
     let mut noise = Noise(7);
     let tensors = weights_with(&turned, &mut noise, |w| match PathSeg::dotted(&w.path) {
         p if p.ends_with("_su") || p.ends_with("_sv") => (1.0, 0.1),
@@ -72,29 +83,22 @@ fn rotated_matches_plain() {
     let mut folded = Vec::with_capacity(plain.weights.len());
     for w in &plain.weights {
         let p = PathSeg::dotted(&w.path);
-        let mapped = if let Some(m) = p.strip_suffix(".up").filter(|m| m.starts_with("moe.")) {
-            Some((
-                format!("{m}.up_su"),
-                format!("{m}.up_sv"),
-                [Some(f(&format!("{m}.signs_in"))), None],
-            ))
-        } else {
-            p.strip_suffix(".down")
-                .filter(|m| m.starts_with("moe."))
-                .map(|m| {
-                    (
-                        format!("{m}.down_su"),
-                        format!("{m}.down_sv"),
-                        [None, Some(f(&format!("{m}.signs_out")))],
-                    )
-                })
+        let spec = match p.rsplit_once('.') {
+            Some((m, "up")) if m.starts_with("moe.") => Some((m, "up", "in", 0)),
+            Some((m, "down")) if m.starts_with("moe.") => Some((m, "down", "out", 1)),
+            _ => None,
         };
-        if let Some((su, sv, signs)) = mapped {
-            let vals = fold_set(f(&p), 4, f(&su), f(&sv), signs);
-            folded.push(Tensor::f32(vec![4, 128, 128], vals));
-        } else {
-            folded.push(sides[&p].clone());
-        }
+        let t = match spec {
+            Some((m, k, s, i)) => {
+                let mut signs = [None, None];
+                signs[i] = Some(f(&format!("{m}.signs_{s}")));
+                let su = f(&format!("{m}.{k}_su"));
+                let sv = f(&format!("{m}.{k}_sv"));
+                Tensor::f32(vec![4, 128, 128], fold_set(f(&p), 4, su, sv, signs))
+            }
+            None => sides[&p].clone(),
+        };
+        folded.push(t);
     }
     let tw: Vec<_> = turned
         .weights

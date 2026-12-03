@@ -12,8 +12,11 @@ use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
-use tessera_engine::Filed;
-use tessera_engine::ergo::{Config, program, program_rotated, stepper, stepper_rotated};
+use tessera_engine::ergo::{
+    Config, program, program_rotated, stepper, stepper_host_embed, stepper_rotated,
+    stepper_rotated_host_embed,
+};
+use tessera_engine::{Filed, PleConfig};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Read<T> = std::result::Result<T, CpError>;
@@ -24,6 +27,7 @@ arch!(
     step: step,
     forward: forward,
     part: part,
+    ple: ple,
 );
 
 fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
@@ -35,6 +39,26 @@ fn open(dir: &Path, manifest: Option<&str>, c: &Config) -> Result<Box<dyn Offer>
     Ok(Box::new(ErgoOffer::new(inner, c)))
 }
 
+const EMBED_STEMS: [&str; 2] = ["tok_embeddings", "model.embed_tokens"];
+
+pub(crate) fn host_embed(
+    dir: &Path,
+    manifest: Option<&str>,
+    user: &[Rule],
+    cfg: &Config,
+) -> Result<Option<PleConfig>> {
+    if cfg.tied {
+        return Ok(None);
+    }
+    let want = [cfg.stack.vocab as usize, cfg.stack.hidden as usize];
+    crate::family::qwen35::host_embed_named(dir, manifest, user, &EMBED_STEMS, Some(want))
+}
+
+fn ple(ask: &Ask, _: &crate::Weights) -> Result<Option<PleConfig>> {
+    let cfg = parse_config(ask.json, ask.sizes)?;
+    host_embed(ask.dir, ask.manifest, ask.user, &cfg)
+}
+
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let cfg = parse_config(ask.json, ask.sizes)?;
     let offer = open(ask.dir, ask.manifest, &cfg)?;
@@ -42,7 +66,16 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let hf = uses_hf_names(&slices);
     let mlp_shared = mlp_shared_layers(&slices, hf);
     let make = |c: &Config, rotated: bool| rules_with(c, rotated, hf, &mlp_shared);
-    let traces = [program, stepper, program_rotated, stepper_rotated];
+    let hosted = is_step && host_embed(ask.dir, ask.manifest, ask.user, &cfg)?.is_some();
+    let traces = match hosted {
+        true => [
+            program,
+            stepper_host_embed,
+            program_rotated,
+            stepper_rotated_host_embed,
+        ],
+        false => [program, stepper, program_rotated, stepper_rotated],
+    };
     streamed(offer, ask, is_step, cfg, |c| &mut c.stack, make, traces)
 }
 

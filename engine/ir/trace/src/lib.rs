@@ -10,7 +10,10 @@ mod tensor;
 mod weights;
 
 pub use model::{Kept, Model};
-pub use ports::{FEW, listed, mask_port, pick, sparse_ports, step_ports, step_ports_with, tokens};
+pub use ports::{
+    FEW, listed, mask_port, pick, sparse_ports, sparse_ports_with, step_ports, step_ports_with,
+    tokens,
+};
 pub use tensor::Tensor;
 pub use tessera_graph::{
     Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, EntryKind, Graph, GroupIndex, Mask,
