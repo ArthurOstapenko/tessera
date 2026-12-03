@@ -40,6 +40,7 @@ fn grid_reaches_rules() {
         "listed_split",
         "qsa",
         "resid_gate",
+        "rms_gather_mix",
         "stacked_fused",
     ];
     let mut missed = Vec::new();
