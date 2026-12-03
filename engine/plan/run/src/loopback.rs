@@ -7,7 +7,7 @@ use tessera_engine_comm::{gathered, gathered_rows, summed};
 use tessera_engine_settings::Settings;
 use tessera_lower::kernels::{AllGather, GatherRows, ReduceScatter};
 use tessera_lower::{Plan, Weight};
-use tessera_mem::{Tensor, View};
+use tessera_mem::{DType, Tensor, View};
 
 /// One runner per rank. Sums run in rank order.
 pub struct Loopback {
@@ -69,6 +69,15 @@ impl Loopback {
         if sums.iter().any(|s| s.len() != sums[0].len()) {
             return Err(Error::RankOrder);
         }
+        for (at, &first_idx) in sums[0].iter().enumerate() {
+            let first = &self.ranks[0].plan().steps[first_idx];
+            for (rank, rank_sums) in self.ranks.iter().zip(&sums).skip(1) {
+                let step = &rank.plan().steps[rank_sums[at]];
+                if step.kernel.name() != first.kernel.name() || step.covers != first.covers {
+                    return Err(Error::RankOrder);
+                }
+            }
+        }
         let mut from = vec![0; self.ranks.len()];
         for at in 0..=sums[0].len() {
             for (r, rank) in self.ranks.iter_mut().enumerate() {
@@ -88,39 +97,93 @@ impl Loopback {
             let first = step(0);
             match first.kernel.name() {
                 AllGather::NAME => {
+                    let rows = first.kernel.sizes()[0];
+                    let dtype = parts[0].dtype();
+                    let elem = dtype.bytes();
+                    let unit = rows.checked_mul(elem).filter(|&u| u > 0);
+                    let want = first.write.len.checked_mul(elem);
                     let bytes: Vec<&[u8]> = parts.iter().map(Tensor::bytes).collect();
-                    let joined = gathered(&bytes, first.kernel.sizes()[0]);
-                    let whole =
-                        Tensor::from_bytes(vec![first.write.len], parts[0].dtype(), &joined);
+                    let total: usize = bytes.iter().map(|b| b.len()).sum();
+                    let same_shape = (0..self.ranks.len()).all(|r| {
+                        let s = step(r);
+                        s.kernel.sizes()[0] == rows
+                            && s.write.len == first.write.len
+                            && parts[r].dtype() == dtype
+                    });
+                    if !same_shape
+                        || unit.is_none_or(|u| bytes.iter().any(|b| !b.len().is_multiple_of(u)))
+                        || want != Some(total)
+                    {
+                        return Err(Error::RankOrder);
+                    }
+                    let joined = gathered(&bytes, rows);
+                    let whole = Tensor::from_bytes(vec![first.write.len], dtype, &joined);
                     for (r, rank) in self.ranks.iter_mut().enumerate() {
                         let write = rank.plan().steps[sums[r][at]].write;
                         rank.write(write, whole.view())?;
                     }
                 }
                 GatherRows::NAME => {
+                    let dtype = parts[0].dtype();
+                    let elem = dtype.bytes();
+                    let want = first.write.len.checked_mul(elem);
                     let bytes: Vec<&[u8]> = parts.iter().map(Tensor::bytes).collect();
+                    let total: usize = bytes.iter().map(|b| b.len()).sum();
+                    let same_out = (0..self.ranks.len())
+                        .all(|r| step(r).write.len == first.write.len && parts[r].dtype() == dtype);
+                    if !same_out
+                        || elem == 0
+                        || want != Some(total)
+                        || bytes.iter().any(|b| !b.len().is_multiple_of(elem))
+                    {
+                        return Err(Error::RankOrder);
+                    }
                     let joined = gathered_rows(&bytes);
-                    let whole =
-                        Tensor::from_bytes(vec![first.write.len], parts[0].dtype(), &joined);
+                    let whole = Tensor::from_bytes(vec![first.write.len], dtype, &joined);
                     for (r, rank) in self.ranks.iter_mut().enumerate() {
                         let write = rank.plan().steps[sums[r][at]].write;
                         rank.write(write, whole.view())?;
                     }
                 }
                 ReduceScatter::NAME => {
+                    let expected = parts[0].bytes().len();
+                    if !expected.is_multiple_of(4)
+                        || parts
+                            .iter()
+                            .any(|p| p.dtype() != DType::F32 || p.bytes().len() != expected)
+                    {
+                        return Err(Error::RankOrder);
+                    }
+                    let input_len = expected / 4;
+                    let mut spans = Vec::with_capacity(self.ranks.len());
+                    for r in 0..self.ranks.len() {
+                        let s = step(r);
+                        let start = s.kernel.sizes()[0];
+                        let end = start.checked_add(s.write.len).ok_or(Error::RankOrder)?;
+                        if end > input_len {
+                            return Err(Error::RankOrder);
+                        }
+                        spans.push(start..end);
+                    }
                     let wire = crate::rank::wire(first);
                     let floats = parts.iter().map(|p| p.floats().expect("floats"));
                     let sum = summed(floats, |x| wire.round(x));
                     for (r, rank) in self.ranks.iter_mut().enumerate() {
-                        let step = &rank.plan().steps[sums[r][at]];
-                        let start = step.kernel.sizes()[0];
-                        let write = step.write;
-                        let part =
-                            Tensor::f32(vec![write.len], sum[start..start + write.len].to_vec());
+                        let write = rank.plan().steps[sums[r][at]].write;
+                        let part = Tensor::f32(vec![write.len], sum[spans[r].clone()].to_vec());
                         rank.write(write, part.view())?;
                     }
                 }
                 _ => {
+                    let expected = parts[0].bytes().len();
+                    if !expected.is_multiple_of(4)
+                        || parts
+                            .iter()
+                            .any(|p| p.dtype() != DType::F32 || p.bytes().len() != expected)
+                        || (0..self.ranks.len()).any(|r| step(r).write.len != expected / 4)
+                    {
+                        return Err(Error::RankOrder);
+                    }
                     let wire = crate::rank::wire(first);
                     let floats = parts.iter().map(|p| p.floats().expect("floats"));
                     let sum = summed(floats, |x| wire.round(x));

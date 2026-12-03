@@ -458,7 +458,8 @@ impl<T: Transport> Rank<T> {
             GatherRows::NAME => self.gather_rows(step),
             ReduceScatter::NAME => {
                 let start = step.kernel.sizes()[0];
-                self.exchange_sum(step, "reduce_scatter", Some(start..start + step.write.len))
+                let end = start.checked_add(step.write.len).ok_or(Error::RankOrder)?;
+                self.exchange_sum(step, "reduce_scatter", Some(start..end))
             }
             _ => self.exchange_sum(step, "all_reduce", None),
         }
@@ -482,10 +483,16 @@ impl<T: Transport> Rank<T> {
         let parts = self.transport.exchange(part.bytes())?;
         at = self.lap(&format!("{tag}: transfer"), at);
         let elem = dtype.bytes();
+        let expected = part.bytes().len();
+        if elem == 0 || !expected.is_multiple_of(elem) || parts.iter().any(|p| p.len() != expected)
+        {
+            return Err(Error::RankOrder);
+        }
+        let count = expected / elem;
         let parts: Vec<Vec<f32>> = parts
             .iter()
             .map(|p| {
-                Tensor::from_bytes(vec![p.len() / elem], dtype, p)
+                Tensor::from_bytes(vec![count], dtype, p)
                     .view()
                     .to_f32()
                     .expect("floats")
@@ -494,8 +501,18 @@ impl<T: Transport> Rank<T> {
         let wire = wire(step);
         let iter = parts.iter().map(Vec::as_slice);
         let sum = match slice {
-            Some(range) => summed_slice(iter, range, |x| wire.round(x)),
-            None => summed(iter, |x| wire.round(x)),
+            Some(range) => {
+                if range.end > count || range.len() != step.write.len {
+                    return Err(Error::RankOrder);
+                }
+                summed_slice(iter, range, |x| wire.round(x))
+            }
+            None => {
+                if count != step.write.len {
+                    return Err(Error::RankOrder);
+                }
+                summed(iter, |x| wire.round(x))
+            }
         };
         let sum = match step.write.form.name() {
             "bf16" => {
@@ -519,10 +536,21 @@ impl<T: Transport> Rank<T> {
         let part = self.runner.run().read(step.reads[0])?;
         let parts = self.transport.exchange(part.bytes())?;
         let rows = step.kernel.sizes()[0];
-        let whole = Tensor::from_bytes(vec![step.write.len], part.dtype(), &gathered(&parts, rows));
-        self.runner.run_mut().write(step.write, whole.view())?;
-        self.lap("all_gather", start);
-        Ok(())
+        let elem = part.dtype().bytes();
+        let unit = rows.checked_mul(elem).filter(|&u| u > 0);
+        let want = step.write.len.checked_mul(elem);
+        let total: usize = parts.iter().map(Vec::len).sum();
+        if let (Some(unit), Some(want)) = (unit, want)
+            && total == want
+            && parts.iter().all(|p| p.len().is_multiple_of(unit))
+        {
+            let whole =
+                Tensor::from_bytes(vec![step.write.len], part.dtype(), &gathered(&parts, rows));
+            self.runner.run_mut().write(step.write, whole.view())?;
+            self.lap("all_gather", start);
+            return Ok(());
+        }
+        Err(Error::RankOrder)
     }
 
     /// A host gather joining contiguous owned rows.
@@ -530,10 +558,17 @@ impl<T: Transport> Rank<T> {
         let start = Instant::now();
         let part = self.runner.run().read(step.reads[0])?;
         let parts = self.transport.exchange(part.bytes())?;
-        let whole = Tensor::from_bytes(vec![step.write.len], part.dtype(), &gathered_rows(&parts));
-        self.runner.run_mut().write(step.write, whole.view())?;
-        self.lap("gather_rows", start);
-        Ok(())
+        let elem = part.dtype().bytes();
+        let want = step.write.len.checked_mul(elem);
+        let total: usize = parts.iter().map(Vec::len).sum();
+        if elem > 0 && want == Some(total) && parts.iter().all(|p| p.len().is_multiple_of(elem)) {
+            let whole =
+                Tensor::from_bytes(vec![step.write.len], part.dtype(), &gathered_rows(&parts));
+            self.runner.run_mut().write(step.write, whole.view())?;
+            self.lap("gather_rows", start);
+            return Ok(());
+        }
+        Err(Error::RankOrder)
     }
 
     /// Notes the seconds since `from` as `name`. Returns now.

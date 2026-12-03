@@ -31,11 +31,8 @@ impl<'a> Lives<'a> {
     fn written(&self, i: usize) -> isize {
         let op = &self.s.ops[i];
         let count = |v: Val| {
-            if self.temp(v) {
-                self.s.values[v.0 as usize].len as isize
-            } else {
-                0
-            }
+            let n = self.s.values[v.0 as usize].len as isize;
+            if self.temp(v) { n } else { 0 }
         };
         count(op.write) + op.also.iter().copied().map(count).sum::<isize>()
     }
@@ -45,9 +42,8 @@ impl<'a> Lives<'a> {
         let op = &self.s.ops[i];
         let len = |v: Val| self.s.values[v.0 as usize].len as isize;
         let dies = |v: &Val| self.temp(*v) && self.readers[v.0 as usize] == 1;
-        let freed: isize = distinct(&op.reads).filter(dies).map(len).sum();
         // In place or not, a dying input frees its size.
-        self.written(i) - freed
+        self.written(i) - distinct(&op.reads).filter(dies).map(len).sum::<isize>()
     }
 
     fn run(&mut self, i: usize) {
@@ -72,40 +68,53 @@ pub fn schedule_waves(s: &Selected) -> Vec<usize> {
     order(s, true)
 }
 
+fn link(after: &mut [Vec<usize>], waiting: &mut [usize], from: usize, to: usize) {
+    if from != to && !after[from].contains(&to) {
+        after[from].push(to);
+        waiting[to] += 1;
+    }
+}
+
 fn order(s: &Selected, waves: bool) -> Vec<usize> {
     // Track RAW, WAR, and WAW edges for shared kept buffers.
     let mut last_writer = vec![None::<usize>; s.values.len()];
     let mut readers_since = vec![Vec::<usize>::new(); s.values.len()];
     let mut after: Vec<Vec<usize>> = vec![Vec::new(); s.ops.len()];
     let mut waiting = vec![0usize; s.ops.len()];
-    let mut link = |from: usize, to: usize| {
-        if from != to && !after[from].contains(&to) {
-            after[from].push(to);
-            waiting[to] += 1;
-        }
-    };
     for (i, op) in s.ops.iter().enumerate() {
         for v in distinct(&op.reads) {
             if let Some(w) = last_writer[v.0 as usize] {
-                link(w, i);
+                link(&mut after, &mut waiting, w, i);
             }
             readers_since[v.0 as usize].push(i);
         }
         for v in std::iter::once(op.write).chain(op.also.iter().copied()) {
             if let Some(prev_w) = last_writer[v.0 as usize] {
-                link(prev_w, i);
+                link(&mut after, &mut waiting, prev_w, i);
             }
             for prev_r in readers_since[v.0 as usize].drain(..) {
-                link(prev_r, i);
+                link(&mut after, &mut waiting, prev_r, i);
             }
             last_writer[v.0 as usize] = Some(i);
         }
     }
     let is_comm: Vec<bool> = s.ops.iter().map(|op| op.kernel.crosses()).collect();
+    // Order crossing ops canonically by depth and covered graph node.
+    let mut depth = vec![0u32; s.ops.len()];
+    for (u, next) in after.iter().enumerate() {
+        let d = depth[u] + u32::from(is_comm[u]);
+        for &v in next {
+            depth[v] = depth[v].max(d);
+        }
+    }
+    let mut comms: Vec<usize> = (0..s.ops.len()).filter(|&i| is_comm[i]).collect();
+    comms.sort_by_key(|&i| (depth[i], s.ops[i].covers.iter().copied().min(), i));
+    for w in comms.windows(2) {
+        link(&mut after, &mut waiting, w[0], w[1]);
+    }
     let mut comm_seq = vec![0u32; s.values.len()];
-    let mut next_seq = 0u32;
+    let (mut next_seq, mut cur_wave) = (0u32, 0u32);
     let mut min_wave = vec![0u32; s.ops.len()];
-    let mut cur_wave = 0u32;
     let mut ready: Vec<usize> = (0..s.ops.len()).filter(|i| waiting[*i] == 0).collect();
     let mut lives = Lives::new(s);
     let mut order = Vec::with_capacity(s.ops.len());
@@ -115,31 +124,17 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
             if is_comm[idx] {
                 return 0;
             }
-            let age = s.ops[idx]
-                .reads
-                .iter()
-                .map(|v| comm_seq[v.0 as usize])
-                .max()
-                .unwrap_or(0);
-            1 + age
+            let age = |v: &Val| comm_seq[v.0 as usize];
+            1 + s.ops[idx].reads.iter().map(age).max().unwrap_or(0)
         };
-        let wave_bucket = |idx: usize| -> u8 {
-            if !waves {
-                return 0;
-            }
-            // Drain active-wave ops before opening the next wave.
-            let w = min_wave[idx];
-            u8::from(w == 0 || w > cur_wave)
+        let wave = |i: usize| u8::from(waves && (min_wave[i] == 0 || min_wave[i] > cur_wave));
+        let key = |&at: &usize| {
+            let i = ready[at];
+            (tier(i), wave(i), lives.growth(i), i)
         };
-        let best = (0..ready.len())
-            .min_by_key(|at| {
-                let idx = ready[*at];
-                (tier(idx), wave_bucket(idx), lives.growth(idx), idx)
-            })
-            .expect("ready is not empty");
-        let next = ready.swap_remove(best);
-        if waves && min_wave[next] > cur_wave {
-            cur_wave = min_wave[next];
+        let next = ready.swap_remove((0..ready.len()).min_by_key(key).expect("ready"));
+        if waves {
+            cur_wave = cur_wave.max(min_wave[next]);
         }
         lives.run(next);
         if is_comm[next] {
@@ -180,8 +175,7 @@ pub fn peak(s: &Selected, order: &[usize]) -> usize {
     for &i in order {
         // The write exists before the reads are let go.
         let growth = lives.growth(i);
-        let written = lives.written(i);
-        most = most.max(live + written.max(growth));
+        most = most.max(live + lives.written(i).max(growth));
         live += growth;
         lives.run(i);
     }

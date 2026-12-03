@@ -170,6 +170,8 @@ fn stub(args: &Args, rounds: u32) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod eg2_test;
 #[cfg(test)]
+mod ergo_test;
+#[cfg(test)]
 mod mla_test;
 
 fn main() -> ExitCode {
