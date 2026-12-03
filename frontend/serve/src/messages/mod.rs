@@ -453,18 +453,21 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         Some(Think::Disabled) => Some(false),
         None => None,
     };
+    let (think, effort) = tessera_chat::choose_effort(think, None, model.default_effort.as_deref());
     let sampling = sampling(&input)?;
     let (msgs, images) = convert(input.system, input.messages)?;
     let options = RenderOptions {
         think,
         clear_thinking: None,
-        reasoning_effort: None,
+        reasoning_effort: effort,
         tools: &tools,
     };
-    let (rendered, order) = chat
+    let (mut rendered, order) = chat
         .render_multimodal(&msgs, &options)
         .map_err(|e| Fail::bad(e.to_string()))?;
     let images = crate::reorder_images(images, &order).map_err(Fail::bad)?;
+    let off = think == Some(false);
+    crate::skip_thinking(model, off, !tools.is_empty(), &mut rendered);
     let thinking = parser
         .as_ref()
         .is_some_and(|p| p.starts_thinking(&rendered));

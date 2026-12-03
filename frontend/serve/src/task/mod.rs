@@ -204,6 +204,7 @@ impl<'a> Load<'a> {
             info: self.info.clone(),
             tokens,
             chat: None,
+            default_effort: self.options.default_effort.clone(),
             generator: None,
             embed: None,
             image: None,

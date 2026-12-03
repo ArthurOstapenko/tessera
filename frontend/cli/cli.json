@@ -94,6 +94,10 @@
           "takes": true
         },
         {
+          "flag": "--default-reasoning-effort",
+          "takes": true
+        },
+        {
           "flag": "--task",
           "takes": true
         },

@@ -326,7 +326,9 @@ impl<'a> ResponseStream<'a> {
             keep = keep.max(t.open.hold(&self.buf));
         }
         if let Some(c) = &self.parser.content {
-            keep = keep.max(c.open.hold(&self.buf));
+            keep = keep
+                .max(c.open.hold(&self.buf))
+                .max(c.close.tail_hold(&self.buf));
         }
         if self.parse_tools
             && let Some(t) = &self.parser.tool_calls
@@ -483,6 +485,12 @@ impl<'a> ResponseStream<'a> {
             && let Some((at, skip)) = c.open.find(&self.buf)
         {
             pick(at, skip, Hit::Content);
+        }
+        // A framed content closer also ends bare text.
+        if let Some(c) = &self.parser.content
+            && let Some((at, len)) = c.close.find_for(&self.buf, eof)
+        {
+            pick(at, len, Hit::End);
         }
         if self.parse_tools
             && let Some(t) = &self.parser.tool_calls

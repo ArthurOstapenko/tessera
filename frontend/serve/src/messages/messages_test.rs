@@ -1,6 +1,6 @@
 use super::{System, Turn, convert};
 use crate::Slot;
-use crate::mocks::{MockGenerator, call, json, loaded, loaded_with};
+use crate::mocks::{MockGenerator, call, events, json, loaded, loaded_with};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
@@ -143,8 +143,7 @@ fn messages_stream_tool_deltas() {
     let mut deltas = 0usize;
     let mut started = false;
     let mut stopped = false;
-    for line in sse.lines().filter_map(|l| l.strip_prefix("data: ")) {
-        let v: Value = serde_json::from_str(line).unwrap();
+    for v in events(&sse) {
         match v["type"].as_str() {
             Some("content_block_start") if v["content_block"]["type"] == "tool_use" => {
                 assert_eq!(v["content_block"]["name"], "save");

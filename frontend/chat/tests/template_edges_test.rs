@@ -1,6 +1,7 @@
 use serde_json::json;
 use tessera_chat::{
-    FunctionCall, Message, RenderOptions, ResponseEvent, ResponseParser, Template, ToolCall,
+    Chat, FunctionCall, Message, RenderOptions, ResponseEvent, ResponseParser, Template, ToolCall,
+    choose_effort,
 };
 
 #[test]
@@ -344,4 +345,54 @@ fn ergo_response_template() {
         parser.call_prefix(Some("ping")).as_deref(),
         Some(r#"<ctrl3>{"name": "ping", "arguments": "#)
     );
+}
+
+const INKLING: &str = r#"{%- set eff = reasoning_effort if reasoning_effort is defined else 0.9 -%}
+{%- if eff is string and eff not in ["none", "low"] %}{{ raise_exception("bad effort") }}{% endif -%}
+Thinking effort level: {{ {"none": 0, "low": 0.2}[eff] if eff is string else eff }}
+{%- if false %}<|content_invoke_tool_json|>{% endif %}"#;
+
+#[test]
+fn thinking_off_by_effort() {
+    let t = Template::new(INKLING.into()).unwrap();
+    let level = |think, effort| t.render_with(&[], think, effort).unwrap();
+    assert_eq!(level(true, None), "Thinking effort level: 0.9");
+    assert_eq!(level(true, Some("0.5")), "Thinking effort level: 0.5");
+    assert_eq!(level(false, None), "Thinking effort level: 0");
+    assert_eq!(level(false, Some("low")), "Thinking effort level: 0");
+    let parser = ResponseParser::builtin(&t).unwrap().unwrap();
+    let off = parser.thinking_off(false).unwrap();
+    let reply = parser.parse(&format!("{off}Yes.<|end_message|>"), true, false);
+    assert_eq!(
+        (reply.content.as_str(), reply.reasoning.as_str()),
+        ("Yes.", "")
+    );
+    let reads = "{% if reasoning_effort == 'none' %}none\
+{% elif enable_thinking is false %}off{% endif %}";
+    let reads = Template::new(reads.into()).unwrap();
+    assert_eq!(reads.render(&[], false).unwrap(), "off");
+}
+
+#[test]
+fn effort_precedence() {
+    let cases = [
+        ((None, None, None), (None, None)),
+        ((None, None, Some("none")), (Some(false), Some("none"))),
+        ((None, Some("0"), None), (Some(false), Some("0"))),
+        ((None, Some("low"), Some("none")), (None, Some("low"))),
+        (
+            (Some(false), None, Some("high")),
+            (Some(false), Some("high")),
+        ),
+        ((Some(true), None, Some("none")), (Some(true), None)),
+        (
+            (Some(true), Some("none"), Some("low")),
+            (Some(true), Some("low")),
+        ),
+    ];
+    for ((think, effort, fallback), want) in cases {
+        assert_eq!(choose_effort(think, effort, fallback), want);
+    }
+    let chat = Chat::with_parser(Some(Template::new(INKLING.into()).unwrap()), None).unwrap();
+    assert!(chat.check_effort("0.5").is_ok() && chat.check_effort("bogus").is_err());
 }

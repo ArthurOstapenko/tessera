@@ -204,7 +204,7 @@ pub(super) fn front(
         Some(mode) => Steer::Unguided(mode),
         None => Steer::Guided(guides(load, engine, &target.tokenizer, &target.stop)?),
     };
-    let chat = chat(target.chat.as_ref())?;
+    let chat = chat(target.chat.as_ref(), load.options.default_effort.as_deref())?;
     let vision = open_vision(load.options, target.vision, settings)?;
     Ok(Generate {
         tokenizer: target.tokenizer,

@@ -1,30 +1,13 @@
 use super::{MemoryStore, ResponseStore, StoreError, StoredResponse, to_messages};
-use crate::http::{Body, Request};
-use crate::mocks::{MockChat, MockGenerator, MockTokens};
-use crate::{Model, Slot, route_with};
+use crate::mocks::{MockChat, MockGenerator, events, exchange, on_chat};
+use crate::{Slot, route_with};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::Info;
 
 fn make_slot(generator: &Arc<MockGenerator>, response: Option<ResponseParser>) -> Slot {
-    let slot: Slot = Arc::new(OnceLock::new());
-    let _ = slot.set(Model {
-        info: Info {
-            name: "m".into(),
-            context: 128,
-        },
-        tokens: Arc::new(MockTokens),
-        chat: Some(Arc::new(MockChat { response })),
-        generator: Some(generator.clone()),
-        embed: None,
-        image: None,
-        score: None,
-        strict: true,
-        asks: None,
-        tune: None,
-    });
-    slot
+    let chat = Arc::new(MockChat { response });
+    Arc::new(OnceLock::from(on_chat(chat, generator.clone())))
 }
 
 fn send(
@@ -34,18 +17,7 @@ fn send(
     path: &str,
     body: Option<Value>,
 ) -> (u16, String) {
-    let req = Request {
-        method: method.into(),
-        path: path.into(),
-        headers: Vec::new(),
-        body: body.map_or_else(Vec::new, |b| b.to_string().into_bytes()),
-    };
-    let resp = route_with(slot, store, &req);
-    let text = match resp.body {
-        Body::Full { bytes, .. } => String::from_utf8(bytes).unwrap(),
-        Body::Events(events) => events.iter().map(|e| format!("{e}\n\n")).collect(),
-    };
-    (resp.status, text)
+    exchange(method, path, body, |r| route_with(slot, store, r))
 }
 
 fn send_json(
@@ -233,12 +205,7 @@ fn responses_tools_and_stream() {
     assert_eq!(ss, 200);
     let mut args = String::new();
     let mut completed_id = String::new();
-    for (seq, line) in sse
-        .lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .enumerate()
-    {
-        let v: Value = serde_json::from_str(line).unwrap();
+    for (seq, v) in events(&sse).into_iter().enumerate() {
         assert_eq!(v["sequence_number"].as_u64(), Some(seq as u64));
         match v["type"].as_str() {
             Some("response.function_call_arguments.delta") => {

@@ -1,5 +1,4 @@
-use crate::http::{Body, Request};
-use crate::mocks::{MockChat, MockGenerator, MockTokens, call, json, loaded};
+use crate::mocks::{MockChat, MockGenerator, MockTokens, call, exchange, json, loaded, on_chat};
 use crate::ranks::Ranks;
 use crate::start::{Options, panic_message, spawn_worker, worker_name};
 use crate::task::{Load, ready_line};
@@ -17,33 +16,30 @@ fn models_call(
     path: &str,
     body: Option<Value>,
 ) -> (u16, Value) {
-    let request = Request {
-        method: if body.is_some() { "POST" } else { "GET" }.into(),
-        path: path.into(),
-        headers: Vec::new(),
-        body: body.map_or_else(Vec::new, |b| b.to_string().into_bytes()),
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let (status, text) = exchange(method, path, body, |r| models.route(open, r));
+    (status, serde_json::from_str(&text).unwrap())
+}
+
+/// Model `m` on `slot`, with `fault`.
+fn served(slot: Slot, fault: Fault) -> Models {
+    let rules = Rules {
+        budget: None,
+        learn: false,
+        quantum: 4.0,
     };
-    let response = models.route(open, &request);
-    let Body::Full { bytes, .. } = response.body else {
-        panic!("expected full body");
-    };
-    (response.status, serde_json::from_slice(&bytes).unwrap())
+    Models {
+        named: vec![("m".into(), slot)],
+        fault,
+        turns: Turns::new(rules),
+        responses: Arc::new(crate::responses::MemoryStore::default()),
+    }
 }
 
 #[test]
 fn health_boot_phases() {
     let (open, slot) = (Arc::new(Open::default()), Arc::new(OnceLock::new()));
-    let turns = Turns::new(Rules {
-        budget: None,
-        learn: false,
-        quantum: 4.0,
-    });
-    let models = Models {
-        named: vec![("m".into(), slot.clone())],
-        fault: Fault::default(),
-        turns: turns.clone(),
-        responses: Arc::new(crate::responses::MemoryStore::default()),
-    };
+    let models = served(slot.clone(), Fault::default());
     let outer = Progress::new(open.clone()).step("load m", Unit::Items, None);
     let warm = outer.progress().step("warm plans", Unit::Items, Some(2));
     warm.advance(1);
@@ -76,7 +72,7 @@ fn health_boot_phases() {
         name: "m".into(),
         context: 16,
     };
-    let load = Load::new(&options, info, &slot, outer, None, &turns);
+    let load = Load::new(&options, info, &slot, outer, None, &models.turns);
     load.fill(Arc::new(MockTokens), |_| {});
     assert!(open.steps().is_empty());
     assert_eq!(
@@ -108,23 +104,14 @@ impl Score for DeadGenerator {
 
 fn dead_slot(reject_enqueue: bool) -> Slot {
     let dead = Arc::new(DeadGenerator { reject_enqueue });
-    let slot: Slot = Arc::new(OnceLock::new());
-    let _ = slot.set(Model {
-        info: Info {
-            name: "m".into(),
-            context: 512,
-        },
-        tokens: Arc::new(MockTokens),
-        chat: Some(Arc::new(MockChat { response: None })),
-        generator: Some(dead.clone()),
-        embed: None,
-        image: None,
-        score: Some(dead),
+    let chat = Arc::new(MockChat { response: None });
+    let mut model = Model {
         strict: false,
-        asks: None,
-        tune: None,
-    });
-    slot
+        score: Some(dead.clone()),
+        ..on_chat(chat, dead)
+    };
+    model.info.context = 512;
+    Arc::new(OnceLock::from(model))
 }
 
 fn run_case(
@@ -169,19 +156,8 @@ fn worker_panic_reports() {
 
 #[test]
 fn models_fault_routes() {
-    let turns = Turns::new(Rules {
-        budget: None,
-        learn: false,
-        quantum: 0.0,
-    });
     let fault = Fault::default();
-    let empty: Slot = Arc::new(OnceLock::new());
-    let models = Models {
-        named: vec![("m".into(), empty)],
-        fault: fault.clone(),
-        turns: turns.clone(),
-        responses: Arc::new(crate::responses::MemoryStore::default()),
-    };
+    let models = served(Arc::new(OnceLock::new()), fault.clone());
     assert_eq!(models_call(&models, None, "/health", None).0, 503);
     assert_eq!(models_call(&models, None, "/v1/models", None).0, 503);
 
@@ -201,13 +177,10 @@ fn models_fault_routes() {
 
     // Post-load crash flips `/health` from 200 to 500.
     let crashed = Fault::default();
-    let slot = loaded(&Arc::new(MockGenerator::default()), false);
-    let live = Models {
-        named: vec![("m".into(), slot)],
-        fault: crashed.clone(),
-        turns,
-        responses: Arc::new(crate::responses::MemoryStore::default()),
-    };
+    let live = served(
+        loaded(&Arc::new(MockGenerator::default()), false),
+        crashed.clone(),
+    );
     assert_eq!(models_call(&live, None, "/health", None).0, 200);
     let _ = crashed.set(msg.into());
     let (status, body) = models_call(&live, None, "/health", None);

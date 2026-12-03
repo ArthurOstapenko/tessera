@@ -20,21 +20,34 @@ const GLM53_TEMPLATE: &str = concat!(
     "{%- if add_generation_prompt -%}<|assistant|>{{- '<think>' -}}{%- endif -%}"
 );
 
-/// GLM-5.3 chat template with multimodal sentinel fallback and built-in parser.
-pub(crate) struct Glm53Chat {
+/// Inkling-2's layout: the effort level, then each turn's text.
+const INKLING2_TEMPLATE: &str = r#"{%- set e = reasoning_effort if reasoning_effort is defined else 0.9 -%}
+{{ {"none": 0, "low": 0.2}[e] if e is string else e }}{% for m in messages %} {{ m.content }}{% endfor %}
+{%- if false %}<|content_invoke_tool_json|>{% endif %}"#;
+
+/// A template with its built-in parser and GLM image marks.
+pub(crate) struct TemplateChat {
     template: Template,
     response: ResponseParser,
 }
 
-impl Glm53Chat {
-    pub(crate) fn new() -> Self {
-        let template = Template::new(GLM53_TEMPLATE.into()).unwrap();
+impl TemplateChat {
+    fn new(source: &str) -> Self {
+        let template = Template::new(source.into()).unwrap();
         let response = ResponseParser::builtin(&template).unwrap().unwrap();
         Self { template, response }
     }
+
+    pub(crate) fn glm53() -> Self {
+        Self::new(GLM53_TEMPLATE)
+    }
+
+    pub(crate) fn inkling2() -> Self {
+        Self::new(INKLING2_TEMPLATE)
+    }
 }
 
-impl Chat for Glm53Chat {
+impl Chat for TemplateChat {
     fn render(&self, messages: &[Message], think: bool) -> Result<String, Error> {
         Ok(self.template.render(messages, think)?)
     }

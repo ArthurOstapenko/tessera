@@ -306,7 +306,7 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
     if has_tools && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(bad("this model does not support tool calling", "tools"));
     }
-    let (mut prompt, images, tools) = crate::render(model, c.messages, allow_tools)?;
+    let (mut prompt, images, tools) = crate::render(model, c.messages, allow_tools, &tool_choice)?;
     let mut thinking = parser.as_ref().is_some_and(|p| p.starts_thinking(&prompt));
     let (forced_prefix, guide_choice) = force_prefix(
         model,

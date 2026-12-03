@@ -2,6 +2,10 @@
   "defaults": {
     "role": "assistant"
   },
+  "thinking_off": [
+    "<|message_model|><|content_text|>",
+    "<|message_model|><|content_thinking|><|end_message|>"
+  ],
   "fields": {
     "reasoning_content": {
       "open_pattern": "(?:<\\|message_model\\|>[^<]*)?<\\|content_thinking\\|>",

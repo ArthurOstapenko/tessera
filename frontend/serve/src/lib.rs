@@ -45,6 +45,7 @@ use tessera_chat::RenderOptions;
 use tessera_engine::progress::{Event, Open, Unit};
 use tessera_engine::turns::Turns;
 pub use tessera_tasks::api::Model;
+use tessera_tasks::api::ToolChoice;
 use wire::{Detokenize, Messages, Refusal, Tokenize, bad, refuse};
 
 /// The model once it loads. Until then routes answer 503.
@@ -133,6 +134,7 @@ fn render(
     model: &Model,
     m: Messages,
     allow_tools: bool,
+    choice: &ToolChoice,
 ) -> Result<(String, Vec<Vec<u8>>, bool), Refusal> {
     let chat = model
         .chat
@@ -151,25 +153,33 @@ fn render(
             tools.push(tool.to_value()?);
         }
     }
-    let effort = m
-        .reasoning_effort
-        .as_deref()
-        .or(m.chat_template_kwargs.reasoning_effort.as_deref());
-    let think = m
-        .chat_template_kwargs
-        .enable_thinking
-        .or_else(|| (effort == Some("none")).then_some(false));
+    let kwargs = &m.chat_template_kwargs;
+    let effort = m.reasoning_effort.as_deref();
+    let effort = effort.or(kwargs.reasoning_effort.as_deref());
+    let switch = kwargs.enable_thinking.or(kwargs.thinking);
+    let (think, effort) =
+        tessera_chat::choose_effort(switch, effort, model.default_effort.as_deref());
     let options = RenderOptions {
         think,
-        clear_thinking: m.chat_template_kwargs.clear_thinking,
+        clear_thinking: kwargs.clear_thinking,
         reasoning_effort: effort,
         tools: &tools,
     };
-    let (prompt, order) = chat
+    let (mut prompt, order) = chat
         .render_multimodal(&messages, &options)
         .map_err(|e| bad(e.to_string(), "messages"))?;
     let images = reorder_images(images, &order).map_err(|e| bad(e, "messages"))?;
+    let off = think == Some(false) && *choice == ToolChoice::Auto;
+    skip_thinking(model, off, !tools.is_empty(), &mut prompt);
     Ok((prompt, images, !tools.is_empty()))
+}
+
+/// Ends `prompt` to skip thinking, when `off`.
+pub(crate) fn skip_thinking(model: &Model, off: bool, tools: bool, prompt: &mut String) {
+    let parser = model.chat.as_ref().and_then(|c| c.response());
+    if let Some(text) = parser.and_then(|p| p.thinking_off(tools)).filter(|_| off) {
+        prompt.push_str(text);
+    }
 }
 
 /// A JSON answer, or the refusal.
@@ -302,7 +312,7 @@ fn tokenize(slot: &Slot, body: &[u8]) -> Response {
     reply(slot, |m| {
         let text = match wire::parse(m, body)? {
             Tokenize::Prompt { prompt, .. } => prompt,
-            Tokenize::Chat { messages, .. } => render(m, messages, true)?.0,
+            Tokenize::Chat { messages, .. } => render(m, messages, true, &ToolChoice::Auto)?.0,
         };
         let tokens = m
             .tokens

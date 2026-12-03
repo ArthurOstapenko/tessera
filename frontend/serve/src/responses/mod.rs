@@ -107,7 +107,7 @@ struct ToolDef {
 
 #[derive(Deserialize)]
 struct ReasoningSpec {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "wire::effort")]
     effort: Option<String>,
     #[serde(default)]
     summary: Option<String>,
@@ -714,9 +714,9 @@ fn start(
         return Err(bad("this model does not support tool calling", "tools"));
     }
     let sampling = sampling(req.temperature, req.top_p, req.top_k, req.min_p, req.seed)?;
-    let effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
+    let asked = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
+    let (think, effort) = tessera_chat::choose_effort(None, asked, model.default_effort.as_deref());
     let summary = req.reasoning.as_ref().and_then(|r| r.summary.clone());
-    let think = (effort == Some("none")).then_some(false);
     let msgs = to_messages(req.instructions.as_deref(), &input_items)?;
     let options = RenderOptions {
         think,
@@ -727,6 +727,8 @@ fn start(
     let mut rendered = chat
         .render_options(&msgs, &options)
         .map_err(|e| bad(e.to_string(), "input"))?;
+    let off = think == Some(false) && tool_choice == ToolChoice::Auto;
+    crate::skip_thinking(model, off, !active_tools.is_empty(), &mut rendered);
     let mut thinking = parser
         .as_ref()
         .is_some_and(|p| p.starts_thinking(&rendered));

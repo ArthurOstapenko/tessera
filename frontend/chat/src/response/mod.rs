@@ -57,6 +57,7 @@ pub struct ResponseParser {
     tool_calls: Option<BlockSpec>,
     content_close: Closers,
     tool_prompt: Option<String>,
+    thinking_off: Option<[String; 2]>,
 }
 
 impl ResponseParser {
@@ -82,6 +83,12 @@ impl ResponseParser {
     /// Whether this parser defines a tool-call block.
     pub fn supports_tools(&self) -> bool {
         self.tool_calls.is_some()
+    }
+
+    /// Prompt end that skips thinking, by whether tools are offered.
+    pub fn thinking_off(&self, tools: bool) -> Option<&str> {
+        let [plain, tooled] = self.thinking_off.as_ref()?;
+        Some(if tools { tooled } else { plain })
     }
 
     /// `messages` with tool calls written into `content` as model text.

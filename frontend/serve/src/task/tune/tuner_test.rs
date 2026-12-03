@@ -2,7 +2,7 @@ use super::tuner::{
     Asked, Measure, Reload, Tuner, plain_entries, prepare, prompts, reopen, run, values,
 };
 use crate::Slot;
-use crate::mocks::{MockGenerator, MockTokens, json, tuned};
+use crate::mocks::{MockGenerator, MockTokens, json, loaded_as};
 use crate::task::intake::Waker;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -48,7 +48,10 @@ fn tuned_slot() -> (Slot, Arc<Tuner>) {
     let tuner = Tuner::new("m", &engine, &g, 4, &recipe, (Waker::Seat(asker), None));
     let tuner = Arc::new(tuner.slots(4));
     let generator = Arc::new(MockGenerator::default());
-    (tuned(&generator, tuner.clone()), tuner)
+    (
+        loaded_as(&generator, |m| m.tune = Some(tuner.clone())),
+        tuner,
+    )
 }
 
 /// The status and error text of a recipe with `shape`.

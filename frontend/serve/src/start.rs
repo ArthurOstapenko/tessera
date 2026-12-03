@@ -22,7 +22,7 @@ use tessera_tasks::api::Info;
 /// The flags for `Options::flag` and `Options::switch`.
 pub fn flags() -> String {
     let head = "[--host <addr>] [--port <n>] [--port-file <path>] [--max-model-len <tokens>] [--slots <n>] \
-[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--served-model-name <name>]";
+[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--served-model-name <name>] [--default-reasoning-effort <effort>]";
     let tail = "[--max-connections <n>] [--api-key <key>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
 [--priority <n>] [--swap-quantum <x>] [--also <model and its flags>]...";
     format!("{head} {} {tail}", task::usage())
@@ -56,6 +56,8 @@ pub struct Options {
     pub kv_keep: Option<tessera_engine::kv::Keep>,
     /// Conversations before `keep=system` stores a prefix.
     pub kv_system_after: Option<u32>,
+    /// The `--default-reasoning-effort` value.
+    pub default_effort: Option<String>,
     pub name: Option<String>,
     /// The `--task` value, one the registry lists.
     pub(crate) task: &'static str,
@@ -122,6 +124,7 @@ impl Default for Options {
             kv_stores: Vec::new(),
             kv_keep: None,
             kv_system_after: None,
+            default_effort: None,
             name: None,
             task: "generate",
             given: BTreeMap::new(),
@@ -263,6 +266,9 @@ impl Options {
                 self.config.set("config.json", LAYERS.name, n.into());
             }
             "--served-model-name" => self.name = Some(value),
+            "--default-reasoning-effort" => {
+                self.default_effort = Some((!value.is_empty()).then_some(value)?);
+            }
             "--priority" => self.priority = value.parse().ok()?,
             "--swap-quantum" => self.quantum = value.parse().ok().filter(|q| *q >= 0.0)?,
             "--task" => self.task = task::names().into_iter().find(|t| *t == value)?,

@@ -1,4 +1,4 @@
-use crate::mocks::{MockGenerator, call, json, loaded, loaded_with};
+use crate::mocks::{MockGenerator, call, events, json, loaded, loaded_with};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tessera_chat::ResponseParser;
@@ -37,15 +37,8 @@ fn chat_streamed() {
     });
     let (status, text) = call(&slot, "/v1/chat/completions", Some(body));
     assert_eq!(status, 200);
-    let data: Vec<&str> = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .collect();
-    assert_eq!(data.last(), Some(&"[DONE]"));
-    let chunks: Vec<Value> = data[..data.len() - 1]
-        .iter()
-        .map(|d| serde_json::from_str(d).unwrap())
-        .collect();
+    assert!(text.ends_with("data: [DONE]\n\n"));
+    let chunks = events(&text);
     let deltas: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["delta"]).collect();
     assert_eq!(
         deltas[..3],
@@ -158,29 +151,13 @@ fn chat_tool_calls() {
     assert!(
         sse.contains("\"finish_reason\":\"tool_calls\"") && sse.contains("\"reasoning_tokens\":1")
     );
-    let (mut args, mut chunks) = ([String::new(), String::new()], [0usize; 2]);
-    for line in sse
-        .lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .filter(|d| *d != "[DONE]")
-    {
-        let v: Value = serde_json::from_str(line).unwrap();
-        for item in v["choices"][0]["delta"]["tool_calls"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let i = item["index"].as_u64().unwrap() as usize;
-            if item["function"]["name"].is_null() {
-                args[i].push_str(item["function"]["arguments"].as_str().unwrap());
-                chunks[i] += 1;
-            }
-        }
-    }
-    assert!(
-        chunks[0] >= 2 && serde_json::from_str::<Value>(&args[0]).unwrap() == json!({"a": "ok"})
+    let (_, args) = streamed(&sse, 2);
+    let first: Value = serde_json::from_str(&args[0].0).unwrap();
+    assert!(args[0].1 >= 2 && first == json!({"a": "ok"}));
+    assert_eq!(
+        serde_json::from_str::<Value>(&args[1].0).unwrap(),
+        json!({})
     );
-    assert_eq!(serde_json::from_str::<Value>(&args[1]).unwrap(), json!({}));
     body["parallel_tool_calls"] = json!(false);
     let (s2, sse2) = call(&slot, "/v1/chat/completions", Some(body));
     assert_eq!(s2, 200);
@@ -231,27 +208,12 @@ fn custom_slot(
     generator: Arc<dyn tessera_tasks::api::Generator>,
     parser: ResponseParser,
 ) -> crate::Slot {
-    let slot: crate::Slot = Arc::new(std::sync::OnceLock::new());
-    slot.set(crate::Model {
-        info: tessera_tasks::api::Info {
-            name: "m".into(),
-            context: 256,
-        },
-        tokens: Arc::new(crate::mocks::MockTokens),
-        chat: Some(Arc::new(crate::mocks::MockChat {
-            response: Some(parser),
-        })),
-        generator: Some(generator),
-        score: None,
-        strict: true,
-        asks: None,
-        tune: None,
-        image: None,
-        embed: None,
-    })
-    .ok()
-    .unwrap();
-    slot
+    let chat = Arc::new(crate::mocks::MockChat {
+        response: Some(parser),
+    });
+    Arc::new(std::sync::OnceLock::from(crate::mocks::on_chat(
+        chat, generator,
+    )))
 }
 
 fn unguided_slot(text: &'static str, parser: ResponseParser) -> crate::Slot {
@@ -364,12 +326,7 @@ fn check_slot_think(slot: &crate::Slot, want_reason: &str, want_content: &str, w
     assert_eq!(s_status, 200);
     let mut content = String::new();
     let mut reasoning = String::new();
-    for line in sse
-        .lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .filter(|d| *d != "[DONE]")
-    {
-        let v: Value = serde_json::from_str(line).unwrap();
+    for v in events(&sse) {
         if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
             content.push_str(c);
         }
@@ -510,32 +467,31 @@ fn check_xml_tool_case(
     body["stream"] = json!(true);
     let (s_status, sse) = call(&slot, "/v1/chat/completions", Some(body));
     assert_eq!(s_status, 200);
-    let mut args = vec![String::new(); want_args.len()];
-    let mut content = String::new();
-    for line in sse
-        .lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .filter(|d| *d != "[DONE]")
-    {
-        let v: Value = serde_json::from_str(line).unwrap();
-        if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
-            content.push_str(c);
-        }
-        for item in v["choices"][0]["delta"]["tool_calls"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let i = item["index"].as_u64().unwrap() as usize;
-            if let Some(a) = item["function"]["arguments"].as_str() {
-                args[i].push_str(a);
-            }
-        }
-    }
-    for (raw, want) in args.iter().zip(want_args) {
+    let (content, args) = streamed(&sse, want_args.len());
+    for ((raw, _), want) in args.iter().zip(want_args) {
         assert_eq!(&serde_json::from_str::<Value>(raw).unwrap(), want);
     }
     assert_eq!(content, want_content);
+}
+
+/// Streamed text, and each call's arguments and chunk count.
+fn streamed(sse: &str, calls: usize) -> (String, Vec<(String, usize)>) {
+    let mut content = String::new();
+    let mut args = vec![(String::new(), 0); calls];
+    for v in events(sse) {
+        let delta = &v["choices"][0]["delta"];
+        if let Some(c) = delta["content"].as_str() {
+            content.push_str(c);
+        }
+        for item in delta["tool_calls"].as_array().into_iter().flatten() {
+            let i = item["index"].as_u64().unwrap() as usize;
+            if let Some(a) = item["function"]["arguments"].as_str() {
+                args[i].0.push_str(a);
+                args[i].1 += usize::from(item["function"]["name"].is_null());
+            }
+        }
+    }
+    (content, args)
 }
 
 fn check_lookahead_tools() {

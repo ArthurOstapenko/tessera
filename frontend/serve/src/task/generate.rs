@@ -519,11 +519,17 @@ pub(super) fn check_lowering(
 }
 
 /// The chat template and reply parser `config` declares.
-pub(super) fn chat(config: Option<&ChatConfig>) -> Result<Chat, String> {
-    match config {
-        Some(c) => Chat::from_config(&c.dir, &c.text).map_err(|e| e.to_string()),
-        None => Ok(Chat::default()),
+pub(super) fn chat(config: Option<&ChatConfig>, effort: Option<&str>) -> Result<Chat, String> {
+    let chat = match config {
+        Some(c) => Chat::from_config(&c.dir, &c.text).map_err(|e| e.to_string())?,
+        None => Chat::default(),
+    };
+    if let Some(effort) = effort {
+        let bad = format!("--default-reasoning-effort {effort}");
+        chat.check_effort(effort)
+            .map_err(|e| format!("{bad}: {e}"))?;
     }
+    Ok(chat)
 }
 
 /// Guides under `--guided`, sized by the engine's mask port.
@@ -803,7 +809,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         load.ready();
         return follow(&mut source, engine);
     }
-    let chat = chat(loaded.chat.as_ref())?;
+    let chat = chat(loaded.chat.as_ref(), o.default_effort.as_deref())?;
     let vision = open_vision(o, loaded.vision, &settings)?;
     let generate = Generate {
         steer: Steer::Guided(guides(load, &engine, &loaded.tokenizer, &loaded.stop)?),

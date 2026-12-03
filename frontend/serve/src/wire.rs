@@ -569,10 +569,23 @@ impl ToolChoice {
     }
 }
 
+/// An effort as text. Numbers keep their JSON form.
+pub(crate) fn effort<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(_) => Err(de::Error::custom("reasoning effort is a name or a number")),
+    }
+}
+
 #[derive(Deserialize, Default)]
 pub(crate) struct Kwargs {
     pub(crate) enable_thinking: Option<bool>,
+    /// An alias. `enable_thinking` wins when both are set.
+    pub(crate) thinking: Option<bool>,
     pub(crate) clear_thinking: Option<bool>,
+    #[serde(default, deserialize_with = "effort")]
     pub(crate) reasoning_effort: Option<String>,
     #[serde(flatten)]
     extra: Bag,
@@ -584,7 +597,7 @@ pub(crate) struct Messages {
     pub(crate) messages: Vec<Said>,
     #[serde(default)]
     pub(crate) tools: Option<Vec<Tool>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "effort")]
     pub(crate) reasoning_effort: Option<String>,
     #[serde(default)]
     pub(crate) chat_template_kwargs: Kwargs,

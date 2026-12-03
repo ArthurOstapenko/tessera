@@ -6,16 +6,16 @@ mod generator;
 mod image;
 mod tokens;
 
-use crate::http::{Body, Request};
+use crate::http::{Body, Request, Response};
 use crate::{Model, Slot, route};
-pub(crate) use chat::{Glm53Chat, MockChat};
+pub(crate) use chat::{MockChat, TemplateChat};
 use embed::MockEmbed;
 pub use generator::MockGenerator;
 use image::MockImage;
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::{Info, Tune};
+use tessera_tasks::api::{Chat, Generator, Info};
 pub(crate) use tokens::MockTokens;
 
 /// The mocks as model `m`, 16 tokens of context.
@@ -29,69 +29,74 @@ pub(crate) fn loaded_with(
     strict: bool,
     response: Option<ResponseParser>,
 ) -> Slot {
-    let slot: Slot = Arc::new(OnceLock::new());
-    let _ = slot.set(model(generator, strict, response));
-    slot
+    Arc::new(OnceLock::from(model(generator, strict, response)))
 }
 
-/// Like `loaded`, with `tune` for the `--tune` routes.
-pub(crate) fn tuned(generator: &Arc<MockGenerator>, tune: Arc<dyn Tune>) -> Slot {
-    let slot: Slot = Arc::new(OnceLock::new());
+/// Like `loaded`, with `change` made to the model.
+pub(crate) fn loaded_as(generator: &Arc<MockGenerator>, change: impl FnOnce(&mut Model)) -> Slot {
     let mut m = model(generator, true, None);
-    m.tune = Some(tune);
-    let _ = slot.set(m);
-    slot
+    change(&mut m);
+    Arc::new(OnceLock::from(m))
 }
 
 /// The mocks as one model.
 fn model(generator: &Arc<MockGenerator>, strict: bool, response: Option<ResponseParser>) -> Model {
-    Model {
-        info: Info {
-            name: "m".into(),
-            context: 16,
-        },
-        tokens: Arc::new(MockTokens),
-        chat: Some(Arc::new(MockChat { response })),
-        generator: Some(generator.clone()),
-        embed: Some(Arc::new(MockEmbed)),
-        image: Some(Arc::new(MockImage)),
-        score: Some(generator.clone()),
-        strict,
-        asks: None,
-        tune: None,
-    }
+    let mut m = on_chat(Arc::new(MockChat { response }), generator.clone());
+    m.info.context = 16;
+    m.embed = Some(Arc::new(MockEmbed));
+    m.image = Some(Arc::new(MockImage));
+    m.score = Some(generator.clone());
+    m.strict = strict;
+    m
 }
 
-/// Model `m` with the GLM-5.3 template and sentinel fallback.
-pub(crate) fn loaded_glm53(generator: &Arc<MockGenerator>) -> Slot {
-    let slot: Slot = Arc::new(OnceLock::new());
-    let _ = slot.set(Model {
+/// Model `m` on `chat` alone, 256 tokens of context.
+pub(crate) fn on_chat(chat: Arc<dyn Chat>, generator: Arc<dyn Generator>) -> Model {
+    Model {
         info: Info {
             name: "m".into(),
             context: 256,
         },
         tokens: Arc::new(MockTokens),
-        chat: Some(Arc::new(Glm53Chat::new())),
-        generator: Some(generator.clone()),
+        chat: Some(chat),
+        default_effort: None,
+        generator: Some(generator),
         embed: None,
         image: None,
         score: None,
         strict: true,
         asks: None,
         tune: None,
-    });
-    slot
+    }
 }
 
-/// The status and body of a call. No body: GET.
-pub fn call(slot: &Slot, path: &str, body: Option<Value>) -> (u16, String) {
+/// Inkling-2's layout, served with `--default-reasoning-effort`.
+pub(crate) fn inkling(generator: &Arc<MockGenerator>, effort: &str) -> Slot {
+    let mut model = on_chat(Arc::new(TemplateChat::inkling2()), generator.clone());
+    model.default_effort = Some(effort.into());
+    Arc::new(OnceLock::from(model))
+}
+
+/// Model `m` with the GLM-5.3 template and sentinel fallback.
+pub(crate) fn loaded_glm53(generator: &Arc<MockGenerator>) -> Slot {
+    let chat = Arc::new(TemplateChat::glm53());
+    Arc::new(OnceLock::from(on_chat(chat, generator.clone())))
+}
+
+/// The status and body of `method` on `path`, through `route`.
+pub(crate) fn exchange(
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    route: impl FnOnce(&Request) -> Response,
+) -> (u16, String) {
     let request = Request {
-        method: if body.is_some() { "POST" } else { "GET" }.into(),
+        method: method.into(),
         path: path.into(),
         headers: Vec::new(),
         body: body.map_or_else(Vec::new, |b| b.to_string().into_bytes()),
     };
-    let response = route(slot, &request);
+    let response = route(&request);
     let text = match response.body {
         Body::Full { bytes, .. } => String::from_utf8(bytes).unwrap(),
         Body::Events(events) => events
@@ -105,8 +110,21 @@ pub fn call(slot: &Slot, path: &str, body: Option<Value>) -> (u16, String) {
     (response.status, text)
 }
 
+/// The status and body of a call. No body: GET.
+pub fn call(slot: &Slot, path: &str, body: Option<Value>) -> (u16, String) {
+    let method = if body.is_some() { "POST" } else { "GET" };
+    exchange(method, path, body, |r| route(slot, r))
+}
+
 /// The same, with the body as JSON.
 pub fn json(slot: &Slot, path: &str, body: Option<Value>) -> (u16, Value) {
     let (status, text) = call(slot, path, body);
     (status, serde_json::from_str(&text).unwrap())
+}
+
+/// The JSON data of each `sse` event, apart from `[DONE]`.
+pub(crate) fn events(sse: &str) -> Vec<Value> {
+    let data = sse.lines().filter_map(|l| l.strip_prefix("data: "));
+    let data = data.filter(|d| *d != "[DONE]");
+    data.map(|d| serde_json::from_str(d).unwrap()).collect()
 }

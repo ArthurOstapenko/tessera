@@ -9,6 +9,8 @@ use tessera_tasks::api::{Finish, Format, Generator, Params, Read, Refused, Score
 pub struct MockGenerator {
     /// The params of the last answer.
     pub asked: Mutex<Option<Params>>,
+    /// The prompt of the last answer.
+    pub prompt: Mutex<Vec<u32>>,
     /// Custom output chunks, with the last sent in `Done`.
     pub pieces: Vec<String>,
     /// Optional vision tower name for `/v1/models` card tests.
@@ -46,7 +48,7 @@ impl Generator for MockGenerator {
         self.generate(prompt, params, sink)
     }
 
-    fn generate(&self, _prompt: Vec<u32>, params: Params, mut sink: Sink) -> Result<(), Error> {
+    fn generate(&self, prompt: Vec<u32>, params: Params, mut sink: Sink) -> Result<(), Error> {
         // Schemas that are not objects are refused, as llguidance does.
         if let Some(Format::Schema(schema)) = &params.format
             && !schema.is_object()
@@ -57,6 +59,7 @@ impl Generator for MockGenerator {
             )));
         }
         *self.asked.lock().unwrap() = Some(params);
+        *self.prompt.lock().unwrap() = prompt;
         let finish = self.finish.unwrap_or(Finish::Stop);
         if let Some((last, head)) = self.pieces.split_last() {
             for (i, piece) in head.iter().enumerate() {

@@ -59,6 +59,8 @@ pub(super) struct ResponseTemplate {
     fields: BTreeMap<String, FieldSpec>,
     /// Jinja that lists `tools` when the chat template does not.
     tool_prompt: Option<String>,
+    /// Prompt ends that skip thinking: without tools, then with.
+    thinking_off: Option<[String; 2]>,
 }
 
 #[derive(Deserialize)]
@@ -331,6 +333,7 @@ impl ResponseParser {
             tool_calls,
             content_close,
             tool_prompt: template.tool_prompt,
+            thinking_off: template.thinking_off,
         })
     }
 }

@@ -112,9 +112,26 @@ struct RenderCtx<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     clear_thinking: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<&'a str>,
+    reasoning_effort: Option<Effort<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<&'a [serde_json::Value]>,
+}
+
+/// An effort name, or a level number.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Effort<'a> {
+    Level(f64),
+    Name(&'a str),
+}
+
+impl<'a> Effort<'a> {
+    fn of(text: &'a str) -> Self {
+        match text.parse::<f64>() {
+            Ok(level) if level.is_finite() => Self::Level(level),
+            _ => Self::Name(text),
+        }
+    }
 }
 
 /// Extra variables for rendering a chat prompt.
@@ -521,6 +538,7 @@ pub struct Template {
     has_developer: bool,
     closes_open_think: bool,
     has_effort_header: bool,
+    effort_none: bool,
 }
 
 impl Template {
@@ -560,6 +578,10 @@ impl Template {
             && (stripped.contains("<think>")
                 || (stripped.contains(":opensource") && stripped.contains("<think{}>")));
         let has_effort_header = stripped.contains(EFFORT_HEADER);
+        // Effort-only templates naming "none" turn thinking off.
+        let effort_none = !stripped.contains("enable_thinking")
+            && stripped.contains("reasoning_effort")
+            && (stripped.contains("\"none\"") || stripped.contains("'none'"));
         env.add_template_owned("chat", stripped)?;
         let tmpl = Self {
             env,
@@ -569,6 +591,7 @@ impl Template {
             has_developer,
             closes_open_think,
             has_effort_header,
+            effort_none,
         };
         let probe = [Message::text("user", "hello")];
         if let Ok(rendered) = tmpl.render(&probe, true) {
@@ -736,6 +759,21 @@ impl Template {
                 reasoning_content: m.reasoning.as_deref(),
             })
             .collect();
+        let effort = if !self.mentions("enable_thinking") && self.mentions("'no_think'") {
+            if options.think == Some(false)
+                || matches!(options.reasoning_effort, Some("none" | "minimal"))
+            {
+                Some("no_think")
+            } else if matches!(options.reasoning_effort, Some("low" | "medium")) {
+                Some("high")
+            } else {
+                options.reasoning_effort
+            }
+        } else if options.think == Some(false) && self.effort_none {
+            Some("none")
+        } else {
+            options.reasoning_effort
+        };
         let ctx = RenderCtx {
             messages: shown,
             add_generation_prompt: true,
@@ -743,19 +781,7 @@ impl Template {
             eos_token: self.eos_token.as_deref(),
             enable_thinking: options.think,
             clear_thinking: options.clear_thinking,
-            reasoning_effort: if !self.mentions("enable_thinking") && self.mentions("'no_think'") {
-                if options.think == Some(false)
-                    || matches!(options.reasoning_effort, Some("none" | "minimal"))
-                {
-                    Some("no_think")
-                } else if matches!(options.reasoning_effort, Some("low" | "medium")) {
-                    Some("high")
-                } else {
-                    options.reasoning_effort
-                }
-            } else {
-                options.reasoning_effort
-            },
+            reasoning_effort: effort.map(Effort::of),
             tools: (!options.tools.is_empty()).then_some(options.tools),
         };
         let mut text = template.render(Serde(ctx))?;
