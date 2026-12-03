@@ -1,6 +1,6 @@
 //! Unit tests for ranked speculative plan selection.
 
-use crate::target::decide_plan;
+use crate::target::{can_queue_commit, decide_plan};
 use crate::{Engine, Error, Hooks, Place, Recipe, Row};
 use std::time::Duration;
 use tessera_engine_comm::Sockets;
@@ -174,4 +174,85 @@ fn warm_stateful_verify() {
         e.step_verify_local(rows, true).unwrap();
     }
     assert_eq!(e.plans.len(), warmed);
+}
+
+struct PrivateBuf(Vec<u8>);
+
+impl tessera_mem::Backing for PrivateBuf {
+    fn bytes(&self) -> usize {
+        self.0.len()
+    }
+    fn mapped(&self) -> Option<&[u8]> {
+        None
+    }
+    fn mapped_mut(&mut self) -> Option<&mut [u8]> {
+        None
+    }
+    fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), tessera_mem::Error> {
+        self.0[at..at + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+    fn download(&self, at: usize, out: &mut [u8]) -> Result<(), tessera_mem::Error> {
+        out.copy_from_slice(&self.0[at..at + out.len()]);
+        Ok(())
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[test]
+fn commit_queue_mapped_tables() {
+    use tessera_lower::kernels::Map;
+    use tessera_lower::{KernelRef, Plan, Slot, Step};
+    use tessera_mem::Buffer;
+    use tessera_run::held::{Held, Holds};
+
+    let slot = |buffer| Slot::floats(buffer, 4);
+    let table_slot = slot(3);
+    let mut plan = Plan {
+        buffers: vec![16, 16, 16, 32],
+        zones: vec![0, 0, 0, 0],
+        table: Some(table_slot),
+        ..Plan::default()
+    };
+    let mut step = Step {
+        kernel: KernelRef::new(Map::plain(Vec::new())),
+        rule: "group_pool",
+        site: None,
+        reads: vec![slot(0)],
+        write: slot(1),
+        also: vec![slot(2)],
+        covers: Vec::new(),
+        zone: 0,
+        lane: 0,
+        table: Some(table_slot),
+        index_table: None,
+    };
+    plan.steps.push(step.clone());
+
+    let mut private_held = Held::default();
+    private_held
+        .bind(&plan, |zone, bytes, _| {
+            Ok(Buffer::new(zone, PrivateBuf(vec![0u8; bytes])))
+        })
+        .unwrap();
+    assert!(can_queue_commit(&plan.steps, &private_held));
+
+    // Only the page table (Holds::Control) is host-mapped.
+    let mut mapped_held = Held::default();
+    mapped_held
+        .bind(&plan, |zone, bytes, holds| {
+            Ok(match holds {
+                Holds::Control => Buffer::host(zone, bytes),
+                _ => Buffer::new(zone, PrivateBuf(vec![0u8; bytes])),
+            })
+        })
+        .unwrap();
+    assert!(!can_queue_commit(&plan.steps, &mapped_held));
+
+    // Mapped index_table alone also vetoes async queue.
+    step.table = None;
+    step.index_table = Some(table_slot);
+    assert!(!can_queue_commit(&[step], &mapped_held));
 }

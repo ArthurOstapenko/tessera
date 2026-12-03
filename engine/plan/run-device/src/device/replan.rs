@@ -114,6 +114,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         plan: &Plan,
         mut sum: Option<&mut (dyn Sum + 'static)>,
     ) -> Result<(), Error> {
+        if self.poisoned {
+            // Require a full context drain before clearing late-failure poison.
+            self.ctx.finish()?;
+            self.poisoned = false;
+        }
         let pending = self.dirty || !self.retired.is_empty() || !self.evicted.is_empty();
         if !pending && plan.id != 0 && plan.id == self.base.plan.id {
             return Ok(());

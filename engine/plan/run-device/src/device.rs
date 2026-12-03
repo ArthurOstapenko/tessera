@@ -88,6 +88,8 @@ pub(crate) struct Runner<D: Device> {
     retired: Vec<Buffer>,
     /// Set when a failure left bindings or retirement incomplete.
     dirty: bool,
+    /// Set when a late failure could not drain the context.
+    poisoned: bool,
     launching: Launching,
     /// Whether the device overlaps dependent launches at all.
     overlaps: bool,
@@ -187,6 +189,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             evicted: Vec::new(),
             retired: Vec::new(),
             dirty: false,
+            poisoned: false,
             launching: Launching::default(),
             // Asked once: asking may launch, and captures come later.
             overlaps: ctx.platform().limits.pdl,
@@ -412,7 +415,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 r.launch_all(steps, None, false)
                     .map_err(Capture::into_error)
             };
-            let secs = self.waited(wait, timed, plain)?;
+            let secs = match self.waited(wait, timed, plain) {
+                Ok(secs) => secs,
+                Err(e) => {
+                    // Drain issued lanes, poisoning the runner if that fails.
+                    if self.ctx.finish().is_err() {
+                        self.poisoned = true;
+                    }
+                    return Err(e);
+                }
+            };
             self.maintain_pager(wait, end)?;
             return Ok((secs, None));
         }

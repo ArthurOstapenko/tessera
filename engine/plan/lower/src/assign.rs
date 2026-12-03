@@ -214,11 +214,9 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
         let buf = b.buffer(s.counters * 4, 0);
         b.plan.counters = Some(Slot::floats(buf, s.counters));
     }
-    if waves {
-        b.kept_bufs.resize(b.plan.buffers.len(), false);
-        for (_, slot) in &b.plan.kept {
-            b.kept_bufs[slot.buffer as usize] = true;
-        }
+    b.kept_bufs.resize(b.plan.buffers.len(), false);
+    for (_, slot) in &b.plan.kept {
+        b.kept_bufs[slot.buffer as usize] = true;
     }
     b.pack_control();
     for (at, &i) in order.iter().enumerate() {
@@ -462,7 +460,7 @@ impl Buffers<'_> {
 
     /// Gives each peeking step a spare, commit and promotion.
     fn commits(&mut self) {
-        let mut promotes = Vec::new();
+        let (mut promotes, mut lane_by) = (Vec::new(), BTreeMap::<&'static str, usize>::new());
         for at in 0..self.plan.steps.len() {
             let Some(kernel) = self.plan.steps[at].kernel.commit() else {
                 continue;
@@ -471,19 +469,16 @@ impl Buffers<'_> {
             let state = *step.reads.last().expect("a kept state");
             let zone = self.plan.zone(step.write.buffer);
             let arena = self.scratch.get_mut(&zone).expect("written in scratch");
-            let no_spare = self.plan.steps[at].kernel.no_spare();
-            // A replay writes its outputs to scratch of its own.
             step.write.offset = arena.alloc(step.write.bytes());
             step.kernel = kernel;
-            if no_spare {
-                self.plan.steps[at].also = vec![state];
+            let next = lane_by.len();
+            let count = lane_by.entry(step.kernel.name()).or_insert(next);
+            (step.lane, *count) = ((*count % 4) as u8, *count + 1);
+            let head = if self.plan.steps[at].kernel.no_spare() {
+                state
             } else {
-                // Later forward steps must not reuse the spare.
                 let mut spare = state;
-                spare.buffer = arena.buffer;
-                spare.offset = arena.fresh(state.bytes());
-                self.plan.steps[at].also = vec![spare];
-                // A scan stores only the lanes of slots it read.
+                (spare.buffer, spare.offset) = (arena.buffer, arena.fresh(state.bytes()));
                 let kept = self.plan.kept.iter().position(|(_, s)| *s == state);
                 let lanes = self.plan.kept_info[kept.expect("a kept state")].slots as usize;
                 let lane = |mut slot: Slot| {
@@ -495,10 +490,19 @@ impl Buffers<'_> {
                     kernel: KernelRef::new(Map::copy(spare.form, state.form)),
                     reads: vec![lane(spare)],
                     write: lane(state),
+                    also: Vec::new(),
                     covers: Vec::new(),
+                    lane: (promotes.len() % 4) as u8,
                     ..step.clone()
                 });
-            }
+                spare
+            };
+            let is_extra = |&s: &Slot| self.is_kept_slot(s) && s != state;
+            let mut also = vec![head];
+            also.extend(step.reads.iter().copied().filter(is_extra));
+            self.plan.steps[at].also = also.clone();
+            also[0] = state;
+            step.also = also;
             self.plan.steps.push(step);
             self.plan.commits += 1;
         }
@@ -531,10 +535,7 @@ impl Buffers<'_> {
     }
 
     fn is_kept_slot(&self, slot: Slot) -> bool {
-        self.kept_bufs
-            .get(slot.buffer as usize)
-            .copied()
-            .unwrap_or(false)
+        self.kept_bufs.get(slot.buffer as usize) == Some(&true)
     }
 
     /// True when `op` cannot share the active wave.

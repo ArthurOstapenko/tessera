@@ -391,9 +391,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         Ok(())
     }
 
-    /// Rejects launches while prior binding or retirement is incomplete.
+    /// Rejects launches while prior binding, drain, or retirement is incomplete.
     pub(super) fn check_ready(&self) -> Result<(), Error> {
-        if self.dirty || !self.evicted.is_empty() || !self.retired.is_empty() {
+        if self.dirty || self.poisoned || !self.evicted.is_empty() || !self.retired.is_empty() {
             return Err(Error::Inconsistent);
         }
         Ok(())

@@ -8,8 +8,8 @@ use tessera_engine_comm::Transport;
 use tessera_engine_hooks::{Rules, TapsBuf, VerifyOut, VisualPrompt, row_bucket};
 use tessera_graph::{DimName, EntryKind, Graph, Role};
 use tessera_interp::Tensor;
-use tessera_lower::{COMMIT, Slot, Wants};
-use tessera_run::{Error as RunError, Profile, Run};
+use tessera_lower::{COMMIT, Slot, Step, Wants};
+use tessera_run::{Error as RunError, Held, Profile, Run};
 
 /// Locates the standalone unembed entry and optional `DraftVocab` cap.
 pub(crate) fn unembed_meta(graph: &Graph) -> (Option<usize>, Option<usize>) {
@@ -77,6 +77,20 @@ pub(crate) fn decide_plan(
     }
 }
 
+/// True when every buffer touched by `steps` is unmapped.
+pub(crate) fn can_queue_commit(steps: &[Step], held: &Held) -> bool {
+    !steps.iter().any(|s| {
+        s.kernel.crosses()
+            || s.reads
+                .iter()
+                .chain(std::iter::once(&s.write))
+                .chain(s.also.iter())
+                .chain(s.table.iter())
+                .chain(s.index_table.iter())
+                .any(|&slot| held.get(slot).backing().mapped().is_some())
+    })
+}
+
 impl Engine {
     fn submit_commit(&mut self, rows: usize, promote: bool) -> Result<(), Error> {
         let plan = self.runner.plan();
@@ -90,8 +104,13 @@ impl Engine {
         if steps.is_empty() {
             return Ok(());
         }
+        let can_queue = can_queue_commit(&plan.steps[steps.clone()], self.runner.held());
         self.runner.bind(COMMIT, rows as u32);
-        Ok(self.runner.submit(steps)?)
+        if can_queue {
+            Ok(self.runner.queue(steps)?)
+        } else {
+            Ok(self.runner.submit(steps)?)
+        }
     }
 
     /// Masks rejected and padded slots, binding `COMMIT` to `v.filled`.
