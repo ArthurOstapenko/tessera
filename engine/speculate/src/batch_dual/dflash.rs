@@ -2,11 +2,13 @@
 
 use super::interleave::{Cooldown, Interleave, Work};
 use super::{
-    alloc_batch_drafts, initial_dflash_base, pack_prefill, run_dflash_chunks, run_prefill_taps,
+    admit_dual_queue, alloc_batch_drafts, dual_round_basics, initial_dflash_base, open_dual_core,
+    pack_prefill, record_round_timing, run_dflash_chunks, run_prefill_taps, set_spec_len,
+    step_verified_seq, taps_slice,
 };
 use crate::batch_spec::{
-    ActiveSeq, Admitted, BatchCore, RoundHost, Snap, batch_methods, drive_follow, drive_step,
-    notify_kept, queue_request, retire_finished, retire_from, verify_rows,
+    ActiveSeq, Admitted, BatchCore, RoundHost, Snap, batch_methods, notify_kept, retire_finished,
+    retire_from, verify_rows,
 };
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::span;
@@ -17,7 +19,7 @@ use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::adaptive::{BatchAdaptive, ModeTokens, SlotRates};
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Kept, Request, Row, SnapTrack, TapsBuf, TapsIn,
+    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Kept, Request, Row, SnapTrack, TapsBuf,
     TokenLogprob,
 };
 
@@ -28,20 +30,6 @@ fn admit_snap(kept: &mut Kept, exact: bool, tokens: &[u32], limit: usize) -> Opt
         false => kept
             .admit(tokens, limit)
             .map(|(slot, skip)| ExactAdopt::plain(slot, skip)),
-    }
-}
-
-fn taps_slice(buf: &TapsBuf, row_off: usize, rows: usize, width: usize) -> TapsIn<'_> {
-    match buf {
-        TapsBuf::Device { addr, .. } => TapsIn::Device {
-            addr: *addr + (row_off * width * 4) as u64,
-            rows,
-            stride: 0,
-        },
-        TapsBuf::Host(v) => {
-            let lo = row_off * width;
-            TapsIn::Host(&v[lo..lo + rows * width])
-        }
     }
 }
 
@@ -106,24 +94,17 @@ pub struct BatchDFlash<'a> {
 impl<'a> BatchDFlash<'a> {
     /// Pairs a multi-slot tapped target engine with its DFlash drafter.
     pub fn new(target: &'a mut dyn Hooks, drafter: &'a mut Drafter) -> Result<Self, Error> {
-        let width = target.tap_width().ok_or(Error::Taps)?;
-        if width != drafter.tap_width() {
-            return Err(Error::Rows);
-        }
-        let slots = target.slots().min(drafter.slots());
-        let max_ctx = target.context();
-        let draft_ctx = drafter.context();
-        let block = drafter.block();
-        let moe = target.moe_shape();
-        let spec_len = SpecLen::fixed(drafter.draft_k()).with_cost(CostModel::dflash());
-        let seed = (
-            spec_len.cost.base_ms,
-            spec_len.cost.per_row_ms,
-            spec_len.cost.draft_round_ms,
-        );
-        let adaptive = BatchAdaptive::new(spec_len.max_k(), seed, moe);
+        let (draft_ctx, block) = (drafter.context(), drafter.block());
+        let (core, spec_len, adaptive, moe, tap_width) = open_dual_core(
+            target,
+            drafter.tap_width(),
+            drafter.slots(),
+            None,
+            drafter.draft_k(),
+            CostModel::dflash(),
+        )?;
         Ok(Self {
-            core: BatchCore::new(target, slots, max_ctx, true),
+            core,
             drafter,
             spec_len,
             adaptive,
@@ -131,7 +112,7 @@ impl<'a> BatchDFlash<'a> {
             pending_timing: None,
             draft_ctx,
             block,
-            tap_width: width,
+            tap_width,
             reuse: false,
             admitted_skips: VecDeque::new(),
             prefilling: VecDeque::new(),
@@ -148,15 +129,7 @@ impl<'a> BatchDFlash<'a> {
 
     /// Configures adaptive or truncated draft length selection.
     pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
-        let tokens = self.adaptive.tokens().clone();
-        let seed = (
-            spec_len.cost.base_ms,
-            spec_len.cost.per_row_ms,
-            spec_len.cost.draft_round_ms,
-        );
-        self.adaptive = BatchAdaptive::new(spec_len.max_k(), seed, self.moe);
-        self.adaptive.set_tokens(tokens);
-        self.spec_len = spec_len;
+        set_spec_len(&mut self.adaptive, &mut self.spec_len, spec_len, self.moe);
         self
     }
 
@@ -577,34 +550,22 @@ impl<'a> BatchDFlash<'a> {
         let mut finished: Vec<bool> = vec![false; s_count];
         let mut keep = vec![false; rows.len()];
         for (i, &(off, k)) in spans.iter().enumerate() {
-            let old_start = self.active[i].seq.start;
-            let old_anchor = self.active[i].seq.anchor;
-            let prev_emitted = self.active[i].seq.emitted;
-            let (accepted, committed, done) = self.active[i].seq.apply_verify(
-                k,
-                off,
-                &mut out,
-                self.core.max_ctx,
-                &mut self.core.hash,
-            );
             let item = &mut self.active[i];
+            let lp = item.last_lp.as_deref();
+            let (old_start, accepted, fin) = step_verified_seq(
+                &mut self.core,
+                &mut self.adaptive,
+                &mut item.seq,
+                &mut item.rates,
+                &mut item.spec,
+                (off, k),
+                &mut out,
+                &mut keep,
+                ranked,
+                lp.is_some(),
+                lp,
+            );
             item.peak_rows = item.peak_rows.max(old_start + 1 + k);
-            let fin = done.is_some() || (!ranked && item.seq.cancelled);
-            let keep_n = if fin {
-                1 + (item.seq.emitted - prev_emitted).min(accepted)
-            } else {
-                1 + accepted
-            };
-            keep[off..off + keep_n].fill(true);
-            item.seq.history.push(old_anchor);
-            item.seq.history.extend_from_slice(&committed[..keep_n - 1]);
-            if k > 0 {
-                self.adaptive.observe(&mut item.rates, k, accepted);
-                if item.last_lp.is_some() {
-                    item.spec.observe(k, accepted, item.last_lp.as_deref());
-                }
-            }
-            item.rates.scan(self.adaptive.tokens(), &committed);
             if fin {
                 finished[i] = true;
                 continue;
@@ -629,12 +590,17 @@ impl<'a> BatchDFlash<'a> {
             }
         }
         self.core.target.commit_rows(&keep)?;
-        let steady =
-            self.spec_len.is_adaptive() && jobs.len() == s_count && !finished.iter().any(|&f| f);
+        let adaptive = self.spec_len.is_adaptive();
+        let steady = jobs.len() == s_count && !finished.iter().any(|&f| f);
         self.run_draft_jobs(jobs, &raw_taps, Some(&finished))?;
-        if steady && self.core.target.rank().is_none_or(|r| r == 0) {
-            self.pending_timing = Some((rows.len() as u32, t0.elapsed().as_secs_f64() * 1e3));
-        }
+        record_round_timing(
+            &mut self.pending_timing,
+            adaptive,
+            steady,
+            self.core.target,
+            rows.len(),
+            t0,
+        );
         for item in retire_finished(&mut self.active, &finished) {
             let snap = (item.snaps.into_snaps(), item.peak_rows);
             self.free_slot(item.seq.slot, item.seq.history, snap);
@@ -646,53 +612,20 @@ impl<'a> BatchDFlash<'a> {
 batch_methods!(BatchDFlash, reuse);
 
 impl<'a> RoundHost<'a> for BatchDFlash<'a> {
-    fn core(&mut self) -> &mut BatchCore<'a> {
-        &mut self.core
-    }
-    fn is_busy(&self) -> bool {
-        self.busy()
-    }
-    fn collect_cancelled(&self) -> Vec<u32> {
-        self.active
-            .iter()
-            .filter(|s| s.seq.cancelled)
-            .map(|s| s.seq.slot)
-            .collect()
-    }
+    dual_round_basics!();
     fn admit_local(&mut self) -> Vec<Admitted> {
-        // Retire cancelled slots before admitting so ranks match.
         if self.active.iter().any(|s| s.seq.cancelled) {
             return Vec::new();
         }
-        let mut out = Vec::new();
+        let busy = !self.active.is_empty() || !self.prefilling.is_empty();
         let (reuse, exact) = (self.reuse, self.exact_reuse());
-        while let Some(front_len) = self.core.waiting.front().map(|(r, _)| r.tokens.len()) {
-            self.core.grow_target_kv(front_len);
-            let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
-            let gated = self.core.target.lanes().is_some();
-            let extra = match (&mut self.core.kept, self.core.waiting.front()) {
-                (Some(k), Some((req, _))) => {
-                    let limit = if reuse && req.visual.is_none() {
-                        req.tokens.len().saturating_sub(1)
-                    } else {
-                        0
-                    };
-                    k.admit_need(&req.tokens, limit, 0)
-                }
-                _ => front_len,
-            };
-            let Some((slot, skip)) = self.core.admit_front((gated, busy, extra), |kept, req| {
-                let limit = if reuse && req.visual.is_none() {
-                    req.tokens.len().saturating_sub(1)
-                } else {
-                    0
-                };
-                admit_snap(kept, exact, &req.tokens, limit).map(|a| (a.slot, a))
-            }) else {
-                break;
-            };
+        let rows = admit_dual_queue(&mut self.core, busy, reuse, |kept, tokens, limit| {
+            admit_snap(kept, exact, tokens, limit).map(|a| (a.slot, a))
+        });
+        let mut out = Vec::with_capacity(rows.len());
+        for (item, skip) in rows {
             self.admitted_skips.push_back(skip);
-            out.push(self.core.pop_admitted(slot, 0));
+            out.push(item);
         }
         out
     }

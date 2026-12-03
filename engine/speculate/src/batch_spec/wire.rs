@@ -9,7 +9,7 @@ use tessera_engine_hooks::{Error, Request};
 use tessera_run::Error as RunError;
 
 /// Shared coordinator and follower lifecycle for batched speculative loops.
-pub(crate) trait RoundHost<'a> {
+pub trait RoundHost<'a> {
     fn core(&mut self) -> &mut BatchCore<'a>;
     /// Solo mode thresholds of MTP batches.
     fn lone(&mut self) -> Option<&mut Lone> {
@@ -27,7 +27,7 @@ pub(crate) trait RoundHost<'a> {
 }
 
 /// Executes one coordinator round on `host`.
-pub(crate) fn drive_step<'a>(host: &mut impl RoundHost<'a>) -> Result<bool, Error> {
+pub fn drive_step<'a>(host: &mut impl RoundHost<'a>) -> Result<bool, Error> {
     host.core().target.settle()?;
     if !host.is_busy() {
         return Ok(false);
@@ -54,7 +54,7 @@ pub(crate) fn drive_step<'a>(host: &mut impl RoundHost<'a>) -> Result<bool, Erro
 }
 
 /// Runs the follower rank loop on `host`.
-pub(crate) fn drive_follow<'a>(host: &mut impl RoundHost<'a>) -> Result<(), Error> {
+pub fn drive_follow<'a>(host: &mut impl RoundHost<'a>) -> Result<(), Error> {
     loop {
         let mine = host
             .core()

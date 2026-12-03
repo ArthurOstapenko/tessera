@@ -2,11 +2,11 @@
 
 use crate::SpecStats;
 use crate::spec_len::{CostModel, SpecLen};
-use crate::spec_loop::{D2dCopy, SpecReq, run_speculate, spec_entry};
+use crate::spec_loop::{SpecReq, run_speculate, spec_entry};
 use crate::speculate::DraftCore;
 use tessera_engine_comm::Transport;
-use tessera_engine_hooks::dfly::{DflyArgs, pack_step, prepare_graph};
-use tessera_engine_hooks::{Error, Event, Hooks, Place, TapsBuf, TapsIn, open_rank};
+use tessera_engine_hooks::dfly::{DflyBatchArgs, DflySeq, pack_step_batch, prepare_graph};
+use tessera_engine_hooks::{Error, Event, Hooks, Lanes, Place, TapsBuf, open_rank};
 use tessera_graph::{Graph, Role};
 use tessera_lower::{Recipe, Settings, Wants, Weight, WeightShare};
 use tessera_run::{Run, open};
@@ -93,7 +93,43 @@ impl DflyDrafter {
         self.core.context
     }
 
+    pub fn slots(&self) -> usize {
+        self.core.slots
+    }
+
+    pub fn lanes(&self) -> Option<&Lanes> {
+        self.core.lanes.as_ref()
+    }
+
+    pub fn lanes_mut(&mut self) -> Option<&mut Lanes> {
+        self.core.lanes.as_mut()
+    }
+
+    pub fn max_pool_pages(&self) -> usize {
+        self.core.max_pool_pages
+    }
+
+    pub fn resize_kv_pool(&mut self, target: usize) -> Result<usize, Error> {
+        self.core.resize_kv_pool(target)
+    }
+
+    pub fn copy_kept_pages(
+        &mut self,
+        page: usize,
+        copies: &[tessera_kv::PageCopy],
+    ) -> Result<bool, Error> {
+        Ok(self.core.runner.copy_kept_pages(page, copies, None)?)
+    }
+
+    pub fn draft_wants(&self) -> Wants {
+        Wants::roles(&self.core.graph, 0, &[Role::Tokens])
+    }
+
     /// Draft tokens produced per DFly2 launch (`Block - 1`).
+    pub fn mask_token(&self) -> u32 {
+        self.mask_token
+    }
+
     pub fn draft_k(&self) -> usize {
         self.draft_k
     }
@@ -103,54 +139,35 @@ impl DflyDrafter {
         self.kv_width + self.hidden
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn step(
+    pub fn step_batch(
         &mut self,
-        slot: u32,
-        ctx_start: u32,
-        ctx_len: usize,
-        taps: TapsIn<'_>,
-        anchor_row: usize,
-        anchor_pos: u32,
-        mrope_delta: i32,
-        bonus_tok: u32,
+        seqs: &[DflySeq<'_>],
         wants: Wants,
         wait: bool,
-    ) -> Result<Vec<u32>, Error> {
-        let packed = pack_step(DflyArgs {
-            slot,
+    ) -> Result<Vec<Vec<u32>>, Error> {
+        let packed = pack_step_batch(DflyBatchArgs {
             slots: self.core.slots,
             context: self.core.context,
             draft_k: self.draft_k,
             mask_token: self.mask_token,
             kv_width: self.kv_width,
             hidden: self.hidden,
-            ctx_start,
-            ctx_len,
-            taps,
-            anchor_row,
-            anchor_pos,
-            mrope_delta,
-            bonus_tok,
+            seqs,
         })?;
-        let d2d: Vec<D2dCopy> = packed
-            .copies
-            .into_iter()
-            .map(|c| D2dCopy {
-                input: c.input,
-                src: c.src,
-                dst_row: c.dst_row,
-                rows: c.rows,
-                pad_to: c.pad_to,
-                width: c.width,
-            })
-            .collect();
         let outs = self
             .core
-            .exec_tap(&packed.feeds, &d2d, &packed.sizes, wants, wait)?;
-        outs.iter()
-            .map(|&s| Ok(self.core.runner.ids(s)?[0]))
-            .collect()
+            .exec_tap(&packed.feeds, &packed.copies, &packed.sizes, wants, wait)?;
+        let n = seqs.len();
+        let mut per_seq = vec![Vec::with_capacity(outs.len()); n];
+        if !outs.is_empty() {
+            for &s in &outs {
+                let ids = self.core.runner.ids(s)?;
+                for (b, row) in per_seq.iter_mut().enumerate() {
+                    row.push(ids[b]);
+                }
+            }
+        }
+        Ok(per_seq)
     }
 }
 
@@ -215,18 +232,17 @@ fn run_dfly(
         |_, d, pos, prompt, len, taps| {
             if prompt.len() <= max_ctx && len > 0 {
                 let p = (pos + len - 1) as u32;
-                d.step(
-                    0,
-                    pos as u32,
-                    len,
-                    taps.as_in(),
-                    len - 1,
-                    p,
+                let seq = DflySeq {
+                    slot: 0,
+                    ctx_start: pos as u32,
+                    ctx_len: len,
+                    taps: taps.as_in(),
+                    anchor_row: len - 1,
+                    anchor_pos: p,
                     mrope_delta,
-                    d.mask_token,
-                    Wants::NONE,
-                    true,
-                )?;
+                    bonus_tok: d.mask_token,
+                };
+                d.step_batch(&[seq], Wants::NONE, true)?;
             }
             Ok(())
         },
@@ -248,18 +264,17 @@ fn run_dfly(
             if avail == 0 || start + d.draft_k() + 1 > max_ctx {
                 return Ok(None);
             }
-            let mut ids = d.step(
-                0,
-                st.pending_start,
-                st.pending_len,
-                st.pending_taps.as_in(),
-                st.pending_len - 1,
-                start as u32,
-                st.mrope_delta,
+            let seq = DflySeq {
+                slot: 0,
+                ctx_start: st.pending_start,
+                ctx_len: st.pending_len,
+                taps: st.pending_taps.as_in(),
+                anchor_row: st.pending_len - 1,
+                anchor_pos: start as u32,
+                mrope_delta: st.mrope_delta,
                 bonus_tok,
-                wants,
-                true,
-            )?;
+            };
+            let mut ids = d.step_batch(&[seq], wants, true)?.pop().unwrap_or_default();
             ids.truncate(avail);
             Ok(Some(ids))
         },
@@ -273,3 +288,5 @@ fn run_dfly(
     target.set_visual(0, None);
     res
 }
+
+crate::batch_dual::impl_kept_peer!(DflyDrafter);

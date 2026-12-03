@@ -16,8 +16,9 @@ use tessera_bundle::mtp::Mtp;
 use tessera_bundle::{Bundle, Weights};
 use tessera_engine::note;
 use tessera_engine::{
-    BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector, DualSpeculate, Engine,
-    Graph, Knobs, MtpDrafter, MtpSpeculate, Pins, Place, PleConfig, Recipe, Settings, SpecLen,
+    BatchDfly, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
+    DualSpeculate, Engine, Graph, Knobs, MtpDrafter, MtpSpeculate, Pins, Place, PleConfig, Recipe,
+    Settings, SpecLen,
 };
 
 super::entry!(Entry {
@@ -39,23 +40,25 @@ super::entry!(Entry {
 
 fn draft_recipe(
     o: &Options,
-    pins: tessera_engine::Pins,
+    pins: Pins,
     config: &Option<String>,
     share_kept: bool,
-) -> tessera_engine::Recipe {
-    let mut recipe = o.lower.clone().unwrap_or_default();
-    recipe.pins = super::generate::draft_kv_pin(o, pins);
+    paged: bool,
+) -> Recipe {
+    let mut r = o.lower.clone().unwrap_or_default();
+    r.pins = super::generate::draft_kv_pin(o, pins);
     if share_kept && let Some(tokens) = o.kv_cache_tokens {
-        recipe.share_kept(tokens);
+        r.share_kept(tokens);
     }
-    let mut recipe = super::generate::dtyped(o, recipe);
-    if o.require_favored {
-        recipe.require_favored = true;
+    if paged && r.kept.page().is_none() {
+        r.kept = Engine::paged_layout();
     }
-    if recipe.config.is_none() {
-        recipe.config = config.clone();
+    let mut r = super::generate::dtyped(o, r);
+    r.require_favored |= o.require_favored;
+    if r.config.is_none() {
+        r.config = config.clone();
     }
-    recipe
+    r
 }
 
 fn draft_place(
@@ -103,7 +106,7 @@ pub(super) fn open_mtp(
     settings: &Settings,
     shape: Option<&Knobs>,
 ) -> Result<MtpDrafter, String> {
-    let mut recipe = draft_recipe(o, pair.pins.clone(), &pair.config, true);
+    let mut recipe = draft_recipe(o, pair.pins.clone(), &pair.config, true, false);
     if let Some(shape) = shape {
         recipe.shape = shape.clone();
     }
@@ -138,19 +141,21 @@ pub(super) fn open_mtp(
 
 impl_spec_run!(DflySpeculate<'_>, MtpSpeculate<'_>, DualSpeculate<'_>);
 impl_spec_batch!(BatchMtp<'_>);
+impl_spec_batch!(BatchDfly<'_>);
 
 fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), String> {
     let o = load.options;
-    let b = begin(load, &settings, false)?;
+    let b = begin(load, &settings, o.slots > 1)?;
     let (target_links, draft_links) = split_links(b.links);
-    let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);
+    let (rules, mf) = (&b.rules, b.manifest);
     let pair = phase(&o.progress, "read model", |_| {
-        tessera_bundle::hy4_dfly::load(&o.model, (at, b.steps), depth, &rules, &config, manifest)
+        tessera_bundle::hy4_dfly::load(&o.model, (at, b.steps), depth, rules, &config, mf)
             .map_err(|e| e.to_string())
     })?;
-    let recipe = draft_recipe(o, pair.pins.clone(), &pair.target.config, false);
+    let paged = super::generate::wants_paged(o, &settings);
+    let recipe = draft_recipe(o, pair.pins.clone(), &pair.target.config, false, paged);
     let mut drafter = phase(&o.progress, "dfly", |progress| {
         let mut d = phase(progress, "compile", |_| {
             let (g, len, mask) = (pair.graph.clone(), o.max_model_len, pair.mask_token);
@@ -168,15 +173,14 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         Ok(d)
     })?;
     let (mut engine, target, recipe) = open_target(load, target_links, pair.target, &settings)?;
-    let seconds = start.elapsed().as_secs_f64();
+    let secs = b.start.elapsed().as_secs_f64();
+    let (dev, dk, slots) = (engine.device(), pair.draft_k, o.slots);
     note!(
         o.progress,
-        "{}: loaded hy4 + dfly (k={}, slots {}) in {seconds:.1} s",
-        engine.device(),
-        pair.draft_k,
-        o.slots,
+        "{dev}: loaded hy4 + dfly (k={dk}, slots {slots}) in {secs:.1} s"
     );
-    check_lowering(o, &mut engine, Some((depth + 1).min(16)))?;
+    let max_rows = (slots * (depth + 1)).min(settings.own_rows);
+    check_lowering(o, &mut engine, Some(max_rows))?;
     let served = serving(
         load,
         b.mode,
@@ -185,19 +189,38 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         &settings,
         false,
     )?;
-    let sl = spec_len(load, pair.draft_k, CostModel::mtp(), false, false);
-    let mut spec = DflySpeculate::new(&mut engine, &mut drafter)
-        .map_err(|e| e.to_string())?
-        .with_spec_len(sl);
-    if let Some(rows) = o.max_batch_rows {
-        spec = spec.with_prefill_chunk(rows);
+    let adp = auto_batch_adaptive(slots, load.on("--spec-len"), engine.moe_shape());
+    let sl = spec_len(load, dk, CostModel::mtp(), false, adp);
+    let err = |e: tessera_engine::Error| e.to_string();
+    if slots > 1 {
+        let mut batch = BatchDfly::new(&mut engine, &mut drafter)
+            .map_err(err)?
+            .with_spec_len(sl)
+            .with_mode_tokens(mode_tokens(&served.generate));
+        if let Some(rows) = o.max_batch_rows {
+            batch = batch.with_prefill_chunk(rows);
+        }
+        if load.on("--reuse-prefix") {
+            batch.reuse();
+        }
+        drive_batch(load, &mut batch, served)?;
+    } else {
+        let mut spec = DflySpeculate::new(&mut engine, &mut drafter)
+            .map_err(err)?
+            .with_spec_len(sl);
+        if let Some(rows) = o.max_batch_rows {
+            spec = spec.with_prefill_chunk(rows);
+        }
+        if o.ranks.follows() {
+            load.ready();
+            return spec.follow().map_err(err);
+        }
+        serve(load, &settings, served, "dfly", &mut spec)?;
     }
-    serve(load, &settings, served, "dfly", &mut spec)?;
     let _ = engine.dismiss();
     Ok(())
 }
 
-/// `batch` with the flags' prefill chunk and prefix reuse.
 fn batch_options<'a>(load: &Load, mut batch: BatchMtp<'a>) -> BatchMtp<'a> {
     if let Some(rows) = load.options.max_batch_rows {
         batch = batch.with_prefill_chunk(rows);
@@ -208,12 +231,6 @@ fn batch_options<'a>(load: &Load, mut batch: BatchMtp<'a>) -> BatchMtp<'a> {
     batch
 }
 
-/// Runs rank 0's job loop or follower loop on `batch`.
-fn run_batch_loop(load: &Load, batch: BatchMtp<'_>, served: Served) -> Result<(), String> {
-    drive_batch(load, &mut batch_options(load, batch), served)
-}
-
-/// A target and MTP layer that `--tune` reopens.
 struct Kept<'a> {
     graph: Graph,
     weights: Weights,
@@ -222,7 +239,6 @@ struct Kept<'a> {
     layer: &'a Layer,
 }
 
-/// A batched MTP decoder over `engine` and `drafter`.
 fn mtp_batch<'a>(
     load: &Load,
     engine: &'a mut Engine,
@@ -238,7 +254,6 @@ fn mtp_batch<'a>(
     Ok(batch_options(load, batch))
 }
 
-/// A solo MTP decoder over `engine` and `drafter`.
 fn mtp_solo<'a>(
     o: &Options,
     engine: &'a mut Engine,
@@ -253,7 +268,6 @@ fn mtp_solo<'a>(
     Ok(spec.with_spec_len(sl.clone()))
 }
 
-/// Serves MTP decoding, solo or over slots, reopening on apply.
 fn serve_mtp(
     load: &Load,
     settings: &Settings,
@@ -262,11 +276,11 @@ fn serve_mtp(
     (depth, max_decode): (usize, usize),
     mut kept: Option<Kept<'_>>,
 ) -> Result<(), String> {
-    let o = load.options;
-    let batched = o.slots > 1;
-    let cap = match batched {
-        true => load.count("--spec-len", depth).min(depth),
-        false => depth,
+    let (o, batched) = (load.options, load.options.slots > 1);
+    let cap = if batched {
+        load.count("--spec-len", depth).min(depth)
+    } else {
+        depth
     };
     let cost = if engine.device().contains("metal") {
         CostModel::mtp_metal()
@@ -286,20 +300,19 @@ fn serve_mtp(
     loop {
         let asked = match batched {
             true => {
-                let mut batch = mtp_batch(load, &mut engine, &mut drafter, cap, &sl)?;
-                drive_tuned(&mut batch, &mut jobs, tuner.as_deref())?
+                let mut b = mtp_batch(load, &mut engine, &mut drafter, cap, &sl)?;
+                drive_tuned(&mut b, &mut jobs, tuner.as_deref())?
             }
             false => {
-                let mut spec = mtp_solo(o, &mut engine, &mut drafter, depth, &sl)?;
-                serve_tuned(settings, &mut jobs, tuner.as_deref(), "mtp", &mut spec)?
+                let mut s = mtp_solo(o, &mut engine, &mut drafter, depth, &sl)?;
+                serve_tuned(settings, &mut jobs, tuner.as_deref(), "mtp", &mut s)?
             }
         };
         let (Some(asked), Some(tuner), Some(kept)) = (asked, &tuner, &mut kept) else {
             break;
         };
         let start = Instant::now();
-        drop(engine);
-        drop(drafter);
+        drop((engine, drafter));
         let open = |r: &Recipe| {
             let parts = (&kept.graph, &kept.weights, kept.ple.as_ref());
             let mut engine = open_engine(o, None, parts, r, settings)?;
@@ -337,6 +350,7 @@ fn attach_mtp_kv(
     engine: &Engine,
     drafter: &mut MtpDrafter,
 ) -> Result<(), String> {
+    use tessera_engine::kv::StoreKind::{Ram, Remote, Ssd};
     if engine.host_tier_info().is_some() {
         return Ok(());
     }
@@ -345,14 +359,12 @@ fn attach_mtp_kv(
     };
     for tier in &mut cfg.tiers {
         match &mut tier.store {
-            tessera_engine::kv::StoreKind::Ssd { path, bytes, .. } => {
+            Ssd { path, bytes, .. } => {
                 path.push("mtp");
                 *bytes = (*bytes / 16).max(256 << 20);
             }
-            tessera_engine::kv::StoreKind::Ram { bytes } => {
-                *bytes = (*bytes / 16).max(64 << 20);
-            }
-            tessera_engine::kv::StoreKind::Remote { .. } => {}
+            Ram { bytes } => *bytes = (*bytes / 16).max(64 << 20),
+            Remote { .. } => {}
         }
     }
     drafter
@@ -360,21 +372,17 @@ fn attach_mtp_kv(
         .map_err(|e| format!("mtp kv store: {e}"))
 }
 
-/// Loads an MLA target and its MTP layer, then serves.
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
-    let o = load.options;
-    let depth = load.count("--mtp", 1);
-    let manifest = o.manifest();
-    if tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, manifest) {
+    let (o, depth) = (load.options, load.count("--mtp", 1));
+    if tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, o.manifest()) {
         return open_hy4_dfly(load, settings, depth);
     }
     let b = begin(load, &settings, o.slots > 1)?;
     let (target_links, draft_links) = split_links(b.links);
-    let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);
     let pair = phase(&o.progress, "read model", |_| {
-        tessera_bundle::mtp::load(&o.model, (at, b.steps), &rules, &config, manifest)
+        tessera_bundle::mtp::load(&o.model, (at, b.steps), &b.rules, &config, b.manifest)
             .map_err(|e| e.to_string())
     })?;
     let (layer, target) = Layer::split(pair);
@@ -383,21 +391,17 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     if attach_kv(o, &settings, &mut engine)? && o.slots > 1 {
         attach_mtp_kv(o, &settings, &engine, &mut drafter)?;
     }
-    let seconds = start.elapsed().as_secs_f64();
+    let secs = b.start.elapsed().as_secs_f64();
+    let (dev, lyr, slots) = (engine.device(), layer.layer, o.slots);
     note!(
         o.progress,
-        "{}: loaded target + mtp (layer {}, depth {depth}, slots {}) in {seconds:.1} s",
-        engine.device(),
-        layer.layer,
-        o.slots,
+        "{dev}: loaded target + mtp (layer {lyr}, depth {depth}, slots {slots}) in {secs:.1} s"
     );
-    let max_decode = (o.slots * (depth + 1)).min(settings.own_rows);
+    let max_decode = (slots * (depth + 1)).min(settings.own_rows);
     check_lowering(o, &mut engine, Some(max_decode))?;
     warm_mtp(o, &mut drafter, max_decode)?;
-    let batched = o.slots > 1;
-    let tuned = load.on("--tune") && !o.ranks.follows();
+    let (batched, tuned) = (slots > 1, load.on("--tune") && !o.ranks.follows());
     let graph = tuned.then(|| target.graph.clone());
-    // Single-rank `--tune` keeps weights to reopen on apply.
     let kept = (tuned && o.ranks.alone()).then(|| Kept {
         graph: target.graph.clone(),
         weights: std::mem::replace(&mut target.weights, Weights::Held(Vec::new())),
@@ -445,45 +449,46 @@ fn split_dual(links: Option<Links>) -> (Option<Links>, Option<DraftLinks>, Optio
     )
 }
 
-/// Loads an MLA target with DFlash and MTP drafters.
 fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
-    let o = load.options;
+    let (o, depth) = (load.options, load.count("--mtp", 1));
     let draft_dir = super::draft::draft_path(load.given("--draft"), &o.model);
-    let depth = load.count("--mtp", 1);
     let b = begin(load, &settings, o.slots > 1)?;
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
-    let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at_batch = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);
-    // Drop each pair before the next, to limit open files.
     let (mut drafter, dflash_block, mut taps) = {
         let pair = phase(&o.progress, "read dflash", |_| {
             tessera_bundle::dflash::load(
                 [&o.model, draft_dir],
                 (at_batch, b.steps),
-                &rules,
+                &b.rules,
                 &config,
-                manifest,
+                b.manifest,
             )
             .map_err(|e| e.to_string())
         })?;
-        let drafter = open_drafter(o, dflash_links, &pair, &settings)?;
         let taps: Vec<u64> = pair.target_layers.iter().map(|&l| l + 1).collect();
-        (drafter, pair.block, taps)
+        (
+            open_drafter(o, dflash_links, &pair, &settings)?,
+            pair.block,
+            taps,
+        )
     };
     let (mut mtp, mtp_layer) = {
         let pair = phase(&o.progress, "read mtp", |_| {
-            tessera_bundle::mtp::load(&o.model, (at_batch, b.steps), &rules, &config, manifest)
+            tessera_bundle::mtp::load(&o.model, (at_batch, b.steps), &b.rules, &config, b.manifest)
                 .map_err(|e| e.to_string())
         })?;
         let (layer, _) = Layer::split(pair);
-        let mtp = open_mtp(o, mtp_links, &layer, &settings, None)?;
-        (mtp, layer.layer)
+        (
+            open_mtp(o, mtp_links, &layer, &settings, None)?,
+            layer.layer,
+        )
     };
     taps.push(mtp_layer + 1);
     let combined = phase(&o.progress, "read model", |_| {
         tessera_bundle::load_tapped(
-            &o.model, at_batch, &rules, b.steps, &config, manifest, &taps,
+            &o.model, at_batch, &b.rules, b.steps, &config, b.manifest, &taps,
         )
         .map_err(|e| e.to_string())
     })?;
@@ -491,7 +496,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     if attach_kv(o, &settings, &mut engine)? && o.slots > 1 {
         attach_mtp_kv(o, &settings, &engine, &mut mtp)?;
     }
-    let seconds = start.elapsed().as_secs_f64();
+    let seconds = b.start.elapsed().as_secs_f64();
     note!(
         o.progress,
         "{}: loaded target + dflash (block {dflash_block}) + mtp (layer {mtp_layer}, depth {depth}, slots {}) in {seconds:.1} s",
@@ -511,18 +516,9 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         &settings,
         batched,
     )?;
-    let auto = auto_batch_adaptive(
-        o.slots,
-        load.given("--spec-len").is_some(),
-        engine.moe_shape(),
-    );
-    let d_sl = fine_conf(spec_len(
-        load,
-        drafter.draft_k(),
-        CostModel::dual_dflash(),
-        false,
-        auto,
-    ));
+    let auto = auto_batch_adaptive(o.slots, load.on("--spec-len"), engine.moe_shape());
+    let d_k = drafter.draft_k();
+    let d_sl = fine_conf(spec_len(load, d_k, CostModel::dual_dflash(), false, auto));
     let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true, auto));
     let selector = DualSelector::new(d_sl, m_sl).with_mode_tokens(mode_tokens(&served.generate));
     if batched {
@@ -530,17 +526,16 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         let batch = BatchMtp::new_dual(&mut engine, &mut drafter, &mut mtp, depth, selector)
             .map_err(|e| e.to_string())?
             .with_knobs(knob);
-        run_batch_loop(load, batch, served)?;
-        let _ = engine.dismiss();
-        return Ok(());
+        drive_batch(load, &mut batch_options(load, batch), served)?;
+    } else {
+        let mut spec = DualSpeculate::new(&mut engine, &mut drafter, &mut mtp, depth)
+            .map_err(|e| e.to_string())?
+            .with_selector(selector);
+        if let Some(rows) = o.max_batch_rows {
+            spec = spec.with_prefill_chunk(rows);
+        }
+        serve(load, &settings, served, "dual", &mut spec)?;
     }
-    let mut spec = DualSpeculate::new(&mut engine, &mut drafter, &mut mtp, depth)
-        .map_err(|e| e.to_string())?
-        .with_selector(selector);
-    if let Some(rows) = o.max_batch_rows {
-        spec = spec.with_prefill_chunk(rows);
-    }
-    serve(load, &settings, served, "dual", &mut spec)?;
     let _ = engine.dismiss();
     Ok(())
 }

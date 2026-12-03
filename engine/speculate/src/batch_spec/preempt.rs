@@ -10,7 +10,7 @@ use tessera_engine_hooks::{Error, Event, Reason, Request, Sink, VisualPrompt};
 use tessera_lower::Wants;
 
 /// Emits a prefix-reuse event when `skip` rows were kept.
-pub(crate) fn notify_kept(sink: &mut Option<Sink>, skip: usize) {
+pub fn notify_kept(sink: &mut Option<Sink>, skip: usize) {
     if skip > 0
         && let Some(cb) = sink
     {
@@ -19,7 +19,7 @@ pub(crate) fn notify_kept(sink: &mut Option<Sink>, skip: usize) {
 }
 
 /// Validates and appends `request` to `waiting`, or finishes at once.
-pub(crate) fn queue_request(
+pub fn queue_request(
     waiting: &mut VecDeque<(Request, Sink)>,
     max_ctx: usize,
     request: Request,

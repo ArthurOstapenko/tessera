@@ -22,7 +22,7 @@ mod admit_test;
 /// Default maximum rows per prefill chunk.
 pub(crate) const DEFAULT_CHUNK: usize = tessera_engine_settings::FAST_MAX_ROWS;
 
-pub(crate) mod mode;
+pub mod mode;
 use mode::Mode;
 #[cfg(test)]
 mod mode_test;
@@ -32,24 +32,24 @@ pub(crate) mod tuned;
 mod tuned_test;
 mod wire;
 use preempt::{PausedActive, PausedPrefill, ResumeState};
-pub(crate) use preempt::{notify_kept, queue_request};
-pub(crate) use wire::{RoundHost, drive_follow, drive_step};
+pub use preempt::{notify_kept, queue_request};
+pub use wire::{RoundHost, drive_follow, drive_step};
 
 /// Boundary checkpoints and peak rows of a kept tail.
 pub(crate) type Snap = (Vec<(usize, u32)>, usize);
 
 /// Shared target, slot pool, and prefix state for batched decoders.
-pub(crate) struct BatchCore<'a> {
-    pub(crate) target: &'a mut dyn Hooks,
-    pub(crate) prefill_chunk: usize,
-    pub(crate) max_ctx: usize,
-    pub(crate) waiting: VecDeque<(Request, Sink)>,
+pub struct BatchCore<'a> {
+    pub target: &'a mut dyn Hooks,
+    pub prefill_chunk: usize,
+    pub max_ctx: usize,
+    pub waiting: VecDeque<(Request, Sink)>,
     pub(crate) free: Vec<u32>,
-    pub(crate) kept: Option<Kept>,
+    pub kept: Option<Kept>,
     pub(crate) admit: Box<dyn admit::Admit>,
     /// KV pool growth, then idle pool size, as percents.
     pub(crate) pool: [usize; 2],
-    pub(crate) hash: u32,
+    pub hash: u32,
 }
 
 impl<'a> BatchCore<'a> {
@@ -88,7 +88,7 @@ impl<'a> BatchCore<'a> {
         }
     }
 
-    pub(crate) fn reuse(&mut self, slots: usize) -> bool {
+    pub fn reuse(&mut self, slots: usize) -> bool {
         if self.target.stateful() && !self.target.exact_tail_reusable() {
             return false;
         }
@@ -101,7 +101,7 @@ impl<'a> BatchCore<'a> {
     }
 
     /// Restores extra prefix pages from the KV store past `skip`.
-    pub(crate) fn restore_store(
+    pub fn restore_store(
         &mut self,
         slot: u32,
         tokens: &[u32],
@@ -115,7 +115,7 @@ impl<'a> BatchCore<'a> {
     }
 
     /// Frees `slot`, or keeps its tail when `exact` is set.
-    pub(crate) fn retire(
+    pub fn retire(
         &mut self,
         slot: u32,
         mut history: Vec<u32>,
@@ -195,7 +195,7 @@ impl<'a> BatchCore<'a> {
     }
 
     /// Builds `ActiveSeq` after picking `anchor` for a finished prompt.
-    pub(crate) fn accept_prefill(
+    pub fn accept_prefill(
         &mut self,
         slot: u32,
         request: Request,
@@ -254,7 +254,7 @@ impl<'a> BatchCore<'a> {
 }
 
 /// Builds verify rows, spans, and sampling flag.
-pub(crate) fn verify_rows<T>(
+pub fn verify_rows<T>(
     active: &[T],
     max_ctx: usize,
     seq_of: impl Fn(&T) -> &ActiveSeq,
@@ -272,21 +272,20 @@ pub(crate) fn verify_rows<T>(
     (rows, spans, sampling)
 }
 
-pub(crate) use tessera_engine_hooks::{retire_finished, retire_from};
-
 pub(crate) use tessera_engine_hooks::prefill_len;
+pub use tessera_engine_hooks::{retire_finished, retire_from};
 
 /// One active request decoded inside a shared speculative batch.
-pub(crate) struct ActiveSeq {
-    pub(crate) slot: u32,
-    pub(crate) request: Request,
-    pub(crate) sink: Option<Sink>,
+pub struct ActiveSeq {
+    pub slot: u32,
+    pub request: Request,
+    pub sink: Option<Sink>,
     /// Next target position (prompt length plus emitted tokens).
-    pub(crate) start: usize,
+    pub start: usize,
     /// Last committed token, verified at row 0 next round.
-    pub(crate) anchor: u32,
+    pub anchor: u32,
     /// Current round's proposed draft tokens.
-    pub(crate) drafts: Vec<u32>,
+    pub drafts: Vec<u32>,
     /// Per-sequence adaptive draft length estimator.
     pub(crate) spec: SpecLen,
     /// Draft softmax log-probabilities for the current round.
@@ -295,7 +294,7 @@ pub(crate) struct ActiveSeq {
     pub(crate) draft_vocab: DraftVocabState,
     pub(crate) emitted: usize,
     /// Set on rank 0 when client drops the stream.
-    pub(crate) cancelled: bool,
+    pub cancelled: bool,
     /// Active solo DFlash/MTP state when decoding alone.
     pub(crate) solo: Option<DualState>,
     /// Multi-slot DFlash + deferred MTP state when `dflash.slots() > 1`.
@@ -311,7 +310,7 @@ pub(crate) struct ActiveSeq {
 
 impl ActiveSeq {
     /// Applies target verify outputs, emitting tokens and returning finish status.
-    pub(crate) fn apply_verify(
+    pub fn apply_verify(
         &mut self,
         k: usize,
         off: usize,
@@ -368,14 +367,14 @@ impl ActiveSeq {
         )
     }
     /// The room for drafts in the next verify.
-    pub(crate) fn room(&self, max_ctx: usize) -> usize {
+    pub fn room(&self, max_ctx: usize) -> usize {
         let rem = self.request.max_tokens.saturating_sub(self.emitted);
         let ctx_rem = max_ctx.saturating_sub(self.start);
         rem.saturating_sub(1).min(ctx_rem.saturating_sub(1))
     }
 
     /// Appends the anchor's row and `k` draft rows.
-    pub(crate) fn verify(&self, rows: &mut Vec<Row>, k: usize) {
+    pub fn verify(&self, rows: &mut Vec<Row>, k: usize) {
         let block = self.drafts[..k].iter().copied();
         span(
             rows,
@@ -389,7 +388,7 @@ impl ActiveSeq {
 /// Surviving session state handed from verify to batched MTP draft.
 pub(crate) struct DraftJob {
     pub(crate) active_idx: usize,
-    pub(crate) slot: u32,
+    pub slot: u32,
     pub(crate) old_start: u32,
     pub(crate) new_start: usize,
     pub(crate) committed: Vec<u32>,
@@ -398,18 +397,18 @@ pub(crate) struct DraftJob {
 }
 
 /// Newly admitted session synchronized across ranks.
-pub(crate) struct Admitted {
-    pub(crate) slot: u32,
+pub struct Admitted {
+    pub slot: u32,
     pub(crate) skip: usize,
-    pub(crate) request: Request,
-    pub(crate) sink: Option<Sink>,
+    pub request: Request,
+    pub sink: Option<Sink>,
 }
 
 /// Admitted sequence advancing through chunked prompt prefill.
 pub(crate) struct PrefillSeq {
-    pub(crate) slot: u32,
-    pub(crate) request: Request,
-    pub(crate) sink: Option<Sink>,
+    pub slot: u32,
+    pub request: Request,
+    pub sink: Option<Sink>,
     pub(crate) pos: usize,
     pub(crate) mtp_valid: usize,
     pub(crate) solo_mode: bool,
@@ -500,6 +499,7 @@ impl<'a> BatchMtp<'a> {
 }
 
 /// Public driver methods shared by the batched speculative decoders.
+#[macro_export]
 macro_rules! batch_methods {
     ($ty:ident $(, $flag:ident)?) => {
         impl $ty<'_> {
@@ -518,7 +518,7 @@ macro_rules! batch_methods {
 
             /// Queues an answer. Unfit requests finish at once.
             pub fn submit(&mut self, request: Request, sink: Sink) {
-                queue_request(&mut self.core.waiting, self.core.max_ctx, request, sink);
+                $crate::dfly_host::queue_request(&mut self.core.waiting, self.core.max_ctx, request, sink);
             }
 
             /// Whether any answer is waiting, prefilling, decoding, or paused.
@@ -531,18 +531,18 @@ macro_rules! batch_methods {
 
             /// Runs one round: admit, prefill, verify, and draft.
             pub fn step(&mut self) -> Result<bool, Error> {
-                drive_step(self)
+                $crate::dfly_host::drive_step(self)
             }
 
             /// Follower rank loop executing rank 0's batched rounds.
             pub fn follow(&mut self) -> Result<(), Error> {
-                drive_follow(self)
+                $crate::dfly_host::drive_follow(self)
             }
         }
     };
 }
-pub(crate) use batch_methods;
 
+pub use crate::batch_methods;
 batch_methods!(BatchMtp, reuse);
 
 impl<'a> RoundHost<'a> for BatchMtp<'a> {

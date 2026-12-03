@@ -24,3 +24,17 @@ pub use dual::{DualSelector, DualSpeculate};
 pub use mtp_draft::{MtpDrafter, MtpSpeculate};
 pub use spec_len::{CostModel, ModeTokens, SpecLen};
 pub use speculate::{Drafter, SpecStats, Speculate};
+
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub mod dfly_host {
+    pub use crate::batch_dual::interleave::Work;
+    pub use crate::batch_dual::{
+        DualCfg, admit_dual_queue, admit_one, dual_ensure_pages, dual_ensure_slot_pages,
+        pack_prefill, record_round_timing, run_prefill_taps, step_verified_seq, taps_slice,
+    };
+    pub use crate::batch_spec::{
+        ActiveSeq, Admitted, BatchCore, RoundHost, drive_follow, drive_step, notify_kept,
+        queue_request, retire_finished, retire_from, verify_rows,
+    };
+}

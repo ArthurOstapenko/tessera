@@ -24,7 +24,7 @@ impl Ask {
 }
 
 /// Chooses on rank 0. Other ranks replay the result.
-pub(crate) trait Admit: Send {
+pub trait Admit: Send {
     fn admit(&mut self, ask: Ask) -> bool;
 }
 

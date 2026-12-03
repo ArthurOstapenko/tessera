@@ -2,7 +2,7 @@
 
 /// A batch's work at one point in a round.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Work {
+pub struct Work {
     /// Requests with prompt rows left.
     pub prefilling: usize,
     /// Requests that decode.
@@ -12,7 +12,7 @@ pub(crate) struct Work {
 }
 
 /// Chooses the rounds that run prefill. Ranks must agree.
-pub(crate) trait Interleave: Send {
+pub trait Interleave: Send {
     /// Whether this round runs a prefill step.
     fn prefill(&mut self, work: Work) -> bool;
     /// A prefill step fed `rows` and left `work`.

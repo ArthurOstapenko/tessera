@@ -16,6 +16,7 @@ use tessera_lower::{Cache, Device, PEEK, Slot, Wants};
 use tessera_run::{Run, open};
 use tessera_run_device as _;
 
+mod batch_dfly;
 mod model;
 mod owned;
 mod ple;
@@ -35,6 +36,7 @@ mod target;
 mod target_test;
 pub mod testing;
 
+pub use batch_dfly::BatchDfly;
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };

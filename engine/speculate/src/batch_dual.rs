@@ -9,16 +9,17 @@ use crate::spec_len::SpecLen;
 use crate::spec_loop::span;
 use crate::speculate::{Drafter, TapJob};
 use std::collections::VecDeque;
-use tessera_engine_hooks::Kept;
 use tessera_engine_hooks::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
 use tessera_engine_hooks::{
-    EXACT_SPLIT_MIN_PROMPT, Error, Head, Hooks, Row, TapsBuf, TapsIn, VerifyOut,
+    EXACT_SPLIT_MIN_PROMPT, Error, Head, Hooks, Kept, Row, TapsBuf, TapsIn, VerifyOut,
 };
 use tessera_lower::Wants;
 
 mod dflash;
+mod shared;
+pub use shared::*;
 mod dual_batch;
-mod interleave;
+pub mod interleave;
 #[cfg(test)]
 mod interleave_test;
 
@@ -67,35 +68,8 @@ pub(crate) fn push_tail(buf: &mut Vec<f32>, src: &[f32], width: usize) {
 }
 
 impl<'a> BatchMtp<'a> {
-    pub(crate) fn max_pool_pages(&self) -> usize {
-        if self.drafter.lanes().is_some() {
-            self.core
-                .target
-                .max_pool_pages()
-                .min(self.drafter.max_pool_pages())
-        } else {
-            self.core.target.max_pool_pages()
-        }
-    }
-
     pub(crate) fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
-        let max = self.max_pool_pages();
-        let percent = self.core.pool[0];
-        let grow = |k: &Kept| k.grow_target(min_pages, max, percent);
-        let Some((cur, target)) = self.core.kept.as_ref().and_then(grow) else {
-            return Ok(false);
-        };
-        let got = self.core.target.resize_kv_pool(target)?;
-        if self.drafter.lanes().is_some()
-            && let Err(e) = self.drafter.resize_kv_pool(got)
-        {
-            let _ = self.core.target.resize_kv_pool(cur);
-            return Err(e);
-        }
-        if let Some(kept) = &mut self.core.kept {
-            kept.expand(got);
-        }
-        Ok(got > cur)
+        dual_grow_kv_pool(&mut self.core, self.drafter, min_pages)
     }
 
     pub(crate) fn maybe_shrink_kv_pool(&mut self) {
@@ -127,80 +101,12 @@ impl<'a> BatchMtp<'a> {
         }
     }
 
-    fn with_page_growth(
-        &mut self,
-        mut grow: impl FnMut(&mut Self) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        loop {
-            match grow(self) {
-                Ok(()) => return Ok(()),
-                Err(Error::Kept(tessera_kv::Error::NoRoom(extra))) => {
-                    let cur = self.core.kept.as_ref().map_or(0, Kept::pool_pages);
-                    let max = self.max_pool_pages();
-                    if cur >= max {
-                        return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
-                    }
-                    let target = self.core.grown(cur).max(cur + extra).min(max);
-                    if !self.grow_kv_pool(target)? {
-                        return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
     pub(crate) fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
-        self.with_page_growth(|this| {
-            let Some(kept) = &mut this.core.kept else {
-                return Ok(());
-            };
-            let Some(page) = this.core.target.lanes().map(|l| l.page) else {
-                return Ok(());
-            };
-            let copies = {
-                let t_lanes = this.core.target.lanes_mut().expect("target lanes");
-                let mut d_lanes = this.drafter.lanes_mut();
-                kept.grow_rows_with(rows, |slot, pages| {
-                    t_lanes.set(slot, pages);
-                    if let Some(dl) = d_lanes.as_deref_mut() {
-                        dl.set(slot, pages);
-                    }
-                })?
-            };
-            if !copies.is_empty() {
-                this.core.target.copy_kept_pages(page, &copies, None)?;
-                this.drafter.copy_kept_pages(page, &copies)?;
-            }
-            Ok(())
-        })
+        dual_ensure_pages(&mut self.core, self.drafter, rows)
     }
 
     pub(crate) fn ensure_slot_pages(&mut self, slot: u32, need: usize) -> Result<(), Error> {
-        self.with_page_growth(|this| {
-            let Some(kept) = &mut this.core.kept else {
-                return Ok(());
-            };
-            let Some(page) = this.core.target.lanes().map(|l| l.page) else {
-                return Ok(());
-            };
-            let copies = {
-                let (changed, copies) = kept.grow(slot, need)?;
-                if let Some(pages) = changed {
-                    let t_lanes = this.core.target.lanes_mut().expect("target lanes");
-                    t_lanes.set(slot, pages);
-                    if let Some(dl) = this.drafter.lanes_mut() {
-                        dl.set(slot, pages);
-                    }
-                }
-                copies
-            };
-            if !copies.is_empty() {
-                this.core.target.copy_kept_pages(page, &copies, None)?;
-                this.drafter.copy_kept_pages(page, &copies)?;
-            }
-            Ok(())
-        })
+        dual_ensure_slot_pages(&mut self.core, self.drafter, slot, need)
     }
 
     /// Pairs a dual-tapped target with DFlash and MTP drafters.
@@ -659,15 +565,15 @@ impl<'a> BatchMtp<'a> {
     }
 }
 
-pub(crate) struct PackedSlice<P> {
-    pub(crate) seq: P,
-    pub(crate) pos0: usize,
-    pub(crate) off: usize,
-    pub(crate) len: usize,
+pub struct PackedSlice<P> {
+    pub seq: P,
+    pub pos0: usize,
+    pub off: usize,
+    pub len: usize,
 }
 
 /// Packs shortest-remaining prefill sequences into one target batch within `budget`.
-pub(crate) fn pack_prefill<P>(
+pub fn pack_prefill<P>(
     prefilling: &mut VecDeque<P>,
     mut budget: usize,
     tail_split: usize,
@@ -717,7 +623,7 @@ pub(crate) fn pack_prefill<P>(
 }
 
 /// Runs target prefill with taps, sampling finals when present.
-pub(crate) fn run_prefill_taps<P>(
+pub fn run_prefill_taps<P>(
     target: &mut dyn Hooks,
     rows: &[Row],
     packed: &[PackedSlice<P>],
@@ -737,7 +643,7 @@ pub(crate) fn run_prefill_taps<P>(
 }
 
 /// Admits `tokens` into `kept`, shifting when `can_reuse` is set.
-pub(crate) fn admit_one(kept: &mut Kept, tokens: &[u32], can_reuse: bool) -> Option<(u32, usize)> {
+pub fn admit_one(kept: &mut Kept, tokens: &[u32], can_reuse: bool) -> Option<(u32, usize)> {
     if can_reuse {
         let limit = tokens.len().saturating_sub(1);
         kept.admit_shifted(tokens, limit)

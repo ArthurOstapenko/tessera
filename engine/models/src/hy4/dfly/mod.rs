@@ -113,11 +113,11 @@ impl DflyConfig {
     }
 
     /// Target tap indices: KV layers then final hidden.
-    pub fn target_taps(&self, target_layers: u64) -> Vec<u64> {
+    pub fn target_taps(&self, t: u64) -> Vec<u64> {
         self.target_kv_layers
             .iter()
-            .map(|&l| target_layers + 2 + l)
-            .chain([target_layers + 1])
+            .map(|&l| t + 2 + l)
+            .chain([t + 1])
             .collect()
     }
 
@@ -138,12 +138,12 @@ impl DflyConfig {
             (CTX_KV, self.layers * self.kv_dim()),
             (Seqs, self.slots),
         ]
-        .into_iter()
         .map(|(n, v)| Dim::fixed(n, v))
-        .collect();
+        .into();
         dims.extend([
             Dim::bounded(Context, self.max_context),
             Dim::bounded(Rows, self.max_context),
+            Dim::bounded(Picks, self.slots.max(1)),
         ]);
         dims
     }
@@ -209,11 +209,13 @@ impl DflyWeights {
 pub fn stepper(c: &DflyConfig) -> Graph {
     let m = Model::new(c.dims());
     let w = DflyWeights::declare(&m);
-    let kv_rows: DimExpr = DimExpr::Dim(Rows) + DimExpr::Dim(BLOCK);
+    let queries: DimExpr = DimExpr::Dim(Picks) * DimExpr::Dim(BLOCK);
+    let kv_rows: DimExpr = DimExpr::Dim(Rows) + queries.clone();
     let p = |role, s: Vec<DimExpr>, dt| Port {
         role,
         ty: TensorType::new(Shape(s), dt),
     };
+    let qv = || vec![queries.clone()];
     let [
         block_tokens,
         block_pos,
@@ -227,39 +229,42 @@ pub fn stepper(c: &DflyConfig) -> Graph {
     ] = m.entry(
         EntryKind::Step,
         [
-            p(Role::Tokens, vec![BLOCK.into()], DType::U32),
-            p(Role::Positions, vec![BLOCK.into()], DType::U32),
-            p(Role::Positions, vec![BLOCK.into()], DType::U32),
-            p(Role::Slots, vec![BLOCK.into()], DType::U32),
+            p(Role::Tokens, qv(), DType::U32),
+            p(Role::Positions, qv(), DType::U32),
+            p(Role::Positions, qv(), DType::U32),
+            p(Role::Slots, qv(), DType::U32),
             p(Role::Taps, vec![Rows.into(), CTX_KV.into()], DType::F32),
-            p(Role::Taps, vec![1u64.into(), Hidden.into()], DType::F32),
+            p(Role::Taps, vec![Picks.into(), Hidden.into()], DType::F32),
             p(Role::Positions, vec![kv_rows.clone()], DType::U32),
             p(Role::Slots, vec![kv_rows], DType::U32),
-            p(Role::Taps, vec![BLOCK.into(), 1u64.into()], DType::F32),
+            p(Role::Taps, vec![queries.clone(), 1u64.into()], DType::F32),
         ],
     );
-    let kv_ty = TensorType::new(
-        vec![Seqs.into(), Context.into(), 1u64.into(), LATENT + ROPE],
-        DType::F32,
-    );
+    let kv_sh = vec![Seqs.into(), Context.into(), 1u64.into(), LATENT + ROPE];
+    let kv_ty = TensorType::new(kv_sh, DType::F32);
     let kv_caches: Vec<Kept> = (0..c.layers).map(|_| m.kept(kv_ty.clone())).collect();
-    let scale = 1.0 / ((c.nope + c.rope) as f32).sqrt();
-    let kv_dim = c.kv_dim();
+    let (scale, kv_dim) = (1.0 / ((c.nope + c.rope) as f32).sqrt(), c.kv_dim());
     let mask = if c.window > 0 && c.window < c.max_context {
         Mask::Back(c.window - 1)
     } else {
         Mask::Causal
     };
+    let ph = || vec![Picks.into(), Hidden.into()];
+    let pbh = || vec![Picks.into(), BLOCK.into(), Hidden.into()];
 
-    let [h_draft] = m.composite(Composite::Model, || {
+    let [h_draft, e0_emb] = m.composite(Composite::Model, || {
         let emb = m.embed(&block_tokens, &w.embed);
-        let e0 = emb.slice(0, 0u64, 1u64).rms_norm(&w.mtp_enorm, c.eps);
-        let h0 = target_hid.rms_norm(&w.mtp_hnorm, c.eps);
-        let fused0 = e0
-            .concat(&h0)
+        let e0_raw = emb.reshape(pbh()).slice(1, 0u64, 1u64).reshape(ph());
+        let fused0 = e0_raw
+            .clone()
+            .rms_norm(&w.mtp_enorm, c.eps)
+            .concat(&target_hid.rms_norm(&w.mtp_hnorm, c.eps))
             .matmul(&w.mtp_eh_proj)
-            .mul_vector(&w.mtp_gate);
-        let mut h = emb.add(&fused0.expand(0, BLOCK).mul(&slot0_mask.expand(1, Hidden)));
+            .mul_vector(&w.mtp_gate)
+            .reshape(vec![Picks.into(), 1u64.into(), Hidden.into()])
+            .expand(1, BLOCK)
+            .reshape(vec![queries.clone(), Hidden.into()]);
+        let mut h = emb.add(&fused0.mul(&slot0_mask.expand(1, Hidden)));
 
         for (l, layer) in w.layers.iter().enumerate() {
             let [a_out] = m.composite(Composite::Attention, || {
@@ -268,30 +273,24 @@ pub fn stepper(c: &DflyConfig) -> Graph {
                     .matmul(&layer.attn.q_a)
                     .rms_norm(&layer.attn.q_norm, c.eps)
                     .matmul(&layer.attn.q_b)
-                    .reshape(vec![BLOCK.into(), Heads.into(), NOPE + ROPE]);
+                    .reshape(vec![queries.clone(), Heads.into(), NOPE + ROPE]);
                 let q_rope = q
                     .slice(2, NOPE, ROPE)
                     .rope(&rope_pos, c.rope_theta, Pairs::Adjacent);
                 let kv = x.matmul(&layer.attn.kv_a);
-                let latent = kv
-                    .slice(1, 0u64, LATENT)
-                    .rms_norm(&layer.attn.kv_norm, c.eps);
-                let k_pe = kv
-                    .slice(1, LATENT, ROPE)
-                    .rope(&rope_pos, c.rope_theta, Pairs::Adjacent);
+                let (la, pe) = (kv.slice(1, 0u64, LATENT), kv.slice(1, LATENT, ROPE));
+                let latent = la.rms_norm(&layer.attn.kv_norm, c.eps);
+                let k_pe = pe.rope(&rope_pos, c.rope_theta, Pairs::Adjacent);
                 let kv_hist = ctx_kv.slice(1, l as u64 * kv_dim, kv_dim);
                 let kv_both = join_rows(&kv_hist, &latent.concat(&k_pe)).reshape(vec![
-                    DimExpr::Dim(Rows) + DimExpr::Dim(BLOCK),
+                    DimExpr::Dim(Rows) + queries.clone(),
                     1u64.into(),
                     LATENT + ROPE,
                 ]);
                 let k_all = kv_both.append(&kv_caches[l], [&kv_slots, &kv_pos]);
                 let set = || {
-                    layer.attn.kv_b.stored().reshape(vec![
-                        Heads.into(),
-                        NOPE + HeadDim,
-                        LATENT.into(),
-                    ])
+                    let sh = vec![Heads.into(), NOPE + HeadDim, LATENT.into()];
+                    layer.attn.kv_b.stored().reshape(sh)
                 };
                 let swap = [1, 0, 2];
                 let to_lat = set().slice(1, 0u64, NOPE).permute(&[0, 2, 1]);
@@ -316,35 +315,39 @@ pub fn stepper(c: &DflyConfig) -> Graph {
                     .permute(&swap);
                 let gate = x.matmul(&layer.attn.linear_gate).act(Act::Sigmoid);
                 [attn
-                    .reshape(vec![BLOCK.into(), Heads * HeadDim])
+                    .reshape(vec![queries.clone(), Heads * HeadDim])
                     .mul(&gate)
                     .matmul(&layer.attn.o)
                     .rms_norm(&layer.attn.post_proj_norm, c.eps)]
             });
             h = h.add(&a_out);
-
             let [m_out] = m.composite(Composite::Mlp, || {
                 [layer.mlp.eval(&h.rms_norm(&layer.post_attn_norm, c.eps))]
             });
             h = h.add(&m_out);
         }
-        [h.rms_norm(&w.final_norm, c.eps)]
+        [h.rms_norm(&w.final_norm, c.eps), e0_raw]
     });
-    let mut prev_tok = block_tokens.slice(0, 0u64, 1u64);
+    let h_draft_3d = h_draft.reshape(pbh());
+    let mut prev_emb = e0_emb;
     let mut drafted: Vec<Tensor> = Vec::with_capacity(c.draft_k as usize);
     for s in 0..c.draft_k {
-        let h_s = h_draft.slice(0, s + 1, 1u64);
-        let e_prev = m.embed(&prev_tok, &w.embed);
+        let h_s = h_draft_3d.slice(1, s + 1, 1u64).reshape(ph());
         let comb = h_s
             .rms_norm(&w.hc_hidden_norm, c.eps)
-            .concat(&e_prev.rms_norm(&w.hc_embed_norm, c.eps));
+            .concat(&prev_emb.rms_norm(&w.hc_embed_norm, c.eps));
         let gated = comb
             .matmul(&w.hc_gate)
             .act(Act::Silu)
             .mul(&comb.matmul(&w.hc_up));
-        let logits = h_s.add(&gated.matmul(&w.hc_down)).matmul(&w.head);
-        let tok = logits.top_k(1u64).reshape(vec![1u64.into()]);
-        prev_tok = tok.clone();
+        let tok = h_s
+            .add(&gated.matmul(&w.hc_down))
+            .matmul(&w.head)
+            .top_k(1u64)
+            .reshape(vec![Picks.into()]);
+        if s + 1 < c.draft_k {
+            prev_emb = m.embed(&tok, &w.embed);
+        }
         drafted.push(tok);
     }
     let out: Vec<(Role, &Tensor)> = drafted.iter().map(|t| (Role::Tokens, t)).collect();
@@ -358,11 +361,10 @@ pub fn shard(
     shares: &Shares,
     moe: impl Into<MoeShard>,
 ) -> Result<Sharded, VerifyError> {
-    let mut sharded = shard_mode(g, parts, shares, moe)?;
-    shard_topk(&mut sharded.graph, parts, shares);
-    sharded
-        .whole
-        .retain(|w| sharded.graph.weights[w.weight as usize].ty.placement == Placement::Replicated);
-    verify(&sharded.graph)?;
-    Ok(sharded)
+    let mut s = shard_mode(g, parts, shares, moe)?;
+    shard_topk(&mut s.graph, parts, shares);
+    s.whole
+        .retain(|w| s.graph.weights[w.weight as usize].ty.placement == Placement::Replicated);
+    verify(&s.graph)?;
+    Ok(s)
 }
