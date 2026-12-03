@@ -212,15 +212,23 @@ fn dfly_shards() {
         "dfly_num_hidden_layers": 2,
         "dfly_target_kv_layers": [25, 29],
         "dfly_mask_token_id": 120009,
-        "dfly_intermediate_size": 64
+        "dfly_intermediate_size": 64,
+        "dfly_context_local_window": null,
+        "dfly_target_index_topk": 2048
     }"#;
     let offered = [Offered::parse("config.json", json).unwrap()];
     let mut keys = Keys::new(&offered);
     let parsed = DflyConfig::read(&mut keys, &target, 3).expect("dfly config");
-    assert_eq!(parsed.layers, 2);
     assert_eq!(parsed.target_kv_layers, vec![25, 29]);
-    assert_eq!(parsed.mask_token, 120_009);
-    assert_eq!(parsed.intermediate, 64);
+    assert_eq!(
+        (
+            parsed.layers,
+            parsed.mask_token,
+            parsed.intermediate,
+            parsed.window
+        ),
+        (2, 120_009, 64, 2048)
+    );
 
     let c = DflyConfig::small();
     let g = stepper(&c);

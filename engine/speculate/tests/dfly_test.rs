@@ -53,6 +53,7 @@ fn dfly_pair(mut cfg: hy4::Config, max_context: u64) -> (Graph, Graph, Graph, df
         draft_k: 3,
         slots: 1,
         max_context,
+        window: if max_context >= 4096 { 8 } else { 2048 },
     };
     let mut plain_cfg = cfg.clone();
     plain_cfg.stack.taps.clear();
@@ -83,11 +84,12 @@ fn sample_req(max_tokens: usize) -> Request {
 
 fn collect_base(
     plain_g: Graph,
+    ctx: usize,
     target_w: &[Weight],
     settings: &Settings,
     max_tokens: usize,
 ) -> Vec<u32> {
-    let mut base = Engine::open(plain_g, 32, &Recipe::default(), settings).unwrap();
+    let mut base = Engine::open(plain_g, ctx, &Recipe::default(), settings).unwrap();
     base.load(target_w).unwrap();
     let mut out = Vec::new();
     base.generate(sample_req(max_tokens), &mut |ev| {
@@ -118,7 +120,7 @@ fn dfly_matches_target() {
     let target_w = synth_weights(&plain_g, 7);
     let dfly_w = synth_weights(&dfly_g, 19);
     let (settings, recipe) = (Settings::default(), Recipe::default());
-    let ref_toks = collect_base(plain_g, &target_w, &settings, 10);
+    let ref_toks = collect_base(plain_g, 32, &target_w, &settings, 10);
     let mut target = Engine::open(tapped_g, 32, &recipe, &settings).unwrap();
     target.load(&target_w).unwrap();
     let mut drafter = DflyDrafter::open(dfly_g, 32, dcfg.mask_token, &recipe, &settings).unwrap();
@@ -138,7 +140,7 @@ fn dfly_tp_matches_target() {
     let target_w = synth_weights(&plain_g, 7);
     let dfly_w = synth_weights(&dfly_g, 19);
     let (settings, recipe) = (host_settings(), Recipe::default());
-    let ref_toks = collect_base(plain_g, &target_w, &settings, 6);
+    let ref_toks = collect_base(plain_g, 32, &target_w, &settings, 6);
     let [[ts0, ts1], [tc0, tc1]] = loopback_links();
     let [[ds0, ds1], _] = loopback_links();
     let (tg_f, dg_f, s_f, r_f, mask) = (
@@ -189,10 +191,10 @@ fn dfly_tp_matches_target() {
     .unwrap();
     assert!((0..drafter.weight_count()).any(|at| drafter.share(at).is_some()));
     load_drafter(&mut drafter, &dfly_w);
-    let spec_toks = {
-        let mut spec = DflySpeculate::new(&mut target, &mut drafter).unwrap();
-        collect_spec(&mut spec, 6)
-    };
+    let spec_toks = collect_spec(
+        &mut DflySpeculate::new(&mut target, &mut drafter).unwrap(),
+        6,
+    );
     target.dismiss().unwrap();
     follower.join().unwrap();
     assert_eq!(spec_toks, ref_toks);
@@ -200,22 +202,10 @@ fn dfly_tp_matches_target() {
 
 fn check_dfly_ring_parity(cfg: hy4::Config, steps: usize) {
     let (plain_g, tapped_g, dfly_g, dcfg) = dfly_pair(cfg, 4096);
-    let target_w = synth_weights(&plain_g, 11);
-    let dfly_w = synth_weights(&dfly_g, 29);
+    assert!(tessera_lower::sliding_ring(&dfly_g, 0).is_some());
+    let (target_w, dfly_w) = (synth_weights(&plain_g, 11), synth_weights(&dfly_g, 29));
     let (settings, recipe) = (Settings::default(), Recipe::default());
-    let mut base = Engine::open(plain_g, 4096, &recipe, &settings).unwrap();
-    base.load(&target_w).unwrap();
-    assert!(
-        base.stateful(),
-        "hy4_small at ctx=4096 must use a sliding ring"
-    );
-    let mut ref_toks = Vec::new();
-    base.generate(sample_req(steps), &mut |ev| {
-        if let Event::Token(t) = ev {
-            ref_toks.push(t);
-        }
-    })
-    .unwrap();
+    let ref_toks = collect_base(plain_g, 4096, &target_w, &settings, steps);
     let mut target = Engine::open(tapped_g, 4096, &recipe, &settings).unwrap();
     target.load(&target_w).unwrap();
     assert!(target.stateful());
