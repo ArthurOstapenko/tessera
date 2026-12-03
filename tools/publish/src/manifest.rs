@@ -20,6 +20,8 @@ struct Want {
     features: BTreeSet<String>,
     default: bool,
     optional: bool,
+    /// A pinned git source: the url and the rev.
+    git: Option<(String, String)>,
 }
 
 pub(crate) fn manifest(meta: &Meta, out: &Out, owners: &Owners, rel: &Release) -> Result<Table> {
@@ -142,7 +144,18 @@ fn external(d: &Dep) -> Want {
         features: d.features.iter().cloned().collect(),
         default: d.uses_default_features,
         optional: d.optional,
+        git: d.source.as_deref().and_then(git_rev),
     }
+}
+
+/// The url and rev of a `git+<url>?rev=<rev>` source.
+fn git_rev(source: &str) -> Option<(String, String)> {
+    let rest = source.strip_prefix("git+")?;
+    let (url, rev) = rest
+        .split_once("?rev=")
+        .expect("a git dependency pins a rev");
+    let rev = rev.split('#').next().expect("split yields one piece");
+    Some((url.into(), rev.into()))
 }
 
 fn join(have: &mut Want, want: Want) {
@@ -152,6 +165,9 @@ fn join(have: &mut Want, want: Want) {
     have.features.extend(want.features);
     have.default |= want.default;
     have.optional &= want.optional;
+    if have.git.is_none() {
+        have.git = want.git;
+    }
 }
 
 /// The lowest version a requirement takes, as numbers.
@@ -165,6 +181,10 @@ fn entry(w: Want) -> Value {
     t.insert("version".into(), w.req.into());
     if let Some(path) = w.path {
         t.insert("path".into(), path.into());
+    }
+    if let Some((url, rev)) = w.git {
+        t.insert("git".into(), url.into());
+        t.insert("rev".into(), rev.into());
     }
     if let Some(package) = w.package {
         t.insert("package".into(), package.into());

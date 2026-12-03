@@ -5,19 +5,34 @@ use crate::state::Block;
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
-use tern_sdk::ui::{self, AskAlways, Bound, Extent, Token, Tone};
+use tern_sdk::ui::{self, AskAlways, Bound, Extent, MessageSide, Token, Tone};
 use tern_sdk::{Node, spans};
 
 /// The node for one block.
 pub(crate) fn view(block: &Block, now: Duration) -> Node<Msg> {
     match block {
         Block::Steps(steps) => steps.view(now),
-        Block::Answer(text) => ui::md(text.as_str()).into(),
+        Block::Answer { text, live } => ui::md(text.as_str()).stream(*live).into(),
         Block::Records(records) => records_view(records),
         Block::File { path, blob } => file_view(path, blob.as_ref()).into(),
         Block::Note(text) => note_view(text).into(),
         Block::Ask { command, answer } => ask_view(command, *answer),
         Block::Shown(node) => node.clone(),
+        Block::User(text) => ui::message()
+            .side(MessageSide::End)
+            .child(ui::md(text.as_str()))
+            .into(),
+    }
+}
+
+/// The node for one chat block. Answers are messages.
+pub(crate) fn chat(block: &Block, now: Duration) -> Node<Msg> {
+    match block {
+        Block::Answer { text, live } => {
+            let md = ui::md(text.as_str()).stream(*live);
+            ui::message().child(md).into()
+        }
+        other => view(other, now),
     }
 }
 

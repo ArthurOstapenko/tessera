@@ -89,6 +89,7 @@ pub struct Chat {
 impl Run<&Model> for Chat {
     fn run(self, model: &Model, sink: &mut dyn Sink) -> Result<(), Error> {
         let mut history = Vec::new();
+        sink.model(&model.info.name);
         while let Some(line) = sink.turn() {
             if line.trim().is_empty() {
                 break;

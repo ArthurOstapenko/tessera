@@ -37,6 +37,8 @@ pub(crate) struct Dep {
     pub uses_default_features: bool,
     pub features: Vec<String>,
     pub target: Option<String>,
+    /// `git+<url>?rev=<rev>` for a git dependency, else a registry.
+    pub source: Option<String>,
 }
 
 #[derive(Deserialize)]

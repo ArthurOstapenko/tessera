@@ -1,6 +1,9 @@
 //! Tern views for the `tesserax` command.
 
 mod blocks;
+mod compose;
+#[cfg(test)]
+mod compose_test;
 mod shown;
 #[cfg(test)]
 mod shown_test;
@@ -40,6 +43,8 @@ struct Shared {
 enum Msg {
     Allow,
     Deny,
+    /// The chat editor asked for the keys.
+    Focus,
 }
 
 impl Shared {
@@ -114,6 +119,15 @@ impl Sink for Tern {
     fn confirm(&mut self, command: &str) -> Option<bool> {
         self.0.change(|s, now| s.ask(command, now));
         self.0.wait(|s| s.answer())
+    }
+
+    fn model(&mut self, name: &str) {
+        self.0.change(|s, _| s.model = Some(name.into()));
+    }
+
+    fn turn(&mut self) -> Option<String> {
+        self.0.change(|s, _| s.begin_turn());
+        self.0.wait(|s| s.take_turn()).flatten()
     }
 
     fn progress(&self) -> Progress {

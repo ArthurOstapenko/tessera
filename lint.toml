@@ -109,6 +109,9 @@ Docker reads only this file format, so it cannot be Rust.""" },
     { path = ".dockerignore", reason = """\
 Keeps target/, .git and worktrees out of the Docker build context. \
 Docker reads only this file format.""" },
+    { path = "frontend/tern/src/chat.css", reason = """\
+The look of the tesserax chat composer inside Tern. \
+Tern takes a program's style as CSS text, so this sheet cannot be Rust.""" },
 ]
 
 # Rules that report in the findings and do not fail the run.

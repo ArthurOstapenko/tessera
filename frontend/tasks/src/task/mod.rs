@@ -99,6 +99,8 @@ pub trait Sink {
     fn turn(&mut self) -> Option<String> {
         None
     }
+    /// Names the chat's model, before the first turn.
+    fn model(&mut self, _name: &str) {}
     /// Where long steps, such as downloads and loads, report.
     fn progress(&self) -> Progress {
         Progress::default()

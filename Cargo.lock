@@ -2105,8 +2105,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "tern-sdk"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdd2e17898b82d216e8b70770271fa28d33c40b69d838af4ba1002bfecdcbb07"
+source = "git+https://github.com/stencil-hq/tern-sdk?rev=ee7f1fd6c7f55243327909ac8ad8fbbe02f22fab#ee7f1fd6c7f55243327909ac8ad8fbbe02f22fab"
 dependencies = [
  "base64 0.23.1",
  "libc",
