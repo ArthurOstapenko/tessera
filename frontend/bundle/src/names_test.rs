@@ -163,26 +163,52 @@ fn rules_decide() {
     );
 }
 
+/// Writes one minimal safetensors file for unit tests.
+pub(crate) fn write_safetensors(
+    path: &Path,
+    meta: Option<serde_json::Value>,
+    tensors: &[(&str, &str, &[usize], &[u8])],
+) {
+    let mut hdr = serde_json::Map::new();
+    if let Some(m) = meta {
+        hdr.insert("__metadata__".into(), m);
+    }
+    let mut data = Vec::new();
+    for &(name, dtype, shape, raw) in tensors {
+        let from = data.len();
+        data.extend_from_slice(raw);
+        hdr.insert(
+            name.into(),
+            json!({"dtype": dtype, "shape": shape, "data_offsets": [from, data.len()]}),
+        );
+    }
+    let text = serde_json::to_vec(&hdr).unwrap();
+    let mut bytes = (text.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(&text);
+    bytes.extend_from_slice(&data);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
 /// `slices` as f32 safetensors. Each slice's values are its index.
 fn written(dir: &Path, slices: &[Slice]) {
-    let mut header = serde_json::Map::new();
-    let mut data = Vec::new();
-    for (at, s) in slices.iter().enumerate() {
-        let from = data.len();
-        for _ in 0..s.shape.iter().product::<usize>() {
-            data.extend_from_slice(&(at as f32).to_le_bytes());
-        }
-        let entry = json!({"dtype": "F32", "shape": s.shape, "data_offsets": [from, data.len()]});
-        header.insert(s.name.clone(), entry);
-    }
-    let mut text = serde_json::to_string(&header).unwrap();
-    while !text.len().is_multiple_of(8) {
-        text.push(' ');
-    }
-    let mut bytes = (text.len() as u64).to_le_bytes().to_vec();
-    bytes.extend(text.as_bytes());
-    bytes.extend(data);
-    std::fs::write(dir.join("model.safetensors"), bytes).unwrap();
+    let bufs: Vec<Vec<u8>> = slices
+        .iter()
+        .enumerate()
+        .map(|(at, s)| {
+            (0..s.shape.iter().product::<usize>())
+                .flat_map(|_| (at as f32).to_le_bytes())
+                .collect()
+        })
+        .collect();
+    let specs: Vec<_> = slices
+        .iter()
+        .zip(&bufs)
+        .map(|(s, b)| (s.name.as_str(), "F32", s.shape.as_slice(), b.as_slice()))
+        .collect();
+    write_safetensors(&dir.join("model.safetensors"), None, &specs);
 }
 
 #[test]

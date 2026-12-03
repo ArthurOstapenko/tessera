@@ -467,20 +467,11 @@ fn melded_offer_and_rules() {
         "target_layer_ids": "[1,5,8]",
         "valid_vocab": "200"
     });
-    let mut hdr = serde_json::Map::from_iter([("__metadata__".into(), meta)]);
-    let mut body = Vec::new();
-    for (name, dtype, shape, raw) in &ts {
-        let s = body.len();
-        body.extend_from_slice(raw);
-        let entry =
-            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [s, body.len()]});
-        hdr.insert(name.clone(), entry);
-    }
-    let hb = serde_json::to_vec(&serde_json::Value::Object(hdr)).unwrap();
-    let mut raw = (hb.len() as u64).to_le_bytes().to_vec();
-    raw.extend_from_slice(&hb);
-    raw.extend_from_slice(&body);
-    std::fs::write(&path, raw).unwrap();
+    let specs: Vec<_> = ts
+        .iter()
+        .map(|(n, dt, sh, raw)| (n.as_str(), *dt, sh.as_slice(), raw.as_slice()))
+        .collect();
+    crate::names_test::write_safetensors(&path, Some(meta), &specs);
 
     let f_direct = open_melded(&path).unwrap().expect("direct");
     let f_dir = open_melded(&dir).unwrap().expect("dir");

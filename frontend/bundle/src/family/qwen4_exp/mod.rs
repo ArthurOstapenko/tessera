@@ -4,7 +4,9 @@
 mod qwen4_exp_test;
 
 use crate::Weights;
-use crate::arch::{Arch, Ask, Built, Spot, arch, parse_keys, push_routed_mlp, streamed};
+use crate::arch::{
+    Arch, Ask, Built, Spot, arch, parse_keys, push_routed_mlp, push_rules, streamed,
+};
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_opened};
 use serde::Deserialize;
@@ -123,105 +125,77 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
 
 /// Maps Qwen4 weight paths under prefix `lm`.
 pub fn rules_with(c: &Config, rotated: bool, lm: &str) -> Vec<Rule> {
-    let mut rules = Vec::new();
-    rules.push(("embed".into(), format!("{lm}.embed_tokens")));
-    rules.push(("head".into(), "lm_head".into()));
-    for (f, s) in [
-        ("norm", "hc_norm"),
-        ("down", "input_mix_weight_down"),
-        ("up", "input_mix_weight_up"),
-    ] {
-        rules.push((
-            format!("final_hc.{f}"),
-            format!("{lm}.hyper_connection_mixer.{s}"),
-        ));
-    }
+    let mut rules = vec![
+        ("embed".into(), format!("{lm}.embed_tokens")),
+        ("head".into(), "lm_head".into()),
+    ];
+    const HC: &str = "norm=hc_norm down=input_mix_weight_down up=input_mix_weight_up";
+    const HC_INJ: &str =
+        "norm=hc_norm down=input_mix_weight_down up=input_mix_weight_up inject=block_inject_weight";
+    const PLE: &str = "key_proj value_proj conv=conv1d norm_key norm_query norm_conv";
+    const LIN: &str = "q=in_proj_q k=in_proj_k v=in_proj_v z=in_proj_z b=in_proj_b a=in_proj_a conv_q=conv1d_q conv_k=conv1d_k conv_v=conv1d_v dt_bias a_log=A_log norm out=out_proj";
+    const FULL: &str = "q=q_proj k=k_proj v=v_proj q_norm k_norm o=o_proj";
+    const IDX: &str = "qk=index_qk_proj q_norm=q_layernorm k_norm=k_layernorm";
+    const MLP: &str = "gate=gate_proj up=up_proj down=down_proj";
+    push_rules(
+        &mut rules,
+        "final_hc",
+        &format!("{lm}.hyper_connection_mixer"),
+        HC,
+    );
     for (i, kind) in c.layers.iter().enumerate() {
         let at = format!("{lm}.layers.{i}");
         if c.ple_slot(i).is_some() {
-            for (f, s) in [
-                ("key_proj", "key_proj"),
-                ("value_proj", "value_proj"),
-                ("conv", "conv1d"),
-                ("norm_key", "norm_key"),
-                ("norm_query", "norm_query"),
-                ("norm_conv", "norm_conv"),
-            ] {
-                rules.push((format!("layers.{i}.ple.{f}"), format!("{at}.ple.{s}")));
-            }
+            push_rules(
+                &mut rules,
+                &format!("layers.{i}.ple"),
+                &format!("{at}.ple"),
+                PLE,
+            );
         }
-        for (hc_f, hc_s) in [
-            ("attn_hc", "attn_hyper_connection"),
-            ("mlp_hc", "mlp_hyper_connection"),
-        ] {
-            for (f, s) in [
-                ("norm", "hc_norm"),
-                ("down", "input_mix_weight_down"),
-                ("up", "input_mix_weight_up"),
-                ("inject", "block_inject_weight"),
-            ] {
-                rules.push((format!("layers.{i}.{hc_f}.{f}"), format!("{at}.{hc_s}.{s}")));
-            }
-        }
+        push_rules(
+            &mut rules,
+            &format!("layers.{i}.attn_hc"),
+            &format!("{at}.attn_hyper_connection"),
+            HC_INJ,
+        );
+        push_rules(
+            &mut rules,
+            &format!("layers.{i}.mlp_hc"),
+            &format!("{at}.mlp_hyper_connection"),
+            HC_INJ,
+        );
         match kind {
-            Mixing::Linear => {
-                for (f, s) in [
-                    ("q", "in_proj_q"),
-                    ("k", "in_proj_k"),
-                    ("v", "in_proj_v"),
-                    ("z", "in_proj_z"),
-                    ("b", "in_proj_b"),
-                    ("a", "in_proj_a"),
-                    ("conv_q", "conv1d_q"),
-                    ("conv_k", "conv1d_k"),
-                    ("conv_v", "conv1d_v"),
-                    ("dt_bias", "dt_bias"),
-                    ("a_log", "A_log"),
-                    ("norm", "norm"),
-                    ("out", "out_proj"),
-                ] {
-                    rules.push((
-                        format!("layers.{i}.linear.{f}"),
-                        format!("{at}.linear_attn.{s}"),
-                    ));
-                }
-            }
+            Mixing::Linear => push_rules(
+                &mut rules,
+                &format!("layers.{i}.linear"),
+                &format!("{at}.linear_attn"),
+                LIN,
+            ),
             Mixing::Full => {
-                for (f, s) in [
-                    ("q", "q_proj"),
-                    ("k", "k_proj"),
-                    ("v", "v_proj"),
-                    ("q_norm", "q_norm"),
-                    ("k_norm", "k_norm"),
-                    ("o", "o_proj"),
-                ] {
-                    rules.push((
-                        format!("layers.{i}.attn.{f}"),
-                        format!("{at}.self_attn.{s}"),
-                    ));
-                }
+                push_rules(
+                    &mut rules,
+                    &format!("layers.{i}.attn"),
+                    &format!("{at}.self_attn"),
+                    FULL,
+                );
                 if c.qsa.is_some() {
-                    for (f, s) in [
-                        ("qk", "index_qk_proj"),
-                        ("q_norm", "q_layernorm"),
-                        ("k_norm", "k_layernorm"),
-                    ] {
-                        rules.push((
-                            format!("layers.{i}.attn.indexer.{f}"),
-                            format!("{at}.self_attn.indexer.{s}"),
-                        ));
-                    }
+                    push_rules(
+                        &mut rules,
+                        &format!("layers.{i}.attn.indexer"),
+                        &format!("{at}.self_attn.indexer"),
+                        IDX,
+                    );
                 }
             }
         }
         if c.is_dense() {
-            for (f, s) in [
-                ("gate", "gate_proj"),
-                ("up", "up_proj"),
-                ("down", "down_proj"),
-            ] {
-                rules.push((format!("layers.{i}.mlp.{f}"), format!("{at}.mlp.{s}")));
-            }
+            push_rules(
+                &mut rules,
+                &format!("layers.{i}.mlp"),
+                &format!("{at}.mlp"),
+                MLP,
+            );
         } else {
             let mp = format!("layers.{i}.moe");
             rules.push((format!("{mp}.router"), format!("{at}.mlp.gate")));
@@ -419,30 +393,28 @@ impl Offer for SplitQkvOffer {
     }
 
     fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
-        if let Some(p) = self.parts.get(name) {
-            let (first, count) = p.range(name, rows)?;
-            return self.slice_packed(p, first, count);
+        match self.parts.get(name) {
+            Some(p) => {
+                let (first, count) = p.range(name, rows)?;
+                self.slice_packed(p, first, count)
+            }
+            None => self.inner.packed_rows(name, rows),
         }
-        self.inner.packed_rows(name, rows)
     }
 
     fn packed_share(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
-        if let Some(p) = self.parts.get(name) {
-            let (first, count) = p.range(name, rows)?;
-            return self.slice_packed(p, first, count);
+        match self.parts.get(name) {
+            Some(_) => self.packed_rows(name, rows),
+            None => self.inner.packed_share(name, rows),
         }
-        self.inner.packed_share(name, rows)
     }
 
     fn packed_axis(&self, name: &str, axis: u32, range: (usize, usize)) -> Read<Vec<u8>> {
-        if let Some(p) = self.parts.get(name) {
-            if axis == 0 {
-                let (first, count) = p.range(name, range)?;
-                return self.slice_packed(p, first, count);
-            }
-            return self.slice_packed(p, p.off, p.len);
+        match self.parts.get(name) {
+            Some(_) if axis == 0 => self.packed_rows(name, range),
+            Some(p) => self.slice_packed(p, p.off, p.len),
+            None => self.inner.packed_axis(name, axis, range),
         }
-        self.inner.packed_axis(name, axis, range)
     }
 
     fn packed_axes(
@@ -451,10 +423,10 @@ impl Offer for SplitQkvOffer {
         axis0: (usize, usize),
         inner: (u32, usize, usize),
     ) -> Read<Vec<u8>> {
-        if let Some(p) = self.parts.get(name) {
-            return self.slice_packed(p, p.off, p.len);
+        match self.parts.get(name) {
+            Some(p) => self.slice_packed(p, p.off, p.len),
+            None => self.inner.packed_axes(name, axis0, inner),
         }
-        self.inner.packed_axes(name, axis0, inner)
     }
 
     fn origin(&self) -> Option<String> {
@@ -549,26 +521,24 @@ fn nth_prime_after(start: u64, n: usize) -> u64 {
 
 fn ple_vocab_sizes(layer_idx: usize, heads: usize, base: u64) -> Vec<i64> {
     let mut out = Vec::with_capacity(heads);
-    if heads == 0 {
-        return out;
-    }
-    let mut prime = nth_prime_after(base.saturating_sub(1), layer_idx * heads + 1);
-    out.push(prime as i64);
-    for _ in 1..heads {
-        prime = nth_prime_after(prime, 1);
+    let mut prime = base.saturating_sub(1);
+    for h in 0..heads {
+        prime = nth_prime_after(prime, if h == 0 { layer_idx * heads + 1 } else { 1 });
         out.push(prime as i64);
     }
     out
 }
 
 fn prefix_sums(sizes: &[i64]) -> Vec<i64> {
-    let mut out = Vec::with_capacity(sizes.len());
     let mut total = 0i64;
-    for &size in sizes {
-        out.push(total);
-        total += size;
-    }
-    out
+    sizes
+        .iter()
+        .map(|&s| {
+            let p = total;
+            total += s;
+            p
+        })
+        .collect()
 }
 
 fn missing_tensor(err: &(dyn Error + Send + Sync + 'static)) -> bool {
@@ -580,14 +550,140 @@ fn missing_tensor(err: &(dyn Error + Send + Sync + 'static)) -> bool {
     }
 }
 
+fn split_ngram_parts(json: &str) -> Result<Option<usize>> {
+    let v: serde_json::Value = serde_json::from_str(json)?;
+    let raw = v
+        .get("text_config")
+        .and_then(|t| t.get("split_ngram_parts"))
+        .or_else(|| v.get("split_ngram_parts"));
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(val) => Ok(Some(
+            val.as_u64()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| format!("invalid split_ngram_parts: {val}"))? as usize,
+        )),
+    }
+}
+
+fn read_scale(shards: &Shards, stem: &str) -> Result<Option<f32>> {
+    for suffix in ["weight_scale", "weight_scale_inv"] {
+        let name = format!("{stem}.{suffix}");
+        if shards.shape(&name).is_some() {
+            let vals = shards.floats(&name)?;
+            let &[s] = vals.as_slice() else {
+                return Err(format!("non-scalar FP8 scale {name}").into());
+            };
+            if !s.is_finite() {
+                return Err(format!("non-finite FP8 scale {name}").into());
+            }
+            return Ok(Some(s));
+        }
+    }
+    Ok(None)
+}
+
+fn load_ple_shards(
+    shards: &Shards,
+    base: &str,
+    entries: &[(Option<usize>, String)],
+) -> Result<(Vec<PleShard>, PleRowFormat, usize)> {
+    let dt0 = shards.dtype(&entries[0].1).unwrap_or("");
+    let parent_sc = if dt0 == "F8_E4M3" {
+        read_scale(shards, &format!("{base}.ngram_embedding"))?
+    } else {
+        None
+    };
+    let mut format = match dt0 {
+        "F32" => PleRowFormat::F32,
+        "BF16" => PleRowFormat::Bf16,
+        "F8_E4M3" => PleRowFormat::Fp8(parent_sc.unwrap_or(0.0)),
+        other => return Err(format!("unsupported PLE dtype {other} for {}", entries[0].1).into()),
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    let mut row_dim = 0usize;
+    for (idx, name) in entries {
+        let Some(&[rows, dim]) = shards.shape(name) else {
+            return Err(format!("missing or non-2D {name}").into());
+        };
+        if rows == 0 || dim == 0 {
+            return Err(format!("empty PLE shard {name}").into());
+        }
+        if row_dim == 0 {
+            row_dim = dim;
+        } else if dim != row_dim {
+            return Err(format!("PLE shard {name} width {dim} != {row_dim}").into());
+        }
+        if shards.dtype(name).unwrap_or("") != dt0 {
+            return Err(format!("PLE shard {name} dtype mismatch ({dt0})").into());
+        }
+        let (path, offset, _) = shards
+            .location(name)
+            .ok_or_else(|| format!("missing location for {name}"))?;
+        let mut shard = PleShard::new(path.to_path_buf(), offset, rows as u64);
+        if dt0 == "F8_E4M3" && parent_sc.is_none() {
+            let Some(i) = *idx else {
+                return Err(format!("missing FP8 scale for {name}").into());
+            };
+            let sc = read_scale(shards, &format!("{base}.ngram_embedding.shard_{i}"))?
+                .ok_or_else(|| format!("missing FP8 scale for {name}"))?;
+            if i == 0 {
+                format = PleRowFormat::Fp8(sc);
+            }
+            shard = shard.with_fp8_scale(sc);
+        }
+        out.push(shard);
+    }
+    Ok((out, format, row_dim))
+}
+
+fn find_sharded(
+    names: &[String],
+    base: &str,
+    split_parts: Option<usize>,
+) -> Result<Vec<(Option<usize>, String)>> {
+    let prefix = format!("{base}.ngram_embedding.shard_");
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for name in names {
+        if let Some(mid) = name
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".weight"))
+        {
+            let idx = mid
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| mid.parse::<usize>().ok())
+                .flatten()
+                .ok_or_else(|| format!("invalid PLE shard index in {name}"))?;
+            found.push((idx, name.clone()));
+        }
+    }
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    found.sort_by_key(|(idx, _)| *idx);
+    for (want, (idx, name)) in found.iter().enumerate() {
+        if *idx != want {
+            return Err(format!("non-contiguous PLE shard {name} (want {want})").into());
+        }
+    }
+    if let Some(want) = split_parts
+        && found.len() != want
+    {
+        return Err(format!("found {} PLE shards for {base}, want {want}", found.len()).into());
+    }
+    Ok(found.into_iter().map(|(i, n)| (Some(i), n)).collect())
+}
+
 /// Locates one on-disk PLE table from exlr8 or safetensors shards.
 fn ple_table(
     dir: &Path,
-    shards: &mut Option<Shards>,
+    opened: &mut Option<(Shards, Vec<String>)>,
     layer: u64,
     ple: &tessera_engine::qwen4_exp::Ple,
     bases: [&str; 2],
-) -> Result<(PleShard, PleRowFormat, usize)> {
+    split_parts: Option<usize>,
+) -> Result<(Vec<PleShard>, PleRowFormat, usize)> {
     let heads = ple.heads as usize;
     let stem = dir.join(format!("ple/exlr8-ple-L{layer:03}"));
     let bin = stem.with_extension("bin");
@@ -603,52 +699,35 @@ fn ple_table(
             Err(e) => return Err(format!("{}: {e}", meta.display()).into()),
         };
         return Ok((
-            PleShard::from_file(bin, 0, row_dim * 2)?,
+            vec![PleShard::from_file(bin, 0, row_dim * 2)?],
             PleRowFormat::Bf16,
             row_dim,
         ));
     }
-    let shards = match shards {
-        Some(s) => s,
-        None => shards.insert(Shards::open(dir)?),
+    let (shards, names) = match opened {
+        Some(pair) => pair,
+        None => {
+            let s = Shards::open(dir)?;
+            let n = s.slices().into_iter().map(|sl| sl.name).collect();
+            opened.insert((s, n))
+        }
     };
-    let mut found = None;
     for base in bases {
-        let table = format!("{base}.ngram_embedding.weight");
-        if let Some((path, offset, _)) = shards.location(&table) {
-            found = Some((base, table, path.to_path_buf(), offset));
-            break;
+        let single = format!("{base}.ngram_embedding.weight");
+        if shards.location(&single).is_some() {
+            return load_ple_shards(shards, base, &[(None, single)]);
+        }
+        let list = find_sharded(names, base, split_parts)?;
+        if !list.is_empty() {
+            return load_ple_shards(shards, base, &list);
         }
     }
-    let Some((base, table, path, offset)) = found else {
-        return Err(format!(
-            "missing PLE table {} and {}.ngram_embedding.weight",
-            bin.display(),
-            bases[0],
-        )
-        .into());
-    };
-    let Some(&[rows, row_dim]) = shards.shape(&table) else {
-        return Err(format!("missing or non-2D {table}").into());
-    };
-    let dtype = shards.dtype(&table).unwrap_or("");
-    let format = match dtype {
-        "F32" => PleRowFormat::F32,
-        "BF16" => PleRowFormat::Bf16,
-        "F8_E4M3" => {
-            let scale_name = format!("{base}.ngram_embedding.weight_scale");
-            let inv_name = format!("{base}.ngram_embedding.weight_scale_inv");
-            let vals = shards
-                .floats(&scale_name)
-                .or_else(|_| shards.floats(&inv_name))?;
-            let &s = vals
-                .first()
-                .ok_or_else(|| format!("empty scale for {table}"))?;
-            PleRowFormat::Fp8(s)
-        }
-        other => return Err(format!("unsupported PLE dtype {other} for {table}").into()),
-    };
-    Ok((PleShard::new(path, offset, rows as u64), format, row_dim))
+    Err(format!(
+        "missing PLE table {} and {}.ngram_embedding",
+        bin.display(),
+        bases[0]
+    )
+    .into())
 }
 
 /// The config's host PLE tables and hash parameters, if any.
@@ -660,15 +739,17 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
     let Weights::Streamed(release) = weights else {
         return Err("PLE hash parameters need the open release".into());
     };
+    let split_parts = split_ngram_parts(ask.json)?;
     let heads = ple.heads as usize;
-    let mut shards = None;
+    let mut opened = None;
     let mut tables = Vec::with_capacity(ple.layers.len());
     for (ple_idx, &layer) in ple.layers.iter().enumerate() {
         let tail = format!("layers.{layer}.ple.ple_embedding");
         let lm_base = format!("{LM}.{tail}");
         let plain_base = format!("{PLAIN}.{tail}");
         let bases = [lm_base.as_str(), plain_base.as_str()];
-        let (shard, format, row_dim) = ple_table(ask.dir, &mut shards, layer, ple, bases)?;
+        let (table_shards, format, row_dim) =
+            ple_table(ask.dir, &mut opened, layer, ple, bases, split_parts)?;
         if row_dim * heads != ple.dim as usize {
             let dim = ple.dim;
             return Err(
@@ -705,7 +786,7 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
             None => prefix_sums(&vocab_sizes),
         };
         tables.push(PleTable {
-            shards: vec![shard],
+            shards: table_shards,
             format,
             multipliers,
             offsets,

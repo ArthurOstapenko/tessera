@@ -149,27 +149,23 @@ fn check_head_mxfp8() {
 
 /// Writes one minimal safetensors file with zero-filled tensors.
 fn write_st(path: &std::path::Path, entries: &[(&str, &str, &[usize])]) {
-    let (mut hdr, mut data) = (serde_json::Map::new(), Vec::new());
-    for &(name, dtype, shape) in entries {
-        let width = match dtype {
-            "F32" => 4,
-            "F16" | "BF16" => 2,
-            _ => 1,
-        };
-        let len: usize = shape.iter().product::<usize>() * width;
-        let from = data.len();
-        data.resize(from + len, 0);
-        hdr.insert(
-            name.into(),
-            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [from, data.len()]}),
-        );
-    }
-    let text = serde_json::to_string(&hdr).unwrap();
-    let mut bytes = (text.len() as u64).to_le_bytes().to_vec();
-    bytes.extend_from_slice(text.as_bytes());
-    bytes.extend_from_slice(&data);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, bytes).unwrap();
+    let bufs: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|&(_, dt, sh)| {
+            let w = match dt {
+                "F32" => 4,
+                "F16" | "BF16" => 2,
+                _ => 1,
+            };
+            vec![0u8; sh.iter().product::<usize>() * w]
+        })
+        .collect();
+    let specs: Vec<_> = entries
+        .iter()
+        .zip(&bufs)
+        .map(|(&(n, dt, sh), b)| (n, dt, sh, b.as_slice()))
+        .collect();
+    crate::names_test::write_safetensors(path, None, &specs);
 }
 
 /// Checks MTP load diagnostics for absent layer and missing codes.

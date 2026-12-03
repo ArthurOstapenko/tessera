@@ -171,11 +171,16 @@ fn multimodal_config_and_vision() {
 
     let dir = tessera_testkit::scratch(&format!("qwen4-vis-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let header = br#"{"model.visual.patch_embed.proj.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
-    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
-    bytes.extend_from_slice(header);
-    bytes.extend_from_slice(&0.0f32.to_le_bytes());
-    std::fs::write(dir.join("model.safetensors"), &bytes).unwrap();
+    crate::names_test::write_safetensors(
+        &dir.join("model.safetensors"),
+        None,
+        &[(
+            "model.visual.patch_embed.proj.weight",
+            "F32",
+            &[1],
+            &[0u8; 4],
+        )],
+    );
     let ov = Overrides::default();
     let ask = Ask::plain(&dir, [1, 2048], &ov, vl_json);
     let vis = vis_fn(&ask).unwrap().expect("qwen4 vision detected");
@@ -184,5 +189,107 @@ fn multimodal_config_and_vision() {
         ("qwen35", 48, 248_056)
     );
     assert!(crate::family::qwen35::has_vision(&dir, vl_json, None, &ov).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sharded_ple_tables() {
+    use super::{ple_table, split_ngram_parts};
+    use crate::names_test::write_safetensors as write_st;
+    use tessera_engine::PleRowFormat;
+    use tessera_engine::qwen4_exp::Ple;
+
+    let ple_cfg = Ple {
+        layers: vec![1],
+        dim: 8,
+        window: 4,
+        dilation: 3,
+        heads: 2,
+        seed: 42,
+        ngram_vocab_size_base: 7,
+    };
+    let base = "model.language_model.layers.1.ple.ple_embedding";
+    let bases = [base, "model.layers.1.ple.ple_embedding"];
+    for (json, want) in [
+        (r#"{"text_config":{"split_ngram_parts":3}}"#, Some(3)),
+        (r#"{"split_ngram_parts":2}"#, Some(2)),
+        (r#"{}"#, None),
+    ] {
+        assert_eq!(split_ngram_parts(json).unwrap(), want);
+    }
+    assert!(split_ngram_parts(r#"{"split_ngram_parts":0}"#).is_err());
+
+    let dir = tessera_testkit::scratch(&format!("qwen4-ple-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (pa, pb) = (dir.join("a.safetensors"), dir.join("b.safetensors"));
+    let s = |i| format!("{base}.ngram_embedding.shard_{i}.weight");
+    let (s0, s1, s2) = (s(0), s(1), s(2));
+
+    // Out-of-order multi-file BF16 shards sort numerically and check split_ngram_parts.
+    write_st(&pa, None, &[(&s2, "BF16", &[3, 4], &[0u8; 24])]);
+    write_st(
+        &pb,
+        None,
+        &[
+            (&s1, "BF16", &[2, 4], &[0u8; 16]),
+            (&s0, "BF16", &[4, 4], &[0u8; 32]),
+        ],
+    );
+    let mut opened = None;
+    let (sh, fmt, dim) = ple_table(&dir, &mut opened, 1, &ple_cfg, bases, Some(3)).unwrap();
+    assert_eq!((fmt, dim, sh.len()), (PleRowFormat::Bf16, 4, 3));
+    assert_eq!((sh[0].rows, sh[1].rows, sh[2].rows), (4, 2, 3));
+    assert_eq!((&sh[0].path, &sh[1].path, &sh[2].path), (&pb, &pb, &pa));
+    assert!(ple_table(&dir, &mut opened, 1, &ple_cfg, bases, Some(4)).is_err());
+    let _ = std::fs::remove_file(&pb);
+
+    // FP8 parent scale sets uniform PleRowFormat::Fp8 across shards.
+    let psc = format!("{base}.ngram_embedding.weight_scale");
+    write_st(
+        &pa,
+        None,
+        &[
+            (&s1, "F8_E4M3", &[2, 4], &[0u8; 8]),
+            (&s0, "F8_E4M3", &[3, 4], &[0u8; 12]),
+            (&psc, "F32", &[1], &0.5f32.to_le_bytes()),
+        ],
+    );
+    let (sh, fmt, _) = ple_table(&dir, &mut None, 1, &ple_cfg, bases, Some(2)).unwrap();
+    assert_eq!(
+        (fmt, sh[0].fp8_scale, sh[1].fp8_scale),
+        (PleRowFormat::Fp8(0.5), None, None)
+    );
+
+    // FP8 falls back to per-shard scales when parent is absent.
+    let (sc0, sc1) = (
+        format!("{base}.ngram_embedding.shard_0.weight_scale"),
+        format!("{base}.ngram_embedding.shard_1.weight_scale_inv"),
+    );
+    write_st(
+        &pa,
+        None,
+        &[
+            (&s0, "F8_E4M3", &[2, 4], &[0u8; 8]),
+            (&s1, "F8_E4M3", &[2, 4], &[0u8; 8]),
+            (&sc0, "F32", &[1], &0.25f32.to_le_bytes()),
+            (&sc1, "F32", &[], &0.75f32.to_le_bytes()),
+        ],
+    );
+    let (sh, fmt, _) = ple_table(&dir, &mut None, 1, &ple_cfg, bases, Some(2)).unwrap();
+    assert_eq!(
+        (fmt, sh[0].fp8_scale, sh[1].fp8_scale),
+        (PleRowFormat::Fp8(0.25), Some(0.25), Some(0.75))
+    );
+
+    // Non-contiguous shard indices fail loudly.
+    write_st(
+        &pa,
+        None,
+        &[
+            (&s0, "BF16", &[2, 4], &[0u8; 16]),
+            (&s2, "BF16", &[2, 4], &[0u8; 16]),
+        ],
+    );
+    assert!(ple_table(&dir, &mut None, 1, &ple_cfg, bases, None).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }

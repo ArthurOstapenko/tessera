@@ -3,7 +3,9 @@
 #[cfg(test)]
 mod hy4_test;
 
-use crate::arch::{Arch, Ask, Built, Spot, arch, open_streamed, parse_keys, push_routed_mlp};
+use crate::arch::{
+    Arch, Ask, Built, Spot, arch, open_streamed, parse_keys, push_routed_mlp, push_rules,
+};
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_streamed};
 use crate::{DecoderVision, LoadedVision, Weights};
@@ -111,44 +113,38 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
     let (mut di, mut si, mut mi) = (0usize, 0usize, 0usize);
     for l in 0..c.stack.layers as usize {
         let at = format!("model.layers.{l}");
-        for (dst, src) in [
-            (format!("attn_hc.{l}"), format!("{at}.hc_attn_layer.hc_pre")),
-            (format!("mlp_hc.{l}"), format!("{at}.hc_mlp_layer.hc_pre")),
-        ] {
-            rules.push((format!("{dst}.fn_w"), format!("{src}.hc_fn")));
-            rules.push((format!("{dst}.base"), format!("{src}.hc_base")));
-            rules.push((format!("{dst}.scale"), format!("{src}.hc_scale")));
-        }
+        push_rules(
+            &mut rules,
+            &format!("attn_hc.{l}"),
+            &format!("{at}.hc_attn_layer.hc_pre"),
+            "fn_w=hc_fn base=hc_base scale=hc_scale",
+        );
+        push_rules(
+            &mut rules,
+            &format!("mlp_hc.{l}"),
+            &format!("{at}.hc_mlp_layer.hc_pre"),
+            "fn_w=hc_fn base=hc_base scale=hc_scale",
+        );
         if let Some(slot) = c.engram_slot(l) {
-            let ep = format!("engram.{slot}");
-            let src = format!("{at}.engram_layer");
-            rules.push((
-                format!("{ep}.head_norms"),
-                format!("{src}.lookup_per_head_norms.{{}}"),
-            ));
-            rules.push((format!("{ep}.val_w"), format!("{src}.value_proj")));
-            rules.push((format!("{ep}.val_b"), format!("{src}.value_proj.bias")));
-            rules.push((
-                format!("{ep}.pre_gamma"),
-                format!("{src}.unified_pre_gamma"),
-            ));
+            let (ep, src) = (format!("engram.{slot}"), format!("{at}.engram_layer"));
+            push_rules(
+                &mut rules,
+                &ep,
+                &src,
+                "head_norms=lookup_per_head_norms.{} val_w=value_proj val_b=value_proj.bias pre_gamma=unified_pre_gamma",
+            );
             for hc in 0..c.hc_mult as usize {
-                rules.push((format!("{ep}.key_w.{hc}"), format!("{src}.key_projs.{hc}")));
+                for (f, s) in [
+                    ("key_w", "key_projs"),
+                    ("norm_key", "norm_key"),
+                    ("norm_query", "norm_query"),
+                    ("hc_scales", "unified_per_hc_scales"),
+                ] {
+                    rules.push((format!("{ep}.{f}.{hc}"), format!("{src}.{s}.{hc}")));
+                }
                 rules.push((
                     format!("{ep}.key_b.{hc}"),
                     format!("{src}.key_projs.{hc}.bias"),
-                ));
-                rules.push((
-                    format!("{ep}.norm_key.{hc}"),
-                    format!("{src}.norm_key.{hc}"),
-                ));
-                rules.push((
-                    format!("{ep}.norm_query.{hc}"),
-                    format!("{src}.norm_query.{hc}"),
-                ));
-                rules.push((
-                    format!("{ep}.hc_scales.{hc}"),
-                    format!("{src}.unified_per_hc_scales.{hc}"),
                 ));
             }
         }
@@ -158,40 +154,21 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
             p
         } else {
             if c.index.is_some() {
-                let ip = format!("indexers.{di}");
-                let src = format!("{at}.self_attn.compressed_indexer");
-                for (dst, name) in [
-                    ("q_proj", "query_projection"),
-                    ("head_w", "head_weight_projection"),
-                    ("tk_proj", "token_key_projection"),
-                    ("tk_norm", "token_key_norm"),
-                    ("kv_proj", "key_value_projection"),
-                    ("kg_proj", "key_gate_projection"),
-                    ("ape", "intra_group_ape"),
-                    ("k_norm", "key_norm"),
-                ] {
-                    rules.push((format!("{ip}.{dst}"), format!("{src}.{name}")));
-                }
+                const IDX: &str = "q_proj=query_projection head_w=head_weight_projection tk_proj=token_key_projection tk_norm=token_key_norm kv_proj=key_value_projection kg_proj=key_gate_projection ape=intra_group_ape k_norm=key_norm";
+                push_rules(
+                    &mut rules,
+                    &format!("indexers.{di}"),
+                    &format!("{at}.self_attn.compressed_indexer"),
+                    IDX,
+                );
             }
             let p = format!("dsa.{di}");
             di += 1;
             p
         };
         rules.push((format!("{ap}.input_norm"), format!("{at}.input_layernorm")));
-        for (dst, src) in [
-            ("q_a", "q_a_proj"),
-            ("q_norm", "q_a_layernorm"),
-            ("q_b", "q_b_proj"),
-            ("kv_a", "kv_a_proj_with_mqa"),
-            ("kv_norm", "kv_a_layernorm"),
-            ("kv_b", "kv_b_proj"),
-            ("linear_gate", "linear_gate"),
-            ("o", "o_proj"),
-            ("post_proj_norm", "post_proj_norm"),
-            ("sinks", "learnable_sink_param"),
-        ] {
-            rules.push((format!("{ap}.{dst}"), format!("{at}.self_attn.{src}")));
-        }
+        const ATTN: &str = "q_a=q_a_proj q_norm=q_a_layernorm q_b=q_b_proj kv_a=kv_a_proj_with_mqa kv_norm=kv_a_layernorm kv_b=kv_b_proj linear_gate o=o_proj post_proj_norm sinks=learnable_sink_param";
+        push_rules(&mut rules, &ap, &format!("{at}.self_attn"), ATTN);
         if (l as u64) < c.dense_layers {
             let dp = format!("dense.{l}");
             rules.push((
@@ -208,27 +185,8 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
         } else {
             let mp = format!("moe.{mi}");
             mi += 1;
-            rules.push((
-                format!("{mp}.post_attn_norm"),
-                format!("{at}.post_attention_layernorm"),
-            ));
-            rules.push((format!("{mp}.router"), format!("{at}.mlp.gate")));
-            rules.push((
-                format!("{mp}.router_bias"),
-                format!("{at}.mlp.gate.e_score_correction_bias"),
-            ));
-            rules.push((
-                format!("{mp}.routed_down"),
-                format!("{at}.mlp.routed_expert_down_proj"),
-            ));
-            rules.push((
-                format!("{mp}.routed_up"),
-                format!("{at}.mlp.routed_expert_up_proj"),
-            ));
-            rules.push((
-                format!("{mp}.combine_norm"),
-                format!("{at}.mlp.combine_output_norm"),
-            ));
+            const MOE_HEAD: &str = "post_attn_norm=post_attention_layernorm router=mlp.gate router_bias=mlp.gate.e_score_correction_bias routed_down=mlp.routed_expert_down_proj routed_up=mlp.routed_expert_up_proj combine_norm=mlp.combine_output_norm";
+            push_rules(&mut rules, &mp, &at, MOE_HEAD);
             push_routed_mlp(
                 &mut rules,
                 (&format!("{mp}.shared"), &format!("{at}.mlp.shared_experts")),
@@ -439,28 +397,14 @@ fn vision_rules(depth: u64) -> Vec<Rule> {
             "vit.perceive.proj.2.bias".into(),
         ),
     ];
+    const VIT: &str = "ln1=input_layernorm ln1_bias=input_layernorm.bias q=self_attn.q_proj q_bias=self_attn.q_proj.bias k=self_attn.k_proj k_bias=self_attn.k_proj.bias v=self_attn.v_proj v_bias=self_attn.v_proj.bias o=self_attn.o_proj o_bias=self_attn.o_proj.bias ln2=post_attention_layernorm ln2_bias=post_attention_layernorm.bias fc1=mlp.dense_h_to_4h fc1_bias=mlp.dense_h_to_4h.bias fc2=mlp.dense_4h_to_h fc2_bias=mlp.dense_4h_to_h.bias";
     for l in 0..depth {
-        let (p, s) = (format!("layers.{l}"), format!("vit.layers.{l}"));
-        for (k, v) in [
-            ("ln1", "input_layernorm"),
-            ("ln1_bias", "input_layernorm.bias"),
-            ("q", "self_attn.q_proj"),
-            ("q_bias", "self_attn.q_proj.bias"),
-            ("k", "self_attn.k_proj"),
-            ("k_bias", "self_attn.k_proj.bias"),
-            ("v", "self_attn.v_proj"),
-            ("v_bias", "self_attn.v_proj.bias"),
-            ("o", "self_attn.o_proj"),
-            ("o_bias", "self_attn.o_proj.bias"),
-            ("ln2", "post_attention_layernorm"),
-            ("ln2_bias", "post_attention_layernorm.bias"),
-            ("fc1", "mlp.dense_h_to_4h"),
-            ("fc1_bias", "mlp.dense_h_to_4h.bias"),
-            ("fc2", "mlp.dense_4h_to_h"),
-            ("fc2_bias", "mlp.dense_4h_to_h.bias"),
-        ] {
-            r.push((format!("{p}.{k}"), format!("{s}.{v}")));
-        }
+        push_rules(
+            &mut r,
+            &format!("layers.{l}"),
+            &format!("vit.layers.{l}"),
+            VIT,
+        );
     }
     r
 }

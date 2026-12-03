@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod ergo_test;
 
-use crate::arch::{Arch, Ask, Built, Spot, arch, parse_keys, streamed};
+use crate::arch::{Arch, Ask, Built, Spot, arch, parse_keys, push_rules, streamed};
 use crate::family::mla::has_rotated_experts;
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_opened};
@@ -157,121 +157,57 @@ fn rules_with(c: &Config, rotated: bool, hf: bool, mlp_shared: &HashSet<usize>) 
     if !c.tied {
         out.push(("head".into(), if hf { "lm_head" } else { "output" }.into()));
     }
+    const ATTN_STD: &str = "norm=input_layernorm q=self_attn.q_proj k=self_attn.k_proj v=self_attn.v_proj q_norm=self_attn.q_norm k_norm=self_attn.k_norm o=self_attn.o_proj post_norm=post_attention_layernorm resid=attention_residual_gate";
+    const ATTN_RAW: &str = "norm=attention_norm q=attention.wq k=attention.wk v=attention.wv q_norm=attention.q_norm k_norm=attention.k_norm o=attention.wo post_norm=post_attention_norm resid=post_attention_residual.scale";
+    const FFN_STD: &str = "pre=pre_feedforward_layernorm post=post_feedforward_layernorm resid=feedforward_residual_gate";
+    const FFN_RAW: &str = "pre=ffn_norm post=post_ffn_norm resid=post_ffn_residual.scale";
+    const MOE_STD: &str = "router=mlp.gate.linear router_bias=mlp.gate.e_score_correction_bias expert_norm=mlp.experts.post_expert_norm shared_norm=mlp.shared_experts.norm";
+    const MOE_RAW: &str = "router=feed_forward.gate_kernel router_bias=feed_forward.router_bias expert_norm=feed_forward.expert_output_norm.scale shared_norm=feed_forward.shared_expert_output_norm.scale";
+    const ROT_EX: &str =
+        "signs_in signs_out up up_su=up.su up_sv=up.sv down down_su=down.su down_sv=down.sv";
     for l in 0..c.stack.layers as usize {
         let src = if hf {
             format!("model.layers.{l}")
         } else {
             format!("layers.{l}")
         };
-        let attn = format!("attn.{l}");
-        let fn_ = format!("ffn_norm.{l}");
-        let pairs: &[(&str, &str)] = if hf {
-            &[
-                ("norm", "input_layernorm"),
-                ("q", "self_attn.q_proj"),
-                ("k", "self_attn.k_proj"),
-                ("v", "self_attn.v_proj"),
-                ("q_norm", "self_attn.q_norm"),
-                ("k_norm", "self_attn.k_norm"),
-                ("o", "self_attn.o_proj"),
-                ("post_norm", "post_attention_layernorm"),
-                ("resid", "attention_residual_gate"),
-            ]
-        } else {
-            &[
-                ("norm", "attention_norm"),
-                ("q", "attention.wq"),
-                ("k", "attention.wk"),
-                ("v", "attention.wv"),
-                ("q_norm", "attention.q_norm"),
-                ("k_norm", "attention.k_norm"),
-                ("o", "attention.wo"),
-                ("post_norm", "post_attention_norm"),
-                ("resid", "post_attention_residual.scale"),
-            ]
-        };
-        for &(d, s) in pairs {
-            out.push((format!("{attn}.{d}"), format!("{src}.{s}")));
-        }
-        let ffn_norms: &[(&str, &str)] = if hf {
-            &[
-                ("pre", "pre_feedforward_layernorm"),
-                ("post", "post_feedforward_layernorm"),
-                ("resid", "feedforward_residual_gate"),
-            ]
-        } else {
-            &[
-                ("pre", "ffn_norm"),
-                ("post", "post_ffn_norm"),
-                ("resid", "post_ffn_residual.scale"),
-            ]
-        };
-        for &(d, s) in ffn_norms {
-            out.push((format!("{fn_}.{d}"), format!("{src}.{s}")));
-        }
+        push_rules(
+            &mut out,
+            &format!("attn.{l}"),
+            &src,
+            if hf { ATTN_STD } else { ATTN_RAW },
+        );
+        push_rules(
+            &mut out,
+            &format!("ffn_norm.{l}"),
+            &src,
+            if hf { FFN_STD } else { FFN_RAW },
+        );
         if (l as u64) < c.dense_layers {
-            let dst = format!("dense.{l}");
-            let (up, down) = if hf {
-                ("mlp.up_proj", "mlp.down_proj")
+            let spec = if hf {
+                "up=mlp.up_proj down=mlp.down_proj"
             } else {
-                ("feed_forward.up", "feed_forward.down")
+                "up=feed_forward.up down=feed_forward.down"
             };
-            out.push((format!("{dst}.up"), format!("{src}.{up}")));
-            out.push((format!("{dst}.down"), format!("{src}.{down}")));
+            push_rules(&mut out, &format!("dense.{l}"), &src, spec);
         } else {
             let dst = format!("moe.{}", l - c.dense_layers as usize);
-            let common: &[(&str, &str)] = if hf {
-                &[
-                    ("router", "mlp.gate.linear"),
-                    ("router_bias", "mlp.gate.e_score_correction_bias"),
-                    ("expert_norm", "mlp.experts.post_expert_norm"),
-                    ("shared_norm", "mlp.shared_experts.norm"),
-                ]
+            push_rules(&mut out, &dst, &src, if hf { MOE_STD } else { MOE_RAW });
+            let shared = if hf || mlp_shared.contains(&l) {
+                "shared_up=mlp.shared_experts.up_proj shared_down=mlp.shared_experts.down_proj"
             } else {
-                &[
-                    ("router", "feed_forward.gate_kernel"),
-                    ("router_bias", "feed_forward.router_bias"),
-                    ("expert_norm", "feed_forward.expert_output_norm.scale"),
-                    (
-                        "shared_norm",
-                        "feed_forward.shared_expert_output_norm.scale",
-                    ),
-                ]
+                "shared_up=feed_forward.shared_up_proj shared_down=feed_forward.shared_down_proj"
             };
-            for &(d, s) in common {
-                out.push((format!("{dst}.{d}"), format!("{src}.{s}")));
-            }
-            let (s_up, s_down) = if hf || mlp_shared.contains(&l) {
-                ("mlp.shared_experts.up_proj", "mlp.shared_experts.down_proj")
-            } else {
-                (
-                    "feed_forward.shared_up_proj",
-                    "feed_forward.shared_down_proj",
-                )
-            };
-            out.push((format!("{dst}.shared_up"), format!("{src}.{s_up}")));
-            out.push((format!("{dst}.shared_down"), format!("{src}.{s_down}")));
+            push_rules(&mut out, &dst, &src, shared);
             if rotated {
-                for side in ["signs_in", "signs_out"] {
-                    out.push((format!("{dst}.{side}"), format!("{src}.mlp.experts.{side}")));
-                }
-                for f in ["up", "down"] {
-                    out.push((format!("{dst}.{f}"), format!("{src}.mlp.experts.{f}")));
-                    for end in ["su", "sv"] {
-                        out.push((
-                            format!("{dst}.{f}_{end}"),
-                            format!("{src}.mlp.experts.{f}.{end}"),
-                        ));
-                    }
-                }
+                push_rules(&mut out, &dst, &format!("{src}.mlp.experts"), ROT_EX);
             } else {
-                let (up, down) = if hf {
-                    ("mlp.experts.up_proj", "mlp.experts.down_proj")
+                let spec = if hf {
+                    "up=mlp.experts.up_proj down=mlp.experts.down_proj"
                 } else {
-                    ("feed_forward.up_proj", "feed_forward.down_proj")
+                    "up=feed_forward.up_proj down=feed_forward.down_proj"
                 };
-                out.push((format!("{dst}.up"), format!("{src}.{up}")));
-                out.push((format!("{dst}.down"), format!("{src}.{down}")));
+                push_rules(&mut out, &dst, &src, spec);
             }
         }
     }

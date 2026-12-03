@@ -1,6 +1,6 @@
 //! ERNIE 5.5 Flash (`ernie5_5_moe`) config and weight rules.
 
-use crate::arch::{Arch, Ask, Built, Spot, arch, streamed};
+use crate::arch::{Arch, Ask, Built, Spot, arch, push_routed, push_rules, streamed};
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_opened};
 use serde::Deserialize;
@@ -443,97 +443,26 @@ pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Conf
     })
 }
 
-const HCA: &[[&str; 2]] = &[
-    ["kv_proj", "linear_kv_proj"],
-    ["kv_norm", "kv_layernorm"],
-    ["sinks", "core_attention.attn_sink"],
-    ["q_down", "linear_q_down_proj"],
-    ["q_norm", "q_layernorm"],
-    ["q_up", "linear_q_up_proj"],
-    ["gate", "gate_proj"],
-    ["vha_u", "vha_postmix_U"],
-    ["vha_v", "vha_postmix_V"],
-    ["o_group", "linear_o_group_proj"],
-    ["o", "o_proj"],
-];
-
-const MHC: &[[&str; 2]] = &[
-    ["mapping_proj", "mapping_proj"],
-    ["alpha_pre", "alpha_pre"],
-    ["alpha_post", "alpha_post"],
-    ["alpha_res", "alpha_res"],
-    ["bias", "bias"],
-];
-
-const MLA: &[[&str; 2]] = &[
-    ["sinks", "core_attention.softmax_offset"],
-    ["vha_u", "vha_postmix_U"],
-    ["vha_v", "vha_postmix_V"],
-    ["gate", "gate_proj"],
-    ["o", "o_proj"],
-    ["q_a", "q_a_proj"],
-    ["q_norm", "q_a_layernorm"],
-    ["q_b", "q_b_proj"],
-    ["kv_a", "kv_a_proj_with_mqa"],
-    ["kv_norm", "kv_a_layernorm"],
-    ["kv_b", "kv_b_proj"],
-];
-
-const MOE_FIELDS: &[[&str; 2]] = &[
-    ["router", "gate"],
-    ["router_1", "gate.weight_1"],
-    ["router_bias", "e_score_correction_bias"],
-    ["route_scale", "gate.routed_scaling_factor_param"],
-    ["down_proj", "fc1_latent_proj"],
-    ["routed_norm", "latent_norm"],
-    ["up_proj", "fc2_latent_proj"],
-];
-
-const INDEXER: &[[&str; 2]] = &[
-    ["weights", "weights_proj"],
-    ["k_bias", "k_norm.bias"],
-    ["k_norm", "k_norm"],
-    ["wk", "wk"],
-    ["wq", "wq_b"],
-];
-
-const MLP: &[[&str; 2]] = &[
-    ["down", "down_proj"],
-    ["up", "up_proj"],
-    ["gate", "gate_proj"],
-];
-
-fn push_table(r: &mut Vec<Rule>, dst: &str, src: &str, pairs: &[[&str; 2]]) {
-    for [f, s] in pairs {
-        r.push((format!("{dst}.{f}"), format!("{src}.{s}")));
-    }
-}
+const HCA: &str = "kv_proj=linear_kv_proj kv_norm=kv_layernorm sinks=core_attention.attn_sink q_down=linear_q_down_proj q_norm=q_layernorm q_up=linear_q_up_proj gate=gate_proj vha_u=vha_postmix_U vha_v=vha_postmix_V o_group=linear_o_group_proj o=o_proj";
+const MHC: &str = "mapping_proj alpha_pre alpha_post alpha_res bias";
+const MLA: &str = "sinks=core_attention.softmax_offset vha_u=vha_postmix_U vha_v=vha_postmix_V gate=gate_proj o=o_proj q_a=q_a_proj q_norm=q_a_layernorm q_b=q_b_proj kv_a=kv_a_proj_with_mqa kv_norm=kv_a_layernorm kv_b=kv_b_proj";
+const MOE_FIELDS: &str = "router=gate router_1=gate.weight_1 router_bias=e_score_correction_bias route_scale=gate.routed_scaling_factor_param down_proj=fc1_latent_proj routed_norm=latent_norm up_proj=fc2_latent_proj";
+const INDEXER: &str = "weights=weights_proj k_bias=k_norm.bias k_norm wk wq=wq_b";
+const MLP: &str = "down=down_proj up=up_proj gate=gate_proj";
 
 fn push_moe_rules(r: &mut Vec<Rule>, p: &str, at: &str, rotated: bool, shared_root: &str) {
-    let dst = format!("{p}.moe");
-    let src = format!("{at}.block_sparse_moe");
-    push_table(r, &dst, &src, MOE_FIELDS);
-    push_table(
+    let (dst, src) = (format!("{p}.moe"), format!("{at}.block_sparse_moe"));
+    push_rules(r, &dst, &src, MOE_FIELDS);
+    push_rules(
         r,
         &format!("{dst}.shared"),
         &format!("{at}.{shared_root}.shared_experts"),
         MLP,
     );
     if !rotated {
-        push_table(r, &dst, &format!("{src}.experts.{{}}"), MLP);
-        return;
-    }
-    for side in ["signs_in", "signs_out"] {
-        r.push((format!("{dst}.{side}"), format!("{at}.mlp.experts.{side}")));
-    }
-    for f in ["gate", "up", "down"] {
-        r.push((format!("{dst}.{f}"), format!("{at}.mlp.experts.{f}")));
-        for end in ["su", "sv"] {
-            r.push((
-                format!("{dst}.{f}_{end}"),
-                format!("{at}.mlp.experts.{f}.{end}"),
-            ));
-        }
+        push_rules(r, &dst, &format!("{src}.experts.{{}}"), MLP);
+    } else {
+        push_routed(r, (&dst, "", &format!("{at}.mlp.experts")), true);
     }
 }
 
@@ -543,56 +472,50 @@ pub(crate) fn rules_with(c: &Config, rotated: bool, mlp_shared: &HashSet<usize>)
         ("embed".into(), "model.embed_tokens".into()),
         ("hca_cos".into(), HCA_COS.into()),
         ("hca_sin".into(), HCA_SIN.into()),
-        (
-            "hc_head.fn_w".into(),
-            "model.mhc_contract.hc_head_fn".into(),
-        ),
-        (
-            "hc_head.base".into(),
-            "model.mhc_contract.hc_head_base".into(),
-        ),
-        (
-            "hc_head.scale".into(),
-            "model.mhc_contract.hc_head_scale".into(),
-        ),
         ("norm".into(), "model.norm".into()),
         ("head".into(), "lm_head".into()),
     ];
+    push_rules(
+        &mut r,
+        "hc_head",
+        "model.mhc_contract",
+        "fn_w=hc_head_fn base=hc_head_base scale=hc_head_scale",
+    );
     if c.multimax {
-        push_table(
+        push_rules(
             &mut r,
             "multimax",
             "model.lm_head",
-            &[["ranges", "multimax_ranges"], ["ts", "multimax_ts"]],
+            "ranges=multimax_ranges ts=multimax_ts",
         );
     }
     for (l, kind) in c.layers.iter().enumerate() {
-        let p = format!("layers.{l}");
-        let at = format!("model.layers.{l}");
-        push_table(
+        let (p, at) = (format!("layers.{l}"), format!("model.layers.{l}"));
+        push_rules(
             &mut r,
             &format!("{p}.attn_hc"),
             &format!("{at}.self_attention_hyper_connection"),
             MHC,
         );
-        push_table(
+        push_rules(
             &mut r,
             &format!("{p}.mlp_hc"),
             &format!("{at}.mlp_hyper_connection"),
             MHC,
         );
-        r.push((format!("{p}.attn_norm"), format!("{at}.input_layernorm")));
-        r.push((
-            format!("{p}.mlp_norm"),
-            format!("{at}.post_attention_layernorm"),
-        ));
+        push_rules(
+            &mut r,
+            &p,
+            &at,
+            "attn_norm=input_layernorm mlp_norm=post_attention_layernorm",
+        );
         let attn = format!("{at}.self_attn");
         match kind {
-            Mixing::Hca => push_table(&mut r, &format!("{p}.hca"), &attn, HCA),
+            Mixing::Hca => push_rules(&mut r, &format!("{p}.hca"), &attn, HCA),
             Mixing::Mla => {
-                push_table(&mut r, &format!("{p}.mla"), &attn, MLA);
+                push_rules(&mut r, &format!("{p}.mla"), &attn, MLA);
                 if c.index.is_some() {
-                    push_table(
+                    push_rules(
                         &mut r,
                         &format!("{p}.indexer"),
                         &format!("{attn}.core_attention.indexer"),
@@ -602,7 +525,7 @@ pub(crate) fn rules_with(c: &Config, rotated: bool, mlp_shared: &HashSet<usize>)
             }
         }
         if (l as u64) < c.dense_layers {
-            push_table(&mut r, &format!("{p}.dense"), &format!("{at}.mlp"), MLP);
+            push_rules(&mut r, &format!("{p}.dense"), &format!("{at}.mlp"), MLP);
         } else {
             let shared_root = if mlp_shared.contains(&l) {
                 "mlp"

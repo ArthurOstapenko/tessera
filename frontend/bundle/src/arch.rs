@@ -304,6 +304,14 @@ pub(crate) fn streamed<C>(
     Ok((graph, Weights::Streamed(Box::new(r)), pins))
 }
 
+/// Appends `dst.field -> src.stem` rules from space-separated `field[=stem]` tokens.
+pub(crate) fn push_rules(rules: &mut Vec<Rule>, dst: &str, src: &str, spec: &str) {
+    for tok in spec.split_whitespace() {
+        let (f, s) = tok.split_once('=').unwrap_or((tok, tok));
+        rules.push((format!("{dst}.{f}"), format!("{src}.{s}")));
+    }
+}
+
 /// Shared and routed SwiGLU expert rules for one layer.
 pub(crate) fn push_routed_mlp(
     rules: &mut Vec<(String, String)>,
