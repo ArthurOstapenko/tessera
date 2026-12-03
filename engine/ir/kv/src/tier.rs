@@ -195,7 +195,7 @@ fn macos_available() -> Option<u64> {
             name: *const c_char,
             old: *mut c_void,
             len: *mut usize,
-            new: *const c_void,
+            new: *mut c_void,
             new_len: usize,
         ) -> c_int;
     }
@@ -209,7 +209,7 @@ fn macos_available() -> Option<u64> {
                 name.as_ptr(),
                 raw.as_mut_ptr().cast(),
                 &mut len,
-                std::ptr::null(),
+                std::ptr::null_mut(),
                 0,
             )
         };

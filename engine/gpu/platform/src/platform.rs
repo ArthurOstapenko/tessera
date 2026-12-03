@@ -267,7 +267,7 @@ pub(crate) fn sysctl(name: &std::ffi::CStr) -> u64 {
             name: *const std::ffi::c_char,
             old: *mut std::ffi::c_void,
             len: *mut usize,
-            new: *const std::ffi::c_void,
+            new: *mut std::ffi::c_void,
             new_len: usize,
         ) -> std::ffi::c_int;
     }
@@ -275,7 +275,7 @@ pub(crate) fn sysctl(name: &std::ffi::CStr) -> u64 {
     let mut len = size_of::<u64>();
     let out = (&raw mut value).cast();
     // SAFETY: writes at most `len` bytes, low bytes first.
-    let failed = unsafe { sysctlbyname(name.as_ptr(), out, &mut len, std::ptr::null(), 0) };
+    let failed = unsafe { sysctlbyname(name.as_ptr(), out, &mut len, std::ptr::null_mut(), 0) };
     if failed != 0 { 0 } else { value }
 }
 
