@@ -10,13 +10,13 @@ use crate::parts::{Cut, Part, from_opened};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tessera_checkpoint::{Error as CpError, Offer, Shards, Slice, Stored};
 use tessera_engine::Filed;
 use tessera_engine::qwen4_exp::{Config, DenseMlp, Moe, RotatedMoe, program, stepper};
 use tessera_engine::qwen35::Mixing;
-use tessera_engine::{PleConfig, PleRowFormat, PleTable};
+use tessera_engine::{PleConfig, PleRowFormat, PleShard, PleTable};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Read<T> = std::result::Result<T, CpError>;
@@ -482,7 +482,7 @@ fn ple_table(
     dir: &Path,
     ple: tessera_engine::qwen4_exp::Ple,
     base: &str,
-) -> Result<(PathBuf, u64, Option<f32>, usize)> {
+) -> Result<(PleShard, Option<f32>, usize)> {
     let heads = ple.heads as usize;
     let stem = dir.join(format!("ple/exlr8-ple-L{:03}", ple.layer));
     let bin = stem.with_extension("bin");
@@ -497,17 +497,16 @@ fn ple_table(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => ple.dim as usize / heads.max(1),
             Err(e) => return Err(format!("{}: {e}", meta.display()).into()),
         };
-        return Ok((bin, 0, None, row_dim));
+        return Ok((PleShard::from_file(bin, 0, row_dim * 2)?, None, row_dim));
     }
     let shards = Shards::open(dir)?;
     let table = format!("{base}.ngram_embedding.weight");
     let (path, offset, _) = shards
         .location(&table)
         .ok_or_else(|| format!("missing PLE table {} and {table}", bin.display()))?;
-    let shape = shards
-        .shape(&table)
-        .ok_or_else(|| format!("missing {table}"))?;
-    let row_dim = *shape.get(1).ok_or_else(|| format!("{table} is not 2D"))?;
+    let Some(&[rows, row_dim]) = shards.shape(&table) else {
+        return Err(format!("missing or non-2D {table}").into());
+    };
     let dtype = shards.dtype(&table).unwrap_or("");
     let fp8_scale = match dtype {
         "BF16" => None,
@@ -524,7 +523,8 @@ fn ple_table(
         }
         other => return Err(format!("unsupported PLE dtype {other} for {table}").into()),
     };
-    Ok((path.to_path_buf(), offset, fp8_scale, row_dim))
+    let shard = PleShard::new(path.to_path_buf(), offset, rows as u64);
+    Ok((shard, fp8_scale, row_dim))
 }
 
 /// The config's host PLE table and hash parameters, if any.
@@ -537,7 +537,7 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
     let tail = format!("layers.{}.ple.ple_embedding", ple.layer);
     let lm_base = format!("{LM}.{tail}");
     let plain_base = format!("{PLAIN}.{tail}");
-    let (path, data_offset, fp8_scale, row_dim) =
+    let (shard, fp8_scale, row_dim) =
         ple_table(ask.dir, ple, &lm_base).or_else(|_| ple_table(ask.dir, ple, &plain_base))?;
     if row_dim * heads != ple.dim as usize {
         let dim = ple.dim;
@@ -557,8 +557,7 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
     };
     let format = fp8_scale.map_or(PleRowFormat::Bf16, PleRowFormat::Fp8);
     let table = PleTable {
-        path,
-        data_offset,
+        shards: vec![shard],
         format,
         multipliers: read("layer_multipliers", ple.dilation as usize)?,
         offsets: read("ngram_heads_offsets", heads)?,

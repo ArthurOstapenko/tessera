@@ -14,7 +14,7 @@ use tessera_engine::Linear;
 use tessera_engine::hy4::{
     Config, PlainLatent, RotatedLatent, VisionConfig, program, stepper, vision_program,
 };
-use tessera_engine::{PleConfig, PleRowFormat, PleTable};
+use tessera_engine::{PleConfig, PleRowFormat, PleShard, PleTable};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -398,8 +398,7 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
             .into());
         }
         tables.push(PleTable {
-            path,
-            data_offset: 0,
+            shards: vec![PleShard::new(path, 0, total_rows as u64)],
             format: PleRowFormat::Fp8RowScale { stride },
             multipliers,
             offsets,

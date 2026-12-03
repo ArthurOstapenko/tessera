@@ -41,7 +41,7 @@ pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
 pub use model::Model;
-pub use ple::{PleConfig, PleRowFormat, PleStore, PleTable};
+pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
 pub use probe::{Launch, Probe};
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};

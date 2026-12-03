@@ -1,7 +1,9 @@
 //! Helpers for tests that open engines on small graphs.
 
 use crate::comm::{Sockets, Transport};
-use crate::{Engine, Event, Place, PleConfig, PleRowFormat, PleTable, Recipe, Request, Row};
+use crate::{
+    Engine, Event, Place, PleConfig, PleRowFormat, PleShard, PleTable, Recipe, Request, Row,
+};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -136,8 +138,7 @@ pub fn ple_table() -> (std::path::PathBuf, PleConfig) {
     let mut f = std::fs::File::create(&path).unwrap();
     f.write_all(&bytes).unwrap();
     let table = PleTable {
-        path: path.clone(),
-        data_offset: 0,
+        shards: vec![PleShard::new(path.clone(), 0, rows as u64)],
         format: PleRowFormat::Bf16,
         multipliers: vec![100003, 200003, 300007],
         offsets: (0..16).map(|h| h * 8).collect(),
@@ -177,8 +178,7 @@ pub fn engram_tables(dir: &std::path::Path, n_tables: usize) -> PleConfig {
         std::fs::write(&path, &raw).unwrap();
         let token_map: Vec<i32> = (0..32).map(|i| (i * 3 + t as i32) % 23).collect();
         tables.push(PleTable {
-            path,
-            data_offset: 0,
+            shards: vec![PleShard::new(path, 0, total_rows as u64)],
             format: PleRowFormat::Fp8RowScale { stride },
             multipliers: vec![101 + t as i64 * 2, 211 + t as i64 * 2, 307 + t as i64 * 2],
             offsets: offsets.clone(),
