@@ -1,40 +1,18 @@
 //! End-to-end parity, isolation, and lowering checks for Qwen3-VL-Embedding.
 
 use tessera_gpukit::Limits;
-use tessera_gpukit::platform::{Asked, Platform};
+use tessera_gpukit::platform::Platform;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
-use tessera_lower::{Device, Pins, Plan, Settings, View, lower};
+use tessera_lower::{Device, Pins, Settings, View, lower};
 use tessera_models::keys::{Keys, Offered};
 use tessera_models::qwen3_vl::{Config, MERGED, VIS, VisionConfig, text_program, vision_program};
 use tessera_rules as _;
-use tessera_run::{Run, open};
+use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, cosine_f32, fill, max_abs_diff};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff, weights};
 use tessera_trace::DimName::{Picks, Rows};
 use tessera_trace::{Graph, Linear};
-
-fn loaded(plan: Plan, weights: &[Tensor], settings: &Settings) -> Box<dyn Run> {
-    let mut runner = open(plan, settings).unwrap();
-    for (at, w) in weights.iter().enumerate() {
-        runner.load(at as u32, w.view()).unwrap();
-    }
-    runner
-}
-
-fn faux_weights(g: &Graph, seed: u64) -> Vec<Tensor> {
-    let mut noise = Noise(seed);
-    g.weights
-        .iter()
-        .map(|w| fill(g, &w.ty, &[], &mut noise).unwrap())
-        .collect()
-}
-
-fn check_close(label: &str, got: &[f32], want: &[f32]) {
-    let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
-    let (off, cos) = (max_abs_diff(got, want) / scale, cosine_f32(got, want));
-    assert!(off < 2e-3 && cos > 0.9999, "{label}: off {off:e} cos {cos}");
-}
 
 /// Builds packed vision inputs for `(h_merged, w_merged)` images.
 fn vision_inputs(c: &VisionConfig, images: &[(usize, usize)], seed: u64) -> (usize, Vec<Tensor>) {
@@ -57,18 +35,15 @@ fn vision_inputs(c: &VisionConfig, images: &[(usize, usize)], seed: u64) -> (usi
         for blk in 0..hm * wm {
             let (by, bx) = (blk / wm, blk % wm);
             for sub in 0..4 {
-                let pr = by * 2 + sub / 2;
-                let pc = bx * 2 + sub % 2;
-                let rh = if vh > 1 {
-                    pr as f32 * (grid - 1) as f32 / (vh - 1) as f32
-                } else {
-                    0.0
+                let (pr, pc) = (by * 2 + sub / 2, bx * 2 + sub % 2);
+                let frac = |p, v| {
+                    if v > 1 {
+                        p as f32 * (grid - 1) as f32 / (v - 1) as f32
+                    } else {
+                        0.0
+                    }
                 };
-                let rw = if vw > 1 {
-                    pc as f32 * (grid - 1) as f32 / (vw - 1) as f32
-                } else {
-                    0.0
-                };
+                let (rh, rw) = (frac(pr, vh), frac(pc, vw));
                 let (r0, c0) = (rh.floor() as usize, rw.floor() as usize);
                 let (r1, c1) = ((r0 + 1).min(grid - 1), (c0 + 1).min(grid - 1));
                 let (dr, dc) = (rh - r0 as f32, rw - c0 as f32);
@@ -104,25 +79,24 @@ fn vision_inputs(c: &VisionConfig, images: &[(usize, usize)], seed: u64) -> (usi
 fn vision_parity() {
     let c = Config::small().vision;
     let g = vision_program::<Linear>(&c);
-    let weights = faux_weights(&g, 11);
+    let ws = weights(&g, &mut Noise(11));
     let (merged, inputs) = vision_inputs(&c, &[(2, 2), (1, 2)], 23);
-    let want = run(&g, &weights, 0, &inputs).unwrap();
+    let want = run(&g, &ws, 0, &inputs).unwrap();
     assert_eq!(want.len(), 1 + c.deepstack_indexes.len());
     // Mutating image 1 must not change image 0.
     let mut alt = inputs.clone();
     let mut p = alt[0].floats().unwrap().to_vec();
-    let split = 4 * 4 * c.patch_dim() as usize;
-    for v in &mut p[split..] {
-        *v += 1.0;
-    }
+    p[4 * 4 * c.patch_dim() as usize..]
+        .iter_mut()
+        .for_each(|v| *v += 1.0);
     alt[0] = Tensor::f32(alt[0].shape.clone(), p);
-    let want_alt = run(&g, &weights, 0, &alt).unwrap();
-    let img0_len = 4 * c.out_hidden as usize;
+    let want_alt = run(&g, &ws, 0, &alt).unwrap();
+    let n = 4 * c.out_hidden as usize;
     assert_eq!(
-        &want[0].floats().unwrap()[..img0_len],
-        &want_alt[0].floats().unwrap()[..img0_len]
+        &want[0].floats().unwrap()[..n],
+        &want_alt[0].floats().unwrap()[..n]
     );
-    check_backends(&g, &weights, &inputs, &[(MERGED, merged as u64)], "vision");
+    check_backends(&g, &ws, &inputs, &[(MERGED, merged as u64)], "vision");
 }
 
 fn check_backends(
@@ -147,11 +121,20 @@ fn check_backends(
             let want_f = run(g, &kept, 0, inputs).unwrap();
             let device = Device::guess(&settings).pinned(pins);
             let plan = lower(g, 0, sizes, &device).unwrap();
-            let mut runner = loaded(plan, &kept, &settings);
+            let mut runner = open(plan, &settings).unwrap();
+            for (at, w) in kept.iter().enumerate() {
+                runner.load(at as u32, w.view()).unwrap();
+            }
             let got = runner.run(&views).unwrap();
             for (i, (a, b)) in got.iter().zip(&want_f).enumerate() {
-                let label = format!("{tag} out[{i}] {} {:?}", form.name(), settings.backend);
-                check_close(&label, a.floats().unwrap(), b.floats().unwrap());
+                let (got, want) = (a.floats().unwrap(), b.floats().unwrap());
+                let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
+                let (off, cos) = (max_abs_diff(got, want) / scale, cosine_f32(got, want));
+                assert!(
+                    off < 2e-3 && cos > 0.9999,
+                    "{tag}[{i}] {} {off:e} {cos}",
+                    form.name()
+                );
             }
         }
     }
@@ -161,7 +144,7 @@ fn check_backends(
 fn text_parity() {
     let c = Config::small().text;
     let g = text_program::<Linear>(&c);
-    let weights = faux_weights(&g, 31);
+    let ws = weights(&g, &mut Noise(31));
     let mut noise = Noise(37);
     // Two packed sequences: multimodal len 5, text-only len 6.
     let rows = 11usize;
@@ -184,83 +167,87 @@ fn text_parity() {
         ],
     );
     let picks = Tensor::u32(vec![2], vec![4, 10]);
-    let vis_idx = Tensor::u32(
-        vec![rows],
-        vec![
-            u32::MAX,
-            0,
-            1,
-            u32::MAX,
-            u32::MAX,
-            u32::MAX,
-            u32::MAX,
-            u32::MAX,
-            u32::MAX,
-            u32::MAX,
-            u32::MAX,
-        ],
-    );
-    let mut inputs = vec![tokens, positions, bounds, picks, vis_idx];
+    let mut vis_idx = vec![u32::MAX; rows];
+    (vis_idx[1], vis_idx[2]) = (0, 1);
+    let mut inputs = vec![
+        tokens,
+        positions,
+        bounds,
+        picks,
+        Tensor::u32(vec![rows], vis_idx),
+    ];
     for _ in 0..=c.deepstack_layers {
         inputs.push(Tensor::f32(
             vec![vis, c.hidden as usize],
             (0..vis * c.hidden as usize).map(|_| noise.draw()).collect(),
         ));
     }
-    let want = run(&g, &weights, 0, &inputs).unwrap();
-    // Mutating seq 1 must not change seq 0.
+    let want = run(&g, &ws, 0, &inputs).unwrap();
     let mut alt = inputs.clone();
     alt[0] = Tensor::u32(
         vec![rows],
         vec![1, u32::MAX, u32::MAX, 4, 5, 20, 21, 22, 23, 24, 25],
     );
-    let want_alt = run(&g, &weights, 0, &alt).unwrap();
+    let want_alt = run(&g, &ws, 0, &alt).unwrap();
     let h = c.hidden as usize;
     assert_eq!(
         &want[0].floats().unwrap()[..h],
         &want_alt[0].floats().unwrap()[..h]
     );
-
-    let sizes = [(Rows, rows as u64), (Picks, 2), (VIS, vis as u64)];
-    check_backends(&g, &weights, &inputs, &sizes, "text");
+    check_backends(
+        &g,
+        &ws,
+        &inputs,
+        &[(Rows, rows as u64), (Picks, 2), (VIS, vis as u64)],
+        "text",
+    );
 }
 
 /// Checks 8B vision and text lower on CPU, CUDA, ROCm.
 #[test]
 fn eight_b_lowers() {
     let c = Config::qwen3_vl_8b(8, 2048, 256);
-    let vg = vision_program::<Linear>(&c.vision);
-    let tg = text_program::<Linear>(&c.text);
+    let (vg, tg) = (
+        vision_program::<Linear>(&c.vision),
+        text_program::<Linear>(&c.text),
+    );
     assert_eq!(Graph::from_json(&vg.to_json()).unwrap(), vg);
     assert_eq!(Graph::from_json(&tg.to_json()).unwrap(), tg);
     let target = |backend: &'static str, arch: &str| {
-        Device::default().on(Platform::new(Asked {
-            backend,
-            arch: arch.into(),
-            name: arch.into(),
-            driver: String::new(),
-            limits: Limits::assumed(),
-            units: 48,
-            bandwidth: 256e9,
-            integrated: true,
-            memory: 64 << 30,
-        }))
+        let mut p = Platform::assumed(Limits::assumed());
+        (
+            p.backend,
+            p.arch,
+            p.name,
+            p.units,
+            p.bandwidth,
+            p.integrated,
+            p.memory,
+        ) = (
+            backend.into(),
+            arch.into(),
+            arch.into(),
+            48,
+            256e9,
+            true,
+            64 << 30,
+        );
+        Device::default().on(p)
     };
-    let platforms = [
+    for (name, base) in [
         ("cpu", Device::guess(&Settings::default())),
         ("cuda", target("cuda", "sm_120")),
         ("rocm", target("rocm", "gfx1151")),
-    ];
-    for (name, base) in platforms {
+    ] {
         let dev = base.pinned(Pins::all(named("bf16").unwrap()));
         let vp = lower(&vg, 0, &[(MERGED, 16)], &dev).unwrap();
         let tp = lower(&tg, 0, &[(Rows, 32), (Picks, 2), (VIS, 16)], &dev).unwrap();
         if name != "cpu" {
-            let has_flash = vp
-                .steps
-                .iter()
-                .any(|s| s.kernel.name().starts_with("flash_packed"));
-            assert!(has_flash, "{name} 8B vision did not pick flash_packed");
+            assert!(
+                vp.steps
+                    .iter()
+                    .any(|s| s.kernel.name().starts_with("flash_packed"))
+            );
         }
         assert!(!tp.steps.is_empty());
     }
@@ -268,37 +255,7 @@ fn eight_b_lowers() {
 
 #[test]
 fn config_reads_hf() {
-    let json = r#"{
-        "model_type": "qwen3_vl",
-        "text_config": {
-            "vocab_size": 151936,
-            "hidden_size": 4096,
-            "intermediate_size": 12288,
-            "num_hidden_layers": 36,
-            "num_attention_heads": 32,
-            "num_key_value_heads": 8,
-            "head_dim": 128,
-            "rms_norm_eps": 1e-6,
-            "hidden_act": "silu",
-            "attention_bias": false,
-            "rope_theta": 5000000.0,
-            "rope_scaling": { "mrope_section": [24, 20, 20] }
-        },
-        "vision_config": {
-            "depth": 27,
-            "hidden_size": 1152,
-            "intermediate_size": 4304,
-            "num_heads": 16,
-            "out_hidden_size": 4096,
-            "patch_size": 16,
-            "temporal_patch_size": 2,
-            "in_channels": 3,
-            "spatial_merge_size": 2,
-            "num_position_embeddings": 2304,
-            "hidden_act": "gelu_pytorch_tanh",
-            "deepstack_visual_indexes": [8, 16, 24]
-        }
-    }"#;
+    let json = r#"{"model_type":"qwen3_vl","text_config":{"vocab_size":151936,"hidden_size":4096,"intermediate_size":12288,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":1e-6,"hidden_act":"silu","attention_bias":false,"rope_theta":5000000.0,"rope_scaling":{"mrope_section":[24,20,20]}},"vision_config":{"depth":27,"hidden_size":1152,"intermediate_size":4304,"num_heads":16,"out_hidden_size":4096,"patch_size":16,"temporal_patch_size":2,"in_channels":3,"spatial_merge_size":2,"num_position_embeddings":2304,"hidden_act":"gelu_pytorch_tanh","deepstack_visual_indexes":[8,16,24]}}"#;
     let offered = [Offered::parse("config.json", json).unwrap()];
     let mut keys = Keys::new(&offered);
     let got = Config::read(&mut keys, 8, 2048, 256);

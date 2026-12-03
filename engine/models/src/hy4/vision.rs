@@ -1,7 +1,7 @@
 //! Tencent Hy4-flash vision tower (`HYV4FlashVisionModel` + `vit.perceive`).
 
 use crate::keys::{At, Keys};
-use crate::shared::{Dense, part};
+use crate::shared::{Dense, EncoderLayer, part};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Linear, Model, Norm,
@@ -125,42 +125,6 @@ impl VisionConfig {
 }
 
 #[derive(Weights)]
-struct VitLayer<D: Dense> {
-    #[shape(Hidden)]
-    ln1: Norm,
-    #[shape(Hidden)]
-    ln1_bias: Vector,
-    #[shape(Hidden, Hidden)]
-    q: D,
-    #[shape(Hidden)]
-    q_bias: Vector,
-    #[shape(Hidden, Hidden)]
-    k: D,
-    #[shape(Hidden)]
-    k_bias: Vector,
-    #[shape(Hidden, Hidden)]
-    v: D,
-    #[shape(Hidden)]
-    v_bias: Vector,
-    #[shape(Hidden, Hidden)]
-    o: D,
-    #[shape(Hidden)]
-    o_bias: Vector,
-    #[shape(Hidden)]
-    ln2: Norm,
-    #[shape(Hidden)]
-    ln2_bias: Vector,
-    #[shape(Hidden, Ffn)]
-    fc1: D,
-    #[shape(Ffn)]
-    fc1_bias: Vector,
-    #[shape(Ffn, Hidden)]
-    fc2: D,
-    #[shape(Hidden)]
-    fc2_bias: Vector,
-}
-
-#[derive(Weights)]
 struct Perceive<D: Dense> {
     #[shape(Hidden)]
     norm: Norm,
@@ -178,7 +142,7 @@ struct VitWeights<D: Dense> {
     patch_proj: Linear,
     patch_bias: Vector,
     pos_embed: Embed,
-    layers: Vec<VitLayer<D>>,
+    layers: Vec<EncoderLayer<D>>,
     perceive: Perceive<D>,
 }
 

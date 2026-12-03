@@ -485,9 +485,8 @@ fn nvfp4_qwen4_tp2() {
             (at, whole)
         })
         .collect();
-
-    let rank_weights = |rank: usize| -> Vec<Weight> {
-        let shares = |at: u32| -> Option<WeightShare> {
+    let rank_weights = |rank: usize| {
+        let shares = |at: u32| {
             let (_, whole) = split_ids.iter().find(|&&(id, _)| id == at as usize)?;
             let half = whole / 2;
             let (first, count) = if rank == 0 {
@@ -499,20 +498,20 @@ fn nvfp4_qwen4_tp2() {
         };
         part.weights_shared(g, &shares).unwrap().0
     };
-    let r0 = rank_weights(0);
-    let r1 = rank_weights(1);
-
+    let (r0, r1) = (rank_weights(0), rank_weights(1));
     fn bytes(w: &Weight) -> &[u8] {
-        let Weight::Packed(_, bytes) = w else {
-            panic!("expected packed weight");
-        };
-        bytes
+        match w {
+            Weight::Packed(_, b) => b.as_slice(),
+            _ => panic!("expected packed weight"),
+        }
     }
     for (name, (at, _)) in names.iter().zip(&split_ids) {
         assert_eq!(pins.form(&g.weights[*at].path).name(), "bf16");
         let full_b = bytes(&full[*at]);
-        assert_eq!(bytes(&r0[*at]).len(), full_b.len() / 2);
-        assert_eq!(bytes(&r1[*at]).len(), full_b.len() / 2);
+        assert_eq!(
+            (bytes(&r0[*at]).len(), bytes(&r1[*at]).len()),
+            (full_b.len() / 2, full_b.len() / 2)
+        );
         let joined: Vec<u8> = bytes(&r0[*at])
             .iter()
             .chain(bytes(&r1[*at]))
@@ -523,29 +522,13 @@ fn nvfp4_qwen4_tp2() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const QWEN4_DENSE: &str = r#"{
-  "architectures": ["Qwen4ForCausalLM"],
-  "model_type": "qwen4",
-  "vocab_size": 64, "hidden_size": 32, "num_hidden_layers": 2,
-  "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
-  "intermediate_size": 64,
-  "layer_types": ["linear_attention", "indexed_attention"],
-  "linear_num_key_heads": 2, "linear_num_value_heads": 4,
-  "linear_key_head_dim": 8, "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4,
-  "rope_parameters": {"rope_theta": 10000, "partial_rotary_factor": 0.5},
-  "rms_norm_eps": 1e-6, "hc_count": 4, "hc_lowrank": 8,
-  "indexer_n_heads": 2, "indexer_kv_heads": 1, "indexer_head_dim": 16,
-  "indexer_budget": 4, "indexer_compress_ratio": 2,
-  "hidden_act": "silu", "attention_bias": false, "output_gate_type": null,
-  "tie_word_embeddings": false
-}"#;
+const QWEN4_DENSE: &str = r#"{"architectures":["Qwen4ForCausalLM"],"model_type":"qwen4","vocab_size":64,"hidden_size":32,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"intermediate_size":64,"layer_types":["linear_attention","indexed_attention"],"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":8,"linear_value_head_dim":8,"linear_conv_kernel_dim":4,"rope_parameters":{"rope_theta":10000,"partial_rotary_factor":0.5},"rms_norm_eps":1e-6,"hc_count":4,"hc_lowrank":8,"indexer_n_heads":2,"indexer_kv_heads":1,"indexer_head_dim":16,"indexer_budget":4,"indexer_compress_ratio":2,"hidden_act":"silu","attention_bias":false,"output_gate_type":null,"tie_word_embeddings":false}"#;
 
 #[test]
 fn qwen4_dense_rules() {
     assert_eq!(spot(QWEN4_DENSE).unwrap().name, "qwen4_exp");
     let c = parse_config(QWEN4_DENSE, [1, 16]).unwrap();
-    assert!(c.is_dense());
-    assert!(c.ple.is_none());
+    assert!(c.is_dense() && c.ple.is_none());
     let qsa = c.qsa.unwrap();
     assert_eq!(
         (qsa.heads, qsa.head_dim, qsa.budget, qsa.compress),
@@ -561,8 +544,7 @@ fn qwen4_dense_rules() {
             .map(|(at, w)| {
                 let path = PathSeg::dotted(&w.path);
                 let (_, stem) = rules.iter().find(|(p, _)| *p == path).unwrap();
-                let bare = stem.ends_with("dt_bias") || stem.ends_with("A_log");
-                let name = if bare {
+                let name = if stem.ends_with("dt_bias") || stem.ends_with("A_log") {
                     stem.clone()
                 } else {
                     format!("{stem}.weight")

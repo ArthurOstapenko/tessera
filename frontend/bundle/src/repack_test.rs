@@ -49,6 +49,7 @@ fn toy_bundle(hidden: u64, ffn: u64) -> Bundle {
         config: None,
         ple: None,
         vision: None,
+        audio: None,
     }
 }
 

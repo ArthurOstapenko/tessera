@@ -213,6 +213,7 @@ pub(crate) fn load(
         config: None,
         ple: None,
         vision: None,
+        audio: None,
     })
 }
 

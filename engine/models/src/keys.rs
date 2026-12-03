@@ -327,9 +327,14 @@ impl At {
 
     /// Each object's child `key`.
     pub fn under(&self, key: Key<Object>) -> Self {
+        self.child(key.name)
+    }
+
+    /// Each object's named child object.
+    pub fn child(&self, name: &str) -> Self {
         let mut out = Vec::new();
         for at in &self.0 {
-            out.push(join(at, key.name));
+            out.push(join(at, name));
         }
         Self(out)
     }

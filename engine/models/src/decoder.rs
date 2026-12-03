@@ -9,9 +9,9 @@ use serde_json::json;
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Linears, Mask, Model,
-    Norm, Pairs, Role, Size, Tensor, TensorType, Vector, Weights, listed, pick, sparse_ports,
-    step_ports, tokens,
+    Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Linears,
+    Mask, Model, Norm, Pairs, Port, Role, Size, Tensor, TensorType, Vector, Weights, listed,
+    mask_port, pick, sparse_ports, step_ports, tokens,
 };
 
 /// Steps a query or key head passes through before RoPE.
@@ -400,6 +400,8 @@ struct Pass<'a> {
     slots: Option<&'a Tensor>,
     /// Each row's keys, in place of the causal mask.
     keys: Option<&'a Tensor>,
+    /// Optional multimodal `(embeds, text_keep_mask)` override.
+    visual: Option<(&'a Tensor, &'a Tensor)>,
 }
 
 /// `x` times `by`, with nothing traced for one.
@@ -426,6 +428,7 @@ pub fn forward<N: HeadNorm, M: Mlp, B: QkvBias>(
         rows,
         slots: None,
         keys: None,
+        visual: None,
     };
     pass.logits(w, tokens, None)
 }
@@ -488,6 +491,9 @@ impl Pass<'_> {
         let (m, c) = (self.m, self.c);
         let s = &c.scales;
         let mut x = scaled(m.embed(tokens, &w.embed), s.embed);
+        if let Some((vis, mask)) = self.visual {
+            x = x.mul(&mask.expand(1, Hidden)).add(vis);
+        }
         for (i, l) in w.layers.iter().enumerate() {
             let [out] = m.composite(Composite::Layer, || {
                 let h = x.rms_norm(&l.ln1, c.eps);
@@ -599,6 +605,7 @@ pub fn taps_with<N: HeadNorm, M: Mlp, B: QkvBias>(c: &Config, layers: &[u64]) ->
         rows: Context,
         slots: None,
         keys: Some(&keys),
+        visual: None,
     };
     let mut sink = TapSink::new(layers);
     pass.trunk(&w, &tokens, None, |at, x| sink.record(at, x));
@@ -613,13 +620,48 @@ pub fn stepper<N: HeadNorm, M: Mlp>(c: &Config) -> Graph {
 
 /// Step entry parameterized by optional Q/K/V bias `B`.
 pub fn stepper_with<N: HeadNorm, M: Mlp, B: QkvBias>(c: &Config) -> Graph {
+    stepper_inner::<N, M, B>(c, false)
+}
+
+/// Step entry with `Role::Visual` and `Role::VisualMask` ports.
+pub(crate) fn stepper_multimodal<N: HeadNorm, M: Mlp, B: QkvBias>(c: &Config) -> Graph {
+    stepper_inner::<N, M, B>(c, true)
+}
+
+fn stepper_inner<N: HeadNorm, M: Mlp, B: QkvBias>(c: &Config, multimodal: bool) -> Graph {
     let mut dims = c.dims();
     let size = Size::Bounded(c.stack.max_context);
     dims.push(Dim { name: Rows, size });
     let m = Model::new(dims);
     let (w, head) = with_head::<Decoder<N, M, B>>(&m, c.tied);
     let masked = c.stack.steps == Steps::Masked;
-    let ([tokens, positions, slots], allowed) = step_ports(&m, masked);
+    let ([tokens, positions, slots], vis, allowed) = if multimodal {
+        let p = |role, ty| Port { role, ty };
+        let u = TensorType::new([Rows], DType::U32);
+        let mut ports = vec![
+            p(Role::Tokens, u.clone()),
+            p(Role::Positions, u.clone()),
+            p(Role::Slots, u),
+            p(Role::Visual, TensorType::new([Rows, Hidden], DType::F32)),
+            p(
+                Role::VisualMask,
+                TensorType::new(vec![Rows.into(), 1u64.into()], DType::F32),
+            ),
+        ];
+        if masked {
+            ports.push(mask_port());
+        }
+        let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
+        let base = std::array::from_fn(|_| ins.next().unwrap());
+        (
+            base,
+            Some((ins.next().unwrap(), ins.next().unwrap())),
+            masked.then(|| ins.next().unwrap()),
+        )
+    } else {
+        let (base, allowed) = step_ports(&m, masked);
+        (base, None, allowed)
+    };
     let ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let cache = |_: &Layer<N, M, Linear, B>| [m.kept(ty.clone()), m.kept(ty.clone())];
     let kept: Vec<Cache> = w.layers.iter().map(cache).collect();
@@ -632,10 +674,11 @@ pub fn stepper_with<N: HeadNorm, M: Mlp, B: QkvBias>(c: &Config) -> Graph {
         rows,
         slots: Some(&slots),
         keys: None,
+        visual: vis.as_ref().map(|(e, k)| (e, k)),
     };
     let (logits, taps) = pass.logits_taps(&w, &tokens, Some(&kept), &c.stack.taps);
     let full = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
-    if c.stack.steps == Steps::Plain {
+    if c.stack.steps == Steps::Plain || multimodal {
         return full;
     }
     // A second entry picks among candidate ids.
@@ -644,6 +687,7 @@ pub fn stepper_with<N: HeadNorm, M: Mlp, B: QkvBias>(c: &Config) -> Graph {
         positions: &positions,
         slots: Some(&slots),
         keys: None,
+        visual: None,
         ..pass
     };
     let h = pass.hidden(&w, &tokens, Some(&kept));

@@ -42,14 +42,18 @@ fn assert_clean_shard(sh: &Sharded, want_ar: usize, label: &str) {
     assert_eq!(ar, want_ar, "{label}");
 }
 
-fn qwen38_cfg() -> qwen4_exp::Config {
+#[test]
+fn qwen38_tp2_shard_clean() {
     let layers = (0..48)
-        .map(|l| match (l + 1) % 4 {
-            0 => Mixing::Full,
-            _ => Mixing::Linear,
+        .map(|l| {
+            if (l + 1) % 4 == 0 {
+                Mixing::Full
+            } else {
+                Mixing::Linear
+            }
         })
         .collect();
-    qwen4_exp::Config {
+    let cfg = qwen4_exp::Config {
         stack: Stack::sized([248_320, 2560, 48, 16, 256, 512], 1, 2048),
         kv_heads: 2,
         rotary: 64,
@@ -84,12 +88,8 @@ fn qwen38_cfg() -> qwen4_exp::Config {
         }),
         eos_token: 151_645,
         tied: false,
-    }
-}
-
-#[test]
-fn qwen38_tp2_shard_clean() {
-    let g = qwen4_exp::stepper::<RotatedMoe>(&qwen38_cfg());
+    };
+    let g = qwen4_exp::stepper::<RotatedMoe>(&cfg);
     for (mode, want_split) in [(MoeShard::Ep, 769usize), (MoeShard::Tp, 913)] {
         let sh = shard_mode(&g, &Parts::even(2), &|_, _, _, _| true, mode).unwrap();
         assert_clean_shard(&sh, 96, &format!("{mode:?}"));
@@ -101,14 +101,9 @@ fn qwen38_tp2_shard_clean() {
             .count();
         assert_eq!(split_w, want_split, "{mode:?}");
     }
-
     let dg = qwen4_exp::stepper::<qwen4_exp::DenseMlp>(&qwen4_exp::Config::qwen4_27b(1, 2048));
     let dsh = shard_mode(&dg, &Parts::even(2), &|_, _, _, _| true, MoeShard::Ep).unwrap();
-    assert!(
-        dsh.whole.is_empty(),
-        "27b: {:?}",
-        &dsh.whole[..dsh.whole.len().min(5)]
-    );
+    assert!(dsh.whole.is_empty());
     let embed = dsh
         .graph
         .weights
@@ -127,12 +122,8 @@ fn dflash_rotated_tp2_clean() {
         tied: false,
     };
     let mut cfg = dflash::Config::toy(&target, 16, 0, 1, 2048);
-    cfg.stack.layers = 5;
-    cfg.stack.hidden = 2560;
-    cfg.stack.heads = 16;
+    cfg.stack = Stack::sized([248_320, 2560, 5, 16, 128, 512], 1, 2048);
     cfg.kv_heads = 2;
-    cfg.stack.head_dim = 128;
-    cfg.stack.ffn = 512;
     cfg.target_layers = vec![1, 12, 24, 36, 47];
     let g = dflash::stepper_rotated::<Norm>(&cfg);
     let sh = dflash::shard(&g, &Parts::even(2), &|_, _, _, _| true).unwrap();
@@ -217,8 +208,19 @@ fn assert_exact_chain(tree: &Tree, expect_gather: bool) {
 
 #[test]
 fn bf16_store_forms() {
-    let pins = Pins::default().activations(BF16_FORM);
-    let kept = Device::default().kept;
+    let (pins, kept) = (
+        Pins::default().activations(BF16_FORM),
+        Device::default().kept,
+    );
+    let check_tree = |g: &tessera_graph::Graph,
+                      sizes: &[(tessera_graph::DimName, u64)],
+                      parts: &Parts,
+                      rank: u32,
+                      gather: bool| {
+        let wants = Wants::role(g, 0, Role::Tokens);
+        let tree = Tree::upto(g, 0, wants, sizes, &[], &pins, kept, parts, rank).unwrap();
+        assert_exact_chain(&tree, gather);
+    };
 
     // TP=2 shard_topk_from at Qwen 3.8 vocab size.
     let target = dflash::TargetSpec {
@@ -229,9 +231,8 @@ fn bf16_store_forms() {
     };
     let mut cfg = dflash::Config::toy(&target, 4, 0, 1, 32);
     cfg.target_layers = vec![1, 2];
-    let g = dflash::stepper::<Norm>(&cfg);
     let parts = Parts::even(2);
-    let sh = dflash::shard(&g, &parts, &|_, _, _, _| true)
+    let sh = dflash::shard(&dflash::stepper::<Norm>(&cfg), &parts, &|_, _, _, _| true)
         .unwrap()
         .graph
         .wired(DType::F32);
@@ -243,19 +244,7 @@ fn bf16_store_forms() {
         (Picks, 1),
     ];
     for rank in 0..2 {
-        let tree = Tree::upto(
-            &sh,
-            0,
-            Wants::role(&sh, 0, Role::Tokens),
-            &sizes,
-            &[],
-            &pins,
-            kept,
-            &parts,
-            rank,
-        )
-        .unwrap();
-        assert_exact_chain(&tree, true);
+        check_tree(&sh, &sizes, &parts, rank, true);
     }
 
     // TP=1 MarkovWeights::walk lowering and execution > 256.
@@ -266,8 +255,7 @@ fn bf16_store_forms() {
         tied: false,
     };
     let mut mk_cfg = dflash::Config::toy(&mk_target, 4, 0, 1, 24);
-    mk_cfg.sliding_window = Some(16);
-    mk_cfg.sample_from_anchor = true;
+    (mk_cfg.sliding_window, mk_cfg.sample_from_anchor) = (Some(16), true);
     mk_cfg.markov = Some(dflash::MarkovConfig {
         rank: 8,
         confidence: Some(true),
@@ -280,19 +268,7 @@ fn bf16_store_forms() {
         (Segments, 1),
         (Picks, 1),
     ];
-    let mk_tree = Tree::upto(
-        &mk_g,
-        0,
-        Wants::role(&mk_g, 0, Role::Tokens),
-        &mk_dims,
-        &[],
-        &pins,
-        kept,
-        &Parts::even(1),
-        0,
-    )
-    .unwrap();
-    assert_exact_chain(&mk_tree, false);
+    check_tree(&mk_g, &mk_dims, &Parts::even(1), 0, false);
 
     let mut mk_w = weights(&mk_g, &mut Noise(89));
     let head = mk_g
@@ -336,8 +312,7 @@ fn bf16_store_forms() {
             runner.load(i as u32, t.view()).unwrap();
         }
         let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap()[0].indices().unwrap().to_vec();
-        assert_eq!(got, want, "markov bf16-store rounded");
+        assert_eq!(runner.run(&views).unwrap()[0].indices().unwrap(), want);
     }
 }
 
@@ -345,25 +320,21 @@ fn bf16_store_forms() {
 fn bf16_store_roundtrip() {
     let m = Model::new(vec![Dim::bounded(Rows, 4)]);
     let r = DimExpr::from(Rows);
+    let p = |role, dt| Port {
+        role,
+        ty: TensorType::new(vec![r.clone(), 4u64.into()], dt),
+    };
     let [vals, ids, pick] = m.entry(
         EntryKind::Forward,
         [
-            Port {
-                role: Role::Logits,
-                ty: TensorType::new(vec![r.clone(), 4u64.into()], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new(vec![r.clone(), 4u64.into()], DType::U32),
-            },
-            Port {
-                role: Role::Positions,
-                ty: TensorType::new(vec![r.clone(), 4u64.into()], DType::U32),
-            },
+            p(Role::Logits, DType::F32),
+            p(Role::Tokens, DType::U32),
+            p(Role::Positions, DType::U32),
         ],
     );
-    let score = vals.scale(1.0);
-    let v3 = score.reshape(vec![r.clone(), 4u64.into(), 1u64.into()]);
+    let v3 = vals
+        .scale(1.0)
+        .reshape(vec![r.clone(), 4u64.into(), 1u64.into()]);
     let i3 = ids
         .cast(DType::F32)
         .reshape(vec![r.clone(), 4u64.into(), 1u64.into()]);
@@ -372,9 +343,10 @@ fn bf16_store_roundtrip() {
         .slice(1, 0u64, 1u64)
         .reshape(vec![r.clone(), 4u64.into()]);
     let s_idx = both.slice(1, 1u64, 1u64).reshape(vec![r, 4u64.into()]);
-    let out_ids = s_idx.take(&pick).cast(DType::U32);
-    let out_vals = s_val.take(&pick);
-    let g = m.finish([(Role::Tokens, &out_ids), (Role::Logits, &out_vals)]);
+    let g = m.finish([
+        (Role::Tokens, &s_idx.take(&pick).cast(DType::U32)),
+        (Role::Logits, &s_val.take(&pick)),
+    ]);
 
     let pins = Pins::default().activations(BF16_FORM);
     let tree = Tree::new(&g, 0, &[(Rows, 1)], &pins, Device::default().kept).unwrap();
@@ -391,15 +363,20 @@ fn bf16_store_roundtrip() {
     let in_ids = Tensor::u32(vec![1, 4], want_ids.clone());
     let in_pick = Tensor::u32(vec![1, 4], vec![0, 1, 2, 3]);
     for settings in runs() {
-        let dev = Device::guess(&settings).pinned(pins.clone());
-        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        let got = runner
+        let plan = lower(
+            &g,
+            0,
+            &[(Rows, 1)],
+            &Device::guess(&settings).pinned(pins.clone()),
+        )
+        .unwrap();
+        let got = open(plan, &settings)
+            .unwrap()
             .run(&[in_vals.view(), in_ids.view(), in_pick.view()])
             .unwrap();
         assert_eq!(
             got[0].indices().unwrap(),
-            want_ids.iter().map(|&v| v as usize).collect::<Vec<_>>(),
+            want_ids.iter().map(|&v| v as usize).collect::<Vec<_>>()
         );
     }
 }

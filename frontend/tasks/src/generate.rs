@@ -4,6 +4,7 @@ use crate::api::{
     Chat, Finish, Generator, Params, Refused, Score, Sink, Step, StepLogprob, Tokens, ToolChoice,
     TopLogprob,
 };
+use crate::audio::AudioTower;
 use crate::guided::Guides;
 use crate::scopes;
 use crate::vision::tower::VisionTower;
@@ -29,6 +30,8 @@ pub struct Generate {
     pub sampling: bool,
     /// Vision tower runner for multimodal chat prompts.
     pub vision: Option<Arc<VisionTower>>,
+    /// Audio encoder runner for speech-to-text prompts.
+    pub audio: Option<Arc<AudioTower>>,
 }
 
 /// The guides an engine thread applies.
@@ -154,6 +157,23 @@ impl Generator for Queued {
 
     fn vision_model(&self) -> Option<&'static str> {
         self.generate.vision.as_deref().map(VisionTower::model_name)
+    }
+
+    fn audio_model(&self) -> Option<&'static str> {
+        self.generate.audio.as_deref().map(AudioTower::model_name)
+    }
+
+    fn prepare_audio(
+        &self,
+        prompt: Vec<u32>,
+        pcm_16k: &[f32],
+    ) -> Result<(Vec<u32>, VisualPrompt), Error> {
+        let aud = self
+            .generate
+            .audio
+            .as_ref()
+            .ok_or("this model has no audio encoder")?;
+        aud.encode(prompt, pcm_16k)
     }
 
     fn prepare_visual(

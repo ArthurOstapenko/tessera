@@ -1,13 +1,112 @@
 //! Hugging Face `tokenizer.json` files, through the `tokenizers` crate.
 
 use super::Error;
+use serde_json::{Map, Value, json};
+use std::fs;
 use std::path::Path;
+
+const QWEN2_SPLIT: &str = concat!(
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|",
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+);
 
 pub struct Hf(tokenizers::Tokenizer);
 
 impl Hf {
     pub fn open(path: &Path) -> Result<Self, Error> {
         Ok(Self(tokenizers::Tokenizer::from_file(path)?))
+    }
+
+    /// Loads `tokenizer.json`, or builds BPE from `vocab.json` and `merges.txt`.
+    pub fn open_dir(dir: &Path) -> Result<Self, Error> {
+        let fast = dir.join("tokenizer.json");
+        if fast.is_file() {
+            return Self::open(&fast);
+        }
+        let vocab_path = dir.join("vocab.json");
+        let merges_path = dir.join("merges.txt");
+        if !vocab_path.is_file() || !merges_path.is_file() {
+            return Self::open(&fast);
+        }
+        let vocab: Value = serde_json::from_str(&fs::read_to_string(&vocab_path)?)?;
+        let merges_raw = fs::read_to_string(&merges_path)?;
+        let mut merges = Vec::new();
+        for line in merges_raw.lines() {
+            if line.is_empty() || line.starts_with("#version:") {
+                continue;
+            }
+            if let Some((a, b)) = line.split_once(' ') {
+                merges.push(json!([a, b]));
+            }
+        }
+        let cfg_path = dir.join("tokenizer_config.json");
+        let cfg: Value = if cfg_path.is_file() {
+            serde_json::from_str(&fs::read_to_string(&cfg_path)?)?
+        } else {
+            Value::Object(Map::new())
+        };
+        let add_prefix = cfg["add_prefix_space"].as_bool().unwrap_or(false);
+        let mut added = Vec::new();
+        if let Some(dec) = cfg["added_tokens_decoder"].as_object() {
+            let mut entries: Vec<(u64, &Value)> = Vec::with_capacity(dec.len());
+            for (k, v) in dec {
+                if let Ok(id) = k.parse::<u64>() {
+                    entries.push((id, v));
+                }
+            }
+            entries.sort_by_key(|(id, _)| *id);
+            for (id, v) in entries {
+                added.push(json!({
+                    "id": id,
+                    "content": v["content"].as_str().unwrap_or_default(),
+                    "single_word": v["single_word"].as_bool().unwrap_or(false),
+                    "lstrip": v["lstrip"].as_bool().unwrap_or(false),
+                    "rstrip": v["rstrip"].as_bool().unwrap_or(false),
+                    "normalized": v["normalized"].as_bool().unwrap_or(false),
+                    "special": v["special"].as_bool().unwrap_or(false),
+                }));
+            }
+        }
+        let byte_level = json!({
+            "type": "ByteLevel",
+            "add_prefix_space": add_prefix,
+            "trim_offsets": false,
+            "use_regex": false,
+        });
+        let doc = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": added,
+            "normalizer": { "type": "NFC" },
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {
+                        "type": "Split",
+                        "pattern": { "Regex": QWEN2_SPLIT },
+                        "behavior": "Isolated",
+                        "invert": false,
+                    },
+                    byte_level,
+                ],
+            },
+            "post_processor": byte_level,
+            "decoder": byte_level,
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": "",
+                "end_of_word_suffix": "",
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "ignore_merges": false,
+                "vocab": vocab,
+                "merges": merges,
+            },
+        });
+        Self::from_json(&serde_json::to_vec(&doc)?)
     }
 
     /// A `tokenizer.json` held in memory.

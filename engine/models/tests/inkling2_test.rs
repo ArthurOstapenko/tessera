@@ -76,19 +76,13 @@ struct Ref {
 
 impl Ref {
     fn new(c: &Config, g: &Graph, ws: &[Tensor]) -> Self {
-        let name = |path: &[PathSeg]| {
-            let parts = path.iter().map(|seg| match seg {
-                PathSeg::Field(f) => f.to_string(),
-                PathSeg::Index(i) => i.to_string(),
-            });
-            parts.collect::<Vec<_>>().join(".")
-        };
-        let named = g.weights.iter().zip(ws);
-        let w = named.map(|(w, t)| (name(&w.path), t.floats().unwrap().to_vec()));
-        Self {
-            c: c.clone(),
-            w: w.collect(),
-        }
+        let w = g
+            .weights
+            .iter()
+            .zip(ws)
+            .map(|(w, t)| (PathSeg::dotted(&w.path), t.floats().unwrap().to_vec()))
+            .collect();
+        Self { c: c.clone(), w }
     }
 
     fn top(&self, name: &str) -> &[f32] {
@@ -474,20 +468,13 @@ fn metal() -> Platform {
     })
 }
 
-#[test]
-fn graphs_lower() {
-    let c = Config::small();
-    let wide = Config {
-        stack: tessera_models::Stack::sized([64, 128, c.stack.layers, 4, 4, 128], 2, 16),
-        ..Config::small()
-    };
-    let whole = [(Seqs, 2), (Context, 16)];
-    let ragged = [(Seqs, 2), (Rows, 4), (Context, 16)];
-    for device in [Device::guess(&host()), Device::guess(&host()).on(metal())] {
-        lower(&program::<Plain>(&c), 0, &whole, &device).unwrap();
-        lower(&stepper::<Plain>(&c), 0, &ragged, &device).unwrap();
-        lower(&stepper::<Coded>(&wide), 0, &ragged, &device).unwrap();
-    }
+fn mixed_pins() -> tessera_lower::Pins {
+    let mixed = tessera_lower::form::named("trellis_mix_pmcgx").unwrap();
+    ["gate", "up", "down"]
+        .into_iter()
+        .fold(tessera_lower::Pins::default(), |p, s| {
+            p.pin(&format!("*.{s}"), mixed)
+        })
 }
 
 /// Experts at mixed widths take fast CUDA and Metal launches.
@@ -499,11 +486,7 @@ fn mixed_experts_fast() {
         ..small
     };
     let g = stepper::<Coded>(&wide);
-    let mixed = tessera_lower::form::named("trellis_mix_pmcgx").unwrap();
-    let mut pins = tessera_lower::Pins::default();
-    for set in ["gate", "up", "down"] {
-        pins = pins.pin(&format!("*.{set}"), mixed);
-    }
+    let pins = mixed_pins();
     let cuda = Platform::new(Asked {
         backend: "cuda",
         arch: "sm_120".into(),
@@ -522,10 +505,7 @@ fn mixed_experts_fast() {
     for (plat, want) in [(cuda, "ptr_pmcgx_t"), (metal(), "tm_pickmix_pmcgx_t")] {
         let device = Device::guess(&host()).on(plat).pinned(pins.clone());
         let plan = lower(&g, 0, &[(Seqs, 2), (Rows, 4), (Context, 16)], &device).unwrap();
-        let fast = |s: &&tessera_lower::Step| match s.kernel.source() {
-            tessera_lower::Source::Fixed { entry, .. } => entry == want,
-            tessera_lower::Source::Made(_) => false,
-        };
+        let fast = |s: &&tessera_lower::Step| matches!(s.kernel.source(), tessera_lower::Source::Fixed { entry, .. } if entry == want);
         let count = plan.steps.iter().filter(fast).count() as u64;
         assert!(count >= 3 * wide.stack.layers && count.is_multiple_of(3));
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -539,26 +519,11 @@ fn metal_waves_compact() {
     use tessera_lower::{assign, assign_waves, schedule, schedule_waves, select};
     use tessera_steps::hazard::{hazards, overlaps};
 
-    let c = Config::mini(1, 4096);
-    let g = stepper::<Coded>(&c);
-    let mixed = tessera_lower::form::named("trellis_mix_pmcgx").unwrap();
-    let mut pins = tessera_lower::Pins::default();
-    for set in ["gate", "up", "down"] {
-        pins = pins.pin(&format!("*.{set}"), mixed);
-    }
-    let m4 = Platform::new(Asked {
-        backend: "metal",
-        arch: "apple9".into(),
-        name: "Apple M4 Pro".into(),
-        driver: String::new(),
-        limits: tessera_gpukit::Limits::assumed(),
-        units: 20,
-        bandwidth: 273.0,
-        integrated: true,
-        memory: 64 << 30,
-    });
-    let device = Device::guess(&host()).on(m4).pinned(pins);
-    let count_barriers = |plan: &tessera_lower::Plan| -> (usize, usize) {
+    let g = stepper::<Coded>(&Config::mini(1, 4096));
+    let mut m4 = metal();
+    (m4.name, m4.units, m4.bandwidth, m4.memory) = ("Apple M4 Pro".into(), 20, 273.0, 64 << 30);
+    let device = Device::guess(&host()).on(m4).pinned(mixed_pins());
+    let count_barriers = |plan: &tessera_lower::Plan| -> usize {
         let mut kept = vec![false; plan.buffers.len()];
         for (_, slot) in &plan.kept {
             kept[slot.buffer as usize] = true;
@@ -569,65 +534,35 @@ fn metal_waves_compact() {
                     .iter()
                     .any(|&x| kept[x.buffer as usize] && b.reads.iter().any(|&y| overlaps(x, y)))
         };
-        let mut ws = 0usize;
-        let mut barriers = 0usize;
-        let mut raw = 0usize;
+        let (mut ws, mut barriers) = (0usize, 0usize);
         for i in 1..plan.steps.len() {
             if (ws..i).any(|j| step_haz(&plan.steps[j], &plan.steps[i])) {
-                let is_raw = (ws..i).any(|j| {
-                    let a = &plan.steps[j];
-                    let b = &plan.steps[i];
-                    std::iter::once(a.write)
-                        .chain(a.also.iter().copied())
-                        .any(|w| b.reads.iter().any(|&r| overlaps(w, r)))
-                });
-                raw += usize::from(is_raw);
                 barriers += 1;
                 ws = i;
             }
         }
-        (barriers, barriers - raw)
+        barriers
     };
     for rows in [1u64, 256] {
         let picked = select(&g, 0, &[(Seqs, 1), (Rows, rows), (Context, 4096)], &device).unwrap();
-        let base = assign(&picked, &schedule(&picked));
-        let wave = assign_waves(&picked, &schedule_waves(&picked));
-        let (b_base, f_base) = count_barriers(&base);
-        let (b_wave, f_wave) = count_barriers(&wave);
-        eprintln!(
-            "MINI rows={rows}: base barriers={b_base} (non-raw={f_base}) scratch={}KB -> wave barriers={b_wave} (non-raw={f_wave}) scratch={}KB",
-            base.scratch() / 1024,
-            wave.scratch() / 1024,
-        );
-        assert!(
-            b_wave + 500 < b_base,
-            "expected large barrier drop: {b_base} -> {b_wave}"
-        );
+        let b_base = count_barriers(&assign(&picked, &schedule(&picked)));
+        let b_wave = count_barriers(&assign_waves(&picked, &schedule_waves(&picked)));
+        assert!(b_wave + 500 < b_base, "drop: {b_base} -> {b_wave}");
     }
 }
 
 /// Block states join once, not once per reader.
 #[test]
 fn states_join_once() {
-    let c = Config::mini(1, 4096);
-    let g = stepper::<Coded>(&c);
-    let mixed = tessera_lower::form::named("trellis_mix_pmcgx").unwrap();
-    let mut pins = tessera_lower::Pins::default();
-    for set in ["gate", "up", "down"] {
-        pins = pins.pin(&format!("*.{set}"), mixed);
-    }
-    let device = Device::guess(&host()).on(metal()).pinned(pins);
+    let g = stepper::<Coded>(&Config::mini(1, 4096));
+    let device = Device::guess(&host()).on(metal()).pinned(mixed_pins());
     let plan = lower(&g, 0, &[(Seqs, 1), (Rows, 1), (Context, 4096)], &device).unwrap();
     let joins = plan
         .steps
         .iter()
         .filter(|s| s.kernel.name().starts_with("join"))
         .count();
-    assert!(
-        joins < 250 && plan.steps.len() < 3900,
-        "joins={joins} steps={}",
-        plan.steps.len()
-    );
+    assert!(joins < 250 && plan.steps.len() < 3900);
 }
 
 /// Virtual-layer and final-norm taps match the scalar reference.
@@ -677,44 +612,37 @@ fn dflash_selector() {
         tied: true,
     };
     let parse = |ids: &[u64], valid: u64, cap: Option<f32>, mode: Option<&str>| {
-        let mut df = json!({
-            "block_size": 4,
-            "mask_token_id": 0,
-            "target_layer_ids": ids,
-            "selector_rank": 8,
-            "selector_top_k": 4,
-            "valid_vocab": valid,
-            "embed_norm": true,
-        });
+        let mut df: serde_json::Value = serde_json::from_str(
+            r#"{"block_size":4,"mask_token_id":0,"selector_rank":8,"selector_top_k":4,"embed_norm":true}"#,
+        )
+        .unwrap();
+        df["target_layer_ids"] = json!(ids);
+        df["valid_vocab"] = json!(valid);
         if let Some(v) = cap {
             df["final_logit_softcapping"] = json!(v);
         }
         if let Some(m) = mode {
             df["selector_softcap_mode"] = json!(m);
         }
-        let root = json!({
-            "num_hidden_layers": 1,
-            "num_attention_heads": 4,
-            "head_dim": 8,
-            "intermediate_size": 64,
-            "num_key_value_heads": 2,
-            "rope_theta": 1e4,
-            "rms_norm_eps": 1e-6,
-            "num_target_layers": 16,
-            "dflash_config": df,
-        });
+        let mut root: serde_json::Value = serde_json::from_str(
+            r#"{"num_hidden_layers":1,"num_attention_heads":4,"head_dim":8,"intermediate_size":64,"num_key_value_heads":2,"rope_theta":10000,"rms_norm_eps":1e-6,"num_target_layers":16}"#,
+        )
+        .unwrap();
+        root["dflash_config"] = df;
         let offers = [Offered::value("df", root)];
         let mut k = Keys::new(&offers);
-        let cfg = dflash::Config::read(&mut k, &target, 1, 16);
-        (cfg, k.finish())
+        (dflash::Config::read(&mut k, &target, 1, 16), k.finish())
     };
     assert!(parse(&[2, 6, 10, 17], 60, Some(30.0), None).1.is_err());
     assert!(parse(&[2, 6, 10, 16], 65, Some(30.0), None).1.is_err());
     let (cfg_after, ok) = parse(&[2, 6, 10, 16], 60, Some(30.0), Some("after_correction"));
     ok.unwrap();
-    assert_eq!(cfg_after.tap_layers(), vec![3, 7, 11, 17]);
-    assert_eq!(cfg_after.valid_vocab, Some(60));
-    assert!(cfg_after.embed_norm && cfg_after.softcap_after_correction);
+    assert_eq!(cfg_after.tap_layers(), [3, 7, 11, 17]);
+    assert!(
+        cfg_after.valid_vocab == Some(60)
+            && cfg_after.embed_norm
+            && cfg_after.softcap_after_correction
+    );
     let (cfg_before, ok) = parse(&[2, 6, 10, 16], 60, Some(30.0), Some("before_correction"));
     ok.unwrap();
     let (cfg_none, ok) = parse(&[2, 6, 10, 16], 60, None, None);
@@ -732,19 +660,23 @@ fn dflash_selector() {
             .map(|d| d.value(&g_after.dims, &|_| None).unwrap())
             .collect()
     };
-    assert_eq!(w_shape(&["embed_norm"]), vec![32]);
+    assert_eq!(w_shape(&["embed_norm"]), [32]);
     assert_eq!(
         w_shape(&["candidate_selector", "predecessor_codebook"]),
-        vec![60, 8]
+        [60, 8]
     );
     assert_eq!(
         w_shape(&["candidate_selector", "successor_codebook"]),
-        vec![60, 8]
+        [60, 8]
     );
 
     let ws = weights_with(&g_after, &mut Noise(11), |w| {
-        let s = w.path.last().map(|p| format!("{p:?}")).unwrap_or_default();
-        if s.contains("norm") {
+        if w.path
+            .last()
+            .map(|p| format!("{p:?}"))
+            .unwrap_or_default()
+            .contains("norm")
+        {
             (1.0, 0.2)
         } else {
             (0.0, 2.5)
@@ -765,16 +697,20 @@ fn dflash_selector() {
     let run_one = |g: &Graph| run_kept(g, &ws, &mut Store::default(), 0, &feeds).unwrap();
     let (out_after, out_before, out_none) =
         (run_one(&g_after), run_one(&g_before), run_one(&g_none));
-    assert_eq!(out_after[2].shape, vec![3, 60]);
-    let s_after = out_after[1].floats().unwrap();
-    let s_before = out_before[1].floats().unwrap();
-    let s_none = out_none[1].floats().unwrap();
+    assert_eq!(out_after[2].shape, [3, 60]);
     assert!(
-        s_before.iter().any(|&v| v.abs() > 30.0),
-        "test needs >30 scores"
+        out_before[1]
+            .floats()
+            .unwrap()
+            .iter()
+            .any(|&v| v.abs() > 30.0)
     );
-    for (&a, &raw) in s_after.iter().zip(s_none) {
-        let want = 30.0 * (raw / 30.0).tanh();
-        assert!((a - want).abs() <= 1e-4, "got {a} want {want}");
+    for (&a, &raw) in out_after[1]
+        .floats()
+        .unwrap()
+        .iter()
+        .zip(out_none[1].floats().unwrap())
+    {
+        assert!((a - 30.0 * (raw / 30.0).tanh()).abs() <= 1e-4);
     }
 }

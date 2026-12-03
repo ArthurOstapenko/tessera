@@ -16,7 +16,7 @@ use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore};
 use tessera_engine::{Recipe, Settings, Steps};
 use tessera_tasks::api::{Score, Tune};
-use tessera_tasks::{Generate, Guides, Job, Queued, Steer, VisionTower};
+use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
 use tessera_tokenize::hf::Hf;
 
 /// Explicit sidecar vision checkpoint path.
@@ -748,21 +748,36 @@ pub(crate) fn config_with_vision(o: &Options, settings: &Settings) -> tessera_bu
     config
 }
 
-/// Opens the vision tower on rank 0 when present.
-pub(crate) fn open_vision(
+/// Opens a multimodal tower on rank 0 when present.
+fn open_tower<T, D>(
     o: &Options,
-    vision: Option<tessera_bundle::DecoderVision>,
+    desc: Option<D>,
+    label: &str,
+    open: impl FnOnce(D, Settings) -> Result<T, tessera_tasks::Error>,
     settings: &Settings,
-) -> Result<Option<Arc<VisionTower>>, String> {
+) -> Result<Option<Arc<T>>, String> {
     if o.ranks.follows() {
         return Ok(None);
     }
-    match vision {
-        Some(vis) => Ok(Some(Arc::new(phase(&o.progress, "vision tower", |_| {
-            VisionTower::open(vis, settings.clone()).map_err(|e| e.to_string())
-        })?))),
-        None => Ok(None),
-    }
+    let Some(d) = desc else { return Ok(None) };
+    let t = phase(&o.progress, label, |_| {
+        open(d, settings.clone()).map_err(|e| e.to_string())
+    })?;
+    Ok(Some(Arc::new(t)))
+}
+
+pub(crate) type Towers = (Option<Arc<VisionTower>>, Option<Arc<AudioTower>>);
+
+pub(crate) fn open_towers(
+    o: &Options,
+    v: Option<tessera_bundle::DecoderVision>,
+    a: Option<tessera_bundle::DecoderAudio>,
+    s: &Settings,
+) -> Result<Towers, String> {
+    Ok((
+        open_tower(o, v, "vision tower", VisionTower::open, s)?,
+        open_tower(o, a, "audio encoder", AudioTower::open, s)?,
+    ))
 }
 
 /// Loads the generator, fills the slot, then steps jobs.
@@ -817,7 +832,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         return follow(&mut source, engine);
     }
     let chat = chat(loaded.chat.as_ref(), o.default_effort.as_deref())?;
-    let vision = open_vision(o, loaded.vision, &settings)?;
+    let (vision, audio) = open_towers(o, loaded.vision, loaded.audio, &settings)?;
     let generate = Generate {
         steer: Steer::Guided(guides(load, &engine, &loaded.tokenizer, &loaded.stop)?),
         tokenizer: loaded.tokenizer,
@@ -826,6 +841,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         stop: loaded.stop,
         sampling: true,
         vision,
+        audio,
     };
     let tuner = match load.on("--tune") {
         true => {

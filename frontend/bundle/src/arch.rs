@@ -64,6 +64,7 @@ type Build = fn(&Arch, &Ask) -> Result<Built>;
 /// The host n-gram table a step graph reads, if any.
 type Table = fn(&Ask, &Weights) -> Result<Option<PleConfig>>;
 type VisionFn = fn(&Ask) -> Result<Option<crate::DecoderVision>>;
+type AudioFn = fn(&Ask) -> Result<Option<crate::DecoderAudio>>;
 
 pub(crate) struct Arch {
     pub name: &'static str,
@@ -79,6 +80,7 @@ pub(crate) struct Arch {
     pub embed: Option<Embeds>,
     pub ple: Option<Table>,
     pub vision: Option<VisionFn>,
+    pub audio: Option<AudioFn>,
 }
 
 impl Arch {
@@ -93,6 +95,7 @@ impl Arch {
         embed: None,
         ple: None,
         vision: None,
+        audio: None,
     };
 
     /// The weight name rules, or none.

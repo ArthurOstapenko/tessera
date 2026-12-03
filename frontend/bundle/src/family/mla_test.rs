@@ -11,43 +11,25 @@ fn released_slices(out_hidden: usize) -> Vec<Slice> {
         shape,
         stored: Stored::F32,
     };
-    let mut out = vec![
-        s(
-            "model.visual.patch_embed.proj.weight".into(),
-            vec![1024, 3, 2, 14, 14],
-        ),
-        s("model.visual.patch_embed.proj.bias".into(), vec![1024]),
-        s("model.visual.post_layernorm.weight".into(), vec![1024]),
-        s(
-            "model.visual.downsample.weight".into(),
-            vec![4096, 1024, 2, 2],
-        ),
-        s("model.visual.downsample.bias".into(), vec![4096]),
-        s("model.visual.merger.proj.weight".into(), vec![4096, 4096]),
-        s(
-            "model.visual.merger.post_projection_norm.weight".into(),
-            vec![4096],
-        ),
-        s(
-            "model.visual.merger.post_projection_norm.bias".into(),
-            vec![4096],
-        ),
-        s(
-            "model.visual.merger.gate_proj.weight".into(),
-            vec![10_240, 4096],
-        ),
-        s(
-            "model.visual.merger.up_proj.weight".into(),
-            vec![10_240, 4096],
-        ),
-        s(
-            "model.visual.merger.down_proj.weight".into(),
-            vec![out_hidden, 10_240],
-        ),
-        s("model.visual.row_break_embed".into(), vec![1, out_hidden]),
+    let top: [(&str, Vec<usize>); 12] = [
+        ("patch_embed.proj.weight", vec![1024, 3, 2, 14, 14]),
+        ("patch_embed.proj.bias", vec![1024]),
+        ("post_layernorm.weight", vec![1024]),
+        ("downsample.weight", vec![4096, 1024, 2, 2]),
+        ("downsample.bias", vec![4096]),
+        ("merger.proj.weight", vec![4096, 4096]),
+        ("merger.post_projection_norm.weight", vec![4096]),
+        ("merger.post_projection_norm.bias", vec![4096]),
+        ("merger.gate_proj.weight", vec![10_240, 4096]),
+        ("merger.up_proj.weight", vec![10_240, 4096]),
+        ("merger.down_proj.weight", vec![out_hidden, 10_240]),
+        ("row_break_embed", vec![1, out_hidden]),
     ];
+    let mut out: Vec<Slice> = top
+        .into_iter()
+        .map(|(k, sh)| s(format!("model.visual.{k}"), sh))
+        .collect();
     for l in 0..24 {
-        let p = format!("model.visual.blocks.{l}");
         for (name, shape) in [
             ("norm1.weight", vec![1024]),
             ("attn.qkv.weight", vec![3072, 1024]),
@@ -64,7 +46,7 @@ fn released_slices(out_hidden: usize) -> Vec<Slice> {
             ("mlp.down_proj.weight", vec![1024, 4096]),
             ("mlp.down_proj.bias", vec![1024]),
         ] {
-            out.push(s(format!("{p}.{name}"), shape));
+            out.push(s(format!("model.visual.blocks.{l}.{name}"), shape));
         }
     }
     out
@@ -79,9 +61,12 @@ fn glm53_vision_rules_resolve() {
     assert!(validate_vision_slices(&slices[..347]).is_err());
 
     let cfg = VisionConfig::glm53(64);
-    let graph = vision_program::<Linear>(&cfg);
-    let rules = vision_rules(cfg.depth);
-    let claims = resolve(&graph, &slices, &[&rules]).unwrap();
+    let claims = resolve(
+        &vision_program::<Linear>(&cfg),
+        &slices,
+        &[&vision_rules(cfg.depth)],
+    )
+    .unwrap();
     assert_eq!(claims.len(), 347);
     assert!(
         !claims
@@ -94,15 +79,8 @@ fn glm53_vision_rules_resolve() {
 fn mla_host_embed_table() {
     let mut cfg = MlaConfig::deepseek_small();
     (cfg.stack.vocab, cfg.stack.hidden) = (4, 8);
-    let n = 4 * 8;
-    let b1: Vec<u8> = vec![1.0f32; n]
-        .into_iter()
-        .flat_map(f32::to_le_bytes)
-        .collect();
-    let b2: Vec<u8> = vec![2.0f32; n]
-        .into_iter()
-        .flat_map(f32::to_le_bytes)
-        .collect();
+    let pack = |v: f32| -> Vec<u8> { vec![v; 32].into_iter().flat_map(f32::to_le_bytes).collect() };
+    let (b1, b2) = (pack(1.0), pack(2.0));
     let hdr = format!(
         r#"{{"model.language_model.embed_tokens.weight":{{"dtype":"F32","shape":[4,8],"data_offsets":[0,{s}]}},"model.embed_tokens.weight":{{"dtype":"F32","shape":[4,8],"data_offsets":[{s},{e}]}}}}"#,
         s = b1.len(),
@@ -116,9 +94,15 @@ fn mla_host_embed_table() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("model.safetensors"), raw).unwrap();
     let ple = host_embed(&dir, None, &[], &cfg).unwrap().unwrap();
-    let mut store = PleStore::open(ple).unwrap();
-    let row = store.fill_tokens(&[0], 1).unwrap();
-    assert_eq!(row.floats().unwrap(), &[2.0f32; 8]);
+    assert_eq!(
+        PleStore::open(ple)
+            .unwrap()
+            .fill_tokens(&[0], 1)
+            .unwrap()
+            .floats()
+            .unwrap(),
+        &[2.0f32; 8]
+    );
     cfg.stack.vocab = 5;
     assert!(host_embed(&dir, None, &[], &cfg).unwrap().is_none());
 }

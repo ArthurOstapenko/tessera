@@ -203,6 +203,7 @@ fn words() -> Generate {
         steer: Steer::Unguided("speculative decoding"),
         sampling: false,
         vision: None,
+        audio: None,
     }
 }
 

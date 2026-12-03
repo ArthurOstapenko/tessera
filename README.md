@@ -95,6 +95,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `qwen2` | `qwen2` |  |
 | `qwen3` | `qwen3` |  |
 | `qwen35` | `qwen3_5`, `qwen3_5_text` | `Qwen3_5ForConditionalGeneration` |
+| `qwen3_asr` | `qwen3_asr` | `Qwen3ASRForConditionalGeneration` |
 | `qwen3_moe` | `qwen3_moe` |  |
 | `qwen3_vl` | `qwen3_vl` |  |
 | `qwen4_exp` | `qwen4_exp`, `qwen4_exp_text`, `qwen4`, `qwen4_text` | `Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM`, `Qwen4ForConditionalGeneration`, `Qwen4ForCausalLM` |

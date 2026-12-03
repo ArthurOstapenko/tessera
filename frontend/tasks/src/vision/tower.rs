@@ -43,13 +43,83 @@ pub(crate) use codec;
 /// Builds vision tower input tensors on the worker thread.
 pub(crate) type MakeInputs = Box<dyn FnOnce() -> Vec<Tensor> + Send>;
 
-type VisReply = mpsc::Sender<Result<Vec<f32>, String>>;
-type VisJob = (MakeInputs, VisReply);
+pub(crate) type ModelReply = mpsc::Sender<Result<Vec<f32>, String>>;
+pub(crate) type ModelJob<I> = (I, ModelReply);
+pub(crate) type ModelJobs<I> = Mutex<mpsc::Sender<ModelJob<I>>>;
+pub(crate) type LoadedParts<M> = (
+    tessera_engine::Graph,
+    Vec<tessera_engine::Weight>,
+    tessera_engine::Pins,
+    M,
+);
+
+/// Spawns a dedicated worker thread hosting one loaded forward `Model`.
+pub(crate) fn spawn_model_worker<I, M, L, F>(
+    thread_name: &str,
+    settings: Settings,
+    load: L,
+    into_tensors: F,
+) -> Result<(ModelJobs<I>, M), Error>
+where
+    I: Send + 'static,
+    M: Send + 'static,
+    L: FnOnce() -> Result<LoadedParts<M>, String> + Send + 'static,
+    F: Fn(I) -> Vec<Tensor> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel::<ModelJob<I>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<M, String>>();
+    std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            let (graph, weights, pins, meta) = match load() {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            let recipe = Recipe {
+                pins,
+                ..Recipe::default()
+            };
+            let mut model =
+                match Model::open_loaded(graph, &recipe, &settings, &weights, &Progress::default())
+                {
+                    Ok(m) => {
+                        let _ = ready_tx.send(Ok(meta));
+                        m
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+            while let Ok((packed, reply)) = rx.recv() {
+                let inputs = into_tensors(packed);
+                let res = model
+                    .run(&inputs)
+                    .map_err(|e| e.to_string())
+                    .and_then(|out| {
+                        let mut all = Vec::new();
+                        for t in &out {
+                            all.extend_from_slice(t.floats().map_err(|e| e.to_string())?);
+                        }
+                        Ok(all)
+                    });
+                let _ = reply.send(res);
+            }
+        })?;
+    let meta = ready_rx
+        .recv()
+        .map_err(|_| format!("{thread_name} worker exited before loading"))?
+        .map_err(Error::from)?;
+    Ok((Mutex::new(tx), meta))
+}
 
 /// Running multimodal vision tower for chat prompts.
 pub struct VisionTower {
     codec: &'static VisionCodec,
-    jobs: Mutex<mpsc::Sender<VisJob>>,
+    jobs: ModelJobs<MakeInputs>,
     newline: Option<Vec<f32>>,
     pub(crate) pos_grid: usize,
     pub(crate) min_pixels: usize,
@@ -70,59 +140,18 @@ impl VisionTower {
         let max_pixels = vis.max_pixels;
         let image_token = vis.image_token;
         let max_merged = vis.max_merged;
-        let (tx, rx) = mpsc::channel::<VisJob>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<Option<Vec<f32>>, String>>();
-        std::thread::Builder::new()
-            .name("tessera-vision".into())
-            .spawn(move || {
-                let loaded = match tessera_bundle::load_vision(&vis) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.to_string()));
-                        return;
-                    }
-                };
-                let recipe = Recipe {
-                    pins: loaded.pins,
-                    ..Recipe::default()
-                };
-                let mut model = match Model::open_loaded(
-                    loaded.graph,
-                    &recipe,
-                    &settings,
-                    &loaded.weights,
-                    &Progress::default(),
-                ) {
-                    Ok(m) => {
-                        let _ = ready_tx.send(Ok(loaded.newline));
-                        m
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.to_string()));
-                        return;
-                    }
-                };
-                while let Ok((make_inputs, reply)) = rx.recv() {
-                    let inputs = make_inputs();
-                    let res = model
-                        .run(&inputs)
-                        .map_err(|e| e.to_string())
-                        .and_then(|out| {
-                            out[0]
-                                .floats()
-                                .map(|s| s.to_vec())
-                                .map_err(|e| e.to_string())
-                        });
-                    let _ = reply.send(res);
-                }
-            })?;
-        let newline = ready_rx
-            .recv()
-            .map_err(|_| "vision worker exited before loading")?
-            .map_err(Error::from)?;
+        let (jobs, newline) = spawn_model_worker(
+            "tessera-vision",
+            settings,
+            move || {
+                let l = tessera_bundle::load_vision(&vis).map_err(|e| e.to_string())?;
+                Ok((l.graph, l.weights, l.pins, l.newline))
+            },
+            |f: MakeInputs| f(),
+        )?;
         Ok(Self {
             codec,
-            jobs: Mutex::new(tx),
+            jobs,
             newline,
             pos_grid,
             min_pixels,

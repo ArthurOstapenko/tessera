@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use tessera_trace::DimName::*;
 use tessera_trace::hf::{FFN, HEAD_DIM, HEADS, HIDDEN, LAYERS, VOCAB};
 use tessera_trace::{
-    Act, CalibTap, Dim, DimExpr, DimName, Embed, FEW, Graph, Linear, Linears, Model, Pairs,
+    Act, CalibTap, Dim, DimExpr, DimName, Embed, FEW, Graph, Linear, Linears, Model, Norm, Pairs,
     PathSeg, Role, Tensor, Vector, Weights,
 };
 
@@ -681,4 +681,41 @@ pub(crate) fn hc_post(
         .reshape(cat(lead, [hc.into(), 1u64.into()]))
         .expand(axis + 1, Hidden);
     hyper.add(&y_exp.mul(&w_exp))
+}
+
+/// Standard biased pre-norm encoder transformer block.
+#[derive(Weights)]
+pub(crate) struct EncoderLayer<D: Dense = Linear> {
+    #[shape(Hidden)]
+    pub ln1: Norm,
+    #[shape(Hidden)]
+    pub ln1_bias: Vector,
+    #[shape(Hidden, Hidden)]
+    pub q: D,
+    #[shape(Hidden)]
+    pub q_bias: Vector,
+    #[shape(Hidden, Hidden)]
+    pub k: D,
+    #[shape(Hidden)]
+    pub k_bias: Vector,
+    #[shape(Hidden, Hidden)]
+    pub v: D,
+    #[shape(Hidden)]
+    pub v_bias: Vector,
+    #[shape(Hidden, Hidden)]
+    pub o: D,
+    #[shape(Hidden)]
+    pub o_bias: Vector,
+    #[shape(Hidden)]
+    pub ln2: Norm,
+    #[shape(Hidden)]
+    pub ln2_bias: Vector,
+    #[shape(Hidden, Ffn)]
+    pub fc1: D,
+    #[shape(Ffn)]
+    pub fc1_bias: Vector,
+    #[shape(Ffn, Hidden)]
+    pub fc2: D,
+    #[shape(Hidden)]
+    pub fc2_bias: Vector,
 }

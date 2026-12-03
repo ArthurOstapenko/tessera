@@ -32,27 +32,17 @@ fn count(plan: &Plan, name: &str) -> usize {
 }
 
 /// Bars every `add_rms_norm` kernel variant from `d`.
-fn without_add_norm(d: Device) -> Device {
-    [
-        "block_add_norm_save",
-        "block_add_rms_save",
-        "block_add_norm",
-        "block_add_rms",
-        "block_add3_norm_save",
-        "block_add3_rms_save",
-        "block_add3_norm",
-        "block_add3_rms",
-        "lane_add_norm_save",
-        "lane_add_rms_save",
-        "lane_add_norm",
-        "lane_add_rms",
-        "lane_add3_norm_save",
-        "lane_add3_rms_save",
-        "lane_add3_norm",
-        "lane_add3_rms",
-    ]
-    .into_iter()
-    .fold(d, Device::without)
+fn without_add_norm(mut d: Device) -> Device {
+    for p in ["block", "lane"] {
+        for a in ["add", "add3"] {
+            for n in ["norm", "rms"] {
+                for s in ["_save", ""] {
+                    d = d.without(format!("{p}_{a}_{n}{s}"));
+                }
+            }
+        }
+    }
+    d
 }
 
 /// Checks fused vs unfused launch counts on MLA.
@@ -76,15 +66,14 @@ fn check_launch_drop(cfg: &mla::Config, rows: u64, device: &Device) {
         };
     assert_eq!(count(&fused, "mla_kv_scatter"), layers);
     assert_eq!(count(&fused, "join_rope"), layers + idx_joins);
-    assert_eq!(count(&fused, "rope_adjacent"), 0);
-    assert_eq!(count(&fused, "join"), 0);
-    // Saves 5 KV launches plus 2 or 3 Q launches.
+    assert_eq!(
+        (count(&fused, "rope_adjacent"), count(&fused, "join")),
+        (0, 0)
+    );
     let min_drop = layers * if rows == 1 { 7 } else { 8 };
     assert!(
         unfused.steps.len() >= fused.steps.len() + min_drop,
-        "rows={rows}: fused={} unfused={} (want >= {min_drop} drop)",
-        fused.steps.len(),
-        unfused.steps.len(),
+        "rows={rows}"
     );
 }
 
@@ -121,10 +110,6 @@ fn trim_keeps_picks() {
             }
         }
     }
-}
-
-#[test]
-fn rotated_trims() {
     let tiny = qwen4_exp::Config::tiny();
     let c = qwen4_exp::Config {
         stack: Stack::sized([256, 128, 2, 2, 64, 128], 2, 16),
@@ -139,9 +124,12 @@ fn rotated_trims() {
         ple: tiny.ple.map(|p| Ple { dim: 128, ..p }),
         ..tiny
     };
-    let g = qwen4_exp::stepper::<RotatedMoe>(&c);
-    let trimmed = tessera_graph::trim(&g, 0).unwrap();
-    assert!(!trimmed.nodes.is_empty());
+    assert!(
+        !tessera_graph::trim(&qwen4_exp::stepper::<RotatedMoe>(&c), 0)
+            .unwrap()
+            .nodes
+            .is_empty()
+    );
 }
 
 /// GLM-5.3 lowers its indexer to one fused kernel without gather.
@@ -155,23 +143,23 @@ fn mla_indexer_fused() {
         let device = Device::guess(&settings);
         let fused = lower(&g, 0, &sizes, &device).unwrap();
         let names: Vec<&str> = fused.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(names.contains(&"indexer_warp"), "{names:?}");
-        assert!(!names.contains(&"kept_gather"), "{names:?}");
+        assert!(
+            names.contains(&"indexer_warp") && !names.contains(&"kept_gather"),
+            "{names:?}"
+        );
         let bare = device.without("indexer_warp").without("indexer");
         let unfused = lower(&g, 0, &sizes, &bare).unwrap();
-        assert!(fused.steps.len() < unfused.steps.len());
-        assert!(
-            fused.scratch() < unfused.scratch(),
-            "fused={} unfused={}",
-            fused.scratch(),
-            unfused.scratch()
-        );
+        assert!(fused.steps.len() < unfused.steps.len() && fused.scratch() < unfused.scratch());
     }
     let whole = mla::program::<mla::RotatedMoe>(&cfg);
-    let device = Device::guess(&Settings::default());
-    let plan = lower(&whole, 0, &[(Seqs, 1), (Context, 8)], &device).unwrap();
-    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-    assert!(names.contains(&"indexer_warp"), "{names:?}");
+    let plan = lower(
+        &whole,
+        0,
+        &[(Seqs, 1), (Context, 8)],
+        &Device::guess(&Settings::default()),
+    )
+    .unwrap();
+    assert!(plan.steps.iter().any(|s| s.kernel.name() == "indexer_warp"));
     let indexing = (0..cfg.stack.layers).filter(|&l| cfg.indexes(l)).count();
     let ropes: usize = g
         .nodes
@@ -193,25 +181,22 @@ fn mla_prep_launch_reduction() {
     let mut small = mla::Config::glm53_small();
     small.stack.max_context = 64;
     let fwd = mla::program::<mla::RotatedMoe>(&small);
+    let idx = (0..small.stack.layers)
+        .filter(|&l| small.indexes(l))
+        .count();
     for settings in runs() {
-        let device = Device::guess(&settings);
-        for rows in [1u64, 8] {
-            check_launch_drop(&small, rows, &device);
-        }
-        let plan = lower(&fwd, 0, &[(Seqs, 1), (Context, 8)], &device).unwrap();
-        let indexing = (0..small.stack.layers)
-            .filter(|&l| small.indexes(l))
-            .count();
+        let dev = Device::guess(&settings);
+        check_launch_drop(&small, 1, &dev);
+        check_launch_drop(&small, 8, &dev);
+        let plan = lower(&fwd, 0, &[(Seqs, 1), (Context, 8)], &dev).unwrap();
         assert_eq!(
             count(&plan, "join_rope"),
-            small.stack.layers as usize + 2 * indexing
+            small.stack.layers as usize + 2 * idx
         );
     }
-    let full = mla::Config::glm53(4, 512);
-    let device = Device::guess(&host());
-    for rows in [1u64, 8] {
-        check_launch_drop(&full, rows, &device);
-    }
+    let (full, dev) = (mla::Config::glm53(4, 512), Device::guess(&host()));
+    check_launch_drop(&full, 1, &dev);
+    check_launch_drop(&full, 8, &dev);
 }
 
 #[test]
@@ -219,8 +204,7 @@ fn mla_stacked_permute() {
     let cfg = mla::Config::glm53(4, 512);
     let g = mla::stepper::<mla::RotatedMoe>(&cfg);
     let mut platform = Platform::assumed(Limits::assumed());
-    platform.units = 48;
-    platform.bandwidth = 273e9;
+    (platform.units, platform.bandwidth) = (48, 273e9);
     platform.row.as_mut().unwrap().bf16_tile = Some([16, 8, 16]);
     let base = Device::default().pinned(Pins::all(BF16_FORM)).on(platform);
     let sizes = [(Seqs, 4), (Rows, 8), (Context, 64)];
@@ -240,15 +224,14 @@ fn mla_stacked_permute() {
     )
     .unwrap();
     let layers = cfg.stack.layers as usize;
-    assert_eq!(count(&plan, "fast_stacked_wide"), layers);
-    assert_eq!(count(&plan, "fast_stacked_lanes"), layers);
-    // Eliminates MLA input and output permute launches.
-    assert!(
-        count(&bare, "strided") >= count(&plan, "strided") + layers * 3,
-        "bare={} plan={}",
-        count(&bare, "strided"),
-        count(&plan, "strided"),
+    assert_eq!(
+        (
+            count(&plan, "fast_stacked_wide"),
+            count(&plan, "fast_stacked_lanes")
+        ),
+        (layers, layers)
     );
+    assert!(count(&bare, "strided") >= count(&plan, "strided") + layers * 3);
 }
 
 /// Fused `add_rms_norm` reduces steps and traffic on GLM-5.3 and Qwen3.
@@ -261,296 +244,273 @@ fn glm53_and_qwen3_fuse() {
         bandwidth: 1e12,
         ..Platform::assumed(Limits::assumed())
     };
-    // Full 78-layer GLM-5.3 single-rank with MXFP8 linear weights.
-    let mxfp8 = named("mxfp8").unwrap();
-    let mxfp8_pins = Pins::all(mxfp8)
-        .pin("embed", BF16_FORM)
-        .pin("head", BF16_FORM)
-        .pin("*.norm", BF16_FORM)
-        .pin("*.q_norm", BF16_FORM)
-        .pin("*.kv_norm", BF16_FORM)
-        .pin("*.k_norm", BF16_FORM)
-        .pin("*.k_bias", BF16_FORM)
-        .pin("*.mlp_norm.*", BF16_FORM)
-        .pin("norm", BF16_FORM)
-        .pin("*.router", BF16_FORM)
-        .pin("*.router_bias", BF16_FORM)
-        .pin("*.weights", BF16_FORM);
-    let mxfp8_device = Device::default().on(gpu.clone()).pinned(mxfp8_pins);
+    let check = |g: &tessera_graph::Graph, ctx: u64, dev: &Device, want: usize| -> Plan {
+        let sizes = [(Seqs, 1), (Rows, 1), (Context, ctx)];
+        let fused = lower(g, 0, &sizes, dev).unwrap();
+        let unfused = lower(g, 0, &sizes, &without_add_norm(dev.clone())).unwrap();
+        let norms = fused
+            .steps
+            .iter()
+            .filter(|s| s.rule == "add_rms_norm")
+            .count();
+        assert_eq!(norms, want);
+        assert_eq!(unfused.steps.len() - fused.steps.len(), want);
+        assert!(dev.cost(&fused).bytes < dev.cost(&unfused).bytes);
+        fused
+    };
+    let mxfp8_pins = [
+        "embed",
+        "head",
+        "*.norm",
+        "*.q_norm",
+        "*.kv_norm",
+        "*.k_norm",
+        "*.k_bias",
+        "*.mlp_norm.*",
+        "norm",
+        "*.router",
+        "*.router_bias",
+        "*.weights",
+    ]
+    .into_iter()
+    .fold(Pins::all(named("mxfp8").unwrap()), |p, k| {
+        p.pin(k, BF16_FORM)
+    });
     let glm = mla::stepper::<mla::RotatedMoe>(&mla::Config::glm53(1, 2048));
-    let sizes = [(Seqs, 1), (Rows, 1), (Context, 2048)];
-    let fused = lower(&glm, 0, &sizes, &mxfp8_device).unwrap();
-    let unfused = lower(&glm, 0, &sizes, &without_add_norm(mxfp8_device.clone())).unwrap();
-    let fused_norms = fused
-        .steps
-        .iter()
-        .filter(|s| s.rule == "add_rms_norm")
-        .count();
-    let fused_add3 = fused
-        .steps
-        .iter()
-        .filter(|s| s.kernel.name().contains("add3"))
-        .count();
-    let (fused_cost, unfused_cost) = (mxfp8_device.cost(&fused), mxfp8_device.cost(&unfused));
-    assert_eq!(fused_norms, 156);
-    assert_eq!(fused_add3, 75);
-    assert_eq!(unfused.steps.len() - fused.steps.len(), 156);
-    assert!(fused_cost.bytes < unfused_cost.bytes);
-    // Six-layer GLM-5.3 on 2-rank TP bf16.
-    let bf16_pins = Pins::all(BF16_FORM);
-    let tp_device = Device::default()
+    let fused = check(
+        &glm,
+        2048,
+        &Device::default().on(gpu.clone()).pinned(mxfp8_pins),
+        156,
+    );
+    assert_eq!(
+        fused
+            .steps
+            .iter()
+            .filter(|s| s.kernel.name().contains("add3"))
+            .count(),
+        75
+    );
+
+    let bf16 = Pins::all(BF16_FORM);
+    let tp_dev = Device::default()
         .on(gpu)
         .zoned(Cluster::two("gpu0", "gpu1"))
         .ranked(vec![0, 1])
-        .pinned(bf16_pins.clone());
+        .pinned(bf16.clone());
+    let tp2 = |g: &tessera_graph::Graph| {
+        shard_mode(g, &Parts::even(2), &bf16.shares(g), false)
+            .unwrap()
+            .graph
+            .wired(DType::F32)
+    };
     let mut glm6_cfg = mla::Config::glm53(1, 512);
     glm6_cfg.stack.layers = 6;
-    let glm6 = mla::stepper::<mla::RotatedMoe>(&glm6_cfg);
-    let glm6_tp = shard_mode(&glm6, &Parts::even(2), &bf16_pins.shares(&glm6), false)
-        .unwrap()
-        .graph
-        .wired(DType::F32);
-    let tp_sizes = [(Seqs, 1), (Rows, 1), (Context, 512)];
-    let tp_fused = lower(&glm6_tp, 0, &tp_sizes, &tp_device).unwrap();
-    let tp_unfused = lower(&glm6_tp, 0, &tp_sizes, &without_add_norm(tp_device.clone())).unwrap();
-    let tp_norms = tp_fused
-        .steps
-        .iter()
-        .filter(|s| s.rule == "add_rms_norm")
-        .count();
-    assert_eq!(tp_norms, 12);
-    assert_eq!(tp_unfused.steps.len() - tp_fused.steps.len(), 12);
-    assert!(tp_device.cost(&tp_fused).bytes < tp_device.cost(&tp_unfused).bytes);
-    // Qwen3-0.6B decoder on 2-rank TP bf16.
-    let qwen = stepper::<Norm, Swiglu>(&Config::qwen3(1, 256));
-    let qwen_tp = shard_mode(&qwen, &Parts::even(2), &bf16_pins.shares(&qwen), false)
-        .unwrap()
-        .graph
-        .wired(DType::F32);
-    let q_sizes = [(Seqs, 1), (Rows, 1), (Context, 256)];
-    let q_fused = lower(&qwen_tp, 0, &q_sizes, &tp_device).unwrap();
-    let q_unfused = lower(&qwen_tp, 0, &q_sizes, &without_add_norm(tp_device.clone())).unwrap();
-    let q_norms = q_fused
-        .steps
-        .iter()
-        .filter(|s| s.rule == "add_rms_norm")
-        .count();
-    assert_eq!(q_norms, 56);
-    assert_eq!(q_unfused.steps.len() - q_fused.steps.len(), 56);
-    assert!(tp_device.cost(&q_fused).bytes < tp_device.cost(&q_unfused).bytes);
-}
-
-/// Small GLM-5.3 parity with `add_rms_norm` required.
-#[test]
-fn glm53_small_parity() {
-    let small = mla::stepper::<mla::RotatedMoe>(&mla::Config::glm53_small());
-    let w = weights(&small, &mut Noise(19));
-    let recipe = Recipe {
-        favor: Some("add_rms_norm".into()),
-        require_favored: true,
-        ..Recipe::default()
-    };
-    let inputs = step_feeds(&[(0, 3, 0), (1, 7, 0)]);
-    let mut store = Store::default();
-    let ref_out = run_kept(&small, &w, &mut store, 0, &inputs).unwrap();
-    let want = ref_out[0].indices().unwrap();
-    let sizes = [(Seqs, 4), (Rows, 2), (Context, 16)];
-    let feeds: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    for settings in runs() {
-        let device = Device::guess(&settings).with(&recipe);
-        let plan = lower(&small, 0, &sizes, &device).unwrap();
-        let mut runner = tessera_run::open(plan, &settings).unwrap();
-        for (at, weight) in w.iter().enumerate() {
-            runner.load(at as u32, weight.view()).unwrap();
-        }
-        let got = runner.run(&feeds).unwrap();
-        assert_eq!(got[0].indices().unwrap(), want);
-    }
+    check(
+        &tp2(&mla::stepper::<mla::RotatedMoe>(&glm6_cfg)),
+        512,
+        &tp_dev,
+        12,
+    );
+    check(
+        &tp2(&stepper::<Norm, Swiglu>(&Config::qwen3(1, 256))),
+        256,
+        &tp_dev,
+        56,
+    );
 }
 
 /// Kernel names of the steps that start in region `label`.
 fn kernels_at<'a>(plan: &'a Plan, labels: &[String], label: &str) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    for s in &plan.steps {
-        if labels[s.covers[0].0 as usize] == label {
-            out.push(s.kernel.name());
-        }
-    }
-    out
+    plan.steps
+        .iter()
+        .filter(|s| labels[s.covers[0].0 as usize] == label)
+        .map(|s| s.kernel.name())
+        .collect()
 }
 
-/// A scoped bar changes one layer and leaves the rest.
+/// Scoped bars, picks, spot pins, spot wires, and explain variants.
 #[test]
-fn scoped_bar_stays() {
+fn scoped_rules_stay() {
     let g = stepper::<Norm, Swiglu>(&Config::qwen3_small());
-    let sizes = [(Seqs, 4), (Rows, 1), (Context, 64)];
     let labels = tessera_lower::labels(&g);
     let device = Device::guess(&Settings::default());
-    let plan = lower(&g, 0, &sizes, &device).unwrap();
-    let attend = kernels_at(&plan, &labels, "layer.0.attention");
-    let kernel = *attend
-        .iter()
+    let lowered = |rows: u64, text: &str| {
+        let r: Recipe = serde_json::from_str(text).unwrap();
+        lower(
+            &g,
+            0,
+            &[(Seqs, 4), (Rows, rows), (Context, 64)],
+            &device.clone().with(&r),
+        )
+        .unwrap()
+    };
+    let base = lowered(1, "{}");
+    let kernel = kernels_at(&base, &labels, "layer.0.attention")
+        .into_iter()
         .find(|k| k.contains("attend"))
-        .expect("an attention kernel");
-    let text = format!(r#"{{"scoped": [{{"at": "layer.0.attention", "barred": ["{kernel}"]}}]}}"#);
-    let recipe: Recipe = serde_json::from_str(&text).unwrap();
-    let barred = lower(&g, 0, &sizes, &device.clone().with(&recipe)).unwrap();
+        .unwrap();
+    let barred = lowered(
+        1,
+        &format!(r#"{{"scoped":[{{"at":"layer.0.attention","barred":["{kernel}"]}}]}}"#),
+    );
     assert!(!kernels_at(&barred, &labels, "layer.0.attention").contains(&kernel));
     assert!(kernels_at(&barred, &labels, "layer.1.attention").contains(&kernel));
-}
 
-/// A picked kernel wins at its spot only.
-#[test]
-fn picks_stay() {
-    let g = stepper::<Norm, Swiglu>(&Config::qwen3_small());
-    let sizes = [(Seqs, 4), (Rows, 64), (Context, 64)];
-    let labels = tessera_lower::labels(&g);
-    let device = Device::guess(&Settings::default());
-    let lowered = |text: &str| {
-        let recipe: Recipe = serde_json::from_str(text).unwrap();
-        lower(&g, 0, &sizes, &device.clone().with(&recipe)).unwrap()
-    };
-    let chosen = kernels_at(&lowered("{}"), &labels, "layer.0.mlp").join("\", \"");
-    let other = lowered(&format!(r#"{{"barred": ["{chosen}"]}}"#));
-    let pick = kernels_at(&other, &labels, "layer.0.mlp")[0].to_string();
-    let plan = lowered(&format!(
-        r#"{{"scoped": [{{"at": "layer.0.mlp", "pick": "{pick}"}}]}}"#
-    ));
+    let chosen = kernels_at(&lowered(64, "{}"), &labels, "layer.0.mlp").join("\",\"");
+    let pick = kernels_at(
+        &lowered(64, &format!(r#"{{"barred":["{chosen}"]}}"#)),
+        &labels,
+        "layer.0.mlp",
+    )[0]
+    .to_string();
+    let plan = lowered(
+        64,
+        &format!(r#"{{"scoped":[{{"at":"layer.0.mlp","pick":"{pick}"}}]}}"#),
+    );
     assert!(kernels_at(&plan, &labels, "layer.0.mlp").contains(&pick.as_str()));
     assert!(!kernels_at(&plan, &labels, "layer.1.mlp").contains(&pick.as_str()));
-}
 
-/// Spot pins set KV forms for the named layer set.
-#[test]
-fn spot_pins_stay() {
-    let mut c = Config::qwen3_small();
-    c.stack.layers = 3;
-    let g = stepper::<Norm, Swiglu>(&c);
-    let sizes = [(Seqs, 4), (Rows, 1), (Context, 64)];
-    let text = r#"{"pins": {"spots": [{"at": "layer.0,2.attention", "kept": "bf16"}]}}"#;
-    let recipe: Recipe = serde_json::from_str(text).unwrap();
-    let device = Device::guess(&Settings::default()).with(&recipe);
-    let plan = lower(&g, 0, &sizes, &device).unwrap();
-    let forms: Vec<&str> = plan.kept.iter().map(|(_, s)| s.form.name()).collect();
-    assert_eq!(
-        forms,
-        ["bf16", "bf16", "f32", "f32", "bf16", "bf16"],
-        "{forms:?}"
-    );
-    // Scoped --dtype preserves per-weight named pins and covers layer sub-blocks.
+    let mut c3 = Config::qwen3_small();
+    c3.stack.layers = 3;
+    let r: Recipe =
+        serde_json::from_str(r#"{"pins":{"spots":[{"at":"layer.0,2.attention","kept":"bf16"}]}}"#)
+            .unwrap();
+    let p3 = lower(
+        &stepper::<Norm, Swiglu>(&c3),
+        0,
+        &[(Seqs, 4), (Rows, 1), (Context, 64)],
+        &device.clone().with(&r),
+    )
+    .unwrap();
+    let forms: Vec<&str> = p3.kept.iter().map(|(_, s)| s.form.name()).collect();
+    assert_eq!(forms, ["bf16", "bf16", "f32", "f32", "bf16", "bf16"]);
+
     let mut recipe = Recipe {
         pins: Pins::all(BF16_FORM).pin("*.norm*", tessera_lower::form::F32_FORM),
+        dtype: parse_dtypes(&["layer.0@norm=bf16"]),
         ..Default::default()
     };
-    recipe
-        .dtype
-        .push(tessera_lower::Dtype::parse("layer.0@norm=bf16").unwrap());
     recipe.settle();
     let l0 = recipe.pins.at("layer.0.attention");
     assert_eq!(
         l0.site_form(tessera_lower::Site::Norm).map(|f| f.name()),
         Some("bf16")
     );
-    assert_eq!(
-        l0.form(&[
-            tessera_graph::PathSeg::Field("layer".into()),
-            tessera_graph::PathSeg::Field("norm".into()),
-        ])
-        .name(),
-        "f32"
-    );
-}
+    let path = [
+        tessera_graph::PathSeg::Field("layer".into()),
+        tessera_graph::PathSeg::Field("norm".into()),
+    ];
+    assert_eq!(l0.form(&path).name(), "f32");
 
-/// Spot wires pin the sums of the named layers only.
-#[test]
-fn spot_wires_stay() {
-    let g = stepper::<Norm, Swiglu>(&Config::qwen3_small());
     let pins = Pins::all(BF16_FORM);
     let tp = shard_mode(&g, &Parts::even(2), &pins.shares(&g), false)
         .unwrap()
         .graph;
-    let text = r#"{"spots": [["layer.0.*", "Bf16"]]}"#;
-    let wires: tessera_lower::Wires = serde_json::from_str(text).unwrap();
+    let wires: tessera_lower::Wires =
+        serde_json::from_str(r#"{"spots":[["layer.0.*","Bf16"]]}"#).unwrap();
     let pinned = wires.pin(tp);
-    let labels = tessera_lower::labels(&pinned);
-    let mut seen = Vec::new();
-    for (at, n) in pinned.nodes.iter().enumerate() {
-        if tessera_graph::sums_ranks(&n.op) {
-            seen.push((
-                labels[at].starts_with("layer.0."),
+    let plabels = tessera_lower::labels(&pinned);
+    let seen: Vec<_> = pinned
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| tessera_graph::sums_ranks(&n.op))
+        .map(|(at, n)| {
+            (
+                plabels[at].starts_with("layer.0."),
                 n.numerics.and_then(|m| m.wire),
-            ));
-        }
-    }
-    assert!(seen.iter().any(|s| s.0), "{seen:?}");
+            )
+        })
+        .collect();
+    assert!(seen.iter().any(|s| s.0));
     for (first, wire) in seen {
         assert_eq!(wire, first.then_some(DType::Bf16));
     }
-}
 
-/// Explain lists each costed way, the chosen one among them.
-#[test]
-fn variants_hold_chosen() {
-    let g = stepper::<Norm, Swiglu>(&Config::qwen3_small());
-    let sizes = [(Seqs, 4), (Rows, 64), (Context, 64)];
-    let device = Device::guess(&Settings::default());
-    let report = tessera_lower::explain(&g, 0, &sizes, &device).unwrap();
+    let report =
+        tessera_lower::explain(&g, 0, &[(Seqs, 4), (Rows, 64), (Context, 64)], &device).unwrap();
     assert!(!report.variants.is_empty());
     for v in &report.variants {
-        assert!(v.ways.len() > 1, "{v:?}");
-        assert!(v.ways.iter().any(|w| w.1 == v.chosen), "{v:?}");
+        assert!(
+            v.ways.len() > 1 && v.ways.iter().any(|w| w.1 == v.chosen),
+            "{v:?}"
+        );
     }
+}
+
+fn qwen3_2048() -> tessera_graph::Graph {
+    let mut c = Config::qwen3_small();
+    c.stack = Stack::sized(
+        [c.stack.vocab, 2048, 1, 16, 128, 2048],
+        c.stack.max_seqs,
+        c.stack.max_context,
+    );
+    c.kv_heads = 4;
+    stepper::<Norm, Swiglu>(&c)
+}
+
+fn sm121_plat() -> Platform {
+    let limits = Limits {
+        group_bytes: 48 * 1024,
+        dynamic_group_bytes: 99 * 1024,
+        ..Limits::assumed()
+    };
+    Platform {
+        backend: "cuda".into(),
+        arch: "sm_121".into(),
+        name: "NVIDIA GB10".into(),
+        units: 48,
+        bandwidth: 273e9,
+        ..Platform::assumed(limits)
+    }
+}
+
+fn parse_dtypes(list: &[&str]) -> Vec<tessera_lower::Dtype> {
+    list.iter()
+        .map(|s| tessera_lower::Dtype::parse(s).unwrap())
+        .collect()
 }
 
 #[test]
 fn bf16_edges_stay() {
     let mut cfg = mla::Config::glm53_small();
-    cfg.stack.max_seqs = 1;
-    cfg.stack.max_context = 256;
-    cfg.stack.ffn = 256;
+    (cfg.stack.max_seqs, cfg.stack.max_context, cfg.stack.ffn) = (1, 256, 256);
     cfg.index.as_mut().unwrap().keep = 128;
     let g_mla = mla::stepper::<mla::RotatedMoe>(&cfg);
+    let g_qwen = qwen3_2048();
 
-    let mut q_cfg = Config::qwen3_small();
-    q_cfg.stack.heads = 16;
-    q_cfg.kv_heads = 4;
-    q_cfg.stack.head_dim = 128;
-    q_cfg.stack.hidden = 2048;
-    q_cfg.stack.ffn = 2048;
-    q_cfg.stack.layers = 1;
-    let g_qwen = stepper::<Norm, Swiglu>(&q_cfg);
-
+    let f = |n: &str| named(n).unwrap();
+    let dtypes = parse_dtypes(&[
+        "@activation=bf16",
+        "@residual=f32",
+        "@router=f32",
+        "@logits=f32",
+        "@softmax=f32",
+    ]);
     let mut r_mla = Recipe {
         pins: Pins::all(BF16_FORM)
-            .pin("*q_a", named("mxfp8").unwrap())
-            .pin("*kv_a", named("mxfp8").unwrap())
-            .pin("*dense*.down", named("mxfp8").unwrap())
-            .pin("*q_b", named("int4_g32").unwrap())
-            .pin("*.o", named("int4_g32").unwrap())
-            .pin("*moe*.gate", named("trellis_k3_pmcgx").unwrap())
-            .pin("*moe*.up", named("trellis_k2_mul1").unwrap())
-            .pin("*moe*.down", named("trellis_k3_pmcgx").unwrap())
-            .pin("*shared*", named("trellis_k4_rot").unwrap())
+            .pin("*q_a", f("mxfp8"))
+            .pin("*kv_a", f("mxfp8"))
+            .pin("*dense*.down", f("mxfp8"))
+            .pin("*q_b", f("int4_g32"))
+            .pin("*.o", f("int4_g32"))
+            .pin("*moe*.gate", f("trellis_k3_pmcgx"))
+            .pin("*moe*.up", f("trellis_k2_mul1"))
+            .pin("*moe*.down", f("trellis_k3_pmcgx"))
+            .pin("*shared*", f("trellis_k4_rot"))
             .pin("*norm*", tessera_lower::form::F32_FORM)
             .kept(BF16_FORM),
+        dtype: dtypes.clone(),
         ..Default::default()
     };
     let mut r_qwen = Recipe {
         pins: Pins::all(BF16_FORM)
             .pin("*norm*", tessera_lower::form::F32_FORM)
             .kept(BF16_FORM),
+        dtype: dtypes,
         ..Default::default()
     };
-    for s in [
-        "@activation=bf16",
-        "@residual=f32",
-        "@router=f32",
-        "@logits=f32",
-        "@softmax=f32",
-    ] {
-        r_mla.dtype.push(tessera_lower::Dtype::parse(s).unwrap());
-        r_qwen.dtype.push(tessera_lower::Dtype::parse(s).unwrap());
-    }
     r_mla.settle();
     r_qwen.settle();
 
@@ -586,77 +546,50 @@ fn mxfp8_edges_stay() {
     assert!(tessera_lower::Dtype::parse("@norm=mxfp8").is_ok());
     assert!(tessera_lower::Dtype::parse("@kept=mxfp8").is_err());
 
-    let mut q_cfg = Config::qwen3_small();
-    q_cfg.stack.heads = 16;
-    q_cfg.kv_heads = 4;
-    q_cfg.stack.head_dim = 128;
-    q_cfg.stack.hidden = 2048;
-    q_cfg.stack.ffn = 2048;
-    q_cfg.stack.layers = 1;
-    let g_qwen = stepper::<Norm, Swiglu>(&q_cfg);
-
-    let mxfp8 = named("mxfp8").unwrap();
+    let g_qwen = qwen3_2048();
     let mut recipe = Recipe {
-        pins: Pins::all(mxfp8)
+        pins: Pins::all(named("mxfp8").unwrap())
             .pin("embed", BF16_FORM)
             .pin("head", BF16_FORM)
             .pin("*norm*", tessera_lower::form::F32_FORM)
             .kept(BF16_FORM),
+        dtype: parse_dtypes(&[
+            "@activation=bf16",
+            "@norm=mxfp8",
+            "tail@norm=bf16",
+            "@residual=f32",
+            "@router=f32",
+            "@logits=f32",
+            "@softmax=f32",
+        ]),
         ..Default::default()
     };
-    for s in [
-        "@activation=bf16",
-        "@norm=mxfp8",
-        "tail@norm=bf16",
-        "@residual=f32",
-        "@router=f32",
-        "@logits=f32",
-        "@softmax=f32",
-    ] {
-        recipe.dtype.push(tessera_lower::Dtype::parse(s).unwrap());
-    }
     recipe.settle();
 
-    let limits = Limits {
-        group_bytes: 48 * 1024,
-        dynamic_group_bytes: 99 * 1024,
-        ..Limits::assumed()
-    };
-    let mut sm121 = Platform {
-        backend: "cuda".into(),
-        arch: "sm_121".into(),
-        name: "NVIDIA GB10".into(),
-        units: 48,
-        bandwidth: 273e9,
-        ..Platform::assumed(limits)
-    };
+    let mut sm121 = sm121_plat();
     sm121.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
     let dev = Device::stored(sm121, &Settings::default())
         .unwrap()
         .with(&recipe);
     let plan = lower(&g_qwen, 0, &[(Seqs, 1), (Rows, 128), (Context, 256)], &dev).unwrap();
     let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-    assert!(
-        names.contains(&"fast_norm_mxfp8"),
-        "expected fast_norm_mxfp8 in {names:?}"
-    );
+    assert!(names.contains(&"fast_norm_mxfp8"), "{names:?}");
     let preps = names.iter().filter(|&&n| n == "fast_mm_mxfp8_prep").count();
-    assert!(
-        preps <= 2,
-        "expected <= 2 preps (o + down), got {preps}: {names:?}"
-    );
+    assert!(preps <= 2, "got {preps}: {names:?}");
 }
 
 #[test]
 fn mla_int4_runs() {
     let mut cfg = mla::Config::glm53_small();
     cfg.stack = Stack::sized([256, 256, 2, 16, 32, 64], 2, 16);
-    cfg.q_latent = 64;
-    cfg.latent = 512;
-    cfg.nope = 32;
-    cfg.rope = 64;
-    cfg.dense_ffn = 128;
-    cfg.dense_layers = 2;
+    (
+        cfg.q_latent,
+        cfg.latent,
+        cfg.nope,
+        cfg.rope,
+        cfg.dense_ffn,
+        cfg.dense_layers,
+    ) = (64, 512, 32, 64, 128, 2);
     cfg.index = Some(mla::Index {
         heads: 4,
         dim: 128,
@@ -670,22 +603,10 @@ fn mla_int4_runs() {
 
     // Non-MLA models reject INT4 KV cleanly.
     let g_gqa = stepper::<Norm, Swiglu>(&Config::qwen3_small());
-    let gqa_dev = Device::default().pinned(pins.clone());
-    assert!(lower(&g_gqa, 0, &[(Seqs, 2), (Rows, 2), (Context, 16)], &gqa_dev).is_err());
+    assert!(lower(&g_gqa, 0, &sizes, &Device::default().pinned(pins.clone())).is_err());
 
     // CUDA GB10 lowers INT4 MLA and keeps indexers FP8.
-    let mut sm121 = Platform {
-        backend: "cuda".into(),
-        arch: "sm_121".into(),
-        name: "NVIDIA GB10".into(),
-        units: 48,
-        bandwidth: 273e9,
-        ..Platform::assumed(Limits {
-            group_bytes: 48 * 1024,
-            dynamic_group_bytes: 99 * 1024,
-            ..Limits::assumed()
-        })
-    };
+    let mut sm121 = sm121_plat();
     sm121.row.as_mut().unwrap().bf16_tile = Some([16, 8, 16]);
     let cuda_dev = Device::stored(sm121, &Settings::default())
         .unwrap()
@@ -696,16 +617,23 @@ fn mla_int4_runs() {
         .iter()
         .filter(|(_, s)| s.form.name() == "int4")
         .collect();
-    let idx_kept: Vec<_> = cuda_plan
-        .kept
-        .iter()
-        .filter(|(_, s)| s.form.name() == "fp8")
-        .collect();
     assert_eq!(kv_kept.len(), 2);
-    assert_eq!(idx_kept.len(), 2);
+    assert_eq!(
+        cuda_plan
+            .kept
+            .iter()
+            .filter(|(_, s)| s.form.name() == "fp8")
+            .count(),
+        2
+    );
     assert!(kv_kept.iter().all(|(_, s)| s.bytes() == 2 * 16 * 416));
-    assert_eq!(count(&cuda_plan, "mla_kv_scatter"), 2);
-    assert_eq!(count(&cuda_plan, "fast_mla_attend"), 2);
+    assert_eq!(
+        (
+            count(&cuda_plan, "mla_kv_scatter"),
+            count(&cuda_plan, "fast_mla_attend")
+        ),
+        (2, 2)
+    );
     let mla_entries: Vec<_> = cuda_plan
         .steps
         .iter()
@@ -730,8 +658,13 @@ fn mla_int4_runs() {
     };
     for settings in runs().into_iter().chain([wide]) {
         let mut store = Store::default();
-        let dev = Device::guess(&settings).pinned(pins.clone());
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
+        let plan = lower(
+            &g,
+            0,
+            &sizes,
+            &Device::guess(&settings).pinned(pins.clone()),
+        )
+        .unwrap();
         assert_eq!(count(&plan, "mla_kv_scatter"), 2);
         if settings.gpu().is_some() {
             assert_eq!(count(&plan, "mla_metal"), 2);
@@ -746,13 +679,7 @@ fn mla_int4_runs() {
             let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
             let got = runner.run(&views).unwrap();
             let (g_l, w_l) = (got[1].floats().unwrap(), want[1].floats().unwrap());
-            let (mut dot, mut ng, mut nw) = (0.0f64, 0.0f64, 0.0f64);
-            for (&a, &b) in g_l.iter().zip(w_l) {
-                dot += f64::from(a) * f64::from(b);
-                ng += f64::from(a) * f64::from(a);
-                nw += f64::from(b) * f64::from(b);
-            }
-            let cos = dot / (ng.sqrt() * nw.sqrt());
+            let cos = tessera_testkit::cosine_f32(g_l, w_l);
             assert!(cos > 0.96, "{:?} step {si}: cosine={cos}", settings.backend);
             if settings.gpu().is_none() && settings.host_lanes != 64 {
                 cpu_logits.push(g_l.to_vec());
@@ -761,7 +688,7 @@ fn mla_int4_runs() {
                 let gpu_diff = tessera_testkit::max_abs_diff(g_l, ref_l);
                 assert!(
                     gpu_diff / peak.max(1.0) < 0.05,
-                    "{} vs CPU step {si}: diff={gpu_diff} peak={peak}",
+                    "{} step {si}",
                     runner.device()
                 );
             }

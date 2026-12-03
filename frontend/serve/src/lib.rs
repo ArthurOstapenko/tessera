@@ -3,6 +3,7 @@
 mod answer;
 #[cfg(test)]
 mod answer_test;
+mod audio;
 mod decide;
 #[cfg(test)]
 mod decide_test;
@@ -240,6 +241,10 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
     if let Some(vm) = m.generator.as_deref().and_then(|g| g.vision_model()) {
         out["vision"] = true.into();
         out["vision_model"] = vm.into();
+    }
+    if let Some(am) = m.generator.as_deref().and_then(|g| g.audio_model()) {
+        out["audio"] = true.into();
+        out["audio_model"] = am.into();
     }
     if let Some(seat) = turns.and_then(|t| t.status(&m.info.name)) {
         out["resident"] = seat.resident.into();

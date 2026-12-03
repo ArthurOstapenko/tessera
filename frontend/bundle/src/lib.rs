@@ -201,6 +201,21 @@ pub fn load_vision(vis: &DecoderVision) -> Result<LoadedVision, Failure> {
     (loader.load)(vis)
 }
 
+/// Audio encoder descriptor paired with a speech-to-text decoder bundle.
+#[derive(Clone, Debug)]
+pub struct DecoderAudio {
+    pub dir: std::path::PathBuf,
+    pub manifest: Option<String>,
+    pub json: String,
+    pub audio_token: u32,
+    pub d_model: usize,
+    pub n_window: usize,
+    pub n_window_infer: usize,
+    pub max_frames: usize,
+}
+
+pub use family::qwen3_asr::load_audio;
+
 pub struct Bundle {
     pub graph: Graph,
     pub weights: Weights,
@@ -216,6 +231,8 @@ pub struct Bundle {
     pub ple: Option<PleConfig>,
     /// Loaded vision tower for multimodal chat models.
     pub vision: Option<DecoderVision>,
+    /// Loaded audio encoder for speech-to-text models.
+    pub audio: Option<DecoderAudio>,
 }
 
 /// `tokenizer_config.json` text and its folder.
@@ -757,11 +774,9 @@ pub fn load_tapped(
         Some(ple) => ple(&ask, &built.1)?,
         None => None,
     };
-    let vision = match arch.vision {
-        Some(vis) => vis(&ask)?,
-        None => None,
-    };
-    dressed(dir, built, Some(json), ple, vision, overrides)
+    let vision = arch.vision.map(|v| v(&ask)).transpose()?.flatten();
+    let audio = arch.audio.map(|a| a(&ask)).transpose()?.flatten();
+    dressed(dir, built, Some(json), ple, vision, audio, overrides)
 }
 
 /// Weights streamed one tensor at a time from an `Offer`.
@@ -852,7 +867,7 @@ pub fn load_module(
     let layers = layers.map_or(0, |d| d.size.max());
     let ask = module_ask(dir, sizes, user, overrides, &json, manifest);
     let built = held(&ask, graph, layers, &[])?;
-    dressed(dir, built, Some(json), None, None, overrides).map(Some)
+    dressed(dir, built, Some(json), None, None, None, overrides).map(Some)
 }
 
 /// `dir`'s whole-prompt graph, its weights and their forms.
@@ -875,9 +890,10 @@ fn dressed(
     config: Option<String>,
     ple: Option<PleConfig>,
     vision: Option<DecoderVision>,
+    audio: Option<DecoderAudio>,
     overrides: &Overrides,
 ) -> Result<Bundle, Box<dyn Error + Send + Sync>> {
-    let tokenizer = Hf::open(&dir.join("tokenizer.json"))?;
+    let tokenizer = Hf::open_dir(dir)?;
     let tok_cfg = overrides.merged("tokenizer_config.json", &dir.join("tokenizer_config.json"))?;
     let chat = ChatConfig {
         dir: dir.to_owned(),
@@ -907,5 +923,6 @@ fn dressed(
         config,
         ple,
         vision,
+        audio,
     })
 }
