@@ -91,6 +91,8 @@ pub struct Params {
     pub logprobs: Option<usize>,
     /// Tool-calling requirement for this answer.
     pub tool_choice: ToolChoice,
+    /// Tokens the answer may not hold, such as thinking openers.
+    pub ban: Vec<String>,
 }
 
 /// Tool-calling policy for one chat answer.

@@ -1,5 +1,5 @@
-use crate::Allowed;
 use crate::sample::{Sampler, Sampling, Target, Weights, accept};
+use crate::{Allowed, Request};
 
 /// One pick: the row's weights, then one uniform.
 fn pick(s: &mut Sampler, logits: &mut [f32], allowed: Option<&Allowed>) -> u32 {
@@ -92,6 +92,28 @@ fn accept_rules() {
     assert_eq!(drawn(&[0.7, 0.9]), (0, 2));
     assert_eq!(drawn(&[0.3, 0.5]), (1, 2));
     assert_eq!(accept(&[], Target::Drawn(&rows[..1], &[0.6])), (0, 1));
+}
+
+/// Verify rejects a banned draft, and picks skip banned ids.
+#[test]
+fn ban_holds() {
+    let rows = [0.0, 5.0, 3.0, 1.0, 0.0, 5.0, 3.0, 1.0];
+    let greedy = Request {
+        ban: vec![1],
+        ..Request::default()
+    };
+    assert!(!greedy.fast_greedy());
+    let mut s = Sampler::of(&greedy);
+    assert_eq!(s.verify(&[1], &mut { rows }, 4, &[], 0), (0, 2));
+    let sampling = Sampling {
+        temperature: 1.0,
+        seed: Some(5),
+        ..Sampling::default()
+    };
+    let mut s = Sampler::of(&Request { sampling, ..greedy });
+    for _ in 0..64 {
+        assert_ne!(s.verify(&[1], &mut { rows }, 4, &[], 0).1, 1);
+    }
 }
 
 #[test]

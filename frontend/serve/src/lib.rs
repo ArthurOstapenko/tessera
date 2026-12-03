@@ -130,13 +130,16 @@ pub(crate) fn reorder_images(
     Ok(out)
 }
 
+/// A prompt, its images, and the tokens to ban.
+type Rendered = (String, Vec<Vec<u8>>, Vec<String>);
+
 /// The messages as one prompt, by the model's template.
 fn render(
     model: &Model,
     m: Messages,
     allow_tools: bool,
     choice: &ToolChoice,
-) -> Result<(String, Vec<Vec<u8>>, bool), Refusal> {
+) -> Result<Rendered, Refusal> {
     let chat = model
         .chat
         .as_ref()
@@ -171,16 +174,18 @@ fn render(
         .map_err(|e| bad(e.to_string(), "messages"))?;
     let images = reorder_images(images, &order).map_err(|e| bad(e, "messages"))?;
     let off = think == Some(false) && *choice == ToolChoice::Auto;
-    skip_thinking(model, off, !tools.is_empty(), &mut prompt);
-    Ok((prompt, images, !tools.is_empty()))
+    let ban = skip_thinking(model, off, !tools.is_empty(), &mut prompt);
+    Ok((prompt, images, ban))
 }
 
-/// Ends `prompt` to skip thinking, when `off`.
-pub(crate) fn skip_thinking(model: &Model, off: bool, tools: bool, prompt: &mut String) {
+/// Skips thinking when `off`: ends `p`, gives tokens to ban.
+pub(crate) fn skip_thinking(model: &Model, off: bool, tools: bool, p: &mut String) -> Vec<String> {
     let parser = model.chat.as_ref().and_then(|c| c.response());
-    if let Some(text) = parser.and_then(|p| p.thinking_off(tools)).filter(|_| off) {
-        prompt.push_str(text);
-    }
+    let Some((end, ban)) = parser.and_then(|r| r.thinking_off(tools)).filter(|_| off) else {
+        return Vec::new();
+    };
+    p.push_str(end);
+    ban.to_vec()
 }
 
 /// A JSON answer, or the refusal.

@@ -728,7 +728,7 @@ fn start(
         .render_options(&msgs, &options)
         .map_err(|e| bad(e.to_string(), "input"))?;
     let off = think == Some(false) && tool_choice == ToolChoice::Auto;
-    crate::skip_thinking(model, off, !active_tools.is_empty(), &mut rendered);
+    let ban = crate::skip_thinking(model, off, !active_tools.is_empty(), &mut rendered);
     let mut thinking = parser
         .as_ref()
         .is_some_and(|p| p.starts_thinking(&rendered));
@@ -759,6 +759,7 @@ fn start(
         sampling,
         starts_thinking: thinking,
         tool_choice: guide_choice,
+        ban,
         ..Params::default()
     };
     let input_tokens = prompt.len();

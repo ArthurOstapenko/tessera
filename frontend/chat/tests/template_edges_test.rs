@@ -362,12 +362,16 @@ fn thinking_off_by_effort() {
     assert_eq!(level(false, None), "Thinking effort level: 0");
     assert_eq!(level(false, Some("low")), "Thinking effort level: 0");
     let parser = ResponseParser::builtin(&t).unwrap().unwrap();
-    let off = parser.thinking_off(false).unwrap();
+    let (off, _) = parser.thinking_off(false).unwrap();
     let reply = parser.parse(&format!("{off}Yes.<|end_message|>"), true, false);
     assert_eq!(
         (reply.content.as_str(), reply.reasoning.as_str()),
         ("Yes.", "")
     );
+    let call = r#"<|content_invoke_tool_json|>{"name": "ping", "args": {}}<|end_message|>"#;
+    let reply = parser.parse(call, true, false);
+    let name = reply.tool_calls[0].function.name.as_str();
+    assert_eq!((name, reply.reasoning.as_str()), ("ping", ""));
     let reads = "{% if reasoning_effort == 'none' %}none\
 {% elif enable_thinking is false %}off{% endif %}";
     let reads = Template::new(reads.into()).unwrap();
@@ -386,14 +390,11 @@ fn own_template_thinking_off() {
         chat.response.unwrap()
     };
     let parser = chat(INKLING_CONFIG);
-    assert_eq!(
-        parser.thinking_off(false),
-        Some("<|message_model|><|content_text|>")
-    );
-    assert_eq!(
-        parser.thinking_off(true),
-        Some("<|message_model|><|content_thinking|><|end_message|>")
-    );
+    let (none, ban): (&[String], _) = (&[], ["<|content_thinking|>".to_string()]);
+    let text = "<|message_model|><|content_text|>";
+    assert_eq!(parser.thinking_off(false), Some((text, none)));
+    let tools = Some(("<|message_model|>", &ban[..]));
+    assert_eq!(parser.thinking_off(true), tools);
     let other = chat(&INKLING_CONFIG.replace("content_thinking", "content_reasoning"));
     assert_eq!(other.thinking_off(false), None);
 }

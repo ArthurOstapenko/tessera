@@ -52,6 +52,7 @@ enum Kind {
 }
 
 /// How a chat answer parses structured output blocks.
+#[derive(Default)]
 struct Parsing {
     parser: Option<ResponseParser>,
     tools: bool,
@@ -61,21 +62,7 @@ struct Parsing {
     guide_choice: ToolChoice,
     allowed_tools: Vec<String>,
     forced_prefix: String,
-}
-
-impl Parsing {
-    fn plain() -> Self {
-        Self {
-            parser: None,
-            tools: false,
-            parallel_tools: true,
-            thinking: false,
-            tool_choice: ToolChoice::Auto,
-            guide_choice: ToolChoice::Auto,
-            allowed_tools: Vec::new(),
-            forced_prefix: String::new(),
-        }
-    }
+    ban: Vec<String>,
 }
 
 /// An answer in flight, and how to report it.
@@ -181,7 +168,7 @@ fn start(
     images: Vec<Vec<u8>>,
     asked: Option<usize>,
     common: Common,
-    parsing: Parsing,
+    mut parsing: Parsing,
     ask: Option<Ask>,
 ) -> Result<Started, Refusal> {
     let generator = model
@@ -228,6 +215,7 @@ fn start(
         starts_thinking: parsing.thinking,
         logprobs,
         tool_choice: parsing.guide_choice.clone(),
+        ban: std::mem::take(&mut parsing.ban),
     };
     let (sink, steps) = mpsc::channel();
     let prompt_tokens = prompt.len();
@@ -279,7 +267,7 @@ fn complete(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Ref
         Vec::new(),
         c.common.max_tokens,
         c.common,
-        Parsing::plain(),
+        Parsing::default(),
         ask,
     )
 }
@@ -306,7 +294,7 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
     if has_tools && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(bad("this model does not support tool calling", "tools"));
     }
-    let (mut prompt, images, tools) = crate::render(model, c.messages, allow_tools, &tool_choice)?;
+    let (mut prompt, images, ban) = crate::render(model, c.messages, allow_tools, &tool_choice)?;
     let mut thinking = parser.as_ref().is_some_and(|p| p.starts_thinking(&prompt));
     let (forced_prefix, guide_choice) = force_prefix(
         model,
@@ -322,13 +310,14 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
     let asked = c.max_completion_tokens.or(c.common.max_tokens);
     let parsing = Parsing {
         parser,
-        tools,
+        tools: has_tools,
         parallel_tools: c.parallel_tool_calls.unwrap_or(true),
         thinking,
         tool_choice,
         guide_choice,
         allowed_tools,
         forced_prefix,
+        ban,
     };
     start(
         model,

@@ -4,7 +4,6 @@ use super::mode::Lone;
 use super::tuned::Policy;
 use super::{Admitted, BatchCore};
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::sample::Sampling;
 use tessera_engine_hooks::{Error, Request};
 use tessera_run::Error as RunError;
 
@@ -93,12 +92,8 @@ pub(crate) fn encode_round(
         .u32s(cancelled)
         .u32(admitted.len() as u32);
     for a in admitted {
-        w.u32(a.slot)
-            .u32(a.skip as u32)
-            .u32(a.request.max_tokens as u32)
-            .u32s(&a.request.tokens)
-            .u32s(&a.request.stop);
-        a.request.sampling.encode(&mut w);
+        w.u32(a.slot).u32(a.skip as u32);
+        a.request.encode(&mut w);
     }
     match timing {
         Some((rows, ms)) => {
@@ -126,20 +121,11 @@ pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
     for _ in 0..n {
         let slot = r.u32()?;
         let skip = r.u32()? as usize;
-        let max_tokens = r.u32()? as usize;
-        let tokens = r.u32s()?;
-        let stop = r.u32s()?;
-        let sampling = Sampling::decode(&mut r)?;
+        let request = Request::decode(&mut r)?;
         admitted.push(Admitted {
             slot,
             skip,
-            request: Request {
-                tokens,
-                max_tokens,
-                stop,
-                sampling,
-                ..Request::default()
-            },
+            request,
             sink: None,
         });
     }

@@ -61,6 +61,9 @@ pub(super) struct ResponseTemplate {
     tool_prompt: Option<String>,
     /// Prompt ends that skip thinking: without tools, then with.
     thinking_off: Option<[String; 2]>,
+    /// Tokens a reply may not hold after the tools end.
+    #[serde(default)]
+    thinking_ban: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -334,6 +337,7 @@ impl ResponseParser {
             content_close,
             tool_prompt: template.tool_prompt,
             thinking_off: template.thinking_off,
+            thinking_ban: template.thinking_ban,
         })
     }
 }

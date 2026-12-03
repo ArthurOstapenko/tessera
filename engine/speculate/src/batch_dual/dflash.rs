@@ -423,7 +423,7 @@ impl<'a> BatchDFlash<'a> {
             let pos0 = seq.pos;
             let tap_start = pos0.max(seq.d_base);
             let commit = usize::from(tap_start == pos0);
-            let mut sampler = Sampler::new(seq.request.sampling);
+            let mut sampler = Sampler::of(&seq.request);
             let top_n = seq.request.logprobs;
             let anchor = sampler.draw_lp(&mut logits[i * vocab..(i + 1) * vocab], None, &[], top_n);
             if let Some(job) =
@@ -520,7 +520,7 @@ impl<'a> BatchDFlash<'a> {
             } else {
                 let anchor = ids[pick_i];
                 pick_i += 1;
-                let sampler = Sampler::new(s.seq.request.sampling);
+                let sampler = Sampler::of(&s.seq.request);
                 let tap_start = s.pos0.max(s.seq.d_base);
                 let skip = tap_start - s.pos0;
                 if let Some(job) = self.accept_dflash_prefill(

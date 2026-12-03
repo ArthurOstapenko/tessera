@@ -91,6 +91,7 @@ impl ResponseParser {
             && open(&builtin.content) == open(&self.content)
         {
             self.thinking_off = builtin.thinking_off;
+            self.thinking_ban = builtin.thinking_ban;
         }
         Ok(())
     }

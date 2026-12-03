@@ -6,7 +6,7 @@ use std::rc::Rc;
 use tessera_engine_comm::{Error as CommError, Reader, Transport, Writer};
 use tessera_engine_hooks::guide::{MinTokens, Rules, Stacked, settle, walk};
 use tessera_engine_hooks::lanes::{Lanes, decode_patches, encode_patches};
-use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept, take_lp};
+use tessera_engine_hooks::sample::{Sampler, Target, accept, take_lp};
 use tessera_engine_hooks::{
     Allowed, Error, Event, Guide, Head, Hooks, Reason, Request, Row, TapsBuf, TokenLogprob,
 };
@@ -95,13 +95,9 @@ pub(crate) fn start_req(
     if target.rank() == Some(0) {
         let patches = target.lanes().map(Lanes::pending).unwrap_or_default();
         let mut w = Writer(Vec::new());
-        w.u32(SPEC_REQ_TAG)
-            .u32(request.max_tokens as u32)
-            .u32(spec_req.chunk.unwrap_or(0) as u32)
-            .u32s(&request.tokens)
-            .u32s(&request.stop);
+        w.u32(SPEC_REQ_TAG).u32(spec_req.chunk.unwrap_or(0) as u32);
+        request.encode(&mut w);
         encode_patches(&mut w, &patches);
-        request.sampling.encode(&mut w);
         extra(&mut w);
         target.told(&w.0)?;
     }
@@ -118,21 +114,12 @@ fn decode_req<T>(
     if r.u32()? != SPEC_REQ_TAG {
         return None;
     }
-    let max_tokens = r.u32()? as usize;
     let chunk = r.u32()? as usize;
-    let tokens = r.u32s()?;
-    let stop = r.u32s()?;
+    let request = Request::decode(&mut r)?;
     let patches = decode_patches(&mut r)?;
-    let sampling = Sampling::decode(&mut r)?;
     let policy = extra(&mut r)?;
     let req = SpecReq {
-        request: Request {
-            tokens,
-            max_tokens,
-            stop,
-            sampling,
-            ..Request::default()
-        },
+        request,
         chunk: (chunk > 0).then_some(chunk),
     };
     Some((req, patches, policy))
@@ -294,7 +281,7 @@ pub(crate) fn run_speculate<D, S>(
         hash: FNV_SEED,
     };
     let mut request = spec_req.request;
-    let mut sampler = Sampler::new(request.sampling);
+    let mut sampler = Sampler::of(&request);
     let sampling = !request.fast_greedy();
     let mut prompt = std::mem::take(&mut request.tokens);
     let mut guide = request.guide.take();

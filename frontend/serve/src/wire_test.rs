@@ -319,6 +319,7 @@ fn thinking_off_prefills() {
         let got = call(&slot, path, Some(body)).1;
         (MockTokens.decode(&generator.prompt.lock().unwrap()), got)
     };
+    let ban = || generator.asked.lock().unwrap().take().unwrap().ban;
     let said = json!([{"role": "user", "content": "hi"}]);
     let brief = json!({"max_tokens": 4, "messages": said});
     let routes = [
@@ -331,12 +332,12 @@ fn thinking_off_prefills() {
         let (prompt, got) = heard(path, body);
         assert!(prompt.ends_with(text), "{prompt}");
         let clean = got.contains("\"Yes.\"") && !got.contains("end_message");
-        assert!(clean, "{got}");
+        assert!(clean && ban().is_empty(), "{got}");
     }
-    let tools =
-        json!({"messages": said, "tools": [{"type": "function", "function": {"name": "ping"}}]});
+    let ping = json!([{"type": "function", "function": {"name": "ping"}}]);
+    let tools = json!({"messages": said, "tools": ping});
     let (prompt, _) = heard("/v1/chat/completions", tools);
-    assert!(prompt.ends_with("0 hi<|message_model|><|content_thinking|><|end_message|>"));
-    let low = json!({"messages": said, "reasoning_effort": "low"});
-    assert!(heard("/v1/chat/completions", low).0.ends_with("0.2 hi"));
+    assert!(prompt.ends_with("0 hi<|message_model|>") && ban() == ["<|content_thinking|>"]);
+    let low = json!({"messages": said, "tools": ping, "reasoning_effort": "low"});
+    assert!(heard("/v1/chat/completions", low).0.ends_with("0.2 hi") && ban().is_empty());
 }

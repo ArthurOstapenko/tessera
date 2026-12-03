@@ -240,7 +240,7 @@ impl<'a> BatchCore<'a> {
         mtp_valid: usize,
         push_anchor: bool,
     ) -> Result<(ActiveSeq, TapsBuf, bool), Error> {
-        let mut sampler = Sampler::new(request.sampling);
+        let mut sampler = Sampler::of(&request);
         let (anchor, lp, taps) = self
             .target
             .pick_anchor(rows, &mut sampler, request.logprobs)?;

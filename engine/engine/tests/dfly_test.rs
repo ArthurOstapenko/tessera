@@ -270,39 +270,36 @@ fn dfly_self_ring_parity() {
     check_dfly_ring_parity(hy4::Config::hy4_small_sparse(), 8, 20);
 }
 
-fn gen_tokens(engine: &mut Engine, tokens: Vec<u32>, max_tokens: usize) -> Vec<u32> {
+fn ask(tokens: &[u32], max_tokens: usize, ban: &[u32]) -> Request {
+    Request {
+        tokens: tokens.to_vec(),
+        max_tokens,
+        ban: ban.to_vec(),
+        ..Request::default()
+    }
+}
+
+fn gen_tokens(engine: &mut Engine, request: Request) -> Vec<u32> {
     let mut out = Vec::new();
     engine
-        .generate(
-            Request {
-                tokens,
-                max_tokens,
-                ..Request::default()
-            },
-            &mut |ev| {
-                if let Event::Token(t) = ev {
-                    out.push(t);
-                }
-            },
-        )
+        .generate(request, &mut |ev| {
+            if let Event::Token(t) = ev {
+                out.push(t);
+            }
+        })
         .unwrap();
     out
 }
 
 fn collect_dfly_pair(
     batch: &mut tessera_engine::BatchDfly<'_>,
-    prompts: [Vec<u32>; 2],
-    max_tokens: usize,
+    requests: [Request; 2],
 ) -> [Vec<u32>; 2] {
     let (tx0, rx0) = std::sync::mpsc::channel();
     let (tx1, rx1) = std::sync::mpsc::channel();
-    for (tokens, tx) in prompts.into_iter().zip([tx0, tx1]) {
+    for (request, tx) in requests.into_iter().zip([tx0, tx1]) {
         batch.submit(
-            Request {
-                tokens,
-                max_tokens,
-                ..Request::default()
-            },
+            request,
             Box::new(move |ev| {
                 let _ = tx.send(ev);
                 true
@@ -333,10 +330,10 @@ fn dfly_batch_matches_single() {
     let mut base = Engine::open(plain_g, 32, &Recipe::default(), &settings).unwrap();
     base.load(&target_w).unwrap();
     let (p0, p1) = (vec![1, 3, 5, 7, 9, 11], vec![2, 4, 6, 8]);
-    let [want0, want1] = [
-        gen_tokens(&mut base, p0.clone(), 8),
-        gen_tokens(&mut base, p1.clone(), 8),
-    ];
+    let [want0, want1] = [&p0, &p1].map(|p| gen_tokens(&mut base, ask(p, 8, &[])));
+    let ban = &want0[..2];
+    let banned = gen_tokens(&mut base, ask(&p0, 8, ban));
+    assert!(banned.iter().all(|t| !ban.contains(t)), "{banned:?}");
 
     let mut target = Engine::open(tapped_g, 32, &recipe, &settings).unwrap();
     target.load(&target_w).unwrap();
@@ -346,9 +343,10 @@ fn dfly_batch_matches_single() {
         .unwrap()
         .with_spec_len(SpecLen::fixed(dcfg.draft_k as usize))
         .with_prefill_chunk(4);
-    let [got0, got1] = collect_dfly_pair(&mut batch, [p0, p1], 8);
-    assert_eq!(got0, want0);
-    assert_eq!(got1, want1);
+    let got = collect_dfly_pair(&mut batch, [ask(&p0, 8, &[]), ask(&p1, 8, &[])]);
+    assert_eq!(got, [want0.clone(), want1.clone()]);
+    let got = collect_dfly_pair(&mut batch, [ask(&p0, 8, ban), ask(&p1, 8, &[])]);
+    assert_eq!(got, [banned, want1]);
 }
 
 #[test]
@@ -363,10 +361,7 @@ fn dfly_batch_tp_matches() {
     let (p0, p1) = (vec![1, 3, 5, 7, 9, 11], vec![2, 4, 6, 8]);
     let mut base = Engine::open(plain_g, 32, &Recipe::default(), &settings).unwrap();
     base.load(&target_w).unwrap();
-    let [want0, want1] = [
-        gen_tokens(&mut base, p0.clone(), 6),
-        gen_tokens(&mut base, p1.clone(), 6),
-    ];
+    let [want0, want1] = [&p0, &p1].map(|p| gen_tokens(&mut base, ask(p, 6, &[])));
     let k = dcfg.draft_k as usize;
     let [got0, got1] = with_tp_dfly(
         tapped_g,
@@ -387,7 +382,7 @@ fn dfly_batch_tp_matches() {
                 .unwrap()
                 .with_spec_len(SpecLen::fixed(k))
                 .with_prefill_chunk(4);
-            collect_dfly_pair(&mut batch, [p0, p1], 6)
+            collect_dfly_pair(&mut batch, [ask(&p0, 6, &[]), ask(&p1, 6, &[])])
         },
     );
     assert_eq!(got0, want0);

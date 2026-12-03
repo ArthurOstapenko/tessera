@@ -171,6 +171,31 @@ fn dflash_sampling_seeded() {
     assert_eq!(got_tp, a);
 }
 
+/// Batched DFlash verify keeps banned ids out.
+#[test]
+fn dflash_honors_ban() {
+    let (t_graph, d_graph) = toy_pair(24);
+    let (tw, dw) = (
+        weights(&t_graph, &mut Noise(131)),
+        weights(&d_graph, &mut Noise(137)),
+    );
+    let s = host_settings();
+    let ask = |ban: &[u32]| Request {
+        ban: ban.to_vec(),
+        ..req(&[2, 5, 1, 4, 3], 8)
+    };
+    let mut base = open_target(&t_graph, &tw, 24, &s);
+    let plain = gen_ids(&mut base, ask(&[]));
+    let want = gen_ids(&mut base, ask(&plain[..3]));
+    let (mut te, mut dr) = (
+        open_target(&t_graph, &tw, 24, &s),
+        open_drafter(&d_graph, &dw, 24, 4, 0, &s),
+    );
+    let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
+    let got = run_batch(&mut batch, vec![ask(&plain[..3]), ask(&[])]);
+    assert!(want.iter().all(|id| !plain[..3].contains(id)) && got == [want, plain]);
+}
+
 #[test]
 fn batch_dflash_rolls_window() {
     let (t_graph, _) = toy_pair(48);

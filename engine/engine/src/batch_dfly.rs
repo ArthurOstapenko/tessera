@@ -5,7 +5,7 @@ use std::time::Instant;
 use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::adaptive::{ModeTokens, SlotRates};
 use tessera_engine_hooks::dfly::DflySeq;
-use tessera_engine_hooks::sample::Sampler;
+use tessera_engine_hooks::sample::{Sampler, argmax};
 use tessera_engine_hooks::{Error, Hooks, Request, Row};
 use tessera_lower::Wants;
 use tessera_speculate::dfly_host::{
@@ -201,8 +201,25 @@ impl<'a> BatchDfly<'a> {
                 self.core.target.hint_next_ple(next_rows);
             }
         }
-        let (ids, raw_taps) =
-            run_prefill_taps(self.core.target, &rows, &packed, |s| s.request.tokens.len())?;
+        let finals = packed
+            .iter()
+            .filter(|s| s.pos0 + s.len == s.seq.request.tokens.len());
+        // Finals with banned ids pick on the host.
+        let host = finals.clone().any(|s| !s.seq.request.ban.is_empty());
+        let (ids, raw_taps, mut logits) = match host {
+            true => {
+                let picks: Vec<u32> = finals.map(|s| (s.off + s.len - 1) as u32).collect();
+                let (logits, vocab, taps) =
+                    self.core.target.logits_local(&rows, &picks, true, false)?;
+                let taps = taps.expect("taps were asked for");
+                (Vec::new(), taps, Some((logits, vocab)))
+            }
+            false => {
+                let (ids, taps) =
+                    run_prefill_taps(self.core.target, &rows, &packed, |s| s.request.tokens.len())?;
+                (ids, taps, None)
+            }
+        };
         let wants = self.drafter.draft_wants();
         let mask_tok = self.drafter.mask_token();
         let draft_k = self.drafter.draft_k();
@@ -229,9 +246,18 @@ impl<'a> BatchDfly<'a> {
                 s.seq.pos = end;
                 self.prefilling.push_back(s.seq);
             } else {
-                let anchor = ids[pick_i];
+                let mut sampler = Sampler::of(&s.seq.request);
+                let anchor = match &mut logits {
+                    Some((all, vocab)) => {
+                        let row = &mut all[pick_i * *vocab..(pick_i + 1) * *vocab];
+                        match sampler.bans() {
+                            true => sampler.draw_row(row, None, &[]),
+                            false => argmax(row, None),
+                        }
+                    }
+                    None => ids[pick_i],
+                };
                 pick_i += 1;
-                let sampler = Sampler::new(s.seq.request.sampling);
                 let (mut act, ended) = self.core.accept_prefill(
                     s.seq.slot,
                     s.seq.request,

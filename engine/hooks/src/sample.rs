@@ -83,6 +83,8 @@ impl Sampling {
 pub struct Sampler {
     cfg: Sampling,
     state: u64,
+    /// Ids banned from every pick.
+    ban: Vec<u32>,
 }
 
 impl Sampler {
@@ -90,7 +92,21 @@ impl Sampler {
         Self {
             cfg,
             state: cfg.seed.unwrap_or_else(fresh_seed),
+            ban: Vec::new(),
         }
+    }
+
+    /// The sampler for `request`, with its banned ids.
+    pub fn of(request: &Request) -> Self {
+        Self {
+            ban: request.ban.clone(),
+            ..Self::new(request.sampling)
+        }
+    }
+
+    /// Whether some ids are banned.
+    pub fn bans(&self) -> bool {
+        !self.ban.is_empty()
     }
 
     /// The candidate weights of one row, after `edits` and filters.
@@ -101,6 +117,11 @@ impl Sampler {
         edits: &[Edit],
     ) -> Weights {
         edit(logits, edits);
+        for &id in &self.ban {
+            if let Some(x) = logits.get_mut(id as usize) {
+                *x = f32::NEG_INFINITY;
+            }
+        }
         if let Some(Allowed::One(id)) = allowed {
             return Weights::one(*id);
         }

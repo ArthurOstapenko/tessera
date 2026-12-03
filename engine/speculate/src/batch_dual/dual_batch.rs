@@ -305,7 +305,7 @@ impl BatchMtp<'_> {
                     d_w,
                     m_w,
                 )?;
-                let sampler = Sampler::new(s.seq.request.sampling);
+                let sampler = Sampler::of(&s.seq.request);
                 if let Some(job) = self.accept_dual_prefill(
                     s.seq,
                     s.pos0,
@@ -356,7 +356,7 @@ impl BatchMtp<'_> {
         let mut jobs = Vec::with_capacity(ready.len());
         for (i, seq) in ready.into_iter().enumerate() {
             let pos0 = seq.pos;
-            let mut sampler = Sampler::new(seq.request.sampling);
+            let mut sampler = Sampler::of(&seq.request);
             let top_n = seq.request.logprobs;
             let anchor = sampler.draw_lp(&mut logits[i * vocab..(i + 1) * vocab], None, &[], top_n);
             let last_m = read_cols_at(self.core.target.runner(), &raw_taps, i, 1, total, d_w, m_w)?;

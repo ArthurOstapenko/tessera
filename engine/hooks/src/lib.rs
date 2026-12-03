@@ -1,6 +1,7 @@
 //! Engine calls that speculative decoders make, and shared types.
 
 use serde::{Deserialize, Serialize};
+use tessera_engine_comm::{Reader, Writer};
 use tessera_graph::Role;
 use tessera_lower::Slot;
 use tessera_run::{Profile, Run};
@@ -122,6 +123,9 @@ pub struct Request {
     /// Pre-encoded visual embeddings and M-RoPE spans.
     #[serde(skip)]
     pub visual: Option<VisualPrompt>,
+    /// Ids banned from every pick of the answer.
+    #[serde(default)]
+    pub ban: Vec<u32>,
 }
 
 /// Chunks `n` prompt tokens within `chunk`, holding non-greedy finals.
@@ -154,7 +158,28 @@ pub fn retire_finished<T>(items: &mut Vec<T>, finished: &[bool]) -> Vec<T> {
 impl Request {
     /// True when fast argmax without logits satisfies the request.
     pub fn fast_greedy(&self) -> bool {
-        self.sampling.greedy() && self.logprobs.is_none()
+        self.sampling.greedy() && self.logprobs.is_none() && self.ban.is_empty()
+    }
+
+    /// Writes the fields follower ranks decode with.
+    pub fn encode(&self, w: &mut Writer) {
+        w.u32(self.max_tokens as u32)
+            .u32s(&self.tokens)
+            .u32s(&self.stop)
+            .u32s(&self.ban);
+        self.sampling.encode(w);
+    }
+
+    /// A request that `encode` wrote.
+    pub fn decode(r: &mut Reader) -> Option<Self> {
+        Some(Self {
+            max_tokens: r.u32()? as usize,
+            tokens: r.u32s()?,
+            stop: r.u32s()?,
+            ban: r.u32s()?,
+            sampling: sample::Sampling::decode(r)?,
+            ..Self::default()
+        })
     }
 }
 
@@ -477,7 +502,7 @@ pub trait Hooks {
         sampler: &mut Sampler,
         top_n: Option<usize>,
     ) -> Result<(u32, Option<TokenLogprob>, TapsBuf), Error> {
-        if top_n.is_none() {
+        if top_n.is_none() && !sampler.bans() {
             let (id, taps) = self.prefill_pick(rows, sampler)?;
             return Ok((id, None, taps));
         }

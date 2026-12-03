@@ -719,11 +719,13 @@ impl<'a> Batch<'a> {
         for (k, &(at, keep)) in owners.iter().enumerate() {
             let seq = &self.active[at];
             let hold = seq.made < seq.request.min_tokens && !seq.request.stop.is_empty();
-            if keep && (hold || seq.next != Allowed::Any) {
-                out[k] = if hold {
-                    seq.next.ban(&seq.request.stop, self.engine.words())
-                } else {
-                    seq.next.clone()
+            let ban = &seq.request.ban;
+            if keep && (hold || !ban.is_empty() || seq.next != Allowed::Any) {
+                let words = self.engine.words();
+                let next = seq.next.ban(ban, words);
+                out[k] = match hold {
+                    true => next.ban(&seq.request.stop, words),
+                    false => next,
                 };
                 limited = true;
             }

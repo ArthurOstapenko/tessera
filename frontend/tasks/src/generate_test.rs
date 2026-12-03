@@ -54,12 +54,23 @@ fn speculative_engine_gate() {
             vec![0],
             Params {
                 logprobs: Some(2),
+                ban: vec!["a".into()],
                 ..Params::default()
             },
             Box::new(|_| true),
         )
         .unwrap();
     assert!(queue.try_recv().unwrap().0.guide.is_some());
+    assert_eq!(queue.try_recv().unwrap().0.ban, [0]);
+    let unknown = Params {
+        ban: vec!["<|content_thinking|>".into()],
+        ..Params::default()
+    };
+    assert!(
+        batched
+            .generate(vec![0], unknown, Box::new(|_| true))
+            .is_err()
+    );
     let cases = [
         (&batched, format, "response_format"),
         (
