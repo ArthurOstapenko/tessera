@@ -17,7 +17,7 @@ pub use ports::{
 pub use tensor::Tensor;
 pub use tessera_graph::{
     Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, EntryKind, Graph, GroupIndex, Mask,
-    Pairs, PathSeg, Port, Qsa, Role, Shape, Size, TensorType,
+    Pairs, PathSeg, Port, Qsa, QsaMrope, Role, Shape, Size, TensorType,
 };
 pub use tessera_trace_derive::Weights;
 pub use weights::{Embed, Linear, Linears, Norm, Scalar, Taps, Vector, Weights, declare, each};

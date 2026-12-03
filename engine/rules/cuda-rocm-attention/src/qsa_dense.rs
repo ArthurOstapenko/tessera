@@ -478,7 +478,7 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         Read::Node(positions),
         Read::Node(sinks),
     ];
-    if !tree.root(ids) && tree.leaf(qsa_node.args[2]) {
+    if !tree.root(ids) && tree.leaf(qsa_node.args[2]) && qsa_op.mrope.is_none() {
         reads.push(Read::Node(qsa_node.args[0]));
         reads.push(Read::Node(qsa_node.args[1]));
     } else {

@@ -293,20 +293,41 @@ impl Model {
     }
 
     /// Block-compressed sparse attention indexer for whole sequences.
-    pub fn qsa(&self, mut qsa: Qsa, [q, k, k_norm]: [&Tensor; 3]) -> Tensor {
+    pub fn qsa(&self, qsa: Qsa, qkn: [&Tensor; 3]) -> Tensor {
+        self.qsa_mrope(qsa, qkn, None)
+    }
+
+    /// Whole-sequence QSA indexer with optional key M-RoPE coordinates.
+    pub fn qsa_mrope(
+        &self,
+        mut qsa: Qsa,
+        [q, k, k_norm]: [&Tensor; 3],
+        mrope: Option<&Tensor>,
+    ) -> Tensor {
         qsa.ragged = false;
-        push(&self.g, Op::Qsa(qsa), &[q, k, k_norm])
+        let args: Vec<&Tensor> = [q, k, k_norm].into_iter().chain(mrope).collect();
+        push(&self.g, Op::Qsa(qsa), &args)
     }
 
     /// Block-compressed sparse attention indexer for ragged rows.
-    pub fn qsa_rows(
+    pub fn qsa_rows(&self, qsa: Qsa, qkn: [&Tensor; 3], by: [&Tensor; 2]) -> Tensor {
+        self.qsa_rows_mrope(qsa, qkn, by, None)
+    }
+
+    /// Ragged QSA indexer with optional key M-RoPE coordinates.
+    pub fn qsa_rows_mrope(
         &self,
         mut qsa: Qsa,
         [q, k, k_norm]: [&Tensor; 3],
         [slots, positions]: [&Tensor; 2],
+        mrope: Option<&Tensor>,
     ) -> Tensor {
         qsa.ragged = true;
-        push(&self.g, Op::Qsa(qsa), &[q, k, k_norm, slots, positions])
+        let args: Vec<&Tensor> = [q, k, k_norm, slots, positions]
+            .into_iter()
+            .chain(mrope)
+            .collect();
+        push(&self.g, Op::Qsa(qsa), &args)
     }
 
     /// Marks the nodes `body` traces as one composite region.

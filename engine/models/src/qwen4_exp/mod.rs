@@ -197,15 +197,14 @@ fn pick_qsa(
         theta: c.rope_theta,
         eps: c.eps,
         ragged: false,
+        mrope: None,
     };
     let kn = ix.k_norm.stored();
-    match step {
-        Some((idx_kept, slots)) => {
-            let k_all = k_raw.append(idx_kept, [slots, positions]);
-            m.qsa_rows(op, [&q_idx, &k_all, kn], [slots, positions])
-        }
-        None => m.qsa(op, [&q_idx, &k_raw, kn]),
-    }
+    let Some((idx_kept, slots)) = step else {
+        return m.qsa(op, [&q_idx, &k_raw, kn]);
+    };
+    let by = [slots, positions];
+    m.qsa_rows(op, [&q_idx, &k_raw.append(idx_kept, by), kn], by)
 }
 
 /// Applies full or QSA GQA attention, whole-sequence or ragged step.

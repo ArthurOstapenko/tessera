@@ -226,6 +226,16 @@ pub struct GroupIndex {
     pub group_cache: Option<u32>,
 }
 
+/// Multi-axis rotary parameters for QSA block keys.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct QsaMrope {
+    /// Pairs per axis, zero-padded to three axes.
+    pub sections: [u32; 3],
+    /// Interleaved uses global frequencies. Contiguous resets per axis.
+    pub interleaved: bool,
+}
+
 /// Block-compressed sparse attention indexer.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -241,12 +251,22 @@ pub struct Qsa {
     /// Query rows carry slot and position arguments.
     #[serde(default)]
     pub ragged: bool,
+    /// Multi-axis rotary configuration for block keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrope: Option<QsaMrope>,
 }
 
 impl Qsa {
     /// Expected argument count.
     pub fn arity(&self) -> usize {
-        3 + 2 * usize::from(self.ragged)
+        3 + 2 * usize::from(self.ragged) + usize::from(self.mrope.is_some())
+    }
+
+    /// Argument index of key M-RoPE coordinates, if enabled.
+    pub fn mrope_arg(&self) -> Option<usize> {
+        self.mrope
+            .is_some()
+            .then_some(3 + 2 * usize::from(self.ragged))
     }
 
     /// Maximum tokens selected per query.

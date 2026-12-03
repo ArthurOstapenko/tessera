@@ -483,6 +483,7 @@ impl<'a> Tree<'a> {
                 Op::Weight(w) => base_pins.form(&g.weights[*w as usize].path),
                 Op::Input { .. } => tessera_codegen::form::of(n.ty.dtype),
                 Op::View(View::Reshape(_)) => tree.node(args[0]).form,
+                _ if !n.ty.dtype.is_float() => tessera_codegen::form::of(n.ty.dtype),
                 Op::Append(k) if pins.kept.name() == "int4" => {
                     if mla_int4.mla_kept.get(*k as usize).copied().unwrap_or(false) {
                         crate::form::INT4_FORM
@@ -492,7 +493,6 @@ impl<'a> Tree<'a> {
                         crate::form::INT4_FORM
                     }
                 }
-                _ if !n.ty.dtype.is_float() => tessera_codegen::form::of(n.ty.dtype),
                 _ if exact[i] => F32_FORM,
                 op => pinned_form(pins, op, None, roles[i], in_moe[i]),
             };

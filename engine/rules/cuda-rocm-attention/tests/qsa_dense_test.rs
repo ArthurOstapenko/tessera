@@ -67,6 +67,7 @@ fn qsa_cfg(compress: u32, budget: u32) -> Qsa {
         theta: 1e4,
         eps: 1e-6,
         ragged: false,
+        mrope: None,
     }
 }
 

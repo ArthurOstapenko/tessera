@@ -64,7 +64,7 @@ fn turn(row: &mut [f32], pos: usize, theta: f32, pairs: Pairs, turned: usize) {
 }
 
 /// Multi-axis rotary angle for pair `j`.
-fn mrope_angle(
+pub(crate) fn mrope_angle(
     coords: &[usize],
     j: usize,
     width: usize,

@@ -558,6 +558,47 @@ fn qsa(dims: &[Dim], op: &Qsa, a: &[&TensorType]) -> Result<TensorType, TypeErro
             qi.placement, kr.placement, kn.placement
         )
     })?;
+    if let Some(mr) = op.mrope {
+        let sum: u64 = mr.sections.iter().map(|&n| u64::from(n)).sum();
+        need(sum * 2 == u64::from(op.rotary), ErrorKind::Value, || {
+            format!(
+                "qsa mrope sections {:?} do not cover rotary {}",
+                mr.sections, op.rotary
+            )
+        })?;
+        let coords = a[op.mrope_arg().expect("mrope present")];
+        let need_axes = if mr.sections[2] > 0 {
+            3
+        } else if mr.sections[1] > 0 {
+            2
+        } else {
+            1
+        };
+        let axes = coords
+            .shape
+            .0
+            .last()
+            .map(|e| poly(dims, e))
+            .transpose()?
+            .and_then(|n| n.as_const());
+        let fits = coords.rank() == 3
+            && same_shape(dims, &front(&kr.shape, 2), &front(&coords.shape, 2))?
+            && axes.is_some_and(|n| n >= need_axes);
+        need(fits, ErrorKind::Shape, || {
+            format!(
+                "qsa mrope {} does not match keys {}",
+                coords.shape, kr.shape
+            )
+        })?;
+        need(coords.dtype.is_int(), ErrorKind::DType, || {
+            format!("qsa mrope must be integers, got {:?}", coords.dtype)
+        })?;
+        need(
+            coords.placement == Placement::Replicated,
+            ErrorKind::Placement,
+            || format!("qsa mrope must be whole, got {:?}", coords.placement),
+        )?;
+    }
     let mut shape = qi.shape.0[..lead].to_vec();
     shape.push(DimExpr::Const(op.picks()));
     Ok(TensorType {

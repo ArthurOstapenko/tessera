@@ -129,27 +129,32 @@ impl Held {
     ) -> Result<Tensor, Error> {
         self.kept.resize(self.kept.len().max(i + 1), None);
         self.written.resize(self.kept.len(), Vec::new());
-        let (new, slots, positions) = (rows.floats()?, slots.indices()?, positions.indices()?);
+        let (slots, positions) = (slots.indices()?, positions.indices()?);
+        let dtype = rows.dtype();
         let width: usize = rows.shape[1..].iter().product();
+        let row_bytes = width * dtype.bytes();
+        let new = rows.bytes();
         let old = self.kept[i].as_ref();
         let had = old.map_or(0, |t| t.shape[1]);
         let len = had.max(ctx);
         // Rows stay where they were. The store only grows.
-        let mut all = vec![0.0f32; seqs * len * width];
+        let mut all = vec![0u8; seqs * len * row_bytes];
         let mut written = vec![false; seqs * len];
-        if let Some(old) = old {
-            for (s, from) in old.floats()?.chunks(had * width).enumerate() {
-                all[s * len * width..][..from.len()].copy_from_slice(from);
+        if let Some(old) = old
+            && had > 0
+        {
+            for (s, from) in old.bytes().chunks(had * row_bytes).enumerate() {
+                all[s * len * row_bytes..][..from.len()].copy_from_slice(from);
                 written[s * len..][..had].copy_from_slice(&self.written[i][s * had..][..had]);
             }
         }
-        for (r, row) in new.chunks(width).enumerate() {
+        for (r, row) in new.chunks(row_bytes).enumerate() {
             let (s, p) = (slots[r], positions[r]);
             if s >= seqs || p >= len {
                 let msg = format!("row {r} at slot {s}, position {p} is outside the kept rows");
                 return Err(Error::Mismatch(msg));
             }
-            all[(s * len + p) * width..][..width].copy_from_slice(row);
+            all[(s * len + p) * row_bytes..][..row_bytes].copy_from_slice(row);
             written[s * len + p] = true;
         }
         // Rows read their slot's earlier positions.
@@ -162,18 +167,18 @@ impl Held {
         self.written[i] = written;
         let mut shape = vec![seqs, len];
         shape.extend_from_slice(&rows.shape[1..]);
-        let grown = Tensor::f32(shape, all);
+        let grown = Tensor::from_bytes(shape, dtype, &all);
         self.kept[i] = Some(grown.clone());
         if len == ctx {
             return Ok(grown);
         }
-        let mut seen = Vec::with_capacity(seqs * ctx * width);
+        let mut seen = Vec::with_capacity(seqs * ctx * row_bytes);
         for s in 0..seqs {
-            seen.extend_from_slice(&grown.floats()?[s * len * width..][..ctx * width]);
+            seen.extend_from_slice(&grown.bytes()[s * len * row_bytes..][..ctx * row_bytes]);
         }
         let mut shape = vec![seqs, ctx];
         shape.extend_from_slice(&rows.shape[1..]);
-        Ok(Tensor::f32(shape, seen))
+        Ok(Tensor::from_bytes(shape, dtype, &seen))
     }
 
     /// Reads and updates a fixed per-slot state tensor.
@@ -833,9 +838,13 @@ impl Context<'_> {
                 ],
             ),
             Op::Qsa(q) if q.ragged => {
-                qsa::qsa_rows(q, [args[0], args[1], args[2]], [args[3], args[4]])
+                let mrope = q.mrope_arg().map(|i| args[i]);
+                qsa::qsa_rows(q, [args[0], args[1], args[2]], [args[3], args[4]], mrope)
             }
-            Op::Qsa(q) => qsa::qsa(q, [args[0], args[1], args[2]]),
+            Op::Qsa(q) => {
+                let mrope = q.mrope_arg().map(|i| args[i]);
+                qsa::qsa(q, [args[0], args[1], args[2]], mrope)
+            }
             Op::Mask(mask) => masked(*mask, args[0]),
             Op::Row(row) => self.stages(num, &row.0, args),
             Op::Select(Select::Gather) => cpu::gather(args[0], args[1], self.first),

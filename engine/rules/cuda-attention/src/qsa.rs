@@ -269,6 +269,9 @@ fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let Term::Op(Op::Qsa(op)) = node.term else {
         return None;
     };
+    if op.mrope.is_some() {
+        return None;
+    }
     let (q, k, kn) = (node.args[0], node.args[1], node.args[2]);
     let &[seqs, most, dim] = &tree.node(k).shape[..] else {
         return None;

@@ -1,8 +1,10 @@
 //! Qwen Sparse Attention block key preparation and selection.
 
+use tessera_codegen::form::U32_FORM;
+use tessera_codegen::ir::Param;
 use tessera_codegen::kept::{self, Dense, Layout};
 use tessera_codegen::prelude::*;
-use tessera_graph::Op;
+use tessera_graph::{DType, Op, QsaMrope};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{Arg, Draft, Extent, Kernel, Launch, Read, Shape, Source, Step, T, Term, Tree};
 
@@ -45,6 +47,7 @@ fn qsa_all(
 fn qsa_keys(
     #[form(k_form)] k: Buf<Dyn>,
     #[form(n_form)] kn: Buf<Dyn>,
+    mrope: Buf<U32>,
     mut out: BufMut<F32>,
     theta: f32,
     eps: f32,
@@ -54,8 +57,15 @@ fn qsa_keys(
     dim: u32,
     compress: u32,
     rotary: u32,
+    axes: u32,
+    s0: u32,
+    s1: u32,
+    s2: u32,
+    mrope_stride: u32,
     #[build] k_form: &'static dyn Stored,
     #[build] n_form: &'static dyn Stored,
+    #[build] has_mrope: bool,
+    #[build] interleaved: bool,
 ) {
     if gid() >= seqs * max_blocks {
         return;
@@ -87,9 +97,45 @@ fn qsa_keys(
         out[dst + d as u64] = out[dst + d as u64] * inv * (1.0f32 + kn[d as u64]);
     }
     let pairs = rotary / 2;
-    let pos = (b * compress) as f32;
+    let mut base = b * compress;
+    if has_mrope {
+        if mrope_stride == 0 {
+            base = kept_row(s, base);
+        } else {
+            base = s * mrope_stride + base;
+        }
+    }
     for j in 0..pairs {
-        let ang = pos * pow(theta, -((2 * j) as f32) / rotary as f32);
+        let mut ang = 0.0f32;
+        if has_mrope {
+            let mut axis = 0u32;
+            let mut local = j;
+            let mut denom = rotary;
+            if interleaved {
+                let rem = j % 3;
+                if rem == 1 && j < s1 * 3 {
+                    axis = 1;
+                } else if rem == 2 && j < s2 * 3 {
+                    axis = 2;
+                }
+            } else {
+                if j < s0 {
+                    denom = 2 * s0;
+                } else if j < s0 + s1 {
+                    axis = 1;
+                    local = j - s0;
+                    denom = 2 * s1;
+                } else {
+                    axis = 2;
+                    local = j - s0 - s1;
+                    denom = 2 * s2;
+                }
+            }
+            let pos = mrope[base as u64 * axes as u64 + axis as u64] as f32;
+            ang = pos * pow(theta, -((2 * local) as f32) / denom as f32);
+        } else {
+            ang = base as f32 * pow(theta, -((2 * j) as f32) / rotary as f32);
+        }
         let cs = cos(ang);
         let sn = sin(ang);
         let a = out[dst + j as u64];
@@ -234,6 +280,9 @@ struct Sizes {
     theta: f32,
     eps: f32,
     ragged: bool,
+    mrope: Option<QsaMrope>,
+    axes: usize,
+    mrope_stride: usize,
     q_form: &'static dyn Stored,
     k_form: &'static dyn Stored,
     n_form: &'static dyn Stored,
@@ -275,15 +324,29 @@ fn all_accepts(k: &QsaAll, input: usize, form: &dyn Stored) -> bool {
         1 => form.name() == k.0.k_form.name(),
         2 => form.name() == k.0.n_form.name(),
         3 | 4 if !k.0.ragged => true,
+        5 => form.dtype() == DType::U32,
         _ => !form.narrow(),
     }
 }
 
 fn all_source(k: &QsaAll) -> Source {
     let s = &k.0;
-    let body = qsa_all_ir(s.q_form, s.k_form, s.n_form);
+    let mut body = qsa_all_ir(s.q_form, s.k_form, s.n_form);
+    let mtag = if s.mrope.is_some() {
+        body.params.insert(
+            5,
+            Param::Buffer {
+                name: "_mrope".into(),
+                form: U32_FORM,
+                writes: false,
+            },
+        );
+        "_mrope"
+    } else {
+        ""
+    };
     let tag = crate::listed::Sizes::form_suffix(&[s.q_form, s.k_form, s.n_form]);
-    Source::named(body, format!("plan_qsa_all{tag}"))
+    Source::named(body, format!("plan_qsa_all{mtag}{tag}"))
 }
 
 fn all_launches(k: &QsaAll, step: &Step) -> Vec<Launch> {
@@ -308,21 +371,44 @@ fn keys_accepts(k: &QsaKeys, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form.name() == k.0.k_form.name(),
         1 => form.name() == k.0.n_form.name(),
+        2 if k.0.mrope.is_some() => form.dtype() == DType::U32,
         _ => !form.narrow(),
     }
 }
 
 fn keys_source(k: &QsaKeys) -> Source {
     let s = &k.0;
-    let body = kept::attach(qsa_keys_ir(s.k_form, s.n_form), s.kept);
+    let (has_mrope, interleaved) = match s.mrope {
+        Some(mr) => (true, mr.interleaved),
+        None => (false, false),
+    };
+    let mut body = qsa_keys_ir(s.k_form, s.n_form, has_mrope, interleaved);
+    let mtag = match s.mrope {
+        Some(mr) if mr.interleaved => "_mrope_i",
+        Some(_) => "_mrope",
+        None => {
+            body.params.retain(|p| {
+                !matches!(
+                    p.name(),
+                    "mrope" | "axes" | "s0" | "s1" | "s2" | "mrope_stride"
+                )
+            });
+            ""
+        }
+    };
+    let body = kept::attach(body, s.kept);
     let tag = crate::listed::Sizes::form_suffix(&[s.k_form, s.n_form]);
-    Source::named(body, format!("plan_qsa_keys_{}{tag}", s.kept.name()))
+    Source::named(body, format!("plan_qsa_keys_{}{mtag}{tag}", s.kept.name()))
 }
 
 fn keys_launches(k: &QsaKeys, step: &Step) -> Vec<Launch> {
     let s = &k.0;
     let jobs = s.seqs * s.max_blocks();
-    let mut args = vec![step.read(0), step.read(1), step.out()];
+    let mut args = vec![step.read(0), step.read(1)];
+    if s.mrope.is_some() {
+        args.push(step.read(2));
+    }
+    args.push(step.out());
     args.extend(step.kept_for(s.kept, true));
     args.push(Arg::value(&s.theta));
     args.push(Arg::value(&s.eps));
@@ -330,6 +416,18 @@ fn keys_launches(k: &QsaKeys, step: &Step) -> Vec<Launch> {
     args.push(Arg::count(s.max_blocks()));
     args.push(Arg::size(s.keys));
     args.extend([s.dim, s.compress, s.rotary].map(Arg::count));
+    if let Some(mr) = s.mrope {
+        args.extend(
+            [
+                s.axes,
+                mr.sections[0] as usize,
+                mr.sections[1] as usize,
+                mr.sections[2] as usize,
+                s.mrope_stride,
+            ]
+            .map(Arg::count),
+        );
+    }
     args.extend(
         s.kept
             .values(s.seqs, s.context)
@@ -478,6 +576,32 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             q,
         )
     };
+    let (mrope_node, axes, mrope_stride) = match op.mrope_arg() {
+        Some(idx) => {
+            let mr = node.args[idx];
+            if tree.node(mr).form.dtype() != DType::U32 {
+                return None;
+            }
+            let &[m_seqs, m_most, axes] = &wide(mr)[..] else {
+                return None;
+            };
+            if m_seqs != seqs {
+                return None;
+            }
+            let stride = match &tree.node(mr).term {
+                Term::Op(Op::Append(mi)) => {
+                    let (_, ml, mc) = tree.kept_layout(*mi)?;
+                    if ml.name() != kept.name() || mc != context || tree.is_sparse_kept(*mi) {
+                        return None;
+                    }
+                    0
+                }
+                _ => m_most,
+            };
+            (Some(mr), axes, stride)
+        }
+        None => (None, 0, 0),
+    };
     let sizes = Sizes {
         rows,
         seqs,
@@ -493,16 +617,19 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         theta: op.theta,
         eps: op.eps,
         ragged: op.ragged,
+        mrope: op.mrope,
+        axes,
+        mrope_stride,
         q_form: plain(tree.node(q).form),
         k_form: plain(tree.node(k).form),
         n_form: plain(tree.node(kn).form),
     };
     if sizes.max_blocks() <= sizes.block_topk() {
-        return Some(vec![Draft::new(
-            QsaAll(sizes),
-            [q, k, kn, slots, positions],
-            sizes.out_len(),
-        )]);
+        let mut reads = vec![q, k, kn, slots, positions];
+        if let Some(mr) = mrope_node {
+            reads.push(mr);
+        }
+        return Some(vec![Draft::new(QsaAll(sizes), reads, sizes.out_len())]);
     }
     let blocks = sizes.max_blocks();
     let bk_len = seqs * blocks * dim;
@@ -513,8 +640,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         width: blocks,
         k: sizes.block_topk(),
     };
+    let mut key_reads = vec![k, kn];
+    if let Some(mr) = mrope_node {
+        key_reads.push(mr);
+    }
     Some(vec![
-        Draft::new(QsaKeys(sizes), [k, kn], bk_len),
+        Draft::new(QsaKeys(sizes), key_reads, bk_len),
         Draft::new(
             QsaScore(sizes),
             [

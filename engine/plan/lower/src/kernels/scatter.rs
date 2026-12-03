@@ -2,7 +2,7 @@
 
 use crate::Kernel;
 use crate::Step;
-use crate::form::{INT4_FORM, Load as Stored, plain, writable};
+use crate::form::{Load as Stored, plain, writable};
 use crate::tree::{T, Tree};
 use crate::{Arg, Launch, Shape, Source};
 use tessera_codegen::kept::{self, Layout};
@@ -145,11 +145,8 @@ pub(crate) struct Scatter {
 
 impl Scatter {
     fn shift(&self) -> u32 {
-        if !self.wide {
-            return 0;
-        }
         let quads = self.width / 4;
-        if quads > 1 && quads.is_power_of_two() {
+        if self.wide && quads > 1 && quads.is_power_of_two() {
             quads.trailing_zeros()
         } else {
             0
@@ -163,14 +160,13 @@ impl Scatter {
         let all = &node.shape;
         let width: usize = all[2..].iter().product();
         let src = node.args[0];
-        let input = plain(tree.node(src).form);
-        let output = if node.form.name() == "int4" {
-            if width != 576 {
-                return None;
-            }
-            INT4_FORM
-        } else {
-            writable(node.form)
+        let (sf, nf) = (tree.node(src).form, node.form);
+        let (input, output) = match nf.name() {
+            "u32" if sf.name() == "u32" => (sf, nf),
+            "u32" => return None,
+            "int4" if width == 576 => (plain(sf), nf),
+            "int4" => return None,
+            _ => (plain(sf), writable(nf)),
         };
         let wide = width.is_multiple_of(4)
             && matches!(input.name(), "f32" | "bf16" | "f16" | "fp8")

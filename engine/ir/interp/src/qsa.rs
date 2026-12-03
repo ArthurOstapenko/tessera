@@ -1,13 +1,19 @@
 //! Reference Qwen Sparse Attention block indexer.
 
-use crate::cpu::angle;
+use crate::cpu::{angle, mrope_angle};
 use crate::tensor::Error;
 use std::cmp::Ordering;
 use tessera_graph::Qsa;
 use tessera_mem::Tensor;
 
 /// Builds normalized and rotated block keys `[seqs, blocks, dim]`.
-fn block_keys(op: &Qsa, k: &[f32], kn: &[f32], [seqs, keys, dim]: [usize; 3]) -> Vec<f32> {
+fn block_keys(
+    op: &Qsa,
+    k: &[f32],
+    kn: &[f32],
+    mrope: Option<(&[usize], usize)>,
+    [seqs, keys, dim]: [usize; 3],
+) -> Vec<f32> {
     let r = op.compress as usize;
     let blocks = keys / r;
     let rotary = op.rotary as usize;
@@ -34,7 +40,21 @@ fn block_keys(op: &Qsa, k: &[f32], kn: &[f32], [seqs, keys, dim]: [usize; 3]) ->
             }
             let pos = b * r;
             for j in 0..half {
-                let (sin, cos) = angle(pos, j, rotary, op.theta).sin_cos();
+                let ang = match (op.mrope, mrope) {
+                    (Some(mr), Some((coords, axes))) => {
+                        let at = (s * keys + pos) * axes;
+                        mrope_angle(
+                            &coords[at..at + axes],
+                            j,
+                            rotary,
+                            op.theta,
+                            mr.sections,
+                            mr.interleaved,
+                        )
+                    }
+                    _ => angle(pos, j, rotary, op.theta),
+                };
+                let (sin, cos) = ang.sin_cos();
                 let (a, c) = (dst[j], dst[j + half]);
                 dst[j] = a * cos - c * sin;
                 dst[j + half] = a * sin + c * cos;
@@ -60,15 +80,34 @@ fn pick_rows(
     q: &[f32],
     k: &[f32],
     kn: &[f32],
+    mrope: Option<&Tensor>,
     [seqs, keys, heads, dim]: [usize; 4],
     rows: &[(usize, usize)],
 ) -> Result<Vec<u32>, Error> {
+    if op.mrope.is_some() != mrope.is_some() {
+        return Err(Error::Mismatch("qsa mrope flag and operand differ".into()));
+    }
+    let mr_owned = match mrope {
+        Some(m) => {
+            let [ms, mk, axes] = m.shape[..] else {
+                return Err(Error::Mismatch("qsa mrope wants rank 3".into()));
+            };
+            if ms != seqs || mk != keys {
+                return Err(Error::Mismatch(
+                    "qsa mrope shape does not match keys".into(),
+                ));
+            }
+            Some((m.indices()?, axes))
+        }
+        None => None,
+    };
     let r = op.compress as usize;
     let block_topk = (op.budget / op.compress) as usize;
     let picks = op.picks() as usize;
     let blocks = keys / r;
+    let mr_ref = mr_owned.as_ref().map(|(v, a)| (v.as_slice(), *a));
     let bk = if blocks > block_topk {
-        block_keys(op, k, kn, [seqs, keys, dim])
+        block_keys(op, k, kn, mr_ref, [seqs, keys, dim])
     } else {
         Vec::new()
     };
@@ -119,7 +158,11 @@ fn pick_rows(
 }
 
 /// Whole-sequence QSA indexer over `[Seqs, Context, Heads, Dim]`.
-pub(crate) fn qsa(op: &Qsa, [q, k, kn]: [&Tensor; 3]) -> Result<Tensor, Error> {
+pub(crate) fn qsa(
+    op: &Qsa,
+    [q, k, kn]: [&Tensor; 3],
+    mrope: Option<&Tensor>,
+) -> Result<Tensor, Error> {
     let [seqs, ctx, heads, dim] = q.shape[..] else {
         return Err(Error::Mismatch("qsa wants rank 4 queries".into()));
     };
@@ -134,6 +177,7 @@ pub(crate) fn qsa(op: &Qsa, [q, k, kn]: [&Tensor; 3]) -> Result<Tensor, Error> {
         q.floats()?,
         k.floats()?,
         kn.floats()?,
+        mrope,
         [seqs, ctx, heads, dim],
         &rows,
     )?;
@@ -145,6 +189,7 @@ pub(crate) fn qsa_rows(
     op: &Qsa,
     [q, k, kn]: [&Tensor; 3],
     [slots, positions]: [&Tensor; 2],
+    mrope: Option<&Tensor>,
 ) -> Result<Tensor, Error> {
     let [n_rows, heads, dim] = q.shape[..] else {
         return Err(Error::Mismatch("ragged qsa wants rank 3 queries".into()));
@@ -162,6 +207,7 @@ pub(crate) fn qsa_rows(
         q.floats()?,
         k.floats()?,
         kn.floats()?,
+        mrope,
         [seqs, keys, heads, dim],
         &rows,
     )?;
