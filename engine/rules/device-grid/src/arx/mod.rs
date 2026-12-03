@@ -23,6 +23,8 @@ const SINGLE_LANE_BYTES: usize = 128 << 10;
 const SINGLE_CTA_BYTES: usize = 16 << 10;
 /// Flag bit in `lanes` arg selecting single-lane small-message send.
 const LANES_SINGLE_BIT: u32 = 1 << 16;
+/// Flag bit in `lanes` arg forcing single-piece ring reduce-scatter.
+const LANES_RING_BIT: u32 = 1 << 17;
 /// Wire-byte threshold switching gather_rows to 8-piece pipelining.
 const PIPE_GATHER_BYTES: usize = 1 << 20;
 /// Ranks may still load when the first sum starts.
@@ -203,10 +205,6 @@ where
             .u64(self.timeout_ticks);
     }
 
-    fn finish_args(&self, args: &mut KernelArgs) {
-        self.finish_args_with(args, self.mem.lanes);
-    }
-
     fn grid(&self, blocks: u32, full: u32) -> u32 {
         let cap = if self.ctx.active_lane() != 0 {
             (self.ctx.platform().units as u32 / 6).clamp(4, 8)
@@ -385,7 +383,7 @@ where
         let part_align = pipe_align(wire);
         let aligned = (from & 15) == 0 && (to & 15) == 0;
         let fits = !self.broken
-            && self.mem.mesh
+            && (self.mem.mesh || ranks == 4)
             && aligned
             && len > 0
             && start == self.mem.rank as usize * len
@@ -410,7 +408,12 @@ where
                 .u64(to + off4)
                 .u32(part_stride)
                 .u32(step as u32);
-            self.finish_args(&mut args);
+            let lanes = if self.mem.mesh {
+                self.mem.lanes
+            } else {
+                self.mem.lanes | LANES_RING_BIT
+            };
+            self.finish_args_with(&mut args, lanes);
             let elems = (step * ranks) as u32;
             let grid = self.grid(elems.div_ceil(pipe_step(wire)), self.max_grid_cap);
             let kernel = &self.rs[slot(wire)];
