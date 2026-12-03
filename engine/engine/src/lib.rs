@@ -102,6 +102,11 @@ pub use tessera_trace::{Linear, Norm, Vector};
 pub use tessera_turns as turns;
 pub use tessera_wasm as wasm;
 
+/// Whether `graph` holds recurrent or sliding-ring slot state.
+pub fn graph_stateful(graph: &Graph) -> bool {
+    graph.nodes.iter().any(|n| n.op.recurrent()) || schedule::ring_chunk(graph) > 0
+}
+
 /// Row width of `entry`'s `role` output, if any.
 fn width(g: &Graph, entry: usize, role: Role) -> Option<usize> {
     let out = g.entries[entry].outputs.iter().find(|o| o.role == role)?;

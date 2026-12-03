@@ -267,6 +267,14 @@ fn host_tier_ratio() {
     super::generate::apply_host_tier(&small, &cuda, &g, &mut r_small, false);
     let (kv_s, cap_s) = r_small.index_rows.expect("small ram split");
     assert!(cap_s < cap_b && cap_s >= 262_144 && kv_s > kv_b);
+
+    // Stateful (sliding-ring) graphs skip host-tier VRAM shrinking.
+    let mut hcfg = tessera_models::hy4::Config::hy4_small_sparse();
+    (hcfg.stack.max_seqs, hcfg.stack.max_context) = (4, 4096);
+    let hg = tessera_models::hy4::stepper::<tessera_models::hy4::PlainLatent>(&hcfg);
+    let mut r_hy4 = Recipe::default();
+    super::generate::apply_host_tier(&small, &cuda, &hg, &mut r_hy4, false);
+    assert!(tessera_engine::graph_stateful(&hg) && r_hy4.index_rows.is_none());
 }
 
 /// Reopens as `Source::reload` does, over a faux model.

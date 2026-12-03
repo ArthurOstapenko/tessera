@@ -89,7 +89,7 @@ pub(super) fn apply_host_tier(
     recipe: &mut Recipe,
     multi_plain: bool,
 ) {
-    if !wants_host_tier(o, settings, multi_plain) {
+    if !wants_host_tier(o, settings, multi_plain) || tessera_engine::graph_stateful(graph) {
         return;
     }
     let Some(tokens) = o.kv_cache_tokens else {
