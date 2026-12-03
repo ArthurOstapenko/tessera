@@ -46,6 +46,8 @@ RUN echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.asc] https://repo.rad
 FROM runtime-${TARGETARCH} AS runtime-arch
 
 EXPOSE 8080
+# Containers log plain lines and never probe for Tern.
+ENV TERN_TSP=0
 ENTRYPOINT ["tesserax"]
 
 # Packages a prebuilt binary from --build-context bin=<dir>.

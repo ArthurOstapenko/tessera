@@ -15,6 +15,8 @@ mod models;
 mod models_test;
 mod progress;
 mod serve;
+#[cfg(test)]
+mod serve_test;
 mod size;
 mod source;
 #[cfg(test)]
