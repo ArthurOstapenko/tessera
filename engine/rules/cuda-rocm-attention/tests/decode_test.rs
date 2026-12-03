@@ -3,14 +3,15 @@
 use tessera_attention as _;
 
 mod common;
+use common::test_platform;
 use tessera_cuda_rocm_attention::{cuda_decode_source, rocm_decode_source};
 use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::{Asked, Platform};
+use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::FP8_FORM;
-use tessera_lower::{Compute, Device, Limits, Pins, Settings, Source, lower};
+use tessera_lower::{Compute, Device, Pins, Settings, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -30,23 +31,6 @@ struct Case {
     sink_mode: u8,
     rel_win: u64,
     fused_rel: bool,
-}
-
-fn test_platform(backend: &'static str, arch: &str, group_bytes: usize) -> Platform {
-    Platform::new(Asked {
-        backend,
-        arch: arch.into(),
-        name: arch.into(),
-        driver: String::new(),
-        limits: Limits {
-            group_bytes,
-            ..Limits::assumed()
-        },
-        units: if backend == "cuda" { 188 } else { 40 },
-        bandwidth: if backend == "cuda" { 1792e9 } else { 256e9 },
-        integrated: backend != "cuda",
-        memory: 64 << 30,
-    })
 }
 
 fn draw_f32(shape: Vec<usize>, rng: &mut Noise) -> Tensor {

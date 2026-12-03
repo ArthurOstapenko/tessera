@@ -264,7 +264,7 @@ fn check_sunk_for(
         return None;
     }
     let rows_n = m.rows.most();
-    let min_rows = decode_row_cap(&m, cuda, bf16_compute);
+    let min_rows = decode_row_cap(tree, &m, cuda, bf16_compute);
     if rows_n < min_rows {
         return Some(Err(format!("rows {rows_n} below {min_rows}")));
     }
