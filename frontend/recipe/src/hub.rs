@@ -525,6 +525,7 @@ pub(crate) fn wanted<'a>(names: &'a [String], folders: Option<&[String]>) -> Vec
             (None, None) => true,
             (None, Some(_)) => ends(name, &[".json"]),
             (Some((top, _)), Some(folders)) => folders.iter().any(|f| f == top),
+            (Some(("tokenizer-compat", "tokenizer.json")), None) => true,
             (Some(_), None) => false,
         };
         if keep {
@@ -791,6 +792,7 @@ pub(crate) fn exlr8_files<'a>(
     for name in names {
         let keep = match name.split_once('/') {
             None => KEEP.iter().any(|k| name.ends_with(k)),
+            Some(("tokenizer-compat", "tokenizer.json")) => true,
             Some(("dense", file)) => file.ends_with(".safetensors"),
             Some(("manifests", file)) => match &picked {
                 Some(want) => file.ends_with(".json") || file == want,

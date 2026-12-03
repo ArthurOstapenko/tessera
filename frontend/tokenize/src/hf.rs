@@ -17,11 +17,15 @@ impl Hf {
         Ok(Self(tokenizers::Tokenizer::from_file(path)?))
     }
 
-    /// Loads `tokenizer.json`, or builds BPE from `vocab.json` and `merges.txt`.
+    /// Loads `tokenizer.json`, `tokenizer-compat/tokenizer.json`, or `vocab.json` and `merges.txt`.
     pub fn open_dir(dir: &Path) -> Result<Self, Error> {
         let fast = dir.join("tokenizer.json");
         if fast.is_file() {
             return Self::open(&fast);
+        }
+        let compat = dir.join("tokenizer-compat").join("tokenizer.json");
+        if compat.is_file() {
+            return Self::open(&compat);
         }
         let vocab_path = dir.join("vocab.json");
         let merges_path = dir.join("merges.txt");

@@ -38,10 +38,19 @@ fn plain_repo() {
     let names = owned(&[
         "config.json",
         "model.safetensors",
+        "tokenizer-compat/tokenizer.json",
+        "tokenizer-compat/extra.json",
         "x.bin",
         "onnx/config.json",
     ]);
-    assert_eq!(wanted(&names, None), ["config.json", "model.safetensors"]);
+    assert_eq!(
+        wanted(&names, None),
+        [
+            "config.json",
+            "model.safetensors",
+            "tokenizer-compat/tokenizer.json",
+        ]
+    );
     let pt_only = owned(&["config.json", "model.pt", "README.md"]);
     assert_eq!(wanted(&pt_only, None), ["config.json", "model.pt"]);
     assert!(has_weights(&["config.json", "model.pt"]));
@@ -56,6 +65,8 @@ fn plain_repo() {
 fn exlr8_one_width() {
     let names = owned(&[
         "config.json",
+        "tokenizer-compat/tokenizer.json",
+        "tokenizer-compat/extra.json",
         "dense/exlr8-dense-000.safetensors",
         "dense/exlr8-extra-audio.safetensors",
         "dense/exlr8-extra-vision.safetensors",
@@ -78,7 +89,7 @@ fn exlr8_one_width() {
         "index-slices/tp4/k3/rank0.safetensors",
     ]);
     let at = |k| exlr8_files(&names, k, None, None).join(" ");
-    let head = "config.json dense/exlr8-dense-000.safetensors \
+    let head = "config.json tokenizer-compat/tokenizer.json dense/exlr8-dense-000.safetensors \
                 dense/exlr8-extra-audio.safetensors dense/exlr8-extra-vision.safetensors \
                 dense/exlr8-vocab.safetensors \
                 manifests/exlr8-manifest-bit309.json engram/exlr8-engram-L001.bin \
