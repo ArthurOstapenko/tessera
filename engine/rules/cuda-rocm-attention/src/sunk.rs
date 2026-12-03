@@ -93,7 +93,7 @@ impl SunkSpec {
                 2 * bf16_bk * self.m.width * 2 + q_bf16 + (BQ + bf16_bk) * 16 * 2 + bf16_bk * 4;
             let fp8_bk = cuda_bk(self.m.width, true);
             let fp8_q_sk = if self.m.width >= 256 {
-                0
+                1
             } else {
                 self.m.width / 32
             };
