@@ -6,7 +6,7 @@ use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
 };
 
 tessera_lower::knob_table! {
@@ -254,11 +254,17 @@ fn attn_load(k: &MetalAttn, _: usize) -> Option<Load> {
             threads: groups * THREADS,
             group: THREADS,
             trips: keys / (8 * s.splits) as f64,
+            // Keys stream without barriers, so loads hide the math.
+            trip: Ops {
+                loads: (2 * s.width.div_ceil(128)) as f64,
+                fresh: 1.0,
+                width: 4.0 * kv_eb,
+                ..Ops::default()
+            },
             reads: vec![(4 * s.rows * s.heads * s.width) as f64, kv_bytes],
             written: (4 * s.rows * s.heads * s.splits * (s.width + 2)) as f64,
             flight: 256.0,
             group_bytes: dec_smem(s.width, false) as f64,
-            ..Load::default()
         })
     }
 }
@@ -379,7 +385,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
     };
-    if !a.ragged || a.picked || a.sinks || a.mask != Mask::Causal {
+    if !a.ragged || a.picked || a.sinks || a.rel_bias || a.mask != Mask::Causal {
         return None;
     }
     if node.form.name() != "f32" {

@@ -1,18 +1,19 @@
 //! Metal shared-KV split-K multi-row decode attention with sinks.
 
 use crate::sunk_metal::{peel_rel, sunk_kept_params, sunk_kv_fmt};
-use tessera_attention::flash::sunk::sited;
+use tessera_attention::flash::sunk::{GUESS, sited};
 use tessera_attention::listed::Sizes;
 use tessera_graph::Order;
 use tessera_lower::Backend;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::module::Target;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
+use tessera_lower::{
+    Arg, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
+};
 
 tessera_lower::knob_table! {
     kernel "sunk_dec_metal";
     splits, knob 1..=32, unset;
-    target_groups = TARGET_GROUPS, knob 1..=256;
     min_keys = MIN_KEYS, knob 64..=4096;
     bq32, knob 0..=1, unset;
 }
@@ -24,18 +25,20 @@ const MIN_ROWS: usize = 1;
 const MAX_ROWS: usize = 32;
 const MIN_KEYS: usize = 256;
 const REDUCE_THREADS: usize = WIDTH;
-const TARGET_GROUPS: usize = 40;
+/// Keys one tile stages.
+const BK: usize = 32;
 const SOURCE: &str = concat!(
     include_str!("kv.metal"),
     include_str!("sunk_dec_metal.metal")
 );
-/// Low default guess so Metal prefers shared-KV decode over `listed_split`.
-const GUESS: f64 = 1.0e-13;
 
 #[derive(Clone, Copy, Debug)]
 struct Spec {
     sizes: Sizes,
     bq: usize,
+    q_step: usize,
+    /// Slots one block may visit, each in its own pass.
+    passes: usize,
     splits: usize,
     rel_mode: u32,
     kv_fmt: u32,
@@ -59,13 +62,9 @@ impl Spec {
         self.lists() / self.sizes.heads
     }
 
-    fn q_step(&self) -> usize {
-        q_step_for(self.bq, self.sizes.heads / self.sizes.kv_heads)
-    }
-
     fn q_blocks(&self) -> usize {
         let gqa = self.sizes.heads / self.sizes.kv_heads;
-        (self.rows() * gqa).div_ceil(self.q_step())
+        (self.rows() * gqa).div_ceil(self.q_step)
     }
 
     fn threads(&self) -> usize {
@@ -90,7 +89,14 @@ impl Spec {
 #[launch(
     name = "sunk_dec_metal",
     order = Order::PerConfig,
-    sizes = [self.0.sizes.len, self.0.sizes.keys.most(), self.0.splits, self.0.bq],
+    sizes = [
+        self.0.sizes.len,
+        self.0.sizes.keys.most(),
+        self.0.splits,
+        self.0.bq,
+        self.0.q_step,
+        self.0.passes,
+    ],
     work = self.0.sizes.len * self.0.sizes.keys.most(),
     guess = GUESS,
     needs = dec_needs(&self.0),
@@ -135,27 +141,54 @@ fn dec_needs(s: &Spec) -> Needs {
     }
 }
 
+/// One thread's share of a tile: staging, softmax, two products.
+fn tile_ops(s: &Spec) -> Ops {
+    // Four f32 or eight narrow elements per staging load.
+    let per_load = if s.kv_fmt == 0 { 4 } else { 8 };
+    let staged = (BK * WIDTH / s.threads()).div_ceil(per_load);
+    // Score steps load three 8x8 tiles, value steps nine.
+    let (score_steps, value_steps) = (WIDTH / 8, BK / 8);
+    let per_lane = 8.0 * 8.0 / 32.0;
+    let shared = per_lane * (3 * score_steps + 9 * value_steps) as f64;
+    let flops = 2.0 * 8.0 * per_lane * (2 * score_steps + 8 * value_steps) as f64;
+    // Each SIMD group: softmax of four rows, three special ops.
+    let rows = 4.0;
+    Ops {
+        float: 22.0 * rows,
+        special: 3.0 * rows,
+        loads: (2 * staged) as f64,
+        stores: (2 * staged) as f64,
+        fresh: 1.0,
+        width: per_load as f64 * s.sizes.k_form.element_bytes(),
+        shared,
+        bf16_flops: flops,
+        ..Ops::default()
+    }
+}
+
 fn dec_load(k: &SunkDecMetal, _: usize) -> Option<Load> {
     let s = &k.0;
     let sz = &s.sizes;
-    let keys = sz.keys.most() as f64;
+    let keys = sz.seen() as f64;
     let kv_eb = sz.k_form.element_bytes();
     let groups = sz.kv_heads * s.q_blocks() * s.splits;
-    let kv_bytes = 2.0 * kv_eb * keys * (sz.kv_heads * WIDTH * s.q_blocks()) as f64;
+    let blocks = (s.q_blocks() * s.passes) as f64;
+    let kv_bytes = 2.0 * kv_eb * keys * (sz.kv_heads * WIDTH) as f64 * blocks;
     let out_bytes = if s.splits == 1 {
         (4 * sz.len) as f64
     } else {
         (4 * s.lists() * s.splits * PART_STRIDE) as f64
     };
+    let tiles = (sz.seen().div_ceil(BK).div_ceil(s.splits)).max(1) as f64;
     Some(Load {
         threads: groups * s.threads(),
         group: s.threads(),
-        trips: (keys / (32 * s.splits) as f64).max(1.0),
+        trips: s.passes as f64 * tiles,
+        trip: tile_ops(s),
         reads: vec![(4 * sz.len) as f64, kv_bytes],
         written: out_bytes,
         flight: 256.0,
         group_bytes: s.smem() as f64,
-        ..Load::default()
     })
 }
 
@@ -187,7 +220,7 @@ fn dec_launches(k: &SunkDecMetal, step: &Step) -> Vec<Launch> {
         s.rel_mode as usize,
         s.splits,
         s.kv_fmt as usize,
-        s.q_step(),
+        s.q_step,
     ];
     args.extend(counts.into_iter().map(Arg::count));
     args.push(page_table);
@@ -249,7 +282,14 @@ fn reduce_load(k: &SunkDecReduce, _: usize) -> Option<Load> {
     Some(Load {
         threads: k.lists * REDUCE_THREADS,
         group: REDUCE_THREADS,
-        trips: k.splits as f64,
+        // Passes for the peak, the sum, then the output.
+        trips: (3 * k.splits) as f64,
+        trip: Ops {
+            float: 3.0,
+            special: 1.0,
+            loads: 2.0,
+            ..Ops::default()
+        },
         reads: vec![(4 * k.lists * k.splits * PART_STRIDE) as f64],
         written: (4 * k.lists * WIDTH) as f64,
         flight: 128.0,
@@ -324,36 +364,56 @@ pub(crate) fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         None if q_tot <= 16 || (sizes.seqs > 1 && rows > 8 && rows <= 16 && 4 * gqa <= 16) => 16,
         None => 32,
     };
-    let q_step = q_step_for(bq, gqa);
-    let base_groups = sizes.kv_heads * q_tot.div_ceil(q_step);
-    let target_groups = tune.target_groups();
-    let splits = if let Some(s) = tune.splits() {
-        s.clamp(1, (sizes.keys.most() / 32).clamp(1, 32))
-    } else {
-        let cap = (sizes.keys.most() / 64).clamp(1, 8);
-        target_groups.div_ceil(base_groups).clamp(1, cap)
-    };
-    let spec = Spec {
-        sizes,
-        bq,
-        splits,
-        rel_mode,
-        kv_fmt,
+    // Blocks share one slot's keys. Other slots take extra passes.
+    let shared = q_step_for(bq, gqa);
+    let slot_rows = 1 << (rows / sunk.1).max(1).ilog2();
+    let mut steps = vec![shared];
+    if gqa <= bq && slot_rows * gqa < shared {
+        steps.push(slot_rows * gqa);
+    }
+    // Each split keeps a tile. The cost model picks one.
+    let tiles = sizes.seen().div_ceil(BK);
+    let counts: Vec<usize> = match tune.splits() {
+        Some(s) => vec![s.clamp(1, tiles)],
+        None => (0..usize::BITS)
+            .map(|i| 1 << i)
+            .take_while(|s| *s <= tiles)
+            .collect(),
     };
     let dec_reads = [q, k, v, slots, pos, sinks, rel_a, rel_b];
-    if splits == 1 {
-        Some(vec![Draft::new(SunkDecMetal(spec), dec_reads, sizes.len)])
-    } else {
-        let parts_len = lists * splits * PART_STRIDE;
-        let reduce = SunkDecReduce {
-            lists,
-            heads: sizes.heads,
-            splits,
-            sink_mode: sizes.sink_mode,
-        };
-        Some(vec![
-            Draft::new(SunkDecMetal(spec), dec_reads, parts_len),
-            Draft::new(reduce, [Read::Draft(0), sinks], sizes.len),
-        ])
+    let mut drafts = Vec::new();
+    let mut choice = 0;
+    for q_step in steps {
+        let block_rows = (q_step / gqa).clamp(1, rows);
+        let passes = (block_rows * sunk.1).div_ceil(rows).clamp(1, block_rows);
+        for &splits in &counts {
+            let spec = Spec {
+                sizes,
+                bq,
+                q_step,
+                passes,
+                splits,
+                rel_mode,
+                kv_fmt,
+            };
+            if splits == 1 {
+                let whole = Draft::new(SunkDecMetal(spec), dec_reads, sizes.len);
+                drafts.push(whole.choice(choice));
+            } else {
+                let parts_len = lists * splits * PART_STRIDE;
+                let reduce = SunkDecReduce {
+                    lists,
+                    heads: sizes.heads,
+                    splits,
+                    sink_mode: sizes.sink_mode,
+                };
+                let dec = Draft::new(SunkDecMetal(spec), dec_reads, parts_len);
+                drafts.push(dec.choice(choice));
+                let fold = Draft::new(reduce, [Read::Draft(0), sinks], sizes.len);
+                drafts.push(fold.choice(choice));
+            }
+            choice += 1;
+        }
     }
+    Some(drafts)
 }

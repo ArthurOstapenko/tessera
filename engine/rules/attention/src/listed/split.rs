@@ -2,7 +2,7 @@
 
 use super::*;
 use tessera_lower::form::F32_FORM;
-use tessera_lower::{Backend, GUESS};
+use tessera_lower::{Backend, GUESS, Load, Ops};
 
 /// The split is tuned for Metal's many small cores.
 const LACKS: &[Backend] = Backend::Metal.others();
@@ -41,6 +41,37 @@ pub(super) fn lacks(splits: u32) -> &'static [Backend] {
         1 => &[],
         _ => LACKS,
     }
+}
+
+/// Split lists: one key per SIMD group per trip.
+pub(super) fn load(k: &ListedAttend, _: usize) -> Option<Load> {
+    let (s, warps, splits, lanes) = (&k.0, k.1 as usize, k.2 as usize, k.3);
+    if splits == 1 {
+        return None;
+    }
+    let group = warps * lanes;
+    let quads = s.width.div_ceil(lanes * WIDE as usize) as f64;
+    let (keys, eb) = (s.seen() as f64, s.k_form.element_bytes());
+    // At worst, every row reads its own slot.
+    let slots = (s.lists() / s.heads).min(s.seqs.max(1)) as f64;
+    let kv = 2.0 * eb * keys * (slots * (s.kv_heads * s.width) as f64);
+    let rel = if s.rel_win > 0 { 1.0 } else { 0.0 };
+    Some(Load {
+        threads: s.lists() * splits * group,
+        group,
+        trips: (keys / (warps * splits) as f64).max(1.0),
+        // Keys stream without barriers, so loads hide the math.
+        trip: Ops {
+            loads: 2.0 * quads + rel,
+            fresh: 1.0,
+            width: WIDE as f64 * eb,
+            ..Ops::default()
+        },
+        reads: vec![(4 * s.len) as f64, kv],
+        written: (4 * s.lists() * splits * (s.width + 2)) as f64,
+        flight: WIDE as f64 * eb * quads,
+        ..Load::default()
+    })
 }
 
 /// Loads four elements from device or pinned host memory.
@@ -175,8 +206,30 @@ fn listed_merge(
     guess = GUESS,
     accepts = merge_accepts,
     launches = merge_launches,
+    load = merge_load,
 )]
 pub(crate) struct ListedMerge(pub Sizes, pub u32);
+
+/// Three passes over a list's parts per output.
+fn merge_load(k: &ListedMerge, _: usize) -> Option<Load> {
+    let (s, splits) = (&k.0, k.1 as usize);
+    let parts = (4 * s.lists() * splits * (s.width + 2)) as f64;
+    Some(Load {
+        threads: s.len,
+        group: 256.min(s.len),
+        trips: (3 * splits) as f64,
+        trip: Ops {
+            float: 3.0,
+            special: 1.0,
+            loads: 2.0,
+            ..Ops::default()
+        },
+        reads: vec![parts],
+        written: (4 * s.len) as f64,
+        flight: 8.0,
+        ..Load::default()
+    })
+}
 
 fn merge_accepts(k: &ListedMerge, input: usize, form: &dyn Stored) -> bool {
     match input {

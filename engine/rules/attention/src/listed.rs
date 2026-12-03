@@ -656,6 +656,7 @@ impl Sizes {
     emits = attend_emits,
     source = attend_source,
     launches = attend_launches,
+    load = split::load,
     shape = Shape::grid((self.0.lists() * self.2 as usize, 1), self.1 as usize * self.3),
 )]
 /// Sizes, SIMD groups, splits, lanes per SIMD group.
