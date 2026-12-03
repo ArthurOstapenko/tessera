@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.5.2](https://github.com/kindlingai/tessera/compare/v0.5.1...v0.5.2) (2026-12-03)
+
+
+### Features
+
+* **command:** draw results as Tern views ([#1685](https://github.com/kindlingai/tessera/issues/1685)) ([5bda462](https://github.com/kindlingai/tessera/commit/5bda462f525da11378b3dd97c1c7a55f644f9c6a))
+* **command:** draw tesserax output as Tern views ([#1680](https://github.com/kindlingai/tessera/issues/1680)) ([dc34de2](https://github.com/kindlingai/tessera/commit/dc34de22c521eca330af75e47cd9e5cabced41dc))
+* **command:** log one stderr line for each served request ([#1693](https://github.com/kindlingai/tessera/issues/1693)) ([55127a6](https://github.com/kindlingai/tessera/commit/55127a650b07ae80f32925181b9e2ee16c560d2e))
+* **recipe:** run kindlingai/recipes recipes with --recipe kindling:&lt;model&gt; ([#1775](https://github.com/kindlingai/tessera/issues/1775)) ([520253c](https://github.com/kindlingai/tessera/commit/520253c92628dfafadb232af9ed038bd13f52e03))
+* **tern:** chat view for tesserax task chat ([#1690](https://github.com/kindlingai/tessera/issues/1690)) ([04718b3](https://github.com/kindlingai/tessera/commit/04718b3ac343909a4785daf65b43b26bc7c0440c))
+* **tern:** serve page with a live request feed ([#1692](https://github.com/kindlingai/tessera/issues/1692)) ([a04385f](https://github.com/kindlingai/tessera/commit/a04385f5cccd809b5b068f2a2783d6b4689b08b0))
+* **tern:** status reports, chat parts, safe model markdown, warnings in the step card ([#1706](https://github.com/kindlingai/tessera/issues/1706)) ([43f767f](https://github.com/kindlingai/tessera/commit/43f767fa25369725f78573f6af8ea9c1f7d888ba))
+
+
+### Bug Fixes
+
+* **serve:** keep Inkling thinking off when tools are offered ([#1778](https://github.com/kindlingai/tessera/issues/1778)) ([368cf60](https://github.com/kindlingai/tessera/commit/368cf608d5ca5c9926e25ba607ee06929b1f8091))
+* **tasks:** size vision and audio towers in their worker threads ([#1781](https://github.com/kindlingai/tessera/issues/1781)) ([dceb92d](https://github.com/kindlingai/tessera/commit/dceb92d4c66da14e18f076949e4b802ca9b2c585))
+
+
+### Performance
+
+* **attention:** optimize CUDA conv span and single-row BF16 kernels ([#1674](https://github.com/kindlingai/tessera/issues/1674)) ([b42fd81](https://github.com/kindlingai/tessera/commit/b42fd81ac508e8bb3467edd2024d2bcd0d53b1ac))
+* **cuda-kernels:** add BF16-native and mixed-dtype paths to norm_gate_cuda ([#1661](https://github.com/kindlingai/tessera/issues/1661)) ([c1082a1](https://github.com/kindlingai/tessera/commit/c1082a1942409dfaf01e1b0180db8ab73d3aa948))
+* **cuda-linear:** add fused shared-expert ReLU^2 K4 trellis kernels ([#1786](https://github.com/kindlingai/tessera/issues/1786)) ([7da17b7](https://github.com/kindlingai/tessera/commit/7da17b78175e93d7cb862ce5108aed19cc38e03e))
+* **cuda-rocm-attention:** keep one row per slot on CUDA decode past 4096 keys ([#1719](https://github.com/kindlingai/tessera/issues/1719)) ([56d50ea](https://github.com/kindlingai/tessera/commit/56d50ea01fdc3e198b313beaa136438ce4cfe203))
+* **cuda-trellis:** optimize MoE prefill fc1/down MMA, L2 reuse, and swizzle ([#1653](https://github.com/kindlingai/tessera/issues/1653)) ([f1846e7](https://github.com/kindlingai/tessera/commit/f1846e7a942fbbd66aeb67e050be0ba3c2d8e847))
+* **device-linear:** use byte-selector MMA and streaming prep for MXFP8 matmul ([#1785](https://github.com/kindlingai/tessera/issues/1785)) ([7e9a421](https://github.com/kindlingai/tessera/commit/7e9a421c887cef07c18598128d0eb4a27765f3f0))
+* **device-linear:** use cp.async zero-fill and L2::128B prefetch in MX8 GEMM ([#1654](https://github.com/kindlingai/tessera/issues/1654)) ([49cb4f0](https://github.com/kindlingai/tessera/commit/49cb4f03ed8b45b22c8dd76835d99a9f59e15c7f))
+* **intel:** add Xe2 XMX DPAS matmul, SIMD16 GEMV, DeltaNet, Conv1d, and FlashAttention-2 ([#1623](https://github.com/kindlingai/tessera/issues/1623)) ([f24b11f](https://github.com/kindlingai/tessera/commit/f24b11f8ca2b63ba01f5a5c427c95f54f5b5e8bf))
+* **lower,engine:** overlap commit lanes and queue safe commit graphs ([#1659](https://github.com/kindlingai/tessera/issues/1659)) ([8a22c48](https://github.com/kindlingai/tessera/commit/8a22c485bac5e782f6acce8c0d941336128b55a1))
+
 ## [0.5.1](https://github.com/kindlingai/tessera/compare/v0.5.0...v0.5.1) (2026-12-03)
 
 
