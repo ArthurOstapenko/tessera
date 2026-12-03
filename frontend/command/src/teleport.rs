@@ -2,9 +2,11 @@
 
 use crate::source::Stop;
 use crate::version;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tessera_tasks::task::Shown;
 
 const SSH: [&str; 4] = ["-o", "ConnectTimeout=15", "-o", "BatchMode=yes"];
 const ROOT: &str = "$HOME/.cache/tessera/bin";
@@ -179,15 +181,27 @@ fn place(host: &str, build: &Build, dest: &str, want: &str) -> Result<&'static s
     Ok("copied")
 }
 
+/// One installed host.
+struct Sent {
+    platform: &'static str,
+    state: &'static str,
+    dest: String,
+    version: String,
+}
+
 /// Installs one probed host and checks its `--version` line.
-fn send(name: &str, host: &Host, build: &Build, want: &str) -> Result<String, String> {
+fn send(name: &str, host: &Host, build: &Build, want: &str) -> Result<Sent, String> {
     let state = place(name, build, &host.dest, want)?;
     let line = shell(name, &format!("{} --version", quote(&host.dest)))?;
     if version::COMMIT.is_some_and(|c| !line.contains(c)) {
         return Err(format!("{name}: commit differs: {line}"));
     }
-    let (platform, dest) = (host.platform, &host.dest);
-    Ok(format!("{name}  {platform}  {state}  {dest}  {line}"))
+    Ok(Sent {
+        platform: host.platform,
+        state,
+        dest: host.dest.clone(),
+        version: line,
+    })
 }
 
 fn each<I: Sync, T: Send>(items: &[I], f: impl Fn(&I) -> T + Sync) -> Vec<T> {
@@ -214,13 +228,33 @@ pub fn run(rest: &[String]) -> Result<(), Stop> {
         let (build, want) = builds[host.asset].as_ref().map_err(String::clone)?;
         send(name, host, build, want)
     });
+    let mut rows: Vec<Value> = Vec::new();
     let mut failed = 0;
-    for line in lines {
+    for (name, line) in args.hosts.iter().zip(lines.iter()) {
         match line {
-            Ok(text) => println!("{text}"),
+            Ok(sent) => {
+                rows.push(json!({
+                    "host": name,
+                    "platform": sent.platform,
+                    "state": sent.state,
+                    "path": sent.dest,
+                    "version": sent.version,
+                }));
+            }
             Err(e) => {
                 failed += 1;
-                println!("error {e}");
+                rows.push(json!({"host": name, "error": e}));
+            }
+        }
+    }
+    if !crate::task::terminal().show(Shown::Hosts(&rows)) {
+        for (name, line) in args.hosts.iter().zip(lines.iter()) {
+            match line {
+                Ok(sent) => println!(
+                    "{}  {}  {}  {}  {}",
+                    name, sent.platform, sent.state, sent.dest, sent.version
+                ),
+                Err(e) => println!("error {e}"),
             }
         }
     }

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use tessera_engine::check::{self, CheckConfig, CheckReport, KernelResult};
 use tessera_recipe::Files;
+use tessera_tasks::task::Shown;
 
 struct Args {
     file: Option<PathBuf>,
@@ -159,6 +160,9 @@ pub(crate) fn report_json(report: &CheckReport) -> Value {
 fn emit(report: &CheckReport, as_json: bool) {
     if as_json {
         println!("{}", report_json(report));
+        return;
+    }
+    if crate::task::terminal().show(Shown::Kernels(&report_json(report))) {
         return;
     }
     let nvrtc = report.nvrtc.as_deref().unwrap_or("none");

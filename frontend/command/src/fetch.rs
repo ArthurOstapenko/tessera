@@ -1,8 +1,9 @@
 //! `fetch`: download a recipe and its weights.
 
 use crate::source::{Source, Stop};
+use std::path::PathBuf;
 use tessera_tasks::Error;
-use tessera_tasks::task::{Run, Sink, Task};
+use tessera_tasks::task::{Run, Shown, Sink, Task};
 
 /// Download a model and print where it is.
 #[derive(Task)]
@@ -11,28 +12,30 @@ pub struct Fetch {}
 
 impl Run<Source> for Fetch {
     fn run(self, source: Source, sink: &mut dyn Sink) -> Result<(), Error> {
-        let mut line = |key: &str, dir: &std::path::Path| {
-            sink.text(&format!("{key} {}\n", dir.display()));
-        };
+        let mut paths: Vec<(String, PathBuf)> = Vec::new();
         if let Some(recipe) = &source.recipe {
-            line("recipe", &recipe.dir);
+            paths.push(("recipe".into(), recipe.dir.clone()));
             let (cache, token) = (source.cache.as_deref(), source.token.as_deref());
             let progress = &source.progress;
             let weights = match source.override_weights() {
                 Some(dir) => dir,
                 None => recipe.weights(cache, token, progress)?,
             };
-            line("weights", &weights);
+            paths.push(("weights".into(), weights));
             for (flag, dir) in recipe.extras(cache, token, progress)? {
-                line(flag.trim_start_matches('-'), &dir);
+                paths.push((flag.trim_start_matches('-').into(), dir));
             }
-            return Ok(());
+        } else if let Some(dir) = &source.fetched {
+            paths.push(("weights".into(), dir.clone()));
+        } else {
+            return Err(Stop::Usage.into());
         }
-        if let Some(dir) = &source.fetched {
-            line("weights", dir);
-            return Ok(());
+        if !sink.show(Shown::Paths(&paths)) {
+            for (key, dir) in &paths {
+                sink.text(&format!("{key} {}\n", dir.display()));
+            }
         }
-        Err(Stop::Usage.into())
+        Ok(())
     }
 }
 

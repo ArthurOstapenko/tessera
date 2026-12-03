@@ -24,6 +24,8 @@ pub(crate) enum Block {
         command: String,
         answer: Option<bool>,
     },
+    /// A result with its own view.
+    Shown(Node<Msg>),
 }
 
 /// A block and its last built node.
@@ -57,6 +59,11 @@ impl State {
         let entry = self.entries.last_mut()?;
         entry.built = None;
         Some(&mut entry.block)
+    }
+
+    /// Pushes a `Shown` result.
+    pub(crate) fn show(&mut self, node: Node<Msg>, now: Duration) {
+        self.push(Block::Shown(node), now);
     }
 
     /// Pushes `block`, settling a `Steps` group before it.

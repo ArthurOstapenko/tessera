@@ -32,6 +32,7 @@ use source::{Stop, split};
 use std::process::ExitCode;
 use tessera_serve::ranks::FLAGS as RANKS;
 use tessera_serve::start::flags;
+use tessera_tasks::task::Shown;
 
 const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit>>] [--model <dir | hf:<owner>/<name>[@<revision>]>] <verb>
   [--yes] [--max-tokens <n>] <prompt>...
@@ -75,7 +76,9 @@ fn views(given: &[String]) -> bool {
 
 fn run(given: &[String]) -> Result<(), Stop> {
     if given.is_empty() {
-        print!("{HELP}");
+        if !task::terminal().show(Shown::Markdown(HELP)) {
+            print!("{HELP}");
+        }
         return Ok(());
     }
     if given == ["--version"] {
@@ -127,9 +130,12 @@ fn finish(result: Result<(), Stop>) -> u8 {
             2
         }
         Err(Stop::Failed(e)) => {
-            eprintln!("tesserax: {e}");
-            if let Some(no_gpu) = tessera_frontend_settings::no_gpu() {
-                eprintln!("tesserax: {no_gpu}");
+            let no_gpu = tessera_frontend_settings::no_gpu();
+            if !task::terminal().show(Shown::Failed(&e, no_gpu.as_deref())) {
+                eprintln!("tesserax: {e}");
+                if let Some(no_gpu) = no_gpu {
+                    eprintln!("tesserax: {no_gpu}");
+                }
             }
             1
         }

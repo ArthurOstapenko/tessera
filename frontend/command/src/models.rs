@@ -5,6 +5,7 @@ use std::fmt::Write;
 use std::path::Path;
 use tessera_frontend_settings::HUB;
 use tessera_recipe::{Catalog, Recipe};
+use tessera_tasks::task::Shown;
 
 /// The README heading whose section `--readme` rewrites.
 const HEADING: &str = "## Supported Models";
@@ -16,7 +17,10 @@ const OTHER: [(&str, &str); 1] = [("spacy", "a spaCy pipeline folder, for `task 
 pub fn run(args: &[String]) -> Result<(), Stop> {
     match args {
         [] => {
-            print!("{}", table(&[]));
+            let table = table(&[]);
+            if !crate::task::terminal().show(Shown::Markdown(&table)) {
+                print!("{table}");
+            }
             Ok(())
         }
         [flag, path] if flag == "--readme" => readme(Path::new(path)),

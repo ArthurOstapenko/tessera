@@ -1,6 +1,9 @@
 //! Tern views for the `tesserax` command.
 
 mod blocks;
+mod shown;
+#[cfg(test)]
+mod shown_test;
 mod state;
 #[cfg(test)]
 mod state_test;
@@ -11,6 +14,7 @@ mod ui;
 
 pub use ui::{Ended, connect, leave};
 
+use shown::view;
 use state::State;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -114,5 +118,16 @@ impl Sink for Tern {
 
     fn progress(&self) -> Progress {
         Progress::new(self.0.clone())
+    }
+
+    fn show(&mut self, shown: tessera_tasks::task::Shown<'_>) -> bool {
+        let node: tern_sdk::Node<Msg> = view(&shown);
+        self.0.change(|s, now| {
+            if s.closed || s.dead {
+                return false;
+            }
+            s.show(node, now);
+            true
+        })
     }
 }

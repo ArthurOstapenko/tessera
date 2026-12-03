@@ -11,6 +11,7 @@ use tessera_engine::progress::{Event, Report, State};
 use tessera_engine::sizer;
 use tessera_recipe::Files;
 use tessera_serve::Model;
+use tessera_tasks::task::Shown;
 
 pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
     let boot = rest.iter().any(|a| a == "--boot");
@@ -63,7 +64,9 @@ pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
             &mut out,
         )?;
     }
-    println!("{out}");
+    if !crate::task::terminal().show(Shown::Size(&out)) {
+        println!("{out}");
+    }
     Ok(())
 }
 

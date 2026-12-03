@@ -107,6 +107,26 @@ pub trait Sink {
     fn confirm(&mut self, _command: &str) -> Option<bool> {
         None
     }
+    /// Draws a result. `false` leaves it to the caller.
+    fn show(&mut self, _shown: Shown<'_>) -> bool {
+        false
+    }
+}
+
+/// A result that has its own view.
+pub enum Shown<'a> {
+    /// The `size` JSON.
+    Size(&'a Value),
+    /// The `check-kernels` JSON.
+    Kernels(&'a Value),
+    /// Markdown text.
+    Markdown(&'a str),
+    /// One object for each `teleport` host.
+    Hosts(&'a [Value]),
+    /// Named paths, one a line: `fetch`.
+    Paths(&'a [(String, PathBuf)]),
+    /// A failure, and a hint.
+    Failed(&'a str, Option<&'a str>),
 }
 
 /// Output kept for a return value or a tool result.

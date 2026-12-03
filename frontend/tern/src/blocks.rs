@@ -17,6 +17,7 @@ pub(crate) fn view(block: &Block, now: Duration) -> Node<Msg> {
         Block::File { path, blob } => file_view(path, blob.as_ref()).into(),
         Block::Note(text) => note_view(text).into(),
         Block::Ask { command, answer } => ask_view(command, *answer),
+        Block::Shown(node) => node.clone(),
     }
 }
 
