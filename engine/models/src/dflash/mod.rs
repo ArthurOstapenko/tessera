@@ -405,7 +405,7 @@ impl SelectorWeights {
     }
 }
 
-/// Weights for the DSpine adjacent causal injection bridge.
+/// Weights for the KFly adjacent causal injection bridge.
 struct BridgeWeights {
     codebook: Tensor,
     gate: Linear,

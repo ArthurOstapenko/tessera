@@ -52,7 +52,7 @@ fn dflash2_cfg(spec: &TargetSpec, ctx: u64) -> dflash::Config {
     cfg
 }
 
-fn dspine_cfg(spec: &TargetSpec, ctx: u64) -> dflash::Config {
+fn kfly_cfg(spec: &TargetSpec, ctx: u64) -> dflash::Config {
     let mut cfg = dflash::Config::toy(spec, 4, 0, 1, ctx);
     cfg.stack.layers = 2;
     cfg.causal = true;
@@ -242,7 +242,7 @@ fn dflash2_selector() {
 }
 
 #[test]
-fn dspine_bridge() {
+fn kfly_bridge() {
     let mut t_cfg = Config::toy(1, 24);
     t_cfg.stack.taps = vec![1, 2];
     let t_graph = stepper::<Norm, Swiglu>(&t_cfg);
@@ -253,7 +253,11 @@ fn dspine_bridge() {
         t_cfg.stack.layers,
         t_cfg.tied,
     );
-    let d_graph = dflash::stepper::<Norm>(&dspine_cfg(&spec, 24));
+    let o = tessera_models::keys::Offered::parse("c", r#"{"block_size":4,"hidden_size":16,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,"num_hidden_layers":2,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"draft_block_causal":true,"mask_token_id":0,"target_layer_ids":[0,1]},"kfly_config":{"transfer_rank":16,"message_size":8,"top_k":4}}"#).unwrap();
+    let mut k = tessera_models::keys::Keys::new(std::slice::from_ref(&o));
+    let kcfg = dflash::Config::read(&mut k, &spec, 1, 24);
+    assert_eq!(kcfg.bridge, kfly_cfg(&spec, 24).bridge);
+    let d_graph = dflash::stepper::<Norm>(&kfly_cfg(&spec, 24));
     let d_weights = weights(&d_graph, &mut Noise(53));
     let stats = verify_pair(&t_graph, &t_weights, &d_graph, &d_weights, 8, true);
     assert!(stats.emitted == 8 && stats.steps > 0);
@@ -407,7 +411,7 @@ fn tp_drafter_matches_one() {
     verify_local_topk(&d2_g, 71, 4, true);
     verify_tp_pair(&t_graph, 61, &d2_g, 71, false, true);
 
-    let d3_g = dflash::stepper::<Norm>(&dspine_cfg(&spec, 24));
+    let d3_g = dflash::stepper::<Norm>(&kfly_cfg(&spec, 24));
     verify_tp_pair(&t_graph, 61, &d3_g, 73, true, false);
 
     let d4_g = dflash::stepper::<Norm>(&dspark_cfg(&spec, 24));

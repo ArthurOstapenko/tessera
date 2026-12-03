@@ -33,7 +33,7 @@ pub struct TieredHeadConfig {
     pub lo_dim: u64,
 }
 
-/// Adjacent causal injection bridge dimensions for DSpine drafters.
+/// Adjacent causal injection bridge dimensions for KFly drafters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BridgeConfig {
     pub code_size: u64,
@@ -88,11 +88,11 @@ impl TieredHeadConfig {
 impl BridgeConfig {
     fn read(k: &mut Keys, eps: f32) -> Option<Self> {
         let [code_size, rank] = (k.group(BRIDGE, ["code_size", "rank"]))
-            .or_else(|| k.group("dspine_config", ["transfer_rank", "message_size"]))?;
+            .or_else(|| k.group("kfly_config", ["transfer_rank", "message_size"]))?;
         let top_k = k.or(
             &[
                 "dflash_config.selected_prefix_last_write_refine.head_topk",
-                "dspine_config.top_k",
+                "kfly_config.top_k",
             ],
             16u64,
         );
@@ -205,7 +205,7 @@ pub struct Config {
     pub conv: Option<ConvConfig>,
     /// Optional candidate path selector over top-k logits (DFlash2).
     pub selector: Option<SelectorConfig>,
-    /// Optional adjacent causal injection bridge (DSpine).
+    /// Optional adjacent causal injection bridge (KFly).
     pub bridge: Option<BridgeConfig>,
     /// Optional sequential Markov and confidence heads (DSpark).
     pub markov: Option<MarkovConfig>,

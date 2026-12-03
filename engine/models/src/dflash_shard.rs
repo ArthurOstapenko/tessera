@@ -1,4 +1,4 @@
-//! Tensor-parallel sharding for DFlash, DFlash2 and DSpine drafters.
+//! Tensor-parallel sharding for DFlash, DFlash2 and KFly drafters.
 
 use tessera_graph::{
     DType, DimExpr, Graph, Node, NodeId, Numerics, Op, Parts, PathSeg, Placement, Row as GraphRow,
@@ -330,7 +330,7 @@ fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
     true
 }
 
-/// Shards a DFlash/DFlash2/DSpine graph across ranks in `parts`.
+/// Shards a DFlash/DFlash2/KFly graph across ranks in `parts`.
 pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, VerifyError> {
     let mut sharded = shard_mode(g, parts, shares, false)?;
     let out = &mut sharded.graph;

@@ -307,7 +307,7 @@ fn taps_before_final_layer() {
 }
 
 #[test]
-fn batch_dflash2_and_dspine() {
+fn batch_dflash2_and_kfly() {
     let mut cfg = Config::toy(2, 32);
     cfg.stack.taps = vec![1, 2];
     let spec = target_spec(
@@ -349,11 +349,7 @@ fn batch_dflash2_and_dspine() {
         confidence: Some(true),
     });
 
-    for (label, d_cfg, seed) in [
-        ("dflash2", d2, 163),
-        ("dspine", d3, 167),
-        ("dspark", d4, 173),
-    ] {
+    for (label, d_cfg, seed) in [("dflash2", d2, 163), ("kfly", d3, 167), ("dspark", d4, 173)] {
         let d_graph = dflash::stepper::<Norm>(&d_cfg);
         let dw = weights(&d_graph, &mut Noise(seed));
         for settings in runs() {

@@ -3,6 +3,7 @@
 use crate::names::Rule;
 use crate::repack::{self, Repack};
 use crate::{Bundle, Overrides, Stream, Weights, load_tapped, offer};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::Path;
@@ -327,64 +328,42 @@ fn target_spec(dir: &Path, overrides: &Overrides) -> Result<TargetSpec> {
     })
 }
 
-/// Weight-name rules for DFlash2 convolutions and candidate selector.
+/// Weight-name rules for DFlash2, KFly, and DSpark extra modules.
 pub(crate) fn extra_rules(config: &Config, slices: &[Slice]) -> Vec<Rule> {
-    let prefix = match slices.iter().any(|s| s.name.starts_with("model.")) {
-        true => "model.",
-        false => "",
-    };
+    let prefix = ["", "model."][usize::from(slices.iter().any(|s| s.name.starts_with("model.")))];
     let mut rules = Vec::new();
-    if config.conv.is_some() {
-        for kind in ["attention_conv", "mlp_conv"] {
-            for leaf in ["base_kernel", "kernel_projection"] {
-                rules.push((
-                    format!("layers.*.{kind}.{leaf}"),
-                    format!("{prefix}layers.*.{kind}.{leaf}"),
-                ));
-            }
+    let mut same = |stem: &str, leaves: &[&str]| {
+        for leaf in leaves {
+            let k = format!("{stem}.{leaf}");
+            rules.push((k.clone(), format!("{prefix}{k}")));
         }
+    };
+    if config.conv.is_some() {
+        same(
+            "layers.*.attention_conv",
+            &["base_kernel", "kernel_projection"],
+        );
+        same("layers.*.mlp_conv", &["base_kernel", "kernel_projection"]);
     }
     if let Some(sel) = config.selector {
-        rules.push((
-            "candidate_selector.hidden_projection".into(),
-            format!("{prefix}candidate_selector.hidden_projection"),
-        ));
-        if sel.svd_rank.is_some() {
-            for leaf in ["pred_u", "pred_v", "succ_u", "succ_v"] {
-                rules.push((
-                    format!("candidate_selector.{leaf}"),
-                    format!("{prefix}candidate_selector.{leaf}"),
-                ));
-            }
-        } else {
-            for leaf in ["predecessor_codebook", "successor_codebook"] {
-                rules.push((
-                    format!("candidate_selector.{leaf}"),
-                    format!("{prefix}candidate_selector.{leaf}"),
-                ));
-            }
-        }
+        let svd = &["hidden_projection", "pred_u", "pred_v", "succ_u", "succ_v"][..];
+        let raw = &[
+            "hidden_projection",
+            "predecessor_codebook",
+            "successor_codebook",
+        ][..];
+        same(
+            "candidate_selector",
+            if sel.svd_rank.is_some() { svd } else { raw },
+        );
     }
     if config.tiered_head.is_some() {
-        for leaf in ["proj", "hi", "lo"] {
-            rules.push((
-                format!("tiered_head.{leaf}"),
-                format!("{prefix}tiered_head.{leaf}"),
-            ));
-        }
+        same("tiered_head", &["proj", "hi", "lo"]);
     }
     if let Some(mk) = config.markov {
-        for leaf in ["markov_w1", "markov_w2"] {
-            rules.push((
-                format!("markov_head.{leaf}"),
-                format!("{prefix}markov_head.{leaf}"),
-            ));
-        }
+        same("markov_head", &["markov_w1", "markov_w2"]);
         if mk.confidence.is_some() {
-            rules.push((
-                "confidence_head.proj".into(),
-                format!("{prefix}confidence_head.proj"),
-            ));
+            same("confidence_head", &["proj"]);
             rules.push((
                 "confidence_head.bias".into(),
                 format!("{prefix}confidence_head.proj.bias"),
@@ -392,51 +371,44 @@ pub(crate) fn extra_rules(config: &Config, slices: &[Slice]) -> Vec<Rule> {
         }
     }
     if config.bridge.is_some() {
-        let tencent = slices
+        let p = slices
             .iter()
             .any(|s| s.name.contains("selected_prefix_bridge."));
-        if tencent {
-            let b = format!("{prefix}selected_prefix_bridge");
-            rules.push(("bridge.codebook".into(), format!("{b}.codebook")));
-            rules.push(("bridge.gate".into(), format!("{b}.gate")));
-            rules.push(("bridge.gate_bias".into(), format!("{b}.gate.bias")));
-            rules.push(("bridge.pred_gate".into(), format!("{b}.predecessor_gate")));
-            rules.push(("bridge.prev".into(), format!("{b}.prev")));
-            let last = config.stack.layers.saturating_sub(1);
-            for i in 0..last {
-                rules.push((
-                    format!("layers.{i}.bridge_read"),
-                    format!("{b}.early_read_weights.{i}"),
-                ));
-            }
-            rules.push((
-                format!("layers.{last}.bridge_read"),
-                format!("{b}.read_weight"),
-            ));
-            rules.push((
-                "layers.*.bridge_write".into(),
-                format!("{b}.feature_write_weights.*"),
-            ));
+        let root = format!(
+            "{prefix}{}",
+            ["", "selected_prefix_bridge."][usize::from(p)]
+        );
+        let pairs: &[(&str, &str)] = if p {
+            &[
+                ("bridge.codebook", "codebook"),
+                ("bridge.gate", "gate"),
+                ("bridge.gate_bias", "gate.bias"),
+                ("bridge.pred_gate", "predecessor_gate"),
+                ("bridge.prev", "prev"),
+                ("layers.*.bridge_write", "feature_write_weights.*"),
+            ]
         } else {
-            rules.push(("bridge.codebook".into(), format!("{prefix}transfer_codes")));
-            rules.push((
-                "bridge.gate".into(),
-                format!("{prefix}injection.receiver_gate"),
-            ));
-            rules.push(("bridge.gate_bias".into(), format!("{prefix}injection.bias")));
-            rules.push((
-                "bridge.pred_gate".into(),
-                format!("{prefix}injection.predecessor_gate"),
-            ));
-            rules.push(("bridge.prev".into(), format!("{prefix}injection.message")));
-            rules.push((
-                "layers.*.bridge_read".into(),
-                format!("{prefix}injection.readouts.*"),
-            ));
-            rules.push((
-                "layers.*.bridge_write".into(),
-                format!("{prefix}injection.writes.*"),
-            ));
+            &[
+                ("bridge.codebook", "transfer_codes"),
+                ("bridge.gate", "injection.receiver_gate"),
+                ("bridge.gate_bias", "injection.bias"),
+                ("bridge.pred_gate", "injection.predecessor_gate"),
+                ("bridge.prev", "injection.message"),
+                ("layers.*.bridge_read", "injection.readouts.*"),
+                ("layers.*.bridge_write", "injection.writes.*"),
+            ]
+        };
+        rules.extend(pairs.iter().map(|&(k, v)| (k.into(), format!("{root}{v}"))));
+        if p {
+            let last = config.stack.layers.saturating_sub(1);
+            for i in 0..=last {
+                let tail = if i < last {
+                    format!("early_read_weights.{i}")
+                } else {
+                    "read_weight".into()
+                };
+                rules.push((format!("layers.{i}.bridge_read"), format!("{root}{tail}")));
+            }
         }
     }
     rules
@@ -881,6 +853,15 @@ fn melded_config(
     crate::df2p::read_synth_config(MELDED_FILE, json, target, at)
 }
 
+/// Resolves `<target>/drafter` when `--draft auto` passes `target_dir`.
+pub(crate) fn resolve_baked_dir<'a>(target: &Path, draft: &'a Path) -> Cow<'a, Path> {
+    let b = target.join("drafter");
+    match draft == target && (exlr8::is_release(&b) || b.join("config.json").is_file()) {
+        true => Cow::Owned(b),
+        false => Cow::Borrowed(draft),
+    }
+}
+
 /// Loads a tapped target model and its DFlash drafter.
 pub fn load(
     [target_dir, draft_dir]: [&Path; 2],
@@ -895,6 +876,8 @@ pub fn load(
         Some(_) => None,
         None => open_melded(draft_dir)?,
     };
+    let baked = resolve_baked_dir(target_dir, draft_dir);
+    let draft_dir = baked.as_ref();
     let target_offer = offer(target_dir, manifest)?;
     let has_en = target_offer.slices().iter().any(|s| is_embed_norm(&s.name));
     let draft_over = overrides.under("draft");

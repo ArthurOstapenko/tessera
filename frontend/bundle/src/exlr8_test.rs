@@ -587,3 +587,20 @@ fn qwen4_dense_rules() {
         );
     }
 }
+
+#[test]
+fn kfly_baked_dir() {
+    let d = tessera_testkit::scratch(&format!("baked-{}", std::process::id()));
+    let (m, b) = (d.join("m"), d.join("m/drafter"));
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(crate::dflash::resolve_baked_dir(&m, &m) == m);
+    assert!(crate::dflash::resolve_baked_dir(&m, &d) == d);
+    for rel in ["dense/exlr8-vocab.safetensors", "config.json"] {
+        let p = b.join(rel);
+        let _ = std::fs::remove_dir_all(&b);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "{}").unwrap();
+        assert_eq!(crate::dflash::resolve_baked_dir(&m, &m), b);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
