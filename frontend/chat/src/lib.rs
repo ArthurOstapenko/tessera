@@ -1,5 +1,6 @@
 //! Chat templates, and parsers for the replies a model writes.
 
+mod pyfloat;
 mod response;
 mod template;
 #[cfg(test)]

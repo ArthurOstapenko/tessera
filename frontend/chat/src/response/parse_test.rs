@@ -218,7 +218,7 @@ fn parses_open_blocks() {
         include_str!("../../formats/granite.json")
     );
     let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
-    let calls = r#"[{"name": "weather", "arguments": {"city": "Paris"}}, {"name": "ping", "arguments": {}}]"#;
+    let calls = r#"[{"name": "weather", "arguments": {"city": "Paris", "lr": 1e-05}}, {"name": "ping", "arguments": {}}]"#;
     let mut stream = parser.stream(true, false);
     let mut events = Vec::new();
     stream.push("<tool", &mut events);
@@ -233,7 +233,10 @@ fn parses_open_blocks() {
         })
         .collect();
     assert_eq!(parsed.len(), 2);
-    assert_eq!(parsed[0].function.arguments, json!({"city": "Paris"}));
+    assert_eq!(
+        parsed[0].function.arguments,
+        json!({"city": "Paris", "lr": 0.00001})
+    );
     let turn = crate::Message {
         role: "assistant".into(),
         tool_calls: Some(parsed),
@@ -241,6 +244,7 @@ fn parses_open_blocks() {
     };
     let inlined = parser.inline_calls(&[turn]);
     let text = inlined[0].content.as_deref().unwrap();
+    assert!(text.contains(r#""lr": 1e-05"#));
     let round = parser.parse(text, true, false);
     assert_eq!(round.tool_calls.len(), 2);
     assert_eq!(round.tool_calls[1].function.name, "ping");

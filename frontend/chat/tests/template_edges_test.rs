@@ -58,7 +58,8 @@ fn generation_and_args() {
 fn tojson_sort_and_separators() {
     let src = "{{ tools[0] | tojson(sort_keys=true, separators=(',', ':')) }}|\
                {{ tools[0] | tojson(sort_keys=false, separators=(',', ':')) }}|\
-               {{ tools[0] | tojson(sort_keys=true, indent=2, separators=(',', ':')) }}";
+               {{ tools[0] | tojson(sort_keys=true, indent=2, separators=(',', ':')) }}|\
+               {{ tools | tojson(sort_keys=true, separators=(',', ':')) }}";
     let tmpl = Template::new(src.into()).unwrap();
     let tools = [json!({"b": {"z": 1, "a": 2}, "a": [3, 1]})];
     let opts = RenderOptions {
@@ -73,62 +74,13 @@ fn tojson_sort_and_separators() {
         parts[2],
         "{\n  \"a\":[\n    3,\n    1\n  ],\n  \"b\":{\n    \"a\":2,\n    \"z\":1\n  }\n}"
     );
+    assert_eq!(parts[3], r#"[{"a":[3,1],"b":{"a":2,"z":1}}]"#);
     let bad = Template::new("{{ tools | tojson(separators=(',',)) }}".into()).unwrap();
     assert!(bad.render_options(&[], &opts).is_err());
 }
 
 #[test]
 fn framed_response_parser() {
-    let chat_src = concat!(
-        "{%- if tools -%}",
-        "{{- '<|message_system|>tool_declare<|content_xml|>' ~ (tools | tojson(sort_keys=true, separators=(',', ':'))) ~ '<|end_message|>' -}}",
-        "{%- endif -%}",
-        "{%- for m in messages -%}",
-        "{%- if m.role == 'assistant' and m.tool_calls -%}",
-        "{%- for tc in m.tool_calls -%}",
-        "{%- if tc.function.arguments is string -%}{{- raise_exception('string args') -}}{%- endif -%}",
-        "{{- '<|message_model|>' ~ tc.function.name ~ '<|content_invoke_tool_json|>{\"name\":' ~ (tc.function.name | tojson(sort_keys=true, separators=(',', ':'))) ~ ',\"args\":{' -}}",
-        "{%- for k, v in tc.function.arguments | dictsort(case_sensitive=true) -%}",
-        "{{- (k | tojson) ~ ':' ~ (v | tojson(separators=(',', ':'))) -}}{%- if not loop.last -%},{%- endif -%}",
-        "{%- endfor -%}{{- '}}<|end_message|>' -}}",
-        "{%- endfor -%}{%- else -%}",
-        "{{- '<|message_' ~ m.role ~ '|><|content_text|>' ~ (m.content or '') ~ '<|end_message|>' -}}",
-        "{%- endif -%}{%- endfor -%}",
-    );
-    let tmpl = Template::new(chat_src.into()).unwrap();
-    let tools = [json!({"z": 1, "name": "report_word"})];
-    let call = ToolCall {
-        id: Some("c1".into()),
-        kind: "function".into(),
-        function: FunctionCall {
-            name: "report_word".into(),
-            arguments: json!({"b": 2, "a": "amber"}),
-        },
-    };
-    let history = [
-        Message::text("user", "call it"),
-        Message {
-            role: "assistant".into(),
-            tool_calls: Some(vec![call]),
-            ..Default::default()
-        },
-        Message {
-            role: "tool".into(),
-            content: Some("ok".into()),
-            tool_call_id: Some("c1".into()),
-            ..Default::default()
-        },
-    ];
-    let opts = RenderOptions {
-        tools: &tools,
-        ..Default::default()
-    };
-    let rendered = tmpl.render_options(&history, &opts).unwrap();
-    assert!(rendered.contains(r#"[{"name":"report_word","z":1}]"#));
-    assert!(rendered.contains(
-        r#"<|message_model|>report_word<|content_invoke_tool_json|>{"name":"report_word","args":{"a":"amber","b":2}}<|end_message|>"#
-    ));
-
     let cfg = r#"{"response_template":{"fields":{
       "reasoning_content":{"open_pattern":"(?:<\\|message_model\\|>[^<]*)?<\\|content_thinking\\|>","close":"<|end_message|>","repeats":true,"content":"text"},
       "content":{"open_pattern":"(?:<\\|message_model\\|>[^<]*)?<\\|content_(?:text|tool_error|invoke_tool_text)\\|>","close":"<|end_message|>","repeats":true,"content":"text"},
@@ -378,7 +330,7 @@ fn thinking_off_by_effort() {
     assert_eq!(reads.render(&[], false).unwrap(), "off");
 }
 
-/// Inkling-2's own `response_template`, without `thinking_off`.
+/// Inkling-2's own chat and response templates, without `thinking_off`.
 const INKLING_CONFIG: &str = include_str!("inkling2_tokenizer_config.json");
 
 #[test]
@@ -652,5 +604,75 @@ fn off_effort_jinja() {
     assert_eq!(
         tm.render_with(&msg, true, Some("medium")).unwrap(),
         "medium"
+    );
+}
+
+#[test]
+fn tojson_floats() {
+    let tmpl = Template::new("{{ tools[0] | tojson }}".into()).unwrap();
+    // Exact midpoints of two shortest decimals.
+    let ties = [1124109739155237.0 / 8.0, 39.0 * 2f64.powi(-22)];
+    let tools = [json!([
+        1e16,
+        9999999999999998.0,
+        0.0001,
+        9.9e-5,
+        -2.5e-5,
+        1e300,
+        -0.0,
+        ties[0],
+        ties[1]
+    ])];
+    let opts = RenderOptions {
+        tools: &tools,
+        ..Default::default()
+    };
+    assert_eq!(
+        tmpl.render_options(&[], &opts).unwrap(),
+        "[1e+16, 9999999999999998.0, 0.0001, 9.9e-05, -2.5e-05, 1e+300, -0.0, \
+         140513717394404.62, 9.298324584960938e-06]"
+    );
+}
+
+/// Hugging Face's render of the `inkling2_tool_history` messages.
+const INKLING_HISTORY: &str = include_str!("inkling2_history.txt");
+
+#[test]
+fn inkling2_tool_history() {
+    let tools = [
+        json!({"type": "function", "function": {"name": "get_weather",
+            "description": "Weather for a city, in °C",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"},
+                "unit": {"type": "string", "enum": ["c", "f"]}}, "required": ["city"]}}}),
+        json!({"type": "function", "function": {"name": "train",
+            "description": "Run a training step",
+            "parameters": {"type": "object", "properties": {
+                "lr": {"type": "number", "minimum": 0.00001}, "steps": {"type": "integer"}}}}}),
+    ];
+    let call = |id: &str, name: &str, args| json!({"id": id, "function": {"name": name, "arguments": args}});
+    let history = json!([
+        {"role": "system", "content": "You are an agent."},
+        {"role": "user", "content": "Weather in Paris, then train twice."},
+        {"role": "assistant", "content": null, "reasoning": "Weather first.",
+            "tool_calls": [call("c1", "get_weather", json!({"unit": "c", "city": "Paris"}))]},
+        {"role": "tool", "content": "{\"temp\": 21.5}", "tool_call_id": "c1"},
+        {"role": "assistant", "content": "Training now.", "tool_calls": [
+            call("c2", "train", json!({"steps": 10, "lr": 0.00002})),
+            call("c3", "train", json!({"steps": 20, "lr": 0.0001}))]},
+        {"role": "tool", "content": "loss 0.5", "tool_call_id": "c2"},
+        {"role": "tool", "content": "loss 0.4", "name": "train"},
+        {"role": "assistant", "content": "Paris is 21.5 °C. Loss fell to 0.4."},
+        {"role": "user", "content": "And Rome?"}
+    ]);
+    let messages: Vec<Message> = serde_json::from_value(history).unwrap();
+    let opts = RenderOptions {
+        tools: &tools,
+        ..Default::default()
+    };
+    let chat = Chat::from_config(Path::new(""), INKLING_CONFIG).unwrap();
+    let tmpl = chat.template.unwrap();
+    assert_eq!(
+        tmpl.render_options(&messages, &opts).unwrap(),
+        INKLING_HISTORY
     );
 }
