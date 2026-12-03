@@ -817,7 +817,7 @@ static __device__ __forceinline__ void gqa_stage_vec(const void* ptr, u64 rb, u3
             u32 h0 = 0u, h1 = 0u;
             if (valid) {
                 float4 r = *reinterpret_cast<const float4*>(static_cast<const float*>(ptr) + rb + u64(q4) * 4ull);
-                h0 = mma::f32x2_to_f16x2(r.x, r.y); h1 = mma::f32x2_to_f16x2(r.z, r.w);
+                h0 = attn_pack2<true>(r.x, r.y); h1 = attn_pack2<true>(r.z, r.w);
             }
             *reinterpret_cast<uint2*>(dst + q4 * 2u) = make_uint2(h0, h1);
         }
@@ -831,7 +831,8 @@ static __device__ __forceinline__ void gqa_attend_body(
     u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits,
     const u32* page_table, u32 page_shift, u32 has_sinks, const void* k_host, const void* v_host,
     gqa_smem& sm) {
-    constexpr bool USE_BF16 = (KV_FMT == 1u);
+    constexpr bool USE_BF16 = (KV_FMT >= 1u);
+    constexpr bool ASYNC_KV = (KV_FMT == 1u);
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     u32 gqa = heads / kv_heads, nh = (gqa < 16u) ? gqa : 16u, per_kv = (gqa + 15u) >> 4;
     u32 r_tile = (KV_FMT != 2u && gqa <= 8u) ? ((16u / gqa < rows) ? (16u / gqa) : rows) : 1u;
@@ -915,7 +916,7 @@ static __device__ __forceinline__ void gqa_attend_body(
                 : 0ull;
             gqa_stage_vec<KV_FMT>(is_host ? k_host : k_ptr, kb, lane8, valid, is_host, sm.k[tk]);
             gqa_stage_vec<KV_FMT>(is_host ? v_host : v_ptr, kb, lane8, valid, is_host, sm.v[tk]);
-            if constexpr (USE_BF16) attn_cp_wait1();
+            if constexpr (ASYNC_KV) attn_cp_wait1();
             prim::block_sync();
             attn_qk_tile<2u, 68u, USE_BF16>(sm.q, sm.k, sm.red, warp, g, t);
             prim::block_sync();
@@ -927,7 +928,7 @@ static __device__ __forceinline__ void gqa_attend_body(
                 u32 vmask = (hi > lo) ? (((1u << (hi - lo)) - 1u) << lo) : 0u;
                 attn_softmax_row<USE_BF16>(sm.red, vmask, tid, scale, sm.m, sm.l, sm.corr, sm.p16);
             }
-            if constexpr (USE_BF16) attn_cp_wait0();
+            if constexpr (ASYNC_KV) attn_cp_wait0();
             prim::block_sync();
             attn_pv_tile<4u, 136u, USE_BF16>(o, sm.p16, sm.corr, v16, d_base, g, t);
             if (j0 + 16u < p_end) prim::block_sync();
