@@ -16,12 +16,15 @@ constexpr u32 DEC_UP_SOFTCAP = 1u << 5u;
 constexpr u32 DEC_UP_Y_BF16 = 1u << 6u;
 constexpr u32 DEC_GATE_SOFTCAP = 1u << 7u;
 constexpr u32 DEC_INNER_BF16 = 1u << 8u;
+constexpr u32 DEC_PLAIN_RELU2 = 1u << 9u;
 #endif
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 2 || DEC_ONLY_KIND == 3
 constexpr u32 DEC_HAS_SIGNS_OUT = 1u << 3u;
 constexpr u32 DEC_SIGNS_OUT_BF16 = 1u << 4u;
 constexpr u32 DEC_DOWN_Y_BF16 = 1u << 5u;
 constexpr u32 DEC_W_BF16 = 1u << 6u;
+constexpr u32 DEC_NO_MIX = 1u << 7u;
+constexpr u32 DEC_OUT_BF16 = 1u << 8u;
 constexpr u32 DEC_ZERO_PHASE = 1u << 24u;
 #endif
 }  // namespace
@@ -215,61 +218,85 @@ static __device__ __noinline__ void dec_fc1_prep(
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     u32 chunks = ffn >> 7u;
     bool grouped = (flags & DEC_GROUPED) != 0u;
+    bool plain = (flags & DEC_PLAIN_RELU2) != 0u;
     u32 bwords = dec_btab_words(grouped);
     if (j < nr) {
         u64 row = u64(row0) + j;
-        u64 g0 = ((u64(c) * 2u * total_rows + row) * sk) * 128u + (lane << 2u);
-        u64 u0 = (((u64(c) * 2u + 1u) * total_rows + row) * sk) * 128u + (lane << 2u);
-        float gv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float uv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (u32 s = 0u; s < sk; s++) {
-            float4 tg = trellis::ld_cg_f4(mid_part + g0 + u64(s) * 128u);
-            float4 tu = trellis::ld_cg_f4(mid_part + u0 + u64(s) * 128u);
-            gv[0] += tg.x;
-            gv[1] += tg.y;
-            gv[2] += tg.z;
-            gv[3] += tg.w;
-            uv[0] += tu.x;
-            uv[1] += tu.y;
-            uv[2] += tu.z;
-            uv[3] += tu.w;
-        }
         u32 base = (c << 7u) + (lane << 2u);
-        trellis::wht128(gv, trellis::INV_SQRT128);
-        trellis::wht128(uv, trellis::INV_SQRT128);
-        float gsc[4], usc[4], dsu[4];
-        trellis::load4(gate_sv + u64(raw) * ffn + base, gsc);
-        trellis::load4(up_sv + u64(raw) * ffn + base, usc);
-        trellis::load4(down_su + u64(raw) * ffn + base, dsu);
-#pragma unroll
-        for (u32 i = 0u; i < 4u; i++) {
-            gv[i] *= gsc[i];
-            uv[i] *= usc[i];
-        }
-        if ((flags & DEC_UP_SOFTCAP) != 0u) {
-            float inv = 1.0f / up_cap;
-#pragma unroll
-            for (u32 i = 0u; i < 4u; i++) uv[i] = up_cap * tanhf(uv[i] * inv);
-        }
-        if ((flags & DEC_UP_Y_BF16) != 0u) {
-#pragma unroll
-            for (u32 i = 0u; i < 4u; i++) uv[i] = prim::round_bf16(uv[i]);
-        }
-        bool soft = (flags & DEC_GATE_SOFTCAP) != 0u;
         bool in_bf16 = (flags & DEC_INNER_BF16) != 0u;
-        float inv_cap = soft ? (1.0f / gate_cap) : 0.0f;
-        float a[4];
-#pragma unroll
-        for (u32 i = 0u; i < 4u; i++) {
-            float act;
-            if (soft) {
-                float half = (gate_cap * tanhf(gv[i] * inv_cap)) * 0.5f;
-                act = (half + half * tanhf(0.5f * gv[i])) * uv[i];
-            } else {
-                act = (gv[i] / (1.0f + expf(-gv[i]))) * uv[i];
+        float dsu[4], a[4];
+        trellis::load4(down_su + u64(raw) * ffn + base, dsu);
+        if (plain) {
+            u64 g0 = ((u64(c) * total_rows + row) * sk) * 128u + (lane << 2u);
+            float gv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (u32 s = 0u; s < sk; s++) {
+                float4 tg = trellis::ld_cg_f4(mid_part + g0 + u64(s) * 128u);
+                gv[0] += tg.x;
+                gv[1] += tg.y;
+                gv[2] += tg.z;
+                gv[3] += tg.w;
             }
-            if (in_bf16) act = prim::round_bf16(act);
-            a[i] = act * dsu[i];
+            trellis::wht128(gv, trellis::INV_SQRT128);
+            float gsc[4];
+            trellis::load4(gate_sv + u64(raw) * ffn + base, gsc);
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) {
+                float r = gv[i] * gsc[i];
+                r = (r > 0.0f) ? r : 0.0f;
+                float act = r * r;
+                if (in_bf16) act = prim::round_bf16(act);
+                a[i] = act * dsu[i];
+            }
+        } else {
+            u64 g0 = ((u64(c) * 2u * total_rows + row) * sk) * 128u + (lane << 2u);
+            u64 u0 = (((u64(c) * 2u + 1u) * total_rows + row) * sk) * 128u + (lane << 2u);
+            float gv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float uv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (u32 s = 0u; s < sk; s++) {
+                float4 tg = trellis::ld_cg_f4(mid_part + g0 + u64(s) * 128u);
+                float4 tu = trellis::ld_cg_f4(mid_part + u0 + u64(s) * 128u);
+                gv[0] += tg.x;
+                gv[1] += tg.y;
+                gv[2] += tg.z;
+                gv[3] += tg.w;
+                uv[0] += tu.x;
+                uv[1] += tu.y;
+                uv[2] += tu.z;
+                uv[3] += tu.w;
+            }
+            trellis::wht128(gv, trellis::INV_SQRT128);
+            trellis::wht128(uv, trellis::INV_SQRT128);
+            float gsc[4], usc[4];
+            trellis::load4(gate_sv + u64(raw) * ffn + base, gsc);
+            trellis::load4(up_sv + u64(raw) * ffn + base, usc);
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) {
+                gv[i] *= gsc[i];
+                uv[i] *= usc[i];
+            }
+            if ((flags & DEC_UP_SOFTCAP) != 0u) {
+                float inv = 1.0f / up_cap;
+#pragma unroll
+                for (u32 i = 0u; i < 4u; i++) uv[i] = up_cap * tanhf(uv[i] * inv);
+            }
+            if ((flags & DEC_UP_Y_BF16) != 0u) {
+#pragma unroll
+                for (u32 i = 0u; i < 4u; i++) uv[i] = prim::round_bf16(uv[i]);
+            }
+            bool soft = (flags & DEC_GATE_SOFTCAP) != 0u;
+            float inv_cap = soft ? (1.0f / gate_cap) : 0.0f;
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) {
+                float act;
+                if (soft) {
+                    float half = (gate_cap * tanhf(gv[i] * inv_cap)) * 0.5f;
+                    act = (half + half * tanhf(0.5f * gv[i])) * uv[i];
+                } else {
+                    act = (gv[i] / (1.0f + expf(-gv[i]))) * uv[i];
+                }
+                if (in_bf16) act = prim::round_bf16(act);
+                a[i] = act * dsu[i];
+            }
         }
         trellis::wht128(a, trellis::INV_SQRT128);
         if (grouped) {
@@ -300,7 +327,8 @@ static __device__ __forceinline__ void dec_fc1_arrive(
     if (tid == 0u) {
         u32 cidx = slot * chunks + c;
         u32 done = prim::fetch_add_gpu(cnt + cidx, 1u) + 1u;
-        sm_last = (done == 2u * sk) ? 1u : 0u;
+        u32 need = ((flags & DEC_PLAIN_RELU2) != 0u) ? sk : (2u * sk);
+        sm_last = (done == need) ? 1u : 0u;
         if (sm_last) prim::store_relaxed_gpu(cnt + cidx, 0u);
     }
     prim::block_sync();
@@ -386,7 +414,8 @@ static __device__ __forceinline__ void dec_fc1_body(
     }
     dec_stage_acc(acc, nr, j, lane, sm.out);
     if (j < nr) {
-        u64 mrow = ((u64(c) * 2u + mat_id) * total_rows + row0 + j) * sk + sk_idx;
+        u32 mats = ((flags & DEC_PLAIN_RELU2) != 0u) ? 1u : 2u;
+        u64 mrow = ((u64(c) * mats + mat_id) * total_rows + row0 + j) * sk + sk_idx;
         float v[4];
         trellis::load4(&sm.out[j][lane << 2u], v);
         *reinterpret_cast<float4*>(mid_part + mrow * 128u + (lane << 2u)) =
@@ -420,12 +449,13 @@ static __device__ __forceinline__ bool dec_fc1_setup(
     u32 ubook, u32 flags, u32& c, u32& mat_id, u32& sk_idx, u32& slot, u32& book, const u8*& w,
     const float*& su, u32 sm_rids[8], dec_slot& ds) {
     u32 chunks = ffn >> 7u;
-    u32 n_cm = chunks * 2u;
+    bool plain = (flags & DEC_PLAIN_RELU2) != 0u;
+    u32 n_cm = plain ? chunks : (chunks * 2u);
     sk_idx = blockIdx.x / n_cm;
     if (sk_idx >= sk) return false;
     u32 cm = blockIdx.x - sk_idx * n_cm;
-    c = cm % chunks;
-    mat_id = cm / chunks;
+    c = plain ? cm : (cm % chunks);
+    mat_id = plain ? 0u : (cm / chunks);
     slot = blockIdx.y;
     w = mat_id ? up_w : gate_w;
     su = mat_id ? up_su : gate_su;
@@ -437,15 +467,15 @@ static __device__ __forceinline__ bool dec_fc1_setup(
 }
 
 #if !defined(DEC_ONLY_K2_GEN)
-#define DEC_FC1_FAST(NAME, K2, WT_WORDS, BLK)                                                    \
+#define DEC_FC1_FAST(NAME, K2, BOOK, WT_WORDS, BLK)                                              \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, BLK) void NAME(DEC_FC1_ARGS) {          \
         (void)gk2; (void)gbook; (void)uk2; (void)ubook;                                          \
         __shared__ dec_fc1_smem<WT_WORDS> sm; __shared__ u32 sm_rids[8]; __shared__ u32 sm_last; \
         u32 c, mat_id, sk_idx, slot, book; const u8* w; const float* su; dec_slot ds;            \
         if (!dec_fc1_setup(meta, gate_w, gate_su, up_w, up_su, total_rows, hidden, ffn, count,   \
-                           first, sk, K2, trellis::BOOK_PMCGX, K2, trellis::BOOK_PMCGX, flags,   \
-                           c, mat_id, sk_idx, slot, book, w, su, sm_rids, ds)) return;           \
-        dec_fc1_body<K2, trellis::BOOK_PMCGX, WT_WORDS>(                                         \
+                           first, sk, K2, BOOK, K2, BOOK, flags, c, mat_id, sk_idx, slot, book,  \
+                           w, su, sm_rids, ds)) return;                                          \
+        dec_fc1_body<K2, BOOK, WT_WORDS>(                                                        \
             x, signs_in, w, ds.mat, su, mid_part, total_rows, hidden, ffn, repeat, sk, flags, c, \
             mat_id, sk_idx, slot, ds.raw, ds.row0, ds.nr, sm_rids, sm);                          \
         dec_fc1_arrive(gate_sv, up_sv, down_su, mid_part, down_btab, cnt, total_rows, ffn, sk,   \
@@ -453,9 +483,10 @@ static __device__ __forceinline__ bool dec_fc1_setup(
                        sm_last);                                                                 \
     }
 
-// Fused decode split-K gate, up, and SwiGLU prep for PMCGX.
-DEC_FC1_FAST(dec_fc1_k3_pmcgx_v2, 6u, 1536u, DEC_FC1_K3_BLK)
-DEC_FC1_FAST(dec_fc1_k4_pmcgx_v2, 8u, 2048u, DEC_PMCGX_BLK)
+// Fused decode split-K gate, up, and activation prep.
+DEC_FC1_FAST(dec_fc1_k2_mul1_v2, 4u, trellis::BOOK_MUL1, 1024u, DEC_FC1_K3_BLK)
+DEC_FC1_FAST(dec_fc1_k3_pmcgx_v2, 6u, trellis::BOOK_PMCGX, 1536u, DEC_FC1_K3_BLK)
+DEC_FC1_FAST(dec_fc1_k4_pmcgx_v2, 8u, trellis::BOOK_PMCGX, 2048u, DEC_PMCGX_BLK)
 #undef DEC_FC1_FAST
 
 // Fused decode split-K gate and up for mixed PMCGX.
@@ -565,12 +596,23 @@ static __device__ __forceinline__ void dec_down_epilogue(
 #pragma unroll
         for (u32 i = 0u; i < 4u; i++) v[i] *= sg[i];
     }
+    bool grouped = (flags & DEC_GROUPED) != 0u;
+    u32 rid = grouped ? sm_rids[j] : slot;
+    if ((flags & DEC_NO_MIX) != 0u) {
+        u64 off = u64(rid) * out_dim + base;
+        if ((flags & DEC_OUT_BF16) != 0u) {
+            u16* dst16 = reinterpret_cast<u16*>(out) + off;
+            *reinterpret_cast<uint2*>(dst16) =
+                make_uint2(prim::to_bf16x2(v[0], v[1]), prim::to_bf16x2(v[2], v[3]));
+        } else {
+            *reinterpret_cast<float4*>(out + off) = make_float4(v[0], v[1], v[2], v[3]);
+        }
+        return;
+    }
     if ((flags & DEC_DOWN_Y_BF16) != 0u) {
 #pragma unroll
         for (u32 i = 0u; i < 4u; i++) v[i] = prim::round_bf16(v[i]);
     }
-    bool grouped = (flags & DEC_GROUPED) != 0u;
-    u32 rid = grouped ? sm_rids[j] : slot;
     u32 tok = rid / k_top;
     float wt = ((flags & DEC_W_BF16) != 0u)
                    ? prim::from_bf16(reinterpret_cast<const u16*>(wts)[rid])
@@ -717,7 +759,7 @@ static __device__ __forceinline__ bool dec_down_setup(
                             k2, (flags & DEC_GROUPED) != 0u, sm_rids, ds);
 }
 
-#define DEC_DOWN_FAST(NAME, K2, DUAL, WT_WORDS)                                                  \
+#define DEC_DOWN_FAST(NAME, K2, BOOK, DUAL, WT_WORDS)                                            \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_K3_BLK) void NAME(DEC_DOWN_ARGS) {  \
         (void)k2; (void)book;                                                                    \
         if (dec_maybe_zero(out, total_rows, k_top, out_dim, flags)) return;                      \
@@ -725,7 +767,7 @@ static __device__ __forceinline__ bool dec_down_setup(
         u32 ob0, slot; bool has1; dec_slot ds;                                                   \
         if (!dec_down_setup<DUAL>(meta, down_w, total_rows, out_dim, ffn, count, first, K2,      \
                                   flags, ob0, has1, slot, sm_rids, ds)) return;                  \
-        dec_down_body<K2, trellis::BOOK_PMCGX, DUAL, WT_WORDS>(                                  \
+        dec_down_body<K2, BOOK, DUAL, WT_WORDS>(                                                 \
             down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn, k_top, flags, \
             ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm);                                        \
     }
@@ -770,8 +812,9 @@ static __device__ __forceinline__ bool dec_down_setup(
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 2
 #if !defined(DEC_ONLY_K2_GEN)
 // Single-ob fused decode down projection and Mix accumulation.
-DEC_DOWN_FAST(dec_down_s_k3_pmcgx_v2, 6u, false, 1536u)
-DEC_DOWN_FAST(dec_down_s_k4_pmcgx_v2, 8u, false, 2048u)
+DEC_DOWN_FAST(dec_down_s_k2_mul1_v2, 4u, trellis::BOOK_MUL1, false, 1024u)
+DEC_DOWN_FAST(dec_down_s_k3_pmcgx_v2, 6u, trellis::BOOK_PMCGX, false, 1536u)
+DEC_DOWN_FAST(dec_down_s_k4_pmcgx_v2, 8u, trellis::BOOK_PMCGX, false, 2048u)
 DEC_DOWN_PMCGX(dec_down_s_pmcgx_v2, false)
 DEC_DOWN_GEN(dec_down_s_gen_v2, false)
 #else
@@ -783,8 +826,9 @@ DEC_DOWN_K2_GEN(dec_down_s_k2_gen_v2, false)
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 3
 #if !defined(DEC_ONLY_K2_GEN)
 // Dual-ob fused decode down projection and Mix accumulation.
-DEC_DOWN_FAST(dec_down_d_k3_pmcgx_v2, 6u, true, 1536u)
-DEC_DOWN_FAST(dec_down_d_k4_pmcgx_v2, 8u, true, 2048u)
+DEC_DOWN_FAST(dec_down_d_k2_mul1_v2, 4u, trellis::BOOK_MUL1, true, 1024u)
+DEC_DOWN_FAST(dec_down_d_k3_pmcgx_v2, 6u, trellis::BOOK_PMCGX, true, 1536u)
+DEC_DOWN_FAST(dec_down_d_k4_pmcgx_v2, 8u, trellis::BOOK_PMCGX, true, 2048u)
 DEC_DOWN_PMCGX(dec_down_d_pmcgx_v2, true)
 DEC_DOWN_GEN(dec_down_d_gen_v2, true)
 #else

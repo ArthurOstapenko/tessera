@@ -1,41 +1,44 @@
 //! Fused CUDA decode rotated trellis MoE (`rows=1..8`).
 
 use super::moe::{BLOCK, THREADS, prefill_min_rows};
-use super::{
-    PtrCastBf16, dtr_needs, find_matmul, is_k2_form, max_tiles, meta_len, trellis_source_with,
-};
+use super::{dtr_needs, find_matmul, is_k2_form, max_tiles, meta_len, trellis_source_with};
 use crate::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::{Op, Order, Stage};
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{
-    Arg, Compute, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Compute, Draft, Kernel, Launch, Load, Shape, Source, Step, T, Term, Tree,
 };
 use tessera_mem::trellis::{parse_form_half, parse_mix_form};
 
 const MOE_DECODE: &str = include_str!("moe_decode.cu");
+const FC1_K2_SMEM: usize = (2048 + 2 * 1024) * 4 + 48;
 const FC1_K3_SMEM: usize = (2048 + 2 * 1536) * 4 + 48;
 const FC1_GEN_SMEM: usize = (2048 + 2 * 2048) * 4 + 48;
+const DOWN_K2_SMEM: usize = (2 * 1024 + 2 * 512) * 4 + 32;
 const DOWN_K3_SMEM: usize = (2 * 1536 + 2 * 512) * 4 + 32;
 const DOWN_GEN_SMEM: usize = (2 * 2048 + 2 * 512) * 4 + 32;
 const GROUP_SMEM: usize = 2064 * 4;
-const DEC_BM: usize = 8;
+pub(crate) const DEC_BM: usize = 8;
 
-const DEC_GROUPED: u32 = 1 << 0;
-const DEC_X_BF16: u32 = 1 << 1;
-const DEC_HAS_SIGNS_IN: u32 = 1 << 2;
-const DEC_SIGNS_IN_BF16: u32 = 1 << 3;
-const DEC_X_ROUND_BF16: u32 = 1 << 4;
-const DEC_UP_SOFTCAP: u32 = 1 << 5;
-const DEC_UP_Y_BF16: u32 = 1 << 6;
-const DEC_GATE_SOFTCAP: u32 = 1 << 7;
-const DEC_INNER_BF16: u32 = 1 << 8;
+pub(crate) const DEC_GROUPED: u32 = 1 << 0;
+pub(crate) const DEC_X_BF16: u32 = 1 << 1;
+pub(crate) const DEC_HAS_SIGNS_IN: u32 = 1 << 2;
+pub(crate) const DEC_SIGNS_IN_BF16: u32 = 1 << 3;
+pub(crate) const DEC_X_ROUND_BF16: u32 = 1 << 4;
+pub(crate) const DEC_UP_SOFTCAP: u32 = 1 << 5;
+pub(crate) const DEC_UP_Y_BF16: u32 = 1 << 6;
+pub(crate) const DEC_GATE_SOFTCAP: u32 = 1 << 7;
+pub(crate) const DEC_INNER_BF16: u32 = 1 << 8;
+pub(crate) const DEC_PLAIN_RELU2: u32 = 1 << 9;
 
-const DEC_HAS_SIGNS_OUT: u32 = 1 << 3;
-const DEC_SIGNS_OUT_BF16: u32 = 1 << 4;
-const DEC_DOWN_Y_BF16: u32 = 1 << 5;
-const DEC_W_BF16: u32 = 1 << 6;
+pub(crate) const DEC_HAS_SIGNS_OUT: u32 = 1 << 3;
+pub(crate) const DEC_SIGNS_OUT_BF16: u32 = 1 << 4;
+pub(crate) const DEC_DOWN_Y_BF16: u32 = 1 << 5;
+pub(crate) const DEC_W_BF16: u32 = 1 << 6;
+pub(crate) const DEC_NO_MIX: u32 = 1 << 7;
+pub(crate) const DEC_OUT_BF16: u32 = 1 << 8;
 const DEC_ZERO_PHASE: u32 = 1 << 24;
 
 tessera_device::device_module!(
@@ -51,14 +54,14 @@ tessera_lower::knob_table! {
     fc1_split_k = 0, knob 0..=8;
 }
 
-fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
+pub(crate) fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
     let name = site.form.name();
     parse_form_half(name)
         .or_else(|| parse_mix_form(name).map(|b| (0, b)))
         .or_else(|| (name == "trellis_mix_pmul1x_f16").then_some((0, 3)))
 }
 
-fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {
+pub(crate) fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {
     find_matmul(tree, at, skip, 12).map(|mm| tree.compute_at(mm))
 }
 
@@ -85,7 +88,7 @@ fn pick_split_k(hidden: usize, ffn: usize, max_slots: usize, knob_sk: usize) -> 
     blk_per.div_ceil(k_per)
 }
 
-fn btab_chunk_words(grouped: bool) -> usize {
+pub(crate) fn btab_chunk_words(grouped: bool) -> usize {
     if grouped { 512 } else { 64 }
 }
 
@@ -155,6 +158,9 @@ fn fc1_entry(k: &DecFc1) -> (&'static str, bool) {
     if is_k2_form(k.gk2, k.gbook) || is_k2_form(k.uk2, k.ubook) {
         return ("dec_fc1_k2_gen_v2", true);
     }
+    if k.gbook == 1 && k.ubook == 1 && k.gk2 == 4 && k.uk2 == 4 {
+        return ("dec_fc1_k2_mul1_v2", false);
+    }
     if k.gbook == 2 && k.ubook == 2 {
         return match (k.gk2, k.uk2) {
             (6, 6) => ("dec_fc1_k3_pmcgx_v2", false),
@@ -166,10 +172,10 @@ fn fc1_entry(k: &DecFc1) -> (&'static str, bool) {
 }
 
 fn fc1_smem(k: &DecFc1) -> usize {
-    if fc1_entry(k).0 == "dec_fc1_k3_pmcgx_v2" {
-        FC1_K3_SMEM
-    } else {
-        FC1_GEN_SMEM
+    match fc1_entry(k).0 {
+        "dec_fc1_k2_mul1_v2" => FC1_K2_SMEM,
+        "dec_fc1_k3_pmcgx_v2" => FC1_K3_SMEM,
+        _ => FC1_GEN_SMEM,
     }
 }
 
@@ -204,31 +210,34 @@ fn fc1_source(k: &DecFc1) -> Source {
         self.up_form.name(),
     )),
     sizes = [self.rows, self.hidden, self.ffn, self.split_k],
-    work = self.max_slots * 2 * self.hidden * self.ffn,
+    work = self.max_slots
+        * if (self.flags & DEC_PLAIN_RELU2) != 0 { 1 } else { 2 }
+        * self.hidden
+        * self.ffn,
     accepts = fc1_accepts,
     emits = f32_only,
     needs = dtr_needs(fc1_smem(self)),
     unproven,
 )]
-struct DecFc1 {
-    rows: usize,
-    total_rows: usize,
-    hidden: usize,
-    ffn: usize,
-    count: usize,
-    repeat: usize,
-    first: usize,
-    max_slots: usize,
-    split_k: usize,
-    gk2: u32,
-    gbook: u32,
-    uk2: u32,
-    ubook: u32,
-    flags: u32,
-    up_cap: f32,
-    gate_cap: f32,
-    gate_form: &'static dyn Stored,
-    up_form: &'static dyn Stored,
+pub(crate) struct DecFc1 {
+    pub(crate) rows: usize,
+    pub(crate) total_rows: usize,
+    pub(crate) hidden: usize,
+    pub(crate) ffn: usize,
+    pub(crate) count: usize,
+    pub(crate) repeat: usize,
+    pub(crate) first: usize,
+    pub(crate) max_slots: usize,
+    pub(crate) split_k: usize,
+    pub(crate) gk2: u32,
+    pub(crate) gbook: u32,
+    pub(crate) uk2: u32,
+    pub(crate) ubook: u32,
+    pub(crate) flags: u32,
+    pub(crate) up_cap: f32,
+    pub(crate) gate_cap: f32,
+    pub(crate) gate_form: &'static dyn Stored,
+    pub(crate) up_form: &'static dyn Stored,
 }
 
 fn fc1_accepts(k: &DecFc1, input: usize, form: &dyn Stored) -> bool {
@@ -278,7 +287,13 @@ fn fc1_launches(k: &DecFc1, step: &Step) -> Vec<Launch> {
             Arg::value(&k.gate_cap),
         ],
         shape: Shape::Grid {
-            across: chunks * 2 * k.split_k,
+            across: chunks
+                * if (k.flags & DEC_PLAIN_RELU2) != 0 {
+                    1
+                } else {
+                    2
+                }
+                * k.split_k,
             down: k.max_slots,
             threads: THREADS,
         },
@@ -289,6 +304,8 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
     let x_elem = if (k.flags & DEC_X_BF16) != 0 { 2 } else { 4 };
     let x_rows = k.total_rows / k.repeat;
     let grouped = (k.flags & DEC_GROUPED) != 0;
+    let plain = (k.flags & DEC_PLAIN_RELU2) != 0;
+    let mats = if plain { 1 } else { 2 };
     let chunks = k.ffn / BLOCK;
     let bwords = btab_chunk_words(grouped);
     let gate_bytes = k.gate_form.bytes(k.max_slots * k.hidden * k.ffn) as f64;
@@ -298,17 +315,28 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
     } else {
         4 * k.total_rows
     };
-    let mid_bytes = (8 * k.split_k * k.total_rows * k.ffn) as f64;
+    let mid_bytes = (4 * mats * k.split_k * k.total_rows * k.ffn) as f64;
     let btab_bytes = (4 * k.max_slots * chunks * bwords) as f64;
-    let mut reads = vec![
-        gate_bytes,
-        up_bytes,
-        (x_elem * x_rows * k.hidden) as f64,
-        ids_bytes as f64,
-        (8 * k.max_slots * k.hidden) as f64,
-        (12 * k.max_slots * k.ffn) as f64,
-        mid_bytes,
-    ];
+    let mut reads = if plain {
+        vec![
+            gate_bytes,
+            (x_elem * x_rows * k.hidden) as f64,
+            ids_bytes as f64,
+            (4 * k.max_slots * k.hidden) as f64,
+            (8 * k.max_slots * k.ffn) as f64,
+            mid_bytes,
+        ]
+    } else {
+        vec![
+            gate_bytes,
+            up_bytes,
+            (x_elem * x_rows * k.hidden) as f64,
+            ids_bytes as f64,
+            (8 * k.max_slots * k.hidden) as f64,
+            (12 * k.max_slots * k.ffn) as f64,
+            mid_bytes,
+        ]
+    };
     if (k.flags & DEC_HAS_SIGNS_IN) != 0 {
         let sg_elem = if (k.flags & DEC_SIGNS_IN_BF16) != 0 {
             2
@@ -317,7 +345,7 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
         };
         reads.push((sg_elem * k.hidden) as f64);
     }
-    let threads = chunks * 2 * k.split_k * k.max_slots * THREADS;
+    let threads = chunks * mats * k.split_k * k.max_slots * THREADS;
     let trips = (k.hidden / BLOCK).div_ceil(k.split_k) as f64;
     let mut load = Load {
         threads,
@@ -348,10 +376,12 @@ fn down_entry(k: &DecDown) -> (&'static str, bool) {
         );
     }
     let entry = match (k.dual_ob, k.dbook, k.dk2) {
+        (false, 1, 4) => "dec_down_s_k2_mul1_v2",
         (false, 2, 6) => "dec_down_s_k3_pmcgx_v2",
         (false, 2, 8) => "dec_down_s_k4_pmcgx_v2",
         (false, 2, _) => "dec_down_s_pmcgx_v2",
         (false, _, _) => "dec_down_s_gen_v2",
+        (true, 1, 4) => "dec_down_d_k2_mul1_v2",
         (true, 2, 6) => "dec_down_d_k3_pmcgx_v2",
         (true, 2, 8) => "dec_down_d_k4_pmcgx_v2",
         (true, 2, _) => "dec_down_d_pmcgx_v2",
@@ -362,6 +392,7 @@ fn down_entry(k: &DecDown) -> (&'static str, bool) {
 
 fn down_smem(k: &DecDown) -> usize {
     match down_entry(k).0 {
+        "dec_down_s_k2_mul1_v2" | "dec_down_d_k2_mul1_v2" => DOWN_K2_SMEM,
         "dec_down_s_k3_pmcgx_v2" | "dec_down_d_k3_pmcgx_v2" => DOWN_K3_SMEM,
         _ => DOWN_GEN_SMEM,
     }
@@ -386,7 +417,7 @@ fn down_source(k: &DecDown) -> Source {
     load = down_load,
     needs = dtr_needs(down_smem(self)),
     accepts = down_accepts,
-    emits = f32_only,
+    emits = down_emits,
     sizes = [self.rows, self.out_dim, self.ffn],
     work = self.max_slots * self.out_dim * self.ffn,
     load_key = tessera_lower::load_key((
@@ -403,20 +434,29 @@ fn down_source(k: &DecDown) -> Source {
     )),
     unproven,
 )]
-struct DecDown {
-    rows: usize,
-    total_rows: usize,
-    out_dim: usize,
-    ffn: usize,
-    count: usize,
-    k_top: usize,
-    first: usize,
-    max_slots: usize,
-    dk2: u32,
-    dbook: u32,
-    dual_ob: bool,
-    flags: u32,
-    down_form: &'static dyn Stored,
+pub(crate) struct DecDown {
+    pub(crate) rows: usize,
+    pub(crate) total_rows: usize,
+    pub(crate) out_dim: usize,
+    pub(crate) ffn: usize,
+    pub(crate) count: usize,
+    pub(crate) k_top: usize,
+    pub(crate) first: usize,
+    pub(crate) max_slots: usize,
+    pub(crate) dk2: u32,
+    pub(crate) dbook: u32,
+    pub(crate) dual_ob: bool,
+    pub(crate) flags: u32,
+    pub(crate) down_form: &'static dyn Stored,
+}
+
+fn down_emits(k: &DecDown, form: &dyn Stored) -> bool {
+    let want = if (k.flags & DEC_OUT_BF16) != 0 {
+        "bf16"
+    } else {
+        "f32"
+    };
+    form.name() == want
 }
 
 fn down_accepts(k: &DecDown, input: usize, form: &dyn Stored) -> bool {
@@ -483,6 +523,18 @@ fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
             Arg::value(&flags),
         ]
     };
+    if (k.flags & DEC_NO_MIX) != 0 {
+        let n_ob = k.out_dim / BLOCK;
+        let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
+        return vec![Launch {
+            args: make_args(k.flags),
+            shape: Shape::Grid {
+                across,
+                down: k.max_slots,
+                threads: THREADS,
+            },
+        }];
+    }
     down_two_phase(
         k.rows,
         k.out_dim,
@@ -497,6 +549,7 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
     let n_ob = k.out_dim / BLOCK;
     let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
     let grouped = (k.flags & DEC_GROUPED) != 0;
+    let no_mix = (k.flags & DEC_NO_MIX) != 0;
     let chunks = k.ffn / BLOCK;
     let ids_bytes = if grouped {
         4 * meta_len(k.total_rows, k.count, DEC_BM)
@@ -509,8 +562,10 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
         (4 * k.max_slots * chunks * btab_chunk_words(grouped)) as f64,
         ids_bytes as f64,
         (4 * k.max_slots * k.out_dim) as f64,
-        (w_elem * k.total_rows) as f64,
     ];
+    if !no_mix {
+        reads.push((w_elem * k.total_rows) as f64);
+    }
     if (k.flags & DEC_HAS_SIGNS_OUT) != 0 {
         let sg_elem = if (k.flags & DEC_SIGNS_OUT_BF16) != 0 {
             2
@@ -519,12 +574,14 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
         };
         reads.push((sg_elem * k.out_dim) as f64);
     }
+    let out_elem = if (k.flags & DEC_OUT_BF16) != 0 { 2 } else { 4 };
+    let out_rows = if no_mix { k.total_rows } else { k.rows };
     let mut load = Load {
         threads: across * k.max_slots * THREADS,
         group: THREADS,
         trips: chunks as f64,
         reads,
-        written: (4 * k.rows * k.out_dim) as f64,
+        written: (out_elem * out_rows * k.out_dim) as f64,
         flight: 1024.0,
         group_bytes: down_smem(k) as f64,
         ..Load::default()
@@ -533,7 +590,7 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
     Some(load)
 }
 
-fn match_signs_in(tree: &Tree, x_t: T, hidden: usize) -> Option<(T, bool, T, bool)> {
+pub(crate) fn match_signs_in(tree: &Tree, x_t: T, hidden: usize) -> Option<(T, bool, T, bool)> {
     if tree.root(x_t) {
         return None;
     }
@@ -712,7 +769,9 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
 /// Fuses decode rotated trellis MoE stages through Mix.
 fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = DecodeMoeTune::of(&tree.knobs);
-    let m = match_moe_chain(tree, at)?;
+    let Some(m) = match_moe_chain(tree, at) else {
+        return super::moe_decode_plain::propose_plain_decode(tree, at, &tune);
+    };
     if m.rows > tune.max_rows() || m.total_rows >= m.pre_min {
         return None;
     }
@@ -748,177 +807,44 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         total_rows
     };
     let split_k = pick_split_k(gate.k, gate.n, max_slots, tune.fc1_split_k());
-
-    let mut fc1_flags = 0u32;
-    if grouped {
-        fc1_flags |= DEC_GROUPED;
-    }
-    if x_bf16 {
-        fc1_flags |= DEC_X_BF16;
-    }
-    if let Some((_, sg_bf16)) = signs_in {
-        fc1_flags |= DEC_HAS_SIGNS_IN;
-        if sg_bf16 {
-            fc1_flags |= DEC_SIGNS_IN_BF16;
-        }
-        if gate.x_bf16 {
-            fc1_flags |= DEC_X_ROUND_BF16;
-        }
-    }
-    if up.post == 3 {
-        fc1_flags |= DEC_UP_SOFTCAP;
-    }
-    if gate.o_bf16 {
-        fc1_flags |= DEC_UP_Y_BF16;
-    }
-    if gate.post == 4 {
-        fc1_flags |= DEC_GATE_SOFTCAP;
-    }
-    if down.x_bf16 {
-        fc1_flags |= DEC_INNER_BF16;
-    }
-
-    let mut down_flags = 0u32;
-    if grouped {
-        down_flags |= DEC_GROUPED;
-    }
-    if down.post == 1 {
-        down_flags |= DEC_HAS_SIGNS_OUT;
-        if down.o_bf16 {
-            down_flags |= DEC_SIGNS_OUT_BF16;
-        }
-    }
-    if down.y_bf16 {
-        down_flags |= DEC_DOWN_Y_BF16;
-    }
-    if tree.node(w_t).form.name() == "bf16" {
-        down_flags |= DEC_W_BF16;
-    }
-
-    let out_bf16 = node.form.name() == "bf16";
-    let chunks = gate.n / BLOCK;
-    let btab_len = max_slots * chunks * btab_chunk_words(grouped);
-    let out_len = rows * out_dim;
     let sk_ways: Vec<usize> = if tune.fc1_split_k() > 0 || split_k == 1 {
         vec![split_k]
     } else {
         vec![1, split_k]
     };
-    let mut drafts = Vec::with_capacity(4 * sk_ways.len());
-    for (way, &sk) in sk_ways.iter().enumerate() {
-        let mut local = 0usize;
-        let ids_read = if grouped {
-            drafts.push(
-                Draft::new(
-                    MoeGroup {
-                        total_rows,
-                        count: down.count,
-                        first: down.first,
-                        bm: DEC_BM,
-                    },
-                    [Read::Node(down_reads[2])],
-                    meta_len(total_rows, down.count, DEC_BM),
-                )
-                .choice(way),
-            );
-            local += 1;
-            Read::Draft(0)
-        } else {
-            Read::Node(down_reads[2])
-        };
-
-        let fc1_idx = local;
-        let mut fc1_reads = vec![
-            Read::Node(x_in),
-            ids_read,
-            Read::Node(gate_reads[1]),
-            Read::Node(gate_reads[3]),
-            Read::Node(gate_reads[4]),
-            Read::Node(up_reads[1]),
-            Read::Node(up_reads[3]),
-            Read::Node(up_reads[4]),
-            Read::Node(down_reads[3]),
-        ];
-        if let Some((sg_t, _)) = signs_in {
-            fc1_reads.push(Read::Node(sg_t));
-        }
-        drafts.push(
-            Draft::new(
-                DecFc1 {
-                    rows,
-                    total_rows,
-                    hidden: gate.k,
-                    ffn: gate.n,
-                    count: down.count,
-                    repeat: gate.repeat,
-                    first: down.first,
-                    max_slots,
-                    split_k: sk,
-                    gk2,
-                    gbook,
-                    uk2,
-                    ubook,
-                    flags: fc1_flags,
-                    up_cap: up.cap,
-                    gate_cap: gate.cap,
-                    gate_form: gate.form,
-                    up_form: up.form,
-                },
-                fc1_reads,
-                btab_len,
-            )
-            .scratch(2 * sk * total_rows * gate.n)
-            .counters(max_slots * chunks)
-            .choice(way),
-        );
-        local += 1;
-
-        let down_idx = local;
-        let mut down_step_reads = vec![
-            Read::Draft(fc1_idx),
-            ids_read,
-            Read::Node(down_reads[1]),
-            Read::Node(down_reads[4]),
-            Read::Node(w_t),
-        ];
-        if down.post == 1 {
-            down_step_reads.push(Read::Node(down_reads[5]));
-        }
-        drafts.push(
-            Draft::new(
-                DecDown {
-                    rows,
-                    total_rows,
-                    out_dim,
-                    ffn: down.k,
-                    count: down.count,
-                    k_top,
-                    first: down.first,
-                    max_slots,
-                    dk2,
-                    dbook,
-                    dual_ob: rows >= tune.dual_ob_min_rows(),
-                    flags: down_flags,
-                    down_form: down.form,
-                },
-                down_step_reads,
-                out_len,
-            )
-            .choice(way),
-        );
-
-        if out_bf16 {
-            drafts.push(
-                Draft::new(
-                    PtrCastBf16 { len: out_len },
-                    [Read::Draft(down_idx)],
-                    out_len,
-                )
-                .choice(way),
-            );
-        }
-    }
-    Some(drafts)
+    Some(super::moe_decode_plain::emit_decode_drafts(
+        super::moe_decode_plain::DecodeChain {
+            mix: Some((
+                w_t,
+                tree.node(w_t).form.name() == "bf16",
+                node.form.name() == "bf16",
+            )),
+            rows,
+            k_top,
+            out_dim,
+            total_rows,
+            down,
+            down_reads,
+            dk2,
+            dbook,
+            gate,
+            gate_reads,
+            gk2,
+            gbook,
+            up,
+            up_reads,
+            uk2,
+            ubook,
+            x_in,
+            x_bf16,
+            signs_in,
+            grouped,
+            max_slots,
+            split_k,
+            sk_ways,
+        },
+        &tune,
+    ))
 }
 
 cuda_rule!("picked_trellis_decode", propose_decode);
