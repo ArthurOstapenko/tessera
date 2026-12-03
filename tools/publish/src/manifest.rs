@@ -84,7 +84,8 @@ pub(crate) fn manifest(meta: &Meta, out: &Out, owners: &Owners, rel: &Release) -
     }
     // `dep:` names only dependencies that stay optional.
     let kept = |e: &String| e.strip_prefix("dep:").is_none_or(|d| optional.contains(d));
-    let features: Table = features(meta, out, owners)
+    let (features, gone) = features(meta, out, owners);
+    let features: Table = features
         .into_iter()
         .map(|(f, e)| {
             (
@@ -94,6 +95,19 @@ pub(crate) fn manifest(meta: &Meta, out: &Out, owners: &Owners, rel: &Release) -
         })
         .collect();
     doc.insert("features".into(), features.into());
+    if !gone.is_empty() {
+        // The code keeps its `cfg(feature = ...)` for the left-out features.
+        let names: Vec<String> = gone.iter().map(|f| format!("\"{f}\"")).collect();
+        let check = format!("cfg(feature, values({}))", names.join(", "));
+        let mut cfgs = Table::new();
+        cfgs.insert("level".into(), "warn".into());
+        cfgs.insert("check-cfg".into(), Value::Array(vec![check.into()]));
+        let mut rust = Table::new();
+        rust.insert("unexpected_cfgs".into(), cfgs.into());
+        let mut lints = Table::new();
+        lints.insert("rust".into(), rust.into());
+        doc.insert("lints".into(), lints.into());
+    }
     Ok(doc)
 }
 
@@ -109,10 +123,15 @@ fn dependencies(meta: &Meta, out: &Out, owners: &Owners, version: &str) -> Resul
             let (key, want) = match meta.packages.iter().position(|q| q.name == d.name) {
                 Some(q) if owners.get(&q) == Some(&out.name.as_str()) => continue,
                 Some(q) => {
-                    let other = owners.get(&q).ok_or(format!(
-                        "{} needs {}, which is in no crate",
-                        pkg.name, d.name
-                    ))?;
+                    let Some(other) = owners.get(&q) else {
+                        // A left-out crate behind a feature: the feature goes too.
+                        if d.optional {
+                            continue;
+                        }
+                        return Err(
+                            format!("{} needs {}, which is in no crate", pkg.name, d.name).into(),
+                        );
+                    };
                     (other.to_string(), linked(d, other, version))
                 }
                 None => (d.key().to_string(), external(d)),
@@ -204,20 +223,55 @@ fn entry(w: Want) -> Value {
     t.into()
 }
 
-/// Member features by name, with merged links made local.
-fn features(meta: &Meta, out: &Out, owners: &Owners) -> BTreeMap<String, BTreeSet<String>> {
+/// Member features, links made local, and the features left out.
+fn features(
+    meta: &Meta,
+    out: &Out,
+    owners: &Owners,
+) -> (BTreeMap<String, BTreeSet<String>>, BTreeSet<String>) {
     let mut all: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut gone = BTreeSet::new();
     for m in &out.members {
         let pkg = &meta.packages[m.pkg];
         for (name, entries) in &pkg.features {
+            if left_out(meta, owners, m.pkg, name) {
+                gone.insert(name.clone());
+                continue;
+            }
             let set = all.entry(name.clone()).or_default();
             for e in entries {
+                if dead(meta, owners, m.pkg, e) {
+                    continue;
+                }
                 let local = feature(meta, m.pkg, e, out, owners);
                 set.extend(local.filter(|l| l != name));
             }
         }
     }
-    all
+    (all, gone)
+}
+
+/// Whether all entries of feature `name` are [`dead`].
+fn left_out(meta: &Meta, owners: &Owners, p: usize, name: &str) -> bool {
+    let entries = &meta.packages[p].features[name];
+    !entries.is_empty() && entries.iter().all(|e| dead(meta, owners, p, e))
+}
+
+/// Whether `e` enables only left-out crates or features.
+fn dead(meta: &Meta, owners: &Owners, p: usize, e: &str) -> bool {
+    let pkg = &meta.packages[p];
+    let (key, feat) = match e.split_once('/') {
+        Some((dep, feat)) => (dep.trim_end_matches('?'), Some(feat)),
+        None if pkg.features.contains_key(e) => return left_out(meta, owners, p, e),
+        None => (e.strip_prefix("dep:").unwrap_or(e), None),
+    };
+    let Some(d) = pkg.dependencies.iter().find(|d| d.key() == key) else {
+        return false;
+    };
+    let Some(q) = meta.packages.iter().position(|q| q.name == d.name) else {
+        return false;
+    };
+    !owners.contains_key(&q) || feat.is_some_and(|f| dead(meta, owners, q, f))
 }
 
 fn feature(meta: &Meta, p: usize, e: &str, out: &Out, owners: &Owners) -> Option<String> {

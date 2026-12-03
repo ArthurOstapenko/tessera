@@ -71,6 +71,12 @@ impl Package {
     pub fn normal(&self) -> impl Iterator<Item = &Dep> {
         self.dependencies.iter().filter(|d| d.kind.is_none())
     }
+
+    /// crates.io rejects git dependencies.
+    pub fn has_git(&self) -> bool {
+        self.normal()
+            .any(|d| d.source.as_deref().is_some_and(|s| s.starts_with("git+")))
+    }
 }
 
 impl Dep {
