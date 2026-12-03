@@ -35,9 +35,13 @@ impl Pattern for Chain {
             let Term::Stage(stage) = &n.term else {
                 return None;
             };
-            stages.push(map_stage(stage)?);
-            let others = n.args.iter().enumerate().filter(|(i, _)| *i != via);
-            reads.extend(others.map(|(_, r)| *r));
+            if is_square(n) {
+                stages.push(MapStage::Square);
+            } else {
+                stages.push(map_stage(stage)?);
+                let others = n.args.iter().enumerate().filter(|(i, _)| *i != via);
+                reads.extend(others.map(|(_, r)| *r));
+            }
         }
         // An operand repeats when its length divides the rows.
         let span = |r: &T| match tree.elements(*r) {
@@ -55,10 +59,18 @@ impl Pattern for Chain {
     }
 }
 
+/// Whether `node` multiplies one tensor by itself (`x * x`).
+fn is_square(node: &crate::tree::Node) -> bool {
+    node.term == Term::Stage(Stage::Mul) && node.args.len() == 2 && node.args[0] == node.args[1]
+}
+
 /// The argument continuing `n`'s chain. Add and multiply commute.
 fn through(tree: &Tree, n: T) -> Option<usize> {
     let node = tree.node(n);
     let first = *node.args.first()?;
+    if is_square(node) {
+        return tree.joins_square(first).then_some(0);
+    }
     if tree.joins(first) {
         return Some(0);
     }

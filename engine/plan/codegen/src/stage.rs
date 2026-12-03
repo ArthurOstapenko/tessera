@@ -7,6 +7,8 @@ pub enum Row {
     Add,
     /// Multiplies by the operand row.
     Mul,
+    /// Squares each element.
+    Square,
     Scale,
     Shift,
     Min,
@@ -23,9 +25,10 @@ pub enum Row {
 }
 
 impl Row {
-    const ALL: [Row; 15] = [
+    const ALL: [Row; 16] = [
         Row::Add,
         Row::Mul,
+        Row::Square,
         Row::Scale,
         Row::Shift,
         Row::Min,
@@ -103,6 +106,7 @@ pub fn apply(stage: Row, out: &mut [f32], b: &[f32], s: f32) {
     match stage {
         Row::Add => out.iter_mut().zip(b).for_each(|(o, x)| *o += x),
         Row::Mul => out.iter_mut().zip(b).for_each(|(o, x)| *o *= x),
+        Row::Square => each(out, |v| v * v),
         Row::Scale => out.iter_mut().for_each(|o| *o *= s),
         Row::Shift => out.iter_mut().for_each(|o| *o += s),
         Row::Min => out.iter_mut().for_each(|o| *o = o.min(s)),

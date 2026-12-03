@@ -793,6 +793,16 @@ impl<'a> Tree<'a> {
         map && !self.root(t) && !self.closes_turn(t)
     }
 
+    /// Map stage read twice by one square.
+    pub(crate) fn joins_square(&self, t: T) -> bool {
+        let map = matches!(&self.node(t).term, Term::Stage(s) if map_stage(s).is_some());
+        map && !self.leaf(t)
+            && !self.appends(t)
+            && !self.is_output[t.0 as usize]
+            && self.readers[t.0 as usize] == 2
+            && !self.closes_turn(t)
+    }
+
     /// Region outputs a rule in `rules` covers become roots.
     pub(crate) fn end_regions(&mut self, rules: &[&Rule]) {
         let mut ends = Vec::new();

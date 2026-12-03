@@ -73,6 +73,8 @@ pub enum MapStage {
     Add,
     /// Multiplies by the next operand.
     Mul,
+    /// Squares the running value (`v * v`).
+    Square,
     Scale(f32),
     Shift(f32),
     Min(f32),
@@ -107,6 +109,7 @@ impl MapStage {
         match self {
             MapStage::Add => (Row::Add, 0.0),
             MapStage::Mul => (Row::Mul, 0.0),
+            MapStage::Square => (Row::Square, 0.0),
             MapStage::Scale(by) => (Row::Scale, *by),
             MapStage::Shift(by) => (Row::Shift, *by),
             MapStage::Min(hi) => (Row::Min, *hi),
@@ -234,6 +237,7 @@ fn stage_stmts(stages: &[MapStage], operand: &dyn Fn(usize) -> Expr) -> Vec<Stmt
                 taken += 1;
                 assign(Expr::bin(op, Expr::var("v"), operand(taken - 1)))
             }
+            MapStage::Square => assign(Expr::bin(BinOp::Mul, Expr::var("v"), Expr::var("v"))),
             MapStage::Scale(by) => assign(Expr::bin(
                 BinOp::Mul,
                 Expr::var("v"),
@@ -245,9 +249,11 @@ fn stage_stmts(stages: &[MapStage], operand: &dyn Fn(usize) -> Expr) -> Vec<Stmt
                 Expr::Float(f64::from(*by)),
             )),
             MapStage::Min(hi) => {
-                let neg_v = Expr::Neg(Box::new(Expr::var("v")));
-                let m = Expr::Call(Intrinsic::Max, vec![neg_v, Expr::Float(f64::from(-*hi))]);
-                assign(Expr::Neg(Box::new(m)))
+                let neg = |e| Expr::Neg(Box::new(e));
+                assign(neg(Expr::Call(
+                    Intrinsic::Max,
+                    vec![neg(Expr::var("v")), Expr::Float(f64::from(-*hi))],
+                )))
             }
             MapStage::Max(lo) => assign(Expr::Call(
                 Intrinsic::Max,
@@ -306,37 +312,12 @@ pub fn hash_stages(stages: &[MapStage], h: &mut impl Hasher) {
         match *stage {
             MapStage::Add => 0u8.hash(h),
             MapStage::Mul => 1u8.hash(h),
-            MapStage::Scale(by) => {
-                2u8.hash(h);
-                by.to_bits().hash(h);
-            }
-            MapStage::Shift(by) => {
-                3u8.hash(h);
-                by.to_bits().hash(h);
-            }
-            MapStage::Min(hi) => {
-                4u8.hash(h);
-                hi.to_bits().hash(h);
-            }
-            MapStage::Max(lo) => {
-                5u8.hash(h);
-                lo.to_bits().hash(h);
-            }
-            MapStage::Act(act) => {
-                6u8.hash(h);
-                let tag: u8 = match act {
-                    Act::Gelu => 8,
-                    Act::GeluTanh => 0,
-                    Act::Silu => 1,
-                    Act::Sigmoid => 2,
-                    Act::Relu => 3,
-                    Act::Softplus => 4,
-                    Act::Exp => 5,
-                    Act::Tanh => 6,
-                    Act::SignedSqrt => 7,
-                };
-                tag.hash(h);
-            }
+            MapStage::Square => 7u8.hash(h),
+            MapStage::Scale(v) => (2u8, v.to_bits()).hash(h),
+            MapStage::Shift(v) => (3u8, v.to_bits()).hash(h),
+            MapStage::Min(v) => (4u8, v.to_bits()).hash(h),
+            MapStage::Max(v) => (5u8, v.to_bits()).hash(h),
+            MapStage::Act(_) => (6u8, stage.row().0.code()).hash(h),
         }
     }
 }
