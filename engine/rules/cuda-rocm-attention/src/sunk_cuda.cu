@@ -194,7 +194,7 @@ struct CsSmem {
     alignas(16) u32 q_s[Q_SK > 0u ? CS_WARPS : 1u][Q_SK > 0u ? Q_SK : 1u][Q_SK > 0u ? 32u : 1u][Q_SK > 0u ? 4u : 1u];
     alignas(16) u32 r_s[USE_FP8 ? CS_WARPS : 1u][USE_FP8 ? 32u : 1u][USE_FP8 ? 4u : 1u];
     float q_inv_s[USE_FP8 ? CS_BQ : 1u];
-    u32 meta_s[10];
+    u32 meta_s[11];
     u32 wspan_s[CS_WARPS][4];
 };
 
@@ -705,20 +705,67 @@ TESSERA_FN void cs_attend_slot(
         cs_store_row<D, USE_FP8>(out, o_acc, 2u, e_row1, e_hq, heads, m_max1, l_sum1, sinks, sink_mode, tid & 3u);
 }
 
+// Whether row `r` starts a slot inside its query block.
+TESSERA_FN bool cs_inner_start(const u32* slots, u32 rows, u32 r) {
+    return (r < rows) && (r % CS_BQ != 0u) && (slots[r] != slots[r - 1u]);
+}
+
+// Inner starts below row `end`, counted by the whole block.
+TESSERA_FN u32 cs_count_starts(const u32* slots, u32 rows, u32 end, u32 tid) {
+    u32 n = 0u;
+    for (u64 b = 0u; b < end; b += CS_THREADS) {
+        u32 r = u32(b) + tid;
+        n += u32(__syncthreads_count((r < end) && cs_inner_start(slots, rows, r)));
+    }
+    return n;
+}
+
+// Row of inner start `e`, or CS_NONE when absent.
+TESSERA_FN u32 cs_nth_start(const u32* slots, u32 rows, u32 e, u32* scratch, u32 tid) {
+    u32 seen = 0u;
+    for (u64 b = 0u; b < rows; b += CS_THREADS) {
+        u32 r = u32(b) + tid;
+        bool hit = cs_inner_start(slots, rows, r);
+        u32 n = u32(__syncthreads_count(hit));
+        if (seen + n > e) {
+            u32 warp = tid >> 5u, lane = tid & 31u, ball = __ballot_sync(0xffffffffu, hit);
+            if (lane == 0u) scratch[warp] = __popc(ball);
+            __syncthreads();
+            u32 rank = seen + __popc(ball & ((1u << lane) - 1u));
+            for (u32 w = 0u; w < warp; w++) rank += scratch[w];
+            if (hit && rank == e) scratch[CS_WARPS] = r;
+            __syncthreads();
+            return scratch[CS_WARPS];
+        }
+        seen += n;
+    }
+    return CS_NONE;
+}
+
 template <u32 D, u32 KV_FMT, bool ALLOW_FP8 = true, typename QElem = float, typename OutElem = float>
 TESSERA_FN void cs_sunk_body(
     const QElem* q, const u8* k_buf, const u8* v_buf, const u32* slots, const u32* positions,
     const float* sinks, const float* rel_a, const u8* rel_b, const u32* page_table, OutElem* out,
     float scale, u32 rows, u32 keys, u32 heads, u32 kv_heads, u32 before, u32 after,
-    u32 sink_mode, u32 rel_win, u32 rel_mode, u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask) {
+    u32 sink_mode, u32 rel_win, u32 rel_mode, u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask,
+    u32 extra) {
     constexpr bool USE_FP8 = ALLOW_FP8 && (KV_FMT == 2u) && ((D >= 256u) ? CS_HAVE_FP8_256 : CS_HAVE_FP8);
     constexpr u32 KS = USE_FP8 ? (D / 32u) : (D / 16u);
     constexpr u32 Q_RK = CsSmem<D, USE_FP8>::Q_RK;
     __shared__ __align__(16) CsSmem<D, USE_FP8> sm;
     if (rows == 0u) return;
-    u32 n_qblk = (rows + CS_BQ - 1u) / CS_BQ;
+    u32 n_qblk = (rows + CS_BQ - 1u) / CS_BQ, tid = threadIdx.x;
+    // Blocks past the query blocks take inner slot passes.
+    u32 tiles = gridDim.x / heads - extra, at = blockIdx.x / heads, own = 0u;
     u32 q_rev, hq, hkv;
-    if constexpr (USE_FP8 && (D >= 256u)) {
+    if (at >= tiles) {
+        hq = blockIdx.x % heads;
+        hkv = hq / (heads / kv_heads);
+        u32 r = cs_nth_start(slots, rows, at - tiles, sm.meta_s, tid);
+        if (r == CS_NONE) return;
+        q_rev = (n_qblk - 1u) - r / CS_BQ;
+        own = r % CS_BQ + 1u;
+    } else if constexpr (USE_FP8 && (D >= 256u)) {
         u32 gqa = heads / kv_heads, per_kv = n_qblk * gqa;
         hkv = blockIdx.x / per_kv;
         if (hkv >= kv_heads) return;
@@ -733,7 +780,7 @@ TESSERA_FN void cs_sunk_body(
     }
     u32 q0 = ((n_qblk - 1u) - q_rev) * CS_BQ, live_q = (q0 < rows) ? min(rows - q0, CS_BQ) : 0u;
     if (live_q == 0u) return;
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, l = lane & 3u;
+    u32 warp = tid >> 5u, lane = tid & 31u, l = lane & 3u;
     u32 row0 = q0 + warp * 16u + (lane >> 2u), row1 = row0 + 8u;
     if (tid < CS_BQ) sm.slot_s[tid] = (tid < live_q) ? slots[q0 + tid] : CS_NONE;
     __syncthreads();
@@ -814,22 +861,25 @@ TESSERA_FN void cs_sunk_body(
     }
     bool uniform_slot = true;
     for (u32 j = 1u; j < live_q; j++) uniform_slot = uniform_slot && (sm.slot_s[j] == sm.slot_s[0]);
-    u32 limit = uniform_slot ? 1u : live_q;
-    if (tid == 0u) { sm.meta_s[0] = hq; sm.meta_s[1] = q0; sm.meta_s[2] = live_q; sm.meta_s[3] = limit; sm.meta_s[4] = hkv; sm.meta_s[9] = 0u; }
+    u32 limit = (own > 0u) ? own : (uniform_slot ? 1u : live_q);
+    // Next inner start index. Lower ones belong to extra blocks.
+    u32 next = (own == 0u && limit > 1u && extra > 0u) ? cs_count_starts(slots, rows, q0, tid) : extra;
+    if (tid == 0u) { sm.meta_s[0] = hq; sm.meta_s[1] = q0; sm.meta_s[2] = live_q; sm.meta_s[3] = limit; sm.meta_s[4] = hkv; sm.meta_s[9] = (own > 0u) ? own - 1u : 0u; sm.meta_s[10] = next; }
     __syncthreads();
     while (sm.meta_s[9] < sm.meta_s[3]) {
         u32 pass = sm.meta_s[9];
         u32 slot = sm.slot_s[pass];
         bool seen_before = false;
         for (u32 j = 0u; j < pass; j++) seen_before = seen_before || (sm.slot_s[j] == slot);
-        if (slot != CS_NONE && !seen_before) {
+        bool start = (pass > 0u) && (slot != sm.slot_s[pass - 1u]);
+        if (slot != CS_NONE && !seen_before && (!start || sm.meta_s[10] >= extra)) {
             cs_attend_slot<D, KV_FMT, USE_FP8>(
                 sm, q_a, r_a, k_buf, v_buf, positions, sinks, rel_a, rel_b, page_table,
                 out, slot, rows, keys, heads, kv_heads, before, after,
                 sink_mode, rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask, tid);
         }
         __syncthreads();
-        if (tid == 0u) sm.meta_s[9] = pass + 1u;
+        if (tid == 0u) { sm.meta_s[9] = pass + 1u; sm.meta_s[10] += u32(start); }
         __syncthreads();
     }
 }
@@ -841,10 +891,10 @@ extern "C" __global__ __launch_bounds__(128, MINB) void NAME(                   
     const float* sinks, const float* rel_a, const u8* rel_b, const u32* page_table, OUTELEM* out,\
     float scale, u32 rows, u32 keys, u32 heads, u32 kv_heads, u32 before, u32 after,            \
     u32 sink_mode, u32 rel_win, u32 rel_mode, u32 kept_mode, u32 kept_param, u32 page_shift,    \
-    u32 page_mask) {                                                                            \
+    u32 page_mask, u32 extra) {                                                                 \
     cs_sunk_body<DIM, FMT, ALLOW_FP8, QELEM, OUTELEM>(q, k_buf, v_buf, slots, positions, sinks, \
         rel_a, rel_b, page_table, out, scale, rows, keys, heads, kv_heads, before, after,       \
-        sink_mode, rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask);            \
+        sink_mode, rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask, extra);     \
 }
 #define CS_SUNK_ENTRY_OPT(NAME, DIM, FMT, MINB, ALLOW_FP8) \
     CS_SUNK_ENTRY_IO(NAME, DIM, FMT, MINB, ALLOW_FP8, float, float)

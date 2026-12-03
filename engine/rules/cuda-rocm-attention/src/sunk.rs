@@ -7,7 +7,7 @@ use tessera_device::{Backend, ROCM_LACKS, cuda_rule, needs, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
 };
 
 const CUDA_KERNEL: &str = include_str!("sunk_cuda.cu");
@@ -18,6 +18,12 @@ const THREADS: usize = WARPS * 32;
 
 fn cuda_bk(width: usize, fp8_mma: bool) -> usize {
     if width < 256 || fp8_mma { 64 } else { 16 }
+}
+
+tessera_lower::knob_table! {
+    kernel "flash_sunk_cuda" as FlashTune;
+    // Spread slots of a shared query block over extra blocks.
+    spread = 1, knob 0..=1;
 }
 
 tessera_device::device_module!(pub cuda_sunk_source = Cuda("sunk_cuda.kernel", CUDA_KERNEL));
@@ -77,9 +83,26 @@ struct SunkSpec {
     entry: &'static str,
     cuda: bool,
     fp8_mma: bool,
+    /// Whether extra blocks take inner slot passes.
+    spread: bool,
 }
 
 impl SunkSpec {
+    /// Extra blocks per head, one per slot past the first.
+    fn extra(&self) -> usize {
+        if self.spread { self.m.segments - 1 } else { 0 }
+    }
+
+    /// Timing sizes, with CUDA's extra blocks plus one.
+    fn sizes(&self) -> Vec<usize> {
+        let m = &self.m;
+        let mut out = vec![m.rows.most(), m.keys.most(), m.heads, m.width];
+        if self.cuda {
+            out.push(self.extra() + 1);
+        }
+        out
+    }
+
     fn smem(&self) -> usize {
         let meta = (BQ * 4) * 4;
         if self.cuda {
@@ -110,7 +133,7 @@ impl SunkSpec {
             } else {
                 bf16_total
             };
-            return body + meta + 128;
+            return body + meta + 144;
         }
         let bk = rocm_bk(self.m.width);
         let q = BQ * self.m.width * 2;
@@ -148,7 +171,7 @@ fn pf_emits(k: &FlashSunk, form: &dyn Stored) -> bool {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = self.0.name(),
-    sizes = [self.0.m.rows.most(), self.0.m.keys.most(), self.0.m.heads, self.0.m.width],
+    sizes = self.0.sizes(),
     work = self.0.m.rows.most() * self.0.m.heads * self.0.m.seen() * self.0.m.width,
     guess = if self.0.fp8_mma { GUESS * 0.24 } else { GUESS * 0.25 },
     accepts = self.0.m.accepts(input, form),
@@ -170,7 +193,7 @@ fn pf_emits(k: &FlashSunk, form: &dyn Stored) -> bool {
         self.0.fp8_mma,
         self.0.m.rel_win > 0,
         self.0.m.x_bf16,
-        self.0.m.y_bf16,
+        (self.0.m.y_bf16, self.0.extra()),
     )),
 )]
 struct FlashSunk(SunkSpec);
@@ -236,9 +259,12 @@ fn pf_load(k: &FlashSunk, len: usize) -> Option<Load> {
 
 fn pf_launches(k: &FlashSunk, step: &Step) -> Vec<Launch> {
     let m = &k.0.m;
-    let args = sunk_args(m, step, None, m.sink_mode);
+    let mut args = sunk_args(m, step, None, m.sink_mode);
+    if k.0.cuda {
+        args.push(Arg::count(k.0.extra()));
+    }
     let shape = Shape::Grid {
-        across: m.rows.most().div_ceil(BQ) * m.heads,
+        across: (m.rows.most().div_ceil(BQ) + k.0.extra()) * m.heads,
         down: 1,
         threads: THREADS,
     };
@@ -288,6 +314,7 @@ fn check_sunk_for(
         entry,
         cuda,
         fp8_mma,
+        spread: cuda && FlashTune::of(&tree.knobs).spread() > 0,
     };
     Some(Ok(vec![Draft::new(
         FlashSunk(spec),
