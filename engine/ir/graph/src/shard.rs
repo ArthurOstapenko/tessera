@@ -379,18 +379,25 @@ fn gathered(g: &Graph, id: NodeId, rank: usize) -> Option<u32> {
     (ty.rank() == rank && ty.placement == Placement::Replicated).then_some(w)
 }
 
-/// The routed down matmul feeding `id`.
-fn down_matmul(g: &Graph, mut id: NodeId, routed_norm: bool) -> Option<(NodeId, u32)> {
+/// The routed down matmul and node before any post-down norm.
+fn down_matmul(g: &Graph, mut id: NodeId) -> Option<(NodeId, u32, Option<NodeId>)> {
+    let mut sum_at = None;
     loop {
         let node = g.node(id);
         match &node.op {
-            Op::Matmul => return gathered(g, node.args[1], 3).map(|w| (id, w)),
+            Op::Matmul => return gathered(g, node.args[1], 3).map(|w| (id, w, sum_at)),
             Op::Row(r)
                 if r.0.iter().all(|s| {
                     matches!(s, Stage::Hadamard { .. } | Stage::Mul | Stage::Scale(_))
-                        || (routed_norm && keeps_zero(s))
+                        || keeps_zero(s)
                 }) =>
             {
+                if r.0
+                    .iter()
+                    .any(|s| !matches!(s, Stage::Hadamard { .. } | Stage::Mul | Stage::Scale(_)))
+                {
+                    sum_at = Some(node.args[0]);
+                }
                 id = node.args[0];
             }
             _ => return None,
@@ -403,7 +410,7 @@ fn split_moe(g: &Graph, id: NodeId, parts: &Parts, grid: Option<u32>) -> Option<
     if !matches!(g.node(id).op, Op::Mix(_)) || g.node(id).ty.placement != Placement::Replicated {
         return None;
     }
-    let (down, down_w) = down_matmul(g, g.node(id).args[0], false)?;
+    let (down, down_w, sum_at) = down_matmul(g, g.node(id).args[0])?;
     let whole = poly(&g.dims, &g.weights[down_w as usize].ty.shape.0[2])
         .ok()?
         .as_const()? as usize;
@@ -459,13 +466,14 @@ fn split_moe(g: &Graph, id: NodeId, parts: &Parts, grid: Option<u32>) -> Option<
         pending.extend(node.args.iter().copied());
     }
     out.weights[down_w as usize].ty.placement = place_3d(2);
+    let target = sum_at.unwrap_or(id);
     let sum = Node {
         op: Op::Row(Row(vec![Stage::AllReduce])),
-        args: vec![id],
-        ty: g.node(id).ty.clone(),
+        args: vec![target],
+        ty: g.node(target).ty.clone(),
         numerics: Some(Numerics::default()),
     };
-    insert(&mut out, id, sum);
+    insert(&mut out, target, sum);
     Some(out)
 }
 
@@ -494,7 +502,7 @@ fn route(g: &Graph) -> Graph {
         .filter(|&id| {
             matches!(g.node(id).op, Op::Mix(_))
                 && g.node(id).ty.placement != Placement::Partial
-                && down_matmul(g, g.node(id).args[0], true).is_some()
+                && down_matmul(g, g.node(id).args[0]).is_some()
         })
         .collect();
     for id in mixes.into_iter().rev() {

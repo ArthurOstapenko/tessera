@@ -375,32 +375,31 @@ fn routed_norm() -> Graph {
 #[test]
 fn routed_norm_shards() {
     let g = routed_norm();
-    for moe in [MoeShard::Ep, MoeShard::Tp] {
-        let s = shard_mode(&g, &Parts::even(2), &|_, _, _, _| true, moe).unwrap();
-        assert!(s.whole.is_empty(), "{moe:?}: {:?}", s.whole);
-        assert_eq!(
-            placements(&s.graph),
-            [
-                Replicated,
-                Placement::split(0),
-                Placement::split(0),
-                Replicated
-            ]
-        );
-        assert!(
-            s.graph
-                .nodes
-                .iter()
-                .any(|n| n.ty.placement == Routed && matches!(&n.op, Op::Row(r) if r.0.len() == 2))
-        );
-        assert_eq!(
-            s.graph
-                .nodes
-                .iter()
-                .filter(|n| n.op == Op::Row(Row(vec![Stage::AllReduce])))
-                .count(),
-            1
-        );
+    let ep = [
+        Replicated,
+        Placement::split(0),
+        Placement::split(0),
+        Replicated,
+    ];
+    let tp = [
+        Replicated,
+        Placement::split(1),
+        Placement::split(2),
+        Replicated,
+    ];
+    for (ffn, moe, want) in [
+        (6, MoeShard::Ep, ep),
+        (6, MoeShard::Tp, ep),
+        (512, MoeShard::Tp, tp),
+    ] {
+        let mut h = g.clone();
+        *h.dims.iter_mut().find(|d| d.name == Ffn).unwrap() = Dim::fixed(Ffn, ffn);
+        let s = shard_mode(&h, &Parts::even(2), &|_, _, _, _| true, moe).unwrap();
+        assert!(s.whole.is_empty() && placements(&s.graph) == want);
+        let at = |f: fn(&Node) -> bool| s.graph.nodes.iter().position(f).unwrap();
+        let sum = at(|n| n.op == Op::Row(Row(vec![Stage::AllReduce])));
+        let norm = at(|n| matches!(&n.op, Op::Row(r) if r.0.len() == 2));
+        assert_eq!(ffn == 512, sum < norm);
     }
 }
 
