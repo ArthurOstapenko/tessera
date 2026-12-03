@@ -27,9 +27,9 @@ jobs:
   commits:
     # No Co-Authored-By lines crediting AI tools.
     if: github.event.pull_request.draft != true
-    # An orble runner for this org's branches. A fork's code runs on
-    # a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
+    # The org's build-pool runners for this org's branches. A fork's code
+    # runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64"]') || 'ubuntu-slim' }}
     permissions:
       contents: read
       actions: write
@@ -122,10 +122,12 @@ jobs:
 
   stickler:
     # Code-shape rules, task maps and prose style in one pass.
-    # Near-copy embeddings run in `similarity` on a hosted runner.
+    # Near-copy embeddings run in `similarity`.
     needs: changes
     if: needs.changes.outputs.reuse != 'true'
-    runs-on: ubuntu-slim
+    # The org's build-pool runners for this org's branches. A fork's code
+    # runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64"]') || 'ubuntu-slim' }}
     permissions:
       contents: read
       actions: write
@@ -157,12 +159,21 @@ jobs:
     # CPU and CUDA host code. The CUDA driver loads at runtime.
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
-    runs-on: ubuntu-latest
+    # The org's build-pool runners for this org's branches. A fork's code
+    # runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64"]') || 'ubuntu-latest' }}
+    env:
+      # The pod is capped at 4 CPUs and 8 GiB, but nproc shows the host's cores.
+      CARGO_BUILD_JOBS: 4
+      NEXTEST_TEST_THREADS: 4
     permissions:
       contents: read
       actions: write
     steps:
       - uses: actions/checkout@v4
+      # rustc needs a C toolchain to link build scripts. The build-pool image has none.
+      - if: runner.environment == 'self-hosted'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential
       - uses: kindlingai/tessera-stickler@v0.4.20
         with:
           include: none
@@ -201,12 +212,20 @@ jobs:
     # to main runs them again.
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name == 'merge_group'
-    runs-on: ubuntu-latest
+    # The org's build-pool runners for this org's branches. A merge group
+    # only holds those, so it never takes the hosted fallback.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64"]') || 'ubuntu-latest' }}
+    env:
+      # The pod is capped at 4 CPUs and 8 GiB, but nproc shows the host's cores.
+      CARGO_BUILD_JOBS: 4
+      NEXTEST_TEST_THREADS: 4
     permissions:
       contents: read
       actions: write
     steps:
       - uses: actions/checkout@v4
+      # rustc needs a C toolchain to link build scripts. The build-pool image has none.
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
@@ -231,7 +250,9 @@ jobs:
     name: features (${{ matrix.features || 'none' }})
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
-    runs-on: ubuntu-latest
+    # The org's build-pool runners for this org's branches. A fork's code
+    # runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64"]') || 'ubuntu-latest' }}
     permissions:
       contents: read
       actions: write
@@ -243,8 +264,13 @@ jobs:
     # dependencies do not compile again on each run.
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # The pod is capped at 4 CPUs and 8 GiB, but nproc shows the host's cores.
+      CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@v4
+      # rustc needs a C toolchain to link build scripts. The build-pool image has none.
+      - if: runner.environment == 'self-hosted'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
@@ -272,12 +298,20 @@ jobs:
     # The llguidance guide, behind its off-by-default feature.
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
-    runs-on: ubuntu-latest
+    # The org's build-pool runners for this org's branches. A fork's code
+    # runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64"]') || 'ubuntu-latest' }}
+    env:
+      # The pod is capped at 4 CPUs and 8 GiB, but nproc shows the host's cores.
+      CARGO_BUILD_JOBS: 4
     permissions:
       contents: read
       actions: write
     steps:
       - uses: actions/checkout@v4
+      # rustc needs a C toolchain to link build scripts. The build-pool image has none.
+      - if: runner.environment == 'self-hosted'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
@@ -339,7 +373,9 @@ jobs:
     # and allow.toml pairs that allow nothing. The pull request ran it,
     # so the merge queue skips it.
     if: github.event_name != 'merge_group' && github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
+    # The org's build-pool runners for this org's branches. A fork's code
+    # runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64"]') || 'ubuntu-latest' }}
     permissions:
       contents: read
       actions: write
@@ -349,6 +385,9 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+      # The stickler action calls gh. The build-pool image has none.
+      - if: runner.environment == 'self-hosted'
+        run: command -v gh || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gh; }
       - uses: kindlingai/tessera-stickler@v0.4.20
         with:
           include: simcheck
