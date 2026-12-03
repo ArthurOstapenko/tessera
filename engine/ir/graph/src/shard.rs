@@ -1,6 +1,11 @@
 //! Tensor parallel splits matmuls. Expert parallel splits sets.
 
+mod coalesce;
+#[cfg(test)]
+mod coalesce_test;
 mod ragged;
+
+use coalesce::coalesce_moe_sums as coalesce_pass;
 
 use crate::infer::{infer, keeps_zero, poly};
 use crate::node::{Graph, Node, NodeId, Op, Row, Select, View};
@@ -112,6 +117,11 @@ pub fn shard_mode(
     }
     verify(&out)?;
     Ok(Sharded { graph: out, whole })
+}
+
+/// Coalesces paired MoE `AllReduce` sums on two ranks.
+pub fn coalesce_moe_sums(g: &Graph, ranks: usize) -> Graph {
+    retype(&coalesce_pass(g, ranks)).unwrap_or_else(|_| g.clone())
 }
 
 /// Drops each split a failed op reads, until it types.

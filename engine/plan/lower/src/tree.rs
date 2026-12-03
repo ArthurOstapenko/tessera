@@ -4,7 +4,7 @@ mod own;
 
 use crate::Extent;
 use crate::Share;
-use crate::form::{F32_FORM, Load, Pins, Site};
+use crate::form::{F32_FORM, FP8_FORM, INT4_FORM, Load, Pins, Site};
 use crate::kernels::MapStage;
 use crate::recipe::{Compute, Knobs};
 use crate::rule::Rule;
@@ -485,15 +485,20 @@ impl<'a> Tree<'a> {
                 Op::View(View::Reshape(_)) => tree.node(args[0]).form,
                 _ if !n.ty.dtype.is_float() => tessera_codegen::form::of(n.ty.dtype),
                 Op::Append(k) if pins.kept.name() == "int4" => {
-                    if mla_int4.mla_kept.get(*k as usize).copied().unwrap_or(false) {
-                        crate::form::INT4_FORM
-                    } else if mla_int4.has_mla_kept {
-                        crate::form::FP8_FORM
-                    } else {
-                        crate::form::INT4_FORM
-                    }
+                    let is_mla = mla_int4.mla_kept.get(*k as usize).copied().unwrap_or(false);
+                    let fp8 = mla_int4.has_mla_kept && !is_mla;
+                    if fp8 { FP8_FORM } else { INT4_FORM }
                 }
                 _ if exact[i] => F32_FORM,
+                Op::View(View::Concat) if n.ty.placement == Placement::Partial => {
+                    let f = tree.node(args[0]).form;
+                    let same = |&a| tree.node(a).form.name() == f.name();
+                    if args.iter().all(same) { f } else { F32_FORM }
+                }
+                Op::View(View::Slice { .. }) if roles[i].is_none() => match tree.node(args[0]) {
+                    s if s.term == Term::Stage(Stage::AllReduce) => s.form,
+                    _ => pinned_form(pins, &n.op, None, None, in_moe[i]),
+                },
                 op => pinned_form(pins, op, None, roles[i], in_moe[i]),
             };
             // Kernels read whole blocks, so a row holds whole ones.
