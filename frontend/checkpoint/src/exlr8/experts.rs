@@ -96,6 +96,21 @@ impl Widths {
         }
     }
 
+    /// Checks manifest projections against `projs`, reporting if shared.
+    pub(crate) fn check_layer(&self, layer: usize, projs: &[Proj]) -> Result<bool, String> {
+        for shared in [false, true] {
+            for p in Proj::ALL {
+                if !projs.contains(&p) && self.map.contains_key(&(layer, shared, p)) {
+                    let kind = if shared { "shared." } else { "" };
+                    return Err(format!("layer {layer}: {kind}{} absent in index", p.name()));
+                }
+            }
+        }
+        Ok(Proj::ALL
+            .iter()
+            .any(|&p| self.map.contains_key(&(layer, true, p))))
+    }
+
     /// Parses manifest `"layers"` entries into `self`.
     pub(crate) fn parse(&mut self, value: &serde_json::Value) -> Result<(), String> {
         if value.is_null() {
@@ -281,6 +296,11 @@ pub(crate) fn has_gate(idx: &File) -> bool {
     idx.slices()
         .iter()
         .any(|s| s.name.ends_with(".gate.svh") && !s.name.starts_with("shared."))
+}
+
+/// Whether the layer index stores a shared expert.
+pub(crate) fn has_shared(idx: &File) -> bool {
+    idx.slices().iter().any(|s| s.name.starts_with("shared."))
 }
 
 /// Routed and shared widths, experts, and ffn from index.
@@ -629,6 +649,34 @@ pub(crate) fn side_vectors(shared: bool, k2: u32, proj: Proj) -> (String, String
             format!("{pre}{tag}.{p}.su_block"),
         ),
     }
+}
+
+/// Checks shared side vectors and signs.
+pub(crate) fn check_shared_side(
+    idx: &File,
+    layer: usize,
+    k2: u32,
+    proj: Proj,
+) -> Result<(), String> {
+    let (chan, block) = side_vectors(true, k2, proj);
+    for key in [chan, block] {
+        if idx.shape(&key).is_none() {
+            return Err(format!(
+                "layer {layer}: {}.safetensors lacks {key}",
+                index_file(layer)
+            ));
+        }
+    }
+    let sign = if proj == Proj::Down { "out" } else { "in" };
+    if idx.shape(&format!("shared.signs.{sign}")).is_none()
+        && idx.shape(&format!("signs.{sign}")).is_none()
+    {
+        return Err(format!(
+            "layer {layer}: {}.safetensors lacks signs.{sign}",
+            index_file(layer)
+        ));
+    }
+    Ok(())
 }
 
 /// Identifies one expert projection for checksum verification.

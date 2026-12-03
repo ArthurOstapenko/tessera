@@ -18,7 +18,13 @@ fn write_layer(dir: &Path, layer: usize, widths: &[u32], suffix: &str) {
     write_layer_projs(dir, layer, widths, suffix, true);
 }
 
-fn write_layer_projs(dir: &Path, layer: usize, widths: &[u32], suffix: &str, gated: bool) {
+pub(crate) fn write_layer_projs(
+    dir: &Path,
+    layer: usize,
+    widths: &[u32],
+    suffix: &str,
+    gated: bool,
+) {
     let projs: &[&str] = if gated {
         &["gate", "up", "down"]
     } else {
@@ -123,7 +129,7 @@ fn write_layer_projs(dir: &Path, layer: usize, widths: &[u32], suffix: &str, gat
     write(&idx_path, &index);
 }
 
-fn write_dense_stubs(dir: &Path, layers: usize) {
+pub(crate) fn write_dense_stubs(dir: &Path, layers: usize) {
     let norm = || ("norm.weight", "F32", vec![1], floats(&[1.0]));
     write(&dir.join("dense/exlr8-vocab.safetensors"), &[norm()]);
     for l in 0..layers {
@@ -132,13 +138,13 @@ fn write_dense_stubs(dir: &Path, layers: usize) {
     }
 }
 
-fn write_manifest(dir: &Path, name: &str, json: &str) {
+pub(crate) fn write_manifest(dir: &Path, name: &str, json: &str) {
     let path = dir.join(format!("manifests/exlr8-manifest-{name}.json"));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, json).unwrap();
 }
 
-fn form_name(release: &Release, name: &str) -> &'static str {
+pub(crate) fn form_name(release: &Release, name: &str) -> &'static str {
     let slices = release.slices();
     match slices.iter().find(|s| s.name == name).map(|s| s.stored) {
         Some(Stored::Form(f)) => f.name(),
@@ -965,5 +971,13 @@ fn non_gated_experts() {
     std::fs::write(&k3, raw).unwrap();
     let bad = Release::open(&dir).manifest("ng").unwrap();
     assert!(bad.floats(&format!("{at}experts.up.su")).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shared_expert_layout_diagnostics() {
+    let dir = tessera_testkit::scratch(&format!("{}-exlr8-shared-diag", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    crate::exlr8_test::check_shared_layout_diagnostics(&dir);
     std::fs::remove_dir_all(dir).unwrap();
 }

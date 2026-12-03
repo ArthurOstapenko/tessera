@@ -627,3 +627,125 @@ fn check_fp8_g128(dir: &std::path::Path) {
     assert_eq!(FP8_G128.unpack_all(&ep), r.floats(n).unwrap());
     assert_eq!(Offer::packed_rows(&r, n, (3, 4)).unwrap(), &ep[792..1848]);
 }
+
+/// Shared expert missing-code, partial-manifest, extra-projection, and routed-only cases.
+pub(crate) fn check_shared_layout_diagnostics(dir: &Path) {
+    use crate::exlr8_experts_test::{
+        form_name, write_dense_stubs, write_layer_projs, write_manifest,
+    };
+    let sub = dir.join("shared");
+    write_dense_stubs(&sub, 2);
+    write_layer_projs(&sub, 1, &[2, 3, 4], ".mul1", false);
+    for (name, body) in [
+        (
+            "ergo",
+            r#"{"layers":{"1":{"up":2,"down":2,"shared":{"up":4,"down":4}}}}"#,
+        ),
+        (
+            "partial",
+            r#"{"layers":{"1":{"up":2,"down":2,"shared":{"up":4}}}}"#,
+        ),
+        (
+            "gate",
+            r#"{"layers":{"1":{"up":2,"down":2,"shared":{"up":4,"down":4,"gate":5}}}}"#,
+        ),
+    ] {
+        write_manifest(&sub, name, body);
+    }
+    let ok_partial = Release::open(&sub).manifest("partial").unwrap();
+    assert!(ok_partial.notes().is_empty());
+    let at = "model.layers.1.mlp.shared_experts.";
+    assert_eq!(
+        form_name(&ok_partial, &format!("{at}up_proj.weight")),
+        "trellis_k4_mul1_rot"
+    );
+    assert_eq!(
+        form_name(&ok_partial, &format!("{at}down_proj.weight")),
+        "trellis_k3_mul1_rot"
+    );
+    let expect = |r: Release, msg: &str| {
+        assert!(r.slices().iter().all(|s| !s.name.contains("layers.1.mlp.")));
+        assert_eq!(r.notes(), [msg]);
+    };
+    let no3 = "layer 1: experts/exlr8-layer-001.index.safetensors has no experts/exlr8-layer-001.k3.safetensors";
+    let no4 = "layer 1: experts/exlr8-layer-001.index.safetensors has no experts/exlr8-layer-001.k4.safetensors";
+    std::fs::remove_file(sub.join("experts/exlr8-layer-001.k3.safetensors")).unwrap();
+    expect(Release::open(&sub).manifest("partial").unwrap(), no3);
+    expect(
+        Release::open(&sub).manifest("gate").unwrap(),
+        "layer 1: shared.gate absent in index",
+    );
+    expect(Release::open(&sub).width(2), no3);
+    std::fs::remove_file(sub.join("experts/exlr8-layer-001.k4.safetensors")).unwrap();
+    expect(Release::open(&sub).manifest("ergo").unwrap(), no4);
+    let ro = dir.join("routed_only");
+    write_dense_stubs(&ro, 2);
+    let z = halves(&vec![1.0; 256]);
+    write(
+        &ro.join("experts/exlr8-layer-001.index.safetensors"),
+        &[
+            ("signs.in", "I8", vec![128], vec![1u8; 128]),
+            ("signs.out", "I8", vec![128], vec![1u8; 128]),
+            ("k2.up.svh", "F16", vec![2, 128], z.clone()),
+            ("k2.down.suh", "F16", vec![2, 128], z),
+        ],
+    );
+    let c = vec![0u8; 2 * 128 * 128 * 4 / 16];
+    write(
+        &ro.join("experts/exlr8-layer-001.k2.safetensors"),
+        &[
+            ("trellis.up.mul1", "U8", vec![c.len()], c.clone()),
+            ("trellis.down.mul1", "U8", vec![c.len()], c),
+        ],
+    );
+    let ro_rel = Release::open(&ro).width(2);
+    assert!(ro_rel.notes().is_empty());
+    assert!(
+        ro_rel
+            .slices()
+            .iter()
+            .any(|s| s.name.ends_with("experts.up.weight"))
+    );
+    assert!(
+        ro_rel
+            .slices()
+            .iter()
+            .all(|s| !s.name.contains("shared_experts."))
+    );
+    let part = dir.join("partial_side");
+    write_dense_stubs(&part, 2);
+    let z1 = halves(&vec![1.0; 128]);
+    let b1 = halves(&[1.0]);
+    write(
+        &part.join("experts/exlr8-layer-001.index.safetensors"),
+        &[
+            ("signs.in", "I8", vec![128], vec![1u8; 128]),
+            ("signs.out", "I8", vec![128], vec![1u8; 128]),
+            ("k2.up.svh", "F16", vec![2, 128], halves(&vec![1.0; 256])),
+            ("k2.down.suh", "F16", vec![2, 128], halves(&vec![1.0; 256])),
+            ("shared.k3.up.svh", "F16", vec![1, 128], z1),
+            ("shared.k3.up.su_block", "F16", vec![1, 1], b1.clone()),
+            ("shared.k3.down.sv_block", "F16", vec![1, 1], b1),
+        ],
+    );
+    let c2 = vec![0u8; 2 * 128 * 128 * 4 / 16];
+    let c3 = vec![0u8; 128 * 128 * 6 / 16];
+    write(
+        &part.join("experts/exlr8-layer-001.k2.safetensors"),
+        &[
+            ("trellis.up.mul1", "U8", vec![c2.len()], c2.clone()),
+            ("trellis.down.mul1", "U8", vec![c2.len()], c2),
+        ],
+    );
+    write(
+        &part.join("experts/exlr8-layer-001.k3.safetensors"),
+        &[
+            ("shared.trellis.up.mul1", "U8", vec![c3.len()], c3.clone()),
+            ("shared.trellis.down.mul1", "U8", vec![c3.len()], c3),
+        ],
+    );
+    expect(
+        Release::open(&part).width(2),
+        "layer 1: experts/exlr8-layer-001.index.safetensors lacks shared.k3.down.suh",
+    );
+}

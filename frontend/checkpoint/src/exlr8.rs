@@ -339,11 +339,19 @@ impl Release {
     fn expert_forms(&self, layer: usize) -> Result<experts::Forms, String> {
         let index = experts::index_file(layer);
         let projs = self.expert_projs(layer);
-        let (mut routed, mut shared, mut shared_n) = ([None; 3], [None; 3], 0usize);
+        let in_manifest = match self.dense() {
+            Some(d) => d.experts.check_layer(layer, projs)?,
+            None => false,
+        };
+        let want_shared = in_manifest
+            || self
+                .with(&index, |f| Ok(experts::has_shared(f)))
+                .unwrap_or(false);
+        let (mut routed, mut shared) = ([None; 3], [None; 3]);
         for &p in projs {
             let kr = self.expert_width(layer, false, p);
             let ks = self.expert_width(layer, true, p);
-            let book = |k2: u32| -> Result<Codebook, String> {
+            let book = |k2: u32, is_shared: bool| -> Result<Codebook, String> {
                 let file = experts::codes_file(layer, k2);
                 if !self.exists(&file) {
                     return Err(format!(
@@ -351,16 +359,18 @@ impl Release {
                     ));
                 }
                 let book = self
-                    .with(&file, |f| experts::codebook(f, false, p))
+                    .with(&file, |f| experts::codebook(f, is_shared, p))
                     .map_err(|e| format!("layer {layer}: {file}.safetensors: {e}"))?;
                 let tag = experts::width_tag(k2);
-                trellis::form_for_half(k2, book)
-                    .map(|_| book)
-                    .ok_or_else(|| {
-                        format!("layer {layer}: {file}.safetensors lacks {tag} {book:?}")
-                    })
+                let ok = match is_shared {
+                    true => trellis::turned_for_half(k2, book).is_some(),
+                    false => trellis::form_for_half(k2, book).is_some(),
+                };
+                ok.then_some(book).ok_or_else(|| {
+                    format!("layer {layer}: {file}.safetensors lacks {tag} {book:?}")
+                })
             };
-            let rbook = book(kr)?;
+            let rbook = book(kr, false)?;
             routed[p as usize] = Some(match self.expert_mix(layer, p) {
                 // Every width's file must use one codebook.
                 Some(each) => {
@@ -372,7 +382,7 @@ impl Release {
                                 p.name()
                             ));
                         }
-                        if book(k2)? != rbook {
+                        if book(k2, false)? != rbook {
                             return Err(format!("layer {layer}: mixed {} codebooks", p.name()));
                         }
                     }
@@ -384,20 +394,15 @@ impl Release {
                     format!("layer {layer}: {tag} {rbook:?} unsupported")
                 })?,
             });
-            let sform = self
-                .with(&experts::codes_file(layer, ks), |f| {
-                    experts::codebook(f, true, p)
-                })
-                .ok()
-                .and_then(|book| trellis::turned_for_half(ks, book));
-            if let Some(f) = sform {
-                shared[p as usize] = Some(f);
-                shared_n += 1;
+            if want_shared {
+                shared[p as usize] = trellis::turned_for_half(ks, book(ks, true)?);
+                self.with(&index, |f| Ok(experts::check_shared_side(f, layer, ks, p)))
+                    .map_err(|e| format!("layer {layer}: {index}.safetensors: {e}"))??;
             }
         }
         Ok(experts::Forms {
             routed,
-            shared: (shared_n == projs.len()).then_some(shared),
+            shared: want_shared.then_some(shared),
         })
     }
 
