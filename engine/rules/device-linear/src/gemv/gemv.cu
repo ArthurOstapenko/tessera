@@ -24,7 +24,7 @@
 #define GEMV_MXFP8_LOAD 0
 #endif
 #ifndef GEMV_MXFP8_UNROLL
-#define GEMV_MXFP8_UNROLL 8
+#define GEMV_MXFP8_UNROLL 4
 #endif
 #ifndef GEMV_BF16_BLK
 #define GEMV_BF16_BLK 2
@@ -41,24 +41,13 @@
 
 #if defined(TESSERA_CUDA)
 
-static __device__ __forceinline__ uint4 fg_ld_cs4(const void* p) {
-    uint4 v;
-    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-        : "l"(p));
-    return v;
-}
-
-static __device__ __forceinline__ uint2 fg_ld_cs2(const void* p) {
-    uint2 v;
-    asm("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
-    return v;
-}
-
 static __device__ __forceinline__ uint4 fg_mxfp8_ld4(const void* p, u64 pol) {
 #if GEMV_MXFP8_LOAD == 1
     (void)pol;
-    return fg_ld_cs4(p);
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
 #elif GEMV_MXFP8_LOAD == 2
     return fg_ld_evict4(p, pol);
 #else
@@ -69,7 +58,9 @@ static __device__ __forceinline__ uint4 fg_mxfp8_ld4(const void* p, u64 pol) {
 
 static __device__ __forceinline__ uint2 fg_mxfp8_ld2(const void* p) {
 #if GEMV_MXFP8_LOAD == 1
-    return fg_ld_cs2(p);
+    uint2 v;
+    asm("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
 #else
     return fg_ld_nc2(p);
 #endif
@@ -78,25 +69,22 @@ static __device__ __forceinline__ uint2 fg_mxfp8_ld2(const void* p) {
 template <u32 BLK_THREADS>
 static __device__ __forceinline__ void fg_stage_chunk(u32* x_h, const mma::x_t* x,
                                                       u32 base, u32 threads = 256u) {
-    for (u32 t = threadIdx.x; t < threads; t += BLK_THREADS) {
+    for (u32 t = threadIdx.x; t < threads; t += BLK_THREADS)
         *reinterpret_cast<float4*>(x_h + (t << 2)) = mma::load_x4(x + base + (t << 2));
-    }
     if constexpr (BLK_THREADS > 32u) prim::block_sync();
     else __syncwarp();
 }
 
-static __device__ __forceinline__ float fg_dot8_step(float acc, const mma::x_t* x,
-                                                     const u16* wr, u32 i) {
+static __device__ __forceinline__ float fg_dot4_bf16(float acc, u32 h0, u32 h1, float4 xv) {
+    return fmaf(__uint_as_float(h0 << 16), xv.x,
+                fmaf(__uint_as_float(h0 & 0xFFFF0000u), xv.y,
+                     fmaf(__uint_as_float(h1 << 16), xv.z,
+                          fmaf(__uint_as_float(h1 & 0xFFFF0000u), xv.w, acc))));
+}
+
+static __device__ __forceinline__ float fg_dot8_step(float acc, const mma::x_t* x, const u16* wr, u32 i) {
     uint4 h = fg_ld_nc4(wr + i);
-    float4 x0 = mma::load_x4(x + i), x1 = mma::load_x4(x + i + 4u);
-    acc = fmaf(__uint_as_float(h.x << 16), x0.x,
-               fmaf(__uint_as_float(h.x & 0xFFFF0000u), x0.y,
-                    fmaf(__uint_as_float(h.y << 16), x0.z,
-                         fmaf(__uint_as_float(h.y & 0xFFFF0000u), x0.w, acc))));
-    return fmaf(__uint_as_float(h.z << 16), x1.x,
-                fmaf(__uint_as_float(h.z & 0xFFFF0000u), x1.y,
-                     fmaf(__uint_as_float(h.w << 16), x1.z,
-                          fmaf(__uint_as_float(h.w & 0xFFFF0000u), x1.w, acc))));
+    return fg_dot4_bf16(fg_dot4_bf16(acc, h.x, h.y, mma::load_x4(x + i)), h.z, h.w, mma::load_x4(x + i + 4u));
 }
 
 static __device__ __forceinline__ float fg_dot8_bf16(const mma::x_t* x, const u16* wr, u32 k, u32 lane) {
