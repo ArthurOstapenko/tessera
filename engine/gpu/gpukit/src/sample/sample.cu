@@ -374,24 +374,43 @@ extern "C" __global__ void sample_f32(
             return;
         }
 
-        // Exact path for <= 256 surviving candidates.
-        if (n <= SAMPLE_EXACT) {
+        // A top_k at or past the count cuts nothing.
+        bool cuts = (p.top_k > 0u && n > p.top_k) || p.top_p < 1.0f;
+        unsigned int kept = n;
+        bool small = cuts && n <= SAMPLE_EXACT;
+        if (cuts && !small && p.top_k > 0u && n > p.top_k) {
+            if (tid == 0u) sm_sel = SampleSel{0u, 0u, 0u, p.top_k, 0ull, 0ull, 0.0f, scale};
+            __syncthreads();
+            sample_select(row_ptr, vocab, tid, floor_v, max_val, temp, false, 0u, 0u,
+                          sm_hcnt, sm_hq, &sm_sel);
+            t = sm_sel.key;
+            m = p.top_k - sm_sel.above;
+            ties = sm_sel.at;
+            kept = p.top_k;
+            // A small top_k set joins the exact path.
+            small = p.top_k - m + ties <= SAMPLE_EXACT;
+        }
+
+        // Exact path: gather, sort and cut like the host.
+        if (small) {
+            unsigned int lo = t;
             sample_each(row_ptr, vocab, tid, [&](float v, unsigned int i) {
-                if (isfinite(v) && v >= floor_v) {
+                if (isfinite(v) && v >= floor_v && sample_key(v) >= lo) {
                     unsigned int pos = atomicAdd(&sm_pos, 1u);
                     sm_val[pos] = v;
                     sm_id[pos] = i;
                 }
             });
             __syncthreads();
-            if (tid >= n) {
+            unsigned int g = sm_pos;
+            if (tid >= g) {
                 sm_val[tid] = sample_neg_inf();
                 sm_id[tid] = 0xFFFFFFFFu;
             }
             __syncthreads();
             sample_sort_256(sm_val, sm_id, tid);
             if (tid == 0u) {
-                unsigned int keep = n;
+                unsigned int keep = g;
                 if (p.top_k > 0u && p.top_k < keep) keep = p.top_k;
                 float total = 0.0f;
                 for (unsigned int i = 0u; i < keep; ++i) {
@@ -427,18 +446,7 @@ extern "C" __global__ void sample_f32(
             return;
         }
 
-        unsigned int kept = n;
-        if (p.top_k > 0u && n > p.top_k) {
-            if (tid == 0u) sm_sel = SampleSel{0u, 0u, 0u, p.top_k, 0ull, 0ull, 0.0f, scale};
-            __syncthreads();
-            sample_select(row_ptr, vocab, tid, floor_v, max_val, temp, false, 0u, 0u,
-                          sm_hcnt, sm_hq, &sm_sel);
-            t = sm_sel.key;
-            m = p.top_k - sm_sel.above;
-            ties = sm_sel.at;
-            kept = p.top_k;
-        }
-        if (p.top_p < 1.0f && kept > 1u) {
+        if (cuts && p.top_p < 1.0f && kept > 1u) {
             unsigned int lo_n = (t == 0u) ? 0u : m;
             __syncthreads();
             if (tid == 0u) sm_sel = SampleSel{0u, 0u, 0u, 0u, 0ull, 0ull, p.top_p, scale};

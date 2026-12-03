@@ -887,7 +887,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     ) -> Result<Option<Vec<u32>>, Error> {
         self.check_ready()?;
         let plain = slot.form.dtype() == DType::F32 && !slot.form.narrow();
-        if !self.can_sample_rows() || !plain || rows.len() * vocab > slot.len {
+        if rows.len() * vocab > slot.len {
+            return Err(
+                tessera_gpukit::Error::Gpu("the logits slot is shorter than its rows").into(),
+            );
+        }
+        if !self.can_sample_rows() || !plain {
             return Ok(None);
         }
         let ptr = self.buffer(slot).device_ptr() + slot.at(0) as u64;

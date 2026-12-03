@@ -132,7 +132,7 @@ mod device {
             return;
         };
         let vocab = VOCAB;
-        let mut logits = vec![-100.0f32; 10 * vocab];
+        let mut logits = vec![-100.0f32; 12 * vocab];
         // Row 0: greedy with ties and NaN.
         logits[17] = 5.0;
         logits[12345] = f32::NAN;
@@ -164,11 +164,21 @@ mod device {
         // Row 8: an unfused `20 * temp` drops the first logit.
         logits[8 * vocab + 3] = -(2.0f32.powi(-27));
         logits[8 * vocab + 9] = 1.0;
-        // Row 9: sorted, the tail takes the top units.
+        // Row 9: a tail before the max takes low units.
         for k in 0..128 {
             logits[9 * vocab + 1 + 2 * k] = -17.0;
         }
         logits[9 * vocab + 300] = 0.0;
+        // Row 10: a top_k cutting nothing draws in id order.
+        logits[10 * vocab + 3] = -20.0;
+        logits[10 * vocab + 9] = 0.0;
+        // Row 11: F32 prefixes round the top-p cut.
+        logits[11 * vocab] = 0.0;
+        logits[11 * vocab + 1] = -(2.0f32.powi(-24));
+        logits[11 * vocab + 2] = -(2.0f32.powi(-24));
+        for k in 3..257 {
+            logits[11 * vocab + k] = -1.0;
+        }
         let params = [
             row(0.0, 1.0, 0.0, 0.5, 0),
             row(0.7, 0.9, 0.0, 0.42, 40),
@@ -179,22 +189,19 @@ mod device {
             row(1.0, 0.1, 0.0, 0.99, 0),
             row(1.0, 1.0, 0.0, 0.5, 1),
             row(0.05, 1.0, 0.0, 0.0, 0),
-            row(1.0, 1.0, 0.0, 1.0 - f32::EPSILON / 2.0, 129),
+            row(1.0, 1.0, 0.0, 3.0e-6, 129),
+            row(1.0, 1.0, 0.0, 0.0, 2),
+            row(1.0, 2.0 / 3.0, 0.0, 0.9, 3),
         ];
         let buf = DeviceBuffer::alloc(ctx, logits.len() * 4).unwrap();
         buf.write_f32(&logits).unwrap();
         let mut sampler = DeviceSampler::<D>::open().unwrap();
         let got = sampler.draw(ctx, buf.device_ptr(), vocab, &params).unwrap();
         // Host and device draw these rows in the same order.
-        for (r, &p) in params.iter().enumerate().take(9) {
+        for (r, &p) in params.iter().enumerate() {
             let want = cpu_sample_row(&logits[r * vocab..(r + 1) * vocab], p);
             assert_eq!(got[r], want, "row {r} mismatch");
         }
-        assert_eq!(
-            logits[9 * vocab + got[9] as usize],
-            -17.0,
-            "row 9 lost its tail"
-        );
     }
 
     /// A seeded row: peaked head, normal tail, rounded to `step`.
