@@ -123,6 +123,7 @@ fn qwen4_calib_taps() {
         hc_rank: 4,
         experts: 4,
         top_k: 2,
+        norm_topk_prob: true,
         shared_ffn: 16,
         linear: qwen35::Recurrent {
             key_heads: 2,

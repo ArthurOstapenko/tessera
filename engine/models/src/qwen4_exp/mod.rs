@@ -12,8 +12,8 @@ use crate::shared::{
     hc_post, part, port, push_visual, routed_calib, rows, step_ports_vis, swiglu_tapped,
 };
 use config::{
-    GDN_HIST, HC, HC_RANK, INDEX_DIM, INDEX_HEADS, INDEX_NOPE, PLE_DIM, PLE_HIST, PLE_WINDOW,
-    SHARED_FFN,
+    GDN_HIST, HC, HC_RANK, INDEX_DIM, INDEX_HEADS, INDEX_NOPE, PLE_DIM, PLE_HIST, PLE_LAYERS,
+    PLE_WINDOW, SHARED_FFN,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::{
@@ -25,38 +25,6 @@ use tessera_trace::{
 fn grouped_norm(x: &Tensor, gain: &Vector, lead: &[DimExpr], eps: f32) -> Tensor {
     let r = x.rms(eps).reshape(cat(lead, [HC * Hidden]));
     r.add(&r.mul_vector(gain))
-}
-
-/// Low-rank multi-stream hyper-connection with residual injection.
-#[derive(Weights)]
-struct HyperConn {
-    #[shape(HC * Hidden)]
-    norm: Vector,
-    #[shape(HC * Hidden, HC_RANK)]
-    down: Linear,
-    #[shape(HC_RANK, HC * Hidden)]
-    up: Linear,
-    #[shape(HC * Hidden, HC)]
-    inject: Linear,
-}
-
-impl HyperConn {
-    fn pre(&self, hyper: &Tensor, lead: &[DimExpr], hc_count: u64, eps: f32) -> [Tensor; 2] {
-        let inv_hc = (hc_count as f32).recip();
-        let hn = grouped_norm(hyper, &self.norm, lead, eps);
-        let down = hn.matmul(&self.down).scale(inv_hc).act(Act::Silu);
-        let inj = hn
-            .matmul(&self.inject)
-            .scale(inv_hc)
-            .act(Act::Sigmoid)
-            .scale(2.0);
-        let mix_w = down.matmul(&self.up).act(Act::Sigmoid);
-        let mixed = hn
-            .mul(&mix_w)
-            .reshape(cat(lead, [HC.into(), Hidden.into()]))
-            .mean(lead.len() as u32);
-        [mixed, inj]
-    }
 }
 
 /// Final hyper-connection mixer collapsing streams to one residual.
@@ -71,14 +39,43 @@ struct FinalMixer {
 }
 
 impl FinalMixer {
-    fn apply(&self, hyper: &Tensor, lead: &[DimExpr], hc_count: u64, eps: f32) -> Tensor {
-        let inv_hc = (hc_count as f32).recip();
-        let hn = grouped_norm(hyper, &self.norm, lead, eps);
-        let down = hn.matmul(&self.down).scale(inv_hc).act(Act::Silu);
-        let mix_w = down.matmul(&self.up).act(Act::Sigmoid);
+    fn mix(&self, hn: &Tensor, lead: &[DimExpr], inv_hc: f32) -> Tensor {
+        let mix_w = hn
+            .matmul(&self.down)
+            .scale(inv_hc)
+            .act(Act::Silu)
+            .matmul(&self.up)
+            .act(Act::Sigmoid);
         hn.mul(&mix_w)
             .reshape(cat(lead, [HC.into(), Hidden.into()]))
             .mean(lead.len() as u32)
+    }
+
+    fn apply(&self, hyper: &Tensor, lead: &[DimExpr], hc_count: u64, eps: f32) -> Tensor {
+        let hn = grouped_norm(hyper, &self.norm, lead, eps);
+        self.mix(&hn, lead, (hc_count as f32).recip())
+    }
+}
+
+/// Low-rank multi-stream hyper-connection with residual injection.
+#[derive(Weights)]
+struct HyperConn {
+    #[flatten]
+    mix: FinalMixer,
+    #[shape(HC * Hidden, HC)]
+    inject: Linear,
+}
+
+impl HyperConn {
+    fn pre(&self, hyper: &Tensor, lead: &[DimExpr], hc_count: u64, eps: f32) -> [Tensor; 2] {
+        let inv_hc = (hc_count as f32).recip();
+        let hn = grouped_norm(hyper, &self.mix.norm, lead, eps);
+        let inj = hn
+            .matmul(&self.inject)
+            .scale(inv_hc)
+            .act(Act::Sigmoid)
+            .scale(2.0);
+        [self.mix.mix(&hn, lead, inv_hc), inj]
     }
 }
 
@@ -109,7 +106,7 @@ impl PleBlock {
         step: Option<(&Kept, [&Tensor; 2])>,
     ) -> Tensor {
         let axis = lead.len() as u32;
-        let p = c.ple.expect("ple configured");
+        let p = c.ple.as_ref().expect("ple configured");
         let hc_shape = cat(lead, [HC.into(), Hidden.into()]);
         let key_raw = ple.matmul(&self.key_proj).reshape(hc_shape.clone());
         let key_n = grouped_norm(&key_raw, &self.norm_key, lead, c.eps).reshape(hc_shape.clone());
@@ -169,7 +166,6 @@ impl Pass<'_> {
             .map(|(r, _)| (r, self.c.mrope_section, self.c.mrope_interleaved));
         rotate_head(t, self.pos, mr, self.c.rope_theta, nope)
     }
-
     fn pick_qsa(&self, ix: &QsaIndexer, h: &Tensor, step: Option<(&Kept, &Tensor)>) -> Tensor {
         let (c, cfg) = (self.c, self.c.qsa.expect("qsa configured"));
         let axis = self.lead.len() as u32;
@@ -326,11 +322,14 @@ impl SharedMlp {
     }
 }
 
-/// Softmax top-k router, normalized over selected experts.
-fn route(router: &Linear, h: &Tensor) -> [Tensor; 2] {
+/// Softmax top-k router, optionally normalized over selected experts.
+fn route(router: &Linear, h: &Tensor, norm_topk_prob: bool) -> [Tensor; 2] {
     let probs = h.matmul(router).softmax();
     let ids = probs.top_k(TopK);
-    let gates = probs.take(&ids).unit_sum();
+    let mut gates = probs.take(&ids);
+    if norm_topk_prob {
+        gates = gates.unit_sum();
+    }
     [ids, gates]
 }
 
@@ -342,7 +341,7 @@ pub trait Routed: Weights {
     const KIND: Composite;
 
     /// The block's output, recording calibration taps in `taps`.
-    fn apply_calib(&self, m: &Model, h: &Tensor, taps: &CalibTaps) -> Tensor;
+    fn apply_calib(&self, m: &Model, c: &Config, h: &Tensor, taps: &CalibTaps) -> Tensor;
 
     /// Rotates a tap into this layer's input gauge, when present.
     fn tap_gauge(&self, h: &Tensor) -> Tensor {
@@ -361,7 +360,7 @@ impl Routed for DenseMlp {
     const FIELD: &'static str = "mlp";
     const KIND: Composite = Composite::Mlp;
 
-    fn apply_calib(&self, _: &Model, h: &Tensor, taps: &CalibTaps) -> Tensor {
+    fn apply_calib(&self, _: &Model, _: &Config, h: &Tensor, taps: &CalibTaps) -> Tensor {
         let [out, inner] = self.mlp.eval_tapped(h);
         taps.note(CalibTap::DenseDownIn, &inner);
         out
@@ -385,8 +384,8 @@ impl<E: ExpertSet> Routed for MoeOf<E> {
     const FIELD: &'static str = "moe";
     const KIND: Composite = Composite::Moe;
 
-    fn apply_calib(&self, m: &Model, h: &Tensor, taps: &CalibTaps) -> Tensor {
-        let picks = route(&self.router, h);
+    fn apply_calib(&self, m: &Model, c: &Config, h: &Tensor, taps: &CalibTaps) -> Tensor {
+        let picks = route(&self.router, h, c.norm_topk_prob);
         let shared = || self.shared.apply_tapped(h);
         routed_calib(m, &self.experts, h, picks, shared, taps)
     }
@@ -423,10 +422,7 @@ impl<R: Routed> Qwen4Exp<R> {
         let mut layers = Vec::with_capacity(c.layers.len());
         for (i, kind) in c.layers.iter().enumerate() {
             let mut path = vec![PathSeg::Field("layers".into()), PathSeg::Index(i as u32)];
-            let ple = c
-                .ple
-                .filter(|p| p.layer == i as u64)
-                .map(|_| part(m, &mut path, "ple", &[]));
+            let ple = c.ple_slot(i).map(|_| part(m, &mut path, "ple", &[]));
             let attn_hc = part(m, &mut path, "attn_hc", &[]);
             let mixer = match kind {
                 Mixing::Linear => Mixer::Linear(Box::new(part(m, &mut path, "linear", &[]))),
@@ -472,7 +468,7 @@ struct StepState<'a> {
     slots: &'a Tensor,
     /// Layers whose mean hidden row the step also returns.
     taps: &'a [u64],
-    ple: Option<Kept>,
+    ple: Vec<Kept>,
     mrope: Option<Kept>,
     layers: Vec<LayerCache>,
 }
@@ -520,11 +516,12 @@ fn run<R: Routed>(
         for (i, l) in w.layers.iter().enumerate() {
             let [next] = m.composite(Composite::Layer, || {
                 let mut h_in = hyper.clone();
-                if let Some(ple) = &l.ple {
-                    let ple_emb = ple_in.expect("ple port present");
-                    let ple_step =
-                        step.and_then(|s| s.ple.as_ref().map(|k| (k, [s.slots, positions])));
-                    h_in = ple.apply(c, &h_in, ple_emb, &lead, ple_step);
+                if let (Some(ple), Some(slot)) = (&l.ple, c.ple_slot(i)) {
+                    let p = c.ple.as_ref().expect("ple configured");
+                    let off = slot as u64 * p.dim;
+                    let ple_emb = ple_in.expect("ple port present").slice(axis, off, PLE_DIM);
+                    let ple_step = step.map(|s| (&s.ple[slot], [s.slots, positions]));
+                    h_in = ple.apply(c, &h_in, &ple_emb, &lead, ple_step);
                 }
                 let [mixed, inj] = l.attn_hc.pre(&h_in, &lead, c.hc_count, c.eps);
                 let [attn_out] = m.composite(Composite::Attention, || {
@@ -544,7 +541,7 @@ fn run<R: Routed>(
                 let mid = hc_post(&h_in, &attn_out, &inj, &lead, HC);
                 let [mlp_in, mlp_inj] = l.mlp_hc.pre(&mid, &lead, c.hc_count, c.eps);
                 calib.note(CalibTap::MlpIn, &mlp_in);
-                let [mlp_out] = m.composite(R::KIND, || [l.ffn.apply_calib(m, &mlp_in, calib)]);
+                let [mlp_out] = m.composite(R::KIND, || [l.ffn.apply_calib(m, c, &mlp_in, calib)]);
                 [hc_post(&mid, &mlp_out, &mlp_inj, &lead, HC)]
             });
             hyper = next;
@@ -574,29 +571,25 @@ fn run<R: Routed>(
     (logits, Some(tapped))
 }
 
-fn forward_entry(m: &Model, c: &Config) -> ([Tensor; 2], Option<Tensor>, Option<[Tensor; 3]>) {
+fn traced<R: Routed>(c: &Config, calib: CalibTaps) -> Graph {
+    let m = Model::new(c.dims());
+    let w = Qwen4Exp::<R>::declare(&m, c);
     let mut ports = vec![
         port(Role::Tokens, [Seqs, Context], DType::U32),
         port(Role::Positions, [Seqs, Context], DType::U32),
     ];
     if c.ple.is_some() {
-        ports.push(port(Role::Ple, [Seqs, Context, PLE_DIM], DType::F32));
+        let shape = vec![Seqs.into(), Context.into(), PLE_LAYERS * PLE_DIM];
+        ports.push(port(Role::Ple, shape, DType::F32));
     }
     if c.multimodal {
         push_visual(&mut ports, &rows([]), true);
     }
     let mut ins = m.entry_many(EntryKind::Forward, &ports).into_iter();
     let mut next = || ins.next().unwrap();
-    let base = [next(), next()];
-    let ple = c.ple.map(|_| next());
+    let [tokens, positions] = [next(), next()];
+    let ple = c.ple.as_ref().map(|_| next());
     let vis = c.multimodal.then(|| [next(), next(), next()]);
-    (base, ple, vis)
-}
-
-fn traced<R: Routed>(c: &Config, calib: CalibTaps) -> Graph {
-    let m = Model::new(c.dims());
-    let w = Qwen4Exp::<R>::declare(&m, c);
-    let ([tokens, positions], ple, vis) = forward_entry(&m, c);
     let inputs = [&tokens, &positions];
     let (logits, _) = run(&m, c, &w, inputs, ple.as_ref(), vis.as_ref(), None, &calib);
     calib.finish(&m, &logits)
@@ -621,62 +614,45 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
     });
     let m = Model::new(dims);
     let w = Qwen4Exp::<R>::declare(&m, c);
-    let ple = c.ple.map(|_| port(Role::Ple, [Rows, PLE_DIM], DType::F32));
+    let ple = c.ple.as_ref().map(|_| {
+        port(
+            Role::Ple,
+            vec![Rows.into(), PLE_LAYERS * PLE_DIM],
+            DType::F32,
+        )
+    });
     let masked = c.stack.steps == Steps::Masked;
     let ([tokens, positions, slots], ple_in, vis, allowed) =
         step_ports_vis(&m, masked, ple, c.multimodal, true);
     let vis = vis.map(|(mr, e, mk)| [mr.expect("mrope"), e, mk]);
-    let ple_state = c.ple.map(|_| {
-        m.kept(TensorType::new(
-            vec![Seqs.into(), PLE_HIST.into(), HC * Hidden],
-            DType::F32,
-        ))
-    });
+    let kept = |shape: Vec<DimExpr>| m.kept(TensorType::new(shape, DType::F32));
+    let ple_n = c.ple.as_ref().map_or(0, |p| p.layers.len());
+    let ple_state = (0..ple_n)
+        .map(|_| kept(vec![Seqs.into(), PLE_HIST.into(), HC * Hidden]))
+        .collect();
     let has_qsa = c.qsa.is_some() && c.rotary > 0 && c.layers.contains(&Mixing::Full);
     let mrope_state =
         (c.multimodal && has_qsa).then(|| m.kept(TensorType::new(rows([3u64.into()]), DType::U32)));
-    let key_width = KEY_HEADS * KEY_DIM;
-    let val_width = VALUE_HEADS * VALUE_DIM;
+    let (kw, vw) = (KEY_HEADS * KEY_DIM, VALUE_HEADS * VALUE_DIM);
+    let kv_shape = rows([KvHeads.into(), HeadDim.into()]);
     let mut layers = Vec::with_capacity(c.layers.len());
     for kind in &c.layers {
         layers.push(match kind {
-            Mixing::Linear => {
-                let k_conv = TensorType::new(
-                    vec![Seqs.into(), GDN_HIST.into(), key_width.clone()],
-                    DType::F32,
-                );
-                let v_conv = TensorType::new(
-                    vec![Seqs.into(), GDN_HIST.into(), val_width.clone()],
-                    DType::F32,
-                );
-                let delta = TensorType::new(
-                    vec![
-                        Seqs.into(),
-                        VALUE_HEADS.into(),
-                        KEY_DIM.into(),
-                        VALUE_DIM.into(),
-                    ],
-                    DType::F32,
-                );
-                LayerCache::Linear([
-                    m.kept(k_conv.clone()),
-                    m.kept(k_conv),
-                    m.kept(v_conv),
-                    m.kept(delta),
-                ])
-            }
+            Mixing::Linear => LayerCache::Linear([
+                kept(vec![Seqs.into(), GDN_HIST.into(), kw.clone()]),
+                kept(vec![Seqs.into(), GDN_HIST.into(), kw.clone()]),
+                kept(vec![Seqs.into(), GDN_HIST.into(), vw.clone()]),
+                kept(vec![
+                    Seqs.into(),
+                    VALUE_HEADS.into(),
+                    KEY_DIM.into(),
+                    VALUE_DIM.into(),
+                ]),
+            ]),
             Mixing::Full => LayerCache::Full {
-                k: m.kept(TensorType::new(
-                    rows([KvHeads.into(), HeadDim.into()]),
-                    DType::F32,
-                )),
-                v: m.kept(TensorType::new(
-                    rows([KvHeads.into(), HeadDim.into()]),
-                    DType::F32,
-                )),
-                index: c
-                    .qsa
-                    .map(|_| m.kept(TensorType::new(rows([INDEX_DIM.into()]), DType::F32))),
+                k: kept(kv_shape.clone()),
+                v: kept(kv_shape.clone()),
+                index: c.qsa.map(|_| kept(rows([INDEX_DIM.into()]))),
             },
         });
     }
@@ -687,11 +663,12 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
         mrope: mrope_state,
         layers,
     };
+    let ins = [&tokens, &positions];
     let (logits, taps) = run(
         &m,
         c,
         &w,
-        [&tokens, &positions],
+        ins,
         ple_in.as_ref(),
         vis.as_ref(),
         Some(&state),

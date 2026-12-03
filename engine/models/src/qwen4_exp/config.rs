@@ -15,6 +15,7 @@ pub(super) const GDN_HIST: DimName = DimName::named("GdnHist");
 pub(super) const HC: DimName = DimName::named("Hc");
 pub(super) const HC_RANK: DimName = DimName::named("HcRank");
 pub(super) const SHARED_FFN: DimName = DimName::named("SharedFfn");
+pub(super) const PLE_LAYERS: DimName = DimName::named("PleLayers");
 pub(super) const PLE_DIM: DimName = DimName::named("PleDim");
 pub(super) const PLE_WINDOW: DimName = DimName::named("PleWindow");
 pub(super) const PLE_HIST: DimName = DimName::named("PleHist");
@@ -23,16 +24,18 @@ pub(super) const INDEX_DIM: DimName = DimName::named("IndexDim");
 pub(super) const INDEX_NOPE: DimName = DimName::named("IndexNope");
 
 /// Layer PLE configuration.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Ple {
-    /// 0-based layer index receiving PLE.
-    pub layer: u64,
+    /// Sorted 0-based layer indices receiving PLE.
+    pub layers: Vec<u64>,
     pub dim: u64,
     pub window: u64,
     /// The n-gram size, which is also the conv dilation.
     pub dilation: u32,
-    /// Hash heads: one group per n-gram order past unigrams.
+    /// Hash heads per layer: one group per n-gram order.
     pub heads: u64,
+    pub ngram_vocab_size_base: u64,
+    pub seed: u64,
 }
 
 /// Qwen Sparse Attention indexer configuration.
@@ -55,6 +58,7 @@ pub struct Config {
     pub hc_rank: u64,
     pub experts: u64,
     pub top_k: u64,
+    pub norm_topk_prob: bool,
     pub shared_ffn: u64,
     pub linear: Recurrent,
     pub gate_act: Act,
@@ -99,7 +103,12 @@ fn read_mixing(k: &mut Keys, at: &At, layers: u64) -> Vec<Mixing> {
 }
 
 /// Optional QSA indexer fields from config.
-fn read_qsa(k: &mut Keys, at: &At, rotary: u64) -> Option<Index> {
+fn read_qsa(k: &mut Keys, at: &At, rotary: u64, model_type: Option<&str>) -> Option<Index> {
+    let defs = match model_type {
+        Some("qwen4" | "qwen4_text") => Some([16, 1, 256, 2048, 4]),
+        Some("qwen4_moe" | "qwen4_moe_text") => Some([4, 1, 256, 2048, 4]),
+        _ => None,
+    };
     let names = [
         "indexer_n_heads",
         "indexer_kv_heads",
@@ -108,21 +117,16 @@ fn read_qsa(k: &mut Keys, at: &At, rotary: u64) -> Option<Index> {
         "indexer_compress_ratio",
     ];
     let vals: [Option<u64>; 5] = names.map(|n| k.read_or(at, n, None));
-    if vals.iter().all(Option::is_none) {
-        return None;
-    }
-    let Some(
-        [
-            Some(heads),
-            Some(kv),
-            Some(head_dim),
-            Some(budget),
-            Some(compress),
-        ],
-    ) = Some(vals)
-    else {
-        k.misfit(&at.path(names[0]), "QSA needs all five indexer fields");
-        return None;
+    let [heads, kv, head_dim, budget, compress] = match defs {
+        Some(d) => std::array::from_fn(|i| vals[i].unwrap_or(d[i])),
+        None if vals.iter().all(Option::is_none) => return None,
+        None => {
+            let [Some(h), Some(kv), Some(hd), Some(b), Some(c)] = vals else {
+                k.misfit(&at.path(names[0]), "QSA needs all five indexer fields");
+                return None;
+            };
+            [h, kv, hd, b, c]
+        }
     };
     if kv != 1 {
         k.misfit(
@@ -147,10 +151,51 @@ fn read_qsa(k: &mut Keys, at: &At, rotary: u64) -> Option<Index> {
     })
 }
 
+fn opt_min(k: &mut Keys, at: &At, key: &str, default: u64, min: u64) -> u64 {
+    let val = k.read_or::<Option<u64>>(at, key, None).unwrap_or(default);
+    if val < min {
+        k.misfit(&at.path(key), format!("{key} must be at least {min}"));
+    }
+    val
+}
+
+/// Optional multi-layer PLE configuration.
+fn read_ple(k: &mut Keys, at: &At, num_layers: u64, hidden: u64) -> Option<Ple> {
+    let ids = at.paths("ple_layer_ids");
+    let raw = k.or::<Option<Vec<u64>>>(&ids, None).unwrap_or_default();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut layers = Vec::with_capacity(raw.len());
+    for id in raw {
+        if id == 0 || id > num_layers {
+            k.misfit(&ids[0], format!("PLE layer {id} outside 1..={num_layers}"));
+        } else {
+            layers.push(id - 1);
+        }
+    }
+    layers.sort_unstable();
+    layers.dedup();
+    let ngram = opt_min(k, at, "ngram_size", 3, 2) as u32;
+    let per = opt_min(k, at, "heads_per_ngram", 8, 1);
+    let window = opt_min(k, at, "ple_conv_kernel_size", 4, 1);
+    let base = opt_min(k, at, "ngram_vocab_size_base", 20_000_000, 1);
+    let seed = k.read_or::<Option<u64>>(at, "seed", None).unwrap_or(1234);
+    let dim = opt_min(k, at, "ple_embed_dim", hidden, 1);
+    Some(Ple {
+        layers,
+        dim,
+        window,
+        dilation: ngram,
+        heads: per * u64::from(ngram.saturating_sub(1)),
+        ngram_vocab_size_base: base,
+        seed,
+    })
+}
+
 /// Reads an optional integer or integer-list EOS token id.
 fn read_eos(k: &mut Keys, at: &At, required: bool) -> i32 {
-    let raw: Option<Value> = k.read_or(at, "eos_token_id", None);
-    let parsed = match raw {
+    let parsed = match k.read_or::<Option<Value>>(at, "eos_token_id", None) {
         Some(Value::Number(n)) => n.as_i64().map(|v| v as i32),
         Some(Value::Array(a)) => a.first().and_then(Value::as_i64).map(|v| v as i32),
         Some(Value::Null) | None => None,
@@ -168,18 +213,15 @@ fn read_eos(k: &mut Keys, at: &At, required: bool) -> i32 {
 impl Config {
     pub fn read(k: &mut Keys, max_seqs: u64, max_context: u64) -> Self {
         let at = At::text_or_top();
-        let fixed = [
+        for (key, want) in [
             (HIDDEN_ACT.name, json!("silu")),
             (ATTENTION_BIAS.name, json!(false)),
             (MLP_BIAS.name, json!(false)),
-        ];
-        for (key, want) in fixed {
+        ] {
             k.fix(&at, key, want);
         }
-        let gate_name = k
-            .read_or::<Option<String>>(&at, OUTPUT_GATE_TYPE.name, None)
-            .unwrap_or_else(|| "silu".into());
-        let gate_act = match gate_name.as_str() {
+        let gate_name = k.read_or::<Option<String>>(&at, OUTPUT_GATE_TYPE.name, None);
+        let gate_act = match gate_name.as_deref().unwrap_or("silu") {
             "sigmoid" => Act::Sigmoid,
             "silu" | "swish" => Act::Silu,
             other => {
@@ -190,71 +232,51 @@ impl Config {
                 Act::Silu
             }
         };
-        let [vocab, hidden, layers, heads, head_dim] =
+        let [vocab, hidden, num_layers, heads, head_dim] =
             [VOCAB, HIDDEN, LAYERS, HEADS, HEAD_DIM].map(|key| k.read(&at, key));
         let experts = k
             .read_or::<Option<u64>>(&at, "num_experts", None)
             .unwrap_or(0);
-        let (ffn, top_k, shared_ffn) = if experts > 0 {
-            k.fix(&at, "norm_topk_prob", json!(true));
+        let (ffn, top_k, shared_ffn, norm_topk_prob) = if experts > 0 {
+            let norm = k
+                .read_or::<Option<bool>>(&at, "norm_topk_prob", None)
+                .unwrap_or(true);
             let moe_ffn = k.read(&at, "moe_intermediate_size");
-            let top = k.read(&at, TOP_K);
             let shared = k
                 .read_or::<Option<u64>>(&at, "shared_expert_intermediate_size", None)
                 .unwrap_or(moe_ffn);
-            (moe_ffn, top, shared)
+            (moe_ffn, k.read(&at, TOP_K), shared, norm)
         } else {
-            (k.read(&at, FFN), 0, 0)
+            (k.read(&at, FFN), 0, 0, true)
         };
-        let sizes = [vocab, hidden, layers, heads, head_dim, ffn];
-        let layers = read_mixing(k, &at, layers);
         let rotary = rotary(k, head_dim);
-        let linear = Recurrent::read(k, &at);
-        let qsa = read_qsa(k, &at, rotary);
-        let ids = at.paths("ple_layer_ids");
-        let ple_ids = k.or::<Option<Vec<u64>>>(&ids, None).unwrap_or_default();
-        if ple_ids.len() > 1 {
-            k.misfit(
-                &ids[0],
-                format!("one PLE layer is supported, not {ple_ids:?}"),
-            );
-        }
-        let ple = ple_ids.first().map(|&id| {
-            let ngram: u32 = k.read(&at, "ngram_size");
-            let per: u64 = k.read(&at, "heads_per_ngram");
-            Ple {
-                layer: id.saturating_sub(1),
-                dim: k
-                    .read_or::<Option<u64>>(&at, "ple_embed_dim", None)
-                    .unwrap_or(hidden),
-                window: k.read(&at, "ple_conv_kernel_size"),
-                dilation: ngram,
-                heads: per * u64::from(ngram.saturating_sub(1)),
-            }
-        });
-        let hc_count = k.read_or::<Option<u64>>(&at, "hc_count", None).unwrap_or(4);
-        if hc_count == 0 {
-            k.misfit(&at.path("hc_count"), "hc_count must be positive");
-        }
-        let eos_token = read_eos(k, &at, ple.is_some());
+        let text_type = k.or::<Option<String>>(&["text_config.model_type"], None);
+        let top_type = k.or::<Option<String>>(&["model_type"], None);
+        let model_type = text_type.as_deref().or(top_type.as_deref());
+        let ple = read_ple(k, &at, num_layers, hidden);
         let (mrope_section, mrope_interleaved) = mrope_params(k, &at, rotary);
         Self {
-            stack: Stack::sized(sizes, max_seqs, max_context),
+            stack: Stack::sized(
+                [vocab, hidden, num_layers, heads, head_dim, ffn],
+                max_seqs,
+                max_context,
+            ),
             kv_heads: k.read(&at, KV_HEADS),
             rotary,
             rope_theta: rope_or(k, ROPE_THETA, 1e7),
             eps: k.read(&at, EPS),
-            hc_count,
-            hc_rank: k.read(&at, "hc_lowrank"),
+            hc_count: opt_min(k, &at, "hc_count", 4, 1),
+            hc_rank: opt_min(k, &at, "hc_lowrank", 320, 1),
             experts,
             top_k,
+            norm_topk_prob,
             shared_ffn,
-            linear,
+            linear: Recurrent::read(k, &at),
             gate_act,
-            layers,
-            qsa,
+            layers: read_mixing(k, &at, num_layers),
+            qsa: read_qsa(k, &at, rotary, model_type),
+            eos_token: read_eos(k, &at, ple.is_some()),
             ple,
-            eos_token,
             tied: k.read_or(&at, TIED, false),
             mrope_section,
             mrope_interleaved,
@@ -265,6 +287,15 @@ impl Config {
     /// Whether layers use a dense MLP rather than MoE.
     pub fn is_dense(&self) -> bool {
         self.experts == 0
+    }
+
+    /// PLE table slot for 0-based `layer`, if configured.
+    pub fn ple_slot(&self, layer: usize) -> Option<usize> {
+        self.ple
+            .as_ref()?
+            .layers
+            .iter()
+            .position(|&l| l as usize == layer)
     }
 
     /// Small two-layer MoE configuration with PLE for tests.
@@ -278,21 +309,17 @@ impl Config {
             experts: 4,
             top_k: 2,
             shared_ffn: 8,
-            linear: Recurrent {
-                key_heads: 2,
-                value_heads: 4,
-                key_dim: 4,
-                value_dim: 4,
-                window: 4,
-            },
+            linear: tiny_linear(4),
             layers: vec![Mixing::Linear, Mixing::Full],
             qsa: None,
             ple: Some(Ple {
-                layer: 1,
+                layers: vec![1],
                 dim: 16,
                 window: 4,
                 dilation: 3,
                 heads: 16,
+                ngram_vocab_size_base: 20_000_000,
+                seed: 1234,
             }),
             eos_token: 15,
             mrope_section: [1, 1, 0],
@@ -308,13 +335,7 @@ impl Config {
             rotary: 8,
             rope_theta: 1e4,
             hc_rank: 8,
-            linear: Recurrent {
-                key_heads: 2,
-                value_heads: 4,
-                key_dim: 8,
-                value_dim: 8,
-                window: 4,
-            },
+            linear: tiny_linear(8),
             layers: vec![Mixing::Linear, Mixing::Full],
             qsa: Some(Index {
                 heads: 2,
@@ -333,22 +354,8 @@ impl Config {
         for i in (3..64).step_by(4) {
             layers[i] = Mixing::Full;
         }
-        let stack = Stack::sized([248_320, 5120, 64, 24, 256, 17_408], max_seqs, max_context);
-        let linear = Recurrent {
-            key_heads: 16,
-            value_heads: 48,
-            key_dim: 128,
-            value_dim: 128,
-            window: 4,
-        };
-        let qsa = Some(Index {
-            heads: 4,
-            head_dim: 128,
-            budget: 2048,
-            compress: 4,
-        });
         Self {
-            stack,
+            stack: Stack::sized([248_320, 5120, 64, 24, 256, 17_408], max_seqs, max_context),
             kv_heads: 4,
             rotary: 64,
             rope_theta: 1e7,
@@ -357,11 +364,23 @@ impl Config {
             hc_rank: 640,
             experts: 0,
             top_k: 0,
+            norm_topk_prob: true,
             shared_ffn: 0,
-            linear,
+            linear: Recurrent {
+                key_heads: 16,
+                value_heads: 48,
+                key_dim: 128,
+                value_dim: 128,
+                window: 4,
+            },
             gate_act: Act::Sigmoid,
             layers,
-            qsa,
+            qsa: Some(Index {
+                heads: 4,
+                head_dim: 128,
+                budget: 2048,
+                compress: 4,
+            }),
             ple: None,
             eos_token: 0,
             tied: false,
@@ -400,14 +419,29 @@ impl Config {
                 own.push((INDEX_NOPE, q.head_dim - self.rotary));
             }
         }
-        if let Some(p) = self.ple {
+        if let Some(p) = &self.ple {
             let hist = p.window.saturating_sub(1) * u64::from(p.dilation);
-            own.extend([(PLE_DIM, p.dim), (PLE_WINDOW, p.window), (PLE_HIST, hist)]);
+            own.extend([
+                (PLE_LAYERS, p.layers.len() as u64),
+                (PLE_DIM, p.dim),
+                (PLE_WINDOW, p.window),
+                (PLE_HIST, hist),
+            ]);
         }
         self.stack.dims(&own)
     }
 
     pub(super) fn partial(&self) -> bool {
         self.rotary < self.stack.head_dim
+    }
+}
+
+fn tiny_linear(dim: u64) -> Recurrent {
+    Recurrent {
+        key_heads: 2,
+        value_heads: 4,
+        key_dim: dim,
+        value_dim: dim,
+        window: 4,
     }
 }

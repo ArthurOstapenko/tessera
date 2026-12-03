@@ -8,7 +8,7 @@ use tessera_checkpoint::{Slice, Stored};
 use tessera_engine::PathSeg;
 use tessera_engine::Weight;
 use tessera_engine::mla::{RotatedMoe, program};
-use tessera_engine::qwen4_exp::{DenseMlp, program as qwen4_program};
+use tessera_engine::qwen4_exp::{DenseMlp, Moe, program as qwen4_program};
 
 /// Two layers, one routed with two experts, both indexing.
 const CONFIG: &str = r#"{
@@ -128,8 +128,11 @@ impl Stream for Ints {
 #[test]
 fn config_reads_ple() {
     let c = parse_config(QWEN4_EXP, [1, 16]).unwrap();
-    let p = c.ple.unwrap();
-    assert_eq!((p.layer, p.dim, p.dilation, p.heads), (1, 12, 4, 6));
+    let p = c.ple.as_ref().unwrap();
+    assert_eq!(
+        (p.layers.as_slice(), p.dim, p.dilation, p.heads),
+        (&[1][..], 12, 4, 6)
+    );
     let rules = qwen4_rules(&c, false);
     assert!(rules.iter().any(|(from, _)| from == "layers.1.ple.conv"));
     assert!(
@@ -568,6 +571,90 @@ fn qwen4_dense_rules() {
                 .any(|s| s.name == format!("{lm}.layers.1.self_attn.indexer.index_qk_proj.weight"))
         );
     }
+}
+
+const QWEN4_MOE: &str = r#"{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","vocab_size":64,"hidden_size":32,"num_hidden_layers":3,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"moe_intermediate_size":16,"num_experts":2,"num_experts_per_tok":1,"norm_topk_prob":false,"layer_types":["linear_attention","indexed_attention","linear_attention"],"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":8,"linear_value_head_dim":8,"linear_conv_kernel_dim":4,"rope_parameters":{"rope_theta":10000,"partial_rotary_factor":0.5},"rms_norm_eps":1e-6,"ple_layer_ids":[3,1,3],"eos_token_id":15,"hidden_act":"silu","attention_bias":false,"tie_word_embeddings":false}}"#;
+
+#[test]
+fn qwen4_moe_ple() {
+    for probe in [
+        r#"{"model_type":"qwen4_moe"}"#,
+        r#"{"model_type":"qwen4_moe_text"}"#,
+        r#"{"architectures":["Qwen4MoeForCausalLM"]}"#,
+        r#"{"architectures":["Qwen4MoeForConditionalGeneration"]}"#,
+    ] {
+        assert_eq!(spot(probe).unwrap().name, "qwen4_exp");
+    }
+    let c = parse_config(QWEN4_MOE, [1, 16]).unwrap();
+    let q = c.qsa.unwrap();
+    assert!(!c.is_dense() && !c.norm_topk_prob && c.hc_rank == 320);
+    assert_eq!(
+        (q.heads, q.head_dim, q.budget, q.compress),
+        (4, 256, 2048, 4)
+    );
+    let dense_qsa = parse_config(
+        &QWEN4_DENSE.replace(r#""indexer_n_heads":2,"indexer_kv_heads":1,"indexer_head_dim":16,"indexer_budget":4,"indexer_compress_ratio":2,"#, ""),
+        [1, 16],
+    ).unwrap().qsa.unwrap();
+    assert_eq!(
+        (
+            dense_qsa.heads,
+            dense_qsa.head_dim,
+            dense_qsa.budget,
+            dense_qsa.compress
+        ),
+        (16, 256, 2048, 4)
+    );
+    assert!(parse_config(QWEN4_EXP, [1, 16]).unwrap().qsa.is_none());
+
+    let p = c.ple.as_ref().unwrap();
+    assert_eq!(
+        (
+            p.layers.as_slice(),
+            p.window,
+            p.dilation,
+            p.heads,
+            p.ngram_vocab_size_base,
+            p.seed
+        ),
+        (&[0, 2][..], 4, 3, 16, 20_000_000, 1234)
+    );
+    assert!(parse_config(&QWEN4_MOE.replace("[3,1,3]", "[0]"), [1, 16]).is_err());
+    assert!(parse_config(&QWEN4_MOE.replace("[3,1,3]", "[4]"), [1, 16]).is_err());
+
+    let rules = rules_with(&c, false, "model.language_model");
+    for layer in [0, 2] {
+        assert!(
+            rules
+                .iter()
+                .any(|(f, _)| f == &format!("layers.{layer}.ple.conv"))
+        );
+    }
+    assert!(!rules.iter().any(|(f, _)| f.starts_with("layers.1.ple")));
+    assert!(!qwen4_program::<Moe>(&c).weights.is_empty());
+
+    let dir = tessera_testkit::scratch(&format!("{}-qwen4-moe-ple", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("ple")).unwrap();
+    for layer in [0, 2] {
+        std::fs::write(dir.join(format!("ple/exlr8-ple-L{layer:03}.bin")), [0u8; 4]).unwrap();
+    }
+    let overrides = Overrides::default();
+    let ask = Ask::plain(&dir, [1, 16], &overrides, QWEN4_MOE);
+    let empty = Weights::Streamed(Box::new(Ints(HashMap::new())));
+    let got = ple(&ask, &empty).unwrap().unwrap();
+    assert!(got.stop_at_eos && got.tables.len() == 2 && got.row_dim == 2 && got.heads() == 32);
+    assert_ne!(got.tables[0].multipliers, got.tables[1].multipliers);
+    for t in &got.tables {
+        assert!(t.multipliers.len() == 3 && t.multipliers.iter().all(|&m| m > 0 && m % 2 == 1));
+        assert_eq!(t.offsets[0], 0);
+        for w in 0..t.vocab_sizes.len() - 1 {
+            assert_eq!(t.offsets[w + 1], t.offsets[w] + t.vocab_sizes[w]);
+        }
+    }
+    assert_eq!(got.tables[0].vocab_sizes[0], 20_000_003);
+    assert!(got.tables[1].vocab_sizes[0] > *got.tables[0].vocab_sizes.last().unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

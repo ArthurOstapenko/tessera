@@ -2,16 +2,16 @@
 
 use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, EntryKind, MoeShard, NodeId, Op, Parts, PathSeg, Placement, Port,
-    Role, Select, Sharded, Stage, TensorType, View, shard_mode,
+    DType, Dim, DimExpr, EntryKind, MoeShard, NodeId, Op, Parts, PathSeg, Placement, Port, Role,
+    Select, Sharded, Stage, TensorType, View, shard_mode,
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Cache, Device, Pins, T, Term, Tree, Wants, lower};
 use tessera_models::Stack;
 use tessera_models::dflash;
-use tessera_models::qwen4_exp::{self, Index, Ple, RotatedMoe};
-use tessera_models::qwen35::{Mixing, Recurrent};
+use tessera_models::qwen4_exp::{self, Ple, RotatedMoe};
+use tessera_models::qwen35::Recurrent;
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -44,53 +44,30 @@ fn assert_clean_shard(sh: &Sharded, want_ar: usize, label: &str) {
 
 #[test]
 fn qwen38_tp2_shard_clean() {
-    let layers = (0..48)
-        .map(|l| {
-            if (l + 1) % 4 == 0 {
-                Mixing::Full
-            } else {
-                Mixing::Linear
-            }
-        })
-        .collect();
+    let base = qwen4_exp::Config::qwen4_27b(1, 2048);
     let cfg = qwen4_exp::Config {
         stack: Stack::sized([248_320, 2560, 48, 16, 256, 512], 1, 2048),
         kv_heads: 2,
-        rotary: 64,
-        rope_theta: 1e7,
-        eps: 1e-6,
-        hc_count: 4,
         hc_rank: 320,
         experts: 512,
         top_k: 10,
         shared_ffn: 512,
         linear: Recurrent {
-            key_heads: 16,
             value_heads: 32,
-            key_dim: 128,
-            value_dim: 128,
-            window: 4,
+            ..base.linear
         },
-        gate_act: Act::Sigmoid,
-        layers,
-        qsa: Some(Index {
-            heads: 4,
-            head_dim: 128,
-            budget: 2048,
-            compress: 4,
-        }),
+        layers: base.layers[..48].to_vec(),
         ple: Some(Ple {
-            layer: 1,
+            layers: vec![1],
             dim: 256,
             window: 4,
             dilation: 3,
             heads: 16,
+            ngram_vocab_size_base: 20_000_000,
+            seed: 1234,
         }),
         eos_token: 151_645,
-        tied: false,
-        mrope_section: [11, 11, 10],
-        mrope_interleaved: true,
-        multimodal: false,
+        ..base
     };
     let g = qwen4_exp::stepper::<RotatedMoe>(&cfg);
     for (mode, want_split) in [(MoeShard::Ep, 769usize), (MoeShard::Tp, 913)] {

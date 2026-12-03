@@ -1,12 +1,12 @@
 //! End-to-end parity between qwen4_exp forward and ragged stepper.
 
 use tessera_engine::comm::Sockets;
-use tessera_engine::qwen4_exp::{Config, DenseMlp, Moe, program, stepper};
+use tessera_engine::qwen4_exp::{Config, DenseMlp, Index, Moe, program, stepper};
 use tessera_engine::testing::{
     collect_ids, float_weights, host_settings, loopback_links, open_ranked_target, open_target,
     ple_table, req, row, two_place,
 };
-use tessera_engine::{Batch, Engine, Event, Fair, PleStore, Row, Settings, Tensor};
+use tessera_engine::{Batch, Engine, Event, Fair, PleConfig, PleStore, Row, Settings, Tensor};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 
@@ -57,26 +57,23 @@ fn check_chunked(engine: &mut Engine, [seq0, seq1]: [&[u32]; 2], logits: &[f32],
     assert_eq!(got_reset[0], argmax(0, ctx - 1), "slot 0 reset parity");
 }
 
-#[test]
-fn step_matches_forward() {
-    let c = Config::tiny();
-    let fwd = program::<Moe>(&c);
-    let step = stepper::<Moe>(&c);
+fn check_moe_parity(c: &Config, ple_cfg: PleConfig) -> Vec<f32> {
+    let fwd = program::<Moe>(c);
+    let step = stepper::<Moe>(c);
     let w = weights(&fwd, &mut Noise(7));
-    let (ple_path, ple_cfg) = ple_table();
 
     let seq0 = [1u32, 3, 5, 2, 7, 4, 9, 6, 15, 2, 8];
     let seq1 = [4u32, 0, 11, 13, 2, 1, 6, 3, 5, 7, 10];
     let ctx = seq0.len();
 
-    // Build exact PLE tensor for forward pass via PleStore.
+    let ple_width = ple_cfg.embed_dim();
     let mut ref_ple = PleStore::open(ple_cfg.clone()).unwrap();
     let mut all_rows = Vec::new();
     for (s, seq) in [seq0, seq1].iter().enumerate() {
         push_rows(&mut all_rows, s as u32, seq, 0..ctx);
     }
     let ple_flat = ref_ple.fill(&all_rows, all_rows.len()).unwrap();
-    let ple_fwd = Tensor::f32(vec![2, ctx, 16], ple_flat.floats().unwrap().to_vec());
+    let ple_fwd = Tensor::f32(vec![2, ctx, ple_width], ple_flat.floats().unwrap().to_vec());
 
     let mut toks = Vec::new();
     toks.extend_from_slice(&seq0);
@@ -96,11 +93,41 @@ fn step_matches_forward() {
         ],
     )
     .unwrap();
-    let ref_logits = fwd_out[0].floats().unwrap();
+    let ref_logits = fwd_out[0].floats().unwrap().to_vec();
     let mut engine = open_target(&step, &w, 16, &host_settings());
     engine.set_ple(PleStore::open(ple_cfg).unwrap());
-    check_chunked(&mut engine, [&seq0, &seq1], ref_logits, 16);
+    check_chunked(
+        &mut engine,
+        [&seq0, &seq1],
+        &ref_logits,
+        c.stack.vocab as usize,
+    );
+    ref_logits
+}
+
+#[test]
+fn step_matches_forward() {
+    let c = Config::tiny();
+    let (ple_path, ple_cfg) = ple_table();
+    let norm_logits = check_moe_parity(&c, ple_cfg.clone());
+
+    let mut unnorm = c.clone();
+    unnorm.norm_topk_prob = false;
+    let raw_logits = check_moe_parity(&unnorm, ple_cfg.clone());
+    assert_ne!(norm_logits, raw_logits, "norm_topk_prob=false must differ");
+
+    let (ple_path2, mut ple_cfg2) = ple_table();
+    ple_cfg2.tables[0].multipliers = vec![400_009, 500_009, 600_011];
+    let multi_ple = PleConfig {
+        tables: vec![ple_cfg.tables[0].clone(), ple_cfg2.tables[0].clone()],
+        ..ple_cfg
+    };
+    let mut multi = unnorm;
+    multi.ple.as_mut().unwrap().layers = vec![0, 1];
+    check_moe_parity(&multi, multi_ple);
+
     let _ = std::fs::remove_file(ple_path);
+    let _ = std::fs::remove_file(ple_path2);
 }
 
 /// A tiny model rank with its own PLE store.
@@ -362,6 +389,12 @@ fn dense_qsa_matches_forward() {
     let (mm_fwd, mm_step) = (program::<DenseMlp>(&mm_cfg), stepper::<DenseMlp>(&mm_cfg));
     let mut moe_mm = Config::tiny();
     moe_mm.multimodal = true;
+    moe_mm.qsa = Some(Index {
+        heads: 2,
+        head_dim: 8,
+        budget: 4,
+        compress: 2,
+    });
     tessera_graph::verify(&stepper::<Moe>(&moe_mm)).unwrap();
     tessera_graph::verify(&mm_fwd).unwrap();
     tessera_graph::verify(&mm_step).unwrap();
