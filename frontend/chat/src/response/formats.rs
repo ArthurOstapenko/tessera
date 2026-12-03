@@ -63,6 +63,16 @@ fn open(b: &Option<BlockSpec>) -> Vec<&str> {
     b.as_ref().map_or(Vec::new(), |b| b.open.triggers())
 }
 
+/// Whether two blocks share opener sources and literal closers.
+fn same(a: &Option<BlockSpec>, b: &Option<BlockSpec>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            a.open.source() == b.open.source() && a.close.literals() == b.close.literals()
+        }
+        _ => false,
+    }
+}
+
 fn close(b: &Option<BlockSpec>) -> Vec<&str> {
     b.as_ref().map_or(Vec::new(), |b| b.close.consuming())
 }
@@ -78,20 +88,29 @@ impl ResponseParser {
         }
     }
 
-    /// Copies `thinking_off` from a built-in format with equal markers.
-    pub(crate) fn inherit_thinking_off(
+    /// Copies `thinking_off` and `in_text` from a built-in with equal markers.
+    pub(crate) fn inherit_builtin(
         &mut self,
         chat: &Template,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        if self.thinking_off.is_some() {
+        let Some((_, builtin)) = pick(chat)? else {
+            return Ok(());
+        };
+        if builtin.markers() != self.markers() || open(&builtin.content) != open(&self.content) {
             return Ok(());
         }
-        if let Some((_, builtin)) = pick(chat)?
-            && builtin.markers() == self.markers()
-            && open(&builtin.content) == open(&self.content)
-        {
+        if self.thinking_off.is_none() {
             self.thinking_off = builtin.thinking_off;
             self.thinking_ban = builtin.thinking_ban;
+        }
+        if same(&self.content, &builtin.content)
+            && same(&self.tool_calls, &builtin.tool_calls)
+            && self.hosts_fit()
+            && let (Some(own), Some(theirs)) = (&mut self.tool_calls, builtin.tool_calls)
+            && own.in_text.is_none()
+            && own.transform == theirs.transform
+        {
+            own.in_text = theirs.in_text;
         }
         Ok(())
     }

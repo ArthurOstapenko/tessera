@@ -2,8 +2,9 @@
 
 use super::ResponseEvent;
 use super::ResponseParser;
+use super::call::parse_tool;
 use super::closer::tail_hold;
-use super::spec::Opener;
+use super::spec::{BlockSpec, Opener};
 use super::tool_stream::{StepOutcome, ToolState};
 
 /// Where a reply stands.
@@ -79,6 +80,8 @@ pub struct ResponseStream<'a> {
     initial_thinking: bool,
     /// `buf` starts with an unstripped pattern opener.
     opening: bool,
+    /// The open text block may hold a call.
+    text_calls: bool,
     /// Picks each next mode.
     turns: Box<dyn Turns>,
     buf: String,
@@ -297,6 +300,9 @@ impl<'a> ResponseStream<'a> {
                 out.push(ResponseEvent::Content(self.buf[..at].to_string()));
                 self.drain_buf(at, false);
             }
+            if hit == Hit::Content {
+                self.text_calls = self.hosts(&self.buf[..skip]);
+            }
             self.drain_buf(skip, matches!(hit, Hit::Thinking));
             match hit {
                 Hit::Thinking => {
@@ -370,6 +376,7 @@ impl<'a> ResponseStream<'a> {
             match (self.opener_len(&self.buf, reasoning), close) {
                 // Text after the match shows that the opener is complete.
                 (Some(cut), _) if cut < self.buf.len() || eof => {
+                    self.text_calls = !reasoning && self.hosts(&self.buf[..cut]);
                     self.drain_buf(cut, reasoning);
                     self.opening = false;
                 }
@@ -390,7 +397,11 @@ impl<'a> ResponseStream<'a> {
                 ResponseEvent::Content(s)
             }
         };
-        if let Some((at, len)) = spec.close.find_for(&self.buf, eof) {
+        let close = spec.close.find_for(&self.buf, eof);
+        if !reasoning && let Some(moved) = self.text_call(close, out, eof) {
+            return moved;
+        }
+        if let Some((at, len)) = close {
             if at > 0 {
                 out.push(event(self.buf[..at].to_string()));
             }
@@ -405,13 +416,80 @@ impl<'a> ResponseStream<'a> {
         if eof {
             return false;
         }
-        let keep = spec.close.tail_hold(&self.buf);
+        let mut keep = spec.close.tail_hold(&self.buf);
+        if let Some((calls, _)) = self.in_text().filter(|_| !reasoning && self.text_calls) {
+            keep = keep.max(head_hold(calls, &self.buf));
+        }
         let emit = self.buf.len() - keep;
         if emit > 0 {
             out.push(event(self.buf[..emit].to_string()));
             self.drain_buf(emit, reasoning);
         }
         false
+    }
+
+    /// The tool block and text openers that may hold it.
+    fn in_text(&self) -> Option<(&'a BlockSpec, &'a [String])> {
+        let parser: &'a ResponseParser = self.parser;
+        let calls = parser.tool_calls.as_ref().filter(|_| self.parse_tools)?;
+        Some((calls, calls.in_text.as_deref()?))
+    }
+
+    /// Whether a block opened by `opener` may hold a call.
+    fn hosts(&self, opener: &str) -> bool {
+        self.in_text()
+            .is_some_and(|(_, ends)| ends.iter().any(|end| opener.ends_with(end.as_str())))
+    }
+
+    /// A call inside the open text block, before its `close`.
+    fn text_call(
+        &mut self,
+        close: Option<(usize, usize)>,
+        out: &mut Vec<ResponseEvent>,
+        eof: bool,
+    ) -> Option<bool> {
+        let (spec, _) = self.in_text().filter(|_| self.text_calls)?;
+        let parser: &'a ResponseParser = self.parser;
+        let text = parser.content.as_ref()?;
+        let trigger = spec.open.triggers().into_iter().next()?;
+        // Bytes past `safe` may still start the text closer.
+        let safe = self.buf.len() - text.close.tail_hold(&self.buf);
+        let end = close.map_or(self.buf.len(), |(at, _)| at);
+        let done = close.is_some() || eof;
+        let mut from = 0;
+        while let Some(found) = self.buf[from..end].find(trigger) {
+            let at = from + found;
+            from = at + self.buf[at..].chars().next().map_or(1, char::len_utf8);
+            let body = at + trigger.len();
+            let start = head_start(spec, &self.buf, at);
+            if !done {
+                // A later opener ends this candidate's check.
+                let next = self.buf[from..safe.max(from)].find(trigger);
+                let stop = next.map_or(safe, |n| from + n).max(body);
+                if !object_start(&self.buf[body..stop]) {
+                    continue;
+                }
+                let cut = start.min(safe);
+                if cut > 0 {
+                    out.push(ResponseEvent::Content(self.buf[..cut].to_string()));
+                    self.drain_buf(cut, false);
+                }
+                return Some(false);
+            }
+            let calls = parse_tool(spec, &self.buf[start..], end - start);
+            let Some(calls) = calls.filter(|c| !c.is_empty()) else {
+                continue;
+            };
+            if start > 0 {
+                out.push(ResponseEvent::Content(self.buf[..start].to_string()));
+            }
+            out.extend(calls.into_iter().map(ResponseEvent::ToolCall));
+            self.drain_buf(close.map_or(self.buf.len(), |(at, len)| at + len), false);
+            self.text_calls = false;
+            self.mode = self.turns.next(self.mode, Hit::End);
+            return Some(true);
+        }
+        None
     }
 
     fn step_tool(&mut self, out: &mut Vec<ResponseEvent>, eof: bool) -> bool {
@@ -516,6 +594,74 @@ impl<'a> ResponseStream<'a> {
     }
 }
 
+/// Whether `body` may still grow into a JSON object.
+fn object_start(body: &str) -> bool {
+    let body = body.trim_start();
+    if body.is_empty() {
+        return true;
+    }
+    let open = |text: &str| {
+        let parsed = serde_json::from_str::<serde::de::IgnoredAny>(text);
+        parsed.err().is_none_or(|e| e.is_eof())
+    };
+    let whole = || serde_json::from_str::<serde::de::IgnoredAny>(body.trim_end()).is_ok();
+    // A cut number or escape needs one more byte.
+    let cut = body.ends_with(['-', '+', '.', 'e', 'E', '\\']);
+    body.starts_with('{')
+        && (open(body)
+            || whole()
+            || cut && ["0", "n"].iter().any(|more| open(&format!("{body}{more}"))))
+}
+
+/// Start of a call header before the opener at `at`.
+fn head_start(spec: &BlockSpec, buf: &str, at: usize) -> usize {
+    let Opener::Pattern {
+        opt_prefix: Some(head),
+        prefix,
+        ..
+    } = &spec.open
+    else {
+        return at;
+    };
+    // Header text excludes `<`, so the last one starts it.
+    let Some(h) = buf[..at]
+        .rfind('<')
+        .filter(|&h| buf[h..].starts_with(head.as_str()))
+    else {
+        return at;
+    };
+    let whole = spec.open.strip(&buf[h..at + prefix.len()]);
+    if whole.is_some_and(|(_, rest)| rest.is_empty()) {
+        h
+    } else {
+        at
+    }
+}
+
+/// Trailing bytes that may still grow into a call opener.
+fn head_hold(spec: &BlockSpec, buf: &str) -> usize {
+    let mut needles = spec.open.triggers();
+    let head = match &spec.open {
+        Opener::Pattern {
+            opt_prefix: Some(head),
+            ..
+        } => head.as_str(),
+        _ => "",
+    };
+    if !head.is_empty() {
+        needles.push(head);
+    }
+    let keep = tail_hold(buf, &needles);
+    let Some(h) = buf.rfind(head).filter(|_| !head.is_empty()) else {
+        return keep;
+    };
+    let rest = &buf[h + head.len()..];
+    let name = &rest[..rest.find('<').unwrap_or(rest.len())];
+    let tail = &rest[name.len()..];
+    let open = needles.iter().any(|n| n.starts_with(tail));
+    if open { keep.max(buf.len() - h) } else { keep }
+}
+
 impl ResponseParser {
     /// Starts an incremental parser for one assistant reply.
     pub fn stream(&self, parse_tools: bool, in_thinking: bool) -> ResponseStream<'_> {
@@ -530,6 +676,7 @@ impl ResponseParser {
             mode,
             initial_thinking,
             opening: false,
+            text_calls: false,
             turns: Box::new(Blocks::default()),
             buf: String::new(),
             lead: false,

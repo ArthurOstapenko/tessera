@@ -1,6 +1,7 @@
 //! The `response_template` schema and its compiled blocks.
 
 use super::ResponseParser;
+use super::call::json_wrapper_keys;
 use super::closer::{Closers, find_literals_for, tail_hold};
 use super::json::parse_json;
 use super::pattern::{TagDelims, split_opt_prefix};
@@ -51,6 +52,8 @@ struct FieldSpec {
     outer: Option<[String; 2]>,
     /// Template with `{name}` for forced calls.
     call_prefix: Option<String>,
+    /// Ends of text-block openers whose blocks may hold a call.
+    in_text: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -99,6 +102,14 @@ impl Opener {
         let mut opens = open.map(Strings::list).unwrap_or_default();
         opens.retain(|s| !s.is_empty());
         Ok((!opens.is_empty()).then_some(Opener::Literal(opens)))
+    }
+
+    /// The literals, or the pattern's source.
+    pub(super) fn source(&self) -> Vec<&str> {
+        match self {
+            Opener::Literal(opens) => opens.iter().map(String::as_str).collect(),
+            Opener::Pattern { regex, .. } => vec![regex.as_str()],
+        }
     }
 
     pub(super) fn triggers(&self) -> Vec<&str> {
@@ -278,6 +289,7 @@ pub(super) struct BlockSpec {
     pub(super) transform: Option<Value>,
     pub(super) outer: Option<[String; 2]>,
     pub(super) call_prefix: Option<String>,
+    pub(super) in_text: Option<Vec<String>>,
 }
 
 impl ResponseParser {
@@ -297,6 +309,9 @@ impl ResponseParser {
                 .filter(|s| !s.is_empty())
                 .collect();
             let close = Closers::compile(raw_close, spec.close_pattern)?;
+            if name != "tool_calls" && spec.in_text.is_some() {
+                return Err(format!("{name}: in_text belongs to tool_calls").into());
+            }
             if name == "content" {
                 match Opener::compile(spec.open, spec.open_pattern)? {
                     Some(open) => {
@@ -307,6 +322,7 @@ impl ResponseParser {
                             transform: None,
                             outer: None,
                             call_prefix: None,
+                            in_text: None,
                         });
                     }
                     None => content_close = close,
@@ -314,6 +330,9 @@ impl ResponseParser {
                 continue;
             }
             let Some(open) = Opener::compile(spec.open, spec.open_pattern)? else {
+                if spec.in_text.is_some_and(|ends| !ends.is_empty()) {
+                    return Err(format!("{name}: in_text needs an opener").into());
+                }
                 continue;
             };
             let block = BlockSpec {
@@ -323,6 +342,7 @@ impl ResponseParser {
                 transform: spec.transform,
                 outer: spec.outer.filter(|[o, c]| !o.is_empty() && !c.is_empty()),
                 call_prefix: spec.call_prefix.filter(|s| !s.is_empty()),
+                in_text: spec.in_text,
             };
             match name.as_str() {
                 "thinking" | "reasoning_content" => thinking = Some(block),
@@ -330,7 +350,7 @@ impl ResponseParser {
                 _ => {}
             }
         }
-        Ok(Self {
+        let parser = Self {
             thinking,
             content,
             tool_calls,
@@ -338,8 +358,75 @@ impl ResponseParser {
             tool_prompt: template.tool_prompt,
             thinking_off: template.thinking_off,
             thinking_ban: template.thinking_ban,
-        })
+        };
+        let in_text = parser.tool_calls.as_ref().and_then(|t| t.in_text.as_ref());
+        if in_text.is_some_and(|ends| ends.iter().any(String::is_empty)) {
+            return Err("in_text entries must not be empty".into());
+        }
+        if in_text.is_some_and(|ends| !ends.is_empty()) && !parser.hosts_fit() {
+            let shape = "a literal or (?:HEAD[^<]*)?TRIGGER call opener";
+            return Err(format!("in_text needs {shape}, shared closers, call objects").into());
+        }
+        Ok(parser)
     }
+
+    /// Whether text blocks here can hold calls, for `in_text`.
+    pub(super) fn hosts_fit(&self) -> bool {
+        let (Some(text), Some(calls)) = (&self.content, &self.tool_calls) else {
+            return false;
+        };
+        let closers = text.close.literals().filter(|c| !c.is_empty());
+        let plain =
+            matches!(&calls.body, Body::Json(a) if a.string_delims.is_empty() && !a.unquoted_keys);
+        let objects = calls
+            .transform
+            .as_ref()
+            .and_then(|t| json_wrapper_keys(Some(t)));
+        // Each text opener must differ from the start of others.
+        let distinct = match &text.open {
+            Opener::Literal(opens) => !opens
+                .iter()
+                .any(|a| opens.iter().any(|b| a != b && b.starts_with(a.as_str()))),
+            Opener::Pattern { .. } => true,
+        };
+        closers.is_some()
+            && closers == calls.close.literals()
+            && plain
+            && plain_opener(&calls.open)
+            && objects.is_some()
+            && calls.outer.is_none()
+            && distinct
+    }
+}
+
+/// Whether `open` is one literal or `(?:HEAD[^<]*)?TRIGGER`.
+fn plain_opener(open: &Opener) -> bool {
+    match open {
+        Opener::Literal(opens) => opens.len() == 1,
+        Opener::Pattern {
+            opt_prefix: Some(head),
+            prefix,
+            regex,
+        } => {
+            let shape = format!("(?:{}[^<]*)?{}", escaped(head), escaped(prefix));
+            let lone = |s: &str| s.starts_with('<') && !s[1..].contains('<');
+            let apart = !prefix.starts_with(head.as_str()) && !head.starts_with(prefix.as_str());
+            lone(head) && lone(prefix) && apart && regex.as_str() == shape
+        }
+        Opener::Pattern { .. } => false,
+    }
+}
+
+/// `text` with regex metacharacters escaped.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\()[]{}.*+?|^$".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Next tag capture bounded inside `body_len`.

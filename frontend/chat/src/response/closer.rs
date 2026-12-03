@@ -186,6 +186,16 @@ impl Closers {
             Self::Pattern { consuming, .. } => consuming.iter().map(String::as_str).collect(),
         }
     }
+
+    /// The needles, when every closer is a consumed literal.
+    pub(super) fn literals(&self) -> Option<Vec<&str>> {
+        let Self::Literals(list) = self else {
+            return None;
+        };
+        list.iter()
+            .map(|c| c.consume.then_some(c.needle.as_str()))
+            .collect()
+    }
 }
 
 /// Selected tag boundary action against a block closer.
