@@ -586,7 +586,7 @@ static __device__ __forceinline__ const u8* ptr_pre_mat(
 #define PTR_PREP_FN ptr_prep_f16
 #define PTR_PREP2_FN ptr_prep2_f16
 #endif
-#if !defined(PTR_PRE_ONLY_GEN) && !defined(PTR_PRE_ONLY_PMCGX)
+#if !defined(PTR_PRE_ONLY_GEN) && !defined(PTR_PRE_ONLY_PMCGX) && !defined(PTR_PRE_ONLY_MUL1)
 // Vectorized F32-to-BF16 cast after F32-accumulated MoE Mix.
 extern "C" __global__ __launch_bounds__(256) void ptr_cast_bf16(const float* __restrict__ src, u16* __restrict__ dst, u32 n_v4) {
     u32 i = blockIdx.x * 256u + threadIdx.x;
@@ -872,19 +872,15 @@ static __device__ __forceinline__ void ptr_pre_body(
     }
 }
 
-#define PTR_PRE_P                                                                              \
-    const float* xpre, const u8* w, const float* sv, const trellis::o_t* extra,                \
-    const float* aux, trellis::y_t* out, u32 n, u32 k
+#define PTR_PRE_P const float* xpre, const u8* w, const float* sv, const trellis::o_t* extra, const float* aux, trellis::y_t* out, u32 n, u32 k
 #define PTR_PRE_A xpre, w, sv, extra, aux, out, n, k
 
 template <u32 K, u32 NT>
-static __device__ __noinline__ void ptr_pre_pmcgx_k(
-    PTR_PRE_P, u32 post, float cap, const ptr_tile& pt, ptr_pre_smem<NT>& sm) {
+static __device__ __noinline__ void ptr_pre_pmcgx_k(PTR_PRE_P, u32 post, float cap, const ptr_tile& pt, ptr_pre_smem<NT>& sm) {
     ptr_pre_body<K, trellis::BOOK_PMCGX, NT, true>(PTR_PRE_A, post, cap, pt, sm);
 }
 template <u32 NT>
-static __device__ void ptr_pre_pmcgx_go(
-    PTR_PRE_P, u32 post, float cap, const ptr_tile& pt, ptr_pre_smem<NT>& sm) {
+static __device__ void ptr_pre_pmcgx_go(PTR_PRE_P, u32 post, float cap, const ptr_tile& pt, ptr_pre_smem<NT>& sm) {
     if (pt.ek == 4u) ptr_pre_pmcgx_k<4u, NT>(PTR_PRE_A, post, cap, pt, sm);
     else if (pt.ek == 6u) ptr_pre_pmcgx_k<6u, NT>(PTR_PRE_A, post, cap, pt, sm);
     else ptr_pre_pmcgx_k<8u, NT>(PTR_PRE_A, post, cap, pt, sm);
@@ -905,36 +901,47 @@ static __device__ void ptr_pre_pmcgx_go(
 #define PTR_SYM(n) n
 #endif
 #define PTR_PRE_ARGS const float* xpre, const u8* w, const u32* meta, const float* sv, const trellis::o_t* extra, const float* aux, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count, u32 first, u32 bits, u32 book, u32 turned, u32 post, float cap
-#define PTR_PRE_FAST(NAME, K, NT, BLK) extern "C" __global__ __launch_bounds__(256, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
+#define PTR_PRE_FAST(NAME, K, BOOK, NT, BLK) extern "C" __global__ __launch_bounds__(256, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
     (void)bits; (void)book; (void)turned; if (ptr_maybe_zero(out, rows, n, post)) return; \
     __shared__ ptr_pre_smem<NT> sm; ptr_tile pt; \
     if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, K, post, sm.e.rids, pt)) return; \
-    ptr_pre_body<K, trellis::BOOK_PMCGX, NT, true>(PTR_PRE_A, post, cap, pt, sm); }
+    ptr_pre_body<K, BOOK, NT, true>(PTR_PRE_A, post, cap, pt, sm); }
 #define PTR_PRE_PMCGX(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(256, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
     (void)book; (void)turned; if (ptr_maybe_zero(out, rows, n, post)) return; \
     __shared__ ptr_pre_smem<NT> sm; ptr_tile pt; \
     if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, 2u * bits, post, sm.e.rids, pt)) return; \
     ptr_pre_pmcgx_go<NT>(PTR_PRE_A, post, cap, pt, sm); }
 
-#if !defined(PTR_PRE_ONLY_GEN)
-PTR_PRE_FAST(ptr_pre8_t, 6u, 8u, DTR_T8_BLK)
-PTR_PRE_FAST(ptr_pre8_k4_t, 8u, 8u, DTR_T8_BLK)
+#if !defined(PTR_PRE_ONLY_GEN) && !defined(PTR_PRE_ONLY_MUL1)
+PTR_PRE_FAST(ptr_pre8_t, 6u, trellis::BOOK_PMCGX, 8u, DTR_T8_BLK)
+PTR_PRE_FAST(ptr_pre8_k4_t, 8u, trellis::BOOK_PMCGX, 8u, DTR_T8_BLK)
 PTR_PRE_PMCGX(ptr_pre8_pmcgx_t, 8u, DTR_T8_BLK)
-PTR_PRE_FAST(ptr_pre16_t, 6u, 16u, PTR_T16_BLK)
-PTR_PRE_FAST(ptr_pre16_k4_t, 8u, 16u, PTR_T16_BLK)
+PTR_PRE_FAST(ptr_pre16_t, 6u, trellis::BOOK_PMCGX, 16u, PTR_T16_BLK)
+PTR_PRE_FAST(ptr_pre16_k4_t, 8u, trellis::BOOK_PMCGX, 16u, PTR_T16_BLK)
 PTR_PRE_PMCGX(ptr_pre16_pmcgx_t, 16u, PTR_T16_BLK)
+#elif defined(PTR_PRE_ONLY_MUL1)
+#if PRE_ONLY_NT == 16
+#define PTR_M1(N, K) PTR_PRE_FAST(ptr_pre16_##N, K, trellis::BOOK_MUL1, 16u, PTR_T16_BLK)
+#else
+#define PTR_M1(N, K) PTR_PRE_FAST(ptr_pre8_##N, K, trellis::BOOK_MUL1, 8u, DTR_T8_BLK)
+#endif
+#if PRE_ONLY_K2 == 4
+PTR_M1(k2_mul1_t, 4u)
+#elif PRE_ONLY_K2 == 6
+PTR_M1(k3_mul1_t, 6u)
+#else
+PTR_M1(k4_mul1_t, 8u)
+#endif
 #endif
 
-#if !defined(PTR_PRE_ONLY_PMCGX)
+#if !defined(PTR_PRE_ONLY_PMCGX) && !defined(PTR_PRE_ONLY_MUL1)
 template <u32 K2, u32 BOOK, u32 NT>
-static __device__ __noinline__ void ptr_pre_k(
-    PTR_PRE_P, u32 turned, u32 post, float cap, const ptr_tile& pt, ptr_pre_smem<NT>& sm) {
+static __device__ __noinline__ void ptr_pre_k(PTR_PRE_P, u32 turned, u32 post, float cap, const ptr_tile& pt, ptr_pre_smem<NT>& sm) {
     if (turned != 0u) ptr_pre_body<K2, BOOK, NT, true>(PTR_PRE_A, post, cap, pt, sm);
     else ptr_pre_body<K2, BOOK, NT, false>(PTR_PRE_A, 0u, 0.0f, pt, sm);
 }
 template <u32 BOOK, u32 NT>
-static __device__ void ptr_pre_book(
-    PTR_PRE_P, u32 turned, u32 post, float cap, const ptr_tile& pt, ptr_pre_smem<NT>& sm) {
+static __device__ void ptr_pre_book(PTR_PRE_P, u32 turned, u32 post, float cap, const ptr_tile& pt, ptr_pre_smem<NT>& sm) {
     if (pt.ek == 4u) ptr_pre_k<4u, BOOK, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
     else if (pt.ek == 6u) ptr_pre_k<6u, BOOK, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
     else ptr_pre_k<8u, BOOK, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
@@ -948,6 +955,11 @@ static __device__ void ptr_pre_k2_book(PTR_PRE_P, u32 turned, u32 post, float ca
     else if (pt.ek == 6u) ptr_pre_k<6u, BOOK, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
     else ptr_pre_k<8u, BOOK, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
 }
+template <u32 BOOK, u32 NT>
+static __device__ void ptr_pre_k2_one(PTR_PRE_P, u32, u32 turned, u32 post, float cap, const ptr_tile& pt, ptr_pre_smem<NT>& sm) {
+    if constexpr (BOOK == trellis::BOOK_PMUL1X_F16 || BOOK == trellis::BOOK_PMCGX) ptr_pre_k2_book<BOOK, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
+    else ptr_pre_book<BOOK, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
+}
 #endif
 template <u32 NT>
 static __device__ void ptr_pre_gen_dispatch(PTR_PRE_P, u32 book, u32 turned, u32 post, float cap, const ptr_tile& pt, ptr_pre_smem<NT>& sm) {
@@ -955,21 +967,10 @@ static __device__ void ptr_pre_gen_dispatch(PTR_PRE_P, u32 book, u32 turned, u32
     else if (book == trellis::BOOK_MUL1) ptr_pre_book<trellis::BOOK_MUL1, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
     else if (book == trellis::BOOK_MCG) ptr_pre_book<trellis::BOOK_MCG, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
 }
-#if !DTR_MX8
-template <u32 BOOK, u32 NT>
-static __device__ void ptr_pre_k2_one(PTR_PRE_P, u32, u32 turned, u32 post, float cap, const ptr_tile& pt, ptr_pre_smem<NT>& sm) {
-    if constexpr (BOOK == trellis::BOOK_PMUL1X_F16 || BOOK == trellis::BOOK_PMCGX)
-        ptr_pre_k2_book<BOOK, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
-    else ptr_pre_book<BOOK, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
-}
-#endif
-#define PTR_PRE_GEN(NAME, FN, BARG, NT, BLK)                                                   \
-    extern "C" __global__ __launch_bounds__(256, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) {       \
-        if (ptr_maybe_zero(out, rows, n, post)) return;                                        \
-        __shared__ ptr_pre_smem<NT> sm; ptr_tile pt;                                           \
-        if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, BARG, post, sm.e.rids, pt)) return; \
-        FN(PTR_PRE_A, book, turned, post, cap, pt, sm);                                        \
-    }
+#define PTR_PRE_GEN(NAME, FN, BARG, NT, BLK) extern "C" __global__ __launch_bounds__(256, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
+    if (ptr_maybe_zero(out, rows, n, post)) return; __shared__ ptr_pre_smem<NT> sm; ptr_tile pt; \
+    if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, BARG, post, sm.e.rids, pt)) return; \
+    FN(PTR_PRE_A, book, turned, post, cap, pt, sm); }
 #if !defined(PRE_ONLY_K2_GEN)
 #if !defined(PRE_ONLY_NT) || PRE_ONLY_NT == 8
 PTR_PRE_GEN(ptr_pre8_gen, ptr_pre_gen_dispatch<8u>, 2u * bits, 8u, DTR_GEN8_BLK)
@@ -996,5 +997,4 @@ PTR_PK2(mcg_f16, trellis::BOOK_MCG)
 #endif
 #endif
 #endif
-
 #endif

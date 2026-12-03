@@ -392,15 +392,21 @@ fn pre_entry(k: &PickedPrefill) -> &'static str {
             (_, _) => "ptr_pre8_mcg_f16",
         };
     }
-    match (k.bm, k.site.turned && k.book == 2, k.bits) {
-        (128, true, 6) => "ptr_pre16_t",
-        (128, true, 8) => "ptr_pre16_k4_t",
-        (128, true, _) => "ptr_pre16_pmcgx_t",
-        (128, false, _) => "ptr_pre16_gen",
-        (_, true, 6) => "ptr_pre8_t",
-        (_, true, 8) => "ptr_pre8_k4_t",
-        (_, true, _) => "ptr_pre8_pmcgx_t",
-        (_, false, _) => "ptr_pre8_gen",
+    match (k.bm, k.site.turned, k.book, k.bits) {
+        (128, true, 1, 4) => "ptr_pre16_k2_mul1_t",
+        (128, true, 1, 6) => "ptr_pre16_k3_mul1_t",
+        (128, true, 1, 8) => "ptr_pre16_k4_mul1_t",
+        (128, true, 2, 6) => "ptr_pre16_t",
+        (128, true, 2, 8) => "ptr_pre16_k4_t",
+        (128, true, 2, _) => "ptr_pre16_pmcgx_t",
+        (128, _, _, _) => "ptr_pre16_gen",
+        (_, true, 1, 4) => "ptr_pre8_k2_mul1_t",
+        (_, true, 1, 6) => "ptr_pre8_k3_mul1_t",
+        (_, true, 1, 8) => "ptr_pre8_k4_mul1_t",
+        (_, true, 2, 6) => "ptr_pre8_t",
+        (_, true, 2, 8) => "ptr_pre8_k4_t",
+        (_, true, 2, _) => "ptr_pre8_pmcgx_t",
+        (_, _, _, _) => "ptr_pre8_gen",
     }
 }
 
@@ -409,7 +415,8 @@ fn pre_source(k: &PickedPrefill) -> Source {
     let (k2, s) = (pre_uses_k2(k), &k.site);
     let entry = pre_bf16_entry(pre_entry(k), s.y_bf16, s.o_bf16, mix_bf16);
     let only_pmcgx = !k2 && s.turned && k.book == 2;
-    let blk_def = match (k.bm, only_pmcgx) {
+    let only_mul1 = !k2 && s.turned && k.book == 1 && matches!(k.bits, 4 | 6 | 8);
+    let blk_def = match (k.bm, only_pmcgx || only_mul1) {
         (128, true) => "DTR_T16_BLK",
         (128, false) => "PTR_GEN16_BLK",
         (_, true) => "DTR_T8_BLK",
@@ -426,7 +433,11 @@ fn pre_source(k: &PickedPrefill) -> Source {
     if mix_bf16 {
         defs.push(("PTR_MIX_W_BF16_KEY", 1));
     }
-    if !only_pmcgx {
+    if only_mul1 {
+        defs.push(("PTR_PRE_ONLY_MUL1", 1));
+        defs.push(("PRE_ONLY_NT", if k.bm == 128 { 16 } else { 8 }));
+        defs.push(("PRE_ONLY_K2", k.bits as usize));
+    } else if !only_pmcgx {
         defs.push(("PTR_PRE_ONLY_GEN", 1));
         defs.push(("PRE_ONLY_NT", if k.bm == 128 { 16 } else { 8 }));
         if k2 {
