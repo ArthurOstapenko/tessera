@@ -64,9 +64,10 @@ TESSERA_FN float route_warp_sum_f32(float v) {
     return v;
 }
 
-TESSERA_FN u32 route_warp_max_u32(u32 v) {
+template <bool IS_MIN>
+TESSERA_FN u32 route_warp_ext_u32(u32 v) {
 #if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    return __reduce_max_sync(0xffffffffu, v);
+    return IS_MIN ? __reduce_min_sync(0xffffffffu, v) : __reduce_max_sync(0xffffffffu, v);
 #else
 #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) {
@@ -75,17 +76,22 @@ TESSERA_FN u32 route_warp_max_u32(u32 v) {
 #else
         u32 o = __shfl_xor(v, mask);
 #endif
-        if (o > v) v = o;
+        if (IS_MIN ? (o < v) : (o > v)) v = o;
     }
     return v;
 #endif
+}
+
+TESSERA_FN u32 route_f32_ord(float v) {
+    u32 b = __float_as_uint(v + 0.0f);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
 TESSERA_FN bool route_warp_any(bool p) {
 #if defined(TESSERA_CUDA)
     return __any_sync(0xffffffffu, p);
 #else
-    return route_warp_max_u32(p ? 1u : 0u) != 0u;
+    return route_warp_ext_u32<false>(p ? 1u : 0u) != 0u;
 #endif
 }
 
@@ -149,22 +155,122 @@ TESSERA_FN void route_wave_best(float& val, u32& idx) {
 
 namespace {
 
+template <u32 N_U4>
+TESSERA_FN void route_fast_bf16(const float* scores, float* out_gates, u32* out_ids, float route_scale, u32 k, u32 first,
+    u32 whole, u32 route_mode, u32 write_ids, u32 unit_bf16, u32 out_bf16, u64 base, u64 out_base, u32 lane) {
+    constexpr u32 N_EL = N_U4 * 8u;
+    const u16* s16 = reinterpret_cast<const u16*>(scores) + base;
+    u32 rk[N_EL], top1 = 0u, top2 = 0u;
+    bool lane_bad = false, my_valid = false;
+#pragma unroll
+    for (u32 h = 0u; h < N_U4; h++) {
+        u32 off = (h << 8u) + (lane << 3u);
+        uint4 v = *reinterpret_cast<const uint4*>(s16 + off);
+        u32 words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (u32 w = 0u; w < 4u; w++) {
+            u32 idx0 = off + (w << 1u), b0 = words[w] & 0xffffu, b1 = words[w] >> 16u;
+            if ((b0 != 0xff80u && (b0 & 0x7fffu) >= 0x7f80u) || (b1 != 0xff80u && (b1 & 0x7fffu) >= 0x7f80u)) lane_bad = true;
+            u32 k0 = route_pack_bf16_key(b0, idx0), k1 = route_pack_bf16_key(b1, idx0 + 1u);
+            rk[(h << 3u) + (w << 1u)] = k0; rk[(h << 3u) + (w << 1u) + 1u] = k1;
+            u32 hi = (k0 > k1) ? k0 : k1, lo = (k0 > k1) ? k1 : k0;
+            if (hi > top1) { top2 = (top1 > lo) ? top1 : lo; top1 = hi; }
+            else if (hi > top2) top2 = hi;
+        }
+    }
+    if (route_mode == 3u && route_warp_any(lane_bad)) return route_emit_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, out_bf16);
+    u32 cur = top1, wins = 0u, my_idx = whole;
+    float my_sc = 0.0f, max_sc = 0.0f;
+    for (u32 p = 0u; p < k; p++) {
+        u32 win = route_warp_ext_u32<false>(cur);
+        if (cur == win && win != 0u) {
+            if (wins == 0u) cur = top2;
+            else {
+                u32 nc = 0u;
+#pragma unroll
+                for (u32 j = 0u; j < N_EL; j++) if (rk[j] < win && rk[j] > nc) nc = rk[j];
+                cur = nc;
+            }
+            wins++;
+        }
+        bool valid = (win != 0u);
+        float wval = valid ? route_unpack_bf16_val(win) : 0.0f;
+        if (p == 0u) max_sc = wval;
+        else if (route_mode == 2u && !valid && 0.0f > max_sc) max_sc = 0.0f;
+        if (lane == p) { my_valid = valid; my_sc = wval; my_idx = valid ? (first + (0xffffu - (win & 0xffffu))) : whole; }
+    }
+    // Reload a zero winner to keep its sign bit.
+    if constexpr (N_U4 == 1u) if (my_valid && my_sc == 0.0f) my_sc = prim::from_bf16(s16[my_idx - first]);
+    if (write_ids != 0u && lane < k) out_ids[out_base + lane] = my_idx;
+    if (route_mode != 0u)
+        route_store_wave_gates(out_gates, out_base, lane, k, my_sc, my_valid, max_sc, route_scale, route_mode, unit_bf16, out_bf16);
+}
+
+// Slot counts that take the contiguous width-256 path.
+constexpr bool ROUTE_CONTIG = (ROUTE_PER_LANE >= 8u) && (ROUTE_PER_LANE <= 64u);
+
+
 template <bool EXT_BF16>
 TESSERA_FN void route_wave_body(ROUTE_PARAMS) {
     u32 scores_bf16 = 0u, out_bf16 = 0u, add_bf16 = 0u, unit_bf16 = 0u;
     if constexpr (EXT_BF16) {
-        scores_bf16 = (route_mode >> 8u) & 1u;
-        out_bf16 = (route_mode >> 9u) & 1u;
-        add_bf16 = (route_mode >> 10u) & 1u;
-        unit_bf16 = (route_mode >> 11u) & 1u;
+        scores_bf16 = (route_mode >> 8u) & 1u; out_bf16 = (route_mode >> 9u) & 1u;
+        add_bf16 = (route_mode >> 10u) & 1u; unit_bf16 = (route_mode >> 11u) & 1u;
         route_mode &= 0xffu;
     }
-    u32 row = blockIdx.x;
+    u32 row = blockIdx.x, lane = threadIdx.x;
     if (row >= rows) return;
-    u32 lane = threadIdx.x;
     float neg_inf = route_neg_inf();
     u64 base = u64(row) * width, out_base = u64(row) * k;
-
+    if constexpr (ROUTE_CONTIG) if (width == 256u && (reinterpret_cast<u64>(scores) & 15u) == 0u) {
+        if (EXT_BF16 && scores_bf16 != 0u && has_bias == 0u)
+            return route_fast_bf16<1u>(scores, out_gates, out_ids, route_scale, k, first, whole, route_mode, write_ids, unit_bf16, out_bf16, base, out_base, lane);
+        float reg_sc[8], cur_sc = 0.0f, my_sc = 0.0f, max_sc = neg_inf;
+        u32 reg_ord[8], cur_ord = 0u, cur_idx = 0xffffffffu, cur_slot = 0u, idx_base = lane << 3u, my_idx = whole;
+        bool lane_bad = false, my_valid = false;
+        if (EXT_BF16 && scores_bf16 != 0u) {
+            uint4 v = *reinterpret_cast<const uint4*>(reinterpret_cast<const u16*>(scores) + base + idx_base);
+            u32 w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (u32 i = 0u; i < 8u; i++) reg_sc[i] = prim::from_bf16(u16(w[i >> 1u] >> ((i & 1u) << 4u)));
+        } else {
+            float4 v[2] = {*reinterpret_cast<const float4*>(scores + base + idx_base), *reinterpret_cast<const float4*>(scores + base + idx_base + 4u)};
+#pragma unroll
+            for (u32 i = 0u; i < 8u; i++) reg_sc[i] = reinterpret_cast<const float*>(v)[i];
+        }
+#pragma unroll
+        for (u32 j = 0u; j < 8u; j++) {
+            u32 idx = idx_base + j;
+            float sc = reg_sc[j];
+            if (!(sc < route_pos_inf())) lane_bad = true;
+            float v = (has_bias != 0u) ? route_add_bias(sc, bias, idx, bias_bf16, add_bf16) : sc;
+            reg_ord[j] = (v > neg_inf) ? route_f32_ord(v) : 0u;
+            if (reg_ord[j] > cur_ord) { cur_ord = reg_ord[j]; cur_idx = idx; cur_sc = sc; cur_slot = j; }
+        }
+        if (route_mode == 3u && route_warp_any(lane_bad))
+            return route_emit_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, out_bf16);
+        for (u32 p = 0u; p < k; p++) {
+            u32 max_ord = route_warp_ext_u32<false>(cur_ord);
+            bool valid = (max_ord != 0u);
+            u32 win_idx = valid ? route_warp_ext_u32<true>((cur_ord == max_ord) ? cur_idx : 0xffffffffu) : 0xffffffffu;
+            // Raw winner score, since the key drops the zero sign.
+            float win_sc = valid ? route_lane(cur_sc, win_idx >> 3u) : 0.0f;
+            if (valid && cur_ord == max_ord && cur_idx == win_idx) {
+                u32 old_slot = cur_slot; cur_ord = 0u; cur_idx = 0xffffffffu; cur_sc = 0.0f;
+#pragma unroll
+                for (u32 j = 0u; j < 8u; j++) {
+                    if (j == old_slot) reg_ord[j] = 0u;
+                    if (reg_ord[j] > cur_ord) { cur_ord = reg_ord[j]; cur_idx = idx_base + j; cur_sc = reg_sc[j]; cur_slot = j; }
+                }
+            }
+            if ((valid || route_mode == 2u) && win_sc > max_sc) max_sc = win_sc;
+            if (lane == p) { my_valid = valid; my_sc = win_sc; my_idx = valid ? (first + win_idx) : whole; }
+        }
+        if (write_ids != 0u && lane < k) out_ids[out_base + lane] = my_idx;
+        if (route_mode != 0u)
+            route_store_wave_gates(out_gates, out_base, lane, k, my_sc, my_valid, max_sc, route_scale, route_mode, unit_bf16, out_bf16);
+        return;
+    }
     float reg_val[ROUTE_PER_LANE], reg_sc[ROUTE_PER_LANE];
     bool lane_bad = false;
 #pragma unroll
@@ -184,7 +290,6 @@ TESSERA_FN void route_wave_body(ROUTE_PARAMS) {
         route_emit_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, out_bf16);
         return;
     }
-
     float my_sc = 0.0f, max_sc = neg_inf;
     bool my_valid = false;
     for (u32 p = 0u; p < k; p++) {
@@ -201,9 +306,7 @@ TESSERA_FN void route_wave_body(ROUTE_PARAMS) {
         float my_cand = 0.0f;
         if (bi < width && lane == win_lane) {
 #pragma unroll
-            for (u32 j = 0u; j < ROUTE_PER_LANE; j++) {
-                if (j == win_slot) { my_cand = reg_sc[j]; reg_val[j] = neg_inf; }
-            }
+            for (u32 j = 0u; j < ROUTE_PER_LANE; j++) if (j == win_slot) { my_cand = reg_sc[j]; reg_val[j] = neg_inf; }
         }
         float win_sc = route_lane(my_cand, win_lane);
         bool valid = (bi < width);
@@ -212,11 +315,8 @@ TESSERA_FN void route_wave_body(ROUTE_PARAMS) {
         if (lane == p) { my_valid = valid; my_sc = sc_p; }
         if (lane == 0u && write_ids != 0u) out_ids[out_base + p] = valid ? (first + bi) : whole;
     }
-    if (route_mode != 0u) {
-        route_store_wave_gates(
-            out_gates, out_base, lane, k, my_sc, my_valid, max_sc, route_scale, route_mode,
-            unit_bf16, out_bf16);
-    }
+    if (route_mode != 0u)
+        route_store_wave_gates(out_gates, out_base, lane, k, my_sc, my_valid, max_sc, route_scale, route_mode, unit_bf16, out_bf16);
 }
 
 }  // namespace
@@ -236,11 +336,6 @@ extern "C" __global__ __launch_bounds__(TESSERA_LANES) void rocm_route_wave_bf16
 }
 
 namespace {
-
-TESSERA_FN u32 route_f32_ord(float v) {
-    u32 b = __float_as_uint(v + 0.0f);
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-}
 
 TESSERA_FN u64 route_pack_key(float v, u32 idx, float neg_inf) {
     return (v > neg_inf) ? ((u64(route_f32_ord(v)) << 32u) | u64(0xffffffffu - idx)) : 0ull;
@@ -286,12 +381,8 @@ TESSERA_FN void route_wave512_block(
             float sc = route_score_at(scores, base + idx, scores_bf16);
             if (!(sc < route_pos_inf())) lane_bad = true;
             float v = (has_bias != 0u) ? route_add_bias(sc, bias, idx, bias_bf16, add_bf16) : sc;
-            rk[j] = route_pack_key(v, idx, neg_inf);
-            rs[j] = sc;
-        } else {
-            rk[j] = 0ull;
-            rs[j] = 0.0f;
-        }
+            rk[j] = route_pack_key(v, idx, neg_inf); rs[j] = sc;
+        } else { rk[j] = 0ull; rs[j] = 0.0f; }
     }
     bool w_bad = route_warp_any(lane_bad);
     if (lane == 0u) sm_nan[warp] = w_bad ? 1u : 0u;
@@ -300,10 +391,8 @@ TESSERA_FN void route_wave512_block(
 #undef ROUTE_SWAP
     u32 head = 0u;
     for (u32 p = 0u; p < k; p++) {
-        u64 bk = (head == 0u) ? rk[0] : (head == 1u) ? rk[1] : (head == 2u) ? rk[2] : (head == 3u) ? rk[3] : 0ull;
-        float bs = (head == 0u) ? rs[0] : (head == 1u) ? rs[1] : (head == 2u) ? rs[2] : (head == 3u) ? rs[3] : 0.0f;
-        u64 mk = bk;
-        float ms = bs;
+        u64 bk = (head == 0u) ? rk[0] : (head == 1u) ? rk[1] : (head == 2u) ? rk[2] : (head == 3u) ? rk[3] : 0ull, mk = bk;
+        float bs = (head == 0u) ? rs[0] : (head == 1u) ? rs[1] : (head == 2u) ? rs[2] : (head == 3u) ? rs[3] : 0.0f, ms = bs;
         route_shfl_max64(mk, ms, 16);
         if (bk == mk && mk != 0ull) head++;
         if (lane == 0u) { sm_k[warp][p] = mk; sm_s[warp][p] = ms; }
@@ -311,34 +400,24 @@ TESSERA_FN void route_wave512_block(
     prim::block_sync();
     if (warp != 0u) return;
     u64 out_base = u64(row) * k;
-    if (route_mode == 3u && (sm_nan[0] | sm_nan[1] | sm_nan[2] | sm_nan[3]) != 0u) {
-        route_emit_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, out_bf16);
-        return;
-    }
+    if (route_mode == 3u && (sm_nan[0] | sm_nan[1] | sm_nan[2] | sm_nan[3]) != 0u) return route_emit_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, out_bf16);
     u32 ptr = 0u;
     float my_sc = 0.0f, max_sc = neg_inf;
     bool my_valid = false;
     for (u32 p = 0u; p < k; p++) {
-        u64 ck = (lane < 4u && ptr < k) ? sm_k[lane][ptr] : 0ull;
-        float cs = (lane < 4u && ptr < k) ? sm_s[lane][ptr] : 0.0f;
-        u64 mk = ck;
-        float ms = cs;
+        u64 ck = (lane < 4u && ptr < k) ? sm_k[lane][ptr] : 0ull, mk = ck;
+        float cs = (lane < 4u && ptr < k) ? sm_s[lane][ptr] : 0.0f, ms = cs;
         route_shfl_max64(mk, ms, 2);
         if (lane < 4u && ck == mk && mk != 0ull) ptr++;
         bool valid = (route_lane((mk != 0ull) ? 1.0f : 0.0f, 0u) != 0.0f);
         float wsc = route_lane((mk != 0ull) ? ms : 0.0f, 0u);
         if ((valid || route_mode == 2u) && wsc > max_sc) max_sc = wsc;
         if (lane == p) { my_valid = valid; my_sc = wsc; }
-        if (lane == 0u && write_ids != 0u) {
-            u32 bi = (mk != 0ull) ? (0xffffffffu - u32(mk)) : 0xffffffffu;
-            out_ids[out_base + p] = (bi < width) ? (first + bi) : whole;
-        }
+        u32 bi = (mk != 0ull) ? (0xffffffffu - u32(mk)) : 0xffffffffu;
+        if (lane == 0u && write_ids != 0u) out_ids[out_base + p] = (bi < width) ? (first + bi) : whole;
     }
-    if (route_mode != 0u) {
-        route_store_wave_gates(
-            out_gates, out_base, lane, k, my_sc, my_valid, max_sc, route_scale, route_mode,
-            unit_bf16, out_bf16);
-    }
+    if (route_mode != 0u)
+        route_store_wave_gates(out_gates, out_base, lane, k, my_sc, my_valid, max_sc, route_scale, route_mode, unit_bf16, out_bf16);
 }
 
 }  // namespace
@@ -352,84 +431,21 @@ rocm_route_wave512(ROUTE_PARAMS) {
     u32 scores_bf16 = (route_mode >> 8u) & 1u, out_bf16 = (route_mode >> 9u) & 1u;
     u32 add_bf16 = (route_mode >> 10u) & 1u, unit_bf16 = (route_mode >> 11u) & 1u;
     route_mode &= 0xffu;
-
-    bool fast512 = (width == 512u) && (scores_bf16 != 0u) && (has_bias == 0u)
-        && ((reinterpret_cast<u64>(scores) & 15u) == 0u);
+    bool fast512 = (width == 512u) && (scores_bf16 != 0u) && (has_bias == 0u) && ((reinterpret_cast<u64>(scores) & 15u) == 0u);
     if (!fast512 && gridDim.x == rows && (blockDim.x >> 5u) == 4u && k <= ROUTE_MAX_K) {
-        if (blockIdx.x < rows) {
-            route_wave512_block(
-                scores, bias, out_gates, out_ids, route_scale, width, k, first, whole, has_bias,
-                bias_bf16, route_mode, write_ids, scores_bf16, out_bf16, add_bf16, unit_bf16,
-                blockIdx.x);
-        }
+        if (blockIdx.x < rows)
+            route_wave512_block(scores, bias, out_gates, out_ids, route_scale, width, k, first, whole, has_bias,
+                bias_bf16, route_mode, write_ids, scores_bf16, out_bf16, add_bf16, unit_bf16, blockIdx.x);
         return;
     }
-
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     u32 row = blockIdx.x * (blockDim.x >> 5u) + warp;
     if (row >= rows) return;
     u64 base = u64(row) * width, out_base = u64(row) * k;
-
     if (fast512) {
-        const u16* s16 = reinterpret_cast<const u16*>(scores) + base;
-        u32 rk[16], top1 = 0u, top2 = 0u;
-        bool lane_bad = false;
-#pragma unroll
-        for (u32 h = 0u; h < 2u; h++) {
-            u32 off = (h << 8u) + (lane << 3u);
-            uint4 v = *reinterpret_cast<const uint4*>(s16 + off);
-            u32 words[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-            for (u32 w = 0u; w < 4u; w++) {
-                u32 idx0 = off + (w << 1u), b0 = words[w] & 0xffffu, b1 = words[w] >> 16u;
-                if ((b0 != 0xff80u && (b0 & 0x7fffu) >= 0x7f80u)
-                    || (b1 != 0xff80u && (b1 & 0x7fffu) >= 0x7f80u)) lane_bad = true;
-                u32 k0 = route_pack_bf16_key(b0, idx0), k1 = route_pack_bf16_key(b1, idx0 + 1u);
-                rk[(h << 3u) + (w << 1u)] = k0;
-                rk[(h << 3u) + (w << 1u) + 1u] = k1;
-                u32 hi = (k0 > k1) ? k0 : k1, lo = (k0 > k1) ? k1 : k0;
-                if (hi > top1) { top2 = (top1 > lo) ? top1 : lo; top1 = hi; }
-                else if (hi > top2) top2 = hi;
-            }
-        }
-        if (route_mode == 3u && route_warp_any(lane_bad)) {
-            route_emit_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, out_bf16);
-            return;
-        }
-        u32 cur = top1, wins = 0u, my_idx = whole;
-        float my_sc = 0.0f, max_sc = 0.0f;
-        bool my_valid = false;
-        for (u32 p = 0u; p < k; p++) {
-            u32 win = route_warp_max_u32(cur);
-            if (cur == win && win != 0u) {
-                if (wins == 0u) cur = top2;
-                else {
-                    u32 nc = 0u;
-#pragma unroll
-                    for (u32 j = 0u; j < 16u; j++) if (rk[j] < win && rk[j] > nc) nc = rk[j];
-                    cur = nc;
-                }
-                wins++;
-            }
-            bool valid = (win != 0u);
-            float wval = valid ? route_unpack_bf16_val(win) : 0.0f;
-            if (p == 0u) max_sc = wval;
-            else if (route_mode == 2u && !valid && 0.0f > max_sc) max_sc = 0.0f;
-            if (lane == p) {
-                my_valid = valid;
-                my_sc = wval;
-                my_idx = valid ? (first + (0xffffu - (win & 0xffffu))) : whole;
-            }
-        }
-        if (write_ids != 0u && lane < k) out_ids[out_base + lane] = my_idx;
-        if (route_mode != 0u) {
-            route_store_wave_gates(
-                out_gates, out_base, lane, k, my_sc, my_valid, max_sc, route_scale, route_mode,
-                unit_bf16, out_bf16);
-        }
+        route_fast_bf16<2u>(scores, out_gates, out_ids, route_scale, k, first, whole, route_mode, write_ids, unit_bf16, out_bf16, base, out_base, lane);
         return;
     }
-
     float neg_inf = route_neg_inf(), reg_val[16];
     bool lane_bad = false;
 #pragma unroll
@@ -441,10 +457,7 @@ rocm_route_wave512(ROUTE_PARAMS) {
             reg_val[j] = (has_bias != 0u) ? route_add_bias(sc, bias, idx, bias_bf16, add_bf16) : sc;
         } else reg_val[j] = neg_inf;
     }
-    if (route_mode == 3u && route_warp_any(lane_bad)) {
-        route_emit_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, out_bf16);
-        return;
-    }
+    if (route_mode == 3u && route_warp_any(lane_bad)) return route_emit_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, out_bf16);
     float my_gate_sc = 0.0f, max_sc = neg_inf;
     bool my_valid = false;
     for (u32 p = 0u; p < k; p++) {
@@ -464,31 +477,22 @@ rocm_route_wave512(ROUTE_PARAMS) {
             for (u32 j = 0u; j < 16u; j++) if (j == win_slot) reg_val[j] = neg_inf;
         }
         if (route_mode != 0u) {
-            float wsc = 0.0f;
-            if (valid) {
-                wsc = (has_bias == 0u)
-                    ? bv
-                    : route_lane((lane == 0u) ? route_score_at(scores, base + bi, scores_bf16) : 0.0f, 0u);
-            }
+            float wsc = !valid ? 0.0f : (has_bias == 0u) ? bv
+                : route_lane((lane == 0u) ? route_score_at(scores, base + bi, scores_bf16) : 0.0f, 0u);
             if ((valid || route_mode == 2u) && wsc > max_sc) max_sc = wsc;
             if (lane == p) { my_valid = valid; my_gate_sc = wsc; }
         }
         if (lane == 0u && write_ids != 0u) out_ids[out_base + p] = valid ? (first + bi) : whole;
     }
-    if (route_mode != 0u) {
-        route_store_wave_gates(
-            out_gates, out_base, lane, k, my_gate_sc, my_valid, max_sc, route_scale, route_mode,
-            unit_bf16, out_bf16);
-    }
+    if (route_mode != 0u)
+        route_store_wave_gates(out_gates, out_base, lane, k, my_gate_sc, my_valid, max_sc, route_scale, route_mode, unit_bf16, out_bf16);
 }
 
 #define ROUTE_WIDE_ENTRY(NAME, EXT_BF16)                                                        \
 extern "C" __global__ __launch_bounds__(ROUTE_WIDE_WARPS * TESSERA_LANES) void NAME(            \
     ROUTE_PARAMS) {                                                                             \
-    u32 scores_bf16 = (EXT_BF16) ? ((route_mode >> 8u) & 1u) : 0u;                              \
-    u32 out_bf16 = (EXT_BF16) ? ((route_mode >> 9u) & 1u) : 0u;                                 \
-    u32 add_bf16 = (EXT_BF16) ? ((route_mode >> 10u) & 1u) : 0u;                                \
-    u32 unit_bf16 = (EXT_BF16) ? ((route_mode >> 11u) & 1u) : 0u;                               \
+    u32 scores_bf16 = (EXT_BF16) ? ((route_mode >> 8u) & 1u) : 0u, out_bf16 = (EXT_BF16) ? ((route_mode >> 9u) & 1u) : 0u; \
+    u32 add_bf16 = (EXT_BF16) ? ((route_mode >> 10u) & 1u) : 0u, unit_bf16 = (EXT_BF16) ? ((route_mode >> 11u) & 1u) : 0u; \
     if (EXT_BF16) route_mode &= 0xffu;                                                          \
     u32 row = blockIdx.x;                                                                       \
     if (row >= rows) return;                                                                    \

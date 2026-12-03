@@ -589,6 +589,9 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         RunCase([4, 576, 8], 1, false, 2.5, true, 0, "rocm_route_wide_bf16"),
         RunCase([4, 512, 10], 1, false, 1.0, true, 2, "rocm_route_wave512"),
         RunCase([3, 128, 8], 3, true, 2.5, false, 0, "rocm_route_wave"),
+        RunCase([4, 256, 8], 0, true, 8.0, false, 0, "rocm_route_wave"),
+        RunCase([4, 256, 8], 0, false, 1.0, true, 2, "rocm_route_wave_bf16"),
+        RunCase([4, 256, 8], 0, true, 2.5, true, 0, "rocm_route_wave_bf16"),
         RunCase([3, 512, 10], 3, true, 1.0, true, 0, "rocm_route_wave512"),
         RunCase([4, 576, 8], 3, true, 2.5, true, 0, "rocm_route_wide_bf16"),
     ];
@@ -667,6 +670,21 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         assert_gates_close(&got_g, &want_g, 1e-5, &tag);
     }
 
+    // A -0.0 winner keeps its gate sign bit.
+    for (bf16, d) in [(false, &dev), (true, &dev_full_bf16)] {
+        let dt = if bf16 { DType::Bf16 } else { DType::F32 };
+        let g = route_graph_kind(256, 2, false, 1.0, dt, 0);
+        let mut sc = vec![-1.0f32; 256];
+        (sc[0], sc[1]) = (1.0, -0.0);
+        let plan = lower(&g, 0, &[(Rows, 1)], d).unwrap();
+        let sc_t = make_tensor(bf16, vec![1, 256], &sc).1;
+        let g0 = exec(plan, &[], &[sc_t], &settings)[0]
+            .view()
+            .to_f32()
+            .unwrap();
+        let bits = [g0[0].to_bits(), g0[1].to_bits()];
+        assert_eq!(bits, [0x3f80_0000, 0x8000_0000], "bf16={bf16}");
+    }
     // 3. Interpreter parity: pre-softmax (mode=3), post-softmax (mode=2), Exact tie.
     for (w, k, bf16) in [
         (128usize, 8usize, false),
