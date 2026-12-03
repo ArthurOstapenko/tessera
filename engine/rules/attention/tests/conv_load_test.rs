@@ -194,17 +194,15 @@ fn conv_knobs_lower() {
     assert!(step(&gsh, 32, &["conv_span_cuda:span_rows=16"], "conv_span_cuda").is_some());
 }
 
-fn static_conv_graph(width: u64, taps: u64, mode: u8) -> Graph {
+fn static_conv_graph(width: u64, taps: u64, dil: u32, mode: u8) -> Graph {
     let m = Model::new(vec![
         Dim::bounded(Seqs, 4),
         Dim::bounded(Rows, 512),
         Dim::fixed(Hidden, width),
     ]);
     let rows: DimExpr = Rows.into();
-    let st = TensorType::new(
-        vec![Seqs.into(), (taps - 1).into(), Hidden.into()],
-        DType::F32,
-    );
+    let hist = (taps - 1) * u64::from(dil);
+    let st = TensorType::new(vec![Seqs.into(), hist.into(), Hidden.into()], DType::F32);
     let r2 = vec![rows.clone(), Hidden.into()];
     let w2 = vec![Hidden.into(), taps.into()];
     let r1 = vec![rows.clone()];
@@ -220,7 +218,7 @@ fn static_conv_graph(width: u64, taps: u64, mode: u8) -> Graph {
         );
         return m.finish([(
             Role::Logits,
-            &x.conv_rows_dynamic(&w, 1, &m.kept(st), [&s, &p]),
+            &x.conv_rows_dynamic(&w, dil, &m.kept(st), [&s, &p]),
         )]);
     }
     let r3 = vec![rows, 4u64.into(), (width / 4).into()];
@@ -237,7 +235,7 @@ fn static_conv_graph(width: u64, taps: u64, mode: u8) -> Graph {
     );
     let y = x
         .scale(1.0)
-        .conv_rows_dynamic(&w, 1, &m.kept(st), [&s, &p])
+        .conv_rows_dynamic(&w, dil, &m.kept(st), [&s, &p])
         .act(Act::Silu);
     // Identity gather keeps output BF16 without fusing Row ops.
     let out = if mode == 2 {
@@ -293,7 +291,7 @@ fn conv_knobs_bf16_parity() {
         (2, 16, &f32_dev, "cc_rows32_f32_s_io"),
     ] {
         let plan = lower(
-            &static_conv_graph(256, 4, mode),
+            &static_conv_graph(256, 4, 1, mode),
             0,
             &[(Seqs, 4), (Rows, rows)],
             dev,
@@ -308,16 +306,27 @@ fn conv_knobs_bf16_parity() {
         assert_eq!(e, want);
         assert!(t.contains("#define CC_IO_ABI 1"));
     }
-    // Commit twin uses cc_commit32_io for BF16 x, cc_commit32 for F32.
-    let g_silu = static_conv_graph(256, 4, 1);
-    for (dev, want) in [(&f32_dev, "cc_commit32"), (&bf16_dev, "cc_commit32_io")] {
-        let plan = lower(&g_silu, 0, &[(Seqs, 4), (Rows, 16), (PEEK, 1)], dev).unwrap();
+    // Commit twin uses cc_commit32_io for BF16 x. Row-1 compacts grid.
+    let g_silu = static_conv_graph(256, 4, 1, 1);
+    for (dev, rows, want, across) in [
+        (&f32_dev, 16u64, "cc_commit32", 8usize),
+        (&bf16_dev, 16, "cc_commit32_io", 8),
+        (&bf16_dev, 1, "cc_commit32_io", 2),
+    ] {
+        let plan = lower(&g_silu, 0, &[(Seqs, 4), (Rows, rows), (PEEK, 1)], dev).unwrap();
         let st = plan
             .steps
             .iter()
             .find(|s| s.kernel.name() == "conv_rows_cuda")
             .unwrap();
-        assert_eq!(cuda_src(st.kernel.commit().unwrap().source()).0, want);
+        let cs = &plan.steps[plan.commit().start];
+        assert_eq!(cuda_src(cs.kernel.source()).0, want);
+        assert_eq!(st.kernel.load(0).unwrap().threads, across * 32);
+        for s in [st, cs] {
+            assert!(
+                matches!(s.kernel.launches(s)[0].shape, Shape::Grid { across: a, .. } if a == across)
+            );
+        }
     }
 
     let Some(settings) = cuda_settings!() else {
@@ -334,17 +343,40 @@ fn conv_knobs_bf16_parity() {
         "conv_span_cuda:min_blocks=4",
     ];
     let s2 = ["conv_span_cuda:span_rows=16", "conv_rows_cuda:min_blocks=4"];
+    let multi = |a: u32| {
+        (0..4u32)
+            .flat_map(move |s| (0..32u32).map(move |p| (s, a + p)))
+            .collect()
+    };
+    let dup = (0..80u32)
+        .map(|i| (0, if i < 16 { i } else { i - 1 }))
+        .collect();
+    let wrap = std::iter::once((0, u32::MAX))
+        .chain((0..79u32).map(|i| (0, i)))
+        .collect();
     let cases = [
-        (&s0[..], 0u8, false, interleaved(80), run_of(0, 40, 80)),
-        (&s1[..], 0, false, interleaved(96), run_of(1, 48, 80)),
-        (&s2[..], 0, false, run_of(0, 0, 24), run_of(0, 24, 12)),
-        (&[][..], 1, false, interleaved(80), run_of(0, 40, 80)),
-        (&[][..], 1, true, interleaved(80), run_of(0, 40, 80)),
-        (&[][..], 2, true, interleaved(80), run_of(1, 40, 80)),
-        (&[][..], 2, true, run_of(0, 0, 16), run_of(0, 16, 16)),
+        (
+            &s0[..],
+            1u32,
+            0u8,
+            false,
+            interleaved(80),
+            run_of(0, 40, 80),
+        ),
+        (&s1[..], 1, 0, false, interleaved(96), run_of(1, 48, 80)),
+        (&s2[..], 1, 0, false, run_of(0, 0, 24), run_of(0, 24, 12)),
+        (&[][..], 1, 1, false, interleaved(80), run_of(0, 40, 80)),
+        (&[][..], 1, 1, true, interleaved(80), run_of(0, 40, 80)),
+        (&[][..], 1, 2, true, interleaved(80), run_of(1, 40, 80)),
+        (&[][..], 1, 2, true, run_of(0, 0, 16), run_of(0, 16, 16)),
+        (&[][..], 1, 1, true, vec![(2, 0)], vec![(2, 1)]),
+        (&[][..], 3, 0, true, vec![(2, 0)], vec![(2, 1)]),
+        (&[][..], 1, 1, true, multi(0), multi(32)),
+        (&[][..], 1, 1, true, dup, wrap),
+        (&[][..], 3, 0, true, run_of(0, 0, 80), run_of(0, 80, 80)),
     ];
-    for (specs, mode, bf16, s1, s2) in &cases {
-        let g = static_conv_graph(256, 4, *mode);
+    for (specs, dil, mode, bf16, s1, s2) in &cases {
+        let g = static_conv_graph(256, 4, *dil, *mode);
         let mut dev = Device::guess(&settings);
         if *bf16 {
             dev = dev.pinned(Pins::default().activations(BF16_FORM));
@@ -362,6 +394,11 @@ fn conv_knobs_bf16_parity() {
         let mut runner = open(lower(&g, 0, &sizes(s1.len()), &dev).unwrap(), &settings).unwrap();
         for (i, (s, inp)) in [(s1, &in1), (s2, &in2)].into_iter().enumerate() {
             if i == 1 {
+                if s1.len() == 1 {
+                    let bad = feeds(&[(9, 0)], 256, 4, *mode > 0, &mut d);
+                    let bv: Vec<_> = bad.iter().map(Tensor::view).collect();
+                    runner.run(&bv).unwrap();
+                }
                 runner
                     .replan(&lower(&g, 0, &sizes(s.len()), &dev).unwrap())
                     .unwrap();
@@ -372,7 +409,10 @@ fn conv_knobs_bf16_parity() {
                 runner.run(&views).unwrap()[0].floats().unwrap(),
                 want[0].floats().unwrap(),
             );
-            assert!(off < tol, "mode={mode} bf16={bf16} step={i} off={off:e}");
+            assert!(
+                off < tol,
+                "mode={mode} dil={dil} bf16={bf16} step={i} off={off:e}"
+            );
         }
     }
 }
@@ -411,7 +451,7 @@ fn conv_bf16_intermediate_cancel() {
         };
         // post == 3: bf16(silu(1.0))=0.73046875 + (-0.73046875) == 0.0
         run_zero(
-            &static_conv_graph(16, 4, 2),
+            &static_conv_graph(16, 4, 1, 2),
             rows,
             &[
                 Tensor::f32(vec![rows, 16], vec![1.0; rows * 16]),

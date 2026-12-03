@@ -222,6 +222,8 @@ fn conv_load(k: &CudaConv, _: usize) -> Option<Load> {
     let c_blocks = k.width.div_ceil(threads * 4);
     let (groups, trips) = if k.span {
         (rows.div_ceil(k.rtile) * c_blocks, k.rtile as f64)
+    } else if rows == 1 {
+        (c_blocks, 1.0)
     } else {
         (k.seqs * c_blocks, rows.div_ceil(k.seqs.max(1)) as f64)
     };
@@ -255,6 +257,7 @@ fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
     };
     if !k.span && k.keeping == Keeping::Commits {
         let c_blocks = k.width.div_ceil(ROWS_THREADS * 4);
+        let across = c_blocks * if rows.most() == 1 { 1 } else { k.seqs };
         let hist = ((k.taps - 1) * k.dilation) | (usize::from(k.bf16(0)) << 8);
         let args = vec![
             step.read(0),
@@ -269,7 +272,7 @@ fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
         ];
         return vec![Launch {
             args,
-            shape: grid(k.seqs * c_blocks, ROWS_THREADS),
+            shape: grid(across, ROWS_THREADS),
         }];
     }
     let res = if k.post == 2 || k.post == 3 {
@@ -298,10 +301,11 @@ fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
     if !k.span {
         // Stores and Peeks both write outputs and `keep`.
         let c_blocks = k.width.div_ceil(ROWS_THREADS * 4);
+        let across = c_blocks * if rows.most() == 1 { 1 } else { k.seqs };
         base.push(Arg::count(0usize));
         return vec![Launch {
             args: base,
-            shape: grid(k.seqs * c_blocks, ROWS_THREADS),
+            shape: grid(across, ROWS_THREADS),
         }];
     }
     let threads = k.threads();
