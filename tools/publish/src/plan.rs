@@ -62,7 +62,7 @@ pub(crate) struct Member {
     pub role: Role,
 }
 
-pub(crate) fn plan(meta: &Meta) -> Result<Vec<Out>> {
+pub(crate) fn plan(meta: &Meta, with_git: bool) -> Result<Vec<Out>> {
     let find = |name: &str| meta.packages.iter().position(|p| p.name == name);
     let engine = find(ENGINE).ok_or("no tessera-engine package")?;
     let cli = find(CLI).ok_or("no tessera-cli package")?;
@@ -78,10 +78,10 @@ pub(crate) fn plan(meta: &Meta) -> Result<Vec<Out>> {
         .copied()
         .filter(|p| !macros.contains(p))
         .collect();
-    // crates.io rejects git dependencies. The binaries keep these crates.
+    // crates.io rejects git dependencies. Binary builds pass `--with-git`.
     let (front_macros, front): (Vec<usize>, Vec<usize>) = (0..meta.packages.len())
         .filter(|&p| under(meta, p, "frontend") && p != command && meta.packages[p].lib().is_some())
-        .filter(|&p| !meta.packages[p].has_git())
+        .filter(|&p| with_git || !meta.packages[p].has_git())
         .partition(|&p| meta.packages[p].is_macro());
     let mut outs = Vec::new();
     for &m in &macros {

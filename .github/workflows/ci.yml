@@ -285,6 +285,11 @@ jobs:
       - run: cargo clippy --manifest-path target/publish/Cargo.toml --workspace --features "${{ matrix.features }}"
       - if: matrix.features == ''
         run: cargo package --manifest-path target/publish/Cargo.toml --workspace --allow-dirty --no-verify
+      # Binary builds keep git-dep crates and the tern feature.
+      - if: matrix.features == ''
+        run: cargo run -q -p tessera-publish -- --with-git
+      - if: matrix.features == ''
+        run: cargo clippy --manifest-path target/publish/Cargo.toml -p tessera-cli --features tern
       # One binary holds every crate, so unused `pub` items fail.
       # Linux without a backend has no GPU, so skip it there.
       - if: matrix.features != ''

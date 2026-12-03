@@ -132,7 +132,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Embed the published model catalog
         run: tools/scripts/embed-catalog.sh
-      - run: cargo run -q -p tessera-publish -- --version "$VERSION"
+      - run: cargo run -q -p tessera-publish -- --version "$VERSION" --with-git
       - uses: PyO3/maturin-action@v1
         with:
           working-directory: target/publish/tessera-cli
@@ -142,7 +142,7 @@ jobs:
           docker-options: -e TESSERA_COMMIT
           rust-toolchain: 1.99.1
           sccache: true
-          args: --release --out dist ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
+          args: --release --out dist --features ${{ matrix.features && format('tern,{0}', matrix.features) || 'tern' }}
       - name: Take the binary out of the wheel
         run: |
           mkdir -p bin

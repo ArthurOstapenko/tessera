@@ -25,7 +25,7 @@ pub fn run() -> Result<()> {
     let a = args()?;
     let (outs, default) = match a.lint {
         true => (lint::plan(&meta)?, "target/publish-lint"),
-        false => (plan::plan(&meta)?, "target/publish"),
+        false => (plan::plan(&meta, a.with_git)?, "target/publish"),
     };
     let base = a.dir.unwrap_or_else(|| meta.workspace_root.join(default));
     let engine = meta
@@ -79,10 +79,11 @@ struct Args {
     version: Option<String>,
     cli_version: Option<String>,
     dir: Option<PathBuf>,
+    with_git: bool,
     lint: bool,
 }
 
-/// `[--version <v>] [--cli-version <v>] [--lint] [dir]`
+/// `[--version <v>] [--cli-version <v>] [--with-git] [--lint] [dir]`
 fn args() -> Result<Args> {
     let mut out = Args::default();
     let mut given = std::env::args().skip(1);
@@ -92,6 +93,7 @@ fn args() -> Result<Args> {
             "--cli-version" => {
                 out.cli_version = Some(given.next().ok_or("--cli-version needs a value")?)
             }
+            "--with-git" => out.with_git = true,
             "--lint" => out.lint = true,
             _ if out.dir.is_none() => out.dir = Some(PathBuf::from(a)),
             _ => return Err(format!("unexpected argument {a}").into()),
