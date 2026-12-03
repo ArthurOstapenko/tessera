@@ -3,7 +3,7 @@ name = "hy4-flash-gb10x1"
 about = "Hy4-flash exlr8 k4 (MXFP8, BF16 compute) for 1x GB10 (128 GB) with 5M pooled INT4 KV and DFly2"
 
 [weights]
-hf = "bertholomus/Hy4-flash-exlr8-k2-k3-k4@5ebe6f555f0db53dbf654a537fb7645cd33dfc65"
+hf = "kindlingai/Hy4-flash-exlr8-k2-k3-k4@e423a8517d2ea804d40bece8ec4929e6ff7f73b9"
 
 [lower]
 compute = "bf16"

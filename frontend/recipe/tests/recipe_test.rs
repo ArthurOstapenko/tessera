@@ -38,7 +38,7 @@ fn glm53_gb10x4_reads() {
 
 #[test]
 fn hy4_flash_recipes_read() {
-    let pin = "bertholomus/Hy4-flash-exlr8-k2-k3-k4@5ebe6f555f0db53dbf654a537fb7645cd33dfc65";
+    let pin = "kindlingai/Hy4-flash-exlr8-k2-k3-k4@e423a8517d2ea804d40bece8ec4929e6ff7f73b9";
     for (name, manifest, slots, pool, extra) in [
         (
             "hy4-flash-pro6000",
