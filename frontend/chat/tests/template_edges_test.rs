@@ -1,4 +1,5 @@
 use serde_json::json;
+use std::path::Path;
 use tessera_chat::{
     Chat, FunctionCall, Message, RenderOptions, ResponseEvent, ResponseParser, Template, ToolCall,
     choose_effort,
@@ -371,6 +372,30 @@ fn thinking_off_by_effort() {
 {% elif enable_thinking is false %}off{% endif %}";
     let reads = Template::new(reads.into()).unwrap();
     assert_eq!(reads.render(&[], false).unwrap(), "off");
+}
+
+/// Inkling-2's own `response_template`, without `thinking_off`.
+const INKLING_CONFIG: &str = include_str!("inkling2_tokenizer_config.json");
+
+#[test]
+fn own_template_thinking_off() {
+    let chat = |config: &str| {
+        let mut config: serde_json::Value = serde_json::from_str(config).unwrap();
+        config["chat_template"] = json!(INKLING);
+        let chat = Chat::from_config(Path::new(""), &config.to_string()).unwrap();
+        chat.response.unwrap()
+    };
+    let parser = chat(INKLING_CONFIG);
+    assert_eq!(
+        parser.thinking_off(false),
+        Some("<|message_model|><|content_text|>")
+    );
+    assert_eq!(
+        parser.thinking_off(true),
+        Some("<|message_model|><|content_thinking|><|end_message|>")
+    );
+    let other = chat(&INKLING_CONFIG.replace("content_thinking", "content_reasoning"));
+    assert_eq!(other.thinking_off(false), None);
 }
 
 #[test]

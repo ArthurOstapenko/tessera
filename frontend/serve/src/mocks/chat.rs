@@ -25,25 +25,28 @@ const INKLING2_TEMPLATE: &str = r#"{%- set e = reasoning_effort if reasoning_eff
 {{ {"none": 0, "low": 0.2}[e] if e is string else e }}{% for m in messages %} {{ m.content }}{% endfor %}
 {%- if false %}<|content_invoke_tool_json|>{% endif %}"#;
 
-/// A template with its built-in parser and GLM image marks.
+/// A template, its reply parser and GLM image marks.
 pub(crate) struct TemplateChat {
     template: Template,
     response: ResponseParser,
 }
 
 impl TemplateChat {
-    fn new(source: &str) -> Self {
-        let template = Template::new(source.into()).unwrap();
-        let response = ResponseParser::builtin(&template).unwrap().unwrap();
+    fn new(source: &str, own: Option<ResponseParser>) -> Self {
+        let template = Some(Template::new(source.into()).unwrap());
+        let chat = tessera_chat::Chat::with_parser(template, own).unwrap();
+        let (template, response) = (chat.template.unwrap(), chat.response.unwrap());
         Self { template, response }
     }
 
     pub(crate) fn glm53() -> Self {
-        Self::new(GLM53_TEMPLATE)
+        Self::new(GLM53_TEMPLATE, None)
     }
 
+    /// Inkling-2 with its own `response_template`. It has no `thinking_off`.
     pub(crate) fn inkling2() -> Self {
-        Self::new(INKLING2_TEMPLATE)
+        let own = include_str!("../../../chat/tests/inkling2_tokenizer_config.json");
+        Self::new(INKLING2_TEMPLATE, ResponseParser::from_config(own).unwrap())
     }
 }
 

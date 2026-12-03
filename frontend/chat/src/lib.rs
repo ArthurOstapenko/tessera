@@ -32,7 +32,11 @@ impl Chat {
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let response = match (own, template.as_ref()) {
             (None, Some(chat)) => ResponseParser::builtin(chat)?,
-            (own, _) => own,
+            (Some(mut own), Some(chat)) => {
+                own.inherit_thinking_off(chat)?;
+                Some(own)
+            }
+            (own, None) => own,
         };
         if let (Some(chat), Some(prompt)) = (
             &mut template,

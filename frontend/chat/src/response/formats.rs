@@ -59,21 +59,40 @@ pub struct Markers<T> {
     pub call_close: T,
 }
 
+fn open(b: &Option<BlockSpec>) -> Vec<&str> {
+    b.as_ref().map_or(Vec::new(), |b| b.open.triggers())
+}
+
+fn close(b: &Option<BlockSpec>) -> Vec<&str> {
+    b.as_ref().map_or(Vec::new(), |b| b.close.consuming())
+}
+
 impl ResponseParser {
     /// Each marker's texts. Pattern openers give their fixed start.
     pub fn markers(&self) -> Markers<Vec<&str>> {
-        fn open(b: &Option<BlockSpec>) -> Vec<&str> {
-            b.as_ref().map_or(Vec::new(), |b| b.open.triggers())
-        }
-        fn close(b: &Option<BlockSpec>) -> Vec<&str> {
-            b.as_ref().map_or(Vec::new(), |b| b.close.consuming())
-        }
         Markers {
             think_open: open(&self.thinking),
             think_close: close(&self.thinking),
             call_open: open(&self.tool_calls),
             call_close: close(&self.tool_calls),
         }
+    }
+
+    /// Copies `thinking_off` from a built-in format with equal markers.
+    pub(crate) fn inherit_thinking_off(
+        &mut self,
+        chat: &Template,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        if self.thinking_off.is_some() {
+            return Ok(());
+        }
+        if let Some((_, builtin)) = pick(chat)?
+            && builtin.markers() == self.markers()
+            && open(&builtin.content) == open(&self.content)
+        {
+            self.thinking_off = builtin.thinking_off;
+        }
+        Ok(())
     }
 
     /// Prefix text that opens a tool call, optionally naming `name`.
