@@ -260,42 +260,69 @@ pub(super) fn find_closers_for(
     closers: &[Closer],
     eof: bool,
 ) -> Option<(usize, usize)> {
+    find_settled(
+        text,
+        closers,
+        eof,
+        |c| c.needle.as_str(),
+        Closer::consumed_len,
+    )
+}
+
+/// Finds a settled literal match for streaming or EOF.
+pub(super) fn find_literals_for(
+    text: &str,
+    literals: &[String],
+    eof: bool,
+) -> Option<(usize, usize)> {
+    find_settled(text, literals, eof, String::as_str, String::len)
+}
+
+fn find_settled<T>(
+    text: &str,
+    items: &[T],
+    eof: bool,
+    needle: impl Fn(&T) -> &str,
+    len: impl Fn(&T) -> usize,
+) -> Option<(usize, usize)> {
     let mut best: Option<(usize, usize, usize)> = None;
-    for (idx, c) in closers.iter().enumerate() {
-        if let Some(at) = text.find(c.needle.as_str())
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(at) = text.find(needle(item))
             && best.is_none_or(|(b_at, _, _)| at < b_at)
         {
-            best = Some((at, c.consumed_len(), idx));
+            best = Some((at, len(item), idx));
         }
     }
     let (best_at, best_len, best_idx) = best?;
-    if !eof && has_pending_better(text, closers, best_at, best_idx) {
-        return None;
+    if !eof {
+        for (idx, item) in items.iter().enumerate() {
+            let hi = if idx < best_idx {
+                best_at
+            } else if best_at > 0 {
+                best_at - 1
+            } else {
+                continue;
+            };
+            if pending_at(text, needle(item), hi) {
+                return None;
+            }
+        }
     }
     Some((best_at, best_len))
 }
 
-fn has_pending_better(text: &str, closers: &[Closer], best_at: usize, best_idx: usize) -> bool {
-    for (idx, c) in closers.iter().enumerate() {
-        let max_len = c.needle.len().saturating_sub(1);
-        if max_len == 0 {
-            continue;
-        }
-        let lo = text.len().saturating_sub(max_len);
-        let hi = if idx < best_idx {
-            best_at
-        } else if best_at > 0 {
-            best_at - 1
-        } else {
-            continue;
-        };
-        if lo > hi {
-            continue;
-        }
-        for p in lo..=hi {
-            if text.is_char_boundary(p) && c.needle.starts_with(&text[p..]) {
-                return true;
-            }
+fn pending_at(text: &str, needle: &str, hi: usize) -> bool {
+    let max_len = needle.len().saturating_sub(1);
+    if max_len == 0 {
+        return false;
+    }
+    let lo = text.len().saturating_sub(max_len);
+    if lo > hi {
+        return false;
+    }
+    for p in lo..=hi {
+        if text.is_char_boundary(p) && needle.starts_with(&text[p..]) {
+            return true;
         }
     }
     false

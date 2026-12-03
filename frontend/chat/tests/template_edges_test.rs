@@ -422,3 +422,235 @@ fn effort_precedence() {
     let chat = Chat::with_parser(Some(Template::new(INKLING.into()).unwrap()), None).unwrap();
     assert!(chat.check_effort("0.5").is_ok() && chat.check_effort("bogus").is_err());
 }
+
+fn stream_parts(
+    parser: &ResponseParser,
+    chunks: &[&str],
+    in_thinking: bool,
+) -> (String, String, usize) {
+    let mut stream = parser.stream(true, in_thinking);
+    let mut events = Vec::new();
+    for part in chunks {
+        stream.push(part, &mut events);
+    }
+    stream.finish(&mut events);
+    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), 0usize);
+    for ev in events {
+        match ev {
+            ResponseEvent::Reasoning(s) => reasoning.push_str(&s),
+            ResponseEvent::Content(s) => content.push_str(&s),
+            ResponseEvent::ToolCall(_) | ResponseEvent::ToolCallEnd => calls += 1,
+            ResponseEvent::ToolCallStart { .. } | ResponseEvent::ToolCallArgs(_) => {}
+        }
+    }
+    (reasoning, content, calls)
+}
+
+#[test]
+fn compact_think_streaming() {
+    let tmpl = Template::new("{{ '<tool_call>\\n<function=' }}".into()).unwrap();
+    let parser = ResponseParser::builtin(&tmpl).unwrap().unwrap();
+    assert!(parser.starts_thinking("<|im_start|>assistant\n<think>"));
+    assert!(parser.starts_thinking("<|im_start|>assistant\n<think>\n"));
+    assert!(!parser.starts_thinking("<|im_start|>assistant\n<think></think>"));
+    assert!(!parser.starts_thinking("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+
+    let cases: &[(&str, bool, &str, &str, usize)] = &[
+        ("<think>plan</think>answer", false, "plan", "answer", 0),
+        ("<think></think>answer", false, "", "answer", 0),
+        (
+            "<think>\nplan\n</think>\n\nanswer",
+            false,
+            "plan",
+            "answer",
+            0,
+        ),
+        ("<think>\n\n</think>\n\nanswer", false, "", "answer", 0),
+        ("plan</think>answer", true, "plan", "answer", 0),
+        ("</think>answer", true, "", "answer", 0),
+        (
+            "<think>check</think><tool_call><function=ping><parameter=x>1</parameter></function></tool_call>",
+            false,
+            "check",
+            "",
+            1,
+        ),
+    ];
+    for &(raw, in_think, want_r, want_c, want_calls) in cases {
+        let whole = parser.parse(raw, true, in_think);
+        assert_eq!(
+            (
+                whole.reasoning.as_str(),
+                whole.content.as_str(),
+                whole.tool_calls.len()
+            ),
+            (want_r, want_c, want_calls),
+            "parse: {raw:?}"
+        );
+        for cut in 0..=raw.len() {
+            assert_eq!(
+                stream_parts(&parser, &[&raw[..cut], &raw[cut..]], in_think),
+                (want_r.into(), want_c.into(), want_calls),
+                "split {cut} of {raw:?}"
+            );
+        }
+    }
+    assert_eq!(
+        stream_parts(
+            &parser,
+            &["<think>", "\n", "plan", "\n", "</think>", "\n\n", "ok"],
+            false
+        ),
+        ("plan".into(), "ok".into(), 0)
+    );
+    assert_eq!(
+        stream_parts(&parser, &["<think>", "</think>", "ok"], false),
+        (String::new(), "ok".into(), 0)
+    );
+}
+
+const COMPACT_EFFORT_TMPL: &str = concat!(
+    "{%- set valid = ('xhigh', 'high', 'low', 'off') -%}",
+    "{%- if enable_thinking is defined and enable_thinking is not boolean -%}",
+    "{{ raise_exception('enable_thinking must be bool') }}{%- endif -%}",
+    "{%- if reasoning_effort is defined and reasoning_effort not in valid -%}",
+    "{{ raise_exception('invalid effort: ' ~ reasoning_effort) }}{%- endif -%}",
+    "{%- if enable_thinking is defined and reasoning_effort is defined -%}",
+    "{%- if (enable_thinking is false and reasoning_effort != 'off') or ",
+    "(enable_thinking is true and reasoning_effort == 'off') -%}",
+    "{{ raise_exception('conflicting thinking options') }}{%- endif -%}{%- endif -%}",
+    "{%- set eff = reasoning_effort if reasoning_effort is defined else ",
+    "('off' if enable_thinking is defined and enable_thinking is false else 'high') -%}",
+    "{%- set keep = preserve_thinking if preserve_thinking is defined and preserve_thinking is boolean else false -%}",
+    "effort={{ eff }};",
+    "{%- if tools -%}",
+    "{%- for t in tools | sort(attribute='function.name') -%}",
+    "<tool_call><function={{ t.function.name }}>",
+    "{%- for k, v in t.function.parameters | items -%}[{{ k }}={{ v }}]{%- endfor -%}",
+    "{%- endfor -%}{%- endif -%}",
+    "{%- for m in messages -%}",
+    "{%- if m.role == 'assistant' -%}",
+    "{%- generation -%}",
+    "{%- if keep and m.reasoning_content -%}<think>{{ m.reasoning_content }}</think>{%- endif -%}",
+    "{{ m.content or '' }}{%- endgeneration -%}",
+    "{%- elif m.role == 'tool' -%}<tool_response>{{ m.content }}</tool_response>",
+    "{%- else -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endif -%}",
+    "{%- endfor -%}",
+    "{%- if add_generation_prompt -%}<|im_start|>assistant\n",
+    "{% if eff == 'off' %}<think></think>{% else %}<think>{% endif %}{%- endif -%}"
+);
+
+#[test]
+fn off_effort_jinja() {
+    for (args, want) in [
+        ((None, Some("off"), None), (Some(false), Some("off"))),
+        ((None, None, Some("off")), (Some(false), Some("off"))),
+        (
+            (None, Some("minimal"), None),
+            (Some(false), Some("minimal")),
+        ),
+        ((None, Some("xhigh"), Some("off")), (None, Some("xhigh"))),
+        (
+            (Some(true), Some("off"), Some("xhigh")),
+            (Some(true), Some("xhigh")),
+        ),
+        ((Some(true), None, Some("off")), (Some(true), None)),
+    ] {
+        assert_eq!(choose_effort(args.0, args.1, args.2), want);
+    }
+
+    let tmpl = Template::new(COMPACT_EFFORT_TMPL.into()).unwrap();
+    let chat = Chat::with_parser(Some(tmpl), None).unwrap();
+    let parser = chat.response.as_ref().unwrap();
+    let t = chat.template.as_ref().unwrap();
+    let tools = [
+        json!({"type": "function", "function": {"name": "zeta", "parameters": {"b": 2}}}),
+        json!({"type": "function", "function": {"name": "alpha", "parameters": {"a": 1}}}),
+    ];
+    let history = [
+        Message::text("user", "hi"),
+        Message {
+            role: "assistant".into(),
+            content: Some("done".into()),
+            reasoning: Some("prior".into()),
+            ..Message::default()
+        },
+        Message::text("tool", "ok"),
+    ];
+
+    let render = |think, effort, clear| {
+        let opts = RenderOptions {
+            think,
+            clear_thinking: clear,
+            reasoning_effort: effort,
+            tools: &tools,
+        };
+        t.render_options(&history, &opts).unwrap()
+    };
+
+    let def = render(None, None, None);
+    assert!(def.starts_with(
+        "effort=high;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]"
+    ));
+    assert!(def.contains("<tool_response>ok</tool_response>"));
+    assert!(!def.contains("<think>prior</think>"));
+    assert!(def.ends_with("<|im_start|>assistant\n<think>") && parser.starts_thinking(&def));
+    let kept = render(None, Some("xhigh"), Some(false));
+    assert!(kept.starts_with("effort=xhigh;") && kept.contains("<think>prior</think>done"));
+
+    for (think, effort, want_eff, want_open) in [
+        (None, Some("low"), "low", true),
+        (None, Some("medium"), "high", true),
+        (None, Some("xhigh"), "xhigh", true),
+        (None, Some("off"), "off", false),
+        (None, Some("none"), "off", false),
+        (None, Some("minimal"), "off", false),
+        (None, Some("0"), "off", false),
+        (Some(false), None, "off", false),
+        (Some(false), Some("high"), "off", false),
+        (Some(true), Some("off"), "high", true),
+        (Some(true), Some("none"), "high", true),
+        (Some(true), Some("xhigh"), "xhigh", true),
+    ] {
+        let out = render(think, effort, None);
+        assert!(out.starts_with(&format!("effort={want_eff};")), "{out}");
+        assert_eq!(parser.starts_thinking(&out), want_open, "{out}");
+    }
+
+    assert!(chat.check_effort("xhigh").is_ok());
+    assert!(chat.check_effort("off").is_ok());
+    assert!(chat.check_effort("none").is_ok());
+    assert!(chat.check_effort("medium").is_ok());
+    assert!(chat.check_effort("bogus").is_err());
+
+    // Strict mutually-exclusive templates also succeed without conflict.
+    let excl = "{%- if enable_thinking is defined and reasoning_effort is defined -%}\
+{{ raise_exception('both set') }}{%- endif -%}\
+{%- set e = reasoning_effort if reasoning_effort is defined else ('off' if enable_thinking is false else 'high') -%}\
+{{ e }}";
+    let te = Template::new(excl.into()).unwrap();
+    let msg = [Message::text("user", "hi")];
+    for (think, effort, want) in [
+        (Some(false), Some("high"), "off"),
+        (Some(false), Some("off"), "off"),
+        (Some(true), Some("off"), "high"),
+        (Some(true), Some("xhigh"), "xhigh"),
+        (None, Some("none"), "off"),
+    ] {
+        let opts = RenderOptions {
+            think,
+            reasoning_effort: effort,
+            ..Default::default()
+        };
+        assert_eq!(te.render_options(&msg, &opts).unwrap(), want);
+    }
+
+    // Templates declaring "medium" keep "medium" unchanged.
+    let with_med = "{%- if reasoning_effort not in ['off', 'low', 'medium', 'high'] -%}\
+{{ raise_exception('bad') }}{%- endif -%}{{ reasoning_effort }}";
+    let tm = Template::new(with_med.into()).unwrap();
+    assert_eq!(
+        tm.render_with(&msg, true, Some("medium")).unwrap(),
+        "medium"
+    );
+}

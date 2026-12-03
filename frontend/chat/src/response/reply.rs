@@ -266,7 +266,7 @@ impl<'a> ResponseStream<'a> {
                 Mode::Thinking => self.step_text_block(true, out, eof),
                 Mode::Content => self.step_text_block(false, out, eof),
                 Mode::ToolCall => self.step_tool(out, eof),
-                Mode::Calls => self.step_calls(),
+                Mode::Calls => self.step_calls(eof),
                 Mode::Closed => false,
             };
             if !moved {
@@ -433,12 +433,12 @@ impl<'a> ResponseStream<'a> {
         }
     }
 
-    fn step_calls(&mut self) -> bool {
+    fn step_calls(&mut self, eof: bool) -> bool {
         let Some(spec) = &self.parser.tool_calls else {
             self.mode = self.turns.next(self.mode, Hit::End);
             return true;
         };
-        let open = spec.open.find(&self.buf).map(|(at, _)| at);
+        let open = spec.open.find_for(&self.buf, eof).map(|(at, _)| at);
         let close = spec
             .outer
             .as_ref()
@@ -477,12 +477,12 @@ impl<'a> ResponseStream<'a> {
             }
         };
         if let Some(t) = &self.parser.thinking
-            && let Some((at, skip)) = t.open.find(&self.buf)
+            && let Some((at, skip)) = t.open.find_for(&self.buf, eof)
         {
             pick(at, skip, Hit::Thinking);
         }
         if let Some(c) = &self.parser.content
-            && let Some((at, skip)) = c.open.find(&self.buf)
+            && let Some((at, skip)) = c.open.find_for(&self.buf, eof)
         {
             pick(at, skip, Hit::Content);
         }
@@ -494,7 +494,7 @@ impl<'a> ResponseStream<'a> {
         }
         if self.parse_tools
             && let Some(t) = &self.parser.tool_calls
-            && let Some((at, _)) = t.open.find(&self.buf)
+            && let Some((at, _)) = t.open.find_for(&self.buf, eof)
         {
             // Keep opener bytes for matching when the block closes.
             pick(at, 0, Hit::ToolCall);

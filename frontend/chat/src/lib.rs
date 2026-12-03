@@ -80,6 +80,78 @@ pub fn choose_effort<'a>(
 }
 
 /// Whether `effort` asks for no thinking.
-fn zero(effort: &str) -> bool {
-    effort == "none" || effort.parse::<f64>() == Ok(0.0)
+pub(crate) fn zero(effort: &str) -> bool {
+    matches!(effort, "none" | "off" | "minimal" | "no_think") || effort.parse::<f64>() == Ok(0.0)
+}
+
+/// How a template interprets `reasoning_effort` and `enable_thinking`.
+#[derive(Clone, Copy)]
+pub(crate) enum EffortStyle {
+    Plain,
+    None,
+    NoThink,
+    Off { medium: bool },
+}
+
+fn mentions_quoted(src: &str, word: &str) -> bool {
+    src.contains(&format!("'{word}'")) || src.contains(&format!("\"{word}\""))
+}
+
+impl EffortStyle {
+    pub(crate) fn of(src: &str) -> Self {
+        if !src.contains("reasoning_effort") {
+            return Self::Plain;
+        }
+        let has_enable = src.contains("enable_thinking");
+        let has_none = mentions_quoted(src, "none");
+        if !has_enable && mentions_quoted(src, "no_think") {
+            Self::NoThink
+        } else if mentions_quoted(src, "off") && !has_none {
+            Self::Off {
+                medium: mentions_quoted(src, "medium"),
+            }
+        } else if !has_enable && has_none {
+            Self::None
+        } else {
+            Self::Plain
+        }
+    }
+
+    pub(crate) fn resolve(
+        self,
+        think: Option<bool>,
+        effort: Option<&str>,
+    ) -> (Option<bool>, Option<&str>) {
+        match self {
+            Self::Plain => (think, effort),
+            Self::NoThink => {
+                let e = if think == Some(false) || effort.is_some_and(zero) {
+                    Some("no_think")
+                } else if matches!(effort, Some("low" | "medium")) {
+                    Some("high")
+                } else {
+                    effort
+                };
+                (think, e)
+            }
+            Self::None => {
+                let off = think == Some(false) || matches!(effort, Some("off" | "minimal"));
+                (think, if off { Some("none") } else { effort })
+            }
+            Self::Off { medium } => {
+                if think == Some(false) {
+                    return (None, Some("off"));
+                }
+                if think == Some(true) && effort.is_some_and(zero) {
+                    return (Some(true), None);
+                }
+                let e = match effort {
+                    Some(v) if zero(v) => Some("off"),
+                    Some("medium") if !medium => Some("high"),
+                    other => other,
+                };
+                (if e.is_some() { None } else { think }, e)
+            }
+        }
+    }
 }

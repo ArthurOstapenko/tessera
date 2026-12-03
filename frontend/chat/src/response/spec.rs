@@ -1,7 +1,7 @@
 //! The `response_template` schema and its compiled blocks.
 
 use super::ResponseParser;
-use super::closer::{Closers, tail_hold};
+use super::closer::{Closers, find_literals_for, tail_hold};
 use super::json::parse_json;
 use super::pattern::{TagDelims, split_opt_prefix};
 use fancy_regex::Regex;
@@ -109,9 +109,9 @@ impl Opener {
         }
     }
 
-    pub(super) fn find(&self, text: &str) -> Option<(usize, usize)> {
+    pub(super) fn find_for(&self, text: &str, eof: bool) -> Option<(usize, usize)> {
         match self {
-            Opener::Literal(opens) => find_literal(text, opens),
+            Opener::Literal(opens) => find_literals_for(text, opens, eof),
             Opener::Pattern {
                 opt_prefix: None,
                 prefix,
@@ -340,18 +340,6 @@ impl ResponseParser {
             thinking_ban: template.thinking_ban,
         })
     }
-}
-
-pub(super) fn find_literal(text: &str, literals: &[String]) -> Option<(usize, usize)> {
-    let mut best: Option<(usize, usize)> = None;
-    for s in literals {
-        if let Some(at) = text.find(s.as_str())
-            && best.is_none_or(|(b, _)| at < b)
-        {
-            best = Some((at, s.len()));
-        }
-    }
-    best
 }
 
 /// Next tag capture bounded inside `body_len`.
