@@ -161,6 +161,7 @@ fn limits_for(lanes: usize) -> Limits {
         compiler: true,
         pdl: false,
         msl_bfloat: false,
+        tensor_ops: false,
     }
 }
 

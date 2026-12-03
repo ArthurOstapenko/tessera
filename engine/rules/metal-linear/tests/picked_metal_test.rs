@@ -23,8 +23,12 @@ use tessera_trace::{
 const RULE: &str = "picked_trellis_metal";
 const MIXED: &str = "tm_pickmix_pmcgx_t";
 const GENERAL: &str = "tm_picked_gen";
+/// The tensor-op prefill launches.
+const TENSOR: [&str; 3] = ["tm_pick_group", "tm_pick_turn_x", "tm_picktx_pmcgx_t"];
+/// Barring this kernel removes the tensor-op way.
+const TURN: &str = "picked_metal_turn_x";
 const INP: usize = 256;
-const OUT: usize = 128;
+const OUT: usize = 256;
 const COUNT: usize = 4;
 
 #[derive(Weights)]
@@ -41,10 +45,21 @@ struct Set {
 
 /// Picked experts graph. `post`: 0, 1 signs, 2 gate.
 fn picked_graph_experts(count: usize, rotated: bool, post: u32, repeat: usize) -> Graph {
+    picked_graph_sized([INP, OUT], count, rotated, post, repeat)
+}
+
+/// Picked experts graph with `[inputs, outputs]` per expert.
+fn picked_graph_sized(
+    io: [usize; 2],
+    count: usize,
+    rotated: bool,
+    post: u32,
+    repeat: usize,
+) -> Graph {
     let mut dims = vec![
         Dim::bounded(Rows, 256),
-        Dim::fixed(Hidden, INP as u64),
-        Dim::fixed(Ffn, OUT as u64),
+        Dim::fixed(Hidden, io[0] as u64),
+        Dim::fixed(Ffn, io[1] as u64),
         Dim::fixed(Experts, count as u64),
     ];
     if repeat > 1 {
@@ -152,6 +167,24 @@ fn apple() -> Platform {
     platform("metal", "apple9")
 }
 
+/// An M5 Max, whose matrix units run tensor ops.
+fn tensor_platform() -> Platform {
+    Platform::new(Asked {
+        backend: "metal",
+        arch: "applegpu_g17s".into(),
+        name: "Apple M5 Max".into(),
+        driver: String::new(),
+        limits: tessera_gpukit::Limits {
+            tensor_ops: true,
+            ..tessera_gpukit::Limits::assumed()
+        },
+        units: 40,
+        bandwidth: 614e9,
+        integrated: true,
+        memory: 0,
+    })
+}
+
 #[test]
 fn mixed_takes_fast_entry() {
     for post in [false, true] {
@@ -196,6 +229,26 @@ fn prefill_takes_mma() {
     assert_eq!((needs.group_threads, needs.group_bytes), (128, 13440));
     let plain = plan_rows(&picked(false, false), "trellis_k3_pmcgx", 80, apple());
     assert_eq!(entries(&plain), ["tm_pick_group", "tm_pick_pf32_gen"]);
+}
+
+#[test]
+fn prefill_takes_tensor_ops() {
+    let form = named("trellis_mix_pmcgx").unwrap();
+    let pins = Pins::default().pin("codes", form);
+    let device = Device::guess(&host()).on(tensor_platform()).pinned(pins);
+    let classic = device.clone().without(form.suffixed("picked_metal_pf_t"));
+    let plan = lower(&picked(true, false), 0, &[(Rows, 256)], &classic).unwrap();
+    assert_eq!(entries(&plan), TENSOR);
+    let tx = plan.steps.iter().filter(|s| s.rule == RULE).nth(2).unwrap();
+    let needs = tx.kernel.needs();
+    assert!(needs.tensor_ops);
+    // Unbarred, wide experts switch between 16 and 32 rows each.
+    let pf16 = ["tm_pick_group", "tm_pickmix_pf16_pmcgx_t"];
+    for (count, want) in [(8, &TENSOR[..]), (16, &pf16[..])] {
+        let wide = picked_graph_sized([2048, 2048], count, true, 0, 1);
+        let plan = lower(&wide, 0, &[(Rows, 256)], &device).unwrap();
+        assert_eq!(entries(&plan), want, "count={count}");
+    }
 }
 
 #[test]
@@ -424,6 +477,28 @@ fn metal_picked_matches_cpu() {
                 1,
                 vec!["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"],
             ),
+            // Uniform K3 codes take the same fast entry.
+            (
+                COUNT,
+                false,
+                true,
+                0,
+                2,
+                128,
+                0,
+                vec!["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"],
+            ),
+            // One expert spans four tensor-op tiles.
+            (
+                COUNT,
+                true,
+                true,
+                1,
+                2,
+                128,
+                1,
+                vec!["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"],
+            ),
             (
                 COUNT,
                 true,
@@ -495,30 +570,40 @@ fn metal_picked_matches_cpu() {
             let want = run(&g, &weights, 0, &ins).unwrap();
             let pins = Pins::default().pin("codes", form);
             let device = Device::guess(&settings).pinned(pins);
-            let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-            if device.platform.backend == "metal" {
-                assert_eq!(
-                    entries(&plan),
-                    want_entries,
+            // A second leg checks tensor-op prefill where available.
+            let mut legs = vec![(device.clone().without(TURN), want_entries.clone())];
+            let fast_pf = want_entries.iter().any(|e| e.starts_with("tm_pickmix_pf"));
+            if device.platform.limits.tensor_ops && fast_pf {
+                let classic = device.without(form.suffixed("picked_metal_pf_t"));
+                legs.push((classic, TENSOR.to_vec()));
+            }
+            for (device, want_entries) in legs {
+                let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
+                let case = format!(
                     "side={side} mixed={mixed} rot={rotated} post={post} rep={repeat} rows={rows}"
                 );
+                if device.platform.backend == "metal" {
+                    assert_eq!(entries(&plan), want_entries, "{case}");
+                }
+                let mut runner = open(plan, &settings).unwrap();
+                runner
+                    .load_weight(0, &Weight::Packed(form, bytes.clone()))
+                    .unwrap();
+                runner.load_weight(1, &Weight::Floats(su.clone())).unwrap();
+                runner.load_weight(2, &Weight::Floats(sv.clone())).unwrap();
+                runner
+                    .load_weight(3, &Weight::Floats(signs.clone()))
+                    .unwrap();
+                let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+                let got = runner.run(&views).unwrap().remove(0);
+                let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
+                let cos = cosine_f32(got, want);
+                assert!(cos > 0.99999, "{case}: cos {cos}");
+                // A scaled output keeps its cosine.
+                let err: f32 = got.iter().zip(want).map(|(a, b)| (a - b) * (a - b)).sum();
+                let norm: f32 = want.iter().map(|b| b * b).sum();
+                assert!(err <= 1e-4 * norm, "{case}: error {}", (err / norm).sqrt());
             }
-            let mut runner = open(plan, &settings).unwrap();
-            runner
-                .load_weight(0, &Weight::Packed(form, bytes.clone()))
-                .unwrap();
-            runner.load_weight(1, &Weight::Floats(su.clone())).unwrap();
-            runner.load_weight(2, &Weight::Floats(sv.clone())).unwrap();
-            runner
-                .load_weight(3, &Weight::Floats(signs.clone()))
-                .unwrap();
-            let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-            let got = runner.run(&views).unwrap().remove(0);
-            let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-            assert!(
-                cos > 0.99999,
-                "side={side} mixed={mixed} rot={rotated} post={post} rep={repeat} rows={rows}: cos {cos}"
-            );
         }
     }
 }

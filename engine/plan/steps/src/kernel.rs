@@ -201,6 +201,8 @@ pub struct Needs {
     pub mxfp8_tile: bool,
     /// Metal MSL 3.1 bfloat matrix tiles.
     pub msl_bfloat: bool,
+    /// Metal MSL 4.0 tensor ops on matrix units.
+    pub tensor_ops: bool,
 }
 
 impl Default for Needs {
@@ -223,6 +225,7 @@ impl Needs {
         bf16_tile: false,
         mxfp8_tile: false,
         msl_bfloat: false,
+        tensor_ops: false,
     };
 
     /// Hand-written Metal text in 32-lane SIMD groups.
@@ -268,6 +271,7 @@ impl Needs {
             && (!self.bf16_tile || platform.bf16_tile().is_some())
             && (!self.mxfp8_tile || platform.mxfp8_tile().is_some())
             && (!self.msl_bfloat || limits.msl_bfloat)
+            && (!self.tensor_ops || limits.tensor_ops)
     }
 
     /// First unmet hardware requirement for `platform`, if any.
@@ -283,6 +287,9 @@ impl Needs {
         }
         if self.msl_bfloat && !limits.msl_bfloat {
             return Some("requires MSL 3.1 bfloat tiles".into());
+        }
+        if self.tensor_ops && !limits.tensor_ops {
+            return Some("requires MSL 4.0 tensor ops".into());
         }
         if self.mxfp8_tile && platform.mxfp8_tile().is_none() {
             return Some("requires mxfp8 tensor tiles".into());

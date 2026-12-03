@@ -33,6 +33,8 @@ pub struct Pool {
     pub write: Const,
     /// Flops a second on the matrix unit. Zero: none.
     pub tile: Const,
+    /// Flops a second from tensor ops. Zero: none.
+    pub tensor: Const,
     /// Compute units. Zero: every thread resident at once.
     pub cores: Const,
     /// Registers and group memory per core, in bytes.
@@ -68,6 +70,8 @@ pub struct Fit {
     pub write: f64,
     #[serde(default)]
     pub tile: f64,
+    #[serde(default)]
+    pub tensor: f64,
     #[serde(default)]
     pub cores: f64,
     #[serde(default)]
@@ -105,6 +109,7 @@ impl Fit {
             scan: m(self.scan, "512 MB read in separate stretches"),
             write: m(self.write, "256 MB written at the best thread count"),
             tile: m(self.tile, "tile multiplies looping on registers"),
+            tensor: Const::assumed(self.tensor, "half matmul2d tiles on an M5 Max"),
             cores: Const::assumed(self.cores, "the system's count"),
             store: inferred(self.store, "tiled schedules forced in turn"),
             resident: inferred(self.resident, "tiled schedules forced in turn"),
@@ -151,6 +156,17 @@ struct Residency {
 }
 
 impl Pool {
+    /// Tensor-op flops a second, else the tile or float rate.
+    fn tensor_rate(&self) -> f64 {
+        if self.tensor.value > 0.0 {
+            self.tensor.value
+        } else if self.tile.value > 0.0 {
+            self.tile.value
+        } else {
+            self.rate.value
+        }
+    }
+
     /// Groups per core: the least that memory and threads allow.
     fn residency(&self, l: &Load) -> Residency {
         let threads = l.threads as f64;
@@ -204,16 +220,21 @@ impl Chip for Pool {
         let fresh = if t.loads > 0.0 { t.fresh } else { 0.0 };
         let waits = fresh * self.wait.value + (1.0 - fresh) * t.loads * self.near.value;
         let r = self.residency(l);
-        let tiles = t.shared * self.shared.value + (t.tile_flops + t.bf16_flops) * self.mma.value;
+        let tensor = self.tensor_rate();
+        let tile_flops = t.tile_flops + t.bf16_flops;
+        // Tensor flops hold the chain at the tile-to-tensor rate ratio.
+        let held = tile_flops + t.tensor_flops * self.tile.value / tensor;
+        let tiles = t.shared * self.shared.value + held * self.mma.value;
         let spills = r.spilled * self.spill.value;
         let chain = r.waves * l.trips * (ops + waits + tiles + spills);
         let compute = threads * l.trips * ops / self.step.value / self.rate.value;
         // Without a matrix unit, tile flops run as floats.
-        let tiled = threads * l.trips * (t.tile_flops + t.bf16_flops);
+        let tiled = threads * l.trips * tile_flops;
         let compute = match self.tile.value > 0.0 {
             true => compute + tiled / self.tile.value,
             false => compute + tiled / self.rate.value,
         };
+        let compute = compute + threads * l.trips * t.tensor_flops / tensor;
         // Little's law: bytes in flight over the wait.
         let flow = r.threads * l.flight / self.wait.value;
         let through = |peak: f64| if flow > 0.0 { peak.min(flow) } else { peak };
@@ -244,7 +265,9 @@ impl Chip for Pool {
             floats + l.threads as f64 * l.trips * t.special * self.curve.value / self.step.value;
         let tiled = l.threads as f64 * l.trips * (t.tile_flops + t.bf16_flops);
         let best_rate = self.rate.value.max(self.tile.value);
+        let tensored = l.threads as f64 * l.trips * t.tensor_flops;
         let ops = ops + tiled * self.rate.value / best_rate;
+        let ops = ops + tensored * self.rate.value / self.tensor_rate();
         let best = self.read.value.max(self.scan.value);
         let rate = |bytes: &f64| match *bytes > self.cache.value {
             true => bytes / best,
@@ -269,6 +292,7 @@ impl Chip for Pool {
             ("scan", self.scan),
             ("write", self.write),
             ("tile", self.tile),
+            ("tensor", self.tensor),
             ("cores", self.cores),
             ("store", self.store),
             ("resident", self.resident),

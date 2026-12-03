@@ -6,11 +6,12 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSString, NSURL};
 use objc2_metal::{
-    MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLComputePipelineDescriptor,
-    MTLComputePipelineState, MTLDevice, MTLFunction, MTLLibrary, MTLPipelineOption,
+    MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLCompileOptions, MTLComputePipelineDescriptor,
+    MTLComputePipelineState, MTLDevice, MTLFunction, MTLLanguageVersion, MTLLibrary, MTLMathMode,
+    MTLPipelineOption,
 };
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -98,23 +99,134 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+/// The text of sysctl `name`, empty if it has none.
+fn sysctl_text(name: &CStr) -> String {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    let null = std::ptr::null_mut();
+    let out = buf.as_mut_ptr().cast();
+    let code = unsafe { sysctlbyname(name.as_ptr(), out, &mut len, null, 0) };
+    match code {
+        0 => String::from_utf8_lossy(&buf[..len])
+            .trim_end_matches('\0')
+            .into(),
+        _ => String::new(),
+    }
+}
+
 /// The OS build, as `24G84`. It names the Metal compiler.
 fn os_build() -> &'static str {
     static BUILD: OnceLock<String> = OnceLock::new();
-    BUILD.get_or_init(|| {
-        let name = c"kern.osversion";
-        let mut buf = [0u8; 64];
-        let mut len = buf.len();
-        let null = std::ptr::null_mut();
-        let out = buf.as_mut_ptr().cast();
-        let code = unsafe { sysctlbyname(name.as_ptr(), out, &mut len, null, 0) };
-        match code {
-            0 => String::from_utf8_lossy(&buf[..len])
-                .trim_end_matches('\0')
-                .into(),
-            _ => String::new(),
+    BUILD.get_or_init(|| sysctl_text(c"kern.osversion"))
+}
+
+/// The first macOS whose tensor ops reach matrix units.
+const TENSOR_OS: (u32, u32) = (26, 2);
+
+/// The tensor-op probe, if `arch` and the OS allow them.
+pub(super) fn tensor_probe(arch: &str) -> Option<&'static str> {
+    let tail = arch.strip_prefix("applegpu_g")?;
+    let digits = tail.chars().take_while(char::is_ascii_digit).count();
+    let family = tail[..digits].parse::<u32>().ok()?;
+    // Family 17 has them, phone (`p`) GPUs from 18.
+    let first = if tail[digits..].starts_with('p') {
+        18
+    } else {
+        17
+    };
+    let version = sysctl_text(c"kern.osproductversion");
+    let mut parts = version.split('.').map(str::parse::<u32>);
+    let os = match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor),
+        (Some(Ok(major)), None) => (major, 0),
+        _ => return None,
+    };
+    (family >= first && os >= TENSOR_OS).then_some(TENSOR_PROBE)
+}
+
+/// Kernel `p`, which needs MSL 3.1 bfloat tiles.
+pub(super) const BFLOAT_PROBE: &str = "\
+#include <metal_stdlib>
+using namespace metal;
+kernel void p(device bfloat *a [[buffer(0)]]) {
+    simdgroup_bfloat8x8 t;
+    simdgroup_load(t, a, 8);
+    simdgroup_float8x8 c = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_multiply_accumulate(c, t, t, c);
+}
+";
+
+/// Kernel `p`, the tensor-op kernels' `matmul2d`, group memory and options.
+pub(super) const TENSOR_PROBE: &str = "\
+// tessera:safe_math
+// tessera:metal4
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+using Dev = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+using Group = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+kernel void p(device half *a [[buffer(0)]], device const half *w [[buffer(1)]],
+              device float *c [[buffer(2)]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half b[128 * 72];
+    threadgroup float o[16 * 128];
+    threadgroup uint r[64];
+    for (uint i = tid; i < 128 * 72; i += 128) b[i] = w[i];
+    if (tid < 64) r[tid] = tid;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr auto desc = matmul2d_descriptor(
+        64, 128, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto acc = op.get_destination_cooperative_tensor<Dev, Group, float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    Dev ta(a, dextents<int32_t, 2>(64, 64), array<int32_t, 2>({1, 64}));
+    Group tb(b, dextents<int32_t, 2>(64, 128), array<int32_t, 2>({1, 72}));
+    op.run(ta, tb, acc);
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto at = acc.get_multidimensional_index(i);
+            if (at[1] < 16) o[at[1] * 128 + at[0]] = acc[i];
         }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 16 * 128; i += 128) c[r[i / 128] * 128 + i % 128] = o[i];
+}
+";
+
+/// Compile options the text's markers ask for.
+pub(super) fn options(expanded: &str) -> Option<Retained<MTLCompileOptions>> {
+    let safe = expanded.contains("tessera:safe_math");
+    // Marked sources compile as MSL 4.0 for tensor ops.
+    let metal4 = expanded.contains("tessera:metal4");
+    (safe || metal4).then(|| {
+        let o = MTLCompileOptions::new();
+        if safe {
+            o.setMathMode(MTLMathMode::Safe);
+        }
+        if metal4 {
+            o.setLanguageVersion(MTLLanguageVersion::Version4_0);
+        }
+        o
     })
+}
+
+/// Whether kernel `p` of `library` builds a pipeline on `device`.
+pub(super) fn builds(device: &Device, library: &ProtocolObject<dyn MTLLibrary>) -> bool {
+    let Some(func) = library.newFunctionWithName(&NSString::from_str("p")) else {
+        return false;
+    };
+    let desc = MTLComputePipelineDescriptor::new();
+    desc.setComputeFunction(Some(&func));
+    device
+        .newComputePipelineStateWithDescriptor_options_reflection_error(
+            &desc,
+            MTLPipelineOption::empty(),
+            None,
+        )
+        .is_ok()
 }
 
 fn file_url(path: &Path) -> Option<Retained<NSURL>> {
