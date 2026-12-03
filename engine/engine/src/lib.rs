@@ -92,7 +92,7 @@ pub use tessera_lower::{
     rules,
 };
 pub use tessera_mem::form as storage;
-pub use tessera_mem::{block, trellis};
+pub use tessera_mem::{block, mxfp8, trellis};
 // The front end's name for `mtp`.
 pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;

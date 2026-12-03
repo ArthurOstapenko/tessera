@@ -472,7 +472,7 @@ pub(crate) fn repack_q4_block(p: &[u8], sc: [u8; 2], dst: &mut [u8]) {
 /// Decodes one SoA split-half Q4_0 block to 32 BF16 values.
 #[inline(always)]
 pub(crate) fn decode_q4_block_bf16(p: &[u8], sc: [u8; 2], dst: &mut [u8]) {
-    let scale = repack::widen_f16(u16::from_le_bytes(sc));
+    let scale = tessera_engine::mxfp8::widen_f16(u16::from_le_bytes(sc));
     for i in 0..16 {
         let b = p[i];
         let lo = ((b & 0x0F) as i32 - 8) as f32 * scale;
@@ -485,7 +485,7 @@ pub(crate) fn decode_q4_block_bf16(p: &[u8], sc: [u8; 2], dst: &mut [u8]) {
 /// Decodes one SoA Q8_0 block to 32 BF16 values.
 #[inline(always)]
 fn decode_q8_block_bf16(p: &[u8], sc: [u8; 2], dst: &mut [u8]) {
-    let scale = repack::widen_f16(u16::from_le_bytes(sc));
+    let scale = tessera_engine::mxfp8::widen_f16(u16::from_le_bytes(sc));
     for i in 0..32 {
         let v = (p[i] as i8) as f32 * scale;
         dst[2 * i..2 * i + 2].copy_from_slice(&Bf16::from(v).0.to_le_bytes());
@@ -667,7 +667,10 @@ impl Offer for MeldedOffer {
         let nb = e.cols / 32;
         let mut out = vec![0.0f32; e.rows * e.cols];
         for blk in 0..e.rows * nb {
-            let scale = repack::widen_f16(u16::from_le_bytes([sc[blk * 2], sc[blk * 2 + 1]]));
+            let scale = tessera_engine::mxfp8::widen_f16(u16::from_le_bytes([
+                sc[blk * 2],
+                sc[blk * 2 + 1],
+            ]));
             let dst = &mut out[blk * 32..(blk + 1) * 32];
             if e.kind.in_blk_bytes() == 16 {
                 let p = &qs[blk * 16..(blk + 1) * 16];
