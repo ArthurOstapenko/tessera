@@ -68,22 +68,32 @@ jobs:
         uses: kindlingai/tessera-stickler@v0.4.20
         with:
           include: none
-      - if: steps.meta.outputs.post_comment == 'true'
+      # A rerun keeps the artifacts of earlier attempts under the same
+      # names. Read only the newest copy of each.
+      - id: artifacts
+        if: steps.meta.outputs.ci_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN_ID: ${{ steps.meta.outputs.ci_run_id }}
+        run: |
+          echo "checks=$(tools/scripts/latest-artifacts.sh "$CI_RUN_ID" '^checks-')" >> "$GITHUB_OUTPUT"
+          echo "review=$(tools/scripts/latest-artifacts.sh "$CI_RUN_ID" '^stickler-review$')" >> "$GITHUB_OUTPUT"
+      - if: steps.meta.outputs.post_comment == 'true' && steps.artifacts.outputs.checks != ''
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           run-id: ${{ steps.meta.outputs.ci_run_id }}
           github-token: ${{ github.token }}
-          pattern: checks-*
+          artifact-ids: ${{ steps.artifacts.outputs.checks }}
           path: ${{ runner.temp }}/checks
           merge-multiple: true
-      - if: steps.meta.outputs.ci_run_id != '' && steps.meta.outputs.ci_event == 'pull_request' && steps.meta.outputs.pr != ''
+      - if: steps.meta.outputs.ci_event == 'pull_request' && steps.meta.outputs.pr != '' && steps.artifacts.outputs.review != ''
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           run-id: ${{ steps.meta.outputs.ci_run_id }}
           github-token: ${{ github.token }}
-          pattern: stickler-review
+          artifact-ids: ${{ steps.artifacts.outputs.review }}
           path: ${{ runner.temp }}/review
           merge-multiple: true
       - env:
