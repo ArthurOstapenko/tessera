@@ -428,7 +428,7 @@ fn cuda_kind(
     _mode: u32,
 ) -> Option<Result<GemvPick, String>> {
     let node = tree.node(mat);
-    let (raw_x, w) = (node.args[0], node.args[1]);
+    let (raw_x, w) = (node.args[0], tree.prefix_leaf(node.args[1]));
     let bf16_tune = Bf16Tune::of(&tree.knobs);
     let narrow_max_n = bf16_tune.narrow_max_n();
     let (x, rms_eps) = if tree.node(w).form.name() == "f32"
@@ -491,7 +491,7 @@ fn rocm_kind(
     mode: u32,
 ) -> Option<Result<(GemvKind, bool), String>> {
     let node = tree.node(mat);
-    let (x, w) = (node.args[0], node.args[1]);
+    let (x, w) = (node.args[0], tree.prefix_leaf(node.args[1]));
     if node.form.name() != "f32" || tree.node(x).form.name() != "f32" || !tree.leaf(w) {
         return Some(Err("rocm_gemv requires f32 io and leaf weight".into()));
     }
@@ -534,8 +534,8 @@ fn check_gemv(
     if node.term != Term::Op(Op::Matmul) {
         return None;
     }
-    let (x, w) = (node.args[0], node.args[1]);
-    let [n, k] = tree.node(w).shape[..] else {
+    let (x, cut) = (node.args[0], node.args[1]);
+    let (&[n, k], w) = (&tree.node(cut).shape[..], tree.prefix_leaf(cut)) else {
         return None;
     };
     if tree.elements(x) != k || n == 0 {

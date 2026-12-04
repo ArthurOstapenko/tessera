@@ -279,7 +279,8 @@ fn verify_kept_and_shapes() {
 fn matmul_weights_gather() {
     use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK, Vocab};
     use tessera_graph::{
-        DType, Dim, Graph, Node, NodeId, Op, PathSeg, Row, Select, Stage, TensorType, Weight,
+        DType, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Select, Stage, TensorType,
+        View, Weight,
     };
 
     let mut g = Graph::new(vec![
@@ -345,5 +346,16 @@ fn matmul_weights_gather() {
         vec![h, w_tied],
         TensorType::new([Rows, Vocab], DType::F32),
     );
+    // A weight's leading row prefix still feeds a matmul.
+    let prefix = View::Slice {
+        axis: 0,
+        start: 0u64.into(),
+        len: 8u64.into(),
+    };
+    let eight = DimExpr::Const(8);
+    let rows_ty = TensorType::new(vec![eight.clone(), Hidden.into()], DType::F32);
+    let head = add(Op::View(prefix), vec![w_dense], rows_ty);
+    let out_ty = TensorType::new(vec![Rows.into(), eight], DType::F32);
+    add(Op::Matmul, vec![h, head], out_ty);
     assert_eq!(g.matmul_weights(), vec![false, false, true, true]);
 }

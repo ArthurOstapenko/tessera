@@ -1,8 +1,8 @@
 //! Qwen4 native MTP graph, sharding, and equation tests.
 
 use tessera_graph::{
-    EntryKind, Graph, MoeShard, Op, Parts, PathSeg, Placement, Role, Row, Stage, TensorType,
-    shard_mode, verify,
+    DimName, EntryKind, Graph, MoeShard, Op, Parts, PathSeg, Placement, Role, Row, Stage,
+    TensorType, shard_mode, verify,
 };
 use tessera_interp::{Tensor, run};
 use tessera_models_core::Stack;
@@ -18,6 +18,8 @@ fn has_field(g: &Graph, name: &str) -> bool {
         .iter()
         .any(|w| matches!(w.path.as_slice(), [PathSeg::Field(f)] if f == name))
 }
+
+const DRAFT_VOCAB: DimName = DimName::named("DraftVocab");
 
 fn last_width(g: &Graph, ty: &TensorType) -> u64 {
     ty.shape
@@ -51,6 +53,7 @@ fn tapped_stepper_unembed() {
             stepper::<DenseMlp>(&c)
         };
         verify(&g).unwrap();
+        assert!(g.dims.iter().any(|d| d.name == DRAFT_VOCAB));
         let tap_out = g.entries[0]
             .outputs
             .iter()
@@ -105,8 +108,11 @@ fn tapped_stepper_shards() {
         (stepper::<RotatedMoe>(&moe), MoeShard::Tp),
         (stepper::<DenseMlp>(&dense), MoeShard::Tp),
     ] {
+        assert!(g.dims.iter().any(|d| d.name == DRAFT_VOCAB));
         let sh = shard_mode(&g, &parts, &|_, _, _, _| true, mode).unwrap();
         verify(&sh.graph).unwrap();
+        // Shards read the whole vocabulary, so the head splits.
+        assert!(sh.graph.dims.iter().all(|d| d.name != DRAFT_VOCAB));
         let head = sh
             .graph
             .weights

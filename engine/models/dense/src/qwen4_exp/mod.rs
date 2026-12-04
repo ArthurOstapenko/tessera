@@ -638,6 +638,9 @@ pub fn calib_program<R: Routed>(c: &Config) -> Graph {
     traced::<R>(c, CalibTaps::on())
 }
 
+/// Active vocabulary prefix for headless MTP unembed.
+const DRAFT_VOCAB: tessera_trace::DimName = tessera_trace::DimName::named("DraftVocab");
+
 /// Ragged step graph with kept KV and recurrent states.
 pub fn stepper<R: Routed>(c: &Config) -> Graph {
     let mut dims = c.dims();
@@ -645,6 +648,12 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
         name: Rows,
         size: Size::Bounded(c.stack.max_context),
     });
+    if !c.stack.taps.is_empty() {
+        dims.push(Dim {
+            name: DRAFT_VOCAB,
+            size: Size::Bounded(c.stack.vocab),
+        });
+    }
     let m = Model::new(dims);
     let w = Qwen4Exp::<R>::declare(&m, c);
     let ple = c.ple.as_ref().map(|_| {
@@ -720,7 +729,8 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
         EntryKind::Forward,
         [port(Role::Taps, [Rows, Hidden], DType::F32)],
     );
-    let head_logits = h_in.unembed(w.head.as_ref().unwrap_or(&w.embed));
+    let head = w.head.as_ref().unwrap_or(&w.embed).stored();
+    let head_logits = h_in.matmul_rows(&head.slice(0, 0u64, DRAFT_VOCAB));
     let head_ids = head_logits.top_k(1u64).reshape([Rows]);
     m.finish([(Role::Tokens, &head_ids), (Role::Logits, &head_logits)])
 }

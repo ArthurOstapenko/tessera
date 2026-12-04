@@ -246,10 +246,10 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     }
     let (capped, cap) = peel_softcap(tree, x);
     let mat = peel_slice(tree, capped, width);
-    if tree.root(mat) || tree.node(mat).term != Term::Op(Op::Matmul) {
+    let Some(&[x_in, w]) = tree.inner(mat, &Term::Op(Op::Matmul)) else {
         return None;
-    }
-    let (x_in, w) = (tree.node(mat).args[0], tree.node(mat).args[1]);
+    };
+    let w = tree.prefix_leaf(w);
     if !tree.leaf(w) || tree.node(w).form.name() != BF16_FORM.name() {
         return None;
     }

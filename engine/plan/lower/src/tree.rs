@@ -15,8 +15,8 @@ pub use own::{kept_row_widths, sliding_ring, sliding_ring_slack};
 use std::collections::HashMap;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{
-    Composite, DType, DimName, Graph, Lower, NodeId, Op, Parts, Pin, Placement, Region, Role,
-    Shape, Stage, View,
+    Composite, DType, DimExpr, DimName, Graph, Lower, NodeId, Op, Parts, Pin, Placement, Region,
+    Role, Shape, Stage, View,
 };
 
 /// Max rows per launch a sliding ring reserves.
@@ -462,6 +462,8 @@ impl<'a> Tree<'a> {
         let mut at: Vec<Option<T>> = vec![None; g.nodes.len()];
         // A rotated weight's leaves: codes, `suh`, `svh`.
         let mut turned: Vec<Option<[T; 3]>> = vec![None; g.nodes.len()];
+        // Leading rows a deferred slice keeps of a weight.
+        let mut cut: Vec<Option<usize>> = vec![None; g.nodes.len()];
         // Sliced views of replicated nodes for owned readers.
         let mut sliced: HashMap<(T, usize, usize), T> = HashMap::new();
         // Spot pins, built once per label.
@@ -518,6 +520,11 @@ impl<'a> Tree<'a> {
                 }
                 .into());
             }
+            let rot = n.args.first().and_then(|a| turned[a.0 as usize]);
+            if own::defers_prefix(&tree, g, from, &args, rot.is_some()) {
+                (at[i], turned[i], cut[i]) = (Some(args[0]), rot, Some(shape[0]));
+                continue;
+            }
             let rotated = |a: &NodeId| turned[a.0 as usize].is_some();
             let read = |(j, a): (usize, &NodeId)| rotated(a) && (n.op != Op::Matmul || j != 1);
             if n.args.iter().enumerate().any(read) {
@@ -530,8 +537,11 @@ impl<'a> Tree<'a> {
                 continue;
             }
             let weight = n.args.get(1).filter(|_| n.op == Op::Matmul);
-            if let Some(parts) = weight.and_then(|w| turned[w.0 as usize]) {
-                at[i] = Some(tree.turn(args[0], parts, (&shape, &extents), form, from));
+            let (turns, rows) =
+                weight.map_or((None, None), |w| (turned[w.0 as usize], cut[w.0 as usize]));
+            if turns.is_some() || rows.is_some() {
+                let out = (shape.as_slice(), extents.as_slice());
+                at[i] = Some(tree.cut_matmul([args[0], args[1]], turns, rows, out, form, from));
                 continue;
             }
             let int4_active = mla_int4.has_mla_kept && pins.kept.name() == "int4";
@@ -748,6 +758,19 @@ impl<'a> Tree<'a> {
     /// The wire dtype of the cross-rank sum at `t`.
     pub fn wire(&self, t: T) -> Option<DType> {
         self.g.node(self.node(t).from).numerics?.wire
+    }
+
+    /// A plain weight leaf under prefix `w`, else `w`.
+    pub fn prefix_leaf(&self, w: T) -> T {
+        let node = self.node(w);
+        let Term::Op(Op::View(View::Slice { axis: 0, start, .. })) = &node.term else {
+            return w;
+        };
+        let base = node.args[0];
+        match *start == DimExpr::Const(0) && self.leaf(base) && own::plain(self.node(base).form) {
+            true => base,
+            false => w,
+        }
     }
 
     pub fn leaf(&self, t: T) -> bool {

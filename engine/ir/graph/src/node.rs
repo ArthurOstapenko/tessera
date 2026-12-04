@@ -56,6 +56,7 @@ impl Graph {
     pub fn matmul_weights(&self) -> Vec<bool> {
         let mut of = vec![None; self.nodes.len()];
         let mut gathered = vec![false; self.nodes.len()];
+        let mut prefix = vec![false; self.nodes.len()];
         for (i, n) in self.nodes.iter().enumerate() {
             match n.op {
                 Op::Weight(w) => of[i] = Some(w as usize),
@@ -65,16 +66,27 @@ impl Graph {
                         gathered[i] = true;
                     }
                 }
+                // A leading row prefix still holds whole stored rows.
+                Op::View(View::Slice {
+                    axis: 0, ref start, ..
+                }) if *start == DimExpr::Const(0) => {
+                    let a = n.args[0].0 as usize;
+                    of[i] = of[a].filter(|_| !gathered[a] && !prefix[a]);
+                    prefix[i] = of[i].is_some();
+                }
                 _ => {}
             }
         }
         let mut direct = vec![true; self.weights.len()];
         let mut used = vec![false; self.weights.len()];
-        for n in &self.nodes {
+        for (i, n) in self.nodes.iter().enumerate() {
             for (pos, &a) in n.args.iter().enumerate() {
                 let ai = a.0 as usize;
                 if let Some(w) = of[ai] {
                     if n.op == Op::Select(Select::Gather) && pos == 0 && !gathered[ai] {
+                        continue;
+                    }
+                    if prefix[i] {
                         continue;
                     }
                     used[w] = true;

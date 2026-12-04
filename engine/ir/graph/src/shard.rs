@@ -7,6 +7,7 @@ mod ragged;
 
 use coalesce::coalesce_moe_sums as coalesce_pass;
 
+use crate::dims::DimName;
 use crate::infer::{infer, keeps_zero, poly};
 use crate::node::{Graph, Node, NodeId, Op, Row, Select, View};
 use crate::numerics::Numerics;
@@ -15,6 +16,9 @@ use crate::stages::Stage;
 use crate::types::{Outer, Placement};
 use crate::verify::{VerifyError, verify};
 use ragged::{claimed_weights, meets_min, try_ragged};
+
+/// Draft heads read this prefix of the vocabulary.
+const DRAFT_VOCAB: DimName = DimName::named("DraftVocab");
 
 /// A split graph, and the splits it left out.
 #[derive(Clone, Debug)]
@@ -70,7 +74,8 @@ pub fn shard_mode(
 ) -> Result<Sharded, VerifyError> {
     let moe = moe.into();
     let fit = &Fit { parts, shares };
-    let mut out = g.clone();
+    // A draft vocabulary prefix cannot follow a split head.
+    let mut out = crate::own::unslice(g, DRAFT_VOCAB)?;
     let mut whole = Vec::new();
     let mut at = 0;
     while at < out.nodes.len() {

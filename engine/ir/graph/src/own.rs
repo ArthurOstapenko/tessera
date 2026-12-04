@@ -2,7 +2,7 @@
 
 use crate::dims::{DimExpr, DimName};
 use crate::infer::TypeError;
-use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Row};
+use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Row, View};
 use crate::numerics::Numerics;
 use crate::shard::{open, retype_node};
 use crate::stages::Stage;
@@ -106,6 +106,48 @@ fn can_own_attn(g: &Graph, r: &Region) -> bool {
         }
     }
     has_attend
+}
+
+/// Drops `dim`-long row prefixes of matmul-only weights.
+pub(crate) fn unslice(g: &Graph, dim: DimName) -> Result<Graph, VerifyError> {
+    let matmuls = g.matmul_weights();
+    let free = |i: usize| {
+        !g.regions
+            .iter()
+            .any(|r| (r.start.0..r.end.0).contains(&(i as u32)))
+    };
+    let capped = |(i, n): (usize, &Node)| {
+        let Op::View(View::Slice {
+            axis: 0,
+            start,
+            len,
+        }) = &n.op
+        else {
+            return false;
+        };
+        let whole = match g.node(n.args[0]).op {
+            Op::Weight(w) => matmuls[w as usize],
+            _ => false,
+        };
+        whole && free(i) && *start == DimExpr::Const(0) && *len == DimExpr::Dim(dim)
+    };
+    let drop: Vec<bool> = g.nodes.iter().enumerate().map(capped).collect();
+    if !drop.contains(&true) {
+        return Ok(g.clone());
+    }
+    let mut out = g.clone();
+    compact(&mut out, &drop);
+    for i in 0..out.nodes.len() {
+        retype_node(&mut out, i).map_err(|error| VerifyError {
+            node: Some(i as u32),
+            error,
+        })?;
+    }
+    verify(&out)?;
+    // Drop `dim` too, unless something still reads it.
+    let mut bare = out.clone();
+    bare.dims.retain(|d| d.name != dim);
+    Ok(if verify(&bare).is_ok() { bare } else { out })
 }
 
 /// Removes dropped pass-through nodes and remaps ids.

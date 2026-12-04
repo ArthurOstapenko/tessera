@@ -316,7 +316,7 @@ fn match_site(tree: &Tree, at: T, want_x: Option<T>) -> Option<Site> {
     if mnode.term != Term::Op(Op::Matmul) {
         return None;
     }
-    let (x, w) = (mnode.args[0], mnode.args[1]);
+    let (x, w) = (mnode.args[0], tree.prefix_leaf(mnode.args[1]));
     if want_x.is_some_and(|wx| wx != x) {
         return None;
     }
@@ -324,7 +324,7 @@ fn match_site(tree: &Tree, at: T, want_x: Option<T>) -> Option<Site> {
         return None;
     }
     let x_bf16 = plain_bf16(tree.node(x).form)?;
-    let [n, k] = tree.node(w).shape[..] else {
+    let [n, k] = tree.node(mnode.args[1]).shape[..] else {
         return None;
     };
     let rows = tree.elements(x).checked_div(k)?;

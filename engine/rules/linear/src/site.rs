@@ -76,6 +76,7 @@ pub fn check_mm_base_with(
     let [n, k] = tree.node(w).shape[..] else {
         return None;
     };
+    let w = tree.prefix_leaf(w);
     if n == 0 || k == 0 {
         return None;
     }

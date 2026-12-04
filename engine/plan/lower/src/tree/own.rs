@@ -191,6 +191,32 @@ pub(crate) fn own_extents(
     Ok(())
 }
 
+/// Whether `form` stores each row as plain scalars.
+pub(super) fn plain(form: &dyn Load) -> bool {
+    matches!(form.name(), "f32" | "bf16" | "f16")
+}
+
+/// Whether `at` slices leading weight rows kernels cannot read.
+pub(super) fn defers_prefix(tree: &Tree, g: &Graph, at: NodeId, args: &[T], rot: bool) -> bool {
+    let n = g.node(at);
+    let Op::View(View::Slice { axis: 0, start, .. }) = &n.op else {
+        return false;
+    };
+    let base = g.node(n.args[0]);
+    let weight = matches!(base.op, Op::Weight(_)) && base.ty.shape.0.len() == 2;
+    let returned = g
+        .entries
+        .iter()
+        .flat_map(|e| &e.outputs)
+        .any(|o| o.node == at);
+    let only_mm = g.nodes.iter().all(|r| {
+        let mut uses = r.args.iter().enumerate().filter(|(_, a)| **a == at);
+        uses.all(|(j, _)| r.op == Op::Matmul && j == 1)
+    });
+    let packed = rot || !plain(tree.node(args[0]).form);
+    *start == DimExpr::Const(0) && weight && packed && only_mm && !returned
+}
+
 /// Slices `slot` on axis 0, pushing through rank-1 row gathers.
 pub(crate) fn slice_axis0(
     tree: &mut Tree<'_>,
@@ -449,6 +475,48 @@ impl<'a> Tree<'a> {
         let product = step(Term::Op(Op::Matmul), vec![turned, codes], true, f32);
         let back = step(Term::Stage(turn), vec![product], true, f32);
         step(Term::Stage(Stage::Mul), vec![back, svh], true, out_form)
+    }
+
+    /// `x` times `w`, over every row when `rows` cut it.
+    pub(super) fn cut_matmul(
+        &mut self,
+        [x, w]: [T; 2],
+        parts: Option<[T; 3]>,
+        rows: Option<usize>,
+        (shape, extents): (&[usize], &[Extent]),
+        out_form: &'static dyn Load,
+        from: NodeId,
+    ) -> T {
+        let last = shape.len() - 1;
+        let (mut wide, mut room) = (shape.to_vec(), extents.to_vec());
+        if rows.is_some() {
+            let all = self.node(parts.map_or(w, |p| p[0])).shape[0];
+            (wide[last], room[last]) = (all, Extent::Fixed(all));
+        }
+        let whole = match parts {
+            Some(p) => self.turn(x, p, (&wide, &room), out_form, from),
+            None => {
+                let mm = Node::new(
+                    Term::Op(Op::Matmul),
+                    vec![x, w],
+                    (wide, room),
+                    out_form,
+                    from,
+                );
+                self.add(mm, None)
+            }
+        };
+        if rows.is_none() {
+            return whole;
+        }
+        let cut = View::Slice {
+            axis: last as u32,
+            start: DimExpr::Const(0),
+            len: DimExpr::Const(shape[last] as u64),
+        };
+        let dims = (shape.to_vec(), extents.to_vec());
+        let node = Node::new(Term::Op(Op::View(cut)), vec![whole], dims, out_form, from);
+        self.add(node, None)
     }
 
     /// Whether `t` closes a rotated matmul chain.
