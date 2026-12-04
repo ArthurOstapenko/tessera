@@ -17,16 +17,6 @@ TESSERA_FN float4 cuda_gate_weight4(const u8* w, u32 idx4, u32 w_bf16) {
     return *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(w) + idx4);
 }
 
-TESSERA_FN u32 gate_pack_bf16(float lo, float hi) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u32 out;
-    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(lo), "f"(hi));
-    return out;
-#else
-    return u32(prim::to_bf16(lo)) | (u32(prim::to_bf16(hi)) << 16u);
-#endif
-}
-
 TESSERA_FN void gate_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -116,8 +106,8 @@ TESSERA_FN void cuda_gate_mm_norm_body(
         if (gp != nullptr) {
             float2 v0 = *reinterpret_cast<const float2*>(gp + k0);
             float2 v1 = *reinterpret_cast<const float2*>(gp + k0 + 8u);
-            b_frag[ks][0] = gate_pack_bf16(v0.x, v0.y);
-            b_frag[ks][1] = gate_pack_bf16(v1.x, v1.y);
+            b_frag[ks][0] = prim::to_bf16x2(v0.x, v0.y);
+            b_frag[ks][1] = prim::to_bf16x2(v1.x, v1.y);
         } else {
             b_frag[ks][0] = 0u;
             b_frag[ks][1] = 0u;

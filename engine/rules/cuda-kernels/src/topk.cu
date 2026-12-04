@@ -152,6 +152,22 @@ static __device__ __forceinline__ void topk_minmax_block(
     }
 }
 
+// Sums `v` over each lane group into `w_sum`.
+static __device__ __forceinline__ void topk_group_sums(u32 v, u32* w_sum, u32 tid) {
+#pragma unroll
+    for (u32 off = 16u; off > 0u; off >>= 1u) v += __shfl_xor_sync(0xffffffffu, v, off);
+    if ((tid & 31u) == 0u) w_sum[tid >> 5u] = v;
+    prim::block_sync();
+}
+
+// The sum of each lane group's sum.
+static __device__ __forceinline__ u32 topk_block_sum(const u32* w_sum) {
+    u32 sum = 0u;
+#pragma unroll
+    for (u32 w = 0u; w < TOPK_WARPS; w++) sum += w_sum[w];
+    return sum;
+}
+
 static __device__ __forceinline__ bool topk_hist_find(
     const u32* hist, u32* t_sum, u32* w_sum, u32 tid, u32 need_in,
     u32& out_fin, u32& out_b, u32& out_c, u32& out_need, u32& out_above) {
@@ -160,15 +176,9 @@ static __device__ __forceinline__ bool topk_hist_find(
 #pragma unroll
     for (u32 j = 0u; j < 8u; j++) sum += hist[base + j];
     t_sum[tid] = sum;
-    u32 wsum = sum;
-#pragma unroll
-    for (u32 off = 16u; off > 0u; off >>= 1u) wsum += __shfl_xor_sync(0xffffffffu, wsum, off);
-    if ((tid & 31u) == 0u) w_sum[tid >> 5u] = wsum;
-    prim::block_sync();
+    topk_group_sums(sum, w_sum, tid);
     if (tid != 0u) return false;
-    u32 fin = 0u;
-#pragma unroll
-    for (u32 w = 0u; w < TOPK_WARPS; w++) fin += w_sum[w];
+    u32 fin = topk_block_sum(w_sum);
     out_fin = fin;
     if (fin < need_in || need_in == 0u) return false;
     u32 need = need_in, above = 0u, win_w = 0u;
@@ -274,16 +284,10 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FILTER_GROUPS) void t
     }
     u32 sum8 = tot[0] + tot[1] + tot[2] + tot[3] + tot[4] + tot[5] + tot[6] + tot[7];
     sm.t_tot[tid] = sum8;
-    u32 wsum = sum8;
-#pragma unroll
-    for (u32 off = 16u; off > 0u; off >>= 1u) wsum += __shfl_xor_sync(0xffffffffu, wsum, off);
-    if ((tid & 31u) == 0u) sm.w_tot[tid >> 5u] = wsum;
-    prim::block_sync();
+    topk_group_sums(sum8, sm.w_tot, tid);
 
     if (tid == 0u) {
-        u32 fin = 0u;
-#pragma unroll
-        for (u32 w = 0u; w < TOPK_WARPS; w++) fin += sm.w_tot[w];
+        u32 fin = topk_block_sum(sm.w_tot);
         sm.finite = fin;
         if (fin <= k) {
             sm.win_t = TOPK_THREADS;
@@ -337,17 +341,8 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FILTER_GROUPS) void t
     for (u32 j = 0u; j < 8u; j++) {
         if (take_all || (b_base + j) > b0) my_gt_part += pre[j];
     }
-    u32 wgt = my_gt_part;
-#pragma unroll
-    for (u32 off = 16u; off > 0u; off >>= 1u) wgt += __shfl_xor_sync(0xffffffffu, wgt, off);
-    if ((tid & 31u) == 0u) sm.w_scan[tid >> 5u] = wgt;
-    prim::block_sync();
-    if (tid == 0u) {
-        u32 g = 0u;
-#pragma unroll
-        for (u32 w = 0u; w < TOPK_WARPS; w++) g += sm.w_scan[w];
-        sm.my_gt_off = g;
-    }
+    topk_group_sums(my_gt_part, sm.w_scan, tid);
+    if (tid == 0u) sm.my_gt_off = topk_block_sum(sm.w_scan);
     prim::block_sync();
 
     u32 stride = topk_cand_stride(k);
@@ -513,6 +508,15 @@ static __device__ __forceinline__ void topk_bitonic_sort(
     }
 }
 
+// Keeps `key` when digit `b0` holds it.
+#define TOPK_TAKE(J, IDX)                                                                         \
+    if (key != 0u && (key >> 21u) == b0) {                                                        \
+        keys[J] = key;                                                                            \
+        idxs[J] = IDX;                                                                            \
+        if (key >= smin) c_gt += 1u;                                                              \
+        else if (need_eq > 0u && key == th) c_eq += 1u;                                           \
+    }
+
 // Stage 3: select tie-bucket winners and bitonic-sort top k.
 extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void tessera_topk_finish(
     const float* x, const u32* cand_in, u32* out, u32 rows, u32 width, u32 k, u32 splits, u32 first, u32 whole) {
@@ -615,12 +619,7 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void t
 #pragma unroll
                     for (u32 j = 0u; j < 4u; j++) {
                         u32 key = ks[j];
-                        if (key != 0u && (key >> 21u) == b0) {
-                            keys[j] = key;
-                            idxs[j] = t_base + j;
-                            if (key >= smin) c_gt += 1u;
-                            else if (need_eq > 0u && key == th) c_eq += 1u;
-                        }
+                        TOPK_TAKE(j, t_base + j)
                     }
                 } else {
 #pragma unroll
@@ -628,12 +627,7 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void t
                         u32 p = t_base + j;
                         if (p < span) {
                             u32 key = eq_key[p];
-                            if (key != 0u && (key >> 21u) == b0) {
-                                keys[j] = key;
-                                idxs[j] = eq_idx[p];
-                                if (key >= smin) c_gt += 1u;
-                                else if (need_eq > 0u && key == th) c_eq += 1u;
-                            }
+                            TOPK_TAKE(j, eq_idx[p])
                         }
                     }
                 }
@@ -668,6 +662,8 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void t
         for (u32 p = above + tid; p < k; p += TOPK_THREADS) out_row[p] = whole;
     }
 }
+
+#undef TOPK_TAKE
 
 struct TopkRowSmem {
     union {

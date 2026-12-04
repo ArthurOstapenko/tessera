@@ -4,10 +4,6 @@
 
 using namespace tessera;
 
-#ifndef SMLP_MIN_GROUPS
-#define SMLP_MIN_GROUPS 8
-#endif
-
 #if defined(TESSERA_CUDA)
 
 namespace {

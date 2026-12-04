@@ -4,19 +4,6 @@
 
 using namespace tessera;
 
-#ifndef NG_W1_THREADS
-#define NG_W1_THREADS 32
-#endif
-#ifndef NG_W1_MIN_GROUPS
-#define NG_W1_MIN_GROUPS 8
-#endif
-#ifndef NG_W4_THREADS
-#define NG_W4_THREADS 128
-#endif
-#ifndef NG_W4_MIN_GROUPS
-#define NG_W4_MIN_GROUPS 4
-#endif
-
 #if defined(TESSERA_CUDA)
 
 namespace {

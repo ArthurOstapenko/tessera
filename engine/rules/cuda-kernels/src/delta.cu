@@ -4,25 +4,6 @@
 
 using namespace tessera;
 
-#ifndef CDL_THREADS
-#define CDL_THREADS 128
-#endif
-#ifndef CDL_DEC_GROUPS
-#define CDL_DEC_GROUPS 2
-#endif
-#ifndef CDL_C128_GROUPS
-#define CDL_C128_GROUPS 3
-#endif
-#ifndef CDL_C64_GROUPS
-#define CDL_C64_GROUPS 4
-#endif
-#ifndef DWY_THREADS
-#define DWY_THREADS 512
-#endif
-#ifndef DWY_GROUPS
-#define DWY_GROUPS 1
-#endif
-
 #if defined(TESSERA_CUDA)
 
 namespace {
@@ -266,7 +247,6 @@ TESSERA_FN void cdl_run(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
-TESSERA_FN float dwy_from_bf16(u16 b) { return __uint_as_float(u32(b) << 16u); }
 TESSERA_FN u32 dwy_pack_bf16(float a, float b) {
     u32 r;
     asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
@@ -334,7 +314,7 @@ TESSERA_FN void dwy_scale_acc(float acc[4][4], float s0, float s1) {
 
 TESSERA_FN u32 dwy_pack_lo(float a, float b) {
     u32 hi = dwy_pack_bf16(a, b);
-    return dwy_pack_bf16(a - dwy_from_bf16(u16(hi)), b - dwy_from_bf16(u16(hi >> 16u)));
+    return dwy_pack_bf16(a - prim::from_bf16(u16(hi)), b - prim::from_bf16(u16(hi >> 16u)));
 }
 
 template <bool LO>
@@ -385,8 +365,8 @@ TESSERA_FN void dwy_pack_k_hilo(
         u32 rA = rp << 1u, rB = rA + 1u, d0 = dp << 1u;
         u32 pkA = buf_k[rA][dwy_swiz_u32(rA, dp)], pkB = buf_k[rB][dwy_swiz_u32(rB, dp)];
         float sA = sc[rA], sB = sc[rB];
-        float a0 = dwy_from_bf16(u16(pkA)) * sA, b0 = dwy_from_bf16(u16(pkB)) * sB;
-        float a1 = dwy_from_bf16(u16(pkA >> 16u)) * sA, b1 = dwy_from_bf16(u16(pkB >> 16u)) * sB;
+        float a0 = prim::from_bf16(u16(pkA)) * sA, b0 = prim::from_bf16(u16(pkB)) * sB;
+        float a1 = prim::from_bf16(u16(pkA >> 16u)) * sA, b1 = prim::from_bf16(u16(pkB >> 16u)) * sB;
         u32 sw0 = dwy_swiz_u32(d0, rp), sw1 = dwy_swiz_u32(d0 + 1u, rp);
         hi[d0][sw0] = dwy_pack_bf16(a0, b0);
         lo[d0][sw0] = dwy_pack_lo(a0, b0);
@@ -513,11 +493,13 @@ TESSERA_FN void dwy_seq_chunk(
 
 }  // namespace
 
-#define CDL_ENTRY(NAME, MG, DK, CH, VL, DEC)                                                    \
-extern "C" __global__ __launch_bounds__(CDL_THREADS, MG) void NAME(                             \
+#define CDL_PARAMS                                                                              \
     const float* q, const float* k, const float* v, const float* decay, const float* rate,      \
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,        \
-    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {           \
+    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store
+
+#define CDL_ENTRY(NAME, MG, DK, CH, VL, DEC)                                                    \
+extern "C" __global__ __launch_bounds__(CDL_THREADS, MG) void NAME(CDL_PARAMS) {                \
     cdl_run<DK, CH, VL, DEC>(                                                                   \
         q, k, v, decay, rate, slots, positions, state, out, keep,                               \
         scale, seqs, heads, kv_heads, width, rows, store);                                      \
@@ -529,9 +511,7 @@ CDL_ENTRY(cuda_delta_64, CDL_C64_GROUPS, 64u, 8u, 2u, false)
 
 // Chunkwise WY BF16 tensor-core prefill with F32 state.
 extern "C" __global__ __launch_bounds__(DWY_THREADS, DWY_GROUPS) void cuda_delta_wy128(
-    const float* q, const float* k, const float* v, const float* decay, const float* rate,
-    const u32* slots, const u32* positions, const float* state, float* out, float* keep,
-    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
+    CDL_PARAMS) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u32 s, h, v_base;
     {

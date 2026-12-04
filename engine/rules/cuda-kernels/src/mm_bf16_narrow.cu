@@ -4,10 +4,6 @@
 
 using namespace tessera;
 
-#ifndef NM_THREADS
-#define NM_THREADS 256
-#endif
-
 #if defined(TESSERA_CUDA)
 
 namespace {

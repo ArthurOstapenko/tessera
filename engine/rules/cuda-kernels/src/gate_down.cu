@@ -1,5 +1,6 @@
 // Single-pass fused dual-RMS concat and Blackwell MXFP8 Gate::down matmul.
 #include <tessera/1/core>
+#include <tessera/1/mma>
 
 using namespace tessera;
 namespace {
@@ -11,12 +12,6 @@ namespace {
 #endif
 
 // The rule defines GD_WARPS and GD_MIN_GROUPS.
-#ifndef GD_WARPS
-#define GD_WARPS 4u
-#endif
-#ifndef GD_MIN_GROUPS
-#define GD_MIN_GROUPS 4u
-#endif
 constexpr u32 GD_THREADS = GD_WARPS * 32u;
 
 TESSERA_FN void gd_cp16(void* smem, const void* gmem, bool pred) {
@@ -29,32 +24,6 @@ TESSERA_FN void gd_cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "me
 TESSERA_FN void gd_cp_wait() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
 
 #if GD_MX8
-TESSERA_FN u32 gd_mx_scale(float amax, float& inv) {
-    u32 u = __float_as_uint(__fmul_rn(amax, 0.002232142857f));
-    int e = int(u >> 23u) - 127 + ((u & 0x7FFFFFu) != 0u ? 1 : 0);
-    if (amax == 0.0f) e = 0;
-    if (e < -126) e = -126;
-    if (e > 127) e = 127;
-    inv = __uint_as_float(u32(127 - e) << 23u);
-    return u32(e + 127);
-}
-
-TESSERA_FN u16 gd_f2_e4m3x2(float a, float b) {
-    u16 r;
-    asm("{.reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; mov.b16 %0, t;}"
-        : "=h"(r) : "f"(a), "f"(b));
-    return r;
-}
-
-TESSERA_FN void gd_mma_mx8(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb) {
-    const u16 z = 0u;
-    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
-          "r"(sa), "h"(z), "h"(z), "r"(sb), "h"(z), "h"(z));
-}
-
 template <u32 SH>
 TESSERA_FN void gd_load_b(const u32* sw, u32 w_base, u32 t, u32 b[2]) {
     u32 w0 = w_base + t;
@@ -148,8 +117,8 @@ TESSERA_FN void gd_quant_x128(
             }
             float sq = v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w
                      + v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
-            float am = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
-            am = fmaxf(am, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+            float am = prim::max4_abs(v0);
+            am = fmaxf(am, prim::max4_abs(v1));
             am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
             am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
             if (am > 1e12f || (am > 0.0f && am < 1e-12f) || !isfinite(am) || !isfinite(sq)) {
@@ -160,11 +129,11 @@ TESSERA_FN void gd_quant_x128(
             sq += __shfl_xor_sync(0xffffffffu, sq, 4);
             sq += __shfl_xor_sync(0xffffffffu, sq, 8);
             float inv;
-            u32 sc = gd_mx_scale(am, inv);
-            u16 q0 = gd_f2_e4m3x2(v0.x * inv, v0.y * inv);
-            u16 q1 = gd_f2_e4m3x2(v0.z * inv, v0.w * inv);
-            u16 q2 = gd_f2_e4m3x2(v1.x * inv, v1.y * inv);
-            u16 q3 = gd_f2_e4m3x2(v1.z * inv, v1.w * inv);
+            u32 sc = mma::mx_scale(am, inv);
+            u16 q0 = mma::f2_e4m3x2(v0.x * inv, v0.y * inv);
+            u16 q1 = mma::f2_e4m3x2(v0.z * inv, v0.w * inv);
+            u16 q2 = mma::f2_e4m3x2(v1.x * inv, v1.y * inv);
+            u16 q3 = mma::f2_e4m3x2(v1.z * inv, v1.w * inv);
             sx[r][bk * 8u + sub * 2u + 0u] = u32(q0) | (u32(q1) << 16u);
             sx[r][bk * 8u + sub * 2u + 1u] = u32(q2) | (u32(q3) << 16u);
             if (sub == 0u) sxs[r][bk] = u8(sc);
@@ -182,41 +151,40 @@ TESSERA_FN void gd_mma_bk(
     constexpr u32 W_BASE0 = Q_BASE0 >> 2u;
     u32 rm0 = g, rm1 = g + 8u;
     u32 a[4];
+    u32 sa;
     if constexpr (BM >= 16u) {
         a[0] = sm.sx[rm0][BK_IDX * 8u + t];
         a[1] = sm.sx[rm1][BK_IDX * 8u + t];
         a[2] = sm.sx[rm0][BK_IDX * 8u + t + 4u];
         a[3] = sm.sx[rm1][BK_IDX * 8u + t + 4u];
-        u32 sa = (t & 1u) ? u32(sm.sxs[rm1][BK_IDX]) : u32(sm.sxs[rm0][BK_IDX]);
-#pragma unroll
-        for (u32 in = 0u; in < TN; in++) {
-            u32 rn = (wn * TN + in) * 8u + g;
-            u32 pw = u32(sm.w_ph[rn]);
-            u32 sb = u32(reinterpret_cast<const u8*>(sm.sw[rn])[pw * 4u + B_OFF0]);
-            u32 b[2];
-            gd_load_b<SH>(sm.sw[rn], pw + W_BASE0, t, b);
-            u32 bad = u32(sb > 167u) | u32((sb < 87u) && ((b[0] | b[1]) != 0u));
-            w_bad_mask |= bad << (in * 8u + g);
-            gd_mma_mx8(acc[in], a, b, sa, sb);
-        }
+        sa = (t & 1u) ? u32(sm.sxs[rm1][BK_IDX]) : u32(sm.sxs[rm0][BK_IDX]);
     } else {
         a[0] = sm.sx[rm0][BK_IDX * 8u + t];
         a[1] = 0u;
         a[2] = sm.sx[rm0][BK_IDX * 8u + t + 4u];
         a[3] = 0u;
-        u32 sa = (t & 1u) ? 127u : u32(sm.sxs[rm0][BK_IDX]);
-#pragma unroll
-        for (u32 in = 0u; in < TN; in++) {
-            u32 rn = (wn * TN + in) * 8u + g;
-            u32 pw = u32(sm.w_ph[rn]);
-            u32 sb = u32(reinterpret_cast<const u8*>(sm.sw[rn])[pw * 4u + B_OFF0]);
-            u32 b[2];
-            gd_load_b<SH>(sm.sw[rn], pw + W_BASE0, t, b);
-            u32 bad = u32(sb > 167u) | u32((sb < 87u) && ((b[0] | b[1]) != 0u));
-            w_bad_mask |= bad << (in * 8u + g);
-            gd_mma_mx8(acc[in], a, b, sa, sb);
-        }
+        sa = (t & 1u) ? 127u : u32(sm.sxs[rm0][BK_IDX]);
     }
+#pragma unroll
+    for (u32 in = 0u; in < TN; in++) {
+        u32 rn = (wn * TN + in) * 8u + g;
+        u32 pw = u32(sm.w_ph[rn]);
+        u32 sb = u32(reinterpret_cast<const u8*>(sm.sw[rn])[pw * 4u + B_OFF0]);
+        u32 b[2];
+        gd_load_b<SH>(sm.sw[rn], pw + W_BASE0, t, b);
+        u32 bad = u32(sb > 167u) | u32((sb < 87u) && ((b[0] | b[1]) != 0u));
+        w_bad_mask |= bad << (in * 8u + g);
+        mma::mma_mx8(acc[in], a, b, sa, sb);
+    }
+}
+
+TESSERA_FN float gd_warp_sum(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
 }
 
 // Matches parent lane_norm / pair_rms_concat warp count.
@@ -238,11 +206,7 @@ TESSERA_FN float gd_parent_rms_inv(
             float4 v = *reinterpret_cast<const float4*>(xp + col);
             sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
         }
-        sq += __shfl_xor_sync(0xffffffffu, sq, 16);
-        sq += __shfl_xor_sync(0xffffffffu, sq, 8);
-        sq += __shfl_xor_sync(0xffffffffu, sq, 4);
-        sq += __shfl_xor_sync(0xffffffffu, sq, 2);
-        sq += __shfl_xor_sync(0xffffffffu, sq, 1);
+        sq = gd_warp_sum(sq);
         total += sq;
     }
     return rsqrtf(total / float(width) + eps);
@@ -379,6 +343,25 @@ TESSERA_FN GdPlan gd_make_plan(
     return p;
 }
 
+// Counts finished parts. The last block writes the output.
+#define GD_FINISH()                                                                               \
+    prim::block_sync();                                                                           \
+    __threadfence();                                                                              \
+    u32 tile_id = blockIdx.y * p.n_tiles + p.tile_x;                                              \
+    if (tid == 0u) {                                                                              \
+        u32 done = prim::fetch_add_gpu(cnt + tile_id, 1u) + 1u;                                   \
+        sm.is_last = (done == p.total_z) ? 1u : 0u;                                               \
+        if (sm.is_last) prim::store_relaxed_gpu(cnt + tile_id, 0u);                               \
+    }                                                                                             \
+    prim::block_sync();                                                                           \
+    if (!sm.is_last) return;                                                                      \
+                                                                                                  \
+    gd_epilogue<BM, BN>(                                                                          \
+        sm.inv_h, sm.inv_m, sm.row_bad,                                                           \
+        h, msg, w, out, part_out, part_sq,                                                        \
+        eps_a, eps_b, m, n, w_a, w_b, stride_a, off_a, stride_b, off_b,                           \
+        sk_h, p.total_z, p.tile_x, p.r0, p.n0, p.row_bytes, tid, warp, lane)
+
 // Exact F32-activation small-row split-K path (BM=4, BN=16).
 TESSERA_FN void gd_run_splitk_f32(
     const float* h, const float* msg, const u8* w, float* out,
@@ -416,7 +399,7 @@ TESSERA_FN void gd_run_splitk_f32(
             float4 v = *reinterpret_cast<const float4*>(xp);
             *reinterpret_cast<float4*>(&sm.sx[warp][lane << 2u]) = v;
             float sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-            float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            float am = prim::max4_abs(v);
             row_am = fmaxf(row_am, am);
             if (!isfinite(sq)) row_nonfin = 1u;
             reg_sq += sq;
@@ -455,11 +438,7 @@ TESSERA_FN void gd_run_splitk_f32(
         prim::block_sync();
     }
 
-    reg_sq += __shfl_xor_sync(0xffffffffu, reg_sq, 16);
-    reg_sq += __shfl_xor_sync(0xffffffffu, reg_sq, 8);
-    reg_sq += __shfl_xor_sync(0xffffffffu, reg_sq, 4);
-    reg_sq += __shfl_xor_sync(0xffffffffu, reg_sq, 2);
-    reg_sq += __shfl_xor_sync(0xffffffffu, reg_sq, 1);
+    reg_sq = gd_warp_sum(reg_sq);
     row_am = fmaxf(row_am, __shfl_xor_sync(0xffffffffu, row_am, 16));
     row_am = fmaxf(row_am, __shfl_xor_sync(0xffffffffu, row_am, 8));
     row_am = fmaxf(row_am, __shfl_xor_sync(0xffffffffu, row_am, 4));
@@ -495,22 +474,7 @@ TESSERA_FN void gd_run_splitk_f32(
         }
     }
 
-    prim::block_sync();
-    __threadfence();
-    u32 tile_id = blockIdx.y * p.n_tiles + p.tile_x;
-    if (tid == 0u) {
-        u32 done = prim::fetch_add_gpu(cnt + tile_id, 1u) + 1u;
-        sm.is_last = (done == p.total_z) ? 1u : 0u;
-        if (sm.is_last) prim::store_relaxed_gpu(cnt + tile_id, 0u);
-    }
-    prim::block_sync();
-    if (!sm.is_last) return;
-
-    gd_epilogue<BM, BN>(
-        sm.inv_h, sm.inv_m, sm.row_bad,
-        h, msg, w, out, part_out, part_sq,
-        eps_a, eps_b, m, n, w_a, w_b, stride_a, off_a, stride_b, off_b,
-        sk_h, p.total_z, p.tile_x, p.r0, p.n0, p.row_bytes, tid, warp, lane);
+    GD_FINISH();
 }
 
 template <u32 BM, u32 BN>
@@ -644,23 +608,10 @@ TESSERA_FN void gd_run_splitk(
         }
     }
 
-    prim::block_sync();
-    __threadfence();
-    u32 tile_id = blockIdx.y * p.n_tiles + p.tile_x;
-    if (tid == 0u) {
-        u32 done = prim::fetch_add_gpu(cnt + tile_id, 1u) + 1u;
-        sm.is_last = (done == p.total_z) ? 1u : 0u;
-        if (sm.is_last) prim::store_relaxed_gpu(cnt + tile_id, 0u);
-    }
-    prim::block_sync();
-    if (!sm.is_last) return;
-
-    gd_epilogue<BM, BN>(
-        sm.inv_h, sm.inv_m, sm.row_bad,
-        h, msg, w, out, part_out, part_sq,
-        eps_a, eps_b, m, n, w_a, w_b, stride_a, off_a, stride_b, off_b,
-        sk_h, p.total_z, p.tile_x, p.r0, p.n0, p.row_bytes, tid, warp, lane);
+    GD_FINISH();
 }
+
+#undef GD_FINISH
 #endif
 
 } // namespace

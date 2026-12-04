@@ -6,13 +6,6 @@
 
 using namespace tessera;
 
-#ifndef HCM_THREADS
-#define HCM_THREADS 256
-#endif
-#ifndef HCM_GROUPS
-#define HCM_GROUPS 2
-#endif
-
 #if defined(TESSERA_CUDA)
 
 namespace {
@@ -684,69 +677,31 @@ TESSERA_FN void hc_up_mix_dec_body(
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void cuda_hc_down_inject_bf16(
-    const void* __restrict__ x,
-    const u16* __restrict__ w_down,
-    const u16* __restrict__ w_inj,
-    void* __restrict__ inj_out,
-    void* __restrict__ down_out,
-    u32 m,
-    u32 k,
-    u32 n_dn,
-    u32 n_inj,
-    float s1_dn,
-    float s1_inj,
-    float s2_inj,
-    u32 flags) {
-    hc_down_inj_body<true>(
-        x, w_down, w_inj, inj_out, down_out, m, k, n_dn, n_inj, s1_dn, s1_inj, s2_inj, flags);
-}
+#define HC_DOWN_INJ_DEF(NAME, DB)                                                                 \
+    extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void NAME(                   \
+        const void* __restrict__ x, const u16* __restrict__ w_down,                               \
+        const u16* __restrict__ w_inj, void* __restrict__ inj_out, void* __restrict__ down_out,   \
+        u32 m, u32 k, u32 n_dn, u32 n_inj, float s1_dn, float s1_inj, float s2_inj, u32 flags) {  \
+        hc_down_inj_body<DB>(                                                                     \
+            x, w_down, w_inj, inj_out, down_out, m, k, n_dn, n_inj, s1_dn, s1_inj, s2_inj,        \
+            flags);                                                                               \
+    }
 
-extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void cuda_hc_down_inject_f32(
-    const void* __restrict__ x,
-    const u16* __restrict__ w_down,
-    const u16* __restrict__ w_inj,
-    void* __restrict__ inj_out,
-    void* __restrict__ down_out,
-    u32 m,
-    u32 k,
-    u32 n_dn,
-    u32 n_inj,
-    float s1_dn,
-    float s1_inj,
-    float s2_inj,
-    u32 flags) {
-    hc_down_inj_body<false>(
-        x, w_down, w_inj, inj_out, down_out, m, k, n_dn, n_inj, s1_dn, s1_inj, s2_inj, flags);
-}
+#define HC_UP_DEF(NAME, DB)                                                                       \
+    extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void NAME(                   \
+        const void* __restrict__ down_p, const u16* __restrict__ w_up,                            \
+        const void* __restrict__ hn_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k,        \
+        u32 flags) {                                                                              \
+        __shared__ hum_smem sm;                                                                   \
+        hc_up_mix_body<DB>(                                                                       \
+            down_p, w_up, hn_p, out_p, m, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u,      \
+            sm);                                                                                  \
+    }
 
-extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void cuda_hc_up_mix_f32(
-    const void* __restrict__ down_p,
-    const u16* __restrict__ w_up,
-    const void* __restrict__ hn_p,
-    void* __restrict__ out_p,
-    u32 m,
-    u32 hidden,
-    u32 k,
-    u32 flags) {
-    __shared__ hum_smem sm;
-    hc_up_mix_body<false>(
-        down_p, w_up, hn_p, out_p, m, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u, sm);
-}
-
-extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void cuda_hc_up_mix_bf16(
-    const void* __restrict__ down_p,
-    const u16* __restrict__ w_up,
-    const void* __restrict__ hn_p,
-    void* __restrict__ out_p,
-    u32 m,
-    u32 hidden,
-    u32 k,
-    u32 flags) {
-    __shared__ hum_smem sm;
-    hc_up_mix_body<true>(
-        down_p, w_up, hn_p, out_p, m, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u, sm);
-}
+HC_DOWN_INJ_DEF(cuda_hc_down_inject_bf16, true)
+HC_DOWN_INJ_DEF(cuda_hc_down_inject_f32, false)
+HC_UP_DEF(cuda_hc_up_mix_f32, false)
+HC_UP_DEF(cuda_hc_up_mix_bf16, true)
 
 #define HC_UP_DEC_M1_DEF(NAME, DB)                                                                \
     extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void NAME(                   \
@@ -773,6 +728,8 @@ HC_UP_DEC_M1_DEF(cuda_hc_up_mix_dec_bf16_m1, true)
 HC_UP_DEC_DEF(cuda_hc_up_mix_dec_bf16_m8, true, 8u)
 HC_UP_DEC_DEF(cuda_hc_up_mix_dec_bf16_m16, true, 16u)
 
+#undef HC_DOWN_INJ_DEF
+#undef HC_UP_DEF
 #undef HC_UP_DEC_M1_DEF
 #undef HC_UP_DEC_DEF
 

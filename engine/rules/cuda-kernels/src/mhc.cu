@@ -40,10 +40,8 @@ TESSERA_FN float4 mhc_load4(const void* p, u64 idx, u32 is_bf16) {
 
 TESSERA_FN void mhc_store4(void* p, u64 idx, float4 v, u32 is_bf16) {
     if (is_bf16 != 0u) {
-        u32 lo, hi;
-        asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(lo) : "f"(v.x), "f"(v.y));
-        asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(hi) : "f"(v.z), "f"(v.w));
-        *reinterpret_cast<uint2*>(static_cast<u16*>(p) + idx) = make_uint2(lo, hi);
+        *reinterpret_cast<uint2*>(static_cast<u16*>(p) + idx) =
+            make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
     } else {
         *reinterpret_cast<float4*>(static_cast<float*>(p) + idx) = v;
     }
