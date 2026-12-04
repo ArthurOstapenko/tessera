@@ -154,7 +154,14 @@ template <u32 NT> static __device__ __forceinline__ void r2p_cp_btab(
     constexpr u32 PAD = (NT == 16u) ? 4u : 2u;
     u32 n_v4 = active_ti * (R2_PF_TILE >> 2u);
     u32 tot_v4 = ((active_ti + PAD - 1u) & ~(PAD - 1u)) * (R2_PF_TILE >> 2u);
-    for (u32 i = tid; i < tot_v4; i += 256u) { matmul::cp16(dst + (i << 2u), src + (i << 2u), i < n_v4); }
+    for (u32 i = tid; i < tot_v4; i += 256u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        u32 sm = static_cast<u32>(__cvta_generic_to_shared(dst + (i << 2u))), sz = (i < n_v4) ? 16u : 0u;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sm), "l"(src + (i << 2u)), "r"(sz));
+#else
+        matmul::cp16(dst + (i << 2u), src + (i << 2u), i < n_v4);
+#endif
+    }
     matmul::cp_commit();
 }
 template <u32 K2, u32 BOOK, u32 NT> static __device__ __forceinline__ void r2p_run_mma(
