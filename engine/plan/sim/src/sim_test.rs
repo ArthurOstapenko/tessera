@@ -147,7 +147,7 @@ fn known_chips_stream() {
     let wide = gpu.estimate(&stream(512e6, 188 * 1536));
     assert_eq!(wide.limit, Limit::Read);
     assert!(wide.seconds < gb10().estimate(&stream(512e6, 48 * 1536)).seconds);
-    let rocm = generic("rocm", "gfx11_5", "rocm Test", 40, 2.56e11, 64 * 1024).unwrap();
+    let rocm = generic("rocm", "gfx1151", "rocm Test", 40, 2.56e11, 64 * 1024).unwrap();
     let rocm_empty = rocm.estimate(&Load {
         threads: 1,
         ..Load::default()

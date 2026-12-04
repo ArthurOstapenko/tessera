@@ -5,7 +5,7 @@ use minijinja::value::{Kwargs, Serde};
 use minijinja::{Environment, ErrorKind, Value};
 use minijinja_contrib::pycompat::unknown_method_callback;
 use serde::{Deserialize, Serialize};
-use serde_json::ser::Formatter;
+use serde_json::ser::{CompactFormatter, Formatter};
 use std::borrow::Cow;
 use std::error::Error;
 use std::io;
@@ -271,6 +271,13 @@ impl Formatter for JsonFmt<'_> {
     fn end_object_value<W: ?Sized + io::Write>(&mut self, _w: &mut W) -> io::Result<()> {
         self.has_value = true;
         Ok(())
+    }
+
+    fn write_f64<W: ?Sized + io::Write>(&mut self, w: &mut W, value: f64) -> io::Result<()> {
+        let mut text = Vec::new();
+        CompactFormatter.write_f64(&mut text, value)?;
+        let text = String::from_utf8(text).expect("JSON numbers are ASCII");
+        w.write_all(crate::pyfloat::repr(&text).as_bytes())
     }
 }
 

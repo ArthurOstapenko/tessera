@@ -244,7 +244,7 @@ fn rocm_bf16_wmma_parity() {
 
 pub(crate) fn rdna4_platform() -> Platform {
     let mut p = rdna3_platform();
-    p.arch = "gfx12_0".into();
+    p.arch = "gfx1201".into();
     p.name = "AMD Radeon AI PRO R9700".into();
     p.units = 64;
     p.bandwidth = 644.1e9;

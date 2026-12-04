@@ -5,6 +5,7 @@ pub mod hip;
 
 pub use crate::launch::{KernelArgs, launch_1d};
 pub use context::{Context, ContextConfig, lanes_checked};
+pub use hip::parse_arch;
 
 crate::device::backend_api!(Context);
 

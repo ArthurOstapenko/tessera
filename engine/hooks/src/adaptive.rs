@@ -1,10 +1,9 @@
 //! Online EKF step-cost model and batch adaptive draft allocator.
 
 use crate::row_bucket;
+use crate::spec_len::MAX_K;
 use std::collections::HashMap;
 
-/// Maximum draft tokens tracked per speculative round.
-const MAX_K: usize = 15;
 const ALPHA: f64 = 0.25;
 const GLOBAL_ALPHA: f64 = 0.05;
 const GLOBAL_DRIFT: f64 = 0.01;

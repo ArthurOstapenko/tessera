@@ -5,8 +5,6 @@ use tessera_engine_comm::{Reader, Writer};
 
 mod length;
 
-pub use tessera_engine_hooks::adaptive::ModeTokens;
-
 /// Speculative decoding telemetry for one generation call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpecStats {
@@ -37,10 +35,10 @@ impl SpecStats {
 }
 
 /// Maximum draft tokens tracked per speculative round.
-pub const MAX_K: usize = 15;
+pub(crate) const MAX_K: usize = 15;
 
 /// Number of confidence buckets for optional draft log-probabilities.
-pub const BUCKETS: usize = 8;
+const BUCKETS: usize = 8;
 
 const EDGES: [f64; BUCKETS - 1] = [0.2, 0.4, 0.6, 0.75, 0.88, 0.95, 0.99];
 
@@ -243,7 +241,8 @@ impl SpecLen {
     }
 
     /// MTP drafts to chain from `avail`.
-    pub(crate) fn chain(&self, avail: usize) -> usize {
+    #[doc(hidden)]
+    pub fn chain(&self, avail: usize) -> usize {
         LENGTHS[self.length].chain(self, avail)
     }
 
@@ -368,7 +367,8 @@ impl SpecLen {
     }
 
     /// Encodes static policy settings for rank broadcast.
-    pub(crate) fn encode(&self, w: &mut Writer) {
+    #[doc(hidden)]
+    pub fn encode(&self, w: &mut Writer) {
         let levels: Vec<u32> = self.levels.iter().map(|&k| k as u32).collect();
         w.u32(self.length as u32)
             .u32(self.max_k as u32)
@@ -385,7 +385,8 @@ impl SpecLen {
     }
 
     /// Decodes static policy settings sent by rank 0.
-    pub(crate) fn decode(r: &mut Reader) -> Option<Self> {
+    #[doc(hidden)]
+    pub fn decode(r: &mut Reader) -> Option<Self> {
         let length = r.u32()? as usize;
         LENGTHS.get(length)?;
         let max_k = r.u32()? as usize;

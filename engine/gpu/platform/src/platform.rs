@@ -61,7 +61,7 @@ pub fn backend_of(row: &Row) -> &str {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LowerPlatform {
     pub backend: String,
-    /// The driver's architecture name: sm_121, gfx11_5, apple9.
+    /// The driver's architecture name: sm_121, gfx1151, apple9.
     pub arch: String,
     pub name: String,
     pub limits: Limits,
@@ -144,7 +144,7 @@ impl From<&Platform> for LowerPlatform {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Platform {
     pub backend: String,
-    /// The driver's architecture name: sm_121, gfx11_5, apple9.
+    /// The driver's architecture name: sm_121, gfx1151, apple9.
     pub arch: String,
     pub name: String,
     pub driver: String,

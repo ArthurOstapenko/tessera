@@ -17,9 +17,10 @@ pub use crate::api::ContextConfig;
 /// A HIP device plus a cache of loaded modules.
 pub type Context = api::Context<Runtime>;
 
-/// The architecture, and the platform once the device is open.
+/// The architecture, target ID, and platform once open.
 pub struct Own {
     arch: String,
+    target: String,
     platform: OnceLock<Platform>,
     e4m3: E4m3Cache,
 }
@@ -48,8 +49,10 @@ impl Context {
 
         let major = device_attr(runtime, device, hip::ATTR_COMPUTE_CAPABILITY_MAJOR)?;
         let minor = device_attr(runtime, device, hip::ATTR_COMPUTE_CAPABILITY_MINOR)?;
+        let (arch, target) = runtime.device_arch(device, major, minor)?;
         let own = Own {
-            arch: format!("gfx{major}_{minor}"),
+            arch,
+            target,
             platform: OnceLock::new(),
             e4m3: E4m3Cache::default(),
         };
@@ -73,9 +76,14 @@ impl Context {
         device_attr(self.runtime(), self.device(), which)
     }
 
-    /// Target architecture string, read from device attributes at open.
+    /// Base GCN architecture name, read from `gcnArchName` at open.
     fn arch(&self) -> String {
         self.own().arch.clone()
+    }
+
+    /// Full GCN target ID, including target features when present.
+    fn target(&self) -> &str {
+        &self.own().target
     }
 
     /// The device as asked, with its row.
@@ -389,7 +397,7 @@ fn with_key<T>(
     flags: &[&str],
     then: impl FnOnce(cache::CacheKey<'_>, &str) -> T,
 ) -> T {
-    let arch = ctx.arch();
+    let arch = ctx.target();
     let compiler = hip::HIPRTC.version_tag();
     let unit = match name.is_empty() {
         true => "kernel.hip".into(),
@@ -403,7 +411,7 @@ fn with_key<T>(
     let key = cache::CacheKey {
         backend: "rocm",
         compiler: &compiler,
-        arch: &arch,
+        arch,
         unit: &unit,
         base: &opts,
         source,

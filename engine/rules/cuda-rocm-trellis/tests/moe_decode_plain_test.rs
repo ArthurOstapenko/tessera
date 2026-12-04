@@ -1,21 +1,21 @@
 //! Tests for non-gated ReLU^2 decode trellis MoE.
 
+mod common;
+
+use common::{fill_f32, gpu_platform, live_cuda, pack_form};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Graph, NodeId, Op, PathSeg, Row, Select, Stage, TensorType,
+    Act, DType, DimExpr, Graph, NodeId, Op, PathSeg, Row, Select, Stage, TensorType,
 };
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Compute, Device, Limits, Pins, Platform, Weight, lower};
-use tessera_mem::trellis;
+use tessera_lower::{Compute, Device, Pins, Weight, lower};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
-use tessera_testkit::graphs::{linear, picked_trellis, push_node};
+use tessera_testkit::graphs::{picked_trellis, push_node};
 use tessera_testkit::{Noise, cosine_f32};
 
 fn append_turned_down(g: &mut Graph, inner: NodeId, ids: NodeId, dims: [u64; 4]) -> NodeId {
@@ -137,16 +137,8 @@ fn plain_relu2_decode_selection() {
         .pin("sv", named("f32").unwrap())
         .pin("su_d", named("f32").unwrap())
         .pin("sv_d", named("f32").unwrap());
-    let mut plat = Platform::host(Limits {
-        group_bytes: 48 * 1024,
-        dynamic_group_bytes: 99 * 1024,
-        ..Limits::assumed()
-    });
-    plat.backend = "cuda".into();
-    plat.arch = "sm_120".into();
-    plat.name = "NVIDIA sm_120".into();
-    plat.units = 188;
-    plat.bandwidth = 1792e9;
+    let ids = ["cuda", "sm_120", "NVIDIA sm_120"];
+    let plat = gpu_platform(ids, 188, 1792e9, [48 * 1024, 99 * 1024], false);
     let dev = Device::default()
         .on(plat)
         .with_compute(Compute::Bf16)
@@ -163,34 +155,19 @@ fn plain_relu2_decode_selection() {
     }
 }
 
-fn pack_k2_mul1(experts: usize, in_dim: usize, out_dim: usize, rng: &mut Noise) -> Vec<u8> {
-    let nbytes = experts * out_dim * in_dim * 2 / 8;
-    let raw: Vec<u8> = (0..nbytes).map(|_| (rng.word() & 0xFF) as u8).collect();
-    trellis::packed(in_dim, out_dim, 1, &raw)
-}
-
 #[test]
 fn plain_relu2_decode_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some((settings, plat)) = live_cuda() else {
         return;
     };
-    let probe = linear(&[Dim::bounded(Rows, 64)], 64, 64);
-    let probe_plan = lower(&probe, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
-    let plat = open(probe_plan, &settings).unwrap().platform();
     let (experts, top_k, hidden, ffn) = (8usize, 4usize, 512usize, 256usize);
     let g = plain_relu2_graph([experts as u64, top_k as u64, hidden as u64, ffn as u64]);
     let form = named("trellis_k2_mul1").unwrap();
     let f32_f = named("f32").unwrap();
     let mut rng = Noise(1337);
-    let rand_t = |shape: Vec<usize>, r: &mut Noise| {
-        let n: usize = shape.iter().product();
-        Tensor::f32(shape, (0..n).map(|_| r.draw() * 0.4).collect())
-    };
-    let packed_up = pack_k2_mul1(experts, hidden, ffn, &mut rng);
-    let packed_dn = pack_k2_mul1(experts, ffn, hidden, &mut rng);
+    let rand_t = |shape: Vec<usize>, r: &mut Noise| fill_f32(shape, 0.4, r);
+    let packed_up = pack_form([experts, hidden, ffn], "trellis_k2_mul1", None, 1, &mut rng);
+    let packed_dn = pack_form([experts, ffn, hidden], "trellis_k2_mul1", None, 1, &mut rng);
     let su = rand_t(vec![experts, hidden], &mut rng);
     let sv = rand_t(vec![experts, ffn], &mut rng);
     let sg_in = rand_t(vec![hidden], &mut rng);

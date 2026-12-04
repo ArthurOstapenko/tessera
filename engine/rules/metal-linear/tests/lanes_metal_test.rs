@@ -165,7 +165,7 @@ fn metal_picks_lanes_metal() {
         }
     }
     assert!(missed.is_empty(), "missed: {missed:?}");
-    for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx11_5")] {
+    for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
         let other = Device::guess(&host())
             .on(Platform {
                 backend: backend.into(),
