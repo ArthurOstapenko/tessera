@@ -266,6 +266,9 @@ pub(crate) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
         }
         recipe.pins.spots.extend(over.spots);
     }
+    if let Some(form) = options.lower_kept {
+        recipe.pins = recipe.pins.kept(form);
+    }
     recipe.pins = kv_pin(options, recipe.pins);
     if let Some(tokens) = options.kv_cache_tokens {
         recipe.share_kept(tokens);

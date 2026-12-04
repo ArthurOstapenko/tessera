@@ -94,6 +94,9 @@ pub struct Recipe {
     /// The directory the recipe was read from.
     #[serde(skip)]
     pub dir: PathBuf,
+    /// Whether `[lower.pins]` names `kept`.
+    #[serde(skip)]
+    names_kept: bool,
 }
 
 impl Recipe {
@@ -112,9 +115,19 @@ impl Recipe {
 
     /// `text` as the recipe file at `path`.
     pub fn parse(text: &str, path: &Path) -> Result<Self, Error> {
-        let mut recipe: Recipe = toml::from_str(text).map_err(|e| Error::Toml(path.into(), e))?;
+        let bad = |e| Error::Toml(path.into(), e);
+        let mut recipe: Recipe = toml::from_str(text).map_err(bad)?;
+        let table: toml::Table = toml::from_str(text).map_err(bad)?;
+        let pins = table.get("lower").and_then(|l| l.get("pins"));
+        recipe.names_kept = pins.is_some_and(|p| p.get("kept").is_some());
         recipe.dir = path.parent().unwrap_or(path).to_path_buf();
         Ok(recipe)
+    }
+
+    /// The kept (KV cache) form the recipe names.
+    pub fn kept(&self) -> Option<&'static dyn tessera_engine::form::Load> {
+        let lower = self.lower.as_ref().filter(|_| self.names_kept)?;
+        Some(lower.pins.kept)
     }
 
     /// The weight-name rules file, if the recipe has one.

@@ -63,6 +63,10 @@ fn flags_pick_entries() {
     let from_recipe = lowering(&o, Some(base));
     assert_eq!(from_recipe.pins.kept.name(), "bf16");
     assert_eq!(from_recipe.pins.named.len(), 1);
+    o.lower = Some(Recipe::default());
+    o.lower_kept = Some(F32_FORM);
+    let pinned = lowering(&o, Some(Pins::all(BF16_FORM).kept(BF16_FORM)));
+    assert_eq!(pinned.pins.kept.name(), "f32");
     assert!(o.flag("--task", "paint".into()).is_none());
     assert!(matches!(pick(&o).map(|e| &e.pick), Ok(Pick::Plain)));
     o.flag("--draft", "d".into()).unwrap();

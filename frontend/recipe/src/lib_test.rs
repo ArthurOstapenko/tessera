@@ -72,6 +72,17 @@ fn reads_a_recipe() {
     assert!(toml::from_str::<Recipe>("name = \"x\"\nranks = 4\n[weights]").is_err());
 }
 
+/// A named F32 kept form differs from an unset one.
+#[test]
+fn names_kept_f32() {
+    let path = Path::new("/r/recipe.toml");
+    let base = "name = \"x\"\n[weights]\npath = \"w\"\n[lower.pins]\n";
+    let unset = Recipe::parse(base, path).unwrap();
+    assert!(unset.kept().is_none());
+    let named = Recipe::parse(&format!("{base}kept = \"f32\"\n"), path).unwrap();
+    assert_eq!(named.kept().map(|f| f.name()), Some("f32"));
+}
+
 /// tessera-small's `model_config.json`.
 const SMALL: &str = r#"{"vocab_size": 512, "grid_size": 16, "dim": 512, "n_heads": 8,
   "depth_in": 2, "depth_core": 8, "depth_out": 2, "patch": 2, "mlp_ratio": 3.0,

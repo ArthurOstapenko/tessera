@@ -90,6 +90,8 @@ pub struct Options {
     pub module: Option<Arc<Module>>,
     /// Lowering choices. Empty pins take the model's own.
     pub lower: Option<Recipe>,
+    /// The kept form `lower` names. `None` takes the model's own.
+    pub lower_kept: Option<&'static dyn tessera_engine::form::Load>,
     /// Weight-name rules, ahead of `TESSERA_NAMES`.
     pub names: Option<PathBuf>,
     /// This rank and its peers. Empty serves alone.
@@ -144,6 +146,7 @@ impl Default for Options {
             cors_origin: None,
             module: None,
             lower: None,
+            lower_kept: None,
             names: None,
             ranks: Default::default(),
             config: Overrides::default(),
