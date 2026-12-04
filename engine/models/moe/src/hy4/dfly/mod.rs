@@ -18,6 +18,8 @@ const LATENT: DimName = DimName::named("Latent");
 const HC_FFN: DimName = DimName::named("HcFfn");
 const BLOCK: DimName = DimName::named("Block");
 const CTX_KV: DimName = DimName::named("CtxKv");
+const KFLY_HID_FFN: DimName = DimName::named("KflyHidFfn");
+const KFLY_KV_FFN: DimName = DimName::named("KflyKvFfn");
 
 /// Built-in Hy4-flash DFly2 drafter geometry.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +44,10 @@ pub struct DflyConfig {
     pub max_context: u64,
     /// DFly2 KV ring window (`0` = causal).
     pub window: u64,
+    /// Optional KFly nonlinear hidden adapter width (`0` = disabled).
+    pub kfly_hid_ffn: u64,
+    /// Optional KFly nonlinear KV adapter width (`0` = disabled).
+    pub kfly_kv_ffn: u64,
 }
 
 impl DflyConfig {
@@ -79,6 +85,8 @@ impl DflyConfig {
             slots: target.stack.max_seqs,
             max_context: target.stack.max_context,
             window,
+            kfly_hid_ffn: 0,
+            kfly_kv_ffn: 0,
         })
     }
 
@@ -104,6 +112,8 @@ impl DflyConfig {
             slots: 2,
             max_context: 32,
             window: 2048,
+            kfly_hid_ffn: 0,
+            kfly_kv_ffn: 0,
         }
     }
 
@@ -145,6 +155,12 @@ impl DflyConfig {
             Dim::bounded(Rows, self.max_context),
             Dim::bounded(Picks, self.slots.max(1)),
         ]);
+        if self.kfly_hid_ffn > 0 {
+            dims.push(Dim::fixed(KFLY_HID_FFN, self.kfly_hid_ffn));
+        }
+        if self.kfly_kv_ffn > 0 {
+            dims.push(Dim::fixed(KFLY_KV_FFN, self.kfly_kv_ffn));
+        }
         dims
     }
 }
@@ -166,6 +182,54 @@ impl Weights for DflyLayer {
     }
 }
 
+struct KflyKvAdapter {
+    norm: Norm,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
+}
+
+impl Weights for KflyKvAdapter {
+    fn declare(m: &Model, p: &mut Vec<PathSeg>, _: &[DimExpr]) -> Self {
+        let lat: DimExpr = LATENT.into();
+        let ffn: DimExpr = KFLY_KV_FFN.into();
+        Self {
+            norm: part(m, p, "norm", std::slice::from_ref(&lat)),
+            gate: part(m, p, "gate", &[lat.clone(), ffn.clone()]),
+            up: part(m, p, "up", &[lat.clone(), ffn.clone()]),
+            down: part(m, p, "down", &[ffn, lat]),
+        }
+    }
+}
+
+struct KflyAdapter {
+    hid_norm: Norm,
+    hid_gate: Linear,
+    hid_up: Linear,
+    hid_down: Linear,
+    kv: Vec<KflyKvAdapter>,
+}
+
+impl KflyAdapter {
+    fn declare(m: &Model) -> Self {
+        let mut p = vec![PathSeg::Field("kfly_ad".into())];
+        let hid: DimExpr = Hidden.into();
+        let hffn: DimExpr = KFLY_HID_FFN.into();
+        let hid_norm = part(m, &mut p, "hid_norm", std::slice::from_ref(&hid));
+        let hid_gate = part(m, &mut p, "hid_gate", &[hid.clone(), hffn.clone()]);
+        let hid_up = part(m, &mut p, "hid_up", &[hid.clone(), hffn.clone()]);
+        let hid_down = part(m, &mut p, "hid_down", &[hffn, hid]);
+        let kv = each(m, "kfly_ad_kv", Layers, |_| Vec::new());
+        Self {
+            hid_norm,
+            hid_gate,
+            hid_up,
+            hid_down,
+            kv,
+        }
+    }
+}
+
 struct DflyWeights {
     embed: Embed,
     mtp_enorm: Norm,
@@ -180,10 +244,11 @@ struct DflyWeights {
     hc_up: Linear,
     hc_down: Linear,
     head: Linear,
+    kfly_ad: Option<KflyAdapter>,
 }
 
 impl DflyWeights {
-    fn declare(m: &Model) -> Self {
+    fn declare(m: &Model, has_kfly_ad: bool) -> Self {
         let mut p = Vec::new();
         let [hid, hid2, hc] = [Hidden.into(), Hidden * 2u64, HC_FFN.into()];
         let norm = |p: &mut Vec<PathSeg>, n| part(m, p, n, std::slice::from_ref(&hid));
@@ -201,6 +266,7 @@ impl DflyWeights {
             hc_up: part(m, &mut p, "hc_up", &[hid2, hc.clone()]),
             hc_down: part(m, &mut p, "hc_down", &[hc, hid.clone()]),
             head: part(m, &mut p, "head", &[hid, Vocab.into()]),
+            kfly_ad: has_kfly_ad.then(|| KflyAdapter::declare(m)),
         }
     }
 }
@@ -208,7 +274,8 @@ impl DflyWeights {
 /// Builds the DFly2 commit-and-draft step graph producing `draft_k` tokens.
 pub fn stepper(c: &DflyConfig) -> Graph {
     let m = Model::new(c.dims());
-    let w = DflyWeights::declare(&m);
+    let has_kfly_ad = c.kfly_hid_ffn > 0 && c.kfly_kv_ffn > 0;
+    let w = DflyWeights::declare(&m, has_kfly_ad);
     let queries: DimExpr = DimExpr::Dim(Picks) * DimExpr::Dim(BLOCK);
     let kv_rows: DimExpr = DimExpr::Dim(Rows) + queries.clone();
     let p = |role, s: Vec<DimExpr>, dt| Port {
@@ -255,6 +322,16 @@ pub fn stepper(c: &DflyConfig) -> Graph {
     let [h_draft, e0_emb] = m.composite(Composite::Model, || {
         let emb = m.embed(&block_tokens, &w.embed);
         let e0_raw = emb.reshape(pbh()).slice(1, 0u64, 1u64).reshape(ph());
+        let target_hid = if let Some(ad) = &w.kfly_ad {
+            let xn = target_hid.clone().rms_norm(&ad.hid_norm, c.eps);
+            let g = xn
+                .matmul(&ad.hid_gate)
+                .act(Act::Silu)
+                .mul(&target_hid.matmul(&ad.hid_up));
+            target_hid.add(&g.matmul(&ad.hid_down))
+        } else {
+            target_hid
+        };
         let fused0 = e0_raw
             .clone()
             .rms_norm(&w.mtp_enorm, c.eps)
@@ -281,7 +358,17 @@ pub fn stepper(c: &DflyConfig) -> Graph {
                 let (la, pe) = (kv.slice(1, 0u64, LATENT), kv.slice(1, LATENT, ROPE));
                 let latent = la.rms_norm(&layer.attn.kv_norm, c.eps);
                 let k_pe = pe.rope(&rope_pos, c.rope_theta, Pairs::Adjacent);
-                let kv_hist = ctx_kv.slice(1, l as u64 * kv_dim, kv_dim);
+                let kv_hist_raw = ctx_kv.slice(1, l as u64 * kv_dim, kv_dim);
+                let kv_hist = if let Some(ad) = &w.kfly_ad {
+                    let ka = &ad.kv[l];
+                    let lat = kv_hist_raw.slice(1, 0u64, LATENT);
+                    let pe = kv_hist_raw.slice(1, LATENT, ROPE);
+                    let ln = lat.clone().rms_norm(&ka.norm, c.eps);
+                    let g = ln.matmul(&ka.gate).act(Act::Silu).mul(&lat.matmul(&ka.up));
+                    lat.add(&g.matmul(&ka.down)).concat(&pe)
+                } else {
+                    kv_hist_raw
+                };
                 let kv_both = join_rows(&kv_hist, &latent.concat(&k_pe)).reshape(vec![
                     DimExpr::Dim(Rows) + queries.clone(),
                     1u64.into(),

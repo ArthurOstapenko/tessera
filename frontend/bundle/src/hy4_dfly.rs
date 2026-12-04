@@ -122,6 +122,31 @@ pub fn rules(layers: u64) -> Vec<Rule> {
             r.push((format!("{p}.{dst}"), format!("{s}.{src}")));
         }
     }
+    r.push((
+        "kfly_ad.hid_norm".into(),
+        "model.dfly_layers.kfly_adapter.hid_norm".into(),
+    ));
+    r.push((
+        "kfly_ad.hid_gate".into(),
+        "model.dfly_layers.kfly_adapter.hid_gate".into(),
+    ));
+    r.push((
+        "kfly_ad.hid_up".into(),
+        "model.dfly_layers.kfly_adapter.hid_up".into(),
+    ));
+    r.push((
+        "kfly_ad.hid_down".into(),
+        "model.dfly_layers.kfly_adapter.hid_down".into(),
+    ));
+    for l in 0..layers {
+        let (p, s) = (
+            format!("kfly_ad_kv.{l}"),
+            format!("model.dfly_layers.kfly_adapter.kv.{l}"),
+        );
+        for name in ["norm", "gate", "up", "down"] {
+            r.push((format!("{p}.{name}"), format!("{s}.{name}")));
+        }
+    }
     r
 }
 
@@ -130,7 +155,7 @@ fn select_mxfp8(path: &[PathSeg]) -> bool {
     else {
         return false;
     };
-    if first == "embed" {
+    if first == "embed" || first == "kfly_ad" || first == "kfly_ad_kv" {
         return false;
     }
     matches!(
@@ -215,10 +240,18 @@ pub fn load(
 ) -> Result<Hy4Dfly> {
     let json = overrides.merged("config.json", &dir.join("config.json"))?;
     let target_cfg = parse_config(&json, [slots, context])?;
-    let dcfg = parse_keys(&json, |k| DflyConfig::read(k, &target_cfg, draft_k as u64))?
+    let mut dcfg = parse_keys(&json, |k| DflyConfig::read(k, &target_cfg, draft_k as u64))?
         .ok_or("checkpoint has no dfly_num_hidden_layers")?;
     let draft_offer =
         dfly_offer(dir, manifest).ok_or("missing model.dfly_layers.* weights in checkpoint")?;
+    for s in draft_offer.slices() {
+        if s.name == "model.dfly_layers.kfly_adapter.hid_gate.weight" && s.shape.len() == 2 {
+            dcfg.kfly_hid_ffn = s.shape[0] as u64;
+        }
+        if s.name == "model.dfly_layers.kfly_adapter.kv.0.gate.weight" && s.shape.len() == 2 {
+            dcfg.kfly_kv_ffn = s.shape[0] as u64;
+        }
+    }
     let target_offer = offer(dir, manifest)?;
     let tap_layers = dcfg.target_taps(target_cfg.stack.layers);
     let target = load_tapped(

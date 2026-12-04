@@ -62,6 +62,8 @@ fn dfly_pair_win(
         slots: 1,
         max_context,
         window,
+        kfly_hid_ffn: 0,
+        kfly_kv_ffn: 0,
     };
     let mut plain_cfg = cfg.clone();
     plain_cfg.stack.taps.clear();

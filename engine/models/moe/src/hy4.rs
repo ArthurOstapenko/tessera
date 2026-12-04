@@ -12,8 +12,10 @@ use tessera_models_core::shared::{
 pub mod dfly;
 mod engram;
 mod indexer;
+pub mod kfly;
 mod moe;
 pub mod vision;
+pub use kfly::{KflyMeldConfig, KflyMeldMode};
 pub use moe::{LatentExperts, PlainLatent, RotatedLatent};
 use serde_json::json;
 use std::marker::PhantomData;
@@ -109,6 +111,7 @@ pub struct Config {
     pub mrope_section: [u32; 3],
     pub multimodal: bool,
     pub tied: bool,
+    pub kfly_meld: Option<KflyMeldConfig>,
 }
 
 impl Config {
@@ -197,6 +200,7 @@ impl Config {
             mrope_section,
             multimodal: false,
             tied: k.read_or(&at, TIED, false),
+            kfly_meld: None,
         }
     }
 
@@ -240,6 +244,7 @@ impl Config {
             mrope_section: [12, 10, 10],
             multimodal: false,
             tied: false,
+            kfly_meld: None,
         }
     }
 
@@ -574,6 +579,7 @@ struct Hy4<E: LatentExperts> {
     hc_head: HyperWeights,
     norm: Norm,
     head: Option<Linear>,
+    kfly: Option<kfly::KflyMeldWeights>,
 }
 
 impl<E: LatentExperts> Hy4<E> {
@@ -615,6 +621,12 @@ impl<E: LatentExperts> Hy4<E> {
             hc_head: part(m, &mut p, "hc_head", &[HC * Hidden, HC.into(), 1u64.into()]),
             norm: part(m, &mut p, "norm", std::slice::from_ref(&hid)),
             head: (!c.tied).then(|| part(m, &mut p, "head", &[hid, Vocab.into()])),
+            kfly: c.kfly_meld.as_ref().map(|kc| {
+                p.push(PathSeg::Field("kfly".into()));
+                let kw = kfly::KflyMeldWeights::declare(m, &mut p, c, kc);
+                p.pop();
+                kw
+            }),
         }
     }
 }
@@ -663,9 +675,25 @@ fn run<E: LatentExperts>(
     let (mut di, mut si, mut mi) = (0usize, 0usize, 0usize);
     let mut tapped = Vec::new();
 
+    let mut kfly_hid_top1: Option<Tensor> = None;
     let body = || {
         for l in 0..c.stack.layers as usize {
             let want_kv = step.is_some_and(|st| st.taps.contains(&(c.stack.layers + 2 + l as u64)));
+            let want_router = step
+                .is_some_and(|st| st.taps.contains(&(2 * c.stack.layers + 2 + l as u64)))
+                && (l as u64) >= c.dense_layers;
+            let kfly_kv_ti = if step.is_some() && want_kv {
+                c.kfly_meld.as_ref().and_then(|kc| kc.kv_tap_index(l))
+            } else {
+                None
+            };
+            let kfly_need_hid_r1 = step.is_some()
+                && c.kfly_meld
+                    .as_ref()
+                    .is_some_and(|kc| kc.hid_router_layer() == l as u64)
+                && (l as u64) >= c.dense_layers;
+            let need_kfly_r1 = kfly_kv_ti.is_some() || kfly_need_hid_r1;
+            let want_layer_tap = want_kv || want_router;
             let mut layer_body = || {
                 let mut h = hyper.clone();
                 if let (Some(slot), Some(ple_t)) = (c.engram_slot(l), ple) {
@@ -733,29 +761,75 @@ fn run<E: LatentExperts>(
                 };
                 h = hc_post(&h, &a_out, &a_post, &lead, HC);
                 let [m_in, m_post] = hc_pre(&w.mlp_hc[l], &h, &lead, c);
-                let [m_out] = if (l as u64) < c.dense_layers {
+                let (m_out, router_tap, top1_u32) = if (l as u64) < c.dense_layers {
                     let d = &w.dense[l];
-                    m.composite(Composite::Mlp, || {
+                    let [mo] = m.composite(Composite::Mlp, || {
                         let normed = m_in.rms_norm(&d.post_attn_norm, c.eps);
                         [d.mlp.eval(&normed).rms_norm(&d.post_fc2_norm, c.eps)]
-                    })
+                    });
+                    (mo, None, None)
                 } else {
                     let moe = &w.moe[mi];
                     mi += 1;
-                    m.composite(Composite::Moe, || [moe.apply(m, c, &m_in, calib)])
+                    if need_kfly_r1 || want_router {
+                        let [mo, r_u32] = m.composite(Composite::Moe, || {
+                            let (mo, r_u32) = moe.apply_with_top1_u32(m, c, &m_in, calib);
+                            [mo, r_u32]
+                        });
+                        let rt = want_router.then(|| {
+                            r_u32
+                                .reshape(vec![Rows.into(), 1u64.into()])
+                                .cast(DType::F32)
+                        });
+                        (mo, rt, need_kfly_r1.then_some(r_u32))
+                    } else {
+                        let [mo] = m.composite(Composite::Moe, || [moe.apply(m, c, &m_in, calib)]);
+                        (mo, None, None)
+                    }
                 };
-                (hc_post(&h, &m_out, &m_post, &lead, HC), kv_tap)
+                let kv_tap = match (kv_tap, kfly_kv_ti, &top1_u32, &w.kfly, &c.kfly_meld) {
+                    (Some(kt), Some(ti), Some(r_u32), Some(kw), Some(kc)) => {
+                        Some(kw.apply_kv(m, c, kc.mode, &kt, r_u32, ti))
+                    }
+                    (kt, _, _, _, _) => kt,
+                };
+                let merged_tap = match (kv_tap, router_tap) {
+                    (Some(kt), Some(rt)) => Some(kt.concat(&rt)),
+                    (Some(kt), None) => Some(kt),
+                    (None, Some(rt)) => Some(rt),
+                    (None, None) => None,
+                };
+                (
+                    hc_post(&h, &m_out, &m_post, &lead, HC),
+                    merged_tap,
+                    top1_u32,
+                )
             };
-            let (next, kv_tap) = if want_kv {
-                let [nx, kt] = m.composite(Composite::Layer, || {
-                    let (nx, kt) = layer_body();
-                    [nx, kt.expect("layer kv tap")]
+            let (next, kv_tap, top1_out) = if want_layer_tap && kfly_need_hid_r1 {
+                let [nx, kt, r_u32] = m.composite(Composite::Layer, || {
+                    let (nx, kt, r_u32) = layer_body();
+                    [nx, kt.expect("layer tap"), r_u32.expect("kfly hid top1")]
                 });
-                (nx, Some(kt))
+                (nx, Some(kt), Some(r_u32))
+            } else if want_layer_tap {
+                let [nx, kt] = m.composite(Composite::Layer, || {
+                    let (nx, kt, _) = layer_body();
+                    [nx, kt.expect("layer tap")]
+                });
+                (nx, Some(kt), None)
+            } else if kfly_need_hid_r1 {
+                let [nx, r_u32] = m.composite(Composite::Layer, || {
+                    let (nx, _, r_u32) = layer_body();
+                    [nx, r_u32.expect("kfly hid top1")]
+                });
+                (nx, None, Some(r_u32))
             } else {
                 let [nx] = m.composite(Composite::Layer, || [layer_body().0]);
-                (nx, None)
+                (nx, None, None)
             };
+            if let Some(r_u32) = top1_out {
+                kfly_hid_top1 = Some(r_u32);
+            }
             if let Some(kt) = kv_tap {
                 tapped.push(kt);
             }
@@ -770,7 +844,11 @@ fn run<E: LatentExperts>(
         if let Some(st) = step
             && st.taps.contains(&(c.stack.layers + 1))
         {
-            tapped.push(hidden.clone());
+            let h_tap = match (&w.kfly, &c.kfly_meld, &kfly_hid_top1) {
+                (Some(kw), Some(kc), Some(r_u32)) => kw.apply_hid(m, c, kc.mode, &hidden, r_u32),
+                _ => hidden.clone(),
+            };
+            tapped.push(h_tap);
         }
         let logits = match &w.head {
             Some(head) => hidden.matmul(head),

@@ -15,6 +15,12 @@ use tessera_speculate::dfly_host::{
 };
 use tessera_speculate::{CostModel, DflyDrafter, SpecLen};
 
+crate::metric_registry!(DFLY_METRICS = "dfly");
+crate::metric!(DFLY_ROUNDS in DFLY_METRICS = Counter "tessera:dfly_rounds_total", "DFly2 verify rounds.");
+crate::metric!(DFLY_DRAFTED in DFLY_METRICS = Counter "tessera:dfly_drafted_total", "DFly2 draft tokens proposed.");
+crate::metric!(DFLY_ACCEPTED in DFLY_METRICS = Counter "tessera:dfly_accepted_total", "DFly2 draft tokens accepted.");
+crate::metric!(DFLY_EMITTED in DFLY_METRICS = Counter "tessera:dfly_emitted_total", "DFly2 tokens emitted (accepted + bonus).");
+
 fn mrope_delta(req: &Request) -> i32 {
     let p_len = req.tokens.len() as u32;
     req.visual
@@ -342,6 +348,10 @@ impl<'a> BatchDfly<'a> {
                 true,
                 None,
             );
+            DFLY_ROUNDS.add(1);
+            DFLY_DRAFTED.add(k as u64);
+            DFLY_ACCEPTED.add(accepted as u64);
+            DFLY_EMITTED.add((accepted + 1) as u64);
             if fin {
                 finished[i] = true;
                 continue;

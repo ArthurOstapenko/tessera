@@ -10,6 +10,10 @@ description = "Measures a recipe's model: batch speed, and parity with a referen
 name = "tessera-eval"
 path = "src/main.rs"
 
+[[bin]]
+name = "kfly-capture"
+path = "src/bin/kfly_capture.rs"
+
 [features]
 default = []
 cuda = ["tessera-engine/cuda"]
