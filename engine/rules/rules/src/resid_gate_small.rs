@@ -4,6 +4,7 @@ use crate::resid_gate::match_resid_gate;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key, sites,
 };
@@ -12,7 +13,7 @@ pub(crate) const RGN_LOCAL: &[(&str, &str)] = &[(
     "resid_gate_common.cuh",
     include_str!("resid_gate_common.cuh"),
 )];
-const SRC: &str = include_str!("resid_gate_small.cu");
+pub(crate) const SRC: &str = include_str!("resid_gate_small.cu");
 const THREADS: usize = 1024;
 const BLOCK_ELEMS: usize = THREADS * 8;
 const SMEM_BYTES: usize = 256;
@@ -34,6 +35,11 @@ tessera_device::device_module!(
     rgn_small_source,
     rgn_small_source_with = Cuda("resid_gate_small.kernel", SRC, RGN_LOCAL)
 );
+
+tessera_lower::knob_table! {
+    kernel "cuda_resid_gate_small" as ResidGateSmallTune;
+    max_rows = MAX_ROWS, knob 1..=64;
+}
 
 /// Matched fused RMSNorm and residual gate chain.
 pub(crate) struct Chain {
@@ -279,9 +285,9 @@ pub(crate) fn chain_name(
 }
 
 /// Returns whether `(rows, width)` fits the single-CTA kernel.
-pub(crate) fn check_bounds(rows: usize, width: usize) -> bool {
+pub(crate) fn check_bounds(rows: usize, width: usize, max_rows: usize) -> bool {
     rows > 0
-        && rows <= MAX_ROWS
+        && rows <= max_rows
         && (MIN_WIDTH..=MAX_WIDTH).contains(&width)
         && width.is_multiple_of(8)
         && rows
@@ -599,7 +605,8 @@ pub(crate) fn pack_flags(c: &Chain, forms: [&'static dyn Stored; 9]) -> Option<u
     Some(flags)
 }
 
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+/// Matches a valid residual gate norm chain.
+pub(crate) fn match_rgn(tree: &Tree, at: T) -> Option<(usize, usize, usize, Chain)> {
     let (len, width, c) = match_chain(tree, at)?;
     if width == 0
         || len == 0
@@ -608,8 +615,19 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    let rows = len / width;
-    if !check_bounds(rows, width) {
+    Some((len, len / width, width, c))
+}
+
+fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (len, rows, width, c) = match_rgn(tree, at)?;
+    let tune = ResidGateSmallTune::at(
+        &tree.knobs,
+        Target {
+            rows: rows as u64,
+            chip: &tree.chip,
+        },
+    );
+    if !check_bounds(rows, width, tune.max_rows()) {
         return None;
     }
     let forms = chain_forms(tree, at, &c);

@@ -3,14 +3,15 @@
 use crate::resid_gate_small::{
     F_HAS_ADD, F_HAS_INNER, F_HAS_NEXT, F_HAS_POST, F_SAVE_X, RGN_LOCAL, chain_emits_at,
     chain_forms, chain_input_slots, chain_launches, chain_load, chain_name, chain_reads, flags_has,
-    flags_io_mode, flags_norm_count, match_chain, pack_flags,
+    flags_io_mode, flags_norm_count, match_rgn, pack_flags,
 };
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{Draft, Kernel, Launch, Load, Shape, Source, Step, T, Tree, load_key};
 
-const RGN_PF_SRC: &str = include_str!("resid_gate_norm.cu");
+pub(crate) const RGN_PF_SRC: &str = include_str!("resid_gate_norm.cu");
 const RGN_PF_THREADS: usize = 512;
 const RGN_PF_ELEMS: usize = RGN_PF_THREADS * 8;
 const RGN_PF_SMEM: usize = 128;
@@ -24,9 +25,21 @@ tessera_device::device_module!(
     rgn_pf_source_with = Cuda("resid_gate_norm.kernel", RGN_PF_SRC, RGN_LOCAL)
 );
 
+tessera_lower::knob_table! {
+    kernel "cuda_resid_gate_norm" as ResidGateNormTune;
+    min_rows = MIN_ROWS, knob 1..=64;
+    max_rows = MAX_ROWS, knob 64..=4096;
+    min_blocks, knob 1..=2, unset;
+}
+
 /// Validates prefill `(rows, width)` bounds and returns trip count.
-pub(crate) fn check_bounds(rows: usize, width: usize) -> Option<usize> {
-    if !(MIN_ROWS..=MAX_ROWS).contains(&rows)
+pub(crate) fn check_bounds(
+    rows: usize,
+    width: usize,
+    min_rows: usize,
+    max_rows: usize,
+) -> Option<usize> {
+    if !(min_rows..=max_rows).contains(&rows)
         || width == 0
         || !width.is_multiple_of(8)
         || width > MAX_WIDTH
@@ -58,6 +71,7 @@ pub(crate) fn check_bounds(rows: usize, width: usize) -> Option<usize> {
         self.flags,
         self.eps.map(f32::to_bits),
         self.forms.map(|f| f.name()),
+        self.min_blocks,
     )),
     unproven,
 )]
@@ -67,6 +81,7 @@ struct CudaResidGateNorm {
     flags: u32,
     eps: [f32; 3],
     forms: [&'static dyn Stored; 9],
+    min_blocks: Option<usize>,
 }
 
 fn cuda_rgn_name(k: &CudaResidGateNorm) -> &'static str {
@@ -118,7 +133,13 @@ fn cuda_rgn_source(k: &CudaResidGateNorm) -> Source {
         (_, 0xFC, _) => "cuda_rgn_pf_t2_add_mix",
         _ => "cuda_rgn_pf_t2_gen_mix",
     };
-    rgn_pf_source_with(entry, Vec::new())
+    let mut defs = Vec::new();
+    if let Some(mb) = k.min_blocks
+        && entry != "cuda_rgn_pf_t2_gen_mix"
+    {
+        defs.push(("RGN_PF_MIN_BLOCKS", mb));
+    }
+    rgn_pf_source_with(entry, defs)
 }
 
 fn cuda_rgn_launches(k: &CudaResidGateNorm, step: &Step) -> Vec<Launch> {
@@ -151,16 +172,15 @@ fn cuda_rgn_load(k: &CudaResidGateNorm, _: usize) -> Option<Load> {
 }
 
 fn propose_cuda(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (len, width, c) = match_chain(tree, at)?;
-    if width == 0
-        || len == 0
-        || !len.is_multiple_of(width)
-        || (!c.has_inner && !c.has_post && !c.has_next)
-    {
-        return None;
-    }
-    let rows = len / width;
-    check_bounds(rows, width)?;
+    let (len, rows, width, c) = match_rgn(tree, at)?;
+    let tune = ResidGateNormTune::at(
+        &tree.knobs,
+        Target {
+            rows: rows as u64,
+            chip: &tree.chip,
+        },
+    );
+    check_bounds(rows, width, tune.min_rows(), tune.max_rows())?;
     let forms = chain_forms(tree, at, &c);
     let flags = pack_flags(&c, forms)?;
     let reads = chain_reads(&c);
@@ -170,6 +190,7 @@ fn propose_cuda(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         flags,
         eps: [c.eps_inner, c.eps_post, c.eps_next],
         forms,
+        min_blocks: tune.min_blocks(),
     };
     let mut draft = Draft::new(kernel, reads, len);
     if let Some(x) = c.save_x {

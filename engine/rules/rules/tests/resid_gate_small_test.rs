@@ -428,3 +428,49 @@ fn small_cuda_two_chains() {
         }
     }
 }
+
+#[test]
+fn small_knobs_override() {
+    let sm121 = cuda_plat("sm_121a", 48);
+    let base = Device::default().on(sm121).pinned(bf16_act_pins());
+    let g = post_weighted(32, 8192, true);
+    let find_small = |plan: &tessera_lower::Plan| -> Option<(String, u64)> {
+        plan.steps.iter().find_map(|s| match s.kernel.source() {
+            Source::Fixed { text, entry, .. } if entry.starts_with("cuda_rgn_small_") => Some((
+                text[tessera_device::Backend::Cuda]
+                    .lines()
+                    .take_while(|l| l.starts_with("#define "))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                s.kernel.load_key().unwrap(),
+            )),
+            _ => None,
+        })
+    };
+
+    // Default keeps the base source and `MAX_ROWS` bound.
+    let p_def = lower(&g, 0, &[(Rows, 8)], &base).unwrap();
+    let (def_src, _def_key) = find_small(&p_def).expect("small at rows=8");
+    assert!(!def_src.starts_with("#define RGN_SMALL_MIN_BLOCKS"));
+    assert!(find_small(&lower(&g, 0, &[(Rows, 12)], &base).unwrap()).is_none());
+
+    // Override `max_rows` above and below default.
+    let mut dev_hi = base.clone();
+    dev_hi
+        .knobs
+        .parse("cuda_resid_gate_norm:min_rows=32")
+        .unwrap();
+    assert!(find_small(&lower(&g, 0, &[(Rows, 12)], &dev_hi).unwrap()).is_none());
+    dev_hi
+        .knobs
+        .parse("cuda_resid_gate_small:max_rows=16")
+        .unwrap();
+    assert!(find_small(&lower(&g, 0, &[(Rows, 12)], &dev_hi).unwrap()).is_some());
+
+    let mut dev_lo = base.clone();
+    dev_lo
+        .knobs
+        .parse("cuda_resid_gate_small:max_rows=4")
+        .unwrap();
+    assert!(find_small(&lower(&g, 0, &[(Rows, 8)], &dev_lo).unwrap()).is_none());
+}

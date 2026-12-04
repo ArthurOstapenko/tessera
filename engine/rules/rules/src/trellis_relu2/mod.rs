@@ -5,11 +5,12 @@ use tessera_cuda_rocm_trellis::dtr_needs;
 use tessera_device::{cuda_rule, f32_only};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, form::Load as Stored,
 };
 
-const MOE_RELU2: &str = include_str!("decode.cu");
+pub(crate) const MOE_RELU2: &str = include_str!("decode.cu");
 const DEC_BM: usize = 8;
 
 const DEC_UP_K2_SMEM_12K: usize = (1024 + 2 * 1024) * 4;
@@ -48,6 +49,11 @@ tessera_lower::knob_table! {
     dual_ob_min_rows = 48, knob 1..=257;
     up_split_k = 0, knob 0..=8;
     dual_up, knob 0..=1, unset;
+    evict, knob 0..=1, unset;
+    bm, knob 4..=8, unset;
+    k2_min_blocks, knob 1..=4, unset;
+    k3_min_blocks, knob 1..=4, unset;
+    gen_min_blocks, knob 1..=3, unset;
 }
 
 fn active_slot_count(tree: &Tree, weight: T, count: usize, max_slots: usize) -> usize {
@@ -118,12 +124,45 @@ fn btab_words(grouped: bool, bm: usize) -> usize {
     }
 }
 
-fn dec_source(entry: &'static str, kind: usize, k2_gen: bool) -> Source {
-    let mut defs = vec![("R2_ONLY_KIND", kind)];
-    if k2_gen {
-        defs.push(("R2_ONLY_K2_GEN", 1));
+fn dec_blk_macro(book: u32, k2: u32) -> &'static str {
+    if is_k2_form(k2, book) {
+        return "R2_DEC_GEN_BLK";
     }
-    moe_relu2_source_with(entry, defs)
+    match (book, k2) {
+        (1, 4) => "R2_DEC_K2_BLK",
+        (1 | 2, 6) => "R2_DEC_K3_BLK",
+        _ => "R2_DEC_GEN_BLK",
+    }
+}
+
+fn read_min_blocks(tune: &DecodeRelu2Tune, book: u32, k2: u32) -> Option<usize> {
+    match dec_blk_macro(book, k2) {
+        "R2_DEC_K2_BLK" => tune.k2_min_blocks(),
+        "R2_DEC_K3_BLK" => tune.k3_min_blocks(),
+        _ => tune.gen_min_blocks(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash)]
+struct DecOpts {
+    k2: u32,
+    book: u32,
+    evict: Option<usize>,
+    min_blocks: Option<usize>,
+}
+
+fn push_tune_defs(defs: &mut Vec<(&'static str, usize)>, opts: DecOpts) {
+    if let Some(v) = opts.evict {
+        defs.push(("R2_DEC_EVICT", v));
+    }
+    if let Some(v) = opts.min_blocks {
+        let val = if is_k2_form(opts.k2, opts.book) {
+            v.min(2)
+        } else {
+            v
+        };
+        defs.push((dec_blk_macro(opts.book, opts.k2), val));
+    }
 }
 
 fn elem_bytes(bf16: bool) -> usize {
@@ -223,8 +262,8 @@ fn dec_up_entry(k: &Relu2DecUp) -> (&'static str, bool, usize) {
         DEC_UP_K2_SMEM
     };
     dec_entry(
-        k.ubook,
-        k.uk2,
+        k.opts.book,
+        k.opts.k2,
         names,
         [k2_smem, DEC_UP_K3_SMEM, DEC_UP_GEN_SMEM],
     )
@@ -235,9 +274,10 @@ fn dec_up_source(k: &Relu2DecUp) -> Source {
     let mut defs = vec![("R2_ONLY_KIND", if k.dual_up { 4 } else { 1 })];
     if k2_gen {
         defs.push(("R2_ONLY_K2_GEN", 1));
-    } else if !k.dual_up && (k.flags & R2_GROUPED) == 0 && k.ubook == 1 && k.uk2 == 4 {
+    } else if !k.dual_up && (k.flags & R2_GROUPED) == 0 && k.opts.book == 1 && k.opts.k2 == 4 {
         defs.push(("R2_UP_BTAB", 1024));
     }
+    push_tune_defs(&mut defs, k.opts);
     moe_relu2_source_with(entry, defs)
 }
 
@@ -251,7 +291,7 @@ fn dec_up_source(k: &Relu2DecUp) -> Source {
     load = dec_up_load,
     load_key = tessera_lower::load_key((
         (self.rows, self.total_rows, self.hidden, self.ffn, self.count, self.repeat),
-        (self.max_slots, self.active_slots, self.split_k, self.dual_up, self.flags, self.up_form.name()),
+        (self.max_slots, self.active_slots, self.split_k, self.dual_up, self.flags, self.up_form.name(), self.opts),
     )),
     sizes = [self.rows, self.hidden, self.ffn, self.split_k],
     work = self.max_slots * self.hidden * self.ffn,
@@ -272,9 +312,8 @@ struct Relu2DecUp {
     active_slots: usize,
     split_k: usize,
     dual_up: bool,
-    uk2: u32,
-    ubook: u32,
     flags: u32,
+    opts: DecOpts,
     up_form: &'static dyn Stored,
 }
 
@@ -327,8 +366,8 @@ fn dec_up_launches(k: &Relu2DecUp, step: &Step) -> Vec<Launch> {
             Arg::count(k.repeat),
             Arg::count(k.first),
             Arg::count(k.split_k),
-            Arg::value(&k.uk2),
-            Arg::value(&k.ubook),
+            Arg::value(&k.opts.k2),
+            Arg::value(&k.opts.book),
             Arg::value(&k.flags),
         ],
         across,
@@ -388,8 +427,8 @@ fn dec_dn_entry(k: &Relu2DecDown) -> (&'static str, bool, usize) {
         DEC_DN_K2_SMEM
     };
     dec_entry(
-        k.dbook,
-        k.dk2,
+        k.opts.book,
+        k.opts.k2,
         names,
         [k2_smem, DEC_DN_K3_SMEM, DEC_DN_GEN_SMEM],
     )
@@ -397,7 +436,12 @@ fn dec_dn_entry(k: &Relu2DecDown) -> (&'static str, bool, usize) {
 
 fn dec_dn_source(k: &Relu2DecDown) -> Source {
     let (entry, k2_gen, _) = dec_dn_entry(k);
-    dec_source(entry, if k.dual_ob { 3 } else { 2 }, k2_gen)
+    let mut defs = vec![("R2_ONLY_KIND", if k.dual_ob { 3 } else { 2 })];
+    if k2_gen {
+        defs.push(("R2_ONLY_K2_GEN", 1));
+    }
+    push_tune_defs(&mut defs, k.opts);
+    moe_relu2_source_with(entry, defs)
 }
 
 /// Fused decode rotated trellis down projection with direct output store.
@@ -410,7 +454,7 @@ fn dec_dn_source(k: &Relu2DecDown) -> Source {
     load = dec_dn_load,
     load_key = tessera_lower::load_key((
         (self.rows, self.total_rows, self.out_dim, self.ffn, self.count, self.max_slots),
-        (self.active_slots, self.dual_ob, self.flags, self.down_form.name()),
+        (self.active_slots, self.dual_ob, self.flags, self.down_form.name(), self.opts),
     )),
     sizes = [self.rows, self.out_dim, self.ffn],
     work = self.max_slots * self.out_dim * self.ffn,
@@ -428,10 +472,9 @@ struct Relu2DecDown {
     first: usize,
     max_slots: usize,
     active_slots: usize,
-    dk2: u32,
-    dbook: u32,
     dual_ob: bool,
     flags: u32,
+    opts: DecOpts,
     down_form: &'static dyn Stored,
 }
 
@@ -467,8 +510,8 @@ fn dec_dn_launches(k: &Relu2DecDown, step: &Step) -> Vec<Launch> {
             Arg::count(k.ffn),
             Arg::count(k.count),
             Arg::count(k.first),
-            Arg::value(&k.dk2),
-            Arg::value(&k.dbook),
+            Arg::value(&k.opts.k2),
+            Arg::value(&k.opts.book),
             Arg::value(&k.flags),
         ],
         across,
@@ -509,19 +552,42 @@ fn dec_dn_load(k: &Relu2DecDown, _: usize) -> Option<Load> {
 
 /// Fuses decode rotated trellis 2-projection ReLU^2 MoE stages.
 fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let tune = DecodeRelu2Tune::of(&tree.knobs);
     let m = match_relu2_chain(tree, at, false)?;
+    let tune = DecodeRelu2Tune::at(
+        &tree.knobs,
+        Target {
+            rows: m.x_rows as u64,
+            chip: &tree.chip,
+        },
+    );
     if m.x_rows > tune.max_rows() || m.total_rows >= m.pre_min {
         return None;
     }
     let grouped = m.x_rows >= tune.group_min_rows() && m.total_rows >= 4;
-    let bm = if grouped
-        && m.x_rows <= 4
-        && max_tiles(m.total_rows, m.down.count, 4) <= max_tiles(m.total_rows, m.down.count, DEC_BM)
-    {
-        4
+    let bm = if grouped {
+        match tune.bm() {
+            Some(4) => 4,
+            Some(DEC_BM) => DEC_BM,
+            _ => {
+                if m.x_rows <= 4
+                    && max_tiles(m.total_rows, m.down.count, 4)
+                        <= max_tiles(m.total_rows, m.down.count, DEC_BM)
+                {
+                    4
+                } else {
+                    DEC_BM
+                }
+            }
+        }
     } else {
         DEC_BM
+    };
+    let evict = tune.evict();
+    let up_min_blocks = read_min_blocks(&tune, m.ubook, m.uk2);
+    let dn_min_blocks = if dec_blk_macro(m.dbook, m.dk2) == dec_blk_macro(m.ubook, m.uk2) {
+        up_min_blocks
+    } else {
+        read_min_blocks(&tune, m.dbook, m.dk2)
     };
 
     let mut base_up_flags = 0u32;
@@ -638,9 +704,13 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 active_slots,
                 split_k: sk,
                 dual_up,
-                uk2: m.uk2,
-                ubook: m.ubook,
                 flags: up_flags,
+                opts: DecOpts {
+                    k2: m.uk2,
+                    book: m.ubook,
+                    evict,
+                    min_blocks: up_min_blocks,
+                },
                 up_form: m.up.form,
             },
             up_reads,
@@ -675,10 +745,14 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 first: m.down.first,
                 max_slots,
                 active_slots,
-                dk2: m.dk2,
-                dbook: m.dbook,
                 dual_ob: m.x_rows >= tune.dual_ob_min_rows(),
                 flags: down_flags,
+                opts: DecOpts {
+                    k2: m.dk2,
+                    book: m.dbook,
+                    evict,
+                    min_blocks: dn_min_blocks,
+                },
                 down_form: m.down.form,
             },
             down_reads,

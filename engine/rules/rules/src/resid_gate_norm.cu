@@ -13,6 +13,9 @@ using namespace tessera;
 #ifndef RGN_PF_MIN_BLOCKS
 #define RGN_PF_MIN_BLOCKS 1
 #endif
+#ifndef RGN_PF_GEN_MIN_BLOCKS
+#define RGN_PF_GEN_MIN_BLOCKS 1
+#endif
 
 static_assert(RGN_PF_THREADS == 512, "rgn_pf_block_sum assumes 16 warps (512 threads)");
 
@@ -172,8 +175,8 @@ TESSERA_FN void rgn_pf_run(
 
 }  // namespace
 
-#define RGN_PF_DEF(NAME, IO_MODE, TRIPS, MODE)                                                \
-    extern "C" __global__ __launch_bounds__(RGN_PF_THREADS, RGN_PF_MIN_BLOCKS) void NAME(     \
+#define RGN_PF_DEF_BLK(NAME, IO_MODE, TRIPS, MODE, BLK)                                       \
+    extern "C" __global__ __launch_bounds__(RGN_PF_THREADS, BLK) void NAME(                   \
         const u8* a, const u8* b, const u8* resid, const u8* w_inner, const u8* w_post,       \
         const u8* gate, const u8* w_next, u8* out, u8* out_x,                                 \
         u32 rows, u32 width, u32 flags, float eps_inner, float eps_post, float eps_next) {    \
@@ -181,6 +184,8 @@ TESSERA_FN void rgn_pf_run(
                                          out_x, rows, width, flags, eps_inner, eps_post,      \
                                          eps_next);                                           \
     }
+#define RGN_PF_DEF(NAME, IO_MODE, TRIPS, MODE)                                                \
+    RGN_PF_DEF_BLK(NAME, IO_MODE, TRIPS, MODE, RGN_PF_MIN_BLOCKS)
 
 // BF16-activations + F32-weights fast path (zero runtime dtype branches).
 RGN_PF_DEF(cuda_rgn_pf_t1_moe_bf16,     1u, 1u, 1u)
@@ -208,6 +213,6 @@ RGN_PF_DEF(cuda_rgn_pf_t2_add_mix,      2u, 2u, 5u)
 // Generic variants covering all chain shapes up to 8192.
 RGN_PF_DEF(cuda_rgn_pf_t1_gen_f32,      0u, 1u, 0u)
 RGN_PF_DEF(cuda_rgn_pf_t1_gen_mix,      2u, 1u, 0u)
-RGN_PF_DEF(cuda_rgn_pf_t2_gen_mix,      2u, 2u, 0u)
+RGN_PF_DEF_BLK(cuda_rgn_pf_t2_gen_mix,  2u, 2u, 0u, RGN_PF_GEN_MIN_BLOCKS)
 
 #endif

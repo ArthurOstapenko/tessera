@@ -456,3 +456,61 @@ fn picked_bf16_parity() {
         }
     }
 }
+
+#[test]
+fn picked_bf16_evict_knob() {
+    let mut cuda = Platform::host(Limits {
+        group_bytes: 49_152,
+        ..Limits::assumed()
+    });
+    cuda.backend = "cuda".into();
+    cuda.arch = "sm_120".into();
+    cuda.name = "NVIDIA RTX 5090".into();
+    cuda.units = 170;
+    cuda.bandwidth = 1792e9;
+    let g = build_graph(true, 512, 2048);
+    let mxfp8 = named("mxfp8").unwrap();
+    let inspect = |w_form: &'static dyn Stored, specs: &[&str]| -> (String, u64) {
+        let dev = dev_for(cuda.clone(), w_form, F32_FORM, F32_FORM, specs);
+        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        let step = plan
+            .steps
+            .iter()
+            .rev()
+            .find(|s| s.rule == "cuda_picked_bf16")
+            .expect("cuda_picked_bf16 step");
+        let Source::Fixed { text, .. } = step.kernel.source() else {
+            panic!("expected fixed source");
+        };
+        let prefix = text[Backend::Cuda]
+            .lines()
+            .take_while(|l| l.starts_with("#define "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        (prefix, step.kernel.load_key().unwrap())
+    };
+
+    let (def_pre, def_key) = inspect(mxfp8, &[]);
+    assert!(!def_pre.contains("PBF16_DEC_EVICT"), "prefix: {def_pre}");
+
+    let (ev1_pre, ev1_key) = inspect(mxfp8, &["cuda_picked_bf16:evict=1"]);
+    assert!(
+        ev1_pre.contains("#define PBF16_DEC_EVICT 1"),
+        "prefix: {ev1_pre}"
+    );
+    assert_ne!(ev1_key, def_key);
+
+    let (ev0_pre, ev0_key) = inspect(mxfp8, &["cuda_picked_bf16:evict=0"]);
+    assert!(
+        ev0_pre.contains("#define PBF16_DEC_EVICT 0"),
+        "prefix: {ev0_pre}"
+    );
+    assert_ne!(ev0_key, ev1_key);
+
+    // Plain BF16 weights keep the base source and `load_key`.
+    let (bf_def_pre, bf_def_key) = inspect(BF16_FORM, &[]);
+    let (bf_ev1_pre, bf_ev1_key) = inspect(BF16_FORM, &["cuda_picked_bf16:evict=1"]);
+    assert!(!bf_def_pre.contains("PBF16_DEC_EVICT"));
+    assert!(!bf_ev1_pre.contains("PBF16_DEC_EVICT"));
+    assert_eq!(bf_ev1_key, bf_def_key);
+}

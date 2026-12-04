@@ -9,7 +9,7 @@ use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
 };
 
-const SRC: &str = include_str!("decode.cu");
+pub(crate) const SRC: &str = include_str!("decode.cu");
 
 tessera_device::device_module!(
     picked_bf16_source,
@@ -22,6 +22,7 @@ tessera_lower::knob_table! {
     warps = 4, knob 1..=8;
     rn = 2, knob 1..=4;
     min_blocks = 4, knob 1..=8;
+    evict, knob 0..=1, unset;
 }
 
 fn plain_bf16(form: &dyn Stored) -> Option<bool> {
@@ -113,6 +114,7 @@ enum PickKind {
             self.warps,
             self.rn,
             self.min_blocks,
+            self.evict,
         ),
     )),
     unproven,
@@ -136,6 +138,7 @@ struct CudaPickedBf16 {
     warps: usize,
     rn: usize,
     min_blocks: usize,
+    evict: Option<usize>,
 }
 
 fn dec_accepts(k: &CudaPickedBf16, input: usize, form: &dyn Stored) -> bool {
@@ -172,7 +175,7 @@ fn dec_source(k: &CudaPickedBf16) -> Source {
         PickKind::Swiglu => "cuda_picked_bf16_gu",
         PickKind::Mix => "cuda_picked_bf16_mix",
     };
-    let defs = [
+    let mut defs = vec![
         ("PBF16_DEC_WARPS", k.warps),
         ("PBF16_DEC_RN", k.rn),
         ("PBF16_DEC_MIN_BLK", k.min_blocks),
@@ -181,6 +184,9 @@ fn dec_source(k: &CudaPickedBf16) -> Source {
         ("PBF16_DEC_G_BF16", usize::from(k.g_bf16)),
         ("PBF16_DEC_W_MXFP8", usize::from(k.w_mxfp8)),
     ];
+    if let Some(ev) = k.evict {
+        defs.push(("PBF16_DEC_EVICT", ev));
+    }
     picked_bf16_source_with(entry, defs)
 }
 
@@ -327,6 +333,7 @@ fn make_draft(
         warps,
         rn,
         min_blocks: tune.min_blocks(),
+        evict: if w_mxfp8 { tune.evict() } else { None },
     };
     let (reads, out_len) = match kind {
         PickKind::Plain => (vec![site.x, site.w, pick.ids], site.m * site.n),

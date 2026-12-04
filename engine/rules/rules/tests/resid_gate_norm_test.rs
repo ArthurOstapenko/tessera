@@ -286,3 +286,83 @@ fn pf_cuda_bf16_fastpath() {
         );
     }
 }
+
+#[test]
+fn pf_knobs_override() {
+    use tessera_graph::DimName::Rows;
+    use tessera_lower::{Source, lower};
+
+    let sm120 = cuda_plat("sm_120a", 128);
+    let base = Device::default().on(sm120.clone()).pinned(bf16_act_pins());
+    let g = post_weighted(2048, 8192, true);
+    let find_pf = |plan: &tessera_lower::Plan| -> Option<(&'static str, String, u64)> {
+        plan.steps.iter().find_map(|s| match s.kernel.source() {
+            Source::Fixed { text, entry, .. } if entry.starts_with("cuda_rgn_pf_") => Some((
+                entry,
+                text[tessera_device::Backend::Cuda]
+                    .lines()
+                    .take_while(|l| l.starts_with("#define "))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                s.kernel.load_key().unwrap(),
+            )),
+            _ => None,
+        })
+    };
+
+    // Default keeps the base source and row bounds.
+    let (e_def, def_src, def_key) =
+        find_pf(&lower(&g, 0, &[(Rows, 16)], &base).unwrap()).expect("pf at rows=16");
+    assert_eq!(e_def, "cuda_rgn_pf_t2_post_bf16");
+    assert!(!def_src.starts_with("#define RGN_PF_"));
+    assert!(find_pf(&lower(&g, 0, &[(Rows, 4)], &base).unwrap()).is_none());
+    assert!(find_pf(&lower(&g, 0, &[(Rows, 1536)], &base).unwrap()).is_none());
+
+    // Override `min_rows` and `max_rows` bounds.
+    let mut dev_lo = base.clone();
+    dev_lo
+        .knobs
+        .parse("cuda_resid_gate_small:max_rows=2")
+        .unwrap();
+    dev_lo
+        .knobs
+        .parse("cuda_resid_gate_norm:min_rows=4")
+        .unwrap();
+    assert!(find_pf(&lower(&g, 0, &[(Rows, 4)], &dev_lo).unwrap()).is_some());
+
+    let mut dev_hi = base.clone();
+    dev_hi
+        .knobs
+        .parse("cuda_resid_gate_norm:max_rows=2048")
+        .unwrap();
+    assert!(find_pf(&lower(&g, 0, &[(Rows, 1536)], &dev_hi).unwrap()).is_some());
+
+    // min_blocks=2 emits #define RGN_PF_MIN_BLOCKS 2 and changes load_key.
+    let mut dev_mb = base.clone();
+    dev_mb
+        .knobs
+        .parse("cuda_resid_gate_norm:min_blocks=2")
+        .unwrap();
+    let (_, mb_src, mb_key) = find_pf(&lower(&g, 0, &[(Rows, 16)], &dev_mb).unwrap()).unwrap();
+    assert!(mb_src.contains("#define RGN_PF_MIN_BLOCKS 2"));
+    assert_ne!(mb_key, def_key);
+
+    // Generic t2_gen_mix keeps default RGN_PF_GEN_MIN_BLOCKS=1 (zero spills) without extra defines.
+    let m = model_of(64, 8192);
+    let [br, r, gate] = m.entry(EntryKind::Forward, [row_port(), row_port(), vec_port()]);
+    let h = trace_gate(&br, &r, &gate).rms(1e-6);
+    let gg = m.finish([(Role::Logits, &h)]);
+    let base_mix = Device::default().on(sm120).pinned(bf16_all_pins());
+    let mut dev_gen_mb = base_mix.clone();
+    dev_gen_mb
+        .knobs
+        .parse("cuda_resid_gate_norm:min_blocks=2")
+        .unwrap();
+    let (e0, s0, _k0) = find_pf(&lower(&gg, 0, &[(Rows, 16)], &base_mix).unwrap()).unwrap();
+    let (e1, s1, _k1) = find_pf(&lower(&gg, 0, &[(Rows, 16)], &dev_gen_mb).unwrap()).unwrap();
+    assert_eq!(e0, "cuda_rgn_pf_t2_gen_mix");
+    assert_eq!(e1, "cuda_rgn_pf_t2_gen_mix");
+    assert!(!s0.starts_with("#define RGN_PF_"));
+    assert!(!s1.starts_with("#define RGN_PF_"));
+    assert!(!s1.contains("RGN_PF_MIN_BLOCKS"));
+}

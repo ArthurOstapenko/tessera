@@ -871,3 +871,95 @@ fn dec_shard_fallback_zeros() {
     let flags = u32::from_le_bytes(raw.as_slice().try_into().unwrap());
     assert_eq!(flags & (1 << 4), 0, "unexpected skip-zero bit: {flags:#x}");
 }
+
+#[test]
+fn dec_ergo_knobs() {
+    let g = build_relu2_graph(DecSpec::tiny());
+    let plat = gpu_plat("sm_121", "NVIDIA GB10", 48, 273e9, true);
+    let inspect = |form: &str, specs: &[&str]| -> [(String, u64, u32); 2] {
+        let mut dev = make_dev(&plat, form, form, true, Compute::Bf16, 1, 0);
+        for spec in specs {
+            dev.knobs.parse(spec).unwrap();
+        }
+        let plan = lower(&g, 0, &[(Rows, 16)], &dev).unwrap();
+        ["picked_trellis_r2_dec_up", "picked_trellis_r2_dec_down"].map(|name| {
+            let step = plan
+                .steps
+                .iter()
+                .find(|s| s.kernel.name() == name)
+                .unwrap_or_else(|| panic!("missing {name} for {form} {specs:?}"));
+            let Source::Fixed { text, .. } = step.kernel.source() else {
+                panic!("expected fixed source");
+            };
+            let prefix = text[Backend::Cuda]
+                .lines()
+                .take_while(|l| l.starts_with("#define "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let launches = step.launches();
+            let Some(Arg::Value(raw)) = launches[0].args.last() else {
+                panic!("expected flags arg");
+            };
+            let flags = u32::from_le_bytes(raw.as_slice().try_into().unwrap());
+            (prefix, step.kernel.load_key().unwrap(), flags)
+        })
+    };
+
+    // Default keeps the base `decode.cu` prefix defines.
+    let def_k2 = inspect("trellis_k2_mul1", &[]);
+    for (pre, _, _) in &def_k2 {
+        for m in [
+            "R2_DEC_EVICT",
+            "R2_DEC_K2_BLK",
+            "R2_DEC_K3_BLK",
+            "R2_DEC_GEN_BLK",
+        ] {
+            assert!(!pre.contains(m), "unexpected default define {m} in {pre}");
+        }
+    }
+
+    // `evict=0` emits `R2_DEC_EVICT 0` and updates `load_key`.
+    let ev0 = inspect("trellis_k2_mul1", &["picked_trellis_relu2_decode:evict=0"]);
+    for i in 0..2 {
+        assert!(ev0[i].0.contains("#define R2_DEC_EVICT 0"));
+        assert_ne!(ev0[i].1, def_k2[i].1);
+    }
+
+    // `bm=4` toggles `R2_BM4` and updates `load_key`.
+    let bm4 = inspect("trellis_k2_mul1", &["picked_trellis_relu2_decode:bm=4"]);
+    let bm8 = inspect("trellis_k2_mul1", &["picked_trellis_relu2_decode:bm=8"]);
+    assert_ne!(bm4[0].2 & (1 << 8), 0);
+    assert_eq!(bm8[0].2 & (1 << 8), 0);
+    assert_ne!(bm4[0].1, bm8[0].1);
+
+    // k2_min_blocks=4, k3_min_blocks=4, gen_min_blocks=3, and k2_gen cap to 2.
+    let k2_mb = inspect(
+        "trellis_k2_mul1",
+        &["picked_trellis_relu2_decode:k2_min_blocks=4"],
+    );
+    assert!(k2_mb[0].0.contains("#define R2_DEC_K2_BLK 4"));
+    assert!(k2_mb[1].0.contains("#define R2_DEC_K2_BLK 4"));
+    assert_ne!(k2_mb[0].1, def_k2[0].1);
+
+    let def_k3 = inspect("trellis_k3_mul1", &[]);
+    let k3_mb = inspect(
+        "trellis_k3_mul1",
+        &["picked_trellis_relu2_decode:k3_min_blocks=4"],
+    );
+    assert!(!def_k3[0].0.contains("R2_DEC_K3_BLK"));
+    assert!(k3_mb[0].0.contains("#define R2_DEC_K3_BLK 4"));
+    assert_ne!(k3_mb[0].1, def_k3[0].1);
+
+    let gen_mb = inspect(
+        "trellis_k4_mul1",
+        &["picked_trellis_relu2_decode:gen_min_blocks=3"],
+    );
+    assert!(gen_mb[0].0.contains("#define R2_DEC_GEN_BLK 3"));
+
+    let k2gen_mb = inspect(
+        "trellis_k1p5_pmcgx",
+        &["picked_trellis_relu2_decode:gen_min_blocks=3"],
+    );
+    assert!(k2gen_mb[0].0.contains("#define R2_DEC_GEN_BLK 2"));
+    assert!(k2gen_mb[1].0.contains("#define R2_DEC_GEN_BLK 2"));
+}

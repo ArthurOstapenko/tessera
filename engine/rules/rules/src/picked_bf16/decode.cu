@@ -26,6 +26,9 @@ using namespace tessera;
 #ifndef PBF16_DEC_W_MXFP8
 #define PBF16_DEC_W_MXFP8 0
 #endif
+#ifndef PBF16_DEC_EVICT
+#define PBF16_DEC_EVICT 0
+#endif
 
 static constexpr u32 PBF16_DEC_THREADS = PBF16_DEC_WARPS * 32u;
 
@@ -92,6 +95,27 @@ TESSERA_FN float pbf16_e8m0(u32 eb) {
     return __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7fc00000u : (eb << 23u)));
 }
 
+TESSERA_FN u64 pbf16_evict_pol() {
+    u64 pol = 0ull;
+#if PBF16_DEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+#endif
+    return pol;
+}
+
+TESSERA_FN uint4 pbf16_ld4(const u8* ptr, u64 pol) {
+#if PBF16_DEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 out;
+    asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "l"(ptr), "l"(pol));
+    return out;
+#else
+    (void)pol;
+    return *reinterpret_cast<const uint4*>(ptr);
+#endif
+}
+
 TESSERA_FN uint2 pbf16_sm_u64(const u32* sm, u32 idx, u32 sh) {
     u32 a = sm[idx];
     u32 b = sm[idx + 1u];
@@ -102,14 +126,14 @@ TESSERA_FN uint2 pbf16_sm_u64(const u32* sm, u32 idx, u32 sh) {
 
 TESSERA_FN void pbf16_mx8_step(float& a0, float& a1, const float xv[8],
                                const u8* __restrict__ ptr, u32 n_bytes, u32 lane, bool active,
-                               u32* sm) {
+                               u32* sm, u64 pol) {
     u64 addr = reinterpret_cast<u64>(ptr);
     u64 aligned = addr & ~15ull;
     u32 rem = static_cast<u32>(addr - aligned);
     u32 chunks = (rem + n_bytes + 15u) >> 4u;
     if (lane < chunks) {
         *reinterpret_cast<uint4*>(sm + (lane << 2u)) =
-            *reinterpret_cast<const uint4*>(reinterpret_cast<const u8*>(aligned) + u64(lane) * 16ull);
+            pbf16_ld4(reinterpret_cast<const u8*>(aligned) + u64(lane) * 16ull, pol);
     }
     __syncwarp();
     if (active) {
@@ -154,6 +178,7 @@ TESSERA_FN void pbf16_accum_k(const u8* __restrict__ x, u64 x_row, const u8* __r
         }
     }
     if constexpr (W_MXFP8) {
+        u64 pol = pbf16_evict_pol();
         u64 row_bytes = u64(k >> 5u) * 33ull;
         for (u32 i0 = 0u; i0 < k; i0 += 256u) {
             u32 i = i0 + (lane << 3u);
@@ -167,9 +192,10 @@ TESSERA_FN void pbf16_accum_k(const u8* __restrict__ x, u64 x_row, const u8* __r
             for (u32 r = 0u; r < RN; r++) {
                 if (c0 + r < n) {
                     u64 w_off = (base_row + r) * row_bytes + blk_off;
-                    pbf16_mx8_step(g0[r], g1[r], xv, w0 + w_off, n_bytes, lane, active, sm_w);
+                    pbf16_mx8_step(g0[r], g1[r], xv, w0 + w_off, n_bytes, lane, active, sm_w, pol);
                     if constexpr (FUSED) {
-                        pbf16_mx8_step(u0[r], u1[r], xv, w1 + w_off, n_bytes, lane, active, sm_w);
+                        pbf16_mx8_step(u0[r], u1[r], xv, w1 + w_off, n_bytes, lane, active, sm_w,
+                                       pol);
                     }
                 }
             }
