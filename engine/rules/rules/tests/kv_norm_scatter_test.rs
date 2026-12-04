@@ -10,7 +10,7 @@ use tessera_lower::{Compute, Device, Pins, View, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{EntryKind, Mask, Model, Norm, Port, Vector};
+use tessera_trace::{EntryKind, Mask, Model, Norm, Port, Qsa, Vector};
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -446,14 +446,11 @@ fn kv_partial_rope_matches() {
             sections: [11, 11, 10],
         },
     );
-    let cuda = tessera_lower::Platform {
-        backend: "cuda".into(),
-        arch: "sm_120".into(),
-        name: "NVIDIA RTX 5090".into(),
-        units: 170,
-        bandwidth: 1792e9,
-        ..tessera_lower::Platform::host(tessera_lower::Limits::assumed())
-    };
+    let mut cuda = tessera_lower::Platform::assumed(tessera_lower::Limits::assumed());
+    cuda.backend = "cuda".into();
+    cuda.arch = "sm_120".into();
+    cuda.units = 170;
+    cuda.bandwidth = 1792e9;
     let dev = Device::default()
         .on(cuda)
         .pinned(Pins::all(BF16_FORM).activations(F32_FORM).kept(BF16_FORM));
@@ -468,4 +465,152 @@ fn kv_partial_rope_matches() {
             .map(|s| (s.rule, s.kernel.name()))
             .collect::<Vec<_>>()
     );
+}
+
+fn qsa_indexer_graph() -> Graph {
+    let m = Model::new(vec![
+        Dim::fixed(Seqs, 4),
+        Dim::bounded(Context, 32),
+        Dim::bounded(Rows, 8),
+    ]);
+    let idx_kept = m.kept(TensorType::new(
+        vec![DimExpr::from(Seqs), Context.into(), 128u64.into()],
+        DType::F32,
+    ));
+    let ins = m.entry_many(
+        EntryKind::Step,
+        &[
+            Port {
+                role: Role::Tokens,
+                ty: TensorType::new(vec![DimExpr::from(Rows), 640u64.into()], DType::F32),
+            },
+            Port {
+                role: Role::Tokens,
+                ty: TensorType::new(vec![128u64.into()], DType::F32),
+            },
+            Port {
+                role: Role::Tokens,
+                ty: TensorType::new(vec![128u64.into()], DType::F32),
+            },
+            Port {
+                role: Role::Slots,
+                ty: TensorType::new([Rows], DType::U32),
+            },
+            Port {
+                role: Role::Positions,
+                ty: TensorType::new([Rows], DType::U32),
+            },
+            Port {
+                role: Role::Positions,
+                ty: TensorType::new(vec![DimExpr::from(Rows), 3u64.into()], DType::U32),
+            },
+        ],
+    );
+    let (qk, q_w, k_w, slots, pos, mrope) = (&ins[0], &ins[1], &ins[2], &ins[3], &ins[4], &ins[5]);
+    let q_raw =
+        qk.slice(1, 0u64, 512u64)
+            .reshape(vec![DimExpr::from(Rows), 4u64.into(), 128u64.into()]);
+    let qr = q_raw.rms(1e-6);
+    let qn = qr.add(&qr.mul(q_w));
+    let q_rot = qn
+        .slice(2, 0u64, 64u64)
+        .mrope(mrope, 10_000.0, [11, 11, 10], true);
+    let q_nope = qn.slice(2, 64u64, 64u64);
+    let q_idx = q_rot.concat(&q_nope);
+    let k_app = qk.slice(1, 512u64, 128u64).append(&idx_kept, [slots, pos]);
+    let op = Qsa {
+        compress: 4,
+        budget: 4,
+        rotary: 64,
+        theta: 10_000.0,
+        eps: 1e-6,
+        ragged: false,
+        mrope: None,
+    };
+    let picks = m.qsa_rows_mrope(op, [&q_idx, &k_app, k_w], [slots, pos], None);
+    let q_echo = q_idx.add(&q_idx);
+    m.finish([(Role::Logits, &q_echo), (Role::Picks, &picks)])
+}
+
+#[test]
+fn qsa_qk_scatter_matches() {
+    let g = qsa_indexer_graph();
+    let mut plat = tessera_lower::Platform::assumed(tessera_lower::Limits::assumed());
+    plat.backend = "cuda".into();
+    plat.arch = "sm_120".into();
+    plat.units = 170;
+    plat.bandwidth = 1792e9;
+    let dev = Device::default()
+        .on(plat)
+        .pinned(Pins::all(BF16_FORM).activations(F32_FORM).kept(BF16_FORM));
+    let plan = lower(&g, 0, &[(Context, 32), (Rows, 1)], &dev).unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.kernel.entry().starts_with("plan_qk_rope_half_scatter")),
+        "expected plan_qk_rope_half_scatter in {:?}",
+        plan.steps
+            .iter()
+            .map(|s| (s.rule, s.kernel.entry()))
+            .collect::<Vec<_>>()
+    );
+
+    let mut draws = Noise(0x05A9_4128);
+    let q_w = Tensor::f32(
+        vec![128],
+        (0..128).map(|_| 0.4 + draws.draw() * 0.2).collect(),
+    );
+    let k_w = Tensor::f32(
+        vec![128],
+        (0..128).map(|_| 0.4 + draws.draw() * 0.2).collect(),
+    );
+    let batches = [
+        (vec![0u32, 0, 0], vec![0u32, 1, 2]),
+        (vec![0u32], vec![3u32]),
+        (vec![1u32, 0], vec![0u32, 4]),
+    ];
+    for settings in runs() {
+        let mut store = Store::default();
+        let mut runner: Option<Box<dyn Run>> = None;
+        for (slots, pos) in &batches {
+            let n = slots.len();
+            let qk = Tensor::f32(vec![n, 640], (0..n * 640).map(|_| draws.draw()).collect());
+            let coords: Vec<u32> = pos.iter().flat_map(|&p| [p, p + 2, 1]).collect();
+            let inputs = vec![
+                qk,
+                q_w.clone(),
+                k_w.clone(),
+                Tensor::u32(vec![n], slots.clone()),
+                Tensor::u32(vec![n], pos.clone()),
+                Tensor::u32(vec![n, 3], coords),
+            ];
+            let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+            let dev = Device::guess(&settings)
+                .with_compute(Compute::Exact)
+                .pinned(Pins::all(F32_FORM).kept(F32_FORM));
+            let plan = lower(&g, 0, &[(Context, 32), (Rows, n as u64)], &dev).unwrap();
+            if settings.gpu().is_some() {
+                assert!(
+                    plan.steps
+                        .iter()
+                        .any(|s| s.kernel.entry().starts_with("plan_qk_rope_half_scatter")),
+                    "expected plan_qk_rope_half_scatter in {:?}",
+                    plan.steps
+                        .iter()
+                        .map(|s| s.kernel.entry())
+                        .collect::<Vec<_>>()
+                );
+            }
+            if let Some(r) = runner.as_mut() {
+                r.replan(&plan).unwrap();
+            } else {
+                runner = Some(open(plan, &settings).unwrap());
+            }
+            let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
+            let got = runner.as_mut().unwrap().run(&views).unwrap();
+            let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+            assert!(diff < 1e-4, "q_idx mismatch n={n}: diff={diff:e}");
+            assert_eq!(got[1].indices().unwrap(), want[1].indices().unwrap());
+        }
+    }
 }

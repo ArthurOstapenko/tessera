@@ -27,6 +27,9 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
     heads: u32,
     q_heads: u32,
     q_stride: u32,
+    q_row_stride: u32,
+    v_row_stride: u32,
+    v_offset: u32,
     head_width: u32,
     total_width: u32,
     turned: u32,
@@ -41,6 +44,7 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
     #[build] zero_centered: bool,
     #[build] has_mrope: bool,
     #[build] qkv: bool,
+    #[build] k_plain: bool,
     #[build] rope_mode: u32,
     #[build] rope_xor: u32,
     #[build] x_form: &'static dyn Stored,
@@ -54,7 +58,11 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
     }
     let mut total_heads = heads;
     if qkv {
-        total_heads = q_heads + heads * 2;
+        total_heads = if k_plain {
+            q_heads + heads
+        } else {
+            q_heads + heads * 2
+        };
     }
     let tok = hr / total_heads;
     let slot_h = hr % total_heads;
@@ -63,9 +71,14 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
     let col = l * WIDE;
     let col2 = col + lanes * WIDE;
     if qkv {
-        if slot_h >= q_heads + heads {
-            let vh = slot_h - q_heads - heads;
-            let v_in_at = (tok * heads + vh) as u64 * head_width as u64;
+        let plain_start = if k_plain { q_heads } else { q_heads + heads };
+        if slot_h >= plain_start {
+            let vh = slot_h - plain_start;
+            let v_in_at = if k_plain {
+                tok as u64 * v_row_stride as u64 + v_offset as u64 + vh as u64 * head_width as u64
+            } else {
+                (tok * heads + vh) as u64 * head_width as u64
+            };
             let v_out_at = kept_row(slots[tok as u64], pos_u) as u64 * total_width as u64
                 + vh as u64 * head_width as u64;
             if col < head_width {
@@ -86,14 +99,21 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
     let mut in_at = hr as u64 * head_width as u64;
     let mut q_out_at = in_at;
     if qkv {
-        if slot_h < q_heads {
+        if k_plain {
             is_q = true;
             h = slot_h;
-            in_at = (tok * q_heads + h) as u64 * q_stride as u64;
+            in_at = tok as u64 * q_row_stride as u64 + h as u64 * q_stride as u64;
             q_out_at = (tok * q_heads + h) as u64 * head_width as u64;
         } else {
-            h = slot_h - q_heads;
-            in_at = (tok * heads + h) as u64 * head_width as u64;
+            if slot_h < q_heads {
+                is_q = true;
+                h = slot_h;
+                in_at = (tok * q_heads + h) as u64 * q_stride as u64;
+                q_out_at = (tok * q_heads + h) as u64 * head_width as u64;
+            } else {
+                h = slot_h - q_heads;
+                in_at = (tok * heads + h) as u64 * head_width as u64;
+            }
         }
     }
     let mut out_at = 0u64;
@@ -114,10 +134,14 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
     if CHUNKS > 0 {
         if col < head_width {
             if qkv {
-                if is_q {
+                if k_plain {
                     v = q_in.load4(in_at + col as u64);
                 } else {
-                    v = x.load4(in_at + col as u64);
+                    if is_q {
+                        v = q_in.load4(in_at + col as u64);
+                    } else {
+                        v = x.load4(in_at + col as u64);
+                    }
                 }
             } else {
                 v = x.load4(in_at + col as u64);
@@ -127,10 +151,14 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
         if CHUNKS == 2 {
             if col2 < head_width {
                 if qkv {
-                    if is_q {
+                    if k_plain {
                         v2 = q_in.load4(in_at + col2 as u64);
                     } else {
-                        v2 = x.load4(in_at + col2 as u64);
+                        if is_q {
+                            v2 = q_in.load4(in_at + col2 as u64);
+                        } else {
+                            v2 = x.load4(in_at + col2 as u64);
+                        }
                     }
                 } else {
                     v2 = x.load4(in_at + col2 as u64);
@@ -186,10 +214,14 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
             let mut wt2 = F32x4::new(0.0, 0.0, 0.0, 0.0);
             if col < head_width {
                 if qkv {
-                    if is_q {
+                    if k_plain {
                         wt = q_w.load4(col as u64);
                     } else {
-                        wt = w.load4(col as u64);
+                        if is_q {
+                            wt = q_w.load4(col as u64);
+                        } else {
+                            wt = w.load4(col as u64);
+                        }
                     }
                 } else {
                     wt = w.load4(col as u64);
@@ -197,10 +229,14 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
             }
             if CHUNKS == 2 && col2 < head_width {
                 if qkv {
-                    if is_q {
+                    if k_plain {
                         wt2 = q_w.load4(col2 as u64);
                     } else {
-                        wt2 = w.load4(col2 as u64);
+                        if is_q {
+                            wt2 = q_w.load4(col2 as u64);
+                        } else {
+                            wt2 = w.load4(col2 as u64);
+                        }
                     }
                 } else {
                     wt2 = w.load4(col2 as u64);
@@ -384,10 +420,14 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
         if col < head_width {
             let res = F32x4::new(o0, o1, o2, o3);
             if qkv {
-                if is_q {
+                if k_plain {
                     q_out.store4(q_out_at + col as u64, res);
                 } else {
-                    k_out.store4(out_at + col as u64, res);
+                    if is_q {
+                        q_out.store4(q_out_at + col as u64, res);
+                    } else {
+                        k_out.store4(out_at + col as u64, res);
+                    }
                 }
             } else {
                 out.store4(out_at + col as u64, res);
@@ -397,10 +437,14 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
             if col2 < head_width {
                 let res2 = F32x4::new(r0, r1, r2, r3);
                 if qkv {
-                    if is_q {
+                    if k_plain {
                         q_out.store4(q_out_at + col2 as u64, res2);
                     } else {
-                        k_out.store4(out_at + col2 as u64, res2);
+                        if is_q {
+                            q_out.store4(q_out_at + col2 as u64, res2);
+                        } else {
+                            k_out.store4(out_at + col2 as u64, res2);
+                        }
                     }
                 } else {
                     out.store4(out_at + col2 as u64, res2);

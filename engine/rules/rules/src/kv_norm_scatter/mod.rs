@@ -1,6 +1,7 @@
 //! Fused per-head norm, optional RoPE, and kept KV cache scatter.
 
 mod kernel;
+mod qsa_qk;
 
 use kernel::{ROPE_ADJ, ROPE_HALF, ROPE_NONE, WIDE, kv_norm_scatter_ir};
 use tessera_codegen::kept::{self, Layout};
@@ -51,6 +52,10 @@ pub(crate) struct KvNormScatter {
     pub heads: usize,
     pub q_heads: usize,
     pub q_stride: usize,
+    pub q_row_stride: usize,
+    pub v_row_stride: usize,
+    pub v_offset: usize,
+    pub k_plain: bool,
     pub head_width: usize,
     pub total_width: usize,
     pub slots: usize,
@@ -86,7 +91,11 @@ impl KvNormScatter {
 
     fn total_heads(&self) -> usize {
         if self.qkv() {
-            self.q_heads + self.heads * 2
+            if self.k_plain {
+                self.q_heads + self.heads
+            } else {
+                self.q_heads + self.heads * 2
+            }
         } else {
             self.heads
         }
@@ -127,18 +136,26 @@ impl KvNormScatter {
                 self.q_form.name(),
             ),
         ));
-        if self.vec == WIDE && self.rope_mode == ROPE_NONE {
+        if self.vec == WIDE && self.rope_mode == ROPE_NONE && !self.k_plain {
             base
         } else {
             tessera_lower::load_key((
-                base,
-                self.vec,
-                self.rope_xor,
-                self.rotary_width,
-                self.turned,
-                self.mrope_s1,
-                self.mrope_s2,
-                self.theta.to_bits(),
+                (
+                    base,
+                    self.vec,
+                    self.rope_xor,
+                    self.rotary_width,
+                    self.turned,
+                ),
+                (
+                    self.mrope_s1,
+                    self.mrope_s2,
+                    self.theta.to_bits(),
+                    self.k_plain,
+                    self.q_row_stride,
+                    self.v_row_stride,
+                    self.v_offset,
+                ),
             ))
         }
     }
@@ -169,8 +186,10 @@ fn norm_scatter_accepts(k: &KvNormScatter, input: usize, form: &dyn Stored) -> b
 
 fn norm_scatter_emits_at(k: &KvNormScatter, output: usize, form: &dyn Stored) -> bool {
     match output {
-        0 | 1 => form.name() == k.out_form.name(),
-        2 if k.qkv() => form.name() == k.q_form.name(),
+        0 => form.name() == k.out_form.name(),
+        1 if k.k_plain => form.name() == k.q_form.name(),
+        1 => form.name() == k.out_form.name(),
+        2 if k.qkv() && !k.k_plain => form.name() == k.q_form.name(),
         _ => false,
     }
 }
@@ -187,6 +206,7 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
             k.zero_centered,
             has_mrope,
             qkv,
+            k.k_plain,
             k.rope_mode,
             k.rope_xor,
             k.x_form,
@@ -201,6 +221,7 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
             k.zero_centered,
             has_mrope,
             qkv,
+            k.k_plain,
             k.rope_mode,
             k.rope_xor,
             k.x_form,
@@ -215,6 +236,7 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
             k.zero_centered,
             has_mrope,
             qkv,
+            k.k_plain,
             k.rope_mode,
             k.rope_xor,
             k.x_form,
@@ -229,6 +251,7 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
             k.zero_centered,
             has_mrope,
             qkv,
+            k.k_plain,
             k.rope_mode,
             k.rope_xor,
             k.x_form,
@@ -252,12 +275,25 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
             )
         });
     }
+    if k.k_plain {
+        raw.params
+            .retain(|p| !matches!(p.name(), "x" | "w" | "k_out"));
+    } else {
+        raw.params
+            .retain(|p| !matches!(p.name(), "q_row_stride" | "v_row_stride" | "v_offset"));
+    }
     kept::attach(raw, k.kept)
 }
 
 fn norm_scatter_source(k: &KvNormScatter) -> Source {
     let body = norm_scatter_body(k);
-    let kind = if k.qkv() {
+    let kind = if k.k_plain {
+        match k.rope_mode {
+            ROPE_ADJ => "qk_rope_adj",
+            ROPE_HALF => "qk_rope_half",
+            _ => "qk_rms",
+        }
+    } else if k.qkv() {
         match k.rope_mode {
             ROPE_ADJ => "qkv_rope_adj",
             ROPE_HALF => "qkv_rope_half",
@@ -305,27 +341,41 @@ fn norm_scatter_source(k: &KvNormScatter) -> Source {
 }
 
 fn norm_scatter_launches(k: &KvNormScatter, step: &Step) -> Vec<Launch> {
-    let mut args = vec![step.read(0), step.read(1), step.read(2)];
+    let mut args = if k.k_plain {
+        vec![step.read(1), step.read(2)]
+    } else {
+        vec![step.read(0), step.read(1), step.read(2)]
+    };
     let mut next_r = 3;
     if k.has_mrope() {
         args.push(step.read(next_r));
         next_r += 1;
     }
-    if k.weighted {
-        args.push(step.read(next_r));
-        next_r += 1;
-    }
-    if k.qkv() {
-        args.push(step.read(next_r));
-        args.push(step.read(next_r + 1));
+    if k.k_plain {
+        args.push(step.read(0));
+        args.push(step.read(0));
         if k.weighted {
-            args.push(step.read(next_r + 2));
+            args.push(step.read(next_r));
         }
-    }
-    args.push(step.out());
-    if k.qkv() {
+        args.push(step.out());
         args.push(step.out_at(1));
-        args.push(step.out_at(2));
+    } else {
+        if k.weighted {
+            args.push(step.read(next_r));
+            next_r += 1;
+        }
+        if k.qkv() {
+            args.push(step.read(next_r));
+            args.push(step.read(next_r + 1));
+            if k.weighted {
+                args.push(step.read(next_r + 2));
+            }
+        }
+        args.push(step.out());
+        if k.qkv() {
+            args.push(step.out_at(1));
+            args.push(step.out_at(2));
+        }
     }
     args.extend(step.kept_for(k.kept, !k.sparse));
     args.push(Arg::count(k.head_rows()));
@@ -333,6 +383,11 @@ fn norm_scatter_launches(k: &KvNormScatter, step: &Step) -> Vec<Launch> {
     if k.qkv() {
         args.push(Arg::count(k.q_heads));
         args.push(Arg::count(k.q_stride));
+    }
+    if k.k_plain {
+        args.push(Arg::count(k.q_row_stride));
+        args.push(Arg::count(k.v_row_stride));
+        args.push(Arg::count(k.v_offset));
     }
     args.extend([k.head_width, k.total_width, k.turned].map(Arg::count));
     if k.has_mrope() {
@@ -356,7 +411,9 @@ fn norm_scatter_load(k: &KvNormScatter) -> Load {
     let kv_elems = k.tok_rows * k.total_width;
     let q_elems = k.tok_rows * k.q_heads * k.head_width;
     let x_bytes = k.x_form.bytes(kv_elems) as f64;
-    let mut reads = if k.qkv() {
+    let mut reads = if k.k_plain {
+        vec![k.x_form.bytes(q_elems) as f64, x_bytes]
+    } else if k.qkv() {
         vec![k.x_form.bytes(q_elems) as f64, x_bytes, x_bytes]
     } else if k.cached() {
         vec![x_bytes]
@@ -365,10 +422,12 @@ fn norm_scatter_load(k: &KvNormScatter) -> Load {
     };
     if k.weighted {
         let wb = k.w_form.bytes(k.head_width) as f64;
-        reads.push(if k.qkv() { 2.0 * wb } else { wb });
+        reads.push(if k.qkv() && !k.k_plain { 2.0 * wb } else { wb });
     }
     reads.push((8 * k.tok_rows) as f64);
-    let written = if k.qkv() {
+    let written = if k.k_plain {
+        (k.out_form.bytes(kv_elems) + k.q_form.bytes(q_elems)) as f64
+    } else if k.qkv() {
         (2 * k.out_form.bytes(kv_elems) + k.q_form.bytes(q_elems)) as f64
     } else {
         k.out_form.bytes(kv_elems) as f64
@@ -623,112 +682,26 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvNormScatter, Vec<Read>)> {
     if tree.elements(input_id) != tok_rows * total_width {
         return None;
     }
-    let float_ok = |d: DType| matches!(d, DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8);
-    if !float_ok(in_node.form.dtype()) || !float_ok(node.form.dtype()) {
+    if !qsa_qk::float_ok(in_node.form.dtype()) || !qsa_qk::float_ok(node.form.dtype()) {
         return None;
     }
-    let w_form = match nm.weight {
-        Some(w_id) => {
-            let wn = tree.node(w_id);
-            if tree.elements(w_id) != head_width || !float_ok(wn.form.dtype()) {
-                return None;
-            }
-            plain(wn.form)
-        }
-        None => F32_FORM,
-    };
-    let target = tessera_lower::module::Target {
-        rows: tok_rows as u64,
-        chip: &tree.chip,
-    };
-    let cap = Tune::at(&tree.knobs, target).vec();
-    let vec = if cap < WIDE as usize { 1 } else { WIDE };
-    let lane_cap = tree.lanes * WIDE as usize;
-    let chunks = if vec != WIDE {
-        0u32
-    } else if head_width <= lane_cap {
-        1
-    } else if head_width <= lane_cap * 2 {
-        2
-    } else {
-        0
-    };
-    let (rope_mode, rope_xor, theta, turned, rotary_width, mrope) = match rope {
-        None => (ROPE_NONE, 0, 10_000.0, head_width / 2, head_width, None),
-        Some(rm) if rm.pairs == Pairs::Adjacent && rm.mrope.is_none() && chunks > 0 => {
-            let rot_w = rm.rotary_width.unwrap_or(head_width);
-            (
-                ROPE_ADJ,
-                0,
-                rm.theta,
-                rm.turned.map_or(rot_w / 2, |v| v as usize),
-                rot_w,
-                None,
-            )
-        }
-        Some(rm) if rm.pairs == Pairs::Halves && chunks > 0 && tree.lanes == 32 => {
-            let rot_w = rm.rotary_width.unwrap_or(head_width);
-            let turned = rm.turned.map_or(rot_w / 2, |v| v as usize);
-            let xor = if rot_w <= lane_cap {
-                if !rot_w.is_multiple_of(8) || !(rot_w / 8).is_power_of_two() {
-                    return None;
-                }
-                (rot_w / 8) as u32
-            } else if chunks == 2 && rot_w == lane_cap * 2 && rm.mrope.is_none() {
-                0
-            } else {
-                return None;
-            };
-            (ROPE_HALF, xor, rm.theta, turned, rot_w, rm.mrope)
-        }
-        Some(_) => return None,
-    };
-    let (mrope_id, mrope_s1, mrope_s2) = match mrope {
-        Some((id, s1, s2)) => (Some(id), s1, s2),
-        None => (None, 0, 0),
-    };
-    let k = KvNormScatter {
-        vec,
-        lanes: tree.lanes,
+    qsa_qk::build_scatter(
+        tree,
+        false,
         tok_rows,
         heads,
-        q_heads: 0,
-        q_stride: head_width,
-        head_width,
         total_width,
-        slots: node.shape[0],
+        node.shape[0],
         context,
-        is_clip: nm.is_clip,
-        weighted: nm.weight.is_some(),
-        zero_centered: nm.zero_centered,
-        mrope_s1,
-        mrope_s2,
-        rope_mode,
-        rope_xor,
-        rotary_width,
-        turned,
-        threshold: nm.threshold,
-        eps: nm.eps,
-        theta,
+        index,
         kept,
-        sparse: tree.is_sparse_kept(index),
-        x_form: plain(in_node.form),
-        w_form,
-        out_form: writable(node.form),
-        q_form: F32_FORM,
-    };
-    let mut reads = vec![
-        Read::Node(input_id),
-        Read::Node(slots),
-        Read::Node(positions),
-    ];
-    if let Some(mr_id) = mrope_id {
-        reads.push(Read::Node(mr_id));
-    }
-    if let Some(w_id) = nm.weight {
-        reads.push(Read::Node(w_id));
-    }
-    Some((k, reads))
+        &nm,
+        rope,
+        plain(in_node.form),
+        writable(node.form),
+        F32_FORM,
+        [input_id, slots, positions],
+    )
 }
 
 fn peel_q_input(
@@ -875,7 +848,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let out = k.tok_rows * k.total_width;
         return Some(vec![Draft::new(k, reads, out)]);
     }
-    Some(vec![find_qkv_site(tree, at)?])
+    if let Some(qkv) = find_qkv_site(tree, at) {
+        return Some(vec![qkv]);
+    }
+    Some(vec![qsa_qk::find_qsa_qk_site(tree, at)?])
 }
 
 tessera_lower::rule!("kv_norm_scatter", propose);
