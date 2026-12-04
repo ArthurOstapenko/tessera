@@ -1,6 +1,6 @@
 //! Knobs the scheduler reads each step, scoped by decoding answers.
 
-use super::{Batch, Seq};
+use super::{Batch, Policy, Seq};
 use crate::kept::Kept;
 use crate::{Engine, Error, Row};
 use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT};
@@ -46,6 +46,18 @@ impl Engine {
         self.device.knobs.at(kernel, name, &self.target(decoding))
     }
 
+    /// `batch:decode_steps` by the count of decoding answers.
+    pub(super) fn decode_steps(&self) -> Box<dyn Fn(usize) -> usize> {
+        let (knobs, chip) = (self.device.knobs.clone(), self.device.platform.arch.clone());
+        Box::new(move |decoding| {
+            let target = Target {
+                rows: decoding as u64,
+                chip: &chip,
+            };
+            BatchKnobs::at(&knobs, target).decode_steps()
+        })
+    }
+
     /// Idle pool size threshold as a percent of minimum pages.
     pub(super) fn keep_percent(&self) -> usize {
         KvKnobs::at(&self.device.knobs, self.target(0)).keep_percent()
@@ -67,11 +79,16 @@ impl Engine {
     }
 }
 
+/// Answers among `seqs` that feed one decode row next step.
+fn decoding(seqs: &[Seq]) -> usize {
+    let one = |s: &&Seq| !s.prefilling() && s.pending() > 0;
+    seqs.iter().filter(one).count()
+}
+
 impl Batch<'_> {
     /// Answers that feed one decode row next step.
     pub(super) fn decoding(&self) -> usize {
-        let one = |s: &&Seq| !s.prefilling() && s.pending() > 0;
-        self.active.iter().filter(one).count()
+        decoding(&self.active)
     }
 
     /// The most rows one step feeds.
@@ -94,48 +111,10 @@ impl Batch<'_> {
         (rows, cap.map_or(rows, |cap| rows.min(decoding + cap)))
     }
 
-    /// The policy's rows. A held step offers it answers alone.
-    pub(super) fn pick(&mut self, budget: usize) -> Vec<Row> {
-        let ready = |s: &Seq| !s.bulk() && s.pending() > 0;
-        if self.held == 0 || !self.active.iter().any(Seq::bulk) || !self.active.iter().any(ready) {
-            return self.policy.pick(&self.active, budget);
-        }
-        let all = std::mem::take(&mut self.active).into_iter().enumerate();
-        let (offered, mut rest): (Vec<_>, Vec<_>) = all.partition(|(_, s)| ready(s));
-        let (at, offered): (Vec<usize>, Vec<Seq>) = offered.into_iter().unzip();
-        let rows = self.policy.pick(&offered, budget);
-        rest.extend(at.into_iter().zip(offered));
-        rest.sort_by_key(|&(at, _)| at);
-        self.active = rest.into_iter().map(|(_, s)| s).collect();
-        match rows.is_empty() {
-            true => self.policy.pick(&self.active, budget),
-            false => rows,
-        }
-    }
-
-    /// Ends the hold when only prompts are left.
-    pub(super) fn drop_hold(&mut self) {
-        let context = self.engine.context;
-        let feeds = |s: &Seq| !s.bulk() && s.pending() > 0 && s.fed + s.pending() <= context;
-        if self.held > 0 && !self.active.iter().any(feeds) {
-            self.held = 0;
-        }
-    }
-
-    /// Arms `batch:decode_steps` when prompt rows join answer rows.
-    pub(super) fn hold(&mut self, owners: &[(usize, bool)]) {
-        let bulk = owners
-            .iter()
-            .filter(|&&(at, _)| self.active[at].bulk())
-            .count();
-        self.held = match (bulk, owners.len() - bulk) {
-            (_, 0) => 0,
-            (0, _) => self.held.saturating_sub(1),
-            _ => {
-                let target = self.engine.target(self.decoding());
-                BatchKnobs::at(&self.engine.device.knobs, target).decode_steps()
-            }
-        };
+    /// Tells the policy which answers the last launch fed.
+    pub(super) fn launched(&mut self, owners: &[(usize, bool)]) {
+        let at: Vec<usize> = owners.iter().map(|&(at, _)| at).collect();
+        self.policy.fed(&self.active, &at);
     }
 
     /// `pages` grown by `kv:grow_percent`, doubled by default.
@@ -272,6 +251,76 @@ impl Engine {
     /// Drops host-backed landmark snapshots owned by `slot`.
     pub fn clear_state_snaps(&mut self, slot: u32) {
         self.runner.clear_state_snaps(slot);
+    }
+}
+
+/// Feeds answers alone for `batch:decode_steps` steps after mixed ones.
+pub struct Hold {
+    inner: Box<dyn Policy>,
+    /// Held steps by the count of decoding answers.
+    steps: Box<dyn Fn(usize) -> usize>,
+    /// Answer-only steps left.
+    held: usize,
+}
+
+impl Hold {
+    pub fn new(inner: Box<dyn Policy>, steps: Box<dyn Fn(usize) -> usize>) -> Self {
+        Self {
+            inner,
+            steps,
+            held: 0,
+        }
+    }
+
+    /// Ends the hold unless an answer row can feed.
+    pub(crate) fn release(&mut self, feeds: bool) {
+        if !feeds {
+            self.held = 0;
+        }
+    }
+
+    /// Whether a step with these rows offers answers alone.
+    pub(crate) fn holds(&self, bulk: bool, answers: bool) -> bool {
+        self.held > 0 && bulk && answers
+    }
+
+    /// Counts a launch of `bulk` prompt and `answers` answer owners.
+    pub(crate) fn launched(&mut self, bulk: usize, answers: usize, decoding: usize) {
+        self.held = match (bulk, answers) {
+            (_, 0) => 0,
+            (0, _) => self.held.saturating_sub(1),
+            _ => (self.steps)(decoding),
+        };
+    }
+}
+
+impl Policy for Hold {
+    fn pick(&mut self, seqs: &[&Seq], budget: usize) -> Vec<Row> {
+        let ready = |s: &&Seq| !s.bulk() && s.pending() > 0;
+        if self.holds(seqs.iter().any(|s| s.bulk()), seqs.iter().any(ready)) {
+            let offered: Vec<&Seq> = seqs.iter().copied().filter(ready).collect();
+            let rows = self.inner.pick(&offered, budget);
+            if !rows.is_empty() {
+                return rows;
+            }
+        }
+        self.inner.pick(seqs, budget)
+    }
+
+    fn victim(&mut self, seqs: &[Seq]) -> Option<usize> {
+        self.inner.victim(seqs)
+    }
+
+    fn turn(&mut self, seqs: &[Seq], context: usize) {
+        let feeds = |s: &Seq| !s.bulk() && s.pending() > 0 && s.fed + s.pending() <= context;
+        self.release(seqs.iter().any(feeds));
+        self.inner.turn(seqs, context);
+    }
+
+    fn fed(&mut self, seqs: &[Seq], owners: &[usize]) {
+        let bulk = owners.iter().filter(|&&at| seqs[at].bulk()).count();
+        self.launched(bulk, owners.len() - bulk, decoding(seqs));
+        self.inner.fed(seqs, owners);
     }
 }
 

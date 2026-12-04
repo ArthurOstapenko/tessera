@@ -1,3 +1,4 @@
+use crate::schedule::Hold;
 use crate::testing::{host_settings, open_target};
 use crate::{
     Allowed, Batch, Engine, Event, Fair, Fault, Guide, Read, Recipe, Request, Settings, Sink,
@@ -370,6 +371,28 @@ fn prefill_rows_cap() {
     );
     assert!(guided(&["batch:rows=5", "batch:decode_steps=2"]) < guided(&["batch:rows=5"]));
     assert_eq!(drained(true), drained(false));
+    assert_eq!(held(), [true, true, false, false, true, false]);
+}
+
+/// Whether `Hold` offers answers alone after each launch.
+fn held() -> Vec<bool> {
+    let mut hold = Hold::new(Box::new(Fair), Box::new(|decoding| decoding + 1));
+    // Prompt owners, answer owners, and whether an answer can feed.
+    let launches = [
+        (1, 1, true),
+        (0, 2, true),
+        (0, 2, true),
+        (1, 1, false),
+        (1, 1, true),
+        (1, 0, true),
+    ];
+    let mut out = Vec::new();
+    for (bulk, answers, feeds) in launches {
+        hold.launched(bulk, answers, 1);
+        hold.release(feeds);
+        out.push(hold.holds(true, true));
+    }
+    out
 }
 
 /// Token events into a shared count.

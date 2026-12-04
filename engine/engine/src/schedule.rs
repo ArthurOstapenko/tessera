@@ -19,6 +19,8 @@ mod marks;
 mod runtime;
 mod warm;
 
+pub use runtime::Hold;
+
 use warm::Visit;
 
 crate::metric_registry!(REQUESTS = "requests");
@@ -159,19 +161,25 @@ impl Picked {
 
 /// Which rows the next step feeds, within a row budget.
 pub trait Policy {
-    fn pick(&mut self, seqs: &[Seq], budget: usize) -> Vec<Row>;
+    fn pick(&mut self, seqs: &[&Seq], budget: usize) -> Vec<Row>;
 
     /// The answer to pause when the shared pool fills.
     fn victim(&mut self, seqs: &[Seq]) -> Option<usize> {
         seqs.len().checked_sub(1)
     }
+
+    /// Starts a step, before waiting answers join.
+    fn turn(&mut self, _seqs: &[Seq], _context: usize) {}
+
+    /// After a launch fed rows of each `seqs[at]`.
+    fn fed(&mut self, _seqs: &[Seq], _owners: &[usize]) {}
 }
 
 /// Decodes first, then prompts contiguously within the budget.
 pub struct Fair;
 
 impl Policy for Fair {
-    fn pick(&mut self, seqs: &[Seq], budget: usize) -> Vec<Row> {
+    fn pick(&mut self, seqs: &[&Seq], budget: usize) -> Vec<Row> {
         let mut rows: Vec<Row> = seqs
             .iter()
             .filter(|s| !s.prefilling())
@@ -272,8 +280,6 @@ pub struct Batch<'a> {
     reuse_exact: bool,
     /// The most rows one step feeds, when asked.
     budget: Option<usize>,
-    /// Answer-only steps left before prompt rows again.
-    held: usize,
     /// Waiting answers stay waiting.
     closed: bool,
     /// Saved prompt prefixes, when asked.
@@ -412,6 +418,7 @@ impl<'a> Batch<'a> {
         if let Some(lanes) = &mut engine.lanes {
             lanes.reset();
         }
+        let policy = Box::new(Hold::new(policy, engine.decode_steps()));
         let mut batch = Self {
             engine,
             policy,
@@ -423,7 +430,6 @@ impl<'a> Batch<'a> {
             kept: None,
             reuse_exact: false,
             budget: None,
-            held: 0,
             closed: false,
             marks: None,
         };
@@ -851,13 +857,14 @@ impl<'a> Batch<'a> {
     }
 
     fn turn(&mut self) -> Result<bool, Error> {
-        self.drop_hold();
+        self.policy.turn(&self.active, self.engine.context);
         self.admit()?;
         let read = self.read()?;
         self.fit();
         let (budget, mixed) = self.rows();
         let rows = loop {
-            let mut rows = self.pick(mixed);
+            let seqs: Vec<&Seq> = self.active.iter().collect();
+            let mut rows = self.policy.pick(&seqs, mixed);
             self.trim_rows(&mut rows);
             if rows.is_empty() {
                 return Ok(read);
@@ -895,7 +902,7 @@ impl<'a> Batch<'a> {
                 }
             }
             self.engine.fill(&rows)?;
-            self.hold(&owners);
+            self.launched(&owners);
             for &(at, _) in &owners {
                 let seq = &mut self.active[at];
                 if sampling {
@@ -955,7 +962,7 @@ impl<'a> Batch<'a> {
             (false, false, Some(allowed)) => Picked::Ids(self.engine.last_guided(&rows, &allowed)?),
             (false, false, None) => Picked::Ids(self.engine.last(&rows)?),
         };
-        self.hold(&owners);
+        self.launched(&owners);
         // Each answer takes its rows and its last pick.
         let mut i = 0;
         while i < self.active.len() {
