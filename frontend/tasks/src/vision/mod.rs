@@ -3,6 +3,7 @@
 pub(crate) mod glm53;
 #[cfg(test)]
 mod glm53_test;
+mod inkling2;
 pub(crate) mod nemotron_parse;
 pub mod tower;
 
