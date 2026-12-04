@@ -607,45 +607,29 @@ pub(crate) struct MoeChain {
     pub(crate) pre_min: usize,
 }
 
-pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
-    let node = tree.node(at);
-    let Term::Op(Op::Mix(axis)) = node.term else {
-        return None;
-    };
-    if !matches!(node.form.name(), "f32" | "bf16") {
-        return None;
-    }
-    let &[down_at, w_t] = node.args.as_slice() else {
-        return None;
-    };
-    if tree.root(down_at) || !matches!(tree.node(w_t).form.name(), "f32" | "bf16") {
-        return None;
-    }
-    let ax = axis as usize;
-    let xs = &tree.node(down_at).shape;
-    if xs.len() < 2 || ax + 2 != xs.len() {
-        return None;
-    }
-    let k_top = xs[ax];
-    let rows: usize = xs[..ax].iter().product();
-    let out_dim = xs[ax + 1];
-    let total_rows = rows * k_top;
-    if rows == 0
-        || k_top <= 1
-        || u16::try_from(k_top).is_err()
-        || tree.elements(w_t) != total_rows
-        || tree.elements(at) != rows * out_dim
-    {
-        return None;
-    }
+/// Coded down, gate and up of a gated MoE chain.
+pub(crate) struct CodedChain {
+    pub(crate) down: Coded,
+    pub(crate) down_reads: Vec<T>,
+    pub(crate) dk2: u32,
+    pub(crate) dbook: u32,
+    pub(crate) gate: Coded,
+    pub(crate) gate_reads: Vec<T>,
+    pub(crate) gk2: u32,
+    pub(crate) gbook: u32,
+    pub(crate) up: Coded,
+    pub(crate) up_reads: Vec<T>,
+    pub(crate) uk2: u32,
+    pub(crate) ubook: u32,
+    /// The compute all three projections share.
+    pub(crate) compute: Compute,
+}
 
+/// Walks the rotated trellis down, gate and up below `down_at`.
+pub(crate) fn walk_chain(tree: &Tree, down_at: T) -> Option<CodedChain> {
     let (down, down_reads) = Coded::find_capped(tree, down_at, BLOCK)?;
     let (dk2, dbook) = parse_trellis(&down)?;
-    let pre_min = prefill_min_rows(tree, down.count);
-    let down_ok = down.turned
-        && matches!(down.post, 0 | 1)
-        && (down.repeat, down.n, down.rows) == (1, out_dim, total_rows);
-    if !down_ok {
+    if !down.turned || !matches!(down.post, 0 | 1) || down.repeat != 1 {
         return None;
     }
 
@@ -657,7 +641,7 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
     let gate_ok = gate.turned
         && matches!(gate.post, 2 | 4 | 7)
         && (gate.rows, gate.n, gate.count, gate.first, gate_reads[2])
-            == (total_rows, down.k, down.count, down.first, down_reads[2]);
+            == (down.rows, down.k, down.count, down.first, down_reads[2]);
     if !gate_ok {
         return None;
     }
@@ -679,7 +663,7 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
             up_reads[0],
             up_reads[2],
         ) == (
-            total_rows,
+            gate.rows,
             gate.n,
             gate.k,
             gate.count,
@@ -692,18 +676,108 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
         return None;
     }
 
-    // Require Compute::Bf16 on every projection.
-    let bf16_all = [
-        (down_at, down_reads.get(5).copied()),
-        (gate_t, Some(up_t)),
-        (up_t, None),
-    ]
-    .into_iter()
-    .all(|(node_t, skip)| coded_compute(tree, node_t, skip) == Some(Compute::Bf16));
-    if !bf16_all {
+    let compute = coded_compute(tree, down_at, down_reads.get(5).copied())?;
+    let shared = [(gate_t, Some(up_t)), (up_t, None)]
+        .into_iter()
+        .all(|(node_t, skip)| coded_compute(tree, node_t, skip) == Some(compute));
+    shared.then_some(CodedChain {
+        down,
+        down_reads,
+        dk2,
+        dbook,
+        gate,
+        gate_reads,
+        gk2,
+        gbook,
+        up,
+        up_reads,
+        uk2,
+        ubook,
+        compute,
+    })
+}
+
+/// A Mix over the top-k axis of down rows.
+pub(crate) struct MixSite {
+    pub(crate) down_at: T,
+    pub(crate) w_t: T,
+    pub(crate) rows: usize,
+    pub(crate) k_top: usize,
+    pub(crate) out_dim: usize,
+    pub(crate) w_bf16: bool,
+    pub(crate) out_bf16: bool,
+}
+
+pub(crate) fn match_mix(tree: &Tree, at: T) -> Option<MixSite> {
+    let node = tree.node(at);
+    let Term::Op(Op::Mix(axis)) = node.term else {
+        return None;
+    };
+    if !matches!(node.form.name(), "f32" | "bf16") {
         return None;
     }
+    let &[down_at, w_t] = node.args.as_slice() else {
+        return None;
+    };
+    if tree.root(down_at) || !matches!(tree.node(w_t).form.name(), "f32" | "bf16") {
+        return None;
+    }
+    let ax = axis as usize;
+    let xs = &tree.node(down_at).shape;
+    if xs.len() < 2 || ax + 2 != xs.len() {
+        return None;
+    }
+    let k_top = xs[ax];
+    let rows: usize = xs[..ax].iter().product();
+    let out_dim = xs[ax + 1];
+    if rows == 0
+        || k_top <= 1
+        || u16::try_from(k_top).is_err()
+        || tree.elements(w_t) != rows * k_top
+        || tree.elements(at) != rows * out_dim
+    {
+        return None;
+    }
+    Some(MixSite {
+        down_at,
+        w_t,
+        rows,
+        k_top,
+        out_dim,
+        w_bf16: tree.node(w_t).form.name() == "bf16",
+        out_bf16: node.form.name() == "bf16",
+    })
+}
 
+pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
+    let MixSite {
+        down_at,
+        w_t,
+        rows,
+        k_top,
+        out_dim,
+        ..
+    } = match_mix(tree, at)?;
+    let total_rows = rows * k_top;
+    let CodedChain {
+        down,
+        down_reads,
+        dk2,
+        dbook,
+        gate,
+        gate_reads,
+        gk2,
+        gbook,
+        up,
+        up_reads,
+        uk2,
+        ubook,
+        compute,
+    } = walk_chain(tree, down_at)?;
+    if compute != Compute::Bf16 || (down.n, down.rows) != (out_dim, total_rows) {
+        return None;
+    }
+    let pre_min = prefill_min_rows(tree, down.count);
     let (x_in, x_bf16, signs_in) = match match_signs_in(tree, gate_reads[0], gate.k) {
         Some((src, src_bf16, vec, vec_bf16)) => (src, src_bf16, Some((vec, vec_bf16))),
         None => (gate_reads[0], gate.x_bf16, None),

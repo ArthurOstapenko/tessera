@@ -1,5 +1,6 @@
 //! CUDA picked trellis matmul for MoE experts.
 
+use super::moe_decode::{CodedChain, MixSite, match_mix, walk_chain};
 use super::moe_split::{DecodeKnobs, apply_decode_trip, propose_split};
 use super::{
     PtrCastBf16, arg_bits, elem, find_matmul, is_k2_form, k2_l2_ok, max_tiles, meta_len, mx8_codes,
@@ -7,12 +8,12 @@ use super::{
     trellis_source_with,
 };
 use crate::{Backend, cuda_rule, f32_only, io_defs, needs};
-use tessera_graph::{Op, Order};
+use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Coded, group_launch};
 use tessera_lower::{
-    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
 use tessera_mem::trellis::{parse_form_half, parse_mix_form};
 
@@ -653,64 +654,33 @@ pub(crate) fn group_bm(tree: &Tree, rows: usize, count: usize) -> usize {
 }
 
 /// Fuses picked MoE prefill: PickGroup + ptr_prep2 + up + gate(ROT_OUT) + down(+Mix).
-fn try_fuse_moe_prefill(
-    tree: &Tree,
-    down_at: T,
-    mix: Option<(T, usize, usize, bool, bool)>,
-) -> Option<Vec<Draft>> {
-    let (mut down, down_reads) = Coded::find_capped(tree, down_at, BLOCK)?;
-    let (d_bits, d_book) = parse_trellis(&down)?;
-    let pre_min = prefill_min_rows(tree, down.count);
-    if !down.turned || !matches!(down.post, 0 | 1) || down.repeat != 1 || down.rows < pre_min {
+fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Option<Vec<Draft>> {
+    let CodedChain {
+        mut down,
+        down_reads,
+        dk2,
+        dbook,
+        mut gate,
+        gate_reads,
+        gk2,
+        gbook,
+        mut up,
+        up_reads,
+        uk2,
+        ubook,
+        compute,
+    } = walk_chain(tree, down_at)?;
+    if down.rows < prefill_min_rows(tree, down.count) || gate.rows <= gate.repeat {
         return None;
     }
-    let gate_t = down_reads[0];
-    if tree.root(gate_t) {
-        return None;
-    }
-    let (mut gate, gate_reads) = Coded::find_capped(tree, gate_t, BLOCK)?;
-    let (g_bits, g_book) = parse_trellis(&gate)?;
-    if !gate.turned
-        || !matches!(gate.post, 2 | 4 | 7)
-        || gate.rows != down.rows
-        || gate.n != down.k
-        || gate.count != down.count
-        || gate.first != down.first
-        || gate_reads[2] != down_reads[2]
-    {
-        return None;
-    }
-    let up_t = *gate_reads.get(5)?;
-    if tree.root(up_t) {
-        return None;
-    }
-    let (mut up, up_reads) = Coded::find_capped(tree, up_t, BLOCK)?;
-    let (u_bits, u_book) = parse_trellis(&up)?;
-    if !up.turned
-        || !matches!(up.post, 0 | 3 | 6)
-        || up.rows != gate.rows
-        || up.n != gate.n
-        || up.k != gate.k
-        || up.count != gate.count
-        || up.first != gate.first
-        || up.repeat != gate.repeat
-        || up_reads[0] != gate_reads[0]
-        || up_reads[2] != gate_reads[2]
-        || gate.rows <= gate.repeat
-    {
-        return None;
-    }
-    let down_c = coded_compute(tree, down_at, down_reads.get(5).copied())?;
-    let gate_c = coded_compute(tree, gate_t, Some(up_t))?;
-    let up_c = coded_compute(tree, up_t, None)?;
-    let k2 = !mx8_codes(&[(g_bits, g_book), (u_bits, u_book), (d_bits, d_book)]);
+    let k2 = !mx8_codes(&[(gk2, gbook), (uk2, ubook), (dk2, dbook)]);
     let tune = PickedTune::of(&tree.knobs);
     // Exact fuses only chains with the grouped path's rounding.
     let declined = k2 || mix.is_some() || down.x_bf16 || down.rows < tune.group_min_rows();
-    if gate_c != down_c || up_c != down_c || (down_c == Compute::Exact && declined) {
+    if compute == Compute::Exact && declined {
         return None;
     }
-    let mx8 = down_c == Compute::Bf16 && !k2;
+    let mx8 = compute == Compute::Bf16 && !k2;
     let bm = prefill_bm(tree, down.rows, down.count, mx8);
     let prep_blk = tune.prep_min_blocks().map(|v| v as u32);
     let pre_blk = tune.pre_min_blocks().map(|v| v as u32);
@@ -720,20 +690,16 @@ fn try_fuse_moe_prefill(
     gate.y_bf16 = false;
 
     let (mix_flags, mix_k, out_len, cast_bf16) = match mix {
-        Some((w_t, k_top, inner, w_bf16, out_bf16)) => {
-            if inner != down.n
-                || tree.elements(w_t) != down.rows
-                || !down.rows.is_multiple_of(k_top)
-                || u16::try_from(k_top).is_err()
-            {
+        Some(mx) => {
+            if (down.n, down.rows) != (mx.out_dim, mx.rows * mx.k_top) {
                 return None;
             }
             let in_bf16 = down.y_bf16;
             down.y_bf16 = false;
             let flags = PTR_MIX_OUT
-                | if w_bf16 { PTR_MIX_W_BF16 } else { 0 }
+                | if mx.w_bf16 { PTR_MIX_W_BF16 } else { 0 }
                 | if in_bf16 { PTR_MIX_IN_BF16 } else { 0 };
-            (flags, k_top as u32, (down.rows / k_top) * down.n, out_bf16)
+            (flags, mx.k_top as u32, mx.rows * down.n, mx.out_bf16)
         }
         None => (0, 0, down.rows * down.n, false),
     };
@@ -753,8 +719,8 @@ fn try_fuse_moe_prefill(
     };
     let up_k = PickedPrefill {
         site: up,
-        bits: u_bits,
-        book: u_book,
+        bits: uk2,
+        book: ubook,
         bm,
         mx8,
         min_blocks: pre_blk,
@@ -763,8 +729,8 @@ fn try_fuse_moe_prefill(
     };
     let gate_k = PickedPrefill {
         site: gate,
-        bits: g_bits,
-        book: g_book,
+        bits: gk2,
+        book: gbook,
         bm,
         mx8,
         min_blocks: pre_blk,
@@ -773,8 +739,8 @@ fn try_fuse_moe_prefill(
     };
     let down_k = PickedPrefill {
         site: down,
-        bits: d_bits,
-        book: d_book,
+        bits: dk2,
+        book: dbook,
         bm,
         mx8,
         min_blocks: pre_blk,
@@ -791,8 +757,8 @@ fn try_fuse_moe_prefill(
     if down.post == 1 {
         down_pre_reads.push(Read::Node(down_reads[5]));
     }
-    if let Some((weights_t, _, _, _, _)) = mix {
-        down_pre_reads.push(Read::Node(weights_t));
+    if let Some(mx) = mix {
+        down_pre_reads.push(Read::Node(mx.w_t));
     }
 
     let mut drafts = vec![
@@ -843,31 +809,10 @@ fn try_fuse_moe_prefill(
 
 /// Matches MXFP8 large-tile picked trellis prefill and fused MoE + Mix.
 fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let node = tree.node(at);
-    if let Term::Op(Op::Mix(axis)) = node.term
-        && matches!(node.form.name(), "f32" | "bf16")
-        && let &[x_t, w_t] = node.args.as_slice()
-        && !tree.root(x_t)
-        && matches!(tree.node(w_t).form.name(), "f32" | "bf16")
+    if let Some(mx) = match_mix(tree, at)
+        && let Some(fused) = try_fuse_moe_prefill(tree, mx.down_at, Some(&mx))
     {
-        let out_bf16 = node.form.name() == "bf16";
-        let w_bf16 = tree.node(w_t).form.name() == "bf16";
-        let ax = axis as usize;
-        let xs = &tree.node(x_t).shape;
-        if xs.len() >= 2 && ax + 2 == xs.len() {
-            let k_top = xs[ax];
-            let outer: usize = xs[..ax].iter().product();
-            let inner = xs[ax + 1];
-            if k_top > 1
-                && u16::try_from(k_top).is_ok()
-                && tree.elements(w_t) == outer * k_top
-                && tree.elements(at) == outer * inner
-                && let Some(fused) =
-                    try_fuse_moe_prefill(tree, x_t, Some((w_t, k_top, inner, w_bf16, out_bf16)))
-            {
-                return Some(fused);
-            }
-        }
+        return Some(fused);
     }
     if let Some(fused) = try_fuse_moe_prefill(tree, at, None) {
         return Some(fused);
