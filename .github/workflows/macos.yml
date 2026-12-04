@@ -2,7 +2,7 @@ name: macOS
 
 # The Metal backend. Pull requests run scoped clippy, the platform table, and
 # digest-cached kernel compiles via workflow_call.
-# Pushes to main and the daily run add the workspace tests and keep
+# Pushes to main and the daily run execute the full workspace tests and keep
 # main's macOS build cache current.
 on:
   workflow_call:
@@ -25,12 +25,30 @@ on:
       install_test:
         type: boolean
         default: true
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/config.toml'
+      - '.config/nextest.toml'
+      - '.github/workflows/macos.yml'
+      - '.github/actions/rust-cache/**'
+      - 'engine/**'
+      - 'frontend/**'
+      - 'tools/**'
+      - 'examples/**'
   schedule:
     - cron: '0 9 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'push' && 'macos-main' || format('macos-{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && github.run_attempt == 1) }}
 
 env:
   CARGO_TERM_COLOR: always

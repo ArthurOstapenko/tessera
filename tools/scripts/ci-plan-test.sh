@@ -417,14 +417,14 @@ assert_eq push-cuda features true
 assert_eq push-cuda features_legs '["none","cuda","rocm"]'
 assert_eq push-cuda platforms_cuda true
 assert_eq push-cuda platforms_rocm false
-assert_eq push-cuda similarity true
+assert_eq push-cuda similarity false
 assert_eq push-cuda macos false
 
 run_case "$(printf 'tools/inspect/src/main.rs\n')" "" push ""
 assert_eq push-tools build true
 assert_eq push-tools clippy_crates '--workspace'
 assert_eq push-tools platforms false
-assert_eq push-tools similarity true
+assert_eq push-tools similarity false
 assert_eq push-tools macos false
 
 run_case "$(printf 'engine/rules/cuda-linear/src/lib.rs\n')" "" merge_group ""

@@ -1,0 +1,27 @@
+name: Simcheck warm
+
+# Periodically fills the near-copy embedding cache on main so pull requests
+# restore warm shards without blocking pushes to main.
+on:
+  schedule:
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: simcheck-warm
+  cancel-in-progress: true
+
+# actions: write deletes older simcheck2-* cache entries on main after save.
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  warm:
+    runs-on: [cpu, x64, md]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: kindlingai/tessera-stickler@v0.4.23
+        with:
+          include: simcheck
+          artifact-name: checks-simcheck

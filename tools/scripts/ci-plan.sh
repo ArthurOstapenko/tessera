@@ -253,7 +253,7 @@ def is_code_file($p):
 ($scope != "none") as $build |
 
 (
-  if $event == "merge_group" then false
+  if $event == "push" or $event == "merge_group" then false
   else (
     $empty_or_missing or
     ($ext_re | length) == 0 or

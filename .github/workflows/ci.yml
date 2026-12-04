@@ -64,7 +64,7 @@ jobs:
       arm64: ${{ steps.plan.outputs.arm64 }}
       arm64_crates: ${{ steps.plan.outputs.arm64_crates }}
       arm64_filter: ${{ steps.plan.outputs.arm64_filter }}
-      macos: ${{ steps.reuse.outputs.macos }}
+      macos: ${{ steps.plan.outputs.macos }}
       macos_crates: ${{ steps.plan.outputs.macos_crates }}
       macos_features: ${{ steps.plan.outputs.macos_features }}
       macos_kernels: ${{ steps.plan.outputs.macos_kernels }}
@@ -82,26 +82,18 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: tools/scripts/ci-plan.sh | tee -a "$GITHUB_OUTPUT"
-      # A push to main runs the full macOS job when its merge group did
-      # not, so a reused landing still gets those tests.
       - id: reuse
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_REF: ${{ github.event.merge_group.head_ref }}
           BUILD: ${{ steps.plan.outputs.build }}
-          PLAN_MACOS: ${{ steps.plan.outputs.macos }}
         run: |
           reuse=false
-          macos="$PLAN_MACOS"
           if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
             reuse=$(tools/scripts/queue-reuse.sh)
           fi
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
-            macos=true
-            if [ "$(tools/scripts/check-passed.sh "$GITHUB_SHA" 'macos / build')" = true ]; then macos=false; fi
-          fi
           [ "$reuse" = false ] || BUILD=false
-          printf 'build=%s\nreuse=%s\nmacos=%s\n' "$BUILD" "$reuse" "$macos" | tee -a "$GITHUB_OUTPUT"
+          printf 'build=%s\nreuse=%s\n' "$BUILD" "$reuse" | tee -a "$GITHUB_OUTPUT"
 
   lint:
     # Co-author trailers, formatting, unused dependencies, install smoke test,
@@ -383,21 +375,17 @@ jobs:
           lock-match: ${{ steps.rust-cache.outputs.lock-match }}
 
   macos:
-    # Scoped light checks on pull requests. The merge queue skips it, because
-    # macOS runners are scarce. A push to main runs the full job when its
-    # merge group did not.
+    # Scoped light checks on pull requests. Full main verification runs in macos.yml.
     needs: changes
-    if: >
-      github.event_name != 'merge_group' &&
-      needs.changes.outputs.build == 'true' && needs.changes.outputs.macos == 'true'
+    if: github.event_name == 'pull_request' && needs.changes.outputs.build == 'true' && needs.changes.outputs.macos == 'true'
     uses: ./.github/workflows/macos.yml
     with:
-      light: ${{ github.event_name == 'pull_request' }}
-      crates: ${{ github.event_name == 'pull_request' && (needs.changes.outputs.macos_crates || '--workspace') || '--workspace' }}
-      features: ${{ github.event_name != 'pull_request' || needs.changes.outputs.macos_features == 'true' }}
-      kernels: ${{ github.event_name != 'pull_request' || needs.changes.outputs.macos_kernels == 'true' }}
+      light: true
+      crates: ${{ needs.changes.outputs.macos_crates || '--workspace' }}
+      features: ${{ needs.changes.outputs.macos_features == 'true' }}
+      kernels: ${{ needs.changes.outputs.macos_kernels == 'true' }}
       ci_full: ${{ needs.changes.outputs.ci_full == 'true' }}
-      install_test: ${{ github.event_name != 'pull_request' || needs.changes.outputs.has_install == 'true' }}
+      install_test: ${{ needs.changes.outputs.has_install == 'true' }}
 
   arm64:
     # The aarch64 host paths (SIMD, JIT, proxy) that the x86_64 jobs do
@@ -441,22 +429,18 @@ jobs:
           lock-match: ${{ steps.rust-cache.outputs.lock-match }}
 
   similarity:
-    # Near-copies of code (stickler simcheck), compared by embeddings,
-    # and allow.toml pairs that allow nothing. The pull request ran it,
-    # so the merge queue skips it.
+    # Near-copies of code (stickler simcheck) on PRs with code, lint.toml, or
+    # allow.toml changes. Cache warming on main runs in simcheck-warm.yml.
     needs: changes
-    if: github.event_name != 'merge_group' && needs.changes.outputs.similarity == 'true'
+    if: github.event_name == 'pull_request' && needs.changes.outputs.similarity == 'true'
     # The org's build-pool runners for this org's branches (medium tier: peaks at
     # ~0.7 GiB and 4 CPUs). A fork's code runs on a hosted runner instead.
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","md"]') || 'ubuntu-latest' }}
-    permissions:
-      contents: read
-      actions: write
     steps:
       # Full history, so new files count from the base branch.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
       - uses: kindlingai/tessera-stickler@v0.4.23
         with:
