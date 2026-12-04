@@ -51,6 +51,67 @@ TESSERA_FN void delta_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
+TESSERA_FN void delta_tile_32x32(
+    const u16 s_buf[32][128],
+    const u16 s_sb[4][32][36],
+    float s_red[4][16][36],
+    float s_qs[32][32],
+    u16 s_ut_t[32][36],
+    u32 tid,
+    u32 warp,
+    u32 rg,
+    u32 col,
+    u32 k_base,
+    u32 c_len,
+    bool is_ws) {
+    #pragma unroll
+    for (u32 half = 0u; half < 2u; half++) {
+        u32 t_base = half * 16u;
+        float acc[4][4];
+        #pragma unroll
+        for (u32 nc = 0u; nc < 4u; nc++) {
+            acc[nc][0] = acc[nc][1] = acc[nc][2] = acc[nc][3] = 0.0f;
+        }
+        #pragma unroll
+        for (u32 ks = 0u; ks < 2u; ks++) {
+            u32 dk = ks * 16u;
+            u32 a[4];
+            a[0] = *reinterpret_cast<const u32*>(&s_buf[t_base + rg][k_base + dk + col]);
+            a[1] = *reinterpret_cast<const u32*>(&s_buf[t_base + rg + 8u][k_base + dk + col]);
+            a[2] = *reinterpret_cast<const u32*>(&s_buf[t_base + rg][k_base + dk + col + 8u]);
+            a[3] = *reinterpret_cast<const u32*>(&s_buf[t_base + rg + 8u][k_base + dk + col + 8u]);
+            #pragma unroll
+            for (u32 nc = 0u; nc < 4u; nc++) {
+                u32 b[2];
+                b[0] = *reinterpret_cast<const u32*>(&s_sb[warp][nc * 8u + rg][dk + col]);
+                b[1] = *reinterpret_cast<const u32*>(&s_sb[warp][nc * 8u + rg][dk + col + 8u]);
+                delta_mma_bf16(acc[nc], a, b);
+            }
+        }
+        #pragma unroll
+        for (u32 nc = 0u; nc < 4u; nc++) {
+            u32 vc0 = nc * 8u + col;
+            s_red[warp][rg][vc0] = acc[nc][0];
+            s_red[warp][rg][vc0 + 1u] = acc[nc][1];
+            s_red[warp][rg + 8u][vc0] = acc[nc][2];
+            s_red[warp][rg + 8u][vc0 + 1u] = acc[nc][3];
+        }
+        prim::block_sync();
+        for (u32 i = tid; i < 512u; i += 128u) {
+            u32 tr = i >> 5u;
+            u32 vc = i & 31u;
+            u32 t = t_base + tr;
+            float val = s_red[0][tr][vc] + s_red[1][tr][vc] + s_red[2][tr][vc] + s_red[3][tr][vc];
+            if (is_ws) {
+                s_ut_t[vc][t] = (t < c_len) ? delta_f2bf16(s_qs[t][vc] - val) : u16(0u);
+            } else {
+                s_qs[t][vc] = val;
+            }
+        }
+        prim::block_sync();
+    }
+}
+
 }  // namespace
 
 #define DELTA_COMMON_IO \
