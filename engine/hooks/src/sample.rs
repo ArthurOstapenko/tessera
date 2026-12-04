@@ -165,11 +165,18 @@ impl Sampler {
         if cands.is_empty() {
             return Weights::one(argmax(logits, allowed));
         }
-        filter_top(&mut cands, self.cfg.top_k, self.cfg.top_p, max, temp);
-        for c in &mut cands {
-            c.1 = ((c.1 - max) / temp).exp();
+        if let Some(Allowed::Few(_)) = allowed {
+            // A listed id counts once.
+            cands.sort_unstable_by_key(|c| c.0);
+            cands.dedup_by_key(|c| c.0);
         }
-        Weights::of(cands)
+        let scale = fixed_scale(logits.len());
+        let fix = |v: f32| fixed(weight(v, max, temp), scale);
+        filter_top(&mut cands, self.cfg.top_k, self.cfg.top_p, fix);
+        for c in &mut cands {
+            c.1 = weight(c.1, max, temp);
+        }
+        Weights::ordered(cands, scale)
     }
 
     /// Sampling settings for this sequence.
@@ -276,37 +283,77 @@ impl Sampler {
     }
 }
 
-/// One row's candidate ids and their unnormalized weights.
+/// One row's kept ids in id order, and their weights.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Weights {
     cands: Vec<(u32, f32)>,
-    total: f32,
+    /// Draws sum weights in fixed point, by this unit.
+    scale: f32,
+    total: u64,
 }
 
 impl Weights {
     /// All the weight on `id`.
     pub fn one(id: u32) -> Self {
-        Self::of(vec![(id, 1.0)])
+        Self::new(vec![(id, 1.0)], 1.0)
     }
 
     /// Weights from `(id, weight)` pairs.
     pub fn of(cands: Vec<(u32, f32)>) -> Self {
-        let total = cands.iter().map(|c| c.1).sum();
-        Self { cands, total }
+        // Fixed point needs weights of at most one.
+        let top = cands.iter().map(|c| c.1).fold(0.0f32, f32::max);
+        let cands = match top > 0.0 && top != 1.0 {
+            true => cands.into_iter().map(|(id, w)| (id, w / top)).collect(),
+            false => cands,
+        };
+        let scale = fixed_scale(cands.len());
+        Self::new(cands, scale)
+    }
+
+    /// `cands` put in id order, summed in fixed point.
+    fn new(mut cands: Vec<(u32, f32)>, scale: f32) -> Self {
+        if !cands.is_sorted_by_key(|c| c.0) {
+            cands.sort_unstable_by_key(|c| c.0);
+        }
+        Self::ordered(cands, scale)
+    }
+
+    /// `cands`, already in id order, summed in fixed point.
+    fn ordered(cands: Vec<(u32, f32)>, scale: f32) -> Self {
+        debug_assert!(cands.is_sorted_by_key(|c| c.0));
+        let total = cands.iter().map(|c| fixed(c.1, scale)).sum();
+        Self {
+            cands,
+            scale,
+            total,
+        }
     }
 
     /// The share of the weight on `id`.
     pub fn share(&self, id: u32) -> f32 {
         let on = self.cands.iter().filter(|c| c.0 == id);
-        on.map(|c| c.1).sum::<f32>() / self.total
+        let on: u64 = on.map(|c| fixed(c.1, self.scale)).sum();
+        (on as f64 / self.total as f64) as f32
     }
 
-    /// The id at `unit` of the weight.
+    /// The fixed-point weight at `unit`, rounded down.
+    fn target(&self, unit: f32) -> u64 {
+        let target = (f64::from(unit) * self.total as f64).floor() as u64;
+        target.min(self.total.saturating_sub(1))
+    }
+
+    /// Whether `unit` falls within `id`'s weight.
+    pub fn holds(&self, id: u32, unit: f32) -> bool {
+        let on = self.cands.iter().filter(|c| c.0 == id);
+        self.target(unit) < on.map(|c| fixed(c.1, self.scale)).sum::<u64>()
+    }
+
+    /// The id at `unit` of the weight, walking ids upward.
     pub fn draw(&self, unit: f32) -> u32 {
-        let target = unit * self.total;
-        let mut acc = 0.0f32;
+        let target = self.target(unit);
+        let mut acc = 0u64;
         for &(id, w) in &self.cands {
-            acc += w;
+            acc += fixed(w, self.scale);
             if target < acc {
                 return id;
             }
@@ -317,12 +364,51 @@ impl Weights {
     /// As `draw`, over the ids other than `id`.
     fn redraw(&self, id: u32, unit: f32) -> u32 {
         let rest = self.cands.iter().filter(|c| c.0 != id);
-        let rest = Self::of(rest.copied().collect());
-        match rest.total > 0.0 {
+        let rest = Self::ordered(rest.copied().collect(), self.scale);
+        match rest.total > 0 {
             true => rest.draw(unit),
             false => self.draw(unit),
         }
     }
+}
+
+/// `e^x` in the device sampler's own unfused F32 steps.
+pub(crate) fn exp_f32(x: f32) -> f32 {
+    // Cephes `expf`. Clamping keeps `2^n` normal.
+    let x = x.max(-87.0);
+    let n = (x * std::f32::consts::LOG2_E + 0.5).floor();
+    let r = (x - n * 0.693_359_4) - n * -2.121_944_4e-4;
+    let mut y = 1.987_569_1e-4_f32;
+    for c in [
+        1.398_199_9e-3,
+        8.333_452e-3,
+        4.166_579_6e-2,
+        0.166_666_66,
+        0.5,
+    ] {
+        y = y * r + c;
+    }
+    let y = (y * (r * r) + r) + 1.0;
+    y * f32::from_bits(((n as i32 + 127) as u32) << 23)
+}
+
+/// A candidate's weight, `e^((v - max) / temp)`.
+fn weight(v: f32, max: f32, temp: f32) -> f32 {
+    if v == max {
+        return 1.0;
+    }
+    exp_f32((v - max) / temp)
+}
+
+/// The fixed-point unit: `width` weights of one fit 63 bits.
+fn fixed_scale(width: usize) -> f32 {
+    let bits = usize::BITS - width.leading_zeros();
+    2f32.powi(63 - bits as i32)
+}
+
+/// A weight of at most one in fixed point.
+fn fixed(w: f32, scale: f32) -> u64 {
+    (w * scale) as u64
 }
 
 /// The target's answer after each verify row.
@@ -347,7 +433,7 @@ pub fn accept(drafts: &[u32], target: Target) -> (usize, u32) {
         Target::Drawn(rows, units) => {
             assert_eq!((rows.len(), units.len()), (n + 1, n + 1));
             for (i, &draft) in drafts.iter().enumerate() {
-                if units[i] >= rows[i].share(draft) {
+                if !rows[i].holds(draft, units[i]) {
                     return (i, rows[i].redraw(draft, units[n]));
                 }
             }
@@ -593,26 +679,34 @@ fn by_logit(a: &(u32, f32), b: &(u32, f32)) -> Ordering {
     b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
 }
 
-/// Applies top-k and top-p truncation in place.
-fn filter_top(cands: &mut Vec<(u32, f32)>, top_k: usize, top_p: f32, max: f32, temp: f32) {
-    if top_k > 0 && cands.len() > top_k {
+/// Top-k, then top-p by `fix`'s weights, keeping id order.
+fn filter_top(cands: &mut Vec<(u32, f32)>, top_k: usize, top_p: f32, fix: impl Fn(f32) -> u64) {
+    let parted = top_k > 0 && cands.len() > top_k;
+    if parted {
         cands.select_nth_unstable_by(top_k - 1, by_logit);
         cands.truncate(top_k);
     }
     if top_p < 1.0 && cands.len() > 1 {
-        cands.sort_unstable_by(by_logit);
-        let total: f32 = cands.iter().map(|&(_, v)| ((v - max) / temp).exp()).sum();
-        let limit = top_p * total;
-        let mut acc = 0.0f32;
-        let mut keep = cands.len();
-        for (i, &(_, v)) in cands.iter().enumerate() {
-            acc += ((v - max) / temp).exp();
+        let mut ranked = cands.clone();
+        ranked.sort_unstable_by(by_logit);
+        let fixed: Vec<u64> = ranked.iter().map(|&(_, v)| fix(v)).collect();
+        let total: u64 = fixed.iter().sum();
+        let limit = (f64::from(top_p) * total as f64).ceil() as u64;
+        let mut acc = 0u64;
+        let mut keep = ranked.len();
+        for (i, &q) in fixed.iter().enumerate() {
+            acc += q;
             if acc >= limit {
                 keep = i + 1;
                 break;
             }
         }
-        cands.truncate(keep.max(1));
+        // The last kept candidate bounds the set.
+        let edge = ranked[keep.max(1) - 1];
+        cands.retain(|c| by_logit(c, &edge).is_le());
+    }
+    if parted {
+        cands.sort_unstable_by_key(|c| c.0);
     }
 }
 

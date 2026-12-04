@@ -1,4 +1,4 @@
-use crate::sample::{Sampler, Sampling, Target, Weights, accept};
+use crate::sample::{Sampler, Sampling, Target, Weights, accept, exp_f32};
 use crate::{Allowed, Request, ThinkLimit, Thought};
 use tessera_engine_comm::{Reader, Writer};
 
@@ -83,6 +83,84 @@ fn filters_restrict_support() {
     for _ in 0..64 {
         assert_eq!(pick(&mut s, &mut [10.0, 8.0, 0.0], None), 0);
     }
+}
+
+/// `exp_f32` keeps within one ulp of `e^x`.
+#[test]
+fn exp_f32_within_ulp() {
+    assert_eq!(exp_f32(0.0), 1.0);
+    let steps = 1 << 20;
+    for i in 0..=steps {
+        let x = -87.0 * i as f32 / steps as f32;
+        let want = f64::from(x).exp();
+        let near = want as f32;
+        let ulp = f64::from(f32::from_bits(near.to_bits() + 1) - near);
+        let err = (f64::from(exp_f32(x)) - want).abs();
+        assert!(err <= ulp, "x {x}: off by {} ulp", err / ulp);
+    }
+}
+
+/// Stratified units give each id its share, within one draw.
+#[test]
+fn draw_spreads_by_share() {
+    let mut logits: Vec<f32> = (0..4096).map(|i| ((i * 7919) % 97) as f32 * -0.1).collect();
+    let n = 1 << 16;
+    let settings = [
+        (1.0, 1.0, 0, 0.0),
+        (0.7, 0.9, 0, 0.0),
+        (0.8, 0.95, 40, 0.0),
+        (0.6, 1.0, 0, 0.05),
+    ];
+    for (temperature, top_p, top_k, min_p) in settings {
+        let cfg = Sampling {
+            temperature,
+            top_p,
+            top_k,
+            min_p,
+            seed: Some(0),
+        };
+        let w = Sampler::new(cfg).weights(&mut logits, None, &[]);
+        let mut count = vec![0u32; logits.len()];
+        for j in 0..n {
+            count[w.draw((j as f32 + 0.5) / n as f32) as usize] += 1;
+        }
+        for (id, &c) in count.iter().enumerate() {
+            let want = f64::from(w.share(id as u32)) * f64::from(n);
+            assert!(
+                want > 0.0 || c == 0,
+                "{cfg:?} id {id}: drawn outside the set"
+            );
+            assert!(
+                (f64::from(c) - want).abs() < 1.01,
+                "{cfg:?} id {id}: {c} vs {want}"
+            );
+        }
+    }
+}
+
+/// Draws walk ids upward, and acceptance splits units alike.
+#[test]
+fn draws_follow_ids() {
+    let t1 = Sampling {
+        temperature: 1.0,
+        ..Sampling::default()
+    };
+    let cut = Sampling {
+        top_p: 0.99,
+        top_k: 3,
+        ..t1
+    };
+    let w = Sampler::new(cut).weights(&mut [1.0, 5.0, 3.0, -9.0], None, &[]);
+    assert_eq!((w.draw(0.0), w.draw(0.999)), (0, 2));
+    // A listed id counts once.
+    let few = Allowed::Few(vec![1, 0, 1, 1, 1, 1, 1, 1]);
+    let w = Sampler::new(t1).weights(&mut [0.0, 0.0], Some(&few), &[]);
+    assert_eq!((w.draw(0.25), w.draw(0.75)), (0, 1));
+    // Draft 0 holds unit 0.5, as its draw does.
+    let row = || Sampler::new(t1).weights(&mut [0.0, -(2.0f32.powi(-24))], None, &[]);
+    assert_eq!(row().draw(0.5), 0);
+    let rows = [row(), row()];
+    assert_eq!(accept(&[0], Target::Drawn(&rows, &[0.5, 0.5])), (1, 0));
 }
 
 #[test]
