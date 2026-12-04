@@ -228,11 +228,11 @@ jobs:
     # to main runs them again.
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name == 'merge_group'
-    # The org's build-pool runners for this org's branches. A merge group
-    # only holds those, so it never takes the hosted fallback.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64"]') || 'ubuntu-latest' }}
+    # The org's build-pool runners for this org's branches (medium tier: peaks at
+    # ~1.7 GiB). A merge group only holds those, so it never takes the hosted fallback.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","md"]') || 'ubuntu-latest' }}
     env:
-      # The pod is capped at 4 CPUs and 8 GiB, but nproc shows the host's cores.
+      # The pod gets 2 CPUs (bursting to 4) and 2.5 GiB, but nproc shows the host's cores.
       CARGO_BUILD_JOBS: 4
       NEXTEST_TEST_THREADS: 4
     permissions:
@@ -269,9 +269,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
     # The org's build-pool runners for this org's branches: the cuda and rocm legs
-    # peak at ~3.5 GiB (large tier), none at ~1.8 GiB. A fork's code runs on a hosted
-    # runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON(matrix.features == '' && '["cpu","x64"]' || '["cpu","x64","lg"]') || 'ubuntu-latest' }}
+    # peak at ~3.5 GiB (large tier), none at ~1.8 GiB (medium tier). A fork's code runs
+    # on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON(matrix.features == '' && '["cpu","x64","md"]' || '["cpu","x64","lg"]') || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -325,11 +325,11 @@ jobs:
     # The llguidance guide, behind its off-by-default feature.
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
-    # The org's build-pool runners for this org's branches. A fork's code
-    # runs on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64"]') || 'ubuntu-latest' }}
+    # The org's build-pool runners for this org's branches (medium tier: peaks at
+    # ~1.4 GiB). A fork's code runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","md"]') || 'ubuntu-latest' }}
     env:
-      # The pod is capped at 4 CPUs and 8 GiB, but nproc shows the host's cores.
+      # The pod gets 2 CPUs (bursting to 4) and 2.5 GiB, but nproc shows the host's cores.
       CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@v4
