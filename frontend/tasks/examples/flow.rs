@@ -1,15 +1,27 @@
 //! Times FLUX.2 transformer steps on noise at one latent size.
 
 use std::time::Instant;
+use tessera_bundle::LoraSpec;
 use tessera_tasks::flow::Flow;
 
 /// Text rows klein pads every prompt to.
 const TEXT: usize = 512;
 
 fn main() -> Result<(), tessera_tasks::Error> {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    let mut loras = Vec::new();
+    while let Some(at) = args.iter().position(|a| a == "--lora") {
+        let raw = args
+            .get(at + 1)
+            .cloned()
+            .ok_or("missing value for --lora")?;
+        args.drain(at..at + 2);
+        loras.push(LoraSpec::parse(&raw)?);
+    }
     let [_, dir, side, steps] = args.as_slice() else {
-        return Err("usage: flow <model dir> <latent side> <steps>".into());
+        return Err(
+            "usage: flow [--lora <path[:scale]>]... <model dir> <latent side> <steps>".into(),
+        );
     };
     let (side, steps): (usize, usize) = (side.parse()?, steps.parse()?);
     let started = Instant::now();
@@ -18,6 +30,7 @@ fn main() -> Result<(), tessera_tasks::Error> {
         &tessera_frontend_settings::read(),
         [1, TEXT, side * side],
         &Default::default(),
+        &loras,
         &Default::default(),
     )?;
     eprintln!("opened in {:?}", started.elapsed());

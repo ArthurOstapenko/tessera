@@ -20,6 +20,7 @@ fn matches_torch() {
         &s,
         [1, 64, 256],
         &Overrides::default(),
+        &[],
         q,
     )
     .unwrap();

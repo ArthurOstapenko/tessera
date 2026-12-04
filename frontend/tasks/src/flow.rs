@@ -3,8 +3,8 @@
 use crate::Error;
 use serde_json::Value;
 use std::path::Path;
-use tessera_bundle::Overrides;
 use tessera_bundle::family::flux2::transformer;
+use tessera_bundle::{LoraSpec, Overrides};
 use tessera_engine::flux2::{AXES, LATENT, TIME};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{Model, Recipe, Settings, Tensor};
@@ -47,10 +47,11 @@ impl Flow {
         settings: &Settings,
         [seqs, text, rows]: [usize; 3],
         config: &Overrides,
+        loras: &[LoraSpec],
         progress: &Progress,
     ) -> Result<Self, Error> {
         let reading = progress.step("read model", Unit::Items, None);
-        let t = transformer(dir, [seqs as u64, text as u64, rows as u64], config)?;
+        let t = transformer(dir, [seqs as u64, text as u64, rows as u64], config, loras)?;
         reading.finish();
         let recipe = Recipe {
             pins: t.pins,

@@ -6,6 +6,7 @@ use crate::parts::{Cut, Part};
 use crate::{Overrides, Weights, pull, streamed};
 use std::error::Error;
 use std::path::Path;
+use tessera_checkpoint::{LoraOffer, LoraSpec, Offer};
 use tessera_engine::DimName::Rows;
 use tessera_engine::flux2::{Config, program};
 use tessera_engine::{Graph, Pins, Weight};
@@ -33,10 +34,20 @@ pub struct Transformer {
     pub pins: Pins,
 }
 
-/// `dir/transformer`, with `text` rows and up to `rows` image rows.
-pub fn transformer(dir: &Path, sizes: [u64; 3], overrides: &Overrides) -> Result<Transformer> {
+/// `dir/transformer`, sized by `sizes`, with optional LoRA adapters.
+pub fn transformer(
+    dir: &Path,
+    sizes: [u64; 3],
+    overrides: &Overrides,
+    loras: &[LoraSpec],
+) -> Result<Transformer> {
     let graph = graph(dir, sizes, overrides)?;
-    let offer = crate::offer(&dir.join("transformer"), None)?;
+    let base = crate::offer(&dir.join("transformer"), None)?;
+    let offer: Box<dyn Offer> = if loras.is_empty() {
+        base
+    } else {
+        Box::new(LoraOffer::open(base, loras)?)
+    };
     let rules = repo("flux2").unwrap_or_default();
     let (graph, weights, pins) = streamed(graph, offer, 0, rules)?;
     Ok(Transformer {

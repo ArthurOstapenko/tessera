@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tessera_bundle::Overrides;
+use tessera_bundle::{LoraSpec, Overrides};
 use tessera_checkpoint::File;
 use tessera_recipe::Recipe;
 use tessera_recipe::progress::{Log, Progress};
@@ -58,14 +58,18 @@ fn hook(name: &str, side: usize) -> Result<Option<Box<dyn Hook>>, Error> {
 
 fn main() -> Result<(), Error> {
     let mut args: Vec<String> = std::env::args().collect();
-    let usage = "usage: klein [--hook none|hold|<file.js>,...] [--runs <n>] <recipe|dir> \
-<out.png> <latent side> <seed | noise.safetensors> <prompt>";
+    let usage = "usage: klein [--hook none|hold|<file.js>,...] [--runs <n>] \
+[--lora <path[:scale]>]... <recipe|dir> <out.png> <latent side> <seed | noise.safetensors> <prompt>";
     let mut take = |flag: &str| {
         let at = args.iter().position(|a| a == flag)?;
         let value = args.get(at + 1).cloned();
         args.drain(at..(at + 2).min(args.len()));
         value
     };
+    let mut loras = Vec::new();
+    while let Some(raw) = take("--lora") {
+        loras.push(LoraSpec::parse(&raw)?);
+    }
     let (named, runs) = (take("--hook"), take("--runs"));
     let runs: usize = runs.as_deref().unwrap_or("1").parse()?;
     let [_, source, out, side, from, prompt @ ..] = args.as_slice() else {
@@ -90,7 +94,7 @@ fn main() -> Result<(), Error> {
         (dir, Overrides::new(recipe.overrides()))
     };
     let started = Instant::now();
-    let mut klein = Klein::open(dir, settings, side * 16, config, &progress)?;
+    let mut klein = Klein::open(dir, settings, side * 16, config, loras, &progress)?;
     eprintln!("opened in {:?}", started.elapsed());
     let names: Vec<String> = named
         .iter()

@@ -158,6 +158,10 @@
           "takes": true
         },
         {
+          "flag": "--lora",
+          "takes": true
+        },
+        {
           "flag": "--clip",
           "takes": true
         },
@@ -416,6 +420,10 @@
             },
             {
               "flag": "--script",
+              "takes": true
+            },
+            {
+              "flag": "--lora",
               "takes": true
             },
             {

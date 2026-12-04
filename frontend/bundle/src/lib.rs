@@ -29,6 +29,7 @@ pub mod taps;
 
 pub use arch::architectures;
 pub use repack::{repack_head, repack_weights};
+pub use tessera_checkpoint::LoraSpec;
 
 use names::Rule;
 use serde::Deserialize;

@@ -9,8 +9,8 @@ use crate::worker::Worker;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
-use tessera_bundle::Overrides;
 use tessera_bundle::family::vae;
+use tessera_bundle::{LoraSpec, Overrides};
 use tessera_engine::Settings;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_tokenize::hf::Hf;
@@ -117,6 +117,7 @@ pub struct Klein {
     dir: PathBuf,
     settings: Settings,
     config: Overrides,
+    loras: Vec<LoraSpec>,
     pipeline: Pipeline,
     tokenizer: Hf,
     features: Option<Features>,
@@ -158,6 +159,7 @@ impl Klein {
             &self.settings,
             sizes,
             &self.config,
+            &self.loras,
             &flowing.progress(),
         )?;
         flowing.finish();
@@ -170,6 +172,7 @@ impl Klein {
         settings: Settings,
         largest: usize,
         config: Overrides,
+        loras: Vec<LoraSpec>,
         progress: &Progress,
     ) -> Result<Self, Error> {
         let patch = vae::config(&dir, [1, 1], &config)?.scale() as usize;
@@ -194,6 +197,7 @@ impl Klein {
             dir,
             settings,
             config,
+            loras,
             pipeline,
             tokenizer,
             features: None,
@@ -310,13 +314,14 @@ impl Worker<Klein> {
         settings: Settings,
         largest: usize,
         config: Overrides,
+        loras: Vec<LoraSpec>,
         script: Option<PathBuf>,
         progress: Progress,
     ) -> Result<Self, Error> {
         Worker::spawn(move || {
             // The script runtime is not `Send`, so it opens here.
             let hook = script.as_deref().map(Scripted::open).transpose()?;
-            let mut klein = Klein::open(dir, settings, largest, config, &progress)?;
+            let mut klein = Klein::open(dir, settings, largest, config, loras, &progress)?;
             klein.hook = hook.map(|h| Box::new(h) as Box<dyn Hook>);
             progress.note("klein loaded");
             Ok(klein)
