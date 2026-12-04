@@ -1,6 +1,6 @@
 //! Which lines of kernel text one backend can compile.
 
-use crate::Backend;
+use tessera_engine_settings::Backend;
 
 /// A condition's value, from the backend alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +165,9 @@ fn ident(b: u8) -> bool {
 
 /// Whether `code` holds `name` as a whole word.
 fn word(code: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
     let bytes = code.as_bytes();
     let mut from = 0;
     while let Some(at) = code[from..].find(name) {
