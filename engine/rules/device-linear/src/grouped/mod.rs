@@ -128,12 +128,11 @@ const GEMM_STRIDE: usize = BK + 8;
 
 /// Static shared bytes for `gemm_smem<BM>`.
 const fn gemm_smem(tile_m: usize, w_mxfp8: bool) -> usize {
-    let b = if w_mxfp8 {
-        2 * TILE * 48
+    if w_mxfp8 {
+        tile_m * BK * 2 + TILE * 72 * 4 + tile_m * 4
     } else {
-        2 * TILE * GEMM_STRIDE * 2
-    };
-    2 * tile_m * GEMM_STRIDE * 2 + b + tile_m * 4
+        2 * tile_m * GEMM_STRIDE * 2 + 2 * TILE * GEMM_STRIDE * 2 + tile_m * 4
+    }
 }
 
 tessera_lower::knob_table! {

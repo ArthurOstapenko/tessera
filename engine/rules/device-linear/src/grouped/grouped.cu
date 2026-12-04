@@ -230,20 +230,21 @@ static __device__ __forceinline__ void syrk_fill_rows(
     }
 }
 
-template <bool X_F32>
+template <bool X_F32, bool ASYNC = true>
 static __device__ __forceinline__ void calib_load8_bf16(
     const void* x_ptr, u32 row, u32 stride, u32 col_off, u16* dp) {
     if (row != 0xFFFFFFFFu) {
         u64 off = u64(row) * stride + col_off;
         if constexpr (X_F32) {
             const float* fp = static_cast<const float*>(x_ptr) + off;
-            float4 f0 = *reinterpret_cast<const float4*>(fp);
-            float4 f1 = *reinterpret_cast<const float4*>(fp + 4u);
-            *reinterpret_cast<uint4*>(dp) =
-                make_uint4(calib_bf16x2(f0.x, f0.y), calib_bf16x2(f0.z, f0.w),
-                           calib_bf16x2(f1.x, f1.y), calib_bf16x2(f1.z, f1.w));
-        } else {
+            float4 f0 = *reinterpret_cast<const float4*>(fp), f1 = *reinterpret_cast<const float4*>(fp + 4u);
+            *reinterpret_cast<uint4*>(dp) = make_uint4(
+                calib_bf16x2(f0.x, f0.y), calib_bf16x2(f0.z, f0.w),
+                calib_bf16x2(f1.x, f1.y), calib_bf16x2(f1.z, f1.w));
+        } else if constexpr (ASYNC) {
             calib_cp_async16(dp, static_cast<const u16*>(x_ptr) + off);
+        } else {
+            *reinterpret_cast<uint4*>(dp) = *reinterpret_cast<const uint4*>(static_cast<const u16*>(x_ptr) + off);
         }
     } else {
         *reinterpret_cast<uint4*>(dp) = make_uint4(0u, 0u, 0u, 0u);
@@ -444,13 +445,17 @@ static __device__ __forceinline__ void calib_ldm_x4(u32 out[4], const void* smem
 }
 
 constexpr u32 CALIB_GEMM_STRIDE = CALIB_BK + 8u;
+#if defined(PBF16_W_MXFP8)
+constexpr u32 PBF16_MX8_SLAB_BLKS = 8u, PBF16_MX8_ROW_U32 = 72u;
+#endif
 
 template <u32 BM>
 struct alignas(16) gemm_smem {
-    u16 a[2][BM][CALIB_GEMM_STRIDE];
 #if defined(PBF16_W_MXFP8)
-    u32 w_raw[2][CALIB_TILE][12];
+    u16 a[BM][CALIB_BK];
+    u32 w_raw[CALIB_TILE][PBF16_MX8_ROW_U32];
 #else
+    u16 a[2][BM][CALIB_GEMM_STRIDE];
     u16 b[2][CALIB_TILE][CALIB_GEMM_STRIDE];
 #endif
     u32 rows[BM];
@@ -458,12 +463,22 @@ struct alignas(16) gemm_smem {
 
 template <bool X_F32, u32 BM>
 static __device__ __forceinline__ void pbf16_load_x(
-    const void* x_ptr, const u32 src_rows[BM], u32 k0, u32 k, u16 dst[BM][CALIB_GEMM_STRIDE]) {
-    u32 r_base = threadIdx.x >> 2, k_sub = (threadIdx.x & 3u) << 3;
+    const void* x_ptr, const u32 src_rows[BM], u32 k0, u32 k,
+#if defined(PBF16_W_MXFP8)
+    u16 dst[BM][CALIB_BK]
+#else
+    u16 dst[BM][CALIB_GEMM_STRIDE]
+#endif
+) {
+    u32 r_base = threadIdx.x >> 2, c_raw = threadIdx.x & 3u, k_sub = c_raw << 3;
 #pragma unroll
     for (u32 p = 0u; p < (BM >> 6); p++) {
         u32 lr = r_base + (p << 6);
-        calib_load8_bf16<X_F32>(x_ptr, src_rows[lr], k, k0 + k_sub, &dst[lr][k_sub]);
+#if defined(PBF16_W_MXFP8)
+        calib_load8_bf16<X_F32, false>(x_ptr, src_rows[lr], k, k0 + k_sub, &dst[lr][(c_raw ^ ((lr >> 1) & 3u)) << 3]);
+#else
+        calib_load8_bf16<X_F32, true>(x_ptr, src_rows[lr], k, k0 + k_sub, &dst[lr][k_sub]);
+#endif
     }
 }
 
@@ -475,35 +490,33 @@ static __device__ __forceinline__ u32 pbf16_mx8_pair(u32 q, float sc) {
     float2 v = mma::e4m3x2_to_f32x2(q);
     return calib_bf16x2(v.x * sc, v.y * sc);
 }
-static __device__ __forceinline__ void pbf16_cp_w(
-    const u8* base, u64 bo, u32 wr, u32 wc, bool last_k, u32 dst[CALIB_TILE][12]) {
-    const u8* bp = base + bo;
-    u32 rem = static_cast<u32>(reinterpret_cast<u64>(bp) & 15ull);
-    const u8* src = (bp - rem) + (wc << 4);
-    if (last_k && wc == 2u) calib_cp_async16_partial(&dst[wr][wc << 2], src, rem + 1u);
-    else calib_cp_async16(&dst[wr][wc << 2], src);
-}
+// Warp-coalesced 256-K MXFP8 slab loader (one warp per row).
 struct pbf16_w_loader {
-    const u8* base0;
-    const u8* base1;
-    u32 meta;
-    __device__ __forceinline__ void init(const u8* w0, const u8* w1, u64 rb, bool fused) {
-        auto rp = [&](u32 wr) { return (fused && wr >= 64u) ? (w1 + u64(wr - 64u) * rb) : (w0 + u64(wr) * rb); };
-        u32 i0 = threadIdx.x, wr0 = i0 / 3u, wc0 = i0 - wr0 * 3u, i1 = i0 + PBF16_THREADS;
-        u32 wr1 = (i1 < 384u) ? (i1 / 3u) : 0u, wc1 = (i1 < 384u) ? (i1 - wr1 * 3u) : 0u;
-        base0 = rp(wr0); base1 = (i1 < 384u) ? rp(wr1) : nullptr;
-        meta = wr0 | (wc0 << 8) | (wr1 << 16) | (wc1 << 24);
-    }
-    __device__ __forceinline__ void load(u32 k0, u32 k, u32 dst[CALIB_TILE][12]) const {
-        u64 bo = u64(k0 >> 5) * 33ull;
-        bool last_k = (k0 + CALIB_BK) >= k;
-        pbf16_cp_w(base0, bo, meta & 0xFFu, (meta >> 8) & 0xFFu, last_k, dst);
-        if (base1 != nullptr) pbf16_cp_w(base1, bo, (meta >> 16) & 0xFFu, meta >> 24, last_k, dst);
+    const u8 *w0, *w1;
+    u64 rb;
+    bool fused;
+    __device__ __forceinline__ void init(const u8* a, const u8* b, u64 s, bool f) { w0 = a; w1 = b; rb = s; fused = f; }
+    __device__ __forceinline__ void load(u32 kb, u32 k_blks, u32 dst[CALIB_TILE][PBF16_MX8_ROW_U32]) const {
+        u32 rem_blks = k_blks - kb, slab_bytes = min(PBF16_MX8_SLAB_BLKS, rem_blks) * 33u;
+        bool last_slab = rem_blks <= PBF16_MX8_SLAB_BLKS;
+        u64 bo = u64(kb) * 33ull;
+        u32 w_id = threadIdx.x >> 5, c = threadIdx.x & 31u;
+#pragma unroll 1
+        for (u32 p = 0u; p < 16u; p++) {
+            u32 wr = (p << 3) + w_id;
+            const u8* bp = ((fused && wr >= 64u) ? (w1 + u64(wr - 64u) * rb) : (w0 + u64(wr) * rb)) + bo;
+            u32 rem = static_cast<u32>(reinterpret_cast<u64>(bp) & 15ull), tot = rem + slab_bytes, n_ch = (tot + 15u) >> 4;
+            if (c < n_ch) {
+                const u8* src = (bp - rem) + (c << 4);
+                if (last_slab && c + 1u == n_ch) calib_cp_async16_partial(&dst[wr][c << 2], src, tot - (c << 4));
+                else calib_cp_async16(&dst[wr][c << 2], src);
+            }
+        }
     }
 };
 // Dequantizes one MXFP8 block into two k16 MMA fragments.
 static __device__ __forceinline__ void pbf16_mx8_b_frag_k32(
-    const u32 sm_row[12], u32 rem, u32 t4_off, u32 b0[2], u32 b1[2]) {
+    const u32* sm_row, u32 rem, u32 t4_off, u32 b0[2], u32 b1[2]) {
     float sc = pbf16_e8m0((sm_row[rem >> 2] >> ((rem & 3u) << 3)) & 0xFFu);
     u32 qo = rem + 1u + t4_off, wi = qo >> 2, sh = (qo & 3u) << 3;
     auto pair = [&](u32 o) {
@@ -569,55 +582,46 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     wld.init(wb0, wb1, rb_mx, FUSED);
     u32 rem_pack = static_cast<u32>(reinterpret_cast<u64>(wb0) & 15ull)
         | ((FUSED ? static_cast<u32>(reinterpret_cast<u64>(wb1) & 15ull) : 0u) << 8)
-        | (static_cast<u32>(rb_mx & 15ull) << 16);
+        | (static_cast<u32>(rb_mx & 15ull) << 16), half_c = lane >> 4;
+    u32 k_blks = k >> 5;
+    for (u32 kb = 0u; kb < k_blks; kb += PBF16_MX8_SLAB_BLKS) {
+        if (kb > 0u) prim::block_sync();
+        wld.load(kb, k_blks, sm.w_raw); calib_cp_commit();
+        pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, kb << 5, k, sm.a);
+        calib_cp_wait<0>(); prim::block_sync();
+        u32 n_blk = min(PBF16_MX8_SLAB_BLKS, k_blks - kb), kt_slab = kb & 15u;
+        for (u32 sb = 0u; sb < n_blk; sb++) {
+            if (sb > 0u) { prim::block_sync(); pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, (kb + sb) << 5, k, sm.a); prim::block_sync(); }
+            if (warp_active) {
+                u32 t4_off = (lane & 3u) << 1, a0[MI][4], a1[MI][4], sb_off = sb * 33u;
+#pragma unroll
+                for (u32 mi = 0u; mi < MI; mi++) if (mi == 0u || mi1_active) {
+                    u32 r0 = ((wm * MI + mi) << 4) + a_ld_r, sw = (r0 >> 1) & 3u;
+                    calib_ldm_x4(a0[mi], &sm.a[r0][(half_c ^ sw) << 3]);
+                    calib_ldm_x4(a1[mi], &sm.a[r0][((2u | half_c) ^ sw) << 3]);
+                }
+#pragma unroll
+                for (u32 ni = 0u; ni < 8u; ni++) {
+                    u32 c0 = FUSED ? (((ni >> 2) << 6) + (wn << 5) + ((ni & 3u) << 3)) : ((wn << 6) + (ni << 3));
+                    u32 wr = c0 + (lane >> 2), hi_w = (FUSED && wr >= 64u) ? 1u : 0u, b0[2], b1[2];
+                    u32 rem_w = (((hi_w ? (rem_pack >> 8) : rem_pack) & 15u) + (wr - (hi_w << 6)) * (rem_pack >> 16) + kt_slab) & 15u;
+                    pbf16_mx8_b_frag_k32(sm.w_raw[wr], rem_w + sb_off, t4_off, b0, b1);
+#pragma unroll
+                    for (u32 mi = 0u; mi < MI; mi++) if (mi == 0u || mi1_active) { calib_mma(acc[mi][ni], a0[mi], b0); calib_mma(acc[mi][ni], a1[mi], b1); }
+                }
+            }
+        }
+    }
 #else
-    u32 b_ld_r = ((lane >> 4) << 3) + (lane & 7u), b_ld_c = ((lane >> 3) & 1u) << 3;
-#endif
-
-    u32 stage = 0u;
+    u32 b_ld_r = ((lane >> 4) << 3) + (lane & 7u), b_ld_c = ((lane >> 3) & 1u) << 3, stage = 0u;
     pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, 0u, k, sm.a[0]);
-#if defined(PBF16_W_MXFP8)
-    wld.load(0u, k, sm.w_raw[0]);
-#else
     pbf16_load_w(wb0, wb1, 0u, k, FUSED, sm.b[0]);
-#endif
     calib_cp_commit(); calib_cp_wait<0>(); prim::block_sync();
-
     for (u32 k0 = 0u; k0 < k; k0 += CALIB_BK) {
         u32 next_stage = stage ^ 1u;
         bool has_next = (k0 + CALIB_BK < k);
-        if (has_next) {
-            pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, k0 + CALIB_BK, k, sm.a[next_stage]);
-#if defined(PBF16_W_MXFP8)
-            wld.load(k0 + CALIB_BK, k, sm.w_raw[next_stage]);
-#else
-            pbf16_load_w(wb0, wb1, k0 + CALIB_BK, k, FUSED, sm.b[next_stage]);
-#endif
-            calib_cp_commit();
-        }
+        if (has_next) { pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, k0 + CALIB_BK, k, sm.a[next_stage]); pbf16_load_w(wb0, wb1, k0 + CALIB_BK, k, FUSED, sm.b[next_stage]); calib_cp_commit(); }
         if (warp_active) {
-#if defined(PBF16_W_MXFP8)
-            u32 kt_mod16 = (k0 >> 5) & 15u, t4_off = (lane & 3u) << 1, a0[MI][4], a1[MI][4];
-#pragma unroll
-            for (u32 mi = 0u; mi < MI; mi++) if (mi == 0u || mi1_active) {
-                u32 r0 = ((wm * MI + mi) << 4) + a_ld_r;
-                calib_ldm_x4(a0[mi], &sm.a[stage][r0][a_ld_c]);
-                calib_ldm_x4(a1[mi], &sm.a[stage][r0][16u + a_ld_c]);
-            }
-#pragma unroll
-            for (u32 ni = 0u; ni < 8u; ni++) {
-                u32 c0 = FUSED ? (((ni >> 2) << 6) + (wn << 5) + ((ni & 3u) << 3)) : ((wn << 6) + (ni << 3));
-                u32 wr = c0 + (lane >> 2), hi_w = (FUSED && wr >= 64u) ? 1u : 0u;
-                u32 rem_w = (((hi_w ? (rem_pack >> 8) : rem_pack) & 15u) + (wr - (hi_w << 6)) * (rem_pack >> 16) + kt_mod16) & 15u;
-                u32 b0[2], b1[2];
-                pbf16_mx8_b_frag_k32(sm.w_raw[stage][wr], rem_w, t4_off, b0, b1);
-#pragma unroll
-                for (u32 mi = 0u; mi < MI; mi++) if (mi == 0u || mi1_active) {
-                    calib_mma(acc[mi][ni], a0[mi], b0);
-                    calib_mma(acc[mi][ni], a1[mi], b1);
-                }
-            }
-#else
 #pragma unroll
             for (u32 ks = 0u; ks < 2u; ks++) {
                 u32 kb = ks << 4, a_frag[MI][4];
@@ -626,22 +630,18 @@ static __device__ __forceinline__ void pbf16_grouped_body(
                     calib_ldm_x4(a_frag[mi], &sm.a[stage][((wm * MI + mi) << 4) + a_ld_r][kb + a_ld_c]);
 #pragma unroll
                 for (u32 ni = 0u; ni < 8u; ni += 2u) {
-                    u32 c0 = FUSED ? (((ni >> 2) << 6) + (wn << 5) + ((ni & 3u) << 3)) : ((wn << 6) + (ni << 3));
-                    u32 bf[4];
+                    u32 c0 = FUSED ? (((ni >> 2) << 6) + (wn << 5) + ((ni & 3u) << 3)) : ((wn << 6) + (ni << 3)), bf[4];
                     calib_ldm_x4(bf, &sm.b[stage][c0 + b_ld_r][kb + b_ld_c]);
                     u32 b0[2] = {bf[0], bf[1]}, b1[2] = {bf[2], bf[3]};
 #pragma unroll
-                    for (u32 mi = 0u; mi < MI; mi++) if (mi == 0u || mi1_active) {
-                        calib_mma(acc[mi][ni], a_frag[mi], b0);
-                        calib_mma(acc[mi][ni + 1u], a_frag[mi], b1);
-                    }
+                    for (u32 mi = 0u; mi < MI; mi++) if (mi == 0u || mi1_active) { calib_mma(acc[mi][ni], a_frag[mi], b0); calib_mma(acc[mi][ni + 1u], a_frag[mi], b1); }
                 }
             }
-#endif
         }
         if (has_next) { calib_cp_wait<0>(); prim::block_sync(); }
         stage = next_stage;
     }
+#endif
 
     if (!warp_active) return;
 

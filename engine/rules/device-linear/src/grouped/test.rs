@@ -208,7 +208,7 @@ fn picked_bf16_selection() {
         (true, F32_FORM, BF16_FORM, "pbf16_gu_f32_bf16"),
     ] {
         let g = moe_graph(fused);
-        for (w_form, want_smem) in [(BF16_FORM, 41_472), (mxfp8, 33_280)] {
+        for (w_form, want_smem) in [(BF16_FORM, 41_472), (mxfp8, 45_568)] {
             let pins = Pins::all(w_form).activations(act_form).outputs(out_form);
             let tree = tree_with(&g, 16, pins);
             let drafts =
