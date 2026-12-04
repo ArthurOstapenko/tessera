@@ -35,6 +35,8 @@ pub enum Unsupported {
     Uncovered(Box<Uncovered>),
     #[error("any node: no rule crate is linked; add `use rules as _;` has no lowering rule")]
     Unlinked,
+    #[error("reading part of entry {0}'s 33 or more outputs has no lowering rule")]
+    Wants(usize),
 }
 
 /// An uncovered node, its root, and its refused rules.

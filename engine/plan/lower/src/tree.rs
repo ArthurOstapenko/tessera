@@ -43,11 +43,15 @@ impl Wants {
             .iter()
             .enumerate()
             .filter(|(_, o)| roles.contains(&o.role));
-        Self(at.fold(0, |bits, (i, _)| bits | 1 << i))
+        let (n, bits) = at.fold((0, 0), |(n, bits), (i, _)| (n + 1, bits | 1 << i.min(31)));
+        // Wide entries take all or none, `upto` refuses the rest.
+        let some = outputs.len() > 32 && n > 0 && n < outputs.len();
+        Self(if some { 1 } else { bits })
     }
 
-    fn has(self, output: usize) -> bool {
-        self.0 >> output & 1 == 1
+    /// Whether the launch reads output `output`.
+    pub fn has(self, output: usize) -> bool {
+        self.0 >> output.min(31) & 1 == 1
     }
 }
 
@@ -390,6 +394,9 @@ impl<'a> Tree<'a> {
         let Some(e) = g.entries.get(entry) else {
             return Err(Unsupported::Entry(entry).into());
         };
+        if e.outputs.len() > 32 && wants != Wants::ALL && wants != Wants::NONE {
+            return Err(Unsupported::Wants(entry).into());
+        }
         let wanted = e.outputs.iter().enumerate().filter(|(i, _)| wants.has(*i));
         let outputs: Vec<usize> = wanted.map(|(_, o)| o.node.0 as usize).collect();
         let mut roots = outputs.clone();
