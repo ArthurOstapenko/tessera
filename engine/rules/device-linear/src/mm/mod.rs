@@ -413,9 +413,11 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     match k.kind {
         Bf16 => set(t, bf16_f, 4.0),
         Bf16Split | Bf16SplitK => set(t, bf16_f, 6.0),
-        Bf16Big | Bf16Wide | Bf16Tall | Bf16TallSplit if xt == 128 || k.m > 64 => {
-            set(t, 32 * xt, if k.kind == Bf16Big { 4.0 } else { 6.0 });
-        }
+        Bf16Big | Bf16Wide | Bf16Tall | Bf16TallSplit if xt == 128 || k.m > 64 => set(
+            t,
+            if !k.x_bf16 && xt == 64 { 2560 } else { 32 * xt },
+            if k.kind == Bf16Big { 4.0 } else { 6.0 },
+        ),
         Bf16Big | Bf16Wide | Bf16Tall | Bf16TallSplit => {}
         Mxfp8 | Mxfp8Split | Mxfp8Wide | Mxfp8WideSplit | Mxfp8Mid | Mxfp8MidSplit => {
             mx8::mxfp8_small_load(&mut load, k.kind, k.ks, k.m, k.n, k.x_bf16);
@@ -606,16 +608,12 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 && m >= 256
                 && n >= 256
                 && m.div_ceil(128) * n.div_ceil(128) >= 48;
-            (
-                if ks > 1 {
-                    MmKind::Bf16TallSplit
-                } else if big {
-                    MmKind::Bf16Big
-                } else {
-                    MmKind::Bf16Tall
-                },
-                ks,
-            )
+            let knd = match (ks > 1, big) {
+                (true, _) => MmKind::Bf16TallSplit,
+                (_, true) => MmKind::Bf16Big,
+                _ => MmKind::Bf16Tall,
+            };
+            (knd, ks)
         }
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 16 for bf16"))),
         "mxfp8" if n.is_multiple_of(16) && k.is_multiple_of(256) => {

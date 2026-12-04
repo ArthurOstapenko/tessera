@@ -55,6 +55,9 @@ fn cuda_epi_selection() {
         check_epi(256, 2304, 1, tan, gated);
         check_epi(64, 2304, if gated { 4 } else { 64 }, tan, gated);
     }
+    let mut sm86 = cuda.clone();
+    (sm86.arch, sm86.units, sm86.bandwidth) = ("sm_86".into(), 82, 936e9);
+    let d86 = Device::default().on(sm86).pinned(pins.clone());
     (cuda.limits.group_bytes, cuda.limits.dynamic_group_bytes) = (32 * 1024, 0);
     let sdev = Device::default().on(cuda).pinned(pins);
     let big = "tessera_mm_bf128x128";
@@ -62,13 +65,8 @@ fn cuda_epi_selection() {
     let check_ent = |k, n, m, act, g, xb, d, want| {
         let b = gated_graph(k, n, act, g);
         let gr = if xb { with_bf16_x(b) } else { b };
-        assert_eq!(
-            lower(&gr, 0, &[(Rows, m)], d).unwrap().steps[0]
-                .kernel
-                .source()
-                .entry(),
-            want
-        );
+        let plan = lower(&gr, 0, &[(Rows, m)], d).unwrap();
+        assert_eq!(plan.steps[0].kernel.source().entry(), want);
     };
     check_ent(320, 10240, 4096, Some(sig), true, true, &dev, big);
     check_ent(2560, 6144, 4096, None, false, true, &dev, big);
@@ -79,6 +77,9 @@ fn cuda_epi_selection() {
     for n in [256, 336, 480] {
         check_ent(256, n, 4096, None, false, true, &dev, big);
         check_ent(256, n, 4096, None, false, false, &dev, tall);
+    }
+    for (k, n) in [(2048, 8192), (2048, 4096), (4096, 2048), (2048, 512)] {
+        check_ent(k, n, 2048, None, false, false, &d86, wide);
     }
 }
 
