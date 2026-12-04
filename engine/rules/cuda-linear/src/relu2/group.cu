@@ -1,5 +1,4 @@
 #include <tessera/1/core>
-
 #if defined(TESSERA_CUDA)
 
 using namespace tessera;
@@ -43,15 +42,11 @@ static __device__ __forceinline__ void r2_block_excl_pair(
 }  // namespace
 
 // Groups routed expert picks into fixed-height row tiles.
-extern "C" __global__ __launch_bounds__(256) void r2_pf_group(
-    const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
-    __shared__ u32 smem_buf[2048], warp_c[8], warp_t[8];
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 buckets = count + 1u, max_t = min(rows, (rows / bm) + buckets);
-    u32* tiles = meta + 1u;
-    u32* order = tiles + 3u * max_t;
-    u32* hist = (buckets <= 1024u) ? smem_buf : (order + rows);
-    u32* write_pos = hist + buckets;
+template <bool SMEM>
+static __device__ __forceinline__ void r2_pf_group_run(
+    const u32* ids, u32* meta, u32* tiles, u32* order, u32* smem_buf, u32* warp_c, u32* warp_t,
+    u32 rows, u32 count, u32 first, u32 bm, u32 buckets, u32 tid, u32 warp, u32 lane) {
+    u32 *hist = SMEM ? smem_buf : (order + rows), *write_pos = hist + buckets;
     for (u32 b = tid; b < buckets; b += 256u) hist[b] = 0u;
     prim::block_sync();
     for (u32 r = tid; r < rows; r += 256u) atomicAdd(hist + r2_bucket_of(ids[r], first, count), 1u);
@@ -59,12 +54,10 @@ extern "C" __global__ __launch_bounds__(256) void r2_pf_group(
     u32 row_base = 0u, tile_base = 0u;
     for (u32 chunk = 0u; chunk < buckets; chunk += 256u) {
         u32 b = chunk + tid, n_rows = (b < buckets) ? hist[b] : 0u;
-        u32 n_tiles = (n_rows > 0u) ? ((n_rows + bm - 1u) / bm) : 0u;
-        u32 c_pre, t_pre, c_sum, t_sum;
+        u32 n_tiles = (n_rows > 0u) ? ((n_rows + bm - 1u) / bm) : 0u, c_pre, t_pre, c_sum, t_sum;
         r2_block_excl_pair(n_rows, n_tiles, warp, lane, warp_c, warp_t, c_pre, t_pre, c_sum, t_sum);
         if (b < buckets) {
-            u32 start = row_base + c_pre;
-            write_pos[b] = start;
+            u32 start = row_base + c_pre; write_pos[b] = start;
             for (u32 i = 0u; i < n_tiles; i++) {
                 u32 off = i * bm, *dst = tiles + 3u * (tile_base + t_pre + i);
                 dst[0] = b; dst[1] = start + off; dst[2] = min(bm, n_rows - off);
@@ -75,9 +68,16 @@ extern "C" __global__ __launch_bounds__(256) void r2_pf_group(
     }
     if (tid == 0u) meta[0] = tile_base;
     prim::block_sync();
-    for (u32 r = tid; r < rows; r += 256u) {
-        order[atomicAdd(write_pos + r2_bucket_of(ids[r], first, count), 1u)] = r;
-    }
+    for (u32 r = tid; r < rows; r += 256u) order[atomicAdd(write_pos + r2_bucket_of(ids[r], first, count), 1u)] = r;
+}
+
+extern "C" __global__ __launch_bounds__(256) void r2_pf_group(
+    const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
+    __shared__ u32 smem_buf[2048], warp_c[8], warp_t[8];
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, buckets = count + 1u;
+    u32 max_t = min(rows, (rows / bm) + buckets), *tiles = meta + 1u, *order = tiles + 3u * max_t;
+    if (buckets <= 1024u) r2_pf_group_run<true>(ids, meta, tiles, order, smem_buf, warp_c, warp_t, rows, count, first, bm, buckets, tid, warp, lane);
+    else r2_pf_group_run<false>(ids, meta, tiles, order, smem_buf, warp_c, warp_t, rows, count, first, bm, buckets, tid, warp, lane);
 }
 
 #endif
