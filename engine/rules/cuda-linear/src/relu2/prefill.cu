@@ -592,8 +592,8 @@ template <u32 K2, u32 BOOK, bool DUAL, u32 WW, u32 NT> static __device__ __force
                     dslot += c_step; r2p_cp_btab<NT>(sm.k.btab[bst ^ 1u], dslot, tid, pt.active_ti);
                     wg0 += stride;
                 }
-                trellis::run_mma_k2_mul1_mx8<NT>(wg0, has_nxt, pol, sm.k.btab[bst], lane, i0, i1,
-                                                 sh, pt.active_ti, raw0, acc0);
+                trellis::run_mma_k2_mul1_mx8<NT, true>(wg0, has_nxt, pol, sm.k.btab[bst], lane, i0, i1,
+                                                       sh, pt.active_ti, raw0, acc0);
             }
             prim::block_sync();
             if (tid < pt.nr) sm.e.rids[tid] = pt.rids[tid];

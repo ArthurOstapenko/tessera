@@ -982,6 +982,10 @@ fn cuda_pf_nt16_tails() {
             step_entry(&plan, "picked_trellis_r2_pf_up"),
             "r2_pf16_up_k2_mul1"
         );
+        assert_eq!(
+            step_entry(&plan, "picked_trellis_r2_pf_down"),
+            "r2_pf16_dn1_k2_mul1"
+        );
         let ref_y = eval_ref(&base, &w, cfg, &[xr, ids.clone()]);
         let got = eval_plan(plan, &set, &w, &[xg, ids]);
         assert!(got.iter().all(|v| v.is_finite()), "nr={nr}: non-finite");
