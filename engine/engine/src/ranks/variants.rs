@@ -120,6 +120,48 @@ pub(crate) fn row_bucket_capped(n: usize, (ranks, floor): (usize, usize), cap: u
     }
 }
 
+/// Launch row buckets: rank alignment, row cap, one-rank steps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Buckets {
+    pub(crate) ranks: (usize, usize),
+    pub(crate) cap: usize,
+    /// 128-row steps for 257-2048 prompt rows.
+    pub(crate) fine: bool,
+}
+
+impl Buckets {
+    /// Legacy buckets without a row cap.
+    pub(crate) const PLAIN: Self = Self {
+        ranks: (1, 0),
+        cap: usize::MAX,
+        fine: false,
+    };
+
+    /// Padded launch rows for `n` rows.
+    pub(crate) fn rows(&self, n: usize) -> usize {
+        row_bucket_capped(n, self.ranks, self.cap)
+    }
+
+    /// Padded launch rows for `n` prompt rows.
+    pub(crate) fn prompt(&self, n: usize) -> usize {
+        let b = self.rows(n);
+        if self.fine && (257..=tessera_engine_settings::FAST_MAX_ROWS).contains(&n) {
+            b.min(n.div_ceil(128) * 128)
+        } else {
+            b
+        }
+    }
+
+    /// Padded rows when `picks` of `n` rows return logits.
+    pub(crate) fn fill(&self, n: usize, picks: usize) -> usize {
+        if picks < n {
+            self.prompt(n)
+        } else {
+            self.rows(n)
+        }
+    }
+}
+
 fn even_rows(device: &Device, rows: usize) -> bool {
     let parts = device.division();
     let ranks = parts.ranks();

@@ -88,8 +88,8 @@ impl Lowering<'_> {
         };
         let (sample, picks) = sample(rows, prefill, self.slots, self.context);
         let (base, ..) = self.graphs;
-        let bctx = (
-            crate::ranks::bucket_ranks(self.device),
+        let bctx = crate::schedule::buckets(
+            self.device,
             crate::ranks::graph_row_cap(
                 base,
                 self.slots,
@@ -165,7 +165,7 @@ impl Probe {
             &[0],
             self.slots,
             self.context,
-            ((1, 0), usize::MAX),
+            crate::ranks::Buckets::PLAIN,
         );
         let device = self.cost.clone().with(recipe);
         let device = resolve_engine(&device, &self.graph, self.full, &sizes)?;

@@ -140,8 +140,8 @@ pub(crate) fn stage_owned(
             .collect()
     };
     let upto = &[Context, Segments];
-    let bctx = (
-        bucket_ranks(device),
+    let bctx = crate::schedule::buckets(
+        device,
         graph_row_cap(&g, slots, context, crate::schedule::ring_chunk(&g)),
     );
     let (mut seed_sz, _) = launch_of(&make_rows(r0), &[0], slots, context, bctx);
@@ -188,7 +188,7 @@ pub(crate) fn stage_owned(
     };
     let mut r = 1usize;
     while r <= hi {
-        let filled = row_bucket_capped(r, bctx.0, bctx.1);
+        let filled = bctx.rows(r);
         r = filled.saturating_add(1);
         let picks: Vec<u32> = (0..filled as u32).collect();
         let rows = make_rows(filled);
@@ -203,7 +203,7 @@ pub(crate) fn stage_owned(
         if !std::ptr::eq(fb_gr, gr) && !check(fb_gr, &fb_sz) {
             return fb();
         }
-        if stateful && filled <= row_bucket_capped(verify, bctx.0, bctx.1) {
+        if stateful && filled <= bctx.rows(verify) {
             let (mut sizes, _) = launch_of(&rows, &picks, slots, context, bctx);
             sizes.push((tessera_lower::PEEK, 1));
             let gr = ranks::pick_graph(variants, device, false, filled, &mut sizes);

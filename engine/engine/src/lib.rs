@@ -226,7 +226,7 @@ pub struct Engine {
     /// Pending verify awaiting commit, if any.
     verified: Option<target::Verified>,
     /// Cached headless-vs-head preference keyed without Context.
-    head_pref: HashMap<(usize, usize, Wants, Wants, u64), bool>,
+    head_pref: HashMap<(usize, usize, usize, Wants, Wants, u64), bool>,
     /// Last plan carrying kept buffers before headless unembed.
     pub(crate) kept_plan: Option<Plan>,
     /// Takes each finished profile in place of printing it.
@@ -266,20 +266,20 @@ pub(crate) fn launch_of(
     picks: &[u32],
     slots: usize,
     max_context: usize,
-    (align, cap): ((usize, usize), usize),
+    buckets: ranks::Buckets,
 ) -> (Vec<(tessera_graph::DimName, u64)>, [usize; 2]) {
     let furthest = rows.iter().map(|r| r.position).max().unwrap_or(0);
     let mut seen: Vec<u32> = rows.iter().map(|r| r.slot).collect();
     seen.sort_unstable();
     seen.dedup();
-    let filled = ranks::row_bucket_capped(rows.len(), align, cap);
+    let filled = buckets.fill(rows.len(), picks.len());
     // Collapse prefill tail picks {2, 3} into 4.
     let raw_picks = if picks.len() < rows.len() && (2..=3).contains(&picks.len()) {
         4
     } else {
         picks.len()
     };
-    let wanted = ranks::row_bucket_capped(raw_picks, align, cap).min(filled);
+    let wanted = buckets.rows(raw_picks).min(filled);
     let sizes = vec![
         (Seqs, slots as u64),
         (Rows, filled as u64),
@@ -371,7 +371,7 @@ impl Engine {
             Some(rows) => device.with_kept_alloc(Some(rows)),
             None => device,
         };
-        let (sizes, _) = launch_of(&retune::FIRST, &[0], slots, context, ((1, 0), usize::MAX));
+        let (sizes, _) = launch_of(&retune::FIRST, &[0], slots, context, ranks::Buckets::PLAIN);
         let device = resolve_engine(&device, &graph, full, &sizes)?;
         let plan = plans.lower(&graph, full, &sizes, &device)?;
         let loaded = retune::Loaded::from_plan(&plan);
@@ -950,11 +950,9 @@ impl Engine {
         self.runner.feed(&views)?;
         let fed = Instant::now();
         if let Some(ple) = &mut self.ple {
-            let (ranks, cap) = (
-                ranks::bucket_ranks(&self.device),
-                ranks::graph_row_cap(&self.graph, self.slots, self.context, self.ring_chunk),
-            );
-            ple.start_hint(|n| ranks::row_bucket_capped(n, ranks, cap));
+            let cap = ranks::graph_row_cap(&self.graph, self.slots, self.context, self.ring_chunk);
+            let b = schedule::buckets(&self.device, cap);
+            ple.start_hint(|n| b.prompt(n));
         }
         let out = match on_taps {
             Some((idx, cb)) => {

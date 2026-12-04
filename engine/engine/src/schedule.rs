@@ -22,7 +22,7 @@ mod runtime;
 mod warm;
 
 pub use runtime::Hold;
-pub(crate) use runtime::ring_chunk;
+pub(crate) use runtime::{buckets, ring_chunk};
 
 use tessera_engine_settings::metrics::{LoadGauge, MADE, PROMPT, REQUESTS};
 use warm::{HeadCheck, WarmEntry};
@@ -814,7 +814,10 @@ impl<'a> Batch<'a> {
             let mut scores = Vec::with_capacity(seq.request.reads.len());
             while seq.pending() > 0 {
                 let need = seq.pending();
-                let n = self.fold_take(budget, 0, need).unwrap_or(need.min(budget));
+                let scored = seq.request.reads.len() > scores.len();
+                let n = self
+                    .fold_scored(budget, 0, need, scored)
+                    .unwrap_or(need.min(budget));
                 let rows: Vec<Row> = (0..n).filter_map(|i| seq.row(i)).collect();
                 self.page(&rows)?;
                 let (mut picks, mut ids) = (Vec::new(), Vec::new());

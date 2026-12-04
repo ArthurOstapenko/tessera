@@ -15,7 +15,7 @@ mod variants;
 #[cfg(test)]
 pub(crate) use variants::row_bucket_for;
 pub(crate) use variants::{
-    Variant, Variants, bucket_ranks, build_owned, build_split, graph_row_cap, order_free,
+    Buckets, Variant, Variants, bucket_ranks, build_owned, build_split, graph_row_cap, order_free,
     pick_graph, row_bucket_capped, zigzag_order,
 };
 
