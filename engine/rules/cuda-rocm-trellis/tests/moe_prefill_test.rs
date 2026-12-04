@@ -372,13 +372,40 @@ fn pf_cuda_parity() {
             fname: "trellis_k3_pmcgx",
             rows,
             knobs: &["dual_ob=0"],
-            picks,
-            wts,
+            picks: picks.clone(),
+            wts: wts.clone(),
             x_in: None,
             seed: 0xCA95_0002,
         },
     );
     assert_parity("dual_vs_single", &got_d, &got_s, 0.99999);
+
+    let clamp_spec = MoeSpec {
+        clamp: Some(7.0),
+        ..spec
+    };
+    let dev_k4 = pf_device(&ctx.1, "trellis_k4_pmcgx", true, Compute::Bf16);
+    assert!(
+        lower(&moe_graph(clamp_spec, None), 0, &[(Rows, 128)], &dev_k4)
+            .unwrap()
+            .steps
+            .iter()
+            .any(|s| s.rule == "picked_trellis_moe_prefill")
+    );
+    let (got_cl, want_cl) = run_case(
+        &ctx,
+        PfCase {
+            spec: clamp_spec,
+            fname: "trellis_k4_pmcgx",
+            rows,
+            knobs: &[],
+            picks,
+            wts,
+            x_in: None,
+            seed: 0xC1A0_0003,
+        },
+    );
+    assert_parity("clamp_k4_dual", &got_cl, &want_cl, 0.998);
 }
 
 #[test]

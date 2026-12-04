@@ -230,7 +230,7 @@ fn up_site(tree: &Tree, gate: &Coded, greads: &[T]) -> Option<(Coded, Vec<T>, u3
         return None;
     }
     let (up, ureads) = Coded::find_capped(tree, other, BLOCK)?;
-    if !up.turned || up.any_bf16() || !matches!(up.post, 0 | 3) {
+    if !up.turned || up.any_bf16() || !matches!(up.post, 0 | 3 | 6) {
         return None;
     }
     let name = up.form.name();
@@ -251,7 +251,7 @@ pub(crate) fn propose_glu(
     gbits: u32,
     gbook: u32,
 ) -> Option<Vec<Draft>> {
-    if !gate.turned || gbook != 2 || !matches!(gate.post, 2 | 4) {
+    if !gate.turned || gbook != 2 || !matches!(gate.post, 2 | 4 | 7) {
         return None;
     }
     let (up, ureads, ubits) = up_site(tree, gate, greads)?;

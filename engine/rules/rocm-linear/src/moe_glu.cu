@@ -17,6 +17,9 @@ TESSERA_FN void rocm_glu_gate(float v[4], const float sv[4], u32 gpost, float gc
         if (gpost == 4u) {
             float half = (gcap * tanhf(g * (1.0f / gcap))) * 0.5f;
             v[i] = half + half * tanhf(0.5f * g);
+        } else if (gpost == 7u) {
+            float c = fminf(g, gcap);
+            v[i] = c / (1.0f + expf(-c));
         } else {
             v[i] = g / (1.0f + expf(-g));
         }
@@ -30,7 +33,9 @@ TESSERA_FN void rocm_glu_put(float vu[4], const float vg[4], const float sv[4], 
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) {
         float u = vu[i] * sv[i];
-        vu[i] = vg[i] * ((upost == 3u) ? ucap * tanhf(u * (1.0f / ucap)) : u);
+        float c = (upost == 3u) ? ucap * tanhf(u * (1.0f / ucap))
+                                : ((upost == 6u) ? fminf(fmaxf(u, -ucap), ucap) : u);
+        vu[i] = vg[i] * c;
     }
     *reinterpret_cast<float4*>(out + u64(row) * n + base) = make_float4(vu[0], vu[1], vu[2], vu[3]);
 }

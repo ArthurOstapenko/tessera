@@ -193,6 +193,7 @@ pub struct MoeSpec {
     pub signs_in: bool,
     pub signs_out: bool,
     pub softcap: Option<f32>,
+    pub clamp: Option<f32>,
     pub bf16_io: bool,
     pub bf16_w: bool,
     pub mix_axis: Option<u32>,
@@ -211,6 +212,7 @@ impl Default for MoeSpec {
             signs_in: true,
             signs_out: true,
             softcap: None,
+            clamp: None,
             bf16_io: true,
             bf16_w: true,
             mix_axis: Some(1),
@@ -375,6 +377,22 @@ pub fn moe_graph(spec: MoeSpec, scope_proj: Option<&str>) -> Graph {
             u_c,
             add_row(&mut g, vec![Stage::Add], vec![half, mul], ffn_ty.clone()),
         )
+    } else if let Some(cap) = spec.clamp {
+        let u_min = add_row(&mut g, vec![Stage::Min(cap)], vec![up_node], ffn_ty.clone());
+        let u_c = add_row(&mut g, vec![Stage::Max(-cap)], vec![u_min], ffn_ty.clone());
+        let g_c = add_row(
+            &mut g,
+            vec![Stage::Min(cap)],
+            vec![gate_node],
+            ffn_ty.clone(),
+        );
+        let si = add_row(
+            &mut g,
+            vec![Stage::Act(Act::Silu)],
+            vec![g_c],
+            ffn_ty.clone(),
+        );
+        (u_c, si)
     } else {
         let si = add_row(
             &mut g,

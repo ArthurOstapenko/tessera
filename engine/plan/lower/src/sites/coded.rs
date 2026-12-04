@@ -3,7 +3,7 @@
 use super::Rotated;
 use crate::form::Load as Stored;
 use crate::tree::{T, Term, Tree};
-use crate::{Arg, Launch, Load, Shape, Step};
+use crate::{Arg, Launch, Load, Read, Shape, Step};
 use tessera_graph::{Act, Op, Select, Stage, View};
 
 /// Each output row multiplies by the coded matrix it picks.
@@ -20,7 +20,7 @@ pub struct Coded {
     pub first: usize,
     /// Whether per-matrix scales and rotations wrap the product.
     pub turned: bool,
-    /// Post op: `1` vec, `2` SwiGLU, `3/4` cap, `5` ReLU^2.
+    /// Post op: 1..4/7 gated/cap, 5 ReLU^2, 6 clamp.
     pub post: u32,
     /// Softcap ceiling when `post` is `3` or `4`.
     pub cap: f32,
@@ -55,6 +55,23 @@ fn gather_of(tree: &Tree, t: T) -> Option<(T, T)> {
         return None;
     }
     Some((node.args[0], node.args[1]))
+}
+
+fn match_clamp(tree: &Tree, at: T) -> Option<(T, f32)> {
+    let outer = tree.node(at);
+    let inner_n = *outer.args.first()?;
+    if tree.root(inner_n) {
+        return None;
+    }
+    let (hi, lo) = match (outer.term.clone(), tree.node(inner_n).term.clone()) {
+        (Term::Stage(Stage::Max(lo)), Term::Stage(Stage::Min(hi)))
+        | (Term::Stage(Stage::Min(hi)), Term::Stage(Stage::Max(lo))) => (hi, lo),
+        _ => return None,
+    };
+    if !(hi > 0.0 && hi.is_finite()) || (lo + hi).abs() > 1e-5 {
+        return None;
+    }
+    Some((*tree.node(inner_n).args.first()?, hi))
 }
 
 fn match_softcap(tree: &Tree, at: T) -> Option<(T, f32)> {
@@ -247,7 +264,7 @@ impl Coded {
         Self::find_with(tree, at, block, false)
     }
 
-    /// Like `find`, also fusing tanh softcaps and softcapped SwiGLU joins.
+    /// Like `find`, also fusing softcap and clamp SwiGLU post-ops.
     pub fn find_capped(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
         Self::find_with(tree, at, block, true)
     }
@@ -267,11 +284,13 @@ impl Coded {
             return Some((site, vec![x, codes, ids]));
         }
         if softcap
-            && let Some((inner, cap)) = match_softcap(tree, at)
+            && let Some((inner, cap, post)) = match_softcap(tree, at)
+                .map(|(i, c)| (i, c, 3))
+                .or_else(|| match_clamp(tree, at).map(|(i, c)| (i, c, 6)))
             && !tree.root(inner)
             && let Some((mut site, reads)) = Self::rotated(tree, inner, block)
         {
-            site.post = 3;
+            site.post = post;
             site.cap = cap;
             return Some((site, reads));
         }
@@ -304,7 +323,18 @@ impl Coded {
             // A gated product scales by whole rows.
             let gated = tree.inner(cand, &silu).filter(|i| !tree.root(i[0]));
             let (inner, post, cap) = match gated {
-                Some(&[inner]) => (inner, 2, 0.0),
+                Some(&[mid]) => {
+                    if softcap
+                        && let Term::Stage(Stage::Min(cap)) = tree.node(mid).term
+                        && cap.is_finite()
+                        && let Some(&inner) = tree.node(mid).args.first()
+                        && !tree.root(inner)
+                    {
+                        (inner, 7, cap)
+                    } else {
+                        (mid, 2, 0.0)
+                    }
+                }
                 _ if softcap => match match_softcap_swiglu(tree, cand) {
                     Some((inner, cap)) => (inner, 4, cap),
                     None => (cand, 1, 0.0),
@@ -314,7 +344,7 @@ impl Coded {
             let Some((mut site, mut reads)) = Self::rotated(tree, inner, block) else {
                 continue;
             };
-            let want = if post == 2 || post == 4 {
+            let want = if matches!(post, 2 | 4 | 7) {
                 site.rows * site.n
             } else {
                 site.n
@@ -328,6 +358,25 @@ impl Coded {
             }
         }
         None
+    }
+
+    /// Whether this post-op reads an extra tensor (`reads[5]`).
+    pub fn has_extra(self) -> bool {
+        matches!(self.post, 1 | 2 | 4 | 7)
+    }
+
+    /// Reads for a prefill prep draft and its consumer draft.
+    pub fn prep_pf_reads(self, reads: &[T]) -> [Vec<Read>; 2] {
+        let mut prep = vec![Read::Node(reads[0]), Read::Draft(0)];
+        let mut pf = vec![Read::Draft(1), Read::Node(reads[1]), Read::Draft(0)];
+        if self.turned {
+            prep.push(Read::Node(reads[3]));
+            pf.push(Read::Node(reads[4]));
+        }
+        if self.has_extra() {
+            pf.push(Read::Node(reads[5]));
+        }
+        [prep, pf]
     }
 
     /// Whether `input` may be stored as `form`.
@@ -360,7 +409,7 @@ impl Coded {
             step.read(2),
             read(self.turned, 3),
             read(self.turned, 4),
-            read(matches!(self.post, 1 | 2 | 4), 5),
+            read(self.has_extra(), 5),
             step.out(),
             Arg::count(self.rows),
             Arg::count(self.n),
@@ -388,7 +437,7 @@ impl Coded {
         }
         match self.post {
             1 => reads.push((elem(self.o_bf16) * self.n) as f64),
-            2 | 4 => reads.push((elem(self.o_bf16) * out) as f64),
+            2 | 4 | 7 => reads.push((elem(self.o_bf16) * out) as f64),
             _ => {}
         }
         let mut load = Load {

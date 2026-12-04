@@ -41,6 +41,8 @@ constexpr u32 PF_UP_SOFTCAP = 1u << 0u;
 constexpr u32 PF_UP_Y_BF16 = 1u << 1u;
 constexpr u32 PF_GATE_SOFTCAP = 1u << 2u;
 constexpr u32 PF_INNER_BF16 = 1u << 3u;
+constexpr u32 PF_UP_CLAMP = 1u << 4u;
+constexpr u32 PF_GATE_CLAMP = 1u << 5u;
 constexpr u32 PF_HAS_SIGNS_OUT = 1u << 0u;
 constexpr u32 PF_SIGNS_OUT_BF16 = 1u << 1u;
 constexpr u32 PF_DOWN_Y_BF16 = 1u << 2u;
@@ -378,8 +380,10 @@ static __device__ __forceinline__ void pf_fc1_epilogue(
     trellis::load4(up_sv + ev_off, usv);
     trellis::load4(down_su + ev_off, dsu);
 
-    bool up_soft = (flags & PF_UP_SOFTCAP) != 0u, up_bf16 = (flags & PF_UP_Y_BF16) != 0u;
-    bool gate_soft = (flags & PF_GATE_SOFTCAP) != 0u, inner_bf16 = (flags & PF_INNER_BF16) != 0u;
+    bool up_soft = (flags & PF_UP_SOFTCAP) != 0u, up_clamp = (flags & PF_UP_CLAMP) != 0u,
+         up_bf16 = (flags & PF_UP_Y_BF16) != 0u;
+    bool gate_soft = (flags & PF_GATE_SOFTCAP) != 0u, gate_clamp = (flags & PF_GATE_CLAMP) != 0u,
+         inner_bf16 = (flags & PF_INNER_BF16) != 0u;
     float inv_ucap = up_soft ? (1.0f / up_cap) : 0.0f;
     float inv_gcap = gate_soft ? (1.0f / gate_cap) : 0.0f;
     u32 col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
@@ -416,11 +420,15 @@ static __device__ __forceinline__ void pf_fc1_epilogue(
                     for (u32 i = 0u; i < 4u; i++) {
                         float gs = gv[i] * gsv[i], us = uv[i] * usv[i];
                         if (up_soft) us = up_cap * tanhf(us * inv_ucap);
+                        else if (up_clamp) us = fminf(fmaxf(us, -up_cap), up_cap);
                         if (up_bf16) us = prim::round_bf16(us);
                         float act;
                         if (gate_soft) {
                             float half = (gate_cap * tanhf(gs * inv_gcap)) * 0.5f;
                             act = (half + half * tanhf(0.5f * gs)) * us;
+                        } else if (gate_clamp) {
+                            float t = fminf(gs, gate_cap);
+                            act = (t / (1.0f + expf(-t))) * us;
                         } else {
                             act = (gs * __frcp_rn(1.0f + __expf(-gs))) * us;
                         }

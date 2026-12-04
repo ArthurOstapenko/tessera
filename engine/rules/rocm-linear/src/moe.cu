@@ -45,6 +45,17 @@ TESSERA_FN void rocm_post_store(float v[4], const float sc[4], const float ex1[4
                 float r = fmaxf(v[i], 0.0f);
                 v[i] = r * r;
             }
+        } else if (post == 6u) {
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) v[i] = fminf(fmaxf(v[i], -cap), cap);
+        } else if (post == 7u) {
+            float ex[4];
+            trellis::load4(extra + u64(row) * n + base, ex);
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) {
+                float g = fminf(v[i], cap);
+                v[i] = (g / (1.0f + expf(-g))) * ex[i];
+            }
         }
     }
     *reinterpret_cast<float4*>(out + u64(row) * n + base) = make_float4(v[0], v[1], v[2], v[3]);

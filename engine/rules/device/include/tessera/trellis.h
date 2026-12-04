@@ -590,21 +590,20 @@ TESSERA_FN void picked_post(float v[4], const float* sv, u32 n, u32 e, u32 r, u3
     load4(sv + u64(e) * n + base, sc);
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) v[i] *= sc[i];
-    if (post == 1u) {
-        load_ex(u64(base), ex);
-        for (u32 i = 0u; i < 4u; i++) v[i] *= ex[i];
-    } else if (post == 2u) {
-        load_ex(u64(r) * n + base, ex);
-        for (u32 i = 0u; i < 4u; i++) v[i] = (v[i] / (1.0f + expf(-v[i]))) * ex[i];
-    } else if (post == 3u) {
-        float inv = 1.0f / cap;
-        for (u32 i = 0u; i < 4u; i++) v[i] = cap * tanhf(v[i] * inv);
-    } else if (post == 4u) {
-        float inv = 1.0f / cap;
-        load_ex(u64(r) * n + base, ex);
-        for (u32 i = 0u; i < 4u; i++) { float h = cap * tanhf(v[i] * inv) * 0.5f; v[i] = (h + h * tanhf(0.5f * v[i])) * ex[i]; }
-    } else if (post == 5u) {
-        for (u32 i = 0u; i < 4u; i++) { float r = fmaxf(v[i], 0.0f); v[i] = r * r; }
+    if (post == 0u) return;
+    if (post == 1u) load_ex(u64(base), ex);
+    else if (post == 2u || post == 4u || post == 7u) load_ex(u64(r) * n + base, ex);
+    float inv = (post == 3u || post == 4u) ? (1.0f / cap) : 0.0f;
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        float x = v[i];
+        if (post == 1u) v[i] = x * ex[i];
+        else if (post == 2u) v[i] = (x / (1.0f + expf(-x))) * ex[i];
+        else if (post == 3u) v[i] = cap * tanhf(x * inv);
+        else if (post == 4u) { float h = (cap * tanhf(x * inv)) * 0.5f; v[i] = (h + h * tanhf(0.5f * x)) * ex[i]; }
+        else if (post == 5u) { float rel = fmaxf(x, 0.0f); v[i] = rel * rel; }
+        else if (post == 6u) v[i] = fminf(fmaxf(x, -cap), cap);
+        else if (post == 7u) { float g = fminf(x, cap); v[i] = (g / (1.0f + expf(-g))) * ex[i]; }
     }
 }
 

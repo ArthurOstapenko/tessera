@@ -24,6 +24,8 @@ const PF_UP_SOFTCAP: u32 = 1 << 0;
 const PF_UP_Y_BF16: u32 = 1 << 1;
 const PF_GATE_SOFTCAP: u32 = 1 << 2;
 const PF_INNER_BF16: u32 = 1 << 3;
+const PF_UP_CLAMP: u32 = 1 << 4;
+const PF_GATE_CLAMP: u32 = 1 << 5;
 
 const PF_HAS_SIGNS_OUT: u32 = 1 << 0;
 const PF_SIGNS_OUT_BF16: u32 = 1 << 1;
@@ -459,9 +461,15 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         prep_reads.push(Read::Node(vec));
     }
 
-    let fc1_flags = (if m.up.post == 3 { PF_UP_SOFTCAP } else { 0 })
-        | (if m.gate.o_bf16 { PF_UP_Y_BF16 } else { 0 })
-        | (if m.gate.post == 4 { PF_GATE_SOFTCAP } else { 0 })
+    let fc1_flags = match m.up.post {
+        3 => PF_UP_SOFTCAP,
+        6 => PF_UP_CLAMP,
+        _ => 0,
+    } | match m.gate.post {
+        4 => PF_GATE_SOFTCAP,
+        7 => PF_GATE_CLAMP,
+        _ => 0,
+    } | (if m.gate.o_bf16 { PF_UP_Y_BF16 } else { 0 })
         | (if m.down.x_bf16 { PF_INNER_BF16 } else { 0 });
 
     let mut down_flags = (if m.down.y_bf16 { PF_DOWN_Y_BF16 } else { 0 })

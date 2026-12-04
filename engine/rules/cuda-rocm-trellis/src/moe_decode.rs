@@ -31,6 +31,8 @@ pub(crate) const DEC_UP_Y_BF16: u32 = 1 << 6;
 pub(crate) const DEC_GATE_SOFTCAP: u32 = 1 << 7;
 pub(crate) const DEC_INNER_BF16: u32 = 1 << 8;
 pub(crate) const DEC_PLAIN_RELU2: u32 = 1 << 9;
+pub(crate) const DEC_UP_CLAMP: u32 = 1 << 10;
+pub(crate) const DEC_GATE_CLAMP: u32 = 1 << 11;
 
 pub(crate) const DEC_HAS_SIGNS_OUT: u32 = 1 << 3;
 pub(crate) const DEC_SIGNS_OUT_BF16: u32 = 1 << 4;
@@ -621,7 +623,7 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
         .flatten()?;
     let (gk2, gbook) = parse_trellis(&gate)?;
     let gate_ok = gate.turned
-        && matches!(gate.post, 2 | 4)
+        && matches!(gate.post, 2 | 4 | 7)
         && (gate.rows, gate.n, gate.count, gate.first, gate_reads[2])
             == (total_rows, down.k, down.count, down.first, down_reads[2]);
     if !gate_ok {
@@ -634,7 +636,7 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
         .flatten()?;
     let (uk2, ubook) = parse_trellis(&up)?;
     let up_ok = up.turned
-        && matches!(up.post, 0 | 3)
+        && matches!(up.post, 0 | 3 | 6)
         && (
             up.rows,
             up.n,

@@ -17,6 +17,8 @@ constexpr u32 DEC_UP_Y_BF16 = 1u << 6u;
 constexpr u32 DEC_GATE_SOFTCAP = 1u << 7u;
 constexpr u32 DEC_INNER_BF16 = 1u << 8u;
 constexpr u32 DEC_PLAIN_RELU2 = 1u << 9u;
+constexpr u32 DEC_UP_CLAMP = 1u << 10u;
+constexpr u32 DEC_GATE_CLAMP = 1u << 11u;
 #endif
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 2 || DEC_ONLY_KIND == 3
 constexpr u32 DEC_HAS_SIGNS_OUT = 1u << 3u;
@@ -278,12 +280,16 @@ static __device__ __noinline__ void dec_fc1_prep(
                 float inv = 1.0f / up_cap;
 #pragma unroll
                 for (u32 i = 0u; i < 4u; i++) uv[i] = up_cap * tanhf(uv[i] * inv);
+            } else if ((flags & DEC_UP_CLAMP) != 0u) {
+#pragma unroll
+                for (u32 i = 0u; i < 4u; i++) uv[i] = fminf(fmaxf(uv[i], -up_cap), up_cap);
             }
             if ((flags & DEC_UP_Y_BF16) != 0u) {
 #pragma unroll
                 for (u32 i = 0u; i < 4u; i++) uv[i] = prim::round_bf16(uv[i]);
             }
             bool soft = (flags & DEC_GATE_SOFTCAP) != 0u;
+            bool gclamp = (flags & DEC_GATE_CLAMP) != 0u;
             float inv_cap = soft ? (1.0f / gate_cap) : 0.0f;
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) {
@@ -291,6 +297,9 @@ static __device__ __noinline__ void dec_fc1_prep(
                 if (soft) {
                     float half = (gate_cap * tanhf(gv[i] * inv_cap)) * 0.5f;
                     act = (half + half * tanhf(0.5f * gv[i])) * uv[i];
+                } else if (gclamp) {
+                    float t = fminf(gv[i], gate_cap);
+                    act = (t / (1.0f + expf(-t))) * uv[i];
                 } else {
                     act = (gv[i] / (1.0f + expf(-gv[i]))) * uv[i];
                 }

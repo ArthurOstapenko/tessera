@@ -3,10 +3,11 @@
 use super::PtrCastBf16;
 use super::moe::{BLOCK, coded_compute, group_draft, parse_trellis, prefill_min_rows};
 use super::moe_decode::{
-    DEC_BM, DEC_DOWN_Y_BF16, DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT,
-    DEC_INNER_BF16, DEC_NO_MIX, DEC_OUT_BF16, DEC_PLAIN_RELU2, DEC_SIGNS_IN_BF16,
-    DEC_SIGNS_OUT_BF16, DEC_UP_SOFTCAP, DEC_UP_Y_BF16, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16,
-    DecDown, DecFc1, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, match_signs_in,
+    DEC_BM, DEC_DOWN_Y_BF16, DEC_GATE_CLAMP, DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_HAS_SIGNS_IN,
+    DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX, DEC_OUT_BF16, DEC_PLAIN_RELU2,
+    DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP, DEC_UP_SOFTCAP, DEC_UP_Y_BF16, DEC_W_BF16,
+    DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1, DecodeMoeTune, MoeChain, btab_chunk_words,
+    decode_slots, match_signs_in,
 };
 use tessera_lower::sites::Coded;
 use tessera_lower::{Compute, Draft, Read, T, Tree};
@@ -42,12 +43,16 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
     if !plain {
         if c.up.post == 3 {
             fc1_flags |= DEC_UP_SOFTCAP;
+        } else if c.up.post == 6 {
+            fc1_flags |= DEC_UP_CLAMP;
         }
         if c.gate.o_bf16 {
             fc1_flags |= DEC_UP_Y_BF16;
         }
         if c.gate.post == 4 {
             fc1_flags |= DEC_GATE_SOFTCAP;
+        } else if c.gate.post == 7 {
+            fc1_flags |= DEC_GATE_CLAMP;
         }
     }
     if c.down.x_bf16 {

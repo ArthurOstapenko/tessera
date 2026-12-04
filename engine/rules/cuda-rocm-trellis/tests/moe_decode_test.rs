@@ -38,6 +38,7 @@ fn cfg(dims: [usize; 4], signs: [bool; 2], softcap: Option<f32>, bf16: bool) -> 
         signs_in: signs[0],
         signs_out: signs[1],
         softcap,
+        clamp: None,
         bf16_io: bf16,
         bf16_w: bf16,
         mix_axis: Some(1),
@@ -208,6 +209,14 @@ fn decode_moe_selection() {
         );
     }
 
+    let mut s_cl = cfg([512, 16, 1024, 1536], [true, true], None, true);
+    s_cl.clamp = Some(7.0);
+    let d_k4 = mk_dev(Compute::Bf16, "trellis_k4_pmcgx", false);
+    assert_eq!(
+        plan_entries(&lower(&decode_moe_graph(s_cl), 0, &[(Rows, 1)], &d_k4).unwrap()),
+        ["dec_fc1_k4_pmcgx_v2", "dec_down_s_k4_pmcgx_v2"]
+    );
+
     // Codebook dispatch variants.
     for (fname, fc1, down) in [
         (
@@ -309,6 +318,17 @@ fn decode_moe_cuda_parity() {
             &[1, 5],
             1,
             false,
+        ),
+        (
+            "k4_clamp",
+            "trellis_k4_pmcgx",
+            MoeSpec {
+                clamp: Some(7.0),
+                ..cfg([16, 4, 256, 256], [true, false], None, true)
+            },
+            &[1, 4],
+            1,
+            true,
         ),
         (
             "mix_in",

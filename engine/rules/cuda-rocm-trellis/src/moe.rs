@@ -500,7 +500,7 @@ struct PickedPrefill {
 
 fn pre_accepts(k: &PickedPrefill, input: usize, form: &dyn Stored) -> bool {
     let extra_idx = 3 + usize::from(k.site.turned);
-    let has_extra = matches!(k.site.post, 1 | 2 | 4);
+    let has_extra = k.site.has_extra();
     let aux_idx = extra_idx + usize::from(has_extra);
     let mix_w_bf16 = (k.post_flags & PTR_MIX_W_BF16) != 0;
     match input {
@@ -516,7 +516,7 @@ fn pre_accepts(k: &PickedPrefill, input: usize, form: &dyn Stored) -> bool {
 fn pre_launches(k: &PickedPrefill, step: &Step) -> Vec<Launch> {
     let s = k.site;
     let extra_idx = 3 + usize::from(s.turned);
-    let has_extra = matches!(s.post, 1 | 2 | 4);
+    let has_extra = s.has_extra();
     let aux_idx = extra_idx + usize::from(has_extra);
     let has_aux = (k.post_flags & (PTR_ROT_OUT | PTR_MIX_OUT)) != 0;
     let post_val = s.post | k.post_flags | (k.mix_k << 8);
@@ -580,7 +580,7 @@ fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
     let o_elem = elem(s.o_bf16);
     match s.post {
         1 => reads.push((o_elem * s.n) as f64),
-        2 | 4 => reads.push((o_elem * s.rows * s.n) as f64),
+        2 | 4 | 7 => reads.push((o_elem * s.rows * s.n) as f64),
         _ => {}
     }
     if (k.post_flags & PTR_ROT_OUT) != 0 {
@@ -671,7 +671,7 @@ fn try_fuse_moe_prefill(
     let (mut gate, gate_reads) = Coded::find_capped(tree, gate_t, BLOCK)?;
     let (g_bits, g_book) = parse_trellis(&gate)?;
     if !gate.turned
-        || !matches!(gate.post, 2 | 4)
+        || !matches!(gate.post, 2 | 4 | 7)
         || gate.rows != down.rows
         || gate.n != down.k
         || gate.count != down.count
@@ -687,7 +687,7 @@ fn try_fuse_moe_prefill(
     let (mut up, up_reads) = Coded::find_capped(tree, up_t, BLOCK)?;
     let (u_bits, u_book) = parse_trellis(&up)?;
     if !up.turned
-        || !matches!(up.post, 0 | 3)
+        || !matches!(up.post, 0 | 3 | 6)
         || up.rows != gate.rows
         || up.n != gate.n
         || up.k != gate.k
@@ -875,9 +875,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if site.rows <= site.repeat || site.rows < pre_min {
         return None;
     }
-    let skip = matches!(site.post, 1 | 2 | 4)
-        .then(|| reads.get(5).copied())
-        .flatten();
+    let skip = site.has_extra().then(|| reads.get(5).copied()).flatten();
     if coded_compute(tree, at, skip)? != Compute::Bf16 {
         return None;
     }
@@ -907,17 +905,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         post_flags: 0,
         mix_k: 0,
     };
-    let mut prep_reads = vec![Read::Node(reads[0]), Read::Draft(0)];
-    if site.turned {
-        prep_reads.push(Read::Node(reads[3]));
-    }
-    let mut pre_reads = vec![Read::Draft(1), Read::Node(reads[1]), Read::Draft(0)];
-    if site.turned {
-        pre_reads.push(Read::Node(reads[4]));
-    }
-    if matches!(site.post, 1 | 2 | 4) {
-        pre_reads.push(Read::Node(reads[5]));
-    }
+    let [prep_reads, pre_reads] = site.prep_pf_reads(&reads);
     Some(vec![
         group_draft(&site, reads[2], bm),
         Draft::new(prep, prep_reads, pre_len(site.rows, site.count, site.k, bm)),
@@ -930,9 +918,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
     let (bits, book) = parse_trellis(&site)?;
     if is_k2_form(bits, book) {
-        let skip = matches!(site.post, 1 | 2 | 4)
-            .then(|| reads.get(5).copied())
-            .flatten();
+        let skip = site.has_extra().then(|| reads.get(5).copied()).flatten();
         if coded_compute(tree, at, skip)? == Compute::Exact {
             return None;
         }
