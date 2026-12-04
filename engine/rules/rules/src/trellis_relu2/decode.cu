@@ -124,6 +124,12 @@ static __device__ void r2_k2_dispatch(u32 k2, u32 book, A&&... a) {
 static __device__ __forceinline__ u32 r2_bm(u32 flags) {
     return ((flags & R2_GROUPED) == 0u) ? 1u : (((flags & R2_BM4) != 0u) ? 4u : 8u);
 }
+static __device__ __forceinline__ u32 r2_bm_eff(u32 flags, u32 nr) {
+    u32 bm = r2_bm(flags);
+    if (bm <= 1u) return 1u;
+    u32 e = (nr <= 1u) ? 1u : ((nr <= 2u) ? 2u : ((nr <= 4u) ? 4u : 8u));
+    return (e < bm) ? e : bm;
+}
 static __device__ __forceinline__ u32 r2_btab_words(u32 flags) { return r2_bm(flags) << 6u; }
 static __device__ __forceinline__ u32 r2_max_t(u32 total_rows, u32 count, u32 flags) {
     u32 sh = ((flags & R2_BM4) != 0u) ? 2u : 3u;
@@ -262,7 +268,7 @@ static __device__ __forceinline__ bool r2_up_setup(
 static __device__ __forceinline__ void r2_up_pack_tile(
     float uv[4], const float* up_sv, const float* down_su, u32 ffn, u32 flags, u32 c, u32 raw,
     u32 nr, u32 j, u32 lane, u32* sm_btab) {
-    u32 bm = r2_bm(flags);
+    u32 bm = r2_bm_eff(flags, nr);
     float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (j < nr) {
         u32 base = (c << 7u) + (lane << 2u);
@@ -285,11 +291,11 @@ static __device__ __forceinline__ void r2_up_pack_tile(
 static __device__ __forceinline__ void r2_up_pack(
     float uv[4], const float* up_sv, const float* down_su, u32* down_btab, u32 ffn, u32 flags,
     u32 c, u32 slot, u32 raw, u32 nr, u32 tid, u32 j, u32 lane, u32* sm_btab) {
-    u32 chunks = ffn >> 7u, bwords = r2_btab_words(flags);
+    u32 chunks = ffn >> 7u, bslot = r2_btab_words(flags), bwords = r2_bm_eff(flags, nr) << 6u;
     r2_up_pack_tile(uv, up_sv, down_su, ffn, flags, c, raw, nr, j, lane, sm_btab);
     prim::block_sync();
     if (tid < (bwords >> 2u)) {
-        u32* bdst = down_btab + (u64(slot) * chunks + c) * bwords;
+        u32* bdst = down_btab + u64(slot) * chunks * bslot + u64(c) * bwords;
         reinterpret_cast<uint4*>(bdst)[tid] = reinterpret_cast<const uint4*>(sm_btab)[tid];
     }
 }
@@ -389,7 +395,7 @@ static __device__ __forceinline__ void r2_up_body(
             u64 local = input_side ? (u64(c) * 64u) : (u64(c) * (hidden >> 1u));
             if constexpr (K2 == 4u && BOOK == trellis::BOOK_MUL1) {
                 u32 sG32 = (input_side ? (ffn >> 1u) : 64u) * TB;
-                u32 bm = r2_bm(flags), bwords = bm << 6u, u_stride = bm << 3u;
+                u32 bm = r2_bm_eff(flags, nr), bwords = bm << 6u, u_stride = bm << 3u;
                 u32 chunk = min(8u, BTAB_W / bwords), nw[4], wbuf = 0u;
                 u32 blane = (lane < (nr << 2u)) ? lane : 0u;
                 u64 pol = r2_evict_pol();
@@ -469,7 +475,7 @@ static __device__ __forceinline__ void r2_up_body(
             if (blk_per > 0u) {
                 u32 sG32 = (input_side ? (ffn >> 1u) : 64u) * TB;
                 u32 dgb = (input_side ? 64u : (hidden >> 1u)) * TB;
-                u32 bm = r2_bm(flags), bwords = bm << 6u, u_stride = bm << 3u;
+                u32 bm = r2_bm_eff(flags, nr), bwords = bm << 6u, u_stride = bm << 3u;
                 u32 chunk = min(8u, BTAB_W / bwords), nw0[4], nw1[4], wbuf = 0u;
                 u32 blane = (lane < (nr << 2u)) ? lane : 0u;
                 u64 pol = r2_evict_pol();
@@ -548,12 +554,13 @@ static __device__ __forceinline__ void r2_up_body(
         r2_up_pack_tile(uv0, up_sv, down_su, ffn, flags, c, raw, nr, j, lane, sm.k.btab);
         if (has1) r2_up_pack_tile(uv1, up_sv, down_su, ffn, flags, c1, raw, nr, j, lane, sm.k.btab + 512u);
         prim::block_sync();
-        u32 chunks = ffn >> 7u, bwords = r2_btab_words(flags);
+        u32 chunks = ffn >> 7u, bslot = r2_btab_words(flags), bwords = r2_bm_eff(flags, nr) << 6u;
         if (tid < (bwords >> 2u)) {
-            u32* bdst0 = down_btab + (u64(slot) * chunks + c) * bwords;
+            u64 sbase = u64(slot) * chunks * bslot;
+            u32* bdst0 = down_btab + sbase + u64(c) * bwords;
             reinterpret_cast<uint4*>(bdst0)[tid] = reinterpret_cast<const uint4*>(sm.k.btab)[tid];
             if (has1) {
-                u32* bdst1 = down_btab + (u64(slot) * chunks + c1) * bwords;
+                u32* bdst1 = down_btab + sbase + u64(c1) * bwords;
                 reinterpret_cast<uint4*>(bdst1)[tid] =
                     reinterpret_cast<const uint4*>(sm.k.btab + 512u)[tid];
             }
@@ -607,21 +614,21 @@ struct r2_dec_up_run {
 
 #if !defined(R2_ONLY_K2_GEN)
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 1
-R2_DEC_EMIT_FAST(R2_DEC_UP_FAST, R2_DEC_UP_GEN, false, R2_UP_BTAB, r2_dec_up_k2_mul1,
-                 r2_dec_up_k3_mul1, r2_dec_up_k4_mul1, r2_dec_up_k3_pmcgx, r2_dec_up_k4_pmcgx,
-                 r2_dec_up_gen)
+R2_DEC_EMIT_FAST(R2_DEC_UP_FAST, R2_DEC_UP_GEN, false, R2_UP_BTAB, r2c_dec_up_k2_mul1,
+                 r2c_dec_up_k3_mul1, r2c_dec_up_k4_mul1, r2c_dec_up_k3_pmcgx, r2c_dec_up_k4_pmcgx,
+                 r2c_dec_up_gen)
 #endif
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 4
-R2_DEC_EMIT_FAST(R2_DEC_UP_FAST, R2_DEC_UP_GEN, true, 2048u, r2_dec_up2_k2_mul1,
-                 r2_dec_up2_k3_mul1, r2_dec_up2_k4_mul1, r2_dec_up2_k3_pmcgx, r2_dec_up2_k4_pmcgx,
-                 r2_dec_up2_gen)
+R2_DEC_EMIT_FAST(R2_DEC_UP_FAST, R2_DEC_UP_GEN, true, 2048u, r2c_dec_up2_k2_mul1,
+                 r2c_dec_up2_k3_mul1, r2c_dec_up2_k4_mul1, r2c_dec_up2_k3_pmcgx, r2c_dec_up2_k4_pmcgx,
+                 r2c_dec_up2_gen)
 #endif
 #else
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 1
-R2_DEC_UP_K2(r2_dec_up_k2_gen, false)
+R2_DEC_UP_K2(r2c_dec_up_k2_gen, false)
 #endif
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 4
-R2_DEC_UP_K2(r2_dec_up2_k2_gen, true)
+R2_DEC_UP_K2(r2c_dec_up2_k2_gen, true)
 #endif
 #endif
 
@@ -785,13 +792,13 @@ static __device__ __forceinline__ void r2_dn_body(
     u32 ob0, bool has1, u32 slot, u32 raw, u32 nr, r2_dec_smem<WT_WORDS, BTAB_W, WT_BUFS>& sm) {
     constexpr u32 TB = 16u * K2;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u, chunks = ffn >> 7u;
-    u32 bm = r2_bm(flags), bwords = bm << 6u;
+    u32 bslot = r2_btab_words(flags), bm = r2_bm_eff(flags, nr), bwords = bm << 6u;
     bool input_side = (trellis::word(down_w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
     u64 sG = (input_side ? u64(out_dim >> 1u) : 64ull) * u64(TB);
     u64 local0 = input_side ? (u64(ob0) * 64u) : (u64(ob0) * (ffn >> 1u));
     const u8* base0 = mat + local0 * TB;
     trellis::word_map wm = r2_dec_map<K2, BOOK>(lane);
-    const u32* bbase = down_btab + u64(slot) * chunks * bwords;
+    const u32* bbase = down_btab + u64(slot) * chunks * bslot;
 
     if constexpr (!DUAL) {
         float acc[1][4] = {}, unused[1][4] = {};
@@ -928,21 +935,21 @@ struct r2_dec_dn_run {
 
 #if !defined(R2_ONLY_K2_GEN)
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 2
-R2_DEC_EMIT_FAST(R2_DEC_DN_FAST, R2_DEC_DN_GEN, false, 1024u, r2_dec_dn1_k2_mul1,
-                 r2_dec_dn1_k3_mul1, r2_dec_dn1_k4_mul1, r2_dec_dn1_k3_pmcgx, r2_dec_dn1_k4_pmcgx,
-                 r2_dec_dn1_gen)
+R2_DEC_EMIT_FAST(R2_DEC_DN_FAST, R2_DEC_DN_GEN, false, 1024u, r2c_dec_dn1_k2_mul1,
+                 r2c_dec_dn1_k3_mul1, r2c_dec_dn1_k4_mul1, r2c_dec_dn1_k3_pmcgx, r2c_dec_dn1_k4_pmcgx,
+                 r2c_dec_dn1_gen)
 #endif
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 3
-R2_DEC_EMIT_FAST(R2_DEC_DN_FAST, R2_DEC_DN_GEN, true, 2048u, r2_dec_dn2_k2_mul1,
-                 r2_dec_dn2_k3_mul1, r2_dec_dn2_k4_mul1, r2_dec_dn2_k3_pmcgx, r2_dec_dn2_k4_pmcgx,
-                 r2_dec_dn2_gen)
+R2_DEC_EMIT_FAST(R2_DEC_DN_FAST, R2_DEC_DN_GEN, true, 2048u, r2c_dec_dn2_k2_mul1,
+                 r2c_dec_dn2_k3_mul1, r2c_dec_dn2_k4_mul1, r2c_dec_dn2_k3_pmcgx, r2c_dec_dn2_k4_pmcgx,
+                 r2c_dec_dn2_gen)
 #endif
 #else
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 2
-R2_DEC_DN_K2(r2_dec_dn1_k2_gen, false)
+R2_DEC_DN_K2(r2c_dec_dn1_k2_gen, false)
 #endif
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 3
-R2_DEC_DN_K2(r2_dec_dn2_k2_gen, true)
+R2_DEC_DN_K2(r2c_dec_dn2_k2_gen, true)
 #endif
 #endif
 

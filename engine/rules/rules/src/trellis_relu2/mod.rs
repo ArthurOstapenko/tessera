@@ -157,40 +157,40 @@ fn apply_r2_trip(factor: f64, load: &mut Load) {
 }
 
 const UP1_NAMES: [&str; 7] = [
-    "r2_dec_up_k2_mul1",
-    "r2_dec_up_k3_mul1",
-    "r2_dec_up_k4_mul1",
-    "r2_dec_up_k3_pmcgx",
-    "r2_dec_up_k4_pmcgx",
-    "r2_dec_up_gen",
-    "r2_dec_up_k2_gen",
+    "r2c_dec_up_k2_mul1",
+    "r2c_dec_up_k3_mul1",
+    "r2c_dec_up_k4_mul1",
+    "r2c_dec_up_k3_pmcgx",
+    "r2c_dec_up_k4_pmcgx",
+    "r2c_dec_up_gen",
+    "r2c_dec_up_k2_gen",
 ];
 const UP2_NAMES: [&str; 7] = [
-    "r2_dec_up2_k2_mul1",
-    "r2_dec_up2_k3_mul1",
-    "r2_dec_up2_k4_mul1",
-    "r2_dec_up2_k3_pmcgx",
-    "r2_dec_up2_k4_pmcgx",
-    "r2_dec_up2_gen",
-    "r2_dec_up2_k2_gen",
+    "r2c_dec_up2_k2_mul1",
+    "r2c_dec_up2_k3_mul1",
+    "r2c_dec_up2_k4_mul1",
+    "r2c_dec_up2_k3_pmcgx",
+    "r2c_dec_up2_k4_pmcgx",
+    "r2c_dec_up2_gen",
+    "r2c_dec_up2_k2_gen",
 ];
 const DN1_NAMES: [&str; 7] = [
-    "r2_dec_dn1_k2_mul1",
-    "r2_dec_dn1_k3_mul1",
-    "r2_dec_dn1_k4_mul1",
-    "r2_dec_dn1_k3_pmcgx",
-    "r2_dec_dn1_k4_pmcgx",
-    "r2_dec_dn1_gen",
-    "r2_dec_dn1_k2_gen",
+    "r2c_dec_dn1_k2_mul1",
+    "r2c_dec_dn1_k3_mul1",
+    "r2c_dec_dn1_k4_mul1",
+    "r2c_dec_dn1_k3_pmcgx",
+    "r2c_dec_dn1_k4_pmcgx",
+    "r2c_dec_dn1_gen",
+    "r2c_dec_dn1_k2_gen",
 ];
 const DN2_NAMES: [&str; 7] = [
-    "r2_dec_dn2_k2_mul1",
-    "r2_dec_dn2_k3_mul1",
-    "r2_dec_dn2_k4_mul1",
-    "r2_dec_dn2_k3_pmcgx",
-    "r2_dec_dn2_k4_pmcgx",
-    "r2_dec_dn2_gen",
-    "r2_dec_dn2_k2_gen",
+    "r2c_dec_dn2_k2_mul1",
+    "r2c_dec_dn2_k3_mul1",
+    "r2c_dec_dn2_k4_mul1",
+    "r2c_dec_dn2_k3_pmcgx",
+    "r2c_dec_dn2_k4_pmcgx",
+    "r2c_dec_dn2_gen",
+    "r2c_dec_dn2_k2_gen",
 ];
 
 fn dec_entry(

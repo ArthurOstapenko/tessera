@@ -343,14 +343,14 @@ fn dec_ergo_shards() {
                     1u64,
                     false,
                     3usize,
-                    "r2_dec_up_k2_mul1",
-                    "r2_dec_dn1_k2_mul1",
+                    "r2c_dec_up_k2_mul1",
+                    "r2c_dec_dn1_k2_mul1",
                 ),
-                (2, true, 3, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
-                (4, true, 3, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
-                (8, true, 2, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
-                (32, true, 1, "r2_dec_up2_k2_mul1", "r2_dec_dn1_k2_mul1"),
-                (72, true, 1, "r2_dec_up2_k2_mul1", "r2_dec_dn2_k2_mul1"),
+                (2, true, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+                (4, true, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+                (8, true, 2, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+                (32, true, 1, "r2c_dec_up2_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+                (72, true, 1, "r2c_dec_up2_k2_mul1", "r2c_dec_dn2_k2_mul1"),
             ] {
                 let tag = format!("{pname}/{sname}/r={rows}");
                 let plan = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
@@ -474,7 +474,7 @@ fn dec_dual_up() {
     );
     assert_eq!(
         entry_of(&p12, "picked_trellis_r2_dec_up"),
-        "r2_dec_up2_k2_mul1"
+        "r2c_dec_up2_k2_mul1"
     );
 
     let g = build_relu2_graph(DecSpec {
@@ -492,7 +492,7 @@ fn dec_dual_up() {
     );
     assert_eq!(
         entry_of(&p_grp, "picked_trellis_r2_dec_up"),
-        "r2_dec_up_k2_mul1"
+        "r2c_dec_up_k2_mul1"
     );
 
     let mut ungrp = dev.clone();
@@ -525,12 +525,12 @@ fn dec_ergo_split_k() {
         0,
     );
     let cases = [
-        (1u64, 3usize, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
-        (5, 3, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
-        (8, 2, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
-        (20, 2, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
-        (40, 1, "r2_dec_up2_k2_mul1", "r2_dec_dn1_k2_mul1"),
-        (64, 1, "r2_dec_up2_k2_mul1", "r2_dec_dn2_k2_mul1"),
+        (1u64, 3usize, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+        (5, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+        (8, 2, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+        (20, 2, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+        (40, 1, "r2c_dec_up2_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+        (64, 1, "r2c_dec_up2_k2_mul1", "r2c_dec_dn2_k2_mul1"),
     ];
     for (rows, want_sk, want_up, want_dn) in cases {
         let p = lower(&ep, 0, &[(Rows, rows)], &dev).unwrap();
@@ -634,11 +634,11 @@ fn dec_format_guards() {
     assert_dec_picked(&kp, Some(true), "knobs");
     assert_eq!(
         entry_of(&kp, "picked_trellis_r2_dec_up"),
-        "r2_dec_up2_k2_mul1"
+        "r2c_dec_up2_k2_mul1"
     );
     assert_eq!(
         entry_of(&kp, "picked_trellis_r2_dec_down"),
-        "r2_dec_dn2_k2_mul1"
+        "r2c_dec_dn2_k2_mul1"
     );
 }
 
@@ -650,26 +650,41 @@ fn dec_flatten_symbols() {
         include_str!("../src/trellis_relu2/decode.cu"),
     );
     for sym in [
-        "r2_dec_up_k2_mul1",
-        "r2_dec_up_k3_mul1",
-        "r2_dec_up_k4_mul1",
-        "r2_dec_up_k3_pmcgx",
-        "r2_dec_up_k4_pmcgx",
-        "r2_dec_up_gen",
-        "r2_dec_up_k2_gen",
-        "r2_dec_up2_k2_mul1",
-        "r2_dec_up2_k3_mul1",
-        "r2_dec_up2_k4_mul1",
-        "r2_dec_up2_k3_pmcgx",
-        "r2_dec_up2_k4_pmcgx",
-        "r2_dec_up2_gen",
-        "r2_dec_up2_k2_gen",
-        "r2_dec_dn1_k2_mul1",
-        "r2_dec_dn2_k2_mul1",
-        "r2_dec_dn1_k2_gen",
-        "r2_dec_dn2_k2_gen",
+        "r2c_dec_up_k2_mul1",
+        "r2c_dec_up_k3_mul1",
+        "r2c_dec_up_k4_mul1",
+        "r2c_dec_up_k3_pmcgx",
+        "r2c_dec_up_k4_pmcgx",
+        "r2c_dec_up_gen",
+        "r2c_dec_up_k2_gen",
+        "r2c_dec_up2_k2_mul1",
+        "r2c_dec_up2_k3_mul1",
+        "r2c_dec_up2_k4_mul1",
+        "r2c_dec_up2_k3_pmcgx",
+        "r2c_dec_up2_k4_pmcgx",
+        "r2c_dec_up2_gen",
+        "r2c_dec_up2_k2_gen",
+        "r2c_dec_dn1_k2_mul1",
+        "r2c_dec_dn1_k3_mul1",
+        "r2c_dec_dn1_k4_mul1",
+        "r2c_dec_dn1_k3_pmcgx",
+        "r2c_dec_dn1_k4_pmcgx",
+        "r2c_dec_dn1_gen",
+        "r2c_dec_dn1_k2_gen",
+        "r2c_dec_dn2_k2_mul1",
+        "r2c_dec_dn2_k3_mul1",
+        "r2c_dec_dn2_k4_mul1",
+        "r2c_dec_dn2_k3_pmcgx",
+        "r2c_dec_dn2_k4_pmcgx",
+        "r2c_dec_dn2_gen",
+        "r2c_dec_dn2_k2_gen",
     ] {
         assert!(dec.contains(sym), "missing {sym}");
+        let legacy = sym.replacen("r2c_", "r2_", 1);
+        assert!(
+            !dec.contains(&legacy),
+            "legacy entry still exported: {legacy}"
+        );
     }
 }
 
