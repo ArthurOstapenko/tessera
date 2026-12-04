@@ -316,3 +316,217 @@ pub(super) fn read_multi(pool: &mut Option<ReadPool>, spans: &[MultiSpan]) -> io
     pool.get_or_insert_with(|| ReadPool::new(READ_WORKERS))
         .read_multi(spans)
 }
+
+pub(super) enum BgTask {
+    Prefetch(std::thread::JoinHandle<super::PrefetchDone>),
+    Warm(std::thread::JoinHandle<super::PleInner>),
+}
+
+impl super::TableReader {
+    pub(super) fn prepare_warm(&mut self, jobs: &[(u64, usize)]) -> bool {
+        self.misses.clear();
+        self.spans.clear();
+        for &(row_id, _) in jobs {
+            let idx = self.slot_index(row_id);
+            if self.tags[idx] != row_id {
+                self.misses.push((row_id, 0));
+            }
+        }
+        self.build_spans();
+        !self.spans.is_empty()
+    }
+
+    pub(super) fn finish_warm(&mut self) {
+        if self.spans.is_empty() {
+            return;
+        }
+        let rb = self.disk_bytes as u64;
+        for s in &self.spans {
+            let sp = &s.span;
+            let r0 = self.misses[sp.start].0;
+            let mut prev_cached = u64::MAX;
+            for k in sp.start..sp.end {
+                let row_id = self.misses[k].0;
+                if row_id != prev_cached {
+                    let rel = sp.buf_off + ((row_id - r0) * rb) as usize;
+                    let src = &self.read_buf[rel..rel + self.cache_bytes];
+                    let idx = self.slot_index(row_id);
+                    let at = idx * self.cache_bytes;
+                    self.data[at..at + self.cache_bytes].copy_from_slice(src);
+                    self.tags[idx] = row_id;
+                    prev_cached = row_id;
+                }
+            }
+        }
+    }
+}
+
+impl super::PleInner {
+    /// Computes n-gram row IDs and miss spans without mutating `tokens`.
+    pub(super) fn prepare_warm_rows(&mut self, rows: &[crate::Row]) -> bool {
+        if rows.is_empty() {
+            return false;
+        }
+        let max_ctx = self
+            .tables
+            .iter()
+            .map(|t| t.cfg.multipliers.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let total_heads: usize = self.tables.iter().map(|t| t.cfg.heads()).sum();
+        let mut ids = vec![0u64; total_heads];
+        let mut hist = Vec::with_capacity(max_ctx);
+        let mut scratch: std::collections::HashMap<
+            usize,
+            (bool, std::collections::HashMap<usize, i32>),
+        > = std::collections::HashMap::new();
+        for q in &mut self.jobs {
+            q.clear();
+        }
+        for row in rows {
+            let s = row.slot as usize;
+            let pos = row.position as usize;
+            let tok = row.token as i32;
+            let (reset, written) = scratch
+                .entry(s)
+                .or_insert_with(|| (false, std::collections::HashMap::new()));
+            if pos == 0 {
+                *reset = true;
+                written.clear();
+            }
+            written.insert(pos, tok);
+            let win = (pos + 1).min(max_ctx);
+            let start = pos + 1 - win;
+            hist.clear();
+            let base = self.tokens.get(s);
+            for p in start..=pos {
+                let t = if let Some(&v) = written.get(&p) {
+                    v
+                } else if !*reset {
+                    base.and_then(|v| v.get(p))
+                        .copied()
+                        .unwrap_or(self.pad_token)
+                } else {
+                    self.pad_token
+                };
+                hist.push(t);
+            }
+            let mut h_off = 0;
+            for (ti, table) in self.tables.iter().enumerate() {
+                let heads = table.cfg.heads();
+                table.hash_token(
+                    &hist,
+                    self.pad_token,
+                    self.stop_at_eos,
+                    &mut ids[h_off..h_off + heads],
+                );
+                for &id in &ids[h_off..h_off + heads] {
+                    self.jobs[ti].push((id, 0));
+                }
+                h_off += heads;
+            }
+        }
+        let mut any = false;
+        for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
+            any |= table.prepare_warm(jobs);
+        }
+        any
+    }
+
+    /// Reads prepared warm spans from disk into the cache.
+    pub(super) fn execute_warm(&mut self) -> io::Result<()> {
+        self.multi.clear();
+        for table in &mut self.tables {
+            for s in &table.spans {
+                self.multi.push(MultiSpan {
+                    file: &*table.files[s.file_idx],
+                    at: s.span.at,
+                    bytes: s.span.bytes,
+                    // SAFETY: Each span covers a disjoint slice of `table.read_buf`.
+                    dst: unsafe { table.read_buf.as_mut_ptr().add(s.span.buf_off) },
+                });
+            }
+        }
+        if !self.multi.is_empty() {
+            read_multi(&mut self.pool, &self.multi)?;
+            for table in &mut self.tables {
+                table.finish_warm();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl super::PleStore {
+    pub(super) fn reclaim(&mut self) -> &mut super::PleInner {
+        match self.bg.take() {
+            Some(BgTask::Prefetch(h)) => {
+                let mut done = h.join().expect("ple prefetch");
+                done.inner.tokens.truncate(done.saved_lens.len());
+                for (toks, len) in done.inner.tokens.iter_mut().zip(done.saved_lens) {
+                    toks.truncate(len);
+                }
+                done.inner.prev_pos.fill(u32::MAX);
+                self.inner = Some(done.inner);
+            }
+            Some(BgTask::Warm(h)) => {
+                self.inner = Some(h.join().expect("ple warm"));
+            }
+            None => {}
+        }
+        self.inner.as_mut().expect("ple inner present")
+    }
+
+    /// Whether a background prefetch or warm task is in flight.
+    pub fn is_busy(&self) -> bool {
+        self.bg.is_some()
+    }
+
+    /// Warms cache entries for `rows` without mutating token history.
+    pub fn warm_cache(&mut self, rows: Vec<crate::Row>) {
+        if rows.is_empty() {
+            return;
+        }
+        if !self.reclaim().prepare_warm_rows(&rows) {
+            return;
+        }
+        let mut inner = self.inner.take().expect("ple inner present");
+        self.bg = Some(BgTask::Warm(std::thread::spawn(move || {
+            let _ = inner.execute_warm();
+            inner
+        })));
+    }
+}
+
+impl crate::Engine {
+    /// Warms the attached PLE cache for upcoming rows in background.
+    pub fn warm_ple(&mut self, rows: Vec<crate::Row>) {
+        if let Some(ple) = &mut self.ple {
+            ple.warm_cache(rows);
+        }
+    }
+
+    /// Completes deferred `Role::Ple` feed tensors and records elapsed time.
+    pub(crate) fn fill_ple_feeds(
+        &mut self,
+        ple_feeds: &[usize],
+        rows: &[crate::Row],
+        filled: usize,
+        feeds: &mut [tessera_mem::Tensor],
+    ) -> Result<std::time::Duration, crate::Error> {
+        if ple_feeds.is_empty() {
+            return Ok(std::time::Duration::ZERO);
+        }
+        let t0 = std::time::Instant::now();
+        let ple = self.ple.as_mut().expect("ple store checked");
+        let out = ple.fill(rows, filled)?;
+        let dt = t0.elapsed();
+        self.runner.note("engine: ple", dt.as_secs_f64());
+        for &idx in &ple_feeds[1..] {
+            feeds[idx] = out.clone();
+        }
+        feeds[ple_feeds[0]] = out;
+        Ok(dt)
+    }
+}

@@ -851,6 +851,7 @@ impl Engine {
             Head::Edited(masks, packed, k) => (Some(masks), None, Some((packed, k))),
         };
         let mut feeds = Vec::new();
+        let mut ple_feeds = Vec::new();
         for port in &self.graph.entries[entry].inputs {
             let feed = match port.role {
                 Role::Tokens => column(|r| r.token),
@@ -902,13 +903,14 @@ impl Engine {
                     Tensor::u32(vec![wanted, k], ids)
                 }
                 role @ Role::Ple => {
-                    let t0 = Instant::now();
                     let Some(ple) = &mut self.ple else {
                         return Err(Error::Port { entry, role });
                     };
-                    let out = ple.fill(rows, filled)?;
-                    self.runner.note("engine: ple", t0.elapsed().as_secs_f64());
-                    out
+                    if !ple.is_busy() {
+                        ple.warm_cache(rows.to_vec());
+                    }
+                    ple_feeds.push(feeds.len());
+                    Tensor::f32(vec![], Vec::new())
                 }
                 Role::Mrope | Role::Visual | Role::VisualMask => {
                     let perm = order.as_ref().map(|(p, _)| p.as_slice());
@@ -947,6 +949,7 @@ impl Engine {
             }
         }
         self.runner.bind_all(&bound);
+        let ple_dt = self.fill_ple_feeds(&ple_feeds, rows, filled, &mut feeds)?;
         let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
         self.runner.feed(&views)?;
         let fed = Instant::now();
@@ -956,14 +959,14 @@ impl Engine {
         self.runner.submit(self.runner.plan().forward())?;
         let ran = Instant::now();
         let phases = [
-            ("engine: plan", start, planned),
-            ("plan: lower", start, lowered),
-            ("engine: feed", planned, fed),
-            ("engine: steps", fed, ran),
-            ("engine: launch", start, ran),
+            ("engine: plan", planned - start),
+            ("plan: lower", lowered - start),
+            ("engine: feed", (fed - planned).saturating_sub(ple_dt)),
+            ("engine: steps", ran - fed),
+            ("engine: launch", ran - start),
         ];
-        for (name, from, to) in phases {
-            self.runner.note(name, (to - from).as_secs_f64());
+        for (name, dt) in phases {
+            self.runner.note(name, dt.as_secs_f64());
         }
         Ok(outputs)
     }

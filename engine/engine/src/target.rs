@@ -775,6 +775,10 @@ impl Hooks for Engine {
         Engine::hint_next_ple(self, rows)
     }
 
+    fn warm_ple(&mut self, rows: Vec<Row>) {
+        Engine::warm_ple(self, rows)
+    }
+
     fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
         Engine::sync_min(self, value)
     }

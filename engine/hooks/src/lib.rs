@@ -502,6 +502,8 @@ pub trait Hooks {
     }
     /// Hints the next prefill chunk for background PLE prefetch.
     fn hint_next_ple(&mut self, _rows: Vec<Row>) {}
+    /// Warms the PLE cache for upcoming rows in background.
+    fn warm_ple(&mut self, _rows: Vec<Row>) {}
     /// Local launch returning only taps without the head.
     fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error>;
     /// Runs batched verify, reading logits when sampling.

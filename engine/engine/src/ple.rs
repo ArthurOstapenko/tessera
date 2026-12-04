@@ -13,7 +13,7 @@ use tessera_mem::Tensor;
 mod pool;
 #[cfg(test)]
 mod pool_test;
-use pool::{MultiSpan, ReadPool, Span, advise_random, read_multi};
+use pool::{BgTask, MultiSpan, ReadPool, Span, advise_random, read_multi};
 
 /// On-disk row encoding for a PLE table.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -489,6 +489,10 @@ impl TableReader {
                 self.misses.push((row_id, dst_off));
             }
         }
+        self.build_spans();
+    }
+
+    fn build_spans(&mut self) {
         if self.misses.is_empty() {
             return;
         }
@@ -672,14 +676,20 @@ impl PleHasher {
 pub struct PleStore {
     hasher: PleHasher,
     inner: Option<PleInner>,
-    prefetch: Option<std::thread::JoinHandle<PrefetchDone>>,
+    bg: Option<BgTask>,
     hint: Option<Vec<Row>>,
 }
 
 impl Drop for PleStore {
     fn drop(&mut self) {
-        if let Some(h) = self.prefetch.take() {
-            let _ = h.join();
+        match self.bg.take() {
+            Some(BgTask::Prefetch(h)) => {
+                let _ = h.join();
+            }
+            Some(BgTask::Warm(h)) => {
+                let _ = h.join();
+            }
+            None => {}
         }
     }
 }
@@ -856,22 +866,9 @@ impl PleStore {
                 jobs: vec![Vec::new(); n_tables],
                 multi: Vec::new(),
             }),
-            prefetch: None,
+            bg: None,
             hint: None,
         })
-    }
-
-    fn reclaim(&mut self) -> &mut PleInner {
-        if let Some(h) = self.prefetch.take() {
-            let mut done = h.join().expect("ple prefetch");
-            done.inner.tokens.truncate(done.saved_lens.len());
-            for (toks, len) in done.inner.tokens.iter_mut().zip(done.saved_lens) {
-                toks.truncate(len);
-            }
-            done.inner.prev_pos.fill(u32::MAX);
-            self.inner = Some(done.inner);
-        }
-        self.inner.as_mut().expect("ple inner present")
     }
 
     /// Queues the next prefill chunk for background prefetch.
@@ -902,7 +899,7 @@ impl PleStore {
         }
         let mut inner = self.inner.take().expect("ple inner present");
         let saved_lens: Vec<usize> = inner.tokens.iter().map(Vec::len).collect();
-        self.prefetch = Some(std::thread::spawn(move || {
+        self.bg = Some(BgTask::Prefetch(std::thread::spawn(move || {
             let result = inner.fill_vec(&rows, filled);
             PrefetchDone {
                 inner,
@@ -911,7 +908,7 @@ impl PleStore {
                 saved_lens,
                 result,
             }
-        }));
+        })));
     }
 
     /// Whether any table depends on prior token history (n-gram multipliers).
@@ -936,19 +933,25 @@ impl PleStore {
 
     /// Fills `[filled, embed_dim]` embeddings for `rows`, padding tail.
     pub fn fill(&mut self, rows: &[Row], filled: usize) -> io::Result<Tensor> {
-        if let Some(h) = self.prefetch.take() {
-            let mut done = h.join().expect("ple prefetch");
-            if done.filled == filled && rows_match(&done.rows, rows) {
-                let width = done.inner.embed_dim;
+        match self.bg.take() {
+            Some(BgTask::Prefetch(h)) => {
+                let mut done = h.join().expect("ple prefetch");
+                if done.filled == filled && rows_match(&done.rows, rows) {
+                    let width = done.inner.embed_dim;
+                    self.inner = Some(done.inner);
+                    return done.result.map(|out| Tensor::f32(vec![filled, width], out));
+                }
+                done.inner.tokens.truncate(done.saved_lens.len());
+                for (toks, len) in done.inner.tokens.iter_mut().zip(done.saved_lens) {
+                    toks.truncate(len);
+                }
+                done.inner.prev_pos.fill(u32::MAX);
                 self.inner = Some(done.inner);
-                return done.result.map(|out| Tensor::f32(vec![filled, width], out));
             }
-            done.inner.tokens.truncate(done.saved_lens.len());
-            for (toks, len) in done.inner.tokens.iter_mut().zip(done.saved_lens) {
-                toks.truncate(len);
+            Some(BgTask::Warm(h)) => {
+                self.inner = Some(h.join().expect("ple warm"));
             }
-            done.inner.prev_pos.fill(u32::MAX);
-            self.inner = Some(done.inner);
+            None => {}
         }
         self.inner
             .as_mut()

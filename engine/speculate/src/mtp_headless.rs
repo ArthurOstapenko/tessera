@@ -2,9 +2,59 @@
 
 use crate::mtp_draft::{MtpDrafter, MtpJob, MtpSpan};
 use crate::spec_len::SpecLen;
-use tessera_engine_hooks::{Error, Hooks, TapsBuf, TapsIn, row_bucket};
+use tessera_engine_hooks::{Error, Hooks, Row, TapsBuf, TapsIn, row_bucket};
 use tessera_interp::Tensor;
 use tessera_lower::{Slot, Wants};
+
+/// Warms target PLE cache for solo verify rows (`anchor + drafts`).
+fn warm_solo_ple(target: &mut dyn Hooks, slot: u32, start: usize, anchor: u32, drafts: &[u32]) {
+    if !target.has_ple() {
+        return;
+    }
+    let mut rows = Vec::with_capacity(1 + drafts.len());
+    rows.push(Row {
+        slot,
+        token: anchor,
+        position: start as u32,
+    });
+    for (k, &tok) in drafts.iter().enumerate() {
+        rows.push(Row {
+            slot,
+            token: tok,
+            position: (start + 1 + k) as u32,
+        });
+    }
+    target.warm_ple(rows);
+}
+
+/// Warms target PLE cache for batched verify rows (`anchor + drafts`).
+fn warm_batch_ple(target: &mut dyn Hooks, jobs: &[MtpJob<'_>], out: Option<&[Vec<u32>]>) {
+    if !target.has_ple() {
+        return;
+    }
+    let extra = out.map_or(0, |o| o.iter().map(Vec::len).sum());
+    let mut rows = Vec::with_capacity(jobs.len() + extra);
+    for (i, j) in jobs.iter().enumerate() {
+        let Some(&anchor) = j.tokens.last() else {
+            continue;
+        };
+        rows.push(Row {
+            slot: j.slot,
+            token: anchor,
+            position: j.new_start as u32,
+        });
+        if let Some(drafts) = out.and_then(|o| o.get(i)) {
+            for (k, &tok) in drafts.iter().enumerate() {
+                rows.push(Row {
+                    slot: j.slot,
+                    token: tok,
+                    position: (j.new_start + 1 + k) as u32,
+                });
+            }
+        }
+    }
+    target.warm_ple(rows);
+}
 
 /// Pads `v` to `filled` by repeating its last item.
 pub(crate) fn pad_tail<T: Copy>(v: &mut Vec<T>, filled: usize) {
@@ -327,6 +377,9 @@ pub(crate) fn draft_mtp_headless(
     if chain_n == 0 {
         return Ok((Vec::new(), None));
     }
+    if let Some(&anchor) = tokens.last() {
+        warm_solo_ple(target, slot, start, anchor, &[]);
+    }
     let outs = drafter.run_taps(target, slot, start_pos, tokens, h, wants, !gpu)?;
     let (tok0, lp0, mut hid) = read_last_ext(
         target,
@@ -347,6 +400,9 @@ pub(crate) fn draft_mtp_headless(
         if adaptive && !spec.more((!lps.is_empty()).then_some(&lps), drafts.len()) {
             break;
         }
+        if let Some(&anchor) = tokens.last() {
+            warm_solo_ple(target, slot, start, anchor, &drafts);
+        }
         let tok = [*drafts.last().unwrap()];
         let pos = (start - 1 + drafts.len()) as u32;
         let step_out = drafter.run_taps(target, slot, pos, &tok, hid.as_in(), wants, !gpu)?;
@@ -363,6 +419,11 @@ pub(crate) fn draft_mtp_headless(
     let keep = spec.choose(lp_slice, drafts.len(), drafts.len());
     drafts.truncate(keep);
     lps.truncate(keep);
+    if !drafts.is_empty()
+        && let Some(&anchor) = tokens.last()
+    {
+        warm_solo_ple(target, slot, start, anchor, &drafts);
+    }
     Ok((drafts, (!lps.is_empty()).then_some(lps)))
 }
 
@@ -452,6 +513,7 @@ pub(crate) fn draft_batch_headless(
     let wants = drafter.wants();
     let gpu = matches!(taps, TapsBuf::Device { .. });
     let adaptive = specs.len() == n && specs.iter().all(SpecLen::is_adaptive);
+    warm_batch_ple(target, jobs, None);
     let (first_out, end_rows) =
         run_first_batch(target, drafter, jobs, taps, dual_stride, wants, !gpu)?;
     let mut out: Vec<Vec<u32>> = vec![Vec::with_capacity(chain_n); n];
@@ -474,6 +536,7 @@ pub(crate) fn draft_batch_headless(
         if adaptive && !batch_should_chain(specs, &lps, step, target.stateful()) {
             break;
         }
+        warm_batch_ple(target, jobs, Some(&out));
         let hid = cur_hid.as_ref().expect("chained hidden state");
         let toks: Vec<[u32; 1]> = out.iter().map(|v| [*v.last().unwrap()]).collect();
         let step_spans: Vec<MtpSpan<'_>> = jobs
@@ -504,6 +567,9 @@ pub(crate) fn draft_batch_headless(
     }
     if adaptive {
         prune_batch_drafts(&mut out, &mut lps, specs, target.stateful());
+    }
+    if out.iter().any(|v| !v.is_empty()) {
+        warm_batch_ple(target, jobs, Some(&out));
     }
     Ok((out, lps))
 }

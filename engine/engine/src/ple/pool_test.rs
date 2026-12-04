@@ -88,3 +88,32 @@ fn ple_pool_worker_unwind() {
     drop(pool);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn warm_cache_hits() {
+    let (_tmp, mut cfg) = crate::testing::ple_table();
+    cfg.stop_at_eos = false;
+    cfg.cache_rows = 256;
+
+    // Simulate rejected drafts at pos 2, 3 left in history.
+    let r = crate::testing::row;
+    let prev = [r(0, 10, 0), r(0, 20, 1), r(0, 30, 2), r(0, 40, 3)];
+    let wrong = [r(0, 99, 2), r(0, 88, 3)];
+    let actual = [r(0, 55, 2), r(0, 66, 3), r(0, 77, 4)];
+
+    let mut clean = crate::PleStore::open(cfg.clone()).unwrap();
+    clean.fill(&prev, 4).unwrap();
+    let want = clean.fill(&actual, 3).unwrap();
+
+    // Warm wrong speculative rows first without polluting history.
+    let mut warmed = crate::PleStore::open(cfg).unwrap();
+    warmed.fill(&prev, 4).unwrap();
+    warmed.warm_cache(wrong.to_vec());
+    warmed.warm_cache(actual[..1].to_vec());
+    warmed.warm_cache(actual[..2].to_vec());
+    warmed.warm_cache(actual.to_vec());
+    let got = warmed.fill(&actual, 3).unwrap();
+    assert_eq!(got.floats().unwrap(), want.floats().unwrap());
+    // All `actual` rows were warmed, so `fill` reads nothing.
+    assert_eq!(warmed.table_stats(0).1, 0);
+}
