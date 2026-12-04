@@ -119,7 +119,8 @@ extern "C" __global__ __launch_bounds__(128) void tessera_qsa_keys(
     const void* k_ptr, const void* kn_ptr, float* out, const u32* page_table,
     const void* k_host, float theta, float eps, u32 seqs, u32 max_blocks,
     u32 live_keys, u32 dim, u32 compress, u32 rotary, u32 ctx_param, u32 page_shift,
-    u32 k_fmt, u32 kn_bf16) {
+    u32 k_fmt, u32 kn_bf16, const u32* mrope, const u32* mrope_host, u32 has_mrope,
+    u32 interleaved, u32 axes, u32 s0, u32 s1, u32 s2, u32 mrope_stride) {
     u32 b = blockIdx.x;
     u32 s = blockIdx.y;
     if (s >= seqs || b >= max_blocks) return;
@@ -132,6 +133,7 @@ extern "C" __global__ __launch_bounds__(128) void tessera_qsa_keys(
     }
     __shared__ float s_sq;
     __shared__ float s_pool[QSA_KEY_SMEM];
+    __shared__ u32 s_mrope[3];
     float inv_r = 1.0f / float(compress);
     for (u32 d = tid; d < dim; d += 128u) {
         float sum = 0.0f;
@@ -163,11 +165,44 @@ extern "C" __global__ __launch_bounds__(128) void tessera_qsa_keys(
         if (dim <= QSA_KEY_SMEM) s_pool[d] = v;
         else out[dst + d] = v;
     }
-    prim::block_sync();
     u32 pairs = rotary >> 1u;
-    float pos = float(b * compress);
+    u32 base_pos = b * compress;
+    if (has_mrope != 0u && pairs > 0u && tid < 3u && tid < axes) {
+        bool mr_host = false;
+        u64 mr_row = (mrope_stride == 0u)
+            ? kv_row_tier(page_table, s, base_pos, ctx_param, page_shift, mr_host)
+            : (u64(s) * u64(mrope_stride) + u64(base_pos));
+        const u32* mr_ptr = mr_host ? mrope_host : mrope;
+        s_mrope[tid] = mr_ptr[mr_row * u64(axes) + u64(tid)];
+    }
+    prim::block_sync();
     for (u32 j = tid; j < pairs; j += 128u) {
-        float ang = pos * powf(theta, -float(j << 1u) / float(rotary));
+        float pos = float(base_pos);
+        u32 local = j;
+        u32 denom = rotary;
+        if (has_mrope != 0u) {
+            u32 axis = 0u;
+            if (interleaved != 0u) {
+                u32 rem = j % 3u;
+                if (rem == 1u && j < s1 * 3u) {
+                    axis = 1u;
+                } else if (rem == 2u && j < s2 * 3u) {
+                    axis = 2u;
+                }
+            } else if (j < s0) {
+                denom = s0 << 1u;
+            } else if (j < s0 + s1) {
+                axis = 1u;
+                local = j - s0;
+                denom = s1 << 1u;
+            } else {
+                axis = 2u;
+                local = j - s0 - s1;
+                denom = s2 << 1u;
+            }
+            pos = float(s_mrope[axis]);
+        }
+        float ang = pos * powf(theta, -float(local << 1u) / float(denom));
         float sn, cs;
         qsa_sincos(ang, sn, cs);
         float a = (dim <= QSA_KEY_SMEM) ? s_pool[j] : out[dst + j];

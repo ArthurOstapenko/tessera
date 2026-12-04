@@ -1,9 +1,9 @@
 //! CUDA QSA block key, tiled score, and top-k rule.
 
-use super::stage::{page_shift, parse_span};
+use super::stage::{KeptSpan, page_shift, parse_span};
 use super::{LOCAL, io_match, plain_io};
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::{Op, Order};
+use tessera_graph::{Op, Order, Qsa, QsaMrope};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
 use tessera_lower::{
@@ -15,7 +15,7 @@ const KERNEL_QSA: &str = include_str!("qsa.cu");
 const SCORE_BATCH: usize = 256;
 const QSA_MAX_TOPK: usize = 2048;
 const QSA_MAX_ROPE_ANGLE: f64 = 1_048_576.0;
-const QSA_KEY_SMEM: usize = 512 * 4 + 16;
+const QSA_KEY_SMEM: usize = 512 * 4 + 32;
 const QSA_BATCH_SMEM: usize = 17_600;
 
 tessera_lower::knob_table! {
@@ -54,7 +54,7 @@ fn k_fmt_code(form: &dyn Stored) -> Option<usize> {
     source = qsa_source("tessera_qsa_keys"),
     launches = qkeys_launches,
     load = qkeys_load,
-    load_key = tessera_lower::load_key(((self.seqs, self.max_blocks, self.keys, self.context, self.dim, self.compress, self.rotary), (self.kept.name(), self.k_form.name(), self.kn_bf16, self.theta.to_bits(), self.eps.to_bits()))),
+    load_key = tessera_lower::load_key(((self.seqs, self.max_blocks, self.keys, self.context, self.dim, self.compress, self.rotary), (self.kept.name(), self.k_form.name(), self.kn_bf16, self.theta.to_bits(), self.eps.to_bits()), (self.mrope.map(|m| (m.sections, m.interleaved)), self.axes, self.mrope_stride))),
     unproven,
 )]
 struct FastQsaKeys {
@@ -70,6 +70,9 @@ struct FastQsaKeys {
     kept: &'static dyn Layout,
     k_form: &'static dyn Stored,
     kn_bf16: bool,
+    mrope: Option<QsaMrope>,
+    axes: usize,
+    mrope_stride: usize,
 }
 
 fn qkeys_needs() -> Needs {
@@ -84,6 +87,7 @@ fn qkeys_accepts(k: &FastQsaKeys, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form.name() == k.k_form.name(),
         1 => io_match(k.kn_bf16, form),
+        2 if k.mrope.is_some() => form.name() == "u32",
         _ => false,
     }
 }
@@ -91,6 +95,10 @@ fn qkeys_accepts(k: &FastQsaKeys, input: usize, form: &dyn Stored) -> bool {
 fn qkeys_load(k: &FastQsaKeys, _: usize) -> Option<Load> {
     let blocks = (k.seqs * k.max_blocks).max(1);
     let read_k = k.k_form.bytes(blocks * k.compress * k.dim) as f64;
+    let mut reads = vec![read_k];
+    if k.mrope.is_some() {
+        reads.push((blocks * k.axes * 4) as f64);
+    }
     let out_b = (blocks * k.dim * 4) as f64;
     Some(Load {
         threads: blocks * 128,
@@ -103,7 +111,7 @@ fn qkeys_load(k: &FastQsaKeys, _: usize) -> Option<Load> {
             width: 4.0,
             ..Ops::default()
         },
-        reads: vec![read_k],
+        reads,
         written: out_b,
         flight: 256.0,
         ..Load::default()
@@ -116,6 +124,18 @@ fn qkeys_launches(k: &FastQsaKeys, step: &Step) -> Vec<Launch> {
         Arg::KeptHost(step.reads[0])
     } else {
         step.read(0)
+    };
+    let (mrope, mrope_host, has_mrope, interleaved, sections) = match k.mrope {
+        Some(mr) => {
+            let buf = step.read(2);
+            let host = if k.mrope_stride == 0 && k.kept.page().is_some() {
+                Arg::KeptHost(step.reads[2])
+            } else {
+                buf.clone()
+            };
+            (buf, host, 1usize, usize::from(mr.interleaved), mr.sections)
+        }
+        None => (step.read(0), step.read(0), 0usize, 0usize, [0, 0, 0]),
     };
     let args = vec![
         step.read(0),
@@ -135,6 +155,15 @@ fn qkeys_launches(k: &FastQsaKeys, step: &Step) -> Vec<Launch> {
         Arg::count(page_shift(k.kept)),
         Arg::count(k_fmt_code(k.k_form).expect("checked k_form")),
         Arg::count(usize::from(k.kn_bf16)),
+        mrope,
+        mrope_host,
+        Arg::count(has_mrope),
+        Arg::count(interleaved),
+        Arg::count(k.axes),
+        Arg::count(sections[0] as usize),
+        Arg::count(sections[1] as usize),
+        Arg::count(sections[2] as usize),
+        Arg::count(k.mrope_stride),
     ];
     let shape = Shape::Grid {
         across: k.max_blocks.max(1),
@@ -263,15 +292,84 @@ fn qbatch_launches(k: &FastQsaBatch, step: &Step) -> Vec<Launch> {
     out
 }
 
+struct MropeSpec {
+    node: T,
+    axes: usize,
+    stride: usize,
+}
+
+fn parse_mrope(
+    tree: &Tree,
+    op: Qsa,
+    args: &[T],
+    seqs: usize,
+    most: usize,
+    span: &KeptSpan,
+) -> Option<Result<Option<MropeSpec>, String>> {
+    let Some(mr) = op.mrope else {
+        return Some(Ok(None));
+    };
+    let idx = op.mrope_arg()?;
+    let mr_node = *args.get(idx)?;
+    let sec_sum = (mr.sections[0] as usize)
+        .checked_add(mr.sections[1] as usize)?
+        .checked_add(mr.sections[2] as usize)?;
+    if sec_sum.checked_mul(2)? != op.rotary as usize {
+        return Some(Err(format!(
+            "qsa mrope sections {:?} do not match rotary {}",
+            mr.sections, op.rotary
+        )));
+    }
+    let mr_info = tree.node(mr_node);
+    if mr_info.form.name() != "u32" {
+        return Some(Err(format!(
+            "qsa mrope form {} (requires u32)",
+            mr_info.form.name()
+        )));
+    }
+    let &[m_seqs, m_most, axes] = &mr_info.shape[..] else {
+        return None;
+    };
+    let need_axes = if mr.sections[2] > 0 {
+        3
+    } else if mr.sections[1] > 0 {
+        2
+    } else {
+        1
+    };
+    if m_seqs != seqs || m_most < span.keys.most() || axes < need_axes {
+        return None;
+    }
+    let k_raw_ctx = if op.ragged
+        && let Term::Op(Op::Append(ki)) = &tree.node(args[1]).term
+    {
+        tree.kept_layout(*ki)?.2
+    } else {
+        most
+    };
+    let stride = match &mr_info.term {
+        Term::Op(Op::Append(mi)) => {
+            let (_, ml, mc) = tree.kept_layout(*mi)?;
+            if ml.name() != span.kept.name() || mc != k_raw_ctx || tree.is_sparse_kept(*mi) {
+                return Some(Err("qsa mrope kept layout does not match keys".into()));
+            }
+            0
+        }
+        _ => m_most,
+    };
+    Some(Ok(Some(MropeSpec {
+        node: mr_node,
+        axes,
+        stride,
+    })))
+}
+
 /// Lowers `Op::Qsa` to CUDA key, score, and top-k kernels.
 fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let node = tree.node(at);
     let Term::Op(Op::Qsa(op)) = node.term else {
         return None;
     };
-    if op.mrope.is_some() {
-        return None;
-    }
     let (q, k, kn) = (node.args[0], node.args[1], node.args[2]);
     let &[seqs, most, dim] = &tree.node(k).shape[..] else {
         return None;
@@ -293,6 +391,10 @@ fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             "block_topk={block_topk} exceeds max {QSA_MAX_TOPK}"
         )));
     }
+    let mrope = match parse_mrope(tree, op, &node.args, seqs, most, &span)? {
+        Ok(spec) => spec,
+        Err(msg) => return Some(Err(msg)),
+    };
     if rotary > 0 {
         if !op.theta.is_finite() || op.theta <= 0.0 {
             return Some(Err(format!(
@@ -335,6 +437,14 @@ fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let scratch_len = bk_len.checked_add(batch.checked_mul(max_blocks)?)?;
     let q_bf16 = tree.node(q).form.name() == "bf16";
     let kn_bf16 = tree.node(kn).form.name() == "bf16";
+    let mut key_reads = vec![Read::Node(k), Read::Node(kn)];
+    let (axes, mrope_stride) = match mrope {
+        Some(spec) => {
+            key_reads.push(Read::Node(spec.node));
+            (spec.axes, spec.stride)
+        }
+        None => (0, 0),
+    };
     let d0 = Draft::new(
         FastQsaKeys {
             seqs,
@@ -349,8 +459,11 @@ fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             kept: span.kept,
             k_form,
             kn_bf16,
+            mrope: op.mrope,
+            axes,
+            mrope_stride,
         },
-        [Read::Node(k), Read::Node(kn)],
+        key_reads,
         scratch_len,
     );
     let d1 = Draft::new(

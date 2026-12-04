@@ -5,10 +5,10 @@ use tessera_cuda_attention as _;
 
 use tessera_device::Backend;
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
-use tessera_graph::{DType, Dim, EntryKind, Graph, PathSeg, Port, Qsa, Role, TensorType};
+use tessera_graph::{DType, Dim, EntryKind, Graph, PathSeg, Port, Qsa, QsaMrope, Role, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
-use tessera_lower::{Device, Pins, kept, lower};
+use tessera_lower::{Arg, Device, Limits, LowerPlatform, Pins, Source, kept, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, fill};
@@ -42,26 +42,53 @@ fn make_qsa_model(seqs: u64, ctx: u64, rows: Option<u64>, heads: u64, dim: u64) 
     Model::new(dims)
 }
 
+fn qsa_mrope_cfg(
+    compress: u32,
+    budget: u32,
+    rotary: u32,
+    theta: f32,
+    sections: [u32; 3],
+    interleaved: bool,
+) -> Qsa {
+    Qsa {
+        compress,
+        budget,
+        rotary,
+        theta,
+        eps: 1e-6,
+        ragged: false,
+        mrope: Some(QsaMrope {
+            sections,
+            interleaved,
+        }),
+    }
+}
+
 fn whole_qsa_graph(seqs: u64, ctx: u64, heads: u64, dim: u64, cfg: Qsa) -> Graph {
     let m = make_qsa_model(seqs, ctx, None, heads, dim);
     let kn = m.weight(
         &[PathSeg::Field("k_norm".into())],
         TensorType::new([INDEX_DIM], DType::F32),
     );
-    let [qi, kr] = m.entry(
-        EntryKind::Forward,
-        [
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Seqs, Context, INDEX_HEADS, INDEX_DIM], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Seqs, Context, INDEX_DIM], DType::F32),
-            },
-        ],
-    );
-    let picked = m.qsa(cfg, [&qi, &kr, &kn]);
+    let mut ports = vec![
+        Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Seqs, Context, INDEX_HEADS, INDEX_DIM], DType::F32),
+        },
+        Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Seqs, Context, INDEX_DIM], DType::F32),
+        },
+    ];
+    if cfg.mrope.is_some() {
+        ports.push(Port {
+            role: Role::Mrope,
+            ty: TensorType::new(vec![Seqs.into(), Context.into(), 3u64.into()], DType::U32),
+        });
+    }
+    let mut ins = m.entry_many(EntryKind::Forward, &ports).into_iter();
+    let (qi, kr, mr) = (ins.next().unwrap(), ins.next().unwrap(), ins.next());
+    let picked = m.qsa_mrope(cfg, [&qi, &kr, &kn], mr.as_ref());
     m.finish([(Role::Keys, &picked)])
 }
 
@@ -71,31 +98,49 @@ fn ragged_qsa_graph(seqs: u64, ctx: u64, rows: u64, heads: u64, dim: u64, cfg: Q
         &[PathSeg::Field("k_norm".into())],
         TensorType::new([INDEX_DIM], DType::F32),
     );
-    let [qi, kr, slots, pos] = m.entry(
-        EntryKind::Step,
-        [
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, INDEX_HEADS, INDEX_DIM], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, INDEX_DIM], DType::F32),
-            },
-            Port {
-                role: Role::Slots,
-                ty: TensorType::new([Rows], DType::U32),
-            },
-            Port {
-                role: Role::Positions,
-                ty: TensorType::new([Rows], DType::U32),
-            },
-        ],
+    let mut ports = vec![
+        Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Rows, INDEX_HEADS, INDEX_DIM], DType::F32),
+        },
+        Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Rows, INDEX_DIM], DType::F32),
+        },
+        Port {
+            role: Role::Slots,
+            ty: TensorType::new([Rows], DType::U32),
+        },
+        Port {
+            role: Role::Positions,
+            ty: TensorType::new([Rows], DType::U32),
+        },
+    ];
+    if cfg.mrope.is_some() {
+        ports.push(Port {
+            role: Role::Mrope,
+            ty: TensorType::new(vec![Rows.into(), 3u64.into()], DType::U32),
+        });
+    }
+    let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
+    let (qi, kr, slots, pos, mr) = (
+        ins.next().unwrap(),
+        ins.next().unwrap(),
+        ins.next().unwrap(),
+        ins.next().unwrap(),
+        ins.next(),
     );
     let kr_kept = m.kept(TensorType::new([Seqs, Context, INDEX_DIM], DType::F32));
     let by = [&slots, &pos];
     let kr_all = kr.append(&kr_kept, by);
-    let picked = m.qsa_rows(cfg, [&qi, &kr_all, &kn], by);
+    let mr_all = mr.map(|mr_in| {
+        let mr_kept = m.kept(TensorType::new(
+            vec![Seqs.into(), Context.into(), 3u64.into()],
+            DType::U32,
+        ));
+        mr_in.append(&mr_kept, by)
+    });
+    let picked = m.qsa_rows_mrope(cfg, [&qi, &kr_all, &kn], by, mr_all.as_ref());
     m.finish([(Role::Keys, &picked)])
 }
 
@@ -651,5 +696,299 @@ fn fast_qsa_parent_parity() {
             &[0, 0, 2],
             "angle=2 rotation FMA",
         );
+    }
+}
+
+fn mrope_grid(seqs: usize, ctx: usize, mode: u8) -> Tensor {
+    let mut data = Vec::with_capacity(seqs * ctx * 3);
+    for s in 0..seqs {
+        for t in 0..ctx {
+            let (ct, ch, cw) = match mode {
+                0 => (t as u32, t as u32, t as u32),
+                2 => (
+                    200_000 + (s * 128 + t) as u32,
+                    500_000 + (t / 4 + s * 19) as u32,
+                    1_000_000 + (t % 4 + s * 29) as u32,
+                ),
+                _ => (
+                    (t / 4 + s * 5) as u32,
+                    (t % 6 + s * 7 + 3) as u32,
+                    (t * 2 + s * 11 + 1) as u32,
+                ),
+            };
+            data.extend_from_slice(&[ct, ch, cw]);
+        }
+    }
+    Tensor::u32(vec![seqs, ctx, 3], data)
+}
+
+fn cuda_device() -> Device {
+    let mut plat = LowerPlatform::host(Limits {
+        lanes: 32,
+        group_bytes: 48 * 1024,
+        group_threads: 1024,
+        compiler: true,
+        ..Limits::assumed()
+    });
+    plat.backend = "cuda".into();
+    plat.arch = "sm_121".into();
+    plat.units = 48;
+    plat.bandwidth = 273e9;
+    Device::default().on(plat)
+}
+
+fn find_qsa_keys(plan: &tessera_lower::Plan) -> &tessera_lower::Step {
+    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    assert!(
+        names.contains(&"fast_qsa_batch"),
+        "expected fast_qsa_batch, got {names:?}"
+    );
+    plan.steps
+        .iter()
+        .find(|s| s.kernel.name() == "fast_qsa_keys")
+        .unwrap_or_else(|| panic!("expected fast_qsa_keys, got {names:?}"))
+}
+
+fn mrope_tail(step: &tessera_lower::Step) -> Vec<u32> {
+    let args = &step.launches()[0].args;
+    assert_eq!(args.len(), 26);
+    args[19..26].iter().map(|a| a.u32().unwrap()).collect()
+}
+
+#[test]
+fn fast_qsa_mrope_selection() {
+    let cuda = cuda_device();
+    let qwen4 = qsa_mrope_cfg(4, 2048, 64, 1e7, [11, 11, 10], true);
+    let contig = qsa_mrope_cfg(4, 16, 16, 1e4, [4, 2, 2], false);
+
+    // Whole-sequence Qwen4 M-RoPE lowers with 3 reads and stride=ctx.
+    let g_whole = whole_qsa_graph(1, 2600, 4, 128, qwen4);
+    let plan_w = lower(&g_whole, 0, &[(Seqs, 1), (Context, 2600)], &cuda).unwrap();
+    let ks_w = find_qsa_keys(&plan_w);
+    assert_eq!(ks_w.reads.len(), 3);
+    assert!(!matches!(ks_w.launches()[0].args[18], Arg::KeptHost(_)));
+    assert_eq!(mrope_tail(ks_w), vec![1, 1, 3, 11, 11, 10, 2600]);
+    let Source::Fixed { text, entry } = ks_w.kernel.source() else {
+        panic!("expected fixed CUDA source");
+    };
+    assert_eq!(entry, "tessera_qsa_keys");
+    assert!(text[Backend::Cuda].contains("s_mrope"));
+
+    // Ragged Qwen4 M-RoPE across forms and dense/paged16 layouts.
+    let pin_cases = [
+        Pins::default().kept(F32_FORM),
+        Pins::default().kept(BF16_FORM),
+        Pins::default().kept(FP8_FORM),
+        Pins::all(BF16_FORM).kept(FP8_FORM),
+    ];
+    let g_rag = ragged_qsa_graph(2, 2600, 16, 4, 128, qwen4);
+    for (paged, layout) in [(false, kept::DENSE), (true, &kept::PAGED16 as _)] {
+        for pins in &pin_cases {
+            let mut dev = cuda.clone().pinned(pins.clone());
+            dev.kept = layout;
+            let plan = lower(&g_rag, 0, &[(Seqs, 2), (Context, 2600), (Rows, 16)], &dev).unwrap();
+            let ks = find_qsa_keys(&plan);
+            assert_eq!(ks.reads.len(), 3);
+            let args = &ks.launches()[0].args;
+            assert_eq!(
+                matches!(args[4], Arg::KeptHost(s) if s == ks.reads[0]),
+                paged
+            );
+            assert_eq!(
+                matches!(args[18], Arg::KeptHost(s) if s == ks.reads[2]),
+                paged
+            );
+            assert_eq!(mrope_tail(ks), vec![1, 1, 3, 11, 11, 10, 0]);
+        }
+    }
+
+    // Qwen4 1M context stays within QSA_MAX_ROPE_ANGLE.
+    let g_1m = ragged_qsa_graph(1, 1_048_576, 4, 4, 128, qwen4);
+    let mut dev_1m = cuda.clone().pinned(Pins::all(BF16_FORM).kept(FP8_FORM));
+    dev_1m.kept = &kept::PAGED16;
+    let plan_1m = lower(
+        &g_1m,
+        0,
+        &[(Seqs, 1), (Context, 1_048_576), (Rows, 4)],
+        &dev_1m,
+    )
+    .unwrap();
+    find_qsa_keys(&plan_1m);
+
+    // Contiguous M-RoPE sets interleaved=0, 1D QSA keeps zero flags.
+    let g_ctg = whole_qsa_graph(1, 48, 4, 32, contig);
+    let plan_c = lower(&g_ctg, 0, &[(Seqs, 1), (Context, 48)], &cuda).unwrap();
+    assert_eq!(
+        mrope_tail(find_qsa_keys(&plan_c)),
+        vec![1, 0, 3, 4, 2, 2, 48]
+    );
+
+    let g_1d = whole_qsa_graph(1, 48, 4, 128, qsa_cfg(4, 16, 64));
+    let plan_1d = lower(&g_1d, 0, &[(Seqs, 1), (Context, 48)], &cuda).unwrap();
+    let ks_1d = find_qsa_keys(&plan_1d);
+    assert_eq!(ks_1d.reads.len(), 2);
+    assert_eq!(mrope_tail(ks_1d), vec![0; 7]);
+
+    // Budget covering all blocks falls back to qsa_all.
+    let g_all = ragged_qsa_graph(1, 64, 8, 4, 128, qwen4);
+    let plan_all = lower(&g_all, 0, &[(Seqs, 1), (Context, 64), (Rows, 8)], &cuda).unwrap();
+    assert!(
+        plan_all
+            .steps
+            .iter()
+            .all(|s| s.kernel.name() != "fast_qsa_keys")
+    );
+    assert!(plan_all.steps.iter().any(|s| s.kernel.name() == "qsa_all"));
+}
+
+#[test]
+fn fast_qsa_mrope_parity() {
+    let (seqs, ctx, heads, dim) = (2usize, 48usize, 4usize, 128usize);
+    let sizes = [(Seqs, seqs as u64), (Context, ctx as u64)];
+    let cfg_1d = Qsa {
+        theta: 1e7,
+        ..qsa_cfg(4, 16, 64)
+    };
+    let cfg_inter = qsa_mrope_cfg(4, 16, 64, 1e7, [11, 11, 10], true);
+    let g_1d = whole_qsa_graph(seqs as u64, ctx as u64, heads as u64, dim as u64, cfg_1d);
+    let g_mr = whole_qsa_graph(seqs as u64, ctx as u64, heads as u64, dim as u64, cfg_inter);
+    let mut noise = Noise(701);
+    let w: Vec<Tensor> = g_1d
+        .weights
+        .iter()
+        .map(|wt| fill(&g_1d, &wt.ty, &sizes, &mut noise).unwrap())
+        .collect();
+    let base: Vec<Tensor> = g_1d.entries[0]
+        .inputs
+        .iter()
+        .map(|p| fill(&g_1d, &p.ty, &sizes, &mut noise).unwrap())
+        .collect();
+    let with_mr = |mode| {
+        [
+            base[0].clone(),
+            base[1].clone(),
+            mrope_grid(seqs, ctx, mode),
+        ]
+    };
+    let (ins_diag, ins_dist, ins_high) = (with_mr(0), with_mr(1), with_mr(2));
+
+    let want_1d = run(&g_1d, &w, 0, &base).unwrap()[0].indices().unwrap();
+    let want_diag = run(&g_mr, &w, 0, &ins_diag).unwrap()[0].indices().unwrap();
+    let want_dist = run(&g_mr, &w, 0, &ins_dist).unwrap()[0].indices().unwrap();
+    let want_high = run(&g_mr, &w, 0, &ins_high).unwrap()[0].indices().unwrap();
+    assert_eq!(want_diag, want_1d, "diagonal M-RoPE must match 1D RoPE");
+    assert_ne!(
+        want_dist, want_1d,
+        "distinct 3D coords must differ from 1D RoPE"
+    );
+
+    // Contiguous M-RoPE whole-sequence reference.
+    let cfg_ctg = qsa_mrope_cfg(4, 12, 16, 1e4, [4, 2, 2], false);
+    let g_ctg = whole_qsa_graph(2, 40, 4, 32, cfg_ctg);
+    let sz_ctg = [(Seqs, 2), (Context, 40)];
+    let w_ctg = vec![fill(&g_ctg, &g_ctg.weights[0].ty, &sz_ctg, &mut noise).unwrap()];
+    let ins_ctg = [
+        fill(&g_ctg, &g_ctg.entries[0].inputs[0].ty, &sz_ctg, &mut noise).unwrap(),
+        fill(&g_ctg, &g_ctg.entries[0].inputs[1].ty, &sz_ctg, &mut noise).unwrap(),
+        mrope_grid(2, 40, 1),
+    ];
+    let want_ctg = run(&g_ctg, &w_ctg, 0, &ins_ctg).unwrap()[0]
+        .indices()
+        .unwrap();
+
+    // Ragged multi-chunk Qwen4 M-RoPE reference.
+    let cfg_rag = qsa_mrope_cfg(4, 12, 64, 1e7, [11, 11, 10], true);
+    let g_rag = ragged_qsa_graph(2, 64, 36, 4, 128, cfg_rag);
+    let sz_rag = [(Seqs, 2), (Context, 64), (Rows, 36)];
+    let w_rag = vec![fill(&g_rag, &g_rag.weights[0].ty, &sz_rag, &mut noise).unwrap()];
+    let make_rag = |range: std::ops::Range<usize>, flip: bool, noise: &mut Noise| -> Vec<Tensor> {
+        let pairs: Vec<(usize, usize)> = range
+            .flat_map(|p| [(usize::from(flip), p), (usize::from(!flip), p)])
+            .collect();
+        let rows = pairs.len();
+        let rsz = [(Rows, rows as u64)];
+        let qi = fill(&g_rag, &g_rag.entries[0].inputs[0].ty, &rsz, noise).unwrap();
+        let kr = fill(&g_rag, &g_rag.entries[0].inputs[1].ty, &rsz, noise).unwrap();
+        let slots = Tensor::u32(vec![rows], pairs.iter().map(|p| p.0 as u32).collect());
+        let pos = Tensor::u32(vec![rows], pairs.iter().map(|p| p.1 as u32).collect());
+        let mr: Vec<u32> = pairs
+            .iter()
+            .flat_map(|&(s, p)| {
+                [
+                    (p / 4 + s * 3) as u32,
+                    (p % 5 + s * 7 + 2) as u32,
+                    (200_000 + p * 2 + s * 11) as u32,
+                ]
+            })
+            .collect();
+        vec![qi, kr, slots, pos, Tensor::u32(vec![rows, 3], mr)]
+    };
+    let rag_chunks = [
+        make_rag(0..18, false, &mut noise),
+        make_rag(18..36, true, &mut noise),
+        make_rag(36..54, false, &mut noise),
+    ];
+    let mut store = Store::default();
+    let rag_wants: Vec<Vec<usize>> = rag_chunks
+        .iter()
+        .map(|f| {
+            run_kept(&g_rag, &w_rag, &mut store, 0, f).unwrap()[0]
+                .indices()
+                .unwrap()
+        })
+        .collect();
+
+    for settings in runs() {
+        if settings.gpu() != Some(Backend::Cuda) {
+            continue;
+        }
+        let dev_fast = Device::guess(&settings);
+        let dev_ref = dev_fast
+            .clone()
+            .without("fast_qsa_keys")
+            .without("fast_qsa_batch");
+        let check_whole = |g: &Graph,
+                           sz: &[(DimName, u64)],
+                           wt: &[Tensor],
+                           ins: &[Tensor],
+                           want_ids: &[usize],
+                           label: &str| {
+            let (pf, pr) = (
+                lower(g, 0, sz, &dev_fast).unwrap(),
+                lower(g, 0, sz, &dev_ref).unwrap(),
+            );
+            find_qsa_keys(&pf);
+            assert!(pr.steps.iter().all(|s| s.kernel.name() != "fast_qsa_keys"));
+            let (mut rf, mut rr) = (open(pf, &settings).unwrap(), open(pr, &settings).unwrap());
+            for (i, t) in wt.iter().enumerate() {
+                rf.load(i as u32, t.view()).unwrap();
+                rr.load(i as u32, t.view()).unwrap();
+            }
+            let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+            let got_f = rf.run(&views).unwrap()[0].indices().unwrap();
+            let got_r = rr.run(&views).unwrap()[0].indices().unwrap();
+            assert_eq!(got_f, got_r, "{label} vs ref");
+            assert_eq!(got_f, want_ids, "{label} vs interp");
+        };
+        check_whole(&g_mr, &sizes, &w, &ins_diag, &want_diag, "diag");
+        check_whole(&g_mr, &sizes, &w, &ins_dist, &want_dist, "distinct");
+        check_whole(&g_mr, &sizes, &w, &ins_high, &want_high, "payne-hanek");
+        check_whole(&g_ctg, &sz_ctg, &w_ctg, &ins_ctg, &want_ctg, "contiguous");
+        for paged in [false, true] {
+            let mut dev = Device::guess(&settings);
+            if paged {
+                dev.kept = &kept::PAGED16;
+            }
+            let plan = lower(&g_rag, 0, &sz_rag, &dev).unwrap();
+            find_qsa_keys(&plan);
+            let mut runner = open(plan.clone(), &settings).unwrap();
+            upload_reversed_tables(runner.as_mut(), &plan);
+            runner.load(0, w_rag[0].view()).unwrap();
+            for (ci, (feeds, want)) in rag_chunks.iter().zip(&rag_wants).enumerate() {
+                let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+                let got = runner.run(&views).unwrap()[0].indices().unwrap();
+                assert_eq!(got, *want, "ragged mrope paged={paged} chunk={ci}");
+            }
+        }
     }
 }
