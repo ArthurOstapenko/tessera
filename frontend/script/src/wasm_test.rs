@@ -59,3 +59,32 @@ fn guest_calls_host() {
     let got = s.call("ask", &json!({ "x": 2 }), &mut []).unwrap();
     assert_eq!(got, json!({ "sum": 3, "e": "no nope" }));
 }
+
+#[test]
+fn strips_typescript() {
+    let source = "interface Input { at: number; x: Float32Array; }
+type Out = { n: number };
+let n: number = 0;
+export function step(s: Input): Out {
+  n += 1 as number;
+  s.x[0] *= 2;
+  if (s.at > 1) throw new Error('boom');
+  return { n } satisfies Out;
+}";
+    let mut s = Script::load("driver.ts", source, Limits::default()).unwrap();
+    let mut x = [1.5f32];
+    let got = s
+        .call("step", &json!({ "at": 1 }), &mut [("x", &mut x)])
+        .unwrap();
+    assert_eq!((got, x), (json!({ "n": 1 }), [3.0]));
+    let err = s.call("step", &json!({ "at": 2 }), &mut [("x", &mut x)]);
+    assert!(
+        matches!(&err, Err(Error::Thrown(_, m)) if m.contains("boom") && m.contains("driver.ts:7")),
+        "{err:?}"
+    );
+    let bad = Script::load("bad.ts", "export enum E { A = 1 }", Limits::default()).err();
+    assert!(
+        matches!(&bad, Some(Error::Thrown(n, m)) if n == "bad.ts" && m.contains("enum")),
+        "{bad:?}"
+    );
+}

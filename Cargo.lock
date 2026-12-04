@@ -2933,9 +2933,9 @@ dependencies = [
 
 [[package]]
 name = "tessera-quickjs-wasm"
-version = "0.1.1590001"
+version = "0.1.1590002"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f6efd962eaeb780699d7a3bf6cf4c81e512b0d2659e3d113743df2972aae979"
+checksum = "cbb2dd12ccd8621ad7e7dae72ceae9234ff586766e2631e0e51c6df599e76787"
 
 [[package]]
 name = "tessera-qwen3-graph"

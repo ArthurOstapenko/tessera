@@ -9,6 +9,6 @@ description = "Operator scripts called with plain data and float arrays"
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde_json = "1"
-tessera-quickjs-wasm = "0.1.1590001"
+tessera-quickjs-wasm = "0.1.1590002"
 thiserror = "2"
 wasmi = "0.51"
