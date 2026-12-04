@@ -1,12 +1,14 @@
 //! Fused CUDA prefill rotated trellis MoE.
 
 use super::moe::{BLOCK, THREADS, group_draft};
-use super::{PtrCastBf16, dtr_needs, elem, is_k2_form, max_tiles, meta_len, mx8_codes, pre_len};
+use super::{
+    PtrCastBf16, dtr_needs, elem, is_k2_form, max_tiles, meta_len, mx8_codes, pre_len, pre_needs,
+};
 use crate::{cuda_rule, f32_only};
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
 
 const MOE_PREFILL: &str = include_str!("moe_prefill.cu");
 const PF_BM: usize = 64;
@@ -46,6 +48,21 @@ tessera_lower::knob_table! {
     down_min_blocks, knob 1..=8, unset;
 }
 
+fn sm120(chip: &str) -> bool {
+    let s = chip.strip_prefix("sm_").unwrap_or("");
+    s.trim_end_matches(|c: char| !c.is_ascii_digit())
+        .parse::<u32>()
+        .is_ok_and(|v| v >= 120)
+}
+
+fn pf_needs(mx8: bool, bytes: usize) -> Needs {
+    if mx8 {
+        pre_needs(bytes)
+    } else {
+        dtr_needs(bytes)
+    }
+}
+
 fn prep2_source(p: &PfPrep2) -> Source {
     let mut defs = vec![("PF_ONLY_KIND", 1usize)];
     if !p.mx8 {
@@ -75,7 +92,7 @@ fn prep2_source(p: &PfPrep2) -> Source {
         self.flags,
         self.min_blocks,
     )),
-    needs = dtr_needs(if self.mx8 { PREP_MX8_SMEM } else { PREP_F16_SMEM }),
+    needs = pf_needs(self.mx8, if self.mx8 { PREP_MX8_SMEM } else { PREP_F16_SMEM }),
     accepts = prep2_accepts,
     emits = f32_only,
     sizes = [self.rows, self.hidden, PF_BM],
@@ -156,17 +173,61 @@ fn prep2_load(p: &PfPrep2, _: usize) -> Option<Load> {
 
 fn fc1_entry(k: &PfFc1) -> (&'static str, bool, usize) {
     let ((gk2, gbook), (uk2, ubook)) = (k.gate_code, k.up_code);
-    if !k.mx8 || is_k2_form(gk2, gbook) || is_k2_form(uk2, ubook) {
+    if is_k2_form(gk2, gbook) || is_k2_form(uk2, ubook) {
         return ("pf_fc1_k2", true, FC1_K4_SMEM);
+    }
+    let pick = |mx, f16| if k.mx8 { mx } else { f16 };
+    if gbook == 1 && ubook == 1 {
+        match (gk2, uk2) {
+            (4, 4) => {
+                return (
+                    pick("pf_fc1_k2_mul1", "pf_fc1_k2_mul1_f16"),
+                    false,
+                    FC1_K3_SMEM,
+                );
+            }
+            (6, 6) => {
+                return (
+                    pick("pf_fc1_k3_mul1", "pf_fc1_k3_mul1_f16"),
+                    false,
+                    FC1_K3_SMEM,
+                );
+            }
+            (8, 8) => {
+                return (
+                    pick("pf_fc1_k4_mul1", "pf_fc1_k4_mul1_f16"),
+                    false,
+                    FC1_K4_SMEM,
+                );
+            }
+            _ => {}
+        }
     }
     if gbook == 2 && ubook == 2 {
         return match (gk2, uk2) {
-            (6, 6) => ("pf_fc1_k3", false, FC1_K3_SMEM),
-            (8, 8) => ("pf_fc1_k4", false, FC1_K4_SMEM),
-            _ => ("pf_fc1_pmcgx", false, FC1_K4_SMEM),
+            (6, 6) => (pick("pf_fc1_k3", "pf_fc1_k3_f16"), false, FC1_K3_SMEM),
+            (8, 8) => (pick("pf_fc1_k4", "pf_fc1_k4_f16"), false, FC1_K4_SMEM),
+            _ => (pick("pf_fc1_pmcgx", "pf_fc1_pmcgx_f16"), false, FC1_K4_SMEM),
         };
     }
-    ("pf_fc1_gen", false, FC1_K4_SMEM)
+    (pick("pf_fc1_gen", "pf_fc1_gen_f16"), false, FC1_K4_SMEM)
+}
+
+fn push_pf_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
+    let base = entry.strip_suffix("_f16").unwrap_or(entry);
+    let (book, k2) = match base {
+        "pf_fc1_k3" | "pf_dn1_k3" | "pf_dn2_k3" => (2, Some(6)),
+        "pf_fc1_k4" | "pf_dn1_k4" | "pf_dn2_k4" => (2, Some(8)),
+        "pf_fc1_k2_mul1" | "pf_dn1_k2_mul1" | "pf_dn2_k2_mul1" => (1, Some(4)),
+        "pf_fc1_k3_mul1" | "pf_dn1_k3_mul1" | "pf_dn2_k3_mul1" => (1, Some(6)),
+        "pf_fc1_k4_mul1" | "pf_dn1_k4_mul1" | "pf_dn2_k4_mul1" => (1, Some(8)),
+        "pf_fc1_pmcgx" | "pf_dn1_pmcgx" | "pf_dn2_pmcgx" => (2, None),
+        _ => (0, None),
+    };
+    defs.push(("PF_ONLY_BOOK", book));
+    if let Some(k2) = k2 {
+        defs.push(("PF_ONLY_K2", k2));
+    }
 }
 
 fn fc1_source(k: &PfFc1) -> Source {
@@ -177,6 +238,8 @@ fn fc1_source(k: &PfFc1) -> Source {
     }
     if k2_gen {
         defs.push(("PF_ONLY_K2_GEN", 1));
+    } else {
+        push_pf_prune(&mut defs, entry);
     }
     if let Some(blk) = k.min_blocks {
         defs.push(("PF_FC1_BLK", blk as usize));
@@ -193,10 +256,19 @@ fn fc1_source(k: &PfFc1) -> Source {
     launches = fc1_launches,
     load = fc1_load,
     load_key = tessera_lower::load_key((
-        (self.rows, self.hidden, self.ffn, self.count, self.mx8, self.flags, self.min_blocks),
+        (
+            self.rows,
+            self.hidden,
+            self.ffn,
+            self.count,
+            self.mx8,
+            self.fp8_cost,
+            self.flags,
+            self.min_blocks,
+        ),
         (self.forms.0.name(), self.forms.1.name()),
     )),
-    needs = dtr_needs(fc1_entry(self).2),
+    needs = pf_needs(self.mx8, fc1_entry(self).2),
     accepts = fc1_accepts,
     emits = f32_only,
     sizes = [self.rows, self.ffn, self.hidden],
@@ -209,6 +281,7 @@ struct PfFc1 {
     up_code: (u32, u32),
     caps: (f32, f32),
     mx8: bool,
+    fp8_cost: bool,
     flags: u32,
     min_blocks: Option<u32>,
     rows: usize,
@@ -282,24 +355,60 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
         ..Load::default()
     };
     load.trip.fresh = 1.0;
-    load.trip.fp8_flops = (4 * PF_BM * BLOCK * BLOCK / THREADS) as f64;
+    let flops = (4 * PF_BM * BLOCK * BLOCK / THREADS) as f64;
+    if k.fp8_cost {
+        load.trip.fp8_flops = flops;
+    } else {
+        load.trip.bf16_flops = flops;
+    }
     Some(load)
 }
 
 fn down_entry(k: &PfDown) -> (&'static str, bool, usize) {
-    if !k.mx8 || is_k2_form(k.dk2, k.dbook) {
+    if is_k2_form(k.dk2, k.dbook) {
         let name = if k.dual_ob { "pf_dn2_k2" } else { "pf_dn1_k2" };
         return (name, true, FC1_K4_SMEM);
     }
+    let pick = |mx, f16| if k.mx8 { mx } else { f16 };
     match (k.dual_ob, k.dbook, k.dk2) {
-        (false, 2, 6) => ("pf_dn1_k3", false, FC1_K3_SMEM),
-        (false, 2, 8) => ("pf_dn1_k4", false, FC1_K4_SMEM),
-        (false, 2, _) => ("pf_dn1_pmcgx", false, FC1_K4_SMEM),
-        (false, _, _) => ("pf_dn1_gen", false, FC1_K4_SMEM),
-        (true, 2, 6) => ("pf_dn2_k3", false, FC1_K3_SMEM),
-        (true, 2, 8) => ("pf_dn2_k4", false, FC1_K4_SMEM),
-        (true, 2, _) => ("pf_dn2_pmcgx", false, FC1_K4_SMEM),
-        (true, _, _) => ("pf_dn2_gen", false, FC1_K4_SMEM),
+        (false, 1, 4) => (
+            pick("pf_dn1_k2_mul1", "pf_dn1_k2_mul1_f16"),
+            false,
+            FC1_K3_SMEM,
+        ),
+        (false, 1, 6) => (
+            pick("pf_dn1_k3_mul1", "pf_dn1_k3_mul1_f16"),
+            false,
+            FC1_K3_SMEM,
+        ),
+        (false, 1, 8) => (
+            pick("pf_dn1_k4_mul1", "pf_dn1_k4_mul1_f16"),
+            false,
+            FC1_K4_SMEM,
+        ),
+        (false, 2, 6) => (pick("pf_dn1_k3", "pf_dn1_k3_f16"), false, FC1_K3_SMEM),
+        (false, 2, 8) => (pick("pf_dn1_k4", "pf_dn1_k4_f16"), false, FC1_K4_SMEM),
+        (false, 2, _) => (pick("pf_dn1_pmcgx", "pf_dn1_pmcgx_f16"), false, FC1_K4_SMEM),
+        (false, _, _) => (pick("pf_dn1_gen", "pf_dn1_gen_f16"), false, FC1_K4_SMEM),
+        (true, 1, 4) => (
+            pick("pf_dn2_k2_mul1", "pf_dn2_k2_mul1_f16"),
+            false,
+            FC1_K3_SMEM,
+        ),
+        (true, 1, 6) => (
+            pick("pf_dn2_k3_mul1", "pf_dn2_k3_mul1_f16"),
+            false,
+            FC1_K3_SMEM,
+        ),
+        (true, 1, 8) => (
+            pick("pf_dn2_k4_mul1", "pf_dn2_k4_mul1_f16"),
+            false,
+            FC1_K4_SMEM,
+        ),
+        (true, 2, 6) => (pick("pf_dn2_k3", "pf_dn2_k3_f16"), false, FC1_K3_SMEM),
+        (true, 2, 8) => (pick("pf_dn2_k4", "pf_dn2_k4_f16"), false, FC1_K4_SMEM),
+        (true, 2, _) => (pick("pf_dn2_pmcgx", "pf_dn2_pmcgx_f16"), false, FC1_K4_SMEM),
+        (true, _, _) => (pick("pf_dn2_gen", "pf_dn2_gen_f16"), false, FC1_K4_SMEM),
     }
 }
 
@@ -311,6 +420,8 @@ fn down_source(k: &PfDown) -> Source {
     }
     if k2_gen {
         defs.push(("PF_ONLY_K2_GEN", 1));
+    } else {
+        push_pf_prune(&mut defs, entry);
     }
     if let Some(blk) = k.min_blocks {
         defs.push(("PF_DOWN_BLK", blk as usize));
@@ -327,10 +438,19 @@ fn down_source(k: &PfDown) -> Source {
     launches = down_launches,
     load = down_load,
     load_key = tessera_lower::load_key((
-        (self.rows, self.out_dim, self.ffn, self.count, self.k_top, self.mx8, self.dual_ob),
+        (
+            self.rows,
+            self.out_dim,
+            self.ffn,
+            self.count,
+            self.k_top,
+            self.mx8,
+            self.fp8_cost,
+            self.dual_ob,
+        ),
         (self.flags, self.min_blocks, self.down_form.name()),
     )),
-    needs = dtr_needs(down_entry(self).2),
+    needs = pf_needs(self.mx8, down_entry(self).2),
     accepts = down_accepts,
     emits = f32_only,
     sizes = [self.rows, self.out_dim, self.ffn],
@@ -340,6 +460,7 @@ fn down_source(k: &PfDown) -> Source {
 struct PfDown {
     down_form: &'static dyn Stored,
     mx8: bool,
+    fp8_cost: bool,
     dual_ob: bool,
     min_blocks: Option<u32>,
     flags: u32,
@@ -430,7 +551,12 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
         ..Load::default()
     };
     load.trip.fresh = 1.0;
-    load.trip.fp8_flops = (if k.dual_ob { 4 } else { 2 } * PF_BM * BLOCK * BLOCK / THREADS) as f64;
+    let flops = (if k.dual_ob { 4 } else { 2 } * PF_BM * BLOCK * BLOCK / THREADS) as f64;
+    if k.fp8_cost {
+        load.trip.fp8_flops = flops;
+    } else {
+        load.trip.bf16_flops = flops;
+    }
     Some(load)
 }
 
@@ -440,7 +566,8 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if m.total_rows < m.pre_min || m.gate.rows <= m.gate.repeat {
         return None;
     }
-    let mx8 = mx8_codes(&[(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)]);
+    let fp8_cost = sm120(&tree.chip);
+    let mx8 = fp8_cost && mx8_codes(&[(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)]);
     let tune = PrefillMoeTune::of(&tree.knobs);
 
     let mut prep_flags = if m.x_bf16 { PF_X_BF16 } else { 0 };
@@ -515,6 +642,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 up_code: (m.uk2, m.ubook),
                 caps: (m.up.cap, m.gate.cap),
                 mx8,
+                fp8_cost,
                 flags: fc1_flags,
                 min_blocks: tune.fc1_min_blocks().map(|v| v as u32),
                 rows: m.total_rows,
@@ -545,6 +673,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 dk2: m.dk2,
                 dbook: m.dbook,
                 mx8,
+                fp8_cost,
                 dual_ob: tune.dual_ob() != 0,
                 flags: down_flags,
                 min_blocks: tune.down_min_blocks().map(|v| v as u32),

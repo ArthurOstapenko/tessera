@@ -266,7 +266,12 @@ fn pf_select_rules() {
             "pf_fc1_pmcgx",
             "pf_dn2_pmcgx",
         ),
-        ("trellis_k3_mul1", "pf_prep2", "pf_fc1_gen", "pf_dn2_gen"),
+        (
+            "trellis_k3_mul1",
+            "pf_prep2",
+            "pf_fc1_k3_mul1",
+            "pf_dn2_k3_mul1",
+        ),
         (
             "trellis_k2p5_pmcgx",
             "pf_prep2_f16",
@@ -286,6 +291,36 @@ fn pf_select_rules() {
             &lower(&g, 0, &[(Rows, 128)], &d).unwrap(),
             &[prep, fc1, dn],
         );
+    }
+    let mut plat86 = plat.clone();
+    plat86.arch = "sm_86".into();
+    if let Some(row) = plat86.row.as_mut() {
+        row.mxfp8_tile = None;
+    }
+    for (fname, fc1, dn) in [
+        (
+            "trellis_k2_mul1",
+            "pf_fc1_k2_mul1_f16",
+            "pf_dn2_k2_mul1_f16",
+        ),
+        (
+            "trellis_k3_mul1",
+            "pf_fc1_k3_mul1_f16",
+            "pf_dn2_k3_mul1_f16",
+        ),
+        (
+            "trellis_k4_mul1",
+            "pf_fc1_k4_mul1_f16",
+            "pf_dn2_k4_mul1_f16",
+        ),
+        ("trellis_k3_pmcgx", "pf_fc1_k3_f16", "pf_dn2_k3_f16"),
+    ] {
+        let d86 = pf_device(&plat86, fname, true, Compute::Bf16);
+        let p86 = lower(&g, 0, &[(Rows, 128)], &d86).unwrap();
+        assert_entries(fname, &p86, &["pf_prep2_f16", fc1, dn, "ptr_cast_bf16"]);
+        let d120 = pf_device(&plat, fname, true, Compute::Bf16);
+        let p120 = lower(&g, 0, &[(Rows, 128)], &d120).unwrap();
+        assert_ne!(entries(&p86, |_| true), entries(&p120, |_| true));
     }
 }
 
