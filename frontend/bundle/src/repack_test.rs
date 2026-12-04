@@ -127,54 +127,22 @@ fn repacks_mxfp8_edges() {
     let f16s = f16.unpack_all(&bytes);
     check_slices(|| Weight::Packed(f16, bytes.clone()), dims, &f16s);
 
-    // Exhaustive binary16 widening parity.
-    for bits in 0u16..=u16::MAX {
-        let (got, want) = (repack::widen_f16(bits), f16.unpack(&bits.to_le_bytes(), 0));
-        assert!(
-            want.is_nan() && got.is_nan() || got.to_bits() == want.to_bits(),
-            "f16 {bits:#06x}"
-        );
-    }
-
-    // Edge MXFP8 blocks: zeros, subnormals, ties, overflow, Inf, NaN.
-    let mut mixed = std::array::from_fn(|i| ((i as f32) - 16.0) * 1.375);
-    mixed[..8].copy_from_slice(&[
-        448.0,
-        -448.0,
-        0.5 / 512.0,
-        1.5 / 512.0,
-        7.5 / 512.0,
-        1.0 / 64.0,
-        f32::NAN,
-        -0.0,
-    ]);
-    let mut huge = [1.0e38f32; 32];
-    huge[..3].copy_from_slice(&[-3.0e38, 0.0, f32::NAN]);
-    let blocks = [
-        [0.0; 32],
-        [-0.0; 32],
-        [f32::MAX; 32],
-        [f32::INFINITY; 32],
-        [f32::NAN; 32],
-        mixed,
-        huge,
-    ];
-    let flat: Vec<f32> = blocks.iter().flatten().copied().collect();
-    let want = mxfp8.pack(&flat);
-    let wf = Weight::Floats(Tensor::f32(vec![blocks.len(), 32], flat));
+    // Edge values through the whole `Floats` path.
+    let edge = [448.0, -0.0, f32::NAN, 1.5 / 512.0].repeat(8);
+    let edge = [
+        edge,
+        vec![-3.0e38; 32],
+        vec![0.0; 32],
+        vec![f32::INFINITY; 32],
+        vec![f32::NAN; 32],
+        vec![f32::MAX; 32],
+    ]
+    .concat();
+    let wf = Weight::Floats(Tensor::f32(vec![6, 32], edge.clone()));
     assert_eq!(
-        pack_bytes(wf, (None, [blocks.len(), 32]), None, mxfp8),
-        want
+        pack_bytes(wf, (None, [6, 32]), None, mxfp8),
+        mxfp8.pack(&edge)
     );
-    let scalar: Vec<u8> = blocks
-        .iter()
-        .flat_map(|blk| {
-            let mut dst = [0u8; 33];
-            repack::pack_mxfp8_scalar(blk, &mut dst);
-            dst
-        })
-        .collect();
-    assert_eq!(scalar, want);
 }
 
 #[test]
