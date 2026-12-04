@@ -9,6 +9,19 @@ use crate::stages::Setup;
 #[test]
 fn uneven_ranks_meet() {
     let specs = [spec("strix:3").unwrap(), spec("gb10:1").unwrap()];
+    let strix = specs[0].platform();
+    assert_eq!(strix.name, "Radeon 8060S");
+    assert_eq!((strix.units, strix.limits.group_bytes), (40, 64 * 1024));
+    let gb10 = specs[1].platform();
+    assert_eq!(gb10.name, "NVIDIA GB10");
+    assert_eq!(
+        (
+            gb10.units,
+            gb10.limits.group_bytes,
+            gb10.limits.dynamic_group_bytes
+        ),
+        (48, 48 * 1024, 99 * 1024)
+    );
     let parts = tessera_graph::Parts(vec![3, 1]);
     let model = Model::new("qwen3".into(), named("qwen3", false).unwrap(), &parts).unwrap();
     let setup = Setup {

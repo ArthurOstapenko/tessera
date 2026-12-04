@@ -3,9 +3,71 @@
 use crate::Limits;
 use include_dir::{Dir, include_dir};
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 /// One JSON file per architecture, matched by platform id.
 pub(crate) static TABLE: Dir = include_dir!("$CARGO_MANIFEST_DIR/platforms");
+
+/// Offline hardware preset table, embedded at build time.
+const PRESETS_JSON: &str = include_str!("../presets.json");
+
+#[derive(Deserialize)]
+struct PresetSpec {
+    backend: String,
+    arch: String,
+    name: String,
+    #[serde(default)]
+    driver: String,
+    lanes: usize,
+    group_kib: usize,
+    #[serde(default)]
+    dynamic_kib: usize,
+    #[serde(default)]
+    msl_bfloat: bool,
+    units: usize,
+    bandwidth_gb: f64,
+    #[serde(default)]
+    integrated: bool,
+    memory_gib: u64,
+}
+
+fn preset_list() -> &'static [Platform] {
+    static PRESETS: OnceLock<Vec<Platform>> = OnceLock::new();
+    PRESETS.get_or_init(|| {
+        let specs: Vec<PresetSpec> =
+            serde_json::from_str(PRESETS_JSON).expect("presets.json must parse");
+        let mut out = Vec::with_capacity(specs.len());
+        for s in specs {
+            let backend = match s.backend.as_str() {
+                "cuda" => "cuda",
+                "rocm" => "rocm",
+                "metal" => "metal",
+                "intel" => "intel",
+                other => panic!("presets.json: unknown backend {other}"),
+            };
+            out.push(Platform::new(Asked {
+                backend,
+                arch: s.arch,
+                name: s.name,
+                driver: s.driver,
+                limits: Limits {
+                    lanes: s.lanes,
+                    group_bytes: s.group_kib * 1024,
+                    dynamic_group_bytes: s.dynamic_kib * 1024,
+                    group_threads: 1024,
+                    compiler: true,
+                    pdl: false,
+                    msl_bfloat: s.msl_bfloat,
+                },
+                units: s.units,
+                bandwidth: s.bandwidth_gb * 1e9,
+                integrated: s.integrated,
+                memory: s.memory_gib << 30,
+            }));
+        }
+        out
+    })
+}
 
 /// Architecture facts a driver cannot report.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -245,6 +307,19 @@ impl Platform {
     /// The subset of fields that can affect lowering.
     pub fn lower(&self) -> LowerPlatform {
         LowerPlatform::from(self)
+    }
+
+    /// Offline hardware preset for `(backend, arch)`, when known.
+    pub fn preset(backend: &str, arch: &str) -> Option<Self> {
+        preset_list()
+            .iter()
+            .find(|p| p.backend == backend && p.arch == arch)
+            .cloned()
+    }
+
+    /// Every offline hardware preset, in table order.
+    pub fn presets() -> Vec<Self> {
+        preset_list().to_vec()
     }
 }
 

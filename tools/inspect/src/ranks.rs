@@ -67,6 +67,9 @@ impl Spec {
         if self.kind() == ZoneKind::Cpu {
             return Platform::host(Limits::host(8));
         }
+        if let Some(p) = Platform::preset(self.backend, &self.arch) {
+            return p;
+        }
         Platform::new(Asked {
             backend: self.backend,
             arch: self.arch.clone(),

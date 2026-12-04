@@ -17,6 +17,9 @@ use tessera_trace::Norm;
 
 /// Compiler target `target` of `backend` with `lanes`, as a platform.
 fn platform(backend: Backend, target: &str, lanes: usize) -> Platform {
+    if let Some(p) = Platform::preset(backend.name(), target) {
+        return p;
+    }
     Platform::new(Asked {
         backend: backend.name(),
         arch: target.into(),
@@ -51,8 +54,8 @@ fn wide(backend: Backend) -> Option<Platform> {
     (backend.name() == "rocm").then(|| platform(backend, "gfx942", 64))
 }
 
-/// Each kernel text small models plan, and its targets.
-fn planned(backend: Backend) -> BTreeMap<String, BTreeSet<String>> {
+/// Each kernel text small models plan for matching targets.
+fn planned(backend: Backend, keep: impl Fn(&str) -> bool) -> BTreeMap<String, BTreeSet<String>> {
     let graphs = [
         stepper::<Norm, Swiglu>(&Config::qwen3_small()),
         stepper::<Norm, Moe>(&Config::qwen3_moe_small()),
@@ -88,8 +91,13 @@ fn planned(backend: Backend) -> BTreeMap<String, BTreeSet<String>> {
             vec![Pins::default()]
         }
     };
+    let active: Vec<Platform> = platforms(backend)
+        .into_iter()
+        .chain(wide(backend))
+        .filter(|p| keep(&p.arch))
+        .collect();
     let mut texts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for platform in platforms(backend).into_iter().chain(wide(backend)) {
+    for platform in &active {
         let pins = arch_pins(&platform.arch);
         for (g, pins) in graphs.iter().flat_map(|g| pins.iter().map(move |p| (g, p))) {
             let device = Device::guess(&host())
@@ -109,6 +117,11 @@ fn planned(backend: Backend) -> BTreeMap<String, BTreeSet<String>> {
             }
         }
     }
+    let check_targets: Vec<String> = platforms(backend)
+        .into_iter()
+        .map(|p| p.arch)
+        .filter(|a| keep(a))
+        .collect();
     for m in tessera_lower::module::MODULES.iter() {
         if m.backend().map(|b| b.name()) != Some(backend.name()) {
             continue;
@@ -116,7 +129,7 @@ fn planned(backend: Backend) -> BTreeMap<String, BTreeSet<String>> {
         // Each knob end must compile for each target.
         for (_, text) in m.ends() {
             let targets = texts.entry(text.into()).or_default();
-            targets.extend(platforms(backend).into_iter().map(|p| p.arch));
+            targets.extend(check_targets.iter().cloned());
         }
     }
     texts
@@ -125,14 +138,15 @@ fn planned(backend: Backend) -> BTreeMap<String, BTreeSet<String>> {
 /// Compiles planned texts in parallel, per target when `each`.
 fn compile_all(
     backend: Backend,
-    (ext, each): (&str, bool),
+    (tag, ext, each): (&str, &str, bool),
+    keep: impl Fn(&str) -> bool,
     command: impl Fn(&str, &str) -> Vec<String> + Sync,
 ) {
-    let dir = scratch(&format!("compiles-{ext}"));
+    let dir = scratch(&format!("compiles-{tag}"));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("hiprtc.h"), include_str!("hiprtc.h")).unwrap();
     let mut jobs = Vec::new();
-    for (at, (text, targets)) in planned(backend).into_iter().enumerate() {
+    for (at, (text, targets)) in planned(backend, keep).into_iter().enumerate() {
         let file = format!("k{at}.{ext}");
         std::fs::write(dir.join(&file), text).unwrap();
         for target in targets.into_iter().take(if each { usize::MAX } else { 1 }) {
@@ -173,9 +187,8 @@ fn words(text: &str) -> Vec<String> {
     text.split_whitespace().map(String::from).collect()
 }
 
-/// nvcc compiles each planned kernel as NVRTC would.
-#[test]
-fn cuda_kernels_compile() {
+/// nvcc compiles each planned kernel for matching CUDA targets.
+fn compile_cuda(tag: &str, keep: impl Fn(&str) -> bool) {
     if !toolkit("cuda") {
         return;
     }
@@ -186,11 +199,11 @@ fn cuda_kernels_compile() {
             .any(|l| l.trim() == format!("compute_{version}"))
     };
     for platform in platforms(Backend::Cuda) {
-        if !known(platform.arch.trim_start_matches("sm_")) {
+        if keep(&platform.arch) && !known(platform.arch.trim_start_matches("sm_")) {
             println!("cuda {}: nvcc does not list it, skipped", platform.arch);
         }
     }
-    compile_all(Backend::Cuda, ("cu", true), |file, target| {
+    compile_all(Backend::Cuda, (tag, "cu", true), keep, |file, target| {
         let version = target.trim_start_matches("sm_");
         if !known(version) {
             return words("true");
@@ -207,20 +220,41 @@ fn cuda_kernels_compile() {
     });
 }
 
+fn sm_num(arch: &str) -> u32 {
+    arch.trim_start_matches("sm_").parse().unwrap_or(0)
+}
+
+/// nvcc compiles pre-Hopper CUDA targets.
+#[test]
+fn cuda_sm8_kernels_compile() {
+    compile_cuda("cu-sm8", |a| sm_num(a) < 90);
+}
+
+/// nvcc compiles Hopper and Blackwell CUDA targets.
+#[test]
+fn cuda_sm9_kernels_compile() {
+    compile_cuda("cu-sm9", |a| sm_num(a) >= 90);
+}
+
 /// clang compiles each planned kernel as hiprtc would.
 #[test]
 fn rocm_kernels_compile() {
     if !toolkit("rocm") {
         return;
     }
-    compile_all(Backend::Rocm, ("hip", true), |file, target| {
-        let mut args = words(
-            "clang++ -x hip -std=c++17 --cuda-device-only -nogpulib -nogpuinc -D__HIPCC_RTC__ \
-             -include __clang_hip_runtime_wrapper.h -include hiprtc.h -O3 -S -o /dev/null",
-        );
-        args.extend([format!("--offload-arch={target}"), file.into()]);
-        args
-    });
+    compile_all(
+        Backend::Rocm,
+        ("hip", "hip", true),
+        |_| true,
+        |file, target| {
+            let mut args = words(
+                "clang++ -x hip -std=c++17 --cuda-device-only -nogpulib -nogpuinc -D__HIPCC_RTC__ \
+                 -include __clang_hip_runtime_wrapper.h -include hiprtc.h -O3 -S -o /dev/null",
+            );
+            args.extend([format!("--offload-arch={target}"), file.into()]);
+            args
+        },
+    );
 }
 
 /// The Metal compiler builds each planned kernel.
@@ -229,11 +263,16 @@ fn metal_kernels_compile() {
     if !toolkit("metal") {
         return;
     }
-    compile_all(Backend::Metal, ("metal", false), |file, _| {
-        let mut args = words("xcrun -sdk macosx metal -c -o /dev/null");
-        args.push(file.into());
-        args
-    });
+    compile_all(
+        Backend::Metal,
+        ("metal", "metal", false),
+        |_| true,
+        |file, _| {
+            let mut args = words("xcrun -sdk macosx metal -c -o /dev/null");
+            args.push(file.into());
+            args
+        },
+    );
 }
 
 #[test]

@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
+
 use crate::Limits;
-use crate::platform::{Asked, LowerPlatform, Platform, TABLE, row_for, rows};
+use crate::platform::{Asked, LowerPlatform, Platform, TABLE, backend_of, row_for, rows};
 
 #[test]
 fn files_are_rows() {
@@ -72,4 +74,70 @@ fn lower_drops_runtime() {
     let raw = serde_json::to_string(&host).unwrap();
     let decoded: LowerPlatform = serde_json::from_str(&raw).unwrap();
     assert_eq!(decoded, host.lower());
+}
+
+#[test]
+fn presets_cover_targets() {
+    for row in rows() {
+        let backend = backend_of(&row);
+        for target in &row.check {
+            let p =
+                Platform::preset(backend, target).unwrap_or_else(|| panic!("{backend} {target}"));
+            assert_eq!(
+                (p.backend.as_str(), p.arch.as_str()),
+                (backend, target.as_str())
+            );
+            assert_eq!(p.row.as_ref(), Some(&row));
+            assert!(p.units > 0 && p.bandwidth > 0.0, "{backend} {target}");
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for p in Platform::presets() {
+        assert!(seen.insert((p.backend, p.arch)));
+    }
+    let gb10 = Platform::preset("cuda", "sm_121").unwrap();
+    assert_eq!(
+        (gb10.name.as_str(), gb10.limits.group_bytes),
+        ("NVIDIA GB10", 48 * 1024)
+    );
+    assert_eq!(gb10.limits.dynamic_group_bytes, 99 * 1024);
+    assert!(gb10.limits.pdl && gb10.integrated && gb10.mxfp8_tile().is_some());
+    assert_eq!(
+        Platform::preset("cuda", "sm_90")
+            .unwrap()
+            .limits
+            .dynamic_group_bytes,
+        227 * 1024
+    );
+    assert_eq!(
+        Platform::preset("cuda", "sm_80")
+            .unwrap()
+            .limits
+            .dynamic_group_bytes,
+        163 * 1024
+    );
+    let strix = Platform::preset("rocm", "gfx1151").unwrap();
+    assert_eq!(
+        (strix.name.as_str(), strix.limits.lanes, strix.units),
+        ("Radeon 8060S", 32, 40)
+    );
+    assert_eq!(strix.limits.group_bytes, 64 * 1024);
+    let mi300x = Platform::preset("rocm", "gfx942").unwrap();
+    assert_eq!(
+        (mi300x.limits.lanes, mi300x.limits.group_bytes),
+        (64, 64 * 1024)
+    );
+    assert!(!mi300x.tabled() && Platform::preset("cuda", "sm_unknown").is_none());
+    assert!(
+        Platform::preset("metal", "applegpu_g15s")
+            .unwrap()
+            .limits
+            .msl_bfloat
+    );
+    assert!(
+        Platform::preset("intel", "0xe223")
+            .unwrap()
+            .bf16_tile()
+            .is_some()
+    );
 }
