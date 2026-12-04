@@ -59,7 +59,7 @@ Join us on discord (https://discord.gg/8EAvYPV2rE) to discuss larger features to
 
 ## Supported Models
 
-Each recipe pins a supported Hugging Face weight set. Run it with `tessera --recipe <recipe>`.
+Run recipes with `tessera --recipe <recipe>`. Recipes include a pinned set of huggingface weights that are tested and approved by Kindling.
 
 | Recipe | Weights | About |
 | --- | --- | --- |
