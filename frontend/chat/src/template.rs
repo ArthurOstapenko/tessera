@@ -1,5 +1,6 @@
 //! The model's chat template, from `tokenizer_config.json`.
 
+use crate::marks::Marks;
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{Kwargs, Serde};
 use minijinja::{Environment, ErrorKind, Value};
@@ -166,6 +167,7 @@ struct TokenizerConfig {
     chat_template: Option<String>,
     bos_token: Option<SpecialToken>,
     eos_token: Option<SpecialToken>,
+    tokenizer_class: Option<String>,
 }
 
 /// The time `strftime_now` reads. Tests and replays supply their own.
@@ -548,6 +550,8 @@ pub struct Template {
     closes_open_think: bool,
     has_effort_header: bool,
     effort: crate::EffortStyle,
+    pub(crate) keeps_data: bool,
+    pub(crate) marks: Option<Marks>,
 }
 
 impl Template {
@@ -598,6 +602,8 @@ impl Template {
             closes_open_think,
             has_effort_header,
             effort,
+            keeps_data: false,
+            marks: None,
         };
         let probe = [Message::text("user", "hello")];
         if let Ok(rendered) = tmpl.render(&probe, true) {
@@ -648,8 +654,9 @@ impl Template {
         };
         let bos = config.bos_token.map(SpecialToken::text);
         let eos = config.eos_token.map(SpecialToken::text);
+        let keeps = crate::marks::keeps_data(config.tokenizer_class.as_deref());
         Ok(match source {
-            Some(source) => Some(Self::new(source)?.with_tokens(bos, eos)),
+            Some(source) => Some(Self::new(source)?.with_tokens(bos, eos).keeping(keeps)),
             None => None,
         })
     }
@@ -691,6 +698,13 @@ impl Template {
         messages: &[Message],
         options: &RenderOptions<'_>,
     ) -> Result<String, minijinja::Error> {
+        let marked = self.marks.as_ref().map(|m| m.apply(messages, options));
+        let messages = marked.as_ref().map_or(messages, |m| m.0.as_slice());
+        let tools = marked.as_ref().map_or(options.tools, |m| &m.1);
+        let options = &RenderOptions {
+            tools,
+            ..options.clone()
+        };
         let messages = self.prepared(messages, options.tools)?;
         match self.render_raw(&messages, options) {
             Err(e) if e.kind() == minijinja::ErrorKind::InvalidOperation => {

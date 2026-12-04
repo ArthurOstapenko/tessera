@@ -11,7 +11,9 @@ use crate::vision::tower::VisionTower;
 use crate::{Error, Spool, Stops};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
-use tessera_chat::{Message, MessagePart, RenderOptions, ResponseParser, Template};
+use tessera_chat::{
+    EDGE_MARK, Message, MessagePart, PLAIN_MARK, RenderOptions, ResponseParser, Template,
+};
 use tessera_engine::{Event, Read, Reason, Request, Stacked, VisualPrompt};
 use tessera_tokenize::hf::Hf;
 
@@ -40,6 +42,18 @@ pub enum Steer {
     Guided(Option<Arc<dyn Guides>>),
     /// None: the named serving mode cannot apply guides.
     Unguided(&'static str),
+}
+
+impl Generate {
+    /// Marks prompt data for models whose encoders keep data apart.
+    pub fn keep_data(&mut self) -> Result<(), Error> {
+        let Some(template) = self.template.as_mut().filter(|t| t.keeps_data()) else {
+            return Ok(());
+        };
+        self.tokenizer.read_marks(PLAIN_MARK, EDGE_MARK)?;
+        template.mark_data(self.tokenizer.added());
+        Ok(())
+    }
 }
 
 impl Tokens for Generate {
