@@ -220,8 +220,8 @@ pub(crate) fn split_red_draft(
 }
 
 const SRC: &str = include_str!("mxfp8_prefill.cu");
-const SMEM_256: usize = 81_920;
-const SMEM_128: usize = 37_888;
+const SMEM_256: usize = 81_952;
+const SMEM_128: usize = 37_904;
 const MIN_ROWS_256: usize = 256;
 const MIN_ROWS_128: usize = 128;
 const MIN_GROUPS_256: usize = 48;
@@ -242,11 +242,11 @@ tessera_device::device_module!(
 );
 
 fn pre_len(m: usize, k: usize) -> usize {
-    (m * k / 128) * 33
+    m.div_ceil(128) * k * 33
 }
 
-fn prep_blocks(m: usize, k: usize) -> usize {
-    (m * (k / 32)).div_ceil(128)
+fn prep_grid(m: usize, k: usize) -> (usize, usize) {
+    (k / 128, m.div_ceil(128) * 4)
 }
 
 pub(crate) fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
@@ -269,12 +269,14 @@ pub(crate) fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()
     let nblk = k / 32;
     let row_bytes = nblk.checked_mul(33)?;
     n.checked_mul(row_bytes)?;
-    let x_elems = m.checked_mul(k)?;
+    let mb128 = m.div_ceil(128);
+    let m_pad = mb128.checked_mul(128)?;
+    let x_elems = m_pad.checked_mul(k)?;
     x_elems.checked_mul(4)?;
     (x_elems / 128).checked_mul(33)?.checked_mul(4)?;
     let out_elems = m.checked_mul(n)?;
     out_elems.checked_mul(ks)?.checked_mul(4)?;
-    u32::try_from(m.checked_mul(nblk)?.div_ceil(128)).ok()?;
+    u32::try_from(mb128.checked_mul(4)?).ok()?;
     u32::try_from(n.div_ceil(128).checked_mul(ks)?).ok()?;
     u32::try_from((out_elems / 4).div_ceil(256)).ok()?;
     Some(())
@@ -290,7 +292,7 @@ pub(crate) fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()
     emits = f32_only,
     needs = Needs {
         mxfp8_tile: true,
-        ..needs(Backend::Cuda, 0, 256)
+        ..needs(Backend::Cuda, 128, 256)
     },
     order = Order::PerConfig,
     source = mxfp8_prefill_source_with(
@@ -298,7 +300,7 @@ pub(crate) fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()
         io_defs(None, self.x_bf16, false, false),
     ),
     launches = prep_launches,
-    shape = Shape::grid((prep_blocks(self.m, self.k), 1), 256),
+    shape = Shape::grid(prep_grid(self.m, self.k), 256),
     load = prep_load,
     load_key = load_key((self.m, self.k, self.x_bf16)),
     shared,
@@ -326,7 +328,8 @@ fn prep_launches(p: &CudaMxfp8Prep, step: &Step) -> Vec<Launch> {
 }
 
 fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
-    let groups = prep_blocks(p.m, p.k);
+    let (gx, gy) = prep_grid(p.m, p.k);
+    let groups = gx * gy;
     let x_elem = if p.x_bf16 { 2 } else { 4 };
     // Evict-first X loads keep quantized xq/xs L2-resident.
     let mut load = Load {
@@ -429,9 +432,9 @@ fn mm_launches(k: &CudaMxfp8Mm, step: &Step) -> Vec<Launch> {
 
 fn mm_load(k: &CudaMxfp8Mm, _: usize) -> Option<Load> {
     let (bm, group, shared, tile_bytes) = if k.big {
-        (256, 512, 0.0, 25_344.0)
+        (256, 512, 4.0, 10_240.0)
     } else {
-        (128, 256, 12.0, 16_896.0)
+        (128, 256, 0.0, 10_240.0)
     };
     let groups = k.n.div_ceil(128) * k.ks * k.m.div_ceil(bm);
     let y_elem = if k.ks > 1 {
@@ -441,15 +444,17 @@ fn mm_load(k: &CudaMxfp8Mm, _: usize) -> Option<Load> {
     } else {
         4
     };
-    let w_mult = if !k.big && k.ks == 1 && k.m >= MIN_ROWS_256 && k.n >= 256 {
-        2
-    } else {
-        1
-    };
     let mut reads = vec![
-        (w_mult * k.form.bytes(k.n * k.k)) as f64,
+        k.form.bytes(k.n * k.k) as f64,
         (4 * pre_len(k.m, k.k)) as f64,
     ];
+    // Model sw=8 weight-group re-reads across M-tile waves.
+    let m_tiles = k.m.div_ceil(bm);
+    if k.ks == 1 && m_tiles > 1 {
+        let n_groups = k.n.div_ceil(1024);
+        let w_grp = k.form.bytes(k.n.min(1024) * k.k) as f64;
+        reads.resize(reads.len() + n_groups * (m_tiles / 2), w_grp);
+    }
     if k.ks == 1 {
         push_epi_reads(&mut reads, k.mode, k.o_bf16, k.m, k.n);
     }

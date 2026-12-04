@@ -5,15 +5,20 @@ use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
+use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Act, Composite, DType, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Region, Row, Stage,
     TensorType,
 };
+use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{
     Compute, Device, Limits, Pins, Platform, Recipe, Scoped, Settings, Shape, Site, explain, lower,
 };
+use tessera_run::open;
+use tessera_run_device::testing::runs;
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{EntryKind, Linear, Model, Port, Role};
 
 fn cuda_platform(arch: &str, name: &str, dyn_smem: usize) -> Platform {
@@ -172,6 +177,7 @@ fn mxfp8_256x128_gb10() {
         (1536, 8192, 2048),
         (2048, 8192, 8192),
         (1536, 8192, 8192),
+        (2048, 8192, 32768),
     ];
 
     for (act, dtype, add_opts) in [
@@ -187,9 +193,14 @@ fn mxfp8_256x128_gb10() {
                 let g = mm_graph(n, k, with_add, dtype);
                 let plan = lower(&g, 0, &[(Rows, m)], &dev).expect("lower 256x128");
                 let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                let expected = if k >= 32768 {
+                    "cuda_mm_mxfp8_256x128"
+                } else {
+                    "cuda_mm_mxfp8_128"
+                };
                 assert_eq!(
                     names,
-                    vec!["cuda_mm_mxfp8_prep", "cuda_mm_mxfp8_256x128"],
+                    vec!["cuda_mm_mxfp8_prep", expected],
                     "m={m} n={n} k={k} act={} add={with_add}: {}",
                     act.name(),
                     explain(&g, 0, &[(Rows, m)], &dev).unwrap().format(10)
@@ -267,10 +278,7 @@ fn mxfp8_qkv_shared_prep() {
         let plan = lower(&g, 0, &[(Rows, m)], &dev).expect("lower qkv");
         let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
         let preps = names.iter().filter(|&&n| n == "cuda_mm_mxfp8_prep").count();
-        let q256 = names
-            .iter()
-            .filter(|&&n| n == "cuda_mm_mxfp8_256x128")
-            .count();
+        let q128 = names.iter().filter(|&&n| n == "cuda_mm_mxfp8_128").count();
         let kv128 = names
             .iter()
             .filter(|&&n| n == "cuda_mm_mxfp8_128_sk")
@@ -280,7 +288,7 @@ fn mxfp8_qkv_shared_prep() {
             .filter(|&&n| n == "cuda_mm_mxfp8_reduce")
             .count();
         assert_eq!(
-            (preps, q256, kv128, reds),
+            (preps, q128, kv128, reds),
             (1, 1, 2, 2),
             "m={m} unexpected QKV plan: {names:?}"
         );
@@ -472,9 +480,10 @@ fn mxfp8_bf16_declines_fusion() {
             .on(plat.clone())
             .pinned(pins_mx8(F32_FORM, out))
             .with_compute(Compute::Bf16);
-        for &(m, n, k, _, mm_tail, fused_steps) in &cases {
+        for &(m, n, k, rule, mm_tail, fused_steps) in &cases {
             for g in [mm_graph(n, k, true, DType::F32), sigmoid_mul_graph(n, k)] {
-                let plan = lower(&g, 0, &[(Rows, m)], &dev).expect("f32 intermediates fuse");
+                let plan = lower(&g, 0, &[(Rows, m)], &dev.clone().favoring(rule))
+                    .expect("f32 intermediates fuse");
                 let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
                 assert_eq!(
                     names.len(),
@@ -485,5 +494,98 @@ fn mxfp8_bf16_declines_fusion() {
                 assert!(plan.steps[fused_steps - 1].kernel.emits(out));
             }
         }
+    }
+}
+
+fn run_prefill_case(c: (bool, bool, usize, usize, usize, &str, &str)) {
+    let (bf16, add, m, n, k, rule, tail) = c;
+    let Some(s) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    if Device::guess(&s).platform.mxfp8_tile().is_none() {
+        return;
+    }
+    let (mx8, act) = (
+        named("mxfp8").unwrap(),
+        if bf16 { BF16_FORM } else { F32_FORM },
+    );
+    let g = mm_graph(
+        n as u64,
+        k as u64,
+        add,
+        if bf16 { DType::Bf16 } else { DType::F32 },
+    );
+    let dev = Device::guess(&s)
+        .pinned(pins_mx8(act, act))
+        .with_compute(Compute::Bf16)
+        .favoring(rule);
+    let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower");
+    assert_eq!(plan.steps[0].kernel.name(), "cuda_mm_mxfp8_prep");
+    assert_eq!(plan.steps.last().unwrap().kernel.name(), tail);
+    let mut rng = Noise(0x5EED_0000 + (m as u64) * 31 + (n as u64) * 7 + k as u64);
+    let w_t = Tensor::f32(
+        vec![n, k],
+        mx8.roundtrip(&(0..n * k).map(|_| rng.draw() * 0.25).collect::<Vec<_>>()),
+    );
+    let x_raw: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.5).collect();
+    let r_raw: Vec<f32> = (0..m * n).map(|_| rng.draw() * 0.5).collect();
+    let ref_g = mm_graph(n as u64, k as u64, add, DType::F32);
+    let mut ref_in = vec![Tensor::f32(vec![m, k], act.roundtrip(&x_raw))];
+    if add {
+        ref_in.push(Tensor::f32(vec![m, n], act.roundtrip(&r_raw)));
+    }
+    let want = run(&ref_g, std::slice::from_ref(&w_t), 0, &ref_in)
+        .expect("interp")
+        .remove(0)
+        .view()
+        .to_f32()
+        .unwrap();
+    let pack = |sh: Vec<usize>, v: &[f32]| {
+        if bf16 {
+            Tensor::from_bytes(sh, DType::Bf16, &BF16_FORM.pack(v))
+        } else {
+            Tensor::f32(sh, act.roundtrip(v))
+        }
+    };
+    let (x_in, r_in) = (pack(vec![m, k], &x_raw), pack(vec![m, n], &r_raw));
+    let mut rt = open(plan, &s).expect("open");
+    rt.load(0, w_t.view()).expect("load w");
+    let got = if add {
+        rt.run(&[x_in.view(), r_in.view()])
+    } else {
+        rt.run(&[x_in.view()])
+    }
+    .expect("run")
+    .remove(0)
+    .view()
+    .to_f32()
+    .unwrap();
+    assert!(got.iter().all(|v| v.is_finite()));
+    let (cos, diff) = (cosine_f32(&want, &got), max_abs_diff(&want, &got));
+    assert!(
+        cos > 0.998 && diff < 2.0,
+        "{c:?}: cos={cos:.6} diff={diff:e}"
+    );
+}
+
+#[test]
+fn mxfp8_prefill_cuda_parity() {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    const K128: &str = "cuda_mm_mxfp8_128";
+    const K256: &str = "cuda_mm_mxfp8_256x128";
+    const KRED: &str = "cuda_mm_mxfp8_reduce";
+    // Cover 128, split-K, and 256x128 with odd dimensions.
+    for c in [
+        (false, false, 128, 128, 256, K128, K128),
+        (true, false, 130, 144, 512, K128, K128),
+        (false, true, 256, 256, 512, K128, K128),
+        (true, false, 512, 256, 1024, K128, KRED),
+        (false, false, 2048, 768, 512, K256, K256),
+        (true, false, 1664, 1024, 512, K256, K256),
+        (false, true, 1664, 1040, 512, K256, K256),
+    ] {
+        run_prefill_case(c);
     }
 }
