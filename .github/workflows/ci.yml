@@ -30,87 +30,74 @@ env:
 
 jobs:
   changes:
-    # Whether anything changed outside Markdown, lint code, maps and lint.toml.
-    # The build jobs skip when nothing did, and when a merge group holds
-    # the tree its pull request already passed.
+    # Computes change-aware crate scopes, job triggers, and merge-queue reuse.
+    # Job ID stays `changes` so ci-gate.sh continues matching existing runs.
     if: github.event.pull_request.draft != true
-    # The org's build-pool runners for this org's branches (small tier: a git diff).
-    # A fork's code runs on a hosted runner instead.
+    # The org's build-pool runners for this org's branches (small tier: git diff
+    # and cargo metadata). A fork's code runs on a hosted runner instead.
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","sm"]') || 'ubuntu-slim' }}
     permissions:
       contents: read
       checks: read
       pull-requests: read
     outputs:
+      scope: ${{ steps.plan.outputs.scope }}
+      ci_full: ${{ steps.plan.outputs.ci_full }}
       build: ${{ steps.reuse.outputs.build }}
       reuse: ${{ steps.reuse.outputs.reuse }}
+      has_rs: ${{ steps.plan.outputs.has_rs }}
+      has_code: ${{ steps.plan.outputs.has_code }}
+      similarity: ${{ steps.plan.outputs.similarity }}
+      has_manifest: ${{ steps.plan.outputs.has_manifest }}
+      has_install: ${{ steps.plan.outputs.has_install }}
+      has_publish: ${{ steps.plan.outputs.has_publish }}
+      clippy_crates: ${{ steps.plan.outputs.clippy_crates }}
+      test_crates: ${{ steps.plan.outputs.test_crates }}
+      test_filter: ${{ steps.plan.outputs.test_filter }}
+      features: ${{ steps.plan.outputs.features }}
+      features_legs: ${{ steps.plan.outputs.features_legs }}
+      grammar_test: ${{ steps.plan.outputs.grammar_test }}
+      platforms: ${{ steps.plan.outputs.platforms }}
+      platforms_cuda: ${{ steps.plan.outputs.platforms_cuda }}
+      platforms_rocm: ${{ steps.plan.outputs.platforms_rocm }}
+      platforms_filter: ${{ steps.plan.outputs.platforms_filter }}
+      arm64: ${{ steps.plan.outputs.arm64 }}
+      arm64_crates: ${{ steps.plan.outputs.arm64_crates }}
+      arm64_filter: ${{ steps.plan.outputs.arm64_filter }}
       macos: ${{ steps.reuse.outputs.macos }}
-      similarity: ${{ steps.paths.outputs.similarity }}
+      macos_crates: ${{ steps.plan.outputs.macos_crates }}
+      macos_features: ${{ steps.plan.outputs.macos_features }}
+      macos_kernels: ${{ steps.plan.outputs.macos_kernels }}
+      queue_features: ${{ steps.plan.outputs.queue_features }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      # A push with no earlier commit to compare builds everything.
-      - id: paths
+      # ci-plan.sh reads workspace dependencies through cargo metadata.
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - id: plan
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
-        run: |
-          build=true
-          similarity=true
-          if git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            git diff --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/changed"
-            build=$(tools/scripts/build-needed.sh < "$RUNNER_TEMP/changed")
-            ext_re=$(awk '
-              /^[[:space:]]*extensions[[:space:]]*=/ { in_ext = 1 }
-              in_ext {
-                sub(/#.*$/, "")
-                buf = buf $0
-                if (index($0, "]") > 0) {
-                  sub(/^[^[]*\[/, "", buf)
-                  sub(/\].*$/, "", buf)
-                  gsub(/"|[[:space:]]/, "", buf)
-                  gsub(/,+/, "|", buf)
-                  sub(/^\|/, "", buf)
-                  sub(/\|$/, "", buf)
-                  print buf
-                  exit
-                }
-              }
-            ' lint.toml)
-            allow_path=$(awk '
-              /^[[:space:]]*similar_allow[[:space:]]*=/ {
-                sub(/#.*$/, "")
-                sub(/^[^=]*=[[:space:]]*"/, "")
-                sub(/"[[:space:]]*$/, "")
-                print
-                exit
-              }
-            ' lint.toml)
-            if [ -z "$ext_re" ] ||
-              grep -qxF "lint.toml" "$RUNNER_TEMP/changed" ||
-              { [ -n "$allow_path" ] && grep -qxF "$allow_path" "$RUNNER_TEMP/changed"; } ||
-              grep -qE "\.($ext_re)$" "$RUNNER_TEMP/changed"; then
-              similarity=true
-            else
-              similarity=false
-            fi
-          fi
-          printf 'build=%s\nsimilarity=%s\n' "$build" "$similarity" | tee -a "$GITHUB_OUTPUT"
+          EVENT: ${{ github.event_name }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: tools/scripts/ci-plan.sh | tee -a "$GITHUB_OUTPUT"
       # A push to main runs the full macOS job when its merge group did
       # not, so a reused landing still gets those tests.
       - id: reuse
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_REF: ${{ github.event.merge_group.head_ref }}
-          BUILD: ${{ steps.paths.outputs.build }}
+          BUILD: ${{ steps.plan.outputs.build }}
+          PLAN_MACOS: ${{ steps.plan.outputs.macos }}
         run: |
           reuse=false
-          macos=true
+          macos="$PLAN_MACOS"
           if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
             reuse=$(tools/scripts/queue-reuse.sh)
           fi
           if [ "$GITHUB_EVENT_NAME" = push ]; then
+            macos=true
             if [ "$(tools/scripts/check-passed.sh "$GITHUB_SHA" 'macos / build')" = true ]; then macos=false; fi
           fi
           [ "$reuse" = false ] || BUILD=false
@@ -139,13 +126,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt
-      - run: cargo fmt --all --check
+      - if: needs.changes.outputs.has_rs == 'true'
+        run: cargo fmt --all --check
       # Unused dependencies. It does not read dev-dependencies.
-      - uses: taiki-e/install-action@v2
+      - if: needs.changes.outputs.has_rs == 'true' || needs.changes.outputs.has_manifest == 'true'
+        uses: taiki-e/install-action@v2
         with:
           tool: cargo-machete@0.9.2
-      - run: cargo machete
-      - run: tools/scripts/install-test.sh
+      - if: needs.changes.outputs.has_rs == 'true' || needs.changes.outputs.has_manifest == 'true'
+        run: cargo machete
+      - if: needs.changes.outputs.has_install == 'true'
+        run: tools/scripts/install-test.sh
       - id: stickler
         uses: kindlingai/tessera-stickler@v0.4.23
         with:
@@ -195,10 +186,19 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo clippy --workspace --all-targets --all-features
+      - env:
+          CLIPPY_CRATES: ${{ needs.changes.outputs.clippy_crates || '--workspace' }}
+        run: |
+          read -r -a crate_args <<< "$CLIPPY_CRATES"
+          cargo clippy "${crate_args[@]}" --all-targets --all-features
       # Profiles and test groups live in .config/nextest.toml.
       # The platforms job covers *_kernels_compile across nvcc and clang.
-      - run: cargo nextest run --workspace --all-features --profile ci -E 'not test(/_kernels_compile$/)'
+      - env:
+          TEST_CRATES: ${{ needs.changes.outputs.test_crates || '--workspace' }}
+          TEST_FILTER: ${{ needs.changes.outputs.test_filter || 'not test(/_kernels_compile$/)' }}
+        run: |
+          read -r -a crate_args <<< "$TEST_CRATES"
+          cargo nextest run "${crate_args[@]}" --all-features --profile ci -E "$TEST_FILTER"
       # ci-gate.yml renders failed and slow tests into the PR comment.
       - if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
         run: >
@@ -222,10 +222,7 @@ jobs:
 
   queue:
     # The light set for a merge group: host code with no GPU backend and
-    # with each one alone, in one target directory, then the smoke test.
-    # A merge group runs this job in place of linux, features, grammar,
-    # arm64 and platforms. The pull request ran those jobs, and the push
-    # to main runs them again.
+    # with each one alone when needed, in one target directory, then the smoke test.
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name == 'merge_group'
     # The org's build-pool runners for this org's branches (medium tier: peaks at
@@ -256,8 +253,10 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       - run: cargo clippy --workspace --all-targets
-      - run: cargo clippy --workspace --all-targets --features cuda
-      - run: cargo clippy --workspace --all-targets --features rocm
+      - if: needs.changes.outputs.queue_features == 'true'
+        run: |
+          cargo clippy --workspace --all-targets --features cuda
+          cargo clippy --workspace --all-targets --features rocm
       - run: cargo nextest run -p tessera-engine --test engine_test --profile ci -E "$SMOKE"
       - if: failure()
         uses: ./.github/actions/cancel-on-failure
@@ -265,17 +264,17 @@ jobs:
   features:
     # Builds with no GPU backend and with each one alone, so
     # code that only some backends use fails as dead code.
-    name: features (${{ matrix.features || 'none' }})
+    name: features (${{ matrix.features }})
     needs: changes
-    if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
-    # The org's build-pool runners for this org's branches: the cuda and rocm legs
-    # peak at ~3.5 GiB (large tier), none at ~1.8 GiB (medium tier). A fork's code runs
-    # on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON(matrix.features == '' && '["cpu","x64","md"]' || '["cpu","x64","lg"]') || 'ubuntu-latest' }}
+    if: needs.changes.outputs.build == 'true' && needs.changes.outputs.features == 'true' && github.event_name != 'merge_group'
+    # The org's build-pool runners for this org's branches: cuda, rocm, and combined
+    # main legs peak at ~3.5 GiB (large tier), none at ~1.8 GiB (medium tier).
+    # A fork's code runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON(matrix.features == 'none' && '["cpu","x64","md"]' || '["cpu","x64","lg"]') || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
-        features: ['', cuda, rocm]
+        features: ${{ fromJSON(github.event_name == 'push' && '["all"]' || (needs.changes.outputs.features == 'true' && needs.changes.outputs.features_legs || '["none"]')) }}
     env:
       # The pod gets at least 4 CPUs, but nproc shows the host's cores.
       CARGO_BUILD_JOBS: 4
@@ -291,31 +290,54 @@ jobs:
         uses: ./.github/actions/rust-cache
         with:
           mode: restore
-          # The cuda and rocm legs also build the lint crates and their tests.
-          slot: features-${{ matrix.features || 'none' }}-x64
+          slot: features-x64
           setup-linker: 'true'
-      - run: cargo clippy --workspace --all-targets --features "${{ matrix.features }}"
-      # The merged crates.io crates must build with each backend too.
-      - run: cargo run -q -p tessera-publish
-      - run: cargo clippy --manifest-path target/publish/Cargo.toml --workspace --features "${{ matrix.features }}"
-      - if: matrix.features == ''
-        run: cargo package --manifest-path target/publish/Cargo.toml --workspace --allow-dirty --no-verify
-      # Binary builds keep git-dep crates and the tern feature.
-      - if: matrix.features == ''
-        run: cargo run -q -p tessera-publish -- --with-git
-      - if: matrix.features == ''
-        run: cargo clippy --manifest-path target/publish/Cargo.toml -p tessera-cli --features tern
-      # One binary holds every crate, so unused `pub` items fail.
-      # Linux without a backend has no GPU, so skip it there.
-      - if: matrix.features != ''
-        run: cargo run -q -p tessera-publish -- --lint
-      - if: matrix.features != ''
-        run: cargo check --manifest-path target/publish-lint/Cargo.toml --workspace --tests --features "${{ matrix.features }}"
+      # On push to main, run all three feature passes in one target directory
+      # and warm the unified features-x64 cache once.
+      - if: matrix.features == 'all'
+        run: |
+          cargo clippy --workspace --all-targets
+          cargo run -q -p tessera-publish
+          cargo clippy --manifest-path target/publish/Cargo.toml --workspace
+          cargo package --manifest-path target/publish/Cargo.toml --workspace --allow-dirty --no-verify
+          cargo run -q -p tessera-publish -- --with-git
+          cargo clippy --manifest-path target/publish/Cargo.toml -p tessera-cli --features tern
+          cargo clippy --workspace --all-targets --features cuda
+          cargo run -q -p tessera-publish
+          cargo clippy --manifest-path target/publish/Cargo.toml --workspace --features cuda
+          cargo run -q -p tessera-publish -- --lint
+          cargo check --manifest-path target/publish-lint/Cargo.toml --workspace --tests --features cuda
+          cargo clippy --workspace --all-targets --features rocm
+          cargo clippy --manifest-path target/publish/Cargo.toml --workspace --features rocm
+          cargo check --manifest-path target/publish-lint/Cargo.toml --workspace --tests --features rocm
+      - if: matrix.features != 'all'
+        env:
+          MATRIX_FEAT: ${{ matrix.features }}
+        run: |
+          feat=""
+          [ "$MATRIX_FEAT" = none ] || feat="$MATRIX_FEAT"
+          cargo clippy --workspace --all-targets --features "$feat"
+          cargo run -q -p tessera-publish
+          cargo clippy --manifest-path target/publish/Cargo.toml --workspace --features "$feat"
+      - if: matrix.features == 'none'
+        run: |
+          cargo package --manifest-path target/publish/Cargo.toml --workspace --allow-dirty --no-verify
+          cargo run -q -p tessera-publish -- --with-git
+          cargo clippy --manifest-path target/publish/Cargo.toml -p tessera-cli --features tern
+      # On pull requests, run publish-lint once (combined cuda,rocm when both legs run).
+      - if: >
+          matrix.features == 'cuda' ||
+          (matrix.features == 'rocm' && !contains(fromJSON(needs.changes.outputs.features_legs || '[]'), 'cuda'))
+        env:
+          LINT_FEAT: ${{ matrix.features == 'cuda' && contains(fromJSON(needs.changes.outputs.features_legs || '[]'), 'rocm') && 'cuda,rocm' || matrix.features }}
+        run: |
+          cargo run -q -p tessera-publish -- --lint
+          cargo check --manifest-path target/publish-lint/Cargo.toml --workspace --tests --features "$LINT_FEAT"
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/rust-cache
         with:
           mode: save
-          slot: features-${{ matrix.features || 'none' }}-x64
+          slot: features-x64
           save-if: 'true'
           cache-key: ${{ steps.rust-cache.outputs.cache-key }}
           cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
@@ -324,7 +346,7 @@ jobs:
   grammar:
     # The llguidance guide, behind its off-by-default feature.
     needs: changes
-    if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
+    if: needs.changes.outputs.build == 'true' && needs.changes.outputs.grammar_test == 'true' && github.event_name != 'merge_group'
     # The org's build-pool runners for this org's branches (medium tier: peaks at
     # ~1.4 GiB). A fork's code runs on a hosted runner instead.
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","md"]') || 'ubuntu-latest' }}
@@ -361,9 +383,9 @@ jobs:
           lock-match: ${{ steps.rust-cache.outputs.lock-match }}
 
   macos:
-    # Light on pull requests. The merge queue skips it, because macOS
-    # runners are scarce. A push to main runs the full job when its merge
-    # group did not.
+    # Scoped light checks on pull requests. The merge queue skips it, because
+    # macOS runners are scarce. A push to main runs the full job when its
+    # merge group did not.
     needs: changes
     if: >
       github.event_name != 'merge_group' &&
@@ -371,6 +393,11 @@ jobs:
     uses: ./.github/workflows/macos.yml
     with:
       light: ${{ github.event_name == 'pull_request' }}
+      crates: ${{ github.event_name == 'pull_request' && (needs.changes.outputs.macos_crates || '--workspace') || '--workspace' }}
+      features: ${{ github.event_name != 'pull_request' || needs.changes.outputs.macos_features == 'true' }}
+      kernels: ${{ github.event_name != 'pull_request' || needs.changes.outputs.macos_kernels == 'true' }}
+      ci_full: ${{ needs.changes.outputs.ci_full == 'true' }}
+      install_test: ${{ github.event_name != 'pull_request' || needs.changes.outputs.has_install == 'true' }}
 
   arm64:
     # The aarch64 host paths (SIMD, JIT, proxy) that the x86_64 jobs do
@@ -378,7 +405,7 @@ jobs:
     # queue does not wait for a macOS runner. Their build scripts do
     # not compile C, so the job does not need a macOS SDK.
     needs: changes
-    if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
+    if: needs.changes.outputs.build == 'true' && needs.changes.outputs.arm64 == 'true' && github.event_name != 'merge_group'
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -397,7 +424,12 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       # The platforms job covers *_kernels_compile across nvcc and clang.
-      - run: cargo nextest run --workspace --profile ci -E 'not test(/_kernels_compile$/)'
+      - env:
+          ARM64_CRATES: ${{ needs.changes.outputs.arm64_crates || '--workspace' }}
+          ARM64_FILTER: ${{ needs.changes.outputs.arm64_filter || 'not test(/_kernels_compile$/)' }}
+        run: |
+          read -r -a crate_args <<< "$ARM64_CRATES"
+          cargo nextest run "${crate_args[@]}" --profile ci -E "$ARM64_FILTER"
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/rust-cache
         with:
@@ -414,7 +446,9 @@ jobs:
     # so the merge queue skips it.
     needs: changes
     if: github.event_name != 'merge_group' && needs.changes.outputs.similarity == 'true'
-    runs-on: ubuntu-latest
+    # The org's build-pool runners for this org's branches (medium tier: peaks at
+    # ~0.7 GiB and 4 CPUs). A fork's code runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","md"]') || 'ubuntu-latest' }}
     permissions:
       contents: read
       actions: write
@@ -430,10 +464,10 @@ jobs:
           artifact-name: checks-simcheck
 
   platforms:
-    # The platform table and every planned kernel against nvcc,
-    # cuobjdump and clang's amdgcn backend, without a GPU.
+    # The platform table and planned kernels against nvcc, cuobjdump, and
+    # clang's amdgcn backend, scoped to affected toolkits with digest caching.
     needs: changes
-    if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
+    if: needs.changes.outputs.build == 'true' && needs.changes.outputs.platforms == 'true' && github.event_name != 'merge_group'
     # CUDA 13.0 packages target 24.04. Newer glibc breaks nvcc.
     runs-on: ubuntu-24.04
     steps:
@@ -445,34 +479,71 @@ jobs:
           mode: restore
           slot: platforms-x64
           setup-linker: 'true'
-      # The tests call nvcc, cuobjdump, nvdisasm and clang++. The runner image
-      # has clang++. An apt index refresh can take more than 10 minutes when an
+      # Restore CUDA tools only when CUDA kernel crates changed.
+      # An apt index refresh can take more than 10 minutes when an
       # Ubuntu mirror does not reply, so the cache keeps the CUDA tools.
       - id: cuda
+        if: needs.changes.outputs.platforms_cuda == 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/cuda-13.0
           key: cuda-13.0-nvcc-cuobjdump-nvdisasm-${{ runner.os }}-${{ runner.arch }}
       - name: Install nvcc, cuobjdump and nvdisasm
-        if: steps.cuda.outputs.cache-hit != 'true'
+        if: needs.changes.outputs.platforms_cuda == 'true' && steps.cuda.outputs.cache-hit != 'true'
         run: |
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -q
           sudo apt-get install -y -q cuda-nvcc-13-0 cuda-cuobjdump-13-0 cuda-nvdisasm-13-0
           cp -a /usr/local/cuda-13.0 ~/cuda-13.0
-      - if: steps.cuda.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - if: needs.changes.outputs.platforms_cuda == 'true' && steps.cuda.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
         with:
           path: ~/cuda-13.0
           key: cuda-13.0-nvcc-cuobjdump-nvdisasm-${{ runner.os }}-${{ runner.arch }}
-      - run: echo ~/cuda-13.0/bin >> "$GITHUB_PATH"
-      - run: which nvcc cuobjdump nvdisasm clang++
+      - if: needs.changes.outputs.platforms_cuda == 'true'
+        run: echo ~/cuda-13.0/bin >> "$GITHUB_PATH"
+      - if: needs.changes.outputs.platforms_cuda == 'true'
+        run: which nvcc cuobjdump nvdisasm
+      - if: needs.changes.outputs.platforms_rocm == 'true'
+        run: which clang++
+      # Read-only kernel compile digest cache on PRs. Disabled on ci-full.
+      - id: kernel-digests
+        if: needs.changes.outputs.ci_full != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/tessera/kernel-compile-digests.txt
+          key: kernel-compile-digests-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: kernel-compile-digests-${{ runner.os }}-${{ runner.arch }}-
+      - if: needs.changes.outputs.ci_full != 'true'
+        run: |
+          printf 'TESSERA_KERNEL_COMPILE_CACHE=%s/.cache/tessera/kernel-compile-digests.txt\n' "$HOME" >> "$GITHUB_ENV"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+            echo 'TESSERA_KERNEL_COMPILE_CACHE_WRITE=1' >> "$GITHUB_ENV"
+          fi
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
       - run: cargo nextest run -p tessera-linear --test platforms_test --profile ci --no-capture
-      - run: cargo nextest run -p tessera-models-dense --test kernels_test --profile ci --no-capture
+      - env:
+          PLATFORMS_FILTER: ${{ needs.changes.outputs.platforms_filter }}
+        run: |
+          if [ -n "$PLATFORMS_FILTER" ]; then
+            cargo nextest run -p tessera-models-dense --test kernels_test --profile ci --no-capture -E "$PLATFORMS_FILTER"
+          else
+            cargo nextest run -p tessera-models-dense --test kernels_test --profile ci --no-capture
+          fi
+      - id: check-digests
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.kernel-digests.outputs.cache-hit != 'true'
+        run: |
+          if [ -s "$HOME/.cache/tessera/kernel-compile-digests.txt" ]; then
+            echo 'present=true' >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.check-digests.outputs.present == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/tessera/kernel-compile-digests.txt
+          key: kernel-compile-digests-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/rust-cache
         with:

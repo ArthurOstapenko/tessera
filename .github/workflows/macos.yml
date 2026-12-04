@@ -1,15 +1,30 @@
 name: macOS
 
-# The Metal backend. Pull requests run clippy, the platform table and
-# a compile of every planned kernel.
-# Pushes to main and the daily run add the workspace tests. The daily
-# run also keeps main's build cache current for pull requests.
+# The Metal backend. Pull requests run scoped clippy, the platform table, and
+# digest-cached kernel compiles via workflow_call.
+# Pushes to main and the daily run add the workspace tests and keep
+# main's macOS build cache current.
 on:
   workflow_call:
     inputs:
       light:
         type: boolean
         default: false
+      crates:
+        type: string
+        default: '--workspace'
+      features:
+        type: boolean
+        default: true
+      kernels:
+        type: boolean
+        default: true
+      ci_full:
+        type: boolean
+        default: false
+      install_test:
+        type: boolean
+        default: true
   schedule:
     - cron: '0 9 * * *'
   workflow_dispatch:
@@ -38,18 +53,53 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
-      - run: tools/scripts/install-test.sh
-      - run: cargo clippy --workspace --all-targets
+      # Restore kernel compile digests except on daily schedule or ci-full cold runs.
+      - id: kernel-digests
+        if: github.event_name != 'schedule' && !inputs.ci_full && (!inputs.light || inputs.kernels)
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/tessera/kernel-compile-digests.txt
+          key: kernel-compile-digests-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: kernel-compile-digests-${{ runner.os }}-${{ runner.arch }}-
+      - if: github.event_name != 'schedule' && !inputs.ci_full && (!inputs.light || inputs.kernels)
+        run: |
+          printf 'TESSERA_KERNEL_COMPILE_CACHE=%s/.cache/tessera/kernel-compile-digests.txt\n' "$HOME" >> "$GITHUB_ENV"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+            echo 'TESSERA_KERNEL_COMPILE_CACHE_WRITE=1' >> "$GITHUB_ENV"
+          fi
+      - if: ${{ !inputs.light || inputs.install_test }}
+        run: tools/scripts/install-test.sh
+      - env:
+          CRATES: ${{ inputs.crates || '--workspace' }}
+        run: |
+          read -r -a crate_args <<< "$CRATES"
+          cargo clippy "${crate_args[@]}" --all-targets
       # The code of each GPU backend must also build without Linux-only parts.
       # The features job builds each backend alone.
-      - run: cargo clippy --workspace --all-targets --features cuda,rocm
+      - if: ${{ !inputs.light || inputs.features }}
+        env:
+          CRATES: ${{ inputs.crates || '--workspace' }}
+        run: |
+          read -r -a crate_args <<< "$CRATES"
+          cargo clippy "${crate_args[@]}" --all-targets --features cuda,rocm
       - if: ${{ !inputs.light }}
         run: cargo nextest run --workspace --profile ci
       # Workspace nextest already executes platforms_test and kernels_test when !inputs.light.
-      - if: ${{ inputs.light }}
+      - if: ${{ inputs.light && inputs.kernels }}
         run: cargo nextest run -p tessera-linear --test platforms_test --profile ci --no-capture
-      - if: ${{ inputs.light }}
+      - if: ${{ inputs.light && inputs.kernels }}
         run: cargo nextest run -p tessera-models-dense --test kernels_test --profile ci --no-capture
+      - id: check-digests
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.kernel-digests.outputs.cache-hit != 'true'
+        run: |
+          if [ -s "$HOME/.cache/tessera/kernel-compile-digests.txt" ]; then
+            echo 'present=true' >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.check-digests.outputs.present == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/tessera/kernel-compile-digests.txt
+          key: kernel-compile-digests-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
       - if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
         uses: ./.github/actions/rust-cache
         with:
