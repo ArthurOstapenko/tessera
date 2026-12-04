@@ -18,6 +18,15 @@ const INDEX_HEADS: DimName = DimName::named("IndexHeads");
 const INDEX_DIM: DimName = DimName::named("IndexDim");
 const INDEX_ROPE: DimName = DimName::named("IndexRope");
 const INDEX_NOPE: DimName = DimName::named("IndexNope");
+const INDEX_BLOCK_DIM: DimName = DimName::named("IndexBlockDim");
+const INTER: Option<QsaMrope> = Some(QsaMrope {
+    sections: [2, 1, 1],
+    interleaved: true,
+});
+const CONTIG: Option<QsaMrope> = Some(QsaMrope {
+    sections: [2, 1, 1],
+    interleaved: false,
+});
 
 fn qsa_cfg(compress: u32, budget: u32, mrope: Option<QsaMrope>) -> Qsa {
     Qsa {
@@ -28,6 +37,7 @@ fn qsa_cfg(compress: u32, budget: u32, mrope: Option<QsaMrope>) -> Qsa {
         eps: 1e-6,
         ragged: false,
         mrope,
+        block_cache: None,
     }
 }
 
@@ -65,7 +75,45 @@ fn base_dims(seqs: u64, ctx: u64, rows: Option<u64>, rotary: u32) -> Vec<Dim> {
     if let Some(r) = rows {
         dims.push(Dim::bounded(Rows, r));
     }
+    dims.push(Dim::fixed(INDEX_BLOCK_DIM, 8));
     dims
+}
+
+fn qsa_ports(lead: &[DimName], ragged: bool, mrope: bool) -> Vec<Port> {
+    let tok = |tail: &[DimName]| {
+        let d: Vec<tessera_graph::DimExpr> =
+            lead.iter().chain(tail).copied().map(Into::into).collect();
+        Port {
+            role: Role::Tokens,
+            ty: TensorType::new(d, DType::F32),
+        }
+    };
+    let mut ports = vec![
+        tok(&[INDEX_HEADS, INDEX_DIM]),
+        tok(&[INDEX_DIM]),
+        tok(&[Heads, HeadDim]),
+        tok(&[KvHeads, HeadDim]),
+        tok(&[KvHeads, HeadDim]),
+    ];
+    if ragged {
+        ports.push(Port {
+            role: Role::Slots,
+            ty: TensorType::new([Rows], DType::U32),
+        });
+        ports.push(Port {
+            role: Role::Positions,
+            ty: TensorType::new([Rows], DType::U32),
+        });
+    }
+    if mrope {
+        let mut d: Vec<tessera_graph::DimExpr> = lead.iter().copied().map(Into::into).collect();
+        d.push(3u64.into());
+        ports.push(Port {
+            role: Role::Mrope,
+            ty: TensorType::new(d, DType::U32),
+        });
+    }
+    ports
 }
 
 fn whole_graph(seqs: u64, ctx: u64, cfg: Qsa, turn_q: bool) -> Graph {
@@ -74,43 +122,10 @@ fn whole_graph(seqs: u64, ctx: u64, cfg: Qsa, turn_q: bool) -> Graph {
         &[PathSeg::Field("k_norm".into())],
         TensorType::new([INDEX_DIM], DType::F32),
     );
-    let mut ports = vec![
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Seqs, Context, INDEX_HEADS, INDEX_DIM], DType::F32),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Seqs, Context, INDEX_DIM], DType::F32),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Seqs, Context, Heads, HeadDim], DType::F32),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32),
-        },
-    ];
-    if cfg.mrope.is_some() {
-        ports.push(Port {
-            role: Role::Mrope,
-            ty: TensorType::new(vec![Seqs.into(), Context.into(), 3u64.into()], DType::U32),
-        });
-    }
+    let ports = qsa_ports(&[Seqs, Context], false, cfg.mrope.is_some());
     let mut ins = m.entry_many(EntryKind::Forward, &ports).into_iter();
-    let (qi, kr, q, k, v, mr) = (
-        ins.next().unwrap(),
-        ins.next().unwrap(),
-        ins.next().unwrap(),
-        ins.next().unwrap(),
-        ins.next().unwrap(),
-        ins.next(),
-    );
+    let [qi, kr, q, k, v] = [(); 5].map(|_| ins.next().unwrap());
+    let mr = ins.next();
     let qi = if turn_q {
         rotate_q(qi, cfg, mr.as_ref())
     } else {
@@ -121,68 +136,22 @@ fn whole_graph(seqs: u64, ctx: u64, cfg: Qsa, turn_q: bool) -> Graph {
     m.finish([(Role::Logits, &out), (Role::Keys, &picked)])
 }
 
-fn ragged_graph(seqs: u64, ctx: u64, cfg: Qsa) -> Graph {
+fn ragged_graph(seqs: u64, ctx: u64, cfg: Qsa, cached: bool) -> Graph {
     let m = Model::new(base_dims(seqs, ctx, Some(ctx), cfg.rotary));
     let kn = m.weight(
         &[PathSeg::Field("k_norm".into())],
         TensorType::new([INDEX_DIM], DType::F32),
     );
-    let mut ports = vec![
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, INDEX_HEADS, INDEX_DIM], DType::F32),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, INDEX_DIM], DType::F32),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
-        },
-        Port {
-            role: Role::Slots,
-            ty: TensorType::new([Rows], DType::U32),
-        },
-        Port {
-            role: Role::Positions,
-            ty: TensorType::new([Rows], DType::U32),
-        },
-    ];
-    if cfg.mrope.is_some() {
-        ports.push(Port {
-            role: Role::Mrope,
-            ty: TensorType::new(vec![Rows.into(), 3u64.into()], DType::U32),
-        });
-    }
+    let ports = qsa_ports(&[Rows], true, cfg.mrope.is_some());
     let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
-    let (qi, kr, q, k, v, slots, pos, mr) = (
-        ins.next().unwrap(),
-        ins.next().unwrap(),
-        ins.next().unwrap(),
-        ins.next().unwrap(),
-        ins.next().unwrap(),
-        ins.next().unwrap(),
-        ins.next().unwrap(),
-        ins.next(),
+    let [qi, kr, q, k, v, slots, pos] = [(); 7].map(|_| ins.next().unwrap());
+    let mr = ins.next();
+    let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+    let (kr_kept, k_kept, v_kept) = (
+        m.kept(TensorType::new([Seqs, Context, INDEX_DIM], DType::F32)),
+        m.kept(kv_ty.clone()),
+        m.kept(kv_ty),
     );
-    let kr_kept = m.kept(TensorType::new([Seqs, Context, INDEX_DIM], DType::F32));
-    let k_kept = m.kept(TensorType::new(
-        [Seqs, Context, KvHeads, HeadDim],
-        DType::F32,
-    ));
-    let v_kept = m.kept(TensorType::new(
-        [Seqs, Context, KvHeads, HeadDim],
-        DType::F32,
-    ));
     let by = [&slots, &pos];
     let kr_all = kr.append(&kr_kept, by);
     let k_all = k.append(&k_kept, by);
@@ -195,7 +164,15 @@ fn ragged_graph(seqs: u64, ctx: u64, cfg: Qsa) -> Graph {
         mr_in.append(&kept_mr, by)
     });
     let qi = rotate_q(qi, cfg, mr.as_ref());
-    let picked = m.qsa_rows_mrope(cfg, [&qi, &kr_all, &kn], by, mr_all.as_ref());
+    let picked = if cached {
+        let bk = m.kept(TensorType::new(
+            [Seqs, Context, INDEX_BLOCK_DIM],
+            DType::F32,
+        ));
+        m.qsa_rows_mrope_cached(cfg, [&qi, &kr_all, &kn], by, mr_all.as_ref(), &bk)
+    } else {
+        m.qsa_rows_mrope(cfg, [&qi, &kr_all, &kn], by, mr_all.as_ref())
+    };
     let out = m.attend_rows(Mask::Causal, 0.25, [&q, &k_all, &v_all], by, Some(&picked));
     m.finish([(Role::Logits, &out), (Role::Keys, &picked)])
 }
@@ -302,22 +279,14 @@ fn check_chunk(
 
 #[test]
 fn qsa_whole_matches_interp() {
-    let inter = Some(QsaMrope {
-        sections: [2, 1, 1],
-        interleaved: true,
-    });
-    let contig = Some(QsaMrope {
-        sections: [2, 1, 1],
-        interleaved: false,
-    });
     let cases = [
         (10u64, 4u32, None, false),
         (6, 8, None, false),
         (10, 4, None, true),
-        (10, 4, inter, false),
-        (10, 4, contig, false),
-        (6, 8, inter, false),
-        (10, 4, inter, true),
+        (10, 4, INTER, false),
+        (10, 4, CONTIG, false),
+        (6, 8, INTER, false),
+        (10, 4, INTER, true),
     ];
     for (idx, (ctx, budget, mrope, bf16)) in cases.into_iter().enumerate() {
         let g = whole_graph(2, ctx, qsa_cfg(2, budget, mrope), true);
@@ -350,7 +319,7 @@ fn qsa_whole_matches_interp() {
     // Diagonal interleaved M-RoPE matches 1D QSA. Distinct coords differ.
     let sizes = [(Seqs, 2), (Context, 10)];
     let g_1d = whole_graph(2, 10, qsa_cfg(2, 4, None), false);
-    let g_3d = whole_graph(2, 10, qsa_cfg(2, 4, inter), false);
+    let g_3d = whole_graph(2, 10, qsa_cfg(2, 4, INTER), false);
     let (w, base_ins) = sample_inputs(&g_1d, &sizes, 97);
     let out_1d = run(&g_1d, &w, 0, &base_ins).unwrap();
     let mut diag_ins = base_ins.clone();
@@ -369,46 +338,20 @@ fn qsa_whole_matches_interp() {
 #[test]
 fn qsa_ragged_matches_whole() {
     let (seqs, ctx) = (2usize, 11usize);
-    let chunks: Vec<Vec<(usize, usize)>> = vec![
-        vec![
-            (0, 0),
-            (0, 1),
-            (0, 2),
-            (0, 3),
-            (0, 4),
-            (1, 0),
-            (1, 1),
-            (1, 2),
-        ],
-        vec![
-            (0, 5),
-            (0, 6),
-            (0, 7),
-            (1, 3),
-            (1, 4),
-            (1, 5),
-            (1, 6),
-            (1, 7),
-        ],
-        vec![(0, 8), (0, 9), (0, 10), (1, 8), (1, 9), (1, 10)],
-    ];
-    let inter = Some(QsaMrope {
-        sections: [2, 1, 1],
-        interleaved: true,
-    });
-    let contig = Some(QsaMrope {
-        sections: [2, 1, 1],
-        interleaved: false,
-    });
+    let span = |a: std::ops::Range<usize>, b: std::ops::Range<usize>| -> Vec<_> {
+        a.map(|p| (0, p)).chain(b.map(|p| (1, p))).collect()
+    };
+    let chunks = [span(0..5, 0..3), span(5..8, 3..8), span(8..11, 8..11)];
+
     let cases: &[(Option<QsaMrope>, &[&'static dyn kept::Layout])] = &[
         (None, &[kept::DENSE]),
-        (inter, &[kept::DENSE, &kept::PAGED16]),
-        (contig, &[kept::DENSE]),
+        (INTER, &[kept::DENSE, &kept::PAGED16]),
+        (CONTIG, &[kept::DENSE]),
     ];
     for (idx, &(mrope, layouts)) in cases.iter().enumerate() {
         let cfg = qsa_cfg(2, 4, mrope);
         let fwd = whole_graph(seqs as u64, ctx as u64, cfg, true);
-        let step = ragged_graph(seqs as u64, 16, cfg);
+        let step = ragged_graph(seqs as u64, 16, cfg, false);
         let sizes = [(Seqs, seqs as u64), (Context, ctx as u64)];
         let (w, ins) = sample_inputs(&fwd, &sizes, 29 + idx as u64);
         let want = run(&fwd, &w, 0, &ins).unwrap();
@@ -449,6 +392,60 @@ fn qsa_ragged_matches_whole() {
                     let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
                     let got = runner.run(&views).unwrap();
                     check_chunk(&got, &want, ctx, picks, chunk, 1e-4, &tag);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn qsa_cached_matches_interp() {
+    for mrope in [None, INTER] {
+        let g = ragged_graph(2, 10, qsa_cfg(2, 4, mrope), true);
+        let sizes = [(Seqs, 2), (Context, 10), (Rows, 2)];
+        let mut rng = Noise(77 + u64::from(mrope.is_some()));
+        let w: Vec<Tensor> = g
+            .weights
+            .iter()
+            .map(|w| fill(&g, &w.ty, &sizes, &mut rng).unwrap())
+            .collect();
+        let mut store = Store::default();
+        let chunks: Vec<_> = (0..5u32)
+            .map(|step| {
+                let (p0, p1) = (step * 2, step * 2 + 1);
+                let mut f: Vec<_> = g.entries[0].inputs[..5]
+                    .iter()
+                    .map(|p| fill(&g, &p.ty, &sizes, &mut rng).unwrap())
+                    .collect();
+                f.extend([
+                    Tensor::u32(vec![2], vec![0, 0]),
+                    Tensor::u32(vec![2], vec![p0, p1]),
+                ]);
+                if mrope.is_some() {
+                    f.push(Tensor::u32(
+                        vec![2, 3],
+                        vec![p0, p0 + 1, p0 + 2, p1, p1 + 2, p1 + 4],
+                    ));
+                }
+                let want = run_kept(&g, &w, &mut store, 0, &f).unwrap();
+                (f, want)
+            })
+            .collect();
+        for settings in runs() {
+            for paged in [false, true] {
+                let mut dev = Device::guess(&settings);
+                dev.kept = if paged { &kept::PAGED16 } else { kept::DENSE };
+                let mut rt = open(lower(&g, 0, &sizes, &dev).unwrap(), &settings).unwrap();
+                rt.load(0, w[0].view()).unwrap();
+                for (ci, (feeds, want)) in chunks.iter().enumerate() {
+                    let vs: Vec<_> = feeds.iter().map(Tensor::view).collect();
+                    let got = rt.run(&vs).unwrap();
+                    assert_eq!(
+                        got[1].indices().unwrap(),
+                        want[1].indices().unwrap(),
+                        "mrope={} paged={paged} chunk={ci}",
+                        mrope.is_some()
+                    );
                 }
             }
         }

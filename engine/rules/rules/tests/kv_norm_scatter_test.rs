@@ -526,6 +526,7 @@ fn qsa_indexer_graph() -> Graph {
         eps: 1e-6,
         ragged: false,
         mrope: None,
+        block_cache: None,
     };
     let picks = m.qsa_rows_mrope(op, [&q_idx, &k_app, k_w], [slots, pos], None);
     let q_echo = q_idx.add(&q_idx);

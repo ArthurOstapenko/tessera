@@ -2,7 +2,6 @@
 
 #[cfg(test)]
 mod attend_test;
-mod fast_delta;
 mod gqa256;
 mod group_index;
 mod qsa;

@@ -52,6 +52,7 @@ fn ragged_qsa(seqs: u64, ctx: u64, rows: u64, budget: u32) -> Graph {
         eps: 1e-6,
         ragged: true,
         mrope: None,
+        block_cache: None,
     };
     let out = m.qsa_rows_mrope(cfg, [&ins[0], &all_k, &kn], by, None);
     m.finish([(Role::Keys, &out)])
@@ -79,13 +80,13 @@ fn qsa_tc_selection() {
                 )
                 .to_string()
             };
-            assert_eq!(pick(&ex), "tessera_qsa_batch");
+            assert_eq!(pick(&ex), "tessera_qsa_batch_v2");
             assert_eq!(
                 pick(&ex.with_compute(Compute::Bf16)),
                 if arch == "sm_75" {
-                    "tessera_qsa_batch"
+                    "tessera_qsa_batch_v2"
                 } else {
-                    "tessera_qsa_batch_tc"
+                    "tessera_qsa_batch_tc_v2"
                 }
             );
         }
@@ -124,7 +125,18 @@ fn qsa_tc_parity() {
             lower(&g, 0, &sz, &de).unwrap(),
             lower(&g, 0, &sz, &de.clone().with_compute(Compute::Bf16)).unwrap(),
         );
-        let (mut re, mut rt) = (open(pe, &cfg).unwrap(), open(pt, &cfg).unwrap());
+        let init_pages = |r: &mut dyn tessera_run::Run, pl: &tessera_lower::Plan| {
+            for slot in [pl.table, pl.index_table].into_iter().flatten() {
+                let pages: Vec<u8> = (0..slot.len as u32).flat_map(u32::to_le_bytes).collect();
+                r.held_mut().upload(slot, &pages).unwrap();
+            }
+        };
+        let (mut re, mut rt) = (
+            open(pe.clone(), &cfg).unwrap(),
+            open(pt.clone(), &cfg).unwrap(),
+        );
+        init_pages(re.as_mut(), &pe);
+        init_pages(rt.as_mut(), &pt);
         re.load(0, w.view()).unwrap();
         rt.load(0, w.view()).unwrap();
         for (ci, ch) in chunks.iter().enumerate() {
