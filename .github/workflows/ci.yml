@@ -147,7 +147,7 @@ jobs:
       - run: cargo machete
       - run: tools/scripts/install-test.sh
       - id: stickler
-        uses: kindlingai/tessera-stickler@v0.4.21
+        uses: kindlingai/tessera-stickler@v0.4.22
         with:
           exclude: simcheck
           artifact-name: checks-stickler
@@ -180,7 +180,7 @@ jobs:
       # rustc needs a C toolchain to link build scripts.
       - if: runner.environment == 'self-hosted'
         run: command -v cc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential; }
-      - uses: kindlingai/tessera-stickler@v0.4.21
+      - uses: kindlingai/tessera-stickler@v0.4.22
         with:
           include: none
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -424,7 +424,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: kindlingai/tessera-stickler@v0.4.21
+      - uses: kindlingai/tessera-stickler@v0.4.22
         with:
           include: simcheck
           artifact-name: checks-simcheck

@@ -1,20 +1,20 @@
 #!/usr/bin/env perl
-# Runs a command in its own process group and stops the group at a limit.
+# Runs a command in its own process group.
 #
 # limit.pl hook <seconds> <hook> <args>...
 #   The limit covers the whole hook, and the hook fails at the limit.
 #   SIGUSR1 stops the clock and SIGUSR2 starts it again.
-# limit.pl simcheck <seconds> <command>...
-#   The clock starts when the command writes the line that starts simcheck
-#   on stderr, and it stops the clock of the hook until the command ends.
-#   At the limit simcheck counts as passed, because CI runs it in full.
-#
-# 0 seconds turns the limit off.
+#   0 seconds turns the limit off.
+# limit.pl simcheck <command>...
+#   Stops the clock of the hook from the line that starts simcheck on
+#   stderr until the command ends. stickler limits simcheck itself.
 use strict;
 use warnings;
 
-my ($mode, $limit, @cmd) = @ARGV;
+my $mode = shift @ARGV;
 my $hook = $mode eq 'hook';
+my $limit = $hook ? shift @ARGV : 0;
+my @cmd = @ARGV;
 my $name = $hook ? $cmd[0] =~ s{.*/}{}r : 'pre-commit';
 my $watch = $ENV{TESSERA_HOOK_WATCH};
 $ENV{TESSERA_HOOK_WATCH} = $$ if $hook;
@@ -57,17 +57,9 @@ if ($hook) {
 }
 
 close $err_in;
-$SIG{ALRM} = sub {
-    kill 'TERM', -$pid;
-    resume_hook();
-    print STDERR "$name: warning: simcheck skipped after $limit s. CI still runs it. Set TESSERA_SIMCHECK_LIMIT for more seconds.\n";
-    exit 0;
-};
 $| = 1;
 while (my $line = <$err>) {
     print STDERR $line;
-    next unless $line =~ /^stickler: running simcheck/;
-    kill 'USR1', $watch if $watch;
-    alarm $limit;
+    kill 'USR1', $watch if $watch && $line =~ /^stickler: running simcheck/;
 }
 finish();

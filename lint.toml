@@ -1,7 +1,7 @@
 # Rules that stickler checks in CI and in the pre-commit hook.
 
 # The stickler release that checks this repository.
-stickler.version = "0.4.20"
+stickler.version = "0.4.22"
 stickler.releases = "https://github.com/kindlingai/tessera-stickler/releases/download"
 
 # Words in one comment block. Adjacent comment lines are one block.
@@ -60,6 +60,10 @@ max_similarity = 0.97
 max_lean = 0.03
 # Pairs of files that may be near-copies.
 similar_allow = "stickler/allow.toml"
+# Seconds simcheck may run on staged files and on a range, as in CI.
+# At the limit it stops and counts as skipped. 0 turns the limit off.
+# STICKLER_SIMCHECK_SECONDS sets both for one run.
+simcheck_seconds = { staged = 60, range = 300 }
 
 # Run the crate-name clash audit over tessera-publish merge groups.
 publish_groups = true

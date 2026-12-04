@@ -6,8 +6,8 @@
 # has put their models in ~/.cache/tessera/check.
 # The cargo steps run only when a staged path can affect a build.
 # The hook stops after 60 s. TESSERA_HOOK_LIMIT sets another limit in seconds.
-# Simcheck is not in that limit. It has its own limit of 60 s, after which
-# it counts as passed. TESSERA_SIMCHECK_LIMIT sets another limit in seconds.
+# Simcheck is not in that limit. stickler stops it at `simcheck_seconds`
+# in lint.toml. TESSERA_SIMCHECK_LIMIT sets another limit in seconds.
 # Install: tools/scripts/install-hooks.sh
 . "$(dirname "$0")/worktree.sh"
 hook_limit=60
@@ -21,6 +21,6 @@ else
     echo "pre-commit: no staged path affects a build, cargo steps skipped"
 fi
 if $cargo; then tools/scripts/fmt-check.sh --all; fi
-perl "$(dirname "$0")/limit.pl" simcheck "${TESSERA_SIMCHECK_LIMIT:-60}" \
-    tools/scripts/stickler.sh run --staged
+perl "$(dirname "$0")/limit.pl" simcheck tools/scripts/stickler.sh run --staged \
+    ${TESSERA_SIMCHECK_LIMIT:+--simcheck-seconds "$TESSERA_SIMCHECK_LIMIT"}
 if $cargo; then tools/scripts/clippy-staged.sh; fi
