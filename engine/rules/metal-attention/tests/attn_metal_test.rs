@@ -207,7 +207,8 @@ fn knobs_override_attn_schedule() {
         for spec in specs {
             knobs.parse(spec).unwrap();
         }
-        let dev = metal_dev("apple9", knobs);
+        // Keep `listed_split` out: these knobs steer attn_metal only.
+        let dev = metal_dev("apple9", knobs).without("listed_split");
         let sizes = [(Seqs, 2), (Rows, rows), (Context, ctx), (Segments, 1)];
         lower(&g, 0, &sizes, &dev).unwrap()
     };
