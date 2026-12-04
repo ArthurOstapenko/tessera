@@ -278,3 +278,5 @@ pub fn open(plan: Plan, settings: &Settings) -> Result<Box<dyn Run>, Error> {
     }
     unreachable!("the host opener takes every plan")
 }
+
+pub use tessera_gpukit::pressure::{CompactOptions, HostStats, compact_memory};

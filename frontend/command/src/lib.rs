@@ -3,6 +3,9 @@
 mod check;
 #[cfg(test)]
 mod check_test;
+mod compact;
+#[cfg(test)]
+mod compact_test;
 mod fetch;
 #[cfg(all(test, feature = "tern"))]
 mod lib_test;
@@ -50,6 +53,8 @@ const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindl
   size [--ctx <tokens>] [--slots <n>] [--boot]
                  print the memory the model needs and this machine has, as
                  JSON. --boot loads it and runs one step to measure
+  compact-memory [--dry-run] [--report-only] [--headroom-mib <n>] [--force] [--json]
+                 compact Linux host memory or inspect it without making changes
   check-kernels [--arch <sm_XX>] [--max-spills <bytes>] [--file <path>] [--json]
                  compile planned or standalone CUDA kernels offline with NVRTC and ptxas
   teleport [--from <dir>] [--root <dir>] <user@host | local>...
@@ -103,6 +108,7 @@ fn run(given: &[String]) -> Result<(), Stop> {
         ("models", _) => models::run(rest),
         ("teleport", _) => teleport::run(rest),
         ("size", _) => size::run(origin, rest),
+        ("compact-memory", _) if origin.is_none() => compact::run(rest),
         ("check-kernels", _) => check::run(origin, rest),
         ("-h" | "--help" | "help", _) => Err(Stop::Usage),
         // Other words are a prompt for the default model.

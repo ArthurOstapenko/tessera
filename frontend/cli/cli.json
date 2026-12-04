@@ -300,6 +300,32 @@
       "words": false,
       "commands": {}
     },
+    "compact-memory": {
+      "flags": [
+        {
+          "flag": "--dry-run",
+          "takes": false
+        },
+        {
+          "flag": "--report-only",
+          "takes": false
+        },
+        {
+          "flag": "--headroom-mib",
+          "takes": true
+        },
+        {
+          "flag": "--force",
+          "takes": false
+        },
+        {
+          "flag": "--json",
+          "takes": false
+        }
+      ],
+      "words": false,
+      "commands": {}
+    },
     "check-kernels": {
       "flags": [
         {
