@@ -226,7 +226,59 @@ TESSERA_FN void bm_dispatch(
     }
 }
 
+template <bool X_BF16>
+TESSERA_FN void bm_swiglu_run(const void* xp, const u16* wg, const u16* wu, void* y, u32 n, u32 k,
+                              u32 y_bf16) {
+    u32 row = blockIdx.x * BM_WARPS + (threadIdx.x >> 5u);
+    if (row >= n) return;
+    u32 lane = threadIdx.x & 31u;
+    const u16* wrg = wg + u64(row) * u64(k);
+    const u16* wru = wu + u64(row) * u64(k);
+    float ag[BM_ROWS];
+    float au[BM_ROWS];
+#pragma unroll
+    for (u32 r = 0u; r < BM_ROWS; r++) {
+        ag[r] = 0.0f;
+        au[r] = 0.0f;
+    }
+    for (u32 i = lane << 3u; i < k; i += 256u) {
+        uint4 hg = bm_ld_nc4(wrg + i);
+        uint4 hu = bm_ld_nc4(wru + i);
+#pragma unroll
+        for (u32 r = 0u; r < BM_ROWS; r++) {
+            u64 xoff = u64(r) * u64(k) + i;
+            float4 x0 = bm_load_x4<X_BF16>(xp, xoff);
+            float4 x1 = bm_load_x4<X_BF16>(xp, xoff + 4u);
+            ag[r] = bm_dot4(ag[r], hg.x, hg.y, x0);
+            ag[r] = bm_dot4(ag[r], hg.z, hg.w, x1);
+            au[r] = bm_dot4(au[r], hu.x, hu.y, x0);
+            au[r] = bm_dot4(au[r], hu.z, hu.w, x1);
+        }
+    }
+#pragma unroll
+    for (u32 r = 0u; r < BM_ROWS; r++) {
+        float g = bm_warp_sum(ag[r]);
+        float u = bm_warp_sum(au[r]);
+        if (lane == 0u) {
+            float v = (g / (1.0f + expf(-g))) * u;
+            bm_store(y, u64(r) * u64(n) + row, v, y_bf16 != 0u);
+        }
+    }
+}
+
 }  // namespace
+
+extern "C" __global__ __launch_bounds__(BM_WARPS * 32, BM_BLK) void bm_swiglu_f32(
+    const void* __restrict__ xp, const u16* __restrict__ wg, const u16* __restrict__ wu,
+    void* __restrict__ y, u32 n, u32 k, u32 y_bf16) {
+    bm_swiglu_run<false>(xp, wg, wu, y, n, k, y_bf16);
+}
+
+extern "C" __global__ __launch_bounds__(BM_WARPS * 32, BM_BLK) void bm_swiglu_bf16(
+    const void* __restrict__ xp, const u16* __restrict__ wg, const u16* __restrict__ wu,
+    void* __restrict__ y, u32 n, u32 k, u32 y_bf16) {
+    bm_swiglu_run<true>(xp, wg, wu, y, n, k, y_bf16);
+}
 
 #define BM_ENTRY(NAME, NARROW, XB, TH)                                                             \
     extern "C" __global__ __launch_bounds__((TH), BM_BLK) void NAME(                               \

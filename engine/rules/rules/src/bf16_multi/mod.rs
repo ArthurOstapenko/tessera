@@ -31,9 +31,15 @@ tessera_lower::knob_table! {
 /// Fused sibling BF16 decode GEMVs sharing one input.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.narrow { "cuda_bf16_multi_narrow" } else { "cuda_bf16_multi" },
+    name = if self.swiglu {
+        "cuda_bf16_swiglu"
+    } else if self.narrow {
+        "cuda_bf16_multi_narrow"
+    } else {
+        "cuda_bf16_multi"
+    },
     sizes = [self.rows, self.total_n(), self.k],
-    work = self.rows * self.total_n() * self.k,
+    work = self.rows * self.total_n() * self.k * if self.swiglu { 2 } else { 1 },
     guess = GUESS * 0.15,
     order = Order::PerConfig,
     needs = multi_needs(self),
@@ -50,6 +56,7 @@ tessera_lower::knob_table! {
         self.ns,
         self.k,
         self.narrow,
+        self.swiglu,
         self.x_bf16,
         self.y_mask,
         self.warps,
@@ -65,6 +72,7 @@ struct Bf16Multi {
     b: [f32; MAX_OUTS],
     k: usize,
     narrow: bool,
+    swiglu: bool,
     x_bf16: bool,
     y_mask: u32,
     warps: usize,
@@ -73,7 +81,11 @@ struct Bf16Multi {
 
 impl Bf16Multi {
     fn total_n(self) -> usize {
-        self.ns[..self.count as usize].iter().sum()
+        if self.swiglu {
+            self.ns[0]
+        } else {
+            self.ns[..self.count as usize].iter().sum()
+        }
     }
 
     fn y_bf16(self, idx: usize) -> bool {
@@ -119,11 +131,13 @@ fn multi_emits_at(k: &Bf16Multi, output: usize, form: &dyn Stored) -> bool {
 }
 
 fn multi_source(k: &Bf16Multi) -> Source {
-    let entry = match (k.narrow, k.x_bf16) {
-        (false, false) => "bm_wide_f32",
-        (false, true) => "bm_wide_bf16",
-        (true, false) => "bm_narrow_f32",
-        (true, true) => "bm_narrow_bf16",
+    let entry = match (k.swiglu, k.narrow, k.x_bf16) {
+        (true, _, false) => "bm_swiglu_f32",
+        (true, _, true) => "bm_swiglu_bf16",
+        (false, false, false) => "bm_wide_f32",
+        (false, false, true) => "bm_wide_bf16",
+        (false, true, false) => "bm_narrow_f32",
+        (false, true, true) => "bm_narrow_bf16",
     };
     let w_def = if k.narrow {
         ("BM_NARROW_WARPS", k.warps)
@@ -154,6 +168,21 @@ fn multi_shape(k: &Bf16Multi) -> Shape {
 }
 
 fn multi_launches(k: &Bf16Multi, step: &Step) -> Vec<Launch> {
+    if k.swiglu {
+        let args = vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.out(),
+            Arg::count(k.ns[0]),
+            Arg::count(k.k),
+            Arg::count(usize::from(k.y_bf16(0))),
+        ];
+        return vec![Launch {
+            args,
+            shape: multi_shape(k),
+        }];
+    }
     let c = k.count as usize;
     let mut args = Vec::with_capacity(3 + 6 * MAX_OUTS);
     args.push(step.read(0));
@@ -192,10 +221,18 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
     let mut reads = Vec::with_capacity(1 + c);
     reads.push((k.rows * k.k * x_w) as f64);
     let mut written = 0.0;
-    for i in 0..c {
-        reads.push((2 * k.ns[i] * k.k) as f64);
-        let y_w = if k.y_bf16(i) { 2 } else { 4 };
-        written += (k.rows * k.ns[i] * y_w) as f64;
+    if k.swiglu {
+        let wb = (2 * k.ns[0] * k.k) as f64;
+        reads.push(wb);
+        reads.push(wb);
+        let y_w = if k.y_bf16(0) { 2 } else { 4 };
+        written = (k.rows * k.ns[0] * y_w) as f64;
+    } else {
+        for i in 0..c {
+            reads.push((2 * k.ns[i] * k.k) as f64);
+            let y_w = if k.y_bf16(i) { 2 } else { 4 };
+            written += (k.rows * k.ns[i] * y_w) as f64;
+        }
     }
     let trips = if k.narrow {
         k.k.div_ceil(k.warps * 256) as f64
@@ -203,21 +240,22 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
         k.k.div_ceil(256) as f64
     };
     let r = k.rows as f64;
+    let dual = if k.swiglu { 2.0 } else { 1.0 };
     Some(Load {
         threads: groups * threads,
         group: threads,
         trips,
         trip: Ops {
-            float: 4.0 * r,
+            float: 4.0 * dual * r,
             int: 4.0 + r,
-            loads: 2.0 + 0.25 * r,
+            loads: dual + 1.0 + 0.25 * r,
             width: 16.0,
             fresh: 1.0,
             ..Ops::default()
         },
         reads,
         written,
-        flight: 512.0,
+        flight: 512.0 * dual,
         group_bytes: if k.narrow {
             (k.warps * k.rows * 4) as f64
         } else {
@@ -362,7 +400,107 @@ fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
     (group.len() >= min_outs).then_some(group)
 }
 
+fn match_swiglu(tree: &Tree, at: T) -> Option<Draft> {
+    let node = tree.node(at);
+    if node.term != Term::Stage(Stage::Mul) {
+        return None;
+    }
+    let y_bf16 = plain_bf16(node.form)?;
+    let [a, b] = node.args[..] else {
+        return None;
+    };
+    for (cand, other) in [(a, b), (b, a)] {
+        if cand == other
+            || tree.root(cand)
+            || tree.root(other)
+            || tree.outputs.iter().any(|(o, _)| *o == cand || *o == other)
+        {
+            continue;
+        }
+        let cn = tree.node(cand);
+        if cn.term != Term::Stage(Stage::Act(Act::Silu)) {
+            continue;
+        }
+        let g_mat = cn.args[0];
+        if tree.root(g_mat)
+            || tree.outputs.iter().any(|(o, _)| *o == g_mat)
+            || tree.node(g_mat).term != Term::Op(Op::Matmul)
+            || tree.node(other).term != Term::Op(Op::Matmul)
+            || tree.compute_at(g_mat) != tree.compute_at(other)
+        {
+            continue;
+        }
+        let [gx, wg] = tree.node(g_mat).args[..] else {
+            continue;
+        };
+        let [ux, wu] = tree.node(other).args[..] else {
+            continue;
+        };
+        if gx != ux
+            || !tree.leaf(wg)
+            || !tree.leaf(wu)
+            || tree.node(wg).form.name() != BF16_FORM.name()
+            || tree.node(wu).form.name() != BF16_FORM.name()
+        {
+            continue;
+        }
+        let Some(x_bf16) = plain_bf16(tree.node(gx).form) else {
+            continue;
+        };
+        let [gn, gk] = tree.node(wg).shape[..] else {
+            continue;
+        };
+        let [un, uk] = tree.node(wu).shape[..] else {
+            continue;
+        };
+        let Some(rows) = tree.elements(gx).checked_div(gk) else {
+            continue;
+        };
+        if gn != un
+            || gk != uk
+            || gn == 0
+            || gk == 0
+            || !gk.is_multiple_of(8)
+            || !(2..=MAX_ROWS).contains(&rows)
+            || tree.elements(gx) != rows * gk
+            || tree.elements(at) != rows * gn
+        {
+            continue;
+        }
+        let target = Target {
+            rows: rows as u64,
+            chip: &tree.chip,
+        };
+        let tune = MultiTune::at(&tree.knobs, target);
+        let kernel = Bf16Multi {
+            rows,
+            count: 2,
+            ns: [gn, 0, 0, 0],
+            modes: [0; MAX_OUTS],
+            a: [1.0; MAX_OUTS],
+            b: [1.0; MAX_OUTS],
+            k: gk,
+            narrow: false,
+            swiglu: true,
+            x_bf16,
+            y_mask: u32::from(y_bf16),
+            warps: if gn <= 1024 {
+                tune.warps().min(2)
+            } else {
+                tune.warps().min(4)
+            },
+            min_blocks: tune.min_blocks(),
+        };
+        let reads = vec![Read::Node(gx), Read::Node(wg), Read::Node(wu)];
+        return Some(Draft::new(kernel, reads, rows * gn));
+    }
+    None
+}
+
 fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if let Some(d) = match_swiglu(tree, at) {
+        return Some(vec![d]);
+    }
     let group = find_group(tree, at)?;
     let total_n: usize = group.iter().map(|s| s.n).sum();
     let rows = group[0].rows;
@@ -404,6 +542,7 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         b,
         k,
         narrow,
+        swiglu: false,
         x_bf16: group[0].x_bf16,
         y_mask,
         warps: if narrow {
