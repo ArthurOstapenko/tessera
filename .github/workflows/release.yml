@@ -208,8 +208,52 @@ jobs:
             cargo publish "${flags[@]}" --dry-run
           fi
 
-  npm:
+  npm-platform:
+    # One leg per platform package, so a rerun repeats only the failed legs.
+    name: npm (${{ matrix.npm }})
     needs: [release, crates]
+    strategy:
+      fail-fast: false
+      matrix:
+        npm: [linux-x64, linux-arm64, darwin-arm64]
+    runs-on: ubuntu-latest
+    environment: release
+    concurrency:
+      group: release-npm-${{ needs.release.outputs.version }}-${{ matrix.npm }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      PUBLISH: ${{ needs.release.outputs.publish }}
+      PUBLIC: ${{ github.event.repository.visibility == 'public' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.commit }}
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - run: cargo run -q -p tessera-publish -- --version "$VERSION"
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-${{ matrix.npm }}
+          path: bin
+      # Every package goes to the `next` tag. promote.yml moves `latest`.
+      - name: Publish the platform package and wait until npm serves it
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PKG: "@kindlingai/tessera-${{ matrix.npm }}"
+        run: |
+          install -D -m 755 bin/tesserax "target/publish/npm/$PKG/bin/tesserax"
+          tools/scripts/npm-release.sh "$PKG"
+
+  npm:
+    # The launcher goes last, after npm serves every platform package.
+    needs: [release, npm-platform]
     runs-on: ubuntu-latest
     environment: release
     concurrency:
@@ -232,56 +276,10 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org
       - run: cargo run -q -p tessera-publish -- --version "$VERSION"
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: bin-*
-          path: bins
-      # Every package goes to the `next` tag. promote.yml moves `latest`.
-      - name: Publish the platform packages, wait until npm serves them, then publish the launcher
+      - name: Publish the launcher
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          set -euo pipefail
-          flags=(--access public)
-          if [ "$PUBLIC" = true ]; then
-            flags+=(--provenance)
-          fi
-          if [ "$PUBLISH" = true ]; then
-            flags+=(--tag next)
-          else
-            flags+=(--dry-run)
-          fi
-          for p in linux-x64 linux-arm64 darwin-arm64; do
-            pkg="@kindlingai/tessera-$p"
-            dir="target/publish/npm/$pkg"
-            install -D -m 755 "bins/bin-$p/tesserax" "$dir/bin/tesserax"
-            if [ "$PUBLISH" = true ] && [ "$(npm view "$pkg@$VERSION" version 2>/dev/null || true)" = "$VERSION" ]; then
-              echo "$pkg@$VERSION is already on npm, skipping"
-              continue
-            fi
-            (cd "$dir" && npm publish "${flags[@]}")
-          done
-          # npx caches an install that ran before a platform tarball became available.
-          if [ "$PUBLISH" = true ]; then
-            for p in linux-x64 linux-arm64 darwin-arm64; do
-              url="https://registry.npmjs.org/@kindlingai/tessera-$p/-/tessera-$p-$VERSION.tgz"
-              for i in $(seq 120); do
-                curl -sfI --max-time 15 -H 'Cache-Control: no-cache' "$url?t=$(date +%s)" >/dev/null && break
-                if [ "$i" = 120 ]; then
-                  echo "::error::$url not served after 30 minutes"
-                  exit 1
-                fi
-                sleep 15
-              done
-              echo "$url is served"
-            done
-          fi
-          pkg="@kindlingai/tessera"
-          if [ "$PUBLISH" = true ] && [ "$(npm view "$pkg@$VERSION" version 2>/dev/null || true)" = "$VERSION" ]; then
-            echo "$pkg@$VERSION is already on npm, skipping"
-          else
-            (cd "target/publish/npm/$pkg" && npm publish "${flags[@]}")
-          fi
+        run: tools/scripts/npm-release.sh "@kindlingai/tessera"
 
   docker:
     # Packages the release binaries into the unified CUDA/ROCm runtime image.
