@@ -1,5 +1,11 @@
 # tessera
 
+tessera is an incredibly fast engine that runs every kind of AI model on every kind of hardware.
+
+Generate text, images, embeddings, video (* soon), read documents, transcript audio, and much more.
+
+## For Developers
+
 tessera is an engine to build engines.
 
 In tessera, you define the shape of your model in code, and the engine makes an optimized engine for your
