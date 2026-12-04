@@ -21,6 +21,7 @@ mod place;
 pub mod sample;
 #[cfg(test)]
 mod sample_test;
+pub mod spec_len;
 mod taps;
 pub mod visual;
 
