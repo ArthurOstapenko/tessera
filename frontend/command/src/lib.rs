@@ -34,6 +34,7 @@ mod task;
 mod teleport;
 #[cfg(test)]
 mod teleport_test;
+mod tune;
 mod version;
 
 use source::{Stop, split};
@@ -62,6 +63,8 @@ const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindl
                  compact Linux host memory or inspect it without making changes
   check-kernels [--arch <sm_XX>] [--max-spills <bytes>] [--file <path>] [--json]
                  compile planned or standalone CUDA kernels offline with NVRTC and ptxas
+  tune [--script <file>] [--guest <file.wasm>] [--url <url>] [--profile-only] [--prompt-tokens <n>] [--tokens <n>] [--streams <n>] [--knobs <list>] [--max-trials <n>] [--no-abba] [--output <file>] [--json] [--arg <k=v>]
+                 profile kernels and sweep runtime tuning knobs via a script
   teleport [--from <dir>] [--root <dir>] [--host <user@host | local>] <user@host | local | command>...
                  copy this build to other machines, or run a command on --host
   --version      print version, commit, target and GPU features
@@ -84,6 +87,9 @@ fn views(given: &[String]) -> bool {
     let Some(verb) = args.first() else {
         return true;
     };
+    if verb == "tune" && args.iter().any(|a| a == "--json") {
+        return false;
+    }
     !matches!(verb.as_str(), "mcp" | "recipe" | "-h" | "--help" | "help")
 }
 
@@ -122,6 +128,7 @@ fn run(given: &[String]) -> Result<(), Stop> {
         ("size", _) => size::run(origin, rest),
         ("compact-memory", _) if origin.is_none() => compact::run(rest),
         ("check-kernels", _) => check::run(origin, rest),
+        ("tune", _) => tune::run(origin, rest),
         ("-h" | "--help" | "help", _) => Err(Stop::Usage),
         // Other words are a prompt for the default model.
         _ if origin.is_none() => task::route(&args),

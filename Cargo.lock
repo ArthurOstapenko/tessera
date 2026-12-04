@@ -2239,6 +2239,7 @@ dependencies = [
  "tessera-tasks",
  "tessera-tern",
  "tessera-testkit",
+ "ureq",
 ]
 
 [[package]]

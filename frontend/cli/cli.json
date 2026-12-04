@@ -398,6 +398,64 @@
       "words": false,
       "commands": {}
     },
+    "tune": {
+      "flags": [
+        {
+          "flag": "--script",
+          "takes": true
+        },
+        {
+          "flag": "--guest",
+          "takes": true
+        },
+        {
+          "flag": "--url",
+          "takes": true
+        },
+        {
+          "flag": "--profile-only",
+          "takes": false
+        },
+        {
+          "flag": "--prompt-tokens",
+          "takes": true
+        },
+        {
+          "flag": "--tokens",
+          "takes": true
+        },
+        {
+          "flag": "--streams",
+          "takes": true
+        },
+        {
+          "flag": "--knobs",
+          "takes": true
+        },
+        {
+          "flag": "--max-trials",
+          "takes": true
+        },
+        {
+          "flag": "--no-abba",
+          "takes": false
+        },
+        {
+          "flag": "--output",
+          "takes": true
+        },
+        {
+          "flag": "--json",
+          "takes": false
+        },
+        {
+          "flag": "--arg",
+          "takes": true
+        }
+      ],
+      "words": false,
+      "commands": {}
+    },
     "teleport": {
       "flags": [
         {

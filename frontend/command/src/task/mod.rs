@@ -312,7 +312,7 @@ pub(crate) fn load(options: Options) -> Result<Slot, Stop> {
     start::open(options).map_err(Stop::Failed)
 }
 
-fn model(slot: &Slot) -> &Model {
+pub(crate) fn model(slot: &Slot) -> &Model {
     slot.get().expect("the model loaded")
 }
 
