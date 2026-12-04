@@ -194,3 +194,23 @@ fn think_limit_markers() {
         assert_eq!(refused.1, "thinking_budget");
     }
 }
+
+#[cfg(feature = "guided")]
+#[test]
+fn grammar_guide_forks() {
+    let json = br#"{"version":"1.0","added_tokens":[{"id":5,"content":"<eos>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},"model":{"type":"BPE","vocab":{"{":0,"}":1,"\"a\"":2,":":3,"1":4},"merges":[]}}"#;
+    let tok = Hf::from_json(json).unwrap();
+    let set = crate::guided::guides(&tok, &[5], 1).unwrap();
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": { "a": { "type": "integer" } },
+        "required": ["a"],
+        "additionalProperties": false
+    });
+    let mut g = set.guide(&Format::Schema(schema)).unwrap();
+    let mut fork = g.fork().unwrap();
+    assert_eq!(fork.allowed().unwrap(), tessera_engine::Allowed::One(0));
+    fork.accept(0).unwrap();
+    assert_eq!(fork.allowed().unwrap(), tessera_engine::Allowed::One(2));
+    assert_eq!(g.allowed().unwrap(), tessera_engine::Allowed::One(0));
+}

@@ -355,7 +355,7 @@ assert_eq dyn-cuda queue_features true
 run_case "$(printf 'tools/inspect/src/main.rs\n')" "$(printf '+    #[cfg(feature = "llguidance")]\n')"
 assert_eq dyn-grammar grammar_test true
 
-# 14. Grammar and Guide paths (including pre-decoupled engine re-exports).
+# 14. Grammar and Guide paths (decoupled from tessera-engine).
 run_case "$(printf 'frontend/grammar/src/lib.rs\n')"
 assert_eq grammar-crate scope scoped
 assert_eq grammar-crate grammar_test true
@@ -365,7 +365,7 @@ run_case "$(printf 'engine/hooks/src/guide.rs\n')"
 assert_eq guide-hooks grammar_test true
 
 run_case "$(printf 'engine/engine/src/lib.rs\n')"
-assert_eq guide-engine-lib grammar_test true
+assert_eq guide-engine-lib grammar_test false
 
 run_case "$(printf 'frontend/tasks/src/guided.rs\n')"
 assert_eq guided-tasks grammar_test true

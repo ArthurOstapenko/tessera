@@ -2532,7 +2532,6 @@ version = "0.1.0"
 dependencies = [
  "llguidance",
  "serde_json",
- "tessera-engine",
  "tessera-tokenize",
  "toktrie",
 ]

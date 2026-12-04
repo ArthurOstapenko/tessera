@@ -191,6 +191,11 @@ jobs:
         run: |
           read -r -a crate_args <<< "$TEST_CRATES"
           cargo nextest run "${crate_args[@]}" --all-features --profile ci -E "$TEST_FILTER"
+      # tessera-grammar is decoupled to 2 crates, so its llguidance check runs here.
+      - if: needs.changes.outputs.grammar_test == 'true' || github.event_name == 'push'
+        run: |
+          cargo clippy -p tessera-grammar --all-targets --features llguidance
+          cargo nextest run -p tessera-grammar --features llguidance
       # ci-gate.yml renders failed and slow tests into the PR comment.
       - if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
         run: >
@@ -330,45 +335,6 @@ jobs:
         with:
           mode: save
           slot: features-x64
-          save-if: 'true'
-          cache-key: ${{ steps.rust-cache.outputs.cache-key }}
-          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
-          lock-match: ${{ steps.rust-cache.outputs.lock-match }}
-
-  grammar:
-    # The llguidance guide, behind its off-by-default feature.
-    needs: changes
-    if: needs.changes.outputs.build == 'true' && needs.changes.outputs.grammar_test == 'true' && github.event_name != 'merge_group'
-    # The org's build-pool runners for this org's branches (medium tier: peaks at
-    # ~1.4 GiB). A fork's code runs on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","md"]') || 'ubuntu-latest' }}
-    env:
-      # The pod gets 2 CPUs (bursting to 4) and 2.5 GiB, but nproc shows the host's cores.
-      CARGO_BUILD_JOBS: 4
-    steps:
-      - uses: actions/checkout@v4
-      # rustc needs a C toolchain to link build scripts.
-      - if: runner.environment == 'self-hosted'
-        run: command -v cc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential; }
-      - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: clippy
-      - id: rust-cache
-        uses: ./.github/actions/rust-cache
-        with:
-          mode: restore
-          slot: grammar-x64
-          setup-linker: 'true'
-      - run: cargo clippy -p tessera-grammar --all-targets --features llguidance
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.152
-      - run: cargo nextest run -p tessera-grammar --features llguidance --profile ci
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: ./.github/actions/rust-cache
-        with:
-          mode: save
-          slot: grammar-x64
           save-if: 'true'
           cache-key: ${{ steps.rust-cache.outputs.cache-key }}
           cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}

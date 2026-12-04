@@ -1,6 +1,5 @@
-use crate::Vocab;
+use crate::{Matcher, Vocab};
 use serde_json::json;
-use tessera_engine::{Allowed, Guide};
 use tessera_tokenize::hf::Hf;
 
 const EOS: u32 = 256;
@@ -38,6 +37,12 @@ fn allowed(mask: &[u32], id: u32) -> bool {
     mask[id as usize / 32] >> (id % 32) & 1 == 1
 }
 
+fn allowed_ids(m: &mut Matcher) -> Vec<u32> {
+    let mut mask = vec![0; m.words()];
+    m.mask(&mut mask).unwrap();
+    (0..ROWS as u32).filter(|&id| allowed(&mask, id)).collect()
+}
+
 #[test]
 fn schema_steps() {
     let vocab = Vocab::new(&tokenizer(), &[EOS], ROWS).unwrap();
@@ -59,13 +64,13 @@ fn schema_steps() {
 }
 
 #[test]
-fn sets_pick_tiers() {
+fn regex_masks_digits() {
     let json = tokenizer();
     let digits: Vec<u32> = (b'0'..=b'9').map(u32::from).collect();
     assert_eq!(Hf::from_json(&json).unwrap().digits(), digits);
     let vocab = Vocab::new(&json, &[EOS], ROWS).unwrap();
     let mut m = vocab.regex("[0-9]+").unwrap();
-    assert_eq!(m.allowed().unwrap(), Allowed::Few(digits));
+    assert_eq!(allowed_ids(&mut m), digits);
 }
 
 #[test]
@@ -76,11 +81,11 @@ fn split_characters_kept() {
 }
 
 #[test]
-fn fork_leaves_original() {
+fn clone_leaves_original() {
     let vocab = Vocab::new(&tokenizer(), &[EOS], ROWS).unwrap();
     let mut m = vocab.regex("ab").unwrap();
-    let mut fork = m.fork().unwrap();
+    let mut fork = m.clone();
     fork.accept(u32::from(b'a')).unwrap();
-    assert_eq!(fork.allowed().unwrap(), Allowed::One(u32::from(b'b')));
-    assert_eq!(m.allowed().unwrap(), Allowed::One(u32::from(b'a')));
+    assert_eq!(allowed_ids(&mut fork), [u32::from(b'b')]);
+    assert_eq!(allowed_ids(&mut m), [u32::from(b'a')]);
 }

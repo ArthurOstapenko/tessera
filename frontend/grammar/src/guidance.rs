@@ -102,6 +102,11 @@ pub struct Matcher {
 }
 
 impl Matcher {
+    /// The `u32` words of one mask.
+    pub fn words(&self) -> usize {
+        self.words
+    }
+
     /// One bit per row, set where the next token fits.
     pub fn mask(&mut self, out: &mut [u32]) -> Result<(), Error> {
         if out.len() != self.words {
@@ -150,30 +155,5 @@ impl Matcher {
     /// Whether the grammar ended or failed. Every later token fails.
     pub fn stopped(&self) -> bool {
         self.inner.is_stopped()
-    }
-}
-
-impl tessera_engine::Guide for Matcher {
-    fn allowed(&mut self) -> Result<tessera_engine::Allowed, tessera_engine::Fault> {
-        let mut bits = vec![0; self.words];
-        Matcher::mask(self, &mut bits)?;
-        Ok(tessera_engine::Allowed::from_bits(bits))
-    }
-
-    fn forced(&mut self) -> Vec<u32> {
-        Matcher::forced(self)
-    }
-
-    fn accept(&mut self, id: u32) -> Result<(), tessera_engine::Fault> {
-        Matcher::accept(self, id)
-    }
-
-    fn done(&self) -> bool {
-        self.stopped()
-    }
-
-    /// Copies the parse state. Lexer caches stay shared.
-    fn fork(&self) -> Option<Box<dyn tessera_engine::Guide>> {
-        Some(Box::new(self.clone()))
     }
 }

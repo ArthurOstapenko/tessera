@@ -443,9 +443,7 @@ def crate_tests($c):
     ($paths | any(
       . == "engine/hooks/src/guide.rs" or
       . == "engine/hooks/src/guide_test.rs" or
-      . == "engine/hooks/src/lib.rs" or
       startswith("engine/hooks/src/guide/") or
-      . == "engine/engine/src/lib.rs" or
       startswith("engine/engine/src/guide") or
       . == "frontend/tasks/src/guided.rs" or
       startswith("frontend/tasks/src/guided/")
