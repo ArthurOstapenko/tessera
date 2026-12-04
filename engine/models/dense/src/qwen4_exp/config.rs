@@ -6,7 +6,7 @@ use crate::qwen35::{
 };
 use serde_json::{Value, json};
 use tessera_models_core::keys::{At, Keys};
-use tessera_models_core::shared::{NOPE, ROPE, Stack};
+use tessera_models_core::shared::{NOPE, ROPE, Stack, Steps};
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{Act, Dim, DimName};
@@ -490,4 +490,21 @@ fn tiny_linear(dim: u64) -> Recurrent {
         value_dim: dim,
         window: 4,
     }
+}
+
+/// Single-layer MTP config derived from target `Config`.
+pub fn mtp_config(target: &Config) -> Config {
+    let mut c = target.clone();
+    c.stack.layers = 1;
+    c.stack.steps = Steps::Plain;
+    c.stack.taps.clear();
+    c.layers = vec![Mixing::Full];
+    c.ple = None;
+    c.multimodal = false;
+    c
+}
+
+/// Tap index capturing pre-final-mixer multi-stream hyper state.
+pub fn mtp_tap_layer(target: &Config) -> u64 {
+    target.stack.layers + 1
 }

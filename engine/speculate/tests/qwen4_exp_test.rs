@@ -2,15 +2,17 @@
 
 mod common;
 
-use common::{open_drafter, open_engine, req, spec_events};
-use tessera_engine::qwen4_exp::{Config, Moe, stepper};
+use common::{open_drafter, open_engine, open_mtp, req, spec_events};
+use tessera_engine::qwen4_exp::{
+    Config, DenseMlp, Moe, mtp_config, mtp_stepper, mtp_tap_layer, stepper,
+};
 use tessera_engine::testing::{collect_ids, gen_ids, open_target, ple_table};
 use tessera_engine::{
     Batch, Engine, Event, Fair, Penalties, PleStore, Recipe, Request, Sampling, Settings, Steps,
 };
 use tessera_models::dflash::{self, TargetSpec};
 use tessera_run_device::testing::runs;
-use tessera_speculate::{BatchDFlash, Speculate};
+use tessera_speculate::{BatchDFlash, BatchMtp, MtpSpeculate, Speculate};
 use tessera_testkit::{Noise, weights};
 
 /// A tapped tiny model with its own PLE store.
@@ -162,5 +164,77 @@ fn stateful_batch_dflash() {
         let a = run_sampled();
         assert_eq!(a, run_sampled());
         assert!(a.iter().zip(prompts).all(|(g, &(_, m))| g.len() == m));
+    }
+}
+
+/// Solo and batched native Qwen4 MTP match plain greedy decoding.
+#[test]
+fn stateful_qwen4_mtp_greedy() {
+    let mut moe_c = Config::tiny();
+    (moe_c.stack.max_seqs, moe_c.stack.max_context) = (2, 24);
+    moe_c.stack.taps = vec![mtp_tap_layer(&moe_c)];
+    let mut dense_c = Config::dense_tiny();
+    (dense_c.stack.max_seqs, dense_c.stack.max_context) = (2, 24);
+    dense_c.stack.taps = vec![mtp_tap_layer(&dense_c)];
+    let cases = [
+        (
+            stepper::<Moe>(&moe_c),
+            mtp_stepper::<Moe>(&mtp_config(&moe_c)),
+            true,
+        ),
+        (
+            stepper::<DenseMlp>(&dense_c),
+            mtp_stepper::<DenseMlp>(&mtp_config(&dense_c)),
+            false,
+        ),
+    ];
+    let prompts: &[(&[u32], usize)] = &[(&[1, 3, 5, 2], 8), (&[4, 2, 6, 1, 7], 7)];
+    for (tg, mg, use_ple) in cases {
+        let (tw, mw, ple) = (
+            weights(&tg, &mut Noise(31)),
+            weights(&mg, &mut Noise(37)),
+            ple_table().1,
+        );
+        for settings in runs() {
+            let open_t = || {
+                let mut e = open_target(&tg, &tw, 24, &settings);
+                if use_ple {
+                    e.set_ple(PleStore::open(ple.clone()).unwrap());
+                }
+                e
+            };
+            let want: Vec<Vec<u32>> = prompts
+                .iter()
+                .map(|&(p, max)| gen_ids(&mut open_t(), req(p, max)))
+                .collect();
+            for depth in [1, 2, 3] {
+                let mut target = open_t();
+                let mut drafter = open_mtp(&mg, &mw, 24, &settings);
+                let mut spec = MtpSpeculate::new(&mut target, &mut drafter, depth).unwrap();
+                let (got, stats) =
+                    spec_events(|e| spec.generate(req(prompts[0].0, prompts[0].1), e));
+                assert_eq!(collect_ids(&got), want[0], "depth={depth}");
+                assert!(stats.steps > 0);
+            }
+            let mut target = open_t();
+            let mut drafter = open_mtp(&mg, &mw, 24, &settings);
+            let mut batch = BatchMtp::new(&mut target, &mut drafter, 3)
+                .unwrap()
+                .with_prefill_chunk(3);
+            let rxs: Vec<_> = prompts
+                .iter()
+                .map(|&(p, max)| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    batch.submit(req(p, max), Box::new(move |ev| tx.send(ev).is_ok()));
+                    rx
+                })
+                .collect();
+            while batch.step().unwrap() {}
+            let got: Vec<Vec<u32>> = rxs
+                .into_iter()
+                .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
+                .collect();
+            assert_eq!(got, want);
+        }
     }
 }

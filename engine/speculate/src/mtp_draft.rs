@@ -59,6 +59,7 @@ fn mtp_conf_k(graph: &Graph) -> Option<usize> {
 pub struct MtpDrafter {
     core: DraftCore,
     hidden: usize,
+    unembed: usize,
     has_head: bool,
     has_ple: bool,
     conf_k: Option<usize>,
@@ -123,11 +124,31 @@ impl MtpDrafter {
             }
             None => graph,
         };
-        let hidden = graph
-            .dims
+        let port_width = |ty: &tessera_graph::TensorType| {
+            ty.shape
+                .0
+                .last()
+                .and_then(|d| d.value(&graph.dims, &|_| None))
+                .map(|n| n as usize)
+        };
+        let hidden = graph.entries[0]
+            .inputs
             .iter()
-            .find(|d| d.name == Hidden)
-            .map(|d| d.size.max() as usize)
+            .find(|p| p.role == Role::Taps)
+            .and_then(|p| port_width(&p.ty))
+            .ok_or(Error::Taps)?;
+        let unembed = graph.entries[0]
+            .outputs
+            .iter()
+            .find(|o| o.role == Role::Taps)
+            .and_then(|o| port_width(&graph.node(o.node).ty))
+            .or_else(|| {
+                graph
+                    .dims
+                    .iter()
+                    .find(|d| d.name == Hidden)
+                    .map(|d| d.size.max() as usize)
+            })
             .ok_or(Error::Taps)?;
         let has_ple = graph.entries[0].inputs.iter().any(|p| p.role == Role::Ple);
         let conf_k = mtp_conf_k(&graph);
@@ -142,6 +163,7 @@ impl MtpDrafter {
         Ok(Self {
             core,
             hidden,
+            unembed,
             has_head,
             has_ple,
             conf_k,
@@ -158,6 +180,16 @@ impl MtpDrafter {
 
     pub fn hidden(&self) -> usize {
         self.hidden
+    }
+
+    /// Input and chained tap row width of this drafter.
+    pub fn tap_width(&self) -> usize {
+        self.hidden
+    }
+
+    /// Sample hidden row width passed to target unembed.
+    pub fn unembed_width(&self) -> usize {
+        self.unembed
     }
 
     /// Read-only access to the drafter's paged KV map.
