@@ -58,6 +58,14 @@ impl Part {
         }
     }
 
+    /// Applies `f` to the header pins and the loaded pins.
+    pub(crate) fn map_pins(mut self, f: fn(Pins) -> Pins) -> Self {
+        self.pins = self.pins.map(f);
+        let load = self.load;
+        self.load = Box::new(move |g, shares| load(g, shares).map(|(w, p)| (w, f(p))));
+        self
+    }
+
     /// The weights `graph` reads, and their forms.
     pub fn weights(&self, graph: &Graph) -> Result<(Vec<Weight>, Pins)> {
         self.weights_shared(graph, &|_| None)

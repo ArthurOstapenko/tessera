@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::inkling2::{Coded, Config, Plain, program, stepper};
 use tessera_engine::inkling2_vision::{VisionConfig, vision_program};
-use tessera_engine::{Filed, Linear};
+use tessera_engine::{Filed, Linear, Pins, form::BF16_FORM};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -79,7 +79,13 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let plain = [program::<Plain>, stepper::<Plain>];
     let [forward, step] = [program::<Coded>, stepper::<Coded>];
     let traces = [plain[0], plain[1], forward, step];
-    streamed(offer, ask, is_step, cfg, |c| &mut c.stack, rules, traces)
+    let (g, w, pins) = streamed(offer, ask, is_step, cfg, |c| &mut c.stack, rules, traces)?;
+    Ok((g, w, bf16_kept(pins)))
+}
+
+/// Inkling-2 KV rows default to BF16.
+fn bf16_kept(pins: Pins) -> Pins {
+    pins.kept(BF16_FORM)
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {
@@ -97,7 +103,7 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
         && vision_offer(dir, m, o, TOWER.sidecars, TOWER.sentinel)?.is_some();
     let layers = cfg.stack.layers;
     let traces = [stepper::<Plain>, stepper::<Coded>];
-    from_opened(cut, cfg, layers, rules, traces, open)
+    Ok(from_opened(cut, cfg, layers, rules, traces, open)?.map_pins(bf16_kept))
 }
 
 pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
