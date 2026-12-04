@@ -914,7 +914,9 @@ impl Hooks for Engine {
 pub(crate) fn sample_row(sampler: &mut Sampler) -> tessera_run::SampleRow {
     let c = sampler.config();
     let unit = sampler.unit();
-    tessera_run::SampleRow::new(c.temperature, c.top_p, c.min_p, unit, c.top_k as u32)
+    // A top_k past `u32` keeps every candidate, like the host.
+    let top_k = c.top_k.min(u32::MAX as usize) as u32;
+    tessera_run::SampleRow::new(c.temperature, c.top_p, c.min_p, unit, top_k)
 }
 
 impl Engine {
@@ -932,8 +934,26 @@ impl Engine {
         let (picks, vocab) = (crate::ends(rows), self.vocab.ok_or(Error::Scores)?);
         let wants = Wants::role(&self.graph, self.full, Role::Logits);
         let out = self.run(rows, &picks, Head::Full(None), wants)?[0];
-        let ids = self.runner.sample_rows(out, vocab, params)?;
+        let ids = match self.runner.sample_rows(out, vocab, params)? {
+            Some(ids) => ids,
+            // Packed logits draw on the host, with the same units.
+            None => {
+                let mut logits = self.read_floats(out, picks.len() * vocab)?;
+                let mut ids = Vec::with_capacity(params.len());
+                for (row, p) in logits.chunks_mut(vocab).zip(params) {
+                    let sampler = Sampler::new(Sampling {
+                        temperature: p.temp,
+                        top_p: p.top_p,
+                        top_k: p.top_k as usize,
+                        min_p: p.min_p,
+                        seed: Some(0),
+                    });
+                    ids.push(sampler.weights(row, None, &[]).draw(p.unit));
+                }
+                ids
+            }
+        };
         self.report();
-        ids.ok_or(Error::Scores)
+        Ok(ids)
     }
 }

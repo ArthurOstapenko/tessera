@@ -1,12 +1,12 @@
-//! On-GPU ROCm top-k/top-p/min-p/temperature sampler for F32 logits.
+//! On-GPU top-k/top-p/min-p/temperature sampler for F32 logits.
 
 use crate::Error;
 use crate::device::{Device, DeviceBuffer, cached_source};
 use crate::launch::{KernelArgs, Launch, launch_grid};
 use tessera_mem::Backing;
 
-const SOURCE: &str = include_str!("rocm_sample.cu");
-const ENTRY: &str = "rocm_sample_f32";
+const SOURCE: &str = include_str!("sample.cu");
+const ENTRY: &str = "sample_f32";
 const THREADS: u32 = 256;
 
 /// Per-row sampling parameters passed directly to the device kernel.
@@ -32,14 +32,19 @@ impl SampleRow {
     }
 }
 
-/// Cached ROCm sampling kernel and reusable parameter/output buffers.
-pub struct RocmSampler<D: Device> {
+/// Cached sampling kernel and reusable parameter/output buffers.
+pub struct DeviceSampler<D: Device> {
     kernel: D::Kernel,
     params: Option<DeviceBuffer<D>>,
     out: Option<DeviceBuffer<D>>,
 }
 
-impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RocmSampler<D> {
+impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
+    /// Whether the kernel's 32-lane reductions match this device's waves.
+    pub fn supported(ctx: &D) -> bool {
+        ctx.platform().limits.lanes == 32
+    }
+
     pub fn open() -> Result<Self, Error> {
         Ok(Self {
             kernel: cached_source::<D>(SOURCE, ENTRY)?,
@@ -56,6 +61,29 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RocmSampler<D> {
         }
     }
 
+    /// Draws with `slot`'s sampler, or `None` for the host.
+    pub fn draw_in(
+        slot: &mut Option<Option<Self>>,
+        ctx: &D,
+        logits_ptr: u64,
+        vocab: usize,
+        rows: &[SampleRow],
+    ) -> Result<Option<Vec<u32>>, Error> {
+        // Infinite temperatures keep the host's meaning.
+        if !Self::supported(ctx) || rows.iter().any(|r| !r.temp.is_finite()) {
+            return Ok(None);
+        }
+        let opened = slot.get_or_insert_with(|| {
+            Self::open()
+                .inspect_err(|e| eprintln!("tessera: sampling on the host: {e}"))
+                .ok()
+        });
+        match opened {
+            Some(sampler) => sampler.draw(ctx, logits_ptr, vocab, rows).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Draws one token per row from device F32 `logits_ptr`.
     pub fn draw(
         &mut self,
@@ -66,6 +94,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RocmSampler<D> {
     ) -> Result<Vec<u32>, Error> {
         if rows.is_empty() {
             return Ok(Vec::new());
+        }
+        if !Self::supported(ctx) {
+            return Err(Error::Gpu("the sampler needs 32-lane waves"));
+        }
+        if rows.iter().any(|r| !r.temp.is_finite()) {
+            return Err(Error::Gpu("the sampler needs finite temperatures"));
         }
         let pbytes = std::mem::size_of_val(rows);
         let obytes = rows.len() * std::mem::size_of::<u32>();

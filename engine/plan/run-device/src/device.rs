@@ -119,8 +119,8 @@ pub(crate) struct Runner<D: Device> {
     kv: KvMem<D>,
     /// Per-slot device and host-landmark snapshots of recurrent kept state.
     snaps: crate::kv::StateSnaps<D>,
-    /// The ROCm token sampler, opened on the first sampled step.
-    sampler: Option<tessera_gpukit::sample::RocmSampler<D>>,
+    /// The token sampler, or `Some(None)` where it cannot compile.
+    sampler: Option<Option<tessera_gpukit::sample::DeviceSampler<D>>>,
     /// Per-runner recipe knobs for runtime execution policies.
     knobs: Knobs,
     /// Per-runner chip arch for scoped knob resolution.
@@ -876,7 +876,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn can_sample_rows(&self) -> bool {
-        D::BACKEND == Backend::Rocm
+        matches!(D::BACKEND, Backend::Cuda | Backend::Rocm) && !matches!(self.sampler, Some(None))
     }
 
     fn sample_rows(
@@ -886,17 +886,24 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         rows: &[tessera_run::SampleRow],
     ) -> Result<Option<Vec<u32>>, Error> {
         self.check_ready()?;
-        if D::BACKEND != Backend::Rocm || slot.form.dtype() != DType::F32 {
+        let plain = slot.form.dtype() == DType::F32 && !slot.form.narrow();
+        if rows.len() * vocab > slot.len {
+            return Err(
+                tessera_gpukit::Error::Gpu("the logits slot is shorter than its rows").into(),
+            );
+        }
+        if !self.can_sample_rows() || !plain {
             return Ok(None);
         }
         let ptr = self.buffer(slot).device_ptr() + slot.at(0) as u64;
-        let sampler = match &mut self.sampler {
-            Some(s) => s,
-            None => self
-                .sampler
-                .insert(tessera_gpukit::sample::RocmSampler::open()?),
-        };
-        Ok(Some(sampler.draw(self.ctx, ptr, vocab, rows)?))
+        use tessera_gpukit::sample::DeviceSampler;
+        Ok(DeviceSampler::draw_in(
+            &mut self.sampler,
+            self.ctx,
+            ptr,
+            vocab,
+            rows,
+        )?)
     }
 
     fn upload_weight(&mut self, weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
