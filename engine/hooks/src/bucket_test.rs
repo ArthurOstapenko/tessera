@@ -19,3 +19,14 @@ fn row_bucket_compact_nine() {
     assert_eq!(row_bucket(12), 12);
     assert_eq!(row_bucket(13), 16);
 }
+
+#[test]
+fn row_bucket_verify_rows() {
+    // 32 slots of MTP-2 verify plan 96 rows, not 128.
+    assert_eq!(row_bucket(64), 64);
+    assert_eq!(row_bucket(65), 96);
+    assert_eq!(row_bucket(96), 96);
+    assert_eq!(row_bucket(97), 128);
+    assert_eq!(row_bucket(250), 256);
+    assert_eq!(row_bucket(257), 512);
+}
