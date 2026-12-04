@@ -316,7 +316,7 @@ pub fn row_bucket(n: usize) -> usize {
     } else if n <= 64 {
         n.div_ceil(8) * 8
     } else if n <= 256 {
-        n.div_ceil(64) * 64
+        n.div_ceil(32) * 32
     } else if n <= tessera_engine_settings::FAST_MAX_ROWS {
         n.div_ceil(256) * 256
     } else {
