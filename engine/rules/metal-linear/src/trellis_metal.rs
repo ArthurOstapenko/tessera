@@ -693,6 +693,7 @@ tessera_lower::rule!("trellis_metal", propose, why = why, lacks = LACKS);
         self.site.turned,
         self.site.post,
         self.site.form.name(),
+        (self.site.x_bf16, self.site.y_bf16, self.site.o_bf16),
     )),
 )]
 struct PickedTrellisMetal {

@@ -751,7 +751,7 @@ enum Stage {
     source = self.port.source(self.tune, self.entry.entry),
     launches = picked_launches,
     load = picked_load,
-    load_key = load_key((self.sizes(), self.bf16)),
+    load_key = load_key((self.sizes(), self.bf16, self.threads, self.group_bytes)),
 )]
 struct Picked {
     stage: Stage,

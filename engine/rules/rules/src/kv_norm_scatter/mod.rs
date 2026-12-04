@@ -118,6 +118,7 @@ impl KvNormScatter {
         let base = tessera_lower::load_key((
             (
                 self.tok_rows,
+                self.total_width,
                 self.heads,
                 self.q_heads,
                 self.q_stride,

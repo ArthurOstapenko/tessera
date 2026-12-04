@@ -420,7 +420,7 @@ struct CountingMade {
 
 impl std::fmt::Debug for CountingMade {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("counting_made")
+        write!(f, "counting_made {} {}", self.scale, self.loads.is_some())
     }
 }
 
@@ -719,6 +719,23 @@ fn unmeasured_caches_chip_model() {
         gb10_device().seconds(&other, 16_777_216)
     );
     assert_eq!(other_loads.load(Ordering::Relaxed), 2);
+}
+
+/// Debug builds catch a load_key missing a read field.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "load_key misses a field")]
+fn unmeasured_key_misses_field() {
+    let dev = gb10_device();
+    let made = |scale| CountingMade {
+        calls: Arc::default(),
+        loads: Some(Arc::default()),
+        key: Some(3),
+        scale,
+    };
+    // Without the check, the scaled kernel gets the plain estimate.
+    dev.seconds(&made(false), 16_777_216);
+    dev.seconds(&made(true), 16_777_216);
 }
 
 #[test]

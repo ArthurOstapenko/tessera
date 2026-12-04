@@ -112,6 +112,7 @@ fn tile_key(s: &Coded, bm: usize, ks: usize) -> u64 {
         s.turned,
         s.post,
         s.form.name(),
+        (s.x_bf16, s.y_bf16, s.o_bf16),
         (bm, ks),
     ))
 }

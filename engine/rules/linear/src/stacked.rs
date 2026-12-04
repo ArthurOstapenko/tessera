@@ -117,7 +117,8 @@ fn stacked(
     load = stacked_load,
     load_key = tessera_lower::load_key((
         self.len, self.rows, self.n, self.k, self.block, self.first,
-        self.col_step, self.k_step, self.form.name(), self.mode, self.ahead,
+        self.col_step, self.k_step, self.mode, self.ahead,
+        (self.x_form.name(), self.form.name(), self.out_form.name()),
     )),
 )]
 pub(crate) struct Stacked {
