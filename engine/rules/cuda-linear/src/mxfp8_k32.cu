@@ -130,19 +130,22 @@ TESSERA_FN void mk_stream(
     bool hn_bf16 = (flags & MK_HN_BF16) != 0u;
     bool y_bf16 = (flags & MK_Y_BF16) != 0u;
 
-    // Cache x in registers across streams for RM=1, K<=512.
+    // Cache x across streams for RM=1, K<=512.
+    bool reg_x8 = (HC_MIX && RM == 1u) && (nblk <= 8u);
     bool reg_x = (HC_MIX && RM == 1u) && (nblk <= 16u);
+    u32 rg = reg_x8 ? (lane >> 2u) : grp0;
+    u32 ro = reg_x8 ? ((lane & 3u) << 3u) : (half << 4u);
     float4 rx0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 rx1 = rx0;
-    float4 rx2 = rx0;
-    float4 rx3 = rx0;
+    float4 rx1 = rx0, rx2 = rx0, rx3 = rx0;
     if constexpr (HC_MIX && RM == 1u) {
-        if (reg_x && grp0 < nblk) {
-            u64 base = u64(m0) * u64(k) + u64((grp0 << 5u) + (half << 4u));
+        if (reg_x && rg < nblk) {
+            u64 base = u64(m0) * u64(k) + u64((rg << 5u) + ro);
             rx0 = mk_ld_e4(x, base, x_bf16);
             rx1 = mk_ld_e4(x, base + 4ull, x_bf16);
-            rx2 = mk_ld_e4(x, base + 8ull, x_bf16);
-            rx3 = mk_ld_e4(x, base + 12ull, x_bf16);
+            if (!reg_x8) {
+                rx2 = mk_ld_e4(x, base + 8ull, x_bf16);
+                rx3 = mk_ld_e4(x, base + 12ull, x_bf16);
+            }
         }
     }
 
@@ -161,13 +164,19 @@ TESSERA_FN void mk_stream(
         for (u32 r = 0u; r < RM; r++) acc[r] = 0.0f;
 
         if (reg_x) {
-            if (grp0 < nblk) {
-                const u8* gp = rp + u64(grp0) * 33ull;
-                bool safe_word = not_last_row || (grp0 + 1u < nblk) || (half == 0u);
+            if (rg < nblk) {
+                const u8* gp = rp + u64(rg) * 33ull;
+                bool safe_word = not_last_row || (rg + 1u < nblk) || (ro + (reg_x8 ? 8u : 16u) < 32u);
                 float sc = mk_e8m0(__ldg(gp));
-                uint4 q = mk_ld_u8x16(gp + 1u + (half << 4u), safe_word);
-                float dot = mk_fma8(0.0f, prim::from_e4m3x4(q.x), prim::from_e4m3x4(q.y), rx0, rx1);
-                dot = mk_fma8(dot, prim::from_e4m3x4(q.z), prim::from_e4m3x4(q.w), rx2, rx3);
+                float dot;
+                if (reg_x8) {
+                    uint2 q = mk_ld_u8x8(gp + 1u + ro, safe_word);
+                    dot = mk_fma8(0.0f, prim::from_e4m3x4(q.x), prim::from_e4m3x4(q.y), rx0, rx1);
+                } else {
+                    uint4 q = mk_ld_u8x16(gp + 1u + ro, safe_word);
+                    dot = mk_fma8(0.0f, prim::from_e4m3x4(q.x), prim::from_e4m3x4(q.y), rx0, rx1);
+                    dot = mk_fma8(dot, prim::from_e4m3x4(q.z), prim::from_e4m3x4(q.w), rx2, rx3);
+                }
                 acc[0] = fmaf(sc, dot, acc[0]);
             }
         } else {

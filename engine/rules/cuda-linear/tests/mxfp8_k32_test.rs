@@ -293,14 +293,17 @@ fn check_select_guards() {
     let p_exp = lower(&g_exposed, 0, &[(Rows, 3)], &dev).expect("lower exposed");
     assert!(p_exp.steps.iter().all(|s| s.rule != "cuda_hc_up_mix_mxfp8"));
 
-    // K % 256 == 0 must skip both K32 rules.
+    // K % 256 == 0 skips mm_k32, but fuses hc_up_mix.
     let g_mm256 = mm_graph(2560, 256);
+    let g_hc256 = hc_up_graph(4, 2048, 256, false, false);
     let g_hc512 = hc_up_graph(4, 64, 512, false, false);
     for m in [1u64, 3, 64] {
         let p_mm = lower(&g_mm256, 0, &[(Rows, m)], &dev).expect("lower mm256");
         assert!(p_mm.steps.iter().all(|s| s.rule != "cuda_mm_mxfp8_k32"));
-        let p_hc = lower(&g_hc512, 0, &[(Rows, m)], &dev).expect("lower hc512");
-        assert!(p_hc.steps.iter().all(|s| s.rule != "cuda_hc_up_mix_mxfp8"));
+        for g in [&g_hc256, &g_hc512] {
+            let p = lower(g, 0, &[(Rows, m)], &dev).expect("lower hc k256");
+            assert_eq!(p.steps[0].rule, "cuda_hc_up_mix_mxfp8");
+        }
     }
 }
 
@@ -365,6 +368,9 @@ fn hc_up_mxfp8_parity() {
         (129, 4, 64, 320, Compute::Bf16, true, false),
         (129, 4, 16, 384, Compute::Bf16, false, true),
         (256, 4, 128, 320, Compute::Bf16, true, false),
+        (1, 4, 256, 256, Compute::Bf16, true, false),
+        (1, 4, 64, 512, Compute::Exact, false, false),
+        (65, 4, 128, 256, Compute::Bf16, true, false),
         (33, 2, 64, 640, Compute::Bf16, true, false),
         (19, 4, 32, 32, Compute::Exact, false, false),
     ] {
@@ -481,70 +487,58 @@ fn bench_qwen38_mxfp8_k32() {
     };
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let mut rng = Noise(42);
-
-    let time_pair = |tag: &str,
-                     g: &Graph,
-                     pin_key: &str,
-                     w_mx: &Tensor,
-                     w_bf: &Tensor,
-                     m: usize,
-                     ins: &[Tensor]| {
-        let dev_mx = Device::guess(&settings)
-            .pinned(Pins::all(BF16_FORM).pin(pin_key, mx8))
+    let run_one = |g: &Graph, pins: Pins, w: &Tensor, m: usize, ins: &[Tensor]| {
+        let dev = Device::guess(&settings)
+            .pinned(pins)
             .with_compute(Compute::Bf16);
-        let dev_bf = Device::guess(&settings)
-            .pinned(Pins::all(BF16_FORM))
-            .with_compute(Compute::Bf16);
-        let plan_mx = lower(g, 0, &[(Rows, m as u64)], &dev_mx).unwrap();
-        let plan_bf = lower(g, 0, &[(Rows, m as u64)], &dev_bf).unwrap();
-        let names_mx: Vec<_> = plan_mx.steps.iter().map(|s| s.kernel.name()).collect();
-        let names_bf: Vec<_> = plan_bf.steps.iter().map(|s| s.kernel.name()).collect();
-        let (n_mx, n_bf) = (plan_mx.steps.len(), plan_bf.steps.len());
-        let mut r_mx = open(plan_mx, &settings).unwrap();
-        let mut r_bf = open(plan_bf, &settings).unwrap();
-        r_mx.load(0, w_mx.view()).unwrap();
-        r_bf.load(0, w_bf.view()).unwrap();
+        let plan = lower(g, 0, &[(Rows, m as u64)], &dev).unwrap();
+        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        let n = plan.steps.len();
+        let mut r = open(plan, &settings).unwrap();
+        r.load(0, w.view()).unwrap();
         let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-        r_mx.run(&views).unwrap();
-        r_bf.run(&views).unwrap();
+        r.run(&views).unwrap();
         let iters = if m >= 1024 { 50 } else { 300 };
-        let us_mx: f64 = (0..n_mx)
-            .map(|s| r_mx.repeat(s, iters).unwrap() * 1e6)
-            .sum();
-        let us_bf: f64 = (0..n_bf)
-            .map(|s| r_bf.repeat(s, iters).unwrap() * 1e6)
-            .sum();
-        println!(
-            "{tag} M={m:4}: MXFP8={us_mx:7.2} us {names_mx:?} | BF16={us_bf:7.2} us {names_bf:?} | speedup={:.2}x",
-            us_bf / us_mx
-        );
+        let us: f64 = (0..n).map(|s| r.repeat(s, iters).unwrap() * 1e6).sum();
+        (us, names)
     };
-
-    let g_hc = hc_up_graph(4, 2560, 320, false, false);
-    let up_raw: Vec<f32> = (0..10240 * 320).map(|_| rng.draw() * 0.25).collect();
-    let up_mx = Tensor::f32(vec![10240, 320], mx8.roundtrip(&up_raw));
-    let up_bf = Tensor::f32(vec![10240, 320], BF16_FORM.roundtrip(&up_raw));
-    for m in [1usize, 3, 4, 8, 16, 1024] {
-        let down = Tensor::f32(
-            vec![m, 320],
-            BF16_FORM.roundtrip(&(0..m * 320).map(|_| rng.draw() * 0.5).collect::<Vec<_>>()),
-        );
-        let hn = Tensor::f32(
-            vec![m, 10240],
-            BF16_FORM.roundtrip(&(0..m * 10240).map(|_| rng.draw() * 0.5).collect::<Vec<_>>()),
-        );
-        time_pair("hc_up", &g_hc, "up", &up_mx, &up_bf, m, &[down, hn]);
-    }
-
-    let g_mm = mm_graph(2560, 320);
-    let w_raw: Vec<f32> = (0..2560 * 320).map(|_| rng.draw() * 0.25).collect();
-    let w_mx = Tensor::f32(vec![2560, 320], mx8.roundtrip(&w_raw));
-    let w_bf = Tensor::f32(vec![2560, 320], BF16_FORM.roundtrip(&w_raw));
-    for m in [1usize, 3, 4, 8, 16, 1280, 2048] {
-        let x = Tensor::f32(
-            vec![m, 320],
-            BF16_FORM.roundtrip(&(0..m * 320).map(|_| rng.draw() * 0.5).collect::<Vec<_>>()),
-        );
-        time_pair("shared_down", &g_mm, "w", &w_mx, &w_bf, m, &[x]);
-    }
+    let rand_bf = |rng: &mut Noise, r: usize, c: usize, s: f32| {
+        let v: Vec<f32> = (0..r * c).map(|_| rng.draw() * s).collect();
+        Tensor::f32(vec![r, c], BF16_FORM.roundtrip(&v))
+    };
+    let mut bench = |tag: &str, g: &Graph, key: &str, rows: usize, k: usize, ms: &[usize], hc| {
+        let raw: Vec<f32> = (0..rows * k).map(|_| rng.draw() * 0.25).collect();
+        let w_mx = Tensor::f32(vec![rows, k], mx8.roundtrip(&raw));
+        let w_bf = Tensor::f32(vec![rows, k], BF16_FORM.roundtrip(&raw));
+        for &m in ms {
+            let mut ins = vec![rand_bf(&mut rng, m, k, 0.5)];
+            if hc {
+                ins.push(rand_bf(&mut rng, m, rows, 0.5));
+            }
+            let (us_mx, nm_mx) = run_one(g, Pins::all(BF16_FORM).pin(key, mx8), &w_mx, m, &ins);
+            let (us_bf, nm_bf) = run_one(g, Pins::all(BF16_FORM), &w_bf, m, &ins);
+            println!(
+                "{tag} M={m:4}: MXFP8={us_mx:7.2} us {nm_mx:?} | BF16={us_bf:7.2} us {nm_bf:?} | {:.2}x",
+                us_bf / us_mx
+            );
+        }
+    };
+    bench(
+        "hc_up",
+        &hc_up_graph(4, 2560, 320, false, false),
+        "up",
+        10240,
+        320,
+        &[1, 3, 4, 8, 16, 1024],
+        true,
+    );
+    bench(
+        "shared_down",
+        &mm_graph(2560, 320),
+        "w",
+        2560,
+        320,
+        &[1, 3, 4, 8, 16, 1280, 2048],
+        false,
+    );
 }

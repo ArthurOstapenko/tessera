@@ -523,7 +523,7 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
         let [n, k] = up_node.shape[..] else {
             continue;
         };
-        if !k.is_multiple_of(32) || k.is_multiple_of(256) {
+        if !k.is_multiple_of(32) {
             continue;
         }
         if n != hc * h
