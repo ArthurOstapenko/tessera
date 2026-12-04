@@ -2185,6 +2185,7 @@ dependencies = [
  "minijinja-contrib",
  "serde",
  "serde_json",
+ "tessera-testkit",
 ]
 
 [[package]]

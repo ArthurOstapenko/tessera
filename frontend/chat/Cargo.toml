@@ -14,3 +14,6 @@ minijinja = { version = "3", features = ["json", "loop_controls", "preserve_orde
 minijinja-contrib = { version = "3", features = ["pycompat"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+tessera-testkit = { workspace = true }

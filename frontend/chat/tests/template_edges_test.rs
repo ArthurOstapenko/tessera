@@ -707,3 +707,28 @@ fn inkling2_tool_history() {
         INKLING_HISTORY
     );
 }
+
+#[test]
+fn compat_template_fallback() {
+    let dir = tessera_testkit::scratch(&format!("chat-compat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let compat = dir.join("tokenizer-compat");
+    std::fs::create_dir_all(&compat).unwrap();
+
+    let empty_cfg = r#"{"eos_token": "<|im_end|>"}"#;
+    assert!(Template::from_config(&dir, empty_cfg).unwrap().is_none());
+
+    std::fs::write(compat.join("chat_template.jinja"), "compat:{{ eos_token }}").unwrap();
+    let from_compat = Template::from_config(&dir, empty_cfg).unwrap().unwrap();
+    assert_eq!(from_compat.render(&[], true).unwrap(), "compat:<|im_end|>");
+
+    std::fs::write(dir.join("chat_template.jinja"), "root:{{ eos_token }}").unwrap();
+    let from_root = Template::from_config(&dir, empty_cfg).unwrap().unwrap();
+    assert_eq!(from_root.render(&[], true).unwrap(), "root:<|im_end|>");
+
+    let inline_cfg = r#"{"eos_token": "<|im_end|>", "chat_template": "inline:{{ eos_token }}"}"#;
+    let from_inline = Template::from_config(&dir, inline_cfg).unwrap().unwrap();
+    assert_eq!(from_inline.render(&[], true).unwrap(), "inline:<|im_end|>");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

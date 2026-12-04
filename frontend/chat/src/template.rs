@@ -637,7 +637,14 @@ impl Template {
         // Newer repositories keep the template in its own file.
         let source = match config.chat_template {
             Some(source) => Some(source),
-            None => std::fs::read_to_string(dir.join("chat_template.jinja")).ok(),
+            None => std::fs::read_to_string(dir.join("chat_template.jinja"))
+                .ok()
+                .or_else(|| {
+                    std::fs::read_to_string(
+                        dir.join("tokenizer-compat").join("chat_template.jinja"),
+                    )
+                    .ok()
+                }),
         };
         let bos = config.bos_token.map(SpecialToken::text);
         let eos = config.eos_token.map(SpecialToken::text);

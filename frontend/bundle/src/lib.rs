@@ -263,8 +263,10 @@ impl ChatConfig {
     /// The end token, when a chat template is also given.
     fn eos_token(&self) -> Result<Option<String>, Failure> {
         let config: serde_json::Value = serde_json::from_str(&self.text)?;
+        let file = |p| self.dir.join(p).is_file();
         let templated = config.get("chat_template").is_some_and(|t| !t.is_null())
-            || self.dir.join("chat_template.jinja").is_file();
+            || file("chat_template.jinja")
+            || file("tokenizer-compat/chat_template.jinja");
         let eos = &config["eos_token"];
         let eos = eos.as_str().or_else(|| eos["content"].as_str());
         Ok(eos.filter(|_| templated).map(str::to_owned))
@@ -284,9 +286,7 @@ impl Overrides {
     pub fn new(files: serde_json::Map<String, serde_json::Value>) -> Self {
         Self {
             files,
-            trust_template: false,
-            device_embed: false,
-            vision_path: None,
+            ..Self::default()
         }
     }
 
@@ -320,10 +320,8 @@ impl Overrides {
 
     /// Overridden chat template from `tokenizer_config.json`, if set.
     pub(crate) fn chat_template(&self) -> Option<&str> {
-        self.files
-            .get("tokenizer_config.json")?
-            .get("chat_template")?
-            .as_str()
+        let cfg = self.files.get("tokenizer_config.json")?;
+        cfg.get("chat_template")?.as_str()
     }
 
     /// Sets `key` in `file`'s table, over any value there.
@@ -340,14 +338,11 @@ impl Overrides {
     /// The tables for files in `folder`, keyed from inside it.
     pub fn under(&self, folder: &str) -> Self {
         let prefix = format!("{folder}/");
-        let mut files = serde_json::Map::new();
-        for (key, table) in &self.files {
-            if let Some(inner) = key.strip_prefix(&prefix) {
-                files.insert(inner.into(), table.clone());
-            }
-        }
+        let keep = |(k, t): (&String, &serde_json::Value)| {
+            k.strip_prefix(&prefix).map(|s| (s.into(), t.clone()))
+        };
         Self {
-            files,
+            files: self.files.iter().filter_map(keep).collect(),
             trust_template: self.trust_template,
             device_embed: self.device_embed,
             vision_path: self.vision_path.clone(),
@@ -778,20 +773,14 @@ pub fn load_tapped(
         .step
         .ok_or_else(|| format!("{} has no step graph yet", arch.name))?;
     let ask = arch::Ask {
-        dir,
-        sizes,
         user,
         steps,
-        overrides,
         manifest,
         taps,
-        json: &json,
+        ..arch::Ask::plain(dir, sizes, overrides, &json)
     };
     let built = step(arch, &ask).map_err(|e| names::context(e, arch.name, None))?;
-    let ple = match arch.ple {
-        Some(ple) => ple(&ask, &built.1)?,
-        None => None,
-    };
+    let ple = arch.ple.map(|p| p(&ask, &built.1)).transpose()?.flatten();
     let vision = arch.vision.map(|v| v(&ask)).transpose()?.flatten();
     let audio = arch.audio.map(|a| a(&ask)).transpose()?.flatten();
     dressed(dir, built, Some(json), ple, vision, audio, overrides)
