@@ -862,7 +862,7 @@ fn mix_launches(k: &ListedMix, step: &Step) -> Vec<Launch> {
 }
 
 /// Ragged or whole attention: listed keys, sinks, or bias.
-pub(crate) fn site(tree: &Tree, at: T) -> Option<(Sizes, [T; 8])> {
+pub fn site(tree: &Tree, at: T) -> Option<(Sizes, [T; 8])> {
     let node = tree.node(at);
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
