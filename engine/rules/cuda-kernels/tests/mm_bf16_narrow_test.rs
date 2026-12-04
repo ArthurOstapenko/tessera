@@ -1,18 +1,19 @@
 //! Selection and live CUDA parity tests for `cuda_mm_bf16_narrow`.
 
+mod common;
+
 use tessera_cuda_kernels as _;
 use tessera_linear as _;
 
-use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::{Asked, Platform};
+use common::{exec, group_kb, live_device, to_f32, tok_port};
+use tessera_gpukit::backend::Backend;
+use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Hidden, Rows};
-use tessera_graph::{Act, DType, Dim, EntryKind, Graph, PathSeg, Port, Role, TensorType};
+use tessera_graph::{Act, DType, Dim, EntryKind, Graph, PathSeg, Role};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Compute, Device, Limits, Pins, Settings, Source, lower};
-use tessera_run::open;
-use tessera_run_device::testing::runs;
+use tessera_lower::{Compute, Device, Pins, Settings, Source, lower};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Linear, Model, Weights};
 
@@ -32,39 +33,15 @@ enum Epi {
 }
 
 fn cuda_plat(arch: &str, name: &str, units: usize, bw_gbs: f64) -> Platform {
-    Platform::new(Asked {
-        backend: "cuda",
-        arch: arch.into(),
-        name: name.into(),
-        driver: String::new(),
-        limits: Limits {
-            group_bytes: 96 * 1024,
-            ..Limits::assumed()
-        },
-        units,
-        bandwidth: bw_gbs * 1e9,
-        integrated: arch.starts_with("sm_121"),
-        memory: 32 << 30,
-    })
+    common::cuda_plat([arch, name], group_kb(96), units, bw_gbs * 1e9)
 }
 
 fn live_cuda() -> Option<(Settings, Device)> {
-    if picked() != Some(Backend::Cuda) {
-        return None;
-    }
-    let settings = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(Backend::Cuda))?;
-    let probe = lower(
-        &narrow_graph(64, 4, Epi::Plain, false),
-        0,
-        &[(Rows, 2)],
-        &Device::guess(&settings).pinned(Pins::all(BF16_FORM)),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
-    let dev = Device::guess(&settings).on(platform);
-    Some((settings, dev))
+    live_device(Backend::Cuda, |s| {
+        let g = narrow_graph(64, 4, Epi::Plain, false);
+        let dev = Device::guess(s).pinned(Pins::all(BF16_FORM));
+        lower(&g, 0, &[(Rows, 2)], &dev).unwrap()
+    })
 }
 
 fn narrow_graph(k: u64, n: u64, epi: Epi, prep_act: bool) -> Graph {
@@ -73,28 +50,19 @@ fn narrow_graph(k: u64, n: u64, epi: Epi, prep_act: bool) -> Graph {
         Dim::fixed(Hidden, k),
         Dim::fixed(OUT, n),
     ]);
-    let x_port = Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Rows, Hidden], DType::F32),
-    };
+    let x_port = tok_port([Rows, Hidden], DType::F32);
     let mut path = vec![PathSeg::Field("w".into())];
     let w = Linear::declare(&m, &mut path, &[Hidden.into(), OUT.into()]);
     let out = match epi {
         Epi::Bias => {
-            let b_port = Port {
-                role: Role::Tokens,
-                ty: TensorType::new([OUT], DType::F32),
-            };
+            let b_port = tok_port([OUT], DType::F32);
             let [x, b] = m.entry(EntryKind::Step, [x_port, b_port]);
             let x = if prep_act { x.scale(1.0) } else { x };
             let b = if prep_act { b.scale(1.0) } else { b };
             x.matmul(&w).add(&b)
         }
         Epi::Residual => {
-            let r_port = Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, OUT], DType::F32),
-            };
+            let r_port = tok_port([Rows, OUT], DType::F32);
             let [x, r] = m.entry(EntryKind::Step, [x_port, r_port]);
             let x = if prep_act { x.scale(1.0) } else { x };
             let r = if prep_act { r.rms(1e-6) } else { r };
@@ -125,10 +93,7 @@ fn multi_consumer_graph(k: u64, n: u64) -> Graph {
         Dim::fixed(Hidden, k),
         Dim::fixed(OUT, n),
     ]);
-    let x_port = Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Rows, Hidden], DType::F32),
-    };
+    let x_port = tok_port([Rows, Hidden], DType::F32);
     let mut path = vec![PathSeg::Field("w".into())];
     let w = Linear::declare(&m, &mut path, &[Hidden.into(), OUT.into()]);
     let [x] = m.entry(EntryKind::Step, [x_port]);
@@ -172,18 +137,6 @@ fn quant_bf16(v: f32) -> f32 {
     let bits = v.to_bits();
     let round = ((bits >> 16) & 1) + 0x7fff;
     f32::from_bits(bits.wrapping_add(round) & 0xffff_0000)
-}
-
-fn to_f32_vec(t: &Tensor) -> Vec<f32> {
-    if let Ok(fs) = t.floats() {
-        return fs.to_vec();
-    }
-    let raw = t.bytes();
-    raw.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[lo, hi]| f32::from_bits(u32::from(u16::from_le_bytes([lo, hi])) << 16))
-        .collect()
 }
 
 fn pins_combo(x_bf16: bool, y_bf16: bool) -> Pins {
@@ -333,11 +286,8 @@ fn check_case(
     let want = run(&g, std::slice::from_ref(&w), 0, &inputs).unwrap();
     let want_f = want[0].floats().unwrap();
 
-    let mut runner = open(plan, settings).unwrap();
-    runner.load(0, w.view()).unwrap();
-    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    let got = runner.run(&views).unwrap();
-    let got_f = to_f32_vec(&got[0]);
+    let got = exec(plan, std::slice::from_ref(&w), &inputs, settings);
+    let got_f = to_f32(&got[0]);
 
     let diff = max_abs_diff(&got_f, want_f);
     let cos = cosine(&got_f, want_f);
@@ -416,9 +366,7 @@ fn narrow_live_fp32_range() {
             std::slice::from_ref(&x),
         )
         .unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        runner.load(0, w.view()).unwrap();
-        let got = runner.run(&[x.view()]).unwrap();
+        let got = exec(plan, std::slice::from_ref(&w), &[&x], &settings);
         let g = got[0].floats().unwrap();
         let e = want[0].floats().unwrap();
         for (idx, (&gv, &ev)) in g.iter().zip(e.iter()).enumerate() {
@@ -445,9 +393,7 @@ fn narrow_live_fp32_range() {
         }
         let x = Tensor::f32(vec![4, 64], x_vals);
         let w = Tensor::f32(vec![4, 64], w_vals);
-        let mut runner = open(plan, &settings).unwrap();
-        runner.load(0, w.view()).unwrap();
-        let got = runner.run(&[x.view()]).unwrap();
+        let got = exec(plan, std::slice::from_ref(&w), &[&x], &settings);
         for &v in got[0].floats().unwrap() {
             assert!(!v.is_nan(), "NaN produced for extreme +/-1e38 input");
         }
@@ -502,9 +448,7 @@ fn narrow_live_bf16_round() {
         }
         let x = Tensor::f32(vec![rows, 64], x_vals);
         let w = Tensor::f32(vec![4, 64], w_vals);
-        let mut runner = open(plan, &settings).unwrap();
-        runner.load(0, w.view()).unwrap();
-        let got = runner.run(&[x.view()]).unwrap();
+        let got = exec(plan, std::slice::from_ref(&w), &[&x], &settings);
         let got_f = got[0].floats().unwrap();
         let diff = max_abs_diff(got_f, &want);
         let cos = cosine(got_f, &want);

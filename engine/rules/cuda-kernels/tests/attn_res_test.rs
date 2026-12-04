@@ -1,193 +1,102 @@
 //! Lowering selection and CUDA/ROCm GPU parity tests for fused `attn_res`.
 
+mod common;
+
 use tessera_cuda_kernels as _;
 use tessera_kernels as _;
 use tessera_rocm_kernels as _;
 
+use common::{assert_entries, diff_cos, exec, fill_f32, live_platform, tuned};
 use tessera_device::module_text;
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Op, Output, PathSeg, Port, Role,
-    Row, Shape, Stage, TensorType, View, Weight,
+    DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, PathSeg, Port, Role, Row,
+    Stage, TensorType, View, Weight,
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::module::module;
 use tessera_lower::{Device, Limits, Pins, Settings, explain, lower};
-use tessera_run::open;
-use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-
-fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
-    let id = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op,
-        args,
-        ty,
-        numerics: None,
-    });
-    id
-}
+use tessera_testkit::Noise;
+use tessera_testkit::graphs::push_node;
 
 fn attn_res_graph(prev: u64, width: u64, queries: u64, rms_last: bool) -> Graph {
     let depth = prev + 1;
-    let rows = DimExpr::from(Rows);
     let mut g = Graph::new(vec![Dim::bounded(Rows, 2048)]);
-    let j_ty = TensorType::new(vec![rows.clone(), (prev * width).into()], DType::F32);
-    let p_ty = TensorType::new(vec![rows.clone(), width.into()], DType::F32);
+    // An F32 type of rows by `tail`.
+    let row_ty = |tail: &[u64]| {
+        let mut dims = vec![DimExpr::from(Rows)];
+        for &d in tail {
+            dims.push(d.into());
+        }
+        TensorType::new(dims, DType::F32)
+    };
+    let reshape = |g: &mut Graph, arg: NodeId, tail: &[u64]| {
+        let ty = row_ty(tail);
+        let op = Op::View(View::Reshape(ty.shape.clone()));
+        push_node(g, op, vec![arg], ty)
+    };
+    let row = |g: &mut Graph, stage: Stage, arg: NodeId, tail: &[u64]| {
+        push_node(g, Op::Row(Row(vec![stage])), vec![arg], row_ty(tail))
+    };
+    let j_ty = row_ty(&[prev * width]);
+    let p_ty = row_ty(&[width]);
     let q_ty = TensorType::new(vec![queries.into(), width.into()], DType::F32);
     g.weights.push(Weight {
         path: vec![PathSeg::Field("q".into())],
         ty: q_ty.clone(),
     });
-    let joined = push(
-        &mut g,
-        Op::Input { entry: 0, port: 0 },
-        Vec::new(),
-        j_ty.clone(),
-    );
-    let partial = push(
-        &mut g,
-        Op::Input { entry: 0, port: 1 },
-        Vec::new(),
-        p_ty.clone(),
-    );
-    let q = push(&mut g, Op::Weight(0), Vec::new(), q_ty);
+    let input = |port| Op::Input { entry: 0, port };
+    let joined = push_node(&mut g, input(0), Vec::new(), j_ty.clone());
+    let partial = push_node(&mut g, input(1), Vec::new(), p_ty.clone());
+    let q = push_node(&mut g, Op::Weight(0), Vec::new(), q_ty);
     let last = if rms_last {
-        push(
-            &mut g,
-            Op::Row(Row(vec![Stage::Rms { eps: 1e-6 }])),
-            vec![partial],
-            p_ty.clone(),
-        )
+        row(&mut g, Stage::Rms { eps: 1e-6 }, partial, &[width])
     } else {
         partial
     };
-    let u_prev = push(
+    let u_prev = reshape(&mut g, joined, &[prev, width]);
+    let concat = Op::View(View::Concat);
+    let u_flat = push_node(
         &mut g,
-        Op::View(View::Reshape(Shape(vec![
-            rows.clone(),
-            prev.into(),
-            width.into(),
-        ]))),
-        vec![joined],
-        TensorType::new(vec![rows.clone(), prev.into(), width.into()], DType::F32),
-    );
-    let u_flat = push(
-        &mut g,
-        Op::View(View::Concat),
+        concat.clone(),
         vec![joined, last],
-        TensorType::new(vec![rows.clone(), (depth * width).into()], DType::F32),
+        row_ty(&[depth * width]),
     );
-    let u = push(
-        &mut g,
-        Op::View(View::Reshape(Shape(vec![
-            rows.clone(),
-            depth.into(),
-            width.into(),
-        ]))),
-        vec![u_flat],
-        TensorType::new(vec![rows.clone(), depth.into(), width.into()], DType::F32),
-    );
-    let s_prev = push(
+    let u = reshape(&mut g, u_flat, &[depth, width]);
+    let s_prev = push_node(
         &mut g,
         Op::Matmul,
         vec![u_prev, q],
-        TensorType::new(vec![rows.clone(), prev.into(), queries.into()], DType::F32),
+        row_ty(&[prev, queries]),
     );
-    let s_prev_f = push(
+    let s_prev_f = reshape(&mut g, s_prev, &[prev * queries]);
+    let s_last = push_node(&mut g, Op::Matmul, vec![last, q], row_ty(&[queries]));
+    let s_cat = push_node(
         &mut g,
-        Op::View(View::Reshape(Shape(vec![
-            rows.clone(),
-            (prev * queries).into(),
-        ]))),
-        vec![s_prev],
-        TensorType::new(vec![rows.clone(), (prev * queries).into()], DType::F32),
-    );
-    let s_last = push(
-        &mut g,
-        Op::Matmul,
-        vec![last, q],
-        TensorType::new(vec![rows.clone(), queries.into()], DType::F32),
-    );
-    let s_cat = push(
-        &mut g,
-        Op::View(View::Concat),
+        concat,
         vec![s_prev_f, s_last],
-        TensorType::new(vec![rows.clone(), (depth * queries).into()], DType::F32),
+        row_ty(&[depth * queries]),
     );
-    let s_3d = push(
-        &mut g,
-        Op::View(View::Reshape(Shape(vec![
-            rows.clone(),
-            depth.into(),
-            queries.into(),
-        ]))),
-        vec![s_cat],
-        TensorType::new(vec![rows.clone(), depth.into(), queries.into()], DType::F32),
-    );
-    let s_t = push(
-        &mut g,
-        Op::View(View::Permute(vec![0, 2, 1])),
-        vec![s_3d],
-        TensorType::new(vec![rows.clone(), queries.into(), depth.into()], DType::F32),
-    );
+    let s_3d = reshape(&mut g, s_cat, &[depth, queries]);
+    let turn = Op::View(View::Permute(vec![0, 2, 1]));
+    let s_t = push_node(&mut g, turn, vec![s_3d], row_ty(&[queries, depth]));
     let scale = (width as f32).sqrt().recip();
-    let s_sc = push(
-        &mut g,
-        Op::Row(Row(vec![Stage::Scale(scale)])),
-        vec![s_t],
-        TensorType::new(vec![rows.clone(), queries.into(), depth.into()], DType::F32),
-    );
-    let wt = push(
-        &mut g,
-        Op::Row(Row(vec![Stage::Softmax])),
-        vec![s_sc],
-        TensorType::new(vec![rows.clone(), queries.into(), depth.into()], DType::F32),
-    );
+    let s_sc = row(&mut g, Stage::Scale(scale), s_t, &[queries, depth]);
+    let wt = row(&mut g, Stage::Softmax, s_sc, &[queries, depth]);
     let out = if queries == 3 {
-        let u4 = push(
-            &mut g,
-            Op::View(View::Reshape(Shape(vec![
-                rows.clone(),
-                1u64.into(),
-                depth.into(),
-                width.into(),
-            ]))),
-            vec![u],
-            TensorType::new(
-                vec![rows.clone(), 1u64.into(), depth.into(), width.into()],
-                DType::F32,
-            ),
-        );
-        let ue = push(
-            &mut g,
-            Op::View(View::Expand {
-                axis: 1,
-                to: queries.into(),
-            }),
-            vec![u4],
-            TensorType::new(
-                vec![rows.clone(), queries.into(), depth.into(), width.into()],
-                DType::F32,
-            ),
-        );
-        push(
-            &mut g,
-            Op::Mix(2),
-            vec![ue, wt],
-            TensorType::new(vec![rows.clone(), queries.into(), width.into()], DType::F32),
-        )
+        let u4 = reshape(&mut g, u, &[1, depth, width]);
+        let expand = Op::View(View::Expand {
+            axis: 1,
+            to: queries.into(),
+        });
+        let ue = push_node(&mut g, expand, vec![u4], row_ty(&[queries, depth, width]));
+        push_node(&mut g, Op::Mix(2), vec![ue, wt], row_ty(&[queries, width]))
     } else {
-        let w1 = push(
-            &mut g,
-            Op::View(View::Reshape(Shape(vec![rows.clone(), depth.into()]))),
-            vec![wt],
-            TensorType::new(vec![rows.clone(), depth.into()], DType::F32),
-        );
-        push(&mut g, Op::Mix(1), vec![u, w1], p_ty.clone())
+        let w1 = reshape(&mut g, wt, &[depth]);
+        push_node(&mut g, Op::Mix(1), vec![u, w1], p_ty.clone())
     };
     g.entries.push(Entry {
         kind: EntryKind::Forward,
@@ -270,16 +179,14 @@ fn check_selection(platform: Platform, prefix: &str) {
         );
         assert_eq!(p.steps[0].kernel.name(), want);
         assert!(!explain(&g, 0, &[(Rows, m)], &dev).unwrap().has_fallbacks());
-        let mut set = dev.clone();
-        set.knobs.parse("attn_res:warps=9").unwrap();
+        let set = tuned(&dev, &["attn_res:warps=9"]);
         let same = lower(&g, 0, &[(Rows, m)], &set).unwrap();
         assert_eq!(
             same.steps[0].kernel.identity(),
             p.steps[0].kernel.identity()
         );
         // A rows entry holds for plans of 16 rows alone.
-        let mut ranged = dev.clone();
-        ranged.knobs.parse("attn_res:warps=4,rows=16..32").unwrap();
+        let ranged = tuned(&dev, &["attn_res:warps=4,rows=16..32"]);
         let ranged = lower(&g, 0, &[(Rows, m)], &ranged).unwrap();
         let kept = ranged.steps[0].kernel.identity() == p.steps[0].kernel.identity();
         assert_eq!(kept, m < 16, "rows={m}");
@@ -295,16 +202,14 @@ fn check_selection(platform: Platform, prefix: &str) {
 #[test]
 fn cuda_attn_res_selection() {
     let src = module_text(module("kernels/attn_res", tessera_lower::Backend::Cuda).unwrap());
-    assert!(src.contains("attn_res_n1("));
-    assert!(src.contains("attn_res_n3("));
+    assert_entries(src, &["attn_res_n1(", "attn_res_n3("]);
     check_selection(cuda_platform(), "attn_res_cuda");
 }
 
 #[test]
 fn rocm_attn_res_selection() {
     let src = module_text(module("kernels/attn_res", tessera_lower::Backend::Rocm).unwrap());
-    assert!(src.contains("attn_res_n1("));
-    assert!(src.contains("attn_res_n3("));
+    assert_entries(src, &["attn_res_n1(", "attn_res_n3("]);
     check_selection(rocm_platform(32), "attn_res_rocm");
     // Wave64 CDNA skips wave32 ROCm rule.
     let cdna_dev = Device::default()
@@ -323,15 +228,13 @@ fn rocm_attn_res_selection() {
 }
 
 fn check_gpu_parity(backend: Backend, prefix: &str) {
-    if picked() != Some(backend) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(backend)) else {
+    let probe = |s: &Settings| {
+        let g = attn_res_graph(1, 256, 1, true);
+        lower(&g, 0, &[(Rows, 1)], &Device::guess(s)).unwrap()
+    };
+    let Some((settings, platform)) = live_platform(backend, probe) else {
         return;
     };
-    let probe_g = attn_res_graph(1, 256, 1, true);
-    let probe = lower(&probe_g, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
     if platform.limits.lanes != 32 {
         return;
     }
@@ -354,18 +257,8 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
     }
     for (q_form, rms_last, queries, prev, width, m) in cases {
         let g = attn_res_graph(prev, width, queries, rms_last);
-        let j = Tensor::f32(
-            vec![m as usize, (prev * width) as usize],
-            (0..(m * prev * width) as usize)
-                .map(|_| rng.draw() * 0.5)
-                .collect(),
-        );
-        let p = Tensor::f32(
-            vec![m as usize, width as usize],
-            (0..(m * width) as usize)
-                .map(|_| rng.draw() * 0.5)
-                .collect(),
-        );
+        let j = fill_f32(vec![m as usize, (prev * width) as usize], 0.5, &mut rng);
+        let p = fill_f32(vec![m as usize, width as usize], 0.5, &mut rng);
         let q_raw: Vec<f32> = (0..(queries * width) as usize)
             .map(|_| rng.draw() * 0.5)
             .collect();
@@ -375,12 +268,10 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         );
         let want = run(&g, std::slice::from_ref(&q), 0, &[j.clone(), p.clone()]).unwrap();
         for tune in &tunes {
-            let mut dev = Device::guess(&settings)
+            let base = Device::guess(&settings)
                 .on(platform.clone())
                 .pinned(Pins::default().pin("q", q_form));
-            for knob in tune {
-                dev.knobs.parse(knob).unwrap();
-            }
+            let dev = tuned(&base, tune);
             let warps = dev.knobs.get("attn_res", "warps");
             let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
             assert_eq!(plan.steps.len(), 1);
@@ -394,11 +285,8 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
                 warps.is_none_or(|w| threads == w * 32),
                 "{tune:?}: {threads} threads"
             );
-            let mut runner = open(plan, &settings).unwrap();
-            runner.load(0, q.view()).unwrap();
-            let got = runner.run(&[j.view(), p.view()]).unwrap().remove(0);
-            let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-            let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+            let got = exec(plan, std::slice::from_ref(&q), &[&j, &p], &settings).remove(0);
+            let (diff, cos) = diff_cos(got.floats().unwrap(), want[0].floats().unwrap());
             assert!(
                 cos >= 0.999999 && diff < 1e-4,
                 "{tune:?} q={queries} prev={prev} w={width} m={m} rms={rms_last}: cos={cos} diff={diff}"

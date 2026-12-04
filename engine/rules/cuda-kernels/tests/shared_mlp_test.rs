@@ -1,19 +1,25 @@
 //! Lowering and CUDA parity tests for fused `shared_mlp` rules.
 
+mod common;
+
 use tessera_cuda_kernels as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
+use common::{diff_cos, exec, gpu_runs, live_runs};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, Load as Stored, named};
-use tessera_lower::{Device, Pins, explain, lower};
-use tessera_run::open;
-use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_lower::{Device, Pins, Settings, explain, lower};
+use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Linear, Model, Port, Role};
+
+/// The CUDA run settings. Panics with no CUDA device.
+fn cuda_settings() -> Settings {
+    gpu_runs(Backend::Cuda).expect("CUDA device required")
+}
 
 fn swiglu_graph(n: u64, k: u64, swap_mul: bool, expose_up: bool) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 64)]);
@@ -97,10 +103,7 @@ fn down_scaled_graph(
 }
 
 fn check_swiglu(n: u64, k: u64, form: &'static dyn Stored, swap_mul: bool, seed: u64) {
-    let settings = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(Backend::Cuda))
-        .expect("CUDA device required");
+    let settings = cuda_settings();
     let g = swiglu_graph(n, k, swap_mul, false);
     let dev = Device::guess(&settings).pinned(Pins::all(form));
     let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lower swiglu");
@@ -124,18 +127,13 @@ fn check_swiglu(n: u64, k: u64, form: &'static dyn Stored, swap_mul: bool, seed:
     let wu_t = Tensor::f32(vec![n as usize, k as usize], form.roundtrip(&wu_raw));
 
     let x_in = Tensor::f32(vec![1, k as usize], x_vals);
-    let weights = vec![wg_t.clone(), wu_t.clone()];
+    let weights = vec![wg_t, wu_t];
     let ref_out = run(&g, &weights, 0, std::slice::from_ref(&x_in))
         .expect("interp swiglu")
         .remove(0);
 
-    let mut runner = open(plan, &settings).expect("open swiglu");
-    runner.load(0, wg_t.view()).expect("load w_gate");
-    runner.load(1, wu_t.view()).expect("load w_up");
-    let gpu_out = runner.run(&[x_in.view()]).expect("run swiglu").remove(0);
-
-    let max_abs = max_abs_diff(ref_out.floats().unwrap(), gpu_out.floats().unwrap());
-    let cos = cosine_f32(ref_out.floats().unwrap(), gpu_out.floats().unwrap());
+    let gpu_out = exec(plan, &weights, &[&x_in], &settings).remove(0);
+    let (max_abs, cos) = diff_cos(ref_out.floats().unwrap(), gpu_out.floats().unwrap());
     assert!(
         max_abs <= 1e-4 && cos >= 0.999999,
         "swiglu mismatch n={n} k={k} form={}: max_abs={max_abs:e} cos={cos:.10}",
@@ -152,10 +150,7 @@ fn check_down(
     swap_add: bool,
     seed: u64,
 ) {
-    let settings = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(Backend::Cuda))
-        .expect("CUDA device required");
+    let settings = cuda_settings();
     let g = down_scaled_graph(n, k, with_residual, swap_mul, swap_add, false);
     let dev = Device::guess(&settings).pinned(Pins::all(form));
     let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lower down_scaled");
@@ -190,13 +185,8 @@ fn check_down(
         .expect("interp down_scaled")
         .remove(0);
 
-    let mut runner = open(plan, &settings).expect("open down_scaled");
-    runner.load(0, w_t.view()).expect("load w_down");
-    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-    let gpu_out = runner.run(&views).expect("run down_scaled").remove(0);
-
-    let max_abs = max_abs_diff(ref_out.floats().unwrap(), gpu_out.floats().unwrap());
-    let cos = cosine_f32(ref_out.floats().unwrap(), gpu_out.floats().unwrap());
+    let gpu_out = exec(plan, std::slice::from_ref(&w_t), &ins, &settings).remove(0);
+    let (max_abs, cos) = diff_cos(ref_out.floats().unwrap(), gpu_out.floats().unwrap());
     assert!(
         max_abs <= 1e-4 && cos >= 0.999999,
         "down_scaled mismatch n={n} k={k} form={} res={with_residual}: max_abs={max_abs:e} cos={cos:.10}",
@@ -234,10 +224,7 @@ fn shared_mlp_cuda_parity() {
 
 #[test]
 fn shared_mlp_cuda_guards() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some(settings) = live_runs(Backend::Cuda) else {
         return;
     };
     let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
@@ -287,10 +274,7 @@ fn assert_finite_close(got: &[f32], want: &[f32], label: &str) {
 }
 
 fn check_swiglu_finite_range(form: &'static dyn Stored, x_big: f32, w_val: f32) {
-    let settings = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(Backend::Cuda))
-        .expect("CUDA device required");
+    let settings = cuda_settings();
     let g = swiglu_graph(2, 32, false, false);
     let dev = Device::guess(&settings).pinned(Pins::all(form));
     let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lower swiglu range");
@@ -310,22 +294,12 @@ fn check_swiglu_finite_range(form: &'static dyn Stored, x_big: f32, w_val: f32) 
     let wg_t = Tensor::f32(vec![2, 32], form.roundtrip(&wg_raw));
     let wu_t = Tensor::f32(vec![2, 32], form.roundtrip(&wu_raw));
     let x_in = Tensor::f32(vec![1, 32], x_vals);
-    let want = run(
-        &g,
-        &[wg_t.clone(), wu_t.clone()],
-        0,
-        std::slice::from_ref(&x_in),
-    )
-    .expect("interp swiglu range")
-    .remove(0);
-
-    let mut runner = open(plan, &settings).expect("open swiglu range");
-    runner.load(0, wg_t.view()).expect("load w_gate");
-    runner.load(1, wu_t.view()).expect("load w_up");
-    let got = runner
-        .run(&[x_in.view()])
-        .expect("run swiglu range")
+    let weights = [wg_t, wu_t];
+    let want = run(&g, &weights, 0, std::slice::from_ref(&x_in))
+        .expect("interp swiglu range")
         .remove(0);
+
+    let got = exec(plan, &weights, &[&x_in], &settings).remove(0);
     assert_finite_close(
         got.floats().unwrap(),
         want.floats().unwrap(),
@@ -334,10 +308,7 @@ fn check_swiglu_finite_range(form: &'static dyn Stored, x_big: f32, w_val: f32) 
 }
 
 fn check_down_finite_range(form: &'static dyn Stored, with_residual: bool, x_big: f32, w_val: f32) {
-    let settings = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(Backend::Cuda))
-        .expect("CUDA device required");
+    let settings = cuda_settings();
     let g = down_scaled_graph(2, 32, with_residual, false, false, false);
     let dev = Device::guess(&settings).pinned(Pins::all(form));
     let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lower down range");
@@ -362,10 +333,7 @@ fn check_down_finite_range(form: &'static dyn Stored, with_residual: bool, x_big
         .expect("interp down range")
         .remove(0);
 
-    let mut runner = open(plan, &settings).expect("open down range");
-    runner.load(0, w_t.view()).expect("load w_down");
-    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-    let got = runner.run(&views).expect("run down range").remove(0);
+    let got = exec(plan, std::slice::from_ref(&w_t), &ins, &settings).remove(0);
     assert_finite_close(
         got.floats().unwrap(),
         want.floats().unwrap(),

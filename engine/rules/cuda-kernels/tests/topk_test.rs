@@ -6,9 +6,9 @@ use tessera_cuda_kernels as _;
 use tessera_kernels as _;
 use tessera_rocm_kernels as _;
 
-use common::tuned;
+use common::{assert_entries, exec, live_device, tuned};
 use tessera_device::module_text;
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_graph::{
     DType, Dim, DimName, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Role, Select,
     TensorType,
@@ -16,8 +16,6 @@ use tessera_graph::{
 use tessera_interp::{Tensor, run};
 use tessera_lower::module::module;
 use tessera_lower::{Device, Limits, Platform, lower};
-use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
 
 const SPLIT: [&str; 3] = ["fast_top_k_hist", "fast_top_k_filter", "fast_top_k"];
@@ -72,14 +70,13 @@ fn topk_graph(rows: u64, width: u64, k: u64) -> Graph {
 #[test]
 fn topk_flattens_and_selects() {
     let src = module_text(module("kernels/topk", tessera_lower::Backend::Cuda).unwrap());
-    for entry in [
+    let entries = [
         "tessera_topk_hist(",
         "tessera_topk_filter(",
         "tessera_topk_finish(",
         "tessera_topk_row(",
-    ] {
-        assert!(src.contains(entry), "missing {entry}");
-    }
+    ];
+    assert_entries(src, &entries);
     let cuda = Platform {
         backend: "cuda".into(),
         arch: "sm_120".into(),
@@ -122,22 +119,14 @@ const TUNES: [(&[&str], bool); 3] = [
 
 #[test]
 fn cuda_topk_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let live = live_device(Backend::Cuda, |s| {
+        let probe_sizes = [(DimName::Rows, 1), (DimName::Context, 65_536)];
+        let g = topk_graph(1, 65_536, 64);
+        lower(&g, 0, &probe_sizes, &Device::guess(s)).unwrap()
+    });
+    let Some((settings, dev)) = live else {
         return;
     };
-    let probe_sizes = [(DimName::Rows, 1), (DimName::Context, 65_536)];
-    let probe = lower(
-        &topk_graph(1, 65_536, 64),
-        0,
-        &probe_sizes,
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
-    let dev = Device::guess(&settings).on(platform);
     let mut rng = Noise(4099);
 
     for (rows, width, k) in [
@@ -171,9 +160,7 @@ fn cuda_topk_parity() {
                 } else {
                     assert_eq!(names, SPLIT, "{knobs:?} rows={rows}");
                 }
-                let mut runner = open(plan, &settings).unwrap();
-                let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                let got = runner.run(&views).unwrap();
+                let got = exec(plan, &[], &inputs, &settings);
                 assert_eq!(
                     got[0].indices().unwrap(),
                     want[0].indices().unwrap(),

@@ -5,19 +5,19 @@ mod common;
 use tessera_cuda_kernels as _;
 use tessera_rocm_kernels as _;
 
-use common::tuned;
+use common::{
+    assert_entries, cuda_plat, exec, fill_f32, group_kb, step_dims, step_entry, tok_port, tuned,
+};
 use tessera_device::module_text;
-use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::{Asked, Platform};
+use tessera_gpukit::backend::Backend;
+use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Hidden, Rows};
-use tessera_graph::{Act, DType, Dim, EntryKind, Graph, PathSeg, Port, Role, TensorType};
+use tessera_graph::{Act, DType, Dim, EntryKind, Graph, PathSeg, Role};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::module::module;
-use tessera_lower::{Compute, Device, Limits, Pins, Settings, Shape, Source, lower};
-use tessera_run::open;
-use tessera_run_device::testing::runs;
+use tessera_lower::{Compute, Device, Limits, Pins, Settings, Shape, lower};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Linear, Model, Norm, Weights};
 
@@ -36,15 +36,9 @@ fn rms_concat_graph(width: u64, slots: u64, q: u64) -> Graph {
         dims.push(Dim::fixed(SLOTS, slots));
     }
     let m = Model::new(dims);
-    let plain_p = Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Rows, Hidden], DType::F32),
-    };
+    let plain_p = tok_port([Rows, Hidden], DType::F32);
     let out = if slots > 0 {
-        let sl_p = Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, SLOTS, Hidden], DType::F32),
-        };
+        let sl_p = tok_port([Rows, SLOTS, Hidden], DType::F32);
         let [h, msgs] = m.entry(EntryKind::Step, [plain_p, sl_p]);
         let msg = msgs.slice(1, q, 1u64).reshape([Rows, Hidden]);
         h.rms(1e-6).concat(&msg.rms(1e-6))
@@ -57,10 +51,7 @@ fn rms_concat_graph(width: u64, slots: u64, q: u64) -> Graph {
 
 fn gate_graph(width: u64, mode: u8, with_norm: bool) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 2048), Dim::fixed(Hidden, width)]);
-    let tok = Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Rows, Hidden], DType::F32),
-    };
+    let tok = tok_port([Rows, Hidden], DType::F32);
     let gated = if mode == 0 {
         let [h, a, b] = m.entry(EntryKind::Step, [tok.clone(), tok.clone(), tok]);
         h.add(&a.scale(-1.0)).add(&b)
@@ -89,9 +80,8 @@ fn gate_graph(width: u64, mode: u8, with_norm: bool) -> Graph {
 #[test]
 fn rocm_gate_entries() {
     let src = module_text(module("kernels/gate", tessera_lower::Backend::Rocm).unwrap());
-    for entry in ["rocm_rms_concat_k", "rocm_gate_norm_k", "rocm_gate_blend_k"] {
-        assert!(src.contains(entry), "missing {entry}");
-    }
+    let entries = ["rocm_rms_concat_k", "rocm_gate_norm_k", "rocm_gate_blend_k"];
+    assert_entries(src, &entries);
 }
 
 #[test]
@@ -148,20 +138,10 @@ fn rocm_gate_selection() {
 }
 
 fn live_device(backend: Backend) -> Option<(Settings, Device)> {
-    if picked() != Some(backend) {
-        return None;
-    }
-    let settings = runs().into_iter().find(|s| s.gpu() == Some(backend))?;
-    let probe = lower(
-        &rms_concat_graph(64, 0, 0),
-        0,
-        &[(Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
-    let dev = Device::guess(&settings).on(platform);
-    Some((settings, dev))
+    common::live_device(backend, |s| {
+        let g = rms_concat_graph(64, 0, 0);
+        lower(&g, 0, &[(Rows, 1)], &Device::guess(s)).unwrap()
+    })
 }
 
 #[test]
@@ -177,11 +157,7 @@ fn rocm_gate_parity() {
 fn gate_parity(settings: &Settings, dev: &Device, threads: usize) {
     let dev_bf16 = dev.clone().pinned(Pins::all(BF16_FORM));
     let mut rng = Noise(5151);
-
-    let draw = |shape: Vec<usize>, r: &mut Noise| -> Tensor {
-        let n: usize = shape.iter().product();
-        Tensor::f32(shape, (0..n).map(|_| r.draw() * 0.5).collect())
-    };
+    let draw = |shape: Vec<usize>, r: &mut Noise| fill_f32(shape, 0.5, r);
 
     for (rows, width, slots, q) in [
         (1usize, 2304usize, 0usize, 0usize),
@@ -201,9 +177,7 @@ fn gate_parity(settings: &Settings, dev: &Device, threads: usize) {
         };
         let inputs = vec![draw(vec![rows, width], &mut rng), second];
         let want = run(&g, &[], 0, &inputs).unwrap();
-        let mut runner = open(plan, settings).unwrap();
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap();
+        let got = exec(plan, &[], &inputs, settings);
         let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
         assert!(
             diff < 1e-5,
@@ -234,12 +208,7 @@ fn gate_parity(settings: &Settings, dev: &Device, threads: usize) {
             vec![]
         };
         let want = run(&g, &weights, 0, &inputs).unwrap();
-        let mut runner = open(plan, settings).unwrap();
-        for (i, w) in weights.iter().enumerate() {
-            runner.load(i as u32, w.view()).unwrap();
-        }
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap();
+        let got = exec(plan, &weights, &inputs, settings);
         let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
         assert!(
             diff < 2e-5,
@@ -250,28 +219,11 @@ fn gate_parity(settings: &Settings, dev: &Device, threads: usize) {
 
 fn gate_mm_norm_graph(width: u64, rank: u64, slots: u64, q: u64) -> Graph {
     let rank_dim = DimName::named("GateRank");
-    let mut dims = vec![
-        Dim::bounded(Rows, 4096),
-        Dim::fixed(Hidden, width),
-        Dim::fixed(rank_dim, rank),
-    ];
-    if slots > 0 {
-        dims.push(Dim::fixed(SLOTS, slots));
-    }
-    let m = Model::new(dims);
-    let h_p = Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Rows, Hidden], DType::F32),
-    };
-    let g_p = Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Rows, rank_dim], DType::F32),
-    };
+    let m = Model::new(step_dims(width, &[(rank_dim, rank), (SLOTS, slots)]));
+    let h_p = tok_port([Rows, Hidden], DType::F32);
+    let g_p = tok_port([Rows, rank_dim], DType::F32);
     let (h, msg, g) = if slots > 0 {
-        let sl_p = Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, SLOTS, Hidden], DType::F32),
-        };
+        let sl_p = tok_port([Rows, SLOTS, Hidden], DType::F32);
         let [h, msgs, g] = m.entry(EntryKind::Step, [h_p, sl_p, g_p]);
         let msg = msgs.slice(1, q, 1u64).reshape([Rows, Hidden]);
         (h, msg, g)
@@ -308,10 +260,7 @@ fn gate_mm_plan(g: &Graph, rows: u64, rank: u64, dev: &Device) -> tessera_lower:
         _ => "cuda_gate_mm_norm_r8_128_k",
     };
     let step = &plan.steps[0];
-    let Source::Fixed { entry, .. } = step.kernel.source() else {
-        panic!("expected fixed source for cuda_gate_mm_norm");
-    };
-    assert_eq!(entry, want_entry, "rows={rows} rank={rank}");
+    assert_eq!(step_entry(step), want_entry, "rows={rows} rank={rank}");
     let launches = step.kernel.launches(step);
     let [launch] = launches.as_slice() else {
         panic!("expected single launch, got {}", launches.len());
@@ -329,23 +278,6 @@ fn gate_mm_plan(g: &Graph, rows: u64, rank: u64, dev: &Device) -> tessera_lower:
         launch.shape
     );
     plan
-}
-
-fn cuda_plat(arch: &str, name: &str, group_kb: usize, units: usize, bw_gbs: f64) -> Platform {
-    Platform::new(Asked {
-        backend: "cuda",
-        arch: arch.into(),
-        name: name.into(),
-        driver: String::new(),
-        limits: Limits {
-            group_bytes: group_kb * 1024,
-            ..Limits::assumed()
-        },
-        units,
-        bandwidth: bw_gbs * 1e9,
-        integrated: arch == "sm_121",
-        memory: 32 << 30,
-    })
 }
 
 /// The plan has no fused gate.
@@ -367,14 +299,13 @@ fn skips(g: &Graph, rows: u64, dev: &Device, why: &str) {
 #[test]
 fn cuda_gate_mm_parity() {
     let src = module_text(module("kernels/gate_mm", tessera_lower::Backend::Cuda).unwrap());
-    for entry in [
+    let entries = [
         "cuda_gate_mm_norm_r8_32_k",
         "cuda_gate_mm_norm_r8_64_k",
         "cuda_gate_mm_norm_r8_128_k",
-    ] {
-        assert!(src.contains(entry), "missing {entry}");
-    }
-    let plat_sm121 = cuda_plat("sm_121", "NVIDIA GB10", 96, 48, 273.0);
+    ];
+    assert_entries(src, &entries);
+    let plat_sm121 = cuda_plat(["sm_121", "NVIDIA GB10"], group_kb(96), 48, 273e9);
     let pins_bf16 = Pins::all(BF16_FORM);
     let pins_f32_norm = Pins::all(BF16_FORM).pin("norm", F32_FORM);
     let dev_bf16 = Device::guess(&Settings::default())
@@ -406,10 +337,8 @@ fn cuda_gate_mm_parity() {
             let [step] = plan.steps.as_slice() else {
                 panic!("expected fused gate")
             };
-            let Source::Fixed { entry, .. } = step.kernel.source() else {
-                panic!("expected CUDA")
-            };
-            assert_eq!(entry, format!("cuda_gate_mm_r4_c{cols}_{weight}_64_k"));
+            let want = format!("cuda_gate_mm_r4_c{cols}_{weight}_64_k");
+            assert_eq!(step_entry(step), want);
             assert!(matches!(
                 step.kernel.launches(step)[0].shape,
                 Shape::Grid {
@@ -430,10 +359,7 @@ fn cuda_gate_mm_parity() {
     );
     skips(&graph, 40, &scoped, "outside scoped rows");
     let plan = lower(&graph, 0, &[(Rows, 33)], &scoped).unwrap();
-    let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
-        panic!("expected CUDA")
-    };
-    assert_eq!(entry, "cuda_gate_mm_r4_c64_bf16_64_k");
+    assert_eq!(step_entry(&plan.steps[0]), "cuda_gate_mm_r4_c64_bf16_64_k");
     for bad in [
         "gate_mm:min_rows=31",
         "gate_mm:min_rows=8193",
@@ -443,7 +369,7 @@ fn cuda_gate_mm_parity() {
     }
 
     // Losing shapes below 2048 rows skip the fused kernel.
-    let plat_sm120 = cuda_plat("sm_120", "NVIDIA RTX 5090", 96, 188, 1792.0);
+    let plat_sm120 = cuda_plat(["sm_120", "NVIDIA RTX 5090"], group_kb(96), 188, 1792e9);
     let dev_sm120 = Device::guess(&Settings::default())
         .on(plat_sm120)
         .with_compute(Compute::Bf16)
@@ -471,7 +397,7 @@ fn cuda_gate_mm_parity() {
     );
 
     // Pre-Ampere GPUs without bf16_tile fall back cleanly.
-    let plat_sm75 = cuda_plat("sm_75", "NVIDIA T4", 48, 40, 300.0);
+    let plat_sm75 = cuda_plat(["sm_75", "NVIDIA T4"], group_kb(48), 40, 300e9);
     let dev_sm75 = Device::guess(&Settings::default())
         .on(plat_sm75)
         .with_compute(Compute::Bf16)
@@ -490,10 +416,7 @@ fn cuda_gate_mm_parity() {
 
 fn gate_mm_live(settings: &Settings, live_bf16: &Device, live_f32_norm: &Device) {
     let mut rng = Noise(9191);
-    let draw = |shape: Vec<usize>, r: &mut Noise| -> Tensor {
-        let n: usize = shape.iter().product();
-        Tensor::f32(shape, (0..n).map(|_| r.draw() * 0.25).collect())
-    };
+    let draw = |shape: Vec<usize>, r: &mut Noise| fill_f32(shape, 0.25, r);
     let mut run_case = |rows: usize,
                         width: usize,
                         rank: usize,
@@ -512,10 +435,7 @@ fn gate_mm_live(settings: &Settings, live_bf16: &Device, live_f32_norm: &Device)
             let [step] = p.steps.as_slice() else {
                 panic!("expected fused gate for specs={specs:?}")
             };
-            let Source::Fixed { entry, .. } = step.kernel.source() else {
-                panic!("expected CUDA")
-            };
-            assert_eq!(entry, want_entry);
+            assert_eq!(step_entry(step), want_entry);
             p
         };
         let msg_in = if slots > 0 {
@@ -537,12 +457,7 @@ fn gate_mm_live(settings: &Settings, live_bf16: &Device, live_f32_norm: &Device)
             ),
         ];
         let want = run(&g, &weights, 0, &inputs).unwrap();
-        let mut runner = open(plan, settings).unwrap();
-        for (i, w) in weights.iter().enumerate() {
-            runner.load(i as u32, w.view()).unwrap();
-        }
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap();
+        let got = exec(plan, &weights, &inputs, settings);
         let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
         assert!(
             diff < 2e-2,

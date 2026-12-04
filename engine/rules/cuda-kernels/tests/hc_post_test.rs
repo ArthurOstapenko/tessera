@@ -1,31 +1,18 @@
 //! Selection and CUDA parity tests for `cuda_hc_post` kernels.
 
-use tessera_cuda_kernels as _;
-use tessera_gpukit::{
-    backend::{Backend, picked},
-    platform::Platform,
-};
-use tessera_graph::{
-    Act, DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, Node, NodeId, Op, Output,
-    Port, Role, Row, Shape, Stage, TensorType, View,
-};
-use tessera_interp::{Tensor, run};
-use tessera_kernels as _;
-use tessera_lower::{Device, Limits, Pins, Settings, explain, form::BF16_FORM, lower};
-use tessera_run::open;
-use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+mod common;
 
-fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, dims: Vec<DimExpr>, dt: DType) -> NodeId {
-    let id = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op,
-        args,
-        ty: TensorType::new(dims, dt),
-        numerics: None,
-    });
-    id
-}
+use common::{
+    assert_entries, assert_fused, fill_typed, finish, gb10_host, live_platform, push_dims as push,
+    push_input, run_three,
+};
+use tessera_cuda_kernels as _;
+use tessera_gpukit::{backend::Backend, platform::Platform};
+use tessera_graph::{Act, DType, Dim, DimExpr, DimName::Rows, Graph, Op, Row, Shape, Stage, View};
+use tessera_interp::Tensor;
+use tessera_kernels as _;
+use tessera_lower::{Device, Pins, Settings, explain, form::BF16_FORM, lower};
+use tessera_testkit::Noise;
 
 #[derive(Clone, Copy)]
 struct HcSpec {
@@ -39,6 +26,22 @@ struct HcSpec {
     with_norm: bool,
 }
 
+impl HcSpec {
+    /// F32, with no swap, export, gate or norm.
+    fn plain(hc: u64, hidden: u64) -> Self {
+        Self {
+            hc,
+            hidden,
+            dt: DType::F32,
+            swap: (false, false),
+            export_mul: false,
+            export_rms: false,
+            gated: false,
+            with_norm: false,
+        }
+    }
+}
+
 fn hc_graph(spec: HcSpec) -> Graph {
     let r = DimExpr::from(Rows);
     let mut g = Graph::new(vec![Dim::bounded(Rows, u64::MAX)]);
@@ -48,53 +51,17 @@ fn hc_graph(spec: HcSpec) -> Graph {
         vec![r.clone(), spec.hc.into()],
     );
     let mut port_dims = vec![hd.clone(), yd.clone(), id.clone()];
-    let hyper = push(
-        &mut g,
-        Op::Input { entry: 0, port: 0 },
-        vec![],
-        hd.clone(),
-        spec.dt,
-    );
-    let y0 = push(
-        &mut g,
-        Op::Input { entry: 0, port: 1 },
-        vec![],
-        yd.clone(),
-        spec.dt,
-    );
-    let inj = push(
-        &mut g,
-        Op::Input { entry: 0, port: 2 },
-        vec![],
-        id.clone(),
-        spec.dt,
-    );
+    let hyper = push_input(&mut g, 0, &hd, spec.dt);
+    let y0 = push_input(&mut g, 1, &yd, spec.dt);
+    let inj = push_input(&mut g, 2, &id, spec.dt);
     let y = if spec.gated {
         let gd = vec![r.clone(), 1u64.into()];
         let p_y2 = port_dims.len() as u32;
         port_dims.push(yd.clone());
         let p_g = port_dims.len() as u32;
         port_dims.push(gd.clone());
-        let y2 = push(
-            &mut g,
-            Op::Input {
-                entry: 0,
-                port: p_y2,
-            },
-            vec![],
-            yd.clone(),
-            spec.dt,
-        );
-        let gate = push(
-            &mut g,
-            Op::Input {
-                entry: 0,
-                port: p_g,
-            },
-            vec![],
-            gd.clone(),
-            spec.dt,
-        );
+        let y2 = push_input(&mut g, p_y2, &yd, spec.dt);
+        let gate = push_input(&mut g, p_g, &gd, spec.dt);
         let sig = push(
             &mut g,
             Op::Row(Row(vec![Stage::Act(Act::Sigmoid)])),
@@ -201,16 +168,7 @@ fn hc_graph(spec: HcSpec) -> Graph {
         let flat = vec![r.clone(), (spec.hc * spec.hidden).into()];
         let p_gain = port_dims.len() as u32;
         port_dims.push(vec![(spec.hc * spec.hidden).into()]);
-        let gain = push(
-            &mut g,
-            Op::Input {
-                entry: 0,
-                port: p_gain,
-            },
-            vec![],
-            vec![(spec.hc * spec.hidden).into()],
-            spec.dt,
-        );
+        let gain = push_input(&mut g, p_gain, &[(spec.hc * spec.hidden).into()], spec.dt);
         let rms = push(
             &mut g,
             Op::Row(Row(vec![Stage::Rms { eps: 1e-6 }])),
@@ -239,76 +197,25 @@ fn hc_graph(spec: HcSpec) -> Graph {
             flat,
             spec.dt,
         );
-        outputs.push(Output {
-            role: Role::Logits,
-            node: hn,
-        });
-        outputs.push(Output {
-            role: Role::Logits,
-            node: post,
-        });
+        outputs.extend([hn, post]);
         if spec.export_rms {
-            outputs.push(Output {
-                role: Role::Logits,
-                node: rms,
-            });
+            outputs.push(rms);
         }
     } else {
-        outputs.push(Output {
-            role: Role::Logits,
-            node: post,
-        });
+        outputs.push(post);
     }
     if spec.export_mul {
-        outputs.push(Output {
-            role: Role::Logits,
-            node: mul,
-        });
+        outputs.push(mul);
     }
-    let inputs = port_dims
-        .into_iter()
-        .map(|d| Port {
-            role: Role::Tokens,
-            ty: TensorType::new(d, spec.dt),
-        })
-        .collect();
-    g.entries.push(Entry {
-        kind: EntryKind::Forward,
-        inputs,
-        outputs,
-    });
-    g
-}
-
-fn to_f32(t: &Tensor) -> Vec<f32> {
-    if t.dtype() == DType::Bf16 {
-        t.bytes()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16))
-            .collect()
-    } else {
-        t.floats().unwrap().to_vec()
+    let mut ins = Vec::new();
+    for dims in port_dims {
+        ins.push((dims, spec.dt));
     }
+    finish(g, ins, &outputs)
 }
 
 fn make_tensor(shape: Vec<usize>, dt: DType, rng: &mut Noise) -> Tensor {
-    let vals: Vec<f32> = (0..shape.iter().product())
-        .map(|_| rng.draw() * 0.5)
-        .collect();
-    if dt == DType::Bf16 {
-        let bytes: Vec<u8> = vals
-            .into_iter()
-            .flat_map(|v| {
-                let b = v.to_bits();
-                (((b.wrapping_add(0x7fff + ((b >> 16) & 1))) >> 16) as u16).to_le_bytes()
-            })
-            .collect();
-        Tensor::from_bytes(shape, DType::Bf16, &bytes)
-    } else {
-        Tensor::f32(shape, vals)
-    }
+    fill_typed(shape, dt, 0.5, rng)
 }
 
 fn device_for(settings: &Settings, platform: Platform, bf16_out: bool) -> Device {
@@ -328,7 +235,7 @@ fn hc_post_select() {
         .find(|m| m.file == "hc_post.cu")
         .expect("hc_post.cu registered")
         .text();
-    for entry in [
+    let entries = [
         "cuda_hc_post_f32",
         "cuda_hc_post_bf16",
         "cuda_hc_post_mixed",
@@ -339,22 +246,9 @@ fn hc_post_select() {
         "cuda_hc_post_norm_mixed",
         "cuda_hc_post_norm_gated_bf16",
         "cuda_hc_post_norm_gated_mixed",
-    ] {
-        assert!(src.contains(entry), "missing {entry}");
-    }
-    let gb10 = Platform {
-        backend: "cuda".into(),
-        arch: "sm_121".into(),
-        name: "NVIDIA GB10".into(),
-        units: 48,
-        bandwidth: 273e9,
-        integrated: true,
-        ..Platform::host(Limits {
-            lanes: 32,
-            group_bytes: 48 * 1024,
-            ..Limits::assumed()
-        })
-    };
+    ];
+    assert_entries(src, &entries);
+    let gb10 = gb10_host();
     let s = Settings::default();
     let mut keys = Vec::new();
     for &(rows, hc, hidden, dt, bf16_out, swap, gated, with_norm) in &[
@@ -378,14 +272,11 @@ fn hc_post_select() {
     ] {
         let dev = device_for(&s, gb10.clone(), bf16_out);
         let g = hc_graph(HcSpec {
-            hc,
-            hidden,
             dt,
             swap,
-            export_mul: false,
-            export_rms: false,
             gated,
             with_norm,
+            ..HcSpec::plain(hc, hidden)
         });
         let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
         let want_rule = if with_norm {
@@ -408,14 +299,8 @@ fn hc_post_select() {
     keys.dedup();
     assert_eq!(keys.len(), 8, "load_key must distinguish configs");
     let shared = hc_graph(HcSpec {
-        hc: 4,
-        hidden: 2560,
-        dt: DType::F32,
-        swap: (false, false),
         export_mul: true,
-        export_rms: false,
-        gated: false,
-        with_norm: false,
+        ..HcSpec::plain(4, 2560)
     });
     let plan = lower(
         &shared,
@@ -442,14 +327,8 @@ fn hc_post_select() {
         (1u64 << 31, 4, 2048, false, "cuda_hc_post"),
     ] {
         let g = hc_graph(HcSpec {
-            hc,
-            hidden,
-            dt: DType::F32,
-            swap: (false, false),
-            export_mul: false,
-            export_rms: false,
-            gated: false,
             with_norm,
+            ..HcSpec::plain(hc, hidden)
         });
         let p = lower(&g, 0, &[(Rows, rows)], &dev_f32).unwrap();
         assert!(
@@ -461,29 +340,13 @@ fn hc_post_select() {
 
 #[test]
 fn hc_post_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let probe = |s: &Settings| {
+        let g = hc_graph(HcSpec::plain(4, 64));
+        lower(&g, 0, &[(Rows, 1)], &Device::guess(s)).unwrap()
+    };
+    let Some((settings, platform)) = live_platform(Backend::Cuda, probe) else {
         return;
     };
-    let probe = lower(
-        &hc_graph(HcSpec {
-            hc: 4,
-            hidden: 64,
-            dt: DType::F32,
-            swap: (false, false),
-            export_mul: false,
-            export_rms: false,
-            gated: false,
-            with_norm: false,
-        }),
-        0,
-        &[(Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
     let mut rng = Noise(4242);
     for &(rows, hc, hidden, dt, bf16_out, gated, with_norm) in &[
         (1usize, 4usize, 2560usize, DType::F32, false, false, false),
@@ -501,14 +364,10 @@ fn hc_post_parity() {
         (8, 4, 13, DType::F32, false, true, true),
     ] {
         let spec = HcSpec {
-            hc: hc as u64,
-            hidden: hidden as u64,
             dt,
-            swap: (false, false),
-            export_mul: false,
-            export_rms: false,
             gated,
             with_norm,
+            ..HcSpec::plain(hc as u64, hidden as u64)
         };
         let g = hc_graph(spec);
         let g_parent = hc_graph(HcSpec {
@@ -548,18 +407,12 @@ fn hc_post_parity() {
         if with_norm {
             inputs.push(make_tensor(vec![hc * hidden], dt, &mut rng));
         }
-        let ref_inputs: Vec<Tensor> = inputs
-            .iter()
-            .map(|t| Tensor::f32(t.shape.to_vec(), to_f32(t)))
-            .collect();
-        let want = run(&g_ref, &[], 0, &ref_inputs).unwrap();
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = open(plan, &settings).unwrap().run(&views).unwrap();
-        let got_parent = open(parent_plan, &settings).unwrap().run(&views).unwrap();
-        let (tol, tol_par, min_cos) = if dt == DType::Bf16 || bf16_out {
-            (3e-2, 5e-2, 0.9999)
+        let plans = [plan, parent_plan];
+        let [got, got_parent, want] = run_three(plans, &g_ref, &[], &inputs, &settings);
+        let (tol, min_cos) = if dt == DType::Bf16 || bf16_out {
+            ([3e-2, 5e-2], 0.9999)
         } else {
-            (1e-4, 1e-4, 0.999999)
+            ([1e-4, 1e-4], 0.999999)
         };
         for (i, ((g_out, p_out), w_out)) in got
             .iter()
@@ -567,23 +420,10 @@ fn hc_post_parity() {
             .zip(want.iter())
             .enumerate()
         {
-            let gv = to_f32(g_out);
-            let pv = to_f32(p_out);
-            let wv = w_out.floats().unwrap();
-            let diff_fp32 = max_abs_diff(&gv, wv);
-            let cos_fp32 = cosine_f32(&gv, wv);
-            let diff_par = max_abs_diff(&gv, &pv);
-            let cos_par = cosine_f32(&gv, &pv);
-            eprintln!(
-                "hc_post_parity out[{i}] rows={rows} hc={hc} hidden={hidden} dt={dt:?} bf16_out={bf16_out} gated={gated} norm={with_norm}: vs_parent(max_abs={diff_par:.6e}, cos={cos_par:.7}) vs_fp32(max_abs={diff_fp32:.6e}, cos={cos_fp32:.7})"
+            let label = format!(
+                "hc_post_parity out[{i}] rows={rows} hc={hc} hidden={hidden} dt={dt:?} bf16_out={bf16_out} gated={gated} norm={with_norm}"
             );
-            assert!(
-                diff_fp32 <= tol
-                    && cos_fp32 >= min_cos
-                    && diff_par <= tol_par
-                    && cos_par >= min_cos,
-                "out[{i}] rows={rows} hc={hc} hidden={hidden} dt={dt:?} bf16_out={bf16_out} gated={gated} norm={with_norm}: diff_fp32={diff_fp32} cos_fp32={cos_fp32} diff_par={diff_par} cos_par={cos_par}"
-            );
+            assert_fused(&label, [g_out, p_out, w_out], tol, min_cos);
         }
     }
 }

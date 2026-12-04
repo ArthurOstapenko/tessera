@@ -5,12 +5,12 @@ mod common;
 use tessera_cuda_kernels as _;
 use tessera_rocm_kernels as _;
 
-use common::tuned;
+use common::{assert_entries, exec, live_device, step_entry, to_f32, tok_port, tuned, typed};
 use tessera_device::module_text;
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Rows, TopK};
-use tessera_graph::{Bf16, DType, Dim, EntryKind, Graph, PathSeg, Port, Role, TensorType};
+use tessera_graph::{Bf16, DType, Dim, EntryKind, Graph, PathSeg, Role};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
@@ -18,8 +18,6 @@ use tessera_lower::module::module;
 use tessera_lower::{
     Arg, Compute, Device, Limits, Pins, Plan, Settings, Shape, Source, Step, lower,
 };
-use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Model, Vector, Weights};
 
@@ -29,26 +27,15 @@ fn rbf16(v: f32) -> f32 {
     Bf16::from(v).to_f32()
 }
 
-fn bf16_tensor(shape: Vec<usize>, vals: &[f32]) -> (Vec<f32>, Tensor) {
-    let half: Vec<Bf16> = vals.iter().copied().map(Bf16::from).collect();
-    let wide: Vec<f32> = half.iter().map(|h| h.to_f32()).collect();
-    let bytes: Vec<u8> = half.iter().flat_map(|h| h.0.to_le_bytes()).collect();
-    (wide, Tensor::from_bytes(shape, DType::Bf16, &bytes))
-}
-
+/// The stored values as floats, and the tensor.
 fn make_tensor(bf16: bool, shape: Vec<usize>, vals: &[f32]) -> (Vec<f32>, Tensor) {
-    if bf16 {
-        bf16_tensor(shape, vals)
-    } else {
-        (vals.to_vec(), Tensor::f32(shape, vals.to_vec()))
-    }
+    let dt = if bf16 { DType::Bf16 } else { DType::F32 };
+    let tensor = typed(shape, dt, vals.to_vec());
+    (to_f32(&tensor), tensor)
 }
 
-fn tok_port(dims: impl Into<Vec<tessera_graph::DimExpr>>, dt: DType) -> Port {
-    Port {
-        role: Role::Tokens,
-        ty: TensorType::new(dims.into(), dt),
-    }
+fn bf16_tensor(shape: Vec<usize>, vals: &[f32]) -> (Vec<f32>, Tensor) {
+    make_tensor(true, shape, vals)
 }
 
 fn route_graph_kind(width: u64, k: u64, with_bias: bool, scale: f32, dt: DType, kind: u8) -> Graph {
@@ -61,14 +48,14 @@ fn route_graph_kind(width: u64, k: u64, with_bias: bool, scale: f32, dt: DType, 
         let [s, b] = m.entry(
             EntryKind::Step,
             [
-                tok_port([Rows.into(), WIDTH.into()], DType::Bf16),
-                tok_port([WIDTH.into()], DType::Bf16),
+                tok_port([Rows, WIDTH], DType::Bf16),
+                tok_port([WIDTH], DType::Bf16),
             ],
         );
         let p = s.add(&b);
         (s, p)
     } else {
-        let [s] = m.entry(EntryKind::Step, [tok_port([Rows.into(), WIDTH.into()], dt)]);
+        let [s] = m.entry(EntryKind::Step, [tok_port([Rows, WIDTH], dt)]);
         let p = if with_bias {
             let mut path = vec![PathSeg::Field("router_bias".into())];
             let bias = Vector::declare(&m, &mut path, &[WIDTH.into()]);
@@ -123,7 +110,7 @@ fn topk_graph_typed(width: u64, k: u64, dt: DType) -> Graph {
         Dim::fixed(WIDTH, width),
         Dim::fixed(TopK, k),
     ]);
-    let [scores] = m.entry(EntryKind::Step, [tok_port([Rows.into(), WIDTH.into()], dt)]);
+    let [scores] = m.entry(EntryKind::Step, [tok_port([Rows, WIDTH], dt)]);
     let ids = scores.top_k(TopK);
     m.finish([(Role::Positions, &ids)])
 }
@@ -139,13 +126,6 @@ fn shift_input0_bytes(plan: &mut Plan, shift: usize) {
         loc.buffer = new_buf;
         loc.offset = shift;
     }
-}
-
-fn step_entry(step: &Step) -> &'static str {
-    let Source::Fixed { entry, .. } = step.kernel.source() else {
-        panic!("expected fixed source");
-    };
-    entry
 }
 
 fn step_mode_flags(step: &Step) -> u32 {
@@ -178,15 +158,6 @@ fn assert_step(plan: &Plan, name: &str, entry: &str, flags: u32, form: &str) {
         s.kernel.needs().group_bytes,
     );
     assert_eq!(got, (name, entry, flags, form, smem));
-}
-
-fn exec(plan: Plan, weights: &[Tensor], inputs: &[Tensor], settings: &Settings) -> Vec<Tensor> {
-    let mut runner = open(plan, settings).unwrap();
-    for (i, w) in weights.iter().enumerate() {
-        runner.load(i as u32, w.view()).unwrap();
-    }
-    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    runner.run(&views).unwrap()
 }
 
 fn assert_gates_close(got: &[f32], want: &[f32], tol: f32, tag: &str) {
@@ -283,15 +254,14 @@ fn route_oracle(
 
 fn check_entries(backend: tessera_lower::Backend) {
     let src = module_text(module("kernels/route", backend).unwrap());
-    for entry in [
+    let entries = [
         "rocm_route_wave",
         "rocm_route_wave_bf16",
         "rocm_route_wave512",
         "rocm_route_wide",
         "rocm_route_wide_bf16",
-    ] {
-        assert!(src.contains(entry), "missing {entry}");
-    }
+    ];
+    assert_entries(src, &entries);
 }
 
 #[test]
@@ -496,20 +466,13 @@ fn rocm_route_selection() {
 }
 
 fn check_gpu_parity(backend: Backend, prefix: &str) {
-    if picked() != Some(backend) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(backend)) else {
+    let probe = |s: &Settings| {
+        let g = topk_graph_typed(32, 4, DType::F32);
+        lower(&g, 0, &[(Rows, 1)], &Device::guess(s)).unwrap()
+    };
+    let Some((settings, dev)) = live_device(backend, probe) else {
         return;
     };
-    let probe = lower(
-        &topk_graph_typed(32, 4, DType::F32),
-        0,
-        &[(Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let dev = Device::guess(&settings).on(open(probe, &settings).unwrap().platform());
     let (dev_w_bf16, dev_full_bf16, dev_act_bf16_out_f32) = route_devs(&dev);
     let named = tessera_lower::Backend::named(backend.name()).unwrap();
     // Each knob end alone, then the mixed set.

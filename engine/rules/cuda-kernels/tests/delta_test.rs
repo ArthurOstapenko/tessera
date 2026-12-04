@@ -1,10 +1,14 @@
 //! CUDA Gated DeltaNet decode, chunk, and WY parity checks.
 
+mod common;
+
 use tessera_cuda_kernels as _;
 use tessera_kernels as _;
 
-use tessera_gpukit::platform::{Asked, Platform};
+use common::{exec, tuned};
+use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
+use tessera_graph::Graph;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::{Backend, Compute, Device, Limits, Pick, Settings, Source, lower};
 use tessera_run::{Run, open};
@@ -59,7 +63,7 @@ fn assert_close(got: &[f32], want: &[f32], max_err: f32, min_cos: f32, label: &s
 }
 
 fn check_wy_case(
-    g: &tessera_graph::Graph,
+    g: &Graph,
     dev_bf16: &Device,
     settings: &Settings,
     in_pf: &[Tensor; 7],
@@ -113,21 +117,18 @@ fn cuda_runs() -> Vec<Settings> {
 }
 
 fn cuda_plat(arch: &str, name: &str, dyn_kb: usize) -> Platform {
-    Platform::new(Asked {
-        backend: "cuda",
-        arch: arch.into(),
-        name: name.into(),
-        driver: String::new(),
-        limits: Limits {
-            group_bytes: 48 * 1024,
-            dynamic_group_bytes: dyn_kb * 1024,
-            ..Limits::assumed()
-        },
-        units: 48,
-        bandwidth: 273e9,
-        integrated: arch == "sm_121",
-        memory: 32 << 30,
-    })
+    let limits = Limits {
+        group_bytes: 48 * 1024,
+        dynamic_group_bytes: dyn_kb * 1024,
+        ..Limits::assumed()
+    };
+    common::cuda_plat([arch, name], limits, 48, 273e9)
+}
+
+/// The entry of step 0 at `rows` rows.
+fn row_entry(g: &Graph, rows: u64, dev: &Device) -> String {
+    let plan = lower(g, 0, &[(Rows, rows)], dev).unwrap();
+    entry_of(&plan.steps[0].kernel.source()).to_string()
 }
 
 /// Lowering selects dec128, wy128, fallbacks, chunk64, and scoped knobs.
@@ -142,91 +143,40 @@ fn cuda_delta_lowering() {
     assert_eq!(dec.steps[0].kernel.name(), "cuda_delta_rows");
     assert_eq!(entry_of(&dec.steps[0].kernel.source()), "cuda_delta_dec128");
 
-    let wy = lower(&g128, 0, &[(Rows, 128)], &dev_bf16).unwrap();
-    assert_eq!(entry_of(&wy.steps[0].kernel.source()), "cuda_delta_wy128");
-
-    let exact = lower(&g128, 0, &[(Rows, 128)], &sm121).unwrap();
-    assert_eq!(entry_of(&exact.steps[0].kernel.source()), "cuda_delta_128");
+    assert_eq!(row_entry(&g128, 128, &dev_bf16), "cuda_delta_wy128");
+    assert_eq!(row_entry(&g128, 128, &sm121), "cuda_delta_128");
 
     // Pre-Ampere arch lacks bf16_tile even with large dynamic shared memory.
     let no_bf16 = Device::guess(&Settings::default())
         .on(cuda_plat("sm_75", "NVIDIA T4", 99))
         .with_compute(Compute::Bf16);
-    let fb_arch = lower(&g128, 0, &[(Rows, 128)], &no_bf16).unwrap();
-    assert_eq!(
-        entry_of(&fb_arch.steps[0].kernel.source()),
-        "cuda_delta_128"
-    );
+    assert_eq!(row_entry(&g128, 128, &no_bf16), "cuda_delta_128");
 
     // Small dynamic shared memory declines WY even on BF16-capable arch.
     let small_smem = Device::guess(&Settings::default())
         .on(cuda_plat("sm_121", "NVIDIA GB10", 48))
         .with_compute(Compute::Bf16);
-    let fb_smem = lower(&g128, 0, &[(Rows, 128)], &small_smem).unwrap();
-    assert_eq!(
-        entry_of(&fb_smem.steps[0].kernel.source()),
-        "cuda_delta_128"
-    );
+    assert_eq!(row_entry(&g128, 128, &small_smem), "cuda_delta_128");
 
     let g64 = ragged_delta(2, [4, 2, 64, 64], 128);
-    let k64 = lower(&g64, 0, &[(Rows, 64)], &dev_bf16).unwrap();
-    assert_eq!(entry_of(&k64.steps[0].kernel.source()), "cuda_delta_64");
+    assert_eq!(row_entry(&g64, 64, &dev_bf16), "cuda_delta_64");
 
     // Row-scoped wy_min_rows applies inside range and leaves outside untouched.
-    let mut row_wy = dev_bf16.clone();
-    row_wy
-        .knobs
-        .parse("cuda_delta_rows:wy_min_rows=65,rows=17..64")
-        .unwrap();
-    let in_range = lower(&g128, 0, &[(Rows, 32)], &row_wy).unwrap();
-    assert_eq!(
-        entry_of(&in_range.steps[0].kernel.source()),
-        "cuda_delta_128"
-    );
-    let out_range = lower(&g128, 0, &[(Rows, 128)], &row_wy).unwrap();
-    assert_eq!(
-        entry_of(&out_range.steps[0].kernel.source()),
-        "cuda_delta_wy128"
-    );
+    let row_wy = tuned(&dev_bf16, &["cuda_delta_rows:wy_min_rows=65,rows=17..64"]);
+    assert_eq!(row_entry(&g128, 32, &row_wy), "cuda_delta_128");
+    assert_eq!(row_entry(&g128, 128, &row_wy), "cuda_delta_wy128");
 
     // Chip-scoped wy_min_rows applies only on the matching chip.
-    let mut chip_wy = dev_bf16.clone();
-    chip_wy
-        .knobs
-        .parse("cuda_delta_rows:wy_min_rows=256,chip=sm_121")
-        .unwrap();
-    let hit_chip = lower(&g128, 0, &[(Rows, 128)], &chip_wy).unwrap();
-    assert_eq!(
-        entry_of(&hit_chip.steps[0].kernel.source()),
-        "cuda_delta_128"
-    );
-    let mut miss_chip = sm120.with_compute(Compute::Bf16);
-    miss_chip
-        .knobs
-        .parse("cuda_delta_rows:wy_min_rows=256,chip=sm_121")
-        .unwrap();
-    let other_chip = lower(&g128, 0, &[(Rows, 128)], &miss_chip).unwrap();
-    assert_eq!(
-        entry_of(&other_chip.steps[0].kernel.source()),
-        "cuda_delta_wy128"
-    );
+    let chip_knob = ["cuda_delta_rows:wy_min_rows=256,chip=sm_121"];
+    let chip_wy = tuned(&dev_bf16, &chip_knob);
+    assert_eq!(row_entry(&g128, 128, &chip_wy), "cuda_delta_128");
+    let miss_chip = tuned(&sm120.with_compute(Compute::Bf16), &chip_knob);
+    assert_eq!(row_entry(&g128, 128, &miss_chip), "cuda_delta_wy128");
 
     // Row-scoped dec_max_rows applies inside range and leaves outside untouched.
-    let mut row_dec = dev_bf16;
-    row_dec
-        .knobs
-        .parse("cuda_delta_rows:dec_max_rows=2,rows=1..8")
-        .unwrap();
-    let dec_hit = lower(&g128, 0, &[(Rows, 4)], &row_dec).unwrap();
-    assert_eq!(
-        entry_of(&dec_hit.steps[0].kernel.source()),
-        "cuda_delta_128"
-    );
-    let dec_miss = lower(&g128, 0, &[(Rows, 12)], &row_dec).unwrap();
-    assert_eq!(
-        entry_of(&dec_miss.steps[0].kernel.source()),
-        "cuda_delta_dec128"
-    );
+    let row_dec = tuned(&dev_bf16, &["cuda_delta_rows:dec_max_rows=2,rows=1..8"]);
+    assert_eq!(row_entry(&g128, 4, &row_dec), "cuda_delta_128");
+    assert_eq!(row_entry(&g128, 12, &row_dec), "cuda_delta_dec128");
 }
 
 /// Live CUDA parity across decode, WY, and F32 chunk paths.
@@ -584,9 +534,7 @@ fn cuda_delta_parity() {
         let mut s64 = Store::default();
         let w64 = run_kept(&g64, &[], &mut s64, 0, &in64).unwrap().remove(0);
         let p64 = lower(&g64, 0, &[(Rows, 32)], &device).unwrap();
-        let mut r64 = open(p64, &settings).unwrap();
-        let v64: Vec<_> = in64.iter().map(|t| t.view()).collect();
-        let got64 = r64.run(&v64).unwrap().remove(0);
+        let got64 = exec(p64, &[], &in64, &settings).remove(0);
         assert_close(
             got64.floats().unwrap(),
             w64.floats().unwrap(),
