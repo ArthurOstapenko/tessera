@@ -53,7 +53,7 @@ impl Sampling {
         let seed = self.seed.unwrap_or(0);
         w.u32(self.temperature.to_bits())
             .u32(self.top_p.to_bits())
-            .u32(self.top_k as u32)
+            .u32(self.top_k.min(u32::MAX as usize) as u32)
             .u32(self.min_p.to_bits())
             .u32(u32::from(self.seed.is_some()))
             .u32(seed as u32)

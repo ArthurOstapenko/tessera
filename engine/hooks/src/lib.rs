@@ -587,3 +587,5 @@ pub trait Hooks {
 
 #[cfg(test)]
 mod bucket_test;
+#[cfg(all(test, target_pointer_width = "64"))]
+mod wire_test;
