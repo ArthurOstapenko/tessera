@@ -1,7 +1,7 @@
-use crate::schedule::Hold;
+use crate::schedule::{Hold, Policy, Seq};
 use crate::testing::{host_settings, open_target};
 use crate::{
-    Allowed, Batch, Engine, Event, Fair, Fault, Guide, Read, Recipe, Request, Settings, Sink,
+    Allowed, Batch, Engine, Event, Fair, Fault, Guide, Read, Recipe, Request, Row, Settings, Sink,
     Steps, VisualPrompt, VisualSpan, Weight,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -372,6 +372,7 @@ fn prefill_rows_cap() {
     assert!(guided(&["batch:rows=5", "batch:decode_steps=2"]) < guided(&["batch:rows=5"]));
     assert_eq!(drained(true), drained(false));
     assert_eq!(held(), [true, true, false, false, true, false]);
+    orders();
 }
 
 /// Whether `Hold` offers answers alone after each launch.
@@ -393,6 +394,127 @@ fn held() -> Vec<bool> {
         out.push(hold.holds(true, true));
     }
     out
+}
+
+/// A prompt of `n` tokens that ends after `max_tokens`.
+fn prompt(n: u32, max_tokens: usize) -> Request {
+    Request {
+        tokens: (0..n).map(|i| (i * 7 + 3) % 31).collect(),
+        max_tokens,
+        ..Request::default()
+    }
+}
+
+/// Short prompts first, and long ones served all the same.
+fn orders() {
+    let off = ordered(&["batch:rows=8", "batch:order=0"]);
+    assert_eq!((ordered(&["batch:rows=8"]), off), (1, 6));
+    assert!(starved(&["batch:rows=8"]) < 20);
+    assert!(kept_age());
+    assert_eq!(retried(), vec![vec![0, 1]]);
+}
+
+/// Each pick's offered slots, then `Fair`.
+struct Seen(Arc<Mutex<Vec<Vec<u32>>>>);
+
+impl Policy for Seen {
+    fn pick(&mut self, seqs: &[&Seq], budget: usize) -> Vec<Row> {
+        let slots = seqs.iter().map(|s| s.slot).collect();
+        self.0.lock().unwrap().push(slots);
+        Fair.pick(seqs, budget)
+    }
+}
+
+/// Two-prompt picks after a held decode lost its page.
+fn retried() -> Vec<Vec<u32>> {
+    let flags = [
+        "batch:rows=16",
+        "batch:decode_steps=2",
+        "batch:order=0,rows=1",
+    ];
+    let recipe = Recipe {
+        kept: &layout::PAGED16,
+        kept_rows: Some(256),
+        shape: knobbed(&flags),
+        ..Recipe::default()
+    };
+    let mut engine = toy(3, &recipe);
+    (engine.min_pool_pages, engine.max_pool_pages) = (6, 6);
+    engine.resize_kv_pool(6).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut batch = Batch::new(&mut engine, Box::new(Seen(seen.clone())));
+    for (n, max_tokens) in [(40, 1), (18, 1), (15, 8)] {
+        batch.submit(prompt(n, max_tokens), Box::new(|_| true));
+    }
+    // Slot 2 decodes alone, then outgrows the full pool.
+    for _ in 0..3 {
+        assert!(batch.step().unwrap());
+    }
+    let picks = seen.lock().unwrap().clone();
+    picks.into_iter().filter(|p| p.len() == 2).collect()
+}
+
+/// Whether a parked prompt beats a shorter, younger one.
+fn kept_age() -> bool {
+    let recipe = Recipe {
+        shape: knobbed(&["batch:rows=4"]),
+        ..Recipe::default()
+    };
+    let mut engine = toy(2, &recipe);
+    let mut batch = Batch::new(&mut engine, Box::new(Fair));
+    let (old, sink) = counter();
+    batch.submit(prompt(12, 1), sink);
+    assert!(batch.step().unwrap());
+    let parked = batch.park().unwrap();
+    let mut batch = Batch::resumed(&mut engine, Box::new(Fair), parked);
+    let (new, sink) = counter();
+    batch.submit(prompt(10, 1), sink);
+    // Keys 8 and 10: the parked prompt goes first.
+    while *old.lock().unwrap() == 0 && *new.lock().unwrap() == 0 {
+        assert!(batch.step().unwrap());
+    }
+    *old.lock().unwrap() > 0
+}
+
+/// First-token step of a short prompt behind a long one.
+fn ordered(flags: &[&str]) -> usize {
+    let recipe = Recipe {
+        shape: knobbed(flags),
+        ..Recipe::default()
+    };
+    let mut engine = toy(2, &recipe);
+    let mut batch = Batch::new(&mut engine, Box::new(Fair));
+    batch.submit(prompt(40, 1), Box::new(|_| true));
+    let (made, sink) = counter();
+    batch.submit(prompt(4, 1), sink);
+    let mut steps = 0;
+    while *made.lock().unwrap() == 0 {
+        assert!(batch.step().unwrap() && steps < 20);
+        steps += 1;
+    }
+    steps
+}
+
+/// First-token step of a long prompt under endless short ones.
+fn starved(flags: &[&str]) -> usize {
+    let recipe = Recipe {
+        shape: knobbed(flags),
+        ..Recipe::default()
+    };
+    let mut engine = toy(8, &recipe);
+    let mut batch = Batch::new(&mut engine, Box::new(Fair));
+    let (made, sink) = counter();
+    batch.submit(prompt(40, 1), sink);
+    let mut steps = 0;
+    while *made.lock().unwrap() == 0 {
+        // Twelve short prompt rows arrive for each eight-row step.
+        for _ in 0..3 {
+            batch.submit(prompt(4, 1), Box::new(|_| true));
+        }
+        assert!(batch.step().unwrap() && steps < 60);
+        steps += 1;
+    }
+    steps
 }
 
 /// Token events into a shared count.

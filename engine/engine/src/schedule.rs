@@ -19,7 +19,7 @@ mod marks;
 mod runtime;
 mod warm;
 
-pub use runtime::Hold;
+pub use runtime::{Hold, Order};
 
 use warm::Visit;
 
@@ -40,6 +40,7 @@ pub struct Seq {
     prompt_len: usize,
     /// End of the prompt or of history replayed after pauses.
     refeed: usize,
+    waited: u64,
     /// Saved recurrent state checkpoints for this slot.
     snaps: SnapTrack,
     /// The tokens of the fed rows.
@@ -418,6 +419,7 @@ impl<'a> Batch<'a> {
         if let Some(lanes) = &mut engine.lanes {
             lanes.reset();
         }
+        let policy = Box::new(Order::new(policy, engine.prompt_order()));
         let policy = Box::new(Hold::new(policy, engine.decode_steps()));
         let mut batch = Self {
             engine,
@@ -656,6 +658,7 @@ impl<'a> Batch<'a> {
                 history: request.tokens[..skip].to_vec(),
                 prompt_len: request.tokens.len(),
                 refeed: request.tokens.len(),
+                waited: 0,
                 snaps: SnapTrack::adopted(ad.snaps, ad.restored),
                 request,
                 sink,
@@ -848,6 +851,7 @@ impl<'a> Batch<'a> {
                 }
                 seq.history.extend(seq.pending.drain(..n));
                 seq.fed += n;
+                self.age(n);
             }
             (seq.sink)(Event::Scores(scores));
             (seq.sink)(Event::Done(Reason::Stop));
@@ -902,7 +906,7 @@ impl<'a> Batch<'a> {
                 }
             }
             self.engine.fill(&rows)?;
-            self.launched(&owners);
+            self.launched(&owners, rows.len());
             for &(at, _) in &owners {
                 let seq = &mut self.active[at];
                 if sampling {
@@ -962,7 +966,7 @@ impl<'a> Batch<'a> {
             (false, false, Some(allowed)) => Picked::Ids(self.engine.last_guided(&rows, &allowed)?),
             (false, false, None) => Picked::Ids(self.engine.last(&rows)?),
         };
-        self.launched(&owners);
+        self.launched(&owners, rows.len());
         // Each answer takes its rows and its last pick.
         let mut i = 0;
         while i < self.active.len() {
