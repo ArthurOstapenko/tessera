@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use tessera_graph::{DType, Graph, sums_ranks};
-use tessera_lower::form::{Load, Pins, Site, Spot};
+use tessera_lower::form::{ActMode, Load, Pins, Site, Spot};
 use tessera_lower::{Compute, Recipe, Scoped, Wires};
 
 /// Canonical words for `recipe` and resolved sum wires.
@@ -27,6 +27,7 @@ pub(crate) fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
     let Pins {
         weights,
         activations,
+        act_mode,
         kept: kept_form,
         outputs,
         sites,
@@ -44,6 +45,10 @@ pub(crate) fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
     push_str(&mut out, kept.name());
     push_str(&mut out, weights.name());
     push_str(&mut out, activations.name());
+    out.push(match act_mode {
+        ActMode::Default | ActMode::Pinned => 0,
+        ActMode::Native => 1,
+    });
     push_str(&mut out, kept_form.name());
     push_str(&mut out, outputs.name());
     push_sites(&mut out, sites);

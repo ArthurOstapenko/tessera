@@ -225,9 +225,11 @@ impl Engine {
         {
             return Ok(false);
         }
-        let next_device = self.device.clone().with(&settled);
-        let mut next_plans = Cache::default();
         let (sizes, _) = launch_of(&FIRST, &[0], self.slots, self.context);
+        let next_device = self.device.clone().with(&settled);
+        let next_device =
+            tessera_engine_hooks::resolve_engine(&next_device, &self.graph, self.full, &sizes)?;
+        let mut next_plans = Cache::default();
         let new_plan = next_plans.lower(&self.graph, self.full, &sizes, &next_device)?;
         if has_resident(&new_plan)
             || !self.loaded.covers(&new_plan)

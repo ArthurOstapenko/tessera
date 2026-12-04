@@ -128,16 +128,16 @@ fn presets_cover_targets() {
         (64, 64 * 1024)
     );
     assert!(!mi300x.tabled() && Platform::preset("cuda", "sm_unknown").is_none());
+    let m4 = Platform::preset("metal", "applegpu_g15s").unwrap();
+    let xe2 = Platform::preset("intel", "0xe223").unwrap();
+    assert!(m4.limits.msl_bfloat && xe2.bf16_tile().is_some());
+    assert!(gb10.lower().native_bf16() && strix.lower().native_bf16());
+    assert!(m4.lower().native_bf16() && xe2.lower().native_bf16());
     assert!(
-        Platform::preset("metal", "applegpu_g15s")
+        !Platform::preset("cuda", "sm_75")
             .unwrap()
-            .limits
-            .msl_bfloat
+            .lower()
+            .native_bf16()
     );
-    assert!(
-        Platform::preset("intel", "0xe223")
-            .unwrap()
-            .bf16_tile()
-            .is_some()
-    );
+    assert!(!LowerPlatform::host(Limits::host(8)).native_bf16());
 }

@@ -6,7 +6,7 @@ use tessera_rules as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
 use std::time::Instant;
-use tessera_engine_hooks::{Head, context_bucket, row_bucket, stored_device};
+use tessera_engine_hooks::{Head, context_bucket, resolve_engine, row_bucket, stored_device};
 use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
 use tessera_graph::DimName::{
     Candidates, Context, EditWords, Picks, Rows, Segments, Seqs, VocabWords,
@@ -90,9 +90,9 @@ pub use tessera_kv as kv;
 pub use tessera_lower::kept::LAYOUTS;
 pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
-    Compute, Dtype, Filed, KNOB_TABLES, KnobRead, KnobTable, Knobs, Pick, Pins, Plan, Recipe,
-    Report, SITES, Settings, Site, Weight, WeightShare, form, kept_row_widths, knobs, labels,
-    rules,
+    ActMode, Compute, Dtype, Filed, KNOB_TABLES, KnobRead, KnobTable, Knobs, Pick, Pins, Plan,
+    Recipe, Report, SITES, Settings, Site, Weight, WeightShare, form, kept_row_widths, knobs,
+    labels, rules,
 };
 pub use tessera_mem::form as storage;
 pub use tessera_mem::{block, mxfp8, trellis};
@@ -375,6 +375,7 @@ impl Engine {
             None => device,
         };
         let (sizes, _) = launch_of(&retune::FIRST, &[0], slots, context);
+        let device = resolve_engine(&device, &graph, full, &sizes)?;
         let plan = plans.lower(&graph, full, &sizes, &device)?;
         let loaded = retune::Loaded::from_plan(&plan);
         let lanes = plan.table.zip(recipe.kept.page());
@@ -391,6 +392,7 @@ impl Engine {
         let mut runner = run(plan)?;
         let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
             .with_kept_alloc(alloc_rows);
+        let device = resolve_engine(&device, &graph, full, &sizes)?;
         let words = graph.dims.iter().find(|d| d.name == VocabWords);
         let words = words.map(|d| d.size.max() as usize);
         let edit_cap = graph.dims.iter().find(|d| d.name == EditWords);
@@ -499,6 +501,11 @@ impl Engine {
     /// The backend and hardware under the runner.
     pub fn device(&self) -> String {
         self.runner.device()
+    }
+
+    /// The resolved activation storage form name.
+    pub fn activations(&self) -> &'static str {
+        self.device.pins.activations.name()
     }
 
     /// How often the plan in place launches each kernel.

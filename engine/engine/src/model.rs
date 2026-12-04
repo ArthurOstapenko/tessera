@@ -3,7 +3,7 @@
 use crate::progress::{Progress, Unit};
 use crate::{Error, Reads};
 use std::borrow::Cow;
-use tessera_engine_hooks::stored_device;
+use tessera_engine_hooks::{resolve_activations, stored_device};
 use tessera_graph::{DimExpr, DimName, Graph, Shape, Size};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Weight};
@@ -136,11 +136,18 @@ impl Model {
             .collect();
         let least: Vec<(DimName, u64)> = bounded.iter().map(|d| (*d, 1)).collect();
         let mut plans = Cache::default();
-        let executor = match plans.lower(&graph, 0, &least, &device) {
-            Err(tessera_lower::Error::Unsupported(_)) => Executor::Interpreted(Vec::new()),
+        let planned = match resolve_activations(&device, &graph, 0, &least) {
+            Ok(dev) => plans.lower(&graph, 0, &least, &dev).map_err(Error::from),
+            Err(e) => Err(e),
+        };
+        let executor = match planned {
+            Err(Error::Lower(tessera_lower::Error::Unsupported(_))) => {
+                Executor::Interpreted(Vec::new())
+            }
             planned => {
                 let mut runner = open(planned?, settings)?;
                 let device = stored_device(runner.as_mut(), recipe, settings, None, false)?;
+                let device = resolve_activations(&device, &graph, 0, &least)?;
                 Executor::Planned(Box::new(Planned {
                     runner,
                     device,

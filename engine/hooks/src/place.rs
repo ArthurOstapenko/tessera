@@ -2,9 +2,15 @@
 
 use crate::Error;
 use tessera_engine_comm::Transport;
-use tessera_graph::{DType, Graph, MoeShard, Parts, Whole, shard_mode};
-use tessera_lower::{Cluster, Device, Pins, Recipe, Settings, Wires, ZoneKind};
+use tessera_graph::{DType, DimName, Graph, MoeShard, Parts, Whole, shard_mode};
+use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::{
+    Cluster, Compute, Device, Pins, Recipe, Settings, Site, Wires, ZoneKind, lower,
+};
 use tessera_run::{Rank, Run, Sum, sum_wire};
+
+/// Accuracy-sensitive sites kept in f32 under native narrow activations.
+const SAFE_SITES: [Site; 4] = [Site::Residual, Site::Router, Site::Logits, Site::Softmax];
 
 /// A rank's zones and each rank's share of split weights.
 pub struct Place {
@@ -140,4 +146,112 @@ pub fn stored_device(
     }
     runner.knobs(&device.knobs, &device.platform.arch);
     Ok(device)
+}
+
+/// Candidate devices `(f32, bf16)` when native activations apply.
+fn native_candidates(device: &Device) -> (Device, Option<Device>) {
+    let f32_dev = device
+        .clone()
+        .pinned(device.pins.clone().activations(F32_FORM));
+    if !device.platform.native_bf16() {
+        return (f32_dev, None);
+    }
+    let mut bf16_pins = device.pins.clone().activations(BF16_FORM);
+    for site in SAFE_SITES {
+        bf16_pins.sites.entry(site).or_insert(F32_FORM);
+    }
+    let exact_pinned = device
+        .recipe()
+        .scoped
+        .iter()
+        .rev()
+        .find(|s| s.at == "*" && s.compute.is_some())
+        .is_some_and(|s| s.compute == Some(Compute::Exact));
+    let mut bf16_dev = device.clone().pinned(bf16_pins);
+    if !exact_pinned {
+        bf16_dev = bf16_dev.with_compute(Compute::Bf16);
+    }
+    (f32_dev, Some(bf16_dev))
+}
+
+/// Resolves native activations by costing hardware-supported forms.
+pub fn resolve_activations(
+    device: &Device,
+    g: &Graph,
+    entry: usize,
+    sizes: &[(DimName, u64)],
+) -> Result<Device, Error> {
+    resolve_for(device, g, entry, &[sizes])
+}
+
+/// Resolves native activations across several probe launch shapes.
+pub fn resolve_for(
+    device: &Device,
+    g: &Graph,
+    entry: usize,
+    probes: &[&[(DimName, u64)]],
+) -> Result<Device, Error> {
+    if !device.pins.is_native() {
+        return Ok(device.clone());
+    }
+    let (f32_dev, Some(bf16_dev)) = native_candidates(device) else {
+        return Ok(device
+            .clone()
+            .pinned(device.pins.clone().activations(F32_FORM)));
+    };
+    let (mut f32_sec, mut bf16_sec) = (0.0, 0.0);
+    for sizes in probes {
+        let f32_plan = lower(g, entry, sizes, &f32_dev)?;
+        let Ok(bf16_plan) = lower(g, entry, sizes, &bf16_dev) else {
+            return Ok(f32_dev);
+        };
+        f32_sec += f32_dev.cost(&f32_plan).seconds;
+        bf16_sec += bf16_dev.cost(&bf16_plan).seconds;
+    }
+    match bf16_sec < f32_sec {
+        true => Ok(bf16_dev),
+        false => Ok(f32_dev),
+    }
+}
+
+/// Resolves native activations across decode and tiled prefill shapes.
+pub fn resolve_engine(
+    device: &Device,
+    g: &Graph,
+    entry: usize,
+    decode: &[(DimName, u64)],
+) -> Result<Device, Error> {
+    if !device.pins.is_native() {
+        return Ok(device.clone());
+    }
+    let max_rows = g
+        .dims
+        .iter()
+        .find(|d| d.name == DimName::Rows)
+        .map_or(1, |d| d.size.max());
+    let cap_ctx = decode
+        .iter()
+        .find(|(d, _)| *d == DimName::Context)
+        .map_or(u64::MAX, |(_, n)| *n);
+    let tile_m = device
+        .platform
+        .bf16_tile()
+        .or_else(|| device.platform.tile())
+        .map_or(16, |t| t[0] as u64);
+    let prefill_rows = (tile_m * 4).min(max_rows).min(cap_ctx);
+    let cur_rows = decode
+        .iter()
+        .find(|(d, _)| *d == DimName::Rows)
+        .map_or(1, |(_, n)| *n);
+    if prefill_rows > cur_rows {
+        let mut prefill = decode.to_vec();
+        for (d, n) in &mut prefill {
+            if *d == DimName::Rows {
+                *n = prefill_rows;
+            }
+        }
+        resolve_for(device, g, entry, &[decode, &prefill])
+    } else {
+        resolve_activations(device, g, entry, decode)
+    }
 }

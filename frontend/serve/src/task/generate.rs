@@ -13,7 +13,9 @@ use tessera_engine::kv::KvConfig;
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Seated, Turn};
-use tessera_engine::{Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore};
+use tessera_engine::{
+    ActMode, Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore,
+};
 use tessera_engine::{Recipe, Settings, Steps};
 use tessera_tasks::api::{Params, Score, Tune};
 use tessera_tasks::scopes::think_limit;
@@ -226,6 +228,9 @@ pub(super) fn draft_recipe(o: &Options, pins: Pins, mut base: Recipe) -> Recipe 
         Some("int4") => pins.kept(tessera_engine::form::FP8_FORM),
         _ => kv_pin(o, pins),
     };
+    if base.pins.act_mode == ActMode::Default {
+        base.pins = base.pins.native_activations();
+    }
     let mut r = dtyped(o, base);
     if keep {
         tessera_engine::keep_bf16_kept(&mut r);
@@ -252,7 +257,9 @@ pub(crate) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
         // Keep checkpoint weight forms when recipe overrides float pins.
         let over = recipe.pins;
         recipe.pins = base;
-        if over.activations.name() != "f32" {
+        if over.act_mode == ActMode::Native {
+            recipe.pins = recipe.pins.native_activations();
+        } else if over.act_mode == ActMode::Pinned || over.activations.name() != "f32" {
             recipe.pins = recipe.pins.activations(over.activations);
         }
         if over.kept.name() != "f32" {
@@ -268,6 +275,9 @@ pub(crate) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
     }
     if let Some(form) = options.lower_kept {
         recipe.pins = recipe.pins.kept(form);
+    }
+    if recipe.pins.act_mode == ActMode::Default {
+        recipe.pins = recipe.pins.native_activations();
     }
     recipe.pins = kv_pin(options, recipe.pins);
     if let Some(tokens) = options.kv_cache_tokens {
@@ -702,7 +712,12 @@ impl Source<'_> {
         let seconds = start.elapsed().as_secs_f64();
         seat.loaded(engine.bytes(), seconds, engine.memory());
         let name = self.o.name.as_deref().unwrap_or("model");
-        note!(p, "{name} on {}: loaded in {seconds:.1} s", engine.device());
+        note!(
+            p,
+            "{name} on {}: loaded in {seconds:.1} s (activations {})",
+            engine.device(),
+            engine.activations()
+        );
         Ok((engine, kv_on))
     }
 }

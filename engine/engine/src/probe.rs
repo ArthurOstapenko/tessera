@@ -3,6 +3,7 @@
 use crate::ranks::{Variant, Variants, pick_graph};
 use crate::{Engine, Error, Row, launch_of};
 use serde::Deserialize;
+use tessera_engine_hooks::resolve_engine;
 use tessera_graph::DimName::{Context, Segments};
 use tessera_graph::{Graph, Role};
 use tessera_lower::{Cache, Device, Plan, Recipe, Report, Wants};
@@ -150,7 +151,9 @@ pub struct Probe {
 impl Probe {
     /// Lowers `launch` as `recipe` would, on this device.
     pub fn explain(&self, recipe: &Recipe, launch: Launch) -> Result<Lowered, Error> {
+        let (sizes, _) = launch_of(&crate::retune::FIRST, &[0], self.slots, self.context);
         let device = self.device.clone().with(recipe);
+        let device = resolve_engine(&device, &self.graph, self.full, &sizes)?;
         let view = Lowering {
             graphs: (&self.graph, &self.owned, &self.split, &self.split_owned),
             full: self.full,

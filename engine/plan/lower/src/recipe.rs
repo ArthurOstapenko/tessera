@@ -2,7 +2,9 @@
 
 mod knobs;
 
-use crate::form::{Load, Pins, Site, Spot, in_scope, matches, named};
+use crate::form::{
+    Load, Pins, Site, Spot, float_store as store, in_scope, kept_store as plain_store, matches,
+};
 use crate::rule::Rule;
 pub use knobs::{
     KNOB_TABLES, KNOBS, Knob, KnobRead, KnobTable, Knobs, find_knob, idle_knobs, knob_faults,
@@ -286,6 +288,7 @@ pub const SITES: [(&str, Site); 7] = [
 #[derive(Clone, Debug, PartialEq)]
 enum Set {
     Activations(&'static dyn Load),
+    NativeActivations,
     Site(Site, &'static dyn Load),
     Kept(&'static dyn Load),
     Outputs(&'static dyn Load),
@@ -330,22 +333,6 @@ fn push_spot(pins: &mut Pins, at: &str, set: Set) {
     pins.spots.push(spot);
 }
 
-fn store(value: &str) -> Result<&'static dyn Load, String> {
-    match named(value) {
-        Some(f) if f.stores() && f.dtype().is_float() => Ok(f),
-        Some(_) => Err(format!("form {value} is not a writable float")),
-        None => Err(format!("no form called {value}")),
-    }
-}
-
-fn plain_store(value: &str) -> Result<&'static dyn Load, String> {
-    match named(value) {
-        Some(f) if crate::form::kept_writable(f) => Ok(f),
-        Some(_) => Err(format!("form {value} is not a writable KV form")),
-        None => Err(format!("no form called {value}")),
-    }
-}
-
 fn wire(value: &str) -> Result<DType, String> {
     match value {
         "f32" => Ok(DType::F32),
@@ -379,9 +366,10 @@ impl Dtype {
         let set = match (kind, property) {
             (Some("sum") | None, Some("wire")) | (Some("sum"), None) => Set::Wire(wire(value)?),
             (Some("matmul") | None, Some("operand")) => Set::Operand(operand(value)?),
-            (Some("activation"), Some("store") | None) | (None, Some("store")) => {
-                Set::Activations(store(value)?)
-            }
+            (Some("activation"), Some("store") | None) | (None, Some("store")) => match value {
+                "native" => Set::NativeActivations,
+                _ => Set::Activations(store(value)?),
+            },
             (Some("kept"), Some("store") | None) => Set::Kept(plain_store(value)?),
             (Some("output"), Some("store") | None) => Set::Outputs(store(value)?),
             (Some(kind), Some("store") | None) => match site(kind) {
@@ -394,6 +382,9 @@ impl Dtype {
             match set {
                 Set::Outputs(_) => {
                     return Err(format!("`{spot}`: output dtype cannot take a scope"));
+                }
+                Set::NativeActivations => {
+                    return Err(format!("`{spot}`: native activation cannot take a scope"));
                 }
                 Set::Wire(_) => {}
                 _ if !is_region_scope(path) => {
@@ -425,6 +416,7 @@ impl Dtype {
             let has_spots = !pins.spots.is_empty();
             recipe.pins = match self.set {
                 Set::Activations(form) => pins.activations(form),
+                Set::NativeActivations => pins.native_activations(),
                 Set::Site(site, form) => pins.site(site, form),
                 Set::Kept(form) => pins.kept(form),
                 Set::Outputs(form) => pins.outputs(form),
@@ -443,7 +435,8 @@ impl Dtype {
                 }
                 Set::Operand(compute) => {
                     recipe.compute = compute;
-                    if recipe.scoped.iter().any(|s| s.compute.is_some()) {
+                    let pin_exact = compute == Compute::Exact && recipe.pins.is_native();
+                    if pin_exact || recipe.scoped.iter().any(|s| s.compute.is_some()) {
                         recipe.scoped.push(Scoped {
                             at: "*".into(),
                             compute: Some(compute),
@@ -468,7 +461,7 @@ impl Dtype {
                 compute: Some(compute),
                 ..Default::default()
             }),
-            Set::Outputs(_) => {}
+            Set::Outputs(_) | Set::NativeActivations => {}
         }
     }
 }

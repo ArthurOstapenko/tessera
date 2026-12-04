@@ -43,20 +43,22 @@ impl Weight {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Site {
-    /// RMS and layer normalization outputs.
     Norm,
-    /// Softmax and unit-sum outputs.
     Softmax,
-    /// Entry output logits.
     Logits,
-    /// MoE router and gating ops.
     Router,
-    /// Residual stream adds.
     Residual,
-    /// Attention outputs.
     Attention,
-    /// Matrix multiply outputs.
     Matmul,
+}
+
+/// How default float activations choose their storage form.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActMode {
+    #[default]
+    Default,
+    Pinned,
+    Native,
 }
 
 /// The form of weights, activations, kept rows and outputs.
@@ -66,6 +68,8 @@ pub struct Pins {
     pub weights: &'static dyn Load,
     /// The form of float activations no override names.
     pub activations: &'static dyn Load,
+    /// How default float activations resolve on a device.
+    pub act_mode: ActMode,
     /// The form of kept rows (KV cache).
     pub kept: &'static dyn Load,
     /// The form of float entry outputs.
@@ -101,6 +105,7 @@ impl Pins {
         Self {
             weights,
             activations: F32_FORM,
+            act_mode: ActMode::Default,
             kept: F32_FORM,
             outputs: F32_FORM,
             sites: BTreeMap::new(),
@@ -147,8 +152,19 @@ impl Pins {
             "activation form `{}` is not writable",
             form.name()
         );
-        self.activations = form;
+        (self.activations, self.act_mode) = (form, ActMode::Pinned);
         self
+    }
+
+    /// Resolves default float activations by costing hardware forms.
+    pub fn native_activations(mut self) -> Self {
+        (self.activations, self.act_mode) = (F32_FORM, ActMode::Native);
+        self
+    }
+
+    /// Whether default float activations resolve per device.
+    pub fn is_native(&self) -> bool {
+        self.act_mode == ActMode::Native
     }
 
     /// Pins kept rows (KV cache) to `form`.
@@ -212,17 +228,19 @@ impl Pins {
 
 /// `form` if a plain readable float, else `F32_FORM`.
 pub fn plain(form: &'static dyn Load) -> &'static dyn Load {
-    match form.dtype().is_float() && form.block() == 1 {
-        true => form,
-        false => F32_FORM,
+    if form.dtype().is_float() && form.block() == 1 {
+        form
+    } else {
+        F32_FORM
     }
 }
 
 /// `form` if a readable KV form, else `F32_FORM`.
 pub fn kv_read(form: &'static dyn Load) -> &'static dyn Load {
-    match form.name() == INT4_FORM.name() {
-        true => form,
-        false => plain(form),
+    if form.name() == INT4_FORM.name() {
+        form
+    } else {
+        plain(form)
     }
 }
 
@@ -234,9 +252,10 @@ pub fn kept_writable(form: &'static dyn Load) -> bool {
 
 /// `form` if an element-writable float form, else `F32_FORM`.
 pub fn writable(form: &'static dyn Load) -> &'static dyn Load {
-    match form.stores() && form.dtype().is_float() && form.block() == 1 {
-        true => form,
-        false => F32_FORM,
+    if form.stores() && form.dtype().is_float() && form.block() == 1 {
+        form
+    } else {
+        F32_FORM
     }
 }
 
@@ -254,8 +273,8 @@ fn is_f32(name: &str) -> bool {
 struct PinNames {
     #[serde(default = "f32_name")]
     weights: String,
-    #[serde(default = "f32_name", skip_serializing_if = "is_f32")]
-    activations: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activations: Option<String>,
     #[serde(default = "f32_name", skip_serializing_if = "is_f32")]
     kept: String,
     #[serde(default = "f32_name", skip_serializing_if = "is_f32")]
@@ -284,17 +303,23 @@ struct SpotNames {
 impl Serialize for Pins {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let named = |(p, f): &(String, &dyn Load)| (p.clone(), f.name().to_string());
-        let sites = self
-            .sites
-            .iter()
-            .map(|(k, f)| (*k, f.name().to_string()))
-            .collect();
+        let site_map = |m: &BTreeMap<Site, &'static dyn Load>| {
+            m.iter().map(|(k, f)| (*k, f.name().into())).collect()
+        };
+        let activations = match self.act_mode {
+            ActMode::Native => Some("native".into()),
+            ActMode::Pinned => Some(self.activations.name().into()),
+            ActMode::Default if self.activations.name() != "f32" => {
+                Some(self.activations.name().into())
+            }
+            ActMode::Default => None,
+        };
         PinNames {
             weights: self.weights.name().into(),
-            activations: self.activations.name().into(),
+            activations,
             kept: self.kept.name().into(),
             outputs: self.outputs.name().into(),
-            sites,
+            sites: site_map(&self.sites),
             named: self.named.iter().map(named).collect(),
             spots: self
                 .spots
@@ -303,7 +328,7 @@ impl Serialize for Pins {
                     at: s.at.clone(),
                     activations: s.activations.map(|f| f.name().into()),
                     kept: s.kept.map(|f| f.name().into()),
-                    sites: s.sites.iter().map(|(k, f)| (*k, f.name().into())).collect(),
+                    sites: site_map(&s.sites),
                 })
                 .collect(),
         }
@@ -311,34 +336,41 @@ impl Serialize for Pins {
     }
 }
 
+/// Parses a writable float form name.
+pub(crate) fn float_store(name: &str) -> Result<&'static dyn Load, String> {
+    match named(name) {
+        Some(f) if f.stores() && f.dtype().is_float() => Ok(f),
+        Some(_) => Err(format!("form {name} is not a writable float")),
+        None => Err(format!("no form called {name}")),
+    }
+}
+
+/// Parses a writable KV form name.
+pub(crate) fn kept_store(name: &str) -> Result<&'static dyn Load, String> {
+    match named(name) {
+        Some(f) if kept_writable(f) => Ok(f),
+        Some(_) => Err(format!("form {name} is not a writable KV form")),
+        None => Err(format!("no form called {name}")),
+    }
+}
+
 impl<'de> Deserialize<'de> for Pins {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let text = PinNames::deserialize(d)?;
-        let form = |name: &str| {
-            named(name).ok_or_else(|| serde::de::Error::custom(format!("no form called {name}")))
-        };
-        let store = |name: &str| {
-            let f = form(name)?;
-            match f.stores() && f.dtype().is_float() {
-                true => Ok(f),
-                false => Err(serde::de::Error::custom(format!(
-                    "form {name} is not a writable float"
-                ))),
-            }
-        };
-        let kept_store = |name: &str| {
-            let f = form(name)?;
-            match kept_writable(f) {
-                true => Ok(f),
-                false => Err(serde::de::Error::custom(format!(
-                    "form {name} is not a writable KV form"
-                ))),
-            }
-        };
+        let err = |msg: String| serde::de::Error::custom(msg);
+        let form = |n: &str| named(n).ok_or_else(|| err(format!("no form called {n}")));
+        let store = |n: &str| float_store(n).map_err(err);
+        let kept = |n: &str| kept_store(n).map_err(err);
         let mut pins = Pins::all(form(&text.weights)?)
-            .activations(store(&text.activations)?)
-            .kept(kept_store(&text.kept)?)
+            .kept(kept(&text.kept)?)
             .outputs(store(&text.outputs)?);
+        if let Some(act) = text.activations.as_deref() {
+            pins = if act == "native" {
+                pins.native_activations()
+            } else {
+                pins.activations(store(act)?)
+            };
+        }
         for (site, name) in text.sites {
             pins = pins.site(site, store(&name)?);
         }
@@ -353,7 +385,7 @@ impl<'de> Deserialize<'de> for Pins {
             pins.spots.push(Spot {
                 at: s.at,
                 activations: s.activations.as_deref().map(store).transpose()?,
-                kept: s.kept.as_deref().map(kept_store).transpose()?,
+                kept: s.kept.as_deref().map(kept).transpose()?,
                 sites,
             });
         }
@@ -425,38 +457,14 @@ using namespace metal;
 
 /// The e4m3 decode table, in Metal.
 pub const E4M3_TABLE: &str = r#"constant float FP8_LUT[256] = {
-    0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
-    0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
-    0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
-    0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
-    0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,
-    0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,
-    0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,
-    1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
-    2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,
-    4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
-    8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
-    16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
-    32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,
-    64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,
-    128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f,
-    256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, NAN,
-    -0.0f, -0.001953125f, -0.00390625f, -0.005859375f, -0.0078125f, -0.009765625f, -0.01171875f, -0.013671875f,
-    -0.015625f, -0.017578125f, -0.01953125f, -0.021484375f, -0.0234375f, -0.025390625f, -0.02734375f, -0.029296875f,
-    -0.03125f, -0.03515625f, -0.0390625f, -0.04296875f, -0.046875f, -0.05078125f, -0.0546875f, -0.05859375f,
-    -0.0625f, -0.0703125f, -0.078125f, -0.0859375f, -0.09375f, -0.1015625f, -0.109375f, -0.1171875f,
-    -0.125f, -0.140625f, -0.15625f, -0.171875f, -0.1875f, -0.203125f, -0.21875f, -0.234375f,
-    -0.25f, -0.28125f, -0.3125f, -0.34375f, -0.375f, -0.40625f, -0.4375f, -0.46875f,
-    -0.5f, -0.5625f, -0.625f, -0.6875f, -0.75f, -0.8125f, -0.875f, -0.9375f,
-    -1.0f, -1.125f, -1.25f, -1.375f, -1.5f, -1.625f, -1.75f, -1.875f,
-    -2.0f, -2.25f, -2.5f, -2.75f, -3.0f, -3.25f, -3.5f, -3.75f,
-    -4.0f, -4.5f, -5.0f, -5.5f, -6.0f, -6.5f, -7.0f, -7.5f,
-    -8.0f, -9.0f, -10.0f, -11.0f, -12.0f, -13.0f, -14.0f, -15.0f,
-    -16.0f, -18.0f, -20.0f, -22.0f, -24.0f, -26.0f, -28.0f, -30.0f,
-    -32.0f, -36.0f, -40.0f, -44.0f, -48.0f, -52.0f, -56.0f, -60.0f,
-    -64.0f, -72.0f, -80.0f, -88.0f, -96.0f, -104.0f, -112.0f, -120.0f,
-    -128.0f, -144.0f, -160.0f, -176.0f, -192.0f, -208.0f, -224.0f, -240.0f,
-    -256.0f, -288.0f, -320.0f, -352.0f, -384.0f, -416.0f, -448.0f, -NAN,
+    0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f, 0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f, 0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f, 0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
+    0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f, 0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f, 0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f, 1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
+    2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f, 4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f, 16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
+    32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f, 64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f, 128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f, 256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, NAN,
+    -0.0f, -0.001953125f, -0.00390625f, -0.005859375f, -0.0078125f, -0.009765625f, -0.01171875f, -0.013671875f, -0.015625f, -0.017578125f, -0.01953125f, -0.021484375f, -0.0234375f, -0.025390625f, -0.02734375f, -0.029296875f, -0.03125f, -0.03515625f, -0.0390625f, -0.04296875f, -0.046875f, -0.05078125f, -0.0546875f, -0.05859375f, -0.0625f, -0.0703125f, -0.078125f, -0.0859375f, -0.09375f, -0.1015625f, -0.109375f, -0.1171875f,
+    -0.125f, -0.140625f, -0.15625f, -0.171875f, -0.1875f, -0.203125f, -0.21875f, -0.234375f, -0.25f, -0.28125f, -0.3125f, -0.34375f, -0.375f, -0.40625f, -0.4375f, -0.46875f, -0.5f, -0.5625f, -0.625f, -0.6875f, -0.75f, -0.8125f, -0.875f, -0.9375f, -1.0f, -1.125f, -1.25f, -1.375f, -1.5f, -1.625f, -1.75f, -1.875f,
+    -2.0f, -2.25f, -2.5f, -2.75f, -3.0f, -3.25f, -3.5f, -3.75f, -4.0f, -4.5f, -5.0f, -5.5f, -6.0f, -6.5f, -7.0f, -7.5f, -8.0f, -9.0f, -10.0f, -11.0f, -12.0f, -13.0f, -14.0f, -15.0f, -16.0f, -18.0f, -20.0f, -22.0f, -24.0f, -26.0f, -28.0f, -30.0f,
+    -32.0f, -36.0f, -40.0f, -44.0f, -48.0f, -52.0f, -56.0f, -60.0f, -64.0f, -72.0f, -80.0f, -88.0f, -96.0f, -104.0f, -112.0f, -120.0f, -128.0f, -144.0f, -160.0f, -176.0f, -192.0f, -208.0f, -224.0f, -240.0f, -256.0f, -288.0f, -320.0f, -352.0f, -384.0f, -416.0f, -448.0f, -NAN,
 };
 "#;
 

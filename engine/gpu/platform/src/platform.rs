@@ -175,6 +175,16 @@ impl LowerPlatform {
     pub fn mxfp8_tile(&self) -> Option<[usize; 3]> {
         self.row.as_ref()?.mxfp8_tile
     }
+
+    /// Whether this hardware executes bf16 activations natively.
+    pub fn native_bf16(&self) -> bool {
+        match self.backend.as_str() {
+            Self::HOST => false,
+            "metal" => self.limits.msl_bfloat,
+            "rocm" => self.tile().is_some(),
+            _ => self.bf16_tile().is_some(),
+        }
+    }
 }
 
 impl From<Platform> for LowerPlatform {

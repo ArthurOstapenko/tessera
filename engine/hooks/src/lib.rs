@@ -28,7 +28,9 @@ pub mod visual;
 pub use guide::{Allowed, Edit, Guide, Rules};
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
-pub use place::{Place, open_rank, stored_device};
+pub use place::{
+    Place, open_rank, resolve_activations, resolve_engine, resolve_for, stored_device,
+};
 pub use sample::{Sampler, ThinkLimit, Thought};
 pub use taps::{TapsBuf, TapsIn, VerifyOut};
 

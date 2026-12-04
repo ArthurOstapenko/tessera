@@ -60,13 +60,22 @@ fn flags_pick_entries() {
     assert_eq!(merged.pins.named.len(), 1);
     assert_eq!(merged.pins.kept.name(), "fp8");
     o.kv_dtype = None;
-    let from_recipe = lowering(&o, Some(base));
+    let from_recipe = lowering(&o, Some(base.clone()));
     assert_eq!(from_recipe.pins.kept.name(), "bf16");
     assert_eq!(from_recipe.pins.named.len(), 1);
+    assert!(from_recipe.pins.is_native());
     o.lower = Some(Recipe::default());
     o.lower_kept = Some(F32_FORM);
     let pinned = lowering(&o, Some(Pins::all(BF16_FORM).kept(BF16_FORM)));
     assert_eq!(pinned.pins.kept.name(), "f32");
+    o.lower_kept = None;
+    o.lower = Some(Recipe {
+        pins: Pins::all(F32_FORM).activations(F32_FORM),
+        ..Default::default()
+    });
+    let explicit_f32 = lowering(&o, Some(base));
+    assert!(!explicit_f32.pins.is_native());
+    assert_eq!(explicit_f32.pins.activations.name(), "f32");
     assert!(o.flag("--task", "paint".into()).is_none());
     assert!(matches!(pick(&o).map(|e| &e.pick), Ok(Pick::Plain)));
     o.flag("--draft", "d".into()).unwrap();
@@ -137,10 +146,20 @@ fn dtypes_fold() {
         "@nowhere=bf16",
         "a.*@norm=bf16",
         "layer.0@output=bf16",
+        "layer.0@activation=native",
         "@kept",
     ] {
         assert!(opts.flag("--dtype", bad.into()).is_none(), "{bad}");
     }
+    assert!(recipe.pins.is_native());
+    assert!(opts.flag("--dtype", "@activation=f32".into()).is_some());
+    assert!(!lowering(&opts, None).pins.is_native());
+    assert!(opts.flag("--dtype", "@activation=native".into()).is_some());
+    let native_rec = lowering(&opts, None);
+    assert!(native_rec.pins.is_native());
+    let round: Pins =
+        serde_json::from_str(&serde_json::to_string(&native_rec.pins).unwrap()).unwrap();
+    assert_eq!(round, native_rec.pins);
     assert!(opts.flag("--shape", "p2p_sum:threads=256".into()).is_some());
     assert!(opts.flag("--shape", "p2p_sum:threads=7".into()).is_none());
     assert!(opts.flag("--shape", "p2p_sum:lanes=64".into()).is_none());
