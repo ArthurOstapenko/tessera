@@ -140,19 +140,24 @@ pub fn dtr_needs(bytes: usize) -> Needs {
     }
 }
 
-pub(crate) fn prefill_dtr_defs(
+/// Defines for `prefill.cu`. `picked` selects the picked kernels.
+pub(crate) fn prefill_defs(
+    picked: bool,
     mx8: bool,
-    only_k4: bool,
+    only: bool,
     blk: Option<(&'static str, u32)>,
-    x_bf16: bool,
-    y_bf16: bool,
-    o_bf16: bool,
+    [x_bf16, y_bf16, o_bf16]: [bool; 3],
 ) -> Vec<(&'static str, usize)> {
     let mut defs = Vec::new();
+    if picked {
+        defs.push(("PTR_PREFILL", 1));
+    }
     if !mx8 {
         defs.push(("DTR_FORCE_FP16", 1));
     }
-    if only_k4 {
+    if only && picked {
+        defs.push(("PTR_PRE_ONLY_PMCGX", 1));
+    } else if only {
         defs.push(("PRE_ONLY_DTR_K4", 1));
     }
     if let Some((name, val)) = blk {
@@ -161,29 +166,18 @@ pub(crate) fn prefill_dtr_defs(
     io_defs(defs, x_bf16, y_bf16, o_bf16)
 }
 
-pub(crate) fn ptr_pre_defs(
-    mx8: bool,
-    only_pmcgx: bool,
-    blk: Option<(&'static str, u32)>,
-    x_bf16: bool,
-    y_bf16: bool,
-    o_bf16: bool,
-) -> Vec<(&'static str, usize)> {
-    let mut defs = vec![("PTR_PREFILL", 1)];
-    if !mx8 {
-        defs.push(("DTR_FORCE_FP16", 1));
-    }
-    if only_pmcgx {
-        defs.push(("PTR_PRE_ONLY_PMCGX", 1));
-    }
-    if let Some((name, val)) = blk {
-        defs.push((name, val as usize));
-    }
-    io_defs(defs, x_bf16, y_bf16, o_bf16)
+/// Bytes of one `f32` or `bf16` element.
+pub(crate) fn elem(bf16: bool) -> usize {
+    if bf16 { 2 } else { 4 }
 }
 
 pub(crate) fn is_k2_form(k2: u32, book: u32) -> bool {
     book == 3 || !k2.is_multiple_of(2)
+}
+
+/// Whether every `(k2, book)` code runs on MXFP8 tiles.
+pub(crate) fn mx8_codes(codes: &[(u32, u32)]) -> bool {
+    codes.iter().all(|&(k2, book)| !is_k2_form(k2, book))
 }
 
 pub(crate) fn arg_bits(bits: u32, book: u32) -> u32 {
@@ -361,29 +355,6 @@ pub(crate) fn prep_entry(dual: bool, mx8: bool, x_bf16: bool) -> &'static str {
         (false, false, true) => "ptr_prep_f16_bf16",
         (false, false, false) => "ptr_prep_f16",
     }
-}
-
-pub(crate) fn pre_bf16_entry(
-    base: &'static str,
-    y_bf16: bool,
-    o_bf16: bool,
-    mw_bf16: bool,
-) -> &'static str {
-    let suffix = match (mw_bf16, y_bf16, o_bf16) {
-        (true, _, true) => "_omwb",
-        (true, _, false) => "_mwb",
-        (false, true, true) => "_yob",
-        (false, true, false) => "_yb",
-        (false, false, true) => "_ob",
-        (false, false, false) => return base,
-    };
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static NAMES: OnceLock<Mutex<HashMap<(&'static str, &'static str), &'static str>>> =
-        OnceLock::new();
-    let mut map = NAMES.get_or_init(Default::default).lock().unwrap();
-    map.entry((base, suffix))
-        .or_insert_with(|| Box::leak(format!("{base}{suffix}").into_boxed_str()))
 }
 
 /// Vectorized F32-to-BF16 cast after F32-accumulated MoE Mix.

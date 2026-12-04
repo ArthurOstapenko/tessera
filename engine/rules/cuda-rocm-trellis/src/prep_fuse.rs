@@ -2,7 +2,7 @@
 
 use super::{
     TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dtr_needs, dtr_pre_tile,
-    prefill_dtr_defs,
+    elem, is_k2_form, prefill_defs,
 };
 use crate::f32_only;
 use tessera_device::epilogue::{self, EPI_ROT_OUT, EPI_SILU_MUL, EPI_SLOT_SHIFT};
@@ -31,13 +31,12 @@ fn prep_fuse_source(p: &TrellisPrepFused) -> Source {
         } else {
             "dtr_prep_fused_f16"
         },
-        prefill_dtr_defs(
+        prefill_defs(
+            false,
             p.mx8,
             false,
             p.min_blocks.map(|v| ("DTR_PREP_BLK", v)),
-            p.x_bf16,
-            false,
-            false,
+            [p.x_bf16, false, false],
         ),
     )
 }
@@ -114,13 +113,12 @@ fn prep_fused_accepts(p: &TrellisPrepFused, input: usize, form: &dyn Stored) -> 
 fn prep_fused_load(p: &TrellisPrepFused, _: usize) -> Option<Load> {
     let share = p.count.max(1) as f64;
     let across = if (p.flags & 32) != 0 { 1 } else { p.k / BLOCK };
-    let x_elem = if p.x_bf16 { 2 } else { 4 };
-    let mut reads = vec![(x_elem * p.m * p.k) as f64 / share];
+    let mut reads = vec![(elem(p.x_bf16) * p.m * p.k) as f64 / share];
     if (p.flags & 1) != 0 {
-        reads.push((if (p.flags & 2) != 0 { 2 } else { 4 } * p.k) as f64 / share);
+        reads.push((elem((p.flags & 2) != 0) * p.k) as f64 / share);
     }
     if (p.flags & 4) != 0 {
-        reads.push((if (p.flags & 8) != 0 { 2 } else { 4 } * p.k) as f64 / share);
+        reads.push((elem((p.flags & 8) != 0) * p.k) as f64 / share);
     }
     if (p.flags & 64) != 0 {
         for _ in 0..p.count {
@@ -419,7 +417,7 @@ fn shared_prep_plan(
         let Some(Ok(c)) = found_d else {
             continue;
         };
-        let c_mx8 = want_c == Compute::Bf16 && c.book != 3 && c.k2.is_multiple_of(2);
+        let c_mx8 = want_c == Compute::Bf16 && !is_k2_form(c.k2, c.book);
         if c.x == h
             && c.m == m
             && c.k == k
@@ -566,27 +564,27 @@ fn append_trellis_drafts(
     let slot_bits = xslot << EPI_SLOT_SHIFT;
     let mx8 = !cfg.rocm.is_some() && cfg.mx8;
     let bits = if cfg.rocm.is_some() { d.bits } else { d.k2 };
+    let split = TrellisPreMma {
+        m,
+        n,
+        k,
+        ks,
+        tile,
+        min_blocks: pre_blk,
+        bits,
+        book: d.book,
+        turned,
+        y_bf16: false,
+        rocm: cfg.rocm,
+        mx8,
+        mode: slot_bits,
+        o_bf16: false,
+        rot_out: false,
+        form: d.form,
+    };
     if ks > 1 {
         let mma_idx = drafts.len();
-        let mma = TrellisPreMma {
-            m,
-            n,
-            k,
-            ks,
-            tile,
-            min_blocks: pre_blk,
-            bits,
-            book: d.book,
-            turned,
-            y_bf16: false,
-            rocm: cfg.rocm,
-            mx8,
-            mode: slot_bits,
-            o_bf16: false,
-            rot_out: false,
-            form: d.form,
-        };
-        drafts.push(Draft::new(mma, [xpre, Read::Node(d.w)], ks * m * n));
+        drafts.push(Draft::new(split, [xpre, Read::Node(d.w)], ks * m * n));
         let r_mode = epi.mode | if rot_out.is_some() { EPI_ROT_OUT } else { 0 };
         let red = TrellisRedEpi {
             m,
@@ -618,22 +616,12 @@ fn append_trellis_drafts(
         .chain(rot_out.map(Read::Node));
     let mma_idx = drafts.len();
     let mma = TrellisPreMma {
-        m,
-        n,
-        k,
         ks: 1,
-        tile,
-        min_blocks: pre_blk,
-        bits,
-        book: d.book,
-        turned,
         y_bf16: rot_out.is_none() && epi.y_bf16,
-        rocm: cfg.rocm,
-        mx8,
         mode: epi.mode | slot_bits,
         o_bf16: epi.o_bf16,
         rot_out: rot_out.is_some(),
-        form: d.form,
+        ..split
     };
     drafts.push(Draft::new(mma, m_reads, out_len));
     Ok(mma_idx)
@@ -664,8 +652,7 @@ fn try_fuse_chain(
         || !p.turned()
         || p.bits != 4
         || p.book != 0
-        || d.book == 3
-        || !d.k2.is_multiple_of(2)
+        || is_k2_form(d.k2, d.book)
         || p.m != d.m
         || p.n != d.k
     {
@@ -678,8 +665,7 @@ fn try_fuse_chain(
         && !tree.root(up_t)
         && tree.compute_at(up_t) == tree.compute_at(at)
         && let Some(up) = pick(tree, up_t)
-        && up.book != 3
-        && up.k2.is_multiple_of(2)
+        && !is_k2_form(up.k2, up.book)
         && up.x == p.x
         && up.m == p.m
         && up.n == p.n

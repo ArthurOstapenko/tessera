@@ -1,7 +1,7 @@
 //! Fused CUDA prefill rotated trellis MoE.
 
-use super::moe::{BLOCK, THREADS};
-use super::{PtrCastBf16, dtr_needs, is_k2_form, max_tiles, meta_len, pre_len};
+use super::moe::{BLOCK, THREADS, group_draft};
+use super::{PtrCastBf16, dtr_needs, elem, is_k2_form, max_tiles, meta_len, mx8_codes, pre_len};
 use crate::{cuda_rule, f32_only};
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
@@ -32,8 +32,8 @@ const PF_W_BF16: u32 = 1 << 3;
 const PF_ZERO_PHASE: u32 = 1 << 24;
 
 tessera_device::device_module!(
-    pub(crate) moe_prefill_source,
-    pub(crate) moe_prefill_source_with = Cuda("moe_prefill.kernel", MOE_PREFILL)
+    moe_prefill_source,
+    moe_prefill_source_with = Cuda("moe_prefill.kernel", MOE_PREFILL)
 );
 
 tessera_lower::knob_table! {
@@ -129,7 +129,7 @@ fn prep2_launches(p: &PfPrep2, step: &Step) -> Vec<Launch> {
 }
 
 fn prep2_load(p: &PfPrep2, _: usize) -> Option<Load> {
-    let x_elem = if (p.flags & PF_X_BF16) != 0 { 2 } else { 4 };
+    let x_elem = elem((p.flags & PF_X_BF16) != 0);
     let mut reads = vec![
         (x_elem * (p.rows / p.repeat) * p.hidden) as f64,
         (4 * meta_len(p.rows, p.count, PF_BM)) as f64,
@@ -137,11 +137,7 @@ fn prep2_load(p: &PfPrep2, _: usize) -> Option<Load> {
         (4 * p.count * p.hidden) as f64,
     ];
     if (p.flags & PF_HAS_SIGNS_IN) != 0 {
-        let sg_elem = if (p.flags & PF_SIGNS_IN_BF16) != 0 {
-            2
-        } else {
-            4
-        };
+        let sg_elem = elem((p.flags & PF_SIGNS_IN_BF16) != 0);
         reads.push((sg_elem * p.hidden) as f64);
     }
     Some(Load {
@@ -409,7 +405,7 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
     let tiles = max_tiles(k.rows, k.count, PF_BM);
     let n_ob = k.out_dim / BLOCK;
     let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
-    let bpe = |mask: u32| if (k.flags & mask) != 0 { 2 } else { 4 };
+    let bpe = |mask: u32| elem((k.flags & mask) != 0);
     let mut reads = vec![
         (if k.mx8 { 1 } else { 2 } * k.rows * k.ffn) as f64,
         (4 * meta_len(k.rows, k.count, PF_BM)) as f64,
@@ -442,8 +438,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if m.total_rows < m.pre_min || m.gate.rows <= m.gate.repeat {
         return None;
     }
-    let mx8 = [m.gbook, m.ubook, m.dbook].iter().all(|&b| b != 3)
-        && [m.gk2, m.uk2, m.dk2].iter().all(|&k| k.is_multiple_of(2));
+    let mx8 = mx8_codes(&[(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)]);
     let tune = PrefillMoeTune::of(&tree.knobs);
 
     let mut prep_flags = if m.x_bf16 { PF_X_BF16 } else { 0 };
@@ -490,16 +485,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let out_len = m.rows * m.out_dim;
     let out_bf16 = tree.node(at).form.name() == "bf16";
     let mut drafts = vec![
-        Draft::new(
-            crate::moe_decode::MoeGroup {
-                total_rows: m.total_rows,
-                count: m.down.count,
-                first: m.down.first,
-                bm: PF_BM,
-            },
-            [Read::Node(m.down_reads[2])],
-            meta_len(m.total_rows, m.down.count, PF_BM),
-        ),
+        group_draft(&m.down, m.down_reads[2], PF_BM),
         Draft::new(
             PfPrep2 {
                 rows: m.total_rows,

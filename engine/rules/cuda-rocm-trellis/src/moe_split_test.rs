@@ -1,4 +1,6 @@
-use super::moe_split::{PickedTrellisReduce, PickedTrellisSplit, reduce_load, split_load};
+use super::moe_split::{
+    DecodeKnobs, PickedTrellisReduce, PickedTrellisSplit, reduce_load, split_load,
+};
 use tessera_lower::form::named;
 use tessera_lower::sites::Coded;
 
@@ -28,10 +30,13 @@ fn split_reduce_load_stages() {
         bits: 3,
         book: 2,
         ks: 2,
-        chunk: None,
-        min_blocks: Some(8),
-        gen_min_blocks: Some(13),
-        evict: None,
+        dk: DecodeKnobs {
+            chunk: None,
+            min_blocks: Some(8),
+            gen_min_blocks: Some(13),
+            evict: None,
+            pf_min_blocks: None,
+        },
     };
     let lu = split_load(&sk_u, 0).unwrap();
     assert_eq!((lu.reads.len(), lu.written), (3, (4 * 8 * 1024 * 2) as f64));

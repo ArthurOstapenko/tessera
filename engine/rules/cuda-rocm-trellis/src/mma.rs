@@ -1,7 +1,7 @@
 //! Trellis MMA kernels: small-batch and prefill from pre-rotated blocks.
 
 use super::{
-    DTR_SMEM, dtr_needs, is_k2_form, prefill_dtr_defs, prefill_source_with, trellis_source_with,
+    DTR_SMEM, dtr_needs, elem, is_k2_form, prefill_defs, prefill_source_with, trellis_source_with,
 };
 use crate::io_defs;
 use tessera_graph::Order;
@@ -48,6 +48,13 @@ fn dtr_entry(t: &TrellisMma) -> &'static str {
     }
 }
 
+/// Plain and split entry names per x-row staging.
+macro_rules! rocm_set {
+    ($base:literal, $($rows:literal),*) => {
+        [$(concat!($base, $rows), concat!($base, $rows, "s")),*]
+    };
+}
+
 fn rocm_small_entry(t: &TrellisMma) -> &'static str {
     let generic = if t.tile == 16 {
         "rocm_dtr_gen1"
@@ -55,54 +62,10 @@ fn rocm_small_entry(t: &TrellisMma) -> &'static str {
         "rocm_dtr_gen2"
     };
     let set = match (t.bits, t.book, t.turned) {
-        (4, 0, true) => [
-            "rocm_dtr_k4_t1",
-            "rocm_dtr_k4_t1s",
-            "rocm_dtr_k4_v1",
-            "rocm_dtr_k4_v1s",
-            "rocm_dtr_k4_v3",
-            "rocm_dtr_k4_v3s",
-            "rocm_dtr_k4_n1",
-            "rocm_dtr_k4_n1s",
-            "rocm_dtr_k4_n2",
-            "rocm_dtr_k4_n2s",
-        ],
-        (4, 0, false) => [
-            "rocm_dtr_k4_p1",
-            "rocm_dtr_k4_p1s",
-            "rocm_dtr_k4_p1",
-            "rocm_dtr_k4_p1s",
-            "rocm_dtr_k4_p1",
-            "rocm_dtr_k4_p1s",
-            "rocm_dtr_k4_p1",
-            "rocm_dtr_k4_p1s",
-            "rocm_dtr_k4_p1",
-            "rocm_dtr_k4_p1s",
-        ],
-        (3, 2, true) => [
-            "rocm_dtr_k3_pmcgx_t1",
-            "rocm_dtr_k3_pmcgx_t1s",
-            "rocm_dtr_k3_pmcgx_v1",
-            "rocm_dtr_k3_pmcgx_v1s",
-            "rocm_dtr_k3_pmcgx_v3",
-            "rocm_dtr_k3_pmcgx_v3s",
-            "rocm_dtr_k3_pmcgx_n1",
-            "rocm_dtr_k3_pmcgx_n1s",
-            "rocm_dtr_k3_pmcgx_n2",
-            "rocm_dtr_k3_pmcgx_n2s",
-        ],
-        (2, 2, true) => [
-            "rocm_dtr_k2_pmcgx_t1",
-            "rocm_dtr_k2_pmcgx_t1s",
-            "rocm_dtr_k2_pmcgx_v1",
-            "rocm_dtr_k2_pmcgx_v1s",
-            "rocm_dtr_k2_pmcgx_v3",
-            "rocm_dtr_k2_pmcgx_v3s",
-            "rocm_dtr_k2_pmcgx_n1",
-            "rocm_dtr_k2_pmcgx_n1s",
-            "rocm_dtr_k2_pmcgx_n2",
-            "rocm_dtr_k2_pmcgx_n2s",
-        ],
+        (4, 0, true) => rocm_set!("rocm_dtr_k4_", "t1", "v1", "v3", "n1", "n2"),
+        (4, 0, false) => rocm_set!("rocm_dtr_k4_", "p1", "p1", "p1", "p1", "p1"),
+        (3, 2, true) => rocm_set!("rocm_dtr_k3_pmcgx_", "t1", "v1", "v3", "n1", "n2"),
+        (2, 2, true) => rocm_set!("rocm_dtr_k2_pmcgx_", "t1", "v1", "v3", "n1", "n2"),
         _ => return generic,
     };
     let mut rows = 0;
@@ -305,14 +268,12 @@ fn mma_load(t: &TrellisMma, _: usize) -> Option<Load> {
         true => &[t.k, t.n],
         false => &[],
     };
-    let x_elem = if t.x_bf16 { 2 } else { 4 };
-    let y_elem = if t.y_bf16 { 2 } else { 4 };
     trellis_mma_load(
         t.form,
         [t.m, t.n, t.k, t.ks],
         t.tile,
-        x_elem,
-        y_elem,
+        elem(t.x_bf16),
+        elem(t.y_bf16),
         scales,
     )
 }
@@ -343,30 +304,27 @@ fn mma_launches(t: &TrellisMma, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
+/// K2-form entry names in `prefill.cu` for `$nt` tile rows.
+macro_rules! pre_k2_entry {
+    ($nt:literal, $t:expr) => {
+        match ($t.book, $t.bits) {
+            (3, 3) => concat!("dtr_pre_pmul_k3_", $nt),
+            (3, 4) => concat!("dtr_pre_pmul_k4_", $nt),
+            (3, 5) => concat!("dtr_pre_pmul_k5_", $nt),
+            (3, 6) => concat!("dtr_pre_pmul_k6_", $nt),
+            (3, _) => concat!("dtr_pre_pmul_k8_", $nt),
+            (_, 3) => concat!("dtr_pre_pmcgx_k3_", $nt),
+            (_, _) => concat!("dtr_pre_pmcgx_k5_", $nt),
+        }
+    };
+}
+
 fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
     if is_k2_form(t.bits, t.book) {
-        return match (t.book, t.bits, t.tile) {
-            (3, 3, 128) => "dtr_pre_pmul_k3_16",
-            (3, 3, 64) => "dtr_pre_pmul_k3_8",
-            (3, 3, _) => "dtr_pre_pmul_k3_4",
-            (3, 4, 128) => "dtr_pre_pmul_k4_16",
-            (3, 4, 64) => "dtr_pre_pmul_k4_8",
-            (3, 4, _) => "dtr_pre_pmul_k4_4",
-            (3, 5, 128) => "dtr_pre_pmul_k5_16",
-            (3, 5, 64) => "dtr_pre_pmul_k5_8",
-            (3, 5, _) => "dtr_pre_pmul_k5_4",
-            (3, 6, 128) => "dtr_pre_pmul_k6_16",
-            (3, 6, 64) => "dtr_pre_pmul_k6_8",
-            (3, 6, _) => "dtr_pre_pmul_k6_4",
-            (3, _, 128) => "dtr_pre_pmul_k8_16",
-            (3, _, 64) => "dtr_pre_pmul_k8_8",
-            (3, _, _) => "dtr_pre_pmul_k8_4",
-            (_, 3, 128) => "dtr_pre_pmcgx_k3_16",
-            (_, 3, 64) => "dtr_pre_pmcgx_k3_8",
-            (_, 3, _) => "dtr_pre_pmcgx_k3_4",
-            (_, _, 128) => "dtr_pre_pmcgx_k5_16",
-            (_, _, 64) => "dtr_pre_pmcgx_k5_8",
-            (_, _, _) => "dtr_pre_pmcgx_k5_4",
+        return match t.tile {
+            128 => pre_k2_entry!(16, t),
+            64 => pre_k2_entry!(8, t),
+            _ => pre_k2_entry!(4, t),
         };
     }
     match (t.tile, t.bits, t.book, t.turned, t.ks > 1, t.rot_out) {
@@ -443,13 +401,12 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
         },
     };
     let only_k4 = !k2 && !entry.contains("_gen");
-    let mut defs = prefill_dtr_defs(
+    let mut defs = prefill_defs(
+        false,
         t.mx8,
         only_k4,
         t.min_blocks.map(|v| (def, v)),
-        false,
-        t.y_bf16,
-        t.o_bf16,
+        [false, t.y_bf16, t.o_bf16],
     );
     if !only_k4 {
         defs.push(("PRE_ONLY_DTR_GEN", 1));
@@ -505,13 +462,7 @@ fn pre_mma_load(t: &TrellisPreMma, _: usize) -> Option<Load> {
         _ => &[],
     };
     let x_elem = if t.mx8 { 1 } else { 2 };
-    let y_elem = if t.rot_out {
-        x_elem
-    } else if t.y_bf16 {
-        2
-    } else {
-        4
-    };
+    let y_elem = if t.rot_out { x_elem } else { elem(t.y_bf16) };
     let mut load = trellis_mma_load(
         t.form,
         [t.m, t.n, t.k, t.ks],

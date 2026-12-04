@@ -1,6 +1,6 @@
 //! Trellis split-K reductions and input rotation.
 
-use super::{DTR_SMEM, dtr_needs, prefill_dtr_defs, prefill_source_with};
+use super::{DTR_SMEM, dtr_needs, elem, prefill_defs, prefill_source_with};
 use crate::f32_only;
 use tessera_device::epilogue::rot_out;
 use tessera_graph::Order;
@@ -21,13 +21,12 @@ pub(crate) fn reduce_load_for(
     if turned {
         reads.push((4 * n) as f64);
     }
-    let y_elem = if y_bf16 { 2 } else { 4 };
     Some(Load {
         threads: (n / BLOCK) * THREADS,
         group: THREADS,
         trips: ks as f64,
         reads,
-        written: (y_elem * m * n) as f64,
+        written: (elem(y_bf16) * m * n) as f64,
         flight: 512.0,
         ..Load::default()
     })
@@ -52,13 +51,12 @@ pub(crate) fn reduce_load_for(
     } else {
         prefill_source_with(
             "dtr_reduce_epi",
-            prefill_dtr_defs(
+            prefill_defs(
+                false,
                 self.mx8,
                 true,
                 self.min_blocks.map(|v| ("DTR_RED_BLK", v)),
-                false,
-                self.y_bf16,
-                self.o_bf16,
+                [false, self.y_bf16, self.o_bf16],
             ),
         )
     },
@@ -158,13 +156,12 @@ fn cred_launches(r: &TrellisRedEpi, step: &Step) -> Vec<Launch> {
     } else {
         prefill_source_with(
             if self.mx8 { "dtr_prep" } else { "dtr_prep_f16" },
-            prefill_dtr_defs(
+            prefill_defs(
+                false,
                 self.mx8,
                 true,
                 self.min_blocks.map(|v| ("DTR_PREP_BLK", v)),
-                self.x_bf16,
-                false,
-                false,
+                [self.x_bf16, false, false],
             ),
         )
     },
@@ -195,8 +192,7 @@ fn prep_accepts(p: &TrellisPrep, input: usize, form: &dyn Stored) -> bool {
 
 fn prep_load(p: &TrellisPrep, _: usize) -> Option<Load> {
     let groups = (p.k / BLOCK) * p.m.div_ceil(64);
-    let x_elem = if p.x_bf16 { 2 } else { 4 };
-    let mut reads = vec![(x_elem * p.m * p.k) as f64];
+    let mut reads = vec![(elem(p.x_bf16) * p.m * p.k) as f64];
     if p.turned {
         reads.push((4 * p.k) as f64);
     }

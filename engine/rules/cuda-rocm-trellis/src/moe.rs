@@ -2,15 +2,15 @@
 
 use super::moe_split::{DecodeKnobs, apply_decode_trip, propose_split};
 use super::{
-    PtrCastBf16, arg_bits, find_matmul, is_k2_form, k2_l2_ok, max_tiles, meta_len, pre_bf16_entry,
-    pre_len, pre_name, pre_needs, pre_smem, prefill_source_with, prep_entry, ptr_pre_defs,
+    PtrCastBf16, arg_bits, elem, find_matmul, is_k2_form, k2_l2_ok, max_tiles, meta_len, mx8_codes,
+    pre_len, pre_name, pre_needs, pre_smem, prefill_defs, prefill_source_with, prep_entry,
     trellis_source_with,
 };
 use crate::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::{Op, Order};
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Coded;
+use tessera_lower::sites::{Coded, group_launch};
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
@@ -60,45 +60,39 @@ fn picked_name(turned: bool, grouped: bool) -> &'static str {
     }
 }
 
+/// Grouped decode entry names in `mma.cu` for tile `$tile`.
+macro_rules! pf_entry {
+    ($tile:literal, $k2:expr, $book:expr, $bits:expr) => {
+        match ($k2, $book, $bits) {
+            (true, _, _) => concat!("ptr_pf", $tile, "_k2_gen"),
+            (false, 2, 6) => concat!("ptr_pf", $tile, "_t"),
+            (false, 2, 8) => concat!("ptr_pf", $tile, "_k4_t"),
+            (false, 2, _) => concat!("ptr_pf", $tile, "_pmcgx_t"),
+            (false, 1, 4) => concat!("ptr_pf", $tile, "_k2_mul1"),
+            (false, 1, 6) => concat!("ptr_pf", $tile, "_k3_mul1"),
+            (false, 1, 8) => concat!("ptr_pf", $tile, "_k4_mul1"),
+            (false, _, _) => concat!("ptr_pf", $tile, "_gen"),
+        }
+    };
+}
+
 fn entry_name(k: &PickedTrellis) -> &'static str {
-    if is_k2_form(k.bits, k.book) {
-        return match k.bm {
-            Some(8) => "ptr_pf1_k2_gen",
-            Some(16) => "ptr_pf2_k2_gen",
-            Some(_) => "ptr_pf4_k2_gen",
-            None => "ptr_k2_gen",
-        };
-    }
+    let k2 = is_k2_form(k.bits, k.book);
     let book = if k.site.turned { k.book } else { 0 };
-    match (k.bm, book, k.bits) {
-        (Some(8), 2, 6) => "ptr_pf1_t",
-        (Some(8), 2, 8) => "ptr_pf1_k4_t",
-        (Some(8), 2, _) => "ptr_pf1_pmcgx_t",
-        (Some(8), 1, 4) => "ptr_pf1_k2_mul1",
-        (Some(8), 1, 6) => "ptr_pf1_k3_mul1",
-        (Some(8), 1, 8) => "ptr_pf1_k4_mul1",
-        (Some(8), _, _) => "ptr_pf1_gen",
-        (Some(16), 2, 6) => "ptr_pf2_t",
-        (Some(16), 2, 8) => "ptr_pf2_k4_t",
-        (Some(16), 2, _) => "ptr_pf2_pmcgx_t",
-        (Some(16), 1, 4) => "ptr_pf2_k2_mul1",
-        (Some(16), 1, 6) => "ptr_pf2_k3_mul1",
-        (Some(16), 1, 8) => "ptr_pf2_k4_mul1",
-        (Some(16), _, _) => "ptr_pf2_gen",
-        (Some(_), 2, 6) => "ptr_pf4_t",
-        (Some(_), 2, 8) => "ptr_pf4_k4_t",
-        (Some(_), 2, _) => "ptr_pf4_pmcgx_t",
-        (Some(_), 1, 4) => "ptr_pf4_k2_mul1",
-        (Some(_), 1, 6) => "ptr_pf4_k3_mul1",
-        (Some(_), 1, 8) => "ptr_pf4_k4_mul1",
-        (Some(_), _, _) => "ptr_pf4_gen",
-        (None, 2, 6) => "ptr_k3_pmcgx_t",
-        (None, 2, 8) => "ptr_k4_pmcgx_t",
-        (None, 2, _) => "ptr_pmcgx_t",
-        (None, 1, 4) => "ptr_k2_mul1_t",
-        (None, 1, 6) => "ptr_k3_mul1_t",
-        (None, 1, 8) => "ptr_k4_mul1_t",
-        (None, _, _) => "ptr_gen",
+    match k.bm {
+        Some(8) => pf_entry!(1, k2, book, k.bits),
+        Some(16) => pf_entry!(2, k2, book, k.bits),
+        Some(_) => pf_entry!(4, k2, book, k.bits),
+        None => match (k2, book, k.bits) {
+            (true, _, _) => "ptr_k2_gen",
+            (false, 2, 6) => "ptr_k3_pmcgx_t",
+            (false, 2, 8) => "ptr_k4_pmcgx_t",
+            (false, 2, _) => "ptr_pmcgx_t",
+            (false, 1, 4) => "ptr_k2_mul1_t",
+            (false, 1, 6) => "ptr_k3_mul1_t",
+            (false, 1, 8) => "ptr_k4_mul1_t",
+            (false, _, _) => "ptr_gen",
+        },
     }
 }
 
@@ -232,6 +226,18 @@ struct PickGroup {
     bm: usize,
 }
 
+/// Sorts `site`'s picks at `ids` into `bm`-row tiles.
+pub(crate) fn group_draft(site: &Coded, ids: T, bm: usize) -> Draft {
+    let group = PickGroup {
+        rows: site.rows,
+        count: site.count,
+        first: site.first,
+        bm,
+    };
+    let len = meta_len(site.rows, site.count, bm);
+    Draft::new(group, [Read::Node(ids)], len)
+}
+
 fn group_load(g: &PickGroup, _: usize) -> Option<Load> {
     Some(Load {
         threads: THREADS,
@@ -245,20 +251,7 @@ fn group_load(g: &PickGroup, _: usize) -> Option<Load> {
 }
 
 fn group_launches(g: &PickGroup, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: 1,
-        down: 1,
-        threads: THREADS,
-    };
-    let args = vec![
-        step.read(0),
-        step.out(),
-        Arg::count(g.rows),
-        Arg::count(g.count),
-        Arg::count(g.first),
-        Arg::count(g.bm),
-    ];
-    vec![Launch { args, shape }]
+    group_launch(step, [g.rows, g.count, g.first, g.bm], THREADS)
 }
 
 /// Rotates and quantizes routed inputs per tile block.
@@ -278,13 +271,12 @@ fn group_launches(g: &PickGroup, step: &Step) -> Vec<Launch> {
     order = Order::PerConfig,
     source = prefill_source_with(
         prep_entry(self.dual, self.mx8, self.x_bf16),
-        ptr_pre_defs(
+        prefill_defs(
+            true,
             self.mx8,
             true,
             self.min_blocks.map(|v| ("DTR_PREP_BLK", v)),
-            self.x_bf16,
-            false,
-            false,
+            [self.x_bf16, false, false],
         ),
     ),
     launches = prep_launches,
@@ -352,7 +344,7 @@ fn prep_launches(p: &PickedPrep, step: &Step) -> Vec<Launch> {
 }
 
 fn prep_load(p: &PickedPrep, _: usize) -> Option<Load> {
-    let x_bytes = (if p.x_bf16 { 2 } else { 4 } * (p.rows / p.repeat) * p.k) as f64;
+    let x_bytes = (elem(p.x_bf16) * (p.rows / p.repeat) * p.k) as f64;
     let meta_bytes = (4 * meta_len(p.rows, p.count, p.bm)) as f64;
     let su_bytes = (4 * p.count * p.k) as f64;
     let reads = if p.dual {
@@ -379,41 +371,60 @@ fn pre_uses_k2(k: &PickedPrefill) -> bool {
     !k.mx8 || is_k2_form(k.bits, k.book)
 }
 
-fn pre_entry(k: &PickedPrefill) -> &'static str {
-    if pre_uses_k2(k) {
-        return match (k.bm, k.book) {
-            (128, 3) => "ptr_pre16_pmul_k2",
-            (128, 2) => "ptr_pre16_pmcgx_k2",
-            (128, 1) => "ptr_pre16_mul1_f16",
-            (128, _) => "ptr_pre16_mcg_f16",
-            (_, 3) => "ptr_pre8_pmul_k2",
-            (_, 2) => "ptr_pre8_pmcgx_k2",
-            (_, 1) => "ptr_pre8_mul1_f16",
-            (_, _) => "ptr_pre8_mcg_f16",
-        };
-    }
-    match (k.bm, k.site.turned, k.book, k.bits) {
-        (128, true, 1, 4) => "ptr_pre16_k2_mul1_t",
-        (128, true, 1, 6) => "ptr_pre16_k3_mul1_t",
-        (128, true, 1, 8) => "ptr_pre16_k4_mul1_t",
-        (128, true, 2, 6) => "ptr_pre16_t",
-        (128, true, 2, 8) => "ptr_pre16_k4_t",
-        (128, true, 2, _) => "ptr_pre16_pmcgx_t",
-        (128, _, _, _) => "ptr_pre16_gen",
-        (_, true, 1, 4) => "ptr_pre8_k2_mul1_t",
-        (_, true, 1, 6) => "ptr_pre8_k3_mul1_t",
-        (_, true, 1, 8) => "ptr_pre8_k4_mul1_t",
-        (_, true, 2, 6) => "ptr_pre8_t",
-        (_, true, 2, 8) => "ptr_pre8_k4_t",
-        (_, true, 2, _) => "ptr_pre8_pmcgx_t",
-        (_, _, _, _) => "ptr_pre8_gen",
+/// One picked prefill entry and its BF16 variants.
+macro_rules! pre_row {
+    ($($part:tt),*) => {
+        [
+            concat!($($part),*),
+            concat!($($part,)* "_ob"),
+            concat!($($part,)* "_yb"),
+            concat!($($part,)* "_yob"),
+            concat!($($part,)* "_mwb"),
+            concat!($($part,)* "_omwb"),
+        ]
+    };
+}
+
+/// Picked prefill entry rows in `prefill.cu` for `$nt` tile rows.
+macro_rules! pre_rows {
+    ($nt:literal, $k:expr, $k2:expr) => {
+        match ($k2, $k.site.turned, $k.book, $k.bits) {
+            (true, _, 3, _) => pre_row!("ptr_pre", $nt, "_pmul_k2"),
+            (true, _, 2, _) => pre_row!("ptr_pre", $nt, "_pmcgx_k2"),
+            (true, _, 1, _) => pre_row!("ptr_pre", $nt, "_mul1_f16"),
+            (true, _, _, _) => pre_row!("ptr_pre", $nt, "_mcg_f16"),
+            (false, true, 1, 4) => pre_row!("ptr_pre", $nt, "_k2_mul1_t"),
+            (false, true, 1, 6) => pre_row!("ptr_pre", $nt, "_k3_mul1_t"),
+            (false, true, 1, 8) => pre_row!("ptr_pre", $nt, "_k4_mul1_t"),
+            (false, true, 2, 6) => pre_row!("ptr_pre", $nt, "_t"),
+            (false, true, 2, 8) => pre_row!("ptr_pre", $nt, "_k4_t"),
+            (false, true, 2, _) => pre_row!("ptr_pre", $nt, "_pmcgx_t"),
+            (false, _, _, _) => pre_row!("ptr_pre", $nt, "_gen"),
+        }
+    };
+}
+
+fn pre_entry(k: &PickedPrefill, mix_bf16: bool) -> &'static str {
+    let k2 = pre_uses_k2(k);
+    let [plain, ob, yb, yob, mwb, omwb] = if k.bm == 128 {
+        pre_rows!(16, k, k2)
+    } else {
+        pre_rows!(8, k, k2)
+    };
+    match (mix_bf16, k.site.y_bf16, k.site.o_bf16) {
+        (true, _, true) => omwb,
+        (true, _, false) => mwb,
+        (false, true, true) => yob,
+        (false, true, false) => yb,
+        (false, false, true) => ob,
+        (false, false, false) => plain,
     }
 }
 
 fn pre_source(k: &PickedPrefill) -> Source {
     let mix_bf16 = (k.post_flags & (PTR_MIX_W_BF16 | PTR_MIX_IN_BF16)) != 0;
     let (k2, s) = (pre_uses_k2(k), &k.site);
-    let entry = pre_bf16_entry(pre_entry(k), s.y_bf16, s.o_bf16, mix_bf16);
+    let entry = pre_entry(k, mix_bf16);
     let only_pmcgx = !k2 && s.turned && k.book == 2;
     let only_mul1 = !k2 && s.turned && k.book == 1 && matches!(k.bits, 4 | 6 | 8);
     let blk_def = match (k.bm, only_pmcgx || only_mul1) {
@@ -422,13 +433,12 @@ fn pre_source(k: &PickedPrefill) -> Source {
         (_, true) => "DTR_T8_BLK",
         (_, false) => "DTR_GEN8_BLK",
     };
-    let mut defs = ptr_pre_defs(
+    let mut defs = prefill_defs(
+        true,
         k.mx8,
         only_pmcgx,
         k.min_blocks.map(|v| (blk_def, v)),
-        false,
-        s.y_bf16,
-        s.o_bf16,
+        [false, s.y_bf16, s.o_bf16],
     );
     if mix_bf16 {
         defs.push(("PTR_MIX_W_BF16_KEY", 1));
@@ -567,7 +577,7 @@ fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
     if s.turned {
         reads.push((4 * tiles * s.n) as f64);
     }
-    let o_elem = if s.o_bf16 { 2 } else { 4 };
+    let o_elem = elem(s.o_bf16);
     match s.post {
         1 => reads.push((o_elem * s.n) as f64),
         2 | 4 => reads.push((o_elem * s.rows * s.n) as f64),
@@ -576,10 +586,9 @@ fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
     if (k.post_flags & PTR_ROT_OUT) != 0 {
         reads.push((4 * tiles * s.n) as f64);
     } else if k.mix_k > 0 {
-        let w_elem = 4 - 2 * usize::from((k.post_flags & PTR_MIX_W_BF16) != 0);
+        let w_elem = elem((k.post_flags & PTR_MIX_W_BF16) != 0);
         reads.push((w_elem * s.rows) as f64);
     }
-    let y_elem = if s.y_bf16 { 2 } else { 4 };
     let written = if (k.post_flags & PTR_ROT_OUT) != 0 {
         (if k.mx8 { 1 } else { 2 } * s.rows * s.n) as f64
     } else {
@@ -588,7 +597,7 @@ fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
         } else {
             s.rows
         };
-        (y_elem * out_rows * s.n) as f64
+        (elem(s.y_bf16) * out_rows * s.n) as f64
     };
     let mut load = Load {
         reads,
@@ -605,14 +614,14 @@ fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
     Some(load)
 }
 
-fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
+pub(crate) fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
     let name = site.form.name();
     parse_form_half(name)
         .or_else(|| parse_mix_form(name).map(|b| (0, b)))
         .or_else(|| (name == "trellis_mix_pmul1x_f16").then_some((0, 3)))
 }
 
-fn coded_matmul_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {
+pub(crate) fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {
     find_matmul(tree, at, skip, 12).map(|mm| tree.compute_at(mm))
 }
 
@@ -691,16 +700,13 @@ fn try_fuse_moe_prefill(
     {
         return None;
     }
-    let down_c = coded_matmul_compute(tree, down_at, down_reads.get(5).copied())?;
-    let gate_c = coded_matmul_compute(tree, gate_t, Some(up_t))?;
-    let up_c = coded_matmul_compute(tree, up_t, None)?;
+    let down_c = coded_compute(tree, down_at, down_reads.get(5).copied())?;
+    let gate_c = coded_compute(tree, gate_t, Some(up_t))?;
+    let up_c = coded_compute(tree, up_t, None)?;
     if down_c != Compute::Bf16 || gate_c != Compute::Bf16 || up_c != Compute::Bf16 {
         return None;
     }
-    let mx8 = [g_book, u_book, d_book].iter().all(|&b| b != 3)
-        && [g_bits, u_bits, d_bits]
-            .iter()
-            .all(|&k| k.is_multiple_of(2));
+    let mx8 = mx8_codes(&[(g_bits, g_book), (u_bits, u_book), (d_bits, d_book)]);
     let bm = prefill_bm(tree, down.rows, down.count, mx8);
     let tune = PickedTune::of(&tree.knobs);
     let prep_blk = tune.prep_min_blocks().map(|v| v as u32);
@@ -729,12 +735,6 @@ fn try_fuse_moe_prefill(
         None => (0, 0, down.rows * down.n, false),
     };
 
-    let group = PickGroup {
-        rows: down.rows,
-        count: down.count,
-        first: down.first,
-        bm,
-    };
     let prep2 = PickedPrep {
         rows: gate.rows,
         k: gate.k,
@@ -793,11 +793,7 @@ fn try_fuse_moe_prefill(
     }
 
     let mut drafts = vec![
-        Draft::new(
-            group,
-            [Read::Node(down_reads[2])],
-            meta_len(down.rows, down.count, bm),
-        ),
+        group_draft(&down, down_reads[2], bm),
         Draft::new(
             prep2,
             [
@@ -882,18 +878,12 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let skip = matches!(site.post, 1 | 2 | 4)
         .then(|| reads.get(5).copied())
         .flatten();
-    if coded_matmul_compute(tree, at, skip)? != Compute::Bf16 {
+    if coded_compute(tree, at, skip)? != Compute::Bf16 {
         return None;
     }
-    let mx8 = book != 3 && bits.is_multiple_of(2);
+    let mx8 = !is_k2_form(bits, book);
     let bm = prefill_bm(tree, site.rows, site.count, mx8);
     let tune = PickedTune::of(&tree.knobs);
-    let group = PickGroup {
-        rows: site.rows,
-        count: site.count,
-        first: site.first,
-        bm,
-    };
     let prep = PickedPrep {
         rows: site.rows,
         k: site.k,
@@ -929,11 +919,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         pre_reads.push(Read::Node(reads[5]));
     }
     Some(vec![
-        Draft::new(
-            group,
-            [Read::Node(reads[2])],
-            meta_len(site.rows, site.count, bm),
-        ),
+        group_draft(&site, reads[2], bm),
         Draft::new(prep, prep_reads, pre_len(site.rows, site.count, site.k, bm)),
         Draft::new(pre, pre_reads, site.rows * site.n),
     ])
@@ -947,7 +933,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let skip = matches!(site.post, 1 | 2 | 4)
             .then(|| reads.get(5).copied())
             .flatten();
-        if coded_matmul_compute(tree, at, skip)? == Compute::Exact {
+        if coded_compute(tree, at, skip)? == Compute::Exact {
             return None;
         }
     }
@@ -963,20 +949,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             bm: Some(bm),
             dk,
         };
-        let group = PickGroup {
-            rows: site.rows,
-            count: site.count,
-            first: site.first,
-            bm,
-        };
         let mut pf_reads: Vec<Read> = reads.iter().copied().map(Read::Node).collect();
         pf_reads[2] = Read::Draft(0);
         return Some(vec![
-            Draft::new(
-                group,
-                [Read::Node(reads[2])],
-                meta_len(site.rows, site.count, bm),
-            ),
+            group_draft(&site, reads[2], bm),
             Draft::new(kernel, pf_reads, site.rows * site.n),
         ]);
     }

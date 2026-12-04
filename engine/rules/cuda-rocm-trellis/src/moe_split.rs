@@ -1,7 +1,7 @@
 //! Split-K decode kernels and knob helpers for `picked_trellis`.
 
 use super::moe::{BLOCK, SMEM, THREADS, picked_needs};
-use super::{arg_bits, is_k2_form, trellis_source_with};
+use super::{arg_bits, elem, is_k2_form, trellis_source_with};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
@@ -40,20 +40,35 @@ impl DecodeKnobs {
             }
             return out;
         }
+        self.push_plain(&mut out, entry == "ptr_gen" || entry == "ptr_k2_gen");
+        out
+    }
+
+    /// Appends the defines of an ungrouped entry.
+    fn push_plain(self, out: &mut Vec<(&'static str, usize)>, generic: bool) {
         if let Some(c) = self.chunk {
             out.push(("PTR_CHUNK", c as usize));
         }
         if let Some(ev) = self.evict {
             out.push(("PTR_EVICT", ev as usize));
         }
-        if entry != "ptr_gen" && entry != "ptr_k2_gen" {
+        if !generic {
             if let Some(mb) = self.min_blocks {
                 out.push(("PTR_K3_MIN_BLOCKS", mb as usize));
             }
         } else if let Some(mb) = self.gen_min_blocks {
             out.push(("PTR_GEN_MIN_BLOCKS", mb as usize));
         }
-        out
+    }
+
+    /// The knobs of a split-K producer.
+    fn for_split(self) -> Self {
+        Self {
+            min_blocks: self.min_blocks.map(|mb| mb.min(MAX_SPLIT_MIN_BLOCKS)),
+            gen_min_blocks: self.gen_min_blocks.map(|mb| mb.min(MAX_SPLIT_MIN_BLOCKS)),
+            pf_min_blocks: None,
+            ..self
+        }
     }
 }
 
@@ -87,19 +102,7 @@ fn split_entry_name(k: &PickedTrellisSplit) -> &'static str {
 fn split_source(k: &PickedTrellisSplit) -> Source {
     let entry = split_entry_name(k);
     let mut defs = vec![("PTR_ONLY_SPLIT", 1)];
-    if let Some(c) = k.chunk {
-        defs.push(("PTR_CHUNK", c as usize));
-    }
-    if let Some(ev) = k.evict {
-        defs.push(("PTR_EVICT", ev as usize));
-    }
-    if entry != "ptr_gen_sk" {
-        if let Some(mb) = k.min_blocks {
-            defs.push(("PTR_K3_MIN_BLOCKS", mb.min(MAX_SPLIT_MIN_BLOCKS) as usize));
-        }
-    } else if let Some(mb) = k.gen_min_blocks {
-        defs.push(("PTR_GEN_MIN_BLOCKS", mb.min(MAX_SPLIT_MIN_BLOCKS) as usize));
-    }
+    k.dk.push_plain(&mut defs, entry == "ptr_gen_sk");
     trellis_source_with(entry, io_defs(defs, k.site.x_bf16, false, false))
 }
 
@@ -131,7 +134,7 @@ pub(crate) fn apply_decode_trip(site: Coded, load: &mut Load) {
 pub(super) fn split_load(k: &PickedTrellisSplit, _: usize) -> Option<Load> {
     let s = k.site;
     let out = s.rows * s.n;
-    let x_bytes = if s.x_bf16 { 2 } else { 4 } * (s.rows / s.repeat) * s.k;
+    let x_bytes = elem(s.x_bf16) * (s.rows / s.repeat) * s.k;
     let mut reads = vec![
         s.form.bytes(out * s.k) as f64,
         x_bytes as f64,
@@ -201,7 +204,7 @@ fn split_launches(k: &PickedTrellisSplit, step: &Step) -> Vec<Launch> {
         self.site.repeat,
         self.site.turned,
         self.site.form.name(),
-        (self.site.x_bf16, self.ks, self.evict),
+        (self.site.x_bf16, self.ks, self.dk.evict),
     )),
     unproven,
 )]
@@ -211,10 +214,7 @@ pub(super) struct PickedTrellisSplit {
     pub(super) bits: u32,
     pub(super) book: u32,
     pub(super) ks: usize,
-    pub(super) chunk: Option<u32>,
-    pub(super) min_blocks: Option<u32>,
-    pub(super) gen_min_blocks: Option<u32>,
-    pub(super) evict: Option<u32>,
+    pub(super) dk: DecodeKnobs,
 }
 
 fn reduce_source(k: &PickedTrellisReduce) -> Source {
@@ -241,8 +241,8 @@ fn reduce_accepts(k: &PickedTrellisReduce, input: usize, form: &dyn Stored) -> b
 pub(super) fn reduce_load(k: &PickedTrellisReduce, _: usize) -> Option<Load> {
     let s = k.site;
     let out = s.rows * s.n;
-    let y_bytes = if s.y_bf16 { 2 } else { 4 } * out;
-    let o_bytes = if s.o_bf16 { 2 } else { 4 };
+    let y_bytes = elem(s.y_bf16) * out;
+    let o_bytes = elem(s.o_bf16);
     let extra = match s.post {
         1 => Some(o_bytes * s.n),
         2 | 4 => Some(o_bytes * out),
@@ -341,10 +341,7 @@ fn make_split(
         bits,
         book,
         ks,
-        chunk: dk.chunk,
-        min_blocks: dk.min_blocks.map(|mb| mb.min(MAX_SPLIT_MIN_BLOCKS)),
-        gen_min_blocks: dk.gen_min_blocks.map(|mb| mb.min(MAX_SPLIT_MIN_BLOCKS)),
-        evict: dk.evict,
+        dk: dk.for_split(),
     };
     let reduce = PickedTrellisReduce {
         site,

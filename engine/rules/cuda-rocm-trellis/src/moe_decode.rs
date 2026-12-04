@@ -1,8 +1,9 @@
 //! Fused CUDA decode rotated trellis MoE (`rows=1..8`).
 
-use super::moe::{BLOCK, THREADS, prefill_min_rows};
-use super::{dtr_needs, find_matmul, is_k2_form, max_tiles, meta_len, trellis_source_with};
-use crate::{Backend, cuda_rule, f32_only, needs};
+use super::moe::{BLOCK, THREADS, coded_compute, parse_trellis, prefill_min_rows};
+use super::moe_decode_plain::{DecodeChain, emit_decode_drafts, propose_plain_decode};
+use super::{dtr_needs, elem, is_k2_form, max_tiles, meta_len};
+use crate::{cuda_rule, f32_only};
 use tessera_graph::{Op, Order, Stage};
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
@@ -10,7 +11,6 @@ use tessera_lower::sites::Coded;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Shape, Source, Step, T, Term, Tree,
 };
-use tessera_mem::trellis::{parse_form_half, parse_mix_form};
 
 const MOE_DECODE: &str = include_str!("moe_decode.cu");
 const FC1_K2_SMEM: usize = (2048 + 2 * 1024) * 4 + 48;
@@ -19,7 +19,6 @@ const FC1_GEN_SMEM: usize = (2048 + 2 * 2048) * 4 + 48;
 const DOWN_K2_SMEM: usize = (2 * 1024 + 2 * 512) * 4 + 32;
 const DOWN_K3_SMEM: usize = (2 * 1536 + 2 * 512) * 4 + 32;
 const DOWN_GEN_SMEM: usize = (2 * 2048 + 2 * 512) * 4 + 32;
-const GROUP_SMEM: usize = 2064 * 4;
 pub(crate) const DEC_BM: usize = 8;
 
 pub(crate) const DEC_GROUPED: u32 = 1 << 0;
@@ -42,8 +41,8 @@ pub(crate) const DEC_OUT_BF16: u32 = 1 << 8;
 const DEC_ZERO_PHASE: u32 = 1 << 24;
 
 tessera_device::device_module!(
-    pub(crate) moe_decode_source,
-    pub(crate) moe_decode_source_with = Cuda("moe_decode.kernel", MOE_DECODE)
+    moe_decode_source,
+    moe_decode_source_with = Cuda("moe_decode.kernel", MOE_DECODE)
 );
 
 tessera_lower::knob_table! {
@@ -52,17 +51,6 @@ tessera_lower::knob_table! {
     group_min_rows = 4, knob 2..=33;
     dual_ob_min_rows = 33, knob 1..=33;
     fc1_split_k = 0, knob 0..=8;
-}
-
-pub(crate) fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
-    let name = site.form.name();
-    parse_form_half(name)
-        .or_else(|| parse_mix_form(name).map(|b| (0, b)))
-        .or_else(|| (name == "trellis_mix_pmul1x_f16").then_some((0, 3)))
-}
-
-pub(crate) fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {
-    find_matmul(tree, at, skip, 12).map(|mm| tree.compute_at(mm))
 }
 
 fn pick_split_k(hidden: usize, ffn: usize, max_slots: usize, knob_sk: usize) -> usize {
@@ -92,66 +80,18 @@ pub(crate) fn btab_chunk_words(grouped: bool) -> usize {
     if grouped { 512 } else { 64 }
 }
 
-/// Groups routed MoE picks by expert into fixed-height tiles.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "picked_trellis_moe_group",
-    order = Order::PerConfig,
-    source = trellis_source_with("ptr_group", [("MMA_ONLY_KIND", 4)]),
-    launches = moe_group_launches,
-    load = moe_group_load,
-    load_key = tessera_lower::load_key((self.total_rows, self.count, self.first, self.bm)),
-    needs = needs(Backend::Cuda, GROUP_SMEM, THREADS),
-    accepts = moe_group_accepts,
-    emits = moe_group_emits,
-    sizes = [self.total_rows, self.count, self.bm],
-    work = self.total_rows + self.count,
-    shared,
-    unproven,
-)]
-pub(crate) struct MoeGroup {
-    pub(crate) total_rows: usize,
-    pub(crate) count: usize,
-    pub(crate) first: usize,
-    pub(crate) bm: usize,
-}
-
-fn moe_group_accepts(_: &MoeGroup, input: usize, form: &dyn Stored) -> bool {
-    input == 0 && form.name() == "u32"
-}
-
-fn moe_group_emits(_: &MoeGroup, form: &dyn Stored) -> bool {
-    form.name() == "u32"
-}
-
-fn moe_group_launches(g: &MoeGroup, step: &Step) -> Vec<Launch> {
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            step.out(),
-            Arg::count(g.total_rows),
-            Arg::count(g.count),
-            Arg::count(g.first),
-            Arg::count(g.bm),
-        ],
-        shape: Shape::Grid {
-            across: 1,
-            down: 1,
-            threads: THREADS,
-        },
-    }]
-}
-
-fn moe_group_load(g: &MoeGroup, _: usize) -> Option<Load> {
-    Some(Load {
-        threads: THREADS,
-        group: THREADS,
-        trips: g.total_rows.div_ceil(THREADS) as f64,
-        reads: vec![(4 * g.total_rows) as f64],
-        written: (4 * meta_len(g.total_rows, g.count, g.bm)) as f64,
-        flight: 64.0,
-        ..Load::default()
-    })
+/// Whether `rows` rows run grouped, and their weight slots.
+pub(crate) fn decode_slots(
+    tune: &DecodeMoeTune<'_>,
+    rows: usize,
+    total_rows: usize,
+    count: usize,
+) -> (bool, usize) {
+    if rows >= tune.group_min_rows() {
+        (true, max_tiles(total_rows, count, DEC_BM))
+    } else {
+        (false, total_rows)
+    }
 }
 
 fn fc1_entry(k: &DecFc1) -> (&'static str, bool) {
@@ -301,7 +241,7 @@ fn fc1_launches(k: &DecFc1, step: &Step) -> Vec<Launch> {
 }
 
 fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
-    let x_elem = if (k.flags & DEC_X_BF16) != 0 { 2 } else { 4 };
+    let x_elem = elem((k.flags & DEC_X_BF16) != 0);
     let x_rows = k.total_rows / k.repeat;
     let grouped = (k.flags & DEC_GROUPED) != 0;
     let plain = (k.flags & DEC_PLAIN_RELU2) != 0;
@@ -338,11 +278,7 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
         ]
     };
     if (k.flags & DEC_HAS_SIGNS_IN) != 0 {
-        let sg_elem = if (k.flags & DEC_SIGNS_IN_BF16) != 0 {
-            2
-        } else {
-            4
-        };
+        let sg_elem = elem((k.flags & DEC_SIGNS_IN_BF16) != 0);
         reads.push((sg_elem * k.hidden) as f64);
     }
     let threads = chunks * mats * k.split_k * k.max_slots * THREADS;
@@ -556,7 +492,7 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
     } else {
         4 * k.total_rows
     };
-    let w_elem = if (k.flags & DEC_W_BF16) != 0 { 2 } else { 4 };
+    let w_elem = elem((k.flags & DEC_W_BF16) != 0);
     let mut reads = vec![
         k.down_form.bytes(k.max_slots * k.out_dim * k.ffn) as f64,
         (4 * k.max_slots * chunks * btab_chunk_words(grouped)) as f64,
@@ -567,14 +503,10 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
         reads.push((w_elem * k.total_rows) as f64);
     }
     if (k.flags & DEC_HAS_SIGNS_OUT) != 0 {
-        let sg_elem = if (k.flags & DEC_SIGNS_OUT_BF16) != 0 {
-            2
-        } else {
-            4
-        };
+        let sg_elem = elem((k.flags & DEC_SIGNS_OUT_BF16) != 0);
         reads.push((sg_elem * k.out_dim) as f64);
     }
-    let out_elem = if (k.flags & DEC_OUT_BF16) != 0 { 2 } else { 4 };
+    let out_elem = elem((k.flags & DEC_OUT_BF16) != 0);
     let out_rows = if no_mix { k.total_rows } else { k.rows };
     let mut load = Load {
         threads: across * k.max_slots * THREADS,
@@ -617,6 +549,7 @@ pub(crate) fn match_signs_in(tree: &Tree, x_t: T, hidden: usize) -> Option<(T, b
 }
 
 pub(crate) struct MoeChain {
+    /// The Mix weights. A plain chain repeats `down_reads[4]`.
     pub(crate) w_t: T,
     pub(crate) rows: usize,
     pub(crate) k_top: usize,
@@ -770,81 +703,28 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
 fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = DecodeMoeTune::of(&tree.knobs);
     let Some(m) = match_moe_chain(tree, at) else {
-        return super::moe_decode_plain::propose_plain_decode(tree, at, &tune);
+        return propose_plain_decode(tree, at, &tune);
     };
     if m.rows > tune.max_rows() || m.total_rows >= m.pre_min {
         return None;
     }
-    let node = tree.node(at);
-    let MoeChain {
-        w_t,
-        rows,
-        k_top,
-        out_dim,
-        total_rows,
-        down,
-        down_reads,
-        dk2,
-        dbook,
-        gate,
-        gate_reads,
-        gk2,
-        gbook,
-        up,
-        up_reads,
-        uk2,
-        ubook,
-        x_in,
-        x_bf16,
-        signs_in,
-        ..
-    } = m;
-
-    let grouped = rows >= tune.group_min_rows();
-    let max_slots = if grouped {
-        max_tiles(total_rows, down.count, DEC_BM)
-    } else {
-        total_rows
-    };
-    let split_k = pick_split_k(gate.k, gate.n, max_slots, tune.fc1_split_k());
+    let (grouped, max_slots) = decode_slots(&tune, m.rows, m.total_rows, m.down.count);
+    let split_k = pick_split_k(m.gate.k, m.gate.n, max_slots, tune.fc1_split_k());
     let sk_ways: Vec<usize> = if tune.fc1_split_k() > 0 || split_k == 1 {
         vec![split_k]
     } else {
         vec![1, split_k]
     };
-    Some(super::moe_decode_plain::emit_decode_drafts(
-        super::moe_decode_plain::DecodeChain {
-            mix: Some((
-                w_t,
-                tree.node(w_t).form.name() == "bf16",
-                node.form.name() == "bf16",
-            )),
-            rows,
-            k_top,
-            out_dim,
-            total_rows,
-            down,
-            down_reads,
-            dk2,
-            dbook,
-            gate,
-            gate_reads,
-            gk2,
-            gbook,
-            up,
-            up_reads,
-            uk2,
-            ubook,
-            x_in,
-            x_bf16,
-            signs_in,
-            grouped,
-            max_slots,
-            split_k,
-            sk_ways,
-        },
-        &tune,
-    ))
+    let w_bf16 = tree.node(m.w_t).form.name() == "bf16";
+    let out_bf16 = tree.node(at).form.name() == "bf16";
+    let chain = DecodeChain {
+        chain: m,
+        mix: Some((w_bf16, out_bf16)),
+        grouped,
+        max_slots,
+        sk_ways,
+    };
+    Some(emit_decode_drafts(chain, &tune))
 }
 
 cuda_rule!("picked_trellis_decode", propose_decode);
