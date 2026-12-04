@@ -2,11 +2,12 @@
 
 use super::format::coded;
 use super::qheal::View;
-use crate::file::{Error, File};
-use crate::offer::narrow;
+use crate::file::{Error, File, Shards};
+use crate::offer::{Offer, Slice, narrow};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use tessera_engine::{E4M3, Reads, trellis};
+use tessera_engine::{E4M3, Filed, Reads, trellis};
 
 /// Lookup table for all 256 E4M3 byte values.
 pub(crate) fn e4m3_lut() -> &'static [f32; 256] {
@@ -233,13 +234,133 @@ pub(crate) fn open_local(dir: &Path, missing: &[&str], reads: Reads) -> Vec<(Str
     })
 }
 
+/// Overlays a `Quant`-wrapped standalone MTP shard over a base `Offer`.
+struct MtpOverlay {
+    mtp: Box<dyn Offer>,
+    mtp_names: HashSet<String>,
+    base: Box<dyn Offer>,
+}
+
+impl MtpOverlay {
+    fn pick(&self, name: &str) -> &dyn Offer {
+        if self.mtp_names.contains(name) {
+            self.mtp.as_ref()
+        } else {
+            self.base.as_ref()
+        }
+    }
+}
+
+impl Offer for MtpOverlay {
+    fn slices(&self) -> Vec<Slice> {
+        let mut out = self.mtp.slices();
+        for s in self.base.slices() {
+            if self.mtp_names.contains(&s.name) {
+                continue;
+            }
+            if s.name.starts_with("mtp.")
+                && (s.name.ends_with(".gate_up_proj")
+                    || s.name.ends_with(".gate_up_proj.weight")
+                    || self.mtp_names.contains(&format!("{}.weight", s.name)))
+            {
+                continue;
+            }
+            out.push(s);
+        }
+        out
+    }
+
+    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
+        self.pick(name).mixed_widths(name)
+    }
+
+    fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
+        self.pick(name).floats(name)
+    }
+
+    fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
+        self.pick(name).packed(name)
+    }
+
+    fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {
+        self.pick(name).i64s(name)
+    }
+
+    fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
+        self.pick(name).filed(name)
+    }
+
+    fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
+        self.pick(name).packed_rows(name, rows)
+    }
+
+    fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
+        self.pick(name).packed_share(name, rows)
+    }
+
+    fn packed_axis(&self, name: &str, axis: u32, range: (usize, usize)) -> Result<Vec<u8>, Error> {
+        self.pick(name).packed_axis(name, axis, range)
+    }
+
+    fn packed_axes(
+        &self,
+        name: &str,
+        axis0: (usize, usize),
+        inner: (u32, usize, usize),
+    ) -> Result<Vec<u8>, Error> {
+        self.pick(name).packed_axes(name, axis0, inner)
+    }
+
+    fn origin(&self) -> Option<String> {
+        self.base.origin()
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let mut out = self.base.notes();
+        out.extend(self.mtp.notes());
+        out
+    }
+}
+
+/// Wraps standalone `exlr8-mtp.safetensors` through `Quant` for fused 3D experts.
+fn wrap_exlr8_mtp(dir: &Path, base: Box<dyn Offer>, reads: Reads) -> Result<Box<dyn Offer>, Error> {
+    let needs_quant_split = base.slices().iter().any(|s| {
+        s.name.starts_with("mtp.")
+            && (s.name.ends_with(".gate_up_proj")
+                || s.name.ends_with(".gate_up_proj.weight")
+                || (s.shape.len() == 3
+                    && !s.name.ends_with(".weight")
+                    && s.name.ends_with("_proj")))
+    });
+    if !needs_quant_split {
+        return Ok(base);
+    }
+    let mtp_path = ["dense/exlr8-mtp.safetensors", "exlr8-mtp.safetensors"]
+        .into_iter()
+        .map(|rel| dir.join(rel))
+        .find(|p| p.is_file());
+    let Some(mtp_path) = mtp_path else {
+        return Ok(base);
+    };
+    let file = File::open_with(&mtp_path, reads)?;
+    let mtp = crate::quant::wrap(dir, Shards::from_files(vec![file]))?;
+    let mtp_names = mtp.slices().into_iter().map(|s| s.name).collect();
+    Ok(Box::new(MtpOverlay {
+        mtp,
+        mtp_names,
+        base,
+    }))
+}
+
 fn open_exlr8(
     path: &std::path::Path,
     manifest: Option<&str>,
     reads: tessera_engine::Reads,
 ) -> crate::Opened {
-    (!path.is_file() && super::is_release(path))
-        .then(|| Ok(Box::new(super::open_with(path, manifest, reads)?) as Box<dyn crate::Offer>))
+    (!path.is_file() && super::is_release(path)).then(|| {
+        let base: Box<dyn Offer> = Box::new(super::open_with(path, manifest, reads)?);
+        wrap_exlr8_mtp(path, base, reads)
+    })
 }
 
 crate::loader!(crate::SPECIFIC, open_exlr8);

@@ -20,16 +20,10 @@ fn spec<'a>(name: &'a str, dtype: &'a str, shape: &'a [usize], data: Vec<u8>) ->
     }
 }
 
-/// Builds a safetensors directory with optional `config.json`.
-fn stage_dir(tag: &str, config: Option<&str>, tensors: &[TensorSpec<'_>]) -> PathBuf {
-    let dir = tessera_testkit::stage(&format!("quant_{tag}.stamp"), b"")
-        .parent()
-        .unwrap()
-        .join(format!("quant_{tag}_dir"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    if let Some(cfg) = config {
-        std::fs::write(dir.join("config.json"), cfg).unwrap();
+/// Writes one safetensors file from raw tensor specs.
+fn write_st(path: &std::path::Path, tensors: &[TensorSpec<'_>]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
     }
     let mut header = serde_json::Map::new();
     let mut data = Vec::new();
@@ -50,7 +44,21 @@ fn stage_dir(tag: &str, config: Option<&str>, tensors: &[TensorSpec<'_>]) -> Pat
     let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
     bytes.extend_from_slice(&json);
     bytes.extend_from_slice(&data);
-    std::fs::write(dir.join("model.safetensors"), bytes).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Builds a safetensors directory with optional `config.json`.
+fn stage_dir(tag: &str, config: Option<&str>, tensors: &[TensorSpec<'_>]) -> PathBuf {
+    let dir = tessera_testkit::stage(&format!("quant_{tag}.stamp"), b"")
+        .parent()
+        .unwrap()
+        .join(format!("quant_{tag}_dir"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    if let Some(cfg) = config {
+        std::fs::write(dir.join("config.json"), cfg).unwrap();
+    }
+    write_st(&dir.join("model.safetensors"), tensors);
     dir
 }
 
@@ -503,4 +511,110 @@ fn check_packed_axes() {
 #[test]
 fn slices_packed_axes() {
     check_packed_axes();
+}
+
+/// Verifies standalone `dense/exlr8-mtp.safetensors` splits fused 3D experts.
+fn check_exlr8_mtp_3d() {
+    let dir = tessera_testkit::stage("exlr8_mtp_fused_3d.stamp", b"")
+        .parent()
+        .unwrap()
+        .join("exlr8_mtp_fused_3d_dir");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("dense")).unwrap();
+
+    // Base EXLR8 vocab and dense shards with `model.language_model.` prefix.
+    let emb: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
+    let norm: Vec<f32> = vec![0.5, 1.5];
+    write_st(
+        &dir.join("dense/exlr8-vocab.safetensors"),
+        &[spec(
+            "model.language_model.embed_tokens.weight",
+            "BF16",
+            &[2, 2],
+            bf16_bytes(&emb),
+        )],
+    );
+    write_st(
+        &dir.join("dense/exlr8-dense.safetensors"),
+        &[spec(
+            "model.language_model.layers.0.input_layernorm.weight",
+            "BF16",
+            &[2],
+            bf16_bytes(&norm),
+        )],
+    );
+
+    // Standalone MTP shard with fused `gate_up_proj` and bare `down_proj`.
+    let fc: Vec<f32> = vec![10.0, 20.0, 30.0, 40.0];
+    let gate_up: Vec<f32> = (0..16).map(|i| (i + 1) as f32).collect();
+    let down: Vec<f32> = (0..8).map(|i| (i + 100) as f32).collect();
+    write_st(
+        &dir.join("dense/exlr8-mtp.safetensors"),
+        &[
+            spec("mtp.fc_hidden.weight", "BF16", &[2, 2], bf16_bytes(&fc)),
+            spec(
+                "mtp.layers.0.mlp.experts.gate_up_proj",
+                "BF16",
+                &[2, 4, 2],
+                bf16_bytes(&gate_up),
+            ),
+            spec(
+                "mtp.layers.0.mlp.experts.down_proj",
+                "BF16",
+                &[2, 2, 2],
+                bf16_bytes(&down),
+            ),
+        ],
+    );
+
+    let off = crate::open(&dir, None).unwrap();
+    let names: Vec<String> = off.slices().into_iter().map(|s| s.name).collect();
+    let has = |n: &str| names.iter().any(|k| k == n);
+    assert!(has("model.language_model.embed_tokens.weight"));
+    assert!(has("mtp.fc_hidden.weight"));
+    assert!(has("mtp.layers.0.mlp.experts.gate_proj.weight"));
+    assert!(has("mtp.layers.0.mlp.experts.up_proj.weight"));
+    assert!(has("mtp.layers.0.mlp.experts.down_proj.weight"));
+    assert!(!has("mtp.layers.0.mlp.experts.gate_up_proj"));
+    assert!(!has("mtp.layers.0.mlp.experts.down_proj"));
+
+    // Split gate (rows 0..2) and up (rows 2..4).
+    assert_eq!(
+        off.floats("mtp.layers.0.mlp.experts.gate_proj.weight")
+            .unwrap(),
+        [1.0, 2.0, 3.0, 4.0, 9.0, 10.0, 11.0, 12.0]
+    );
+    assert_eq!(
+        off.floats("mtp.layers.0.mlp.experts.up_proj.weight")
+            .unwrap(),
+        [5.0, 6.0, 7.0, 8.0, 13.0, 14.0, 15.0, 16.0]
+    );
+    assert_eq!(
+        off.floats("mtp.layers.0.mlp.experts.down_proj.weight")
+            .unwrap(),
+        down
+    );
+    assert_eq!(off.floats("mtp.fc_hidden.weight").unwrap(), fc);
+    assert_eq!(
+        off.floats("model.language_model.embed_tokens.weight")
+            .unwrap(),
+        emb
+    );
+
+    // Sliced packed reads route cleanly through the Quant overlay.
+    let e1_gate = off
+        .packed_axes(
+            "mtp.layers.0.mlp.experts.gate_proj.weight",
+            (1, 1),
+            (1, 1, 1),
+        )
+        .unwrap();
+    assert_eq!(e1_gate, bf16_bytes(&[11.0, 12.0]));
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn exlr8_mtp_splits_3d() {
+    check_exlr8_mtp_3d();
 }
