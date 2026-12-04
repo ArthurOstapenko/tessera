@@ -184,7 +184,7 @@ fn picked_bm(tune: Tune<'_>, rows: usize, count: usize) -> usize {
 }
 
 fn gemm_source(k: &PickedBf16) -> Source {
-    let entry = gemm_entry(k.out_form.name() == "f32", k.fused, k.tile_m);
+    let entry = gemm_entry(k.x_f32, k.out_form.name() == "f32", k.fused, k.tile_m);
     let mut defs = Vec::new();
     if let Some(mb) = k.min_blocks {
         defs.push(("PBF16_MIN_BLOCKS", mb as usize));
@@ -388,17 +388,31 @@ fn scatter_launches(k: &SortScatter, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-fn gemm_entry(out_f32: bool, fused: bool, tile_m: usize) -> &'static str {
-    match (fused, tile_m, out_f32) {
-        (false, BM_SMALL, false) => "pbf16_gemm_bm64_bf16_bf16",
-        (false, BM_SMALL, true) => "pbf16_gemm_bm64_bf16_f32",
-        (false, _, false) => "pbf16_gemm_bf16_bf16",
-        (false, _, true) => "pbf16_gemm_bf16_f32",
-        (true, BM_SMALL, false) => "pbf16_gu_bm64_bf16_bf16",
-        (true, BM_SMALL, true) => "pbf16_gu_bm64_bf16_f32",
-        (true, _, false) => "pbf16_gu_bf16_bf16",
-        (true, _, true) => "pbf16_gu_bf16_f32",
-    }
+const GEMM_ENTRIES: [&str; 16] = [
+    "pbf16_gemm_bf16_bf16",
+    "pbf16_gemm_bf16_f32",
+    "pbf16_gemm_f32_bf16",
+    "pbf16_gemm_f32_f32",
+    "pbf16_gemm_bm64_bf16_bf16",
+    "pbf16_gemm_bm64_bf16_f32",
+    "pbf16_gemm_bm64_f32_bf16",
+    "pbf16_gemm_bm64_f32_f32",
+    "pbf16_gu_bf16_bf16",
+    "pbf16_gu_bf16_f32",
+    "pbf16_gu_f32_bf16",
+    "pbf16_gu_f32_f32",
+    "pbf16_gu_bm64_bf16_bf16",
+    "pbf16_gu_bm64_bf16_f32",
+    "pbf16_gu_bm64_f32_bf16",
+    "pbf16_gu_bm64_f32_f32",
+];
+
+fn gemm_entry(x_f32: bool, out_f32: bool, fused: bool, tile_m: usize) -> &'static str {
+    let idx = (usize::from(fused) << 3)
+        | (usize::from(tile_m == BM_SMALL) << 2)
+        | (usize::from(x_f32) << 1)
+        | usize::from(out_f32);
+    GEMM_ENTRIES[idx]
 }
 
 /// Grouped BF16 Tensor-Core GEMM over expert-sorted picks.
@@ -413,7 +427,7 @@ fn gemm_entry(out_f32: bool, fused: bool, tile_m: usize) -> &'static str {
     order = Order::PerConfig,
     source = gemm_source(self),
     launches = gemm_launches,
-    load = gemm_load, load_key = tessera_lower::load_key(((self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat), (self.tile_m, self.max_tiles, self.sort_blocks, self.min_blocks, self.group_m, self.fused), self.out_form.name())),
+    load = gemm_load, load_key = tessera_lower::load_key(((self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat), (self.tile_m, self.max_tiles, self.sort_blocks, self.min_blocks, self.group_m, self.fused, self.x_f32), self.out_form.name())),
     unproven,
 )]
 struct PickedBf16 {
@@ -430,12 +444,15 @@ struct PickedBf16 {
     min_blocks: Option<u32>,
     group_m: Option<u32>,
     fused: bool,
+    x_f32: bool,
     out_form: &'static dyn Stored,
 }
 
 fn gemm_accepts(k: &PickedBf16, input: usize, form: &dyn Stored) -> bool {
     let sort_idx = if k.fused { 3 } else { 2 };
-    if input < sort_idx {
+    if input == 0 {
+        form.name() == if k.x_f32 { "f32" } else { "bf16" }
+    } else if input < sort_idx {
         form.name() == "bf16"
     } else {
         form.name() == "u32"
@@ -452,9 +469,10 @@ fn gemm_load(k: &PickedBf16, _: usize) -> Option<Load> {
     let est_tiles = k.rows.div_ceil(k.tile_m).max(active);
     let groups = (k.n / n_tile) * est_tiles;
     let w_factor = if k.fused { 2 } else { 1 };
+    let x_bytes = if k.x_f32 { 4 } else { 2 };
     let reads = vec![
         (w_factor * 2 * active * k.n * k.k) as f64,
-        (2 * (k.rows / k.repeat) * k.k) as f64,
+        (x_bytes * (k.rows / k.repeat) * k.k) as f64,
     ];
     let mut load = Load {
         threads: groups * THREADS,
@@ -519,6 +537,7 @@ struct PickSite {
     k: usize,
     count: usize,
     repeat: usize,
+    x_f32: bool,
 }
 
 fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
@@ -539,10 +558,11 @@ fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
     if tree.share(w).is_some() {
         return None;
     }
-    // The multiply rounds its rows to BF16.
-    if tree.node(x).form.name() != "bf16" {
+    let x_form = tree.node(x).form;
+    if !is_plain_float(x_form) {
         return None;
     }
+    let x_f32 = x_form.name() == "f32";
     let &[count, n, k] = tree.node(w).shape.as_slice() else {
         return None;
     };
@@ -570,6 +590,7 @@ fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
         k,
         count,
         repeat: rows / x_rows,
+        x_f32,
     })
 }
 
@@ -621,6 +642,7 @@ fn build_drafts(
         min_blocks,
         group_m,
         fused: w_up.is_some(),
+        x_f32: site.x_f32,
         out_form,
     };
     let prefix_len = sort_blocks * site.count + site.count + 1 + 1 + 2 * max_tiles;

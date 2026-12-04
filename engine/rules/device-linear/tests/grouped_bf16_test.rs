@@ -90,7 +90,12 @@ fn moe_graph(fused: bool, max_rows: u64) -> Graph {
     g
 }
 
-fn bf16_dev(platform: Platform, out_form: &'static dyn Stored, specs: &[&str]) -> Device {
+fn bf16_dev(
+    platform: Platform,
+    act_form: &'static dyn Stored,
+    out_form: &'static dyn Stored,
+    specs: &[&str],
+) -> Device {
     let mut knobs = Knobs::default();
     for spec in specs {
         knobs.parse(spec).unwrap_or_else(|e| panic!("{spec}: {e}"));
@@ -99,9 +104,7 @@ fn bf16_dev(platform: Platform, out_form: &'static dyn Stored, specs: &[&str]) -
         shape: knobs,
         ..Recipe::default()
     };
-    let pins = Pins::all(BF16_FORM)
-        .activations(BF16_FORM)
-        .outputs(out_form);
+    let pins = Pins::all(BF16_FORM).activations(act_form).outputs(out_form);
     Device::default()
         .on(platform)
         .with(&recipe)
@@ -151,7 +154,7 @@ fn rows_bounds_lowering() {
         ..Platform::host(limits)
     };
     let g = moe_graph(false, 2048);
-    let dev = bf16_dev(cuda.clone(), BF16_FORM, &[]);
+    let dev = bf16_dev(cuda.clone(), BF16_FORM, BF16_FORM, &[]);
 
     // Rows=1 -> 4 picks (< min_rows=16) falls back cleanly.
     let p1 = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
@@ -161,9 +164,9 @@ fn rows_bounds_lowering() {
     let p2048 = lower(&g, 0, &[(Rows, 2048)], &dev).unwrap();
     assert_eq!(plan_entry(&p2048), Some("pbf16_gemm_bf16_bf16"));
 
-    let bm64_dev = bf16_dev(cuda, BF16_FORM, &["picked_bf16:bm=64"]);
+    let bm64_dev = bf16_dev(cuda, F32_FORM, F32_FORM, &["picked_bf16:bm=64"]);
     let p2048_64 = lower(&g, 0, &[(Rows, 2048)], &bm64_dev).unwrap();
-    assert_eq!(plan_entry(&p2048_64), Some("pbf16_gemm_bm64_bf16_bf16"));
+    assert_eq!(plan_entry(&p2048_64), Some("pbf16_gemm_bm64_f32_f32"));
 }
 
 #[test]
@@ -198,81 +201,59 @@ fn bm64_gpu_parity() {
     let wu_raw = BF16_FORM.pack(&wu_f32);
     let wu_ref = Tensor::f32(vec![EXPS, OUT, HID], BF16_FORM.unpack_all(&wu_raw));
 
-    let cases: &[(bool, &'static dyn Stored, &str, &str)] = &[
-        (
-            false,
-            BF16_FORM,
-            "pbf16_gemm_bf16_bf16",
-            "pbf16_gemm_bm64_bf16_bf16",
-        ),
-        (
-            false,
-            F32_FORM,
-            "pbf16_gemm_bf16_f32",
-            "pbf16_gemm_bm64_bf16_f32",
-        ),
-        (
-            true,
-            BF16_FORM,
-            "pbf16_gu_bf16_bf16",
-            "pbf16_gu_bm64_bf16_bf16",
-        ),
-        (
-            true,
-            F32_FORM,
-            "pbf16_gu_bf16_f32",
-            "pbf16_gu_bm64_bf16_f32",
-        ),
-    ];
-
-    for &(fused, out_form, e128, e64) in cases {
+    for fused in [false, true] {
         let g = moe_graph(fused, 80);
         let ref_w = if fused {
             vec![wg_ref.clone(), wu_ref.clone()]
         } else {
             vec![wg_ref.clone()]
         };
-        let ins = [x_ref.clone(), ids.clone()];
-        let want = run(&g, &ref_w, 0, &ins).unwrap();
-        let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-
-        let dev128 = bf16_dev(plat.clone(), out_form, &[]);
-        let p128 = lower(&g, 0, &[(Rows, rows as u64)], &dev128).unwrap();
-        assert_eq!(plan_entry(&p128), Some(e128));
-        let mut r128 = open(p128, &settings).unwrap();
-        r128.load_weight(0, &Weight::Packed(BF16_FORM, wg_raw.clone()))
-            .unwrap();
-        if fused {
-            r128.load_weight(1, &Weight::Packed(BF16_FORM, wu_raw.clone()))
-                .unwrap();
+        let want = run(&g, &ref_w, 0, &[x_ref.clone(), ids.clone()]).unwrap();
+        let kind = if fused { "gu" } else { "gemm" };
+        for act_form in [BF16_FORM, F32_FORM] {
+            let x_in = if act_form.name() == "f32" {
+                Tensor::f32(vec![rows, HID], x_f32.clone())
+            } else {
+                x_ref.clone()
+            };
+            let ins = [x_in, ids.clone()];
+            let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+            for out_form in [BF16_FORM, F32_FORM] {
+                let (an, on) = (act_form.name(), out_form.name());
+                let e128 = format!("pbf16_{kind}_{an}_{on}");
+                let e64 = format!("pbf16_{kind}_bm64_{an}_{on}");
+                let run_one = |specs: &[&str], expect: &str| {
+                    let dev = bf16_dev(plat.clone(), act_form, out_form, specs);
+                    let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+                    assert_eq!(plan_entry(&plan), Some(expect));
+                    let mut runner = open(plan, &settings).unwrap();
+                    runner
+                        .load_weight(0, &Weight::Packed(BF16_FORM, wg_raw.clone()))
+                        .unwrap();
+                    if fused {
+                        runner
+                            .load_weight(1, &Weight::Packed(BF16_FORM, wu_raw.clone()))
+                            .unwrap();
+                    }
+                    runner.run(&views).unwrap().remove(0)
+                };
+                let y128 = run_one(&[], &e128);
+                let y64 = run_one(&["picked_bf16:bm=64"], &e64);
+                let f128 = y128.floats().unwrap();
+                let f64 = y64.floats().unwrap();
+                let fref = want[0].floats().unwrap();
+                let max_diff = f128
+                    .iter()
+                    .zip(f64.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let cos_pair = cosine_f32(f128, f64);
+                let cos_ref = cosine_f32(f64, fref);
+                assert!(
+                    max_diff < 1e-4 && cos_pair > 0.99999 && cos_ref > 0.9999,
+                    "{e64} vs {e128}: max_diff={max_diff} cos_pair={cos_pair} cos_ref={cos_ref}"
+                );
+            }
         }
-        let y128 = r128.run(&views).unwrap().remove(0);
-
-        let dev64 = bf16_dev(plat.clone(), out_form, &["picked_bf16:bm=64"]);
-        let p64 = lower(&g, 0, &[(Rows, rows as u64)], &dev64).unwrap();
-        assert_eq!(plan_entry(&p64), Some(e64));
-        let mut r64 = open(p64, &settings).unwrap();
-        r64.load_weight(0, &Weight::Packed(BF16_FORM, wg_raw.clone()))
-            .unwrap();
-        if fused {
-            r64.load_weight(1, &Weight::Packed(BF16_FORM, wu_raw.clone()))
-                .unwrap();
-        }
-        let y64 = r64.run(&views).unwrap().remove(0);
-
-        let f128 = y128.floats().unwrap();
-        let f64 = y64.floats().unwrap();
-        let fref = want[0].floats().unwrap();
-        let max_diff = f128
-            .iter()
-            .zip(f64.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        let cos_pair = cosine_f32(f128, f64);
-        let cos_ref = cosine_f32(f64, fref);
-        assert!(
-            max_diff < 1e-4 && cos_pair > 0.99999 && cos_ref > 0.9999,
-            "{e64} vs {e128}: max_diff={max_diff} cos_pair={cos_pair} cos_ref={cos_ref}"
-        );
     }
 }
