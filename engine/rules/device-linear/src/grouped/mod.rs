@@ -129,7 +129,7 @@ const GEMM_STRIDE: usize = BK + 8;
 /// Static shared bytes for `gemm_smem<BM>`.
 const fn gemm_smem(tile_m: usize, w_mxfp8: bool) -> usize {
     let b = if w_mxfp8 {
-        TILE * (GEMM_STRIDE * 2 + 48)
+        2 * TILE * 48
     } else {
         2 * TILE * GEMM_STRIDE * 2
     };

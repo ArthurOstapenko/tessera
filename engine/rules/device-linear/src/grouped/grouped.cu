@@ -449,8 +449,7 @@ template <u32 BM>
 struct alignas(16) gemm_smem {
     u16 a[2][BM][CALIB_GEMM_STRIDE];
 #if defined(PBF16_W_MXFP8)
-    u16 b[CALIB_TILE][CALIB_GEMM_STRIDE];
-    u32 w_raw[CALIB_TILE][12];
+    u32 w_raw[2][CALIB_TILE][12];
 #else
     u16 b[2][CALIB_TILE][CALIB_GEMM_STRIDE];
 #endif
@@ -472,51 +471,46 @@ static __device__ __forceinline__ void pbf16_load_x(
 static __device__ __forceinline__ float pbf16_e8m0(u32 eb) {
     return __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7fc00000u : (eb << 23u)));
 }
-
 static __device__ __forceinline__ u32 pbf16_mx8_pair(u32 q, float sc) {
     float2 v = mma::e4m3x2_to_f32x2(q);
     return calib_bf16x2(v.x * sc, v.y * sc);
 }
-
-static __device__ __forceinline__ void pbf16_load_w_async(
-    const u8* w0, const u8* w1, u32 k0, u32 k, bool fused, u32 dst[CALIB_TILE][12]) {
-    u64 rb = u64(k >> 5) * 33ull, bo = u64(k0 >> 5) * 33ull;
-    bool last_k = (k0 + CALIB_BK) >= k;
-#pragma unroll 1
-    for (u32 idx = threadIdx.x; idx < 384u; idx += PBF16_THREADS) {
-        u32 wr = idx / 3u, wc = idx - wr * 3u;
-        const u8* bp = ((fused && wr >= 64u) ? (w1 + u64(wr - 64u) * rb) : (w0 + u64(wr) * rb)) + bo;
-        u32 rem = static_cast<u32>(reinterpret_cast<u64>(bp) & 15ull);
-        const u8* src = (bp - rem) + (wc << 4);
-        void* sm_dst = &dst[wr][wc << 2];
-        if (last_k && wc == 2u) calib_cp_async16_partial(sm_dst, src, rem + 1u);
-        else calib_cp_async16(sm_dst, src);
-    }
+static __device__ __forceinline__ void pbf16_cp_w(
+    const u8* base, u64 bo, u32 wr, u32 wc, bool last_k, u32 dst[CALIB_TILE][12]) {
+    const u8* bp = base + bo;
+    u32 rem = static_cast<u32>(reinterpret_cast<u64>(bp) & 15ull);
+    const u8* src = (bp - rem) + (wc << 4);
+    if (last_k && wc == 2u) calib_cp_async16_partial(&dst[wr][wc << 2], src, rem + 1u);
+    else calib_cp_async16(&dst[wr][wc << 2], src);
 }
-
-static __device__ __forceinline__ void pbf16_mx8_sm_row8(const u32* sm, u32 rem, u32 k_sub, u16* dst) {
-    float sc = pbf16_e8m0(reinterpret_cast<const u8*>(sm)[rem]);
-    u32 qo = rem + 1u + k_sub, idx = qo >> 2, sh = (qo & 3u) << 3;
-    u32 a = sm[idx], b = sm[idx + 1u], q0 = a, q1 = b;
-    if (sh != 0u) {
-        u32 c = sm[idx + 2u];
-        q0 = __funnelshift_r(a, b, sh);
-        q1 = __funnelshift_r(b, c, sh);
+struct pbf16_w_loader {
+    const u8* base0;
+    const u8* base1;
+    u32 meta;
+    __device__ __forceinline__ void init(const u8* w0, const u8* w1, u64 rb, bool fused) {
+        auto rp = [&](u32 wr) { return (fused && wr >= 64u) ? (w1 + u64(wr - 64u) * rb) : (w0 + u64(wr) * rb); };
+        u32 i0 = threadIdx.x, wr0 = i0 / 3u, wc0 = i0 - wr0 * 3u, i1 = i0 + PBF16_THREADS;
+        u32 wr1 = (i1 < 384u) ? (i1 / 3u) : 0u, wc1 = (i1 < 384u) ? (i1 - wr1 * 3u) : 0u;
+        base0 = rp(wr0); base1 = (i1 < 384u) ? rp(wr1) : nullptr;
+        meta = wr0 | (wc0 << 8) | (wr1 << 16) | (wc1 << 24);
     }
-    *reinterpret_cast<uint4*>(dst) = make_uint4(
-        pbf16_mx8_pair(q0, sc), pbf16_mx8_pair(q0 >> 16u, sc),
-        pbf16_mx8_pair(q1, sc), pbf16_mx8_pair(q1 >> 16u, sc));
-}
-
-static __device__ __forceinline__ void pbf16_dequant_w_smem(
-    const u8* w0, const u8* w1, u32 k0, u32 k, bool fused,
-    const u32 src[CALIB_TILE][12], u16 dst[CALIB_TILE][CALIB_GEMM_STRIDE]) {
-    u32 r0 = threadIdx.x >> 2, ks = (threadIdx.x & 3u) << 3;
-    u64 rb = u64(k >> 5) * 33ull, bo = u64(k0 >> 5) * 33ull;
-    const u8* p0 = w0 + u64(r0) * rb + bo;
-    pbf16_mx8_sm_row8(src[r0], static_cast<u32>(reinterpret_cast<u64>(p0) & 15ull), ks, &dst[r0][ks]);
-    const u8* p1 = (fused ? (w1 + u64(r0) * rb) : (w0 + u64(r0 + 64u) * rb)) + bo;
-    pbf16_mx8_sm_row8(src[r0 + 64u], static_cast<u32>(reinterpret_cast<u64>(p1) & 15ull), ks, &dst[r0 + 64u][ks]);
+    __device__ __forceinline__ void load(u32 k0, u32 k, u32 dst[CALIB_TILE][12]) const {
+        u64 bo = u64(k0 >> 5) * 33ull;
+        bool last_k = (k0 + CALIB_BK) >= k;
+        pbf16_cp_w(base0, bo, meta & 0xFFu, (meta >> 8) & 0xFFu, last_k, dst);
+        if (base1 != nullptr) pbf16_cp_w(base1, bo, (meta >> 16) & 0xFFu, meta >> 24, last_k, dst);
+    }
+};
+// Dequantizes one MXFP8 block into two k16 MMA fragments.
+static __device__ __forceinline__ void pbf16_mx8_b_frag_k32(
+    const u32 sm_row[12], u32 rem, u32 t4_off, u32 b0[2], u32 b1[2]) {
+    float sc = pbf16_e8m0((sm_row[rem >> 2] >> ((rem & 3u) << 3)) & 0xFFu);
+    u32 qo = rem + 1u + t4_off, wi = qo >> 2, sh = (qo & 3u) << 3;
+    auto pair = [&](u32 o) {
+        u32 w = sm_row[wi + o];
+        return pbf16_mx8_pair(sh == 24u ? __funnelshift_r(w, sm_row[wi + o + 1u], 24u) : (w >> sh), sc);
+    };
+    b0[0] = pair(0u); b0[1] = pair(2u); b1[0] = pair(4u); b1[1] = pair(6u);
 }
 #else
 static __device__ __forceinline__ void pbf16_load_w(
@@ -544,57 +538,50 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     if (blockIdx.y >= total_m) return;
     u32 n_tiles = gridDim.x, linear = blockIdx.y * n_tiles + blockIdx.x, gm = PBF16_GM;
     u32 mg = linear / (gm * n_tiles), rem = linear - mg * (gm * n_tiles);
-    u32 gm_size = total_m - mg * gm;
-    if (gm_size > gm) gm_size = gm;
+    u32 gm_size = min(total_m - mg * gm, gm);
     u32 n_tile = rem / gm_size, m_tile = mg * gm + (rem - n_tile * gm_size);
     u32 e = tile_meta[1u + 2u * m_tile], m0 = tile_meta[2u + 2u * m_tile];
     u32 start = offsets[e], n_tok = offsets[e + 1u] - start, n0 = FUSED ? (n_tile << 6) : (n_tile << 7);
 #if defined(PBF16_W_MXFP8)
-    u64 w_shift = (u64(e) * stride + w_off + n0) * (u64(k >> 5) * 33ull);
+    u64 rb_mx = u64(k >> 5) * 33ull, w_shift = (u64(e) * stride + w_off + n0) * rb_mx;
     const u8* wb0 = reinterpret_cast<const u8*>(w0) + w_shift;
     const u8* wb1 = FUSED ? (reinterpret_cast<const u8*>(w1) + w_shift) : nullptr;
 #else
     u64 w_shift = (u64(e) * stride + w_off + n0) * k;
-    const u16* wb0 = w0 + w_shift;
-    const u16* wb1 = FUSED ? (w1 + w_shift) : nullptr;
+    const u16* wb0 = w0 + w_shift, *wb1 = FUSED ? (w1 + w_shift) : nullptr;
 #endif
     u32 shift = (repeat > 0u && (repeat & (repeat - 1u)) == 0u) ? static_cast<u32>(__ffs(repeat) - 1) : 32u;
 
     if (threadIdx.x < BM) {
         u32 t = m0 + threadIdx.x, r = 0xFFFFFFFFu;
-        if (t < n_tok) {
-            u32 p = perm[start + t];
-            r = shift < 32u ? (p >> shift) : (p / repeat);
-        }
+        if (t < n_tok) { u32 p = perm[start + t]; r = shift < 32u ? (p >> shift) : (p / repeat); }
         sm.rows[threadIdx.x] = r;
     }
     prim::block_sync();
 
-    float acc[MI][8][4];
-#pragma unroll
-    for (u32 mi = 0u; mi < MI; mi++)
-#pragma unroll
-        for (u32 ni = 0u; ni < 8u; ni++)
-            acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
-
+    float acc[MI][8][4] = {};
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, wm = warp >> 1, wn = warp & 1u;
-    u32 a_ld_r = lane & 15u, a_ld_c = (lane >> 4) << 3;
+    u32 a_ld_r = lane & 15u, a_ld_c = (lane >> 4) << 3, warp_m0 = m0 + ((wm * MI) << 4);
+    bool warp_active = warp_m0 < n_tok, mi1_active = (MI == 2u) && ((warp_m0 + 16u) < n_tok);
+
+#if defined(PBF16_W_MXFP8)
+    pbf16_w_loader wld;
+    wld.init(wb0, wb1, rb_mx, FUSED);
+    u32 rem_pack = static_cast<u32>(reinterpret_cast<u64>(wb0) & 15ull)
+        | ((FUSED ? static_cast<u32>(reinterpret_cast<u64>(wb1) & 15ull) : 0u) << 8)
+        | (static_cast<u32>(rb_mx & 15ull) << 16);
+#else
     u32 b_ld_r = ((lane >> 4) << 3) + (lane & 7u), b_ld_c = ((lane >> 3) & 1u) << 3;
+#endif
 
     u32 stage = 0u;
     pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, 0u, k, sm.a[0]);
 #if defined(PBF16_W_MXFP8)
-    pbf16_load_w_async(wb0, wb1, 0u, k, FUSED, sm.w_raw);
+    wld.load(0u, k, sm.w_raw[0]);
 #else
     pbf16_load_w(wb0, wb1, 0u, k, FUSED, sm.b[0]);
 #endif
-    calib_cp_commit();
-    calib_cp_wait<0>();
-    prim::block_sync();
-#if defined(PBF16_W_MXFP8)
-    pbf16_dequant_w_smem(wb0, wb1, 0u, k, FUSED, sm.w_raw, sm.b);
-    prim::block_sync();
-#endif
+    calib_cp_commit(); calib_cp_wait<0>(); prim::block_sync();
 
     for (u32 k0 = 0u; k0 < k; k0 += CALIB_BK) {
         u32 next_stage = stage ^ 1u;
@@ -602,49 +589,61 @@ static __device__ __forceinline__ void pbf16_grouped_body(
         if (has_next) {
             pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, k0 + CALIB_BK, k, sm.a[next_stage]);
 #if defined(PBF16_W_MXFP8)
-            pbf16_load_w_async(wb0, wb1, k0 + CALIB_BK, k, FUSED, sm.w_raw);
+            wld.load(k0 + CALIB_BK, k, sm.w_raw[next_stage]);
 #else
             pbf16_load_w(wb0, wb1, k0 + CALIB_BK, k, FUSED, sm.b[next_stage]);
 #endif
             calib_cp_commit();
         }
+        if (warp_active) {
+#if defined(PBF16_W_MXFP8)
+            u32 kt_mod16 = (k0 >> 5) & 15u, t4_off = (lane & 3u) << 1, a0[MI][4], a1[MI][4];
 #pragma unroll
-        for (u32 ks = 0u; ks < 2u; ks++) {
-            u32 kb = ks << 4;
-            u32 a_frag[MI][4];
-#pragma unroll
-            for (u32 mi = 0u; mi < MI; mi++) {
+            for (u32 mi = 0u; mi < MI; mi++) if (mi == 0u || mi1_active) {
                 u32 r0 = ((wm * MI + mi) << 4) + a_ld_r;
-                calib_ldm_x4(a_frag[mi], &sm.a[stage][r0][kb + a_ld_c]);
+                calib_ldm_x4(a0[mi], &sm.a[stage][r0][a_ld_c]);
+                calib_ldm_x4(a1[mi], &sm.a[stage][r0][16u + a_ld_c]);
             }
 #pragma unroll
-            for (u32 ni = 0u; ni < 8u; ni += 2u) {
-                u32 c0 = FUSED ? (((ni >> 2) << 6) + (wn << 5) + ((ni & 3u) << 3))
-                               : ((wn << 6) + (ni << 3));
-                u32 bf[4];
-#if defined(PBF16_W_MXFP8)
-                calib_ldm_x4(bf, &sm.b[c0 + b_ld_r][kb + b_ld_c]);
-#else
-                calib_ldm_x4(bf, &sm.b[stage][c0 + b_ld_r][kb + b_ld_c]);
-#endif
-                u32 b0[2] = {bf[0], bf[1]}, b1[2] = {bf[2], bf[3]};
+            for (u32 ni = 0u; ni < 8u; ni++) {
+                u32 c0 = FUSED ? (((ni >> 2) << 6) + (wn << 5) + ((ni & 3u) << 3)) : ((wn << 6) + (ni << 3));
+                u32 wr = c0 + (lane >> 2), hi_w = (FUSED && wr >= 64u) ? 1u : 0u;
+                u32 rem_w = (((hi_w ? (rem_pack >> 8) : rem_pack) & 15u) + (wr - (hi_w << 6)) * (rem_pack >> 16) + kt_mod16) & 15u;
+                u32 b0[2], b1[2];
+                pbf16_mx8_b_frag_k32(sm.w_raw[stage][wr], rem_w, t4_off, b0, b1);
 #pragma unroll
-                for (u32 mi = 0u; mi < MI; mi++) {
-                    calib_mma(acc[mi][ni], a_frag[mi], b0);
-                    calib_mma(acc[mi][ni + 1u], a_frag[mi], b1);
+                for (u32 mi = 0u; mi < MI; mi++) if (mi == 0u || mi1_active) {
+                    calib_mma(acc[mi][ni], a0[mi], b0);
+                    calib_mma(acc[mi][ni], a1[mi], b1);
                 }
             }
-        }
-        if (has_next) {
-            calib_cp_wait<0>();
-            prim::block_sync();
-#if defined(PBF16_W_MXFP8)
-            pbf16_dequant_w_smem(wb0, wb1, k0 + CALIB_BK, k, FUSED, sm.w_raw, sm.b);
-            prim::block_sync();
+#else
+#pragma unroll
+            for (u32 ks = 0u; ks < 2u; ks++) {
+                u32 kb = ks << 4, a_frag[MI][4];
+#pragma unroll
+                for (u32 mi = 0u; mi < MI; mi++) if (mi == 0u || mi1_active)
+                    calib_ldm_x4(a_frag[mi], &sm.a[stage][((wm * MI + mi) << 4) + a_ld_r][kb + a_ld_c]);
+#pragma unroll
+                for (u32 ni = 0u; ni < 8u; ni += 2u) {
+                    u32 c0 = FUSED ? (((ni >> 2) << 6) + (wn << 5) + ((ni & 3u) << 3)) : ((wn << 6) + (ni << 3));
+                    u32 bf[4];
+                    calib_ldm_x4(bf, &sm.b[stage][c0 + b_ld_r][kb + b_ld_c]);
+                    u32 b0[2] = {bf[0], bf[1]}, b1[2] = {bf[2], bf[3]};
+#pragma unroll
+                    for (u32 mi = 0u; mi < MI; mi++) if (mi == 0u || mi1_active) {
+                        calib_mma(acc[mi][ni], a_frag[mi], b0);
+                        calib_mma(acc[mi][ni + 1u], a_frag[mi], b1);
+                    }
+                }
+            }
 #endif
         }
+        if (has_next) { calib_cp_wait<0>(); prim::block_sync(); }
         stage = next_stage;
     }
+
+    if (!warp_active) return;
 
     u32 g = lane >> 2, t4 = lane & 3u;
 #pragma unroll
