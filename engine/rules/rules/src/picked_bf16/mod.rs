@@ -1,7 +1,7 @@
 //! CUDA warp-cooperative BF16 picked decode kernels.
 
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::{Act, Order, Stage};
+use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
 use tessera_lower::module::Target;
 use tessera_lower::sites;
@@ -31,52 +31,60 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn check_bounds(
-    rows: usize,
-    n: usize,
-    k: usize,
-    count: usize,
-    stride: usize,
-    offset: usize,
-    repeat: usize,
-    first: usize,
-) -> Option<()> {
-    if rows == 0
-        || n == 0
-        || k == 0
-        || !k.is_multiple_of(8)
-        || count == 0
-        || stride == 0
-        || repeat == 0
-        || !rows.is_multiple_of(repeat)
-    {
-        return None;
-    }
-    if offset.checked_add(n)? > stride {
+fn check_bounds(site: &sites::Matmul, pick: &sites::Picked) -> Option<usize> {
+    let (rows, n, k) = (site.m, site.n, site.k);
+    let first = pick.first.unwrap_or(0);
+    let ok = rows > 0
+        && n > 0
+        && k > 0
+        && k.is_multiple_of(8)
+        && pick.count > 0
+        && pick.stride > 0
+        && pick.repeat > 0
+        && rows.is_multiple_of(pick.repeat)
+        && pick.offset.checked_add(n)? <= pick.stride;
+    if !ok {
         return None;
     }
     u16::try_from(rows).ok()?;
-    u32::try_from(n).ok()?;
-    u32::try_from(k).ok()?;
-    u32::try_from(count).ok()?;
-    u32::try_from(stride).ok()?;
-    u32::try_from(offset).ok()?;
-    u32::try_from(repeat).ok()?;
-    u32::try_from(first).ok()?;
-    let x_rows = rows / repeat;
+    for dim in [
+        n,
+        k,
+        pick.count,
+        pick.stride,
+        pick.offset,
+        pick.repeat,
+        first,
+    ] {
+        u32::try_from(dim).ok()?;
+    }
+    let x_rows = rows / pick.repeat;
     x_rows.checked_mul(k)?.checked_mul(4)?;
-    count.checked_mul(stride)?.checked_mul(k)?.checked_mul(2)?;
+    pick.count
+        .checked_mul(pick.stride)?
+        .checked_mul(k)?
+        .checked_mul(2)?;
     rows.checked_mul(n)?.checked_mul(4)?;
-    Some(())
+    Some(x_rows)
 }
 
-/// Warp-cooperative BF16 picked decode matmul or fused SwiGLU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PickKind {
+    Plain,
+    Swiglu,
+    Mix,
+}
+
+/// Warp-cooperative BF16 picked decode matmul, SwiGLU, or down-mix.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.fused { "cuda_picked_bf16_gu" } else { "cuda_picked_bf16" },
+    name = match self.kind {
+        PickKind::Plain => "cuda_picked_bf16",
+        PickKind::Swiglu => "cuda_picked_bf16_gu",
+        PickKind::Mix => "cuda_picked_bf16_mix",
+    },
     sizes = [self.rows, self.n, self.k],
-    work = self.rows * self.n * self.k * if self.fused { 2 } else { 1 },
+    work = self.rows * self.n * self.k * if self.kind == PickKind::Swiglu { 2 } else { 1 },
     accepts = dec_accepts,
     emits = dec_emits,
     needs = needs(Backend::Cuda, 0, self.warps * 32),
@@ -86,8 +94,17 @@ fn check_bounds(
     shape = dec_shape(self),
     load = dec_load,
     load_key = load_key((
-        (self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat),
-        (self.first, self.x_bf16, self.y_bf16, self.fused, self.warps, self.rn, self.min_blocks),
+        (self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat, self.topk),
+        (
+            self.first,
+            self.x_bf16,
+            self.y_bf16,
+            self.g_bf16,
+            self.kind,
+            self.warps,
+            self.rn,
+            self.min_blocks,
+        ),
     )),
     unproven,
 )]
@@ -99,25 +116,28 @@ struct CudaPickedBf16 {
     stride: usize,
     offset: usize,
     repeat: usize,
+    topk: usize,
     first: usize,
     x_bf16: bool,
     y_bf16: bool,
-    fused: bool,
+    g_bf16: bool,
+    kind: PickKind,
     warps: usize,
     rn: usize,
     min_blocks: usize,
 }
 
 fn dec_accepts(k: &CudaPickedBf16, input: usize, form: &dyn Stored) -> bool {
-    let ids_idx = if k.fused { 3 } else { 2 };
-    if input == 0 {
-        plain_bf16(form) == Some(k.x_bf16)
-    } else if input < ids_idx {
-        form.name() == "bf16"
-    } else if input == ids_idx {
-        form.name() == "u32"
-    } else {
-        false
+    match (k.kind, input) {
+        (_, 0) => plain_bf16(form) == Some(k.x_bf16),
+        (PickKind::Plain, 1) => form.name() == "bf16",
+        (PickKind::Plain, 2) => form.name() == "u32",
+        (PickKind::Swiglu, 1 | 2) => form.name() == "bf16",
+        (PickKind::Swiglu, 3) => form.name() == "u32",
+        (PickKind::Mix, 1) => form.name() == "bf16",
+        (PickKind::Mix, 2) => form.name() == "u32",
+        (PickKind::Mix, 3) => plain_bf16(form) == Some(k.g_bf16),
+        _ => false,
     }
 }
 
@@ -126,14 +146,19 @@ fn dec_emits(k: &CudaPickedBf16, form: &dyn Stored) -> bool {
 }
 
 fn dec_shape(k: &CudaPickedBf16) -> Shape {
-    Shape::grid((k.n.div_ceil(k.warps * k.rn), k.rows), k.warps * 32)
+    let down = if k.kind == PickKind::Mix {
+        k.rows / k.topk
+    } else {
+        k.rows
+    };
+    Shape::grid((k.n.div_ceil(k.warps * k.rn), down), k.warps * 32)
 }
 
 fn dec_source(k: &CudaPickedBf16) -> Source {
-    let entry = if k.fused {
-        "cuda_picked_bf16_gu"
-    } else {
-        "cuda_picked_bf16_dec"
+    let entry = match k.kind {
+        PickKind::Plain => "cuda_picked_bf16_dec",
+        PickKind::Swiglu => "cuda_picked_bf16_gu",
+        PickKind::Mix => "cuda_picked_bf16_mix",
     };
     let defs = [
         ("PBF16_DEC_WARPS", k.warps),
@@ -141,23 +166,28 @@ fn dec_source(k: &CudaPickedBf16) -> Source {
         ("PBF16_DEC_MIN_BLK", k.min_blocks),
         ("PBF16_DEC_X_BF16", usize::from(k.x_bf16)),
         ("PBF16_DEC_Y_BF16", usize::from(k.y_bf16)),
+        ("PBF16_DEC_G_BF16", usize::from(k.g_bf16)),
     ];
     picked_bf16_source_with(entry, defs)
 }
 
 fn dec_launches(k: &CudaPickedBf16, step: &Step) -> Vec<Launch> {
-    let mut args = if k.fused {
-        vec![
+    let mut args = match k.kind {
+        PickKind::Plain => vec![step.read(0), step.read(1), step.read(2), step.out()],
+        PickKind::Swiglu | PickKind::Mix => vec![
             step.read(0),
             step.read(1),
             step.read(2),
             step.read(3),
             step.out(),
-        ]
-    } else {
-        vec![step.read(0), step.read(1), step.read(2), step.out()]
+        ],
     };
-    let counts = [k.n, k.k, k.count, k.stride, k.offset, k.repeat, k.first];
+    let span = if k.kind == PickKind::Mix {
+        k.topk
+    } else {
+        k.repeat
+    };
+    let counts = [k.n, k.k, k.count, k.stride, k.offset, span, k.first];
     args.extend(counts.into_iter().map(Arg::count));
     vec![Launch {
         args,
@@ -166,23 +196,37 @@ fn dec_launches(k: &CudaPickedBf16, step: &Step) -> Vec<Launch> {
 }
 
 fn dec_load(k: &CudaPickedBf16, _: usize) -> Option<Load> {
-    let w_factor = if k.fused { 2 } else { 1 };
+    let w_factor = if k.kind == PickKind::Swiglu { 2 } else { 1 };
     let x_elem = if k.x_bf16 { 2 } else { 4 };
     let y_elem = if k.y_bf16 { 2 } else { 4 };
     let x_rows = k.rows / k.repeat;
+    let out_rows = if k.kind == PickKind::Mix {
+        k.rows / k.topk
+    } else {
+        k.rows
+    };
     let across = k.n.div_ceil(k.warps * k.rn);
     let threads = k.warps * 32;
     let w_bytes = (2 * k.rows * k.n * k.k) as f64;
     let mut reads = vec![w_bytes];
-    if k.fused {
+    if k.kind == PickKind::Swiglu {
         reads.push(w_bytes);
     }
     reads.push((x_elem * x_rows * k.k) as f64);
     reads.push((4 * k.rows) as f64);
+    if k.kind == PickKind::Mix {
+        let g_elem = if k.g_bf16 { 2 } else { 4 };
+        reads.push((g_elem * k.rows) as f64);
+    }
+    let trips = if k.kind == PickKind::Mix {
+        (k.topk * k.k.div_ceil(256)) as f64
+    } else {
+        k.k.div_ceil(256) as f64
+    };
     Some(Load {
-        threads: across * k.rows * threads,
+        threads: across * out_rows * threads,
         group: threads,
-        trips: k.k.div_ceil(256) as f64,
+        trips,
         trip: Ops {
             float: (k.rn * 16) as f64,
             int: (k.rn * 8) as f64,
@@ -192,7 +236,7 @@ fn dec_load(k: &CudaPickedBf16, _: usize) -> Option<Load> {
             ..Ops::default()
         },
         reads,
-        written: (y_elem * k.rows * k.n) as f64,
+        written: (y_elem * out_rows * k.n) as f64,
         flight: (512 * w_factor) as f64,
         ..Load::default()
     })
@@ -205,41 +249,35 @@ fn match_pick(tree: &Tree, at: T) -> Option<(sites::Matmul, sites::Picked, bool)
         return None;
     }
     let x_bf16 = plain_bf16(tree.node(site.x).form)?;
-    let x_elems = tree.elements(site.x);
-    if site.k == 0 || !x_elems.is_multiple_of(site.k) {
+    let x_rows = check_bounds(&site, &pick)?;
+    if tree.elements(site.x) != x_rows * site.k
+        || tree.elements(pick.ids) != site.m
+        || tree.elements(at) != site.m * site.n
+    {
         return None;
     }
-    let x_rows = x_elems / site.k;
-    if x_rows == 0 || !site.m.is_multiple_of(x_rows) || site.m / x_rows != pick.repeat {
-        return None;
-    }
-    if tree.elements(pick.ids) != site.m || tree.elements(at) != site.m.checked_mul(site.n)? {
-        return None;
-    }
-    let first = pick.first.unwrap_or(0);
-    check_bounds(
-        site.m,
-        site.n,
-        site.k,
-        pick.count,
-        pick.stride,
-        pick.offset,
-        pick.repeat,
-        first,
-    )?;
     Some((site, pick, x_bf16))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_draft(
     tree: &Tree,
     site: &sites::Matmul,
     pick: &sites::Picked,
     x_bf16: bool,
     y_bf16: bool,
-    w_up: Option<T>,
+    g_bf16: bool,
+    kind: PickKind,
+    topk: usize,
+    extra: Option<T>,
 ) -> Option<Vec<Draft>> {
+    let tok_rows = if kind == PickKind::Mix {
+        site.m / topk
+    } else {
+        site.m / pick.repeat
+    };
     let target = Target {
-        rows: (site.m / pick.repeat) as u64,
+        rows: tok_rows as u64,
         chip: &tree.chip,
     };
     let tune = PickedBf16Tune::at(&tree.knobs, target);
@@ -254,19 +292,68 @@ fn make_draft(
         stride: pick.stride,
         offset: pick.offset,
         repeat: pick.repeat,
+        topk,
         first: pick.first.unwrap_or(0),
         x_bf16,
         y_bf16,
-        fused: w_up.is_some(),
+        g_bf16,
+        kind,
         warps,
         rn,
         min_blocks: tune.min_blocks(),
     };
-    let reads = match w_up {
-        Some(wu) => vec![site.x, site.w, wu, pick.ids],
-        None => vec![site.x, site.w, pick.ids],
+    let (reads, out_len) = match kind {
+        PickKind::Plain => (vec![site.x, site.w, pick.ids], site.m * site.n),
+        PickKind::Swiglu => (vec![site.x, site.w, extra?, pick.ids], site.m * site.n),
+        PickKind::Mix => (vec![site.x, site.w, pick.ids, extra?], tok_rows * site.n),
     };
-    Some(vec![Draft::new(dec, reads, site.m * site.n)])
+    Some(vec![Draft::new(dec, reads, out_len)])
+}
+
+fn match_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
+    let node = tree.node(at);
+    let Term::Op(Op::Mix(axis)) = node.term else {
+        return None;
+    };
+    let &[down_at, gates_t] = node.args.as_slice() else {
+        return None;
+    };
+    if tree.root(down_at) {
+        return None;
+    }
+    let g_bf16 = plain_bf16(tree.node(gates_t).form)?;
+    let xs = &tree.node(down_at).shape;
+    let ax = axis as usize;
+    if xs.len() < 2 || ax + 2 != xs.len() {
+        return None;
+    }
+    let topk = xs[ax];
+    let toks: usize = xs[..ax].iter().product();
+    let out_dim = xs[ax + 1];
+    let total_rows = toks.checked_mul(topk)?;
+    if toks == 0
+        || toks > 16
+        || topk <= 1
+        || tree.elements(gates_t) != total_rows
+        || tree.elements(at) != toks.checked_mul(out_dim)?
+    {
+        return None;
+    }
+    let (site, pick, x_bf16) = match_pick(tree, down_at)?;
+    if pick.repeat != 1 || site.m != total_rows || site.n != out_dim {
+        return None;
+    }
+    make_draft(
+        tree,
+        &site,
+        &pick,
+        x_bf16,
+        y_bf16,
+        g_bf16,
+        PickKind::Mix,
+        topk,
+        Some(gates_t),
+    )
 }
 
 fn match_fused_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
@@ -305,7 +392,17 @@ fn match_fused_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
             && gp.repeat == up.repeat
             && gp.first == up.first;
         if same {
-            return make_draft(tree, &gs, &gp, x_bf16, y_bf16, Some(us.w));
+            return make_draft(
+                tree,
+                &gs,
+                &gp,
+                x_bf16,
+                y_bf16,
+                false,
+                PickKind::Swiglu,
+                1,
+                Some(us.w),
+            );
         }
     }
     None
@@ -313,11 +410,24 @@ fn match_fused_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
 
 fn propose_picked_bf16(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
+    if let Some(drafts) = match_down_mix(tree, at, y_bf16) {
+        return Some(drafts);
+    }
     if let Some(drafts) = match_fused_gu(tree, at, y_bf16) {
         return Some(drafts);
     }
     let (site, pick, x_bf16) = match_pick(tree, at)?;
-    make_draft(tree, &site, &pick, x_bf16, y_bf16, None)
+    make_draft(
+        tree,
+        &site,
+        &pick,
+        x_bf16,
+        y_bf16,
+        false,
+        PickKind::Plain,
+        1,
+        None,
+    )
 }
 
 cuda_rule!("cuda_picked_bf16", propose_picked_bf16);

@@ -48,6 +48,29 @@ fn build_graph(fused: bool, n: u64, k: u64) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
+fn build_mix_graph(n: u64, k: u64) -> Graph {
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 16),
+        Dim::fixed(Experts, EXPS as u64),
+        Dim::fixed(TopK, TOPK as u64),
+        Dim::fixed(Ffn, k),
+        Dim::fixed(Hidden, n),
+    ]);
+    let w_shape = [Experts.into(), Ffn.into(), Hidden.into()];
+    let wd = Linears::declare(&m, &mut vec![PathSeg::Field("down".into())], &w_shape);
+    let port = |role, ty| Port { role, ty };
+    let ports = [
+        port(Role::Tokens, TensorType::new([Rows, TopK, Ffn], DType::F32)),
+        port(Role::Picks, TensorType::new([Rows, TopK], DType::U32)),
+        port(Role::Tokens, TensorType::new([Rows, TopK], DType::F32)),
+    ];
+    let ins = m.entry_many(EntryKind::Forward, &ports);
+    let x = ins[0].scale(1.0);
+    let gates = ins[2].scale(1.0);
+    let out = x.matmul_rows(&m.pick(&wd, &ins[1])).mix(1, &gates);
+    m.finish([(Role::Logits, &out)])
+}
+
 fn dev_for(
     platform: Platform,
     act_form: &'static dyn Stored,
@@ -64,6 +87,19 @@ fn dev_for(
     };
     let pins = Pins::all(BF16_FORM).activations(act_form).outputs(out_form);
     Device::default().on(platform).with(&recipe).pinned(pins)
+}
+
+fn assert_close(got: &[f32], fref: &[f32], tol: f32, tag: &str) {
+    let max_diff = got
+        .iter()
+        .zip(fref.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let cos = cosine_f32(got, fref);
+    assert!(
+        max_diff < tol && cos > 0.9999,
+        "{tag}: max_diff={max_diff} cos={cos}"
+    );
 }
 
 fn rule_entry(plan: &tessera_lower::Plan) -> Option<(&'static str, &'static str)> {
@@ -95,6 +131,13 @@ fn picked_bf16_selection() {
         let p = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
         assert_eq!(rule_entry(&p), Some(("cuda_picked_bf16", want)));
     }
+    let g_mix = build_mix_graph(2048, 512);
+    let dev = dev_for(cuda.clone(), F32_FORM, F32_FORM, &[]);
+    let p = lower(&g_mix, 0, &[(Rows, 1)], &dev).unwrap();
+    assert_eq!(
+        rule_entry(&p),
+        Some(("cuda_picked_bf16", "cuda_picked_bf16_mix"))
+    );
     let unaligned = build_graph(false, 64, 12);
     let dev = dev_for(cuda, F32_FORM, F32_FORM, &[]);
     let p = lower(&unaligned, 0, &[(Rows, 1)], &dev).unwrap();
@@ -172,26 +215,78 @@ fn picked_bf16_parity() {
                             .unwrap();
                     }
                     let y = runner.run(&views).unwrap().remove(0);
-                    let got = y.floats().unwrap();
-                    let fref = want[0].floats().unwrap();
-                    let max_diff = got
-                        .iter()
-                        .zip(fref.iter())
-                        .map(|(a, b)| (a - b).abs())
-                        .fold(0.0f32, f32::max);
                     let tol = if out_form.name() == "bf16" {
                         2e-2
                     } else {
                         1e-4
                     };
-                    let cos = cosine_f32(got, fref);
-                    assert!(
-                        max_diff < tol && cos > 0.9999,
-                        "fused={fused} act={} out={} specs={specs:?}: max_diff={max_diff} cos={cos}",
+                    let tag = format!(
+                        "fused={fused} act={} out={} specs={specs:?}",
                         act_form.name(),
                         out_form.name()
                     );
+                    assert_close(y.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
                 }
+            }
+        }
+    }
+
+    // Verify fused down_proj + weighted mix across F32/BF16 activations and outputs.
+    let g_mix = build_mix_graph(n as u64, k as u64);
+    let xm_f32: Vec<f32> = (0..rows * TOPK * k).map(|_| rng.draw() * 0.5).collect();
+    let xm_bf16 = Tensor::f32(
+        vec![rows, TOPK, k],
+        BF16_FORM.unpack_all(&BF16_FORM.pack(&xm_f32)),
+    );
+    let xm_t = Tensor::f32(vec![rows, TOPK, k], xm_f32);
+    let gt_f32: Vec<f32> = (0..rows * TOPK).map(|_| rng.draw() * 0.5 + 0.5).collect();
+    let gt_bf16 = Tensor::f32(
+        vec![rows, TOPK],
+        BF16_FORM.unpack_all(&BF16_FORM.pack(&gt_f32)),
+    );
+    let gt_t = Tensor::f32(vec![rows, TOPK], gt_f32);
+    for act_form in [F32_FORM, BF16_FORM] {
+        let (x_in, g_in) = if act_form.name() == "bf16" {
+            (xm_bf16.clone(), gt_bf16.clone())
+        } else {
+            (xm_t.clone(), gt_t.clone())
+        };
+        let want = run(
+            &g_mix,
+            std::slice::from_ref(&wg_ref),
+            0,
+            &[x_in.clone(), ids.clone(), g_in.clone()],
+        )
+        .unwrap();
+        let ins = [x_in, ids.clone(), g_in];
+        let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+        for out_form in [F32_FORM, BF16_FORM] {
+            for specs in [
+                &[][..],
+                &["cuda_picked_bf16:rn=2", "cuda_picked_bf16:warps=2"][..],
+            ] {
+                let dev = dev_for(plat.clone(), act_form, out_form, specs);
+                let plan = lower(&g_mix, 0, &[(Rows, rows as u64)], &dev).unwrap();
+                assert_eq!(
+                    rule_entry(&plan),
+                    Some(("cuda_picked_bf16", "cuda_picked_bf16_mix"))
+                );
+                let mut runner = open(plan, &settings).unwrap();
+                runner
+                    .load_weight(0, &Weight::Packed(BF16_FORM, wg_raw.clone()))
+                    .unwrap();
+                let y = runner.run(&views).unwrap().remove(0);
+                let tol = if out_form.name() == "bf16" {
+                    4e-2
+                } else {
+                    2e-4
+                };
+                let tag = format!(
+                    "mix act={} out={} specs={specs:?}",
+                    act_form.name(),
+                    out_form.name()
+                );
+                assert_close(y.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
             }
         }
     }
