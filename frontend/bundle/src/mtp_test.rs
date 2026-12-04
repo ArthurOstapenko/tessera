@@ -48,103 +48,93 @@ fn mock_slices(
     let mut slices = Vec::new();
     for w in &g.weights {
         let path = PathSeg::dotted(&w.path);
-        let (_, stem) = rules.iter().find(|(p, _)| *p == path).unwrap();
+        let (_, stem) = rules
+            .iter()
+            .find(|(p, _)| *p == path)
+            .unwrap_or_else(|| panic!("no rule for {path}"));
         let axis = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
         let shape: Vec<usize> = w.ty.shape.0.iter().map(axis).collect();
-        let kind = if path == "head" { head_stored } else { stored };
+        let stored = if path == "head" { head_stored } else { stored };
         if stem.contains("{}") {
             for e in 0..shape[0] {
                 let name = format!("{}.weight", stem.replace("{}", &e.to_string()));
                 slices.push(Slice {
                     name,
                     shape: shape[1..].to_vec(),
-                    stored: kind,
+                    stored,
                 });
             }
             continue;
         }
-        let name = match bare.iter().any(|b| stem.ends_with(b)) {
-            true => stem.clone(),
-            false => format!("{stem}.weight"),
+        let name = if bare.iter().any(|b| stem.ends_with(b)) {
+            stem.clone()
+        } else {
+            format!("{stem}.weight")
         };
         slices.push(Slice {
             name,
             shape,
-            stored: kind,
+            stored,
         });
     }
     slices
 }
 
 fn check_head_mxfp8() {
-    let head_path = [PathSeg::Field("head".into())];
-    let embed_path = [PathSeg::Field("embed".into())];
-    let router_path = [
-        PathSeg::Field("moe".into()),
-        PathSeg::Field("router".into()),
-    ];
+    let seg = |s: &str| PathSeg::Field(s.into());
+    let (head, embed, router) = ([seg("head")], [seg("embed")], [seg("moe"), seg("router")]);
     let mut target = config(GLM_CONFIG, 1, 8).unwrap();
-    let layer = target.stack.layers;
-    let g_small = mtp_model::stepper::<RotatedMoe>(&mtp_model::config(&target, true));
-    let r = rules(layer, true, true);
-    let native = MockOffer(mock_slices(
-        &g_small,
-        &r,
-        Stored::BF16,
-        Stored::Form(&MXFP8),
-    ));
-    let native_pins = mtp_pins(&g_small, &native, &[&r]).unwrap();
-    assert_eq!(native_pins.form(&head_path).name(), "mxfp8");
-    assert_eq!(native_pins.form(&embed_path).name(), "bf16");
-    let small_bf16 = MockOffer(mock_slices(&g_small, &r, Stored::BF16, Stored::BF16));
+    let r = rules(target.stack.layers, true, true);
+    let pins_for = |t: &tessera_engine::mla::Config, hs: Stored| {
+        let g = mtp_model::stepper::<RotatedMoe>(&mtp_model::config(t, true));
+        let off = MockOffer(mock_slices(&g, &r, Stored::BF16, hs));
+        let p = mtp_pins(&g, &off, &[&r]).unwrap();
+        (g, off, p)
+    };
+    let (_, _, np) = pins_for(&target, Stored::Form(&MXFP8));
     assert_eq!(
-        mtp_pins(&g_small, &small_bf16, &[&r])
-            .unwrap()
-            .form(&head_path)
-            .name(),
-        "bf16"
+        (np.form(&head).name(), np.form(&embed).name()),
+        ("mxfp8", "bf16")
     );
+    assert_eq!(pins_for(&target, Stored::BF16).2.form(&head).name(), "bf16");
     target.stack.hidden = 512;
-    let g_wide = mtp_model::stepper::<RotatedMoe>(&mtp_model::config(&target, true));
-    let wide_bf16 = MockOffer(mock_slices(&g_wide, &r, Stored::BF16, Stored::BF16));
-    let wide_pins = mtp_pins(&g_wide, &wide_bf16, &[&r]).unwrap();
-    assert_eq!(wide_pins.form(&head_path).name(), "int4_g32");
-    assert_eq!(wide_pins.form(&embed_path).name(), "bf16");
-    assert_eq!(wide_pins.form(&router_path).name(), "bf16");
-    let head_at = g_wide
-        .weights
-        .iter()
-        .position(|w| w.path == head_path)
-        .unwrap() as u32;
-    let mw = crate::Weights::Streamed(Box::new(Streamed {
+    let (g_wide, wide_bf16, wp) = pins_for(&target, Stored::BF16);
+    assert_eq!(
+        (
+            wp.form(&head).name(),
+            wp.form(&embed).name(),
+            wp.form(&router).name()
+        ),
+        ("int4_g32", "bf16", "bf16")
+    );
+    let head_at = g_wide.weights.iter().position(|w| w.path == head).unwrap() as u32;
+    let s = Streamed {
         graph: g_wide,
         offer: Box::new(wide_bf16),
-        rules: r,
-        pins: wide_pins,
-    }));
+        rules: r.clone(),
+        pins: wp,
+    };
+    let mw = crate::Weights::Streamed(Box::new(s));
     let mut got_head = None;
     mw.each_share(
         |at| (at == head_at).then_some(tessera_engine::WeightShare::axis(0, 0, 32)),
         |at, w| -> Result<(), Error> {
             if at == head_at
-                && let Weight::Packed(f, bytes) = w
+                && let Weight::Packed(f, b) = w
             {
-                got_head = Some((f.name(), bytes.len()));
+                got_head = Some((f.name(), b.len()));
             }
             Ok(())
         },
     )
     .unwrap();
-    assert_eq!(
-        got_head,
-        Some(("int4_g32", 32 * named("int4_g32").unwrap().bytes(512)))
-    );
+    let exp = 32 * named("int4_g32").unwrap().bytes(512);
+    assert_eq!(got_head, Some(("int4_g32", exp)));
     target.stack.hidden = 256;
-    let g_i4 = mtp_model::stepper::<RotatedMoe>(&mtp_model::config(&target, true));
-    let r_i4 = rules(layer, true, true);
-    let i4_bf16 = MockOffer(mock_slices(&g_i4, &r_i4, Stored::BF16, Stored::BF16));
-    let i4_pins = mtp_pins(&g_i4, &i4_bf16, &[&r_i4]).unwrap();
-    assert_eq!(i4_pins.form(&head_path).name(), "int4_g32");
+    assert_eq!(
+        pins_for(&target, Stored::BF16).2.form(&head).name(),
+        "int4_g32"
+    );
 }
 
 /// Writes one minimal safetensors file with zero-filled tensors.
@@ -152,10 +142,12 @@ fn write_st(path: &std::path::Path, entries: &[(&str, &str, &[usize])]) {
     let bufs: Vec<Vec<u8>> = entries
         .iter()
         .map(|&(_, dt, sh)| {
-            let w = match dt {
-                "F32" => 4,
-                "F16" | "BF16" => 2,
-                _ => 1,
+            let w = if dt == "F32" {
+                4
+            } else if dt == "F16" || dt == "BF16" {
+                2
+            } else {
+                1
             };
             vec![0u8; sh.iter().product::<usize>() * w]
         })
@@ -173,6 +165,13 @@ fn check_missing_mtp() {
     let dir = tessera_testkit::scratch(&format!("{}-mtp-diag", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let load_err = |d: &std::path::Path| {
+        let ov = crate::Overrides::default();
+        crate::mtp::load(d, ([1, 8], tessera_engine::Steps::Plain), &[], &ov, None)
+            .err()
+            .unwrap()
+            .to_string()
+    };
     std::fs::write(dir.join("config.json"), GLM_CONFIG).unwrap();
     let zero = [
         ("embed_tokens.weight", "F32", [64, 128].as_slice()),
@@ -180,41 +179,33 @@ fn check_missing_mtp() {
         ("lm_head.weight", "F32", [64, 128].as_slice()),
     ];
     write_st(&dir.join("dense/exlr8-vocab.safetensors"), &zero);
-    let absent = crate::mtp::load(
-        &dir,
-        ([1, 8], tessera_engine::Steps::Plain),
-        &[],
-        &crate::Overrides::default(),
-        None,
-    )
-    .err()
-    .unwrap()
-    .to_string();
-    assert!(absent.contains("MTP layer 78"), "{absent}");
-    assert!(absent.contains(&dir.display().to_string()), "{absent}");
-    assert!(
-        absent.contains("model.layers.78.eh_proj.weight"),
-        "{absent}"
-    );
-    assert!(absent.contains("Drop --mtp"), "{absent}");
+    let absent = load_err(&dir);
+    let dstr = dir.display().to_string();
+    for want in [
+        "MTP layer 78",
+        &dstr,
+        "model.layers.78.eh_proj.weight",
+        "Drop --mtp",
+    ] {
+        assert!(absent.contains(want), "{absent}");
+    }
     // Present MTP dense shard and expert index, missing expert codes.
     let target = config(GLM_CONFIG, 1, 8).unwrap();
     let g = mtp_model::stepper::<Moe>(&mtp_model::config(&target, false));
     let r = rules(78, false, false);
-    let mut dense = Vec::new();
-    for s in mock_slices(&g, &r, Stored::F32, Stored::F32) {
-        if let Some(local) = s.name.strip_prefix("model.layers.78.")
-            && !local.starts_with("mlp.experts.")
-            && !local.starts_with("mlp.shared_experts.")
-        {
-            dense.push((s.name, s.shape));
-        }
-    }
-    let full_refs: Vec<(&str, &str, &[usize])> = dense
-        .iter()
-        .map(|(n, sh)| (n.as_str(), "F32", sh.as_slice()))
+    let dense: Vec<_> = mock_slices(&g, &r, Stored::F32, Stored::F32)
+        .into_iter()
+        .filter(|s| {
+            s.name.strip_prefix("model.layers.78.").is_some_and(|l| {
+                !l.starts_with("mlp.experts.") && !l.starts_with("mlp.shared_experts.")
+            })
+        })
         .collect();
-    write_st(&dir.join("dense/exlr8-dense.safetensors"), &full_refs);
+    let refs: Vec<_> = dense
+        .iter()
+        .map(|s| (s.name.as_str(), "F32", s.shape.as_slice()))
+        .collect();
+    write_st(&dir.join("dense/exlr8-dense.safetensors"), &refs);
     write_st(
         &dir.join("experts/exlr8-layer-078.index.safetensors"),
         &[
@@ -222,60 +213,82 @@ fn check_missing_mtp() {
             ("k3.gate.svh", "F16", &[2, 128]),
         ],
     );
-    let err = crate::mtp::load(
-        &dir,
-        ([1, 8], tessera_engine::Steps::Plain),
-        &[],
-        &crate::Overrides::default(),
-        None,
-    )
-    .err()
-    .unwrap()
-    .to_string();
+    let err = load_err(&dir);
+    for want in [
+        "MTP layer 78",
+        &dstr,
+        "moe.gate (expected model.layers.78.mlp.experts.{}.gate_proj): in no slice",
+        "experts/exlr8-layer-078.index.safetensors has no experts/exlr8-layer-078.k3.safetensors",
+        "Drop --mtp",
+    ] {
+        assert!(err.contains(want), "{err}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(err.contains("MTP layer 78"), "{err}");
-    assert!(err.contains(&dir.display().to_string()), "{err}");
-    assert!(
-        err.contains("moe.gate (expected model.layers.78.mlp.experts.{}.gate_proj): in no slice"),
-        "{err}"
-    );
-    assert!(
-        err.contains("experts/exlr8-layer-078.index.safetensors has no experts/exlr8-layer-078.k3.safetensors"),
-        "{err}"
-    );
-    assert!(err.contains("Drop --mtp"), "{err}");
 }
 
 #[test]
 fn mtp_names_resolve() {
     let target = config(GLM_CONFIG, 1, 8).unwrap();
     let layer = target.stack.layers;
-    let rot_cfg = mtp_model::config(&target, true);
-    let rot_g = mtp_model::stepper::<RotatedMoe>(&rot_cfg);
-    let rot_rules = rules(layer, true, true);
-    let rot_slices = mock_slices(&rot_g, &rot_rules, Stored::F32, Stored::F32);
-    let claims = resolve(&rot_g, &rot_slices, &[&rot_rules]).unwrap();
-    assert_eq!(claims.len(), rot_g.weights.len());
-    for expected in [
-        "model.layers.78.eh_proj.weight",
-        "model.layers.78.enorm.weight",
-        "model.layers.78.hnorm.weight",
-        "model.layers.78.shared_head.norm.weight",
-        "model.layers.78.self_attn.indexer.wq_b.weight",
-        "model.layers.78.mlp.experts.gate.weight",
-    ] {
-        assert!(rot_slices.iter().any(|s| s.name == expected), "{expected}");
+    for (rot, idx) in [(true, true), (false, false)] {
+        let mc = mtp_model::config(&target, idx);
+        let g = match rot {
+            true => mtp_model::stepper::<RotatedMoe>(&mc),
+            false => mtp_model::stepper::<Moe>(&mc),
+        };
+        let r = rules(layer, idx, rot);
+        let slices = mock_slices(&g, &r, Stored::F32, Stored::F32);
+        assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
+        assert_eq!(crate::family::mla::has_rotated_experts(&slices), rot);
+        if rot {
+            for exp in [
+                "model.layers.78.eh_proj.weight",
+                "model.layers.78.enorm.weight",
+                "model.layers.78.hnorm.weight",
+                "model.layers.78.shared_head.norm.weight",
+                "model.layers.78.self_attn.indexer.wq_b.weight",
+                "model.layers.78.mlp.experts.gate.weight",
+            ] {
+                assert!(slices.iter().any(|s| s.name == exp), "{exp}");
+            }
+        }
     }
-    assert!(crate::family::mla::has_rotated_experts(&rot_slices));
-    let std_cfg = mtp_model::config(&target, false);
-    let std_g = mtp_model::stepper::<Moe>(&std_cfg);
-    let std_rules = rules(layer, false, false);
-    let std_slices = mock_slices(&std_g, &std_rules, Stored::F32, Stored::F32);
-    assert!(!crate::family::mla::has_rotated_experts(&std_slices));
-    assert_eq!(
-        resolve(&std_g, &std_slices, &[&std_rules]).unwrap().len(),
-        std_g.weights.len()
-    );
     check_head_mxfp8();
     check_missing_mtp();
+    check_qwen4_mtp();
+}
+
+fn check_qwen4_mtp() {
+    use tessera_engine::qwen4_exp as q4;
+    let mut moe_cfg = q4::mtp_config(&q4::Config::moe_tiny());
+    (moe_cfg.stack.hidden, moe_cfg.stack.ffn, moe_cfg.shared_ffn) = (256, 256, 256);
+    for (rot, plural, lm) in [
+        (false, false, "model.language_model"),
+        (true, true, "model"),
+    ] {
+        let g = match rot {
+            true => q4::mtp_stepper::<q4::RotatedMoe>(&moe_cfg),
+            false => q4::mtp_stepper::<q4::Moe>(&moe_cfg),
+        };
+        let r = crate::family::qwen4_exp::mtp_rules(&moe_cfg, rot, lm, plural);
+        let slices = mock_slices(&g, &r, Stored::BF16, Stored::BF16);
+        assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
+        if !rot {
+            let pins = crate::mtp::qwen4_mtp_pins(&g, &MockOffer(slices), &[&r]).unwrap();
+            let f = |p: &[&str]| {
+                let segs: Vec<_> = p.iter().map(|s| PathSeg::Field((*s).into())).collect();
+                pins.form(&segs).name()
+            };
+            assert_eq!(
+                (f(&["embed"]), f(&["moe", "router"]), f(&["fc_hidden"])),
+                ("bf16", "bf16", "mxfp8")
+            );
+        }
+    }
+    let mut dense_cfg = q4::mtp_config(&q4::Config::tiny());
+    (dense_cfg.experts, dense_cfg.top_k) = (0, 0);
+    let dg = q4::mtp_stepper::<q4::DenseMlp>(&dense_cfg);
+    let dr = crate::family::qwen4_exp::mtp_rules(&dense_cfg, false, "model", false);
+    let ds = mock_slices(&dg, &dr, Stored::BF16, Stored::BF16);
+    assert_eq!(resolve(&dg, &ds, &[&dr]).unwrap().len(), dg.weights.len());
 }

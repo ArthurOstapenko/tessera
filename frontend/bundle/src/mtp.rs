@@ -1,7 +1,8 @@
 //! Native MTP bundle: tapped target plus MTP layer.
 
+use crate::arch::{push_rules, spot};
 use crate::family::mla::{self, attn_rules, moe_rules};
-use crate::family::qwen35;
+use crate::family::{qwen4_exp, qwen35};
 use crate::names::Rule;
 use crate::repack::{self, Repack, Streamed};
 use crate::{Bundle, Overrides, Weights, load_tapped, offer};
@@ -9,9 +10,8 @@ use std::error::Error;
 use std::path::Path;
 use tessera_checkpoint::{Offer, Slice};
 use tessera_engine::mla::{Moe, RotatedMoe};
-use tessera_engine::mtp_model;
-use tessera_engine::qwen35 as qwen35_model;
-use tessera_engine::{Graph, PathSeg, Pins, Steps};
+use tessera_engine::{Graph, PathSeg, Pins, Steps, mtp_model};
+use tessera_engine::{qwen4_exp as qwen4_model, qwen35 as qwen35_model};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -37,12 +37,13 @@ pub struct Mtp {
 /// Weight-name rules for headless MLA MTP layer `layer`.
 fn headless_rules(layer: u64, indexed: bool, rotated: bool, has_embed: bool) -> Vec<Rule> {
     let at = format!("model.layers.{layer}");
-    let mut out = vec![
-        ("enorm".into(), format!("{at}.enorm")),
-        ("hnorm".into(), format!("{at}.hnorm")),
-        ("eh_proj".into(), format!("{at}.eh_proj")),
-        ("norm".into(), format!("{at}.shared_head.norm")),
-    ];
+    let mut out = Vec::new();
+    push_rules(
+        &mut out,
+        "",
+        &at,
+        "enorm hnorm eh_proj norm=shared_head.norm",
+    );
     if has_embed {
         out.push(("embed".into(), "model.embed_tokens".into()));
     }
@@ -66,48 +67,47 @@ pub fn rules(layer: u64, indexed: bool, rotated: bool) -> Vec<Rule> {
 
 /// Weight-name rules for Qwen3.5 native MTP layer (`mtp.*`).
 fn qwen35_rules(has_embed: bool, slices: &[Slice]) -> Vec<Rule> {
-    let mut out = vec![
-        ("enorm".into(), "mtp.pre_fc_norm_embedding".into()),
-        ("hnorm".into(), "mtp.pre_fc_norm_hidden".into()),
-        ("fc".into(), "mtp.fc".into()),
-        ("common.ln1".into(), "mtp.layers.0.input_layernorm".into()),
-        (
-            "common.ln2".into(),
-            "mtp.layers.0.post_attention_layernorm".into(),
-        ),
-        (
-            "common.mlp.gate".into(),
-            "mtp.layers.0.mlp.gate_proj".into(),
-        ),
-        ("common.mlp.up".into(), "mtp.layers.0.mlp.up_proj".into()),
-        (
-            "common.mlp.down".into(),
-            "mtp.layers.0.mlp.down_proj".into(),
-        ),
-        ("attn.q".into(), "mtp.layers.0.self_attn.q_proj".into()),
-        ("attn.k".into(), "mtp.layers.0.self_attn.k_proj".into()),
-        ("attn.v".into(), "mtp.layers.0.self_attn.v_proj".into()),
-        ("attn.q_norm".into(), "mtp.layers.0.self_attn.q_norm".into()),
-        ("attn.k_norm".into(), "mtp.layers.0.self_attn.k_norm".into()),
-        ("attn.o".into(), "mtp.layers.0.self_attn.o_proj".into()),
-        ("norm".into(), "mtp.norm".into()),
-    ];
+    let mut out = Vec::new();
+    push_rules(
+        &mut out,
+        "",
+        "mtp",
+        "enorm=pre_fc_norm_embedding hnorm=pre_fc_norm_hidden fc norm",
+    );
+    push_rules(
+        &mut out,
+        "common",
+        "mtp.layers.0",
+        "ln1=input_layernorm ln2=post_attention_layernorm",
+    );
+    push_rules(
+        &mut out,
+        "common.mlp",
+        "mtp.layers.0.mlp",
+        "gate=gate_proj up=up_proj down=down_proj",
+    );
+    push_rules(
+        &mut out,
+        "attn",
+        "mtp.layers.0.self_attn",
+        "q=q_proj k=k_proj v=v_proj q_norm k_norm o=o_proj",
+    );
     if has_embed {
-        let stem = if slices
-            .iter()
-            .any(|s| s.name == "model.language_model.embed_tokens.weight")
-        {
-            "model.language_model.embed_tokens"
-        } else {
-            "model.embed_tokens"
-        };
-        out.push(("embed".into(), stem.into()));
+        out.push((
+            "embed".into(),
+            format!("{}.embed_tokens", qwen4_exp::prefix_of(slices)),
+        ));
     }
     out
 }
 
-fn is_qwen35(json: &str) -> bool {
-    json.contains("Qwen3_5") || json.contains("\"qwen3_5")
+fn missing_mtp(label: &str, dir: &Path, weight: &str) -> Box<dyn Error + Send + Sync> {
+    format!(
+        "{label} (in {}): missing {weight}\n\
+         hint: checkpoint has no MTP weights. Drop --mtp to serve the target model alone.",
+        dir.display()
+    )
+    .into()
 }
 
 struct LoadArgs<'a> {
@@ -119,39 +119,35 @@ struct LoadArgs<'a> {
     manifest: Option<&'a str>,
 }
 
-struct Built {
-    graph: Graph,
-    offer: Box<dyn Offer>,
-    rules: Vec<Rule>,
-    pins: Pins,
-    layer: u64,
-}
-
 impl LoadArgs<'_> {
-    fn finish(&self, tap: u64, built: Built) -> Result<Mtp> {
-        let taps = [tap];
+    fn finish(
+        &self,
+        (tap, layer): (u64, u64),
+        (graph, offer, rules, pins): (Graph, Box<dyn Offer>, Vec<Rule>, Pins),
+    ) -> Result<Mtp> {
+        let a = self;
         let target = load_tapped(
-            self.dir,
-            self.shape,
-            self.user,
-            self.steps,
-            self.overrides,
-            self.manifest,
-            &taps,
+            a.dir,
+            a.shape,
+            a.user,
+            a.steps,
+            a.overrides,
+            a.manifest,
+            &[tap],
         )
         .map_err(|e| crate::names::context(e, "target", None))?;
-        let weights = Weights::Streamed(Box::new(Streamed {
-            graph: built.graph.clone(),
-            offer: built.offer,
-            rules: built.rules,
-            pins: built.pins.clone(),
-        }));
+        let s = Streamed {
+            graph: graph.clone(),
+            offer,
+            rules,
+            pins: pins.clone(),
+        };
         Ok(Mtp {
             target,
-            graph: built.graph,
-            weights,
-            pins: built.pins,
-            layer: built.layer,
+            graph,
+            weights: Weights::Streamed(Box::new(s)),
+            pins,
+            layer,
         })
     }
 }
@@ -159,102 +155,121 @@ impl LoadArgs<'_> {
 /// Loads a tapped target and its MTP layer.
 pub fn load(
     dir: &Path,
-    ([slots, context], steps): ([u64; 2], Steps),
+    (shape, steps): ([u64; 2], Steps),
     user: &[Rule],
     overrides: &Overrides,
     manifest: Option<&str>,
 ) -> Result<Mtp> {
     let args = LoadArgs {
         dir,
-        shape: [slots, context],
+        shape,
         steps,
         user,
         overrides,
         manifest,
     };
     let json = overrides.merged("config.json", &dir.join("config.json"))?;
-    if is_qwen35(&json) {
-        return load_qwen35(&args);
+    match spot(&json).map(|a| a.name) {
+        Ok("qwen35") => return load_qwen35(&args),
+        Ok("qwen4_exp") => return load_qwen4(&args, &json),
+        _ => {}
     }
-    let target_cfg = mla::config(&json, slots, context)
-        .map_err(|e| format!("--mtp requires an MLA or Qwen3.5 checkpoint: {e}"))?;
-    let layer = target_cfg.stack.layers;
-    let offer = offer(dir, manifest)?;
-    let slices = offer.slices();
+    let cfg = mla::config(&json, shape[0], shape[1])
+        .map_err(|e| format!("--mtp requires an MLA, Qwen3.5, or Qwen4 checkpoint: {e}"))?;
+    let layer = cfg.stack.layers;
+    let off = offer(dir, manifest)?;
+    let slices = off.slices();
     let eh = format!("model.layers.{layer}.eh_proj.weight");
+    let label = format!("MTP layer {layer}");
     if !slices.iter().any(|s| s.name == eh) {
-        return Err(format!(
-            "MTP layer {layer} (in {}): missing {eh}\n\
-             hint: checkpoint has no MTP weights. Drop --mtp to serve the target model alone.",
-            dir.display()
-        )
-        .into());
+        return Err(missing_mtp(&label, dir, &eh));
     }
-    let idx_prefix = format!("model.layers.{layer}.self_attn.indexer.");
-    let indexed =
-        target_cfg.index.is_some() && slices.iter().any(|s| s.name.starts_with(&idx_prefix));
+    let idx_pre = format!("model.layers.{layer}.self_attn.indexer.");
+    let indexed = cfg.index.is_some() && slices.iter().any(|s| s.name.starts_with(&idx_pre));
     let signs = format!("model.layers.{layer}.mlp.experts.signs_in");
     let rotated = slices.iter().any(|s| s.name == signs);
-    let has_host_embed = !overrides.uses_device_embed()
-        && mla::host_embed(dir, manifest, user, &target_cfg)?.is_some();
-    let mtp_cfg = mtp_model::config(&target_cfg, indexed);
-    let graph = match (rotated, has_host_embed) {
-        (true, true) => mtp_model::headless_host_embed::<RotatedMoe>(&mtp_cfg),
-        (true, false) => mtp_model::headless_stepper::<RotatedMoe>(&mtp_cfg),
-        (false, true) => mtp_model::headless_host_embed::<Moe>(&mtp_cfg),
-        (false, false) => mtp_model::headless_stepper::<Moe>(&mtp_cfg),
+    let host_emb =
+        !overrides.uses_device_embed() && mla::host_embed(dir, manifest, user, &cfg)?.is_some();
+    let mc = mtp_model::config(&cfg, indexed);
+    let g = match (rotated, host_emb) {
+        (true, true) => mtp_model::headless_host_embed::<RotatedMoe>(&mc),
+        (true, false) => mtp_model::headless_stepper::<RotatedMoe>(&mc),
+        (false, true) => mtp_model::headless_host_embed::<Moe>(&mc),
+        (false, false) => mtp_model::headless_stepper::<Moe>(&mc),
     };
-    let mut all_rules = headless_rules(layer, indexed, rotated, !has_host_embed);
-    all_rules.extend_from_slice(user);
-    let label = format!("MTP layer {layer}");
+    let mut rules = headless_rules(layer, indexed, rotated, !host_emb);
+    rules.extend_from_slice(user);
     let hint = format!(
         "checkpoint lacks complete MTP layer {layer} weights. Drop --mtp to serve the target model alone."
     );
-    let pins = mtp_pins(&graph, offer.as_ref(), &[&all_rules])
+    let pins = mtp_pins(&g, off.as_ref(), &[&rules])
         .map_err(|e| crate::names::context(e, &label, Some(&hint)))?;
-    args.finish(
-        mtp_model::tap_layer(&target_cfg),
-        Built {
-            graph,
-            offer,
-            rules: all_rules,
-            pins,
-            layer,
-        },
-    )
+    args.finish((mtp_model::tap_layer(&cfg), layer), (g, off, rules, pins))
 }
 
 fn load_qwen35(args: &LoadArgs<'_>) -> Result<Mtp> {
-    let target_cfg = qwen35::config(args.dir, args.shape, args.overrides)?;
-    let layer = target_cfg.stack.layers;
-    let offer = offer(args.dir, args.manifest)?;
-    let slices = offer.slices();
+    let cfg = qwen35::config(args.dir, args.shape, args.overrides)?;
+    let layer = cfg.stack.layers;
+    let off = offer(args.dir, args.manifest)?;
+    let slices = off.slices();
     if !slices.iter().any(|s| s.name == "mtp.fc.weight") {
         return Err("checkpoint lacks Qwen3.5 MTP layer (missing mtp.fc.weight)".into());
     }
-    let has_host_embed = !args.overrides.uses_device_embed()
-        && qwen35::host_embed_dir(args.dir, args.manifest, args.user, target_cfg.tied)?.is_some();
-    let mtp_cfg = qwen35_model::mtp_config(&target_cfg);
-    let graph = match has_host_embed {
-        true => qwen35_model::mtp_stepper_host_embed(&mtp_cfg),
-        false => qwen35_model::mtp_stepper(&mtp_cfg),
+    let host_emb = !args.overrides.uses_device_embed()
+        && qwen35::host_embed_dir(args.dir, args.manifest, args.user, cfg.tied)?.is_some();
+    let mc = qwen35_model::mtp_config(&cfg);
+    let g = match host_emb {
+        true => qwen35_model::mtp_stepper_host_embed(&mc),
+        false => qwen35_model::mtp_stepper(&mc),
     };
-    let mut all_rules = qwen35_rules(!has_host_embed, &slices);
-    all_rules.extend_from_slice(args.user);
+    let mut rules = qwen35_rules(!host_emb, &slices);
+    rules.extend_from_slice(args.user);
     let quant = [Repack::int4_g32(), Repack::mxfp8()];
-    let pins = repack::pins(&graph, offer.as_ref(), 1, &[&all_rules], |path, dims| {
+    let pins = repack::pins(&g, off.as_ref(), 1, &[&rules], |path, dims| {
         (!matches!(path, [PathSeg::Field(f)] if f == "embed"))
             .then(|| Repack::first_fit(&quant, dims))
             .flatten()
     })?;
     args.finish(
-        qwen35_model::mtp_tap_layer(&target_cfg),
-        Built {
-            graph,
-            offer,
-            rules: all_rules,
-            pins,
-            layer,
-        },
+        (qwen35_model::mtp_tap_layer(&cfg), layer),
+        (g, off, rules, pins),
+    )
+}
+
+pub(crate) fn qwen4_mtp_pins(graph: &Graph, offer: &dyn Offer, rules: &[&[Rule]]) -> Result<Pins> {
+    let quant = [Repack::mxfp8_body()];
+    repack::pins(graph, offer, 1, rules, |path, dims| {
+        let keep = matches!(path, [PathSeg::Field(f)] if f == "embed")
+            || matches!(path.last(), Some(PathSeg::Field(f)) if f == "router");
+        (!keep).then(|| Repack::first_fit(&quant, dims)).flatten()
+    })
+}
+
+fn load_qwen4(args: &LoadArgs<'_>, json: &str) -> Result<Mtp> {
+    let cfg = qwen4_exp::parse_config(json, args.shape)?;
+    let layer = cfg.stack.layers;
+    let off = offer(args.dir, args.manifest)?;
+    let slices = off.slices();
+    let has = |n: &str| slices.iter().any(|s| s.name == n);
+    if !has("mtp.fc_hidden.weight") {
+        return Err(missing_mtp("Qwen4 MTP", args.dir, "mtp.fc_hidden.weight"));
+    }
+    let rot = has("mtp.layers.0.mlp.experts.signs_in");
+    let plural = slices
+        .iter()
+        .any(|s| s.name.starts_with("mtp.layers.0.mlp.shared_experts."));
+    let mc = qwen4_model::mtp_config(&cfg);
+    let g = match (cfg.is_dense(), rot) {
+        (true, _) => qwen4_model::mtp_stepper::<qwen4_model::DenseMlp>(&mc),
+        (false, true) => qwen4_model::mtp_stepper::<qwen4_model::RotatedMoe>(&mc),
+        (false, false) => qwen4_model::mtp_stepper::<qwen4_model::Moe>(&mc),
+    };
+    let mut rules = qwen4_exp::mtp_rules(&mc, rot, qwen4_exp::prefix_of(&slices), plural);
+    rules.extend_from_slice(args.user);
+    let pins = qwen4_mtp_pins(&g, off.as_ref(), &[&rules])
+        .map_err(|e| crate::names::context(e, "Qwen4 MTP", None))?;
+    args.finish(
+        (qwen4_model::mtp_tap_layer(&cfg), layer),
+        (g, off, rules, pins),
     )
 }

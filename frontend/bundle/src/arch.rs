@@ -308,7 +308,12 @@ pub(crate) fn streamed<C>(
 pub(crate) fn push_rules(rules: &mut Vec<Rule>, dst: &str, src: &str, spec: &str) {
     for tok in spec.split_whitespace() {
         let (f, s) = tok.split_once('=').unwrap_or((tok, tok));
-        rules.push((format!("{dst}.{f}"), format!("{src}.{s}")));
+        let lhs = if dst.is_empty() {
+            f.into()
+        } else {
+            format!("{dst}.{f}")
+        };
+        rules.push((lhs, format!("{src}.{s}")));
     }
 }
 
