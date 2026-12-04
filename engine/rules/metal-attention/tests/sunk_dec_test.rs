@@ -11,7 +11,7 @@ use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segme
 use tessera_graph::{DType, Dim, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Knobs, Pins, Plan, Platform, Settings, Shape, lower};
+use tessera_lower::{Device, Pins, Plan, Platform, Settings, Shape, lower};
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, cosine_f32};
 use tessera_trace::{EntryKind, Mask, Model, Port, Role};
@@ -128,6 +128,26 @@ fn trace_decode_seqs(c: Case, max_ctx: u64, seqs: u64) -> Graph {
     model.finish([(Role::Logits, &out)])
 }
 
+fn extra_shapes(c: Case, n: usize) -> (Vec<usize>, Vec<usize>) {
+    let sink = if c.sinks == 2 {
+        vec![n, c.heads]
+    } else {
+        vec![c.heads]
+    };
+    let rel = vec![n, c.heads, if c.peel { 16 } else { c.win.max(1) }];
+    (sink, rel)
+}
+
+fn rel_weight(win: usize, form: &dyn tessera_lower::form::Load, draws: &mut Noise) -> Tensor {
+    let raw = draws.tensor(vec![win, 16]);
+    let data = if form.name() == BF16_FORM.name() {
+        BF16_FORM.roundtrip(raw.floats().unwrap())
+    } else {
+        raw.floats().unwrap().to_vec()
+    };
+    Tensor::f32(vec![win, 16], data)
+}
+
 fn make_inputs_pos(
     c: Case,
     slot_ids: Vec<u32>,
@@ -135,22 +155,13 @@ fn make_inputs_pos(
     draws: &mut Noise,
 ) -> Vec<Tensor> {
     let n = slot_ids.len();
-    let sink_shape = if c.sinks == 2 {
-        vec![n, c.heads]
-    } else {
-        vec![c.heads]
-    };
+    let (sink_shape, rel_shape) = extra_shapes(c, n);
     let mut sink_vals: Vec<f32> = (0..sink_shape.iter().product())
         .map(|_| draws.draw())
         .collect();
     if let Some(last) = sink_vals.last_mut() {
         *last = f32::NEG_INFINITY;
     }
-    let rel_shape = if c.peel {
-        vec![n, c.heads, 16]
-    } else {
-        vec![n, c.heads, c.win.max(1)]
-    };
     vec![
         draws.tensor(vec![n, c.heads, 128]),
         draws.tensor(vec![n, c.kv_heads, 128]),
@@ -168,16 +179,7 @@ fn make_inputs(c: Case, segs: &[(u32, u32, u32)], draws: &mut Noise) -> Vec<Tens
 }
 
 fn flat_inputs(c: Case, start: u32, n: usize, val: f32, sink: f32, bias: f32) -> Vec<Tensor> {
-    let sink_shape = if c.sinks == 2 {
-        vec![n, c.heads]
-    } else {
-        vec![c.heads]
-    };
-    let rel_shape = if c.peel {
-        vec![n, c.heads, 16]
-    } else {
-        vec![n, c.heads, c.win.max(1)]
-    };
+    let (sink_shape, rel_shape) = extra_shapes(c, n);
     vec![
         Tensor::f32(vec![n, c.heads, 128], vec![0.0; n * c.heads * 128]),
         Tensor::f32(vec![n, c.kv_heads, 128], vec![0.0; n * c.kv_heads * 128]),
@@ -214,17 +216,12 @@ fn sunk_dec_metal_selection() {
                     !names.contains(&"listed_split"),
                     "{c:?} m={rows}: {names:?}"
                 );
-                let dec = plan
-                    .steps
-                    .iter()
-                    .find(|s| s.kernel.name() == KERNEL)
-                    .unwrap();
-                let expect_entry = if rows == 1 || rows == 4 || rows == 16 {
+                let expect_entry = if matches!(rows, 1 | 4 | 16) {
                     "sunk_dec_metal_q16"
                 } else {
                     "sunk_dec_metal_q32"
                 };
-                assert_eq!(dec.kernel.source().entry(), expect_entry, "{c:?} m={rows}");
+                assert_eq!(decode_spec(&plan).1, expect_entry, "{c:?} m={rows}");
                 if c.peel {
                     assert!(
                         !names
@@ -247,12 +244,7 @@ fn sunk_dec_metal_selection() {
     // Single-sequence cache keeps bq=32 at m=16 (no multi-seq split needed).
     let single_seq = trace_decode_seqs(case(Mask::Causal, 24, 8, 2, 64, true), 512, 1);
     let plan = lower(&single_seq, 0, &step_dims(&[(0, 320, 16)], 512), &apple).unwrap();
-    let dec = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == KERNEL)
-        .unwrap();
-    assert_eq!(dec.kernel.source().entry(), "sunk_dec_metal_q32");
+    assert_eq!(decode_spec(&plan).1, "sunk_dec_metal_q32");
 }
 
 fn apple_m5_pro() -> Platform {
@@ -312,17 +304,11 @@ fn sunk_dec_metal_parity() {
         let g = trace_decode(c, 384);
         let forms: &[&dyn tessera_lower::form::Load] = &[F32_FORM, BF16_FORM];
         for &form in forms {
-            let weights: Vec<Tensor> = if c.peel {
-                let raw_w = draws.tensor(vec![c.win, 16]);
-                let w_data = if form.name() == BF16_FORM.name() {
-                    BF16_FORM.roundtrip(raw_w.floats().unwrap())
-                } else {
-                    raw_w.floats().unwrap().to_vec()
-                };
-                vec![Tensor::f32(vec![c.win, 16], w_data)]
-            } else {
-                vec![]
-            };
+            let weights: Vec<Tensor> = c
+                .peel
+                .then(|| rel_weight(c.win, form, &mut draws))
+                .into_iter()
+                .collect();
             // Exercise F32/BF16 rel_proj, kept KV, and ring wrap.
             let pins = if c.peel {
                 Pins::all(form)
@@ -462,31 +448,29 @@ fn sunk_dec_metal_edges() {
             }
         }
 
-        // 3. Opposing f32::MAX values cancel cleanly across splits (`split_cancels_large`).
+        // Opposing f32::MAX values cancel cleanly across splits.
+        let alt = |n: usize, block: usize| {
+            let mut v = vec![0.0f32; n * kv_heads * 128];
+            for t in 0..n {
+                let sgn = if (t / block).is_multiple_of(2) {
+                    f32::MAX
+                } else {
+                    -f32::MAX
+                };
+                v[t * kv_heads * 128..(t + 1) * kv_heads * 128].fill(sgn);
+            }
+            Tensor::f32(vec![n, kv_heads, 128], v)
+        };
         let mut pf = flat_inputs(c, 0, 128, 0.0, -30.0, 0.0);
-        let mut v_pf = vec![0.0f32; 128 * kv_heads * 128];
-        for t in 0..128 {
-            let sgn = if (t / 8) % 2 == 0 {
-                f32::MAX
-            } else {
-                -f32::MAX
-            };
-            v_pf[t * kv_heads * 128..(t + 1) * kv_heads * 128].fill(sgn);
-        }
-        pf[2] = Tensor::f32(vec![128, kv_heads, 128], v_pf);
+        pf[2] = alt(128, 8);
         let mut dec = flat_inputs(c, 256, 4, 0.0, -30.0, 0.0);
-        let mut v_dec = vec![0.0f32; 4 * kv_heads * 128];
-        for t in 0..4 {
-            let sgn = if t % 2 == 0 { f32::MAX } else { -f32::MAX };
-            v_dec[t * kv_heads * 128..(t + 1) * kv_heads * 128].fill(sgn);
-        }
-        dec[2] = Tensor::f32(vec![4, kv_heads, 128], v_dec);
+        dec[2] = alt(4, 1);
         let (got, _) = run_edge_step(c, &pf, &dec, expect_reduce);
         // Even rows have balanced +/- values near zero.
         let r1 = heads * 128;
         assert!(
             got[r1].is_finite() && got[r1].abs() < 1e33,
-            "split_cancels_large kv={kv_heads}: got={}",
+            "got={}",
             got[r1]
         );
     }
@@ -522,26 +506,14 @@ fn sunk_dec_metal_edges() {
         let pf2 = flat_inputs(cb, 128, 128, 1.0, ni, 0.0);
         let (got, _) = edge_step(&settings, cb, [&pf, &pf2], &dec, expect_reduce);
         // Check row 0 across heads 0..5.
-        assert!(got[0].is_nan(), "h0 +Inf sink kv={kv_heads}");
-        assert!(got[128].is_nan(), "h1 all-barred sinkless kv={kv_heads}");
-        assert!(
-            got[2 * 128].is_nan(),
-            "h2 all-barred finite sink V=NaN kv={kv_heads}"
-        );
-        assert!(
-            got[2 * 128 + 1..3 * 128].iter().all(|x| *x == 0.0),
-            "h2 all-barred finite sink finite V kv={kv_heads}: {}",
-            got[2 * 128 + 1]
-        );
-        assert!(got[3 * 128].is_nan(), "h3 barred_value_shows kv={kv_heads}");
+        assert!(got[0].is_nan() && got[128].is_nan() && got[2 * 128].is_nan());
+        assert!(got[2 * 128 + 1..3 * 128].iter().all(|x| *x == 0.0));
+        assert!(got[3 * 128].is_nan() && got[4 * 128].is_nan());
         assert!(
             got[3 * 128 + 1..4 * 128]
                 .iter()
-                .all(|x| (x - 1.0).abs() < 2e-2),
-            "h3 barred_key_drops kv={kv_heads}: {}",
-            got[3 * 128 + 1]
+                .all(|x| (x - 1.0).abs() < 2e-2)
         );
-        assert!(got[4 * 128].is_nan(), "h4 NaN sink kv={kv_heads}");
     }
 }
 
@@ -604,42 +576,36 @@ fn decode_spec(plan: &Plan) -> (usize, String) {
 
 #[test]
 fn knobs_override_schedule() {
-    let c = case(Mask::Causal, 24, 8, 2, 64, true);
-    let g = trace_decode(c, 512);
+    let g = trace_decode(case(Mask::Causal, 24, 8, 2, 64, true), 512);
     let base_dev = Device::guess(&host())
         .on(m4_pro())
         .pinned(Pins::all(BF16_FORM).kept(BF16_FORM))
         .favoring("flash_sunk_metal");
+    let lower_with = |specs: &[&str], pos: u32, ctx: u64| {
+        let mut dev = base_dev.clone();
+        for spec in specs {
+            dev.knobs.parse(spec).unwrap();
+        }
+        lower(&g, 0, &step_dims(&[(0, pos, 1)], ctx), &dev).unwrap()
+    };
 
     // splits=1 disables split-K and bq32=1 selects q32 on m=1.
-    let mut k1 = Knobs::default();
-    k1.parse("sunk_dec_metal:splits=1").unwrap();
-    k1.parse("sunk_dec_metal:bq32=1").unwrap();
-    let mut d1 = base_dev.clone();
-    d1.knobs = k1;
-    let p1 = lower(&g, 0, &step_dims(&[(0, 320, 1)], 512), &d1).unwrap();
+    let p1 = lower_with(
+        &["sunk_dec_metal:splits=1", "sunk_dec_metal:bq32=1"],
+        320,
+        512,
+    );
     let n1 = kernels(&p1);
-    assert!(n1.contains(&KERNEL));
-    assert!(!n1.contains(&REDUCE), "splits=1 must omit reduce: {n1:?}");
+    assert!(n1.contains(&KERNEL) && !n1.contains(&REDUCE), "{n1:?}");
     assert_eq!(decode_spec(&p1), (1, "sunk_dec_metal_q32".into()));
 
     // splits=12 overrides auto cap and keeps reduce.
-    let mut k12 = Knobs::default();
-    k12.parse("sunk_dec_metal:splits=12").unwrap();
-    let mut d12 = base_dev.clone();
-    d12.knobs = k12;
-    let p12 = lower(&g, 0, &step_dims(&[(0, 512, 1)], 512), &d12).unwrap();
-    let n12 = kernels(&p12);
-    assert!(n12.contains(&KERNEL));
-    assert!(n12.contains(&REDUCE));
+    let p12 = lower_with(&["sunk_dec_metal:splits=12"], 512, 512);
+    assert!(kernels(&p12).contains(&KERNEL) && kernels(&p12).contains(&REDUCE));
     assert_eq!(decode_spec(&p12).0, 12);
 
     // min_keys=128 allows keys=128 to lower with sunk_dec_metal.
-    let mut kmk = Knobs::default();
-    kmk.parse("sunk_dec_metal:min_keys=128").unwrap();
-    let mut dmk = base_dev;
-    dmk.knobs = kmk;
-    let pmk = lower(&g, 0, &step_dims(&[(0, 128, 1)], 128), &dmk).unwrap();
+    let pmk = lower_with(&["sunk_dec_metal:min_keys=128"], 128, 128);
     assert!(kernels(&pmk).contains(&KERNEL));
 }
 
@@ -693,13 +659,7 @@ fn knobs_tuned_parity() {
     let mut draws = Noise(313);
     let forms: &[&dyn tessera_lower::form::Load] = &[F32_FORM, BF16_FORM];
     for &form in forms {
-        let raw_w = draws.tensor(vec![c.win, 16]);
-        let w_data = if form.name() == BF16_FORM.name() {
-            BF16_FORM.roundtrip(raw_w.floats().unwrap())
-        } else {
-            raw_w.floats().unwrap().to_vec()
-        };
-        let weights = vec![Tensor::f32(vec![c.win, 16], w_data)];
+        let weights = vec![rel_weight(c.win, form, &mut draws)];
         let base_dev = Device::guess(&settings)
             .pinned(Pins::all(form).kept(form))
             .favoring("flash_sunk_metal");

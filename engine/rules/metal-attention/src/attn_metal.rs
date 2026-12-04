@@ -353,10 +353,10 @@ fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
     load = combine_load,
     launches = combine_launches,
 )]
-struct MetalAttnCombine {
-    lists: usize,
-    splits: usize,
-    width: usize,
+pub(crate) struct MetalAttnCombine {
+    pub(crate) lists: usize,
+    pub(crate) splits: usize,
+    pub(crate) width: usize,
 }
 
 fn f32_only_in(_: &MetalAttnCombine, _: usize, form: &dyn Stored) -> bool {
