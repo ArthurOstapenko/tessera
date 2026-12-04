@@ -708,7 +708,14 @@ fn start(
     if !active_tools.is_empty() && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(bad("this model does not support tool calling", "tools"));
     }
-    let sampling = sampling(req.temperature, req.top_p, req.top_k, req.min_p, req.seed)?;
+    let sampling = sampling(
+        &model.default_sampling,
+        req.temperature,
+        req.top_p,
+        req.top_k,
+        req.min_p,
+        req.seed,
+    )?;
     let asked = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
     let (think, effort) = tessera_chat::choose_effort(None, asked, model.default_effort.as_deref());
     let summary = req.reasoning.as_ref().and_then(|r| r.summary.clone());

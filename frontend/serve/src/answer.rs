@@ -11,28 +11,29 @@ use tessera_engine::{Ask, Sampling};
 use tessera_tasks::api::watch::watched;
 use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice, text_logprobs};
 
-/// Validates raw sampling knobs into engine `Sampling`.
+/// Validates raw sampling knobs. `model` fills unset ones.
 pub(crate) fn sampling(
+    model: &tessera_tasks::api::SamplingDefaults,
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<i64>,
     min_p: Option<f32>,
     seed: Option<i64>,
 ) -> Result<Sampling, Refusal> {
-    let temperature = temperature.unwrap_or(0.0);
+    let temperature = temperature.or(model.temperature).unwrap_or(0.0);
     if !temperature.is_finite() || temperature < 0.0 {
         return Err(bad("temperature must be non-negative", "temperature"));
     }
-    let top_p = top_p.unwrap_or(1.0);
+    let top_p = top_p.or(model.top_p).unwrap_or(1.0);
     if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
         return Err(bad("top_p must be in (0, 1]", "top_p"));
     }
-    let top_k = match top_k {
+    let top_k = match top_k.or(model.top_k) {
         None | Some(-1) | Some(0) => 0,
         Some(k) if k > 0 => k as usize,
         Some(_) => return Err(bad("top_k must be -1 or non-negative", "top_k")),
     };
-    let min_p = min_p.unwrap_or(0.0);
+    let min_p = min_p.or(model.min_p).unwrap_or(0.0);
     if !min_p.is_finite() || !(0.0..=1.0).contains(&min_p) {
         return Err(bad("min_p must be in [0, 1]", "min_p"));
     }
@@ -178,6 +179,7 @@ fn start(
         return Err(bad("the prompt is empty", "prompt"));
     }
     let sampling = sampling(
+        &model.default_sampling,
         common.temperature,
         common.top_p,
         common.top_k,

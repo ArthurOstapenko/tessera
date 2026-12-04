@@ -61,6 +61,7 @@ pub(crate) fn on_chat(chat: Arc<dyn Chat>, generator: Arc<dyn Generator>) -> Mod
         chat: Some(chat),
         default_effort: None,
         default_thinking_budget: None,
+        default_sampling: Default::default(),
         generator: Some(generator),
         embed: None,
         image: None,

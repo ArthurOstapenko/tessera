@@ -3216,6 +3216,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "scattered-collect",
+ "serde",
  "serde_json",
  "symphonia",
  "tessera-bundle",
