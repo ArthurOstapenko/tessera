@@ -1,10 +1,10 @@
-//! Lowering and CUDA parity tests for BF16 picked decode kernels.
+//! Lowering and CUDA parity tests for BF16/MXFP8 picked decode kernels.
 
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_graph::{Act, DType, Dim, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Device, Knobs, Limits, Pins, Platform, Recipe, Source, Weight, lower};
 use tessera_rules as _;
 use tessera_run::open;
@@ -73,6 +73,7 @@ fn build_mix_graph(n: u64, k: u64) -> Graph {
 
 fn dev_for(
     platform: Platform,
+    w_form: &'static dyn Stored,
     act_form: &'static dyn Stored,
     out_form: &'static dyn Stored,
     specs: &[&str],
@@ -85,7 +86,7 @@ fn dev_for(
         shape: knobs,
         ..Recipe::default()
     };
-    let pins = Pins::all(BF16_FORM).activations(act_form).outputs(out_form);
+    let pins = Pins::all(w_form).activations(act_form).outputs(out_form);
     Device::default().on(platform).with(&recipe).pinned(pins)
 }
 
@@ -102,12 +103,16 @@ fn assert_close(got: &[f32], fref: &[f32], tol: f32, tag: &str) {
     );
 }
 
-fn rule_entry(plan: &tessera_lower::Plan) -> Option<(&'static str, &'static str)> {
+fn rule_entry(plan: &tessera_lower::Plan) -> Option<(&'static str, &'static str, bool)> {
     plan.steps
         .iter()
         .rev()
         .find_map(|s| match s.kernel.source() {
-            Source::Fixed { entry, .. } if s.rule == "cuda_picked_bf16" => Some((s.rule, entry)),
+            Source::Fixed { text, entry, .. } if s.rule == "cuda_picked_bf16" => Some((
+                s.rule,
+                entry,
+                text[Backend::Cuda].contains("PBF16_DEC_W_MXFP8 1"),
+            )),
             _ => None,
         })
 }
@@ -122,26 +127,33 @@ fn picked_bf16_selection() {
         bandwidth: 1792e9,
         ..Platform::host(Limits::assumed())
     };
-    for (fused, want) in [
-        (false, "cuda_picked_bf16_dec"),
-        (true, "cuda_picked_bf16_gu"),
-    ] {
-        let g = build_graph(fused, 512, 2048);
-        let dev = dev_for(cuda.clone(), F32_FORM, F32_FORM, &[]);
-        let p = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-        assert_eq!(rule_entry(&p), Some(("cuda_picked_bf16", want)));
+    let mxfp8 = named("mxfp8").unwrap();
+    for (w_form, is_mx, bad_k) in [(BF16_FORM, false, 12u64), (mxfp8, true, 24u64)] {
+        for (fused, want) in [
+            (false, "cuda_picked_bf16_dec"),
+            (true, "cuda_picked_bf16_gu"),
+        ] {
+            let g = build_graph(fused, 512, 2048);
+            let dev = dev_for(cuda.clone(), w_form, F32_FORM, F32_FORM, &[]);
+            let p = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+            assert_eq!(rule_entry(&p), Some(("cuda_picked_bf16", want, is_mx)));
+        }
+        let g_mix = build_mix_graph(2048, 512);
+        let dev = dev_for(cuda.clone(), w_form, F32_FORM, F32_FORM, &[]);
+        let p = lower(&g_mix, 0, &[(Rows, 1)], &dev).unwrap();
+        assert_eq!(
+            rule_entry(&p),
+            Some(("cuda_picked_bf16", "cuda_picked_bf16_mix", is_mx))
+        );
+        let unaligned = build_graph(false, 64, bad_k);
+        let dev = dev_for(cuda.clone(), w_form, F32_FORM, F32_FORM, &[]);
+        let res = lower(&unaligned, 0, &[(Rows, 1)], &dev);
+        if is_mx {
+            assert!(res.is_err());
+        } else {
+            assert_eq!(rule_entry(&res.unwrap()), None);
+        }
     }
-    let g_mix = build_mix_graph(2048, 512);
-    let dev = dev_for(cuda.clone(), F32_FORM, F32_FORM, &[]);
-    let p = lower(&g_mix, 0, &[(Rows, 1)], &dev).unwrap();
-    assert_eq!(
-        rule_entry(&p),
-        Some(("cuda_picked_bf16", "cuda_picked_bf16_mix"))
-    );
-    let unaligned = build_graph(false, 64, 12);
-    let dev = dev_for(cuda, F32_FORM, F32_FORM, &[]);
-    let p = lower(&unaligned, 0, &[(Rows, 1)], &dev).unwrap();
-    assert_eq!(rule_entry(&p), None);
 }
 
 #[test]
@@ -152,9 +164,10 @@ fn picked_bf16_parity() {
     else {
         return;
     };
-    let (n, k, rows) = (133usize, 264usize, 3usize);
+    let mxfp8 = named("mxfp8").unwrap();
+    let (n, rows) = (133usize, 3usize);
     let probe = lower(
-        &build_graph(false, n as u64, k as u64),
+        &build_graph(false, n as u64, 288),
         0,
         &[(Rows, 1)],
         &Device::guess(&settings),
@@ -163,130 +176,137 @@ fn picked_bf16_parity() {
     let plat = open(probe, &settings).unwrap().platform();
 
     let mut rng = Noise(0xBF16_D3C0);
-    let x_f32: Vec<f32> = (0..rows * k).map(|_| rng.draw() * 0.5).collect();
-    let x_bf16_raw = BF16_FORM.pack(&x_f32);
-    let x_bf16_ref = Tensor::f32(vec![rows, k], BF16_FORM.unpack_all(&x_bf16_raw));
-    let x_f32_t = Tensor::f32(vec![rows, k], x_f32);
     let ids = Tensor::u32(vec![rows, TOPK], vec![0, 3, 7, 1, 2, 5, 4, 6, 7, 0, 2, 3]);
-
-    let wg_f32: Vec<f32> = (0..EXPS * n * k).map(|_| rng.draw() * 0.25).collect();
-    let wg_raw = BF16_FORM.pack(&wg_f32);
-    let wg_ref = Tensor::f32(vec![EXPS, n, k], BF16_FORM.unpack_all(&wg_raw));
-    let wu_f32: Vec<f32> = (0..EXPS * n * k).map(|_| rng.draw() * 0.25).collect();
-    let wu_raw = BF16_FORM.pack(&wu_f32);
-    let wu_ref = Tensor::f32(vec![EXPS, n, k], BF16_FORM.unpack_all(&wu_raw));
-
-    for fused in [false, true] {
-        let g = build_graph(fused, n as u64, k as u64);
-        let ref_w = if fused {
-            vec![wg_ref.clone(), wu_ref.clone()]
-        } else {
-            vec![wg_ref.clone()]
-        };
-        let want_entry = if fused {
-            "cuda_picked_bf16_gu"
-        } else {
-            "cuda_picked_bf16_dec"
-        };
-        for act_form in [F32_FORM, BF16_FORM] {
-            let x_in = if act_form.name() == "bf16" {
-                x_bf16_ref.clone()
-            } else {
-                x_f32_t.clone()
-            };
-            let want = run(&g, &ref_w, 0, &[x_in.clone(), ids.clone()]).unwrap();
-            let ins = [x_in, ids.clone()];
-            let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-            for out_form in [F32_FORM, BF16_FORM] {
-                for specs in [
-                    &[][..],
-                    &["cuda_picked_bf16:rn=2", "cuda_picked_bf16:warps=2"][..],
-                ] {
-                    let dev = dev_for(plat.clone(), act_form, out_form, specs);
-                    let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-                    assert_eq!(rule_entry(&plan), Some(("cuda_picked_bf16", want_entry)));
-                    let mut runner = open(plan, &settings).unwrap();
-                    runner
-                        .load_weight(0, &Weight::Packed(BF16_FORM, wg_raw.clone()))
-                        .unwrap();
-                    if fused {
-                        runner
-                            .load_weight(1, &Weight::Packed(BF16_FORM, wu_raw.clone()))
-                            .unwrap();
-                    }
-                    let y = runner.run(&views).unwrap().remove(0);
-                    let tol = if out_form.name() == "bf16" {
-                        2e-2
-                    } else {
-                        1e-4
-                    };
-                    let tag = format!(
-                        "fused={fused} act={} out={} specs={specs:?}",
-                        act_form.name(),
-                        out_form.name()
-                    );
-                    assert_close(y.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
-                }
-            }
-        }
-    }
-
-    // Verify fused down_proj + weighted mix across F32/BF16 activations and outputs.
-    let g_mix = build_mix_graph(n as u64, k as u64);
-    let xm_f32: Vec<f32> = (0..rows * TOPK * k).map(|_| rng.draw() * 0.5).collect();
-    let xm_bf16 = Tensor::f32(
-        vec![rows, TOPK, k],
-        BF16_FORM.unpack_all(&BF16_FORM.pack(&xm_f32)),
-    );
-    let xm_t = Tensor::f32(vec![rows, TOPK, k], xm_f32);
     let gt_f32: Vec<f32> = (0..rows * TOPK).map(|_| rng.draw() * 0.5 + 0.5).collect();
     let gt_bf16 = Tensor::f32(
         vec![rows, TOPK],
         BF16_FORM.unpack_all(&BF16_FORM.pack(&gt_f32)),
     );
     let gt_t = Tensor::f32(vec![rows, TOPK], gt_f32);
-    for act_form in [F32_FORM, BF16_FORM] {
-        let (x_in, g_in) = if act_form.name() == "bf16" {
-            (xm_bf16.clone(), gt_bf16.clone())
-        } else {
-            (xm_t.clone(), gt_t.clone())
-        };
-        let want = run(
-            &g_mix,
-            std::slice::from_ref(&wg_ref),
-            0,
-            &[x_in.clone(), ids.clone(), g_in.clone()],
-        )
-        .unwrap();
-        let ins = [x_in, ids.clone(), g_in];
-        let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-        for out_form in [F32_FORM, BF16_FORM] {
-            for specs in [
-                &[][..],
-                &["cuda_picked_bf16:rn=2", "cuda_picked_bf16:warps=2"][..],
-            ] {
-                let dev = dev_for(plat.clone(), act_form, out_form, specs);
-                let plan = lower(&g_mix, 0, &[(Rows, rows as u64)], &dev).unwrap();
-                assert_eq!(
-                    rule_entry(&plan),
-                    Some(("cuda_picked_bf16", "cuda_picked_bf16_mix"))
-                );
-                let mut runner = open(plan, &settings).unwrap();
-                runner
-                    .load_weight(0, &Weight::Packed(BF16_FORM, wg_raw.clone()))
-                    .unwrap();
-                let y = runner.run(&views).unwrap().remove(0);
-                let tol = if out_form.name() == "bf16" {
-                    4e-2
+
+    for (w_form, is_mx, k) in [(BF16_FORM, false, 264usize), (mxfp8, true, 288usize)] {
+        let x_f32: Vec<f32> = (0..rows * k).map(|_| rng.draw() * 0.5).collect();
+        let x_bf16_ref = Tensor::f32(vec![rows, k], BF16_FORM.unpack_all(&BF16_FORM.pack(&x_f32)));
+        let x_f32_t = Tensor::f32(vec![rows, k], x_f32);
+
+        let wg_f32: Vec<f32> = (0..EXPS * n * k).map(|_| rng.draw() * 0.25).collect();
+        let wg_raw = w_form.pack(&wg_f32);
+        let wg_ref = Tensor::f32(vec![EXPS, n, k], w_form.unpack_all(&wg_raw));
+        let wu_f32: Vec<f32> = (0..EXPS * n * k).map(|_| rng.draw() * 0.25).collect();
+        let wu_raw = w_form.pack(&wu_f32);
+        let wu_ref = Tensor::f32(vec![EXPS, n, k], w_form.unpack_all(&wu_raw));
+
+        for fused in [false, true] {
+            let g = build_graph(fused, n as u64, k as u64);
+            let ref_w = if fused {
+                vec![wg_ref.clone(), wu_ref.clone()]
+            } else {
+                vec![wg_ref.clone()]
+            };
+            let want_entry = if fused {
+                "cuda_picked_bf16_gu"
+            } else {
+                "cuda_picked_bf16_dec"
+            };
+            for act_form in [F32_FORM, BF16_FORM] {
+                let x_in = if act_form.name() == "bf16" {
+                    x_bf16_ref.clone()
                 } else {
-                    2e-4
+                    x_f32_t.clone()
                 };
-                let tag = format!(
-                    "mix act={} out={} specs={specs:?}",
-                    act_form.name(),
-                    out_form.name()
-                );
-                assert_close(y.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
+                let want = run(&g, &ref_w, 0, &[x_in.clone(), ids.clone()]).unwrap();
+                let ins = [x_in, ids.clone()];
+                let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+                for out_form in [F32_FORM, BF16_FORM] {
+                    for specs in [
+                        &[][..],
+                        &["cuda_picked_bf16:rn=2", "cuda_picked_bf16:warps=2"][..],
+                    ] {
+                        let dev = dev_for(plat.clone(), w_form, act_form, out_form, specs);
+                        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+                        assert_eq!(
+                            rule_entry(&plan),
+                            Some(("cuda_picked_bf16", want_entry, is_mx))
+                        );
+                        let mut runner = open(plan, &settings).unwrap();
+                        runner
+                            .load_weight(0, &Weight::Packed(w_form, wg_raw.clone()))
+                            .unwrap();
+                        if fused {
+                            runner
+                                .load_weight(1, &Weight::Packed(w_form, wu_raw.clone()))
+                                .unwrap();
+                        }
+                        let y = runner.run(&views).unwrap().remove(0);
+                        let tol = if out_form.name() == "bf16" {
+                            2e-2
+                        } else {
+                            1e-4
+                        };
+                        let tag = format!(
+                            "w={} fused={fused} act={} out={} specs={specs:?}",
+                            w_form.name(),
+                            act_form.name(),
+                            out_form.name()
+                        );
+                        assert_close(y.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
+                    }
+                }
+            }
+        }
+
+        // Verify fused down_proj + weighted mix across F32/BF16.
+        let g_mix = build_mix_graph(n as u64, k as u64);
+        let xm_f32: Vec<f32> = (0..rows * TOPK * k).map(|_| rng.draw() * 0.5).collect();
+        let xm_bf16 = Tensor::f32(
+            vec![rows, TOPK, k],
+            BF16_FORM.unpack_all(&BF16_FORM.pack(&xm_f32)),
+        );
+        let xm_t = Tensor::f32(vec![rows, TOPK, k], xm_f32);
+        for act_form in [F32_FORM, BF16_FORM] {
+            let (x_in, g_in) = if act_form.name() == "bf16" {
+                (xm_bf16.clone(), gt_bf16.clone())
+            } else {
+                (xm_t.clone(), gt_t.clone())
+            };
+            let want = run(
+                &g_mix,
+                std::slice::from_ref(&wg_ref),
+                0,
+                &[x_in.clone(), ids.clone(), g_in.clone()],
+            )
+            .unwrap();
+            let ins = [x_in, ids.clone(), g_in];
+            let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+            for out_form in [F32_FORM, BF16_FORM] {
+                for specs in [
+                    &[][..],
+                    &["cuda_picked_bf16:rn=2", "cuda_picked_bf16:warps=2"][..],
+                ] {
+                    let dev = dev_for(plat.clone(), w_form, act_form, out_form, specs);
+                    let plan = lower(&g_mix, 0, &[(Rows, rows as u64)], &dev).unwrap();
+                    assert_eq!(
+                        rule_entry(&plan),
+                        Some(("cuda_picked_bf16", "cuda_picked_bf16_mix", is_mx))
+                    );
+                    let mut runner = open(plan, &settings).unwrap();
+                    runner
+                        .load_weight(0, &Weight::Packed(w_form, wg_raw.clone()))
+                        .unwrap();
+                    let y = runner.run(&views).unwrap().remove(0);
+                    let tol = if out_form.name() == "bf16" {
+                        4e-2
+                    } else {
+                        2e-4
+                    };
+                    let tag = format!(
+                        "w={} mix act={} out={} specs={specs:?}",
+                        w_form.name(),
+                        act_form.name(),
+                        out_form.name()
+                    );
+                    assert_close(y.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
+                }
             }
         }
     }
