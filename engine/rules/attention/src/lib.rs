@@ -17,7 +17,7 @@ mod join_rope;
 mod kv_prep;
 pub mod listed;
 mod packed;
-mod qsa;
+pub mod qsa;
 mod slots;
 
 use tessera_lower::form::Load as Stored;
