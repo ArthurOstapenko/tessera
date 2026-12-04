@@ -20,7 +20,7 @@ tessera_lower::knob_table! {
     kernel "cuda_picked_bf16" as PickedBf16Tune;
     max_rows = 48, knob 0..=1024;
     warps = 4, knob 1..=8;
-    rn = 1, knob 1..=4;
+    rn = 2, knob 1..=4;
     min_blocks = 4, knob 1..=8;
 }
 
