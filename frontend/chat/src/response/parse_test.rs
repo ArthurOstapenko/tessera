@@ -354,3 +354,186 @@ fn recovers_unclosed_initial_thinking() {
         ("draft", "preface ")
     );
 }
+
+/// Inkling-2's built-in format.
+fn inkling() -> ResponseParser {
+    let format = include_str!("../../formats/inkling2.json");
+    let cfg = format!(r#"{{"response_template": {format}}}"#);
+    ResponseParser::from_config(&cfg).unwrap().unwrap()
+}
+
+type Reply = (String, Vec<(String, serde_json::Value)>);
+
+/// Content and calls of a reply pushed as `pieces`.
+fn streamed(parser: &ResponseParser, pieces: &[&str]) -> Reply {
+    let mut stream = parser.stream(true, false);
+    let mut events = Vec::new();
+    for piece in pieces {
+        stream.push(piece, &mut events);
+    }
+    stream.finish(&mut events);
+    let mut content = String::new();
+    for event in &events {
+        if let ResponseEvent::Content(text) = event {
+            content.push_str(text);
+        }
+    }
+    (content, collect_calls(&events))
+}
+
+/// Checks `raw` whole, cut once anywhere, and char by char.
+fn check_reply(parser: &ResponseParser, raw: &str, want: &Reply) {
+    assert_eq!(&streamed(parser, &[raw]), want, "{raw}");
+    for (cut, _) in raw.char_indices().skip(1) {
+        let pieces = [&raw[..cut], &raw[cut..]];
+        assert_eq!(&streamed(parser, &pieces), want, "{pieces:?}");
+    }
+    let chars: Vec<String> = raw.chars().map(String::from).collect();
+    let pieces: Vec<&str> = chars.iter().map(String::as_str).collect();
+    assert_eq!(&streamed(parser, &pieces), want, "{raw} by chars");
+}
+
+#[test]
+fn parses_inkling_text_calls() {
+    let parser = inkling();
+    let text = "<|message_model|><|content_text|>";
+    let call = "<|content_invoke_tool_json|>";
+    let ping = r#"{"name":"ping","args":{}}"#;
+    let end = "<|end_message|>";
+    let pinged = |content: &str| (content.to_string(), vec![("ping".to_string(), json!({}))]);
+    let cases = [
+        (
+            format!(r#"{text}ChaFod{call}{{"name":"ChaFod","args":{{"TheFod":"PIZZA"}}}}{end}"#),
+            (
+                "ChaFod".to_string(),
+                vec![("ChaFod".to_string(), json!({"TheFod": "PIZZA"}))],
+            ),
+        ),
+        (
+            format!("{text}A<|message_model|>ping{call}{ping}{end}"),
+            pinged("A"),
+        ),
+        (
+            format!("{text}A<|message_model|>ping\n{call}{ping}{end}"),
+            pinged("A"),
+        ),
+        (
+            format!(r#"{text}go {call}{{"name":"ping","args":{{"x":-1.5e+2}}}}{end}"#),
+            (
+                "go ".to_string(),
+                vec![("ping".to_string(), json!({"x": -150.0}))],
+            ),
+        ),
+        (format!("{text}go {call}{ping}\u{a0}{end}"), pinged("go ")),
+        (
+            format!("{text}go {call}{ping}<|end_mess"),
+            (format!("go {call}{ping}<|end_mess"), Vec::new()),
+        ),
+        (
+            format!("{text}Say {call} or {call}{ping}{end}"),
+            pinged(&format!("Say {call} or ")),
+        ),
+        (format!("{text}go {call}{ping}"), pinged("go ")),
+        (
+            format!("{text}go {call}{ping}{end}{text}done{end}"),
+            pinged("go done"),
+        ),
+        (
+            format!("{text}Say {call} now.{end}"),
+            (format!("Say {call} now."), Vec::new()),
+        ),
+        (
+            format!("<|message_model|><|content_tool_error|>Failed: {call}{ping}{end}"),
+            (format!("Failed: {call}{ping}"), Vec::new()),
+        ),
+    ];
+    for (raw, want) in &cases {
+        check_reply(&parser, raw, want);
+    }
+    // Text after a marker without JSON leaves before the closer.
+    for tail in [
+        " now",
+        "{oops now",
+        r#"{"name":oops now"#,
+        "{\"name\":\"x\n",
+    ] {
+        let mut stream = parser.stream(true, false);
+        let mut events = Vec::new();
+        stream.push(&format!("{text}Say {call}{tail}"), &mut events);
+        let sent: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ResponseEvent::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.concat(), format!("Say {call}{tail}"));
+    }
+    // Thinking blocks and replies without tools keep the marker.
+    let bfcl = format!("{text}A{call}{ping}{end}");
+    let think = bfcl.replace("content_text", "content_thinking");
+    let reply = parser.parse(&think, true, false);
+    assert_eq!(
+        (reply.reasoning, reply.tool_calls.len()),
+        (format!("A{call}{ping}"), 0)
+    );
+    let reply = parser.parse(&bfcl, false, false);
+    assert_eq!(
+        (reply.content, reply.tool_calls.len()),
+        (format!("A{call}{ping}"), 0)
+    );
+}
+
+#[test]
+fn rejects_unfit_text_calls() {
+    let format = include_str!("../../formats/inkling2.json");
+    let wide = r"(?:<\|message_model\|>[^<]*)?<\|content_invoke_tool_json\|>(?:x)?";
+    let edits: [fn(&mut serde_json::Value, &str); 6] = [
+        |f, _| f["content"]["in_text"] = json!(["<|content_text|>"]),
+        |f, _| f["tool_calls"]["close"] = json!("</call>"),
+        |f, _| f["tool_calls"]["open_pattern"] = json!(null),
+        |f, _| f["tool_calls"]["in_text"] = json!([""]),
+        |f, wide| f["tool_calls"]["open_pattern"] = json!(wide),
+        |f, _| {
+            let same = r"(?:<\|content_invoke_tool_json\|>[^<]*)?<\|content_invoke_tool_json\|>";
+            f["tool_calls"]["open_pattern"] = json!(same);
+        },
+    ];
+    for edit in edits {
+        let mut cfg: serde_json::Value = serde_json::from_str(format).unwrap();
+        edit(&mut cfg["fields"], wide);
+        let cfg = json!({"response_template": cfg}).to_string();
+        assert!(ResponseParser::from_config(&cfg).is_err(), "{cfg}");
+    }
+}
+
+#[test]
+fn literal_text_calls() {
+    let transform = json!({"type": "function", "function": {"name": "{content.name}", "arguments": "{content.args}"}});
+    let parser = |text_close: &str, call_open: &str| {
+        let cfg = json!({"response_template": {"fields": {
+            "content": {"open": "<t>", "close": text_close, "content": "text"},
+            "tool_calls": {
+                "open": call_open, "close": text_close, "content": "json",
+                "in_text": ["<t>"], "transform": transform
+            }
+        }}});
+        ResponseParser::from_config(&cfg.to_string())
+            .unwrap()
+            .unwrap()
+    };
+    // Held text stops before a possible closer start.
+    check_reply(
+        &parser("x<c>!", "<c>"),
+        "<t>Ax<c>!B",
+        &("AB".to_string(), Vec::new()),
+    );
+    // After a failed opener, an overlapping later opener still counts.
+    let raw = r#"<t>ababa{"name":"ping","args":{}}</t>"#;
+    let want = ("ab".to_string(), vec![("ping".to_string(), json!({}))]);
+    check_reply(&parser("</t>", "aba"), raw, &want);
+    // At the end, a trailing `}` stays in the JSON.
+    let raw = r#"<t><c>{"name":"ping","args":{}}"#;
+    let want = (String::new(), vec![("ping".to_string(), json!({}))]);
+    check_reply(&parser("}!", "<c>"), raw, &want);
+}

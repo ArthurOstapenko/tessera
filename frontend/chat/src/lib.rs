@@ -34,7 +34,7 @@ impl Chat {
         let response = match (own, template.as_ref()) {
             (None, Some(chat)) => ResponseParser::builtin(chat)?,
             (Some(mut own), Some(chat)) => {
-                own.inherit_thinking_off(chat)?;
+                own.inherit_builtin(chat)?;
                 Some(own)
             }
             (own, None) => own,

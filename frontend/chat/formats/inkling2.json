@@ -25,6 +25,7 @@
       "close": "<|end_message|>",
       "repeats": true,
       "content": "json",
+      "in_text": ["<|content_text|>"],
       "transform": {
         "type": "function",
         "function": {
