@@ -4,6 +4,9 @@ pub mod block;
 mod count;
 mod dialect;
 pub mod form;
+pub mod guards;
+#[cfg(test)]
+mod guards_test;
 pub mod inline;
 mod intrinsic;
 pub mod ir;

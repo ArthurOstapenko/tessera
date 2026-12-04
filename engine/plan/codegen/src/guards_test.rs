@@ -1,5 +1,5 @@
-use super::guards::{bare_bounds, reads};
-use crate::Backend;
+use crate::guards::{bare_bounds, reads};
+use tessera_engine_settings::Backend;
 
 const TEXT: &str = "\
 // A_NOTE is in a comment.
@@ -34,6 +34,7 @@ fn backend_arms_decide_reads() {
         ("A_BOTH", true, true),
         ("A_ALL", true, true),
         ("A_AL", false, false),
+        ("", false, false),
     ];
     for (name, cuda, rocm) in cases {
         assert_eq!(reads(TEXT, Backend::Cuda, name), cuda, "{name} on CUDA");

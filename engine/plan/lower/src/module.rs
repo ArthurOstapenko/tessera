@@ -1,8 +1,5 @@
 //! Kernel bases and their backend files, keyed by path.
 
-mod guards;
-#[cfg(test)]
-mod guards_test;
 mod include;
 #[cfg(test)]
 mod include_test;
@@ -10,14 +7,15 @@ pub mod table;
 #[cfg(test)]
 mod table_test;
 
-pub use guards::bare_bounds;
 pub use table::{Entry, Target};
+pub use tessera_codegen::guards::bare_bounds;
 
 use crate::rule::gather;
 use crate::{Backend, Knobs, Needs, Source, define_prefix, prefixed};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
+use tessera_codegen::guards;
 use tessera_graph::same_text;
 
 /// Lanes in one group of a kernel file's threads.
