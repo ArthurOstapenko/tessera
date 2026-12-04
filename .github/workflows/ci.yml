@@ -34,9 +34,9 @@ jobs:
     # The build jobs skip when nothing did, and when a merge group holds
     # the tree its pull request already passed.
     if: github.event.pull_request.draft != true
-    # An orble runner for this org's branches. A fork's code runs on
-    # a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
+    # The org's build-pool runners for this org's branches (small tier: a git diff).
+    # A fork's code runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","sm"]') || 'ubuntu-slim' }}
     permissions:
       contents: read
       checks: read
@@ -121,9 +121,9 @@ jobs:
     # and stickler lint plus style checks in one pass.
     needs: changes
     if: needs.changes.outputs.reuse != 'true'
-    # An orble runner for this org's branches. A fork's code runs on
-    # a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
+    # The org's build-pool runners for this org's branches (small tier: stickler peaks
+    # at ~1.5 GiB, under 1 CPU). A fork's code runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","sm"]') || 'ubuntu-slim' }}
     permissions:
       contents: read
       actions: write
