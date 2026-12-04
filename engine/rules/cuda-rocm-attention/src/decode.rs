@@ -174,6 +174,7 @@ pub(crate) struct RaggedMeta {
     pub kv_form: &'static dyn Stored,
     pub x_bf16: bool,
     pub y_bf16: bool,
+    pub picks: usize,
 }
 
 impl RaggedMeta {
@@ -188,7 +189,13 @@ impl RaggedMeta {
             .0
             .saturating_add(self.window.1)
             .saturating_add(1);
-        self.keys.most().min(span).max(1)
+        let base = self.keys.most().min(span);
+        let capped = if self.picks > 0 {
+            base.min(self.picks)
+        } else {
+            base
+        };
+        capped.max(1)
     }
 
     pub(crate) fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
@@ -204,7 +211,13 @@ impl RaggedMeta {
             1 | 2 => form.name() == self.kv_form.name(),
             3 | 4 => form.name() == "u32",
             5 => self.sink_mode == 0 || form.name() == F32_FORM.name(),
-            6 => self.rel_win == 0 || form.name() == F32_FORM.name(),
+            6 => {
+                if self.picks > 0 {
+                    form.name() == "u32"
+                } else {
+                    self.rel_win == 0 || form.name() == F32_FORM.name()
+                }
+            }
             7 => match self.rel_mode {
                 1 => form.name() == BF16_FORM.name(),
                 2 => form.name() == F32_FORM.name(),
@@ -260,7 +273,7 @@ fn peel_rel(tree: &Tree, lists: usize, rel_win: usize, rel: T) -> Option<(T, T, 
 
 /// Parses a ragged unpicked `Op::Attend` node (f32 I/O).
 pub(crate) fn parse_ragged(tree: &Tree, at: T) -> Option<Result<(RaggedMeta, [T; 8]), String>> {
-    parse_ragged_io(tree, at, false)
+    parse_ragged_with(tree, at, false, false)
 }
 
 /// Parses a ragged `Op::Attend` node with optional BF16 I/O.
@@ -269,11 +282,20 @@ pub(crate) fn parse_ragged_io(
     at: T,
     allow_bf16: bool,
 ) -> Option<Result<(RaggedMeta, [T; 8]), String>> {
+    parse_ragged_with(tree, at, allow_bf16, false)
+}
+
+fn parse_ragged_with(
+    tree: &Tree,
+    at: T,
+    allow_bf16: bool,
+    allow_picked: bool,
+) -> Option<Result<(RaggedMeta, [T; 8]), String>> {
     let node = tree.node(at);
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
     };
-    if !a.ragged || a.picked {
+    if !a.ragged || (a.picked && (!allow_picked || a.rel_bias)) {
         return None;
     }
     let [q, k, v, slots, positions] = node.args[..5] else {
@@ -331,14 +353,30 @@ pub(crate) fn parse_ragged_io(
         false => 0,
         true => 1 + usize::from(tree.node(sinks).shape.len() > 1),
     };
-    let rel = a.rel_bias_arg().map_or(q, |i| node.args[i]);
-    let rel_win = match a.rel_bias {
-        false => 0,
-        true => *tree.node(rel).shape.last()?,
-    };
-    let (rel_a, rel_b, rel_mode) = match peel_rel(tree, rows_n * heads, rel_win, rel) {
-        Some((ra, rb, mode)) => (ra, rb, mode),
-        None => (rel, rel, 0),
+    let (rel_a, rel_b, rel_win, rel_mode, picks) = if a.picked {
+        let ids = node.args[a.ids_arg()?];
+        let id_node = tree.node(ids);
+        if id_node.form.name() != "u32" {
+            return Some(Err("picked ids require u32".into()));
+        }
+        let &[id_rows, picks] = &id_node.shape[..] else {
+            return None;
+        };
+        if id_rows != rows_n || picks == 0 {
+            return None;
+        }
+        (ids, ids, 0, 0, picks)
+    } else {
+        let rel = a.rel_bias_arg().map_or(q, |i| node.args[i]);
+        let rel_win = match a.rel_bias {
+            false => 0,
+            true => *tree.node(rel).shape.last()?,
+        };
+        let (ra, rb, rm) = match peel_rel(tree, rows_n * heads, rel_win, rel) {
+            Some((ra, rb, mode)) => (ra, rb, mode),
+            None => (rel, rel, 0),
+        };
+        (ra, rb, rel_win, rm, 0)
     };
     let rows = tree.node(q).extents[0];
     // Slots the rows span: one if the launch names none.
@@ -363,6 +401,7 @@ pub(crate) fn parse_ragged_io(
         kv_form: k_form,
         x_bf16,
         y_bf16,
+        picks,
     };
     Some(Ok((meta, [q, k, v, slots, positions, sinks, rel_a, rel_b])))
 }
@@ -471,6 +510,7 @@ impl DecodeSpec {
         self.0.m.kv_heads,
         self.0.m.width,
         self.0.m.window,
+        self.0.m.picks,
         self.0.splits,
         self.0.m.kv_form.name(),
         self.0.cuda,
@@ -604,7 +644,8 @@ fn sunk_launches(k: &DecodeSunk, step: &Step) -> Vec<Launch> {
     let s = &k.0;
     let m = &s.m;
     let sink = if s.splits > 1 { 0 } else { m.sink_mode };
-    let args = sunk_args(m, step, Some(s.splits), sink);
+    let mut args = sunk_args(m, step, Some(s.splits), sink);
+    args.push(Arg::count(m.picks));
     let shape = Shape::Grid {
         across: s.row_groups(m.rows.most()) * m.kv_heads * s.splits,
         down: 1,
@@ -680,7 +721,8 @@ fn build_decode_drafts(
 
 fn uses_fast_gqa(m: &RaggedMeta) -> bool {
     let gqa = m.heads / m.kv_heads;
-    m.rel_win == 0
+    m.picks == 0
+        && m.rel_win == 0
         && m.sink_mode <= 1
         && m.width == 128
         && gqa >= 4
@@ -688,20 +730,24 @@ fn uses_fast_gqa(m: &RaggedMeta) -> bool {
 }
 
 fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>, String>> {
-    let (m, reads) = match parse_ragged(tree, at)? {
+    let (m, reads) = match parse_ragged_with(tree, at, false, true)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };
     let rows_n = m.rows.most();
-    let max_rows = decode_row_cap(tree, &m, cuda, false);
+    let max_rows = if m.picks > 0 {
+        MAX_ROWS
+    } else {
+        decode_row_cap(tree, &m, cuda, false)
+    };
     if rows_n == 0 || rows_n >= max_rows {
         return Some(Err(format!("rows {rows_n} outside 1..{max_rows}")));
     }
     if cuda && uses_fast_gqa(&m) {
         return Some(Err("handled by fast_gqa_attend".into()));
     }
-    let grp = grp_entry(&m).filter(|_| !cuda && rows_n > WARPS);
-    let path = match (grp, rows_n > WARPS) {
+    let grp = grp_entry(&m).filter(|_| !cuda && m.picks == 0 && rows_n > WARPS);
+    let path = match (grp, m.picks == 0 && rows_n > WARPS) {
         (Some(_), _) => Path::Grouped,
         (None, true) => Path::Verify,
         (None, false) => Path::Single,

@@ -336,8 +336,14 @@ TESSERA_FN void dec_sunk_body(const DecArgs& a) {
 
     u32 from, to;
     dec_window(a, pos, from, to);
+    const u32* ids = reinterpret_cast<const u32*>(a.rel_a);
     u32 k_start, k_end;
-    dec_split_span(from, to, a.splits, sp, k_start, k_end);
+    if (a.picks > 0u) {
+        u32 stop = dec_pick_stop(ids, row, a.picks, a.keys);
+        dec_split_span(0u, stop, a.splits, sp, k_start, k_end);
+    } else {
+        dec_split_span(from, to, a.splits, sp, k_start, k_end);
+    }
 
     if (k_start >= k_end) {
         dec_empty<D>(a.out, row, kvh, a.heads, gqa, a.splits, sp, tid);
@@ -356,9 +362,12 @@ TESSERA_FN void dec_sunk_body(const DecArgs& a) {
             a.q, a.rel_a, row, kvh, g0, gn, gqa, a.heads, a.rel_mode, lane, qscale,
             qv, acc, rv, m_g, l_g);
 
-        for (u32 t = k_start + warp; t < k_end; t += DEC_WARPS) {
-            dec_step_global<D, KV_FMT, Dim::GC, Dim::NC, Dim::CW>(
-                a, qv, rv, slot, row, pos, t, kvh, g0, gn, gqa, lane, m_g, l_g, acc);
+        for (u32 p = k_start + warp; p < k_end; p += DEC_WARPS) {
+            u32 t = (a.picks > 0u) ? ids[u64(row) * a.picks + p] : p;
+            if (a.picks == 0u || (t >= from && t < to)) {
+                dec_step_global<D, KV_FMT, Dim::GC, Dim::NC, Dim::CW>(
+                    a, qv, rv, slot, row, pos, t, kvh, g0, gn, gqa, lane, m_g, l_g, acc);
+            }
         }
 
         for (u32 g = 0u; g < gn; g++) {
@@ -722,11 +731,11 @@ extern "C" __global__ BOUNDS void NAME(                                         
     const float* rel_a, const u8* rel_b, const u32* page_table, float* out,                  \
     float scale, u32 rows, u32 keys, u32 heads, u32 kv_heads, u32 splits,                    \
     u32 before, u32 after, u32 sink_mode, u32 rel_win, u32 rel_mode,                         \
-    u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask) {                          \
+    u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask, u32 picks) {               \
     DecArgs args{                                                                            \
         q, k_buf, v_buf, slots, positions, sinks, rel_a, rel_b, page_table, out,             \
         scale, rows, keys, heads, kv_heads, splits, before, after, sink_mode,                \
-        rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask};                    \
+        rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask, picks};             \
     BODY<DIM, FMT>(args);                                                                    \
 }
 

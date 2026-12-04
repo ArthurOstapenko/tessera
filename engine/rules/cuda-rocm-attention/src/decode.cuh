@@ -68,6 +68,7 @@ struct DecArgs {
     u32 kept_param;
     u32 page_shift;
     u32 page_mask;
+    u32 picks;
 };
 
 // Writes zero outputs for an empty split.
@@ -104,6 +105,23 @@ TESSERA_FN void dec_split_span(u32 from, u32 to, u32 splits, u32 sp, u32& k_star
 TESSERA_FN void dec_window(const DecArgs& a, u32 pos, u32& from, u32& to) {
     from = (pos > a.before) ? (pos - a.before) : 0u;
     to = (u64(pos) + u64(a.after) < u64(a.keys)) ? (pos + a.after + 1u) : a.keys;
+}
+
+// Valid prefix length in sorted picked key indices.
+TESSERA_FN u32 dec_pick_stop(const u32* ids, u32 row, u32 picks, u32 keys) {
+    u64 base = u64(row) * picks;
+    if (ids[base + (picks - 1u)] < keys) return picks;
+    u32 lo = 0u;
+    u32 hi = picks;
+    for (u32 step = 0u; step < 20u && lo < hi; step++) {
+        u32 mid = (lo + hi) >> 1u;
+        if (ids[base + mid] < keys) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
 }
 
 }  // namespace
