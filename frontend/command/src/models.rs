@@ -63,8 +63,9 @@ pub fn examples(root: &Path) -> Result<Vec<(String, Recipe)>, Stop> {
 /// Markdown: catalog picks, `examples`, then architectures.
 pub fn table(examples: &[(String, Recipe)]) -> String {
     let mut out = String::new();
-    out.push_str("Each recipe pins a supported Hugging Face weight set. ");
-    out.push_str("Run it with `tessera --recipe <recipe>`.\n\n");
+    out.push_str("Run recipes with `tessera --recipe <recipe>`. ");
+    out.push_str("Recipes include a pinned set of huggingface weights ");
+    out.push_str("that are tested and approved by Kindling.\n\n");
     out.push_str("| Recipe | Weights | About |\n| --- | --- | --- |\n");
     if let Ok(catalog) = Catalog::embedded() {
         for family in &catalog.families {
