@@ -597,6 +597,28 @@ fn heads_agree() {
 }
 
 #[test]
+fn unmasked_picks_agree() {
+    for s in runs() {
+        let (g, weights, mut engine) = open_on(29, 2, Steps::Scored, Recipe::default(), &s);
+        let rows = [row(0, 3, 0), row(1, 9, 0)];
+        let got = run_kept(&g, &weights, &mut Store::default(), 0, &feeds(&rows)).unwrap();
+        let logits = got[1].floats().unwrap();
+        let ranked = |k: usize| {
+            let at = |i: &u32| logits[32 * k + *i as usize];
+            let mut ids: Vec<u32> = (0..32).collect();
+            ids.sort_by(|x, y| at(y).total_cmp(&at(x)));
+            ids
+        };
+        let [a, b] = [ranked(0), ranked(1)];
+        // All device picks stay, then one row falls back.
+        for (ban, want) in [([a[1], b[1]], [a[0], b[0]]), ([a[1], b[0]], [a[0], b[1]])] {
+            let sets = ban.map(|id| Allowed::Except(vec![id]));
+            assert_eq!(engine.last_guided(&rows, &sets).unwrap(), want);
+        }
+    }
+}
+
+#[test]
 fn prefix_comes_first() {
     for s in runs() {
         let (g, weights, mut engine) = open(31, 1, &s);

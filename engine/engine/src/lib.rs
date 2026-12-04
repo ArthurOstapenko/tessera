@@ -19,6 +19,9 @@ use tessera_run_device as _;
 mod batch_dfly;
 mod model;
 mod owned;
+mod pick;
+#[cfg(test)]
+mod pick_test;
 mod ple;
 #[cfg(test)]
 mod ple_test;
@@ -602,6 +605,16 @@ impl Engine {
         picks: &[u32],
         wants: Wants,
     ) -> Result<usize, Error> {
+        Ok(self.planned(rows, picks, wants)?.1.steps.len())
+    }
+
+    /// The graph, plan and runner for `rows`, `picks` and `wants`.
+    pub(crate) fn planned(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        wants: Wants,
+    ) -> Result<(&Graph, &Plan, &mut dyn Run), Error> {
         let (mut sizes, [filled, _]) = launch_of(rows, picks, self.slots, self.context);
         let upto = &[Context, Segments];
         let graph = ranks::pick_graph(
@@ -614,7 +627,7 @@ impl Engine {
         let (plan, _) = self
             .plans
             .wanting(graph, self.full, wants, &sizes, upto, &self.device)?;
-        Ok(plan.steps.len())
+        Ok((graph, plan, self.runner.as_mut()))
     }
 
     /// One launch: full logits after each slot's last row.
@@ -965,25 +978,5 @@ impl Engine {
         }
         taken.try_iter().for_each(emit);
         Ok(())
-    }
-
-    /// Picks guided ids from full logits without a mask port.
-    pub(crate) fn pick_unmasked(
-        &mut self,
-        rows: &[Row],
-        picks: &[u32],
-        allowed: &[Allowed],
-    ) -> Result<Vec<u32>, Error> {
-        let vocab = self.vocab.ok_or(Error::Mask)?;
-        let wants = Wants::role(&self.graph, self.full, Role::Logits);
-        let outputs = self.run(rows, picks, Head::Full(None), wants)?;
-        let floats = self.read_floats(outputs[0], picks.len() * vocab)?;
-        let out = floats
-            .chunks_exact(vocab)
-            .zip(allowed)
-            .map(|(row, allow)| sample::argmax(row, Some(allow)))
-            .collect();
-        self.report();
-        Ok(out)
     }
 }
