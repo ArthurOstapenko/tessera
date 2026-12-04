@@ -20,6 +20,8 @@ tessera_lower::knob_table! {
     kernel "cuda_delta_rows";
     dec_max_rows = DEC_MAX_ROWS, knob 0..=16;
     one_row = 1, knob 0..=1;
+    wide_rows = 1, knob 0..=65536;
+    wide_peek_rows = 4, knob 0..=65536;
     wy_min_rows = WY_MIN_ROWS, knob 17..=65536;
 }
 
@@ -41,6 +43,7 @@ kernel_file! {
 enum DeltaMode {
     One128,
     Dec128,
+    Wide128,
     Chunk128,
     Chunk64,
     Wy128,
@@ -51,6 +54,7 @@ impl DeltaMode {
         match self {
             Self::One128 => "cuda_delta_one128",
             Self::Dec128 => "cuda_delta_dec128",
+            Self::Wide128 => "cuda_delta_wide128",
             Self::Chunk128 => "cuda_delta_128",
             Self::Chunk64 => "cuda_delta_64",
             Self::Wy128 => "cuda_delta_wy128",
@@ -66,7 +70,7 @@ impl DeltaMode {
 
     fn group(self) -> [usize; 2] {
         match self {
-            Self::One128 | Self::Dec128 => [128, 64],
+            Self::One128 | Self::Dec128 | Self::Wide128 => [128, 64],
             Self::Chunk128 | Self::Chunk64 => [128, 32],
             Self::Wy128 => [512, 128],
         }
@@ -74,7 +78,7 @@ impl DeltaMode {
 
     fn needs(self) -> Needs {
         match self {
-            Self::One128 | Self::Dec128 => needs(Backend::Cuda, DEC128_SMEM, 128),
+            Self::One128 | Self::Dec128 | Self::Wide128 => needs(Backend::Cuda, DEC128_SMEM, 128),
             Self::Chunk128 => needs(Backend::Cuda, CHUNK128_SMEM, 128),
             Self::Chunk64 => needs(Backend::Cuda, CHUNK64_SMEM, 128),
             Self::Wy128 => Needs {
@@ -175,9 +179,16 @@ fn propose_f32(
     if dec_max > DEC_MAX_ROWS {
         return None;
     }
+    let (rows, tiled) = (site.rows.most(), site.width.is_multiple_of(16));
+    let slot_rows = match tree.keeping() {
+        Keeping::Stores => tune.wide_rows(),
+        _ => tune.wide_peek_rows(),
+    };
+    let wide_max = site.seqs * slot_rows;
     let mode = match site.key_width {
-        128 if one && site.width.is_multiple_of(16) => DeltaMode::One128,
-        128 if site.rows.most() <= dec_max && site.width.is_multiple_of(16) => DeltaMode::Dec128,
+        128 if one && tiled => DeltaMode::One128,
+        128 if rows <= dec_max && tiled => DeltaMode::Dec128,
+        128 if rows > DEC_MAX_ROWS && rows <= wide_max && tiled => DeltaMode::Wide128,
         128 => DeltaMode::Chunk128,
         64 => DeltaMode::Chunk64,
         _ => return None,

@@ -10,7 +10,7 @@ use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DimExpr, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::{Backend, Compute, Device, Limits, Pick, Settings, Source, lower};
+use tessera_lower::{Backend, Compute, Device, Limits, PEEK, Pick, Settings, Source, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::ragged_delta;
@@ -129,7 +129,7 @@ fn row_entry(g: &Graph, rows: u64, dev: &Device) -> String {
     entry_of(&plan.steps[0].kernel.source()).to_string()
 }
 
-/// Lowering selects dec128, wy128, fallbacks, chunk64, and scoped knobs.
+/// Lowering selects dec128, wide128, wy128, fallbacks, chunk64, and scoped knobs.
 #[test]
 fn cuda_delta_lowering() {
     let sm121 = Device::guess(&Settings::default()).on(cuda_plat("sm_121", "NVIDIA GB10", 99));
@@ -143,6 +143,19 @@ fn cuda_delta_lowering() {
 
     assert_eq!(row_entry(&g128, 128, &dev_bf16), "cuda_delta_wy128");
     assert_eq!(row_entry(&g128, 128, &sm121), "cuda_delta_128");
+
+    // Wide tiles take a row per slot, four when peeking.
+    let g_slots = ragged_delta(32, [4, 2, 128, 128], 256);
+    assert_eq!(row_entry(&g_slots, 32, &sm121), "cuda_delta_wide128");
+    assert_eq!(row_entry(&g_slots, 33, &sm121), "cuda_delta_128");
+    for (rows, entry) in [(128, "cuda_delta_wide128"), (129, "cuda_delta_128")] {
+        let plan = lower(&g_slots, 0, &[(Rows, rows), (PEEK, 1)], &sm121).unwrap();
+        assert_eq!(entry_of(&plan.steps[0].kernel.source()), entry);
+    }
+    let no_wide = tuned(&sm121, &["cuda_delta_rows:wide_rows=0"]);
+    assert_eq!(row_entry(&g_slots, 32, &no_wide), "cuda_delta_128");
+    let low_dec = tuned(&sm121, &["cuda_delta_rows:dec_max_rows=2,rows=1..8"]);
+    assert_eq!(row_entry(&g_slots, 4, &low_dec), "cuda_delta_128");
 
     // Pre-Ampere arch lacks bf16_tile even with large dynamic shared memory.
     let no_bf16 = Device::guess(&Settings::default())
@@ -322,30 +335,42 @@ fn cuda_delta_parity() {
             "cuda_delta_dec128_after_wy",
         );
 
-        // Exact F32 chunk path under Compute::Exact (declines WY).
-        let plan_f32 = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-        assert_eq!(
-            entry_of(&plan_f32.steps[0].kernel.source()),
-            "cuda_delta_128"
-        );
-        let mut r_f32 = open(plan_f32, &settings).unwrap();
-        let got_f32 = r_f32.run(&v_pf).unwrap().remove(0);
-        assert_close(
-            got_f32.floats().unwrap(),
-            want_pf.floats().unwrap(),
-            1e-4,
-            0.999999,
-            "cuda_delta_128",
-        );
-        r_f32.replan(&plan_dec).unwrap();
-        let got_dec_exact = r_f32.run(&v_dec).unwrap().remove(0);
-        assert_close(
-            got_dec_exact.floats().unwrap(),
-            want_dec.floats().unwrap(),
-            1e-4,
-            0.999999,
-            "cuda_delta_dec128_exact",
-        );
+        // Exact F32 chunk and wide paths under Compute::Exact (decline WY).
+        let wide = tuned(&device, &["cuda_delta_rows:wide_rows=64"]);
+        let in_seed = make_inputs([4, 2, 128, 128], vec![2, 3, 2, 3], vec![0, 0, 1, 1], 33);
+        let v_seed: Vec<_> = in_seed.iter().map(|t| t.view()).collect();
+        let in_probe = make_inputs([4, 2, 128, 128], vec![0, 1, 2, 3], vec![300, 300, 9, 9], 55);
+        let v_probe: Vec<_> = in_probe.iter().map(|t| t.view()).collect();
+        let mut exact = Vec::new();
+        for (dev, entry) in [(&device, "cuda_delta_128"), (&wide, "cuda_delta_wide128")] {
+            let plan_f32 = lower(&g, 0, &[(Rows, rows as u64)], dev).unwrap();
+            assert_eq!(entry_of(&plan_f32.steps[0].kernel.source()), entry);
+            // Seed slots 2 and 3, which the prefill leaves alone.
+            let mut r_f32 = open(plan_dec.clone(), &settings).unwrap();
+            r_f32.run(&v_seed).unwrap();
+            r_f32.replan(&plan_f32).unwrap();
+            let got_f32 = r_f32.run(&v_pf).unwrap().remove(0);
+            assert_close(
+                got_f32.floats().unwrap(),
+                want_pf.floats().unwrap(),
+                1e-4,
+                0.999999,
+                entry,
+            );
+            r_f32.replan(&plan_dec).unwrap();
+            let got_dec_exact = r_f32.run(&v_dec).unwrap().remove(0);
+            assert_close(
+                got_dec_exact.floats().unwrap(),
+                want_dec.floats().unwrap(),
+                1e-4,
+                0.999999,
+                "cuda_delta_dec128_exact",
+            );
+            // Seeded slots 2 and 3 catch stray state writes.
+            let probe = r_f32.run(&v_probe).unwrap().remove(0);
+            exact.push([got_f32, got_dec_exact, probe].map(|t| t.bytes().to_vec()));
+        }
+        assert!(exact[0] == exact[1], "wide128 bits differ from chunk128");
 
         // Unnormalized keys (K=Q=4*e0, beta=1, decay=0, V=0) trigger WY guard.
         let un_rows = 64usize;

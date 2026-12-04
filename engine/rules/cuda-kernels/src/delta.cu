@@ -519,6 +519,7 @@ extern "C" __global__ __launch_bounds__(CDL_THREADS, MG) void NAME(CDL_PARAMS) {
 
 CDL_ENTRY(cuda_delta_one128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, true)
 CDL_ENTRY(cuda_delta_dec128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, false)
+CDL_ENTRY(cuda_delta_wide128, CDL_DEC_GROUPS, 128u, 16u, 4u, false, false)
 CDL_ENTRY(cuda_delta_128, CDL_C128_GROUPS, 128u, 8u, 2u, false, false)
 CDL_ENTRY(cuda_delta_64, CDL_C64_GROUPS, 64u, 8u, 2u, false, false)
 
