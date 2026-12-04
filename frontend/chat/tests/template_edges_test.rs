@@ -583,6 +583,7 @@ fn off_effort_jinja() {
         (None, Some("low"), "low", true),
         (None, Some("medium"), "high", true),
         (None, Some("xhigh"), "xhigh", true),
+        (None, Some("max"), "xhigh", true),
         (None, Some("off"), "off", false),
         (None, Some("none"), "off", false),
         (None, Some("minimal"), "off", false),
@@ -602,6 +603,7 @@ fn off_effort_jinja() {
     assert!(chat.check_effort("off").is_ok());
     assert!(chat.check_effort("none").is_ok());
     assert!(chat.check_effort("medium").is_ok());
+    assert!(chat.check_effort("max").is_ok());
     assert!(chat.check_effort("bogus").is_err());
 
     // Strict mutually-exclusive templates also succeed without conflict.
@@ -634,6 +636,12 @@ fn off_effort_jinja() {
         tm.render_with(&msg, true, Some("medium")).unwrap(),
         "medium"
     );
+    // Without "xhigh", "max" means "high". A declared "max" stays.
+    assert_eq!(tm.render_with(&msg, true, Some("max")).unwrap(), "high");
+    let with_max = "{%- if reasoning_effort not in ['off', 'high', 'max'] -%}\
+{{ raise_exception('bad') }}{%- endif -%}{{ reasoning_effort }}";
+    let tx = Template::new(with_max.into()).unwrap();
+    assert_eq!(tx.render_with(&msg, true, Some("max")).unwrap(), "max");
 }
 
 #[test]
