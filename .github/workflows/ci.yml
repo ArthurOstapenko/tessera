@@ -168,11 +168,11 @@ jobs:
     # CPU and CUDA host code. The CUDA driver loads at runtime.
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
-    # The org's build-pool runners for this org's branches. A fork's code
-    # runs on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64"]') || 'ubuntu-latest' }}
+    # The org's build-pool runners for this org's branches (large tier: peaks at
+    # ~3.5 GiB). A fork's code runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","lg"]') || 'ubuntu-latest' }}
     env:
-      # The pod is capped at 4 CPUs and 8 GiB, but nproc shows the host's cores.
+      # The pod gets 4 CPUs (bursting to 6) and 4.5 GiB, but nproc shows the host's cores.
       CARGO_BUILD_JOBS: 4
       NEXTEST_TEST_THREADS: 4
     steps:
@@ -268,15 +268,16 @@ jobs:
     name: features (${{ matrix.features || 'none' }})
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
-    # The org's build-pool runners for this org's branches. A fork's code
-    # runs on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64"]') || 'ubuntu-latest' }}
+    # The org's build-pool runners for this org's branches: the cuda and rocm legs
+    # peak at ~3.5 GiB (large tier), none at ~1.8 GiB. A fork's code runs on a hosted
+    # runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON(matrix.features == '' && '["cpu","x64"]' || '["cpu","x64","lg"]') || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
         features: ['', cuda, rocm]
     env:
-      # The pod is capped at 4 CPUs and 8 GiB, but nproc shows the host's cores.
+      # The pod gets at least 4 CPUs, but nproc shows the host's cores.
       CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@v4
