@@ -279,6 +279,8 @@ fn sampling_defaults_flag() {
     o.model = dir.join("m.gguf");
     std::fs::write(&o.model, b"").unwrap();
     assert_eq!(model_sampling(&o).map(|d| d.top_p), Ok(Some(0.5)));
+    std::fs::write(&file, "[]").unwrap();
+    assert!(model_sampling(&o).is_err(), "recipe hides an array root");
     assert!(o.switch("--stage-weights") && o.stage_weights);
     for (arg, want) in [
         ("direct", tessera_engine::Reads::Direct),

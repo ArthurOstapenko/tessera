@@ -657,6 +657,9 @@ pub(crate) fn model_sampling(o: &Options) -> Result<SamplingDefaults, String> {
         false => o.model.join(FILE),
     };
     let at = |e: String| format!("--sampling-defaults model: {}: {e}", path.display());
+    // An existing file must hold a JSON object.
+    let own = std::fs::read_to_string(&path).unwrap_or_else(|_| "{}".into());
+    serde_json::from_str::<serde_json::Map<_, _>>(&own).map_err(|e| at(e.to_string()))?;
     let text = o
         .config
         .merged(FILE, &path)
