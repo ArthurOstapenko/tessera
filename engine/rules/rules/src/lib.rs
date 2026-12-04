@@ -19,6 +19,7 @@ use tessera_rocm_linear as _;
 
 mod hc;
 mod kv_norm_scatter;
+mod picked_bf16;
 mod resid_gate;
 mod resid_gate_norm;
 mod resid_gate_small;
