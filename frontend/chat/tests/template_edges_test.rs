@@ -352,6 +352,37 @@ fn own_template_thinking_off() {
 }
 
 #[test]
+fn inherits_text_calls() {
+    let bfcl = concat!(
+        "<|message_model|><|content_text|>ChaFod<|content_invoke_tool_json|>",
+        r#"{"name":"ChaFod","args":{"TheFod":"PIZZA"}}<|end_message|>"#
+    );
+    let calls = |edit: fn(&mut serde_json::Value)| {
+        let mut cfg: serde_json::Value = serde_json::from_str(INKLING_CONFIG).unwrap();
+        edit(&mut cfg["response_template"]["fields"]);
+        let own = ResponseParser::from_config(&cfg.to_string()).unwrap();
+        let chat = Template::new("{{ '<|content_invoke_tool_json|>' }}".into()).unwrap();
+        let chat = Chat::with_parser(Some(chat), own).unwrap();
+        chat.response
+            .unwrap()
+            .parse(bfcl, true, false)
+            .tool_calls
+            .len()
+    };
+    let own = ResponseParser::from_config(INKLING_CONFIG)
+        .unwrap()
+        .unwrap();
+    assert_eq!(own.parse(bfcl, true, false).tool_calls.len(), 0);
+    assert_eq!(calls(|_| {}), 1);
+    assert_eq!(calls(|f| f["tool_calls"]["in_text"] = json!([])), 0);
+    let lookahead = |f: &mut serde_json::Value| {
+        f["content"]["close"] = json!(null);
+        f["content"]["close_pattern"] = json!(r"<\|end_message\|>|(?=<next>)");
+    };
+    assert_eq!(calls(lookahead), 0);
+}
+
+#[test]
 fn effort_precedence() {
     let cases = [
         ((None, None, None), (None, None)),
