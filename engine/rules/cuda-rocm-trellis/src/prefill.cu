@@ -621,6 +621,12 @@ static __device__ __forceinline__ bool ptr_prep_tile(
     prim::block_sync();
     return true;
 }
+// Scales and rotates with the contraction of grouped `stage_row`.
+static __device__ __forceinline__ void ptr_rot(float v[4], const float* s) {
+    v[0] *= s[0]; v[1] = __fmul_rn(v[1], s[1]); v[2] = __fmul_rn(v[2], s[2]); v[3] *= s[3];
+    trellis::wht128(v, trellis::INV_SQRT128);
+}
+
 template <bool DUAL>
 static __device__ __forceinline__ void ptr_prep_body(
     const trellis::x_t* x, const u32* meta, const float* su0, const float* su1, float* out,
@@ -639,10 +645,9 @@ static __device__ __forceinline__ void ptr_prep_body(
     if constexpr (DUAL) trellis::load4(su1 + su_off, sc1);
     u32* base_out = reinterpret_cast<u32*>(out) + (u64(t) * nblk + c0) * (nt * DTR_TILE);
     auto load_rot = [&](u32 rid, float v0[4], float v1[4]) {
-        float xv[4]; trellis::load_x4(x + u64(rid) * k + col, xv);
-        for (u32 i = 0u; i < 4u; i++) v0[i] = (DUAL || turned != 0u) ? (xv[i] * sc0[i]) : xv[i];
-        if (DUAL || turned != 0u) trellis::wht128(v0, trellis::INV_SQRT128);
-        if constexpr (DUAL) { for (u32 i = 0u; i < 4u; i++) v1[i] = xv[i] * sc1[i]; trellis::wht128(v1, trellis::INV_SQRT128); }
+        trellis::load_x4(x + u64(rid) * k + col, v0);
+        if constexpr (DUAL) { for (u32 i = 0u; i < 4u; i++) v1[i] = v0[i]; ptr_rot(v1, sc1); }
+        if (DUAL || turned != 0u) ptr_rot(v0, sc0);
     };
 #if DTR_MX8
     u32 active_ti = (nr + 7u) >> 3u, ti_s = tid >> 3u, w = tid & 7u;
@@ -825,8 +830,7 @@ static __device__ __forceinline__ void ptr_pre_body(
                     trellis::load4(&sm.e.out[(ti << 3u) + j][lane << 2u], v);
                     trellis::picked_post(v, sv, n, pt.raw, ex_row, base, post_op, cap,
                                          [&](u64 oe, float ex[4]) { trellis::load_o4(extra + oe, ex); });
-                    v[0] *= su_n[0]; v[1] *= su_n[1]; v[2] *= su_n[2]; v[3] *= su_n[3];
-                    trellis::wht128(v, trellis::INV_SQRT128);
+                    ptr_rot(v, su_n);
                 }
                 dtr_store_frag(sm.e.rot + ti * DTR_TILE, j, lane, lr < pt.nr, v);
             }
