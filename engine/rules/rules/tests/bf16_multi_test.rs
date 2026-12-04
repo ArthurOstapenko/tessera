@@ -43,6 +43,7 @@ fn build_graph(k: u64, specs: &[Spec]) -> Graph {
     }
     let d: Vec<_> = outs.iter().map(|t| t.add(t)).collect();
     match d.as_slice() {
+        [a] => m.finish([(Role::Logits, a)]),
         [a, b] => m.finish([(Role::Logits, a), (Role::Logits, b)]),
         [a, b, c] => m.finish([(Role::Logits, a), (Role::Logits, b), (Role::Logits, c)]),
         [a, b, c, e] => m.finish([
@@ -51,13 +52,14 @@ fn build_graph(k: u64, specs: &[Spec]) -> Graph {
             (Role::Logits, c),
             (Role::Logits, e),
         ]),
-        _ => panic!("expected 2..=4 outputs"),
+        _ => panic!("expected 1..=4 outputs"),
     }
 }
 
 fn lower_multi(
     g: &Graph,
     platform: &Platform,
+    rows: u64,
     act_form: &'static dyn Stored,
     out_form: &'static dyn Stored,
     specs: &[&str],
@@ -75,7 +77,7 @@ fn lower_multi(
         .on(platform.clone())
         .with(&recipe)
         .pinned(pins);
-    lower(g, 0, &[(Rows, 1)], &dev).unwrap()
+    lower(g, 0, &[(Rows, rows)], &dev).unwrap()
 }
 
 fn multi_entry(plan: &tessera_lower::Plan) -> Option<&'static str> {
@@ -95,20 +97,24 @@ fn bf16_multi_selection() {
         bandwidth: 1792e9,
         ..Platform::host(Limits::assumed())
     };
-    let cases: &[(u64, &[Spec], &'static dyn Stored, &str)] = &[
+    type SelCase<'a> = (u64, u64, &'a [Spec], &'static dyn Stored, &'a str);
+    let cases: &[SelCase<'_>] = &[
         (
+            1,
             8192,
             &[(4, Epi::Sig(0.25, 2.0)), (256, Epi::Silu(0.25))],
             F32_FORM,
             "bm_narrow_f32",
         ),
         (
+            1,
             2048,
             &[(2048, Epi::Plain), (2048, Epi::Plain), (4096, Epi::Plain)],
             F32_FORM,
             "bm_wide_f32",
         ),
         (
+            1,
             2048,
             &[
                 (512, Epi::Plain),
@@ -119,10 +125,27 @@ fn bf16_multi_selection() {
             BF16_FORM,
             "bm_wide_bf16",
         ),
+        (2, 2048, &[(512, Epi::Plain)], F32_FORM, "bm_narrow_f32"),
+        (2, 512, &[(2048, Epi::Plain)], F32_FORM, "bm_wide_f32"),
+        (4, 2048, &[(640, Epi::Plain)], F32_FORM, "bm_wide_f32"),
+        (
+            4,
+            2048,
+            &[(2048, Epi::Plain), (2048, Epi::Plain), (4096, Epi::Plain)],
+            F32_FORM,
+            "bm_wide_f32",
+        ),
+        (
+            4,
+            8192,
+            &[(4, Epi::Sig(0.25, 2.0)), (256, Epi::Silu(0.25))],
+            F32_FORM,
+            "bm_narrow_f32",
+        ),
     ];
-    for &(k, specs, act, want) in cases {
+    for &(rows, k, specs, act, want) in cases {
         let g = build_graph(k, specs);
-        let p = lower_multi(&g, &cuda, act, F32_FORM, &[]);
+        let p = lower_multi(&g, &cuda, rows, act, F32_FORM, &[]);
         let got: Vec<_> = p
             .steps
             .iter()
@@ -131,7 +154,7 @@ fn bf16_multi_selection() {
         assert_eq!(
             multi_entry(&p),
             Some(want),
-            "k={k} outs={} steps={got:?}",
+            "rows={rows} k={k} outs={} steps={got:?}",
             specs.len()
         );
     }
@@ -154,23 +177,27 @@ fn bf16_multi_parity() {
     .unwrap();
     let plat = open(probe, &settings).unwrap().platform();
 
-    let cases: &[(u64, &[Spec], &[&str])] = &[
+    let cases: &[(u64, u64, &[Spec], &[&str])] = &[
         (
+            1,
             1024,
             &[(4, Epi::Sig(0.25, 2.0)), (256, Epi::Silu(0.25))],
             &[],
         ),
         (
+            1,
             1024,
             &[(1, Epi::Sig(1.0, 1.0)), (256, Epi::Plain)],
             &["cuda_bf16_multi:narrow_warps=2"],
         ),
         (
+            1,
             512,
             &[(320, Epi::Plain), (256, Epi::Plain), (512, Epi::Plain)],
             &[],
         ),
         (
+            1,
             256,
             &[
                 (257, Epi::Plain),
@@ -180,16 +207,24 @@ fn bf16_multi_parity() {
             ],
             &["cuda_bf16_multi:warps=4"],
         ),
+        (
+            4,
+            1024,
+            &[(4, Epi::Sig(0.25, 2.0)), (256, Epi::Silu(0.25))],
+            &[],
+        ),
+        (4, 512, &[(640, Epi::Plain)], &[]),
+        (2, 512, &[(320, Epi::Plain), (256, Epi::Silu(1.0))], &[]),
     ];
     let mut rng = Noise(0xBF16_4001);
-    for &(k, specs, knobs) in cases {
+    for &(rows, k, specs, knobs) in cases {
         let g = build_graph(k, specs);
-        let x_f32: Vec<f32> = (0..k as usize).map(|_| rng.draw() * 0.5).collect();
+        let x_f32: Vec<f32> = (0..(rows * k) as usize).map(|_| rng.draw() * 0.5).collect();
         let x_bf16 = Tensor::f32(
-            vec![1, k as usize],
+            vec![rows as usize, k as usize],
             BF16_FORM.unpack_all(&BF16_FORM.pack(&x_f32)),
         );
-        let x_f32_t = Tensor::f32(vec![1, k as usize], x_f32);
+        let x_f32_t = Tensor::f32(vec![rows as usize, k as usize], x_f32);
         let mut raw_w = Vec::with_capacity(specs.len());
         let mut ref_w = Vec::with_capacity(specs.len());
         for &(n, _) in specs {
@@ -210,10 +245,10 @@ fn bf16_multi_parity() {
             let want = run(&g, &ref_w, 0, std::slice::from_ref(&x_in)).unwrap();
             let views = [x_in.view()];
             for out_form in [F32_FORM, BF16_FORM] {
-                let plan = lower_multi(&g, &plat, act_form, out_form, knobs);
+                let plan = lower_multi(&g, &plat, rows, act_form, out_form, knobs);
                 assert!(
                     multi_entry(&plan).is_some(),
-                    "expected cuda_bf16_multi for k={k} outs={}",
+                    "expected cuda_bf16_multi for rows={rows} k={k} outs={}",
                     specs.len()
                 );
                 let mut rt = open(plan, &settings).unwrap();

@@ -16,6 +16,9 @@ using namespace tessera;
 #ifndef BM_BLK
 #define BM_BLK 2
 #endif
+#ifndef BM_ROWS
+#define BM_ROWS 1u
+#endif
 
 constexpr u32 BM_NARROW_STEP = BM_NARROW_WARPS << 8u;
 
@@ -43,7 +46,7 @@ TESSERA_FN float bm_dot4(float acc, u32 h0, u32 h1, float4 xv) {
 }
 
 template <bool X_BF16>
-TESSERA_FN float4 bm_load_x4(const void* xp, u32 off) {
+TESSERA_FN float4 bm_load_x4(const void* xp, u64 off) {
     if constexpr (X_BF16) {
         uint2 u = __ldg(reinterpret_cast<const uint2*>(static_cast<const u16*>(xp) + off));
         return make_float4(
@@ -82,11 +85,11 @@ TESSERA_FN float bm_act(float s, u32 mode, float a, float b) {
     return s;
 }
 
-TESSERA_FN void bm_store(void* yp, u32 row, float v, bool y_bf16) {
+TESSERA_FN void bm_store(void* yp, u64 idx, float v, bool y_bf16) {
     if (y_bf16) {
-        static_cast<u16*>(yp)[row] = mma::f32_to_bf16(v);
+        static_cast<u16*>(yp)[idx] = mma::f32_to_bf16(v);
     } else {
-        static_cast<float*>(yp)[row] = v;
+        static_cast<float*>(yp)[idx] = v;
     }
 }
 
@@ -94,6 +97,7 @@ struct BmSlot {
     const u16* w;
     void* y;
     u32 local;
+    u32 n;
     u32 mode;
     float a;
     float b;
@@ -101,44 +105,93 @@ struct BmSlot {
 };
 
 template <bool X_BF16>
+TESSERA_FN void bm_accum_rows(float (&acc)[BM_ROWS], const void* xp, uint4 h, u32 i, u32 k) {
+#pragma unroll
+    for (u32 r = 0u; r < BM_ROWS; r++) {
+        u64 xoff = u64(r) * u64(k) + i;
+        acc[r] = bm_dot4(acc[r], h.x, h.y, bm_load_x4<X_BF16>(xp, xoff));
+        acc[r] = bm_dot4(acc[r], h.z, h.w, bm_load_x4<X_BF16>(xp, xoff + 4u));
+    }
+}
+
+template <bool X_BF16>
 TESSERA_FN void bm_run_wide(const void* xp, BmSlot s, u32 k) {
     u32 lane = threadIdx.x & 31u;
     const u16* wr = s.w + u64(s.local) * u64(k);
-    float acc = 0.0f;
-    u32 i = lane << 3u;
-    for (; i + 256u < k; i += 512u) {
-        acc = bm_dot8_pair<X_BF16>(acc, xp, wr, i, i + 256u);
-    }
-    if (i < k) {
-        acc = bm_dot8_step<X_BF16>(acc, xp, wr, i);
-    }
-    float v = bm_warp_sum(acc);
-    if (lane == 0u) {
-        bm_store(s.y, s.local, bm_act(v, s.mode, s.a, s.b), s.y_bf16);
+    if constexpr (BM_ROWS == 1u) {
+        float acc = 0.0f;
+        u32 i = lane << 3u;
+        for (; i + 256u < k; i += 512u) {
+            acc = bm_dot8_pair<X_BF16>(acc, xp, wr, i, i + 256u);
+        }
+        if (i < k) {
+            acc = bm_dot8_step<X_BF16>(acc, xp, wr, i);
+        }
+        float v = bm_warp_sum(acc);
+        if (lane == 0u) {
+            bm_store(s.y, s.local, bm_act(v, s.mode, s.a, s.b), s.y_bf16);
+        }
+    } else {
+        float acc[BM_ROWS];
+#pragma unroll
+        for (u32 r = 0u; r < BM_ROWS; r++) acc[r] = 0.0f;
+        for (u32 i = lane << 3u; i < k; i += 256u) {
+            bm_accum_rows<X_BF16>(acc, xp, bm_ld_nc4(wr + i), i, k);
+        }
+#pragma unroll
+        for (u32 r = 0u; r < BM_ROWS; r++) {
+            float v = bm_warp_sum(acc[r]);
+            if (lane == 0u) {
+                bm_store(s.y, u64(r) * u64(s.n) + s.local, bm_act(v, s.mode, s.a, s.b), s.y_bf16);
+            }
+        }
     }
 }
 
 template <bool X_BF16>
 TESSERA_FN void bm_run_narrow(const void* xp, BmSlot s, u32 k) {
-    __shared__ float part[BM_NARROW_WARPS];
+    __shared__ float part[BM_NARROW_WARPS * BM_ROWS];
     u32 tid = threadIdx.x;
     const u16* wr = s.w + u64(s.local) * u64(k);
-    float acc = 0.0f;
-    u32 i = tid << 3u;
-    for (; i + BM_NARROW_STEP < k; i += BM_NARROW_STEP << 1u) {
-        acc = bm_dot8_pair<X_BF16>(acc, xp, wr, i, i + BM_NARROW_STEP);
-    }
-    if (i < k) {
-        acc = bm_dot8_step<X_BF16>(acc, xp, wr, i);
-    }
-    float ws = bm_warp_sum(acc);
-    if ((tid & 31u) == 0u) part[tid >> 5u] = ws;
-    prim::block_sync();
-    if (tid == 0u) {
-        float v = 0.0f;
+    if constexpr (BM_ROWS == 1u) {
+        float acc = 0.0f;
+        u32 i = tid << 3u;
+        for (; i + BM_NARROW_STEP < k; i += BM_NARROW_STEP << 1u) {
+            acc = bm_dot8_pair<X_BF16>(acc, xp, wr, i, i + BM_NARROW_STEP);
+        }
+        if (i < k) {
+            acc = bm_dot8_step<X_BF16>(acc, xp, wr, i);
+        }
+        float ws = bm_warp_sum(acc);
+        if ((tid & 31u) == 0u) part[tid >> 5u] = ws;
+        prim::block_sync();
+        if (tid == 0u) {
+            float v = 0.0f;
 #pragma unroll
-        for (u32 wi = 0u; wi < BM_NARROW_WARPS; wi++) v += part[wi];
-        bm_store(s.y, s.local, bm_act(v, s.mode, s.a, s.b), s.y_bf16);
+            for (u32 wi = 0u; wi < BM_NARROW_WARPS; wi++) v += part[wi];
+            bm_store(s.y, s.local, bm_act(v, s.mode, s.a, s.b), s.y_bf16);
+        }
+    } else {
+        float acc[BM_ROWS];
+#pragma unroll
+        for (u32 r = 0u; r < BM_ROWS; r++) acc[r] = 0.0f;
+        for (u32 i = tid << 3u; i < k; i += BM_NARROW_STEP) {
+            bm_accum_rows<X_BF16>(acc, xp, bm_ld_nc4(wr + i), i, k);
+        }
+        u32 warp = tid >> 5u;
+        u32 lane = tid & 31u;
+#pragma unroll
+        for (u32 r = 0u; r < BM_ROWS; r++) {
+            float ws = bm_warp_sum(acc[r]);
+            if (lane == 0u) part[warp * BM_ROWS + r] = ws;
+        }
+        prim::block_sync();
+        if (tid < BM_ROWS) {
+            float v = 0.0f;
+#pragma unroll
+            for (u32 wi = 0u; wi < BM_NARROW_WARPS; wi++) v += part[wi * BM_ROWS + tid];
+            bm_store(s.y, u64(tid) * u64(s.n) + s.local, bm_act(v, s.mode, s.a, s.b), s.y_bf16);
+        }
     }
 }
 
@@ -156,13 +209,13 @@ TESSERA_FN void bm_dispatch(
     u32 row = NARROW ? blockIdx.x : (blockIdx.x * BM_WARPS + (threadIdx.x >> 5u));
     BmSlot s;
     if (row < n0) {
-        s = {w0, y0, row, m0, a0, b0, (y_mask & 1u) != 0u};
+        s = {w0, y0, row, n0, m0, a0, b0, (y_mask & 1u) != 0u};
     } else if ((row -= n0) < n1) {
-        s = {w1, y1, row, m1, a1, b1, (y_mask & 2u) != 0u};
+        s = {w1, y1, row, n1, m1, a1, b1, (y_mask & 2u) != 0u};
     } else if ((row -= n1) < n2) {
-        s = {w2, y2, row, m2, a2, b2, (y_mask & 4u) != 0u};
+        s = {w2, y2, row, n2, m2, a2, b2, (y_mask & 4u) != 0u};
     } else if ((row -= n2) < n3) {
-        s = {w3, y3, row, m3, a3, b3, (y_mask & 8u) != 0u};
+        s = {w3, y3, row, n3, m3, a3, b3, (y_mask & 8u) != 0u};
     } else {
         return;
     }

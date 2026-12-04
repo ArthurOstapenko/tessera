@@ -12,6 +12,7 @@ use tessera_lower::{
 
 const SRC: &str = include_str!("multi.cu");
 const MAX_OUTS: usize = 4;
+const MAX_ROWS: usize = 8;
 
 tessera_device::device_module!(
     cuda_text,
@@ -31,8 +32,8 @@ tessera_lower::knob_table! {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = if self.narrow { "cuda_bf16_multi_narrow" } else { "cuda_bf16_multi" },
-    sizes = [1, self.total_n(), self.k],
-    work = self.total_n() * self.k,
+    sizes = [self.rows, self.total_n(), self.k],
+    work = self.rows * self.total_n() * self.k,
     guess = GUESS * 0.15,
     order = Order::PerConfig,
     needs = multi_needs(self),
@@ -44,6 +45,7 @@ tessera_lower::knob_table! {
     shape = multi_shape(self),
     load = multi_load,
     load_key = load_key((
+        self.rows,
         self.count,
         self.ns,
         self.k,
@@ -55,6 +57,7 @@ tessera_lower::knob_table! {
     )),
 )]
 struct Bf16Multi {
+    rows: usize,
     count: u8,
     ns: [usize; MAX_OUTS],
     modes: [u32; MAX_OUTS],
@@ -89,7 +92,7 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
 }
 
 fn multi_needs(k: &Bf16Multi) -> Needs {
-    let smem = if k.narrow { k.warps * 4 } else { 0 };
+    let smem = if k.narrow { k.warps * k.rows * 4 } else { 0 };
     needs(Backend::Cuda, smem, k.warps * 32)
 }
 
@@ -127,7 +130,14 @@ fn multi_source(k: &Bf16Multi) -> Source {
     } else {
         ("BM_WARPS", k.warps)
     };
-    cuda_source_with(entry, [w_def, ("BM_BLK", k.min_blocks)])
+    if k.rows == 1 {
+        cuda_source_with(entry, [w_def, ("BM_BLK", k.min_blocks)])
+    } else {
+        cuda_source_with(
+            entry,
+            [w_def, ("BM_BLK", k.min_blocks), ("BM_ROWS", k.rows)],
+        )
+    }
 }
 
 fn multi_shape(k: &Bf16Multi) -> Shape {
@@ -180,26 +190,27 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
     };
     let x_w = if k.x_bf16 { 2 } else { 4 };
     let mut reads = Vec::with_capacity(1 + c);
-    reads.push((k.k * x_w) as f64);
+    reads.push((k.rows * k.k * x_w) as f64);
     let mut written = 0.0;
     for i in 0..c {
         reads.push((2 * k.ns[i] * k.k) as f64);
         let y_w = if k.y_bf16(i) { 2 } else { 4 };
-        written += (k.ns[i] * y_w) as f64;
+        written += (k.rows * k.ns[i] * y_w) as f64;
     }
     let trips = if k.narrow {
         k.k.div_ceil(k.warps * 256) as f64
     } else {
         k.k.div_ceil(256) as f64
     };
+    let r = k.rows as f64;
     Some(Load {
         threads: groups * threads,
         group: threads,
         trips,
         trip: Ops {
-            float: 8.0,
-            int: 8.0,
-            loads: 3.0,
+            float: 4.0 * r,
+            int: 4.0 + r,
+            loads: 2.0 + 0.25 * r,
             width: 16.0,
             fresh: 1.0,
             ..Ops::default()
@@ -207,7 +218,11 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
         reads,
         written,
         flight: 512.0,
-        group_bytes: if k.narrow { (k.warps * 4) as f64 } else { 0.0 },
+        group_bytes: if k.narrow {
+            (k.warps * k.rows * 4) as f64
+        } else {
+            0.0
+        },
     })
 }
 
@@ -216,6 +231,7 @@ struct Site {
     mat: T,
     x: T,
     w: T,
+    rows: usize,
     n: usize,
     k: usize,
     x_bf16: bool,
@@ -229,11 +245,9 @@ fn sole_reader(tree: &Tree, t: T) -> Option<T> {
     if tree.root(t) || tree.outputs.iter().any(|(o, _)| *o == t) {
         return None;
     }
-    let mut it = ((t.0 + 1)..tree.len() as u32)
+    ((t.0 + 1)..tree.len() as u32)
         .map(T)
-        .filter(|&u| tree.node(u).args.contains(&t));
-    let first = it.next()?;
-    it.next().is_none().then_some(first)
+        .find(|&u| tree.node(u).args.contains(&t))
 }
 
 fn feeds_epilogue(tree: &Tree, t: T) -> bool {
@@ -275,7 +289,15 @@ fn match_site(tree: &Tree, at: T, want_x: Option<T>) -> Option<Site> {
     let [n, k] = tree.node(w).shape[..] else {
         return None;
     };
-    if n == 0 || k == 0 || !k.is_multiple_of(8) || tree.elements(x) != k || tree.elements(at) != n {
+    let rows = tree.elements(x).checked_div(k)?;
+    if n == 0
+        || k == 0
+        || !k.is_multiple_of(8)
+        || rows == 0
+        || rows > MAX_ROWS
+        || tree.elements(x) != rows * k
+        || tree.elements(at) != rows * n
+    {
         return None;
     }
     if feeds_epilogue(tree, at) {
@@ -294,6 +316,7 @@ fn match_site(tree: &Tree, at: T, want_x: Option<T>) -> Option<Site> {
         mat,
         x,
         w,
+        rows,
         n,
         k,
         x_bf16,
@@ -309,15 +332,18 @@ fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
     let want_c = tree.compute_at(first.mat);
     let mut group = Vec::with_capacity(MAX_OUTS);
     let x_id = first.x;
+    let rows = first.rows;
     let k = first.k;
     let x_bf16 = first.x_bf16;
     group.push(first);
-    for i in ((x_id.0 + 1)..at.0).rev() {
+    let floor = (x_id.0 + 1).max(at.0.saturating_sub(256));
+    for i in (floor..at.0).rev() {
         let t = T(i);
         let Some(s) = match_site(tree, t, Some(x_id)) else {
             continue;
         };
-        if s.k != k
+        if s.rows != rows
+            || s.k != k
             || s.x_bf16 != x_bf16
             || tree.compute_at(s.mat) != want_c
             || tree.outputs.iter().any(|(o, _)| *o == t)
@@ -332,20 +358,22 @@ fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
             break;
         }
     }
-    (group.len() >= 2).then_some(group)
+    let min_outs = if rows == 1 { 2 } else { 1 };
+    (group.len() >= min_outs).then_some(group)
 }
 
 fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let group = find_group(tree, at)?;
     let total_n: usize = group.iter().map(|s| s.n).sum();
+    let rows = group[0].rows;
     let k = group[0].k;
     let target = Target {
-        rows: 1,
+        rows: rows as u64,
         chip: &tree.chip,
     };
     let tune = MultiTune::at(&tree.knobs, target);
     let narrow = total_n <= tune.narrow_max_n() && k >= tune.narrow_min_k();
-    if !narrow && !k.is_multiple_of(256) {
+    if rows == 1 && !narrow && !k.is_multiple_of(256) {
         return None;
     }
     let (mut ns, mut modes, mut a, mut b) = (
@@ -368,6 +396,7 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         reads.push(Read::Node(s.w));
     }
     let kernel = Bf16Multi {
+        rows,
         count: group.len() as u8,
         ns,
         modes,
@@ -384,9 +413,9 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         },
         min_blocks: tune.min_blocks(),
     };
-    let mut draft = Draft::new(kernel, reads, ns[0]);
+    let mut draft = Draft::new(kernel, reads, rows * ns[0]);
     for s in &group[1..] {
-        draft = draft.also(s.out, s.n);
+        draft = draft.also(s.out, rows * s.n);
     }
     Some(vec![draft])
 }
