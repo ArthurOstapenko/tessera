@@ -44,7 +44,7 @@ tessera_lower::knob_table! {
     kernel "picked_trellis_relu2_decode" as DecodeRelu2Tune;
     max_rows = 72, knob 1..=256;
     group_min_rows = 2, knob 2..=257;
-    dual_ob_min_rows = 4, knob 1..=257;
+    dual_ob_min_rows = 48, knob 1..=257;
     up_split_k = 0, knob 0..=8;
     dual_up, knob 0..=1, unset;
 }
@@ -70,6 +70,7 @@ fn split_k_choices(
     hidden: usize,
     chunks: usize,
     active_slots: usize,
+    total_rows: usize,
     grouped: bool,
     knob_sk: usize,
 ) -> Vec<usize> {
@@ -80,10 +81,23 @@ fn split_k_choices(
     if knob_sk > 0 {
         return vec![knob_sk.min(blk_per)];
     }
-    if grouped {
-        return vec![1];
-    }
     let active_base = chunks * active_slots;
+    if grouped {
+        if total_rows > 160 || blk_per < 8 {
+            return vec![1];
+        }
+        let sk = if total_rows <= 48 && active_base <= 512 && blk_per >= 12 {
+            3
+        } else if active_base * 2 <= 2560 {
+            2
+        } else {
+            1
+        };
+        return vec![sk.min(blk_per)];
+    }
+    if active_base <= 256 && blk_per >= 12 {
+        return vec![3usize.min(blk_per)];
+    }
     let mut ways = vec![1usize];
     for sk in [2usize, 3, 4, 6, 8] {
         if sk <= blk_per && active_base * sk <= 1024 {
@@ -558,7 +572,14 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let down_flags = base_down_flags | grp_flags;
     let btab_len = max_slots * chunks * btab_words(grouped, bm);
 
-    let sk_ways = split_k_choices(m.up.k, chunks, active_slots, grouped, tune.up_split_k());
+    let sk_ways = split_k_choices(
+        m.up.k,
+        chunks,
+        active_slots,
+        m.total_rows,
+        grouped,
+        tune.up_split_k(),
+    );
     let dual_up = match tune.dual_up() {
         Some(v) => v != 0 && grouped && chunks >= 2,
         None => grouped && chunks >= 2 && (chunks >= 16 || (chunks / 2) * active_slots >= 96),

@@ -337,13 +337,19 @@ fn dec_ergo_shards() {
                 4,
                 rank,
             );
-            for (rows, grouped, want_up, want_dn) in [
-                (1u64, false, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
-                (2, true, "r2_dec_up2_k2_mul1", "r2_dec_dn1_k2_mul1"),
-                (4, true, "r2_dec_up2_k2_mul1", "r2_dec_dn2_k2_mul1"),
-                (8, true, "r2_dec_up2_k2_mul1", "r2_dec_dn2_k2_mul1"),
-                (32, true, "r2_dec_up2_k2_mul1", "r2_dec_dn2_k2_mul1"),
-                (72, true, "r2_dec_up2_k2_mul1", "r2_dec_dn2_k2_mul1"),
+            for (rows, grouped, want_sk, want_up, want_dn) in [
+                (
+                    1u64,
+                    false,
+                    3usize,
+                    "r2_dec_up_k2_mul1",
+                    "r2_dec_dn1_k2_mul1",
+                ),
+                (2, true, 3, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
+                (4, true, 3, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
+                (8, true, 2, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
+                (32, true, 1, "r2_dec_up2_k2_mul1", "r2_dec_dn1_k2_mul1"),
+                (72, true, 1, "r2_dec_up2_k2_mul1", "r2_dec_dn2_k2_mul1"),
             ] {
                 let tag = format!("{pname}/{sname}/r={rows}");
                 let plan = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
@@ -363,11 +369,6 @@ fn dec_ergo_shards() {
                     .iter()
                     .find(|s| s.kernel.name() == "picked_trellis_r2_dec_up")
                     .unwrap();
-                let want_sk = if rows == 1 {
-                    if pname == "gb10" { 3 } else { 8 }
-                } else {
-                    1
-                };
                 assert_eq!(up_step.kernel.sizes()[3], want_sk, "{tag}");
                 if matches!(rows, 2 | 4) {
                     let grp = plan
@@ -449,14 +450,19 @@ fn dec_dual_up() {
         0,
     );
 
-    // Chunks=12 (ffn=1536) enables dual_up when (chunks/2)*active_slots >= 96.
+    // Chunks=12 (ffn=1536) enables dual_up when split_k=1.
     let g12 = build_relu2_graph(DecSpec {
         dims: [64, 8, 2048, 1536],
         signs: [true, true],
         tail: false,
         extra_reader: false,
     });
-    let p12 = lower(&g12, 0, &[(Rows, 4)], &dev).unwrap();
+    let mut dual_dev = dev.clone();
+    dual_dev
+        .knobs
+        .set("picked_trellis_relu2_decode:up_split_k", 1)
+        .unwrap();
+    let p12 = lower(&g12, 0, &[(Rows, 4)], &dual_dev).unwrap();
     assert_eq!(
         names_of(&p12),
         vec![
@@ -497,6 +503,47 @@ fn dec_dual_up() {
         names_of(&lower(&g, 0, &[(Rows, 16)], &ungrp).unwrap()),
         vec!["picked_trellis_r2_dec_up", "picked_trellis_r2_dec_down"]
     );
+}
+
+#[test]
+fn dec_ergo_split_k() {
+    let base = build_relu2_graph(DecSpec::ergo());
+    let ep = drop_all_reduce(
+        shard_mode(&base, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep)
+            .unwrap()
+            .graph,
+    );
+    let plat = gpu_plat("sm_121", "NVIDIA GB10", 48, 273e9, true);
+    let dev = make_dev(
+        &plat,
+        "trellis_k2_mul1",
+        "trellis_k2_mul1",
+        true,
+        Compute::Bf16,
+        4,
+        0,
+    );
+    let cases = [
+        (1u64, 3usize, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
+        (5, 3, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
+        (8, 2, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
+        (20, 2, "r2_dec_up_k2_mul1", "r2_dec_dn1_k2_mul1"),
+        (40, 1, "r2_dec_up2_k2_mul1", "r2_dec_dn1_k2_mul1"),
+        (64, 1, "r2_dec_up2_k2_mul1", "r2_dec_dn2_k2_mul1"),
+    ];
+    for (rows, want_sk, want_up, want_dn) in cases {
+        let p = lower(&ep, 0, &[(Rows, rows)], &dev).unwrap();
+        let tag = format!("gb10/ep-r0/r={rows}");
+        assert_dec_picked(&p, Some(rows > 1), &tag);
+        let up = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "picked_trellis_r2_dec_up")
+            .unwrap();
+        assert_eq!(up.kernel.sizes()[3], want_sk, "{tag}");
+        assert_eq!(entry_of(&p, "picked_trellis_r2_dec_up"), want_up, "{tag}");
+        assert_eq!(entry_of(&p, "picked_trellis_r2_dec_down"), want_dn, "{tag}");
+    }
 }
 
 #[test]

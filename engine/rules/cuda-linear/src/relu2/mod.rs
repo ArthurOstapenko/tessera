@@ -57,7 +57,7 @@ tessera_lower::knob_table! {
     kernel "picked_trellis_relu2_prefill" as PrefillRelu2Tune;
     dual_ob, knob 0..=1, unset;
     bm, knob 64..=128, unset;
-    bm128_rows_per_expert = 96, knob 1..=4096;
+    bm128_rows_per_expert = 64, knob 1..=4096;
     down_swizzle = 0, knob 0..=64;
     pre_cs = 0, knob 0..=1;
     skip_zero, knob 0..=1, unset;

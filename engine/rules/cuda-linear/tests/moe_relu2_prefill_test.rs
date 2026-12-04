@@ -388,7 +388,11 @@ fn r2_ergo_shards() {
                     continue;
                 }
                 assert_pf_selected(&p, &lbl);
-                let bm128 = sname != "tp-r0" && rows >= 1024;
+                let bm128 = if sname == "tp-r0" {
+                    rows >= 2048
+                } else {
+                    rows >= 512
+                };
                 let (want_up, want_dn) = if bm128 {
                     ("r2_pf16_up_k2_mul1", "r2_pf16_dn1_k2_mul1")
                 } else {
