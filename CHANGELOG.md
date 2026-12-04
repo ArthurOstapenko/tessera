@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.5.7](https://github.com/kindlingai/tessera/compare/v0.5.6...v0.5.7) (2026-12-04)
+
+
+### Bug Fixes
+
+* **build:** rebuild crates when include_dir folders gain or lose files ([#1893](https://github.com/kindlingai/tessera/issues/1893)) ([dadece1](https://github.com/kindlingai/tessera/commit/dadece132507afbbf0894c7855b7c4ae0675f6d7))
+* **checkpoint:** wrap standalone exlr8-mtp.safetensors through Quant to split fused 3D experts ([#1892](https://github.com/kindlingai/tessera/issues/1892)) ([373ffd5](https://github.com/kindlingai/tessera/commit/373ffd5a5412206ff0a03acb3e247495215f70d6))
+* **engine:** pick on device only with one token and logits output ([#1874](https://github.com/kindlingai/tessera/issues/1874)) ([22c1e0a](https://github.com/kindlingai/tessera/commit/22c1e0a3bb4c4172e5cd9702335b134e7c88d3a7))
+* **kernels:** keep the argmax peaks_chunk grid within u32 thread ids ([#1877](https://github.com/kindlingai/tessera/issues/1877)) ([4238eff](https://github.com/kindlingai/tessera/commit/4238eff505a0268765be67e1c682d6c741bbf65d))
+* **lower:** refuse partial launch masks on entries past 32 outputs ([#1878](https://github.com/kindlingai/tessera/issues/1878)) ([814991a](https://github.com/kindlingai/tessera/commit/814991ab3d10438bb42f0390788bf8ad5864b48c))
+
+
+### Performance
+
+* **cuda-rocm-attention:** run inner slot passes of flash blocks in parallel ([#1833](https://github.com/kindlingai/tessera/issues/1833)) ([3bd2a9d](https://github.com/kindlingai/tessera/commit/3bd2a9d9069c26b1816e9ff269f2351d13830506))
+* **cuda-trellis:** fuse Exact picked MoE prefill with f16 operands ([#1884](https://github.com/kindlingai/tessera/issues/1884)) ([ac9755c](https://github.com/kindlingai/tessera/commit/ac9755cfb9133bb073f26487cab30366eadb5780))
+* **device-linear:** double-buffer raw MXFP8 weights and dequant directly into MMA registers ([#1894](https://github.com/kindlingai/tessera/issues/1894)) ([ca4c89f](https://github.com/kindlingai/tessera/commit/ca4c89f6b5d832b7fe7d2f34f96ae62681988aac))
+* **rules:** cap cuda_picked_bf16 max_rows to yield batched MoE to grouped TC ([#1885](https://github.com/kindlingai/tessera/issues/1885)) ([bafb561](https://github.com/kindlingai/tessera/commit/bafb561671edec42c42d1e3d418de28769911b50))
+
 ## [0.5.6](https://github.com/kindlingai/tessera/compare/v0.5.5...v0.5.6) (2026-12-04)
 
 
