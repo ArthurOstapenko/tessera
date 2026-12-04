@@ -509,75 +509,100 @@ fn cuda_mxfp8_multi_k2304() {
             ..Limits::assumed()
         })
     };
-    let dev = Device::default().on(cuda).pinned(Pins::all(form));
-    let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-    let step = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
-        .expect("expected fast_mm_mxfp8_multi step");
-    let Source::Fixed { entry, .. } = step.kernel.source() else {
-        panic!("expected fixed source");
+    let mk_pins = |bf16| {
+        let p = Pins::all(form);
+        if bf16 {
+            p.site(Site::Matmul, BF16_FORM).outputs(BF16_FORM)
+        } else {
+            p
+        }
     };
-    assert_eq!(entry, "tessera_mm_mxfp8_r8_m3_sk");
+    for y_bf16 in [false, true] {
+        let dev = Device::default().on(cuda.clone()).pinned(mk_pins(y_bf16));
+        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
+            .unwrap();
+        assert!(matches!(
+            step.kernel.source(),
+            Source::Fixed {
+                entry: "tessera_mm_mxfp8_r8_m3_sk",
+                ..
+            }
+        ));
+        assert!(!plan.steps.iter().any(|s| s.kernel.name() == "narrow"));
+    }
 
     let Some((settings, platform)) = cuda_platform() else {
         return;
     };
+    let wide_case = (
+        32,
+        Some("fast_mm_multi_mx8_wide"),
+        Some("tessera_mm_mxfp8_r64_mx8_k256_m3_sk"),
+    );
     let live_cases: &[(u64, Option<&str>, Option<&str>)] = if platform.arch.starts_with("sm_12") {
-        &[
-            (m, None, None),
-            (
-                32,
-                Some("fast_mm_multi_mx8_wide"),
-                Some("tessera_mm_mxfp8_r64_mx8_k256_m3_sk"),
-            ),
-        ]
+        &[(m, None, None), wide_case]
     } else {
         &[(m, None, None)]
     };
     let mut rng = Noise(0x2304_335B);
     let weights: Vec<Tensor> = (0..3)
         .map(|_| {
-            let raw: Vec<f32> = (0..(n * k) as usize).map(|_| rng.draw() * 0.5).collect();
-            Tensor::f32(vec![n as usize, k as usize], form.roundtrip(&raw))
+            Tensor::f32(
+                vec![n as usize, k as usize],
+                form.roundtrip(
+                    &(0..(n * k) as usize)
+                        .map(|_| rng.draw() * 0.5)
+                        .collect::<Vec<_>>(),
+                ),
+            )
         })
         .collect();
     for &(cm, favor, want_entry) in live_cases {
-        let mut live_dev = Device::default()
-            .on(platform.clone())
-            .pinned(Pins::all(form));
-        if let Some(rule) = favor {
-            live_dev = live_dev.with_compute(Compute::Bf16).favoring(rule);
-        }
-        let live_plan = lower(&g, 0, &[(Rows, cm)], &live_dev).unwrap();
-        let multi_step = live_plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
-            .expect("expected live fast_mm_mxfp8_multi step");
-        if let Some(expected) = want_entry {
-            let Source::Fixed { entry, .. } = multi_step.kernel.source() else {
-                panic!("expected fixed source");
-            };
-            assert_eq!(entry, expected, "m={cm} rule={favor:?}");
-        }
-        let x = Tensor::f32(
-            vec![cm as usize, k as usize],
-            (0..(cm * k) as usize).map(|_| rng.draw() * 0.5).collect(),
-        );
-        let want = run(&g, &weights, 0, std::slice::from_ref(&x)).unwrap();
-        let mut runner = open(live_plan, &settings).unwrap();
-        for (i, w) in weights.iter().enumerate() {
-            runner.load(i as u32, w.view()).unwrap();
-        }
-        let got = runner.run(&[x.view()]).unwrap();
-        for i in 0..3 {
-            let cos = cosine_f32(got[i].floats().unwrap(), want[i].floats().unwrap());
-            assert!(
-                cos >= 0.995,
-                "mxfp8 multi sk m={cm} k=2304 out={i}: cos={cos}"
+        for y_bf16 in [false, true] {
+            let mut live_dev = Device::default()
+                .on(platform.clone())
+                .pinned(mk_pins(y_bf16));
+            if let Some(rule) = favor {
+                live_dev = live_dev.with_compute(Compute::Bf16).favoring(rule);
+            }
+            let live_plan = lower(&g, 0, &[(Rows, cm)], &live_dev).unwrap();
+            let multi_step = live_plan
+                .steps
+                .iter()
+                .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
+                .unwrap();
+            assert!(!y_bf16 || !live_plan.steps.iter().any(|s| s.kernel.name() == "narrow"));
+            if let Some(exp) = want_entry {
+                assert!(
+                    matches!(multi_step.kernel.source(), Source::Fixed { entry, .. } if entry == exp)
+                );
+            }
+            let x = Tensor::f32(
+                vec![cm as usize, k as usize],
+                (0..(cm * k) as usize).map(|_| rng.draw() * 0.5).collect(),
             );
+            let want = run(&g, &weights, 0, std::slice::from_ref(&x)).unwrap();
+            let mut runner = open(live_plan, &settings).unwrap();
+            for (i, w) in weights.iter().enumerate() {
+                runner.load(i as u32, w.view()).unwrap();
+            }
+            let got = runner.run(&[x.view()]).unwrap();
+            for i in 0..3 {
+                let wv = if y_bf16 {
+                    BF16_FORM.roundtrip(want[i].floats().unwrap())
+                } else {
+                    want[i].floats().unwrap().to_vec()
+                };
+                let cos = cosine_f32(got[i].floats().unwrap(), &wv);
+                assert!(
+                    cos >= 0.995,
+                    "mxfp8 multi sk m={cm} y_bf16={y_bf16} out={i}: cos={cos}"
+                );
+            }
         }
     }
 }

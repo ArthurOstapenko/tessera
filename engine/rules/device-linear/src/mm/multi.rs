@@ -126,14 +126,10 @@ fn multi_needs(k: &FastMmMulti) -> Needs {
 }
 
 fn multi_accepts(k: &FastMmMulti, input: usize, form: &dyn Stored) -> bool {
-    if input == 0 {
-        if k.tier == 4 {
-            form.name() == "f32"
-        } else {
-            x_accepts(k.x_bf16, form)
-        }
-    } else {
-        form.name() == k.form.name()
+    match (input, k.tier == 4) {
+        (0, true) => form.name() == "f32",
+        (0, false) => x_accepts(k.x_bf16, form),
+        _ => form.name() == k.form.name(),
     }
 }
 
@@ -142,11 +138,7 @@ fn multi_emits(k: &FastMmMulti, form: &dyn Stored) -> bool {
 }
 
 fn multi_emits_at(k: &FastMmMulti, output: usize, form: &dyn Stored) -> bool {
-    if output < k.count as usize {
-        x_accepts(k.y_bf16, form)
-    } else {
-        true
-    }
+    output >= k.count as usize || x_accepts(k.y_bf16, form)
 }
 
 fn multi_source(k: &FastMmMulti) -> Source {
@@ -161,18 +153,14 @@ fn multi_source(k: &FastMmMulti) -> Source {
             ),
         );
     }
-    let def = match (k.tier, k.dbuf, k.ks > 1) {
-        (0, _, false) => "MM_MX_R8_BLK",
-        (1, _, false) => "MM_MX_R16_BLK",
-        (2, _, false) => "MM_MX_R32_BLK",
-        (_, true, false) => "MM_MX_R64_DBUF_BLK",
-        (_, false, false) => "MM_MX_R64_BLK",
-        (0, _, true) => "MM_MX_R8_SK_BLK",
-        (1, _, true) => "MM_MX_R16_SK_BLK",
-        (2, _, true) => "MM_MX_R32_SK_BLK",
-        (_, true, true) => "MM_MX_R64_DBUF_SK_BLK",
-        (_, false, true) => "MM_MX_R64_SK_BLK",
+    let dp = match (k.tier, k.dbuf) {
+        (0, _) => ("MM_MX_R8_BLK", "MM_MX_R8_SK_BLK"),
+        (1, _) => ("MM_MX_R16_BLK", "MM_MX_R16_SK_BLK"),
+        (2, _) => ("MM_MX_R32_BLK", "MM_MX_R32_SK_BLK"),
+        (_, true) => ("MM_MX_R64_DBUF_BLK", "MM_MX_R64_DBUF_SK_BLK"),
+        (_, false) => ("MM_MX_R64_BLK", "MM_MX_R64_SK_BLK"),
     };
+    let def = if k.ks > 1 { dp.1 } else { dp.0 };
     let mut defs = io_defs(
         k.min_blocks.map(|v| (def, v as usize)),
         k.x_bf16,
@@ -207,10 +195,10 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
         written += sk_bytes;
     }
     let k512 = k.tier == 4 && r64_is_k512(k.k, k.ks);
-    let k_step = if k.tier == 4 {
-        if k512 { 512.0 } else { 128.0 }
-    } else {
-        256.0
+    let k_step = match (k.tier == 4, k512) {
+        (true, true) => 512.0,
+        (true, false) => 128.0,
+        _ => 256.0,
     };
     let mut load = Load {
         threads: gx * threads,
@@ -223,11 +211,7 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
     };
     load.trip.fresh = 1.0;
     if k.tier == 4 {
-        load.trip.fp8_flops = if k512 {
-            (2 * 64 * 64 * 512 / 256) as f64
-        } else {
-            (2 * 64 * 64 * 128 / 256) as f64
-        };
+        load.trip.fp8_flops = if k512 { 16_384.0 } else { 4_096.0 };
         load.trip.loads = if k512 { 10.25 } else { 3.0 };
         load.trip.width = 16.0;
     } else if k.tier == 3 && k.dbuf {
@@ -304,7 +288,7 @@ fn has_fused_reader(tree: &Tree, t: T) -> bool {
     })
 }
 
-type MultiGroup = (MatmulBase, Vec<(T, T, usize)>, usize);
+type MultiGroup = (MatmulBase, Vec<(T, T, usize)>, usize, bool);
 
 fn find_multi_group(tree: &Tree, at: T, min_m: usize, k_align: usize) -> Option<MultiGroup> {
     let first = check_mm_base_with(tree, at, true, false)?.ok()?;
@@ -316,6 +300,11 @@ fn find_multi_group(tree: &Tree, at: T, min_m: usize, k_align: usize) -> Option<
         || !first.k.is_multiple_of(k_align)
         || has_fused_reader(tree, at)
     {
+        return None;
+    }
+    let y_form = tree.node(at).form.name();
+    let y_bf16 = matches!(y_form, "bf16");
+    if !y_bf16 && y_form != "f32" {
         return None;
     }
     let want_c = tree.compute_at(at);
@@ -333,6 +322,7 @@ fn find_multi_group(tree: &Tree, at: T, min_m: usize, k_align: usize) -> Option<
             && s.form.name() == "mxfp8"
             && !s.x_mx8
             && s.n.is_multiple_of(16)
+            && tree.node(t).form.name() == y_form
             && tree.compute_at(t) == want_c
             && !tree.outputs.iter().any(|(o, _)| *o == t)
             && !((t.0 + 1)..at.0)
@@ -353,7 +343,18 @@ fn find_multi_group(tree: &Tree, at: T, min_m: usize, k_align: usize) -> Option<
     if total_nb < 96 {
         return None;
     }
-    Some((first, group, total_nb))
+    Some((first, group, total_nb, y_bf16))
+}
+
+fn pack_group(x: Read, group: &[(T, T, usize)]) -> ([usize; 3], Vec<Read>) {
+    let mut ns = [0; 3];
+    let mut reads = Vec::with_capacity(1 + group.len());
+    reads.push(x);
+    for (i, &(_, w, n)) in group.iter().enumerate() {
+        ns[i] = n;
+        reads.push(Read::Node(w));
+    }
+    (ns, reads)
 }
 
 fn finish_multi_draft(
@@ -380,19 +381,14 @@ fn finish_multi_draft(
 }
 
 fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>> {
-    let (first, group, total_nb) = find_multi_group(tree, at, 2, 256)?;
-    let take = group.len();
+    let (first, group, total_nb, y_bf16) = find_multi_group(tree, at, 2, 256)?;
     let all_n64 = group.iter().all(|&(_, _, n)| n.is_multiple_of(64));
-    let tier = if first.m <= 8 {
-        0u8
-    } else if first.m <= 16 {
-        1u8
-    } else if all_n64 {
-        3u8
-    } else if first.m <= 32 {
-        2u8
-    } else {
-        return None;
+    let tier = match first.m {
+        1..=8 => 0,
+        9..=16 => 1,
+        _ if all_n64 => 3,
+        17..=32 => 2,
+        _ => return None,
     };
     if !r64_dbuf && tier != 3 {
         return None;
@@ -404,44 +400,33 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         _ => mx_tune.min_blocks(),
     }
     .map(|v| v as u32);
-    let mut ns = [0usize; 3];
-    let mut reads = Vec::with_capacity(1 + take);
-    reads.push(Read::Node(first.x));
-    for (idx, &(_, w, n)) in group.iter().enumerate() {
-        ns[idx] = n;
-        reads.push(Read::Node(w));
-    }
+    let (ns, reads) = pack_group(Read::Node(first.x), &group);
     let chunks = first.k / 256;
+    let div_down = |n: usize, mut d: usize| {
+        while d > 1 && !n.is_multiple_of(d) {
+            d -= 1;
+        }
+        d.max(1)
+    };
     let ks = if tier == 3 {
-        let total_nb64 = total_nb / 4;
-        if chunks <= 1 || total_nb64 >= 64 {
+        let nb64 = total_nb / 4;
+        let base = if chunks > 2 && chunks.is_multiple_of(2) {
+            chunks / 2
+        } else {
+            chunks
+        };
+        if chunks <= 1 || nb64 >= 64 {
             1
         } else {
-            let base = if chunks.is_multiple_of(2) && chunks > 2 {
-                chunks / 2
-            } else {
-                chunks
-            };
-            let mut d = (96usize / total_nb64).clamp(1, 4).min(base);
-            while d > 1 && !base.is_multiple_of(d) {
-                d -= 1;
-            }
-            d.max(1)
+            div_down(base, (96 / nb64).clamp(1, 4).min(base))
         }
+    } else if chunks <= 1 || total_nb >= if tier > 0 { 112 } else { 128 } {
+        1
     } else {
-        let max_nb = if tier > 0 { 112 } else { 128 };
-        if chunks <= 1 || total_nb >= max_nb {
-            1
-        } else {
-            let mut d = 240usize.div_ceil(total_nb).min(3).min(chunks);
-            while d > 1 && !chunks.is_multiple_of(d) {
-                d -= 1;
-            }
-            d.max(1)
-        }
+        div_down(chunks, 240usize.div_ceil(total_nb).min(3).min(chunks))
     };
     let kernel = FastMmMulti {
-        count: take as u8,
+        count: group.len() as u8,
         m: first.m,
         ns,
         k: first.k,
@@ -449,7 +434,7 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         tier,
         dbuf: tier == 3 && r64_dbuf,
         x_bf16: first.x_bf16,
-        y_bf16: false,
+        y_bf16,
         min_blocks,
         form: first.form,
     };
@@ -465,7 +450,7 @@ pub(super) fn propose_mm_multi_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>
 }
 
 fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
-    let (first, group, total_nb) = find_multi_group(tree, at, 9, 256)?;
+    let (first, group, total_nb, y_bf16) = find_multi_group(tree, at, 9, 256)?;
     if !group
         .iter()
         .all(|&(t, _, n)| n.is_multiple_of(64) && tree.compute_at(t) == Compute::Bf16)
@@ -493,14 +478,7 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     } else {
         base_ks
     };
-    let take = group.len();
-    let mut ns = [0usize; 3];
-    let mut reads = Vec::with_capacity(1 + take);
-    reads.push(Read::Draft(0));
-    for (idx, &(_, w, n)) in group.iter().enumerate() {
-        ns[idx] = n;
-        reads.push(Read::Node(w));
-    }
+    let (ns, reads) = pack_group(Read::Draft(0), &group);
     let prep = Mxfp8Prep {
         m: first.m,
         k: first.k,
@@ -510,7 +488,7 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
         x_bf16: first.x_bf16,
     };
     let kernel = FastMmMulti {
-        count: take as u8,
+        count: group.len() as u8,
         m: first.m,
         ns,
         k: first.k,
@@ -518,7 +496,7 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
         tier: 4,
         dbuf: false,
         x_bf16: first.x_bf16,
-        y_bf16: false,
+        y_bf16,
         min_blocks: None,
         form: first.form,
     };
