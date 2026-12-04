@@ -9,9 +9,9 @@ use tessera_engine_hooks::sample::{Sampler, argmax};
 use tessera_engine_hooks::{Error, Hooks, Request, Row};
 use tessera_lower::Wants;
 use tessera_speculate::dfly_host::{
-    ActiveSeq, Admitted, BatchCore, DualCfg, RoundHost, Work, admit_dual_queue, admit_one,
-    dual_ensure_pages, dual_ensure_slot_pages, notify_kept, pack_prefill, record_round_timing,
-    retire_finished, retire_from, run_prefill_taps, step_verified_seq, taps_slice, verify_rows,
+    ActiveSeq, Admitted, BatchCore, DualCfg, RoundHost, Work, admit_dual_queue, dual_ensure_pages,
+    dual_ensure_slot_pages, notify_kept, pack_prefill, record_round_timing, retire_finished,
+    retire_from, run_prefill_taps, step_verified_seq, taps_slice, verify_rows,
 };
 use tessera_speculate::{CostModel, DflyDrafter, SpecLen};
 
@@ -136,7 +136,7 @@ impl<'a> BatchDfly<'a> {
     fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
         for mut item in admitted {
             if follower && let Some(kept) = &mut self.core.kept {
-                let Some((slot, _)) = admit_one(kept, &item.request.tokens, false) else {
+                let Some((slot, _)) = kept.admit(&item.request.tokens, 0) else {
                     return Err(Error::RowPlace);
                 };
                 debug_assert_eq!(slot, item.slot);

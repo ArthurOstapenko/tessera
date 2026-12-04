@@ -7,7 +7,7 @@ use super::{
     step_verified_seq, taps_slice,
 };
 use crate::batch_spec::{
-    ActiveSeq, Admitted, BatchCore, RoundHost, Snap, batch_methods, notify_kept, retire_finished,
+    ActiveSeq, Admitted, BatchCore, RoundHost, batch_methods, notify_kept, retire_finished,
     retire_from, verify_rows,
 };
 use crate::spec_len::{CostModel, SpecLen};
@@ -19,19 +19,8 @@ use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::adaptive::{BatchAdaptive, ModeTokens, SlotRates};
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Kept, Request, Row, SnapTrack, TapsBuf,
-    TokenLogprob,
+    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Request, Row, SlotSnaps, TapsBuf, TokenLogprob,
 };
-
-/// Admits `tokens`, reporting any restored snapshot ID and inherited checkpoints.
-fn admit_snap(kept: &mut Kept, exact: bool, tokens: &[u32], limit: usize) -> Option<ExactAdopt> {
-    match exact {
-        true => kept.admit_exact_snap(tokens, limit),
-        false => kept
-            .admit(tokens, limit)
-            .map(|(slot, skip)| ExactAdopt::plain(slot, skip)),
-    }
-}
 
 struct DFlashPrefill {
     slot: u32,
@@ -39,7 +28,6 @@ struct DFlashPrefill {
     sink: Option<Sink>,
     pos: usize,
     d_base: usize,
-    snaps: SnapTrack,
 }
 
 impl DFlashPrefill {
@@ -58,7 +46,6 @@ struct DFlashSeq {
     rates: SlotRates,
     last_lp: Option<Vec<f32>>,
     d_base: usize,
-    snaps: SnapTrack,
     peak_rows: usize,
 }
 
@@ -85,6 +72,7 @@ pub struct BatchDFlash<'a> {
     block: usize,
     tap_width: usize,
     reuse: bool,
+    snaps: SlotSnaps,
     admitted_skips: VecDeque<ExactAdopt>,
     prefilling: VecDeque<DFlashPrefill>,
     interleave: Box<dyn Interleave>,
@@ -94,11 +82,11 @@ pub struct BatchDFlash<'a> {
 impl<'a> BatchDFlash<'a> {
     /// Pairs a multi-slot tapped target engine with its DFlash drafter.
     pub fn new(target: &'a mut dyn Hooks, drafter: &'a mut Drafter) -> Result<Self, Error> {
-        let (draft_ctx, block) = (drafter.context(), drafter.block());
+        let (draft_ctx, block, slots) = (drafter.context(), drafter.block(), drafter.slots());
         let (core, spec_len, adaptive, moe, tap_width) = open_dual_core(
             target,
             drafter.tap_width(),
-            drafter.slots(),
+            slots,
             None,
             drafter.draft_k(),
             CostModel::dflash(),
@@ -114,6 +102,7 @@ impl<'a> BatchDFlash<'a> {
             block,
             tap_width,
             reuse: false,
+            snaps: SlotSnaps::new(slots),
             admitted_skips: VecDeque::new(),
             prefilling: VecDeque::new(),
             interleave: Box::new(Cooldown::default()),
@@ -145,24 +134,15 @@ impl<'a> BatchDFlash<'a> {
 
     fn admit_kept(&mut self, tokens: &[u32], limit: usize) -> Option<ExactAdopt> {
         let exact = self.exact_reuse();
-        admit_snap(self.core.kept.as_mut()?, exact, tokens, limit)
+        self.core
+            .kept
+            .as_mut()?
+            .admit_any(tokens, limit, (exact, 0))
     }
 
-    fn save_prefill_snap(
-        &mut self,
-        slot: u32,
-        snaps: &mut SnapTrack,
-        end: usize,
-        prompt_len: usize,
-    ) -> Result<(), Error> {
-        if !self.exact_reuse() || end == 0 {
-            return Ok(());
-        }
-        let id = snaps.pick_id(end, prompt_len);
-        if self.core.target.copy_state(slot, id, true)? {
-            snaps.record(end, id);
-        }
-        Ok(())
+    fn save_prefill_snap(&mut self, slot: u32, end: usize, n: usize) -> Result<(), Error> {
+        self.snaps
+            .save(self.exact_reuse(), self.core.target, slot, (end, n))
     }
 
     fn initial_d_base(&self, prompt_len: usize) -> usize {
@@ -175,8 +155,9 @@ impl<'a> BatchDFlash<'a> {
         )
     }
 
-    fn free_slot(&mut self, slot: u32, history: Vec<u32>, snap: Snap) {
-        let exact = self.exact_reuse().then_some(snap);
+    fn free_slot(&mut self, slot: u32, history: Vec<u32>, peak: usize) {
+        let snaps = self.snaps.take(slot);
+        let exact = self.exact_reuse().then_some((snaps, 0, peak));
         self.core
             .retire(slot, if self.reuse { history } else { Vec::new() }, exact);
     }
@@ -189,53 +170,44 @@ impl<'a> BatchDFlash<'a> {
     }
 
     fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
-        for mut item in admitted {
-            let limit = if self.core.target.has_slot_visual(item.slot) {
+        for Admitted {
+            slot,
+            request,
+            mut sink,
+            ..
+        } in admitted
+        {
+            let limit = if self.core.target.has_slot_visual(slot) {
                 0
             } else {
-                usize::from(self.reuse) * item.request.tokens.len().saturating_sub(1)
+                usize::from(self.reuse) * request.tokens.len().saturating_sub(1)
             };
             let adopt = if follower && self.core.kept.is_some() {
                 let adopt = self
-                    .admit_kept(&item.request.tokens, limit)
+                    .admit_kept(&request.tokens, limit)
                     .ok_or(Error::RowPlace)?;
-                debug_assert_eq!(adopt.slot, item.slot);
+                debug_assert_eq!(adopt.slot, slot);
                 adopt
             } else if follower {
-                ExactAdopt::plain(item.slot, 0)
+                ExactAdopt::plain(slot, 0)
             } else {
                 self.admitted_skips
                     .pop_front()
-                    .unwrap_or_else(|| ExactAdopt::plain(item.slot, 0))
+                    .unwrap_or_else(|| ExactAdopt::plain(slot, 0))
             };
-            let (skip, restored, inherited) = (adopt.skip, adopt.restored, adopt.snaps);
-            if skip == 0 || adopt.source_slot != item.slot {
-                self.core.target.clear_state_snaps(item.slot);
-            }
-            if let Some(snap_id) = restored
-                && !self
-                    .core
-                    .target
-                    .restore_state(item.slot, adopt.source_slot, snap_id)?
-            {
-                return Err(Error::RowPlace);
-            }
+            let tokens = &request.tokens;
             let skip = self
                 .core
-                .restore_store(item.slot, &item.request.tokens[..limit], skip)?;
-            if skip > 0 {
-                let prefix = &item.request.tokens[..skip];
-                self.core.target.seed_ple(item.slot, prefix);
-            }
-            notify_kept(&mut item.sink, skip);
-            let d_base = skip + self.initial_d_base(item.request.tokens.len() - skip);
+                .restore_store(slot, &tokens[..limit], adopt.skip)?;
+            let target = &mut *self.core.target;
+            self.snaps.adopt(target, slot, adopt, &tokens[..skip])?;
+            notify_kept(&mut sink, skip);
             self.prefilling.push_back(DFlashPrefill {
-                slot: item.slot,
-                request: item.request,
-                sink: item.sink,
+                d_base: skip + self.initial_d_base(request.tokens.len() - skip),
                 pos: skip,
-                d_base,
-                snaps: SnapTrack::adopted(inherited, restored),
+                slot,
+                sink,
+                request,
             });
         }
         if self.interleave.prefill(self.work()) {
@@ -274,17 +246,16 @@ impl<'a> BatchDFlash<'a> {
         tap_row_off: usize,
         commit: usize,
     ) -> Result<Option<DFlashJob>, Error> {
-        let mut snaps = seq.snaps;
         let (act, ended) =
             self.core
                 .accept_prefill(seq.slot, seq.request, seq.sink, sampler, anchor);
         if ended {
             let len = act.history.len();
-            self.free_slot(act.slot, act.history, (snaps.into_snaps(), len));
+            self.free_slot(act.slot, act.history, len);
             return Ok(None);
         }
         let n = act.start;
-        self.save_prefill_snap(act.slot, &mut snaps, n, n)?;
+        self.save_prefill_snap(act.slot, n, n)?;
         let avail = act.room(self.core.max_ctx);
         let mut d_base = seq.d_base.min(tap_start);
         if n - d_base + self.block > self.draft_ctx {
@@ -300,7 +271,6 @@ impl<'a> BatchDFlash<'a> {
             rates,
             last_lp: None,
             d_base,
-            snaps,
             peak_rows: n,
         });
         let fits = tap_start < n && n - d_base + self.block <= self.draft_ctx && avail > 0;
@@ -486,7 +456,7 @@ impl<'a> BatchDFlash<'a> {
             for mut s in packed {
                 let n = s.seq.request.tokens.len();
                 let end = s.pos0 + s.len;
-                self.save_prefill_snap(s.seq.slot, &mut s.seq.snaps, end, n)?;
+                self.save_prefill_snap(s.seq.slot, end, n)?;
                 s.seq.pos = end;
                 self.prefilling.push_back(s.seq);
             }
@@ -501,7 +471,7 @@ impl<'a> BatchDFlash<'a> {
             let n = s.seq.request.tokens.len();
             let end = s.pos0 + s.len;
             if end < n {
-                self.save_prefill_snap(s.seq.slot, &mut s.seq.snaps, end, n)?;
+                self.save_prefill_snap(s.seq.slot, end, n)?;
                 if end > s.seq.d_base && end - s.seq.d_base + self.block <= self.draft_ctx {
                     let start = s.pos0.max(s.seq.d_base);
                     let skip = start - s.pos0;
@@ -602,8 +572,7 @@ impl<'a> BatchDFlash<'a> {
             t0,
         );
         for item in retire_finished(&mut self.active, &finished) {
-            let snap = (item.snaps.into_snaps(), item.peak_rows);
-            self.free_slot(item.seq.slot, item.seq.history, snap);
+            self.free_slot(item.seq.slot, item.seq.history, item.peak_rows);
         }
         Ok(())
     }
@@ -620,7 +589,8 @@ impl<'a> RoundHost<'a> for BatchDFlash<'a> {
         let busy = !self.active.is_empty() || !self.prefilling.is_empty();
         let (reuse, exact) = (self.reuse, self.exact_reuse());
         let rows = admit_dual_queue(&mut self.core, busy, reuse, |kept, tokens, limit| {
-            admit_snap(kept, exact, tokens, limit).map(|a| (a.slot, a))
+            kept.admit_any(tokens, limit, (exact, 0))
+                .map(|a| (a.slot, a))
         });
         let mut out = Vec::with_capacity(rows.len());
         for (item, skip) in rows {
@@ -631,11 +601,7 @@ impl<'a> RoundHost<'a> for BatchDFlash<'a> {
     }
     fn retire_slots(&mut self, slots: &[u32]) {
         for s in retire_from(&mut self.active, slots, |s| s.seq.slot) {
-            self.free_slot(
-                s.seq.slot,
-                s.seq.history,
-                (s.snaps.into_snaps(), s.peak_rows),
-            );
+            self.free_slot(s.seq.slot, s.seq.history, s.peak_rows);
         }
     }
     fn take_timing(&mut self) -> Option<(u32, f64)> {

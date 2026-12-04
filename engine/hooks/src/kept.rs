@@ -180,17 +180,22 @@ struct ExactSlot {
     snaps: Vec<(usize, u32)>,
 }
 
-/// Longest prefix in `limit`. Exact tail beats snapshots.
-fn match_exact(entry: &ExactSlot, prompt: &[u32], limit: usize) -> Option<(usize, Option<u32>)> {
+/// Longest prefix within `limit` plus `drop` tokens. Tail wins ties.
+fn match_exact(
+    entry: &ExactSlot,
+    prompt: &[u32],
+    limit: usize,
+    drop: usize,
+) -> Option<(usize, Option<u32>)> {
     let mut best: Option<(usize, Option<u32>)> = None;
-    let len = entry.tail.len();
+    let len = entry.tail.len().saturating_sub(drop);
     if len > 0 && len <= limit && prompt.starts_with(&entry.tail) {
         best = Some((len, None));
     }
     for &(p, id) in &entry.snaps {
         if p <= limit
-            && p <= entry.tail.len()
-            && prompt.starts_with(&entry.tail[..p])
+            && p + drop <= entry.tail.len()
+            && prompt.starts_with(&entry.tail[..p + drop])
             && best.is_none_or(|(b, bs)| (p, false) > (b, bs.is_none()))
         {
             best = Some((p, Some(id)));
@@ -342,11 +347,6 @@ impl Kept {
         self.admit_drop(prompt, limit, 0)
     }
 
-    /// As `admit`, dropping one trailing row for shifted MTP KV.
-    pub fn admit_shifted(&mut self, prompt: &[u32], limit: usize) -> Option<(u32, usize)> {
-        self.admit_drop(prompt, limit, 1)
-    }
-
     /// Adopts a free slot on exact-tail or boundary match.
     pub fn admit_exact(&mut self, prompt: &[u32], limit: usize) -> Option<(u32, usize)> {
         self.admit_exact_snap(prompt, limit)
@@ -355,9 +355,39 @@ impl Kept {
 
     /// Like `admit_exact`, reporting snapshot ID and inherited checkpoints.
     pub fn admit_exact_snap(&mut self, prompt: &[u32], limit: usize) -> Option<ExactAdopt> {
+        self.admit_exact_drop(prompt, limit, 0)
+    }
+
+    /// Exact or index admit, dropping `drop` rows for shifted MTP.
+    pub fn admit_any(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        (exact, drop): (bool, usize),
+    ) -> Option<ExactAdopt> {
+        match exact {
+            true => self.admit_exact_drop(prompt, limit, drop),
+            false => self
+                .admit_drop(prompt, limit, drop)
+                .map(|(slot, skip)| ExactAdopt::plain(slot, skip)),
+        }
+    }
+
+    /// Admits for MTP. Shifted KV drops one row on `reuse`.
+    pub fn admit_mtp(&mut self, prompt: &[u32], reuse: bool, exact: bool) -> Option<ExactAdopt> {
+        let limit = usize::from(reuse) * prompt.len().saturating_sub(1);
+        self.admit_any(prompt, limit, (exact, usize::from(reuse)))
+    }
+
+    fn admit_exact_drop(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        drop: usize,
+    ) -> Option<ExactAdopt> {
         let worst = self.context;
         if self.laned.is_none() {
-            while let Some((s, skip, restored)) = self.best_exact_dense(prompt, limit) {
+            while let Some((s, skip, restored)) = self.best_exact_dense(prompt, limit, drop) {
                 let entry = self.exact[s].take().expect("matched exact slot");
                 if let Ok(adopted) = self.pool.adopt(entry.run, skip, worst) {
                     let slot = self.pool.pages(adopted).ok()?[0];
@@ -397,13 +427,13 @@ impl Kept {
             true => prompt.len().max(1).min(worst),
             false => worst,
         };
-        while let Some((idx, skip, restored)) = self.best_exact_paged(prompt, limit) {
+        while let Some((idx, skip, restored)) = self.best_exact_paged(prompt, limit, drop) {
             let src = self.free[idx];
             let (src_run, src_len) = {
                 let e = self.exact[src as usize]
                     .as_ref()
                     .expect("matched exact slot");
-                (e.run, e.tail.len())
+                (e.run, e.tail.len().saturating_sub(drop))
             };
             if skip > 0
                 && skip < src_len
@@ -475,10 +505,13 @@ impl Kept {
         &self,
         prompt: &[u32],
         limit: usize,
+        drop: usize,
     ) -> Option<(usize, usize, Option<u32>)> {
         let mut best: Option<(usize, usize, Option<u32>)> = None;
         for (s, entry) in self.exact.iter().enumerate() {
-            let Some((len, restored)) = entry.as_ref().and_then(|e| match_exact(e, prompt, limit))
+            let Some((len, restored)) = entry
+                .as_ref()
+                .and_then(|e| match_exact(e, prompt, limit, drop))
             else {
                 continue;
             };
@@ -493,12 +526,13 @@ impl Kept {
         &self,
         prompt: &[u32],
         limit: usize,
+        drop: usize,
     ) -> Option<(usize, usize, Option<u32>)> {
         let mut best: Option<(usize, usize, Option<u32>)> = None;
         for (idx, &slot) in self.free.iter().enumerate() {
             let Some((len, restored)) = self.exact[slot as usize]
                 .as_ref()
-                .and_then(|e| match_exact(e, prompt, limit))
+                .and_then(|e| match_exact(e, prompt, limit, drop))
             else {
                 continue;
             };
@@ -894,7 +928,18 @@ impl Kept {
         snaps: Vec<(usize, u32)>,
         written: usize,
     ) {
-        let rows = history.len();
+        self.finish_exact_drop(slot, history, snaps, (0, written));
+    }
+
+    /// Like `finish_exact_snaps`, but the tail keys `drop` extra tokens.
+    pub fn finish_exact_drop(
+        &mut self,
+        slot: u32,
+        history: Vec<u32>,
+        snaps: Vec<(usize, u32)>,
+        (drop, written): (usize, usize),
+    ) {
+        let rows = history.len().saturating_sub(drop);
         let peak = written.max(rows);
         let snaps = snaps
             .into_iter()

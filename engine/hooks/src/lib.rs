@@ -21,6 +21,7 @@ mod place;
 pub mod sample;
 #[cfg(test)]
 mod sample_test;
+mod slot_snaps;
 pub mod spec_len;
 mod taps;
 pub mod visual;
@@ -32,6 +33,7 @@ pub use place::{
     Place, open_rank, resolve_activations, resolve_engine, resolve_for, stored_device,
 };
 pub use sample::{Sampler, ThinkLimit, Thought};
+pub use slot_snaps::SlotSnaps;
 pub use taps::{TapsBuf, TapsIn, VerifyOut};
 
 /// One image placeholder span inside a prompt token sequence.
@@ -138,6 +140,21 @@ pub fn prefill_len(n: usize, pos: usize, chunk: usize, greedy: bool) -> usize {
         len = n - 1 - pos;
     }
     len
+}
+
+/// Cuts chunk `len` at the stateful split before prompt end.
+pub fn split_len(n: usize, pos0: usize, len: usize, tail_split: usize) -> usize {
+    let off = if n >= EXACT_SPLIT_MIN_PROMPT {
+        tail_split
+    } else {
+        usize::from(n >= 2)
+    };
+    let target = n.saturating_sub(off);
+    if tail_split > 0 && n >= 2 && pos0 < target && pos0 + len > target {
+        target - pos0
+    } else {
+        len
+    }
 }
 
 /// Removes items matching `slots` and returns them.

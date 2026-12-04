@@ -4,7 +4,7 @@ use super::mode::Lone;
 use super::tuned::Policy;
 use super::{Admitted, BatchCore};
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::{Error, Request};
+use tessera_engine_hooks::{Error, ExactAdopt, Request};
 use tessera_run::Error as RunError;
 
 /// Shared coordinator and follower lifecycle for batched speculative loops.
@@ -92,7 +92,7 @@ pub(crate) fn encode_round(
         .u32s(cancelled)
         .u32(admitted.len() as u32);
     for a in admitted {
-        w.u32(a.slot).u32(a.skip as u32);
+        w.u32(a.slot).u32(a.adopt.skip as u32);
         a.request.encode(&mut w);
     }
     match timing {
@@ -124,7 +124,7 @@ pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
         let request = Request::decode(&mut r)?;
         admitted.push(Admitted {
             slot,
-            skip,
+            adopt: ExactAdopt::plain(slot, skip),
             request,
             sink: None,
         });

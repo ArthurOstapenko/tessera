@@ -1,12 +1,14 @@
 //! Preemption, resume, and tiered KV restore for `BatchMtp`.
 
 use super::{ActiveSeq, BatchMtp, PrefillSeq, admit};
-use crate::batch_dual::BatchDfSeq;
+use crate::batch_dual::{BatchDfSeq, taps_slice};
 use crate::draft_vocab::DraftVocabState;
 use crate::spec_loop::span;
 use std::collections::VecDeque;
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Error, Event, Reason, Request, Sink, VisualPrompt};
+use tessera_engine_hooks::{
+    Error, Event, ExactAdopt, Reason, Request, Sink, TapsBuf, VisualPrompt,
+};
 use tessera_lower::Wants;
 
 /// Emits a prefix-reuse event when `skip` rows were kept.
@@ -71,7 +73,14 @@ impl BatchMtp<'_> {
         mut history: Vec<u32>,
         mtp_valid: usize,
     ) -> Option<VisualPrompt> {
-        let visual = if self.can_reuse() {
+        let snaps = self.snaps.take(slot);
+        let visual = if self.exact() {
+            // Tail ends one token past the MTP KV rows.
+            let rows = history.len().saturating_sub(1);
+            history.truncate(usize::from(mtp_valid >= rows) * history.len());
+            self.core
+                .retire(slot, history, Some((snaps, 1, rows + self.depth)))
+        } else if self.can_reuse() {
             let valid = mtp_valid.min(self.core.max_ctx);
             let cut = self.core.target.slot_visual_cut(slot, history.len());
             history.truncate(cut);
@@ -84,6 +93,55 @@ impl BatchMtp<'_> {
         };
         self.maybe_shrink_kv_pool();
         visual
+    }
+
+    /// Writes final prefill MTP rows that drafting skips.
+    pub(crate) fn write_final(
+        &mut self,
+        act: &mut ActiveSeq,
+        pos0: usize,
+        shifted: &[u32],
+        taps: &TapsBuf,
+    ) -> Result<(), Error> {
+        if self.exact() && act.mtp_valid >= pos0 {
+            let target = &mut *self.core.target;
+            self.drafter.run_taps(
+                target,
+                act.slot,
+                pos0 as u32,
+                shifted,
+                taps.as_in(),
+                Wants::NONE,
+                true,
+            )?;
+            act.mtp_valid = pos0 + shifted.len();
+        }
+        Ok(())
+    }
+
+    /// Writes undrafted MTP KV rows for exact tails.
+    pub(super) fn write_ends(
+        &mut self,
+        ends: Vec<(usize, usize, u32, Vec<u32>)>,
+        taps: &TapsBuf,
+    ) -> Result<(), Error> {
+        if !self.exact() {
+            return Ok(());
+        }
+        let width = self.drafter.hidden();
+        for (i, off, old, toks) in ends {
+            let (seq, hidden) = (
+                &mut self.active[i],
+                taps_slice(taps, off, toks.len(), width),
+            );
+            if seq.mtp_valid >= old as usize {
+                seq.mtp_valid = old as usize + toks.len();
+            }
+            let target = &mut *self.core.target;
+            self.drafter
+                .run_taps(target, seq.slot, old, &toks, hidden, Wants::NONE, true)?;
+        }
+        Ok(())
     }
 
     /// Runs COW copies and SSD loads after all ranks grow.
@@ -275,8 +333,8 @@ impl BatchMtp<'_> {
         false
     }
 
-    fn try_admit_paused(&mut self, tokens: &[u32], reuse_ok: bool) -> Option<(u32, usize)> {
-        let paged = self.core.target.lanes().is_some();
+    fn try_admit_paused(&mut self, tokens: &[u32], reuse_ok: bool) -> Option<ExactAdopt> {
+        let (paged, exact) = (self.core.target.lanes().is_some(), self.exact());
         let busy = !self.active.is_empty() || !self.prefilling.is_empty();
         if let Some(need) = self
             .core
@@ -287,7 +345,7 @@ impl BatchMtp<'_> {
             let _ = self.grow_kv_pool(need);
         }
         let Some(kept) = &mut self.core.kept else {
-            return self.core.free.pop().map(|slot| (slot, 0));
+            return self.core.free.pop().map(|slot| ExactAdopt::plain(slot, 0));
         };
         let limit = if reuse_ok {
             tokens.len().saturating_sub(1)
@@ -303,7 +361,7 @@ impl BatchMtp<'_> {
         {
             return None;
         }
-        crate::batch_dual::admit_one(kept, tokens, reuse_ok)
+        kept.admit_mtp(tokens, reuse_ok, exact)
     }
 
     pub(super) fn finish_resumed(
@@ -353,14 +411,16 @@ impl BatchMtp<'_> {
         while let Some(front) = self.paused_active.front() {
             let tokens = front.resume.history.clone();
             let reuse_req = can_reuse && front.visual.is_none();
-            let Some((slot, skip)) = self.try_admit_paused(&tokens, reuse_req) else {
+            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req) else {
                 return Ok(());
             };
-            let paused = self.paused_active.pop_front().expect("paused active");
+            let (slot, paused) = (adopt.slot, self.paused_active.pop_front().expect("paused"));
             self.core.target.set_slot_visual_local(slot, paused.visual);
             let skip = self
-                .restore_store_mtp(slot, &paused.resume.history, skip, reuse_req)?
+                .restore_store_mtp(slot, &paused.resume.history, adopt.skip, reuse_req)?
                 .min(paused.resume.start);
+            self.snaps
+                .adopt(self.core.target, slot, adopt, &tokens[..skip])?;
             if skip >= paused.resume.start {
                 self.finish_resumed(slot, paused.resume, paused.sink, Vec::new());
             } else {
@@ -381,12 +441,14 @@ impl BatchMtp<'_> {
         while let Some(front) = self.paused_prefill.front() {
             let tokens = front.request.tokens.clone();
             let reuse_req = can_reuse && front.visual.is_none();
-            let Some((slot, skip)) = self.try_admit_paused(&tokens, reuse_req) else {
+            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req) else {
                 return Ok(());
             };
-            let paused = self.paused_prefill.pop_front().expect("paused prefill");
+            let (slot, paused) = (adopt.slot, self.paused_prefill.pop_front().expect("paused"));
             self.core.target.set_slot_visual_local(slot, paused.visual);
-            let skip = self.restore_store_mtp(slot, &paused.request.tokens, skip, reuse_req)?;
+            let skip = self.restore_store_mtp(slot, &tokens, adopt.skip, reuse_req)?;
+            self.snaps
+                .adopt(self.core.target, slot, adopt, &tokens[..skip])?;
             let n = paused.request.tokens.len();
             let drop_before = if self.can_batch_dflash() {
                 skip + self.initial_df_base(n.saturating_sub(skip))

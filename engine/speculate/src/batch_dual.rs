@@ -10,9 +10,7 @@ use crate::spec_loop::span;
 use crate::speculate::{Drafter, TapJob};
 use std::collections::VecDeque;
 use tessera_engine_hooks::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
-use tessera_engine_hooks::{
-    EXACT_SPLIT_MIN_PROMPT, Error, Head, Hooks, Kept, Row, TapsBuf, TapsIn, VerifyOut,
-};
+use tessera_engine_hooks::{Error, Head, Hooks, Row, TapsBuf, TapsIn, VerifyOut, split_len};
 use tessera_lower::Wants;
 
 mod dflash;
@@ -437,7 +435,7 @@ impl<'a> BatchMtp<'a> {
         }
         if avail == 0 {
             act.drafts = Vec::new();
-            return Ok(());
+            return self.write_final(act, pos0, &shifted, &taps);
         }
         let hidden = self.drafter.hidden();
         let (old_start, tokens, taps) = if self.dual.is_none() && shifted.len() > 1 {
@@ -593,16 +591,7 @@ pub fn pack_prefill<P>(
             break;
         };
         let (slot, pos0, n, greedy) = info(&seq);
-        let mut len = prefill_len(n, pos0, budget, greedy);
-        let off = if n >= EXACT_SPLIT_MIN_PROMPT {
-            tail_split
-        } else {
-            usize::from(n >= 2)
-        };
-        let target = n.saturating_sub(off);
-        if tail_split > 0 && n >= 2 && pos0 < target && pos0 + len > target {
-            len = target - pos0;
-        }
+        let len = split_len(n, pos0, prefill_len(n, pos0, budget, greedy), tail_split);
         let off = rows.len();
         span(
             &mut rows,
@@ -639,16 +628,6 @@ pub fn run_prefill_taps<P>(
     } else {
         let (ids, taps) = target.launch_local(rows, &picks, Head::Full(None), true, false)?;
         Ok((ids, taps.expect("taps were asked for")))
-    }
-}
-
-/// Admits `tokens` into `kept`, shifting when `can_reuse` is set.
-pub fn admit_one(kept: &mut Kept, tokens: &[u32], can_reuse: bool) -> Option<(u32, usize)> {
-    if can_reuse {
-        let limit = tokens.len().saturating_sub(1);
-        kept.admit_shifted(tokens, limit)
-    } else {
-        kept.admit(tokens, 0)
     }
 }
 

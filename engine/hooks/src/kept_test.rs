@@ -268,3 +268,21 @@ fn multi_snap_prefix_adopt() {
         (p0.slot, 8, Some(4))
     );
 }
+
+#[test]
+fn mtp_shifted_adopt() {
+    let mut k = Kept::new(2, 32).with_slack(8);
+    let a = k.admit_mtp(&[1, 2, 3, 4], true, true).unwrap();
+    assert_eq!(a.skip, 0);
+    // Tail holds five rows plus the next token.
+    k.finish_exact_snaps(a.slot, vec![1, 2, 3, 4, 5, 6], vec![(4, 0)], 6);
+    let t = k.admit_mtp(&[1, 2, 3, 4, 5, 6], true, true).unwrap();
+    assert_eq!((t.slot, t.skip, t.restored), (a.slot, 5, None));
+    k.finish_exact_snaps(t.slot, vec![1, 2, 3, 4, 5, 6], vec![(4, 0)], 6);
+    let s = k.admit_mtp(&[1, 2, 3, 4, 5, 9], true, true).unwrap();
+    assert_eq!((s.skip, s.restored), (4, Some(0)));
+    k.finish_exact_snaps(s.slot, vec![1, 2, 3, 4, 5, 6], vec![(4, 0)], 6);
+    // Snapshot four needs token five to match.
+    let m = k.admit_mtp(&[1, 2, 3, 4, 9], true, true).unwrap();
+    assert_eq!((m.skip, m.restored), (0, None));
+}

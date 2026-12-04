@@ -31,8 +31,8 @@ use tessera_engine_hooks::spec_len;
 pub mod dfly_host {
     pub use crate::batch_dual::interleave::Work;
     pub use crate::batch_dual::{
-        DualCfg, admit_dual_queue, admit_one, dual_ensure_pages, dual_ensure_slot_pages,
-        pack_prefill, record_round_timing, run_prefill_taps, step_verified_seq, taps_slice,
+        DualCfg, admit_dual_queue, dual_ensure_pages, dual_ensure_slot_pages, pack_prefill,
+        record_round_timing, run_prefill_taps, step_verified_seq, taps_slice,
     };
     pub use crate::batch_spec::{
         ActiveSeq, Admitted, BatchCore, RoundHost, drive_follow, drive_step, notify_kept,

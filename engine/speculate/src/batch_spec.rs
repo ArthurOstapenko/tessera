@@ -11,7 +11,8 @@ use tessera_engine_hooks::Kept;
 use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
 use tessera_engine_hooks::{
-    Error, Hooks, Reason, Request, Row, TapsBuf, TapsIn, TokenLogprob, VerifyOut, VisualPrompt,
+    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Reason, Request, Row, SlotSnaps, TapsBuf, TapsIn,
+    TokenLogprob, VerifyOut, VisualPrompt, split_len,
 };
 use tessera_lower::Wants;
 
@@ -36,7 +37,7 @@ pub use preempt::{notify_kept, queue_request};
 pub use wire::{RoundHost, drive_follow, drive_step};
 
 /// Boundary checkpoints and peak rows of a kept tail.
-pub(crate) type Snap = (Vec<(usize, u32)>, usize);
+pub(crate) type Snap = (Vec<(usize, u32)>, usize, usize);
 
 /// Shared target, slot pool, and prefix state for batched decoders.
 pub struct BatchCore<'a> {
@@ -133,8 +134,8 @@ impl<'a> BatchCore<'a> {
                 .spill_kv(self.kept.as_ref(), slot, &history, false);
         }
         match (&mut self.kept, exact) {
-            (Some(kept), Some((snaps, peak))) => {
-                kept.finish_exact_snaps(slot, history, snaps, peak)
+            (Some(kept), Some((snaps, drop, peak))) => {
+                kept.finish_exact_drop(slot, history, snaps, (drop, peak))
             }
             (Some(kept), None) => kept.finish(slot, history),
             (None, _) => self.free.push(slot),
@@ -183,12 +184,12 @@ impl<'a> BatchCore<'a> {
         pick(kept, front)
     }
 
-    pub(crate) fn pop_admitted(&mut self, slot: u32, skip: usize) -> Admitted {
+    pub(crate) fn pop_admitted(&mut self, slot: u32, adopt: ExactAdopt) -> Admitted {
         let (mut request, sink) = self.waiting.pop_front().expect("waiting request");
         request.sampling = request.sampling.seeded();
         Admitted {
             slot,
-            skip,
+            adopt,
             request,
             sink: Some(sink),
         }
@@ -335,6 +336,7 @@ impl ActiveSeq {
                 )
             }
         };
+        self.drafts[..k].iter().for_each(|&d| fnv_u32(hash, d));
         fnv_u32(hash, accepted as u32);
         fnv_u32(hash, bonus);
         let commit = 1 + accepted;
@@ -400,7 +402,7 @@ pub(crate) struct DraftJob {
 /// Newly admitted session synchronized across ranks.
 pub struct Admitted {
     pub slot: u32,
-    pub(crate) skip: usize,
+    pub(crate) adopt: ExactAdopt,
     pub request: Request,
     pub sink: Option<Sink>,
 }
@@ -432,9 +434,16 @@ pub struct BatchMtp<'a> {
     pub(crate) paused_prefill: VecDeque<PausedPrefill>,
     pub(crate) reuse: bool,
     pub(crate) mode: mode::Lone,
+    /// Recurrent state checkpoints per slot for exact reuse.
+    pub(crate) snaps: SlotSnaps,
 }
 
 impl<'a> BatchMtp<'a> {
+    /// Hash of anchors, drafts, and accept counts so far.
+    pub fn digest(&self) -> u32 {
+        self.core.hash
+    }
+
     pub(crate) fn init(
         target: &'a mut dyn Hooks,
         drafter: &'a mut MtpDrafter,
@@ -466,6 +475,7 @@ impl<'a> BatchMtp<'a> {
             paused_prefill: VecDeque::new(),
             reuse: false,
             mode: mode::Lone::default(),
+            snaps: SlotSnaps::new(slots),
         })
     }
 
@@ -572,6 +582,7 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
             self.can_reuse(),
             self.core.target.lanes().is_some(),
         );
+        let exact = self.exact();
         while let Some((front_len, front_vis)) = self
             .core
             .waiting
@@ -599,12 +610,14 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
                 }
                 _ => front_len,
             };
-            let Some((slot, skip)) = self.core.admit_front((paged, busy, extra), |kept, req| {
-                crate::batch_dual::admit_one(kept, &req.tokens, can_reuse && req.visual.is_none())
+            let Some((slot, adopt)) = self.core.admit_front((paged, busy, extra), |kept, req| {
+                let reuse = can_reuse && req.visual.is_none();
+                kept.admit_mtp(&req.tokens, reuse, exact)
+                    .map(|a| (a.slot, a))
             }) else {
                 break;
             };
-            out.push(self.core.pop_admitted(slot, skip));
+            out.push(self.core.pop_admitted(slot, adopt));
         }
         out
     }
@@ -629,8 +642,13 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
 impl BatchMtp<'_> {
     pub(crate) fn can_reuse(&self) -> bool {
         self.reuse
-            && !self.core.target.stateful()
+            && (!self.core.target.stateful() || self.dual.is_none())
             && (self.core.target.lanes().is_none() || self.drafter.lanes().is_some())
+    }
+
+    /// Whether finished slots keep exact recurrent tails and checkpoints.
+    pub(crate) fn exact(&self) -> bool {
+        self.can_reuse() && self.core.target.stateful()
     }
 
     fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
@@ -644,19 +662,20 @@ impl BatchMtp<'_> {
             let solo_admit = self.dual.is_some()
                 && !self.can_batch_dflash()
                 && self.mode.solo(self.flight(), admitted.len());
-            let can_reuse = self.can_reuse();
+            let (can_reuse, exact) = (self.can_reuse(), self.exact());
             for mut item in admitted {
                 let item_reuse = can_reuse && !self.core.target.has_slot_visual(item.slot);
                 if follower && let Some(kept) = &mut self.core.kept {
-                    let Some((slot, _)) =
-                        crate::batch_dual::admit_one(kept, &item.request.tokens, item_reuse)
-                    else {
-                        return Err(Error::RowPlace);
-                    };
-                    debug_assert_eq!(slot, item.slot);
+                    let adopt = kept.admit_mtp(&item.request.tokens, item_reuse, exact);
+                    item.adopt = adopt.ok_or(Error::RowPlace)?;
+                    debug_assert_eq!(item.adopt.slot, item.slot);
                 }
+                let tokens = &item.request.tokens;
                 let skip =
-                    self.restore_store_mtp(item.slot, &item.request.tokens, item.skip, item_reuse)?;
+                    self.restore_store_mtp(item.slot, tokens, item.adopt.skip, item_reuse)?;
+                let adopt = std::mem::take(&mut item.adopt);
+                self.snaps
+                    .adopt(self.core.target, item.slot, adopt, &tokens[..skip])?;
                 notify_kept(&mut item.sink, skip);
                 let n = item.request.tokens.len();
                 let win = solo_admit
@@ -718,7 +737,9 @@ impl BatchMtp<'_> {
         }
         let n = seq.request.tokens.len();
         let pos0 = seq.pos;
+        let split = usize::from(self.exact()) * EXACT_TAIL_SPLIT;
         let len = prefill_len(n, pos0, self.core.prefill_chunk, seq.request.fast_greedy());
+        let len = split_len(n, pos0, len, split);
         let dual_widths = self.dual.as_ref().map(|p| (p.d_width, p.m_width));
         let mut rows = Vec::with_capacity(len);
         let chunk = &seq.request.tokens[pos0..pos0 + len];
@@ -794,6 +815,9 @@ impl BatchMtp<'_> {
                     true,
                 )?;
                 seq.mtp_valid = pos0 + len;
+                let on = self.exact();
+                self.snaps
+                    .save(on, self.core.target, seq.slot, (pos0 + len, n))?;
             }
             seq.pos = pos0 + len;
             self.prefilling.push_front(seq);
@@ -807,15 +831,17 @@ impl BatchMtp<'_> {
             seq.mtp_valid,
             true,
         )?;
+        let mut shifted = act.request.tokens[pos0 + 1..].to_vec();
+        shifted.push(act.anchor);
         if ended {
+            self.write_final(&mut act, pos0, &shifted, &taps)?;
             self.retire_slot(act.slot, act.history, act.mtp_valid);
             return Ok(());
         }
+        self.snaps
+            .save(self.exact(), self.core.target, act.slot, (n, n))?;
         act.spec = self.spec_len.fresh();
         act.draft_vocab = DraftVocabState::new(&act.history, self.core.target.draft_vocab_cap());
-        let mut shifted = Vec::with_capacity(len);
-        shifted.extend_from_slice(&act.request.tokens[pos0 + 1..]);
-        shifted.push(act.anchor);
         if seq.solo_mode {
             let (dt, mt) = self.split_dual_taps(taps, len)?;
             let skip = seq.drop_before.saturating_sub(pos0);
@@ -857,9 +883,10 @@ impl BatchMtp<'_> {
         let mut jobs: Vec<DraftJob> = Vec::with_capacity(s_count);
         let mut finished: Vec<bool> = vec![false; s_count];
         let mut keep = vec![false; rows.len()];
+        let mut ends = Vec::new();
         for (i, &(off, k)) in spans.iter().enumerate() {
             let (old_start, prev_emitted) = (self.active[i].start as u32, self.active[i].emitted);
-            let (accepted, committed, done) = self.active[i].apply_verify(
+            let (accepted, mut committed, done) = self.active[i].apply_verify(
                 k,
                 off,
                 &mut out,
@@ -883,6 +910,9 @@ impl BatchMtp<'_> {
             seq.history.extend_from_slice(&committed);
             if fin {
                 finished[i] = true;
+                seq.history.truncate(old_start as usize + keep_n + 1);
+                committed.truncate(keep_n);
+                ends.push((i, off, old_start, committed));
                 continue;
             }
             let avail = self.depth.min(seq.room(self.core.max_ctx));
@@ -896,11 +926,14 @@ impl BatchMtp<'_> {
                     tap_row_off: off,
                     avail,
                 });
+            } else {
+                ends.push((i, off, old_start, committed));
             }
         }
         if peek {
             self.core.target.commit_rows(&keep)?;
         }
+        self.write_ends(ends, &raw_taps)?;
         let survivors = finished.iter().filter(|&&f| !f).count();
         let flight = mode::Flight {
             active: survivors,
