@@ -1,8 +1,8 @@
 //! Fused CUDA RMSNorm with output activation gate.
 
+use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, target};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
     load_key,
@@ -12,22 +12,6 @@ const WARP_LANES: usize = 32;
 pub(crate) const SMALL_ROW_LIMIT: usize = 256;
 pub(crate) const MAX_ROWS: usize = (u32::MAX as usize) - 4;
 pub(crate) const MAX_WIDTH: usize = (u32::MAX as usize) - 128;
-
-fn form_bf16(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        "f32" => Some(false),
-        "bf16" => Some(true),
-        _ => None,
-    }
-}
-
-fn flag_bf16(flags: u8, bit: u8) -> bool {
-    (flags & (1 << bit)) != 0
-}
-
-fn flag_bytes(flags: u8, bit: u8, elems: usize) -> f64 {
-    (if flag_bf16(flags, bit) { 2 } else { 4 } * elems) as f64
-}
 
 fn pick_entry(warps: usize, flags: u8) -> &'static str {
     match (warps, flags) {
@@ -63,11 +47,7 @@ fn kernel_name(flags: u8) -> &'static str {
     emits = ng_emits,
     source = ng_source(self),
     launches = ng_launches,
-    shape = Shape::Grid {
-        across: self.rows.div_ceil(self.warps),
-        down: 1,
-        threads: self.warps * WARP_LANES,
-    },
+    shape = Shape::grid((self.rows.div_ceil(self.warps), 1), self.warps * WARP_LANES),
     load = ng_load,
     load_key = load_key((
         self.rows,
@@ -196,6 +176,7 @@ struct NgSite {
     silu: bool,
     rows: usize,
     width: usize,
+    warps: usize,
     flags: u8,
 }
 
@@ -261,9 +242,9 @@ fn match_site(tree: &Tree, at: T) -> Option<NgSite> {
             continue;
         }
         let rows = len / width;
-        if check_bounds(rows, width).is_none() {
+        let Some(warps) = check_bounds(rows, width) else {
             continue;
-        }
+        };
         let flags = u8::from(x_bf16)
             | (u8::from(w_bf16) << 1)
             | (u8::from(z_bf16) << 2)
@@ -276,59 +257,39 @@ fn match_site(tree: &Tree, at: T) -> Option<NgSite> {
             silu,
             rows,
             width,
+            warps,
             flags,
         });
     }
     None
 }
 
-fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
+fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
     let site = match_site(tree, at)?;
-    let warps = if site.rows <= SMALL_ROW_LIMIT { 1 } else { 4 };
-    let target = Target {
-        rows: site.rows as u64,
-        chip: &tree.chip,
-    };
     let kernel = NormGateCuda {
         rows: site.rows,
         width: site.width,
-        warps,
+        warps: site.warps,
         eps: site.eps,
         silu: site.silu,
         flags: site.flags,
-        tune: port.tune(&tree.knobs, &target),
+        tune: port.tune(&tree.knobs, &target(tree, site.rows)),
     };
-    Some(vec![Draft::new(
+    Some(Ok(vec![Draft::new(
         kernel,
         [site.x, site.w, site.z],
         site.rows * site.width,
-    )])
+    )]))
 }
 
-mod base {
-    use super::{Draft, T, Tree, propose};
-
-    tessera_lower::kernel_base! {
-        abstract {}
-        concrete {
-            w1_threads: NG_W1_THREADS = 32;
-            w1_min_groups: NG_W1_MIN_GROUPS = 8;
-            w4_threads: NG_W4_THREADS = 128;
-            w4_min_groups: NG_W4_MIN_GROUPS = 4;
-        }
-    }
-
-    const fn required(_: &Port) -> &'static [&'static str] {
-        &["w1_threads", "w1_min_groups", "w4_threads", "w4_min_groups"]
-    }
-
-    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-        propose(tree, at, port).map(Ok)
-    }
-}
-
-tessera_lower::kernel_module! {
+kernel_file! {
     file = "norm_gate.cu",
-    base = base,
     rule = "norm_gate_cuda",
+    check = propose,
+    concrete {
+        w1_threads: NG_W1_THREADS = 32;
+        w1_min_groups: NG_W1_MIN_GROUPS = 8;
+        w4_threads: NG_W4_THREADS = 128;
+        w4_min_groups: NG_W4_MIN_GROUPS = 4;
+    }
 }

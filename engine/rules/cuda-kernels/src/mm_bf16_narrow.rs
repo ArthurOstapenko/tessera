@@ -1,8 +1,8 @@
 //! Streaming multi-row narrow BF16 matmul rule on CUDA.
 
+use crate::kit::{LeafMm, form_bf16, kernel_file, leaf_mm, target};
 use tessera_graph::Order;
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::module::Target;
+use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Tree, load_key,
 };
@@ -16,53 +16,37 @@ const MIN_K: usize = 64;
 const MAX_ROWS: usize = 1 << 24;
 const MAX_K: usize = 1 << 24;
 
-const ELEM_ENTRIES: [&str; 4] = [
-    "cuda_mm_bf16_narrow_elem_f32_f32",
-    "cuda_mm_bf16_narrow_elem_f32_bf16",
-    "cuda_mm_bf16_narrow_elem_bf16_f32",
-    "cuda_mm_bf16_narrow_elem_bf16_bf16",
-];
-
-const ROW4_ENTRIES: [&str; 4] = [
-    "cuda_mm_bf16_narrow_row4_f32_f32",
-    "cuda_mm_bf16_narrow_row4_f32_bf16",
-    "cuda_mm_bf16_narrow_row4_bf16_f32",
-    "cuda_mm_bf16_narrow_row4_bf16_bf16",
-];
-
-const ROW16_ENTRIES: [&str; 4] = [
-    "cuda_mm_bf16_narrow_row16_f32_f32",
-    "cuda_mm_bf16_narrow_row16_f32_bf16",
-    "cuda_mm_bf16_narrow_row16_bf16_f32",
-    "cuda_mm_bf16_narrow_row16_bf16_bf16",
-];
-
-fn form_bf16(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        n if n == F32_FORM.name() => Some(false),
-        n if n == BF16_FORM.name() => Some(true),
-        _ => None,
-    }
+/// One launch tier. Entries index by input and output form.
+struct Tier {
+    entries: [&'static str; 4],
+    smem: usize,
 }
 
-fn nm_entry(m: usize, n: usize, x_bf16: bool, y_bf16: bool) -> &'static str {
-    let io = usize::from(x_bf16) * 2 + usize::from(y_bf16);
-    if m <= SMALL_M_MAX {
-        ELEM_ENTRIES[io]
-    } else if n <= 4 {
-        ROW4_ENTRIES[io]
-    } else {
-        ROW16_ENTRIES[io]
-    }
+macro_rules! nm_tier {
+    ($name:literal, $smem:expr) => {
+        Tier {
+            entries: [
+                concat!("cuda_mm_bf16_narrow_", $name, "_f32_f32"),
+                concat!("cuda_mm_bf16_narrow_", $name, "_f32_bf16"),
+                concat!("cuda_mm_bf16_narrow_", $name, "_bf16_f32"),
+                concat!("cuda_mm_bf16_narrow_", $name, "_bf16_bf16"),
+            ],
+            smem: $smem,
+        }
+    };
 }
 
-fn nm_smem(m: usize, n: usize) -> usize {
+const ELEM: Tier = nm_tier!("elem", 8 * 4);
+const ROW4: Tier = nm_tier!("row4", 8 * 4 * 4);
+const ROW16: Tier = nm_tier!("row16", 8 * 16 * 4);
+
+fn pick_tier(m: usize, n: usize) -> &'static Tier {
     if m <= SMALL_M_MAX {
-        8 * 4
+        &ELEM
     } else if n <= 4 {
-        8 * 4 * 4
+        &ROW4
     } else {
-        8 * 16 * 4
+        &ROW16
     }
 }
 
@@ -125,11 +109,12 @@ fn nm_emits(k: &NarrowMm, form: &dyn Stored) -> bool {
 }
 
 fn nm_needs(k: &NarrowMm) -> Needs {
-    PORT.module.needs(nm_smem(k.m, k.n), THREADS)
+    PORT.module.needs(pick_tier(k.m, k.n).smem, THREADS)
 }
 
 fn nm_source(k: &NarrowMm) -> Source {
-    PORT.source(k.tune, nm_entry(k.m, k.n, k.x_bf16, k.y_bf16))
+    let io = usize::from(k.x_bf16) * 2 + usize::from(k.y_bf16);
+    PORT.source(k.tune, pick_tier(k.m, k.n).entries[io])
 }
 
 fn nm_load(k: &NarrowMm, _: usize) -> Option<Load> {
@@ -186,29 +171,20 @@ fn nm_launches(k: &NarrowMm, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
+fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
     let y_bf16 = form_bf16(tree.node(at).form)?;
     let site = site::match_site(tree, at)?;
-    let mat = tree.node(site.mat);
-    let (x, w) = (mat.args[0], mat.args[1]);
-    if !tree.leaf(w) || tree.node(w).form.name() != BF16_FORM.name() {
-        return None;
-    }
-    let x_bf16 = form_bf16(tree.node(x).form)?;
-    let [n, k] = tree.node(w).shape[..] else {
-        return None;
+    let limits = |n: usize, k: usize| {
+        n != 0 && n <= MAX_N && (MIN_K..=MAX_K).contains(&k) && k.is_multiple_of(8)
     };
-    if n == 0 || n > MAX_N || !(MIN_K..=MAX_K).contains(&k) || !k.is_multiple_of(8) {
-        return None;
-    }
-    if tree.node(x).shape.last() != Some(&k) || tree.node(at).shape.last() != Some(&n) {
-        return None;
-    }
-    let total_x = tree.elements(x);
-    if total_x == 0 || !total_x.is_multiple_of(k) {
-        return None;
-    }
-    let m = total_x / k;
+    let LeafMm {
+        x,
+        w,
+        rows: m,
+        n,
+        k,
+        x_bf16,
+    } = leaf_mm(tree, site.mat, at, limits)?;
     if !(2..=MAX_ROWS).contains(&m) || tree.elements(at) != m.checked_mul(n)? {
         return None;
     }
@@ -225,10 +201,6 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> 
         .and_then(|o| form_bf16(tree.node(o).form))
         .unwrap_or(false);
     let flags = u32::from(o_bf16) | site.round_flags;
-    let target = Target {
-        rows: m as u64,
-        chip: &tree.chip,
-    };
     let kernel = NarrowMm {
         m,
         n,
@@ -239,35 +211,17 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> 
         x_bf16,
         y_bf16,
         flags,
-        tune: port.tune(&tree.knobs, &target),
+        tune: port.tune(&tree.knobs, &target(tree, m)),
     };
     let reads = [x, w].into_iter().chain(site.other);
-    Some(vec![Draft::new(kernel, reads, m * n)])
+    Some(Ok(vec![Draft::new(kernel, reads, m * n)]))
 }
 
-mod base {
-    use super::{Draft, T, Tree, propose};
-
-    const REQUIRED: &[&str] = &["threads"];
-
-    tessera_lower::kernel_base! {
-        abstract {}
-        concrete {
-            threads: NM_THREADS = 256;
-        }
-    }
-
-    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-        propose(tree, at, port).map(Ok)
-    }
-
-    const fn required(_: &Port) -> &'static [&'static str] {
-        REQUIRED
-    }
-}
-
-tessera_lower::kernel_module! {
+kernel_file! {
     file = "mm_bf16_narrow.cu",
-    base = base,
     rule = "cuda_mm_bf16_narrow",
+    check = propose,
+    concrete {
+        threads: NM_THREADS = 256;
+    }
 }

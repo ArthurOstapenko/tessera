@@ -1,41 +1,26 @@
 //! Single-row fused CUDA SwiGLU GEMV and scalar-gated down+residual GEMV.
 
+use crate::kit::{kernel_file, target};
 use tessera_device::{cuda_rule, f32_only};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree, load_key,
 };
 
 const WARPS: usize = 2;
 const THREADS: usize = WARPS * 32;
 pub(crate) const MAX_ROWS: usize = (u32::MAX as usize) - WARPS;
 pub(crate) const MAX_K: usize = (u32::MAX as usize) - 256;
+const STEP_K: f64 = 256.0;
 
-mod base {
-    use super::*;
-
-    tessera_lower::kernel_base! {
-        abstract {}
-        concrete {
-            min_groups: SMLP_MIN_GROUPS = 8;
-        }
-    }
-
-    const fn required(_: &Port) -> &'static [&'static str] {
-        &["min_groups"]
-    }
-
-    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-        propose_swiglu(tree, at, port).map(Ok)
-    }
-}
-
-tessera_lower::kernel_module! {
+kernel_file! {
     file = "shared_mlp.cu",
-    base = base,
     rule = "shared_swiglu_cuda",
+    check = propose_swiglu,
+    concrete {
+        min_groups: SMLP_MIN_GROUPS = 8;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,11 +46,6 @@ impl WeightKind {
             Self::Mxfp8 => (k / 32).checked_mul(33),
             Self::Int4 => (k / 32).checked_mul(18),
         }
-    }
-
-    fn step_k(self) -> f64 {
-        let _ = self;
-        256.0
     }
 
     fn trip_ops(self, dual: bool) -> Ops {
@@ -100,6 +80,29 @@ impl WeightKind {
     }
 }
 
+macro_rules! smlp_entry {
+    ($kind:expr, $op:literal) => {
+        match $kind {
+            WeightKind::Bf16 => concat!("smlp_", $op, "_bf16"),
+            WeightKind::Mxfp8 => concat!("smlp_", $op, "_mxfp8"),
+            WeightKind::Int4 => concat!("smlp_", $op, "_int4"),
+        }
+    };
+}
+
+fn smlp_load(n: usize, k: usize, kind: WeightKind, dual: bool, reads: Vec<f64>) -> Option<Load> {
+    Some(Load {
+        threads: n.div_ceil(WARPS) * THREADS,
+        group: THREADS,
+        trips: (k as f64 / STEP_K).max(1.0),
+        trip: kind.trip_ops(dual),
+        reads,
+        written: (4 * n) as f64,
+        flight: 512.0,
+        ..Load::default()
+    })
+}
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = self.form.suffixed("shared_swiglu_cuda"),
@@ -110,13 +113,9 @@ impl WeightKind {
     needs = PORT.module.needs(0, THREADS),
     accepts = swiglu_accepts,
     emits = f32_only,
-    source = swiglu_source(self),
+    source = PORT.source(self.tune, smlp_entry!(self.kind, "swiglu")),
     launches = swiglu_launches,
-    shape = Shape::Grid {
-        across: self.n.div_ceil(WARPS),
-        down: 1,
-        threads: THREADS,
-    },
+    shape = Shape::grid((self.n.div_ceil(WARPS), 1), THREADS),
     load = swiglu_load,
     load_key = load_key((self.n, self.k, self.kind, self.tune)),
 )]
@@ -136,28 +135,10 @@ fn swiglu_accepts(k: &SharedSwigluCuda, input: usize, form: &dyn Stored) -> bool
     }
 }
 
-fn swiglu_source(k: &SharedSwigluCuda) -> Source {
-    let entry = match k.kind {
-        WeightKind::Bf16 => "smlp_swiglu_bf16",
-        WeightKind::Mxfp8 => "smlp_swiglu_mxfp8",
-        WeightKind::Int4 => "smlp_swiglu_int4",
-    };
-    PORT.source(k.tune, entry)
-}
-
 fn swiglu_load(k: &SharedSwigluCuda, _: usize) -> Option<Load> {
-    let groups = k.n.div_ceil(WARPS);
     let w_bytes = k.form.bytes(k.n * k.k) as f64;
-    Some(Load {
-        threads: groups * THREADS,
-        group: THREADS,
-        trips: (k.k as f64 / k.kind.step_k()).max(1.0),
-        trip: k.kind.trip_ops(true),
-        reads: vec![w_bytes, w_bytes, (4 * k.k) as f64],
-        written: (4 * k.n) as f64,
-        flight: 512.0,
-        ..Load::default()
-    })
+    let reads = vec![w_bytes, w_bytes, (4 * k.k) as f64];
+    smlp_load(k.n, k.k, k.kind, true, reads)
 }
 
 fn swiglu_launches(k: &SharedSwigluCuda, step: &Step) -> Vec<Launch> {
@@ -188,13 +169,9 @@ fn swiglu_launches(k: &SharedSwigluCuda, step: &Step) -> Vec<Launch> {
     needs = PORT.module.needs(0, THREADS),
     accepts = down_accepts,
     emits = f32_only,
-    source = down_source(self),
+    source = PORT.source(self.tune, smlp_entry!(self.kind, "down")),
     launches = down_launches,
-    shape = Shape::Grid {
-        across: self.n.div_ceil(WARPS),
-        down: 1,
-        threads: THREADS,
-    },
+    shape = Shape::grid((self.n.div_ceil(WARPS), 1), THREADS),
     load = down_load,
     load_key = load_key((self.n, self.k, self.kind, self.has_residual, self.tune)),
 )]
@@ -216,31 +193,12 @@ fn down_accepts(k: &SharedDownScaledCuda, input: usize, form: &dyn Stored) -> bo
     }
 }
 
-fn down_source(k: &SharedDownScaledCuda) -> Source {
-    let entry = match k.kind {
-        WeightKind::Bf16 => "smlp_down_bf16",
-        WeightKind::Mxfp8 => "smlp_down_mxfp8",
-        WeightKind::Int4 => "smlp_down_int4",
-    };
-    PORT.source(k.tune, entry)
-}
-
 fn down_load(k: &SharedDownScaledCuda, _: usize) -> Option<Load> {
-    let groups = k.n.div_ceil(WARPS);
     let mut reads = vec![k.form.bytes(k.n * k.k) as f64, (4 * k.k) as f64, 4.0];
     if k.has_residual {
         reads.push((4 * k.n) as f64);
     }
-    Some(Load {
-        threads: groups * THREADS,
-        group: THREADS,
-        trips: (k.k as f64 / k.kind.step_k()).max(1.0),
-        trip: k.kind.trip_ops(false),
-        reads,
-        written: (4 * k.n) as f64,
-        flight: 512.0,
-        ..Load::default()
-    })
+    smlp_load(k.n, k.k, k.kind, false, reads)
 }
 
 fn down_launches(k: &SharedDownScaledCuda, step: &Step) -> Vec<Launch> {
@@ -276,34 +234,26 @@ pub(crate) fn check_single_row_bounds(kind: WeightKind, n: usize, k: usize) -> O
 
 /// Peels unshared views down to a 1-element `f32` scalar.
 fn peel_scalar_scale(tree: &Tree, mut t: T) -> Option<T> {
-    let mut saw_expand = false;
     while !tree.root(t) {
         let node = tree.node(t);
         if node.form.name() != "f32" {
             return None;
         }
         match node.term {
-            Term::Op(Op::View(View::Expand { .. })) => {
-                saw_expand = true;
-                t = *node.args.first()?;
-            }
-            Term::Op(Op::View(View::Reshape(_))) => {
+            Term::Op(Op::View(View::Expand { .. } | View::Reshape(_))) => {
                 t = *node.args.first()?;
             }
             _ => break,
         }
     }
-    if (saw_expand || tree.elements(t) == 1)
-        && tree.elements(t) == 1
-        && tree.node(t).form.name() == "f32"
-    {
-        Some(t)
-    } else {
-        None
-    }
+    (tree.elements(t) == 1 && tree.node(t).form.name() == "f32").then_some(t)
 }
 
-fn propose_swiglu(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
+fn propose_swiglu(
+    tree: &Tree,
+    at: T,
+    port: &'static base::Port,
+) -> Option<Result<Vec<Draft>, String>> {
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Mul) || node.form.name() != "f32" {
         return None;
@@ -364,18 +314,14 @@ fn propose_swiglu(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<D
             continue;
         };
         check_single_row_bounds(kind, n, k)?;
-        let target = Target {
-            rows: 1,
-            chip: &tree.chip,
-        };
         let kernel = SharedSwigluCuda {
             n,
             k,
             kind,
             form: wg_node.form,
-            tune: port.tune(&tree.knobs, &target),
+            tune: port.tune(&tree.knobs, &target(tree, 1)),
         };
-        return Some(vec![Draft::new(kernel, [x_g, w_gate, w_up], n)]);
+        return Some(Ok(vec![Draft::new(kernel, [x_g, w_gate, w_up], n)]));
     }
     None
 }
@@ -445,69 +391,52 @@ fn match_scaled_matmul(tree: &Tree, mul_t: T) -> Option<ScaledDownSite> {
     None
 }
 
+/// Matches a scaled matmul plus an `f32` residual.
+fn match_down_add(tree: &Tree, at: T) -> Option<(ScaledDownSite, T)> {
+    let [a, b] = tree.node(at).args[..] else {
+        return None;
+    };
+    if a == b {
+        return None;
+    }
+    for (mul_t, residual) in [(a, b), (b, a)] {
+        if tree.root(mul_t) || tree.node(residual).form.name() != "f32" {
+            continue;
+        }
+        let Some(site) = match_scaled_matmul(tree, mul_t) else {
+            continue;
+        };
+        if tree.elements(residual) != site.n || tree.elements(at) != site.n {
+            continue;
+        }
+        return Some((site, residual));
+    }
+    None
+}
+
 fn propose_down_scaled(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
     if node.form.name() != "f32" {
         return None;
     }
-    if node.term == Term::Stage(Stage::Add) {
-        let [a, b] = node.args[..] else {
-            return None;
-        };
-        if a == b {
-            return None;
+    let (site, residual) = match node.term {
+        Term::Stage(Stage::Add) => {
+            let (site, residual) = match_down_add(tree, at)?;
+            (site, Some(residual))
         }
-        for (mul_t, residual) in [(a, b), (b, a)] {
-            if tree.root(mul_t) || tree.node(residual).form.name() != "f32" {
-                continue;
-            }
-            let Some(site) = match_scaled_matmul(tree, mul_t) else {
-                continue;
-            };
-            if tree.elements(residual) != site.n || tree.elements(at) != site.n {
-                continue;
-            }
-            let target = Target {
-                rows: 1,
-                chip: &tree.chip,
-            };
-            let kernel = SharedDownScaledCuda {
-                n: site.n,
-                k: site.k,
-                kind: site.kind,
-                has_residual: true,
-                form: site.form,
-                tune: PORT.tune(&tree.knobs, &target),
-            };
-            return Some(vec![Draft::new(
-                kernel,
-                [site.x, site.w, site.scale, residual],
-                site.n,
-            )]);
-        }
-        return None;
-    }
-    if node.term == Term::Stage(Stage::Mul) {
-        let site = match_scaled_matmul(tree, at)?;
-        let target = Target {
-            rows: 1,
-            chip: &tree.chip,
-        };
-        let kernel = SharedDownScaledCuda {
-            n: site.n,
-            k: site.k,
-            kind: site.kind,
-            has_residual: false,
-            form: site.form,
-            tune: PORT.tune(&tree.knobs, &target),
-        };
-        return Some(vec![Draft::new(
-            kernel,
-            [site.x, site.w, site.scale],
-            site.n,
-        )]);
-    }
-    None
+        Term::Stage(Stage::Mul) => (match_scaled_matmul(tree, at)?, None),
+        _ => return None,
+    };
+    let kernel = SharedDownScaledCuda {
+        n: site.n,
+        k: site.k,
+        kind: site.kind,
+        has_residual: residual.is_some(),
+        form: site.form,
+        tune: PORT.tune(&tree.knobs, &target(tree, 1)),
+    };
+    let reads = [site.x, site.w, site.scale].into_iter().chain(residual);
+    Some(vec![Draft::new(kernel, reads, site.n)])
 }
 
 cuda_rule!("shared_down_scaled_cuda", propose_down_scaled);

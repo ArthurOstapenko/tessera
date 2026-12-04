@@ -1,31 +1,16 @@
 //! Fused 4-stream mHC Sinkhorn and mix kernels.
 
+use crate::kit::{form_bf16, kernel_file, strip_reshapes, target};
 use base::Tune;
 use tessera_device::{Backend, needs};
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree, load_key,
 };
 
-fn plain_f32_or_bf16(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        "f32" => Some(false),
-        "bf16" => Some(true),
-        _ => None,
-    }
-}
-
 fn form_matches(is_bf16: bool, form: &dyn Stored) -> bool {
-    plain_f32_or_bf16(form) == Some(is_bf16)
-}
-
-fn strip_reshapes(tree: &Tree, mut t: T) -> T {
-    while !tree.root(t) && matches!(tree.node(t).term, Term::Op(Op::View(View::Reshape(_)))) {
-        t = tree.node(t).args[0];
-    }
-    t
+    form_bf16(form) == Some(is_bf16)
 }
 
 fn is_swap_last2(order: &[u32], rank: usize) -> bool {
@@ -279,11 +264,7 @@ fn mhc_launches(k: &Mhc, step: &Step) -> Vec<Launch> {
                 Arg::count(usize::from(in_bf16)),
                 Arg::count(usize::from(out_bf16)),
             ],
-            shape: Shape::Grid {
-                across: rows.div_ceil(8).max(1),
-                down: 1,
-                threads: 128,
-            },
+            shape: Shape::grid((rows.div_ceil(8).max(1), 1), 128),
         }],
         MhcKind::PostMix {
             rows,
@@ -310,11 +291,7 @@ fn mhc_launches(k: &Mhc, step: &Step) -> Vec<Launch> {
                     Arg::count(usize::from(c_bf16)),
                     Arg::count(usize::from(o_bf16)),
                 ],
-                shape: Shape::Grid {
-                    across: total.div_ceil(256).max(1),
-                    down: 1,
-                    threads: 256,
-                },
+                shape: Shape::grid((total.div_ceil(256).max(1), 1), 256),
             }]
         }
         MhcKind::ScaleBias {
@@ -337,11 +314,7 @@ fn mhc_launches(k: &Mhc, step: &Step) -> Vec<Launch> {
                     Arg::count(usize::from(b_bf16)),
                     Arg::count(usize::from(o_bf16)),
                 ],
-                shape: Shape::Grid {
-                    across: total.div_ceil(256),
-                    down: 1,
-                    threads: 256,
-                },
+                shape: Shape::grid((total.div_ceil(256), 1), 256),
             }]
         }
     }
@@ -361,7 +334,7 @@ fn propose_sinkhorn(
     if rank < 2 || end.shape[rank - 2] != 4 || end.shape[rank - 1] != 4 {
         return None;
     }
-    let out_bf16 = plain_f32_or_bf16(writable(end.form))?;
+    let out_bf16 = form_bf16(writable(end.form))?;
 
     // Walk backwards through alternating UnitSum <- Permute(swap last 2).
     let mut cur = at;
@@ -404,7 +377,7 @@ fn propose_sinkhorn(
         return None;
     }
     let src = strip_reshapes(tree, tree.node(sm).args[0]);
-    let in_bf16 = plain_f32_or_bf16(tree.node(src).form)?;
+    let in_bf16 = form_bf16(tree.node(src).form)?;
     let rows: usize = end.shape[..rank - 2].iter().product();
     let kernel = Mhc {
         kind: MhcKind::Sinkhorn {
@@ -516,11 +489,11 @@ fn propose_post_mix(
             match_mixed(tree, b, rows, dim, rank)
                 .and_then(|m| match_scaled_y(tree, a, rows, dim, rank).map(|s| (m, s)))
         })?;
-    let h_bf16 = plain_f32_or_bf16(tree.node(hyper).form)?;
-    let y_bf16 = plain_f32_or_bf16(tree.node(y).form)?;
-    let p_bf16 = plain_f32_or_bf16(tree.node(post).form)?;
-    let c_bf16 = plain_f32_or_bf16(tree.node(comb_t).form)?;
-    let o_bf16 = plain_f32_or_bf16(writable(end.form))?;
+    let h_bf16 = form_bf16(tree.node(hyper).form)?;
+    let y_bf16 = form_bf16(tree.node(y).form)?;
+    let p_bf16 = form_bf16(tree.node(post).form)?;
+    let c_bf16 = form_bf16(tree.node(comb_t).form)?;
+    let o_bf16 = form_bf16(writable(end.form))?;
     let kernel = Mhc {
         kind: MhcKind::PostMix {
             rows,
@@ -638,10 +611,10 @@ fn propose_scale_bias(
         Some((proj, scale, base))
     };
     let (proj, scale, base) = try_pair(a, b).or_else(|| try_pair(b, a))?;
-    let p_bf16 = plain_f32_or_bf16(tree.node(proj).form)?;
-    let s_bf16 = plain_f32_or_bf16(tree.node(scale).form)?;
-    let b_bf16 = plain_f32_or_bf16(tree.node(base).form)?;
-    let o_bf16 = plain_f32_or_bf16(writable(end.form))?;
+    let p_bf16 = form_bf16(tree.node(proj).form)?;
+    let s_bf16 = form_bf16(tree.node(scale).form)?;
+    let b_bf16 = form_bf16(tree.node(base).form)?;
+    let o_bf16 = form_bf16(writable(end.form))?;
     Some(vec![Draft::new(
         Mhc {
             kind: MhcKind::ScaleBias {
@@ -659,38 +632,20 @@ fn propose_scale_bias(
     )])
 }
 
-mod base {
-    use super::{Draft, T, Target, Tree, propose_post_mix, propose_scale_bias, propose_sinkhorn};
-
-    tessera_lower::kernel_base! {
-        abstract {}
-        concrete {
-            sinkhorn_threads: MHC_SINKHORN_THREADS = 128;
-            mix_threads: MHC_MIX_THREADS = 256;
-        }
-    }
-
-    const fn required(_: &Port) -> &'static [&'static str] {
-        &["sinkhorn_threads", "mix_threads"]
-    }
-
-    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-        let tune = port.tune(
-            &tree.knobs,
-            &Target {
-                rows: 0,
-                chip: &tree.chip,
-            },
-        );
-        propose_sinkhorn(tree, at, port, tune)
-            .or_else(|| propose_post_mix(tree, at, port, tune))
-            .or_else(|| propose_scale_bias(tree, at, port, tune))
-            .map(Ok)
-    }
+fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
+    let tune = port.tune(&tree.knobs, &target(tree, 0));
+    propose_sinkhorn(tree, at, port, tune)
+        .or_else(|| propose_post_mix(tree, at, port, tune))
+        .or_else(|| propose_scale_bias(tree, at, port, tune))
+        .map(Ok)
 }
 
-tessera_lower::kernel_module! {
+kernel_file! {
     file = "mhc.cu",
-    base = base,
     rule = "cuda_mhc",
+    check = check,
+    concrete {
+        sinkhorn_threads: MHC_SINKHORN_THREADS = 128;
+        mix_threads: MHC_MIX_THREADS = 256;
+    }
 }

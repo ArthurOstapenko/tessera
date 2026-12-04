@@ -1,9 +1,9 @@
 //! Fused CUDA HyperConn pre-mix kernels: down+inject and up-mix.
 
+use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, leaf_mm, target};
 use tessera_device::{Backend, needs};
 use tessera_graph::{Act, Op, Order, Stage};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::module::Target;
+use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree,
     load_key,
@@ -20,30 +20,14 @@ const MAX_ROWS: usize = 1 << 24;
 const MAX_DIM: usize = 1 << 20;
 const MAX_DOWN_INJ_COLS: usize = 512;
 
-mod base {
-    use super::{Draft, T, Tree, check_hc_down_inject};
-
-    tessera_lower::kernel_base! {
-        abstract {}
-        concrete {
-            hcm_threads: HCM_THREADS = 256;
-            hcm_groups: HCM_GROUPS = 2;
-        }
-    }
-
-    const fn required(_: &Port) -> &'static [&'static str] {
-        &["hcm_threads", "hcm_groups"]
-    }
-
-    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-        check_hc_down_inject(tree, at, port)
-    }
-}
-
-tessera_lower::kernel_module! {
+kernel_file! {
     file = "hc_mix.cu",
-    base = base,
     rule = "cuda_hc_down_inject",
+    check = check_hc_down_inject,
+    concrete {
+        hcm_threads: HCM_THREADS = 256;
+        hcm_groups: HCM_GROUPS = 2;
+    }
 }
 
 /// Fused CUDA HyperConn down and inject projections.
@@ -81,26 +65,6 @@ struct HcDownInject {
     /// Bitmask: bit0=hn_bf16, bit1=inj_bf16, bit2=down_bf16.
     flags: u8,
     tune: base::Tune,
-}
-
-fn form_bf16(form: &dyn Stored) -> Option<bool> {
-    let name = form.name();
-    if name == BF16_FORM.name() {
-        Some(true)
-    } else if name == F32_FORM.name() {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn flag_bf16(flags: u8, bit: u8) -> bool {
-    ((flags >> bit) & 1) != 0
-}
-
-fn flag_bytes(flags: u8, bit: u8, elems: usize) -> f64 {
-    let elem_bytes = if flag_bf16(flags, bit) { 2 } else { 4 };
-    (elem_bytes * elems) as f64
 }
 
 fn hc_di_accepts(k: &HcDownInject, i: usize, f: &dyn Stored) -> bool {
@@ -176,39 +140,18 @@ fn match_scaled_mm(tree: &Tree, at: T) -> Option<(T, T, usize, usize, usize, f32
         return None;
     };
     let mat_id = sc.args[0];
-    if tree.root(mat_id) {
+    if tree.root(mat_id) || tree.node(mat_id).term != Term::Op(Op::Matmul) {
         return None;
     }
-    let mat = tree.node(mat_id);
-    if mat.term != Term::Op(Op::Matmul) {
+    let limits = |n: usize, k: usize| n != 0 && k != 0 && k <= MAX_DIM && k.is_multiple_of(32);
+    let m = leaf_mm(tree, mat_id, at, limits)?;
+    if !m.x_bf16 && tree.compute_at(mat_id) != Compute::Bf16 {
         return None;
     }
-    let (x_id, w_id) = (mat.args[0], mat.args[1]);
-    if !tree.leaf(w_id) || tree.node(w_id).form.name() != BF16_FORM.name() {
+    if !(MIN_ROWS..=MAX_ROWS).contains(&m.rows) || tree.elements(at) != m.rows * m.n {
         return None;
     }
-    let x_bf16 = form_bf16(tree.node(x_id).form)?;
-    if !x_bf16 && tree.compute_at(mat_id) != Compute::Bf16 {
-        return None;
-    }
-    let [n, k] = tree.node(w_id).shape[..] else {
-        return None;
-    };
-    if n == 0 || k == 0 || k > MAX_DIM || !k.is_multiple_of(32) {
-        return None;
-    }
-    if tree.node(x_id).shape.last() != Some(&k) || tree.node(at).shape.last() != Some(&n) {
-        return None;
-    }
-    let total_x = tree.elements(x_id);
-    if total_x == 0 || !total_x.is_multiple_of(k) {
-        return None;
-    }
-    let rows = total_x / k;
-    if !(MIN_ROWS..=MAX_ROWS).contains(&rows) || tree.elements(at) != rows * n {
-        return None;
-    }
-    Some((x_id, w_id, rows, n, k, scale))
+    Some((m.x, m.w, m.rows, m.n, m.k, scale))
 }
 
 fn check_hc_down_inject(
@@ -272,10 +215,6 @@ fn check_hc_down_inject(
             continue;
         }
         let flags = u8::from(hn_bf16) | (u8::from(inj_bf16) << 1) | (u8::from(dn_bf16) << 2);
-        let target = Target {
-            rows: rows as u64,
-            chip: &tree.chip,
-        };
         let kernel = HcDownInject {
             rows,
             k,
@@ -285,7 +224,7 @@ fn check_hc_down_inject(
             s1_inj,
             s2_inj,
             flags,
-            tune: port.tune(&tree.knobs, &target),
+            tune: port.tune(&tree.knobs, &target(tree, rows)),
         };
         let draft =
             Draft::new(kernel, [hn_id, w_dn_id, w_inj_id], rows * n_inj).also(down_id, rows * n_dn);

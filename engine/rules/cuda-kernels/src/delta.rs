@@ -1,9 +1,9 @@
 //! Native CUDA Gated DeltaNet ragged recurrence and WY rule.
 
+use crate::kit::{kernel_file, target};
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape, Step, T,
     Tree, sites,
@@ -22,41 +22,18 @@ tessera_lower::knob_table! {
     wy_min_rows = WY_MIN_ROWS, knob 17..=65536;
 }
 
-mod base {
-    use super::{Draft, T, Tree, propose_f32};
-
-    tessera_lower::kernel_base! {
-        abstract {}
-        concrete {
-            cdl_threads: CDL_THREADS = 128;
-            cdl_dec_groups: CDL_DEC_GROUPS = 2;
-            cdl_c128_groups: CDL_C128_GROUPS = 3;
-            cdl_c64_groups: CDL_C64_GROUPS = 4;
-            dwy_threads: DWY_THREADS = 512;
-            dwy_groups: DWY_GROUPS = 1;
-        }
-    }
-
-    const fn required(_: &Port) -> &'static [&'static str] {
-        &[
-            "cdl_threads",
-            "cdl_dec_groups",
-            "cdl_c128_groups",
-            "cdl_c64_groups",
-            "dwy_threads",
-            "dwy_groups",
-        ]
-    }
-
-    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-        propose_f32(tree, at, port).map(Ok)
-    }
-}
-
-tessera_lower::kernel_module! {
+kernel_file! {
     file = "delta.cu",
-    base = base,
     rule = "cuda_delta",
+    check = propose_f32,
+    concrete {
+        cdl_threads: CDL_THREADS = 128;
+        cdl_dec_groups: CDL_DEC_GROUPS = 2;
+        cdl_c128_groups: CDL_C128_GROUPS = 3;
+        cdl_c64_groups: CDL_C64_GROUPS = 4;
+        dwy_threads: DWY_THREADS = 512;
+        dwy_groups: DWY_GROUPS = 1;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,11 +132,7 @@ fn delta_launches(k: &CudaDelta, step: &Step) -> Vec<Launch> {
     args.push(Arg::count(store));
     vec![Launch {
         args,
-        shape: Shape::Grid {
-            across: blocks,
-            down: 1,
-            threads,
-        },
+        shape: Shape::grid((blocks, 1), threads),
     }]
 }
 
@@ -186,13 +159,14 @@ fn match_delta(tree: &Tree, at: T) -> Option<(sites::Delta, Vec<Read>)> {
     Some((site, reads))
 }
 
-fn propose_f32(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
+fn propose_f32(
+    tree: &Tree,
+    at: T,
+    port: &'static base::Port,
+) -> Option<Result<Vec<Draft>, String>> {
     let (site, reads) = match_delta(tree, at)?;
-    let target = Target {
-        rows: site.rows.most() as u64,
-        chip: &tree.chip,
-    };
-    let dec_max = Tune::at(&tree.knobs, target).dec_max_rows();
+    let plan = target(tree, site.rows.most());
+    let dec_max = Tune::at(&tree.knobs, plan).dec_max_rows();
     if dec_max > DEC_MAX_ROWS {
         return None;
     }
@@ -206,9 +180,9 @@ fn propose_f32(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draf
         site,
         keeping: tree.keeping(),
         mode,
-        tune: port.tune(&tree.knobs, &target),
+        tune: port.tune(&tree.knobs, &plan),
     };
-    Some(vec![Draft::new(kernel, reads, site.out())])
+    Some(Ok(vec![Draft::new(kernel, reads, site.out())]))
 }
 
 fn propose_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -216,11 +190,8 @@ fn propose_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let (site, reads) = match_delta(tree, at)?;
-    let target = Target {
-        rows: site.rows.most() as u64,
-        chip: &tree.chip,
-    };
-    let wy_min = Tune::at(&tree.knobs, target).wy_min_rows();
+    let plan = target(tree, site.rows.most());
+    let wy_min = Tune::at(&tree.knobs, plan).wy_min_rows();
     if site.key_width != 128 || !site.width.is_multiple_of(128) || site.rows.most() < wy_min {
         return None;
     }
@@ -228,7 +199,7 @@ fn propose_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         site,
         keeping: tree.keeping(),
         mode: DeltaMode::Wy128,
-        tune: PORT.tune(&tree.knobs, &target),
+        tune: PORT.tune(&tree.knobs, &plan),
     };
     Some(vec![Draft::new(kernel, reads, site.out())])
 }

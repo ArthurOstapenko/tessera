@@ -1,9 +1,9 @@
 //! Fused CUDA HyperConn residual injection and grouped RMSNorm.
 
+use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, strip_reshapes, target};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::module::Target;
+use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
 };
@@ -13,54 +13,27 @@ const NORM_THREADS: usize = 320;
 const NORM_SMEM: usize = 40;
 const MAX_HC: usize = 16;
 
-mod base {
-    use super::{Draft, T, Tree, check_hc_post};
-
-    tessera_lower::kernel_base! {
-        abstract {}
-        concrete {
-            hcp_threads: HCP_THREADS = 256;
-            hcp_norm_threads: HCP_NORM_THREADS = 320;
-        }
-    }
-
-    const fn required(_: &Port) -> &'static [&'static str] {
-        &["hcp_threads", "hcp_norm_threads"]
-    }
-
-    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-        check_hc_post(tree, at, port)
-    }
-}
-
-tessera_lower::kernel_module! {
+kernel_file! {
     file = "hc_post.cu",
-    base = base,
     rule = "cuda_hc_post",
-}
-
-fn form_bf16(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        n if n == F32_FORM.name() => Some(false),
-        n if n == BF16_FORM.name() => Some(true),
-        _ => None,
+    check = check_hc_post,
+    concrete {
+        hcp_threads: HCP_THREADS = 256;
+        hcp_norm_threads: HCP_NORM_THREADS = 320;
     }
 }
 
-fn flag_bf16(flags: u8, bit: u8) -> bool {
-    (flags & (1 << bit)) != 0
-}
-
-fn flag_bytes(flags: u8, bit: u8, elems: usize) -> f64 {
-    (if flag_bf16(flags, bit) { 2 } else { 4 } * elems) as f64
+/// Work items in one row.
+fn row_items(hidden: usize) -> usize {
+    if hidden.is_multiple_of(8) {
+        hidden / 8
+    } else {
+        hidden
+    }
 }
 
 fn post_items(rows: usize, hidden: usize) -> usize {
-    if hidden.is_multiple_of(8) {
-        rows * (hidden / 8)
-    } else {
-        rows * hidden
-    }
+    rows * row_items(hidden)
 }
 
 /// Fused CUDA HyperConn stream residual injection without materialized expands.
@@ -119,11 +92,7 @@ fn hc_post_emits(k: &HcPost, f: &dyn Stored) -> bool {
 }
 
 fn hc_post_launches(k: &HcPost, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: post_items(k.rows, k.hidden).div_ceil(THREADS),
-        down: 1,
-        threads: THREADS,
-    };
+    let shape = Shape::grid((post_items(k.rows, k.hidden).div_ceil(THREADS), 1), THREADS);
     let mut args = vec![step.read(0), step.read(1), step.read(2)];
     if k.gated {
         args.push(step.read(3));
@@ -183,13 +152,7 @@ fn peel_expand(tree: &Tree, t: T, want_axis: u32, hshape: &[usize]) -> Option<T>
     {
         return None;
     }
-    let mut cur = src;
-    while !tree.root(cur)
-        && let Term::Op(Op::View(View::Reshape(_))) = tree.node(cur).term
-    {
-        cur = tree.node(cur).args[0];
-    }
-    Some(cur)
+    Some(strip_reshapes(tree, src))
 }
 
 struct PostMatch {
@@ -364,12 +327,7 @@ fn check_hc_post(
     port: &'static base::Port,
 ) -> Option<Result<Vec<Draft>, String>> {
     let m = match_hc_post(tree, at)?;
-    let per_row = if m.hidden.is_multiple_of(8) {
-        m.hidden / 8
-    } else {
-        m.hidden
-    };
-    let items = m.rows.checked_mul(per_row)?;
+    let items = m.rows.checked_mul(row_items(m.hidden))?;
     if i32::try_from(items.div_ceil(THREADS)).is_err() {
         return None;
     }
@@ -381,17 +339,13 @@ fn check_hc_post(
         ),
         None => (m.flags, false, vec![m.hyper, m.y, m.inj]),
     };
-    let target = Target {
-        rows: m.rows as u64,
-        chip: &tree.chip,
-    };
     let k = HcPost {
         rows: m.rows,
         hc: m.hc,
         hidden: m.hidden,
         flags,
         gated,
-        tune: port.tune(&tree.knobs, &target),
+        tune: port.tune(&tree.knobs, &target(tree, m.rows)),
     };
     Some(Ok(vec![Draft::new(k, reads, m.total)]))
 }
@@ -447,11 +401,7 @@ fn hc_pn_emits_at(k: &HcPostNorm, output: usize, f: &dyn Stored) -> bool {
 }
 
 fn hc_pn_launches(k: &HcPostNorm, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: k.rows * k.hc,
-        down: 1,
-        threads: NORM_THREADS,
-    };
+    let shape = Shape::grid((k.rows * k.hc, 1), NORM_THREADS);
     let mut args = vec![step.read(0), step.read(1), step.read(2), step.read(3)];
     if k.gated {
         args.push(step.read(4));
@@ -586,10 +536,6 @@ fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
             ),
             None => (base_flags, false, vec![pm.hyper, pm.y, pm.inj, gain_id]),
         };
-        let target = Target {
-            rows: pm.rows as u64,
-            chip: &tree.chip,
-        };
         let kernel = HcPostNorm {
             rows: pm.rows,
             hc: pm.hc,
@@ -597,7 +543,7 @@ fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
             eps,
             flags,
             gated,
-            tune: PORT.tune(&tree.knobs, &target),
+            tune: PORT.tune(&tree.knobs, &target(tree, pm.rows)),
         };
         let draft = Draft::new(kernel, reads, pm.total).also(post_id, pm.total);
         return Some(Ok(vec![draft]));

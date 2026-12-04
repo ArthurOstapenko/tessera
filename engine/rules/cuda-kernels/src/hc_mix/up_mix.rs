@@ -1,13 +1,10 @@
 //! Fused CUDA HyperConn up-mix projection kernel rule.
 
-use super::{
-    HC_STREAMS, MAX_DIM, MAX_ROWS, PORT, THREADS, UP_MIX_SMEM, base, flag_bf16, flag_bytes,
-    form_bf16,
-};
+use super::{HC_STREAMS, MAX_DIM, MAX_ROWS, PORT, THREADS, UP_MIX_SMEM, base};
+use crate::kit::{flag_bf16, flag_bytes, form_bf16, target};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term,
     Tree, load_key,
@@ -254,16 +251,12 @@ fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             continue;
         }
         let flags = u8::from(d_bf16) | (u8::from(h_bf16) << 1) | (u8::from(o_bf16) << 2);
-        let target = Target {
-            rows: rows as u64,
-            chip: &tree.chip,
-        };
         let kernel = HcUpMix {
             rows,
             hidden,
             k,
             flags,
-            tune: PORT.tune(&tree.knobs, &target),
+            tune: PORT.tune(&tree.knobs, &target(tree, rows)),
         };
         return Some(Ok(vec![Draft::new(
             kernel,
