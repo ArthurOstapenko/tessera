@@ -45,8 +45,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets --features cuda,rocm
       - if: ${{ !inputs.light }}
         run: cargo nextest run --workspace --profile ci
-      - run: cargo nextest run -p tessera-linear --test platforms_test --profile ci --no-capture
-      - run: cargo nextest run -p tessera-models-dense --test kernels_test --profile ci --no-capture
+      # Workspace nextest already executes platforms_test and kernels_test when !inputs.light.
+      - if: ${{ inputs.light }}
+        run: cargo nextest run -p tessera-linear --test platforms_test --profile ci --no-capture
+      - if: ${{ inputs.light }}
+        run: cargo nextest run -p tessera-models-dense --test kernels_test --profile ci --no-capture
       - if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
         uses: ./.github/actions/rust-cache
         with:

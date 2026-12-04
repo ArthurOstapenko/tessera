@@ -193,7 +193,8 @@ jobs:
           tool: cargo-nextest@0.9.152
       - run: cargo clippy --workspace --all-targets --all-features
       # Profiles and test groups live in .config/nextest.toml.
-      - run: cargo nextest run --workspace --all-features --profile ci
+      # The platforms job covers *_kernels_compile across nvcc and clang.
+      - run: cargo nextest run --workspace --all-features --profile ci -E 'not test(/_kernels_compile$/)'
       # ci-gate.yml renders failed and slow tests into the PR comment.
       - if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
         run: >
@@ -390,7 +391,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo nextest run --workspace --profile ci
+      # The platforms job covers *_kernels_compile across nvcc and clang.
+      - run: cargo nextest run --workspace --profile ci -E 'not test(/_kernels_compile$/)'
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/rust-cache
         with:
