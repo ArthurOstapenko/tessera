@@ -1,29 +1,27 @@
-//! A prompt or chat turn: a reply or a task.
+//! A prompt or chat turn driven by JavaScript.
 
 use super::{ENTRIES, Entry, describe, entries, load, model};
 use crate::source::{self, Source, Stop, kind};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::io::{BufRead, IsTerminal};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
-use tessera_chat::{FunctionCall, Message, ToolCall};
+use tessera_chat::Message;
 use tessera_engine::progress::{Progress, Scope, Unit};
 use tessera_frontend_settings::{KNOBS, knob_var};
 use tessera_recipe::{Catalog, Recipe};
-use tessera_serve::{Model, Slot};
+use tessera_script::{Guest, Host, Limits, Script};
+use tessera_serve::Slot;
 use tessera_tasks::api::Format;
-use tessera_tasks::task::{Chat, Collect, Sink, Task};
+use tessera_tasks::task::{Collect, Sink, Task};
 
 /// Whether this build can hold answers to a JSON schema.
 const GUIDED: bool = cfg!(feature = "guided");
 
-/// The most characters of a task's result the model reads.
-const RESULT: usize = 2000;
-
-/// The turn that asks for an answer from a result.
-const AFTER: &str = "Tell me the result of that task in a sentence or two.";
-
-/// A request for an outside model, and its words.
-const HUB_EXAMPLE: (&str, &str) = ("run llama 3.2 1b from Hugging Face", "llama 3.2 1b");
+/// The built-in routing and chat loop driver.
+pub(crate) const BUILTIN: &str = include_str!("route.js");
 
 /// Answer a prompt, or run the command the model picks.
 #[derive(Task)]
@@ -33,9 +31,36 @@ struct Route {
     /// The most tokens in a reply.
     #[arg(value = "<n>")]
     max_tokens: Option<usize>,
+    /// A JavaScript driver in place of the built-in one.
+    #[arg(value = "<file.js>")]
+    script: Option<PathBuf>,
+    /// A QuickJS wasm guest in place of the bundled one.
+    #[arg(value = "<file.wasm>")]
+    guest: Option<PathBuf>,
     /// The request, from stdin if none.
     #[arg(positional)]
     request: String,
+}
+
+/// Interactive chat driven by the built-in or given JavaScript script.
+#[derive(Task)]
+#[task(name = "chat")]
+struct Driver {
+    /// The most tokens in each answer.
+    #[arg(value = "<n>")]
+    max_tokens: Option<usize>,
+    /// A JavaScript driver in place of the built-in one.
+    #[arg(value = "<file.js>")]
+    script: Option<PathBuf>,
+    /// A QuickJS wasm guest in place of the bundled one.
+    #[arg(value = "<file.wasm>")]
+    guest: Option<PathBuf>,
+    /// Run the tasks the script picks without asking.
+    yes: bool,
+}
+
+fn failed(e: impl std::fmt::Display) -> Stop {
+    Stop::Failed(e.to_string())
 }
 
 /// Catalog names of `kind`, or every name.
@@ -118,7 +143,7 @@ fn branch(t: &Entry, model: Option<(&str, Value)>) -> Value {
 }
 
 /// `t`'s example request, and the pick it makes.
-pub(super) fn example(catalog: &[Recipe], t: &Entry) -> (String, Value) {
+fn example(catalog: &[Recipe], t: &Entry) -> (String, Value) {
     let asked = t.example.unwrap_or_default();
     if !t.source {
         let mut pick = json!({ "tool": t.name });
@@ -154,52 +179,44 @@ pub(super) fn example(catalog: &[Recipe], t: &Entry) -> (String, Value) {
     (asked.replace("{model}", &model), Value::Object(pick))
 }
 
-/// The routing prompt for `request`.
-pub fn prompt(catalog: &[Recipe], known: &Catalog, tools: &[&Entry], request: &str) -> String {
-    let mut out = String::from("Turn the request into one tesserax command, as JSON.\nTools:\n");
-    out += "- reply: answer in text. Use it for questions, chat and anything else.\n";
-    for t in tools {
-        let mut args = Vec::new();
-        if t.source {
-            args.push("model or hub".to_string());
-        }
-        if let Value::Object(props) = &(t.schema)()["properties"] {
-            args.extend(props.keys().cloned());
-        }
-        out += &format!("- {} ({}): {}\n", t.name, args.join(", "), t.about);
+/// The `tasks` payload exposed to the driver script.
+pub(crate) fn tasks_payload(catalog: &[Recipe], known: &Catalog, guided: bool) -> Value {
+    let tools = tools(catalog);
+    let mut listed = Vec::new();
+    for t in &tools {
+        let (request, pick) = example(catalog, t);
+        listed.push(json!({
+            "name": t.name,
+            "about": t.about,
+            "kind": t.kind,
+            "source": t.source,
+            "stays": t.stays,
+            "args": (t.schema)(),
+            "example": { "request": request, "pick": pick },
+        }));
     }
-    out += "Models:\n";
+    let mut models = Vec::new();
     for r in catalog {
-        let about = r.about.as_deref().unwrap_or_default();
-        out += &format!("- {} ({}): {about}\n", r.name, kind(r));
+        models.push(json!({ "name": r.name, "kind": kind(r), "about": r.about }));
     }
+    let mut families = Vec::new();
     for family in &known.families {
         if catalog.iter().all(|r| r.name != family.family) {
-            out += &format!("- {} (also {})\n", family.family, family.aliases.join(", "));
+            families.push(json!({ "family": family.family, "aliases": family.aliases }));
         }
     }
-    out += "model is a name from this list. For any other model, hub holds the words\n";
-    out += "the request uses for it, and tesserax finds it on Hugging Face.\n";
-    out += "A request for a kind of model, such as an image model, takes model.\n";
-    out += "knobs is optional. Set a knob only when the request asks for it:\n";
+    let mut knobs = Vec::new();
     for k in &KNOBS {
-        out += &format!("- {}: {}\n", k.name, k.about);
+        knobs.push(json!({ "name": k.name, "about": k.about, "pattern": k.pattern }));
     }
-    out += "Request: what is the capital of France?\n{\"tool\":\"reply\"}\n";
-    for t in tools {
-        let (asked, pick) = example(catalog, t);
-        out += &format!("Request: {asked}\n{pick}\n");
-    }
-    if let Some(serve) = tools.iter().find(|t| t.kind == Some("generate")) {
-        let pick = json!({ "tool": serve.name, "hub": HUB_EXAMPLE.1 });
-        out += &format!("Request: {}\n{pick}\n", HUB_EXAMPLE.0);
-        let (_, mut pick) = example(catalog, serve);
-        if let Some(model) = pick["model"].as_str().map(str::to_string) {
-            pick["knobs"] = json!({ "profile": "1" });
-            out += &format!("Request: profile the {model} boot\n{pick}\n");
-        }
-    }
-    out + &format!("Request: {request}\n")
+    json!({
+        "guided": guided,
+        "tools": listed,
+        "models": models,
+        "families": families,
+        "knobs": knobs,
+        "pick": schema(catalog, &tools),
+    })
 }
 
 /// The catalog model that words such as "image model" name.
@@ -278,51 +295,94 @@ pub fn knobs(pick: &Value) -> Vec<(String, String)> {
     out
 }
 
+/// Loads the built-in or user driver script with `host`.
+fn open_script(
+    script: Option<&Path>,
+    guest: Option<&Path>,
+    host: Host,
+) -> Result<(String, Script), Stop> {
+    let (name, source) = match script {
+        Some(path) => {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| failed(format!("{path:?}: {e}")))?;
+            (path.display().to_string(), text)
+        }
+        None => ("route.js".into(), BUILTIN.into()),
+    };
+    let loaded = match guest {
+        Some(path) => {
+            let bytes = std::fs::read(path).map_err(|e| failed(format!("{path:?}: {e}")))?;
+            Guest::new(&bytes).map_err(failed)?
+        }
+        None => Guest::shared().map_err(failed)?.clone(),
+    };
+    let script = Script::with_host(&loaded, &name, &source, Limits::default(), Some(host));
+    Ok((name, script.map_err(failed)?))
+}
+
 /// Answers `words`, or runs the task the default model picks.
 pub fn run(words: &[String]) -> Result<(), Stop> {
     let route = Route::parse(words, &|_| None).map_err(|_| Stop::Usage)?;
-    let mut session = Session::open(route.max_tokens, route.yes)?;
-    session.turn(route.request.trim())
+    let session = Session::open(route.max_tokens, route.yes)?;
+    let (name, mut script) = open_script(
+        route.script.as_deref(),
+        route.guest.as_deref(),
+        session.host(),
+    )?;
+    let entry = if script.has("oneshot") {
+        "oneshot"
+    } else if script.has("turn") {
+        "turn"
+    } else {
+        return Err(failed(format!("{name} exports no `oneshot` or `turn`")));
+    };
+    let request = route.request.trim();
+    script
+        .call(entry, &json!({ "request": request }), &mut [])
+        .map(|_| ())
+        .map_err(failed)
 }
 
 /// `task chat` without a model flag. Turns may run tasks.
 pub fn chat(args: &[String]) -> Result<(), Stop> {
-    if args.iter().any(|a| a == "--script") {
-        return super::agent::chat(args);
+    let driver = Driver::parse(args, &|_| None).map_err(|_| Stop::Usage)?;
+    let session = Session::open(driver.max_tokens, driver.yes)?;
+    let (name, mut script) = open_script(
+        driver.script.as_deref(),
+        driver.guest.as_deref(),
+        session.host(),
+    )?;
+    if !script.has("turn") {
+        return Err(failed(format!("{name} exports no function `turn`")));
     }
-    let chat = Chat::parse(args, &|_| None).map_err(|_| Stop::Usage)?;
-    let mut session = Session::open(chat.max_tokens, false)?;
     let mut print = super::terminal();
     while let Some(line) = print.turn() {
         let line = line.trim();
         if line.is_empty() {
             break;
         }
-        let mark = session.history.len();
-        if let Err(e) = session.turn(line) {
-            session.history.truncate(mark);
-            print.note(&describe(&e));
+        if let Err(e) = script.call("turn", &json!({ "request": line }), &mut []) {
+            print.note(&e.to_string());
         }
     }
     Ok(())
 }
 
-/// The default model, the chat so far, and settings.
-pub(super) struct Session {
-    pub slot: Slot,
+/// The default model, progress sinks, and settings.
+struct Session {
+    slot: Slot,
     /// One sink for load, picks and kernel builds.
     progress: Progress,
     /// Where kernel builds nest while a command is picked.
     scope: Arc<Scope>,
-    pub max_tokens: Option<usize>,
+    max_tokens: Option<usize>,
     yes: bool,
-    pub token: Option<String>,
-    pub catalog: Vec<Recipe>,
-    history: Vec<Message>,
+    token: Option<String>,
+    catalog: Vec<Recipe>,
 }
 
 impl Session {
-    pub(super) fn open(max_tokens: Option<usize>, yes: bool) -> Result<Self, Stop> {
+    fn open(max_tokens: Option<usize>, yes: bool) -> Result<Self, Stop> {
         let scope = Arc::new(Scope::default());
         let progress = super::terminal().progress().within(scope.clone());
         let source = Source::open_or_kind(None, None, progress.clone())?;
@@ -338,56 +398,103 @@ impl Session {
             yes,
             token: source.token.clone(),
             catalog: source::catalog(),
-            history: Vec::new(),
         })
     }
 
-    /// One request: a reply, or a task, then a reply.
-    fn turn(&mut self, request: &str) -> Result<(), Stop> {
-        let pick = match GUIDED {
-            true => {
-                let step = self
-                    .progress
-                    .step("picking a command...", Unit::Items, None);
-                self.scope.enter(&step);
-                let pick = pick(model(&self.slot), self.max_tokens, request);
-                self.scope.clear();
-                step.rename("picked a command");
-                step.finish();
-                pick?
+    /// Host callback exposing `tasks`, `generate`, `run`, `replace`, `say`, `note`, `record`.
+    fn host(self) -> Host {
+        Rc::new(RefCell::new(move |name: &str, args: Value| {
+            self.call(name, args).map_err(|e| describe(&e))
+        }))
+    }
+
+    /// Dispatches one `host(name, args)` call from the script.
+    fn call(&self, name: &str, args: Value) -> Result<Value, Stop> {
+        match name {
+            "tasks" => Ok(tasks_payload(&self.catalog, Catalog::current(), GUIDED)),
+            "generate" => self.generate(&args).map(Value::String),
+            "run" => self.run_task(&args, false),
+            "replace" => self.run_task(&args, true),
+            "say" => {
+                super::terminal().text(text_arg(&args));
+                Ok(Value::Null)
             }
-            false => json!({ "tool": "reply" }),
+            "note" => {
+                super::terminal().note(text_arg(&args));
+                Ok(Value::Null)
+            }
+            "record" => {
+                super::terminal().record(args);
+                Ok(Value::Null)
+            }
+            _ => Err(failed(format!("no host function {name}"))),
+        }
+    }
+
+    /// `generate`: renders messages and streams or collects an answer.
+    fn generate(&self, args: &Value) -> Result<String, Stop> {
+        let messages = args.get("messages").cloned().unwrap_or_default();
+        let messages: Vec<Message> = serde_json::from_value(messages).map_err(failed)?;
+        let format = match args.get("format") {
+            _ if !GUIDED => None,
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s == "object" => Some(Format::Object),
+            Some(schema) => Some(Format::Schema(schema.clone())),
         };
-        let token = self.token.as_deref();
-        let args = argv(&pick, &self.catalog, |words| find(words, token))?;
-        self.history.push(Message::text("user", request));
-        if let Some(args) = args
-            && !self.call(&pick, &args)?
-        {
-            self.history.pop();
-            return Ok(());
+        let max = args.get("max_tokens").and_then(Value::as_u64);
+        let max = max.map(|m| m as usize).or(self.max_tokens);
+        let show = args.get("show").and_then(Value::as_bool).unwrap_or(false);
+        let step = args
+            .get("step")
+            .and_then(Value::as_str)
+            .map(|label| self.progress.step(label, Unit::Items, None));
+        if let Some(step) = &step {
+            self.scope.enter(step);
         }
-        self.reply()
+        let model = model(&self.slot);
+        let rendered = model.render(&messages).map_err(failed);
+        let out = rendered.and_then(|text| {
+            let mut print = super::terminal();
+            let mut each = |t: &str| {
+                if show {
+                    print.text(t);
+                }
+            };
+            model.answer(&text, max, format, &mut each).map_err(failed)
+        });
+        if let Some(step) = step {
+            self.scope.clear();
+            if let Some(done) = args.get("done").and_then(Value::as_str) {
+                step.rename(done);
+            }
+            step.finish();
+        }
+        out
     }
 
-    /// The entry `pick` names.
-    pub(super) fn entry(pick: &Value) -> Result<&'static Entry, Stop> {
+    /// Confirms and runs or replaces the picked command.
+    fn run_task(&self, pick: &Value, allow_replace: bool) -> Result<Value, Stop> {
         let name = pick.get("tool").and_then(Value::as_str).unwrap_or_default();
-        let entry = ENTRIES.iter().find(|e| e.name == name);
-        entry.ok_or_else(|| Stop::Failed(format!("the model picked {pick}")))
-    }
-
-    /// Runs the picked task. `None` when the person declines.
-    pub(super) fn execute(&self, pick: &Value, args: &[String]) -> Result<Option<Value>, Stop> {
-        let entry = Self::entry(pick)?;
+        let entry = ENTRIES
+            .iter()
+            .find(|e| e.name == name)
+            .ok_or_else(|| failed(format!("the model picked {pick}")))?;
+        if entry.stays && !allow_replace {
+            return Err(failed(format!(
+                "task `{name}` keeps running: use host('replace', pick)"
+            )));
+        }
+        let token = self.token.as_deref();
+        let args = argv(pick, &self.catalog, |words| find(words, token))?;
+        let args = args.ok_or_else(|| failed("`reply` is no task"))?;
         let knobs = knobs(pick);
-        if !confirm(&knobs, args, self.yes)? {
-            return Ok(None);
+        if !confirm(&knobs, &args, self.yes)? {
+            return Ok(Value::Null);
         }
-        if entry.stays {
-            return replace(&knobs, args).map(|()| Some(Value::Null));
+        if entry.stays || allow_replace {
+            return replace(&knobs, &args).map(|()| Value::Bool(true));
         }
-        let (origin, words) = source::split(args)?;
+        let (origin, words) = source::split(&args)?;
         let rest = words.get(entry.words().len()..).unwrap_or_default();
         let mut out = Both {
             print: super::terminal(),
@@ -396,59 +503,19 @@ impl Session {
         tessera_frontend_settings::knobs(&knobs).map_err(Stop::Failed)?;
         let called = (entry.call)(origin, rest, &mut out);
         tessera_frontend_settings::knobs(&[]).map_err(Stop::Failed)?;
-        Ok(Some(match called {
+        let result = match called {
             Ok(()) => out.collect.value(),
             Err(e) => json!({ "error": describe(&e) }),
-        }))
-    }
-
-    /// Runs the picked task into the chat. `false` if declined.
-    fn call(&mut self, pick: &Value, args: &[String]) -> Result<bool, Stop> {
-        let Some(result) = self.execute(pick, args)? else {
-            return Ok(false);
         };
-        let name = pick.get("tool").and_then(Value::as_str).unwrap_or_default();
-        let mut arguments = pick.clone();
-        if let Value::Object(fields) = &mut arguments {
-            fields.remove("tool");
-        }
-        // The call and its result join the chat.
-        let id = format!("call_{}", self.history.len());
-        let call = ToolCall {
-            id: Some(id.clone()),
-            kind: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments,
-            },
-        };
-        self.history.push(Message {
-            role: "assistant".into(),
-            tool_calls: Some(vec![call]),
-            ..Message::default()
-        });
-        self.history.push(Message {
-            role: "tool".into(),
-            content: Some(short(&result)),
-            tool_call_id: Some(id),
-            name: Some(name.into()),
-            ..Message::default()
-        });
-        self.history.push(Message::text("user", AFTER));
-        Ok(true)
+        Ok(brief(&result))
     }
+}
 
-    /// Prints the model's answer to the chat so far.
-    fn reply(&mut self) -> Result<(), Stop> {
-        let model = model(&self.slot);
-        let failed = |e: tessera_tasks::Error| Stop::Failed(e.to_string());
-        let text = model.render(&self.history).map_err(failed)?;
-        let mut print = super::terminal();
-        let answer = model.answer(&text, self.max_tokens, None, &mut |t| print.text(t));
-        let answer = answer.map_err(failed)?;
-        self.history.push(Message::text("assistant", answer.trim()));
-        Ok(())
-    }
+/// Extracts string text from either `"..."` or `{ "text": "..." }`.
+fn text_arg(args: &Value) -> &str {
+    args.as_str()
+        .or_else(|| args.get("text").and_then(Value::as_str))
+        .unwrap_or_default()
 }
 
 /// Output for the person, also kept for the model.
@@ -472,7 +539,7 @@ impl Sink for Both {
         self.collect.record(record);
     }
 
-    fn file(&mut self, path: &std::path::Path) {
+    fn file(&mut self, path: &Path) {
         self.print.file(path);
         self.collect.file(path);
     }
@@ -504,17 +571,8 @@ pub(crate) fn brief(value: &Value) -> Value {
     }
 }
 
-/// The result text the model reads, cut at [`RESULT`].
-fn short(result: &Value) -> String {
-    let text = brief(result).to_string();
-    match text.char_indices().nth(RESULT) {
-        Some((at, _)) => format!("{}…", &text[..at]),
-        None => text,
-    }
-}
-
 /// Model arguments for `words`: catalog family or Hub id.
-pub(super) fn find(words: &str, token: Option<&str>) -> Result<Vec<String>, Stop> {
+fn find(words: &str, token: Option<&str>) -> Result<Vec<String>, Stop> {
     let words = words.trim();
     if !words.starts_with("hf:")
         && let Some(family) = Catalog::current().find(words)
@@ -551,20 +609,6 @@ pub(super) fn find(words: &str, token: Option<&str>) -> Result<Vec<String>, Stop
         "{words:?} is {id} on Hugging Face, not in the model catalog (untested)"
     ));
     Ok(vec!["--model".into(), format!("hf:{id}")])
-}
-
-/// The default model's pick. A bad pick is a reply.
-fn pick(model: &Model, max_tokens: Option<usize>, request: &str) -> Result<Value, Stop> {
-    let catalog = source::catalog();
-    let tools = tools(&catalog);
-    let known = Catalog::current();
-    let user = Message::text("user", prompt(&catalog, known, &tools, request));
-    let format = Some(Format::Schema(schema(&catalog, &tools)));
-    let failed = |e: tessera_tasks::Error| Stop::Failed(e.to_string());
-    let text = model.render(&[user]).map_err(failed)?;
-    let json = model.answer(&text, max_tokens, format, &mut |_| {});
-    let json = json.map_err(failed)?;
-    Ok(serde_json::from_str(json.trim()).unwrap_or_else(|_| json!({ "tool": "reply" })))
 }
 
 /// Shows the command. Asks on a terminal, fails without one.
