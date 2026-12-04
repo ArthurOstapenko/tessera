@@ -9,6 +9,7 @@ pub mod block;
 mod buffer;
 pub mod form;
 mod layout;
+pub mod mxfp8;
 pub mod ops;
 mod tensor;
 pub mod trellis;
@@ -40,5 +41,7 @@ pub(crate) fn mismatch<T>(what: impl fmt::Display) -> Result<T, Error> {
 mod block_test;
 #[cfg(test)]
 mod mem_test;
+#[cfg(test)]
+mod mxfp8_test;
 #[cfg(test)]
 mod trellis_test;
