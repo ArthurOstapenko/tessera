@@ -66,6 +66,10 @@ ci_failed=0
 cancelled=0
 log="$tmp/summary.txt"
 : >"$log"
+: >"$tmp/cancel.txt"
+: >"$tmp/pr.txt"
+: >"$tmp/failures.md"
+: >"$tmp/title.txt"
 tab=$(printf '\t')
 while IFS="$tab" read -r name conclusion; do
     [ -n "$name" ] || continue
@@ -91,12 +95,13 @@ fi
 
 if [ "$cancelled" -eq 1 ] && [ "$ci_failed" -eq 0 ]; then
     if ! GITHUB_RUN_ID="$ci_run_id" GITHUB_RUN_ATTEMPT="$ci_attempt" \
-        tools/scripts/runner-missing.sh >>"$log" 2>&1; then
+        tools/scripts/runner-missing.sh >>"$tmp/cancel.txt" 2>&1; then
         ci_failed=1
     fi
 fi
 
 failed=$ci_failed
+pr_failed=0
 
 if [ "$CI_EVENT" = pull_request ] && [ -n "$pr" ]; then
     if [ "$post_comment" = true ]; then
@@ -118,36 +123,75 @@ if [ "$CI_EVENT" = pull_request ] && [ -n "$pr" ]; then
             sort -u >"$tmp/review" || true
         if [ -s "$tmp/review" ]; then
             if [ "$label_files" = true ]; then
-                PR="$pr" tools/scripts/protected-label.sh <"$tmp/review" >>"$log" 2>&1 || failed=1
+                PR="$pr" tools/scripts/protected-label.sh <"$tmp/review" >>"$tmp/pr.txt" 2>&1 || pr_failed=1
             fi
             review=$(tr '\n' ' ' <"$tmp/review" | sed 's/ $//')
         fi
     fi
     if ! PR="$pr" SHA="$CI_SHA" LABEL_FILES="$label_files" REVIEW="$review" \
-        tools/scripts/pr-checks.sh >>"$log" 2>&1; then
+        tools/scripts/pr-checks.sh >>"$tmp/pr.txt" 2>&1; then
+        pr_failed=1
+    fi
+    if [ "$pr_failed" -ne 0 ]; then
         failed=1
     fi
 fi
 
 if [ "$ci_failed" -ne 0 ]; then
-    GITHUB_RUN_ID="$ci_run_id" GITHUB_JOB="success" \
-        tools/scripts/run-failures.sh >>"$log" 2>&1 || true
+    GITHUB_RUN_ID="$ci_run_id" GITHUB_JOB="success" TITLE_FILE="$tmp/title.txt" \
+        tools/scripts/run-failures.sh >"$tmp/failures.md" 2>&1 || true
 fi
+
+ci_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$ci_run_id"
+gate_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GATE_RUN_ID"
+body="$tmp/body.md"
+: >"$body"
 
 if [ "$failed" -ne 0 ]; then
     conclusion=failure
-    title="CI checks did not pass"
+    if [ -s "$tmp/title.txt" ]; then
+        title=$(head -n 1 "$tmp/title.txt" | head -c 255)
+    elif [ "$pr_failed" -ne 0 ] && [ -s "$tmp/pr.txt" ]; then
+        title=$(grep -m 1 '[^[:space:]]' "$tmp/pr.txt" | head -c 255 || echo "PR checks did not pass")
+    else
+        title="CI checks did not pass"
+    fi
+    if [ "$ci_failed" -ne 0 ]; then
+        details_url="$ci_url"
+        printf '[CI run %s](%s) failed.\n\n' "$ci_run_id" "$ci_url" >>"$body"
+        if [ -s "$tmp/failures.md" ]; then
+            cat "$tmp/failures.md" >>"$body"
+        elif [ -s "$tmp/cancel.txt" ]; then
+            cat "$tmp/cancel.txt" >>"$body"
+            printf '\n' >>"$body"
+        fi
+    else
+        details_url="$gate_url"
+    fi
+    if [ -s "$tmp/pr.txt" ]; then
+        cat "$tmp/pr.txt" >>"$body"
+        printf '\n' >>"$body"
+    fi
+    if [ -s "$log" ]; then
+        cat "$log" >>"$body"
+    fi
 else
     conclusion=success
     title="All CI checks passed"
+    details_url="$ci_url"
+    printf '[CI run %s](%s) passed.\n' "$ci_run_id" "$ci_url" >>"$body"
+    if [ -s "$tmp/cancel.txt" ]; then
+        printf '\n' >>"$body"
+        cat "$tmp/cancel.txt" >>"$body"
+    fi
+    if [ -s "$log" ]; then
+        printf '\n' >>"$body"
+        cat "$log" >>"$body"
+    fi
 fi
 
-if [ -s "$log" ]; then
-    cat "$log"
-    summary=$(head -c 60000 "$log")
-else
-    summary="CI run $ci_run_id passed."
-fi
+cat "$body"
+summary=$(head -c 60000 "$body")
 
 if [ -z "${CHECKS_TOKEN:-}" ]; then
     echo "CHECKS_TOKEN is required to post the check run." >&2
@@ -159,7 +203,7 @@ GH_TOKEN="$CHECKS_TOKEN" gh api -X POST "$repo/check-runs" \
     -f "head_sha=$CI_SHA" \
     -f "status=completed" \
     -f "conclusion=$conclusion" \
-    -f "details_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GATE_RUN_ID" \
+    -f "details_url=$details_url" \
     -f "output[title]=$title" \
     -f "output[summary]=$summary" >/dev/null
 
