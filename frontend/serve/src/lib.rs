@@ -37,7 +37,7 @@ pub(crate) use scattered_collect::declarative::{gather, scatter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
-use tessera_chat::RenderOptions;
+use tessera_chat::{RenderOptions, ResponseParser};
 use tessera_engine::progress::{Event, Open, Unit};
 use tessera_engine::turns::Turns;
 pub use tessera_tasks::api::Model;
@@ -183,6 +183,23 @@ fn render(
     let off = think == Some(false) && *choice == ToolChoice::Auto;
     let budget = skip_thinking(model, (off, !tools.is_empty()), &mut prompt, asked);
     Ok((prompt, images, budget))
+}
+
+/// The prompt's call opener, with the tool name as data.
+pub(crate) fn data_prefix(
+    model: &Model,
+    parser: Option<&ResponseParser>,
+    name: Option<&str>,
+    open: &str,
+) -> Result<String, Refusal> {
+    let (Some(name), Some(chat), Some(parser)) = (name, model.chat.as_ref(), parser) else {
+        return Ok(open.to_string());
+    };
+    let name = chat
+        .data(name)
+        .map_err(|e| bad(e.to_string(), "tool_choice"))?;
+    let cannot = || bad("this model cannot force a tool call", "tool_choice");
+    parser.call_prefix(Some(&name)).ok_or_else(cannot)
 }
 
 /// Skips thinking when off. Gives the thinking budget.
@@ -348,16 +365,14 @@ fn model_card<'a>(
 
 fn tokenize(slot: &Slot, body: &[u8]) -> Response {
     reply(slot, |m| {
-        let text = match wire::parse(m, body)? {
-            Tokenize::Prompt { prompt, .. } => prompt,
+        let tokens = match wire::parse(m, body)? {
+            Tokenize::Prompt { prompt, .. } => m.tokens.encode(&prompt),
             Tokenize::Chat { messages, .. } => {
-                render(m, messages, true, &ToolChoice::Auto, None)?.0
+                let text = render(m, messages, true, &ToolChoice::Auto, None)?.0;
+                m.tokens.encode_chat(&text)
             }
         };
-        let tokens = m
-            .tokens
-            .encode(&text)
-            .map_err(|e| bad(e.to_string(), "prompt"))?;
+        let tokens = tokens.map_err(|e| bad(e.to_string(), "prompt"))?;
         Ok(json!({"count": tokens.len(), "max_model_len": m.info.context, "tokens": tokens}))
     })
 }

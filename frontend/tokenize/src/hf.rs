@@ -15,11 +15,12 @@ const QWEN2_SPLIT: &str = concat!(
     r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 );
 
-pub struct Hf(tokenizers::Tokenizer);
+/// The tokenizer, and its twin for marked prompts.
+pub struct Hf(tokenizers::Tokenizer, Option<Box<tokenizers::Tokenizer>>);
 
 impl Hf {
     pub fn open(path: &Path) -> Result<Self, Error> {
-        Ok(Self(tokenizers::Tokenizer::from_file(path)?))
+        Ok(Self(tokenizers::Tokenizer::from_file(path)?, None))
     }
 
     /// Loads `tokenizer.json`, `tokenizer-compat/tokenizer.json`, or `vocab.json` and `merges.txt`.
@@ -120,10 +121,10 @@ impl Hf {
 
     /// A `tokenizer.json` held in memory.
     pub fn from_json(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self(tokenizers::Tokenizer::from_bytes(bytes)?))
+        Ok(Self(tokenizers::Tokenizer::from_bytes(bytes)?, None))
     }
 
-    /// Vocabulary ids of `text` alone, without special tokens.
+    /// Ids of `text`: added tokens match, none are added.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
         Ok(self.0.encode(text, false)?.get_ids().to_vec())
     }
@@ -133,23 +134,40 @@ impl Hf {
         Ok(self.0.encode(text, true)?.get_ids().to_vec())
     }
 
-    /// Reads prompt marks: `plain` vanishes, `edge` splits the text.
+    /// Adds a twin reading prompt marks for `encode_marked`.
     pub fn read_marks(&mut self, plain: char, edge: char) -> Result<(), Error> {
-        // Added tokens match on raw text, before the normalizer.
+        // Only non-normalized added tokens match before the normalizer.
+        if self
+            .0
+            .get_added_tokens_decoder()
+            .values()
+            .any(|t| t.normalized)
+        {
+            return Err("prompt marks need non-normalized added tokens".into());
+        }
+        // The twin drops `plain` and splits at `edge`.
+        let mut twin = self.0.clone();
         let drop = NormalizerWrapper::from(Replace::new(plain.to_string(), "")?);
-        let normalizer = match self.0.get_normalizer() {
+        let normalizer = match twin.get_normalizer() {
             Some(old) => Normalizers::new(vec![drop, old.clone()]).into(),
             None => drop,
         };
         let split = Split::new(edge.to_string(), SplitDelimiterBehavior::Removed, false)?;
         let split = PreTokenizerWrapper::from(split);
-        let pre = match self.0.get_pre_tokenizer() {
+        let pre = match twin.get_pre_tokenizer() {
             Some(old) => PreTokenizers::new(vec![split, old.clone()]).into(),
             None => split,
         };
-        self.0.with_normalizer(Some(normalizer));
-        self.0.with_pre_tokenizer(Some(pre));
+        twin.with_normalizer(Some(normalizer));
+        twin.with_pre_tokenizer(Some(pre));
+        self.1 = Some(Box::new(twin));
         Ok(())
+    }
+
+    /// Ids of a marked prompt, through any twin.
+    pub fn encode_marked(&self, text: &str) -> Result<Vec<u32>, Error> {
+        let tokenizer = self.1.as_deref().unwrap_or(&self.0);
+        Ok(tokenizer.encode(text, false)?.get_ids().to_vec())
     }
 
     /// The text of every added token.

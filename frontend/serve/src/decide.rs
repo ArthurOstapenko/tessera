@@ -221,7 +221,7 @@ pub(crate) fn template(
     let encode = |picks: &[usize]| {
         let text = answers(questions, picks);
         tokens
-            .encode(&text)
+            .encode_data(&text)
             .map_err(|e| refuse(400, e.to_string(), None))
     };
     let mut picks = vec![0; questions.len()];
@@ -313,7 +313,7 @@ fn layout(model: &Model, d: Decide) -> Result<(Vec<Question>, Laid), Refusal> {
     let prompt = chat.render(&[said("system", system), said("user", state)], false);
     let mut tokens = model
         .tokens
-        .encode(&prompt.map_err(failed)?)
+        .encode_chat(&prompt.map_err(failed)?)
         .map_err(failed)?;
     let input = tokens.len();
     let (answer, places) = template(&*model.tokens, &questions)?;

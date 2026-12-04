@@ -19,6 +19,16 @@ pub struct Info {
 pub trait Tokens: Send + Sync {
     fn encode(&self, text: &str) -> Result<Vec<u32>, Error>;
     fn decode(&self, ids: &[u32]) -> String;
+
+    /// Ids of a prompt the chat template rendered.
+    fn encode_chat(&self, prompt: &str) -> Result<Vec<u32>, Error> {
+        self.encode(prompt)
+    }
+
+    /// Ids of `text` as message data, like an answer.
+    fn encode_data(&self, text: &str) -> Result<Vec<u32>, Error> {
+        self.encode(text)
+    }
 }
 
 /// Messages to one prompt, in the model's chat layout.
@@ -63,6 +73,16 @@ pub trait Chat: Send + Sync {
 
     fn response(&self) -> Option<&ResponseParser> {
         None
+    }
+
+    /// `text` marked as message data for the prompt.
+    fn data(&self, text: &str) -> Result<String, Error> {
+        Ok(text.into())
+    }
+
+    /// Whether rendering marks message data.
+    fn marks_data(&self) -> bool {
+        false
     }
 }
 

@@ -167,7 +167,7 @@ struct TokenizerConfig {
     chat_template: Option<String>,
     bos_token: Option<SpecialToken>,
     eos_token: Option<SpecialToken>,
-    tokenizer_class: Option<String>,
+    tokenizer_class: Option<serde_json::Value>,
 }
 
 /// The time `strftime_now` reads. Tests and replays supply their own.
@@ -654,9 +654,9 @@ impl Template {
         };
         let bos = config.bos_token.map(SpecialToken::text);
         let eos = config.eos_token.map(SpecialToken::text);
-        let keeps = crate::marks::keeps_data(config.tokenizer_class.as_deref());
+        let class = config.tokenizer_class.as_ref().and_then(|c| c.as_str());
         Ok(match source {
-            Some(source) => Some(Self::new(source)?.with_tokens(bos, eos).keeping(keeps)),
+            Some(source) => Some(Self::new(source)?.with_tokens(bos, eos).marking(class)),
             None => None,
         })
     }
@@ -698,7 +698,7 @@ impl Template {
         messages: &[Message],
         options: &RenderOptions<'_>,
     ) -> Result<String, minijinja::Error> {
-        let marked = self.marks.as_ref().map(|m| m.apply(messages, options));
+        let marked = self.apply_marks(messages, options)?;
         let messages = marked.as_ref().map_or(messages, |m| m.0.as_slice());
         let tools = marked.as_ref().map_or(options.tools, |m| &m.1);
         let options = &RenderOptions {
@@ -726,7 +726,8 @@ impl Template {
         image_mark: &str,
         wrapped_mark: &str,
     ) -> Result<(String, Vec<usize>), minijinja::Error> {
-        if !image_mark.is_empty() && has_text(messages, image_mark) {
+        let escaped = self.marks.as_ref().is_some_and(|m| m.starts(image_mark));
+        if !image_mark.is_empty() && !escaped && has_text(messages, image_mark) {
             return Err(minijinja::Error::new(
                 ErrorKind::InvalidOperation,
                 format!("prompt text must not contain literal {image_mark}"),

@@ -21,9 +21,34 @@ impl Model {
         format: Option<Format>,
         each: &mut dyn FnMut(&str),
     ) -> Result<String, Error> {
+        self.answer_with((prompt, false), max_tokens, format, each)
+    }
+
+    /// As `answer`, for a prompt the chat template rendered.
+    pub fn answer_chat(
+        &self,
+        prompt: &str,
+        max_tokens: Option<usize>,
+        format: Option<Format>,
+        each: &mut dyn FnMut(&str),
+    ) -> Result<String, Error> {
+        self.answer_with((prompt, true), max_tokens, format, each)
+    }
+
+    /// The answer to `prompt`, from the template if `chat`.
+    fn answer_with(
+        &self,
+        (prompt, chat): (&str, bool),
+        max_tokens: Option<usize>,
+        format: Option<Format>,
+        each: &mut dyn FnMut(&str),
+    ) -> Result<String, Error> {
         let none = || Refused("the model does not generate text".into(), "model");
         let generator = self.generator.as_ref().ok_or_else(none)?;
-        let ids = self.tokens.encode(prompt)?;
+        let ids = match chat {
+            true => self.tokens.encode_chat(prompt)?,
+            false => self.tokens.encode(prompt)?,
+        };
         let room = self.info.context.saturating_sub(ids.len());
         if ids.is_empty() || room == 0 {
             return Err("the prompt does not fit the context".into());
@@ -70,9 +95,13 @@ impl Run<&Model> for Ask {
         if prompt.is_empty() {
             return Err(Usage("ask needs a prompt".into()).into());
         }
-        let text = model.render(&[Message::text("user", prompt)]);
-        let text = text.unwrap_or_else(|_| prompt.into());
-        model.answer(&text, self.max_tokens, None, &mut |t| sink.text(t))?;
+        let each = &mut |t: &str| sink.text(t);
+        let marks = model.chat.as_ref().is_some_and(|c| c.marks_data());
+        match model.render(&[Message::text("user", prompt)]) {
+            Ok(text) => model.answer_chat(&text, self.max_tokens, None, each)?,
+            Err(e) if marks => return Err(e),
+            Err(_) => model.answer(prompt, self.max_tokens, None, each)?,
+        };
         Ok(())
     }
 }
@@ -98,7 +127,7 @@ impl Run<&Model> for Chat {
             let mut each = |t: &str| sink.text(t);
             let answer = model.render(&history);
             let answer =
-                answer.and_then(|text| model.answer(&text, self.max_tokens, None, &mut each));
+                answer.and_then(|text| model.answer_chat(&text, self.max_tokens, None, &mut each));
             match answer {
                 Ok(text) => history.push(Message::text("assistant", text.trim())),
                 Err(e) => {

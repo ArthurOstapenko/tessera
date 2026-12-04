@@ -46,13 +46,14 @@ pub enum Steer {
 
 impl Generate {
     /// Marks prompt data for models whose encoders keep data apart.
-    pub fn keep_data(&mut self) -> Result<(), Error> {
-        let Some(template) = self.template.as_mut().filter(|t| t.keeps_data()) else {
+    pub fn mark_data(&mut self, config: Option<&str>) -> Result<(), Error> {
+        let Some(template) = self.template.as_mut().filter(|t| t.can_mark(config)) else {
             return Ok(());
         };
-        self.tokenizer.read_marks(PLAIN_MARK, EDGE_MARK)?;
-        template.mark_data(self.tokenizer.added());
-        Ok(())
+        if !template.mark_data(&self.tokenizer.added()) {
+            return Err("the chat template changes message data, so marks cannot apply".into());
+        }
+        self.tokenizer.read_marks(PLAIN_MARK, EDGE_MARK)
     }
 }
 
@@ -63,6 +64,17 @@ impl Tokens for Generate {
 
     fn decode(&self, ids: &[u32]) -> String {
         self.tokenizer.decode(ids)
+    }
+
+    fn encode_chat(&self, prompt: &str) -> Result<Vec<u32>, Error> {
+        self.tokenizer.encode_marked(prompt)
+    }
+
+    fn encode_data(&self, text: &str) -> Result<Vec<u32>, Error> {
+        match &self.template {
+            Some(template) => self.tokenizer.encode_marked(&template.mark(text)?),
+            None => self.tokenizer.encode_marked(text),
+        }
     }
 }
 
@@ -141,6 +153,17 @@ impl Chat for Generate {
 
     fn response(&self) -> Option<&ResponseParser> {
         self.response.as_ref()
+    }
+
+    fn data(&self, text: &str) -> Result<String, Error> {
+        match &self.template {
+            Some(template) => Ok(template.mark(text)?.into_owned()),
+            None => Ok(text.into()),
+        }
+    }
+
+    fn marks_data(&self) -> bool {
+        self.template.as_ref().is_some_and(Template::marks_data)
     }
 }
 
@@ -259,10 +282,22 @@ impl Generator for Queued {
                 &prompt,
             )?);
         }
+        let marked;
+        let forced = match &params.tool_choice {
+            ToolChoice::Function(name) => {
+                let data = self.generate.data(name)?;
+                marked = (data != *name).then(|| Params {
+                    tool_choice: ToolChoice::Function(data),
+                    ..params.clone()
+                });
+                marked.as_ref().unwrap_or(&params)
+            }
+            _ => &params,
+        };
         if let Some(guide) = scopes::tool_guide(
             self.generate.response.as_ref(),
             &self.generate.tokenizer,
-            &params,
+            forced,
         )? {
             guides.push(guide);
         }

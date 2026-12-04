@@ -737,7 +737,7 @@ fn start(
     )?;
     let prompt = model
         .tokens
-        .encode(&rendered)
+        .encode_chat(&rendered)
         .map_err(|e| bad(e.to_string(), "input"))?;
     if prompt.is_empty() {
         return Err(bad("the prompt is empty", "input"));
