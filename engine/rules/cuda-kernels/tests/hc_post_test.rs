@@ -43,7 +43,15 @@ impl HcSpec {
 }
 
 fn hc_graph(spec: HcSpec) -> Graph {
-    let r = DimExpr::from(Rows);
+    hc_graph_scaled(spec, 1)
+}
+
+fn hc_graph_scaled(spec: HcSpec, scale: u64) -> Graph {
+    let r = if scale == 1 {
+        DimExpr::from(Rows)
+    } else {
+        DimExpr::Mul(Box::new(Rows.into()), Box::new(scale.into()))
+    };
     let mut g = Graph::new(vec![Dim::bounded(Rows, u64::MAX)]);
     let (hd, yd, id) = (
         vec![r.clone(), spec.hc.into(), spec.hidden.into()],
@@ -424,6 +432,65 @@ fn hc_post_parity() {
                 "hc_post_parity out[{i}] rows={rows} hc={hc} hidden={hidden} dt={dt:?} bf16_out={bf16_out} gated={gated} norm={with_norm}"
             );
             assert_fused(&label, [g_out, p_out, w_out], tol, min_cos);
+        }
+    }
+}
+
+#[test]
+fn hc_post_launch_knobs() {
+    assert_eq!(
+        tessera_lower::module::bare_bounds(include_str!("../src/hc_post.cu"), Backend::Cuda),
+        0
+    );
+    assert!(tessera_lower::knob_faults().is_empty());
+
+    let dev = device_for(&Settings::default(), gb10_host(), false);
+    let src_of = |src: tessera_lower::Source| match src {
+        tessera_lower::Source::Fixed { text, .. } => text[Backend::Cuda],
+        tessera_lower::Source::Made(_) => "",
+    };
+
+    for (with_norm, knob, def_define, ovr_define) in [
+        (
+            false,
+            "hc_post:min_blocks=4",
+            "#define HCP_MIN_BLOCKS 0\n",
+            "#define HCP_MIN_BLOCKS 4\n",
+        ),
+        (
+            true,
+            "hc_post:norm_min_blocks=4",
+            "#define HCP_NORM_MIN_BLOCKS 0\n",
+            "#define HCP_NORM_MIN_BLOCKS 4\n",
+        ),
+    ] {
+        let spec = HcSpec {
+            with_norm,
+            ..HcSpec::plain(4, 256)
+        };
+        let g = hc_graph(spec);
+        let p_def = lower(&g, 0, &[(Rows, 16)], &dev).unwrap();
+        let s_def = src_of(p_def.steps[0].kernel.source());
+        assert!(s_def.contains(def_define));
+        let k_def = p_def.steps[0].kernel.load_key().unwrap();
+
+        let mut d_ovr = dev.clone();
+        d_ovr.knobs.parse(knob).unwrap();
+        let p_ovr = lower(&g, 0, &[(Rows, 16)], &d_ovr).unwrap();
+        let s_ovr = src_of(p_ovr.steps[0].kernel.source());
+        assert!(s_ovr.contains(ovr_define));
+        assert_ne!(s_def, s_ovr);
+        assert_ne!(k_def, p_ovr.steps[0].kernel.load_key().unwrap());
+
+        // Plan Rows=16 drives `rows=` scoping (not 32).
+        let g2 = hc_graph_scaled(spec, 2);
+        for (scope, hit) in [(16, true), (32, false)] {
+            let mut d = dev.clone();
+            d.knobs
+                .parse(&format!("{knob},rows={scope}..{scope}"))
+                .unwrap();
+            let p = lower(&g2, 0, &[(Rows, 16)], &d).unwrap();
+            assert_eq!(src_of(p.steps[0].kernel.source()).contains(ovr_define), hit);
         }
     }
 }

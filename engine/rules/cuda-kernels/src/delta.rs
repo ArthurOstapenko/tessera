@@ -1,6 +1,6 @@
 //! Native CUDA Gated DeltaNet ragged recurrence and WY rule.
 
-use crate::kit::{kernel_file, target};
+use crate::kit::{kernel_file, plan_target};
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
@@ -28,9 +28,9 @@ kernel_file! {
     check = propose_f32,
     concrete {
         cdl_threads: CDL_THREADS = 128;
-        cdl_dec_groups: CDL_DEC_GROUPS = 2;
-        cdl_c128_groups: CDL_C128_GROUPS = 3;
-        cdl_c64_groups: CDL_C64_GROUPS = 4;
+        cdl_dec_groups: CDL_DEC_GROUPS = 2, knob 1..=3;
+        cdl_c128_groups: CDL_C128_GROUPS = 3, knob 1..=4;
+        cdl_c64_groups: CDL_C64_GROUPS = 4, knob 1..=7;
         dwy_threads: DWY_THREADS = 512;
         dwy_groups: DWY_GROUPS = 1;
     }
@@ -165,7 +165,7 @@ fn propose_f32(
     port: &'static base::Port,
 ) -> Option<Result<Vec<Draft>, String>> {
     let (site, reads) = match_delta(tree, at)?;
-    let plan = target(tree, site.rows.most());
+    let plan = plan_target(tree, site.rows.most());
     let dec_max = Tune::at(&tree.knobs, plan).dec_max_rows();
     if dec_max > DEC_MAX_ROWS {
         return None;
@@ -190,7 +190,7 @@ fn propose_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let (site, reads) = match_delta(tree, at)?;
-    let plan = target(tree, site.rows.most());
+    let plan = plan_target(tree, site.rows.most());
     let wy_min = Tune::at(&tree.knobs, plan).wy_min_rows();
     if site.key_width != 128 || !site.width.is_multiple_of(128) || site.rows.most() < wy_min {
         return None;

@@ -3,7 +3,7 @@
 use super::stage::{KeptSpan, page_shift, parse_span};
 use super::{LOCAL, io_match, plain_io};
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::{Op, Order, Qsa, QsaMrope};
+use tessera_graph::{DimName, Op, Order, Qsa, QsaMrope};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
 use tessera_lower::{
@@ -22,13 +22,16 @@ const QSA_BATCH_SMEM: usize = 17_600;
 tessera_lower::knob_table! {
     kernel "fast_qsa";
     score_batch = SCORE_BATCH, knob 1..=1024;
+    tc_min_blocks, knob 1..=5, unset;
 }
 
 tessera_device::device_module!(qsa_text = Cuda("qsa.cu", KERNEL_QSA, LOCAL));
 
-fn qsa_source(entry: &'static str) -> Source {
+fn qsa_source(entry: &'static str, tc_min_blocks: Option<usize>) -> Source {
+    let defs = tc_min_blocks.map(|v| ("QSA_TC_MIN_BLOCKS", v));
+    let text = tessera_device::cuda_prefixed(qsa_text(), defs);
     Source::Fixed {
-        text: ByBackend::from_fn(|_| qsa_text()),
+        text: ByBackend::from_fn(|_| text),
         entry,
     }
 }
@@ -142,7 +145,7 @@ impl QsaKeySpec {
     emits = qkeys_emits,
     needs = qkeys_needs(),
     order = Order::PerConfig,
-    source = qsa_source("tessera_qsa_keys"),
+    source = qsa_source("tessera_qsa_keys", None),
     launches = qkeys_launches,
     load = qkeys_load,
     load_key = tessera_lower::load_key(((self.spec.seqs, self.spec.max_blocks, self.keys, self.spec.context, self.spec.dim, self.spec.compress, self.spec.rotary), (self.spec.kept.name(), self.spec.k_form.name(), self.spec.kn_bf16, self.spec.theta.to_bits(), self.spec.eps.to_bits()), (self.spec.mrope.map(|m| (m.sections, m.interleaved)), self.spec.axes, self.spec.mrope_stride))),
@@ -204,7 +207,7 @@ fn qkeys_launches(k: &FastQsaKeys, step: &Step) -> Vec<Launch> {
     emits = qkeys_inc_emits,
     needs = qkeys_needs(),
     order = Order::PerConfig,
-    source = qsa_source("tessera_qsa_keys_inc"),
+    source = qsa_source("tessera_qsa_keys_inc", None),
     launches = qkeys_inc_launches,
     load = qkeys_inc_load,
     load_key = tessera_lower::load_key(((self.spec.seqs, self.rows, self.spec.max_blocks, self.spec.context, self.spec.dim, self.spec.compress, self.spec.rotary), (self.spec.kept.name(), self.spec.k_form.name(), self.spec.kn_bf16, self.bk_bf16, self.spec.theta.to_bits(), self.spec.eps.to_bits()), (self.spec.mrope.map(|m| (m.sections, m.interleaved)), self.spec.axes, self.spec.mrope_stride))),
@@ -280,14 +283,15 @@ fn qkeys_inc_launches(k: &FastQsaKeysInc, step: &Step) -> Vec<Launch> {
     emits = qbatch_emits,
     needs = qbatch_needs(self),
     order = Order::PerConfig,
-    source = qsa_source(if self.tc_bf16 { "tessera_qsa_batch_tc_v2" } else { "tessera_qsa_batch_v2" }),
+    source = qsa_source(if self.tc_bf16 { "tessera_qsa_batch_tc_v2" } else { "tessera_qsa_batch_v2" }, self.tc_min_blocks),
     launches = qbatch_launches,
     load = qbatch_load,
-    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.queries, self.max_blocks, self.heads, self.dim, self.context), (self.picks, self.block_topk, self.compress, self.batch, self.ragged, self.q_bf16, self.bk_bf16, self.tc_bf16, self.cached, self.kept.name(), self.score_off))),
+    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.queries, self.max_blocks, self.heads, self.dim, self.context), (self.picks, self.block_topk, self.compress, self.batch, self.ragged, self.q_bf16, self.bk_bf16, self.tc_bf16, self.tc_min_blocks, self.cached, self.kept.name(), self.score_off))),
     unproven,
 )]
 struct FastQsaBatch {
     batch: usize,
+    tc_min_blocks: Option<usize>,
     seqs: usize,
     rows: usize,
     rows_ext: Extent,
@@ -628,12 +632,12 @@ fn check_qsa_mode(tree: &Tree, at: T, tc_bf16: bool) -> Option<Result<Vec<Draft>
     }
     let picks = budget.checked_add(compress)?.checked_sub(1)?;
     let target = tessera_lower::module::Target {
-        rows: span.rows as u64,
+        rows: tree.size(DimName::Rows).unwrap_or(span.rows as u64),
         chip: &tree.chip,
     };
-    let batch = span
-        .rows
-        .clamp(1, Tune::at(&tree.knobs, target).score_batch());
+    let tune = Tune::at(&tree.knobs, target);
+    let batch = span.rows.clamp(1, tune.score_batch());
+    let tc_min_blocks = tc_bf16.then(|| tune.tc_min_blocks()).flatten();
     if ![
         seqs,
         span.rows,
@@ -673,6 +677,7 @@ fn check_qsa_mode(tree: &Tree, at: T, tc_bf16: bool) -> Option<Result<Vec<Draft>
     };
     let mk_batch = |bk_bf16, cached, score_off| FastQsaBatch {
         batch,
+        tc_min_blocks,
         seqs,
         rows: span.rows,
         rows_ext,

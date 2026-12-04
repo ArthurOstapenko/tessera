@@ -1,6 +1,6 @@
 //! Fused CUDA HyperConn residual injection and grouped RMSNorm.
 
-use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, strip_reshapes, target};
+use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, strip_reshapes};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::Load as Stored;
@@ -20,6 +20,10 @@ kernel_file! {
     concrete {
         hcp_threads: HCP_THREADS = 256;
         hcp_norm_threads: HCP_NORM_THREADS = 320;
+    }
+    optional {
+        min_blocks: HCP_MIN_BLOCKS = 0, knob 1..=4, unset;
+        norm_min_blocks: HCP_NORM_MIN_BLOCKS = 0, knob 1..=4, unset;
     }
 }
 
@@ -345,7 +349,7 @@ fn check_hc_post(
         hidden: m.hidden,
         flags,
         gated,
-        tune: port.tune(&tree.knobs, &target(tree, m.rows)),
+        tune: port.tune(&tree.knobs, &plan_target(tree, m.rows)),
     };
     Some(Ok(vec![Draft::new(k, reads, m.total)]))
 }
@@ -543,7 +547,7 @@ fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
             eps,
             flags,
             gated,
-            tune: PORT.tune(&tree.knobs, &target(tree, pm.rows)),
+            tune: PORT.tune(&tree.knobs, &plan_target(tree, pm.rows)),
         };
         let draft = Draft::new(kernel, reads, pm.total).also(post_id, pm.total);
         return Some(Ok(vec![draft]));

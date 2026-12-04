@@ -4,9 +4,15 @@
 
 #if defined(TESSERA_CUDA)
 
+#ifndef QSA_KEY_THREADS
 #define QSA_KEY_THREADS 128
+#endif
+#ifndef QSA_BATCH_THREADS
 #define QSA_BATCH_THREADS 256
+#endif
+#ifndef QSA_TC_MIN_BLOCKS
 #define QSA_TC_MIN_BLOCKS 4
+#endif
 
 constexpr u32 QSA_SKIP = 0xFFFFFFFFu;
 constexpr u32 QSA_MAX_TOPK = 2048u;

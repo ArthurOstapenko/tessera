@@ -8,7 +8,7 @@ use tessera_kernels as _;
 use common::{exec, tuned};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
-use tessera_graph::Graph;
+use tessera_graph::{DimExpr, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::{Backend, Compute, Device, Limits, Pick, Settings, Source, lower};
 use tessera_run::{Run, open};
@@ -177,6 +177,103 @@ fn cuda_delta_lowering() {
     let row_dec = tuned(&dev_bf16, &["cuda_delta_rows:dec_max_rows=2,rows=1..8"]);
     assert_eq!(row_entry(&g128, 4, &row_dec), "cuda_delta_128");
     assert_eq!(row_entry(&g128, 12, &row_dec), "cuda_delta_dec128");
+}
+
+fn source_text(src: Source) -> &'static str {
+    match src {
+        Source::Fixed { text, .. } => text[Backend::Cuda],
+        Source::Made(_) => "",
+    }
+}
+
+#[test]
+fn cuda_delta_launch_knobs() {
+    assert!(tessera_lower::knob_faults().is_empty());
+    assert_eq!(
+        tessera_lower::module::bare_bounds(include_str!("../src/delta.cu"), Backend::Cuda),
+        0
+    );
+
+    let sm121 = Device::guess(&Settings::default()).on(cuda_plat("sm_121", "NVIDIA GB10", 99));
+    let g128 = ragged_delta(2, [4, 2, 128, 128], 256);
+    let g64 = ragged_delta(2, [4, 2, 64, 64], 128);
+
+    let dec_def = lower(&g128, 0, &[(Rows, 4)], &sm121).unwrap();
+    let dec_def_src = source_text(dec_def.steps[0].kernel.source());
+    assert!(dec_def_src.contains("#define CDL_DEC_GROUPS 2\n"));
+    assert!(dec_def_src.contains("#define CDL_C128_GROUPS 3\n"));
+    assert!(dec_def_src.contains("#define CDL_C64_GROUPS 4\n"));
+    assert!(dec_def_src.contains("#define DWY_GROUPS 1\n"));
+
+    let mut dec_ovr = sm121.clone();
+    dec_ovr.knobs.parse("delta:cdl_dec_groups=3").unwrap();
+    let dec_tuned = lower(&g128, 0, &[(Rows, 4)], &dec_ovr).unwrap();
+    let dec_tuned_src = source_text(dec_tuned.steps[0].kernel.source());
+    assert!(dec_tuned_src.contains("#define CDL_DEC_GROUPS 3\n"));
+    assert_ne!(dec_def_src, dec_tuned_src);
+
+    let mut c128_ovr = sm121.clone();
+    c128_ovr.knobs.parse("delta:cdl_c128_groups=4").unwrap();
+    let c128_def = lower(&g128, 0, &[(Rows, 64)], &sm121).unwrap();
+    let c128_tuned = lower(&g128, 0, &[(Rows, 64)], &c128_ovr).unwrap();
+    assert!(
+        source_text(c128_tuned.steps[0].kernel.source()).contains("#define CDL_C128_GROUPS 4\n")
+    );
+    assert_ne!(
+        source_text(c128_def.steps[0].kernel.source()),
+        source_text(c128_tuned.steps[0].kernel.source())
+    );
+
+    let mut c64_ovr = sm121.clone();
+    c64_ovr.knobs.parse("delta:cdl_c64_groups=7").unwrap();
+    let c64_def = lower(&g64, 0, &[(Rows, 64)], &sm121).unwrap();
+    let c64_tuned = lower(&g64, 0, &[(Rows, 64)], &c64_ovr).unwrap();
+    assert!(source_text(c64_tuned.steps[0].kernel.source()).contains("#define CDL_C64_GROUPS 7\n"));
+    assert_ne!(
+        source_text(c64_def.steps[0].kernel.source()),
+        source_text(c64_tuned.steps[0].kernel.source())
+    );
+
+    // Plan Rows drives `rows=` scoping (not 2*Rows).
+    let mut g2x = ragged_delta(2, [4, 2, 128, 128], 128);
+    let r2 = DimExpr::Mul(Box::new(Rows.into()), Box::new(2u64.into()));
+    let double_rows = |ty: &mut TensorType| {
+        for d in &mut ty.shape.0 {
+            if *d == DimExpr::from(Rows) {
+                *d = r2.clone();
+            }
+        }
+    };
+    for p in &mut g2x.entries[0].inputs {
+        double_rows(&mut p.ty);
+    }
+    for n in &mut g2x.nodes {
+        double_rows(&mut n.ty);
+    }
+    for (scope, hit) in [(4, true), (8, false)] {
+        let mut d = sm121.clone();
+        d.knobs
+            .parse(&format!("delta:cdl_dec_groups=3,rows={scope}..{scope}"))
+            .unwrap();
+        let p = lower(&g2x, 0, &[(Rows, 4)], &d).unwrap();
+        assert_eq!(
+            source_text(p.steps[0].kernel.source()).contains("#define CDL_DEC_GROUPS 3\n"),
+            hit
+        );
+    }
+    for (scope, hit) in [(32, true), (64, false)] {
+        let mut d = sm121.clone().with_compute(Compute::Bf16);
+        d.knobs
+            .parse(&format!(
+                "cuda_delta_rows:wy_min_rows=100,rows={scope}..{scope}"
+            ))
+            .unwrap();
+        let p = lower(&g2x, 0, &[(Rows, 32)], &d).unwrap();
+        assert_eq!(
+            entry_of(&p.steps[0].kernel.source()) != "cuda_delta_wy128",
+            hit
+        );
+    }
 }
 
 /// Live CUDA parity across decode, WY, and F32 chunk paths.

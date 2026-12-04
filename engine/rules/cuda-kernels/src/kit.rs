@@ -1,6 +1,6 @@
 //! Helpers the kernel rule files share.
 
-use tessera_graph::{Op, View};
+use tessera_graph::{DimName, Op, View};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::{T, Term, Tree};
@@ -34,6 +34,14 @@ pub(crate) fn strip_reshapes(tree: &Tree, mut t: T) -> T {
 pub(crate) fn target<'a>(tree: &'a Tree<'_>, rows: usize) -> Target<'a> {
     Target {
         rows: rows as u64,
+        chip: &tree.chip,
+    }
+}
+
+/// Knob target resolved against plan `Rows`, falling back to `fallback`.
+pub(crate) fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
+    Target {
+        rows: tree.size(DimName::Rows).unwrap_or(fallback as u64),
         chip: &tree.chip,
     }
 }
@@ -91,14 +99,22 @@ macro_rules! kernel_file {
         file = $file:literal,
         rule = $rule:literal,
         check = $check:ident,
-        concrete { $($name:ident : $define:ident = $value:expr;)* }
+        concrete {
+            $($name:ident : $define:ident = $value:expr $(, knob $lo:literal..=$hi:literal)?;)*
+        }
+        $(optional {
+            $($oname:ident : $odefine:ident = $ovalue:expr, knob $olo:literal..=$ohi:literal, unset;)*
+        })?
     ) => {
         mod base {
             use tessera_lower::{Draft, T, Tree};
 
             tessera_lower::kernel_base! {
                 abstract {}
-                concrete { $($name: $define = $value;)* }
+                concrete {
+                    $($name: $define = $value $(, knob $lo..=$hi)?;)*
+                    $($($oname: $odefine = $ovalue, knob $olo..=$ohi, unset;)*)?
+                }
             }
 
             const fn required(_: &Port) -> &'static [&'static str] {

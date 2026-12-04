@@ -6,6 +6,13 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
+constexpr u32 FAST_DELTA_DEC_THREADS = 512u;
+constexpr u32 FAST_DELTA_DEC_BLK = 1u;
+constexpr u32 FAST_DELTA_WY_THREADS = 128u;
+#ifndef FAST_DELTA_WY_BLK
+#define FAST_DELTA_WY_BLK 2
+#endif
+
 namespace {
 
 // Scratch words per (chunk, head) for B=32, K=128, V=128.
@@ -118,7 +125,7 @@ TESSERA_FN void delta_tile_32x32(
     const void* q, const void* k, const void* v, const void* decay, const void* rate, \
     const u32* slots, const u32* positions
 
-extern "C" __global__ __launch_bounds__(512, 1) void tessera_fast_delta_rows(
+extern "C" __global__ __launch_bounds__(FAST_DELTA_DEC_THREADS, FAST_DELTA_DEC_BLK) void tessera_fast_delta_rows(
     DELTA_COMMON_IO,
     const float* state,
     void* out,
@@ -266,7 +273,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void tessera_fast_delta_rows(
 }
 
 // Pass 1: Parallel chunk prep (grid = n_chunks x.
-extern "C" __global__ __launch_bounds__(128, 2) void tessera_fast_delta_prep(
+extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_WY_BLK) void tessera_fast_delta_prep(
     const void* q,
     const void* k,
     const void* v,
@@ -498,7 +505,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void tessera_fast_delta_prep(
 }
 
 // Pass 2: 4-way V-split Blackwell Tensor-Core inter-chunk state recurrence.
-extern "C" __global__ __launch_bounds__(128, 2) void tessera_fast_delta_rec(
+extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_WY_BLK) void tessera_fast_delta_rec(
     DELTA_COMMON_IO,
     const float* state,
     const float* scratch,

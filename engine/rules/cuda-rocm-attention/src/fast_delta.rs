@@ -1,7 +1,7 @@
 //! Zero-spill BF16 and F32 CUDA vector-decay gated delta rule.
 
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::Order;
+use tessera_graph::{DimName, Order};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
     Arg, ByBackend, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read,
@@ -15,13 +15,16 @@ const CHUNK_WORDS: usize = 8836;
 tessera_lower::knob_table! {
     kernel "fast_delta_rows";
     wy_min_rows = 64, knob 32..=512;
+    wy_min_blocks, knob 1..=4, unset;
 }
 
 tessera_device::device_module!(delta_text = Cuda("fast_delta.cu", KERNEL_DELTA, LOCAL));
 
-fn delta_source(entry: &'static str) -> Source {
+fn delta_source(entry: &'static str, wy_min_blocks: Option<usize>) -> Source {
+    let defs = wy_min_blocks.map(|v| ("FAST_DELTA_WY_BLK", v));
+    let text = tessera_device::cuda_prefixed(delta_text(), defs);
     Source::Fixed {
-        text: ByBackend::from_fn(|_| delta_text()),
+        text: ByBackend::from_fn(|_| text),
         entry,
     }
 }
@@ -51,11 +54,11 @@ fn matches_io(bf16: bool, form: &dyn Stored) -> bool {
     accepts = delta_accepts,
     emits = delta_emits,
     needs = needs(Backend::Cuda, 4608, 512),
-    source = delta_source("tessera_fast_delta_rows"),
+    source = delta_source("tessera_fast_delta_rows", None),
     launches = delta_launches,
     commit = delta_commit,
     load = delta_load,
-    load_key = rec_load_key(&self.site, self.keeping, self.bf16_mask),
+    load_key = rec_load_key(&self.site, self.keeping, self.bf16_mask, None),
 )]
 struct FastDeltaRows {
     site: sites::Delta,
@@ -101,7 +104,12 @@ fn delta_load(k: &FastDeltaRows, _: usize) -> Option<Load> {
     })
 }
 
-fn rec_load_key(d: &sites::Delta, keeping: Keeping, mask: u32) -> u64 {
+fn rec_load_key(
+    d: &sites::Delta,
+    keeping: Keeping,
+    mask: u32,
+    wy_min_blocks: Option<usize>,
+) -> u64 {
     load_key((
         d.seqs,
         d.rows,
@@ -112,6 +120,7 @@ fn rec_load_key(d: &sites::Delta, keeping: Keeping, mask: u32) -> u64 {
         d.vector_decay,
         keeping as u8,
         mask,
+        wy_min_blocks,
     ))
 }
 
@@ -186,7 +195,7 @@ fn delta_launches(k: &FastDeltaRows, step: &Step) -> Vec<Launch> {
     accepts = prep_accepts,
     emits = prep_emits,
     needs = needs(Backend::Cuda, 0, 128),
-    source = delta_source("tessera_fast_delta_prep"),
+    source = delta_source("tessera_fast_delta_prep", self.wy_min_blocks),
     launches = prep_launches,
     load = prep_load,
     load_key = load_key((
@@ -198,12 +207,14 @@ fn delta_launches(k: &FastDeltaRows, step: &Step) -> Vec<Launch> {
         self.site.vector_decay,
         self.keeping as u8,
         self.bf16_mask,
+        self.wy_min_blocks,
     )),
 )]
 struct FastDeltaPrep {
     site: sites::Delta,
     keeping: Keeping,
     bf16_mask: u32,
+    wy_min_blocks: Option<usize>,
 }
 
 fn prep_accepts(k: &FastDeltaPrep, input: usize, form: &dyn Stored) -> bool {
@@ -260,15 +271,16 @@ fn prep_launches(k: &FastDeltaPrep, step: &Step) -> Vec<Launch> {
     accepts = rec_accepts,
     emits = rec_emits,
     needs = Needs { bf16_tile: true, ..needs(Backend::Cuda, 0, 128) },
-    source = delta_source("tessera_fast_delta_rec"),
+    source = delta_source("tessera_fast_delta_rec", self.wy_min_blocks),
     launches = rec_launches,
     load = rec_load,
-    load_key = rec_load_key(&self.site, self.keeping, self.bf16_mask),
+    load_key = rec_load_key(&self.site, self.keeping, self.bf16_mask, self.wy_min_blocks),
 )]
 struct FastDeltaRec {
     site: sites::Delta,
     keeping: Keeping,
     bf16_mask: u32,
+    wy_min_blocks: Option<usize>,
 }
 
 fn rec_accepts(k: &FastDeltaRec, input: usize, form: &dyn Stored) -> bool {
@@ -331,11 +343,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         bf16_mask |= 1u32 << 5;
     }
     let target = Target {
-        rows: site.rows.most() as u64,
+        rows: tree.size(DimName::Rows).unwrap_or(site.rows.most() as u64),
         chip: &tree.chip,
     };
-    let wy_min_rows = Tune::at(&tree.knobs, target).wy_min_rows();
+    let tune = Tune::at(&tree.knobs, target);
+    let wy_min_rows = tune.wy_min_rows();
     if site.rows.most() >= wy_min_rows && matches!(tree.keeping(), Keeping::Stores) {
+        let wy_min_blocks = tune.wy_min_blocks();
         let n_chunks = site.rows.most().div_ceil(32).max(1);
         let scratch_len = n_chunks * site.heads * CHUNK_WORDS;
         let mut prep_reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
@@ -345,6 +359,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 site,
                 keeping: tree.keeping(),
                 bf16_mask,
+                wy_min_blocks,
             },
             prep_reads.clone(),
             scratch_len,
@@ -356,6 +371,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 site,
                 keeping: tree.keeping(),
                 bf16_mask,
+                wy_min_blocks,
             },
             rec_reads,
             site.out(),
