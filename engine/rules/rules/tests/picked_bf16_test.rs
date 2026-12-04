@@ -16,10 +16,14 @@ const EXPS: usize = 8;
 const TOPK: usize = 4;
 
 fn build_graph(fused: bool, n: u64, k: u64) -> Graph {
+    build_graph_exps(fused, EXPS as u64, TOPK as u64, n, k)
+}
+
+fn build_graph_exps(fused: bool, experts: u64, topk: u64, n: u64, k: u64) -> Graph {
     let m = Model::new(vec![
         Dim::bounded(Rows, 16),
-        Dim::fixed(Experts, EXPS as u64),
-        Dim::fixed(TopK, TOPK as u64),
+        Dim::fixed(Experts, experts),
+        Dim::fixed(TopK, topk),
         Dim::fixed(Hidden, k),
         Dim::fixed(Ffn, n),
     ]);
@@ -49,10 +53,14 @@ fn build_graph(fused: bool, n: u64, k: u64) -> Graph {
 }
 
 fn build_mix_graph(n: u64, k: u64) -> Graph {
+    build_mix_graph_exps(EXPS as u64, TOPK as u64, n, k)
+}
+
+fn build_mix_graph_exps(experts: u64, topk: u64, n: u64, k: u64) -> Graph {
     let m = Model::new(vec![
         Dim::bounded(Rows, 16),
-        Dim::fixed(Experts, EXPS as u64),
-        Dim::fixed(TopK, TOPK as u64),
+        Dim::fixed(Experts, experts),
+        Dim::fixed(TopK, topk),
         Dim::fixed(Ffn, k),
         Dim::fixed(Hidden, n),
     ]);
@@ -117,6 +125,20 @@ fn rule_entry(plan: &tessera_lower::Plan) -> Option<(&'static str, &'static str,
         })
 }
 
+fn grouped_entry(plan: &tessera_lower::Plan) -> Option<(&'static str, bool)> {
+    plan.steps
+        .iter()
+        .rev()
+        .find_map(|s| match s.kernel.source() {
+            Source::Fixed { text, entry, .. }
+                if s.rule == "picked_bf16" && entry.starts_with("pbf16_") =>
+            {
+                Some((entry, text[Backend::Cuda].contains("PBF16_W_MXFP8 1")))
+            }
+            _ => None,
+        })
+}
+
 #[test]
 fn picked_bf16_selection() {
     let cuda = Platform {
@@ -125,7 +147,32 @@ fn picked_bf16_selection() {
         name: "NVIDIA RTX 5090".into(),
         units: 170,
         bandwidth: 1792e9,
-        ..Platform::host(Limits::assumed())
+        ..Platform::host(Limits {
+            group_bytes: 49_152,
+            ..Limits::assumed()
+        })
+    };
+    let cuda_small_smem = Platform {
+        backend: "cuda".into(),
+        arch: "sm_120".into(),
+        name: "NVIDIA RTX 5090".into(),
+        units: 170,
+        bandwidth: 1792e9,
+        ..Platform::host(Limits {
+            group_bytes: 16_384,
+            ..Limits::assumed()
+        })
+    };
+    let gb10 = Platform {
+        backend: "cuda".into(),
+        arch: "sm_121a".into(),
+        name: "NVIDIA GB10".into(),
+        units: 48,
+        bandwidth: 273e9,
+        ..Platform::host(Limits {
+            group_bytes: 49_152,
+            ..Limits::assumed()
+        })
     };
     let mxfp8 = named("mxfp8").unwrap();
     for (w_form, is_mx, bad_k) in [(BF16_FORM, false, 12u64), (mxfp8, true, 24u64)] {
@@ -153,6 +200,104 @@ fn picked_bf16_selection() {
         } else {
             assert_eq!(rule_entry(&res.unwrap()), None);
         }
+
+        // Batched grouped-eligible MoE yields to grouped Tensor-Core GEMM above max_rows.
+        let g_big = build_graph(true, 512, 2048);
+        let g_sparse = build_graph_exps(true, 256, 8, 512, 2048);
+        let g_plain = build_graph_exps(false, 256, 8, 2048, 512);
+        let g_mix_sparse = build_mix_graph_exps(256, 8, 2048, 512);
+        for plat in [&cuda, &gb10] {
+            for (g, rows, want_dec, fused) in [
+                (&g_big, 16, "cuda_picked_bf16_gu", true),
+                (&g_sparse, 8, "cuda_picked_bf16_gu", true),
+                (&g_plain, 8, "cuda_picked_bf16_dec", false),
+                (&g_mix_sparse, 8, "cuda_picked_bf16_dec", false),
+            ] {
+                let dev_cap = dev_for(plat.clone(), w_form, BF16_FORM, BF16_FORM, &[]);
+                let p_yield = lower(g, 0, &[(Rows, rows)], &dev_cap).unwrap();
+                assert_eq!(rule_entry(&p_yield), None);
+                assert!(
+                    matches!(
+                        grouped_entry(&p_yield),
+                        Some((e, mx))
+                            if mx == is_mx
+                                && (e == "pbf16_gemm_bf16_bf16"
+                                    || (fused && e == "pbf16_gu_bf16_bf16"))
+                    ),
+                    "w={} plat={} got={:?}",
+                    w_form.name(),
+                    plat.arch,
+                    grouped_entry(&p_yield)
+                );
+
+                // When grouped is disabled via min_rows or min_rows_per_expert, retain decode.
+                for spec in [
+                    "picked_bf16:min_rows=128",
+                    "picked_bf16:min_rows_per_expert=16",
+                ] {
+                    let dev_dis = dev_for(plat.clone(), w_form, BF16_FORM, BF16_FORM, &[spec]);
+                    let p_fb = lower(g, 0, &[(Rows, rows)], &dev_dis).unwrap();
+                    assert_eq!(
+                        rule_entry(&p_fb),
+                        Some(("cuda_picked_bf16", want_dec, is_mx)),
+                        "w={} spec={spec} plat={}",
+                        w_form.name(),
+                        plat.arch
+                    );
+                }
+            }
+        }
+
+        // Explicit max_rows override retains decode on GB10 sparse MoE.
+        let dev_hi = dev_for(
+            gb10.clone(),
+            w_form,
+            BF16_FORM,
+            BF16_FORM,
+            &["cuda_picked_bf16:max_rows=128"],
+        );
+        let p_keep = lower(&g_sparse, 0, &[(Rows, 8)], &dev_hi).unwrap();
+        assert_eq!(
+            rule_entry(&p_keep),
+            Some(("cuda_picked_bf16", "cuda_picked_bf16_gu", is_mx)),
+            "override w={}",
+            w_form.name()
+        );
+        let p_keep_mix = lower(&g_mix_sparse, 0, &[(Rows, 8)], &dev_hi).unwrap();
+        assert_eq!(
+            rule_entry(&p_keep_mix),
+            Some(("cuda_picked_bf16", "cuda_picked_bf16_mix", is_mx)),
+            "override mix w={}",
+            w_form.name()
+        );
+
+        // Small shared memory retains decode instead of generic picked.
+        let dev_small = dev_for(cuda_small_smem.clone(), w_form, BF16_FORM, BF16_FORM, &[]);
+        let p_small = lower(&g_big, 0, &[(Rows, 16)], &dev_small).unwrap();
+        assert_eq!(
+            rule_entry(&p_small),
+            Some(("cuda_picked_bf16", "cuda_picked_bf16_gu", is_mx))
+        );
+
+        // max_rows=0 disables cuda_picked_bf16 explicitly.
+        let dev_zero = dev_for(
+            cuda.clone(),
+            w_form,
+            BF16_FORM,
+            BF16_FORM,
+            &["cuda_picked_bf16:max_rows=0"],
+        );
+        let p_zero = lower(&g_big, 0, &[(Rows, 1)], &dev_zero).unwrap();
+        assert_eq!(rule_entry(&p_zero), None);
+
+        // Unaligned N (ineligible for grouped) retains decode.
+        let g_odd = build_graph(false, 133, 2048);
+        let dev_cap = dev_for(cuda.clone(), w_form, BF16_FORM, BF16_FORM, &[]);
+        let p_odd = lower(&g_odd, 0, &[(Rows, 16)], &dev_cap).unwrap();
+        assert_eq!(
+            rule_entry(&p_odd),
+            Some(("cuda_picked_bf16", "cuda_picked_bf16_dec", is_mx))
+        );
     }
 }
 

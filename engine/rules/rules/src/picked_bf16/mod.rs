@@ -18,6 +18,7 @@ tessera_device::device_module!(
 
 tessera_lower::knob_table! {
     kernel "cuda_picked_bf16" as PickedBf16Tune;
+    max_rows = 48, knob 0..=1024;
     warps = 4, knob 1..=8;
     rn = 1, knob 1..=4;
     min_blocks = 4, knob 1..=8;
@@ -107,6 +108,7 @@ enum PickKind {
             self.y_bf16,
             self.g_bf16,
             self.w_mxfp8,
+            self.over_cap,
             self.kind,
             self.warps,
             self.rn,
@@ -129,6 +131,7 @@ struct CudaPickedBf16 {
     y_bf16: bool,
     g_bf16: bool,
     w_mxfp8: bool,
+    over_cap: bool,
     kind: PickKind,
     warps: usize,
     rn: usize,
@@ -218,7 +221,8 @@ fn dec_load(k: &CudaPickedBf16, _: usize) -> Option<Load> {
     let across = k.n.div_ceil(k.warps * k.rn);
     let threads = k.warps * 32;
     let w_row_bytes = if k.w_mxfp8 { (k.k / 32) * 33 } else { 2 * k.k };
-    let w_bytes = (k.rows * k.n * w_row_bytes) as f64;
+    // Prefer grouped GEMM above `max_rows` while beating scalar `picked`.
+    let w_bytes = (k.rows * k.n * w_row_bytes) as f64 * if k.over_cap { 1.5 } else { 1.0 };
     let mut reads = vec![w_bytes];
     if k.kind == PickKind::Swiglu {
         reads.push(w_bytes);
@@ -295,6 +299,12 @@ fn make_draft(
         chip: &tree.chip,
     };
     let tune = PickedBf16Tune::at(&tree.knobs, target);
+    let max_rows = tune.max_rows();
+    // Skip `down + mix` above `max_rows` so `down` selects grouped.
+    if max_rows == 0 || (kind == PickKind::Mix && site.m > max_rows) {
+        return None;
+    }
+    let over_cap = site.m > max_rows;
     let warps = tune.warps();
     let rn = tune.rn();
     u32::try_from(site.n.div_ceil(warps * rn)).ok()?;
@@ -312,6 +322,7 @@ fn make_draft(
         y_bf16,
         g_bf16,
         w_mxfp8,
+        over_cap,
         kind,
         warps,
         rn,
