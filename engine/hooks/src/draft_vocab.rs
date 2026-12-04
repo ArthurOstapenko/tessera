@@ -35,7 +35,7 @@ pub(crate) fn initial_draft_vocab(tokens: &[u32], full: usize) -> usize {
 
 /// Widens the draft vocab prefix on sustained OOB tokens.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DraftVocabState {
+pub struct DraftVocabState {
     pub(crate) width: usize,
     pub(crate) full: usize,
     oob_score: u8,
@@ -44,7 +44,7 @@ pub(crate) struct DraftVocabState {
 
 impl DraftVocabState {
     /// Initializes prefix tracking for `tokens` up to `full` vocab width.
-    pub(crate) fn new(tokens: &[u32], full: Option<usize>) -> Self {
+    pub fn new(tokens: &[u32], full: Option<usize>) -> Self {
         let Some(full) = full else {
             return Self::default();
         };
@@ -57,12 +57,12 @@ impl DraftVocabState {
     }
 
     /// Current active draft-vocab prefix width, if bounded.
-    pub(crate) fn limit(&self) -> Option<usize> {
+    pub fn limit(&self) -> Option<usize> {
         (self.width > 0).then_some(self.width)
     }
 
     /// Updates prefix width after committing `committed` target tokens.
-    pub(crate) fn observe(&mut self, committed: &[u32]) {
+    pub fn observe(&mut self, committed: &[u32]) {
         if self.width == 0 || self.width >= self.full {
             return;
         }

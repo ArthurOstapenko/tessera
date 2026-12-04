@@ -17,9 +17,7 @@ mod dflash;
 mod shared;
 pub use shared::*;
 mod dual_batch;
-pub mod interleave;
-#[cfg(test)]
-mod interleave_test;
+use tessera_engine_hooks::interleave;
 
 pub use dflash::BatchDFlash;
 pub(crate) use dual_batch::BatchDfSeq;
