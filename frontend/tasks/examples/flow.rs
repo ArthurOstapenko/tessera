@@ -24,7 +24,11 @@ fn main() -> Result<(), tessera_tasks::Error> {
     let mut x: Vec<f32> = (0..side * side * 128)
         .map(|i| ((i * 7919) % 1000) as f32 / 500.0 - 1.0)
         .collect();
-    let text = vec![0.5f32; TEXT * 7680];
+    let cfg = std::fs::read_to_string(std::path::Path::new(dir).join("transformer/config.json"))?;
+    let text_dim = serde_json::from_str::<serde_json::Value>(&cfg)?["joint_attention_dim"]
+        .as_u64()
+        .ok_or("missing joint_attention_dim")? as usize;
+    let text = vec![0.5f32; TEXT * text_dim];
     for k in 0..steps {
         let started = Instant::now();
         let v = flow.velocity(&x, &text, side, 1.0 - k as f32 / steps as f32)?;

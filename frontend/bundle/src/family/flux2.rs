@@ -1,33 +1,16 @@
 //! A FLUX.2 transformer from a diffusers directory.
 
 use crate::arch::{Arch, Spot, arch};
-use crate::names::{Rule, repo};
+use crate::names::repo;
 use crate::parts::{Cut, Part};
-use crate::{Overrides, Stream, Weights, numbered, pins, pull};
+use crate::{Overrides, Weights, pull, streamed};
 use std::error::Error;
 use std::path::Path;
-use tessera_checkpoint::File;
 use tessera_engine::DimName::Rows;
 use tessera_engine::flux2::{Config, program};
 use tessera_engine::{Graph, Pins, Weight};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-
-struct Flux2Stream {
-    graph: Graph,
-    file: File,
-    rules: Vec<Rule>,
-}
-
-impl Stream for Flux2Stream {
-    fn stream(
-        &self,
-        shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
-        take: &mut dyn FnMut(u32, Weight) -> Result<()>,
-    ) -> Result<()> {
-        numbered(&self.graph, &self.file, &[&self.rules], shares, take)
-    }
-}
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let root = cut.root();
@@ -53,14 +36,9 @@ pub struct Transformer {
 /// `dir/transformer`, with `text` rows and up to `rows` image rows.
 pub fn transformer(dir: &Path, sizes: [u64; 3], overrides: &Overrides) -> Result<Transformer> {
     let graph = graph(dir, sizes, overrides)?;
-    let file = File::open(&dir.join("transformer/diffusion_pytorch_model.safetensors"))?;
+    let offer = crate::offer(&dir.join("transformer"), None)?;
     let rules = repo("flux2").unwrap_or_default();
-    let pins = pins(&graph, &file, 0, &[&rules])?;
-    let weights = Weights::Streamed(Box::new(Flux2Stream {
-        graph: graph.clone(),
-        file,
-        rules,
-    }));
+    let (graph, weights, pins) = streamed(graph, offer, 0, rules)?;
     Ok(Transformer {
         graph,
         weights,
@@ -79,7 +57,7 @@ pub fn graph(dir: &Path, [seqs, text, rows]: [u64; 3], overrides: &Overrides) ->
 
 /// The weights `graph` reads from `dir/transformer`, and their forms.
 pub fn weights(dir: &Path, graph: &Graph) -> Result<(Vec<Weight>, Pins)> {
-    let file = File::open(&dir.join("transformer/diffusion_pytorch_model.safetensors"))?;
+    let offer = crate::offer(&dir.join("transformer"), None)?;
     let rules = repo("flux2").unwrap_or_default();
-    pull(graph, &file, 0, &[&rules])
+    pull(graph, &*offer, 0, &[&rules])
 }

@@ -58,8 +58,8 @@ fn hook(name: &str, side: usize) -> Result<Option<Box<dyn Hook>>, Error> {
 
 fn main() -> Result<(), Error> {
     let mut args: Vec<String> = std::env::args().collect();
-    let usage = "usage: klein [--hook none|hold|<file.js>,...] [--runs <n>] <recipe> <out.png> \
-<latent side> <seed | noise.safetensors> <prompt>";
+    let usage = "usage: klein [--hook none|hold|<file.js>,...] [--runs <n>] <recipe|dir> \
+<out.png> <latent side> <seed | noise.safetensors> <prompt>";
     let mut take = |flag: &str| {
         let at = args.iter().position(|a| a == flag)?;
         let value = args.get(at + 1).cloned();
@@ -68,7 +68,7 @@ fn main() -> Result<(), Error> {
     };
     let (named, runs) = (take("--hook"), take("--runs"));
     let runs: usize = runs.as_deref().unwrap_or("1").parse()?;
-    let [_, recipe, out, side, from, prompt @ ..] = args.as_slice() else {
+    let [_, source, out, side, from, prompt @ ..] = args.as_slice() else {
         return Err(usage.into());
     };
     let side: usize = side.parse()?;
@@ -77,11 +77,18 @@ fn main() -> Result<(), Error> {
         Err(_) => File::open(from.as_ref())?.floats("noise")?,
     };
     let settings = tessera_frontend_settings::read();
-    let (cache, token) = (settings.recipes.clone(), settings.hf_token.clone());
-    let recipe = Recipe::open(recipe, cache.as_deref())?;
     let progress = Progress::new(Arc::new(Log));
-    let dir = recipe.weights(cache.as_deref(), token.as_deref(), &progress)?;
-    let config = Overrides::new(recipe.overrides());
+    let (dir, config) = if std::path::Path::new(source)
+        .join("model_index.json")
+        .is_file()
+    {
+        (std::path::PathBuf::from(source), Overrides::default())
+    } else {
+        let (cache, token) = (settings.recipes.clone(), settings.hf_token.clone());
+        let recipe = Recipe::open(source, cache.as_deref())?;
+        let dir = recipe.weights(cache.as_deref(), token.as_deref(), &progress)?;
+        (dir, Overrides::new(recipe.overrides()))
+    };
     let started = Instant::now();
     let mut klein = Klein::open(dir, settings, side * 16, config, &progress)?;
     eprintln!("opened in {:?}", started.elapsed());

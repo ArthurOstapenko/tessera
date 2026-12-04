@@ -8,7 +8,7 @@ use crate::pictures::Pictures;
 use crate::worker::Worker;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tessera_bundle::Overrides;
 use tessera_bundle::family::vae;
 use tessera_engine::Settings;
@@ -65,21 +65,51 @@ struct Pipeline {
     /// Text rows each prompt pads to.
     rows: usize,
     steps: usize,
+    /// Classifier-free guidance scale (`1.0` disables CFG).
+    guidance: f32,
+}
+
+fn is_distilled(dir: &Path, config: &Overrides) -> bool {
+    let index = dir.join("model_index.json");
+    let path = index.is_file().then_some(index.as_path());
+    config
+        .read("model_index.json", path, |k| k.or(&["is_distilled"], false))
+        .unwrap_or(false)
 }
 
 impl Pipeline {
-    fn read(config: &Overrides) -> Result<Self, Error> {
+    fn read(dir: &Path, config: &Overrides) -> Result<Self, Error> {
+        let distilled = is_distilled(dir, config);
+        let default_steps = if distilled { 4 } else { 50 };
+        let default_guidance = if distilled { 1.0 } else { 4.0 };
         let read = config.read("pipeline", None, |k| Pipeline {
-            layers: k.need(&["text_layers"]),
-            rows: k.need(&["text_rows"]),
-            steps: k.need(&["steps"]),
+            layers: k.or(&["text_layers"], vec![9, 18, 27]),
+            rows: k.or(&["text_rows"], 512),
+            steps: k.or(&["steps"], default_steps),
+            guidance: k.or(&["guidance"], default_guidance),
         });
-        read.map_err(|e| format!("klein needs a recipe with [config.pipeline]:\n{e}").into())
+        read.map_err(|e| format!("klein [config.pipeline]:\n{e}").into())
     }
 }
 
-/// Device memory ceiling below which klein runs stages sequentially.
-const OFFLOAD_LIMIT: u64 = 32 * 1024 * 1024 * 1024;
+/// Total safetensors bytes across text encoder, transformer and VAE.
+fn weight_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    for sub in ["text_encoder", "transformer", "vae"] {
+        let Ok(entries) = std::fs::read_dir(dir.join(sub)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "safetensors")
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
 
 /// The models, loaded once or per stage on small devices.
 pub struct Klein {
@@ -107,11 +137,12 @@ impl Klein {
     fn open_features(&self, progress: &Progress) -> Result<Features, Error> {
         let words = [self.dir.join("text_encoder"), self.dir.join("tokenizer")];
         let encoding = progress.step("text encoder", Unit::Items, None);
+        let seqs = if self.pipeline.guidance > 1.0 { 2 } else { 1 };
         let features = Features::open(
             words.each_ref().map(|d| d.as_path()),
             &self.settings,
             &self.pipeline.layers,
-            [1, self.pipeline.rows],
+            [seqs, self.pipeline.rows],
             &self.config.under("text_encoder"),
             &encoding.progress(),
         )?;
@@ -143,11 +174,13 @@ impl Klein {
     ) -> Result<Self, Error> {
         let patch = vae::config(&dir, [1, 1], &config)?.scale() as usize;
         let largest = largest / patch;
-        let pipeline = Pipeline::read(&config)?;
+        let pipeline = Pipeline::read(&dir, &config)?;
         let tokenizer = Hf::open(&dir.join("tokenizer/tokenizer.json"))?;
         let counting = tessera_engine::sizer::counting();
         let platform = tessera_engine::sizer::platform(&settings);
-        let offload = platform.integrated && platform.memory <= OFFLOAD_LIMIT;
+        let bytes = weight_bytes(&dir);
+        let offload =
+            platform.integrated && bytes > 0 && platform.memory <= bytes.saturating_mul(2);
         if offload && !settings.weight_streaming {
             let memory = platform.memory;
             let why = format!(
@@ -209,15 +242,24 @@ impl Klein {
             self.flow = None;
             self.pictures.clear();
         }
-        let text = match &mut self.features {
-            Some(f) => f.encode(&[prompt])?.remove(0),
+        let guidance = self.pipeline.guidance;
+        let encode = |f: &mut Features| -> Result<(Vec<f32>, Option<Vec<f32>>), Error> {
+            if guidance > 1.0 {
+                let mut both = f.encode(&[prompt, ""])?;
+                let neg = both.remove(1);
+                return Ok((both.remove(0), Some(neg)));
+            }
+            Ok((f.encode(&[prompt])?.remove(0), None))
+        };
+        let (text, neg) = match &mut self.features {
+            Some(f) => encode(f)?,
             None => {
                 let mut f = self.open_features(&quiet)?;
-                let text = f.encode(&[prompt])?.remove(0);
+                let pair = encode(&mut f)?;
                 if !self.offload {
                     self.features = Some(f);
                 }
-                text
+                pair
             }
         };
         if self.offload {
@@ -229,7 +271,17 @@ impl Klein {
             None => self.flow.insert(self.open_flow(&quiet)?),
         };
         let hook = self.hook.as_mut().map(|h| h.as_mut() as &mut dyn Hook);
-        let velocity = |x: &[f32], t| flow.velocity(x, &text, side, t);
+        let velocity = |x: &[f32], t| {
+            let pos = flow.velocity(x, &text, side, t)?;
+            let Some(neg) = &neg else {
+                return Ok(pos);
+            };
+            let mut base = flow.velocity(x, neg, side, t)?;
+            for (b, p) in base.iter_mut().zip(&pos) {
+                *b += guidance * (p - *b);
+            }
+            Ok(base)
+        };
         euler(&mut x, &mut sigmas(rows, self.steps), side, hook, velocity)?;
         if self.offload {
             self.flow = None;
