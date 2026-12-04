@@ -889,3 +889,38 @@ fn mtp_prefill_skips_head() {
     let (got6, _) = spec_events(|e| sp.generate(req(&prompt2, 6), e));
     assert_eq!(collect_ids(&got6), exp2_6[0]);
 }
+
+#[test]
+fn stateful_mtp_no_reuse() {
+    use tessera_engine::qwen35;
+
+    let mut c = qwen35::small();
+    c.stack.max_seqs = 2;
+    c.stack.max_context = 32;
+    c.stack.taps = vec![qwen35::mtp_tap_layer(&c)];
+    let g = qwen35::stepper(&c);
+    let mg = qwen35::mtp_stepper(&qwen35::mtp_config(&c));
+    let (tw, mw, hs) = (
+        weights(&g, &mut Noise(211)),
+        weights(&mg, &mut Noise(223)),
+        host_settings(),
+    );
+    let p1 = vec![1u32, 3, 5, 2, 7, 4];
+    let p2 = vec![1u32, 3, 5, 9, 6, 8];
+    let prompts = [(p1, 6usize), (p2, 6)];
+    let mut base = open_target(&g, &tw, 32, &hs);
+    assert!(base.stateful());
+    let expected = greedy_answers(&mut base, &prompts);
+
+    let mut target = open_target(&g, &tw, 32, &hs);
+    let mut drafter = open_mtp(&mg, &mw, 32, &hs);
+    let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
+        .unwrap()
+        .with_prefill_chunk(4);
+    batch.reuse();
+    let reused = run_batch_seq(&mut batch, &prompts, &expected);
+    assert!(
+        !reused,
+        "stateful BatchMtp must not adopt partial prefixes without recurrent state"
+    );
+}

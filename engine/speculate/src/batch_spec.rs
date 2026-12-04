@@ -628,7 +628,9 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
 
 impl BatchMtp<'_> {
     pub(crate) fn can_reuse(&self) -> bool {
-        self.reuse && (self.core.target.lanes().is_none() || self.drafter.lanes().is_some())
+        self.reuse
+            && !self.core.target.stateful()
+            && (self.core.target.lanes().is_none() || self.drafter.lanes().is_some())
     }
 
     fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
