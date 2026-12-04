@@ -506,6 +506,12 @@ extern "C" __global__ __launch_bounds__(256, DTR_RED_BLK) void dtr_reduce_epi(
         dst[tid] = reinterpret_cast<const uint4*>(sm_rot)[tid];
     }
 }
+#elif defined(PTR_CAST_ONLY)
+// Vectorized F32-to-BF16 cast after F32-accumulated MoE Mix.
+extern "C" __global__ __launch_bounds__(256) void ptr_cast_bf16(const float* __restrict__ src, u16* __restrict__ dst, u32 n_v4) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i < n_v4) { float4 v = reinterpret_cast<const float4*>(src)[i]; reinterpret_cast<uint2*>(dst)[i] = make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w)); }
+}
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
 template <u32 NT, bool K2_L2 = false>
@@ -537,14 +543,6 @@ constexpr u32 PTR_ZERO_PHASE = 1u << 24u, PTR_MIX_W_BF16 = 1u << 25u, PTR_MIX_IN
 #define PTR_PREP_FN ptr_prep_f16
 #define PTR_PREP2_FN ptr_prep2_f16
 #endif
-#if !defined(PTR_PRE_ONLY_GEN) && !defined(PTR_PRE_ONLY_PMCGX) && !defined(PTR_PRE_ONLY_MUL1)
-// Vectorized F32-to-BF16 cast after F32-accumulated MoE Mix.
-extern "C" __global__ __launch_bounds__(256) void ptr_cast_bf16(const float* __restrict__ src, u16* __restrict__ dst, u32 n_v4) {
-    u32 i = blockIdx.x * 256u + threadIdx.x;
-    if (i < n_v4) { float4 v = reinterpret_cast<const float4*>(src)[i]; reinterpret_cast<uint2*>(dst)[i] = make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w)); }
-}
-#endif
-#if !defined(PTR_CAST_ONLY)
 #if DTR_MX8
 static __device__ __forceinline__ void ptr_store_cs_u32(u32* dst, u32 v) { asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(dst), "r"(v) : "memory"); }
 static __device__ __forceinline__ void ptr_store_mx8_direct(u32* g_tile, u8* sm_sb, u32 row, u32 lane, const float v[4]) {
@@ -936,7 +934,6 @@ PTR_PK2(pmcgx_k2, trellis::BOOK_PMCGX)
 PTR_PK2(mul1_f16, trellis::BOOK_MUL1)
 #else
 PTR_PK2(mcg_f16, trellis::BOOK_MCG)
-#endif
 #endif
 #endif
 #endif
