@@ -1,60 +1,22 @@
 //! Lowering and CUDA parity tests for picked trellis knobs.
 
+mod common;
+
+use common::{PickedCase, live_cuda, sm120};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
-use tessera_gpukit::backend::{Backend, picked};
-use tessera_graph::Dim;
 use tessera_graph::DimName::Rows;
-use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Compute, Device, Knobs, Limits, Pins, Platform, Source, Weight, lower};
-use tessera_mem::trellis;
-use tessera_run::open;
-use tessera_run_device::testing::runs;
-use tessera_testkit::graphs::{linear, picked_trellis};
+use tessera_lower::{Compute, Device, Knobs, Pins, Platform, Settings, Source, lower};
+use tessera_testkit::graphs::picked_trellis;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
-const EXPERTS: usize = 8;
-const TOP_K: usize = 4;
-const INP: usize = 640;
-const OUT: usize = 256;
+const DIMS: [usize; 4] = [8, 4, 640, 256];
 
 fn cuda_platform() -> Platform {
-    let mut lim = Limits::assumed();
-    lim.group_bytes = 48 * 1024;
-    lim.dynamic_group_bytes = 99 * 1024;
-    let mut plat = Platform::host(lim);
-    plat.backend = "cuda".into();
-    plat.arch = "sm_120".into();
-    plat.name = "NVIDIA sm_120".into();
-    plat.units = 48;
-    plat.bandwidth = 273e9;
-    plat.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
-    plat
-}
-
-fn rand_tensor(shape: Vec<usize>, rng: &mut Noise) -> Tensor {
-    let len: usize = shape.iter().product();
-    let vals = (0..len).map(|_| rng.draw() * 0.5).collect();
-    Tensor::f32(shape, vals)
-}
-
-fn pack_weights(fname: &str, widths: Option<&[u32]>, side: u32, rng: &mut Noise) -> Vec<u8> {
-    if let Some(ws) = widths {
-        let (mut buf, offsets) = trellis::alloc_mixed(INP, OUT, side, ws);
-        for (&off, &k) in offsets.iter().zip(ws) {
-            let end = off + INP * OUT * k as usize / 8;
-            buf[off..end].fill_with(|| (rng.word() & 0xFF) as u8);
-        }
-        return buf;
-    }
-    let (k, _) = trellis::parse_form(fname).unwrap();
-    let entries: Vec<u8> = (0..EXPERTS * OUT * INP * k as usize / 8)
-        .map(|_| (rng.word() & 0xFF) as u8)
-        .collect();
-    trellis::packed(INP, OUT, side, &entries)
+    sm120("NVIDIA sm_120", 48, 273e9)
 }
 
 fn dev_with(platform: Platform, form_name: &str, bf16_out: bool, specs: &str) -> Device {
@@ -235,44 +197,21 @@ type Spec = (
     &'static str,
 );
 
-fn check_one<F>(plat: &Platform, eval: &F, spec: Spec, rng: &mut Noise)
-where
-    F: Fn(tessera_lower::Plan, &Weight, &[Tensor], &[Tensor]) -> Tensor,
-{
+fn check_one(plat: &Platform, settings: &Settings, spec: Spec, rng: &mut Noise) {
     let (form, widths, [turned, repeat, bf16_out], [post, side, m_u32], want_entry, specs) = spec;
     let m = m_u32 as u64;
-    let dims = [EXPERTS as u64, TOP_K as u64, INP as u64, OUT as u64];
-    let graph = picked_trellis(dims, turned, repeat, post);
-    let stored = named(form).unwrap();
-    let packed_bytes = pack_weights(form, widths, side, rng);
-    let w_f32 = Tensor::f32(vec![EXPERTS, OUT, INP], stored.unpack_all(&packed_bytes));
-    let mut cpu_weights = vec![w_f32];
-    let mut aux_weights = Vec::new();
-    if turned {
-        aux_weights.push(rand_tensor(vec![EXPERTS, INP], rng));
-        aux_weights.push(rand_tensor(vec![EXPERTS, OUT], rng));
-    }
-    if post == 1 {
-        aux_weights.push(rand_tensor(vec![OUT], rng));
-    }
-    cpu_weights.extend(aux_weights.iter().cloned());
-
-    let ms = m as usize;
-    let act_shape = if repeat {
-        vec![ms, INP]
-    } else {
-        vec![ms, TOP_K, INP]
+    let case = PickedCase {
+        dims: DIMS,
+        fname: form,
+        widths,
+        side,
+        turned,
+        repeat,
+        post,
     };
-    let expert_ids: Vec<u32> = (0..ms * TOP_K).map(|i| (i % EXPERTS) as u32).collect();
-    let mut args = vec![
-        rand_tensor(act_shape, rng),
-        Tensor::u32(vec![ms, TOP_K], expert_ids),
-    ];
-    if post == 2 {
-        args.push(rand_tensor(vec![ms, TOP_K, OUT], rng));
-    }
-
-    let expected = run(&graph, &cpu_weights, 0, &args).unwrap();
+    let (graph, fix) = (case.graph(), case.fixture(rng));
+    let args = case.inputs(m as usize, None, rng);
+    let expected = fix.want(&graph, &args);
     let dev = dev_with(plat.clone(), form, bf16_out, specs);
     let plan = lower(&graph, 0, &[(Rows, m)], &dev).unwrap();
     let stages: Vec<_> = plan
@@ -283,21 +222,16 @@ where
     assert_eq!(stages.len(), 2, "{form}: expected split+reduce");
     assert_eq!(entry_of(stages[0]), want_entry);
     assert_eq!(entry_of(stages[1]), "ptr_split_reduce");
-
-    let actual = eval(
-        plan,
-        &Weight::Packed(stored, packed_bytes),
-        &aux_weights,
-        &args,
-    );
-    let exp_f = expected[0].floats().unwrap();
+    let got_f = fix.run(plan, settings, &args);
     let want_vec = if bf16_out {
-        BF16_FORM.roundtrip(exp_f)
+        BF16_FORM.roundtrip(&expected)
     } else {
-        exp_f.to_vec()
+        expected
     };
-    let got_f = actual.floats().unwrap();
-    let (cos, diff) = (cosine_f32(got_f, &want_vec), max_abs_diff(got_f, &want_vec));
+    let (cos, diff) = (
+        cosine_f32(&got_f, &want_vec),
+        max_abs_diff(&got_f, &want_vec),
+    );
     let max_tol = if bf16_out { 0.25 } else { 0.05 };
     assert!(
         cos >= 0.9999 && diff <= max_tol,
@@ -307,15 +241,9 @@ where
 
 #[test]
 fn picked_splitk_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some((settings, plat)) = live_cuda() else {
         return;
     };
-    let tiny = linear(&[Dim::bounded(Rows, 64)], 64, 64);
-    let probe = lower(&tiny, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
-    let plat = open(probe, &settings).unwrap().platform();
     let mut rng = Noise(0x5B17_91C3);
     const MIX_W: [u32; 8] = [2, 3, 4, 3, 2, 4, 3, 4];
     const CASES: &[Spec] = &[
@@ -376,27 +304,14 @@ fn picked_splitk_parity() {
             "split_k=3",
         ),
     ];
-    let eval = |plan: tessera_lower::Plan, packed: &Weight, aux: &[Tensor], args: &[Tensor]| {
-        let mut runner = open(plan, &settings).unwrap();
-        runner.load_weight(0, packed).unwrap();
-        for (idx, w) in aux.iter().enumerate() {
-            runner.load((idx + 1) as u32, w.view()).unwrap();
-        }
-        let views: Vec<_> = args.iter().map(Tensor::view).collect();
-        runner.run(&views).unwrap().remove(0)
-    };
     for &spec in CASES {
-        check_one(&plat, &eval, spec, &mut rng);
+        check_one(&plat, &settings, spec, &mut rng);
     }
 }
 
 #[test]
 fn picked_auto_split_lower() {
-    let mut sm120 = cuda_platform();
-    sm120.arch = "sm_120".into();
-    sm120.name = "NVIDIA RTX PRO 6000 Blackwell".into();
-    sm120.units = 188;
-    sm120.bandwidth = 1792e9;
+    let sm120 = sm120("NVIDIA RTX PRO 6000 Blackwell", 188, 1792e9);
 
     // Narrow-N large-K MoE up projection auto-splits at C=1 and C=2.
     let g_up = picked_trellis([256, 8, 8192, 1024], true, true, 0);
@@ -452,18 +367,9 @@ fn picked_auto_split_lower() {
 #[test]
 fn picked_k2_smem_lower() {
     let plat = cuda_platform();
-    let g_t = picked_trellis(
-        [EXPERTS as u64, TOP_K as u64, INP as u64, OUT as u64],
-        true,
-        true,
-        0,
-    );
-    let g_u = picked_trellis(
-        [EXPERTS as u64, TOP_K as u64, INP as u64, OUT as u64],
-        false,
-        true,
-        0,
-    );
+    let dims = DIMS.map(|d| d as u64);
+    let g_t = picked_trellis(dims, true, true, 0);
+    let g_u = picked_trellis(dims, false, true, 0);
     let pre_step = |g, form, rows, specs| {
         let dev = dev_with(plat.clone(), form, false, specs)
             .with_compute(Compute::Bf16)
@@ -533,58 +439,36 @@ fn picked_k2_smem_lower() {
 
 #[test]
 fn picked_k2_prefill_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some((settings, plat)) = live_cuda() else {
         return;
     };
-    let tiny = linear(&[Dim::bounded(Rows, 64)], 64, 64);
-    let probe = lower(&tiny, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
-    let plat = open(probe, &settings).unwrap().platform();
     if plat.row.as_ref().and_then(|r| r.mxfp8_tile).is_none() {
         return;
     }
     let mut rng = Noise(0x2E11_4B07);
-    let stored = named("trellis_k2_mul1").unwrap();
-    let dims = [EXPERTS as u64, TOP_K as u64, INP as u64, OUT as u64];
     for (side, post, m, bf16_out) in [
         (1u32, 0u32, 53usize, false),
         (2, 0, 192, false),
         (1, 2, 53, false),
         (2, 1, 64, true),
     ] {
-        let graph = picked_trellis(dims, true, true, post);
-        let packed_bytes = pack_weights("trellis_k2_mul1", None, side, &mut rng);
-        let w_f32 = Tensor::f32(vec![EXPERTS, OUT, INP], stored.unpack_all(&packed_bytes));
-        let mut aux_w = vec![
-            rand_tensor(vec![EXPERTS, INP], &mut rng),
-            rand_tensor(vec![EXPERTS, OUT], &mut rng),
-        ];
-        if post == 1 {
-            aux_w.push(rand_tensor(vec![OUT], &mut rng));
-        }
-        let mut cpu_w = vec![w_f32];
-        cpu_w.extend(aux_w.iter().cloned());
-        // Skew ids to exercise partial and multi-tile paths.
-        let ids: Vec<u32> = (0..m * TOP_K)
-            .map(|i| ((i * 3 + (i / 17)) % EXPERTS) as u32)
-            .collect();
-        let mut args = vec![
-            rand_tensor(vec![m, INP], &mut rng),
-            Tensor::u32(vec![m, TOP_K], ids),
-        ];
-        if post == 2 {
-            args.push(rand_tensor(vec![m, TOP_K, OUT], &mut rng));
-        }
-        let expected = run(&graph, &cpu_w, 0, &args).unwrap();
-        let exp_f = expected[0].floats().unwrap();
-        let want = if bf16_out {
-            BF16_FORM.roundtrip(exp_f)
-        } else {
-            exp_f.to_vec()
+        let case = PickedCase {
+            side,
+            post,
+            ..PickedCase::plain(DIMS, "trellis_k2_mul1")
         };
-        let packed = Weight::Packed(stored, packed_bytes);
+        let (graph, fix) = (case.graph(), case.fixture(&mut rng));
+        // Skew ids to exercise partial and multi-tile paths.
+        let ids: Vec<u32> = (0..m * DIMS[1])
+            .map(|i| ((i * 3 + (i / 17)) % DIMS[0]) as u32)
+            .collect();
+        let args = case.inputs(m, Some(ids), &mut rng);
+        let expected = fix.want(&graph, &args);
+        let want = if bf16_out {
+            BF16_FORM.roundtrip(&expected)
+        } else {
+            expected
+        };
         let mut runs_out = Vec::new();
         for (bm, base_entry) in [(64, "ptr_pre8_k2_mul1_t"), (128, "ptr_pre16_k2_mul1_t")] {
             let want_entry = if bf16_out {
@@ -609,14 +493,7 @@ fn picked_k2_prefill_parity() {
                 })
                 .unwrap();
             assert_eq!(entry_of(pre), want_entry);
-            let mut runner = open(plan, &settings).unwrap();
-            runner.load_weight(0, &packed).unwrap();
-            for (idx, w) in aux_w.iter().enumerate() {
-                runner.load((idx + 1) as u32, w.view()).unwrap();
-            }
-            let views: Vec<_> = args.iter().map(Tensor::view).collect();
-            let got = runner.run(&views).unwrap().remove(0);
-            let got_f = got.floats().unwrap().to_vec();
+            let got_f = fix.run(plan, &settings, &args);
             let cos = cosine_f32(&got_f, &want);
             assert!(
                 cos >= 0.995,

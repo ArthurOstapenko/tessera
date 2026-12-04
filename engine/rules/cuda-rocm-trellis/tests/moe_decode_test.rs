@@ -1,310 +1,56 @@
 //! Selection and CUDA parity tests for decode trellis MoE.
 
+mod common;
+
+use common::{
+    CancelFix, MoeSpec, entries, fill_f32, live_cuda, moe_graph, moe_pins, pack_cycled, scope_node,
+    scoped_recipe, sm120,
+};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{
-    Act, Composite, DType, Dim, DimExpr, Graph, NodeId, Op, Order, PathSeg, Port, Region, Role,
-    Row, Select, Stage, TensorType,
-};
+use tessera_graph::{Graph, NodeId, Op, Order};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{
-    Compute, Device, Knobs, Limits, Pins, Platform, Recipe, Scoped, Settings, Shape, Source,
-    Weight, explain, lower,
-};
-use tessera_mem::trellis;
+use tessera_lower::{Compute, Device, Knobs, Platform, Shape, Weight, explain, lower};
 use tessera_run::open;
 use tessera_run::overrides::{Overrides, Pending};
-use tessera_run_device::testing::runs;
-use tessera_testkit::graphs::{linear, picked_trellis, push_node};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 fn sm120_platform() -> Platform {
-    let limits = Limits {
-        group_bytes: 48 * 1024,
-        dynamic_group_bytes: 99 * 1024,
-        ..Limits::assumed()
-    };
-    let mut plat = Platform::host(limits);
-    (plat.backend, plat.arch, plat.name) = ("cuda".into(), "sm_120".into(), "NVIDIA sm_120".into());
-    (plat.units, plat.bandwidth) = (170, 1792e9);
-    plat.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
-    plat
-}
-
-fn live_cuda() -> Option<(Settings, Platform)> {
-    if picked() != Some(Backend::Cuda) {
-        return None;
-    }
-    let settings = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(Backend::Cuda))?;
-    let probe_g = linear(&[Dim::bounded(Rows, 64)], 64, 64);
-    let plan = lower(&probe_g, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
-    let platform = open(plan, &settings).unwrap().platform();
-    Some((settings, platform))
+    sm120("NVIDIA sm_120", 170, 1792e9)
 }
 
 fn rand_f32(shape: Vec<usize>, rng: &mut Noise) -> Tensor {
-    let n: usize = shape.iter().product();
-    Tensor::f32(shape, (0..n).map(|_| rng.draw() * 0.5).collect())
+    fill_f32(shape, 0.5, rng)
 }
 
-#[derive(Clone, Copy)]
-struct MoeCfg {
-    experts: u64,
-    top_k: u64,
-    hidden: u64,
-    ffn: u64,
-    signs_in: bool,
-    signs_out: bool,
-    softcap: Option<f32>,
-    bf16_acts: bool,
-}
-
-impl MoeCfg {
-    const fn new(dims: [u64; 4], signs: [bool; 2], softcap: Option<f32>, bf16_acts: bool) -> Self {
-        Self {
-            experts: dims[0],
-            top_k: dims[1],
-            hidden: dims[2],
-            ffn: dims[3],
-            signs_in: signs[0],
-            signs_out: signs[1],
-            softcap,
-            bf16_acts,
-        }
+fn cfg(dims: [usize; 4], signs: [bool; 2], softcap: Option<f32>, bf16: bool) -> MoeSpec {
+    MoeSpec {
+        experts: dims[0],
+        top_k: dims[1],
+        hidden: dims[2],
+        ffn: dims[3],
+        out_dim: dims[2],
+        signs_in: signs[0],
+        signs_out: signs[1],
+        softcap,
+        bf16_io: bf16,
+        bf16_w: bf16,
+        mix_axis: Some(1),
+        axis_shapes: false,
     }
 }
 
-fn decode_moe_graph(c: MoeCfg) -> Graph {
-    let mut g = picked_trellis([c.experts, c.top_k, c.hidden, c.ffn], true, true, 0);
-    let up_raw = g.entries[0].outputs[0].node;
-    let ffn_ty = g.nodes[up_raw.0 as usize].ty.clone();
-    let (r, tk, h, f) = (
-        DimExpr::from(Rows),
-        DimExpr::Const(c.top_k),
-        DimExpr::Const(c.hidden),
-        DimExpr::Const(c.ffn),
-    );
-    let hid_ty = TensorType::new(vec![r.clone(), tk.clone(), h.clone()], DType::F32);
-    let row = |g: &mut Graph, st: Stage, args: Vec<NodeId>, t: TensorType| {
-        push_node(g, Op::Row(Row(vec![st])), args, t)
-    };
-    let w_gate = g.weights.len() as u32;
-    for i in 0..3 {
-        let mut w = g.weights[i].clone();
-        w.path.push(PathSeg::Field("gate".into()));
-        g.weights.push(w);
-    }
-    let w_down = g.weights.len() as u32;
-    for (idx, sh) in [
-        (
-            0usize,
-            vec![DimExpr::Const(c.experts), h.clone(), f.clone()],
-        ),
-        (1, vec![DimExpr::Const(c.experts), f.clone()]),
-        (2, vec![DimExpr::Const(c.experts), h.clone()]),
-    ] {
-        let mut w = g.weights[idx].clone();
-        w.path.push(PathSeg::Field("down".into()));
-        w.ty = TensorType::new(sh, DType::F32);
-        g.weights.push(w);
-    }
-
-    let proj = |g: &mut Graph, src: NodeId, off: u32, out_d: &DimExpr, in_d: &DimExpr| {
-        let mut pick = |k: u32, sh: Vec<DimExpr>| {
-            let wty = g.weights[(off + k) as usize].ty.clone();
-            let wn = push_node(g, Op::Weight(off + k), vec![], wty);
-            push_node(
-                g,
-                Op::Select(Select::Gather),
-                vec![wn, NodeId(1)],
-                TensorType::new(sh, DType::F32),
-            )
-        };
-        let wp = pick(0, vec![r.clone(), tk.clone(), out_d.clone(), in_d.clone()]);
-        let sup = pick(1, vec![r.clone(), tk.clone(), in_d.clone()]);
-        let svp = pick(2, vec![r.clone(), tk.clone(), out_d.clone()]);
-        let in_ty = TensorType::new(vec![r.clone(), tk.clone(), in_d.clone()], DType::F32);
-        let out_ty = TensorType::new(vec![r.clone(), tk.clone(), out_d.clone()], DType::F32);
-        let sc = row(g, Stage::Mul, vec![src, sup], in_ty.clone());
-        let ht = row(g, Stage::Hadamard { block: 128 }, vec![sc], in_ty);
-        let mm = push_node(g, Op::Matmul, vec![ht, wp], out_ty.clone());
-        let yh = row(g, Stage::Hadamard { block: 128 }, vec![mm], out_ty.clone());
-        row(g, Stage::Mul, vec![yh, svp], out_ty)
-    };
-
-    let x_bc = g
-        .nodes
-        .iter()
-        .find(|n| matches!(&n.op, Op::Row(rw) if rw.0 == [Stage::Mul]))
-        .unwrap()
-        .args[0];
-    let gate_raw = proj(&mut g, x_bc, w_gate, &f, &h);
-    let (up_out, gate_act) = if let Some(cap) = c.softcap {
-        let soft = |g: &mut Graph, x: NodeId| {
-            let s1 = row(g, Stage::Scale(cap.recip()), vec![x], ffn_ty.clone());
-            let th = row(g, Stage::Act(Act::Tanh), vec![s1], ffn_ty.clone());
-            row(g, Stage::Scale(cap), vec![th], ffn_ty.clone())
-        };
-        let (u_cap, g_cap) = (soft(&mut g, up_raw), soft(&mut g, gate_raw));
-        let half = row(&mut g, Stage::Scale(0.5), vec![g_cap], ffn_ty.clone());
-        let g_half = row(&mut g, Stage::Scale(0.5), vec![gate_raw], ffn_ty.clone());
-        let g_th = row(&mut g, Stage::Act(Act::Tanh), vec![g_half], ffn_ty.clone());
-        let sw = row(&mut g, Stage::Mul, vec![half, g_th], ffn_ty.clone());
-        (
-            u_cap,
-            row(&mut g, Stage::Add, vec![half, sw], ffn_ty.clone()),
-        )
-    } else {
-        let act = row(
-            &mut g,
-            Stage::Act(Act::Silu),
-            vec![gate_raw],
-            ffn_ty.clone(),
-        );
-        (up_raw, act)
-    };
-    let inner = row(&mut g, Stage::Mul, vec![gate_act, up_out], ffn_ty);
-    let mut down_out = proj(&mut g, inner, w_down, &h, &f);
-
-    if c.signs_out {
-        let so_idx = g.weights.len() as u32;
-        let mut w = g.weights[2].clone();
-        w.path = vec![PathSeg::Field("signs_out".into())];
-        w.ty = TensorType::new(vec![h.clone()], DType::F32);
-        g.weights.push(w);
-        let so_n = push_node(
-            &mut g,
-            Op::Weight(so_idx),
-            vec![],
-            TensorType::new(vec![h.clone()], DType::F32),
-        );
-        down_out = row(&mut g, Stage::Mul, vec![down_out, so_n], hid_ty);
-    }
-
-    let w_ty = TensorType::new(vec![r.clone(), tk], DType::F32);
-    g.entries[0].inputs.push(Port {
-        role: Role::Logits,
-        ty: w_ty.clone(),
-    });
-    let mut wm = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 2 },
-        vec![],
-        w_ty.clone(),
-    );
-    if c.bf16_acts {
-        wm = row(&mut g, Stage::Scale(1.0), vec![wm], w_ty);
-    }
-    let mix = push_node(
-        &mut g,
-        Op::Mix(1),
-        vec![down_out, wm],
-        TensorType::new(vec![r, h.clone()], DType::F32),
-    );
-    g.entries[0].outputs[0].node = mix;
-
-    if c.signs_in {
-        let si_idx = g.weights.len() as u32;
-        let mut w = g.weights[1].clone();
-        w.path = vec![PathSeg::Field("signs_in".into())];
-        w.ty = TensorType::new(vec![h.clone()], DType::F32);
-        g.weights.push(w);
-        let x_ty = g.nodes[0].ty.clone();
-        g.nodes.insert(
-            2,
-            tessera_graph::Node {
-                op: Op::Weight(si_idx),
-                args: vec![],
-                ty: TensorType::new(vec![h], DType::F32),
-                numerics: None,
-            },
-        );
-        g.nodes.insert(
-            3,
-            tessera_graph::Node {
-                op: Op::Row(Row(vec![Stage::Mul])),
-                args: vec![NodeId(0), NodeId(2)],
-                ty: x_ty,
-                numerics: None,
-            },
-        );
-        for n in &mut g.nodes[4..] {
-            for a in &mut n.args {
-                a.0 = match a.0 {
-                    0 => 3,
-                    k if k >= 2 => k + 2,
-                    k => k,
-                };
-            }
-        }
-        g.entries[0].outputs[0].node = NodeId(mix.0 + 2);
-    } else if c.bf16_acts {
-        let mut xa = g.nodes[0].clone();
-        (xa.op, xa.args) = (Op::Row(Row(vec![Stage::Scale(1.0)])), vec![NodeId(0)]);
-        g.nodes.insert(2, xa);
-        for n in &mut g.nodes[3..] {
-            for a in &mut n.args {
-                a.0 = match a.0 {
-                    0 => 2,
-                    k if k >= 2 => k + 1,
-                    k => k,
-                };
-            }
-        }
-        g.entries[0].outputs[0].node = NodeId(mix.0 + 1);
-    }
-    g
-}
-
-fn pins_for(fname: &str, bf16: bool) -> Pins {
-    let form = named(fname).unwrap();
-    let mut p = Pins::default()
-        .pin("w", form)
-        .pin("w.gate", form)
-        .pin("w.down", form);
-    if bf16 {
-        (p.activations, p.outputs) = (BF16_FORM, BF16_FORM);
-    }
-    p
+fn decode_moe_graph(spec: MoeSpec) -> Graph {
+    moe_graph(spec, None)
 }
 
 fn plan_entries(plan: &tessera_lower::Plan) -> Vec<&'static str> {
-    plan.steps
-        .iter()
-        .filter(|s| s.rule == "picked_trellis_decode")
-        .filter_map(|s| match s.kernel.source() {
-            Source::Fixed { entry, .. } => Some(entry),
-            _ => None,
-        })
-        .collect()
-}
-
-fn pack_form(
-    experts: usize,
-    in_dim: usize,
-    out_dim: usize,
-    fname: &str,
-    side: u32,
-    rng: &mut Noise,
-) -> Vec<u8> {
-    if let Some((k2, _)) = trellis::parse_form_half(fname) {
-        let nbytes = experts * out_dim * in_dim * k2 as usize / 16;
-        let raw: Vec<u8> = (0..nbytes).map(|_| (rng.word() & 0xFF) as u8).collect();
-        return trellis::packed(in_dim, out_dim, side, &raw);
-    }
-    let widths: Vec<u32> = (0..experts).map(|e| [2u32, 3, 4][e % 3]).collect();
-    let (mut buf, offs) = trellis::alloc_mixed(in_dim, out_dim, side, &widths);
-    for (&off, &k) in offs.iter().zip(&widths) {
-        buf[off..off + in_dim * out_dim * k as usize / 8].fill_with(|| (rng.word() & 0xFF) as u8);
-    }
-    buf
+    entries(plan, |rule| rule == "picked_trellis_decode")
 }
 
 struct MoeWeights {
@@ -316,14 +62,14 @@ struct MoeWeights {
 }
 
 impl MoeWeights {
-    fn make(cfg: MoeCfg, fname: &str, side: u32, rng: &mut Noise) -> Self {
-        let (e, h, f) = (cfg.experts as usize, cfg.hidden as usize, cfg.ffn as usize);
+    fn make(cfg: MoeSpec, fname: &str, side: u32, rng: &mut Noise) -> Self {
+        let (e, h, f) = (cfg.experts, cfg.hidden, cfg.ffn);
         Self {
             form: named(fname).unwrap(),
             packed: [
-                pack_form(e, h, f, fname, side, rng),
-                pack_form(e, h, f, fname, side, rng),
-                pack_form(e, f, h, fname, side, rng),
+                pack_cycled([e, h, f], fname, side, rng),
+                pack_cycled([e, h, f], fname, side, rng),
+                pack_cycled([e, f, h], fname, side, rng),
             ],
             scales: [
                 rand_f32(vec![e, h], rng),
@@ -338,8 +84,8 @@ impl MoeWeights {
         }
     }
 
-    fn ref_tensors(&self, cfg: MoeCfg) -> Vec<Tensor> {
-        let (e, h, f) = (cfg.experts as usize, cfg.hidden as usize, cfg.ffn as usize);
+    fn ref_tensors(&self, cfg: MoeSpec) -> Vec<Tensor> {
+        let (e, h, f) = (cfg.experts, cfg.hidden, cfg.ffn);
         let mut out = vec![
             Tensor::f32(vec![e, f, h], self.form.unpack_all(&self.packed[0])),
             self.scales[0].clone(),
@@ -385,12 +131,12 @@ impl MoeWeights {
 #[test]
 fn decode_moe_selection() {
     let cuda = sm120_platform();
-    let g = decode_moe_graph(MoeCfg::new([512, 10, 2560, 512], [true, true], None, false));
+    let g = decode_moe_graph(cfg([512, 10, 2560, 512], [true, true], None, false));
     let mk_dev = |c, f, bf| {
         Device::default()
             .on(cuda.clone())
             .with_compute(c)
-            .pinned(pins_for(f, bf))
+            .pinned(moe_pins(f, bf))
     };
     let dev = mk_dev(Compute::Bf16, "trellis_k3_pmcgx", false);
     let k3_u = ["dec_fc1_k3_pmcgx_v2", "dec_down_s_k3_pmcgx_v2"];
@@ -437,16 +183,7 @@ fn decode_moe_selection() {
 
     // Scoped Exact on any single matmul declines fusion.
     let scoped_dev = |c| {
-        let recipe = Recipe {
-            pins: pins_for("trellis_k3_pmcgx", false),
-            compute: Compute::Bf16,
-            scoped: vec![Scoped {
-                at: "layer.0".into(),
-                compute: Some(c),
-                ..Scoped::default()
-            }],
-            ..Recipe::default()
-        };
+        let recipe = scoped_recipe(moe_pins("trellis_k3_pmcgx", false), c);
         Device::default().on(cuda.clone()).with(&recipe)
     };
     let (dev_sc_bf, dev_sc_ex) = (scoped_dev(Compute::Bf16), scoped_dev(Compute::Exact));
@@ -459,14 +196,7 @@ fn decode_moe_selection() {
     assert_eq!(matmuls.len(), 3);
     for (proj, &mm_idx) in ["up", "gate", "down"].iter().zip(&matmuls) {
         let mut g_sc = g.clone();
-        let mm_id = NodeId(mm_idx as u32);
-        g_sc.regions.push(Region {
-            kind: Composite::Layer,
-            start: mm_id,
-            end: NodeId(mm_id.0 + 1),
-            inputs: g_sc.nodes[mm_idx].args.clone(),
-            outputs: vec![mm_id],
-        });
+        scope_node(&mut g_sc, NodeId(mm_idx as u32));
         assert_eq!(
             plan_entries(&lower(&g_sc, 0, &[(Rows, 1)], &dev_sc_bf).unwrap()),
             k3_u,
@@ -513,7 +243,7 @@ fn decode_moe_selection() {
 #[test]
 fn decode_moe_knobs() {
     let cuda = sm120_platform();
-    let g = decode_moe_graph(MoeCfg::new([512, 10, 2560, 512], [true, true], None, false));
+    let g = decode_moe_graph(cfg([512, 10, 2560, 512], [true, true], None, false));
     let dev_knobs = |specs: &[(&str, u64)]| {
         let mut knobs = Knobs::default();
         for &(k, v) in specs {
@@ -522,7 +252,7 @@ fn decode_moe_knobs() {
         let mut dev = Device::default()
             .on(cuda.clone())
             .with_compute(Compute::Bf16)
-            .pinned(pins_for("trellis_k3_pmcgx", false));
+            .pinned(moe_pins("trellis_k3_pmcgx", false));
         dev.knobs = knobs;
         dev
     };
@@ -559,7 +289,7 @@ fn decode_moe_cuda_parity() {
         (
             "k3_f32",
             "trellis_k3_pmcgx",
-            MoeCfg::new([16, 4, 256, 512], [true, true], None, false),
+            cfg([16, 4, 256, 512], [true, true], None, false),
             &[1usize, 2, 4, 8][..],
             1u32,
             false,
@@ -567,7 +297,7 @@ fn decode_moe_cuda_parity() {
         (
             "k3_bf16",
             "trellis_k3_pmcgx",
-            MoeCfg::new([16, 4, 256, 512], [true, true], None, true),
+            cfg([16, 4, 256, 512], [true, true], None, true),
             &[1, 4, 8],
             1,
             true,
@@ -575,7 +305,7 @@ fn decode_moe_cuda_parity() {
         (
             "k4_soft",
             "trellis_k4_pmcgx",
-            MoeCfg::new([16, 4, 256, 256], [false, false], Some(7.0), false),
+            cfg([16, 4, 256, 256], [false, false], Some(7.0), false),
             &[1, 5],
             1,
             false,
@@ -583,7 +313,7 @@ fn decode_moe_cuda_parity() {
         (
             "mix_in",
             "trellis_mix_pmcgx",
-            MoeCfg::new([16, 4, 256, 256], [true, true], None, false),
+            cfg([16, 4, 256, 256], [true, true], None, false),
             &[1, 6],
             2,
             false,
@@ -591,7 +321,7 @@ fn decode_moe_cuda_parity() {
         (
             "k3_gen",
             "trellis_k3_mul1",
-            MoeCfg::new([16, 4, 256, 256], [true, false], None, false),
+            cfg([16, 4, 256, 256], [true, false], None, false),
             &[1, 4],
             1,
             false,
@@ -599,7 +329,7 @@ fn decode_moe_cuda_parity() {
         (
             "k2p5",
             "trellis_k2p5_pmul1x_f16",
-            MoeCfg::new([16, 4, 256, 256], [true, true], None, false),
+            cfg([16, 4, 256, 256], [true, true], None, false),
             &[1, 6],
             1,
             false,
@@ -608,17 +338,13 @@ fn decode_moe_cuda_parity() {
 
     for (label, fname, cfg, row_list, side, bf16) in cases {
         let g = decode_moe_graph(cfg);
-        let (e, tk, h) = (
-            cfg.experts as usize,
-            cfg.top_k as usize,
-            cfg.hidden as usize,
-        );
+        let (e, tk, h) = (cfg.experts, cfg.top_k, cfg.hidden);
         let weights = MoeWeights::make(cfg, fname, side, &mut rng);
         let ref_w = weights.ref_tensors(cfg);
         let dev = Device::default()
             .on(platform.clone())
             .with_compute(Compute::Bf16)
-            .pinned(pins_for(fname, bf16));
+            .pinned(moe_pins(fname, bf16));
 
         for &m in row_list {
             let x = rand_f32(vec![m, h], &mut rng);
@@ -656,16 +382,7 @@ fn decode_bf16_cancel_cuda() {
     let Some((settings, platform)) = live_cuda() else {
         return;
     };
-    let form = named("trellis_k3_pmcgx").unwrap();
-    let mut rng = Noise(0xBF16_DEC0);
-    let ws: Vec<Vec<u8>> = (0..3)
-        .map(|_| {
-            let e0: Vec<u8> = (0..128 * 128 * 3 / 8).map(|_| rng.word() as u8).collect();
-            trellis::packed(128, 128, 1, &[&e0[..], &e0[..]].concat())
-        })
-        .collect();
-    let ones = Tensor::f32(vec![2, 128], vec![1.0; 256]);
-    let x_row: Vec<f32> = (0..128).map(|i| 0.5 + 0.005 * i as f32).collect();
+    let fix = CancelFix::new(0xBF16_DEC0);
 
     let run_gpu = |m: usize,
                    bf_w: bool,
@@ -674,13 +391,13 @@ fn decode_bf16_cancel_cuda() {
                    sv_down: &Tensor,
                    wts_vals: &[f32]|
      -> Vec<f32> {
-        let mut g = decode_moe_graph(MoeCfg::new([2, 2, 128, 128], [false, false], None, bf_w));
+        let mut g = decode_moe_graph(cfg([2, 2, 128, 128], [false, false], None, bf_w));
         if !with_mix {
             let mix_id = g.entries[0].outputs[0].node;
             g.entries[0].outputs[0].node = g.nodes[mix_id.0 as usize].args[0];
             g.entries[0].inputs.pop();
         }
-        let mut pins = pins_for("trellis_k3_pmcgx", false);
+        let mut pins = moe_pins("trellis_k3_pmcgx", false);
         pins.activations = BF16_FORM;
         if out_bf16 {
             pins.outputs = BF16_FORM;
@@ -693,51 +410,14 @@ fn decode_bf16_cancel_cuda() {
         if with_mix {
             assert!(!plan_entries(&plan).is_empty(), "bf_w={bf_w} m={m}");
         }
-        let mut runner = open(plan, &settings).unwrap();
-        for (i, w) in ws.iter().enumerate() {
-            runner
-                .load_weight((i * 3) as u32, &Weight::Packed(form, w.clone()))
-                .unwrap();
-            runner.load((i * 3 + 1) as u32, ones.view()).unwrap();
-            runner
-                .load(
-                    (i * 3 + 2) as u32,
-                    if i == 2 { sv_down } else { &ones }.view(),
-                )
-                .unwrap();
-        }
-        let x_in = Tensor::f32(vec![m, 128], x_row.repeat(m));
-        let ids = Tensor::u32(vec![m, 2], [0u32, 1].repeat(m));
-        let wts = Tensor::f32(vec![m, 2], wts_vals.to_vec());
-        let views = if with_mix {
-            vec![x_in.view(), ids.view(), wts.view()]
-        } else {
-            vec![x_in.view(), ids.view()]
-        };
-        runner
-            .run(&views)
-            .unwrap()
-            .remove(0)
-            .floats()
-            .unwrap()
-            .to_vec()
+        fix.run(plan, &settings, m, sv_down, with_mix.then_some(wts_vals))
     };
 
     // Probe unrounded expert 0 output on GPU.
-    let raw = run_gpu(1, false, false, false, &ones, &[]);
-    let (mut sv_vals, mut active) = (vec![0.0f32; 256], Vec::new());
-    for (j, &r) in raw[..128].iter().enumerate() {
-        if r.abs() > 1e-3 {
-            (sv_vals[j], sv_vals[128 + j]) = ((1.0 + 1.0 / 512.0) / r, -1.0 / r);
-            active.push(j);
-        }
-    }
-    assert!(active.len() >= 64);
-    let sv_cancel = Tensor::f32(vec![2, 128], sv_vals);
+    let raw = run_gpu(1, false, false, false, &fix.ones, &[]);
+    let (sv_cancel, active) = CancelFix::cancel(&raw);
     let down_bf16 = run_gpu(1, false, false, true, &sv_cancel, &[]);
-    for &j in &active {
-        assert_eq!((down_bf16[j], down_bf16[128 + j]), (1.0, -1.0), "ch={j}");
-    }
+    CancelFix::assert_rounded(&down_bf16, &active);
 
     for bf_w in [false, true] {
         for m in [1usize, 2, 4] {
@@ -760,7 +440,7 @@ fn decode_moe_edges_cuda() {
         return;
     };
     let mut rng = Noise(0xED6E_CA5E);
-    let cfg = MoeCfg::new([8, 4, 384, 256], [true, true], None, false);
+    let cfg = cfg([8, 4, 384, 256], [true, true], None, false);
     let (e, tk, h) = (8usize, 4usize, 384usize);
     let g = decode_moe_graph(cfg);
     let weights = MoeWeights::make(cfg, "trellis_k3_pmcgx", 1, &mut rng);
@@ -774,7 +454,7 @@ fn decode_moe_edges_cuda() {
         let mut dev = Device::default()
             .on(platform.clone())
             .with_compute(Compute::Bf16)
-            .pinned(pins_for("trellis_k3_pmcgx", false));
+            .pinned(moe_pins("trellis_k3_pmcgx", false));
         dev.knobs = knobs;
         let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
         assert!(!plan_entries(&plan).is_empty(), "m={m} dual_min={dual_min}");
@@ -874,7 +554,7 @@ fn decode_splitk_cuda() {
         return;
     };
     let mut rng = Noise(0x5B17_C0DE);
-    let cfg = MoeCfg::new([8, 4, 640, 256], [true, true], None, false);
+    let cfg = cfg([8, 4, 640, 256], [true, true], None, false);
     let g = decode_moe_graph(cfg);
     let weights = MoeWeights::make(cfg, "trellis_k3_pmcgx", 1, &mut rng);
     let ref_w = weights.ref_tensors(cfg);
@@ -896,7 +576,7 @@ fn decode_splitk_cuda() {
         let base = Device::default()
             .on(platform.clone())
             .with_compute(Compute::Bf16)
-            .pinned(pins_for("trellis_k3_pmcgx", false));
+            .pinned(moe_pins("trellis_k3_pmcgx", false));
         for sk in [1u64, 2, 4, 5] {
             let mut dev = base.clone();
             dev.knobs
@@ -915,14 +595,14 @@ fn decode_splitk_cuda() {
 #[test]
 fn decode_splitk_sm_units() {
     // Low-SM chips avoid over-splitting while high-SM chips split K.
-    let g = decode_moe_graph(MoeCfg::new([256, 10, 2560, 640], [true, true], None, false));
+    let g = decode_moe_graph(cfg([256, 10, 2560, 640], [true, true], None, false));
     let fc1_across = |name: &str, units: usize, bw: f64, rows: u64, knob: u64| -> usize {
         let mut plat = sm120_platform();
         (plat.name, plat.units, plat.bandwidth) = (name.into(), units, bw);
         let mut dev = Device::default()
             .on(plat)
             .with_compute(Compute::Bf16)
-            .pinned(pins_for("trellis_k3_pmcgx", false));
+            .pinned(moe_pins("trellis_k3_pmcgx", false));
         if knob > 0 {
             dev.knobs
                 .set("picked_trellis_decode:fc1_split_k", knob)
@@ -966,7 +646,7 @@ fn decode_abi_override_isolation() {
         }
     }
     let ov = Overrides::<()>::new(dir.clone(), Backend::Cuda);
-    let g = decode_moe_graph(MoeCfg::new([512, 10, 2560, 512], [true, true], None, false));
+    let g = decode_moe_graph(cfg([512, 10, 2560, 512], [true, true], None, false));
     let base = Device::default()
         .on(sm120_platform())
         .with_compute(Compute::Bf16);
@@ -974,7 +654,7 @@ fn decode_abi_override_isolation() {
     for suf in ["k3_pmcgx", "k4_pmcgx", "mix_pmcgx", "k3_mul1", "k2p5_pmcgx"] {
         let mut dev = base
             .clone()
-            .pinned(pins_for(&format!("trellis_{suf}"), false));
+            .pinned(moe_pins(&format!("trellis_{suf}"), false));
         for dual_min in [33u64, 1] {
             dev.knobs
                 .set("picked_trellis_decode:dual_ob_min_rows", dual_min)
