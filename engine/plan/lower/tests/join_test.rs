@@ -28,7 +28,7 @@ fn offsets_widen() {
     // 32,769 rows x 131,072 cols exceeds u32::MAX output elements.
     let wide = render_metal(65_536, 65_536, 32_769);
     assert!(
-        wide.contains("(u64)gid * 4"),
+        wide.contains("(u64)gid * (u64)4"),
         "expected widened gid * 4:\n{wide}"
     );
     assert!(

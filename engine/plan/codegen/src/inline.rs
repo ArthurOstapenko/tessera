@@ -29,7 +29,13 @@ macro_rules! int_args {
     )*};
 }
 
-int_args!(i32, i64, u8, u16, u32, u64, usize);
+int_args!(i32, i64, u8, u16, u32, usize);
+
+impl Pass<Expr> for u64 {
+    fn pass(self) -> Expr {
+        Expr::cast(crate::ir::Ty::U64, Expr::Int(self as i64))
+    }
+}
 
 impl Pass<Expr> for f32 {
     fn pass(self) -> Expr {

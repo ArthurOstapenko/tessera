@@ -531,8 +531,13 @@ fn expr(e: &Expr, ctx: &Ctx) -> Res {
     match e {
         Expr::Lit(l) => match &l.lit {
             Lit::Int(n) => {
-                let n: i64 = n.base10_parse()?;
-                Ok(quote!(Expr::Int(#n)))
+                if n.suffix() == "u64" {
+                    let v = n.base10_parse::<u64>()? as i64;
+                    Ok(quote!(Expr::cast(Ty::U64, Expr::Int(#v))))
+                } else {
+                    let n: i64 = n.base10_parse()?;
+                    Ok(quote!(Expr::Int(#n)))
+                }
             }
             Lit::Float(x) => {
                 let x: f64 = x.base10_parse()?;

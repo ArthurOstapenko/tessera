@@ -238,6 +238,16 @@ impl<'a> Printer<'a> {
                 let (a, b) = (self.expr(a), self.expr(b));
                 format!("({a} {} {b})", op.c())
             }
+            Expr::Cast(Ty::U64, a) if matches!(&**a, Expr::Int(_)) => {
+                let Expr::Int(n) = &**a else { unreachable!() };
+                if self.wgsl {
+                    format!("u32({}u)", *n as u32)
+                } else if *n < 0 || *n > i64::from(i32::MAX) {
+                    format!("(u64){}ull", *n as u64)
+                } else {
+                    format!("(u64){n}")
+                }
+            }
             Expr::Cast(ty, a) => {
                 let (ty, a) = (self.ty_name(*ty), self.expr(a));
                 match self.wgsl {
@@ -509,6 +519,10 @@ impl<'a> Printer<'a> {
                     return;
                 }
                 let (t, v) = (self.expr(target), self.expr(value));
+                assert!(
+                    !(self.ty(target) == Ty::U32 && self.ty(value) == Ty::U64),
+                    "narrowing u64 into u32 target `{t}`"
+                );
                 let op = op.map_or(String::new(), |op| op.c().into());
                 self.line(format!("{t} {op}= {v};"));
             }

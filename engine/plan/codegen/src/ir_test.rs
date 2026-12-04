@@ -189,3 +189,51 @@ fn packed_fours_decode() {
         );
     }
 }
+
+/// Mutable `u64` locals keep 64-bit width.
+#[kernel]
+fn wide_offsets(mut out: BufMut<F32>, row: u32, stride: u32) {
+    let mut a = 0u64;
+    let mut b: u64 = 0;
+    let hi = 0x1_0000_0000u64;
+    a = row as u64 * stride as u64;
+    b = a + hi;
+    out[b] = 1.0;
+}
+
+#[test]
+fn u64_locals_stay_wide() {
+    let text = wide_offsets_ir().text().body;
+    for line in [
+        "u64 a = (u64)0;",
+        "u64 b = (u64)0;",
+        "u64 hi = (u64)4294967296ull;",
+    ] {
+        assert!(text.contains(line), "`{line}` in\n{text}");
+    }
+}
+
+#[test]
+#[should_panic(expected = "narrowing u64 into u32")]
+fn narrow_assign_panics() {
+    use crate::ir::{Body, Expr, Stmt, Ty};
+    let body = Body {
+        entry: "bad_narrow".into(),
+        params: Vec::new(),
+        stmts: vec![
+            Stmt::Let {
+                name: "x".into(),
+                init: Expr::Int(0),
+            },
+            Stmt::Assign {
+                target: Expr::var("x"),
+                op: None,
+                value: Expr::cast(Ty::U64, Expr::Int(1)),
+            },
+        ],
+        ret: None,
+        lanes: 0,
+        helpers: Vec::new(),
+    };
+    let _ = body.text();
+}

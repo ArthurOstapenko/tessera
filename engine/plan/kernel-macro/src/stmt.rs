@@ -101,7 +101,7 @@ pub(super) fn build_group(name: &Tokens, lit: &syn::ExprStruct, ctx: &Ctx) -> Re
         let member = &f.member;
         let field = quote!(#member).to_string();
         let named = quote!(tessera_codegen::inline::member(#name, #field));
-        lets.push(declare(&named, &f.expr, ctx)?);
+        lets.push(declare(&named, &f.expr, None, ctx)?);
     }
     Ok(quote!(vec![#(#lets),*]))
 }
@@ -109,11 +109,14 @@ pub(super) fn build_group(name: &Tokens, lit: &syn::ExprStruct, ctx: &Ctx) -> Re
 fn one(s: &Stmt, ctx: &Ctx) -> Res {
     match s {
         Stmt::Local(local) => {
-            let name = binding(&local.pat)?;
+            let (name, annotated) = match &local.pat {
+                Pat::Type(t) => (binding(&t.pat)?, scalar(&t.ty).ok()),
+                pat => (binding(pat)?, None),
+            };
             let Some(init) = &local.init else {
                 return Err(Error::new(local.span(), "give the binding a value"));
             };
-            declare(&quote!(#name), &init.expr, ctx)
+            declare(&quote!(#name), &init.expr, annotated, ctx)
         }
         Stmt::Expr(e, _) => statement(e, ctx),
         other => Err(Error::new(other.span(), "not part of a kernel body")),
@@ -128,7 +131,7 @@ const SIZED: &[(&str, &str, &[&str])] = &[
 ];
 
 /// A `let`: group memory, tiles, an array, or a value.
-fn declare(name: &Tokens, init: &Expr, ctx: &Ctx) -> Res {
+fn declare(name: &Tokens, init: &Expr, annotated: Option<Tokens>, ctx: &Ctx) -> Res {
     if let Expr::Call(call) = init
         && let Expr::Path(p) = &*call.func
         && let Some(last) = p.path.segments.last()
@@ -171,6 +174,10 @@ fn declare(name: &Tokens, init: &Expr, ctx: &Ctx) -> Res {
         return Ok(quote!(Stmt::Array { name: #name.into(), ty: #ty, len: (#n) as usize }));
     }
     let init = expr(init, ctx)?;
+    let init = match annotated {
+        Some(ty) => quote!(Expr::cast(#ty, #init)),
+        None => init,
+    };
     Ok(quote!(Stmt::Let { name: #name.into(), init: #init }))
 }
 

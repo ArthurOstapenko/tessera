@@ -99,7 +99,7 @@ fn kept_gather(
         let slot = ids[r as u64];
         let mut o = F32x4::zero();
         if slot < slots {
-            let v = table.load4((kept_row(slot, pos) * feat + j) as u64);
+            let v = table.load4(kept_row(slot, pos) as u64 * feat as u64 + j as u64);
             o.x = v.x;
             o.y = v.y;
             o.z = v.z;
@@ -119,7 +119,7 @@ fn kept_gather(
         for i in (0..vector).unroll(vector) {
             let mut v = 0.0f32;
             if slot < slots {
-                v = table[(kept_row(slot, pos) * feat + j + i) as u64];
+                v = table[kept_row(slot, pos) as u64 * feat as u64 + j as u64 + i as u64];
             }
             out[gid() as u64 * vector as u64 + i as u64] = v;
         }

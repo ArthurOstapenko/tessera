@@ -296,6 +296,10 @@ impl Lowerer<'_, '_> {
                 }))
             }
             Expr::Bin(op, a, b) => self.binary(*op, a, b, t),
+            Expr::Cast(Ty::U64, a) if matches!(&**a, Expr::Int(_)) => {
+                let Expr::Int(n) = &**a else { unreachable!() };
+                Ok(Val::S(self.iconst(types::I64, *n)))
+            }
             Expr::Cast(ty, a) => self.expr_as(a, *ty, t),
             Expr::Index(base, at) => {
                 let Expr::Var(name) = &**base else {

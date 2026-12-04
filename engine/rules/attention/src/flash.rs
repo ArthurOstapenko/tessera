@@ -204,7 +204,8 @@ fn stage_kv<const TRANSPOSED: bool>(
         // Past `count` or `w` it reads 0.
         let mut v = F32x4::new(0.0, 0.0, 0.0, 0.0);
         if i < bk * (cw / WIDE) && k0 + t < count && d0 + d < w {
-            v = src.load4(((at + t) * hd.kv_heads + hd.kvh) as u64 * w as u64 + (d0 + d) as u64);
+            let r = (at + t) as u64 * hd.kv_heads as u64 + hd.kvh as u64;
+            v = src.load4(r * w as u64 + (d0 + d) as u64);
         }
         held[(4 * j) as usize] = v.x;
         held[(4 * j + 1) as usize] = v.y;

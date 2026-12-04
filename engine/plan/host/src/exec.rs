@@ -113,6 +113,10 @@ impl<'a, 'b> Group<'a, 'b> {
     fn const_val(&self, e: &Expr) -> Option<Val> {
         match e {
             Expr::Int(x) => Some(Val::U(*x as u32)),
+            Expr::Cast(Ty::U64, a) => match &**a {
+                Expr::Int(x) => Some(Val::L(*x as u64)),
+                _ => None,
+            },
             Expr::Float(x) => Some(Val::F(*x as f32)),
             Expr::Bool(b) => Some(Val::B(*b)),
             Expr::Var(name) => self.find_arg(name).map(ArgVal::val),
@@ -216,6 +220,10 @@ impl<'a, 'b> Group<'a, 'b> {
                     };
                 }
                 v
+            }
+            Expr::Cast(Ty::U64, a) if matches!(&**a, Expr::Int(_)) => {
+                let Expr::Int(x) = &**a else { unreachable!() };
+                self.take_vals(Val::L(*x as u64))
             }
             Expr::Cast(ty, a) => {
                 let mut v = self.eval(a, mask);

@@ -343,7 +343,7 @@ fn kept_join(
             } else {
                 r
             };
-            let v = a.load4((ar * left + j4 * 4) as u64);
+            let v = a.load4(ar as u64 * left as u64 + j4 as u64 * 4u64);
             vx = v.x;
             vy = v.y;
             vz = v.z;
@@ -356,7 +356,7 @@ fn kept_join(
             } else {
                 r
             };
-            let v = b.load4((br * right + (j4 - left4) * 4) as u64);
+            let v = b.load4(br as u64 * right as u64 + (j4 - left4) as u64 * 4u64);
             vx = v.x;
             vy = v.y;
             vz = v.z;
@@ -384,7 +384,7 @@ fn kept_join(
             } else {
                 r
             };
-            v = a[(ar * left + j) as u64];
+            v = a[ar as u64 * left as u64 + j as u64];
         } else {
             let br = if a_kept && b_kept {
                 kr
@@ -393,7 +393,7 @@ fn kept_join(
             } else {
                 r
             };
-            v = b[(br * right + (j - left)) as u64];
+            v = b[br as u64 * right as u64 + (j - left) as u64];
         }
         out[gid() as u64] = v;
     }

@@ -146,7 +146,7 @@ fn cpu_attend_rows(
     };
     let first = if position > back { position - back } else { 0 };
     for t in first..last {
-        let kv_off = ((kept_row(slot, t) * kv_heads + kvh) * width) as u64;
+        let kv_off = (kept_row(slot, t) as u64 * kv_heads as u64 + kvh as u64) * width as u64;
         let mut host = false;
         if tiered {
             host = kept_tier(slot, t) != 0;

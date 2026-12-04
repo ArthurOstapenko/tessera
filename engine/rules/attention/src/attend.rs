@@ -216,7 +216,7 @@ fn attend_indexed<const KEPT: bool, const CAUSAL: bool, const TIERED: bool>(
     }
     for t in first..last {
         let key_row = if KEPT { kept_row(slot, t) } else { t };
-        let kv_off = ((key_row * kv_heads + kvh) * width) as u64;
+        let kv_off = (key_row as u64 * kv_heads as u64 + kvh as u64) * width as u64;
         if TIERED {
             if kept_tier(slot, t) != 0 {
                 let dot = group_dot(

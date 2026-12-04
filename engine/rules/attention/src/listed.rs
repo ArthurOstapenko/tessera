@@ -149,7 +149,7 @@ fn listed_attend(
             j = ids[row as u64 * picks as u64 + p as u64];
         }
         if j >= from && j < to {
-            let k_at = (kept_row(slot, j) * kv_heads + kv_head) as u64 * width as u64;
+            let k_at = (kept_row(slot, j) as u64 * kv_heads as u64 + kv_head as u64) * width as u64;
             let mut host = false;
             if tiered {
                 host = kept_tier(slot, j) != 0;
@@ -350,7 +350,7 @@ fn listed_scores(
     let mut score = f32::NEG_INFINITY;
     if j >= from && j < to {
         let kv_head = head / (heads / kv_heads);
-        let k_at = (kept_row(slot, j) * kv_heads + kv_head) as u64 * width as u64;
+        let k_at = (kept_row(slot, j) as u64 * kv_heads as u64 + kv_head as u64) * width as u64;
         let q_at = (row * heads + head) as u64 * width as u64;
         let mut host = false;
         if tiered {
@@ -468,7 +468,7 @@ fn listed_mix(
             if from_list == 1 {
                 j = ids[row as u64 * picks as u64 + p as u64];
             }
-            let v_at = (kept_row(slot, j) * kv_heads + kv_head) as u64 * width as u64;
+            let v_at = (kept_row(slot, j) as u64 * kv_heads as u64 + kv_head as u64) * width as u64;
             let mut host = false;
             if tiered {
                 host = kept_tier(slot, j) != 0;
