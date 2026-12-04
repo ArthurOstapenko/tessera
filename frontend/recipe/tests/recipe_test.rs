@@ -37,30 +37,53 @@ fn glm53_gb10x4_reads() {
 }
 
 #[test]
-fn hy4_flash_recipes_read() {
+fn hy4_flash_profiles_resolve() {
     let pin = "kindlingai/Hy4-flash-exlr8-k2-k3-k4@e423a8517d2ea804d40bece8ec4929e6ff7f73b9";
-    for (name, manifest, slots, pool, extra) in [
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/recipes/hy4-flash");
+    let base = Recipe::read(&dir).unwrap();
+    assert_eq!(base.name, "hy4-flash");
+    assert_eq!(base.weights.hf.as_deref(), Some(pin));
+
+    let host = |arch: &str, gpus: u32, vram_gib: u64, integrated: bool| tessera_recipe::Host {
+        backend: "cuda".into(),
+        arch: arch.into(),
+        device: String::new(),
+        gpus,
+        vram_bytes: vram_gib << 30,
+        host_bytes: 256u64 << 30,
+        integrated,
+    };
+
+    for (prof, h, manifest, slots, pool, extra) in [
         (
-            "hy4-flash-pro6000",
+            "pro6000",
+            host("sm_120a", 1, 96, false),
             "bit350-v3",
             "4",
             "3145728",
             &[("--max-batch-rows", Some("1024"))][..],
         ),
-        ("hy4-flash-gb10x1", "k4", "5", "5242880", &[][..]),
         (
-            "hy4-flash-gb10x2",
+            "gb10x1",
+            host("sm_121", 1, 128, true),
+            "k4",
+            "5",
+            "5242880",
+            &[][..],
+        ),
+        (
+            "gb10x2",
+            host("sm_121", 2, 128, true),
             "k4",
             "11",
             "11534336",
             &[("--moe", Some("tp")), ("--sums", Some("arx"))][..],
         ),
     ] {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/recipes")
-            .join(name);
-        let recipe = Recipe::read(&dir).unwrap();
-        assert_eq!(recipe.name, name);
+        let resolved = base.resolve_profile(None, Some(&h)).unwrap();
+        assert_eq!(resolved.profile.as_deref(), Some(prof));
+        assert_eq!(resolved.selection, tessera_recipe::Selection::Auto);
+        let recipe = resolved.recipe;
         assert_eq!(recipe.weights.hf.as_deref(), Some(pin));
         assert_eq!(
             recipe.lower.as_ref().map(|l| l.compute),
@@ -82,7 +105,7 @@ fn hy4_flash_recipes_read() {
         for (f, v) in want {
             assert!(
                 flags.iter().any(|(k, val)| k == f && val.as_deref() == v),
-                "{name}: missing flag ({f:?}, {v:?})"
+                "{prof}: missing flag ({f:?}, {v:?})"
             );
         }
     }

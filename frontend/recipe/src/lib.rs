@@ -16,12 +16,16 @@ mod kindling_test;
 #[cfg(test)]
 mod lib_test;
 mod manifest;
+pub mod profile;
+#[cfg(test)]
+mod profile_test;
 mod source;
 #[cfg(test)]
 mod source_test;
 
 pub use catalog::{Catalog, Miss, Pick};
 pub use hub::{Files, check_hf, fetch as fetch_hf, fetch_as, safe_path, search_hf};
+pub use profile::{Filter, Host, Profile, Resolved, Selection};
 pub use source::Source;
 pub use tessera_engine::progress;
 
@@ -47,6 +51,8 @@ pub enum Error {
     Catalog(String),
     #[error("kindling recipes: {0}")]
     Kindling(String),
+    #[error("recipe profile: {0}")]
+    Profile(String),
     #[error("weights need exactly one of path or hf")]
     Weights,
     #[error("no cache directory: set TESSERA_RECIPES")]
@@ -91,12 +97,21 @@ pub struct Recipe {
     /// Config values by file, relative to the weights.
     #[serde(default)]
     pub config: toml::Table,
+    /// Optional default profile name when none is chosen explicitly.
+    #[serde(default)]
+    pub default_profile: Option<String>,
+    /// Named profile overrides keyed by profile name.
+    #[serde(default)]
+    pub profile: BTreeMap<String, Profile>,
+    /// The profile applied to produce this resolved recipe, if any.
+    #[serde(skip)]
+    pub active_profile: Option<String>,
     /// The directory the recipe was read from.
     #[serde(skip)]
     pub dir: PathBuf,
     /// Whether `[lower.pins]` names `kept`.
     #[serde(skip)]
-    names_kept: bool,
+    pub(crate) names_kept: bool,
 }
 
 impl Recipe {
@@ -226,6 +241,25 @@ impl Recipe {
             Ok(serde_json::Value::Object(files)) => files,
             _ => serde_json::Map::new(),
         }
+    }
+
+    /// Applies named profile `name`, returning a flat resolved [`Recipe`].
+    pub fn apply_profile(&self, name: &str) -> Result<Recipe, Error> {
+        Ok(profile::resolve(self, Some(name), None)?.recipe)
+    }
+
+    /// Resolves the effective recipe for a profile name or [`Host`].
+    pub fn resolve_profile(
+        &self,
+        explicit: Option<&str>,
+        host: Option<&Host>,
+    ) -> Result<Resolved, Error> {
+        profile::resolve(self, explicit, host)
+    }
+
+    /// Renders this recipe as standalone valid TOML.
+    pub fn effective_toml(&self) -> Result<String, Error> {
+        profile::effective_toml(self)
     }
 
     /// `[serve]` as `--flag` and value. `true` gives a bare flag.

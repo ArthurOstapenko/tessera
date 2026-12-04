@@ -74,6 +74,7 @@ pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
 pub struct Specs {
     pub name: String,
     pub backend: String,
+    pub arch: String,
     /// Whether the device uses host memory.
     pub integrated: bool,
     pub memory: u64,
@@ -88,10 +89,25 @@ pub fn specs(settings: &Settings) -> Specs {
     Specs {
         name: platform.name,
         backend: platform.backend,
+        arch: platform.arch,
         integrated: platform.integrated,
         memory: platform.memory,
         free: sizer::free(settings),
         host: sizer::host(),
+    }
+}
+
+/// Builds a [`tessera_recipe::Host`] from probed [`Specs`] and optional rank count.
+pub fn host(specs: &Specs, ranks: Option<u32>) -> tessera_recipe::Host {
+    let gpus = ranks.unwrap_or_else(|| if specs.backend == "host" { 0 } else { 1 });
+    tessera_recipe::Host {
+        backend: specs.backend.clone(),
+        arch: specs.arch.clone(),
+        device: specs.name.clone(),
+        gpus,
+        vram_bytes: specs.memory,
+        host_bytes: specs.host[0],
+        integrated: specs.integrated,
     }
 }
 

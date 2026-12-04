@@ -47,6 +47,8 @@ pub enum Origin {
     Catalog(String),
     /// A recipe from kindlingai/recipes, as `<model>[:<backend>][:<N>x][@<ref>]`.
     Kindling(String),
+    /// A recipe with an explicit `--profile <name>` selection.
+    Profiled(Box<Origin>, String),
     /// A recipe paired with overriding weights.
     Paired(Box<Origin>, Box<Origin>),
 }
@@ -182,7 +184,7 @@ fn hub_spec(value: &str) -> Option<Result<String, Stop>> {
 
 /// Splits out the model flags, up to `--`.
 pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
-    let (mut recipe, mut model) = (None, None);
+    let (mut recipe, mut model, mut profile) = (None, None, None);
     let mut rest = Vec::new();
     let mut args = given.iter();
     while let Some(arg) = args.next() {
@@ -191,7 +193,7 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
             rest.extend(args.by_ref().cloned());
             break;
         }
-        if arg != "--recipe" && arg != "--model" {
+        if arg != "--recipe" && arg != "--model" && arg != "--profile" {
             rest.push(arg.clone());
             continue;
         }
@@ -214,6 +216,11 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
                     return Err(Stop::Usage);
                 }
             }
+            "--profile" => {
+                if value.is_empty() || profile.replace(value).is_some() {
+                    return Err(Stop::Usage);
+                }
+            }
             _ => {
                 let found = match hub_spec(&value) {
                     Some(spec) => Origin::Hub(spec?),
@@ -225,6 +232,14 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
             }
         }
     }
+    let recipe = match (recipe, profile) {
+        (Some(r), Some(p)) => Some(Origin::Profiled(Box::new(r), p)),
+        (Some(r), None) => Some(r),
+        (None, Some(_)) => {
+            return Err(Stop::Failed("--profile requires --recipe".into()));
+        }
+        (None, None) => None,
+    };
     let origin = match (recipe, model) {
         (Some(r), Some(m)) => Some(Origin::Paired(Box::new(r), Box::new(m))),
         (Some(o), None) | (None, Some(o)) => Some(o),
@@ -233,10 +248,60 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
     Ok((origin, rest))
 }
 
+/// Unwraps an explicit `--profile` selector from a recipe origin.
+pub(crate) fn unwrap_profile(origin: &Origin) -> (&Origin, Option<&str>) {
+    match origin {
+        Origin::Profiled(inner, name) => (inner.as_ref(), Some(name.as_str())),
+        other => (other, None),
+    }
+}
+
+/// Counts ranks given by `--peers`.
+pub(crate) fn peers_count(flags: &[String]) -> Option<u32> {
+    let idx = flags.iter().position(|f| f == "--peers")?;
+    let val = flags.get(idx + 1)?;
+    let n = val.split(',').filter(|s| !s.trim().is_empty()).count();
+    (n > 0).then_some(n as u32)
+}
+
+/// Opens the raw recipe and explicit `--profile` name.
+pub(crate) fn open_recipe(origin: &Origin) -> Result<(Option<Recipe>, Option<String>), Stop> {
+    let cache = tessera_frontend_settings::read().recipes;
+    let side = match origin {
+        Origin::Paired(r, _) => Some(r.as_ref()),
+        Origin::Profiled(_, _)
+        | Origin::Recipe(_)
+        | Origin::Builtin(_)
+        | Origin::Catalog(_)
+        | Origin::Kindling(_) => Some(origin),
+        Origin::Model(_) | Origin::Hub(_) => None,
+    };
+    open_recipe_side(side, cache.as_deref())
+}
+
+fn open_recipe_side(
+    side: Option<&Origin>,
+    cache: Option<&Path>,
+) -> Result<(Option<Recipe>, Option<String>), Stop> {
+    let Some(side) = side else {
+        return Ok((None, None));
+    };
+    let (inner, profile) = unwrap_profile(side);
+    let recipe = match inner {
+        Origin::Recipe(src) => Some(Recipe::open(src, cache)?),
+        Origin::Builtin(name) => Some(builtin(name).ok_or(Stop::Usage)??),
+        Origin::Catalog(family) => Some(choose(family)?.1),
+        Origin::Kindling(spec) => Some(kindling(spec, cache)?),
+        _ => None,
+    };
+    Ok((recipe, profile.map(String::from)))
+}
+
 /// An opened origin.
 pub struct Source {
     origin: Origin,
     pub recipe: Option<Recipe>,
+    pub profile: Option<String>,
     pub cache: Option<PathBuf>,
     pub token: Option<String>,
     /// The snapshot directory, for a Hugging Face origin.
@@ -265,17 +330,17 @@ impl Source {
         let (cache, token, dump_sites) = (settings.recipes, settings.hf_token, settings.dump_sites);
         let (recipe_side, model_side) = match &origin {
             Origin::Paired(r, m) => (Some(r.as_ref()), Some(m.as_ref())),
-            Origin::Recipe(_) | Origin::Builtin(_) | Origin::Catalog(_) | Origin::Kindling(_) => {
-                (Some(&origin), None)
-            }
+            Origin::Profiled(_, _)
+            | Origin::Recipe(_)
+            | Origin::Builtin(_)
+            | Origin::Catalog(_)
+            | Origin::Kindling(_) => (Some(&origin), None),
             Origin::Model(_) | Origin::Hub(_) => (None, Some(&origin)),
         };
-        let recipe = match recipe_side {
-            Some(Origin::Recipe(src)) => Some(Recipe::open(src, cache.as_deref())?),
-            Some(Origin::Builtin(name)) => Some(builtin(name).ok_or(Stop::Usage)??),
-            Some(Origin::Catalog(family)) => Some(choose(family)?.1),
-            Some(Origin::Kindling(spec)) => Some(kindling(spec, cache.as_deref())?),
-            _ => None,
+        let (raw_recipe, profile) = open_recipe_side(recipe_side, cache.as_deref())?;
+        let recipe = match (raw_recipe, profile.as_deref()) {
+            (Some(r), Some(p)) => Some(r.apply_profile(p)?),
+            (r, _) => r,
         };
         let manifest = manifest.or_else(|| {
             recipe
@@ -299,6 +364,7 @@ impl Source {
         Ok(Source {
             origin,
             recipe,
+            profile,
             cache,
             token,
             fetched,
@@ -365,7 +431,19 @@ impl Source {
         let mut options = Options::default();
         options.progress = self.progress.clone();
         let custom = self.override_weights();
-        if let Some(r) = &self.recipe {
+        let resolved = match &self.recipe {
+            Some(r) if !r.profile.is_empty() => {
+                let settings = tessera_frontend_settings::read();
+                let host = crate::size::host(&crate::size::specs(&settings), peers_count(rest));
+                Some(
+                    r.resolve_profile(self.profile.as_deref(), Some(&host))?
+                        .recipe,
+                )
+            }
+            Some(r) => Some(r.clone()),
+            None => None,
+        };
+        if let Some(r) = &resolved {
             let (cache, token) = (self.cache.as_deref(), self.token.as_deref());
             if custom.is_none() {
                 options.model = r.weights_as(self.files, cache, token, &self.progress)?;

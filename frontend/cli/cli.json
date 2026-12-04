@@ -5,6 +5,10 @@
       "takes": true
     },
     {
+      "flag": "--profile",
+      "takes": true
+    },
+    {
       "flag": "--model",
       "takes": true
     },
@@ -275,6 +279,48 @@
       "flags": [
         {
           "flag": "--readme",
+          "takes": true
+        }
+      ],
+      "words": false,
+      "commands": {}
+    },
+    "recipe": {
+      "flags": [
+        {
+          "flag": "--json",
+          "takes": false
+        },
+        {
+          "flag": "--list",
+          "takes": false
+        },
+        {
+          "flag": "--backend",
+          "takes": true
+        },
+        {
+          "flag": "--arch",
+          "takes": true
+        },
+        {
+          "flag": "--device",
+          "takes": true
+        },
+        {
+          "flag": "--gpus",
+          "takes": true
+        },
+        {
+          "flag": "--vram-gib",
+          "takes": true
+        },
+        {
+          "flag": "--host-gib",
+          "takes": true
+        },
+        {
+          "flag": "--integrated",
           "takes": true
         }
       ],
