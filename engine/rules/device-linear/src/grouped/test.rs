@@ -120,18 +120,18 @@ fn moe_graph(fused: bool) -> Graph {
         Dim::fixed(Ffn, 2048),
     ]);
     let w_ty = TensorType::new([Experts, Ffn, Hidden], DType::F32);
-    g.weights.push(Weight {
-        path: vec![PathSeg::Field("gate".into())],
-        ty: w_ty.clone(),
-    });
-    if fused {
+    let add_w = |g: &mut Graph, name: &str| {
+        let idx = g.weights.len() as u32;
         g.weights.push(Weight {
-            path: vec![PathSeg::Field("up".into())],
+            path: vec![PathSeg::Field(name.into())],
             ty: w_ty.clone(),
         });
-    }
-    let x_ty = TensorType::new([Rows, Hidden], DType::F32);
-    let ids_ty = TensorType::new([Rows, TopK], DType::U32);
+        push(g, Op::Weight(idx), vec![], w_ty.clone())
+    };
+    let (x_ty, ids_ty) = (
+        TensorType::new([Rows, Hidden], DType::F32),
+        TensorType::new([Rows, TopK], DType::U32),
+    );
     let pick_ty = TensorType::new([Rows, TopK, Ffn, Hidden], DType::F32);
     let out_ty = TensorType::new([Rows, TopK, Ffn], DType::F32);
     let x_in = push(
@@ -152,7 +152,7 @@ fn moe_graph(fused: bool) -> Graph {
         vec![],
         ids_ty.clone(),
     );
-    let wg = push(&mut g, Op::Weight(0), vec![], w_ty.clone());
+    let wg = add_w(&mut g, "gate");
     let pg = push(
         &mut g,
         Op::Select(Select::Gather),
@@ -161,7 +161,7 @@ fn moe_graph(fused: bool) -> Graph {
     );
     let gate = push(&mut g, Op::Matmul, vec![x, pg], out_ty.clone());
     let out = if fused {
-        let wu = push(&mut g, Op::Weight(1), vec![], w_ty);
+        let wu = add_w(&mut g, "up");
         let pu = push(&mut g, Op::Select(Select::Gather), vec![wu, ids], pick_ty);
         let up = push(&mut g, Op::Matmul, vec![x, pu], out_ty.clone());
         let silu = push(
@@ -210,37 +210,23 @@ fn picked_bf16_selection() {
         (true, F32_FORM, BF16_FORM, "pbf16_gu_f32_bf16"),
     ] {
         let g = moe_graph(fused);
-        let pins = Pins::all(BF16_FORM).activations(act_form).outputs(out_form);
-        let dev = Device::default().pinned(pins);
-        let parts = dev.division();
-        let tree = Tree::upto(
-            &g,
-            0,
-            Wants::ALL,
-            &[(Rows, 16)],
-            &[],
-            &dev.pins,
-            dev.kept,
-            &parts,
-            0,
-        )
-        .expect("tree builds");
-        let drafts = propose_picked_bf16(&tree, tree.outputs[0].0).expect("matches picked_bf16");
-        assert_eq!(drafts.len(), 4);
-        let Source::Fixed { entry, .. } = drafts[3].kernel.source() else {
-            panic!("fixed cuda source");
-        };
-        assert_eq!(entry, want_entry);
+        for w_form in [BF16_FORM, tessera_lower::form::named("mxfp8").unwrap()] {
+            let pins = Pins::all(w_form).activations(act_form).outputs(out_form);
+            let tree = tree_with(&g, 16, pins);
+            let drafts =
+                propose_picked_bf16(&tree, tree.outputs[0].0).expect("matches picked_bf16");
+            assert_eq!(drafts.len(), 4);
+            let (src, entry) = fixed_source(&drafts[3]);
+            assert_eq!(entry, want_entry);
+            assert_eq!(src.contains("PBF16_W_MXFP8 1"), w_form.name() == "mxfp8");
+        }
     }
 }
 
-fn build_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[&str]) -> Tree<'a> {
-    let pins = Pins::all(BF16_FORM)
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM);
+fn tree_with<'a>(g: &'a Graph, rows: u64, pins: Pins) -> Tree<'a> {
     let dev = Device::default().pinned(pins);
     let parts = dev.division();
-    let mut tree = Tree::upto(
+    Tree::upto(
         g,
         0,
         Wants::ALL,
@@ -251,7 +237,14 @@ fn build_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[&str]) -> Tree<'
         &parts,
         0,
     )
-    .expect("tree builds");
+    .expect("tree builds")
+}
+
+fn build_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[&str]) -> Tree<'a> {
+    let pins = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    let mut tree = tree_with(g, rows, pins);
     tree.chip = chip.into();
     let mut knobs = Knobs::default();
     for spec in specs {
@@ -289,28 +282,28 @@ fn picked_bf16_knobs() {
     assert!(propose_picked_bf16(&gated, gated.outputs[0].0).is_none());
 
     // Density BM threshold and explicit BM with scoped qualifiers.
-    for (g, specs, want_entry, want_smem) in [
-        (&plain, &[][..], "pbf16_gemm_bf16_bf16", 41_472),
+    for (g, spec, want_entry, want_smem) in [
+        (&plain, None, "pbf16_gemm_bf16_bf16", 41_472),
         (
             &plain,
-            &["picked_bf16:bm128_rows_per_expert=1,rows=16..16,chip=sm_120"][..],
+            Some("picked_bf16:bm128_rows_per_expert=1,rows=16..16,chip=sm_120"),
             "pbf16_gemm_bm64_bf16_bf16",
             30_976,
         ),
         (
             &fused,
-            &["picked_bf16:bm=64,chip=sm_120"][..],
+            Some("picked_bf16:bm=64,chip=sm_120"),
             "pbf16_gu_bm64_bf16_bf16",
             30_976,
         ),
         (
             &fused,
-            &["picked_bf16:bm=64,chip=sm_90"][..],
+            Some("picked_bf16:bm=64,chip=sm_90"),
             "pbf16_gu_bf16_bf16",
             41_472,
         ),
     ] {
-        let tree = build_tree(g, 16, "sm_120", specs);
+        let tree = build_tree(g, 16, "sm_120", spec.as_slice());
         let drafts = propose_picked_bf16(&tree, tree.outputs[0].0).expect("matches");
         assert_eq!(fixed_source(&drafts[3]).1, want_entry);
         assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);

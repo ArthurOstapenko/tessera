@@ -1,4 +1,5 @@
 #include <tessera/1/core>
+#include <tessera/1/mma>
 
 using namespace tessera;
 
@@ -459,6 +460,38 @@ static __device__ __forceinline__ void pbf16_load_x(
     }
 }
 
+#if defined(PBF16_W_MXFP8)
+static __device__ __forceinline__ float pbf16_e8m0(u32 eb) {
+    return __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7fc00000u : (eb << 23u)));
+}
+
+static __device__ __forceinline__ u32 pbf16_mx8_pair(u32 q, float sc) {
+    float2 v = mma::e4m3x2_to_f32x2(q);
+    return calib_bf16x2(v.x * sc, v.y * sc);
+}
+
+static __device__ __forceinline__ void pbf16_mx8_row8(const u8* blk, u32 k_sub, u16* dst) {
+    float sc = pbf16_e8m0(blk[0]);
+    const u8* qp = blk + 1u + k_sub;
+    u32 q0 = u32(qp[0]) | (u32(qp[1]) << 8u) | (u32(qp[2]) << 16u) | (u32(qp[3]) << 24u);
+    u32 q1 = u32(qp[4]) | (u32(qp[5]) << 8u) | (u32(qp[6]) << 16u) | (u32(qp[7]) << 24u);
+    *reinterpret_cast<uint4*>(dst) = make_uint4(
+        pbf16_mx8_pair(q0, sc), pbf16_mx8_pair(q0 >> 16u, sc),
+        pbf16_mx8_pair(q1, sc), pbf16_mx8_pair(q1 >> 16u, sc));
+}
+
+static __device__ __forceinline__ void pbf16_load_w(
+    const u8* w0, const u8* w1, u32 k0, u32 k, bool fused,
+    u16 dst[CALIB_TILE][CALIB_GEMM_STRIDE]) {
+    u32 r_base = threadIdx.x >> 2;
+    u32 k_sub = (threadIdx.x & 3u) << 3;
+    u64 row_bytes = u64(k >> 5) * 33ull;
+    u64 blk_off = u64(k0 >> 5) * 33ull;
+    pbf16_mx8_row8(w0 + u64(r_base) * row_bytes + blk_off, k_sub, &dst[r_base][k_sub]);
+    const u8* p1 = fused ? (w1 + u64(r_base) * row_bytes) : (w0 + u64(r_base + 64u) * row_bytes);
+    pbf16_mx8_row8(p1 + blk_off, k_sub, &dst[r_base + 64u][k_sub]);
+}
+#else
 static __device__ __forceinline__ void pbf16_load_w(
     const u16* w0, const u16* w1, u32 k0, u32 k, bool fused,
     u16 dst[CALIB_TILE][CALIB_GEMM_STRIDE]) {
@@ -468,6 +501,7 @@ static __device__ __forceinline__ void pbf16_load_w(
     const u16* p1 = fused ? (w1 + u64(r_base) * k) : (w0 + u64(r_base + 64u) * k);
     calib_cp_async16(&dst[r_base + 64u][k_sub], p1 + k0 + k_sub);
 }
+#endif
 
 template <bool OUT_F32>
 static __device__ __forceinline__ void pbf16_store2(
@@ -501,9 +535,15 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     u32 start = offsets[e];
     u32 n_tok = offsets[e + 1u] - start;
     u32 n0 = FUSED ? (n_tile << 6) : (n_tile << 7);
+#if defined(PBF16_W_MXFP8)
+    u64 w_shift = (u64(e) * stride + w_off + n0) * (u64(k >> 5) * 33ull);
+    const u8* wb0 = reinterpret_cast<const u8*>(w0) + w_shift;
+    const u8* wb1 = FUSED ? (reinterpret_cast<const u8*>(w1) + w_shift) : nullptr;
+#else
     u64 w_shift = (u64(e) * stride + w_off + n0) * k;
     const u16* wb0 = w0 + w_shift;
     const u16* wb1 = FUSED ? (w1 + w_shift) : nullptr;
+#endif
     u32 shift = (repeat > 0u && (repeat & (repeat - 1u)) == 0u) ? static_cast<u32>(__ffs(repeat) - 1)
                                                                 : 32u;
 

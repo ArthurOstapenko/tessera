@@ -27,34 +27,30 @@ tessera_device::device_module!(
 
 /// Deterministic stable counting sort matching `calib_sort_*` kernels.
 pub fn sort_cpu(ids: &[u32], experts: usize, first: u32) -> (Vec<u32>, Vec<u32>, Vec<i64>) {
+    let slot = |raw: u32| {
+        raw.checked_sub(first)
+            .map(|e| e as usize)
+            .filter(|&e| e < experts)
+    };
     let mut counts = vec![0u32; experts];
     for &raw in ids {
-        if raw >= first {
-            let e = (raw - first) as usize;
-            if e < experts {
-                counts[e] += 1;
-            }
+        if let Some(e) = slot(raw) {
+            counts[e] += 1;
         }
     }
     let mut offsets = vec![0u32; experts + 1];
     for e in 0..experts {
         offsets[e + 1] = offsets[e] + counts[e];
     }
-    let total = offsets[experts] as usize;
-    let mut perm = vec![0u32; total];
+    let mut perm = vec![0u32; offsets[experts] as usize];
     let mut cur = offsets[..experts].to_vec();
     for (i, &raw) in ids.iter().enumerate() {
-        if raw >= first {
-            let e = (raw - first) as usize;
-            if e < experts {
-                let at = cur[e] as usize;
-                perm[at] = i as u32;
-                cur[e] += 1;
-            }
+        if let Some(e) = slot(raw) {
+            perm[cur[e] as usize] = i as u32;
+            cur[e] += 1;
         }
     }
-    let i64_counts: Vec<i64> = counts.into_iter().map(i64::from).collect();
-    (offsets, perm, i64_counts)
+    (offsets, perm, counts.into_iter().map(i64::from).collect())
 }
 
 /// Rounds `v` to BF16 and widens back to `f32`.
@@ -173,25 +169,23 @@ fn picked_target<'a>(tree: &'a Tree<'_>, fallback_rows: usize) -> Target<'a> {
 }
 
 fn picked_bm(tune: Tune<'_>, rows: usize, count: usize) -> usize {
-    match tune.bm() {
-        Some(v) if v >= TILE => TILE,
-        Some(_) => BM_SMALL,
-        None => match tune.bm128_rows_per_expert() {
-            Some(ratio) if rows < count.saturating_mul(ratio) => BM_SMALL,
-            _ => TILE,
-        },
+    match (tune.bm(), tune.bm128_rows_per_expert()) {
+        (Some(v), _) if v >= TILE => TILE,
+        (Some(_), _) => BM_SMALL,
+        (None, Some(r)) if rows < count.saturating_mul(r) => BM_SMALL,
+        (None, _) => TILE,
     }
 }
 
 fn gemm_source(k: &PickedBf16) -> Source {
     let entry = gemm_entry(k.x_f32, k.out_form.name() == "f32", k.fused, k.tile_m);
-    let mut defs = Vec::new();
-    if let Some(mb) = k.min_blocks {
-        defs.push(("PBF16_MIN_BLOCKS", mb as usize));
-    }
-    if let Some(gm) = k.group_m {
-        defs.push(("PBF16_GM", gm as usize));
-    }
+    let defs = [
+        k.w_mxfp8.then_some(("PBF16_W_MXFP8", 1)),
+        k.min_blocks.map(|mb| ("PBF16_MIN_BLOCKS", mb as usize)),
+        k.group_m.map(|gm| ("PBF16_GM", gm as usize)),
+    ]
+    .into_iter()
+    .flatten();
     tessera_device::cuda_source_with(cuda_source(), entry, defs)
 }
 
@@ -201,7 +195,7 @@ fn gemm_source(k: &PickedBf16) -> Source {
     name = "calib_sort_hist",
     sizes = [self.rows, self.count, self.sort_blocks],
     work = self.rows,
-    accepts = hist_accepts,
+    accepts = u32_accept,
     emits = u32_only,
     needs = bf16_needs(MAX_EXPERTS * 4, THREADS),
     order = Order::PerConfig,
@@ -221,7 +215,7 @@ fn u32_only<K>(_: &K, form: &dyn Stored) -> bool {
     form.name() == "u32"
 }
 
-fn hist_accepts(_: &SortHist, _: usize, form: &dyn Stored) -> bool {
+fn u32_accept<K>(_: &K, _: usize, form: &dyn Stored) -> bool {
     form.name() == "u32"
 }
 
@@ -253,21 +247,31 @@ fn hist_load(k: &SortHist, _: usize) -> Option<Load> {
     )
 }
 
+fn launch(across: usize, down: usize, threads: usize, args: Vec<Arg>) -> Vec<Launch> {
+    vec![Launch {
+        args,
+        shape: Shape::Grid {
+            across,
+            down,
+            threads,
+        },
+    }]
+}
+
 fn hist_launches(k: &SortHist, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: k.sort_blocks,
-        down: 1,
-        threads: THREADS,
-    };
-    let args = vec![
-        step.read(0),
-        step.out(),
-        Arg::count(k.rows),
-        Arg::count(k.count),
-        Arg::count(0),
-        Arg::count(k.sort_blocks),
-    ];
-    vec![Launch { args, shape }]
+    launch(
+        k.sort_blocks,
+        1,
+        THREADS,
+        vec![
+            step.read(0),
+            step.out(),
+            Arg::count(k.rows),
+            Arg::count(k.count),
+            Arg::count(0),
+            Arg::count(k.sort_blocks),
+        ],
+    )
 }
 
 /// Pass 2 of deterministic sort: prefix sums and tile schedule.
@@ -276,7 +280,7 @@ fn hist_launches(k: &SortHist, step: &Step) -> Vec<Launch> {
     name = "calib_sort_prefix",
     sizes = [self.count, self.max_tiles, self.sort_blocks],
     work = self.count * self.sort_blocks,
-    accepts = prefix_accepts,
+    accepts = u32_accept,
     emits = u32_only,
     needs = bf16_needs(MAX_EXPERTS * 4, THREADS),
     order = Order::PerConfig,
@@ -291,10 +295,6 @@ struct SortPrefix {
     sort_blocks: usize,
     tile_m: usize,
     min_blocks: Option<u32>,
-}
-
-fn prefix_accepts(_: &SortPrefix, _: usize, form: &dyn Stored) -> bool {
-    form.name() == "u32"
 }
 
 fn prefix_load(k: &SortPrefix, _: usize) -> Option<Load> {
@@ -312,24 +312,22 @@ fn prefix_load(k: &SortPrefix, _: usize) -> Option<Load> {
 
 fn prefix_launches(k: &SortPrefix, step: &Step) -> Vec<Launch> {
     let off_start = k.sort_blocks * k.count;
-    let meta_start = off_start + k.count + 1;
     let zero: u64 = 0;
-    let shape = Shape::Grid {
-        across: 1,
-        down: 1,
-        threads: THREADS,
-    };
-    let args = vec![
-        step.read(0),
-        step.out(),
-        Arg::at(step.write, off_start),
-        Arg::value(&zero),
-        Arg::at(step.write, meta_start),
-        Arg::count(k.count),
-        Arg::count(k.sort_blocks),
-        Arg::count(k.tile_m),
-    ];
-    vec![Launch { args, shape }]
+    launch(
+        1,
+        1,
+        THREADS,
+        vec![
+            step.read(0),
+            step.out(),
+            Arg::at(step.write, off_start),
+            Arg::value(&zero),
+            Arg::at(step.write, off_start + k.count + 1),
+            Arg::count(k.count),
+            Arg::count(k.sort_blocks),
+            Arg::count(k.tile_m),
+        ],
+    )
 }
 
 /// Pass 3 of deterministic sort: stable scatter into `perm`.
@@ -338,7 +336,7 @@ fn prefix_launches(k: &SortPrefix, step: &Step) -> Vec<Launch> {
     name = "calib_sort_scatter",
     sizes = [self.rows, self.count, self.sort_blocks],
     work = self.rows,
-    accepts = scatter_accepts,
+    accepts = u32_accept,
     emits = u32_only,
     needs = bf16_needs(MAX_EXPERTS * 4, 32),
     order = Order::PerConfig,
@@ -354,10 +352,6 @@ struct SortScatter {
     min_blocks: Option<u32>,
 }
 
-fn scatter_accepts(_: &SortScatter, _: usize, form: &dyn Stored) -> bool {
-    form.name() == "u32"
-}
-
 fn scatter_load(k: &SortScatter, _: usize) -> Option<Load> {
     sort_load(
         32,
@@ -369,23 +363,21 @@ fn scatter_load(k: &SortScatter, _: usize) -> Option<Load> {
 }
 
 fn scatter_launches(k: &SortScatter, step: &Step) -> Vec<Launch> {
-    let off_start = k.sort_blocks * k.count;
-    let shape = Shape::Grid {
-        across: k.sort_blocks,
-        down: 1,
-        threads: 32,
-    };
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        Arg::at(step.reads[1], off_start),
-        step.out(),
-        Arg::count(k.rows),
-        Arg::count(k.count),
-        Arg::count(0),
-        Arg::count(k.sort_blocks),
-    ];
-    vec![Launch { args, shape }]
+    launch(
+        k.sort_blocks,
+        1,
+        32,
+        vec![
+            step.read(0),
+            step.read(1),
+            Arg::at(step.reads[1], k.sort_blocks * k.count),
+            step.out(),
+            Arg::count(k.rows),
+            Arg::count(k.count),
+            Arg::count(0),
+            Arg::count(k.sort_blocks),
+        ],
+    )
 }
 
 const GEMM_ENTRIES: [&str; 16] = [
@@ -427,7 +419,7 @@ fn gemm_entry(x_f32: bool, out_f32: bool, fused: bool, tile_m: usize) -> &'stati
     order = Order::PerConfig,
     source = gemm_source(self),
     launches = gemm_launches,
-    load = gemm_load, load_key = tessera_lower::load_key(((self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat), (self.tile_m, self.max_tiles, self.sort_blocks, self.min_blocks, self.group_m, self.fused, self.x_f32), self.out_form.name())),
+    load = gemm_load, load_key = tessera_lower::load_key(((self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat), (self.tile_m, self.max_tiles, self.sort_blocks, self.min_blocks, self.group_m, self.fused, self.x_f32, self.w_mxfp8), self.out_form.name())),
     unproven,
 )]
 struct PickedBf16 {
@@ -445,6 +437,7 @@ struct PickedBf16 {
     group_m: Option<u32>,
     fused: bool,
     x_f32: bool,
+    w_mxfp8: bool,
     out_form: &'static dyn Stored,
 }
 
@@ -453,7 +446,7 @@ fn gemm_accepts(k: &PickedBf16, input: usize, form: &dyn Stored) -> bool {
     if input == 0 {
         form.name() == if k.x_f32 { "f32" } else { "bf16" }
     } else if input < sort_idx {
-        form.name() == "bf16"
+        form.name() == if k.w_mxfp8 { "mxfp8" } else { "bf16" }
     } else {
         form.name() == "u32"
     }
@@ -469,9 +462,10 @@ fn gemm_load(k: &PickedBf16, _: usize) -> Option<Load> {
     let est_tiles = k.rows.div_ceil(k.tile_m).max(active);
     let groups = (k.n / n_tile) * est_tiles;
     let w_factor = if k.fused { 2 } else { 1 };
+    let w_row_bytes = if k.w_mxfp8 { (k.k / 32) * 33 } else { 2 * k.k };
     let x_bytes = if k.x_f32 { 4 } else { 2 };
     let reads = vec![
-        (w_factor * 2 * active * k.n * k.k) as f64,
+        (w_factor * active * k.n * w_row_bytes) as f64,
         (x_bytes * (k.rows / k.repeat) * k.k) as f64,
     ];
     let mut load = Load {
@@ -488,44 +482,26 @@ fn gemm_load(k: &PickedBf16, _: usize) -> Option<Load> {
 }
 
 fn gemm_launches(k: &PickedBf16, step: &Step) -> Vec<Launch> {
-    let n_tile = if k.fused { 64 } else { TILE };
+    let (n_tile, pre_idx) = if k.fused { (64, 3) } else { (TILE, 2) };
     let off_start = k.sort_blocks * k.count;
-    let meta_start = off_start + k.count + 1;
-    let shape = Shape::Grid {
-        across: k.n / n_tile,
-        down: k.max_tiles,
-        threads: THREADS,
-    };
-    let args = if k.fused {
-        vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            Arg::at(step.reads[3], off_start),
-            step.read(4),
-            Arg::at(step.reads[3], meta_start),
-            step.out(),
-            Arg::count(k.n),
-            Arg::count(k.k),
-            Arg::count(k.stride),
-            Arg::count(k.repeat),
-        ]
-    } else {
-        vec![
-            step.read(0),
-            step.read(1),
-            Arg::at(step.reads[2], off_start),
-            step.read(3),
-            Arg::at(step.reads[2], meta_start),
-            step.out(),
-            Arg::count(k.n),
-            Arg::count(k.k),
-            Arg::count(k.stride),
-            Arg::count(k.offset),
-            Arg::count(k.repeat),
-        ]
-    };
-    vec![Launch { args, shape }]
+    let mut args = vec![step.read(0), step.read(1)];
+    if k.fused {
+        args.push(step.read(2));
+    }
+    args.extend([
+        Arg::at(step.reads[pre_idx], off_start),
+        step.read(pre_idx + 1),
+        Arg::at(step.reads[pre_idx], off_start + k.count + 1),
+        step.out(),
+        Arg::count(k.n),
+        Arg::count(k.k),
+        Arg::count(k.stride),
+    ]);
+    if !k.fused {
+        args.push(Arg::count(k.offset));
+    }
+    args.push(Arg::count(k.repeat));
+    launch(k.n / n_tile, k.max_tiles, THREADS, args)
 }
 
 struct PickSite {
@@ -538,6 +514,7 @@ struct PickSite {
     count: usize,
     repeat: usize,
     x_f32: bool,
+    w_mxfp8: bool,
 }
 
 fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
@@ -551,9 +528,11 @@ fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
         return None;
     }
     let (w, ids) = (pnode.args[0], pnode.args[1]);
-    if !tree.leaf(w) || tree.node(w).form.name() != "bf16" || tree.node(ids).form.name() != "u32" {
+    let w_name = tree.node(w).form.name();
+    if !matches!(w_name, "bf16" | "mxfp8") || !tree.leaf(w) || tree.node(ids).form.name() != "u32" {
         return None;
     }
+    let w_mxfp8 = w_name == "mxfp8";
     // Picks outside a shared part would leave their rows unwritten.
     if tree.share(w).is_some() {
         return None;
@@ -572,10 +551,8 @@ fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
     let rows = tree.elements(ids);
     let x_rows = tree.elements(x) / k;
     let tune = Tune::at(&tree.knobs, picked_target(tree, x_rows));
-    let min_rows = tune.min_rows();
-    let per_expert = tune.min_rows_per_expert();
-    if rows < min_rows
-        || rows < count.saturating_mul(per_expert)
+    if rows < tune.min_rows()
+        || rows < count.saturating_mul(tune.min_rows_per_expert())
         || x_rows == 0
         || !rows.is_multiple_of(x_rows)
     {
@@ -591,6 +568,7 @@ fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
         count,
         repeat: rows / x_rows,
         x_f32,
+        w_mxfp8,
     })
 }
 
@@ -601,32 +579,28 @@ fn build_drafts(
     w_up: Option<T>,
 ) -> Vec<Draft> {
     let tune = Tune::at(&tree.knobs, picked_target(tree, site.rows / site.repeat));
+    let u = |v: Option<usize>| v.map(|x| x as u32);
     let sort_blocks = tune.sort_blocks();
-    let min_blocks = tune.min_blocks().map(|v| v as u32);
-    let hist_min_blocks = tune.hist_min_blocks().map(|v| v as u32);
-    let prefix_min_blocks = tune.prefix_min_blocks().map(|v| v as u32);
-    let scatter_min_blocks = tune.scatter_min_blocks().map(|v| v as u32);
-    let group_m = tune.group_m().map(|v| v as u32);
     let tile_m = picked_bm(tune, site.rows, site.count);
     let max_tiles = site.count + site.rows.div_ceil(tile_m);
     let hist = SortHist {
         rows: site.rows,
         count: site.count,
         sort_blocks,
-        min_blocks: hist_min_blocks,
+        min_blocks: u(tune.hist_min_blocks()),
     };
     let prefix = SortPrefix {
         count: site.count,
         max_tiles,
         sort_blocks,
         tile_m,
-        min_blocks: prefix_min_blocks,
+        min_blocks: u(tune.prefix_min_blocks()),
     };
     let scatter = SortScatter {
         rows: site.rows,
         count: site.count,
         sort_blocks,
-        min_blocks: scatter_min_blocks,
+        min_blocks: u(tune.scatter_min_blocks()),
     };
     let gemm = PickedBf16 {
         rows: site.rows,
@@ -639,10 +613,11 @@ fn build_drafts(
         tile_m,
         max_tiles,
         sort_blocks,
-        min_blocks,
-        group_m,
+        min_blocks: u(tune.min_blocks()),
+        group_m: u(tune.group_m()),
         fused: w_up.is_some(),
         x_f32: site.x_f32,
+        w_mxfp8: site.w_mxfp8,
         out_form,
     };
     let prefix_len = sort_blocks * site.count + site.count + 1 + 1 + 2 * max_tiles;
@@ -667,29 +642,22 @@ fn match_fused_gu(tree: &Tree, at: T, out_form: &'static dyn Stored) -> Option<V
     let (a, b) = (node.args[0], *node.args.get(1)?);
     let silu = Term::Stage(Stage::Act(Act::Silu));
     for (cand, other) in [(a, b), (b, a)] {
-        if cand == other || tree.root(cand) || tree.root(other) {
-            continue;
-        }
         let cnode = tree.node(cand);
-        if cnode.term != silu {
+        if cand == other || tree.root(cand) || tree.root(other) || cnode.term != silu {
             continue;
         }
         let gate_mat = cnode.args[0];
         if tree.root(gate_mat) {
             continue;
         }
-        let Some(gs) = match_bf16_pick(tree, gate_mat, 64) else {
+        let (Some(gs), Some(us)) = (
+            match_bf16_pick(tree, gate_mat, 64),
+            match_bf16_pick(tree, other, 64),
+        ) else {
             continue;
         };
-        let Some(us) = match_bf16_pick(tree, other, 64) else {
-            continue;
-        };
-        let same = gs.x == us.x
-            && gs.ids == us.ids
-            && gs.n == us.n
-            && gs.k == us.k
-            && gs.count == us.count;
-        if same {
+        let key = |s: &PickSite| (s.x, s.ids, s.n, s.k, s.count, s.w_mxfp8);
+        if key(&gs) == key(&us) {
             return Some(build_drafts(tree, &gs, out_form, Some(us.w)));
         }
     }
