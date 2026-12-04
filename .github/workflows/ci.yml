@@ -175,6 +175,7 @@ jobs:
           mode: restore
           slot: linux-x64
           setup-linker: 'true'
+      - uses: ./.github/actions/sccache-setup
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
@@ -216,6 +217,8 @@ jobs:
           cache-key: ${{ steps.rust-cache.outputs.cache-key }}
           cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
           lock-match: ${{ steps.rust-cache.outputs.lock-match }}
+      - if: always()
+        run: sccache --show-stats || true
 
   queue:
     # The light set for a merge group: host code with no GPU backend and
@@ -246,6 +249,7 @@ jobs:
           mode: restore
           slot: linux-x64
           setup-linker: 'true'
+      - uses: ./.github/actions/sccache-setup
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
@@ -289,6 +293,7 @@ jobs:
           mode: restore
           slot: features-x64
           setup-linker: 'true'
+      - uses: ./.github/actions/sccache-setup
       # On push to main, run all three feature passes in one target directory
       # and warm the unified features-x64 cache once.
       - if: matrix.features == 'all'
@@ -339,6 +344,8 @@ jobs:
           cache-key: ${{ steps.rust-cache.outputs.cache-key }}
           cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
           lock-match: ${{ steps.rust-cache.outputs.lock-match }}
+      - if: always()
+        run: sccache --show-stats || true
 
   macos:
     # Scoped light checks on pull requests. Full main verification runs in macos.yml.
@@ -373,6 +380,7 @@ jobs:
           mode: restore
           slot: arm64
           setup-linker: 'true'
+      - uses: ./.github/actions/sccache-setup
       - run: cargo clippy --target aarch64-apple-darwin -p tessera-gpukit -p tessera-platform --all-targets
       - uses: taiki-e/install-action@v2
         with:
@@ -393,6 +401,8 @@ jobs:
           cache-key: ${{ steps.rust-cache.outputs.cache-key }}
           cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
           lock-match: ${{ steps.rust-cache.outputs.lock-match }}
+      - if: always()
+        run: sccache --show-stats || true
 
   similarity:
     # Near-copies of code (stickler simcheck) on PRs with code, lint.toml, or
@@ -429,6 +439,7 @@ jobs:
           mode: restore
           slot: platforms-x64
           setup-linker: 'true'
+      - uses: ./.github/actions/sccache-setup
       # Restore CUDA tools only when CUDA kernel crates changed.
       # An apt index refresh can take more than 10 minutes when an
       # Ubuntu mirror does not reply, so the cache keeps the CUDA tools.
@@ -503,3 +514,5 @@ jobs:
           cache-key: ${{ steps.rust-cache.outputs.cache-key }}
           cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
           lock-match: ${{ steps.rust-cache.outputs.lock-match }}
+      - if: always()
+        run: sccache --show-stats || true

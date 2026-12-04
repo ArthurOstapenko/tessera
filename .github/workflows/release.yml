@@ -127,6 +127,7 @@ jobs:
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, npm: linux-arm64, features: "cuda,rocm" }
           - { os: macos-15, target: aarch64-apple-darwin, npm: darwin-arm64, features: "" }
     runs-on: ${{ matrix.os }}
+    environment: release
     env:
       VERSION: ${{ needs.release.outputs.version }}
       TESSERA_COMMIT: ${{ needs.release.outputs.commit }}
@@ -135,18 +136,42 @@ jobs:
         with:
           ref: ${{ needs.release.outputs.commit }}
       - uses: dtolnay/rust-toolchain@1.99.1
+      # Isolated Tier 2 release R2 sccache (never reads CI cache or ghac).
+      - id: sccache
+        uses: ./.github/actions/sccache-setup
+        with:
+          mode: read-write
+          endpoint: ${{ vars.SCCACHE_RELEASE_R2_ENDPOINT }}
+          bucket: ${{ vars.SCCACHE_RELEASE_BUCKET }}
+          access-key-id: ${{ secrets.SCCACHE_RELEASE_R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_RELEASE_R2_SECRET_ACCESS_KEY }}
       - name: Embed the published model catalog
         run: tools/scripts/embed-catalog.sh
       - run: cargo run -q -p tessera-publish -- --version "$VERSION" --with-git
+      - id: docker-opts
+        env:
+          ENABLED: ${{ steps.sccache.outputs.enabled }}
+          BIN: ${{ steps.sccache.outputs.bin }}
+          OS_NAME: ${{ runner.os }}
+        run: |
+          opts="-e TESSERA_COMMIT"
+          if [ "$ENABLED" = true ] && [ "$OS_NAME" = Linux ]; then
+            bin_real=$(readlink -f "$BIN")
+            opts="$opts -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -v $bin_real:/usr/local/bin/sccache:ro"
+          fi
+          printf 'opts=%s\n' "$opts" >> "$GITHUB_OUTPUT"
       - uses: PyO3/maturin-action@v1
         with:
           working-directory: target/publish/tessera-cli
           target: ${{ matrix.target }}
           manylinux: "2_28"
-          # The manylinux container needs the commit for `tesserax --version`.
-          docker-options: -e TESSERA_COMMIT
+          # Forward commit and isolated release R2 sccache binary/creds into manylinux.
+          docker-options: ${{ steps.docker-opts.outputs.opts }}
+          before-script-linux: |
+            if [ -n "${RUSTC_WRAPPER:-}" ]; then
+              sccache --version
+            fi
           rust-toolchain: 1.99.1
-          sccache: true
           args: --release --out dist --features ${{ matrix.features && format('tern,{0}', matrix.features) || 'tern' }}
       - name: Take the binary out of the wheel
         run: |
@@ -171,6 +196,8 @@ jobs:
             target/publish/npm
             tools/scripts/npm-release.sh
           if-no-files-found: error
+      - if: always() && steps.sccache.outputs.enabled == 'true'
+        run: sccache --show-stats || true
 
   crates:
     needs: [release, build]
@@ -192,6 +219,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release
+      - id: sccache
+        uses: ./.github/actions/sccache-setup
+        with:
+          mode: read-write
+          endpoint: ${{ vars.SCCACHE_RELEASE_R2_ENDPOINT }}
+          bucket: ${{ vars.SCCACHE_RELEASE_BUCKET }}
+          access-key-id: ${{ secrets.SCCACHE_RELEASE_R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_RELEASE_R2_SECRET_ACCESS_KEY }}
       - name: Embed the published model catalog
         run: tools/scripts/embed-catalog.sh
       - run: cargo run -q -p tessera-publish -- --version "$VERSION" --cli-version "$CLI_VERSION"
@@ -241,6 +276,8 @@ jobs:
               cargo owner --add "$o" "$c"
             done
           done
+      - if: always() && steps.sccache.outputs.enabled == 'true'
+        run: sccache --show-stats || true
 
   npm-platform:
     # One leg per platform package, so a rerun repeats only the failed legs.

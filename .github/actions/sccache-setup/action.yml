@@ -1,0 +1,116 @@
+name: R2 sccache setup
+description: >
+  Installs sccache when absent and configures either public read-only Tier 1
+  CI R2 caching (zero secrets) or authenticated read-write R2 caching for
+  trusted main/release jobs.
+inputs:
+  mode:
+    description: Access mode (read-only or read-write)
+    required: false
+    default: read-only
+  version:
+    description: Pinned sccache version
+    required: false
+    default: '0.20.1'
+  endpoint:
+    description: R2 S3 endpoint URL (required for read-write mode)
+    required: false
+    default: ''
+  bucket:
+    description: R2 bucket name (required for read-write mode)
+    required: false
+    default: ''
+  access-key-id:
+    description: R2 access key ID (required for read-write mode)
+    required: false
+    default: ''
+  secret-access-key:
+    description: R2 secret access key (required for read-write mode)
+    required: false
+    default: ''
+  basedirs:
+    description: Override SCCACHE_BASEDIRS (defaults to GITHUB_WORKSPACE)
+    required: false
+    default: ''
+outputs:
+  enabled:
+    description: Whether RUSTC_WRAPPER=sccache was configured
+    value: ${{ steps.config.outputs.enabled }}
+  bin:
+    description: Resolved sccache executable path
+    value: ${{ steps.config.outputs.bin }}
+runs:
+  using: composite
+  steps:
+    - id: probe
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        installed=false
+        if command -v sccache >/dev/null 2>&1 && sccache --version | grep -qE "(^|[[:space:]])${VERSION}($|[[:space:]])"; then
+          installed=true
+        fi
+        printf 'installed=%s\n' "$installed" >> "$GITHUB_OUTPUT"
+
+    - if: steps.probe.outputs.installed != 'true'
+      uses: taiki-e/install-action@v2
+      with:
+        tool: sccache@${{ inputs.version }}
+
+    - id: config
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        ENDPOINT: ${{ inputs.endpoint }}
+        BUCKET: ${{ inputs.bucket }}
+        ACCESS_KEY_ID: ${{ inputs.access-key-id }}
+        SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
+        BASEDIRS: ${{ inputs.basedirs }}
+      run: |
+        set -euo pipefail
+        bin=$(command -v sccache)
+        basedirs="${BASEDIRS:-$GITHUB_WORKSPACE}"
+        case "$MODE" in
+        read-only)
+          # Public read-only Tier 1 CI endpoint (hardcoded so fork PRs work when vars.* are withheld).
+          {
+            echo 'RUSTC_WRAPPER=sccache'
+            echo 'CARGO_INCREMENTAL=0'
+            echo 'SCCACHE_ENDPOINT=https://sccache-ci.kindlingai.dev'
+            echo 'SCCACHE_BUCKET=tessera-sccache-ci'
+            echo 'SCCACHE_REGION=auto'
+            echo 'SCCACHE_S3_NO_CREDENTIALS=true'
+            echo 'SCCACHE_S3_RW_MODE=READ_ONLY'
+            printf 'SCCACHE_BASEDIRS=%s\n' "$basedirs"
+            echo 'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,CARGO_TARGET_TMPDIR'
+          } >> "$GITHUB_ENV"
+          printf 'enabled=true\nbin=%s\n' "$bin" >> "$GITHUB_OUTPUT"
+          sccache --version
+          ;;
+        read-write)
+          if [ -z "$ENDPOINT" ] || [ -z "$BUCKET" ] || [ -z "$ACCESS_KEY_ID" ] || [ -z "$SECRET_ACCESS_KEY" ]; then
+            echo '::notice::R2 sccache credentials not configured, building without sccache'
+            printf 'enabled=false\nbin=%s\n' "$bin" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo 'RUSTC_WRAPPER=sccache'
+            echo 'CARGO_INCREMENTAL=0'
+            printf 'SCCACHE_ENDPOINT=%s\n' "$ENDPOINT"
+            printf 'SCCACHE_BUCKET=%s\n' "$BUCKET"
+            echo 'SCCACHE_REGION=auto'
+            printf 'AWS_ACCESS_KEY_ID=%s\n' "$ACCESS_KEY_ID"
+            printf 'AWS_SECRET_ACCESS_KEY=%s\n' "$SECRET_ACCESS_KEY"
+            printf 'SCCACHE_BASEDIRS=%s\n' "$basedirs"
+            echo 'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,CARGO_TARGET_TMPDIR'
+          } >> "$GITHUB_ENV"
+          printf 'enabled=true\nbin=%s\n' "$bin" >> "$GITHUB_OUTPUT"
+          sccache --version
+          ;;
+        *)
+          echo "sccache-setup: unsupported mode: $MODE" >&2
+          exit 1
+          ;;
+        esac

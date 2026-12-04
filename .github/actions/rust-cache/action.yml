@@ -71,6 +71,7 @@ runs:
         IN_CARGO_HOME: ${{ inputs.cargo-home }}
         IN_TARGET_DIR: ${{ inputs.target-dir }}
         SETUP_LINKER: ${{ inputs.setup-linker }}
+        ACTION_PATH: ${{ github.action_path }}
         LOCK_HASH: ${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
         OS_NAME: ${{ runner.os }}
         ARCH_NAME: ${{ runner.arch }}
@@ -109,25 +110,8 @@ runs:
             printf 'CARGO_INCREMENTAL=0\n'
           } >> "$GITHUB_ENV"
 
-          if [ "$SETUP_LINKER" = true ] && [ "$OS_NAME" = Linux ]; then
-            linker="$HOME/.cache/tessera-linker.sh"
-            mkdir -p "$HOME/.cache"
-            cat > "$linker" <<'EOF'
-        #!/bin/sh
-        if command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
-            exec clang -fuse-ld=lld "$@"
-        fi
-        exec cc "$@"
-        EOF
-            chmod +x "$linker"
-            case "$ARCH_NAME" in
-            X64)
-              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=%s\n' "$linker" >> "$GITHUB_ENV"
-              ;;
-            ARM64)
-              printf 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=%s\n' "$linker" >> "$GITHUB_ENV"
-              ;;
-            esac
+          if [ "$SETUP_LINKER" = true ]; then
+            "$ACTION_PATH/setup-linker.sh"
           fi
         fi
 

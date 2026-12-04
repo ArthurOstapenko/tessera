@@ -1,0 +1,114 @@
+name: R2 sccache warm
+
+# Populates the Tier 1 CI Cloudflare R2 sccache bucket from main exclusively
+# on GitHub-hosted runners inside the main-only sccache-ci environment.
+# PRs, forks, and build-pool pods only read this bucket via the public endpoint.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/config.toml'
+      - '.github/actions/rust-cache/setup-linker.sh'
+      - '.github/actions/sccache-setup/**'
+      - '.github/workflows/sccache-warm.yml'
+      - 'engine/**'
+      - 'frontend/**'
+      - 'tools/**'
+      - 'examples/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sccache-warm
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -D warnings
+
+jobs:
+  linux-x64:
+    if: github.repository == 'kindlingai/tessera' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: sccache-ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+      - env:
+          OS_NAME: ${{ runner.os }}
+          ARCH_NAME: ${{ runner.arch }}
+        run: .github/actions/rust-cache/setup-linker.sh
+      - uses: ./.github/actions/sccache-setup
+        with:
+          mode: read-write
+          endpoint: ${{ vars.SCCACHE_CI_R2_ENDPOINT }}
+          bucket: ${{ vars.SCCACHE_CI_BUCKET }}
+          access-key-id: ${{ secrets.SCCACHE_CI_R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_CI_R2_SECRET_ACCESS_KEY }}
+      - run: |
+          cargo clippy --workspace --all-targets --all-features
+          cargo clippy --workspace --all-targets
+          cargo clippy --workspace --all-targets --features cuda
+          cargo clippy --workspace --all-targets --features rocm
+          cargo clippy -p tessera-grammar --all-targets --features llguidance
+          cargo test --workspace --all-features --no-run
+      - if: always()
+        run: sccache --show-stats || true
+
+  linux-arm64:
+    if: github.repository == 'kindlingai/tessera' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    environment: sccache-ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin
+      - env:
+          OS_NAME: ${{ runner.os }}
+          ARCH_NAME: ${{ runner.arch }}
+        run: .github/actions/rust-cache/setup-linker.sh
+      - uses: ./.github/actions/sccache-setup
+        with:
+          mode: read-write
+          endpoint: ${{ vars.SCCACHE_CI_R2_ENDPOINT }}
+          bucket: ${{ vars.SCCACHE_CI_BUCKET }}
+          access-key-id: ${{ secrets.SCCACHE_CI_R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_CI_R2_SECRET_ACCESS_KEY }}
+      - run: |
+          cargo clippy --target aarch64-apple-darwin -p tessera-gpukit -p tessera-platform --all-targets
+          cargo test --workspace --no-run
+      - if: always()
+        run: sccache --show-stats || true
+
+  macos-arm64:
+    if: github.repository == 'kindlingai/tessera' && github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    environment: sccache-ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+      - uses: ./.github/actions/sccache-setup
+        with:
+          mode: read-write
+          endpoint: ${{ vars.SCCACHE_CI_R2_ENDPOINT }}
+          bucket: ${{ vars.SCCACHE_CI_BUCKET }}
+          access-key-id: ${{ secrets.SCCACHE_CI_R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_CI_R2_SECRET_ACCESS_KEY }}
+      - run: |
+          cargo clippy --workspace --all-targets
+          cargo clippy --workspace --all-targets --features cuda,rocm
+          cargo test --workspace --no-run
+      - if: always()
+        run: sccache --show-stats || true
