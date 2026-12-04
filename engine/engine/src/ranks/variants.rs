@@ -85,8 +85,7 @@ pub(crate) fn order_free(graph: &Graph, entry: usize, wants: Wants) -> bool {
         .any(|p| p.role == tessera_graph::Role::Picks);
     let picks_dim = tessera_graph::DimExpr::Dim(tessera_graph::DimName::Picks);
     e.outputs.iter().enumerate().all(|(i, o)| {
-        wants.0 >> i & 1 == 0
-            || (has_picks && graph.node(o.node).ty.shape.0.first() == Some(&picks_dim))
+        !wants.has(i) || (has_picks && graph.node(o.node).ty.shape.0.first() == Some(&picks_dim))
     })
 }
 
