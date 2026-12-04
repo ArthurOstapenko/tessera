@@ -884,50 +884,67 @@ TESSERA_FN void allgather_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u6
     u32 n = rows * width;
     const Elem* src_e = reinterpret_cast<const Elem*>(from_p);
     Elem* out = reinterpret_cast<Elem*>(to_p);
-    arx::stage_in<AG_WIRE, LOCAL_BF16>(src_e, mine_b, n);
     u64 src_bytes = u64(n) * arx::Local<LOCAL_BF16>::BYTES;
-    u64 tail_off = (src_bytes + 7ull) & ~7ull;
-    u64 op = single_lane ? arx::MODE_FULL_SINGLE : arx::MODE_GATHER;
-    arx::publish_piece(c, blocks, state, arx::BLK_ONE, op, seq, arx::PIECES - 1u, 0ull, 0ull,
-                       src_bytes);
     u64 dst_bytes = u64(rows) * u64(width) * u64(nr) * arx::Local<LOCAL_BF16>::BYTES;
     bool direct_self = arx::ranges_disjoint(to_p, dst_bytes, from_p, src_bytes);
-    if (direct_self) arx::copy_self_rows<LOCAL_BF16>(src_e, out, rows, width, me, nr);
-    if (!arx::wait_flags(c, reinterpret_cast<const u64*>(flag_p), state,
-                         arx::flag_of(seq, arx::PIECES - 1u), me, nr, lanes, timeout, single_lane,
-                         recv, par, tail_off))
-        return;
-    const Elem* mine = reinterpret_cast<const Elem*>(mine_b);
     u32 cols = width * nr;
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
     u32 mask = LOCAL_BF16 ? 7u : 3u;
     bool aligned = (width & mask) == 0u && (reinterpret_cast<u64>(out) & 15ull) == 0ull;
-    if (aligned) {
-        u32 shift = LOCAL_BF16 ? 3u : 2u;
-        u32 wv = width >> shift;
-        u32 per_rank = rows * wv;
-        for (u32 src = 0u; src < nr; src++) {
-            if (src == me && direct_self) continue;
-            const u8* rp = src == me ? mine_b : recv + arx::recv_off(par, src, nr);
-            for (u32 q = tid; q < per_rank; q += stride) {
-                u32 row = rows == 1u ? 0u : (q / wv);
-                u32 cv = rows == 1u ? q : (q - row * wv);
-                u64 off = u64(row) * width + (u64(cv) << shift);
-                u64 d_off = u64(row) * cols + u64(src) * width + (u64(cv) << shift);
-                if constexpr (LOCAL_BF16) {
-                    const u8* sp = rp + off * 2ull;
-                    uint4 v = src == me ? *reinterpret_cast<const uint4*>(sp) : arx::load_cv4(sp);
-                    *reinterpret_cast<uint4*>(out + d_off) = v;
-                } else {
-                    const float* sp = reinterpret_cast<const float*>(rp) + off;
-                    float4 v = src == me ? *reinterpret_cast<const float4*>(sp)
-                                         : prim::load_fresh4(sp);
-                    *reinterpret_cast<float4*>(out + d_off) = v;
-                }
+    bool pipe = !single_lane && src_bytes > arx::ONE_PIECE_SLICE && aligned &&
+                (from_p & 15ull) == 0ull;
+    if (pipe) {
+        u32 shift = LOCAL_BF16 ? 3u : 2u, wv = width >> shift;
+        for (u32 p = 0u; p < arx::PIECES; p++) {
+            u64 lo, hi; arx::piece_bounds(src_bytes, p, lo, hi);
+            for (u32 q = u32(lo >> 4) + tid, v_hi = u32(hi >> 4); q < v_hi; q += stride) {
+                reinterpret_cast<uint4*>(mine_b)[q] = reinterpret_cast<const uint4*>(src_e)[q];
+            }
+            arx::publish_piece(c, blocks, state, p, arx::MODE_GATHER_PIECE, seq, p, src_bytes, lo, hi);
+        }
+        if (!direct_self && prim::blocks() > 1u) {
+            if (prim::leader_thread()) {
+                u64 dp = arx::flag_of(seq, arx::PIECES - 1u);
+                for (u32 sp = 1u; prim::load_acquire_gpu64(state + arx::ST_PUB) < dp; sp++)
+                    if (sp >= 4096u) prim::pause();
+            }
+            prim::block_sync();
+        }
+        for (u32 p = 0u; p < arx::PIECES; p++) {
+            u64 lo, hi; arx::piece_bounds(src_bytes, p, lo, hi);
+            for (u32 q = u32(lo >> 4) + tid, v_hi = u32(hi >> 4); q < v_hi; q += stride) {
+                u32 row = rows == 1u ? 0u : (q / wv), cv = rows == 1u ? q : (q - row * wv);
+                u64 d = u64(row) * cols + u64(me) * width + (u64(cv) << shift);
+                *reinterpret_cast<uint4*>(out + d) = reinterpret_cast<const uint4*>(mine_b)[q];
             }
         }
+        for (u32 p = 0u; p < arx::PIECES; p++) {
+            u64 lo, hi; arx::piece_bounds(src_bytes, p, lo, hi);
+            if (!arx::wait_flags(c, reinterpret_cast<const u64*>(flag_p), state,
+                                 arx::flag_of(seq, p), me, nr, lanes, timeout))
+                return;
+            arx::allgather_unpack_aligned<LOCAL_BF16>(mine_b, recv, par, out, rows, width, cols, me, nr, true, u32(lo >> 4), u32(hi >> 4));
+        }
+        arx::finish_seq(blocks, state, seq);
+        return;
+    }
+    arx::stage_in<AG_WIRE, LOCAL_BF16>(src_e, mine_b, n);
+    u64 tail_off = (src_bytes + 7ull) & ~7ull;
+    u64 op = single_lane ? arx::MODE_FULL_SINGLE : arx::MODE_GATHER;
+    arx::publish_piece(c, blocks, state, arx::BLK_ONE, op, seq, arx::PIECES - 1u, 0ull, 0ull,
+                       src_bytes);
+    if (direct_self) arx::copy_self_rows<LOCAL_BF16>(src_e, out, rows, width, me, nr);
+    if (!arx::wait_flags(c, reinterpret_cast<const u64*>(flag_p), state,
+                         arx::flag_of(seq, arx::PIECES - 1u), me, nr, lanes, timeout, single_lane,
+                         recv, par, tail_off))
+        return;
+    if (aligned) {
+        u32 shift = LOCAL_BF16 ? 3u : 2u;
+        arx::allgather_unpack_aligned<LOCAL_BF16>(mine_b, recv, par, out, rows, width, cols, me, nr,
+                                             direct_self, 0u, rows * (width >> shift));
     } else {
+        const Elem* mine = reinterpret_cast<const Elem*>(mine_b);
         u32 tot = rows * cols;
         for (u32 i = tid; i < tot; i += stride) {
             u32 row = i / cols;

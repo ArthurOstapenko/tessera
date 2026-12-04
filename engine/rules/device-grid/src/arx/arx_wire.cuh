@@ -920,4 +920,35 @@ TESSERA_FN void piece_span(u64 slice, u64 slice_chunks, u32 p, bool single_piece
     }
 }
 
+// Unpacks aligned all-gather vectors [v_lo, v_hi).
+template <bool LOCAL_BF16>
+TESSERA_FN void allgather_unpack_aligned(const u8* mine_b, const u8* recv, u64 par,
+                                         typename Local<LOCAL_BF16>::type* out, u32 rows,
+                                         u32 width, u32 cols, u32 me, u32 nr, bool direct_self,
+                                         u32 v_lo, u32 v_hi) {
+    u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+    u32 stride = gridDim.x * blockDim.x;
+    u32 shift = LOCAL_BF16 ? 3u : 2u;
+    u32 wv = width >> shift;
+    for (u32 src = 0u; src < nr; src++) {
+        if (src == me && direct_self) continue;
+        const u8* rp = src == me ? mine_b : recv + recv_off(par, src, nr);
+        for (u32 q = v_lo + tid; q < v_hi; q += stride) {
+            u32 row = rows == 1u ? 0u : (q / wv);
+            u32 cv = rows == 1u ? q : (q - row * wv);
+            u64 d_off = u64(row) * cols + u64(src) * width + (u64(cv) << shift);
+            if constexpr (LOCAL_BF16) {
+                const u8* sp = rp + u64(q) * 16ull;
+                uint4 v = src == me ? *reinterpret_cast<const uint4*>(sp) : load_cv4(sp);
+                *reinterpret_cast<uint4*>(out + d_off) = v;
+            } else {
+                const float* sp = reinterpret_cast<const float*>(rp) + (u64(q) << 2);
+                float4 v = src == me ? *reinterpret_cast<const float4*>(sp)
+                                     : prim::load_fresh4(sp);
+                *reinterpret_cast<float4*>(out + d_off) = v;
+            }
+        }
+    }
+}
+
 }  // namespace arx

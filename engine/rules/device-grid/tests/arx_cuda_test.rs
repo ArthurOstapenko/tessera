@@ -163,11 +163,15 @@ fn spawn_loopback(
     })
 }
 
+fn upload_bytes(ctx: &Context, bytes: &[u8]) -> DeviceBuffer<Context> {
+    let mut buf = DeviceBuffer::alloc(ctx, bytes.len()).unwrap();
+    buf.upload(0, bytes).unwrap();
+    buf
+}
+
 fn upload_bf16(ctx: &Context, vals: &[u16]) -> DeviceBuffer<Context> {
     let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let mut buf = DeviceBuffer::alloc(ctx, bytes.len()).unwrap();
-    buf.upload(0, &bytes).unwrap();
-    buf
+    upload_bytes(ctx, &bytes)
 }
 
 fn download_bf16(buf: &DeviceBuffer<Context>, n: usize) -> Vec<u16> {
@@ -177,6 +181,21 @@ fn download_bf16(buf: &DeviceBuffer<Context>, n: usize) -> Vec<u16> {
         .0
         .iter()
         .map(|&c| u16::from_le_bytes(c))
+        .collect()
+}
+
+fn upload_f32(ctx: &Context, vals: &[f32]) -> DeviceBuffer<Context> {
+    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    upload_bytes(ctx, &bytes)
+}
+
+fn download_f32(buf: &DeviceBuffer<Context>, n: usize) -> Vec<f32> {
+    let mut raw = vec![0u8; n * 4];
+    buf.download(0, &mut raw).unwrap();
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
         .collect()
 }
 
@@ -205,6 +224,8 @@ fn arx_cuda_parity() {
     let k_norm = ctx
         .compile(&text, "tessera_arx_one_norm_bf16io_bf16")
         .unwrap();
+    let k_ag_f32 = ctx.compile(&text, "tessera_arx_allgather").unwrap();
+    let k_ag_bf16 = ctx.compile(&text, "tessera_arx_allgather_bf16io").unwrap();
 
     let arenas = [RankArena::new(ctx, 2), RankArena::new(ctx, 2)];
     ctx.finish().unwrap();
@@ -403,6 +424,92 @@ fn arx_cuda_parity() {
         }
     }
 
+    // One-shot and pipelined (disjoint and aliased) F32/BF16 all_gather.
+    let run_ag2 = |kernel: &_,
+                   rows: usize,
+                   width: usize,
+                   grid: u32,
+                   elem: usize,
+                   aliased: bool,
+                   b0: &[u8],
+                   b1: &[u8]| {
+        let in_b = [upload_bytes(ctx, b0), upload_bytes(ctx, b1)];
+        let mut out_b = [
+            DeviceBuffer::alloc(ctx, b0.len() * 2).unwrap(),
+            DeviceBuffer::alloc(ctx, b1.len() * 2).unwrap(),
+        ];
+        if aliased {
+            out_b[0].upload(0, b0).unwrap();
+            out_b[1].upload(0, b1).unwrap();
+        }
+        ctx.finish().unwrap();
+        for r in 0..2 {
+            ctx.set_lane(1 + r as u8);
+            let mut args = base_args(r);
+            let from_p = if aliased {
+                out_b[r].device_ptr()
+            } else {
+                in_b[r].device_ptr()
+            };
+            args.u64(from_p)
+                .u64(out_b[r].device_ptr())
+                .u32(rows as u32)
+                .u32(width as u32)
+                .u32(r as u32)
+                .u32(2)
+                .u32(1)
+                .u64(timeout);
+            ctx.launch(kernel, (grid, 1, 1), (256, 1, 1), 0, &mut args)
+                .unwrap();
+        }
+        ctx.set_lane(0);
+        ctx.synchronize().unwrap();
+        let row_b = width * elem;
+        let stride_b = row_b * 2;
+        let mut raw = vec![0u8; rows * stride_b];
+        for (r, ob) in out_b.iter().enumerate() {
+            ob.download(0, &mut raw).unwrap();
+            for row in 0..rows {
+                let want0 = &b0[row * row_b..(row + 1) * row_b];
+                let want1 = &b1[row * row_b..(row + 1) * row_b];
+                assert_eq!(
+                    &raw[row * stride_b..row * stride_b + row_b],
+                    want0,
+                    "ag r={r} row={row} s=0"
+                );
+                assert_eq!(
+                    &raw[row * stride_b + row_b..(row + 1) * stride_b],
+                    want1,
+                    "ag r={r} row={row} s=1"
+                );
+            }
+        }
+    };
+    for (rows, width, grid, aliased) in [
+        (2, 64, 1, false),
+        (4, 20_480, 4, false),
+        (4, 20_480, 4, true),
+    ] {
+        let n = rows * width;
+        let b0: Vec<u8> = (0..n)
+            .flat_map(|i| ((i % 97) as f32 * 0.25 + 1.0).to_le_bytes())
+            .collect();
+        let b1: Vec<u8> = (0..n)
+            .flat_map(|i| (-((i % 89) as f32) * 0.125 - 0.5).to_le_bytes())
+            .collect();
+        run_ag2(&k_ag_f32, rows, width, grid, 4, aliased, &b0, &b1);
+    }
+    for (rows, width, grid) in [(2, 64, 1), (4, 40_960, 4)] {
+        let n = rows * width;
+        let b0: Vec<u8> = (0..n)
+            .flat_map(|i| f32_to_bf16((i % 73) as f32 * 0.25 + 0.5).to_le_bytes())
+            .collect();
+        let b1: Vec<u8> = (0..n)
+            .flat_map(|i| f32_to_bf16((i % 67) as f32 * 0.125 - 1.0).to_le_bytes())
+            .collect();
+        run_ag2(&k_ag_bf16, rows, width, grid, 2, false, &b0, &b1);
+    }
+
     drop(guard);
 }
 
@@ -577,6 +684,7 @@ fn arx_ring4_parity() {
     let k_rs_bf = ctx.compile(&text, "tessera_arx_rs_bf16io_bf16").unwrap();
     let k_rs_fp8 = ctx.compile(&text, "tessera_arx_rs_bf16io_fp8").unwrap();
     let k_two_bf = ctx.compile(&text, "tessera_arx_two_bf16io_bf16").unwrap();
+    let k_ag_f32 = ctx.compile(&text, "tessera_arx_allgather").unwrap();
 
     let arenas = std::array::from_fn(|_| RankArena::new(ctx, 4));
     ctx.finish().unwrap();
@@ -679,6 +787,40 @@ fn arx_ring4_parity() {
                 "ring two_bf16 r={r} i={i} got={} want={want}",
                 bf16_to_f32(g)
             );
+        }
+    }
+
+    // 4-rank ring pipelined F32 all_gather (>256 KiB).
+    let (rows, width) = (4usize, 20_480usize);
+    let n = rows * width;
+    let vals_f32: [Vec<f32>; 4] = std::array::from_fn(|r| {
+        (0..n)
+            .map(|i| ((r + 1) as f32) * 10.0 + (i % 61) as f32 * 0.25)
+            .collect()
+    });
+    let in_ag: [_; 4] = std::array::from_fn(|r| upload_f32(ctx, &vals_f32[r]));
+    let out_ag: [_; 4] = std::array::from_fn(|_| DeviceBuffer::alloc(ctx, n * 4 * 4).unwrap());
+    run_ring4(
+        &k_ag_f32,
+        &in_ag,
+        &out_ag,
+        rows as u32,
+        Some(width as u32),
+        4,
+    );
+    let cols = width * 4;
+    for (r, ob) in out_ag.iter().enumerate() {
+        let got = download_f32(ob, rows * cols);
+        for row in 0..rows {
+            for src in 0..4 {
+                for col in (0..width).step_by(257) {
+                    assert_eq!(
+                        got[row * cols + src * width + col],
+                        vals_f32[src][row * width + col],
+                        "ring ag_f32 r={r} row={row} src={src} col={col}"
+                    );
+                }
+            }
         }
     }
 }
