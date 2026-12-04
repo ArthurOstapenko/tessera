@@ -173,11 +173,19 @@ where
             &options,
         )?
         .text;
+        let mem = link.mem();
+        let ring_rs = !mem.mesh && mem.ranks == 4;
         let tune = Tune::of(knobs);
-        if let Some(mb) = tune.min_blocks() {
-            let v = mb.to_string();
-            let prefix = tessera_lower::define_prefix([("ARX_MIN_BLOCKS", v.as_str())])
-                .expect("valid cuda define");
+        let mb_str = tune.min_blocks().map(|v| v.to_string());
+        let mut defs: Vec<(&str, &str)> = Vec::new();
+        if let Some(v) = mb_str.as_deref() {
+            defs.push(("ARX_MIN_BLOCKS", v));
+        }
+        if ring_rs {
+            defs.push(("ARX_RING_RS", "1"));
+        }
+        if !defs.is_empty() {
+            let prefix = tessera_lower::define_prefix(defs).expect("valid cuda define");
             text = format!("{prefix}{text}");
         }
         let default_grid = (ctx.platform().units as u32).clamp(16, 48);
@@ -203,11 +211,10 @@ where
         let allgather = ctx.compile(&text, "tessera_arx_allgather")?;
         let allgather_bf16 = ctx.compile(&text, "tessera_arx_allgather_bf16io")?;
         let state = DeviceBuffer::alloc(ctx, 32 + crate::TIMING_BYTES)?;
-        let blocks = DeviceBuffer::alloc(ctx, 160)?;
+        let blocks = DeviceBuffer::alloc(ctx, 256)?;
         state.zero()?;
         blocks.zero()?;
         ctx.finish()?;
-        let mem = link.mem();
         let timeout_ticks = (TIMEOUT.as_secs_f64() * ctx.ticks()) as u64;
         Ok(Self {
             ctx: ctx.clone(),

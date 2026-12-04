@@ -31,6 +31,10 @@ const WORK_WORDS: usize = 7;
 const MODE_SCATTER_PIECE: u64 = 3;
 /// Single-lane full send op for small mesh collectives.
 const MODE_FULL_SINGLE: u64 = 5;
+/// Ring reduce-scatter hop 1 to paired neighbor.
+const MODE_RS_RING_HOP1: u64 = 6;
+/// Ring reduce-scatter hop 2 to cross neighbor.
+const MODE_RS_RING_HOP2: u64 = 7;
 /// Non-canonical NaN prefix tagging inline RDMA tail words.
 const TAIL_TAG: u64 = 0x7FF5_D1A9_0000_0000;
 
@@ -187,12 +191,66 @@ struct RelayWork {
     scatter: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn post_ring_rs(
+    engine: &mut Engine,
+    op: u64,
+    seq: u64,
+    piece: u64,
+    par: usize,
+    slice: usize,
+    lo: usize,
+    len: usize,
+    slot: usize,
+    (from, to): (usize, usize),
+) -> Result<(), Error> {
+    let rank = engine.rank;
+    let (pair_ch, cross_ch) = if rank.is_multiple_of(2) {
+        (to, from)
+    } else {
+        (from, to)
+    };
+    let pair_peer = engine.wiring.channels[pair_ch].peer;
+    let cross_peer = engine.wiring.channels[cross_ch].peer;
+    let flag = flag_val(seq, piece);
+    if op == MODE_RS_RING_HOP1 {
+        let opp = ((rank + 2) % engine.ranks) as usize;
+        let opp_src = opp * slice + lo;
+        return engine.post(
+            pair_ch,
+            (0, par * SEND_BYTES + opp_src),
+            len,
+            engine.slot(par, pair_peer) + lo,
+            pair_peer,
+            flag,
+        );
+    }
+    let cross_src = cross_peer as usize * slice + lo;
+    let pair_src = pair_peer as usize * slice + lo;
+    engine.post(
+        cross_ch,
+        (0, par * SEND_BYTES + cross_src),
+        len,
+        slot,
+        rank,
+        flag,
+    )?;
+    engine.post(
+        pair_ch,
+        (0, par * SEND_BYTES + pair_src),
+        len,
+        slot,
+        rank,
+        flag,
+    )
+}
+
 fn post_work(
     engine: &mut Engine,
     sends: &[usize],
     base: usize,
     poll: bool,
-) -> Result<RelayWork, Error> {
+) -> Result<Option<RelayWork>, Error> {
     let w = |i: usize| engine.regions[3].word(base + i).load(Ordering::Relaxed);
     let op = w(0);
     let seq = w(1);
@@ -205,6 +263,15 @@ fn post_work(
     let rank = engine.rank;
     let slot = engine.slot(par, rank) + lo;
     let flag = flag_val(seq, piece);
+    if matches!(op, MODE_RS_RING_HOP1 | MODE_RS_RING_HOP2)
+        && let Some(relay) = engine.wiring.relay
+    {
+        post_ring_rs(engine, op, seq, piece, par, slice, lo, len, slot, relay)?;
+        if poll {
+            engine.poll()?;
+        }
+        return Ok(None);
+    }
     let send_base = par * SEND_BYTES + lo;
     let tail_off = (len + 7) & !7;
     if op == MODE_FULL_SINGLE {
@@ -246,13 +313,13 @@ fn post_work(
     if poll {
         engine.poll()?;
     }
-    Ok(RelayWork {
+    Ok(Some(RelayWork {
         seq,
         piece,
         lo,
         hi,
         scatter,
-    })
+    }))
 }
 
 fn proxy_loop(engine: &mut Engine, mut pace: impl Pace) -> Result<(), Error> {
@@ -291,8 +358,9 @@ fn proxy_loop(engine: &mut Engine, mut pace: impl Pace) -> Result<(), Error> {
         if tag == ring_done + 1 {
             pace.worked();
             ring_done += 1;
-            let item = post_work(engine, &sends, ring_base, ring_done.is_multiple_of(16))?;
-            if relay.is_some() {
+            if let Some(item) = post_work(engine, &sends, ring_base, ring_done.is_multiple_of(16))?
+                && relay.is_some()
+            {
                 pending.push_back(item);
             }
             continue;

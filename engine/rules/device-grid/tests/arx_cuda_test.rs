@@ -45,9 +45,9 @@ struct RankArena {
 }
 
 impl RankArena {
-    fn new(ctx: &Context) -> Self {
+    fn new(ctx: &Context, ranks: usize) -> Self {
         let (send_h, send_d) = ctx.pin(2 * ArxLink::SEND_BYTES).unwrap();
-        let (recv_h, recv_d) = ctx.pin(4 * ArxLink::SLOT_BYTES).unwrap();
+        let (recv_h, recv_d) = ctx.pin(2 * ranks * ArxLink::SLOT_BYTES).unwrap();
         let (flag_h, flag_d) = ctx.pin(4096).unwrap();
         let (ctl_h, ctl_d) = ctx.pin(8192).unwrap();
         unsafe {
@@ -55,7 +55,7 @@ impl RankArena {
             std::ptr::write_bytes(ctl_h as *mut u8, 0, 8192);
         }
         let state = DeviceBuffer::alloc(ctx, 256).unwrap();
-        let blocks = DeviceBuffer::alloc(ctx, 160).unwrap();
+        let blocks = DeviceBuffer::alloc(ctx, 256).unwrap();
         state.zero().unwrap();
         blocks.zero().unwrap();
         Self {
@@ -206,7 +206,7 @@ fn arx_cuda_parity() {
         .compile(&text, "tessera_arx_one_norm_bf16io_bf16")
         .unwrap();
 
-    let arenas = [RankArena::new(ctx), RankArena::new(ctx)];
+    let arenas = [RankArena::new(ctx, 2), RankArena::new(ctx, 2)];
     ctx.finish().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let info = [
@@ -404,4 +404,281 @@ fn arx_cuda_parity() {
     }
 
     drop(guard);
+}
+
+const MODE_RS_RING_HOP1: u64 = 6;
+const MODE_RS_RING_HOP2: u64 = 7;
+
+struct RingGuard<'a> {
+    ctx: &'a Context,
+    arenas: [RankArena; 4],
+    stop: Arc<AtomicBool>,
+    proxy: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for RingGuard<'_> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.proxy.take() {
+            let _ = h.join();
+        }
+        let _ = self.ctx.synchronize();
+        for a in &self.arenas {
+            a.free(self.ctx);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_flag(
+    src_base: u64,
+    src_off: usize,
+    dst_recv: u64,
+    dst_slot: usize,
+    dst_flag: u64,
+    flag_peer: usize,
+    len: usize,
+    flag: u64,
+) {
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (src_base as *const u8).add(src_off),
+            (dst_recv as *mut u8).add(dst_slot),
+            len,
+        );
+        let fptr = (dst_flag as *const AtomicU64).add(flag_peer);
+        (*fptr).store(flag, Ordering::Release);
+    }
+}
+
+fn spawn_ring4_loopback(
+    ranks: &[(u64, u64, u64, u64); 4],
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    let info = *ranks;
+    thread::spawn(move || {
+        let mut done = [0u64; 4];
+        let mut relay: [std::collections::VecDeque<(u64, u64, usize, usize)>; 4] =
+            std::array::from_fn(|_| std::collections::VecDeque::new());
+        while !stop.load(Ordering::Acquire) {
+            let mut worked = false;
+            for r in 0..4usize {
+                let prev = (r + 3) % 4;
+                let next = (r + 1) % 4;
+                while let Some(&(seq, piece, lo, hi)) = relay[r].front() {
+                    let flag = seq * FLAG_STRIDE + piece + 1;
+                    let fptr = unsafe { &*(info[r].2 as *const AtomicU64).add(prev) };
+                    if fptr.load(Ordering::Acquire) < flag {
+                        break;
+                    }
+                    relay[r].pop_front();
+                    let par = (seq & 1) as usize;
+                    let slot = (par * 4 + prev) * ArxLink::SLOT_BYTES + lo;
+                    copy_flag(
+                        info[r].1,
+                        slot,
+                        info[next].1,
+                        slot,
+                        info[next].2,
+                        prev,
+                        hi.saturating_sub(lo),
+                        flag,
+                    );
+                    worked = true;
+                }
+                let (send_h, _, _, ctl_h) = info[r];
+                let base = CTL_RING + (done[r] as usize % RING_CAP) * WORK_WORDS;
+                let ctl = ctl_h as *const AtomicU64;
+                let tag = unsafe { (*ctl.add(base + WORK_WORDS - 1)).load(Ordering::Acquire) };
+                if tag != done[r] + 1 {
+                    continue;
+                }
+                worked = true;
+                done[r] += 1;
+                let w = |i: usize| unsafe { (*ctl.add(base + i)).load(Ordering::Relaxed) };
+                let (op, seq, piece, slice, lo, hi) = (
+                    w(0),
+                    w(1),
+                    w(2),
+                    w(3) as usize,
+                    w(4) as usize,
+                    w(5) as usize,
+                );
+                let par = (seq & 1) as usize;
+                let len = hi.saturating_sub(lo);
+                let flag = seq * FLAG_STRIDE + piece + 1;
+                let pair = r ^ 1;
+                let cross = if r.is_multiple_of(2) { prev } else { next };
+                let opp = (r + 2) % 4;
+                if op == MODE_RS_RING_HOP1 {
+                    let src = par * ArxLink::SEND_BYTES + opp * slice + lo;
+                    let dst = (par * 4 + pair) * ArxLink::SLOT_BYTES + lo;
+                    copy_flag(
+                        send_h,
+                        src,
+                        info[pair].1,
+                        dst,
+                        info[pair].2,
+                        pair,
+                        len,
+                        flag,
+                    );
+                } else if op == MODE_RS_RING_HOP2 {
+                    let dst = (par * 4 + r) * ArxLink::SLOT_BYTES + lo;
+                    let c_src = par * ArxLink::SEND_BYTES + cross * slice + lo;
+                    let p_src = par * ArxLink::SEND_BYTES + pair * slice + lo;
+                    copy_flag(
+                        send_h,
+                        c_src,
+                        info[cross].1,
+                        dst,
+                        info[cross].2,
+                        r,
+                        len,
+                        flag,
+                    );
+                    copy_flag(send_h, p_src, info[pair].1, dst, info[pair].2, r, len, flag);
+                } else {
+                    let src = par * ArxLink::SEND_BYTES + lo;
+                    let dst = (par * 4 + r) * ArxLink::SLOT_BYTES + lo;
+                    for peer in [prev, next] {
+                        copy_flag(send_h, src, info[peer].1, dst, info[peer].2, r, len, flag);
+                    }
+                    relay[r].push_back((seq, piece, lo, hi));
+                }
+            }
+            if !worked {
+                std::hint::spin_loop();
+            }
+        }
+    })
+}
+
+#[test]
+fn arx_ring4_parity() {
+    let Ok(ctx) = cached_context::<Context>() else {
+        return;
+    };
+    let (kernel_src, self_copy, wire) = arx::source();
+    let options = tessera_device::Options::plain(tessera_device::Backend::Cuda);
+    let flat = tessera_device::flatten(
+        "arx.cu",
+        kernel_src,
+        &|name| match name {
+            "self_copy.cuh" => Some(self_copy.to_string()),
+            "arx_wire.cuh" => Some(wire.to_string()),
+            _ => None,
+        },
+        &options,
+    )
+    .unwrap()
+    .text;
+    let text = format!("#define ARX_RING_RS 1\n{flat}");
+    let k_rs_bf = ctx.compile(&text, "tessera_arx_rs_bf16io_bf16").unwrap();
+    let k_rs_fp8 = ctx.compile(&text, "tessera_arx_rs_bf16io_fp8").unwrap();
+    let k_two_bf = ctx.compile(&text, "tessera_arx_two_bf16io_bf16").unwrap();
+
+    let arenas = std::array::from_fn(|_| RankArena::new(ctx, 4));
+    ctx.finish().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let info = std::array::from_fn(|r| {
+        (
+            arenas[r].send_h,
+            arenas[r].recv_h,
+            arenas[r].flag_h,
+            arenas[r].ctl_h,
+        )
+    });
+    let proxy = spawn_ring4_loopback(&info, stop.clone());
+    let guard = RingGuard {
+        ctx,
+        arenas,
+        stop,
+        proxy: Some(proxy),
+    };
+    let timeout = (10.0 * ctx.ticks()) as u64;
+
+    let run_ring4 = |kernel: &_,
+                     in_b: &[DeviceBuffer<Context>; 4],
+                     out_b: &[DeviceBuffer<Context>; 4],
+                     len: u32,
+                     max_part: Option<u32>,
+                     grid: u32| {
+        ctx.finish().unwrap();
+        for r in 0..4 {
+            ctx.set_lane(1 + r as u8);
+            let mut args = KernelArgs::new();
+            args.u64(guard.arenas[r].send_d)
+                .u64(guard.arenas[r].recv_d)
+                .u64(guard.arenas[r].flag_d)
+                .u64(guard.arenas[r].ctl_d)
+                .device_ptr(guard.arenas[r].state.device_ptr())
+                .device_ptr(guard.arenas[r].blocks.device_ptr())
+                .u64(in_b[r].device_ptr())
+                .u64(out_b[r].device_ptr())
+                .u32(len);
+            if let Some(mp) = max_part {
+                args.u32(mp);
+            }
+            args.u32(r as u32).u32(4).u32(1).u64(timeout);
+            ctx.launch(kernel, (grid, 1, 1), (256, 1, 1), 0, &mut args)
+                .unwrap();
+        }
+        ctx.set_lane(0);
+        ctx.synchronize().unwrap();
+    };
+
+    // 4-rank ring reduce_scatter (multi-chunk BF16 and multi-piece FP8).
+    for (label, kernel, part, max_part, grid, step, tol) in [
+        (
+            "rs_bf16", &k_rs_bf, 256usize, 128u32, 2u32, 1usize, 0.0625f32,
+        ),
+        ("rs_fp8", &k_rs_fp8, 262_144, 262_144, 4, 257, 0.25),
+    ] {
+        let total = part * 4;
+        let vals: [Vec<u16>; 4] = std::array::from_fn(|r| {
+            (0..total)
+                .map(|i| f32_to_bf16(((r + 1) as f32) * 0.25 + ((i % 13) as f32 - 6.0) * 0.125))
+                .collect()
+        });
+        let in_b: [_; 4] = std::array::from_fn(|r| upload_bf16(ctx, &vals[r]));
+        let out_b: [_; 4] = std::array::from_fn(|_| DeviceBuffer::alloc(ctx, part * 2).unwrap());
+        run_ring4(kernel, &in_b, &out_b, part as u32, Some(max_part), grid);
+        for (r, ob) in out_b.iter().enumerate() {
+            let got = download_bf16(ob, part);
+            for i in (0..part).step_by(step) {
+                let idx = r * part + i;
+                let want: f32 = (0..4).map(|k| bf16_to_f32(vals[k][idx])).sum();
+                let diff = (bf16_to_f32(got[i]) - want).abs();
+                assert!(
+                    diff <= tol,
+                    "ring {label} r={r} i={i} got={} want={want}",
+                    bf16_to_f32(got[i])
+                );
+            }
+        }
+    }
+
+    // 4-rank ring two-shot BF16 all_reduce.
+    let n = 4096usize;
+    let vals: [Vec<u16>; 4] = std::array::from_fn(|r| {
+        (0..n)
+            .map(|i| f32_to_bf16(((r + 1) as f32) * 0.5 + (i % 11) as f32 * 0.125))
+            .collect()
+    });
+    let in_b: [_; 4] = std::array::from_fn(|r| upload_bf16(ctx, &vals[r]));
+    let out_b: [_; 4] = std::array::from_fn(|_| DeviceBuffer::alloc(ctx, n * 2).unwrap());
+    run_ring4(&k_two_bf, &in_b, &out_b, n as u32, None, 2);
+    for (r, ob) in out_b.iter().enumerate() {
+        let got = download_bf16(ob, n);
+        for (i, &g) in got.iter().enumerate() {
+            let want: f32 = (0..4).map(|k| bf16_to_f32(vals[k][i])).sum();
+            let diff = (bf16_to_f32(g) - want).abs();
+            assert!(
+                diff <= 0.0625,
+                "ring two_bf16 r={r} i={i} got={} want={want}",
+                bf16_to_f32(g)
+            );
+        }
+    }
 }

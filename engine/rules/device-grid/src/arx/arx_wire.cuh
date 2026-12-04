@@ -615,4 +615,309 @@ TESSERA_FN float block_sum_f32(float v, float* red) {
     return sum;
 }
 
+
+// Packs one slice piece into the wire send buffer.
+template <Wire W, bool LOCAL_BF16 = false>
+TESSERA_FN void pack_slice_piece(const typename Local<LOCAL_BF16>::type* src_r, u8* send_r,
+                                 u64 lo, u64 hi, u64 p_lo, u64 p_hi, u32 tid, u32 stride) {
+    if constexpr (W == Wire::Fp8) {
+        u32 b_lo = u32(p_lo << 6), b_hi = u32(p_hi << 6);
+        for (u32 j = b_lo + tid; j < b_hi; j += stride) {
+            float4 v0, v1, v2, v3;
+            load_local16<LOCAL_BF16>(src_r, j, true, v0, v1, v2, v3);
+            store_fp8_blk(send_r, j, pack_fp8_16(v0, v1, v2, v3));
+        }
+    } else {
+        u32 v_lo = u32(lo >> 4), v_hi = u32(hi >> 4);
+        if constexpr (W == Wire::Bf16) {
+            for (u32 j = v_lo + tid; j < v_hi; j += stride) {
+                if constexpr (LOCAL_BF16) {
+                    *reinterpret_cast<uint4*>(send_r + u64(j) * 16ull) =
+                        reinterpret_cast<const uint4*>(src_r)[j];
+                } else {
+                    float4 a = reinterpret_cast<const float4*>(src_r)[u64(j) * 2ull];
+                    float4 b = reinterpret_cast<const float4*>(src_r)[u64(j) * 2ull + 1ull];
+                    *reinterpret_cast<uint4*>(send_r + u64(j) * 16ull) = pack_bf16x8(a, b);
+                }
+            }
+        } else {
+            for (u32 j = v_lo + tid; j < v_hi; j += stride) {
+                if constexpr (LOCAL_BF16) {
+                    *reinterpret_cast<float4*>(send_r + u64(j) * 16ull) =
+                        unpack_bf16x4(reinterpret_cast<const uint2*>(src_r)[j]);
+                } else {
+                    *reinterpret_cast<float4*>(send_r + u64(j) * 16ull) =
+                        reinterpret_cast<const float4*>(src_r)[j];
+                }
+            }
+        }
+    }
+}
+
+// Reduces cross slice with hop-1 input into send_cross.
+template <Wire W, bool LOCAL_BF16 = false>
+TESSERA_FN void reduce_pack_pair(const typename Local<LOCAL_BF16>::type* src_cross,
+                                 const u8* recv_me, u8* send_cross, u64 lo, u64 hi, u64 p_lo,
+                                 u64 p_hi, u32 tid, u32 stride) {
+    if constexpr (W == Wire::Fp8) {
+        u32 b_lo = u32(p_lo << 6), b_hi = u32(p_hi << 6);
+        for (u32 j = b_lo + tid; j < b_hi; j += stride) {
+            float4 a0, a1, a2, a3, v0, v1, v2, v3;
+            load_local16<LOCAL_BF16>(src_cross, j, true, a0, a1, a2, a3);
+            prim::unpack_fp8_blk(load_fp8_blk(recv_me, j, false), v0, v1, v2, v3);
+            store_fp8_blk(send_cross, j,
+                          pack_fp8_16(prim::add4(a0, v0), prim::add4(a1, v1), prim::add4(a2, v2),
+                                      prim::add4(a3, v3)));
+        }
+    } else {
+        u32 v_lo = u32(lo >> 4), v_hi = u32(hi >> 4);
+        if constexpr (W == Wire::Bf16) {
+            for (u32 j = v_lo + tid; j < v_hi; j += stride) {
+                float4 a, b;
+                if constexpr (LOCAL_BF16) {
+                    unpack_bf16x8(reinterpret_cast<const uint4*>(src_cross)[j], a, b);
+                } else {
+                    a = reinterpret_cast<const float4*>(src_cross)[u64(j) * 2ull];
+                    b = reinterpret_cast<const float4*>(src_cross)[u64(j) * 2ull + 1ull];
+                }
+                float acc[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+                add_bf16x8(acc, load_cv4(recv_me + u64(j) * 16ull));
+                *reinterpret_cast<uint4*>(send_cross + u64(j) * 16ull) = pack_bf16x8(
+                    make_float4(acc[0], acc[1], acc[2], acc[3]),
+                    make_float4(acc[4], acc[5], acc[6], acc[7]));
+            }
+        } else {
+            const float* rp = reinterpret_cast<const float*>(recv_me);
+            for (u32 j = v_lo + tid; j < v_hi; j += stride) {
+                float4 a;
+                if constexpr (LOCAL_BF16) {
+                    a = unpack_bf16x4(reinterpret_cast<const uint2*>(src_cross)[j]);
+                } else {
+                    a = reinterpret_cast<const float4*>(src_cross)[j];
+                }
+                float4 v = prim::load_fresh4(rp + u64(j) * 4ull);
+                *reinterpret_cast<float4*>(send_cross + u64(j) * 16ull) = prim::add4(a, v);
+            }
+        }
+    }
+}
+
+// Reduces own, pair, and cross slices to output.
+template <Wire W, bool GATHER, bool LOCAL_BF16 = false>
+TESSERA_FN void reduce_ring3_store(const u8* own_rs,
+                                   const typename Local<LOCAL_BF16>::type* own_ptr,
+                                   const u8* recv_pair, const u8* recv_cross, u8* send1,
+                                   typename Local<LOCAL_BF16>::type* dst,
+                                   typename Local<LOCAL_BF16>::type* dst_me, u64 lo, u64 hi,
+                                   u64 p_lo, u64 p_hi, u32 tid, u32 stride, bool direct_self,
+                                   bool direct_dst) {
+    if constexpr (W == Wire::Fp8) {
+        u32 b_lo = u32(p_lo << 6), b_hi = u32(p_hi << 6);
+        for (u32 j = b_lo + tid; j < b_hi; j += stride) {
+            float4 a0, a1, a2, a3, v0, v1, v2, v3;
+            if (direct_self) {
+                load_local16<LOCAL_BF16>(own_ptr, j, true, a0, a1, a2, a3);
+            } else {
+                prim::unpack_fp8_blk(load_fp8_blk(own_rs, j, true), a0, a1, a2, a3);
+            }
+            prim::Fp8Blk bp = load_fp8_blk(recv_pair, j, false);
+            prim::Fp8Blk bc = load_fp8_blk(recv_cross, j, false);
+            prim::unpack_fp8_blk(bp, v0, v1, v2, v3);
+            a0 = prim::add4(a0, v0); a1 = prim::add4(a1, v1);
+            a2 = prim::add4(a2, v2); a3 = prim::add4(a3, v3);
+            prim::unpack_fp8_blk(bc, v0, v1, v2, v3);
+            a0 = prim::add4(a0, v0); a1 = prim::add4(a1, v1);
+            a2 = prim::add4(a2, v2); a3 = prim::add4(a3, v3);
+            if constexpr (GATHER) {
+                prim::Fp8Blk blk = pack_fp8_16(a0, a1, a2, a3);
+                store_fp8_blk(send1, j, blk);
+                if (direct_dst) {
+                    prim::unpack_fp8_blk(blk, a0, a1, a2, a3);
+                    store_local16<LOCAL_BF16>(dst_me, j, true, a0, a1, a2, a3);
+                }
+            } else {
+                store_local16<LOCAL_BF16>(dst, j, true, a0, a1, a2, a3);
+            }
+        }
+    } else {
+        u32 v_lo = u32(lo >> 4), v_hi = u32(hi >> 4);
+        if constexpr (W == Wire::Bf16) {
+            for (u32 j = v_lo + tid; j < v_hi; j += stride) {
+                float4 a, b;
+                if (direct_self) {
+                    if constexpr (LOCAL_BF16) {
+                        unpack_bf16x8(reinterpret_cast<const uint4*>(own_ptr)[j], a, b);
+                    } else {
+                        a = reinterpret_cast<const float4*>(own_ptr)[u64(j) * 2ull];
+                        b = reinterpret_cast<const float4*>(own_ptr)[u64(j) * 2ull + 1ull];
+                    }
+                } else {
+                    unpack_bf16x8(reinterpret_cast<const uint4*>(own_rs)[j], a, b);
+                }
+                float acc[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+                uint4 pkp = load_cv4(recv_pair + u64(j) * 16ull);
+                uint4 pkc = load_cv4(recv_cross + u64(j) * 16ull);
+                add_bf16x8(acc, pkp);
+                add_bf16x8(acc, pkc);
+                float4 lo4 = make_float4(acc[0], acc[1], acc[2], acc[3]);
+                float4 hi4 = make_float4(acc[4], acc[5], acc[6], acc[7]);
+                if constexpr (GATHER) {
+                    uint4 pk = pack_bf16x8(lo4, hi4);
+                    *reinterpret_cast<uint4*>(send1 + u64(j) * 16ull) = pk;
+                    if (direct_dst) {
+                        if constexpr (LOCAL_BF16) {
+                            reinterpret_cast<uint4*>(dst_me)[j] = pk;
+                        } else {
+                            unpack_bf16x8(pk, lo4, hi4);
+                            reinterpret_cast<float4*>(dst_me)[u64(j) * 2ull] = lo4;
+                            reinterpret_cast<float4*>(dst_me)[u64(j) * 2ull + 1ull] = hi4;
+                        }
+                    }
+                } else if constexpr (LOCAL_BF16) {
+                    reinterpret_cast<uint4*>(dst)[j] = pack_bf16x8(lo4, hi4);
+                } else {
+                    reinterpret_cast<float4*>(dst)[u64(j) * 2ull] = lo4;
+                    reinterpret_cast<float4*>(dst)[u64(j) * 2ull + 1ull] = hi4;
+                }
+            }
+        } else {
+            const float* rp = reinterpret_cast<const float*>(recv_pair);
+            const float* rc = reinterpret_cast<const float*>(recv_cross);
+            for (u32 j = v_lo + tid; j < v_hi; j += stride) {
+                float4 acc;
+                if (direct_self) {
+                    if constexpr (LOCAL_BF16) {
+                        acc = unpack_bf16x4(reinterpret_cast<const uint2*>(own_ptr)[j]);
+                    } else {
+                        acc = reinterpret_cast<const float4*>(own_ptr)[j];
+                    }
+                } else {
+                    acc = reinterpret_cast<const float4*>(own_rs)[j];
+                }
+                float4 vp = prim::load_fresh4(rp + u64(j) * 4ull);
+                float4 vc = prim::load_fresh4(rc + u64(j) * 4ull);
+                acc = prim::add4(prim::add4(acc, vp), vc);
+                if constexpr (GATHER) {
+                    *reinterpret_cast<float4*>(send1 + u64(j) * 16ull) = acc;
+                    if (direct_dst) {
+                        if constexpr (LOCAL_BF16) {
+                            reinterpret_cast<uint2*>(dst_me)[j] = pack_bf16x4(acc);
+                        } else {
+                            reinterpret_cast<float4*>(dst_me)[j] = acc;
+                        }
+                    }
+                } else if constexpr (LOCAL_BF16) {
+                    reinterpret_cast<uint2*>(dst)[j] = pack_bf16x4(acc);
+                } else {
+                    reinterpret_cast<float4*>(dst)[j] = acc;
+                }
+            }
+        }
+    }
+}
+
+
+// Unpacks one rank's wire buffer into a contiguous destination.
+template <Wire W, bool LOCAL_BF16 = false>
+TESSERA_FN void unpack_one_rank(const u8* rp, typename Local<LOCAL_BF16>::type* dst_r, u32 n,
+                                bool is_me, bool aligned) {
+    u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+    u32 stride = gridDim.x * blockDim.x;
+    if constexpr (W == Wire::Fp8) {
+        u32 n_chunks = n >> 10;
+        u32 n_blks = n_chunks << 6;
+        for (u32 j = tid; j < n_blks; j += stride) {
+            float4 v0, v1, v2, v3;
+            prim::unpack_fp8_blk(load_fp8_blk(rp, j, is_me), v0, v1, v2, v3);
+            store_local16<LOCAL_BF16>(dst_r, j, aligned, v0, v1, v2, v3);
+        }
+        u32 base = n_chunks << 10;
+        const float* tail = reinterpret_cast<const float*>(rp + u64(n_chunks) * FP8_CHUNK_BYTES);
+        for (u32 i = tid; i < n - base; i += stride) {
+            float v = is_me ? tail[i] : prim::load_fresh(tail + i);
+            if constexpr (LOCAL_BF16) {
+                dst_r[base + i] = prim::to_bf16(v);
+            } else {
+                dst_r[base + i] = v;
+            }
+        }
+    } else if constexpr (W == Wire::Bf16) {
+        u32 v8 = aligned ? (n >> 3) : 0u;
+        for (u32 j = tid; j < v8; j += stride) {
+            uint4 pk = is_me ? reinterpret_cast<const uint4*>(rp)[j]
+                             : load_cv4(rp + u64(j) * 16ull);
+            if constexpr (LOCAL_BF16) {
+                reinterpret_cast<uint4*>(dst_r)[j] = pk;
+            } else {
+                float4 a, b;
+                unpack_bf16x8(pk, a, b);
+                reinterpret_cast<float4*>(dst_r)[u64(j) * 2ull] = a;
+                reinterpret_cast<float4*>(dst_r)[u64(j) * 2ull + 1ull] = b;
+            }
+        }
+        const u16* hp = reinterpret_cast<const u16*>(rp);
+        for (u32 i = (v8 << 3) + tid; i < n; i += stride) {
+            u16 h = is_me ? hp[i] : prim::load_fresh(hp + i);
+            if constexpr (LOCAL_BF16) {
+                dst_r[i] = h;
+            } else {
+                dst_r[i] = prim::from_bits(u32(h) << 16);
+            }
+        }
+    } else {
+        const float* sp = reinterpret_cast<const float*>(rp);
+        u32 v4 = aligned ? (n >> 2) : 0u;
+        for (u32 j = tid; j < v4; j += stride) {
+            float4 v = is_me ? reinterpret_cast<const float4*>(sp)[j]
+                             : prim::load_fresh4(sp + u64(j) * 4ull);
+            if constexpr (LOCAL_BF16) {
+                reinterpret_cast<uint2*>(dst_r)[j] = pack_bf16x4(v);
+            } else {
+                reinterpret_cast<float4*>(dst_r)[j] = v;
+            }
+        }
+        for (u32 i = (v4 << 2) + tid; i < n; i += stride) {
+            float v = is_me ? sp[i] : prim::load_fresh(sp + i);
+            if constexpr (LOCAL_BF16) {
+                dst_r[i] = prim::to_bf16(v);
+            } else {
+                dst_r[i] = v;
+            }
+        }
+    }
+}
+
+
+constexpr u32 PIECES = 16;
+
+TESSERA_FN void piece_bounds(u64 slice, u32 p, u64& lo, u64& hi) {
+    u64 step = ((slice / PIECES) + 15ull) & ~15ull;
+    lo = min(slice, step * u64(p));
+    hi = p == PIECES - 1u ? slice : min(slice, step * u64(p + 1u));
+}
+
+TESSERA_FN void piece_bounds_fp8(u64 slice_pkts, u32 p, u64& p_lo, u64& p_hi) {
+    u64 step = (slice_pkts + u64(PIECES) - 1ull) / u64(PIECES);
+    p_lo = min(slice_pkts, step * u64(p));
+    p_hi = p == PIECES - 1u ? slice_pkts : min(slice_pkts, step * u64(p + 1u));
+}
+
+template <Wire W>
+TESSERA_FN void piece_span(u64 slice, u64 slice_chunks, u32 p, bool single_piece, u64& lo, u64& hi,
+                           u64& p_lo, u64& p_hi) {
+    if constexpr (W == Wire::Fp8) {
+        p_lo = 0ull;
+        p_hi = slice_chunks;
+        if (!single_piece) piece_bounds_fp8(slice_chunks, p, p_lo, p_hi);
+        lo = p_lo * FP8_CHUNK_BYTES;
+        hi = p_hi * FP8_CHUNK_BYTES;
+    } else {
+        p_lo = 0ull;
+        p_hi = 0ull;
+        lo = 0ull;
+        hi = slice;
+        if (!single_piece) piece_bounds(slice, p, lo, hi);
+    }
+}
+
 }  // namespace arx
