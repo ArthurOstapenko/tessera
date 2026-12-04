@@ -1,7 +1,7 @@
 //! Split-K decode: many groups per list, then a merge.
 
 use super::*;
-use tessera_lower::form::F32_FORM;
+use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Backend, GUESS, Load, Ops};
 
 /// The split is tuned for Metal's many small cores.
@@ -256,9 +256,15 @@ fn check(s: &Sizes, lanes: usize, max_rows: usize, min_keys: usize) -> Result<()
     if s.keys.most() < min_keys {
         return Err(format!("{} keys are under {min_keys}", s.keys.most()));
     }
-    let forms = [s.q_form, s.k_form, s.v_form, s.out_form];
-    if forms.iter().any(|f| f.name() != F32_FORM.name()) {
-        return Err("needs f32 queries, keys, values and output".into());
+    if [s.q_form, s.out_form]
+        .iter()
+        .any(|f| f.name() != F32_FORM.name())
+    {
+        return Err("needs f32 queries and output".into());
+    }
+    let kv = [F32_FORM, BF16_FORM].map(|f| f.name());
+    if s.k_form.name() != s.v_form.name() || !kv.contains(&s.k_form.name()) {
+        return Err("needs f32 or bf16 keys and values".into());
     }
     s.check_fused(lanes)
 }
