@@ -2,7 +2,7 @@
 
 Tessera is an incredibly fast engine that runs every kind of AI model on every kind of hardware.
 
-Generate text, images, embeddings, video (* soon), read documents, transcript audio, and much more.
+Generate text, images, embeddings, video (* soon), read documents, transcribe audio, and much more.
 
 Join us on discord to learn more: https://discord.gg/8EAvYPV2rE
 
