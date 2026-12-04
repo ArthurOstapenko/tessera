@@ -8,7 +8,11 @@ use tessera_lower::{Slot, Wants};
 /// Whether `entry`'s token output is its logits' top 1.
 pub(crate) fn top_of_logits(graph: &Graph, entry: usize) -> bool {
     let outputs = &graph.entries[entry].outputs;
-    let of = |role| outputs.iter().find(|o| o.role == role).map(|o| o.node);
+    // One output per role, so the plan wants just these.
+    let of = |role| {
+        let all: Vec<_> = outputs.iter().filter(|o| o.role == role).collect();
+        (all.len() == 1).then(|| all[0].node)
+    };
     let (Some(mut at), Some(logits)) = (of(Role::Tokens), of(Role::Logits)) else {
         return false;
     };

@@ -3,6 +3,7 @@ use crate::{Allowed, Steps, pick::top_of_logits};
 use tessera_graph::Role;
 use tessera_lower::Recipe;
 use tessera_models::decoder::{Config, stepper};
+use tessera_models::inkling2::{self, Plain};
 use tessera_models::shared::Swiglu;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
@@ -11,6 +12,15 @@ use tessera_trace::Norm;
 fn device_needs_argmax() {
     let mut g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
     assert!(top_of_logits(&g, 0));
+    let ink = inkling2::stepper::<Plain>(&inkling2::Config::small());
+    assert!(top_of_logits(&ink, 0));
+    // Two token outputs, or two logits outputs.
+    for at in [0, 1] {
+        let mut two = g.clone();
+        let extra = g.entries[0].outputs[at].clone();
+        two.entries[0].outputs.push(extra);
+        assert!(!top_of_logits(&two, 0));
+    }
     // Token ids that are not the logits' argmax.
     g.entries[0].outputs[0].node = g.entries[0].outputs[1].node;
     assert!(!top_of_logits(&g, 0));
