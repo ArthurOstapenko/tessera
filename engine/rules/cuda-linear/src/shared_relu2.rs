@@ -89,23 +89,23 @@ fn sr2_entry(k: &SharedRelu2) -> &'static str {
         ["dtr_sr2_dn_mul1_t2", "dtr_sr2_dn_mul1_t2s"],
         ["dtr_sr2_dn_mul1_t4", "dtr_sr2_dn_mul1_t4s"],
     ];
-    const PRE: [&str; 9] = [
-        "dtr_sr2_pre_mul1_t4r",
-        "dtr_sr2_pre_mul1_t4u",
-        "dtr_sr2_pre_mul1_t4",
-        "dtr_sr2_pre_mul1_t8r",
-        "dtr_sr2_pre_mul1_t8u",
-        "dtr_sr2_pre_mul1_t8",
-        "dtr_sr2_pre_mul1_t16r",
-        "dtr_sr2_pre_mul1_t16u",
-        "dtr_sr2_pre_mul1_t16",
+    const PRE: [[&str; 2]; 9] = [
+        ["dtr_sr2_pre_mul1_t4r", "dtr_sr2_pre_mul1_t4rs"],
+        ["dtr_sr2_pre_mul1_t4u", "dtr_sr2_pre_mul1_t4us"],
+        ["dtr_sr2_pre_mul1_t4", "dtr_sr2_pre_mul1_t4s"],
+        ["dtr_sr2_pre_mul1_t8r", "dtr_sr2_pre_mul1_t8rs"],
+        ["dtr_sr2_pre_mul1_t8u", "dtr_sr2_pre_mul1_t8us"],
+        ["dtr_sr2_pre_mul1_t8", "dtr_sr2_pre_mul1_t8s"],
+        ["dtr_sr2_pre_mul1_t16r", "dtr_sr2_pre_mul1_t16rs"],
+        ["dtr_sr2_pre_mul1_t16u", "dtr_sr2_pre_mul1_t16us"],
+        ["dtr_sr2_pre_mul1_t16", "dtr_sr2_pre_mul1_t16s"],
     ];
     let (ks, tile, _) = k.2;
     if k.0 <= DEC_DN_PREROT {
         let ti = usize::from(tile >= 16) + usize::from(tile >= 32);
         return DEC[k.0 as usize * 3 + ti][usize::from(ks > 1)];
     }
-    PRE[(tile / 64).min(2) * 3 + (k.0 - PRE_UP_ROT).min(2) as usize]
+    PRE[(tile / 64).min(2) * 3 + (k.0 - PRE_UP_ROT).min(2) as usize][usize::from(ks > 1)]
 }
 
 fn sr2_needs(k: &SharedRelu2) -> Needs {
@@ -220,7 +220,11 @@ fn sr2_launches(k: &SharedRelu2, step: &Step) -> Vec<Launch> {
         a
     } else {
         let sd = if k.0 == PRE_UP_ROT { r(3) } else { r(0) };
-        vec![r(0), r(1), r(2), sd, out(), am, an, ak]
+        let mut a = vec![r(0), r(1), r(2), sd, out(), am, an, ak];
+        if ks > 1 {
+            a.extend([Arg::count(ks), step.out_at(1), step.out_at(2)]);
+        }
+        a
     };
     vec![Launch { args, shape }]
 }
@@ -291,6 +295,17 @@ fn plan_decode(
     Ok(vec![up_d, dn_d])
 }
 
+fn sr2_pre_ks(m: usize, n: usize, k: usize, tile: usize, blk: Option<u32>, tree: &Tree) -> usize {
+    let (ibs, base) = (k / BLOCK, (n / BLOCK) * m.div_ceil(tile));
+    let pinned = pre_sk_splits(&tree.knobs).is_some()
+        || DtrTune::of(&tree.knobs, RULE).splits().is_some()
+        || blk.is_some();
+    if pinned || !tree.chip.starts_with("sm_121") || ibs < 8 || base == 0 || base >= 48 {
+        return 1;
+    }
+    (48 / base).clamp(1, (ibs / 2).min(8))
+}
+
 fn plan_prefill(
     tree: &Tree,
     up: &Dense,
@@ -321,13 +336,15 @@ fn plan_prefill(
     };
     let ur = [Read::Draft(0), Read::Node(up.w), Read::Node(sv_u)];
     let reads = ur.into_iter().chain(dn_turn.map(|t| Read::Node(t[0])));
-    let cfg = (1, tile, pre_blk(tune, tile));
+    let ublk = pre_blk(tune, tile);
+    let cfg = (sr2_pre_ks(up.m, up.n, up.k, tile, ublk, tree), tile, ublk);
     out.push(sr2_draft(up, kind, cfg, rf, reads, len));
     if let (Some(dn), Some([_, sv_d])) = (down, dn_turn) {
         let dt = resolve_tile(tree, RULE, dn.m, dn.n, false)?;
         let df = if dn.y_bf16 { F_Y } else { 0 };
         let dr = [Read::Draft(1), Read::Node(dn.w), Read::Node(sv_d)];
-        let dcfg = (1, dt, pre_blk(tune, dt));
+        let dblk = pre_blk(tune, dt);
+        let dcfg = (sr2_pre_ks(dn.m, dn.n, dn.k, dt, dblk, tree), dt, dblk);
         out.push(sr2_draft(dn, PRE_DN, dcfg, df, dr, dn.m * dn.n));
     }
     Ok(out)

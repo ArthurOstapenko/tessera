@@ -208,6 +208,69 @@ fn check_defs_and_needs() {
         assert_eq!(ks[0].launches()[0].args[9], tessera_lower::Arg::count(15));
         assert_eq!(ks[1].launches()[0].args[9], tessera_lower::Arg::count(4));
     }
+    for (m, tag, uks) in [
+        (24u64, "t4rs", 3usize),
+        (32, "t4rs", 3),
+        (48, "t8rs", 3),
+        (64, "t8rs", 3),
+        (128, "t16rs", 3),
+        (256, "t16r", 1),
+    ] {
+        let p = lower(&g_gb10, 0, &[(Rows, m)], &d121).unwrap();
+        let ks: Vec<_> = p
+            .steps
+            .iter()
+            .filter(|s| s.rule == "trellis_shared_relu2")
+            .collect();
+        let Source::Fixed { entry, .. } = ks[1].kernel.source() else {
+            panic!("fixed");
+        };
+        let l = &ks[1].launches()[0];
+        assert_eq!(
+            (ks.len(), entry, l.args.len()),
+            (
+                3,
+                format!("dtr_sr2_pre_mul1_{tag}").as_str(),
+                if uks > 1 { 11 } else { 8 }
+            )
+        );
+        if uks > 1 {
+            assert_eq!(l.args[8], tessera_lower::Arg::count(uks), "m={m}");
+        }
+        assert_eq!(ks[2].launches()[0].args.len(), 8, "dn m={m}");
+    }
+    let (g_up, d121_f) = (
+        r2_graph(8192, 2048, false),
+        d121.clone().favoring("trellis_shared_relu2"),
+    );
+    for (knob, val, m, tag) in [
+        ("trellis_pre_sk:splits", 1u64, 32u64, "t4"),
+        ("trellis_turned:splits", 1, 32, "t4"),
+        ("trellis_turned:min_blocks", 6, 32, "t4"),
+        ("trellis_turned:t8_min_blocks", 4, 64, "t8"),
+        ("trellis_turned:t16_min_blocks", 3, 128, "t16"),
+    ] {
+        for dn in [true, false] {
+            let mut d = if dn { d121.clone() } else { d121_f.clone() };
+            d.knobs.set(knob, val).unwrap();
+            let p = lower(if dn { &g_gb10 } else { &g_up }, 0, &[(Rows, m)], &d).unwrap();
+            let s = p
+                .steps
+                .iter()
+                .filter(|s| s.rule == "trellis_shared_relu2")
+                .nth(1)
+                .unwrap();
+            let Source::Fixed { entry, .. } = s.kernel.source() else {
+                panic!("fixed");
+            };
+            let want = format!("dtr_sr2_pre_mul1_{tag}{}", if dn { "r" } else { "u" });
+            assert_eq!(
+                (entry, s.launches()[0].args.len()),
+                (want.as_str(), 8),
+                "{knob} {dn}"
+            );
+        }
+    }
     // Exact compute declines trellis_shared_relu2 across decode & prefill.
     let d121_ex = Device::default()
         .on(sm121.clone())
@@ -234,7 +297,10 @@ fn check_defs_and_needs() {
         (&g2, 256),
     ] {
         for (e, _src, smem, nmx) in sr2_steps(g, m, &d121) {
-            let (pre, rot) = (e.starts_with("dtr_sr2_pre_"), e.ends_with('r'));
+            let (pre, rot) = (
+                e.starts_with("dtr_sr2_pre_"),
+                e.ends_with('r') || e.ends_with("rs"),
+            );
             let pre_s = match (e.contains("_t4"), e.contains("_t16"), rot) {
                 (true, _, true) => 21_248,
                 (true, _, false) => 16_896,
@@ -261,9 +327,16 @@ fn check_defs_and_needs() {
     }
 }
 
-fn parity_plans(gpu: &Platform, dn: bool, m: u64, bf: bool) -> (Graph, Plan, Plan) {
+fn parity_plans_shape(
+    gpu: &Platform,
+    k: u64,
+    h: u64,
+    dn: bool,
+    m: u64,
+    bf: bool,
+) -> (Graph, Plan, Plan) {
     let mul1 = named("trellis_k4_mul1_rot").unwrap();
-    let (base, mut pins) = (r2_graph(512, 256, dn), Pins::all(mul1));
+    let (base, mut pins) = (r2_graph(k, h, dn), Pins::all(mul1));
     let g = opt_bf(base.clone(), bf);
     if bf {
         pins = pins.activations(BF16_FORM).site(Site::Matmul, BF16_FORM);
@@ -276,7 +349,7 @@ fn parity_plans(gpu: &Platform, dn: bool, m: u64, bf: bool) -> (Graph, Plan, Pla
     let fav = dev.clone().favoring("trellis_shared_relu2");
     let plan = lower(&g, 0, &[(Rows, m)], &fav).unwrap();
     assert!(plan.steps.iter().any(|s| s.rule == "trellis_shared_relu2"));
-    if m >= 32 {
+    if m >= 17 {
         let pre_steps: Vec<_> = plan
             .steps
             .iter()
@@ -310,7 +383,7 @@ fn parity_plans(gpu: &Platform, dn: bool, m: u64, bf: bool) -> (Graph, Plan, Pla
         }
     };
     assert!(uplan.steps.iter().all(|s| s.rule != "trellis_shared_relu2"));
-    if m >= 32 {
+    if m >= 17 {
         assert!(
             uplan
                 .steps
@@ -337,6 +410,10 @@ fn parity_plans(gpu: &Platform, dn: bool, m: u64, bf: bool) -> (Graph, Plan, Pla
         );
     }
     (base, plan, uplan)
+}
+
+fn parity_plans(gpu: &Platform, dn: bool, m: u64, bf: bool) -> (Graph, Plan, Plan) {
+    parity_plans_shape(gpu, 512, 256, dn, m, bf)
 }
 
 fn make_mul1(k: usize, n: usize, side: u32, rng: &mut Noise) -> (Vec<u8>, Tensor) {
@@ -370,24 +447,24 @@ fn has_mx8(gpu: &Platform) -> bool {
     gpu.mxfp8_tile().is_some()
 }
 
-fn check_cuda_parity(dn: bool, cases: &[(u64, bool)]) {
+fn check_cuda_parity_shape(k: usize, h: usize, dn: bool, cases: &[(u64, bool)]) {
     let Some((set, gpu)) = cuda_runner() else {
         return;
     };
     let (mul1, mut rng) = (named("trellis_k4_mul1_rot").unwrap(), Noise(0x5A2E_1024));
     for &(m, bf) in cases {
-        if m >= 32 && !has_mx8(&gpu) {
+        if m >= 17 && !has_mx8(&gpu) {
             continue;
         }
-        let (base, plan, uplan) = parity_plans(&gpu, dn, m, bf);
-        let (b0, w0) = make_mul1(512, 256, 0, &mut rng);
+        let (base, plan, uplan) = parity_plans_shape(&gpu, k as u64, h as u64, dn, m, bf);
+        let (b0, w0) = make_mul1(k, h, 0, &mut rng);
         let (mut ws, mut pk) = (vec![w0], vec![(0u32, Weight::Packed(mul1, b0))]);
         if dn {
-            let (b1, w1) = make_mul1(256, 512, 2, &mut rng);
+            let (b1, w1) = make_mul1(h, k, 2, &mut rng);
             ws.push(w1);
             pk.push((1, Weight::Packed(mul1, b1)));
         }
-        let (xr, xg) = x_pair(m as usize, 512, bf, &mut rng);
+        let (xr, xg) = x_pair(m as usize, k, bf, &mut rng);
         let ry = run(&base, &ws, 0, &[xr]).unwrap().remove(0);
         let eval = |p| {
             let mut r = open(p, &set).unwrap();
@@ -403,13 +480,17 @@ fn check_cuda_parity(dn: bool, cases: &[(u64, bool)]) {
             "{dn} {m} {bf}: non-finite"
         );
         let (cu, cr) = (cosine_f32(gf, uf), cosine_f32(gf, ry.floats().unwrap()));
-        let (u_min, r_min) = if m >= 32 {
+        let (u_min, r_min) = if m >= 17 {
             (0.995, 0.995)
         } else {
             (0.9999, 0.999)
         };
         assert!(cu >= u_min && cr >= r_min, "{dn} {m} {bf}: cu={cu} cr={cr}");
     }
+}
+
+fn check_cuda_parity(dn: bool, cases: &[(u64, bool)]) {
+    check_cuda_parity_shape(512, 256, dn, cases);
 }
 
 fn check_cuda_range(dn: bool, scale: f32) {
@@ -507,6 +588,7 @@ fn cuda_up_decode_parity() {
 #[test]
 fn cuda_up_mx8_parity() {
     check_cuda_parity(false, &[(64, false), (192, true)]);
+    check_cuda_parity_shape(1024, 512, false, &[(24, true), (48, false), (128, true)]);
 }
 
 #[test]
@@ -517,6 +599,12 @@ fn cuda_fuse_decode_parity() {
 #[test]
 fn cuda_fuse_mx8_parity() {
     check_cuda_parity(true, &[(32, false), (64, true)]);
+    check_cuda_parity_shape(
+        1024,
+        512,
+        true,
+        &[(24, true), (32, false), (48, true), (64, true), (128, true)],
+    );
 }
 
 #[test]
