@@ -53,6 +53,60 @@ tessera_lower::knob_table! {
     group_min_rows = 4, knob 2..=33;
     dual_ob_min_rows = 33, knob 1..=33;
     fc1_split_k = 0, knob 0..=8;
+    chunk, knob 1..=4, unset;
+    k3_min_blocks, knob 1..=16, unset;
+    fc1_k3_min_blocks, knob 1..=16, unset;
+    pmcgx_min_blocks, knob 1..=16, unset;
+    gen_min_blocks, knob 1..=16, unset;
+}
+
+/// Decode kernel defines that knobs set.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DecKnobs {
+    chunk: Option<usize>,
+    k3_blk: Option<usize>,
+    fc1_k3_blk: Option<usize>,
+    pmcgx_blk: Option<usize>,
+    gen_blk: Option<usize>,
+}
+
+impl DecKnobs {
+    pub(crate) fn read(tune: &DecodeMoeTune<'_>) -> Self {
+        Self {
+            chunk: tune.chunk(),
+            k3_blk: tune.k3_min_blocks(),
+            fc1_k3_blk: tune.fc1_k3_min_blocks(),
+            pmcgx_blk: tune.pmcgx_min_blocks(),
+            gen_blk: tune.gen_min_blocks(),
+        }
+    }
+
+    /// The define and knob of an entry's minimum blocks.
+    fn blk(self, entry: &str) -> (&'static str, Option<usize>) {
+        let kind = entry
+            .trim_start_matches("dec_fc1_")
+            .trim_start_matches("dec_down_s_")
+            .trim_start_matches("dec_down_d_");
+        let fc1 = entry.starts_with("dec_fc1_");
+        match (fc1, kind) {
+            (_, k) if k.contains("gen") => ("DEC_GEN_BLK", self.gen_blk),
+            (true, "k2_mul1_v2" | "k3_mul1_v2" | "k3_pmcgx_v2") => {
+                ("DEC_FC1_K3_BLK", self.fc1_k3_blk)
+            }
+            (true, _) | (false, "pmcgx_v2") => ("DEC_PMCGX_BLK", self.pmcgx_blk),
+            (false, _) => ("DEC_K3_BLK", self.k3_blk),
+        }
+    }
+
+    /// Appends the defines `entry` reads.
+    fn push(self, entry: &str, defs: &mut Vec<(&'static str, usize)>) {
+        if let (def, Some(v)) = self.blk(entry) {
+            defs.push((def, v));
+        }
+        if let Some(c) = self.chunk.filter(|_| entry.starts_with("dec_fc1_")) {
+            defs.push(("DEC_CHUNK", c));
+        }
+    }
 }
 
 fn pick_split_k(hidden: usize, ffn: usize, max_slots: usize, knob_sk: usize) -> usize {
@@ -150,6 +204,7 @@ fn fc1_source(k: &DecFc1) -> Source {
     } else {
         push_dec_prune(&mut defs, entry);
     }
+    k.knobs.push(entry, &mut defs);
     moe_decode_source_with(entry, defs)
 }
 
@@ -203,6 +258,7 @@ pub(crate) struct DecFc1 {
     pub(crate) gate_cap: f32,
     pub(crate) gate_form: &'static dyn Stored,
     pub(crate) up_form: &'static dyn Stored,
+    pub(crate) knobs: DecKnobs,
 }
 
 fn fc1_accepts(k: &DecFc1, input: usize, form: &dyn Stored) -> bool {
@@ -374,6 +430,7 @@ fn down_source(k: &DecDown) -> Source {
     } else {
         push_dec_prune(&mut defs, entry);
     }
+    k.knobs.push(entry, &mut defs);
     moe_decode_source_with(entry, defs)
 }
 
@@ -418,6 +475,7 @@ pub(crate) struct DecDown {
     pub(crate) dual_ob: bool,
     pub(crate) flags: u32,
     pub(crate) down_form: &'static dyn Stored,
+    pub(crate) knobs: DecKnobs,
 }
 
 fn down_emits(k: &DecDown, form: &dyn Stored) -> bool {

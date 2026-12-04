@@ -430,7 +430,7 @@ fn pre_source(k: &PickedPrefill) -> Source {
     let only_mul1 = !k2 && s.turned && k.book == 1 && matches!(k.bits, 4 | 6 | 8);
     let blk_def = match (k.bm, only_pmcgx || only_mul1) {
         (128, true) => "DTR_T16_BLK",
-        (128, false) => "PTR_GEN16_BLK",
+        (128, false) => "DTR_GEN16_BLK",
         (_, true) => "DTR_T8_BLK",
         (_, false) => "DTR_GEN8_BLK",
     };

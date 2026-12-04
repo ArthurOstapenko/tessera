@@ -25,9 +25,7 @@ constexpr u32 PF_STRIDE = 8u * PF_TILE;
 #define PF_K_SMEM(WW) struct { u32 btab[2][PF_STRIDE]; u32 wtiles[WW]; } k;
 #endif
 
-#ifndef PF_THREADS
-#define PF_THREADS 256
-#endif
+constexpr u32 PF_THREADS = 256u;
 #ifndef PF_PREP_BLK
 #if PF_MX8
 #define PF_PREP_BLK 6

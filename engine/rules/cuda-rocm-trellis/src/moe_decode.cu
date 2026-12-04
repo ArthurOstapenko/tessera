@@ -6,6 +6,7 @@
 using namespace tessera;
 
 namespace {
+constexpr u32 DEC_THREADS = 256u;
 constexpr u32 DEC_GROUPED = 1u << 0u;
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 1
 constexpr u32 DEC_X_BF16 = 1u << 1u;
@@ -31,8 +32,8 @@ constexpr u32 DEC_ZERO_PHASE = 1u << 24u;
 #endif
 }  // namespace
 
-#ifndef DEC_THREADS
-#define DEC_THREADS 256
+#ifndef DEC_CHUNK
+#define DEC_CHUNK 4u
 #endif
 #ifndef DEC_K3_BLK
 #define DEC_K3_BLK 4
@@ -314,7 +315,7 @@ static __device__ __forceinline__ void dec_fc1_body(
     u32 mat_id, u32 sk_idx, u32 slot, u32 raw, u32 row0, u32 nr, const u32 sm_rids[8],
     dec_fc1_smem<WT_WORDS>& sm) {
     constexpr u32 TB = 16u * K2;
-    constexpr u32 CHUNK = 4u;
+    constexpr u32 CHUNK = DEC_CHUNK;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     bool grouped = (flags & DEC_GROUPED) != 0u;
     bool x_bf16 = (flags & DEC_X_BF16) != 0u;

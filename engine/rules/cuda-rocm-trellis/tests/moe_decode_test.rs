@@ -15,7 +15,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Compute, Device, Knobs, Platform, Shape, Weight, explain, lower};
+use tessera_lower::{Compute, Device, Knobs, Platform, Shape, Source, Weight, explain, lower};
 use tessera_run::open;
 use tessera_run::overrides::{Overrides, Pending};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -295,6 +295,26 @@ fn decode_moe_knobs() {
             want
         );
     }
+
+    let dev = dev_knobs(&[
+        ("picked_trellis_decode:chunk", 2),
+        ("picked_trellis_decode:fc1_k3_min_blocks", 2),
+        ("picked_trellis_decode:k3_min_blocks", 3),
+    ]);
+    let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+    let text_of = |want: &str| {
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == want));
+        match step.map(|s| s.kernel.source()) {
+            Some(Source::Fixed { text, .. }) => text.0.concat(),
+            _ => panic!("{want} missing"),
+        }
+    };
+    let (fc1, down) = (text_of(s_u[0]), text_of(s_u[1]));
+    assert!(fc1.contains("#define DEC_CHUNK 2") && fc1.contains("#define DEC_FC1_K3_BLK 2"));
+    assert!(down.contains("#define DEC_K3_BLK 3") && !down.contains("#define DEC_CHUNK 2"));
 }
 
 #[test]

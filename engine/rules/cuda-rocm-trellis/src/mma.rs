@@ -395,7 +395,7 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
         "dtr_pre_k4_t8" | "dtr_pre_k4_t8s" | "dtr_pre_k4_t8r" => "DTR_T8_BLK",
         "dtr_pre_k4_t4" | "dtr_pre_k4_t4s" | "dtr_pre_k4_t4r" => "DTR_T4_BLK",
         _ => match t.tile {
-            128 => "PTR_GEN16_BLK",
+            128 => "DTR_GEN16_BLK",
             64 => "DTR_GEN8_BLK",
             _ => "DTR_GEN4_BLK",
         },
