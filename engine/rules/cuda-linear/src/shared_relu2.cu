@@ -234,14 +234,17 @@ static __device__ __forceinline__ void sr2_decode_k4_mul1_e4m3(u32 raw, u32 prev
     r_lo = sr2_h2x2_e4m3x4(trellis::decode_pair_f16x2<trellis::BOOK_MUL1>(hi >> 16u, (hi >> 12u) & 0xFFFFu), trellis::decode_pair_f16x2<trellis::BOOK_MUL1>(trellis::prmt(hi, 0u, 0x4421u), raw >> 16u));
 }
 template <u32 NT> static __device__ __forceinline__ void sr2_blk_mma_mx8(const u8*& wg, u64 sG, bool has_nxt, const u32* btab, u32 lane, u32 prev_lane, u32& raw0, u32& raw1, float acc[NT][4]) {
-    u32 g = lane >> 2u;
+    constexpr u32 NQ = NT >> 2u; u32 sb4[NQ]; trellis::load_sb4_mx8<NT>(btab, lane, sb4);
 #pragma unroll
     for (u32 p = 0u; p < 4u; p++) {
         u32 fa[4]; sr2_decode_k4_mul1_e4m3(raw0, prev_lane, fa[0], fa[1]); sr2_decode_k4_mul1_e4m3(raw1, prev_lane, fa[2], fa[3]);
         if (p < 3u) { raw0 = sr2_ld_nc_u32(wg + (p + 1u) * 2048u); raw1 = sr2_ld_nc_u32(wg + (p + 1u) * 2048u + 1024u); }
         else if (has_nxt) { wg += sG; raw0 = sr2_ld_nc_u32(wg); raw1 = sr2_ld_nc_u32(wg + 1024u); }
 #pragma unroll
-        for (u32 ti = 0u; ti < NT; ti++) { const u32* tile = btab + ti * trellis::MX8_TILE; uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u)); u32 fb[2] = {b2.x, b2.y}, sb = reinterpret_cast<const u8*>(tile + 256u)[p * 8u + g]; trellis::mma_mx8(acc[ti], fa, fb, 127u, sb); }
+        for (u32 t_i = 0u; t_i < 4u; t_i++) {
+#pragma unroll
+            for (u32 q = 0u; q < NQ; q++) { u32 ti = (q << 2u) + t_i; const u32* tile = btab + ti * trellis::MX8_TILE; uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u)); u32 fb[2] = {b2.x, b2.y}; trellis::mma_mx8_bt(acc[ti], fa, fb, 127u, sb4[q], u16(p), u16(t_i)); }
+        }
     }
 }
 template <u32 NT> static __device__ __forceinline__ void sr2_load_x_sub(u32* dst, const u32* src, u32 n_v4, u32 tid) {

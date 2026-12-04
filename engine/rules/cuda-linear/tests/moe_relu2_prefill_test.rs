@@ -566,10 +566,12 @@ fn r2_needs_and_smem() {
         ("trellis_k4_mul1", 64, 1, 42_496, 42_560),
         ("trellis_k3_pmcgx", 64, 0, 38_400, 38_464),
         ("trellis_k4_pmcgx", 64, 0, 42_496, 42_560),
+        ("trellis_k2_pmcgx", 64, 0, 42_560, 42_560),
         ("trellis_k2_mul1", 128, 1, 34_816, 17_472),
         ("trellis_k2_mul1", 128, 0, 34_816, 34_880),
         ("trellis_k3_mul1", 128, 0, 40_960, 41_024),
         ("trellis_k4_mul1", 128, 0, 43_008, 43_072),
+        ("trellis_k2_pmcgx", 128, 0, 43_072, 43_072),
     ];
     for (form, bm, dual_ob, up_smem, dn_smem) in cases {
         let mut dev = r2_dev(&plat, form, form, true);

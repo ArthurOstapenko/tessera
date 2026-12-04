@@ -111,7 +111,8 @@ static __device__ __forceinline__ void r2p_store_frag(u32* tile, u32 row, u32 la
 template <u32 NT_EFF> static __device__ __forceinline__ void r2p_blk_mma_k2_mul1_dual_mx8(
     const u8* wg0_nxt, const u8* wg1_nxt, bool has_nxt, bool has1, u64 pol, const u32* btab,
     u32 lane, u32 i0, u32 i1, u32 sh, u32 raw0[4], u32 raw1[4], float acc0[][4], float acc1[][4]) {
-    u32 g = lane >> 2u;
+    constexpr u32 NQ = (NT_EFF + 3u) >> 2u; u32 sb4[NQ];
+    trellis::load_sb4_mx8<NT_EFF>(btab, lane, sb4);
 #pragma unroll
     for (u32 p = 0u; p < 4u; p++) {
         u32 fa0[4], fa1[4]; trellis::decode_k2_mul1_half(raw0[p], i0, i1, sh, fa0[0], fa0[1]);
@@ -125,13 +126,16 @@ template <u32 NT_EFF> static __device__ __forceinline__ void r2p_blk_mma_k2_mul1
             if (has1) raw1[p] = trellis::ld_w_u32(wg1_nxt + (p << 10u), pol);
         }
 #pragma unroll
-        for (u32 ti = 0u; ti < NT_EFF; ti++) {
-            const u32* tile = btab + ti * trellis::MX8_TILE;
-            uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u));
-            u32 fb[2] = {b2.x, b2.y};
-            u32 sb = reinterpret_cast<const u8*>(tile + 256u)[p * 8u + g];
-            trellis::mma_mx8(acc0[ti], fa0, fb, 127u, sb);
-            if (has1) trellis::mma_mx8(acc1[ti], fa1, fb, 127u, sb);
+        for (u32 t_i = 0u; t_i < 4u; t_i++) {
+#pragma unroll
+            for (u32 q = 0u; q < NQ; q++) {
+                u32 ti = (q << 2u) + t_i; if (ti >= NT_EFF) continue;
+                const u32* tile = btab + ti * trellis::MX8_TILE;
+                uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u));
+                u32 fb[2] = {b2.x, b2.y};
+                trellis::mma_mx8_bt(acc0[ti], fa0, fb, 127u, sb4[q], u16(p), u16(t_i));
+                if (has1) trellis::mma_mx8_bt(acc1[ti], fa1, fb, 127u, sb4[q], u16(p), u16(t_i));
+            }
         }
     }
 }
@@ -395,7 +399,7 @@ template <u32 NT> struct r2_pf_up_run {
     template <u32 K2, u32 BOOK> struct at {
         static __device__ __noinline__ void run(
             const u8* up_w, const float* up_sv, const float* down_su, float* down_pre, u32 hidden,
-            u32 ffn, u32 flags, r2_pf_up_tile pt, r2_pf_up_smem<2048u, NT>& sm) {
+            u32 ffn, u32 flags, const r2_pf_up_tile& pt, r2_pf_up_smem<2048u, NT>& sm) {
             r2p_up_body<K2, BOOK, 2048u, NT>(up_w, up_sv, down_su, down_pre, hidden, ffn, flags, pt, sm);
         }
     };
@@ -417,9 +421,10 @@ template <u32 NT> struct r2_pf_up_run {
 #define R2_PF_UP_GEN(NAME, NT)                                                                     \
     extern "C" __global__ __launch_bounds__(R2_THREADS, R2_PF_UP_BLK) void NAME(R2_PF_UP_ARGS) {   \
         (void)rows;                                                                                \
-        r2_pf_up_tile pt;                                                                          \
-        if (!r2p_up_start<NT>(xpre_f, meta, up_w, hidden, ffn, count, first, uk2, pt)) return;     \
+        __shared__ r2_pf_up_tile pt; __shared__ u32 ok;                                            \
         __shared__ r2_pf_up_smem<2048u, NT> sm;                                                    \
+        if (threadIdx.x == 0u) ok = r2p_up_start<NT>(xpre_f, meta, up_w, hidden, ffn, count, first, uk2, pt); \
+        prim::block_sync(); if (!ok) return;                                                       \
         r2p_dispatch<r2_pf_up_run<NT>::at>(pt.ek, ubook, up_w, up_sv, down_su, down_pre, hidden,   \
                                            ffn, flags, pt, sm);                                    \
     }

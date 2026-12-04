@@ -110,7 +110,9 @@ template <u32 NT_EFF, bool PARTIAL = false>
 TESSERA_FN void blk_mma_k2_mul1_mx8(const u8* wg_nxt, bool has_nxt, u64 pol, const u32* btab,
                                     u32 lane, u32 i0, u32 i1, u32 sh, u32 raw[4], float acc[][4],
                                     u32 active_ti = NT_EFF) {
-    u32 g = lane >> 2u;
+    constexpr u32 NQ = (NT_EFF + 3u) >> 2u;
+    u32 sb4[NQ];
+    load_sb4_mx8<NT_EFF, PARTIAL>(btab, lane, sb4, active_ti);
 #pragma unroll
     for (u32 p = 0u; p < 4u; p++) {
         u32 fa[4];
@@ -118,15 +120,16 @@ TESSERA_FN void blk_mma_k2_mul1_mx8(const u8* wg_nxt, bool has_nxt, u64 pol, con
         decode_k2_mul1_half(raw[p], i0 | 16u, i1 | 16u, sh, fa[2], fa[3]);
         if (has_nxt) raw[p] = ld_w_u32(wg_nxt + (p << 10u), pol);
 #pragma unroll
-        for (u32 ti = 0u; ti < NT_EFF; ti++) {
-            if constexpr (PARTIAL) {
-                if (ti >= active_ti) continue;
+        for (u32 t_i = 0u; t_i < 4u; t_i++) {
+#pragma unroll
+            for (u32 q = 0u; q < NQ; q++) {
+                u32 ti = (q << 2u) + t_i;
+                if (ti >= NT_EFF || (PARTIAL && ti >= active_ti)) continue;
+                const u32* tile = btab + ti * MX8_TILE;
+                uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u));
+                u32 fb[2] = {b2.x, b2.y};
+                mma_mx8_bt(acc[ti], fa, fb, 127u, sb4[q], u16(p), u16(t_i));
             }
-            const u32* tile = btab + ti * MX8_TILE;
-            uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u));
-            u32 fb[2] = {b2.x, b2.y};
-            u32 sb = reinterpret_cast<const u8*>(tile + 256u)[p * 8u + g];
-            mma_mx8(acc[ti], fa, fb, 127u, sb);
         }
     }
 }

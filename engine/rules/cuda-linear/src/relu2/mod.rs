@@ -30,18 +30,11 @@ const R2_SKIP_ZERO: u32 = 1 << 4;
 const R2_DN_SPLIT_HALF: u32 = 1 << 5;
 
 const PF_PREP_SMEM: usize = 8 * MX8_TILE_WORDS * 4 + 512;
-const PF_UP_K2_SMEM: usize = 21_248;
-const PF_UP_K3_SMEM: usize = 38_400;
-const PF_UP_K4_SMEM: usize = 42_496;
-const PF16_UP_K2_SMEM: usize = 34_816;
-const PF16_UP_K3_SMEM: usize = 40_960;
-const PF16_UP_K4_SMEM: usize = 43_008;
-const PF_DN_K2_SMEM: usize = 17_472;
-const PF_DN_K3_SMEM: usize = 38_464;
-const PF_DN_K4_SMEM: usize = 42_560;
-const PF16_DN_K2_SMEM: usize = 34_880;
-const PF16_DN_K3_SMEM: usize = 41_024;
-const PF16_DN_K4_SMEM: usize = 43_072;
+const PF_UP_SMEM: [usize; 3] = [21_248, 38_400, 42_496];
+const PF16_UP_SMEM: [usize; 3] = [34_816, 40_960, 43_008];
+const PF_DN_SMEM: [usize; 3] = [17_472, 38_464, 42_560];
+const PF16_DN_SMEM: [usize; 3] = [34_880, 41_024, 43_072];
+const PF_UP_GEN_EXTRA: usize = 64;
 
 tessera_device::device_module!(
     pub(crate) moe_relu2_group_source,
@@ -250,32 +243,15 @@ pub fn match_relu2_chain(tree: &Tree, at: T, prefill_only: bool) -> Option<Relu2
     })
 }
 
-struct PfSrc {
-    kind: usize,
-    down_swizzle: u32,
-    pre_cs: bool,
-}
-
-fn pf_source(entry: &'static str, cfg: PfSrc) -> Source {
-    let mut defs = vec![("R2_PF_KIND", cfg.kind)];
-    if cfg.down_swizzle > 0 {
-        defs.push(("R2_PF_DN_SWIZZLE", cfg.down_swizzle as usize));
+fn pf_source(entry: &'static str, kind: usize, down_swizzle: u32, pre_cs: bool) -> Source {
+    let mut defs = vec![("R2_PF_KIND", kind)];
+    if down_swizzle > 0 {
+        defs.push(("R2_PF_DN_SWIZZLE", down_swizzle as usize));
     }
-    if cfg.pre_cs {
+    if pre_cs {
         defs.push(("R2_PF_PRE_CS", 1));
     }
     moe_relu2_pf_source_with(entry, defs)
-}
-
-fn pf_prep_source(p: &Relu2PfPrep) -> Source {
-    pf_source(
-        "r2_pf_prep",
-        PfSrc {
-            kind: 1,
-            down_swizzle: 0,
-            pre_cs: p.pre_cs,
-        },
-    )
 }
 
 #[derive(Clone, Copy, Debug, Hash)]
@@ -359,7 +335,7 @@ fn pf_group_launches(g: &Relu2PfGroup, step: &Step) -> Vec<Launch> {
     emits = f32_only,
     sizes = [self.d.rows, self.d.k, self.d.bm],
     work = self.d.rows * self.d.k,
-    source = pf_prep_source(self),
+    source = pf_source("r2_pf_prep", 1, 0, self.pre_cs),
     launches = pf_prep_launches,
     load = pf_prep_load,
     load_key = tessera_lower::load_key((self.d, self.repeat, self.flags, self.pre_cs)),
@@ -388,11 +364,7 @@ fn count_args(mut args: Vec<Arg>, dims: &[usize]) -> Vec<Arg> {
 }
 
 fn pf_prep_launches(p: &Relu2PfPrep, step: &Step) -> Vec<Launch> {
-    let sg = if (p.flags & R2_HAS_SIGNS_IN) != 0 {
-        3
-    } else {
-        0
-    };
+    let sg = usize::from((p.flags & R2_HAS_SIGNS_IN) != 0) * 3;
     let mut args = count_args(
         vec![
             step.read(0),
@@ -458,39 +430,34 @@ fn pf_variant(
     k2: u32,
     names: [&'static str; 6],
     s: [usize; 3],
+    gen_extra: usize,
 ) -> (&'static str, usize) {
-    let (i, si) = match (book, k2) {
-        (1, 4) => (0, 0),
-        (1, 6) => (1, 1),
-        (1, 8) => (2, 2),
-        (2, 6) => (3, 1),
-        (2, 8) => (4, 2),
-        _ => (5, 2),
+    let (i, si, extra) = match (book, k2) {
+        (1, 4) => (0, 0, 0),
+        (1, 6) => (1, 1, 0),
+        (1, 8) => (2, 2, 0),
+        (2, 6) => (3, 1, 0),
+        (2, 8) => (4, 2, 0),
+        _ => (5, 2, gen_extra),
     };
-    (names[i], s[si])
+    (names[i], s[si] + extra)
 }
 
 fn pf_up_entry(k: &Relu2PfUp) -> (&'static str, usize) {
     let (names, smems) = if k.d.bm == 128 {
-        (
-            UP16_NAMES,
-            [PF16_UP_K2_SMEM, PF16_UP_K3_SMEM, PF16_UP_K4_SMEM],
-        )
+        (UP16_NAMES, PF16_UP_SMEM)
     } else {
-        (UP8_NAMES, [PF_UP_K2_SMEM, PF_UP_K3_SMEM, PF_UP_K4_SMEM])
+        (UP8_NAMES, PF_UP_SMEM)
     };
-    pf_variant(k.ubook, k.uk2, names, smems)
+    pf_variant(k.ubook, k.uk2, names, smems, PF_UP_GEN_EXTRA)
 }
 
 fn pf_up_source(k: &Relu2PfUp) -> Source {
-    let (entry, _) = pf_up_entry(k);
     pf_source(
-        entry,
-        PfSrc {
-            kind: if k.d.bm == 128 { 5 } else { 2 },
-            down_swizzle: 0,
-            pre_cs: k.pre_cs,
-        },
+        pf_up_entry(k).0,
+        if k.d.bm == 128 { 5 } else { 2 },
+        0,
+        k.pre_cs,
     )
 }
 
@@ -579,20 +546,16 @@ fn pf_up_load(k: &Relu2PfUp, _: usize) -> Option<Load> {
 
 fn pf_dn_entry(k: &Relu2PfDown) -> (&'static str, usize) {
     let (names, smems) = if k.d.bm == 128 && !k.dual_ob {
-        (
-            DN16_NAMES,
-            [PF16_DN_K2_SMEM, PF16_DN_K3_SMEM, PF16_DN_K4_SMEM],
-        )
+        (DN16_NAMES, PF16_DN_SMEM)
     } else if k.dual_ob {
-        (DN2_NAMES, [PF_DN_K2_SMEM, PF_DN_K3_SMEM, PF_DN_K4_SMEM])
+        (DN2_NAMES, PF_DN_SMEM)
     } else {
-        (DN1_NAMES, [PF_DN_K2_SMEM, PF_DN_K3_SMEM, PF_DN_K4_SMEM])
+        (DN1_NAMES, PF_DN_SMEM)
     };
-    pf_variant(k.dbook, k.dk2, names, smems)
+    pf_variant(k.dbook, k.dk2, names, smems, 0)
 }
 
 fn pf_dn_source(k: &Relu2PfDown) -> Source {
-    let (entry, _) = pf_dn_entry(k);
     let kind = if k.d.bm == 128 && !k.dual_ob {
         6
     } else if k.dual_ob {
@@ -600,14 +563,7 @@ fn pf_dn_source(k: &Relu2PfDown) -> Source {
     } else {
         3
     };
-    pf_source(
-        entry,
-        PfSrc {
-            kind,
-            down_swizzle: k.down_swizzle,
-            pre_cs: false,
-        },
-    )
+    pf_source(pf_dn_entry(k).0, kind, k.down_swizzle, false)
 }
 
 /// Fused prefill down projection with direct output store.
@@ -660,19 +616,11 @@ fn pf_dn_emits(k: &Relu2PfDown, form: &dyn Stored) -> bool {
 }
 
 fn pf_dn_launches(k: &Relu2PfDown, step: &Step) -> Vec<Launch> {
-    let sg = if (k.flags & R2_HAS_SIGNS_OUT) != 0 {
-        4
-    } else {
-        0
-    };
+    let sg = usize::from((k.flags & R2_HAS_SIGNS_OUT) != 0) * 4;
     let n_ob = k.d.n / BLOCK;
     let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
     let tiles = max_tiles(k.d.rows, k.d.count, k.d.bm);
-    let down = if (k.flags & R2_DN_SPLIT_HALF) != 0 {
-        tiles * 2
-    } else {
-        tiles
-    };
+    let down = tiles * (1 + usize::from((k.flags & R2_DN_SPLIT_HALF) != 0));
     let mut args = count_args(
         vec![
             step.read(0),

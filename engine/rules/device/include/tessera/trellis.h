@@ -883,47 +883,67 @@ TESSERA_FN void decode_word_e4m3(u32 raw, const word_map& wm, u32& r_lo, u32& r_
 
 // Quantizes one 128-vector into permuted-K MXFP8 B-fragments.
 TESSERA_FN void store_bfrag_mx8(u32* tile, u32 row, u32 lane, const float v[4]) {
-    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))), inv;
 #pragma unroll
-    for (u32 off = 4u; off > 0u; off >>= 1u) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off, 8));
-    }
-    float inv;
-    u32 sb = mx_scale(amax, inv);
-    u16 q0 = f2_e4m3x2(v[0] * inv, v[1] * inv);
-    u16 q1 = f2_e4m3x2(v[2] * inv, v[3] * inv);
-    u32 ks32 = lane >> 3u, sub = lane & 7u;
+    for (u32 off = 4u; off > 0u; off >>= 1u) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off, 8));
+    u32 sb = mx_scale(amax, inv), ks32 = lane >> 3u, sub = lane & 7u;
+    u16 q0 = f2_e4m3x2(v[0] * inv, v[1] * inv), q1 = f2_e4m3x2(v[2] * inv, v[3] * inv);
     u32 reg = sub >> 2u, hi_half = (sub >> 1u) & 1u, t0 = (sub & 1u) << 1u;
     u16* p = reinterpret_cast<u16*>(tile + ((ks32 * 32u + row * 4u + t0) * 2u + reg));
-    p[hi_half] = q0;
-    p[4u + hi_half] = q1;
+    p[hi_half] = q0; p[4u + hi_half] = q1;
     if (sub == 0u) reinterpret_cast<u8*>(tile + 256u)[ks32 * 8u + row] = u8(sb);
+}
+
+// Blackwell m16n8k32 MXFP8 MMA with scale byte/lane selectors.
+TESSERA_FN void mma_mx8_bt(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb, u16 bid, u16 tid) {
+    const u16 z = 0u;
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
+          "r"(sa), "h"(z), "h"(z), "r"(sb), "h"(bid), "h"(tid));
+}
+
+// Preloads and transposes 4-K-slice scale words across quad lanes.
+template <u32 NT, bool PARTIAL = false>
+TESSERA_FN void load_sb4_mx8(const u32* btab, u32 lane, u32 sb4[(NT + 3u) >> 2u], u32 active_ti = NT) {
+    u32 g = lane >> 2u, t = lane & 3u, g_lo = g & 3u, g_hi = g >> 2u;
+    u32 base = lane & 19u, sel = 0x0040u + g_lo * 0x0011u, woff = (g_lo << 1u) + g_hi;
+#pragma unroll
+    for (u32 q = 0u; q < ((NT + 3u) >> 2u); q++) {
+        u32 ti = (q << 2u) + t;
+        u32 w = (ti < NT && (!PARTIAL || ti < active_ti)) ? (btab + ti * MX8_TILE + 256u)[woff] : 0u;
+        u32 w0 = __shfl_sync(0xFFFFFFFFu, w, base), w1 = __shfl_sync(0xFFFFFFFFu, w, base | 4u);
+        u32 w2 = __shfl_sync(0xFFFFFFFFu, w, base | 8u), w3 = __shfl_sync(0xFFFFFFFFu, w, base | 12u);
+        sb4[q] = prmt(prmt(w0, w1, sel), prmt(w2, w3, sel), 0x5410u);
+    }
 }
 
 // Decodes one staged 64-tile block with Blackwell m16n8k32 MXFP8 MMA.
 template <u32 K, u32 BOOK, u32 NT, bool PARTIAL = false>
 TESSERA_FN void blk_mma_mx8(const u32* wtiles, const u32* btab, u32 j, u32 lane,
                             const word_map& wm, float acc[NT][4], u32 active_ti = NT) {
-    constexpr u32 TW = 8u * K;
-    u32 g = lane >> 2u;
+    constexpr u32 TW = 8u * K, NQ = (NT + 3u) >> 2u;
+    u32 sb4[NQ];
+    load_sb4_mx8<NT, PARTIAL>(btab, lane, sb4, active_ti);
 #pragma unroll
     for (u32 p = 0u; p < 4u; p++) {
-        u32 u0 = p << 1u, u1 = u0 + 1u;
+        u32 u0 = p << 1u, u1 = u0 + 1u, fa[4];
         u32 raw0 = (K == 4u || lane < TW) ? wtiles[(u0 * 8u + j) * TW + lane] : 0u;
         u32 raw1 = (K == 4u || lane < TW) ? wtiles[(u1 * 8u + j) * TW + lane] : 0u;
-        u32 fa[4];
         decode_word_e4m3<K, BOOK>(raw0, wm, fa[0], fa[1]);
         decode_word_e4m3<K, BOOK>(raw1, wm, fa[2], fa[3]);
 #pragma unroll
-        for (u32 ti = 0u; ti < NT; ti++) {
-            if constexpr (PARTIAL) {
-                if (ti >= active_ti) continue;
+        for (u32 t_i = 0u; t_i < 4u; t_i++) {
+#pragma unroll
+            for (u32 q = 0u; q < NQ; q++) {
+                u32 ti = (q << 2u) + t_i;
+                if (ti >= NT || (PARTIAL && ti >= active_ti)) continue;
+                const u32* tile = btab + ti * MX8_TILE;
+                uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u));
+                u32 fb[2] = {b2.x, b2.y};
+                mma_mx8_bt(acc[ti], fa, fb, 127u, sb4[q], u16(p), u16(t_i));
             }
-            const u32* tile = btab + ti * MX8_TILE;
-            uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u));
-            u32 fb[2] = {b2.x, b2.y};
-            u32 sb = reinterpret_cast<const u8*>(tile + 256u)[p * 8u + g];
-            mma_mx8(acc[ti], fa, fb, 127u, sb);
         }
     }
 }
@@ -932,10 +952,7 @@ TESSERA_FN void blk_mma_mx8(const u32* wtiles, const u32* btab, u32 j, u32 lane,
 // Staged codebook and weight tiles, or the output `Out`.
 template <typename Out>
 union alignas(16) stage_smem {
-    struct {
-        u32 btab[2048];
-        u32 wtiles[2048];
-    } k;
+    struct { u32 btab[2048]; u32 wtiles[2048]; } k;
     Out out;
 };
 
@@ -946,49 +963,32 @@ TESSERA_FN void store_tile(y_t* out, u32 r0, u32 m, u32 stride, u32 col0, u32 co
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
         u32 r = r0 + (ti << 3u) + rc;
-        if (r < m) {
-            store_y(out, u64(r) * stride + col0 + col, acc[ti][0]);
-            store_y(out, u64(r) * stride + col0 + col + 8u, acc[ti][2]);
-        }
-        if (r + 1u < m) {
-            store_y(out, u64(r + 1u) * stride + col0 + col, acc[ti][1]);
-            store_y(out, u64(r + 1u) * stride + col0 + col + 8u, acc[ti][3]);
-        }
+        if (r < m) { store_y(out, u64(r) * stride + col0 + col, acc[ti][0]); store_y(out, u64(r) * stride + col0 + col + 8u, acc[ti][2]); }
+        if (r + 1u < m) { store_y(out, u64(r + 1u) * stride + col0 + col, acc[ti][1]); store_y(out, u64(r + 1u) * stride + col0 + col + 8u, acc[ti][3]); }
     }
 }
 
 #else
 
 TESSERA_FN float half_to_f32(u32 h) {
-    u32 sign = (h & 0x8000u) << 16u;
-    u32 exp = (h >> 10u) & 31u;
-    u32 mant = h & 1023u;
-    if (exp == 0u) {
-        float v = float(mant) * (1.0f / 16777216.0f);
-        return sign ? -v : v;
-    }
+    u32 sign = (h & 0x8000u) << 16u, exp = (h >> 10u) & 31u, mant = h & 1023u;
+    if (exp == 0u) { float v = float(mant) * (1.0f / 16777216.0f); return sign ? -v : v; }
     if (exp == 31u) return __uint_as_float(sign | 0x7F800000u | (mant << 13u));
     return __uint_as_float(sign | ((exp + 112u) << 23u) | (mant << 13u));
 }
 
 TESSERA_FN float round_narrow(float x, u32 e, u32 m, float top) {
-    float a = x < 0.0f ? -x : x;
-    float sign = x < 0.0f ? -1.0f : 1.0f;
-    u32 half_bias = 1u << (e - 1u);
+    float a = x < 0.0f ? -x : x, sign = x < 0.0f ? -1.0f : 1.0f;
+    u32 half_bias = 1u << (e - 1u), bits = __float_as_uint(a), shift = 23u - m;
     float steps = __uint_as_float((125u + half_bias + m) << 23u);
     float least = __uint_as_float((129u - half_bias) << 23u);
     float small = (a * steps + 8388608.0f) - 8388608.0f;
-    u32 bits = __float_as_uint(a);
-    u32 shift = 23u - m;
     u32 nudge = ((1u << (shift - 1u)) - 1u) + ((bits >> shift) & 1u);
-    float r = __uint_as_float((bits + nudge) & ~((1u << shift) - 1u));
-    float big = r > top ? top : r;
+    float r = __uint_as_float((bits + nudge) & ~((1u << shift) - 1u)), big = r > top ? top : r;
     return sign * (a < least ? small / steps : big);
 }
 
-TESSERA_FN float narrow_f32(float v) {
-    return round_narrow(round_narrow(v, 5u, 10u, 65504.0f), 4u, 3u, 448.0f);
-}
+TESSERA_FN float narrow_f32(float v) { return round_narrow(round_narrow(v, 5u, 10u, 65504.0f), 4u, 3u, 448.0f); }
 
 #endif
 
