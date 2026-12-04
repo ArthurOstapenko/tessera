@@ -17,6 +17,7 @@ use tessera_metal_linear as _;
 use tessera_rocm_kernels as _;
 use tessera_rocm_linear as _;
 
+mod bf16_multi;
 mod hc;
 mod kv_norm_scatter;
 mod picked_bf16;
