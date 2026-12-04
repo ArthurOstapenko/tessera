@@ -1,22 +1,14 @@
-# tessera
+# Kindling AI's Tessera
 
-tessera is an incredibly fast engine that runs every kind of AI model on every kind of hardware.
+Tessera is an incredibly fast engine that runs every kind of AI model on every kind of hardware.
 
 Generate text, images, embeddings, video (* soon), read documents, transcript audio, and much more.
 
-## For Developers
-
-tessera is an engine to build engines.
-
-In tessera, you define the shape of your model in code, and the engine makes an optimized engine for your
-hardware, automatically.
-
-If the automatic optimizer isn't good enough, you can write GPU-native code that makes use of the platform
-services to squeeze all of the performance out the hardware.
+Join us on discord to learn more: https://discord.gg/8EAvYPV2rE
 
 ## Getting Started
 
-tessera is easiest to run via npx.
+Tessera is easiest to run via npx.
 
 It has a full CLI (run `--help` to see every option) but it also ships with a built-in model that understands
 everything it can do:
@@ -49,10 +41,17 @@ tessera --model hf:<owner>/<name> serve \
   --sums arx --verbs mlx5_0
 ```
 
-## State
+## For Developers
 
-tessera runs models, and many of them fast. PRs are welcome to add new model support, new weight format support,
-new hardware support, and missing features.
+Tessera is an engine to build engines.
+
+In Tessera's recipes, you define the shape of your model in code, and the engine makes an optimized engine for your
+hardware, automatically.
+
+If the automatic optimizer isn't good enough, you can write GPU-native code that makes use of the platform
+services to squeeze all of the performance out the hardware.
+
+PRs are welcome to add new model support, new weight format support, new hardware support, and missing features.
 
 Join us on discord (https://discord.gg/8EAvYPV2rE) to discuss larger features to help us land them more smoothly.
 
