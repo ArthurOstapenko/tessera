@@ -1,7 +1,7 @@
 //! Tencent Hy4-flash vision tower (`HYV4FlashVisionModel` + `vit.perceive`).
 
 use tessera_models_core::keys::{At, Keys};
-use tessera_models_core::shared::{Dense, EncoderLayer, part};
+use tessera_models_core::shared::{Dense, EncoderLayer, layer_norm, part};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Linear, Model, Norm,
@@ -159,10 +159,6 @@ impl<D: Dense> VitWeights<D> {
     }
 }
 
-fn affine_ln(x: &Tensor, w: &Norm, b: &Vector, eps: f32) -> Tensor {
-    x.center().rms_norm(w, eps).add_vector(b)
-}
-
 fn patch_tokens<D: Dense>(
     m: &Model,
     w: &VitWeights<D>,
@@ -207,7 +203,7 @@ pub fn vision_program<D: Dense>(c: &VisionConfig) -> Graph {
     let lin = |t: &Tensor, w: &D, b: &Vector| w.apply(t).add_vector(b);
     for blk in &w.layers {
         let [attn] = m.composite(Composite::Attention, || {
-            let h = affine_ln(&x, &blk.ln1, &blk.ln1_bias, c.eps);
+            let h = layer_norm(&x, &blk.ln1, &blk.ln1_bias, c.eps);
             let qkv = [&blk.q, &blk.k, &blk.v]
                 .into_iter()
                 .zip([&blk.q_bias, &blk.k_bias, &blk.v_bias])
@@ -220,7 +216,7 @@ pub fn vision_program<D: Dense>(c: &VisionConfig) -> Graph {
         });
         x = x.add(&attn);
         let [mlp] = m.composite(Composite::Mlp, || {
-            let h = affine_ln(&x, &blk.ln2, &blk.ln2_bias, c.eps);
+            let h = layer_norm(&x, &blk.ln2, &blk.ln2_bias, c.eps);
             [lin(
                 &lin(&h, &blk.fc1, &blk.fc1_bias).act(Act::Gelu),
                 &blk.fc2,
