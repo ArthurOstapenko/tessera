@@ -246,7 +246,7 @@ fn rocm_rdna3_selection() {
 
     // BF16 shapes under discrete and Strix Halo APU sim specs.
     let mut rdna_apu = rdna.clone();
-    rdna_apu.arch = "gfx11_5".into();
+    rdna_apu.arch = "gfx1151".into();
     rdna_apu.name = "Radeon 8060S Graphics".into();
     rdna_apu.units = 20;
     rdna_apu.bandwidth = 64e9;

@@ -265,7 +265,7 @@ fn metal_takes_split() {
         // Few keys stay whole.
         let near = kernels(&lower(&g, 0, &sizes(&[(0, 100, 8)]), &apple).unwrap());
         assert!(!near.contains(&SPLIT), "{c:?}: {near:?}");
-        for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx11_5")] {
+        for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
             let other = Device::guess(&host()).on(platform(backend, arch));
             let names = kernels(&lower(&g, 0, &sizes(step), &other).unwrap());
             assert!(!names.contains(&SPLIT), "{c:?} on {backend}: {names:?}");
@@ -313,7 +313,7 @@ fn metal_takes_sunk() {
         // A decode step of a few rows stays split-K.
         let few = lower(&g, 0, &sizes(&[(0, 64, 4)]), &apple).unwrap();
         assert!(!kernels(&few).contains(&RULE), "{c:?}");
-        for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx11_5")] {
+        for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
             let other = Device::guess(&host()).on(platform(backend, arch));
             let plan = lower(&g, 0, &sizes(LAUNCHES[0]), &other).unwrap();
             assert!(!kernels(&plan).contains(&RULE), "{c:?} on {backend}");
@@ -379,7 +379,7 @@ fn sunk_metal_is_picked() {
             kernels(&fallback).contains(&RULE) && !kernels(&fallback).contains(&METAL),
             "{kept}: should fall back to {RULE} without MSL 3.1 bfloat"
         );
-        for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx11_5")] {
+        for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
             let other = Device::guess(&host()).on(platform(backend, arch));
             let plan = lower(&g, 0, &sizes(LAUNCHES[0]), &other).unwrap();
             assert!(!kernels(&plan).contains(&METAL), "{c:?} on {backend}");

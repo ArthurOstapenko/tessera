@@ -36,7 +36,54 @@ pub(crate) const HIP_STREAM_NON_BLOCKING: u32 = 1;
 /// Other threads may still synchronize while a capture is open.
 pub(crate) const HIP_STREAM_CAPTURE_MODE_RELAXED: c_int = 2;
 
+/// `hipDeviceProp_tR0600` layout for ROCm 6 and 7.
+#[repr(C)]
+struct DeviceProp {
+    _head: [u8; 280],
+    _luid_mask: u32,
+    _mem_a: [usize; 2],
+    _regs_warp: [c_int; 2],
+    _mem_pitch: usize,
+    _dims: [c_int; 8],
+    _const_mem: usize,
+    major: c_int,
+    minor: c_int,
+    _tex_align: [usize; 2],
+    _tex: [c_int; 46],
+    _surf_align: usize,
+    _caps_a: [c_int; 16],
+    _shared_mp: usize,
+    _caps_b: [c_int; 12],
+    _shared_optin: usize,
+    _caps_c: [c_int; 4],
+    _shared_res: usize,
+    _caps_d: [c_int; 108],
+    gcn_arch_name: [c_char; 256],
+    _max_shared_mp: usize,
+    _clock_arch: [u32; 2],
+    _hdp: [*mut c_void; 2],
+    _tail: [c_int; 6],
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<DeviceProp>() == 1472);
+    assert!(align_of::<DeviceProp>() == 8);
+    assert!(std::mem::offset_of!(DeviceProp, major) == 360);
+    assert!(std::mem::offset_of!(DeviceProp, minor) == 364);
+    assert!(std::mem::offset_of!(DeviceProp, gcn_arch_name) == 1160);
+};
+
+impl DeviceProp {
+    /// Zeroed properties buffer for `hipGetDevicePropertiesR0600`.
+    fn zeroed() -> Self {
+        // SAFETY: plain C scalars and pointers accept zero.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 type HipSetDevice = unsafe extern "C" fn(c_int) -> HipError;
+type HipGetDeviceProperties = unsafe extern "C" fn(*mut DeviceProp, c_int) -> HipError;
 type HipMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> HipError;
 type HipMemcpyAsync =
     unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> HipError;
@@ -67,6 +114,7 @@ tessera_dl::library! {
         pub hip_set_device: HipSetDevice = "hipSetDevice",
         pub hip_device_get_name: entry::Name = "hipDeviceGetName",
         pub hip_device_get_pci_bus_id: entry::Name = "hipDeviceGetPCIBusId",
+        hip_get_device_properties: HipGetDeviceProperties = "hipGetDevicePropertiesR0600",
         pub hip_module_load_data: entry::Load = "hipModuleLoadData",
         pub hip_module_unload: entry::OnHandle = "hipModuleUnload",
         pub hip_module_get_function: entry::Function = "hipModuleGetFunction",
@@ -119,6 +167,62 @@ impl Runtime {
         let msg = unsafe { message((self.hip_get_error_string)(code)) };
         Err(Error::Rocm(format!("{what} failed: {name} ({code}) {msg}")))
     }
+
+    /// Reads `(arch, target)` from `hipGetDevicePropertiesR0600`.
+    pub(crate) fn device_arch(
+        &self,
+        device: c_int,
+        major: i32,
+        minor: i32,
+    ) -> Result<(String, String), Error> {
+        let mut prop = DeviceProp::zeroed();
+        let code = unsafe { (self.hip_get_device_properties)(&mut prop, device) };
+        self.check(code, "hipGetDevicePropertiesR0600")?;
+        if prop.major != major || prop.minor != minor {
+            return Err(Error::Rocm(format!(
+                "hipGetDevicePropertiesR0600 mismatch: ({}, {}) != ({major}, {minor})",
+                prop.major, prop.minor
+            )));
+        }
+        parse_arch(&prop.gcn_arch_name).ok_or_else(|| {
+            Error::Rocm(format!(
+                "hipGetDevicePropertiesR0600 returned invalid gcnArchName for device {device}"
+            ))
+        })
+    }
+}
+
+/// Extracts `(arch, target)` from a NUL-terminated `gcnArchName` buffer.
+pub fn parse_arch(raw: &[c_char]) -> Option<(String, String)> {
+    let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+    let mut bytes = Vec::with_capacity(len);
+    for &c in &raw[..len] {
+        bytes.push(c as u8);
+    }
+    let text = std::str::from_utf8(&bytes).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut parts = text.split(':');
+    let arch = parts.next()?;
+    let valid_arch = !arch.is_empty()
+        && arch.as_bytes()[0].is_ascii_alphabetic()
+        && arch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !valid_arch {
+        return None;
+    }
+    for feat in parts {
+        let valid_feat = !feat.is_empty()
+            && feat
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'_'));
+        if !valid_feat {
+            return None;
+        }
+    }
+    Some((arch.to_string(), text.to_string()))
 }
 
 /// The process-wide HIP runtime, opened on first use.

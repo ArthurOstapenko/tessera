@@ -218,8 +218,8 @@ fn span_backends() {
     };
     assert_eq!(on("metal", "apple9", 64), RULE);
     assert_eq!(on("metal", "apple9", 8), "conv_rows");
-    assert_eq!(on("rocm", "gfx11_5", 64), RULE);
-    assert_eq!(on("rocm", "gfx11_5", 8), "conv_rows");
+    assert_eq!(on("rocm", "gfx1151", 64), RULE);
+    assert_eq!(on("rocm", "gfx1151", 8), "conv_rows");
     assert_eq!(on("cuda", "sm_121", 64), RULE);
     assert_eq!(on("cuda", "sm_121", 8), "conv_rows");
 }
@@ -230,8 +230,8 @@ fn fused_sconv_matches() {
     let settings = host();
     let rocm = Platform {
         backend: "rocm".into(),
-        arch: "gfx11_5".into(),
-        name: "gfx11_5".into(),
+        arch: "gfx1151".into(),
+        name: "gfx1151".into(),
         ..Platform::assumed(Limits::assumed())
     };
     for (dynamic, post, rule) in [
