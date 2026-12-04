@@ -2790,13 +2790,83 @@ dependencies = [
 name = "tessera-models"
 version = "0.1.0"
 dependencies = [
+ "tessera-models-core",
+ "tessera-models-dense",
+ "tessera-models-diffusion",
+ "tessera-models-encoders",
+ "tessera-models-moe",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-models-core"
+version = "0.1.0"
+dependencies = [
  "scattered-collect",
+ "serde",
+ "serde_json",
+ "tessera-graph",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-models-dense"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-lower",
+ "tessera-models-core",
+ "tessera-models-encoders",
+ "tessera-models-moe",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-models-diffusion"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tessera-models-core",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-models-encoders"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-models-core",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-models-moe"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-models-core",
+ "tessera-models-dense",
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",

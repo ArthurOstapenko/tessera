@@ -3,8 +3,9 @@ use crate::names::{resolve, rules};
 use serde_json::json;
 use std::path::Path;
 use tessera_checkpoint::{Shards, Slice, Stored};
-use tessera_engine::decoder::{Config, Swiglu, stepper};
+use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::keys::Unresolved;
+use tessera_engine::shared::Swiglu;
 use tessera_engine::{Graph, Norm, PathSeg, Weight};
 
 /// The toy decoder, with its own head.

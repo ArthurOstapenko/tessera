@@ -1,8 +1,9 @@
 use crate::gguf::pins;
 use crate::names_test::tensor_name;
 use tessera_checkpoint::{GgufTensor, GgufType, Meta, write_gguf};
-use tessera_engine::decoder::{Config, Swiglu, stepper};
+use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::form::{F32_FORM, Load, named};
+use tessera_engine::shared::Swiglu;
 use tessera_engine::{
     DimExpr, Engine, Error, Graph, Norm, Pick, Recipe, Row, Settings, Tensor, Weight,
 };

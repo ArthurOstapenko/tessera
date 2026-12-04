@@ -5,7 +5,8 @@ use tessera_engine::testing::{collect_ids as ids, gen_events as events, open_eng
 use tessera_engine::{Batch, Engine, Event, Fair, Graph, Request, Row, Tensor};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Compute, Dtype, Launching, Pins, Recipe, Settings, kept};
-use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_models::decoder::{Config, stepper};
+use tessera_models::shared::Swiglu;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;

@@ -7,8 +7,9 @@ use tessera_engine::testing::{
 use tessera_engine::{Batch, Engine, Fair};
 use tessera_graph::Graph;
 use tessera_lower::{Recipe, Settings, kept};
-use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_models::decoder::{Config, stepper};
 use tessera_models::mla;
+use tessera_models::shared::Swiglu;
 use tessera_run::Profile;
 use tessera_trace::Norm;
 

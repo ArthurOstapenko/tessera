@@ -9,7 +9,8 @@ use tessera_engine::form::{BF16_FORM, F32_FORM};
 use tessera_engine::progress::{Event, Open, Progress, Report, State};
 use tessera_engine::{Backend, Compute, DType, Dtype, Engine, Pick as DevicePick, Pins, Recipe};
 use tessera_engine::{Norm, Settings, Site, Weight, mla};
-use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_models::decoder::{Config, stepper};
+use tessera_models::shared::Swiglu;
 use tessera_testkit::{Noise, weights};
 
 /// Owned flags parse, and the most given flags pick.

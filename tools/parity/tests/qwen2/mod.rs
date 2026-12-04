@@ -1,6 +1,7 @@
 //! Qwen2-14B: a decoder with Q, K, and V projection biases.
 
-use tessera_models::decoder::{Config, Swiglu, program_with, stepper_with};
+use tessera_models::decoder::{Config, program_with, stepper_with};
+use tessera_models::shared::Swiglu;
 use tessera_parity::{DRIFT, Spec, Stepper, suite};
 use tessera_trace::Composite::{Attention, Layer, Mlp, Model};
 use tessera_trace::{Graph, Vector};

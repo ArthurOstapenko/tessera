@@ -5,7 +5,7 @@ members = [
     "engine/hooks",
     "engine/gpu/*",
     "engine/ir/*",
-    "engine/models",
+    "engine/models/*",
     "engine/plan/*",
     "engine/rules/*",
     "engine/settings",
@@ -74,7 +74,12 @@ tessera-attention = { path = "engine/rules/attention" }
 tessera-rules = { path = "engine/rules/rules" }
 tessera-lower = { path = "engine/plan/lower" }
 tessera-mem = { path = "engine/ir/mem" }
-tessera-models = { path = "engine/models" }
+tessera-models = { path = "engine/models/models" }
+tessera-models-core = { path = "engine/models/core" }
+tessera-models-dense = { path = "engine/models/dense" }
+tessera-models-diffusion = { path = "engine/models/diffusion" }
+tessera-models-encoders = { path = "engine/models/encoders" }
+tessera-models-moe = { path = "engine/models/moe" }
 tessera-platform = { path = "engine/gpu/platform" }
 tessera-recipe = { path = "frontend/recipe" }
 tessera-references = { path = "tools/references" }

@@ -6,7 +6,8 @@ mod graph_test;
 mod resident_test;
 mod shard_test;
 
-use tessera_models::decoder::{Config, Swiglu, program, stepper};
+use tessera_models::decoder::{Config, program, stepper};
+use tessera_models::shared::Swiglu;
 use tessera_parity::{LOGITS, Spec, Stepper, decoder, suite};
 use tessera_trace::Composite::{Attention, Layer, Mlp, Model};
 use tessera_trace::{Graph, Norm};

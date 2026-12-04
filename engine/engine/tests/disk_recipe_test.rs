@@ -6,7 +6,8 @@ use tessera_engine::testing::{float_weights, loopback_links, open_engine, two_pl
 use tessera_engine::{Batch, DType, Engine, Event, Fair, Graph, Pick, Request, Tensor};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Compute, Draft, Pins, Propose, Recipe, Rule, Settings, T, Tree, Wires, kept};
-use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_models::decoder::{Config, stepper};
+use tessera_models::shared::Swiglu;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

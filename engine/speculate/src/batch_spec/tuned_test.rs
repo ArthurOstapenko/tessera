@@ -4,7 +4,8 @@ use super::mode::{Flight, Mode};
 use super::tuned::lone;
 use tessera_engine::testing::open_engine;
 use tessera_lower::{Recipe, Settings};
-use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_models::decoder::{Config, stepper};
+use tessera_models::shared::Swiglu;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

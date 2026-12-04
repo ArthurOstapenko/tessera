@@ -2,8 +2,9 @@
 
 use std::time::Duration;
 use tessera_engine::comm::{Sockets, Transport};
-use tessera_engine::decoder::{Swiglu, stepper};
+use tessera_engine::decoder::stepper;
 use tessera_engine::kv::{Keep, KvConfig, StoreKind, TierSpec};
+use tessera_engine::shared::Swiglu;
 use tessera_engine::{
     Batch, Engine, Event, Fair, Norm, Pick, Place, Recipe, Request, Settings, Weight,
 };

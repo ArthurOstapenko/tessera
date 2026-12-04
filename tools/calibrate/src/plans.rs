@@ -9,7 +9,7 @@ use tessera_graph::DimName::{self, Context, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Pins, Plan, Recipe, Settings, Tensor, View, Weight, lower, select};
-use tessera_models::decoder::Swiglu;
+use tessera_models::shared::Swiglu;
 use tessera_models::{decoder, eg2};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, fill, weights};

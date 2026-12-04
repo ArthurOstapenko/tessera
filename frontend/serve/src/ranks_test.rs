@@ -1,6 +1,7 @@
 use crate::ranks::{Links, Ranks};
 use std::net::TcpListener;
-use tessera_engine::decoder::{Swiglu, stepper};
+use tessera_engine::decoder::stepper;
+use tessera_engine::shared::Swiglu;
 use tessera_engine::{Asks, Engine, Norm, Pick, Recipe, Row, Settings, Weight};
 use tessera_models::decoder;
 use tessera_testkit::{Noise, tcp_bind, tcp_pair, weights};

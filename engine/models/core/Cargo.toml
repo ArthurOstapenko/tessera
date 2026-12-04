@@ -1,0 +1,14 @@
+[package]
+name = "tessera-models-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Parts that model descriptions share"
+
+[dependencies]
+tessera-graph = { workspace = true }
+tessera-trace = { workspace = true }
+scattered-collect = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

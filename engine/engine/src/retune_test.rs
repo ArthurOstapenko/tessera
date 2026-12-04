@@ -2,7 +2,8 @@ use crate::retune::Loaded;
 use crate::testing::{host_settings, open_engine};
 use tessera_graph::DimName::{Context, Rows, Segments, Seqs};
 use tessera_lower::{Compute, Device, Recipe, Settings, kept, lower};
-use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_models::decoder::{Config, stepper};
+use tessera_models::shared::Swiglu;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

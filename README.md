@@ -142,7 +142,13 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/ir/trace">trace/</a></td><td>tessera-trace</td><td>Builds graphs by running model descriptions</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/ir/trace-derive">trace-derive/</a></td><td>tessera-trace-derive</td><td>#[derive(Weights)] for model descriptions</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/ir/turns">turns/</a></td><td>tessera-turns</td><td>Turns between models on one device, by load cost</td></tr>
-<tr><td>&emsp;<a href="engine/models">models/</a></td><td>tessera-models</td><td>Model descriptions, traced into graphs</td></tr>
+<tr><td colspan="3">&emsp;<a href="engine/models"><b>models/</b></a></td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/models/core">core/</a></td><td>tessera-models-core</td><td>Parts that model descriptions share</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/models/dense">dense/</a></td><td>tessera-models-dense</td><td>Dense decoder and encoder model descriptions</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/models/diffusion">diffusion/</a></td><td>tessera-models-diffusion</td><td>Diffusion model descriptions and their text and image coders</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/models/encoders">encoders/</a></td><td>tessera-models-encoders</td><td>Embedding, document and tagging model descriptions</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/models/models">models/</a></td><td>tessera-models</td><td>Model descriptions, traced into graphs</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/models/moe">moe/</a></td><td>tessera-models-moe</td><td>Latent-attention and routed-expert model descriptions</td></tr>
 <tr><td colspan="3">&emsp;<a href="engine/plan"><b>plan/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/codegen">codegen/</a></td><td>tessera-codegen</td><td>Generates kernel text for every dialect, and counts what it costs</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/comm">comm/</a></td><td>tessera-engine-comm</td><td>Moves bytes between ranks over sockets, shared memory or RDMA</td></tr>

@@ -1,6 +1,7 @@
 //! Integration test for sliding-window drafter tap capping and `--draft`.
 
-use tessera_engine::decoder::{Swiglu, stepper};
+use tessera_engine::decoder::stepper;
+use tessera_engine::shared::Swiglu;
 use tessera_engine::{Drafter, Speculate};
 use tessera_engine::{Engine, Event, Norm, Pick, Recipe, Request, Settings, Weight};
 use tessera_models::decoder;

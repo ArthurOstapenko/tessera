@@ -14,7 +14,6 @@ use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
-use tessera_models::dflash;
 use tessera_run::{Error as RunError, Run, Sum, open};
 
 /// Greedy walk returning tokens and softmax log-probs.
@@ -462,7 +461,11 @@ impl Drafter {
         tessera_run::configure(settings);
         let graph = match place {
             Some(place) => {
-                let sharded = dflash::shard(&graph, &place.parts, &recipe.pins.shares(&graph))?;
+                let sharded = tessera_models::dflash_shard::shard(
+                    &graph,
+                    &place.parts,
+                    &recipe.pins.shares(&graph),
+                )?;
                 place.log_whole(&graph, "drafter ", &sharded.whole);
                 place.resolve(sharded.graph, &recipe.sums)
             }

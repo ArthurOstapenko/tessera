@@ -1,7 +1,8 @@
 use crate::repack::{self, Repack};
 use crate::{Bundle, Weights, repack_weights};
-use tessera_engine::decoder::{Config, Swiglu, stepper};
+use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::form::{BF16_FORM, Load, named};
+use tessera_engine::shared::Swiglu;
 use tessera_engine::{Bf16, Norm, PathSeg, Pins, Stack, Tensor, Weight, WeightShare};
 use tessera_testkit::{Noise, weights};
 use tessera_tokenize::hf::Hf;

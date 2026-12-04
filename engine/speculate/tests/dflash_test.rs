@@ -20,9 +20,10 @@ use tessera_graph::{Graph, Parts, PathSeg, Role};
 use tessera_interp::{Store, Tensor, run, run_kept, run_ranks};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Cache, Cluster, Device, Pins, Settings, Wants, Weight};
-use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash::{self, TargetSpec};
 use tessera_models::mla;
+use tessera_models::shared::Swiglu;
 use tessera_run_device::testing::runs;
 use tessera_speculate::{BatchDFlash, Drafter, SpecStats, Speculate};
 use tessera_testkit::{Noise, weights};
@@ -357,7 +358,7 @@ fn toy_feeds(tap_w: usize) -> Vec<Tensor> {
 
 fn verify_local_topk(g: &Graph, seed: u64, k: usize, selector: bool) {
     let parts = Parts::even(2);
-    let sharded = dflash::shard(g, &parts, &|_, _, _, _| true)
+    let sharded = tessera_models::dflash_shard::shard(g, &parts, &|_, _, _, _| true)
         .unwrap()
         .graph
         .wired(tessera_graph::DType::F32);
@@ -416,7 +417,7 @@ fn tp_drafter_matches_one() {
 
     let d4_g = dflash::stepper::<Norm>(&dspark_cfg(&spec, 24));
     let parts = Parts::even(2);
-    let d4_sharded = dflash::shard(&d4_g, &parts, &|_, _, _, _| true)
+    let d4_sharded = tessera_models::dflash_shard::shard(&d4_g, &parts, &|_, _, _, _| true)
         .unwrap()
         .graph
         .wired(tessera_graph::DType::F32);
@@ -476,7 +477,7 @@ fn tp_drafter_matches_one() {
         group_size: 16,
     });
     let rot_g = dflash::stepper_rotated::<Norm>(&rot_cfg);
-    let sharded = dflash::shard(&rot_g, &Parts::even(2), &|_, _, _, _| true)
+    let sharded = tessera_models::dflash_shard::shard(&rot_g, &Parts::even(2), &|_, _, _, _| true)
         .unwrap()
         .graph;
     for name in [
@@ -514,12 +515,13 @@ fn rotated_hadamard_guard() {
     });
     let rot_g = dflash::stepper_rotated::<Norm>(&rot_cfg);
     // TP=4 cuts 128-wide Hadamard blocks, leaving weights replicated.
-    let sharded = dflash::shard(&rot_g, &Parts::even(4), &|_, _, _, count| {
-        count.is_multiple_of(16)
-    })
-    .unwrap()
-    .graph
-    .wired(tessera_graph::DType::F32);
+    let sharded =
+        tessera_models::dflash_shard::shard(&rot_g, &Parts::even(4), &|_, _, _, count| {
+            count.is_multiple_of(16)
+        })
+        .unwrap()
+        .graph
+        .wired(tessera_graph::DType::F32);
     for name in [
         "fc.w",
         "fc.svh",
@@ -643,7 +645,7 @@ fn dflash_tp3_ragged() {
     cfg.stack.head_dim = 4;
     cfg.stack.ffn = 64;
     let g = dflash::stepper::<Norm>(&cfg);
-    let sharded = dflash::shard(&g, &Parts::even(3), &|_, _, _, _| true)
+    let sharded = tessera_models::dflash_shard::shard(&g, &Parts::even(3), &|_, _, _, _| true)
         .unwrap()
         .graph
         .wired(tessera_graph::DType::F32);
@@ -667,7 +669,7 @@ fn dflash_tp3_ragged() {
 fn bf16_store_tp2() {
     let spec = target_spec(1024, 16, 2, false);
     let g = dflash::stepper::<Norm>(&dflash::Config::toy(&spec, 4, 0, 1, 24));
-    let sh = dflash::shard(&g, &Parts::even(2), &|_, _, _, _| true)
+    let sh = tessera_models::dflash_shard::shard(&g, &Parts::even(2), &|_, _, _, _| true)
         .unwrap()
         .graph
         .wired(tessera_graph::DType::F32);

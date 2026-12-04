@@ -16,8 +16,9 @@ use tessera_graph::{
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Device, Pins, Recipe, Settings, kept, lower, rules};
-use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_models::decoder::{Config, stepper};
 use tessera_models::mla;
+use tessera_models::shared::Swiglu;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::DimName::Picks;

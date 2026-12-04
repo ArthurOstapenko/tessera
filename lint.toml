@@ -32,11 +32,7 @@ file_limits = [
 
 # Larger `max` lines for one file, or one crate directory ending in `/`.
 # Each needs a maintainer's approval and a reason.
-line_limits = [
-    { path = "engine/models/", max = 20000, reason = """\
-Model definitions grow with each new model. \
-This holds until they split into more crates.""" },
-]
+line_limits = []
 
 # Per language in a crate's macros/ directory, outside the crate limits.
 max_macro_files = 5
@@ -142,9 +138,9 @@ kernel_text.allow = [
 # repeated-fn and type-copy. Copies inside one file, or to
 # other files, still fail. A `!` glob removes files.
 spec_paths = [
-    "engine/models/src/*.rs",
-    "!engine/models/src/shared.rs",
-    "!engine/models/src/keys.rs",
+    "engine/models/*/src/*.rs",
+    "!engine/models/core/src/shared.rs",
+    "!engine/models/core/src/keys.rs",
     "examples/recipes/*/model/",
     "tools/parity/tests/*/mod.rs",
 ]

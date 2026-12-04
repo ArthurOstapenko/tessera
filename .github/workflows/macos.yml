@@ -42,4 +42,4 @@ jobs:
       - if: ${{ !inputs.light }}
         run: cargo nextest run --workspace --profile ci
       - run: cargo nextest run -p tessera-linear --test platforms_test --profile ci --no-capture
-      - run: cargo nextest run -p tessera-models --test kernels_test --profile ci --no-capture
+      - run: cargo nextest run -p tessera-models-dense --test kernels_test --profile ci --no-capture

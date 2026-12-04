@@ -4,7 +4,8 @@ use crate::arch::{Arch, Ask, Built, Spot, arch, find, known, unknown};
 use crate::parts::{Cut, Part, from_offer};
 use crate::{config, held};
 use std::error::Error;
-use tessera_engine::decoder::{Config, Moe, SparseMoe, Swiglu, stepper_with, taps_with};
+use tessera_engine::decoder::{Config, Moe, SparseMoe, stepper_with, taps_with};
+use tessera_engine::shared::Swiglu;
 use tessera_engine::{Graph, Norm, Vector};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;

@@ -51,7 +51,8 @@ fn dspark_feeds(tap_w: usize, ctx: usize, noise: &mut Noise) -> Vec<Tensor> {
 /// TP=`ranks` sharded DSpark drafter matches the unsharded graph.
 fn dspark_tp_parity(label: &str, cfg: &dflash::Config, ranks: usize, seed: u64) {
     let g = dflash::stepper::<Norm>(cfg);
-    let sh = dflash::shard(&g, &Parts::even(ranks), &|_, _, _, _| true).unwrap();
+    let sh =
+        tessera_models::dflash_shard::shard(&g, &Parts::even(ranks), &|_, _, _, _| true).unwrap();
     let sharded = sh.graph.wired(DType::F32);
     let tap_w = g
         .dims

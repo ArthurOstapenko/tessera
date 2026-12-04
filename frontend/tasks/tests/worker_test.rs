@@ -1,7 +1,8 @@
 //! Verifies nested `Worker::spawn` inherits offline check scope.
 
 use tessera_engine::check::{self, CheckConfig};
-use tessera_engine::decoder::{Config, Swiglu, stepper};
+use tessera_engine::decoder::{Config, stepper};
+use tessera_engine::shared::Swiglu;
 use tessera_engine::{Backend, Engine, Norm, Pick, Recipe, Settings};
 use tessera_tasks::Worker;
 

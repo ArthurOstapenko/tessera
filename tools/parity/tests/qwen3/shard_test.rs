@@ -3,7 +3,8 @@
 use tessera_graph::{Graph, Parts, Placement, shard};
 use tessera_interp::{Tensor, run, run_ranks};
 use tessera_lower::{Device, Plan, View, lower};
-use tessera_models::decoder::{Config, Swiglu, program, stepper};
+use tessera_models::decoder::{Config, program, stepper};
+use tessera_models::shared::Swiglu;
 use tessera_parity::{pair, step_ranks};
 use tessera_run::Loopback;
 use tessera_run_device::testing::{host, runs};

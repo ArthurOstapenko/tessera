@@ -12,7 +12,8 @@ use tessera_engine::turns::{Rules, Turns};
 use tessera_engine::{
     Engine, Graph, KnobEntry, KnobTable, Knobs, Norm, Pick, Recipe, Settings, Target,
 };
-use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_models::decoder::{Config, stepper};
+use tessera_models::shared::Swiglu;
 use tessera_tasks::api::{Finish, Generator, Params, Sink, Step};
 
 /// The mocks, with a tuner over a host toy model.

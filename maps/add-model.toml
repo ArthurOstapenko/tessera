@@ -1,10 +1,10 @@
 # Add a model family with presets, bundle names and parity tests.
 [task.add-model]
 steps = [
-  { do = "implement", with = "tessera_trace::Weights", like = "engine/models/src/nanogpt.rs" },
-  { do = "define", with = "tessera_trace::declare", like = "tessera_models::nanogpt::program" },
-  { do = "list", at = "engine/models/src/lib.rs", like = "engine/models/src/nanogpt.rs" },
-  { do = "register", with = "tessera_models::preset::preset!", like = "engine/models/src/nanogpt.rs" },
+  { do = "implement", with = "tessera_trace::Weights", like = "engine/models/dense/src/nanogpt.rs" },
+  { do = "define", with = "tessera_trace::declare", like = "tessera_models_dense::nanogpt::program" },
+  { do = "list", at = "engine/models/dense/src/lib.rs", like = "engine/models/dense/src/nanogpt.rs" },
+  { do = "register", with = "tessera_models_core::model_preset!", like = "engine/models/dense/src/nanogpt.rs" },
   { do = "register", with = "tessera_bundle::arch::arch!", like = "frontend/bundle/src/family/qwen35.rs" },
   { do = "list", at = "frontend/bundle/src/family/mod.rs", like = "frontend/bundle/src/family/qwen35.rs" },
   { do = "place", at = "frontend/bundle/names/*.json", like = "frontend/bundle/src/family/qwen35.rs" },
@@ -13,4 +13,4 @@ steps = [
   { do = "run", pkg = "tessera-parity", mode = "test" },
   { do = "run", pkg = "tessera-cli", mode = "bin", args = ["--model", "<dir>", "task", "ask", "<prompt>"] },
 ]
-each = [{ of = "tessera_models::preset::PRESETS", has = "tessera_parity::Spec" }]
+each = [{ of = "tessera_models_core::preset::PRESETS", has = "tessera_parity::Spec" }]

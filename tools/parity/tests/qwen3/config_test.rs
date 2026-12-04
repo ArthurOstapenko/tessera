@@ -1,5 +1,6 @@
 use tessera_bundle::Overrides;
-use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_models::decoder::{Config, stepper};
+use tessera_models::shared::Swiglu;
 use tessera_trace::Norm;
 
 #[test]

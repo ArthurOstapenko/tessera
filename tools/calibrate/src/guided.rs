@@ -3,7 +3,8 @@
 use std::time::Instant;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::{Allowed, Engine, Error, FEW, Pins, Recipe, Row, Settings, Weight};
-use tessera_models::decoder::{self, Config, Swiglu};
+use tessera_models::decoder::{self, Config};
+use tessera_models::shared::Swiglu;
 use tessera_testkit::{Noise, weights_with};
 use tessera_trace::Norm;
 
