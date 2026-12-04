@@ -42,6 +42,8 @@ fn bf16_n256_bounds() {
     assert_eq!(bf16_n256::pick_sk(512, 256, 8192), 12);
     assert_eq!(bf16_n256::pick_sk(6144, 256, 8192), 1);
     assert_eq!(bf16_n256::pick_sk(2048, 256, 64), 1);
+    assert_eq!(bf16_n256::pick_sk_for(2048, 256, 8192, 80), 5);
+    assert_eq!(bf16_n256::pick_sk_for(2048, 256, 8192, 128), 8);
 }
 
 #[test]

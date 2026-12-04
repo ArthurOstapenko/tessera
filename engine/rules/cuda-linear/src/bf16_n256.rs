@@ -61,6 +61,15 @@ pub(crate) fn pick_sk(m: usize, n: usize, k: usize) -> usize {
     )
 }
 
+pub(crate) fn pick_sk_for(m: usize, n: usize, k: usize, target: usize) -> usize {
+    let (base, chunks) = (m.div_ceil(128), k / 32);
+    if base >= target || chunks < 4 {
+        return 1;
+    }
+    let by_buf = (24 * 1024 * 1024) / m.saturating_mul(n).saturating_mul(4).max(1);
+    (target / base).clamp(1, (chunks / 2).min(12).min(by_buf).max(1))
+}
+
 pub(crate) fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     let ok = (MIN_ROWS..=MAX_M).contains(&m)
         && (MIN_N..=MAX_N_TILE).contains(&n)
@@ -176,7 +185,7 @@ fn bf_load(k: &CudaBf16N256, _: usize) -> Option<Load> {
     Some(load)
 }
 
-fn pick_site(tree: &Tree, mat: T) -> Option<Bf16N256Site> {
+fn pick_site_for<const TARGET: usize>(tree: &Tree, mat: T) -> Option<Bf16N256Site> {
     let MatmulBase {
         x,
         w,
@@ -187,13 +196,16 @@ fn pick_site(tree: &Tree, mat: T) -> Option<Bf16N256Site> {
         x_mx8,
         form,
     } = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if x_mx8 || form.name() != "bf16" {
+    if x_mx8 || form.name() != "bf16" || (!x_bf16 && tree.compute_at(mat) != Compute::Bf16) {
         return None;
     }
-    if !x_bf16 && tree.compute_at(mat) != Compute::Bf16 {
-        return None;
-    }
-    let ks = pick_sk(m, n, k);
+    let base_ks = pick_sk(m, n, k);
+    let ks = if TARGET == 0 {
+        base_ks
+    } else {
+        let ks = pick_sk_for(m, n, k, TARGET);
+        (ks > base_ks).then_some(ks)?
+    };
     check_bounds(m, n, k, ks)?;
     Some(Bf16N256Site {
         mat,
@@ -208,23 +220,24 @@ fn pick_site(tree: &Tree, mat: T) -> Option<Bf16N256Site> {
     })
 }
 
-fn propose_bf16_n256(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, epi) = match_mm_site(tree, at, pick_site)?;
+fn propose_for<const TARGET: usize>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (site, epi) = match_mm_site(tree, at, pick_site_for::<TARGET>)?;
     if !epi_supported(tree, at, site.mat, &epi) {
         return None;
     }
-    if site.ks > 1 {
-        let mm = CudaBf16N256 {
-            m: site.m,
-            n: site.n,
-            k: site.k,
-            ks: site.ks,
-            mode: 0,
-            x_bf16: site.x_bf16,
-            y_bf16: false,
-            o_bf16: false,
-            form: site.form,
-        };
+    let split = site.ks > 1;
+    let mm = CudaBf16N256 {
+        m: site.m,
+        n: site.n,
+        k: site.k,
+        ks: site.ks,
+        mode: if split { 0 } else { epi.mode },
+        x_bf16: site.x_bf16,
+        y_bf16: !split && epi.y_bf16,
+        o_bf16: !split && epi.o_bf16,
+        form: site.form,
+    };
+    if split {
         return Some(vec![
             Draft::new(
                 mm,
@@ -234,17 +247,7 @@ fn propose_bf16_n256(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             split_red_draft(false, site.m, site.n, site.ks, &epi, 0),
         ]);
     }
-    let kernel = CudaBf16N256 {
-        m: site.m,
-        n: site.n,
-        k: site.k,
-        ks: 1,
-        mode: epi.mode,
-        x_bf16: site.x_bf16,
-        y_bf16: epi.y_bf16,
-        o_bf16: epi.o_bf16,
-        form: site.form,
-    };
+    let kernel = mm;
     let reads = [site.x, site.w]
         .into_iter()
         .chain(epi.other)
@@ -252,4 +255,16 @@ fn propose_bf16_n256(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(vec![Draft::new(kernel, reads, site.m * site.n)])
 }
 
+fn propose_bf16_n256(t: &Tree, a: T) -> Option<Vec<Draft>> {
+    propose_for::<0>(t, a)
+}
+fn propose_bf16_n256_w80(t: &Tree, a: T) -> Option<Vec<Draft>> {
+    propose_for::<80>(t, a)
+}
+fn propose_bf16_n256_w128(t: &Tree, a: T) -> Option<Vec<Draft>> {
+    propose_for::<128>(t, a)
+}
+
 cuda_rule!("cuda_mm_bf16_n256", propose_bf16_n256);
+cuda_rule!("cuda_mm_bf16_n256_w80", propose_bf16_n256_w80);
+cuda_rule!("cuda_mm_bf16_n256_w128", propose_bf16_n256_w128);

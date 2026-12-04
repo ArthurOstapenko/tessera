@@ -397,6 +397,24 @@ fn run_parity_case(settings: &Settings, spec: ParitySpec) {
 fn bf16_n256_lowering() {
     check_selection();
     check_guards();
+    let mut rtx3090 = cuda_plat("sm_86", "NVIDIA GeForce RTX 3090", 99 * 1024);
+    (rtx3090.units, rtx3090.bandwidth) = (82, 936e9);
+    let dev = Device::guess(&Settings::default())
+        .on(rtx3090)
+        .pinned(pins_bf(F32_FORM, F32_FORM))
+        .with_compute(Compute::Bf16);
+    let plan = lower(
+        &bf_graph(256, 8192, EpiMode::Plain, DType::F32),
+        0,
+        &[(Rows, 2048)],
+        &dev,
+    )
+    .expect("lower 3090 sk");
+    assert_eq!(step_entry(&plan.steps[0]), "cuda_bf16_n256_sk");
+    assert_eq!(
+        plan.steps[0].kernel.shape().expect("grid"),
+        Shape::grid((5, 16), 512)
+    );
 }
 
 #[test]
