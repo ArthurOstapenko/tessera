@@ -160,12 +160,15 @@ pub(super) struct Begin<'a> {
     pub steps: Steps,
 }
 
-/// Refuses `--guided` where guides cannot run, then joins the ranks.
+/// Refuses flags speculation cannot honor, then joins the ranks.
 pub(super) fn begin<'a>(
     load: &'a Load,
     settings: &Settings,
     batched: bool,
 ) -> Result<Begin<'a>, String> {
+    if load.on("--prefix-marks") {
+        return Err("--prefix-marks does not combine with --draft or --mtp".into());
+    }
     let mode = match (batched, load.options.ranks.alone()) {
         (true, _) => Some("batched speculative decoding"),
         (false, false) => Some("speculative decoding over ranks"),

@@ -28,6 +28,7 @@ super::entry!(Entry {
     flags: &[
         Flag::switch("--guided"),
         Flag::switch("--reuse-prefix"),
+        Flag::count("--prefix-marks", "<MiB>"),
         Flag::switch("--tune"),
         Flag::text("--manifest", "<name>"),
         Flag::text("--weight-dtype", "<form>"),
@@ -628,7 +629,7 @@ impl Source<'_> {
         self.engine_as(&self.recipe, links, p)
     }
 
-    /// As `engine`, under `recipe`.
+    /// As `engine`, under `recipe`. Checks `--prefix-marks`, so retunes roll back.
     fn engine_as(
         &self,
         recipe: &Recipe,
@@ -656,6 +657,10 @@ impl Source<'_> {
         loading.map_err(|e| e.to_string())?;
         // Any rank's KV failure fails every rank's sync.
         let kv_on = kv_ready(o, &self.settings, &mut engine, progress)?;
+        let reuse = o.given.contains_key("--reuse-prefix") || kv_on;
+        if o.given.contains_key("--prefix-marks") && !(reuse && engine.marks_fit()) {
+            return Err("--prefix-marks needs --reuse-prefix and dense one-rank state".into());
+        }
         Ok((engine, kv_on))
     }
 
@@ -854,6 +859,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         false => None,
     };
     let tune = tuner.clone().map(|t| t as Arc<dyn Tune>);
+    let marks = load.count("--prefix-marks", 0).saturating_mul(1 << 20);
     let mut jobs = seated(load, generate, scores, Waker::Seat(seat.asker()), tune);
     let mut parked = Parked::default();
     loop {
@@ -863,6 +869,9 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         }
         if load.on("--reuse-prefix") || kv_on {
             batch.reuse();
+        }
+        if marks > 0 {
+            batch.mark_prefixes(marks);
         }
         let stopped = serve(batch, &mut jobs, &seat, tuner.as_deref())?;
         let start = Instant::now();

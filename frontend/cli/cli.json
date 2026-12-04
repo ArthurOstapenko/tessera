@@ -110,6 +110,10 @@
           "takes": false
         },
         {
+          "flag": "--prefix-marks",
+          "takes": true
+        },
+        {
           "flag": "--tune",
           "takes": false
         },

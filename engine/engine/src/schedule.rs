@@ -15,6 +15,7 @@ use tessera_graph::DimName::{Context, Segments};
 use tessera_graph::Role;
 use tessera_lower::{PEEK, Report, Wants};
 
+mod marks;
 mod runtime;
 mod warm;
 
@@ -48,6 +49,8 @@ pub struct Seq {
     edits: Vec<Edit>,
     /// Per-sequence token sampler.
     sampler: Sampler,
+    /// Prompt boundaries to save, last first.
+    marks: Vec<usize>,
 }
 
 impl Seq {
@@ -268,6 +271,8 @@ pub struct Batch<'a> {
     budget: Option<usize>,
     /// Waiting answers stay waiting.
     closed: bool,
+    /// Saved prompt prefixes, when asked.
+    marks: Option<marks::Marks>,
 }
 
 impl Engine {
@@ -414,6 +419,7 @@ impl<'a> Batch<'a> {
             reuse_exact: false,
             budget: None,
             closed: false,
+            marks: None,
         };
         if shared {
             batch.init_kept();
@@ -575,12 +581,13 @@ impl<'a> Batch<'a> {
         if ad.skip == 0 || ad.source_slot != ad.slot {
             self.engine.clear_state_snaps(ad.slot);
         }
-        if let Some(id) = ad.restored
+        let (skip, restored) = self.load_mark(ad.slot, tokens, (ad.skip, ad.restored))?;
+        if let Some(id) = restored
             && !self.engine.restore_state(ad.slot, ad.source_slot, id)?
         {
             return Err(Error::RowPlace);
         }
-        let skip = self.restore_disk(ad.slot, tokens, ad.skip)?;
+        let skip = self.restore_disk(ad.slot, tokens, skip)?;
         if skip > 0 {
             self.engine.seed_ple(ad.slot, &tokens[..skip]);
         }
@@ -630,6 +637,7 @@ impl<'a> Batch<'a> {
             seq.history = tokens[..skip].to_vec();
             seq.pending = tokens[skip..].iter().copied().collect();
             seq.fed = skip;
+            seq.marks = self.plan_marks(&tokens, skip, &seq.request);
             self.engine
                 .set_slot_visual(ad.slot, seq.request.visual.clone());
             self.active.push(seq);
@@ -640,6 +648,7 @@ impl<'a> Batch<'a> {
         while let Some((ad, limit)) = self.place() {
             let (request, sink) = self.waiting.pop_front().expect("a waiting answer");
             let skip = self.adopt(&ad, &request.tokens[..limit])?;
+            let marks = self.plan_marks(&request.tokens, skip, &request);
             PROMPT.add(request.tokens.len() as u64);
             let sampler = Sampler::new(request.sampling);
             let mut seq = Seq {
@@ -655,6 +664,7 @@ impl<'a> Batch<'a> {
                 next: Allowed::Any,
                 edits: Vec::new(),
                 sampler,
+                marks,
             };
             self.engine
                 .set_slot_visual(ad.slot, seq.request.visual.clone());
@@ -855,7 +865,7 @@ impl<'a> Batch<'a> {
         let (budget, mixed) = self.rows();
         let rows = loop {
             let mut rows = self.policy.pick(&self.active, mixed);
-            self.split_exact_tail(&mut rows);
+            self.trim_rows(&mut rows);
             if rows.is_empty() {
                 return Ok(read);
             }
@@ -900,7 +910,7 @@ impl<'a> Batch<'a> {
                 }
                 let n = rows.iter().filter(|r| r.slot == seq.slot).count();
                 seq.advance(n, Target::Ids(&[]), None);
-                self.save_seq_snap(at)?;
+                self.save_points(at, true)?;
             }
             return Ok(true);
         }
@@ -965,12 +975,12 @@ impl<'a> Batch<'a> {
                     match self.active[i].advance(n, picked.target(k), lp) {
                         Some(reason) => {
                             (self.active[i].sink)(Event::Done(reason));
+                            // A boundary due on the last pick still saves.
+                            self.save_points(i, false)?;
                             self.finish(i);
                         }
                         None => {
-                            if at_prefill {
-                                self.save_seq_snap(i)?;
-                            }
+                            self.save_points(i, at_prefill)?;
                             i += 1;
                         }
                     }

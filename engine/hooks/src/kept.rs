@@ -218,6 +218,9 @@ pub struct Kept {
     laned: Option<Vec<usize>>,
     /// Paged: slots share fewer physical pages than full capacity.
     shared: bool,
+    /// The last exact tail a miss evicted, if held.
+    evicted: Option<(u32, Vec<u32>)>,
+    holds_evicted: bool,
     hits: u64,
     misses: u64,
 }
@@ -235,6 +238,8 @@ impl Kept {
             free: Vec::new(),
             laned: None,
             shared: false,
+            evicted: None,
+            holds_evicted: false,
             hits: 0,
             misses: 0,
         }
@@ -374,9 +379,7 @@ impl Kept {
             }
             let run = self.pool.reserve(TAG, 1, worst).ok()?;
             let slot = self.pool.pages(run).ok()?[0];
-            if let Some(old) = self.exact[slot as usize].take() {
-                let _ = self.pool.release(old.run);
-            }
+            self.evict(slot);
             self.runs[slot as usize] = Some(run);
             self.count(0);
             return Some(ExactAdopt {
@@ -451,9 +454,7 @@ impl Kept {
         }
         let idx = self.pick_miss_slot();
         let slot = self.free[idx];
-        if let Some(old) = self.exact[slot as usize].take() {
-            let _ = self.pool.release(old.run);
-        }
+        self.evict(slot);
         let run = self.pool.reserve(TAG, 0, need).ok()?;
         self.free.remove(idx);
         self.runs[slot as usize] = Some(run);
@@ -524,6 +525,24 @@ impl Kept {
             }
         }
         best.map(|(i, _)| i)
+    }
+
+    /// Drops `slot`'s exact tail, keeping its tokens for `take_evicted`.
+    fn evict(&mut self, slot: u32) {
+        if let Some(old) = self.exact[slot as usize].take() {
+            let _ = self.pool.release(old.run);
+            self.evicted = self.holds_evicted.then_some((slot, old.tail));
+        }
+    }
+
+    /// Keeps each evicted tail's tokens for `take_evicted`.
+    pub fn hold_evicted(&mut self) {
+        self.holds_evicted = true;
+    }
+
+    /// Slot and tokens of the tail the last miss dropped.
+    pub fn take_evicted(&mut self) -> Option<(u32, Vec<u32>)> {
+        self.evicted.take()
     }
 
     /// Prefers an unused slot over a warm exact tail.
