@@ -92,11 +92,11 @@ TESSERA_FN void decode_k2_mul1_half(u32 raw, u32 i0, u32 i1, u32 sh, u32& r_lo, 
     u32 a = __shfl_sync(0xFFFFFFFFu, raw, i0);
     u32 b = __shfl_sync(0xFFFFFFFFu, raw, i1);
     u32 hi = shf_l(b, a, sh);
-    u32 h01 = decode_pair_f16x2<BOOK_MUL1>(hi >> 16u, (hi >> 14u) & 0xFFFFu);
-    u32 h23 = decode_pair_f16x2<BOOK_MUL1>((hi >> 12u) & 0xFFFFu, (hi >> 10u) & 0xFFFFu);
+    u32 h01 = decode_pair_f16x2<BOOK_MUL1>(hi >> 16u, (hi << 2u) >> 16u);
+    u32 h23 = decode_pair_f16x2<BOOK_MUL1>((hi << 4u) >> 16u, (hi << 6u) >> 16u);
     r_lo = h2x2_e4m3x4(h01, h23);
-    u32 h45 = decode_pair_f16x2<BOOK_MUL1>((hi >> 8u) & 0xFFFFu, (hi >> 6u) & 0xFFFFu);
-    u32 h67 = decode_pair_f16x2<BOOK_MUL1>((hi >> 4u) & 0xFFFFu, (hi >> 2u) & 0xFFFFu);
+    u32 h45 = decode_pair_f16x2<BOOK_MUL1>(prmt(hi, 0u, 0x4421u), prmt(hi << 2u, 0u, 0x4421u));
+    u32 h67 = decode_pair_f16x2<BOOK_MUL1>(prmt(hi << 4u, 0u, 0x4421u), prmt(hi << 6u, 0u, 0x4421u));
     r_hi = h2x2_e4m3x4(h45, h67);
 }
 
