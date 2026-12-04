@@ -19,13 +19,14 @@ permissions:
 
 # Each run checks every pair. A run in progress finishes and writes
 # its notices. Then the newest waiting run starts, and GitHub drops
-# older waiting runs.
-concurrency:
-  group: conflict-notice
-  cancel-in-progress: false
-
+# older waiting runs. Concurrency sits on the job so skipped
+# release-please triggers never displace a waiting sweep.
 jobs:
   notice:
+    if: github.event_name != 'pull_request_target' || github.event.pull_request.head.ref != 'release-please--branches--main--components--tessera'
+    concurrency:
+      group: conflict-notice
+      cancel-in-progress: false
     # An orble runner for this org's branches. A fork's code runs on
     # a hosted runner instead.
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}

@@ -112,10 +112,24 @@ clear_rebase_hold() {
     echo "#$1: removed held-rebase."
 }
 
+# Fetches main and all open PR heads in one call, falling back per PR on error.
+if [ -s "$tmp/open" ]; then
+    set -- "$MAIN"
+    awk '!seen[$2]++ { print $2 }' "$tmp/open" >"$tmp/shas"
+    while read -r sha; do
+        set -- "$@" "$sha"
+    done <"$tmp/shas"
+    if ! git fetch -q origin "$@"; then
+        git fetch -q origin "$MAIN" || fail "Could not fetch $MAIN."
+        while read -r n sha _; do
+            git fetch -q origin "$sha" || fail "Could not fetch #$n."
+        done <"$tmp/open"
+    fi
+fi
+
 # Marks PRs that conflict with main with held-rebase and clears it when clean.
 : >"$tmp/ready"
 while read -r n sha held _; do
-    git fetch -q origin "$MAIN" "$sha" || fail "Could not fetch #$n."
     code=0
     git merge-tree --write-tree "$main" "$sha" >/dev/null || code=$?
     [ "$code" -le 1 ] || fail "git merge-tree failed on #$n."
@@ -126,10 +140,28 @@ while read -r n sha held _; do
     fi
     clear_rebase_hold "$n" "$held"
     echo "$n $sha" >>"$tmp/ready"
-    git diff --name-only "$main...$sha" >"$tmp/diff" || fail "git diff failed on #$n."
-    sort "$tmp/diff" >"$tmp/files-$n"
+    git diff --no-renames --name-only "$main...$sha" >"$tmp/diff" || fail "git diff failed on #$n."
+    LC_ALL=C sort -u "$tmp/diff" >"$tmp/files-$n"
+    awk '{
+        p = $0
+        if (sub(/\/[^\/]+$/, "", p)) print p
+        else print "."
+    }' "$tmp/files-$n" | LC_ALL=C sort -u >"$tmp/dirs-$n"
+    awk '{
+        p = $0
+        while (sub(/\/[^\/]+$/, "", p)) print p
+    }' "$tmp/files-$n" | LC_ALL=C sort -u >"$tmp/anc-$n"
     : >"$tmp/lines-$n"
 done <"$tmp/open"
+
+# Returns 0 when two PRs share a path, parent directory, or file/directory edge.
+pairs_overlap() {
+    LC_ALL=C comm -12 "$tmp/files-$1" "$tmp/files-$2" | grep -q . && return 0
+    LC_ALL=C comm -12 "$tmp/dirs-$1" "$tmp/dirs-$2" | grep -q . && return 0
+    LC_ALL=C comm -12 "$tmp/files-$1" "$tmp/anc-$2" | grep -q . && return 0
+    LC_ALL=C comm -12 "$tmp/anc-$1" "$tmp/files-$2" | grep -q . && return 0
+    return 1
+}
 
 # Prints the paths on stdin as code spans, on one line. The fence is
 # one backtick longer than the longest backtick run in the path, so
@@ -147,16 +179,17 @@ quote() {
 while read -r a asha; do
     while read -r b bsha; do
         [ "$a" -lt "$b" ] || continue
+        pairs_overlap "$a" "$b" || continue
         code=0
         tools/scripts/merge-conflicts.sh "$main" "$asha" "$bsha" >"$tmp/pair" || code=$?
         [ "$code" -le 1 ] || fail "merge-conflicts.sh failed on #$a and #$b."
-        sed "s|^$bsha ||" "$tmp/pair" | sort >"$tmp/conflicts"
+        sed "s|^$bsha ||" "$tmp/pair" | LC_ALL=C sort -u >"$tmp/conflicts"
         if [ -s "$tmp/conflicts" ]; then
             files=$(quote <"$tmp/conflicts")
             echo "- conflict #$b: $files" >>"$tmp/lines-$a"
             echo "- conflict #$a: $files" >>"$tmp/lines-$b"
         fi
-        comm -12 "$tmp/files-$a" "$tmp/files-$b" | comm -23 - "$tmp/conflicts" >"$tmp/both"
+        LC_ALL=C comm -12 "$tmp/files-$a" "$tmp/files-$b" | LC_ALL=C comm -23 - "$tmp/conflicts" >"$tmp/both"
         if [ -s "$tmp/both" ]; then
             files=$(quote <"$tmp/both")
             echo "- shared #$b: $files" >>"$tmp/lines-$a"
