@@ -286,3 +286,63 @@ fn mtp_shifted_adopt() {
     let m = k.admit_mtp(&[1, 2, 3, 4, 9], true, true).unwrap();
     assert_eq!((m.skip, m.restored), (0, None));
 }
+
+/// Host landmarks one slot keeps after `turns` growing agent turns.
+fn landmarks_after(turns: u32, resend: bool) -> (usize, usize, usize) {
+    use crate::SnapTrack;
+    let mut kept = Kept::new(1, 1 << 20);
+    let mut host = std::collections::HashSet::new();
+    let mut prompt: Vec<u32> = (0..6000).map(|i| i % 50 + 1).collect();
+    let mut ends = Vec::new();
+    for turn in 0..turns {
+        let len = prompt.len();
+        ends.push(len);
+        let a = kept.admit_exact_snap(&prompt, len - 1).unwrap();
+        // Later turns resume no earlier than the last prompt end.
+        assert!(turn == 0 || a.skip + 1100 >= len, "turn {turn} missed");
+        if a.skip == 0 || a.source_slot != a.slot {
+            host.retain(|&(s, _)| s != a.slot);
+        }
+        let mut track = SnapTrack::adopted(a.snaps, a.restored);
+        let mut fed = a.skip;
+        // Chunks of 2048 rows, cut for the near-end checkpoint.
+        while fed < len {
+            let end = (fed + 2048).min(len);
+            fed = if fed < len - 64 {
+                end.min(len - 64)
+            } else {
+                end
+            };
+            let id = track.pick_id(fed, len);
+            if id >= 4 {
+                host.insert((a.slot, id));
+            }
+            track.record(fed, id);
+        }
+        let reply: Vec<u32> = (0..100).map(|i| (i * 3 + turn) % 50 + 1).collect();
+        let history = [&prompt[..], &reply[..99]].concat();
+        kept.finish_exact_snaps(a.slot, history, track.into_snaps(), len + 99);
+        let mut next = [&prompt[..], &reply[..]].concat();
+        if !resend {
+            next[len] = 99;
+        }
+        next.extend((0..1000).map(|i| (i * 7 + turn) % 50 + 1));
+        prompt = next;
+    }
+    // An edit right after the second-last turn's prompt end.
+    let back = ends[ends.len() - 2];
+    let edit = [&prompt[..back], &[99, 98]].concat();
+    let a = kept.admit_exact_snap(&edit, edit.len() - 1).unwrap();
+    (host.len(), prompt.len(), back - a.skip)
+}
+
+#[test]
+fn landmarks_stay_bounded() {
+    for resend in [true, false] {
+        let (held, len, short) = landmarks_after(20, resend);
+        assert!(
+            len > 24_576 && held <= 3 && short == 0,
+            "resend {resend}: {held} at {len}, {short} short"
+        );
+    }
+}

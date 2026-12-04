@@ -33,6 +33,11 @@ pub const EXACT_TAIL_SPLIT: usize = 64;
 /// Minimum prompt length that triggers a near-end split checkpoint.
 pub const EXACT_SPLIT_MIN_PROMPT: usize = 512;
 
+/// Long prompt ends take this host ID or the next.
+const PROMPT_END: u32 = 4;
+/// Bucket landmarks take host IDs from here up.
+const FIRST_BUCKET: u32 = 6;
+
 /// Result of adopting an exact-tail or checkpointed slot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExactAdopt {
@@ -121,13 +126,25 @@ impl SnapTrack {
         let next = self
             .snaps
             .iter()
-            .filter_map(|&(_, id)| (id >= 4).then_some(id + 1))
+            .filter_map(|&(_, id)| (id >= FIRST_BUCKET).then_some(id + 1))
             .max()
-            .unwrap_or(4);
+            .unwrap_or(FIRST_BUCKET);
         if self.pinned == Some(next) {
             next + 1
         } else {
             next
+        }
+    }
+
+    /// The older free host ID for a long prompt end.
+    fn prompt_landmark(&self) -> u32 {
+        let at = |id| self.snaps.iter().find(|&&(_, s)| s == id).map(|&(p, _)| p);
+        let (a, b) = (PROMPT_END, PROMPT_END + 1);
+        match self.pinned {
+            Some(id) if id == a => b,
+            Some(id) if id == b => a,
+            _ if at(a) <= at(b) => a,
+            _ => b,
         }
     }
 
@@ -140,7 +157,7 @@ impl SnapTrack {
         };
         if end >= prompt_len {
             if prompt_len >= 4096 {
-                self.next_landmark()
+                self.prompt_landmark()
             } else {
                 self.prompt_id()
             }
@@ -152,7 +169,7 @@ impl SnapTrack {
                 && !self
                     .snaps
                     .iter()
-                    .any(|&(p, id)| id >= 4 && Self::landmark_bucket(p) == bucket)
+                    .any(|&(p, id)| id >= FIRST_BUCKET && Self::landmark_bucket(p) == bucket)
             {
                 self.next_landmark()
             } else {
