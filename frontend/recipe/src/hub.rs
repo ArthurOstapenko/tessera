@@ -396,7 +396,12 @@ pub(crate) fn snapshot(
         None
     };
     let exlr8 = names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS));
-    let (layers, widths) = match manifest.filter(|_| exlr8) {
+    let picked = match (exlr8, manifest) {
+        (false, _) => None,
+        (true, Some(name)) => Some(name),
+        (true, None) => sole_manifest(&names),
+    };
+    let (layers, widths) = match picked {
         Some(name) => {
             let (layers, widths) =
                 read_manifest((repo, commit, name), (&names, &sizes), (&dir, files), get)?;
@@ -405,7 +410,7 @@ pub(crate) fn snapshot(
         None => Default::default(),
     };
     let mut want = match exlr8 {
-        true => exlr8_files(&names, width.unwrap_or(WIDTH), manifest, layers.as_ref()),
+        true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, layers.as_ref()),
         false => wanted(&names, folders.as_deref()),
     };
     if !want.iter().all(|name| safe_path(name)) {
@@ -533,6 +538,29 @@ pub(crate) fn wanted<'a>(names: &'a [String], folders: Option<&[String]>) -> Vec
         }
     }
     out
+}
+
+/// Sole manifest name in `names`, when unique.
+pub(crate) fn sole_manifest(names: &[String]) -> Option<&str> {
+    let mut found: Option<&str> = None;
+    for name in names {
+        let Some(rest) = name.strip_prefix(MANIFESTS) else {
+            continue;
+        };
+        let Some(stem) = rest
+            .strip_suffix(".json")
+            .or_else(|| rest.strip_suffix(".safetensors"))
+            .filter(|s| !s.is_empty() && !s.contains('/') && safe_path(s))
+        else {
+            continue;
+        };
+        match found {
+            None => found = Some(stem),
+            Some(prev) if prev == stem => {}
+            Some(_) => return None,
+        }
+    }
+    found
 }
 
 /// Fetches one exlr8 manifest and reads its widths.

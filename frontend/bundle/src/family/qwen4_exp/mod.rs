@@ -7,10 +7,11 @@ use crate::Weights;
 use crate::arch::{
     Arch, Ask, Built, Spot, arch, parse_keys, push_routed_mlp, push_rules, streamed,
 };
+use crate::family::kimi_k31::mlp_shared_layers;
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_opened};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
@@ -28,10 +29,8 @@ const PLAIN: &str = "model";
 
 /// Picks `model.language_model` for multimodal checkpoints, else `model`.
 pub(crate) fn prefix_of(slices: &[Slice]) -> &'static str {
-    if slices
-        .iter()
-        .any(|s| s.name.starts_with("model.language_model."))
-    {
+    let p = "model.language_model.";
+    if slices.iter().any(|s| s.name.starts_with(p)) {
         LM
     } else {
         PLAIN
@@ -42,15 +41,15 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let mut cfg = parse_config(ask.json, ask.sizes)?;
     cfg.multimodal = is_step && crate::family::qwen35::vision(ask)?.is_some();
     let offer = SplitQkvOffer::wrap(crate::offer(ask.dir, ask.manifest)?, &cfg);
-    let prefix = prefix_of(&offer.slices());
-    let make = |c: &Config, rotated: bool| rules_with(c, rotated, prefix);
+    let slices = offer.slices();
+    let (prefix, shared) = (
+        prefix_of(&slices),
+        mlp_shared_layers(&slices, prefix_of(&slices)),
+    );
+    let make = |c: &Config, rotated: bool| rules_for(c, rotated, prefix, &shared);
     let traces = if cfg.is_dense() {
-        [
-            program::<DenseMlp>,
-            stepper::<DenseMlp>,
-            program::<DenseMlp>,
-            stepper::<DenseMlp>,
-        ]
+        let (p, s) = (program::<DenseMlp>, stepper::<DenseMlp>);
+        [p, s, p, s]
     } else {
         [
             program::<Moe>,
@@ -77,9 +76,12 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let layers = cfg.stack.layers;
     let keys = (cfg.linear.key_heads * cfg.linear.key_dim) as usize;
     let values = (cfg.linear.value_heads * cfg.linear.value_dim) as usize;
-    let probe = crate::offer(&cut.dir, cut.manifest)?;
-    let prefix = prefix_of(&probe.slices());
-    let make = move |c: &Config, rotated: bool| rules_with(c, rotated, prefix);
+    let slices = crate::offer(&cut.dir, cut.manifest)?.slices();
+    let (prefix, shared) = (
+        prefix_of(&slices),
+        mlp_shared_layers(&slices, prefix_of(&slices)),
+    );
+    let make = move |c: &Config, rotated: bool| rules_for(c, rotated, prefix, &shared);
     let open = move |dir: &Path, manifest: Option<&str>| {
         Ok(SplitQkvOffer::wrap_sizes(
             crate::offer(dir, manifest)?,
@@ -125,6 +127,16 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
 
 /// Maps Qwen4 weight paths under prefix `lm`.
 pub fn rules_with(c: &Config, rotated: bool, lm: &str) -> Vec<Rule> {
+    rules_for(c, rotated, lm, &HashSet::new())
+}
+
+/// Maps Qwen4 paths under `lm`, with plural shared layers.
+pub(crate) fn rules_for(
+    c: &Config,
+    rotated: bool,
+    lm: &str,
+    mlp_shared: &HashSet<usize>,
+) -> Vec<Rule> {
     let mut rules = vec![
         ("embed".into(), format!("{lm}.embed_tokens")),
         ("head".into(), "lm_head".into()),
@@ -137,78 +149,49 @@ pub fn rules_with(c: &Config, rotated: bool, lm: &str) -> Vec<Rule> {
     const FULL: &str = "q=q_proj k=k_proj v=v_proj q_norm k_norm o=o_proj";
     const IDX: &str = "qk=index_qk_proj q_norm=q_layernorm k_norm=k_layernorm";
     const MLP: &str = "gate=gate_proj up=up_proj down=down_proj";
-    push_rules(
-        &mut rules,
-        "final_hc",
-        &format!("{lm}.hyper_connection_mixer"),
-        HC,
-    );
+    let fhc = format!("{lm}.hyper_connection_mixer");
+    push_rules(&mut rules, "final_hc", &fhc, HC);
     for (i, kind) in c.layers.iter().enumerate() {
-        let at = format!("{lm}.layers.{i}");
-        if c.ple_slot(i).is_some() {
+        let (dst, src) = (format!("layers.{i}"), format!("{lm}.layers.{i}"));
+        let mut add = |d: &str, s: &str, spec: &str| {
             push_rules(
                 &mut rules,
-                &format!("layers.{i}.ple"),
-                &format!("{at}.ple"),
-                PLE,
+                &format!("{dst}.{d}"),
+                &format!("{src}.{s}"),
+                spec,
             );
+        };
+        if c.ple_slot(i).is_some() {
+            add("ple", "ple", PLE);
         }
-        push_rules(
-            &mut rules,
-            &format!("layers.{i}.attn_hc"),
-            &format!("{at}.attn_hyper_connection"),
-            HC_INJ,
-        );
-        push_rules(
-            &mut rules,
-            &format!("layers.{i}.mlp_hc"),
-            &format!("{at}.mlp_hyper_connection"),
-            HC_INJ,
-        );
+        add("attn_hc", "attn_hyper_connection", HC_INJ);
+        add("mlp_hc", "mlp_hyper_connection", HC_INJ);
         match kind {
-            Mixing::Linear => push_rules(
-                &mut rules,
-                &format!("layers.{i}.linear"),
-                &format!("{at}.linear_attn"),
-                LIN,
-            ),
+            Mixing::Linear => add("linear", "linear_attn", LIN),
             Mixing::Full => {
-                push_rules(
-                    &mut rules,
-                    &format!("layers.{i}.attn"),
-                    &format!("{at}.self_attn"),
-                    FULL,
-                );
+                add("attn", "self_attn", FULL);
                 if c.qsa.is_some() {
-                    push_rules(
-                        &mut rules,
-                        &format!("layers.{i}.attn.indexer"),
-                        &format!("{at}.self_attn.indexer"),
-                        IDX,
-                    );
+                    add("attn.indexer", "self_attn.indexer", IDX);
                 }
             }
         }
         if c.is_dense() {
-            push_rules(
-                &mut rules,
-                &format!("layers.{i}.mlp"),
-                &format!("{at}.mlp"),
-                MLP,
-            );
+            add("mlp", "mlp", MLP);
         } else {
-            let mp = format!("layers.{i}.moe");
-            rules.push((format!("{mp}.router"), format!("{at}.mlp.gate")));
+            let mp = format!("{dst}.moe");
+            rules.push((format!("{mp}.router"), format!("{src}.mlp.gate")));
             rules.push((
                 format!("{mp}.shared.scale"),
-                format!("{at}.mlp.shared_expert_gate"),
+                format!("{src}.mlp.shared_expert_gate"),
             ));
-            push_routed_mlp(
-                &mut rules,
-                (&format!("{mp}.shared"), &format!("{at}.mlp.shared_expert")),
-                (&mp, "", &format!("{at}.mlp.experts")),
-                rotated,
-            );
+            let tag = if mlp_shared.contains(&i) {
+                "shared_experts"
+            } else {
+                "shared_expert"
+            };
+            let (sh_d, sh_s) = (format!("{mp}.shared"), format!("{src}.mlp.{tag}"));
+            let ex = format!("{src}.mlp.experts");
+            push_routed_mlp(&mut rules, (&sh_d, &sh_s), (&mp, "", &ex), rotated);
         }
     }
     rules
@@ -258,21 +241,17 @@ impl SplitQkvOffer {
         let total = keys * 2 + values;
         let mut slices = Vec::new();
         let mut parts = HashMap::new();
+        const QKV: [&str; 3] = [
+            ".in_proj_q.weight",
+            ".in_proj_k.weight",
+            ".in_proj_v.weight",
+        ];
+        const CONV: [&str; 3] = [".conv1d_q.weight", ".conv1d_k.weight", ".conv1d_v.weight"];
         for s in inner.slices() {
             let split_kind = if s.name.ends_with(".linear_attn.in_proj_qkv.weight") {
-                Some((
-                    ".in_proj_qkv.weight",
-                    [
-                        ".in_proj_q.weight",
-                        ".in_proj_k.weight",
-                        ".in_proj_v.weight",
-                    ],
-                ))
+                Some((".in_proj_qkv.weight", QKV))
             } else if s.name.ends_with(".linear_attn.conv1d.weight") {
-                Some((
-                    ".conv1d.weight",
-                    [".conv1d_q.weight", ".conv1d_k.weight", ".conv1d_v.weight"],
-                ))
+                Some((".conv1d.weight", CONV))
             } else {
                 None
             };
@@ -286,17 +265,15 @@ impl SplitQkvOffer {
                     let mut shape = s.shape.clone();
                     shape[0] = len;
                     let vname = format!("{stem}{out_suf}");
-                    parts.insert(
-                        vname.clone(),
-                        QkvPart {
-                            src: s.name.clone(),
-                            off,
-                            len,
-                            total,
-                            row_elems,
-                            stored: s.stored,
-                        },
-                    );
+                    let p = QkvPart {
+                        src: s.name.clone(),
+                        off,
+                        len,
+                        total,
+                        row_elems,
+                        stored: s.stored,
+                    };
+                    parts.insert(vname.clone(), p);
                     slices.push(Slice {
                         name: vname,
                         shape,
@@ -553,8 +530,7 @@ fn missing_tensor(err: &(dyn Error + Send + Sync + 'static)) -> bool {
 fn split_ngram_parts(json: &str) -> Result<Option<usize>> {
     let v: serde_json::Value = serde_json::from_str(json)?;
     let raw = v
-        .get("text_config")
-        .and_then(|t| t.get("split_ngram_parts"))
+        .pointer("/text_config/split_ngram_parts")
         .or_else(|| v.get("split_ngram_parts"));
     match raw {
         None | Some(serde_json::Value::Null) => Ok(None),
@@ -773,18 +749,14 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
             }
             Ok(None)
         };
-        let multipliers = match read_opt("layer_multipliers", ple.dilation as usize)? {
-            Some(v) => v,
-            None => ple_multipliers(ple_idx, ple.seed, ple.dilation as usize, cfg.stack.vocab),
-        };
-        let vocab_sizes = match read_opt("ngram_heads_vocab_sizes", heads)? {
-            Some(v) => v,
-            None => ple_vocab_sizes(ple_idx, heads, ple.ngram_vocab_size_base),
-        };
-        let offsets = match read_opt("ngram_heads_offsets", heads)? {
-            Some(v) => v,
-            None => prefix_sums(&vocab_sizes),
-        };
+        let multipliers =
+            read_opt("layer_multipliers", ple.dilation as usize)?.unwrap_or_else(|| {
+                ple_multipliers(ple_idx, ple.seed, ple.dilation as usize, cfg.stack.vocab)
+            });
+        let vocab_sizes = read_opt("ngram_heads_vocab_sizes", heads)?
+            .unwrap_or_else(|| ple_vocab_sizes(ple_idx, heads, ple.ngram_vocab_size_base));
+        let offsets =
+            read_opt("ngram_heads_offsets", heads)?.unwrap_or_else(|| prefix_sums(&vocab_sizes));
         tables.push(PleTable {
             shards: table_shards,
             format,

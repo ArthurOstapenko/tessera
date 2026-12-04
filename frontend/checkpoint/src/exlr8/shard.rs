@@ -4,6 +4,7 @@ use super::experts;
 use crate::file::{Error, File};
 use crate::offer::Offer;
 use std::collections::HashMap;
+use std::path::Path;
 
 /// `name` past `stem`, where `stem` is a whole first part.
 pub(crate) fn past<'a>(name: &'a str, stem: &str) -> Option<&'a str> {
@@ -99,24 +100,96 @@ pub(crate) struct Dense {
     pub(crate) experts: experts::Widths,
 }
 
-impl Dense {
-    /// Layer `layer`'s stored name for `local`, at its picked width.
-    pub(crate) fn stored(&self, layer: usize, local: &str) -> String {
-        let Some((matrix, part)) = local.rsplit_once('.') else {
-            return local.into();
-        };
-        match self.widths.get(&(layer, matrix.to_string())) {
-            Some(k) => format!("{matrix}.k{k}.{part}"),
-            None => local.into(),
-        }
+/// Layer `layer`'s stored name for `local`, at its picked width.
+fn stored_width(widths: &HashMap<(usize, String), u32>, layer: usize, local: &str) -> String {
+    let Some((matrix, part)) = local.rsplit_once('.') else {
+        return local.into();
+    };
+    match widths.get(&(layer, matrix.to_string())) {
+        Some(k) => format!("{matrix}.k{k}.{part}"),
+        None => local.into(),
     }
 }
 
-/// Group prefixes for `qwen3_vl` releases.
+/// Scans `subdir` for `exlr8-extra-*.safetensors` and `exlr8-mtp.safetensors`.
+pub(crate) fn scan_extras(dir: &Path, subdir: &str) -> Vec<String> {
+    let mut extras = Vec::new();
+    let path = if subdir.is_empty() {
+        dir.to_path_buf()
+    } else {
+        dir.join(subdir.trim_end_matches('/'))
+    };
+    if let Ok(listed) = std::fs::read_dir(path) {
+        for entry in listed.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = name.strip_suffix(".safetensors")
+                && (stem.starts_with("exlr8-extra-") || stem == "exlr8-mtp")
+            {
+                extras.push(format!("{subdir}{stem}"));
+            }
+        }
+    }
+    extras.sort();
+    extras
+}
+
+/// Appends unique extra shard stems in sorted order.
+pub(crate) fn merge_extras(dst: &mut Vec<String>, added: &[String]) {
+    for extra in added {
+        if !dst.contains(extra) {
+            dst.push(extra.clone());
+        }
+    }
+    dst.sort();
+}
+
+/// Expert layer indices present under `dir/experts`.
+pub(crate) fn expert_layers(dir: &Path) -> Vec<usize> {
+    let mut layers = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir.join("experts")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(n) = name
+                .strip_prefix("exlr8-layer-")
+                .and_then(|s| s.strip_suffix(".index.safetensors"))
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                layers.push(n);
+            }
+        }
+    }
+    layers
+}
+
+impl Dense {
+    /// Empty dense metadata for multi-group manifests.
+    pub(crate) fn empty(prefix: &str) -> Self {
+        Self {
+            prefix: prefix.into(),
+            vocab_prefix: String::new(),
+            vocab: Vec::new(),
+            single: None,
+            extras: Vec::new(),
+            plain: false,
+            widths: HashMap::new(),
+            experts: experts::Widths::default(),
+        }
+    }
+
+    /// Layer `layer`'s stored name for `local`, at its picked width.
+    pub(crate) fn stored(&self, layer: usize, local: &str) -> String {
+        stored_width(&self.widths, layer, local)
+    }
+}
+
+/// Group prefixes for `qwen3_vl`, `qwen4`, and `qwen4_moe` releases.
 const QWEN3_VL: &[(&str, &str)] = &[
     ("text", "model.language_model.layers."),
     ("vision", "model.visual.blocks."),
 ];
+
+/// Group prefixes for text-only `qwen4` releases.
+const QWEN4_TEXT: &[(&str, &str)] = &[("text", "model.layers.")];
 
 /// Group prefixes for `embedding_gemma2` releases.
 const EG2: &[(&str, &str)] = &[
@@ -143,6 +216,11 @@ pub(crate) struct Groups {
     groups: &'static [(&'static str, &'static str)],
     vocab_prefix: String,
     vocab: Vec<(String, String)>,
+    pub(crate) extras: Vec<String>,
+    /// Manifest width for each text `(layer, matrix)`.
+    pub(crate) widths: HashMap<(usize, String), u32>,
+    /// Manifest expert widths, by layer and projection.
+    pub(crate) experts: experts::Widths,
 }
 
 impl Groups {
@@ -153,6 +231,9 @@ impl Groups {
             groups: EG2,
             vocab_prefix: "language_model.".into(),
             vocab: Vec::new(),
+            extras: Vec::new(),
+            widths: HashMap::new(),
+            experts: experts::Widths::default(),
         }
     }
 
@@ -160,7 +241,12 @@ impl Groups {
     pub(crate) fn read(f: &File, dir: &str) -> Result<Option<Self>, Error> {
         let profile = f.meta("model_profile").unwrap_or("");
         let (groups, default_prefix, default_renames): (_, &str, &[(&str, &str)]) = match profile {
-            "qwen3_vl" => (QWEN3_VL, "model.language_model.", &[("lm_head", "lm_head")]),
+            "qwen3_vl" | "qwen4" | "qwen4_moe" | "qwen4_exp" => {
+                (QWEN3_VL, "model.language_model.", &[("lm_head", "lm_head")])
+            }
+            "qwen4_text" | "qwen4_moe_text" | "qwen4_exp_text" => {
+                (QWEN4_TEXT, "model.", &[("lm_head", "lm_head")])
+            }
             "embedding_gemma2" => (EG2, "language_model.", &[]),
             "qwen3_asr" => (
                 QWEN3_ASR,
@@ -172,10 +258,14 @@ impl Groups {
             _ => return Ok(None),
         };
         let hf = f.meta("hf_names");
-        let full = f
-            .slices()
-            .iter()
-            .any(|s| s.name.starts_with("model.") || s.name == "lm_head.weight");
+        let slices = f.slices();
+        let has_short = slices.iter().any(|s| {
+            !s.name.starts_with("model.")
+                && !s.name.starts_with("lm_head.")
+                && !s.name.starts_with("__pad")
+        });
+        let full = slices.iter().any(|s| s.name.starts_with("model."))
+            || (!has_short && slices.iter().any(|s| s.name == "lm_head.weight"));
         let (vocab, vocab_prefix) = match hf {
             Some(json) => {
                 let map = serde_json::from_str::<HashMap<String, String>>(json)
@@ -196,6 +286,9 @@ impl Groups {
             groups,
             vocab_prefix,
             vocab,
+            extras: Vec::new(),
+            widths: HashMap::new(),
+            experts: experts::Widths::default(),
         }))
     }
 
@@ -204,15 +297,55 @@ impl Groups {
         format!("{}exlr8-vocab", self.dir)
     }
 
+    /// Prefix of the text tower's layers.
+    pub(crate) fn text_prefix(&self) -> Option<&'static str> {
+        self.groups
+            .iter()
+            .find_map(|&(group, prefix)| (group == "text").then_some(prefix))
+    }
+
+    /// Stem of text layer `layer`'s dense shard file.
+    pub(crate) fn text_file(&self, layer: usize) -> String {
+        format!("{}exlr8-dense-text-{layer:03}", self.dir)
+    }
+
+    /// Rejects manifest tensor overrides targeting single-group dense shards.
+    pub(crate) fn check_overrides<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+        source: &str,
+    ) -> Result<(), Error> {
+        let in_dense = self.dir == "dense/";
+        let unsupported = names.into_iter().any(|n| {
+            n.starts_with("dense.")
+                || (!in_dense && (n.starts_with("vocab.") || n.starts_with("extra.")))
+        });
+        if unsupported {
+            return Err(Error::Format(format!(
+                "{source}: manifest overrides targeting dense/ shards are unsupported for multi-group layouts"
+            )));
+        }
+        Ok(())
+    }
+
     /// File holding `name`, and its stored name inside it.
-    pub(crate) fn place(&self, name: &str, in_vocab: impl Fn(&str) -> bool) -> (String, String) {
+    pub(crate) fn place(
+        &self,
+        name: &str,
+        has_tensor: impl Fn(&str, &str) -> bool,
+    ) -> (String, String) {
         for &(group, prefix) in self.groups {
             if let Some(rest) = name.strip_prefix(prefix)
                 && let Some((layer, local)) = rest.split_once('.')
                 && let Ok(layer) = layer.parse::<usize>()
             {
                 let file = format!("{}exlr8-dense-{group}-{layer:03}", self.dir);
-                return (file, local.into());
+                let stored = if group == "text" {
+                    stored_width(&self.widths, layer, local)
+                } else {
+                    local.into()
+                };
+                return (file, stored);
             }
         }
         for (stem, hf) in &self.vocab {
@@ -220,10 +353,16 @@ impl Groups {
                 return (self.vocab_file(), format!("{stem}{end}"));
             }
         }
+        let vocab = self.vocab_file();
         if let Some(local) = name.strip_prefix(&self.vocab_prefix)
-            && in_vocab(local)
+            && has_tensor(&vocab, local)
         {
-            return (self.vocab_file(), local.into());
+            return (vocab, local.into());
+        }
+        for extra in &self.extras {
+            if has_tensor(extra, name) {
+                return (extra.clone(), name.into());
+            }
         }
         (format!("{}exlr8-dense-global-000", self.dir), name.into())
     }
@@ -241,13 +380,24 @@ impl Groups {
             }
             out.push(Shard::new(file, String::new()));
         }
+        for extra in &self.extras {
+            out.push(Shard::new(extra.clone(), String::new()));
+        }
         for &(group, prefix) in self.groups {
             for layer in 0.. {
                 let file = format!("{}exlr8-dense-{group}-{layer:03}", self.dir);
                 if !exists(&file) {
                     break;
                 }
-                out.push(Shard::new(file, format!("{prefix}{layer}.")));
+                let mut shard = Shard::new(file, format!("{prefix}{layer}."));
+                if group == "text" {
+                    for ((at, matrix), k) in &self.widths {
+                        if *at == layer {
+                            shard.picked.push((matrix.clone(), *k));
+                        }
+                    }
+                }
+                out.push(shard);
             }
         }
         out

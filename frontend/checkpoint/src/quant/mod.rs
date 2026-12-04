@@ -304,10 +304,10 @@ fn row_range(
     rows: Option<(usize, usize)>,
 ) -> Result<(usize, usize), Error> {
     let (first, count) = rows.unwrap_or((0, dim0));
-    if first + count > dim0 {
+    if first.checked_add(count).is_none_or(|end| end > dim0) {
         return Err(Error::Format(format!(
             "{name}: rows {first}..{} past {dim0}",
-            first + count
+            first.saturating_add(count)
         )));
     }
     Ok((first, count))
@@ -766,10 +766,32 @@ impl Offer for Quant {
         axis0: (usize, usize),
         inner: (u32, usize, usize),
     ) -> Result<Vec<u8>, Error> {
-        if self.recipes.contains_key(name) {
-            return self.packed(name);
+        let Some(recipe) = self.recipes.get(name) else {
+            return self.shards.packed_axes(name, axis0, inner);
+        };
+        let shape = recipe.shape();
+        let ax = inner.0 as usize;
+        if ax == 0 || ax >= shape.len() {
+            return self.assemble(recipe, None);
         }
-        self.shards.packed_axes(name, axis0, inner)
+        let whole = shape[ax];
+        if inner.1.checked_add(inner.2).is_none_or(|end| end > whole) {
+            return Err(Error::Format(format!(
+                "{name}: axis {ax} {}..{} past {whole}",
+                inner.1,
+                inner.1.saturating_add(inner.2)
+            )));
+        }
+        let Stored::Form(form) = recipe.stored() else {
+            return self.assemble(recipe, None);
+        };
+        let rows = self.assemble(recipe, Some(axis0))?;
+        let outer: usize = axis0.1 * shape[1..ax].iter().product::<usize>();
+        let tail: usize = shape[ax + 1..].iter().product();
+        match form.share(&rows, [outer, whole, tail], [inner.1, inner.2]) {
+            Some(cut) => Ok(cut),
+            None => self.assemble(recipe, None),
+        }
     }
 
     fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {

@@ -1,10 +1,16 @@
 //! Unit tests for `SplitQkvOffer` virtual slicing and bounds checks.
 
-use super::SplitQkvOffer;
+use super::{SplitQkvOffer, parse_config, ple_table, prefix_of, rules_for, split_ngram_parts};
+use crate::Overrides;
+use crate::arch::{Ask, spot};
+use crate::family::kimi_k31::mlp_shared_layers;
+use crate::names_test::write_safetensors as write_st;
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
-use tessera_engine::block;
 use tessera_engine::form::BF16_FORM;
+use tessera_engine::qwen4_exp::{Config, Ple};
+use tessera_engine::qwen35::Mixing::{Full, Linear};
 use tessera_engine::storage::Form;
+use tessera_engine::{PleRowFormat, block};
 
 const FUSED: &str = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight";
 const Q: &str = "model.language_model.layers.0.linear_attn.in_proj_q.weight";
@@ -42,22 +48,24 @@ impl Offer for StubOffer {
     }
 }
 
-fn stub_offer(form: &'static dyn Form, vals: Vec<f32>, bytes: Vec<u8>) -> Box<dyn Offer> {
+fn stub_offer(
+    form: &'static dyn Form,
+    vals: Vec<f32>,
+    bytes: Vec<u8>,
+    rows_err: Option<&str>,
+) -> Box<dyn Offer> {
     let slice = Slice {
         name: FUSED.into(),
         shape: vec![4, 16],
         stored: Stored::Form(form),
     };
-    SplitQkvOffer::wrap_sizes(
-        Box::new(StubOffer {
-            slices: vec![slice],
-            bytes,
-            floats: vals,
-            rows_err: None,
-        }),
-        1,
-        2,
-    )
+    let stub = StubOffer {
+        slices: vec![slice],
+        bytes,
+        floats: vals,
+        rows_err: rows_err.map(Into::into),
+    };
+    SplitQkvOffer::wrap_sizes(Box::new(stub), 1, 2)
 }
 
 #[test]
@@ -66,90 +74,61 @@ fn nvfp4_fallback_slices() {
     let packed = block::NVFP4.pack(&vals);
     assert_eq!(packed.len(), 40);
     let expected = block::NVFP4.unpack_all(&packed);
-    let offer = stub_offer(&block::NVFP4, vals, packed);
+    let offer = stub_offer(&block::NVFP4, vals, packed, None);
 
-    let q_bytes = offer.packed(Q).unwrap();
-    let k_bytes = offer.packed(K).unwrap();
-    let v_bytes = offer.packed(V).unwrap();
+    let (q_bytes, k_bytes, v_bytes) = (
+        offer.packed(Q).unwrap(),
+        offer.packed(K).unwrap(),
+        offer.packed(V).unwrap(),
+    );
     assert_eq!((q_bytes.len(), k_bytes.len(), v_bytes.len()), (13, 13, 22));
     assert_eq!(block::NVFP4.unpack_all(&q_bytes), expected[0..16]);
     assert_eq!(block::NVFP4.unpack_all(&k_bytes), expected[16..32]);
     assert_eq!(block::NVFP4.unpack_all(&v_bytes), expected[32..64]);
 
-    let v0 = offer.packed_share(V, (0, 1)).unwrap();
-    let v1 = offer.packed_rows(V, (1, 1)).unwrap();
+    let (v0, v1) = (
+        offer.packed_share(V, (0, 1)).unwrap(),
+        offer.packed_rows(V, (1, 1)).unwrap(),
+    );
     assert_eq!((v0.len(), v1.len()), (13, 13));
     assert_eq!(block::NVFP4.unpack_all(&v0), expected[32..48]);
     assert_eq!(block::NVFP4.unpack_all(&v1), expected[48..64]);
 
     // Non-DType errors from inner.packed_rows must propagate.
-    let err_offer = SplitQkvOffer::wrap_sizes(
-        Box::new(StubOffer {
-            slices: vec![Slice {
-                name: FUSED.into(),
-                shape: vec![4, 16],
-                stored: Stored::Form(&block::NVFP4),
-            }],
-            bytes: Vec::new(),
-            floats: Vec::new(),
-            rows_err: Some("corrupt shard".into()),
-        }),
-        1,
-        2,
-    );
+    let err_offer = stub_offer(&block::NVFP4, Vec::new(), Vec::new(), Some("corrupt shard"));
     assert!(matches!(err_offer.packed(Q), Err(CpError::Format(_))));
 }
 
 #[test]
 fn axis_and_axes() {
     let vals: Vec<f32> = (0..64).map(|i| i as f32).collect();
-    let packed = BF16_FORM.pack(&vals);
-    let offer = stub_offer(BF16_FORM, vals, packed);
-
+    let offer = stub_offer(BF16_FORM, vals.clone(), BF16_FORM.pack(&vals), None);
     assert_eq!(offer.packed_axis(Q, 0, (0, 1)).unwrap().len(), 32);
     assert_eq!(offer.packed_axis(Q, 1, (0, 8)).unwrap().len(), 32);
     assert_eq!(offer.packed_axes(Q, (0, 1), (1, 0, 8)).unwrap().len(), 32);
-    assert_eq!(offer.packed_axes(V, (0, 1), (1, 0, 8)).unwrap().len(), 64);
-    assert_eq!(
-        offer.packed_axes(V, (0, 1), (1, 0, 8)).unwrap(),
-        offer.packed(V).unwrap()
-    );
+    let v_axes = offer.packed_axes(V, (0, 1), (1, 0, 8)).unwrap();
+    assert_eq!((v_axes.len(), v_axes), (64, offer.packed(V).unwrap()));
 }
 
 #[test]
 fn rejects_oob_slices() {
     let vals: Vec<f32> = (0..64).map(|i| i as f32).collect();
-    let packed = BF16_FORM.pack(&vals);
-    let offer = stub_offer(BF16_FORM, vals, packed);
-
-    assert!(matches!(
+    let offer = stub_offer(BF16_FORM, vals.clone(), BF16_FORM.pack(&vals), None);
+    for res in [
         offer.packed_rows(Q, (0, 3)),
-        Err(CpError::Format(_))
-    ));
-    assert!(matches!(
         offer.packed_share(Q, (1, 1)),
-        Err(CpError::Format(_))
-    ));
-    assert!(matches!(
         offer.packed_axis(Q, 0, (0, 2)),
-        Err(CpError::Format(_))
-    ));
-    assert!(matches!(
         offer.packed_rows(Q, (usize::MAX, 1)),
-        Err(CpError::Format(_))
-    ));
-
-    let short = stub_offer(&block::NVFP4, vec![0.0; 10], vec![0u8; 8]);
+    ] {
+        assert!(matches!(res, Err(CpError::Format(_))));
+    }
+    let short = stub_offer(&block::NVFP4, vec![0.0; 10], vec![0u8; 8], None);
     assert!(matches!(short.floats(V), Err(CpError::Format(_))));
     assert!(matches!(short.packed(Q), Err(CpError::Format(_))));
 }
 
 #[test]
 fn multimodal_config_and_vision() {
-    use super::parse_config;
-    use crate::Overrides;
-    use crate::arch::{Ask, spot};
-
     let vl_json = r#"{"model_type":"qwen4","image_token_id":248056,"text_config":{"vocab_size":248320,"hidden_size":5120,"num_hidden_layers":4,"num_attention_heads":24,"num_key_value_heads":4,"head_dim":256,"intermediate_size":17408,"rms_norm_eps":1e-6,"hidden_act":"silu","attention_bias":false,"mlp_bias":false,"output_gate_type":"sigmoid","hc_count":4,"hc_lowrank":640,"linear_num_key_heads":16,"linear_num_value_heads":48,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"indexer_n_heads":4,"indexer_kv_heads":1,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4,"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"partial_rotary_factor":0.25,"rope_theta":10000000.0}},"vision_config":{"deepstack_visual_indexes":[],"depth":27,"hidden_act":"gelu_pytorch_tanh","hidden_size":1152,"in_channels":3,"intermediate_size":4304,"num_heads":16,"num_position_embeddings":2304,"out_hidden_size":5120,"patch_size":16,"spatial_merge_size":2,"temporal_patch_size":2}}"#;
     let parsed = parse_config(vl_json, [1, 2048]).unwrap();
     assert_eq!(parsed.mrope_section, [11, 11, 10]);
@@ -171,7 +150,7 @@ fn multimodal_config_and_vision() {
 
     let dir = tessera_testkit::scratch(&format!("qwen4-vis-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    crate::names_test::write_safetensors(
+    write_st(
         &dir.join("model.safetensors"),
         None,
         &[(
@@ -194,11 +173,6 @@ fn multimodal_config_and_vision() {
 
 #[test]
 fn sharded_ple_tables() {
-    use super::{ple_table, split_ngram_parts};
-    use crate::names_test::write_safetensors as write_st;
-    use tessera_engine::PleRowFormat;
-    use tessera_engine::qwen4_exp::Ple;
-
     let ple_cfg = Ple {
         layers: vec![1],
         dim: 8,
@@ -226,10 +200,10 @@ fn sharded_ple_tables() {
     let (s0, s1, s2) = (s(0), s(1), s(2));
 
     // Out-of-order multi-file BF16 shards sort numerically and check split_ngram_parts.
-    write_st(&pa, None, &[(&s2, "BF16", &[3, 4], &[0u8; 24])]);
-    write_st(
+    let w = |p, t: &[(&str, &str, &[usize], &[u8])]| write_st(p, None, t);
+    w(&pa, &[(&s2, "BF16", &[3, 4], &[0u8; 24])]);
+    w(
         &pb,
-        None,
         &[
             (&s1, "BF16", &[2, 4], &[0u8; 16]),
             (&s0, "BF16", &[4, 4], &[0u8; 32]),
@@ -245,15 +219,12 @@ fn sharded_ple_tables() {
 
     // FP8 parent scale sets uniform PleRowFormat::Fp8 across shards.
     let psc = format!("{base}.ngram_embedding.weight_scale");
-    write_st(
-        &pa,
-        None,
-        &[
-            (&s1, "F8_E4M3", &[2, 4], &[0u8; 8]),
-            (&s0, "F8_E4M3", &[3, 4], &[0u8; 12]),
-            (&psc, "F32", &[1], &0.5f32.to_le_bytes()),
-        ],
-    );
+    let fp8 = [
+        (&s1[..], "F8_E4M3", &[2, 4][..], &[0u8; 8][..]),
+        (&s0, "F8_E4M3", &[3, 4], &[0u8; 12]),
+        (&psc, "F32", &[1], &0.5f32.to_le_bytes()),
+    ];
+    w(&pa, &fp8);
     let (sh, fmt, _) = ple_table(&dir, &mut None, 1, &ple_cfg, bases, Some(2)).unwrap();
     assert_eq!(
         (fmt, sh[0].fp8_scale, sh[1].fp8_scale),
@@ -265,9 +236,8 @@ fn sharded_ple_tables() {
         format!("{base}.ngram_embedding.shard_0.weight_scale"),
         format!("{base}.ngram_embedding.shard_1.weight_scale_inv"),
     );
-    write_st(
+    w(
         &pa,
-        None,
         &[
             (&s0, "F8_E4M3", &[2, 4], &[0u8; 8]),
             (&s1, "F8_E4M3", &[2, 4], &[0u8; 8]),
@@ -282,9 +252,8 @@ fn sharded_ple_tables() {
     );
 
     // Non-contiguous shard indices fail loudly.
-    write_st(
+    w(
         &pa,
-        None,
         &[
             (&s0, "BF16", &[2, 4], &[0u8; 16]),
             (&s2, "BF16", &[2, 4], &[0u8; 16]),
@@ -292,4 +261,61 @@ fn sharded_ple_tables() {
     );
     assert!(ple_table(&dir, &mut None, 1, &ple_cfg, bases, None).is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn check_shared_experts() {
+    let sl = |n: &str| Slice {
+        name: n.into(),
+        shape: vec![4, 4],
+        stored: Stored::BF16,
+    };
+    let mut cfg = Config::tiny();
+    (cfg.stack.layers, cfg.layers) = (2, vec![Linear, Full]);
+
+    // Layer 0 BF16 singular, layer 1 EXLR8 plural.
+    let mm = vec![
+        sl("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"),
+        sl("model.language_model.layers.1.mlp.shared_experts.gate_proj.weight"),
+    ];
+    let lm = prefix_of(&mm);
+    let rules = rules_for(&cfg, true, lm, &mlp_shared_layers(&mm, lm));
+    for (dst, tail) in [
+        (
+            "layers.0.moe.shared.gate",
+            "layers.0.mlp.shared_expert.gate_proj",
+        ),
+        (
+            "layers.0.moe.shared.scale",
+            "layers.0.mlp.shared_expert_gate",
+        ),
+        (
+            "layers.1.moe.shared.gate",
+            "layers.1.mlp.shared_experts.gate_proj",
+        ),
+        (
+            "layers.1.moe.shared.up",
+            "layers.1.mlp.shared_experts.up_proj",
+        ),
+        (
+            "layers.1.moe.shared.down",
+            "layers.1.mlp.shared_experts.down_proj",
+        ),
+        (
+            "layers.1.moe.shared.scale",
+            "layers.1.mlp.shared_expert_gate",
+        ),
+    ] {
+        let got = &rules.iter().find(|(k, _)| k == dst).unwrap().1;
+        assert_eq!(got, &format!("{lm}.{tail}"));
+    }
+    let plain = vec![sl("model.layers.0.mlp.shared_experts.up_proj.weight")];
+    let plm = prefix_of(&plain);
+    let pr = rules_for(&cfg, true, plm, &mlp_shared_layers(&plain, plm));
+    assert!(pr.iter().any(|(k, v)| k == "layers.0.moe.shared.down"
+        && v == "model.layers.0.mlp.shared_experts.down_proj"));
+}
+
+#[test]
+fn probes_shared_experts() {
+    check_shared_experts();
 }

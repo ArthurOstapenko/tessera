@@ -15,7 +15,7 @@ pub(crate) use format::Xxh64;
 use format::{BF16, FP32, ROWS, coded, codes, dense_stored, halves, matrix, packed_dense, record};
 use pack::open_local;
 use qheal::{QHeal, View};
-use shard::{Dense, Groups, Shard, layer_prefix, past};
+use shard::{Dense, Groups, Shard, expert_layers, layer_prefix, merge_extras, past, scan_extras};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -151,16 +151,25 @@ impl Release {
     }
 
     fn detect_layout(&self) -> Layout {
-        if let Ok(Some(g)) = self.with(VOCAB, |f| Groups::read(f, "dense/")) {
+        if let Ok(Some(mut g)) = self.with(VOCAB, |f| Groups::read(f, "dense/")) {
+            g.extras = self.extras_in("dense/");
             return Layout::Groups(g);
         }
         if let Ok(d) = self.read_dense() {
             return Layout::Dense(d);
         }
-        if let Ok(Some(g)) = self.with("exlr8-vocab", |f| Groups::read(f, "")) {
+        if let Ok(Some(mut g)) = self.with("exlr8-vocab", |f| Groups::read(f, "")) {
+            g.extras = self.extras_in("");
             return Layout::Groups(g);
         }
         Layout::Groups(Groups::fallback())
+    }
+
+    fn extras_in(&self, subdir: &str) -> Vec<String> {
+        match &self.at {
+            Where::Dir(dir) => scan_extras(dir, subdir),
+            Where::Url(_) => Vec::new(),
+        }
     }
 
     fn dense(&self) -> Option<&Dense> {
@@ -170,10 +179,17 @@ impl Release {
         }
     }
 
-    fn dense_mut(&mut self) -> Option<&mut Dense> {
-        match &mut self.layout {
-            Layout::Dense(d) => Some(d),
-            Layout::Groups(_) => None,
+    fn expert_prefix(&self) -> Option<&str> {
+        match &self.layout {
+            Layout::Dense(d) => Some(d.prefix.as_str()),
+            Layout::Groups(g) => g.text_prefix(),
+        }
+    }
+
+    fn experts_widths(&self) -> &experts::Widths {
+        match &self.layout {
+            Layout::Dense(d) => &d.experts,
+            Layout::Groups(g) => &g.experts,
         }
     }
 
@@ -216,21 +232,9 @@ impl Release {
             .flatten()
             .or_else(|| self.with(first, |f| Ok(layer_prefix(f))).ok().flatten())
             .unwrap_or_else(|| "model.layers.".into());
-        let mut extras = Vec::new();
+        let mut extras = self.extras_in("dense/");
         if let Some(s) = &single {
             extras.push(s.clone());
-        }
-        if let Where::Dir(dir) = &self.at
-            && let Ok(listed) = std::fs::read_dir(dir.join("dense"))
-        {
-            for entry in listed.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(stem) = name.strip_suffix(".safetensors")
-                    && stem.starts_with("exlr8-extra-")
-                {
-                    extras.push(format!("dense/{stem}"));
-                }
-            }
         }
         extras.sort();
         Ok(Dense {
@@ -264,27 +268,46 @@ impl Release {
             Where::Url(base) => qheal::open_url(base, name)?,
         };
         let (source, m, safe) = qheal::decode_opened(opened)?;
-        let dense = self
-            .dense_mut()
-            .ok_or_else(|| Error::DType(format!("{source}: no dense/ files")))?;
-        qheal::apply_meta(&m, &source, dense)?;
-        self.qheal = None;
-        if let Some(file) = safe {
-            let local = matches!(self.at, Where::Dir(_));
-            let built = {
-                let dense = self.dense_mut().expect("dense layout");
-                let built = QHeal::build(file, &source, dense, local)?;
-                for extra in &built.extras {
-                    if !dense.extras.contains(extra) {
-                        dense.extras.push(extra.clone());
+        let local = matches!(self.at, Where::Dir(_));
+        let (built, meta_for_check) = match &mut self.layout {
+            Layout::Dense(dense) => {
+                qheal::apply_meta(&m, &source, dense)?;
+                let built = match safe {
+                    Some(file) => {
+                        let built = QHeal::build(file, &source, dense, local)?;
+                        merge_extras(&mut dense.extras, &built.extras);
+                        Some(built)
                     }
-                }
-                dense.extras.sort();
-                built
-            };
+                    None => None,
+                };
+                (built, None)
+            }
+            Layout::Groups(groups) => {
+                let mut meta = Dense::empty(groups.text_prefix().unwrap_or("model.layers."));
+                qheal::apply_meta(&m, &source, &mut meta)?;
+                let built = match safe {
+                    Some(file) => {
+                        groups.check_overrides(file.names(), &source)?;
+                        let built = QHeal::build(file, &source, &meta, local)?;
+                        merge_extras(&mut groups.extras, &built.extras);
+                        Some(built)
+                    }
+                    None => None,
+                };
+                groups.widths = meta.widths.clone();
+                groups.experts = meta.experts;
+                meta.experts = experts::Widths::default();
+                (built, Some(meta))
+            }
+        };
+        self.qheal = None;
+        if let Some(built) = built {
             let names: Vec<&str> = built.targets.iter().map(|(s, _)| s.as_str()).collect();
             self.open_names(&names);
-            let dense = self.dense().expect("dense layout");
+            let dense = meta_for_check
+                .as_ref()
+                .or_else(|| self.dense())
+                .expect("manifest check metadata");
             for (shard, kind) in built.targets {
                 self.with(&shard, |base| {
                     built.qheal.check_shard(&shard, base, kind, dense)
@@ -306,16 +329,12 @@ impl Release {
     /// Half-bit trellis width (`2*k`) for one layer's expert projection.
     fn expert_width(&self, layer: usize, shared: bool, proj: experts::Proj) -> u32 {
         let fallback = self.width * 2;
-        match self.dense() {
-            Some(d) => d.experts.get(layer, shared, proj, fallback),
-            None if shared => experts::shared_width(fallback),
-            None => fallback,
-        }
+        self.experts_widths().get(layer, shared, proj, fallback)
     }
 
     /// Each routed expert's half-bit width, where a projection mixes them.
     fn expert_mix(&self, layer: usize, proj: experts::Proj) -> Option<&[u32]> {
-        self.dense()?.experts.mixed(layer, proj)
+        self.experts_widths().mixed(layer, proj)
     }
 
     /// Projections present in `layer`'s expert index.
@@ -339,10 +358,7 @@ impl Release {
     fn expert_forms(&self, layer: usize) -> Result<experts::Forms, String> {
         let index = experts::index_file(layer);
         let projs = self.expert_projs(layer);
-        let in_manifest = match self.dense() {
-            Some(d) => d.experts.check_layer(layer, projs)?,
-            None => false,
-        };
+        let in_manifest = self.experts_widths().check_layer(layer, projs)?;
         let want_shared = in_manifest
             || self
                 .with(&index, |f| Ok(experts::has_shared(f)))
@@ -491,10 +507,7 @@ impl Release {
     fn place(&self, name: &str) -> (String, String) {
         match &self.layout {
             Layout::Dense(d) => self.dense_place(d, name),
-            Layout::Groups(g) => {
-                let vocab = g.vocab_file();
-                g.place(name, |local| self.has_tensor(&vocab, local))
-            }
+            Layout::Groups(g) => g.place(name, |file, local| self.has_tensor(file, local)),
         }
     }
 
@@ -627,9 +640,9 @@ impl Release {
 }
 
 impl Release {
-    /// A routed layer and expert name in the `dense/` layout.
+    /// A routed layer and expert name.
     fn expert<'a>(&self, name: &'a str) -> Option<(usize, &'a str)> {
-        experts::split(name, &self.dense()?.prefix)
+        experts::split(name, self.expert_prefix()?)
     }
 
     /// The `dense/` file holding `name`, and its stored name.
@@ -818,42 +831,35 @@ impl Release {
             let slices = self.with(&shard.file, |f| Ok(Self::offered(f, &shard)));
             out.extend(slices.unwrap_or_default());
         }
-        let Some(dense) = self.dense() else {
+        let Some(prefix) = self.expert_prefix().map(str::to_string) else {
             let pair = (out, notes);
             *self.slices.lock().expect("exlr8 slices") = Some(pair.clone());
             return pair;
         };
         // Routed layers keep their experts apart.
-        let listed = dense.experts.layers();
+        let listed = self.experts_widths().layers();
         let mut layers = listed.clone();
         for s in &out {
             if let Some(n) = s
                 .name
-                .strip_prefix(&dense.prefix)
+                .strip_prefix(&prefix)
                 .and_then(|r| r.split('.').next())
                 .and_then(|d| d.parse::<usize>().ok())
             {
                 layers.push(n);
             }
         }
-        if let Where::Dir(dir) = &self.at
-            && let Ok(entries) = std::fs::read_dir(dir.join("experts"))
-        {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(n) = name
-                    .strip_prefix("exlr8-layer-")
-                    .and_then(|s| s.strip_suffix(".index.safetensors"))
-                    .and_then(|s| s.parse::<usize>().ok())
-                {
-                    layers.push(n);
-                }
-            }
+        if let Where::Dir(dir) = &self.at {
+            layers.extend(expert_layers(dir));
         }
         for layer in 0.. {
             let has_idx = self.has(&experts::index_file(layer));
-            let has_dense =
-                dense.single.is_none() && self.has(&format!("dense/exlr8-dense-{layer:03}"));
+            let has_dense = match &self.layout {
+                Layout::Dense(d) => {
+                    d.single.is_none() && self.has(&format!("dense/exlr8-dense-{layer:03}"))
+                }
+                Layout::Groups(g) => self.has(&g.text_file(layer)),
+            };
             if !has_idx && !has_dense {
                 break;
             }
@@ -882,12 +888,7 @@ impl Release {
             let found = self
                 .with(&index, |f| {
                     Ok(experts::offered(
-                        f,
-                        &dense.prefix,
-                        layer,
-                        probe_k,
-                        shared_k,
-                        forms,
+                        f, &prefix, layer, probe_k, shared_k, forms,
                     ))
                 })
                 .unwrap_or_default();
@@ -907,8 +908,7 @@ impl Release {
 
 impl Offer for Release {
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
-        let prefix = self.dense()?.prefix.as_str();
-        let (layer, local) = experts::split(name, prefix)?;
+        let (layer, local) = self.expert(name)?;
         let (shared, proj) = experts::target(local)?;
         (!shared && local.ends_with(".weight")).then(|| {
             self.expert_mix(layer, proj)

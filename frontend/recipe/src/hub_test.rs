@@ -1,6 +1,6 @@
 use crate::hub::{
     Files, exlr8_files, has_weights, header_only, manifest_widths, part_of, safe_path, small_spans,
-    wanted,
+    sole_manifest, wanted,
 };
 use crate::manifest::{
     Pick, fetch_header, pick_manifest, read_header, read_range, remote_header, safe_manifest,
@@ -262,6 +262,79 @@ fn check_safe_manifest() {
     );
     let all_files = exlr8_files(&names, 3, None, None);
     assert!(all_files.contains(&"manifests/exlr8-manifest-qh225.safetensors"));
+}
+
+fn check_sole_manifest() {
+    // Sole manifest selects `.k4` experts instead of `WIDTH`.
+    let k4_repo = owned(&[
+        "config.json",
+        "dense/exlr8-vocab.safetensors",
+        "dense/exlr8-dense.safetensors",
+        "dense/exlr8-mtp.safetensors",
+        "manifests/exlr8-manifest-k4.json",
+        "manifests/README.md",
+        "experts/exlr8-layer-000.index.safetensors",
+        "experts/exlr8-layer-000.k4.safetensors",
+        "experts/exlr8-layer-001.index.safetensors",
+        "experts/exlr8-layer-001.k4.safetensors",
+    ]);
+    assert_eq!(sole_manifest(&k4_repo), Some("k4"));
+    let manifest_json = r#"{
+        "layers": {
+            "0": { "gate": 4, "up": 4, "down": 4 },
+            "1": { "gate": 4, "up": 4, "down": 4 }
+        }
+    }"#;
+    let layers = manifest_widths(manifest_json).unwrap();
+    let picked = sole_manifest(&k4_repo);
+    let got = exlr8_files(&k4_repo, 3, picked, Some(&layers));
+    assert!(got.contains(&"experts/exlr8-layer-000.k4.safetensors"));
+    assert!(got.contains(&"experts/exlr8-layer-001.k4.safetensors"));
+    assert!(got.contains(&"dense/exlr8-mtp.safetensors"));
+    assert!(got.contains(&"manifests/exlr8-manifest-k4.json"));
+
+    // Sole safetensors manifest auto-selects too.
+    let safe_only = owned(&[
+        "dense/exlr8-vocab.safetensors",
+        "manifests/exlr8-manifest-qh400.safetensors",
+    ]);
+    assert_eq!(sole_manifest(&safe_only), Some("qh400"));
+
+    // Duplicate `.json`/`.safetensors` still lets `pick_manifest` fail.
+    let dup = owned(&[
+        "manifests/exlr8-manifest-k4.json",
+        "manifests/exlr8-manifest-k4.safetensors",
+    ]);
+    assert_eq!(sole_manifest(&dup), Some("k4"));
+    assert!(pick_manifest("r", "k4", &dup).is_err());
+
+    // Multiple distinct manifests do not auto-select.
+    let many = owned(&[
+        "manifests/exlr8-manifest-k3.json",
+        "manifests/exlr8-manifest-k4.json",
+    ]);
+    assert_eq!(sole_manifest(&many), None);
+
+    let many_mixed = owned(&[
+        "manifests/exlr8-manifest-k3.json",
+        "manifests/exlr8-manifest-qh400.safetensors",
+    ]);
+    assert_eq!(sole_manifest(&many_mixed), None);
+
+    // Empty, nested, unsafe, or non-manifest filenames are ignored.
+    let ignored = owned(&[
+        "manifests/exlr8-manifest-.json",
+        "manifests/exlr8-manifest-sub/k4.json",
+        "manifests/exlr8-manifest-...json",
+        "manifests/exlr8-manifest-k4.txt",
+        "manifests/other.json",
+    ]);
+    assert_eq!(sole_manifest(&ignored), None);
+}
+
+#[test]
+fn sole_manifest_picks() {
+    check_sole_manifest();
 }
 
 #[test]

@@ -519,8 +519,7 @@ fn qwen3_vl_release() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn group_profiles() {
+fn check_group_profiles() {
     let dir = tessera_testkit::scratch(&format!("{}-profiles", std::process::id()));
     let asr = dir.join("asr");
     let am = [
@@ -748,4 +747,251 @@ pub(crate) fn check_shared_layout_diagnostics(dir: &Path) {
         Release::open(&part).width(2),
         "layer 1: experts/exlr8-layer-001.index.safetensors lacks shared.k3.down.suh",
     );
+}
+
+fn check_mtp_extra() {
+    let dir = tessera_testkit::scratch(&format!("{}-exlr8-mtp", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write(
+        &dir.join("dense/exlr8-vocab.safetensors"),
+        &[("embed_tokens.weight", "F32", vec![2], floats(&[1.0, 2.0]))],
+    );
+    write(
+        &dir.join("dense/exlr8-dense.safetensors"),
+        &[(
+            "model.language_model.layers.0.self_attn.q_norm.weight",
+            "F32",
+            vec![2],
+            floats(&[0.5, 0.5]),
+        )],
+    );
+    let mtp_norm = "mtp.pre_fc_norm_embedding.weight";
+    let mtp_fc = "mtp.fc_hidden.weight";
+    write(
+        &dir.join("dense/exlr8-mtp.safetensors"),
+        &[
+            (mtp_norm, "F32", vec![2], floats(&[-0.5, 0.25])),
+            (mtp_fc, "F32", vec![2, 2], floats(&[1.0, 2.0, 3.0, 4.0])),
+        ],
+    );
+    let release = Release::open(&dir);
+    let slices = release.slices();
+    assert!(slices.iter().any(|s| s.name == mtp_norm));
+    assert!(slices.iter().any(|s| s.name == mtp_fc));
+    assert_eq!(release.floats(mtp_norm).unwrap(), [-0.5, 0.25]);
+    assert_eq!(release.floats(mtp_fc).unwrap(), [1.0, 2.0, 3.0, 4.0]);
+    let loc = release.raw_location(mtp_norm).unwrap().unwrap();
+    assert!(loc.path.ends_with("dense/exlr8-mtp.safetensors"));
+    assert_eq!(loc.shape, [2]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn check_qwen4_groups() {
+    use crate::exlr8_experts_test::{form_name, write_layer_projs, write_manifest};
+
+    let dir = tessera_testkit::scratch(&format!("{}-qwen4-groups", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let side = halves(&[0.5; 128]);
+    let (k3, k4) = (ramp(6144, 5), ramp(8192, 9));
+    let meta = [("format", "exlr8-v2"), ("model_profile", "qwen4_moe")];
+    write_meta(
+        &dir.join("dense/exlr8-vocab.safetensors"),
+        &meta,
+        &[
+            ("embed_tokens.weight", "F32", vec![2], floats(&[1.0, 2.0])),
+            ("lm_head.weight", "F32", vec![2], floats(&[3.0, 4.0])),
+        ],
+    );
+    write_meta(
+        &dir.join("dense/exlr8-dense-text-000.safetensors"),
+        &meta,
+        &[
+            (
+                "self_attn.q_proj.k3.record",
+                "I64",
+                vec![8],
+                trellis_record(3),
+            ),
+            ("self_attn.q_proj.k3.trellis.pmcgx", "U8", vec![1, 6144], k3),
+            ("self_attn.q_proj.k3.suh", "F16", vec![128], side.clone()),
+            ("self_attn.q_proj.k3.svh", "F16", vec![128], side.clone()),
+            (
+                "self_attn.q_proj.k4.record",
+                "I64",
+                vec![8],
+                trellis_record(4),
+            ),
+            (
+                "self_attn.q_proj.k4.trellis.pmcgx",
+                "U8",
+                vec![1, 8192],
+                k4.clone(),
+            ),
+            ("self_attn.q_proj.k4.suh", "F16", vec![128], side.clone()),
+            ("self_attn.q_proj.k4.svh", "F16", vec![128], side.clone()),
+            (
+                "self_attn.q_norm.weight",
+                "F32",
+                vec![2],
+                floats(&[0.1, 0.2]),
+            ),
+        ],
+    );
+    write_meta(
+        &dir.join("dense/exlr8-dense-vision-000.safetensors"),
+        &meta,
+        &[("norm1.weight", "F32", vec![2], floats(&[0.75, 1.25]))],
+    );
+    write_meta(
+        &dir.join("dense/exlr8-dense-global-000.safetensors"),
+        &meta,
+        &[(
+            "model.visual.pos_embed.weight",
+            "F32",
+            vec![2],
+            floats(&[5.0, 6.0]),
+        )],
+    );
+    write(
+        &dir.join("dense/exlr8-mtp.safetensors"),
+        &[(
+            "mtp.pre_fc_norm_hidden.weight",
+            "F32",
+            vec![2],
+            floats(&[-0.25, -0.5]),
+        )],
+    );
+    write_layer_projs(&dir, 0, &[4], ".pmcgx", true);
+    write_manifest(
+        &dir,
+        "k4",
+        r#"{
+            "requires": {"trellis": ["k4 pmcgx"]},
+            "dense": {"0": {"self_attn.q_proj": 4}},
+            "layers": {"0": {"gate": 4, "up": 4, "down": 4, "shared": {"gate": 4, "up": 4, "down": 4}}}
+        }"#,
+    );
+
+    let rel = exlr8::open_manifest(&dir, None).unwrap();
+    assert!(rel.notes().is_empty(), "{:?}", rel.notes());
+    let slices = rel.slices();
+    let q_name = "model.language_model.layers.0.self_attn.q_proj.weight";
+    assert_eq!(form_name(&rel, q_name), "trellis_k4_pmcgx_rot");
+    assert!(slices.iter().all(|s| !s.name.contains(".k3")));
+    assert_eq!(
+        rel.floats("model.language_model.embed_tokens.weight")
+            .unwrap(),
+        [1.0, 2.0]
+    );
+    assert_eq!(rel.floats("lm_head.weight").unwrap(), [3.0, 4.0]);
+    assert_eq!(
+        rel.floats("model.language_model.layers.0.self_attn.q_norm.weight")
+            .unwrap(),
+        [0.1, 0.2]
+    );
+    assert_eq!(
+        rel.floats("model.visual.blocks.0.norm1.weight").unwrap(),
+        [0.75, 1.25]
+    );
+    assert_eq!(
+        rel.floats("model.visual.pos_embed.weight").unwrap(),
+        [5.0, 6.0]
+    );
+    assert_eq!(
+        rel.floats("mtp.pre_fc_norm_hidden.weight").unwrap(),
+        [-0.25, -0.5]
+    );
+
+    let gate = "model.language_model.layers.0.mlp.experts.gate.weight";
+    let shared_gate = "model.language_model.layers.0.mlp.shared_experts.gate_proj.weight";
+    assert_eq!(form_name(&rel, gate), "trellis_k4_pmcgx");
+    assert_eq!(form_name(&rel, shared_gate), "trellis_k4_pmcgx_rot");
+    let whole_gate = Offer::packed(&rel, gate).unwrap();
+    let cut_gate = rel.packed_axes(gate, (1, 1), (1, 0, 128)).unwrap();
+    let k4_form = trellis::form_for(4, trellis::Codebook::Pmcgx).unwrap();
+    assert_eq!(
+        Some(cut_gate),
+        k4_form.share(&whole_gate, [1, 2, 128 * 128], [1, 1])
+    );
+
+    // Dense `qwen4` profile works without experts.
+    let q4_dir = dir.join("qwen4_dense");
+    let q4_meta = [("format", "exlr8-v2"), ("model_profile", "qwen4")];
+    write_meta(
+        &q4_dir.join("exlr8-vocab.safetensors"),
+        &q4_meta,
+        &[("embed_tokens.weight", "F32", vec![2], floats(&[2.0, 3.0]))],
+    );
+    write_meta(
+        &q4_dir.join("exlr8-dense-text-000.safetensors"),
+        &q4_meta,
+        &[("mlp.gate_proj.weight", "F32", vec![2], floats(&[7.0, 8.0]))],
+    );
+    write_meta(
+        &q4_dir.join("exlr8-dense-vision-000.safetensors"),
+        &q4_meta,
+        &[("norm1.bias", "F32", vec![2], floats(&[9.0, 10.0]))],
+    );
+    let q4_rel = Release::open(&q4_dir);
+    assert!(q4_rel.notes().is_empty());
+    assert_eq!(
+        q4_rel
+            .floats("model.language_model.layers.0.mlp.gate_proj.weight")
+            .unwrap(),
+        [7.0, 8.0]
+    );
+    assert_eq!(
+        q4_rel.floats("model.visual.blocks.0.norm1.bias").unwrap(),
+        [9.0, 10.0]
+    );
+
+    // Text-only `qwen4_moe_text` profile uses `model.layers.` prefix.
+    let (qt_dir, qt_meta) = (
+        dir.join("qwen4_text"),
+        [("format", "exlr8-v2"), ("model_profile", "qwen4_moe_text")],
+    );
+    write_meta(
+        &qt_dir.join("dense/exlr8-vocab.safetensors"),
+        &qt_meta,
+        &[
+            ("embed_tokens.weight", "F32", vec![2], floats(&[4.0, 5.0])),
+            ("lm_head.weight", "F32", vec![2], floats(&[6.0, 7.0])),
+        ],
+    );
+    let qn = (
+        "self_attn.q_norm.weight",
+        "F32",
+        vec![2],
+        floats(&[1.5, 2.5]),
+    );
+    write_meta(
+        &qt_dir.join("dense/exlr8-dense-text-000.safetensors"),
+        &qt_meta,
+        &[qn],
+    );
+    let qt_rel = Release::open(&qt_dir);
+    assert!(qt_rel.notes().is_empty());
+    let qt_f = |n: &str| qt_rel.floats(n).unwrap();
+    assert_eq!(qt_f("model.embed_tokens.weight"), [4.0, 5.0]);
+    assert_eq!(qt_f("lm_head.weight"), [6.0, 7.0]);
+    assert_eq!(qt_f("model.layers.0.self_attn.q_norm.weight"), [1.5, 2.5]);
+
+    // Dense manifest overrides fail closed on multi-group layouts.
+    let bad_meta = r#"{"layers":{"0":{"gate":4,"up":4,"down":4}}}"#;
+    write_meta(
+        &dir.join("manifests/exlr8-manifest-badqh.safetensors"),
+        &[("format", "exlr8-v4-manifest"), ("manifest", bad_meta)],
+        &[("dense.L000.self_attn.q_proj.k4.suh", "F16", vec![128], side)],
+    );
+    let err = Release::open(&dir).manifest("badqh").err().unwrap();
+    assert!(err.to_string().contains("multi-group"), "{err}");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn group_profiles() {
+    check_group_profiles();
+    check_mtp_extra();
+    check_qwen4_groups();
 }
