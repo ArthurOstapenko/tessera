@@ -14,6 +14,9 @@ on:
     - cron: '0 9 * * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -27,10 +30,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - id: rust-cache
+        uses: ./.github/actions/rust-cache
         with:
-          shared-key: macos
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          mode: restore
+          slot: macos
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
@@ -43,3 +47,12 @@ jobs:
         run: cargo nextest run --workspace --profile ci
       - run: cargo nextest run -p tessera-linear --test platforms_test --profile ci --no-capture
       - run: cargo nextest run -p tessera-models-dense --test kernels_test --profile ci --no-capture
+      - if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/rust-cache
+        with:
+          mode: save
+          slot: macos
+          save-if: 'true'
+          cache-key: ${{ steps.rust-cache.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          lock-match: ${{ steps.rust-cache.outputs.lock-match }}

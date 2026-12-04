@@ -1,0 +1,265 @@
+name: Rust build cache
+description: >
+  Restores and saves Cargo registry, git, and target directories with uniform
+  paths across self-hosted and hosted runners, content-verified mtime sync for
+  cached workspace crates, optional lld linker wrapper, and pre-save pruning.
+inputs:
+  mode:
+    description: Operation mode (restore or save)
+    required: false
+    default: restore
+  slot:
+    description: Isolated cache slot name (for example linux-x64 or macos)
+    required: true
+  toolchain:
+    description: Pinned Rust toolchain version included in the cache key
+    required: false
+    default: '1.99.1'
+  cargo-home:
+    description: Override CARGO_HOME path
+    required: false
+    default: ''
+  target-dir:
+    description: Override CARGO_TARGET_DIR path
+    required: false
+    default: ''
+  setup-linker:
+    description: Configure a fixed Linux linker wrapper that uses lld when present
+    required: false
+    default: 'false'
+  save-if:
+    description: Whether save mode should write the cache (always restricted to main)
+    required: false
+    default: 'false'
+  cache-key:
+    description: Primary cache key emitted by the restore step (required in save mode)
+    required: false
+    default: ''
+  cache-hit:
+    description: Cache hit output from the restore step (skips save when true)
+    required: false
+    default: 'false'
+  lock-match:
+    description: Lock-hash match output from the restore step (prunes stale files when false)
+    required: false
+    default: 'false'
+outputs:
+  cache-key:
+    description: Primary cache key computed in restore mode
+    value: ${{ steps.prep.outputs.cache_key }}
+  cache-hit:
+    description: Exact cache hit result from restore mode
+    value: ${{ steps.restore.outputs.cache-hit }}
+  lock-match:
+    description: Whether the restored cache matched the current lock hash
+    value: ${{ steps.sync.outputs.lock_match }}
+  target-dir:
+    description: Resolved CARGO_TARGET_DIR path
+    value: ${{ steps.prep.outputs.target_dir }}
+  cargo-home:
+    description: Resolved CARGO_HOME path
+    value: ${{ steps.prep.outputs.cargo_home }}
+runs:
+  using: composite
+  steps:
+    - id: prep
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        SLOT: ${{ inputs.slot }}
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        IN_CARGO_HOME: ${{ inputs.cargo-home }}
+        IN_TARGET_DIR: ${{ inputs.target-dir }}
+        SETUP_LINKER: ${{ inputs.setup-linker }}
+        LOCK_HASH: ${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
+        OS_NAME: ${{ runner.os }}
+        ARCH_NAME: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        cargo_home="${IN_CARGO_HOME:-${CARGO_HOME:-$HOME/.cargo}}"
+        if [ -n "$IN_TARGET_DIR" ]; then
+          target_cache_path="$IN_TARGET_DIR"
+          case "$IN_TARGET_DIR" in
+          /*) target_dir="$IN_TARGET_DIR" ;;
+          *) target_dir="$GITHUB_WORKSPACE/$IN_TARGET_DIR" ;;
+          esac
+        else
+          target_cache_path="target"
+          target_dir="$GITHUB_WORKSPACE/target"
+        fi
+        mkdir -p "$cargo_home" "$target_dir"
+
+        prefix="v1-rust-${SLOT}-${TOOLCHAIN}-${OS_NAME}-${ARCH_NAME}"
+        lock_prefix="${prefix}-${LOCK_HASH:-nolock}"
+        cache_key="${lock_prefix}"
+
+        {
+          printf 'cargo_home=%s\n' "$cargo_home"
+          printf 'target_dir=%s\n' "$target_dir"
+          printf 'target_cache_path=%s\n' "$target_cache_path"
+          printf 'prefix=%s\n' "$prefix"
+          printf 'lock_prefix=%s\n' "$lock_prefix"
+          printf 'cache_key=%s\n' "$cache_key"
+        } >> "$GITHUB_OUTPUT"
+
+        if [ "$MODE" = restore ]; then
+          {
+            printf 'CARGO_HOME=%s\n' "$cargo_home"
+            printf 'CARGO_TARGET_DIR=%s\n' "$target_dir"
+            printf 'CARGO_INCREMENTAL=0\n'
+          } >> "$GITHUB_ENV"
+
+          if [ "$SETUP_LINKER" = true ] && [ "$OS_NAME" = Linux ]; then
+            linker="$HOME/.cache/tessera-linker.sh"
+            mkdir -p "$HOME/.cache"
+            cat > "$linker" <<'EOF'
+        #!/bin/sh
+        if command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
+            exec clang -fuse-ld=lld "$@"
+        fi
+        exec cc "$@"
+        EOF
+            chmod +x "$linker"
+            case "$ARCH_NAME" in
+            X64)
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=%s\n' "$linker" >> "$GITHUB_ENV"
+              ;;
+            ARM64)
+              printf 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=%s\n' "$linker" >> "$GITHUB_ENV"
+              ;;
+            esac
+          fi
+        fi
+
+    - id: restore
+      if: inputs.mode == 'restore'
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ${{ steps.prep.outputs.cargo_home }}/registry
+          ${{ steps.prep.outputs.cargo_home }}/git
+          ${{ steps.prep.outputs.target_cache_path }}
+        key: ${{ steps.prep.outputs.cache_key }}
+        restore-keys: |
+          ${{ steps.prep.outputs.prefix }}-
+
+    # Restore an old fixed mtime on tracked files whose working-tree blob hash
+    # matches the cached build. Changed, new, or reverted files keep checkout
+    # mtime so Cargo recompiles them.
+    - id: sync
+      if: inputs.mode == 'restore'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        TARGET_DIR: ${{ steps.prep.outputs.target_dir }}
+        LOCK_PREFIX: ${{ steps.prep.outputs.lock_prefix }}
+        MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+      run: |
+        set -euo pipefail
+        lock_match=false
+        if [ "$MATCHED_KEY" = "$LOCK_PREFIX" ]; then
+          lock_match=true
+        fi
+        printf 'lock_match=%s\n' "$lock_match" >> "$GITHUB_OUTPUT"
+
+        tree="$TARGET_DIR/.cache-tree"
+        if [ ! -f "$tree" ] || ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+          exit 0
+        fi
+
+        tmp=$(mktemp -d)
+        trap 'rm -rf "$tmp"' EXIT
+
+        "$ACTION_PATH/snapshot-tree.sh" > "$tmp/cur"
+
+        # Split files into unchanged (set old mtime) and deleted (touch nearest Cargo.toml).
+        awk -F '\t' -v unchanged="$tmp/unchanged" -v deleted="$tmp/deleted" '
+          NR == FNR { prev[$1] = $2; next }
+          {
+            seen[$1] = 1
+            if (($1 in prev) && prev[$1] == $2) {
+              print $1 > unchanged
+            }
+          }
+          END {
+            for (p in prev) {
+              if (!(p in seen)) {
+                print p > deleted
+              }
+            }
+          }
+        ' "$tree" "$tmp/cur"
+
+        if [ -s "$tmp/unchanged" ]; then
+          tr '\n' '\0' < "$tmp/unchanged" | TZ=UTC xargs -0 touch -t 202311142213.20 --
+        fi
+
+        if [ -s "$tmp/deleted" ]; then
+          while IFS= read -r path; do
+            dir=$(dirname "$path")
+            while [ "$dir" != "." ] && [ "$dir" != "/" ]; do
+              if [ -f "$dir/Cargo.toml" ]; then
+                touch "$dir/Cargo.toml"
+                break
+              fi
+              dir=$(dirname "$dir")
+            done
+          done < "$tmp/deleted"
+        fi
+
+    # Prune linked binaries, temporary outputs, and credentials before saving on main.
+    - if: inputs.mode == 'save' && inputs.save-if == 'true' && github.ref == 'refs/heads/main' && inputs.cache-hit != 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        CARGO_HOME_DIR: ${{ steps.prep.outputs.cargo_home }}
+        TARGET_DIR: ${{ steps.prep.outputs.target_dir }}
+        LOCK_MATCH: ${{ inputs.lock-match }}
+      run: |
+        set -euo pipefail
+        rm -f "$CARGO_HOME_DIR/credentials" "$CARGO_HOME_DIR/credentials.toml"
+        rm -rf "$CARGO_HOME_DIR"/registry/index/*/.cache
+        rm -rf "$TARGET_DIR/nextest" "$TARGET_DIR/tmp" "$TARGET_DIR/package" "$TARGET_DIR"/publish*
+
+        for profile in "$TARGET_DIR/debug" "$TARGET_DIR/release" "$TARGET_DIR"/*/debug "$TARGET_DIR"/*/release; do
+          [ -d "$profile" ] || continue
+          for entry in "$profile"/*; do
+            [ -e "$entry" ] || continue
+            base=$(basename "$entry")
+            case "$base" in
+            deps | .fingerprint | build | CACHEDIR.TAG) ;;
+            *) rm -rf "$entry" ;;
+            esac
+          done
+          if [ -d "$profile/deps" ]; then
+            find "$profile/deps" -maxdepth 1 -type f \
+              ! -name '*.rlib' \
+              ! -name '*.rmeta' \
+              ! -name '*.so' \
+              ! -name '*.so.*' \
+              ! -name '*.dylib' \
+              ! -name '*.a' \
+              ! -name '*.d' \
+              -delete
+            find "$profile/deps" -maxdepth 1 -type d -name '*.dSYM' -exec rm -rf {} +
+          fi
+        done
+
+        # Drop artifacts older than GitHub Actions' 7-day cache retention after a lockfile change.
+        if [ "$LOCK_MATCH" != true ]; then
+          find "$TARGET_DIR" -type f -mtime +7 -delete
+        fi
+
+        # Record working-tree blob hashes for future mtime syncs.
+        if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+          "$ACTION_PATH/snapshot-tree.sh" > "$TARGET_DIR/.cache-tree"
+        fi
+
+    - if: inputs.mode == 'save' && inputs.save-if == 'true' && github.ref == 'refs/heads/main' && inputs.cache-hit != 'true' && inputs.cache-key != ''
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ${{ steps.prep.outputs.cargo_home }}/registry
+          ${{ steps.prep.outputs.cargo_home }}/git
+          ${{ steps.prep.outputs.target_cache_path }}
+        key: ${{ inputs.cache-key }}
