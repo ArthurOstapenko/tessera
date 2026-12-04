@@ -1,7 +1,7 @@
 use crate::testing::{host_settings, open_target};
 use crate::{
-    Batch, Engine, Event, Fair, Read, Recipe, Request, Settings, Steps, VisualPrompt, VisualSpan,
-    Weight,
+    Allowed, Batch, Engine, Event, Fair, Fault, Guide, Read, Recipe, Request, Settings, Sink,
+    Steps, VisualPrompt, VisualSpan, Weight,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
@@ -324,7 +324,8 @@ fn joined(flags: &[&str]) -> (usize, Vec<u32>) {
         max_tokens: 30,
         ..Request::default()
     };
-    batch.submit(decoding, Box::new(|_| true));
+    let (kept, counted) = counter();
+    batch.submit(decoding, counted);
     batch.step().unwrap();
     let made = Arc::new(Mutex::new((Vec::new(), false)));
     let out = made.clone();
@@ -345,9 +346,11 @@ fn joined(flags: &[&str]) -> (usize, Vec<u32>) {
     batch.submit(joining, Box::new(sink));
     let mut steps = 0;
     while !made.lock().unwrap().1 {
-        batch.step().unwrap();
+        assert!(batch.step().unwrap());
         steps += 1;
     }
+    // The decoding answer takes a token every step.
+    assert_eq!(*kept.lock().unwrap(), steps + 1);
     let tokens = made.lock().unwrap().0.clone();
     (steps, tokens)
 }
@@ -360,7 +363,109 @@ fn prefill_rows_cap() {
     let scoped = joined(&["batch:prefill_rows=4,rows=2..8"]);
     assert_eq!(scoped, (2, want.clone()));
     // Four prompt rows a step: 24 rows take 6 steps.
-    assert_eq!(joined(&["batch:prefill_rows=4"]), (7, want));
+    assert_eq!(joined(&["batch:prefill_rows=4"]), (7, want.clone()));
+    assert_eq!(
+        joined(&["batch:prefill_rows=4", "batch:decode_steps=2,rows=1"]),
+        (17, want)
+    );
+    assert!(guided(&["batch:rows=5", "batch:decode_steps=2"]) < guided(&["batch:rows=5"]));
+    assert_eq!(drained(true), drained(false));
+}
+
+/// Token events into a shared count.
+fn counter() -> (Arc<Mutex<usize>>, Sink) {
+    let kept = Arc::new(Mutex::new(0));
+    let count = kept.clone();
+    let counted = move |e| {
+        if let Event::Token(_) = e {
+            *count.lock().unwrap() += 1;
+        }
+        true
+    };
+    (kept, Box::new(counted))
+}
+
+/// Forces two tokens at admission and after each pick.
+struct Pairs;
+
+impl Guide for Pairs {
+    fn allowed(&mut self) -> Result<Allowed, Fault> {
+        Ok(Allowed::Any)
+    }
+
+    fn forced(&mut self) -> Vec<u32> {
+        vec![7, 8]
+    }
+
+    fn accept(&mut self, _: u32) -> Result<(), Fault> {
+        Ok(())
+    }
+}
+
+/// Steps until a guided answer ends behind a long prompt.
+fn guided(flags: &[&str]) -> usize {
+    let recipe = Recipe {
+        shape: knobbed(flags),
+        ..Recipe::default()
+    };
+    let mut engine = toy(3, &recipe);
+    let mut batch = Batch::new(&mut engine, Box::new(Fair));
+    let prompt = Request {
+        tokens: (0..40).map(|i| (i * 7 + 2) % 31).collect(),
+        max_tokens: 2,
+        ..Request::default()
+    };
+    batch.submit(prompt, Box::new(|_| true));
+    let (made, sink) = counter();
+    let request = Request {
+        tokens: vec![5],
+        max_tokens: 12,
+        guide: Some(Box::new(Pairs)),
+        ..Request::default()
+    };
+    batch.submit(request, sink);
+    let (kept, counted) = counter();
+    let decoding = Request {
+        tokens: vec![3],
+        max_tokens: 30,
+        ..Request::default()
+    };
+    batch.submit(decoding, counted);
+    let mut steps = 0;
+    while *made.lock().unwrap() < 12 {
+        assert!(batch.step().unwrap());
+        steps += 1;
+    }
+    // The decoding answer takes a token every step.
+    assert_eq!(*kept.lock().unwrap(), steps);
+    steps
+}
+
+/// Steps to a prompt's first token once its decoder ends.
+fn drained(held: bool) -> usize {
+    let flags = ["batch:prefill_rows=4", "batch:decode_steps=2"];
+    let recipe = Recipe {
+        shape: knobbed(&flags[..1 + usize::from(held)]),
+        ..Recipe::default()
+    };
+    let mut engine = toy(3, &recipe);
+    let mut batch = Batch::new(&mut engine, Box::new(Fair));
+    let short = |tokens: Vec<u32>, max_tokens| Request {
+        tokens,
+        max_tokens,
+        ..Request::default()
+    };
+    batch.submit(short(vec![4], 1), Box::new(|_| true));
+    let (made, sink) = counter();
+    batch.submit(short((0..20).collect(), 1), sink);
+    let mut steps = 0;
+    while *made.lock().unwrap() == 0 {
+        // A fresh one-row answer arrives before every step.
+        batch.submit(short(vec![6], 1), Box::new(|_| true));
+        assert!(batch.step().unwrap() && steps < 20);
+        steps += 1;
+    }
+    steps
 }
 
 /// Peak and last pool rows, and four answers' tokens.

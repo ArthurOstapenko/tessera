@@ -36,6 +36,8 @@ pub struct Seq {
     fed: usize,
     /// Prompt length in tokens, before any generated tokens.
     prompt_len: usize,
+    /// End of the prompt or of history replayed after pauses.
+    refeed: usize,
     /// Saved recurrent state checkpoints for this slot.
     snaps: SnapTrack,
     /// The tokens of the fed rows.
@@ -270,6 +272,8 @@ pub struct Batch<'a> {
     reuse_exact: bool,
     /// The most rows one step feeds, when asked.
     budget: Option<usize>,
+    /// Answer-only steps left before prompt rows again.
+    held: usize,
     /// Waiting answers stay waiting.
     closed: bool,
     /// Saved prompt prefixes, when asked.
@@ -419,6 +423,7 @@ impl<'a> Batch<'a> {
             kept: None,
             reuse_exact: false,
             budget: None,
+            held: 0,
             closed: false,
             marks: None,
         };
@@ -644,6 +649,7 @@ impl<'a> Batch<'a> {
                 pending: request.tokens[skip..].iter().copied().collect(),
                 history: request.tokens[..skip].to_vec(),
                 prompt_len: request.tokens.len(),
+                refeed: request.tokens.len(),
                 snaps: SnapTrack::adopted(ad.snaps, ad.restored),
                 request,
                 sink,
@@ -785,6 +791,7 @@ impl<'a> Batch<'a> {
         self.release_slot(seq.slot, kept_tokens, snaps, written);
         seq.pending = all.into();
         seq.fed = 0;
+        seq.refeed = seq.refeed.max(written);
         self.paused.push_front(seq);
     }
 
@@ -844,12 +851,13 @@ impl<'a> Batch<'a> {
     }
 
     fn turn(&mut self) -> Result<bool, Error> {
+        self.drop_hold();
         self.admit()?;
         let read = self.read()?;
         self.fit();
         let (budget, mixed) = self.rows();
         let rows = loop {
-            let mut rows = self.policy.pick(&self.active, mixed);
+            let mut rows = self.pick(mixed);
             self.trim_rows(&mut rows);
             if rows.is_empty() {
                 return Ok(read);
@@ -887,6 +895,7 @@ impl<'a> Batch<'a> {
                 }
             }
             self.engine.fill(&rows)?;
+            self.hold(&owners);
             for &(at, _) in &owners {
                 let seq = &mut self.active[at];
                 if sampling {
@@ -946,6 +955,7 @@ impl<'a> Batch<'a> {
             (false, false, Some(allowed)) => Picked::Ids(self.engine.last_guided(&rows, &allowed)?),
             (false, false, None) => Picked::Ids(self.engine.last(&rows)?),
         };
+        self.hold(&owners);
         // Each answer takes its rows and its last pick.
         let mut i = 0;
         while i < self.active.len() {

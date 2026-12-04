@@ -12,6 +12,8 @@ tessera_lower::knob_table! {
     rows = tessera_engine_settings::FAST_MAX_ROWS, knob 1..=65_536;
     // Prompt rows beside decodes. Reads keep `batch:rows` chunks.
     prefill_rows, knob 1..=65_536, unset;
+    // Steps feeding answers alone after each prompt chunk.
+    decode_steps = 0, knob 0..=usize::MAX as u64;
 }
 
 tessera_lower::knob_table! {
@@ -90,6 +92,50 @@ impl Batch<'_> {
                 .prefill_rows(),
         };
         (rows, cap.map_or(rows, |cap| rows.min(decoding + cap)))
+    }
+
+    /// The policy's rows. A held step offers it answers alone.
+    pub(super) fn pick(&mut self, budget: usize) -> Vec<Row> {
+        let ready = |s: &Seq| !s.bulk() && s.pending() > 0;
+        if self.held == 0 || !self.active.iter().any(Seq::bulk) || !self.active.iter().any(ready) {
+            return self.policy.pick(&self.active, budget);
+        }
+        let all = std::mem::take(&mut self.active).into_iter().enumerate();
+        let (offered, mut rest): (Vec<_>, Vec<_>) = all.partition(|(_, s)| ready(s));
+        let (at, offered): (Vec<usize>, Vec<Seq>) = offered.into_iter().unzip();
+        let rows = self.policy.pick(&offered, budget);
+        rest.extend(at.into_iter().zip(offered));
+        rest.sort_by_key(|&(at, _)| at);
+        self.active = rest.into_iter().map(|(_, s)| s).collect();
+        match rows.is_empty() {
+            true => self.policy.pick(&self.active, budget),
+            false => rows,
+        }
+    }
+
+    /// Ends the hold when only prompts are left.
+    pub(super) fn drop_hold(&mut self) {
+        let context = self.engine.context;
+        let feeds = |s: &Seq| !s.bulk() && s.pending() > 0 && s.fed + s.pending() <= context;
+        if self.held > 0 && !self.active.iter().any(feeds) {
+            self.held = 0;
+        }
+    }
+
+    /// Arms `batch:decode_steps` when prompt rows join answer rows.
+    pub(super) fn hold(&mut self, owners: &[(usize, bool)]) {
+        let bulk = owners
+            .iter()
+            .filter(|&&(at, _)| self.active[at].bulk())
+            .count();
+        self.held = match (bulk, owners.len() - bulk) {
+            (_, 0) => 0,
+            (0, _) => self.held.saturating_sub(1),
+            _ => {
+                let target = self.engine.target(self.decoding());
+                BatchKnobs::at(&self.engine.device.knobs, target).decode_steps()
+            }
+        };
     }
 
     /// `pages` grown by `kv:grow_percent`, doubled by default.
@@ -226,5 +272,12 @@ impl Engine {
     /// Drops host-backed landmark snapshots owned by `slot`.
     pub fn clear_state_snaps(&mut self, slot: u32) {
         self.runner.clear_state_snaps(slot);
+    }
+}
+
+impl Seq {
+    /// Whether several prompt or replayed history rows wait.
+    fn bulk(&self) -> bool {
+        self.refeed.saturating_sub(self.fed) > 1
     }
 }
