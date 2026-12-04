@@ -87,3 +87,32 @@ fn hy4_flash_recipes_read() {
         }
     }
 }
+
+#[test]
+fn inkling2_mini_gb10x1_reads() {
+    let dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/recipes/inkling2-mini-gb10x1");
+    let recipe = Recipe::read(&dir).unwrap();
+    assert_eq!(recipe.name, "inkling2-mini-gb10x1");
+    assert_eq!(
+        recipe.weights.hf.as_deref(),
+        Some("kindlingai/inkling-2-mini-exlr8-k2-k3-k4@a29a38d931bb06eacd10059f372932fb3a749019")
+    );
+    let flags = recipe.flags();
+    for want in [
+        ("--task", Some("generate")),
+        ("--manifest", Some("bit325")),
+        ("--max-model-len", Some("131072")),
+        ("--slots", Some("8")),
+        ("--kv-dtype", Some("bf16")),
+        ("--draft", Some("auto")),
+        ("--spec-adaptive", None),
+    ] {
+        assert!(
+            flags
+                .iter()
+                .any(|(f, v)| f == want.0 && v.as_deref() == want.1),
+            "missing flag {want:?}"
+        );
+    }
+}

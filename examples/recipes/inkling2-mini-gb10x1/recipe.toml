@@ -1,0 +1,21 @@
+# Inkling 2 Mini exlr8 bit325 with BF16 KV and the bundled DFlash2 drafter, for 1x GB10 at 8x 128K context.
+# The server adapts how many draft tokens it verifies per slot.
+# Measured GB10 memory: about 52 GiB at load, 55 GiB with the drafter, up to 59 GiB under load.
+# Over several slots the drafter refuses requests with a JSON output format, non-default penalties,
+# think_end_boost or min_tokens above 0, and the server does not start with --guided or --prefix-marks.
+# For those, serve a copy of this recipe without draft and spec_adaptive.
+# Greedy output can vary between batched runs, with or without the drafter.
+name = "inkling2-mini-gb10x1"
+about = "Inkling 2 Mini exlr8 (bit325) for 1x GB10 with BF16 KV and the bundled DFlash2 drafter"
+
+[weights]
+hf = "kindlingai/inkling-2-mini-exlr8-k2-k3-k4@a29a38d931bb06eacd10059f372932fb3a749019"
+
+[serve]
+task = "generate"
+manifest = "bit325"
+max_model_len = 131072
+slots = 8
+kv_dtype = "bf16"
+draft = "auto"
+spec_adaptive = true
