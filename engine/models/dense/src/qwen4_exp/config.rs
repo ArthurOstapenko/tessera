@@ -348,6 +348,52 @@ impl Config {
         }
     }
 
+    /// Small two-layer MoE Qwen4 configuration with QSA for tests.
+    pub fn moe_tiny() -> Self {
+        Self {
+            stack: Stack::sized([64, 32, 2, 4, 16, 32], 2, 16),
+            experts: 4,
+            top_k: 2,
+            shared_ffn: 32,
+            ..Self::dense_tiny()
+        }
+    }
+
+    /// Qwen4-35B-A3B MoE geometry with HC, QSA, and PLE.
+    pub fn qwen4_35b_a3b(max_seqs: u64, max_context: u64) -> Self {
+        let base = Self::qwen4_27b(max_seqs, max_context);
+        Self {
+            stack: Stack::sized([248_320, 2048, 40, 16, 256, 512], max_seqs, max_context),
+            kv_heads: 2,
+            hc_rank: 256,
+            experts: 256,
+            top_k: 8,
+            shared_ffn: 512,
+            linear: Recurrent {
+                value_heads: 32,
+                ..base.linear
+            },
+            layers: base.layers[..40].to_vec(),
+            qsa: Some(Index {
+                heads: 4,
+                head_dim: 128,
+                budget: 2048,
+                compress: 4,
+            }),
+            ple: Some(Ple {
+                layers: vec![1],
+                dim: 2048,
+                window: 4,
+                dilation: 3,
+                heads: 16,
+                ngram_vocab_size_base: 10_000_000,
+                seed: 1234,
+            }),
+            eos_token: 248_044,
+            ..base
+        }
+    }
+
     /// Qwen4-27B dense geometry with 4-stream HC and QSA.
     pub fn qwen4_27b(max_seqs: u64, max_context: u64) -> Self {
         let mut layers = vec![Mixing::Linear; 64];

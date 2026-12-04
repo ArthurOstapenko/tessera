@@ -683,3 +683,4 @@ tessera_models_core::traced!(
     Config::qwen4_27b,
     [DenseMlp]
 );
+tessera_models_core::traced!("qwen4_moe", Config::moe_tiny, Config::qwen4_35b_a3b, [Moe]);

@@ -2,20 +2,20 @@
 
 use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{
-    DType, Dim, DimExpr, EntryKind, MoeShard, NodeId, Op, Parts, PathSeg, Placement, Port, Role,
-    Select, Sharded, Stage, TensorType, View, shard_mode,
+    DType, Dim, DimExpr, EntryKind, MoeShard, NodeId, Op, Outer, Parts, PathSeg, Placement, Port,
+    Role, Select, Sharded, Stage, TensorType, View, shard_mode,
 };
-use tessera_interp::{Tensor, run};
+use tessera_interp::{Tensor, run, run_parts};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Cache, Device, Pins, T, Term, Tree, Wants, lower};
 use tessera_models_core::Stack;
 use tessera_models_dense::dflash;
-use tessera_models_dense::qwen4_exp::{self, Ple, RotatedMoe};
+use tessera_models_dense::qwen4_exp::{self, Moe, Ple, RotatedMoe};
 use tessera_models_dense::qwen35::Recurrent;
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, weights};
+use tessera_testkit::{Noise, max_abs_diff, weights};
 use tessera_trace::{Model, Norm};
 
 /// Asserts no whole placements and the expected live `AllReduce` count.
@@ -91,6 +91,127 @@ fn qwen38_tp2_shard_clean() {
         .find(|w| PathSeg::dotted(&w.path) == "embed")
         .unwrap();
     assert_eq!(embed.ty.placement, Placement::Replicated);
+}
+
+#[test]
+fn qwen4_35b_shard() {
+    let cfg = qwen4_exp::Config::qwen4_35b_a3b(1, 2048);
+    let place = |sh: &Sharded, path: &str| {
+        sh.graph
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == path)
+            .unwrap()
+            .ty
+            .placement
+    };
+    let splits = |sh: &Sharded| {
+        sh.graph
+            .weights
+            .iter()
+            .filter(|w| w.ty.placement != Placement::Replicated)
+            .count()
+    };
+    let plain = qwen4_exp::stepper::<Moe>(&cfg);
+    let rot = qwen4_exp::stepper::<RotatedMoe>(&cfg);
+    for (kind, g, tp_split) in [("plain", &plain, 641usize), ("rot", &rot, 761)] {
+        for (mode, want_split, gu, dn) in [
+            (MoeShard::Ep, 641, Placement::split(0), Placement::split(0)),
+            (
+                MoeShard::Tp,
+                tp_split,
+                Placement::split(1),
+                Placement::split(2),
+            ),
+        ] {
+            let sh = shard_mode(g, &Parts::even(2), &|_, _, _, _| true, mode).unwrap();
+            assert_clean_shard(&sh, 80, &format!("{kind}/{mode:?}"));
+            assert_eq!(splits(&sh), want_split, "{kind}/{mode:?}");
+            assert_eq!(place(&sh, "embed"), Placement::Replicated);
+            assert_ne!(place(&sh, "head"), Placement::Replicated);
+            assert_eq!(place(&sh, "layers.0.moe.gate"), gu);
+            assert_eq!(place(&sh, "layers.0.moe.up"), gu);
+            assert_eq!(place(&sh, "layers.0.moe.down"), dn);
+            for s in ["gate", "up", "down"] {
+                assert_ne!(
+                    place(&sh, &format!("layers.0.moe.shared.{s}")),
+                    Placement::Replicated
+                );
+            }
+            assert!(
+                sh.graph
+                    .weights
+                    .iter()
+                    .any(|w| PathSeg::dotted(&w.path) == "layers.1.ple.key_proj")
+            );
+        }
+    }
+    // Four ranks leave 10 full-attention blocks whole.
+    let grid_p = |axis| Placement::Group {
+        axis,
+        tp: 2,
+        outer: Outer::Split,
+        groups: 0,
+    };
+    for (kind, g, grid_split) in [("plain", &plain, 601usize), ("rot", &rot, 721)] {
+        let ep = shard_mode(g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep).unwrap();
+        assert_eq!((ep.whole.len(), splits(&ep)), (40, 601), "{kind}/ep4");
+        assert_eq!(place(&ep, "layers.0.moe.gate"), Placement::split(0));
+        let grid = shard_mode(g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Grid(2)).unwrap();
+        assert_eq!(
+            (grid.whole.len(), splits(&grid)),
+            (40, grid_split),
+            "{kind}/grid4"
+        );
+        assert_eq!(place(&grid, "layers.0.moe.gate"), grid_p(1));
+        assert_eq!(place(&grid, "layers.0.moe.down"), grid_p(2));
+    }
+}
+
+#[test]
+fn qwen4_35b_parity() {
+    let mut cfg = qwen4_exp::Config::moe_tiny();
+    cfg.stack.ffn = 512;
+    cfg.ple = Some(Ple {
+        layers: vec![1],
+        dim: 32,
+        window: 4,
+        dilation: 3,
+        heads: 16,
+        ngram_vocab_size_base: 10_000_000,
+        seed: 1234,
+    });
+    cfg.eos_token = 15;
+    let g = qwen4_exp::program::<Moe>(&cfg);
+    let mut noise = Noise(4035);
+    let w = weights(&g, &mut noise);
+    let feeds = [
+        Tensor::u32(vec![1, 6], vec![1, 4, 2, 7, 5, 3]),
+        Tensor::u32(vec![1, 6], vec![0, 1, 2, 3, 4, 5]),
+        Tensor::f32(
+            vec![1, 6, 32],
+            (0..6 * 32).map(|_| noise.draw() * 0.1).collect(),
+        ),
+    ];
+    let want = run(&g, &w, 0, &feeds).unwrap();
+    let parts = Parts::even(2);
+    for (mode, want_gate) in [
+        (MoeShard::Ep, Placement::split(0)),
+        (MoeShard::Tp, Placement::split(1)),
+    ] {
+        let sh = shard_mode(&g, &parts, &|_, _, _, _| true, mode).unwrap();
+        assert!(sh.whole.is_empty(), "{mode:?}: {:?}", sh.whole);
+        let gate = sh
+            .graph
+            .weights
+            .iter()
+            .find(|wt| PathSeg::dotted(&wt.path) == "layers.0.moe.gate")
+            .unwrap();
+        assert_eq!(gate.ty.placement, want_gate, "{mode:?}");
+        let got = run_parts(&sh.graph, &w, 0, &feeds, &parts).unwrap();
+        let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+        assert!(diff < 1e-4, "{mode:?} diff={diff:.3e}");
+    }
 }
 
 #[test]
