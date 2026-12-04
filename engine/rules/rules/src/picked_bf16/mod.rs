@@ -93,7 +93,7 @@ enum PickKind {
     work = self.rows * self.n * self.k * if self.kind == PickKind::Swiglu { 2 } else { 1 },
     accepts = dec_accepts,
     emits = dec_emits,
-    needs = needs(Backend::Cuda, 0, self.warps * 32),
+    needs = needs(Backend::Cuda, if self.w_mxfp8 { self.warps * 72 * 4 } else { 0 }, self.warps * 32),
     order = Order::PerConfig,
     source = dec_source(self),
     launches = dec_launches,
