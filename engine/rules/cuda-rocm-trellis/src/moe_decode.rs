@@ -96,12 +96,33 @@ pub(crate) fn decode_slots(
     }
 }
 
+fn push_dec_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
+    let (book, k2) = match entry {
+        "dec_fc1_k2_mul1_v2" | "dec_down_s_k2_mul1_v2" | "dec_down_d_k2_mul1_v2" => (1, Some(4)),
+        "dec_fc1_k3_mul1_v2" | "dec_down_s_k3_mul1_v2" | "dec_down_d_k3_mul1_v2" => (1, Some(6)),
+        "dec_fc1_k4_mul1_v2" | "dec_down_s_k4_mul1_v2" | "dec_down_d_k4_mul1_v2" => (1, Some(8)),
+        "dec_fc1_k3_pmcgx_v2" | "dec_down_s_k3_pmcgx_v2" | "dec_down_d_k3_pmcgx_v2" => (2, Some(6)),
+        "dec_fc1_k4_pmcgx_v2" | "dec_down_s_k4_pmcgx_v2" | "dec_down_d_k4_pmcgx_v2" => (2, Some(8)),
+        "dec_fc1_pmcgx_v2" | "dec_down_s_pmcgx_v2" | "dec_down_d_pmcgx_v2" => (2, None),
+        _ => (0, None),
+    };
+    defs.push(("DEC_ONLY_BOOK", book));
+    if let Some(k2) = k2 {
+        defs.push(("DEC_ONLY_K2", k2));
+    }
+}
+
 fn fc1_entry(k: &DecFc1) -> (&'static str, bool) {
     if is_k2_form(k.gk2, k.gbook) || is_k2_form(k.uk2, k.ubook) {
         return ("dec_fc1_k2_gen_v2", true);
     }
-    if k.gbook == 1 && k.ubook == 1 && k.gk2 == 4 && k.uk2 == 4 {
-        return ("dec_fc1_k2_mul1_v2", false);
+    if k.gbook == 1 && k.ubook == 1 {
+        match (k.gk2, k.uk2) {
+            (4, 4) => return ("dec_fc1_k2_mul1_v2", false),
+            (6, 6) => return ("dec_fc1_k3_mul1_v2", false),
+            (8, 8) => return ("dec_fc1_k4_mul1_v2", false),
+            _ => {}
+        }
     }
     if k.gbook == 2 && k.ubook == 2 {
         return match (k.gk2, k.uk2) {
@@ -116,7 +137,7 @@ fn fc1_entry(k: &DecFc1) -> (&'static str, bool) {
 fn fc1_smem(k: &DecFc1) -> usize {
     match fc1_entry(k).0 {
         "dec_fc1_k2_mul1_v2" => FC1_K2_SMEM,
-        "dec_fc1_k3_pmcgx_v2" => FC1_K3_SMEM,
+        "dec_fc1_k3_mul1_v2" | "dec_fc1_k3_pmcgx_v2" => FC1_K3_SMEM,
         _ => FC1_GEN_SMEM,
     }
 }
@@ -126,6 +147,8 @@ fn fc1_source(k: &DecFc1) -> Source {
     let mut defs = vec![("DEC_ONLY_KIND", 1usize)];
     if k2_gen {
         defs.push(("DEC_ONLY_K2_GEN", 1));
+    } else {
+        push_dec_prune(&mut defs, entry);
     }
     moe_decode_source_with(entry, defs)
 }
@@ -315,11 +338,15 @@ fn down_entry(k: &DecDown) -> (&'static str, bool) {
     }
     let entry = match (k.dual_ob, k.dbook, k.dk2) {
         (false, 1, 4) => "dec_down_s_k2_mul1_v2",
+        (false, 1, 6) => "dec_down_s_k3_mul1_v2",
+        (false, 1, 8) => "dec_down_s_k4_mul1_v2",
         (false, 2, 6) => "dec_down_s_k3_pmcgx_v2",
         (false, 2, 8) => "dec_down_s_k4_pmcgx_v2",
         (false, 2, _) => "dec_down_s_pmcgx_v2",
         (false, _, _) => "dec_down_s_gen_v2",
         (true, 1, 4) => "dec_down_d_k2_mul1_v2",
+        (true, 1, 6) => "dec_down_d_k3_mul1_v2",
+        (true, 1, 8) => "dec_down_d_k4_mul1_v2",
         (true, 2, 6) => "dec_down_d_k3_pmcgx_v2",
         (true, 2, 8) => "dec_down_d_k4_pmcgx_v2",
         (true, 2, _) => "dec_down_d_pmcgx_v2",
@@ -331,7 +358,10 @@ fn down_entry(k: &DecDown) -> (&'static str, bool) {
 fn down_smem(k: &DecDown) -> usize {
     match down_entry(k).0 {
         "dec_down_s_k2_mul1_v2" | "dec_down_d_k2_mul1_v2" => DOWN_K2_SMEM,
-        "dec_down_s_k3_pmcgx_v2" | "dec_down_d_k3_pmcgx_v2" => DOWN_K3_SMEM,
+        "dec_down_s_k3_mul1_v2"
+        | "dec_down_d_k3_mul1_v2"
+        | "dec_down_s_k3_pmcgx_v2"
+        | "dec_down_d_k3_pmcgx_v2" => DOWN_K3_SMEM,
         _ => DOWN_GEN_SMEM,
     }
 }
@@ -341,6 +371,8 @@ fn down_source(k: &DecDown) -> Source {
     let mut defs = vec![("DEC_ONLY_KIND", if k.dual_ob { 3usize } else { 2usize })];
     if k2_gen {
         defs.push(("DEC_ONLY_K2_GEN", 1));
+    } else {
+        push_dec_prune(&mut defs, entry);
     }
     moe_decode_source_with(entry, defs)
 }

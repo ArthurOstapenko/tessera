@@ -229,7 +229,16 @@ fn decode_moe_selection() {
             "dec_fc1_pmcgx_v2",
             "dec_down_s_pmcgx_v2",
         ),
-        ("trellis_k3_mul1", "dec_fc1_gen_v2", "dec_down_s_gen_v2"),
+        (
+            "trellis_k3_mul1",
+            "dec_fc1_k3_mul1_v2",
+            "dec_down_s_k3_mul1_v2",
+        ),
+        (
+            "trellis_k4_mul1",
+            "dec_fc1_k4_mul1_v2",
+            "dec_down_s_k4_mul1_v2",
+        ),
         (
             "trellis_k2p5_pmcgx",
             "dec_fc1_k2_gen_v2",

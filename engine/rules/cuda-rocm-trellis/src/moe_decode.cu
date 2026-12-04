@@ -454,11 +454,24 @@ static __device__ __forceinline__ bool dec_fc1_setup(
     }
 
 // Fused decode split-K gate, up, and activation prep.
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 1 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 4))
 DEC_FC1_FAST(dec_fc1_k2_mul1_v2, 4u, trellis::BOOK_MUL1, 1024u, DEC_FC1_K3_BLK)
+#endif
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 1 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 6))
+DEC_FC1_FAST(dec_fc1_k3_mul1_v2, 6u, trellis::BOOK_MUL1, 1536u, DEC_FC1_K3_BLK)
+#endif
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 1 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 8))
+DEC_FC1_FAST(dec_fc1_k4_mul1_v2, 8u, trellis::BOOK_MUL1, 2048u, DEC_PMCGX_BLK)
+#endif
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 6))
 DEC_FC1_FAST(dec_fc1_k3_pmcgx_v2, 6u, trellis::BOOK_PMCGX, 1536u, DEC_FC1_K3_BLK)
+#endif
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 8))
 DEC_FC1_FAST(dec_fc1_k4_pmcgx_v2, 8u, trellis::BOOK_PMCGX, 2048u, DEC_PMCGX_BLK)
+#endif
 #undef DEC_FC1_FAST
 
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && !defined(DEC_ONLY_K2))
 // Fused decode split-K gate and up for mixed PMCGX.
 extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_PMCGX_BLK) void dec_fc1_pmcgx_v2(
     DEC_FC1_ARGS) {
@@ -475,6 +488,8 @@ extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_PMCGX_BLK) void dec_fc1
                    up_cap, gate_cap, c, slot, ds.raw, ds.row0, ds.nr, sm.k.btab, sm_last);
 }
 
+#endif
+#if !defined(DEC_ONLY_BOOK) || DEC_ONLY_BOOK == 0
 // Generic fused decode split-K gate/up for integer-bit codebooks.
 extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void dec_fc1_gen_v2(
     DEC_FC1_ARGS) {
@@ -489,6 +504,7 @@ extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void dec_fc1_g
     dec_fc1_arrive(gate_sv, up_sv, down_su, mid_part, down_btab, cnt, total_rows, ffn, sk, flags,
                    up_cap, gate_cap, c, slot, ds.raw, ds.row0, ds.nr, sm.k.btab, sm_last);
 }
+#endif
 #else
 // Generic fused decode split-K gate/up for half-bit forms.
 extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void dec_fc1_k2_gen_v2(
@@ -770,29 +786,47 @@ static __device__ __forceinline__ bool dec_down_setup(
             k_top, flags, ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm);                          \
     }
 
-#if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 2
 #if !defined(DEC_ONLY_K2_GEN)
-// Single-ob fused decode down projection and Mix accumulation.
-DEC_DOWN_FAST(dec_down_s_k2_mul1_v2, 4u, trellis::BOOK_MUL1, false, 1024u)
-DEC_DOWN_FAST(dec_down_s_k3_pmcgx_v2, 6u, trellis::BOOK_PMCGX, false, 1536u)
-DEC_DOWN_FAST(dec_down_s_k4_pmcgx_v2, 8u, trellis::BOOK_PMCGX, false, 2048u)
-DEC_DOWN_PMCGX(dec_down_s_pmcgx_v2, false)
-DEC_DOWN_GEN(dec_down_s_gen_v2, false)
+#if defined(DEC_ONLY_KIND) && DEC_ONLY_KIND == 2
+#define DEC_DN_EMIT(S, K2, B, W) DEC_DOWN_FAST(dec_down_s_##S, K2, B, false, W)
+#define DEC_DN_PMCGX DEC_DOWN_PMCGX(dec_down_s_pmcgx_v2, false)
+#define DEC_DN_GEN DEC_DOWN_GEN(dec_down_s_gen_v2, false)
+#elif defined(DEC_ONLY_KIND) && DEC_ONLY_KIND == 3
+#define DEC_DN_EMIT(S, K2, B, W) DEC_DOWN_FAST(dec_down_d_##S, K2, B, true, W)
+#define DEC_DN_PMCGX DEC_DOWN_PMCGX(dec_down_d_pmcgx_v2, true)
+#define DEC_DN_GEN DEC_DOWN_GEN(dec_down_d_gen_v2, true)
 #else
+#define DEC_DN_EMIT(S, K2, B, W) DEC_DOWN_FAST(dec_down_s_##S, K2, B, false, W) DEC_DOWN_FAST(dec_down_d_##S, K2, B, true, W)
+#define DEC_DN_PMCGX DEC_DOWN_PMCGX(dec_down_s_pmcgx_v2, false) DEC_DOWN_PMCGX(dec_down_d_pmcgx_v2, true)
+#define DEC_DN_GEN DEC_DOWN_GEN(dec_down_s_gen_v2, false) DEC_DOWN_GEN(dec_down_d_gen_v2, true)
+#endif
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 1 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 4))
+DEC_DN_EMIT(k2_mul1_v2, 4u, trellis::BOOK_MUL1, 1024u)
+#endif
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 1 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 6))
+DEC_DN_EMIT(k3_mul1_v2, 6u, trellis::BOOK_MUL1, 1536u)
+#endif
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 1 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 8))
+DEC_DN_EMIT(k4_mul1_v2, 8u, trellis::BOOK_MUL1, 2048u)
+#endif
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 6))
+DEC_DN_EMIT(k3_pmcgx_v2, 6u, trellis::BOOK_PMCGX, 1536u)
+#endif
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 8))
+DEC_DN_EMIT(k4_pmcgx_v2, 8u, trellis::BOOK_PMCGX, 2048u)
+#endif
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && !defined(DEC_ONLY_K2))
+DEC_DN_PMCGX
+#endif
+#if !defined(DEC_ONLY_BOOK) || DEC_ONLY_BOOK == 0
+DEC_DN_GEN
+#endif
+#else
+#if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 2
 // Single-ob fused decode down/Mix for half-bit forms.
 DEC_DOWN_K2_GEN(dec_down_s_k2_gen_v2, false)
 #endif
-#endif
-
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 3
-#if !defined(DEC_ONLY_K2_GEN)
-// Dual-ob fused decode down projection and Mix accumulation.
-DEC_DOWN_FAST(dec_down_d_k2_mul1_v2, 4u, trellis::BOOK_MUL1, true, 1024u)
-DEC_DOWN_FAST(dec_down_d_k3_pmcgx_v2, 6u, trellis::BOOK_PMCGX, true, 1536u)
-DEC_DOWN_FAST(dec_down_d_k4_pmcgx_v2, 8u, trellis::BOOK_PMCGX, true, 2048u)
-DEC_DOWN_PMCGX(dec_down_d_pmcgx_v2, true)
-DEC_DOWN_GEN(dec_down_d_gen_v2, true)
-#else
 // Dual-ob fused decode down/Mix for half-bit forms.
 DEC_DOWN_K2_GEN(dec_down_d_k2_gen_v2, true)
 #endif
