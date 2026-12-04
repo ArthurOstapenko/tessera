@@ -31,6 +31,8 @@ tessera_registry::knob_table! {
     reserve_mib = 0, knob 0..=usize::MAX as u64;
     // Portion of `reserve_mib` already resident in host RAM.
     held_mib = 0, knob 0..=usize::MAX as u64;
+    // 1 orders prompts by virtual finish, 0 by `active`.
+    order = 1, knob 0..=1;
 }
 
 tessera_registry::knob_table! {
@@ -75,6 +77,23 @@ impl Engine {
             };
             BatchKnobs::at(&knobs, target).decode_steps()
         })
+    }
+
+    /// Whether `batch:order` sorts prompts, by the count of decoding answers.
+    pub(super) fn prompt_order(&self) -> Box<dyn Fn(usize) -> bool> {
+        let (knobs, chip) = (self.device.knobs.clone(), self.device.platform.arch.clone());
+        Box::new(move |decoding| {
+            let target = Target {
+                rows: decoding as u64,
+                chip: &chip,
+            };
+            BatchKnobs::at(&knobs, target).order() > 0
+        })
+    }
+
+    /// `policy` wrapped in `Order`.
+    pub(super) fn ordered(&self, policy: Box<dyn Policy>) -> Box<dyn Policy> {
+        Box::new(Order::new(policy, self.prompt_order()))
     }
 
     /// Idle pool size threshold as a percent of minimum pages.
@@ -165,8 +184,16 @@ impl Batch<'_> {
         (rows, cap.map_or(rows, |cap| rows.min(decoding + cap)))
     }
 
-    /// Tells the policy which answers the last launch fed.
-    pub(super) fn launched(&mut self, owners: &[(usize, bool)]) {
+    /// Ages every admitted answer by `rows` launched rows.
+    pub(super) fn age(&mut self, rows: usize) {
+        for s in self.active.iter_mut().chain(&mut self.paused) {
+            s.waited = s.waited.saturating_add(rows as u64);
+        }
+    }
+
+    /// Tells the policy which answers a launch of `rows` fed.
+    pub(super) fn launched(&mut self, owners: &[(usize, bool)], rows: usize) {
+        self.age(rows);
         let at: Vec<usize> = owners.iter().map(|&(at, _)| at).collect();
         self.policy.fed(&self.active, &at);
     }
@@ -459,6 +486,65 @@ impl Policy for Hold {
     fn fed(&mut self, seqs: &[Seq], owners: &[usize]) {
         let bulk = owners.iter().filter(|&&at| seqs[at].bulk()).count();
         self.launched(bulk, owners.len() - bulk, decoding(seqs));
+        self.inner.fed(seqs, owners);
+    }
+}
+
+/// Offers prompts by virtual finish: rows left minus rows waited.
+pub struct Order {
+    inner: Box<dyn Policy>,
+    /// Whether to sort, by the count of decoding answers.
+    on: Box<dyn Fn(usize) -> bool>,
+    /// That choice for this step, made at its first pick.
+    now: Option<bool>,
+}
+
+impl Order {
+    pub fn new(inner: Box<dyn Policy>, on: Box<dyn Fn(usize) -> bool>) -> Self {
+        Self {
+            inner,
+            on,
+            now: None,
+        }
+    }
+}
+
+impl Policy for Order {
+    fn pick(&mut self, seqs: &[&Seq], budget: usize) -> Vec<Row> {
+        let decoding = || seqs.iter().filter(|s| !s.prefilling() && s.pending() > 0);
+        // Even a held first pick fixes the step's choice.
+        let on = *self
+            .now
+            .get_or_insert_with(|| (self.on)(decoding().count()));
+        let two = seqs.iter().filter(|s| s.bulk()).nth(1).is_some();
+        if !on || !two || decoding().count() >= budget {
+            return self.inner.pick(seqs, budget);
+        }
+        // Prompts trade places by finish, others keep theirs.
+        let mut bulk: Vec<&Seq> = seqs.iter().copied().filter(|s| s.bulk()).collect();
+        let left = |s: &&Seq| s.refeed.saturating_sub(s.fed) as i128;
+        bulk.sort_unstable_by_key(|s| (left(s) - i128::from(s.waited), s.slot));
+        let mut next = bulk.into_iter();
+        let mut offered = Vec::with_capacity(seqs.len());
+        for &s in seqs {
+            offered.push(match s.bulk() {
+                true => next.next().expect("a prompt for each place"),
+                false => s,
+            });
+        }
+        self.inner.pick(&offered, budget)
+    }
+
+    fn victim(&mut self, seqs: &[Seq]) -> Option<usize> {
+        self.inner.victim(seqs)
+    }
+
+    fn turn(&mut self, seqs: &[Seq], context: usize) {
+        self.now = None;
+        self.inner.turn(seqs, context);
+    }
+
+    fn fed(&mut self, seqs: &[Seq], owners: &[usize]) {
         self.inner.fed(seqs, owners);
     }
 }

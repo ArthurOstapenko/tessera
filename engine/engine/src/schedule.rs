@@ -40,6 +40,7 @@ pub struct Seq {
     prompt_len: usize,
     /// End of the prompt or of history replayed after pauses.
     refeed: usize,
+    waited: u64,
     /// Saved recurrent state checkpoints for this slot.
     snaps: SnapTrack,
     /// The tokens of the fed rows.
@@ -395,7 +396,7 @@ impl<'a> Batch<'a> {
             lanes.reset();
         }
         let cuts = CoalesceCuts::new(engine.slots, engine.knob_reader());
-        let policy = Box::new(Hold::new(policy, engine.decode_steps()));
+        let policy = Box::new(Hold::new(engine.ordered(policy), engine.decode_steps()));
         let mut batch = Self {
             engine,
             policy,
@@ -641,6 +642,7 @@ impl<'a> Batch<'a> {
                 history: request.tokens[..skip].to_vec(),
                 prompt_len: request.tokens.len(),
                 refeed: request.tokens.len(),
+                waited: 0,
                 snaps: SnapTrack::adopted(ad.snaps, ad.restored),
                 request,
                 sink,
@@ -830,6 +832,7 @@ impl<'a> Batch<'a> {
                 }
                 seq.history.extend(seq.pending.drain(..n));
                 seq.fed += n;
+                self.age(n);
             }
             (seq.sink)(Event::Scores(scores));
             (seq.sink)(Event::Done(Reason::Stop));
@@ -887,7 +890,7 @@ impl<'a> Batch<'a> {
                 }
             }
             self.engine.fill(&rows)?;
-            self.launched(&owners);
+            self.launched(&owners, rows.len());
             for &(at, _) in &owners {
                 let seq = &mut self.active[at];
                 if sampling {
@@ -949,7 +952,7 @@ impl<'a> Batch<'a> {
             (false, false, Some(allowed)) => Picked::Ids(self.engine.last_guided(&rows, &allowed)?),
             (false, false, None) => Picked::Ids(self.engine.last(&rows)?),
         };
-        self.launched(&owners);
+        self.launched(&owners, rows.len());
         // Advance every slot before optional checkpoint saves.
         let (mut done, mut save) = (Vec::new(), Vec::new());
         for (i, seq) in self.active.iter_mut().enumerate() {
