@@ -20,7 +20,7 @@ use tessera_bundle::names::{repo, resolve};
 use tessera_checkpoint::{Slice, Stored};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{F32_FORM, Load, named};
-use tessera_lower::{Device, Pick, Pins, Plan, Settings, View, lower, rules};
+use tessera_lower::{Device, Pick, Pins, Plan, Settings, View, lower, rules, select};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, cosine_f32, fill, max_abs_diff};
@@ -299,17 +299,27 @@ pub fn faux(spec: &Spec) {
     }
 }
 
-/// Faux weights as f32 and bf16, favoring each rule.
+/// Faux weights as f32 and bf16, favoring each offered rule.
 pub fn faux_rules(spec: &Spec) {
     let Some(small) = spec.small else { return };
     let g = small();
     let data = faux_data(&g);
     for settings in &runs() {
         for form in ["f32", "bf16"] {
-            let mut seen: Vec<Plan> = Vec::new();
+            let pins = Pins::all(named(form).unwrap());
+            let device = Device::guess(settings).pinned(pins.clone());
+            let offered = select(&g, 0, &FAUX, &device).unwrap().offered;
+            let plan = lower(&g, 0, &FAUX, &device).unwrap();
+            let mut seen: Vec<Plan> = vec![plan.clone()];
+            let label = format!("{} plain as {form}", spec.name);
+            faux_check(&label, &g, &data, settings, &device.pins, plan);
             for rule in rules() {
-                let pins = Pins::all(named(form).unwrap());
-                let device = Device::guess(settings).favoring(rule.name).pinned(pins);
+                if !offered.contains(rule.name) {
+                    continue;
+                }
+                let device = Device::guess(settings)
+                    .favoring(rule.name)
+                    .pinned(pins.clone());
                 let plan = lower(&g, 0, &FAUX, &device).unwrap();
                 // Equal plans run once.
                 if seen.contains(&plan) {

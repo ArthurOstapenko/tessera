@@ -11,7 +11,7 @@ use crate::select::Home;
 use crate::tree::{T, Term, Tree};
 use crate::{Shape, Source};
 use crate::{Slot, Step};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use tessera_graph::{Op, PathSeg, Stage};
 use tessera_platform::limits::{GRID_ACROSS, GRID_DOWN};
@@ -112,6 +112,8 @@ pub(crate) struct Cover<'a> {
     /// Each way's rule, kernels and seconds by node, when explaining.
     pub(crate) priced: Option<HashMap<T, Vec<Priced>>>,
     pub(crate) trace: Option<Trace>,
+    /// Rules with a fitting way at any solved node.
+    pub(crate) offered: BTreeSet<&'static str>,
 }
 
 /// A way's rule, kernels and estimated cost.
@@ -446,6 +448,7 @@ impl<'a> Cover<'a> {
                     continue;
                 }
                 offered.push(rule.name);
+                self.offered.insert(rule.name);
                 for drafts in fitting {
                     seen += 1;
                     if skip.contains(&seen) {

@@ -96,6 +96,8 @@ pub struct Selected {
     pub dynamic_kept: bool,
     /// Rules that competed with another at some site.
     pub contested: BTreeSet<&'static str>,
+    /// Rules with a fitting way at any node.
+    pub offered: BTreeSet<&'static str>,
     /// Each rule's runnable ways, as the kernels they launch.
     pub ways: BTreeMap<&'static str, BTreeSet<Vec<&'static str>>>,
     /// Ranks that run together, and which this is.
@@ -242,6 +244,7 @@ fn select_with(
         labels,
         priced: explain.then(HashMap::new),
         trace: trace::sink().map(|_| trace::Trace::default()),
+        offered: BTreeSet::new(),
     };
     for (t, _) in &tree.outputs {
         cover.wanted[t.0 as usize].push(EDGE);
@@ -290,6 +293,7 @@ fn select_with(
     let scan = explain.then(|| scan_cover(&cover, &own));
     let mut e = Emit::with_labels(cover.labels.as_deref());
     e.out.dynamic_kept = tree.kept_alloc_rows.is_some();
+    e.out.offered = std::mem::take(&mut cover.offered);
     for (port, (len, shape, dtype)) in tree.ports.iter().enumerate() {
         let val = e.value(
             *len,
