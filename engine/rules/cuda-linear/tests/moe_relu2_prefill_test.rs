@@ -946,3 +946,42 @@ fn cuda_pf_range() {
         }
     }
 }
+
+#[test]
+fn cuda_pf_nt16_tails() {
+    let Some((set, gpu)) = cuda_mx8_runner() else {
+        return;
+    };
+    let mut rng = Noise(0x16A1_7A11);
+    let cfg = R2Cfg::new(4, 2, 256, 256, true, true, false);
+    let base = ergo_moe_graph(cfg);
+    let g = with_bf16_x(base.clone());
+    let w = R2Weights::make(cfg, "trellis_k2_mul1", "trellis_k2_mul1", &mut rng);
+    let mut dev = r2_dev(&gpu, "trellis_k2_mul1", "trellis_k2_mul1", true);
+    dev.knobs = pf_knobs(&[("bm", 128), ("dual_ob", 0)]);
+    // Test NT=16 tails: active_ti = 1, 5, 9, 13.
+    for nr in [5usize, 8, 37, 40, 69, 72, 101, 104] {
+        let rows = 128usize;
+        let x_vals: Vec<f32> = (0..rows * 256).map(|_| rng.draw() * 0.5).collect();
+        let (xr, xg) = make_x(rows, 256, true, x_vals);
+        let mut ids_v = Vec::with_capacity(rows * 2);
+        for r in 0..rows {
+            let e0 = if r < nr { 0u32 } else { 1u32 };
+            let e1 = 2u32 + (r as u32 & 1u32);
+            ids_v.push(e0);
+            ids_v.push(e1);
+        }
+        let ids = Tensor::u32(vec![rows, 2], ids_v);
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        assert_pf_selected(&plan, &format!("nt16-tail-{nr}"));
+        assert_eq!(
+            step_entry(&plan, "picked_trellis_r2_pf_up"),
+            "r2_pf16_up_k2_mul1"
+        );
+        let ref_y = eval_ref(&base, &w, cfg, &[xr, ids.clone()]);
+        let got = eval_plan(plan, &set, &w, &[xg, ids]);
+        assert!(got.iter().all(|v| v.is_finite()), "nr={nr}: non-finite");
+        let cos = cosine_f32(&got, &ref_y);
+        assert!(cos >= 0.995, "nr={nr}: cos={cos}");
+    }
+}

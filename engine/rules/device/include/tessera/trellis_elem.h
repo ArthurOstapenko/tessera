@@ -127,7 +127,7 @@ TESSERA_FN void blk_mma_k2_mul1_mx8(const u8* wg_nxt, bool has_nxt, u64 pol, con
 }
 
 // Dispatches L2-streamed k2 mul1 MXFP8 MMA.
-template <u32 NT>
+template <u32 NT, bool NT16_SPEC = false>
 TESSERA_FN void run_mma_k2_mul1_mx8(const u8* wg_nxt, bool has_nxt, u64 pol, const u32* btab,
                                     u32 lane, u32 i0, u32 i1, u32 sh, u32 active_ti, u32 raw[4],
                                     float acc[NT][4]) {
@@ -140,6 +140,16 @@ TESSERA_FN void run_mma_k2_mul1_mx8(const u8* wg_nxt, bool has_nxt, u64 pol, con
             blk_mma_k2_mul1_mx8<6u>(wg_nxt, has_nxt, pol, btab, lane, i0, i1, sh, raw, acc);
         } else {
             blk_mma_k2_mul1_mx8<8u>(wg_nxt, has_nxt, pol, btab, lane, i0, i1, sh, raw, acc);
+        }
+    } else if constexpr (NT == 16u && NT16_SPEC) {
+        if (active_ti <= 4u) {
+            blk_mma_k2_mul1_mx8<4u>(wg_nxt, has_nxt, pol, btab, lane, i0, i1, sh, raw, acc);
+        } else if (active_ti <= 8u) {
+            blk_mma_k2_mul1_mx8<8u>(wg_nxt, has_nxt, pol, btab, lane, i0, i1, sh, raw, acc);
+        } else if (active_ti <= 12u) {
+            blk_mma_k2_mul1_mx8<12u>(wg_nxt, has_nxt, pol, btab, lane, i0, i1, sh, raw, acc);
+        } else {
+            blk_mma_k2_mul1_mx8<16u>(wg_nxt, has_nxt, pol, btab, lane, i0, i1, sh, raw, acc);
         }
     } else if (active_ti < NT) {
         blk_mma_k2_mul1_mx8<NT, true>(wg_nxt, has_nxt, pol, btab, lane, i0, i1, sh, raw, acc,

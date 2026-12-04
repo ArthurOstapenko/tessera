@@ -151,7 +151,9 @@ template <u32 K2> static __device__ __forceinline__ void r2p_ld_w(
 }
 template <u32 NT> static __device__ __forceinline__ void r2p_cp_btab(
     u32* dst, const u32* src, u32 tid, u32 active_ti) {
-    u32 n_v4 = active_ti * (R2_PF_TILE >> 2u); u32 tot_v4 = ((active_ti + 1u) & ~1u) * (R2_PF_TILE >> 2u);
+    constexpr u32 PAD = (NT == 16u) ? 4u : 2u;
+    u32 n_v4 = active_ti * (R2_PF_TILE >> 2u);
+    u32 tot_v4 = ((active_ti + PAD - 1u) & ~(PAD - 1u)) * (R2_PF_TILE >> 2u);
     for (u32 i = tid; i < tot_v4; i += 256u) { matmul::cp16(dst + (i << 2u), src + (i << 2u), i < n_v4); }
     matmul::cp_commit();
 }
@@ -313,8 +315,8 @@ template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ vo
                 r2p_cp_btab<NT>(sm.k.btab[bst ^ 1u], pt.xslot + u64(blk + 1u) * STRIDE, tid, pt.active_ti);
                 wg += u_stride;
             }
-            trellis::run_mma_k2_mul1_mx8<NT>(wg, has_nxt, pol, sm.k.btab[bst], lane, i0, i1, sh,
-                                             pt.active_ti, raw, acc);
+            trellis::run_mma_k2_mul1_mx8<NT, true>(wg, has_nxt, pol, sm.k.btab[bst], lane, i0, i1, sh,
+                                                   pt.active_ti, raw, acc);
         }
     } else {
         trellis::word_map wm = trellis::map_word<K2 / 2u>(lane); u32 pref[8];
