@@ -17,22 +17,22 @@ pub(crate) struct Repack {
 }
 
 impl Repack {
-    fn new(form: &'static dyn Load, align: [usize; 2], min_cols: usize) -> Self {
-        Self {
-            form,
+    fn named(name: &str, align: [usize; 2], min_cols: usize) -> Option<Self> {
+        Some(Self {
+            form: named(name)?,
             align,
             min_cols,
-        }
-    }
-
-    fn named(name: &str, align: [usize; 2], min_cols: usize) -> Option<Self> {
-        Some(Self::new(named(name)?, align, min_cols))
+        })
     }
 
     /// Repack into `form` using its own storage block alignment.
     #[cfg(test)]
     pub(crate) fn into(form: &'static dyn Load) -> Self {
-        Self::new(form, [1, form.align()], 0)
+        Self {
+            form,
+            align: [1, form.align()],
+            min_cols: 0,
+        }
     }
 
     /// Repack into MXFP8 with `fast_mm` tile alignment.
@@ -53,7 +53,11 @@ impl Repack {
     /// Repack into Q4_0 with its native 32-element block alignment.
     pub(crate) fn q4_0() -> Option<Self> {
         let form = named("q4_0")?;
-        Some(Self::new(form, [1, form.align().max(1)], 0))
+        Some(Self {
+            form,
+            align: [1, form.align().max(1)],
+            min_cols: 0,
+        })
     }
 
     /// First candidate policy whose alignment fits `dims`.
@@ -70,13 +74,16 @@ impl Repack {
     }
 }
 
-/// Fixed 2D `[rows, cols]` shape of a weight, if static.
-pub(crate) fn fixed_2d(graph: &Graph, shape: &[DimExpr]) -> Option<[usize; 2]> {
-    if shape.len() != 2 {
-        return None;
-    }
+/// Fixed 2D or 3D expert matrix shape.
+pub(crate) type MatrixDims = (Option<usize>, [usize; 2]);
+
+fn fixed_shape(graph: &Graph, shape: &[DimExpr]) -> Option<MatrixDims> {
     let val = |d: &DimExpr| d.value(&graph.dims, &|_| None).map(|n| n as usize);
-    Some([val(&shape[0])?, val(&shape[1])?])
+    match shape {
+        [r, c] => Some((None, [val(r)?, val(c)?])),
+        [e, r, c] => Some((Some(val(e)?), [val(r)?, val(c)?])),
+        _ => None,
+    }
 }
 
 /// Resolves checkpoint pins, upgrading selected float weights.
@@ -93,12 +100,11 @@ pub(crate) fn pins(
     for (c, w) in claims.iter().zip(&graph.weights) {
         let slice = slices.iter().find(|s| s.name == c.name).expect("resolved");
         let name = slice.stored.name();
-        let upgrade = (matches!(name, "bf16" | "f32" | "f16")
-            && c.parts.is_empty()
-            && c.rows.is_none())
-        .then(|| fixed_2d(graph, &w.ty.shape.0))
-        .flatten()
-        .and_then(|dims| pick(&w.path, dims).filter(|t| name != t.form.name() && t.fits(dims)));
+        let upgrade =
+            (matches!(name, "bf16" | "f32" | "f16") && c.parts.is_empty() && c.rows.is_none())
+                .then(|| fixed_shape(graph, &w.ty.shape.0).filter(|(e, _)| e.is_none()))
+                .flatten()
+                .and_then(|(_, d)| pick(&w.path, d).filter(|t| name != t.form.name() && t.fits(d)));
         match upgrade {
             Some(t) => forms.push(t.form),
             None => forms.push(crate::form(slice.stored, !c.parts.is_empty())?),
@@ -132,6 +138,18 @@ impl Stream for Streamed {
     }
 }
 
+fn repack_at(
+    graph: &Graph,
+    pins: &Pins,
+    at: usize,
+    w: Weight,
+    share: Option<tessera_engine::WeightShare>,
+) -> Result<Weight, Failure> {
+    let weight = &graph.weights[at];
+    let dims = fixed_shape(graph, &weight.ty.shape.0);
+    repack_weight(w, dims, share, pins.form(&weight.path))
+}
+
 /// Streams weights from `offer`, repacking any weight whose pin differs.
 pub(crate) fn stream(
     graph: &Graph,
@@ -142,11 +160,7 @@ pub(crate) fn stream(
     take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     numbered(graph, offer, &[rules], shares, &mut |at, w| {
-        let weight = &graph.weights[at as usize];
-        let want = pins.form(&weight.path);
-        let dims = fixed_2d(graph, &weight.ty.shape.0);
-        let repacked = repack_weight(w, dims, shares(at), want)?;
-        take(at, repacked)
+        take(at, repack_at(graph, pins, at as usize, w, shares(at))?)
     })
 }
 
@@ -164,10 +178,10 @@ impl Stream for RepackStream {
         take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         self.inner.stream(shares, &mut |at, w| {
-            let weight = &self.graph.weights[at as usize];
-            let want = self.pins.form(&weight.path);
-            let dims = fixed_2d(&self.graph, &weight.ty.shape.0);
-            take(at, repack_weight(w, dims, shares(at), want)?)
+            take(
+                at,
+                repack_at(&self.graph, &self.pins, at as usize, w, shares(at))?,
+            )
         })
     }
 
@@ -199,10 +213,14 @@ fn head_repack(form: &str) -> Result<Repack, Failure> {
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
         "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable".into()),
         other => {
-            let loaded = named(other)
+            let form = named(other)
                 .filter(|f| f.packs())
                 .ok_or_else(|| format!("unsupported --head-dtype `{other}`"))?;
-            Ok(Repack::new(loaded, [1, loaded.align().max(1)], 0))
+            Ok(Repack {
+                form,
+                align: [1, form.align().max(1)],
+                min_cols: 0,
+            })
         }
     }
 }
@@ -227,13 +245,14 @@ fn repack_matching(
         }
         let src = pins.form(&w.path);
         let next = pick(idx, &w.path)
-            .filter(|target| {
+            .filter(|t| {
                 matches!(src.name(), "bf16" | "f32" | "f16")
-                    && src.name() != target.form.name()
-                    && fixed_2d(&bundle.graph, &w.ty.shape.0).is_some_and(|[r, c]| {
-                        let block = target.form.block();
-                        target.fits([r, c])
-                            && r.is_multiple_of(target.align[0] * ranks)
+                    && src.name() != t.form.name()
+                    && fixed_shape(&bundle.graph, &w.ty.shape.0).is_some_and(|(outer, [r, c])| {
+                        let block = t.form.block();
+                        (outer.is_none() || t.form.name() == "mxfp8")
+                            && t.fits([r, c])
+                            && r.is_multiple_of(t.align[0] * ranks)
                             && (block <= 1 || c.is_multiple_of(block * ranks))
                     })
             })
@@ -250,13 +269,11 @@ fn repack_matching(
             pins: pins.clone(),
         })),
         crate::Weights::Held(all) => {
-            let mut out = Vec::with_capacity(all.len());
-            for (at, w) in all.into_iter().enumerate() {
-                let weight = &bundle.graph.weights[at];
-                let want = pins.form(&weight.path);
-                let dims = fixed_2d(&bundle.graph, &weight.ty.shape.0);
-                out.push(repack_weight(w, dims, None, want)?);
-            }
+            let out = all
+                .into_iter()
+                .enumerate()
+                .map(|(at, w)| repack_at(&bundle.graph, &pins, at, w, None))
+                .collect::<Result<Vec<_>, _>>()?;
             crate::Weights::Held(out)
         }
     };
@@ -348,23 +365,20 @@ fn encode_e8m0(x: f32) -> u8 {
 /// Packs one 32-element MXFP8 block directly into `dst`.
 #[inline(always)]
 pub(crate) fn pack_mxfp8_scalar(vals: &[f32; 32], dst: &mut [u8; 33]) {
-    let mut top = 0.0f32;
-    for &v in vals {
-        top = top.max(v.abs());
-    }
+    let top = vals.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
     let e8m0 = encode_e8m0(top / 448.0);
     dst[0] = e8m0;
-    if (1..=253).contains(&e8m0) {
-        let inv = f32::from_bits((254 - u32::from(e8m0)) << 23);
-        for (o, &v) in dst[1..].iter_mut().zip(vals) {
-            *o = encode_e4m3(v * inv);
-        }
-    } else {
-        let stored = f32::from_bits(u32::from(e8m0) << 23);
-        for (o, &v) in dst[1..].iter_mut().zip(vals) {
-            let scaled = if stored == 0.0 { 0.0 } else { v / stored };
-            *o = encode_e4m3(scaled);
-        }
+    let inv = (1..=253)
+        .contains(&e8m0)
+        .then(|| f32::from_bits((254 - u32::from(e8m0)) << 23));
+    let stored = f32::from_bits(u32::from(e8m0) << 23);
+    for (o, &v) in dst[1..].iter_mut().zip(vals) {
+        let s = match inv {
+            Some(k) => v * k,
+            None if stored == 0.0 => 0.0,
+            None => v / stored,
+        };
+        *o = encode_e4m3(s);
     }
 }
 
@@ -441,13 +455,13 @@ mod neon {
     unsafe fn pack_vecs(v: [float32x4_t; 8], dst: &mut [u8; 33]) {
         // SAFETY: `dst` has 32 bytes after the scale.
         unsafe {
-            let m0 = vmaxnmq_f32(vabsq_f32(v[0]), vabsq_f32(v[1]));
-            let m1 = vmaxnmq_f32(vabsq_f32(v[2]), vabsq_f32(v[3]));
-            let m2 = vmaxnmq_f32(vabsq_f32(v[4]), vabsq_f32(v[5]));
-            let m3 = vmaxnmq_f32(vabsq_f32(v[6]), vabsq_f32(v[7]));
-            let m01 = vmaxnmq_f32(m0, m1);
-            let m23 = vmaxnmq_f32(m2, m3);
-            let top = vmaxnmvq_f32(vmaxnmq_f32(m01, m23)).max(0.0);
+            let max4 = |a, b, c, d| vmaxnmq_f32(vmaxnmq_f32(a, b), vmaxnmq_f32(c, d));
+            let a = v.map(|x| vabsq_f32(x));
+            let top = vmaxnmvq_f32(vmaxnmq_f32(
+                max4(a[0], a[1], a[2], a[3]),
+                max4(a[4], a[5], a[6], a[7]),
+            ))
+            .max(0.0);
             let e8m0 = encode_e8m0(top / 448.0);
             dst[0] = e8m0;
             let s = if (1..=253).contains(&e8m0) {
@@ -465,24 +479,8 @@ mod neon {
         }
     }
 
-    pub(super) fn pack_bf16_block(raw: &[u8; 64], dst: &mut [u8; 33]) {
-        // SAFETY: `raw` holds 32 little-endian u16 values.
-        unsafe {
-            let p = raw.as_ptr().cast::<u16>();
-            let h: [uint16x8_t; 4] = std::array::from_fn(|i| vld1q_u16(p.add(i * 8)));
-            let v = std::array::from_fn(|i| {
-                if i % 2 == 0 {
-                    vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(h[i / 2])))
-                } else {
-                    vreinterpretq_f32_u32(vshll_high_n_u16::<16>(h[i / 2]))
-                }
-            });
-            pack_vecs(v, dst);
-        }
-    }
-
-    pub(super) fn pack_f16_block(raw: &[u8; 64], dst: &mut [u8; 33]) {
-        // SAFETY: `raw` holds 32 little-endian u16 values.
+    pub(super) fn pack_u16_block(raw: &[u8; 64], dst: &mut [u8; 33], is_f16: bool) {
+        // SAFETY: `raw` holds 32 little-endian u16 values on aarch64.
         unsafe {
             let p = raw.as_ptr().cast::<u16>();
             let h: [uint16x8_t; 4] = std::array::from_fn(|i| vld1q_u16(p.add(i * 8)));
@@ -492,7 +490,11 @@ mod neon {
                 } else {
                     vget_high_u16(h[i / 2])
                 };
-                widen_f16_x4(half)
+                if is_f16 {
+                    widen_f16_x4(half)
+                } else {
+                    vreinterpretq_f32_u32(vshll_n_u16::<16>(half))
+                }
             });
             pack_vecs(v, dst);
         }
@@ -508,26 +510,40 @@ mod neon {
     }
 }
 
+fn pack_u16_row(raw: &[u8], blocks: &mut [[u8; 33]], is_f16: bool) {
+    for (dst, chunk) in blocks.iter_mut().zip(raw.as_chunks::<64>().0) {
+        #[cfg(target_arch = "aarch64")]
+        neon::pack_u16_block(chunk, dst, is_f16);
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut vals = [0.0f32; 32];
+            for (o, &pair) in vals.iter_mut().zip(chunk.as_chunks::<2>().0) {
+                let h = u16::from_le_bytes(pair);
+                *o = if is_f16 {
+                    widen_f16(h)
+                } else {
+                    f32::from_bits(u32::from(h) << 16)
+                };
+            }
+            pack_mxfp8_scalar(&vals, dst);
+        }
+    }
+}
+
 impl Source<'_> {
     /// Copies `count` elements from `row` starting at `col` into `dst`.
     fn row(&self, row: usize, col: usize, stride: usize, dst: &mut [f32]) {
         let first = row * stride + col;
+        let widen = |bytes: &[u8], dst: &mut [f32], f: fn(u16) -> f32| {
+            let raw = &bytes[first * 2..(first + dst.len()) * 2];
+            for (o, &pair) in dst.iter_mut().zip(raw.as_chunks::<2>().0) {
+                *o = f(u16::from_le_bytes(pair));
+            }
+        };
         match *self {
-            Source::Bf16(bytes) => {
-                let raw = &bytes[first * 2..(first + dst.len()) * 2];
-                for (o, &pair) in dst.iter_mut().zip(raw.as_chunks::<2>().0) {
-                    *o = f32::from_bits(u32::from(u16::from_le_bytes(pair)) << 16);
-                }
-            }
-            Source::F16(bytes) => {
-                let raw = &bytes[first * 2..(first + dst.len()) * 2];
-                for (o, &pair) in dst.iter_mut().zip(raw.as_chunks::<2>().0) {
-                    *o = widen_f16(u16::from_le_bytes(pair));
-                }
-            }
-            Source::Floats(vals) => {
-                dst.copy_from_slice(&vals[first..first + dst.len()]);
-            }
+            Source::Bf16(b) => widen(b, dst, |h| f32::from_bits(u32::from(h) << 16)),
+            Source::F16(b) => widen(b, dst, widen_f16),
+            Source::Floats(vals) => dst.copy_from_slice(&vals[first..first + dst.len()]),
             Source::Form(form, bytes) => {
                 for (i, o) in dst.iter_mut().enumerate() {
                     *o = form.unpack(bytes, first + i);
@@ -541,43 +557,13 @@ impl Source<'_> {
         let first = row * stride + col;
         let (blocks, _) = out.as_chunks_mut::<33>();
         match *self {
-            Source::Bf16(bytes) => {
-                let raw = &bytes[first * 2..(first + c_cnt) * 2];
-                #[cfg(target_arch = "aarch64")]
-                for (dst, chunk) in blocks.iter_mut().zip(raw.as_chunks::<64>().0) {
-                    neon::pack_bf16_block(chunk, dst);
-                }
-                #[cfg(not(target_arch = "aarch64"))]
-                {
-                    let mut vals = [0.0f32; 32];
-                    for (dst, chunk) in blocks.iter_mut().zip(raw.as_chunks::<64>().0) {
-                        for (o, &pair) in vals.iter_mut().zip(chunk.as_chunks::<2>().0) {
-                            *o = f32::from_bits(u32::from(u16::from_le_bytes(pair)) << 16);
-                        }
-                        pack_mxfp8_scalar(&vals, dst);
-                    }
-                }
-            }
-            Source::F16(bytes) => {
-                let raw = &bytes[first * 2..(first + c_cnt) * 2];
-                #[cfg(target_arch = "aarch64")]
-                for (dst, chunk) in blocks.iter_mut().zip(raw.as_chunks::<64>().0) {
-                    neon::pack_f16_block(chunk, dst);
-                }
-                #[cfg(not(target_arch = "aarch64"))]
-                {
-                    let mut vals = [0.0f32; 32];
-                    for (dst, chunk) in blocks.iter_mut().zip(raw.as_chunks::<64>().0) {
-                        for (o, &pair) in vals.iter_mut().zip(chunk.as_chunks::<2>().0) {
-                            *o = widen_f16(u16::from_le_bytes(pair));
-                        }
-                        pack_mxfp8_scalar(&vals, dst);
-                    }
-                }
-            }
+            Source::Bf16(b) => pack_u16_row(&b[first * 2..(first + c_cnt) * 2], blocks, false),
+            Source::F16(b) => pack_u16_row(&b[first * 2..(first + c_cnt) * 2], blocks, true),
             Source::Floats(vals) => {
-                let slice = &vals[first..first + c_cnt];
-                for (dst, chunk) in blocks.iter_mut().zip(slice.as_chunks::<32>().0) {
+                for (dst, chunk) in blocks
+                    .iter_mut()
+                    .zip(vals[first..first + c_cnt].as_chunks::<32>().0)
+                {
                     #[cfg(target_arch = "aarch64")]
                     neon::pack_f32_block(chunk, dst);
                     #[cfg(not(target_arch = "aarch64"))]
@@ -587,9 +573,8 @@ impl Source<'_> {
             Source::Form(form, bytes) => {
                 let mut vals = [0.0f32; 32];
                 for (b, dst) in blocks.iter_mut().enumerate() {
-                    let base = first + b * 32;
                     for (i, o) in vals.iter_mut().enumerate() {
-                        *o = form.unpack(bytes, base + i);
+                        *o = form.unpack(bytes, first + b * 32 + i);
                     }
                     pack_mxfp8_scalar(&vals, dst);
                 }
@@ -598,59 +583,66 @@ impl Source<'_> {
     }
 }
 
-/// Repacks a 2D weight slice into `target` across CPU threads.
+/// Repacks a 2D or 3D weight slice across CPU threads.
 pub(crate) fn repack_weight(
     w: Weight,
-    dims: Option<[usize; 2]>,
+    dims: Option<MatrixDims>,
     share: Option<tessera_engine::WeightShare>,
     target: &'static dyn Load,
 ) -> Result<Weight, Failure> {
-    if !target.packs() {
-        return Ok(w);
-    }
     let same = match &w {
         Weight::Floats(_) => target.name() == "f32",
         Weight::Packed(src, _) | Weight::Filed(src, _) => src.name() == target.name(),
     };
-    if same {
+    if !target.packs() || same {
         return Ok(w);
     }
     let held = match w.held(Reads::default())? {
         Some(loaded) => loaded,
         None => w,
     };
-    let Some([rows, cols]) = dims else {
+    let Some((outer, [rows, cols])) = dims else {
         return Ok(held);
     };
-    let (r0, r_cnt, c0, c_cnt) = match share {
-        Some(s) if s.outer.is_none() && s.axis == 0 => (s.first, s.count, 0, cols),
-        Some(s) if s.outer.is_none() && s.axis == 1 => (0, rows, s.first, s.count),
-        _ => (0, rows, 0, cols),
+    let (oe, oc) = share
+        .and_then(|s| s.outer)
+        .unwrap_or((0, outer.unwrap_or(1)));
+    let (e0, e_cnt, r0, r_cnt, c0, c_cnt) = match share
+        .filter(|s| outer.is_some() || s.outer.is_none())
+    {
+        Some(s) if outer.is_some() && s.outer.is_none() && s.axis == 0 => {
+            (s.first, s.count, 0, rows, 0, cols)
+        }
+        Some(s) if s.axis + u32::from(outer.is_none()) == 1 => (oe, oc, s.first, s.count, 0, cols),
+        Some(s) if s.axis + u32::from(outer.is_none()) == 2 => (oe, oc, 0, rows, s.first, s.count),
+        _ => (0, outer.unwrap_or(1), 0, rows, 0, cols),
     };
     let (src, len_elems) = match &held {
-        Weight::Packed(form, bytes) if form.name() == "bf16" => {
-            (Source::Bf16(bytes), bytes.len() / 2)
-        }
-        Weight::Packed(form, bytes) if form.name() == "f16" => {
-            (Source::F16(bytes), bytes.len() / 2)
-        }
-        Weight::Packed(form, bytes) => (Source::Form(*form, bytes), form.elements(bytes.len())),
+        Weight::Packed(f, b) if f.name() == "bf16" => (Source::Bf16(b), b.len() / 2),
+        Weight::Packed(f, b) if f.name() == "f16" => (Source::F16(b), b.len() / 2),
+        Weight::Packed(f, b) => (Source::Form(*f, b), f.elements(b.len())),
         Weight::Floats(t) => {
-            let vals = t.floats().map_err(|e| e.to_string())?;
-            (Source::Floats(vals), vals.len())
+            let v = t.floats().map_err(|e| e.to_string())?;
+            (Source::Floats(v), v.len())
         }
         Weight::Filed(..) => unreachable!("filed weights materialized above"),
     };
-    // Pre-sliced shares already hold only `[r_cnt, c_cnt]`.
-    let (r0, c0, stride) = if share.is_some() && len_elems == r_cnt * c_cnt {
-        (0, 0, c_cnt)
+    // Pre-sliced shares already hold only `[e_cnt, r_cnt, c_cnt]`.
+    let packed = if share.is_some() && len_elems == e_cnt * r_cnt * c_cnt {
+        repack_2d(src, c_cnt, [0, e_cnt * r_cnt, 0, c_cnt], target)
+    } else if e_cnt == 1 || (r0 == 0 && r_cnt == rows) {
+        repack_2d(
+            src,
+            cols,
+            [e0 * rows + r0, e_cnt * r_cnt, c0, c_cnt],
+            target,
+        )
     } else {
-        (r0, c0, cols)
+        (e0..e0 + e_cnt)
+            .flat_map(|ei| repack_2d(src, cols, [ei * rows + r0, r_cnt, c0, c_cnt], target))
+            .collect()
     };
-    Ok(Weight::Packed(
-        target,
-        repack_2d(src, stride, [r0, r_cnt, c0, c_cnt], target),
-    ))
+    Ok(Weight::Packed(target, packed))
 }
 
 /// Packs a `[r_cnt, c_cnt]` window into `target` in parallel.
@@ -684,11 +676,7 @@ fn repack_2d(
             let queue = &queue;
             scope.spawn(move || {
                 let mut buf = Vec::new();
-                loop {
-                    let next = queue.lock().unwrap().next();
-                    let Some((ci, chunk)) = next else {
-                        break;
-                    };
+                while let Some((ci, chunk)) = queue.lock().unwrap().next() {
                     let start_r = r0 + ci * tile;
                     let count_r = chunk.len() / row_out;
                     if direct_mxfp8 {
@@ -699,17 +687,13 @@ fn repack_2d(
                     }
                     let batch = (65_536 / c_cnt.max(1)).clamp(1, count_r);
                     buf.resize(batch * c_cnt, 0.0);
-                    let mut done = 0;
-                    while done < count_r {
-                        let take = batch.min(count_r - done);
+                    for (bi, out_blk) in chunk.chunks_mut(batch * row_out).enumerate() {
+                        let take = out_blk.len() / row_out;
                         let floats = &mut buf[..take * c_cnt];
-                        for dr in 0..take {
-                            let dst = &mut floats[dr * c_cnt..(dr + 1) * c_cnt];
-                            src.row(start_r + done + dr, c0, stride, dst);
+                        for (dr, dst) in floats.chunks_exact_mut(c_cnt).enumerate() {
+                            src.row(start_r + bi * batch + dr, c0, stride, dst);
                         }
-                        let packed = target.pack(floats);
-                        chunk[done * row_out..(done + take) * row_out].copy_from_slice(&packed);
-                        done += take;
+                        out_blk.copy_from_slice(&target.pack(floats));
                     }
                 }
             });

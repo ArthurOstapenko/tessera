@@ -274,3 +274,76 @@ fn verify_kept_and_shapes() {
     push(&mut mixed, mix_conv, &[x0, w, s0, p0]);
     assert_eq!(verify(&mixed).unwrap_err().error.kind, ErrorKind::Reference);
 }
+
+#[test]
+fn matmul_weights_gather() {
+    use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK, Vocab};
+    use tessera_graph::{
+        DType, Dim, Graph, Node, NodeId, Op, PathSeg, Row, Select, Stage, TensorType, Weight,
+    };
+
+    let mut g = Graph::new(vec![
+        Dim::bounded(Rows, 16),
+        Dim::fixed(Vocab, 32),
+        Dim::fixed(Experts, 4),
+        Dim::fixed(TopK, 2),
+        Dim::fixed(Hidden, 64),
+        Dim::fixed(Ffn, 64),
+    ]);
+    let emb_ty = TensorType::new([Vocab, Hidden], DType::F32);
+    let lin_ty = TensorType::new([Hidden, Hidden], DType::F32);
+    let exp_ty = TensorType::new([Experts, Ffn, Hidden], DType::F32);
+    for (name, ty) in [
+        ("embed", emb_ty.clone()),
+        ("tied", emb_ty.clone()),
+        ("dense", lin_ty.clone()),
+        ("expert", exp_ty.clone()),
+    ] {
+        g.weights.push(Weight {
+            path: vec![PathSeg::Field(name.into())],
+            ty,
+        });
+    }
+    let mut add = |op: Op, args: Vec<NodeId>, ty: TensorType| {
+        let id = NodeId(g.nodes.len() as u32);
+        g.nodes.push(Node {
+            op,
+            args,
+            ty,
+            numerics: None,
+        });
+        id
+    };
+    let x_ty = TensorType::new([Rows, Hidden], DType::F32);
+    let toks = add(
+        Op::Input { entry: 0, port: 0 },
+        vec![],
+        TensorType::new([Rows], DType::U32),
+    );
+    let ids = add(
+        Op::Input { entry: 0, port: 1 },
+        vec![],
+        TensorType::new([Rows, TopK], DType::U32),
+    );
+    let w_emb = add(Op::Weight(0), vec![], emb_ty.clone());
+    let w_tied = add(Op::Weight(1), vec![], emb_ty);
+    let w_dense = add(Op::Weight(2), vec![], lin_ty);
+    let w_exp = add(Op::Weight(3), vec![], exp_ty);
+    let e0 = add(Op::Select(Select::Gather), vec![w_emb, toks], x_ty.clone());
+    let e1 = add(Op::Select(Select::Gather), vec![w_tied, toks], x_ty.clone());
+    let x = add(Op::Row(Row(vec![Stage::Add])), vec![e0, e1], x_ty.clone());
+    let h = add(Op::Matmul, vec![x, w_dense], x_ty);
+    let pick_ty = TensorType::new([Rows, TopK, Ffn, Hidden], DType::F32);
+    let picked = add(Op::Select(Select::Gather), vec![w_exp, ids], pick_ty);
+    add(
+        Op::Matmul,
+        vec![h, picked],
+        TensorType::new([Rows, TopK, Ffn], DType::F32),
+    );
+    add(
+        Op::Matmul,
+        vec![h, w_tied],
+        TensorType::new([Rows, Vocab], DType::F32),
+    );
+    assert_eq!(g.matmul_weights(), vec![false, false, true, true]);
+}
