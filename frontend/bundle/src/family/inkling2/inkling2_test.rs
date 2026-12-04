@@ -93,9 +93,11 @@ fn small_slices(cfg: &Config, rotated: bool) -> Vec<Slice> {
     s(format!("{top}.embed_norm.weight"), &[H]);
     s(format!("{top}.norm.weight"), &[H]);
     s(format!("{top}.attn_res.output_query"), &[H]);
-    s(format!("{top}.middle_cycle_cross_pass_queries"), &[8, H]);
-    s(format!("{top}.middle_cycle_cross_pass_kv_queries"), &[8, H]);
-    for l in 0..8 {
+    if cfg.is_looped() {
+        s(format!("{top}.middle_cycle_cross_pass_queries"), &[8, H]);
+        s(format!("{top}.middle_cycle_cross_pass_kv_queries"), &[8, H]);
+    }
+    for l in 0..cfg.stack.layers as usize {
         let at = format!("{top}.layers.{l}");
         let global = cfg.global[l];
         s(format!("{top}.attn_res.mlp_queries.{l}"), &[H]);
@@ -133,7 +135,7 @@ fn small_slices(cfg: &Config, rotated: bool) -> Vec<Slice> {
         }
         let norm = if global { "q_input_norm" } else { "attn_norm" };
         s(format!("{at}.{norm}.weight"), &[H]);
-        if (2..6).contains(&l) {
+        if cfg.is_looped() && (cfg.loop_start..cfg.loop_end).contains(&(l as u64)) {
             for gate in ["attn", "k", "v", "mlp"] {
                 let ctrl = format!("{at}.controllers.{gate}");
                 s(format!("{ctrl}.down_weight"), &[4, 2 * H]);
@@ -169,6 +171,68 @@ fn small_rules_resolve() {
     (cfg.stack.hidden, cfg.stack.ffn) = (256, 128);
     for (g, rotated) in [
         (stepper::<Coded>(&cfg), true),
+        (stepper::<Plain>(&cfg), false),
+    ] {
+        let slices = small_slices(&cfg, rotated);
+        let claims = crate::names::resolve(&g, &slices, &[&rules(&cfg, rotated)]).unwrap();
+        assert_eq!(claims.len(), g.weights.len());
+    }
+}
+
+#[test]
+fn parses_inkling2_small() {
+    let mut v: serde_json::Value = serde_json::from_str(TEXT).unwrap();
+    v["model_type"] = "inkling2".into();
+    v["architectures"] = serde_json::json!(["Inkling2ForConditionalGeneration"]);
+    let tc = v["text_config"].as_object_mut().unwrap();
+    tc.insert("hidden_size".into(), 4608.into());
+    tc.insert("num_hidden_layers".into(), 48.into());
+    tc.insert("num_attention_heads".into(), 48.into());
+    tc.insert("n_routed_experts".into(), 384.into());
+    tc.insert("n_shared_experts".into(), 0.into());
+    tc.insert("intermediate_size".into(), 2304.into());
+    let local: Vec<u64> = (0..48).filter(|l| l % 6 != 5).collect();
+    tc.insert("local_layer_ids".into(), local.into());
+    tc.remove("loop_config");
+    let json = v.to_string();
+
+    assert_eq!(crate::arch::spot(&json).unwrap().name, "inkling2");
+    assert_eq!(
+        crate::arch::spot(r#"{"model_type": "inkling2"}"#)
+            .unwrap()
+            .name,
+        "inkling2"
+    );
+    assert_eq!(
+        crate::arch::spot(r#"{"architectures": ["Inkling2ForConditionalGeneration"]}"#)
+            .unwrap()
+            .name,
+        "inkling2"
+    );
+    let cfg = parse_config(&json, [1, 16]).unwrap();
+    assert!(!cfg.is_looped());
+    assert_eq!(cfg.stack.layers, 48);
+    assert_eq!(cfg.n_virtual_layers(), 48);
+    assert_eq!(
+        (cfg.stack.hidden, cfg.stack.ffn, cfg.n_experts),
+        (4608, 2304, 384)
+    );
+    assert_eq!(cfg.global.iter().filter(|g| **g).count(), 8);
+    for l in 0..48 {
+        assert_eq!(cfg.global[l], l % 6 == 5, "layer {l}");
+    }
+}
+
+#[test]
+fn non_looped_rules_resolve() {
+    let mut cfg = Config::small();
+    (cfg.stack.hidden, cfg.stack.ffn) = (256, 128);
+    (cfg.loop_start, cfg.loop_end, cfg.loop_passes, cfg.gate_rank) = (0, 0, 1, 0);
+    assert!(!cfg.is_looped());
+    assert_eq!(cfg.n_virtual_layers(), 8);
+    for (g, rotated) in [
+        (stepper::<Coded>(&cfg), true),
+        (program::<Coded>(&cfg), true),
         (stepper::<Plain>(&cfg), false),
     ] {
         let slices = small_slices(&cfg, rotated);

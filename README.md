@@ -94,7 +94,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `granite` | `granite` |  |
 | `granitemoe` | `granitemoe` |  |
 | `hy4` | `hy_v4_flash` | `HYV4FlashForCausalLM`, `HYV4FlashForConditionalGeneration` |
-| `inkling2` | `inkling2_loop` | `Inkling2LoopForConditionalGeneration` |
+| `inkling2` | `inkling2`, `inkling2_loop` | `Inkling2ForConditionalGeneration`, `Inkling2LoopForConditionalGeneration` |
 | `kimi_k31` | `kimi_k31`, `kimi_linear` | `KimiK31ForConditionalGeneration`, `KimiLinearForCausalLM` |
 | `llama` | `llama` |  |
 | `mla` | DeepSeek-V3 config keys |  |

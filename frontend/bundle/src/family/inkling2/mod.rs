@@ -1,4 +1,4 @@
-//! Inkling-2 (`inkling2_loop`) directory loading and weight rules.
+//! Inkling-2 (`inkling2`, `inkling2_loop`) directory loading and weight rules.
 
 #[cfg(test)]
 mod inkling2_test;
@@ -19,6 +19,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 arch!(
     "inkling2",
     [
+        Spot::Type("inkling2"),
+        Spot::Class("Inkling2ForConditionalGeneration"),
         Spot::Type("inkling2_loop"),
         Spot::Class("Inkling2LoopForConditionalGeneration"),
     ],
