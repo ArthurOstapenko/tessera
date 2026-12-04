@@ -11,8 +11,8 @@ use tessera_models_core::keys::{Keys, Offered};
 use tessera_models_dense::dflash;
 use tessera_models_moe::inkling2::{Coded, Config, Plain, program, stepper};
 use tessera_rules as _;
-use tessera_run_device::testing::host;
-use tessera_testkit::{Noise, weights_with};
+use tessera_run_device::testing::{host, runs};
+use tessera_testkit::{Noise, max_abs_diff, weights, weights_with};
 use tessera_trace::Norm as QkNorm;
 
 type Mat = Vec<Vec<f32>>;
@@ -712,5 +712,89 @@ fn dflash_selector() {
         .zip(out_none[1].floats().unwrap())
     {
         assert!((a - 30.0 * (raw / 30.0).tanh()).abs() <= 1e-4);
+    }
+}
+
+#[test]
+fn inkling2_splice_runs() {
+    let text_cfg = Config::small();
+    let mut mm_cfg = Config::small();
+    mm_cfg.multimodal = true;
+
+    let tg = stepper::<Plain>(&text_cfg);
+    let mg = stepper::<Plain>(&mm_cfg);
+    let pg = program::<Plain>(&mm_cfg);
+    assert_eq!(tg.weights.len(), mg.weights.len());
+    assert_eq!(pg.weights.len(), mg.weights.len());
+
+    let mut rng = Noise(17);
+    let ws = weights(&tg, &mut rng);
+
+    let toks = Tensor::u32(vec![3], vec![2, 5, 7]);
+    let pos = Tensor::u32(vec![3], vec![0, 1, 2]);
+    let slots = Tensor::u32(vec![3], vec![0, 0, 0]);
+    let vis_zero = Tensor::f32(
+        vec![3, text_cfg.stack.hidden as usize],
+        vec![0.0; 3 * text_cfg.stack.hidden as usize],
+    );
+    let mask_all_text = Tensor::f32(vec![3, 1], vec![1.0, 1.0, 1.0]);
+
+    let want = run_kept(
+        &tg,
+        &ws,
+        &mut Store::default(),
+        0,
+        &[toks.clone(), pos.clone(), slots.clone()],
+    )
+    .unwrap();
+    let got = run_kept(
+        &mg,
+        &ws,
+        &mut Store::default(),
+        0,
+        &[
+            toks.clone(),
+            pos.clone(),
+            slots.clone(),
+            vis_zero.clone(),
+            mask_all_text.clone(),
+        ],
+    )
+    .unwrap();
+    let diff = max_abs_diff(got[1].floats().unwrap(), want[1].floats().unwrap());
+    assert!(diff < 1e-6, "multimodal mask=1 parity diff {diff}");
+
+    let vis_inj = Tensor::f32(
+        vec![3, text_cfg.stack.hidden as usize],
+        (0..3 * text_cfg.stack.hidden as usize)
+            .map(|i| if (16..32).contains(&i) { 0.35 } else { 0.0 })
+            .collect(),
+    );
+    let mask_inj = Tensor::f32(vec![3, 1], vec![1.0, 0.0, 1.0]);
+    let inj_interp = run_kept(
+        &mg,
+        &ws,
+        &mut Store::default(),
+        0,
+        &[
+            toks.clone(),
+            pos.clone(),
+            slots.clone(),
+            vis_inj.clone(),
+            mask_inj.clone(),
+        ],
+    )
+    .unwrap();
+    assert!(
+        max_abs_diff(inj_interp[1].floats().unwrap(), want[1].floats().unwrap()) > 1e-2,
+        "visual injection must affect logits"
+    );
+
+    let whole = [(Seqs, 2), (Context, 16)];
+    let ragged = [(Seqs, 2), (Rows, 3), (Context, 16)];
+    for settings in runs() {
+        let dev = Device::guess(&settings);
+        lower(&pg, 0, &whole, &dev).unwrap();
+        lower(&mg, 0, &ragged, &dev).unwrap();
     }
 }
