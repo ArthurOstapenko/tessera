@@ -2,11 +2,8 @@
   "defaults": {
     "role": "assistant"
   },
-  "thinking_off": [
-    "<|message_model|><|content_text|>",
-    "<|message_model|>"
-  ],
-  "thinking_ban": ["<|content_thinking|>"],
+  "thinking_off": ["<|message_model|><|content_text|>", ""],
+  "thinking_off_budget": 96,
   "fields": {
     "reasoning_content": {
       "open_pattern": "(?:<\\|message_model\\|>[^<]*)?<\\|content_thinking\\|>",

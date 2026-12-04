@@ -3,8 +3,8 @@
 #[cfg(test)]
 mod wire_test;
 
-use crate::Model;
 use crate::http::Response;
+use crate::{Model, thinking_budget};
 use serde::Deserialize;
 use serde::de::{self, DeserializeOwned, IgnoredAny, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
@@ -658,6 +658,8 @@ pub(crate) struct Chat {
     #[serde(default)]
     pub(crate) parallel_tool_calls: Option<bool>,
     pub(crate) max_completion_tokens: Option<usize>,
+    #[serde(default, deserialize_with = "thinking_budget")]
+    pub(crate) thinking_budget: Option<u32>,
     #[serde(flatten)]
     pub(crate) common: Common,
     #[serde(flatten)]

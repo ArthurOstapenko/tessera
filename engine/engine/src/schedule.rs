@@ -96,6 +96,7 @@ impl Seq {
     /// Takes an answer token and sends it.
     fn take(&mut self, id: u32, lp: Option<TokenLogprob>) -> Option<Reason> {
         let mut lp = lp;
+        self.sampler.saw(&[id]);
         take(&self.request, &mut self.made, id, || {
             MADE.add(1);
             if let Some(entry) = lp.take()
@@ -650,7 +651,7 @@ impl<'a> Batch<'a> {
             let skip = self.adopt(&ad, &request.tokens[..limit])?;
             let marks = self.plan_marks(&request.tokens, skip, &request);
             PROMPT.add(request.tokens.len() as u64);
-            let sampler = Sampler::new(request.sampling);
+            let sampler = Sampler::of(&request);
             let mut seq = Seq {
                 slot: ad.slot,
                 pending: request.tokens[skip..].iter().copied().collect(),
@@ -726,13 +727,15 @@ impl<'a> Batch<'a> {
     fn allowed(&self, owners: &[(usize, bool)]) -> Option<Vec<Allowed>> {
         let mut out = vec![Allowed::Any; owners.len()];
         let mut limited = false;
+        let words = self.engine.words();
         for (k, &(at, keep)) in owners.iter().enumerate() {
             let seq = &self.active[at];
             let hold = seq.made < seq.request.min_tokens && !seq.request.stop.is_empty();
-            let ban = &seq.request.ban;
-            if keep && (hold || !ban.is_empty() || seq.next != Allowed::Any) {
-                let words = self.engine.words();
-                let next = seq.next.ban(ban, words);
+            let think = keep
+                .then(|| seq.sampler.narrow(Some(&seq.next), words))
+                .flatten();
+            if keep && (hold || think.is_some() || seq.next != Allowed::Any) {
+                let next = think.unwrap_or_else(|| seq.next.clone());
                 out[k] = match hold {
                     true => next.ban(&seq.request.stop, words),
                     false => next,

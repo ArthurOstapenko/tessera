@@ -91,8 +91,8 @@ pub struct Params {
     pub logprobs: Option<usize>,
     /// Tool-calling requirement for this answer.
     pub tool_choice: ToolChoice,
-    /// Tokens the answer may not hold, such as thinking openers.
-    pub ban: Vec<String>,
+    /// Most tokens inside think blocks, if limited.
+    pub thinking_budget: Option<u32>,
 }
 
 /// Tool-calling policy for one chat answer.
@@ -453,6 +453,8 @@ pub struct Model {
     pub chat: Option<Arc<dyn Chat>>,
     /// The served `--default-reasoning-effort`.
     pub default_effort: Option<String>,
+    /// The served `--default-thinking-budget`.
+    pub default_thinking_budget: Option<u32>,
     pub generator: Option<Arc<dyn Generator>>,
     pub embed: Option<Arc<dyn Embed>>,
     pub image: Option<Arc<dyn GenerateImage>>,

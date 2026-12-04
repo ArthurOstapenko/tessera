@@ -88,7 +88,7 @@ impl ResponseParser {
         }
     }
 
-    /// Copies `thinking_off` and `in_text` from a built-in with equal markers.
+    /// Copies `thinking_off`, its budget and `in_text` from a matching built-in.
     pub(crate) fn inherit_builtin(
         &mut self,
         chat: &Template,
@@ -101,7 +101,7 @@ impl ResponseParser {
         }
         if self.thinking_off.is_none() {
             self.thinking_off = builtin.thinking_off;
-            self.thinking_ban = builtin.thinking_ban;
+            self.thinking_off_budget = builtin.thinking_off_budget;
         }
         if same(&self.content, &builtin.content)
             && same(&self.tool_calls, &builtin.tool_calls)

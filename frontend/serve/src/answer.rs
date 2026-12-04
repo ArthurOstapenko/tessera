@@ -63,7 +63,7 @@ struct Parsing {
     guide_choice: ToolChoice,
     allowed_tools: Vec<String>,
     forced_prefix: String,
-    ban: Vec<String>,
+    thinking_budget: Option<u32>,
 }
 
 /// An answer in flight, and how to report it.
@@ -167,7 +167,7 @@ fn start(
     images: Vec<Vec<u8>>,
     asked: Option<usize>,
     common: Common,
-    mut parsing: Parsing,
+    parsing: Parsing,
     mut ask: Option<Ask>,
 ) -> Result<Started, Refusal> {
     let generator = model
@@ -214,7 +214,7 @@ fn start(
         starts_thinking: parsing.thinking,
         logprobs,
         tool_choice: parsing.guide_choice.clone(),
-        ban: std::mem::take(&mut parsing.ban),
+        thinking_budget: parsing.thinking_budget,
     };
     let (sink, steps) = mpsc::channel();
     let prompt_tokens = prompt.len();
@@ -294,7 +294,13 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
     if has_tools && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(bad("this model does not support tool calling", "tools"));
     }
-    let (mut prompt, images, ban) = crate::render(model, c.messages, allow_tools, &tool_choice)?;
+    let (mut prompt, images, thinking_budget) = crate::render(
+        model,
+        c.messages,
+        allow_tools,
+        &tool_choice,
+        c.thinking_budget,
+    )?;
     let mut thinking = parser.as_ref().is_some_and(|p| p.starts_thinking(&prompt));
     let (forced_prefix, guide_choice) = force_prefix(
         model,
@@ -317,7 +323,7 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
         guide_choice,
         allowed_tools,
         forced_prefix,
-        ban,
+        thinking_budget,
     };
     start(
         model,

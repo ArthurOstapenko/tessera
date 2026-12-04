@@ -83,8 +83,10 @@ impl Sampling {
 pub struct Sampler {
     cfg: Sampling,
     state: u64,
-    /// Ids banned from every pick.
-    ban: Vec<u32>,
+    /// The thinking limit, and where the answer stands.
+    think: Option<(ThinkLimit, Thought)>,
+    /// Stop ids, banned right after a forced close.
+    stop: Vec<u32>,
 }
 
 impl Sampler {
@@ -92,21 +94,38 @@ impl Sampler {
         Self {
             cfg,
             state: cfg.seed.unwrap_or_else(fresh_seed),
-            ban: Vec::new(),
+            think: None,
+            stop: Vec::new(),
         }
     }
 
-    /// The sampler for `request`, with its banned ids.
+    /// The sampler for `request`, with its thinking limit.
     pub fn of(request: &Request) -> Self {
         Self {
-            ban: request.ban.clone(),
+            think: request.think.map(|l| (l, l.start())),
+            stop: request
+                .think
+                .map_or_else(Vec::new, |_| request.stop.clone()),
             ..Self::new(request.sampling)
         }
     }
 
-    /// Whether some ids are banned.
-    pub fn bans(&self) -> bool {
-        !self.ban.is_empty()
+    /// Moves the thinking limit past taken `ids`.
+    pub fn saw(&mut self, ids: &[u32]) {
+        if let Some((limit, at)) = &mut self.think {
+            *at = ids.iter().fold(*at, |t, &id| limit.after(t, id));
+        }
+    }
+
+    /// Whether the thinking limit holds back the next pick.
+    pub fn bound(&self) -> bool {
+        self.think.is_some_and(|(limit, at)| limit.binds(at))
+    }
+
+    /// The next pick's `allowed`, if the thinking limit narrows it.
+    pub fn narrow(&self, allowed: Option<&Allowed>, words: Option<usize>) -> Option<Allowed> {
+        let (limit, at) = self.think?;
+        limit.narrow(at, allowed, words, &self.stop)
     }
 
     /// The candidate weights of one row, after `edits` and filters.
@@ -117,11 +136,6 @@ impl Sampler {
         edits: &[Edit],
     ) -> Weights {
         edit(logits, edits);
-        for &id in &self.ban {
-            if let Some(x) = logits.get_mut(id as usize) {
-                *x = f32::NEG_INFINITY;
-            }
-        }
         if let Some(Allowed::One(id)) = allowed {
             return Weights::one(*id);
         }
@@ -175,8 +189,7 @@ impl Sampler {
         allowed: Option<&Allowed>,
         edits: &[Edit],
     ) -> u32 {
-        let u = self.unit();
-        self.weights(logits, allowed, edits).draw(u)
+        self.draw_lp(logits, allowed, edits, None).0
     }
 
     /// Draws one token and optional logprobs from `logits`.
@@ -187,14 +200,16 @@ impl Sampler {
         edits: &[Edit],
         top_n: Option<usize>,
     ) -> (u32, Option<TokenLogprob>) {
+        let narrowed = self.narrow(allowed, None);
+        let allowed = narrowed.as_ref().or(allowed);
+        let u = self.unit();
+        let w = self.weights(logits, allowed, edits);
         match top_n {
             Some(n) => {
-                let w = self.weights(logits, allowed, edits);
-                let u = self.unit();
                 let lp = TokenLogprob::drawn(&w, u, logits, n);
                 (lp.token, Some(lp))
             }
-            None => (self.draw_row(logits, allowed, edits), None),
+            None => (w.draw(u), None),
         }
     }
 
@@ -228,6 +243,8 @@ impl Sampler {
     ) -> (usize, u32) {
         let n = drafts.len();
         let mut rows = Vec::with_capacity(n + 1);
+        // Fixed drafts are taken already. Later rows see earlier drafts.
+        let mut ahead = self.think;
         for i in 0..=n {
             if i < fixed {
                 rows.push(Weights::one(drafts[i]));
@@ -237,7 +254,11 @@ impl Sampler {
                     Some((a, e)) => (Some(a), e.as_slice()),
                     None => (None, &[][..]),
                 };
-                rows.push(self.weights(row, allowed, edits));
+                let narrowed = ahead.and_then(|(l, t)| l.narrow(t, allowed, None, &self.stop));
+                rows.push(self.weights(row, narrowed.as_ref().or(allowed), edits));
+                if let (Some((l, t)), Some(&d)) = (&mut ahead, drafts.get(i)) {
+                    *t = l.after(*t, d);
+                }
             }
         }
         let units: Vec<f32> = (0..=n).map(|_| self.unit()).collect();
@@ -332,6 +353,78 @@ pub fn accept(drafts: &[u32], target: Target) -> (usize, u32) {
             }
             (n, rows[n].draw(units[n]))
         }
+    }
+}
+
+/// At most `budget` tokens between `open` and `close` ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinkLimit {
+    pub open: u32,
+    pub close: u32,
+    pub budget: u32,
+    /// Whether the answer starts inside a block.
+    pub inside: bool,
+}
+
+/// Where an answer stands against its limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Thought {
+    pub inside: bool,
+    /// Tokens strictly inside blocks so far.
+    pub spent: u32,
+    /// Whether the last id closed a block past the budget.
+    pub cut: bool,
+}
+
+impl ThinkLimit {
+    /// The place before the first answer token.
+    pub fn start(&self) -> Thought {
+        Thought {
+            inside: self.inside,
+            spent: 0,
+            cut: false,
+        }
+    }
+
+    /// The place after `id`.
+    pub fn after(&self, t: Thought, id: u32) -> Thought {
+        let (inside, spent, cut) = match t.inside {
+            false => (id == self.open, t.spent, false),
+            true if id == self.close => (false, t.spent, t.spent >= self.budget),
+            true => (true, t.spent + 1, false),
+        };
+        Thought { inside, spent, cut }
+    }
+
+    /// The place after `reply`.
+    pub fn of(&self, reply: &[u32]) -> Thought {
+        reply.iter().fold(self.start(), |t, &id| self.after(t, id))
+    }
+
+    /// Whether the limit holds back ids at `t`.
+    pub fn binds(&self, t: Thought) -> bool {
+        t.spent >= self.budget
+    }
+
+    /// Bound: `close` inside, else no `open`, nor `stop` after cuts.
+    pub fn narrow(
+        &self,
+        t: Thought,
+        allowed: Option<&Allowed>,
+        words: Option<usize>,
+        stop: &[u32],
+    ) -> Option<Allowed> {
+        if !self.binds(t) {
+            return None;
+        }
+        let base = allowed.unwrap_or(&Allowed::Any);
+        // A guide that forbids `close` keeps its set.
+        Some(match t.inside {
+            true if base.allows(self.close) => Allowed::One(self.close),
+            true => base.clone(),
+            false if t.cut => base.ban(&[self.open], words).ban(stop, words),
+            false => base.ban(&[self.open], words),
+        })
     }
 }
 

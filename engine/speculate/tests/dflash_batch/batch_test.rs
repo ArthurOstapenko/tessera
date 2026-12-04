@@ -171,29 +171,43 @@ fn dflash_sampling_seeded() {
     assert_eq!(got_tp, a);
 }
 
-/// Batched DFlash verify keeps banned ids out.
+/// Batched DFlash forces close at the budget, then bans stops.
 #[test]
-fn dflash_honors_ban() {
+fn dflash_holds_think_limit() {
     let (t_graph, d_graph) = toy_pair(24);
     let (tw, dw) = (
         weights(&t_graph, &mut Noise(131)),
         weights(&d_graph, &mut Noise(137)),
     );
     let s = host_settings();
-    let ask = |ban: &[u32]| Request {
-        ban: ban.to_vec(),
+    let ask = |think, stop: &[u32]| Request {
+        think,
+        stop: stop.to_vec(),
         ..req(&[2, 5, 1, 4, 3], 8)
     };
     let mut base = open_target(&t_graph, &tw, 24, &s);
-    let plain = gen_ids(&mut base, ask(&[]));
-    let want = gen_ids(&mut base, ask(&plain[..3]));
+    let plain = gen_ids(&mut base, ask(None, &[]));
+    let close = u32::from(plain[2] == 0);
+    let think = Some(ThinkLimit {
+        open: plain[0],
+        close,
+        budget: 2,
+        inside: true,
+    });
+    let stop = [gen_ids(&mut base, ask(think, &[]))[3]];
+    let want = gen_ids(&mut base, ask(think, &stop));
+    assert_eq!(want[..3], [plain[0], plain[1], close]);
+    assert!(
+        want[3] != stop[0] && !want[3..].contains(&plain[0]),
+        "{want:?}"
+    );
     let (mut te, mut dr) = (
         open_target(&t_graph, &tw, 24, &s),
         open_drafter(&d_graph, &dw, 24, 4, 0, &s),
     );
     let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-    let got = run_batch(&mut batch, vec![ask(&plain[..3]), ask(&[])]);
-    assert!(want.iter().all(|id| !plain[..3].contains(id)) && got == [want, plain]);
+    let got = run_batch(&mut batch, vec![ask(think, &stop), ask(None, &[])]);
+    assert_eq!(got, [want, plain]);
 }
 
 #[test]

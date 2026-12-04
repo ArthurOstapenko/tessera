@@ -204,8 +204,11 @@ impl<'a> BatchDfly<'a> {
         let finals = packed
             .iter()
             .filter(|s| s.pos0 + s.len == s.seq.request.tokens.len());
-        // Finals with banned ids pick on the host.
-        let host = finals.clone().any(|s| !s.seq.request.ban.is_empty());
+        // Finals the thinking limit binds pick on the host.
+        let host = finals.clone().any(|s| {
+            let think = s.seq.request.think;
+            think.is_some_and(|l| l.binds(l.start()))
+        });
         let (ids, raw_taps, mut logits) = match host {
             true => {
                 let picks: Vec<u32> = finals.map(|s| (s.off + s.len - 1) as u32).collect();
@@ -250,7 +253,7 @@ impl<'a> BatchDfly<'a> {
                 let anchor = match &mut logits {
                     Some((all, vocab)) => {
                         let row = &mut all[pick_i * *vocab..(pick_i + 1) * *vocab];
-                        match sampler.bans() {
+                        match sampler.bound() {
                             true => sampler.draw_row(row, None, &[]),
                             false => argmax(row, None),
                         }

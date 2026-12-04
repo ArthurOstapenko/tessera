@@ -59,7 +59,7 @@ pub struct ResponseParser {
     content_close: Closers,
     tool_prompt: Option<String>,
     thinking_off: Option<[String; 2]>,
-    thinking_ban: Vec<String>,
+    thinking_off_budget: Option<u32>,
 }
 
 impl ResponseParser {
@@ -87,12 +87,12 @@ impl ResponseParser {
         self.tool_calls.is_some()
     }
 
-    /// Prompt end that skips thinking, and tokens to ban.
-    pub fn thinking_off(&self, tools: bool) -> Option<(&str, &[String])> {
+    /// Prompt end that skips thinking, and a thinking budget.
+    pub fn thinking_off(&self, tools: bool) -> Option<(&str, Option<u32>)> {
         let [plain, tooled] = self.thinking_off.as_ref()?;
         Some(match tools {
-            true => (tooled.as_str(), self.thinking_ban.as_slice()),
-            false => (plain.as_str(), &[]),
+            true => (tooled.as_str(), self.thinking_off_budget),
+            false => (plain.as_str(), None),
         })
     }
 

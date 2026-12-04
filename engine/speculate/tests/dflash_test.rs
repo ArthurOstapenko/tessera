@@ -13,7 +13,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use tessera_engine::comm::{Error as CommError, Sockets, Transport};
-use tessera_engine::{Engine, Event, Reason, Recipe, Request};
+use tessera_engine::{Engine, Event, Reason, Recipe, Request, ThinkLimit};
 use tessera_engine_hooks::open_rank;
 use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs, Vocab};
 use tessera_graph::{Graph, Parts, PathSeg, Role};

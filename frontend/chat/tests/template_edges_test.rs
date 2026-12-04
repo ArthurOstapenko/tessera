@@ -342,11 +342,9 @@ fn own_template_thinking_off() {
         chat.response.unwrap()
     };
     let parser = chat(INKLING_CONFIG);
-    let (none, ban): (&[String], _) = (&[], ["<|content_thinking|>".to_string()]);
     let text = "<|message_model|><|content_text|>";
-    assert_eq!(parser.thinking_off(false), Some((text, none)));
-    let tools = Some(("<|message_model|>", &ban[..]));
-    assert_eq!(parser.thinking_off(true), tools);
+    assert_eq!(parser.thinking_off(false), Some((text, None)));
+    assert_eq!(parser.thinking_off(true), Some(("", Some(96))));
     let other = chat(&INKLING_CONFIG.replace("content_thinking", "content_reasoning"));
     assert_eq!(other.thinking_off(false), None);
 }

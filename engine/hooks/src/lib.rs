@@ -29,7 +29,7 @@ pub use guide::{Allowed, Edit, Guide, Rules};
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
 pub use place::{Place, open_rank, stored_device};
-pub use sample::Sampler;
+pub use sample::{Sampler, ThinkLimit, Thought};
 pub use taps::{TapsBuf, TapsIn, VerifyOut};
 
 /// One image placeholder span inside a prompt token sequence.
@@ -124,9 +124,9 @@ pub struct Request {
     /// Pre-encoded visual embeddings and M-RoPE spans.
     #[serde(skip)]
     pub visual: Option<VisualPrompt>,
-    /// Ids banned from every pick of the answer.
+    /// A cap on tokens inside think blocks.
     #[serde(default)]
-    pub ban: Vec<u32>,
+    pub think: Option<ThinkLimit>,
 }
 
 /// Chunks `n` prompt tokens within `chunk`, holding non-greedy finals.
@@ -159,25 +159,39 @@ pub fn retire_finished<T>(items: &mut Vec<T>, finished: &[bool]) -> Vec<T> {
 impl Request {
     /// True when fast argmax without logits satisfies the request.
     pub fn fast_greedy(&self) -> bool {
-        self.sampling.greedy() && self.logprobs.is_none() && self.ban.is_empty()
+        self.sampling.greedy() && self.logprobs.is_none() && self.think.is_none()
     }
 
     /// Writes the fields follower ranks decode with.
     pub fn encode(&self, w: &mut Writer) {
+        let think = self.think.map_or_else(Vec::new, |t| {
+            vec![t.open, t.close, t.budget, u32::from(t.inside)]
+        });
         w.u32(self.max_tokens as u32)
             .u32s(&self.tokens)
             .u32s(&self.stop)
-            .u32s(&self.ban);
+            .u32s(&think);
         self.sampling.encode(w);
     }
 
     /// A request that `encode` wrote.
     pub fn decode(r: &mut Reader) -> Option<Self> {
+        let (max_tokens, tokens, stop) = (r.u32()? as usize, r.u32s()?, r.u32s()?);
+        let think = match r.u32s()?[..] {
+            [] => None,
+            [open, close, budget, inside] => Some(ThinkLimit {
+                open,
+                close,
+                budget,
+                inside: inside != 0,
+            }),
+            _ => return None,
+        };
         Some(Self {
-            max_tokens: r.u32()? as usize,
-            tokens: r.u32s()?,
-            stop: r.u32s()?,
-            ban: r.u32s()?,
+            max_tokens,
+            tokens,
+            stop,
+            think,
             sampling: sample::Sampling::decode(r)?,
             ..Self::default()
         })
@@ -503,7 +517,7 @@ pub trait Hooks {
         sampler: &mut Sampler,
         top_n: Option<usize>,
     ) -> Result<(u32, Option<TokenLogprob>, TapsBuf), Error> {
-        if top_n.is_none() && !sampler.bans() {
+        if top_n.is_none() && !sampler.bound() {
             let (id, taps) = self.prefill_pick(rows, sampler)?;
             return Ok((id, None, taps));
         }

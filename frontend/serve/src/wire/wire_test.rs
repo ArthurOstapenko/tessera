@@ -1,9 +1,9 @@
-use crate::mocks::{MockGenerator, MockTokens, call, inkling, json, loaded, loaded_with};
+use crate::mocks::{MockGenerator, call, json, loaded, loaded_with};
 use crate::wire::{ResponseFormat, parse_args};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::Arc;
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::{Format, Tokens};
+use tessera_tasks::api::Format;
 
 #[test]
 fn formats_parse() {
@@ -306,38 +306,4 @@ fn logprobs_wire_checks() {
         let body = json!({"messages": [{"role": "user", "content": "hi"}], "logprobs": flag, "top_logprobs": 3});
         assert_eq!(json(&slot, "/v1/chat/completions", Some(body)).0, want);
     }
-}
-
-#[test]
-fn thinking_off_prefills() {
-    let generator = Arc::new(MockGenerator {
-        pieces: vec!["Yes.<|end_message|>".into()],
-        ..MockGenerator::default()
-    });
-    let slot = inkling(&generator, "none");
-    let heard = |path: &str, body: Value| {
-        let got = call(&slot, path, Some(body)).1;
-        (MockTokens.decode(&generator.prompt.lock().unwrap()), got)
-    };
-    let ban = || generator.asked.lock().unwrap().take().unwrap().ban;
-    let said = json!([{"role": "user", "content": "hi"}]);
-    let brief = json!({"max_tokens": 4, "messages": said});
-    let routes = [
-        ("/v1/chat/completions", json!({"messages": said})),
-        ("/v1/responses", json!({"input": "hi"})),
-        ("/v1/messages", brief),
-    ];
-    let text = "0 hi<|message_model|><|content_text|>";
-    for (path, body) in routes {
-        let (prompt, got) = heard(path, body);
-        assert!(prompt.ends_with(text), "{prompt}");
-        let clean = got.contains("\"Yes.\"") && !got.contains("end_message");
-        assert!(clean && ban().is_empty(), "{got}");
-    }
-    let ping = json!([{"type": "function", "function": {"name": "ping"}}]);
-    let tools = json!({"messages": said, "tools": ping});
-    let (prompt, _) = heard("/v1/chat/completions", tools);
-    assert!(prompt.ends_with("0 hi<|message_model|>") && ban() == ["<|content_thinking|>"]);
-    let low = json!({"messages": said, "tools": ping, "reasoning_effort": "low"});
-    assert!(heard("/v1/chat/completions", low).0.ends_with("0.2 hi") && ban().is_empty());
 }

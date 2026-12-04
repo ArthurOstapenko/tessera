@@ -51,7 +51,7 @@ pub use schedule::{Batch, Fair, Parked};
 pub(crate) use tessera_engine_hooks::Hooks;
 pub(crate) use tessera_engine_hooks::TokenLogprob;
 pub use tessera_engine_hooks::{
-    Error, Event, Place, Read, Reason, Request, Row, Sink, VisualPrompt, VisualSpan,
+    Error, Event, Place, Read, Reason, Request, Row, Sink, ThinkLimit, VisualPrompt, VisualSpan,
 };
 pub use tessera_speculate::{
     BatchDFlash, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,

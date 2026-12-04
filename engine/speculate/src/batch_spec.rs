@@ -355,6 +355,7 @@ impl ActiveSeq {
         lps: &[Option<TokenLogprob>],
         max_ctx: usize,
     ) -> Option<Reason> {
+        self.sampler.saw(tokens);
         commit_tokens(
             &self.request,
             &mut self.emitted,

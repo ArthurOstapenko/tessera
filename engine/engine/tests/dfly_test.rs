@@ -1,7 +1,9 @@
 //! End-to-end CPU greedy parity test for Hy4-flash + built-in DFly2.
 
 use tessera_engine::testing::{host_settings, loopback_links, two_place};
-use tessera_engine::{BatchDfly, Engine, Event, Graph, Recipe, Request, Settings, Weight};
+use tessera_engine::{
+    BatchDfly, Engine, Event, Graph, Recipe, Request, Settings, ThinkLimit, Weight,
+};
 use tessera_interp::Tensor;
 use tessera_models::hy4::{self, PlainLatent, dfly};
 use tessera_speculate::{DflyDrafter, DflySpeculate, SpecLen};
@@ -270,11 +272,11 @@ fn dfly_self_ring_parity() {
     check_dfly_ring_parity(hy4::Config::hy4_small_sparse(), 8, 20);
 }
 
-fn ask(tokens: &[u32], max_tokens: usize, ban: &[u32]) -> Request {
+fn ask(tokens: &[u32], max_tokens: usize, think: Option<ThinkLimit>) -> Request {
     Request {
         tokens: tokens.to_vec(),
         max_tokens,
-        ban: ban.to_vec(),
+        think,
         ..Request::default()
     }
 }
@@ -330,10 +332,16 @@ fn dfly_batch_matches_single() {
     let mut base = Engine::open(plain_g, 32, &Recipe::default(), &settings).unwrap();
     base.load(&target_w).unwrap();
     let (p0, p1) = (vec![1, 3, 5, 7, 9, 11], vec![2, 4, 6, 8]);
-    let [want0, want1] = [&p0, &p1].map(|p| gen_tokens(&mut base, ask(p, 8, &[])));
-    let ban = &want0[..2];
-    let banned = gen_tokens(&mut base, ask(&p0, 8, ban));
-    assert!(banned.iter().all(|t| !ban.contains(t)), "{banned:?}");
+    let [want0, want1] = [&p0, &p1].map(|p| gen_tokens(&mut base, ask(p, 8, None)));
+    // A zero budget bans the first greedy id.
+    let think = Some(ThinkLimit {
+        open: want0[0],
+        close: want0[1],
+        budget: 0,
+        inside: false,
+    });
+    let limited = gen_tokens(&mut base, ask(&p0, 8, think));
+    assert!(!limited.contains(&want0[0]), "{limited:?}");
 
     let mut target = Engine::open(tapped_g, 32, &recipe, &settings).unwrap();
     target.load(&target_w).unwrap();
@@ -343,10 +351,10 @@ fn dfly_batch_matches_single() {
         .unwrap()
         .with_spec_len(SpecLen::fixed(dcfg.draft_k as usize))
         .with_prefill_chunk(4);
-    let got = collect_dfly_pair(&mut batch, [ask(&p0, 8, &[]), ask(&p1, 8, &[])]);
+    let got = collect_dfly_pair(&mut batch, [ask(&p0, 8, None), ask(&p1, 8, None)]);
     assert_eq!(got, [want0.clone(), want1.clone()]);
-    let got = collect_dfly_pair(&mut batch, [ask(&p0, 8, ban), ask(&p1, 8, &[])]);
-    assert_eq!(got, [banned, want1]);
+    let got = collect_dfly_pair(&mut batch, [ask(&p0, 8, think), ask(&p1, 8, None)]);
+    assert_eq!(got, [limited, want1]);
 }
 
 #[test]
@@ -361,7 +369,7 @@ fn dfly_batch_tp_matches() {
     let (p0, p1) = (vec![1, 3, 5, 7, 9, 11], vec![2, 4, 6, 8]);
     let mut base = Engine::open(plain_g, 32, &Recipe::default(), &settings).unwrap();
     base.load(&target_w).unwrap();
-    let [want0, want1] = [&p0, &p1].map(|p| gen_tokens(&mut base, ask(p, 6, &[])));
+    let [want0, want1] = [&p0, &p1].map(|p| gen_tokens(&mut base, ask(p, 6, None)));
     let k = dcfg.draft_k as usize;
     let [got0, got1] = with_tp_dfly(
         tapped_g,
@@ -382,7 +390,7 @@ fn dfly_batch_tp_matches() {
                 .unwrap()
                 .with_spec_len(SpecLen::fixed(k))
                 .with_prefill_chunk(4);
-            collect_dfly_pair(&mut batch, [ask(&p0, 6, &[]), ask(&p1, 6, &[])])
+            collect_dfly_pair(&mut batch, [ask(&p0, 6, None), ask(&p1, 6, None)])
         },
     );
     assert_eq!(got0, want0);

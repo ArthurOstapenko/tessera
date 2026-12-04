@@ -252,6 +252,8 @@ impl Generator for Queued {
         )? {
             guides.push(guide);
         }
+        let response = self.generate.response.as_ref();
+        let think = scopes::think_limit(response, &self.generate.tokenizer, &params)?;
         let request = Request {
             tokens: prompt,
             max_tokens: params.max_tokens,
@@ -260,7 +262,7 @@ impl Generator for Queued {
             guide: Stacked::of(guides),
             sampling: params.sampling,
             logprobs: params.logprobs,
-            ban: banned(&self.generate.tokenizer, &params.ban)?,
+            think,
             visual,
             ..Request::default()
         };
@@ -420,14 +422,4 @@ impl Score for Queued {
         }
         Err("the prompt and reads do not fit the context".into())
     }
-}
-
-/// The id of each token in `ban`.
-fn banned(tokenizer: &Hf, ban: &[String]) -> Result<Vec<u32>, Error> {
-    let mut ids = Vec::with_capacity(ban.len());
-    for token in ban {
-        let id = tokenizer.id(token);
-        ids.push(id.ok_or_else(|| format!("the tokenizer has no {token:?} token"))?);
-    }
-    Ok(ids)
 }

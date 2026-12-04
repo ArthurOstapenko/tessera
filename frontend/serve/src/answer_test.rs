@@ -1,7 +1,8 @@
-use crate::mocks::{MockGenerator, call, events, json, loaded, loaded_with};
+use crate::mocks::{MockGenerator, MockTokens, call, events, inkling, json, loaded, loaded_with};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tessera_chat::ResponseParser;
+use tessera_tasks::api::Tokens;
 
 #[test]
 fn completion_whole() {
@@ -720,4 +721,60 @@ fn chat_logprobs_content() {
     let (s_status, sse) = call(&slot, "/v1/chat/completions", Some(stream_req));
     assert_eq!(s_status, 200);
     assert!(sse.contains("top_logprobs"));
+}
+
+/// Thinking off ends the prompt by tools, and budgets resolve.
+#[test]
+fn thinking_off_prefills() {
+    let generator = Arc::new(MockGenerator {
+        pieces: vec!["Yes.<|end_message|>".into()],
+        ..MockGenerator::default()
+    });
+    let slots = [None, Some(32)].map(|flag| inkling(&generator, "none", flag));
+    let heard = |at: usize, path: &str, body: Value| {
+        let got = call(&slots[at], path, Some(body)).1;
+        let asked = generator.asked.lock().unwrap().take().unwrap();
+        let prompt = MockTokens.decode(&generator.prompt.lock().unwrap());
+        (prompt, got, asked.thinking_budget)
+    };
+    let said = json!([{"role": "user", "content": "hi"}]);
+    let ping = json!([{"type": "function", "function": {"name": "ping"}}]);
+    let (chat, text) = (
+        "/v1/chat/completions",
+        "0 hi<|message_model|><|content_text|>",
+    );
+    let routes = [
+        (chat, json!({"messages": said}), ping.clone()),
+        (
+            "/v1/responses",
+            json!({"input": "hi"}),
+            json!([{"type": "function", "name": "ping"}]),
+        ),
+        (
+            "/v1/messages",
+            json!({"max_tokens": 4, "messages": said}),
+            json!([{"name": "ping"}]),
+        ),
+    ];
+    for (path, mut body, tools) in routes {
+        let (prompt, got, budget) = heard(0, path, body.clone());
+        let clean = got.contains("\"Yes.\"") && !got.contains("end_message");
+        assert!(
+            prompt.ends_with(text) && clean && budget.is_none(),
+            "{prompt} {got}"
+        );
+        body["tools"] = tools;
+        let (prompt, _, budget) = heard(0, path, body.clone());
+        assert!(prompt.ends_with("0 hi") && budget == Some(96), "{prompt}");
+        assert_eq!(heard(1, path, body.clone()).2, Some(32));
+        body["thinking_budget"] = json!(0);
+        assert_eq!(heard(1, path, body).2, Some(0));
+    }
+    let low = json!({"messages": said, "tools": ping, "reasoning_effort": "low"});
+    let (prompt, _, budget) = heard(0, chat, low);
+    assert!(prompt.ends_with("0.2 hi") && budget.is_none());
+    for bad in [json!(-1), json!(1.5), json!("8")] {
+        let body = json!({"messages": said, "thinking_budget": bad});
+        assert_eq!(call(&slots[0], chat, Some(body)).0, 400);
+    }
 }

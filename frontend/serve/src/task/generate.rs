@@ -15,7 +15,8 @@ use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore};
 use tessera_engine::{Recipe, Settings, Steps};
-use tessera_tasks::api::{Score, Tune};
+use tessera_tasks::api::{Params, Score, Tune};
+use tessera_tasks::scopes::think_limit;
 use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
 use tessera_tokenize::hf::Hf;
 
@@ -527,15 +528,27 @@ pub(super) fn check_lowering(
 }
 
 /// The chat template and reply parser `config` declares.
-pub(super) fn chat(config: Option<&ChatConfig>, effort: Option<&str>) -> Result<Chat, String> {
+pub(super) fn chat(
+    config: Option<&ChatConfig>,
+    o: &Options,
+    tokenizer: &Hf,
+) -> Result<Chat, String> {
     let chat = match config {
         Some(c) => Chat::from_config(&c.dir, &c.text).map_err(|e| e.to_string())?,
         None => Chat::default(),
     };
-    if let Some(effort) = effort {
+    if let Some(effort) = o.default_effort.as_deref() {
         let bad = format!("--default-reasoning-effort {effort}");
         chat.check_effort(effort)
             .map_err(|e| format!("{bad}: {e}"))?;
+    }
+    if let Some(budget) = o.default_thinking_budget {
+        let params = Params {
+            thinking_budget: Some(budget),
+            ..Params::default()
+        };
+        think_limit(chat.response.as_ref(), tokenizer, &params)
+            .map_err(|e| format!("--default-thinking-budget {budget}: {e}"))?;
     }
     Ok(chat)
 }
@@ -836,7 +849,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         load.ready();
         return follow(&mut source, engine);
     }
-    let chat = chat(loaded.chat.as_ref(), o.default_effort.as_deref())?;
+    let chat = chat(loaded.chat.as_ref(), o, &loaded.tokenizer)?;
     let (vision, audio) = open_towers(o, loaded.vision, loaded.audio, &settings)?;
     let generate = Generate {
         steer: Steer::Guided(guides(load, &engine, &loaded.tokenizer, &loaded.stop)?),

@@ -207,7 +207,7 @@ pub(super) fn front(
         Some(mode) => Steer::Unguided(mode),
         None => Steer::Guided(guides(load, engine, &target.tokenizer, &target.stop)?),
     };
-    let chat = chat(target.chat.as_ref(), load.options.default_effort.as_deref())?;
+    let chat = chat(target.chat.as_ref(), load.options, &target.tokenizer)?;
     let (vision, audio) = open_towers(load.options, target.vision, target.audio, settings)?;
     Ok(Generate {
         tokenizer: target.tokenizer,

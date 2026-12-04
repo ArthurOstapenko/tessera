@@ -125,8 +125,8 @@ pub(crate) fn reorder_images(
     Ok(out)
 }
 
-/// A prompt, its images, and the tokens to ban.
-type Rendered = (String, Vec<Vec<u8>>, Vec<String>);
+/// A prompt, its images, and its thinking budget.
+type Rendered = (String, Vec<Vec<u8>>, Option<u32>);
 
 /// The messages as one prompt, by the model's template.
 fn render(
@@ -134,6 +134,7 @@ fn render(
     m: Messages,
     allow_tools: bool,
     choice: &ToolChoice,
+    asked: Option<u32>,
 ) -> Result<Rendered, Refusal> {
     let chat = model
         .chat
@@ -169,18 +170,39 @@ fn render(
         .map_err(|e| bad(e.to_string(), "messages"))?;
     let images = reorder_images(images, &order).map_err(|e| bad(e, "messages"))?;
     let off = think == Some(false) && *choice == ToolChoice::Auto;
-    let ban = skip_thinking(model, off, !tools.is_empty(), &mut prompt);
-    Ok((prompt, images, ban))
+    let budget = skip_thinking(model, (off, !tools.is_empty()), &mut prompt, asked);
+    Ok((prompt, images, budget))
 }
 
-/// Skips thinking when `off`: ends `p`, gives tokens to ban.
-pub(crate) fn skip_thinking(model: &Model, off: bool, tools: bool, p: &mut String) -> Vec<String> {
+/// Skips thinking when off. Gives the thinking budget.
+pub(crate) fn skip_thinking(
+    model: &Model,
+    (off, tools): (bool, bool),
+    p: &mut String,
+    asked: Option<u32>,
+) -> Option<u32> {
     let parser = model.chat.as_ref().and_then(|c| c.response());
-    let Some((end, ban)) = parser.and_then(|r| r.thinking_off(tools)).filter(|_| off) else {
-        return Vec::new();
+    let skip = parser.and_then(|r| r.thinking_off(tools)).filter(|_| off);
+    if let Some((end, _)) = skip {
+        p.push_str(end);
+    }
+    let format = skip.and_then(|(_, budget)| budget);
+    asked.or(model.default_thinking_budget).or(format)
+}
+
+/// A `thinking_budget`: a whole number of tokens from 0.
+pub(crate) fn thinking_budget<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<u32>, D::Error> {
+    let Some(v) = Option::<Value>::deserialize(d)?.filter(|v| !v.is_null()) else {
+        return Ok(None);
     };
-    p.push_str(end);
-    ban.to_vec()
+    match v.as_u64().map(u32::try_from) {
+        Some(Ok(n)) => Ok(Some(n)),
+        _ => Err(serde::de::Error::custom(format!(
+            "thinking_budget must be a whole number of tokens from 0, not {v}"
+        ))),
+    }
 }
 
 /// A JSON answer, or the refusal.
@@ -317,7 +339,9 @@ fn tokenize(slot: &Slot, body: &[u8]) -> Response {
     reply(slot, |m| {
         let text = match wire::parse(m, body)? {
             Tokenize::Prompt { prompt, .. } => prompt,
-            Tokenize::Chat { messages, .. } => render(m, messages, true, &ToolChoice::Auto)?.0,
+            Tokenize::Chat { messages, .. } => {
+                render(m, messages, true, &ToolChoice::Auto, None)?.0
+            }
         };
         let tokens = m
             .tokens

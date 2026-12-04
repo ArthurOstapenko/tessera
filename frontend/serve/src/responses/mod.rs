@@ -7,7 +7,7 @@ mod stream;
 use crate::answer::{ask, budget, force_prefix, sampling};
 use crate::http::{Body, Request, Response};
 use crate::wire::{self, Bag, Bagged, Refusal, bad, next_id, paths, refuse};
-use crate::{Model, Slot, with_model};
+use crate::{Model, Slot, thinking_budget, with_model};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -158,6 +158,8 @@ struct Create {
     parallel_tool_calls: Option<bool>,
     #[serde(default)]
     max_output_tokens: Option<usize>,
+    #[serde(default, deserialize_with = "thinking_budget")]
+    thinking_budget: Option<u32>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -721,7 +723,8 @@ fn start(
         .render_options(&msgs, &options)
         .map_err(|e| bad(e.to_string(), "input"))?;
     let off = think == Some(false) && tool_choice == ToolChoice::Auto;
-    let ban = crate::skip_thinking(model, off, !active_tools.is_empty(), &mut rendered);
+    let off = (off, !active_tools.is_empty());
+    let thinking_budget = crate::skip_thinking(model, off, &mut rendered, req.thinking_budget);
     let mut thinking = parser
         .as_ref()
         .is_some_and(|p| p.starts_thinking(&rendered));
@@ -752,7 +755,7 @@ fn start(
         sampling,
         starts_thinking: thinking,
         tool_choice: guide_choice,
-        ban,
+        thinking_budget,
         ..Params::default()
     };
     let input_tokens = prompt.len();

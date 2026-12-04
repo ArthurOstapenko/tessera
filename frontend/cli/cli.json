@@ -98,6 +98,10 @@
           "takes": true
         },
         {
+          "flag": "--default-thinking-budget",
+          "takes": true
+        },
+        {
           "flag": "--task",
           "takes": true
         },

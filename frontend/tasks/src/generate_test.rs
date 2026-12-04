@@ -2,8 +2,10 @@ use crate::Error;
 use crate::api::{Finish, Format, Generator, Params, Refused, Step, ToolChoice};
 use crate::generate::{Generate, Queued, Steer};
 use crate::guided::Guides;
+use crate::scopes::think_limit;
 use std::sync::{Arc, Mutex, mpsc};
-use tessera_engine::{Event, Guide, Penalties, Prefix, Reason, Sampling};
+use tessera_chat::ResponseParser;
+use tessera_engine::{Event, Guide, Penalties, Prefix, Reason, Sampling, ThinkLimit};
 use tessera_tokenize::hf::Hf;
 
 struct Open;
@@ -54,23 +56,12 @@ fn speculative_engine_gate() {
             vec![0],
             Params {
                 logprobs: Some(2),
-                ban: vec!["a".into()],
                 ..Params::default()
             },
             Box::new(|_| true),
         )
         .unwrap();
     assert!(queue.try_recv().unwrap().0.guide.is_some());
-    assert_eq!(queue.try_recv().unwrap().0.ban, [0]);
-    let unknown = Params {
-        ban: vec!["<|content_thinking|>".into()],
-        ..Params::default()
-    };
-    assert!(
-        batched
-            .generate(vec![0], unknown, Box::new(|_| true))
-            .is_err()
-    );
     let cases = [
         (&batched, format, "response_format"),
         (
@@ -173,4 +164,33 @@ fn check_stop_token_identity() {
             },
         ]
     );
+}
+
+/// A thinking budget needs think markers of one token each.
+#[test]
+fn think_limit_markers() {
+    let vocab = r#"{"model":{"type":"WordLevel","unk_token":"a","vocab":{"a":0,"<think>":1,"</think>":2}},"pre_tokenizer":{"type":"WhitespaceSplit"}}"#;
+    let cfg =
+        r#"{"response_template":{"fields":{"thinking":{"open":"<think>","close":"</think>"}}}}"#;
+    let tok = Hf::from_json(vocab.as_bytes()).unwrap();
+    let p = ResponseParser::from_config(cfg).unwrap();
+    let params = Params {
+        thinking_budget: Some(0),
+        starts_thinking: true,
+        ..Params::default()
+    };
+    let limit = ThinkLimit {
+        open: 1,
+        close: 2,
+        budget: 0,
+        inside: true,
+    };
+    assert_eq!(think_limit(p.as_ref(), &tok, &params).unwrap(), Some(limit));
+    let free = think_limit(p.as_ref(), &tok, &Params::default());
+    assert_eq!(free.unwrap(), None);
+    let long = ResponseParser::from_config(&cfg.replace("</think>", "</think> a")).unwrap();
+    for parser in [None, long.as_ref()] {
+        let refused = think_limit(parser, &tok, &params).unwrap_err();
+        assert_eq!(refused.1, "thinking_budget");
+    }
 }

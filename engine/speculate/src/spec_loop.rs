@@ -225,6 +225,22 @@ struct LoopState {
     sim_emitted: usize,
     stopped: bool,
     hash: u32,
+    sampler: Sampler,
+}
+
+impl LoopState {
+    /// Takes `id`, and moves the thinking limit past it.
+    fn take(
+        &mut self,
+        request: &Request,
+        (id, lp): (u32, Option<TokenLogprob>),
+        lead: bool,
+        emit: &mut dyn FnMut(Event) -> bool,
+    ) -> Option<Reason> {
+        self.sampler.saw(&[id]);
+        let counts = (&mut self.stats.emitted, &mut self.stopped);
+        take_lp(request, &mut self.sim_emitted, counts, id, lp, lead, emit)
+    }
 }
 
 /// Appends rows for `tokens` at positions from `start`.
@@ -274,14 +290,14 @@ pub(crate) fn run_speculate<D, S>(
 ) -> Result<SpecStats, Error> {
     let ranked = target.rank().is_some();
     let lead = target.rank().is_none_or(|r| r == 0);
+    let mut request = spec_req.request;
     let mut st = LoopState {
         stats: SpecStats::default(),
         sim_emitted: 0,
         stopped: false,
         hash: FNV_SEED,
+        sampler: Sampler::of(&request),
     };
-    let mut request = spec_req.request;
-    let mut sampler = Sampler::of(&request);
     let sampling = !request.fast_greedy();
     let mut prompt = std::mem::take(&mut request.tokens);
     let mut guide = request.guide.take();
@@ -344,7 +360,9 @@ pub(crate) fn run_speculate<D, S>(
             let (allowed, edits) = guided
                 .as_ref()
                 .map_or((None, &[][..]), |g| (Some(&g.next.0), &g.next.1[..]));
-            let (id, lp) = sampler.draw_lp(&mut logits, allowed, edits, request.logprobs);
+            let (id, lp) = st
+                .sampler
+                .draw_lp(&mut logits, allowed, edits, request.logprobs);
             (id, lp, taps)
         } else {
             let (id, taps) = match &guided {
@@ -412,7 +430,7 @@ pub(crate) fn run_speculate<D, S>(
                         let last = [verify.len() as u32 - 1];
                         let (mut logits, _, _) =
                             target.logits_local(&verify, &last, false, false)?;
-                        let (id, lp) = sampler.draw_lp(
+                        let (id, lp) = st.sampler.draw_lp(
                             &mut logits,
                             Some(&g.next.0),
                             &g.next.1,
@@ -425,7 +443,7 @@ pub(crate) fn run_speculate<D, S>(
                         let all: Vec<u32> = (0..verify.len() as u32).collect();
                         let (mut logits, vocab, taps) =
                             target.logits_local(&verify, &all, drafted, drafted)?;
-                        let (acc, bonus, lps) = sampler.verify_lps(
+                        let (acc, bonus, lps) = st.sampler.verify_lps(
                             &block,
                             &mut logits,
                             vocab,
@@ -549,15 +567,7 @@ impl Guided {
         let queue = &mut self.queue;
         let out = settle(&mut *self.guide, |id| {
             let lp = request.logprobs.map(|n| TokenLogprob::forced(id, n));
-            let reason = take_lp(
-                request,
-                &mut st.sim_emitted,
-                (&mut st.stats.emitted, &mut st.stopped),
-                id,
-                lp,
-                lead,
-                emit,
-            );
+            let reason = st.take(request, (id, lp), lead, emit);
             if reason.is_none() {
                 queue.push(id);
             }
@@ -603,29 +613,13 @@ fn take_one(
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Option<Reason> {
     let Some(g) = guided else {
-        return take_lp(
-            request,
-            &mut st.sim_emitted,
-            (&mut st.stats.emitted, &mut st.stopped),
-            id,
-            lp,
-            lead,
-            emit,
-        );
+        return st.take(request, (id, lp), lead, emit);
     };
     if g.guide.accept(id).is_err() {
         return Some(Reason::Guide);
     }
-    take_lp(
-        request,
-        &mut st.sim_emitted,
-        (&mut st.stats.emitted, &mut st.stopped),
-        id,
-        lp,
-        lead,
-        emit,
-    )
-    .or_else(|| g.settle(request, st, lead, emit))
+    st.take(request, (id, lp), lead, emit)
+        .or_else(|| g.settle(request, st, lead, emit))
 }
 
 /// One transport shared by target and drafter in alternation.

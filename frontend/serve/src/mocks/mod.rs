@@ -60,6 +60,7 @@ pub(crate) fn on_chat(chat: Arc<dyn Chat>, generator: Arc<dyn Generator>) -> Mod
         tokens: Arc::new(MockTokens),
         chat: Some(chat),
         default_effort: None,
+        default_thinking_budget: None,
         generator: Some(generator),
         embed: None,
         image: None,
@@ -70,10 +71,11 @@ pub(crate) fn on_chat(chat: Arc<dyn Chat>, generator: Arc<dyn Generator>) -> Mod
     }
 }
 
-/// Inkling-2's layout, served with `--default-reasoning-effort`.
-pub(crate) fn inkling(generator: &Arc<MockGenerator>, effort: &str) -> Slot {
+/// Inkling-2's layout, served with default effort and thinking budget.
+pub(crate) fn inkling(generator: &Arc<MockGenerator>, effort: &str, budget: Option<u32>) -> Slot {
     let mut model = on_chat(Arc::new(TemplateChat::inkling2()), generator.clone());
     model.default_effort = Some(effort.into());
+    model.default_thinking_budget = budget;
     Arc::new(OnceLock::from(model))
 }
 
