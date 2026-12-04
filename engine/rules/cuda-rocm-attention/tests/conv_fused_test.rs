@@ -415,3 +415,165 @@ fn row1_large_scale_finite() {
         w_ref[0]
     );
 }
+
+fn build_tri_graph(wq: u64, wk: u64, wv: u64, rms: u64, bf16_w: bool) -> Graph {
+    let m = Model::new(vec![Dim::bounded(Seqs, 6), Dim::bounded(Rows, 16)]);
+    let rows_dim: DimExpr = Rows.into();
+    let port = |role, ty| Port { role, ty };
+    let ins = m.entry_many(
+        EntryKind::Step,
+        &[
+            port(
+                Role::Tokens,
+                TensorType::new(vec![rows_dim.clone(), wq.into()], DType::F32),
+            ),
+            port(
+                Role::Tokens,
+                TensorType::new(vec![rows_dim.clone(), wk.into()], DType::F32),
+            ),
+            port(
+                Role::Tokens,
+                TensorType::new(vec![rows_dim.clone(), wv.into()], DType::F32),
+            ),
+            port(
+                Role::Slots,
+                TensorType::new(vec![rows_dim.clone()], DType::U32),
+            ),
+            port(
+                Role::Positions,
+                TensorType::new(vec![rows_dim.clone()], DType::U32),
+            ),
+        ],
+    );
+    let mk_w = |name: &str, w: u64| {
+        let _ = bf16_w;
+        m.weight(
+            &[PathSeg::Field(name.into())],
+            TensorType::new(vec![w.into(), 4u64.into()], DType::F32),
+        )
+    };
+    let mk_k = |w: u64| {
+        m.kept(TensorType::new(
+            vec![Seqs.into(), 3u64.into(), w.into()],
+            DType::F32,
+        ))
+    };
+    let (cwq, cwk, cwv) = (mk_w("cq", wq), mk_w("ck", wk), mk_w("cv", wv));
+    let (kq, kk, kv) = (mk_k(wq), mk_k(wk), mk_k(wv));
+    let ids = [&ins[3], &ins[4]];
+    let q_m = ins[0].conv_rows_dynamic(&cwq, 1, &kq, ids).act(Act::Silu);
+    let k_m = ins[1].conv_rows_dynamic(&cwk, 1, &kk, ids).act(Act::Silu);
+    let v_m = ins[2].conv_rows_dynamic(&cwv, 1, &kv, ids).act(Act::Silu);
+    let q = q_m
+        .reshape(vec![rows_dim.clone(), (wq / rms).into(), rms.into()])
+        .rms(1e-6 / rms as f32);
+    let k = k_m
+        .reshape(vec![rows_dim.clone(), (wk / rms).into(), rms.into()])
+        .rms(1e-6 / rms as f32)
+        .scale((rms as f32).sqrt().recip());
+    let v = v_m.reshape(vec![rows_dim, (wv / rms).into(), rms.into()]);
+    let oq = q.add(&q);
+    let ok = k.add(&k);
+    let ov = v.add(&v);
+    m.finish([
+        (Role::Logits, &oq),
+        (Role::Logits, &ok),
+        (Role::Logits, &ov),
+    ])
+}
+
+#[test]
+fn row1_tri_selection() {
+    let mut plat = Platform::assumed(Limits::assumed());
+    plat.backend = "cuda".into();
+    plat.arch = "sm_120".into();
+    plat.units = 170;
+    plat.bandwidth = 1792e9;
+    for (bf16_w, want) in [(false, "cf_row1_tri_f32"), (true, "cf_row1_tri_bf16")] {
+        let g = build_tri_graph(2048, 2048, 4096, 128, bf16_w);
+        let mut dev = Device::default().on(plat.clone());
+        if bf16_w {
+            dev = dev.pinned(Pins::all(BF16_FORM));
+        }
+        let plan = lower(&g, 0, &[(Seqs, 2), (Rows, 1)], &dev).unwrap();
+        let entry = plan.steps.iter().find_map(|s| match s.kernel.source() {
+            Source::Fixed { entry, .. } if s.rule == "conv_silu_rms_cuda" => Some(entry),
+            _ => None,
+        });
+        assert_eq!(entry, Some(want), "bf16_w={bf16_w}");
+    }
+}
+
+#[test]
+fn row1_tri_parity() {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(s) = runs().into_iter().find(|r| r.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let mut rng = Noise(0xC047_3333);
+    for bf16_w in [false, true] {
+        let (wq, wk, wv, rms) = (512usize, 512usize, 1024usize, 128usize);
+        let g = build_tri_graph(wq as u64, wk as u64, wv as u64, rms as u64, bf16_w);
+        let mut dev = Device::guess(&s);
+        if bf16_w {
+            dev = dev.pinned(Pins::all(BF16_FORM));
+        }
+        let plan = lower(&g, 0, &[(Seqs, 2), (Rows, 1)], &dev).unwrap();
+        assert!(
+            plan.steps
+                .iter()
+                .any(|st| st.kernel.name().contains("conv_silu_tri_cuda")),
+            "expected conv_silu_tri_cuda"
+        );
+        let mut runner = open(plan, &s).unwrap();
+        let mut ref_w = Vec::new();
+        for (idx, w) in [wq, wk, wv].into_iter().enumerate() {
+            let vals: Vec<f32> = (0..w * 4).map(|_| rng.draw() * 0.5).collect();
+            if bf16_w {
+                let packed = BF16_FORM.pack(&vals);
+                ref_w.push(Tensor::f32(vec![w, 4], BF16_FORM.unpack_all(&packed)));
+                runner
+                    .load_weight(
+                        idx as u32,
+                        &tessera_lower::Weight::Packed(BF16_FORM, packed),
+                    )
+                    .unwrap();
+            } else {
+                let t = Tensor::f32(vec![w, 4], vals.clone());
+                ref_w.push(t);
+                let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                runner
+                    .load_weight(
+                        idx as u32,
+                        &tessera_lower::Weight::Packed(tessera_lower::form::F32_FORM, bytes),
+                    )
+                    .unwrap();
+            }
+        }
+        let mut store = Store::default();
+        for (slot, pos) in [(0u32, 0u32), (0, 1), (0, 2), (1, 0), (0, 3), (1, 1)] {
+            let mk_x = |w: usize, r: &mut Noise| {
+                Tensor::f32(vec![1, w], (0..w).map(|_| r.draw()).collect())
+            };
+            let inp = vec![
+                mk_x(wq, &mut rng),
+                mk_x(wk, &mut rng),
+                mk_x(wv, &mut rng),
+                Tensor::u32(vec![1], vec![slot]),
+                Tensor::u32(vec![1], vec![pos]),
+            ];
+            let want = run_kept(&g, &ref_w, &mut store, 0, &inp).unwrap();
+            let vs: Vec<_> = inp.iter().map(Tensor::view).collect();
+            let got = runner.run(&vs).unwrap();
+            for (oi, (gt, wt)) in got.iter().zip(want.iter()).enumerate() {
+                let diff = max_abs_diff(gt.floats().unwrap(), wt.floats().unwrap());
+                assert!(
+                    diff < 1e-4,
+                    "tri bf16_w={bf16_w} slot={slot} pos={pos} oi={oi}: diff={diff:e}"
+                );
+            }
+        }
+    }
+}

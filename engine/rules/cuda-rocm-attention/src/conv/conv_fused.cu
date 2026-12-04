@@ -76,11 +76,12 @@ template <bool W_BF16, bool POST_RMS>
 TESSERA_FN void row1_fused_impl(
     const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,
     const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,
-    float eps, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dilation, u32 rms_dim) {
+    float eps, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dilation, u32 rms_dim,
+    u32 cta_x) {
     if (rows == 0u) return;
     u32 s = slots[0];
     if (s >= seqs) return;
-    u32 c = (blockIdx.x * WARP_SZ + threadIdx.x) << 2u;
+    u32 c = (cta_x * WARP_SZ + threadIdx.x) << 2u;
     if (c >= width) return;
     u32 pos = positions[0];
     u32 hist = (taps - 1u) * dilation;
@@ -165,12 +166,64 @@ extern "C" __global__ __launch_bounds__(32, 8) void NAME(                       
     float eps, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dilation, u32 rms_dim) {  \
     row1_fused_impl<W_BF16, POST_RMS>(                                                             \
         x, w, slots, positions, state, out, keep, eps, scale, rows, seqs, width, taps, dilation,   \
-        rms_dim);                                                                                  \
+        rms_dim, blockIdx.x);                                                                      \
 }
 
 CF_ROW1_ENTRY(cf_row1_silu_f32, false, false)
 CF_ROW1_ENTRY(cf_row1_silu_bf16, true, false)
 CF_ROW1_ENTRY(cf_row1_rms_f32, false, true)
 CF_ROW1_ENTRY(cf_row1_rms_bf16, true, true)
+
+template <bool W_BF16>
+TESSERA_FN void row1_tri_impl(
+    const u32* __restrict__ slots, const u32* __restrict__ positions,
+    const float* __restrict__ x0, const u8* __restrict__ w0, float* st0,
+    const float* __restrict__ x1, const u8* __restrict__ w1, float* st1,
+    const float* __restrict__ x2, const u8* __restrict__ w2, float* st2,
+    float* __restrict__ out0, float* __restrict__ out1, float* __restrict__ out2,
+    float eps0, float sc0, float eps1, float sc1, float eps2, float sc2,
+    u32 rows, u32 seqs, u32 taps, u32 dilation,
+    u32 w_0, u32 w_1, u32 w_2, u32 r_0, u32 r_1, u32 r_2, u32 b0, u32 b1) {
+    u32 b = blockIdx.x;
+    const float* x;
+    const u8* w;
+    float* st;
+    float* out;
+    float eps, sc;
+    u32 wid, rms, lb;
+    if (b < b0) {
+        x = x0; w = w0; st = st0; out = out0; eps = eps0; sc = sc0; wid = w_0; rms = r_0; lb = b;
+    } else if (b < b0 + b1) {
+        x = x1; w = w1; st = st1; out = out1; eps = eps1; sc = sc1; wid = w_1; rms = r_1; lb = b - b0;
+    } else {
+        x = x2; w = w2; st = st2; out = out2; eps = eps2; sc = sc2; wid = w_2; rms = r_2; lb = b - b0 - b1;
+    }
+    if (rms > 0u) {
+        row1_fused_impl<W_BF16, true>(
+            x, w, slots, positions, st, out, st, eps, sc, rows, seqs, wid, taps, dilation, rms, lb);
+    } else {
+        row1_fused_impl<W_BF16, false>(
+            x, w, slots, positions, st, out, st, 0.0f, 1.0f, rows, seqs, wid, taps, dilation, 0u, lb);
+    }
+}
+
+#define CF_TRI_ENTRY(NAME, W_BF16)                                                                 \
+extern "C" __global__ __launch_bounds__(32, 8) void NAME(                                          \
+    const u32* __restrict__ slots, const u32* __restrict__ positions,                              \
+    const float* __restrict__ x0, const u8* __restrict__ w0, float* st0,                           \
+    const float* __restrict__ x1, const u8* __restrict__ w1, float* st1,                           \
+    const float* __restrict__ x2, const u8* __restrict__ w2, float* st2,                           \
+    float* __restrict__ out0, float* __restrict__ out1, float* __restrict__ out2,                  \
+    float eps0, float sc0, float eps1, float sc1, float eps2, float sc2,                           \
+    u32 rows, u32 seqs, u32 taps, u32 dilation,                                                    \
+    u32 w_0, u32 w_1, u32 w_2, u32 r_0, u32 r_1, u32 r_2, u32 b0, u32 b1) {                        \
+    row1_tri_impl<W_BF16>(                                                                         \
+        slots, positions, x0, w0, st0, x1, w1, st1, x2, w2, st2, out0, out1, out2,                 \
+        eps0, sc0, eps1, sc1, eps2, sc2, rows, seqs, taps, dilation,                               \
+        w_0, w_1, w_2, r_0, r_1, r_2, b0, b1);                                                     \
+}
+
+CF_TRI_ENTRY(cf_row1_tri_f32, false)
+CF_TRI_ENTRY(cf_row1_tri_bf16, true)
 
 #endif
