@@ -20,7 +20,7 @@ use tessera_engine::qwen4_exp::{
     Config, DenseMlp, KflyMeldConfig, KflyMeldMode, Moe, RotatedMoe, program, stepper,
 };
 use tessera_engine::qwen35::Mixing;
-use tessera_engine::{PleConfig, PleRowFormat, PleShard, PleTable};
+use tessera_engine::{PleConfig, PleRowFormat, PleShard, PleTable, form::BF16_FORM};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Read<T> = std::result::Result<T, CpError>;
@@ -90,7 +90,8 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
             stepper::<RotatedMoe>,
         ],
     };
-    streamed(offer, ask, is_step, cfg, |c| &mut c.stack, make, traces)
+    let (g, w, pins) = streamed(offer, ask, is_step, cfg, |c| &mut c.stack, make, traces)?;
+    Ok((g, w, pins.kept(BF16_FORM)))
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {
@@ -120,7 +121,7 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
         true => [stepper::<DenseMlp>, stepper::<DenseMlp>],
         false => [stepper::<Moe>, stepper::<RotatedMoe>],
     };
-    from_opened(cut, cfg, layers, make, steppers, open)
+    Ok(from_opened(cut, cfg, layers, make, steppers, open)?.map_pins(|p| p.kept(BF16_FORM)))
 }
 
 tessera_bundle_core::arch!(

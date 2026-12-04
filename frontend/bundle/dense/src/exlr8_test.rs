@@ -264,6 +264,7 @@ fn nvfp4_qwen4_loads() {
     write_nvfp4_qwen4(&dir);
     let b = tessera_bundle_core::load(&dir, 1, 8).unwrap();
     let pins = b.pins.clone().unwrap();
+    assert_eq!(pins.kept.name(), "bf16");
     let pin = |n: &str| pin_form(&b.graph, &pins, n).unwrap();
     assert_eq!(
         (
@@ -319,6 +320,8 @@ fn nvfp4_qwen4_tp2() {
     let part = tessera_bundle_core::parts::open_with(&dir, "model", &spec).unwrap();
     let (full, pins) = part.weights(&part.graph).unwrap();
     let g = &part.graph;
+    let header = part.pins.as_ref().unwrap();
+    assert_eq!((header.kept.name(), pins.kept.name()), ("bf16", "bf16"));
 
     let names = [
         "layers.0.linear.q",
