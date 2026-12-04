@@ -62,8 +62,8 @@ const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindl
                  compact Linux host memory or inspect it without making changes
   check-kernels [--arch <sm_XX>] [--max-spills <bytes>] [--file <path>] [--json]
                  compile planned or standalone CUDA kernels offline with NVRTC and ptxas
-  teleport [--from <dir>] [--root <dir>] <user@host | local>...
-                 copy this build to other machines over ssh
+  teleport [--from <dir>] [--root <dir>] [--host <user@host | local>] <user@host | local | command>...
+                 copy this build to other machines, or run a command on --host
   --version      print version, commit, target and GPU features
   --cli-json     print the commands, flags and words as JSON";
 
@@ -74,6 +74,9 @@ const HELP: &str = include_str!("../HELP.md");
 fn views(given: &[String]) -> bool {
     if given == ["--version"] || given == ["--cli-json"] {
         return false;
+    }
+    if given.first().map(String::as_str) == Some("teleport") {
+        return !teleport::runs_remote(&given[1..]);
     }
     let Ok((_, args)) = split(given) else {
         return false;
@@ -98,6 +101,9 @@ fn run(given: &[String]) -> Result<(), Stop> {
     if given == ["--cli-json"] {
         println!("{:#}", surface::json());
         return Ok(());
+    }
+    if given.first().map(String::as_str) == Some("teleport") {
+        return teleport::run(&given[1..]);
     }
     let (origin, args) = split(given)?;
     let Some((verb, rest)) = args.split_first() else {
@@ -151,6 +157,7 @@ fn finish(result: Result<(), Stop>) -> u8 {
             }
             1
         }
+        Err(Stop::Code(code)) => code,
     }
 }
 

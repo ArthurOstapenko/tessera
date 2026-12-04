@@ -429,6 +429,12 @@ fn kindling_host() -> bool {
     mount_point(Path::new(Attic::KINDLING_MOUNT))
 }
 
+/// The current user's home directory, if set.
+#[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::home_dir()
+}
+
 /// Default carveout lender settings, honoring lender environment overrides.
 #[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
 pub fn attic_default() -> Attic {

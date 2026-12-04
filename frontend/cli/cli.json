@@ -407,6 +407,10 @@
         {
           "flag": "--root",
           "takes": true
+        },
+        {
+          "flag": "--host",
+          "takes": true
         }
       ],
       "words": true,

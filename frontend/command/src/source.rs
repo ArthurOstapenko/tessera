@@ -16,6 +16,8 @@ pub enum Stop {
     /// The task list, after a message if given.
     Tasks(Option<String>),
     Failed(String),
+    /// A child process exited with this status code.
+    Code(u8),
 }
 
 impl std::fmt::Display for Stop {
@@ -23,6 +25,7 @@ impl std::fmt::Display for Stop {
         match self {
             Stop::Usage | Stop::Tasks(None) => f.write_str("bad usage"),
             Stop::Tasks(Some(text)) | Stop::Failed(text) => f.write_str(text),
+            Stop::Code(code) => write!(f, "exited with status {code}"),
         }
     }
 }
