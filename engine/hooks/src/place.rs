@@ -199,16 +199,21 @@ pub fn resolve_for(
             .clone()
             .pinned(device.pins.clone().activations(F32_FORM)));
     };
-    let (mut f32_sec, mut bf16_sec) = (0.0, 0.0);
+    let mut ratio = 1.0f64;
+    let mut compared = false;
     for sizes in probes {
         let f32_plan = lower(g, entry, sizes, &f32_dev)?;
         let Ok(bf16_plan) = lower(g, entry, sizes, &bf16_dev) else {
             return Ok(f32_dev);
         };
-        f32_sec += f32_dev.cost(&f32_plan).seconds;
-        bf16_sec += bf16_dev.cost(&bf16_plan).seconds;
+        let f32_s = f32_dev.cost(&f32_plan).seconds;
+        let bf16_s = bf16_dev.cost(&bf16_plan).seconds;
+        if f32_s > 0.0 {
+            ratio *= bf16_s / f32_s;
+            compared = true;
+        }
     }
-    match bf16_sec < f32_sec {
+    match compared && ratio < 1.0 {
         true => Ok(bf16_dev),
         false => Ok(f32_dev),
     }
@@ -224,11 +229,20 @@ pub fn resolve_engine(
     if !device.pins.is_native() {
         return Ok(device.clone());
     }
-    let max_rows = g
-        .dims
-        .iter()
-        .find(|d| d.name == DimName::Rows)
-        .map_or(1, |d| d.size.max());
+    let dim_max = |name| {
+        g.dims
+            .iter()
+            .find(|d| d.name == name)
+            .map_or(0, |d| d.size.max())
+    };
+    let max_rows = dim_max(DimName::Rows).max(1);
+    let experts = dim_max(DimName::Experts);
+    let top_k = dim_max(DimName::TopK);
+    let moe_scale = if experts > 0 && top_k > 0 {
+        experts.div_ceil(top_k)
+    } else {
+        1
+    };
     let cap_ctx = decode
         .iter()
         .find(|(d, _)| *d == DimName::Context)
@@ -238,7 +252,12 @@ pub fn resolve_engine(
         .bf16_tile()
         .or_else(|| device.platform.tile())
         .map_or(16, |t| t[0] as u64);
-    let prefill_rows = (tile_m * 4).min(max_rows).min(cap_ctx);
+    // Scale probe rows so MoE experts hit MMA tiles.
+    let prefill_rows = (tile_m * 4)
+        .saturating_mul(moe_scale)
+        .min(tessera_engine_settings::FAST_MAX_ROWS as u64)
+        .min(max_rows)
+        .min(cap_ctx);
     let cur_rows = decode
         .iter()
         .find(|(d, _)| *d == DimName::Rows)

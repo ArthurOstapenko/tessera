@@ -2,7 +2,7 @@
 
 use tessera_engine::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_engine::{Compute, DimName, Dtype, Pins, Recipe, Settings, Site, keep_bf16_kept};
-use tessera_engine_hooks::{resolve_activations, resolve_for};
+use tessera_engine_hooks::{resolve_activations, resolve_engine, resolve_for};
 use tessera_lower::{Device, Platform};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
@@ -110,4 +110,34 @@ fn native_activations_cost() {
         resolve_for(&gb10, &g, 0, &probes).unwrap().compute,
         Compute::Exact
     );
+
+    // Sparse MoE with :operand=bf16 resolves bf16 via scaled prefill.
+    let mut mla_cfg = tessera_models::mla::Config::deepseek_v3(1, 4096);
+    mla_cfg.stack.layers = 2;
+    mla_cfg.dense_layers = 1;
+    let mla_g = tessera_models::mla::stepper::<tessera_models::mla::Moe>(&mla_cfg);
+    let mut op_bf16 = Recipe {
+        pins: Pins::all(BF16_FORM)
+            .pin("*norm*", F32_FORM)
+            .kept(BF16_FORM)
+            .native_activations(),
+        dtype: vec![Dtype::parse(":operand=bf16").unwrap()],
+        kept: tessera_engine::Engine::paged_layout(),
+        ..Default::default()
+    };
+    op_bf16.settle();
+    let moe_dev = Device::stored(
+        Platform::preset("cuda", "sm_121").unwrap(),
+        &Settings::default(),
+    )
+    .unwrap()
+    .with(&op_bf16);
+    let moe_decode = [
+        (DimName::Seqs, 1),
+        (DimName::Rows, 1),
+        (DimName::Context, 2048),
+    ];
+    let moe_res = resolve_engine(&moe_dev, &mla_g, 0, &moe_decode).unwrap();
+    assert_eq!(moe_res.pins.activations.name(), "bf16");
+    assert_eq!(moe_res.compute, Compute::Bf16);
 }
