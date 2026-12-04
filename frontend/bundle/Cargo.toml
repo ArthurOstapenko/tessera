@@ -12,7 +12,6 @@ tessera-checkpoint = { workspace = true }
 tessera-tokenize = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-rmp-serde = "1"
 scattered-collect = "0.22"
 
 [dev-dependencies]

@@ -21,7 +21,6 @@ pub mod qwen35;
 pub(crate) mod qwen3_asr;
 pub(crate) mod qwen3_vl;
 pub mod qwen4_exp;
-pub mod tagger;
 pub mod vae;
 
 use crate::Overrides;

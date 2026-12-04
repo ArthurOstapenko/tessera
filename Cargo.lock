@@ -2139,7 +2139,6 @@ dependencies = [
 name = "tessera-bundle"
 version = "0.1.0"
 dependencies = [
- "rmp-serde",
  "scattered-collect",
  "serde",
  "serde_json",
@@ -3215,7 +3214,9 @@ name = "tessera-tasks"
 version = "0.1.0"
 dependencies = [
  "image",
+ "rmp-serde",
  "scattered-collect",
+ "serde",
  "serde_json",
  "symphonia",
  "tessera-bundle",

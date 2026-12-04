@@ -19,7 +19,7 @@ use tessera_tokenize::spacy::{Spacy, Word};
 use thinc::{Array, Node};
 
 /// Tokens past this need a longer graph.
-pub const MAX_CONTEXT: u64 = 4096;
+pub(crate) const MAX_CONTEXT: u64 = 4096;
 
 /// Precomputed divider for fast `u32` remainders.
 #[derive(Clone, Copy)]

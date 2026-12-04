@@ -3,12 +3,13 @@
 
 //! spaCy's part-of-speech tagger over a loaded model.
 
+mod pipeline;
 #[cfg(test)]
 mod tag_test;
 
 use crate::Error;
+use pipeline::{MAX_CONTEXT, Pipeline};
 use std::path::Path;
-use tessera_bundle::family::tagger::{MAX_CONTEXT, Pipeline};
 use tessera_engine::tagger::{PAD, input};
 use tessera_engine::{Model, Recipe, Settings, Tensor};
 use tessera_tokenize::spacy::Word;
