@@ -1,7 +1,6 @@
 //! A Qwen3.5 Hugging Face directory: its text model and weights.
 
 use crate::arch::{Arch, Ask, Built, Spot, arch, parse_keys};
-use crate::family::qwen3_vl::{image_token_id_from, pixel_bounds};
 use crate::names::{Rule, repo};
 use crate::parts::{Cut, Part, from_offer};
 use crate::{DecoderVision, LoadedVision, Overrides, Stream, Weights, numbered, pins};
@@ -133,28 +132,18 @@ fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>> {
 
 /// Describes the Qwen3.5 vision tower when present for `ask`.
 pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
-    let (min_pixels, max_pixels) = pixel_bounds(ask.dir, (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS));
     let Some(vcfg) = parse_keys(ask.json, |k| VisionConfig::read(k, 1))? else {
         return Ok(None);
     };
-    let Some((vision_path, _)) = vision_offer(ask.dir, ask.manifest, ask.overrides)? else {
-        return Ok(None);
+    let tower = crate::family::Tower {
+        kind: "qwen35",
+        sidecars: &VISION_SIDECARS,
+        sentinel: VISION_PATCH,
+        pixels: (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS),
+        image_token: DEFAULT_IMAGE_TOKEN,
     };
     let factor = (vcfg.patch_size * vcfg.merge_size) as usize;
-    let max_merged = (max_pixels / (factor * factor).max(1)).max(1);
-    let image_token = image_token_id_from(ask.json, DEFAULT_IMAGE_TOKEN);
-    Ok(Some(DecoderVision {
-        kind: "qwen35",
-        dir: ask.dir.to_path_buf(),
-        vision_path,
-        manifest: ask.manifest.map(str::to_string),
-        json: ask.json.to_string(),
-        pos_grid: vcfg.pos_grid() as usize,
-        min_pixels,
-        max_pixels,
-        image_token,
-        max_merged,
-    }))
+    crate::family::vision_desc(ask, &tower, factor, vcfg.pos_grid() as usize)
 }
 
 crate::vision!("qwen35", load_vision);

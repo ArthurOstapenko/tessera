@@ -91,3 +91,38 @@ pub(crate) fn pull_vision(
     };
     Ok((loaded, offer))
 }
+
+/// Where a decoder's vision tower lives and its prompt defaults.
+pub(crate) struct Tower<'a> {
+    pub kind: &'static str,
+    pub sidecars: &'a [&'a str],
+    pub sentinel: &'a str,
+    pub pixels: (usize, usize),
+    pub image_token: u32,
+}
+
+/// Describes a vision tower with `factor`-pixel merged blocks, if present.
+pub(crate) fn vision_desc(
+    ask: &crate::arch::Ask,
+    t: &Tower,
+    factor: usize,
+    pos_grid: usize,
+) -> Result<Option<crate::DecoderVision>, Box<dyn Error + Send + Sync>> {
+    let (min_pixels, max_pixels) = qwen3_vl::pixel_bounds(ask.dir, t.pixels);
+    let found = vision_offer(ask.dir, ask.manifest, ask.overrides, t.sidecars, t.sentinel)?;
+    let Some((vision_path, _)) = found else {
+        return Ok(None);
+    };
+    Ok(Some(crate::DecoderVision {
+        kind: t.kind,
+        dir: ask.dir.to_path_buf(),
+        vision_path,
+        manifest: ask.manifest.map(str::to_string),
+        json: ask.json.to_string(),
+        pos_grid,
+        min_pixels,
+        max_pixels,
+        image_token: qwen3_vl::image_token_id_from(ask.json, t.image_token),
+        max_merged: (max_pixels / (factor * factor).max(1)).max(1),
+    }))
+}
