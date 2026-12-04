@@ -192,6 +192,11 @@ static __device__ __forceinline__ void calib_cp_async16(void* dst, const void* s
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(src) : "memory");
 }
 
+static __device__ __forceinline__ void calib_cp_async16_partial(void* dst, const void* src, u32 n) {
+    u32 addr = static_cast<u32>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" :: "r"(addr), "l"(src), "r"(n) : "memory");
+}
+
 static __device__ __forceinline__ void calib_cp_commit() {
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
@@ -443,16 +448,19 @@ constexpr u32 CALIB_GEMM_STRIDE = CALIB_BK + 8u;
 template <u32 BM>
 struct alignas(16) gemm_smem {
     u16 a[2][BM][CALIB_GEMM_STRIDE];
+#if defined(PBF16_W_MXFP8)
+    u16 b[CALIB_TILE][CALIB_GEMM_STRIDE];
+    u32 w_raw[CALIB_TILE][12];
+#else
     u16 b[2][CALIB_TILE][CALIB_GEMM_STRIDE];
+#endif
     u32 rows[BM];
 };
 
 template <bool X_F32, u32 BM>
 static __device__ __forceinline__ void pbf16_load_x(
-    const void* x_ptr, const u32 src_rows[BM], u32 k0, u32 k,
-    u16 dst[BM][CALIB_GEMM_STRIDE]) {
-    u32 r_base = threadIdx.x >> 2;
-    u32 k_sub = (threadIdx.x & 3u) << 3;
+    const void* x_ptr, const u32 src_rows[BM], u32 k0, u32 k, u16 dst[BM][CALIB_GEMM_STRIDE]) {
+    u32 r_base = threadIdx.x >> 2, k_sub = (threadIdx.x & 3u) << 3;
 #pragma unroll
     for (u32 p = 0u; p < (BM >> 6); p++) {
         u32 lr = r_base + (p << 6);
@@ -470,33 +478,50 @@ static __device__ __forceinline__ u32 pbf16_mx8_pair(u32 q, float sc) {
     return calib_bf16x2(v.x * sc, v.y * sc);
 }
 
-static __device__ __forceinline__ void pbf16_mx8_row8(const u8* blk, u32 k_sub, u16* dst) {
-    float sc = pbf16_e8m0(blk[0]);
-    const u8* qp = blk + 1u + k_sub;
-    u32 q0 = u32(qp[0]) | (u32(qp[1]) << 8u) | (u32(qp[2]) << 16u) | (u32(qp[3]) << 24u);
-    u32 q1 = u32(qp[4]) | (u32(qp[5]) << 8u) | (u32(qp[6]) << 16u) | (u32(qp[7]) << 24u);
+static __device__ __forceinline__ void pbf16_load_w_async(
+    const u8* w0, const u8* w1, u32 k0, u32 k, bool fused, u32 dst[CALIB_TILE][12]) {
+    u64 rb = u64(k >> 5) * 33ull, bo = u64(k0 >> 5) * 33ull;
+    bool last_k = (k0 + CALIB_BK) >= k;
+#pragma unroll 1
+    for (u32 idx = threadIdx.x; idx < 384u; idx += PBF16_THREADS) {
+        u32 wr = idx / 3u, wc = idx - wr * 3u;
+        const u8* bp = ((fused && wr >= 64u) ? (w1 + u64(wr - 64u) * rb) : (w0 + u64(wr) * rb)) + bo;
+        u32 rem = static_cast<u32>(reinterpret_cast<u64>(bp) & 15ull);
+        const u8* src = (bp - rem) + (wc << 4);
+        void* sm_dst = &dst[wr][wc << 2];
+        if (last_k && wc == 2u) calib_cp_async16_partial(sm_dst, src, rem + 1u);
+        else calib_cp_async16(sm_dst, src);
+    }
+}
+
+static __device__ __forceinline__ void pbf16_mx8_sm_row8(const u32* sm, u32 rem, u32 k_sub, u16* dst) {
+    float sc = pbf16_e8m0(reinterpret_cast<const u8*>(sm)[rem]);
+    u32 qo = rem + 1u + k_sub, idx = qo >> 2, sh = (qo & 3u) << 3;
+    u32 a = sm[idx], b = sm[idx + 1u], q0 = a, q1 = b;
+    if (sh != 0u) {
+        u32 c = sm[idx + 2u];
+        q0 = __funnelshift_r(a, b, sh);
+        q1 = __funnelshift_r(b, c, sh);
+    }
     *reinterpret_cast<uint4*>(dst) = make_uint4(
         pbf16_mx8_pair(q0, sc), pbf16_mx8_pair(q0 >> 16u, sc),
         pbf16_mx8_pair(q1, sc), pbf16_mx8_pair(q1 >> 16u, sc));
 }
 
-static __device__ __forceinline__ void pbf16_load_w(
+static __device__ __forceinline__ void pbf16_dequant_w_smem(
     const u8* w0, const u8* w1, u32 k0, u32 k, bool fused,
-    u16 dst[CALIB_TILE][CALIB_GEMM_STRIDE]) {
-    u32 r_base = threadIdx.x >> 2;
-    u32 k_sub = (threadIdx.x & 3u) << 3;
-    u64 row_bytes = u64(k >> 5) * 33ull;
-    u64 blk_off = u64(k0 >> 5) * 33ull;
-    pbf16_mx8_row8(w0 + u64(r_base) * row_bytes + blk_off, k_sub, &dst[r_base][k_sub]);
-    const u8* p1 = fused ? (w1 + u64(r_base) * row_bytes) : (w0 + u64(r_base + 64u) * row_bytes);
-    pbf16_mx8_row8(p1 + blk_off, k_sub, &dst[r_base + 64u][k_sub]);
+    const u32 src[CALIB_TILE][12], u16 dst[CALIB_TILE][CALIB_GEMM_STRIDE]) {
+    u32 r0 = threadIdx.x >> 2, ks = (threadIdx.x & 3u) << 3;
+    u64 rb = u64(k >> 5) * 33ull, bo = u64(k0 >> 5) * 33ull;
+    const u8* p0 = w0 + u64(r0) * rb + bo;
+    pbf16_mx8_sm_row8(src[r0], static_cast<u32>(reinterpret_cast<u64>(p0) & 15ull), ks, &dst[r0][ks]);
+    const u8* p1 = (fused ? (w1 + u64(r0) * rb) : (w0 + u64(r0 + 64u) * rb)) + bo;
+    pbf16_mx8_sm_row8(src[r0 + 64u], static_cast<u32>(reinterpret_cast<u64>(p1) & 15ull), ks, &dst[r0 + 64u][ks]);
 }
 #else
 static __device__ __forceinline__ void pbf16_load_w(
-    const u16* w0, const u16* w1, u32 k0, u32 k, bool fused,
-    u16 dst[CALIB_TILE][CALIB_GEMM_STRIDE]) {
-    u32 r_base = threadIdx.x >> 2;
-    u32 k_sub = (threadIdx.x & 3u) << 3;
+    const u16* w0, const u16* w1, u32 k0, u32 k, bool fused, u16 dst[CALIB_TILE][CALIB_GEMM_STRIDE]) {
+    u32 r_base = threadIdx.x >> 2, k_sub = (threadIdx.x & 3u) << 3;
     calib_cp_async16(&dst[r_base][k_sub], w0 + u64(r_base) * k + k0 + k_sub);
     const u16* p1 = fused ? (w1 + u64(r_base) * k) : (w0 + u64(r_base + 64u) * k);
     calib_cp_async16(&dst[r_base + 64u][k_sub], p1 + k0 + k_sub);
@@ -504,13 +529,9 @@ static __device__ __forceinline__ void pbf16_load_w(
 #endif
 
 template <bool OUT_F32>
-static __device__ __forceinline__ void pbf16_store2(
-    void* out_ptr, u64 off, float v0, float v1) {
-    if constexpr (OUT_F32) {
-        *reinterpret_cast<float2*>(static_cast<float*>(out_ptr) + off) = make_float2(v0, v1);
-    } else {
-        *reinterpret_cast<u32*>(static_cast<u16*>(out_ptr) + off) = calib_bf16x2(v0, v1);
-    }
+static __device__ __forceinline__ void pbf16_store2(void* out_ptr, u64 off, float v0, float v1) {
+    if constexpr (OUT_F32) *reinterpret_cast<float2*>(static_cast<float*>(out_ptr) + off) = make_float2(v0, v1);
+    else *reinterpret_cast<u32*>(static_cast<u16*>(out_ptr) + off) = calib_bf16x2(v0, v1);
 }
 
 template <bool X_F32, bool OUT_F32, bool FUSED, u32 BM>
@@ -521,20 +542,13 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     constexpr u32 MI = BM >> 6;
     u32 total_m = tile_meta[0];
     if (blockIdx.y >= total_m) return;
-    u32 n_tiles = gridDim.x;
-    u32 linear = blockIdx.y * n_tiles + blockIdx.x;
-    u32 gm = PBF16_GM;
-    u32 mg = linear / (gm * n_tiles);
-    u32 rem = linear - mg * (gm * n_tiles);
+    u32 n_tiles = gridDim.x, linear = blockIdx.y * n_tiles + blockIdx.x, gm = PBF16_GM;
+    u32 mg = linear / (gm * n_tiles), rem = linear - mg * (gm * n_tiles);
     u32 gm_size = total_m - mg * gm;
     if (gm_size > gm) gm_size = gm;
-    u32 n_tile = rem / gm_size;
-    u32 m_tile = mg * gm + (rem - n_tile * gm_size);
-    u32 e = tile_meta[1u + 2u * m_tile];
-    u32 m0 = tile_meta[2u + 2u * m_tile];
-    u32 start = offsets[e];
-    u32 n_tok = offsets[e + 1u] - start;
-    u32 n0 = FUSED ? (n_tile << 6) : (n_tile << 7);
+    u32 n_tile = rem / gm_size, m_tile = mg * gm + (rem - n_tile * gm_size);
+    u32 e = tile_meta[1u + 2u * m_tile], m0 = tile_meta[2u + 2u * m_tile];
+    u32 start = offsets[e], n_tok = offsets[e + 1u] - start, n0 = FUSED ? (n_tile << 6) : (n_tile << 7);
 #if defined(PBF16_W_MXFP8)
     u64 w_shift = (u64(e) * stride + w_off + n0) * (u64(k >> 5) * 33ull);
     const u8* wb0 = reinterpret_cast<const u8*>(w0) + w_shift;
@@ -544,12 +558,10 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     const u16* wb0 = w0 + w_shift;
     const u16* wb1 = FUSED ? (w1 + w_shift) : nullptr;
 #endif
-    u32 shift = (repeat > 0u && (repeat & (repeat - 1u)) == 0u) ? static_cast<u32>(__ffs(repeat) - 1)
-                                                                : 32u;
+    u32 shift = (repeat > 0u && (repeat & (repeat - 1u)) == 0u) ? static_cast<u32>(__ffs(repeat) - 1) : 32u;
 
     if (threadIdx.x < BM) {
-        u32 t = m0 + threadIdx.x;
-        u32 r = 0xFFFFFFFFu;
+        u32 t = m0 + threadIdx.x, r = 0xFFFFFFFFu;
         if (t < n_tok) {
             u32 p = perm[start + t];
             r = shift < 32u ? (p >> shift) : (p / repeat);
@@ -560,37 +572,40 @@ static __device__ __forceinline__ void pbf16_grouped_body(
 
     float acc[MI][8][4];
 #pragma unroll
-    for (u32 mi = 0u; mi < MI; mi++) {
+    for (u32 mi = 0u; mi < MI; mi++)
 #pragma unroll
-        for (u32 ni = 0u; ni < 8u; ni++) {
+        for (u32 ni = 0u; ni < 8u; ni++)
             acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
-        }
-    }
 
-    u32 warp = threadIdx.x >> 5;
-    u32 lane = threadIdx.x & 31u;
-    u32 wm = warp >> 1;
-    u32 wn = warp & 1u;
-    u32 g = lane >> 2;
-    u32 t4 = lane & 3u;
-    u32 a_ld_r = lane & 15u;
-    u32 a_ld_c = (lane >> 4) << 3;
-    u32 b_ld_r = ((lane >> 4) << 3) + (lane & 7u);
-    u32 b_ld_c = ((lane >> 3) & 1u) << 3;
+    u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, wm = warp >> 1, wn = warp & 1u;
+    u32 a_ld_r = lane & 15u, a_ld_c = (lane >> 4) << 3;
+    u32 b_ld_r = ((lane >> 4) << 3) + (lane & 7u), b_ld_c = ((lane >> 3) & 1u) << 3;
 
     u32 stage = 0u;
     pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, 0u, k, sm.a[0]);
+#if defined(PBF16_W_MXFP8)
+    pbf16_load_w_async(wb0, wb1, 0u, k, FUSED, sm.w_raw);
+#else
     pbf16_load_w(wb0, wb1, 0u, k, FUSED, sm.b[0]);
+#endif
     calib_cp_commit();
     calib_cp_wait<0>();
     prim::block_sync();
+#if defined(PBF16_W_MXFP8)
+    pbf16_dequant_w_smem(wb0, wb1, 0u, k, FUSED, sm.w_raw, sm.b);
+    prim::block_sync();
+#endif
 
     for (u32 k0 = 0u; k0 < k; k0 += CALIB_BK) {
         u32 next_stage = stage ^ 1u;
         bool has_next = (k0 + CALIB_BK < k);
         if (has_next) {
             pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, k0 + CALIB_BK, k, sm.a[next_stage]);
+#if defined(PBF16_W_MXFP8)
+            pbf16_load_w_async(wb0, wb1, k0 + CALIB_BK, k, FUSED, sm.w_raw);
+#else
             pbf16_load_w(wb0, wb1, k0 + CALIB_BK, k, FUSED, sm.b[next_stage]);
+#endif
             calib_cp_commit();
         }
 #pragma unroll
@@ -607,15 +622,15 @@ static __device__ __forceinline__ void pbf16_grouped_body(
                 u32 c0 = FUSED ? (((ni >> 2) << 6) + (wn << 5) + ((ni & 3u) << 3))
                                : ((wn << 6) + (ni << 3));
                 u32 bf[4];
+#if defined(PBF16_W_MXFP8)
+                calib_ldm_x4(bf, &sm.b[c0 + b_ld_r][kb + b_ld_c]);
+#else
                 calib_ldm_x4(bf, &sm.b[stage][c0 + b_ld_r][kb + b_ld_c]);
-                u32 b0[2] = {bf[0], bf[1]};
-                u32 b1[2] = {bf[2], bf[3]};
+#endif
+                u32 b0[2] = {bf[0], bf[1]}, b1[2] = {bf[2], bf[3]};
 #pragma unroll
                 for (u32 mi = 0u; mi < MI; mi++) {
                     calib_mma(acc[mi][ni], a_frag[mi], b0);
-                }
-#pragma unroll
-                for (u32 mi = 0u; mi < MI; mi++) {
                     calib_mma(acc[mi][ni + 1u], a_frag[mi], b1);
                 }
             }
@@ -623,45 +638,33 @@ static __device__ __forceinline__ void pbf16_grouped_body(
         if (has_next) {
             calib_cp_wait<0>();
             prim::block_sync();
+#if defined(PBF16_W_MXFP8)
+            pbf16_dequant_w_smem(wb0, wb1, k0 + CALIB_BK, k, FUSED, sm.w_raw, sm.b);
+            prim::block_sync();
+#endif
         }
         stage = next_stage;
     }
 
+    u32 g = lane >> 2, t4 = lane & 3u;
 #pragma unroll
     for (u32 mi = 0u; mi < MI; mi++) {
-        u32 t_r0 = m0 + ((wm * MI + mi) << 4) + g;
-        u32 t_r1 = t_r0 + 8u;
-        bool ok0 = t_r0 < n_tok;
-        bool ok1 = t_r1 < n_tok;
-        u32 pick0 = ok0 ? perm[start + t_r0] : 0u;
-        u32 pick1 = ok1 ? perm[start + t_r1] : 0u;
+        u32 t_r0 = m0 + ((wm * MI + mi) << 4) + g, t_r1 = t_r0 + 8u;
+        bool ok0 = t_r0 < n_tok, ok1 = t_r1 < n_tok;
+        u32 pick0 = ok0 ? perm[start + t_r0] : 0u, pick1 = ok1 ? perm[start + t_r1] : 0u;
         if constexpr (FUSED) {
 #pragma unroll
             for (u32 ni = 0u; ni < 4u; ni++) {
                 u32 col = n0 + (wn << 5) + (ni << 3) + (t4 << 1);
-                if (ok0) {
-                    float v0 = calib_silu(acc[mi][ni][0]) * acc[mi][ni + 4u][0];
-                    float v1 = calib_silu(acc[mi][ni][1]) * acc[mi][ni + 4u][1];
-                    pbf16_store2<OUT_F32>(out_ptr, u64(pick0) * n + col, v0, v1);
-                }
-                if (ok1) {
-                    float v2 = calib_silu(acc[mi][ni][2]) * acc[mi][ni + 4u][2];
-                    float v3 = calib_silu(acc[mi][ni][3]) * acc[mi][ni + 4u][3];
-                    pbf16_store2<OUT_F32>(out_ptr, u64(pick1) * n + col, v2, v3);
-                }
+                if (ok0) pbf16_store2<OUT_F32>(out_ptr, u64(pick0) * n + col, calib_silu(acc[mi][ni][0]) * acc[mi][ni + 4u][0], calib_silu(acc[mi][ni][1]) * acc[mi][ni + 4u][1]);
+                if (ok1) pbf16_store2<OUT_F32>(out_ptr, u64(pick1) * n + col, calib_silu(acc[mi][ni][2]) * acc[mi][ni + 4u][2], calib_silu(acc[mi][ni][3]) * acc[mi][ni + 4u][3]);
             }
         } else {
 #pragma unroll
             for (u32 ni = 0u; ni < 8u; ni++) {
                 u32 col = n0 + (wn << 6) + (ni << 3) + (t4 << 1);
-                if (ok0) {
-                    pbf16_store2<OUT_F32>(out_ptr, u64(pick0) * n + col, acc[mi][ni][0],
-                                          acc[mi][ni][1]);
-                }
-                if (ok1) {
-                    pbf16_store2<OUT_F32>(out_ptr, u64(pick1) * n + col, acc[mi][ni][2],
-                                          acc[mi][ni][3]);
-                }
+                if (ok0) pbf16_store2<OUT_F32>(out_ptr, u64(pick0) * n + col, acc[mi][ni][0], acc[mi][ni][1]);
+                if (ok1) pbf16_store2<OUT_F32>(out_ptr, u64(pick1) * n + col, acc[mi][ni][2], acc[mi][ni][3]);
             }
         }
     }
@@ -669,11 +672,17 @@ static __device__ __forceinline__ void pbf16_grouped_body(
 
 #define PBF16_GEMM_DEF(NAME, XF, OF, BM)                                                           \
     extern "C" __global__ __launch_bounds__(PBF16_THREADS, PBF16_MIN_BLOCKS) void NAME(            \
-        const void* x, const u16* w, const u32* offsets, const u32* perm, const u32* tile_meta,    \
-        void* out, u32 n, u32 k, u32 stride, u32 w_off, u32 repeat) {                              \
+        const void* x, const u16* w, const u32* o, const u32* p, const u32* tm, void* out, u32 n,  \
+        u32 k, u32 s, u32 wo, u32 r) {                                                             \
         __shared__ gemm_smem<BM> sm;                                                               \
-        pbf16_grouped_body<XF, OF, false, BM>(x, w, nullptr, offsets, perm, tile_meta, out, n, k,  \
-                                              stride, w_off, repeat, sm);                          \
+        pbf16_grouped_body<XF, OF, false, BM>(x, w, nullptr, o, p, tm, out, n, k, s, wo, r, sm);   \
+    }
+#define PBF16_GU_DEF(NAME, XF, OF, BM)                                                             \
+    extern "C" __global__ __launch_bounds__(PBF16_THREADS, PBF16_MIN_BLOCKS) void NAME(            \
+        const void* x, const u16* wg, const u16* wu, const u32* o, const u32* p, const u32* tm,    \
+        void* out, u32 n, u32 k, u32 s, u32 r) {                                                   \
+        __shared__ gemm_smem<BM> sm;                                                               \
+        pbf16_grouped_body<XF, OF, true, BM>(x, wg, wu, o, p, tm, out, n, k, s, 0u, r, sm);        \
     }
 
 PBF16_GEMM_DEF(pbf16_gemm_bf16_bf16, false, false, CALIB_TILE)
@@ -684,16 +693,6 @@ PBF16_GEMM_DEF(pbf16_gemm_bm64_bf16_bf16, false, false, 64u)
 PBF16_GEMM_DEF(pbf16_gemm_bm64_bf16_f32, false, true, 64u)
 PBF16_GEMM_DEF(pbf16_gemm_bm64_f32_bf16, true, false, 64u)
 PBF16_GEMM_DEF(pbf16_gemm_bm64_f32_f32, true, true, 64u)
-
-#define PBF16_GU_DEF(NAME, XF, OF, BM)                                                             \
-    extern "C" __global__ __launch_bounds__(PBF16_THREADS, PBF16_MIN_BLOCKS) void NAME(            \
-        const void* x, const u16* wg, const u16* wu, const u32* offsets, const u32* perm,          \
-        const u32* tile_meta, void* out, u32 n, u32 k, u32 stride, u32 repeat) {                   \
-        __shared__ gemm_smem<BM> sm;                                                               \
-        pbf16_grouped_body<XF, OF, true, BM>(x, wg, wu, offsets, perm, tile_meta, out, n, k,       \
-                                             stride, 0u, repeat, sm);                              \
-    }
-
 PBF16_GU_DEF(pbf16_gu_bf16_bf16, false, false, CALIB_TILE)
 PBF16_GU_DEF(pbf16_gu_bf16_f32, false, true, CALIB_TILE)
 PBF16_GU_DEF(pbf16_gu_f32_bf16, true, false, CALIB_TILE)

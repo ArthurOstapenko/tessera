@@ -25,19 +25,18 @@ fn calib_cuda_entries() {
         "calib_sort_scatter(",
         "calib_syrk_bf16(",
         "calib_syrk_f32(",
-        "pbf16_gemm_bf16_bf16",
-        "pbf16_gemm_bf16_f32",
-        "pbf16_gemm_bm64_bf16_bf16",
-        "pbf16_gemm_bm64_bf16_f32",
-        "pbf16_gu_bf16_bf16",
-        "pbf16_gu_bf16_f32",
-        "pbf16_gu_bm64_bf16_bf16",
-        "pbf16_gu_bm64_bf16_f32",
     ] {
         assert!(src.contains(entry), "missing {entry}");
     }
-    assert_eq!(triu_tiles(6144), 1176);
-    assert_eq!(triu_tiles(2048), 136);
+    for p in ["pbf16_gemm", "pbf16_gemm_bm64", "pbf16_gu", "pbf16_gu_bm64"] {
+        for o in ["bf16", "f32"] {
+            assert!(
+                src.contains(&format!("{p}_bf16_{o}")),
+                "missing {p}_bf16_{o}"
+            );
+        }
+    }
+    assert_eq!((triu_tiles(6144), triu_tiles(2048)), (1176, 136));
 }
 
 #[test]
@@ -128,10 +127,8 @@ fn moe_graph(fused: bool) -> Graph {
         });
         push(g, Op::Weight(idx), vec![], w_ty.clone())
     };
-    let (x_ty, ids_ty) = (
-        TensorType::new([Rows, Hidden], DType::F32),
-        TensorType::new([Rows, TopK], DType::U32),
-    );
+    let x_ty = TensorType::new([Rows, Hidden], DType::F32);
+    let ids_ty = TensorType::new([Rows, TopK], DType::U32);
     let pick_ty = TensorType::new([Rows, TopK, Ffn, Hidden], DType::F32);
     let out_ty = TensorType::new([Rows, TopK, Ffn], DType::F32);
     let x_in = push(
@@ -201,6 +198,7 @@ fn moe_graph(fused: bool) -> Graph {
 
 #[test]
 fn picked_bf16_selection() {
+    let mxfp8 = tessera_lower::form::named("mxfp8").unwrap();
     for (fused, act_form, out_form, want_entry) in [
         (false, BF16_FORM, BF16_FORM, "pbf16_gemm_bf16_bf16"),
         (true, BF16_FORM, BF16_FORM, "pbf16_gu_bf16_bf16"),
@@ -210,7 +208,7 @@ fn picked_bf16_selection() {
         (true, F32_FORM, BF16_FORM, "pbf16_gu_f32_bf16"),
     ] {
         let g = moe_graph(fused);
-        for w_form in [BF16_FORM, tessera_lower::form::named("mxfp8").unwrap()] {
+        for (w_form, want_smem) in [(BF16_FORM, 41_472), (mxfp8, 37_376)] {
             let pins = Pins::all(w_form).activations(act_form).outputs(out_form);
             let tree = tree_with(&g, 16, pins);
             let drafts =
@@ -219,6 +217,7 @@ fn picked_bf16_selection() {
             let (src, entry) = fixed_source(&drafts[3]);
             assert_eq!(entry, want_entry);
             assert_eq!(src.contains("PBF16_W_MXFP8 1"), w_form.name() == "mxfp8");
+            assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);
         }
     }
 }
@@ -283,27 +282,24 @@ fn picked_bf16_knobs() {
 
     // Density BM threshold and explicit BM with scoped qualifiers.
     for (g, spec, want_entry, want_smem) in [
-        (&plain, None, "pbf16_gemm_bf16_bf16", 41_472),
+        (&plain, "", "pbf16_gemm_bf16_bf16", 41_472),
         (
             &plain,
-            Some("picked_bf16:bm128_rows_per_expert=1,rows=16..16,chip=sm_120"),
+            "bm128_rows_per_expert=1,rows=16..16,chip=sm_120",
             "pbf16_gemm_bm64_bf16_bf16",
             30_976,
         ),
         (
             &fused,
-            Some("picked_bf16:bm=64,chip=sm_120"),
+            "bm=64,chip=sm_120",
             "pbf16_gu_bm64_bf16_bf16",
             30_976,
         ),
-        (
-            &fused,
-            Some("picked_bf16:bm=64,chip=sm_90"),
-            "pbf16_gu_bf16_bf16",
-            41_472,
-        ),
+        (&fused, "bm=64,chip=sm_90", "pbf16_gu_bf16_bf16", 41_472),
     ] {
-        let tree = build_tree(g, 16, "sm_120", spec.as_slice());
+        let full = (!spec.is_empty()).then(|| format!("picked_bf16:{spec}"));
+        let specs: Vec<&str> = full.as_deref().into_iter().collect();
+        let tree = build_tree(g, 16, "sm_120", &specs);
         let drafts = propose_picked_bf16(&tree, tree.outputs[0].0).expect("matches");
         assert_eq!(fixed_source(&drafts[3]).1, want_entry);
         assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);

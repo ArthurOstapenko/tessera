@@ -127,8 +127,13 @@ const BK: usize = 32;
 const GEMM_STRIDE: usize = BK + 8;
 
 /// Static shared bytes for `gemm_smem<BM>`.
-const fn gemm_smem(tile_m: usize) -> usize {
-    2 * (tile_m + TILE) * GEMM_STRIDE * 2 + tile_m * 4
+const fn gemm_smem(tile_m: usize, w_mxfp8: bool) -> usize {
+    let b = if w_mxfp8 {
+        TILE * (GEMM_STRIDE * 2 + 48)
+    } else {
+        2 * TILE * GEMM_STRIDE * 2
+    };
+    2 * tile_m * GEMM_STRIDE * 2 + b + tile_m * 4
 }
 
 tessera_lower::knob_table! {
@@ -415,7 +420,7 @@ fn gemm_entry(x_f32: bool, out_f32: bool, fused: bool, tile_m: usize) -> &'stati
     work = self.rows * self.n * self.k * if self.fused { 2 } else { 1 },
     accepts = gemm_accepts,
     emits = gemm_emits,
-    needs = bf16_needs(gemm_smem(self.tile_m), THREADS),
+    needs = bf16_needs(gemm_smem(self.tile_m, self.w_mxfp8), THREADS),
     order = Order::PerConfig,
     source = gemm_source(self),
     launches = gemm_launches,
