@@ -1,5 +1,10 @@
-use super::{KERNEL, SELF_COPY, WIRE, pipe_align, send_fit, sum_chunk, wire_elems};
+use super::{
+    KERNEL, PIPE_GATHER_BYTES, SELF_COPY, SINGLE_CTA_BYTES, SINGLE_LANE_BYTES, TWO_SHOT_BYTES,
+    Tune, WIRE, pipe_align, send_fit, sum_chunk, use_pipe_gather, use_single_cta, use_single_lane,
+    wire_elems,
+};
 use tessera_engine_comm::ArxLink;
+use tessera_lower::{Knobs, knob_faults};
 use tessera_mem::DType;
 
 #[test]
@@ -104,4 +109,95 @@ fn rs_offset_bounds() {
         rounds,
         u64::from(len).div_ceil(u64::from(max_part)) as usize
     );
+}
+
+#[test]
+fn arx_threshold_knobs() {
+    assert!(knob_faults().is_empty(), "{:?}", knob_faults());
+    let def_knobs = Knobs::default();
+    let def = Tune::of(&def_knobs);
+    assert_eq!(def.two_shot_bytes(), TWO_SHOT_BYTES);
+    assert_eq!(def.single_lane_bytes(), SINGLE_LANE_BYTES);
+    assert_eq!(def.single_cta_bytes(), SINGLE_CTA_BYTES);
+    assert_eq!(def.pipe_gather_bytes(), PIPE_GATHER_BYTES);
+
+    // Default dispatch behavior around exact boundaries.
+    assert!(use_single_lane(
+        true,
+        SINGLE_LANE_BYTES,
+        def.single_lane_bytes()
+    ));
+    assert!(!use_single_lane(
+        true,
+        SINGLE_LANE_BYTES + 1,
+        def.single_lane_bytes()
+    ));
+    assert!(!use_single_lane(false, 1024, def.single_lane_bytes()));
+    assert!(use_single_cta(SINGLE_CTA_BYTES, def.single_cta_bytes()));
+    assert!(!use_single_cta(
+        SINGLE_CTA_BYTES + 1,
+        def.single_cta_bytes()
+    ));
+    // 512 Ki elems of bf16 == 1 MiB == PIPE_GATHER_BYTES.
+    assert!(!use_pipe_gather(
+        DType::Bf16,
+        PIPE_GATHER_BYTES / 2,
+        def.pipe_gather_bytes()
+    ));
+    assert!(use_pipe_gather(
+        DType::Bf16,
+        PIPE_GATHER_BYTES / 2 + 1,
+        def.pipe_gather_bytes()
+    ));
+
+    // Overridden thresholds flip the dispatch decisions.
+    let mut ov_knobs = Knobs::default();
+    ov_knobs.parse("arx_sum:single_lane_bytes=65536").unwrap();
+    ov_knobs.parse("arx_sum:single_cta_bytes=32768").unwrap();
+    ov_knobs.parse("arx_sum:pipe_gather_bytes=262144").unwrap();
+    let ov = Tune::of(&ov_knobs);
+    assert_eq!(ov.single_lane_bytes(), 65536);
+    assert_eq!(ov.single_cta_bytes(), 32768);
+    assert_eq!(ov.pipe_gather_bytes(), 262144);
+    assert!(!use_single_lane(
+        true,
+        SINGLE_LANE_BYTES,
+        ov.single_lane_bytes()
+    ));
+    assert!(use_single_lane(true, 65536, ov.single_lane_bytes()));
+    assert!(use_single_cta(32768, ov.single_cta_bytes()));
+    assert!(!use_single_cta(32769, ov.single_cta_bytes()));
+    assert!(use_pipe_gather(
+        DType::Bf16,
+        PIPE_GATHER_BYTES / 2,
+        ov.pipe_gather_bytes()
+    ));
+    assert!(!use_pipe_gather(
+        DType::Bf16,
+        128 << 10,
+        ov.pipe_gather_bytes()
+    ));
+
+    // Zero disables single-lane/CTA and pipelines non-empty gathers.
+    let mut zero_knobs = Knobs::default();
+    zero_knobs.parse("arx_sum:single_lane_bytes=0").unwrap();
+    zero_knobs.parse("arx_sum:single_cta_bytes=0").unwrap();
+    zero_knobs.parse("arx_sum:pipe_gather_bytes=0").unwrap();
+    let zero = Tune::of(&zero_knobs);
+    assert!(!use_single_lane(true, 1, zero.single_lane_bytes()));
+    assert!(!use_single_cta(1, zero.single_cta_bytes()));
+    assert!(use_pipe_gather(DType::Bf16, 1, zero.pipe_gather_bytes()));
+
+    // Inline completion trailer must still fit inside `ArxLink::SLOT_BYTES`.
+    let high = 128usize << 20;
+    assert!(use_single_lane(true, ArxLink::SLOT_BYTES - 8, high));
+    assert!(!use_single_lane(true, ArxLink::SLOT_BYTES - 7, high));
+    assert!(!use_single_lane(true, ArxLink::SLOT_BYTES, high));
+
+    // Out-of-range values above 128 MiB are rejected.
+    let too_big = (128usize << 20) + 1;
+    for name in ["single_lane_bytes", "single_cta_bytes", "pipe_gather_bytes"] {
+        let mut bad = Knobs::default();
+        assert!(bad.parse(&format!("arx_sum:{name}={too_big}")).is_err());
+    }
 }

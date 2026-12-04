@@ -15,7 +15,11 @@ mod tune;
 
 use tune::{Bf16SkTune, Bf16Tune, Int4SkTune, Mxfp8SkTune, Mxfp8Tune, fit_splits};
 
+#[cfg(test)]
+pub(crate) use multi::propose_mm_multi_mx8;
 pub(crate) use mx8::propose_mm_mx8;
+#[cfg(test)]
+pub(crate) use mx8::propose_r64_mx8;
 use mx8::{MxIo, Mxfp8Reduce};
 use reduce::FastMmReduce;
 pub use reduce::mm_draft;
@@ -472,6 +476,7 @@ pub(super) struct MmSite {
     pub(super) min_blocks: Option<u32>,
     pub(super) prep_min_blocks: Option<u32>,
     pub(super) reduce_min_blocks: Option<u32>,
+    pub(super) evict: Option<u32>,
     pub(super) rms_eps: Option<f32>,
     pub(super) x_bf16: bool,
     pub(super) x_mx8: bool,
@@ -497,6 +502,7 @@ impl MmSite {
                 ks: self.ks,
                 mode: epi.mode,
                 min_blocks: self.reduce_min_blocks,
+                evict: self.evict,
                 y_io: MxIo::from_flags(epi.y_bf16, epi.y_mx8),
                 o_io: MxIo::from_flags(epi.o_bf16, epi.o_mx8),
             };
@@ -727,6 +733,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         min_blocks,
         prep_min_blocks: None,
         reduce_min_blocks,
+        evict: None,
         rms_eps,
         x_bf16,
         x_mx8,

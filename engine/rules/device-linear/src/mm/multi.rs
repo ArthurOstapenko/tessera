@@ -1,6 +1,6 @@
 //! Multi-output streaming MXFP8 matmul sharing one input activation.
 
-use super::mx8::{MX8_R64_SMEM, MxIo, Mxfp8Prep, mx8_defs, mxfp8_pre_len, r64_is_k512};
+use super::mx8::{MX8_R64_SMEM, MxIo, Mxfp8Prep, mx_target, mx8_defs, mxfp8_pre_len, r64_is_k512};
 use super::{linear_source_with, mx8_source_with};
 use crate::{io_defs, needs};
 use tessera_device::Backend;
@@ -36,6 +36,7 @@ use tessera_lower::{
         self.x_bf16,
         self.y_bf16,
         self.min_blocks,
+        self.evict,
     )),
     launches = multi_launches,
     unproven,
@@ -51,6 +52,7 @@ struct FastMmMulti {
     x_bf16: bool,
     y_bf16: bool,
     min_blocks: Option<u32>,
+    evict: Option<u32>,
     form: &'static dyn Stored,
 }
 
@@ -147,6 +149,7 @@ fn multi_source(k: &FastMmMulti) -> Source {
             k.entry(),
             mx8_defs(
                 k.min_blocks.map(|v| ("MM_MX8_R64_BLK", v)),
+                k.evict,
                 MxIo::F32,
                 MxIo::from_flags(k.y_bf16, false),
                 MxIo::F32,
@@ -436,6 +439,7 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         x_bf16: first.x_bf16,
         y_bf16,
         min_blocks,
+        evict: None,
         form: first.form,
     };
     Some(vec![finish_multi_draft(kernel, reads, &group, total_nb)])
@@ -479,12 +483,13 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
         base_ks
     };
     let (ns, reads) = pack_group(Read::Draft(0), &group);
+    let mx_tune = super::mx8::Mx8Tune::at(&tree.knobs, mx_target(tree, first.m));
+    let evict = mx_tune.evict().map(|v| v as u32);
     let prep = Mxfp8Prep {
         m: first.m,
         k: first.k,
-        min_blocks: super::mx8::Mx8Tune::of(&tree.knobs)
-            .prep_min_blocks()
-            .map(|v| v as u32),
+        min_blocks: mx_tune.prep_min_blocks().map(|v| v as u32),
+        evict,
         x_bf16: first.x_bf16,
     };
     let kernel = FastMmMulti {
@@ -498,6 +503,7 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
         x_bf16: first.x_bf16,
         y_bf16,
         min_blocks: None,
+        evict,
         form: first.form,
     };
     Some(vec![
@@ -506,7 +512,7 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     ])
 }
 
-pub(super) fn propose_mm_multi_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+pub(crate) fn propose_mm_multi_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     draft_multi_mx8(tree, at, false)
 }
 

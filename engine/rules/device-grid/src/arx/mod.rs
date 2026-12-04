@@ -39,6 +39,9 @@ tessera_lower::knob_table! {
     max_grid, knob 1..=256, dynamic;
     gather_max_grid, knob 1..=256, dynamic;
     two_shot_bytes = TWO_SHOT_BYTES, knob 0..=128 << 20;
+    single_lane_bytes = SINGLE_LANE_BYTES, knob 0..=128 << 20;
+    single_cta_bytes = SINGLE_CTA_BYTES, knob 0..=128 << 20;
+    pipe_gather_bytes = PIPE_GATHER_BYTES, knob 0..=128 << 20;
     min_blocks, knob 1..=16, unset;
 }
 
@@ -115,6 +118,25 @@ pub(super) fn sum_chunk(
     (step, use_two)
 }
 
+/// Whether one-shot mesh traffic uses the single-lane inline-tail path.
+pub(super) fn use_single_lane(mesh: bool, bytes: usize, single_lane_bytes: usize) -> bool {
+    let fits = bytes
+        .checked_next_multiple_of(8)
+        .and_then(|tail| tail.checked_add(8))
+        .is_some_and(|total| total <= ArxLink::SLOT_BYTES);
+    mesh && fits && bytes <= single_lane_bytes
+}
+
+/// Whether one-shot traffic fits in a single CTA.
+pub(super) fn use_single_cta(bytes: usize, single_cta_bytes: usize) -> bool {
+    bytes <= single_cta_bytes
+}
+
+/// Whether `gather_rows` switches to 8-piece pipelining for `elems` on `wire`.
+pub(super) fn use_pipe_gather(wire: DType, elems: usize, pipe_gather_bytes: usize) -> bool {
+    wire_bytes(wire, elems) > pipe_gather_bytes
+}
+
 /// GPU-side arx kernels paired with a host RDMA proxy link.
 pub struct Arx<D: Device> {
     ctx: D,
@@ -139,6 +161,9 @@ pub struct Arx<D: Device> {
     max_grid_cap: u32,
     gather_max_grid: u32,
     two_shot_bytes: usize,
+    single_lane_bytes: usize,
+    single_cta_bytes: usize,
+    pipe_gather_bytes: usize,
     timeout_ticks: u64,
     timed: bool,
     last: [u64; 2],
@@ -192,6 +217,9 @@ where
         let max_grid_cap = tune.max_grid(|| default_grid as usize) as u32;
         let gather_max_grid = tune.gather_max_grid(|| default_grid as usize) as u32;
         let two_shot_bytes = tune.two_shot_bytes();
+        let single_lane_bytes = tune.single_lane_bytes();
+        let single_cta_bytes = tune.single_cta_bytes();
+        let pipe_gather_bytes = tune.pipe_gather_bytes();
         let wired = |base: &str| -> Result<[<D as Device>::Kernel; 3], Error> {
             let k = |w: &str| ctx.compile(&text, &format!("tessera_arx_{base}_{w}"));
             Ok([k("bf16")?, k("f32")?, k("fp8")?])
@@ -239,6 +267,9 @@ where
             max_grid_cap,
             gather_max_grid,
             two_shot_bytes,
+            single_lane_bytes,
+            single_cta_bytes,
+            pipe_gather_bytes,
             timeout_ticks,
             timed: false,
             last: [0; 2],
@@ -285,14 +316,14 @@ where
         let mut args = self.base_args();
         args.u64(from).u64(to).u32(n);
         let wbytes = wire_bytes(wire, n as usize);
-        let single = !two && self.mem.mesh && wbytes <= SINGLE_LANE_BYTES;
+        let single = !two && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
         let lanes = if single {
             self.mem.lanes | LANES_SINGLE_BIT
         } else {
             self.mem.lanes
         };
         self.finish_args_with(&mut args, lanes);
-        let grid = if !two && wbytes <= SINGLE_CTA_BYTES {
+        let grid = if !two && use_single_cta(wbytes, self.single_cta_bytes) {
             1
         } else {
             self.grid(n.div_ceil(pipe_step(wire)), self.max_grid_cap)
@@ -328,7 +359,7 @@ where
         if !fits {
             return Ok(false);
         }
-        let single = self.mem.mesh && wbytes <= SINGLE_LANE_BYTES;
+        let single = use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
         let lanes = if single {
             self.mem.lanes | LANES_SINGLE_BIT
         } else {
@@ -416,7 +447,7 @@ where
             let f = from + (r0 * width * elem_bytes) as u64;
             let t = to + (r0 * cols * elem_bytes) as u64;
             let bytes = r_cnt * width * elem_bytes;
-            let single = self.mem.mesh && bytes <= SINGLE_LANE_BYTES;
+            let single = use_single_lane(self.mem.mesh, bytes, self.single_lane_bytes);
             let lanes = if single {
                 self.mem.lanes | LANES_SINGLE_BIT
             } else {
@@ -426,7 +457,7 @@ where
             args.u64(f).u64(t).u32(r_cnt as u32).u32(width as u32);
             self.finish_args_with(&mut args, lanes);
             let vec_w = if bf16 { 8 } else { 4 };
-            let grid = if bytes <= SINGLE_CTA_BYTES {
+            let grid = if use_single_cta(bytes, self.single_cta_bytes) {
                 1
             } else {
                 self.grid(
@@ -508,7 +539,7 @@ where
         let pipelined = (self.mem.mesh || ranks == 4)
             && aligned
             && part.is_multiple_of(part_align)
-            && wire_bytes(wire, total) > PIPE_GATHER_BYTES;
+            && use_pipe_gather(wire, total, self.pipe_gather_bytes);
         let max_part = match (pipelined, wire) {
             (true, _) => (wire_elems(wire, ArxLink::SLOT_BYTES) / part_align) * part_align,
             (false, DType::Fp8) => wire_elems(wire, ArxLink::SLOT_BYTES - 4096),
@@ -521,9 +552,10 @@ where
             let off_bytes = (off * elem_bytes) as u64;
             let use_pipe = pipelined
                 && n.is_multiple_of(part_align)
-                && wire_bytes(wire, n * ranks) > PIPE_GATHER_BYTES;
+                && use_pipe_gather(wire, n * ranks, self.pipe_gather_bytes);
             let wbytes = wire_bytes(wire, n);
-            let single = !use_pipe && self.mem.mesh && wbytes <= SINGLE_LANE_BYTES;
+            let single =
+                !use_pipe && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
             let lanes = if single {
                 self.mem.lanes | LANES_SINGLE_BIT
             } else {
@@ -536,7 +568,7 @@ where
                 .u32(n as u32);
             self.finish_args_with(&mut args, lanes);
             let elems = (n * ranks) as u32;
-            let grid = match (use_pipe, wbytes <= SINGLE_CTA_BYTES) {
+            let grid = match (use_pipe, use_single_cta(wbytes, self.single_cta_bytes)) {
                 (true, _) => self.grid(elems.div_ceil(pipe_step(wire)), self.max_grid_cap),
                 (false, true) => 1,
                 (false, false) => self.grid(elems.div_ceil(pipe_step(wire)), self.gather_max_grid),
