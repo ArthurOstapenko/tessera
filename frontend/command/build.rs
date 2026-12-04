@@ -10,6 +10,8 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    // Rebuild when `recipe/` gains or loses a file.
+    println!("cargo:rerun-if-changed=recipe");
     // Rebuild when HEAD or the branch it names moves.
     let mut names = vec!["HEAD".to_string()];
     names.extend(git(&["symbolic-ref", "-q", "HEAD"]));
