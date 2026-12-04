@@ -11,6 +11,11 @@ name: release
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - maps/**
+      - stickler/**
+      - lint.toml
+      - .agents/**
   workflow_dispatch:
     inputs:
       version:
@@ -158,6 +163,14 @@ jobs:
         with:
           name: bin-${{ matrix.npm }}
           path: bin/tesserax
+      - if: matrix.npm == 'linux-x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: |
+            target/publish/npm
+            tools/scripts/npm-release.sh
+          if-no-files-found: error
 
   crates:
     needs: [release, build]
@@ -167,6 +180,7 @@ jobs:
       group: release-crates-${{ needs.release.outputs.version }}
       cancel-in-progress: false
     env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
       VERSION: ${{ needs.release.outputs.version }}
       CLI_VERSION: ${{ needs.release.outputs.cli }}
       PUBLISH: ${{ needs.release.outputs.publish }}
@@ -186,7 +200,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
-          flags=(--manifest-path target/publish/Cargo.toml --workspace --allow-dirty)
+          flags=(--manifest-path target/publish/Cargo.toml --workspace --allow-dirty --no-verify)
           if [ "$PUBLISH" = true ]; then
             # Skip crates already on crates.io so a retry finishes remaining packages.
             crates=$(cargo metadata --no-deps --format-version 1 --manifest-path target/publish/Cargo.toml | jq -r '.packages[] | "\(.name) \(.version)"')
@@ -202,9 +216,11 @@ jobs:
               fi
             done <<< "$crates"
             if [ "$excluded" -lt "$total" ]; then
+              cargo check --manifest-path target/publish/Cargo.toml --workspace --all-targets
               cargo publish "${flags[@]}"
             fi
           else
+            cargo check --manifest-path target/publish/Cargo.toml --workspace --all-targets
             cargo publish "${flags[@]}" --dry-run
           fi
       - name: Invite each account in tools/publish/owners.txt as an owner of each crate
@@ -229,7 +245,7 @@ jobs:
   npm-platform:
     # One leg per platform package, so a rerun repeats only the failed legs.
     name: npm (${{ matrix.npm }})
-    needs: [release, crates]
+    needs: [release, build]
     strategy:
       fail-fast: false
       matrix:
@@ -247,15 +263,13 @@ jobs:
       PUBLISH: ${{ needs.release.outputs.publish }}
       PUBLIC: ${{ github.event.repository.visibility == 'public' }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.release.outputs.commit }}
-      - uses: dtolnay/rust-toolchain@1.99.1
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-      - run: cargo run -q -p tessera-publish -- --version "$VERSION"
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
       - uses: actions/download-artifact@v4
         with:
           name: bin-${{ matrix.npm }}
@@ -267,7 +281,7 @@ jobs:
           PKG: "@kindlingai/tessera-${{ matrix.npm }}"
         run: |
           install -D -m 755 bin/tesserax "target/publish/npm/$PKG/bin/tesserax"
-          tools/scripts/npm-release.sh "$PKG"
+          bash tools/scripts/npm-release.sh "$PKG"
 
   npm:
     # The launcher goes last, after npm serves every platform package.
@@ -285,19 +299,18 @@ jobs:
       PUBLISH: ${{ needs.release.outputs.publish }}
       PUBLIC: ${{ github.event.repository.visibility == 'public' }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.release.outputs.commit }}
-      - uses: dtolnay/rust-toolchain@1.99.1
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-      - run: cargo run -q -p tessera-publish -- --version "$VERSION"
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
       - name: Publish the launcher
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: tools/scripts/npm-release.sh "@kindlingai/tessera"
+          WAIT_SERVED: "false"
+        run: bash tools/scripts/npm-release.sh "@kindlingai/tessera"
 
   docker:
     # Packages the release binaries into the unified CUDA/ROCm runtime image.
@@ -425,7 +438,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: amd64, os: ubuntu-latest, platform: linux/amd64, bin: bin-linux-x64 }
+          - { arch: amd64, os: blacksmith-4vcpu-ubuntu-2404, platform: linux/amd64, bin: bin-linux-x64 }
           - { arch: arm64, os: ubuntu-24.04-arm, platform: linux/arm64, bin: bin-linux-arm64 }
     runs-on: ${{ matrix.os }}
     permissions:
@@ -436,8 +449,9 @@ jobs:
       COMMIT: ${{ needs.release.outputs.commit }}
       PUBLISH: ${{ needs.release.outputs.publish }}
     steps:
-      # The image and its build cache need more disk than a runner has free.
+      # Hosted arm64 runners need extra disk space.
       - name: Free disk space
+        if: "!startsWith(matrix.os, 'blacksmith-')"
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v4
         with:
@@ -460,8 +474,8 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
-      - if: env.PUBLISH == 'true'
-        uses: docker/login-action@v3
+      - uses: docker/login-action@v3
+        continue-on-error: ${{ env.PUBLISH != 'true' }}
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -475,6 +489,10 @@ jobs:
           load: true
           tags: tessera-dev:check
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=registry,ref=${{ steps.meta.outputs.image }}:buildcache-dev-${{ matrix.arch }}
+          cache-to: >-
+            ${{ env.PUBLISH == 'true' &&
+            format('type=registry,ref={0}:buildcache-dev-{1},mode=max,ignore-error=true', steps.meta.outputs.image, matrix.arch) || '' }}
       - name: Check the tools in the image
         run: |
           set -euo pipefail

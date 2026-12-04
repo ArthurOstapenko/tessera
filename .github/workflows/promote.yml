@@ -75,6 +75,9 @@ jobs:
         with:
           ref: ${{ steps.v.outputs.commit }}
       - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-promote
       - uses: actions/setup-node@v4
         with:
           node-version: 22

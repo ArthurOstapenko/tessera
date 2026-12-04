@@ -14,7 +14,9 @@ on:
       - .dockerignore
       - deploy/**
       - tools/scripts/image-libs.sh
+      - tools/scripts/embed-catalog.sh
       - .github/actions/docker-package/**
+      - .github/actions/rust-cache/**
       - .github/workflows/docker.yml
   workflow_dispatch:
     inputs:
@@ -28,14 +30,15 @@ permissions:
 
 concurrency:
   group: docker-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  cancel-in-progress: true
 
 jobs:
   plan:
     if: github.event.pull_request.draft != true
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
     outputs:
-      run: ${{ steps.check.outputs.run }}
+      build: ${{ steps.check.outputs.build }}
+      k8s: ${{ steps.check.outputs.k8s }}
       publish: ${{ steps.check.outputs.publish }}
       image: ${{ steps.check.outputs.image }}
       short_sha: ${{ steps.check.outputs.short_sha }}
@@ -46,23 +49,51 @@ jobs:
       - id: check
         env:
           EVENT: ${{ github.event_name }}
-          BASE: ${{ github.event.before }}
-          HEAD: ${{ github.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           INPUT_PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          run=true
-          if [ "$EVENT" = push ] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            run=$(git diff --name-only "$BASE...$HEAD" | tools/scripts/build-needed.sh)
+          build=false
+          k8s=false
+          if [ "$EVENT" = workflow_dispatch ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            build=true
+            k8s=true
+          else
+            while IFS= read -r p; do
+              [ -n "$p" ] || continue
+              case "$p" in
+                deploy/k8s/*|.github/workflows/docker.yml)
+                  k8s=true
+                  ;;
+              esac
+              case "$p" in
+                Dockerfile|.dockerignore|Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/config.toml|\
+                tools/scripts/image-libs.sh|tools/scripts/embed-catalog.sh|\
+                .github/actions/docker-package/*|.github/actions/rust-cache/*|\
+                .github/workflows/docker.yml)
+                  build=true
+                  ;;
+                engine/*|frontend/*)
+                  case "$p" in
+                    */tests/*|*_test.rs|*.md)
+                      [ "$p" = frontend/command/HELP.md ] && build=true
+                      ;;
+                    *) build=true ;;
+                  esac
+                  ;;
+              esac
+            done < <(git diff --name-only "$BASE...$HEAD")
           fi
           publish=false
           if [ "$EVENT" = push ] || [ "$INPUT_PUBLISH" = true ]; then
             publish=true
           fi
           image="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
-          short_sha=$(git rev-parse --short=12 "$HEAD")
+          short_sha=$(git rev-parse --short=12 "$GITHUB_SHA")
           {
-            echo "run=$run"
+            echo "build=$build"
+            echo "k8s=$k8s"
             echo "publish=$publish"
             echo "image=$image"
             echo "short_sha=$short_sha"
@@ -70,7 +101,7 @@ jobs:
 
   k8s:
     needs: plan
-    if: needs.plan.outputs.run == 'true'
+    if: needs.plan.outputs.k8s == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -85,7 +116,7 @@ jobs:
   build:
     name: build (${{ matrix.arch }})
     needs: plan
-    if: needs.plan.outputs.run == 'true'
+    if: needs.plan.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -109,17 +140,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: docker-${{ matrix.arch }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Fetch catalog first so mtime sync hashes it.
       - name: Embed the published model catalog
         run: tools/scripts/embed-catalog.sh
+      - id: rust-cache
+        uses: ./.github/actions/rust-cache
+        with:
+          mode: restore
+          slot: docker-${{ matrix.arch }}
+          setup-linker: 'true'
       - name: Build tesserax
         run: |
           cargo build --locked --release -p tessera-cli --bin tesserax --features cuda,rocm
           mkdir -p bin
-          install -m 755 target/release/tesserax bin/tesserax
+          install -m 755 "$CARGO_TARGET_DIR/release/tesserax" bin/tesserax
       - id: pkg
         uses: ./.github/actions/docker-package
         with:
@@ -131,6 +165,15 @@ jobs:
           image: ${{ needs.plan.outputs.image }}
           push: ${{ needs.plan.outputs.publish }}
           cache-write: ${{ needs.plan.outputs.publish }}
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/rust-cache
+        with:
+          mode: save
+          slot: docker-${{ matrix.arch }}
+          save-if: 'true'
+          cache-key: ${{ steps.rust-cache.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          lock-match: ${{ steps.rust-cache.outputs.lock-match }}
       - if: needs.plan.outputs.publish == 'true'
         run: |
           mkdir -p digests
@@ -143,7 +186,12 @@ jobs:
 
   manifest:
     needs: [plan, k8s, build]
-    if: needs.plan.outputs.run == 'true' && needs.plan.outputs.publish == 'true'
+    if: >-
+      !cancelled() &&
+      needs.plan.outputs.build == 'true' &&
+      needs.plan.outputs.publish == 'true' &&
+      needs.build.result == 'success' &&
+      (needs.k8s.result == 'success' || needs.k8s.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: read

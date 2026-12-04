@@ -1,10 +1,18 @@
 #!/bin/sh
-# Replaces frontend/recipe/catalog.json with the published model catalog.
-# It fails when the download fails or the file is not a catalog.
+# Updates frontend/recipe/catalog.json from the published model catalog.
+# Keeps the file mtime intact when the downloaded bytes match.
+# Fails when the download fails or the file is not a catalog.
 set -eu
-url=https://github.com/kindlingai/tessera-models/releases/latest/download/catalog.json
+url=${CATALOG_URL:-https://github.com/kindlingai/tessera-models/releases/latest/download/catalog.json}
 cd "$(git rev-parse --show-toplevel)"
-tmp=$(mktemp)
+dst=frontend/recipe/catalog.json
+tmp=$(mktemp "${dst}.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
 curl -fsSL --retry 3 --max-time 60 "$url" -o "$tmp"
 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["families"]' "$tmp"
-mv "$tmp" frontend/recipe/catalog.json
+if [ -f "$dst" ] && cmp -s "$tmp" "$dst"; then
+    rm -f "$tmp"
+    exit 0
+fi
+chmod 644 "$tmp"
+mv -f "$tmp" "$dst"

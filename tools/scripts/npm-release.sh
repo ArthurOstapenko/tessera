@@ -6,8 +6,17 @@
 # A version npm holds as staged stops the run: a maintainer must approve or
 # reject it with 2FA, which a workflow token cannot do.
 # Needs VERSION, PUBLISH, PUBLIC and NODE_AUTH_TOKEN.
+# Set WAIT_SERVED=false to skip the registry wait after publish.
 set -euo pipefail
 pkg=$1
+wait_served=${WAIT_SERVED:-true}
+case "$wait_served" in
+  true | false) ;;
+  *)
+    echo "::error::WAIT_SERVED must be true or false, got: $wait_served" >&2
+    exit 1
+    ;;
+esac
 dir="target/publish/npm/$pkg"
 registry=https://registry.npmjs.org
 tarball="$registry/$pkg/-/${pkg#*/}-$VERSION.tgz"
@@ -56,12 +65,18 @@ if [ "$(npm view "$pkg@$VERSION" version 2>/dev/null || true)" = "$VERSION" ]; t
 else
   check_staged
   log=$(mktemp)
+  trap 'rm -f "$log"' EXIT
   if ! (cd "$dir" && npm publish "${flags[@]}") 2>&1 | tee "$log"; then
     if grep -q 'previously staged version' "$log"; then
       fail_staged "publish refused"
     fi
     exit 1
   fi
+fi
+
+if [ "$wait_served" = false ]; then
+  echo "skipping registry wait for $pkg@$VERSION (WAIT_SERVED=false)"
+  exit 0
 fi
 
 # npx caches an install that ran before a platform tarball became available,
