@@ -50,7 +50,7 @@ tessera_lower::knob_table! {
     kernel "picked_trellis_relu2_prefill" as PrefillRelu2Tune;
     dual_ob, knob 0..=1, unset;
     bm, knob 64..=128, unset;
-    bm128_rows_per_expert = 64, knob 1..=4096;
+    bm128_rows_per_expert = 32, knob 1..=4096;
     down_swizzle = 0, knob 0..=64;
     pre_cs = 0, knob 0..=1;
     skip_zero, knob 0..=1, unset;
@@ -120,8 +120,8 @@ fn decode_moe_max_rows(tree: &Tree) -> usize {
         .read_default("picked_trellis_relu2_decode", "max_rows", None, &[], 72)
 }
 
-fn pf_pre_len(rows: usize, count: usize, k: usize, bm: usize) -> usize {
-    max_tiles(rows, count, bm) * (k / BLOCK) * (bm / 8) * MX8_TILE_WORDS
+fn pf_pre_len(d: PfDims) -> usize {
+    max_tiles(d.rows, d.count, d.bm) * (d.k / BLOCK) * (d.bm / 8) * MX8_TILE_WORDS
 }
 
 fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {
@@ -260,8 +260,17 @@ struct PfDims {
     k: usize,
     n: usize,
     count: usize,
+    whole: usize,
     first: usize,
     bm: usize,
+}
+
+fn est_rows(d: PfDims) -> usize {
+    if d.whole > d.count {
+        (d.rows * d.count).div_ceil(d.whole)
+    } else {
+        d.rows
+    }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -385,7 +394,7 @@ fn pf_prep_launches(p: &Relu2PfPrep, step: &Step) -> Vec<Launch> {
 }
 
 fn pf_prep_load(p: &Relu2PfPrep, _: usize) -> Option<Load> {
-    let tiles = max_tiles(p.d.rows, p.d.count, p.d.bm);
+    let tiles = max_tiles(est_rows(p.d), p.d.count, p.d.bm);
     let elem = |flag: u32| if (p.flags & flag) != 0 { 2 } else { 4 };
     let mut reads = vec![
         (elem(R2_X_BF16) * (p.d.rows / p.repeat) * p.d.k) as f64,
@@ -521,16 +530,17 @@ fn pf_up_launches(k: &Relu2PfUp, step: &Step) -> Vec<Launch> {
 }
 
 fn pf_up_load(k: &Relu2PfUp, _: usize) -> Option<Load> {
-    let tiles = max_tiles(k.d.rows, k.d.count, k.d.bm);
+    let rows = est_rows(k.d);
+    let tiles = max_tiles(rows, k.d.count, k.d.bm);
     let mut load = Load {
         reads: vec![
-            (k.d.rows * k.d.k) as f64,
+            (rows * k.d.k) as f64,
             (4 * meta_len(k.d.rows, k.d.count, k.d.bm)) as f64,
             k.up_form.bytes(tiles * k.d.n * k.d.k) as f64,
             (4 * tiles * k.d.n) as f64,
             (4 * tiles * k.d.n) as f64,
         ],
-        written: (k.d.rows * k.d.n) as f64,
+        written: (rows * k.d.n) as f64,
         threads: (k.d.n / BLOCK) * tiles * THREADS,
         group: THREADS,
         trips: (k.d.k / BLOCK) as f64,
@@ -539,7 +549,7 @@ fn pf_up_load(k: &Relu2PfUp, _: usize) -> Option<Load> {
         ..Load::default()
     };
     load.trip.fresh = 1.0;
-    let active_m = k.d.rows.div_ceil(tiles).next_multiple_of(8).min(k.d.bm);
+    let active_m = rows.div_ceil(tiles).next_multiple_of(8).min(k.d.bm);
     load.trip.fp8_flops = (2 * active_m * BLOCK * BLOCK / THREADS) as f64;
     Some(load)
 }
@@ -646,14 +656,20 @@ fn pf_dn_launches(k: &Relu2PfDown, step: &Step) -> Vec<Launch> {
 }
 
 fn pf_dn_load(k: &Relu2PfDown, _: usize) -> Option<Load> {
-    let tiles = max_tiles(k.d.rows, k.d.count, k.d.bm);
+    let rows = est_rows(k.d);
+    let tiles = max_tiles(rows, k.d.count, k.d.bm);
     let split = (k.flags & R2_DN_SPLIT_HALF) != 0;
+    let out_rows = if (k.flags & R2_SKIP_ZERO) != 0 {
+        rows
+    } else {
+        k.d.rows
+    };
     let grid_y = if split { tiles * 2 } else { tiles };
     let n_ob = k.d.n / BLOCK;
     let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
     let elem = |flag: u32| if (k.flags & flag) != 0 { 2 } else { 4 };
     let mut reads = vec![
-        (k.d.rows * k.d.k) as f64,
+        (rows * k.d.k) as f64,
         (4 * meta_len(k.d.rows, k.d.count, k.d.bm)) as f64,
         k.down_form.bytes(tiles * k.d.n * k.d.k) as f64,
         (4 * tiles * k.d.n) as f64,
@@ -663,7 +679,7 @@ fn pf_dn_load(k: &Relu2PfDown, _: usize) -> Option<Load> {
     }
     let mut load = Load {
         reads,
-        written: (elem(R2_OUT_BF16) * k.d.rows * k.d.n) as f64,
+        written: (elem(R2_OUT_BF16) * out_rows * k.d.n) as f64,
         threads: across * grid_y * THREADS,
         group: THREADS,
         trips: (k.d.k / BLOCK) as f64,
@@ -673,7 +689,7 @@ fn pf_dn_load(k: &Relu2PfDown, _: usize) -> Option<Load> {
     };
     load.trip.fresh = 1.0;
     let eff_bm = if split { 64 } else { k.d.bm };
-    let active_m = k.d.rows.div_ceil(grid_y).next_multiple_of(8).min(eff_bm);
+    let active_m = rows.div_ceil(grid_y).next_multiple_of(8).min(eff_bm);
     let mult = if k.dual_ob { 4 } else { 2 };
     load.trip.fp8_flops = (mult * active_m * BLOCK * BLOCK / THREADS) as f64;
     Some(load)
@@ -730,13 +746,8 @@ fn sharded_rgm_consumer(tree: &Tree, at: T, m: &Relu2Chain) -> bool {
         {
             return None;
         }
-        let share = tree.share(table)?;
-        let whole = if share.axis == 0 {
-            share.whole
-        } else {
-            share.outer_axis.map_or(count, |[_, _, w]| w)
-        };
-        if share.first_axis0() != Some(first) || whole <= count {
+        let whole = whole_experts(tree, table, count);
+        if tree.share(table).and_then(|s| s.first_axis0()) != Some(first) || whole <= count {
             return None;
         }
         let mix_t = sole_reader(tree, mul_t)?;
@@ -744,6 +755,16 @@ fn sharded_rgm_consumer(tree: &Tree, at: T, m: &Relu2Chain) -> bool {
         Some(matches!(mix.term, Term::Op(Op::Mix(_))) && mix.args.first() == Some(&mul_t))
     };
     check().unwrap_or(false)
+}
+
+fn whole_experts(tree: &Tree, table: T, count: usize) -> usize {
+    tree.share(table).map_or(count, |s| {
+        if s.axis == 0 {
+            s.whole
+        } else {
+            s.outer_axis.map_or(count, |[_, _, w]| w)
+        }
+    })
 }
 
 fn flag(cond: bool, bit: u32) -> u32 {
@@ -757,6 +778,7 @@ pub fn group_draft(rows: usize, count: usize, first: usize, bm: usize, ids: Read
         k: 0,
         n: 0,
         count,
+        whole: count,
         first,
         bm,
     };
@@ -771,10 +793,11 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let tune = PrefillRelu2Tune::of(&tree.knobs);
+    let whole = whole_experts(tree, m.down_reads[1], m.down.count);
     let bm = match tune.bm() {
         Some(v) if v >= 128 => 128,
         Some(_) => 64,
-        None if m.total_rows >= m.down.count.saturating_mul(tune.bm128_rows_per_expert()) => 128,
+        None if m.total_rows >= whole.saturating_mul(tune.bm128_rows_per_expert()) => 128,
         None => 64,
     };
     let mut prep_flags = flag(m.x_bf16, R2_X_BF16);
@@ -812,6 +835,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k: m.up.k,
         n: m.up.n,
         count: m.down.count,
+        whole,
         first: m.down.first,
         bm,
     };
@@ -820,7 +844,6 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         n: m.down.n,
         ..up_dims
     };
-    let group = Relu2PfGroup { d: up_dims };
     let prep = Relu2PfPrep {
         d: up_dims,
         repeat: m.up.repeat,
@@ -851,22 +874,17 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Read::Node(m.up_reads[4]),
         Read::Node(m.down_reads[3]),
     ];
+    let grp = group_draft(
+        m.total_rows,
+        m.down.count,
+        m.down.first,
+        bm,
+        Read::Node(m.down_reads[2]),
+    );
     Some(vec![
-        Draft::new(
-            group,
-            [Read::Node(m.down_reads[2])],
-            meta_len(m.total_rows, m.down.count, bm),
-        ),
-        Draft::new(
-            prep,
-            prep_reads,
-            pf_pre_len(m.total_rows, m.down.count, m.up.k, bm),
-        ),
-        Draft::new(
-            up,
-            up_reads,
-            pf_pre_len(m.total_rows, m.down.count, m.down.k, bm),
-        ),
+        grp,
+        Draft::new(prep, prep_reads, pf_pre_len(up_dims)),
+        Draft::new(up, up_reads, pf_pre_len(dn_dims)),
         Draft::new(down, down_reads, m.total_rows * m.down.n),
     ])
 }

@@ -380,7 +380,7 @@ fn r2_ergo_shards() {
                     &format!("{pname}/{sname}/spec-verify={rows}"),
                 );
             }
-            for &rows in &[16u64, 64, 73, 74, 256, 512, 1024, 2048] {
+            for &rows in &[16u64, 64, 73, 74, 256, 512, 768, 896, 1023, 1024, 2048] {
                 let lbl = format!("{pname}/{sname}/rows={rows}");
                 let p = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
                 if rows <= 72 {
@@ -388,36 +388,22 @@ fn r2_ergo_shards() {
                     continue;
                 }
                 assert_pf_selected(&p, &lbl);
-                let bm128 = if sname == "tp-r0" {
-                    rows >= 2048
-                } else {
-                    rows >= 512
-                };
+                let bm128 = rows >= 1024;
                 let (want_up, want_dn) = if bm128 {
                     ("r2_pf16_up_k2_mul1", "r2_pf16_dn1_k2_mul1")
                 } else {
                     ("r2_pf_up_k2_mul1", "r2_pf_dn2_k2_mul1")
                 };
-                assert_eq!(step_entry(&p, "picked_trellis_r2_pf_up"), want_up, "{lbl}");
-                assert_eq!(
-                    step_entry(&p, "picked_trellis_r2_pf_down"),
-                    want_dn,
-                    "{lbl}"
-                );
+                let up_e = step_entry(&p, "picked_trellis_r2_pf_up");
+                let dn_e = step_entry(&p, "picked_trellis_r2_pf_down");
+                assert_eq!((up_e, dn_e), (want_up, want_dn), "{lbl}");
             }
             let ex = r2_device(&plat, f, f, true, Compute::Exact, 4, rank);
             assert_pf_declined(&lower(g, 0, &[(Rows, 256)], &ex).unwrap(), "exact");
         }
     }
-    let d89 = r2_device(
-        &sm89_plat(),
-        "trellis_k2_mul1",
-        "trellis_k2_mul1",
-        true,
-        Compute::Bf16,
-        4,
-        0,
-    );
+    let f = "trellis_k2_mul1";
+    let d89 = r2_device(&sm89_plat(), f, f, true, Compute::Bf16, 4, 0);
     assert_pf_declined(&lower(&tp, 0, &[(Rows, 256)], &d89).unwrap(), "sm89/tp-r0");
     let mut ep_base = base.clone();
     for w in &mut ep_base.weights {
@@ -430,15 +416,7 @@ fn r2_ergo_shards() {
             .unwrap()
             .graph,
     );
-    let mut ep_dev = r2_device(
-        &sm120_plat(),
-        "trellis_k2_mul1",
-        "trellis_k2_mul1",
-        true,
-        Compute::Bf16,
-        4,
-        0,
-    );
+    let mut ep_dev = r2_device(&sm120_plat(), f, f, true, Compute::Bf16, 4, 0);
     let ep_def = lower(&ep_rgm, 0, &[(Rows, 256)], &ep_dev).unwrap();
     ep_dev.knobs = pf_knobs(&[("skip_zero", 0)]);
     let ep_nosz = lower(&ep_rgm, 0, &[(Rows, 256)], &ep_dev).unwrap();
@@ -447,6 +425,11 @@ fn r2_ergo_shards() {
     let dn = "picked_trellis_r2_pf_down";
     assert_ne!(lkey(&ep_def, dn), lkey(&ep_nosz, dn));
     assert_eq!(lkey(&ep_def, dn), lkey(&ep_sz1, dn));
+    let load_def = find_step(&ep_def, dn).kernel.load(0).unwrap();
+    let load_nosz = find_step(&ep_nosz, dn).kernel.load(0).unwrap();
+    assert_eq!(load_def.written, (2 * 512 * 8192) as f64);
+    assert_eq!(load_nosz.written, (2 * 2048 * 8192) as f64);
+    assert_eq!(load_def.trip.fp8_flops, load_nosz.trip.fp8_flops);
 }
 
 #[test]
