@@ -1,0 +1,128 @@
+// Fused CUDA GDN decay/rate BF16 decode GEMV.
+#include <tessera/1/core>
+
+#if defined(TESSERA_CUDA)
+using namespace tessera;
+
+#ifndef GAB_WARPS
+#define GAB_WARPS 4u
+#endif
+#ifndef GAB_BLK
+#define GAB_BLK 4
+#endif
+
+namespace {
+
+constexpr u32 GAB_THREADS = GAB_WARPS * 32u;
+constexpr u32 GAB_STEP = GAB_WARPS * 256u;
+
+TESSERA_FN float gab_rd(const u8* p, u32 idx, bool is_bf16) {
+    if (is_bf16) {
+        return prim::from_bf16(reinterpret_cast<const u16*>(p)[idx]);
+    }
+    return reinterpret_cast<const float*>(p)[idx];
+}
+
+TESSERA_FN void gab_wr(u8* p, u32 idx, float v, bool is_bf16) {
+    if (is_bf16) {
+        reinterpret_cast<u16*>(p)[idx] = prim::to_bf16(v);
+    } else {
+        reinterpret_cast<float*>(p)[idx] = v;
+    }
+}
+
+TESSERA_FN float gab_dot8(const float xv[8], uint4 wv) {
+    float s0 = xv[0] * __uint_as_float(wv.x << 16u);
+    float s1 = xv[1] * __uint_as_float(wv.x & 0xFFFF0000u);
+    s0 = fmaf(xv[2], __uint_as_float(wv.y << 16u), s0);
+    s1 = fmaf(xv[3], __uint_as_float(wv.y & 0xFFFF0000u), s1);
+    s0 = fmaf(xv[4], __uint_as_float(wv.z << 16u), s0);
+    s1 = fmaf(xv[5], __uint_as_float(wv.z & 0xFFFF0000u), s1);
+    s0 = fmaf(xv[6], __uint_as_float(wv.w << 16u), s0);
+    s1 = fmaf(xv[7], __uint_as_float(wv.w & 0xFFFF0000u), s1);
+    return s0 + s1;
+}
+
+template <bool X_BF16>
+TESSERA_FN void gab_run(const u8* __restrict__ x, const u16* __restrict__ wa,
+                        const u16* __restrict__ wb, const u8* __restrict__ dt_bias,
+                        const u8* __restrict__ a_log, u8* __restrict__ rate_out,
+                        u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
+    __shared__ float sm[GAB_WARPS];
+    u32 bid = blockIdx.x;
+    if (bid >= n * 2u) return;
+    bool is_b = bid >= n;
+    u32 row = is_b ? (bid - n) : bid;
+    const u16* w = is_b ? wb : wa;
+    u32 warp = threadIdx.x >> 5u;
+    u32 lane = threadIdx.x & 31u;
+
+    float acc = 0.0f;
+    u64 wbase = u64(row) * u64(k);
+    for (u32 i = (warp * 32u + lane) << 3u; i < k; i += GAB_STEP) {
+        float xv[8];
+        if constexpr (X_BF16) {
+            uint4 raw = *reinterpret_cast<const uint4*>(x + u64(i) * 2u);
+            xv[0] = __uint_as_float(raw.x << 16u);
+            xv[1] = __uint_as_float(raw.x & 0xFFFF0000u);
+            xv[2] = __uint_as_float(raw.y << 16u);
+            xv[3] = __uint_as_float(raw.y & 0xFFFF0000u);
+            xv[4] = __uint_as_float(raw.z << 16u);
+            xv[5] = __uint_as_float(raw.z & 0xFFFF0000u);
+            xv[6] = __uint_as_float(raw.w << 16u);
+            xv[7] = __uint_as_float(raw.w & 0xFFFF0000u);
+        } else {
+            float4 f0 = *reinterpret_cast<const float4*>(x + u64(i) * 4u);
+            float4 f1 = *reinterpret_cast<const float4*>(x + u64(i + 4u) * 4u);
+            xv[0] = f0.x; xv[1] = f0.y; xv[2] = f0.z; xv[3] = f0.w;
+            xv[4] = f1.x; xv[5] = f1.y; xv[6] = f1.z; xv[7] = f1.w;
+        }
+        uint4 wv = *reinterpret_cast<const uint4*>(w + wbase + i);
+        acc += gab_dot8(xv, wv);
+    }
+
+#pragma unroll
+    for (u32 off = 16u; off > 0u; off >>= 1u) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    }
+    if (lane == 0u) sm[warp] = acc;
+    __syncthreads();
+    if (warp == 0u) {
+        float s = (lane < GAB_WARPS) ? sm[lane] : 0.0f;
+#pragma unroll
+        for (u32 off = 16u; off > 0u; off >>= 1u) {
+            s += __shfl_down_sync(0xFFFFFFFFu, s, off);
+        }
+        if (lane == 0u) {
+            if (is_b) {
+                float y = 1.0f / (1.0f + expf(-s));
+                gab_wr(rate_out, row, y, (flags & 1u) != 0u);
+            } else {
+                float bias = gab_rd(dt_bias, row, (flags & 4u) != 0u);
+                float alog = gab_rd(a_log, row, (flags & 8u) != 0u);
+                float v = s + bias;
+                float sp = fmaxf(v, 0.0f) + log1pf(expf(-fabsf(v)));
+                float y = decay_scale * expf(alog) * sp;
+                gab_wr(decay_out, row, y, (flags & 2u) != 0u);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void cuda_gdn_ab_f32(
+    const u8* __restrict__ x, const u16* __restrict__ wa, const u16* __restrict__ wb,
+    const u8* __restrict__ dt_bias, const u8* __restrict__ a_log, u8* __restrict__ rate_out,
+    u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
+    gab_run<false>(x, wa, wb, dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags);
+}
+
+extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void cuda_gdn_ab_bf16(
+    const u8* __restrict__ x, const u16* __restrict__ wa, const u16* __restrict__ wb,
+    const u8* __restrict__ dt_bias, const u8* __restrict__ a_log, u8* __restrict__ rate_out,
+    u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
+    gab_run<true>(x, wa, wb, dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags);
+}
+
+#endif
