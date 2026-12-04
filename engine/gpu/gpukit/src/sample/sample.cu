@@ -8,7 +8,8 @@
 struct SampleParam {
     float temp;
     float top_p;
-    float min_p;
+    // The host's `min_p.ln()`, or minus infinity without min_p.
+    float min_p_ln;
     float unit;
     unsigned int top_k;
 };
@@ -119,22 +120,85 @@ __device__ __forceinline__ void sample_chunk(
     }
 }
 
-// The host's floor: each product and sum rounds alone.
-__device__ __forceinline__ float sample_floor(float max_val, float temp, float min_p) {
+// Unfused F32 steps: each product and sum rounds alone.
+__device__ __forceinline__ float sample_mul(float a, float b) {
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
 #pragma clang fp contract(off)
-    float floor_v = max_val - 20.0f * temp;
-    if (min_p > 0.0f) floor_v = fmaxf(floor_v, max_val + temp * logf(min_p));
+    return a * b;
 #else
-    float floor_v = __fsub_rn(max_val, __fmul_rn(20.0f, temp));
-    if (min_p > 0.0f) floor_v = fmaxf(floor_v, __fadd_rn(max_val, __fmul_rn(temp, logf(min_p))));
+    return __fmul_rn(a, b);
 #endif
+}
+
+__device__ __forceinline__ float sample_add(float a, float b) {
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+#pragma clang fp contract(off)
+    return a + b;
+#else
+    return __fadd_rn(a, b);
+#endif
+}
+
+__device__ __forceinline__ float sample_sub(float a, float b) {
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+#pragma clang fp contract(off)
+    return a - b;
+#else
+    return __fsub_rn(a, b);
+#endif
+}
+
+// Rounded division, as on host.
+__device__ __forceinline__ float sample_div(float a, float b) {
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return a / b;
+#else
+    return __fdiv_rn(a, b);
+#endif
+}
+
+// The host's floor, with its `min_p` logarithm.
+__device__ __forceinline__ float sample_floor(float max_val, float temp, float min_p_ln) {
+    float floor_v = sample_sub(max_val, sample_mul(20.0f, temp));
+    if (min_p_ln > sample_neg_inf()) {
+        floor_v = fmaxf(floor_v, sample_add(max_val, sample_mul(temp, min_p_ln)));
+    }
     return floor_v;
 }
 
-// The host's target: `unit` times the weight, rounded to F32.
-__device__ __forceinline__ double sample_target(float unit, double total) {
-    return static_cast<double>(static_cast<float>(static_cast<double>(unit) * total));
+// The host's `exp_f32`: Cephes `expf` in the same unfused steps.
+__device__ __forceinline__ float sample_exp(float x) {
+    x = fmaxf(x, -87.0f);
+    float n = floorf(sample_add(sample_mul(x, 1.442695f), 0.5f));
+    float r = sample_sub(sample_sub(x, sample_mul(n, 0.6933594f)), sample_mul(n, -2.1219444e-4f));
+    float y = 1.9875691e-4f;
+    y = sample_add(sample_mul(y, r), 1.3981999e-3f);
+    y = sample_add(sample_mul(y, r), 8.333452e-3f);
+    y = sample_add(sample_mul(y, r), 4.1665796e-2f);
+    y = sample_add(sample_mul(y, r), 0.16666666f);
+    y = sample_add(sample_mul(y, r), 0.5f);
+    y = sample_add(sample_add(sample_mul(y, sample_mul(r, r)), r), 1.0f);
+    unsigned int two_n = static_cast<unsigned int>(static_cast<int>(n) + 127) << 23u;
+    return sample_mul(y, __builtin_bit_cast(float, two_n));
+}
+
+// A candidate's weight, as the host's `weight`.
+__device__ __forceinline__ float sample_weight(float v, float max_val, float temp) {
+    if (v == max_val) return 1.0f;
+    return sample_exp(sample_div(sample_sub(v, max_val), temp));
+}
+
+// The host's draw target: `unit` of the total, rounded down.
+__device__ __forceinline__ unsigned long long sample_goal(float unit, unsigned long long total) {
+    double goal = floor(static_cast<double>(unit) * static_cast<double>(total));
+    unsigned long long g = static_cast<unsigned long long>(goal);
+    return (g < total || total == 0ull) ? g : total - 1ull;
+}
+
+// The host's top-p need: `share` of the total, rounded up.
+__device__ __forceinline__ unsigned long long sample_need(float share, unsigned long long total) {
+    double need = ceil(static_cast<double>(share) * static_cast<double>(total));
+    return (need > 0.0) ? static_cast<unsigned long long>(need) : 0ull;
 }
 
 // Order-preserving unsigned key of a float.
@@ -157,20 +221,20 @@ __device__ __forceinline__ bool sample_before(
     return (ka > kb) || (ka == kb && ia < ib);
 }
 
-// Bitonic sort of 256 pairs descending by value.
+// Bitonic sort of the first `width` pairs.
 __device__ __forceinline__ void sample_sort_256(
-    float* sm_val, unsigned int* sm_id, unsigned int tid) {
-    for (unsigned int k = 2u; k <= SAMPLE_EXACT; k <<= 1u) {
+    float* sm_val, unsigned int* sm_id, unsigned int tid, bool by_id, unsigned int width) {
+    for (unsigned int k = 2u; k <= width; k <<= 1u) {
         for (unsigned int j = k >> 1u; j > 0u; j >>= 1u) {
             unsigned int ixj = tid ^ j;
-            if (ixj > tid) {
+            if (ixj > tid && tid < width) {
                 float va = sm_val[tid];
                 unsigned int ia = sm_id[tid];
                 float vb = sm_val[ixj];
                 unsigned int ib = sm_id[ixj];
                 bool desc = (tid & k) == 0u;
-                bool swap = desc ? !sample_before(va, ia, vb, ib)
-                                 : sample_before(va, ia, vb, ib);
+                bool before = by_id ? ia < ib : sample_before(va, ia, vb, ib);
+                bool swap = desc ? !before : before;
                 if (swap) {
                     sm_val[tid] = vb;
                     sm_id[tid] = ib;
@@ -229,7 +293,7 @@ __device__ void sample_select(
             unsigned int key = sample_key(v);
             if (key <= lo || (key & mask) != prefix) return;
             unsigned int bin = (key >> shift) & 255u;
-            unsigned long long w = by_weight ? sample_fix(expf((v - max_val) / temp), s->scale) : 0ull;
+            unsigned long long w = by_weight ? sample_fix(sample_weight(v, max_val, temp), s->scale) : 0ull;
             if (c0 > 0u && b0 == bin) {
                 ++c0;
                 w0 += w;
@@ -260,15 +324,13 @@ __device__ void sample_select(
             if (lo_n > 0u && (lo & mask) == prefix) {
                 unsigned int bin = (lo >> shift) & 255u;
                 hcnt[bin] += lo_n;
-                hw[bin] += lo_n * sample_fix(expf((sample_unkey(lo) - max_val) / temp), s->scale);
+                hw[bin] += lo_n * sample_fix(sample_weight(sample_unkey(lo), max_val, temp), s->scale);
             }
-            // First pass: the limit as an F32 product, like host.
+            // The first pass sees the whole set.
             if (shift == 24 && by_weight) {
                 unsigned long long total = 0ull;
                 for (unsigned int b = 0u; b < SAMPLE_BINS; ++b) total += hw[b];
-                float limit = s->share * static_cast<float>(static_cast<double>(total) / s->scale);
-                double need = ceil(static_cast<double>(limit) * s->scale);
-                s->need_w = (need > 0.0) ? static_cast<unsigned long long>(need) : 0ull;
+                s->need_w = sample_need(s->share, total);
             }
             unsigned int acc = s->above;
             unsigned long long acc_w = s->above_w;
@@ -317,7 +379,6 @@ extern "C" __global__ void sample_f32(
     __shared__ float sm_val[SAMPLE_EXACT];
     __shared__ unsigned int sm_id[SAMPLE_EXACT];
     __shared__ unsigned int sm_hcnt[SAMPLE_BINS];
-    __shared__ float sm_hw[SAMPLE_BINS];
     __shared__ unsigned long long sm_hq[SAMPLE_BINS];
     __shared__ float sm_red_v[SAMPLE_WARPS];
     __shared__ unsigned int sm_red_i[SAMPLE_WARPS];
@@ -327,7 +388,7 @@ extern "C" __global__ void sample_f32(
     __shared__ unsigned int sm_pos;
     __shared__ SampleSel sm_sel;
     __shared__ unsigned int sm_win;
-    __shared__ double sm_rem;
+    __shared__ unsigned long long sm_rem;
 
     float best = sample_neg_inf();
     unsigned int arg = vocab;
@@ -353,7 +414,7 @@ extern "C" __global__ void sample_f32(
     int bits = 0;
     while (bits < 32 && (vocab >> bits) != 0u) ++bits;
     float scale = ldexpf(1.0f, 63 - bits);
-    float floor_v = sample_floor(max_val, temp, p.min_p);
+    float floor_v = sample_floor(max_val, temp, p.min_p_ln);
 
     // Large path: radix cut at key `t`, keeping `m` ties.
     unsigned int t = 0u;
@@ -408,38 +469,61 @@ extern "C" __global__ void sample_f32(
                 sm_id[tid] = 0xFFFFFFFFu;
             }
             __syncthreads();
-            sample_sort_256(sm_val, sm_id, tid);
+            // Padding sorts last, so the width covers `g` alone.
+            unsigned int width = 2u;
+            while (width < g) width <<= 1u;
+            sample_sort_256(sm_val, sm_id, tid, false, width);
+            unsigned int keep = g;
+            if (p.top_k > 0u && p.top_k < keep) keep = p.top_k;
+            float own = sm_val[tid];
+            bool by_p = p.top_p < 1.0f && keep > 1u;
+            if (by_p) {
+                sm_hq[tid] = (tid < keep) ? sample_fix(sample_weight(own, max_val, temp), scale) : 0ull;
+            }
+            __syncthreads();
             if (tid == 0u) {
-                unsigned int keep = g;
-                if (p.top_k > 0u && p.top_k < keep) keep = p.top_k;
-                float total = 0.0f;
-                for (unsigned int i = 0u; i < keep; ++i) {
-                    float w = expf((sm_val[i] - max_val) / temp);
-                    sm_hw[i] = w;
-                    total += w;
-                }
-                if (p.top_p < 1.0f && keep > 1u) {
-                    float limit = p.top_p * total;
-                    float acc = 0.0f;
+                if (by_p) {
+                    unsigned long long total = 0ull;
+                    for (unsigned int i = 0u; i < keep; ++i) total += sm_hq[i];
+                    unsigned long long need = sample_need(p.top_p, total);
+                    unsigned long long acc = 0ull;
                     for (unsigned int i = 0u; i < keep; ++i) {
-                        acc += sm_hw[i];
-                        if (acc >= limit) {
+                        acc += sm_hq[i];
+                        if (acc >= need) {
                             keep = i + 1u;
                             break;
                         }
                     }
                 }
-                // A double sum keeps tails that F32 rounds away.
-                double sum = 0.0;
-                for (unsigned int i = 0u; i < keep; ++i) sum += sm_hw[i];
-                double target = sample_target(p.unit, sum);
-                double acc = 0.0;
+                sm_cnt = keep;
+            }
+            __syncthreads();
+            keep = sm_cnt;
+            if (keep == 1u) {
+                if (tid == 0u) out[row] = sm_id[0];
+                return;
+            }
+            // The draw walks the kept ids upward, as on host.
+            if (tid >= keep) sm_id[tid] = 0xFFFFFFFFu;
+            __syncthreads();
+            width = 2u;
+            while (width < keep) width <<= 1u;
+            sample_sort_256(sm_val, sm_id, tid, true, width);
+            own = sm_val[tid];
+            sm_hq[tid] = (tid < keep) ? sample_fix(sample_weight(own, max_val, temp), scale) : 0ull;
+            __syncthreads();
+            if (tid == 0u) {
+                unsigned long long total = 0ull;
+                for (unsigned int i = 0u; i < keep; ++i) total += sm_hq[i];
+                unsigned long long goal = sample_goal(p.unit, total);
+                unsigned long long acc = 0ull;
                 unsigned int pick = argmax_id;
                 for (unsigned int i = 0u; i < keep; ++i) {
-                    if (sm_hw[i] <= 0.0f) continue;
-                    pick = sm_id[i];
-                    acc += sm_hw[i];
-                    if (target < acc) break;
+                    acc += sm_hq[i];
+                    if (goal < acc) {
+                        pick = sm_id[i];
+                        break;
+                    }
                 }
                 out[row] = pick;
             }
@@ -453,7 +537,7 @@ extern "C" __global__ void sample_f32(
             __syncthreads();
             sample_select(row_ptr, vocab, tid, floor_v, max_val, temp, true, t, lo_n,
                           sm_hcnt, sm_hq, &sm_sel);
-            unsigned long long w = sample_fix(expf((sample_unkey(sm_sel.key) - max_val) / temp), scale);
+            unsigned long long w = sample_fix(sample_weight(sample_unkey(sm_sel.key), max_val, temp), scale);
             unsigned long long gap = (sm_sel.need_w > sm_sel.above_w) ? sm_sel.need_w - sm_sel.above_w : 0ull;
             unsigned long long q = (w > 0ull) ? (gap + w - 1ull) / w : gap;
             unsigned int at = sm_sel.at;
@@ -487,59 +571,48 @@ extern "C" __global__ void sample_f32(
         allow = sm_hcnt[tid];
     }
 
-    float my_w = 0.0f;
+    unsigned long long mine_q = 0ull;
     unsigned int seen = 0u;
     sample_chunk(row_ptr, vocab, tid, [&](float v, unsigned int) {
-        if (sample_kept(v, floor_v, t, allow, seen)) my_w += expf((v - max_val) / temp);
+        if (sample_kept(v, floor_v, t, allow, seen)) {
+            mine_q += sample_fix(sample_weight(v, max_val, temp), scale);
+        }
         return false;
     });
-    sm_hw[tid] = my_w;
+    sm_hq[tid] = mine_q;
     __syncthreads();
 
+    // Integer sums: the host's total and target, in any order.
     if (tid == 0u) {
-        double total = 0.0;
-        for (unsigned int k = 0u; k < SAMPLE_THREADS; ++k) {
-            total += sm_hw[k];
-        }
-        double target = sample_target(p.unit, total);
-        double acc = 0.0;
+        unsigned long long total = 0ull;
+        for (unsigned int k = 0u; k < SAMPLE_THREADS; ++k) total += sm_hq[k];
+        unsigned long long goal = sample_goal(p.unit, total);
+        unsigned long long acc = 0ull;
         unsigned int win = SAMPLE_THREADS;
-        double rem = 0.0;
-        unsigned int last = SAMPLE_THREADS;
         for (unsigned int k = 0u; k < SAMPLE_THREADS; ++k) {
-            if (sm_hw[k] <= 0.0f) continue;
-            last = k;
-            double next = acc + sm_hw[k];
-            if (target < next) {
+            if (goal < acc + sm_hq[k]) {
                 win = k;
-                rem = target - acc;
+                sm_rem = goal - acc;
                 break;
             }
-            acc = next;
-        }
-        // Rounding past the end draws from the last weighted run.
-        if (win == SAMPLE_THREADS && last < SAMPLE_THREADS) {
-            win = last;
-            rem = sm_hw[last];
+            acc += sm_hq[k];
         }
         sm_win = win;
-        sm_rem = rem;
         if (win == SAMPLE_THREADS) out[row] = argmax_id;
     }
     __syncthreads();
 
     if (tid == sm_win) {
-        float acc = 0.0f;
+        unsigned long long acc = 0ull;
+        unsigned long long rem = sm_rem;
         unsigned int pick = argmax_id;
-        double rem = sm_rem;
         seen = 0u;
         sample_chunk(row_ptr, vocab, tid, [&](float v, unsigned int i) {
             if (!sample_kept(v, floor_v, t, allow, seen)) return false;
-            float w = expf((v - max_val) / temp);
-            if (w <= 0.0f) return false;
+            acc += sample_fix(sample_weight(v, max_val, temp), scale);
+            if (rem >= acc) return false;
             pick = i;
-            acc += w;
-            return rem < static_cast<double>(acc);
+            return true;
         });
         out[row] = pick;
     }

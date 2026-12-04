@@ -9,7 +9,7 @@ const SOURCE: &str = include_str!("sample.cu");
 const ENTRY: &str = "sample_f32";
 const THREADS: u32 = 256;
 
-/// Per-row sampling parameters passed directly to the device kernel.
+/// Per-row sampling settings for the device sampler.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SampleRow {
@@ -32,6 +32,35 @@ impl SampleRow {
     }
 }
 
+/// The kernel's row: `min_p` as the host's logarithm.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Param {
+    temp: f32,
+    top_p: f32,
+    min_p_ln: f32,
+    unit: f32,
+    top_k: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<Param>() == 20);
+
+impl Param {
+    fn of(r: &SampleRow) -> Self {
+        let min_p_ln = match r.min_p > 0.0 {
+            true => r.min_p.ln(),
+            false => f32::NEG_INFINITY,
+        };
+        Self {
+            temp: r.temp,
+            top_p: r.top_p,
+            min_p_ln,
+            unit: r.unit,
+            top_k: r.top_k,
+        }
+    }
+}
+
 /// Cached sampling kernel and reusable parameter/output buffers.
 pub struct DeviceSampler<D: Device> {
     kernel: D::Kernel,
@@ -40,12 +69,17 @@ pub struct DeviceSampler<D: Device> {
 }
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
-    /// Whether the kernel's 32-lane reductions match this device's waves.
+    /// Whether the kernel's reductions and float steps hold here.
     pub fn supported(ctx: &D) -> bool {
-        ctx.platform().limits.lanes == 32
+        // Extra flags may flush or fuse the host's float steps.
+        ctx.platform().limits.lanes == 32 && !crate::cache::flagged()
     }
 
     pub fn open() -> Result<Self, Error> {
+        // A flagged kernel would stay in the shared cache.
+        if crate::cache::flagged() {
+            return Err(Error::Gpu("the sampler needs plain compiler flags"));
+        }
         Ok(Self {
             kernel: cached_source::<D>(SOURCE, ENTRY)?,
             params: None,
@@ -79,7 +113,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
                 .ok()
         });
         match opened {
-            Some(sampler) => sampler.draw(ctx, logits_ptr, vocab, rows).map(Some),
+            Some(sampler) => sampler.launch(ctx, logits_ptr, vocab, rows).map(Some),
             None => Ok(None),
         }
     }
@@ -96,12 +130,29 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
             return Ok(Vec::new());
         }
         if !Self::supported(ctx) {
-            return Err(Error::Gpu("the sampler needs 32-lane waves"));
+            return Err(Error::Gpu(
+                "the sampler needs 32-lane waves and plain flags",
+            ));
         }
         if rows.iter().any(|r| !r.temp.is_finite()) {
             return Err(Error::Gpu("the sampler needs finite temperatures"));
         }
-        let pbytes = std::mem::size_of_val(rows);
+        self.launch(ctx, logits_ptr, vocab, rows)
+    }
+
+    /// `draw`, once the rows are known to suit the kernel.
+    fn launch(
+        &mut self,
+        ctx: &D,
+        logits_ptr: u64,
+        vocab: usize,
+        rows: &[SampleRow],
+    ) -> Result<Vec<u32>, Error> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let params: Vec<Param> = rows.iter().map(Param::of).collect();
+        let pbytes = std::mem::size_of_val(params.as_slice());
         let obytes = rows.len() * std::mem::size_of::<u32>();
         if self.params.as_ref().is_none_or(|b| b.size() < pbytes) {
             self.params = Some(Self::alloc_io(ctx, pbytes.next_power_of_two())?);
@@ -111,8 +162,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         }
         let pbuf = self.params.as_mut().expect("allocated above");
         let obuf = self.out.as_ref().expect("allocated above");
-        // SAFETY: `SampleRow` is `#[repr(C)]` plain data without padding.
-        let pslice = unsafe { std::slice::from_raw_parts(rows.as_ptr().cast::<u8>(), pbytes) };
+        // SAFETY: `Param` is `#[repr(C)]` plain data without padding.
+        let pslice = unsafe { std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), pbytes) };
         if let Some(mapped) = pbuf.mapped_mut() {
             mapped[..pbytes].copy_from_slice(pslice);
         } else {

@@ -35,6 +35,12 @@ pub fn configure(settings: &Settings) {
     crate::rtc_search::configure(settings);
 }
 
+/// Whether runtime compiles take extra compiler flags.
+pub(crate) fn flagged() -> bool {
+    let current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    current.as_ref().is_some_and(|c| !c.flags.is_empty())
+}
+
 /// Returns the active process-wide disk cache configuration.
 pub(crate) fn current() -> DiskCache {
     CURRENT

@@ -34,3 +34,5 @@ serde = { version = "1", features = ["derive"] }
 tessera-trace = { workspace = true }
 tessera-testkit = { workspace = true }
 
+[dev-dependencies]
+tessera-gpukit = { workspace = true }
