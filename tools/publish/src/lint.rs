@@ -1,13 +1,13 @@
 //! Every crate in one binary, where `dead_code` flags unused `pub`.
 
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
 use crate::Result;
+use crate::emit::sync_file;
 use crate::meta::Meta;
 use crate::plan::{Kind, Member, Out, Role, lib_name, module, single};
 
@@ -30,15 +30,16 @@ pub(crate) fn plan(meta: &Meta) -> Result<Vec<Out>> {
                 "test" => (Role::Test, "test"),
                 _ => continue,
             };
-            let mut name = module(pkg);
-            if role == Role::Lib {
-                names.insert(lib_name(pkg), format!("crate::{LIBS}::{name}"));
+            let pkg_mod = module(pkg);
+            let name = if role == Role::Lib {
+                names.insert(lib_name(pkg), format!("crate::{LIBS}::{pkg_mod}"));
+                pkg_mod.clone()
             } else {
-                name = format!("{name}_{kind}_{}", t.name.replace('-', "_"));
-            }
+                format!("{pkg_mod}_{kind}_{}", t.name.replace('-', "_"))
+            };
             members.push(Member {
                 pkg: p,
-                to: PathBuf::from("src").join(LIBS).join(&name),
+                to: PathBuf::from("src").join(LIBS).join(&pkg_mod),
                 module: name,
                 root: t.src_path.strip_prefix(pkg.dir())?.to_path_buf(),
                 role,
@@ -62,19 +63,31 @@ pub(crate) fn plan(meta: &Meta) -> Result<Vec<Out>> {
     Ok(outs)
 }
 
+/// Whether a lint member owns its package's `src/` tree.
+pub(crate) fn owns_src(m: &Member, has_lib: bool) -> bool {
+    m.role == Role::Lib || (m.role == Role::Main && !has_lib && m.root == Path::new("src/main.rs"))
+}
+
 /// Makes a binary's or example's `main` a `dead_code` root.
-pub(crate) fn root(file: &Path) -> Result<()> {
+pub(crate) fn append_root(text: &mut String) {
     let item = quote! {
         #[allow(dead_code)]
         fn lint_root() {
             let _ = main();
         }
     };
-    append(file, item)
+    text.push('\n');
+    text.push_str(&item.to_string());
+    text.push('\n');
 }
 
 /// Writes `src/main.rs` with the member modules, and `build.rs`.
-pub(crate) fn write(meta: &Meta, dir: &Path, items: &[TokenStream]) -> Result<()> {
+pub(crate) fn write(
+    meta: &Meta,
+    dir: &Path,
+    items: &[TokenStream],
+    keep: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
     let libs = format_ident!("{LIBS}");
     let main = quote! {
         mod #libs {
@@ -82,7 +95,9 @@ pub(crate) fn write(meta: &Meta, dir: &Path, items: &[TokenStream]) -> Result<()
         }
         fn main() {}
     };
-    fs::write(dir.join("src/main.rs"), main.to_string())?;
+    let main_path = dir.join("src/main.rs");
+    sync_file(&main_path, main.to_string().as_bytes())?;
+    keep.insert(main_path);
     // Cargo sets these only for integration tests.
     let set = "cargo::rustc-env=";
     let mut vars = vec![format!("{set}CARGO_TARGET_TMPDIR=.")];
@@ -96,15 +111,8 @@ pub(crate) fn write(meta: &Meta, dir: &Path, items: &[TokenStream]) -> Result<()
             #(println!(#vars);)*
         }
     };
-    fs::write(dir.join("build.rs"), build.to_string())?;
-    Ok(())
-}
-
-fn append(file: &Path, item: TokenStream) -> Result<()> {
-    let mut text = fs::read_to_string(file)?;
-    text.push('\n');
-    text.push_str(&item.to_string());
-    text.push('\n');
-    fs::write(file, text)?;
+    let build_path = dir.join("build.rs");
+    sync_file(&build_path, build.to_string().as_bytes())?;
+    keep.insert(build_path);
     Ok(())
 }

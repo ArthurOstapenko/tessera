@@ -140,3 +140,10 @@ opt-level = 2
 
 [profile.dev.package.regalloc2]
 opt-level = 2
+
+# Publishing rewrites every workspace source file as tokens.
+[profile.dev.package.tessera-publish]
+opt-level = 3
+
+[profile.dev.package.proc-macro2]
+opt-level = 2

@@ -10,8 +10,11 @@ mod rewrite;
 mod tokens;
 
 #[cfg(test)]
+mod emit_test;
+#[cfg(test)]
 mod rewrite_test;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -45,15 +48,13 @@ pub fn run() -> Result<()> {
             owners.insert(m.pkg, o.name.as_str());
         }
     }
-    if base.exists() {
-        fs::remove_dir_all(&base)?;
-    }
+    let mut keep = BTreeSet::new();
     for o in &outs {
-        emit::emit(&meta, o, &owners, &rel, &base)?;
+        emit::emit(&meta, o, &owners, &rel, &base, &mut keep)?;
     }
     if let Some(command) = outs.iter().find(|o| o.name == plan::COMMAND) {
         let launcher = meta.workspace_root.join("tools/publish/npm/tesserax.js");
-        dist::npm(command, &rel, &launcher, &base.join("npm"))?;
+        dist::npm(command, &rel, &launcher, &base.join("npm"), &mut keep)?;
     }
     let mut workspace = Table::new();
     workspace.insert("resolver".into(), "3".into());
@@ -61,11 +62,13 @@ pub fn run() -> Result<()> {
     workspace.insert("members".into(), Value::Array(members));
     let mut doc = Table::new();
     doc.insert("workspace".into(), workspace.into());
-    fs::write(base.join("Cargo.toml"), toml::to_string(&doc)?)?;
-    fs::copy(
-        meta.workspace_root.join("Cargo.lock"),
-        base.join("Cargo.lock"),
-    )?;
+    let cargo = base.join("Cargo.toml");
+    emit::sync_file(&cargo, toml::to_string(&doc)?.as_bytes())?;
+    keep.insert(cargo);
+    let lock = base.join("Cargo.lock");
+    emit::sync_copy(&meta.workspace_root.join("Cargo.lock"), &lock)?;
+    keep.insert(lock);
+    emit::prune(&base, &keep)?;
     println!(
         "tessera-publish: {} crates in {}",
         outs.len(),

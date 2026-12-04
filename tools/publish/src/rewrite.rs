@@ -3,7 +3,28 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::tokens::{Cursor, Tok, apply, tokens};
+use crate::tokens::{Cursor, Tok, Token, apply, tokens};
+
+/// One external `mod` declaration found in a source file.
+pub(crate) struct Submod {
+    /// Inline `mod` path segments wrapping this declaration.
+    pub inline: Vec<String>,
+    /// Candidate path attribute values.
+    pub paths: Vec<String>,
+    /// True when an unconditional path attribute exists.
+    pub uncond_path: bool,
+    /// Module identifier without `r#`.
+    pub name: String,
+}
+
+/// Rewritten source along with its macro exports and submodules.
+pub(crate) struct Rewritten {
+    pub text: String,
+    pub exports: Vec<String>,
+    pub submods: Vec<Submod>,
+    /// Whether any `crate::` path was rewritten for this module.
+    pub uses_crate: bool,
+}
 
 /// How the paths in one crate's files change.
 pub(crate) struct Moves<'a> {
@@ -21,8 +42,26 @@ type Edit = (Range<usize>, String);
 
 pub(crate) fn rewrite(src: &str, moves: &Moves) -> Result<String, String> {
     let toks = tokens(src)?;
-    let t = Cursor(&toks);
+    Ok(rewrite_toks(src, &toks, moves)?.0)
+}
+
+pub(crate) fn rewrite_all(src: &str, moves: &Moves) -> Result<Rewritten, String> {
+    let toks = tokens(src)?;
+    let (text, uses_crate) = rewrite_toks(src, &toks, moves)?;
+    let exports = exports_in(&toks);
+    let submods = submods_in(src, &toks);
+    Ok(Rewritten {
+        text,
+        exports,
+        submods,
+        uses_crate,
+    })
+}
+
+fn rewrite_toks(src: &str, toks: &[Token], moves: &Moves) -> Result<(String, bool), String> {
+    let t = Cursor(toks);
     let mut edits = Vec::new();
+    let mut uses_crate = false;
     let mut i = 0;
     while i < toks.len() {
         if let Some(end) = alias(&t, i, moves) {
@@ -30,14 +69,18 @@ pub(crate) fn rewrite(src: &str, moves: &Moves) -> Result<String, String> {
             i = end + 1;
             continue;
         }
-        let edit = in_crate(&t, i, moves)
-            .or_else(|| renamed(&t, i, moves))
-            .or_else(|| in_dir(src, &t, i, moves))
-            .or_else(|| included(src, &t, i, moves));
+        let edit = if let Some(e) = in_crate(&t, i, moves) {
+            uses_crate = true;
+            Some(e)
+        } else {
+            renamed(&t, i, moves)
+                .or_else(|| in_dir(src, &t, i, moves))
+                .or_else(|| included(src, &t, i, moves))
+        };
         edits.extend(edit);
         i += 1;
     }
-    apply(src, edits)
+    Ok((apply(src, edits)?, uses_crate))
 }
 
 /// The last token of an alias of a merged crate.
@@ -145,10 +188,9 @@ fn included(src: &str, t: &Cursor, i: usize, m: &Moves) -> Option<Edit> {
     (m.include)(old).map(|new| (at, format!("{new:?}")))
 }
 
-/// Names of the `#[macro_export]` macros in `src`.
-pub(crate) fn exports(src: &str) -> Result<Vec<String>, String> {
-    let toks = tokens(src)?;
-    let t = Cursor(&toks);
+/// Names of the `#[macro_export]` macros in `toks`.
+fn exports_in(toks: &[Token]) -> Vec<String> {
+    let t = Cursor(toks);
     let mut out = Vec::new();
     for i in 0..toks.len() {
         let marked =
@@ -157,5 +199,184 @@ pub(crate) fn exports(src: &str) -> Result<Vec<String>, String> {
             out.extend(t.ident(i + 6).map(String::from));
         }
     }
-    Ok(out)
+    out
+}
+
+/// External `mod` declarations from a flat token list.
+fn submods_in(src: &str, toks: &[Token]) -> Vec<Submod> {
+    let t = Cursor(toks);
+    let mut out = Vec::new();
+    let mut inline: Vec<String> = Vec::new();
+    let mut scopes: Vec<bool> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    let mut uncond_path = false;
+    let mut i = 0;
+    while i < toks.len() {
+        if t.punct(i, '#')
+            && t.tok(i + 1) == Some(&Tok::Open)
+            && &src[toks[i + 1].at.clone()] == "["
+        {
+            let next = skip_group(toks, i + 1);
+            if next >= i + 3 {
+                collect_attr_paths(
+                    src,
+                    toks,
+                    i + 2,
+                    next - 1,
+                    true,
+                    &mut paths,
+                    &mut uncond_path,
+                );
+            }
+            i = next;
+            continue;
+        }
+        if t.is(i, "pub") {
+            i = if t.tok(i + 1) == Some(&Tok::Open) {
+                skip_group(toks, i + 1)
+            } else {
+                i + 1
+            };
+            continue;
+        }
+        if t.is(i, "unsafe") {
+            i += 1;
+            continue;
+        }
+        if t.is(i, "mod")
+            && let Some(raw) = t.ident(i + 1)
+        {
+            let name = raw.strip_prefix("r#").unwrap_or(raw).to_string();
+            if t.punct(i + 2, ';') {
+                out.push(Submod {
+                    inline: inline.clone(),
+                    paths: std::mem::take(&mut paths),
+                    uncond_path,
+                    name,
+                });
+                uncond_path = false;
+                i += 3;
+                continue;
+            }
+            if t.tok(i + 2) == Some(&Tok::Open) && &src[toks[i + 2].at.clone()] == "{" {
+                let seg = paths.first().cloned().unwrap_or(name);
+                paths.clear();
+                uncond_path = false;
+                inline.push(seg);
+                scopes.push(true);
+                i += 3;
+                continue;
+            }
+        }
+        paths.clear();
+        uncond_path = false;
+        match toks[i].tok {
+            Tok::Open => scopes.push(false),
+            Tok::Close if scopes.pop() == Some(true) => {
+                inline.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extracts path values from path and cfg_attr attributes.
+fn collect_attr_paths(
+    src: &str,
+    toks: &[Token],
+    start: usize,
+    end: usize,
+    top_level: bool,
+    paths: &mut Vec<String>,
+    uncond_path: &mut bool,
+) {
+    let t = Cursor(toks);
+    if start + 3 == end
+        && t.is(start, "path")
+        && t.punct(start + 1, '=')
+        && t.tok(start + 2) == Some(&Tok::Lit)
+    {
+        if let Some(val) = unquote(&src[toks[start + 2].at.clone()]) {
+            paths.push(val);
+            if top_level {
+                *uncond_path = true;
+            }
+        }
+        return;
+    }
+    if start + 2 < end
+        && t.is(start, "cfg_attr")
+        && t.tok(start + 1) == Some(&Tok::Open)
+        && &src[toks[start + 1].at.clone()] == "("
+    {
+        let group_end = skip_group(toks, start + 1).min(end);
+        if group_end < start + 3 {
+            return;
+        }
+        // Splits items inside cfg_attr.
+        let mut depth = 0usize;
+        let mut item_start = start + 2;
+        let mut first = true;
+        let mut j = start + 2;
+        while j < group_end - 1 {
+            match toks[j].tok {
+                Tok::Open => depth += 1,
+                Tok::Close => depth = depth.saturating_sub(1),
+                Tok::Punct(',', _) if depth == 0 => {
+                    if !first && item_start < j {
+                        collect_attr_paths(src, toks, item_start, j, false, paths, uncond_path);
+                    }
+                    first = false;
+                    item_start = j + 1;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if !first && item_start < group_end - 1 {
+            collect_attr_paths(
+                src,
+                toks,
+                item_start,
+                group_end - 1,
+                false,
+                paths,
+                uncond_path,
+            );
+        }
+    }
+}
+
+/// Index after the matching `Close` token.
+fn skip_group(toks: &[Token], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < toks.len() {
+        match toks[i].tok {
+            Tok::Open => depth += 1,
+            Tok::Close => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    toks.len()
+}
+
+/// Unquotes a normal or raw string literal.
+fn unquote(lit: &str) -> Option<String> {
+    if let Some(s) = lit.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Some(s.to_string());
+    }
+    let rest = lit.strip_prefix('r')?;
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    let inner = rest.get(hashes..)?.strip_prefix('"')?;
+    let tail = format!("\"{}", "#".repeat(hashes));
+    inner.strip_suffix(&tail).map(str::to_string)
 }
