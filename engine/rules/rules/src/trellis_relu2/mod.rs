@@ -84,12 +84,12 @@ fn split_k_choices(
     }
     let active_base = chunks * active_slots;
     if grouped {
-        if total_rows > 160 || blk_per < 8 {
+        if total_rows > 192 || blk_per < 8 {
             return vec![1];
         }
-        let sk = if total_rows <= 48 && active_base <= 512 && blk_per >= 12 {
+        let sk = if active_base <= 1024 && blk_per >= 12 {
             3
-        } else if active_base * 2 <= 2560 {
+        } else if total_rows <= 160 && active_base * 2 <= 2560 {
             2
         } else {
             1

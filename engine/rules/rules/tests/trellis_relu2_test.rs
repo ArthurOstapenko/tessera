@@ -348,7 +348,7 @@ fn dec_ergo_shards() {
                 ),
                 (2, true, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
                 (4, true, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-                (8, true, 2, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+                (8, true, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
                 (32, true, 1, "r2c_dec_up2_k2_mul1", "r2c_dec_dn1_k2_mul1"),
                 (72, true, 1, "r2c_dec_up2_k2_mul1", "r2c_dec_dn2_k2_mul1"),
             ] {
@@ -527,8 +527,12 @@ fn dec_ergo_split_k() {
     let cases = [
         (1u64, 3usize, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
         (5, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-        (8, 2, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-        (20, 2, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+        (8, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+        (9, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+        (16, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+        (20, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+        (24, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
+        (32, 1, "r2c_dec_up2_k2_mul1", "r2c_dec_dn1_k2_mul1"),
         (40, 1, "r2c_dec_up2_k2_mul1", "r2c_dec_dn1_k2_mul1"),
         (64, 1, "r2c_dec_up2_k2_mul1", "r2c_dec_dn2_k2_mul1"),
     ];
@@ -544,6 +548,27 @@ fn dec_ergo_split_k() {
         assert_eq!(up.kernel.sizes()[3], want_sk, "{tag}");
         assert_eq!(entry_of(&p, "picked_trellis_r2_dec_up"), want_up, "{tag}");
         assert_eq!(entry_of(&p, "picked_trellis_r2_dec_down"), want_dn, "{tag}");
+    }
+    for (label, dims) in [
+        ("blk_per_lt_12", [256, 8, 1024, 4096]),
+        ("active_base_gt_1024", [256, 8, 8192, 6144]),
+    ] {
+        let g = build_relu2_graph(DecSpec {
+            dims,
+            ..DecSpec::ergo()
+        });
+        let ep_neg = drop_all_reduce(
+            shard_mode(&g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep)
+                .unwrap()
+                .graph,
+        );
+        let p = lower(&ep_neg, 0, &[(Rows, 24)], &dev).unwrap();
+        let up = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "picked_trellis_r2_dec_up")
+            .unwrap();
+        assert_eq!(up.kernel.sizes()[3], 1, "gb10/ep-r0/r=24/{label}");
     }
 }
 
