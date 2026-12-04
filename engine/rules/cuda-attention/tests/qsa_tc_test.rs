@@ -1,0 +1,146 @@
+//! CUDA QSA BF16 Tensor-Core selection and parity tests.
+
+use tessera_attention as _;
+use tessera_cuda_attention as _;
+
+mod common;
+
+use tessera_device::Backend;
+use tessera_graph::DimName::{self, Context, Rows, Seqs};
+use tessera_graph::{DType, Dim, EntryKind, Graph, PathSeg, Port, Qsa, Role, TensorType};
+use tessera_interp::Tensor;
+use tessera_lower::form::{BF16_FORM, FP8_FORM};
+use tessera_lower::{Compute, Device, Pins, kept, lower};
+use tessera_run::{open, overrides::entry};
+use tessera_run_device::testing::runs;
+use tessera_testkit::{Noise, fill};
+use tessera_trace::Model;
+
+const H: DimName = DimName::named("IndexHeads");
+const D: DimName = DimName::named("IndexDim");
+
+fn ragged_qsa(seqs: u64, ctx: u64, rows: u64, budget: u32) -> Graph {
+    let m = Model::new(vec![
+        Dim::fixed(H, 4),
+        Dim::fixed(D, 128),
+        Dim::bounded(Seqs, seqs),
+        Dim::bounded(Context, ctx),
+        Dim::bounded(Rows, rows),
+    ]);
+    let kn = m.weight(
+        &[PathSeg::Field("k_norm".into())],
+        TensorType::new([D], DType::F32),
+    );
+    let pt = |role, ty| Port { role, ty };
+    let ins = m.entry_many(
+        EntryKind::Step,
+        &[
+            pt(Role::Tokens, TensorType::new([Rows, H, D], DType::F32)),
+            pt(Role::Tokens, TensorType::new([Rows, D], DType::F32)),
+            pt(Role::Slots, TensorType::new([Rows], DType::U32)),
+            pt(Role::Positions, TensorType::new([Rows], DType::U32)),
+        ],
+    );
+    let kept_k = m.kept(TensorType::new([Seqs, Context, D], DType::F32));
+    let by = [&ins[2], &ins[3]];
+    let all_k = ins[1].append(&kept_k, by);
+    let cfg = Qsa {
+        compress: 4,
+        budget,
+        rotary: 64,
+        theta: 10_000.0,
+        eps: 1e-6,
+        ragged: true,
+        mrope: None,
+    };
+    let out = m.qsa_rows_mrope(cfg, [&ins[0], &all_k, &kn], by, None);
+    m.finish([(Role::Keys, &out)])
+}
+
+#[test]
+fn qsa_tc_selection() {
+    let (g, pins) = (
+        ragged_qsa(2, 2048, 2048, 64),
+        Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM),
+    );
+    for rows in [1u64, 64, 2048] {
+        let sz = [(Seqs, 2), (Context, 2048), (Rows, rows)];
+        for arch in ["sm_75", "sm_80", "sm_90", "sm_120", "sm_121"] {
+            let ex = common::cuda_dev(arch, Compute::Exact).pinned(pins.clone());
+            let pick = |d: &Device| {
+                let p = lower(&g, 0, &sz, d).unwrap();
+                entry(
+                    &p.steps
+                        .iter()
+                        .find(|s| s.kernel.name() == "fast_qsa_batch")
+                        .unwrap()
+                        .kernel
+                        .source(),
+                )
+                .to_string()
+            };
+            assert_eq!(pick(&ex), "tessera_qsa_batch");
+            assert_eq!(
+                pick(&ex.with_compute(Compute::Bf16)),
+                if arch == "sm_75" {
+                    "tessera_qsa_batch"
+                } else {
+                    "tessera_qsa_batch_tc"
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn qsa_tc_parity() {
+    let (sz, g, mut n) = (
+        [(Seqs, 2), (Context, 64), (Rows, 32)],
+        ragged_qsa(2, 64, 32, 12),
+        Noise(919),
+    );
+    let w = fill(&g, &TensorType::new([D], DType::F32), &sz, &mut n).unwrap();
+    let mk = |p0: usize, n: &mut Noise| {
+        let ps: Vec<_> = (p0..p0 + 16)
+            .flat_map(|p| [(0u32, p as u32), (1, p as u32)])
+            .collect();
+        let rd = [(Rows, 32)];
+        vec![
+            fill(&g, &TensorType::new([Rows, H, D], DType::F32), &rd, n).unwrap(),
+            fill(&g, &TensorType::new([Rows, D], DType::F32), &rd, n).unwrap(),
+            Tensor::u32(vec![32], ps.iter().map(|p| p.0).collect()),
+            Tensor::u32(vec![32], ps.iter().map(|p| p.1).collect()),
+        ]
+    };
+    let chunks = [mk(0, &mut n), mk(16, &mut n), mk(32, &mut n)];
+    let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
+    for cfg in runs() {
+        if cfg.gpu() != Some(Backend::Cuda) || Device::guess(&cfg).platform.bf16_tile().is_none() {
+            continue;
+        }
+        let mut de = Device::guess(&cfg).pinned(pins.clone());
+        de.kept = &kept::PAGED16;
+        let (pe, pt) = (
+            lower(&g, 0, &sz, &de).unwrap(),
+            lower(&g, 0, &sz, &de.clone().with_compute(Compute::Bf16)).unwrap(),
+        );
+        let (mut re, mut rt) = (open(pe, &cfg).unwrap(), open(pt, &cfg).unwrap());
+        re.load(0, w.view()).unwrap();
+        rt.load(0, w.view()).unwrap();
+        for (ci, ch) in chunks.iter().enumerate() {
+            let vs: Vec<_> = ch.iter().map(Tensor::view).collect();
+            let (ge, gt) = (
+                re.run(&vs).unwrap()[0].indices().unwrap(),
+                rt.run(&vs).unwrap()[0].indices().unwrap(),
+            );
+            let bad = gt
+                .as_chunks::<15>()
+                .0
+                .iter()
+                .zip(ge.as_chunks::<15>().0.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert!(bad <= 2, "chunk {ci}: {bad} rows differed");
+        }
+    }
+}
