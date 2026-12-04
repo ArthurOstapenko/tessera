@@ -418,6 +418,44 @@ fn bf16_n256_lowering() {
 }
 
 #[test]
+fn bf16_knobs() {
+    let run = |m, n, k, kvs: &[&str]| {
+        let mut d = Device::default()
+            .on(gb10())
+            .pinned(pins_bf(F32_FORM, F32_FORM))
+            .with_compute(Compute::Bf16)
+            .favoring("cuda_mm_bf16_n256");
+        for s in kvs {
+            d.knobs.parse(&format!("cuda_mm_bf16_n256:{s}")).unwrap();
+        }
+        let g = bf_graph(n, k, EpiMode::Plain, DType::F32);
+        lower(&g, 0, &[(Rows, m)], &d).unwrap()
+    };
+    let l0 = |s: &tessera_lower::Step| match s.kernel.source() {
+        Source::Fixed { text, .. } => text[Backend::Cuda].lines().next().unwrap_or(""),
+        _ => panic!(),
+    };
+    let p0 = run(260, 256, 512, &[]);
+    let p1 = run(260, 256, 512, &["evict=0", "red_min_blocks=6"]);
+    assert!(p0.steps.len() == 2 && p0.steps.iter().all(|s| !l0(s).contains("CBF_")));
+    let defs = (l0(&p1.steps[0]), l0(&p1.steps[1]));
+    assert_eq!(defs, ("#define CBF_EVICT 0", "#define CBF_RED_MIN_BLK 6"));
+    let diff = |(a, b): (&tessera_lower::Step, &tessera_lower::Step)| {
+        a.kernel.load_key() != b.kernel.load_key()
+    };
+    assert!(p0.steps.iter().zip(&p1.steps).all(diff));
+    assert_eq!(run(260, 256, 512, &["target_groups=1"]).steps.len(), 1);
+    let has = |m, n, kvs| {
+        run(m, n, 96, kvs)
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "cuda_mm_bf16_n256")
+    };
+    assert!(!has(64, 256, &[]) && has(64, 256, &["min_rows=64"]));
+    assert!(has(260, 128, &["min_n=128"]) && !has(260, 256, &["max_n_tile=192"]));
+}
+
+#[test]
 fn bf16_n256_cuda_parity() {
     if picked() != Some(Backend::Cuda) {
         return;

@@ -373,6 +373,56 @@ fn mxfp8_decode_cuda_parity() {
 }
 
 #[test]
+fn decode_knobs() {
+    let gb10 = gb10_platform();
+    let run = |m, n, k, fav: Option<&str>, kvs: &[&str]| {
+        let mut d = mxfp8_dev(&gb10, true);
+        if let Some(r) = fav {
+            d = d.favoring(r);
+        }
+        for s in kvs {
+            d.knobs.parse(&format!("cuda_mxfp8_decode:{s}")).unwrap();
+        }
+        lower(&linear_graph(n, k, true, false), 0, &[(Rows, m)], &d).unwrap()
+    };
+    let head = |p: &tessera_lower::Plan| match p.steps[0].kernel.source() {
+        Source::Fixed { text, .. } => text[Backend::Cuda]
+            .split("// High-occupancy")
+            .next()
+            .unwrap(),
+        _ => panic!(),
+    };
+    let p0 = run(1, 2048, 8192, None, &[]);
+    let p1 = run(1, 2048, 8192, None, &["evict=0", "wide_m1_min_blocks=12"]);
+    assert!(!head(&p0).contains("MXD_EVICT") && !head(&p0).contains("MXD_WIDE_"));
+    assert!(head(&p1).contains("#define MXD_EVICT 0"));
+    assert!(head(&p1).contains("#define MXD_WIDE_M1_BLK 12"));
+    assert_ne!(p0.steps[0].kernel.load_key(), p1.steps[0].kernel.load_key());
+    let w8 = &["wide_warps=8", "wide_m1_min_blocks=12"];
+    let pw8 = run(1, 2048, 8192, None, w8);
+    assert!(head(&pw8).contains("#define MXD_WIDE_WARPS 8"));
+    assert!(head(&pw8).contains("#define MXD_WIDE_M1_BLK 6"));
+    assert_eq!(
+        pw8.steps[0].kernel.shape(),
+        Some(Shape::grid((256, 1), 256))
+    );
+    let c =
+        |n, k, kvs, d| assert!(head(&run(2, n, k, None, kvs)).contains(&format!("#define {d}")));
+    c(2048, 8192, &["wide_mn_min_blocks=7"], "MXD_WIDE_MN_BLK 7");
+    let w8mn = &["wide_warps=8", "wide_mn_min_blocks=7"];
+    c(2048, 8192, w8mn, "MXD_WIDE_MN_BLK 3");
+    c(256, 2048, &["nar4_min_blocks=8"], "MXD_NAR4_BLK 8");
+    c(256, 8192, &["nar8_min_blocks=4"], "MXD_NAR8_BLK 4");
+    for (k, kv) in [(8192, "narrow_max_n=0"), (2048, "narrow_min_k=8192")] {
+        let p = run(2, 256, k, Some("cuda_mxfp8_decode"), &[kv]);
+        assert_eq!(p.steps[0].kernel.name(), "cuda_mxfp8_decode");
+    }
+    let g = linear_graph(2048, 8192, true, false);
+    let rep = tessera_lower::explain(&g, 0, &[(Rows, 1)], &mxfp8_dev(&gb10, true)).unwrap();
+    assert!(rep.knobs.iter().any(|k| k.kernel == "cuda_mxfp8_decode"));
+}
+
+#[test]
 fn mxfp8_decode_scale_finite() {
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let w_val = 2.0f32.powi(-96);

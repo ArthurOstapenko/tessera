@@ -1,22 +1,25 @@
 //! Narrow-N 128x256x32 streaming-X BF16 prefill matmul rule.
 
-use crate::mxfp8_prefill::{epi_supported, mm_prefill_launches, pick_split_k, split_red_draft};
+use crate::mxfp8_prefill::{
+    epi_supported, mm_prefill_launches, pick_split_k, prefill_base_load, split_red_draft,
+};
 use tessera_device::epilogue::EPI_SIGMOID;
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
 use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{
     Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree, load_key,
 };
 
-const SRC: &str = include_str!("bf16_n256.cu");
+pub(crate) const SRC: &str = include_str!("bf16_n256.cu");
 const SMEM_BYTES: usize = 73_728;
-const MIN_ROWS: usize = 256;
-const MIN_N: usize = 144;
-const MAX_N_TILE: usize = 256;
-const TARGET_GROUPS: usize = 48;
+pub(crate) const MIN_ROWS: usize = 256;
+pub(crate) const MIN_N: usize = 144;
+pub(crate) const MAX_N_TILE: usize = 256;
+pub(crate) const TARGET_GROUPS: usize = 48;
 
 pub(crate) const MAX_M: usize = (u32::MAX as usize) - 128;
 pub(crate) const MAX_K: usize = (u32::MAX as usize) - 64;
@@ -30,29 +33,35 @@ tessera_device::device_module!(
     )
 );
 
+tessera_lower::knob_table! {
+    kernel "cuda_mm_bf16_n256" as Bf16N256Tune;
+    evict, knob 0..=1, unset;
+    min_rows = MIN_ROWS, knob 16..=4096;
+    min_n = MIN_N, knob 16..=256;
+    max_n_tile = MAX_N_TILE, knob 16..=256;
+    target_groups = TARGET_GROUPS, knob 1..=1024;
+    red_min_blocks, knob 1..=6, unset;
+}
+
 struct Bf16N256Site {
     mat: T,
-    x: T,
-    w: T,
-    m: usize,
-    n: usize,
-    k: usize,
+    b: MatmulBase,
     ks: usize,
-    x_bf16: bool,
-    form: &'static dyn Stored,
+    evict: Option<u32>,
+    red_blk: Option<u32>,
 }
 
 impl MmDims for Bf16N256Site {
     fn dims(&self) -> (usize, usize) {
-        (self.m, self.n)
+        (self.b.m, self.b.n)
     }
 }
 
-pub(crate) fn pick_sk(m: usize, n: usize, k: usize) -> usize {
+pub(crate) fn pick_sk(m: usize, n: usize, k: usize, target_groups: usize) -> usize {
     pick_split_k(
         m.div_ceil(128),
-        TARGET_GROUPS,
-        TARGET_GROUPS,
+        target_groups,
+        target_groups,
         k / 32,
         2,
         12,
@@ -70,9 +79,17 @@ pub(crate) fn pick_sk_for(m: usize, n: usize, k: usize, target: usize) -> usize 
     (target / base).clamp(1, (chunks / 2).min(12).min(by_buf).max(1))
 }
 
-pub(crate) fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
-    let ok = (MIN_ROWS..=MAX_M).contains(&m)
-        && (MIN_N..=MAX_N_TILE).contains(&n)
+pub(crate) fn check_bounds(
+    m: usize,
+    n: usize,
+    k: usize,
+    ks: usize,
+    min_rows: usize,
+    min_n: usize,
+    max_n_tile: usize,
+) -> Option<()> {
+    let ok = (min_rows..=MAX_M).contains(&m)
+        && (min_n..=max_n_tile.min(MAX_N_TILE)).contains(&n)
         && (32..=MAX_K).contains(&k)
         && ks > 0
         && n.is_multiple_of(16)
@@ -80,9 +97,11 @@ pub(crate) fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()
     if !ok {
         return None;
     }
-    let grid_y = m.div_ceil(128);
-    let m_ks = m.checked_mul(ks)?;
-    let steps_ks = (k / 32).checked_mul(ks)?;
+    let (grid_y, m_ks, steps_ks) = (
+        m.div_ceil(128),
+        m.checked_mul(ks)?,
+        (k / 32).checked_mul(ks)?,
+    );
     let out_elems = m.checked_mul(n)?;
     let red_blocks = (out_elems / 4).div_ceil(256);
     for v in [m, n, k, ks, grid_y, m_ks, steps_ks, red_blocks] {
@@ -118,12 +137,26 @@ pub(crate) fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()
                 _ => "cuda_bf16_n256_epi",
             }
         },
-        io_defs(None, self.x_bf16, self.y_bf16, self.o_bf16),
+        io_defs(
+            self.evict.map(|v| ("CBF_EVICT", v as usize)),
+            self.x_bf16,
+            self.y_bf16,
+            self.o_bf16,
+        ),
     ),
     launches = bf_launches,
     shape = Shape::grid((self.ks, self.m.div_ceil(128)), 512),
     load = bf_load,
-    load_key = load_key((self.m, self.n, self.k, self.ks, self.mode, [self.x_bf16, self.y_bf16, self.o_bf16], self.form.name())),
+    load_key = load_key((
+        self.m,
+        self.n,
+        self.k,
+        self.ks,
+        self.mode,
+        [self.x_bf16, self.y_bf16, self.o_bf16],
+        self.form.name(),
+        self.evict,
+    )),
     unproven,
 )]
 struct CudaBf16N256 {
@@ -136,6 +169,7 @@ struct CudaBf16N256 {
     y_bf16: bool,
     o_bf16: bool,
     form: &'static dyn Stored,
+    evict: Option<u32>,
 }
 
 fn bf_accepts(k: &CudaBf16N256, input: usize, form: &dyn Stored) -> bool {
@@ -156,67 +190,67 @@ fn bf_launches(k: &CudaBf16N256, step: &Step) -> Vec<Launch> {
 
 fn bf_load(k: &CudaBf16N256, _: usize) -> Option<Load> {
     let groups = k.ks * k.m.div_ceil(128);
-    let x_elem = if k.x_bf16 { 2 } else { 4 };
-    let y_elem = if k.ks > 1 {
-        4 * k.ks
-    } else if k.y_bf16 {
-        2
-    } else {
-        4
-    };
+    let (x_elem, y_elem) = (
+        if k.x_bf16 { 2 } else { 4 },
+        if k.ks > 1 {
+            4 * k.ks
+        } else if k.y_bf16 {
+            2
+        } else {
+            4
+        },
+    );
     let mut reads = vec![k.form.bytes(k.n * k.k) as f64, (x_elem * k.m * k.k) as f64];
     if k.ks == 1 {
         push_epi_reads(&mut reads, k.mode, k.o_bf16, k.m, k.n);
     }
-    let mut load = Load {
-        threads: groups * 512,
-        group: 512,
-        trips: (k.k / 32) as f64 / k.ks as f64,
-        reads,
-        written: (y_elem * k.m * k.n) as f64,
-        flight: 1024.0,
-        ..Load::default()
-    };
-    load.trip.fresh = 1.0;
-    load.trip.held = 104.0;
+    let stats = (
+        (k.k / 32) as f64 / k.ks as f64,
+        (y_elem * k.m * k.n) as f64,
+        104.0,
+        if k.x_bf16 { 3.0 } else { 4.0 },
+    );
+    let mut load = prefill_base_load(groups, 512, reads, stats);
     load.trip.bf16_flops = (2 * 128 * 256 * 32 / 512) as f64;
-    load.trip.loads = if k.x_bf16 { 3.0 } else { 4.0 };
-    load.trip.width = 16.0;
     Some(load)
 }
 
 fn pick_site_for<const TARGET: usize>(tree: &Tree, mat: T) -> Option<Bf16N256Site> {
-    let MatmulBase {
-        x,
-        w,
-        m,
-        n,
-        k,
-        x_bf16,
-        x_mx8,
-        form,
-    } = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if x_mx8 || form.name() != "bf16" || (!x_bf16 && tree.compute_at(mat) != Compute::Bf16) {
+    let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
+    if b.x_mx8 || b.form.name() != "bf16" || (!b.x_bf16 && tree.compute_at(mat) != Compute::Bf16) {
         return None;
     }
-    let base_ks = pick_sk(m, n, k);
+    let target = Target {
+        rows: b.m as u64,
+        chip: &tree.chip,
+    };
+    let tune = Bf16N256Tune::at(&tree.knobs, target);
+    let base_ks = pick_sk(b.m, b.n, b.k, tune.target_groups());
     let ks = if TARGET == 0 {
         base_ks
     } else {
-        let ks = pick_sk_for(m, n, k, TARGET);
+        let ks = pick_sk_for(b.m, b.n, b.k, TARGET);
         (ks > base_ks).then_some(ks)?
     };
-    check_bounds(m, n, k, ks)?;
+    check_bounds(
+        b.m,
+        b.n,
+        b.k,
+        ks,
+        tune.min_rows(),
+        tune.min_n(),
+        tune.max_n_tile(),
+    )?;
+    let evict = tune.evict().map(|v| v as u32);
+    let red_blk = (ks > 1)
+        .then(|| tune.red_min_blocks().map(|v| v as u32))
+        .flatten();
     Some(Bf16N256Site {
         mat,
-        x,
-        w,
-        m,
-        n,
-        k,
+        b,
         ks,
-        x_bf16,
-        form,
+        evict,
+        red_blk,
     })
 }
 
@@ -225,34 +259,27 @@ fn propose_for<const TARGET: usize>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !epi_supported(tree, at, site.mat, &epi) {
         return None;
     }
-    let split = site.ks > 1;
+    let (b, sk) = (site.b, site.ks > 1);
     let mm = CudaBf16N256 {
-        m: site.m,
-        n: site.n,
-        k: site.k,
+        m: b.m,
+        n: b.n,
+        k: b.k,
         ks: site.ks,
-        mode: if split { 0 } else { epi.mode },
-        x_bf16: site.x_bf16,
-        y_bf16: !split && epi.y_bf16,
-        o_bf16: !split && epi.o_bf16,
-        form: site.form,
+        mode: if sk { 0 } else { epi.mode },
+        x_bf16: b.x_bf16,
+        y_bf16: !sk && epi.y_bf16,
+        o_bf16: !sk && epi.o_bf16,
+        form: b.form,
+        evict: site.evict,
     };
-    if split {
+    if sk {
         return Some(vec![
-            Draft::new(
-                mm,
-                [Read::Node(site.x), Read::Node(site.w)],
-                site.ks * site.m * site.n,
-            ),
-            split_red_draft(false, site.m, site.n, site.ks, &epi, 0),
+            Draft::new(mm, [Read::Node(b.x), Read::Node(b.w)], site.ks * b.m * b.n),
+            split_red_draft(false, b.m, b.n, site.ks, &epi, 0, site.red_blk),
         ]);
     }
-    let kernel = mm;
-    let reads = [site.x, site.w]
-        .into_iter()
-        .chain(epi.other)
-        .chain(epi.bias2);
-    Some(vec![Draft::new(kernel, reads, site.m * site.n)])
+    let reads = [b.x, b.w].into_iter().chain(epi.other).chain(epi.bias2);
+    Some(vec![Draft::new(mm, reads, b.m * b.n)])
 }
 
 fn propose_bf16_n256(t: &Tree, a: T) -> Option<Vec<Draft>> {

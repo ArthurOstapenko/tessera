@@ -22,44 +22,77 @@ fn mxfp8_k32_rejects_wrap() {
 
 #[test]
 fn bf16_n256_bounds() {
-    assert!(bf16_n256::check_bounds(255, 256, 256, 1).is_none());
-    assert!(bf16_n256::check_bounds(256, 128, 256, 1).is_none());
-    assert!(bf16_n256::check_bounds(256, 272, 256, 1).is_none());
-    assert!(bf16_n256::check_bounds(256, 152, 256, 1).is_none());
-    assert!(bf16_n256::check_bounds(256, 256, 16, 1).is_none());
-    assert!(bf16_n256::check_bounds(256, 256, 256, 0).is_none());
-    assert!(bf16_n256::check_bounds(bf16_n256::MAX_M + 1, 256, 256, 1).is_none());
-    assert!(bf16_n256::check_bounds(256, 256, bf16_n256::MAX_K + 1, 1).is_none());
-    assert!(bf16_n256::check_bounds(1usize << 30, 256, 256, 4).is_none());
-    assert!(bf16_n256::check_bounds(256, 256, 1usize << 31, 64).is_none());
+    use bf16_n256 as b;
+    let check = |m, n, k, ks| b::check_bounds(m, n, k, ks, b::MIN_ROWS, b::MIN_N, b::MAX_N_TILE);
+    let sk = |m, n, k| b::pick_sk(m, n, k, b::TARGET_GROUPS);
+    for (m, n, k, ks) in [
+        (255, 256, 256, 1),
+        (256, 128, 256, 1),
+        (256, 272, 256, 1),
+        (256, 152, 256, 1),
+        (256, 256, 16, 1),
+        (256, 256, 256, 0),
+        (b::MAX_M + 1, 256, 256, 1),
+        (256, 256, b::MAX_K + 1, 1),
+        (1usize << 30, 256, 256, 4),
+        (256, 256, 1usize << 31, 64),
+    ] {
+        assert!(check(m, n, k, ks).is_none());
+    }
+    for (m, n, k, ks) in [
+        (2048, 256, 8192, 3),
+        (1536, 256, 8192, 4),
+        (512, 256, 8192, 12),
+    ] {
+        assert!(check(m, n, k, ks).is_some() && sk(m, n, k) == ks);
+    }
+    assert_eq!((sk(6144, 256, 8192), sk(2048, 256, 64)), (1, 1));
+    assert_eq!(b::pick_sk_for(2048, 256, 8192, 80), 5);
+    assert_eq!(b::pick_sk_for(2048, 256, 8192, 128), 8);
+}
 
-    assert!(bf16_n256::check_bounds(2048, 256, 8192, 3).is_some());
-    assert!(bf16_n256::check_bounds(1536, 256, 8192, 4).is_some());
-    assert!(bf16_n256::check_bounds(512, 256, 8192, 12).is_some());
-
-    assert_eq!(bf16_n256::pick_sk(2048, 256, 8192), 3);
-    assert_eq!(bf16_n256::pick_sk(1536, 256, 8192), 4);
-    assert_eq!(bf16_n256::pick_sk(512, 256, 8192), 12);
-    assert_eq!(bf16_n256::pick_sk(6144, 256, 8192), 1);
-    assert_eq!(bf16_n256::pick_sk(2048, 256, 64), 1);
-    assert_eq!(bf16_n256::pick_sk_for(2048, 256, 8192, 80), 5);
-    assert_eq!(bf16_n256::pick_sk_for(2048, 256, 8192, 128), 8);
+#[test]
+fn knobs_and_bounds() {
+    use tessera_device::Backend;
+    use tessera_lower::module::bare_bounds;
+    assert!(tessera_lower::knob_faults().is_empty());
+    assert!(tessera_lower::knobs().iter().all(|k| k.least < k.most));
+    let srcs = [
+        bf16_n256::SRC,
+        crate::mxfp8_decode::SRC,
+        crate::mxfp8_prefill::SRC,
+        crate::relu2::MOE_RELU2_PF,
+        crate::shared_relu2::SHARED_RELU2,
+        crate::mxfp8_narrow::SRC,
+    ];
+    assert!(srcs.into_iter().all(|s| bare_bounds(s, Backend::Cuda) == 0));
+    let mut kn = tessera_lower::Knobs::default();
+    let bad = [
+        ("cuda_mxfp8_decode:evict", 2),
+        ("cuda_mm_mxfp8_prefill:mm128_min_blocks", 3),
+        ("cuda_mm_bf16_n256:red_min_blocks", 7),
+        ("picked_trellis_relu2_prefill:up_min_blocks", 3),
+        ("trellis_shared_relu2:evict", 2),
+        ("mxfp8_narrow:min_narrow_k", 128),
+    ];
+    assert!(bad.into_iter().all(|(k, v)| kn.set(k, v).is_err()));
 }
 
 #[test]
 fn mxfp8_decode_rejects_wrap() {
-    use crate::gemv_mxfp8 as r2;
-    use crate::mxfp8_decode as dec;
-
-    assert!(r2::check_bounds(0, 2048).is_none());
-    assert!(r2::check_bounds(2048, 0).is_none());
-    assert!(r2::check_bounds(2048, 128).is_none());
-    assert!(r2::check_bounds(r2::MAX_N + 1, 2048).is_none());
-    assert!(r2::check_bounds(1usize << 32, 2048).is_none());
-    assert!(r2::check_bounds(2048, r2::MAX_K + 1).is_none());
-    assert!(r2::check_bounds(2048, 1usize << 32).is_none());
+    use crate::{gemv_mxfp8 as r2, mxfp8_decode as dec};
+    for (n, k) in [
+        (0, 2048),
+        (2048, 0),
+        (2048, 128),
+        (r2::MAX_N + 1, 2048),
+        (1usize << 32, 2048),
+        (2048, r2::MAX_K + 1),
+        (2048, 1usize << 32),
+    ] {
+        assert!(r2::check_bounds(n, k).is_none());
+    }
     assert!(r2::check_bounds(8192, 8192).is_some());
-
     assert!(dec::check_bounds(0, 2048, 2048).is_none());
     assert!(dec::check_bounds(dec::MAX_M + 1, 2048, 2048).is_none());
     assert!(dec::check_bounds(1, dec::MAX_N + 1, 2048).is_none());

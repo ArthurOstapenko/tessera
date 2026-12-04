@@ -569,6 +569,53 @@ fn run_prefill_case(c: (bool, bool, usize, usize, usize, &str, &str)) {
 }
 
 #[test]
+fn prefill_knobs() {
+    let run = |m, n, k, fav: &str, kvs: &[&str]| {
+        let mut d = Device::default()
+            .on(gb10())
+            .pinned(pins_mx8(BF16_FORM, BF16_FORM));
+        d = d.with_compute(Compute::Bf16).favoring(fav);
+        for s in kvs {
+            d.knobs
+                .parse(&format!("cuda_mm_mxfp8_prefill:{s}"))
+                .unwrap();
+        }
+        lower(&mm_graph(n, k, false, DType::Bf16), 0, &[(Rows, m)], &d).unwrap()
+    };
+    let pfx = |s: &tessera_lower::Step| match s.kernel.source() {
+        tessera_lower::Source::Fixed { text, .. } => {
+            text[Backend::Cuda].split_once("using ").unwrap().0
+        }
+        _ => panic!(),
+    };
+    let (k128, k256) = ("cuda_mm_mxfp8_128", "cuda_mm_mxfp8_256x128");
+    let p0 = run(512, 256, 1024, k128, &[]);
+    assert!(p0.steps.len() == 3 && p0.steps.iter().all(|s| !pfx(s).contains("CMX_")));
+    let ovr = &[
+        "evict=0",
+        "prep_min_blocks=8",
+        "mm128_min_blocks=2",
+        "red_min_blocks=8",
+    ];
+    let p1 = run(512, 256, 1024, k128, ovr);
+    assert!(pfx(&p1.steps[0]).contains("#define CMX_EVICT 0"));
+    assert!(pfx(&p1.steps[0]).contains("#define CMX_PREP_MIN_BLK 8"));
+    assert!(pfx(&p1.steps[1]).contains("#define CMX_128_MIN_BLK 2"));
+    assert!(pfx(&p1.steps[2]).contains("#define CMX_RED_MIN_BLK 8"));
+    let diff = |(a, b): (&tessera_lower::Step, &tessera_lower::Step)| {
+        a.kernel.load_key() != b.kernel.load_key()
+    };
+    assert!(p0.steps.iter().zip(&p1.steps).all(diff));
+    let ks = &["min_groups_128=1", "target_sk_groups=1"];
+    assert_eq!(run(512, 256, 1024, k128, ks).steps.len(), 2);
+    let has = |p: tessera_lower::Plan, nm| p.steps.iter().any(|s| s.kernel.name() == nm);
+    assert!(!has(run(64, 256, 512, k128, &[]), k128));
+    assert!(has(run(64, 256, 512, k128, &["min_rows_128=64"]), k128));
+    let k2 = &["min_rows_256=128", "min_groups_256=1"];
+    assert!(has(run(128, 256, 512, k256, k2), k256));
+}
+
+#[test]
 fn mxfp8_prefill_cuda_parity() {
     if picked() != Some(Backend::Cuda) {
         return;

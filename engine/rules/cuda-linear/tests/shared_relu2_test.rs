@@ -655,6 +655,29 @@ fn cuda_small_range_up() {
 }
 
 #[test]
+fn sr2_evict_knob() {
+    let g = r2_graph(1024, 256, true);
+    let base = Device::default()
+        .on(plat("sm_121a", 96 * 1024))
+        .pinned(Pins::all(named("trellis_k4_mul1_rot").unwrap()))
+        .with_compute(Compute::Bf16)
+        .favoring("trellis_shared_relu2");
+    let mut ov = base.clone();
+    ov.knobs.set("trellis_shared_relu2:evict", 0).unwrap();
+    let (s0, s1) = (sr2_steps(&g, 1, &base), sr2_steps(&g, 1, &ov));
+    assert_eq!(s0.len(), 2);
+    for ((_, t0, _, _), (_, t1, _, _)) in s0.iter().zip(&s1) {
+        assert!(!t0.contains("#define SR2_EVICT 0") && t1.contains("#define SR2_EVICT 0"));
+    }
+    let key = |d| {
+        lower(&g, 0, &[(Rows, 1)], d).unwrap().steps[0]
+            .kernel
+            .load_key()
+    };
+    assert_ne!(key(&base), key(&ov));
+}
+
+#[test]
 fn cuda_small_range_fuse() {
     check_cuda_range(true, 2.0f32.powi(-32));
 }

@@ -227,6 +227,35 @@ fn check_parity(
 }
 
 #[test]
+fn narrow_knobs() {
+    let mut plat = Platform::host(Limits {
+        lanes: 32,
+        group_bytes: 48 * 1024,
+        ..Limits::assumed()
+    });
+    (plat.backend, plat.arch, plat.units, plat.bandwidth) =
+        ("cuda".into(), "sm_120".into(), 188, 1792e9);
+    let base = Device::guess(&Settings::default())
+        .on(plat)
+        .pinned(pin_projs(1, BF16_FORM, named("mxfp8").unwrap()))
+        .with_compute(Compute::Bf16)
+        .favoring("cuda_gemv_mxfp8_narrow");
+    let has = |n, k, kv: Option<(&str, u64)>| {
+        let mut dev = base.clone();
+        if let Some((nm, v)) = kv {
+            dev.knobs.set(nm, v).unwrap();
+        }
+        lower(&proj_graph(&[n], k), 0, &[(Rows, 1)], &dev)
+            .unwrap()
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "cuda_gemv_mxfp8_narrow")
+    };
+    assert!(!has(768, 8192, None) && has(768, 8192, Some(("mxfp8_narrow:max_narrow_n", 1024))));
+    assert!(has(256, 2048, None) && !has(256, 2048, Some(("mxfp8_narrow:min_narrow_k", 4096))));
+}
+
+#[test]
 fn mxfp8_narrow_parity() {
     let Some(settings) = cuda_live() else {
         return;

@@ -10,7 +10,7 @@ use tessera_lower::{
     load_key,
 };
 
-const SRC: &str = include_str!("mxfp8_narrow.cu");
+pub(crate) const SRC: &str = include_str!("mxfp8_narrow.cu");
 const MAX_NARROW_N: usize = 512;
 const MIN_NARROW_K: usize = 2048;
 const MIN_MULTI_N: usize = 512;
@@ -26,6 +26,8 @@ tessera_lower::knob_table! {
     min_blocks = 2, knob 1..=8;
     load_hint = 0, knob 0..=2;
     unroll = 8, knob 1..=8;
+    max_narrow_n = MAX_NARROW_N, knob 0..=8192;
+    min_narrow_k = MIN_NARROW_K, knob 256..=16384;
 }
 
 tessera_lower::knob_table! {
@@ -149,16 +151,12 @@ fn kernel_source(k: &Mxfp8Gemv) -> Source {
 }
 
 fn kernel_shape(k: &Mxfp8Gemv) -> Shape {
-    let across = if k.count == 1 {
-        k.ns[0]
-    } else {
+    let grid_x = if k.count > 1 {
         k.total_n() / k.warps
+    } else {
+        k.ns[0]
     };
-    Shape::Grid {
-        across,
-        down: 1,
-        threads: k.warps * 32,
-    }
+    Shape::grid((grid_x, 1), k.warps * 32)
 }
 
 fn kernel_launches(k: &Mxfp8Gemv, step: &Step) -> Vec<Launch> {
@@ -224,16 +222,22 @@ fn kernel_load(k: &Mxfp8Gemv, _: usize) -> Option<Load> {
     })
 }
 
-fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site = match_matmul(tree, at, "mxfp8", 1024)?;
-    if site.m != 1 || site.n == 0 || site.n > MAX_NARROW_N || site.k < MIN_NARROW_K {
-        return None;
-    }
-    let target = Target {
+fn row1<'a>(tree: &'a Tree<'_>) -> Target<'a> {
+    Target {
         rows: 1,
         chip: &tree.chip,
-    };
-    let tune = NarrowTune::at(&tree.knobs, target);
+    }
+}
+
+fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let site = match_matmul(tree, at, "mxfp8", 1024)?;
+    if site.m != 1 || site.n == 0 {
+        return None;
+    }
+    let tune = NarrowTune::at(&tree.knobs, row1(tree));
+    if site.n > tune.max_narrow_n() || site.k < tune.min_narrow_k() {
+        return None;
+    }
     let chunks = site.k / 1024;
     let kernel = Mxfp8Gemv {
         count: 1,
@@ -309,11 +313,7 @@ fn find_siblings(tree: &Tree, at: T, warps: usize) -> Option<SiblingGroup> {
 }
 
 pub(crate) fn has_multi_sibling(tree: &Tree, at: T) -> bool {
-    let target = Target {
-        rows: 1,
-        chip: &tree.chip,
-    };
-    let warps = MultiTune::at(&tree.knobs, target).warps();
+    let warps = MultiTune::at(&tree.knobs, row1(tree)).warps();
     let Some(first) = match_matmul(tree, at, "mxfp8", 1024) else {
         return false;
     };
@@ -355,11 +355,7 @@ pub(crate) fn has_multi_sibling(tree: &Tree, at: T) -> bool {
 }
 
 fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let target = Target {
-        rows: 1,
-        chip: &tree.chip,
-    };
-    let tune = MultiTune::at(&tree.knobs, target);
+    let tune = MultiTune::at(&tree.knobs, row1(tree));
     let warps = tune.warps();
     let (first, group) = find_siblings(tree, at, warps)?;
     let mut ns = [0usize; 3];

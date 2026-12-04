@@ -9,6 +9,12 @@ constexpr u32 DTR_TILE = trellis::MX8_TILE, DTR_STRIDE = 8u * DTR_TILE;
 #else
 #define DTR_MX8 0
 #endif
+#ifndef SR2_THREADS
+#define SR2_THREADS 256
+#endif
+#ifndef SR2_EVICT
+#define SR2_EVICT 1
+#endif
 #ifndef SR2_DEC_T1_BLK
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
 #define SR2_DEC_T1_BLK 4
@@ -71,14 +77,26 @@ static __device__ __forceinline__ u8 sr2_f16_shift(float v[4]) {
 }
 static __device__ __forceinline__ u64 sr2_dec_evict_pol() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u64 pol; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol)); return pol;
+    u64 pol;
+#if SR2_EVICT
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+#else
+    asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
+#endif
+    return pol;
 #else
     return 0ull;
 #endif
 }
 static __device__ __forceinline__ u32 sr2_dec_ld_evict(const u8* p, u64 pol) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u32 out; asm("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(out) : "l"(p), "l"(pol)); return out;
+    u32 out;
+#if SR2_EVICT
+    asm("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(out) : "l"(p), "l"(pol));
+#else
+    asm("ld.global.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(out) : "l"(p), "l"(pol));
+#endif
+    return out;
 #else
     (void)pol; return trellis::ld_nc_u32(p);
 #endif
@@ -129,7 +147,7 @@ static __device__ __forceinline__ void sr2_dec_mma(const void* x_raw, const u8* 
         }
     } else {
         const u8* gb = sr2_mat(w) + local * TB; bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
-        u32 nw[8]; trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw); trellis::word_map wm = trellis::map_word<4u>(lane);
+        u32 nw[8]; trellis::blk_load_k2<K2, SR2_EVICT != 0>(gb, tid, aligned, nw); trellis::word_map wm = trellis::map_word<4u>(lane);
         for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
             u32 nb = min(CHUNK, blk_per - c0); if (c0 > 0u) prim::block_sync();
             u32 wpb = (nb <= 2u) ? (8u / nb) : 2u, b = j / wpb, r_base = j - b * wpb;
@@ -146,7 +164,7 @@ static __device__ __forceinline__ void sr2_dec_mma(const void* x_raw, const u8* 
             for (u32 g = 0u; g < nb; g++) {
                 if (g > 0u) prim::block_sync();
                 trellis::blk_store<4u>(nw, tid, sm.k.wtiles); prim::block_sync();
-                if (c0 + g + 1u < blk_per) { gb += sG; trellis::blk_load<4u, true>(gb, tid, aligned, nw); }
+                if (c0 + g + 1u < blk_per) { gb += sG; trellis::blk_load<4u, SR2_EVICT != 0>(gb, tid, aligned, nw); }
                 u8 sh_l = (lane < nr) ? sm.k.bsh[g * 8u * NT + lane] : 127u;
                 if (!__any_sync(0xFFFFFFFFu, sh_l != 127u)) trellis::blk_mma<4u, trellis::BOOK_MUL1, NT>(sm.k.wtiles, xb, nb * 512u, j, lane, wm, acc);
                 else {
@@ -193,7 +211,7 @@ static __device__ __forceinline__ void sr2_dec_body(const void* x, const u8* w, 
     } else if constexpr (NT == 1u) { if (j < nr) { float v[4]; trellis::load4(&sm.out[j][lane << 2u], v); sr2_dec_emit<RELU2, ROT_OUT>(v, svh, suh_dn, out, r0 + j, ob, m, n, lane); } }
     else { for (u32 r = j; r < nr; r += 8u) { float v[4]; trellis::load4(&sm.out[r][lane << 2u], v); sr2_dec_emit<RELU2, ROT_OUT>(v, svh, suh_dn, out, r0 + r, ob, m, n, lane); } }
 }
-#define SR2_DEC_DEF(NAME, NT, PREROT, SPLIT, RELU2, ROT_OUT, MIN_BLK) extern "C" __global__ __launch_bounds__(256, MIN_BLK) void NAME(const void* x, const u8* w, const float* suh, const float* svh, const float* suh_dn, trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, float* part, u32* cnt) { __shared__ sr2_dec_smem<NT, PREROT> sm; sr2_dec_body<NT, PREROT, SPLIT, RELU2, ROT_OUT>(x, w, suh, svh, suh_dn, out, part, cnt, m, n, k, ks, sm); }
+#define SR2_DEC_DEF(NAME, NT, PREROT, SPLIT, RELU2, ROT_OUT, MIN_BLK) extern "C" __global__ __launch_bounds__(SR2_THREADS, MIN_BLK) void NAME(const void* x, const u8* w, const float* suh, const float* svh, const float* suh_dn, trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, float* part, u32* cnt) { __shared__ sr2_dec_smem<NT, PREROT> sm; sr2_dec_body<NT, PREROT, SPLIT, RELU2, ROT_OUT>(x, w, suh, svh, suh_dn, out, part, cnt, m, n, k, ks, sm); }
 #define SR2_DEC_PAIR(BASE, NT, PREROT, RELU2, ROT_OUT, BLK) SR2_DEC_DEF(BASE, NT, PREROT, false, RELU2, ROT_OUT, BLK) SR2_DEC_DEF(BASE##s, NT, PREROT, true, RELU2, ROT_OUT, BLK)
 SR2_DEC_PAIR(dtr_sr2_up_mul1_t1, 1u, false, true, true, SR2_DEC_T1_BLK)
 SR2_DEC_PAIR(dtr_sr2_up_mul1_t2, 2u, false, true, true, SR2_DEC_T2_BLK)
@@ -322,8 +340,8 @@ template <u32 NT, bool SPLIT, bool RELU2, bool ROT_OUT> static __device__ __forc
         if constexpr (ROT_OUT) { prim::block_sync(); u32 rt = (r0_e >> 6u) + (h >> 3u), n_v4 = n_ti * (DTR_TILE >> 2u), sub_ti = ((r0_e >> 3u) & 7u) + (h & 7u); uint4* dst = reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) + (u64(rt) * nblk_e + ob_e) * DTR_STRIDE + sub_ti * DTR_TILE); const uint4* src = reinterpret_cast<const uint4*>(sm.e.rot); for (u32 i = tid; i < n_v4; i += 256u) dst[i] = src[i]; }
     }
 }
-#define SR2_PRE_DEF(NAME, NT, RELU2, ROT_OUT, MIN_BLK) extern "C" __global__ __launch_bounds__(256, MIN_BLK) void NAME(const float* xpre, const u8* w, const float* svh, const float* suh_dn, trellis::y_t* out, u32 m, u32 n, u32 k) { __shared__ sr2_pre_smem<NT, ROT_OUT> sm; sr2_pre_body<NT, false, RELU2, ROT_OUT>(xpre, w, svh, suh_dn, out, m, n, k, 1u, nullptr, nullptr, sm); }
-#define SR2_PRE_SK_DEF(NAME, NT, RELU2, ROT_OUT, MIN_BLK) extern "C" __global__ __launch_bounds__(256, MIN_BLK) void NAME(const float* xpre, const u8* w, const float* svh, const float* suh_dn, trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, float* part, u32* cnt) { __shared__ sr2_pre_smem<NT, ROT_OUT> sm; sr2_pre_body<NT, true, RELU2, ROT_OUT>(xpre, w, svh, suh_dn, out, m, n, k, ks, part, cnt, sm); }
+#define SR2_PRE_DEF(NAME, NT, RELU2, ROT_OUT, MIN_BLK) extern "C" __global__ __launch_bounds__(SR2_THREADS, MIN_BLK) void NAME(const float* xpre, const u8* w, const float* svh, const float* suh_dn, trellis::y_t* out, u32 m, u32 n, u32 k) { __shared__ sr2_pre_smem<NT, ROT_OUT> sm; sr2_pre_body<NT, false, RELU2, ROT_OUT>(xpre, w, svh, suh_dn, out, m, n, k, 1u, nullptr, nullptr, sm); }
+#define SR2_PRE_SK_DEF(NAME, NT, RELU2, ROT_OUT, MIN_BLK) extern "C" __global__ __launch_bounds__(SR2_THREADS, MIN_BLK) void NAME(const float* xpre, const u8* w, const float* svh, const float* suh_dn, trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, float* part, u32* cnt) { __shared__ sr2_pre_smem<NT, ROT_OUT> sm; sr2_pre_body<NT, true, RELU2, ROT_OUT>(xpre, w, svh, suh_dn, out, m, n, k, ks, part, cnt, sm); }
 #define SR2_PRE_SET(BASE, NT, BLK) SR2_PRE_DEF(BASE, NT, false, false, BLK) SR2_PRE_DEF(BASE##r, NT, true, true, BLK) SR2_PRE_DEF(BASE##u, NT, true, false, BLK) SR2_PRE_SK_DEF(BASE##s, NT, false, false, BLK) SR2_PRE_SK_DEF(BASE##rs, NT, true, true, BLK) SR2_PRE_SK_DEF(BASE##us, NT, true, false, BLK)
 #if !defined(SR2_ONLY_NT) || SR2_ONLY_NT == 4
 SR2_PRE_SET(dtr_sr2_pre_mul1_t4, 4u, SR2_PRE_T4_BLK)

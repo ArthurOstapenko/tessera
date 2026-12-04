@@ -9,15 +9,21 @@ use tessera_graph::{Act, Order, Stage};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, THREADS, weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 
-const SHARED_RELU2: &str = include_str!("shared_relu2.cu");
+pub(crate) const SHARED_RELU2: &str = include_str!("shared_relu2.cu");
 tessera_device::device_module!(
     shared_relu2_source,
     shared_relu2_source_with = Cuda("shared_relu2.kernel", SHARED_RELU2)
 );
+
+tessera_lower::knob_table! {
+    kernel "trellis_shared_relu2" as SharedRelu2Tune;
+    evict, knob 0..=1, unset;
+}
 
 const RULE: &str = "trellis_turned";
 const DEC_UP_ROT: u8 = 0;
@@ -144,6 +150,7 @@ fn sr2_source(k: &SharedRelu2) -> Source {
         defs.extend(on.then_some((name, val)));
     }
     defs.extend(k.2.2.map(|v| (bd, v as usize)));
+    defs.extend(k.5.map(|v| ("SR2_EVICT", v as usize)));
     let io = io_defs(defs, k.3 & F_X != 0, k.3 & F_Y != 0, false);
     shared_relu2_source_with(sr2_entry(k), io)
 }
@@ -161,7 +168,7 @@ fn sr2_source(k: &SharedRelu2) -> Source {
     source = sr2_source(self),
     launches = sr2_launches,
     load = sr2_load,
-    load_key = tessera_lower::load_key((self.0, self.1, self.2, self.3, self.4.name())),
+    load_key = tessera_lower::load_key((self.0, self.1, self.2, self.3, self.4.name(), self.5)),
     unproven,
 )]
 struct SharedRelu2(
@@ -170,6 +177,7 @@ struct SharedRelu2(
     (usize, usize, Option<u32>),
     u8,
     &'static dyn Stored,
+    Option<u32>,
 );
 
 fn sr2_load(k: &SharedRelu2, _: usize) -> Option<Load> {
@@ -235,10 +243,11 @@ fn sr2_draft(
     kind: u8,
     cfg: (usize, usize, Option<u32>),
     flags: u8,
+    evict: Option<u32>,
     reads: impl IntoIterator<Item = Read>,
     out_len: usize,
 ) -> Draft {
-    let kern = SharedRelu2(kind, [d.m, d.n, d.k], cfg, flags, d.form);
+    let kern = SharedRelu2(kind, [d.m, d.n, d.k], cfg, flags, d.form, evict);
     let mut draft = Draft::new(kern, reads, out_len);
     if cfg.0 > 1 {
         let cnt = (d.n / BLOCK) * d.m.div_ceil(cfg.1);
@@ -279,20 +288,35 @@ fn plan_decode(
         None => dtr_tile(tree, RULE, up.m),
     };
     let blk = tune.min_blocks().map(|v| v as u32);
+    let tgt = Target {
+        rows: up.m as u64,
+        chip: &tree.chip,
+    };
+    let evict = SharedRelu2Tune::at(&tree.knobs, tgt)
+        .evict()
+        .map(|v| v as u32);
     let cfg = (sr2_ks(up.m, up.n, up.k, tree, 240), tile, blk);
     let uf = rf | if up.x_bf16 { F_X } else { 0 };
     let Some(dn) = down else {
         let r = [up.x, up.w, su_u, sv_u].map(Read::Node);
-        return Ok(vec![sr2_draft(up, DEC_UP_RELU2, cfg, uf, r, up.m * up.n)]);
+        return Ok(vec![sr2_draft(
+            up,
+            DEC_UP_RELU2,
+            cfg,
+            uf,
+            evict,
+            r,
+            up.m * up.n,
+        )]);
     };
     let [su_d, sv_d] = dn.turn.ok_or("shared_down missing rotation")?;
     let ur = [up.x, up.w, su_u, sv_u, su_d].map(Read::Node);
     let up_len = up.m * (up.n / 2) + up.m * (up.n / BLOCK);
-    let up_d = sr2_draft(up, DEC_UP_ROT, cfg, uf, ur, up_len);
+    let up_d = sr2_draft(up, DEC_UP_ROT, cfg, uf, evict, ur, up_len);
     let dcfg = (sr2_ks(dn.m, dn.n, dn.k, tree, 288), tile, blk);
     let dr = [Read::Draft(0), Read::Node(dn.w), Read::Node(sv_d)];
     let df = if dn.y_bf16 { F_Y } else { 0 };
-    let dn_d = sr2_draft(dn, DEC_DN_PREROT, dcfg, df, dr, dn.m * dn.n);
+    let dn_d = sr2_draft(dn, DEC_DN_PREROT, dcfg, df, evict, dr, dn.m * dn.n);
     Ok(vec![up_d, dn_d])
 }
 
@@ -345,14 +369,14 @@ fn plan_prefill(
     let reads = ur.into_iter().chain(dn_turn.map(|t| Read::Node(t[0])));
     let ublk = pre_blk(tune, tile);
     let cfg = (sr2_pre_ks(up, tile, ublk, false, tree), tile, ublk);
-    out.push(sr2_draft(up, kind, cfg, rf, reads, len));
+    out.push(sr2_draft(up, kind, cfg, rf, None, reads, len));
     if let (Some(dn), Some([_, sv_d])) = (down, dn_turn) {
         let dt = resolve_tile(tree, RULE, dn.m, dn.n, false)?;
         let df = if dn.y_bf16 { F_Y } else { 0 };
         let dr = [Read::Draft(1), Read::Node(dn.w), Read::Node(sv_d)];
         let dblk = pre_blk(tune, dt);
         let dcfg = (sr2_pre_ks(dn, dt, dblk, true, tree), dt, dblk);
-        out.push(sr2_draft(dn, PRE_DN, dcfg, df, dr, dn.m * dn.n));
+        out.push(sr2_draft(dn, PRE_DN, dcfg, df, None, dr, dn.m * dn.n));
     }
     Ok(out)
 }
