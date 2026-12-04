@@ -596,6 +596,7 @@ pub(crate) struct Kwargs {
     /// An alias. `enable_thinking` wins when both are set.
     pub(crate) thinking: Option<bool>,
     pub(crate) clear_thinking: Option<bool>,
+    pub(crate) preserve_thinking: Option<bool>,
     #[serde(default, deserialize_with = "effort")]
     pub(crate) reasoning_effort: Option<String>,
     #[serde(flatten)]

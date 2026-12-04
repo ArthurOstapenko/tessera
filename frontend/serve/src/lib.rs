@@ -159,9 +159,20 @@ fn render(
     let switch = kwargs.enable_thinking.or(kwargs.thinking);
     let (think, effort) =
         tessera_chat::choose_effort(switch, effort, model.default_effort.as_deref());
+    let clear_thinking = match (kwargs.clear_thinking, kwargs.preserve_thinking) {
+        (Some(clear), Some(preserve)) if clear == preserve => {
+            return Err(bad(
+                "`clear_thinking` and `preserve_thinking` contradict each other",
+                "chat_template_kwargs",
+            ));
+        }
+        (Some(clear), _) => Some(clear),
+        (None, Some(preserve)) => Some(!preserve),
+        (None, None) => None,
+    };
     let options = RenderOptions {
         think,
-        clear_thinking: kwargs.clear_thinking,
+        clear_thinking,
         reasoning_effort: effort,
         tools: &tools,
     };

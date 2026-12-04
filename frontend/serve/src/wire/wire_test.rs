@@ -1,9 +1,9 @@
-use crate::mocks::{MockGenerator, call, json, loaded, loaded_with};
+use crate::mocks::{MockGenerator, MockTokens, call, json, loaded, loaded_as, loaded_with};
 use crate::wire::{ResponseFormat, parse_args};
 use serde_json::json;
 use std::sync::Arc;
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::Format;
+use tessera_tasks::api::{Format, Tokens};
 
 #[test]
 fn formats_parse() {
@@ -135,16 +135,54 @@ fn truncated_args_recover() {
     }
 }
 
+fn check_thinking_kwargs() {
+    for strict in [false, true] {
+        let mock = Arc::new(MockGenerator::default());
+        let slot = loaded_as(&mock, |m| {
+            m.info.context = 64;
+            m.strict = strict;
+        });
+        let msg = json!([{"role": "user", "content": "hi"}]);
+        for (kwargs, want) in [
+            (json!({"clear_thinking": false}), "user:hi|clear=false"),
+            (json!({"preserve_thinking": true}), "user:hi|clear=false"),
+            (json!({"preserve_thinking": false}), "user:hi|clear=true"),
+            (
+                json!({"clear_thinking": false, "preserve_thinking": true}),
+                "user:hi|clear=false",
+            ),
+            (
+                json!({"clear_thinking": true, "preserve_thinking": false}),
+                "user:hi|clear=true",
+            ),
+        ] {
+            let body = json!({"messages": msg, "chat_template_kwargs": kwargs});
+            let (status, got) = json(&slot, "/tokenize", Some(body.clone()));
+            assert_eq!((status, &got["count"]), (200, &json!(want.len())));
+            assert_eq!(json(&slot, "/v1/chat/completions", Some(body)).0, 200);
+            assert_eq!(MockTokens.decode(&mock.prompt.lock().unwrap()), want);
+        }
+        for bad in [
+            json!({"clear_thinking": true, "preserve_thinking": true}),
+            json!({"clear_thinking": false, "preserve_thinking": false}),
+        ] {
+            let body = json!({"messages": msg, "chat_template_kwargs": bad});
+            for path in ["/tokenize", "/v1/chat/completions"] {
+                let (status, err) = json(&slot, path, Some(body.clone()));
+                assert_eq!(
+                    (status, &err["error"]["param"]),
+                    (400, &json!("chat_template_kwargs"))
+                );
+            }
+        }
+        let bad = json!({"messages": msg, "chat_template_kwargs": {"preserve_thinking": "no"}});
+        assert_eq!(json(&slot, "/v1/chat/completions", Some(bad)).0, 400);
+    }
+}
+
 #[test]
 fn clear_thinking_forwards() {
-    let slot = loaded(&Arc::new(MockGenerator::default()), true);
-    let body = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "chat_template_kwargs": {"clear_thinking": false},
-    });
-    let (status, got) = json(&slot, "/tokenize", Some(body));
-    assert_eq!(status, 200);
-    assert_eq!(got["count"], "user:hi|clear=false".len());
+    check_thinking_kwargs();
 }
 
 #[test]
