@@ -1,6 +1,6 @@
 use crate::mocks::{MockChat, MockGenerator, MockTokens, call, exchange, json, loaded, on_chat};
 use crate::ranks::Ranks;
-use crate::start::{Options, model_sampling, panic_message, spawn_worker, worker_name};
+use crate::start::{Options, model_sampling, panic_message, sampled, spawn_worker, worker_name};
 use crate::task::{Load, ready_line};
 use crate::{Fault, Model, Models, Slot};
 use serde_json::{Value, json};
@@ -64,8 +64,14 @@ fn health_boot_phases() {
     bucket.finish();
     warm.finish();
 
+    let dir = tessera_testkit::scratch(&format!("boot-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sidecar = dir.join("generation_config.json");
+    std::fs::write(sidecar, r#"{"temperature": 0.5}"#).unwrap();
     let options = Options {
         name: Some("m".into()),
+        model: dir,
+        model_sampling: true,
         ..Options::default()
     };
     let info = Info {
@@ -73,7 +79,7 @@ fn health_boot_phases() {
         context: 16,
     };
     let mut load = Load::new(&options, info, &slot, outer, None, &models.turns);
-    load.sampling.temperature = Some(0.5);
+    load.sampling = sampled(&options).unwrap();
     load.fill(Arc::new(MockTokens), |_| {});
     assert_eq!(slot.get().unwrap().default_sampling.temperature, Some(0.5));
     assert!(open.steps().is_empty());
@@ -241,7 +247,7 @@ fn sampling_defaults_flag() {
     let file = dir.join("generation_config.json");
     let _ = std::fs::remove_file(&file);
     o.model = dir.clone();
-    assert!(model_sampling(&o).is_err());
+    assert!(model_sampling(&o).is_err_and(|e| e.contains("set the recipe")));
     let read = |text: &str| {
         std::fs::write(&file, text).unwrap();
         model_sampling(&o)
@@ -279,10 +285,21 @@ fn sampling_defaults_flag() {
     o.model = dir.join("m.gguf");
     std::fs::write(&o.model, b"").unwrap();
     assert_eq!(model_sampling(&o).map(|d| d.top_p), Ok(Some(0.5)));
+    // The recipe table alone stands in for a missing file.
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(model_sampling(&o).map(|d| d.top_p), Ok(Some(0.5)));
     assert!(o.switch("--stage-weights") && o.stage_weights);
     assert!(o.flag("--reads", "direct".into()).is_some());
     assert_eq!(o.reads, Some(tessera_engine::Reads::Direct));
     assert!(o.flag("--reads", "cached".into()).is_some());
     assert_eq!(o.reads, Some(tessera_engine::Reads::Cached));
     assert!(o.flag("--reads", "bogus".into()).is_none());
+    // An array file fails even under recipe values.
+    std::fs::write(&file, "[]").unwrap();
+    assert!(model_sampling(&o).is_err());
+    // `load` checks these defaults before the device setup.
+    o.model_sampling = true;
+    let models = served(Arc::new(OnceLock::new()), Fault::default());
+    let got = crate::start::load(o, Arc::new(OnceLock::new()), &models.turns);
+    assert!(got.is_err_and(|e| e.contains("--sampling-defaults model")));
 }

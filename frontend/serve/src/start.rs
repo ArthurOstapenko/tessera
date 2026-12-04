@@ -617,7 +617,9 @@ pub(crate) fn check_auth(
 }
 
 /// Loads the model into `slot`.
-fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), String> {
+pub(crate) fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), String> {
+    // Sampling defaults fail first, ahead of the device setup.
+    let sampling = sampled(&options)?;
     let mut settings = tessera_frontend_settings::read();
     settings.names = options.names.clone().or(settings.names);
     settings.weight_streaming |= options.allow_weight_streaming;
@@ -643,11 +645,17 @@ fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), Stri
     let step = (options.progress).step(format!("load {name}"), Unit::Items, None);
     options.progress = step.progress();
     let mut load = Load::new(&options, info, &slot, step, settings.asks.clone(), turns);
-    if options.model_sampling && options.ranks.rank() == 0 {
-        load.sampling = model_sampling(&options)?;
-    }
+    load.sampling = sampling;
     let picked = task::pick(&options).and_then(|e| task::hooks(&options, e).map(|_| e));
     picked.and_then(|entry| (entry.open)(&load, settings))
+}
+
+/// The model's sampling defaults, read on rank 0 only.
+pub(crate) fn sampled(o: &Options) -> Result<SamplingDefaults, String> {
+    match o.model_sampling && o.ranks.rank() == 0 {
+        true => model_sampling(o),
+        false => Ok(SamplingDefaults::default()),
+    }
 }
 
 /// The model's `generation_config.json` sampling values, checked like a request's.
@@ -659,6 +667,10 @@ pub(crate) fn model_sampling(o: &Options) -> Result<SamplingDefaults, String> {
         false => o.model.join(FILE),
     };
     let at = |e: String| format!("--sampling-defaults model: {}: {e}", path.display());
+    // An existing file must hold a JSON object.
+    if let Ok(own) = std::fs::read_to_string(&path) {
+        serde_json::from_str::<serde_json::Map<_, _>>(&own).map_err(|e| at(e.to_string()))?;
+    }
     let text = o
         .config
         .merged(FILE, &path)
