@@ -22,6 +22,8 @@ tessera_registry::knob_table! {
     kernel "cuda_delta_rows";
     dec_max_rows = DEC_MAX_ROWS, knob 0..=16;
     one_row = 1, knob 0..=1;
+    wide_rows = 1, knob 0..=65536;
+    wide_peek_rows = 4, knob 0..=65536;
     wy_min_rows = WY_MIN_ROWS, knob 17..=65536;
 }
 
@@ -49,6 +51,7 @@ kernel_file! {
 enum DeltaMode {
     One128,
     Dec128,
+    Wide128,
     Chunk128,
     Chunk64,
     Wy128,
@@ -59,6 +62,7 @@ impl DeltaMode {
         match (erase, bf16, self) {
             (true, _, Self::One128) => "cuda_delta_one128",
             (true, _, Self::Dec128) => "cuda_delta_dec128",
+            (true, _, Self::Wide128) => "cuda_delta_wide128",
             (true, _, Self::Chunk128) => "cuda_delta_128",
             (true, _, Self::Chunk64) => "cuda_delta_64",
             (true, _, Self::Wy128) => "cuda_delta_wy128",
@@ -70,7 +74,7 @@ impl DeltaMode {
             (false, true, Self::Dec128) => "cuda_ssm_dec128_bf16",
             (false, true, Self::Chunk128) => "cuda_ssm_128_bf16",
             (false, true, Self::Chunk64) => "cuda_ssm_64_bf16",
-            (false, _, Self::Wy128) => unreachable!(),
+            (false, _, Self::Wide128 | Self::Wy128) => unreachable!(),
         }
     }
 
@@ -83,7 +87,7 @@ impl DeltaMode {
 
     fn group(self) -> [usize; 2] {
         match self {
-            Self::One128 | Self::Dec128 => [128, 64],
+            Self::One128 | Self::Dec128 | Self::Wide128 => [128, 64],
             Self::Chunk128 | Self::Chunk64 => [128, 32],
             Self::Wy128 => [512, 128],
         }
@@ -92,7 +96,7 @@ impl DeltaMode {
     fn smem(self) -> usize {
         match self {
             Self::One128 => 0,
-            Self::Dec128 => DEC128_SMEM,
+            Self::Dec128 | Self::Wide128 => DEC128_SMEM,
             Self::Chunk128 => CHUNK128_SMEM,
             Self::Chunk64 => CHUNK64_SMEM,
             Self::Wy128 => WY128_SMEM,
@@ -101,7 +105,7 @@ impl DeltaMode {
 
     fn needs(self) -> Needs {
         match self {
-            Self::One128 | Self::Dec128 => needs(Backend::Cuda, DEC128_SMEM, 128),
+            Self::One128 | Self::Dec128 | Self::Wide128 => needs(Backend::Cuda, DEC128_SMEM, 128),
             Self::Chunk128 => needs(Backend::Cuda, CHUNK128_SMEM, 128),
             Self::Chunk64 => needs(Backend::Cuda, CHUNK64_SMEM, 128),
             Self::Wy128 => Needs {
@@ -260,14 +264,23 @@ fn propose_scan(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
     };
     let (site, reads, io_flags) = check_site(tree, at, site, !erase)?;
     let plan = plan_target(tree, site.rows.most());
-    let (dec_max, one_row) = if erase {
+    let (dec_max, one_row, wide_max) = if erase {
         let t = Tune::at(&tree.knobs, plan);
-        (t.dec_max_rows(), t.one_row())
+        let slot_rows = match tree.keeping() {
+            Keeping::Stores => t.wide_rows(),
+            _ => t.wide_peek_rows(),
+        };
+        (t.dec_max_rows(), t.one_row(), site.seqs * slot_rows)
     } else {
         let t = SsmTune::at(&tree.knobs, plan);
-        (t.dec_max_rows(), t.one_row())
+        (t.dec_max_rows(), t.one_row(), 0)
     };
-    let mode = pick_mode(&site, dec_max, one_row)?;
+    let rows = site.rows.most();
+    let wide = rows > DEC_MAX_ROWS && rows <= wide_max && site.width.is_multiple_of(16);
+    let mode = match pick_mode(&site, dec_max, one_row)? {
+        DeltaMode::Chunk128 if wide => DeltaMode::Wide128,
+        mode => mode,
+    };
     let kernel = CudaDelta {
         site,
         keeping: tree.keeping(),
