@@ -1,0 +1,17 @@
+# black-forest-labs/FLUX.2-klein-9B: a prompt to a picture.
+name = "flux2-klein-9b"
+about = "FLUX.2 klein 9B: pictures from a text prompt"
+
+[weights]
+hf = "black-forest-labs/FLUX.2-klein-9B@1498bcb8aaebb230bae82c34b02ecc4087beebac"
+
+# The diffusers pipeline sets these in code, not in a config file.
+[config.pipeline]
+# The Qwen3 layers the transformer reads, as hidden states.
+text_layers = [9, 18, 27]
+# Text rows each prompt pads to.
+text_rows = 512
+steps = 4
+
+[serve]
+task = "image"

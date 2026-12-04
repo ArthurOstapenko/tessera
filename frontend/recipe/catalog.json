@@ -76,6 +76,47 @@
    ]
   },
   {
+   "family": "flux2-klein-9b",
+   "aliases": [
+    "flux klein 9b",
+    "flux2 klein 9b",
+    "black-forest-labs/FLUX.2-klein-9B"
+   ],
+   "license": "other",
+   "gated": true,
+   "picks": [
+    {
+     "recipe": {
+      "name": "flux2-klein-9b",
+      "about": "FLUX.2 klein 9B: pictures from a text prompt",
+      "weights": {
+       "hf": "black-forest-labs/FLUX.2-klein-9B@1498bcb8aaebb230bae82c34b02ecc4087beebac"
+      },
+      "config": {
+       "pipeline": {
+        "text_layers": [
+         9,
+         18,
+         27
+        ],
+        "text_rows": 512,
+        "steps": 4
+       }
+      },
+      "serve": {
+       "task": "image"
+      }
+     },
+     "needs": {
+      "bytes": 34706828582,
+      "arch": "flux2",
+      "tesserax": ">=0.4.8"
+     },
+     "tested": []
+    }
+   ]
+  },
+  {
    "family": "gemma-4-e4b",
    "aliases": [
     "gemma",
