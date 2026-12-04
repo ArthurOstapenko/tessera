@@ -42,15 +42,8 @@ static __device__ __forceinline__ void pf_store_frag(u32* tile, u32 row, u32 lan
                         static_cast<_Float16>(v[2]), static_cast<_Float16>(v[3])}
               : (f16x4){static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f),
                         static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f)};
-#elif DTR_MX8
-    (void)valid;
-    trellis::store_bfrag_mx8(tile, row, lane, v);
 #else
-    if (valid) trellis::store_bfrag(tile, row, lane, v);
-    else {
-        float z[4] = {};
-        trellis::store_bfrag(tile, row, lane, z);
-    }
+    trellis::store_frag<DTR_MX8>(tile, row, lane, valid, v);
 #endif
 }
 

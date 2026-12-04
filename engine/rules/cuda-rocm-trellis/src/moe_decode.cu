@@ -73,45 +73,6 @@ static __device__ __forceinline__ u32 dec_btab_words(bool grouped) {
     return grouped ? 512u : 64u;
 }
 
-static __device__ __forceinline__ void dec_load4(const void* p, u64 off, bool bf16, float v[4]) {
-    if (bf16) trellis::load_e4(reinterpret_cast<const u16*>(p) + off, v);
-    else trellis::load_e4(reinterpret_cast<const float*>(p) + off, v);
-}
-
-template <u32 BOOK>
-static __device__ __forceinline__ void dec_scale_acc(float acc[1][4]) {
-    if constexpr (BOOK == trellis::BOOK_PMUL1X_F16) {
-        constexpr float s = trellis::book_scale<BOOK>();
-        acc[0][0] *= s;
-        acc[0][1] *= s;
-        acc[0][2] *= s;
-        acc[0][3] *= s;
-    }
-}
-
-template <u32 K2, u32 BOOK>
-static __device__ __forceinline__ trellis::word_map dec_map(u32 lane) {
-    if constexpr (BOOK == trellis::BOOK_PMCGX || BOOK == trellis::BOOK_PMUL1X_F16) {
-        return trellis::map_word_pair<K2>(lane);
-    } else {
-        return trellis::map_word<K2 / 2u>(lane);
-    }
-}
-
-static __device__ __forceinline__ const u8* dec_mat(
-    const u8* w, u32 n, u32 k, u32 k2, u32 e, u32& ek) {
-    if (k2 == 0u) {
-        const u8* row = w + trellis::MIX_TABLE + u64(e) * trellis::MIX_ROW;
-        ek = 2u * (*reinterpret_cast<const u32*>(row + 8u));
-        return w + *reinterpret_cast<const u64*>(row);
-    }
-    ek = k2;
-    if (trellis::word(w, 8u) & trellis::PAGED) {
-        return w + *reinterpret_cast<const u64*>(w + trellis::TABLE + u64(e) * 8u);
-    }
-    return w + trellis::HEAD + u64(e) * u64(k >> 4u) * u64(n >> 4u) * u64(16u * k2);
-}
-
 struct dec_slot {
     u32 b, raw, row0, nr, ek;
     const u8* mat;
@@ -150,7 +111,7 @@ static __device__ __forceinline__ bool dec_resolve_slot(
         ds.nr = 1u;
         if (k2 != 0u && mark_hit && tid == 0u) trellis::note_hit(w, b);
     }
-    ds.mat = dec_mat(w, n, k, k2, ds.b, ds.ek);
+    ds.mat = trellis::expert_mat(w, n, k, k2, ds.b, ds.ek);
     return true;
 }
 
@@ -374,7 +335,7 @@ static __device__ __forceinline__ void dec_fc1_body(
         bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
         u32 nw[8];
         trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
-        trellis::word_map wm = dec_map<K2, BOOK>(lane);
+        trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
 
         const float* sur = su + u64(raw) * hidden;
         u32 buf = 0u;
@@ -387,12 +348,12 @@ static __device__ __forceinline__ void dec_fc1_body(
                 u32 col = ((c0 + sub) << 7u) + (lane << 2u);
                 float su4[4], sg4[4];
                 trellis::load4(sur + col, su4);
-                if (has_sg) dec_load4(signs_in, col, sg_bf16, sg4);
+                if (has_sg) trellis::load_e4_as(signs_in, col, sg_bf16, sg4);
                 for (u32 r = r_base; r < nr; r += wpb) {
                     u32 rid = grouped ? sm_rids[r] : slot;
                     u32 xr = rid / repeat;
                     float v[4];
-                    dec_load4(x, u64(xr) * hidden + col, x_bf16, v);
+                    trellis::load_e4_as(x, u64(xr) * hidden + col, x_bf16, v);
                     if (has_sg) {
 #pragma unroll
                         for (u32 i = 0u; i < 4u; i++) {
@@ -419,7 +380,7 @@ static __device__ __forceinline__ void dec_fc1_body(
                 buf ^= 1u;
             }
         }
-        dec_scale_acc<BOOK>(acc);
+        trellis::scale_acc<BOOK, 1u>(acc);
     }
     dec_stage_acc(acc, nr, j, lane, sm.out);
     if (j < nr) {
@@ -601,7 +562,7 @@ static __device__ __forceinline__ void dec_down_epilogue(
     for (u32 i = 0u; i < 4u; i++) v[i] *= sv[i];
     if ((flags & DEC_HAS_SIGNS_OUT) != 0u) {
         float sg[4];
-        dec_load4(signs_out, base, (flags & DEC_SIGNS_OUT_BF16) != 0u, sg);
+        trellis::load_e4_as(signs_out, base, (flags & DEC_SIGNS_OUT_BF16) != 0u, sg);
 #pragma unroll
         for (u32 i = 0u; i < 4u; i++) v[i] *= sg[i];
     }
@@ -653,7 +614,7 @@ static __device__ __forceinline__ void dec_down_body(
     u64 local0 = input_side ? (u64(ob0) * 64u) : (u64(ob0) * (ffn >> 1u));
     const u8* base0 = mat + local0 * TB;
     bool aln0 = (reinterpret_cast<u64>(base0) & 15ull) == 0ull;
-    trellis::word_map wm = dec_map<K2, BOOK>(lane);
+    trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
     u32 bwords = dec_btab_words(grouped);
     u32 n_v4 = bwords >> 2u;
     const u32* bbase = down_btab + u64(slot) * chunks * bwords;
@@ -681,7 +642,7 @@ static __device__ __forceinline__ void dec_down_body(
             dec_down_mma<K2, BOOK>(sm.k.wtiles[buf], sm.k.btab[buf], j, lane, grouped, wm, acc);
             buf ^= 1u;
         }
-        dec_scale_acc<BOOK>(acc);
+        trellis::scale_acc<BOOK, 1u>(acc);
         dec_down_epilogue(acc, down_sv, signs_out, wts, out, out_dim, k_top, flags, slot, ob0, raw,
                           nr, sm_rids, j, lane, sm.out);
     } else {
@@ -718,11 +679,11 @@ static __device__ __forceinline__ void dec_down_body(
             }
             bbuf ^= 1u;
         }
-        dec_scale_acc<BOOK>(acc0);
+        trellis::scale_acc<BOOK, 1u>(acc0);
         dec_down_epilogue(acc0, down_sv, signs_out, wts, out, out_dim, k_top, flags, slot, ob0,
                           raw, nr, sm_rids, j, lane, sm.out);
         if (has1) {
-            dec_scale_acc<BOOK>(acc1);
+            trellis::scale_acc<BOOK, 1u>(acc1);
             dec_down_epilogue(acc1, down_sv, signs_out, wts, out, out_dim, k_top, flags, slot, ob1,
                               raw, nr, sm_rids, j, lane, sm.out);
         }
@@ -768,14 +729,17 @@ static __device__ __forceinline__ bool dec_down_setup(
                             k2, (flags & DEC_GROUPED) != 0u, sm_rids, ds);
 }
 
+#define DEC_DOWN_PROLOGUE(DUAL, K2ARG, WW)                                                       \
+    if (dec_maybe_zero(out, total_rows, k_top, out_dim, flags)) return;                          \
+    __shared__ dec_down_smem<WW> sm; __shared__ u32 sm_rids[8];                                  \
+    u32 ob0, slot; bool has1; dec_slot ds;                                                       \
+    if (!dec_down_setup<DUAL>(meta, down_w, total_rows, out_dim, ffn, count, first, K2ARG,       \
+                              flags, ob0, has1, slot, sm_rids, ds)) return;
+
 #define DEC_DOWN_FAST(NAME, K2, BOOK, DUAL, WT_WORDS)                                            \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_K3_BLK) void NAME(DEC_DOWN_ARGS) {  \
         (void)k2; (void)book;                                                                    \
-        if (dec_maybe_zero(out, total_rows, k_top, out_dim, flags)) return;                      \
-        __shared__ dec_down_smem<WT_WORDS> sm; __shared__ u32 sm_rids[8];                        \
-        u32 ob0, slot; bool has1; dec_slot ds;                                                   \
-        if (!dec_down_setup<DUAL>(meta, down_w, total_rows, out_dim, ffn, count, first, K2,      \
-                                  flags, ob0, has1, slot, sm_rids, ds)) return;                  \
+        DEC_DOWN_PROLOGUE(DUAL, K2, WT_WORDS)                                                    \
         dec_down_body<K2, BOOK, DUAL, WT_WORDS>(                                                 \
             down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn, k_top, flags, \
             ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm);                                        \
@@ -784,11 +748,7 @@ static __device__ __forceinline__ bool dec_down_setup(
 #define DEC_DOWN_PMCGX(NAME, DUAL)                                                               \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_PMCGX_BLK) void NAME(DEC_DOWN_ARGS) {\
         (void)book;                                                                              \
-        if (dec_maybe_zero(out, total_rows, k_top, out_dim, flags)) return;                      \
-        __shared__ dec_down_smem<2048u> sm; __shared__ u32 sm_rids[8];                           \
-        u32 ob0, slot; bool has1; dec_slot ds;                                                   \
-        if (!dec_down_setup<DUAL>(meta, down_w, total_rows, out_dim, ffn, count, first, k2,      \
-                                  flags, ob0, has1, slot, sm_rids, ds)) return;                  \
+        DEC_DOWN_PROLOGUE(DUAL, k2, 2048u)                                                       \
         dec_by_bits<dec_down_run<DUAL>::at, trellis::BOOK_PMCGX>(                                \
             ds.ek, down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn, k_top, \
             flags, ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm);                                 \
@@ -796,11 +756,7 @@ static __device__ __forceinline__ bool dec_down_setup(
 
 #define DEC_DOWN_GEN(NAME, DUAL)                                                                 \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void NAME(DEC_DOWN_ARGS) { \
-        if (dec_maybe_zero(out, total_rows, k_top, out_dim, flags)) return;                      \
-        __shared__ dec_down_smem<2048u> sm; __shared__ u32 sm_rids[8];                           \
-        u32 ob0, slot; bool has1; dec_slot ds;                                                   \
-        if (!dec_down_setup<DUAL>(meta, down_w, total_rows, out_dim, ffn, count, first, k2,      \
-                                  flags, ob0, has1, slot, sm_rids, ds)) return;                  \
+        DEC_DOWN_PROLOGUE(DUAL, k2, 2048u)                                                       \
         dec_dispatch<dec_down_run<DUAL>::at>(                                                    \
             ds.ek, book, down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn,  \
             k_top, flags, ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm);                          \
@@ -808,11 +764,7 @@ static __device__ __forceinline__ bool dec_down_setup(
 
 #define DEC_DOWN_K2_GEN(NAME, DUAL)                                                              \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void NAME(DEC_DOWN_ARGS) { \
-        if (dec_maybe_zero(out, total_rows, k_top, out_dim, flags)) return;                      \
-        __shared__ dec_down_smem<2048u> sm; __shared__ u32 sm_rids[8];                           \
-        u32 ob0, slot; bool has1; dec_slot ds;                                                   \
-        if (!dec_down_setup<DUAL>(meta, down_w, total_rows, out_dim, ffn, count, first, k2,      \
-                                  flags, ob0, has1, slot, sm_rids, ds)) return;                  \
+        DEC_DOWN_PROLOGUE(DUAL, k2, 2048u)                                                       \
         dec_k2_dispatch<dec_down_run<DUAL>::at>(                                                 \
             ds.ek, book, down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn,  \
             k_top, flags, ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm);                          \

@@ -87,26 +87,6 @@ static __device__ __forceinline__ void stage_row(const trellis::x_t* xp, const f
     trellis::store_bfrag(tab, row, lane, v);
 }
 
-template <u32 BOOK, u32 NT>
-static __device__ __forceinline__ void scale_acc(float acc[NT][4]) {
-    if constexpr (BOOK == trellis::BOOK_PMUL1X_F16) {
-        constexpr float s = trellis::book_scale<BOOK>();
-#pragma unroll
-        for (u32 ti = 0u; ti < NT; ti++) {
-            acc[ti][0] *= s; acc[ti][1] *= s; acc[ti][2] *= s; acc[ti][3] *= s;
-        }
-    }
-}
-
-template <u32 K2, u32 BOOK>
-static __device__ __forceinline__ trellis::word_map trellis_map(u32 lane) {
-    if constexpr (BOOK == trellis::BOOK_PMCGX || BOOK == trellis::BOOK_PMUL1X_F16) {
-        return trellis::map_word_pair<K2>(lane);
-    } else {
-        return trellis::map_word<K2 / 2u>(lane);
-    }
-}
-
 template <template <u32, u32> class Run, u32 BOOK, class... A>
 static __device__ void trellis_by_bits(u32 k2, A&&... a) {
     if (k2 == 4u) Run<4u, BOOK>::run(static_cast<A&&>(a)...);
@@ -140,21 +120,6 @@ static __device__ void trellis_k2_dispatch(u32 k2, u32 book, A&&... a) {
 
 using dtr_smem = trellis::stage_smem<float[32][128]>;
 using ptr_smem = trellis::stage_smem<float[128]>;
-
-// Matrix `e` base pointer and half-bit width.
-static __device__ __forceinline__ const u8* ptr_mat(
-    const u8* w, u32 n, u32 k, u32 bits, u32 e, u32& ek) {
-    if (bits == 0u) {
-        const u8* meta = w + trellis::MIX_TABLE + u64(e) * trellis::MIX_ROW;
-        ek = 2u * (*reinterpret_cast<const u32*>(meta + 8u));
-        return w + *reinterpret_cast<const u64*>(meta);
-    }
-    ek = bits;
-    if (trellis::word(w, 8u) & trellis::PAGED) {
-        return w + *reinterpret_cast<const u64*>(w + trellis::TABLE + u64(e) * 8u);
-    }
-    return w + trellis::HEAD + u64(e) * u64(k >> 4u) * u64(n >> 4u) * u64(16u * bits);
-}
 
 #ifndef PTR_ONLY_SPLIT
 
@@ -218,7 +183,7 @@ static __device__ __forceinline__ void mma_tile(
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * u64(TB);
     u32 nw[8];
     trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
-    trellis::word_map wm = trellis_map<K2, BOOK>(lane);
+    trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
     for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
@@ -238,7 +203,7 @@ static __device__ __forceinline__ void mma_tile(
                                                    sm.k.wtiles, sm.k.btab + (lane << 1u),
                                                    nb * 512u, acc);
     }
-    scale_acc<BOOK, NT>(acc);
+    trellis::scale_acc<BOOK, NT>(acc);
 }
 
 template <u32 NT>
@@ -263,7 +228,7 @@ static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8*
     if (ob >= nblk || p >= ks || r0 >= m) return;
     u32 nr = min(8u * NT, m - r0), tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     u32 blk_per = (k >> 7u) / ks, ib0 = p * blk_per, ek;
-    const u8* mat = ptr_mat(w, n, k, K, 0u, ek);
+    const u8* mat = trellis::expert_mat(w, n, k, K, 0u, ek);
     float acc[NT][4];
     mma_tile<K, BOOK, NT, TURNED>(x, w, mat, suh, ib0, blk_per, ob, n, k, nr,
                                   [&](u32 r) { return r0 + r; }, sm, acc);
@@ -391,15 +356,6 @@ DTR_K2_DEF(dtr_k2_gen4, 4u)
 #endif
 #endif
 
-// Sums split-K partials in order and applies output rotation.
-extern "C" __global__ __launch_bounds__(256, DTR_RED_BLK) void dtr_reduce(
-    const float* part, const float* svh, trellis::y_t* out, u32 m, u32 n, u32 ks, u32 turned) {
-    u32 ob = blockIdx.x;
-    if (ob >= (n >> 7u)) return;
-    dtr_reduce_rows(part, svh, out, ob, 0u, m, m, n, ks, turned != 0u, threadIdx.x >> 5u,
-                    threadIdx.x & 31u);
-}
-
 // Resolves expert matrix and zeros off-rank output rows.
 static __device__ __forceinline__ bool ptr_start(
     const u8* w, const u32* ids, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count,
@@ -415,7 +371,7 @@ static __device__ __forceinline__ bool ptr_start(
     }
     u32 e = raw - first;
     if (bits != 0u && tid == 0u && ob == 0u) trellis::note_hit(w, e);
-    mat = ptr_mat(w, n, k, bits, e, ek);
+    mat = trellis::expert_mat(w, n, k, bits, e, ek);
     return true;
 }
 
@@ -438,7 +394,7 @@ static __device__ __forceinline__ void ptr_accum(
     bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
     u32 nw[8];
     trellis::blk_load_k2<K2, EVICT>(gb, tid, aligned, nw);
-    trellis::word_map wm = trellis_map<K2, BOOK>(lane);
+    trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
     acc[0][0] = 0.0f; acc[0][1] = 0.0f; acc[0][2] = 0.0f; acc[0][3] = 0.0f;
     const trellis::x_t* xr = x + u64(r / repeat) * k;
     const float* sur = TURNED ? (su + u64(raw) * k) : nullptr;
@@ -455,7 +411,7 @@ static __device__ __forceinline__ void ptr_accum(
                                                     sm.k.wtiles, sm.k.btab + (lane << 1u),
                                                     nb * 512u, acc);
     }
-    scale_acc<BOOK, 1u>(acc);
+    trellis::scale_acc<BOOK, 1u>(acc);
 }
 
 template <u32 K2, u32 BOOK, bool TURNED>
@@ -489,7 +445,7 @@ static __device__ __forceinline__ bool ptr_split_start(
     if (raw < first || raw - first >= count) return false;
     u32 e = raw - first;
     if (bits != 0u && threadIdx.x == 0u && ob == 0u && p == 0u) trellis::note_hit(w, e);
-    mat = ptr_mat(w, n, k, bits, e, ek);
+    mat = trellis::expert_mat(w, n, k, bits, e, ek);
     return true;
 }
 
@@ -802,7 +758,7 @@ static __device__ __forceinline__ bool ptr_pf_start(
     if (bits != 0u && tid == 0u && ob == 0u && (t == 0u || tiles[3u * (t - 1u)] != b)) {
         trellis::note_hit(w, b);
     }
-    mat = ptr_mat(w, n, k, bits, b, ek);
+    mat = trellis::expert_mat(w, n, k, bits, b, ek);
     return true;
 }
 

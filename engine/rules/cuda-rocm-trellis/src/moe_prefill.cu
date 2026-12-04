@@ -14,6 +14,11 @@ constexpr u32 PF_TILE = trellis::MX8_TILE;
 constexpr u32 PF_TILE = 512u;
 #endif
 constexpr u32 PF_STRIDE = 8u * PF_TILE;
+#if PF_MX8
+#define PF_K_SMEM(WW) struct { u32 btab[3][PF_STRIDE]; u32 wtiles[2][WW]; } k;
+#else
+#define PF_K_SMEM(WW) struct { u32 btab[2][PF_STRIDE]; u32 wtiles[WW]; } k;
+#endif
 
 #ifndef PF_THREADS
 #define PF_THREADS 256
@@ -49,21 +54,6 @@ constexpr u32 PF_DOWN_Y_BF16 = 1u << 2u;
 constexpr u32 PF_W_BF16 = 1u << 3u;
 constexpr u32 PF_ZERO_PHASE = 1u << 24u;
 }  // namespace
-
-static __device__ __forceinline__ void pf_load4(const void* p, u64 off, bool bf16, float v[4]) {
-    if (bf16) trellis::load_e4(reinterpret_cast<const u16*>(p) + off, v);
-    else trellis::load_e4(reinterpret_cast<const float*>(p) + off, v);
-}
-
-static __device__ __forceinline__ void pf_st_v4(uint4* dst, uint4 v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
-                 : "memory");
-#else
-    *dst = v;
-#endif
-}
 
 static __device__ __forceinline__ void pf_store_frag(
     u32* tile, u32 row, u32 lane, bool valid, const float v[4]) {
@@ -217,7 +207,7 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_PREP2_N
         trellis::load4(up_su + su_off, usu);
         if (has_sg && !x_rnd) {
             float sg[4];
-            pf_load4(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
+            trellis::load_e4_as(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) { gsu[i] *= sg[i]; usu[i] *= sg[i]; }
         }
@@ -233,7 +223,7 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_PREP2_N
     trellis::load4(up_su + su_off, usu);
     if (has_sg && !x_rnd) {
         float sg[4];
-        pf_load4(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
+        trellis::load_e4_as(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
 #pragma unroll
         for (u32 i = 0u; i < 4u; i++) { gsu[i] *= sg[i]; usu[i] *= sg[i]; }
     }
@@ -242,10 +232,10 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_PREP2_N
     u32* base_out = reinterpret_cast<u32*>(out) + (u64(t) * nblk + c0) * 2ull * PF_STRIDE;
     u32 active_ti = (nr + 7u) >> 3u;
     auto load_x = [&](u32 rid, float xv[4]) {
-        pf_load4(x, u64(rid) * hidden + col, x_bf16, xv);
+        trellis::load_e4_as(x, u64(rid) * hidden + col, x_bf16, xv);
         if (x_rnd) {
             float sg[4];
-            pf_load4(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
+            trellis::load_e4_as(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) xv[i] = prim::round_bf16(xv[i] * sg[i]);
         }
@@ -304,8 +294,8 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_PREP2_N
         uint4* dst0 = reinterpret_cast<uint4*>(base_out) + off_v4;
         uint4* dst1 = reinterpret_cast<uint4*>(base_out + PF_STRIDE) + off_v4;
         for (u32 i = tid; i < n_v4; i += 256u) {
-            pf_st_v4(dst0 + i, reinterpret_cast<const uint4*>(btab[0])[i]);
-            pf_st_v4(dst1 + i, reinterpret_cast<const uint4*>(btab[1])[i]);
+            trellis::store_cs_v4(dst0 + i, reinterpret_cast<const uint4*>(btab[0])[i]);
+            trellis::store_cs_v4(dst1 + i, reinterpret_cast<const uint4*>(btab[1])[i]);
         }
     }
 #endif
@@ -317,15 +307,7 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_PREP2_N
 
 template <u32 WW>
 union alignas(16) pf_fc1_smem {
-    struct {
-#if PF_MX8
-        u32 btab[3][PF_STRIDE];
-        u32 wtiles[2][WW];
-#else
-        u32 btab[2][PF_STRIDE];
-        u32 wtiles[WW];
-#endif
-    } k;
+    PF_K_SMEM(WW)
     struct {
         u32 prep_out[PF_STRIDE];
         float g[16][132];
@@ -447,7 +429,7 @@ static __device__ __forceinline__ void pf_fc1_epilogue(
         reinterpret_cast<u32*>(down_pre) + (u64(pt.t) * chunks + pt.c) * PF_STRIDE);
     const uint4* src = reinterpret_cast<const uint4*>(sm.ep.prep_out);
     u32 n_v4 = pt.active_ti * (PF_TILE >> 2u);
-    for (u32 i = tid; i < n_v4; i += 256u) pf_st_v4(dst + i, src[i]);
+    for (u32 i = tid; i < n_v4; i += 256u) trellis::store_cs_v4(dst + i, src[i]);
 }
 
 template <u32 K2, u32 BOOK, u32 WW>
@@ -680,15 +662,7 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void pf_fc1_k2(P
 
 template <u32 WW>
 union alignas(16) pf_down_smem {
-    struct {
-#if PF_MX8
-        u32 btab[3][PF_STRIDE];
-        u32 wtiles[2][WW];
-#else
-        u32 btab[2][PF_STRIDE];
-        u32 wtiles[WW];
-#endif
-    } k;
+    PF_K_SMEM(WW)
     struct {
         float out[32][132];
         u32 rids[64];
@@ -708,7 +682,7 @@ static __device__ __forceinline__ bool pf_down_zero(
     if ((flags & PF_ZERO_PHASE) == 0u) return false;
     u64 idx = u64(blockIdx.x) * 256ull + threadIdx.x;
     u64 n_v4 = (u64(rows / k_top) * n) >> 2u;
-    if (idx < n_v4) pf_st_v4(reinterpret_cast<uint4*>(out) + idx, make_uint4(0u, 0u, 0u, 0u));
+    if (idx < n_v4) trellis::store_cs_v4(reinterpret_cast<uint4*>(out) + idx, make_uint4(0u, 0u, 0u, 0u));
     return true;
 }
 
@@ -746,7 +720,7 @@ static __device__ __forceinline__ void pf_down_epilogue(
     trellis::load4(down_sv + u64(raw) * n + base_col, sc);
     if ((flags & PF_HAS_SIGNS_OUT) != 0u) {
         float sg[4];
-        pf_load4(signs_out, base_col, (flags & PF_SIGNS_OUT_BF16) != 0u, sg);
+        trellis::load_e4_as(signs_out, base_col, (flags & PF_SIGNS_OUT_BF16) != 0u, sg);
 #pragma unroll
         for (u32 i = 0u; i < 4u; i++) sc[i] *= sg[i];
     }

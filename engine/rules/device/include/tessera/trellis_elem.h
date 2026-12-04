@@ -55,6 +55,83 @@ TESSERA_FN float scalar_elem(const u8* base, u32 in_dim, u32 out_dim, u32 k, u32
     return narrow_f32(half_to_f32(x & 0xFFFFu) + half_to_f32(x >> 16u));
 }
 
+#if defined(TESSERA_CUDA)
+
+// Matrix `e` base pointer and half-bit width.
+static __device__ __forceinline__ const u8* expert_mat(const u8* w, u32 n, u32 k, u32 bits, u32 e,
+                                                       u32& ek) {
+    if (bits == 0u) {
+        const u8* row = w + MIX_TABLE + u64(e) * MIX_ROW;
+        ek = 2u * (*reinterpret_cast<const u32*>(row + 8u));
+        return w + *reinterpret_cast<const u64*>(row);
+    }
+    ek = bits;
+    if (word(w, 8u) & PAGED) {
+        return w + *reinterpret_cast<const u64*>(w + TABLE + u64(e) * 8u);
+    }
+    return w + HEAD + u64(e) * u64(k >> 4u) * u64(n >> 4u) * u64(16u * bits);
+}
+
+// Word map for one codebook and tile format.
+template <u32 K2, u32 BOOK, bool MX8 = false>
+static __device__ __forceinline__ word_map book_map(u32 lane) {
+    if constexpr (!MX8 && (BOOK == BOOK_PMCGX || BOOK == BOOK_PMUL1X_F16)) {
+        return map_word_pair<K2>(lane);
+    } else {
+        return map_word<K2 / 2u>(lane);
+    }
+}
+
+// Applies the pmul1x-f16 codebook scale.
+template <u32 BOOK, u32 NT>
+static __device__ __forceinline__ void scale_acc(float acc[NT][4]) {
+    if constexpr (BOOK == BOOK_PMUL1X_F16) {
+        constexpr float s = book_scale<BOOK>();
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            acc[ti][0] *= s; acc[ti][1] *= s; acc[ti][2] *= s; acc[ti][3] *= s;
+        }
+    }
+}
+
+// Loads four BF16 or F32 elements.
+static __device__ __forceinline__ void load_e4_as(const void* p, u64 off, bool bf16, float v[4]) {
+    if (bf16) load_e4(reinterpret_cast<const u16*>(p) + off, v);
+    else load_e4(reinterpret_cast<const float*>(p) + off, v);
+}
+
+// Streaming global store of four words.
+static __device__ __forceinline__ void store_cs_v4(uint4* dst, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+    *dst = v;
+#endif
+}
+
+// Stores a B fragment, or zeros when invalid.
+template <bool MX8>
+static __device__ __forceinline__ void store_frag(u32* tile, u32 row, u32 lane, bool valid,
+                                                  const float v[4]) {
+    if constexpr (MX8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        (void)valid;
+        store_bfrag_mx8(tile, row, lane, v);
+#else
+        static_assert(!MX8, "MXFP8 fragments need sm_120");
+#endif
+    } else {
+        if (valid) store_bfrag(tile, row, lane, v);
+        else {
+            float z[4] = {};
+            store_bfrag(tile, row, lane, z);
+        }
+    }
+}
+
+#endif
+
 #if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
 // L2 eviction policy for repeated vs single-tile experts.
