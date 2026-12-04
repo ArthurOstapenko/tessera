@@ -532,8 +532,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } = tree.site(at)?;
     let cfg = ArgmaxCfg::of(&tree.knobs)?;
     let parts = cfg.parts.min(width);
-    let first_peaks = |parts| {
-        if width >= parts * 16 {
+    let first_peaks = |parts: usize| {
+        if width >= parts * 16 && rows <= (1 << 25) / parts.div_ceil(4) {
             Draft::new(PeaksChunk { rows, width, parts }, [x], rows * parts)
         } else {
             Draft::new(Peaks { rows, width, parts }, [x], rows * parts)
