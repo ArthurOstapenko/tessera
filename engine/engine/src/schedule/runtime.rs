@@ -1,6 +1,7 @@
 //! Knobs the scheduler reads each step, scoped by decoding answers.
 
 use super::{Batch, Seq};
+use crate::kept::Kept;
 use crate::{Engine, Error, Row};
 use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT};
 use tessera_lower::module::Target;
@@ -71,6 +72,11 @@ impl Batch<'_> {
         self.active.iter().filter(one).count()
     }
 
+    /// The most rows one step feeds.
+    pub fn budget(&mut self, rows: usize) {
+        self.budget = Some(rows);
+    }
+
     /// The row budget, and its `prefill_rows` cap for `Fair`.
     pub(super) fn rows(&self) -> (usize, usize) {
         let decoding = self.decoding();
@@ -90,6 +96,19 @@ impl Batch<'_> {
     pub(super) fn grow_percent(&self) -> usize {
         let target = self.engine.target(self.decoding());
         KvKnobs::at(&self.engine.device.knobs, target).grow_percent()
+    }
+
+    pub(super) fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
+        let (max, percent) = (self.engine.max_pool_pages(), self.grow_percent());
+        let grow = |k: &Kept| k.grow_target(min_pages, max, percent);
+        let Some((cur, target)) = self.kept.as_ref().and_then(grow) else {
+            return Ok(false);
+        };
+        let got = self.engine.resize_kv_pool(target)?;
+        if let Some(kept) = &mut self.kept {
+            kept.expand(got);
+        }
+        Ok(got > cur)
     }
 
     /// Trims near-end prompt rows so a checkpoint lands before `prompt_len`.

@@ -515,19 +515,6 @@ impl<'a> Batch<'a> {
         !self.waiting.is_empty() || !self.paused.is_empty() || !self.active.is_empty()
     }
 
-    fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
-        let (max, percent) = (self.engine.max_pool_pages(), self.grow_percent());
-        let grow = |k: &Kept| k.grow_target(min_pages, max, percent);
-        let Some((cur, target)) = self.kept.as_ref().and_then(grow) else {
-            return Ok(false);
-        };
-        let got = self.engine.resize_kv_pool(target)?;
-        if let Some(kept) = &mut self.kept {
-            kept.expand(got);
-        }
-        Ok(got > cur)
-    }
-
     fn maybe_shrink_kv_pool(&mut self) {
         if !self.active.is_empty()
             || !self.paused.is_empty()
@@ -688,11 +675,6 @@ impl<'a> Batch<'a> {
             }
         }
         Ok(())
-    }
-
-    /// The most rows one step feeds.
-    pub fn budget(&mut self, rows: usize) {
-        self.budget = Some(rows);
     }
 
     /// Ends each answer whose next row lies past the context.
