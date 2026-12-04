@@ -210,7 +210,7 @@ pub(super) fn front(
     };
     let chat = chat(target.chat.as_ref(), load.options, &target.tokenizer)?;
     let (vision, audio) = open_towers(load.options, target.vision, target.audio, settings)?;
-    Ok(Generate {
+    let mut generate = Generate {
         tokenizer: target.tokenizer,
         template: chat.template,
         response: chat.response,
@@ -219,7 +219,9 @@ pub(super) fn front(
         sampling: true,
         vision,
         audio,
-    })
+    };
+    generate.keep_data().map_err(|e| e.to_string())?;
+    Ok(generate)
 }
 
 /// As `front`. Under `--tune`, rank 0 tunes `engine` at `recipe`.

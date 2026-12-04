@@ -4,6 +4,11 @@ use super::Error;
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::Path;
+use tokenizers::SplitDelimiterBehavior;
+use tokenizers::normalizers::{NormalizerWrapper, Replace, Sequence as Normalizers};
+use tokenizers::pre_tokenizers::PreTokenizerWrapper;
+use tokenizers::pre_tokenizers::sequence::Sequence as PreTokenizers;
+use tokenizers::pre_tokenizers::split::Split;
 
 const QWEN2_SPLIT: &str = concat!(
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|",
@@ -126,6 +131,32 @@ impl Hf {
     /// Ids of `text` with the special tokens the file adds.
     pub fn encode_special(&self, text: &str) -> Result<Vec<u32>, Error> {
         Ok(self.0.encode(text, true)?.get_ids().to_vec())
+    }
+
+    /// Reads prompt marks: `plain` vanishes, `edge` splits the text.
+    pub fn read_marks(&mut self, plain: char, edge: char) -> Result<(), Error> {
+        // Added tokens match on raw text, before the normalizer.
+        let drop = NormalizerWrapper::from(Replace::new(plain.to_string(), "")?);
+        let normalizer = match self.0.get_normalizer() {
+            Some(old) => Normalizers::new(vec![drop, old.clone()]).into(),
+            None => drop,
+        };
+        let split = Split::new(edge.to_string(), SplitDelimiterBehavior::Removed, false)?;
+        let split = PreTokenizerWrapper::from(split);
+        let pre = match self.0.get_pre_tokenizer() {
+            Some(old) => PreTokenizers::new(vec![split, old.clone()]).into(),
+            None => split,
+        };
+        self.0.with_normalizer(Some(normalizer));
+        self.0.with_pre_tokenizer(Some(pre));
+        Ok(())
+    }
+
+    /// The text of every added token.
+    pub fn added(&self) -> Vec<String> {
+        let mut added: Vec<_> = self.0.get_added_tokens_decoder().into_iter().collect();
+        added.sort_unstable_by_key(|(id, _)| *id);
+        added.into_iter().map(|(_, t)| t.content).collect()
     }
 
     /// The id of one token, such as `<|endoftext|>`.

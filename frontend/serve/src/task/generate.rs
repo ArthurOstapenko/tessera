@@ -855,7 +855,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     }
     let chat = chat(loaded.chat.as_ref(), o, &loaded.tokenizer)?;
     let (vision, audio) = open_towers(o, loaded.vision, loaded.audio, &settings)?;
-    let generate = Generate {
+    let mut generate = Generate {
         steer: Steer::Guided(guides(load, &engine, &loaded.tokenizer, &loaded.stop)?),
         tokenizer: loaded.tokenizer,
         template: chat.template,
@@ -865,6 +865,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         vision,
         audio,
     };
+    generate.keep_data().map_err(|e| e.to_string())?;
     let tuner = match load.on("--tune") {
         true => {
             let (name, chunk) = (&load.info.name, engine.chunk(o.max_batch_rows));
