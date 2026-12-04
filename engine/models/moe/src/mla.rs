@@ -323,14 +323,14 @@ impl Pass<'_> {
     ) -> (Tensor, Option<Tensor>) {
         if layers.is_empty() {
             let [logits] = self.m.composite(Composite::Model, || {
-                let x = self.trunk(w, embed, tokens, |_, _| {});
+                let x = self.trunk(w, embed, tokens, &[], |_, _| {});
                 [x.rms_norm(&w.norm, self.c.eps).matmul(&w.head)]
             });
             return (logits, None);
         }
         let [logits, tapped] = self.m.composite(Composite::Model, || {
             let mut sink = TapSink::new(layers);
-            let x = self.trunk(w, embed, tokens, |at, row| sink.record(at, row));
+            let x = self.trunk(w, embed, tokens, layers, |at, row| sink.record(at, row));
             let h = x.rms_norm(&w.norm, self.c.eps);
             sink.record(self.c.stack.layers + 1, &h);
             let logits = h.matmul(&w.head);
@@ -345,6 +345,7 @@ impl Pass<'_> {
         w: &MlaBody<R>,
         embed: Option<&Embed>,
         tokens: &Tensor,
+        layers: &[u64],
         mut tap: impl FnMut(u64, &Tensor),
     ) -> Tensor {
         let (m, c) = (self.m, self.c);
@@ -373,7 +374,20 @@ impl Pass<'_> {
             let (out, picked) = self.region(Composite::Layer, picks, layer);
             x = out;
             keys = picked.or(keys);
-            tap(l as u64 + 1, &x);
+            if !layers.is_empty() {
+                let plain_id = l as u64 + 1;
+                let gauge_id = 1000 + plain_id;
+                if layers.contains(&plain_id) {
+                    tap(plain_id, &x);
+                }
+                if layers.contains(&gauge_id) {
+                    let row = match l.checked_sub(w.dense.len()) {
+                        Some(i) => w.moe[i].tap_gauge(&x),
+                        None => x.clone(),
+                    };
+                    tap(gauge_id, &row);
+                }
+            }
         }
         x
     }
@@ -551,6 +565,11 @@ pub trait Routed: Weights {
     fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor {
         self.apply_calib(m, c, h, &CalibTaps::default())
     }
+
+    /// Rotates a tap into this layer's input gauge, when present.
+    fn tap_gauge(&self, h: &Tensor) -> Tensor {
+        h.clone()
+    }
 }
 
 /// Each row's top experts, and their weights.
@@ -567,6 +586,10 @@ impl<E: ExpertSet> Routed for MoeOf<E> {
         let picks = route(c, &self.router, &self.router_bias, h);
         let shared = || self.shared.eval_tapped(h);
         routed_calib(m, &self.experts, h, picks, shared, taps)
+    }
+
+    fn tap_gauge(&self, h: &Tensor) -> Tensor {
+        self.experts.tap_gauge(h)
     }
 }
 

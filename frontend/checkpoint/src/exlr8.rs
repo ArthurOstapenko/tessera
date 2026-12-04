@@ -657,17 +657,14 @@ impl Release {
                 d.stored(layer, local),
             );
         }
-        for (stem, hf) in &d.vocab {
-            if let Some(end) = past(name, hf) {
-                return (VOCAB.into(), format!("{stem}{end}"));
-            }
+        if let Some((stem, end)) = d.vocab.iter().find_map(|(s, h)| Some((s, past(name, h)?))) {
+            return (VOCAB.into(), format!("{stem}{end}"));
         }
-        for extra in &d.extras {
-            if self.has_tensor(extra, name) {
-                return (extra.clone(), name.into());
-            }
+        if let Some(extra) = d.extras.iter().find(|e| self.has_tensor(e, name)) {
+            return (extra.clone(), name.into());
         }
-        (VOCAB.into(), name.into())
+        let local = name.strip_prefix(&d.vocab_prefix).unwrap_or(name);
+        (VOCAB.into(), local.into())
     }
 
     /// Whether shard `file` exists without parsing its header.

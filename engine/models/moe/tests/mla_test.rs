@@ -289,3 +289,87 @@ fn glm53_tp3_ragged() {
     assert_eq!(counts("moe.0.shared.gate"), vec![640, 640, 768]);
     assert_eq!(counts("head"), vec![51584, 51584, 51712]);
 }
+
+#[test]
+fn rotated_moe_gauge_taps() {
+    use tessera_graph::{MoeShard, Parts, PathSeg, shard_mode, verify};
+    use tessera_models_moe::mla::RotatedMoe;
+    let mut cfg = Config {
+        stack: Stack::sized([32, 128, 2, 2, 16, 128], 1, 8),
+        dense_layers: 1,
+        nope: 8,
+        rope: 8,
+        rope_theta: 10_000.0,
+        q_latent: 16,
+        latent: 16,
+        dense_ffn: 128,
+        experts: 2,
+        top_k: 1,
+        route_scale: 1.0,
+        index: None,
+        eps: 1e-5,
+        multimodal: false,
+    };
+    let plain_g = stepper::<RotatedMoe>(&cfg);
+    cfg.stack.taps = vec![2, 1002];
+    let tap_g = stepper::<RotatedMoe>(&cfg);
+    verify(&tap_g).expect("gauge tap mla stepper verifies");
+    let parts = Parts::even(2);
+    let sharded = shard_mode(&tap_g, &parts, &|_, _, _, _| true, MoeShard::Tp)
+        .expect("gauge tap mla shards tp=2");
+    verify(&sharded.graph).expect("sharded gauge tap mla verifies");
+
+    let ws = weights(&plain_g, &mut Noise(42));
+    let signs_idx = plain_g
+        .weights
+        .iter()
+        .position(|w| PathSeg::dotted(&w.path) == "moe.0.signs_in")
+        .expect("moe.0.signs_in");
+    let signs = ws[signs_idx].floats().unwrap();
+    let toks = Tensor::u32(vec![2], vec![3, 7]);
+    let pos = Tensor::u32(vec![2], vec![0, 1]);
+    let slots = Tensor::u32(vec![2], vec![0, 0]);
+    let mut base_store = Store::default();
+    let base_out = run_kept(
+        &plain_g,
+        &ws,
+        &mut base_store,
+        0,
+        &[toks.clone(), pos.clone(), slots.clone()],
+    )
+    .unwrap();
+    let mut tap_store = Store::default();
+    let tap_out = run_kept(&tap_g, &ws, &mut tap_store, 0, &[toks, pos, slots]).unwrap();
+    assert_eq!(base_out[1].floats().unwrap(), tap_out[1].floats().unwrap());
+    let taps = tap_out[2].floats().unwrap();
+    assert_eq!(taps.len(), 2 * 256);
+    for row in 0..2 {
+        let plain = &taps[row * 256..row * 256 + 128];
+        let gauge = &taps[row * 256 + 128..(row + 1) * 256];
+        let mut want: Vec<f32> = plain
+            .iter()
+            .zip(signs.iter())
+            .map(|(&x, &s)| x * s)
+            .collect();
+        let mut len = 1;
+        while len < 128 {
+            for base in (0..128).step_by(len * 2) {
+                for j in 0..len {
+                    let (a, b) = (want[base + j], want[base + j + len]);
+                    want[base + j] = a + b;
+                    want[base + j + len] = a - b;
+                }
+            }
+            len *= 2;
+        }
+        let scale = 1.0 / 128.0f32.sqrt();
+        for (i, (&got, &w)) in gauge.iter().zip(want.iter()).enumerate() {
+            let diff = (got - w * scale).abs();
+            assert!(
+                diff < 1e-4,
+                "row {row} col {i}: got {got}, want {}",
+                w * scale
+            );
+        }
+    }
+}
