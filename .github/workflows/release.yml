@@ -207,6 +207,24 @@ jobs:
           else
             cargo publish "${flags[@]}" --dry-run
           fi
+      - name: Invite each account in tools/publish/owners.txt as an owner of each crate
+        if: env.PUBLISH == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          wanted=$(grep -v '^[[:space:]]*$' tools/publish/owners.txt)
+          crates=$(cargo metadata --no-deps --format-version 1 --manifest-path target/publish/Cargo.toml | jq -r '.packages[].name')
+          for c in $crates; do
+            owners=$(curl -sf --max-time 30 -A "tessera-release/$VERSION" "https://crates.io/api/v1/crates/$c/owners" | jq -r '.users[].login')
+            for o in $wanted; do
+              if grep -qx "$o" <<< "$owners"; then
+                echo "$o already owns $c"
+                continue
+              fi
+              cargo owner --add "$o" "$c"
+            done
+          done
 
   npm-platform:
     # One leg per platform package, so a rerun repeats only the failed legs.

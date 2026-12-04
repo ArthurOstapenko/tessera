@@ -39,6 +39,7 @@ pub(crate) fn manifest(meta: &Meta, out: &Out, owners: &Owners, rel: &Release) -
         first.license.clone().unwrap_or_default().into(),
     );
     package.insert("description".into(), out.description.clone().into());
+    package.insert("readme".into(), crate::emit::README.into());
     if let Some(repo) = &rel.repository {
         package.insert("repository".into(), repo.clone().into());
     }

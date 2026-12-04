@@ -18,6 +18,9 @@ use crate::rewrite::{Moves, exports, rewrite};
 /// Directories a published crate leaves out.
 const SKIP: [&str; 4] = ["tests", "benches", "examples", "target"];
 
+/// The file name of the crates.io page text.
+pub(crate) const README: &str = "README.md";
+
 pub(crate) fn emit(
     meta: &Meta,
     out: &Out,
@@ -66,8 +69,23 @@ pub(crate) fn emit(
     if out.kind == Kind::Bin {
         pyproject(out, rel, &dir)?;
     }
+    readme(out, rel, &dir)?;
     let doc = manifest(meta, out, owners, rel)?;
     fs::write(dir.join("Cargo.toml"), toml::to_string(&doc)?)?;
+    Ok(())
+}
+
+/// The crates.io page text: name, description and a project link.
+fn readme(out: &Out, rel: &Release, dir: &Path) -> Result<()> {
+    let repo = rel
+        .repository
+        .as_deref()
+        .ok_or("the workspace Cargo.toml needs a repository")?;
+    let text = format!(
+        "# {}\n\n{}\n\nPart of the [Tessera]({repo}) project.\n",
+        out.name, out.description
+    );
+    fs::write(dir.join(README), text)?;
     Ok(())
 }
 
