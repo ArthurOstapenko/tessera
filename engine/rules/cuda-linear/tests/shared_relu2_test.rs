@@ -208,13 +208,13 @@ fn check_defs_and_needs() {
         assert_eq!(ks[0].launches()[0].args[9], tessera_lower::Arg::count(15));
         assert_eq!(ks[1].launches()[0].args[9], tessera_lower::Arg::count(4));
     }
-    for (m, tag, uks) in [
-        (24u64, "t4rs", 3usize),
-        (32, "t4rs", 3),
-        (48, "t8rs", 3),
-        (64, "t8rs", 3),
-        (128, "t16rs", 3),
-        (256, "t16r", 1),
+    for (m, tag, uks, dtag, dks) in [
+        (24u64, "t4rs", 3usize, "t4s", 2usize),
+        (32, "t4rs", 3, "t4s", 2),
+        (48, "t8rs", 3, "t8s", 2),
+        (64, "t8rs", 3, "t8s", 2),
+        (128, "t16rs", 3, "t16", 1),
+        (256, "t16r", 1, "t16", 1),
     ] {
         let p = lower(&g_gb10, 0, &[(Rows, m)], &d121).unwrap();
         let ks: Vec<_> = p
@@ -237,7 +237,21 @@ fn check_defs_and_needs() {
         if uks > 1 {
             assert_eq!(l.args[8], tessera_lower::Arg::count(uks), "m={m}");
         }
-        assert_eq!(ks[2].launches()[0].args.len(), 8, "dn m={m}");
+        let Source::Fixed { entry: dentry, .. } = ks[2].kernel.source() else {
+            panic!("fixed");
+        };
+        let dl = &ks[2].launches()[0];
+        assert_eq!(
+            (dentry, dl.args.len()),
+            (
+                format!("dtr_sr2_pre_mul1_{dtag}").as_str(),
+                if dks > 1 { 11 } else { 8 }
+            ),
+            "dn m={m}"
+        );
+        if dks > 1 {
+            assert_eq!(dl.args[8], tessera_lower::Arg::count(dks), "dn m={m}");
+        }
     }
     let (g_up, d121_f) = (
         r2_graph(8192, 2048, false),
@@ -270,6 +284,24 @@ fn check_defs_and_needs() {
                 "{knob} {dn}"
             );
         }
+    }
+    // Up projection with base >= 48 (M=32, K=2048, N=8192) stays unsplit.
+    for (dn, want) in [
+        (false, "dtr_sr2_pre_mul1_t4u"),
+        (true, "dtr_sr2_pre_mul1_t4r"),
+    ] {
+        let g = r2_graph(2048, 8192, dn);
+        let p = lower(&g, 0, &[(Rows, 32)], &d121_f).unwrap();
+        let s = p
+            .steps
+            .iter()
+            .filter(|s| s.rule == "trellis_shared_relu2")
+            .nth(1)
+            .unwrap();
+        let Source::Fixed { entry, .. } = s.kernel.source() else {
+            panic!("fixed");
+        };
+        assert_eq!((entry, s.launches()[0].args.len()), (want, 8), "up dn={dn}");
     }
     // Exact compute declines trellis_shared_relu2 across decode & prefill.
     let d121_ex = Device::default()

@@ -189,12 +189,13 @@ fn sr2_load(k: &SharedRelu2, _: usize) -> Option<Load> {
     let mut reads = vec![wb, (x_b * m * kk) as f64, (4 * n) as f64];
     reads.extend(matches!(k.0, DEC_UP_ROT | DEC_UP_RELU2).then_some((4 * kk) as f64));
     reads.extend(matches!(k.0, DEC_UP_ROT | PRE_UP_ROT).then_some((4 * n) as f64));
+    let l2_dn = k.0 == PRE_DN && ks > 1 && 4 * ks * m * n <= (4 << 20);
     Some(Load {
         threads: groups * THREADS,
         group: THREADS,
         trips: (kk / BLOCK).div_ceil(ks) as f64,
         reads,
-        written: (y_b * ks * m * n) as f64,
+        written: (y_b * if l2_dn { 1 } else { ks } * m * n) as f64,
         flight: 1024.0,
         ..Load::default()
     })
@@ -295,15 +296,21 @@ fn plan_decode(
     Ok(vec![up_d, dn_d])
 }
 
-fn sr2_pre_ks(m: usize, n: usize, k: usize, tile: usize, blk: Option<u32>, tree: &Tree) -> usize {
-    let (ibs, base) = (k / BLOCK, (n / BLOCK) * m.div_ceil(tile));
+fn sr2_pre_ks(d: &Dense, tile: usize, blk: Option<u32>, is_down: bool, tree: &Tree) -> usize {
+    let (ibs, base) = (d.k / BLOCK, (d.n / BLOCK) * d.m.div_ceil(tile));
     let pinned = pre_sk_splits(&tree.knobs).is_some()
         || DtrTune::of(&tree.knobs, RULE).splits().is_some()
         || blk.is_some();
-    if pinned || !tree.chip.starts_with("sm_121") || ibs < 8 || base == 0 || base >= 48 {
+    if pinned || !tree.chip.starts_with("sm_121") || ibs < 8 || base == 0 {
         return 1;
     }
-    (48 / base).clamp(1, (ibs / 2).min(8))
+    if base < 48 {
+        return (48 / base).clamp(1, (ibs / 2).min(8));
+    }
+    if is_down && tile <= 64 && base < 96 && ibs >= 16 {
+        return 2;
+    }
+    1
 }
 
 fn plan_prefill(
@@ -337,14 +344,14 @@ fn plan_prefill(
     let ur = [Read::Draft(0), Read::Node(up.w), Read::Node(sv_u)];
     let reads = ur.into_iter().chain(dn_turn.map(|t| Read::Node(t[0])));
     let ublk = pre_blk(tune, tile);
-    let cfg = (sr2_pre_ks(up.m, up.n, up.k, tile, ublk, tree), tile, ublk);
+    let cfg = (sr2_pre_ks(up, tile, ublk, false, tree), tile, ublk);
     out.push(sr2_draft(up, kind, cfg, rf, reads, len));
     if let (Some(dn), Some([_, sv_d])) = (down, dn_turn) {
         let dt = resolve_tile(tree, RULE, dn.m, dn.n, false)?;
         let df = if dn.y_bf16 { F_Y } else { 0 };
         let dr = [Read::Draft(1), Read::Node(dn.w), Read::Node(sv_d)];
         let dblk = pre_blk(tune, dt);
-        let dcfg = (sr2_pre_ks(dn.m, dn.n, dn.k, dt, dblk, tree), dt, dblk);
+        let dcfg = (sr2_pre_ks(dn, dt, dblk, true, tree), dt, dblk);
         out.push(sr2_draft(dn, PRE_DN, dcfg, df, dr, dn.m * dn.n));
     }
     Ok(out)
