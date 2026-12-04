@@ -14,10 +14,11 @@ const DEC_BM: usize = 8;
 
 const DEC_UP_K2_SMEM_12K: usize = (1024 + 2 * 1024) * 4;
 const DEC_UP_K2_SMEM: usize = (2048 + 2 * 1024) * 4;
+const DEC_UP2_K2_SMEM: usize = (2048 + 4 * 1024) * 4;
 const DEC_UP_K3_SMEM: usize = (1024 + 2 * 1536) * 4 + 48;
 const DEC_UP_GEN_SMEM: usize = (1024 + 2 * 2048) * 4 + 48;
 const DEC_DN_K2_SMEM: usize = (2 * 1024 + 1024) * 4;
-const DEC_DN2_K2_SMEM: usize = (2 * 1024 + 2048) * 4;
+const DEC_DN2_K2_SMEM: usize = (4 * 1024 + 2048) * 4;
 const DEC_DN_K3_SMEM: usize = (2 * 1536 + 2 * 512) * 4 + 32;
 const DEC_DN_GEN_SMEM: usize = (2 * 2048 + 2 * 512) * 4 + 32;
 
@@ -214,7 +215,9 @@ fn dec_entry(
 
 fn dec_up_entry(k: &Relu2DecUp) -> (&'static str, bool, usize) {
     let names = if k.dual_up { &UP2_NAMES } else { &UP1_NAMES };
-    let k2_smem = if !k.dual_up && (k.flags & R2_GROUPED) == 0 {
+    let k2_smem = if k.dual_up {
+        DEC_UP2_K2_SMEM
+    } else if (k.flags & R2_GROUPED) == 0 {
         DEC_UP_K2_SMEM_12K
     } else {
         DEC_UP_K2_SMEM

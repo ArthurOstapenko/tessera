@@ -10,7 +10,8 @@ use tessera_graph::{
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{
-    Cluster, Compute, Device, Knobs, Limits, Pins, Plan, Platform, Source, Weight, ZoneKind, lower,
+    Arg, Cluster, Compute, Device, Knobs, Limits, Pins, Plan, Platform, Source, Weight, ZoneKind,
+    lower,
 };
 use tessera_mem::trellis;
 use tessera_rules as _;
@@ -793,4 +794,40 @@ fn dec_cuda_parity() {
             );
         }
     }
+}
+
+#[test]
+fn dec_shard_fallback_zeros() {
+    let base = build_relu2_graph(DecSpec::ergo());
+    let ep = drop_all_reduce(
+        shard_mode(&base, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep)
+            .unwrap()
+            .graph,
+    );
+    let plat = gpu_plat("sm_121", "NVIDIA GB10", 48, 273e9, true);
+    let mut dev = make_dev(
+        &plat,
+        "trellis_k2_mul1",
+        "trellis_k2_mul1",
+        true,
+        Compute::Bf16,
+        4,
+        0,
+    );
+    dev.knobs.set("rms_gather_mix:min_rows", 128).unwrap();
+    dev.knobs.set("rms_scale_mix:max_rows", 1).unwrap();
+    let plan = lower(&ep, 0, &[(Rows, 16)], &dev).unwrap();
+    let ns = names_of(&plan);
+    assert!(ns.contains(&"block_rms"), "{ns:?}");
+    let dn = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "picked_trellis_r2_dec_down")
+        .unwrap();
+    let launches = dn.launches();
+    let Some(Arg::Value(raw)) = launches[0].args.last() else {
+        panic!("expected flags value arg");
+    };
+    let flags = u32::from_le_bytes(raw.as_slice().try_into().unwrap());
+    assert_eq!(flags & (1 << 4), 0, "unexpected skip-zero bit: {flags:#x}");
 }
