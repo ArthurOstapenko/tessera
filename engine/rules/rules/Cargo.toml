@@ -31,6 +31,7 @@ tessera-rocm-linear = { workspace = true }
 [dev-dependencies]
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
+tessera-mem = { workspace = true }
 tessera-run = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-testkit = { workspace = true }

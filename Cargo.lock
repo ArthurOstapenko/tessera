@@ -2987,6 +2987,7 @@ dependencies = [
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
+ "tessera-mem",
  "tessera-metal-attention",
  "tessera-metal-kernels",
  "tessera-metal-linear",

@@ -24,6 +24,7 @@ mod resid_gate_norm;
 mod resid_gate_small;
 mod rms_gather_mix;
 mod rms_scale_mix;
+mod trellis_relu2;
 
 #[cfg(test)]
 mod bounds_test;

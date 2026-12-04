@@ -70,7 +70,8 @@ fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
         .or_else(|| (name == "trellis_mix_pmul1x_f16").then_some((0, 3)))
 }
 
-fn is_k2_form(k2: u32, book: u32) -> bool {
+/// Reports whether `(k2, book)` uses the generic 2-bit kernel.
+pub fn is_k2_form(k2: u32, book: u32) -> bool {
     book == 3 || !k2.is_multiple_of(2)
 }
 
@@ -93,11 +94,13 @@ fn find_matmul(tree: &Tree, at: T, skip: Option<T>, depth: usize) -> Option<T> {
     None
 }
 
-fn max_tiles(rows: usize, count: usize, bm: usize) -> usize {
+/// Upper bound on grouped expert tiles for `rows` routed picks.
+pub fn max_tiles(rows: usize, count: usize, bm: usize) -> usize {
     (rows / bm + count + 1).min(rows)
 }
 
-fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
+/// Element count of the `r2_pf_group` metadata buffer.
+pub fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
     1 + 3 * max_tiles(rows, count, bm) + rows + 2 * (count + 1)
 }
 
@@ -117,6 +120,11 @@ fn prefill_min_rows(tree: &Tree, count: usize) -> usize {
         .read_or("picked_trellis", "pre_min_rows", None, &[], || {
             count.saturating_mul(per)
         })
+}
+
+fn decode_moe_max_rows(tree: &Tree) -> usize {
+    tree.knobs
+        .read_default("picked_trellis_relu2_decode", "max_rows", None, &[], 72)
 }
 
 fn pf_pre_len(rows: usize, count: usize, k: usize, bm: usize) -> usize {
@@ -158,25 +166,27 @@ fn resolve_signs_in(
     (x_t, fallback_bf16, None)
 }
 
-struct Relu2Chain {
-    x_rows: usize,
-    total_rows: usize,
-    down: Coded,
-    down_reads: Vec<T>,
-    dk2: u32,
-    dbook: u32,
-    up: Coded,
-    up_reads: Vec<T>,
-    uk2: u32,
-    ubook: u32,
-    x_in: T,
-    x_bf16: bool,
-    signs_in: Option<(T, bool)>,
-    relu_bf16: bool,
-    pre_min: usize,
+/// Matched 2-projection ReLU^2 rotated trellis MoE chain.
+pub struct Relu2Chain {
+    pub x_rows: usize,
+    pub total_rows: usize,
+    pub down: Coded,
+    pub down_reads: Vec<T>,
+    pub dk2: u32,
+    pub dbook: u32,
+    pub up: Coded,
+    pub up_reads: Vec<T>,
+    pub uk2: u32,
+    pub ubook: u32,
+    pub x_in: T,
+    pub x_bf16: bool,
+    pub signs_in: Option<(T, bool)>,
+    pub relu_bf16: bool,
+    pub pre_min: usize,
 }
 
-fn match_relu2_chain(tree: &Tree, at: T) -> Option<Relu2Chain> {
+/// Matches a rotated trellis `up -> relu^2 -> down` MoE chain.
+pub fn match_relu2_chain(tree: &Tree, at: T, prefill_only: bool) -> Option<Relu2Chain> {
     let (down, down_reads) = Coded::find_capped(tree, at, BLOCK)?;
     let (dk2, dbook) = parse_trellis(&down)?;
     let inner_t = down_reads[0];
@@ -213,8 +223,7 @@ fn match_relu2_chain(tree: &Tree, at: T) -> Option<Relu2Chain> {
     let down_c = coded_compute(tree, at, down_reads.get(5).copied())?;
     let up_c = coded_compute(tree, up_t, None)?;
     if !up_ok
-        || is_k2_form(uk2, ubook)
-        || is_k2_form(dk2, dbook)
+        || (prefill_only && (is_k2_form(uk2, ubook) || is_k2_form(dk2, dbook)))
         || down_c != Compute::Bf16
         || up_c != Compute::Bf16
     {
@@ -793,10 +802,24 @@ fn flag(cond: bool, bit: u32) -> u32 {
     if cond { bit } else { 0 }
 }
 
+/// Builds a shared tile-grouping draft for routed ReLU^2 MoE picks.
+pub fn group_draft(rows: usize, count: usize, first: usize, bm: usize, ids: Read) -> Draft {
+    let d = PfDims {
+        rows,
+        k: 0,
+        n: 0,
+        count,
+        first,
+        bm,
+    };
+    Draft::new(Relu2PfGroup { d }, [ids], meta_len(rows, count, bm))
+}
+
 /// Fuses prefill rotated trellis 2-projection ReLU^2 MoE stages.
 fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let m = match_relu2_chain(tree, at)?;
-    if m.total_rows < m.pre_min || m.total_rows <= m.up.repeat {
+    let m = match_relu2_chain(tree, at, true)?;
+    let dec_max = decode_moe_max_rows(tree);
+    if m.total_rows <= m.up.repeat || (m.total_rows < m.pre_min && m.x_rows <= dec_max) {
         return None;
     }
     let tune = PrefillRelu2Tune::of(&tree.knobs);

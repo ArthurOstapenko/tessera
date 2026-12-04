@@ -380,11 +380,10 @@ fn r2_ergo_shards() {
                     &format!("{pname}/{sname}/spec-verify={rows}"),
                 );
             }
-            for &rows in &[16u64, 64, 256, 512, 1024, 2048] {
+            for &rows in &[16u64, 64, 73, 74, 256, 512, 1024, 2048] {
                 let lbl = format!("{pname}/{sname}/rows={rows}");
                 let p = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
-                let pre_min = if sname == "tp-r0" { 256 * 24 } else { 64 * 24 };
-                if rows * 8 < pre_min {
+                if rows <= 72 {
                     assert_pf_declined(&p, &lbl);
                     continue;
                 }
