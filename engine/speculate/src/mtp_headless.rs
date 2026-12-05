@@ -79,28 +79,22 @@ pub(crate) fn take_cols(
     out
 }
 
-/// Coarse row buckets for 1-layer MTP launches.
+/// MTP launch row buckets: 32-row steps from 65 to 256.
 pub(crate) fn mtp_row_bucket(m: usize) -> usize {
-    if m <= 4 {
-        m.max(1)
-    } else {
-        m.next_power_of_two()
+    match m {
+        0..=4 => m.max(1),
+        65..=256 => m.div_ceil(32) * 32,
+        _ => m.next_power_of_two(),
     }
 }
 
 /// All `mtp_row_bucket` values up to `cap`.
 pub(crate) fn mtp_buckets(cap: usize) -> Vec<usize> {
-    let mut out = Vec::new();
-    for n in 1..=4usize {
-        if n <= cap {
-            out.push(n);
-        }
-    }
-    let mut p = 8usize;
-    while p <= cap {
-        out.push(p);
-        p <<= 1;
-    }
+    let mut out: Vec<usize> = (1..=cap)
+        .map(mtp_row_bucket)
+        .filter(|&b| b <= cap)
+        .collect();
+    out.dedup();
     out
 }
 

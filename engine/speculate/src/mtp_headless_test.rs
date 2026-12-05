@@ -1,5 +1,7 @@
 use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp, draft_mtp_batch};
-use crate::mtp_headless::{draft_batch_headless, prune_batch_drafts, read_last_ext};
+use crate::mtp_headless::{
+    draft_batch_headless, mtp_buckets, mtp_row_bucket, prune_batch_drafts, read_last_ext,
+};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::speculate::Drafter;
 use tessera_engine::testing::{
@@ -11,6 +13,14 @@ use tessera_interp::Tensor;
 use tessera_models::{mla, mtp, qwen4_exp};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff, weights};
+
+#[test]
+fn mtp_buckets_step() {
+    let got: Vec<_> = [4, 5, 64, 65, 96, 97, 256, 257].map(mtp_row_bucket).into();
+    assert_eq!(got, [4, 8, 64, 96, 96, 128, 256, 512]);
+    assert_eq!(mtp_buckets(96), [1, 2, 3, 4, 8, 16, 32, 64, 96]);
+    assert_eq!(mtp_buckets(100).last(), Some(&96));
+}
 
 #[test]
 fn prune_favors_confident() {

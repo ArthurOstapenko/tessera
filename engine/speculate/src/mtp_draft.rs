@@ -221,8 +221,13 @@ impl MtpDrafter {
 
     /// Warms MTP drafter plans across decode and catchup row buckets.
     pub fn warm(&mut self, max_rows: usize) -> Result<(), Error> {
-        let cap = mtp_row_bucket(max_rows.min(self.core.context)).min(self.core.context);
-        let mut rows = mtp_buckets(cap);
+        let top = max_rows.min(self.core.context);
+        let mut rows = mtp_buckets(mtp_row_bucket(top).min(self.core.context));
+        // Also the power-of-two cap of the coarser buckets.
+        let old = top.next_power_of_two().min(self.core.context);
+        if !rows.contains(&old) {
+            rows.push(old);
+        }
         rows.reverse();
         let mut want_list = vec![Wants::NONE, self.wants()];
         if let Some((w, _)) = self.wants_conf() {
