@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tessera_engine::progress::Progress;
 use tessera_tasks::Error;
-use tessera_tasks::task::{Chat, Collect, Run, Sink, Task};
+use tessera_tasks::task::{Chat, Collect, Role, Run, Sink, Task};
 
 /// Protocol versions it answers. The first is the default.
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -23,7 +23,11 @@ const METHOD: i64 = -32601;
 const PARAMS: i64 = -32602;
 
 /// The arguments that pick the model, as model flags.
-const ORIGIN: [(&str, &str); 2] = [("recipe", "--recipe"), ("model", "--model")];
+const ORIGIN: [(&str, &str); 3] = [
+    ("recipe", "--recipe"),
+    ("profile", "--profile"),
+    ("model", "--model"),
+];
 
 /// Stop a server that the serve tool started.
 #[derive(Task)]
@@ -55,7 +59,12 @@ impl Run<&mut Servers> for Halt {
 
 impl Servers {
     /// Starts `tesserax serve` on a free local port.
-    fn start(&mut self, flags: &[String], sink: &mut dyn Sink) -> Result<(), Error> {
+    fn start(
+        &mut self,
+        flags: &[String],
+        extra: &[String],
+        sink: &mut dyn Sink,
+    ) -> Result<(), Error> {
         self.started += 1;
         let name = format!("tesserax-{}-{}.port", std::process::id(), self.started);
         let temp = tessera_frontend_settings::read().temp;
@@ -66,6 +75,7 @@ impl Servers {
             .args(flags)
             .args(local)
             .arg(&port_file)
+            .args(extra)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()?;
@@ -182,6 +192,7 @@ pub fn tools() -> Vec<Value> {
     );
     let about = [
         recipe,
+        "Optional recipe profile name".into(),
         "A model directory or hf:<owner>/<name>[@<revision>]".into(),
     ];
     let mut out = Vec::new();
@@ -191,6 +202,13 @@ pub fn tools() -> Vec<Value> {
             if e.source {
                 schema["properties"][key] = json!({"type": "string", "description": about});
             }
+        }
+        if let Some(extra) = e.fields.iter().find(|f| f.role == Role::Extra) {
+            schema["properties"][extra.key] = json!({
+                "type": "array",
+                "items": {"type": "string"},
+                "description": extra.about,
+            });
         }
         out.push(json!({"name": e.name, "description": e.about, "inputSchema": schema}));
     }
@@ -232,26 +250,38 @@ impl Sink for Tool {
     }
 }
 
+fn take_extra(args: &mut Map<String, Value>, entry: &Entry) -> Result<Vec<String>, Stop> {
+    let Some(field) = entry.fields.iter().find(|f| f.role == Role::Extra) else {
+        return Ok(Vec::new());
+    };
+    let Some(value) = args.remove(field.key) else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let bad = || Stop::Failed(format!("{} must be an array of strings", field.key));
+    let items = value.as_array().ok_or_else(bad)?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(item.as_str().ok_or_else(bad)?.to_string());
+    }
+    Ok(out)
+}
+
 fn call(servers: &mut Servers, params: &Value) -> Result<Value, (i64, String)> {
     let name = params["name"].as_str().unwrap_or_default();
     let mut args = match params.get("arguments") {
         Some(Value::Object(args)) => args.clone(),
         _ => Map::new(),
     };
-    let mut flags = Vec::new();
-    for (key, flag) in ORIGIN {
-        if let Some(value) = args.remove(key) {
-            flags.extend([flag.to_string(), value.as_str().unwrap_or_default().into()]);
-        }
-    }
-    let args = Value::Object(args);
     let token = params["_meta"].get("progressToken").cloned();
     let mut out = Tool {
         out: Collect::default(),
         token,
     };
     let ran = if name == Halt::NAME {
-        Halt::from_json(&args)
+        Halt::from_json(&Value::Object(args))
             .map_err(|e| Stop::Failed(e.0))
             .and_then(|halt| {
                 halt.run(servers, &mut out)
@@ -260,7 +290,26 @@ fn call(servers: &mut Servers, params: &Value) -> Result<Value, (i64, String)> {
     } else {
         let unknown = || (PARAMS, format!("unknown tool {name}"));
         let entry = entries().find(|e| e.name == name).ok_or_else(unknown)?;
-        run_entry(entry, servers, &flags, &args, &mut out)
+        let mut flags = Vec::new();
+        if entry.source {
+            for (key, flag) in ORIGIN {
+                if let Some(value) = args.remove(key)
+                    && let Some(text) = value.as_str()
+                {
+                    flags.extend([flag.to_string(), text.into()]);
+                }
+            }
+        }
+        take_extra(&mut args, entry).and_then(|extra| {
+            run_entry(
+                entry,
+                servers,
+                &flags,
+                &Value::Object(args),
+                &extra,
+                &mut out,
+            )
+        })
     };
     Ok(match ran {
         Ok(()) => result(&out.out),
@@ -273,13 +322,15 @@ fn run_entry(
     servers: &mut Servers,
     flags: &[String],
     args: &Value,
+    extra: &[String],
     out: &mut Tool,
 ) -> Result<(), Stop> {
-    let words = (entry.tool_args)(args).map_err(|e| Stop::Failed(e.0))?;
+    let mut words = extra.to_vec();
+    words.extend((entry.tool_args)(args).map_err(|e| Stop::Failed(e.0))?);
     let (origin, _) = split(flags)?;
     if entry.stays {
         return servers
-            .start(flags, out)
+            .start(flags, &words, out)
             .map_err(|e| Stop::Failed(e.to_string()));
     }
     (entry.call)(origin, &words, out)

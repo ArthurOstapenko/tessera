@@ -2,10 +2,11 @@
 
 use crate::source::Stop;
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tessera_frontend_settings::HUB;
 use tessera_recipe::{Catalog, Recipe};
-use tessera_tasks::task::Shown;
+use tessera_tasks::Error;
+use tessera_tasks::task::{Run, Shown, Sink, Task};
 
 /// The README heading whose section `--readme` rewrites.
 const HEADING: &str = "## Supported Models";
@@ -13,20 +14,30 @@ const HEADING: &str = "## Supported Models";
 /// Model folders that load outside the architecture list.
 const OTHER: [(&str, &str); 1] = [("spacy", "a spaCy pipeline folder, for `task tag`")];
 
-/// `models` prints the list. `models --readme <path>` rewrites its section.
-pub fn run(args: &[String]) -> Result<(), Stop> {
-    match args {
-        [] => {
-            let table = table(&[]);
-            if !crate::task::terminal().show(Shown::Markdown(&table)) {
-                print!("{table}");
+/// Print supported model architectures and tested recipes.
+#[derive(Task)]
+pub(crate) struct Models {
+    /// Rewrite the Supported Models section of a README file.
+    #[arg(value = "<path>", cli_only)]
+    pub readme: Option<PathBuf>,
+}
+
+impl Run<()> for Models {
+    fn run(self, _: (), sink: &mut dyn Sink) -> Result<(), Error> {
+        match self.readme {
+            None => {
+                let table = table(&[]);
+                if !sink.show(Shown::Markdown(&table)) {
+                    sink.text(&table);
+                }
+                Ok(())
             }
-            Ok(())
+            Some(path) => Ok(readme(&path)?),
         }
-        [flag, path] if flag == "--readme" => readme(Path::new(path)),
-        _ => Err(Stop::Usage),
     }
 }
+
+crate::task::register!(Models, crate::task::OnMachine, "", false);
 
 fn readme(path: &Path) -> Result<(), Stop> {
     let failed = |e: std::io::Error| Stop::Failed(format!("{}: {e}", path.display()));

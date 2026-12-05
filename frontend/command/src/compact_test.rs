@@ -1,4 +1,11 @@
-use crate::compact::options;
+use crate::compact::CompactMemory;
+use tessera_engine::CompactOptions;
+use tessera_tasks::task::Task;
+
+fn options(args: &[String]) -> Result<(CompactOptions, bool), ()> {
+    let cmd = CompactMemory::parse(args, &|_| None).map_err(|_| ())?;
+    Ok((cmd.to_options(), cmd.json))
+}
 #[test]
 fn compact_flags() {
     let args = "--dry-run --headroom-mib 512 --force --report-only --json"

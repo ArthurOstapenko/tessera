@@ -273,6 +273,306 @@
       "words": false,
       "commands": {}
     },
+    "check-kernels": {
+      "flags": [
+        {
+          "flag": "--file",
+          "takes": true
+        },
+        {
+          "flag": "--entry",
+          "takes": true
+        },
+        {
+          "flag": "--arch",
+          "takes": true
+        },
+        {
+          "flag": "--max-spills",
+          "takes": true
+        },
+        {
+          "flag": "--ptxas",
+          "takes": true
+        },
+        {
+          "flag": "--no-ptxas",
+          "takes": false
+        },
+        {
+          "flag": "--json",
+          "takes": false
+        },
+        {
+          "flag": "--ctx",
+          "takes": true
+        },
+        {
+          "flag": "--host",
+          "takes": true
+        },
+        {
+          "flag": "--port",
+          "takes": true
+        },
+        {
+          "flag": "--port-file",
+          "takes": true
+        },
+        {
+          "flag": "--max-model-len",
+          "takes": true
+        },
+        {
+          "flag": "--slots",
+          "takes": true
+        },
+        {
+          "flag": "--max-batch-rows",
+          "takes": true
+        },
+        {
+          "flag": "--layers",
+          "takes": true
+        },
+        {
+          "flag": "--kv-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--head-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--dtype",
+          "takes": true
+        },
+        {
+          "flag": "--shape",
+          "takes": true
+        },
+        {
+          "flag": "--overlay",
+          "takes": true
+        },
+        {
+          "flag": "--lora",
+          "takes": true
+        },
+        {
+          "flag": "--kv-cache-tokens",
+          "takes": true
+        },
+        {
+          "flag": "--kv-store",
+          "takes": true
+        },
+        {
+          "flag": "--kv-keep",
+          "takes": true
+        },
+        {
+          "flag": "--kv-system-after",
+          "takes": true
+        },
+        {
+          "flag": "--served-model-name",
+          "takes": true
+        },
+        {
+          "flag": "--default-reasoning-effort",
+          "takes": true
+        },
+        {
+          "flag": "--default-thinking-budget",
+          "takes": true
+        },
+        {
+          "flag": "--sampling-defaults",
+          "takes": true
+        },
+        {
+          "flag": "--task",
+          "takes": true
+        },
+        {
+          "flag": "--guided",
+          "takes": false
+        },
+        {
+          "flag": "--reuse-prefix",
+          "takes": false
+        },
+        {
+          "flag": "--prefix-marks",
+          "takes": true
+        },
+        {
+          "flag": "--tune",
+          "takes": false
+        },
+        {
+          "flag": "--manifest",
+          "takes": true
+        },
+        {
+          "flag": "--weight-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--draft",
+          "takes": true
+        },
+        {
+          "flag": "--spec-adaptive",
+          "takes": false
+        },
+        {
+          "flag": "--spec-len",
+          "takes": true
+        },
+        {
+          "flag": "--mtp",
+          "takes": true
+        },
+        {
+          "flag": "--image-size",
+          "takes": true
+        },
+        {
+          "flag": "--script",
+          "takes": true
+        },
+        {
+          "flag": "--clip",
+          "takes": true
+        },
+        {
+          "flag": "--max-connections",
+          "takes": true
+        },
+        {
+          "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--cors-origin",
+          "takes": true
+        },
+        {
+          "flag": "--reject-unknown-fields",
+          "takes": false
+        },
+        {
+          "flag": "--require-favored",
+          "takes": false
+        },
+        {
+          "flag": "--explain-lowering",
+          "takes": false
+        },
+        {
+          "flag": "--require-fast-path",
+          "takes": false
+        },
+        {
+          "flag": "--allow-weight-streaming",
+          "takes": false
+        },
+        {
+          "flag": "--no-host-embed",
+          "takes": false
+        },
+        {
+          "flag": "--trust-chat-template",
+          "takes": false
+        },
+        {
+          "flag": "--attic",
+          "takes": false
+        },
+        {
+          "flag": "--kernel-cache",
+          "takes": true
+        },
+        {
+          "flag": "--priority",
+          "takes": true
+        },
+        {
+          "flag": "--swap-quantum",
+          "takes": true
+        },
+        {
+          "flag": "--also",
+          "takes": true
+        },
+        {
+          "flag": "--rank",
+          "takes": true
+        },
+        {
+          "flag": "--peers",
+          "takes": true
+        },
+        {
+          "flag": "--parts",
+          "takes": true
+        },
+        {
+          "flag": "--verbs",
+          "takes": true
+        },
+        {
+          "flag": "--ring",
+          "takes": true
+        },
+        {
+          "flag": "--sums",
+          "takes": true
+        },
+        {
+          "flag": "--sum-wire",
+          "takes": true
+        },
+        {
+          "flag": "--moe",
+          "takes": true
+        }
+      ],
+      "words": false,
+      "commands": {}
+    },
+    "compact-memory": {
+      "flags": [
+        {
+          "flag": "--dry-run",
+          "takes": false
+        },
+        {
+          "flag": "--report-only",
+          "takes": false
+        },
+        {
+          "flag": "--headroom-mib",
+          "takes": true
+        },
+        {
+          "flag": "--force",
+          "takes": false
+        },
+        {
+          "flag": "--json",
+          "takes": false
+        }
+      ],
+      "words": false,
+      "commands": {}
+    },
     "fetch": {
       "flags": [],
       "words": false,
@@ -335,11 +635,6 @@
       "words": false,
       "commands": {}
     },
-    "mcp": {
-      "flags": [],
-      "words": false,
-      "commands": {}
-    },
     "size": {
       "flags": [
         {
@@ -347,63 +642,265 @@
           "takes": true
         },
         {
+          "flag": "--boot",
+          "takes": false
+        },
+        {
+          "flag": "--host",
+          "takes": true
+        },
+        {
+          "flag": "--port",
+          "takes": true
+        },
+        {
+          "flag": "--port-file",
+          "takes": true
+        },
+        {
+          "flag": "--max-model-len",
+          "takes": true
+        },
+        {
           "flag": "--slots",
           "takes": true
         },
         {
-          "flag": "--boot",
+          "flag": "--max-batch-rows",
+          "takes": true
+        },
+        {
+          "flag": "--layers",
+          "takes": true
+        },
+        {
+          "flag": "--kv-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--head-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--dtype",
+          "takes": true
+        },
+        {
+          "flag": "--shape",
+          "takes": true
+        },
+        {
+          "flag": "--overlay",
+          "takes": true
+        },
+        {
+          "flag": "--lora",
+          "takes": true
+        },
+        {
+          "flag": "--kv-cache-tokens",
+          "takes": true
+        },
+        {
+          "flag": "--kv-store",
+          "takes": true
+        },
+        {
+          "flag": "--kv-keep",
+          "takes": true
+        },
+        {
+          "flag": "--kv-system-after",
+          "takes": true
+        },
+        {
+          "flag": "--served-model-name",
+          "takes": true
+        },
+        {
+          "flag": "--default-reasoning-effort",
+          "takes": true
+        },
+        {
+          "flag": "--default-thinking-budget",
+          "takes": true
+        },
+        {
+          "flag": "--sampling-defaults",
+          "takes": true
+        },
+        {
+          "flag": "--task",
+          "takes": true
+        },
+        {
+          "flag": "--guided",
           "takes": false
+        },
+        {
+          "flag": "--reuse-prefix",
+          "takes": false
+        },
+        {
+          "flag": "--prefix-marks",
+          "takes": true
+        },
+        {
+          "flag": "--tune",
+          "takes": false
+        },
+        {
+          "flag": "--manifest",
+          "takes": true
+        },
+        {
+          "flag": "--weight-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--draft",
+          "takes": true
+        },
+        {
+          "flag": "--spec-adaptive",
+          "takes": false
+        },
+        {
+          "flag": "--spec-len",
+          "takes": true
+        },
+        {
+          "flag": "--mtp",
+          "takes": true
+        },
+        {
+          "flag": "--image-size",
+          "takes": true
+        },
+        {
+          "flag": "--script",
+          "takes": true
+        },
+        {
+          "flag": "--clip",
+          "takes": true
+        },
+        {
+          "flag": "--max-connections",
+          "takes": true
+        },
+        {
+          "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--cors-origin",
+          "takes": true
+        },
+        {
+          "flag": "--reject-unknown-fields",
+          "takes": false
+        },
+        {
+          "flag": "--require-favored",
+          "takes": false
+        },
+        {
+          "flag": "--explain-lowering",
+          "takes": false
+        },
+        {
+          "flag": "--require-fast-path",
+          "takes": false
+        },
+        {
+          "flag": "--allow-weight-streaming",
+          "takes": false
+        },
+        {
+          "flag": "--no-host-embed",
+          "takes": false
+        },
+        {
+          "flag": "--trust-chat-template",
+          "takes": false
+        },
+        {
+          "flag": "--attic",
+          "takes": false
+        },
+        {
+          "flag": "--kernel-cache",
+          "takes": true
+        },
+        {
+          "flag": "--priority",
+          "takes": true
+        },
+        {
+          "flag": "--swap-quantum",
+          "takes": true
+        },
+        {
+          "flag": "--also",
+          "takes": true
+        },
+        {
+          "flag": "--rank",
+          "takes": true
+        },
+        {
+          "flag": "--peers",
+          "takes": true
+        },
+        {
+          "flag": "--parts",
+          "takes": true
+        },
+        {
+          "flag": "--verbs",
+          "takes": true
+        },
+        {
+          "flag": "--ring",
+          "takes": true
+        },
+        {
+          "flag": "--sums",
+          "takes": true
+        },
+        {
+          "flag": "--sum-wire",
+          "takes": true
+        },
+        {
+          "flag": "--moe",
+          "takes": true
         }
       ],
       "words": false,
       "commands": {}
     },
-    "compact-memory": {
+    "teleport": {
       "flags": [
         {
-          "flag": "--dry-run",
-          "takes": false
-        },
-        {
-          "flag": "--report-only",
-          "takes": false
-        },
-        {
-          "flag": "--headroom-mib",
+          "flag": "--from",
           "takes": true
         },
         {
-          "flag": "--force",
-          "takes": false
+          "flag": "--root",
+          "takes": true
         },
         {
-          "flag": "--json",
-          "takes": false
+          "flag": "--host",
+          "takes": true
         }
       ],
-      "words": false,
-      "commands": {}
-    },
-    "check-kernels": {
-      "flags": [
-        {
-          "flag": "--arch",
-          "takes": true
-        },
-        {
-          "flag": "--max-spills",
-          "takes": true
-        },
-        {
-          "flag": "--file",
-          "takes": true
-        },
-        {
-          "flag": "--json",
-          "takes": false
-        }
-      ],
-      "words": false,
+      "words": true,
       "commands": {}
     },
     "tune": {
@@ -465,6 +962,10 @@
           "takes": false
         },
         {
+          "flag": "--abba",
+          "takes": false
+        },
+        {
           "flag": "--output",
           "takes": true
         },
@@ -475,27 +976,246 @@
         {
           "flag": "--arg",
           "takes": true
+        },
+        {
+          "flag": "--host",
+          "takes": true
+        },
+        {
+          "flag": "--port",
+          "takes": true
+        },
+        {
+          "flag": "--port-file",
+          "takes": true
+        },
+        {
+          "flag": "--max-model-len",
+          "takes": true
+        },
+        {
+          "flag": "--slots",
+          "takes": true
+        },
+        {
+          "flag": "--max-batch-rows",
+          "takes": true
+        },
+        {
+          "flag": "--layers",
+          "takes": true
+        },
+        {
+          "flag": "--kv-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--head-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--dtype",
+          "takes": true
+        },
+        {
+          "flag": "--shape",
+          "takes": true
+        },
+        {
+          "flag": "--overlay",
+          "takes": true
+        },
+        {
+          "flag": "--lora",
+          "takes": true
+        },
+        {
+          "flag": "--kv-cache-tokens",
+          "takes": true
+        },
+        {
+          "flag": "--kv-store",
+          "takes": true
+        },
+        {
+          "flag": "--kv-keep",
+          "takes": true
+        },
+        {
+          "flag": "--kv-system-after",
+          "takes": true
+        },
+        {
+          "flag": "--served-model-name",
+          "takes": true
+        },
+        {
+          "flag": "--default-reasoning-effort",
+          "takes": true
+        },
+        {
+          "flag": "--default-thinking-budget",
+          "takes": true
+        },
+        {
+          "flag": "--sampling-defaults",
+          "takes": true
+        },
+        {
+          "flag": "--task",
+          "takes": true
+        },
+        {
+          "flag": "--guided",
+          "takes": false
+        },
+        {
+          "flag": "--reuse-prefix",
+          "takes": false
+        },
+        {
+          "flag": "--prefix-marks",
+          "takes": true
+        },
+        {
+          "flag": "--tune",
+          "takes": false
+        },
+        {
+          "flag": "--manifest",
+          "takes": true
+        },
+        {
+          "flag": "--weight-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--draft",
+          "takes": true
+        },
+        {
+          "flag": "--spec-adaptive",
+          "takes": false
+        },
+        {
+          "flag": "--spec-len",
+          "takes": true
+        },
+        {
+          "flag": "--mtp",
+          "takes": true
+        },
+        {
+          "flag": "--image-size",
+          "takes": true
+        },
+        {
+          "flag": "--clip",
+          "takes": true
+        },
+        {
+          "flag": "--max-connections",
+          "takes": true
+        },
+        {
+          "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--cors-origin",
+          "takes": true
+        },
+        {
+          "flag": "--reject-unknown-fields",
+          "takes": false
+        },
+        {
+          "flag": "--require-favored",
+          "takes": false
+        },
+        {
+          "flag": "--explain-lowering",
+          "takes": false
+        },
+        {
+          "flag": "--require-fast-path",
+          "takes": false
+        },
+        {
+          "flag": "--allow-weight-streaming",
+          "takes": false
+        },
+        {
+          "flag": "--no-host-embed",
+          "takes": false
+        },
+        {
+          "flag": "--trust-chat-template",
+          "takes": false
+        },
+        {
+          "flag": "--attic",
+          "takes": false
+        },
+        {
+          "flag": "--kernel-cache",
+          "takes": true
+        },
+        {
+          "flag": "--priority",
+          "takes": true
+        },
+        {
+          "flag": "--swap-quantum",
+          "takes": true
+        },
+        {
+          "flag": "--also",
+          "takes": true
+        },
+        {
+          "flag": "--rank",
+          "takes": true
+        },
+        {
+          "flag": "--peers",
+          "takes": true
+        },
+        {
+          "flag": "--parts",
+          "takes": true
+        },
+        {
+          "flag": "--verbs",
+          "takes": true
+        },
+        {
+          "flag": "--ring",
+          "takes": true
+        },
+        {
+          "flag": "--sums",
+          "takes": true
+        },
+        {
+          "flag": "--sum-wire",
+          "takes": true
+        },
+        {
+          "flag": "--moe",
+          "takes": true
         }
       ],
       "words": false,
       "commands": {}
     },
-    "teleport": {
-      "flags": [
-        {
-          "flag": "--from",
-          "takes": true
-        },
-        {
-          "flag": "--root",
-          "takes": true
-        },
-        {
-          "flag": "--host",
-          "takes": true
-        }
-      ],
-      "words": true,
+    "mcp": {
+      "flags": [],
+      "words": false,
       "commands": {}
     },
     "task": {

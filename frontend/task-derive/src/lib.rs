@@ -146,13 +146,22 @@ fn some<T: quote::ToTokens>(value: &Option<T>) -> Tokens {
 fn field(a: &Arg) -> Tokens {
     let ty = &a.ty;
     let role = Ident::new(a.role, proc_macro2::Span::call_site());
-    let (kind, takes) = match a.role {
+    let (kind, items, takes) = match a.role {
         "Flag" => (
             quote! { <#ty as task::Given>::KIND },
+            quote! { <#ty as task::Given>::ITEMS },
             quote! { <#ty as task::Given>::TAKES },
         ),
-        "Words" => (quote! { <#ty as task::Arg>::KIND }, quote! { false }),
-        _ => (quote! { "array" }, quote! { false }),
+        "Words" => (
+            quote! { <#ty as task::Arg>::KIND },
+            quote! { None },
+            quote! { false },
+        ),
+        _ => (
+            quote! { "array" },
+            quote! { Some("string") },
+            quote! { false },
+        ),
     };
     let (key, flag, value, about) = (a.ident.to_string(), &a.flag, &a.value, &a.about);
     let tool = a.tool;
@@ -160,7 +169,7 @@ fn field(a: &Arg) -> Tokens {
     quote! {
         task::Field {
             key: #key, flag: #flag, value: #value, about: #about,
-            kind: #kind, role: task::Role::#role, takes: #takes,
+            kind: #kind, items: #items, role: task::Role::#role, takes: #takes,
             tool: #tool, min: #min, max: #max, example: #example,
         }
     }

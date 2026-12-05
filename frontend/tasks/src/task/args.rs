@@ -40,6 +40,8 @@ pub struct Field {
     pub about: &'static str,
     /// The JSON Schema type.
     pub kind: &'static str,
+    /// Item type when `kind` is `"array"`.
+    pub items: Option<&'static str>,
     pub role: Role,
     /// Whether the flag takes a value.
     pub takes: bool,
@@ -88,27 +90,31 @@ fn string<T: for<'a> From<&'a str>>(value: &Value) -> Option<T> {
 args! {
     usize: "integer", count, ToString::to_string;
     u32: "integer", count, ToString::to_string;
+    u64: "integer", count, ToString::to_string;
+    f64: "number", Value::as_f64, ToString::to_string;
+    bool: "boolean", Value::as_bool, ToString::to_string;
     String: "string", string, String::clone;
     PathBuf: "string", string, |p: &PathBuf| p.display().to_string();
 }
 
-/// Flag fields: `Option` takes a value, `bool` is a switch.
+/// Flag fields: `Option` takes one, `Vec` repeats, `bool` switches.
 pub trait Given: Sized {
     const KIND: &'static str;
+    const ITEMS: Option<&'static str> = None;
     const TAKES: bool;
-    /// From the flag's value, or `None` when it is absent.
-    fn from_flag(given: Option<Option<&str>>) -> Option<Self>;
+    /// From every occurrence of the flag.
+    fn from_flags(given: &[Option<&str>]) -> Option<Self>;
     fn from_json(value: Option<&Value>) -> Option<Self>;
-    fn push(&self, flag: &str, out: &mut Vec<String>);
+    fn append(&self, flag: &str, out: &mut Vec<String>);
 }
 
 impl<T: Arg> Given for Option<T> {
     const KIND: &'static str = T::KIND;
     const TAKES: bool = true;
-    fn from_flag(given: Option<Option<&str>>) -> Option<Self> {
-        match given {
+    fn from_flags(given: &[Option<&str>]) -> Option<Self> {
+        match given.last() {
             None => Some(None),
-            Some(value) => T::parse(value?).map(Some),
+            Some(value) => T::parse((*value)?).map(Some),
         }
     }
     fn from_json(value: Option<&Value>) -> Option<Self> {
@@ -117,8 +123,40 @@ impl<T: Arg> Given for Option<T> {
             Some(v) => T::from_json(v).map(Some),
         }
     }
-    fn push(&self, flag: &str, out: &mut Vec<String>) {
+    fn append(&self, flag: &str, out: &mut Vec<String>) {
         if let Some(value) = self {
+            out.extend([flag.to_string(), value.text()]);
+        }
+    }
+}
+
+impl<T: Arg> Given for Vec<T> {
+    const KIND: &'static str = "array";
+    const ITEMS: Option<&'static str> = Some(T::KIND);
+    const TAKES: bool = true;
+    fn from_flags(given: &[Option<&str>]) -> Option<Self> {
+        let mut out = Vec::with_capacity(given.len());
+        for value in given {
+            out.push(T::parse((*value)?)?);
+        }
+        Some(out)
+    }
+    fn from_json(value: Option<&Value>) -> Option<Self> {
+        let Some(value) = value else {
+            return Some(Vec::new());
+        };
+        if value.is_null() {
+            return Some(Vec::new());
+        }
+        let items = value.as_array()?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(T::from_json(item)?);
+        }
+        Some(out)
+    }
+    fn append(&self, flag: &str, out: &mut Vec<String>) {
+        for value in self {
             out.extend([flag.to_string(), value.text()]);
         }
     }
@@ -127,8 +165,8 @@ impl<T: Arg> Given for Option<T> {
 impl Given for bool {
     const KIND: &'static str = "boolean";
     const TAKES: bool = false;
-    fn from_flag(given: Option<Option<&str>>) -> Option<Self> {
-        Some(given.is_some())
+    fn from_flags(given: &[Option<&str>]) -> Option<Self> {
+        Some(!given.is_empty())
     }
     fn from_json(value: Option<&Value>) -> Option<Self> {
         match value {
@@ -136,7 +174,7 @@ impl Given for bool {
             Some(v) => v.as_bool(),
         }
     }
-    fn push(&self, flag: &str, out: &mut Vec<String>) {
+    fn append(&self, flag: &str, out: &mut Vec<String>) {
         if *self {
             out.push(flag.into());
         }
@@ -199,11 +237,15 @@ impl Cli {
         Ok(cli)
     }
 
-    /// The last value of `flag`.
+    /// Every occurrence of `flag`.
     pub fn take<T: Given>(&self, flag: &str) -> Result<T, Usage> {
-        let given = self.given.iter().rev().find(|(f, _)| *f == flag);
-        let given = given.map(|(_, value)| value.as_deref());
-        T::from_flag(given).ok_or_else(|| usage(format!("{flag} takes a {}", T::KIND)))
+        let mut given = Vec::new();
+        for (f, value) in &self.given {
+            if *f == flag {
+                given.push(value.as_deref());
+            }
+        }
+        T::from_flags(&given).ok_or_else(|| usage(format!("{flag} takes a {}", T::KIND)))
     }
 
     /// The words, or stdin when there are none.
@@ -281,7 +323,7 @@ impl Argv {
 
     pub fn flag<T: Given>(&mut self, flag: &str, value: &T, load: bool) {
         if load || !self.load {
-            value.push(flag, &mut self.flags);
+            value.append(flag, &mut self.flags);
         }
     }
 
@@ -334,6 +376,9 @@ pub fn schema(fields: &[Field]) -> Value {
     for f in fields.iter().filter(|f| f.tool) {
         let mut property = Map::new();
         property.insert("type".into(), f.kind.into());
+        if let Some(item) = f.items {
+            property.insert("items".into(), json!({ "type": item }));
+        }
         property.insert("description".into(), f.about.into());
         let (low, high) = match f.kind {
             "string" => ("minLength", "maxLength"),

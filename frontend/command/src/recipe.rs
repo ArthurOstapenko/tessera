@@ -4,67 +4,43 @@ use crate::source::{Origin, Stop, open_recipe};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use tessera_recipe::{Host, Recipe, Resolved, Selection};
+use tessera_tasks::Error;
+use tessera_tasks::task::{Run, Sink, Task};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
-#[derive(Default)]
-struct Args {
-    json: bool,
-    list: bool,
-    backend: Option<String>,
-    arch: Option<String>,
-    device: Option<String>,
-    gpus: Option<u32>,
-    vram_gib: Option<f64>,
-    host_gib: Option<f64>,
-    integrated: Option<bool>,
+/// Print the effective configuration of a recipe and profiles.
+#[derive(Task)]
+#[task(name = "recipe")]
+pub(crate) struct RecipeCmd {
+    /// Print effective configuration as JSON.
+    pub json: bool,
+    /// List all profiles and host filter matches.
+    pub list: bool,
+    /// Override detected backend name.
+    #[arg(value = "<name>")]
+    pub backend: Option<String>,
+    /// Override detected device architecture.
+    #[arg(value = "<arch>")]
+    pub arch: Option<String>,
+    /// Override detected device name.
+    #[arg(value = "<name>")]
+    pub device: Option<String>,
+    /// Override detected GPU count.
+    #[arg(value = "<n>")]
+    pub gpus: Option<u32>,
+    /// Override detected VRAM in GiB.
+    #[arg(value = "<gb>")]
+    pub vram_gib: Option<f64>,
+    /// Override detected host memory in GiB.
+    #[arg(value = "<gb>")]
+    pub host_gib: Option<f64>,
+    /// Override whether device shares host memory.
+    #[arg(value = "<bool>")]
+    pub integrated: Option<bool>,
 }
 
-fn parse_args(rest: &[String]) -> Result<Args, Stop> {
-    let mut out = Args::default();
-    let mut iter = rest.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--json" => out.json = true,
-            "--list" => out.list = true,
-            "--backend" => out.backend = Some(iter.next().ok_or(Stop::Usage)?.clone()),
-            "--arch" => out.arch = Some(iter.next().ok_or(Stop::Usage)?.clone()),
-            "--device" => out.device = Some(iter.next().ok_or(Stop::Usage)?.clone()),
-            "--gpus" => {
-                let raw = iter.next().ok_or(Stop::Usage)?;
-                let n: u32 = raw
-                    .parse()
-                    .map_err(|_| Stop::Failed(format!("invalid --gpus {raw:?}")))?;
-                out.gpus = Some(n);
-            }
-            "--vram-gib" => {
-                let raw = iter.next().ok_or(Stop::Usage)?;
-                let g: f64 = raw
-                    .parse()
-                    .map_err(|_| Stop::Failed(format!("invalid --vram-gib {raw:?}")))?;
-                out.vram_gib = Some(g);
-            }
-            "--host-gib" => {
-                let raw = iter.next().ok_or(Stop::Usage)?;
-                let g: f64 = raw
-                    .parse()
-                    .map_err(|_| Stop::Failed(format!("invalid --host-gib {raw:?}")))?;
-                out.host_gib = Some(g);
-            }
-            "--integrated" => {
-                let raw = iter.next().ok_or(Stop::Usage)?;
-                let b: bool = raw
-                    .parse()
-                    .map_err(|_| Stop::Failed(format!("invalid --integrated {raw:?}")))?;
-                out.integrated = Some(b);
-            }
-            _ => return Err(Stop::Usage),
-        }
-    }
-    Ok(out)
-}
-
-fn build_host(args: &Args) -> Host {
+fn build_host(args: &RecipeCmd) -> Host {
     let settings = tessera_frontend_settings::read();
     let specs = crate::size::specs(&settings);
     let mut host = crate::size::host(&specs, args.gpus);
@@ -92,16 +68,19 @@ fn build_host(args: &Args) -> Host {
     host
 }
 
-pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
-    let args = parse_args(rest)?;
-    let origin = origin.ok_or_else(|| Stop::Failed("recipe requires --recipe <src>".into()))?;
-    let (raw, explicit) = open_recipe(&origin)?;
-    let raw = raw.ok_or_else(|| Stop::Failed("recipe requires --recipe <src>".into()))?;
-    let host = build_host(&args);
-    let text = render(&raw, explicit.as_deref(), &host, args.list, args.json)?;
-    print!("{text}");
-    Ok(())
+impl Run<Option<Origin>> for RecipeCmd {
+    fn run(self, origin: Option<Origin>, sink: &mut dyn Sink) -> Result<(), Error> {
+        let origin = origin.ok_or_else(|| Stop::Failed("recipe requires --recipe <src>".into()))?;
+        let (raw, explicit) = open_recipe(&origin)?;
+        let raw = raw.ok_or_else(|| Stop::Failed("recipe requires --recipe <src>".into()))?;
+        let host = build_host(&self);
+        let text = render(&raw, explicit.as_deref(), &host, self.list, self.json)?;
+        sink.text(&text);
+        Ok(())
+    }
 }
+
+crate::task::register!(RecipeCmd, crate::task::OnOrigin<false>, "", false);
 
 pub(crate) fn render(
     raw: &Recipe,

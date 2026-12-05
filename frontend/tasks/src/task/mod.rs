@@ -113,6 +113,10 @@ pub trait Sink {
     fn show(&mut self, _shown: Shown<'_>) -> bool {
         false
     }
+    /// Whether this sink writes straight to the user's terminal.
+    fn passthrough(&self) -> bool {
+        false
+    }
 }
 
 /// A result that has its own view.

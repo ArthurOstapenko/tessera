@@ -11,64 +11,75 @@ use tessera_engine::progress::{Event, Report, State};
 use tessera_engine::sizer;
 use tessera_recipe::Files;
 use tessera_serve::Model;
-use tessera_tasks::task::Shown;
+use tessera_tasks::Error;
+use tessera_tasks::task::{Run, Shown, Sink, Task};
 
-pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
-    let boot = rest.iter().any(|a| a == "--boot");
-    let mut flags = Vec::new();
-    for arg in rest.iter().filter(|a| *a != "--boot") {
-        flags.push(match arg.as_str() {
-            "--ctx" => "--max-model-len".into(),
-            _ => arg.clone(),
-        });
-    }
-    let files = match boot {
-        true => Files::Whole,
-        false => Files::Headers,
-    };
-    let at = flags.iter().position(|f| f == "--manifest");
-    let manifest = at.and_then(|at| flags.get(at + 1)).map(String::as_str);
-    let source = Source::open_as(
-        origin,
-        crate::task::terminal().progress(),
-        (files, manifest),
-    )?;
-    let options = source.options(&flags)?;
-    let mut settings = tessera_frontend_settings::read();
-    if options.attic && settings.attic.is_none() {
-        settings.attic = Some(tessera_frontend_settings::attic_default());
-    }
-    let specs = specs(&settings);
-    let [total, available] = specs.host;
-    let mut out = json!({
-        "model": options.name.clone().unwrap_or_else(|| options.model.display().to_string()),
-        "ctx": options.max_model_len,
-        "slots": options.slots,
-        "device": {
-            "backend": specs.backend,
-            "name": specs.name,
-            "integrated": specs.integrated,
-            "total": specs.memory,
-            "free": specs.free,
-        },
-        "host": {"total": total, "available": available},
-    });
-    if boot {
-        out["boot"] = self::boot(options, &settings)?;
-    } else {
-        let free = specs.free.unwrap_or(specs.memory);
-        let metal = specs.backend == "metal";
-        plan(
-            options,
-            (free, specs.integrated, metal, sizer::attic(&settings)),
-            &mut out,
-        )?;
-    }
-    if !crate::task::terminal().show(Shown::Size(&out)) {
-        println!("{out}");
-    }
-    Ok(())
+/// Print the memory a model needs and this machine has.
+#[derive(Task)]
+pub(crate) struct Size {
+    /// Context length in tokens.
+    #[arg(value = "<tokens>")]
+    pub ctx: Option<usize>,
+    /// Load the model and run one step to measure.
+    pub boot: bool,
+    /// Flags for the server and model load.
+    #[arg(extra)]
+    pub flags: Vec<String>,
 }
+
+impl Run<Option<Origin>> for Size {
+    fn run(self, origin: Option<Origin>, sink: &mut dyn Sink) -> Result<(), Error> {
+        let mut flags = Vec::new();
+        if let Some(ctx) = self.ctx {
+            flags.extend(["--max-model-len".into(), ctx.to_string()]);
+        }
+        flags.extend(self.flags);
+        let files = match self.boot {
+            true => Files::Whole,
+            false => Files::Headers,
+        };
+        let at = flags.iter().position(|f| f == "--manifest");
+        let manifest = at.and_then(|at| flags.get(at + 1)).map(String::as_str);
+        let source = Source::open_as(origin, sink.progress(), (files, manifest))?;
+        let options = source.options(&flags)?;
+        let mut settings = tessera_frontend_settings::read();
+        if options.attic && settings.attic.is_none() {
+            settings.attic = Some(tessera_frontend_settings::attic_default());
+        }
+        let specs = specs(&settings);
+        let [total, available] = specs.host;
+        let mut out = json!({
+            "model": options.name.clone().unwrap_or_else(|| options.model.display().to_string()),
+            "ctx": options.max_model_len,
+            "slots": options.slots,
+            "device": {
+                "backend": specs.backend,
+                "name": specs.name,
+                "integrated": specs.integrated,
+                "total": specs.memory,
+                "free": specs.free,
+            },
+            "host": {"total": total, "available": available},
+        });
+        if self.boot {
+            out["boot"] = self::boot(options, &settings)?;
+        } else {
+            let free = specs.free.unwrap_or(specs.memory);
+            let metal = specs.backend == "metal";
+            plan(
+                options,
+                (free, specs.integrated, metal, sizer::attic(&settings)),
+                &mut out,
+            )?;
+        }
+        if !sink.show(Shown::Size(&out)) {
+            sink.record(out);
+        }
+        Ok(())
+    }
+}
+
+crate::task::register!(Size, crate::task::OnOrigin<true>, "", false);
 
 /// The device and memory of this machine, in bytes.
 pub struct Specs {

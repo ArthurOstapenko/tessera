@@ -30,11 +30,74 @@ fn answers_the_protocol() {
     assert_eq!(
         names,
         [
-            "serve", "fetch", "machine", "ask", "embed", "image", "tag", "stop"
+            "serve",
+            "check-kernels",
+            "compact-memory",
+            "fetch",
+            "machine",
+            "models",
+            "recipe",
+            "size",
+            "teleport",
+            "tune",
+            "ask",
+            "embed",
+            "image",
+            "tag",
+            "stop",
         ]
     );
-    assert!(tools[0]["inputSchema"]["properties"]["recipe"].is_object());
-    assert!(tools[2]["inputSchema"]["properties"]["recipe"].is_null());
+    let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+    assert!(tool("serve")["inputSchema"]["properties"]["recipe"].is_object());
+    assert!(tool("serve")["inputSchema"]["properties"]["profile"].is_object());
+    assert_eq!(
+        tool("serve")["inputSchema"]["properties"]["flags"]["type"],
+        "array"
+    );
+    assert!(tool("machine")["inputSchema"]["properties"]["recipe"].is_null());
+    assert_eq!(
+        tool("tune")["inputSchema"]["properties"]["guard"]["type"],
+        "array"
+    );
+    assert_eq!(
+        tool("tune")["inputSchema"]["properties"]["flags"]["type"],
+        "array"
+    );
+
+    // Every CLI command except `mcp` and `task` is exposed.
+    let commands = crate::surface::json()["commands"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    for name in commands.keys() {
+        if matches!(name.as_str(), "mcp" | "task") {
+            continue;
+        }
+        assert!(
+            names.contains(&name.as_str()),
+            "CLI command `{name}` is missing from MCP tools"
+        );
+    }
+
+    let models = ask(
+        &mut servers,
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "models", "arguments": {}}}),
+    );
+    assert_ne!(models["result"]["isError"], true);
+    assert!(
+        models["result"]["structuredContent"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("| Architecture |")
+    );
+
+    let bad_tune = ask(
+        &mut servers,
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "tune", "arguments": {"target": "bogus"}}}),
+    );
+    assert_eq!(bad_tune["result"]["isError"], true);
 
     let call = |name: &str| {
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",

@@ -13,7 +13,7 @@ use std::path::Path;
 use tessera_engine::progress::Progress;
 use tessera_serve::start::{self, Options};
 use tessera_serve::{Model, Slot};
-use tessera_tasks::task::{Ask, Chat, Embed, Image, Run, Sink, Tag, Task, Usage, Value};
+use tessera_tasks::task::{Ask, Chat, Embed, Field, Image, Run, Sink, Tag, Task, Usage, Value};
 use tessera_tasks::{Error, Tagger};
 
 /// The word before a task's name.
@@ -33,6 +33,7 @@ pub struct Entry {
     /// A request it answers. Only these go to the router.
     pub example: Option<&'static str>,
     pub schema: fn() -> Value,
+    pub fields: &'static [Field],
     /// The arguments for `example`.
     pub example_args: fn() -> Value,
     /// A tool call's arguments as command-line words.
@@ -66,6 +67,7 @@ pub(crate) const fn entry<T: Task, O: Target<T>>(group: &'static str, stays: boo
         about: T::ABOUT,
         example: T::EXAMPLE,
         schema: T::schema,
+        fields: T::FIELDS,
         example_args: T::example,
         tool_args: T::tool_args,
         usage: usage::<T, O>,
@@ -207,13 +209,17 @@ impl<T: Task + Run<()>> Target<T> for OnMachine {
     }
 }
 
+fn serve_takes(flag: &str) -> Option<bool> {
+    // `--also` starts the next model's flags.
+    Some(flag != "--also" && !Options::default().switch(flag))
+}
+
 /// The opened recipe or model, for commands.
 pub(crate) struct OnSource;
 
 impl<T: Task + Run<Source>> Target<T> for OnSource {
     fn takes(flag: &str) -> Option<bool> {
-        // `--also` starts the next model's flags.
-        Some(flag != "--also" && !Options::default().switch(flag))
+        serve_takes(flag)
     }
 
     fn extra() -> String {
@@ -222,6 +228,31 @@ impl<T: Task + Run<Source>> Target<T> for OnSource {
 
     fn run(task: T, source: Source, sink: &mut dyn Sink) -> Result<(), Error> {
         task.run(source, sink)
+    }
+}
+
+/// The optional recipe or model origin, without opening weights.
+pub(crate) struct OnOrigin<const EXTRA: bool = false>;
+
+impl<const EXTRA: bool, T: Task + Run<Option<Origin>>> Target<T> for OnOrigin<EXTRA> {
+    fn takes(flag: &str) -> Option<bool> {
+        if EXTRA { serve_takes(flag) } else { None }
+    }
+
+    fn extra() -> String {
+        if EXTRA {
+            "[flags]".into()
+        } else {
+            String::new()
+        }
+    }
+
+    fn run(_: T, _: Source, _: &mut dyn Sink) -> Result<(), Error> {
+        unreachable!("OnOrigin invokes run directly")
+    }
+
+    fn call(task: T, origin: Option<Origin>, sink: &mut dyn Sink) -> Result<(), Stop> {
+        task.run(origin, sink).map_err(stop)
     }
 }
 
@@ -372,6 +403,10 @@ impl Sink for Print {
 
     fn progress(&self) -> Progress {
         crate::progress::stderr()
+    }
+
+    fn passthrough(&self) -> bool {
+        true
     }
 }
 

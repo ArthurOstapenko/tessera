@@ -190,4 +190,8 @@ impl Sink for Tern {
             true
         })
     }
+
+    fn passthrough(&self) -> bool {
+        true
+    }
 }

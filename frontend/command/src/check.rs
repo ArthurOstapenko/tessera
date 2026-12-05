@@ -5,69 +5,74 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use tessera_engine::check::{self, CheckConfig, CheckReport, KernelResult};
 use tessera_recipe::Files;
-use tessera_tasks::task::Shown;
+use tessera_tasks::Error;
+use tessera_tasks::task::{Run, Shown, Sink, Task};
 
-struct Args {
-    file: Option<PathBuf>,
-    entry: Option<String>,
-    arch: String,
-    max_spills: Option<u32>,
-    ptxas: Option<PathBuf>,
-    run_ptxas: bool,
-    json: bool,
-    serve: Vec<String>,
+/// Compile planned or standalone CUDA kernels offline.
+#[derive(Task)]
+#[task(name = "check-kernels")]
+pub(crate) struct CheckKernels {
+    /// Standalone CUDA source file to compile.
+    #[arg(value = "<path>")]
+    pub file: Option<PathBuf>,
+    /// Kernel entry symbol in a standalone file.
+    #[arg(value = "<name>")]
+    pub entry: Option<String>,
+    /// Target CUDA architecture, such as sm_121a.
+    #[arg(value = "<sm_XX>")]
+    pub arch: Option<String>,
+    /// Fail when any kernel exceeds spill bytes.
+    #[arg(value = "<bytes>")]
+    pub max_spills: Option<u32>,
+    /// Explicit path to ptxas binary.
+    #[arg(value = "<path>")]
+    pub ptxas: Option<PathBuf>,
+    /// Skip ptxas register and spill analysis.
+    pub no_ptxas: bool,
+    /// Print the report as JSON.
+    pub json: bool,
+    /// Context length in tokens.
+    #[arg(value = "<tokens>")]
+    pub ctx: Option<usize>,
+    /// Flags for the model plan.
+    #[arg(extra)]
+    pub flags: Vec<String>,
 }
 
-fn parse(rest: &[String]) -> Result<Args, Stop> {
-    let mut out = Args {
-        file: None,
-        entry: None,
-        arch: "sm_121".into(),
-        max_spills: None,
-        ptxas: None,
-        run_ptxas: true,
-        json: false,
-        serve: Vec::new(),
-    };
-    let mut it = rest.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--file" => out.file = Some(PathBuf::from(it.next().ok_or(Stop::Usage)?)),
-            "--entry" => out.entry = Some(it.next().ok_or(Stop::Usage)?.clone()),
-            "--arch" => out.arch = it.next().ok_or(Stop::Usage)?.clone(),
-            "--max-spills" => {
-                let raw = it.next().ok_or(Stop::Usage)?;
-                let n = raw
-                    .parse::<u32>()
-                    .map_err(|_| Stop::Failed(format!("invalid --max-spills {raw:?}")))?;
-                out.max_spills = Some(n);
-            }
-            "--ptxas" => out.ptxas = Some(PathBuf::from(it.next().ok_or(Stop::Usage)?)),
-            "--no-ptxas" => out.run_ptxas = false,
-            "--json" => out.json = true,
-            "--ctx" => out.serve.push("--max-model-len".into()),
-            _ => out.serve.push(arg.clone()),
-        }
+impl CheckKernels {
+    fn arch_name(&self) -> &str {
+        self.arch.as_deref().unwrap_or("sm_121")
     }
-    Ok(out)
+
+    fn serve_flags(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(ctx) = self.ctx {
+            out.extend(["--max-model-len".into(), ctx.to_string()]);
+        }
+        out.extend(self.flags.iter().cloned());
+        out
+    }
 }
 
-pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
-    tessera_engine::flatten_overrides();
-    let parsed = parse(rest)?;
-    let report = match parsed.file.as_deref() {
-        Some(path) => {
-            let settings = tessera_frontend_settings::read();
-            check::configure(&settings);
-            let cfg = config(&parsed, &settings);
-            check::check_file(path, parsed.entry.as_deref(), &cfg)
-                .map_err(|e| Stop::Failed(e.to_string()))?
-        }
-        None => run_plan(origin, &parsed)?,
-    };
-    emit(&report, parsed.json);
-    finish_outcome(&report)
+impl Run<Option<Origin>> for CheckKernels {
+    fn run(self, origin: Option<Origin>, sink: &mut dyn Sink) -> Result<(), Error> {
+        tessera_engine::flatten_overrides();
+        let report = match self.file.as_deref() {
+            Some(path) => {
+                let settings = tessera_frontend_settings::read();
+                check::configure(&settings);
+                let cfg = config(&self, &settings);
+                check::check_file(path, self.entry.as_deref(), &cfg)
+                    .map_err(|e| Stop::Failed(e.to_string()))?
+            }
+            None => run_plan(origin, &self, sink)?,
+        };
+        emit(&report, self.json, sink);
+        Ok(finish_outcome(&report)?)
+    }
 }
+
+crate::task::register!(CheckKernels, crate::task::OnOrigin<true>, "", false);
 
 pub(crate) fn finish_outcome(report: &CheckReport) -> Result<(), Stop> {
     if report.kernels.is_empty() {
@@ -83,27 +88,28 @@ pub(crate) fn finish_outcome(report: &CheckReport) -> Result<(), Stop> {
     Ok(())
 }
 
-fn config(parsed: &Args, settings: &tessera_engine::Settings) -> CheckConfig {
+fn config(parsed: &CheckKernels, settings: &tessera_engine::Settings) -> CheckConfig {
     CheckConfig {
-        arch: parsed.arch.clone(),
+        arch: parsed.arch_name().into(),
         max_spills: parsed.max_spills,
         ptxas: parsed.ptxas.clone(),
-        run_ptxas: parsed.run_ptxas,
+        run_ptxas: !parsed.no_ptxas,
         overrides: settings.kernels.clone(),
         temp: settings.temp.clone(),
     }
 }
 
-fn run_plan(origin: Option<Origin>, parsed: &Args) -> Result<CheckReport, Stop> {
-    let session = check::start(&parsed.arch).map_err(|e| Stop::Failed(e.to_string()))?;
-    let at = parsed.serve.iter().position(|f| f == "--manifest");
-    let manifest = at.and_then(|i| parsed.serve.get(i + 1)).map(String::as_str);
-    let source = Source::open_as(
-        origin,
-        crate::task::terminal().progress(),
-        (Files::Headers, manifest),
-    )?;
-    let options = source.options(&parsed.serve)?;
+fn run_plan(
+    origin: Option<Origin>,
+    parsed: &CheckKernels,
+    sink: &dyn Sink,
+) -> Result<CheckReport, Stop> {
+    let session = check::start(parsed.arch_name()).map_err(|e| Stop::Failed(e.to_string()))?;
+    let serve = parsed.serve_flags();
+    let at = serve.iter().position(|f| f == "--manifest");
+    let manifest = at.and_then(|i| serve.get(i + 1)).map(String::as_str);
+    let source = Source::open_as(origin, sink.progress(), (Files::Headers, manifest))?;
+    let options = source.options(&serve)?;
     let settings = tessera_frontend_settings::read();
     let cfg = config(parsed, &settings);
     crate::task::load(options)?;
@@ -157,25 +163,26 @@ pub(crate) fn report_json(report: &CheckReport) -> Value {
     })
 }
 
-fn emit(report: &CheckReport, as_json: bool) {
-    if as_json {
-        println!("{}", report_json(report));
+fn emit(report: &CheckReport, as_json: bool, sink: &mut dyn Sink) {
+    let payload = report_json(report);
+    if as_json || !sink.passthrough() {
+        sink.record(payload);
         return;
     }
-    if crate::task::terminal().show(Shown::Kernels(&report_json(report))) {
+    if sink.show(Shown::Kernels(&payload)) {
         return;
     }
     let nvrtc = report.nvrtc.as_deref().unwrap_or("none");
     let ptxas = report.ptxas.as_deref().unwrap_or("off");
-    println!(
-        "check-kernels: arch={} nvrtc={} ptxas={} total={} failed={} spilling={}",
+    sink.text(&format!(
+        "check-kernels: arch={} nvrtc={} ptxas={} total={} failed={} spilling={}\n",
         report.arch,
         nvrtc,
         ptxas,
         report.kernels.len(),
         report.failed(),
         report.spilling()
-    );
+    ));
     for k in &report.kernels {
         let status = if k.error.is_none() { "OK" } else { "FAIL" };
         let res = match k.stats {
@@ -189,9 +196,12 @@ fn emit(report: &CheckReport, as_json: bool) {
             ),
             None => format!("ptx={}B", k.ptx_bytes),
         };
-        println!("  [{status}] {} ({}, {}) {res}", k.entry, k.rule, k.kind);
+        sink.text(&format!(
+            "  [{status}] {} ({}, {}) {res}\n",
+            k.entry, k.rule, k.kind
+        ));
         if let Some(err) = &k.error {
-            eprintln!("    error: {err}");
+            sink.note(&format!("  error: {err}"));
         }
     }
 }

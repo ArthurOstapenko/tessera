@@ -9,7 +9,8 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tessera_tasks::task::Shown;
+use tessera_tasks::Error;
+use tessera_tasks::task::{Argv, Field, Json, Role, Run, Shown, Sink, Task, Usage};
 
 const SSH: [&str; 4] = ["-o", "ConnectTimeout=15", "-o", "BatchMode=yes"];
 const ROOT: &str = "$HOME/.cache/tessera/bin";
@@ -642,12 +643,11 @@ fn sync_slot(host: &str, marker: &str, s: &Staged) -> Result<(), String> {
     }
 }
 
-fn exec_remote(host: &str, bin: &str, args: &[String]) -> Result<u8, String> {
-    let status = if host == "local" {
-        Command::new(bin)
-            .args(args)
-            .status()
-            .map_err(|e| format!("{host}: {e}"))?
+fn exec_remote(host: &str, bin: &str, args: &[String], sink: &mut dyn Sink) -> Result<u8, String> {
+    let mut cmd = if host == "local" {
+        let mut c = Command::new(bin);
+        c.args(args);
+        c
     } else {
         let mut parts = Vec::with_capacity(1 + args.len());
         parts.push(quote(bin));
@@ -655,17 +655,28 @@ fn exec_remote(host: &str, bin: &str, args: &[String]) -> Result<u8, String> {
             parts.push(quote(arg));
         }
         let line = parts.join(" ");
-        let mut cmd = Command::new("ssh");
-        cmd.args(SSH);
-        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-            cmd.arg("-t");
+        let mut c = Command::new("ssh");
+        c.args(SSH);
+        if sink.passthrough() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            c.arg("-t");
         }
-        cmd.arg(host)
-            .arg(format!("sh -c {}", quote(&line)))
-            .status()
-            .map_err(|e| format!("{host}: {e}"))?
+        c.arg(host).arg(format!("sh -c {}", quote(&line)));
+        c
     };
-    Ok(status.code().unwrap_or(1) as u8)
+    if sink.passthrough() {
+        let status = cmd.status().map_err(|e| format!("{host}: {e}"))?;
+        return Ok(status.code().unwrap_or(1) as u8);
+    }
+    let out = cmd.output().map_err(|e| format!("{host}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !stdout.is_empty() {
+        sink.text(&stdout);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.trim().is_empty() {
+        sink.note(stderr.trim());
+    }
+    Ok(out.status.code().unwrap_or(1) as u8)
 }
 
 fn run_id() -> String {
@@ -676,11 +687,12 @@ fn run_id() -> String {
 }
 
 /// Stages local paths, runs `bin` on `host`, and fetches outputs.
-pub(crate) fn run_with_bin(
+pub(crate) fn run_with_sink(
     host: &str,
     root: &str,
     bin: &str,
     command: &[String],
+    sink: &mut dyn Sink,
 ) -> Result<(), Stop> {
     let classified: Vec<PathArg> = command
         .iter()
@@ -698,7 +710,7 @@ pub(crate) fn run_with_bin(
                 PathArg::Local { .. } => unreachable!(),
             })
             .collect();
-        let code = exec_remote(host, bin, &args).map_err(Stop::Failed)?;
+        let code = exec_remote(host, bin, &args, sink).map_err(Stop::Failed)?;
         return if code == 0 {
             Ok(())
         } else {
@@ -725,7 +737,7 @@ pub(crate) fn run_with_bin(
         let _ = shell(host, &format!("rm -rf {}", quote(&run_dir)));
         return Err(Stop::Failed(e));
     }
-    let exec_res = exec_remote(host, bin, &rewritten);
+    let exec_res = exec_remote(host, bin, &rewritten, sink);
     let mut sync_err = None;
     for slot in &staged {
         if let Err(e) = sync_slot(host, &marker, slot) {
@@ -745,20 +757,31 @@ pub(crate) fn run_with_bin(
     }
 }
 
-fn run_host(host: &str, root: &str, from: Option<&Path>, command: &[String]) -> Result<(), Stop> {
+fn run_host(
+    host: &str,
+    root: &str,
+    from: Option<&Path>,
+    command: &[String],
+    sink: &mut dyn Sink,
+) -> Result<(), Stop> {
     let probed = probe(host, root).map_err(Stop::Failed)?;
     let (build, want) = binary(probed.platform, probed.asset, from).map_err(Stop::Failed)?;
     let sent = send(host, &probed, &build, &want).map_err(Stop::Failed)?;
     if sent.state == "copied" {
-        eprintln!(
+        sink.note(&format!(
             "teleport: copied {} to {}:{}",
             sent.platform, host, sent.dest
-        );
+        ));
     }
-    run_with_bin(host, &probed.root, &sent.dest, command)
+    run_with_sink(host, &probed.root, &sent.dest, command, sink)
 }
 
-fn copy_hosts(hosts: &[String], root: &str, from: Option<&Path>) -> Result<(), Stop> {
+fn copy_hosts(
+    hosts: &[String],
+    root: &str,
+    from: Option<&Path>,
+    sink: &mut dyn Sink,
+) -> Result<(), Stop> {
     let probes = each(hosts, |h| probe(h, root));
     let mut builds = BTreeMap::new();
     for host in probes.iter().flatten() {
@@ -792,14 +815,16 @@ fn copy_hosts(hosts: &[String], root: &str, from: Option<&Path>) -> Result<(), S
             }
         }
     }
-    if !crate::task::terminal().show(Shown::Hosts(&rows)) {
+    if !sink.passthrough() {
+        sink.record(json!({"hosts": rows}));
+    } else if !sink.show(Shown::Hosts(&rows)) {
         for (name, line) in hosts.iter().zip(lines.iter()) {
             match line {
-                Ok(sent) => println!(
-                    "{}  {}  {}  {}  {}",
+                Ok(sent) => sink.text(&format!(
+                    "{}  {}  {}  {}  {}\n",
                     name, sent.platform, sent.state, sent.dest, sent.version
-                ),
-                Err(e) => println!("error {e}"),
+                )),
+                Err(e) => sink.text(&format!("error {e}\n")),
             }
         }
     }
@@ -810,10 +835,158 @@ fn copy_hosts(hosts: &[String], root: &str, from: Option<&Path>) -> Result<(), S
     Ok(())
 }
 
-pub fn run(rest: &[String]) -> Result<(), Stop> {
+/// Task wrapper for `teleport` CLI and MCP dispatch.
+pub(crate) struct Teleport(Args);
+
+const fn field(
+    key: &'static str,
+    flag: &'static str,
+    value: &'static str,
+    about: &'static str,
+    kind: &'static str,
+    items: Option<&'static str>,
+) -> Field {
+    Field {
+        key,
+        flag,
+        value,
+        about,
+        kind,
+        items,
+        role: Role::Flag,
+        takes: true,
+        tool: true,
+        min: None,
+        max: None,
+        example: None,
+    }
+}
+
+const TELEPORT_FIELDS: &[Field] = &[
+    field(
+        "from",
+        "--from",
+        "<dir>",
+        "Local directory with binaries.",
+        "string",
+        None,
+    ),
+    field(
+        "root",
+        "--root",
+        "<dir>",
+        "Remote install directory.",
+        "string",
+        None,
+    ),
+    field(
+        "host",
+        "--host",
+        "<host>",
+        "Remote host to run on.",
+        "string",
+        None,
+    ),
+    field(
+        "hosts",
+        "--hosts",
+        "<host>",
+        "Hosts to copy build to.",
+        "array",
+        Some("string"),
+    ),
+    field(
+        "command",
+        "--command",
+        "<arg>",
+        "Remote command arguments.",
+        "array",
+        Some("string"),
+    ),
+];
+
+impl Task for Teleport {
+    const NAME: &'static str = "teleport";
+    const KIND: Option<&'static str> = None;
+    const ABOUT: &'static str = "Copy this build to other machines or run remotely.";
+    const EXAMPLE: Option<&'static str> = None;
+    const FIELDS: &'static [Field] = TELEPORT_FIELDS;
+
+    fn parse(args: &[String], _: &dyn Fn(&str) -> Option<bool>) -> Result<Self, Usage> {
+        parse(args).map(Teleport).map_err(|_| {
+            Usage("want [--from <dir>] [--root <dir>] <hosts...> or --host <h> <cmd...>".into())
+        })
+    }
+
+    fn from_json(value: &Value) -> Result<Self, Usage> {
+        let json = Json::new(value, Self::FIELDS)?;
+        let from: Option<PathBuf> = json.take("from")?;
+        let root: Option<String> = json.take("root")?;
+        let host: Option<String> = json.take("host")?;
+        let hosts: Vec<String> = json.take("hosts")?;
+        let command: Vec<String> = json.take("command")?;
+        let mode = match host {
+            Some(host) if !command.is_empty() && hosts.is_empty() => Mode::Run { host, command },
+            None if !hosts.is_empty() && command.is_empty() => Mode::Copy(hosts),
+            _ => {
+                return Err(Usage("give either hosts, or host with command".into()));
+            }
+        };
+        Ok(Teleport(Args {
+            from,
+            root: root.unwrap_or_else(|| ROOT.to_string()),
+            mode,
+        }))
+    }
+
+    fn push(&self, out: &mut Argv) {
+        let mut argv = Vec::new();
+        if let Some(from) = &self.0.from {
+            argv.extend(["--from".into(), from.display().to_string()]);
+        }
+        if self.0.root != ROOT {
+            argv.extend(["--root".into(), self.0.root.clone()]);
+        }
+        match &self.0.mode {
+            Mode::Copy(hosts) => argv.extend(hosts.iter().cloned()),
+            Mode::Run { host, command } => {
+                argv.extend(["--host".into(), host.clone(), "--".into()]);
+                argv.extend(command.iter().cloned());
+            }
+        }
+        out.extra(&argv);
+    }
+
+    fn usage(_: &str) -> String {
+        "teleport [--from <dir>] [--root <dir>] [--host <user@host | local>] <user@host | local | command>..."
+            .into()
+    }
+}
+
+impl Run<()> for Teleport {
+    fn run(self, _: (), sink: &mut dyn Sink) -> Result<(), Error> {
+        let args = self.0;
+        match args.mode {
+            Mode::Copy(hosts) => Ok(copy_hosts(&hosts, &args.root, args.from.as_deref(), sink)?),
+            Mode::Run { host, command } => Ok(run_host(
+                &host,
+                &args.root,
+                args.from.as_deref(),
+                &command,
+                sink,
+            )?),
+        }
+    }
+}
+
+crate::task::register!(Teleport, crate::task::OnMachine, "", false);
+
+pub fn run(rest: &[String], sink: &mut dyn Sink) -> Result<(), Stop> {
     let args = parse(rest)?;
     match args.mode {
-        Mode::Copy(hosts) => copy_hosts(&hosts, &args.root, args.from.as_deref()),
-        Mode::Run { host, command } => run_host(&host, &args.root, args.from.as_deref(), &command),
+        Mode::Copy(hosts) => copy_hosts(&hosts, &args.root, args.from.as_deref(), sink),
+        Mode::Run { host, command } => {
+            run_host(&host, &args.root, args.from.as_deref(), &command, sink)
+        }
     }
 }

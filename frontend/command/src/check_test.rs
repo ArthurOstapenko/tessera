@@ -1,6 +1,6 @@
 //! CLI regression tests for `check-kernels`.
 
-use crate::check::{finish_outcome, report_json, run};
+use crate::check::{finish_outcome, report_json};
 use tessera_engine::check::{CheckReport, KernelResult};
 
 fn sample_kernel(error: Option<&str>) -> KernelResult {
@@ -27,7 +27,8 @@ fn empty_report() -> CheckReport {
 
 fn run_args(args: &[&str]) -> Result<(), crate::source::Stop> {
     let owned: Vec<String> = args.iter().map(|s| (*s).into()).collect();
-    run(None, &owned)
+    let entry = crate::task::find("", "check-kernels").expect("check-kernels registered");
+    (entry.call)(None, &owned, &mut *crate::task::terminal())
 }
 
 fn assert_file_checks() {

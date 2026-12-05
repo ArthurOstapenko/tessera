@@ -1,9 +1,21 @@
-use super::{Args, BUILTIN, Backend, drive, enable_tune, format_toml, parse, script_config};
+use super::{Args, BUILTIN, Backend, Tune, drive, enable_tune, format_toml, script_config};
+use crate::source::Stop;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_script::Guest;
-use tessera_tasks::task::{Collect, Sink};
+use tessera_tasks::task::{Collect, Sink, Task};
+
+fn parse(rest: &[String]) -> Result<Args, Stop> {
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        return Err(Stop::Usage);
+    }
+    let tune = Tune::parse(rest, &|flag| {
+        Some(flag != "--also" && !tessera_serve::start::Options::default().switch(flag))
+    })
+    .map_err(|e| Stop::Failed(e.0))?;
+    tune.into_args()
+}
 
 struct Mock {
     shape: RefCell<Vec<Value>>,

@@ -1,7 +1,11 @@
 use crate::source::Stop;
-use crate::teleport::{Mode, PathArg, classify_arg, parse, platform, quote, run_with_bin};
+use crate::teleport::{Mode, PathArg, classify_arg, parse, platform, quote, run_with_sink};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+
+fn run_with_bin(host: &str, root: &str, bin: &str, command: &[String]) -> Result<(), Stop> {
+    run_with_sink(host, root, bin, command, &mut *crate::task::terminal())
+}
 
 fn strs(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()

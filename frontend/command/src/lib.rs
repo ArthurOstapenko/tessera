@@ -50,23 +50,7 @@ const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindl
                  Without a terminal it refuses unless --yes is given
   <command>      run one of the commands below
   task <task>    run one of the tasks below on the model
-  models [--readme <path>]
-                 print the model architectures and the tested weights. --readme
-                 rewrites the Supported Models section of that file
-  recipe [--json] [--list] [--backend <name>] [--arch <arch>] [--device <name>] [--gpus <n>] [--vram-gib <gb>] [--host-gib <gb>] [--integrated <bool>]
-                 print the effective configuration of a recipe and its profiles
   mcp            serve the commands and tasks as MCP tools on stdin and stdout
-  size [--ctx <tokens>] [--slots <n>] [--boot]
-                 print the memory the model needs and this machine has, as
-                 JSON. --boot loads it and runs one step to measure
-  compact-memory [--dry-run] [--report-only] [--headroom-mib <n>] [--force] [--json]
-                 compact Linux host memory or inspect it without making changes
-  check-kernels [--arch <sm_XX>] [--max-spills <bytes>] [--file <path>] [--json]
-                 compile planned or standalone CUDA kernels offline with NVRTC and ptxas
-  tune [--script <file>] [--guest <file.wasm>] [--url <url>] [--profile-only] [--target <decode|prefill>] [--scope-rows] [--guard <spec>]... [--probe-rules] [--prompt-tokens <n>] [--tokens <n>] [--streams <n>] [--knobs <list>] [--max-trials <n>] [--no-abba] [--output <file>] [--json] [--arg <k=v>]
-                 profile kernels and sweep runtime tuning knobs via a script
-  teleport [--from <dir>] [--root <dir>] [--host <user@host | local>] <user@host | local | command>...
-                 copy this build to other machines, or run a command on --host
   --version      print version, commit, target and GPU features
   --cli-json     print the commands, flags and words as JSON";
 
@@ -109,26 +93,20 @@ fn run(given: &[String]) -> Result<(), Stop> {
         return Ok(());
     }
     if given.first().map(String::as_str) == Some("teleport") {
-        return teleport::run(&given[1..]);
+        return teleport::run(&given[1..], &mut *task::terminal());
     }
     let (origin, args) = split(given)?;
     let Some((verb, rest)) = args.split_first() else {
         return Err(Stop::Usage);
     };
+    let flag_like = rest.first().is_some_and(|w| w.starts_with('-'));
     match (verb.as_str(), task::find("", verb)) {
         // Words a command refuses may still be a prompt.
-        (_, Some(command)) if origin.is_some() || (command.accepts)(rest) => {
+        (_, Some(command)) if origin.is_some() || flag_like || (command.accepts)(rest) => {
             (command.call)(origin, rest, &mut *task::terminal())
         }
         ("task", _) => task::run(origin, rest),
         ("mcp", _) => mcp::run(origin, rest),
-        ("models", _) => models::run(rest),
-        ("recipe", _) => recipe::run(origin, rest),
-        ("teleport", _) => teleport::run(rest),
-        ("size", _) => size::run(origin, rest),
-        ("compact-memory", _) if origin.is_none() => compact::run(rest),
-        ("check-kernels", _) => check::run(origin, rest),
-        ("tune", _) => tune::run(origin, rest),
         ("-h" | "--help" | "help", _) => Err(Stop::Usage),
         // Other words are a prompt for the default model.
         _ if origin.is_none() => task::route(&args),
