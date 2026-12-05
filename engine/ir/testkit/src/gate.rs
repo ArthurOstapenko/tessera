@@ -41,6 +41,8 @@ pub enum Out {
     Post,
     /// The normed shared row of a `moe` branch.
     Shared,
+    /// The out norm plus the gated sum.
+    Sum,
 }
 
 /// One residual gate graph.
@@ -162,6 +164,7 @@ pub fn resid_gate(spec: &Gate) -> Graph {
     let post = spec.norm(&pre, spec.post_norm, vectors.post);
     let x = trace_gate(&post, &resid, &vectors.gate);
     let out = spec.norm(&x, spec.out_norm, vectors.out);
+    let sum = spec.outputs.contains(&Out::Sum).then(|| out.add(&x));
     let mut outs = Vec::new();
     for o in &spec.outputs {
         let t = match o {
@@ -169,6 +172,7 @@ pub fn resid_gate(spec: &Gate) -> Graph {
             Out::X => &x,
             Out::Post => &post,
             Out::Shared => shared.as_ref().expect("shared needs a moe branch"),
+            Out::Sum => sum.as_ref().expect("sum set above"),
         };
         outs.push((Role::Logits, t));
     }

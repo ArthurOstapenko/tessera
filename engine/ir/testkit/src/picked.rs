@@ -1,11 +1,13 @@
 //! Picked expert graphs with explicit ids.
 
 use crate::graphs::push_node;
+use serde::Deserialize;
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_graph::{
     Act, DType, Dim, Entry, EntryKind, Graph, Op, Output, PathSeg, Port, Role, Row, Select, Stage,
     TensorType, Weight,
 };
+use tessera_trace::{Linears, Model, Weights};
 
 /// Picked expert matmuls over explicit ids, optionally SiLU gated.
 pub fn picked_ffn(max_rows: u64, [experts, top_k, hidden, ffn]: [u64; 4], gated: bool) -> Graph {
@@ -67,4 +69,76 @@ pub fn picked_ffn(max_rows: u64, [experts, top_k, hidden, ffn]: [u64; 4], gated:
         outputs,
     });
     g
+}
+
+/// The work around picked expert rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickKind {
+    /// One picked projection.
+    Plain,
+    /// SiLU of a gate projection times an up projection.
+    Gated,
+    /// One down projection per pick, mixed by gate weights.
+    Mix,
+}
+
+/// Picked expert projections from `k` inputs to `n` outputs.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PickedRows {
+    pub kind: PickKind,
+    pub experts: u64,
+    pub top_k: u64,
+    pub k: u64,
+    pub n: u64,
+    pub max_rows: u64,
+}
+
+/// The graph `spec` names, traced through `Model::pick`.
+pub fn picked_rows(spec: &PickedRows) -> Graph {
+    let mix = spec.kind == PickKind::Mix;
+    let (inner, outer) = if mix { (Ffn, Hidden) } else { (Hidden, Ffn) };
+    let m = Model::new(vec![
+        Dim::bounded(Rows, spec.max_rows),
+        Dim::fixed(Experts, spec.experts),
+        Dim::fixed(TopK, spec.top_k),
+        Dim::fixed(inner, spec.k),
+        Dim::fixed(outer, spec.n),
+    ]);
+    let w_shape = [Experts.into(), inner.into(), outer.into()];
+    let first = if mix { "down" } else { "gate" };
+    let declare =
+        |name: &str| Linears::declare(&m, &mut vec![PathSeg::Field(name.into())], &w_shape);
+    let wg = declare(first);
+    let wu = (spec.kind == PickKind::Gated).then(|| declare("up"));
+    let port = |role, ty| Port { role, ty };
+    let x_ty = if mix {
+        TensorType::new([Rows, TopK, Ffn], DType::F32)
+    } else {
+        TensorType::new([Rows, Hidden], DType::F32)
+    };
+    let mut ports = vec![
+        port(Role::Tokens, x_ty),
+        port(Role::Picks, TensorType::new([Rows, TopK], DType::U32)),
+    ];
+    if mix {
+        ports.push(port(
+            Role::Tokens,
+            TensorType::new([Rows, TopK], DType::F32),
+        ));
+    }
+    let ins = m.entry_many(EntryKind::Forward, &ports);
+    let x = ins[0].scale(1.0);
+    let gates = mix.then(|| ins[2].scale(1.0));
+    let first = x.matmul_rows(&m.pick(&wg, &ins[1]));
+    let out = match (wu, gates) {
+        (Some(up), None) => first
+            .act(Act::Silu)
+            .mul(&x.matmul_rows(&m.pick(&up, &ins[1]))),
+        (None, Some(gates)) => first.mix(1, &gates),
+        (None, None) => first,
+        (Some(_), Some(_)) => panic!("a gated mix"),
+    };
+    m.finish([(Role::Logits, &out)])
 }

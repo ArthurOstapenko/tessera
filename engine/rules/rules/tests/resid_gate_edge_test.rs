@@ -7,8 +7,9 @@ use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{DType, Dim, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Backend, Compute, Device, Pins, Source, T, Tree, lower, rules};
-use tessera_rule_cases::testing::Mock;
+use tessera_lower::{
+    Backend, Compute, Device, Limits, Pins, Platform, Source, T, Tree, lower, rules,
+};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{Branch, Gate, Out, Rms, resid_gate, trace_gate};
@@ -71,14 +72,12 @@ fn zero_shapes_decline() {
 #[test]
 fn load_keys_differ() {
     for (_, max_rows, rows, arch, units, knobs) in RULES {
-        let mock = Mock {
-            backend: "cuda".into(),
-            arch: arch.into(),
-            units,
-            group_threads: None,
-            group_bytes: None,
-        };
-        let base = Device::default().on(mock.platform().unwrap());
+        let mut limits = Limits::assumed();
+        (limits.group_bytes, limits.dynamic_group_bytes) = (48 * 1024, 99 * 1024);
+        let mut plat = Platform::assumed(limits);
+        (plat.backend, plat.arch) = ("cuda".into(), arch.into());
+        (plat.units, plat.bandwidth) = (units, 273e9);
+        let base = Device::default().on(plat);
         let key = |eps: f32, outputs: Vec<Out>, dev: Device| -> u64 {
             let g = resid_gate(&post(max_rows, 8192, eps, outputs));
             let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();

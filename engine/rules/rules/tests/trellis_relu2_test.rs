@@ -1,7 +1,8 @@
 //! Tests for fused CUDA decode ReLU^2 MoE.
 
 use tessera_device::{Backend, flatten_for};
-use tessera_gpukit::backend::{Backend as GpuBackend, picked};
+use tessera_gpukit::backend::Backend as GpuBackend;
+use tessera_gpukit::testing::gpu_required;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, MoeShard, NodeId, Numerics, Op, Output,
@@ -715,13 +716,11 @@ fn dec_flatten_symbols() {
 
 #[test]
 fn dec_cuda_parity() {
-    if picked() != Some(GpuBackend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs()
+    let found = runs()
         .into_iter()
-        .find(|s| s.gpu() == Some(GpuBackend::Cuda))
-    else {
+        .find(|s| s.gpu() == Some(GpuBackend::Cuda));
+    let Some(settings) = found else {
+        assert!(!gpu_required(GpuBackend::Cuda), "no cuda run");
         return;
     };
     let probe = linear(&[Dim::bounded(Rows, 64)], 64, 64);

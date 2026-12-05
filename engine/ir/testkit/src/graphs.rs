@@ -2,7 +2,10 @@
 
 pub use crate::epi::with_epi;
 pub use crate::gate::{Branch, Gate, Out, Rms, resid_gate, trace_gate};
-pub use crate::picked::picked_ffn;
+pub use crate::hyper::{Hyper, hyper};
+pub use crate::matvec::{GdnAb, Multi, Swiglu, gdn_ab, multi, swiglu};
+pub use crate::mix::{RmsMix, rms_mix};
+pub use crate::picked::{PickedRows, picked_ffn, picked_rows};
 use tessera_graph::DimName::*;
 use tessera_graph::{
     Composite, DType, Dim, DimExpr, DimName, Entry, Graph, Node, NodeId, Op, Output, PathSeg, Port,
@@ -457,6 +460,29 @@ pub fn neighbours(bounded: &[Dim], [rows, taps, width]: [u64; 3]) -> Graph {
     m.finish([(Role::Logits, &near.mean(1)), (Role::Logits, &conv)])
 }
 
+/// A `neighbours` graph over `Rows`.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Near {
+    pub max_rows: u64,
+    pub pixels: u64,
+    pub taps: u64,
+    pub width: u64,
+    /// The convolution input `y` arrives as bf16.
+    pub bf16_y: bool,
+}
+
+/// The graph `spec` names.
+pub fn near(spec: &Near) -> Graph {
+    let dims = [Dim::bounded(Rows, spec.max_rows)];
+    let g = neighbours(&dims, [spec.pixels, spec.taps, spec.width]);
+    if spec.bf16_y {
+        with_bf16_input(g, 1)
+    } else {
+        g
+    }
+}
+
 /// Scores pick each query's best keys for attention.
 pub fn indexed(bounded: &[Dim], [heads, width, keep]: [u64; 3]) -> Graph {
     let fixed = [(Heads, heads), (HeadDim, width), (INDEX_KEEP, keep)];
@@ -890,10 +916,15 @@ pub fn picked_trellis(dims: [u64; 4], turned: bool, repeat: bool, post: u32) -> 
 }
 
 /// `g` with its first input read as bf16.
-pub fn with_bf16_x(mut g: Graph) -> Graph {
-    g.entries[0].inputs[0].ty.dtype = DType::Bf16;
+pub fn with_bf16_x(g: Graph) -> Graph {
+    with_bf16_input(g, 0)
+}
+
+/// Entry 0's input `port` as bf16.
+fn with_bf16_input(mut g: Graph, port: u32) -> Graph {
+    g.entries[0].inputs[port as usize].ty.dtype = DType::Bf16;
     for n in &mut g.nodes {
-        if matches!(n.op, Op::Input { port: 0, .. }) {
+        if matches!(n.op, Op::Input { port: p, .. } if p == port) {
             n.ty.dtype = DType::Bf16;
         }
     }
