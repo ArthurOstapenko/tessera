@@ -3,7 +3,7 @@
 use super::{Batch, Policy, Seq};
 use crate::kept::Kept;
 use crate::{Engine, Error, Row};
-use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT};
+use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, row_bucket};
 use tessera_lower::module::Target;
 
 tessera_lower::knob_table! {
@@ -14,6 +14,10 @@ tessera_lower::knob_table! {
     prefill_rows, knob 1..=65_536, unset;
     // Steps feeding answers alone after each prompt chunk.
     decode_steps = 0, knob 0..=usize::MAX as u64;
+    // Extra percent of `rows` folded to absorb a tail.
+    tail_fold = 25, knob 0..=100;
+    // Bucket padding rows allowed per folded row.
+    tail_fold_pad = 4, knob 0..=usize::MAX as u64;
 }
 
 tessera_lower::knob_table! {
@@ -61,6 +65,16 @@ impl Engine {
     /// Idle pool size threshold as a percent of minimum pages.
     pub(super) fn keep_percent(&self) -> usize {
         KvKnobs::at(&self.device.knobs, self.target(0)).keep_percent()
+    }
+
+    /// Upper bound on rows a folded prefill step launches.
+    pub(super) fn fold_cap(&self) -> usize {
+        let (dims, rows) = (&self.graph.dims, tessera_graph::DimName::Rows);
+        let g = dims.iter().find(|d| d.name == rows);
+        let ring = (self.ring_chunk > 0).then_some(self.ring_chunk);
+        let cap = self.context.min(tessera_engine_settings::FAST_MAX_ROWS);
+        let cap = cap.min(ring.unwrap_or(usize::MAX));
+        cap.min(g.map_or(usize::MAX, |d| d.size.max() as usize))
     }
 
     /// As `knob` with no answers decoding, apart from the engine.
@@ -136,6 +150,67 @@ impl Batch<'_> {
         Ok(got > cur)
     }
 
+    /// Target position before `prompt_len` for exact prefix reuse.
+    fn exact_target(&self, seq: &Seq, fed: usize) -> Option<usize> {
+        let off = if seq.prompt_len >= EXACT_SPLIT_MIN_PROMPT {
+            EXACT_TAIL_SPLIT
+        } else {
+            1
+        };
+        let target = seq.prompt_len.saturating_sub(off);
+        (self.exact_reuse() && seq.prompt_len >= 2 && fed < target).then_some(target)
+    }
+
+    /// Rows `seq` feeds from `fed` until its next cut.
+    pub(super) fn cut_limit_at(&self, seq: &Seq, fed: usize) -> usize {
+        let mut end = seq.fed + seq.pending();
+        if let Some(t) = self.exact_target(seq, fed) {
+            end = end.min(t);
+        }
+        if (self.exact_reuse() || self.reuse_exact)
+            && let Some(&b) = self.coalesce_cuts[seq.slot as usize]
+                .iter()
+                .filter(|&&b| b > fed)
+                .min()
+        {
+            end = end.min(b);
+        }
+        let mark = seq.marks.iter().rev().find(|&&b| b > fed).copied();
+        mark.map_or(end, |b| end.min(b)).saturating_sub(fed)
+    }
+
+    /// Folded row count absorbing `need` past `budget`, when worthwhile.
+    pub(crate) fn fold_take(&self, budget: usize, used: usize, need: usize) -> Option<usize> {
+        let (next, max_rows) = (used.saturating_add(need), self.engine.fold_cap());
+        let target = self.engine.target(self.decoding());
+        let k = BatchKnobs::at(&self.engine.device.knobs, target);
+        let cap = budget.saturating_add(budget.saturating_mul(k.tail_fold()) / 100);
+        let bucket = (next > budget && next <= cap.min(max_rows)).then(|| row_bucket(next))?;
+        let pad = bucket.saturating_sub(row_bucket(budget));
+        let r = k.tail_fold_pad();
+        let fits = r == 0 || (next - budget).saturating_mul(r) >= pad;
+        (bucket <= max_rows && fits).then_some(next)
+    }
+
+    /// Raises a pure-prefill `budget` to absorb a tail chunk.
+    pub(super) fn fold_budget(&self, budget: usize) -> usize {
+        let (mut used, mut pre) = (0usize, self.active.iter().filter(|s| s.prefilling()));
+        while self.decoding() == 0
+            && let Some(seq) = pre.next()
+        {
+            if used.saturating_add(seq.pending()) <= budget {
+                used += seq.pending();
+            } else if pre.next().is_none() {
+                return self
+                    .fold_take(budget, used, self.cut_limit_at(seq, seq.fed))
+                    .unwrap_or(budget);
+            } else {
+                break;
+            }
+        }
+        budget
+    }
+
     /// Trims rows before exact-tail splits and coalesce cuts.
     pub(super) fn split_exact_tail(&self, rows: &mut Vec<Row>) {
         let exact = self.exact_reuse();
@@ -143,12 +218,7 @@ impl Batch<'_> {
             return;
         }
         for seq in &self.active {
-            let off = if seq.prompt_len >= EXACT_SPLIT_MIN_PROMPT {
-                EXACT_TAIL_SPLIT
-            } else {
-                1
-            };
-            let cut = (exact && seq.prompt_len >= 2).then_some(seq.prompt_len.saturating_sub(off));
+            let cut = self.exact_target(seq, seq.fed);
             let cuts = &self.coalesce_cuts[seq.slot as usize];
             tessera_engine_hooks::trim_slot_rows(rows, seq.slot, seq.fed, cut, cuts);
         }

@@ -833,7 +833,8 @@ impl<'a> Batch<'a> {
         while let Some(mut seq) = self.reading.pop() {
             let mut scores = Vec::with_capacity(seq.request.reads.len());
             while seq.pending() > 0 {
-                let n = seq.pending().min(budget);
+                let need = seq.pending();
+                let n = self.fold_take(budget, 0, need).unwrap_or(need.min(budget));
                 let rows: Vec<Row> = (0..n).filter_map(|i| seq.row(i)).collect();
                 self.page(&rows)?;
                 let (mut picks, mut ids) = (Vec::new(), Vec::new());
@@ -867,7 +868,7 @@ impl<'a> Batch<'a> {
         let (budget, mixed) = self.rows();
         let rows = loop {
             let seqs: Vec<&Seq> = self.active.iter().collect();
-            let mut rows = self.policy.pick(&seqs, mixed);
+            let mut rows = self.policy.pick(&seqs, self.fold_budget(mixed));
             self.trim_rows(&mut rows);
             if rows.is_empty() {
                 return Ok(read);
@@ -893,9 +894,9 @@ impl<'a> Batch<'a> {
             if self.engine.has_ple() && owners.len() == 1 && self.active.len() == 1 {
                 let seq = &self.active[owners[0].0];
                 let fed_now = rows.len();
-                let rem = seq.pending().saturating_sub(fed_now);
+                let rem = self.cut_limit_at(seq, seq.fed + fed_now);
                 if rem > 0 {
-                    let take = rem.min(budget);
+                    let take = self.fold_take(budget, 0, rem).unwrap_or(rem.min(budget));
                     let next_rows: Vec<Row> = (fed_now..fed_now + take)
                         .filter_map(|i| seq.row(i))
                         .collect();
