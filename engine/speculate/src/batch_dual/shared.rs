@@ -265,7 +265,8 @@ pub fn step_verified_seq(
     last_lp: Option<&[f32]>,
 ) -> (usize, usize, bool) {
     let (old_start, old_anchor, prev_emitted) = (seq.start, seq.anchor, seq.emitted);
-    let (accepted, committed, done) = seq.apply_verify(k, off, out, core.max_ctx, &mut core.hash);
+    let (accepted, committed, done, _) =
+        seq.apply_verify(k, off, out, core.max_ctx, &mut core.hash);
     let fin = done.is_some() || (!ranked && seq.cancelled);
     let keep_n = 1 + if fin {
         (seq.emitted - prev_emitted).min(accepted)

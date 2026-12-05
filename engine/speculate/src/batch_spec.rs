@@ -226,7 +226,7 @@ impl<'a> BatchCore<'a> {
             mtp_valid: 0,
             sampler,
         };
-        let done = act.commit_lps(&[anchor], &[anchor_lp], self.max_ctx);
+        let (done, _) = act.commit_lps(&[anchor], &[anchor_lp], self.max_ctx);
         let ended = done.is_some() || (self.target.rank().is_none() && act.cancelled);
         (act, ended)
     }
@@ -318,7 +318,7 @@ impl ActiveSeq {
         out: &mut VerifyOut,
         max_ctx: usize,
         hash: &mut u32,
-    ) -> (usize, Vec<u32>, Option<Reason>) {
+    ) -> (usize, Vec<u32>, Option<Reason>, usize) {
         let (accepted, bonus, lps) = match out {
             VerifyOut::Ids(ids) => {
                 let (a, b) = accept(&self.drafts[..k], Target::Ids(&ids[off..off + 1 + k]));
@@ -346,17 +346,17 @@ impl ActiveSeq {
         self.start += commit;
         self.anchor = bonus;
         self.drafts.clear();
-        let done = self.commit_lps(&committed, &lps, max_ctx);
-        (accepted, committed, done)
+        let (done, sent) = self.commit_lps(&committed, &lps, max_ctx);
+        (accepted, committed, done, sent)
     }
 
-    /// Sends tokens with optional logprobs, returning any stop reason.
+    /// Sends tokens and logprobs, returning any stop and delivered count.
     pub(crate) fn commit_lps(
         &mut self,
         tokens: &[u32],
         lps: &[Option<TokenLogprob>],
         max_ctx: usize,
-    ) -> Option<Reason> {
+    ) -> (Option<Reason>, usize) {
         self.sampler.saw(tokens);
         commit_tokens(
             &self.request,
@@ -876,7 +876,8 @@ impl BatchMtp<'_> {
             }
         };
         let s_count = self.active.len();
-        let peek = self.core.target.stateful() && spans.iter().any(|&(_, k)| k > 0);
+        let drafted = spans.iter().any(|&(_, k)| k > 0);
+        let peek = self.exact() || (self.core.target.stateful() && drafted);
         let (mut out, raw_taps) = self.step_verify_batch(&rows, sampling, peek)?;
         let dual_info = self.dual.as_ref().map(|p| (p.d_width, p.block));
         let ranked = self.core.target.rank().is_some();
@@ -886,7 +887,7 @@ impl BatchMtp<'_> {
         let mut ends = Vec::new();
         for (i, &(off, k)) in spans.iter().enumerate() {
             let (old_start, prev_emitted) = (self.active[i].start as u32, self.active[i].emitted);
-            let (accepted, mut committed, done) = self.active[i].apply_verify(
+            let (accepted, mut committed, done, sent) = self.active[i].apply_verify(
                 k,
                 off,
                 &mut out,
@@ -901,11 +902,8 @@ impl BatchMtp<'_> {
             }
             seq.draft_vocab.observe(&committed);
             let fin = done.is_some() || (!ranked && seq.cancelled);
-            let keep_n = if fin {
-                1 + (seq.emitted - prev_emitted).min(accepted)
-            } else {
-                1 + accepted
-            };
+            let floor = usize::from(!peek).max(usize::from(ranked) * (seq.emitted - prev_emitted));
+            let keep_n = if fin { sent.max(floor) } else { 1 + accepted };
             keep[off..off + keep_n].fill(true);
             seq.history.extend_from_slice(&committed);
             if fin {

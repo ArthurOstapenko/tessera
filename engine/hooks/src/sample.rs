@@ -554,7 +554,7 @@ pub fn take_lp(
     })
 }
 
-/// Emits `tokens` and optional `lps` through `sink`.
+/// Emits tokens with `lps`. Returns stop reason and delivered count.
 #[allow(clippy::too_many_arguments)]
 pub fn commit_tokens(
     request: &Request,
@@ -565,15 +565,21 @@ pub fn commit_tokens(
     lps: &[Option<TokenLogprob>],
     start: usize,
     max_ctx: usize,
-) -> Option<Reason> {
-    let mut done = None;
+) -> (Option<Reason>, usize) {
+    let (mut done, mut sent) = (None, 0);
     for (i, &tok) in tokens.iter().enumerate() {
         let lp = lps.get(i).and_then(Clone::clone);
         done = take(request, emitted, tok, || {
-            if !*cancelled
-                && let Some(cb) = sink
-                && !emit_lp(tok, lp, cb)
-            {
+            if *cancelled {
+                return true;
+            }
+            let Some(cb) = sink else {
+                sent += 1;
+                return true;
+            };
+            let lp_ok = lp.is_none_or(|e| cb(Event::Logprob(e)));
+            sent += usize::from(lp_ok);
+            if !(lp_ok && cb(Event::Token(tok))) {
                 *cancelled = true;
                 let _ = cb(Event::Done(Reason::Stop));
             }
@@ -592,7 +598,7 @@ pub fn commit_tokens(
     {
         let _ = cb(Event::Done(reason));
     }
-    done
+    (done, sent)
 }
 
 /// Sends optional logprob then token through `emit`.

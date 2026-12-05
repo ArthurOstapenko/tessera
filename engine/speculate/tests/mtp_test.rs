@@ -889,3 +889,41 @@ fn mtp_prefill_skips_head() {
     let (got6, _) = spec_events(|e| sp.generate(req(&prompt2, 6), e));
     assert_eq!(collect_ids(&got6), exp2_6[0]);
 }
+
+/// Runs one answer. The sink refuses event number `cut`.
+fn cut_turn(b: &mut BatchMtp<'_>, r: Request, cut: usize) -> (Vec<u32>, usize) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut n = 0;
+    let sink = move |e: Event| (n += 1, tx.send(e).is_ok() && n != cut).1;
+    b.submit(r, Box::new(sink));
+    while b.step().unwrap() {}
+    let evs: Vec<_> = rx.try_iter().collect();
+    (collect_ids(&evs), kept_count(&evs))
+}
+
+/// An answer's exact tail ends at its last delivered token.
+#[test]
+fn mtp_keeps_delivered_tail() {
+    use tessera_engine::qwen35;
+    let mut c = qwen35::small();
+    (c.stack.max_seqs, c.stack.max_context) = (2, 48);
+    c.stack.taps = vec![qwen35::mtp_tap_layer(&c)];
+    let g = qwen35::stepper(&c);
+    let mg = qwen35::mtp_stepper(&qwen35::mtp_config(&c));
+    let (mut tw, mut mw) = (weights(&g, &mut Noise(211)), weights(&mg, &mut Noise(223)));
+    zero_last(&mut tw);
+    zero_last(&mut mw);
+    let (hs, p) = (host_settings(), vec![1u32, 3, 5, 2, 7, 4]);
+    let (mut lps, mut stop, mut late) = (req(&p, 10), req(&p, 10), req(&p, 5));
+    (lps.logprobs, stop.stop, stop.min_tokens) = (Some(1), vec![0], 4);
+    (late.stop, late.min_tokens) = (vec![0], 4);
+    // Token cancel, logprob cancel, and stops that send nothing.
+    for (first, cut) in [(req(&p, 10), 2), (lps, 5), (stop, 0), (late, 0)] {
+        let (mut t, mut d) = (open_target(&g, &tw, 48, &hs), open_mtp(&mg, &mw, 48, &hs));
+        let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
+        b.reuse();
+        let (got, _) = cut_turn(&mut b, first, cut);
+        let (_, kept) = cut_turn(&mut b, req(&[&p[..], &got, &[5]].concat(), 2), 0);
+        assert_eq!(kept, p.len() + got.len() - 1);
+    }
+}

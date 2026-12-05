@@ -468,7 +468,7 @@ impl BatchMtp<'_> {
         let mut finished = vec![false; s_count];
         for (i, &(off, k)) in spans.iter().enumerate() {
             let old_start = self.active[i].start;
-            let (accepted, committed, done) = self.active[i].apply_verify(
+            let (accepted, committed, done, _) = self.active[i].apply_verify(
                 k,
                 off,
                 &mut out,

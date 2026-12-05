@@ -245,7 +245,7 @@ impl<'a> BatchMtp<'a> {
         let (mut out, taps) = self.core.target.step_verify_local(&rows, sampling)?;
         let ranked = self.core.target.rank().is_some();
         let prev_emitted = self.active[0].emitted;
-        let (accepted, committed, done) =
+        let (accepted, committed, done, _) =
             self.active[0].apply_verify(k, 0, &mut out, self.core.max_ctx, &mut self.core.hash);
         let fin = done.is_some() || (!ranked && self.active[0].cancelled);
         let keep_n = if fin {

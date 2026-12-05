@@ -130,6 +130,9 @@ impl BatchMtp<'_> {
         }
         let width = self.drafter.hidden();
         for (i, off, old, toks) in ends {
+            if toks.is_empty() {
+                continue;
+            }
             let (seq, hidden) = (
                 &mut self.active[i],
                 taps_slice(taps, off, toks.len(), width),
