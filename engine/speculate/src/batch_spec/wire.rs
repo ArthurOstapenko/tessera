@@ -4,7 +4,7 @@ use super::mode::Lone;
 use super::tuned::Policy;
 use super::{Admitted, BatchCore};
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::{Error, ExactAdopt, Request};
+use tessera_engine_hooks::{Error, ExactAdopt, Request, spec_len::LoadDepth};
 use tessera_run::Error as RunError;
 
 /// Shared coordinator and follower lifecycle for batched speculative loops.
@@ -12,6 +12,10 @@ pub trait RoundHost<'a> {
     fn core(&mut self) -> &mut BatchCore<'a>;
     /// Solo mode thresholds of MTP batches.
     fn lone(&mut self) -> Option<&mut Lone> {
+        None
+    }
+    /// The MTP depth policy of this batch.
+    fn load(&mut self) -> Option<&mut LoadDepth> {
         None
     }
     fn is_busy(&self) -> bool;

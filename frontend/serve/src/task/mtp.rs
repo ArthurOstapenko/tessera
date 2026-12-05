@@ -27,8 +27,8 @@ super::entry!(Entry {
     flags: &[
         Flag {
             name: "--mtp",
-            value: "<k>",
-            check: |v| v.parse::<usize>().is_ok_and(|depth| depth > 0),
+            value: "<k|auto>",
+            check: |v| v == "auto" || v.parse::<usize>().is_ok_and(|depth| depth > 0),
             repeat: false,
         },
         ADAPTIVE,
@@ -289,7 +289,8 @@ fn serve_mtp(
     } else {
         CostModel::mtp()
     };
-    let sl = fine_conf(spec_len(load, cap, cost, true, false));
+    // Batched rounds pick depth from round times instead.
+    let sl = fine_conf(spec_len(load, cap, cost, true, !batched && mtp_auto(load)));
     if o.ranks.follows() {
         load.ready();
         let followed = match batched {
@@ -374,9 +375,25 @@ fn attach_mtp_kv(
         .map_err(|e| format!("mtp kv store: {e}"))
 }
 
+/// Whether `--mtp auto` is given.
+fn mtp_auto(load: &Load) -> bool {
+    load.given("--mtp") == Some("auto")
+}
+
+/// The `--mtp` depth cap. `auto` uses the draft limit.
+fn mtp_depth(load: &Load) -> usize {
+    match mtp_auto(load) {
+        true => SpecLen::MAX_K,
+        false => load.count("--mtp", 1),
+    }
+}
+
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
-    let (o, depth) = (load.options, load.count("--mtp", 1));
+    let (o, depth) = (load.options, mtp_depth(load));
     if tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, o.manifest()) {
+        if mtp_auto(load) {
+            return Err("--mtp auto needs a native MTP layer. Give a depth for DFly.".into());
+        }
         return open_hy4_dfly(load, settings, depth);
     }
     let b = begin(load, &settings, o.slots > 1)?;
@@ -452,7 +469,7 @@ fn split_dual(links: Option<Links>) -> (Option<Links>, Option<DraftLinks>, Optio
 }
 
 fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
-    let (o, depth) = (load.options, load.count("--mtp", 1));
+    let (o, depth) = (load.options, mtp_depth(load));
     let draft_dir = super::draft::draft_path(load.given("--draft"), &o.model);
     let b = begin(load, &settings, o.slots > 1)?;
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
@@ -521,7 +538,8 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let auto = auto_batch_adaptive(o.slots, load.on("--spec-len"), engine.moe_shape());
     let d_k = drafter.draft_k();
     let d_sl = fine_conf(spec_len(load, d_k, CostModel::dual_dflash(), false, auto));
-    let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true, auto));
+    let m_auto = auto || mtp_auto(load);
+    let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true, m_auto));
     let selector = DualSelector::new(d_sl, m_sl).with_mode_tokens(mode_tokens(&served.generate));
     if batched {
         let knob = engine.knob_reader();

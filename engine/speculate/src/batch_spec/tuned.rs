@@ -4,13 +4,15 @@ use super::admit::Headroom;
 use super::mode::Lone;
 use super::{BatchCore, BatchMtp, RoundHost};
 use tessera_engine_comm::{Reader, Writer};
+use tessera_engine_hooks::spec_len::LoadDepth;
 
-// Admit headroom rows, then solo mode thresholds.
+// Admit headroom, solo mode, then rounds between MTP depth probes.
 tessera_lower::knob_table! {
     kernel "spec" as SpecKnobs;
     headroom_rows = Headroom::DEFAULT_ROWS, knob 0..=1_048_576;
     solo_least = Lone::DEFAULT_LEAST, knob 1..=65_536;
     tail_answers = Lone::DEFAULT_NEAR, knob 0..=4_096;
+    depth_probe = LoadDepth::DEFAULT_PROBE, knob 0..=u64::MAX;
 }
 
 /// Reads `kernel:name` from the recipe of the target.
@@ -49,6 +51,10 @@ impl BatchMtp<'_> {
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.core.tune(&knob);
         self.mode = lone(&knob);
+        let probe = knob("spec", "depth_probe").unwrap_or(LoadDepth::DEFAULT_PROBE);
+        if let Some(load) = &mut self.load {
+            load.set_probe(probe);
+        }
         self
     }
 }
@@ -59,17 +65,21 @@ pub(crate) struct Policy {
     pub chunk: usize,
     pub pool: [usize; 2],
     pub lone: Lone,
+    /// The MTP depth probe interval, zero when off or absent.
+    pub probe: usize,
 }
 
 impl Policy {
     /// The knobs `host` runs with on this rank.
     pub(crate) fn of<'a>(host: &mut impl RoundHost<'a>) -> Self {
         let lone = host.lone().map_or_else(Lone::default, |l| *l);
+        let probe = host.load().map_or(0, |l| l.probe());
         let core = host.core();
         Self {
             chunk: core.prefill_chunk,
             pool: core.pool,
             lone,
+            probe,
         }
     }
 
@@ -78,6 +88,9 @@ impl Policy {
         if let Some(lone) = host.lone() {
             *lone = self.lone;
         }
+        if let Some(load) = host.load() {
+            load.set_probe(self.probe);
+        }
         let core = host.core();
         core.prefill_chunk = self.chunk;
         core.pool = self.pool;
@@ -85,20 +98,29 @@ impl Policy {
 
     pub(crate) fn encode(&self, w: &mut Writer) {
         let [grow, keep] = self.pool;
-        let words = [self.chunk, grow, keep, self.lone.least, self.lone.near];
+        let words = [
+            self.chunk,
+            grow,
+            keep,
+            self.lone.least,
+            self.lone.near,
+            self.probe,
+        ];
         w.u64s(&words.map(|v| v as u64));
     }
 
     pub(crate) fn decode(r: &mut Reader) -> Option<Self> {
         let words = r.u64s()?;
-        let &[chunk, grow, keep, least, near] = words.as_slice() else {
+        let &[chunk, grow, keep, least, near, probe] = words.as_slice() else {
             return None;
         };
-        let [chunk, grow, keep, least, near] = [chunk, grow, keep, least, near].map(|v| v as usize);
+        let [chunk, grow, keep, least, near, probe] =
+            [chunk, grow, keep, least, near, probe].map(|v| v as usize);
         Some(Self {
             chunk,
             pool: [grow, keep],
             lone: Lone { least, near },
+            probe,
         })
     }
 }

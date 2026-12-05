@@ -1,8 +1,9 @@
 use super::BatchCore;
 use super::admit::Ask;
 use super::mode::{Flight, Mode};
-use super::tuned::lone;
+use super::tuned::{Policy, lone};
 use tessera_engine::testing::open_engine;
+use tessera_engine_comm::{Reader, Writer};
 use tessera_lower::{Recipe, Settings};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
@@ -44,4 +45,17 @@ fn knobs_set_policies() {
         let mode = lone(&set);
         assert_eq!((mode.promote(ONE, 149), mode.tail(150)), (false, true));
     });
+}
+
+#[test]
+fn policy_sends_depth_probe() {
+    let sent = Policy {
+        chunk: 64,
+        pool: [150, 200],
+        lone: lone(&|_, _| Some(3)),
+        probe: 7,
+    };
+    let mut w = Writer(Vec::new());
+    sent.encode(&mut w);
+    assert_eq!(Policy::decode(&mut Reader(&w.0)), Some(sent));
 }

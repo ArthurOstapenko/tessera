@@ -455,7 +455,7 @@ fn mtp_pair(recipe: &Recipe, links: Option<[Sockets; 2]>) -> (Engine, MtpDrafter
 fn batch<'a>(t: &'a mut Engine, d: &'a mut MtpDrafter, reuse: bool) -> BatchMtp<'a> {
     let mut b = BatchMtp::new(t, d, 3).unwrap().with_prefill_chunk(6);
     reuse.then(|| b.reuse());
-    b
+    b.with_knobs(|k, n| (k == "spec" && n == "depth_probe").then_some(0))
 }
 
 fn submit(b: &mut BatchMtp<'_>, p: &[u32], max: usize) -> Receiver<Event> {

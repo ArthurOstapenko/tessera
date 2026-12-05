@@ -94,3 +94,16 @@ fn renders_effective() {
     assert!(list_out.contains("* p1 [match]"));
     assert!(list_out.contains("  p2 [no match:"));
 }
+
+/// A recipe `mtp = "auto"` reaches `--mtp` as a valid value.
+#[test]
+fn mtp_auto_parses() {
+    let text = SAMPLE.replace("mtp = 3", "mtp = \"auto\"");
+    let recipe = Recipe::parse(&text, Path::new("/demo/recipe.toml")).unwrap();
+    let flags = recipe.flags();
+    let (flag, value) = flags.iter().find(|(f, _)| f == "--mtp").unwrap();
+    let mut o = tessera_serve::start::Options::default();
+    assert!(o.flag(flag, value.clone().unwrap()).is_some());
+    assert!(o.flag("--mtp", "0".into()).is_none());
+    assert!(o.flag("--mtp", "bogus".into()).is_none());
+}

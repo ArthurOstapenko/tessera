@@ -1,8 +1,12 @@
 //! Deterministic adaptive draft length controller for speculative decoding.
 
+pub use depth::LoadDepth;
 use length::{ADAPTIVE, FIXED, LENGTHS};
 use tessera_engine_comm::{Reader, Writer};
 
+mod depth;
+#[cfg(test)]
+mod depth_test;
 mod length;
 
 /// Speculative decoding telemetry for one generation call.
@@ -154,6 +158,9 @@ pub struct SpecLen {
 }
 
 impl SpecLen {
+    /// Maximum draft tokens tracked per round.
+    pub const MAX_K: usize = MAX_K;
+
     /// Fixed draft length policy capped at `max_k`.
     pub fn fixed(max_k: usize) -> Self {
         let cap = max_k.clamp(1, MAX_K);
@@ -338,11 +345,17 @@ impl SpecLen {
 
     /// Updates estimates after verifying `k` drafts with `accepted` matches.
     pub fn observe(&mut self, k: usize, accepted: usize, lp: Option<&[f32]>) {
+        self.observe_held(k, accepted, lp, false);
+    }
+
+    /// `observe`. With `hold`, rates past `k` do not decay.
+    pub fn observe_held(&mut self, k: usize, accepted: usize, lp: Option<&[f32]>, hold: bool) {
         let k = k.min(MAX_K);
         if k == 0 {
             return;
         }
-        for j in 1..=MAX_K {
+        let decayed = if hold { k } else { MAX_K };
+        for j in 1..=decayed {
             self.pn[j] *= self.pos_decay;
             self.pk[j] *= self.pos_decay;
             for b in 0..BUCKETS {
