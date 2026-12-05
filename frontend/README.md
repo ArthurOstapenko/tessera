@@ -7,7 +7,12 @@ like text and images to tokens for the engine to work with.
 <!-- crate table -->
 <table>
 <tr><th>Folder</th><th>Crate</th><th>Description</th></tr>
-<tr><td><a href="bundle">bundle/</a></td><td>tessera-bundle</td><td>A Hugging Face model directory as graph, weights and tokenizer</td></tr>
+<tr><td colspan="3"><a href="bundle"><b>bundle/</b></a></td></tr>
+<tr><td>&emsp;<a href="bundle/bundle">bundle/</a></td><td>tessera-bundle</td><td>A Hugging Face model directory as graph, weights and tokenizer</td></tr>
+<tr><td>&emsp;<a href="bundle/core">core/</a></td><td>tessera-bundle-core</td><td>Bundle, weights and registries that model families share</td></tr>
+<tr><td>&emsp;<a href="bundle/dense">dense/</a></td><td>tessera-bundle-dense</td><td>Dense decoder families, GGUF files and step taps</td></tr>
+<tr><td>&emsp;<a href="bundle/draft">draft/</a></td><td>tessera-bundle-draft</td><td>Draft models that speculate for a target model</td></tr>
+<tr><td>&emsp;<a href="bundle/moe">moe/</a></td><td>tessera-bundle-moe</td><td>Latent-attention and routed-expert families</td></tr>
 <tr><td><a href="chat">chat/</a></td><td>tessera-chat</td><td>Chat templates and the replies a model writes back</td></tr>
 <tr><td><a href="checkpoint">checkpoint/</a></td><td>tessera-checkpoint</td><td>Reads weights from safetensors files</td></tr>
 <tr><td><a href="cli">cli/</a></td><td>tessera-cli</td><td>Installs the tesserax command from the tessera-command release it names</td></tr>

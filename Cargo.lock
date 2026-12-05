@@ -2140,6 +2140,23 @@ name = "tessera-bundle"
 version = "0.1.0"
 dependencies = [
  "rmp-serde",
+ "serde",
+ "serde_json",
+ "tessera-bundle-core",
+ "tessera-bundle-dense",
+ "tessera-bundle-draft",
+ "tessera-bundle-moe",
+ "tessera-checkpoint",
+ "tessera-engine",
+ "tessera-overlay",
+ "tessera-testkit",
+ "tessera-tokenize",
+]
+
+[[package]]
+name = "tessera-bundle-core"
+version = "0.1.0"
+dependencies = [
  "scattered-collect",
  "serde",
  "serde_json",
@@ -2149,6 +2166,45 @@ dependencies = [
  "tessera-overlay",
  "tessera-testkit",
  "tessera-tokenize",
+]
+
+[[package]]
+name = "tessera-bundle-dense"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tessera-bundle-core",
+ "tessera-chat",
+ "tessera-checkpoint",
+ "tessera-engine",
+ "tessera-testkit",
+ "tessera-tokenize",
+]
+
+[[package]]
+name = "tessera-bundle-draft"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-bundle-core",
+ "tessera-bundle-dense",
+ "tessera-bundle-moe",
+ "tessera-checkpoint",
+ "tessera-engine",
+ "tessera-testkit",
+]
+
+[[package]]
+name = "tessera-bundle-moe"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tessera-bundle-core",
+ "tessera-checkpoint",
+ "tessera-engine",
+ "tessera-testkit",
 ]
 
 [[package]]

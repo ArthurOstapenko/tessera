@@ -204,7 +204,12 @@ for offline analysis.
 <tr><td colspan="3">&emsp;&emsp;<a href="examples/recipes/tessera-small"><b>tessera-small/</b></a></td></tr>
 <tr><td>&emsp;&emsp;&emsp;<a href="examples/recipes/tessera-small/model">model/</a></td><td>tessera-sprite-module</td><td>tessera-small's graph and tables, as a recipe module</td></tr>
 <tr><td colspan="3"><a href="frontend"><b>frontend/</b></a></td></tr>
-<tr><td>&emsp;<a href="frontend/bundle">bundle/</a></td><td>tessera-bundle</td><td>A Hugging Face model directory as graph, weights and tokenizer</td></tr>
+<tr><td colspan="3">&emsp;<a href="frontend/bundle"><b>bundle/</b></a></td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/bundle/bundle">bundle/</a></td><td>tessera-bundle</td><td>A Hugging Face model directory as graph, weights and tokenizer</td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/bundle/core">core/</a></td><td>tessera-bundle-core</td><td>Bundle, weights and registries that model families share</td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/bundle/dense">dense/</a></td><td>tessera-bundle-dense</td><td>Dense decoder families, GGUF files and step taps</td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/bundle/draft">draft/</a></td><td>tessera-bundle-draft</td><td>Draft models that speculate for a target model</td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/bundle/moe">moe/</a></td><td>tessera-bundle-moe</td><td>Latent-attention and routed-expert families</td></tr>
 <tr><td>&emsp;<a href="frontend/chat">chat/</a></td><td>tessera-chat</td><td>Chat templates and the replies a model writes back</td></tr>
 <tr><td>&emsp;<a href="frontend/checkpoint">checkpoint/</a></td><td>tessera-checkpoint</td><td>Reads weights from safetensors files</td></tr>
 <tr><td>&emsp;<a href="frontend/cli">cli/</a></td><td>tessera-cli</td><td>Installs the tesserax command from the tessera-command release it names</td></tr>

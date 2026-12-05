@@ -1,0 +1,496 @@
+use crate::family::qwen4_exp::{parse_config, ple, prefix_of, rules_for};
+use std::collections::HashMap;
+use tessera_bundle_core::arch::{Ask, spot};
+use tessera_bundle_core::names::resolve;
+use tessera_bundle_core::testing::{St, pin_form, rule_slices, shape_of};
+use tessera_bundle_core::{Overrides, Stream, Weights};
+use tessera_checkpoint::Stored;
+use tessera_engine::PathSeg;
+use tessera_engine::Weight;
+use tessera_engine::qwen4_exp::{DenseMlp, Moe, program as qwen4_program};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// A two-layer `qwen4_exp` config with PLE on the second layer.
+const QWEN4_EXP: &str = r#"{
+  "architectures": ["Qwen4ExpForConditionalGeneration"],
+  "model_type": "qwen4_exp",
+  "text_config": {
+    "vocab_size": 16, "hidden_size": 16, "num_hidden_layers": 2,
+    "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 8,
+    "moe_intermediate_size": 8, "shared_expert_intermediate_size": 8,
+    "layer_types": ["linear_attention", "full_attention"],
+    "linear_num_key_heads": 2, "linear_num_value_heads": 4,
+    "linear_key_head_dim": 4, "linear_value_head_dim": 4, "linear_conv_kernel_dim": 4,
+    "partial_rotary_factor": 0.5,
+    "rope_parameters": {"rope_theta": 10000, "partial_rotary_factor": 0.5},
+    "rms_norm_eps": 1e-6, "hc_count": 4, "hc_lowrank": 8,
+    "num_experts": 4, "num_experts_per_tok": 2,
+    "ple_layer_ids": [2], "ple_embed_dim": 12, "ple_conv_kernel_size": 4,
+    "ngram_size": 4, "heads_per_ngram": 2,
+    "eos_token_id": 15, "hidden_act": "silu", "attention_bias": false,
+    "output_gate_type": "sigmoid", "tie_word_embeddings": false
+  }
+}"#;
+
+/// Integer tensors by name, and no weights.
+struct Ints(HashMap<String, Vec<i64>>);
+
+impl Stream for Ints {
+    fn stream(
+        &self,
+        _: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
+        _: &mut dyn FnMut(u32, Weight) -> Result<()>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn i64s(&self, name: &str) -> Result<Vec<i64>> {
+        Ok(self.0.get(name).ok_or(name)?.clone())
+    }
+}
+
+#[test]
+fn ple_sizes_from_config() {
+    let p = parse_config(QWEN4_EXP, [1, 16]).unwrap().ple.unwrap();
+    assert_eq!(
+        (p.layers.as_slice(), p.dim, p.dilation, p.heads),
+        (&[1][..], 12, 4, 6)
+    );
+    let dir = tessera_testkit::Scratch::new("qwen4-exp-ple");
+    std::fs::create_dir_all(dir.join("ple")).unwrap();
+    std::fs::write(dir.join("ple/exlr8-ple-L001.bin"), [0u8; 4]).unwrap();
+    let overrides = Overrides::default();
+    let ask = Ask::plain(&dir, [1, 16], &overrides, QWEN4_EXP);
+    let base = "model.language_model.layers.1.ple.ple_embedding";
+    let ints = |multipliers: usize| {
+        let mut by = HashMap::new();
+        by.insert(format!("{base}.layer_multipliers"), vec![3; multipliers]);
+        by.insert(format!("{base}.ngram_heads_offsets"), (0..6).collect());
+        by.insert(format!("{base}.ngram_heads_vocab_sizes"), vec![1; 6]);
+        Weights::Streamed(Box::new(Ints(by)))
+    };
+    let got = ple(&ask, &ints(4)).unwrap().unwrap();
+    assert_eq!(
+        (got.heads(), got.row_dim, got.tables[0].multipliers.len()),
+        (6, 2, 4)
+    );
+    assert!(ple(&ask, &ints(3)).is_err());
+}
+
+/// Writes a mixed NVFP4/MXFP8/BF16 `qwen4_exp` checkpoint with FP8 PLE.
+fn write_nvfp4_qwen4(dir: &std::path::Path) {
+    use tessera_engine::storage::Form;
+    use tessera_engine::{Bf16, E4M3, block};
+
+    let cfg = r#"{"model_type":"qwen4_exp","vocab_size":32,"hidden_size":32,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"moe_intermediate_size":16,"shared_expert_intermediate_size":16,"num_experts":2,"num_experts_per_tok":1,"hc_count":4,"hc_lowrank":8,"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":8,"linear_value_head_dim":8,"linear_conv_kernel_dim":4,"layer_types":["linear_attention","full_attention"],"partial_rotary_factor":0.5,"rope_theta":10000.0,"rms_norm_eps":1e-6,"ple_layer_ids":[2],"ple_embed_dim":32,"ple_conv_kernel_size":4,"ngram_size":3,"heads_per_ngram":8,"eos_token_id":15,"tie_word_embeddings":false}"#;
+    std::fs::write(dir.join("config.json"), cfg).unwrap();
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
+    let c = parse_config(cfg, [1, 8]).unwrap();
+    let g = tessera_engine::qwen4_exp::stepper::<tessera_engine::qwen4_exp::Moe>(&c);
+    let rules = rules_for(&c, false, "model.language_model", &Default::default());
+    let mut st = St::default();
+    let mut add = |k: String, dt: &str, sh: Vec<usize>, b: &[u8]| {
+        st.raw(&k, dt, &sh, b);
+    };
+    let split_nvfp4 = |vals: &[f32]| {
+        let p = block::NVFP4.pack(vals);
+        let (mut s, mut q) = (Vec::new(), Vec::new());
+        for blk in p[4..].as_chunks::<9>().0 {
+            s.push(blk[0]);
+            q.extend_from_slice(&blk[1..]);
+        }
+        (q, s, p[..4].to_vec())
+    };
+    let (mut qkv_buf, mut qkv_rows) = (Vec::new(), 0usize);
+    let (mut conv_buf, mut conv_rows) = (Vec::new(), 0usize);
+    for (idx, w) in g.weights.iter().enumerate() {
+        let path = PathSeg::dotted(&w.path);
+        let stem = rules.iter().find(|(p, _)| *p == path).unwrap().1.clone();
+        let sh = shape_of(&g, &w.ty.shape);
+        let len: usize = sh.iter().product();
+        let vals: Vec<f32> = (0..len)
+            .map(|i| (((i + idx) % 15) as f32 - 7.0) * 0.02)
+            .collect();
+        if stem.contains("layers.0.mlp.experts.{}.") {
+            // Stacked 3D bare experts (fused gate_up_proj + bare down_proj).
+            if stem.ends_with(".up_proj") {
+                continue;
+            }
+            let is_gate = stem.ends_with(".gate_proj");
+            let rows = if is_gate { sh[1] * 2 } else { sh[1] };
+            let (mut all_q, mut all_s, mut all_h) = (Vec::new(), Vec::new(), Vec::new());
+            for e in 0..sh[0] {
+                let mut ev = vals[e * sh[1] * sh[2]..(e + 1) * sh[1] * sh[2]].to_vec();
+                if is_gate {
+                    ev.extend_from_slice(&vals[e * sh[1] * sh[2]..(e + 1) * sh[1] * sh[2]]);
+                }
+                let (q, s, h) = split_nvfp4(&ev);
+                all_q.extend(q);
+                all_s.extend(s);
+                all_h.extend(h);
+            }
+            let base = stem
+                .replace(".{}.gate_proj", ".gate_up_proj")
+                .replace(".{}.down_proj", ".down_proj");
+            add(base.clone(), "U8", vec![sh[0], rows, sh[2] / 2], &all_q);
+            add(
+                format!("{base}_scale"),
+                "F8_E4M3",
+                vec![sh[0], rows, sh[2] / 16],
+                &all_s,
+            );
+            add(format!("{base}_scale_2"), "F32", vec![sh[0]], &all_h);
+        } else if stem.contains(".mlp.experts.{}.") {
+            for e in 0..sh[0] {
+                let (q, s, h) = split_nvfp4(&vals[e * sh[1] * sh[2]..(e + 1) * sh[1] * sh[2]]);
+                let k = stem.replace("{}", &e.to_string());
+                add(format!("{k}.weight"), "U8", vec![sh[1], sh[2] / 2], &q);
+                add(
+                    format!("{k}.weight_scale"),
+                    "F8_E4M3",
+                    vec![sh[1], sh[2] / 16],
+                    &s,
+                );
+                add(format!("{k}.weight_scale_2"), "F32", vec![], &h);
+            }
+        } else if stem.contains(".self_attn.") && sh.len() == 2 && sh[1].is_multiple_of(32) {
+            let p = block::MXFP8.pack(&vals);
+            let (mut s, mut q) = (Vec::new(), Vec::new());
+            for blk in p.as_chunks::<33>().0 {
+                s.push(blk[0]);
+                q.extend_from_slice(&blk[1..]);
+            }
+            add(format!("{stem}.weight"), "F8_E4M3", sh.clone(), &q);
+            add(
+                format!("{stem}.weight_scale"),
+                "U8",
+                vec![sh[0], sh[1] / 32],
+                &s,
+            );
+        } else {
+            let b: Vec<u8> = vals
+                .iter()
+                .flat_map(|&v| Bf16::from(v).0.to_le_bytes())
+                .collect();
+            if stem.ends_with(".in_proj_q")
+                || stem.ends_with(".in_proj_k")
+                || stem.ends_with(".in_proj_v")
+            {
+                qkv_buf.extend_from_slice(&b);
+                qkv_rows += sh[0];
+                if stem.ends_with(".in_proj_v") {
+                    let base = &stem[..stem.len() - 1];
+                    add(
+                        format!("{base}qkv.weight"),
+                        "BF16",
+                        vec![qkv_rows, sh[1]],
+                        &qkv_buf,
+                    );
+                    qkv_buf.clear();
+                    qkv_rows = 0;
+                }
+            } else if stem.ends_with(".conv1d_q")
+                || stem.ends_with(".conv1d_k")
+                || stem.ends_with(".conv1d_v")
+            {
+                conv_buf.extend_from_slice(&b);
+                conv_rows += sh[0];
+                if stem.ends_with(".conv1d_v") {
+                    let base = &stem[..stem.len() - 2];
+                    add(
+                        format!("{base}.weight"),
+                        "BF16",
+                        vec![conv_rows, sh[1]],
+                        &conv_buf,
+                    );
+                    conv_buf.clear();
+                    conv_rows = 0;
+                }
+            } else {
+                add(format!("{stem}.weight"), "BF16", sh, &b);
+            }
+        }
+    }
+    let pb = "model.language_model.layers.1.ple.ple_embedding";
+    let ple_bytes: Vec<u8> = (0..256)
+        .map(|i| E4M3::from((i % 9) as f32 * 0.1).0)
+        .collect();
+    add(
+        format!("{pb}.ngram_embedding.weight"),
+        "F8_E4M3",
+        vec![128, 2],
+        &ple_bytes,
+    );
+    add(
+        format!("{pb}.ngram_embedding.weight_scale"),
+        "BF16",
+        vec![1],
+        &Bf16::from(0.25).0.to_le_bytes(),
+    );
+    let i64b = |xs: &[i64]| xs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+    add(
+        format!("{pb}.layer_multipliers"),
+        "I64",
+        vec![3],
+        &i64b(&[100003, 200003, 300007]),
+    );
+    let offs: Vec<i64> = (0..16).map(|h| h * 8).collect();
+    add(
+        format!("{pb}.ngram_heads_offsets"),
+        "I64",
+        vec![16],
+        &i64b(&offs),
+    );
+    add(
+        format!("{pb}.ngram_heads_vocab_sizes"),
+        "I64",
+        vec![16],
+        &i64b(&[8; 16]),
+    );
+    st.write(&dir.join("model.safetensors"));
+}
+
+#[test]
+fn nvfp4_qwen4_loads() {
+    use tessera_engine::{Engine, Pick, PleStore, Recipe, Row, Settings};
+
+    let dir = tessera_testkit::Scratch::new("qwen4-nvfp4");
+    write_nvfp4_qwen4(&dir);
+    let b = tessera_bundle_core::load(&dir, 1, 8).unwrap();
+    let pins = b.pins.clone().unwrap();
+    let pin = |n: &str| pin_form(&b.graph, &pins, n).unwrap();
+    assert_eq!(
+        (
+            pin("layers.0.moe.gate"),
+            pin("layers.1.moe.gate"),
+            pin("layers.1.attn.q")
+        ),
+        ("nvfp4", "nvfp4", "mxfp8")
+    );
+    let ple_cfg = b.ple.unwrap();
+    assert_eq!(
+        ple_cfg.tables[0].format,
+        tessera_engine::PleRowFormat::Fp8(0.25)
+    );
+    let recipe = Recipe {
+        pins,
+        ..Recipe::default()
+    };
+    let settings = Settings {
+        backend: Pick::Cpu,
+        ..Settings::default()
+    };
+    let mut eng = Engine::open(b.graph, 8, &recipe, &settings).unwrap();
+    eng.set_ple(PleStore::open(ple_cfg).unwrap());
+    b.weights.each(|at, w| eng.load_weight(at, w)).unwrap();
+    let tok = Row {
+        slot: 0,
+        token: 1,
+        position: 0,
+    };
+    assert!(eng.step(&[tok]).unwrap()[0] < 32);
+}
+
+#[test]
+fn nvfp4_qwen4_tp2() {
+    use tessera_engine::{DimName, Weight, WeightShare};
+
+    let dir = tessera_testkit::Scratch::new("qwen4-tp2");
+    write_nvfp4_qwen4(&dir);
+
+    let overrides = tessera_bundle_core::Overrides::default();
+    let spec = tessera_bundle_core::parts::Spec {
+        overrides: &overrides,
+        user: &[],
+        manifest: None,
+        module: None,
+        size: &|d| match d {
+            DimName::Seqs => Some(1),
+            DimName::Context => Some(8),
+            _ => None,
+        },
+    };
+    let part = tessera_bundle_core::parts::open_with(&dir, "model", &spec).unwrap();
+    let (full, pins) = part.weights(&part.graph).unwrap();
+    let g = &part.graph;
+
+    let names = [
+        "layers.0.linear.q",
+        "layers.0.linear.k",
+        "layers.0.linear.v",
+        "layers.0.linear.conv_q",
+        "layers.0.linear.conv_k",
+        "layers.0.linear.conv_v",
+    ];
+    let split_ids: Vec<(usize, usize)> = names
+        .iter()
+        .map(|name| {
+            let at = g
+                .weights
+                .iter()
+                .position(|w| PathSeg::dotted(&w.path) == *name)
+                .unwrap();
+            let whole = g.weights[at].ty.shape.0[0]
+                .value(&g.dims, &|_| None)
+                .unwrap() as usize;
+            (at, whole)
+        })
+        .collect();
+    let rank_weights = |rank: usize| {
+        let shares = |at: u32| {
+            let (_, whole) = split_ids.iter().find(|&&(id, _)| id == at as usize)?;
+            let half = whole / 2;
+            let (first, count) = if rank == 0 {
+                (0, half)
+            } else {
+                (half, whole - half)
+            };
+            Some(WeightShare::axis(0, first, count))
+        };
+        part.weights_shared(g, &shares).unwrap().0
+    };
+    let (r0, r1) = (rank_weights(0), rank_weights(1));
+    fn bytes(w: &Weight) -> &[u8] {
+        match w {
+            Weight::Packed(_, b) => b.as_slice(),
+            _ => panic!("expected packed weight"),
+        }
+    }
+    for (name, (at, _)) in names.iter().zip(&split_ids) {
+        assert_eq!(pins.form(&g.weights[*at].path).name(), "bf16");
+        let full_b = bytes(&full[*at]);
+        assert_eq!(
+            (bytes(&r0[*at]).len(), bytes(&r1[*at]).len()),
+            (full_b.len() / 2, full_b.len() / 2)
+        );
+        let joined: Vec<u8> = bytes(&r0[*at])
+            .iter()
+            .chain(bytes(&r1[*at]))
+            .copied()
+            .collect();
+        assert_eq!(joined, full_b, "rank halves differ for {name}");
+    }
+}
+
+const QWEN4_DENSE: &str = r#"{"architectures":["Qwen4ForCausalLM"],"model_type":"qwen4","vocab_size":64,"hidden_size":32,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"intermediate_size":64,"layer_types":["linear_attention","indexed_attention"],"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":8,"linear_value_head_dim":8,"linear_conv_kernel_dim":4,"rope_parameters":{"rope_theta":10000,"partial_rotary_factor":0.5},"rms_norm_eps":1e-6,"hc_count":4,"hc_lowrank":8,"indexer_n_heads":2,"indexer_kv_heads":1,"indexer_head_dim":16,"indexer_budget":4,"indexer_compress_ratio":2,"hidden_act":"silu","attention_bias":false,"output_gate_type":null,"tie_word_embeddings":false}"#;
+
+#[test]
+fn qwen4_dense_rules() {
+    assert_eq!(spot(QWEN4_DENSE).unwrap().name, "qwen4_exp");
+    let c = parse_config(QWEN4_DENSE, [1, 16]).unwrap();
+    assert!(c.is_dense() && c.ple.is_none());
+    let qsa = c.qsa.unwrap();
+    assert_eq!(
+        (qsa.heads, qsa.head_dim, qsa.budget, qsa.compress),
+        (2, 16, 4, 2)
+    );
+    let g = qwen4_program::<DenseMlp>(&c);
+    for lm in ["model", "model.language_model"] {
+        let rules = rules_for(&c, false, lm, &Default::default());
+        let bare = |stem: &str| stem.ends_with("dt_bias") || stem.ends_with("A_log");
+        let slices = rule_slices(&g, &rules, Stored::F32, bare);
+        assert_eq!(prefix_of(&slices), lm);
+        assert_eq!(
+            resolve(&g, &slices, &[&rules]).unwrap().len(),
+            g.weights.len()
+        );
+        assert!(
+            slices
+                .iter()
+                .any(|s| s.name == format!("{lm}.layers.0.mlp.gate_proj.weight"))
+        );
+        assert!(
+            slices
+                .iter()
+                .any(|s| s.name == format!("{lm}.layers.1.self_attn.indexer.index_qk_proj.weight"))
+        );
+    }
+}
+
+const QWEN4_MOE: &str = r#"{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","vocab_size":64,"hidden_size":32,"num_hidden_layers":3,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"moe_intermediate_size":16,"num_experts":2,"num_experts_per_tok":1,"norm_topk_prob":false,"layer_types":["linear_attention","indexed_attention","linear_attention"],"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":8,"linear_value_head_dim":8,"linear_conv_kernel_dim":4,"rope_parameters":{"rope_theta":10000,"partial_rotary_factor":0.5},"rms_norm_eps":1e-6,"ple_layer_ids":[3,1,3],"eos_token_id":15,"hidden_act":"silu","attention_bias":false,"tie_word_embeddings":false}}"#;
+
+#[test]
+fn qwen4_moe_ple() {
+    for probe in [
+        r#"{"model_type":"qwen4_moe"}"#,
+        r#"{"model_type":"qwen4_moe_text"}"#,
+        r#"{"architectures":["Qwen4MoeForCausalLM"]}"#,
+        r#"{"architectures":["Qwen4MoeForConditionalGeneration"]}"#,
+    ] {
+        assert_eq!(spot(probe).unwrap().name, "qwen4_exp");
+    }
+    let c = parse_config(QWEN4_MOE, [1, 16]).unwrap();
+    let q = c.qsa.unwrap();
+    assert!(!c.is_dense() && !c.norm_topk_prob && c.hc_rank == 320);
+    assert_eq!(
+        (q.heads, q.head_dim, q.budget, q.compress),
+        (4, 256, 2048, 4)
+    );
+    let dense_qsa = parse_config(
+        &QWEN4_DENSE.replace(r#""indexer_n_heads":2,"indexer_kv_heads":1,"indexer_head_dim":16,"indexer_budget":4,"indexer_compress_ratio":2,"#, ""),
+        [1, 16],
+    ).unwrap().qsa.unwrap();
+    assert_eq!(
+        (
+            dense_qsa.heads,
+            dense_qsa.head_dim,
+            dense_qsa.budget,
+            dense_qsa.compress
+        ),
+        (16, 256, 2048, 4)
+    );
+    assert!(parse_config(QWEN4_EXP, [1, 16]).unwrap().qsa.is_none());
+
+    let p = c.ple.as_ref().unwrap();
+    assert_eq!(
+        (
+            p.layers.as_slice(),
+            p.window,
+            p.dilation,
+            p.heads,
+            p.ngram_vocab_size_base,
+            p.seed
+        ),
+        (&[0, 2][..], 4, 3, 16, 20_000_000, 1234)
+    );
+    assert!(parse_config(&QWEN4_MOE.replace("[3,1,3]", "[0]"), [1, 16]).is_err());
+    assert!(parse_config(&QWEN4_MOE.replace("[3,1,3]", "[4]"), [1, 16]).is_err());
+
+    let rules = rules_for(&c, false, "model.language_model", &Default::default());
+    for layer in [0, 2] {
+        assert!(
+            rules
+                .iter()
+                .any(|(f, _)| f == &format!("layers.{layer}.ple.conv"))
+        );
+    }
+    assert!(!rules.iter().any(|(f, _)| f.starts_with("layers.1.ple")));
+    assert!(!qwen4_program::<Moe>(&c).weights.is_empty());
+
+    let dir = tessera_testkit::Scratch::new("qwen4-moe-ple");
+    std::fs::create_dir_all(dir.join("ple")).unwrap();
+    for layer in [0, 2] {
+        std::fs::write(dir.join(format!("ple/exlr8-ple-L{layer:03}.bin")), [0u8; 4]).unwrap();
+    }
+    let overrides = Overrides::default();
+    let ask = Ask::plain(&dir, [1, 16], &overrides, QWEN4_MOE);
+    let empty = Weights::Streamed(Box::new(Ints(HashMap::new())));
+    let got = ple(&ask, &empty).unwrap().unwrap();
+    assert!(got.stop_at_eos && got.tables.len() == 2 && got.row_dim == 2 && got.heads() == 32);
+    assert_ne!(got.tables[0].multipliers, got.tables[1].multipliers);
+    for t in &got.tables {
+        assert!(t.multipliers.len() == 3 && t.multipliers.iter().all(|&m| m > 0 && m % 2 == 1));
+        assert_eq!(t.offsets[0], 0);
+        for w in 0..t.vocab_sizes.len() - 1 {
+            assert_eq!(t.offsets[w + 1], t.offsets[w] + t.vocab_sizes[w]);
+        }
+    }
+    assert_eq!(got.tables[0].vocab_sizes[0], 20_000_003);
+    assert!(got.tables[1].vocab_sizes[0] > *got.tables[0].vocab_sizes.last().unwrap());
+}

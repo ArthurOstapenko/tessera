@@ -1,0 +1,163 @@
+use super::mla::{config, host_embed, rules, validate_vision_slices, vision_rules};
+use tessera_bundle_core::names::resolve;
+use tessera_bundle_core::testing::{St, shape_of, slice};
+use tessera_checkpoint::{Slice, Stored};
+use tessera_engine::glm53_vision::{Config as VisionConfig, vision_program};
+use tessera_engine::mla::{Config as MlaConfig, RotatedMoe, program};
+use tessera_engine::{Linear, PathSeg, PleStore};
+
+fn released_slices(out_hidden: usize) -> Vec<Slice> {
+    let s = |name: String, shape: Vec<usize>| slice(name, shape, Stored::F32);
+    let top: [(&str, Vec<usize>); 12] = [
+        ("patch_embed.proj.weight", vec![1024, 3, 2, 14, 14]),
+        ("patch_embed.proj.bias", vec![1024]),
+        ("post_layernorm.weight", vec![1024]),
+        ("downsample.weight", vec![4096, 1024, 2, 2]),
+        ("downsample.bias", vec![4096]),
+        ("merger.proj.weight", vec![4096, 4096]),
+        ("merger.post_projection_norm.weight", vec![4096]),
+        ("merger.post_projection_norm.bias", vec![4096]),
+        ("merger.gate_proj.weight", vec![10_240, 4096]),
+        ("merger.up_proj.weight", vec![10_240, 4096]),
+        ("merger.down_proj.weight", vec![out_hidden, 10_240]),
+        ("row_break_embed", vec![1, out_hidden]),
+    ];
+    let mut out: Vec<Slice> = top
+        .into_iter()
+        .map(|(k, sh)| s(format!("model.visual.{k}"), sh))
+        .collect();
+    for l in 0..24 {
+        for (name, shape) in [
+            ("norm1.weight", vec![1024]),
+            ("attn.qkv.weight", vec![3072, 1024]),
+            ("attn.qkv.bias", vec![3072]),
+            ("attn.q_norm.weight", vec![64]),
+            ("attn.k_norm.weight", vec![64]),
+            ("attn.proj.weight", vec![1024, 1024]),
+            ("attn.proj.bias", vec![1024]),
+            ("norm2.weight", vec![1024]),
+            ("mlp.gate_proj.weight", vec![4096, 1024]),
+            ("mlp.gate_proj.bias", vec![4096]),
+            ("mlp.up_proj.weight", vec![4096, 1024]),
+            ("mlp.up_proj.bias", vec![4096]),
+            ("mlp.down_proj.weight", vec![1024, 4096]),
+            ("mlp.down_proj.bias", vec![1024]),
+        ] {
+            out.push(s(format!("model.visual.blocks.{l}.{name}"), shape));
+        }
+    }
+    out
+}
+
+#[test]
+fn glm53_vision_rules_resolve() {
+    let slices = released_slices(6144);
+    assert_eq!(slices.len(), 348);
+    validate_vision_slices(&slices).unwrap();
+    assert!(validate_vision_slices(&released_slices(4096)).is_err());
+    assert!(validate_vision_slices(&slices[..347]).is_err());
+
+    let cfg = VisionConfig::glm53(64);
+    let claims = resolve(
+        &vision_program::<Linear>(&cfg),
+        &slices,
+        &[&vision_rules(cfg.depth)],
+    )
+    .unwrap();
+    assert_eq!(claims.len(), 347);
+    assert!(
+        !claims
+            .iter()
+            .any(|c| c.name == "model.visual.row_break_embed")
+    );
+}
+
+#[test]
+fn mla_host_embed_table() {
+    let mut cfg = MlaConfig::deepseek_small();
+    (cfg.stack.vocab, cfg.stack.hidden) = (4, 8);
+    let dir = tessera_testkit::Scratch::new("mla-emb");
+    St::default()
+        .f32(
+            "model.language_model.embed_tokens.weight",
+            &[4, 8],
+            &[1.0; 32],
+        )
+        .f32("model.embed_tokens.weight", &[4, 8], &[2.0; 32])
+        .write(&dir.join("model.safetensors"));
+    let ple = host_embed(&dir, None, &[], &cfg).unwrap().unwrap();
+    assert_eq!(
+        PleStore::open(ple)
+            .unwrap()
+            .fill_tokens(&[0], 1)
+            .unwrap()
+            .floats()
+            .unwrap(),
+        &[2.0f32; 8]
+    );
+    cfg.stack.vocab = 5;
+    assert!(host_embed(&dir, None, &[], &cfg).unwrap().is_none());
+}
+
+/// Two layers, one routed with two experts, both indexing.
+const CONFIG: &str = r#"{
+  "vocab_size": 64, "hidden_size": 128, "num_hidden_layers": 2,
+  "num_attention_heads": 2, "q_lora_rank": 32, "kv_lora_rank": 32,
+  "qk_nope_head_dim": 16, "qk_rope_head_dim": 16, "v_head_dim": 32,
+  "intermediate_size": 128, "moe_intermediate_size": 128,
+  "n_routed_experts": 2, "num_experts_per_tok": 2, "first_k_dense_replace": 1,
+  "routed_scaling_factor": 2.5, "rope_parameters": {"rope_theta": 8000000},
+  "rms_norm_eps": 1e-5, "index_n_heads": 2, "index_head_dim": 32,
+  "index_topk": 4, "index_topk_freq": 1
+}"#;
+
+/// Every weight finds the slice an exlr8 release names.
+#[test]
+fn rotated_names_resolve() {
+    let c = config(CONFIG, 1, 8).unwrap();
+    assert!(c.index.unwrap().rope_interleave);
+    let split = CONFIG.replace(
+        r#""index_topk_freq": 1"#,
+        r#""index_topk_freq": 1, "indexer_rope_interleave": false"#,
+    );
+    assert!(!config(&split, 1, 8).unwrap().index.unwrap().rope_interleave);
+    let g = program::<RotatedMoe>(&c);
+    let rules = rules(&c, true);
+    let mut slices = Vec::new();
+    for w in &g.weights {
+        let seg = |s: &PathSeg| match s {
+            PathSeg::Field(f) => f.clone(),
+            PathSeg::Index(i) => i.to_string(),
+        };
+        let mut path: Vec<String> = w.path.iter().map(seg).collect();
+        let part = path
+            .last()
+            .filter(|p| ["w", "suh", "svh"].contains(&p.as_str()))
+            .cloned();
+        if part.is_some() {
+            path.pop();
+        }
+        let (_, stem) = rules.iter().find(|(p, _)| *p == path.join(".")).unwrap();
+        let bare = ["bias", ".su", ".sv", "signs_in", "signs_out"];
+        let name = match part.as_deref() {
+            Some("w") => format!("{stem}.codes"),
+            Some(end) => format!("{stem}.{end}"),
+            None if bare.iter().any(|b| stem.ends_with(b)) => stem.clone(),
+            None => format!("{stem}.weight"),
+        };
+        slices.push(slice(name, shape_of(&g, &w.ty.shape), Stored::F32));
+    }
+    let claims = resolve(&g, &slices, &[&rules]).unwrap();
+    assert_eq!(claims.len(), g.weights.len());
+    let at = "model.layers.1.mlp.";
+    assert!(
+        slices
+            .iter()
+            .any(|s| s.name == format!("{at}experts.down.su"))
+    );
+    assert!(
+        slices
+            .iter()
+            .any(|s| s.name == format!("{at}shared_experts.up_proj.weight"))
+    );
+}

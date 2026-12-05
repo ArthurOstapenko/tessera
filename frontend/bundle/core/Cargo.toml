@@ -1,0 +1,25 @@
+[package]
+name = "tessera-bundle-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Bundle, weights and registries that model families share"
+
+[features]
+default = []
+# Helpers for the tests of the bundle crates.
+testing = []
+
+[dependencies]
+tessera-engine = { workspace = true }
+tessera-checkpoint = { workspace = true }
+tessera-overlay = { workspace = true }
+tessera-tokenize = { workspace = true }
+tessera-chat = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+scattered-collect = "0.22"
+
+[dev-dependencies]
+tessera-testkit = { workspace = true }

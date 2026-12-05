@@ -12,6 +12,11 @@ members = [
     "engine/speculate",
     "examples/recipes/*/model",
     "frontend/*",
+    "frontend/bundle/bundle",
+    "frontend/bundle/core",
+    "frontend/bundle/dense",
+    "frontend/bundle/draft",
+    "frontend/bundle/moe",
     "tools/calibrate",
     "tools/hessians",
     "tools/inspect",
@@ -21,6 +26,8 @@ members = [
     "tools/ranks",
     "tools/references",
 ]
+# This directory holds crates and is not one.
+exclude = ["frontend/bundle"]
 
 [workspace.package]
 edition = "2024"
@@ -43,7 +50,11 @@ tessera-frontend-comm = { path = "frontend/comm" }
 tessera-frontend-settings = { path = "frontend/settings" }
 tessera-dl = { path = "engine/gpu/dl" }
 tessera-gpukit = { path = "engine/gpu/gpukit" }
-tessera-bundle = { path = "frontend/bundle" }
+tessera-bundle = { path = "frontend/bundle/bundle" }
+tessera-bundle-core = { path = "frontend/bundle/core" }
+tessera-bundle-dense = { path = "frontend/bundle/dense" }
+tessera-bundle-draft = { path = "frontend/bundle/draft" }
+tessera-bundle-moe = { path = "frontend/bundle/moe" }
 tessera-grammar = { path = "frontend/grammar" }
 tessera-http = { path = "frontend/http" }
 tessera-graph = { path = "engine/ir/graph" }

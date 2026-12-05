@@ -1,0 +1,16 @@
+//! Model families, each registered with `arch!`.
+
+pub mod encoder;
+pub mod flux2;
+pub mod nemotron_parse;
+pub(crate) mod qwen3_vl;
+pub mod tagger;
+pub mod vae;
+
+pub mod mla {
+    pub use tessera_bundle_moe::family::mla::{config, release, rules};
+}
+
+pub mod qwen35 {
+    pub use tessera_bundle_dense::family::qwen35::{config, open};
+}
