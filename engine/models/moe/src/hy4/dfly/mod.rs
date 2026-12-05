@@ -56,12 +56,7 @@ impl DflyConfig {
     /// Parses DFly2 fields from a Hy4 `config.json`.
     pub fn read(k: &mut Keys, target: &TargetConfig, draft_k: u64) -> Option<Self> {
         let top = At::top();
-        let layers: u64 = k.read_or(&top, "dfly_num_hidden_layers", 0);
-        let target_kv_layers: Vec<u64> =
-            k.read_or(&top, "dfly_target_kv_layers", vec![25u64, 29, 33, 37, 41]);
-        if layers == 0 || target_kv_layers.len() != layers as usize {
-            return None;
-        }
+        let (layers, target_kv_layers) = Self::layers(k)?;
         let mask_token: u32 = k.read_or(&top, "dfly_mask_token_id", 120_009u64) as u32;
         let local: Option<u64> = k.read_or(&top, "dfly_context_local_window", None);
         let window = local
@@ -91,6 +86,16 @@ impl DflyConfig {
             kfly_hid_ffn: 0,
             kfly_kv_ffn: 0,
         })
+    }
+
+    /// The drafter layer count and target KV layers, if any.
+    pub fn layers(k: &mut Keys) -> Option<(u64, Vec<u64>)> {
+        let top = At::top();
+        let layers: u64 = k.read_or(&top, "dfly_num_hidden_layers", 0);
+        let target_kv_layers: Vec<u64> =
+            k.read_or(&top, "dfly_target_kv_layers", vec![25u64, 29, 33, 37, 41]);
+        (layers > 0 && target_kv_layers.len() == layers as usize)
+            .then_some((layers, target_kv_layers))
     }
 
     /// Small test configuration for interpreter and TP sharding parity.

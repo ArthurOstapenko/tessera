@@ -390,7 +390,9 @@ fn mtp_depth(load: &Load) -> usize {
 
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (o, depth) = (load.options, mtp_depth(load));
-    if tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, o.manifest()) {
+    if tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, o.manifest())
+        .map_err(|e| e.to_string())?
+    {
         if mtp_auto(load) {
             return Err("--mtp auto needs a native MTP layer. Give a depth for DFly.".into());
         }

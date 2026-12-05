@@ -193,3 +193,20 @@ fn check_qwen4_mtp() {
     let ds = mock_slices(&dg, &dr, Stored::BF16);
     assert_eq!(resolve(&dg, &ds, &[&dr]).unwrap().len(), dg.weights.len());
 }
+
+#[test]
+fn dfly_needs_kv_layers() {
+    let dir = tessera_testkit::Scratch::new("dfly-detect");
+    St::default()
+        .zeros("model.dfly_layers.final_norm.weight", "F32", &[4])
+        .write(&dir.join("exlr8-dfly.safetensors"));
+    let ov = crate::Overrides::default();
+    let detect = |json: &str| {
+        std::fs::write(dir.join("config.json"), json).unwrap();
+        crate::hy4_dfly::is_dfly(&dir, &ov, None).unwrap()
+    };
+    assert!(!detect(r#"{"dfly_num_hidden_layers": 3}"#));
+    assert!(detect(
+        r#"{"dfly_num_hidden_layers": 1, "dfly_target_kv_layers": [7]}"#
+    ));
+}

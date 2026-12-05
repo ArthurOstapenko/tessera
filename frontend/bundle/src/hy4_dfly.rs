@@ -50,14 +50,10 @@ fn dfly_offer(dir: &Path, manifest: Option<&str>) -> Option<Box<dyn Offer>> {
 }
 
 /// Whether `dir` holds a Hy4-flash DFly2 drafter.
-pub fn is_dfly(dir: &Path, overrides: &Overrides, manifest: Option<&str>) -> bool {
-    let Ok(json) = overrides.merged("config.json", &dir.join("config.json")) else {
-        return false;
-    };
-    serde_json::from_str::<serde_json::Value>(&json)
-        .ok()
-        .is_some_and(|v| v["dfly_num_hidden_layers"].as_u64().unwrap_or(0) > 0)
-        && dfly_offer(dir, manifest).is_some()
+pub fn is_dfly(dir: &Path, overrides: &Overrides, manifest: Option<&str>) -> Result<bool> {
+    let json = overrides.merged("config.json", &dir.join("config.json"))?;
+    let layers = parse_keys(&json, DflyConfig::layers)?;
+    Ok(layers.is_some() && dfly_offer(dir, manifest).is_some())
 }
 
 /// Weight-name rules mapping `hy4::dfly::stepper` to `model.dfly_layers.*`.
