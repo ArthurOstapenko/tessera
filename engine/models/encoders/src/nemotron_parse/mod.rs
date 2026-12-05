@@ -40,6 +40,8 @@ pub struct VisionConfig {
     pub merge_w: u64,
     pub eps: f32,
     pub max_merged: u64,
+    /// The prompt token each image patch replaces.
+    pub image_token: u32,
 }
 
 impl VisionConfig {
@@ -53,6 +55,7 @@ impl VisionConfig {
             patch_size: k.or(&["encoder.patch_size"], 16),
             cls_tokens: k.or(&["encoder.args.register_multiple"], 10),
             summary_tokens: (sum_dim / hidden.max(1)).max(1),
+            image_token: k.read_or(&At::top(), "image_token_index", 1),
             ..Config::nemotron_parse_vision(max_merged)
         }
     }
@@ -150,6 +153,7 @@ impl Config {
             merge_w: s[7],
             eps: 1e-6,
             max_merged,
+            image_token: 1,
         }
     }
 

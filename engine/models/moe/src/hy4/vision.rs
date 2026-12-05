@@ -21,6 +21,8 @@ const OUT_HIDDEN: DimName = DimName::named("OutHidden");
 #[derive(Clone, Debug, PartialEq)]
 pub struct VisionConfig {
     pub depth: u64,
+    /// The prompt token each image patch replaces.
+    pub image_token: u32,
     pub hidden: u64,
     pub intermediate: u64,
     pub heads: u64,
@@ -41,6 +43,7 @@ impl VisionConfig {
         if depth == 0 {
             return None;
         }
+        let image_token: u32 = k.read(&top, "image_token_id");
         let hidden: u64 = k.read_or(&top, "vision_config.hidden_size", 1152);
         let intermediate: u64 = k.read_or(&top, "vision_config.intermediate_size", 4304);
         let heads: u64 = k.read_or(&top, "vision_config.num_attention_heads", 16);
@@ -53,6 +56,7 @@ impl VisionConfig {
         let eps: f32 = k.read_or(&top, "vision_config.rms_norm_eps", 1e-5);
         Some(Self {
             depth,
+            image_token,
             hidden,
             intermediate,
             heads,
@@ -70,6 +74,7 @@ impl VisionConfig {
     pub fn small() -> Self {
         Self {
             depth: 2,
+            image_token: 63,
             hidden: 64,
             intermediate: 128,
             heads: 4,

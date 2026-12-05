@@ -39,6 +39,8 @@ pub struct VisionConfig {
     pub eps: f32,
     pub rope_theta: f32,
     pub max_merged: u64,
+    /// The prompt token each image patch replaces.
+    pub image_token: u32,
 }
 
 impl VisionConfig {
@@ -68,6 +70,7 @@ impl VisionConfig {
             eps: 1e-6,
             rope_theta: 10_000.0,
             max_merged,
+            image_token: k.read(&At::top(), "image_token_id"),
         })
     }
 
@@ -231,6 +234,7 @@ impl Config {
                 eps: 1e-6,
                 rope_theta: 10_000.0,
                 max_merged,
+                image_token: 151_655,
             },
             text: TextConfig {
                 vocab: 151_936,
@@ -287,6 +291,7 @@ impl Config {
                 eps: 1e-6,
                 rope_theta: 10_000.0,
                 max_merged: 16,
+                image_token: 63,
             },
             text: TextConfig {
                 vocab: 64,

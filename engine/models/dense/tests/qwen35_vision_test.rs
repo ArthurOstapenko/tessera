@@ -147,6 +147,7 @@ fn qwen35_vision_config() {
         (27, 1152, 4304, 16, 5120, 48)
     );
     assert!(vcfg.deepstack_indexes.is_empty());
+    assert_eq!(vcfg.image_token, 248_056);
 
     let mut tiny = tessera_models_encoders::qwen3_vl::Config::small().vision;
     tiny.deepstack_indexes.clear();

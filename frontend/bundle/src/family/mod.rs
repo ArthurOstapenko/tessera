@@ -103,7 +103,6 @@ pub(crate) struct Tower<'a> {
     pub sidecars: &'a [&'a str],
     pub sentinel: &'a str,
     pub pixels: (usize, usize),
-    pub image_token: u32,
 }
 
 /// Describes a vision tower with `factor`-pixel merged blocks, if present.
@@ -111,7 +110,7 @@ pub(crate) fn vision_desc(
     ask: &crate::arch::Ask,
     t: &Tower,
     factor: usize,
-    pos_grid: usize,
+    [pos_grid, image_token]: [usize; 2],
 ) -> Result<Option<crate::DecoderVision>, Box<dyn Error + Send + Sync>> {
     let (min_pixels, max_pixels) = qwen3_vl::pixel_bounds(ask.dir, t.pixels);
     let found = vision_offer(ask.dir, ask.manifest, ask.overrides, t.sidecars, t.sentinel)?;
@@ -127,12 +126,11 @@ pub(crate) fn vision_desc(
         pos_grid,
         min_pixels,
         max_pixels,
-        image_token: qwen3_vl::image_token_id_from(ask.json, t.image_token),
+        image_token: image_token as u32,
         max_merged: (max_pixels / (factor * factor).max(1)).max(1),
     }))
 }
 
-const DEFAULT_IMAGE_TOKEN: u32 = 248_056;
 const DEFAULT_MIN_PIXELS: usize = 65_536;
 const DEFAULT_MAX_PIXELS: usize = 16_777_216;
 pub(crate) const VISION_PATCH: &str = "model.visual.patch_embed.proj.weight";
@@ -153,10 +151,10 @@ pub(crate) fn vision(
         sidecars: &VISION_SIDECARS,
         sentinel: VISION_PATCH,
         pixels: (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS),
-        image_token: DEFAULT_IMAGE_TOKEN,
     };
     let factor = (vcfg.patch_size * vcfg.merge_size) as usize;
-    vision_desc(ask, &tower, factor, vcfg.pos_grid() as usize)
+    let at = [vcfg.pos_grid() as usize, vcfg.image_token as usize];
+    vision_desc(ask, &tower, factor, at)
 }
 
 /// Whether `dir` has a Qwen3-VL vision config and weights.

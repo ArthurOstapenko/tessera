@@ -257,7 +257,7 @@ fn eight_b_lowers() {
 
 #[test]
 fn config_reads_hf() {
-    let json = r#"{"model_type":"qwen3_vl","text_config":{"vocab_size":151936,"hidden_size":4096,"intermediate_size":12288,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":1e-6,"hidden_act":"silu","attention_bias":false,"rope_theta":5000000.0,"rope_scaling":{"mrope_section":[24,20,20]}},"vision_config":{"depth":27,"hidden_size":1152,"intermediate_size":4304,"num_heads":16,"out_hidden_size":4096,"patch_size":16,"temporal_patch_size":2,"in_channels":3,"spatial_merge_size":2,"num_position_embeddings":2304,"hidden_act":"gelu_pytorch_tanh","deepstack_visual_indexes":[8,16,24]}}"#;
+    let json = r#"{"model_type":"qwen3_vl","image_token_id":151655,"text_config":{"vocab_size":151936,"hidden_size":4096,"intermediate_size":12288,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":1e-6,"hidden_act":"silu","attention_bias":false,"rope_theta":5000000.0,"rope_scaling":{"mrope_section":[24,20,20]}},"vision_config":{"depth":27,"hidden_size":1152,"intermediate_size":4304,"num_heads":16,"out_hidden_size":4096,"patch_size":16,"temporal_patch_size":2,"in_channels":3,"spatial_merge_size":2,"num_position_embeddings":2304,"hidden_act":"gelu_pytorch_tanh","deepstack_visual_indexes":[8,16,24]}}"#;
     let offered = [Offered::parse("config.json", json).unwrap()];
     let mut keys = Keys::new(&offered);
     let got = Config::read(&mut keys, 8, 2048, 256);

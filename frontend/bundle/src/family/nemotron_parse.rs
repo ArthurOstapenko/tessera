@@ -49,7 +49,6 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
         return Ok(None);
     };
     let [h, w] = DecoderVision::parse_image_hw(ask.json);
-    let root: serde_json::Value = serde_json::from_str(ask.json)?;
     Ok(Some(DecoderVision {
         kind: "nemotron_parse",
         dir: ask.dir.to_path_buf(),
@@ -59,7 +58,7 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
         pos_grid: 128,
         min_pixels: 0,
         max_pixels: h * w,
-        image_token: root["image_token_index"].as_u64().unwrap_or(1) as u32,
+        image_token: parse_keys(ask.json, |k| VisionConfig::read(k, 1))?.image_token,
         max_merged: h.div_ceil(16) * w.div_ceil(64),
     }))
 }

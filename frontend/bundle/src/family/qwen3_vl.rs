@@ -12,7 +12,6 @@ use tessera_tokenize::hf::Hf;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-const DEFAULT_IMAGE_TOKEN: u32 = 151_655;
 const DEFAULT_MIN_PIXELS: usize = 4_096;
 const DEFAULT_MAX_PIXELS: usize = 1_310_720;
 const MAX_MERGED: u64 = 4_096;
@@ -52,22 +51,6 @@ pub(crate) fn pixel_bounds(dir: &Path, defaults: (usize, usize)) -> (usize, usiz
     (min_px, max_px)
 }
 
-/// Reads `image_token_id` from `config.json`, falling back to `default`.
-pub(crate) fn image_token_id_from(json: &str, default: u32) -> u32 {
-    serde_json::from_str::<serde_json::Value>(json)
-        .ok()
-        .and_then(|v| v["image_token_id"].as_u64())
-        .map_or(default, |n| n as u32)
-}
-
-/// Reads `image_token_id` from `dir/config.json`, falling back to default.
-fn image_token_id(dir: &Path, overrides: &Overrides) -> u32 {
-    let Ok(text) = overrides.merged("config.json", &dir.join("config.json")) else {
-        return DEFAULT_IMAGE_TOKEN;
-    };
-    image_token_id_from(&text, DEFAULT_IMAGE_TOKEN)
-}
-
 /// Loads the Qwen3-VL text backbone and vision tower from `dir`.
 fn encoder(
     dir: &Path,
@@ -78,7 +61,6 @@ fn encoder(
     let max_rows = max_tokens.max(16_384);
     let cfg = overrides.config(dir, |k| Config::read(k, seqs, max_rows, MAX_MERGED))?;
     let (min_pixels, max_pixels) = pixel_bounds(dir, (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS));
-    let image_token = image_token_id(dir, overrides);
     let text_graph = text_program::<Linear>(&cfg.text);
     let vis_graph = vision_program::<Linear>(&cfg.vision);
     let rules = repo("qwen3_vl").unwrap_or_default();
@@ -125,7 +107,7 @@ fn encoder(
             pos_grid: cfg.vision.pos_grid() as usize,
             min_pixels,
             max_pixels,
-            image_token,
+            image_token: cfg.vision.image_token,
             deepstack: cfg.vision.deepstack_indexes.len(),
             max_merged: MAX_MERGED as usize,
         }),

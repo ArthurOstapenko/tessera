@@ -43,7 +43,6 @@ const TOWER: Tower = Tower {
     ],
     sentinel: "model.visual.backbone.embeddings.patch_embedding.weight",
     pixels: (1_600, 4_096 * 1_600),
-    image_token: 200_054,
 };
 
 /// Describes the Inkling-2 vision tower when `model.visual` is present.
@@ -52,7 +51,12 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
         return Ok(None);
     };
     let factor = (v.patch_size * v.merge_size) as usize;
-    vision_desc(ask, &TOWER, factor, v.pos_grid as usize)
+    vision_desc(
+        ask,
+        &TOWER,
+        factor,
+        [v.pos_grid as usize, v.image_token as usize],
+    )
 }
 
 crate::vision!("inkling2", load_vision);

@@ -1,6 +1,6 @@
 //! DeepSeek-style releases: config, weight names, weights.
 
-use crate::arch::{Arch, Ask, Built, Spot, arch};
+use crate::arch::{Arch, Ask, Built, Spot, arch, parse_keys};
 use crate::names::{Rule, has_rotated_experts};
 use crate::parts::{Cut, Part, from_streamed};
 use crate::{
@@ -19,7 +19,6 @@ const GLM53_HIDDEN: u64 = 6144;
 const GLM53_MERGER_FFN: u64 = 10_240;
 const GLM53_VISION_TENSORS: usize = 348;
 const GLM53_MAX_MERGED: u64 = 8_000;
-const GLM53_IMAGE_TOKEN: u32 = 154_854;
 const GLM53_VISION_SIDECARS: [&str; 4] = [
     "dense/vision-glm53-bf16.safetensors",
     "dense/vision-glm53-part1-bf16.safetensors",
@@ -442,10 +441,8 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>, Box<dyn Error +
     let Some((path, _)) = vision_offer(ask.dir, ask.overrides)? else {
         return Ok(None);
     };
-    let root: serde_json::Value = serde_json::from_str(ask.json)?;
-    let image_token = root["image_token_id"]
-        .as_u64()
-        .unwrap_or(GLM53_IMAGE_TOKEN as u64) as u32;
+    let top = tessera_engine::keys::At::top();
+    let image_token: u32 = parse_keys(ask.json, |k| k.read(&top, "image_token_id"))?;
     Ok(Some(DecoderVision {
         kind: "glm53",
         dir: ask.dir.to_path_buf(),

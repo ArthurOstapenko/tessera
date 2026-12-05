@@ -321,7 +321,6 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
     ) else {
         return Ok(None);
     };
-    let root: serde_json::Value = serde_json::from_str(ask.json)?;
     Ok(Some(DecoderVision {
         kind: "hy4",
         dir: ask.dir.to_path_buf(),
@@ -331,7 +330,7 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
         pos_grid: vcfg.pos_grid() as usize,
         min_pixels: 4_096,
         max_pixels: 4_194_304,
-        image_token: root["image_token_id"].as_u64().unwrap_or(120_120) as u32,
+        image_token: vcfg.image_token,
         max_merged: MAX_MERGED as usize,
     }))
 }
