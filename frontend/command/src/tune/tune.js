@@ -2,6 +2,7 @@
 // Runs inside QuickJS over host(name, args): schema, recipe, explain, apply, measure, save, say, note, record.
 
 const MIN_GAIN = 0.005;
+const DEFAULT_GUARD_MAX_DROP = 0.015;
 const FILLER =
   "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega ";
 const PARITY_TEXT = "parity check: " + FILLER;
@@ -140,7 +141,7 @@ function knobKey(kernel, name) {
   return `${kernel}:${name}`;
 }
 
-function targetReports(explained, target) {
+function targetReports(explained, target, streams) {
   const reports = [];
   if (!explained) return reports;
   if (target === "prefill") {
@@ -148,20 +149,21 @@ function targetReports(explained, target) {
     return reports;
   }
   if (explained.decode) {
-    if (Array.isArray(explained.decode)) reports.push(...explained.decode);
-    else reports.push(explained.decode);
+    const all = Array.isArray(explained.decode) ? explained.decode : [explained.decode];
+    const primary = all.filter((r) => r && r.target && r.target.rows === streams);
+    reports.push(...(primary.length > 0 ? primary : all));
   }
   if (reports.length === 0 && explained.prefill) reports.push(explained.prefill);
   return reports;
 }
 
-function activeKnobs(schema, explained, filters, target) {
+function activeKnobs(schema, explained, filters, target, streams) {
   const byKey = new Map();
   for (const k of schema.knobs || []) {
     byKey.set(knobKey(k.kernel, k.name), k);
   }
   const found = new Map();
-  for (const rep of targetReports(explained, target)) {
+  for (const rep of targetReports(explained, target, streams)) {
     for (const v of rep.values || []) {
       if (v.chosen === false) continue;
       const key = knobKey(v.kernel, v.name);
@@ -201,7 +203,7 @@ function knobPriority(knob, ranked) {
 function candidateValues(knob) {
   const vals = new Set();
   const span = knob.most - knob.least;
-  if (span <= 16) {
+  if (span <= 6) {
     for (let v = knob.least; v <= knob.most; v++) vals.add(v);
   } else {
     vals.add(knob.least);
@@ -259,7 +261,14 @@ function fallbackInfo(explained) {
       for (const f of rep.findings) {
         const c = f.count || 1;
         count += c;
-        items.push({ rule: f.rule, kernel: f.kernel, count: c, ms: f.ms || 0, site: f.site || "" });
+        items.push({
+          rule: f.rule,
+          kernel: f.kernel,
+          count: c,
+          ms: f.ms || 0,
+          site: f.site || "",
+          rejections: Array.isArray(f.rejections) ? f.rejections : [],
+        });
       }
     } else if (rep.fallbacks) {
       count += 1;
@@ -273,18 +282,46 @@ function fallbackInfo(explained) {
   return { count, items };
 }
 
-function makeMeasureAsk(config, tokensOverride) {
+function rejectedRules(explained) {
+  const byRule = new Map();
+  const fb = fallbackInfo(explained);
+  for (const item of fb.items) {
+    for (const rej of item.rejections || []) {
+      if (!rej || !rej.rule) continue;
+      if (!byRule.has(rej.rule)) {
+        byRule.set(rej.rule, {
+          rule: rej.rule,
+          fallback_rule: item.rule,
+          fallback_kernel: item.kernel,
+          count: item.count,
+          reason: rej.reason || "",
+        });
+      }
+    }
+  }
+  return Array.from(byRule.values());
+}
+
+function makeWorkloadAsk(w, reuse, tokensOverride) {
   const ask = {
-    prompt_tokens: config.prompt_tokens,
-    tokens: tokensOverride != null ? tokensOverride : config.tokens,
-    streams: config.streams,
+    prompt_tokens: w.prompt_tokens,
+    tokens: tokensOverride != null ? tokensOverride : w.tokens,
+    streams: w.streams,
   };
-  const reuse = Boolean(config.args && config.args.reuse_prefix);
   if (!reuse) {
     measureNonce += 1;
     ask.text = `t${measureNonce} ${FILLER}`;
   }
   return ask;
+}
+
+function makeMeasureAsk(config, tokensOverride) {
+  const reuse = Boolean(config.args && config.args.reuse_prefix);
+  return makeWorkloadAsk(config, reuse, tokensOverride);
+}
+
+function guardLabel(g) {
+  return `${g.prompt_tokens}x${g.tokens}x${g.streams}:${g.target}`;
 }
 
 function parityIds(config) {
@@ -312,15 +349,105 @@ function scoreOf(metrics, target) {
   return target === "prefill" ? metrics.prefill_tps : metrics.decode_tps;
 }
 
-function applyAndWarm(shape, config, extra) {
-  const ask = Object.assign({ recipe: { shape } }, extra || {});
+function explainRows(config) {
+  const rows = new Set([config.streams]);
+  for (const g of config.guards || []) rows.add(g.streams);
+  return Array.from(rows).sort((a, b) => a - b);
+}
+
+function explainPrefillRows(config) {
+  let maxP = config.prompt_tokens;
+  for (const g of config.guards || []) {
+    if (g.prompt_tokens > maxP) maxP = g.prompt_tokens;
+  }
+  return maxP;
+}
+
+function applyRecipeAndWarm(recipe, config, extra) {
+  const ask = Object.assign({ recipe }, extra || {});
   const applied = host("apply", ask);
   if (applied && applied.error) return applied;
   host("measure", makeMeasureAsk(config, Math.min(2, config.tokens)));
   return applied;
 }
 
-function emitProfile(schema, metrics, explained, knobs, config) {
+function applyAndWarm(shape, config, extra) {
+  return applyRecipeAndWarm({ shape }, config, extra);
+}
+
+function measureGuards(guards, config) {
+  const reuse = Boolean(config.args && config.args.reuse_prefix);
+  const out = [];
+  for (const g of guards || []) {
+    host("measure", makeWorkloadAsk(g, reuse, Math.min(2, g.tokens)));
+    const m = parseMetric(host("measure", makeWorkloadAsk(g, reuse)));
+    out.push({
+      label: guardLabel(g),
+      target: g.target,
+      score: scoreOf(m, g.target),
+      decode_tps: m.decode_tps,
+      prefill_tps: m.prefill_tps,
+      ttft_ms: m.ttft_ms,
+    });
+  }
+  return out;
+}
+
+function checkGuards(guards, baseGuards, config, maxDrop) {
+  if (!guards || guards.length === 0) return { ok: true, results: [], worst_drop: 0 };
+  const got = measureGuards(guards, config);
+  let worstDrop = 0;
+  let failed = null;
+  for (let i = 0; i < got.length; i++) {
+    const ref = baseGuards[i].score;
+    const drop = ref > 0 ? (ref - got[i].score) / ref : 0;
+    got[i].ref_score = ref;
+    got[i].delta_pct = -drop * 100;
+    if (drop > worstDrop) worstDrop = drop;
+    if (drop > maxDrop && !failed) failed = got[i];
+  }
+  return { ok: !failed, failed, results: got, worst_drop: worstDrop };
+}
+
+function probeRejectedRules(baseExplain, baseMetrics, baseShape, config, target) {
+  const candidates = rejectedRules(baseExplain);
+  const probes = [];
+  const baseScore = scoreOf(baseMetrics, target);
+  const extra = { rows: explainRows(config), prefill_rows: explainPrefillRows(config) };
+  for (const c of candidates) {
+    let applied;
+    try {
+      applied = applyRecipeAndWarm({ shape: baseShape, favor: c.rule }, config, extra);
+    } catch (e) {
+      probes.push({ rule: c.rule, status: "invalid", error: e.message, fallback: c.fallback_kernel });
+      continue;
+    }
+    if (applied && applied.error) {
+      probes.push({ rule: c.rule, status: "error", error: applied.error, fallback: c.fallback_kernel });
+      continue;
+    }
+    const m = parseMetric(host("measure", makeMeasureAsk(config)));
+    const score = scoreOf(m, target);
+    const gainPct = baseScore > 0 ? ((score - baseScore) / baseScore) * 100 : 0;
+    probes.push({
+      rule: c.rule,
+      status: "ok",
+      fallback_rule: c.fallback_rule,
+      fallback_kernel: c.fallback_kernel,
+      fallback_count: c.count,
+      reason: c.reason,
+      score,
+      ref_score: baseScore,
+      gain_pct: gainPct,
+    });
+  }
+  if (candidates.length > 0) {
+    applyRecipeAndWarm({ shape: baseShape, favor: null }, config, extra);
+  }
+  return probes;
+}
+
+function emitProfile(schema, metrics, explained, knobs, guardBase, ruleProbes, config) {
   if (config.json) return;
   const top = rankSpent(metrics.spent, 15);
   const fb = fallbackInfo(explained);
@@ -332,6 +459,12 @@ function emitProfile(schema, metrics, explained, knobs, config) {
       `TTFT ${metrics.ttft_ms.toFixed(1)} ms ` +
       `(${metrics.launches} launches, ${metrics.cached_tokens} cached, ${metrics.spill_kernels} spilling)\n`,
   );
+  if (guardBase.length > 0) {
+    host("say", "Guard baselines:\n");
+    for (const g of guardBase) {
+      host("say", `  ${g.label}: ${g.score.toFixed(1)} tok/s ${g.target} (TTFT ${g.ttft_ms.toFixed(1)} ms)\n`);
+    }
+  }
   if (top.length > 0) {
     host("say", "Top kernel families:\n");
     for (const r of top) {
@@ -356,6 +489,20 @@ function emitProfile(schema, metrics, explained, knobs, config) {
       host("say", `  ${f.count}x ${f.rule}/${f.kernel} (${f.ms.toFixed(2)} ms) ${f.site}\n`);
     }
   }
+  if (ruleProbes.length > 0) {
+    host("say", `Rule probes (${ruleProbes.length}):\n`);
+    for (const p of ruleProbes) {
+      if (p.status === "ok") {
+        const sign = p.gain_pct >= 0 ? "+" : "";
+        host(
+          "say",
+          `  favor=${p.rule}: ${p.ref_score.toFixed(1)} -> ${p.score.toFixed(1)} tok/s (${sign}${p.gain_pct.toFixed(2)}%) [${p.fallback_count}x ${p.fallback_rule}/${p.fallback_kernel}: ${p.reason}]\n`,
+        );
+      } else {
+        host("say", `  favor=${p.rule}: ${p.status} (${p.error || ""})\n`);
+      }
+    }
+  }
   if (knobs.length > 0) {
     host("say", `Active chosen knobs (${knobs.length}):\n`);
     for (const k of knobs) {
@@ -364,26 +511,42 @@ function emitProfile(schema, metrics, explained, knobs, config) {
   }
 }
 
+function pickNextKnob(schema, explained, metrics, filters, target, streams, tried) {
+  const active = activeKnobs(schema, explained, filters, target, streams).filter((k) => !tried.has(k.key));
+  if (active.length === 0) return null;
+  const ranked = rankSpent(metrics.spent, 40);
+  active.sort((a, b) => knobPriority(b, ranked) - knobPriority(a, ranked));
+  return active[0];
+}
+
 export function run(config) {
   const target = config.target || "decode";
+  const guards = config.guards || [];
+  const guardMaxDrop =
+    config.args && typeof config.args.guard_max_drop === "number"
+      ? config.args.guard_max_drop
+      : DEFAULT_GUARD_MAX_DROP;
   const schema = host("schema", null);
   const current = host("recipe", null);
   const baseShape = ((current && current.recipe && current.recipe.shape) || []).map((e) => [e[0], e[1]]);
-  const explainAsk = {
-    recipe: {},
-    rows: [config.streams],
-    prefill_rows: config.prompt_tokens,
-  };
+  const rowsList = explainRows(config);
+  const prefillRows = explainPrefillRows(config);
+  const explainAsk = { recipe: {}, rows: rowsList, prefill_rows: prefillRows };
   const baseExplain = host("explain", explainAsk);
-  const knobs = activeKnobs(schema, baseExplain, config.knobs || [], target);
+  const filters = config.knobs || [];
+  const initialKnobs = activeKnobs(schema, baseExplain, filters, target, config.streams);
 
   // Warm up once, then measure the baseline with a fresh prompt.
   host("measure", makeMeasureAsk(config, Math.min(2, config.tokens)));
   const baseMetrics = parseMetric(host("measure", makeMeasureAsk(config)));
   const ranked = rankSpent(baseMetrics.spent, 40);
-  knobs.sort((a, b) => knobPriority(b, ranked) - knobPriority(a, ranked));
+  initialKnobs.sort((a, b) => knobPriority(b, ranked) - knobPriority(a, ranked));
+  const guardBaselines = measureGuards(guards, config);
+  const ruleProbes = config.probe_rules
+    ? probeRejectedRules(baseExplain, baseMetrics, baseShape, config, target)
+    : [];
 
-  emitProfile(schema, baseMetrics, baseExplain, knobs, config);
+  emitProfile(schema, baseMetrics, baseExplain, initialKnobs, guardBaselines, ruleProbes, config);
 
   if (config.profile_only) {
     return {
@@ -400,10 +563,12 @@ export function run(config) {
         launches: baseMetrics.launches,
         spill_kernels: baseMetrics.spill_kernels,
       },
+      guards: guardBaselines,
+      rule_probes: ruleProbes,
       top_kernels: rankSpent(baseMetrics.spent, 20),
       spills: baseMetrics.spills_list,
       fallbacks: fallbackInfo(baseExplain),
-      knobs,
+      knobs: initialKnobs,
     };
   }
 
@@ -412,15 +577,21 @@ export function run(config) {
   let bestExplain = baseExplain;
   let bestSig = planSignature(baseExplain);
   let bestMetrics = baseMetrics;
+  let bestGuards = guardBaselines;
   let bestFallbacks = fallbackInfo(baseExplain).count;
   const baseSpills = baseMetrics.spills_by_family;
   const trials = [];
   const accepted = [];
+  const triedKnobs = new Set();
   let evaluated = 0;
   const maxTrials = config.max_trials;
   const unit = target === "prefill" ? "tok/s prefill" : "tok/s decode";
+  const applyExtra = { rows: rowsList, prefill_rows: prefillRows };
 
-  for (const knob of knobs) {
+  while (maxTrials == null || evaluated < maxTrials) {
+    const knob = pickNextKnob(schema, bestExplain, bestMetrics, filters, target, config.streams, triedKnobs);
+    if (!knob) break;
+    triedKnobs.add(knob.key);
     const candidates = candidateValues(knob);
     const spot = spotKey(knob.key, config);
     let currentVal = knob.current;
@@ -430,11 +601,7 @@ export function run(config) {
       const shape = withKnob(bestShape, spot, val);
       let explained;
       try {
-        explained = host("explain", {
-          recipe: { shape },
-          rows: [config.streams],
-          prefill_rows: config.prompt_tokens,
-        });
+        explained = host("explain", { recipe: { shape }, rows: rowsList, prefill_rows: prefillRows });
       } catch (e) {
         trials.push({ knob: spot, value: val, status: "invalid", error: e.message });
         continue;
@@ -451,10 +618,7 @@ export function run(config) {
       }
 
       evaluated += 1;
-      const applied = applyAndWarm(shape, config, {
-        rows: [config.streams],
-        prefill_rows: config.prompt_tokens,
-      });
+      const applied = applyAndWarm(shape, config, applyExtra);
       if (applied && applied.error) {
         trials.push({ knob: spot, value: val, status: "error", error: applied.error });
         continue;
@@ -462,13 +626,9 @@ export function run(config) {
 
       const b1 = parseMetric(host("measure", makeMeasureAsk(config)));
       if (hasNewSpills(baseSpills, b1.spills_by_family)) {
-        applyAndWarm(bestShape, config);
-        trials.push({
-          knob: spot,
-          value: val,
-          status: "spill",
-          spill_kernels: b1.spill_kernels,
-        });
+        applyAndWarm(bestShape, config, applyExtra);
+        trials.push({ knob: spot, value: val, status: "spill", spill_kernels: b1.spill_kernels });
+        if (!config.json) host("note", `rejected ${spot}=${val}: new register spill`);
         continue;
       }
 
@@ -476,24 +636,42 @@ export function run(config) {
       let refScore = scoreOf(bestMetrics, target);
       let kept = false;
       let status = "rejected";
+      let guardCheck = null;
       if (candScore > refScore * (1 + MIN_GAIN)) {
-        if (baseParity != null) {
-          const gotParity = parityIds(config);
-          if (!idsEqual(baseParity, gotParity)) {
-            applyAndWarm(bestShape, config);
-            trials.push({ knob: spot, value: val, status: "parity" });
-            continue;
+        if (baseParity != null && !idsEqual(baseParity, parityIds(config))) {
+          applyAndWarm(bestShape, config, applyExtra);
+          trials.push({ knob: spot, value: val, status: "parity" });
+          if (!config.json) host("note", `rejected ${spot}=${val}: greedy token_ids mismatch`);
+          continue;
+        }
+        guardCheck = checkGuards(guards, bestGuards, config, guardMaxDrop);
+        if (!guardCheck.ok) {
+          applyAndWarm(bestShape, config, applyExtra);
+          trials.push({
+            knob: spot,
+            value: val,
+            status: "regression",
+            score: candScore,
+            ref_tps: refScore,
+            guards: guardCheck.results,
+          });
+          if (!config.json) {
+            host(
+              "note",
+              `rejected ${spot}=${val}: guard ${guardCheck.failed.label} regressed ${guardCheck.failed.delta_pct.toFixed(2)}%`,
+            );
           }
+          continue;
         }
         if (config.abba) {
           const b2 = parseMetric(host("measure", makeMeasureAsk(config)));
-          applyAndWarm(bestShape, config);
+          applyAndWarm(bestShape, config, applyExtra);
           const a2 = parseMetric(host("measure", makeMeasureAsk(config)));
           candScore = (scoreOf(b1, target) + scoreOf(b2, target)) / 2;
           refScore = (scoreOf(bestMetrics, target) + scoreOf(a2, target)) / 2;
           kept = candScore > refScore * (1 + MIN_GAIN);
           if (kept) {
-            applyAndWarm(shape, config);
+            applyAndWarm(shape, config, applyExtra);
             bestMetrics = b2;
           } else {
             bestMetrics = a2;
@@ -503,7 +681,7 @@ export function run(config) {
           bestMetrics = b1;
         }
       } else {
-        applyAndWarm(bestShape, config);
+        applyAndWarm(bestShape, config, applyExtra);
       }
 
       if (kept) status = "accepted";
@@ -519,14 +697,13 @@ export function run(config) {
         gain_pct: gain * 100,
       };
       trials.push(record);
-      if (!config.json) {
-        host("record", record);
-      }
+      if (!config.json) host("record", record);
       if (kept) {
         bestShape = shape;
         bestExplain = explained;
         bestSig = sig;
         bestFallbacks = candFallbacks;
+        if (guardCheck && guardCheck.results.length > 0) bestGuards = guardCheck.results;
         currentVal = val;
         accepted.push({ knob: spot, value: val, gain_pct: gain * 100 });
         if (!config.json) {
@@ -537,7 +714,6 @@ export function run(config) {
         }
       }
     }
-    if (maxTrials != null && evaluated >= maxTrials) break;
   }
 
   const saved = host("save", { shape: bestShape });
@@ -549,12 +725,20 @@ export function run(config) {
       "say",
       `\nSummary (${target}): ${baseScore.toFixed(1)} -> ${bestScore.toFixed(1)} ${unit} (${totalGain >= 0 ? "+" : ""}${totalGain.toFixed(2)}%), ${accepted.length} accepted of ${evaluated} measured\n`,
     );
-    if (bestShape.length > 0 && saved && saved.text) {
-      host("say", `\n${saved.text}`);
+    if (guardBaselines.length > 0) {
+      host("say", "Guards:\n");
+      for (let i = 0; i < guardBaselines.length; i++) {
+        const b = guardBaselines[i];
+        const e = bestGuards[i];
+        const pct = b.score > 0 ? ((e.score - b.score) / b.score) * 100 : 0;
+        host(
+          "say",
+          `  ${b.label}: ${b.score.toFixed(1)} -> ${e.score.toFixed(1)} tok/s (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)\n`,
+        );
+      }
     }
-    if (saved && saved.path) {
-      host("note", `saved overlay to ${saved.path}`);
-    }
+    if (bestShape.length > 0 && saved && saved.text) host("say", `\n${saved.text}`);
+    if (saved && saved.path) host("note", `saved overlay to ${saved.path}`);
   }
 
   return {
@@ -574,6 +758,8 @@ export function run(config) {
       ttft_ms: bestMetrics.ttft_ms,
       gain_pct: totalGain,
     },
+    guards: bestGuards,
+    rule_probes: ruleProbes,
     shape: bestShape,
     accepted,
     trials,

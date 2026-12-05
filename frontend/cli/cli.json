@@ -433,6 +433,14 @@
           "takes": false
         },
         {
+          "flag": "--guard",
+          "takes": true
+        },
+        {
+          "flag": "--probe-rules",
+          "takes": false
+        },
+        {
           "flag": "--prompt-tokens",
           "takes": true
         },
