@@ -154,8 +154,7 @@ pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
             let progress = sink.borrow().progress();
             let src = Source::open_or_kind(origin, Some("generate"), progress)?;
             let mut options = src.options(&args.serve)?;
-            options.flag("--tune", String::new());
-            options.slots = options.slots.max(args.streams);
+            enable_tune(&mut options, args.streams)?;
             let slot = crate::task::load(options)?;
             let backend: Rc<dyn Backend> = Rc::new(LocalBackend(slot));
             drive(
@@ -175,6 +174,18 @@ pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
             serde_json::to_string_pretty(&result).unwrap_or_default()
         );
     }
+    Ok(())
+}
+
+/// Enables `--tune` and sizes slots for `streams`.
+pub(crate) fn enable_tune(
+    options: &mut tessera_serve::start::Options,
+    streams: usize,
+) -> Result<(), Stop> {
+    if !options.switch("--tune") {
+        return Err(Stop::Failed("failed to enable --tune".into()));
+    }
+    options.slots = options.slots.max(streams);
     Ok(())
 }
 

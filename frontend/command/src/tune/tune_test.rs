@@ -1,4 +1,4 @@
-use super::{Args, BUILTIN, Backend, drive, format_toml, parse, script_config};
+use super::{Args, BUILTIN, Backend, drive, enable_tune, format_toml, parse, script_config};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -105,6 +105,9 @@ fn parse_and_toml() {
         toml,
         "[lower]\nknobs = [\n  \"k:w=3\",\n  \"q:b=2,rows=1..1\",\n]\n"
     );
+    let mut opts = tessera_serve::start::Options::default();
+    enable_tune(&mut opts, 4).unwrap();
+    assert_eq!(opts.slots, 4);
 }
 
 #[test]
