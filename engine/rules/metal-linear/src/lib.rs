@@ -2,6 +2,7 @@
 
 mod block_metal;
 mod catrms_small;
+mod fewrow_metal;
 mod lanes_metal;
 mod mm_metal;
 mod moe_metal;
