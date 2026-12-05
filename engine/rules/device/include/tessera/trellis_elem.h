@@ -321,6 +321,75 @@ TESSERA_FN void blk_mma_k2_mul1_mx8(const u8* wg_nxt, bool has_nxt, u64 pol, con
     }
 }
 
+// Decodes one 16x16 k3 mul1 tile in registers.
+TESSERA_FN void decode_k3_mul1_tile(u32 raw, const word_map& wm, u32& r_lo, u32& r_hi) {
+    u32 a = __shfl_sync(0xFFFFFFFFu, raw, wm.i0);
+    u32 b = __shfl_sync(0xFFFFFFFFu, raw, wm.i1);
+    u32 hi = shf_l(b, a, wm.sh), lo = b << wm.sh, st[8];
+#pragma unroll
+    for (u32 s = 0u; s < 8u; s++) st[s] = word_at<16u>(hi, lo, 3u * s);
+    r_lo = h2x2_e4m3x4(decode_pair_f16x2<BOOK_MUL1>(st[0], st[1]),
+                       decode_pair_f16x2<BOOK_MUL1>(st[2], st[3]));
+    r_hi = h2x2_e4m3x4(decode_pair_f16x2<BOOK_MUL1>(st[4], st[5]),
+                       decode_pair_f16x2<BOOK_MUL1>(st[6], st[7]));
+}
+
+// Decodes one k3 mul1 block with interleaved prefetch.
+template <u32 NT_EFF, bool PARTIAL = false>
+TESSERA_FN void blk_mma_k3_mul1_mx8(const u8* wg_nxt, bool has_nxt, u64 pol, const u32* btab,
+                                    u32 lane, const word_map& wm, u32 raw0[4], u32 raw1[4],
+                                    float acc[][4], u32 active_ti = NT_EFF) {
+    constexpr u32 NQ = (NT_EFF + 3u) >> 2u;
+    u32 sb4[NQ];
+    load_sb4_mx8<NT_EFF, PARTIAL>(btab, lane, sb4, active_ti);
+    bool w_ok = (lane < 24u);
+#pragma unroll
+    for (u32 p = 0u; p < 4u; p++) {
+        u32 fa[4];
+        decode_k3_mul1_tile(raw0[p], wm, fa[0], fa[1]);
+        decode_k3_mul1_tile(raw1[p], wm, fa[2], fa[3]);
+        if (has_nxt && w_ok) {
+            raw0[p] = ld_w_u32(wg_nxt + p * 1536u, pol);
+            raw1[p] = ld_w_u32(wg_nxt + p * 1536u + 768u, pol);
+        }
+#pragma unroll
+        for (u32 t_i = 0u; t_i < 4u; t_i++) {
+#pragma unroll
+            for (u32 q = 0u; q < NQ; q++) {
+                u32 ti = (q << 2u) + t_i;
+                if (ti >= NT_EFF || (PARTIAL && ti >= active_ti)) continue;
+                const u32* tile = btab + ti * MX8_TILE;
+                uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u));
+                u32 fb[2] = {b2.x, b2.y};
+                mma_mx8_bt(acc[ti], fa, fb, 127u, sb4[q], u16(p), u16(t_i));
+            }
+        }
+    }
+}
+
+// Dispatches L2-streamed k3 mul1 MXFP8 MMA.
+template <u32 NT, bool NT16_SPEC = false>
+TESSERA_FN void run_mma_k3_mul1_mx8(const u8* wg_nxt, bool has_nxt, u64 pol, const u32* btab,
+                                    u32 lane, const word_map& wm, u32 active_ti, u32 raw0[4],
+                                    u32 raw1[4], float acc[NT][4]) {
+    if constexpr (NT == 16u && NT16_SPEC) {
+        if (active_ti <= 4u) {
+            blk_mma_k3_mul1_mx8<4u>(wg_nxt, has_nxt, pol, btab, lane, wm, raw0, raw1, acc);
+        } else if (active_ti <= 8u) {
+            blk_mma_k3_mul1_mx8<8u>(wg_nxt, has_nxt, pol, btab, lane, wm, raw0, raw1, acc);
+        } else if (active_ti <= 12u) {
+            blk_mma_k3_mul1_mx8<12u>(wg_nxt, has_nxt, pol, btab, lane, wm, raw0, raw1, acc);
+        } else {
+            blk_mma_k3_mul1_mx8<16u>(wg_nxt, has_nxt, pol, btab, lane, wm, raw0, raw1, acc);
+        }
+    } else if (active_ti < NT) {
+        blk_mma_k3_mul1_mx8<NT, true>(wg_nxt, has_nxt, pol, btab, lane, wm, raw0, raw1, acc,
+                                      active_ti);
+    } else {
+        blk_mma_k3_mul1_mx8<NT, false>(wg_nxt, has_nxt, pol, btab, lane, wm, raw0, raw1, acc);
+    }
+}
+
 // Dispatches L2-streamed k2 mul1 MXFP8 MMA.
 template <u32 NT, bool NT16_SPEC = false>
 TESSERA_FN void run_mma_k2_mul1_mx8(const u8* wg_nxt, bool has_nxt, u64 pol, const u32* btab,

@@ -332,6 +332,28 @@ template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ vo
             trellis::run_mma_k2_mul1_mx8<NT, true>(wg, has_nxt, pol, sm.k.btab[bst], lane, i0, i1, sh,
                                                    pt.active_ti, raw, acc);
         }
+    } else if constexpr (WW == 0u && K2 == 6u && BOOK == trellis::BOOK_MUL1) {
+        const u8* wg = u_base + j * 96u + (lane << 2u);
+        trellis::word_map wm = trellis::map_word<3u>(lane);
+        u64 pol = trellis::w_cache_pol(pt.keep_l2);
+        r2p_cp_btab<NT>(sm.k.btab[0], pt.xslot, tid, pt.active_ti);
+        u32 raw0[4], raw1[4]; bool w_ok = (lane < 24u);
+#pragma unroll
+        for (u32 p = 0u; p < 4u; p++) {
+            raw0[p] = w_ok ? trellis::ld_w_u32(wg + p * 1536u, pol) : 0u;
+            raw1[p] = w_ok ? trellis::ld_w_u32(wg + p * 1536u + 768u, pol) : 0u;
+        }
+        for (u32 blk = 0u; blk < nblk; blk++) {
+            u32 bst = blk & 1u; bool has_nxt = (blk + 1u < nblk);
+            matmul::cp_wait0();
+            prim::block_sync();
+            if (has_nxt) {
+                r2p_cp_btab<NT>(sm.k.btab[bst ^ 1u], pt.xslot + u64(blk + 1u) * STRIDE, tid, pt.active_ti);
+                wg += u_stride;
+            }
+            trellis::run_mma_k3_mul1_mx8<NT, true>(wg, has_nxt, pol, sm.k.btab[bst], lane, wm,
+                                                   pt.active_ti, raw0, raw1, acc);
+        }
     } else {
         trellis::word_map wm = trellis::map_word<K2 / 2u>(lane); u32 pref[8];
         r2p_cp_btab<NT>(sm.k.btab[0], pt.xslot, tid, pt.active_ti);
@@ -448,7 +470,7 @@ template <u32 NT> struct r2_pf_up_run {
 
 #define R2_PF_UP_FAMILY(PRE, NT, K2BLK)                                                            \
     R2_PF_UP_FAST(PRE##_k2_mul1, 4u, trellis::BOOK_MUL1, 0u, NT, K2BLK)                            \
-    R2_PF_UP_FAST(PRE##_k3_mul1, 6u, trellis::BOOK_MUL1, 1536u, NT, R2_PF_UP_BLK)                  \
+    R2_PF_UP_FAST(PRE##_k3_mul1, 6u, trellis::BOOK_MUL1, ((NT) == 16u ? 0u : 1536u), NT, R2_PF_UP_BLK)                  \
     R2_PF_UP_FAST(PRE##_k4_mul1, 8u, trellis::BOOK_MUL1, 2048u, NT, R2_PF_UP_BLK)                  \
     R2_PF_UP_FAST(PRE##_k3_pmcgx, 6u, trellis::BOOK_PMCGX, 1536u, NT, R2_PF_UP_BLK)                \
     R2_PF_UP_FAST(PRE##_k4_pmcgx, 8u, trellis::BOOK_PMCGX, 2048u, NT, R2_PF_UP_BLK)                \
@@ -641,6 +663,33 @@ template <u32 K2, u32 BOOK, bool DUAL, u32 WW, u32 NT> static __device__ __force
             }
         }
         return;
+    } else if constexpr (WW == 0u && !DUAL && K2 == 6u && BOOK == trellis::BOOK_MUL1) {
+        const u8* wg0 = base0 + j * 96u + (lane << 2u);
+        trellis::word_map wm = trellis::map_word<3u>(lane);
+        u64 pol = trellis::w_cache_pol(pt.keep_l2);
+        r2p_cp_btab<NT>(sm.k.btab[0], dslot, tid, pt.active_ti);
+        u32 raw0[4], raw1[4]; bool w_ok = (lane < 24u);
+#pragma unroll
+        for (u32 p = 0u; p < 4u; p++) {
+            raw0[p] = w_ok ? trellis::ld_w_u32(wg0 + p * 1536u, pol) : 0u;
+            raw1[p] = w_ok ? trellis::ld_w_u32(wg0 + p * 1536u + 768u, pol) : 0u;
+        }
+        float acc0[NT][4] = {};
+        for (u32 c = 0u; c < chunks; c++) {
+            u32 bst = c & 1u; bool has_nxt = (c + 1u < chunks);
+            matmul::cp_wait0();
+            prim::block_sync();
+            if (has_nxt) {
+                dslot += c_step; r2p_cp_btab<NT>(sm.k.btab[bst ^ 1u], dslot, tid, pt.active_ti);
+                wg0 += stride;
+            }
+            trellis::run_mma_k3_mul1_mx8<NT, true>(wg0, has_nxt, pol, sm.k.btab[bst], lane, wm,
+                                                   pt.active_ti, raw0, raw1, acc0);
+        }
+        prim::block_sync();
+        if (tid < pt.nr) sm.e.rids[tid] = pt.rids[tid];
+        r2p_dn_epi<WW, NT>(acc0, down_sv, signs_out, out, pt.ob0, pt.nr, pt.raw, n, flags, false, j, lane, sm);
+        return;
     } else {
         trellis::word_map wm = trellis::map_word<K2 / 2u>(lane); u32 pref[8];
         r2p_cp_btab<NT>(sm.k.btab[0], dslot, tid, pt.active_ti); r2p_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref);
@@ -759,7 +808,7 @@ template <bool DUAL, u32 NT> struct r2_pf_dn_run {
 
 #define R2_PF_DN_FAMILY(PRE, DUAL, NT)                                                             \
     R2_PF_DN_FAST(PRE##_k2_mul1, 4u, trellis::BOOK_MUL1, DUAL, 0u, NT)                             \
-    R2_PF_DN_FAST(PRE##_k3_mul1, 6u, trellis::BOOK_MUL1, DUAL, 1536u, NT)                          \
+    R2_PF_DN_FAST(PRE##_k3_mul1, 6u, trellis::BOOK_MUL1, DUAL, ((!(DUAL) && (NT) == 16u) ? 0u : 1536u), NT)                          \
     R2_PF_DN_FAST(PRE##_k4_mul1, 8u, trellis::BOOK_MUL1, DUAL, 2048u, NT)                          \
     R2_PF_DN_FAST(PRE##_k3_pmcgx, 6u, trellis::BOOK_PMCGX, DUAL, 1536u, NT)                        \
     R2_PF_DN_FAST(PRE##_k4_pmcgx, 8u, trellis::BOOK_PMCGX, DUAL, 2048u, NT)                        \

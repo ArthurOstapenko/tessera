@@ -384,10 +384,11 @@ fn pf_variant(
     names: [&'static str; 6],
     s: [usize; 3],
     gen_extra: usize,
+    k3_reg: bool,
 ) -> (&'static str, usize) {
     let (i, si, extra) = match (book, k2) {
         (1, 4) => (0, 0, 0),
-        (1, 6) => (1, 1, 0),
+        (1, 6) => (1, if k3_reg { 0 } else { 1 }, 0),
         (1, 8) => (2, 2, 0),
         (2, 6) => (3, 1, 0),
         (2, 8) => (4, 2, 0),
@@ -402,7 +403,7 @@ fn pf_up_entry(k: &Relu2PfUp) -> (&'static str, usize) {
     } else {
         (UP8_NAMES, PF_UP_SMEM)
     };
-    pf_variant(k.ubook, k.uk2, names, smems, PF_UP_GEN_EXTRA)
+    pf_variant(k.ubook, k.uk2, names, smems, PF_UP_GEN_EXTRA, k.d.bm == 128)
 }
 
 fn pf_up_source(k: &Relu2PfUp) -> Source {
@@ -503,7 +504,7 @@ fn pf_dn_entry(k: &Relu2PfDown) -> (&'static str, usize) {
         (_, true) => (DN2_NAMES, PF_DN_SMEM),
         _ => (DN1_NAMES, PF_DN_SMEM),
     };
-    pf_variant(k.dbook, k.dk2, names, smems, 0)
+    pf_variant(k.dbook, k.dk2, names, smems, 0, full && !k.dual_ob)
 }
 
 fn pf_dn_source(k: &Relu2PfDown) -> Source {
