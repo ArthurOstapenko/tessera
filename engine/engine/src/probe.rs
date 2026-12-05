@@ -144,7 +144,7 @@ pub struct Probe {
     taps: bool,
     slots: usize,
     context: usize,
-    device: Device,
+    pub cost: Device,
     name: String,
 }
 
@@ -152,7 +152,7 @@ impl Probe {
     /// Lowers `launch` as `recipe` would, on this device.
     pub fn explain(&self, recipe: &Recipe, launch: Launch) -> Result<Lowered, Error> {
         let (sizes, _) = launch_of(&crate::retune::FIRST, &[0], self.slots, self.context);
-        let device = self.device.clone().with(recipe);
+        let device = self.cost.clone().with(recipe);
         let device = resolve_engine(&device, &self.graph, self.full, &sizes)?;
         let view = Lowering {
             graphs: (&self.graph, &self.owned, &self.split, &self.split_owned),
@@ -172,7 +172,7 @@ impl Probe {
 
     /// The backend and architecture names, such as `cuda`, `sm_121`.
     pub fn chip(&self) -> (&str, &str) {
-        let platform = &self.device.platform;
+        let platform = &self.cost.platform;
         (&platform.backend, &platform.arch)
     }
 
@@ -205,7 +205,7 @@ impl Engine {
             taps: self.taps.is_some(),
             slots: self.slots,
             context: self.context,
-            device: self.device.clone(),
+            cost: self.device.clone(),
             name: self.device(),
         }
     }

@@ -385,6 +385,15 @@ fn merged(now: &Recipe, ask: &[u8], chunk: usize) -> Result<(Recipe, Lowers), St
     Ok((recipe, lowers))
 }
 
+/// Each step's `[key, estimate µs, bound µs]`, in step order.
+pub(super) fn step_us(steps: impl Iterator<Item = (String, (f64, f64))>) -> Value {
+    Value::Array(
+        steps
+            .map(|(k, (e, b))| json!([k, e * 1e6, b * 1e6]))
+            .collect(),
+    )
+}
+
 /// One report for `launch` under `recipe`.
 fn report(probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, String> {
     let tried = catch_unwind(AssertUnwindSafe(|| probe.explain(recipe, launch)));
@@ -392,6 +401,16 @@ fn report(probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, Strin
     let (plan, report) = (&lowered.plan, &lowered.report);
     let mut out = summary(report, plan);
     out["spots"] = spots(probe.graph_of(&lowered), plan, report);
+    let cost = probe.cost.clone().with(recipe);
+    // The estimate is timed when available.
+    let steps = plan.steps.iter().map(|s| {
+        let est = cost.step_seconds(plan, s).unwrap_or(f64::NAN);
+        (
+            Profile::key(s),
+            (est, cost.bound(&*s.kernel, s.write.len).unwrap_or(f64::NAN)),
+        )
+    });
+    out["step_us"] = step_us(steps);
     let rows = match launch {
         Launch::Decode(rows) | Launch::Prefill(rows) => rows as u64,
     };
