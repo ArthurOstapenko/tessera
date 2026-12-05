@@ -139,9 +139,7 @@ fn rocm_sources_list_entries() {
     let lin = rocm_mm_source();
     assert!(lin.contains("rocm_mm_reduce"), "missing rocm_mm_reduce");
     for m in [2, 3, 4] {
-        for s in ["", "_sk"] {
-            assert!(lin.contains(&format!("rocm_mm_bf16_mv{m}{s}")));
-        }
+        assert!(lin.contains(&format!("ROCM_MM_BF16_MV_SET(rocm_mm_bf16_mv{m}, {m}u)")));
     }
     for r in [16, 32, 64, 128] {
         assert!(lin.contains(&format!("rocm_mm_bf16_r{r}")));
@@ -291,9 +289,9 @@ fn rocm_rdna3_selection() {
         (64, 2304, 4, "rocm_mm_bf16_mv"),
         (40, 19, 3, "rocm_mm_bf16_mv"),
         (2304, 1024, 8, "rocm_mm_bf16"),
-        (4608, 64, 4, "rocm_mm_bf16_mv_sk"),
-        (2304, 128, 4, "rocm_mm_bf16_mv_sk"),
-        (2304, 384, 4, "rocm_mm_bf16_mv_sk"),
+        (4608, 64, 4, "rocm_mm_bf16_mv"),
+        (2304, 128, 4, "rocm_mm_bf16_mv"),
+        (2304, 384, 4, "rocm_mm_bf16_mv"),
         (2304, 128, 8, "rocm_mm_bf16_sk"),
     ] {
         let g = linear(&rows, k, n);
@@ -876,7 +874,7 @@ fn rocm_launch_bounds_knobs() {
     let dev_mm_base = Device::default()
         .on(rdna.clone())
         .pinned(Pins::all(BF16_FORM));
-    let plan_mm_base = lower(&g_mm, 0, &[(Rows, 4)], &dev_mm_base).unwrap();
+    let plan_mm_base = lower(&g_mm, 0, &[(Rows, 8)], &dev_mm_base).unwrap();
     assert!(plan_mm_base.steps.len() >= 2);
     for s in &plan_mm_base.steps {
         if let Some(txt) = fixed_text(s.kernel.source()) {
@@ -889,7 +887,7 @@ fn rocm_launch_bounds_knobs() {
     k_mm.parse("rocm_mm:reduce_waves_per_eu=4,rows=1..8,chip=gfx1151")
         .unwrap();
     let dev_mm = with_knobs(dev_mm_base, k_mm);
-    let plan_mm = lower(&g_mm, 0, &[(Rows, 4)], &dev_mm).unwrap();
+    let plan_mm = lower(&g_mm, 0, &[(Rows, 8)], &dev_mm).unwrap();
     assert!(plan_mm.steps.iter().any(|s| {
         fixed_text(s.kernel.source()).is_some_and(|t| t.starts_with("#define ROCM_MM_WAVES 8\n"))
     }));

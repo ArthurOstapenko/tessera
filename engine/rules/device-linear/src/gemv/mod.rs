@@ -39,6 +39,14 @@ tessera_lower::knob_table! {
     min_blocks, knob 1..=16, unset;
 }
 
+tessera_lower::knob_table! {
+    kernel "rocm_gemv_bf16" as RocmBf16Tune;
+    narrow_max_n = 128, knob 1..=1024;
+    narrow4_max_n = 512, knob 1..=2048;
+    coop_min_k = 1024, knob 256..=8192;
+    max_groups = 80, knob 40..=65535;
+}
+
 const GEMV: &str = include_str!("gemv.cu");
 const ROCM_GEMV: &str = include_str!("rocm.cu");
 
@@ -189,11 +197,16 @@ fn spec(k: &FastGemv) -> Spec {
         (true, Bf16 | Bf16R4 | Bf16R2) => {
             let (entry, rows, smem) = match kind {
                 Bf16R4 => ("rocm_gemv_bf16_r4", 2, 8 * 4),
-                Bf16R2 => ("rocm_gemv_bf16_r2", 2, 0),
+                Bf16R2 => ("rocm_gemv_bf16_r2", 4, 0),
                 _ => ("rocm_gemv_bf16", 16, 0),
             };
             let trip = rocm_trip(8.0, 4.0, 0.0, 0.0);
-            (entry, "rocm_gemv_bf16", smem, n.div_ceil(rows), trip)
+            let groups = match kind {
+                Bf16R4 => n.div_ceil(rows).min(k.max_groups),
+                Bf16R2 => n.div_ceil(rows).min(4096),
+                _ => n.div_ceil(rows),
+            };
+            (entry, "rocm_gemv_bf16", smem, groups, trip)
         }
         (true, Bf16Narrow | Bf16Narrow4) => {
             let (entry, smem) = match kind {
@@ -271,7 +284,7 @@ fn blk_def(kind: GemvKind) -> &'static str {
     load_key = tessera_lower::load_key((
         self.n, self.k, self.mode, self.a.to_bits(), self.b.to_bits(),
         self.warps, self.custom_warps, self.min_blocks, self.kind, self.form.name(),
-        (self.x_bf16, self.y_bf16, self.rocm, self.prefetch, self.load_hint, self.unroll, self.rms_eps.map(f32::to_bits)),
+        (self.x_bf16, self.y_bf16, self.rocm, self.prefetch, self.load_hint, self.unroll, self.rms_eps.map(f32::to_bits), self.max_groups),
     )),
     unproven,
 )]
@@ -287,6 +300,7 @@ struct FastGemv {
     prefetch: Option<u32>,
     load_hint: Option<u32>,
     unroll: Option<u32>,
+    max_groups: usize,
     kind: GemvKind,
     rms_eps: Option<f32>,
     x_bf16: bool,
@@ -366,13 +380,19 @@ fn gemv_load(k: &FastGemv, _: usize) -> Option<Load> {
         GemvKind::F32Narrow => (k.warps * 128) as f64,
         GemvKind::Mxfp8 | GemvKind::Int4 | GemvKind::Q4_0 => 1024.0,
     };
-    let trips = k.k as f64 / step;
     let spec = k.spec();
+    let total_groups = match (k.rocm, k.kind) {
+        (true, GemvKind::Bf16R4) => k.n.div_ceil(2),
+        (true, GemvKind::Bf16R2) => k.n.div_ceil(4),
+        _ => spec.groups,
+    };
+    let passes = total_groups.div_ceil(spec.groups.max(1));
+    let trips = (k.k as f64 / step).max(1.0) * passes as f64;
     let mut load = gemv_load_for(
         k.form,
         [k.n, k.k],
         [spec.groups, k.warps * 32],
-        trips.max(1.0),
+        trips,
         spec.trip,
         [if k.x_bf16 { 2 } else { 4 }, if k.y_bf16 { 2 } else { 4 }],
     )?;
@@ -489,11 +509,17 @@ fn rocm_kind(
     if tree.chip.starts_with("gfx12") && matches!(w_form, "int4_g32" | "q4_0" | "mxfp8") {
         return None;
     }
+    let tune = RocmBf16Tune::at(&tree.knobs, crate::plan_target(tree, 1));
+    let coop_min_k = tune.coop_min_k();
     let kind = match w_form {
-        "bf16" if k.is_multiple_of(8) && n <= 128 && k >= 1024 => GemvKind::Bf16Narrow,
-        "bf16" if k.is_multiple_of(8) && n <= 512 && k >= 1024 => GemvKind::Bf16Narrow4,
-        "bf16" if k.is_multiple_of(8) && k >= 1024 && n <= 4096 => GemvKind::Bf16R4,
-        "bf16" if k.is_multiple_of(8) && k >= 256 && n <= 2048 => GemvKind::Bf16R2,
+        "bf16" if k.is_multiple_of(8) && n <= tune.narrow_max_n() && k >= coop_min_k => {
+            GemvKind::Bf16Narrow
+        }
+        "bf16" if k.is_multiple_of(8) && n <= tune.narrow4_max_n() && k >= coop_min_k => {
+            GemvKind::Bf16Narrow4
+        }
+        "bf16" if k.is_multiple_of(8) && k >= coop_min_k => GemvKind::Bf16R4,
+        "bf16" if k.is_multiple_of(8) && k >= 256 => GemvKind::Bf16R2,
         "bf16" if k.is_multiple_of(8) => GemvKind::Bf16,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
         "f32" if k.is_multiple_of(4) && n <= 128 && k >= 256 => GemvKind::F32Narrow,
@@ -556,7 +582,7 @@ fn check_gemv(
     let (warps, custom_warps, min_blocks) = if rocm {
         let threads = match kind {
             GemvKind::Bf16Narrow | GemvKind::Bf16R4 | GemvKind::F32Narrow => THREADS,
-            GemvKind::Bf16Narrow4 | GemvKind::F32 => 128,
+            GemvKind::Bf16Narrow4 | GemvKind::Bf16R2 | GemvKind::F32 => 128,
             _ => 64,
         };
         (threads / 32, false, None)
@@ -585,6 +611,11 @@ fn check_gemv(
         };
         (w, custom, u(t.min_blocks()))
     };
+    let max_groups = if rocm {
+        RocmBf16Tune::at(&tree.knobs, target).max_groups()
+    } else {
+        usize::MAX
+    };
     let kernel = FastGemv {
         n,
         k,
@@ -597,6 +628,7 @@ fn check_gemv(
         prefetch,
         load_hint,
         unroll,
+        max_groups,
         kind,
         rms_eps,
         x_bf16,
@@ -657,6 +689,7 @@ pub fn gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
             let mode = match cnode.term {
                 Term::Stage(Stage::Act(Act::Sigmoid)) => 4,
                 Term::Stage(Stage::Act(Act::Tanh)) => 5,
+                Term::Stage(Stage::Act(Act::Silu)) => 6,
                 _ => continue,
             };
             let mat = cnode.args[0];

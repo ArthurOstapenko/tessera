@@ -656,6 +656,7 @@ TESSERA_FN float dl_gemv_act(float v, u32 mode, float a, float b, const float* o
     if (mode == 3u) return tanhf(a * v);
     if (mode == 4u) return (1.0f / (1.0f + expf(-v))) * other[row];
     if (mode == 5u) return tanhf(v) * other[row];
+    if (mode == 6u) return epi::silu(v) * other[row];
     return v;
 }
 

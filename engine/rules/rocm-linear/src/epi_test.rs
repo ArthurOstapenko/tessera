@@ -67,10 +67,12 @@ fn rocm_epi_selection() {
         (2304, 3072, 64, Act::Sigmoid, true, "rocm_mm_bf16"),
         (1024, 128, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
         (1024, 64, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
-        // Router: sigmoid(x w^T) at m=1, m=4 split-K, and prefill.
+        // Router: sigmoid(x w^T) at m=1, m=4, and prefill.
         (2304, 128, 1, Act::Sigmoid, false, "rocm_gemv_bf16"),
-        (2304, 128, 4, Act::Sigmoid, false, "rocm_mm_bf16_mv_sk"),
+        (2304, 128, 4, Act::Sigmoid, false, "rocm_mm_bf16_mv"),
         (2304, 128, 64, Act::Sigmoid, false, "rocm_mm_bf16"),
+        // SwiGLU gated projection: silu(x w^T) * other.
+        (2048, 512, 1, Act::Silu, true, "rocm_gemv_bf16"),
         // Cross-pass gates: tanh and tanh(x w^T) * other.
         (64, 2304, 1, Act::Tanh, true, "rocm_gemv_bf16"),
         (64, 2304, 4, Act::Tanh, true, "rocm_mm_bf16_mv"),
@@ -88,23 +90,23 @@ fn rocm_bf16_decode_grid() {
     let dev = rdna3_dev();
     let rows = [Dim::bounded(Rows, 2048)];
     for (k, n, m, want_entry, want_across) in [
-        (2304u64, 1024u64, 1u64, "rocm_gemv_bf16_r4", 512usize),
-        (3072, 2304, 1, "rocm_gemv_bf16_r4", 1152),
-        (2304, 3072, 1, "rocm_gemv_bf16_r4", 1536),
-        (2304, 201024, 1, "rocm_gemv_bf16", 12564),
+        (2304u64, 1024u64, 1u64, "rocm_gemv_bf16_r4", 80usize),
+        (3072, 2304, 1, "rocm_gemv_bf16_r4", 80),
+        (2304, 3072, 1, "rocm_gemv_bf16_r4", 80),
+        (2304, 201024, 1, "rocm_gemv_bf16_r4", 80),
         (2304, 128, 1, "rocm_gemv_bf16_narrow", 128),
-        (3072, 2304, 4, "rocm_mm_bf16_mv4", 576),
-        (2304, 3072, 4, "rocm_mm_bf16_mv4", 768),
-        (2304, 1024, 4, "rocm_mm_bf16_mv4", 256),
-        (2304, 201024, 4, "rocm_mm_bf16_mv4", 12564),
+        (3072, 2304, 4, "rocm_mm_bf16_mv4_w8r4", 160),
+        (2304, 3072, 4, "rocm_mm_bf16_mv4_w8r4", 160),
+        (2304, 1024, 4, "rocm_mm_bf16_mv4_w8r4", 160),
+        (2304, 201024, 4, "rocm_mm_bf16_mv4_w8r4", 160),
         (3072, 2304, 8, "rocm_mm_bf16_r16", 36),
         (2304, 201024, 8, "rocm_mm_bf16_r16", 3141),
         (3072, 2304, 32, "rocm_mm_bf16_r32", 36),
         (2304, 201024, 32, "rocm_mm_bf16_r32", 3141),
         (2304, 3072, 64, "rocm_mm_bf16_r64", 48),
-        (2304, 3072, 256, "rocm_mm_bf16_r64x128", 24),
-        (3072, 2304, 916, "rocm_mm_bf16_r64x128", 18),
-        (2304, 3072, 2048, "rocm_mm_bf16_r128", 24),
+        (2304, 3072, 256, "rocm_mm_bf16_r64x128_db", 24),
+        (3072, 2304, 916, "rocm_mm_bf16_r64x128_db", 18),
+        (2304, 3072, 2048, "rocm_mm_bf16_r128_db", 24),
     ] {
         let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
         let kernel = &plan.steps[0].kernel;
@@ -140,9 +142,10 @@ fn rocm_epi_gpu_parity() {
         (264, 1025, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
         (512, 2305, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
         (2304, 3072, 4, Act::Sigmoid, true, "rocm_mm_bf16_mv"),
-        (2304, 128, 4, Act::Sigmoid, true, "rocm_mm_bf16_mv_sk"),
+        (2304, 128, 4, Act::Sigmoid, true, "rocm_mm_bf16_mv"),
         (256, 512, 64, Act::Sigmoid, true, "rocm_mm_bf16"),
-        (2304, 128, 4, Act::Sigmoid, false, "rocm_mm_bf16_mv_sk"),
+        (2304, 128, 4, Act::Sigmoid, false, "rocm_mm_bf16_mv"),
+        (2048, 512, 1, Act::Silu, true, "rocm_gemv_bf16"),
         (2304, 128, 64, Act::Sigmoid, false, "rocm_mm_bf16"),
         (64, 2304, 1, Act::Tanh, true, "rocm_gemv_bf16"),
         (64, 2304, 4, Act::Tanh, true, "rocm_mm_bf16_mv"),
@@ -190,7 +193,7 @@ fn rocm_bf16_wmma_selection() {
         (2304, 3072, 256, "rocm_mm_bf16"),
         (2304, 201024, 128, "rocm_mm_bf16"),
         (2560, 6144, 1, "rocm_gemv_bf16"),
-        (6144, 2560, 4, "rocm_mm_bf16_sk"),
+        (6144, 2560, 4, "rocm_mm_bf16_mv"),
         (6144, 2560, 8, "rocm_mm_bf16_sk"),
     ] {
         let got = first_kernel(&linear(&rows, k, n), m, &dev);
@@ -243,6 +246,8 @@ fn rocm_bf16_wmma_parity() {
         (256, 512, 192, 1.0, true),
         (144, 1024, 300, 1.0, false),
         (144, 3072, 1536, 1.0, true),
+        (2048, 4, 64, 1.0, false),
+        (2048, 4, 64, 1.0, true),
     ] {
         let g = if gated {
             epi_graph(k, n, Act::Sigmoid, true)
