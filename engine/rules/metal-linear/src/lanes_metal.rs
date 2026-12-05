@@ -7,11 +7,15 @@ use tessera_linear::{Product, Variant};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kernels::finish;
 use tessera_lower::module::Target;
-use tessera_lower::{Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
+use tessera_lower::{
+    Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Tree,
+};
+
+use crate::tiled_metal::matmul_node;
 
 tessera_lower::knob_table! {
     kernel "lanes_metal";
-    max_rows = MAX_ROWS, knob 1..=32;
+    max_rows, knob 1..=32, dynamic;
     small_k = SMALL_K, knob 32..=1024;
     small_n = SMALL_N, knob 64..=4096;
     wide_simds = WIDE_SIMDS as usize, knob 1..=16;
@@ -21,8 +25,11 @@ tessera_lower::knob_table! {
 /// Backends this rule skips (Metal / portable GPU only).
 const LACKS: &[Backend] = Backend::Metal.others();
 
-/// Maximum rows handled per launch.
+/// Default rows under `Compute::Bf16`. Small tiled_metal tiles take more.
 const MAX_ROWS: usize = 8;
+
+/// Default rows under `Compute::Exact`. Exact has no bf16 tile.
+const EXACT_ROWS: usize = 16;
 
 /// Elements per wide load.
 const WIDE: u32 = 4;
@@ -500,9 +507,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         chip: &tree.chip,
     };
     let tune = Tune::at(&tree.knobs, target);
+    let mm = matmul_node(tree, at)?;
+    let cap = tune.max_rows(|| match tree.compute_at(mm) {
+        Compute::Exact => EXACT_ROWS,
+        Compute::Bf16 => MAX_ROWS,
+    });
     if product.picked.is_some()
         || product.m == 0
-        || product.m > tune.max_rows()
+        || product.m > cap
         || !product.k.is_multiple_of(WIDE as usize)
     {
         return None;

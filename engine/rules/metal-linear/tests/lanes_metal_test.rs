@@ -5,15 +5,18 @@ use tessera_linear as _;
 use tessera_metal_linear as _;
 
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Dim, Graph};
+use tessera_graph::DimName::{Ffn, Hidden};
+use tessera_graph::{Composite, Dim, Graph};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Backend, Device, Knobs, Limits, Pins, Platform, Shape, lower};
+use tessera_lower::{
+    Backend, Compute, Device, Knobs, Limits, Pins, Platform, Recipe, Scoped, Shape, lower,
+};
 use tessera_run::open;
 use tessera_run_device::testing::{emulations as runs, host};
 use tessera_testkit::graphs::{Finish, linear_then};
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::Act;
+use tessera_trace::{Act, DType, EntryKind, Linear, Model, Port, Role, TensorType, Weights};
 
 fn finished(k: u64, n: u64, finish: Finish) -> Graph {
     linear_then(&[Dim::bounded(Rows, 640)], [k, n], finish)
@@ -146,7 +149,7 @@ fn metal_picks_lanes_metal() {
         (2304, 201024),
     ];
     let mut missed = Vec::new();
-    for rows in [1u64, 4, 7, 8] {
+    for rows in [1u64, 4, 7, 8, 16] {
         for (k, n) in shapes {
             let g = linear(k, n);
             let plan = lower(&g, 0, &[(Rows, rows)], &apple).unwrap();
@@ -199,10 +202,10 @@ fn multi_row_exact() {
         let w = noise(vec![n as usize, k as usize], &mut draws);
         let rounded = BF16_FORM.roundtrip(w.floats().unwrap());
         let weights = [Tensor::f32(w.shape.clone(), rounded)];
-        let x8 = noise(vec![8, k as usize], &mut draws);
+        let x16 = noise(vec![16, k as usize], &mut draws);
         let x1 = Tensor::f32(
             vec![1, k as usize],
-            x8.floats().unwrap()[..k as usize].to_vec(),
+            x16.floats().unwrap()[..k as usize].to_vec(),
         );
         let plan1 = lower(&g, 0, &[(Rows, 1)], &device).unwrap();
         assert_eq!(plan1.steps[0].kernel.name(), "lanes_metal_bf16");
@@ -210,10 +213,10 @@ fn multi_row_exact() {
         run1.load(0, weights[0].view()).unwrap();
         let out1 = run1.run(&[x1.view()]).unwrap().remove(0);
         let bits1: Vec<u32> = out1.floats().unwrap().iter().map(|v| v.to_bits()).collect();
-        for rows in [4usize, 8] {
+        for rows in [4usize, 8, 16] {
             let xm = Tensor::f32(
                 vec![rows, k as usize],
-                x8.floats().unwrap()[..rows * k as usize].to_vec(),
+                x16.floats().unwrap()[..rows * k as usize].to_vec(),
             );
             let planm = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
             assert_eq!(planm.steps[0].kernel.name(), "lanes_metal_bf16");
@@ -315,15 +318,21 @@ fn knobs_override_schedule() {
         .expect("tuned mrow step");
     assert_eq!(s_mrow.kernel.needs().group_threads, 256);
 
-    // max_rows allows m=10 (> default 8) to lower with lanes_metal.
-    let p_m10 = lower(&g_wide, 0, &[(Rows, 10)], &tuned).unwrap();
-    assert!(
-        p_m10
-            .steps
+    // Under Bf16, max_rows=12 admits m=10 above the default 8.
+    let lanes_at = |dev: &Device| {
+        let p = lower(
+            &g_wide,
+            0,
+            &[(Rows, 10)],
+            &dev.clone().with_compute(Compute::Bf16),
+        )
+        .unwrap();
+        p.steps
             .iter()
-            .any(|s| s.kernel.name().starts_with("lanes_metal")),
-        "max_rows=12 should accept m=10"
-    );
+            .any(|s| s.kernel.name().starts_with("lanes_metal"))
+    };
+    assert!(!lanes_at(&base_dev), "default Bf16 cap should reject m=10");
+    assert!(lanes_at(&tuned), "max_rows=12 should accept m=10");
 
     // small_k and small_n shift regime thresholds.
     let mut regime_knobs = Knobs::default();
@@ -385,7 +394,7 @@ fn knobs_scoped_rows_chip() {
         .parse("lanes_metal:mrow_simds=8,rows=4,chip=apple9")
         .unwrap();
     knobs
-        .parse("lanes_metal:max_rows=12,rows=10..12,chip=apple9")
+        .parse("lanes_metal:max_rows=20,rows=18..20,chip=apple9")
         .unwrap();
 
     let g = linear(2304, 3072);
@@ -401,15 +410,16 @@ fn knobs_scoped_rows_chip() {
     // Matching (rows, chip) applies the scoped knob.
     assert_eq!(step_threads("apple9", 1), Some(256));
     assert_eq!(step_threads("apple9", 4), Some(256));
-    assert_eq!(step_threads("apple9", 10), Some(128));
+    assert_eq!(step_threads("apple9", 18), Some(128));
 
     // Non-matching chip falls back to defaults.
     assert_eq!(step_threads("apple8", 1), Some(64));
     assert_eq!(step_threads("apple8", 4), Some(128));
-    assert_eq!(step_threads("apple8", 10), None);
+    assert_eq!(step_threads("apple8", 18), None);
 
     // Non-matching rows falls back to defaults.
     assert_eq!(step_threads("apple9", 2), Some(128));
+    assert_eq!(step_threads("apple9", 17), None);
 }
 
 #[test]
@@ -418,12 +428,12 @@ fn knobs_tuned_parity() {
     let cases: &[(usize, u64, u64, &[&str], usize)] = &[
         // Tuned single-row WideN with wide_simds=8 and non-multiple N tail.
         (1, 256, 771, &["lanes_metal:wide_simds=8"], 256),
-        // Newly eligible m=10 with mrow_simds=8 and odd N tail.
+        // Newly eligible m=18 with mrow_simds=8 and odd N tail.
         (
-            10,
+            18,
             256,
             771,
-            &["lanes_metal:max_rows=12", "lanes_metal:mrow_simds=8"],
+            &["lanes_metal:max_rows=20", "lanes_metal:mrow_simds=8"],
             256,
         ),
         // Tuned small_n shifts n=771 into SmallN mode.
@@ -479,4 +489,54 @@ fn knobs_tuned_parity() {
             }
         }
     }
+}
+
+#[derive(Weights)]
+struct Proj {
+    #[shape(Hidden, Ffn)]
+    w: Linear,
+}
+
+/// Matmul inside `layer.0`, then a sigmoid outside it.
+fn layer_then_sigmoid(k: u64, n: u64) -> Graph {
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 640),
+        Dim::fixed(Hidden, k),
+        Dim::fixed(Ffn, n),
+    ]);
+    let p: Proj = tessera_trace::declare(&m);
+    let ty = TensorType::new([Rows, Hidden], DType::F32);
+    let [x] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Logits,
+            ty,
+        }],
+    );
+    let [mm] = m.composite(Composite::Layer, || [x.matmul(&p.w)]);
+    m.finish([(Role::Logits, &mm.act(Act::Sigmoid))])
+}
+
+#[test]
+fn cap_follows_matmul() {
+    let rules_at = |global, inner| {
+        let recipe = Recipe {
+            pins: Pins::all(BF16_FORM),
+            compute: global,
+            favor: Some("lanes_metal".into()),
+            scoped: vec![Scoped {
+                at: "layer.0".into(),
+                compute: Some(inner),
+                ..Scoped::default()
+            }],
+            ..Recipe::default()
+        };
+        let dev = Device::guess(&host()).with(&recipe);
+        let plan = lower(&layer_then_sigmoid(64, 64), 0, &[(Rows, 10)], &dev).unwrap();
+        plan.steps.iter().map(|s| s.rule).collect::<Vec<_>>()
+    };
+    let exact_mm = rules_at(Compute::Bf16, Compute::Exact);
+    assert_eq!(exact_mm, ["lanes_metal"], "Exact matmul, Bf16 tail");
+    let bf16_mm = rules_at(Compute::Exact, Compute::Bf16);
+    assert!(!bf16_mm.contains(&"lanes_metal"), "Bf16 matmul, Exact tail");
 }

@@ -619,7 +619,7 @@ fn thin_launches(t: &ThinMetal, step: &Step) -> Vec<Launch> {
 }
 
 /// The underlying matmul node for `at`, matching `sites::Finished`.
-fn matmul_node(tree: &Tree, at: T) -> Option<T> {
+pub(crate) fn matmul_node(tree: &Tree, at: T) -> Option<T> {
     if tree.site::<sites::Matmul>(at).is_some() {
         return Some(at);
     }
