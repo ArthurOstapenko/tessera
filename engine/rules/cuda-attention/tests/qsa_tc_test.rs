@@ -40,20 +40,21 @@ fn ragged_qsa_scaled(seqs: u64, ctx: u64, rows: u64, budget: u32, scale: u64) ->
     } else {
         DimExpr::Mul(Box::new(Rows.into()), Box::new(scale.into()))
     };
-    let pt = |role, ty| Port { role, ty };
+    let pt = |role, dims, dt| Port {
+        role,
+        ty: TensorType::new(dims, dt),
+    };
     let ins = m.entry_many(
         EntryKind::Step,
         &[
             pt(
                 Role::Tokens,
-                TensorType::new(vec![r.clone(), H.into(), D.into()], DType::F32),
+                vec![r.clone(), H.into(), D.into()],
+                DType::F32,
             ),
-            pt(
-                Role::Tokens,
-                TensorType::new(vec![r.clone(), D.into()], DType::F32),
-            ),
-            pt(Role::Slots, TensorType::new(vec![r.clone()], DType::U32)),
-            pt(Role::Positions, TensorType::new(vec![r], DType::U32)),
+            pt(Role::Tokens, vec![r.clone(), D.into()], DType::F32),
+            pt(Role::Slots, vec![r.clone()], DType::U32),
+            pt(Role::Positions, vec![r], DType::U32),
         ],
     );
     let kept_k = m.kept(TensorType::new([Seqs, Context, D], DType::F32));
@@ -73,39 +74,56 @@ fn ragged_qsa_scaled(seqs: u64, ctx: u64, rows: u64, budget: u32, scale: u64) ->
     m.finish([(Role::Keys, &out)])
 }
 
-#[test]
-fn qsa_tc_selection() {
-    let (g, pins) = (
-        ragged_qsa(2, 2048, 2048, 64),
-        Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM),
-    );
-    for rows in [1u64, 64, 2048] {
-        let sz = [(Seqs, 2), (Context, 2048), (Rows, rows)];
-        for arch in ["sm_75", "sm_80", "sm_90", "sm_120", "sm_121"] {
-            let ex = common::cuda_dev(arch, Compute::Exact).pinned(pins.clone());
-            let pick = |d: &Device| {
-                let p = lower(&g, 0, &sz, d).unwrap();
-                entry(
-                    &p.steps
-                        .iter()
-                        .find(|s| s.kernel.name() == "fast_qsa_batch")
-                        .unwrap()
-                        .kernel
-                        .source(),
-                )
-                .to_string()
-            };
-            assert_eq!(pick(&ex), "tessera_qsa_batch_v2");
-            assert_eq!(
-                pick(&ex.with_compute(Compute::Bf16)),
-                if arch == "sm_75" {
-                    "tessera_qsa_batch_v2"
-                } else {
-                    "tessera_qsa_batch_tc_v2"
-                }
-            );
+const V2: &str = "tessera_qsa_batch_v2";
+const TC: &str = "tessera_qsa_batch_tc_v2";
+
+fn with_block_cache(mut g: Graph) -> Graph {
+    let dims = vec![Seqs.into(), Context.into(), DimExpr::Const(128 / 4)];
+    g.kept.push(TensorType::new(dims, DType::F32));
+    for n in &mut g.nodes {
+        if let tessera_graph::Op::Qsa(ref mut q) = n.op {
+            q.block_cache = Some(1);
         }
     }
+    g
+}
+
+fn qsa_entry(g: &Graph, sz: &[(DimName, u64)], dev: &Device) -> String {
+    let p = lower(g, 0, sz, dev).unwrap();
+    entry(&common::step_named(&p, "fast_qsa_batch").kernel.source()).to_string()
+}
+
+fn assert_tc_selection(g: &Graph, ctx: u64, rows_list: &[u64]) {
+    let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
+    for &rows in rows_list {
+        let sz = [(Seqs, 2), (Context, ctx), (Rows, rows)];
+        for arch in ["sm_75", "sm_80", "sm_89", "sm_90", "sm_120", "sm_121"] {
+            let ex = common::cuda_dev(arch, Compute::Exact).pinned(pins.clone());
+            let want = if arch == "sm_75" { V2 } else { TC };
+            assert_eq!(qsa_entry(g, &sz, &ex), V2);
+            assert_eq!(qsa_entry(g, &sz, &ex.with_compute(Compute::Bf16)), want);
+        }
+    }
+}
+
+#[test]
+fn qsa_tc_selection() {
+    assert_tc_selection(&ragged_qsa(2, 2048, 2048, 64), 2048, &[1, 64, 2048]);
+    // Beyond L2 cache (512K keys), TC still wins.
+    let uncached = ragged_qsa(2, 524_288, 64, 2048);
+    assert_tc_selection(&uncached, 524_288, &[1]);
+    let long = with_block_cache(uncached);
+    assert_tc_selection(&long, 524_288, &[1, 8, 64]);
+    // Shared timing or required favor on sm_75 behaves cleanly.
+    let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
+    let bf = |a| common::cuda_dev(a, Compute::Bf16).pinned(pins.clone());
+    let sz = [(Seqs, 2), (Context, 524_288), (Rows, 1)];
+    let mut dev = bf("sm_121");
+    let scalar = lower(&long, 0, &sz, &dev.clone().with_compute(Compute::Exact)).unwrap();
+    dev.fit([(common::step_named(&scalar, "fast_qsa_batch"), 1.5e-4)]);
+    assert_eq!(qsa_entry(&long, &sz, &dev), TC);
+    let sm75 = bf("sm_75").favoring("fast_qsa").requiring_favored(true);
+    assert_eq!(qsa_entry(&long, &sz, &sm75), V2);
 }
 
 #[test]
@@ -136,24 +154,20 @@ fn qsa_tc_parity() {
         }
         let mut de = Device::guess(&cfg).pinned(pins.clone());
         de.kept = &kept::PAGED16;
-        let (pe, pt) = (
-            lower(&g, 0, &sz, &de).unwrap(),
-            lower(&g, 0, &sz, &de.clone().with_compute(Compute::Bf16)).unwrap(),
-        );
-        let init_pages = |r: &mut dyn tessera_run::Run, pl: &tessera_lower::Plan| {
+        let open_run = |d: &Device| {
+            let pl = lower(&g, 0, &sz, d).unwrap();
+            let mut r = open(pl.clone(), &cfg).unwrap();
             for slot in [pl.table, pl.index_table].into_iter().flatten() {
                 let pages: Vec<u8> = (0..slot.len as u32).flat_map(u32::to_le_bytes).collect();
                 r.held_mut().upload(slot, &pages).unwrap();
             }
+            r.load(0, w.view()).unwrap();
+            r
         };
         let (mut re, mut rt) = (
-            open(pe.clone(), &cfg).unwrap(),
-            open(pt.clone(), &cfg).unwrap(),
+            open_run(&de),
+            open_run(&de.clone().with_compute(Compute::Bf16)),
         );
-        init_pages(re.as_mut(), &pe);
-        init_pages(rt.as_mut(), &pt);
-        re.load(0, w.view()).unwrap();
-        rt.load(0, w.view()).unwrap();
         for (ci, ch) in chunks.iter().enumerate() {
             let vs: Vec<_> = ch.iter().map(Tensor::view).collect();
             let (ge, gt) = (
@@ -195,12 +209,17 @@ fn qsa_tc_knob() {
 }
 
 fn check_qsa_extra_knobs(g: &Graph, sz: &[(DimName, u64)], tc_def: &Device, ex_def: &Device) {
-    let mut ex = ex_def.clone();
-    ex.knobs.parse("fast_qsa:tc_min_blocks=5").unwrap();
-    let p_ex = lower(g, 0, sz, &ex).unwrap();
-    assert!(
-        !common::cuda_text(common::step_named(&p_ex, "fast_qsa_batch"))
-            .starts_with("#define QSA_TC_MIN_BLOCKS")
+    let no_def = |base: &Device, flag: &str, pref: &str| {
+        let mut d = base.clone();
+        d.knobs.parse(flag).unwrap();
+        let p = lower(g, 0, sz, &d).unwrap();
+        let src = common::cuda_text(common::step_named(&p, "fast_qsa_batch"));
+        assert!(!src.starts_with(pref));
+    };
+    no_def(
+        ex_def,
+        "fast_qsa:tc_min_blocks=5",
+        "#define QSA_TC_MIN_BLOCKS",
     );
     // Plan Rows=32 drives `rows=` scoping (not 64).
     let (g2, sz2) = (
@@ -225,24 +244,13 @@ fn check_qsa_extra_knobs(g: &Graph, sz: &[(DimName, u64)], tc_def: &Device, ex_d
         &["fast_qsa:keys_min_blocks=0", "fast_qsa:keys_min_blocks=13"],
         ("QSA_KEY_MIN_BLOCKS", 12),
     );
-    let mut tc_b = tc_def.clone();
-    tc_b.knobs.parse("fast_qsa:min_blocks=4").unwrap();
-    let p_tc_b = lower(g, 0, sz, &tc_b).unwrap();
-    assert!(
-        !common::cuda_text(common::step_named(&p_tc_b, "fast_qsa_batch"))
-            .starts_with("#define QSA_BATCH_MIN_BLOCKS")
+    no_def(
+        tc_def,
+        "fast_qsa:min_blocks=4",
+        "#define QSA_BATCH_MIN_BLOCKS",
     );
 
-    let mut g_inc = g.clone();
-    g_inc.kept.push(TensorType::new(
-        vec![Seqs.into(), Context.into(), DimExpr::Const(128 / 4)],
-        DType::F32,
-    ));
-    for n in &mut g_inc.nodes {
-        if let tessera_graph::Op::Qsa(ref mut q) = n.op {
-            q.block_cache = Some(1);
-        }
-    }
+    let g_inc = with_block_cache(g.clone());
     common::assert_min_blocks_knob(
         &g_inc,
         sz,

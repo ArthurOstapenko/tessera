@@ -380,6 +380,7 @@ fn qbatch_load(k: &FastQsaBatch, _: usize) -> Option<Load> {
     };
     if k.tc_bf16 {
         load.trip.bf16_flops = ops;
+        load.trip.fresh = 1.0;
     } else {
         load.trip.float = ops * 0.5;
     }
@@ -789,12 +790,16 @@ fn check_qsa_mode(tree: &Tree, at: T, tc_bf16: bool) -> Option<Result<Vec<Draft>
 }
 
 fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check_qsa_mode(tree, at, false)
-}
-
-fn check_qsa_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check_qsa_mode(tree, at, true)
+    let mut out = match check_qsa_mode(tree, at, false)? {
+        Ok(d) => d,
+        Err(e) => return Some(Err(e)),
+    };
+    if let Some(Ok(tc)) = check_qsa_mode(tree, at, true) {
+        let mut both: Vec<Draft> = tc.into_iter().map(|d| d.choice(0)).collect();
+        both.extend(out.into_iter().map(|d| d.choice(1)));
+        out = both;
+    }
+    Some(Ok(out))
 }
 
 cuda_rule!("fast_qsa", check = check_qsa);
-cuda_rule!("fast_qsa_tc", check = check_qsa_tc);
