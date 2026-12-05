@@ -329,9 +329,73 @@ pub(super) fn read_multi(pool: &mut Option<ReadPool>, spans: &[MultiSpan]) -> io
         .read_multi(spans)
 }
 
-pub(super) enum BgTask {
+pub(super) enum StoreState {
+    Idle(super::PleInner),
     Prefetch(std::thread::JoinHandle<super::PrefetchDone>),
     Warm(std::thread::JoinHandle<super::PleInner>),
+    Empty,
+}
+
+impl StoreState {
+    pub(super) fn is_busy(&self) -> bool {
+        !matches!(self, Self::Idle(_))
+    }
+
+    pub(super) fn take_idle(&mut self) -> super::PleInner {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Idle(inner) => inner,
+            Self::Prefetch(h) => h.join().expect("ple prefetch").rollback(),
+            Self::Warm(h) => h.join().expect("ple warm"),
+            Self::Empty => unreachable!("ple state empty"),
+        }
+    }
+
+    pub(super) fn reclaim(&mut self) -> &mut super::PleInner {
+        if !matches!(self, Self::Idle(_)) {
+            let inner = self.take_idle();
+            *self = Self::Idle(inner);
+        }
+        let Self::Idle(inner) = self else {
+            unreachable!();
+        };
+        inner
+    }
+
+    pub(super) fn take_prefetch(
+        &mut self,
+        rows: &[crate::Row],
+        filled: usize,
+    ) -> Option<io::Result<tessera_mem::Tensor>> {
+        if !matches!(self, Self::Prefetch(_)) {
+            return None;
+        }
+        let Self::Prefetch(h) = std::mem::replace(self, Self::Empty) else {
+            unreachable!();
+        };
+        let done = h.join().expect("ple prefetch");
+        if done.filled == filled && super::rows_match(&done.rows, rows) {
+            let width = done.inner.embed_dim;
+            *self = Self::Idle(done.inner);
+            return Some(
+                done.result
+                    .map(|out| tessera_mem::Tensor::f32(vec![filled, width], out)),
+            );
+        }
+        *self = Self::Idle(done.rollback());
+        None
+    }
+
+    pub(super) fn finish(&mut self) {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Prefetch(h) => {
+                let _ = h.join();
+            }
+            Self::Warm(h) => {
+                let _ = h.join();
+            }
+            Self::Idle(_) | Self::Empty => {}
+        }
+    }
 }
 
 impl super::TableReader {
@@ -386,8 +450,7 @@ impl super::PleInner {
             .max()
             .unwrap_or(1)
             .max(1);
-        let total_heads: usize = self.tables.iter().map(|t| t.cfg.heads()).sum();
-        let mut ids = vec![0u64; total_heads];
+        let mut ids = vec![0u64; self.total_heads()];
         let mut hist = Vec::with_capacity(max_ctx);
         let mut scratch: std::collections::HashMap<
             usize,
@@ -424,20 +487,8 @@ impl super::PleInner {
                 };
                 hist.push(t);
             }
-            let mut h_off = 0;
-            for (ti, table) in self.tables.iter().enumerate() {
-                let heads = table.cfg.heads();
-                table.hash_token(
-                    &hist,
-                    self.pad_token,
-                    self.stop_at_eos,
-                    &mut ids[h_off..h_off + heads],
-                );
-                for &id in &ids[h_off..h_off + heads] {
-                    self.jobs[ti].push((id, 0));
-                }
-                h_off += heads;
-            }
+            self.hash_tables(&hist, &mut ids);
+            self.queue_ids(&ids, None);
         }
         let mut any = false;
         for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
@@ -471,43 +522,21 @@ impl super::PleInner {
 }
 
 impl super::PleStore {
-    pub(super) fn reclaim(&mut self) -> &mut super::PleInner {
-        match self.bg.take() {
-            Some(BgTask::Prefetch(h)) => {
-                let mut done = h.join().expect("ple prefetch");
-                done.inner.tokens.truncate(done.saved_lens.len());
-                for (toks, len) in done.inner.tokens.iter_mut().zip(done.saved_lens) {
-                    toks.truncate(len);
-                }
-                done.inner.prev_pos.fill(u32::MAX);
-                self.inner = Some(done.inner);
-            }
-            Some(BgTask::Warm(h)) => {
-                self.inner = Some(h.join().expect("ple warm"));
-            }
-            None => {}
-        }
-        self.inner.as_mut().expect("ple inner present")
-    }
-
     /// Whether a background prefetch or warm task is in flight.
     pub fn is_busy(&self) -> bool {
-        self.bg.is_some()
+        self.state.is_busy()
     }
 
     /// Warms cache entries for `rows` without mutating token history.
     pub fn warm_cache(&mut self, rows: Vec<crate::Row>) {
-        if rows.is_empty() {
+        if rows.is_empty() || !self.state.reclaim().prepare_warm_rows(&rows) {
             return;
         }
-        if !self.reclaim().prepare_warm_rows(&rows) {
-            return;
-        }
-        let mut inner = self.inner.take().expect("ple inner present");
-        self.bg = Some(BgTask::Warm(std::thread::spawn(move || {
+        let mut inner = self.state.take_idle();
+        self.state = StoreState::Warm(std::thread::spawn(move || {
             let _ = inner.execute_warm();
             inner
-        })));
+        }));
     }
 }
 

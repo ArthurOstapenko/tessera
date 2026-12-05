@@ -13,7 +13,7 @@ use tessera_mem::Tensor;
 mod pool;
 #[cfg(test)]
 mod pool_test;
-use pool::{BgTask, MultiSpan, ReadPool, Span, advise_random, read_multi};
+use pool::{MultiSpan, ReadPool, Span, StoreState, advise_random, read_multi};
 
 /// On-disk row encoding for a PLE table.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -268,6 +268,17 @@ impl PleConfig {
         }
         None
     }
+
+    #[cfg(test)]
+    pub(crate) fn hash_token(&self, history: &[i32], ids: &mut [u64]) {
+        hash_all_tables(
+            self.tables.iter(),
+            history,
+            self.pad_token,
+            self.stop_at_eos,
+            ids,
+        );
+    }
 }
 
 /// Maximum byte span for coalesced disk reads.
@@ -292,7 +303,7 @@ struct TableReader {
     shards: Vec<ShardEntry>,
     uniform_scale: f32,
     has_shard_scales: bool,
-    cfg: Arc<PleTable>,
+    cfg: PleTable,
     row_dim: usize,
     disk_bytes: usize,
     cache_bytes: usize,
@@ -352,9 +363,30 @@ fn hash_table_token(
     }
 }
 
+fn hash_all_tables<'a>(
+    tables: impl IntoIterator<Item = &'a PleTable>,
+    history: &[i32],
+    pad_token: i32,
+    stop_at_eos: bool,
+    ids: &mut [u64],
+) {
+    let mut off = 0;
+    for table in tables {
+        let heads = table.heads();
+        hash_table_token(
+            table,
+            history,
+            pad_token,
+            stop_at_eos,
+            &mut ids[off..off + heads],
+        );
+        off += heads;
+    }
+}
+
 impl TableReader {
     fn open(
-        cfg: Arc<PleTable>,
+        cfg: PleTable,
         row_dim: usize,
         cache_rows: usize,
         open_files: &mut HashMap<PathBuf, Arc<File>>,
@@ -428,10 +460,6 @@ impl TableReader {
             return 0;
         }
         self.shards.partition_point(|s| s.row_end <= row_id)
-    }
-
-    fn hash_token(&self, history: &[i32], pad_token: i32, stop_at_eos: bool, ids: &mut [u64]) {
-        hash_table_token(&self.cfg, history, pad_token, stop_at_eos, ids);
     }
 
     fn decode(&self, raw: &[u8], fp8_scale: f32, dst: &mut [f32]) {
@@ -649,48 +677,27 @@ struct PrefetchDone {
     result: io::Result<Vec<f32>>,
 }
 
-struct PleHasher {
-    tables: Vec<Arc<PleTable>>,
-    pad_token: i32,
-    stop_at_eos: bool,
-}
-
-impl PleHasher {
-    fn hash_token(&self, history: &[i32], ids: &mut [u64]) {
-        let mut off = 0;
-        for table in &self.tables {
-            let h = table.heads();
-            hash_table_token(
-                table,
-                history,
-                self.pad_token,
-                self.stop_at_eos,
-                &mut ids[off..off + h],
-            );
-            off += h;
+impl PrefetchDone {
+    fn rollback(mut self) -> PleInner {
+        self.inner.tokens.truncate(self.saved_lens.len());
+        for (toks, len) in self.inner.tokens.iter_mut().zip(self.saved_lens) {
+            toks.truncate(len);
         }
+        self.inner.prev_pos.fill(u32::MAX);
+        self.inner
     }
 }
 
 /// Direct-mapped host cache and reader for PLE tables.
 pub struct PleStore {
-    hasher: PleHasher,
-    inner: Option<PleInner>,
-    bg: Option<BgTask>,
+    stateful: bool,
+    state: StoreState,
     hint: Option<Vec<Row>>,
 }
 
 impl Drop for PleStore {
     fn drop(&mut self) {
-        match self.bg.take() {
-            Some(BgTask::Prefetch(h)) => {
-                let _ = h.join();
-            }
-            Some(BgTask::Warm(h)) => {
-                let _ = h.join();
-            }
-            None => {}
-        }
+        self.state.finish();
     }
 }
 
@@ -699,6 +706,15 @@ fn rows_match(a: &[Row], b: &[Row]) -> bool {
         && a.iter()
             .zip(b)
             .all(|(x, y)| x.slot == y.slot && x.position == y.position && x.token == y.token)
+}
+
+fn pad_tail(out: &mut [f32], used: usize, filled: usize, width: usize) {
+    if let Some(last) = used.checked_sub(1) {
+        let last_off = last * width;
+        for r in used..filled {
+            out.copy_within(last_off..last_off + width, r * width);
+        }
+    }
 }
 
 impl PleInner {
@@ -726,11 +742,37 @@ impl PleInner {
         self.prev_pos[s] = u32::MAX;
     }
 
+    fn total_heads(&self) -> usize {
+        self.tables.iter().map(|t| t.cfg.heads()).sum()
+    }
+
+    fn hash_tables(&self, history: &[i32], ids: &mut [u64]) {
+        hash_all_tables(
+            self.tables.iter().map(|t| &t.cfg),
+            history,
+            self.pad_token,
+            self.stop_at_eos,
+            ids,
+        );
+    }
+
+    fn queue_ids(&mut self, ids: &[u64], row_base: Option<usize>) {
+        let dim = self.row_dim;
+        let mut h_off = 0;
+        for (ti, table) in self.tables.iter().enumerate() {
+            let heads = table.cfg.heads();
+            for (h, &id) in ids[h_off..h_off + heads].iter().enumerate() {
+                let dst_off = row_base.map_or(0, |b| b + (h_off + h) * dim);
+                self.jobs[ti].push((id, dst_off));
+            }
+            h_off += heads;
+        }
+    }
+
     fn fill_vec(&mut self, rows: &[Row], filled: usize) -> io::Result<Vec<f32>> {
         let width = self.embed_dim;
-        let dim = self.row_dim;
         let mut out = vec![0.0f32; filled * width];
-        let mut ids = vec![0u64; self.tables.iter().map(|t| t.cfg.heads()).sum()];
+        let mut ids = vec![0u64; self.total_heads()];
         for q in &mut self.jobs {
             q.clear();
         }
@@ -758,21 +800,8 @@ impl PleInner {
                 self.tokens[s].resize(pos + 1, self.pad_token);
             }
             self.tokens[s][pos] = tok;
-            let mut h_off = 0;
-            for (ti, table) in self.tables.iter().enumerate() {
-                let heads = table.cfg.heads();
-                table.hash_token(
-                    &self.tokens[s][..=pos],
-                    self.pad_token,
-                    self.stop_at_eos,
-                    &mut ids[h_off..h_off + heads],
-                );
-                let base = r * width + h_off * dim;
-                for (h, &id) in ids[h_off..h_off + heads].iter().enumerate() {
-                    self.jobs[ti].push((id, base + h * dim));
-                }
-                h_off += heads;
-            }
+            self.hash_tables(&self.tokens[s][..=pos], &mut ids);
+            self.queue_ids(&ids, Some(r * width));
             self.prev_pos[s] = row.position;
             last_idx_for_slot[s] = Some(r);
         }
@@ -786,12 +815,7 @@ impl PleInner {
             }
         }
 
-        if let Some(last) = rows.len().checked_sub(1) {
-            let last_off = last * width;
-            for r in rows.len()..filled {
-                out.copy_within(last_off..last_off + width, r * width);
-            }
-        }
+        pad_tail(&mut out, rows.len(), filled, width);
         Ok(out)
     }
 
@@ -803,31 +827,17 @@ impl PleInner {
 
     fn fill_tokens(&mut self, tokens: &[u32], filled: usize) -> io::Result<Tensor> {
         let width = self.embed_dim;
-        let dim = self.row_dim;
         let mut out = vec![0.0f32; filled * width];
+        let mut ids = vec![0u64; self.total_heads()];
         for q in &mut self.jobs {
             q.clear();
         }
         for (r, &tok) in tokens.iter().enumerate() {
-            let mut h_off = 0;
-            for (ti, table) in self.tables.iter().enumerate() {
-                let heads = table.cfg.heads();
-                let mut ids = vec![0u64; heads];
-                table.hash_token(&[tok as i32], self.pad_token, self.stop_at_eos, &mut ids);
-                let base = r * width + h_off * dim;
-                for (h, &id) in ids.iter().enumerate() {
-                    self.jobs[ti].push((id, base + h * dim));
-                }
-                h_off += heads;
-            }
+            self.hash_tables(&[tok as i32], &mut ids);
+            self.queue_ids(&ids, Some(r * width));
         }
         self.fetch_all(&mut out)?;
-        if let Some(last) = tokens.len().checked_sub(1) {
-            let last_off = last * width;
-            for r in tokens.len()..filled {
-                out.copy_within(last_off..last_off + width, r * width);
-            }
-        }
+        pad_tail(&mut out, tokens.len(), filled, width);
         Ok(Tensor::f32(vec![filled, width], out))
     }
 }
@@ -838,23 +848,17 @@ impl PleStore {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
         }
         let embed_dim = cfg.embed_dim();
+        let stateful = cfg.tables.iter().any(|t| !t.multipliers.is_empty());
         let n_tables = cfg.tables.len();
         let mut tables = Vec::with_capacity(n_tables);
-        let mut hash_tables = Vec::with_capacity(n_tables);
         let mut open_files = HashMap::new();
         for table in cfg.tables {
-            let shared = Arc::new(table);
-            hash_tables.push(Arc::clone(&shared));
-            let reader = TableReader::open(shared, cfg.row_dim, cfg.cache_rows, &mut open_files)?;
+            let reader = TableReader::open(table, cfg.row_dim, cfg.cache_rows, &mut open_files)?;
             tables.push(reader);
         }
         Ok(Self {
-            hasher: PleHasher {
-                tables: hash_tables,
-                pad_token: cfg.pad_token,
-                stop_at_eos: cfg.stop_at_eos,
-            },
-            inner: Some(PleInner {
+            stateful,
+            state: StoreState::Idle(PleInner {
                 tables,
                 pool: None,
                 pad_token: cfg.pad_token,
@@ -866,7 +870,6 @@ impl PleStore {
                 jobs: vec![Vec::new(); n_tables],
                 multi: Vec::new(),
             }),
-            bg: None,
             hint: None,
         })
     }
@@ -889,17 +892,17 @@ impl PleStore {
         if rows.is_empty() {
             return;
         }
-        let inner_ref = self.reclaim();
+        let inner = self.state.reclaim();
         // Only prefetch append-only continuations so rollback via truncate is lossless.
         if rows.iter().any(|r| {
             r.position == 0
-                || (r.position as usize) < inner_ref.tokens.get(r.slot as usize).map_or(0, Vec::len)
+                || (r.position as usize) < inner.tokens.get(r.slot as usize).map_or(0, Vec::len)
         }) {
             return;
         }
-        let mut inner = self.inner.take().expect("ple inner present");
+        let mut inner = self.state.take_idle();
         let saved_lens: Vec<usize> = inner.tokens.iter().map(Vec::len).collect();
-        self.bg = Some(BgTask::Prefetch(std::thread::spawn(move || {
+        self.state = StoreState::Prefetch(std::thread::spawn(move || {
             let result = inner.fill_vec(&rows, filled);
             PrefetchDone {
                 inner,
@@ -908,65 +911,40 @@ impl PleStore {
                 saved_lens,
                 result,
             }
-        })));
+        }));
     }
 
     /// Whether any table depends on prior token history (n-gram multipliers).
     pub fn is_stateful(&self) -> bool {
-        self.hasher.tables.iter().any(|t| !t.multipliers.is_empty())
+        self.stateful
     }
 
     /// Sequentially fills the direct cache prefix from disk.
     pub fn prewarm_direct(&mut self) -> io::Result<()> {
-        self.reclaim().prewarm_direct()
-    }
-
-    /// Each head's row id for the last token of `history`.
-    pub fn hash_token(&self, history: &[i32], ids: &mut [u64]) {
-        self.hasher.hash_token(history, ids);
+        self.state.reclaim().prewarm_direct()
     }
 
     /// Seeds `slot`'s token history with an adopted cached `prefix`.
     pub fn seed(&mut self, slot: u32, prefix: &[u32]) {
-        self.reclaim().seed(slot, prefix);
+        self.state.reclaim().seed(slot, prefix);
     }
 
     /// Fills `[filled, embed_dim]` embeddings for `rows`, padding tail.
     pub fn fill(&mut self, rows: &[Row], filled: usize) -> io::Result<Tensor> {
-        match self.bg.take() {
-            Some(BgTask::Prefetch(h)) => {
-                let mut done = h.join().expect("ple prefetch");
-                if done.filled == filled && rows_match(&done.rows, rows) {
-                    let width = done.inner.embed_dim;
-                    self.inner = Some(done.inner);
-                    return done.result.map(|out| Tensor::f32(vec![filled, width], out));
-                }
-                done.inner.tokens.truncate(done.saved_lens.len());
-                for (toks, len) in done.inner.tokens.iter_mut().zip(done.saved_lens) {
-                    toks.truncate(len);
-                }
-                done.inner.prev_pos.fill(u32::MAX);
-                self.inner = Some(done.inner);
-            }
-            Some(BgTask::Warm(h)) => {
-                self.inner = Some(h.join().expect("ple warm"));
-            }
-            None => {}
+        if let Some(res) = self.state.take_prefetch(rows, filled) {
+            return res;
         }
-        self.inner
-            .as_mut()
-            .expect("ple inner present")
-            .fill(rows, filled)
+        self.state.reclaim().fill(rows, filled)
     }
 
     /// Fills `[filled, embed_dim]` direct embeddings for `tokens`.
     pub fn fill_tokens(&mut self, tokens: &[u32], filled: usize) -> io::Result<Tensor> {
-        self.reclaim().fill_tokens(tokens, filled)
+        self.state.reclaim().fill_tokens(tokens, filled)
     }
 
     #[cfg(test)]
     pub(crate) fn table_stats(&mut self, table: usize) -> (usize, usize) {
-        let t = &self.reclaim().tables[table];
+        let t = &self.state.reclaim().tables[table];
         (t.files.len(), t.spans.len())
     }
 }

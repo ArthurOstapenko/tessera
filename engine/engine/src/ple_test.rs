@@ -47,9 +47,9 @@ fn ple_slot_reuse() {
         1,
         32,
     );
-    let mut store = PleStore::open(fp8_cfg).unwrap();
     let mut ids = [0u64; 16];
-    store.hash_token(&[5], &mut ids);
+    fp8_cfg.hash_token(&[5], &mut ids);
+    let mut store = PleStore::open(fp8_cfg).unwrap();
     let out = store.fill(&[row(0, 5, 0)], 1).unwrap();
     let expected: Vec<f32> = ids
         .iter()
@@ -65,10 +65,9 @@ fn ple_hash_orders() {
     cfg.tables[0].multipliers = vec![3, 5, 7, 11];
     cfg.tables[0].offsets = vec![0, 10, 20, 30, 40, 50];
     cfg.tables[0].vocab_sizes = vec![7, 9, 7, 9, 7, 9];
-    let store = PleStore::open(cfg).unwrap();
-    // The 4-gram reaches back to the EOS.
     let mut ids = [0u64; 6];
-    store.hash_token(&[15, 4, 6, 8], &mut ids);
+    cfg.hash_token(&[15, 4, 6, 8], &mut ids);
+    let _store = PleStore::open(cfg).unwrap();
     let two = (8 * 3) ^ (6 * 5);
     let three = two ^ (4 * 7);
     let four = three ^ (15 * 11);
@@ -103,7 +102,7 @@ fn engram_row_scale() {
 
     // With `stop_at_eos=false`, `pad_token` does not truncate history.
     let mut ids = [0u64; 8];
-    store.hash_token(&[3, 31, 7], &mut ids);
+    cfg.hash_token(&[3, 31, 7], &mut ids);
     for (ti, tbl) in cfg.tables.iter().enumerate() {
         let lut = tbl.token_map.as_ref().unwrap();
         let m0 = i64::from(lut[7]) * tbl.multipliers[0];
@@ -176,20 +175,11 @@ fn ple_parallel_spans() {
             }
         }
     };
-    let mut store = PleStore::open(cfg.clone()).unwrap();
+    let mut store = PleStore::open(cfg).unwrap();
     check(store.fill(&c0, 64).unwrap().floats().unwrap(), 1);
-    let mut want_id = [0u64; 1];
-    PleStore::open(cfg)
-        .unwrap()
-        .hash_token(&[1234], &mut want_id);
     store.set_hint(c1.clone());
     store.start_hint(|n| n);
-    let mut got_id = [0u64; 1];
-    store.hash_token(&[1234], &mut got_id);
-    assert_eq!(got_id, want_id);
     check(store.fill(&c1, 64).unwrap().floats().unwrap(), 101);
-    store.hash_token(&[1234], &mut got_id);
-    assert_eq!(got_id, want_id);
     assert!(store.fill(&[row(0, vocab - 1, 128)], 1).is_ok());
     let short_path = dir.join("short.bin");
     std::fs::write(&short_path, vec![0u8; 32]).unwrap();
@@ -234,15 +224,10 @@ fn ple_prefetch_rollback() {
     let leaked = polluted.fill(&actual, 1).unwrap();
     assert_ne!(want.floats().unwrap(), leaked.floats().unwrap());
 
-    let mut pref = PleStore::open(cfg.clone()).unwrap();
+    let mut pref = PleStore::open(cfg).unwrap();
     pref.fill(&c0, 4).unwrap();
     pref.set_hint(spec.to_vec());
     pref.start_hint(|n| n);
-    let mut ids_during = [0u64; 4];
-    let mut ids_ref = [0u64; 4];
-    pref.hash_token(&[10, 20, 30], &mut ids_during);
-    clean.hash_token(&[10, 20, 30], &mut ids_ref);
-    assert_eq!(ids_during, ids_ref);
     let got = pref.fill(&actual, 1).unwrap();
     assert_eq!(got.floats().unwrap(), want.floats().unwrap());
 }
@@ -416,13 +401,13 @@ fn ple_sharded_tables() {
         2,
         128,
     );
-    let mut store = PleStore::open(cfg).unwrap();
+    let mut store = PleStore::open(cfg.clone()).unwrap();
     assert_eq!(store.table_stats(0).0, 2);
     let seq = [row(0, 5, 0), row(0, 11, 1), row(0, 23, 2), row(0, 41, 3)];
     let mut want = Vec::new();
     for pos in 0..4 {
         let mut ids = [0u64; 4];
-        store.hash_token(&[5, 11, 23, 41][..=pos], &mut ids);
+        cfg.hash_token(&[5, 11, 23, 41][..=pos], &mut ids);
         for id in ids {
             want.extend_from_slice(&rows[id as usize]);
         }
