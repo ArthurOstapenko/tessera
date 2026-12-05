@@ -36,24 +36,18 @@ impl KflyMeldConfig {
     }
 }
 
-struct KflyTapWeights {
-    in_signs: Vector,
-    keep_table: Embed,
-    swap_table: Embed,
-    sign_table: Embed,
-}
+struct KflyTapWeights(Vector, Embed, Embed);
 
 impl KflyTapWeights {
     fn declare(m: &Model, p: &mut Vec<PathSeg>) -> Self {
         let hid: DimExpr = Hidden.into();
         let exp: DimExpr = Experts.into();
         let one: DimExpr = 1u64.into();
-        Self {
-            in_signs: part(m, p, "in_signs", std::slice::from_ref(&hid)),
-            keep_table: part(m, p, "keep_table", &[exp.clone(), one.clone()]),
-            swap_table: part(m, p, "swap_table", &[exp.clone(), one]),
-            sign_table: part(m, p, "sign_table", &[exp, hid]),
-        }
+        Self(
+            part(m, p, "in_signs", std::slice::from_ref(&hid)),
+            part(m, p, "swap_table", &[exp.clone(), one]),
+            part(m, p, "sign_table", &[exp, hid]),
+        )
     }
 }
 
@@ -92,13 +86,19 @@ impl KflyMeldWeights {
         }
     }
 
+    fn embed_top1(m: &Model, top_ids: &Tensor, table: &Embed, w: DimExpr) -> Tensor {
+        m.embed(top_ids, table)
+            .slice(1, 0u64, 1u64)
+            .reshape(vec![Rows.into(), w])
+    }
+
     /// Melds a tapped hidden row using top-1 routing.
     pub(super) fn apply_tap(
         &self,
         m: &Model,
         c: &Config,
         hidden: &Tensor,
-        top1_u32: &Tensor,
+        top_ids: &Tensor,
         ti: usize,
     ) -> Tensor {
         let hid_dim = c.stack.hidden;
@@ -106,15 +106,14 @@ impl KflyMeldWeights {
         let tw = &self.taps[ti];
         let rows_x_blocks: DimExpr = DimExpr::Dim(Rows) * (hid_dim / 128);
         let xh = hidden
-            .mul_vector(&tw.in_signs)
+            .mul_vector(&tw.0)
             .reshape(vec![rows_x_blocks, 128u64.into()])
             .matmul(&self.h128)
             .reshape(vec![Rows.into(), hid_dim.into()]);
         let half = hid_dim / 2;
         let sw = xh.slice(1, half, half).concat(&xh.slice(1, 0u64, half));
-        let keep = m.embed(top1_u32, &tw.keep_table).expand(1, Hidden);
-        let swap = m.embed(top1_u32, &tw.swap_table).expand(1, Hidden);
-        let sgn = m.embed(top1_u32, &tw.sign_table);
-        xh.mul(&keep).add(&sw.mul(&swap)).mul(&sgn)
+        let swap = Self::embed_top1(m, top_ids, &tw.1, 1u64.into()).expand(1, Hidden);
+        let sgn = Self::embed_top1(m, top_ids, &tw.2, Hidden.into());
+        sw.add(&xh.scale(-1.0)).mul(&swap).add(&xh).mul(&sgn)
     }
 }

@@ -202,8 +202,10 @@ pub struct Config {
     pub embed_norm: bool,
     /// On-load quantization mode for eligible BF16 linear weights.
     pub quant: DraftQuant,
-    /// Optional per-tap SwiGLU KFly Level-3 unmixer intermediate width.
+    /// Optional per-tap SwiGLU KFly adapter intermediate width.
     pub kfly_tap_ffn: Option<u64>,
+    /// Feed `rms_norm(x)` to adapter `up` for fused gate+up.
+    pub kfly_ad_norm_up: bool,
 }
 
 /// Evenly spaced 0-based target layer indices for `draft_layers`.
@@ -348,6 +350,7 @@ impl Config {
                 }
             });
         let embed_norm: bool = k.or(&["dflash_config.embed_norm"], false);
+        let kfly_ad_norm_up: bool = k.or(&["dflash_config.kfly_adapter_norm_up"], false);
         let quant = match k
             .or::<Option<String>>(&["dflash_config.quant"], None)
             .as_deref()
@@ -387,6 +390,7 @@ impl Config {
             embed_norm,
             quant,
             kfly_tap_ffn: None,
+            kfly_ad_norm_up,
         }
     }
 

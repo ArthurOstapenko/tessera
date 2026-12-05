@@ -423,17 +423,12 @@ impl<E: ExpertSet> Routed for MoeOf<E> {
         h: &Tensor,
         taps: &CalibTaps,
     ) -> (Tensor, Option<Tensor>) {
-        let probs = h.matmul(&self.router).softmax();
-        let top1 = probs.top_k(1u64).reshape(vec![Rows.into()]);
-        let ids = probs.top_k(TopK);
-        let mut gates = probs.take(&ids);
-        if c.norm_topk_prob {
-            gates = gates.unit_sum();
-        }
+        let picks = route(&self.router, h, c.norm_topk_prob);
+        let top_ids = picks[0].clone();
         let shared = || self.shared.apply_tapped(h);
         (
-            routed_calib(m, &self.experts, h, [ids, gates], shared, taps),
-            Some(top1),
+            routed_calib(m, &self.experts, h, picks, shared, taps),
+            Some(top_ids),
         )
     }
 
@@ -659,8 +654,8 @@ fn run<R: Routed>(
                     let r1 = top1_opt
                         .as_ref()
                         .expect("top1 captured")
-                        .reshape(vec![Rows.into(), 1u64.into()])
-                        .cast(DType::F32);
+                        .cast(DType::F32)
+                        .slice(1, 0u64, 1u64);
                     sink.record(router_id, &r1);
                 }
             }

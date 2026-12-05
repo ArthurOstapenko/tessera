@@ -51,10 +51,11 @@ impl KflyTapAdapter {
         for (ti, lay) in self.taps.iter().enumerate() {
             let x = ctx_taps.slice(1, ti as u64 * th, th);
             let xn = x.clone().rms_norm(&lay.norm, c.eps);
+            let up_in = if c.kfly_ad_norm_up { &xn } else { &x };
             let g = xn
                 .matmul(&lay.ffn.gate)
                 .act(Act::Silu)
-                .mul(&x.matmul(&lay.ffn.up));
+                .mul(&up_in.matmul(&lay.ffn.up));
             parts.push(g.matmul(&lay.ffn.down));
         }
         parts

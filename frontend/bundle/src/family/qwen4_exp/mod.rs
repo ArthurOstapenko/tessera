@@ -250,7 +250,7 @@ pub(crate) fn rules_for(
             rules.push(("kfly.head_signs".into(), "kfly.head_signs".into()));
         }
         for ti in 0..kc.tap_layers.len() {
-            for field in ["in_signs", "keep_table", "swap_table", "sign_table"] {
+            for field in ["in_signs", "swap_table", "sign_table"] {
                 let k = format!("kfly.tap.{ti}.{field}");
                 rules.push((k.clone(), k));
             }
