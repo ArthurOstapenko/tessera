@@ -172,20 +172,6 @@ fn small_slices(cfg: &Config, rotated: bool) -> Vec<Slice> {
 }
 
 #[test]
-fn small_rules_resolve() {
-    let mut cfg = Config::small();
-    (cfg.stack.hidden, cfg.stack.ffn) = (256, 128);
-    for (g, rotated) in [
-        (stepper::<Coded>(&cfg), true),
-        (stepper::<Plain>(&cfg), false),
-    ] {
-        let slices = small_slices(&cfg, rotated);
-        let claims = crate::names::resolve(&g, &slices, &[&rules(&cfg, rotated)]).unwrap();
-        assert_eq!(claims.len(), g.weights.len());
-    }
-}
-
-#[test]
 fn parses_inkling2_small() {
     let mut v: serde_json::Value = serde_json::from_str(TEXT).unwrap();
     v["model_type"] = "inkling2".into();
@@ -230,20 +216,28 @@ fn parses_inkling2_small() {
 }
 
 #[test]
-fn non_looped_rules_resolve() {
-    let mut cfg = Config::small();
-    (cfg.stack.hidden, cfg.stack.ffn) = (256, 128);
-    (cfg.loop_start, cfg.loop_end, cfg.loop_passes, cfg.gate_rank) = (0, 0, 1, 0);
-    assert!(!cfg.is_looped());
-    assert_eq!(cfg.n_virtual_layers(), 8);
-    for (g, rotated) in [
-        (stepper::<Coded>(&cfg), true),
-        (program::<Coded>(&cfg), true),
-        (stepper::<Plain>(&cfg), false),
-    ] {
-        let slices = small_slices(&cfg, rotated);
-        let claims = crate::names::resolve(&g, &slices, &[&rules(&cfg, rotated)]).unwrap();
-        assert_eq!(claims.len(), g.weights.len());
+fn small_rules_resolve() {
+    let mut looped = Config::small();
+    (looped.stack.hidden, looped.stack.ffn) = (256, 128);
+    let mut flat = looped.clone();
+    (
+        flat.loop_start,
+        flat.loop_end,
+        flat.loop_passes,
+        flat.gate_rank,
+    ) = (0, 0, 1, 0);
+    assert!(!flat.is_looped());
+    assert_eq!(flat.n_virtual_layers(), 8);
+    for cfg in [looped, flat] {
+        for (g, rotated) in [
+            (stepper::<Coded>(&cfg), true),
+            (program::<Coded>(&cfg), true),
+            (stepper::<Plain>(&cfg), false),
+        ] {
+            let slices = small_slices(&cfg, rotated);
+            let claims = crate::names::resolve(&g, &slices, &[&rules(&cfg, rotated)]).unwrap();
+            assert_eq!(claims.len(), g.weights.len());
+        }
     }
 }
 

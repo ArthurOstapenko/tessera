@@ -1,9 +1,8 @@
 use crate::family::mla::config;
-use crate::mtp::{mtp_pins, rules};
+use crate::mtp::headless_rules;
 use crate::names::resolve;
 use crate::repack::Streamed;
 use tessera_checkpoint::{Error, Offer, Slice, Stored};
-use tessera_engine::block::MXFP8;
 use tessera_engine::form::named;
 use tessera_engine::mla::{Moe, RotatedMoe};
 use tessera_engine::{PathSeg, Weight, mtp_model};
@@ -83,64 +82,6 @@ fn mock_slices(
     slices
 }
 
-fn check_head_mxfp8() {
-    let seg = |s: &str| PathSeg::Field(s.into());
-    let (head, embed, router) = ([seg("head")], [seg("embed")], [seg("moe"), seg("router")]);
-    let mut target = config(GLM_CONFIG, 1, 8).unwrap();
-    let r = rules(target.stack.layers, true, true);
-    let pins_for = |t: &tessera_engine::mla::Config, hs: Stored| {
-        let g = mtp_model::stepper::<RotatedMoe>(&mtp_model::config(t, true));
-        let off = MockOffer(mock_slices(&g, &r, Stored::BF16, hs));
-        let p = mtp_pins(&g, &off, &[&r]).unwrap();
-        (g, off, p)
-    };
-    let (_, _, np) = pins_for(&target, Stored::Form(&MXFP8));
-    assert!(!np.mixed.is_empty(), "MTP pins keep mixed widths");
-    assert_eq!(
-        (np.form(&head).name(), np.form(&embed).name()),
-        ("mxfp8", "bf16")
-    );
-    assert_eq!(pins_for(&target, Stored::BF16).2.form(&head).name(), "bf16");
-    target.stack.hidden = 512;
-    let (g_wide, wide_bf16, wp) = pins_for(&target, Stored::BF16);
-    assert_eq!(
-        (
-            wp.form(&head).name(),
-            wp.form(&embed).name(),
-            wp.form(&router).name()
-        ),
-        ("int4_g32", "bf16", "bf16")
-    );
-    let head_at = g_wide.weights.iter().position(|w| w.path == head).unwrap() as u32;
-    let s = Streamed {
-        graph: g_wide,
-        offer: Box::new(wide_bf16),
-        rules: r.clone(),
-        pins: wp,
-    };
-    let mw = crate::Weights::Streamed(Box::new(s));
-    let mut got_head = None;
-    mw.each_share(
-        |at| (at == head_at).then_some(tessera_engine::WeightShare::axis(0, 0, 32)),
-        |at, w| -> Result<(), Error> {
-            if at == head_at
-                && let Weight::Packed(f, b) = w
-            {
-                got_head = Some((f.name(), b.len()));
-            }
-            Ok(())
-        },
-    )
-    .unwrap();
-    let exp = 32 * named("int4_g32").unwrap().bytes(512);
-    assert_eq!(got_head, Some(("int4_g32", exp)));
-    target.stack.hidden = 256;
-    assert_eq!(
-        pins_for(&target, Stored::BF16).2.form(&head).name(),
-        "int4_g32"
-    );
-}
-
 /// Writes one minimal safetensors file with zero-filled tensors.
 fn write_st(path: &std::path::Path, entries: &[(&str, &str, &[usize])]) {
     let bufs: Vec<Vec<u8>> = entries
@@ -195,8 +136,8 @@ fn check_missing_mtp() {
     }
     // Present MTP dense shard and expert index, missing expert codes.
     let target = config(GLM_CONFIG, 1, 8).unwrap();
-    let g = mtp_model::stepper::<Moe>(&mtp_model::config(&target, false));
-    let r = rules(78, false, false);
+    let g = mtp_model::headless_stepper::<Moe>(&mtp_model::config(&target, false));
+    let r = headless_rules(78, false, false, true);
     let dense: Vec<_> = mock_slices(&g, &r, Stored::F32, Stored::F32)
         .into_iter()
         .filter(|s| {
@@ -237,10 +178,10 @@ fn mtp_names_resolve() {
     for (rot, idx) in [(true, true), (false, false)] {
         let mc = mtp_model::config(&target, idx);
         let g = match rot {
-            true => mtp_model::stepper::<RotatedMoe>(&mc),
-            false => mtp_model::stepper::<Moe>(&mc),
+            true => mtp_model::headless_stepper::<RotatedMoe>(&mc),
+            false => mtp_model::headless_stepper::<Moe>(&mc),
         };
-        let r = rules(layer, idx, rot);
+        let r = headless_rules(layer, idx, rot, true);
         let slices = mock_slices(&g, &r, Stored::F32, Stored::F32);
         assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
         assert_eq!(crate::family::mla::has_rotated_experts(&slices), rot);
@@ -257,7 +198,6 @@ fn mtp_names_resolve() {
             }
         }
     }
-    check_head_mxfp8();
     check_missing_mtp();
     check_qwen4_mtp();
 }
@@ -278,7 +218,9 @@ fn check_qwen4_mtp() {
         let slices = mock_slices(&g, &r, Stored::BF16, Stored::BF16);
         assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
         if !rot {
-            let pins = crate::mtp::qwen4_mtp_pins(&g, &MockOffer(slices), &[&r]).unwrap();
+            let off = MockOffer(slices);
+            let pins = crate::mtp::qwen4_mtp_pins(&g, &off, &[&r]).unwrap();
+            assert!(!pins.mixed.is_empty(), "MTP pins keep mixed widths");
             let f = |p: &[&str]| {
                 let segs: Vec<_> = p.iter().map(|s| PathSeg::Field((*s).into())).collect();
                 pins.form(&segs).name()
@@ -287,6 +229,30 @@ fn check_qwen4_mtp() {
                 (f(&["embed"]), f(&["moe", "router"]), f(&["fc_hidden"])),
                 ("bf16", "bf16", "mxfp8")
             );
+            let fc = [PathSeg::Field("fc_hidden".into())];
+            let fc_at = g.weights.iter().position(|w| w.path == fc).unwrap() as u32;
+            let s = Streamed {
+                graph: g,
+                offer: Box::new(off),
+                rules: r,
+                pins,
+            };
+            let mut got = None;
+            crate::Weights::Streamed(Box::new(s))
+                .each_share(
+                    |at| (at == fc_at).then_some(tessera_engine::WeightShare::axis(0, 0, 32)),
+                    |at, w| -> Result<(), Error> {
+                        if at == fc_at
+                            && let Weight::Packed(f, b) = w
+                        {
+                            got = Some((f.name(), b.len()));
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let rows = 32 * named("mxfp8").unwrap().bytes(256);
+            assert_eq!(got, Some(("mxfp8", rows)));
         }
     }
     let mut dense_cfg = q4::mtp_config(&q4::Config::tiny());

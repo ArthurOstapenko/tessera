@@ -1,6 +1,6 @@
 use crate::arch::{Ask, spot};
 use crate::family::mla::{config, rules};
-use crate::family::qwen4_exp::{parse_config, ple, prefix_of, rules as qwen4_rules, rules_with};
+use crate::family::qwen4_exp::{parse_config, ple, prefix_of, rules_for};
 use crate::names::resolve;
 use crate::{Overrides, Stream, Weights};
 use std::collections::HashMap;
@@ -126,24 +126,12 @@ impl Stream for Ints {
 }
 
 #[test]
-fn config_reads_ple() {
-    let c = parse_config(QWEN4_EXP, [1, 16]).unwrap();
-    let p = c.ple.as_ref().unwrap();
+fn ple_sizes_from_config() {
+    let p = parse_config(QWEN4_EXP, [1, 16]).unwrap().ple.unwrap();
     assert_eq!(
         (p.layers.as_slice(), p.dim, p.dilation, p.heads),
         (&[1][..], 12, 4, 6)
     );
-    let rules = qwen4_rules(&c, false);
-    assert!(rules.iter().any(|(from, _)| from == "layers.1.ple.conv"));
-    assert!(
-        !rules
-            .iter()
-            .any(|(from, _)| from.starts_with("layers.0.ple"))
-    );
-}
-
-#[test]
-fn ple_sizes_from_config() {
     let dir = tessera_testkit::scratch(&format!("{}-qwen4-exp-ple", std::process::id()));
     std::fs::create_dir_all(dir.join("ple")).unwrap();
     std::fs::write(dir.join("ple/exlr8-ple-L001.bin"), [0u8; 4]).unwrap();
@@ -212,7 +200,7 @@ fn write_nvfp4_qwen4(dir: &std::path::Path) {
     std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
     let c = parse_config(cfg, [1, 8]).unwrap();
     let g = tessera_engine::qwen4_exp::stepper::<tessera_engine::qwen4_exp::Moe>(&c);
-    let rules = qwen4_rules(&c, false);
+    let rules = rules_for(&c, false, "model.language_model", &Default::default());
     let (mut hdr, mut data) = (serde_json::Map::new(), Vec::new());
     let mut add = |k: String, dt: &str, sh: Vec<usize>, b: &[u8]| {
         let a = data.len();
@@ -539,7 +527,7 @@ fn qwen4_dense_rules() {
     );
     let g = qwen4_program::<DenseMlp>(&c);
     for lm in ["model", "model.language_model"] {
-        let rules = rules_with(&c, false, lm);
+        let rules = rules_for(&c, false, lm, &Default::default());
         let slices: Vec<Slice> = g
             .weights
             .iter()
@@ -622,7 +610,7 @@ fn qwen4_moe_ple() {
     assert!(parse_config(&QWEN4_MOE.replace("[3,1,3]", "[0]"), [1, 16]).is_err());
     assert!(parse_config(&QWEN4_MOE.replace("[3,1,3]", "[4]"), [1, 16]).is_err());
 
-    let rules = rules_with(&c, false, "model.language_model");
+    let rules = rules_for(&c, false, "model.language_model", &Default::default());
     for layer in [0, 2] {
         assert!(
             rules

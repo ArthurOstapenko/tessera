@@ -143,16 +143,6 @@ arch!(
     vision: crate::family::qwen35::vision,
 );
 
-/// Maps Qwen4 weight paths to multimodal HF stems.
-pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
-    rules_with(c, rotated, LM)
-}
-
-/// Maps Qwen4 weight paths under prefix `lm`.
-pub fn rules_with(c: &Config, rotated: bool, lm: &str) -> Vec<Rule> {
-    rules_for(c, rotated, lm, &HashSet::new())
-}
-
 const HC: &str = "norm=hc_norm down=input_mix_weight_down up=input_mix_weight_up";
 const HC_INJ: &str =
     "norm=hc_norm down=input_mix_weight_down up=input_mix_weight_up inject=block_inject_weight";

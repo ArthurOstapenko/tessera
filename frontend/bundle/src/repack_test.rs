@@ -1,4 +1,4 @@
-use crate::repack::{self, MatrixDims, Repack};
+use crate::repack::{self, MatrixDims};
 use crate::{Bundle, Weights, repack_weights};
 use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::form::{BF16_FORM, Load, named};
@@ -35,6 +35,8 @@ fn check_slices(wf: impl Fn() -> Weight, [r, c]: [usize; 2], v: &[f32]) -> (Vec<
     let cs = pack_bytes(wf(), sh, Some(WeightShare::axis(1, c0, cn)), mx);
     assert_eq!(cs, mx.pack(&col_slice(v, r, c, c0, cn)));
     assert_eq!(pack_bytes(wf(), sh, None, i4), i4.pack(v));
+    let ri = pack_bytes(wf(), sh, Some(WeightShare::axis(0, r0, rn)), i4);
+    assert_eq!(ri, i4.pack(&v[r0 * c..(r0 + rn) * c]));
     (full, rs)
 }
 
@@ -65,7 +67,7 @@ fn toy_bundle(hidden: u64, ffn: u64) -> Bundle {
 
 #[test]
 fn repacks_forms() {
-    let (mxfp8, int4) = (named("mxfp8").unwrap(), named("int4_g32").unwrap());
+    let mxfp8 = named("mxfp8").unwrap();
     let dims @ [rows, cols] = [32, 512];
     let f32s: Vec<f32> = (0..rows * cols)
         .map(|i| {
@@ -87,7 +89,6 @@ fn repacks_forms() {
     let rs = Some(WeightShare::axis(0, 8, 16));
     let wf = Weight::Floats(Tensor::f32(vec![rows, cols], f32s.clone()));
     assert_eq!(pack_bytes(wf, (None, dims), rs, mxfp8), r_slice);
-    assert!(Repack::into(int4).fits([32, 64]) && !Repack::into(int4).fits([32, 16]));
 
     // 3D `[experts, rows, cols]` MXFP8 repacking across EP/TP shares.
     let e3 = (Some(4), [8, cols]);

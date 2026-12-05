@@ -421,14 +421,6 @@ impl Offer for Df2pOffer {
         self.read_bytes(e.offset + (r0 * rb) as u64, rcnt * rb)
     }
 
-    fn packed_share(
-        &self,
-        name: &str,
-        rows: (usize, usize),
-    ) -> std::result::Result<Vec<u8>, CkptError> {
-        self.packed_rows(name, rows)
-    }
-
     fn packed_axis(
         &self,
         name: &str,

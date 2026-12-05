@@ -87,16 +87,7 @@ impl Weights {
         &self,
         take: impl FnMut(u32, &Weight) -> Result<(), E>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.each_rows(|_| None, take)
-    }
-
-    /// As `each`. Streams read only the kept `rows`.
-    pub fn each_rows<E: Into<Box<dyn Error + Send + Sync>>>(
-        &self,
-        rows: impl Fn(u32) -> Option<(usize, usize)>,
-        take: impl FnMut(u32, &Weight) -> Result<(), E>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.each_share(|at| rows(at).map(|(f, c)| WeightShare::axis(0, f, c)), take)
+        self.each_share(|_| None, take)
     }
 
     /// As `each`. Streams read only the kept share slice.

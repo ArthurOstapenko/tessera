@@ -196,14 +196,6 @@ impl Offer for Overlay<'_> {
         self.source(name).packed_rows(name, rows)
     }
 
-    fn packed_share(
-        &self,
-        name: &str,
-        rows: (usize, usize),
-    ) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {
-        self.source(name).packed_share(name, rows)
-    }
-
     fn packed_axis(
         &self,
         name: &str,
@@ -704,14 +696,6 @@ impl Offer for MeldedOffer {
     }
 
     fn packed_rows(
-        &self,
-        name: &str,
-        rows: (usize, usize),
-    ) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {
-        self.read_packed(name, rows, None)
-    }
-
-    fn packed_share(
         &self,
         name: &str,
         rows: (usize, usize),

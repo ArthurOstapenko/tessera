@@ -15,16 +15,6 @@ use tessera_engine::{qwen4_exp as qwen4_model, qwen35 as qwen35_model};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-/// MTP weight forms, quantizing eligible float head to INT4/MXFP8.
-pub(crate) fn mtp_pins(graph: &Graph, offer: &dyn Offer, rules: &[&[Rule]]) -> Result<Pins> {
-    let head = [Repack::int4_g32(), Repack::mxfp8()];
-    repack::pins(graph, offer, 1, rules, |path, dims| {
-        matches!(path, [PathSeg::Field(f)] if f == "head")
-            .then(|| Repack::first_fit(&head, dims))
-            .flatten()
-    })
-}
-
 /// Loaded target bundle paired with its native MTP drafter.
 pub struct Mtp {
     pub target: Bundle,
@@ -35,7 +25,12 @@ pub struct Mtp {
 }
 
 /// Weight-name rules for headless MLA MTP layer `layer`.
-fn headless_rules(layer: u64, indexed: bool, rotated: bool, has_embed: bool) -> Vec<Rule> {
+pub(crate) fn headless_rules(
+    layer: u64,
+    indexed: bool,
+    rotated: bool,
+    has_embed: bool,
+) -> Vec<Rule> {
     let at = format!("model.layers.{layer}");
     let mut out = Vec::new();
     push_rules(
@@ -55,13 +50,6 @@ fn headless_rules(layer: u64, indexed: bool, rotated: bool, has_embed: bool) -> 
         &mut out,
     );
     moe_rules(layer, "moe", rotated, &mut out);
-    out
-}
-
-/// Weight-name rules for MLA MTP layer `layer`.
-pub fn rules(layer: u64, indexed: bool, rotated: bool) -> Vec<Rule> {
-    let mut out = headless_rules(layer, indexed, rotated, true);
-    out.push(("head".into(), "lm_head".into()));
     out
 }
 
@@ -202,7 +190,7 @@ pub fn load(
     let hint = format!(
         "checkpoint lacks complete MTP layer {layer} weights. Drop --mtp to serve the target model alone."
     );
-    let pins = mtp_pins(&g, off.as_ref(), &[&rules])
+    let pins = repack::pins(&g, off.as_ref(), 1, &[&rules], |_, _| None)
         .map_err(|e| crate::names::context(e, &label, Some(&hint)))?;
     args.finish((mtp_model::tap_layer(&cfg), layer), (g, off, rules, pins))
 }

@@ -26,16 +26,6 @@ impl Repack {
         })
     }
 
-    /// Repack into `form` using its own storage block alignment.
-    #[cfg(test)]
-    pub(crate) fn into(form: &'static dyn Load) -> Self {
-        Self {
-            form,
-            align: [1, form.align()],
-            min_cols: 0,
-        }
-    }
-
     /// Repack into MXFP8 with `fast_mm` tile alignment.
     pub(crate) fn mxfp8() -> Option<Self> {
         Self::named("mxfp8", [16, 256], 0)
