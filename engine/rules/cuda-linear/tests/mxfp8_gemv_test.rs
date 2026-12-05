@@ -1,32 +1,24 @@
 //! Tests for ReLU^2-fused MXFP8 decode GEMV rule.
 
+mod common;
+
+use common::{cuda_settings, cuda_sized};
 use tessera_cuda_linear as _;
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, Graph, Node, NodeId, Op, Row, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
-use tessera_lower::{Device, Limits, Pins, Platform, Shape, Source, lower};
+use tessera_lower::{Device, Pins, Shape, Source, lower};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::linear;
 use tessera_testkit::{Noise, max_abs_diff};
 
 fn spark_dev(pins: Pins) -> Device {
-    let mut plat = Platform::host(Limits {
-        group_bytes: 48 * 1024,
-        dynamic_group_bytes: 99 * 1024,
-        ..Limits::assumed()
-    });
-    plat.backend = "cuda".into();
-    plat.arch = "sm_121a".into();
-    plat.name = "NVIDIA GB10".into();
-    plat.units = 48;
-    plat.bandwidth = 273e9;
-    plat.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
-    Device::default().on(plat).pinned(pins)
+    Device::default()
+        .on(cuda_sized("sm_121a", "NVIDIA GB10", 48, 273e9, Some(true)))
+        .pinned(pins)
 }
 
 fn bf16_linear(max_rows: u64, k: u64, n: u64) -> Graph {
@@ -163,10 +155,7 @@ fn decode_cuda_parity() {
     // 1 + 1/256 rounds to 1.0 in BF16.
     let probe = 1.0f32 + 1.0 / 256.0;
     assert_eq!(BF16_FORM.roundtrip(&[probe])[0], 1.0);
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some(settings) = cuda_settings() else {
         return;
     };
     let form = named("mxfp8").expect("mxfp8 form");
@@ -241,10 +230,7 @@ fn relu2_scale_finite() {
     let want = 2.0f32.powi(58);
     // Tiny weight times huge activation stays finite when pre-scaled.
     assert_eq!(form.roundtrip(&[w_val; 32])[0], w_val);
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some(settings) = cuda_settings() else {
         return;
     };
     let (k, n) = (2048usize, 1024usize);

@@ -1,11 +1,13 @@
 //! Lowering and guard tests for prefill matmul rules.
 
+mod common;
+
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
-use tessera_gpukit::backend::{Backend, picked};
+use common::{cuda_gb10, cuda_host, cuda_settings, step_text, with_knobs};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Act, Composite, DType, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Region, Row, Stage,
@@ -14,40 +16,18 @@ use tessera_graph::{
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{
-    Compute, Device, Limits, Pins, Platform, Recipe, Scoped, Settings, Shape, Site, explain, lower,
+    Compute, Device, Pins, Platform, Recipe, Scoped, Settings, Shape, Site, explain, lower,
 };
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{EntryKind, Linear, Model, Port, Role};
 
 fn cuda_platform(arch: &str, name: &str, dyn_smem: usize) -> Platform {
-    let mut p = Platform {
-        backend: "cuda".into(),
-        arch: arch.into(),
-        name: name.into(),
-        units: 48,
-        bandwidth: 273e9,
-        integrated: arch.starts_with("sm_121"),
-        memory: 128 << 30,
-        ..Platform::host(Limits {
-            lanes: 32,
-            group_bytes: 48 * 1024,
-            dynamic_group_bytes: dyn_smem,
-            ..Limits::assumed()
-        })
-    };
-    if let Some(row) = p.row.as_mut() {
-        row.bf16_tile = Some([16, 8, 16]);
-        if arch.starts_with("sm_12") {
-            row.mxfp8_tile = Some([16, 8, 32]);
-        }
-    }
-    p
+    cuda_host(arch, name, dyn_smem, true, Some(arch.starts_with("sm_12")))
 }
 
 fn gb10() -> Platform {
-    cuda_platform("sm_121", "NVIDIA GB10", 99 * 1024)
+    cuda_gb10("sm_121")
 }
 
 fn mm_graph(n: u64, k: u64, with_add: bool, dtype: DType) -> Graph {
@@ -499,7 +479,7 @@ fn mxfp8_bf16_declines_fusion() {
 
 fn run_prefill_case(c: (bool, bool, usize, usize, usize, &str, &str)) {
     let (bf16, add, m, n, k, rule, tail) = c;
-    let Some(s) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some(s) = cuda_settings() else {
         return;
     };
     if Device::guess(&s).platform.mxfp8_tile().is_none() {
@@ -571,23 +551,18 @@ fn run_prefill_case(c: (bool, bool, usize, usize, usize, &str, &str)) {
 #[test]
 fn prefill_knobs() {
     let run = |m, n, k, fav: &str, kvs: &[&str]| {
-        let mut d = Device::default()
-            .on(gb10())
-            .pinned(pins_mx8(BF16_FORM, BF16_FORM));
-        d = d.with_compute(Compute::Bf16).favoring(fav);
-        for s in kvs {
-            d.knobs
-                .parse(&format!("cuda_mm_mxfp8_prefill:{s}"))
-                .unwrap();
-        }
+        let d = with_knobs(
+            Device::default()
+                .on(gb10())
+                .pinned(pins_mx8(BF16_FORM, BF16_FORM))
+                .with_compute(Compute::Bf16)
+                .favoring(fav),
+            "cuda_mm_mxfp8_prefill",
+            kvs,
+        );
         lower(&mm_graph(n, k, false, DType::Bf16), 0, &[(Rows, m)], &d).unwrap()
     };
-    let pfx = |s: &tessera_lower::Step| match s.kernel.source() {
-        tessera_lower::Source::Fixed { text, .. } => {
-            text[Backend::Cuda].split_once("using ").unwrap().0
-        }
-        _ => panic!(),
-    };
+    let pfx = |s: &tessera_lower::Step| step_text(s).split_once("using ").unwrap().0;
     let (k128, k256) = ("cuda_mm_mxfp8_128", "cuda_mm_mxfp8_256x128");
     let p0 = run(512, 256, 1024, k128, &[]);
     assert!(p0.steps.len() == 3 && p0.steps.iter().all(|s| !pfx(s).contains("CMX_")));
@@ -617,7 +592,7 @@ fn prefill_knobs() {
 
 #[test]
 fn mxfp8_prefill_cuda_parity() {
-    if picked() != Some(Backend::Cuda) {
+    if cuda_settings().is_none() {
         return;
     }
     const K128: &str = "cuda_mm_mxfp8_128";

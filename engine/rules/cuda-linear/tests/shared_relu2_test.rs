@@ -1,8 +1,10 @@
+mod common;
+
+use common::{cuda_asked, cuda_runner};
 use tessera_cuda_linear as _;
 use tessera_cuda_rocm_trellis as _;
-use tessera_gpukit::Limits;
-use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::{Asked, Platform};
+use tessera_gpukit::backend::Backend;
+use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Act, Bf16, DType, Dim, DimExpr, F16, Graph, MoeShard, NodeId, Numerics, Op, Parts, PathSeg,
@@ -15,24 +17,11 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Cluster, Compute, Device, Pins, Plan, Site, Source, Weight, ZoneKind, lower};
 use tessera_mem::trellis;
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, moe_routed, push_node, with_bf16_x};
 use tessera_testkit::{Noise, cosine_f32, x_pair};
 
 fn plat(arch: &str, gb: usize) -> Platform {
-    let mut limits = Limits::assumed();
-    limits.group_bytes = gb;
-    Platform::new(Asked {
-        backend: "cuda",
-        arch: arch.into(),
-        name: arch.into(),
-        driver: String::new(),
-        limits,
-        units: 48,
-        bandwidth: 251e9,
-        integrated: arch.starts_with("sm_121"),
-        memory: 32 << 30,
-    })
+    cuda_asked(arch, arch, gb, 251e9, arch.starts_with("sm_121"))
 }
 
 fn push_r2(g: &mut Graph, x: NodeId, ty: TensorType) -> NodeId {
@@ -454,25 +443,6 @@ fn make_mul1(k: usize, n: usize, side: u32, rng: &mut Noise) -> (Vec<u8>, Tensor
     let mut b = trellis::packed(k, n, side, &codes);
     b.extend((0..k + n).flat_map(|i| F16::from(0.75 + (i % 7) as f32 / 8.0).0.to_le_bytes()));
     (b.clone(), Tensor::f32(vec![n, k], form.unpack_all(&b)))
-}
-
-fn cuda_runner() -> Option<(tessera_lower::Settings, Platform)> {
-    let set = (picked() == Some(Backend::Cuda))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
-        .flatten()?;
-    let gpu = open(
-        lower(
-            &linear(&[Dim::bounded(Rows, 256)], 64, 64),
-            0,
-            &[(Rows, 1)],
-            &Device::guess(&set),
-        )
-        .unwrap(),
-        &set,
-    )
-    .unwrap()
-    .platform();
-    Some((set, gpu))
 }
 
 fn has_mx8(gpu: &Platform) -> bool {

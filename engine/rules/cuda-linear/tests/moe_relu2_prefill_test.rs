@@ -1,5 +1,7 @@
 //! Planner, needs, source, and CUDA tests for ReLU^2 prefill.
 
+mod common;
+
 #[derive(Clone, Copy)]
 struct R2Cfg {
     experts: u64,
@@ -12,8 +14,8 @@ struct R2Cfg {
     extra_relu_reader: bool,
 }
 
+use common::{cuda_runner, cuda_sized};
 use tessera_device::{Backend, flatten_for};
-use tessera_gpukit::backend::picked;
 use tessera_graph::{
     Act, Bf16, DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, MoeShard, NodeId,
     Numerics, Op, Output, Parts, PathSeg, Placement, Port, Role, Row, Select, Shape as GShape,
@@ -21,16 +23,15 @@ use tessera_graph::{
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::{
-    Cluster, Compute, Device, Knobs, Limits, Pins, Plan, Platform, Settings, Source, Step, Weight,
+    Cluster, Compute, Device, Knobs, Pins, Plan, Platform, Settings, Source, Step, Weight,
     ZoneKind, form, lower,
 };
 use tessera_mem::trellis;
 use tessera_run::{Run, open};
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, graphs};
 
 use form::{BF16_FORM, Load as Stored, named};
-use graphs::{linear, push_node, with_bf16_x};
+use graphs::{push_node, with_bf16_x};
 use tessera_cuda_linear as _;
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
@@ -59,13 +60,7 @@ impl R2Cfg {
 }
 
 fn cuda_plat(arch: &str, name: &str, units: usize, bw: f64, mx8: bool) -> Platform {
-    let mut lim = Limits::assumed();
-    (lim.group_bytes, lim.dynamic_group_bytes) = (48 * 1024, 99 * 1024);
-    let mut plat = Platform::host(lim);
-    (plat.backend, plat.arch, plat.name) = ("cuda".into(), arch.into(), name.into());
-    (plat.units, plat.bandwidth) = (units, bw);
-    plat.row.as_mut().unwrap().mxfp8_tile = mx8.then_some([16, 8, 32]);
-    plat
+    cuda_sized(arch, name, units, bw, Some(mx8))
 }
 
 fn gb10_plat() -> Platform {
@@ -649,13 +644,7 @@ fn r2_source_symbols() {
 }
 
 fn cuda_mx8_runner() -> Option<(Settings, Platform)> {
-    let set = (picked() == Some(Backend::Cuda))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
-        .flatten()?;
-    let g = linear(&[Dim::bounded(Rows, 256)], 64, 64);
-    let p = lower(&g, 0, &[(Rows, 1)], &Device::guess(&set)).unwrap();
-    let gpu = open(p, &set).unwrap().platform();
-    gpu.mxfp8_tile().is_some().then_some((set, gpu))
+    cuda_runner().filter(|(_, gpu)| gpu.mxfp8_tile().is_some())
 }
 
 fn rand_f32(shape: Vec<usize>, scale: f32, rng: &mut Noise) -> Tensor {

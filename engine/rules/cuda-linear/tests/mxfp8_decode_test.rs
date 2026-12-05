@@ -1,37 +1,21 @@
 //! CPU lowering and ABI verification for `cuda_mxfp8_decode` and `cuda_mxfp8_decode_narrow`.
 
+mod common;
+
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
-use tessera_gpukit::backend::{Backend, picked};
+use common::{cuda_gb10, cuda_settings, step_entry, step_text, with_knobs};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
-use tessera_lower::{Device, Limits, Pins, Platform, Shape, Source, lower};
+use tessera_lower::{Device, Pins, Platform, Shape, lower};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{Act, EntryKind, Linear, Model, Port, Role};
-
-fn gb10_platform() -> Platform {
-    let mut plat = Platform::host(Limits {
-        group_bytes: 48 * 1024,
-        dynamic_group_bytes: 99 * 1024,
-        ..Limits::assumed()
-    });
-    plat.backend = "cuda".into();
-    plat.arch = "sm_121a".into();
-    plat.name = "NVIDIA GB10".into();
-    plat.units = 48;
-    plat.bandwidth = 273e9;
-    let row = plat.row.as_mut().unwrap();
-    row.bf16_tile = Some([16, 8, 16]);
-    row.mxfp8_tile = Some([16, 8, 32]);
-    plat
-}
 
 fn mxfp8_dev(gb10: &Platform, bf16: bool) -> Device {
     let mx8 = named("mxfp8").expect("mxfp8 form");
@@ -68,16 +52,9 @@ fn linear_graph(n: u64, k: u64, bf16_in: bool, relu2: bool) -> Graph {
     }
 }
 
-fn step_entry(step: &tessera_lower::Step) -> &'static str {
-    match step.kernel.source() {
-        Source::Fixed { entry, .. } => entry,
-        _ => panic!("expected fixed source for {}", step.kernel.name()),
-    }
-}
-
 #[test]
 fn mxfp8_decode_wins_gb10() {
-    let gb10 = gb10_platform();
+    let gb10 = cuda_gb10("sm_121a");
 
     // Wide decode (C=1..4): Q, O, L0, and head.
     let wide_cases = [
@@ -146,7 +123,7 @@ fn mxfp8_decode_wins_gb10() {
 
 #[test]
 fn mxfp8_decode_keeps_rules() {
-    let gb10 = gb10_platform();
+    let gb10 = cuda_gb10("sm_121a");
     let dev = mxfp8_dev(&gb10, false);
 
     // m=1 narrow (64x8192) keeps cuda_gemv_mxfp8_narrow, and 256x8192 stays off cuda_mxfp8_decode.
@@ -197,7 +174,7 @@ fn mxfp8_decode_keeps_rules() {
 
 #[test]
 fn decode_rejects_bf16_mid() {
-    let gb10 = gb10_platform();
+    let gb10 = cuda_gb10("sm_121a");
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let bf16_mid = Pins::default()
         .pin("w", mx8)
@@ -244,12 +221,7 @@ fn decode_rejects_bf16_mid() {
 type Case = (usize, usize, usize, &'static str, &'static str);
 
 fn cuda_run_case(bf16: bool, c: Case, w_t: &Tensor, x_raw: &[f32]) -> Option<Vec<f32>> {
-    if picked() != Some(Backend::Cuda) {
-        return None;
-    }
-    let settings = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(Backend::Cuda))?;
+    let settings = cuda_settings()?;
     let (rows, n, k, rule, entry) = c;
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let act = if bf16 { BF16_FORM } else { F32_FORM };
@@ -279,7 +251,7 @@ fn cuda_run_case(bf16: bool, c: Case, w_t: &Tensor, x_raw: &[f32]) -> Option<Vec
 
 #[test]
 fn mxfp8_decode_cuda_parity() {
-    if picked() != Some(Backend::Cuda) {
+    if cuda_settings().is_none() {
         return;
     }
     let mx8 = named("mxfp8").expect("mxfp8 form");
@@ -374,23 +346,20 @@ fn mxfp8_decode_cuda_parity() {
 
 #[test]
 fn decode_knobs() {
-    let gb10 = gb10_platform();
+    let gb10 = cuda_gb10("sm_121a");
     let run = |m, n, k, fav: Option<&str>, kvs: &[&str]| {
         let mut d = mxfp8_dev(&gb10, true);
         if let Some(r) = fav {
             d = d.favoring(r);
         }
-        for s in kvs {
-            d.knobs.parse(&format!("cuda_mxfp8_decode:{s}")).unwrap();
-        }
+        let d = with_knobs(d, "cuda_mxfp8_decode", kvs);
         lower(&linear_graph(n, k, true, false), 0, &[(Rows, m)], &d).unwrap()
     };
-    let head = |p: &tessera_lower::Plan| match p.steps[0].kernel.source() {
-        Source::Fixed { text, .. } => text[Backend::Cuda]
+    let head = |p: &tessera_lower::Plan| {
+        step_text(&p.steps[0])
             .split("// High-occupancy")
             .next()
-            .unwrap(),
-        _ => panic!(),
+            .unwrap()
     };
     let p0 = run(1, 2048, 8192, None, &[]);
     let p1 = run(1, 2048, 8192, None, &["evict=0", "wide_m1_min_blocks=12"]);

@@ -1,11 +1,13 @@
 //! Lowering and CUDA parity for narrow and multi MXFP8 GEMV.
 
+mod common;
+
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
-use tessera_gpukit::backend::{Backend, picked};
+use common::cuda_settings;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Act, DType, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage, TensorType,
@@ -14,7 +16,6 @@ use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, lower};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{EntryKind, Linear, Model, Port, Role};
 
@@ -80,6 +81,19 @@ fn pin_projs(count: usize, act: &'static dyn Stored, mx8: &'static dyn Stored) -
     pins
 }
 
+fn narrow_plat(arch: &str, name: Option<&str>, units: usize, bw: f64) -> Platform {
+    let mut plat = Platform::host(Limits {
+        lanes: 32,
+        group_bytes: 48 * 1024,
+        ..Limits::assumed()
+    });
+    (plat.backend, plat.arch, plat.units, plat.bandwidth) = ("cuda".into(), arch.into(), units, bw);
+    if let Some(n) = name {
+        plat.name = n.into();
+    }
+    plat
+}
+
 fn lower_names(
     (arch, name, units, bw): (&str, &str, usize, f64),
     m: u64,
@@ -91,15 +105,8 @@ fn lower_names(
     let g = proj_graph(ns, k, epi);
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let act: &'static dyn Stored = if bf16 { BF16_FORM } else { F32_FORM };
-    let mut plat = Platform::host(Limits {
-        lanes: 32,
-        group_bytes: 48 * 1024,
-        ..Limits::assumed()
-    });
-    (plat.backend, plat.arch, plat.name) = ("cuda".into(), arch.into(), name.into());
-    (plat.units, plat.bandwidth) = (units, bw);
     let dev = Device::guess(&Settings::default())
-        .on(plat)
+        .on(narrow_plat(arch, Some(name), units, bw))
         .pinned(pin_projs(ns.len(), act, mx8))
         .with_compute(if bf16 { Compute::Bf16 } else { Compute::Exact });
     lower(&g, 0, &[(Rows, m)], &dev)
@@ -175,13 +182,6 @@ fn mxfp8_narrow_lower() {
     }
 }
 
-fn cuda_live() -> Option<Settings> {
-    if picked() != Some(Backend::Cuda) {
-        return None;
-    }
-    runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda))
-}
-
 fn check_parity(
     settings: &Settings,
     ns: &[usize],
@@ -252,15 +252,8 @@ fn check_parity(
 
 #[test]
 fn narrow_knobs() {
-    let mut plat = Platform::host(Limits {
-        lanes: 32,
-        group_bytes: 48 * 1024,
-        ..Limits::assumed()
-    });
-    (plat.backend, plat.arch, plat.units, plat.bandwidth) =
-        ("cuda".into(), "sm_120".into(), 188, 1792e9);
     let base = Device::guess(&Settings::default())
-        .on(plat)
+        .on(narrow_plat("sm_120", None, 188, 1792e9))
         .pinned(pin_projs(1, BF16_FORM, named("mxfp8").unwrap()))
         .with_compute(Compute::Bf16)
         .favoring("cuda_gemv_mxfp8_narrow");
@@ -281,7 +274,7 @@ fn narrow_knobs() {
 
 #[test]
 fn mxfp8_narrow_parity() {
-    let Some(settings) = cuda_live() else {
+    let Some(settings) = cuda_settings() else {
         return;
     };
     for (n, k, x_bf16, y_bf16, epi) in [

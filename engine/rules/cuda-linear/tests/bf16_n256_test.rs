@@ -1,11 +1,13 @@
 //! Lowering, guard, and CUDA parity tests for `cuda_mm_bf16_n256`.
 
+mod common;
+
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
-use tessera_gpukit::backend::{Backend, picked};
+use common::{cuda_host, cuda_settings, step_entry, step_text, with_knobs};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Composite, DType, Dim, DimExpr, Graph, NodeId, Op, PathSeg, Region, TensorType,
@@ -13,11 +15,9 @@ use tessera_graph::{
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
-    Compute, Device, Limits, Pins, Platform, Recipe, Scoped, Settings, Shape, Site, Source,
-    explain, lower,
+    Compute, Device, Pins, Platform, Recipe, Scoped, Settings, Shape, Site, explain, lower,
 };
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{Act, EntryKind, Linear, Model, Port, Role};
 
@@ -30,25 +30,7 @@ enum EpiMode {
 }
 
 fn cuda_plat(arch: &str, name: &str, dyn_smem: usize) -> Platform {
-    let mut p = Platform {
-        backend: "cuda".into(),
-        arch: arch.into(),
-        name: name.into(),
-        units: 48,
-        bandwidth: 273e9,
-        integrated: arch.starts_with("sm_121"),
-        memory: 128 << 30,
-        ..Platform::host(Limits {
-            lanes: 32,
-            group_bytes: 48 * 1024,
-            dynamic_group_bytes: dyn_smem,
-            ..Limits::assumed()
-        })
-    };
-    if let Some(row) = p.row.as_mut() {
-        row.bf16_tile = Some([16, 8, 16]);
-    }
-    p
+    cuda_host(arch, name, dyn_smem, true, None)
 }
 
 fn gb10() -> Platform {
@@ -109,13 +91,6 @@ fn pins_bf(act: &'static dyn Stored, out: &'static dyn Stored) -> Pins {
         .pin("w", BF16_FORM)
         .activations(act)
         .outputs(out)
-}
-
-fn step_entry(step: &tessera_lower::Step) -> &'static str {
-    match step.kernel.source() {
-        Source::Fixed { entry, .. } => entry,
-        _ => panic!("expected fixed source for {}", step.kernel.name()),
-    }
 }
 
 fn check_selection() {
@@ -420,30 +395,37 @@ fn bf16_n256_lowering() {
 #[test]
 fn bf16_knobs() {
     let run = |m, n, k, kvs: &[&str]| {
-        let mut d = Device::default()
-            .on(gb10())
-            .pinned(pins_bf(F32_FORM, F32_FORM))
-            .with_compute(Compute::Bf16)
-            .favoring("cuda_mm_bf16_n256");
-        for s in kvs {
-            d.knobs.parse(&format!("cuda_mm_bf16_n256:{s}")).unwrap();
-        }
-        let g = bf_graph(n, k, EpiMode::Plain, DType::F32);
-        lower(&g, 0, &[(Rows, m)], &d).unwrap()
+        let d = with_knobs(
+            Device::default()
+                .on(gb10())
+                .pinned(pins_bf(F32_FORM, F32_FORM))
+                .with_compute(Compute::Bf16)
+                .favoring("cuda_mm_bf16_n256"),
+            "cuda_mm_bf16_n256",
+            kvs,
+        );
+        lower(
+            &bf_graph(n, k, EpiMode::Plain, DType::F32),
+            0,
+            &[(Rows, m)],
+            &d,
+        )
+        .unwrap()
     };
-    let l0 = |s: &tessera_lower::Step| match s.kernel.source() {
-        Source::Fixed { text, .. } => text[Backend::Cuda].lines().next().unwrap_or(""),
-        _ => panic!(),
-    };
+    let l0 = |s: &tessera_lower::Step| step_text(s).lines().next().unwrap_or("");
     let p0 = run(260, 256, 512, &[]);
     let p1 = run(260, 256, 512, &["evict=0", "red_min_blocks=6"]);
     assert!(p0.steps.len() == 2 && p0.steps.iter().all(|s| !l0(s).contains("CBF_")));
-    let defs = (l0(&p1.steps[0]), l0(&p1.steps[1]));
-    assert_eq!(defs, ("#define CBF_EVICT 0", "#define CBF_RED_MIN_BLK 6"));
-    let diff = |(a, b): (&tessera_lower::Step, &tessera_lower::Step)| {
-        a.kernel.load_key() != b.kernel.load_key()
-    };
-    assert!(p0.steps.iter().zip(&p1.steps).all(diff));
+    assert_eq!(
+        (l0(&p1.steps[0]), l0(&p1.steps[1])),
+        ("#define CBF_EVICT 0", "#define CBF_RED_MIN_BLK 6")
+    );
+    assert!(
+        p0.steps
+            .iter()
+            .zip(&p1.steps)
+            .all(|(a, b)| a.kernel.load_key() != b.kernel.load_key())
+    );
     assert_eq!(run(260, 256, 512, &["target_groups=1"]).steps.len(), 1);
     let has = |m, n, kvs| {
         run(m, n, 96, kvs)
@@ -457,10 +439,7 @@ fn bf16_knobs() {
 
 #[test]
 fn bf16_n256_cuda_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some(settings) = cuda_settings() else {
         return;
     };
     let probe = lower(

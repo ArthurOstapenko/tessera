@@ -2,13 +2,16 @@
 
 use crate::{match_matmul, plain_bf16};
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::{Act, Op, Order, Stage, View};
+use tessera_graph::{Act, DimName, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree,
     load_key,
 };
+
+#[cfg(test)]
+pub(crate) const SRC: &str = include_str!("mxfp8_k32.cu");
 
 const STR_WARPS: usize = 4;
 const STR_THREADS: usize = STR_WARPS * 32;
@@ -35,9 +38,9 @@ mod base {
     tessera_lower::kernel_base! {
         abstract {}
         concrete {
-            str_min: MK_STR_MIN = 8;
-            m16_min: MK_M16_MIN = 2;
-            tc_min: MK_TC_MIN = 2;
+            str_min: MK_STR_MIN = 8, knob 1..=9;
+            m16_min: MK_M16_MIN = 2, knob 1..=8;
+            tc_min: MK_TC_MIN = 2, knob 1..=2;
         }
     }
 
@@ -48,6 +51,18 @@ mod base {
     pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
         let drafts = propose_hc_up(tree, at, port)?;
         Some(Ok(drafts))
+    }
+}
+
+tessera_lower::knob_table! {
+    kernel "mxfp8_k32" as DispatchTune;
+    m128_min_rows = 65, knob 33..=4096;
+}
+
+fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
+    Target {
+        rows: tree.size(DimName::Rows).unwrap_or(fallback as u64),
+        chip: &tree.chip,
     }
 }
 
@@ -70,20 +85,20 @@ enum ExecMode {
 }
 
 impl ExecMode {
-    fn pick(m: usize, hc: usize, allow_tc: bool, hc_mix: bool) -> Self {
+    fn pick(m: usize, hc: usize, allow_tc: bool, hc_mix: bool, m128_min_rows: usize) -> Self {
         if m == 1 {
             Self::M1
         } else if m <= 4 {
             Self::M4
         } else if !hc_mix && m <= 16 {
             Self::M8
-        } else if allow_tc && hc_mix && hc == 4 && m > 64 {
+        } else if allow_tc && hc_mix && hc == 4 && m >= m128_min_rows {
             Self::Hc4128Tc
         } else if allow_tc && hc_mix && hc == 4 {
             Self::Hc4Tc
         } else if allow_tc && m < if hc_mix { TC_MIN_M } else { 33 } {
             Self::M16
-        } else if allow_tc && !hc_mix && m > 64 {
+        } else if allow_tc && !hc_mix && m >= m128_min_rows {
             Self::Mm128Tc
         } else if allow_tc {
             Self::Tc
@@ -566,11 +581,9 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
             flags |= FLAG_R_MUL;
         }
         let allow_tc = tree.compute_at(mm_t) == Compute::Bf16;
-        let mode = ExecMode::pick(m, hc, allow_tc, true);
-        let target = Target {
-            rows: m as u64,
-            chip: &tree.chip,
-        };
+        let target = plan_target(tree, m);
+        let dispatch = DispatchTune::at(&tree.knobs, target);
+        let mode = ExecMode::pick(m, hc, allow_tc, true, dispatch.m128_min_rows());
         let kernel = HcUpMixMx8 {
             m,
             hc,
@@ -600,11 +613,9 @@ fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         flags |= FLAG_Y_BF16;
     }
     let allow_tc = tree.compute_at(at) == Compute::Bf16;
-    let mode = ExecMode::pick(site.m, 1, allow_tc, false);
-    let target = Target {
-        rows: site.m as u64,
-        chip: &tree.chip,
-    };
+    let target = plan_target(tree, site.m);
+    let dispatch = DispatchTune::at(&tree.knobs, target);
+    let mode = ExecMode::pick(site.m, 1, allow_tc, false, dispatch.m128_min_rows());
     let kernel = MmMx8K32 {
         m: site.m,
         n: site.n,

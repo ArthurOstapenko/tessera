@@ -1,11 +1,13 @@
 //! Lowering, CUDA parity, EP OOB, and microbench tests for `cuda_picked_mxfp4`.
 
+mod common;
+
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
-use tessera_gpukit::backend::{Backend, picked};
+use common::{cuda_settings, cuda_settings_strict, cuda_sized, step_entry, step_text};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, PathSeg, Placement, Port,
@@ -13,9 +15,8 @@ use tessera_graph::{
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
-use tessera_lower::{Compute, Device, Limits, Pins, Platform, Shape, Source, lower};
+use tessera_lower::{Compute, Device, Pins, Platform, Shape, lower};
 use tessera_run::{Run, open};
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::push_node;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
@@ -26,21 +27,7 @@ const GROUP: &str = "cuda_picked_mxfp4_group";
 const GRP4: &str = "cuda_picked_mxfp4_grp4";
 
 fn cuda_platform(arch: &str, name: &str, units: usize, bw: f64) -> Platform {
-    let mut plat = Platform::host(Limits {
-        group_bytes: 48 * 1024,
-        dynamic_group_bytes: 99 * 1024,
-        ..Limits::assumed()
-    });
-    plat.backend = "cuda".into();
-    plat.arch = arch.into();
-    plat.name = name.into();
-    plat.units = units;
-    plat.bandwidth = bw;
-    plat
-}
-
-fn gb10_platform() -> Platform {
-    cuda_platform("sm_121a", "NVIDIA GB10", 48, 273e9)
+    cuda_sized(arch, name, units, bw, None)
 }
 
 fn mxfp4_dev(plat: &Platform, bf16: bool, compute: Compute) -> Device {
@@ -56,20 +43,6 @@ fn mxfp4_dev(plat: &Platform, bf16: bool, compute: Compute) -> Device {
         .on(plat.clone())
         .pinned(pins)
         .with_compute(compute)
-}
-
-fn step_entry(step: &tessera_lower::Step) -> &'static str {
-    match step.kernel.source() {
-        Source::Fixed { entry, .. } => entry,
-        _ => panic!("expected fixed source for {}", step.kernel.name()),
-    }
-}
-
-fn step_text(step: &tessera_lower::Step) -> &'static str {
-    match step.kernel.source() {
-        Source::Fixed { text, .. } => text[Backend::Cuda],
-        _ => panic!("expected fixed source for {}", step.kernel.name()),
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -280,7 +253,7 @@ fn ergo_moe_graph(experts: u64, top_k: u64, hidden: u64, ffn: u64, bf16: bool, e
 #[test]
 fn picked_mxfp4_lowers() {
     let plats = [
-        gb10_platform(),
+        cuda_platform("sm_121a", "NVIDIA GB10", 48, 273e9),
         cuda_platform("sm_120a", "NVIDIA RTX 5090", 170, 1792e9),
         cuda_platform("sm_75", "NVIDIA T4", 40, 300e9),
     ];
@@ -343,7 +316,7 @@ fn picked_mxfp4_lowers() {
     }
 
     // Knobs control group_min_rows, narrow_max_n, and clamped min_blocks.
-    let plat = gb10_platform();
+    let plat = cuda_platform("sm_121a", "NVIDIA GB10", 48, 273e9);
     let mut dev = mxfp4_dev(&plat, true, Compute::Bf16);
     assert!(dev.knobs.parse("cuda_picked_mxfp4:min_blocks=7").is_err());
     dev.knobs
@@ -368,7 +341,7 @@ fn picked_mxfp4_lowers() {
 
 #[test]
 fn picked_mxfp4_ergo_moe() {
-    let plat = gb10_platform();
+    let plat = cuda_platform("sm_121a", "NVIDIA GB10", 48, 273e9);
     for bf16 in [false, true] {
         for ep in [false, true] {
             let g = ergo_moe_graph(256, 8, 8192, 4096, bf16, ep);
@@ -394,7 +367,7 @@ fn picked_mxfp4_ergo_moe() {
 
 #[test]
 fn picked_mxfp4_declines() {
-    let gb10 = gb10_platform();
+    let gb10 = cuda_platform("sm_121a", "NVIDIA GB10", 48, 273e9);
     let g = picked_graph(PickSpec::new(16, 4, 128, 256));
 
     // Non-MXFP4 form declines cuda_picked_mxfp4.
@@ -488,12 +461,7 @@ fn run_cuda_picked(
     ids: &[u32],
     want_entry: &str,
 ) -> Option<Vec<f32>> {
-    if picked() != Some(Backend::Cuda) {
-        return None;
-    }
-    let settings = runs()
-        .into_iter()
-        .find(|st| st.gpu() == Some(Backend::Cuda))?;
+    let settings = cuda_settings()?;
     let mx4 = named("mxfp4").expect("mxfp4 form");
     let act = if s.bf16 { BF16_FORM } else { F32_FORM };
     let mut dev = Device::guess(&settings)
@@ -538,9 +506,9 @@ fn run_cuda_picked(
 
 #[test]
 fn picked_mxfp4_cuda_parity() {
-    if picked() != Some(Backend::Cuda) {
+    let Some(settings) = cuda_settings_strict() else {
         return;
-    }
+    };
     let mx4 = named("mxfp4").expect("mxfp4 form");
     let p = PickSpec::new;
     let e4 = |r| Some((4usize, r));
@@ -698,10 +666,6 @@ fn picked_mxfp4_cuda_parity() {
     }
 
     // Verify Ergo up+relu2+down against tessera_interp.
-    let settings = runs()
-        .into_iter()
-        .find(|st| st.gpu() == Some(Backend::Cuda))
-        .expect("cuda");
     for (tok_rows, bf16) in [(1usize, false), (1, true), (8, false), (8, true)] {
         let g_ref = ergo_moe_graph(16, 4, 512, 256, false, false);
         let g_dev = ergo_moe_graph(16, 4, 512, 256, bf16, false);
@@ -763,7 +727,7 @@ fn picked_mxfp4_cuda_parity() {
 
 #[test]
 fn picked_mxfp4_codes_scale() {
-    if picked() != Some(Backend::Cuda) {
+    if cuda_settings().is_none() {
         return;
     }
     let mx4 = named("mxfp4").expect("mxfp4 form");
@@ -853,13 +817,9 @@ fn picked_mxfp4_codes_scale() {
 #[test]
 #[ignore = "RTX 5090 summed isolated-step Run::repeat paired ABBA vs scalar picked_mxfp4"]
 fn picked_mxfp4_bench_rtx5090() {
-    if picked() != Some(Backend::Cuda) {
+    let Some(settings) = cuda_settings_strict() else {
         return;
-    }
-    let settings = runs()
-        .into_iter()
-        .find(|st| st.gpu() == Some(Backend::Cuda))
-        .expect("cuda");
+    };
     let mx4 = named("mxfp4").expect("mxfp4");
     let up_tp = PickSpec::new(32, 8, 4096, 8192).bf16(true).relu2(true);
     let dn_tp = PickSpec::new(32, 8, 8192, 4096).repeat(false).bf16(true);
