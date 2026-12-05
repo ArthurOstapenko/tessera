@@ -7,7 +7,7 @@ use tessera_lower::{
     plan_target, sites,
 };
 
-/// Code error per scale: half a step, plus f16 rounding.
+/// q8_0 packer code error per scale: half step, f16 rounding.
 pub(crate) const SLACK: f32 = 0.5625;
 /// Code error where f16 rounds a small scale down.
 pub(crate) const FLOOR: f32 = 1.0 / 262_144.0;
