@@ -146,28 +146,34 @@ fn warm_stateful_verify() {
     e.warm(9, false).unwrap();
     e.warm(16, false).unwrap();
     let warmed = e.plans.len();
-    let batch = |segs: u32, n: u32| -> Vec<Row> {
-        (0..n)
-            .map(|i| Row {
-                slot: i % segs,
-                token: i + 1,
-                position: i / segs,
-            })
-            .collect()
+    let row = |s: u32, i: u32| Row {
+        slot: i % s,
+        token: i + 1,
+        position: i / s,
     };
-    let normal = batch(10, 16);
-    e.step_taps(&normal).unwrap();
-    for rows in [
-        normal,
-        batch(1, 9),
-        batch(2, 16),
-        batch(4, 16),
-        batch(8, 16),
-    ] {
+    let batch = |s, n| -> Vec<Row> { (0..n).map(|i| row(s, i)).collect() };
+    e.step_taps(&batch(10, 16)).unwrap();
+    for (s, n) in [(10, 16), (1, 9), (2, 16), (4, 16), (8, 16)] {
+        let rows = batch(s, n);
         e.step_verify_local(&rows, false).unwrap();
         e.step_verify_local(&rows, true).unwrap();
     }
     assert_eq!(e.plans.len(), warmed);
+    let hid = vec![0.1f32; cfg.stack.hidden as usize];
+    e.pick_hidden_ext(None, Some(&hid), 1, None, false).unwrap();
+    let ptr1 = e.kept_plan.as_ref().unwrap().steps.as_ptr();
+    e.ensure_kept_plan().unwrap();
+    e.pick_hidden_ext(None, Some(&hid), 1, None, false).unwrap();
+    assert_eq!(e.kept_plan.as_ref().unwrap().steps.as_ptr(), ptr1);
+    e.ensure_kept_plan().unwrap();
+    e.kept_plan.as_mut().unwrap().weights.clear();
+    e.pick_hidden_ext(None, Some(&hid), 1, None, false).unwrap();
+    assert!(!e.kept_plan.as_ref().unwrap().weights.is_empty());
+    e.kept_plan.as_mut().unwrap().id = 0;
+    e.ensure_kept_plan().unwrap();
+    let ptr0 = e.kept_plan.as_ref().unwrap().steps.as_ptr();
+    e.pick_hidden_ext(None, Some(&hid), 1, None, false).unwrap();
+    assert_ne!(e.kept_plan.as_ref().unwrap().steps.as_ptr(), ptr0);
 }
 
 struct PrivateBuf(Vec<u8>);

@@ -329,8 +329,12 @@ impl Engine {
         let in_slot = plan.inputs[0];
         let out_slot = plan.outputs[0].slot;
         let logits_slot = want_logits.then(|| plan.outputs[1].slot);
-        if !self.runner.plan().kept.is_empty() {
-            self.kept_plan = Some(self.runner.plan().clone());
+        let cur = self.runner.plan();
+        let same = self.kept_plan.as_ref().is_some_and(|k| {
+            cur.id != 0 && k.id == cur.id && k.buffers == cur.buffers && k.weights == cur.weights
+        });
+        if !cur.kept.is_empty() && !same {
+            self.kept_plan = Some(cur.clone());
         }
         self.runner.replan(plan)?;
         self.runner.bind_all(&bound);
@@ -342,8 +346,8 @@ impl Engine {
         if !self.runner.plan().kept.is_empty() {
             return Ok(());
         }
-        if let Some(plan) = self.kept_plan.clone() {
-            self.runner.replan(&plan)?;
+        if let Some(plan) = &self.kept_plan {
+            self.runner.replan(plan)?;
         }
         Ok(())
     }
