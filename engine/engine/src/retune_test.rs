@@ -1,7 +1,7 @@
 use crate::retune::Loaded;
-use crate::testing::{host_settings, open_engine};
+use crate::testing::{gen_ids, host_settings, open_engine, req, toy_decoder};
 use tessera_graph::DimName::{Context, Rows, Segments, Seqs};
-use tessera_lower::{Compute, Device, Recipe, Settings, kept, lower};
+use tessera_lower::{Compute, Device, Launching, Recipe, Settings, kept, lower};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
 use tessera_testkit::{Noise, weights};
@@ -47,4 +47,54 @@ fn retune_resets_lanes() {
     assert!(engine.retune(&next).unwrap());
     let dirty = engine.lanes.as_ref().unwrap().pending();
     assert_eq!(dirty, vec![(0, &[0, 1, 2, 3][..])]);
+}
+
+fn check_retune(seed: u64, base: &Recipe, next: &Recipe, warmup: &[u32], prompts: &[&[u32]]) {
+    let (graph, w) = toy_decoder(2, 16, seed);
+    for settings in tessera_run_device::testing::runs() {
+        let mut engine = open_engine(&graph, &w, 16, base, &settings);
+        let _ = gen_ids(&mut engine, req(warmup, 4));
+        assert!(engine.retune(next).unwrap());
+        assert!(!engine.kernels().contains_key("lanes"));
+        for prompt in prompts {
+            let mut fresh = open_engine(&graph, &w, 16, next, &settings);
+            assert_eq!(
+                gen_ids(&mut engine, req(prompt, 5)),
+                gen_ids(&mut fresh, req(prompt, 5))
+            );
+        }
+    }
+}
+
+#[test]
+fn retune_matches_fresh() {
+    let mut next = Recipe {
+        barred: vec!["lanes".into()],
+        launch: Launching {
+            graphs: false,
+            pdl: false,
+        },
+        ..Recipe::default()
+    };
+    next.shape.parse("tiled:band=4").unwrap();
+    check_retune(
+        41,
+        &Recipe::default(),
+        &next,
+        &[3, 9, 4, 2],
+        &[&[1, 5, 2], &[7, 3, 8, 4, 6]],
+    );
+}
+
+#[test]
+fn retune_paged_matches() {
+    let base = Recipe {
+        kept: crate::Engine::paged_layout(),
+        ..Recipe::default()
+    };
+    let next = Recipe {
+        barred: vec!["lanes".into()],
+        ..base.clone()
+    };
+    check_retune(53, &base, &next, &[2, 6, 1, 8], &[&[4, 7, 2]]);
 }

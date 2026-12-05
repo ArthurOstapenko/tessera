@@ -2,7 +2,8 @@
 
 use crate::comm::{Sockets, Transport};
 use crate::{
-    Engine, Event, Place, PleConfig, PleRowFormat, PleShard, PleTable, Recipe, Request, Row,
+    Batch, Engine, Event, Fair, Place, PleConfig, PleRowFormat, PleShard, PleTable, Recipe,
+    Request, Row,
 };
 use std::io::Write;
 use std::path::PathBuf;
@@ -119,6 +120,59 @@ pub fn open_ranked_target<C: Transport + 'static>(
     .unwrap();
     engine.load(w).unwrap();
     engine
+}
+
+/// Builds a toy decoder stepper graph and deterministic float weights.
+pub fn toy_decoder(seqs: u64, ctx: u64, seed: u64) -> (Graph, Vec<Tensor>) {
+    let graph = tessera_models::decoder::stepper::<
+        tessera_trace::Norm,
+        tessera_models::shared::Swiglu,
+    >(&tessera_models::decoder::Config::toy(seqs, ctx));
+    let w = weights(&graph, &mut Noise(seed));
+    (graph, w)
+}
+
+/// Runs one request with prefix reuse.
+pub fn run_reuse(
+    engine: &mut Engine,
+    prompt: &[u32],
+    max_tokens: usize,
+) -> (Vec<u32>, Option<usize>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut batch = Batch::new(engine, Box::new(Fair));
+    batch.reuse();
+    batch.submit(
+        req(prompt, max_tokens),
+        Box::new(move |ev| {
+            let _ = tx.send(ev);
+            true
+        }),
+    );
+    while batch.step().unwrap() {}
+    drop(batch);
+    let (mut toks, mut kept) = (Vec::new(), None);
+    for ev in rx {
+        match ev {
+            Event::Token(id) => toks.push(id),
+            Event::Kept(n) if kept.is_none() => kept = Some(n),
+            _ => {}
+        }
+    }
+    (toks, kept)
+}
+
+/// Greedy argmax id per row of `[rows, vocab]` logits.
+pub fn argmax_rows(logits: &[f32], vocab: usize) -> Vec<u32> {
+    logits
+        .chunks_exact(vocab)
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32
+        })
+        .collect()
 }
 
 /// A small single-table PLE file and its config.

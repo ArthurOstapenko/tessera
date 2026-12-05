@@ -6,7 +6,7 @@ use tessera_engine::testing::{
     step_feeds as feeds,
 };
 use tessera_engine::{
-    Allowed, Asks, Batch, Compute, Engine, Event, Fair, Fault, Guide, Launch, Prefix, Read, Reason,
+    Allowed, Asks, Batch, Compute, Engine, Event, Fair, Fault, Guide, Prefix, Read, Reason,
     Request, Row, Site, Steps,
 };
 use tessera_graph::{
@@ -637,40 +637,6 @@ fn prefix_comes_first() {
     }
 }
 
-#[test]
-fn budget_refuses_plan() {
-    let g = || stepper::<Norm, Swiglu>(&Config::toy(1, 16));
-    let open = |memory| {
-        let settings = Settings {
-            memory,
-            ..tessera_run::testing::host()
-        };
-        Engine::open(g(), 16, &Recipe::default(), &settings)
-    };
-    let refused = open(tessera_engine::Memory::Bytes(1024));
-    assert!(matches!(
-        refused,
-        Err(tessera_engine::Error::Run(
-            tessera_run::Error::OverBudget { .. }
-        ))
-    ));
-    assert!(open(tessera_engine::Memory::Off).is_ok());
-}
-
-#[test]
-fn unfilled_port_refuses() {
-    let mut g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
-    g.entries[0].inputs[2].role = Role::Keys;
-    let refused = Engine::open(g, 16, &Recipe::default(), &tessera_run::testing::host());
-    assert!(matches!(
-        refused,
-        Err(tessera_engine::Error::Port {
-            entry: 0,
-            role: Role::Keys
-        })
-    ));
-}
-
 /// Fails on its first pick.
 struct Broken;
 
@@ -854,29 +820,6 @@ fn mla_narrow_kept() {
             }
         }
     }
-}
-
-/// `Engine::lowering_report` lowers and sets the row label. A probe agrees.
-#[test]
-fn engine_lowering_report() {
-    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
-    let settings = Settings {
-        backend: tessera_engine::Pick::Cpu,
-        ..Settings::default()
-    };
-    let mut engine = Engine::open(g, 16, &Recipe::default(), &settings).unwrap();
-    let r = engine.lowering_report(1).unwrap();
-    assert_eq!(r.label, "rows=1");
-    assert!(r.total_ops > 0);
-    let probe = engine.probe();
-    let lowered = probe
-        .explain(&Recipe::default(), Launch::Decode(1))
-        .unwrap();
-    assert_eq!(
-        (lowered.report.label, lowered.report.total_ops),
-        (r.label, r.total_ops)
-    );
-    assert!(!lowered.plan.steps.is_empty());
 }
 
 #[test]

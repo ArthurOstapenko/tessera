@@ -1,119 +1,15 @@
 //! In-place single-rank recipe retuning without weight reloads.
 
 use tessera_engine::kv::KvConfig;
-use tessera_engine::testing::{collect_ids as ids, gen_events as events, open_engine, row};
-use tessera_engine::{Batch, Engine, Event, Fair, Graph, Request, Row, Tensor};
+use tessera_engine::testing::{gen_ids, open_engine, req, row, run_reuse, toy_decoder};
+use tessera_engine::{Batch, Engine, Fair, Request, Row};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Compute, Dtype, Launching, Pins, Recipe, Settings, kept};
-use tessera_models::decoder::{Config, stepper};
-use tessera_models::shared::Swiglu;
+use tessera_lower::{Compute, Dtype, Pins, Recipe, kept};
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, weights};
-use tessera_trace::Norm;
-
-fn toy(seqs: u64, ctx: u64, seed: u64) -> (Graph, Vec<Tensor>) {
-    let graph = stepper::<Norm, Swiglu>(&Config::toy(seqs, ctx));
-    let w = weights(&graph, &mut Noise(seed));
-    (graph, w)
-}
-
-fn generate(engine: &mut Engine, prompt: &[u32], max_tokens: usize) -> Vec<u32> {
-    let req = Request {
-        tokens: prompt.to_vec(),
-        max_tokens,
-        ..Request::default()
-    };
-    ids(&events(engine, req))
-}
-
-fn fresh(
-    graph: &Graph,
-    w: &[Tensor],
-    ctx: usize,
-    recipe: &Recipe,
-    prompt: &[u32],
-    max_tokens: usize,
-    settings: &Settings,
-) -> Vec<u32> {
-    let mut engine = open_engine(graph, w, ctx, recipe, settings);
-    generate(&mut engine, prompt, max_tokens)
-}
-
-fn run_reuse(engine: &mut Engine, prompt: &[u32], max_tokens: usize) -> Vec<u32> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut batch = Batch::new(engine, Box::new(Fair));
-    batch.reuse();
-    batch.submit(
-        Request {
-            tokens: prompt.to_vec(),
-            max_tokens,
-            ..Request::default()
-        },
-        Box::new(move |ev| {
-            if let Event::Token(id) = ev {
-                let _ = tx.send(id);
-            }
-            true
-        }),
-    );
-    while batch.step().unwrap() {}
-    drop(batch);
-    rx.into_iter().collect()
-}
-
-#[test]
-fn retune_matches_fresh() {
-    let (graph, w) = toy(2, 16, 41);
-    for settings in runs() {
-        let mut engine = open_engine(&graph, &w, 16, &Recipe::default(), &settings);
-        // Move runner off the initial single-row plan bucket first.
-        let _ = generate(&mut engine, &[3, 9, 4, 2], 4);
-        let mut next = Recipe {
-            barred: vec!["lanes".into()],
-            launch: Launching {
-                graphs: false,
-                pdl: false,
-            },
-            ..Recipe::default()
-        };
-        next.shape.parse("tiled:band=4").unwrap();
-        assert!(engine.retune(&next).unwrap());
-        assert!(!engine.kernels().contains_key("lanes"));
-        for prompt in [&[1u32, 5, 2][..], &[7, 3, 8, 4, 6][..]] {
-            assert_eq!(
-                generate(&mut engine, prompt, 5),
-                fresh(&graph, &w, 16, &next, prompt, 5, &settings)
-            );
-        }
-    }
-}
-
-#[test]
-fn retune_paged_matches() {
-    let (graph, w) = toy(2, 16, 53);
-    let base = Recipe {
-        kept: Engine::paged_layout(),
-        ..Recipe::default()
-    };
-    for settings in runs() {
-        let mut engine = open_engine(&graph, &w, 16, &base, &settings);
-        let _ = generate(&mut engine, &[2, 6, 1, 8], 4);
-        let next = Recipe {
-            barred: vec!["lanes".into()],
-            ..base.clone()
-        };
-        assert!(engine.retune(&next).unwrap());
-        assert!(!engine.kernels().contains_key("lanes"));
-        assert_eq!(
-            generate(&mut engine, &[4, 7, 2], 5),
-            fresh(&graph, &w, 16, &next, &[4, 7, 2], 5, &settings)
-        );
-    }
-}
 
 #[test]
 fn retune_rejects_incompatible() {
-    let (graph, w) = toy(1, 16, 67);
+    let (graph, w) = toy_decoder(1, 16, 67);
     let base = Recipe {
         pins: Pins::all(F32_FORM),
         ..Recipe::default()
@@ -137,11 +33,11 @@ fn retune_rejects_incompatible() {
     bad_mixed.pins.mixed.insert("w0".into(), vec![2, 4]);
     for settings in runs() {
         let mut engine = open_engine(&graph, &w, 16, &base, &settings);
-        let want = generate(&mut engine, &[3, 9, 4], 5);
+        let want = gen_ids(&mut engine, req(&[3, 9, 4], 5));
         for bad in [&bad_weights, &bad_kept, &bad_layout, &bad_mixed] {
             assert!(!engine.retune(bad).unwrap());
         }
-        assert_eq!(generate(&mut engine, &[3, 9, 4], 5), want);
+        assert_eq!(gen_ids(&mut engine, req(&[3, 9, 4], 5)), want);
     }
 }
 
@@ -183,7 +79,7 @@ fn alias_slots(engine: &mut Engine, prefix: &[u32]) {
 
 #[test]
 fn retune_resets_prefix() {
-    let (g, w) = toy(2, 64, 67);
+    let (g, w) = toy_decoder(2, 64, 67);
     let base = Recipe {
         kept: &kept::PAGED16,
         ..Recipe::default()

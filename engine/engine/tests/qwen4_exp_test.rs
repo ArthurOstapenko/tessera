@@ -3,8 +3,8 @@
 use tessera_engine::comm::Sockets;
 use tessera_engine::qwen4_exp::{Config, DenseMlp, Index, Moe, program, stepper};
 use tessera_engine::testing::{
-    collect_ids, float_weights, host_settings, loopback_links, open_ranked_target, open_target,
-    ple_table, req, row, two_place,
+    argmax_rows, collect_ids, float_weights, host_settings, loopback_links, open_ranked_target,
+    open_target, ple_table, req, row, two_place,
 };
 use tessera_engine::{Batch, Engine, Event, Fair, PleConfig, PleStore, Row, Settings, Tensor};
 use tessera_run_device::testing::runs;
@@ -18,14 +18,8 @@ fn push_rows(out: &mut Vec<Row>, slot: u32, seq: &[u32], range: std::ops::Range<
 
 fn check_chunked(engine: &mut Engine, [seq0, seq1]: [&[u32]; 2], logits: &[f32], vocab: usize) {
     let ctx = seq0.len();
-    let argmax = |s: usize, t: usize| -> u32 {
-        let row = &logits[(s * ctx + t) * vocab..(s * ctx + t + 1) * vocab];
-        row.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap()
-            .0 as u32
-    };
+    let want = argmax_rows(logits, vocab);
+    let argmax = |s: usize, t: usize| want[s * ctx + t];
     let mut chunk1 = Vec::new();
     push_rows(&mut chunk1, 0, seq0, 0..5);
     push_rows(&mut chunk1, 1, seq1, 0..3);

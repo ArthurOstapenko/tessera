@@ -293,18 +293,6 @@ fn ask(tokens: &[u32], max_tokens: usize, think: Option<ThinkLimit>) -> Request 
     }
 }
 
-fn gen_tokens(engine: &mut Engine, request: Request) -> Vec<u32> {
-    let mut out = Vec::new();
-    engine
-        .generate(request, &mut |ev| {
-            if let Event::Token(t) = ev {
-                out.push(t);
-            }
-        })
-        .unwrap();
-    out
-}
-
 fn collect_dfly_pair(
     batch: &mut tessera_engine::BatchDfly<'_>,
     requests: [Request; 2],
@@ -344,7 +332,7 @@ fn dfly_batch_matches_single() {
     let mut base = Engine::open(plain_g, 32, &Recipe::default(), &settings).unwrap();
     base.load(&target_w).unwrap();
     let (p0, p1) = (vec![1, 3, 5, 7, 9, 11], vec![2, 4, 6, 8]);
-    let [want0, want1] = [&p0, &p1].map(|p| gen_tokens(&mut base, ask(p, 8, None)));
+    let [want0, want1] = [&p0, &p1].map(|p| gen_ids(&mut base, ask(p, 8, None)));
     // A zero budget bans the first greedy id.
     let think = Some(ThinkLimit {
         open: want0[0],
@@ -352,7 +340,7 @@ fn dfly_batch_matches_single() {
         budget: 0,
         inside: false,
     });
-    let limited = gen_tokens(&mut base, ask(&p0, 8, think));
+    let limited = gen_ids(&mut base, ask(&p0, 8, think));
     assert!(!limited.contains(&want0[0]), "{limited:?}");
 
     let mut target = Engine::open(tapped_g, 32, &recipe, &settings).unwrap();
@@ -381,7 +369,7 @@ fn dfly_batch_tp_matches() {
     let (p0, p1) = (vec![1, 3, 5, 7, 9, 11], vec![2, 4, 6, 8]);
     let mut base = Engine::open(plain_g, 32, &Recipe::default(), &settings).unwrap();
     base.load(&target_w).unwrap();
-    let [want0, want1] = [&p0, &p1].map(|p| gen_tokens(&mut base, ask(p, 6, None)));
+    let [want0, want1] = [&p0, &p1].map(|p| gen_ids(&mut base, ask(p, 6, None)));
     let k = dcfg.draft_k as usize;
     let [got0, got1] = with_tp_dfly(
         tapped_g,

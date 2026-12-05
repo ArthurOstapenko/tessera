@@ -256,3 +256,67 @@ fn commit_queue_mapped_tables() {
     step.index_table = Some(table_slot);
     assert!(!can_queue_commit(&[step], &mapped_held));
 }
+
+#[test]
+fn budget_refuses_plan() {
+    let g = || {
+        tessera_models::decoder::stepper::<tessera_trace::Norm, tessera_models::shared::Swiglu>(
+            &tessera_models::decoder::Config::toy(1, 16),
+        )
+    };
+    let open = |memory| {
+        let settings = Settings {
+            memory,
+            ..tessera_run::testing::host()
+        };
+        Engine::open(g(), 16, &Recipe::default(), &settings)
+    };
+    let refused = open(crate::Memory::Bytes(1024));
+    assert!(matches!(
+        refused,
+        Err(crate::Error::Run(tessera_run::Error::OverBudget { .. }))
+    ));
+    assert!(open(crate::Memory::Off).is_ok());
+}
+
+#[test]
+fn unfilled_port_refuses() {
+    let mut g = tessera_models::decoder::stepper::<
+        tessera_trace::Norm,
+        tessera_models::shared::Swiglu,
+    >(&tessera_models::decoder::Config::toy(1, 16));
+    g.entries[0].inputs[2].role = Role::Keys;
+    let refused = Engine::open(g, 16, &Recipe::default(), &tessera_run::testing::host());
+    assert!(matches!(
+        refused,
+        Err(crate::Error::Port {
+            entry: 0,
+            role: Role::Keys
+        })
+    ));
+}
+
+/// `Engine::lowering_report` lowers and sets the row label. A probe agrees.
+#[test]
+fn engine_lowering_report() {
+    let g = tessera_models::decoder::stepper::<tessera_trace::Norm, tessera_models::shared::Swiglu>(
+        &tessera_models::decoder::Config::toy(1, 16),
+    );
+    let settings = Settings {
+        backend: crate::Pick::Cpu,
+        ..Settings::default()
+    };
+    let mut engine = Engine::open(g, 16, &Recipe::default(), &settings).unwrap();
+    let r = engine.lowering_report(1).unwrap();
+    assert_eq!(r.label, "rows=1");
+    assert!(r.total_ops > 0);
+    let probe = engine.probe();
+    let lowered = probe
+        .explain(&Recipe::default(), crate::Launch::Decode(1))
+        .unwrap();
+    assert_eq!(
+        (lowered.report.label, lowered.report.total_ops),
+        (r.label, r.total_ops)
+    );
+    assert!(!lowered.plan.steps.is_empty());
+}
