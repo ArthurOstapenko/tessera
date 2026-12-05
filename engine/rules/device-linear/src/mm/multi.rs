@@ -6,12 +6,12 @@ use super::mx8::{
 use super::{linear_source_with, mx8_source_with};
 use crate::{io_defs, needs};
 use tessera_device::Backend;
-use tessera_graph::{Order, Stage};
+use tessera_graph::Order;
 use tessera_linear::io::{pick_divisor, x_accepts};
-use tessera_linear::{MatmulBase, check_mm_base_with};
+use tessera_linear::{MatmulBase, find_mxfp8_siblings};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
 
 /// Two or three sibling MXFP8 projections launched on one grid.
@@ -264,76 +264,11 @@ fn multi_launches(k: &FastMmMulti, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-fn has_fused_reader(tree: &Tree, t: T) -> bool {
-    if tree.root(t) {
-        return false;
-    }
-    let mut reader = None;
-    for u in ((t.0 + 1)..tree.len() as u32).map(T) {
-        if tree.node(u).args.contains(&t) {
-            if reader.is_some() {
-                return false;
-            }
-            reader = Some(u);
-        }
-    }
-    reader.is_some_and(|u| {
-        matches!(
-            tree.node(u).term,
-            Term::Stage(Stage::Add | Stage::Mul | Stage::Act(_))
-        )
-    })
-}
-
 type MultiGroup = (MatmulBase, Vec<(T, T, usize)>, usize, bool);
 
 fn find_multi_group(tree: &Tree, at: T, min_m: usize, k_align: usize) -> Option<MultiGroup> {
-    let first = check_mm_base_with(tree, at, true, false)?.ok()?;
-    if first.form.name() != "mxfp8"
-        || first.x_mx8
-        || first.m < min_m
-        || first.m > 64
-        || !first.n.is_multiple_of(16)
-        || !first.k.is_multiple_of(k_align)
-        || has_fused_reader(tree, at)
-    {
-        return None;
-    }
-    let y_form = tree.node(at).form.name();
-    let y_bf16 = matches!(y_form, "bf16");
-    if !y_bf16 && y_form != "f32" {
-        return None;
-    }
-    let want_c = tree.compute_at(at);
-    let mut group = Vec::with_capacity(3);
-    group.push((at, first.w, first.n));
-    for i in ((first.x.0 + 1)..at.0).rev() {
-        let t = T(i);
-        let Some(Ok(s)) = check_mm_base_with(tree, t, true, false) else {
-            continue;
-        };
-        if s.x == first.x
-            && s.m == first.m
-            && s.k == first.k
-            && s.x_bf16 == first.x_bf16
-            && s.form.name() == "mxfp8"
-            && !s.x_mx8
-            && s.n.is_multiple_of(16)
-            && tree.node(t).form.name() == y_form
-            && tree.compute_at(t) == want_c
-            && !tree.outputs.iter().any(|(o, _)| *o == t)
-            && !((t.0 + 1)..at.0)
-                .map(T)
-                .any(|u| tree.node(u).args.contains(&t))
-            && !has_fused_reader(tree, t)
-        {
-            group.push((t, s.w, s.n));
-            if group.len() == 3 {
-                break;
-            }
-        }
-    }
-    if group.len() < 2 {
+    let (first, group, y_bf16) = find_mxfp8_siblings(tree, at, 16, k_align)?;
+    if first.m < min_m || first.m > 64 {
         return None;
     }
     let total_nb: usize = group.iter().map(|&(_, _, n)| n / 16).sum();

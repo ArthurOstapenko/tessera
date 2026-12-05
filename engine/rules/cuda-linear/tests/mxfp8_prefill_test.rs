@@ -523,3 +523,158 @@ fn mxfp8_prefill_cuda_parity() {
         run_prefill_case(&s, c);
     }
 }
+
+fn qkv_internal_graph(k: u64, ns: &[u64], dtype: DType) -> Graph {
+    let m = Model::new(vec![Dim::bounded(Rows, 4096)]);
+    let rows: DimExpr = Rows.into();
+    let ws: Vec<Linear> = ns
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| {
+            let name = format!("w{i}");
+            Linear::of(m.weight(
+                &[PathSeg::Field(name)],
+                TensorType::new(vec![n.into(), k.into()], dtype),
+            ))
+        })
+        .collect();
+    let [x] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Logits,
+            ty: TensorType::new(vec![rows.clone(), k.into()], dtype),
+        }],
+    );
+    let ys: Vec<_> = ws.iter().map(|w| x.matmul(w)).collect();
+    let outs: Vec<_> = ys
+        .iter()
+        .zip(ns)
+        .map(|(y, &n)| y.reshape(vec![rows.clone(), 1u64.into(), n.into()]))
+        .collect();
+    match outs.as_slice() {
+        [a, b] => m.finish([(Role::Logits, a), (Role::Logits, b)]),
+        [a, b, c] => m.finish([(Role::Logits, a), (Role::Logits, b), (Role::Logits, c)]),
+        _ => panic!("expected 2 or 3 outputs"),
+    }
+}
+
+#[test]
+fn mxfp8_multi_lowering() {
+    let mx8 = named("mxfp8").expect("mxfp8 form");
+    let pins = Pins::all(BF16_FORM)
+        .pin("w0", mx8)
+        .pin("w1", mx8)
+        .pin("w2", mx8);
+    let dev = Device::guess(&Settings::default())
+        .on(gb10())
+        .pinned(pins)
+        .with_compute(Compute::Bf16);
+    let g = qkv_internal_graph(8192, &[2048, 256, 256], DType::Bf16);
+    let count = |ns: &[&str], k: &str| ns.iter().filter(|&&n| n == k).count();
+    for m in [2048u64, 512] {
+        let ns = names(&lower(&g, 0, &[(Rows, m)], &dev).expect("lower qkv multi"));
+        assert_eq!(
+            (
+                count(&ns, "cuda_mm_mxfp8_prep"),
+                count(&ns, "cuda_mm_mxfp8_128_multi")
+            ),
+            (1, 1),
+            "m={m}: {ns:?}"
+        );
+        assert!(
+            !ns.contains(&"cuda_mm_mxfp8_128_sk") && !ns.contains(&"cuda_mm_mxfp8_reduce"),
+            "m={m}: {ns:?}"
+        );
+    }
+    let n128 = names(&lower(&g, 0, &[(Rows, 128)], &dev).expect("lower qkv multi sk"));
+    assert_eq!(
+        (
+            count(&n128, "cuda_mm_mxfp8_prep"),
+            count(&n128, "cuda_mm_mxfp8_128_multi_sk"),
+            count(&n128, "cuda_mm_mxfp8_multi_reduce")
+        ),
+        (1, 1, 1),
+        "m=128: {n128:?}"
+    );
+}
+
+fn run_multi_cuda_case(
+    s: &Settings,
+    bf16: bool,
+    m: usize,
+    ns: &[usize],
+    k: usize,
+    expect_sk: bool,
+) {
+    let mx8 = named("mxfp8").expect("mxfp8 form");
+    let act: &'static dyn Stored = if bf16 { BF16_FORM } else { F32_FORM };
+    let dtype = if bf16 { DType::Bf16 } else { DType::F32 };
+    let ns_u64: Vec<u64> = ns.iter().map(|&n| n as u64).collect();
+    let g = qkv_internal_graph(k as u64, &ns_u64, dtype);
+    let mut pins = Pins::all(act);
+    for i in 0..ns.len() {
+        pins = pins.pin(&format!("w{i}"), mx8);
+    }
+    pins.activations = act;
+    pins.outputs = act;
+    let dev = Device::guess(s).pinned(pins).with_compute(Compute::Bf16);
+    let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower multi");
+    let want = if expect_sk {
+        "cuda_mm_mxfp8_128_multi_sk"
+    } else {
+        "cuda_mm_mxfp8_128_multi"
+    };
+    assert!(
+        names(&plan).contains(&want),
+        "m={m} ns={ns:?} k={k}: {:?}",
+        names(&plan)
+    );
+    let mut rng = Noise(0x5A17_9C31 ^ (m as u64) ^ ((ns.len() as u64) << 16));
+    let x_raw: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.4).collect();
+    let x_ref = Tensor::f32(vec![m, k], act.roundtrip(&x_raw));
+    let w_refs: Vec<Tensor> = ns
+        .iter()
+        .map(|&n| rand_tensor(&mut rng, vec![n, k], 0.25, mx8))
+        .collect();
+    let ref_g = qkv_internal_graph(k as u64, &ns_u64, DType::F32);
+    let wants: Vec<Vec<f32>> = tessera_interp::run(&ref_g, &w_refs, 0, &[x_ref])
+        .expect("interp")
+        .into_iter()
+        .map(|t| t.view().to_f32().unwrap())
+        .collect();
+    let x_in = act_in(vec![m, k], &act.roundtrip(&x_raw), bf16);
+    let mut rt = tessera_run::open(plan, s).expect("open");
+    for (i, w) in w_refs.iter().enumerate() {
+        rt.load(i as u32, w.view()).expect("load w");
+    }
+    let gots: Vec<Vec<f32>> = rt
+        .run(&[x_in.view()])
+        .expect("run")
+        .into_iter()
+        .map(|t| t.view().to_f32().unwrap())
+        .collect();
+    for (i, (want, got)) in wants.iter().zip(&gots).enumerate() {
+        assert_close(
+            want,
+            got,
+            0.998,
+            2.0,
+            &format!("m={m} ns={ns:?} k={k} bf16={bf16} out={i}"),
+        );
+    }
+}
+
+#[test]
+fn mxfp8_multi_cuda_parity() {
+    let Some(s) = cuda_settings() else {
+        return;
+    };
+    if Device::guess(&s).platform.mxfp8_tile().is_none() {
+        return;
+    }
+    // Direct and split-K multi-output parity across BF16/F32.
+    run_multi_cuda_case(&s, true, 1024, &[512, 256, 256], 512, false);
+    run_multi_cuda_case(&s, false, 1024, &[256, 144], 512, false);
+    run_multi_cuda_case(&s, true, 128, &[256, 128, 144], 1024, true);
+    run_multi_cuda_case(&s, false, 128, &[256, 128], 1024, true);
+}

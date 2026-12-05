@@ -1,5 +1,10 @@
 //! Blackwell high-occupancy MXFP8 prefill prep and matmul rules.
 
+mod multi;
+
+#[cfg(test)]
+pub(crate) use multi::check_multi_bounds;
+
 use crate::bf16_n256;
 use tessera_device::epilogue::{self, EPI_ROW_SCALE_ADD, EPI_SIGMOID, has_bias2, has_other};
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
@@ -198,9 +203,9 @@ pub(crate) fn split_red_draft(
     Draft::new(red, reads, m * n)
 }
 
-pub(crate) const SRC: &str = include_str!("mxfp8_prefill.cu");
+pub(crate) const SRC: &str = include_str!("../mxfp8_prefill.cu");
 const SMEM_256: usize = 81_952;
-const SMEM_128: usize = 37_904;
+pub(crate) const SMEM_128: usize = 37_904;
 const MIN_ROWS_256: usize = 256;
 const MIN_ROWS_128: usize = 128;
 const MIN_GROUPS_256: usize = 48;
@@ -216,7 +221,7 @@ tessera_device::device_module!(
     pub(crate) mxfp8_prefill_source_with = Cuda(
         "mxfp8_prefill.kernel",
         SRC,
-        &[("prefill_util.cuh", include_str!("prefill_util.cuh"))]
+        &[("prefill_util.cuh", include_str!("../prefill_util.cuh"))]
     )
 );
 
@@ -233,7 +238,37 @@ tessera_lower::knob_table! {
     red_min_blocks, knob 1..=8, unset;
 }
 
-fn pre_len(m: usize, k: usize) -> usize {
+pub(crate) struct PrefillKnobs {
+    pub(crate) min_rows_128: usize,
+    pub(crate) min_groups_128: usize,
+    pub(crate) target_sk_groups: usize,
+    pub(crate) evict: Option<u32>,
+    pub(crate) prep_blk: Option<u32>,
+    pub(crate) mm_blk: Option<u32>,
+    pub(crate) red_blk: Option<u32>,
+}
+
+pub(crate) fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
+    let tune = PrefillTune::at(
+        &tree.knobs,
+        Target {
+            rows: rows as u64,
+            chip: &tree.chip,
+        },
+    );
+    let opt = |v: Option<usize>| v.map(|x| x as u32);
+    PrefillKnobs {
+        min_rows_128: tune.min_rows_128(),
+        min_groups_128: tune.min_groups_128(),
+        target_sk_groups: tune.target_sk_groups(),
+        evict: opt(tune.evict()),
+        prep_blk: opt(tune.prep_min_blocks()),
+        mm_blk: opt(tune.mm128_min_blocks()),
+        red_blk: opt(tune.red_min_blocks()),
+    }
+}
+
+pub(crate) fn pre_len(m: usize, k: usize) -> usize {
     m.div_ceil(128) * k * 33
 }
 
@@ -341,15 +376,7 @@ fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
     emits = x_accepts(self.y_bf16, form),
     needs = mm_needs(self),
     order = Order::PerConfig,
-    source = mxfp8_prefill_source_with(
-        mm_entry(self),
-        io_defs(
-            self.min_blocks.map(|v| ("CMX_128_MIN_BLK", v as usize)),
-            false,
-            self.y_bf16,
-            self.o_bf16,
-        ),
-    ),
+    source = mm128_source(mm_entry(self), self.y_bf16, self.o_bf16, self.min_blocks),
     launches = mm_launches,
     shape = mm_shape(self),
     load = mm_load,
@@ -377,6 +404,23 @@ struct CudaMxfp8Mm {
     o_bf16: bool,
     form: &'static dyn Stored,
     min_blocks: Option<u32>,
+}
+
+pub(crate) fn mm128_source(
+    entry: &'static str,
+    y_bf16: bool,
+    o_bf16: bool,
+    min_blocks: Option<u32>,
+) -> Source {
+    mxfp8_prefill_source_with(
+        entry,
+        io_defs(
+            min_blocks.map(|v| ("CMX_128_MIN_BLK", v as usize)),
+            false,
+            y_bf16,
+            o_bf16,
+        ),
+    )
 }
 
 fn mm_entry(k: &CudaMxfp8Mm) -> &'static str {
@@ -547,15 +591,26 @@ pub(crate) fn epi_supported(tree: &Tree, at: T, mat: T, epi: &Epi) -> bool {
     })
 }
 
-fn prep_draft(s: &PrefillSite) -> Draft {
+pub(crate) fn prep_draft_for(
+    x: T,
+    m: usize,
+    k: usize,
+    x_bf16: bool,
+    evict: Option<u32>,
+    min_blocks: Option<u32>,
+) -> Draft {
     let prep = CudaMxfp8Prep {
-        m: s.b.m,
-        k: s.b.k,
-        x_bf16: s.b.x_bf16,
-        evict: s.evict,
-        min_blocks: s.prep_blk,
+        m,
+        k,
+        x_bf16,
+        evict,
+        min_blocks,
     };
-    Draft::new(prep, [Read::Node(s.b.x)], pre_len(s.b.m, s.b.k))
+    Draft::new(prep, [Read::Node(x)], pre_len(m, k))
+}
+
+fn prep_draft(s: &PrefillSite) -> Draft {
+    prep_draft_for(s.b.x, s.b.m, s.b.k, s.b.x_bf16, s.evict, s.prep_blk)
 }
 
 fn mm_kernel(s: &PrefillSite, big: bool, ks: usize, epi: Option<&Epi>) -> CudaMxfp8Mm {

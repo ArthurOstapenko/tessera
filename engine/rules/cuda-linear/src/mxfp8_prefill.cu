@@ -234,12 +234,7 @@ TESSERA_FN void cmx_128_loop(CmxSmem<2u, 128u>& sm, const CmxSrc& src, const Cmx
     }
 }
 template <bool EPI, bool SPLIT>
-TESSERA_FN void cmx_128_run(const float* __restrict__ xpre, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 ks) {
-    __shared__ CmxSmem<2u, 128u> sm;
-    u32 nb = (n + 127u) >> 7u, mb = (m + 127u) >> 7u, ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
-    if (ob >= nb || p >= ks || blockIdx.y >= mb) return;
-    u32 bx = ob, by = blockIdx.y;
-    if constexpr (!SPLIT) matmul::swizzle(nb, mb, ob, blockIdx.y, bx, by);
+TESSERA_FN void cmx_128_tile(CmxSmem<2u, 128u>& sm, const float* __restrict__ xpre, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 by, u32 bx, u32 p, u32 ks) {
     u32 n0 = bx << 7u, r0 = by << 7u, pairs = k >> 7u;
     u32 pair0 = SPLIT ? ((p * pairs) / ks) : 0u, pair1 = SPLIT ? (((p + 1u) * pairs) / ks) : pairs;
     CmxSrc src = cmx_make_src(xpre, w, m, n, k, r0, n0);
@@ -248,6 +243,59 @@ TESSERA_FN void cmx_128_run(const float* __restrict__ xpre, const u8* __restrict
     if (n0 + 128u <= n) cmx_128_loop<true>(sm, src, idx, by, pair0, pair1, acc);
     else cmx_128_loop<false>(sm, src, idx, by, pair0, pair1, acc);
     prefill_store_2pass<2u, 8u, 132u, 64u, 8u, EPI ? 2u : 0u, SPLIT>(sm.out, acc, other, bias_p, out, m, n, r0, n0, p, idx.wm << 1u, idx.n_base, idx.g, idx.t, idx.tid >> 5u, (idx.tid & 31u) << 2u, mode);
+}
+template <bool EPI, bool SPLIT>
+TESSERA_FN void cmx_128_run(const float* __restrict__ xpre, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 ks) {
+    __shared__ CmxSmem<2u, 128u> sm;
+    u32 nb = (n + 127u) >> 7u, mb = (m + 127u) >> 7u, ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
+    if (ob >= nb || p >= ks || blockIdx.y >= mb) return;
+    u32 bx = ob, by = blockIdx.y;
+    if constexpr (!SPLIT) matmul::swizzle(nb, mb, ob, blockIdx.y, bx, by);
+    cmx_128_tile<EPI, SPLIT>(sm, xpre, w, other, bias_p, out, m, n, k, mode, by, bx, p, ks);
+}
+template <u32 COUNT, bool SPLIT>
+TESSERA_FN void cmx_128_multi_run(const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks) {
+    __shared__ CmxSmem<2u, 128u> sm;
+    u32 nb0 = (n0 + 127u) >> 7u, nb1 = (n1 + 127u) >> 7u, nb2 = (COUNT == 3u) ? ((n2 + 127u) >> 7u) : 0u;
+    u32 nb = nb0 + nb1 + nb2, mb = (m + 127u) >> 7u, ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
+    if (ob >= nb || p >= ks || blockIdx.y >= mb) return;
+    u32 bx = ob, by = blockIdx.y;
+    if constexpr (!SPLIT) matmul::swizzle(nb, mb, ob, blockIdx.y, bx, by);
+    const u8* w;
+    mma::y_t* out;
+    u32 n, lbx;
+    if (bx < nb0) {
+        w = w0; out = y0; n = n0; lbx = bx;
+    } else if (COUNT == 2u || bx < nb0 + nb1) {
+        w = w1; out = SPLIT ? (y0 + u64(ks) * m * n0) : y1; n = n1; lbx = bx - nb0;
+    } else {
+        w = w2; out = SPLIT ? (y0 + u64(ks) * m * (u64(n0) + n1)) : y2; n = n2; lbx = bx - nb0 - nb1;
+    }
+    cmx_128_tile<false, SPLIT>(sm, xpre, w, nullptr, nullptr, out, m, n, k, 0u, by, lbx, p, ks);
+}
+template <u32 COUNT>
+TESSERA_FN void cmx_multi_reduce_run(const float* __restrict__ part, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 ks) {
+    u64 idx = u64(blockIdx.x) * 256ull + threadIdx.x;
+    u32 tot_n = n0 + n1 + (COUNT == 3u ? n2 : 0u), n4 = tot_n >> 2u;
+    if (idx >= u64(m) * n4) return;
+    u32 row = u32(idx / n4), col = u32(idx - u64(row) * n4) << 2u;
+    const float* base;
+    mma::y_t* dst;
+    u32 n, lcol;
+    if (col < n0) {
+        base = part; dst = y0; n = n0; lcol = col;
+    } else if (COUNT == 2u || col < n0 + n1) {
+        base = part + u64(ks) * m * n0; dst = y1; n = n1; lcol = col - n0;
+    } else {
+        base = part + u64(ks) * m * (u64(n0) + n1); dst = y2; n = n2; lcol = col - n0 - n1;
+    }
+    u64 off = u64(row) * n + lcol, mn = u64(m) * n;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (u32 p = 0u; p < ks; p++) {
+        float4 s = *reinterpret_cast<const float4*>(base + u64(p) * mn + off);
+        acc.x += s.x; acc.y += s.y; acc.z += s.z; acc.w += s.w;
+    }
+    prefill_st_cs4(dst + off, acc);
 }
 #endif  // CMX_BLACKWELL
 }  // namespace
@@ -332,6 +380,30 @@ CMX_EPI_ENTRY(cuda_mxfp8_128_epi, CMX_128_THREADS, CMX_128_MIN_BLK, (cmx_128_run
 extern "C" __global__ __launch_bounds__(CMX_128_THREADS, CMX_128_MIN_BLK)
 void cuda_mxfp8_128_sk(const float* __restrict__ xpre, const u8* __restrict__ w, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 ks) {
     CMX_BODY((cmx_128_run<false, true>(xpre, w, nullptr, nullptr, out, m, n, k, 0u, ks)), ((void)xpre, (void)w, (void)out, (void)m, (void)n, (void)k, (void)ks));
+}
+extern "C" __global__ __launch_bounds__(CMX_128_THREADS, CMX_128_MIN_BLK)
+void cuda_mxfp8_128_m2(const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, u32 m, u32 n0, u32 n1, u32 k) {
+    CMX_BODY((cmx_128_multi_run<2u, false>(xpre, w0, w1, nullptr, y0, y1, nullptr, m, n0, n1, 0u, k, 1u)), ((void)xpre, (void)w0, (void)w1, (void)y0, (void)y1, (void)m, (void)n0, (void)n1, (void)k));
+}
+extern "C" __global__ __launch_bounds__(CMX_128_THREADS, CMX_128_MIN_BLK)
+void cuda_mxfp8_128_m3(const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k) {
+    CMX_BODY((cmx_128_multi_run<3u, false>(xpre, w0, w1, w2, y0, y1, y2, m, n0, n1, n2, k, 1u)), ((void)xpre, (void)w0, (void)w1, (void)w2, (void)y0, (void)y1, (void)y2, (void)m, (void)n0, (void)n1, (void)n2, (void)k));
+}
+extern "C" __global__ __launch_bounds__(CMX_128_THREADS, CMX_128_MIN_BLK)
+void cuda_mxfp8_128_m2_sk(const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, mma::y_t* __restrict__ part, u32 m, u32 n0, u32 n1, u32 k, u32 ks) {
+    CMX_BODY((cmx_128_multi_run<2u, true>(xpre, w0, w1, nullptr, part, nullptr, nullptr, m, n0, n1, 0u, k, ks)), ((void)xpre, (void)w0, (void)w1, (void)part, (void)m, (void)n0, (void)n1, (void)k, (void)ks));
+}
+extern "C" __global__ __launch_bounds__(CMX_128_THREADS, CMX_128_MIN_BLK)
+void cuda_mxfp8_128_m3_sk(const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2, mma::y_t* __restrict__ part, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks) {
+    CMX_BODY((cmx_128_multi_run<3u, true>(xpre, w0, w1, w2, part, nullptr, nullptr, m, n0, n1, n2, k, ks)), ((void)xpre, (void)w0, (void)w1, (void)w2, (void)part, (void)m, (void)n0, (void)n1, (void)n2, (void)k, (void)ks));
+}
+extern "C" __global__ __launch_bounds__(CMX_RED_THREADS, CMX_RED_MIN_BLK)
+void cuda_mxfp8_multi_reduce_m2(const float* __restrict__ part, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, u32 m, u32 n0, u32 n1, u32 ks) {
+    CMX_BODY((cmx_multi_reduce_run<2u>(part, y0, y1, nullptr, m, n0, n1, 0u, ks)), ((void)part, (void)y0, (void)y1, (void)m, (void)n0, (void)n1, (void)ks));
+}
+extern "C" __global__ __launch_bounds__(CMX_RED_THREADS, CMX_RED_MIN_BLK)
+void cuda_mxfp8_multi_reduce_m3(const float* __restrict__ part, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 ks) {
+    CMX_BODY((cmx_multi_reduce_run<3u>(part, y0, y1, y2, m, n0, n1, n2, ks)), ((void)part, (void)y0, (void)y1, (void)y2, (void)m, (void)n0, (void)n1, (void)n2, (void)ks));
 }
 #undef CMX_EPI_ENTRY
 #undef CMX_PLAIN_ENTRY
