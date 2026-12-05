@@ -120,8 +120,18 @@ fn sample(step: &Step, seconds: f64) -> Sample {
 /// Seconds by zone, name, entry, source, sizes, work, coldness.
 type Memo = HashMap<(ZoneKind, &'static str, Arc<str>, u64, Vec<usize>, u64, bool), f64>;
 
-/// Unmeasured chip-model estimates by zone, name, key and length.
-type ModelMemo = HashMap<(ZoneKind, &'static str, u64, usize), Option<f64>>;
+/// Unmeasured chip-model estimates and kernel print hashes, by key.
+type ModelMemo = HashMap<(ZoneKind, &'static str, u64, usize), (Option<f64>, u64)>;
+
+/// The kernel's debug print hash, zero in release builds.
+fn printed(k: &dyn Kernel) -> u64 {
+    if !cfg!(debug_assertions) {
+        return 0;
+    }
+    let mut hash = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(&format!("{k:?}"), &mut hash);
+    std::hash::Hasher::finish(&hash)
+}
 
 /// Each generation is handed out once per process.
 static GENERATIONS: AtomicU64 = AtomicU64::new(1);
@@ -564,11 +574,20 @@ impl Device {
             };
             let est = if let Some(load_key) = k.load_key() {
                 let key = (kind, k.name(), load_key, len);
-                if let Some(&hit) = self.model_memo.borrow().get(&key) {
-                    hit
+                let fresh = || k.load(len).map(|l| chip.estimate(&l).seconds);
+                let print = printed(k);
+                let hit = self.model_memo.borrow().get(&key).copied();
+                if let Some((est, seen)) = hit {
+                    // Another kernel under this key must load alike.
+                    if cfg!(debug_assertions) && seen != print {
+                        let (a, b) = (est.map(f64::to_bits), fresh().map(f64::to_bits));
+                        assert_eq!(a, b, "{}: load_key misses a field", k.name());
+                        self.model_memo.borrow_mut().insert(key, (est, print));
+                    }
+                    est
                 } else {
-                    let est = k.load(len).map(|l| chip.estimate(&l).seconds);
-                    self.model_memo.borrow_mut().insert(key, est);
+                    let est = fresh();
+                    self.model_memo.borrow_mut().insert(key, (est, print));
                     est
                 }
             } else {
