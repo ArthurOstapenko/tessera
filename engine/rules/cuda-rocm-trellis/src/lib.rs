@@ -21,6 +21,7 @@ mod tune;
 use tune::PreSkTune;
 
 pub use mma::{TrellisMma, TrellisPreMma};
+pub use moe::{coded_compute, parse_trellis, prefill_min_rows};
 pub use prep_fuse::{PrepCfg, plan_trellis_pre, resolve_tile, rocm_dense_pick};
 pub use reduce::TrellisPrep;
 pub(crate) use reduce::TrellisRedEpi;

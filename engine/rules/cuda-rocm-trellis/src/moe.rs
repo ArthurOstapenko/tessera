@@ -652,16 +652,16 @@ fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
     Some(load)
 }
 
-pub(crate) fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
+pub fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
     let name = site.form.name();
     parse_form_half(name).or_else(|| parse_mix_half(name).map(|b| (0, b)))
 }
 
-pub(crate) fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {
+pub fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {
     find_matmul(tree, at, skip, 12).map(|mm| tree.compute_at(mm))
 }
 
-pub(crate) fn prefill_min_rows(tree: &Tree, rows: usize, count: usize) -> usize {
+pub fn prefill_min_rows(tree: &Tree, rows: usize, count: usize) -> usize {
     let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, rows));
     tune.pre_min_rows(|| count.saturating_mul(tune.pre_min_rows_per_expert()))
 }

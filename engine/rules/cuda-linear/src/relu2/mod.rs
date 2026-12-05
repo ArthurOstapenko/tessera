@@ -1,10 +1,10 @@
 //! Fused CUDA prefill 2-projection ReLU^2 rotated trellis MoE.
 
 use crate::flag;
+use tessera_cuda_rocm_trellis::{coded_compute, parse_trellis, prefill_min_rows};
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::{Act, DimName, Op, Order, Select, Stage};
 use tessera_linear::io::{BLOCK, THREADS, cuda_needs, x_accepts};
-use tessera_linear::trellis_form::find_matmul;
 pub use tessera_linear::trellis_form::{is_k2_form, max_tiles, meta_len};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -13,7 +13,6 @@ use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
     load_key,
 };
-use tessera_mem::trellis::{parse_form_half, parse_mix_half};
 
 const MOE_RELU2_GROUP: &str = include_str!("group.cu");
 pub(crate) const MOE_RELU2_PF: &str = include_str!("prefill.cu");
@@ -66,27 +65,12 @@ tessera_lower::knob_table! {
     dn_min_blocks, knob 1..=2, unset;
 }
 
-fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
-    let name = site.form.name();
-    parse_form_half(name).or_else(|| parse_mix_half(name).map(|b| (0, b)))
-}
-
 fn pre_needs(bytes: usize) -> Needs {
     Needs {
         fp16_tile: true,
         mxfp8_tile: true,
         ..cuda_needs(bytes)
     }
-}
-
-fn prefill_min_rows(tree: &Tree, count: usize) -> usize {
-    let per = tree
-        .knobs
-        .read_default("picked_trellis", "pre_min_rows_per_expert", None, &[], 24);
-    tree.knobs
-        .read_or("picked_trellis", "pre_min_rows", None, &[], || {
-            count.saturating_mul(per)
-        })
 }
 
 fn decode_moe_max_rows(tree: &Tree) -> usize {
@@ -96,10 +80,6 @@ fn decode_moe_max_rows(tree: &Tree) -> usize {
 
 fn pf_pre_len(d: PfDims) -> usize {
     max_tiles(d.rows, d.count, d.bm) * (d.k / BLOCK) * (d.bm / 8) * MX8_TILE_WORDS
-}
-
-fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {
-    find_matmul(tree, at, skip, 12).map(|mm| tree.compute_at(mm))
 }
 
 fn resolve_signs_in(
@@ -190,7 +170,8 @@ pub fn match_relu2_chain(tree: &Tree, at: T, prefill_only: bool) -> Option<Relu2
         return None;
     }
     let (x_in, x_bf16, signs_in) = resolve_signs_in(tree, up_reads[0], up.k, up.x_bf16);
-    let (total_rows, pre_min) = (down.rows, prefill_min_rows(tree, down.count));
+    let pre_min = prefill_min_rows(tree, down.rows, down.count);
+    let total_rows = down.rows;
     Some(Relu2Chain {
         x_rows: total_rows / up.repeat,
         total_rows,
