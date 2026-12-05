@@ -289,10 +289,32 @@ pub(crate) fn misfit(g: &Graph, fit: &Fit) -> Option<String> {
     None
 }
 
+/// Whether `id` is an overlay weight node.
+fn overlay_weight(g: &Graph, id: NodeId) -> bool {
+    let Op::Weight(w) = g.node(id).op else {
+        return false;
+    };
+    g.weights[w as usize]
+        .path
+        .iter()
+        .any(|seg| matches!(seg, crate::node::PathSeg::Field(s) if s == "overlay"))
+}
+
+/// Whether `args` add an overlay matmul branch.
+fn overlay_add(g: &Graph, args: &[NodeId]) -> bool {
+    args.iter().any(|&a| {
+        let n = g.node(a);
+        n.op == Op::Matmul && n.args.get(1).is_some_and(|&w| overlay_weight(g, w))
+    })
+}
+
 /// A matmul of a whole weight, read by an add.
 fn returns(g: &Graph, id: NodeId) -> bool {
     let node = g.node(id);
-    node.op == Op::Matmul && whole_weight(g, node.args[1], 2) && summed(g, id)
+    node.op == Op::Matmul
+        && whole_weight(g, node.args[1], 2)
+        && !overlay_weight(g, node.args[1])
+        && summed(g, id)
 }
 
 /// Whether `id` is an RMS-normalized activation (optionally reshaped).
@@ -348,6 +370,7 @@ fn summed_walk(g: &Graph, id: NodeId, seen: &mut [bool]) -> bool {
             }
             Op::Row(r) if r.0.contains(&Stage::Add) => {
                 let non_res = gain_add(g, &node.args)
+                    || overlay_add(g, &node.args)
                     || node
                         .args
                         .iter()
@@ -823,14 +846,30 @@ fn split(g: &Graph, id: NodeId) -> Option<Graph> {
     for arg in head_scales {
         place(&mut out, arg, 0);
     }
-    place(&mut out, g.node(id).args[1], 1);
-    let sum = Node {
-        op: Op::Row(Row(vec![Stage::AllReduce])),
-        args: vec![id],
-        ty: g.node(id).ty.clone(),
-        numerics: Some(Numerics::default()),
-    };
-    insert(&mut out, id, sum);
+    let mut row_readers = vec![id];
+    for (i, node) in out.nodes.iter().enumerate() {
+        let nid = NodeId(i as u32);
+        if nid != id
+            && node.op == Op::Matmul
+            && seen[node.args[0].0 as usize]
+            && whole_weight(&out, node.args[1], 2)
+            && overlay_weight(&out, node.args[1])
+        {
+            row_readers.push(nid);
+        }
+    }
+    row_readers.sort_by(|a, b| b.cmp(a));
+    for target in row_readers {
+        let w = out.node(target).args[1];
+        place(&mut out, w, 1);
+        let sum = Node {
+            op: Op::Row(Row(vec![Stage::AllReduce])),
+            args: vec![target],
+            ty: out.node(target).ty.clone(),
+            numerics: Some(Numerics::default()),
+        };
+        insert(&mut out, target, sum);
+    }
     Some(out)
 }
 

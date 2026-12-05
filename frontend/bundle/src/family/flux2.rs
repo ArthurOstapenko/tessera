@@ -6,10 +6,11 @@ use crate::parts::{Cut, Part};
 use crate::{Overrides, Weights, pull, streamed};
 use std::error::Error;
 use std::path::Path;
-use tessera_checkpoint::{LoraOffer, LoraSpec, Offer};
+use tessera_checkpoint::Offer;
 use tessera_engine::DimName::Rows;
 use tessera_engine::flux2::{Config, program};
 use tessera_engine::{Graph, Pins, Weight};
+use tessera_overlay::{LoraOffer, LoraSpec};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 

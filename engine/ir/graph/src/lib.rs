@@ -7,6 +7,7 @@ mod json;
 mod node;
 mod numerics;
 mod ops;
+mod overlay;
 mod own;
 mod parts;
 mod regions;
@@ -29,6 +30,7 @@ pub use node::{
     Weight, erf,
 };
 pub use numerics::{Math, Numerics, Order, sums_ranks};
+pub use overlay::{GraphOverlay, apply_overlays};
 pub use own::{own_rows, own_rows_attn};
 pub use parts::Parts;
 pub use regions::{cut, cut_region};

@@ -28,8 +28,8 @@ pub mod sprite;
 pub mod taps;
 
 pub use arch::architectures;
-pub use repack::{repack_head, repack_weights};
-pub use tessera_checkpoint::LoraSpec;
+pub use repack::{apply_overlays, repack_head, repack_weights};
+pub use tessera_overlay::{Apply, LoraSpec, OverlayConfig};
 
 use names::Rule;
 use serde::Deserialize;

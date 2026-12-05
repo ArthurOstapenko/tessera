@@ -2146,6 +2146,7 @@ dependencies = [
  "tessera-chat",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-overlay",
  "tessera-testkit",
  "tessera-tokenize",
 ]
@@ -2876,6 +2877,19 @@ dependencies = [
  "tessera-steps",
  "tessera-testkit",
  "tessera-trace",
+]
+
+[[package]]
+name = "tessera-overlay"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-bundle",
+ "tessera-checkpoint",
+ "tessera-engine",
+ "tessera-frontend-settings",
+ "tessera-testkit",
+ "tessera-tokenize",
 ]
 
 [[package]]

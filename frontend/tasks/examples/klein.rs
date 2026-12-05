@@ -68,7 +68,7 @@ fn main() -> Result<(), Error> {
     };
     let mut loras = Vec::new();
     while let Some(raw) = take("--lora") {
-        loras.push(LoraSpec::parse(&raw)?);
+        loras.push(LoraSpec::parse_lora(&raw)?);
     }
     let (named, runs) = (take("--hook"), take("--runs"));
     let runs: usize = runs.as_deref().unwrap_or("1").parse()?;

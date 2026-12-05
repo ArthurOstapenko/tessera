@@ -16,17 +16,29 @@ pub struct Torch {
     file: fs::File,
     size: u64,
     views: BTreeMap<String, (View, Entry)>,
+    scalars: BTreeMap<String, f64>,
 }
 
 fn bad(what: impl std::fmt::Display) -> Error {
     Error::Format(format!("torch: {what}"))
 }
 
-/// Tensors under `name`, found through string-keyed dicts.
-fn flatten(name: &str, v: Value, out: &mut BTreeMap<String, View>) {
+/// Tensors and numeric scalars under `name` in nested dicts.
+fn flatten(
+    name: &str,
+    v: Value,
+    tensors: &mut BTreeMap<String, View>,
+    scalars: &mut BTreeMap<String, f64>,
+) {
     match v {
         Value::Tensor(view) => {
-            out.insert(name.to_string(), view);
+            tensors.insert(name.to_string(), view);
+        }
+        Value::Float(x) if !name.is_empty() => {
+            scalars.insert(name.to_string(), x);
+        }
+        Value::Int(n) if !name.is_empty() => {
+            scalars.insert(name.to_string(), n as f64);
         }
         Value::Dict(pairs) => {
             for (k, v) in pairs {
@@ -36,7 +48,7 @@ fn flatten(name: &str, v: Value, out: &mut BTreeMap<String, View>) {
                 } else {
                     format!("{name}.{k}")
                 };
-                flatten(&joined, v, out);
+                flatten(&joined, v, tensors, scalars);
             }
         }
         _ => {}
@@ -206,7 +218,8 @@ impl Torch {
         }
         let pkl = read("data.pkl", MAX_PICKLE)?.expect("found above");
         let mut found = BTreeMap::new();
-        flatten("", pickle::parse(&pkl)?, &mut found);
+        let mut scalars = BTreeMap::new();
+        flatten("", pickle::parse(&pkl)?, &mut found, &mut scalars);
         let mut views = BTreeMap::new();
         for (name, view) in found {
             let s = &view.storage;
@@ -223,6 +236,7 @@ impl Torch {
             file,
             size,
             views,
+            scalars,
         })
     }
 
@@ -234,6 +248,11 @@ impl Torch {
 
     pub fn shape(&self, name: &str) -> Option<&[usize]> {
         self.views.get(name).map(|(v, _)| v.shape.as_slice())
+    }
+
+    /// Numeric scalar stored at dotted `name`, if any.
+    pub fn scalar(&self, name: &str) -> Option<f64> {
+        self.scalars.get(name).copied()
     }
 
     /// A tensor's values in row-major order, widened to f32.

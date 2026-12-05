@@ -16,7 +16,7 @@ fn main() -> Result<(), tessera_tasks::Error> {
             .cloned()
             .ok_or("missing value for --lora")?;
         args.drain(at..at + 2);
-        loras.push(LoraSpec::parse(&raw)?);
+        loras.push(LoraSpec::parse_lora(&raw)?);
     }
     let [_, dir, side, steps] = args.as_slice() else {
         return Err(

@@ -70,16 +70,6 @@ impl Flag {
         }
     }
 
-    /// A repeatable flag validated by `check`.
-    pub const fn many(name: &'static str, value: &'static str, check: fn(&str) -> bool) -> Flag {
-        Flag {
-            name,
-            value,
-            check,
-            repeat: true,
-        }
-    }
-
     /// A flag whose value is a count.
     pub const fn count(name: &'static str, value: &'static str) -> Flag {
         let check = |v: &str| v.parse::<usize>().is_ok();
@@ -192,11 +182,6 @@ impl<'a> Load<'a> {
             .get(flag)
             .and_then(|v| v.last())
             .map(String::as_str)
-    }
-
-    /// All values of a repeatable flag an entry owns.
-    pub fn all(&self, flag: &str) -> &[String] {
-        self.options.given.get(flag).map_or(&[], Vec::as_slice)
     }
 
     /// Whether a switch is given.

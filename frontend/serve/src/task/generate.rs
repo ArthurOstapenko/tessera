@@ -272,6 +272,12 @@ pub(crate) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
             recipe.pins = recipe.pins.site(site, form);
         }
         recipe.pins.spots.extend(over.spots);
+    } else {
+        for (pat, form) in base.named {
+            if pat.contains("overlay") {
+                recipe.pins = recipe.pins.pin(&pat, form);
+            }
+        }
     }
     if let Some(form) = options.lower_kept {
         recipe.pins = recipe.pins.kept(form);
@@ -756,18 +762,28 @@ fn serve(
     }
 }
 
-/// Repacks target weights and head for dtype overrides.
+/// Applies overlays, then repacks target weights for dtype overrides.
 pub(super) fn repack_target(
     load: &Load,
     bundle: tessera_bundle::Bundle,
 ) -> Result<tessera_bundle::Bundle, String> {
-    tessera_bundle::repack_weights(
-        bundle,
-        load.given("--weight-dtype"),
-        load.options.head_dtype.as_deref(),
-        load.options.ranks.count(),
-    )
-    .map_err(|e| e.to_string())
+    let cfg = load.options.overlay_config()?;
+    if !cfg.overlays.is_empty() && !load.options.ranks.follows() {
+        note!(load.options.progress, "overlays: {}", cfg.describe());
+    }
+    let wd = load.given("--weight-dtype");
+    let hd = load.options.head_dtype.as_deref();
+    if wd.is_none() && hd.is_none() {
+        return tessera_bundle::apply_overlays(bundle, &cfg.overlays).map_err(|e| e.to_string());
+    }
+    let (pre, post): (Vec<_>, Vec<_>) = cfg
+        .overlays
+        .into_iter()
+        .partition(|s| s.apply != tessera_bundle::Apply::Graph);
+    let bundle = tessera_bundle::apply_overlays(bundle, &pre).map_err(|e| e.to_string())?;
+    let bundle = tessera_bundle::repack_weights(bundle, wd, hd, load.options.ranks.count())
+        .map_err(|e| e.to_string())?;
+    tessera_bundle::apply_overlays(bundle, &post).map_err(|e| e.to_string())
 }
 
 /// Model config overrides with any `--vision-path` or `TESSERA_VISION_PATH`.

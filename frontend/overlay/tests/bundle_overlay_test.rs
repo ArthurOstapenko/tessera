@@ -1,0 +1,174 @@
+use std::path::Path;
+use tessera_bundle::{Bundle, Weights, apply_overlays};
+use tessera_engine::decoder::{Config, stepper};
+use tessera_engine::form::{F32_FORM, named};
+use tessera_engine::shared::Swiglu;
+use tessera_engine::{
+    Engine, Graph, Norm, PathSeg, Pick, Pins, Recipe, Row, Settings, Stack, Weight,
+};
+use tessera_overlay::{OverlayFile, OverlaySpec};
+use tessera_testkit::{Noise, cosine_f32, weights};
+use tessera_tokenize::hf::Hf;
+
+fn toy(graph: Graph, held: Vec<Weight>, pins: Pins) -> Bundle {
+    let tok = r#"{"model":{"type":"WordLevel","unk_token":"a","vocab":{"a":0,"b":1}}}"#;
+    Bundle {
+        graph,
+        weights: Weights::Held(held),
+        pins: Some(pins),
+        tokenizer: Hf::from_json(tok.as_bytes()).unwrap(),
+        chat: None,
+        stop: Vec::new(),
+        config: None,
+        ple: None,
+        vision: None,
+        audio: None,
+    }
+}
+
+fn write_st(path: &Path, items: &[(&str, &[usize], &[f32])]) {
+    let (mut data, mut hdr) = (Vec::new(), serde_json::Map::new());
+    for (name, shape, vals) in items {
+        let start = data.len();
+        for &v in *vals {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        hdr.insert(
+            (*name).into(),
+            serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+        );
+    }
+    let hb = serde_json::to_vec(&hdr).unwrap();
+    let mut raw = (hb.len() as u64).to_le_bytes().to_vec();
+    raw.extend_from_slice(&hb);
+    raw.extend_from_slice(&data);
+    std::fs::write(path, raw).unwrap();
+}
+
+#[test]
+fn merges_and_rewrites() {
+    let mut cfg = Config::toy(1, 8);
+    let d = 32usize;
+    cfg.stack = Stack::sized([32, d as u64, 2, 4, 8, 64], 1, 8);
+    cfg.kv_heads = 4;
+    cfg.tied = false;
+    let graph = stepper::<Norm, Swiglu>(&cfg);
+    let make_f32 = || {
+        weights(&graph, &mut Noise(7))
+            .into_iter()
+            .map(Weight::Floats)
+            .collect::<Vec<_>>()
+    };
+    let q_form = named("q8_0").unwrap();
+    let make_q = || {
+        weights(&graph, &mut Noise(7))
+            .into_iter()
+            .map(|t| {
+                let v = t.floats().unwrap();
+                if t.view().shape().len() == 2 {
+                    Weight::Packed(q_form, q_form.pack(v))
+                } else {
+                    Weight::Floats(t)
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let (mut q, mut a, mut b) = (
+        vec![0.0f32; d * 2],
+        vec![0.0f32; 2 * d],
+        vec![0.0f32; d * 2],
+    );
+    (q[0], q[d + 1], a[0], a[d + 1], b[0], b[3]) = (1.0, 1.0, 0.5, -0.25, 2.0, 1.5);
+    let ov = tessera_testkit::scratch("bundle_overlay_mixed.safetensors");
+    write_st(
+        &ov,
+        &[
+            ("layers.0.attention.wo.weight.Q", &[d, 2], &q),
+            ("layers.0.attention.wo.weight.s", &[], &[4.0]),
+            ("layers.1.self_attn.o_proj.lora_A.weight", &[2, d], &a),
+            ("layers.1.self_attn.o_proj.lora_B.weight", &[d, 2], &b),
+        ],
+    );
+    let specs = [OverlaySpec::new(&ov, 1.0)];
+    assert_eq!(OverlayFile::open(&specs[0]).unwrap().entries().len(), 2);
+
+    let merged =
+        apply_overlays(toy(graph.clone(), make_f32(), Pins::all(F32_FORM)), &specs).unwrap();
+    assert_eq!(merged.graph.weights.len(), graph.weights.len());
+
+    let forced_graph = OverlaySpec::parse(&format!("path={},apply=graph", ov.display())).unwrap();
+    let on_f32 = apply_overlays(
+        toy(graph.clone(), make_f32(), Pins::all(F32_FORM)),
+        &[forced_graph],
+    )
+    .unwrap();
+    assert_eq!(on_f32.graph.weights.len(), graph.weights.len() + 4);
+
+    let mut q_pins = Pins::all(F32_FORM);
+    for w in &graph.weights {
+        if w.ty.shape.rank() == 2 {
+            q_pins = q_pins.pin(&PathSeg::dotted(&w.path), q_form);
+        }
+    }
+    let forced_merge = OverlaySpec::parse(&format!("path={},apply=merge", ov.display())).unwrap();
+    assert!(
+        apply_overlays(
+            toy(graph.clone(), make_q(), q_pins.clone()),
+            &[forced_merge]
+        )
+        .is_err()
+    );
+    let rep = tessera_testkit::scratch("bundle_overlay_rep.safetensors");
+    write_st(
+        &rep,
+        &[(
+            "layers.1.self_attn.o_proj.weight",
+            &[d, d],
+            &vec![0.1f32; d * d],
+        )],
+    );
+    let cleared = apply_overlays(
+        toy(graph.clone(), make_q(), q_pins.clone()),
+        &[specs[0].clone(), OverlaySpec::new(&rep, 1.0)],
+    )
+    .unwrap();
+    // Replace on layer 1 clears prior LoRA graph ops.
+    assert_eq!(cleared.graph.weights.len(), graph.weights.len() + 2);
+
+    let plain = toy(graph.clone(), make_q(), q_pins.clone());
+    let rewritten = apply_overlays(toy(graph.clone(), make_q(), q_pins), &specs).unwrap();
+    assert_eq!(rewritten.graph.weights.len(), graph.weights.len() + 4);
+
+    let run = |b: Bundle| -> Vec<f32> {
+        let recipe = Recipe {
+            pins: b.pins.unwrap(),
+            ..Recipe::default()
+        };
+        let settings = Settings {
+            backend: Pick::Cpu,
+            ..Settings::default()
+        };
+        let mut eng = Engine::open(b.graph, 8, &recipe, &settings).unwrap();
+        b.weights.each(|at, w| eng.load_weight(at, w)).unwrap();
+        eng.last_logits(&[Row {
+            slot: 0,
+            token: 1,
+            position: 0,
+        }])
+        .unwrap()
+        .0
+    };
+    let (lhs, rhs, base) = (run(merged), run(rewritten), run(plain));
+    assert!(
+        cosine_f32(&lhs, &rhs) > 0.998,
+        "cos={}",
+        cosine_f32(&lhs, &rhs)
+    );
+    let delta = rhs
+        .iter()
+        .zip(&base)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(delta > 0.05, "overlay had no effect: max delta={delta}");
+}

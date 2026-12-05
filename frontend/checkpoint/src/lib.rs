@@ -22,7 +22,6 @@ mod gguf_write;
 pub mod hessian;
 #[cfg(test)]
 mod hessian_test;
-mod lora;
 mod offer;
 #[cfg(test)]
 mod offer_test;
@@ -39,7 +38,6 @@ mod zip;
 pub use file::{Error, File, Shards};
 pub use gguf::{Gguf, GgufType, Meta};
 pub use gguf_write::{GgufTensor, write_gguf};
-pub use lora::{LoraOffer, LoraSpec};
 pub use offer::{Offer, OfferOverlay, Slice, Stored};
 pub(crate) use scattered_collect::declarative::{gather, scatter};
 pub use torch::Torch;

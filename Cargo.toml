@@ -68,6 +68,7 @@ tessera-linear = { path = "engine/rules/linear" }
 tessera-metal-attention = { path = "engine/rules/metal-attention" }
 tessera-metal-kernels = { path = "engine/rules/metal-kernels" }
 tessera-metal-linear = { path = "engine/rules/metal-linear" }
+tessera-overlay = { path = "frontend/overlay" }
 tessera-rocm-kernels = { path = "engine/rules/rocm-kernels" }
 tessera-rocm-linear = { path = "engine/rules/rocm-linear" }
 tessera-attention = { path = "engine/rules/attention" }

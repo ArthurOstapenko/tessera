@@ -39,16 +39,53 @@ const PARTS: &[&str] = &["w", "suh", "svh"];
 
 /// Spellings of each field's role, as word sets.
 const ROLES: &[(&str, &[&[&str]])] = &[
-    ("q", &[&["q"], &["attn", "q"]]),
-    ("k", &[&["k"], &["attn", "k"]]),
-    ("v", &[&["v"], &["attn", "v"]]),
+    (
+        "q",
+        &[&["q"], &["attn", "q"], &["attention", "wq"], &["wq"]],
+    ),
+    (
+        "k",
+        &[&["k"], &["attn", "k"], &["attention", "wk"], &["wk"]],
+    ),
+    (
+        "v",
+        &[&["v"], &["attn", "v"], &["attention", "wv"], &["wv"]],
+    ),
     ("q_bias", &[&["q", "bias"], &["attn", "q", "bias"]]),
     ("k_bias", &[&["k", "bias"], &["attn", "k", "bias"]]),
     ("v_bias", &[&["v", "bias"], &["attn", "v", "bias"]]),
-    ("o", &[&["o"], &["attn", "o"], &["attn", "output"]]),
-    ("gate", &[&["gate"], &["ffn", "gate"]]),
-    ("up", &[&["up"], &["ffn", "up"]]),
-    ("down", &[&["down"], &["ffn", "down"]]),
+    (
+        "o",
+        &[
+            &["o"],
+            &["attn", "o"],
+            &["attn", "output"],
+            &["attention", "wo"],
+            &["wo"],
+        ],
+    ),
+    (
+        "gate",
+        &[
+            &["gate"],
+            &["ffn", "gate"],
+            &["feed", "forward", "w1"],
+            &["w1"],
+        ],
+    ),
+    (
+        "up",
+        &[&["up"], &["ffn", "up"], &["feed", "forward", "w3"], &["w3"]],
+    ),
+    (
+        "down",
+        &[
+            &["down"],
+            &["ffn", "down"],
+            &["feed", "forward", "w2"],
+            &["w2"],
+        ],
+    ),
     ("router", &[&["block", "sparse", "moe", "router", "layer"]]),
     ("input", &[&["block", "sparse", "moe", "input", "linear"]]),
     ("output", &[&["block", "sparse", "moe", "output", "linear"]]),
@@ -447,4 +484,34 @@ pub fn rules(json: &str) -> Result<Vec<Rule>, serde_json::Error> {
 pub fn repo(model: &str) -> Option<Vec<Rule>> {
     let arch = crate::arch::find(model)?;
     arch.rules.is_some().then(|| arch.rules())
+}
+
+/// Finds the graph weight index matching overlay `stem`.
+pub(crate) fn match_weight(g: &Graph, stem: &str) -> Option<usize> {
+    let clean = stem.strip_suffix(".weight").unwrap_or(stem);
+    for (idx, w) in g.weights.iter().enumerate() {
+        let dotted = PathSeg::dotted(&w.path);
+        if dotted == clean || dotted.strip_suffix(".w") == Some(clean) {
+            return Some(idx);
+        }
+    }
+    let parsed = words(stem);
+    let roles: BTreeMap<&str, &[&[&str]]> = ROLES.iter().copied().collect();
+    let mut matched = None;
+    for (idx, w) in g.weights.iter().enumerate() {
+        let r = role(&w.path);
+        if r.index != parsed.index || !holds(parsed.ending, r.part) {
+            continue;
+        }
+        let own = [r.field];
+        let fallback = [own.as_slice()];
+        let spellings = roles.get(r.field).copied().unwrap_or(&fallback);
+        if spellings.contains(&parsed.words.as_slice()) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(idx);
+        }
+    }
+    matched
 }
