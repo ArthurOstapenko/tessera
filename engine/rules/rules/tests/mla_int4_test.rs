@@ -2,13 +2,11 @@
 
 use tessera_rules as _;
 
-use tessera_engine::Settings;
-use tessera_engine_settings::Backend;
 use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, Mask, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::INT4_FORM;
-use tessera_lower::{Device, Limits, LowerPlatform, Pins, Source, View, lower};
+use tessera_lower::{Backend, Device, Limits, LowerPlatform, Pins, Settings, Source, View, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
