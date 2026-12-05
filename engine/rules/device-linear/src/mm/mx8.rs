@@ -479,9 +479,26 @@ fn mx8_site(tree: &Tree, mat: T) -> Option<MmSite> {
     Some(site)
 }
 
+fn r64_eligible(tree: &Tree, at: T, site: &MmSite, epi: &Epi) -> bool {
+    !site.x_mx8
+        && tree.compute_at(at) == Compute::Bf16
+        && site.m > 16
+        && site.m <= 64
+        && site.n >= 256
+        && site.k.is_multiple_of(256)
+        && !epi.y_mx8
+        && !epi.o_mx8
+        && !has_bias2(epi.mode)
+        && epilogue::code(epi.mode) != EPI_BIAS_ADD
+}
+
 fn draft_mx8_128(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     let f = if wide { mx8_wide_site } else { mx8_site };
     let (site, epi) = match_mm_site(tree, at, f)?;
+    let target = crate::plan_target(tree, site.m);
+    if Mx8Tune::at(&tree.knobs, target).min_rows() == 64 && r64_eligible(tree, at, &site, &epi) {
+        return None;
+    }
     Some(draft_mx8(site, epi, false))
 }
 
