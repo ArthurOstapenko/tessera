@@ -26,9 +26,13 @@ pub mod tagger;
 pub mod vae;
 
 use crate::Overrides;
+use crate::arch::parse_keys;
+use crate::names::Rule;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use tessera_checkpoint::Offer;
+use tessera_checkpoint::{Offer, Shards, exlr8};
+use tessera_engine::qwen3_vl::VisionConfig;
+use tessera_engine::{PleConfig, PleRowFormat};
 
 pub(crate) type VisionOffer = (Option<PathBuf>, Box<dyn Offer>);
 
@@ -126,6 +130,93 @@ pub(crate) fn vision_desc(
         image_token: qwen3_vl::image_token_id_from(ask.json, t.image_token),
         max_merged: (max_pixels / (factor * factor).max(1)).max(1),
     }))
+}
+
+const DEFAULT_IMAGE_TOKEN: u32 = 248_056;
+const DEFAULT_MIN_PIXELS: usize = 65_536;
+const DEFAULT_MAX_PIXELS: usize = 16_777_216;
+pub(crate) const VISION_PATCH: &str = "model.visual.patch_embed.proj.weight";
+pub(crate) const VISION_SIDECARS: [&str; 2] = [
+    "dense/exlr8-extra-vision.safetensors",
+    "exlr8-extra-vision.safetensors",
+];
+
+/// Describes the Qwen3.5 vision tower when present for `ask`.
+pub(crate) fn vision(
+    ask: &crate::arch::Ask,
+) -> Result<Option<crate::DecoderVision>, Box<dyn Error + Send + Sync>> {
+    let Some(vcfg) = parse_keys(ask.json, |k| VisionConfig::read(k, 1))? else {
+        return Ok(None);
+    };
+    let tower = Tower {
+        kind: "qwen35",
+        sidecars: &VISION_SIDECARS,
+        sentinel: VISION_PATCH,
+        pixels: (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS),
+        image_token: DEFAULT_IMAGE_TOKEN,
+    };
+    let factor = (vcfg.patch_size * vcfg.merge_size) as usize;
+    vision_desc(ask, &tower, factor, vcfg.pos_grid() as usize)
+}
+
+/// Whether `dir` has a Qwen3-VL vision config and weights.
+pub(crate) fn has_vision(
+    dir: &Path,
+    json: &str,
+    manifest: Option<&str>,
+    overrides: &Overrides,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    Ok(parse_keys(json, |k| VisionConfig::read(k, 1))?.is_some()
+        && vision_offer(dir, manifest, overrides, &VISION_SIDECARS, VISION_PATCH)?.is_some())
+}
+
+/// Host cache capacity in rows for token embeddings.
+const EMBED_CACHE_ROWS: usize = 8192;
+
+fn direct_format(dtype: &str) -> Option<PleRowFormat> {
+    match dtype {
+        "BF16" => Some(PleRowFormat::Bf16),
+        "F32" => Some(PleRowFormat::F32),
+        _ => None,
+    }
+}
+
+pub(crate) fn host_embed_named(
+    dir: &Path,
+    manifest: Option<&str>,
+    user: &[Rule],
+    stems: &[&str],
+    want: Option<[usize; 2]>,
+) -> Result<Option<PleConfig>, Box<dyn Error + Send + Sync>> {
+    if !user.is_empty() || dir.is_file() {
+        return Ok(None);
+    }
+    let shape_ok = |s: &[usize]| s.len() == 2 && want.is_none_or(|w| s == w);
+    let direct = |p, o, f, s: &[usize]| PleConfig::direct(p, o, f, s[0], s[1], EMBED_CACHE_ROWS);
+    if exlr8::is_release(dir) {
+        let release = exlr8::open_manifest(dir, manifest)?;
+        for stem in stems {
+            if let Some(sp) = release.raw_location(&format!("{stem}.weight"))?
+                && shape_ok(&sp.shape)
+                && let Some(fmt) = direct_format(&sp.dtype)
+            {
+                return Ok(Some(direct(sp.path, sp.offset, fmt, &sp.shape)));
+            }
+        }
+        return Ok(None);
+    }
+    let shards = Shards::open(dir)?;
+    for stem in stems {
+        let name = format!("{stem}.weight");
+        if let Some((path, offset, _)) = shards.location(&name)
+            && let Some(fmt) = shards.dtype(&name).and_then(direct_format)
+            && let Some(shape) = shards.shape(&name)
+            && shape_ok(shape)
+        {
+            return Ok(Some(direct(path.to_path_buf(), offset, fmt, shape)));
+        }
+    }
+    Ok(None)
 }
 
 const KFLY_MELD_SIDECARS: [&str; 2] = ["dense/kfly-meld.safetensors", "kfly-meld.safetensors"];

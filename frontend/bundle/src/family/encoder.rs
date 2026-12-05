@@ -1,6 +1,8 @@
 //! Text embedding models, and the EmbeddingGemma 2 exlr8 release.
 
+pub(crate) use crate::arch::Embeds;
 use crate::arch::{Arch, Spot, arch, read};
+pub use crate::arch::{Encoder, Shape, Vision};
 use crate::names::repo;
 use crate::parts::{Cut, Part};
 use crate::{Overrides, pull};
@@ -34,48 +36,6 @@ arch!(
         open: encoder,
     },
 );
-
-/// The launch sizes an embedder plans for.
-#[derive(Clone, Copy, Debug)]
-pub struct Shape {
-    /// Tokens per text, `<bos>` and `<eos>` included.
-    pub max_tokens: usize,
-    /// The most texts in one launch.
-    pub seqs: usize,
-    /// The most padded rows in one launch.
-    pub rows: usize,
-}
-
-/// An embedding model's launch sizes and text tower.
-pub(crate) struct Embeds {
-    pub shape: Shape,
-    /// The tower at `[seqs, max_tokens]`, plain or padded.
-    pub open: fn(&Path, [u64; 2], bool, &Overrides) -> Result<Encoder>,
-}
-
-/// Vision tower graph, weights, and preprocessing bounds.
-pub struct Vision {
-    pub graph: Graph,
-    pub weights: Vec<Weight>,
-    pub pins: Pins,
-    pub pos_grid: usize,
-    pub min_pixels: usize,
-    pub max_pixels: usize,
-    pub image_token: u32,
-    pub deepstack: usize,
-    pub max_merged: usize,
-}
-
-pub struct Encoder {
-    pub graph: Graph,
-    pub weights: Vec<Weight>,
-    pub pins: Pins,
-    pub tokenizer: Hf,
-    /// Present for multimodal packed causal embedders like Qwen3-VL.
-    pub vision: Option<Vision>,
-    /// Output embedding width when known statically.
-    pub hidden: usize,
-}
 
 /// The embedding model in `dir` at its own launch sizes.
 pub fn open(dir: &Path, padded: bool, overrides: &Overrides) -> Result<(Shape, Encoder)> {

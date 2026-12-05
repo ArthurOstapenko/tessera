@@ -1,6 +1,6 @@
 use super::{ErgoOffer, host_embed, parse_config, ple, rules};
 use crate::arch::Ask;
-use crate::family::mla::has_rotated_experts;
+use crate::names::has_rotated_experts;
 use crate::names::resolve;
 use crate::names_test::{St, shape_of, slice as sl};
 use crate::{Overrides, Weights};

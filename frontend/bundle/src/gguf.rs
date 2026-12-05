@@ -3,12 +3,10 @@
 use crate::names::Rule;
 use crate::{Bundle, ChatConfig, Overrides};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
 use std::path::Path;
 use tessera_checkpoint::Gguf;
 use tessera_engine::decoder::{Config, Scales};
-use tessera_engine::form::{F32_FORM, Load, named};
-use tessera_engine::{Graph, PathSeg, Pins, Stack, Steps};
+use tessera_engine::{Stack, Steps};
 use tessera_tokenize::hf::Hf;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -60,49 +58,6 @@ fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, F
         return Err(format!("invalid {arch} dimensions").into());
     }
     Ok(config)
-}
-
-pub(crate) fn pins(graph: &Graph, forms: &[&'static dyn Load], layers: u64) -> Pins {
-    let mut counts = BTreeMap::new();
-    for f in forms {
-        *counts.entry(f.name()).or_insert(0) += 1;
-    }
-    let base = counts
-        .into_iter()
-        .max_by_key(|(_, n)| *n)
-        .and_then(|(name, _)| named(name))
-        .unwrap_or(F32_FORM);
-    let mut pins = Pins::all(base);
-    let mut fields: BTreeMap<String, Vec<(u64, &'static dyn Load)>> = BTreeMap::new();
-    for (w, &f) in graph.weights.iter().zip(forms) {
-        if let [PathSeg::Field(root), PathSeg::Index(i), rest @ ..] = w.path.as_slice()
-            && root == "layers"
-        {
-            let field = PathSeg::dotted(rest);
-            fields.entry(field).or_default().push((*i as u64, f));
-        }
-    }
-    for (field, mut values) in fields {
-        values.sort_by_key(|(i, _)| *i);
-        let f = values[0].1;
-        let uniform = values.len() as u64 == layers
-            && values
-                .iter()
-                .enumerate()
-                .all(|(at, (i, other))| *i == at as u64 && other.name() == f.name());
-        if uniform && f.name() != base.name() {
-            pins = pins.pin(&format!("layers.*.{field}"), f);
-        }
-    }
-    for (w, &f) in graph.weights.iter().zip(forms) {
-        if pins.form(&w.path).name() != f.name() {
-            pins = pins.pin(&PathSeg::dotted(&w.path), f);
-        }
-    }
-    for (w, &f) in graph.weights.iter().zip(forms) {
-        debug_assert_eq!(pins.form(&w.path), f);
-    }
-    pins
 }
 
 fn tokenizer(gguf: &Gguf) -> Result<Hf, Failure> {
@@ -158,10 +113,23 @@ fn tokenizer(gguf: &Gguf) -> Result<Hf, Failure> {
     Hf::from_json(&serde_json::to_vec(&data)?)
 }
 
-pub(crate) fn load(
+/// True if the file starts with the GGUF magic.
+fn reads(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    let file = std::fs::File::open(path);
+    file.is_ok_and(|mut f| {
+        std::io::Read::read_exact(&mut f, &mut magic).is_ok() && &magic == b"GGUF"
+    })
+}
+
+crate::arch::scatter! {
+    #[scatter(crate::arch::FILE_OPENERS)]
+    static OPENER: crate::arch::FileOpener = crate::arch::FileOpener { reads, load };
+}
+
+fn load(
     path: &Path,
-    slots: u64,
-    context: u64,
+    [slots, context]: [u64; 2],
     user: &[Rule],
     steps: Steps,
     overrides: &Overrides,

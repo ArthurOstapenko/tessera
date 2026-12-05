@@ -4,8 +4,7 @@
 mod ergo_test;
 
 use crate::arch::{Arch, Ask, Built, Spot, arch, parse_keys, push_rules, streamed};
-use crate::family::mla::has_rotated_experts;
-use crate::names::Rule;
+use crate::names::{Rule, has_rotated_experts};
 use crate::parts::{Cut, Part, from_opened};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -51,7 +50,7 @@ pub(crate) fn host_embed(
         return Ok(None);
     }
     let want = [cfg.stack.vocab as usize, cfg.stack.hidden as usize];
-    crate::family::qwen35::host_embed_named(dir, manifest, user, &EMBED_STEMS, Some(want))
+    crate::family::host_embed_named(dir, manifest, user, &EMBED_STEMS, Some(want))
 }
 
 fn ple(ask: &Ask, _: &crate::Weights) -> Result<Option<PleConfig>> {

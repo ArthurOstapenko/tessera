@@ -1,4 +1,5 @@
-use super::kimi_k31::{KimiOffer, mlp_shared_layers, parse_config, rules_with};
+use super::kimi_k31::{KimiOffer, parse_config, rules_with};
+use crate::arch::mlp_shared_layers;
 use crate::arch::spot;
 use crate::names_test::{FloatOffer, slice, stem_name};
 use std::collections::{HashMap, HashSet};

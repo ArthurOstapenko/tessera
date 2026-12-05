@@ -526,7 +526,7 @@ pub(crate) fn pull_raw(
         load_claim(graph, offer, by_name[c.name.as_str()], c, at, wanted[at])
     })?;
     let forms: Vec<_> = loaded.iter().map(|l| l.form).collect();
-    let pins = attach_mixed(gguf::pins(graph, &forms, layers), graph, offer, &claims);
+    let pins = attach_mixed(names::pins(graph, &forms, layers), graph, offer, &claims);
     Ok((loaded, pins))
 }
 
@@ -560,7 +560,7 @@ pub fn pins(
         forms.push(form(slice.stored, !c.parts.is_empty())?);
     }
     Ok(attach_mixed(
-        gguf::pins(graph, &forms, layers),
+        names::pins(graph, &forms, layers),
         graph,
         offer,
         &claims,
@@ -758,7 +758,7 @@ pub fn load_tapped(
         if !taps.is_empty() {
             return Err("gguf checkpoints do not support step taps yet".into());
         }
-        return gguf::load(dir, sizes[0], sizes[1], user, steps, overrides);
+        return arch::open_file(dir, sizes, user, steps, overrides);
     }
     let (json, arch) = arch::read(dir, overrides)?;
     let step = arch

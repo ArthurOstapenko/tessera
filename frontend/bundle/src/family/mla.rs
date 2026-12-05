@@ -1,7 +1,7 @@
 //! DeepSeek-style releases: config, weight names, weights.
 
 use crate::arch::{Arch, Ask, Built, Spot, arch};
-use crate::names::Rule;
+use crate::names::{Rule, has_rotated_experts};
 use crate::parts::{Cut, Part, from_streamed};
 use crate::{
     DecoderVision, Loaded, LoadedVision, Overrides, Stream, Weights, numbered, pins, pull_raw,
@@ -85,7 +85,7 @@ pub(crate) fn host_embed(
     cfg: &Config,
 ) -> Result<Option<PleConfig>, Box<dyn Error + Send + Sync>> {
     let want = [cfg.stack.vocab as usize, cfg.stack.hidden as usize];
-    crate::family::qwen35::host_embed_named(dir, manifest, user, &[MLA_EMBED_STEM], Some(want))
+    crate::family::host_embed_named(dir, manifest, user, &[MLA_EMBED_STEM], Some(want))
 }
 
 fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>, Box<dyn Error + Send + Sync>> {
@@ -321,13 +321,6 @@ pub fn release(
     width: u32,
 ) -> Result<Release, Box<dyn Error + Send + Sync>> {
     open(dir, None, [seqs, context], Some(width), None, None, None)
-}
-
-/// Whether offered slices carry rotated MoE expert signs.
-pub(crate) fn has_rotated_experts(slices: &[Slice]) -> bool {
-    slices
-        .iter()
-        .any(|s| s.name.ends_with(".mlp.experts.signs_in"))
 }
 
 /// Validates a GLM-5.3 6144-dim vision sidecar tensor inventory.

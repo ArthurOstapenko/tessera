@@ -2,8 +2,8 @@
 
 use super::{SplitQkvOffer, parse_config, ple_table, prefix_of, rules_for, split_ngram_parts};
 use crate::Overrides;
+use crate::arch::mlp_shared_layers;
 use crate::arch::{Ask, spot};
-use crate::family::kimi_k31::mlp_shared_layers;
 use crate::names_test::{St, slice};
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
 use tessera_engine::form::BF16_FORM;
@@ -147,7 +147,7 @@ fn multimodal_config_and_vision() {
         (vis.kind, vis.pos_grid, vis.image_token),
         ("qwen35", 48, 248_056)
     );
-    assert!(crate::family::qwen35::has_vision(&dir, vl_json, None, &ov).unwrap());
+    assert!(crate::family::has_vision(&dir, vl_json, None, &ov).unwrap());
 }
 
 #[test]

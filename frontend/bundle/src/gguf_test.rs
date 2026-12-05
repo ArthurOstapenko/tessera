@@ -1,4 +1,4 @@
-use crate::gguf::pins;
+use crate::names::pins;
 use crate::names_test::tensor_name;
 use tessera_checkpoint::{GgufTensor, GgufType, Meta, write_gguf};
 use tessera_engine::decoder::{Config, stepper};

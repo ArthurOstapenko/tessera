@@ -1,6 +1,6 @@
 //! Kimi-K3.1-Pro (`kimi_k31` / `kimi_linear`) config and weight rules.
 
-use crate::arch::{Arch, Ask, Built, Spot, arch, streamed};
+use crate::arch::{Arch, Ask, Built, Spot, arch, mlp_shared_layers, streamed};
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_opened};
 use serde::Deserialize;
@@ -28,20 +28,6 @@ pub(crate) fn prefix_of(slices: &[Slice]) -> &'static str {
     } else {
         PLAIN
     }
-}
-
-/// Layers whose shared experts live under `mlp.shared_experts` (EXLR8 layout).
-pub(crate) fn mlp_shared_layers(slices: &[Slice], lm: &str) -> HashSet<usize> {
-    let prefix = format!("{lm}.layers.");
-    slices
-        .iter()
-        .filter_map(|s| {
-            let rest = s.name.strip_prefix(&prefix)?;
-            let (layer, tail) = rest.split_once('.')?;
-            tail.starts_with("mlp.shared_experts.")
-                .then(|| layer.parse().ok())?
-        })
-        .collect()
 }
 
 fn is_padded_a_log(s: &Slice, heads: usize) -> bool {

@@ -1,37 +1,21 @@
 //! A Qwen3.5 Hugging Face directory: its text model and weights.
 
 use crate::arch::{Arch, Ask, Built, Spot, arch, parse_keys};
+use crate::family::{VISION_PATCH, VISION_SIDECARS, has_vision, host_embed_named, vision};
 use crate::names::{Rule, repo};
 use crate::parts::{Cut, Part, from_offer};
 use crate::{DecoderVision, LoadedVision, Overrides, Stream, Weights, numbered, pins};
 use std::error::Error;
 use std::path::Path;
-use tessera_checkpoint::{Offer, Shards, exlr8};
+use tessera_checkpoint::Offer;
 use tessera_engine::qwen3_vl::{VisionConfig, vision_program};
 use tessera_engine::qwen35::{Config, program, stepper, stepper_host_embed};
-use tessera_engine::{Graph, Linear, Pins, PleConfig, PleRowFormat, Weight};
+use tessera_engine::{Graph, Linear, Pins, PleConfig, Weight};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 /// The Hugging Face class of a Qwen3.5 directory.
 const CLASS: &str = "Qwen3_5ForConditionalGeneration";
-
-const DEFAULT_IMAGE_TOKEN: u32 = 248_056;
-const DEFAULT_MIN_PIXELS: usize = 65_536;
-const DEFAULT_MAX_PIXELS: usize = 16_777_216;
-const VISION_PATCH: &str = "model.visual.patch_embed.proj.weight";
-const VISION_SIDECARS: [&str; 2] = [
-    "dense/exlr8-extra-vision.safetensors",
-    "exlr8-extra-vision.safetensors",
-];
-
-fn vision_offer(
-    dir: &Path,
-    manifest: Option<&str>,
-    overrides: &Overrides,
-) -> Result<Option<crate::family::VisionOffer>> {
-    crate::family::vision_offer(dir, manifest, overrides, &VISION_SIDECARS, VISION_PATCH)
-}
 
 /// Checkpoint stems for host-backed token embeddings.
 const EMBED_STEMS: &[&str] = &[
@@ -40,57 +24,8 @@ const EMBED_STEMS: &[&str] = &[
     "embed_tokens",
 ];
 
-/// Host cache capacity in rows for token embeddings.
-const EMBED_CACHE_ROWS: usize = 8192;
-
 fn rules() -> Vec<Rule> {
     repo("qwen35").expect("the repository has Qwen3.5 rules")
-}
-
-fn direct_format(dtype: &str) -> Option<PleRowFormat> {
-    match dtype {
-        "BF16" => Some(PleRowFormat::Bf16),
-        "F32" => Some(PleRowFormat::F32),
-        _ => None,
-    }
-}
-
-pub(crate) fn host_embed_named(
-    dir: &Path,
-    manifest: Option<&str>,
-    user: &[Rule],
-    stems: &[&str],
-    want: Option<[usize; 2]>,
-) -> Result<Option<PleConfig>> {
-    if !user.is_empty() || dir.is_file() {
-        return Ok(None);
-    }
-    let shape_ok = |s: &[usize]| s.len() == 2 && want.is_none_or(|w| s == w);
-    let direct = |p, o, f, s: &[usize]| PleConfig::direct(p, o, f, s[0], s[1], EMBED_CACHE_ROWS);
-    if exlr8::is_release(dir) {
-        let release = exlr8::open_manifest(dir, manifest)?;
-        for stem in stems {
-            if let Some(sp) = release.raw_location(&format!("{stem}.weight"))?
-                && shape_ok(&sp.shape)
-                && let Some(fmt) = direct_format(&sp.dtype)
-            {
-                return Ok(Some(direct(sp.path, sp.offset, fmt, &sp.shape)));
-            }
-        }
-        return Ok(None);
-    }
-    let shards = Shards::open(dir)?;
-    for stem in stems {
-        let name = format!("{stem}.weight");
-        if let Some((path, offset, _)) = shards.location(&name)
-            && let Some(fmt) = shards.dtype(&name).and_then(direct_format)
-            && let Some(shape) = shards.shape(&name)
-            && shape_ok(shape)
-        {
-            return Ok(Some(direct(path.to_path_buf(), offset, fmt, shape)));
-        }
-    }
-    Ok(None)
 }
 
 pub(crate) fn host_embed_dir(
@@ -132,22 +67,6 @@ fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>> {
     host_embed_dir(ask.dir, ask.manifest, ask.user, off)
 }
 
-/// Describes the Qwen3.5 vision tower when present for `ask`.
-pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
-    let Some(vcfg) = parse_keys(ask.json, |k| VisionConfig::read(k, 1))? else {
-        return Ok(None);
-    };
-    let tower = crate::family::Tower {
-        kind: "qwen35",
-        sidecars: &VISION_SIDECARS,
-        sentinel: VISION_PATCH,
-        pixels: (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS),
-        image_token: DEFAULT_IMAGE_TOKEN,
-    };
-    let factor = (vcfg.patch_size * vcfg.merge_size) as usize;
-    crate::family::vision_desc(ask, &tower, factor, vcfg.pos_grid() as usize)
-}
-
 crate::vision!("qwen35", load_vision);
 
 /// Loads Qwen3.5 vision weights on the vision worker thread.
@@ -171,17 +90,6 @@ fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
     let text = open(ask.dir, ask.sizes, ask.overrides)?;
     let (graph, pins) = (text.graph.clone(), text.pins.clone());
     Ok((graph, Weights::Streamed(Box::new(text)), pins))
-}
-
-/// Whether `dir` has a Qwen3-VL vision config and weights.
-pub(crate) fn has_vision(
-    dir: &Path,
-    json: &str,
-    manifest: Option<&str>,
-    overrides: &Overrides,
-) -> Result<bool> {
-    Ok(parse_keys(json, |k| VisionConfig::read(k, 1))?.is_some()
-        && vision_offer(dir, manifest, overrides)?.is_some())
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {

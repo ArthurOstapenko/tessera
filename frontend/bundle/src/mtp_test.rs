@@ -115,7 +115,7 @@ fn mtp_names_resolve() {
         let r = headless_rules(layer, idx, rot, true);
         let slices = mock_slices(&g, &r, Stored::F32);
         assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
-        assert_eq!(crate::family::mla::has_rotated_experts(&slices), rot);
+        assert_eq!(crate::names::has_rotated_experts(&slices), rot);
         if rot {
             for exp in [
                 "model.layers.78.eh_proj.weight",

@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 use tessera_checkpoint::{Offer, Slice};
+use tessera_engine::form::{F32_FORM, Load};
 use tessera_engine::keys::Unresolved;
-use tessera_engine::{Graph, PathSeg};
+use tessera_engine::{Graph, PathSeg, Pins};
 
 /// A weight path to a slice stem, `*` the layer index.
 pub type Rule = (String, String);
@@ -514,4 +515,54 @@ pub(crate) fn match_weight(g: &Graph, stem: &str) -> Option<usize> {
         }
     }
     matched
+}
+
+/// Whether offered slices carry rotated MoE expert signs.
+pub(crate) fn has_rotated_experts(slices: &[Slice]) -> bool {
+    slices
+        .iter()
+        .any(|s| s.name.ends_with(".mlp.experts.signs_in"))
+}
+
+pub(crate) fn pins(graph: &Graph, forms: &[&'static dyn Load], layers: u64) -> Pins {
+    let mut counts = BTreeMap::new();
+    for f in forms {
+        *counts.entry(f.name()).or_insert(0) += 1;
+    }
+    let base = counts
+        .into_iter()
+        .max_by_key(|(_, n)| *n)
+        .and_then(|(name, _)| tessera_engine::form::named(name))
+        .unwrap_or(F32_FORM);
+    let mut pins = Pins::all(base);
+    let mut fields: BTreeMap<String, Vec<(u64, &'static dyn Load)>> = BTreeMap::new();
+    for (w, &f) in graph.weights.iter().zip(forms) {
+        if let [PathSeg::Field(root), PathSeg::Index(i), rest @ ..] = w.path.as_slice()
+            && root == "layers"
+        {
+            let field = PathSeg::dotted(rest);
+            fields.entry(field).or_default().push((*i as u64, f));
+        }
+    }
+    for (field, mut values) in fields {
+        values.sort_by_key(|(i, _)| *i);
+        let f = values[0].1;
+        let uniform = values.len() as u64 == layers
+            && values
+                .iter()
+                .enumerate()
+                .all(|(at, (i, other))| *i == at as u64 && other.name() == f.name());
+        if uniform && f.name() != base.name() {
+            pins = pins.pin(&format!("layers.*.{field}"), f);
+        }
+    }
+    for (w, &f) in graph.weights.iter().zip(forms) {
+        if pins.form(&w.path).name() != f.name() {
+            pins = pins.pin(&PathSeg::dotted(&w.path), f);
+        }
+    }
+    for (w, &f) in graph.weights.iter().zip(forms) {
+        debug_assert_eq!(pins.form(&w.path), f);
+    }
+    pins
 }

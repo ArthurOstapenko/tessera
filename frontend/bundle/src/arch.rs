@@ -1,15 +1,16 @@
 //! Model architectures, one record each, registered in their own files.
 
-use crate::family::encoder::Embeds;
 use crate::names::Rule;
 use crate::parts::{Cut, Part};
 use crate::{Overrides, Stream, Weights, numbered, pins};
+use std::collections::HashSet;
 use std::error::Error;
 use std::path::Path;
-use tessera_checkpoint::Offer;
+use tessera_checkpoint::{Offer, Slice};
 use tessera_engine::Weight;
 use tessera_engine::hf::MODEL_TYPE;
 use tessera_engine::{Graph, Pins, PleConfig, Steps};
+use tessera_tokenize::hf::Hf;
 
 pub(crate) use scattered_collect::declarative::{gather, scatter};
 
@@ -128,6 +129,37 @@ impl Arch {
 gather! {
     #[gather]
     pub(crate) static ARCHES: scattered_collect::ScatteredSlice<Arch>;
+}
+
+/// Loads a one-file model: path, sizes, rules, steps, overrides.
+type OpenFile = fn(&Path, [u64; 2], &[Rule], Steps, &Overrides) -> Result<crate::Bundle>;
+
+/// A loader for a model stored as one file.
+pub(crate) struct FileOpener {
+    /// True if this opener reads the file at the path.
+    pub reads: fn(&Path) -> bool,
+    pub load: OpenFile,
+}
+
+gather! {
+    #[gather]
+    pub(crate) static FILE_OPENERS: scattered_collect::ScatteredSlice<FileOpener>;
+}
+
+/// Loads the one-file model at `path`.
+pub(crate) fn open_file(
+    path: &Path,
+    sizes: [u64; 2],
+    user: &[Rule],
+    steps: Steps,
+    overrides: &Overrides,
+) -> Result<crate::Bundle> {
+    for opener in FILE_OPENERS.iter() {
+        if (opener.reads)(path) {
+            return (opener.load)(path, sizes, user, steps, overrides);
+        }
+    }
+    Err(format!("{} is not a model file tessera reads", path.display()).into())
 }
 
 /// Registers an architecture: name, spots, then `field: value` pairs.
@@ -284,7 +316,7 @@ pub(crate) fn streamed<C>(
     make_rules: impl FnOnce(&C, bool) -> Vec<Rule>,
     traces: [fn(&C) -> Graph; 4],
 ) -> Result<Built> {
-    let rotated = crate::family::mla::has_rotated_experts(&offer.slices());
+    let rotated = crate::names::has_rotated_experts(&offer.slices());
     let mut rules = make_rules(&cfg, rotated);
     let st = stack(&mut cfg);
     let layers = st.layers;
@@ -368,4 +400,60 @@ pub(crate) fn push_routed(
             ));
         }
     }
+}
+
+/// The launch sizes an embedder plans for.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    /// Tokens per text, `<bos>` and `<eos>` included.
+    pub max_tokens: usize,
+    /// The most texts in one launch.
+    pub seqs: usize,
+    /// The most padded rows in one launch.
+    pub rows: usize,
+}
+
+/// An embedding model's launch sizes and text tower.
+pub(crate) struct Embeds {
+    pub shape: Shape,
+    /// The tower at `[seqs, max_tokens]`, plain or padded.
+    pub open: fn(&Path, [u64; 2], bool, &Overrides) -> Result<Encoder>,
+}
+
+/// Vision tower graph, weights, and preprocessing bounds.
+pub struct Vision {
+    pub graph: Graph,
+    pub weights: Vec<Weight>,
+    pub pins: Pins,
+    pub pos_grid: usize,
+    pub min_pixels: usize,
+    pub max_pixels: usize,
+    pub image_token: u32,
+    pub deepstack: usize,
+    pub max_merged: usize,
+}
+
+pub struct Encoder {
+    pub graph: Graph,
+    pub weights: Vec<Weight>,
+    pub pins: Pins,
+    pub tokenizer: Hf,
+    /// Present for multimodal packed causal embedders like Qwen3-VL.
+    pub vision: Option<Vision>,
+    /// Output embedding width when known statically.
+    pub hidden: usize,
+}
+
+/// Layers whose shared experts live under `mlp.shared_experts` (EXLR8 layout).
+pub(crate) fn mlp_shared_layers(slices: &[Slice], lm: &str) -> HashSet<usize> {
+    let prefix = format!("{lm}.layers.");
+    slices
+        .iter()
+        .filter_map(|s| {
+            let rest = s.name.strip_prefix(&prefix)?;
+            let (layer, tail) = rest.split_once('.')?;
+            tail.starts_with("mlp.shared_experts.")
+                .then(|| layer.parse().ok())?
+        })
+        .collect()
 }

@@ -5,9 +5,9 @@ mod qwen4_exp_test;
 
 use crate::Weights;
 use crate::arch::{
-    Arch, Ask, Built, Spot, arch, parse_keys, push_routed_mlp, push_rules, streamed,
+    Arch, Ask, Built, Spot, arch, mlp_shared_layers, parse_keys, push_routed_mlp, push_rules,
+    streamed,
 };
-use crate::family::kimi_k31::mlp_shared_layers;
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_opened};
 use serde::Deserialize;
@@ -68,7 +68,7 @@ fn read_kfly_meld_sidecar(dir: &Path) -> Result<Option<(KflyMeldConfig, Box<dyn 
 
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let mut cfg = parse_config(ask.json, ask.sizes)?;
-    cfg.multimodal = is_step && crate::family::qwen35::vision(ask)?.is_some();
+    cfg.multimodal = is_step && crate::family::vision(ask)?.is_some();
     let base_offer = SplitQkvOffer::wrap(crate::offer(ask.dir, ask.manifest)?, &cfg);
     let offer: Box<dyn Offer> = if let Some((kcfg, koffer)) = read_kfly_meld_sidecar(ask.dir)? {
         cfg.kfly_meld = Some(kcfg);
@@ -104,8 +104,7 @@ fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let mut cfg = parse_config(cut.json, cut.sized(256))?;
-    cfg.multimodal =
-        crate::family::qwen35::has_vision(&cut.dir, cut.json, cut.manifest, cut.overrides)?;
+    cfg.multimodal = crate::family::has_vision(&cut.dir, cut.json, cut.manifest, cut.overrides)?;
     let layers = cfg.stack.layers;
     let keys = (cfg.linear.key_heads * cfg.linear.key_dim) as usize;
     let values = (cfg.linear.value_heads * cfg.linear.value_dim) as usize;
@@ -140,7 +139,7 @@ arch!(
     forward: forward,
     part: part,
     ple: ple,
-    vision: crate::family::qwen35::vision,
+    vision: crate::family::vision,
 );
 
 const HC: &str = "norm=hc_norm down=input_mix_weight_down up=input_mix_weight_up";

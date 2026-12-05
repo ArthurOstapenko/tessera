@@ -101,7 +101,7 @@ pub(crate) fn pins(
             None => forms.push(crate::form(slice.stored, !c.parts.is_empty())?),
         }
     }
-    let pins = crate::gguf::pins(graph, &forms, layers);
+    let pins = crate::names::pins(graph, &forms, layers);
     Ok(crate::attach_mixed(pins, graph, offer, &claims))
 }
 
@@ -254,7 +254,7 @@ fn repack_matching(
             .map_or(src, |target| target.form);
         forms.push(next);
     }
-    let rebuilt = crate::gguf::pins(&bundle.graph, &forms, layers);
+    let rebuilt = crate::names::pins(&bundle.graph, &forms, layers);
     pins.weights = rebuilt.weights;
     pins.named = rebuilt.named;
     bundle.weights = match bundle.weights {
