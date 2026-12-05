@@ -1,12 +1,11 @@
 //! Recipe retuning and live prefix coalescing tests.
 
-use std::sync::{Arc, Mutex};
 use tessera_engine::kv::KvConfig;
 use tessera_engine::qwen4_exp::{
     Config as QCfg, DenseMlp, mtp_config, mtp_stepper, mtp_tap_layer, stepper as qstepper,
 };
 use tessera_engine::testing::{
-    collect_ids, float_weights, gen_ids, open_engine, req, row, run_reuse, toy_decoder,
+    collect_ids, float_weights, gen_ids, kept_k, open_engine, req, row, run_reuse, toy_decoder,
 };
 use tessera_engine::{Batch, BatchMtp, Engine, Event, Fair, Knobs, MtpDrafter, Request, Row};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
@@ -123,156 +122,101 @@ fn retune_resets_prefix() {
 #[test]
 fn inflight_batch_coalesce() {
     let (g, w) = toy_decoder(4, 128, 41);
-    let mut shape = Knobs::default();
-    shape.parse("batch:prefill_rows=32").unwrap();
-    shape.parse("coalesce:min_prefix=32").unwrap();
-    let recipe = Recipe {
-        kept: &kept::PAGED16,
-        kept_rows: Some(256),
-        shape,
-        ..Recipe::default()
+    let make = |rows: usize, extra: Option<&str>| {
+        let mut shape = Knobs::default();
+        shape.parse("batch:prefill_rows=32").unwrap();
+        shape.parse("coalesce:min_prefix=32").unwrap();
+        if let Some(f) = extra {
+            shape.parse(f).unwrap();
+        }
+        Recipe {
+            kept: &kept::PAGED16,
+            kept_rows: Some(rows),
+            shape,
+            ..Recipe::default()
+        }
     };
+    let (recipe, s) = (make(256, None), Settings::default());
     let shared: Vec<u32> = (0..52).map(|i| (i % 15) as u32 + 1).collect();
     let p0 = [shared.as_slice(), &[3u32; 12]].concat();
     let p1 = [shared.as_slice(), &[9u32; 12]].concat();
     let short = vec![2u32, 4, 6, 8];
-    let s = Settings::default();
-
-    // Cold baseline tokens without prefix reuse.
     let cold: Vec<Vec<u32>> = [&p0, &p1, &short]
         .iter()
-        .map(|p| {
-            let mut eng = open_engine(&g, &w, 128, &recipe, &s);
-            let mut b = Batch::new(&mut eng, Box::new(Fair));
-            let out = Arc::new(Mutex::new(Vec::new()));
-            let o = out.clone();
-            b.submit(
-                req(p, 3),
-                Box::new(move |e| {
-                    if let Event::Token(id) = e {
-                        o.lock().unwrap().push(id);
-                    }
-                    true
-                }),
-            );
-            while b.step().unwrap() {}
-            out.lock().unwrap().clone()
-        })
+        .map(|p| gen_ids(&mut open_engine(&g, &w, 128, &recipe, &s), req(p, 3)))
         .collect();
+    let record = |b: &mut Batch<'_>, tok: &[u32], max: usize| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        b.submit(req(tok, max), Box::new(move |e| tx.send(e).is_ok()));
+        rx
+    };
+    let done = |v: &[Event]| v.iter().any(|e| matches!(e, Event::Done(_)));
 
     // Simultaneous cold burst with unrelated short request behind follower.
     let mut eng = open_engine(&g, &w, 128, &recipe, &s);
     let mut batch = Batch::new(&mut eng, Box::new(Fair));
     batch.reuse();
-    let kepts = Arc::new(Mutex::new([0usize; 3]));
-    let toks = Arc::new(Mutex::new([Vec::new(), Vec::new(), Vec::new()]));
-    for (i, p) in [&p0, &p1, &short].iter().enumerate() {
-        let (k, t) = (kepts.clone(), toks.clone());
-        batch.submit(
-            req(p, 3),
-            Box::new(move |e| {
-                match e {
-                    Event::Kept(n) => k.lock().unwrap()[i] = n,
-                    Event::Token(id) => t.lock().unwrap()[i].push(id),
-                    _ => {}
-                }
-                true
-            }),
-        );
-    }
+    let rxs: Vec<_> = [&p0, &p1, &short]
+        .iter()
+        .map(|p| record(&mut batch, p, 3))
+        .collect();
     // Step 1 admits leader and short, holding follower.
     assert!(batch.step().unwrap());
-    assert!(!toks.lock().unwrap()[2].is_empty());
-    assert_eq!(kepts.lock().unwrap()[1], 0);
+    let mut evs: Vec<Vec<Event>> = rxs.iter().map(|r| r.try_iter().collect()).collect();
+    assert!(!collect_ids(&evs[2]).is_empty() && kept_k(&evs[1]).is_none());
     while batch.step().unwrap() {}
-    assert_eq!(kepts.lock().unwrap()[1], 48);
-    assert_eq!(toks.lock().unwrap().to_vec(), cold);
+    for (ev, rx) in evs.iter_mut().zip(&rxs) {
+        ev.extend(rx.try_iter());
+    }
+    assert_eq!(kept_k(&evs[1]), Some(48));
+    assert_eq!(evs.iter().map(|e| collect_ids(e)).collect::<Vec<_>>(), cold);
 
     // Pre-cut leader preemption unblocks held follower cleanly.
-    let mut tight = recipe.clone();
-    tight.shape.parse("batch:rows=80").unwrap();
-    tight.kept_rows = Some(128);
-    let mut eng = open_engine(&g, &w, 128, &tight, &s);
+    let mut eng = open_engine(&g, &w, 128, &make(128, Some("batch:rows=80")), &s);
     let mut batch = Batch::new(&mut eng, Box::new(Fair));
     batch.reuse();
-    let got_pre = Arc::new(Mutex::new(Vec::new()));
-    let dec_done = Arc::new(Mutex::new(false));
-    let pre_kept = Arc::new(Mutex::new(0usize));
-    let (gp, dd, pk) = (got_pre.clone(), dec_done.clone(), pre_kept.clone());
-    batch.submit(
-        req(&[7u32; 64], 2),
-        Box::new(move |e| {
-            if matches!(e, Event::Done(_)) {
-                *dd.lock().unwrap() = true;
-            }
-            true
-        }),
-    );
+    let dec = record(&mut batch, &[7u32; 64], 2);
     batch.submit(req(&p0, 3), Box::new(|_| true));
-    batch.submit(
-        req(&p1, 3),
-        Box::new(move |e| {
-            match e {
-                Event::Kept(n) => *pk.lock().unwrap() = n,
-                Event::Token(id) => gp.lock().unwrap().push(id),
-                _ => {}
-            }
-            true
-        }),
-    );
+    let fol = record(&mut batch, &p1, 3);
     // Step 2 preempts p0 before the cut.
-    assert!(batch.step().unwrap());
-    assert!(batch.step().unwrap());
-    assert!(*dec_done.lock().unwrap());
-    assert_eq!(batch.running(), 1);
-    assert_eq!(batch.totals().unwrap().pool.live_runs, 0);
-    assert_eq!(*pre_kept.lock().unwrap(), 0);
+    assert!(batch.step().unwrap() && batch.step().unwrap());
+    let mut fol_evs: Vec<Event> = fol.try_iter().collect();
+    assert!(done(&dec.try_iter().collect::<Vec<_>>()));
+    assert_eq!(
+        (
+            batch.running(),
+            batch.totals().unwrap().pool.live_runs,
+            kept_k(&fol_evs)
+        ),
+        (1, 0, None)
+    );
     while batch.step().unwrap() {}
-    assert_eq!(*got_pre.lock().unwrap(), cold[1]);
+    fol_evs.extend(fol.try_iter());
+    assert_eq!(collect_ids(&fol_evs), cold[1]);
 
     // Context retirement re-admits a queued follower.
-    let mut ctx_tight = recipe.clone();
-    ctx_tight.shape.parse("batch:rows=32").unwrap();
-    ctx_tight.kept_rows = Some(128);
-    let mut eng = open_engine(&g, &w, 128, &ctx_tight, &s);
+    let mut eng = open_engine(&g, &w, 128, &make(128, Some("batch:rows=32")), &s);
     let mut batch = Batch::new(&mut eng, Box::new(Fair));
     batch.reuse();
     let full0: Vec<u32> = (0..128).map(|i| (i % 15) as u32 + 1).collect();
     let mut full1 = full0.clone();
     full1[100] = 16;
-    let ctx_done = Arc::new(Mutex::new(false));
-    let cd = ctx_done.clone();
     batch.submit(req(&full0, 2), Box::new(|_| true));
-    batch.submit(
-        req(&full1, 2),
-        Box::new(move |e| {
-            if matches!(e, Event::Done(_)) {
-                *cd.lock().unwrap() = true;
-            }
-            true
-        }),
-    );
+    let ctx_rx = record(&mut batch, &full1, 2);
     while batch.step().unwrap() {}
-    assert!(*ctx_done.lock().unwrap());
+    assert!(done(&ctx_rx.try_iter().collect::<Vec<_>>()));
 
     // Leader abort unblocks held follower cleanly.
     let mut eng = open_engine(&g, &w, 128, &recipe, &s);
     let mut batch = Batch::new(&mut eng, Box::new(Fair));
     batch.reuse();
-    let got = Arc::new(Mutex::new(Vec::new()));
-    let g1 = got.clone();
     batch.submit(req(&p0, 4), Box::new(|e| !matches!(e, Event::Token(_))));
-    batch.submit(
-        req(&p1, 3),
-        Box::new(move |e| {
-            if let Event::Token(id) = e {
-                g1.lock().unwrap().push(id);
-            }
-            true
-        }),
-    );
+    let abort_rx = record(&mut batch, &p1, 3);
     while batch.step().unwrap() {}
-    assert_eq!(*got.lock().unwrap(), cold[1]);
+    assert_eq!(
+        collect_ids(&abort_rx.try_iter().collect::<Vec<_>>()),
+        cold[1]
+    );
 }
 
 #[test]
@@ -280,10 +224,11 @@ fn inflight_mtp_coalesce() {
     let mut c = QCfg::dense_tiny();
     (c.stack.max_seqs, c.stack.max_context) = (4, 128);
     c.stack.taps = vec![mtp_tap_layer(&c)];
-    let tg = qstepper::<DenseMlp>(&c);
-    let mg = mtp_stepper::<DenseMlp>(&mtp_config(&c));
-    let st = float_weights(&tg, 53);
-    let sm = float_weights(&mg, 59);
+    let (tg, mg) = (
+        qstepper::<DenseMlp>(&c),
+        mtp_stepper::<DenseMlp>(&mtp_config(&c)),
+    );
+    let (st, sm) = (float_weights(&tg, 53), float_weights(&mg, 59));
     let mut shape = Knobs::default();
     shape.parse("coalesce:min_prefix=32").unwrap();
     let recipe = Recipe {
@@ -298,16 +243,16 @@ fn inflight_mtp_coalesce() {
     let p1 = [shared.as_slice(), &[6u32; 16]].concat();
     let short = vec![2u32, 4, 6, 1];
     let s = Settings::default();
-
-    let mut want = Vec::new();
-    for p in [&p0, &p1, &short] {
-        let mut eng = Engine::open(tg.clone(), 128, &recipe, &s).unwrap();
-        eng.load(&st).unwrap();
-        want.push(gen_ids(&mut eng, req(p, 4)));
-    }
-
-    let mut eng = Engine::open(tg, 128, &recipe, &s).unwrap();
-    eng.load(&st).unwrap();
+    let open = |g: &tessera_engine::Graph, w: &[tessera_lower::Weight]| {
+        let mut eng = Engine::open(g.clone(), 128, &recipe, &s).unwrap();
+        eng.load(w).unwrap();
+        eng
+    };
+    let want: Vec<_> = [&p0, &p1, &short]
+        .iter()
+        .map(|p| gen_ids(&mut open(&tg, &st), req(p, 4)))
+        .collect();
+    let mut eng = open(&tg, &st);
     let mut mtp = MtpDrafter::open(mg, 128, &recipe, &s).unwrap();
     mtp.load(&sm).unwrap();
     let knob = eng.knob_reader();
@@ -317,7 +262,6 @@ fn inflight_mtp_coalesce() {
         .with_admit_headroom(64)
         .with_prefill_chunk(32);
     batch.reuse();
-
     let rxs: Vec<_> = [&p0, &p1, &short]
         .iter()
         .map(|p| {
@@ -327,27 +271,18 @@ fn inflight_mtp_coalesce() {
         })
         .collect();
     assert!(batch.step().unwrap());
-    let mut short_first = false;
-    let mut evs: Vec<Vec<Event>> = vec![Vec::new(); 3];
+    let (mut short_first, mut evs) = (false, vec![Vec::new(); 3]);
+    let done = |v: &[Event]| v.iter().any(|e| matches!(e, Event::Done(_)));
     while batch.step().unwrap() {
-        for (i, rx) in rxs.iter().enumerate() {
-            evs[i].extend(rx.try_iter());
+        for (ev, rx) in evs.iter_mut().zip(&rxs) {
+            ev.extend(rx.try_iter());
         }
-        if evs[2].iter().any(|e| matches!(e, Event::Done(_)))
-            && !evs[1].iter().any(|e| matches!(e, Event::Done(_)))
-        {
-            short_first = true;
-        }
+        short_first |= done(&evs[2]) && !done(&evs[1]);
     }
-    for (i, rx) in rxs.iter().enumerate() {
-        evs[i].extend(rx.try_iter());
+    for (ev, rx) in evs.iter_mut().zip(&rxs) {
+        ev.extend(rx.try_iter());
     }
     assert!(short_first);
-    let kept1 = evs[1].iter().find_map(|e| match *e {
-        Event::Kept(n) => Some(n),
-        _ => None,
-    });
-    assert_eq!(kept1, Some(48));
-    let got: Vec<Vec<u32>> = evs.iter().map(|e| collect_ids(e)).collect();
-    assert_eq!(got, want);
+    assert_eq!(kept_k(&evs[1]), Some(48));
+    assert_eq!(evs.iter().map(|e| collect_ids(e)).collect::<Vec<_>>(), want);
 }

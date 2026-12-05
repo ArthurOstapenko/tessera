@@ -145,23 +145,21 @@ fn profile_counts_launches() {
 /// Parking mid-request preserves and flushes profile samples across eviction.
 #[test]
 fn profile_survives_park() {
-    let req4 = || Request {
-        tokens: vec![3, 9, 4],
-        max_tokens: 4,
-        ..Request::default()
-    };
+    let ask_req = || req(&[3, 9, 4], 4);
     let noop = || -> tessera_engine::Sink { Box::new(|_| true) };
-    let (_, _, mut eng1) = open(17, 1, &Settings::default());
-    let asks = Asks::default();
-    let (send, got) = std::sync::mpsc::channel();
+    let fresh = || open(17, 1, &Settings::default()).2;
+    let mut eng1 = fresh();
+    let (asks, (send, got), (wake_tx, wake_rx)) = (
+        Asks::default(),
+        std::sync::mpsc::channel(),
+        std::sync::mpsc::channel(),
+    );
     eng1.profile_into(asks.clone(), Box::new(move |r| send.send(r).unwrap()));
-    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
     asks.on_empty(move || _ = wake_tx.send(()));
     let mut b1 = Batch::new(&mut eng1, Box::new(Fair));
-    let ask = asks.hold();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (ask, (done_tx, done_rx)) = (asks.hold(), std::sync::mpsc::channel());
     b1.submit(
-        req4(),
+        ask_req(),
         Box::new(move |ev| {
             if matches!(ev, Event::Done(_)) {
                 let _ = done_tx.send(());
@@ -169,13 +167,12 @@ fn profile_survives_park() {
             true
         }),
     );
-    assert!(b1.step().unwrap());
-    assert!(b1.busy() && got.try_recv().is_err());
+    assert!(b1.step().unwrap() && b1.busy() && got.try_recv().is_err());
     let parked = b1.park().unwrap();
     drop(eng1);
     assert!(got.try_recv().is_err());
 
-    let (_, _, mut eng2) = open(17, 1, &Settings::default());
+    let mut eng2 = fresh();
     let mut b2 = Batch::resumed(&mut eng2, Box::new(Fair), parked);
     while b2.step().unwrap() {}
     done_rx.try_recv().unwrap();
@@ -185,8 +182,7 @@ fn profile_survives_park() {
     assert!(!b2.step().unwrap());
     let ranks = got.try_recv().unwrap();
     let prof = ranks.profiles[0].as_ref().unwrap();
-    assert_eq!(ranks.launches, 4);
-    assert_eq!(prof.spent["engine: launch"].count, 4);
+    assert_eq!((ranks.launches, prof.spent["engine: launch"].count), (4, 4));
     assert!(
         prof.spent
             .keys()
@@ -195,13 +191,12 @@ fn profile_survives_park() {
 
     // Ask dropped while parked still flushes on resume.
     let ask2 = asks.hold();
-    b2.submit(req4(), noop());
+    b2.submit(ask_req(), noop());
     assert!(b2.step().unwrap());
     let parked2 = b2.park().unwrap();
-    drop(eng2);
-    drop(ask2);
+    drop((eng2, ask2));
     assert!(got.try_recv().is_err());
-    let (_, _, mut eng3) = open(17, 1, &Settings::default());
+    let mut eng3 = fresh();
     let mut b3 = Batch::resumed(&mut eng3, Box::new(Fair), parked2);
     assert!(b3.step().unwrap());
     assert_eq!(got.try_recv().unwrap().launches, 1);
@@ -209,23 +204,20 @@ fn profile_survives_park() {
 
     // Dropping parked state without resuming flushes preserved samples.
     let ask3 = asks.hold();
-    b3.submit(req4(), noop());
+    b3.submit(ask_req(), noop());
     assert!(b3.step().unwrap());
     let parked3 = b3.park().unwrap();
     drop(eng3);
     assert!(got.try_recv().is_err());
-    drop(parked3);
-    drop(ask3);
+    drop((parked3, ask3));
     assert_eq!(got.try_recv().unwrap().launches, 1);
 
     // Parking after ask already dropped flushes immediately.
-    let (_, _, mut eng4) = open(17, 1, &Settings::default());
-    let (tx4, rx4) = std::sync::mpsc::channel();
-    let asks4 = Asks::default();
+    let (mut eng4, (tx4, rx4), asks4) = (fresh(), std::sync::mpsc::channel(), Asks::default());
     eng4.profile_into(asks4.clone(), Box::new(move |r| tx4.send(r).unwrap()));
     let mut b4 = Batch::new(&mut eng4, Box::new(Fair));
     let ask4 = asks4.hold();
-    b4.submit(req4(), noop());
+    b4.submit(ask_req(), noop());
     assert!(b4.step().unwrap());
     drop(ask4);
     let _ = b4.park().unwrap();
