@@ -68,12 +68,38 @@ pub(crate) fn evict_cache(file: &fs::File) {
     }
 }
 
+/// Drops Linux page cache for one span.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) fn evict_range(file: &fs::File, at: u64, len: usize) {
+    use std::os::fd::AsRawFd;
+    if len == 0 {
+        return;
+    }
+    let (Ok(off), Ok(size)) = (i64::try_from(at), i64::try_from(len)) else {
+        return;
+    };
+    // SAFETY: `file` owns the descriptor during this call.
+    unsafe {
+        let _ = posix_fadvise(file.as_raw_fd(), off, size, POSIX_FADV_DONTNEED);
+    }
+}
+
 /// Non-Linux targets leave the OS file cache alone.
 #[cfg(not(all(
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
 )))]
 pub(crate) fn evict_cache(_file: &fs::File) {}
+
+/// Non-Linux targets leave the OS file cache alone.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
+pub(crate) fn evict_range(_file: &fs::File, _at: u64, _len: usize) {}
 
 /// True when `file` resides on a local macOS mount.
 #[cfg(target_os = "macos")]
@@ -182,7 +208,7 @@ impl Disk {
             })?
         };
         if buffered {
-            evict_cache(&self.cached);
+            evict_range(&self.cached, at, into.len());
         }
         Ok(())
     }
@@ -206,6 +232,12 @@ impl Disk {
             Ok(()) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        evict_cache(&self.cached);
     }
 }
 

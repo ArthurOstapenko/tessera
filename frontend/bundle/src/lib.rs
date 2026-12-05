@@ -446,8 +446,6 @@ enum RawData {
     Filed(std::sync::Arc<dyn tessera_engine::Filed>),
 }
 
-type Slot = std::sync::Mutex<Option<Result<Loaded, Failure>>>;
-
 impl Loaded {
     pub(crate) fn into_weight(self) -> Weight {
         match self.data {
@@ -473,7 +471,7 @@ fn load_claim(
     let form = form(slice.stored, !c.parts.is_empty())?;
     let packed = matches!(slice.stored, Stored::Form(src) if src.name() != "f32");
     let data = match (packed, c.rows) {
-        _ if !c.parts.is_empty() => stacked_raw(offer, slice.stored, &c.parts, shape)?,
+        _ if !c.parts.is_empty() => stacked_raw(offer, slice.stored, &c.parts, shape, share)?,
         (true, Some((base, len))) => {
             let rows = match share {
                 Some(s) if s.axis == 0 && s.outer.is_none() => (base + s.first, s.count),
@@ -494,6 +492,38 @@ fn load_claim(
     Ok(Loaded { form, data })
 }
 
+/// Runs `f` over `0..count`, fanning out past `min`.
+fn parallel_map<T: Send, E: Send>(
+    count: usize,
+    min: usize,
+    f: impl Fn(usize) -> Result<T, E> + Sync,
+) -> Result<Vec<T>, E> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, 8)
+        .min(count);
+    if threads <= 1 || count < min {
+        return (0..count).map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<_> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    && at < count
+                {
+                    *slots[at].lock().expect("slot") = Some(f(at));
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|s| s.into_inner().expect("slot").expect("filled"))
+        .collect()
+}
+
 /// Send-safe variant of `pull` for concurrent multi-graph loading.
 pub(crate) fn pull_raw(
     graph: &Graph,
@@ -504,55 +534,16 @@ pub(crate) fn pull_raw(
 ) -> Result<(Vec<Loaded>, Pins), Failure> {
     let slices = offer.slices();
     let claims = names::resolve_offer(graph, offer, &slices, rules)?;
-    let by_name: std::collections::HashMap<&str, &tessera_checkpoint::Slice> =
+    let by_name: std::collections::HashMap<_, _> =
         slices.iter().map(|s| (s.name.as_str(), s)).collect();
-    let count = claims.len();
-    let wanted: Vec<_> = (0..count).map(|i| shares(i as u32)).collect();
-    let threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .clamp(1, 8)
-        .min(count);
-    let mut loaded = Vec::with_capacity(count);
-    let mut forms: Vec<&'static dyn Load> = Vec::with_capacity(count);
-    if threads <= 1 || count < 8 {
-        for (at, c) in claims.iter().enumerate() {
-            let item = load_claim(graph, offer, by_name[c.name.as_str()], c, at, wanted[at])?;
-            forms.push(item.form);
-            loaded.push(item);
-        }
-        return Ok((
-            loaded,
-            attach_mixed(gguf::pins(graph, &forms, layers), graph, offer, &claims),
-        ));
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<Slot> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            let (claims, by_name, wanted, next, results) =
-                (&claims, &by_name, &wanted, &next, &results);
-            scope.spawn(move || {
-                loop {
-                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if at >= count {
-                        break;
-                    }
-                    let c = &claims[at];
-                    let res = load_claim(graph, offer, by_name[c.name.as_str()], c, at, wanted[at]);
-                    *results[at].lock().expect("weight slot") = Some(res);
-                }
-            });
-        }
-    });
-    for slot in results {
-        let item = slot.into_inner().expect("weight slot").expect("loaded")?;
-        forms.push(item.form);
-        loaded.push(item);
-    }
-    Ok((
-        loaded,
-        attach_mixed(gguf::pins(graph, &forms, layers), graph, offer, &claims),
-    ))
+    let wanted: Vec<_> = (0..claims.len()).map(|i| shares(i as u32)).collect();
+    let loaded = parallel_map(claims.len(), 8, |at| {
+        let c = &claims[at];
+        load_claim(graph, offer, by_name[c.name.as_str()], c, at, wanted[at])
+    })?;
+    let forms: Vec<_> = loaded.iter().map(|l| l.form).collect();
+    let pins = attach_mixed(gguf::pins(graph, &forms, layers), graph, offer, &claims);
+    Ok((loaded, pins))
 }
 
 /// As `pull`, reading only each rank's slice when `shares` says.
@@ -664,31 +655,42 @@ fn stacked_raw(
     stored: Stored,
     parts: &[String],
     shape: Option<Vec<usize>>,
+    share: Option<WeightShare>,
 ) -> Result<RawData, Box<dyn Error + Send + Sync>> {
-    match stored {
-        Stored::Form(src) if src.name() == "nvfp4" => {
-            let mut each = Vec::with_capacity(parts.len());
-            for p in parts {
-                each.push(offer.packed(p)?);
-            }
-            Ok(RawData::Packed(tessera_engine::block::join_nvfp4(&each)))
+    let outer = shape.as_deref().and_then(|d| d.first()) == Some(&parts.len());
+    let (sub, inner) = match share.filter(|_| outer) {
+        Some(s) if s.axis == 0 && s.outer.is_none() && s.first + s.count <= parts.len() => {
+            (&parts[s.first..s.first + s.count], None)
         }
-        Stored::Form(src) if src.name() != "f32" => {
-            let mut all = Vec::new();
-            for p in parts {
-                all.extend(offer.packed(p)?);
-            }
-            Ok(RawData::Packed(all))
-        }
-        _ => {
-            let mut floats = Vec::new();
-            for p in parts {
-                floats.extend(offer.floats(p)?);
-            }
-            let shape = shape.unwrap_or_else(|| vec![floats.len()]);
-            Ok(RawData::Floats(shape, floats))
-        }
+        Some(s) if s.axis > 0 && s.outer.is_none() => (parts, Some((s.axis - 1, s.first, s.count))),
+        Some(s) if s.axis > 0 => match s.outer.filter(|&(f, c)| f + c <= parts.len()) {
+            Some((f, c)) => (&parts[f..f + c], Some((s.axis - 1, s.first, s.count))),
+            None => (parts, None),
+        },
+        _ => (parts, None),
+    };
+    if let Stored::Form(src) = stored
+        && src.name() != "f32"
+    {
+        let each = parallel_map(sub.len(), 4, |at| match inner {
+            Some((ax, f, c)) => offer.packed_axis(&sub[at], ax, (f, c)),
+            None => offer.packed(&sub[at]),
+        })?;
+        let bytes = if src.name() == "nvfp4" {
+            tessera_engine::block::join_nvfp4(&each)
+        } else {
+            let mut all = Vec::with_capacity(each.iter().map(Vec::len).sum());
+            each.iter().for_each(|c| all.extend_from_slice(c));
+            all
+        };
+        return Ok(RawData::Packed(bytes));
     }
+    let mut floats = Vec::new();
+    for p in parts {
+        floats.extend(offer.floats(p)?);
+    }
+    let dims = shape.unwrap_or_else(|| vec![floats.len()]);
+    Ok(RawData::Floats(dims, floats))
 }
 
 /// A slice's floats, or its `rows`, in the graph's shape.
