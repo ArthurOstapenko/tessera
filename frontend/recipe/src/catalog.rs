@@ -51,7 +51,7 @@ pub struct Needs {
 pub enum Miss {
     /// Every pick needs more memory. Holds the least.
     Memory(u64),
-    /// Every pick needs a newer tesserax.
+    /// The best pick that fits needs a newer tesserax.
     Version,
 }
 
@@ -104,12 +104,13 @@ impl Family {
     pub fn pick(&self, version: Option<&str>, bytes: u64) -> Result<(&Pick, Recipe), Miss> {
         let mut least: Option<u64> = None;
         for pick in &self.picks {
-            if !version.is_none_or(|v| pick.needs.runs_on(v)) {
-                continue;
-            }
             if pick.needs.bytes > bytes {
                 least = Some(least.map_or(pick.needs.bytes, |l| l.min(pick.needs.bytes)));
                 continue;
+            }
+            // An old build asks to upgrade, never falls back.
+            if !version.is_none_or(|v| pick.needs.runs_on(v)) {
+                return Err(Miss::Version);
             }
             if let Ok(recipe) = pick.recipe() {
                 return Ok((pick, recipe));
