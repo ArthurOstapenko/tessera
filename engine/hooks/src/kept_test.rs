@@ -1,5 +1,5 @@
 use crate::Row;
-use crate::kept::Kept;
+use crate::kept::{FIRST_BUCKET, Kept, PROMPT_END};
 use crate::lanes::Lanes;
 use tessera_kv::Move;
 
@@ -290,17 +290,25 @@ fn mtp_shifted_adopt() {
 /// Host landmarks one slot keeps after `turns` growing agent turns.
 fn landmarks_after(turns: u32, resend: bool) -> (usize, usize, usize) {
     use crate::SnapTrack;
+    // Prompt-end checkpoints leave their landmark bucket open.
+    let marks = vec![(5000, PROMPT_END), (5500, PROMPT_END + 1)];
+    let bucket = SnapTrack::adopted(marks, None).pick_id(6000, 9000);
+    assert!(bucket > PROMPT_END + 1);
     let mut kept = Kept::new(1, 1 << 20);
-    let mut host = std::collections::HashSet::new();
+    // Saved position per (slot, ID), like the snapshot store.
+    let mut saved = std::collections::HashMap::new();
     let mut prompt: Vec<u32> = (0..6000).map(|i| i % 50 + 1).collect();
     let mut ends = Vec::new();
     for turn in 0..turns {
         let len = prompt.len();
         ends.push(len);
         let a = kept.admit_exact_snap(&prompt, len - 1).unwrap();
-        // Later turns resume no earlier than the last prompt end.
-        assert!(turn == 0 || a.skip + 1100 >= len, "turn {turn} missed");
-        host.retain(|&(s, id)| s != a.slot || a.keep().contains(&id));
+        // Resends resume at the live tail, edits at prompt ends.
+        let want = len - if resend { 1001 } else { 1100 };
+        assert!(turn == 0 || a.skip == want, "turn {turn}: {}", a.skip);
+        saved.retain(|&(s, id), _| s != a.slot || id < PROMPT_END || a.keep().contains(&id));
+        let at = a.restored.map(|id| saved[&(a.source_slot, id)]);
+        assert_eq!(at, (turn > 0 && !resend).then_some(a.skip));
         let mut track = SnapTrack::adopted(a.snaps, a.restored);
         let mut fed = a.skip;
         // Chunks of 2048 rows, cut for the near-end checkpoint.
@@ -312,16 +320,15 @@ fn landmarks_after(turns: u32, resend: bool) -> (usize, usize, usize) {
                 end
             };
             let id = track.pick_id(fed, len);
-            if id >= 4 {
-                host.insert((a.slot, id));
-            }
+            assert!(fed < len || (PROMPT_END..FIRST_BUCKET).contains(&id));
+            saved.insert((a.slot, id), fed);
             track.record(fed, id);
         }
         let reply: Vec<u32> = (0..100).map(|i| (i * 3 + turn) % 50 + 1).collect();
         let history = [&prompt[..], &reply[..99]].concat();
         kept.finish_exact_snaps(a.slot, history, track.into_snaps(), len + 99);
         let ids = kept.snap_ids(a.slot);
-        host.retain(|&(s, id)| s != a.slot || ids.contains(&id));
+        saved.retain(|&(s, id), _| s != a.slot || id < PROMPT_END || ids.contains(&id));
         let mut next = [&prompt[..], &reply[..]].concat();
         if !resend {
             next[len] = 99;
@@ -334,8 +341,10 @@ fn landmarks_after(turns: u32, resend: bool) -> (usize, usize, usize) {
     let edit = [&prompt[..back], &[99, 98]].concat();
     let a = kept.admit_exact_snap(&edit, edit.len() - 1).unwrap();
     // The edit keeps only the snapshots it resumes from.
-    host.retain(|&(_, id)| a.keep().contains(&id));
-    (host.len(), prompt.len(), back - a.skip)
+    saved.retain(|&(_, id), _| id < PROMPT_END || a.keep().contains(&id));
+    assert_eq!(a.restored.map(|id| saved[&(a.slot, id)]), Some(a.skip));
+    let held = saved.keys().filter(|&&(_, id)| id >= PROMPT_END).count();
+    (held, prompt.len(), back - a.skip)
 }
 
 #[test]

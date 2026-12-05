@@ -457,7 +457,7 @@ impl Kept {
             };
             if skip > 0
                 && skip < src_len
-                && restored.is_some_and(|id| id >= 4)
+                && restored.is_some_and(|id| id >= PROMPT_END)
                 && let Some(dst_idx) = self.pick_fork_slot(idx, src_len)
             {
                 let dst = self.free[dst_idx];
