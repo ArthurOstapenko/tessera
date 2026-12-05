@@ -104,7 +104,7 @@ fn cycled(once: &[u32], ask: &Measure) -> Vec<Vec<u32>> {
 }
 
 /// One stream's answer, with seconds from the measure's start.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(super) struct Ran {
     pub(super) prompt_tokens: usize,
     pub(super) tokens: usize,
@@ -116,6 +116,9 @@ pub(super) struct Ran {
     pub(super) last: Option<f64>,
     /// Seconds to the answer's end.
     pub(super) seconds: f64,
+    /// Generated token ids, for parity checks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) token_ids: Vec<u32>,
 }
 
 /// Answers every prompt at once through `generator`.
@@ -130,12 +133,16 @@ pub(super) fn run(
     for (at, prompt) in prompts.into_iter().enumerate() {
         let (done, prompt_tokens) = (done.clone(), prompt.len());
         let (mut first, mut last, mut seen) = (None, None, 0);
+        let mut token_ids = Vec::with_capacity(tokens);
         let sink = move |step| {
             let now = start.elapsed().as_secs_f64();
             // A cut stop's last token shows only in `Done`.
             let count = match &step {
                 Step::Logprob(_) => seen,
-                Step::Token { .. } => seen + 1,
+                Step::Token { id, .. } => {
+                    token_ids.push(*id);
+                    seen + 1
+                }
                 Step::Text { token, .. } => *token,
                 Step::Done { tokens, .. } => *tokens,
             };
@@ -154,6 +161,7 @@ pub(super) fn run(
                 first,
                 last,
                 seconds: now,
+                token_ids: std::mem::take(&mut token_ids),
             };
             let _ = done.send((at, ran));
             false

@@ -307,25 +307,22 @@ fn measure_streams() {
     }
 }
 
-/// Shows `shown` tokens, waits, then ends at `tokens`.
-struct Delayed {
-    shown: usize,
-    tokens: usize,
-}
+/// Shows `0` tokens, waits, then ends at `1`.
+struct Delayed(usize, usize);
 
 impl Generator for Delayed {
     fn generate(&self, _: Vec<u32>, _: Params, mut sink: Sink) -> Result<(), tessera_tasks::Error> {
-        for id in 0..self.shown as u32 {
+        for id in 0..self.0 as u32 {
             sink(Step::Token {
                 id,
-                text: String::new(),
+                text: "".into(),
             });
         }
         std::thread::sleep(Duration::from_millis(20));
         sink(Step::Done {
-            text: String::new(),
+            text: "".into(),
             finish: Finish::Stop,
-            tokens: self.tokens,
+            tokens: self.1,
             cached: 0,
         });
         Ok(())
@@ -334,16 +331,19 @@ impl Generator for Delayed {
 
 #[test]
 fn measure_times_tokens() {
-    let ran = |shown, tokens| run(vec![vec![1]], 4, &Delayed { shown, tokens }).unwrap()[0];
+    let ran = |s, t| run(vec![vec![1]], 4, &Delayed(s, t)).unwrap().remove(0);
     // A stop id step adds time after the last token.
     let late = ran(2, 2);
     let (first, last) = (late.first.unwrap(), late.last.unwrap());
-    assert!(first <= last && last + 0.015 < late.seconds, "{late:?}");
+    assert!(
+        first <= last && last + 0.015 < late.seconds && late.token_ids == [0, 1],
+        "{late:?}"
+    );
     let none = ran(0, 0);
-    assert_eq!((none.first, none.last), (None, None));
+    assert!(none.first.is_none() && none.last.is_none() && none.token_ids.is_empty());
     // A cut stop ends on a token only `Done` counts.
     let cut = ran(1, 2);
-    assert_eq!(cut.last, Some(cut.seconds));
+    assert!(cut.last == Some(cut.seconds) && cut.token_ids == [0]);
 }
 
 #[test]
