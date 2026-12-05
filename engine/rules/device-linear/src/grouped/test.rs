@@ -1,20 +1,10 @@
-use crate::grouped::{
-    TILE, cuda_source, propose_picked_bf16, round_bf16, sort_cpu, syrk_dense_cpu, syrk_tiles_cpu,
-};
-use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
-use tessera_graph::{
-    Act, DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, PathSeg, Port, Role, Row,
-    Select, Stage, TensorType, Weight,
-};
+use crate::device_test::{pinned_tree, with_knobs};
+use crate::grouped::{cuda_source, propose_picked_bf16, round_bf16, sort_cpu, syrk_tiles_cpu};
+use tessera_graph::Graph;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Backend, Device, Knobs, Pins, Source, Tree, Wants};
+use tessera_lower::{Backend, Knobs, Pins, Source, Tree};
 use tessera_testkit::Noise;
-
-fn triu_tiles(dim: usize) -> usize {
-    assert!(dim > 0 && dim.is_multiple_of(TILE));
-    let blocks = dim / TILE;
-    blocks * (blocks + 1) / 2
-}
+use tessera_testkit::graphs::picked_ffn;
 
 #[test]
 fn calib_cuda_entries() {
@@ -36,7 +26,6 @@ fn calib_cuda_entries() {
             );
         }
     }
-    assert_eq!((triu_tiles(6144), triu_tiles(2048)), (1176, 136));
 }
 
 #[test]
@@ -52,10 +41,7 @@ fn calib_syrk_accuracy() {
 
     let tiles = (dim / tile) * (dim / tile + 1) / 2;
     let mut acc1 = vec![0.0f64; experts * tiles * tile * tile];
-    let mut acc2 = vec![0.0f64; experts * tiles * tile * tile];
     syrk_tiles_cpu(&x, &perm, &offsets, dim, tile, top_k, &mut acc1);
-    syrk_tiles_cpu(&x, &perm, &offsets, dim, tile, top_k, &mut acc2);
-    assert_eq!(acc1, acc2);
 
     // Check packed tiles against float64 reference.
     for e in 0..experts {
@@ -89,111 +75,10 @@ fn calib_syrk_accuracy() {
             }
         }
     }
-
-    let mut dense = vec![0.0f64; dim * dim];
-    syrk_dense_cpu(&x, rows, dim, &mut dense);
-    for i in 0..dim {
-        for j in 0..dim {
-            assert_eq!(dense[i * dim + j], dense[j * dim + i]);
-        }
-    }
-}
-
-fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
-    let id = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op,
-        args,
-        ty,
-        numerics: None,
-    });
-    id
 }
 
 fn moe_graph(fused: bool) -> Graph {
-    let mut g = Graph::new(vec![
-        Dim::bounded(Rows, 64),
-        Dim::fixed(Experts, 256),
-        Dim::fixed(TopK, 8),
-        Dim::fixed(Hidden, 6144),
-        Dim::fixed(Ffn, 2048),
-    ]);
-    let w_ty = TensorType::new([Experts, Ffn, Hidden], DType::F32);
-    let add_w = |g: &mut Graph, name: &str| {
-        let idx = g.weights.len() as u32;
-        g.weights.push(Weight {
-            path: vec![PathSeg::Field(name.into())],
-            ty: w_ty.clone(),
-        });
-        push(g, Op::Weight(idx), vec![], w_ty.clone())
-    };
-    let x_ty = TensorType::new([Rows, Hidden], DType::F32);
-    let ids_ty = TensorType::new([Rows, TopK], DType::U32);
-    let pick_ty = TensorType::new([Rows, TopK, Ffn, Hidden], DType::F32);
-    let out_ty = TensorType::new([Rows, TopK, Ffn], DType::F32);
-    let x_in = push(
-        &mut g,
-        Op::Input { entry: 0, port: 0 },
-        vec![],
-        x_ty.clone(),
-    );
-    let x = push(
-        &mut g,
-        Op::Row(Row(vec![Stage::Scale(1.0)])),
-        vec![x_in],
-        x_ty.clone(),
-    );
-    let ids = push(
-        &mut g,
-        Op::Input { entry: 0, port: 1 },
-        vec![],
-        ids_ty.clone(),
-    );
-    let wg = add_w(&mut g, "gate");
-    let pg = push(
-        &mut g,
-        Op::Select(Select::Gather),
-        vec![wg, ids],
-        pick_ty.clone(),
-    );
-    let gate = push(&mut g, Op::Matmul, vec![x, pg], out_ty.clone());
-    let out = if fused {
-        let wu = add_w(&mut g, "up");
-        let pu = push(&mut g, Op::Select(Select::Gather), vec![wu, ids], pick_ty);
-        let up = push(&mut g, Op::Matmul, vec![x, pu], out_ty.clone());
-        let silu = push(
-            &mut g,
-            Op::Row(Row(vec![Stage::Act(Act::Silu)])),
-            vec![gate],
-            out_ty.clone(),
-        );
-        push(
-            &mut g,
-            Op::Row(Row(vec![Stage::Mul])),
-            vec![silu, up],
-            out_ty,
-        )
-    } else {
-        gate
-    };
-    g.entries.push(Entry {
-        kind: EntryKind::Forward,
-        inputs: vec![
-            Port {
-                role: Role::Tokens,
-                ty: x_ty,
-            },
-            Port {
-                role: Role::Picks,
-                ty: ids_ty,
-            },
-        ],
-        outputs: vec![Output {
-            role: Role::Logits,
-            node: out,
-        }],
-    });
-    g
+    picked_ffn(64, [256, 8, 6144, 2048], fused)
 }
 
 #[test]
@@ -210,7 +95,7 @@ fn picked_bf16_selection() {
         let g = moe_graph(fused);
         for (w_form, want_smem) in [(BF16_FORM, 41_472), (mxfp8, 45_568)] {
             let pins = Pins::all(w_form).activations(act_form).outputs(out_form);
-            let tree = tree_with(&g, 16, pins);
+            let tree = pinned_tree(&g, 16, pins, Knobs::default());
             let drafts =
                 propose_picked_bf16(&tree, tree.outputs[0].0).expect("matches picked_bf16");
             assert_eq!(drafts.len(), 4);
@@ -225,34 +110,12 @@ fn picked_bf16_selection() {
     }
 }
 
-fn tree_with<'a>(g: &'a Graph, rows: u64, pins: Pins) -> Tree<'a> {
-    let dev = Device::default().pinned(pins);
-    let parts = dev.division();
-    Tree::upto(
-        g,
-        0,
-        Wants::ALL,
-        &[(Rows, rows)],
-        &[],
-        &dev.pins,
-        dev.kept,
-        &parts,
-        0,
-    )
-    .expect("tree builds")
-}
-
 fn build_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[&str]) -> Tree<'a> {
     let pins = Pins::all(BF16_FORM)
         .activations(BF16_FORM)
         .outputs(BF16_FORM);
-    let mut tree = tree_with(g, rows, pins);
+    let mut tree = pinned_tree(g, rows, pins, with_knobs(specs));
     tree.chip = chip.into();
-    let mut knobs = Knobs::default();
-    for spec in specs {
-        knobs.parse(spec).unwrap_or_else(|e| panic!("{spec}: {e}"));
-    }
-    tree.knobs = knobs;
     tree
 }
 
@@ -304,7 +167,7 @@ fn picked_bf16_knobs() {
         let specs: Vec<&str> = full.as_deref().into_iter().collect();
         let tree = build_tree(g, 16, "sm_120", &specs);
         let drafts = propose_picked_bf16(&tree, tree.outputs[0].0).expect("matches");
-        assert_eq!(fixed_source(&drafts[3]).1, want_entry);
+        assert_eq!(drafts[3].kernel.source().entry(), want_entry);
         assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);
     }
 

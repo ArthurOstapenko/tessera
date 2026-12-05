@@ -1,14 +1,19 @@
 //! Shared CUDA test helpers for device-linear tests.
 
+#![allow(dead_code)]
+
 use tessera_gpukit::backend::{Backend, picked};
-use tessera_graph::{Dim, DimName::Rows, Graph, Node, NodeId, Op, PathSeg, Row, Stage};
-use tessera_lower::{Device, Limits, Platform, Settings, lower};
+use tessera_graph::DimName::Rows;
+use tessera_graph::{Act, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage, TensorType};
+use tessera_interp::{Tensor, run};
+use tessera_lower::form::{BF16_FORM, Load as Stored};
+use tessera_lower::{Device, Limits, Plan, Platform, Settings, Weight, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::linear;
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 /// Returns `(settings, platform)` when CUDA is selected and available.
-#[allow(dead_code)]
 pub fn cuda_platform() -> Option<(Settings, Platform)> {
     if picked() != Some(Backend::Cuda) {
         return None;
@@ -27,52 +32,76 @@ pub fn cuda_platform() -> Option<(Settings, Platform)> {
     Some((settings, plat))
 }
 
-/// Builds a graph with `count` sibling projections sharing one input.
-#[allow(dead_code)]
-pub fn multi_linear_graph(rows: &[Dim], k: u64, n: u64, count: u32) -> Graph {
-    let mut g = linear(rows, k, n);
+/// `dev` with each `kernel:knob=value` of `knobs`.
+pub fn tuned(mut dev: Device, knobs: &[impl AsRef<str>]) -> Device {
+    for knob in knobs {
+        let knob = knob.as_ref();
+        dev.knobs
+            .parse(knob)
+            .unwrap_or_else(|e| panic!("{knob}: {e}"));
+    }
+    dev
+}
+
+fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
+    let id = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op,
+        args,
+        ty,
+        numerics: None,
+    });
+    id
+}
+
+/// Sibling projections of widths `ns` sharing one input.
+pub fn multi_graph(rows: &[Dim], k: u64, ns: &[u64], early: Option<usize>, silu: bool) -> Graph {
+    let mut g = linear(rows, k, ns[0]);
     let mat0_id = g.entries[0].outputs[0].node;
     let mat0 = g.nodes[mat0_id.0 as usize].clone();
     let x_in = mat0.args[0];
+    let w0_spec = g.weights[0].clone();
     let w0_ty = g.nodes[mat0.args[1].0 as usize].ty.clone();
-    let mut mats = vec![mat0_id];
-    for idx in 1..count {
-        let mut w_spec = g.weights[0].clone();
-        w_spec.path.push(PathSeg::Index(idx));
-        g.weights.push(w_spec);
-        let w_id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            op: Op::Weight(idx),
-            args: vec![],
-            ty: w0_ty.clone(),
-            numerics: None,
-        });
-        let m_id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            args: vec![x_in, w_id],
-            ..mat0.clone()
-        });
-        mats.push(m_id);
-    }
     let out_tmpl = g.entries[0].outputs[0].clone();
+    let scale = || Op::Row(Row(vec![Stage::Scale(1.0)]));
+    let mut mats = vec![(mat0_id, mat0.ty.clone())];
+    for (idx, &n) in ns.iter().enumerate().skip(1) {
+        if early == Some(idx - 1) {
+            let (prev, prev_ty) = mats[idx - 1].clone();
+            let mut out = out_tmpl.clone();
+            out.node = push(&mut g, scale(), vec![prev], prev_ty);
+            g.entries[0].outputs.push(out);
+        }
+        let mut w_ty = w0_ty.clone();
+        w_ty.shape = vec![DimExpr::Const(n), DimExpr::Const(k)].into();
+        let mut w_spec = w0_spec.clone();
+        w_spec.path.push(PathSeg::Index(idx as u32));
+        w_spec.ty = w_ty.clone();
+        g.weights.push(w_spec);
+        let w_id = push(&mut g, Op::Weight(idx as u32), vec![], w_ty);
+        let mut m_ty = mat0.ty.clone();
+        m_ty.shape = vec![DimExpr::Dim(Rows), DimExpr::Const(n)].into();
+        let m_id = push(&mut g, Op::Matmul, vec![x_in, w_id], m_ty.clone());
+        mats.push((m_id, m_ty));
+    }
     g.entries[0].outputs.clear();
-    for m_id in mats {
-        let s_id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            op: Op::Row(Row(vec![Stage::Scale(1.0)])),
-            args: vec![m_id],
-            ty: mat0.ty.clone(),
-            numerics: None,
-        });
+    for (idx, (m_id, m_ty)) in mats.into_iter().enumerate() {
+        if early == Some(idx) {
+            continue;
+        }
+        let op = if silu && idx + 1 == ns.len() {
+            Op::Row(Row(vec![Stage::Act(Act::Silu)]))
+        } else {
+            scale()
+        };
         let mut out = out_tmpl.clone();
-        out.node = s_id;
+        out.node = push(&mut g, op, vec![m_id], m_ty);
         g.entries[0].outputs.push(out);
     }
     g
 }
 
 /// Builds a CUDA test platform with optional dynamic smem.
-#[allow(dead_code)]
 pub fn cuda_plat(arch: &str, units: usize, bw: f64, dyn_bytes: usize) -> Platform {
     let mut p = Platform {
         backend: "cuda".into(),
@@ -92,7 +121,6 @@ pub fn cuda_plat(arch: &str, units: usize, bw: f64, dyn_bytes: usize) -> Platfor
 }
 
 /// Returns `(entry, preamble)` for a fixed CUDA kernel step.
-#[allow(dead_code)]
 pub fn fixed_meta(step: &tessera_lower::Step) -> (&str, &str) {
     let tessera_lower::Source::Fixed { entry, text, .. } = step.kernel.source() else {
         panic!("expected fixed source");
@@ -104,4 +132,79 @@ pub fn fixed_meta(step: &tessera_lower::Step) -> (&str, &str) {
         .and_then(|s| s.split("#line 1 ").next())
         .unwrap_or("");
     (entry, pre)
+}
+
+/// `scale` times noise, `len` long.
+pub fn draw(len: usize, scale: f32, rng: &mut Noise) -> Vec<f32> {
+    (0..len).map(|_| rng.draw() * scale).collect()
+}
+
+/// The same noise for the reference and the device.
+pub fn same(shape: Vec<usize>, scale: f32, rng: &mut Noise) -> (Tensor, Tensor) {
+    let t = Tensor::f32(shape.clone(), draw(shape.iter().product(), scale, rng));
+    (t.clone(), t)
+}
+
+/// Noise in `form`'s rounding, loaded as floats.
+pub fn floats_weight(
+    form: &dyn Stored,
+    shape: Vec<usize>,
+    scale: f32,
+    rng: &mut Noise,
+) -> (Tensor, Weight) {
+    let raw = draw(shape.iter().product(), scale, rng);
+    let t = Tensor::f32(shape, form.roundtrip(&raw));
+    (t.clone(), Weight::Floats(t))
+}
+
+/// Noise packed in `form`, with its widened reference.
+pub fn packed_weight(
+    form: &'static dyn Stored,
+    shape: Vec<usize>,
+    rng: &mut Noise,
+) -> (Tensor, Weight) {
+    let bytes = form.pack(&draw(shape.iter().product(), 0.25, rng));
+    let t = Tensor::f32(shape, form.unpack_all(&bytes));
+    (t, Weight::Packed(form, bytes))
+}
+
+/// Loads `weights` in order, runs `ins` and returns every output.
+pub fn device_run(set: &Settings, plan: Plan, weights: &[&Weight], ins: &[&Tensor]) -> Vec<Tensor> {
+    let mut exe = open(plan, set).unwrap();
+    for (i, w) in weights.iter().enumerate() {
+        exe.load_weight(i as u32, w).unwrap();
+    }
+    let views: Vec<_> = ins.iter().map(|t| t.view()).collect();
+    exe.run(&views).unwrap()
+}
+
+/// Lowest cosine and largest gap over outputs against `reference`.
+pub fn parity(
+    set: &Settings,
+    plan: Plan,
+    reference: &Graph,
+    weights: &[(Tensor, Weight)],
+    ins: &[(Tensor, Tensor)],
+    y_bf16: bool,
+) -> (f32, f32) {
+    let ref_w: Vec<Tensor> = weights.iter().map(|w| w.0.clone()).collect();
+    let ref_in: Vec<Tensor> = ins.iter().map(|i| i.0.clone()).collect();
+    let want = run(reference, &ref_w, 0, &ref_in).unwrap();
+    let dev_w: Vec<&Weight> = weights.iter().map(|w| &w.1).collect();
+    let dev_in: Vec<&Tensor> = ins.iter().map(|i| &i.1).collect();
+    let got = device_run(set, plan, &dev_w, &dev_in);
+    assert!(!got.is_empty() && got.len() == want.len());
+    let (mut cos, mut gap) = (f32::INFINITY, 0.0f32);
+    for (g, w) in got.iter().zip(&want) {
+        let wf = w.floats().unwrap();
+        let wv = if y_bf16 {
+            BF16_FORM.roundtrip(wf)
+        } else {
+            wf.to_vec()
+        };
+        let gf = g.floats().unwrap();
+        cos = cos.min(cosine_f32(gf, &wv));
+        gap = gap.max(max_abs_diff(gf, &wv));
+    }
+    (cos, gap)
 }

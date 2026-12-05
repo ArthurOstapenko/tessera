@@ -2,16 +2,17 @@
 
 mod common;
 
-use common::cuda_platform;
+use common::{cuda_platform, device_run, draw, floats_weight, packed_weight, parity, same};
+use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
-use tessera_graph::{Act, Dim, DimName::Rows, Graph, Stage};
-use tessera_interp::{Tensor, run};
+use tessera_graph::{Act, Dim, DimName::Rows, F16, Graph, Stage};
+use tessera_interp::Tensor;
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Device, Limits, Pins, Platform, Site, Weight, lower};
-use tessera_run::open;
-use tessera_testkit::graphs::{linear, with_bf16_x, with_stage};
+use tessera_lower::form::{BF16_FORM, Load as Stored, named};
+use tessera_lower::{Device, Limits, Pins, Platform, Settings, Site, Weight, lower};
+use tessera_mem::trellis;
+use tessera_testkit::graphs::{linear, with_bf16_x, with_epi, with_stage};
 use tessera_testkit::{Noise, cosine_f32, x_pair};
 
 fn gated_graph(k: u64, n: u64, act: Option<Act>, gated: bool) -> Graph {
@@ -109,34 +110,13 @@ fn cuda_epi_gpu_parity() {
         if let Some(w) = we {
             assert_eq!(plan.steps[0].kernel.source().entry(), w, "{k}x{n}x{m}");
         }
-        let wf: Vec<f32> = (0..(n * k) as usize).map(|_| rng.draw() * 0.25).collect();
-        let wr = BF16_FORM.pack(&wf);
-        let rw = vec![Tensor::f32(
-            vec![n as usize, k as usize],
-            BF16_FORM.unpack_all(&wr),
-        )];
-        let (xr, xg) = x_pair(m as usize, k as usize, xb, &mut rng);
-        let (mut ri, mut gi) = (vec![xr], vec![xg]);
+        let w = packed_weight(BF16_FORM, vec![n as usize, k as usize], &mut rng);
+        let mut ins = vec![x_pair(m as usize, k as usize, xb, &mut rng)];
         if gated {
-            let ov: Vec<f32> = (0..(m * n) as usize).map(|_| rng.draw() * 0.5).collect();
-            let o = Tensor::f32(vec![m as usize, n as usize], ov);
-            ri.push(o.clone());
-            gi.push(o);
+            ins.push(same(vec![m as usize, n as usize], 0.5, &mut rng));
         }
-        let want = run(&base, &rw, 0, &ri).unwrap();
-        let mut exe = open(plan, &set).unwrap();
-        exe.load_weight(0, &Weight::Packed(BF16_FORM, wr)).unwrap();
-        let views: Vec<_> = gi.iter().map(Tensor::view).collect();
-        let got = exe.run(&views).unwrap();
-        let wv = want[0].floats().unwrap();
-        let rv = match yb {
-            true => BF16_FORM.roundtrip(wv),
-            false => wv.to_vec(),
-        };
-        assert!(
-            cosine_f32(got[0].floats().unwrap(), &rv) > 0.9999,
-            "{k}x{n}x{m}"
-        );
+        let (cos, _) = parity(&set, plan, &base, &[w], &ins, yb);
+        assert!(cos > 0.9999, "{k}x{n}x{m}");
     };
     let ff = (false, false);
     for m in [1, 4, 64] {
@@ -175,11 +155,10 @@ fn cuda_epi_gpu_parity() {
         let g = with_bf16_x(gated_graph(k as u64, n as u64, None, false));
         let plan = lower(&g, 0, &[(Rows, m as u64)], &sdev).unwrap();
         assert_eq!(plan.steps[0].kernel.source().entry(), big.unwrap());
-        let wr = BF16_FORM.pack(&(0..n * k).map(|_| rng.draw() * 0.25).collect::<Vec<_>>());
-        let (wu, (xr, xg)) = (BF16_FORM.unpack_all(&wr), x_pair(m, k, true, &mut rng));
-        let mut exe = open(plan, &set).unwrap();
-        exe.load_weight(0, &Weight::Packed(BF16_FORM, wr)).unwrap();
-        let got = exe.run(&[xg.view()]).unwrap();
+        let (wu, w) = packed_weight(BF16_FORM, vec![n, k], &mut rng);
+        let (xr, xg) = x_pair(m, k, true, &mut rng);
+        let got = device_run(&set, plan, &[&w], &[&xg]);
+        let wu = wu.floats().unwrap();
         let (xu, gv) = (xr.floats().unwrap(), got[0].floats().unwrap());
         let (mut gs, mut ws) = (Vec::new(), Vec::new());
         for (by, bx) in
@@ -193,5 +172,115 @@ fn cuda_epi_gpu_parity() {
             cosine_f32(&gs, &BF16_FORM.roundtrip(&ws)) > 0.9999,
             "{k}x{n}x{m}"
         );
+    }
+}
+
+fn dense_parity(
+    set: &Settings,
+    platform: &Platform,
+    form: &'static dyn Stored,
+    w: (Tensor, Weight),
+    shape: (u64, u64, u64, u8, bool, bool),
+    want_entry: Option<&str>,
+    rng: &mut Noise,
+) {
+    let (k, n, m, mode, x_bf16, y_bf16) = shape;
+    let base_g = with_epi(linear(&[Dim::bounded(Rows, 2048)], k, n), mode);
+    let g = if x_bf16 {
+        with_bf16_x(base_g.clone())
+    } else {
+        base_g.clone()
+    };
+    let mut pins = Pins::all(form);
+    if (mode & 16) != 0 {
+        pins = pins.pin("bias", BF16_FORM);
+    }
+    if y_bf16 {
+        pins = pins.site(Site::Matmul, BF16_FORM).outputs(BF16_FORM);
+    }
+    let dev = Device::default().on(platform.clone()).pinned(pins);
+    let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+    let tag = format!("{} {m}x{n}x{k} m={mode} x={x_bf16} y={y_bf16}", form.name());
+    let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    let ok = |&nm: &&str| nm != "map" && !nm.contains("widen") && !nm.contains("narrow");
+    assert!(names.iter().all(ok), "{tag}: {names:?}");
+    if let Some(want) = want_entry {
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].kernel.source().entry(), want);
+    }
+    let (mu, nu) = (m as usize, n as usize);
+    let mut ins = vec![x_pair(mu, k as usize, x_bf16, rng)];
+    let mut ws = vec![w];
+    if matches!(mode & 15, 2 | 6 | 7 | 8) {
+        if (mode & 16) != 0 {
+            let bias = BF16_FORM.roundtrip(&draw(nu, 0.25, rng));
+            let packed = Weight::Packed(BF16_FORM, BF16_FORM.pack(&bias));
+            ws.push((Tensor::f32(vec![nu], bias), packed));
+        } else {
+            ins.push(same(vec![nu], 0.25, rng));
+        }
+    }
+    if matches!(mode & 15, 1 | 3 | 8) {
+        ins.push(same(vec![mu, nu], 0.5, rng));
+    }
+    let (cos, _) = parity(set, plan, &base_g, &ws, &ins, y_bf16);
+    assert!(cos >= 0.99999, "{tag}: cos={cos}");
+}
+
+#[test]
+fn cuda_dense_parity() {
+    let Some((settings, platform)) = cuda_platform() else {
+        return;
+    };
+    let mut rng = Noise(0xC0DA_4304);
+    for &(fname, k, n, m, mode, x_bf16, y_bf16) in &[
+        ("bf16", 4304u64, 1152u64, 16u64, 2u8 | 16, false, false),
+        ("bf16", 1536, 1024, 16, 8 | 16, true, true),
+        ("bf16", 4304, 1152, 64, 0, false, false),
+        ("bf16", 1152, 4304, 40, 6 | 16, true, false),
+        ("bf16", 1152, 4304, 64, 7, false, true),
+        ("bf16", 512, 4304, 192, 6 | 16, false, false),
+        ("bf16", 1024, 2048, 256, 8 | 16, true, true),
+        ("int4_g32", 1024, 512, 16, 0, false, false),
+        ("int4_g32", 2048, 1024, 64, 1, true, true),
+        ("int4_g32", 1024, 1024, 40, 3, false, false),
+        ("int4_g32", 1024, 2048, 128, 8 | 16, true, false),
+    ] {
+        let form = named(fname).unwrap();
+        let w = floats_weight(form, vec![n as usize, k as usize], 0.5, &mut rng);
+        let want = (fname == "bf16" && m >= 192).then_some("tessera_mm_bf128");
+        let sh = (k, n, m, mode, x_bf16, y_bf16);
+        dense_parity(&settings, &platform, form, w, sh, want, &mut rng);
+    }
+}
+
+#[test]
+fn cuda_trellis_parity() {
+    let Some((settings, platform)) = cuda_platform() else {
+        return;
+    };
+    let mut rng = Noise(0xC0DA_7731);
+    let tr_form = named("trellis_k4_rot").unwrap();
+    for &(k, n, m, side, mode, x_bf16, y_bf16) in &[
+        (512usize, 512usize, 24u64, 0u32, 0u8, false, false),
+        (512, 512, 24, 0, 0, true, true),
+        (1024, 512, 52, 0, 0, false, false),
+        (1024, 512, 64, 0, 6 | 16, true, true),
+        (512, 512, 64, 2, 7, false, false),
+        (1024, 2048, 65, 0, 8 | 16, true, false),
+        (512, 2048, 128, 2, 8 | 16, false, true),
+        (512, 512, 128, 0, 3, true, true),
+        (256, 2048, 192, 0, 1, false, false),
+    ] {
+        let entries: Vec<u8> = (0..n * k / 2).map(|_| (rng.word() & 0xFF) as u8).collect();
+        let mut bytes = trellis::packed(k, n, side, &entries);
+        let scales = (0..k + n).flat_map(|i| F16::from(1.0 + (i % 7) as f32 / 8.0).0.to_le_bytes());
+        bytes.extend(scales);
+        let w = (
+            Tensor::f32(vec![n, k], tr_form.unpack_all(&bytes)),
+            Weight::Packed(tr_form, bytes),
+        );
+        let sh = (k as u64, n as u64, m, mode, x_bf16, y_bf16);
+        dense_parity(&settings, &platform, tr_form, w, sh, None, &mut rng);
     }
 }

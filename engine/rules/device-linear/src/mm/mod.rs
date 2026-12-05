@@ -37,9 +37,6 @@ tessera_device::device_module!(pub(crate) bf16_source, bf16_source_with = Cuda("
 tessera_device::device_module!(pub(crate) int4_source, int4_source_with = Cuda("int4.kernel", INT4, crate::LOCAL));
 tessera_device::device_module!(pub(crate) mx8_source, mx8_source_with = Cuda("mx8.kernel", MX8, crate::LOCAL));
 
-#[cfg(test)]
-tessera_device::device_module!(pub(crate) hip_source = Rocm("linear.kernel", LINEAR, crate::LOCAL));
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum MmKind {
     Bf16,

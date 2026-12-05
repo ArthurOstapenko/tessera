@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{cuda_plat, fixed_meta, multi_linear_graph};
+use common::{cuda_plat, fixed_meta, multi_graph};
 use tessera_device_linear as _;
 use tessera_graph::DimName::{self, Ffn, Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, Graph, Op, TensorType};
@@ -120,7 +120,7 @@ fn gemv_scope() {
 
 #[test]
 fn mm_multi_mx8_scope() {
-    let mg = multi_linear_graph(&[Dim::bounded(Rows, 64)], 2304, 512, 3);
+    let mg = multi_graph(&[Dim::bounded(Rows, 64)], 2304, &[512; 3], None, false);
     let sp = "fast_mm_mxfp8:min_blocks=2,rows=4..4,chip=sm_120";
     Case(&mg, "mxfp8", "fast_mm_multi", "fast_mm_mxfp8_multi").check(
         &[(Rows, 4)],

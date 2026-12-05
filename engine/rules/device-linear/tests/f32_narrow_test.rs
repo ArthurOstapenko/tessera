@@ -6,16 +6,13 @@ use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
-use common::cuda_plat;
-use common::cuda_platform;
+use common::{cuda_plat, cuda_platform, floats_weight, parity, same};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, Graph, Node, NodeId, Op, Row, Stage};
-use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins};
 use tessera_lower::{Device, lower};
-use tessera_run::open;
+use tessera_testkit::Noise;
 use tessera_testkit::graphs::linear;
-use tessera_testkit::{Noise, max_abs_diff};
 
 fn f32_mm_graph(n: u64, k: u64, rms: Option<f32>) -> Graph {
     let mut g = linear(&[Dim::bounded(Rows, 2048)], k, n);
@@ -80,17 +77,10 @@ fn run_cuda_cases(rms: Option<f32>, seed: u64, cases: &[(usize, usize, usize, &s
             .pinned(Pins::all(F32_FORM));
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert_eq!(plan.steps[0].kernel.name(), want);
-        let w = Tensor::f32(vec![n, k], (0..n * k).map(|_| rng.draw() * 0.1).collect());
+        let w = floats_weight(F32_FORM, vec![n, k], 0.1, &mut rng);
         let scale = if rms.is_some() { 0.2 } else { 0.1 };
-        let x = Tensor::f32(
-            vec![rows, k],
-            (0..rows * k).map(|_| rng.draw() * scale).collect(),
-        );
-        let expected = run(&g, std::slice::from_ref(&w), 0, std::slice::from_ref(&x)).unwrap();
-        let mut runner = open(plan, &cfg).unwrap();
-        runner.load(0, w.view()).unwrap();
-        let got = runner.run(&[x.view()]).unwrap().remove(0);
-        let diff = max_abs_diff(got.floats().unwrap(), expected[0].floats().unwrap());
+        let x = same(vec![rows, k], scale, &mut rng);
+        let (_, diff) = parity(&cfg, plan, &g, &[w], &[x], false);
         assert!(
             diff < 1e-4,
             "{want} rms={rms:?} {rows}x{n}x{k}: diff={diff:.3e}"

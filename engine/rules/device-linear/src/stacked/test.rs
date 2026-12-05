@@ -8,7 +8,7 @@ use tessera_graph::{
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Device, Limits, Pins, Platform, Source, lower};
+use tessera_lower::{Device, Limits, Pins, Platform, lower};
 
 fn stacked_kernel(rows: usize, n: usize, k: usize, wide: bool) -> FastStacked {
     FastStacked {
@@ -38,10 +38,10 @@ fn stacked_64_picks_prefill() {
     let lanes = stacked_kernel(2048, 256, 512, false);
     assert!(lanes.lanes_64());
     assert!(lanes.tiled_64());
-    let Source::Fixed { entry, .. } = stacked_source_for(&lanes) else {
-        panic!("expected fixed source");
-    };
-    assert_eq!(entry, "tessera_stacked_lanes_64");
+    assert_eq!(
+        stacked_source_for(&lanes).entry(),
+        "tessera_stacked_lanes_64"
+    );
     assert_eq!(
         stacked_needs(&lanes).group_bytes,
         64 * 18 * 4 * 2 + 64 * 40 * 2
@@ -50,24 +50,21 @@ fn stacked_64_picks_prefill() {
     let wide = stacked_kernel(2048, 512, 192, true);
     assert!(wide.wide_64());
     assert!(wide.tiled_64());
-    let Source::Fixed { entry, .. } = stacked_source_for(&wide) else {
-        panic!("expected fixed source");
-    };
-    assert_eq!(entry, "tessera_stacked_wide_64");
+    assert_eq!(stacked_source_for(&wide).entry(), "tessera_stacked_wide_64");
 
     let decode_lanes = stacked_kernel(1, 256, 512, false);
     assert!(!decode_lanes.tiled_64());
-    let Source::Fixed { entry, .. } = stacked_source_for(&decode_lanes) else {
-        panic!("expected fixed source");
-    };
-    assert_eq!(entry, "tessera_stacked_lanes_tc");
+    assert_eq!(
+        stacked_source_for(&decode_lanes).entry(),
+        "tessera_stacked_lanes_tc"
+    );
 
     let decode_wide = stacked_kernel(1, 512, 192, true);
     assert!(!decode_wide.tiled_64());
-    let Source::Fixed { entry, .. } = stacked_source_for(&decode_wide) else {
-        panic!("expected fixed source");
-    };
-    assert_eq!(entry, "tessera_stacked_wide");
+    assert_eq!(
+        stacked_source_for(&decode_wide).entry(),
+        "tessera_stacked_wide"
+    );
 }
 
 #[test]
@@ -174,9 +171,6 @@ fn stacked_fuses_join_rope() {
             .find(|s| s.kernel.name() == "fast_stacked_wide")
             .unwrap();
         assert_eq!(fused.reads.len(), 4);
-        let Source::Fixed { entry, .. } = fused.kernel.source() else {
-            panic!("expected fixed source");
-        };
-        assert_eq!(entry, want);
+        assert_eq!(fused.kernel.source().entry(), want);
     }
 }

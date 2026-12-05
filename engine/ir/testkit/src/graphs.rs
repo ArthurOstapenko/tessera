@@ -1,5 +1,7 @@
 //! Small graphs that reach every rule, for tests and calibrate.
 
+pub use crate::epi::with_epi;
+pub use crate::picked::picked_ffn;
 use tessera_graph::DimName::*;
 use tessera_graph::{
     Composite, DType, Dim, DimExpr, DimName, Entry, Graph, Node, NodeId, Op, Output, PathSeg, Port,

@@ -1,9 +1,11 @@
 //! Helpers that tests in every crate share.
 
 mod compare;
+mod epi;
 mod fill;
 mod net;
 mod noise;
+mod picked;
 mod reference;
 mod scratch;
 mod tools;

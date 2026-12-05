@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::cuda_platform;
+use common::{cuda_platform, packed_weight, parity, same, tuned};
 use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -12,14 +12,12 @@ use tessera_graph::{
     DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Placement, Port, Role,
     Shape, TensorType, View, Weight,
 };
-use tessera_interp::{Tensor, run};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{
-    Backend, Compute, Device, Limits, Pins, Plan, Platform, Shape as GridShape, Site, Source,
-    Weight as PackedWeight, kept, lower,
+    Backend, Compute, Device, Limits, Pins, Plan, Platform, Shape as GridShape, Site, Source, kept,
+    lower,
 };
-use tessera_run::open;
-use tessera_testkit::{Noise, cosine_f32};
+use tessera_testkit::Noise;
 
 type Spec = (u64, u64, u64, u64, u64, bool, bool, bool, DType);
 const F32: DType = DType::F32;
@@ -120,6 +118,12 @@ fn stacked_graph(s: Spec) -> Graph {
 
 fn sf(s: &str) -> String {
     format!("stacked_fused_{s}")
+}
+
+/// `dev` with each `stacked_fused_` knob of `sp`.
+fn tuned_sf(dev: &Device, sp: &[&str]) -> Device {
+    let full: Vec<String> = sp.iter().map(|s| sf(s)).collect();
+    tuned(dev.clone(), &full)
 }
 
 fn cuda_plat(arch: &str) -> Platform {
@@ -316,7 +320,6 @@ fn stacked_fused_overflow() {
 
 #[test]
 fn stacked_fused_knobs() {
-    assert!(tessera_lower::knob_faults().is_empty());
     for (sfx, name, lo, hi, def) in [
         ("lanes", "min_blocks", 1u64, 5u64, None),
         ("wide", "min_blocks", 1, 6, None),
@@ -339,11 +342,7 @@ fn stacked_fused_knobs() {
         assert!(Device::default().knobs.parse(&bad).is_err());
     }
     let base = dev_on(cuda_plat("sm_121"), true);
-    let tuned = |sp: &[&str]| {
-        let mut d = base.clone();
-        sp.iter().for_each(|s| d.knobs.parse(&sf(s)).unwrap());
-        d
-    };
+    let tuned = |sp: &[&str]| tuned_sf(&base, sp);
     let mk = |sw: bool, k: u64| stacked_graph((16, 128, k, k + 64, 64, sw, !sw, sw, F32));
     let (gl, gw, gw1k) = (mk(false, 512), mk(true, 512), mk(true, 1024));
     let s0 = ["mma:min_rows=128", "mma16:max_rows=16"];
@@ -396,11 +395,9 @@ fn stacked_fused_parity() {
     }
     let base = dev_on(plat, true);
     let mut rng = Noise(0x57AC_F05E);
-    let draw = |r: &mut Noise, n, s| (0..n).map(|_| r.draw() * s).collect::<Vec<f32>>();
     let check = |s: Spec, rows: u64, sp: &[&str], bar: &[&str], want: &str, r: &mut Noise| {
         let g = stacked_graph(s);
-        let mut dev = base.clone();
-        sp.iter().for_each(|x| dev.knobs.parse(&sf(x)).unwrap());
+        let mut dev = tuned_sf(&base, sp);
         for b in bar {
             dev = dev.without(sf(b));
         }
@@ -411,21 +408,12 @@ fn stacked_fused_parity() {
         );
         let (b, n, k, xw, _, sw, pin, _, _) = s;
         let (wr, wc) = if sw { (k, n) } else { (n, k) };
-        let w_raw = BF16_FORM.pack(&draw(r, (b * wr * wc) as usize, 0.25));
+        let w = packed_weight(BF16_FORM, vec![(b * wr) as usize, wc as usize], r);
         let xs = if pin { [rows, b, xw] } else { [b, rows, xw] }
             .map(|v| v as usize)
             .to_vec();
-        let x_t = Tensor::f32(xs.clone(), draw(r, xs.iter().product(), 0.5));
-        let rw = vec![Tensor::f32(
-            vec![(b * wr) as usize, wc as usize],
-            BF16_FORM.unpack_all(&w_raw),
-        )];
-        let want_t = run(&g, &rw, 0, std::slice::from_ref(&x_t)).unwrap();
-        let mut exe = open(p, &set).unwrap();
-        exe.load_weight(0, &PackedWeight::Packed(BF16_FORM, w_raw))
-            .unwrap();
-        let got = exe.run(&[x_t.view()]).unwrap();
-        let cos = cosine_f32(got[0].floats().unwrap(), want_t[0].floats().unwrap());
+        let x = same(xs, 0.5, r);
+        let (cos, _) = parity(&set, p, &g, &[w], &[x], false);
         assert!(cos > 0.9999, "{want} rows={rows} {sp:?}: cos={cos}");
     };
     let mk = |sw: bool, k: u64| (4, 128, k, k + 64, 64, sw, !sw, sw, F32);

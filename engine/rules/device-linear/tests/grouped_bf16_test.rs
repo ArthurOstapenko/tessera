@@ -1,19 +1,17 @@
 //! CUDA parity for grouped BF16 BM64 and BM128 kernels.
 
+mod common;
+
+use common::{cuda_platform, device_run, packed_weight, tuned};
 use tessera_device_linear as _;
-use tessera_gpukit::backend::{Backend, picked};
-use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
-use tessera_graph::{
-    Act, DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, PathSeg, Port, Role, Row,
-    Select, Stage, TensorType, Weight as GraphWeight,
-};
+use tessera_graph::DimName::Rows;
+use tessera_graph::Graph;
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::{Device, Knobs, Limits, Pins, Plan, Platform, Recipe, Source, Weight, lower};
-use tessera_run::open;
-use tessera_run_device::testing::runs;
+use tessera_lower::{Device, Limits, Pins, Plan, Platform, Source, lower};
+use tessera_testkit::graphs::picked_ffn;
 use tessera_testkit::{Noise, cosine_f32};
 
 const EXPS: usize = 8;
@@ -21,73 +19,9 @@ const TOPK: usize = 4;
 const HID: usize = 256;
 const OUT: usize = 256;
 
-fn node(op: Op, args: &[u32], ty: TensorType) -> Node {
-    Node {
-        op,
-        args: args.iter().map(|&i| NodeId(i)).collect(),
-        ty,
-        numerics: None,
-    }
-}
-
 fn moe_graph(fused: bool, max_rows: u64) -> Graph {
-    let w_ty = TensorType::new([Experts, Ffn, Hidden], DType::F32);
-    let x_ty = TensorType::new([Rows, Hidden], DType::F32);
-    let ids_ty = TensorType::new([Rows, TopK], DType::U32);
-    let pick_ty = TensorType::new([Rows, TopK, Ffn, Hidden], DType::F32);
-    let out_ty = TensorType::new([Rows, TopK, Ffn], DType::F32);
-    let names: &[&str] = if fused { &["gate", "up"] } else { &["gate"] };
-    let weights = names
-        .iter()
-        .map(|&s| GraphWeight {
-            path: vec![PathSeg::Field(s.into())],
-            ty: w_ty.clone(),
-        })
-        .collect();
-    let mut nodes = vec![
-        node(Op::Input { entry: 0, port: 0 }, &[], x_ty.clone()),
-        node(Op::Row(Row(vec![Stage::Scale(1.0)])), &[0], x_ty.clone()),
-        node(Op::Input { entry: 0, port: 1 }, &[], ids_ty.clone()),
-        node(Op::Weight(0), &[], w_ty.clone()),
-        node(Op::Select(Select::Gather), &[3, 2], pick_ty.clone()),
-        node(Op::Matmul, &[1, 4], out_ty.clone()),
-    ];
-    if fused {
-        nodes.extend([
-            node(Op::Weight(1), &[], w_ty),
-            node(Op::Select(Select::Gather), &[6, 2], pick_ty),
-            node(Op::Matmul, &[1, 7], out_ty.clone()),
-            node(
-                Op::Row(Row(vec![Stage::Act(Act::Silu)])),
-                &[5],
-                out_ty.clone(),
-            ),
-            node(Op::Row(Row(vec![Stage::Mul])), &[9, 8], out_ty),
-        ]);
-    }
-    let out = NodeId((nodes.len() - 1) as u32);
-    let mut g = Graph::new(vec![
-        Dim::bounded(Rows, max_rows),
-        Dim::fixed(Experts, EXPS as u64),
-        Dim::fixed(TopK, TOPK as u64),
-        Dim::fixed(Hidden, HID as u64),
-        Dim::fixed(Ffn, OUT as u64),
-    ]);
-    g.weights = weights;
-    g.nodes = nodes;
-    let ports = [(Role::Tokens, x_ty), (Role::Picks, ids_ty)];
-    g.entries.push(Entry {
-        kind: EntryKind::Forward,
-        inputs: ports
-            .into_iter()
-            .map(|(role, ty)| Port { role, ty })
-            .collect(),
-        outputs: vec![Output {
-            role: Role::Logits,
-            node: out,
-        }],
-    });
-    g
+    let dims = [EXPS, TOPK, HID, OUT].map(|d| d as u64);
+    picked_ffn(max_rows, dims, fused)
 }
 
 fn bf16_dev(
@@ -96,20 +30,9 @@ fn bf16_dev(
     out_form: &'static dyn Stored,
     specs: &[&str],
 ) -> Device {
-    let mut knobs = Knobs::default();
-    for spec in specs {
-        knobs.parse(spec).unwrap_or_else(|e| panic!("{spec}: {e}"));
-    }
-    let recipe = Recipe {
-        shape: knobs,
-        ..Recipe::default()
-    };
     let pins = Pins::all(BF16_FORM).activations(act_form).outputs(out_form);
-    Device::default()
-        .on(platform)
-        .with(&recipe)
-        .pinned(pins)
-        .favoring("picked_bf16")
+    let dev = Device::default().on(platform).pinned(pins);
+    tuned(dev.favoring("picked_bf16"), specs)
 }
 
 fn plan_entry(plan: &Plan) -> Option<&'static str> {
@@ -171,20 +94,9 @@ fn rows_bounds_lowering() {
 
 #[test]
 fn bm64_gpu_parity() {
-    let Some(settings) = (picked() == Some(Backend::Cuda))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
-        .flatten()
-    else {
+    let Some((settings, plat)) = cuda_platform() else {
         return;
     };
-    let probe = lower(
-        &moe_graph(false, 80),
-        0,
-        &[(Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let plat = open(probe, &settings).unwrap().platform();
 
     let rows = 75usize;
     let mut rng = Noise(0xB640_1478);
@@ -193,20 +105,15 @@ fn bm64_gpu_parity() {
     let x_ref = Tensor::f32(vec![rows, HID], BF16_FORM.unpack_all(&x_raw));
     let ids = Tensor::u32(vec![rows, TOPK], uneven_picks());
 
-    let wg_f32: Vec<f32> = (0..EXPS * OUT * HID).map(|_| rng.draw() * 0.25).collect();
-    let wg_raw = BF16_FORM.pack(&wg_f32);
-    let wg_ref = Tensor::f32(vec![EXPS, OUT, HID], BF16_FORM.unpack_all(&wg_raw));
-
-    let wu_f32: Vec<f32> = (0..EXPS * OUT * HID).map(|_| rng.draw() * 0.25).collect();
-    let wu_raw = BF16_FORM.pack(&wu_f32);
-    let wu_ref = Tensor::f32(vec![EXPS, OUT, HID], BF16_FORM.unpack_all(&wu_raw));
+    let (wg_ref, wg) = packed_weight(BF16_FORM, vec![EXPS, OUT, HID], &mut rng);
+    let (wu_ref, wu) = packed_weight(BF16_FORM, vec![EXPS, OUT, HID], &mut rng);
 
     for fused in [false, true] {
         let g = moe_graph(fused, 80);
-        let ref_w = if fused {
-            vec![wg_ref.clone(), wu_ref.clone()]
+        let (ref_w, dev_w) = if fused {
+            (vec![wg_ref.clone(), wu_ref.clone()], vec![&wg, &wu])
         } else {
-            vec![wg_ref.clone()]
+            (vec![wg_ref.clone()], vec![&wg])
         };
         let want = run(&g, &ref_w, 0, &[x_ref.clone(), ids.clone()]).unwrap();
         let kind = if fused { "gu" } else { "gemm" };
@@ -216,8 +123,7 @@ fn bm64_gpu_parity() {
             } else {
                 x_ref.clone()
             };
-            let ins = [x_in, ids.clone()];
-            let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+            let ins = [&x_in, &ids];
             for out_form in [BF16_FORM, F32_FORM] {
                 let (an, on) = (act_form.name(), out_form.name());
                 let e128 = format!("pbf16_{kind}_{an}_{on}");
@@ -226,16 +132,7 @@ fn bm64_gpu_parity() {
                     let dev = bf16_dev(plat.clone(), act_form, out_form, specs);
                     let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
                     assert_eq!(plan_entry(&plan), Some(expect));
-                    let mut runner = open(plan, &settings).unwrap();
-                    runner
-                        .load_weight(0, &Weight::Packed(BF16_FORM, wg_raw.clone()))
-                        .unwrap();
-                    if fused {
-                        runner
-                            .load_weight(1, &Weight::Packed(BF16_FORM, wu_raw.clone()))
-                            .unwrap();
-                    }
-                    runner.run(&views).unwrap().remove(0)
+                    device_run(&settings, plan, &dev_w, &ins).remove(0)
                 };
                 let y128 = run_one(&[], &e128);
                 let y64 = run_one(&["picked_bf16:bm=64"], &e64);
