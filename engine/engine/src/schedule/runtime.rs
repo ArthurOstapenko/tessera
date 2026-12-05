@@ -2,7 +2,7 @@
 
 use super::{Batch, Policy, Seq};
 use crate::kept::Kept;
-use crate::{Engine, Error, Row};
+use crate::{Engine, Error, Event, Reason, Row};
 use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, row_bucket};
 use tessera_lower::module::Target;
 
@@ -100,6 +100,20 @@ fn decoding(seqs: &[Seq]) -> usize {
 }
 
 impl Batch<'_> {
+    /// Ends each answer whose next row lies past the context.
+    pub(super) fn fit(&mut self) -> bool {
+        let (context, before, mut i) = (self.engine.context, self.active.len(), 0);
+        while i < self.active.len() {
+            if self.active[i].fed + self.active[i].pending() <= context {
+                i += 1;
+            } else {
+                (self.active[i].sink)(Event::Done(Reason::Context));
+                self.finish(i);
+            }
+        }
+        self.active.len() < before
+    }
+
     /// Answers that feed one decode row next step.
     pub(super) fn decoding(&self) -> usize {
         decoding(&self.active)

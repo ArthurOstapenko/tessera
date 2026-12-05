@@ -694,21 +694,6 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    /// Ends each answer whose next row lies past the context.
-    fn fit(&mut self) {
-        let context = self.engine.context;
-        let mut i = 0;
-        while i < self.active.len() {
-            let seq = &self.active[i];
-            if seq.fed + seq.pending() <= context {
-                i += 1;
-                continue;
-            }
-            (self.active[i].sink)(Event::Done(Reason::Context));
-            self.finish(i);
-        }
-    }
-
     /// Each pick's answer, and whether that answer keeps the pick.
     fn owners(&self, rows: &[Row], ends: &[u32]) -> Vec<(usize, bool)> {
         let mut out = Vec::with_capacity(ends.len());
@@ -865,8 +850,11 @@ impl<'a> Batch<'a> {
     fn turn(&mut self) -> Result<bool, Error> {
         self.policy.turn(&self.active, self.engine.context);
         self.admit()?;
-        let read = self.read()?;
-        self.fit();
+        let mut read = self.read()?;
+        while self.fit() {
+            self.admit()?;
+            read |= self.read()?;
+        }
         let (budget, mixed) = self.rows();
         let rows = loop {
             let seqs: Vec<&Seq> = self.active.iter().collect();
