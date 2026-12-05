@@ -317,9 +317,12 @@ fn select_with(
                 let share = tree.share(t);
                 e.out.values[val.0 as usize].share = share;
                 if let Home::Weight(w) = *home {
-                    let path = tessera_graph::PathSeg::dotted(&tree.g.weights[w as usize].path);
-                    e.out.values[val.0 as usize].bytes =
-                        device.pins.mixed_bytes(&path, share, &n.shape);
+                    let weight = &tree.g.weights[w as usize].path;
+                    // A widened slot keeps the size of its own form.
+                    let stored = device.pins.form(weight).name() == n.form.name();
+                    let path = tessera_graph::PathSeg::dotted(weight);
+                    let mixed = device.pins.mixed_bytes(&path, share, &n.shape);
+                    e.out.values[val.0 as usize].bytes = mixed.filter(|_| stored);
                 }
                 val
             }
