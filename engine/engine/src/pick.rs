@@ -1,6 +1,7 @@
 //! Banned greedy picks on graphs without a mask port.
 
 use crate::{Allowed, Engine, Error, Head, Row};
+use std::ops::Range;
 use tessera_graph::{DimExpr, Graph, Op, Role, Select, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Slot, Wants};
@@ -69,7 +70,7 @@ impl Engine {
             let at = k * vocab + id as usize;
             keep[k] = match &floats {
                 Some(all) => all[at].is_normal(),
-                None => self.logit_at(slot, at)?.is_normal(),
+                None => self.read_span(slot, at..at + 1)?[0].is_normal(),
             };
             if !keep[k] && floats.is_none() {
                 floats = Some(self.read_floats(slot, picks.len() * vocab)?);
@@ -128,13 +129,14 @@ impl Engine {
             .position(|o| o.role == role)
     }
 
-    /// Element `at` of a slot whose elements decode alone.
-    fn logit_at(&self, slot: Slot, at: usize) -> Result<f32, Error> {
-        let mut bytes = [0; 4];
-        let bytes = &mut bytes[..slot.form.bytes(1)];
-        self.runner
-            .held()
-            .download(slot, slot.form.offset(at), bytes)?;
-        Ok(slot.form.unpack(bytes, 0))
+    /// Elements `at` of `slot`, alone if they decode alone.
+    pub(crate) fn read_span(&mut self, slot: Slot, at: Range<usize>) -> Result<Vec<f32>, Error> {
+        if ![F32_FORM.name(), BF16_FORM.name()].contains(&slot.form.name()) {
+            return Ok(self.read_floats(slot, at.end)?.split_off(at.start));
+        }
+        let mut bytes = vec![0; slot.form.bytes(at.len())];
+        let held = self.runner.held();
+        held.download(slot, slot.form.offset(at.start), &mut bytes)?;
+        Ok(slot.form.unpack_all(&bytes))
     }
 }

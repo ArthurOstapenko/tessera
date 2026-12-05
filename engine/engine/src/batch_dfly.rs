@@ -316,7 +316,7 @@ impl<'a> BatchDfly<'a> {
 
     fn verify_and_draft(&mut self) -> Result<(), Error> {
         let s_count = self.active.len();
-        let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| &s.seq);
+        let (rows, spans, host) = verify_rows(&self.active, self.core.max_ctx, |s| &s.seq);
         self.ensure_pages(&rows)?;
         if self.drafter.lanes().is_some() {
             let block = self.drafter.draft_k() + 1;
@@ -327,7 +327,7 @@ impl<'a> BatchDfly<'a> {
             }
         }
         let t0 = Instant::now();
-        let (mut out, raw_taps) = self.core.target.step_verify_local(&rows, sampling)?;
+        let (mut out, raw_taps) = self.core.target.step_verify_rows(&rows, &host)?;
         let ranked = self.core.target.rank().is_some();
         let draft_k = self.drafter.draft_k();
         let mut jobs: Vec<DflyJob> = Vec::with_capacity(s_count);

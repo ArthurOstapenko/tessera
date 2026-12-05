@@ -927,3 +927,39 @@ fn mtp_keeps_delivered_tail() {
         assert_eq!(kept, p.len() + got.len() - 1);
     }
 }
+
+/// Mixed verify keeps host logits and the device top 1.
+#[test]
+fn verify_rows_mixed() {
+    use tessera_engine_hooks::{Hooks, Row, VerifyOut};
+    let mut t_cfg = mla_cfg(true, 16);
+    t_cfg.stack.max_seqs = 3;
+    let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
+    let t_weights = weights(&t_graph, &mut Noise(83));
+    let mut rows = Vec::new();
+    for (slot, n) in [(0u32, 4u32), (1, 3), (2, 2)] {
+        rows.extend((0..n).map(|p| Row {
+            slot,
+            token: p + 3 + slot,
+            position: p,
+        }));
+    }
+    // Host blocks apart, with greedy rows between.
+    let host = [false, true, false, false, true, true, true, false, false];
+    for settings in runs() {
+        let mut target = open_target(&t_graph, &t_weights, 24, &settings);
+        let (VerifyOut::Logits(all, vocab), _) = target.step_verify_local(&rows, true).unwrap()
+        else {
+            panic!("host logits")
+        };
+        let (VerifyOut::Mixed(ids, part, _, lo), _) =
+            target.step_verify_rows(&rows, &host).unwrap()
+        else {
+            panic!("mixed rows")
+        };
+        assert_eq!((lo, &part[..]), (1, &all[vocab..7 * vocab]));
+        let top = |r: &[f32]| (0..r.len()).fold(0, |b, i| if r[i] > r[b] { i } else { b });
+        let want: Vec<u32> = all.chunks(vocab).map(|r| top(r) as u32).collect();
+        assert_eq!(ids, want);
+    }
+}

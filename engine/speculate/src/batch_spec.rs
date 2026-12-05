@@ -12,7 +12,7 @@ use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Reason, Request, Row, SlotSnaps, TapsBuf, TapsIn,
-    TokenLogprob, VerifyOut, VisualPrompt, split_len,
+    TokenLogprob, VerifyOut, VerifyRows, VisualPrompt, split_len,
 };
 use tessera_lower::Wants;
 
@@ -254,23 +254,23 @@ impl<'a> BatchCore<'a> {
     }
 }
 
-/// Builds verify rows, spans, and sampling flag.
+/// Builds verify rows, spans, and host sampling of each row.
 pub fn verify_rows<T>(
     active: &[T],
     max_ctx: usize,
     seq_of: impl Fn(&T) -> &ActiveSeq,
-) -> (Vec<Row>, Vec<(usize, usize)>, bool) {
+) -> (Vec<Row>, Vec<(usize, usize)>, Vec<bool>) {
     let mut rows = Vec::new();
     let mut spans = Vec::with_capacity(active.len());
-    let mut sampling = false;
+    let mut host = Vec::new();
     for item in active {
         let seq = seq_of(item);
         let k = seq.drafts.len().min(seq.room(max_ctx));
         spans.push((rows.len(), k));
         seq.verify(&mut rows, k);
-        sampling |= !seq.request.fast_greedy();
+        host.resize(rows.len(), !seq.request.fast_greedy());
     }
-    (rows, spans, sampling)
+    (rows, spans, host)
 }
 
 pub(crate) use tessera_engine_hooks::prefill_len;
@@ -319,22 +319,19 @@ impl ActiveSeq {
         max_ctx: usize,
         hash: &mut u32,
     ) -> (usize, Vec<u32>, Option<Reason>, usize) {
-        let (accepted, bonus, lps) = match out {
-            VerifyOut::Ids(ids) => {
-                let (a, b) = accept(&self.drafts[..k], Target::Ids(&ids[off..off + 1 + k]));
+        let (accepted, bonus, lps) = match out.rows(off, !self.request.fast_greedy()) {
+            VerifyRows::Ids(ids) => {
+                let (a, b) = accept(&self.drafts[..k], Target::Ids(&ids[..1 + k]));
                 (a, b, Vec::new())
             }
-            VerifyOut::Logits(logits, vocab) => {
-                let (lo, hi) = (off * *vocab, (off + 1 + k) * *vocab);
-                self.sampler.verify_lps(
-                    &self.drafts[..k],
-                    &mut logits[lo..hi],
-                    *vocab,
-                    &[],
-                    0,
-                    self.request.logprobs,
-                )
-            }
+            VerifyRows::Logits(logits, vocab) => self.sampler.verify_lps(
+                &self.drafts[..k],
+                &mut logits[..(1 + k) * vocab],
+                vocab,
+                &[],
+                0,
+                self.request.logprobs,
+            ),
         };
         self.drafts[..k].iter().for_each(|&d| fnv_u32(hash, d));
         fnv_u32(hash, accepted as u32);
@@ -865,10 +862,10 @@ impl BatchMtp<'_> {
     }
 
     fn verify_and_draft(&mut self) -> Result<(), Error> {
-        let (rows, spans, sampling) = loop {
-            let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| s);
+        let (rows, spans, host) = loop {
+            let (rows, spans, host) = verify_rows(&self.active, self.core.max_ctx, |s| s);
             match self.ensure_pages(&rows) {
-                Ok(()) => break (rows, spans, sampling),
+                Ok(()) => break (rows, spans, host),
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
                     continue;
                 }
@@ -878,7 +875,7 @@ impl BatchMtp<'_> {
         let s_count = self.active.len();
         let drafted = spans.iter().any(|&(_, k)| k > 0);
         let peek = self.exact() || (self.core.target.stateful() && drafted);
-        let (mut out, raw_taps) = self.step_verify_batch(&rows, sampling, peek)?;
+        let (mut out, raw_taps) = self.step_verify_batch(&rows, &host, peek)?;
         let dual_info = self.dual.as_ref().map(|p| (p.d_width, p.block));
         let ranked = self.core.target.rank().is_some();
         let mut jobs: Vec<DraftJob> = Vec::with_capacity(s_count);

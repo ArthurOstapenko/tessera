@@ -1,4 +1,4 @@
-use crate::sample::{Sampler, Sampling, Target, Weights, accept, exp_f32};
+use crate::sample::{Sampler, Sampling, Target, Weights, accept, check_top, exp_f32};
 use crate::{Allowed, Request, ThinkLimit, Thought};
 use tessera_engine_comm::{Reader, Writer};
 
@@ -279,16 +279,44 @@ fn think_limit_bounds() {
     }
 }
 
-/// Follower ranks decode the thinking limit.
+/// Follower ranks decode the thinking limit and logprobs.
 #[test]
 fn think_limit_crosses_ranks() {
-    for think in [Some(LIMIT), None] {
+    for (think, logprobs) in [(Some(LIMIT), Some(0)), (None, None), (None, Some(5))] {
         let mut w = Writer(Vec::new());
         let request = Request {
             think,
+            logprobs,
             ..Request::default()
         };
         request.encode(&mut w);
-        assert_eq!(Request::decode(&mut Reader(&w.0)).unwrap().think, think);
+        let got = Request::decode(&mut Reader(&w.0)).map(|r| (r.think, r.logprobs));
+        assert_eq!(got, Some((think, logprobs)));
     }
+}
+
+/// Device picks off a normal logit take the host argmax.
+#[test]
+fn device_top_falls_back() {
+    let (inf, nan) = (f32::INFINITY, f32::NAN);
+    let logits = [1.0, inf, 2.0, 3.0, 4.0, 1.5, nan, -inf, nan];
+    let mut ids = [1, 1, 3];
+    check_top(&mut ids, |_| true, 3, |r| Ok::<_, ()>(logits[r].to_vec())).unwrap();
+    assert_eq!(ids, [2, 1, 0]);
+}
+
+#[test]
+fn wide_scan_matches_plain() {
+    let mut logits: Vec<f32> = (0..1037).map(|i| (i * 7919 % 613) as f32 / 40.0).collect();
+    (logits[5], logits[300], logits[1036]) = (f32::NAN, f32::INFINITY, 15.4);
+    let cfg = Sampling {
+        temperature: 0.7,
+        top_p: 0.95,
+        top_k: 40,
+        seed: Some(1),
+        ..Default::default()
+    };
+    let (s, all) = (Sampler::new(cfg), Allowed::Except(Vec::new()));
+    let wide = s.weights(&mut logits.clone(), None, &[]);
+    assert_eq!(wide, s.weights(&mut logits, Some(&all), &[]));
 }

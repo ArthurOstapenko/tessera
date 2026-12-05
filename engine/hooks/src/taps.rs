@@ -59,8 +59,29 @@ impl TapsBuf {
     }
 }
 
-/// Batched verify outputs: device ids or host logits.
+/// Batched verify outputs: device ids, host logits, or both.
 pub enum VerifyOut {
     Ids(Vec<u32>),
     Logits(Vec<f32>, usize),
+    /// All ids, and logits of the rows from `.3` on.
+    Mixed(Vec<u32>, Vec<f32>, usize, usize),
+}
+
+/// One request's verify rows: device ids, or logits and width.
+pub enum VerifyRows<'a> {
+    Ids(&'a [u32]),
+    Logits(&'a mut [f32], usize),
+}
+
+impl VerifyOut {
+    /// The rows from `off`. Host rows take read logits.
+    pub fn rows(&mut self, off: usize, host: bool) -> VerifyRows<'_> {
+        match self {
+            Self::Logits(logits, vocab) => VerifyRows::Logits(&mut logits[off * *vocab..], *vocab),
+            Self::Mixed(_, logits, vocab, lo) if host => {
+                VerifyRows::Logits(&mut logits[(off - *lo) * *vocab..], *vocab)
+            }
+            Self::Ids(ids) | Self::Mixed(ids, ..) => VerifyRows::Ids(&ids[off..]),
+        }
+    }
 }

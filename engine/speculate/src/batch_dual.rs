@@ -473,14 +473,14 @@ impl<'a> BatchMtp<'a> {
     pub(crate) fn step_verify_batch(
         &mut self,
         rows: &[Row],
-        sampling: bool,
+        host: &[bool],
         peek: bool,
     ) -> Result<(VerifyOut, TapsBuf), Error> {
         if peek || !self.core.target.stateful() {
-            return self.core.target.step_verify_local(rows, sampling);
+            return self.core.target.step_verify_rows(rows, host);
         }
         let all: Vec<u32> = (0..rows.len() as u32).collect();
-        if !sampling {
+        if !host.contains(&true) {
             let (ids, taps) =
                 self.core
                     .target

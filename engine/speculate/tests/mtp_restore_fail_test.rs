@@ -179,12 +179,12 @@ impl Hooks for FaultHooks<'_> {
     fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error> {
         Hooks::step_taps_only(self.inner, rows)
     }
-    fn step_verify_local(
+    fn step_verify_rows(
         &mut self,
         rows: &[Row],
-        sampling: bool,
+        host: &[bool],
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        Hooks::step_verify_local(self.inner, rows, sampling)
+        Hooks::step_verify_rows(self.inner, rows, host)
     }
     fn prefill_pick(
         &mut self,

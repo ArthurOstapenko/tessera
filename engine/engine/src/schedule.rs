@@ -926,7 +926,7 @@ impl<'a> Batch<'a> {
             (true, false, None) if !need_lp && self.engine.can_sample_rows() => {
                 let mut params = Vec::with_capacity(owners.len());
                 for &(at, _) in &owners {
-                    params.push(crate::target::sample_row(&mut self.active[at].sampler));
+                    params.push(self.active[at].sampler.device_row());
                 }
                 Picked::Ids(self.engine.last_sampled(&rows, &params)?)
             }
