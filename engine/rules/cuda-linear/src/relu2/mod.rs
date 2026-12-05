@@ -56,6 +56,7 @@ tessera_lower::knob_table! {
     down_swizzle = 0, knob 0..=64;
     pre_cs = 0, knob 0..=1;
     skip_zero, knob 0..=1, unset;
+    dn_split_half, knob 0..=1, unset;
     prep_min_blocks, knob 1..=8, unset;
     up8_k2_min_blocks, knob 1..=4, unset;
     up_min_blocks, knob 1..=2, unset;
@@ -554,7 +555,8 @@ fn pf_up_load(k: &Relu2PfUp, _: usize) -> Option<Load> {
 }
 
 fn pf_dn_entry(k: &Relu2PfDown) -> (&'static str, usize) {
-    let (names, smems) = match (k.d.bm == 128, k.dual_ob) {
+    let full = k.d.bm == 128 && (k.flags & R2_DN_SPLIT_HALF) == 0;
+    let (names, smems) = match (full, k.dual_ob) {
         (true, false) => (DN16_NAMES, PF16_DN_SMEM),
         (_, true) => (DN2_NAMES, PF_DN_SMEM),
         _ => (DN1_NAMES, PF_DN_SMEM),
@@ -563,7 +565,8 @@ fn pf_dn_entry(k: &Relu2PfDown) -> (&'static str, usize) {
 }
 
 fn pf_dn_source(k: &Relu2PfDown) -> Source {
-    let kind = match (k.d.bm == 128, k.dual_ob) {
+    let full = k.d.bm == 128 && (k.flags & R2_DN_SPLIT_HALF) == 0;
+    let kind = match (full, k.dual_ob) {
         (true, false) => 6,
         (_, true) => 4,
         _ => 3,
@@ -793,8 +796,9 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         | flag(m.down.x_bf16, R2_INNER_BF16);
     let dual_ob = tune.dual_ob().map_or(bm == 64, |v| v != 0);
     let skip_zero = sharded_rgm_consumer(tree, at, &m) && tune.skip_zero().is_none_or(|v| v != 0);
+    let split_half = bm == 128 && (dual_ob || tune.dn_split_half().is_some_and(|v| v != 0));
     let mut down_flags = flag(m.down.y_bf16, R2_OUT_BF16)
-        | flag(bm == 128 && dual_ob, R2_DN_SPLIT_HALF)
+        | flag(split_half, R2_DN_SPLIT_HALF)
         | flag(skip_zero, R2_SKIP_ZERO);
     let mut down_reads = vec![
         Read::Draft(2),

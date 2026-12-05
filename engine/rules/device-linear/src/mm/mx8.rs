@@ -662,11 +662,12 @@ pub(super) fn mxfp8_small_load(
 
 fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site(tree, mat)?;
-    let mx_tune = Mxfp8Tune::of(&tree.knobs);
+    let target = super::mm_target(tree, site.m);
+    let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
     let tall_rows = mx_tune.tall_rows().min(32);
     if site.form.name() != "mxfp8"
         || site.m > 64
-        || fit_splits(Mxfp8SkTune::of(&tree.knobs).splits(), site.k / 256).is_some()
+        || fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), site.k / 256).is_some()
     {
         return None;
     }
@@ -707,10 +708,7 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
         }
         (kind, ks)
     };
-    site.kind = kind;
-    site.ks = ks;
-    site.min_blocks = kind.min_blocks(&tree.knobs);
-    site.reduce_min_blocks = kind.reduce_min_blocks(&tree.knobs);
+    site.rebind(tree, kind, ks);
     Some(site)
 }
 

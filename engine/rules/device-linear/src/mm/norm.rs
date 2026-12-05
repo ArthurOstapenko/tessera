@@ -1,13 +1,18 @@
 //! Fused CUDA RMS norm and add emitting OCP mxfp8.
 
-use super::mx8_source_with;
+use super::{mm_target, mx8_source_with};
 use crate::{Backend, cuda_rule, needs};
 use tessera_graph::{Order, Stage};
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, sites,
+    Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, load_key, sites,
 };
+
+tessera_lower::knob_table! {
+    kernel "fast_norm_mxfp8" as NormMx8Tune;
+    min_blocks, knob 1..=6, unset;
+}
 
 const ADD2: u32 = 1;
 const ADD3: u32 = 2;
@@ -30,6 +35,7 @@ const RELOAD_SUM: u32 = 16;
     launches = norm_mx8_launches,
     shape = Shape::grid((self.rows, 1), 256),
     load = norm_mx8_load,
+    load_key = load_key((self.rows, self.width, self.eps.to_bits(), self.flags, self.bf16_mask, self.min_blocks)),
     unproven,
 )]
 struct NormMxfp8 {
@@ -38,6 +44,7 @@ struct NormMxfp8 {
     eps: f32,
     flags: u32,
     bf16_mask: u8,
+    min_blocks: Option<u32>,
 }
 
 impl NormMxfp8 {
@@ -59,12 +66,15 @@ fn norm_mx8_needs() -> Needs {
 
 fn norm_mx8_source(k: &NormMxfp8) -> Source {
     const NAMES: [&str; 5] = ["A_BF16", "B_BF16", "C_BF16", "W_BF16", "S_BF16"];
-    let defs: Vec<(&str, usize)> = NAMES
+    let mut defs: Vec<(&str, usize)> = NAMES
         .iter()
         .enumerate()
         .filter(|(i, _)| k.is_bf16(*i as u8))
         .map(|(_, &name)| (name, 1))
         .collect();
+    if let Some(blk) = k.min_blocks {
+        defs.push(("MM_NORM_BLK", blk as usize));
+    }
     mx8_source_with("tessera_norm_mxfp8", defs)
 }
 
@@ -180,6 +190,9 @@ fn propose_norm_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let rows = site.len / site.width;
+    let min_blocks = NormMx8Tune::at(&tree.knobs, mm_target(tree, rows))
+        .min_blocks()
+        .map(|v| v as u32);
     let w = site.operand.map(|(o, _)| o);
     let w_bit = w.map_or(0, |o| bit_bf16(tree, o, 3));
     let w_flag = if weighted { WEIGHTED } else { 0 };
@@ -209,6 +222,7 @@ fn propose_norm_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             eps,
             flags,
             bf16_mask: mask,
+            min_blocks,
         };
         let mut draft = Draft::new(kernel, reads, site.len).choice(choice);
         if let Some(sum) = save {

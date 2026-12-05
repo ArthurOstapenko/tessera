@@ -1,6 +1,7 @@
 use super::MmKind;
 use tessera_linear::io::pick_divisor;
 use tessera_lower::Knobs;
+use tessera_lower::module::Target;
 
 macro_rules! sk_knobs {
     ($kernel:literal as $name:ident $(, $extra:ident)*) => {
@@ -21,9 +22,18 @@ tessera_lower::knob_table! {
     target_groups = 320, knob 1..=2048;
     min_blocks, knob 1..=16, unset;
     ks2_min_blocks, knob 1..=16, unset;
+    bf64_min_blocks, knob 1..=3, unset;
+    bf128_min_blocks, knob 1..=2, unset;
+    bf128x128_min_blocks, knob 1..=2, unset;
 }
 
-sk_knobs!("fast_mm_bf16_sk" as Bf16SkTune);
+tessera_lower::knob_table! {
+    kernel "fast_mm_bf16_sk" as Bf16SkTune;
+    splits, knob 1..=16, unset;
+    min_blocks, knob 1..=16, unset;
+    bf64_min_blocks, knob 1..=3, unset;
+    reduce_min_blocks, knob 1..=16, unset;
+}
 
 tessera_lower::knob_table! {
     kernel "fast_mm_mxfp8" as Mxfp8Tune;
@@ -59,30 +69,34 @@ pub(super) fn fit_splits(want: Option<usize>, chunks: usize) -> Option<usize> {
 }
 
 impl MmKind {
-    pub(super) fn min_blocks(self, knobs: &Knobs) -> Option<u32> {
+    pub(super) fn min_blocks(self, knobs: &Knobs, target: Target) -> Option<u32> {
         use MmKind::*;
         match self {
-            Bf16 => Bf16Tune::of(knobs).min_blocks(),
-            Bf16Split => Bf16Tune::of(knobs).ks2_min_blocks(),
-            Bf16SplitK => Bf16SkTune::of(knobs).min_blocks(),
-            F32Narrow => F32Tune::of(knobs).min_blocks(),
-            Mxfp8 => Mxfp8Tune::of(knobs).min_blocks(),
-            Mxfp8Split => Mxfp8SkTune::of(knobs).min_blocks(),
-            Mxfp8Wide | Mxfp8Mid => Mxfp8Tune::of(knobs).wide_min_blocks(),
-            Mxfp8WideSplit | Mxfp8MidSplit => Mxfp8SkTune::of(knobs).wide_min_blocks(),
-            Mxfp8Tall | Mxfp8TallDbuf => Mxfp8Tune::of(knobs).tall_min_blocks(),
-            Mxfp8TallSplit | Mxfp8TallDbufSplit => Mxfp8SkTune::of(knobs).tall_min_blocks(),
+            Bf16 => Bf16Tune::at(knobs, target).min_blocks(),
+            Bf16Split => Bf16Tune::at(knobs, target).ks2_min_blocks(),
+            Bf16SplitK => Bf16SkTune::at(knobs, target).min_blocks(),
+            Bf16Tall => Bf16Tune::at(knobs, target).bf64_min_blocks(),
+            Bf16TallSplit => Bf16SkTune::at(knobs, target).bf64_min_blocks(),
+            Bf16Wide => Bf16Tune::at(knobs, target).bf128_min_blocks(),
+            Bf16Big => Bf16Tune::at(knobs, target).bf128x128_min_blocks(),
+            F32Narrow => F32Tune::at(knobs, target).min_blocks(),
+            Mxfp8 => Mxfp8Tune::at(knobs, target).min_blocks(),
+            Mxfp8Split => Mxfp8SkTune::at(knobs, target).min_blocks(),
+            Mxfp8Wide | Mxfp8Mid => Mxfp8Tune::at(knobs, target).wide_min_blocks(),
+            Mxfp8WideSplit | Mxfp8MidSplit => Mxfp8SkTune::at(knobs, target).wide_min_blocks(),
+            Mxfp8Tall | Mxfp8TallDbuf => Mxfp8Tune::at(knobs, target).tall_min_blocks(),
+            Mxfp8TallSplit | Mxfp8TallDbufSplit => Mxfp8SkTune::at(knobs, target).tall_min_blocks(),
             _ => None,
         }
         .map(|v| v as u32)
     }
 
-    pub(super) fn reduce_min_blocks(self, knobs: &Knobs) -> Option<u32> {
+    pub(super) fn reduce_min_blocks(self, knobs: &Knobs, target: Target) -> Option<u32> {
         use MmKind::*;
         match self {
-            Bf16SplitK | Bf16TallSplit => Bf16SkTune::of(knobs).reduce_min_blocks(),
+            Bf16SplitK | Bf16TallSplit => Bf16SkTune::at(knobs, target).reduce_min_blocks(),
             Mxfp8Split | Mxfp8WideSplit | Mxfp8MidSplit | Mxfp8TallSplit | Mxfp8TallDbufSplit => {
-                Mxfp8SkTune::of(knobs).reduce_min_blocks()
+                Mxfp8SkTune::at(knobs, target).reduce_min_blocks()
             }
             _ => None,
         }

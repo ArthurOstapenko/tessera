@@ -522,6 +522,16 @@ fn knob_overrides_apply() {
     assert!(!has_def(&pf16, d, "#define R2_PF_DN_SWIZZLE 8"));
     let dn2 = lk(&[("bm", 128), ("dual_ob", 1)]);
     assert_eq!(step_entry(&dn2, d), "r2_pf_dn2_k2_mul1");
+    let sh = lk(&[("bm", 128), ("dual_ob", 0), ("dn_split_half", 1)]);
+    assert_eq!(step_entry(&sh, d), "r2_pf_dn1_k2_mul1");
+    assert_eq!(find_step(&sh, d).kernel.needs().group_bytes, 17_472);
+    assert_ne!(lkey(&pf16, d), lkey(&sh, d));
+    for (base, bm, dob, shv) in [(&pf16, 128, 0, 0), (&dn2, 128, 1, 0), (&pf, 64, 0, 1)] {
+        let got = lk(&[("bm", bm), ("dual_ob", dob), ("dn_split_half", shv)]);
+        assert_eq!(lkey(base, d), lkey(&got, d));
+    }
+    let bad = "picked_trellis_relu2_prefill:dn_split_half=2";
+    assert!(Knobs::default().parse(bad).is_err());
     let sz = lk(&[("bm", 128), ("dual_ob", 1), ("skip_zero", 1)]);
     assert!(lkey(&pf16, d) != lkey(&dn2, d) && lkey(&dn2, d) == lkey(&sz, d));
     let sw = lk(&[("bm", 128), ("down_swizzle", 8)]);
@@ -893,14 +903,12 @@ fn cuda_pf_knobs() {
     let ids = make_ids(96, 2, 6, &mut rng);
     let ref_y = eval_ref(&base, &w, cfg, &[xr, ids.clone()]);
     let g_ins = vec![xg, ids];
+    let sw8 = &[("bm", 128), ("down_swizzle", 8), ("pre_cs", 1)][..];
     let knob_sets: &[(&str, &[(&str, u64)])] = &[
         ("bm64-dn1", &[("bm", 64), ("dual_ob", 0)]),
         ("bm128-dn2", &[("bm", 128), ("dual_ob", 1)]),
         ("bm128-dn1", &[("bm", 128), ("dual_ob", 0)]),
-        (
-            "bm128-sw8-cs1",
-            &[("bm", 128), ("down_swizzle", 8), ("pre_cs", 1)],
-        ),
+        ("bm128-sw8-cs1", sw8),
     ];
     for &(lbl, pairs) in knob_sets {
         let mut dev = r2_dev(&gpu, "trellis_k2_mul1", "trellis_k2_mul1", true);
@@ -908,8 +916,8 @@ fn cuda_pf_knobs() {
         let plan = lower(&g, 0, &[(Rows, 96)], &dev).unwrap();
         assert_pf_selected(&plan, lbl);
         let got = eval_plan(plan, &set, &w, &g_ins);
-        assert!(got.iter().all(|v| v.is_finite()), "{lbl}: non-finite");
-        assert!(cosine_f32(&got, &ref_y) >= 0.995, "{lbl}");
+        let ok = got.iter().all(|v| v.is_finite()) && cosine_f32(&got, &ref_y) >= 0.995;
+        assert!(ok, "{lbl}");
     }
 }
 
@@ -937,17 +945,13 @@ fn cuda_pf_range() {
             let plan = lower(&g, 0, &[(Rows, 48)], &dev).unwrap();
             assert_pf_selected(&plan, lbl);
             let got = eval_plan(plan, &set, &w, &[xg, ids.clone()]);
-            assert!(
-                got.iter().all(|v| v.is_finite()) && got.iter().any(|&v| v != 0.0),
-                "{lbl} {bf16} {bm}"
-            );
+            let finite = got.iter().all(|v| v.is_finite()) && got.iter().any(|&v| v != 0.0);
+            assert!(finite, "{lbl} {bf16} {bm}");
             let rmax = ref_y.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
             let gmax = got.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
             let ratio = gmax / rmax.max(1e-38);
-            assert!(
-                (0.7..=1.35).contains(&ratio) && cosine_f32(&got, &ref_y) >= 0.99,
-                "{lbl} {bf16} {bm}: ratio {ratio}"
-            );
+            let ok = (0.7..=1.35).contains(&ratio) && cosine_f32(&got, &ref_y) >= 0.99;
+            assert!(ok, "{lbl} {bf16} {bm}: ratio {ratio}");
         }
     }
 }
@@ -957,16 +961,14 @@ fn cuda_pf_nt16_tails() {
     let Some((set, gpu)) = cuda_mx8_runner() else {
         return;
     };
-    let (mut rng, cfg) = (
-        Noise(0x16A1_7A11),
-        R2Cfg::new(4, 2, 256, 256, true, true, false),
-    );
+    let mut rng = Noise(0x16A1_7A11);
+    let cfg = R2Cfg::new(4, 2, 256, 256, true, true, false);
     let base = ergo_moe_graph(cfg);
     let g = with_bf16_x(base.clone());
     let w = R2Weights::make(cfg, "trellis_k2_mul1", "trellis_k2_mul1", &mut rng);
     let mut dev = r2_dev(&gpu, "trellis_k2_mul1", "trellis_k2_mul1", true);
-    dev.knobs = pf_knobs(&[("bm", 128), ("dual_ob", 0)]);
-    // Test NT=16 tails: active_ti = 1, 5, 9, 13.
+    let (up, dn) = ("picked_trellis_r2_pf_up", "picked_trellis_r2_pf_down");
+    // Test NT=16 tails and dn_split_half second-half addressing.
     for nr in [5usize, 8, 37, 40, 69, 72, 101, 104] {
         let rows = 128usize;
         let x_vals: Vec<f32> = (0..rows * 256).map(|_| rng.draw() * 0.5).collect();
@@ -975,20 +977,19 @@ fn cuda_pf_nt16_tails() {
             .flat_map(|r| [u32::from(r >= nr), 2 + (r as u32 & 1)])
             .collect();
         let ids = Tensor::u32(vec![rows, 2], ids_v);
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        assert_pf_selected(&plan, &format!("nt16-tail-{nr}"));
-        assert_eq!(
-            (
-                step_entry(&plan, "picked_trellis_r2_pf_up"),
-                step_entry(&plan, "picked_trellis_r2_pf_down")
-            ),
-            ("r2_pf16_up_k2_mul1", "r2_pf16_dn1_k2_mul1"),
-        );
         let ref_y = eval_ref(&base, &w, cfg, &[xr, ids.clone()]);
-        let got = eval_plan(plan, &set, &w, &[xg, ids]);
-        assert!(
-            got.iter().all(|v| v.is_finite()) && cosine_f32(&got, &ref_y) >= 0.995,
-            "nr={nr}"
-        );
+        for (sh, dn_e) in [(0u64, "r2_pf16_dn1_k2_mul1"), (1, "r2_pf_dn1_k2_mul1")] {
+            if sh == 1 && nr <= 64 {
+                continue;
+            }
+            dev.knobs = pf_knobs(&[("bm", 128), ("dual_ob", 0), ("dn_split_half", sh)]);
+            let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+            assert_pf_selected(&plan, &format!("nt16-tail-{nr}-sh{sh}"));
+            assert_eq!(step_entry(&plan, up), "r2_pf16_up_k2_mul1");
+            assert_eq!(step_entry(&plan, dn), dn_e);
+            let got = eval_plan(plan, &set, &w, &[xg.clone(), ids.clone()]);
+            let ok = got.iter().all(|v| v.is_finite()) && cosine_f32(&got, &ref_y) >= 0.995;
+            assert!(ok, "nr={nr} sh={sh}");
+        }
     }
 }

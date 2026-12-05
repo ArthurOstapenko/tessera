@@ -18,13 +18,14 @@ use tune::{Bf16SkTune, Bf16Tune, Int4SkTune, Mxfp8SkTune, Mxfp8Tune, fit_splits}
 #[cfg(test)]
 pub(crate) use multi::propose_mm_multi_mx8;
 pub(crate) use mx8::propose_mm_mx8;
-#[cfg(test)]
-pub(crate) use mx8::propose_r64_mx8;
 use mx8::{MxIo, Mxfp8Reduce};
+#[cfg(test)]
+pub(crate) use mx8::{propose_mm_mxfp8_wide, propose_r64_mx8};
 use reduce::FastMmReduce;
 pub use reduce::mm_draft;
-use tessera_graph::Order;
+use tessera_graph::{DimName, Order};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
 
 const LINEAR: &str = include_str!("linear.cu");
@@ -139,7 +140,8 @@ impl MmKind {
         rms_eps: Option<f32>,
     ) -> tessera_lower::Source {
         if self.in_bf16_mm() {
-            let mut defs = io_defs(None, xb, yb, ob);
+            let blk_def = mm_blk_def(self).and_then(|d| blk.map(|v| (d, v as usize)));
+            let mut defs = io_defs(blk_def, xb, yb, ob);
             let entry = if epilogue::code(mode) == EPI_ROW_SCALE_ADD {
                 defs.push(("MM_ROW_SCALE_ADD", 1));
                 match self {
@@ -289,6 +291,10 @@ fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
         Bf16 => "MM_BF16_BLK",
         Bf16Split => "MM_BF16_KS2_BLK",
         Bf16SplitK => "MM_BF16_SK_BLK",
+        Bf16Tall => "MM_BF64_BLK",
+        Bf16TallSplit => "MM_BF64_SK_BLK",
+        Bf16Wide => "MM_BF128_BLK",
+        Bf16Big => "MM_BF128X128_BLK",
         Mxfp8 => "MM_MX_R8_BLK",
         Mxfp8Split => "MM_MX_R8_SK_BLK",
         Mxfp8Wide => "MM_MX_R16_BLK",
@@ -490,6 +496,13 @@ impl MmDims for MmSite {
 }
 
 impl MmSite {
+    pub(super) fn rebind(&mut self, tree: &Tree, kind: MmKind, ks: usize) {
+        let target = mm_target(tree, self.m);
+        (self.kind, self.ks) = (kind, ks);
+        self.min_blocks = kind.min_blocks(&tree.knobs, target);
+        self.reduce_min_blocks = kind.reduce_min_blocks(&tree.knobs, target);
+    }
+
     pub(super) fn reduce_draft(&self, prev: usize, epi: Epi) -> Draft {
         let reads = [Read::Draft(prev)]
             .into_iter()
@@ -560,6 +573,13 @@ impl MmSite {
     }
 }
 
+pub(super) fn mm_target<'a>(tree: &'a Tree<'_>, rows: usize) -> Target<'a> {
+    Target {
+        rows: tree.size(DimName::Rows).unwrap_or(rows as u64),
+        chip: &tree.chip,
+    }
+}
+
 /// Validates a multi-row 2D matmul site or explains its rejection.
 fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, String>> {
     let MatmulBase {
@@ -576,7 +596,8 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         Err(e) => return Some(Err(e)),
     };
     let mut rms_eps = None;
-    let bf16_tune = Bf16Tune::of(&tree.knobs);
+    let target = mm_target(tree, m);
+    let bf16_tune = Bf16Tune::at(&tree.knobs, target);
     let split_groups = bf16_tune.split_groups();
     let (kind, ks) = match form.name() {
         "bf16"
@@ -586,7 +607,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 && (!n.is_multiple_of(32) || (n / 32) * m.div_ceil(16) < split_groups) =>
         {
             let chunks = k / if n.is_multiple_of(16) { 128 } else { 256 };
-            let ks = fit_splits(Bf16SkTune::of(&tree.knobs).splits(), chunks)
+            let ks = fit_splits(Bf16SkTune::at(&tree.knobs, target).splits(), chunks)
                 .unwrap_or_else(|| bf16_ks(m, n, k, bf16_tune.target_groups()));
             (
                 if ks > 1 {
@@ -607,7 +628,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         }
         "bf16" if k.is_multiple_of(16) => {
             let steps = k.div_ceil(32);
-            let ks = fit_splits(Bf16SkTune::of(&tree.knobs).splits(), steps)
+            let ks = fit_splits(Bf16SkTune::at(&tree.knobs, target).splits(), steps)
                 .unwrap_or_else(|| r64_ks(m, n, steps));
             let big = x_bf16
                 && n.is_multiple_of(16)
@@ -623,8 +644,8 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         }
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 16 for bf16"))),
         "mxfp8" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
-            let set = fit_splits(Mxfp8SkTune::of(&tree.knobs).splits(), k / 256);
-            let mx_tune = Mxfp8Tune::of(&tree.knobs);
+            let set = fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), k / 256);
+            let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
             if m <= mx_tune.tall_rows() {
                 let tier = if m <= mx_tune.wide_rows() {
                     0u8
@@ -663,7 +684,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 256 for mxfp8"))),
         "int4_g32" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let chunks = k / 256;
-            let set = fit_splits(Int4SkTune::of(&tree.knobs).splits(), chunks);
+            let set = fit_splits(Int4SkTune::at(&tree.knobs, target).splits(), chunks);
             if m <= 16 {
                 let nb = n / 16;
                 let ks = set.unwrap_or_else(|| {
@@ -720,8 +741,8 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             )));
         }
     };
-    let min_blocks = kind.min_blocks(&tree.knobs);
-    let reduce_min_blocks = kind.reduce_min_blocks(&tree.knobs);
+    let min_blocks = kind.min_blocks(&tree.knobs, target);
+    let reduce_min_blocks = kind.reduce_min_blocks(&tree.knobs, target);
     Some(Ok(MmSite {
         x,
         w,
@@ -764,10 +785,12 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !site.kind.is_split() && !site.kind.takes_bias2() && has_bias2(epi.mode) {
         (site.form.name() == "bf16").then_some(())?;
         let steps = site.k.div_ceil(32);
-        let ks = fit_splits(Bf16SkTune::of(&tree.knobs).splits(), steps)
-            .unwrap_or_else(|| r64_ks(site.m, site.n, steps));
-        (site.ks, site.min_blocks) = (ks, None);
-        site.kind = if ks > 1 { Bf16TallSplit } else { Bf16Tall };
+        let ks = fit_splits(
+            Bf16SkTune::at(&tree.knobs, mm_target(tree, site.m)).splits(),
+            steps,
+        )
+        .unwrap_or_else(|| r64_ks(site.m, site.n, steps));
+        site.rebind(tree, if ks > 1 { Bf16TallSplit } else { Bf16Tall }, ks);
     }
     Some(site.draft(epi))
 }
@@ -783,7 +806,7 @@ fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
     {
         return None;
     }
-    (site.kind, site.ks, site.min_blocks) = (MmKind::Bf16Wide, 1, None);
+    site.rebind(tree, MmKind::Bf16Wide, 1);
     Some(site)
 }
 
@@ -792,12 +815,13 @@ pub(crate) fn propose_mm_bf128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(site.draft(epi))
 }
 
-fn propose_mm_r64_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+pub(crate) fn propose_mm_r64_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (mut site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, mm_site)?;
-    site.kind = site.kind.fallback_r64()?;
-    if has_bias2(epi.mode) && (!site.kind.takes_bias2() || site.form.name() != "bf16") {
+    let kind = site.kind.fallback_r64()?;
+    if has_bias2(epi.mode) && (!kind.takes_bias2() || site.form.name() != "bf16") {
         return None;
     }
+    site.rebind(tree, kind, site.ks);
     Some(site.draft(epi))
 }
 
