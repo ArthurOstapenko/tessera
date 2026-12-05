@@ -268,23 +268,37 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, c
     for (u32 ti = 0u; ti < NT; ti++) acc[ti] = (trellis::v8f){0, 0, 0, 0, 0, 0, 0, 0};
 
     u32* w_buf = sm.k.w_lds[j];
+    constexpr u32 PRE_T = (NT > 4u) ? 4u : NT;
     for (u32 ib = 0u; ib < wk.blk_per; ib++) {
         u32 cur = ib & 1u;
         if (ib + 1u < wk.blk_per) {
             wk.gb += wk.sG;
             trellis::blk_load<K>(wk.gb, tid, wk.aligned, nw);
         }
-#pragma clang loop unroll(disable)
+#pragma clang loop unroll_count(2)
         for (u32 u = 0u; u < 8u; u++) {
+            const _Float16* xp = pre_p + u * 256u;
+            trellis::wmma_frag xh[PRE_T];
+#pragma unroll
+            for (u32 ti = 0u; ti < PRE_T; ti++) {
+                if (full_m || ti < rem_t) {
+                    xh[ti] = *reinterpret_cast<const trellis::wmma_frag*>(xp + u64(ti) * 2048u);
+                }
+            }
             u32 raw = (K == 4u || lane < TW) ? sm.k.wtiles[cur][(u * 8u + j) * TW + lane] : 0u;
             trellis::wmma_frag wf = rocm_decode_wmma<K, BOOK>(raw, wm, lane, w_buf);
-            const _Float16* xp = pre_p + u * 256u;
 #pragma unroll
-            for (u32 ti = 0u; ti < NT; ti++) {
-                if (full_m || ti < rem_t) {
-                    trellis::wmma_frag xh =
-                        *reinterpret_cast<const trellis::wmma_frag*>(xp + u64(ti) * 2048u);
-                    acc[ti] = trellis::wmma_f16(acc[ti], xh, wf);
+            for (u32 ti = 0u; ti < PRE_T; ti++) {
+                if (full_m || ti < rem_t) acc[ti] = trellis::wmma_f16(acc[ti], xh[ti], wf);
+            }
+            if constexpr (NT > PRE_T) {
+#pragma unroll
+                for (u32 ti = PRE_T; ti < NT; ti++) {
+                    if (full_m || ti < rem_t) {
+                        trellis::wmma_frag x2 =
+                            *reinterpret_cast<const trellis::wmma_frag*>(xp + u64(ti) * 2048u);
+                        acc[ti] = trellis::wmma_f16(acc[ti], x2, wf);
+                    }
                 }
             }
         }

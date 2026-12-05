@@ -50,11 +50,12 @@ pub(crate) fn pick_ks(knobs: &Knobs, target: Target<'_>, s: &Coded) -> usize {
     let blocks = s.k / BLOCK;
     let groups = s.rows * (s.n / BLOCK);
     let most = tune.split_max_groups();
-    if blocks <= 1 || groups >= most {
+    if blocks <= 1 || groups >= most || (groups >= 128 && (blocks <= 4 || s.rows >= 32)) {
         return 1;
     }
     let goal = tune.split_goal();
-    let want = goal.div_ceil(groups.max(1)).min(blocks);
+    let cap = if groups >= 64 { blocks / 2 } else { blocks };
+    let want = goal.div_ceil(groups.max(1)).min(cap);
     let mut best = 1;
     for d in 2..=want {
         if blocks.is_multiple_of(d) {
