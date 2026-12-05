@@ -172,7 +172,7 @@ impl<'a> ResponseStream<'a> {
         {
             let rest = std::mem::take(&mut self.buf);
             self.spans.clear();
-            self.tool.finish(spec, &rest, out);
+            self.tool.finish(spec, &self.parser.string_args, &rest, out);
             return;
         }
         if self.buf.is_empty() {
@@ -476,7 +476,12 @@ impl<'a> ResponseStream<'a> {
                 }
                 return Some(false);
             }
-            let calls = parse_tool(spec, &self.buf[start..], end - start);
+            let calls = parse_tool(
+                spec,
+                &self.buf[start..],
+                end - start,
+                &self.parser.string_args,
+            );
             let Some(calls) = calls.filter(|c| !c.is_empty()) else {
                 continue;
             };
@@ -498,7 +503,9 @@ impl<'a> ResponseStream<'a> {
             return true;
         };
         let before = self.buf.len();
-        let outcome = self.tool.step(spec, &mut self.buf, out, eof);
+        let outcome = self
+            .tool
+            .step(spec, &self.parser.string_args, &mut self.buf, out, eof);
         self.shift_spans(before - self.buf.len(), false);
         match outcome {
             StepOutcome::Wait => false,

@@ -194,6 +194,51 @@ fn parses_arg_key_calls() {
 }
 
 #[test]
+fn parses_string_schema_args() {
+    let cfg = format!(
+        r#"{{"response_template": {}}}"#,
+        include_str!("../../formats/glm53.json")
+    );
+    let tools = [json!({
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "parameters": {
+                "properties": {"content": {"type": "string"}, "replicas": {"type": "integer"}}
+            }
+        }
+    })];
+    let parser = ResponseParser::from_config(&cfg)
+        .unwrap()
+        .unwrap()
+        .with_tools(&tools);
+    let raw = "<tool_call>write_file<arg_key>content</arg_key><arg_value>8443</arg_value>               <arg_key>replicas</arg_key><arg_value>3</arg_value></tool_call>";
+    assert_eq!(
+        parser.parse(raw, true, false).tool_calls[0]
+            .function
+            .arguments,
+        json!({"content": "8443", "replicas": 3})
+    );
+    let mut stream = parser.stream(true, false);
+    let mut events = Vec::new();
+    for ch in raw.as_bytes().chunks(3) {
+        stream.push(std::str::from_utf8(ch).unwrap(), &mut events);
+    }
+    stream.finish(&mut events);
+    let joined: String = events
+        .into_iter()
+        .filter_map(|e| match e {
+            super::ResponseEvent::ToolCallArgs(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&joined).unwrap(),
+        json!({"content": "8443", "replicas": 3})
+    );
+}
+
+#[test]
 fn parses_tagged_parameter_calls() {
     let cfg = format!(
         r#"{{"response_template": {}}}"#,

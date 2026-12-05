@@ -443,6 +443,7 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
     if !tools.is_empty() && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(Fail::bad("model does not support tool calling"));
     }
+    let parser = parser.map(|p| p.with_tools(&tools));
     let think = match input.thinking {
         Some(Think::Enabled) => Some(true),
         Some(Think::Disabled) => Some(false),

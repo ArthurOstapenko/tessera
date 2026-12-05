@@ -10,7 +10,7 @@ use super::json::{
     is_json_start, json_escape_inner, json_str, scan_json_header, step_relaxed,
 };
 use super::pattern::TagDelims;
-use super::spec::{BlockSpec, Body, Opener};
+use super::spec::{BlockSpec, Body, Opener, StringArgs};
 
 /// Incremental parser state while inside `Mode::ToolCall`.
 #[derive(Default)]
@@ -24,7 +24,7 @@ pub(super) enum ToolState {
     /// Streams relaxed JSON with custom string delimiters or bare keys.
     RelaxedJson(RelaxedState),
     /// Streams tag-based key/value pairs as a JSON object.
-    Tags(TagPhase),
+    Tags(TagState),
     /// Streams the `arguments` JSON object from a literal-opened wrapper.
     JsonArgs {
         depth: usize,
@@ -34,6 +34,11 @@ pub(super) enum ToolState {
     },
     /// Consumes trailing wrapper bytes up to the block close tag.
     DrainClose,
+}
+
+pub(super) struct TagState {
+    tool: String,
+    phase: TagPhase,
 }
 
 pub(super) enum TagPhase {
@@ -72,26 +77,33 @@ impl ToolState {
     pub(super) fn step(
         &mut self,
         spec: &BlockSpec,
+        string_args: &StringArgs,
         buf: &mut String,
         out: &mut Vec<ResponseEvent>,
         eof: bool,
     ) -> StepOutcome {
         match self {
             Self::Start => self.step_start(spec, buf, out, eof),
-            Self::Buffer => step_buffer(spec, buf, out, eof),
+            Self::Buffer => step_buffer(spec, string_args, buf, out, eof),
             Self::RawJson => step_raw_json(spec, buf, out, eof),
             Self::RelaxedJson(state) => step_relaxed(spec, state, buf, out, eof),
-            Self::Tags(_) => self.step_tags(spec, buf, out, eof),
+            Self::Tags(_) => self.step_tags(spec, string_args, buf, out, eof),
             Self::JsonArgs { .. } => self.step_json_args(spec, buf, out, eof),
             Self::DrainClose => step_drain_close(spec, buf, eof),
         }
     }
 
     /// Flushes a truncated tool call when generation finishes.
-    pub(super) fn finish(&mut self, spec: &BlockSpec, rest: &str, out: &mut Vec<ResponseEvent>) {
+    pub(super) fn finish(
+        &mut self,
+        spec: &BlockSpec,
+        string_args: &StringArgs,
+        rest: &str,
+        out: &mut Vec<ResponseEvent>,
+    ) {
         match self {
             Self::Start | Self::Buffer => {
-                if let Some(calls) = parse_tool(spec, rest, rest.len()) {
+                if let Some(calls) = parse_tool(spec, rest, rest.len(), string_args) {
                     out.extend(calls.into_iter().map(ResponseEvent::ToolCall));
                 } else {
                     out.push(ResponseEvent::Content(rest.to_string()));
@@ -105,8 +117,8 @@ impl ToolState {
                 out.push(ResponseEvent::ToolCallEnd);
             }
             Self::RelaxedJson(state) => finish_relaxed(state, rest, out),
-            Self::Tags(phase) => {
-                finish_tags(phase, spec, rest, out);
+            Self::Tags(tags) => {
+                finish_tags(tags, spec, string_args, rest, out);
                 out.push(ResponseEvent::ToolCallEnd);
             }
             Self::JsonArgs { .. } => {
@@ -211,11 +223,18 @@ impl ToolState {
             return StepOutcome::Continue;
         };
         buf.drain(..cut);
-        out.push(ResponseEvent::ToolCallStart { id, kind, name });
+        out.push(ResponseEvent::ToolCallStart {
+            id,
+            kind,
+            name: name.clone(),
+        });
         match &spec.body {
             Body::Tags { .. } => {
                 out.push(ResponseEvent::ToolCallArgs("{".into()));
-                *self = Self::Tags(TagPhase::SeekKey { first: true });
+                *self = Self::Tags(TagState {
+                    tool: name,
+                    phase: TagPhase::SeekKey { first: true },
+                });
             }
             Body::Json(args) if args.string_delims.is_empty() && !args.unquoted_keys => {
                 let trim = buf.len() - buf.trim_start().len();
@@ -278,6 +297,7 @@ impl ToolState {
     fn step_tags(
         &mut self,
         spec: &BlockSpec,
+        string_args: &StringArgs,
         buf: &mut String,
         out: &mut Vec<ResponseEvent>,
         eof: bool,
@@ -289,7 +309,7 @@ impl ToolState {
         else {
             unreachable!()
         };
-        let Self::Tags(phase) = self else {
+        let Self::Tags(TagState { tool, phase }) = self else {
             unreachable!()
         };
         let safe_end = if eof {
@@ -388,7 +408,7 @@ impl ToolState {
                     }
                     let prefix = if *first { "" } else { "," };
                     let suffix = if hit.done { "}" } else { "" };
-                    let encoded = encode_tag_value(held);
+                    let encoded = encode_value(string_args, tool, key, held);
                     out.push(ResponseEvent::ToolCallArgs(format!(
                         "{prefix}{}:{encoded}{suffix}",
                         json_str(key)
@@ -406,7 +426,9 @@ impl ToolState {
                     held.push_str(&buf[..emit]);
                     buf.drain(..emit);
                 }
-                if !could_be_json_prefix(held) {
+                if !held.is_empty()
+                    && (keep_str(string_args, tool, key) || !could_be_json_prefix(held))
+                {
                     let prefix = if *first { "" } else { "," };
                     let body = json_escape_inner(held);
                     out.push(ResponseEvent::ToolCallArgs(format!(
@@ -523,6 +545,7 @@ impl ToolState {
 
 fn step_buffer(
     spec: &BlockSpec,
+    string_args: &StringArgs,
     buf: &mut String,
     out: &mut Vec<ResponseEvent>,
     eof: bool,
@@ -540,7 +563,7 @@ fn step_buffer(
     }
     let raw_end = at + len;
     let context_end = if is_tags { buf.len() } else { raw_end };
-    match parse_tool(spec, &buf[..context_end], at) {
+    match parse_tool(spec, &buf[..context_end], at, string_args) {
         Some(calls) => out.extend(calls.into_iter().map(ResponseEvent::ToolCall)),
         None => out.push(ResponseEvent::Content(buf[..raw_end].to_string())),
     }
@@ -582,7 +605,25 @@ fn step_drain_close(spec: &BlockSpec, buf: &mut String, eof: bool) -> StepOutcom
     StepOutcome::Wait
 }
 
-fn finish_tags(phase: &mut TagPhase, spec: &BlockSpec, rest: &str, out: &mut Vec<ResponseEvent>) {
+fn keep_str(string_args: &StringArgs, tool: &str, key: &str) -> bool {
+    string_args.get(tool).is_some_and(|keys| keys.contains(key))
+}
+
+fn encode_value(string_args: &StringArgs, tool: &str, key: &str, raw: &str) -> String {
+    if keep_str(string_args, tool, key) {
+        json_str(raw)
+    } else {
+        encode_tag_value(raw)
+    }
+}
+
+fn finish_tags(
+    tags: &mut TagState,
+    spec: &BlockSpec,
+    string_args: &StringArgs,
+    rest: &str,
+    out: &mut Vec<ResponseEvent>,
+) {
     let Body::Tags {
         delims: Some(delims),
         ..
@@ -590,7 +631,7 @@ fn finish_tags(phase: &mut TagPhase, spec: &BlockSpec, rest: &str, out: &mut Vec
     else {
         return;
     };
-    match phase {
+    match &mut tags.phase {
         TagPhase::StreamString => {
             let mut chunk = rest;
             if let Some((at, _)) = find_closers(chunk, &delims.val_close) {
@@ -607,7 +648,7 @@ fn finish_tags(phase: &mut TagPhase, spec: &BlockSpec, rest: &str, out: &mut Vec
             held.push_str(rest);
             if !held.is_empty() {
                 let prefix = if *first { "" } else { "," };
-                let encoded = encode_tag_value(held);
+                let encoded = encode_value(string_args, &tags.tool, key, held);
                 out.push(ResponseEvent::ToolCallArgs(format!(
                     "{prefix}{}:{encoded}",
                     json_str(key)

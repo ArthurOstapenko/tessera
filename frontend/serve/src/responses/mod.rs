@@ -708,6 +708,7 @@ fn start(
     if !active_tools.is_empty() && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(bad("this model does not support tool calling", "tools"));
     }
+    let parser = parser.map(|p| p.with_tools(active_tools));
     let sampling = sampling(
         &model.default_sampling,
         req.temperature,

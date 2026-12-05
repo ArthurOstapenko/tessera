@@ -27,6 +27,8 @@ mod start_test;
 pub mod task;
 
 #[cfg(test)]
+mod tools_test;
+#[cfg(test)]
 mod vision_test;
 mod wire;
 
@@ -135,6 +137,7 @@ fn render(
     allow_tools: bool,
     choice: &ToolChoice,
     asked: Option<u32>,
+    parser: &mut Option<tessera_chat::ResponseParser>,
 ) -> Result<Rendered, Refusal> {
     let chat = model
         .chat
@@ -180,6 +183,7 @@ fn render(
         .render_multimodal(&messages, &options)
         .map_err(|e| bad(e.to_string(), "messages"))?;
     let images = reorder_images(images, &order).map_err(|e| bad(e, "messages"))?;
+    *parser = parser.take().map(|p| p.with_tools(&tools));
     let off = think == Some(false) && *choice == ToolChoice::Auto;
     let budget = skip_thinking(model, (off, !tools.is_empty()), &mut prompt, asked);
     Ok((prompt, images, budget))
@@ -368,7 +372,7 @@ fn tokenize(slot: &Slot, body: &[u8]) -> Response {
         let tokens = match wire::parse(m, body)? {
             Tokenize::Prompt { prompt, .. } => m.tokens.encode(&prompt),
             Tokenize::Chat { messages, .. } => {
-                let text = render(m, messages, true, &ToolChoice::Auto, None)?.0;
+                let text = render(m, messages, true, &ToolChoice::Auto, None, &mut None)?.0;
                 m.tokens.encode_chat(&text)
             }
         };

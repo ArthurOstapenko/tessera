@@ -8,7 +8,7 @@ use super::pattern::{TagDelims, split_opt_prefix};
 use fancy_regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -208,6 +208,39 @@ impl Opener {
     }
 }
 
+pub(super) type StringArgs = BTreeMap<String, BTreeSet<String>>;
+
+fn is_str_prop(prop: &Value) -> bool {
+    match prop.get("type") {
+        Some(Value::String(t)) => t == "string",
+        Some(Value::Array(ts)) => !ts.is_empty() && ts.iter().all(|v| v.as_str() == Some("string")),
+        _ => false,
+    }
+}
+
+pub(super) fn string_args(tools: &[Value]) -> StringArgs {
+    let mut out = StringArgs::new();
+    for tool in tools {
+        let func = tool.get("function").unwrap_or(tool);
+        let Some(name) = func.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(props) = func
+            .get("parameters")
+            .and_then(|p| p.get("properties"))
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        for (key, prop) in props {
+            if is_str_prop(prop) {
+                out.entry(name.to_string()).or_default().insert(key.clone());
+            }
+        }
+    }
+    out
+}
+
 /// How a block's body becomes a value.
 #[derive(Clone)]
 pub(super) enum Body {
@@ -246,7 +279,12 @@ impl Body {
         })
     }
 
-    pub(super) fn parse(&self, full: &str, body_len: usize) -> Option<Value> {
+    pub(super) fn parse(
+        &self,
+        full: &str,
+        body_len: usize,
+        keep: Option<&BTreeSet<String>>,
+    ) -> Option<Value> {
         let body = &full[..body_len];
         match self {
             Body::Text => Some(Value::String(body.to_string())),
@@ -268,9 +306,12 @@ impl Body {
                     }) else {
                         break;
                     };
-                    // A value that parses as JSON keeps its type.
-                    let val = serde_json::from_str(raw)
-                        .unwrap_or_else(|_| Value::String(raw.to_string()));
+                    // Keep schema-typed strings unparsed.
+                    let val = if keep.is_some_and(|keys| keys.contains(key)) {
+                        Value::String(raw.to_string())
+                    } else {
+                        serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+                    };
                     map.insert(key.to_string(), val);
                     pos = end.max(pos + body[pos..].chars().next().map_or(1, char::len_utf8));
                 }
@@ -354,6 +395,7 @@ impl ResponseParser {
             content,
             tool_calls,
             content_close,
+            string_args: std::sync::Arc::default(),
             tool_prompt: template.tool_prompt,
             thinking_off: template.thinking_off,
             thinking_off_budget: template.thinking_off_budget,

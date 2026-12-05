@@ -20,8 +20,9 @@ mod tool_stream;
 use crate::template::{FunctionCall, Message, Template, ToolCall, spaced};
 use closer::Closers;
 use serde_json::{Map, Value, json};
-use spec::{BlockSpec, Body, ConfigFile, Opener};
+use spec::{BlockSpec, Body, ConfigFile, Opener, StringArgs};
 use std::error::Error;
+use std::sync::Arc;
 
 pub use formats::Markers;
 pub use json::repair_tool_args;
@@ -60,6 +61,7 @@ pub struct ResponseParser {
     tool_prompt: Option<String>,
     thinking_off: Option<[String; 2]>,
     thinking_off_budget: Option<u32>,
+    string_args: Arc<StringArgs>,
 }
 
 impl ResponseParser {
@@ -80,6 +82,12 @@ impl ResponseParser {
     /// Jinja that lists `tools` in the system prompt, if any.
     pub fn tool_prompt(&self) -> Option<&str> {
         self.tool_prompt.as_deref()
+    }
+
+    /// Constrains tag arguments declared `"type": "string"` in `tools`.
+    pub fn with_tools(mut self, tools: &[Value]) -> Self {
+        self.string_args = Arc::new(spec::string_args(tools));
+        self
     }
 
     /// Whether this parser defines a tool-call block.
