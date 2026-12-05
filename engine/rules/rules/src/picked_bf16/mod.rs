@@ -19,8 +19,8 @@ tessera_device::device_module!(
 tessera_lower::knob_table! {
     kernel "cuda_picked_bf16" as PickedBf16Tune;
     max_rows = 48, knob 0..=1024;
-    warps = 4, knob 1..=8;
-    rn = 2, knob 1..=4;
+    warps, knob 1..=8, unset;
+    rn, knob 1..=4, unset;
     min_blocks = 4, knob 1..=8;
     evict, knob 0..=1, unset;
 }
@@ -95,7 +95,7 @@ enum PickKind {
     work = self.rows * self.n * self.k * if self.kind == PickKind::Swiglu { 2 } else { 1 },
     accepts = dec_accepts,
     emits = dec_emits,
-    needs = needs(Backend::Cuda, if self.w_mxfp8 { self.warps * 72 * 4 } else { 0 }, self.warps * 32),
+    needs = needs(Backend::Cuda, if self.w_mxfp8 { self.warps * 136 * 4 } else { 0 }, self.warps * 32),
     order = Order::PerConfig,
     source = dec_source(self),
     launches = dec_launches,
@@ -311,8 +311,8 @@ fn make_draft(
         return None;
     }
     let over_cap = site.m > max_rows;
-    let warps = tune.warps();
-    let rn = tune.rn();
+    let warps = tune.warps().unwrap_or(if w_mxfp8 { 8 } else { 4 });
+    let rn = tune.rn().unwrap_or(if w_mxfp8 { 1 } else { 2 });
     u32::try_from(site.n.div_ceil(warps * rn)).ok()?;
     let dec = CudaPickedBf16 {
         rows: site.m,
