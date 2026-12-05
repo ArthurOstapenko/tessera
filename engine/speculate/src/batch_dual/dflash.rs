@@ -525,15 +525,11 @@ impl<'a> BatchDFlash<'a> {
             let (old_start, accepted, fin) = step_verified_seq(
                 &mut self.core,
                 &mut self.adaptive,
-                &mut item.seq,
-                &mut item.rates,
-                &mut item.spec,
+                (&mut item.seq, &mut item.rates, &mut item.spec),
                 (off, k),
                 &mut out,
                 &mut keep,
-                ranked,
-                lp.is_some(),
-                lp,
+                (ranked, lp.is_some(), lp),
             );
             item.peak_rows = item.peak_rows.max(old_start + 1 + k);
             if fin {

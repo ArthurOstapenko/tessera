@@ -297,12 +297,10 @@ impl MtpDrafter {
         self.core.exec_tap(feeds, d2d, &sizes[..n_dim], wants, wait)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_taps(
         &mut self,
         target: &mut dyn Hooks,
-        slot: u32,
-        start_pos: u32,
+        (slot, start_pos): (u32, u32),
         tokens: &[u32],
         hidden: TapsIn<'_>,
         wants: Wants,
@@ -534,14 +532,11 @@ impl MtpDrafter {
 }
 
 /// Feeds deferred `(tokens, taps)` chunks into `drafter` for `slot`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn flush_mtp(
     target: &mut dyn Hooks,
     drafter: &mut MtpDrafter,
-    slot: u32,
-    mut pos0: u32,
-    tokens: &[u32],
-    taps: &[f32],
+    (slot, mut pos0): (u32, u32),
+    (tokens, taps): (&[u32], &[f32]),
     chunk: usize,
     want_tok: bool,
 ) -> Result<Option<u32>, Error> {
@@ -562,8 +557,7 @@ pub(crate) fn flush_mtp(
         let h = &taps[off * width..(off + len) * width];
         let outs = drafter.run_taps(
             target,
-            slot,
-            pos0,
+            (slot, pos0),
             &tokens[off..off + len],
             TapsIn::Host(h),
             if last { wants } else { Wants::NONE },
@@ -596,8 +590,14 @@ pub(crate) fn draft_mtp_batch(
         return Ok(vec![Vec::new(); n]);
     }
     if !drafter.has_head() {
-        return draft_batch_headless(target, drafter, jobs, taps, dual_stride, chain_n, &[], None)
-            .map(|(out, _)| out);
+        return draft_batch_headless(
+            target,
+            drafter,
+            jobs,
+            (taps, dual_stride),
+            (chain_n, &[], None),
+        )
+        .map(|(out, _)| out);
     }
     let hidden = drafter.hidden();
     let wants = drafter.wants();
@@ -732,8 +732,7 @@ pub(crate) fn draft_mtp(
             spec,
             (slot, start_pos, start, avail),
             tokens,
-            taps,
-            dual_stride,
+            (taps, dual_stride),
             vocab,
         );
     }
@@ -746,8 +745,7 @@ pub(crate) fn draft_mtp(
             spec,
             (slot, start_pos, start, avail),
             tokens,
-            taps,
-            dual_stride,
+            (taps, dual_stride),
             (wants, k),
         );
     }
@@ -767,18 +765,16 @@ pub(crate) fn draft_mtp(
     Ok((drafts, None))
 }
 
-/// Confidence-gated adaptive MTP drafting with per-step early stop.
-#[allow(clippy::too_many_arguments)]
-fn draft_mtp_conf(
+/// Slices optional dual-stride `taps` and runs one solo MTP pass.
+pub(crate) fn run_solo_taps(
     target: &mut dyn Hooks,
     drafter: &mut MtpDrafter,
-    spec: &SpecLen,
-    (slot, start_pos, start, avail): (u32, u32, usize, usize),
+    (slot, start_pos): (u32, u32),
     tokens: &[u32],
-    taps: &TapsBuf,
-    dual_stride: Option<(usize, usize)>,
-    (wants, k): (Wants, usize),
-) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+    (taps, dual_stride): (&TapsBuf, Option<(usize, usize)>),
+    wants: Wants,
+    wait: bool,
+) -> Result<Vec<Slot>, Error> {
     let hidden = drafter.hidden();
     let (col_off, stride) = dual_stride.unwrap_or((0, hidden));
     let host_slice = match taps {
@@ -787,32 +783,56 @@ fn draft_mtp_conf(
         }
         _ => None,
     };
-    let h = match taps {
-        TapsBuf::Device { addr, .. } => TapsIn::Device {
+    let h = match (taps, host_slice.as_deref()) {
+        (TapsBuf::Device { addr, .. }, _) => TapsIn::Device {
             addr: *addr + (col_off * 4) as u64,
             rows: tokens.len(),
             stride: if col_off > 0 { stride } else { 0 },
         },
-        TapsBuf::Host(_) if col_off > 0 => TapsIn::Host(host_slice.as_deref().unwrap()),
-        TapsBuf::Host(v) => TapsIn::Host(&v[..tokens.len() * hidden]),
+        (TapsBuf::Host(_), Some(s)) => TapsIn::Host(s),
+        (TapsBuf::Host(v), None) => TapsIn::Host(&v[..tokens.len() * hidden]),
     };
-    let mut outs = drafter.run_taps(target, slot, start_pos, tokens, h, wants, true)?;
+    drafter.run_taps(target, (slot, start_pos), tokens, h, wants, wait)
+}
+
+/// Confidence-gated adaptive MTP drafting with per-step early stop.
+fn draft_mtp_conf(
+    target: &mut dyn Hooks,
+    drafter: &mut MtpDrafter,
+    spec: &SpecLen,
+    (slot, start_pos, start, avail): (u32, u32, usize, usize),
+    tokens: &[u32],
+    (taps, dual_stride): (&TapsBuf, Option<(usize, usize)>),
+    (wants, k): (Wants, usize),
+) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+    let hidden = drafter.hidden();
+    let mut outs = run_solo_taps(
+        target,
+        drafter,
+        (slot, start_pos),
+        tokens,
+        (taps, dual_stride),
+        wants,
+        true,
+    )?;
     let mut last_row = tokens.len() - 1;
     let cands = drafter.ids(outs[1])?;
     let vals = drafter.read_floats(outs[2])?;
     let mut drafts = Vec::with_capacity(avail);
     let mut lps = Vec::with_capacity(avail);
-    drafts.push(cands[0]);
+    let mut prev_tok = cands[0];
+    drafts.push(prev_tok);
     lps.push(row_lp(&vals, 0, k));
     while drafts.len() < avail && spec.more(Some(&lps), drafts.len()) {
         let hid = ChainHid::read(drafter, outs[0], &[last_row], hidden)?;
-        let tok = [*drafts.last().unwrap()];
+        let tok = [prev_tok];
         let pos = (start - 1 + drafts.len()) as u32;
-        outs = drafter.run_taps(target, slot, pos, &tok, hid.at(0), wants, true)?;
+        outs = drafter.run_taps(target, (slot, pos), &tok, hid.at(0), wants, true)?;
         last_row = 0;
         let cands = drafter.ids(outs[1])?;
         let vals = drafter.read_floats(outs[2])?;
-        drafts.push(cands[0]);
+        prev_tok = cands[0];
+        drafts.push(prev_tok);
         lps.push(row_lp(&vals, 0, k));
     }
     let keep = spec.choose(Some(&lps), drafts.len(), drafts.len());
@@ -883,8 +903,7 @@ fn run_mtp_req(
                 let shifted = &prompt[pos + 1..pos + len + 1];
                 drafter.run_taps(
                     target,
-                    0,
-                    pos as u32,
+                    (0, pos as u32),
                     shifted,
                     taps.as_in(),
                     Wants::NONE,

@@ -372,8 +372,7 @@ impl ActiveSeq {
             &mut self.sink,
             tokens,
             lps,
-            self.start,
-            max_ctx,
+            (self.start, max_ctx),
         )
     }
     /// The room for drafts in the next verify.
@@ -791,8 +790,7 @@ impl BatchMtp<'_> {
                     }
                     self.drafter.run_taps(
                         self.core.target,
-                        seq.slot,
-                        pos0 as u32,
+                        (seq.slot, pos0 as u32),
                         shifted,
                         TapsIn::Host(&mt),
                         Wants::NONE,
@@ -813,8 +811,7 @@ impl BatchMtp<'_> {
             } else {
                 self.drafter.run_taps(
                     self.core.target,
-                    seq.slot,
-                    pos0 as u32,
+                    (seq.slot, pos0 as u32),
                     shifted,
                     taps.as_in(),
                     Wants::NONE,

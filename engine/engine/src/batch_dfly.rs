@@ -338,15 +338,11 @@ impl<'a> BatchDfly<'a> {
             let (old_start, accepted, fin) = step_verified_seq(
                 &mut self.core,
                 &mut self.cfg.adaptive,
-                &mut item.seq,
-                &mut item.rates,
-                &mut item.spec,
+                (&mut item.seq, &mut item.rates, &mut item.spec),
                 (off, k),
                 &mut out,
                 &mut keep,
-                ranked,
-                true,
-                None,
+                (ranked, true, None),
             );
             DFLY_ROUNDS.add(1);
             DFLY_DRAFTED.add(k as u64);

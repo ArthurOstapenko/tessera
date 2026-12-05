@@ -622,7 +622,6 @@ pub fn take_lp(
 }
 
 /// Emits tokens with `lps`. Returns stop reason and delivered count.
-#[allow(clippy::too_many_arguments)]
 pub fn commit_tokens(
     request: &Request,
     emitted: &mut usize,
@@ -630,8 +629,7 @@ pub fn commit_tokens(
     sink: &mut Option<crate::Sink>,
     tokens: &[u32],
     lps: &[Option<TokenLogprob>],
-    start: usize,
-    max_ctx: usize,
+    (start, max_ctx): (usize, usize),
 ) -> (Option<Reason>, usize) {
     let (mut done, mut sent) = (None, 0);
     for (i, &tok) in tokens.iter().enumerate() {

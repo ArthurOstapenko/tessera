@@ -107,8 +107,7 @@ impl BatchMtp<'_> {
             let target = &mut *self.core.target;
             self.drafter.run_taps(
                 target,
-                act.slot,
-                pos0 as u32,
+                (act.slot, pos0 as u32),
                 shifted,
                 taps.as_in(),
                 Wants::NONE,
@@ -142,13 +141,12 @@ impl BatchMtp<'_> {
             }
             let target = &mut *self.core.target;
             self.drafter
-                .run_taps(target, seq.slot, old, &toks, hidden, Wants::NONE, true)?;
+                .run_taps(target, (seq.slot, old), &toks, hidden, Wants::NONE, true)?;
         }
         Ok(())
     }
 
     /// Runs COW copies and SSD loads after all ranks grow.
-    #[allow(clippy::too_many_arguments)]
     fn load_restored_mtp(
         &mut self,
         slot: u32,
@@ -516,8 +514,7 @@ impl BatchMtp<'_> {
         } else {
             self.drafter.run_taps(
                 self.core.target,
-                seq.slot,
-                pos0 as u32,
+                (seq.slot, pos0 as u32),
                 &shifted,
                 taps.as_in(),
                 Wants::NONE,

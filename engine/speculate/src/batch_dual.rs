@@ -165,10 +165,8 @@ impl<'a> BatchMtp<'a> {
         flush_mtp(
             self.core.target,
             self.drafter,
-            slot,
-            solo.m_start,
-            &solo.m_tokens,
-            &solo.m_taps,
+            (slot, solo.m_start),
+            (&solo.m_tokens, &solo.m_taps),
             self.core.prefill_chunk,
             false,
         )?;
@@ -264,10 +262,8 @@ impl<'a> BatchMtp<'a> {
                 flush_mtp(
                     self.core.target,
                     self.drafter,
-                    seq.slot,
-                    solo.m_start,
-                    &solo.m_tokens,
-                    &solo.m_taps,
+                    (seq.slot, solo.m_start),
+                    (&solo.m_tokens, &solo.m_taps),
                     self.core.prefill_chunk,
                     false,
                 )?;
@@ -340,11 +336,8 @@ impl<'a> BatchMtp<'a> {
                 self.core.target,
                 self.drafter,
                 jobs,
-                taps,
-                stride,
-                depth,
-                specs,
-                vocab,
+                (taps, stride),
+                (depth, specs, vocab),
             );
         }
         let drafts = draft_mtp_batch(self.core.target, self.drafter, jobs, taps, stride, depth)?;
@@ -534,8 +527,7 @@ impl<'a> BatchMtp<'a> {
                 };
                 self.drafter.run_taps(
                     self.core.target,
-                    slot,
-                    pos0,
+                    (slot, pos0),
                     tokens,
                     h,
                     Wants::NONE,
@@ -548,8 +540,7 @@ impl<'a> BatchMtp<'a> {
                 let mt = take_cols(&v[lo..hi], tokens.len(), stride, d_w, m_w);
                 self.drafter.run_taps(
                     self.core.target,
-                    slot,
-                    pos0,
+                    (slot, pos0),
                     tokens,
                     TapsIn::Host(&mt),
                     Wants::NONE,

@@ -265,8 +265,7 @@ pub(crate) fn split_tail_prefill(
     };
     drafter.run_taps(
         target,
-        slot,
-        pos as u32,
+        (slot, pos as u32),
         &pending[..prefix],
         prefix_in,
         Wants::NONE,
@@ -342,35 +341,16 @@ pub(crate) fn read_last_ext(
 }
 
 /// Runs solo headless MTP drafting with optional confidence-gated early stop.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn draft_mtp_headless(
     target: &mut dyn Hooks,
     drafter: &mut MtpDrafter,
     spec: &SpecLen,
     (slot, start_pos, start, avail): (u32, u32, usize, usize),
     tokens: &[u32],
-    taps: &TapsBuf,
-    dual_stride: Option<(usize, usize)>,
+    (taps, dual_stride): (&TapsBuf, Option<(usize, usize)>),
     vocab: Option<usize>,
 ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
-    let hidden = drafter.hidden();
     let wants = drafter.wants();
-    let (col_off, stride) = dual_stride.unwrap_or((0, hidden));
-    let host_slice = match taps {
-        TapsBuf::Host(v) if col_off > 0 => {
-            Some(take_cols(v, tokens.len(), stride, col_off, hidden))
-        }
-        _ => None,
-    };
-    let h = match taps {
-        TapsBuf::Device { addr, .. } => TapsIn::Device {
-            addr: *addr + (col_off * 4) as u64,
-            rows: tokens.len(),
-            stride: if col_off > 0 { stride } else { 0 },
-        },
-        TapsBuf::Host(_) if col_off > 0 => TapsIn::Host(host_slice.as_deref().unwrap()),
-        TapsBuf::Host(v) => TapsIn::Host(&v[..tokens.len() * hidden]),
-    };
     let gpu = matches!(taps, TapsBuf::Device { .. });
     let adaptive = spec.is_adaptive();
     let chain_n = if adaptive { avail } else { spec.chain(avail) };
@@ -380,7 +360,15 @@ pub(crate) fn draft_mtp_headless(
     if let Some(&anchor) = tokens.last() {
         warm_solo_ple(target, slot, start, anchor, &[]);
     }
-    let outs = drafter.run_taps(target, slot, start_pos, tokens, h, wants, !gpu)?;
+    let outs = crate::mtp_draft::run_solo_taps(
+        target,
+        drafter,
+        (slot, start_pos),
+        tokens,
+        (taps, dual_stride),
+        wants,
+        !gpu,
+    )?;
     let (tok0, lp0, mut hid) = read_last_ext(
         target,
         drafter,
@@ -392,7 +380,8 @@ pub(crate) fn draft_mtp_headless(
     )?;
     let mut drafts = Vec::with_capacity(chain_n);
     let mut lps = Vec::with_capacity(chain_n);
-    drafts.push(tok0);
+    let mut prev_tok = tok0;
+    drafts.push(prev_tok);
     if let Some(lp) = lp0 {
         lps.push(lp);
     }
@@ -403,13 +392,14 @@ pub(crate) fn draft_mtp_headless(
         if let Some(&anchor) = tokens.last() {
             warm_solo_ple(target, slot, start, anchor, &drafts);
         }
-        let tok = [*drafts.last().unwrap()];
+        let tok = [prev_tok];
         let pos = (start - 1 + drafts.len()) as u32;
-        let step_out = drafter.run_taps(target, slot, pos, &tok, hid.as_in(), wants, !gpu)?;
+        let step_out = drafter.run_taps(target, (slot, pos), &tok, hid.as_in(), wants, !gpu)?;
         let keep = drafts.len() + 1 < chain_n;
         let (next_tok, next_lp, next_hid) =
             read_last_ext(target, drafter, &step_out, 1, keep, vocab, adaptive)?;
-        drafts.push(next_tok);
+        prev_tok = next_tok;
+        drafts.push(prev_tok);
         if let Some(lp) = next_lp {
             lps.push(lp);
         }
@@ -495,16 +485,12 @@ fn step_batch_ext(
 }
 
 /// Runs batched headless MTP drafting with optional multi-slot adaptive pruning.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn draft_batch_headless(
     target: &mut dyn Hooks,
     drafter: &mut MtpDrafter,
     jobs: &[MtpJob<'_>],
-    taps: &TapsBuf,
-    dual_stride: Option<(usize, usize)>,
-    chain_n: usize,
-    specs: &[SpecLen],
-    vocab: Option<usize>,
+    (taps, dual_stride): (&TapsBuf, Option<(usize, usize)>),
+    (chain_n, specs, vocab): (usize, &[SpecLen], Option<usize>),
 ) -> Result<BatchDrafts, Error> {
     let n = jobs.len();
     if n == 0 || chain_n == 0 {

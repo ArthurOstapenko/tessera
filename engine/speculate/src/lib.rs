@@ -24,7 +24,6 @@ pub use tessera_engine_hooks::adaptive::ModeTokens;
 use tessera_engine_hooks::{draft_vocab, spec_len};
 
 #[doc(hidden)]
-#[allow(unused_imports)]
 pub mod dfly_host {
     pub use crate::batch_dual::{
         DualCfg, admit_dual_queue, dual_ensure_pages, dual_ensure_slot_pages, pack_prefill,

@@ -697,10 +697,8 @@ impl BatchMtp<'_> {
         flush_mtp(
             self.core.target,
             self.drafter,
-            slot,
-            ms,
-            &toks,
-            &taps,
+            (slot, ms),
+            (&toks, &taps),
             self.core.prefill_chunk,
             false,
         )?;

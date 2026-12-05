@@ -556,8 +556,14 @@ impl DualState {
             };
             if probe_mtp {
                 let (ms, toks, taps) = self.take_mtp(step.start);
-                self.last_mtp_d1 =
-                    flush_mtp(target, mtp, step.slot, ms, &toks, &taps, step.chunk, true)?;
+                self.last_mtp_d1 = flush_mtp(
+                    target,
+                    mtp,
+                    (step.slot, ms),
+                    (&toks, &taps),
+                    step.chunk,
+                    true,
+                )?;
                 mtp_valid = Some(ms as usize + toks.len());
             }
             let k = self.selector.dflash.choose(
@@ -616,10 +622,8 @@ impl DualState {
             flush_mtp(
                 target,
                 mtp,
-                step.slot,
-                ms,
-                &toks[..split],
-                &taps[..split * m_w],
+                (step.slot, ms),
+                (&toks[..split], &taps[..split * m_w]),
                 step.chunk,
                 false,
             )?;
@@ -795,8 +799,7 @@ fn run_dual_req(
                 let wants = mtp.wants();
                 mtp.run_taps(
                     target,
-                    0,
-                    pos as u32,
+                    (0, pos as u32),
                     shifted,
                     TapsIn::Host(&m_taps),
                     wants,

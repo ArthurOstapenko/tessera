@@ -250,19 +250,14 @@ pub fn admit_dual_queue<T: Default>(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn step_verified_seq(
     core: &mut BatchCore<'_>,
     adaptive: &mut BatchAdaptive,
-    seq: &mut ActiveSeq,
-    rates: &mut SlotRates,
-    spec: &mut SpecLen,
+    (seq, rates, spec): (&mut ActiveSeq, &mut SlotRates, &mut SpecLen),
     (off, k): (usize, usize),
     out: &mut VerifyOut,
     keep: &mut [bool],
-    ranked: bool,
-    observe_spec: bool,
-    last_lp: Option<&[f32]>,
+    (ranked, observe_spec, last_lp): (bool, bool, Option<&[f32]>),
 ) -> (usize, usize, bool) {
     let (old_start, old_anchor, prev_emitted) = (seq.start, seq.anchor, seq.emitted);
     let (accepted, committed, done, _) =

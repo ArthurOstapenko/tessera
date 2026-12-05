@@ -124,10 +124,10 @@ fn mla_draft_parity_tp1() {
         .collect();
     let (wf, wh) = (dr_full.wants(), dr_head.wants());
     let fo = dr_full
-        .run_taps(&mut t_full, 0, 0, &toks, TapsIn::Host(&taps), wf, true)
+        .run_taps(&mut t_full, (0, 0), &toks, TapsIn::Host(&taps), wf, true)
         .unwrap();
     let ho = dr_head
-        .run_taps(&mut t_host, 0, 0, &toks, TapsIn::Host(&taps), wh, true)
+        .run_taps(&mut t_host, (0, 0), &toks, TapsIn::Host(&taps), wh, true)
         .unwrap();
     assert!(
         max_abs_diff(
@@ -208,8 +208,7 @@ fn run_tp2_rank(
     let o = d
         .run_taps(
             &mut t,
-            0,
-            0,
+            (0, 0),
             &[2, 6, 1],
             TapsIn::Host(&taps[..3 * d.hidden()]),
             w,
@@ -295,8 +294,7 @@ fn check_qwen4_case(
         let outs = drafter
             .run_taps(
                 &mut target,
-                0,
-                0,
+                (0, 0),
                 &toks,
                 TapsIn::Host(&taps_data[..3 * tap_w]),
                 wants,
@@ -394,11 +392,8 @@ fn check_qwen4_case(
             &mut target,
             &mut drafter,
             &jobs,
-            &full_tb,
-            None,
-            3,
-            &specs,
-            None,
+            (&full_tb, None),
+            (3, &specs, None),
         )
         .unwrap();
         assert_eq!(adp_out.len(), 2);
