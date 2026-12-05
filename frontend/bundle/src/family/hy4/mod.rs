@@ -52,131 +52,18 @@ fn vision_offer(
     crate::family::vision_offer(dir, manifest, overrides, &VISION_SIDECARS, VISION_PATCH)
 }
 
-const KFLY_MELD_SIDECARS: [&str; 2] = ["dense/kfly-meld.safetensors", "kfly-meld.safetensors"];
-
-struct KflyOfferOverlay {
-    top: Box<dyn tessera_checkpoint::Offer>,
-    base: Box<dyn tessera_checkpoint::Offer>,
-    top_names: std::collections::HashSet<String>,
-}
-
-impl KflyOfferOverlay {
-    fn new(
-        top: Box<dyn tessera_checkpoint::Offer>,
-        base: Box<dyn tessera_checkpoint::Offer>,
-    ) -> Self {
-        let top_names = top.slices().into_iter().map(|s| s.name).collect();
-        Self {
-            top,
-            base,
-            top_names,
-        }
-    }
-
-    fn pick(&self, name: &str) -> &dyn tessera_checkpoint::Offer {
-        if self.top_names.contains(name) {
-            self.top.as_ref()
-        } else {
-            self.base.as_ref()
-        }
-    }
-}
-
-impl tessera_checkpoint::Offer for KflyOfferOverlay {
-    fn slices(&self) -> Vec<tessera_checkpoint::Slice> {
-        let mut out = self.base.slices();
-        out.extend(self.top.slices());
-        out
-    }
-    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
-        self.pick(name).mixed_widths(name)
-    }
-    fn floats(&self, name: &str) -> std::result::Result<Vec<f32>, tessera_checkpoint::Error> {
-        self.pick(name).floats(name)
-    }
-    fn packed(&self, name: &str) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {
-        self.pick(name).packed(name)
-    }
-    fn i64s(&self, name: &str) -> std::result::Result<Vec<i64>, tessera_checkpoint::Error> {
-        self.pick(name).i64s(name)
-    }
-    fn filed(&self, name: &str) -> Option<std::sync::Arc<dyn tessera_engine::Filed>> {
-        self.pick(name).filed(name)
-    }
-    fn packed_rows(
-        &self,
-        name: &str,
-        rows: (usize, usize),
-    ) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {
-        self.pick(name).packed_rows(name, rows)
-    }
-    fn packed_share(
-        &self,
-        name: &str,
-        rows: (usize, usize),
-    ) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {
-        self.pick(name).packed_share(name, rows)
-    }
-    fn packed_axis(
-        &self,
-        name: &str,
-        axis: u32,
-        range: (usize, usize),
-    ) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {
-        self.pick(name).packed_axis(name, axis, range)
-    }
-    fn packed_axes(
-        &self,
-        name: &str,
-        axis0: (usize, usize),
-        inner: (u32, usize, usize),
-    ) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {
-        self.pick(name).packed_axes(name, axis0, inner)
-    }
-    fn origin(&self) -> Option<String> {
-        self.base.origin()
-    }
-    fn notes(&self) -> Vec<String> {
-        self.base.notes()
-    }
-}
+use super::read_kfly_sidecar;
+use tessera_checkpoint::OfferOverlay;
 
 fn read_kfly_meld_sidecar(
     dir: &std::path::Path,
 ) -> Result<Option<(KflyMeldConfig, Box<dyn tessera_checkpoint::Offer>)>> {
-    use std::io::Read;
-    for rel in KFLY_MELD_SIDECARS {
-        let p = dir.join(rel);
-        if !p.is_file() {
-            continue;
-        }
-        let mut f = std::fs::File::open(&p)?;
-        let mut len_buf = [0u8; 8];
-        f.read_exact(&mut len_buf)?;
-        let hdr_len = u64::from_le_bytes(len_buf) as usize;
-        let mut hdr_buf = vec![0u8; hdr_len];
-        f.read_exact(&mut hdr_buf)?;
-        let v: serde_json::Value = serde_json::from_slice(&hdr_buf)?;
-        let meta = v
-            .get("__metadata__")
-            .ok_or("kfly-meld missing __metadata__")?;
-        let mode_str = meta
-            .get("mode")
-            .and_then(|x| x.as_str())
-            .ok_or("kfly-meld missing mode")?;
-        let mode = KflyMeldMode::parse(mode_str)
-            .ok_or_else(|| format!("unknown kfly-meld mode: {mode_str}"))?;
-        let tap_layers: Vec<u64> = meta
-            .get("tap_layers")
-            .and_then(|x| x.as_str())
-            .unwrap_or("25,29,33,37,41")
-            .split(',')
-            .filter_map(|s| s.trim().parse::<u64>().ok())
-            .collect();
-        let offer = tessera_checkpoint::open(&p, None)?;
-        return Ok(Some((KflyMeldConfig { mode, tap_layers }, offer)));
-    }
-    Ok(None)
+    let Some((mode_str, tap_layers, _, offer)) = read_kfly_sidecar(dir, "25,29,33,37,41")? else {
+        return Ok(None);
+    };
+    let mode = KflyMeldMode::parse(&mode_str)
+        .ok_or_else(|| format!("unknown kfly-meld mode: {mode_str}"))?;
+    Ok(Some((KflyMeldConfig { mode, tap_layers }, offer)))
 }
 
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
@@ -191,7 +78,7 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
         cfg.kfly_meld = Some(kcfg);
         let base_offer = crate::offer(ask.dir, ask.manifest)?;
         let merged: Box<dyn tessera_checkpoint::Offer> =
-            Box::new(KflyOfferOverlay::new(koffer, base_offer));
+            Box::new(OfferOverlay::new(koffer, base_offer));
         return streamed(
             merged,
             ask,

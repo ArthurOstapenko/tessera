@@ -9,6 +9,7 @@ use tessera_trace::hf::*;
 use tessera_trace::{Dim, DimName};
 
 pub(super) const VALID_VOCAB: DimName = DimName::named("ValidVocab");
+pub(super) const KFLY_TAP_FFN: DimName = DimName::named("KflyTapFfn");
 
 /// Dynamic grouped causal convolution dimensions for DFlash2 layers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +202,8 @@ pub struct Config {
     pub embed_norm: bool,
     /// On-load quantization mode for eligible BF16 linear weights.
     pub quant: DraftQuant,
+    /// Optional per-tap SwiGLU KFly Level-3 unmixer intermediate width.
+    pub kfly_tap_ffn: Option<u64>,
 }
 
 /// Evenly spaced 0-based target layer indices for `draft_layers`.
@@ -383,6 +386,7 @@ impl Config {
             valid_vocab,
             embed_norm,
             quant,
+            kfly_tap_ffn: None,
         }
     }
 
@@ -448,6 +452,9 @@ impl Config {
         ]);
         if let Some(vv) = self.valid_vocab {
             dims.push(Dim::fixed(VALID_VOCAB, vv));
+        }
+        if let Some(kf) = self.kfly_tap_ffn {
+            dims.push(Dim::fixed(KFLY_TAP_FFN, kf));
         }
         dims
     }

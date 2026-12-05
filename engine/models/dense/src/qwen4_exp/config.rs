@@ -1,5 +1,6 @@
 //! Qwen4 configuration parsing and model presets.
 
+use super::kfly::KflyMeldConfig;
 use crate::qwen35::{
     KEY_DIM, KEY_HEADS, Mixing, Recurrent, VALUE_DIM, VALUE_HEADS, WINDOW, mrope_params, rope_or,
     rotary,
@@ -71,6 +72,7 @@ pub struct Config {
     pub mrope_section: [u32; 3],
     pub mrope_interleaved: bool,
     pub multimodal: bool,
+    pub kfly_meld: Option<KflyMeldConfig>,
 }
 
 /// Layer types, accepting `indexed_attention` alongside full and linear.
@@ -282,6 +284,7 @@ impl Config {
             mrope_section,
             mrope_interleaved,
             multimodal: false,
+            kfly_meld: None,
         }
     }
 
@@ -434,6 +437,7 @@ impl Config {
             mrope_section: [11, 11, 10],
             mrope_interleaved: true,
             multimodal: false,
+            kfly_meld: None,
         }
     }
 

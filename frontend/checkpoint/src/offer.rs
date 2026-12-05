@@ -115,3 +115,109 @@ pub trait Offer: Send + Sync {
 pub(crate) fn narrow(x: &f32) -> [u8; 2] {
     tessera_engine::Bf16::from(*x).0.to_le_bytes()
 }
+
+type HideFilter = Box<dyn Fn(&str, &std::collections::HashSet<String>) -> bool + Send + Sync>;
+
+/// Overlays tensors from `top` on top of `base`.
+pub struct OfferOverlay {
+    top: Box<dyn Offer>,
+    base: Box<dyn Offer>,
+    top_names: std::collections::HashSet<String>,
+    hide_base: Option<HideFilter>,
+}
+
+impl OfferOverlay {
+    /// Creates an overlay where `top` shadows matching names in `base`.
+    pub fn new(top: Box<dyn Offer>, base: Box<dyn Offer>) -> Self {
+        let top_names = top.slices().into_iter().map(|s| s.name).collect();
+        Self {
+            top,
+            base,
+            top_names,
+            hide_base: None,
+        }
+    }
+
+    /// Creates an overlay with a filter hiding extra `base` tensors.
+    pub fn with_filter(
+        top: Box<dyn Offer>,
+        base: Box<dyn Offer>,
+        hide_base: impl Fn(&str, &std::collections::HashSet<String>) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let top_names = top.slices().into_iter().map(|s| s.name).collect();
+        Self {
+            top,
+            base,
+            top_names,
+            hide_base: Some(Box::new(hide_base)),
+        }
+    }
+
+    fn pick(&self, name: &str) -> &dyn Offer {
+        if self.top_names.contains(name) {
+            self.top.as_ref()
+        } else {
+            self.base.as_ref()
+        }
+    }
+}
+
+impl Offer for OfferOverlay {
+    fn slices(&self) -> Vec<Slice> {
+        let mut out = self.top.slices();
+        for s in self.base.slices() {
+            if self.top_names.contains(&s.name) {
+                continue;
+            }
+            if self
+                .hide_base
+                .as_ref()
+                .is_some_and(|f| f(&s.name, &self.top_names))
+            {
+                continue;
+            }
+            out.push(s);
+        }
+        out
+    }
+    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
+        self.pick(name).mixed_widths(name)
+    }
+    fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
+        self.pick(name).floats(name)
+    }
+    fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
+        self.pick(name).packed(name)
+    }
+    fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {
+        self.pick(name).i64s(name)
+    }
+    fn filed(&self, name: &str) -> Option<std::sync::Arc<dyn tessera_engine::Filed>> {
+        self.pick(name).filed(name)
+    }
+    fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
+        self.pick(name).packed_rows(name, rows)
+    }
+    fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
+        self.pick(name).packed_share(name, rows)
+    }
+    fn packed_axis(&self, name: &str, axis: u32, range: (usize, usize)) -> Result<Vec<u8>, Error> {
+        self.pick(name).packed_axis(name, axis, range)
+    }
+    fn packed_axes(
+        &self,
+        name: &str,
+        axis0: (usize, usize),
+        inner: (u32, usize, usize),
+    ) -> Result<Vec<u8>, Error> {
+        self.pick(name).packed_axes(name, axis0, inner)
+    }
+    fn origin(&self) -> Option<String> {
+        self.base.origin()
+    }
+    fn notes(&self) -> Vec<String> {
+        let mut out = self.base.notes();
+        out.extend(self.top.notes());
+        out
+    }
+}

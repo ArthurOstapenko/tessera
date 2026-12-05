@@ -15,14 +15,18 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
-use tessera_checkpoint::{Error as CpError, Offer, Shards, Slice, Stored};
+use tessera_checkpoint::{Error as CpError, Offer, OfferOverlay, Shards, Slice, Stored};
 use tessera_engine::Filed;
-use tessera_engine::qwen4_exp::{Config, DenseMlp, Moe, RotatedMoe, program, stepper};
+use tessera_engine::qwen4_exp::{
+    Config, DenseMlp, KflyMeldConfig, KflyMeldMode, Moe, RotatedMoe, program, stepper,
+};
 use tessera_engine::qwen35::Mixing;
 use tessera_engine::{PleConfig, PleRowFormat, PleShard, PleTable};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Read<T> = std::result::Result<T, CpError>;
+
+use super::read_kfly_sidecar;
 
 const LM: &str = "model.language_model";
 const PLAIN: &str = "model";
@@ -44,10 +48,34 @@ fn rule_maker(slices: &[Slice]) -> impl Fn(&Config, bool) -> Vec<Rule> + use<> {
     move |c, rotated| rules_for(c, rotated, prefix, &shared)
 }
 
+fn read_kfly_meld_sidecar(dir: &Path) -> Result<Option<(KflyMeldConfig, Box<dyn Offer>)>> {
+    let Some((mode_str, tap_layers, head_lock, offer)) =
+        read_kfly_sidecar(dir, "3,11,19,27,35,39")?
+    else {
+        return Ok(None);
+    };
+    let mode = KflyMeldMode::parse(&mode_str)
+        .ok_or_else(|| format!("unknown kfly-meld mode: {mode_str}"))?;
+    Ok(Some((
+        KflyMeldConfig {
+            mode,
+            tap_layers,
+            head_lock,
+        },
+        offer,
+    )))
+}
+
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let mut cfg = parse_config(ask.json, ask.sizes)?;
     cfg.multimodal = is_step && crate::family::qwen35::vision(ask)?.is_some();
-    let offer = SplitQkvOffer::wrap(crate::offer(ask.dir, ask.manifest)?, &cfg);
+    let base_offer = SplitQkvOffer::wrap(crate::offer(ask.dir, ask.manifest)?, &cfg);
+    let offer: Box<dyn Offer> = if let Some((kcfg, koffer)) = read_kfly_meld_sidecar(ask.dir)? {
+        cfg.kfly_meld = Some(kcfg);
+        Box::new(OfferOverlay::new(koffer, base_offer))
+    } else {
+        base_offer
+    };
     let make = rule_maker(&offer.slices());
     let traces = match cfg.is_dense() {
         true => [
@@ -215,6 +243,18 @@ pub(crate) fn rules_for(
             (kind, c),
             (rotated, mlp_shared.contains(&i)),
         );
+    }
+    if let Some(kc) = &c.kfly_meld {
+        rules.push(("kfly.h128".into(), "kfly.h128".into()));
+        if kc.head_lock {
+            rules.push(("kfly.head_signs".into(), "kfly.head_signs".into()));
+        }
+        for ti in 0..kc.tap_layers.len() {
+            for field in ["in_signs", "keep_table", "swap_table", "sign_table"] {
+                let k = format!("kfly.tap.{ti}.{field}");
+                rules.push((k.clone(), k));
+            }
+        }
     }
     rules
 }

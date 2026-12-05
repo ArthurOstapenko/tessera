@@ -2,20 +2,67 @@
 
 mod config;
 
-use config::VALID_VOCAB;
 pub use config::{
     BridgeConfig, Config, ConvConfig, DraftQuant, MarkovConfig, SelectorConfig, TargetSpec,
     TieredHeadConfig, default_layers,
 };
+use config::{KFLY_TAP_FFN, VALID_VOCAB};
 
 use crate::decoder::{HeadNorm, Layer, Mlp};
 use tessera_models_core::shared::Swiglu;
-use tessera_models_core::shared::{Dense, PreRotated, Rotated, join, join_rows, port, with_head};
+use tessera_models_core::shared::{
+    Dense, PreRotated, Rotated, each_part, join, join_rows, part, port, with_head,
+};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Mask, Model,
     Norm, Pairs, PathSeg, Role, Tensor, TensorType, Vector, Weights,
 };
+
+struct KflyTapLayer {
+    norm: Norm,
+    ffn: Swiglu,
+}
+
+impl KflyTapLayer {
+    fn declare(m: &Model, p: &mut Vec<PathSeg>) -> Self {
+        let hid: DimExpr = Hidden.into();
+        let ffn_d: DimExpr = KFLY_TAP_FFN.into();
+        let norm = part(m, p, "norm", std::slice::from_ref(&hid));
+        let ffn = <Swiglu as Weights>::declare(m, p, &[hid, ffn_d]);
+        Self { norm, ffn }
+    }
+}
+
+struct KflyTapAdapter {
+    taps: Vec<KflyTapLayer>,
+}
+
+impl KflyTapAdapter {
+    fn declare(m: &Model, n_taps: usize) -> Self {
+        let mut p = vec![PathSeg::Field("kfly_ad".into())];
+        let taps = each_part(&mut p, "tap", n_taps, |p| KflyTapLayer::declare(m, p));
+        Self { taps }
+    }
+
+    fn apply(&self, ctx_taps: &Tensor, c: &Config) -> Tensor {
+        let th = c.target_hidden;
+        let mut parts = Vec::with_capacity(self.taps.len());
+        for (ti, lay) in self.taps.iter().enumerate() {
+            let x = ctx_taps.slice(1, ti as u64 * th, th);
+            let xn = x.clone().rms_norm(&lay.norm, c.eps);
+            let g = xn
+                .matmul(&lay.ffn.gate)
+                .act(Act::Silu)
+                .mul(&x.matmul(&lay.ffn.up));
+            parts.push(g.matmul(&lay.ffn.down));
+        }
+        parts
+            .into_iter()
+            .reduce(|a, b| a.concat(&b))
+            .expect("at least one tap")
+    }
+}
 
 /// Drafter weights. Untied output heads sit beside them.
 #[derive(Weights)]
@@ -716,6 +763,9 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
     let markov = c
         .markov
         .map(|mk| MarkovWeights::declare(&m, mk, vocab_dim, c.stack.hidden));
+    let kfly_ad = c
+        .kfly_tap_ffn
+        .map(|_| KflyTapAdapter::declare(&m, c.target_layers.len()));
     let p = entry_ports(&m, c.block_size);
     let ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let kept: Vec<Cache> = w
@@ -723,7 +773,11 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
         .iter()
         .map(|_| [m.kept(ty.clone()), m.kept(ty.clone())])
         .collect();
-    let ctx = w.fc.apply(&p.ctx_taps).rms_norm(&w.hidden_norm, c.eps);
+    let ctx_in = match &kfly_ad {
+        Some(ad) => ad.apply(&p.ctx_taps, c),
+        None => p.ctx_taps.clone(),
+    };
+    let ctx = w.fc.apply(&ctx_in).rms_norm(&w.hidden_norm, c.eps);
     let mut x = m.embed(&p.block_tokens, &w.embed);
     if let Some(en) = &embed_norm {
         x = x.rms_norm(en, c.eps);

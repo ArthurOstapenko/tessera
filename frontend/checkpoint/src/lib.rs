@@ -40,7 +40,7 @@ pub use file::{Error, File, Shards};
 pub use gguf::{Gguf, GgufType, Meta};
 pub use gguf_write::{GgufTensor, write_gguf};
 pub use lora::{LoraOffer, LoraSpec};
-pub use offer::{Offer, Slice, Stored};
+pub use offer::{Offer, OfferOverlay, Slice, Stored};
 pub(crate) use scattered_collect::declarative::{gather, scatter};
 pub use torch::Torch;
 

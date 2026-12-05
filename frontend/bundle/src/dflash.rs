@@ -52,7 +52,7 @@ fn keep_bf16(path: &[PathSeg], quant: DraftQuant) -> bool {
     let tail = matches!(path.last(), Some(PathSeg::Field(f)) if f == "embed" || f == "markov_w1" || f.ends_with("codebook"));
     let head = matches!(path.first(), Some(PathSeg::Field(f)) if f == "confidence_head"
         || (quant == DraftQuant::MxFp8
-            && matches!(f.as_str(), "fc" | "candidate_selector" | "tiered_head" | "markov_head")));
+            && matches!(f.as_str(), "fc" | "candidate_selector" | "tiered_head" | "markov_head" | "kfly_ad")));
     tail || head
 }
 
@@ -354,6 +354,16 @@ pub(crate) fn extra_rules(config: &Config, slices: &[Slice]) -> Vec<Rule> {
                 "confidence_head.bias".into(),
                 format!("{prefix}confidence_head.proj.bias"),
             ));
+        }
+    }
+    if config.kfly_tap_ffn.is_some() {
+        for ti in 0..config.target_layers.len() {
+            for field in ["norm", "gate", "up", "down"] {
+                rules.push((
+                    format!("kfly_ad.tap.{ti}.{field}"),
+                    format!("{prefix}kfly_adapter.tap.{ti}.{field}"),
+                ));
+            }
         }
     }
     if config.bridge.is_some() {
@@ -898,6 +908,13 @@ pub fn load(
         (None, None) => (exlr8::is_release(draft_dir), offer(draft_dir, None)?),
     };
     let draft_slices = draft_offer.slices();
+    if let Some(s) = draft_slices.iter().find(|s| {
+        (s.name == "kfly_adapter.tap.0.gate.weight"
+            || s.name == "model.kfly_adapter.tap.0.gate.weight")
+            && s.shape.len() == 2
+    }) {
+        config.kfly_tap_ffn = Some(s.shape[0] as u64);
+    }
     let graph = match (draft_exlr8, has_norms(&draft_slices)) {
         (true, true) => stepper_rotated::<Norm>(&config),
         (true, false) => stepper_rotated::<()>(&config),

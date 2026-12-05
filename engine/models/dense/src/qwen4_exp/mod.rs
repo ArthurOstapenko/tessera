@@ -1,8 +1,10 @@
 //! Qwen4 (`qwen4` / `qwen4_exp`): HC, PLE, GDN, QSA, dense or MoE.
 
 mod config;
+mod kfly;
 
 pub use config::{Config, Index, Ple, mtp_config, mtp_tap_layer};
+pub use kfly::{KflyMeldConfig, KflyMeldMode};
 
 use crate::qwen35::{
     DeltaNet, Full, KEY_DIM, KEY_HEADS, L2_EPS, Mixing, VALUE_DIM, VALUE_HEADS, norm, rotate_head,
@@ -356,6 +358,17 @@ pub trait Routed: Weights {
     /// The block's output, recording calibration taps in `taps`.
     fn apply_calib(&self, m: &Model, c: &Config, h: &Tensor, taps: &CalibTaps) -> Tensor;
 
+    /// Output plus top-1 routed expert id, when routed.
+    fn apply_calib_top1(
+        &self,
+        m: &Model,
+        c: &Config,
+        h: &Tensor,
+        taps: &CalibTaps,
+    ) -> (Tensor, Option<Tensor>) {
+        (self.apply_calib(m, c, h, taps), None)
+    }
+
     /// Rotates a tap into this layer's input gauge, when present.
     fn tap_gauge(&self, h: &Tensor) -> Tensor {
         h.clone()
@@ -403,6 +416,27 @@ impl<E: ExpertSet> Routed for MoeOf<E> {
         routed_calib(m, &self.experts, h, picks, shared, taps)
     }
 
+    fn apply_calib_top1(
+        &self,
+        m: &Model,
+        c: &Config,
+        h: &Tensor,
+        taps: &CalibTaps,
+    ) -> (Tensor, Option<Tensor>) {
+        let probs = h.matmul(&self.router).softmax();
+        let top1 = probs.top_k(1u64).reshape(vec![Rows.into()]);
+        let ids = probs.top_k(TopK);
+        let mut gates = probs.take(&ids);
+        if c.norm_topk_prob {
+            gates = gates.unit_sum();
+        }
+        let shared = || self.shared.apply_tapped(h);
+        (
+            routed_calib(m, &self.experts, h, [ids, gates], shared, taps),
+            Some(top1),
+        )
+    }
+
     fn tap_gauge(&self, h: &Tensor) -> Tensor {
         self.experts.tap_gauge(h)
     }
@@ -426,10 +460,11 @@ struct Qwen4Exp<R: Routed> {
     layers: Vec<Layer<R>>,
     final_hc: FinalMixer,
     head: Option<Embed>,
+    kfly: Option<kfly::KflyMeldWeights>,
 }
 
 impl<R: Routed> Qwen4Exp<R> {
-    fn declare(m: &Model, c: &Config) -> Self {
+    fn declare(m: &Model, c: &Config, with_kfly_taps: bool) -> Self {
         let shape = [Vocab.into(), Hidden.into()];
         let embed = part(m, &mut Vec::new(), "embed", &shape);
         let mut layers = Vec::with_capacity(c.layers.len());
@@ -459,11 +494,16 @@ impl<R: Routed> Qwen4Exp<R> {
         }
         let final_hc = part(m, &mut Vec::new(), "final_hc", &[]);
         let head = (!c.tied).then(|| part(m, &mut Vec::new(), "head", &shape));
+        let kfly = c.kfly_meld.as_ref().map(|kc| {
+            let mut kp = vec![PathSeg::Field("kfly".into())];
+            kfly::KflyMeldWeights::declare(m, &mut kp, kc, with_kfly_taps)
+        });
         Self {
             embed,
             layers,
             final_hc,
             head,
+            kfly,
         }
     }
 }
@@ -528,16 +568,18 @@ fn run<R: Routed>(
             lead: &lead,
         };
         for (i, l) in w.layers.iter().enumerate() {
-            let [next] = m.composite(Composite::Layer, || {
-                let mut h_in = hyper.clone();
-                if let (Some(ple), Some(slot)) = (&l.ple, c.ple_slot(i)) {
-                    let p = c.ple.as_ref().expect("ple configured");
-                    let off = slot as u64 * p.dim;
-                    let ple_emb = ple_in.expect("ple port present").slice(axis, off, PLE_DIM);
-                    let ple_step = step.map(|s| (&s.ple[slot], [s.slots, positions]));
-                    h_in = ple.apply(c, &h_in, &ple_emb, &lead, ple_step);
-                }
-                let [mixed, inj] = l.attn_hc.pre(&h_in, &lead, c.hc_count, c.eps);
+            let plain_id = i as u64 + 1;
+            let gauge_id = 1000 + plain_id;
+            let router_id = 2000 + plain_id;
+            let kfly_ti = if step.is_some() && taps.contains(&plain_id) {
+                c.kfly_meld.as_ref().and_then(|kc| kc.tap_index(i))
+            } else {
+                None
+            };
+            let want_router = step.is_some() && taps.contains(&router_id);
+            let need_top1 = kfly_ti.is_some() || want_router;
+            let run_attn = |h_in: &Tensor| {
+                let [mixed, inj] = l.attn_hc.pre(h_in, &lead, c.hc_count, c.eps);
                 let [attn_out] = m.composite(Composite::Attention, || {
                     let out = match (&l.mixer, step.map(|s| (&s.layers[i], s.slots))) {
                         (Mixer::Linear(net), Some((LayerCache::Linear(st), sl))) => {
@@ -565,21 +607,61 @@ fn run<R: Routed>(
                     };
                     [out]
                 });
-                let mid = hc_post(&h_in, &attn_out, &inj, &lead, HC);
+                hc_post(h_in, &attn_out, &inj, &lead, HC)
+            };
+            let prep_layer = || {
+                let mut h_in = hyper.clone();
+                if let (Some(ple), Some(slot)) = (&l.ple, c.ple_slot(i)) {
+                    let p = c.ple.as_ref().expect("ple configured");
+                    let off = slot as u64 * p.dim;
+                    let ple_emb = ple_in.expect("ple port present").slice(axis, off, PLE_DIM);
+                    let ple_step = step.map(|s| (&s.ple[slot], [s.slots, positions]));
+                    h_in = ple.apply(c, &h_in, &ple_emb, &lead, ple_step);
+                }
+                let mid = run_attn(&h_in);
                 let [mlp_in, mlp_inj] = l.mlp_hc.pre(&mid, &lead, c.hc_count, c.eps);
                 calib.note(CalibTap::MlpIn, &mlp_in);
-                let [mlp_out] = m.composite(R::KIND, || [l.ffn.apply_calib(m, c, &mlp_in, calib)]);
-                [hc_post(&mid, &mlp_out, &mlp_inj, &lead, HC)]
-            });
+                (mid, mlp_in, mlp_inj)
+            };
+            let (next, top1_opt) = if need_top1 {
+                let [nxt, r1] = m.composite(Composite::Layer, || {
+                    let (mid, mlp_in, mlp_inj) = prep_layer();
+                    let [mlp_out, top1] = m.composite(R::KIND, || {
+                        let (mo, t1) = l.ffn.apply_calib_top1(m, c, &mlp_in, calib);
+                        [mo, t1.expect("top1 requires routed MoE layer")]
+                    });
+                    [hc_post(&mid, &mlp_out, &mlp_inj, &lead, HC), top1]
+                });
+                (nxt, Some(r1))
+            } else {
+                let [nxt] = m.composite(Composite::Layer, || {
+                    let (mid, mlp_in, mlp_inj) = prep_layer();
+                    let [mlp_out] =
+                        m.composite(R::KIND, || [l.ffn.apply_calib(m, c, &mlp_in, calib)]);
+                    [hc_post(&mid, &mlp_out, &mlp_inj, &lead, HC)]
+                });
+                (nxt, None)
+            };
             hyper = next;
             if !taps.is_empty() {
-                let plain_id = i as u64 + 1;
-                let gauge_id = 1000 + plain_id;
                 if taps.contains(&plain_id) {
-                    sink.record(plain_id, &hyper.mean(axis));
+                    let mean_h = hyper.mean(axis);
+                    let tapped = match (kfly_ti, &top1_opt, &w.kfly) {
+                        (Some(ti), Some(r1), Some(kw)) => kw.apply_tap(m, c, &mean_h, r1, ti),
+                        _ => mean_h,
+                    };
+                    sink.record(plain_id, &tapped);
                 }
                 if taps.contains(&gauge_id) {
                     sink.record(gauge_id, &l.ffn.tap_gauge(&hyper.mean(axis)));
+                }
+                if want_router {
+                    let r1 = top1_opt
+                        .as_ref()
+                        .expect("top1 captured")
+                        .reshape(vec![Rows.into(), 1u64.into()])
+                        .cast(DType::F32);
+                    sink.record(router_id, &r1);
                 }
             }
         }
@@ -590,7 +672,17 @@ fn run<R: Routed>(
             }
         }
         let h = w.final_hc.apply(&hyper, &lead, c.hc_count, c.eps);
-        let logits = h.unembed(w.head.as_ref().unwrap_or(&w.embed));
+        if !taps.is_empty() {
+            let final_h_id = w.layers.len() as u64 + 2;
+            if taps.contains(&final_h_id) {
+                sink.record(final_h_id, &h);
+            }
+        }
+        let h_head = match &w.kfly {
+            Some(kw) => kw.apply_head_lock(h),
+            None => h,
+        };
+        let logits = h_head.unembed(w.head.as_ref().unwrap_or(&w.embed));
         (logits, sink.join())
     };
     if taps.is_empty() {
@@ -606,7 +698,7 @@ fn run<R: Routed>(
 
 fn traced<R: Routed>(c: &Config, calib: CalibTaps) -> Graph {
     let m = Model::new(c.dims());
-    let w = Qwen4Exp::<R>::declare(&m, c);
+    let w = Qwen4Exp::<R>::declare(&m, c, false);
     let mut ports = vec![
         port(Role::Tokens, [Seqs, Context], DType::U32),
         port(Role::Positions, [Seqs, Context], DType::U32),
@@ -646,7 +738,7 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
         size: Size::Bounded(c.stack.max_context),
     });
     let m = Model::new(dims);
-    let w = Qwen4Exp::<R>::declare(&m, c);
+    let w = Qwen4Exp::<R>::declare(&m, c, !c.stack.taps.is_empty());
     let ple = c.ple.as_ref().map(|_| {
         port(
             Role::Ple,
