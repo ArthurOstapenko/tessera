@@ -3,6 +3,7 @@
 #include <tessera/1/core>
 #include <tessera/1/matmul>
 #include <tessera/1/mma>
+#include "linear_util.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -55,11 +56,6 @@ TESSERA_FN float mk_tc_mix_val(float dot, float hv, u32 flags) {
     float prod = sig * hv;
     if ((flags & MK_R_MUL) != 0u) prod = mk_r_bf16(prod);
     return prod;
-}
-
-TESSERA_FN float mk_e8m0(u32 eb) {
-    u32 bits = (eb == 0u) ? 0x00400000u : ((eb == 0xFFu) ? 0x7fc00000u : (eb << 23u));
-    return __uint_as_float(bits);
 }
 
 TESSERA_FN u16 mk_smem_u16(const u8* p, u32 off) {
@@ -237,45 +233,6 @@ union alignas(16) MkFastSmem {
 
 #if MK_BLACKWELL
 
-TESSERA_FN void mk_ldm4(u32 (&r)[4], const void* p) {
-    u32 addr = static_cast<u32>(__cvta_generic_to_shared(p));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(addr));
-}
-
-TESSERA_FN u32 mk_sx_swiz(u32 r, u32 c16) {
-    return (c16 ^ ((r >> 1u) & 3u)) << 2u;
-}
-
-TESSERA_FN u32 mk_bmax_nan(u32 a, u32 b) {
-    u32 r;
-    asm("max.NaN.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
-    return r;
-}
-
-TESSERA_FN u32 mk_bf4_e4m3(u32 a, u32 b, float inv) {
-    u16 q0 = mma::f2_e4m3x2(__uint_as_float(a << 16u) * inv,
-                            __uint_as_float(a & 0xFFFF0000u) * inv);
-    u16 q1 = mma::f2_e4m3x2(__uint_as_float(b << 16u) * inv,
-                            __uint_as_float(b & 0xFFFF0000u) * inv);
-    return u32(q0) | (u32(q1) << 16u);
-}
-
-TESSERA_FN u32 mk_f4_e4m3(float4 v, float inv) {
-    u16 q0 = mma::f2_e4m3x2(v.x * inv, v.y * inv);
-    u16 q1 = mma::f2_e4m3x2(v.z * inv, v.w * inv);
-    return u32(q0) | (u32(q1) << 16u);
-}
-
-TESSERA_FN u32 mk_f4_umax(float4 v) {
-    u32 a = __float_as_uint(v.x) & 0x7FFFFFFFu;
-    u32 b = __float_as_uint(v.y) & 0x7FFFFFFFu;
-    u32 c = __float_as_uint(v.z) & 0x7FFFFFFFu;
-    u32 d = __float_as_uint(v.w) & 0x7FFFFFFFu;
-    return max(max(a, b), max(c, d));
-}
-
 TESSERA_FN void mk_ld_bf16_16(const u8* x, u64 off, bool ok, uint4& h0, uint4& h1) {
     if (ok) {
         const u16* bp = reinterpret_cast<const u16*>(x) + off;
@@ -288,11 +245,11 @@ TESSERA_FN void mk_ld_bf16_16(const u8* x, u64 off, bool ok, uint4& h0, uint4& h
 }
 
 TESSERA_FN u32 mk_pack_bf16_16(uint4 h0, uint4 h1, bool ok, uint4& q) {
-    u32 m0 = mk_bmax_nan(mk_bmax_nan(h0.x & 0x7FFF7FFFu, h0.y & 0x7FFF7FFFu),
-                         mk_bmax_nan(h0.z & 0x7FFF7FFFu, h0.w & 0x7FFF7FFFu));
-    u32 m1 = mk_bmax_nan(mk_bmax_nan(h1.x & 0x7FFF7FFFu, h1.y & 0x7FFF7FFFu),
-                         mk_bmax_nan(h1.z & 0x7FFF7FFFu, h1.w & 0x7FFF7FFFu));
-    u32 m2 = mk_bmax_nan(m0, m1);
+    u32 m0 = lu_bmax_nan(lu_bmax_nan(h0.x & 0x7FFF7FFFu, h0.y & 0x7FFF7FFFu),
+                         lu_bmax_nan(h0.z & 0x7FFF7FFFu, h0.w & 0x7FFF7FFFu));
+    u32 m1 = lu_bmax_nan(lu_bmax_nan(h1.x & 0x7FFF7FFFu, h1.y & 0x7FFF7FFFu),
+                         lu_bmax_nan(h1.z & 0x7FFF7FFFu, h1.w & 0x7FFF7FFFu));
+    u32 m2 = lu_bmax_nan(m0, m1);
     u32 uam = max(m2 & 0xFFFFu, m2 >> 16u);
     uam = max(uam, __shfl_xor_sync(0xffffffffu, uam, 1));
     if (!ok) {
@@ -301,8 +258,8 @@ TESSERA_FN u32 mk_pack_bf16_16(uint4 h0, uint4 h1, bool ok, uint4& q) {
     }
     float inv = 1.0f;
     u32 sc = (uam > 0x7F80u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam << 16u), inv);
-    q = make_uint4(mk_bf4_e4m3(h0.x, h0.y, inv), mk_bf4_e4m3(h0.z, h0.w, inv),
-                   mk_bf4_e4m3(h1.x, h1.y, inv), mk_bf4_e4m3(h1.z, h1.w, inv));
+    q = make_uint4(lu_bf4_e4m3(h0.x, h0.y, inv), lu_bf4_e4m3(h0.z, h0.w, inv),
+                   lu_bf4_e4m3(h1.x, h1.y, inv), lu_bf4_e4m3(h1.z, h1.w, inv));
     return sc;
 }
 
@@ -318,7 +275,7 @@ TESSERA_FN u32 mk_quant_f32_16(const u8* x, u64 off, bool ok, uint4& q) {
         v2 = __ldg(reinterpret_cast<const float4*>(fp + 8u));
         v3 = __ldg(reinterpret_cast<const float4*>(fp + 12u));
     }
-    u32 uam = max(max(mk_f4_umax(v0), mk_f4_umax(v1)), max(mk_f4_umax(v2), mk_f4_umax(v3)));
+    u32 uam = max(max(lu_f4_umax(v0), lu_f4_umax(v1)), max(lu_f4_umax(v2), lu_f4_umax(v3)));
     uam = max(uam, __shfl_xor_sync(0xffffffffu, uam, 1));
     if (!ok) {
         q = make_uint4(0u, 0u, 0u, 0u);
@@ -326,8 +283,8 @@ TESSERA_FN u32 mk_quant_f32_16(const u8* x, u64 off, bool ok, uint4& q) {
     }
     float inv = 1.0f;
     u32 sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
-    q = make_uint4(mk_f4_e4m3(v0, inv), mk_f4_e4m3(v1, inv),
-                   mk_f4_e4m3(v2, inv), mk_f4_e4m3(v3, inv));
+    q = make_uint4(lu_f4_e4m3(v0, inv), lu_f4_e4m3(v1, inv),
+                   lu_f4_e4m3(v2, inv), lu_f4_e4m3(v3, inv));
     return sc;
 }
 
@@ -358,7 +315,7 @@ TESSERA_FN void mk_quant_fast(
         } else {
             sc = mk_quant_f32_16(x, off, ok, q);
         }
-        *reinterpret_cast<uint4*>(&sx[r][mk_sx_swiz(r, (bk << 1u) | sub)]) = q;
+        *reinterpret_cast<uint4*>(&sx[r][lu_swiz16(r, (bk << 1u) | sub)]) = q;
         u32 sc_hi = __shfl_xor_sync(0xffffffffu, sc, 2);
         if ((tid & 3u) == 0u) sxs[r] = (sc & 0xFFu) | ((sc_hi & 0xFFu) << 8u);
     } else {
@@ -376,7 +333,7 @@ TESSERA_FN void mk_quant_fast(
             } else {
                 sc0 = mk_quant_f32_16(x, row_off, r_ok, q0);
             }
-            *reinterpret_cast<uint4*>(&sx[r][mk_sx_swiz(r, sub)]) = q0;
+            *reinterpret_cast<uint4*>(&sx[r][lu_swiz16(r, sub)]) = q0;
         }
         u32 sc1;
         {
@@ -389,7 +346,7 @@ TESSERA_FN void mk_quant_fast(
             } else {
                 sc1 = mk_quant_f32_16(x, row_off + 32ull, ok1, q1);
             }
-            *reinterpret_cast<uint4*>(&sx[r][mk_sx_swiz(r, 2u | sub)]) = q1;
+            *reinterpret_cast<uint4*>(&sx[r][lu_swiz16(r, 2u | sub)]) = q1;
         }
         if (sub == 0u) sxs[r] = (sc0 & 0xFFu) | ((sc1 & 0xFFu) << 8u);
     }
@@ -436,13 +393,13 @@ TESSERA_FN void mk_mma_mx8_fast(
         b1[1] = __funnelshift_r(sw[rn1][w1 + 4u], sw[rn1][w1 + 5u], sh1);
 
         u32 a_buf[2][4];
-        mk_ldm4(a_buf[0], &sx[la_row][mk_sx_swiz(la_row, (bk << 1u) | la_half)]);
+        lu_ldm4(a_buf[0], &sx[la_row][lu_swiz16(la_row, (bk << 1u) | la_half)]);
 #pragma unroll
         for (u32 mi = 0u; mi < WM; mi++) {
             if (mi + 1u < WM) {
                 u32 mr_n = ((mi + 1u) << 4u) + la_row;
-                mk_ldm4(a_buf[(mi + 1u) & 1u],
-                        &sx[mr_n][mk_sx_swiz(mr_n, (bk << 1u) | la_half)]);
+                lu_ldm4(a_buf[(mi + 1u) & 1u],
+                        &sx[mr_n][lu_swiz16(mr_n, (bk << 1u) | la_half)]);
             }
             u32 sp = sxs[(mi << 4u) + sa_off];
             u32 sa = (bk == 0u) ? (sp & 0xFFu) : ((sp >> 8u) & 0xFFu);
@@ -482,8 +439,8 @@ TESSERA_FN void mk_mma_f16_fast(
             };
             u32 rn0 = n_base + (ni << 3u) + (t << 1u);
             u32 rn1 = rn0 + 1u;
-            float sb0 = mk_e8m0(reinterpret_cast<const u8*>(sw[rn0])[u32(w_ph[rn0]) + bk * 33u]);
-            float sb1 = mk_e8m0(reinterpret_cast<const u8*>(sw[rn1])[u32(w_ph[rn1]) + bk * 33u]);
+            float sb0 = lu_e8m0(reinterpret_cast<const u8*>(sw[rn0])[u32(w_ph[rn0]) + bk * 33u]);
+            float sb1 = lu_e8m0(reinterpret_cast<const u8*>(sw[rn1])[u32(w_ph[rn1]) + bk * 33u]);
 #pragma unroll
             for (u32 mi = 0u; mi < WM; mi++) {
                 u32 rm0 = (mi << 4u) + g;

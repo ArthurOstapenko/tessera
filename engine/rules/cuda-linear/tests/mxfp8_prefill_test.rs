@@ -485,7 +485,7 @@ fn prefill_knobs() {
     assert!(pfx(&p1.steps[0]).contains("#define CMX_EVICT 0"));
     assert!(pfx(&p1.steps[0]).contains("#define CMX_PREP_MIN_BLK 8"));
     assert!(pfx(&p1.steps[1]).contains("#define CMX_128_MIN_BLK 2"));
-    assert!(pfx(&p1.steps[2]).contains("#define CMX_RED_MIN_BLK 8"));
+    assert!(pfx(&p1.steps[2]).contains("#define CBF_RED_MIN_BLK 8"));
     let diff = |(a, b): (&tessera_lower::Step, &tessera_lower::Step)| {
         a.kernel.load_key() != b.kernel.load_key()
     };

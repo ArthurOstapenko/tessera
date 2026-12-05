@@ -4,6 +4,7 @@
 #include <tessera/1/epilogue>
 #include <tessera/1/mma>
 #include <tessera/1/matmul>
+#include "linear_util.cuh"
 
 #ifndef TESSERA_PREFILL_UTIL_CUH
 #define TESSERA_PREFILL_UTIL_CUH
@@ -15,17 +16,6 @@ using namespace tessera;
 namespace {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-
-TESSERA_FN u32 prefill_swiz16(u32 r, u32 c16) {
-    return (c16 ^ ((r >> 1u) & 3u)) << 2u;
-}
-
-TESSERA_FN void prefill_ldm4(u32 (&r)[4], const void* p) {
-    u32 addr = static_cast<u32>(__cvta_generic_to_shared(p));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(addr));
-}
 
 TESSERA_FN void prefill_cp4(void* smem, const void* gmem, bool pred) {
     u32 dst = static_cast<u32>(__cvta_generic_to_shared(smem));

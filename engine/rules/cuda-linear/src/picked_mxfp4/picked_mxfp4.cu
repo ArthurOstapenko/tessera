@@ -2,6 +2,7 @@
 
 #include <tessera/1/core>
 #include <tessera/1/mma>
+#include "linear_util.cuh"
 
 #define MX4_WIDE_THREADS 128
 #ifndef MX4_WIDE_BLK
@@ -27,15 +28,6 @@
 using namespace tessera;
 
 namespace {
-
-TESSERA_FN float mx4_warp_sum(float v) {
-    v += __shfl_down_sync(0xFFFFFFFFu, v, 16u);
-    v += __shfl_down_sync(0xFFFFFFFFu, v, 8u);
-    v += __shfl_down_sync(0xFFFFFFFFu, v, 4u);
-    v += __shfl_down_sync(0xFFFFFFFFu, v, 2u);
-    v += __shfl_down_sync(0xFFFFFFFFu, v, 1u);
-    return v;
-}
 
 // E8M0 scale: raw exponent byte << 23 (0 -> 0.0, 255 -> +inf).
 TESSERA_FN float mx4_e8m0(u32 eb) { return __uint_as_float(eb << 23u); }
@@ -76,29 +68,6 @@ TESSERA_FN void mx4_decode8_scaled(u32 q, float sc, float4& w0, float4& w1) {
                      mma::f16_to_f32(h26 & 0xFFFFu) * sc, mma::f16_to_f32(h37 & 0xFFFFu) * sc);
     w1 = make_float4(mma::f16_to_f32(h04 >> 16u) * sc, mma::f16_to_f32(h15 >> 16u) * sc,
                      mma::f16_to_f32(h26 >> 16u) * sc, mma::f16_to_f32(h37 >> 16u) * sc);
-#endif
-}
-
-TESSERA_FN u64 mx4_l2_policy() {
-    u64 pol = 0ull;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-#endif
-    return pol;
-}
-
-TESSERA_FN uint4 mx4_ld4_stream(const void* ptr, u64 pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint4 out;
-    asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
-        : "l"(ptr), "l"(pol));
-    return out;
-#else
-    (void)pol;
-    u32 d[4];
-    mma::ld_nc_v4(static_cast<const u8*>(ptr), d);
-    return make_uint4(d[0], d[1], d[2], d[3]);
 #endif
 }
 
@@ -176,7 +145,7 @@ TESSERA_FN void mx4_tail_blocks(float acc[M], u32* sm_u32, const mma::x_t* __res
     if ((k & 512u) != 0u) {
         const u8* p = w + row_off + u64(chunks) * 544ull;
         if (lane < 17u) {
-            *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = mx4_ld4_stream(p + (lane << 4u), pol);
+            *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = lu_ld_evict4(p + (lane << 4u), pol);
         }
         __syncwarp();
         mx4_accum8<M, 2u, 2u>(acc, sm_u32, reinterpret_cast<const u8*>(sm_u32), 0u, x, x_off,
@@ -208,8 +177,8 @@ TESSERA_FN void mx4_tail_blocks(float acc[M], u32* sm_u32, const mma::x_t* __res
 TESSERA_FN void mx4_prefetch_544(const u8* w0_a, u32 ch, u32 lane, u32 tail_lanes, u64 pol,
                                  uint4& lo, uint4& hi) {
     const u8* p = w0_a + u64(ch) * 544ull;
-    lo = mx4_ld4_stream(p + (lane << 4u), pol);
-    if (lane < tail_lanes) hi = mx4_ld4_stream(p + 512u + (lane << 4u), pol);
+    lo = lu_ld_evict4(p + (lane << 4u), pol);
+    if (lane < tail_lanes) hi = lu_ld_evict4(p + 512u + (lane << 4u), pol);
 }
 
 // Streams strided 1024-elem (544B) MXFP4 weight chunks with software prefetch.
@@ -230,7 +199,7 @@ TESSERA_FN void mx4_row_accum(float acc[M], u32* sm_u32, const mma::x_t* __restr
     u32 tail_lanes = (align_rem == 0u) ? 2u : 3u;
     const u8* w0_a = w + (row_off - u64(align_rem));
 #endif
-    u64 pol = mx4_l2_policy();
+    u64 pol = lu_evict_pol();
     uint4 cur0, cur1;
     if (start_ch < chunks) mx4_prefetch_544(w0_a, start_ch, lane, tail_lanes, pol, cur0, cur1);
 #pragma unroll 1
@@ -274,7 +243,7 @@ TESSERA_FN void mx4_dec_nar_run(const mma::x_t* __restrict__ x, const u8* __rest
     u64 x_off[1] = {u64(row / repeat) * u64(k)};
     float acc[1];
     mx4_row_accum<1u, WARPS>(acc, sm_buf[warp], x, x_off, w, w_row, k, warp, lane, warp == 0u);
-    float s = mx4_warp_sum(acc[0]);
+    float s = lu_warp_sum(acc[0]);
     if (lane == 0u) sm_red[warp] = s;
     prim::block_sync();
     if (warp == 0u) {
@@ -302,7 +271,7 @@ TESSERA_FN void mx4_grp_finish(u32* sm_u32, const mma::x_t* __restrict__ x,
     mx4_row_accum<NR, 1u>(acc, sm_u32, x, x_off, w, w_row, k, 0u, lane, true);
 #pragma unroll
     for (u32 r = 0u; r < NR; r++) {
-        float s = mx4_warp_sum(acc[r]);
+        float s = lu_warp_sum(acc[r]);
         if (lane == 0u) mma::store_y(out, u64(rids[r]) * u64(n) + u64(col), mx4_finish(s));
     }
 }
@@ -358,7 +327,7 @@ cuda_picked_mxfp4_dec_wide(const mma::x_t* __restrict__ x, const u8* __restrict_
     u64 x_off[1] = {u64(row / repeat) * u64(k)};
     float acc[1];
     mx4_row_accum<1u, 1u>(acc, sm_buf[warp], x, x_off, w, w_row, k, 0u, lane, true);
-    float s = mx4_warp_sum(acc[0]);
+    float s = lu_warp_sum(acc[0]);
     if (lane == 0u) mma::store_y(out, u64(row) * u64(n) + u64(col), mx4_finish(s));
 }
 #endif

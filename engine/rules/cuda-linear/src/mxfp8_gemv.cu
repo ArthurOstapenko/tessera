@@ -1,5 +1,6 @@
 #include <tessera/1/core>
 #include <tessera/1/mma>
+#include "linear_util.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -7,49 +8,16 @@ using namespace tessera;
 
 namespace {
 
-TESSERA_FN float mxg_warp_sum(float v) {
-#pragma unroll
-    for (u32 off = 16u; off > 0u; off >>= 1u) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
-    return v;
-}
-
-TESSERA_FN u64 mxg_evict_pol() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u64 pol;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ull;
-#endif
-}
-
 template <int LOAD_HINT>
 TESSERA_FN uint4 mxg_ld4(const void* p, u64 pol) {
     if constexpr (LOAD_HINT == 1) {
         (void)pol;
-        uint4 v;
-        asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
-            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-            : "l"(p));
-        return v;
+        return lu_ld_cs4(p);
     } else if constexpr (LOAD_HINT == 2) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        uint4 v;
-        asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-            : "l"(p), "l"(pol));
-        return v;
-#else
-        (void)pol;
-        u32 d[4];
-        mma::ld_nc_v4(static_cast<const u8*>(p), d);
-        return make_uint4(d[0], d[1], d[2], d[3]);
-#endif
+        return lu_ld_evict4(p, pol);
     } else {
         (void)pol;
-        u32 d[4];
-        mma::ld_nc_v4(static_cast<const u8*>(p), d);
-        return make_uint4(d[0], d[1], d[2], d[3]);
+        return lu_ld_nc4(p);
     }
 }
 
@@ -74,7 +42,7 @@ TESSERA_FN float mxg_accum8_l1(float acc, const u32* sm_u32, const u8* sm_u8,
 #pragma unroll UNROLL
     for (u32 step = 0u; step < STEPS; step++) {
         u32 eb = sm_u8[b_off + step * 264u];
-        float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7fc00000u : (eb << 23u)));
+        float sc = lu_e8m0(eb);
         u32 wi = w_idx + step * 66u;
         u32 q0 = sm_u32[wi];
         u32 q1 = sm_u32[wi + 1u];
@@ -111,7 +79,7 @@ TESSERA_FN float mxg_tail256(float acc, const mma::x_t* __restrict__ x, const u8
     const u8* blk =
         w + (u64(row) * u64(k >> 5) + u64(base >> 5) + u64(lane >> 2)) * 33ull;
     u32 eb = u32(blk[0]);
-    float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7fc00000u : (eb << 23u)));
+    float sc = lu_e8m0(eb);
     const u8* qp = blk + 1u + ((lane & 3u) << 3);
     u64 col = u64(base) + u64(lane << 3);
 #pragma unroll 1
@@ -140,7 +108,7 @@ TESSERA_FN float mxg_row_accum(u32* sm_u32, const mma::x_t* __restrict__ x,
     u32* sm_m_u32 = align16 ? sm_u32 : (sm_u32 + 2u);
     const u8* sm_m_u8 = reinterpret_cast<const u8*>(sm_m_u32);
     u32 tail_lanes = align16 ? 1u : 2u;
-    u64 pol = (LOAD_HINT == 2) ? mxg_evict_pol() : 0ull;
+    u64 pol = (LOAD_HINT == 2) ? lu_evict_pol() : 0ull;
 
     float acc = 0.0f;
     uint4 cur0, cur1;
@@ -187,7 +155,7 @@ tessera_gemv_mxfp8_relu2(const mma::x_t* __restrict__ x, const u8* __restrict__ 
     if (row0 >= n) return;
     constexpr u32 UNROLL = (GEMV_MXFP8_RELU2_UNROLL < 2) ? 1u : 2u;
     float acc = mxg_row_accum<GEMV_MXFP8_RELU2_LOAD, UNROLL>(sm_buf[warp], x, w, row0, k, lane);
-    float s0 = mxg_warp_sum(acc);
+    float s0 = lu_warp_sum(acc);
     if (lane == 0u) {
         float r = fmaxf(mxg_round_mid(s0), 0.0f);
         mma::store_y(out, row0, r * r);

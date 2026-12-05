@@ -114,20 +114,12 @@ struct CudaSplitReduce {
 }
 
 fn split_red_source(r: &CudaSplitReduce) -> Source {
-    let key = if r.mxfp8 {
-        "CMX_RED_MIN_BLK"
-    } else {
-        "CBF_RED_MIN_BLK"
-    };
     let defs = io_defs(
-        r.min_blocks.map(|v| (key, v as usize)),
+        r.min_blocks.map(|v| ("CBF_RED_MIN_BLK", v as usize)),
         false,
         r.y_bf16,
         r.o_bf16,
     );
-    if r.mxfp8 {
-        return mxfp8_prefill_source_with("cuda_mxfp8_reduce", defs);
-    }
     let entry = match r.mode {
         0 => "cuda_bf16_red_plain",
         EPI_SIGMOID => "cuda_bf16_red_sig",
@@ -221,7 +213,7 @@ tessera_device::device_module!(
     pub(crate) mxfp8_prefill_source_with = Cuda(
         "mxfp8_prefill.kernel",
         SRC,
-        &[("prefill_util.cuh", include_str!("../prefill_util.cuh"))]
+        crate::PREFILL_UTIL
     )
 );
 

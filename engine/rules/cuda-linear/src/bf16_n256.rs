@@ -29,7 +29,7 @@ tessera_device::device_module!(
     pub(crate) bf16_n256_source_with = Cuda(
         "bf16_n256.kernel",
         SRC,
-        &[("prefill_util.cuh", include_str!("prefill_util.cuh"))]
+        crate::PREFILL_UTIL
     )
 );
 

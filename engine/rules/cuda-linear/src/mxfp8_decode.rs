@@ -28,7 +28,7 @@ pub(crate) const MAX_K: usize = (u32::MAX as usize) - 1024;
 
 tessera_device::device_module!(
     mxfp8_decode_source,
-    mxfp8_decode_source_with = Cuda("mxfp8_decode.kernel", SRC, &[])
+    mxfp8_decode_source_with = Cuda("mxfp8_decode.kernel", SRC, crate::LINEAR_UTIL)
 );
 
 tessera_lower::knob_table! {

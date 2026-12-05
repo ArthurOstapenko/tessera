@@ -35,17 +35,17 @@ TESSERA_FN void cbf_mma_stage(
 #pragma unroll
         for (u32 q = 0u; q < 2u; q++) {
             u32 br = m_base + (q << 4u) + lbr, tmp[4];
-            prefill_ldm4(tmp, &sx[br][prefill_swiz16(br, (kk << 1u) | lbh)]);
+            lu_ldm4(tmp, &sx[br][lu_swiz16(br, (kk << 1u) | lbh)]);
             b[q << 1u][0] = tmp[0]; b[q << 1u][1] = tmp[1];
             b[(q << 1u) + 1u][0] = tmp[2]; b[(q << 1u) + 1u][1] = tmp[3];
         }
-        { u32 ar0 = n_base + lar; prefill_ldm4(a_cur, &sw[ar0][prefill_swiz16(ar0, (kk << 1u) | lah)]); }
+        { u32 ar0 = n_base + lar; lu_ldm4(a_cur, &sw[ar0][lu_swiz16(ar0, (kk << 1u) | lah)]); }
 #pragma unroll
         for (u32 ni = 0u; ni < 4u; ni++) {
             u32 a_nxt[4];
             if (ni < 3u) {
                 u32 arn = n_base + ((ni + 1u) << 4u) + lar;
-                prefill_ldm4(a_nxt, &sw[arn][prefill_swiz16(arn, (kk << 1u) | lah)]);
+                lu_ldm4(a_nxt, &sw[arn][lu_swiz16(arn, (kk << 1u) | lah)]);
             }
 #pragma unroll
             for (u32 mi = 0u; mi < 4u; mi++) prefill_mma_bf16(acc[ni][mi], a_cur, b[mi]);
@@ -94,7 +94,7 @@ TESSERA_FN void cbf_n256_run(
     if (p >= ks || blockIdx.y >= mb) return;
     u32 r0 = blockIdx.y << 7u, m_base = wm << 5u, n_base = wn << 6u, steps = (k + 31u) >> 5u;
     u32 s0 = SPLIT ? ((p * steps) / ks) : 0u, s1 = SPLIT ? (((p + 1u) * steps) / ks) : steps;
-    u32 tr = tid >> 2u, tc = tid & 3u, tsw = prefill_swiz16(tr, tc);
+    u32 tr = tid >> 2u, tc = tid & 3u, tsw = lu_swiz16(tr, tc);
     u32 okm = u32(tr < n) | (u32(tr + 128u < n) << 1u) | (u32(r0 + tr < m) << 2u);
     const u16 *w0 = w + u64(tr) * k, *w1 = w0 + u64(128u) * k;
     const mma::x_t* xp = x + u64(r0 + tr) * k;

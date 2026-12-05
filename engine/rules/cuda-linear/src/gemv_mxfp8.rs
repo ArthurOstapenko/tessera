@@ -35,7 +35,7 @@ pub(crate) fn check_bounds(n: usize, k: usize) -> Option<()> {
 
 tessera_device::device_module!(
     mxfp8_gemv_source,
-    mxfp8_gemv_source_with = Cuda("mxfp8_gemv.kernel", MXFP8_GEMV, &[])
+    mxfp8_gemv_source_with = Cuda("mxfp8_gemv.kernel", MXFP8_GEMV, crate::LINEAR_UTIL)
 );
 
 tessera_lower::knob_table! {

@@ -15,10 +15,6 @@ using namespace tessera;
 #ifndef CMX_128_MIN_BLK
 #define CMX_128_MIN_BLK 2
 #endif
-#define CMX_RED_THREADS 256
-#ifndef CMX_RED_MIN_BLK
-#define CMX_RED_MIN_BLK 4
-#endif
 #ifndef CMX_EVICT
 #define CMX_EVICT 1
 #endif
@@ -29,21 +25,6 @@ namespace {
 #define CMX_BLACKWELL 0
 #endif
 #if CMX_BLACKWELL
-#if !defined(X_BF16)
-TESSERA_FN u32 cmx_f4_umax(float4 v) {
-    return max(max(__float_as_uint(v.x) & 0x7FFFFFFFu, __float_as_uint(v.y) & 0x7FFFFFFFu),
-               max(__float_as_uint(v.z) & 0x7FFFFFFFu, __float_as_uint(v.w) & 0x7FFFFFFFu));
-}
-TESSERA_FN u32 cmx_f4_e4m3(float4 v, float inv) {
-    return u32(mma::f2_e4m3x2(v.x * inv, v.y * inv)) | (u32(mma::f2_e4m3x2(v.z * inv, v.w * inv)) << 16u);
-}
-#else
-TESSERA_FN u32 cmx_bf4_e4m3(u32 a, u32 b, float inv) {
-    return u32(mma::f2_e4m3x2(__uint_as_float(a << 16u) * inv, __uint_as_float(a & 0xFFFF0000u) * inv))
-         | (u32(mma::f2_e4m3x2(__uint_as_float(b << 16u) * inv, __uint_as_float(b & 0xFFFF0000u) * inv)) << 16u);
-}
-TESSERA_FN u32 cmx_bmax_nan(u32 a, u32 b) { u32 r; asm("max.NaN.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r; }
-#endif
 TESSERA_FN u32 cmx_pack_sc4(u32 e) {
     return (e & 0xFFu) | ((__shfl_down_sync(0xFFFFFFFFu, e, 2u) & 0xFFu) << 8u)
          | ((__shfl_down_sync(0xFFFFFFFFu, e, 4u) & 0xFFu) << 16u) | ((__shfl_down_sync(0xFFFFFFFFu, e, 6u) & 0xFFu) << 24u);
@@ -85,7 +66,7 @@ TESSERA_FN void cmx_run_k32(const u32 (*sw_st)[20], const u32 (*sx_st)[16], cons
         sa[ni] = u32(reinterpret_cast<const u8*>((idx.t & 1u) ? sw1 : sw0)[b_off]);
         cmx_load_fa<SH>(sw0, sw1, w_base, idx.t, fa[ni]);
     }
-    u32 sx_base = cmx_smem(&sx_st[idx.m_base + idx.lb_row][prefill_swiz16(idx.lb_row, C_BASE | idx.lb_half)]), fb[4];
+    u32 sx_base = cmx_smem(&sx_st[idx.m_base + idx.lb_row][lu_swiz16(idx.lb_row, C_BASE | idx.lb_half)]), fb[4];
 #pragma unroll
     for (u32 q = 0u; q < QN; q++) {
         cmx_ldm4_off(fb, sx_base + (q << 10u));
@@ -319,14 +300,14 @@ void cuda_mxfp8_prep(const mma::x_t* __restrict__ x, float* __restrict__ out, u3
         h0 = *reinterpret_cast<const uint4*>(bp); h1 = *reinterpret_cast<const uint4*>(bp + 8u);
 #endif
     }
-    u32 m0 = cmx_bmax_nan(cmx_bmax_nan(h0.x & 0x7FFF7FFFu, h0.y & 0x7FFF7FFFu), cmx_bmax_nan(h0.z & 0x7FFF7FFFu, h0.w & 0x7FFF7FFFu));
-    u32 m1 = cmx_bmax_nan(cmx_bmax_nan(h1.x & 0x7FFF7FFFu, h1.y & 0x7FFF7FFFu), cmx_bmax_nan(h1.z & 0x7FFF7FFFu, h1.w & 0x7FFF7FFFu));
-    u32 m2 = cmx_bmax_nan(m0, m1), uam = max(m2 & 0xFFFFu, m2 >> 16u);
+    u32 m0 = lu_bmax_nan(lu_bmax_nan(h0.x & 0x7FFF7FFFu, h0.y & 0x7FFF7FFFu), lu_bmax_nan(h0.z & 0x7FFF7FFFu, h0.w & 0x7FFF7FFFu));
+    u32 m1 = lu_bmax_nan(lu_bmax_nan(h1.x & 0x7FFF7FFFu, h1.y & 0x7FFF7FFFu), lu_bmax_nan(h1.z & 0x7FFF7FFFu, h1.w & 0x7FFF7FFFu));
+    u32 m2 = lu_bmax_nan(m0, m1), uam = max(m2 & 0xFFFFu, m2 >> 16u);
     uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
     if (ok) {
         float inv = 1.0f;
         e = (uam > 0x7F80u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam << 16u), inv);
-        q = make_uint4(cmx_bf4_e4m3(h0.x, h0.y, inv), cmx_bf4_e4m3(h0.z, h0.w, inv), cmx_bf4_e4m3(h1.x, h1.y, inv), cmx_bf4_e4m3(h1.z, h1.w, inv));
+        q = make_uint4(lu_bf4_e4m3(h0.x, h0.y, inv), lu_bf4_e4m3(h0.z, h0.w, inv), lu_bf4_e4m3(h1.x, h1.y, inv), lu_bf4_e4m3(h1.z, h1.w, inv));
     }
 #else
     float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), v1 = v0, v2 = v0, v3 = v0;
@@ -340,17 +321,17 @@ void cuda_mxfp8_prep(const mma::x_t* __restrict__ x, float* __restrict__ out, u3
         v2 = *reinterpret_cast<const float4*>(fp + 8u); v3 = *reinterpret_cast<const float4*>(fp + 12u);
 #endif
     }
-    u32 uam = max(max(cmx_f4_umax(v0), cmx_f4_umax(v1)), max(cmx_f4_umax(v2), cmx_f4_umax(v3)));
+    u32 uam = max(max(lu_f4_umax(v0), lu_f4_umax(v1)), max(lu_f4_umax(v2), lu_f4_umax(v3)));
     uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
     if (ok) {
         float inv = 1.0f;
         e = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
-        q = make_uint4(cmx_f4_e4m3(v0, inv), cmx_f4_e4m3(v1, inv), cmx_f4_e4m3(v2, inv), cmx_f4_e4m3(v3, inv));
+        q = make_uint4(lu_f4_e4m3(v0, inv), lu_f4_e4m3(v1, inv), lu_f4_e4m3(v2, inv), lu_f4_e4m3(v3, inv));
     }
 #endif
     u32 s = (pair << 1u) | (sub8 >> 2u), c16 = sub8 & 3u, ns = k >> 6u;
     u32* dst_tile = reinterpret_cast<u32*>(out) + (u64(by) * ns + s) * 2048ull;
-    *reinterpret_cast<uint4*>(&dst_tile[(r_in_128 << 4u) + prefill_swiz16(r_in_128, c16)]) = q;
+    *reinterpret_cast<uint4*>(&dst_tile[(r_in_128 << 4u) + lu_swiz16(r_in_128, c16)]) = q;
     u32 sc4 = cmx_pack_sc4(e);
     if (sub8 == 0u) sm_xs[row_in_32] = sc4;
     prim::block_sync();
@@ -408,26 +389,4 @@ void cuda_mxfp8_multi_reduce_m3(const float* __restrict__ part, mma::y_t* __rest
 #undef CMX_EPI_ENTRY
 #undef CMX_PLAIN_ENTRY
 #undef CMX_BODY
-extern "C" __global__ __launch_bounds__(CMX_RED_THREADS, CMX_RED_MIN_BLK)
-void cuda_mxfp8_reduce(const float* __restrict__ part, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 ks, u32 mode) {
-#if CMX_BLACKWELL
-    u64 idx = u64(blockIdx.x) * 256ull + threadIdx.x;
-    u32 n4 = n >> 2u;
-    if (idx >= u64(m) * n4) return;
-    u32 row = u32(idx / n4), col = u32(idx - u64(row) * n4) << 2u;
-    u64 off = u64(row) * n + col, mn = u64(m) * n;
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (u32 p = 0u; p < ks; p++) { float4 s = *reinterpret_cast<const float4*>(part + u64(p) * mn + off); acc.x += s.x; acc.y += s.y; acc.z += s.z; acc.w += s.w; }
-    if (mode == 0u) { prefill_st_cs4(out + off, acc); }
-    else {
-        float b[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        u32 code = epi::code(mode);
-        if (code == EPI_BIAS_ADD) matmul::load_b4(bias_p, col, epi::bias_bf16(mode), b);
-        else if (epi::per_col(code)) mma::load_o4(other + col, b);
-        prefill_epi_st4(out, other, off, b, acc, mode);
-    }
-#else
-    (void)part; (void)other; (void)bias_p; (void)out; (void)m; (void)n; (void)ks; (void)mode;
-#endif
-}
 #endif  // TESSERA_CUDA

@@ -86,14 +86,6 @@ TESSERA_FN float mk_fma8(float acc, float4 w0, float4 w1, float4 x0, float4 x1) 
     return fmaf(w1.x, x1.x, fmaf(w1.y, x1.y, fmaf(w1.z, x1.z, fmaf(w1.w, x1.w, acc))));
 }
 
-TESSERA_FN float mk_warp_sum(float v) {
-#pragma unroll
-    for (u32 d = 16u; d > 0u; d >>= 1u) {
-        v += __shfl_xor_sync(0xffffffffu, v, static_cast<int>(d));
-    }
-    return v;
-}
-
 TESSERA_FN float mk_mix_val(float dot, float hv, u32 flags) {
     if ((flags & MK_R_MM) != 0u) dot = mk_r_bf16(dot);
     float sig = 1.0f / (1.0f + expf(-dot));
@@ -167,7 +159,7 @@ TESSERA_FN void mk_stream(
             if (rg < nblk) {
                 const u8* gp = rp + u64(rg) * 33ull;
                 bool safe_word = not_last_row || (rg + 1u < nblk) || (ro + (reg_x8 ? 8u : 16u) < 32u);
-                float sc = mk_e8m0(__ldg(gp));
+                float sc = lu_e8m0(__ldg(gp));
                 float dot;
                 if (reg_x8) {
                     uint2 q = mk_ld_u8x8(gp + 1u + ro, safe_word);
@@ -185,7 +177,7 @@ TESSERA_FN void mk_stream(
                 if (g < nblk) {
                     const u8* gp = rp + u64(g) * 33ull;
                     bool safe_word = not_last_row || (g + 1u < nblk) || (half == 0u);
-                    float sc = mk_e8m0(__ldg(gp));
+                    float sc = lu_e8m0(__ldg(gp));
                     uint4 q = mk_ld_u8x16(gp + 1u + (half << 4u), safe_word);
                     float4 w0 = prim::from_e4m3x4(q.x);
                     float4 w1 = prim::from_e4m3x4(q.y);
@@ -209,7 +201,7 @@ TESSERA_FN void mk_stream(
 
 #pragma unroll
         for (u32 r = 0u; r < RM; r++) {
-            if (r < active_m) acc[r] = mk_warp_sum(acc[r]);
+            if (r < active_m) acc[r] = lu_warp_sum(acc[r]);
         }
 
         if (lane == 0u) {
@@ -402,8 +394,8 @@ TESSERA_FN void mk_mma_f16(
             };
             u32 rn0 = n_base + (ni << 3u) + (t << 1u);
             u32 rn1 = rn0 + 1u;
-            float sb0 = mk_e8m0(reinterpret_cast<const u8*>(sw[rn0])[u32(w_ph[rn0]) + bk * 33u]);
-            float sb1 = mk_e8m0(reinterpret_cast<const u8*>(sw[rn1])[u32(w_ph[rn1]) + bk * 33u]);
+            float sb0 = lu_e8m0(reinterpret_cast<const u8*>(sw[rn0])[u32(w_ph[rn0]) + bk * 33u]);
+            float sb1 = lu_e8m0(reinterpret_cast<const u8*>(sw[rn1])[u32(w_ph[rn1]) + bk * 33u]);
 #pragma unroll
             for (u32 mi = 0u; mi < WM; mi++) {
                 float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};

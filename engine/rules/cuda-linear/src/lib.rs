@@ -19,6 +19,16 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
 use tessera_lower::{T, Term, Tree};
 
 tessera_lower::kernel_header!("mxfp8_k32_tc.cuh");
+tessera_lower::kernel_header!("linear_util.cuh");
+
+/// Included texts for `device_module!` files that use the shared helpers.
+pub(crate) const LINEAR_UTIL: &[(&str, &str)] =
+    &[("linear_util.cuh", include_str!("linear_util.cuh"))];
+/// Included texts for the prefill matmul files.
+pub(crate) const PREFILL_UTIL: &[(&str, &str)] = &[
+    LINEAR_UTIL[0],
+    ("prefill_util.cuh", include_str!("prefill_util.cuh")),
+];
 
 pub(crate) struct MatmulSite {
     pub(crate) x_t: T,

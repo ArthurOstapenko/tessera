@@ -2,6 +2,7 @@
 
 #include <tessera/1/core>
 #include <tessera/1/mma>
+#include "linear_util.cuh"
 
 #ifndef MN_WARPS
 #define MN_WARPS 8u
@@ -32,38 +33,6 @@ namespace mn {
 
 using namespace tessera;
 
-TESSERA_FN float warp_sum(float v) {
-#pragma unroll
-    for (u32 off = 16u; off > 0u; off >>= 1u) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
-    }
-    return v;
-}
-
-TESSERA_FN uint4 ld_nc4(const void* p) {
-    u32 d[4];
-    mma::ld_nc_v4(static_cast<const u8*>(p), d);
-    return make_uint4(d[0], d[1], d[2], d[3]);
-}
-
-TESSERA_FN uint4 ld_cs4(const void* p) {
-    uint4 v;
-    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-        : "l"(p));
-    return v;
-}
-
-TESSERA_FN u64 evict_pol() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u64 pol;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ull;
-#endif
-}
-
 TESSERA_FN uint4 ld_evict4(const void* p, u64 pol) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint4 v;
@@ -73,19 +42,19 @@ TESSERA_FN uint4 ld_evict4(const void* p, u64 pol) {
     return v;
 #else
     (void)pol;
-    return ld_nc4(p);
+    return lu_ld_nc4(p);
 #endif
 }
 
 TESSERA_FN uint4 ld4(const void* p, u64 pol) {
 #if MN_LOAD == 1
     (void)pol;
-    return ld_cs4(p);
+    return lu_ld_cs4(p);
 #elif MN_LOAD == 2
     return ld_evict4(p, pol);
 #else
     (void)pol;
-    return ld_nc4(p);
+    return lu_ld_nc4(p);
 #endif
 }
 
@@ -134,7 +103,7 @@ TESSERA_FN void multi_run(const mma::x_t* x, const u8* w, mma::y_t* out, u32 row
     const u8* w0 = w + u64(row) * u64(k >> 5u) * 33ull;
     u32* sm_u32 = sm_buf[warp];
     u8* sm_u8 = reinterpret_cast<u8*>(sm_u32);
-    u64 pol = (MN_LOAD == 2u) ? evict_pol() : 0ull;
+    u64 pol = (MN_LOAD == 2u) ? lu_evict_pol() : 0ull;
     float acc = 0.0f;
     uint4 cur0, cur1, cur2;
     auto prefetch = [&](u32 ch) {
@@ -162,7 +131,7 @@ TESSERA_FN void multi_run(const mma::x_t* x, const u8* w, mma::y_t* out, u32 row
         if constexpr (WARPS > 1u) prim::block_sync();
     }
     if (live) {
-        float s = warp_sum(acc);
+        float s = lu_warp_sum(acc);
         if (lane == 0u) mma::store_y(out, row, s);
     }
 }
@@ -187,7 +156,7 @@ extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void tessera_mxf
     const u8* w0 = w + u64(row) * u64(k >> 5u) * 33ull;
     u32* sm_u32 = sm_buf[warp];
     u8* sm_u8 = reinterpret_cast<u8*>(sm_u32);
-    u64 pol = (MN_LOAD == 2u) ? mn::evict_pol() : 0ull;
+    u64 pol = (MN_LOAD == 2u) ? lu_evict_pol() : 0ull;
     float acc = 0.0f;
     for (u32 ch = warp; ch < chunks; ch += MN_WARPS) {
         if (ch >= MN_WARPS) __syncwarp();
@@ -207,7 +176,7 @@ extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void tessera_mxf
             acc = mn::mxfp8_dot(acc, sm_u32, sm_u8, xv, step, lane);
         }
     }
-    float ws = mn::warp_sum(acc);
+    float ws = lu_warp_sum(acc);
     if (lane == 0u) part[warp] = ws;
     prim::block_sync();
     if (threadIdx.x == 0u) {

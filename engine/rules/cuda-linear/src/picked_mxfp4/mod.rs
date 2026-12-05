@@ -26,7 +26,7 @@ pub(crate) const MAX_K: usize = (u32::MAX as usize) - 1024;
 
 tessera_device::device_module!(
     picked_mxfp4_source,
-    picked_mxfp4_source_with = Cuda("picked_mxfp4.kernel", SRC, &[])
+    picked_mxfp4_source_with = Cuda("picked_mxfp4.kernel", SRC, crate::LINEAR_UTIL)
 );
 
 tessera_lower::knob_table! {

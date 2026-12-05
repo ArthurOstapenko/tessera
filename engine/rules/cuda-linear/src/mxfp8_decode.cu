@@ -2,6 +2,7 @@
 #include <tessera/1/core>
 #include <tessera/1/epilogue>
 #include <tessera/1/mma>
+#include "linear_util.cuh"
 #ifndef MXD_EVICT
 #define MXD_EVICT 1
 #endif
@@ -26,27 +27,18 @@
 #if defined(TESSERA_CUDA)
 using namespace tessera;
 namespace {
-TESSERA_FN float mxd_warp_sum(float v) {
-    for (u32 o = 16u; o > 0u; o >>= 1u) v += __shfl_down_sync(0xFFFFFFFFu, v, o);
-    return v;
-}
 struct MxdStream {
     u64 pol;
     TESSERA_FN MxdStream() : pol(0ull) {
-#if MXD_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+#if MXD_EVICT
+        pol = lu_evict_pol();
 #endif
     }
     TESSERA_FN uint4 load4(const void* ptr) const {
-#if MXD_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        uint4 out;
-        asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-            : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w) : "l"(ptr), "l"(pol));
-        return out;
+#if MXD_EVICT
+        return lu_ld_evict4(ptr, pol);
 #else
-        u32 d[4];
-        mma::ld_nc_v4(static_cast<const u8*>(ptr), d);
-        return make_uint4(d[0], d[1], d[2], d[3]);
+        return lu_ld_nc4(ptr);
 #endif
     }
 };
@@ -77,7 +69,7 @@ TESSERA_FN void mxd_accum8(
 #pragma unroll UNROLL
     for (u32 step = 0u; step < STEPS; step++) {
         u32 eb = sm_u8[b_off0 + step * 264u];
-        float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7fc00000u : (eb << 23u)));
+        float sc = lu_e8m0(eb);
         uint2 qw = mxd_ld_sm2(sm_u32, w0_idx + step * 66u, sh);
         u64 col = col0 + u64(step << 8);
 #if defined(X_BF16)
@@ -115,7 +107,7 @@ TESSERA_FN void mxd_tail256(
     u64 row_off = u64(row) * (u64(k >> 5) * 33ull);
     const u8* bp = w + row_off + u64(k_base >> 5) * 33ull + u64(lane >> 2) * 33ull;
     u32 eb = bp[0];
-    float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7fc00000u : (eb << 23u)));
+    float sc = lu_e8m0(eb);
     const u8* qp = bp + 1u + ((lane & 3u) << 3);
     u64 col0 = u64(k_base) + u64(lane << 3);
 #pragma unroll 1
@@ -206,7 +198,7 @@ TESSERA_FN void mxd_wide_run(
     mxd_row_accum<M, 1u, true>(acc, sm_buf[warp], x, w, row, k, 0u, lane, true);
 #pragma unroll
     for (u32 r = 0u; r < M; r++) {
-        float s = mxd_warp_sum(acc[r]);
+        float s = lu_warp_sum(acc[r]);
         if (lane == 0u) mma::store_y(out, u64(r) * u64(n) + u64(row), mxd_epi(s, mode, other, r, row, n));
     }
 }
@@ -224,7 +216,7 @@ TESSERA_FN void mxd_nar_run(
     mxd_row_accum<M, W_WARPS, (W_WARPS == 4u)>(acc, sm_buf[warp], x, w, row, k, warp, lane, warp == 0u);
 #pragma unroll
     for (u32 r = 0u; r < M; r++) {
-        float ws = mxd_warp_sum(acc[r]);
+        float ws = lu_warp_sum(acc[r]);
         if (lane == 0u) part[r][warp] = ws;
     }
     prim::block_sync();

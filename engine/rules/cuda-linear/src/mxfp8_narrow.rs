@@ -19,7 +19,7 @@ const MIN_MULTI_N: usize = 512;
 
 tessera_device::device_module!(
     cuda_text,
-    cuda_source_with = Cuda("mxfp8_narrow.kernel", SRC, &[])
+    cuda_source_with = Cuda("mxfp8_narrow.kernel", SRC, crate::LINEAR_UTIL)
 );
 
 tessera_lower::knob_table! {
