@@ -31,19 +31,28 @@ const PF_HAS_SIGNS_OUT: u32 = 1 << 0;
 const PF_SIGNS_OUT_BF16: u32 = 1 << 1;
 const PF_DOWN_Y_BF16: u32 = 1 << 2;
 const PF_W_BF16: u32 = 1 << 3;
+const PF_ORDER: u32 = 1 << 6;
 const PF_ZERO_PHASE: u32 = 1 << 24;
 
 tessera_device::device_module!(
     moe_prefill_source,
-    moe_prefill_source_with = Cuda("moe_prefill.kernel", MOE_PREFILL)
+    moe_prefill_source_with = Cuda(
+        "moe_prefill.kernel",
+        MOE_PREFILL,
+        &[(
+            "moe_prefill_order.cuh",
+            include_str!("moe_prefill_order.cuh")
+        )]
+    )
 );
 
 tessera_lower::knob_table! {
     kernel "picked_trellis_moe_prefill" as PrefillMoeTune;
-    dual_ob = 1, knob 0..=1;
+    dual_ob, knob 0..=1, unset;
     prep_min_blocks, knob 1..=16, unset;
     fc1_min_blocks, knob 1..=8, unset;
     down_min_blocks, knob 1..=8, unset;
+    ordered, knob 0..=1, unset;
 }
 
 fn sm120(chip: &str) -> bool {
@@ -253,10 +262,16 @@ fn push_pf_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
     }
 }
 
-fn fc1_source(k: &PfFc1) -> Source {
-    let (entry, k2_gen, _) = fc1_entry(k);
-    let mut defs = vec![("PF_ONLY_KIND", 2usize)];
-    if !k.mx8 {
+fn pf_source(
+    kind: usize,
+    entry: &'static str,
+    k2_gen: bool,
+    mx8: bool,
+    blk_def: &'static str,
+    min_blocks: Option<u32>,
+) -> Source {
+    let mut defs = vec![("PF_ONLY_KIND", kind)];
+    if !mx8 {
         defs.push(("PF_FORCE_FP16", 1));
     }
     if k2_gen {
@@ -264,10 +279,15 @@ fn fc1_source(k: &PfFc1) -> Source {
     } else {
         push_pf_prune(&mut defs, entry);
     }
-    if let Some(blk) = k.min_blocks {
-        defs.push(("PF_FC1_BLK", blk as usize));
+    if let Some(blk) = min_blocks {
+        defs.push((blk_def, blk as usize));
     }
     moe_prefill_source_with(entry, defs)
+}
+
+fn fc1_source(k: &PfFc1) -> Source {
+    let (entry, k2_gen, _) = fc1_entry(k);
+    pf_source(2, entry, k2_gen, k.mx8, "PF_FC1_BLK", k.min_blocks)
 }
 
 /// Fused prefill gate+up matmuls, SwiGLU, and down rotation.
@@ -393,26 +413,15 @@ fn down_entry(k: &PfDown) -> (&'static str, bool, usize) {
 
 fn down_source(k: &PfDown) -> Source {
     let (entry, k2_gen, _) = down_entry(k);
-    let mut defs = vec![("PF_ONLY_KIND", if k.dual_ob { 4usize } else { 3usize })];
-    if !k.mx8 {
-        defs.push(("PF_FORCE_FP16", 1));
-    }
-    if k2_gen {
-        defs.push(("PF_ONLY_K2_GEN", 1));
-    } else {
-        push_pf_prune(&mut defs, entry);
-    }
-    if let Some(blk) = k.min_blocks {
-        defs.push(("PF_DOWN_BLK", blk as usize));
-    }
-    moe_prefill_source_with(entry, defs)
+    let kind = if k.dual_ob { 4 } else { 3 };
+    pf_source(kind, entry, k2_gen, k.mx8, "PF_DOWN_BLK", k.min_blocks)
 }
 
 /// Fused prefill down projection and Mix scatter-add.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "picked_trellis_pf_down",
-    order = Order::Any,
+    order = if (self.flags & PF_ORDER) != 0 { Order::PerConfig } else { Order::Any },
     source = down_source(self),
     launches = down_launches,
     load = down_load,
@@ -473,6 +482,7 @@ fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
     } else {
         0
     };
+    let order = (k.flags & PF_ORDER) != 0;
     let args_with = |flags: u32| {
         vec![
             step.read(0),
@@ -482,6 +492,16 @@ fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
             step.read(4),
             step.read(sg_slot),
             step.out(),
+            if order {
+                step.out_at(1)
+            } else {
+                Arg::value(&0u64)
+            },
+            if order {
+                step.out_at(2)
+            } else {
+                Arg::value(&0u64)
+            },
             Arg::count(k.rows),
             Arg::count(k.out_dim),
             Arg::count(k.ffn),
@@ -493,14 +513,19 @@ fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
             Arg::value(&flags),
         ]
     };
-    crate::moe_decode::down_two_phase(
+    let mut launches = crate::moe_decode::down_two_phase(
         k.rows / k.k_top,
         k.out_dim,
         max_tiles(k.rows, k.count, PF_BM),
         k.dual_ob,
         args_with(k.flags | PF_ZERO_PHASE),
         args_with(k.flags),
-    )
+    );
+    // Ordered sums write every output directly.
+    if order {
+        launches.remove(0);
+    }
+    launches
 }
 
 fn down_load(k: &PfDown, _: usize) -> Option<Load> {
@@ -596,6 +621,12 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         down_step_reads.push(Read::Node(m.down_reads[5]));
     }
 
+    // Ordered mode sums per-pick rows in route order.
+    let order = tune.ordered() == Some(1);
+    if order {
+        down_flags |= PF_ORDER;
+    }
+    let dual_ob = tune.dual_ob().map_or(!order, |v| v != 0);
     let out_len = m.rows * m.out_dim;
     let out_bf16 = tree.node(at).form.name() == "bf16";
     let mut drafts = vec![
@@ -653,7 +684,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 dbook: m.dbook,
                 mx8,
                 fp8_cost,
-                dual_ob: tune.dual_ob() != 0,
+                dual_ob,
                 flags: down_flags,
                 min_blocks: tune.down_min_blocks().map(|v| v as u32),
                 down_form: m.down.form,
@@ -662,6 +693,11 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             out_len,
         ),
     ];
+    if order {
+        let down = drafts.pop().expect("down draft");
+        let counters = m.out_dim / BLOCK * m.rows;
+        drafts.push(down.scratch(m.total_rows * m.out_dim).counters(counters));
+    }
     if out_bf16 {
         drafts.push(Draft::new(
             PtrCastBf16 { len: out_len },

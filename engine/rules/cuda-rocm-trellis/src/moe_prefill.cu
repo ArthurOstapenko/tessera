@@ -1,6 +1,7 @@
 #include <tessera/1/core>
 #include <tessera/1/matmul>
 #include <tessera/1/trellis>
+#include "moe_prefill_order.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -30,7 +31,6 @@ constexpr u32 PF_STRIDE = 8u * PF_TILE;
 #define PF_K_SMEM(WW) struct { u32 btab[2][PF_STRIDE]; u32 wtiles[WW]; } k;
 #endif
 
-constexpr u32 PF_THREADS = 256u;
 #ifndef PF_PREP_BLK
 #if PF_MX8
 #define PF_PREP_BLK 6
@@ -60,7 +60,6 @@ constexpr u32 PF_HAS_SIGNS_OUT = 1u << 0u;
 constexpr u32 PF_SIGNS_OUT_BF16 = 1u << 1u;
 constexpr u32 PF_DOWN_Y_BF16 = 1u << 2u;
 constexpr u32 PF_W_BF16 = 1u << 3u;
-constexpr u32 PF_ZERO_PHASE = 1u << 24u;
 }  // namespace
 
 static __device__ __forceinline__ void pf_store_frag(
@@ -673,38 +672,30 @@ union alignas(16) pf_down_smem {
 
 struct pf_down_tile {
     u32 ob0, t, b, raw, nr, active_ti, ek;
-    bool has1, keep_l2;
+    bool has1, keep_l2, off;
     const u8* mat;
     const u32* rids;
 };
 
-static __device__ __forceinline__ bool pf_down_zero(
-    float* out, u32 rows, u32 k_top, u32 n, u32 flags) {
-    if ((flags & PF_ZERO_PHASE) == 0u) return false;
-    u64 idx = u64(blockIdx.x) * 256ull + threadIdx.x;
-    u64 n_v4 = (u64(rows / k_top) * n) >> 2u;
-    if (idx < n_v4) trellis::store_cs_v4(reinterpret_cast<uint4*>(out) + idx, make_uint4(0u, 0u, 0u, 0u));
-    return true;
-}
-
 template <bool DUAL>
 static __device__ __forceinline__ bool pf_down_start(
     const u32* meta, const u8* down_w, u32 rows, u32 n, u32 ffn, u32 count, u32 first, u32 dk2,
-    pf_down_tile& pt) {
+    u32 flags, pf_down_tile& pt) {
     u32 n_ob = n >> 7u, across = DUAL ? ((n_ob + 1u) >> 1u) : n_ob, num_t = meta[0];
-    if (blockIdx.x >= across || blockIdx.y >= num_t) return false;
+    pt.off = false;
+    pt.nr = 0u;
     u32 bx;
-    matmul::swizzle(across, num_t, blockIdx.x, blockIdx.y, bx, pt.t, 2u);
+    if (!pf_order_tile(across, num_t, flags, bx, pt.t)) return false;
     pt.ob0 = DUAL ? (bx << 1u) : bx;
     pt.has1 = DUAL && ((pt.ob0 + 1u) < n_ob);
     u32 max_t = min(rows, (rows >> 6u) + count + 1u);
     const u32* td = meta + 1u + 3u * pt.t;
     pt.b = td[0]; u32 off = td[1]; pt.nr = td[2];
-    if (pt.b >= count || pt.nr == 0u) return false;
+    pt.rids = meta + 1u + 3u * max_t + off;
+    if ((pt.off = pt.b >= count) || pt.nr == 0u) return false;
     pt.raw = first + pt.b;
     pt.active_ti = (pt.nr + 7u) >> 3u;
     pt.keep_l2 = (pt.t + 1u < num_t && td[3] == pt.b);
-    pt.rids = meta + 1u + 3u * max_t + off;
     if (dk2 != 0u && threadIdx.x == 0u && pt.ob0 == 0u && (pt.t == 0u || td[-3] != pt.b)) {
         trellis::note_hit(down_w, pt.b);
     }
@@ -715,7 +706,8 @@ static __device__ __forceinline__ bool pf_down_start(
 template <u32 WW>
 static __device__ __forceinline__ void pf_down_epilogue(
     const float acc[8][4], const float* down_sv, const void* signs_out, float* out, u32 ob,
-    u32 nr, u32 raw, u32 n, u32 flags, u32 j, u32 lane, pf_down_smem<WW>& sm) {
+    u32 nr, u32 raw, u32 n, u32 flags, u32 j, u32 lane, pf_down_smem<WW>& sm, const pf_order& o) {
+    bool order = (flags & PF_ORDER) != 0u;
     u32 base_col = (ob << 7u) + (lane << 2u);
     float sc[4];
     trellis::load4(down_sv + u64(raw) * n + base_col, sc);
@@ -753,6 +745,11 @@ static __device__ __forceinline__ void pf_down_epilogue(
                 if (down_bf16) v[i] = prim::round_bf16(v[i]);
             }
             float r0 = v[0] * wt, r1 = v[1] * wt, r2 = v[2] * wt, r3 = v[3] * wt;
+            if (order) {
+                float* row = o.pick + (u64(ob) * o.rows + tok) * 128u + (lane << 2u);
+                pf_order_st(row, make_float4(r0, r1, r2, r3));
+                continue;
+            }
             float* dst = out + u64(tok) * n + base_col;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
             asm volatile("red.relaxed.gpu.global.add.v4.f32 [%0], {%1,%2,%3,%4};"
@@ -764,13 +761,14 @@ static __device__ __forceinline__ void pf_down_epilogue(
 #endif
         }
     }
+    if (order) pf_order_finish(o, ob, sm.e.rids, nr, out, n);
 }
 
 template <u32 K2, u32 BOOK, bool DUAL, u32 WW>
 static __device__ __forceinline__ void pf_down_body(
     const float* down_pre_f, const u8* down_w, const float* down_sv, const void* wts,
     const void* signs_out, float* out, u32 n, u32 ffn, u32 k_top, u32 flags,
-    const pf_down_tile& pt, pf_down_smem<WW>& sm) {
+    const pf_down_tile& pt, pf_down_smem<WW>& sm, const pf_order& o) {
     constexpr u32 TB = 16u * K2;
     u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, chunks = ffn >> 7u;
     const u32* dslot = reinterpret_cast<const u32*>(down_pre_f) + u64(pt.t) * chunks * PF_STRIDE;
@@ -846,26 +844,26 @@ static __device__ __forceinline__ void pf_down_body(
     prim::block_sync();
     if (tid < pt.nr) {
         u32 rid = pt.rids[tid];
-        sm.e.rids[tid] = rid / k_top;
+        sm.e.rids[tid] = (flags & PF_ORDER) != 0u ? rid : rid / k_top;
         sm.e.wts[tid] = ((flags & PF_W_BF16) != 0u)
                             ? prim::from_bf16(reinterpret_cast<const u16*>(wts)[rid])
                             : reinterpret_cast<const float*>(wts)[rid];
     }
-    pf_down_epilogue(acc0, down_sv, signs_out, out, pt.ob0, pt.nr, pt.raw, n, flags, j, lane, sm);
+    pf_down_epilogue(acc0, down_sv, signs_out, out, pt.ob0, pt.nr, pt.raw, n, flags, j, lane, sm, o);
     if constexpr (DUAL) {
-        if (pt.has1) pf_down_epilogue(acc1, down_sv, signs_out, out, pt.ob0 + 1u, pt.nr, pt.raw, n, flags, j, lane, sm);
+        if (pt.has1) pf_down_epilogue(acc1, down_sv, signs_out, out, pt.ob0 + 1u, pt.nr, pt.raw, n, flags, j, lane, sm, o);
     }
 }
 
 #define PF_DOWN_ARGS \
     const float* down_pre_f, const u32* meta, const u8* down_w, const float* down_sv, \
-    const void* wts, const void* signs_out, float* out, \
+    const void* wts, const void* signs_out, float* out, float* pick, u32* done, \
     u32 rows, u32 n, u32 ffn, u32 count, u32 k_top, u32 first, \
     u32 dk2, u32 dbook, u32 flags
 #define PF_DN_P const float* down_pre_f, const u8* down_w, const float* down_sv, const void* wts, \
     const void* signs_out, float* out, u32 n, u32 ffn, u32 k_top, u32 flags, \
-    const pf_down_tile& pt, pf_down_smem<2048u>& sm
-#define PF_DN_A down_pre_f, down_w, down_sv, wts, signs_out, out, n, ffn, k_top, flags, pt, sm
+    const pf_down_tile& pt, pf_down_smem<2048u>& sm, const pf_order& o
+#define PF_DN_A down_pre_f, down_w, down_sv, wts, signs_out, out, n, ffn, k_top, flags, pt, sm, o
 
 template <u32 K2, u32 BOOK, bool DUAL>
 static __device__ __noinline__ void pf_down_run(PF_DN_P) {
@@ -883,8 +881,11 @@ static __device__ __forceinline__ void pf_down_bits(PF_DN_P) {
     if (pf_down_zero(out, rows, k_top, n, flags)) return;                                         \
     __shared__ pf_down_tile pt;                                                                   \
     __shared__ bool ok;                                                                           \
-    if (threadIdx.x == 0u) ok = pf_down_start<DUAL>(meta, down_w, rows, n, ffn, count, first, K2ARG, pt); \
+    if (threadIdx.x == 0u) ok = pf_down_start<DUAL>(meta, down_w, rows, n, ffn, count, first, K2ARG, flags, pt); \
     prim::block_sync();                                                                           \
+    const pf_order o{pick, done, rows, k_top};                                                    \
+    if (!ok && pt.off && pt.nr > 0u && (flags & PF_ORDER) != 0u)                                  \
+        pf_order_off(o, pt.rids, pt.nr, pt.ob0, pt.has1, out, n);                                 \
     if (!ok) return;
 
 #if !defined(PF_ONLY_K2_GEN)

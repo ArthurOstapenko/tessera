@@ -1,0 +1,79 @@
+#pragma once
+#if defined(TESSERA_CUDA)
+using namespace tessera;
+namespace { constexpr u32 PF_THREADS = 256u, PF_ORDER = 1u << 6u, PF_ZERO_PHASE = 1u << 24u; }
+struct pf_order { float* pick; u32* done; u32 rows, k_top; };
+
+static __device__ __forceinline__ bool pf_down_zero(float* out, u32 rows, u32 k_top, u32 n, u32 flags) {
+    if ((flags & PF_ZERO_PHASE) == 0u) return false;
+    u64 idx = u64(blockIdx.x) * 256ull + threadIdx.x, n_v4 = (u64(rows / k_top) * n) >> 2u;
+    if (idx < n_v4) trellis::store_cs_v4(reinterpret_cast<uint4*>(out) + idx, make_uint4(0u, 0u, 0u, 0u));
+    return true;
+}
+static __device__ __forceinline__ bool pf_order_tile(u32 across, u32 num_t, u32 flags, u32& bx, u32& t) {
+    if ((flags & PF_ORDER) != 0u) {
+        if (num_t == 0u) return false;
+        u32 lin = blockIdx.y * gridDim.x + blockIdx.x;
+        bx = lin / num_t; t = lin % num_t; return bx < across;
+    }
+    if (blockIdx.x >= across || blockIdx.y >= num_t) return false;
+    matmul::swizzle(across, num_t, blockIdx.x, blockIdx.y, bx, t, 2u);
+    return true;
+}
+static __device__ __forceinline__ void pf_order_st(float* dst, float4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u64 pol;
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+    asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(dst), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w), "l"(pol) : "memory");
+#else
+    *reinterpret_cast<float4*>(dst) = v;
+#endif
+}
+// Counts tile routes per token and sums completed tokens.
+static __device__ __forceinline__ void pf_order_finish(
+    const pf_order& o, u32 ob, const u32* rids, u32 nr, float* out, u32 n) {
+    __shared__ u32 toks[64], ntok;
+    u32 tid = threadIdx.x, tokens = o.rows / o.k_top;
+    if (tid == 0u) ntok = 0u;
+    __threadfence(); prim::block_sync();
+    if (tid < nr) {
+        u32 m = rids[tid] / o.k_top;
+        if (atomicAdd(o.done + u64(ob) * tokens + m, 1u) == o.k_top - 1u) {
+            __threadfence(); toks[atomicAdd(&ntok, 1u)] = m;
+        }
+    }
+    prim::block_sync();
+    u32 done = ntok, j = tid >> 5u, lane = tid & 31u, c = lane << 2u;
+    if (done == 0u) return;
+    const float* base = o.pick + u64(ob) * o.rows * 128u;
+    for (u32 i = j; i < done; i += 8u) {
+        u32 m = toks[i]; float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (u32 s = 0u; s < o.k_top; s++) {
+            float4 v = __ldcg(reinterpret_cast<const float4*>(base + u64(m * o.k_top + s) * 128u + c));
+            acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+        }
+        *reinterpret_cast<float4*>(out + u64(m) * n + (ob << 7u) + c) = acc;
+        __syncwarp();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if ((lane & 7u) == 0u)
+            for (u32 s = 0u; s < o.k_top; s++)
+                asm volatile("discard.global.L2 [%0], 128;" ::"l"(base + u64(m * o.k_top + s) * 128u + c) : "memory");
+#endif
+        if (lane == 0u) o.done[u64(ob) * tokens + m] = 0u;
+    }
+}
+// Writes zeros for off-rank routes so tokens still complete.
+static __device__ __forceinline__ void pf_order_off(
+    const pf_order& o, const u32* rids, u32 nr, u32 ob0, bool has1, float* out, u32 n) {
+    __shared__ u32 rids_sh[64];
+    if (threadIdx.x < nr) rids_sh[threadIdx.x] = rids[threadIdx.x];
+    for (u32 ob = ob0; ob < ob0 + (has1 ? 2u : 1u); ob++) {
+        prim::block_sync();
+        float* base = o.pick + u64(ob) * o.rows * 128u;
+        for (u32 i = threadIdx.x; i < nr * 32u; i += PF_THREADS)
+            pf_order_st(base + u64(rids_sh[i >> 5u]) * 128u + ((i & 31u) << 2u), make_float4(0.f, 0.f, 0.f, 0.f));
+        pf_order_finish(o, ob, rids_sh, nr, out, n);
+    }
+}
+#endif

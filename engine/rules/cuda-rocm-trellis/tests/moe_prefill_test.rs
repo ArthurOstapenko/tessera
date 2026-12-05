@@ -56,6 +56,33 @@ struct PfCase<'a> {
     seed: u64,
 }
 
+fn pf_case<'a>(
+    spec: MoeSpec,
+    fname: &'a str,
+    knobs: &'a [&'a str],
+    picks: Vec<u32>,
+    wts: Vec<f32>,
+    x_in: Option<Tensor>,
+    seed: u64,
+) -> PfCase<'a> {
+    PfCase {
+        rows: picks.len() / spec.top_k,
+        spec,
+        fname,
+        knobs,
+        picks,
+        wts,
+        x_in,
+        seed,
+    }
+}
+
+fn perm_rows<T: Copy>(src: &[T], perm: &[usize], width: usize) -> Vec<T> {
+    perm.iter()
+        .flat_map(|&r| src[r * width..(r + 1) * width].iter().copied())
+        .collect()
+}
+
 fn run_case(ctx: &GpuCtx, c: PfCase<'_>) -> (Vec<f32>, Vec<f32>) {
     let dev = pf_device(&ctx.1, c.fname, c.spec.bf16_io, Compute::Bf16);
     run_on(ctx, c, dev, "picked_trellis_moe_prefill")
@@ -299,11 +326,8 @@ fn pf_select_rules() {
         ),
     ] {
         let d = pf_device(&plat, fname, true, Compute::Bf16);
-        assert_entries(
-            fname,
-            &lower(&g, 0, &[(Rows, 128)], &d).unwrap(),
-            &[prep, fc1, dn],
-        );
+        let p = lower(&g, 0, &[(Rows, 128)], &d).unwrap();
+        assert_entries(fname, &p, &[prep, fc1, dn]);
     }
     // Whole pmul1x widths stay on MXFP8 tiles.
     for k in [2, 3, 4] {
@@ -382,6 +406,18 @@ fn pf_knobs_route() {
     assert!(has_def("pf_prep2", "#define PF_PREP_BLK 4"));
     assert!(has_def("pf_fc1_k3", "#define PF_FC1_BLK 1"));
     assert!(has_def("pf_dn1_k3", "#define PF_DOWN_BLK 1"));
+
+    // Ordered mode defaults to single column block and PerConfig.
+    let (_, mut d_ord) = synth_device("trellis_k3_pmcgx", true, Compute::Bf16);
+    d_ord
+        .knobs
+        .parse("picked_trellis_moe_prefill:ordered=1")
+        .unwrap();
+    let p_ord = lower(&g, 0, &[(Rows, 128)], &d_ord).unwrap();
+    assert_entries("ordered_default", &p_ord, &["pf_dn1_k3"]);
+    assert!(p_ord.steps.iter().any(
+        |s| s.kernel.order() == Order::PerConfig && s.kernel.name() == "picked_trellis_pf_down"
+    ));
 }
 
 // Skewed routing: expert 0 exceeds 64 rows, expert 4 empty.
@@ -406,6 +442,10 @@ fn pf_cuda_parity() {
         ..MoeSpec::default()
     };
     let (picks, wts) = skewed(rows);
+    let run = |spec, fname, knobs, seed| {
+        let c = pf_case(spec, fname, knobs, picks.clone(), wts.clone(), None, seed);
+        run_case(&ctx, c)
+    };
     for (idx, fname) in [
         "trellis_k3_pmcgx",
         "trellis_k4_pmcgx",
@@ -421,82 +461,51 @@ fn pf_cuda_parity() {
     .into_iter()
     .enumerate()
     {
-        let (got, want) = run_case(
-            &ctx,
-            PfCase {
-                spec,
-                fname,
-                rows,
-                knobs: &[],
-                picks: picks.clone(),
-                wts: wts.clone(),
-                x_in: None,
-                seed: 0xA11C_0001 + idx as u64,
-            },
-        );
+        let (got, want) = run(spec, fname, &[], 0xA11C_0001 + idx as u64);
         assert_parity(fname, &got, &want, 0.998);
     }
 
-    let cap_spec = MoeSpec {
+    // Ordered sums match across runs and row permutations.
+    let x_ord = fill_f32(vec![rows, spec.hidden], 0.5, &mut Noise(0x0DE7_1234));
+    let perm: Vec<usize> = (0..rows).map(|r| (r * 37 + 11) % rows).collect();
+    let x_rows = perm_rows(x_ord.floats().unwrap(), &perm, spec.hidden);
+    let xp = Tensor::f32(vec![rows, spec.hidden], x_rows);
+    let pp = perm_rows(&picks, &perm, spec.top_k);
+    let wp = perm_rows(&wts, &perm, spec.top_k);
+    for dual in ["dual_ob=1", "dual_ob=0"] {
+        let k = ["ordered=1", dual];
+        let ord = |p, w, x| {
+            let c = pf_case(spec, "trellis_k3_pmcgx", &k, p, w, Some(x), 0x0DE7_0001);
+            run_case(&ctx, c)
+        };
+        let (a, want) = ord(picks.clone(), wts.clone(), x_ord.clone());
+        let (b, _) = ord(picks.clone(), wts.clone(), x_ord.clone());
+        let (po, _) = ord(pp.clone(), wp.clone(), xp.clone());
+        assert_parity(dual, &a, &want, 0.998);
+        assert_eq!(a, b, "{dual}");
+        assert_eq!(po, perm_rows(&a, &perm, spec.out_dim), "{dual} perm");
+    }
+
+    let cap = MoeSpec {
         softcap: Some(8.0),
         bf16_io: false,
         bf16_w: false,
         ..spec
     };
-    let (got_d, want_d) = run_case(
-        &ctx,
-        PfCase {
-            spec: cap_spec,
-            fname: "trellis_k3_pmcgx",
-            rows,
-            knobs: &[],
-            picks: picks.clone(),
-            wts: wts.clone(),
-            x_in: None,
-            seed: 0xCA95_0002,
-        },
-    );
+    let (got_d, want_d) = run(cap, "trellis_k3_pmcgx", &[], 0xCA95_0002);
     assert_parity("softcap_dual", &got_d, &want_d, 0.998);
-    let (got_s, _) = run_case(
-        &ctx,
-        PfCase {
-            spec: cap_spec,
-            fname: "trellis_k3_pmcgx",
-            rows,
-            knobs: &["dual_ob=0"],
-            picks: picks.clone(),
-            wts: wts.clone(),
-            x_in: None,
-            seed: 0xCA95_0002,
-        },
-    );
+    let (got_s, _) = run(cap, "trellis_k3_pmcgx", &["dual_ob=0"], 0xCA95_0002);
     assert_parity("dual_vs_single", &got_d, &got_s, 0.99999);
 
-    let clamp_spec = MoeSpec {
+    let clamp = MoeSpec {
         clamp: Some(7.0),
         ..spec
     };
     let dev_k4 = pf_device(&ctx.1, "trellis_k4_pmcgx", true, Compute::Bf16);
-    assert!(
-        lower(&moe_graph(clamp_spec, None), 0, &[(Rows, 128)], &dev_k4)
-            .unwrap()
-            .steps
-            .iter()
-            .any(|s| s.rule == "picked_trellis_moe_prefill")
-    );
-    let (got_cl, want_cl) = run_case(
-        &ctx,
-        PfCase {
-            spec: clamp_spec,
-            fname: "trellis_k4_pmcgx",
-            rows,
-            knobs: &[],
-            picks,
-            wts,
-            x_in: None,
-            seed: 0xC1A0_0003,
-        },
-    );
+    let cl_plan = lower(&moe_graph(clamp, None), 0, &[(Rows, 128)], &dev_k4).unwrap();
+    let has_pf = |s: &tessera_lower::Step| s.rule == "picked_trellis_moe_prefill";
+    assert!(cl_plan.steps.iter().any(has_pf));
+    let (got_cl, want_cl) = run(clamp, "trellis_k4_pmcgx", &[], 0xC1A0_0003);
     assert_parity("clamp_k4_dual", &got_cl, &want_cl, 0.998);
 }
 
@@ -579,56 +588,46 @@ fn pf_cuda_edges() {
         ..MoeSpec::default()
     };
     let rows = 68usize;
-    let (got_off, want_off) = run_case(
-        &ctx,
-        PfCase {
-            spec,
-            fname: "trellis_k3_pmcgx",
-            rows,
-            knobs: &[],
-            picks: vec![99u32; rows * 2],
-            wts: vec![0.5f32; rows * 2],
-            x_in: None,
-            seed: 0x0FF0_0001,
-        },
-    );
-    assert_parity("all_off_rank", &got_off, &want_off, 1.0);
-
     let picks_mix: Vec<u32> = (0..rows)
-        .flat_map(|r| {
-            if r % 3 == 0 {
-                [99u32, 99u32]
-            } else {
-                [0u32, 99u32]
-            }
-        })
+        .flat_map(|r| [if r % 3 == 0 { 99 } else { 0 }, 99])
         .collect();
     let x_sz = Tensor::f32(
         vec![rows, spec.hidden],
         (0..rows * spec.hidden)
             .map(|i| {
                 if i % 7 == 0 {
-                    -0.0f32
+                    -0.0
                 } else {
                     0.25 * ((i % 5) as f32 - 2.0)
                 }
             })
             .collect(),
     );
-    let (got_m, want_m) = run_case(
-        &ctx,
-        PfCase {
+    for knobs in [&[][..], &["ordered=1"][..]] {
+        let w = vec![0.5f32; rows * 2];
+        let c_off = pf_case(
             spec,
-            fname: "trellis_k3_pmcgx",
-            rows,
-            knobs: &[],
-            picks: picks_mix,
-            wts: vec![0.5f32; rows * 2],
-            x_in: Some(x_sz),
-            seed: 0x0FF0_0002,
-        },
-    );
-    assert_parity("mixed_off_rank_neg_zero", &got_m, &want_m, 0.998);
+            "trellis_k3_pmcgx",
+            knobs,
+            vec![99u32; rows * 2],
+            w.clone(),
+            None,
+            0x0FF0_0001,
+        );
+        let (got_off, want_off) = run_case(&ctx, c_off);
+        assert_parity("all_off_rank", &got_off, &want_off, 1.0);
+        let c_mix = pf_case(
+            spec,
+            "trellis_k3_pmcgx",
+            knobs,
+            picks_mix.clone(),
+            w,
+            Some(x_sz.clone()),
+            0x0FF0_0002,
+        );
+        let (got_m, want_m) = run_case(&ctx, c_mix);
+        assert_parity("mixed_off_rank_neg_zero", &got_m, &want_m, 0.998);
+    }
 }
 
 #[test]
