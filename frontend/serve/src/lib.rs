@@ -566,6 +566,48 @@ pub(crate) fn route_with(
     refuse(404, "no such route", None).into()
 }
 
+/// Token counts and optional speculative totals for one answer.
+pub(crate) type Usage = (usize, usize, usize, Option<tessera_engine::SpecStats>);
+
+/// Captures `Logprob` or `Spec` metadata steps.
+pub(crate) fn take_meta(
+    step: tessera_tasks::api::Step,
+    lps: &mut Vec<tessera_tasks::api::StepLogprob>,
+    spec: &mut Option<tessera_engine::SpecStats>,
+) -> Option<tessera_tasks::api::Step> {
+    match step {
+        tessera_tasks::api::Step::Logprob(lp) => {
+            lps.push(lp);
+            None
+        }
+        tessera_tasks::api::Step::Spec(s) => {
+            *spec = Some(s);
+            None
+        }
+        other => Some(other),
+    }
+}
+
+/// Feeds one token's text to `stream` and updates reasoning count.
+pub(crate) fn feed_stream(
+    stream: &mut tessera_chat::ResponseStream<'_>,
+    token: Option<usize>,
+    text: &str,
+    done: bool,
+    events: &mut Vec<tessera_chat::ResponseEvent>,
+    reasoning: &mut usize,
+) {
+    if let Some(id) = token
+        && (!done || !text.is_empty())
+    {
+        stream.push_for(id, text, events);
+    }
+    if done {
+        stream.finish(events);
+    }
+    *reasoning = stream.reasoning_tokens();
+}
+
 /// Answers one request.
 pub fn route(slot: &Slot, request: &Request) -> Response {
     match (request.method.as_str(), request.path.as_str()) {

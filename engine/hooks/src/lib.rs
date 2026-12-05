@@ -301,6 +301,11 @@ pub enum Event {
     Kept(usize),
     /// Log-probabilities for the next taken token.
     Logprob(TokenLogprob),
+    /// Draft and accepted counts for one verify step.
+    Spec {
+        drafted: usize,
+        accepted: usize,
+    },
     Token(u32),
     /// Each read's logits, in the request's order.
     Scores(Vec<Vec<f32>>),

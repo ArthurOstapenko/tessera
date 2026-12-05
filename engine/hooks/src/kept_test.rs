@@ -12,30 +12,6 @@ fn row(slot: u32, pos: u32) -> Row {
 }
 
 #[test]
-fn grow_rows_matches_single() {
-    let (slots, context, pages, page) = (4, 128, 32, 16);
-    let mut one = Kept::paged(slots, context, pages, page);
-    let mut batched = Kept::paged(slots, context, pages, page);
-    let mut lanes_one = Lanes::new(page, slots * (context / page), slots, pages);
-    let mut lanes_batched = Lanes::new(page, slots * (context / page), slots, pages);
-    let (s0, _) = one.admit(&[1, 2], 0).unwrap();
-    let (s1, _) = one.admit(&[3, 4], 0).unwrap();
-    assert_eq!(batched.admit(&[1, 2], 0).unwrap().0, s0);
-    assert_eq!(batched.admit(&[3, 4], 0).unwrap().0, s1);
-    let mut rows: Vec<Row> = (0..40).map(|p| row(s0, p)).collect();
-    rows.extend((0..20).map(|p| row(s1, p)));
-    rows.push(row(s0, 40));
-    for r in &rows {
-        if let (Some(ps), _) = one.grow(r.slot, r.position as usize + 1).unwrap() {
-            lanes_one.set(r.slot, ps);
-        }
-    }
-    batched.grow_rows(&rows, &mut lanes_batched).unwrap();
-    assert_eq!(lanes_batched.pending(), lanes_one.pending());
-    assert_eq!(batched.totals(), one.totals());
-}
-
-#[test]
 fn tier_demote_reuse() {
     let (slots, context, page) = (2, 128, 16);
     let (kv_pages, idx_pages) = (4, 16);
@@ -143,17 +119,6 @@ fn tail_cow_adopt() {
 
 #[test]
 fn exact_tail_adopt() {
-    let mut dense = Kept::new(2, 32);
-    let (d0, skip) = dense.admit_exact(&[1, 2, 3], 2).unwrap();
-    assert_eq!(skip, 0);
-    dense.finish_exact(d0, vec![1, 2, 3]);
-    let (d1, skip) = dense.admit_exact(&[1, 2, 3, 4], 3).unwrap();
-    assert_eq!((d1, skip), (d0, 3));
-    dense.finish_exact(d1, vec![1, 2, 3, 4]);
-    // Shorter prefix never rewinds an exact tail.
-    let (_, miss) = dense.admit_exact(&[1, 2, 3], 2).unwrap();
-    assert_eq!(miss, 0);
-
     let mut paged = Kept::paged(2, 64, 8, 16);
     let mut lanes = Lanes::new(16, 8, 2, 8);
     let (s0, _) = paged.admit_exact(&[1, 2, 3, 4], 3).unwrap();

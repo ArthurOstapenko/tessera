@@ -229,6 +229,7 @@ pub fn check_spec(
     assert_eq!(collect_ids(&got), want);
     assert_eq!(got.last(), Some(&Event::Done(Reason::Length)));
     assert!(stats.steps > 0);
+    assert_eq!(SpecStats::from_events(&got).counts(), stats.counts());
     let stop_req = || Request {
         stop: vec![want[stop_at]],
         ..req(prompt, max_tokens)

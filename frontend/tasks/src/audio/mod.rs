@@ -859,7 +859,7 @@ pub fn transcribe_audio(
                     raw.push_str(&text);
                     break;
                 }
-                crate::api::Step::Logprob(_) => {}
+                crate::api::Step::Logprob(_) | crate::api::Step::Spec(_) => {}
             }
         }
         let (lang, text) = parse_asr_output(&raw, forced_lang);

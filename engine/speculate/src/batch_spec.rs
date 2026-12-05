@@ -4,13 +4,13 @@ use crate::batch_dual::{BatchDfSeq, DualPeer};
 use crate::draft_vocab::DraftVocabState;
 use crate::dual::DualState;
 use crate::mtp_draft::{MtpDrafter, MtpJob};
-use crate::spec_len::{CostModel, SpecLen};
+use crate::spec_len::{CostModel, SpecLen, SpecStats};
 use crate::spec_loop::{FNV_SEED, fnv_u32, span};
 use std::collections::VecDeque;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink, SlotSnaps,
-    TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt, coalesce_len,
+    EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink,
+    SlotSnaps, TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt, coalesce_len,
     release_snaps, replay_mtp_admit, spec_len::LoadDepth, split_len,
 };
 use tessera_lower::Wants;
@@ -353,6 +353,14 @@ impl ActiveSeq {
         self.start += commit;
         self.anchor = bonus;
         self.drafts.clear();
+        if k > 0
+            && !self.cancelled
+            && let Some(cb) = &mut self.sink
+            && !SpecStats::emit(k, accepted, cb)
+        {
+            self.cancelled = true;
+            let _ = cb(Event::Done(Reason::Stop));
+        }
         let (done, sent) = self.commit_lps(&committed, &lps, max_ctx);
         (accepted, committed, done, sent)
     }

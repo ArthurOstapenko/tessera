@@ -2,11 +2,11 @@
 
 use crate::http::{Body, Request, Response};
 use crate::wire::{self, Chat, Common, Completion, Prompt, Refusal, ResponseFormat, bad, refuse};
-use crate::{Model, Slot, with_model};
+use crate::{Model, Slot, Usage, feed_stream, take_meta, with_model};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use tessera_chat::{ResponseEvent, ResponseParser, ResponseStream, ToolCall};
+use tessera_chat::{ResponseEvent, ResponseParser, ToolCall};
 use tessera_engine::{Ask, Sampling};
 use tessera_tasks::api::watch::watched;
 use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice, text_logprobs};
@@ -438,8 +438,8 @@ impl Started {
         }))
     }
 
-    /// `usage` holds answer, reasoning, and cached prompt token counts.
-    fn body(&self, choices: Value, usage: Option<(usize, usize, usize)>) -> Value {
+    /// Formats a response body with optional `usage`.
+    fn body(&self, choices: Value, usage: Option<&Usage>) -> Value {
         let mut body = json!({
             "id": self.id,
             "object": self.object(),
@@ -447,16 +447,17 @@ impl Started {
             "model": self.model,
             "choices": choices,
         });
-        if let Some((tokens, reasoning, cached)) = usage {
+        if let Some((tokens, reasoning, cached, spec)) = usage {
             let mut u = json!({
                 "prompt_tokens": self.prompt_tokens,
                 "completion_tokens": tokens,
                 "total_tokens": self.prompt_tokens + tokens,
                 "prompt_tokens_details": {"cached_tokens": cached},
             });
-            if reasoning > 0 {
+            if *reasoning > 0 {
                 u["completion_tokens_details"] = json!({"reasoning_tokens": reasoning});
             }
+            insert_spec(&mut u, spec.as_ref());
             body["usage"] = u;
         }
         body
@@ -464,7 +465,7 @@ impl Started {
 
     /// Waits for the end and answers in one body.
     fn whole(self) -> Response {
-        let Some((text, finish, tokens, reasoning, cached, logprobs)) = collect_steps(
+        let Some((text, finish, usage, logprobs)) = collect_steps(
             &self.steps,
             self.parsing.parser.as_ref(),
             self.parsing.tools,
@@ -477,8 +478,7 @@ impl Started {
             Ok(choice) => choice,
             Err(refused) => return refused.into(),
         };
-        let usage = Some((tokens, reasoning.min(tokens), cached));
-        Response::json(200, &self.body(json!([choice]), usage))
+        Response::json(200, &self.body(json!([choice]), Some(&usage)))
     }
 
     /// Sends each step as a chunk, then `[DONE]`.
@@ -498,12 +498,12 @@ impl Started {
             }
         }
         let mut step_lp: Vec<StepLogprob> = Vec::new();
+        let mut spec = None;
         while let Ok(step) = self.steps.recv() {
+            let Some(step) = take_meta(step, &mut step_lp, &mut spec) else {
+                continue;
+            };
             let (text, end) = match step {
-                Step::Logprob(lp) => {
-                    step_lp.push(lp);
-                    continue;
-                }
                 Step::Token { text, .. } | Step::Text { text, .. } if text.is_empty() => continue,
                 Step::Token { text, .. } | Step::Text { text, .. } => (text, None),
                 Step::Done {
@@ -511,14 +511,15 @@ impl Started {
                     finish,
                     tokens,
                     cached,
-                } => (text, Some((finish, (tokens, 0, cached)))),
+                } => (text, Some((finish, (tokens, 0, cached, spec.take())))),
+                _ => continue,
             };
             let chunk_lps = if text.is_empty() {
                 Vec::new()
             } else {
                 std::mem::take(&mut step_lp)
             };
-            let choice = match self.choice(&text, end.map(|(f, _)| f), &chunk_lps) {
+            let choice = match self.choice(&text, end.as_ref().map(|(f, _)| *f), &chunk_lps) {
                 Ok(choice) => choice,
                 Err(refused) => {
                     send(refused.body());
@@ -531,7 +532,7 @@ impl Started {
             }
             if let Some((_, usage)) = end {
                 if self.usage {
-                    send(self.body(json!([]), Some(usage)));
+                    send(self.body(json!([]), Some(&usage)));
                 }
                 let _ = out.send("[DONE]".into());
                 return;
@@ -587,11 +588,11 @@ impl Started {
             );
         }
         let mut step_lp: Vec<StepLogprob> = Vec::new();
+        let mut spec = None;
         while let Ok(step) = self.steps.recv() {
-            if let Step::Logprob(lp) = step {
-                step_lp.push(lp);
+            let Some(step) = take_meta(step, &mut step_lp, &mut spec) else {
                 continue;
-            }
+            };
             let (tok, text, end) = next_step(step, &mut seen);
             feed_stream(
                 &mut stream,
@@ -694,8 +695,8 @@ impl Started {
                     return;
                 }
                 if self.usage {
-                    let usage = (tokens, reasoning.min(tokens), cached);
-                    send(self.body(json!([]), Some(usage)));
+                    let u = (tokens, reasoning.min(tokens), cached, spec.take());
+                    send(self.body(json!([]), Some(&u)));
                 }
                 let _ = out.send("[DONE]".into());
                 return;
@@ -841,38 +842,6 @@ pub(crate) fn chat_completions(slot: &Slot, request: &Request) -> Response {
     }
 }
 
-/// Maps one generator step into token index, text, and end.
-pub(crate) fn next_step(
-    step: Step,
-    seen: &mut usize,
-) -> (Option<usize>, String, Option<(Finish, usize, usize)>) {
-    match step {
-        Step::Logprob(_) => (None, String::new(), None),
-        Step::Token { text, .. } => {
-            *seen += 1;
-            (Some(*seen), text, None)
-        }
-        Step::Text { token, text } => {
-            *seen = (*seen).max(token);
-            (Some(token), text, None)
-        }
-        Step::Done {
-            text,
-            finish,
-            tokens,
-            cached,
-        } => {
-            let tok = (!text.is_empty()).then(|| {
-                if *seen < tokens {
-                    *seen += 1;
-                }
-                *seen
-            });
-            (tok, text, Some((finish, tokens, cached)))
-        }
-    }
-}
-
 /// Validates OpenAI `logprobs` and `top_logprobs`, returning `Some(top_n)` if enabled.
 fn parse_logprobs(
     kind: Kind,
@@ -922,20 +891,21 @@ fn format_logprobs(kind: Kind, enabled: bool, entries: &[StepLogprob]) -> Value 
     }
 }
 
-/// Drains `steps` into text, finish, token counts and logprobs.
+/// Drains `steps` into text, finish, usage and logprobs.
 pub(crate) fn collect_steps(
     steps: &mpsc::Receiver<Step>,
     parser: Option<&ResponseParser>,
     tools: bool,
     thinking: bool,
     forced_prefix: &str,
-) -> Option<(String, Finish, usize, usize, usize, Vec<StepLogprob>)> {
+) -> Option<(String, Finish, Usage, Vec<StepLogprob>)> {
     let mut text = forced_prefix.to_string();
     let mut reasoning = 0usize;
     let mut stream = parser.map(|p| p.stream(tools, thinking));
     let mut events = Vec::new();
     let mut seen = 0usize;
     let mut logprobs = Vec::new();
+    let mut spec = None;
     if !forced_prefix.is_empty()
         && let Some(s) = &mut stream
     {
@@ -950,10 +920,9 @@ pub(crate) fn collect_steps(
         events.clear();
     }
     while let Ok(step) = steps.recv() {
-        if let Step::Logprob(lp) = step {
-            logprobs.push(lp);
+        let Some(step) = take_meta(step, &mut logprobs, &mut spec) else {
             continue;
-        }
+        };
         let (tok, piece, end) = next_step(step, &mut seen);
         if let Some(s) = &mut stream {
             events.clear();
@@ -968,28 +937,57 @@ pub(crate) fn collect_steps(
             {
                 reasoning = 0;
             }
-            return Some((text, finish, tokens, reasoning, cached, logprobs));
+            return Some((
+                text,
+                finish,
+                (tokens, reasoning.min(tokens), cached, spec),
+                logprobs,
+            ));
         }
     }
     None
 }
 
-/// Feeds one token's text to `stream` and updates reasoning count.
-pub(crate) fn feed_stream(
-    stream: &mut ResponseStream<'_>,
-    token: Option<usize>,
-    text: &str,
-    done: bool,
-    events: &mut Vec<ResponseEvent>,
-    reasoning: &mut usize,
-) {
-    if let Some(id) = token
-        && (!done || !text.is_empty())
-    {
-        stream.push_for(id, text, events);
+/// Maps one generator step into token index, text, and end.
+pub(crate) fn next_step(
+    step: Step,
+    seen: &mut usize,
+) -> (Option<usize>, String, Option<(Finish, usize, usize)>) {
+    match step {
+        Step::Logprob(_) | Step::Spec(_) => (None, String::new(), None),
+        Step::Token { text, .. } => {
+            *seen += 1;
+            (Some(*seen), text, None)
+        }
+        Step::Text { token, text } => {
+            *seen = (*seen).max(token);
+            (Some(token), text, None)
+        }
+        Step::Done {
+            text,
+            finish,
+            tokens,
+            cached,
+        } => {
+            let tok = (!text.is_empty()).then(|| {
+                if *seen < tokens {
+                    *seen += 1;
+                }
+                *seen
+            });
+            (tok, text, Some((finish, tokens, cached)))
+        }
     }
-    if done {
-        stream.finish(events);
+}
+
+/// Inserts `speculative` totals into an API `usage` JSON object.
+pub(crate) fn insert_spec(usage: &mut Value, spec: Option<&tessera_engine::SpecStats>) {
+    if let Some(s) = spec {
+        usage["speculative"] = json!({
+            "steps": s.steps,
+            "drafted": s.drafted,
+            "accepted": s.accepted,
+            "accepted_hist": s.accepted_hist,
+        });
     }
-    *reasoning = stream.reasoning_tokens();
 }

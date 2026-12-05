@@ -460,7 +460,8 @@ fn guided_mtp_matches() {
                     ..req(&prompt, 12)
                 };
                 let want = gen_events(&mut baseline, make_req());
-                let (got, _) = spec_events(|e| spec.generate(make_req(), e));
+                let (mut got, _) = spec_events(|e| spec.generate(make_req(), e));
+                got.retain(|e| !matches!(e, Event::Spec { .. }));
                 assert_eq!(got, want);
                 // With tied logits every guide changes the answer.
                 assert!(!zeroed || unguided.is_empty() || want != unguided);

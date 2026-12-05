@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::{
     EDGE_MARK, Message, MessagePart, PLAIN_MARK, RenderOptions, ResponseParser, Template,
 };
-use tessera_engine::{Event, Read, Reason, Request, Stacked, VisualPrompt};
+use tessera_engine::{Event, Read, Reason, Request, SpecStats, Stacked, VisualPrompt};
 use tessera_tokenize::hf::Hf;
 
 /// A request for the engine thread, and its sink.
@@ -319,6 +319,7 @@ impl Generator for Queued {
         let raw = params.raw;
         let (mut spool, mut stops) = (Spool::default(), Stops::new(params.stop));
         let (mut tokens, mut cached, mut ended) = (0, 0, false);
+        let mut spec = SpecStats::default();
         let mut pending_lp: Option<StepLogprob> = None;
         let mut buffered_lps: VecDeque<(usize, StepLogprob)> = VecDeque::new();
         // The engine sends `Done` after a sink refuses a token.
@@ -340,6 +341,10 @@ impl Generator for Queued {
                     true
                 }
                 Event::Scores(_) => true,
+                Event::Spec { drafted, accepted } => {
+                    spec.record(drafted, accepted);
+                    true
+                }
                 Event::Logprob(lp) => {
                     let chosen = entry_for(lp.token, lp.logprob);
                     let top_logprobs = lp
@@ -382,12 +387,14 @@ impl Generator for Queued {
                         }
                         if cut {
                             ended = true;
-                            let _ = sink(Step::Done {
-                                text: String::new(),
-                                finish: Finish::Stop,
+                            send_done(
+                                &mut sink,
+                                &mut spec,
+                                String::new(),
+                                Finish::Stop,
                                 tokens,
                                 cached,
-                            });
+                            );
                             return false;
                         }
                         true
@@ -400,17 +407,12 @@ impl Generator for Queued {
                             ended = true;
                             return false;
                         }
-                        let step = match cut {
-                            false => Step::Token { id, text },
-                            true => Step::Done {
-                                text,
-                                finish: Finish::Stop,
-                                tokens,
-                                cached,
-                            },
-                        };
-                        ended = matches!(step, Step::Done { .. });
-                        sink(step) && !ended
+                        if cut {
+                            ended = true;
+                            send_done(&mut sink, &mut spec, text, Finish::Stop, tokens, cached);
+                            return false;
+                        }
+                        sink(Step::Token { id, text })
                     }
                 }
                 Event::Done(reason) => {
@@ -431,19 +433,9 @@ impl Generator for Queued {
                                 return false;
                             }
                         }
-                        let _ = sink(Step::Done {
-                            text: String::new(),
-                            finish,
-                            tokens,
-                            cached,
-                        });
+                        send_done(&mut sink, &mut spec, String::new(), finish, tokens, cached);
                     } else {
-                        let _ = sink(Step::Done {
-                            text: stops.rest(),
-                            finish,
-                            tokens,
-                            cached,
-                        });
+                        send_done(&mut sink, &mut spec, stops.rest(), finish, tokens, cached);
                     }
                     false
                 }
@@ -451,6 +443,26 @@ impl Generator for Queued {
         };
         self.send((request, Box::new(each)))
     }
+}
+
+/// Emits speculative totals, then the terminal `Done` step.
+fn send_done(
+    sink: &mut Sink,
+    spec: &mut SpecStats,
+    text: String,
+    finish: Finish,
+    tokens: usize,
+    cached: usize,
+) {
+    if spec.steps > 0 {
+        let _ = sink(Step::Spec(std::mem::take(spec)));
+    }
+    let _ = sink(Step::Done {
+        text,
+        finish,
+        tokens,
+        cached,
+    });
 }
 
 impl Score for Queued {

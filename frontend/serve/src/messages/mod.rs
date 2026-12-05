@@ -525,9 +525,11 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
 impl Started {
     fn whole(self) -> Response {
         let mut text = String::new();
+        let mut spec = None;
         while let Ok(step) = self.steps.recv() {
             match step {
                 Step::Logprob(_) => continue,
+                Step::Spec(s) => spec = Some(s),
                 Step::Token { text: piece, .. } | Step::Text { text: piece, .. } => {
                     text.push_str(&piece)
                 }
@@ -538,14 +540,21 @@ impl Started {
                     cached,
                 } => {
                     text.push_str(&tail);
-                    return self.reply(&text, finish, tokens, cached);
+                    return self.reply(&text, finish, tokens, cached, spec.as_ref());
                 }
             }
         }
         Fail::internal("the inference worker stopped").response()
     }
 
-    fn reply(&self, text: &str, finish: Finish, tokens: usize, cached: usize) -> Response {
+    fn reply(
+        &self,
+        text: &str,
+        finish: Finish,
+        tokens: usize,
+        cached: usize,
+        spec: Option<&tessera_engine::SpecStats>,
+    ) -> Response {
         let mut content = Vec::new();
         let mut called = false;
         if let Some(parser) = &self.parser {
@@ -564,6 +573,12 @@ impl Started {
         } else {
             content.push(json!({"type": "text", "text": text}));
         }
+        let mut usage = json!({
+            "input_tokens": self.input_tokens,
+            "output_tokens": tokens,
+            "cache_read_input_tokens": cached,
+        });
+        crate::answer::insert_spec(&mut usage, spec);
         let body = json!({
             "id": self.id,
             "type": "message",
@@ -572,11 +587,7 @@ impl Started {
             "model": self.model,
             "stop_reason": stop_reason(finish, called),
             "stop_sequence": null,
-            "usage": {
-                "input_tokens": self.input_tokens,
-                "output_tokens": tokens,
-                "cache_read_input_tokens": cached,
-            },
+            "usage": usage,
         });
         Response::json(200, &body)
     }
@@ -607,9 +618,14 @@ impl Started {
         let mut open: Option<(&'static str, usize)> = None;
         let mut next_idx = 0usize;
         let mut called = false;
+        let mut spec = None;
         while let Ok(step) = self.steps.recv() {
             let (piece, end) = match step {
                 Step::Logprob(_) => continue,
+                Step::Spec(s) => {
+                    spec = Some(s);
+                    continue;
+                }
                 Step::Token { text, .. } | Step::Text { text, .. } => (text, None),
                 Step::Done {
                     text,
@@ -638,10 +654,12 @@ impl Started {
                         return;
                     }
                 }
+                let mut usage = json!({"output_tokens": tokens, "cache_read_input_tokens": cached});
+                crate::answer::insert_spec(&mut usage, spec.as_ref());
                 let delta = json!({
                     "type": "message_delta",
                     "delta": {"stop_reason": stop_reason(finish, called), "stop_sequence": null},
-                    "usage": {"output_tokens": tokens, "cache_read_input_tokens": cached},
+                    "usage": usage,
                 });
                 let _ = send("message_delta", delta);
                 let _ = send("message_stop", json!({"type": "message_stop"}));

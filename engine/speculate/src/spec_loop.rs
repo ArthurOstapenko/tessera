@@ -475,9 +475,9 @@ pub(crate) fn run_speculate<D, S>(
                 target.commit(accepted + 1)?;
             }
             if drafted && lead && !st.stopped {
-                st.stats.steps += 1;
-                st.stats.drafted += block.len() - fixed;
-                st.stats.accepted += accepted - fixed;
+                st.stopped = !st
+                    .stats
+                    .record_emit(block.len() - fixed, accepted - fixed, emit);
             }
             fnv_u32(&mut st.hash, start as u32);
             fnv_u32(&mut st.hash, block.len() as u32);

@@ -2,15 +2,16 @@
 
 use super::{ResponseStore, Started, StoredResponse, next_id};
 use crate::answer::{
-    check_call_name, check_calls, collect_steps, feed_stream, format_args, missing_call,
+    check_call_name, check_calls, collect_steps, format_args, insert_spec, missing_call,
     next_call_id, next_step,
 };
 use crate::http::Response;
 use crate::wire::{Refusal, refuse};
+use crate::{Usage, feed_stream};
 use serde_json::{Value, json};
 use std::sync::mpsc;
 use tessera_chat::{ResponseEvent, ToolCall};
-use tessera_tasks::api::{Finish, ToolChoice};
+use tessera_tasks::api::{Finish, Step, ToolChoice};
 
 /// Echoed metadata for one OpenAI response object.
 pub(super) struct Meta {
@@ -39,18 +40,20 @@ impl Meta {
         &self,
         status: &str,
         output: Vec<Value>,
-        usage: Option<(usize, usize, usize)>,
+        usage: Option<&Usage>,
         incomplete: Option<&str>,
         error: Option<Value>,
     ) -> Value {
-        let usage = usage.map(|(out, reason, cached)| {
-            json!({
+        let usage = usage.map(|(out, reason, cached, spec)| {
+            let mut val = json!({
                 "input_tokens": self.input_tokens,
                 "input_tokens_details": {"cached_tokens": cached},
                 "output_tokens": out,
                 "output_tokens_details": {"reasoning_tokens": reason},
                 "total_tokens": self.input_tokens + out,
-            })
+            });
+            insert_spec(&mut val, spec.as_ref());
+            val
         });
         let incomplete_details = incomplete.map(|r| json!({"reason": r}));
         json!({
@@ -161,7 +164,7 @@ fn output_items(started: &Started, text: &str) -> Result<Vec<Value>, Refusal> {
 
 /// Completes a non-streamed response and saves it when requested.
 pub(super) fn whole(started: Started) -> Response {
-    let Some((text, finish, tokens, reasoning, cached, _)) = collect_steps(
+    let Some((text, finish, usage, _)) = collect_steps(
         &started.steps,
         started.parser.as_ref(),
         started.tools_on,
@@ -175,8 +178,9 @@ pub(super) fn whole(started: Started) -> Response {
         Err(e) => return e.into(),
     };
     let (status, incomplete) = status_of(finish);
-    let usage = Some((tokens, reasoning.min(tokens), cached));
-    let body = started.meta.body(status, output, usage, incomplete, None);
+    let body = started
+        .meta
+        .body(status, output, Some(&usage), incomplete, None);
     if let Err(e) = started.meta.save(&*started.store, &body) {
         return e.into();
     }
@@ -528,7 +532,7 @@ fn emit_fail(
     started: &Started,
     emit: &mut Emitter,
     out: &mpsc::Sender<String>,
-    usage: Option<(usize, usize, usize)>,
+    usage: Option<&Usage>,
     msg: &str,
 ) {
     let err = Some(json!({"code": "server_error", "message": msg}));
@@ -572,7 +576,12 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
             &mut reasoning,
         );
     }
+    let mut spec = None;
     while let Ok(step) = started.steps.recv() {
+        if let Step::Spec(s) = step {
+            spec = Some(s);
+            continue;
+        }
         let (tok, piece, end) = next_step(step, &mut seen);
         if let Some(s) = &mut stream {
             feed_stream(s, tok, &piece, end.is_some(), &mut events, &mut reasoning);
@@ -606,12 +615,13 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
             {
                 reasoning = 0;
             }
-            let usage = Some((tokens, reasoning.min(tokens), cached));
-            let body = started
-                .meta
-                .body(status, emit.output.clone(), usage, incomplete, None);
+            let usage = (tokens, reasoning.min(tokens), cached, spec.take());
+            let body =
+                started
+                    .meta
+                    .body(status, emit.output.clone(), Some(&usage), incomplete, None);
             if let Err(err) = started.meta.save(&*started.store, &body) {
-                emit_fail(&started, &mut emit, out, usage, &err.message);
+                emit_fail(&started, &mut emit, out, Some(&usage), &err.message);
                 return;
             }
             let done_ev = match finish {
