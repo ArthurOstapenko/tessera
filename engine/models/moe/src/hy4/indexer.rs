@@ -104,7 +104,6 @@ fn turn_tail(
 }
 
 /// Standard DSA top-k pick with tail RoPE for Hy4.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pick_standard(
     w: &Indexer,
     c: &Config,
@@ -174,18 +173,14 @@ impl CompressedIndexer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn pick(
         &self,
         m: &Model,
         c: &Config,
-        h: &Tensor,
-        qr: &Tensor,
-        positions: &Tensor,
+        [h, qr, positions]: [&Tensor; 3],
         mrope: Option<&Tensor>,
         lead: &[DimExpr],
-        slots: Option<&Tensor>,
-        caches: Option<(&Kept, &Kept)>,
+        step: Option<(&Tensor, (&Kept, &Kept))>,
     ) -> Tensor {
         let Some(IndexKind::Compressed(ix)) = &c.index else {
             panic!("compressed indexer configured");
@@ -210,14 +205,14 @@ impl CompressedIndexer {
             group_cache: None,
         };
         let kn = self.k_norm.stored();
-        match (slots, caches) {
-            (Some(sl), Some((raw, grp))) => m.group_index_rows(
+        match step {
+            Some((sl, (raw, grp))) => m.group_index_rows(
                 cfg,
                 [&q, &hw, &kv, &kg, &self.ape, kn],
                 [sl, positions],
                 [raw, grp],
             ),
-            _ => m.group_index(cfg, [&q, &hw, &kv, &kg, &self.ape, kn, positions]),
+            None => m.group_index(cfg, [&q, &hw, &kv, &kg, &self.ape, kn, positions]),
         }
     }
 }

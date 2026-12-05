@@ -511,21 +511,18 @@ pub fn hidden(m: &Model, c: &Config, w: &Qwen35, tokens: &Tensor, positions: &Te
         c,
         (&w.layers, &w.ends.norm),
         x,
-        positions,
-        None,
+        (positions, None),
         None,
         |_, _| {},
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn hidden_from(
     m: &Model,
     c: &Config,
     (layers, final_norm): (&[Layer], &Vector),
     mut x: Tensor,
-    positions: &Tensor,
-    mrope: Option<&Tensor>,
+    (positions, mrope): (&Tensor, Option<&Tensor>),
     step: Option<(&Tensor, &[LayerCache])>,
     mut tap: impl FnMut(u64, &Tensor),
 ) -> Tensor {
@@ -665,8 +662,7 @@ fn stepper_of(c: &Config, host_embed: bool) -> Graph {
                 c,
                 (&layers, &norm_w),
                 x,
-                &pos,
-                mrope,
+                (&pos, mrope),
                 Some((&slots, &caches)),
                 |_, _| {},
             );
@@ -681,8 +677,7 @@ fn stepper_of(c: &Config, host_embed: bool) -> Graph {
                 c,
                 (&layers, &norm_w),
                 x,
-                &pos,
-                mrope,
+                (&pos, mrope),
                 Some((&slots, &caches)),
                 |at, row| sink.record(at, row),
             );

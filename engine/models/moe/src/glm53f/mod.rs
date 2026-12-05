@@ -1,9 +1,10 @@
 //! GLM-5.3-Flash: mHC, KDA, NoPE MLA, and clamped-SwiGLU MoE.
 
+use crate::mla::MoeOf;
 use tessera_models_core::keys::{At, Keys};
 use tessera_models_core::shared::{
-    CalibTaps, CodedExperts, ExpertSet, NOPE, PlainExperts, Stack, Steps, Swiglu, TapSink, cat,
-    declare_parts, hc_post, part, rows,
+    CalibTaps, CodedExperts, ExpertSet, HyperWeights, NOPE, PlainExperts, Stack, Steps, Swiglu,
+    TapSink, cat, declare_parts, hc_post, part, rows,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::hf::{EPS, HEADS, HIDDEN, LAYERS, TIED, TOP_K, VOCAB};
@@ -268,66 +269,53 @@ impl Config {
     }
 }
 
-/// 4-stream manifold-constrained Hyper-Connection (mHC) with Sinkhorn-Knopp.
-#[derive(Weights)]
-struct HyperConn {
-    #[shape(HC * Hidden, HC_OUT)]
-    fn_w: Linear,
-    #[shape(HC_OUT)]
-    base: Vector,
-    #[shape(HC_SCALE)]
-    scale: Vector,
+/// Returns `[collapsed, post, comb_t]` where `comb_t = comb^T` `[.., HC, HC]`.
+fn hc_pre(w: &HyperWeights, hyper: &Tensor, lead: &[DimExpr], c: &Config) -> [Tensor; 3] {
+    let axis = lead.len() as u32;
+    let flat = hyper.reshape(cat(lead, [HC * Hidden]));
+    let proj = flat.rms(c.eps).matmul(&w.fn_w);
+
+    let sc = w.scale.stored().scale(1.0);
+    let pre_s = sc.slice(0, 0u64, 1u64).expand(0, HC);
+    let post_s = sc.slice(0, 1u64, 1u64).expand(0, HC);
+    let comb_s = sc.slice(0, 2u64, 1u64).expand(0, HC * HC);
+    let scales = pre_s.concat(&post_s).concat(&comb_s);
+    let scaled = proj.mul(&scales).add_vector(&w.base);
+
+    let pre = scaled
+        .slice(axis, 0u64, HC)
+        .act(Act::Sigmoid)
+        .shift(c.hc_eps);
+    let post = scaled.slice(axis, HC, HC).act(Act::Sigmoid).scale(2.0);
+    let mut comb = scaled
+        .slice(axis, HC * 2, HC * HC)
+        .reshape(cat(lead, [HC.into(), HC.into()]))
+        .softmax()
+        .shift(c.hc_eps);
+
+    // Transposed Sinkhorn-Knopp iterations (`comb^T @ residual`).
+    let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
+    comb = comb.permute(&swap).unit_sum();
+    for _ in 1..c.hc_sinkhorn_iters {
+        comb = comb.permute(&swap).unit_sum().permute(&swap).unit_sum();
+    }
+
+    let collapsed = hyper.mix(axis, &pre);
+    [collapsed, post, comb]
 }
 
-impl HyperConn {
-    /// Returns `[collapsed, post, comb_t]` where `comb_t = comb^T` `[.., HC, HC]`.
-    fn pre(&self, hyper: &Tensor, lead: &[DimExpr], c: &Config) -> [Tensor; 3] {
-        let axis = lead.len() as u32;
-        let flat = hyper.reshape(cat(lead, [HC * Hidden]));
-        let proj = flat.rms(c.eps).matmul(&self.fn_w);
-
-        let sc = self.scale.stored().scale(1.0);
-        let pre_s = sc.slice(0, 0u64, 1u64).expand(0, HC);
-        let post_s = sc.slice(0, 1u64, 1u64).expand(0, HC);
-        let comb_s = sc.slice(0, 2u64, 1u64).expand(0, HC * HC);
-        let scales = pre_s.concat(&post_s).concat(&comb_s);
-        let scaled = proj.mul(&scales).add_vector(&self.base);
-
-        let pre = scaled
-            .slice(axis, 0u64, HC)
-            .act(Act::Sigmoid)
-            .shift(c.hc_eps);
-        let post = scaled.slice(axis, HC, HC).act(Act::Sigmoid).scale(2.0);
-        let mut comb = scaled
-            .slice(axis, HC * 2, HC * HC)
-            .reshape(cat(lead, [HC.into(), HC.into()]))
-            .softmax()
-            .shift(c.hc_eps);
-
-        // Transposed Sinkhorn-Knopp iterations (`comb^T @ residual`).
-        let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
-        comb = comb.permute(&swap).unit_sum();
-        for _ in 1..c.hc_sinkhorn_iters {
-            comb = comb.permute(&swap).unit_sum().permute(&swap).unit_sum();
-        }
-
-        let collapsed = hyper.mix(axis, &pre);
-        [collapsed, post, comb]
-    }
-
-    fn post(
-        hyper: &Tensor,
-        y: &Tensor,
-        post: &Tensor,
-        comb_t: &Tensor,
-        lead: &[DimExpr],
-    ) -> Tensor {
-        let axis = lead.len() as u32;
-        let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
-        let h_t = hyper.permute(&swap);
-        let mixed = comb_t.matmul_rows(&h_t);
-        hc_post(&mixed, y, post, lead, HC)
-    }
+fn hc_apply_post(
+    hyper: &Tensor,
+    y: &Tensor,
+    post: &Tensor,
+    comb_t: &Tensor,
+    lead: &[DimExpr],
+) -> Tensor {
+    let axis = lead.len() as u32;
+    let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
+    let h_t = hyper.permute(&swap);
+    let mixed = comb_t.matmul_rows(&h_t);
+    hc_post(&mixed, y, post, lead, HC)
 }
 
 /// Kimi Delta Attention (KDA) linear attention with vector per-channel decay.
@@ -458,17 +446,13 @@ impl GlmIndexer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn pick(
         &self,
         m: &Model,
         c: &Config,
-        h: &Tensor,
-        qr: &Tensor,
-        positions: &Tensor,
+        [h, qr, positions]: [&Tensor; 3],
         lead: &[DimExpr],
-        slots: Option<&Tensor>,
-        caches: Option<(&Kept, &Kept)>,
+        step: Option<(&Tensor, &Kept, &Kept)>,
     ) -> Tensor {
         let ix = c.index;
         let q = qr
@@ -494,14 +478,14 @@ impl GlmIndexer {
             group_cache: None,
         };
         let kn = self.k_bias.stored();
-        match (slots, caches) {
-            (Some(sl), Some((raw, grp))) => m.group_index_rows(
+        match step {
+            Some((sl, raw, grp)) => m.group_index_rows(
                 cfg,
                 [&q, &hw, &kv, &kg, &self.ape, kn],
                 [sl, positions],
                 [raw, grp],
             ),
-            _ => m.group_index(cfg, [&q, &hw, &kv, &kg, &self.ape, kn, positions]),
+            None => m.group_index(cfg, [&q, &hw, &kv, &kg, &self.ape, kn, positions]),
         }
     }
 }
@@ -540,7 +524,6 @@ impl Weights for DsaAttn {
 }
 
 impl DsaAttn {
-    #[allow(clippy::too_many_arguments)]
     fn apply(
         &self,
         m: &Model,
@@ -552,13 +535,8 @@ impl DsaAttn {
     ) -> Tensor {
         let qr = h.matmul(&self.q_a).rms_norm(&self.q_norm, c.eps);
         let latent = h.matmul(&self.kv_a).rms_norm(&self.kv_norm, c.eps);
-        let (slots, idx_caches) = match step {
-            Some((sl, _, raw, grp)) => (Some(sl), Some((raw, grp))),
-            None => (None, None),
-        };
-        let picked = self
-            .indexer
-            .pick(m, c, h, &qr, positions, lead, slots, idx_caches);
+        let idx_step = step.map(|(sl, _, raw, grp)| (sl, raw, grp));
+        let picked = self.indexer.pick(m, c, [h, &qr, positions], lead, idx_step);
         let q_nope = qr
             .matmul(&self.q_b)
             .reshape(cat(lead, [Heads.into(), NOPE.into()]));
@@ -608,42 +586,28 @@ fn eval_dense_swiglu(s: &Swiglu, h: &Tensor, limit: Option<f32>) -> Tensor {
     clamped_swiglu(h.matmul(&s.gate), h.matmul(&s.up), limit).matmul(&s.down)
 }
 
-/// Routed + shared MoE block with optional SwiGLU clamping.
-#[derive(Weights)]
-struct GlmMoe<E: ExpertSet> {
-    #[shape(Hidden, Experts)]
-    pub router: Linear,
-    #[shape(Experts)]
-    pub router_bias: Vector,
-    #[flatten]
-    pub experts: E,
-    pub shared: Swiglu,
-}
-
-impl<E: ExpertSet> GlmMoe<E> {
-    fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor {
-        let scores = h.matmul(&self.router).act(Act::Sigmoid);
-        let ids = scores.add_vector(&self.router_bias).top_k(TopK);
-        let gates = scores.take(&ids).unit_sum().scale(c.route_scale);
-        let lim = c.swiglu_limit;
-        let join = |g: Tensor, u: Tensor| clamped_swiglu(g, u, lim);
-        let (routed, _) = self.experts.apply_with(m, h, [&ids, &gates], &join);
-        let shared = eval_dense_swiglu(&self.shared, h, lim);
-        routed.add(&shared)
-    }
+fn apply_moe<E: ExpertSet>(moe: &MoeOf<E>, m: &Model, c: &Config, h: &Tensor) -> Tensor {
+    let scores = h.matmul(&moe.router).act(Act::Sigmoid);
+    let ids = scores.add_vector(&moe.router_bias).top_k(TopK);
+    let gates = scores.take(&ids).unit_sum().scale(c.route_scale);
+    let lim = c.swiglu_limit;
+    let join = |g: Tensor, u: Tensor| clamped_swiglu(g, u, lim);
+    let (routed, _) = moe.experts.apply_with(m, h, [&ids, &gates], &join);
+    let shared = eval_dense_swiglu(&moe.shared, h, lim);
+    routed.add(&shared)
 }
 
 /// Full GLM-5.3-Flash weights.
 struct Glm53f<E: ExpertSet> {
     embed: Embed,
-    attn_hc: Vec<HyperConn>,
-    ffn_hc: Vec<HyperConn>,
+    attn_hc: Vec<HyperWeights>,
+    ffn_hc: Vec<HyperWeights>,
     attn_norm: Vec<Norm>,
     mlp_norm: Vec<Norm>,
     kda: Vec<KdaAttn>,
     dsa: Vec<DsaAttn>,
     dense: Vec<Swiglu>,
-    moe: Vec<GlmMoe<E>>,
+    moe: Vec<MoeOf<E>>,
     norm: Norm,
     head: Option<Linear>,
 }
@@ -652,6 +616,7 @@ impl<E: ExpertSet> Glm53f<E> {
     fn declare(m: &Model, c: &Config) -> Self {
         let mut p = Vec::new();
         let hid: DimExpr = Hidden.into();
+        let hc_shape = [HC * Hidden, HC_OUT.into(), HC_SCALE.into()];
         let layers = c.stack.layers as usize;
         let kda_n = c.kda_count() as usize;
         let dsa_n = c.dsa_count() as usize;
@@ -659,8 +624,8 @@ impl<E: ExpertSet> Glm53f<E> {
         let moe_n = layers.saturating_sub(dense_n);
         Self {
             embed: part(m, &mut p, "embed", &[Vocab.into(), hid.clone()]),
-            attn_hc: declare_parts(m, &mut p, "attn_hc", layers, &[]),
-            ffn_hc: declare_parts(m, &mut p, "ffn_hc", layers, &[]),
+            attn_hc: declare_parts(m, &mut p, "attn_hc", layers, &hc_shape),
+            ffn_hc: declare_parts(m, &mut p, "ffn_hc", layers, &hc_shape),
             attn_norm: declare_parts(m, &mut p, "attn_norm", layers, std::slice::from_ref(&hid)),
             mlp_norm: declare_parts(m, &mut p, "mlp_norm", layers, std::slice::from_ref(&hid)),
             kda: declare_parts(m, &mut p, "kda", kda_n, &[]),
@@ -711,7 +676,7 @@ fn run<E: ExpertSet>(
         let (mut ki, mut di, mut mi) = (0usize, 0usize, 0usize);
         for l in 0..c.stack.layers as usize {
             let [next] = m.composite(Composite::Layer, || {
-                let [a_in, a_post, a_comb] = w.attn_hc[l].pre(&hyper, &lead, c);
+                let [a_in, a_post, a_comb] = hc_pre(&w.attn_hc[l], &hyper, &lead, c);
                 let a_normed = a_in.rms_norm(&w.attn_norm[l], c.eps);
                 let [a_out] = m.composite(Composite::Attention, || {
                     if c.is_kda[l] {
@@ -734,8 +699,8 @@ fn run<E: ExpertSet>(
                         [out]
                     }
                 });
-                let h = HyperConn::post(&hyper, &a_out, &a_post, &a_comb, &lead);
-                let [m_in, m_post, m_comb] = w.ffn_hc[l].pre(&h, &lead, c);
+                let h = hc_apply_post(&hyper, &a_out, &a_post, &a_comb, &lead);
+                let [m_in, m_post, m_comb] = hc_pre(&w.ffn_hc[l], &h, &lead, c);
                 let m_normed = m_in.rms_norm(&w.mlp_norm[l], c.eps);
                 let [m_out] = if (l as u64) < c.dense_layers {
                     m.composite(Composite::Mlp, || {
@@ -744,9 +709,9 @@ fn run<E: ExpertSet>(
                 } else {
                     let moe = &w.moe[mi];
                     mi += 1;
-                    m.composite(Composite::Moe, || [moe.apply(m, c, &m_normed)])
+                    m.composite(Composite::Moe, || [apply_moe(moe, m, c, &m_normed)])
                 };
-                [HyperConn::post(&h, &m_out, &m_post, &m_comb, &lead)]
+                [hc_apply_post(&h, &m_out, &m_post, &m_comb, &lead)]
             });
             hyper = next;
             if step.is_some_and(|st| st.taps.contains(&(l as u64 + 1))) {

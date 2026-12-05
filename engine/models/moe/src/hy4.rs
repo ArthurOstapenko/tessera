@@ -162,22 +162,23 @@ impl<H: HeadCount> GatedMla<H> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply(
         &self,
-        m: &Model,
-        c: &Config,
+        ctx: &AttnCtx<'_>,
         h_in: &Tensor,
-        positions: &Tensor,
-        mrope: Option<&Tensor>,
-        lead: &[DimExpr],
-        mask: Mask,
-        theta: f32,
+        (mask, theta): (Mask, f32),
         step: Option<(&Kept, &Tensor)>,
         idx: IdxInput<'_>,
         tap_kv: bool,
-        taps: &CalibTaps,
     ) -> (Tensor, Option<Tensor>, Option<Tensor>) {
+        let AttnCtx {
+            m,
+            c,
+            positions,
+            mrope,
+            lead,
+            taps,
+        } = *ctx;
         let nh = H::DIM;
         let feat = lead.len() as u32;
         let head_ax = feat + 1;
@@ -191,17 +192,8 @@ impl<H: HeadCount> GatedMla<H> {
         let (picked, share_picked) = match idx {
             IdxInput::None => (None, None),
             IdxInput::Compressed(ix, caches) => {
-                let p = ix.pick(
-                    m,
-                    c,
-                    &h,
-                    &qr,
-                    positions,
-                    mrope,
-                    lead,
-                    step.map(|(_, s)| s),
-                    caches,
-                );
+                let st = step.and_then(|(_, s)| caches.map(|c| (s, c)));
+                let p = ix.pick(m, c, [&h, &qr, positions], mrope, lead, st);
                 (Some(p), None)
             }
             IdxInput::Standard(ix, cache) => {
@@ -414,74 +406,59 @@ struct VisInputs<'a> {
     mask: &'a Tensor,
 }
 
+fn wrap_n<const N: usize>(
+    m: &Model,
+    kind: Composite,
+    flags: [bool; 3],
+    body: impl FnOnce() -> (Tensor, [Option<Tensor>; 3]),
+) -> (Tensor, [Option<Tensor>; 3]) {
+    let raw = m.composite::<N>(kind, || {
+        let (a, opts) = body();
+        let mut iter = std::iter::once(a).chain(
+            flags
+                .into_iter()
+                .zip(opts)
+                .filter_map(|(keep, t)| keep.then(|| t.expect("region output"))),
+        );
+        std::array::from_fn(|_| iter.next().expect("region arity"))
+    });
+    let mut iter = raw.into_iter();
+    let a = iter.next().expect("primary output");
+    let opts = flags.map(|keep| keep.then(|| iter.next().expect("region output")));
+    (a, opts)
+}
+
 fn wrap_region(
     m: &Model,
     kind: Composite,
     flags: [bool; 3],
     body: impl FnOnce() -> (Tensor, Option<Tensor>, Option<Tensor>, Option<Tensor>),
 ) -> (Tensor, Option<Tensor>, Option<Tensor>, Option<Tensor>) {
-    let take = |o: Option<Tensor>| o.expect("region output");
-    match flags {
-        [false, false, false] => {
-            let [a] = m.composite(kind, || [body().0]);
-            (a, None, None, None)
-        }
-        [true, false, false] => {
-            let [a, b] = m.composite(kind, || {
-                let (x, y, _, _) = body();
-                [x, take(y)]
-            });
-            (a, Some(b), None, None)
-        }
-        [false, true, false] => {
-            let [a, c] = m.composite(kind, || {
-                let (x, _, z, _) = body();
-                [x, take(z)]
-            });
-            (a, None, Some(c), None)
-        }
-        [false, false, true] => {
-            let [a, d] = m.composite(kind, || {
-                let (x, _, _, w) = body();
-                [x, take(w)]
-            });
-            (a, None, None, Some(d))
-        }
-        [true, true, false] => {
-            let [a, b, c] = m.composite(kind, || {
-                let (x, y, z, _) = body();
-                [x, take(y), take(z)]
-            });
-            (a, Some(b), Some(c), None)
-        }
-        [true, false, true] => {
-            let [a, b, d] = m.composite(kind, || {
-                let (x, y, _, w) = body();
-                [x, take(y), take(w)]
-            });
-            (a, Some(b), None, Some(d))
-        }
-        [false, true, true] => {
-            let [a, c, d] = m.composite(kind, || {
-                let (x, _, z, w) = body();
-                [x, take(z), take(w)]
-            });
-            (a, None, Some(c), Some(d))
-        }
-        [true, true, true] => {
-            let [a, b, c, d] = m.composite(kind, || {
-                let (x, y, z, w) = body();
-                [x, take(y), take(z), take(w)]
-            });
-            (a, Some(b), Some(c), Some(d))
-        }
-    }
+    let f = || {
+        let (a, b, c, d) = body();
+        (a, [b, c, d])
+    };
+    let (a, [b, c, d]) = match flags.into_iter().filter(|&x| x).count() {
+        0 => wrap_n::<1>(m, kind, flags, f),
+        1 => wrap_n::<2>(m, kind, flags, f),
+        2 => wrap_n::<3>(m, kind, flags, f),
+        _ => wrap_n::<4>(m, kind, flags, f),
+    };
+    (a, b, c, d)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct AttnCtx<'a> {
+    m: &'a Model,
+    c: &'a Config,
+    positions: &'a Tensor,
+    mrope: Option<&'a Tensor>,
+    lead: &'a [DimExpr],
+    taps: &'a CalibTaps,
+}
+
 fn run<E: LatentExperts>(
-    m: &Model,
-    c: &Config,
+    (m, c): (&Model, &Config),
     w: &Hy4<E>,
     [tokens, positions]: [&Tensor; 2],
     ple: Option<&Tensor>,
@@ -547,24 +524,26 @@ fn run<E: LatentExperts>(
                 }
                 let [a_in, a_post] = hc_pre(&w.attn_hc[l], &h, &lead, c);
                 let cache = step.map(|st| (&st.kv[l], st.slots));
+                let attn_ctx = AttnCtx {
+                    m,
+                    c,
+                    positions,
+                    mrope,
+                    lead: &lead,
+                    taps: calib,
+                };
                 let (a_out, kv_tap, _, picked_out) =
                     wrap_region(m, Composite::Attention, [want_kv, false, std_full], || {
                         let (ao, kt, pk) = if c.swa_pattern[l] {
                             let block = &w.swa[si];
                             si += 1;
                             block.apply(
-                                m,
-                                c,
+                                &attn_ctx,
                                 &a_in,
-                                positions,
-                                mrope,
-                                &lead,
-                                swa_mask,
-                                c.rope_theta_swa,
+                                (swa_mask, c.rope_theta_swa),
                                 cache,
                                 IdxInput::None,
                                 want_kv,
-                                calib,
                             )
                         } else {
                             let block = &w.dsa[di];
@@ -588,18 +567,12 @@ fn run<E: LatentExperts>(
                             };
                             di += 1;
                             block.apply(
-                                m,
-                                c,
+                                &attn_ctx,
                                 &a_in,
-                                positions,
-                                mrope,
-                                &lead,
-                                Mask::Causal,
-                                c.rope_theta_dsa,
+                                (Mask::Causal, c.rope_theta_dsa),
                                 cache,
                                 idx,
                                 want_kv,
-                                calib,
                             )
                         };
                         (ao, kt, None, pk)
@@ -732,7 +705,7 @@ pub fn program<E: LatentExperts>(c: &Config) -> Graph {
         mask: &ins[at + 2],
     });
     let calib = CalibTaps::default();
-    let (logits, _) = run(&m, c, &w, [&ins[0], &ins[1]], ple, vis, None, &calib);
+    let (logits, _) = run((&m, c), &w, [&ins[0], &ins[1]], ple, vis, None, &calib);
     calib.finish(&m, &logits)
 }
 
@@ -795,8 +768,7 @@ pub fn stepper<E: LatentExperts>(c: &Config) -> Graph {
         idx_std,
     };
     let (logits, taps) = run(
-        &m,
-        c,
+        (&m, c),
         &w,
         [tokens, positions],
         ple_in,
