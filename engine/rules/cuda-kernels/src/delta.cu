@@ -133,7 +133,7 @@ TESSERA_FN void cdl_stage(
 }
 
 // Unified F32 coalesced decode and multi-chunk recurrence body.
-template <u32 DK, u32 CHUNK, u32 VEC, bool SINGLE_PASS>
+template <u32 DK, u32 CHUNK, u32 VEC, bool SINGLE_PASS, bool ONE>
 TESSERA_FN void cdl_run(
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,
@@ -183,6 +183,18 @@ TESSERA_FN void cdl_run(
     bool loaded = false;
     u32 prev = 0xFFFFFFFFu;
     V last = {};
+    if constexpr (ONE) {
+        // One row: no shared staging or barriers.
+        if (slots[0] != s || !active) return;
+        if (positions[0] == 0u) cdl_zero<I_PER>(st);
+        else cdl_load<I_PER>(st, state + tile_off, width);
+        u64 vo = u64(h) * u64(width) + u64(j_col), kq = u64(kh) * u64(DK) + u64(i_base);
+        V vin = *reinterpret_cast<const V*>(v + vo);
+        last = cdl_step<I_PER, VEC>(st, k + kq, q + kq, vin, expf(decay[h]), rate[h], scale);
+        if (i_part == 0u) *reinterpret_cast<V*>(out + vo) = last;
+        if (store) cdl_store<I_PER>(st, keep + tile_off, width);
+        return;
+    }
 
     while (cursor < rows) {
         if (tid == 0u) {
@@ -498,16 +510,17 @@ TESSERA_FN void dwy_seq_chunk(
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,        \
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store
 
-#define CDL_ENTRY(NAME, MG, DK, CH, VL, DEC)                                                    \
+#define CDL_ENTRY(NAME, MG, DK, CH, VL, DEC, ONE)                                               \
 extern "C" __global__ __launch_bounds__(CDL_THREADS, MG) void NAME(CDL_PARAMS) {                \
-    cdl_run<DK, CH, VL, DEC>(                                                                   \
+    cdl_run<DK, CH, VL, DEC, ONE>(                                                              \
         q, k, v, decay, rate, slots, positions, state, out, keep,                               \
         scale, seqs, heads, kv_heads, width, rows, store);                                      \
 }
 
-CDL_ENTRY(cuda_delta_dec128, CDL_DEC_GROUPS, 128u, 16u, 4u, true)
-CDL_ENTRY(cuda_delta_128, CDL_C128_GROUPS, 128u, 8u, 2u, false)
-CDL_ENTRY(cuda_delta_64, CDL_C64_GROUPS, 64u, 8u, 2u, false)
+CDL_ENTRY(cuda_delta_one128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, true)
+CDL_ENTRY(cuda_delta_dec128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, false)
+CDL_ENTRY(cuda_delta_128, CDL_C128_GROUPS, 128u, 8u, 2u, false, false)
+CDL_ENTRY(cuda_delta_64, CDL_C64_GROUPS, 64u, 8u, 2u, false, false)
 
 // Chunkwise WY BF16 tensor-core prefill with F32 state.
 extern "C" __global__ __launch_bounds__(DWY_THREADS, DWY_GROUPS) void cuda_delta_wy128(

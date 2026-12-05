@@ -87,10 +87,8 @@ fn check_wy_case(
     if let Some(dec) = in_dec {
         let want_dec = run_kept(g, &[], &mut store, 0, dec).unwrap().remove(0);
         let p_dec = lower(g, 0, &[(Rows, dec[5].len() as u64)], dev_bf16).unwrap();
-        assert_eq!(
-            entry_of(&p_dec.steps[0].kernel.source()),
-            "cuda_delta_dec128"
-        );
+        let entry = ["cuda_delta_dec128", "cuda_delta_one128"][usize::from(dec[5].len() == 1)];
+        assert_eq!(entry_of(&p_dec.steps[0].kernel.source()), entry);
         runner.replan(&p_dec).unwrap();
         let dv: Vec<_> = dec.iter().map(|t| t.view()).collect();
         let got_dec = runner.run(&dv).unwrap().remove(0);
@@ -267,6 +265,8 @@ fn cuda_delta_parity() {
         let device = Device::guess(&settings);
         let dev_bf16 = device.clone().with_compute(Compute::Bf16);
         let g = ragged_delta(4, [4, 2, 128, 128], 256);
+        let wy =
+            |g, inp, dec, tol, name| check_wy_case(g, &dev_bf16, &settings, inp, dec, tol, name);
 
         // Multi-slot ragged WY prefill with reset and dup pos.
         let rows = 150usize;
@@ -364,15 +364,7 @@ fn cuda_delta_parity() {
             Tensor::u32(vec![un_rows], vec![0; un_rows]),
             Tensor::u32(vec![un_rows], (0..un_rows as u32).collect()),
         ];
-        check_wy_case(
-            &g,
-            &dev_bf16,
-            &settings,
-            &in_un,
-            None,
-            1e-5,
-            "cuda_delta_wy128 unnormalized 4*e0",
-        );
+        wy(&g, &in_un, None, 1e-5, "unnormalized 4*e0");
 
         // Nonzero unnormalized keys with follow-up decode check state handoff.
         let mut qk_nz = vec![0.0f32; un_rows * 2 * 128];
@@ -395,15 +387,7 @@ fn cuda_delta_parity() {
             Tensor::u32(vec![un_rows], vec![0; un_rows]),
             Tensor::u32(vec![un_rows], (0..un_rows as u32).collect()),
         ];
-        check_wy_case(
-            &g,
-            &dev_bf16,
-            &settings,
-            &in_nz,
-            Some(&in_dec),
-            1e-4,
-            "cuda_delta_wy128_unnorm_nz",
-        );
+        wy(&g, &in_nz, Some(&in_dec), 1e-4, "unnorm_nz");
 
         // Internal log-decay swing must not produce Inf*0 NaN.
         let mut qk_swing = vec![0.0f32; un_rows * 2 * 128];
@@ -426,15 +410,7 @@ fn cuda_delta_parity() {
             Tensor::u32(vec![un_rows], vec![0; un_rows]),
             Tensor::u32(vec![un_rows], (0..un_rows as u32).collect()),
         ];
-        check_wy_case(
-            &g,
-            &dev_bf16,
-            &settings,
-            &in_swing,
-            Some(&in_dec),
-            1e-4,
-            "cuda_delta_wy128 decay swing",
-        );
+        wy(&g, &in_swing, Some(&in_dec), 1e-4, "decay swing");
 
         // Biased U_new first differences must not drift.
         let mut q_dr = vec![0.0f32; un_rows * 2 * 128];
@@ -478,15 +454,7 @@ fn cuda_delta_parity() {
             Tensor::u32(vec![4], vec![0, 1, 2, 3]),
             Tensor::u32(vec![4], vec![64, 64, 64, 64]),
         ];
-        check_wy_case(
-            &g,
-            &dev_bf16,
-            &settings,
-            &in_dr,
-            Some(&in_dr_dec),
-            1e-5,
-            "cuda_delta_wy128 U_new drift",
-        );
+        wy(&g, &in_dr, Some(&in_dr_dec), 1e-5, "U_new drift");
 
         let h1_case = |rows: usize,
                        q: Vec<f32>,
@@ -569,15 +537,7 @@ fn cuda_delta_parity() {
             }
         }
         let in_tb = h1_case(tb_rows, q_tb, k_tb, v_tb, vec![0.0; tb_rows], r_tb, 0);
-        check_wy_case(
-            &g1,
-            &dev_bf16,
-            &settings,
-            &in_tb,
-            Some(&in_tb_dec),
-            1e-5,
-            "cuda_delta_wy128 T_beta hi+lo triplet",
-        );
+        wy(&g1, &in_tb, Some(&in_tb_dec), 1e-5, "T_beta hi+lo");
 
         // Nonzero-decay intra-chunk overwrite + decode handoff (causal A & state K).
         let (mut q_d2, mut k_d2, mut v_d2) = (
@@ -594,15 +554,7 @@ fn cuda_delta_parity() {
         g_d2[1] = -1.0 / 16.0;
         q_d2[63 * 128] = 1.0;
         let in_d2 = h1_case(tb_rows, q_d2, k_d2, v_d2, g_d2, b_d2, 0);
-        check_wy_case(
-            &g1,
-            &dev_bf16,
-            &settings,
-            &in_d2,
-            Some(&in_tb_dec),
-            1e-4,
-            "cuda_delta_wy128 nonzero-decay intra-chunk",
-        );
+        wy(&g1, &in_d2, Some(&in_tb_dec), 1e-4, "nonzero decay");
 
         // Key width 64 F32 path.
         let g64 = ragged_delta(2, [4, 2, 64, 64], 64);
@@ -623,5 +575,35 @@ fn cuda_delta_parity() {
             0.999999,
             "cuda_delta_64",
         );
+    }
+}
+
+/// The one-row entry matches dec128 bit for bit.
+#[test]
+fn cuda_delta_one_exact() {
+    for settings in cuda_runs() {
+        let dev = Device::guess(&settings);
+        let g = ragged_delta(4, [4, 2, 128, 128], 256);
+        let plans = [dev.clone(), tuned(&dev, &["cuda_delta_rows:one_row=0"])]
+            .map(|d| lower(&g, 0, &[(Rows, 1)], &d).unwrap());
+        let entries = plans
+            .each_ref()
+            .map(|p| entry_of(&p.steps[0].kernel.source()).to_string());
+        assert_eq!(entries, ["cuda_delta_one128", "cuda_delta_dec128"]);
+        let mut runners = plans.map(|p| open(p, &settings).unwrap());
+        // Resets, follow-ups, and a second slot.
+        for (i, (slot, pos)) in [(0, 0), (0, 1), (2, 0), (0, 2), (2, 1), (0, 0)]
+            .iter()
+            .enumerate()
+        {
+            let inputs = make_inputs([4, 2, 128, 128], vec![*slot], vec![*pos], 300 + i as u64);
+            let views: Vec<_> = inputs.iter().map(|t| t.view()).collect();
+            let [a, b] = runners.each_mut().map(|r| r.run(&views).unwrap().remove(0));
+            let (a, b) = (a.floats().unwrap(), b.floats().unwrap());
+            assert!(
+                a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "step {i}"
+            );
+        }
     }
 }
