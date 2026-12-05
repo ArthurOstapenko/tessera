@@ -14,7 +14,7 @@ use crate::parts::Parts;
 use crate::stages::Stage;
 use crate::types::{Outer, Placement};
 use crate::verify::{VerifyError, verify};
-use ragged::{claimed_weights, meets_min, try_ragged};
+use ragged::{claimed_weights, meets_min, split_coupled, sum_weight, try_ragged};
 
 /// A split graph, and the splits it left out.
 #[derive(Clone, Debug)]
@@ -858,18 +858,19 @@ fn split(g: &Graph, id: NodeId) -> Option<Graph> {
             row_readers.push(nid);
         }
     }
-    row_readers.sort_by(|a, b| b.cmp(a));
-    for target in row_readers {
-        let w = out.node(target).args[1];
-        place(&mut out, w, 1);
-        let sum = Node {
-            op: Op::Row(Row(vec![Stage::AllReduce])),
-            args: vec![target],
-            ty: out.node(target).ty.clone(),
-            numerics: Some(Numerics::default()),
-        };
-        insert(&mut out, target, sum);
+    let mut weights: Vec<u32> = row_readers
+        .into_iter()
+        .filter_map(|t| match out.node(out.node(t).args[1]).op {
+            Op::Weight(w) => Some(w),
+            _ => None,
+        })
+        .collect();
+    weights.sort_unstable();
+    weights.dedup();
+    for w in weights {
+        sum_weight(&mut out, w);
     }
+    split_coupled(&mut out);
     Some(out)
 }
 

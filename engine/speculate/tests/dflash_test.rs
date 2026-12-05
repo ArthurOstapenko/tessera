@@ -651,29 +651,30 @@ fn tp_early_stop() {
 #[test]
 fn dflash_tp3_ragged() {
     let spec = target_spec(64, 32, 2, false);
-    let mut cfg = dflash2_cfg(&spec, 24);
-    cfg.stack.heads = 8;
-    cfg.kv_heads = 4;
-    cfg.stack.head_dim = 4;
-    cfg.stack.ffn = 64;
-    let g = dflash::stepper::<Norm>(&cfg);
-    let sharded = tessera_models::dflash_shard::shard(&g, &Parts::even(3), &|_, _, _, _| true)
-        .unwrap()
-        .graph
-        .wired(tessera_graph::DType::F32);
-    let tap_w = dim_max(&g, Embedding);
-    let w = weights(&g, &mut Noise(91));
-    let feeds = toy_feeds(tap_w);
-    let want = run(&g, &w, 0, &feeds).unwrap();
-    let got = run_ranks(&sharded, &w, 0, &feeds, 3).unwrap();
-    assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
-    for (a, b) in got[1]
-        .floats()
-        .unwrap()
-        .iter()
-        .zip(want[1].floats().unwrap())
-    {
-        assert!((a - b).abs() < 1e-4, "dflash tp3 {a} vs {b}");
+    for mut cfg in [dflash2_cfg(&spec, 24), kfly_cfg(&spec, 24)] {
+        cfg.stack.heads = 8;
+        cfg.kv_heads = 4;
+        cfg.stack.head_dim = 4;
+        cfg.stack.ffn = 64;
+        let g = dflash::stepper::<Norm>(&cfg);
+        let sh =
+            tessera_models::dflash_shard::shard(&g, &Parts::even(3), &|_, _, _, _| true).unwrap();
+        assert!(sh.whole.is_empty(), "{:?}", sh.whole);
+        let sharded = sh.graph.wired(tessera_graph::DType::F32);
+        let tap_w = dim_max(&g, Embedding);
+        let w = weights(&g, &mut Noise(91));
+        let feeds = toy_feeds(tap_w);
+        let want = run(&g, &w, 0, &feeds).unwrap();
+        let got = run_ranks(&sharded, &w, 0, &feeds, 3).unwrap();
+        assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
+        for (a, b) in got[1]
+            .floats()
+            .unwrap()
+            .iter()
+            .zip(want[1].floats().unwrap())
+        {
+            assert!((a - b).abs() < 1e-4, "dflash tp3 {a} vs {b}");
+        }
     }
 }
 

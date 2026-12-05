@@ -2,7 +2,8 @@
 
 use super::{Fit, Shares, misfit, retype};
 use crate::infer::poly;
-use crate::node::{Graph, Op};
+use crate::node::{Graph, Node, NodeId, Op, Row};
+use crate::numerics::Numerics;
 use crate::parts::Parts;
 use crate::stages::Stage;
 use crate::types::Placement;
@@ -200,4 +201,62 @@ pub(crate) fn try_ragged(
         }
     }
     None
+}
+
+/// Splits 2D weight `w` on axis 1, summing readers.
+pub(crate) fn sum_weight(g: &mut Graph, w: u32) {
+    g.weights[w as usize].ty.placement = Placement::split(1);
+    let mut users: Vec<NodeId> = (0..g.nodes.len())
+        .filter(|&i| {
+            g.nodes[i].op == Op::Matmul
+                && g.nodes[i]
+                    .args
+                    .get(1)
+                    .is_some_and(|&a| g.node(a).op == Op::Weight(w))
+        })
+        .map(|i| NodeId(i as u32))
+        .collect();
+    users.reverse();
+    for target in users {
+        let sum = Node {
+            op: Op::Row(Row(vec![Stage::AllReduce])),
+            args: vec![target],
+            ty: g.node(target).ty.clone(),
+            numerics: Some(Numerics::default()),
+        };
+        super::insert(g, target, sum);
+    }
+}
+
+/// Splits downstream row matmuls coupled through shared column-split feeders.
+pub(crate) fn split_coupled(g: &mut Graph) {
+    loop {
+        let mut cur = g.clone();
+        let mut fail = None;
+        for i in 0..cur.nodes.len() {
+            if super::retype_node(&mut cur, i).is_err() {
+                fail = Some(i);
+                break;
+            }
+        }
+        let Some(at) = fail else {
+            return;
+        };
+        let nid = NodeId(at as u32);
+        if !super::returns(g, nid) {
+            return;
+        }
+        let x = cur.node(cur.node(nid).args[0]);
+        let split_last = matches!(
+            x.ty.placement,
+            Placement::Split { axis, .. } if axis as usize + 1 == x.ty.rank()
+        );
+        if !split_last {
+            return;
+        }
+        let Op::Weight(w) = g.node(g.node(nid).args[1]).op else {
+            return;
+        };
+        sum_weight(g, w);
+    }
 }

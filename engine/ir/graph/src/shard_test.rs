@@ -479,3 +479,28 @@ fn rotated_input_scale_splits() {
     assert!(s.whole.is_empty(), "{:?}", s.whole);
     assert_eq!(placements(&s.graph), [p0, Placement::split(1), p0, p0]);
 }
+
+#[test]
+fn coupled_feeders_split() {
+    let mut g = graph(&[[Ffn, Hidden], [Hidden, Ffn], [Hidden, Ffn]]);
+    let [x, up, dn0, dn1] = [NodeId(0), NodeId(1), NodeId(2), NodeId(3)];
+    let bias = vec_w(&mut g, Ffn);
+    let m0 = push(&mut g, Op::Matmul, &[x, up]);
+    let h0 = row(&mut g, vec![Stage::Add], &[m0, bias]);
+    let d0 = push(&mut g, Op::Matmul, &[h0, dn0]);
+    let x1 = row(&mut g, vec![Stage::Add], &[x, d0]);
+    let m1 = push(&mut g, Op::Matmul, &[x1, up]);
+    let h1 = row(&mut g, vec![Stage::Add], &[m1, bias]);
+    let d1 = push(&mut g, Op::Matmul, &[h1, dn1]);
+    let x2 = row(&mut g, vec![Stage::Add], &[x1, d1]);
+    let d2 = push(&mut g, Op::Matmul, &[h1, dn1]);
+    let out = row(&mut g, vec![Stage::Add], &[x2, d2]);
+    finish(&mut g, out);
+    let s = shard(&g, &Parts::even(3)).unwrap();
+    assert!(s.whole.is_empty(), "{:?}", s.whole);
+    assert!(
+        placements(&s.graph)
+            .iter()
+            .all(|p| matches!(p, Placement::Split { .. }))
+    );
+}
