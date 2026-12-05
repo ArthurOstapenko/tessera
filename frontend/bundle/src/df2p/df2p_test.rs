@@ -87,8 +87,7 @@ fn write_sample(path: &Path) {
 
 #[test]
 fn df2p_open_and_config() {
-    let dir = tessera_testkit::scratch("df2p-test");
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = tessera_testkit::Scratch::new("df2p-test");
     let path = dir.join("drafter/dflash.q4_0.pack");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     write_sample(&path);
@@ -133,5 +132,4 @@ fn df2p_open_and_config() {
         (1, 2, 248_077)
     );
     assert_eq!(cfg.quant, DraftQuant::MxFp8);
-    let _ = std::fs::remove_dir_all(&dir);
 }

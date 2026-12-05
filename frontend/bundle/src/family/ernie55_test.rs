@@ -1,7 +1,8 @@
 use super::ernie55::{ErnieOffer, mlp_shared_layers, parse_config, rules_with};
 use crate::arch::spot;
+use crate::names_test::{FloatOffer, slice};
 use std::collections::{HashMap, HashSet};
-use tessera_checkpoint::{Error as CkptError, Offer, Slice, Stored};
+use tessera_checkpoint::{Offer, Stored};
 use tessera_engine::PathSeg;
 use tessera_engine::ernie55::{Config, Mixing, Moe, RotatedMoe, stepper};
 
@@ -73,38 +74,12 @@ fn rules_cover_graphs() {
     }));
 }
 
-struct MockOffer {
-    slices: Vec<Slice>,
-    floats: HashMap<String, Vec<f32>>,
-}
-
-impl Offer for MockOffer {
-    fn slices(&self) -> Vec<Slice> {
-        self.slices.clone()
-    }
-    fn floats(&self, name: &str) -> Result<Vec<f32>, CkptError> {
-        self.floats
-            .get(name)
-            .cloned()
-            .ok_or_else(|| CkptError::Missing(name.into()))
-    }
-    fn packed(&self, name: &str) -> Result<Vec<u8>, CkptError> {
-        let v = self.floats(name)?;
-        Ok(v.iter().flat_map(|x| x.to_le_bytes()).collect())
-    }
-}
-
 #[test]
 fn transposes_mhc_projections() {
     let name = "model.mhc_contract.hc_head_fn";
-    let slice = Slice {
-        name: name.into(),
-        shape: vec![3, 2],
-        stored: Stored::F32,
-    };
     let data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-    let mock = MockOffer {
-        slices: vec![slice],
+    let mock = FloatOffer {
+        slices: vec![slice(name, [3, 2], Stored::F32)],
         floats: HashMap::from([(name.into(), data)]),
     };
     let offer = ErnieOffer::with_rope(Box::new(mock), &Config::ernie55_small());

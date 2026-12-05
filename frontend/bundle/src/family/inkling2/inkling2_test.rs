@@ -1,4 +1,5 @@
 use super::*;
+use crate::names_test::{St, slice};
 
 const TEXT: &str = r#"{
     "model_type": "inkling2_loop",
@@ -80,13 +81,7 @@ const F: usize = 128;
 
 fn small_release(cfg: &Config, rotated: bool) -> Vec<Slice> {
     let mut out = Vec::new();
-    let mut s = |name: String, shape: &[usize]| {
-        out.push(Slice {
-            name,
-            shape: shape.to_vec(),
-            stored: Stored::F32,
-        })
-    };
+    let mut s = |name: String, shape: &[usize]| out.push(slice(name, shape, Stored::F32));
     let top = "model.llm";
     s(format!("{top}.embed.weight"), &[64, H]);
     s(format!("{top}.unembed.weight"), &[64, H]);
@@ -267,21 +262,13 @@ const SMALL: &str = r#"{
 
 /// Header, loaded and served pins of a written small release.
 fn small_pins() -> [Pins; 3] {
-    let dir = tessera_testkit::scratch(&format!("inkling2-pins-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tessera_testkit::Scratch::new("inkling2-pins");
     std::fs::write(dir.join("config.json"), SMALL).unwrap();
-    let slices = small_release(&parse_config(SMALL, [1, 16]).unwrap(), false);
-    let bytes: Vec<Vec<u8>> = slices
-        .iter()
-        .map(|s| vec![0; 4 * s.shape.iter().product::<usize>()])
-        .collect();
-    let specs: Vec<_> = slices
-        .iter()
-        .zip(&bytes)
-        .map(|(s, b)| (s.name.as_str(), "F32", &s.shape[..], &b[..]))
-        .collect();
-    crate::names_test::write_safetensors(&dir.join("model.safetensors"), None, &specs);
+    let mut st = St::default();
+    for s in small_release(&parse_config(SMALL, [1, 16]).unwrap(), false) {
+        st.zeros(&s.name, "F32", &s.shape);
+    }
+    st.write(&dir.join("model.safetensors"));
     let overrides = crate::Overrides::default();
     let spec = crate::parts::Spec {
         overrides: &overrides,
@@ -295,7 +282,6 @@ fn small_pins() -> [Pins; 3] {
     let served = build(&Ask::plain(&dir, [1, 16], &overrides, SMALL), true)
         .unwrap()
         .2;
-    let _ = std::fs::remove_dir_all(&dir);
     [part.pins.unwrap(), loaded, served]
 }
 
@@ -308,14 +294,14 @@ fn keeps_bf16_kv() {
 
 #[test]
 fn turned_bf16_rows() {
-    let dir = tessera_testkit::scratch(&format!("inkling2-rows-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tessera_testkit::Scratch::new("inkling2-rows");
     let path = dir.join("model.safetensors");
     let (name, rows) = ("a.k_sconv.weight_proj", (0..8).collect::<Vec<u8>>());
-    let lag = ("a.k_sconv.static_w", "F32", &[2usize, 1][..], &[0u8; 8][..]);
-    crate::names_test::write_safetensors(&path, None, &[lag, (name, "BF16", &[4, 1], &rows)]);
+    St::default()
+        .zeros("a.k_sconv.static_w", "F32", &[2, 1])
+        .raw(name, "BF16", &[4, 1], &rows)
+        .write(&path);
     let offer = Inkling2Offer::new(tessera_checkpoint::open(&path, None).unwrap());
     let full = offer.packed(name).unwrap();
     assert_eq!(offer.packed_rows(name, (1, 2)).unwrap(), full[2..6]);
-    let _ = std::fs::remove_dir_all(&dir);
 }

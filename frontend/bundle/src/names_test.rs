@@ -1,12 +1,13 @@
 use crate::Overrides;
-use crate::names::{resolve, rules};
-use serde_json::json;
+use crate::names::{Rule, resolve, rules};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::path::Path;
-use tessera_checkpoint::{Shards, Slice, Stored};
+use tessera_checkpoint::{Error, Offer, Shards, Slice, Stored};
 use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::keys::Unresolved;
 use tessera_engine::shared::Swiglu;
-use tessera_engine::{Graph, Norm, PathSeg, Steps, Weight};
+use tessera_engine::{Graph, Norm, PathSeg, Pins, Shape, Steps, Weight};
 
 /// The toy decoder, with its own head.
 fn graph() -> Graph {
@@ -57,12 +58,7 @@ fn offered(g: &Graph, gguf: bool) -> Vec<Slice> {
     let mut out = Vec::new();
     for w in &g.weights {
         let name = tensor_name(&w.path, gguf).unwrap();
-        let axis = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
-        out.push(Slice {
-            name,
-            shape: w.ty.shape.0.iter().map(axis).collect(),
-            stored: Stored::F32,
-        });
+        out.push(slice(name, shape_of(g, &w.ty.shape), Stored::F32));
     }
     out
 }
@@ -164,58 +160,150 @@ fn rules_decide() {
     );
 }
 
-/// Writes one minimal safetensors file for unit tests.
-pub(crate) fn write_safetensors(
-    path: &Path,
-    meta: Option<serde_json::Value>,
-    tensors: &[(&str, &str, &[usize], &[u8])],
-) {
-    let mut hdr = serde_json::Map::new();
-    if let Some(m) = meta {
-        hdr.insert("__metadata__".into(), m);
+pub(crate) fn slice(
+    name: impl Into<String>,
+    shape: impl Into<Vec<usize>>,
+    stored: Stored,
+) -> Slice {
+    Slice {
+        name: name.into(),
+        shape: shape.into(),
+        stored,
     }
-    let mut data = Vec::new();
-    for &(name, dtype, shape, raw) in tensors {
-        let from = data.len();
-        data.extend_from_slice(raw);
-        hdr.insert(
-            name.into(),
-            json!({"dtype": dtype, "shape": shape, "data_offsets": [from, data.len()]}),
-        );
+}
+
+/// `shape` with the sizes `g` fixes.
+pub(crate) fn shape_of(g: &Graph, shape: &Shape) -> Vec<usize> {
+    let axis = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
+    shape.0.iter().map(axis).collect()
+}
+
+/// `stem` as a tensor name: bare, or with `.weight`.
+pub(crate) fn stem_name(stem: &str, bare: bool) -> String {
+    match bare {
+        true => stem.to_owned(),
+        false => format!("{stem}.weight"),
     }
-    let text = serde_json::to_vec(&hdr).unwrap();
-    let mut bytes = (text.len() as u64).to_le_bytes().to_vec();
-    bytes.extend_from_slice(&text);
-    bytes.extend_from_slice(&data);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
+}
+
+/// Each weight's slice by `rules`. `{}` stems split per expert.
+pub(crate) fn rule_slices(
+    g: &Graph,
+    rules: &[Rule],
+    stored: Stored,
+    bare: impl Fn(&str) -> bool,
+) -> Vec<Slice> {
+    let mut out = Vec::new();
+    for w in &g.weights {
+        let path = PathSeg::dotted(&w.path);
+        let hit = rules.iter().find(|(p, _)| *p == path);
+        let (_, stem) = hit.unwrap_or_else(|| panic!("no rule for {path}"));
+        let shape = shape_of(g, &w.ty.shape);
+        if stem.contains("{}") {
+            for e in 0..shape[0] {
+                let name = stem_name(&stem.replace("{}", &e.to_string()), false);
+                out.push(slice(name, &shape[1..], stored));
+            }
+            continue;
+        }
+        out.push(slice(stem_name(stem, bare(stem)), shape, stored));
     }
-    std::fs::write(path, bytes).unwrap();
+    out
+}
+
+/// The pinned form's name for the weight at `dot`.
+pub(crate) fn pin_form(g: &Graph, pins: &Pins, dot: &str) -> Option<&'static str> {
+    let w = g.weights.iter().find(|w| PathSeg::dotted(&w.path) == dot)?;
+    Some(pins.form(&w.path).name())
+}
+
+/// Slices with f32 values, packed as little-endian f32.
+pub(crate) struct FloatOffer {
+    pub(crate) slices: Vec<Slice>,
+    pub(crate) floats: HashMap<String, Vec<f32>>,
+}
+
+impl Offer for FloatOffer {
+    fn slices(&self) -> Vec<Slice> {
+        self.slices.clone()
+    }
+    fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
+        let vals = self.floats.get(name).cloned();
+        vals.ok_or_else(|| Error::Missing(name.into()))
+    }
+    fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
+        let vals = self.floats(name)?;
+        Ok(vals.into_iter().flat_map(f32::to_le_bytes).collect())
+    }
+}
+
+/// A safetensors file. Tensors keep the order they join in.
+#[derive(Default)]
+pub(crate) struct St {
+    header: Map<String, Value>,
+    data: Vec<u8>,
+}
+
+impl St {
+    /// Call this before any tensor joins.
+    pub(crate) fn meta(&mut self, meta: Value) -> &mut Self {
+        self.header.insert("__metadata__".into(), meta);
+        self
+    }
+
+    pub(crate) fn raw(
+        &mut self,
+        name: &str,
+        dtype: &str,
+        shape: &[usize],
+        raw: &[u8],
+    ) -> &mut Self {
+        let from = self.data.len();
+        self.data.extend_from_slice(raw);
+        let entry =
+            json!({"dtype": dtype, "shape": shape, "data_offsets": [from, self.data.len()]});
+        self.header.insert(name.into(), entry);
+        self
+    }
+
+    pub(crate) fn f32(&mut self, name: &str, shape: &[usize], vals: &[f32]) -> &mut Self {
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.raw(name, "F32", shape, &raw)
+    }
+
+    pub(crate) fn zeros(&mut self, name: &str, dtype: &str, shape: &[usize]) -> &mut Self {
+        let width = match dtype {
+            "F32" => 4,
+            "F16" | "BF16" => 2,
+            "I8" | "U8" | "F8_E4M3" => 1,
+            _ => panic!("no width for {dtype}"),
+        };
+        let raw = vec![0u8; width * shape.iter().product::<usize>()];
+        self.raw(name, dtype, shape, &raw)
+    }
+
+    pub(crate) fn write(&self, path: &Path) {
+        let text = serde_json::to_vec(&self.header).unwrap();
+        let mut bytes = (text.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&text);
+        bytes.extend_from_slice(&self.data);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
 }
 
 /// `slices` as f32 safetensors. Each slice's values are its index.
 fn written(dir: &Path, slices: &[Slice]) {
-    let bufs: Vec<Vec<u8>> = slices
-        .iter()
-        .enumerate()
-        .map(|(at, s)| {
-            (0..s.shape.iter().product::<usize>())
-                .flat_map(|_| (at as f32).to_le_bytes())
-                .collect()
-        })
-        .collect();
-    let specs: Vec<_> = slices
-        .iter()
-        .zip(&bufs)
-        .map(|(s, b)| (s.name.as_str(), "F32", s.shape.as_slice(), b.as_slice()))
-        .collect();
-    write_safetensors(&dir.join("model.safetensors"), None, &specs);
+    let mut st = St::default();
+    for (at, s) in slices.iter().enumerate() {
+        st.f32(&s.name, &s.shape, &vec![at as f32; s.elements()]);
+    }
+    st.write(&dir.join("model.safetensors"));
 }
 
 #[test]
 fn untied_head_loads() {
-    let dir = tessera_testkit::scratch(&format!("untied-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tessera_testkit::Scratch::new("untied");
     let config = json!({
         "model_type": "qwen3", "vocab_size": 32, "hidden_size": 16, "num_hidden_layers": 2,
         "num_attention_heads": 4, "head_dim": 8, "intermediate_size": 32,
@@ -228,7 +316,6 @@ fn untied_head_loads() {
     written(&dir, &offered(&g, false));
     let shards = Shards::open(&dir).unwrap();
     let (weights, _) = crate::pull(&g, &shards, c.stack.layers, &[]).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     let head = [PathSeg::Field("head".into())];
     let at = g.weights.iter().position(|w| w.path == head).unwrap();
     let Weight::Floats(t) = &weights[at] else {
@@ -240,8 +327,7 @@ fn untied_head_loads() {
 
 #[test]
 fn user_rules_step() {
-    let dir = tessera_testkit::scratch(&format!("user-rules-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tessera_testkit::Scratch::new("user-rules");
     let config = json!({
         "model_type": "qwen3_5_text", "vocab_size": 64, "hidden_size": 32,
         "num_hidden_layers": 1, "layer_types": ["full_attention"], "head_dim": 16,
@@ -251,11 +337,11 @@ fn user_rules_step() {
         "rope_parameters": {"rope_theta": 100.0, "partial_rotary_factor": 0.25}
     });
     std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
-    let odd = [("odd.weight", "F32", &[1usize][..], &[0u8; 4][..])];
-    write_safetensors(&dir.join("model.safetensors"), None, &odd);
+    St::default()
+        .zeros("odd.weight", "F32", &[1])
+        .write(&dir.join("model.safetensors"));
     let (user, ov) = ([("embed".into(), "odd".into())], Overrides::default());
     let built = crate::load_named(&dir, [1, 8], &user, Steps::Plain, &ov, None);
-    std::fs::remove_dir_all(&dir).unwrap();
     let err = built.err().unwrap().to_string();
     assert!(err.contains("odd.weight has another shape"), "{err}");
 }

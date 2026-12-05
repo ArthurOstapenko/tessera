@@ -2,9 +2,11 @@ use crate::arch::{Ask, spot};
 use crate::family::mla::{config, rules};
 use crate::family::qwen4_exp::{parse_config, ple, prefix_of, rules_for};
 use crate::names::resolve;
+use crate::names_test::{St, pin_form, rule_slices, shape_of, slice};
 use crate::{Overrides, Stream, Weights};
+use serde_json::json;
 use std::collections::HashMap;
-use tessera_checkpoint::{Slice, Stored};
+use tessera_checkpoint::Stored;
 use tessera_engine::PathSeg;
 use tessera_engine::Weight;
 use tessera_engine::mla::{RotatedMoe, program};
@@ -22,17 +24,6 @@ const CONFIG: &str = r#"{
   "index_topk": 4, "index_topk_freq": 1
 }"#;
 
-/// One f32 slice shaped like weight `at` in `g`.
-fn weight_slice(g: &tessera_engine::Graph, at: usize, name: String) -> Slice {
-    let axis = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
-    let shape = g.weights[at].ty.shape.0.iter().map(axis).collect();
-    Slice {
-        name,
-        shape,
-        stored: Stored::F32,
-    }
-}
-
 /// Every weight finds the slice an exlr8 release names.
 #[test]
 fn rotated_names_resolve() {
@@ -46,7 +37,7 @@ fn rotated_names_resolve() {
     let g = program::<RotatedMoe>(&c);
     let rules = rules(&c, true);
     let mut slices = Vec::new();
-    for (at, w) in g.weights.iter().enumerate() {
+    for w in &g.weights {
         let seg = |s: &PathSeg| match s {
             PathSeg::Field(f) => f.clone(),
             PathSeg::Index(i) => i.to_string(),
@@ -67,7 +58,7 @@ fn rotated_names_resolve() {
             None if bare.iter().any(|b| stem.ends_with(b)) => stem.clone(),
             None => format!("{stem}.weight"),
         };
-        slices.push(weight_slice(&g, at, name));
+        slices.push(slice(name, shape_of(&g, &w.ty.shape), Stored::F32));
     }
     let claims = resolve(&g, &slices, &[&rules]).unwrap();
     assert_eq!(claims.len(), g.weights.len());
@@ -132,7 +123,7 @@ fn ple_sizes_from_config() {
         (p.layers.as_slice(), p.dim, p.dilation, p.heads),
         (&[1][..], 12, 4, 6)
     );
-    let dir = tessera_testkit::scratch(&format!("{}-qwen4-exp-ple", std::process::id()));
+    let dir = tessera_testkit::Scratch::new("qwen4-exp-ple");
     std::fs::create_dir_all(dir.join("ple")).unwrap();
     std::fs::write(dir.join("ple/exlr8-ple-L001.bin"), [0u8; 4]).unwrap();
     let overrides = Overrides::default();
@@ -151,18 +142,14 @@ fn ple_sizes_from_config() {
         (6, 2, 4)
     );
     assert!(ple(&ask, &ints(3)).is_err());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn module_picks_manifest() {
-    let dir = tessera_testkit::scratch(&format!("{}-module-manifest", std::process::id()));
-    std::fs::create_dir_all(dir.join("dense")).unwrap();
+    let dir = tessera_testkit::Scratch::new("module-manifest");
     std::fs::create_dir_all(dir.join("manifests")).unwrap();
-    let header = br#"{"__metadata__":{"format":"pt"}}"#;
-    let mut st = Vec::from((header.len() as u64).to_le_bytes());
-    st.extend_from_slice(header);
-    std::fs::write(dir.join("dense/exlr8-vocab.safetensors"), &st).unwrap();
+    let meta = |m, to: &str| St::default().meta(m).write(&dir.join(to));
+    meta(json!({"format": "pt"}), "dense/exlr8-vocab.safetensors");
     std::fs::write(dir.join("manifests/exlr8-manifest-a.json"), "{}").unwrap();
     std::fs::write(dir.join("manifests/exlr8-manifest-b.json"), "{}").unwrap();
     let overrides = Overrides::default();
@@ -171,22 +158,18 @@ fn module_picks_manifest() {
     assert!(err.to_string().contains("pick one"), "got: {err}");
     let picked = crate::module_ask(&dir, [1, 16], &[], &overrides, "{}", Some("a"));
     assert!(crate::offer(picked.dir, picked.manifest).is_ok());
-    let qh_hdr = br#"{"__metadata__":{"format":"exlr8-v4-manifest","manifest":"{}"}}"#;
-    let mut qh = Vec::from((qh_hdr.len() as u64).to_le_bytes());
-    qh.extend_from_slice(qh_hdr);
-    std::fs::write(dir.join("manifests/exlr8-manifest-qh.safetensors"), &qh).unwrap();
+    let qh = json!({"format": "exlr8-v4-manifest", "manifest": "{}"});
+    meta(qh, "manifests/exlr8-manifest-qh.safetensors");
     let safe = crate::module_ask(&dir, [1, 16], &[], &overrides, "{}", Some("qh"));
     assert!(crate::offer(safe.dir, safe.manifest).is_ok());
     std::fs::write(dir.join("manifests/exlr8-manifest-qh.json"), "{}").unwrap();
     let dup = crate::module_ask(&dir, [1, 16], &[], &overrides, "{}", Some("qh"));
     let err = crate::offer(dup.dir, dup.manifest).err().unwrap();
     assert!(err.to_string().contains("ambiguous manifest"), "got: {err}");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Writes a mixed NVFP4/MXFP8/BF16 `qwen4_exp` checkpoint with FP8 PLE.
 fn write_nvfp4_qwen4(dir: &std::path::Path) {
-    use serde_json::json;
     use tessera_engine::storage::Form;
     use tessera_engine::{Bf16, E4M3, block};
 
@@ -201,14 +184,9 @@ fn write_nvfp4_qwen4(dir: &std::path::Path) {
     let c = parse_config(cfg, [1, 8]).unwrap();
     let g = tessera_engine::qwen4_exp::stepper::<tessera_engine::qwen4_exp::Moe>(&c);
     let rules = rules_for(&c, false, "model.language_model", &Default::default());
-    let (mut hdr, mut data) = (serde_json::Map::new(), Vec::new());
+    let mut st = St::default();
     let mut add = |k: String, dt: &str, sh: Vec<usize>, b: &[u8]| {
-        let a = data.len();
-        data.extend_from_slice(b);
-        hdr.insert(
-            k,
-            json!({"dtype": dt, "shape": sh, "data_offsets": [a, data.len()]}),
-        );
+        st.raw(&k, dt, &sh, b);
     };
     let split_nvfp4 = |vals: &[f32]| {
         let p = block::NVFP4.pack(vals);
@@ -224,12 +202,7 @@ fn write_nvfp4_qwen4(dir: &std::path::Path) {
     for (idx, w) in g.weights.iter().enumerate() {
         let path = PathSeg::dotted(&w.path);
         let stem = rules.iter().find(|(p, _)| *p == path).unwrap().1.clone();
-        let sh: Vec<usize> =
-            w.ty.shape
-                .0
-                .iter()
-                .map(|e| e.value(&g.dims, &|_| None).unwrap() as usize)
-                .collect();
+        let sh = shape_of(&g, &w.ty.shape);
         let len: usize = sh.iter().product();
         let vals: Vec<f32> = (0..len)
             .map(|i| (((i + idx) % 15) as f32 - 7.0) * 0.02)
@@ -370,32 +343,18 @@ fn write_nvfp4_qwen4(dir: &std::path::Path) {
         vec![16],
         &i64b(&[8; 16]),
     );
-    let text = serde_json::to_string(&hdr).unwrap();
-    let mut raw = (text.len() as u64).to_le_bytes().to_vec();
-    raw.extend_from_slice(text.as_bytes());
-    raw.extend_from_slice(&data);
-    std::fs::write(dir.join("model.safetensors"), raw).unwrap();
+    st.write(&dir.join("model.safetensors"));
 }
 
 #[test]
 fn nvfp4_qwen4_loads() {
     use tessera_engine::{Engine, Pick, PleStore, Recipe, Row, Settings};
 
-    let dir = tessera_testkit::scratch(&format!("qwen4-nvfp4-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tessera_testkit::Scratch::new("qwen4-nvfp4");
     write_nvfp4_qwen4(&dir);
     let b = crate::load(&dir, 1, 8).unwrap();
     let pins = b.pins.clone().unwrap();
-    let pin = |n: &str| {
-        let w = b
-            .graph
-            .weights
-            .iter()
-            .find(|w| PathSeg::dotted(&w.path) == n)
-            .unwrap();
-        pins.form(&w.path).name()
-    };
+    let pin = |n: &str| pin_form(&b.graph, &pins, n).unwrap();
     assert_eq!(
         (
             pin("layers.0.moe.gate"),
@@ -426,16 +385,13 @@ fn nvfp4_qwen4_loads() {
         position: 0,
     };
     assert!(eng.step(&[tok]).unwrap()[0] < 32);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn nvfp4_qwen4_tp2() {
     use tessera_engine::{DimName, Weight, WeightShare};
 
-    let dir = tessera_testkit::scratch(&format!("qwen4-tp2-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tessera_testkit::Scratch::new("qwen4-tp2");
     write_nvfp4_qwen4(&dir);
 
     let overrides = crate::Overrides::default();
@@ -510,7 +466,6 @@ fn nvfp4_qwen4_tp2() {
             .collect();
         assert_eq!(joined, full_b, "rank halves differ for {name}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const QWEN4_DENSE: &str = r#"{"architectures":["Qwen4ForCausalLM"],"model_type":"qwen4","vocab_size":64,"hidden_size":32,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"intermediate_size":64,"layer_types":["linear_attention","indexed_attention"],"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":8,"linear_value_head_dim":8,"linear_conv_kernel_dim":4,"rope_parameters":{"rope_theta":10000,"partial_rotary_factor":0.5},"rms_norm_eps":1e-6,"hc_count":4,"hc_lowrank":8,"indexer_n_heads":2,"indexer_kv_heads":1,"indexer_head_dim":16,"indexer_budget":4,"indexer_compress_ratio":2,"hidden_act":"silu","attention_bias":false,"output_gate_type":null,"tie_word_embeddings":false}"#;
@@ -528,21 +483,8 @@ fn qwen4_dense_rules() {
     let g = qwen4_program::<DenseMlp>(&c);
     for lm in ["model", "model.language_model"] {
         let rules = rules_for(&c, false, lm, &Default::default());
-        let slices: Vec<Slice> = g
-            .weights
-            .iter()
-            .enumerate()
-            .map(|(at, w)| {
-                let path = PathSeg::dotted(&w.path);
-                let (_, stem) = rules.iter().find(|(p, _)| *p == path).unwrap();
-                let name = if stem.ends_with("dt_bias") || stem.ends_with("A_log") {
-                    stem.clone()
-                } else {
-                    format!("{stem}.weight")
-                };
-                weight_slice(&g, at, name)
-            })
-            .collect();
+        let bare = |stem: &str| stem.ends_with("dt_bias") || stem.ends_with("A_log");
+        let slices = rule_slices(&g, &rules, Stored::F32, bare);
         assert_eq!(prefix_of(&slices), lm);
         assert_eq!(
             resolve(&g, &slices, &[&rules]).unwrap().len(),
@@ -621,8 +563,7 @@ fn qwen4_moe_ple() {
     assert!(!rules.iter().any(|(f, _)| f.starts_with("layers.1.ple")));
     assert!(!qwen4_program::<Moe>(&c).weights.is_empty());
 
-    let dir = tessera_testkit::scratch(&format!("{}-qwen4-moe-ple", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = tessera_testkit::Scratch::new("qwen4-moe-ple");
     std::fs::create_dir_all(dir.join("ple")).unwrap();
     for layer in [0, 2] {
         std::fs::write(dir.join(format!("ple/exlr8-ple-L{layer:03}.bin")), [0u8; 4]).unwrap();
@@ -642,16 +583,14 @@ fn qwen4_moe_ple() {
     }
     assert_eq!(got.tables[0].vocab_sizes[0], 20_000_003);
     assert!(got.tables[1].vocab_sizes[0] > *got.tables[0].vocab_sizes.last().unwrap());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn kfly_baked_dir() {
-    let d = tessera_testkit::scratch(&format!("baked-{}", std::process::id()));
+    let d = tessera_testkit::Scratch::new("baked");
     let (m, b) = (d.join("m"), d.join("m/drafter"));
-    let _ = std::fs::remove_dir_all(&d);
     assert!(crate::dflash::resolve_baked_dir(&m, &m) == m);
-    assert!(crate::dflash::resolve_baked_dir(&m, &d) == d);
+    assert!(crate::dflash::resolve_baked_dir(&m, &d) == *d);
     for rel in ["dense/exlr8-vocab.safetensors", "config.json"] {
         let p = b.join(rel);
         let _ = std::fs::remove_dir_all(&b);
@@ -659,5 +598,4 @@ fn kfly_baked_dir() {
         std::fs::write(p, "{}").unwrap();
         assert_eq!(crate::dflash::resolve_baked_dir(&m, &m), b);
     }
-    let _ = std::fs::remove_dir_all(&d);
 }

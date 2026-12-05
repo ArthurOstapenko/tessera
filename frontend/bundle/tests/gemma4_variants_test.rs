@@ -9,8 +9,7 @@ const MEDERTAS_31B: &str = r#"{"model_type":"gemma4","text_config":{"model_type"
 
 #[test]
 fn gemma4_variants_trace() {
-    let dir = tessera_testkit::scratch(&format!("{}-gemma4-var", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tessera_testkit::Scratch::new("gemma4-var");
     let unified = MEDERTAS_31B
         .replace("\"gemma4\"", "\"gemma4_unified\"")
         .replace("\"gemma4_text\"", "\"gemma4_unified_text\"");
@@ -18,7 +17,6 @@ fn gemma4_variants_trace() {
     let err = load(&dir, 1, 262_144).err().unwrap().to_string();
     assert!(!err.contains("unknown architecture"), "got: {err}");
     assert!(err.contains("safetensors"), "got: {err}");
-    let _ = std::fs::remove_dir_all(dir);
 
     let offered = [Offered::parse("config.json", MEDERTAS_31B).unwrap()];
     let mut keys = Keys::new(&offered);

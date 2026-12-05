@@ -1,16 +1,13 @@
 use super::mla::{host_embed, validate_vision_slices, vision_rules};
 use crate::names::resolve;
+use crate::names_test::{St, slice};
 use tessera_checkpoint::{Slice, Stored};
 use tessera_engine::glm53_vision::{Config as VisionConfig, vision_program};
 use tessera_engine::mla::Config as MlaConfig;
 use tessera_engine::{Linear, PleStore};
 
 fn released_slices(out_hidden: usize) -> Vec<Slice> {
-    let s = |name: String, shape: Vec<usize>| Slice {
-        name,
-        shape,
-        stored: Stored::F32,
-    };
+    let s = |name: String, shape: Vec<usize>| slice(name, shape, Stored::F32);
     let top: [(&str, Vec<usize>); 12] = [
         ("patch_embed.proj.weight", vec![1024, 3, 2, 14, 14]),
         ("patch_embed.proj.bias", vec![1024]),
@@ -79,20 +76,15 @@ fn glm53_vision_rules_resolve() {
 fn mla_host_embed_table() {
     let mut cfg = MlaConfig::deepseek_small();
     (cfg.stack.vocab, cfg.stack.hidden) = (4, 8);
-    let pack = |v: f32| -> Vec<u8> { vec![v; 32].into_iter().flat_map(f32::to_le_bytes).collect() };
-    let (b1, b2) = (pack(1.0), pack(2.0));
-    let hdr = format!(
-        r#"{{"model.language_model.embed_tokens.weight":{{"dtype":"F32","shape":[4,8],"data_offsets":[0,{s}]}},"model.embed_tokens.weight":{{"dtype":"F32","shape":[4,8],"data_offsets":[{s},{e}]}}}}"#,
-        s = b1.len(),
-        e = b1.len() + b2.len()
-    );
-    let mut raw = (hdr.len() as u64).to_le_bytes().to_vec();
-    raw.extend_from_slice(hdr.as_bytes());
-    raw.extend_from_slice(&b1);
-    raw.extend_from_slice(&b2);
-    let dir = tessera_testkit::scratch(&format!("{}-mla-emb", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("model.safetensors"), raw).unwrap();
+    let dir = tessera_testkit::Scratch::new("mla-emb");
+    St::default()
+        .f32(
+            "model.language_model.embed_tokens.weight",
+            &[4, 8],
+            &[1.0; 32],
+        )
+        .f32("model.embed_tokens.weight", &[4, 8], &[2.0; 32])
+        .write(&dir.join("model.safetensors"));
     let ple = host_embed(&dir, None, &[], &cfg).unwrap().unwrap();
     assert_eq!(
         PleStore::open(ple)

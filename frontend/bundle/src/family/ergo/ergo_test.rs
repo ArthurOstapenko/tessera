@@ -2,6 +2,7 @@ use super::{ErgoOffer, host_embed, parse_config, ple, rules};
 use crate::arch::Ask;
 use crate::family::mla::has_rotated_experts;
 use crate::names::resolve;
+use crate::names_test::{St, shape_of, slice as sl};
 use crate::{Overrides, Weights};
 use std::collections::HashMap;
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
@@ -32,14 +33,6 @@ impl Offer for MemOffer {
             .get(name)
             .cloned()
             .ok_or_else(|| CpError::Missing(name.into()))
-    }
-}
-
-fn sl(name: impl Into<String>, shape: Vec<usize>, stored: Stored) -> Slice {
-    Slice {
-        name: name.into(),
-        shape,
-        stored,
     }
 }
 
@@ -164,7 +157,6 @@ fn mock_exlr8(c: &Config, hf: bool) -> MemOffer {
     let r = rules(c, &seed);
     let routed = Stored::Form(trellis::form_for_half(6, Codebook::Mul1).unwrap());
     let shared = Stored::Form(trellis::turned_for_half(8, Codebook::Mul1).unwrap());
-    let axis = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
     let bare = [
         ".scale",
         "bias",
@@ -179,7 +171,7 @@ fn mock_exlr8(c: &Config, hf: bool) -> MemOffer {
     for w in &g.weights {
         let dot = PathSeg::dotted(&w.path);
         let stem = &r.iter().find(|(k, _)| *k == dot).unwrap().1;
-        let mut sh: Vec<usize> = w.ty.shape.0.iter().map(axis).collect();
+        let mut sh = shape_of(&g, &w.ty.shape);
         let (st, name) = if stem.ends_with(".mlp.experts.up") || stem.ends_with(".mlp.experts.down")
         {
             (routed, format!("{stem}.weight"))
@@ -268,19 +260,11 @@ fn offer_resolves_and_transforms() {
 
 #[test]
 fn host_embed_table() {
-    let dir = tessera_testkit::scratch(&format!("{}-ergo-ple", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tessera_testkit::Scratch::new("ergo-ple");
     let vals: Vec<f32> = (0..32).map(|i| i as f32 * 0.25).collect();
-    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let hdr = format!(
-        r#"{{"tok_embeddings.weight":{{"dtype":"F32","shape":[4,8],"data_offsets":[0,{}]}}}}"#,
-        bytes.len()
-    );
-    let mut raw = (hdr.len() as u64).to_le_bytes().to_vec();
-    raw.extend_from_slice(hdr.as_bytes());
-    raw.extend_from_slice(&bytes);
-    std::fs::write(dir.join("model.safetensors"), raw).unwrap();
+    St::default()
+        .f32("tok_embeddings.weight", &[4, 8], &vals)
+        .write(&dir.join("model.safetensors"));
     let mut c = Config::ergo_small();
     (c.stack.vocab, c.stack.hidden) = (4, 8);
     let ple_cfg = host_embed(&dir, None, &[], &c).unwrap().unwrap();
@@ -297,5 +281,4 @@ fn host_embed_table() {
     assert!(ov.under("sub").uses_device_embed() && ask_ple(&ov).is_none());
     c.tied = true;
     assert!(host_embed(&dir, None, &[], &c).unwrap().is_none());
-    let _ = std::fs::remove_dir_all(dir);
 }

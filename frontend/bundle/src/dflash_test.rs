@@ -3,6 +3,7 @@ use crate::dflash::{
     shared_rules,
 };
 use crate::names;
+use crate::names_test::{St, pin_form, slice as slf};
 use tessera_checkpoint::{Error, Offer, Slice, Stored};
 use tessera_engine::F16;
 use tessera_engine::block::{INT2_G32, INT4_G32};
@@ -31,10 +32,15 @@ impl Offer for Mock {
 }
 
 fn sl(name: impl Into<String>, shape: &[usize]) -> Slice {
-    Slice {
-        name: name.into(),
-        shape: shape.to_vec(),
-        stored: Stored::BF16,
+    slf(name, shape, Stored::BF16)
+}
+
+fn target(vocab: u64, hidden: u64) -> TargetSpec {
+    TargetSpec {
+        vocab,
+        hidden,
+        layers: 8,
+        tied: false,
     }
 }
 
@@ -91,12 +97,7 @@ fn bridge_slices() -> Vec<Slice> {
 #[test]
 fn config_and_names() {
     assert_eq!(default_layers(36, 5), vec![1, 9, 17, 25, 33]);
-    let target = TargetSpec {
-        vocab: 256,
-        hidden: 64,
-        layers: 8,
-        tied: false,
-    };
+    let target = target(256, 64);
     let json = r#"{"block_size":16,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"mask_token_id":99,"target_layer_ids":[1,5]}}"#;
     let cfg = read_cfg(json, &target);
     assert_eq!((cfg.block_size, cfg.mask_token), (16, 99));
@@ -167,8 +168,8 @@ fn config_and_names() {
     d4.push(sl("confidence_head.proj.weight", &[1, 96]));
     d4.push(sl("confidence_head.proj.bias", &[1]));
     let ergo_tgt = vec![
-        slf("tok_embeddings.weight", &[256, 64], Stored::F32),
-        slf("output.weight", &[256, 64], Stored::F32),
+        slf("tok_embeddings.weight", [256, 64], Stored::F32),
+        slf("output.weight", [256, 64], Stored::F32),
     ];
     let g4 = stepper::<Norm>(&cfg4);
     let (a4, b4) = (Mock(d4.clone()), Mock(ergo_tgt));
@@ -185,12 +186,7 @@ fn config_and_names() {
         "confidence_head.proj",
         "confidence_head.bias",
     ] {
-        let w = g4
-            .weights
-            .iter()
-            .find(|w| PathSeg::dotted(&w.path) == dot)
-            .unwrap();
-        assert_eq!(pins4.form(&w.path).name(), "bf16", "{dot}");
+        assert_eq!(pin_form(&g4, &pins4, dot), Some("bf16"), "{dot}");
     }
     let bad = Offered::parse(
         "bad.json",
@@ -239,12 +235,7 @@ fn mxfp8_slices() -> (Vec<Slice>, Vec<Slice>) {
 
 #[test]
 fn mxfp8_quant() {
-    let target = TargetSpec {
-        vocab: 64,
-        hidden: 512,
-        layers: 8,
-        tied: false,
-    };
+    let target = target(64, 512);
     let json = r#"{"block_size":8,"hidden_size":512,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"num_hidden_layers":1,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"block_size":8,"conv_group_size":64,"conv_kernel_size":2,"mask_token_id":0,"selector_rank":16,"selector_top_k":4,"target_layer_ids":[1,5]}}"#;
     let cfg = read_cfg(json, &target);
     let (draft, tgt) = mxfp8_slices();
@@ -283,14 +274,6 @@ fn mxfp8_quant() {
     );
     let all_mx = draft_pins(&g, &ov, cfg.stack.layers, &[&extra], DraftQuant::MxFp8All).unwrap();
     assert_eq!(all_mx.form(&g.weights[1].path).name(), "mxfp8");
-}
-
-fn slf(name: impl Into<String>, shape: &[usize], stored: Stored) -> Slice {
-    Slice {
-        name: name.into(),
-        shape: shape.to_vec(),
-        stored,
-    }
 }
 
 fn rotated_slices() -> Vec<Slice> {
@@ -352,8 +335,8 @@ fn rotated_slices() -> Vec<Slice> {
         ("layers.0.mlp.down_proj", &[512, 1024], k3),
     ] {
         out.push(slf(format!("{stem}.codes"), shape, st));
-        out.push(slf(format!("{stem}.suh"), &[shape[1]], Stored::F16));
-        out.push(slf(format!("{stem}.svh"), &[shape[0]], Stored::F16));
+        out.push(slf(format!("{stem}.suh"), [shape[1]], Stored::F16));
+        out.push(slf(format!("{stem}.svh"), [shape[0]], Stored::F16));
     }
     out
 }
@@ -375,12 +358,7 @@ fn check_rotated_pins(cfg: &Config) {
         DraftQuant::MxFp8,
     )
     .unwrap();
-    let form_of = |dot: &str| {
-        g.weights
-            .iter()
-            .find(|w| PathSeg::dotted(&w.path) == dot)
-            .map(|w| pins.form(&w.path).name())
-    };
+    let form_of = |dot: &str| pin_form(&g, &pins, dot);
     assert_eq!(form_of("head"), None);
     for (dot, want) in [
         ("tiered_head.hi", "int4_g32"),
@@ -397,12 +375,7 @@ fn check_rotated_pins(cfg: &Config) {
 
 #[test]
 fn rotated_pins() {
-    let target = TargetSpec {
-        vocab: 256,
-        hidden: 512,
-        layers: 8,
-        tied: false,
-    };
+    let target = target(256, 512);
     let json = r#"{"block_size":8,"hidden_size":512,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"num_hidden_layers":1,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"block_size":8,"conv_group_size":64,"conv_kernel_size":2,"mask_token_id":0,"selector_rank":64,"selector_top_k":4,"selector_svd_rank":32,"shared_tap_gauge":true,"tiered_head":{"hi_dim":128,"lo_dim":128},"target_layer_ids":[1,5]}}"#;
     let cfg = read_cfg(json, &target);
     assert!(cfg.shared_tap_gauge && cfg.tap_layers() == vec![1002, 1006]);
@@ -418,10 +391,14 @@ fn sliding_context_cap() {
 
 #[test]
 fn melded_offer_and_rules() {
-    let dir = tessera_testkit::scratch(&format!("melded-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tessera_testkit::Scratch::new("melded");
     let path = dir.join("dflash2-melded.safetensors");
-    let mut ts: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+    let mut st = St::default();
+    st.meta(serde_json::json!({
+        "format": "gr8-ink2-dflash2-melded-v1",
+        "target_layer_ids": "[1,5,8]",
+        "valid_vocab": "200"
+    }));
     for (name, r, c) in [
         ("fc.weight", 64, 192),
         ("candidate_selector.hidden_projection.weight", 32, 64),
@@ -437,14 +414,14 @@ fn melded_offer_and_rules() {
         ("layers.0.attention_conv.kernel_projection.weight", 16, 64),
         ("layers.0.mlp_conv.kernel_projection.weight", 16, 64),
     ] {
-        let qs = (0..r * (c / 2))
+        let qs: Vec<u8> = (0..r * (c / 2))
             .map(|i| ((i & 0x0F) | (((i * 3) & 0x0F) << 4)) as u8)
             .collect();
-        let sc = (0..r * (c / 32))
+        let sc: Vec<u8> = (0..r * (c / 32))
             .flat_map(|i| F16::from(0.125f32 * ((i % 4) + 1) as f32).0.to_le_bytes())
             .collect();
-        ts.push((format!("{name}.qs"), "U8", vec![r, c / 2], qs));
-        ts.push((format!("{name}.sc"), "F16", vec![r, c / 32], sc));
+        st.raw(&format!("{name}.qs"), "U8", &[r, c / 2], &qs);
+        st.raw(&format!("{name}.sc"), "F16", &[r, c / 32], &sc);
     }
     for (name, shape) in [
         ("hidden_norm.weight", &[64usize][..]),
@@ -457,30 +434,14 @@ fn melded_offer_and_rules() {
         ("layers.0.mlp_conv.base_kernel", &[2, 2, 64]),
     ] {
         let n: usize = shape.iter().product();
-        let raw = (0..n)
-            .flat_map(|i| (0.5f32 + i as f32 * 0.01).to_le_bytes())
-            .collect();
-        ts.push((name.into(), "F32", shape.to_vec(), raw));
+        let vals: Vec<f32> = (0..n).map(|i| 0.5f32 + i as f32 * 0.01).collect();
+        st.f32(name, shape, &vals);
     }
-    let meta = serde_json::json!({
-        "format": "gr8-ink2-dflash2-melded-v1",
-        "target_layer_ids": "[1,5,8]",
-        "valid_vocab": "200"
-    });
-    let specs: Vec<_> = ts
-        .iter()
-        .map(|(n, dt, sh, raw)| (n.as_str(), *dt, sh.as_slice(), raw.as_slice()))
-        .collect();
-    crate::names_test::write_safetensors(&path, Some(meta), &specs);
+    st.write(&path);
 
     let f_direct = open_melded(&path).unwrap().expect("direct");
     let f_dir = open_melded(&dir).unwrap().expect("dir");
-    let target = TargetSpec {
-        vocab: 256,
-        hidden: 64,
-        layers: 8,
-        tied: false,
-    };
+    let target = target(256, 64);
     let json = melded_config_json(&f_direct, &target, true).unwrap();
     let melded = MeldedOffer::new(f_dir).unwrap();
     let ms = melded.slices();
@@ -518,12 +479,7 @@ fn melded_offer_and_rules() {
     let mut rules = extra_rules(&cfg, &ms);
     rules.extend(shared_rules(&ovs));
     let pins = draft_pins(&g, &ov, cfg.stack.layers, &[&rules], cfg.quant).unwrap();
-    let form = |dot: &str| {
-        g.weights
-            .iter()
-            .find(|w| PathSeg::dotted(&w.path) == dot)
-            .map(|w| pins.form(&w.path).name())
-    };
+    let form = |dot: &str| pin_form(&g, &pins, dot);
     for (dot, want) in [
         ("embed", "bf16"),
         ("embed_norm", "bf16"),
@@ -534,15 +490,14 @@ fn melded_offer_and_rules() {
     ] {
         assert_eq!(form(dot), Some(want), "{dot}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Writes a melded header whose conv rows give zero groups.
 fn write_bad_melded(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("drafter/dflash2-melded.safetensors");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let zeros = [0u8; 32];
-    let specs: Vec<(&str, &str, &[usize], &[u8])> = [
+    let mut st = St::default();
+    st.meta(serde_json::json!({ "format": "gr8-ink2-dflash2-melded-v1" }));
+    for (n, sh) in [
         ("norm.weight", &[4usize][..]),
         ("layers.0.input_layernorm.weight", &[4]),
         ("layers.0.self_attn.q_norm.weight", &[2]),
@@ -551,26 +506,23 @@ fn write_bad_melded(dir: &std::path::Path) -> std::path::PathBuf {
         ("layers.0.mlp.gate_proj.weight", &[2, 1]),
         ("layers.0.attention_conv.base_kernel", &[1, 2, 1]),
         ("layers.0.attention_conv.kernel_projection.weight", &[1, 1]),
-    ]
-    .into_iter()
-    .map(|(n, sh)| (n, "F32", sh, &zeros[..4 * sh.iter().product::<usize>()]))
-    .collect();
-    let meta = serde_json::json!({ "format": "gr8-ink2-dflash2-melded-v1" });
-    crate::names_test::write_safetensors(&path, Some(meta), &specs);
+    ] {
+        st.zeros(n, "F32", sh);
+    }
+    st.write(&path);
     path
 }
 
 #[test]
 fn melded_in_drafter() {
-    let dir = tessera_testkit::scratch(&format!("melded-drafter-{}", std::process::id()));
+    let dir = tessera_testkit::Scratch::new("melded-drafter");
     write_bad_melded(&dir);
     assert!(open_melded(&dir).unwrap().is_some());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn melded_bad_conv() {
-    let dir = tessera_testkit::scratch(&format!("melded-zero-{}", std::process::id()));
+    let dir = tessera_testkit::Scratch::new("melded-zero");
     let file = open_melded(&write_bad_melded(&dir)).unwrap().unwrap();
     let target = TargetSpec {
         vocab: 8,
@@ -580,5 +532,4 @@ fn melded_bad_conv() {
     };
     let err = melded_config_json(&file, &target, false).unwrap_err();
     assert!(err.to_string().contains("attention_conv"), "got: {err}");
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -4,7 +4,7 @@ use super::{SplitQkvOffer, parse_config, ple_table, prefix_of, rules_for, split_
 use crate::Overrides;
 use crate::arch::{Ask, spot};
 use crate::family::kimi_k31::mlp_shared_layers;
-use crate::names_test::write_safetensors as write_st;
+use crate::names_test::{St, slice};
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::qwen4_exp::{Config, Ple};
@@ -53,13 +53,8 @@ fn stub_offer(
     bytes: Vec<u8>,
     rows_err: Option<&str>,
 ) -> Box<dyn Offer> {
-    let slice = Slice {
-        name: FUSED.into(),
-        shape: vec![4, 16],
-        stored: Stored::Form(form),
-    };
     let stub = StubOffer {
-        slices: vec![slice],
+        slices: vec![slice(FUSED, [4, 16], Stored::Form(form))],
         bytes,
         floats: vals,
         rows_err: rows_err.map(Into::into),
@@ -141,15 +136,10 @@ fn multimodal_config_and_vision() {
     let arch = spot(vl_json).unwrap();
     assert_eq!(arch.name, "qwen4_exp");
     let vis_fn = arch.vision.expect("qwen4_exp registers vision hook");
-    let dir = tessera_testkit::scratch(&format!("qwen4-vis-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let patch = [(
-        "model.visual.patch_embed.proj.weight",
-        "F32",
-        &[1][..],
-        &[0u8; 4][..],
-    )];
-    write_st(&dir.join("model.safetensors"), None, &patch);
+    let dir = tessera_testkit::Scratch::new("qwen4-vis");
+    St::default()
+        .zeros("model.visual.patch_embed.proj.weight", "F32", &[1])
+        .write(&dir.join("model.safetensors"));
     let ov = Overrides::default();
     let ask = Ask::plain(&dir, [1, 2048], &ov, vl_json);
     let vis = vis_fn(&ask).unwrap().expect("qwen4 vision detected");
@@ -158,7 +148,6 @@ fn multimodal_config_and_vision() {
         ("qwen35", 48, 248_056)
     );
     assert!(crate::family::qwen35::has_vision(&dir, vl_json, None, &ov).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -183,22 +172,17 @@ fn sharded_ple_tables() {
     }
     assert!(split_ngram_parts(r#"{"split_ngram_parts":0}"#).is_err());
 
-    let dir = tessera_testkit::scratch(&format!("qwen4-ple-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = tessera_testkit::Scratch::new("qwen4-ple");
     let (pa, pb) = (dir.join("a.safetensors"), dir.join("b.safetensors"));
     let s = |i| format!("{base}.ngram_embedding.shard_{i}.weight");
     let (s0, s1, s2) = (s(0), s(1), s(2));
-    let w = |p, t: &[(&str, &str, &[usize], &[u8])]| write_st(p, None, t);
 
     // Out-of-order multi-file BF16 shards sort numerically and check split_ngram_parts.
-    w(&pa, &[(&s2, "BF16", &[3, 4], &[0u8; 24])]);
-    w(
-        &pb,
-        &[
-            (&s1, "BF16", &[2, 4], &[0u8; 16]),
-            (&s0, "BF16", &[4, 4], &[0u8; 32]),
-        ],
-    );
+    St::default().zeros(&s2, "BF16", &[3, 4]).write(&pa);
+    St::default()
+        .zeros(&s1, "BF16", &[2, 4])
+        .zeros(&s0, "BF16", &[4, 4])
+        .write(&pb);
     let mut opened = None;
     let (sh, fmt, dim) = ple_table(&dir, &mut opened, 1, &ple_cfg, bases, Some(3)).unwrap();
     assert_eq!((fmt, dim, sh.len()), (PleRowFormat::Bf16, 4, 3));
@@ -209,12 +193,11 @@ fn sharded_ple_tables() {
 
     // FP8 parent scale sets uniform PleRowFormat::Fp8 across shards.
     let psc = format!("{base}.ngram_embedding.weight_scale");
-    let fp8 = [
-        (&s1[..], "F8_E4M3", &[2, 4][..], &[0u8; 8][..]),
-        (&s0, "F8_E4M3", &[3, 4], &[0u8; 12]),
-        (&psc, "F32", &[1], &0.5f32.to_le_bytes()),
-    ];
-    w(&pa, &fp8);
+    St::default()
+        .zeros(&s1, "F8_E4M3", &[2, 4])
+        .zeros(&s0, "F8_E4M3", &[3, 4])
+        .f32(&psc, &[1], &[0.5])
+        .write(&pa);
     let (sh, fmt, _) = ple_table(&dir, &mut None, 1, &ple_cfg, bases, Some(2)).unwrap();
     assert_eq!(
         (fmt, sh[0].fp8_scale, sh[1].fp8_scale),
@@ -224,13 +207,12 @@ fn sharded_ple_tables() {
     // FP8 falls back to per-shard scales when parent is absent.
     let sc0 = format!("{base}.ngram_embedding.shard_0.weight_scale");
     let sc1 = format!("{base}.ngram_embedding.shard_1.weight_scale_inv");
-    let per = [
-        (&s0[..], "F8_E4M3", &[2, 4][..], &[0u8; 8][..]),
-        (&s1, "F8_E4M3", &[2, 4], &[0u8; 8]),
-        (&sc0, "F32", &[1], &0.25f32.to_le_bytes()),
-        (&sc1, "F32", &[], &0.75f32.to_le_bytes()),
-    ];
-    w(&pa, &per);
+    St::default()
+        .zeros(&s0, "F8_E4M3", &[2, 4])
+        .zeros(&s1, "F8_E4M3", &[2, 4])
+        .f32(&sc0, &[1], &[0.25])
+        .f32(&sc1, &[], &[0.75])
+        .write(&pa);
     let (sh, fmt, _) = ple_table(&dir, &mut None, 1, &ple_cfg, bases, Some(2)).unwrap();
     assert_eq!(
         (fmt, sh[0].fp8_scale, sh[1].fp8_scale),
@@ -238,24 +220,16 @@ fn sharded_ple_tables() {
     );
 
     // Non-contiguous shard indices fail loudly.
-    w(
-        &pa,
-        &[
-            (&s0, "BF16", &[2, 4], &[0u8; 16]),
-            (&s2, "BF16", &[2, 4], &[0u8; 16]),
-        ],
-    );
+    St::default()
+        .zeros(&s0, "BF16", &[2, 4])
+        .zeros(&s2, "BF16", &[2, 4])
+        .write(&pa);
     assert!(ple_table(&dir, &mut None, 1, &ple_cfg, bases, None).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn probes_shared_experts() {
-    let sl = |n: &str| Slice {
-        name: n.into(),
-        shape: vec![4, 4],
-        stored: Stored::BF16,
-    };
+    let sl = |n: &str| slice(n, [4, 4], Stored::BF16);
     let mut cfg = Config::tiny();
     (cfg.stack.layers, cfg.layers) = (2, vec![Linear, Full]);
     // Layer 0 BF16 singular, layer 1 EXLR8 plural.

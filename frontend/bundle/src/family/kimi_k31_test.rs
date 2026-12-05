@@ -1,7 +1,8 @@
 use super::kimi_k31::{KimiOffer, mlp_shared_layers, parse_config, rules_with};
 use crate::arch::spot;
+use crate::names_test::{FloatOffer, slice, stem_name};
 use std::collections::{HashMap, HashSet};
-use tessera_checkpoint::{Error as CkptError, Offer, Slice, Stored};
+use tessera_checkpoint::{Offer, Stored};
 use tessera_engine::PathSeg;
 use tessera_engine::kimi_k31::{Config, Mixing, Moe, RotatedMoe, stepper};
 
@@ -78,30 +79,6 @@ fn rules_cover_graphs() {
         && v == "model.layers.2.block_sparse_moe.shared_experts.gate_proj"));
 }
 
-struct MockOffer {
-    slices: Vec<Slice>,
-    floats: HashMap<String, Vec<f32>>,
-}
-
-impl Offer for MockOffer {
-    fn slices(&self) -> Vec<Slice> {
-        self.slices.clone()
-    }
-    fn floats(&self, name: &str) -> Result<Vec<f32>, CkptError> {
-        self.floats
-            .get(name)
-            .cloned()
-            .ok_or_else(|| CkptError::Missing(name.into()))
-    }
-    fn packed(&self, name: &str) -> Result<Vec<u8>, CkptError> {
-        Ok(self
-            .floats(name)?
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect())
-    }
-}
-
 fn eval_dim(d: &tessera_engine::DimExpr, g: &tessera_engine::Graph) -> usize {
     use tessera_engine::DimExpr::*;
     match d {
@@ -136,11 +113,7 @@ fn resolve_padded_and_mixed() {
             let n: usize = sub.iter().product();
             for e in 0..shape[0] {
                 let name = format!("{pre}{e}{post}.weight");
-                slices.push(Slice {
-                    name: name.clone(),
-                    shape: sub.clone(),
-                    stored: Stored::F32,
-                });
+                slices.push(slice(&name, &sub[..], Stored::F32));
                 floats.insert(name, vec![0.25; n]);
             }
             continue;
@@ -149,11 +122,7 @@ fn resolve_padded_and_mixed() {
             || stem.ends_with("dt_bias")
             || stem.ends_with("e_score_correction_bias")
             || stem.ends_with("k_norm.bias");
-        let name = if raw {
-            stem.clone()
-        } else {
-            format!("{stem}.weight")
-        };
+        let name = stem_name(stem, raw);
         let (s_shape, data) = match p.as_str() {
             "layers.0.kda.a_log" => (vec![heads * 2], padded_a.clone()),
             "layers.1.kda.a_log" => (vec![heads], unpadded_a.clone()),
@@ -162,14 +131,10 @@ fn resolve_padded_and_mixed() {
                 (shape, vec![0.5; n])
             }
         };
-        slices.push(Slice {
-            name: name.clone(),
-            shape: s_shape,
-            stored: Stored::F32,
-        });
+        slices.push(slice(&name, s_shape, Stored::F32));
         floats.insert(name, data);
     }
-    let offer = KimiOffer::new(Box::new(MockOffer { slices, floats }), heads);
+    let offer = KimiOffer::new(Box::new(FloatOffer { slices, floats }), heads);
     let p_name = "language_model.model.layers.0.self_attn.A_log";
     assert!(offer.filed(p_name).is_none());
     let got_mlp = mlp_shared_layers(&offer.slices(), "language_model.model");
