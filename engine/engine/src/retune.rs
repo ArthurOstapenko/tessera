@@ -326,6 +326,10 @@ impl Engine {
         self.runner
             .knobs(&next_device.knobs, &next_device.platform.arch);
         self.runner.base_mut().state_snaps.clear();
+        // No kept tail reads host snapshots past a retune.
+        for slot in 0..self.slots as u32 {
+            self.runner.clear_state_snaps(slot, &[]);
+        }
         if let Some(lanes) = &mut self.lanes {
             lanes.reset();
         }

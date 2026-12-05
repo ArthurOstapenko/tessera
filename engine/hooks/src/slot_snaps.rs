@@ -1,6 +1,6 @@
 //! Per-slot recurrent checkpoints for stateful prefix reuse.
 
-use crate::kept::Kept;
+use crate::kept::{FIRST_BUCKET, Kept, PROMPT_END};
 use crate::{Error, ExactAdopt, Hooks, SnapTrack};
 
 impl ExactAdopt {
@@ -46,6 +46,71 @@ impl Kept {
         gone.dedup();
         gone
     }
+
+    /// A stamp after every kept tail's, for retirement order.
+    pub(crate) fn next_stamp(&self) -> u64 {
+        self.exact
+            .iter()
+            .flatten()
+            .fold(0, |m, e| m.max(e.kept_at + 1))
+    }
+
+    /// The least wanted idle host snapshot: slot, position and ID.
+    fn idle_snap(&self) -> Option<(usize, usize, u32)> {
+        // Landmarks before prompt ends, then oldest tails, shallow positions first.
+        let mut pick: Option<(bool, u64, usize, usize, u32)> = None;
+        for (slot, tail) in self.exact.iter().enumerate() {
+            let Some(tail) = tail else {
+                continue;
+            };
+            for &(pos, id) in &tail.snaps {
+                let key = (id < FIRST_BUCKET, tail.kept_at, slot, pos, id);
+                if id >= PROMPT_END && pick.is_none_or(|p| key < p) {
+                    pick = Some(key);
+                }
+            }
+        }
+        pick.map(|(_, _, slot, pos, id)| (slot, pos, id))
+    }
+
+    /// Drops the least wanted idle host snapshot, returning its slot.
+    pub(crate) fn drop_idle_snap(&mut self) -> Option<u32> {
+        let (slot, pos, id) = self.idle_snap()?;
+        let tail = self.exact[slot].as_mut().expect("idle tail");
+        tail.snaps.retain(|&snap| snap != (pos, id));
+        Some(slot as u32)
+    }
+
+    /// Clears `slot`'s unkept host snapshots, then idle ones past `room`.
+    pub fn release<T: ?Sized>(
+        &mut self,
+        target: &mut T,
+        slot: u32,
+        room: fn(&mut T, usize) -> bool,
+        clear: fn(&mut T, u32, &[u32]),
+    ) {
+        clear(target, slot, &self.snap_ids(slot));
+        // Tails the pool evicted keep none.
+        for gone in self.take_gone() {
+            clear(target, gone, &[]);
+        }
+        // Idle copies yield until every slot has room for one.
+        let slots = self.runs.len();
+        while self.idle_snap().is_some() && !room(target, slots) {
+            let idle = self.drop_idle_snap().expect("idle snapshot");
+            clear(target, idle, &self.snap_ids(idle));
+        }
+    }
+}
+
+/// Host snapshots of room a save of `id` needs.
+pub fn snap_need(id: u32, slots: usize) -> usize {
+    match id {
+        0..PROMPT_END => 0,
+        PROMPT_END..FIRST_BUCKET => 1,
+        // A landmark leaves each slot room for a prompt end.
+        _ => slots + 1,
+    }
 }
 
 /// Once `slot` retires, clears host snapshots no kept tail reads.
@@ -53,11 +118,12 @@ pub fn release_snaps(target: &mut dyn Hooks, kept: Option<&mut Kept>, slot: u32)
     let Some(kept) = kept else {
         return target.clear_state_snaps(slot, &[]);
     };
-    target.clear_state_snaps(slot, &kept.snap_ids(slot));
-    // Tails the pool evicted keep none.
-    for gone in kept.take_gone() {
-        target.clear_state_snaps(gone, &[]);
-    }
+    kept.release(
+        target,
+        slot,
+        |t, n| t.snap_room(n),
+        |t, s, keep| t.clear_state_snaps(s, keep),
+    );
 }
 
 /// Recurrent checkpoints of each slot's live answer.
