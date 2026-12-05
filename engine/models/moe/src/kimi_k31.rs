@@ -1,7 +1,7 @@
 //! Kimi-K3.1-Pro: hybrid KDA, gated NoPE MLA-DSA, Block AttnRes, Latent MoE.
 
 use tessera_models_core::shared::{
-    Attend, Dense, NOPE, ROPE, Stack, Steps, cat, layer_norm, part, rows, turn_index,
+    Attend, Dense, NOPE, ROPE, Stack, Steps, TapSink, cat, layer_norm, part, rows, turn_index,
 };
 use tessera_models_core::shared::{CodedExperts, ExpertSet, Indexer, PlainExperts, Swiglu};
 use tessera_trace::DimName::*;
@@ -540,8 +540,18 @@ impl Pass<'_> {
     }
 
     fn logits<R: Routed>(&self, w: &KimiK31<R>, tokens: &Tensor) -> Tensor {
+        self.logits_taps(w, tokens, &[]).0
+    }
+
+    /// Logits, and joined 1-based layer taps when requested.
+    fn logits_taps<R: Routed>(
+        &self,
+        w: &KimiK31<R>,
+        tokens: &Tensor,
+        layers: &[u64],
+    ) -> (Tensor, Option<Tensor>) {
         let (m, c) = (self.m, self.c);
-        let [logits] = m.composite(Composite::Model, || {
+        let run = |tap: &mut dyn FnMut(u64, &Tensor)| -> Tensor {
             let mut prefix = m.embed(tokens, &w.embed);
             let mut bank: Vec<Tensor> = Vec::new();
             for (l, layer) in w.layers.iter().enumerate() {
@@ -582,11 +592,22 @@ impl Pass<'_> {
                     [p_mid.add(&y_ffn)]
                 });
                 prefix = next;
+                tap((l + 1) as u64, &prefix);
             }
             let final_h = self.attn_res_mix(&prefix, &bank, w.out_res.as_ref(), &w.norm);
-            [final_h.matmul(&w.head)]
+            tap(c.stack.layers + 1, &final_h);
+            final_h.matmul(&w.head)
+        };
+        if layers.is_empty() {
+            let [logits] = m.composite(Composite::Model, || [run(&mut |_, _| {})]);
+            return (logits, None);
+        }
+        let [logits, tapped] = m.composite(Composite::Model, || {
+            let mut sink = TapSink::new(layers);
+            let logits = run(&mut |at, r| sink.record(at, r));
+            [logits, sink.join().expect("tap layers")]
         });
-        logits
+        (logits, Some(tapped))
     }
 }
 
@@ -738,8 +759,8 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
         positions: &pos,
         step: Some((&slots, caches)),
     };
-    let logits = pass.logits(&w, &tok);
-    pick(&m, &logits, allowed.as_ref(), None)
+    let (logits, taps) = pass.logits_taps(&w, &tok, &c.stack.taps);
+    pick(&m, &logits, allowed.as_ref(), taps.as_ref())
 }
 
 tessera_models_core::traced!(

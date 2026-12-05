@@ -281,6 +281,18 @@ fn dspark_markov() {
     let d_weights = weights(&d_graph, &mut Noise(61));
     let stats = verify_pair(&t_graph, &t_weights, &d_graph, &d_weights, 8, false);
     assert!(stats.emitted == 8 && stats.steps > 0);
+    let mut kc = tessera_models::kimi_k31::Config::kimi_k31_small();
+    (kc.stack.max_seqs, kc.stack.max_context) = (1, 24);
+    let ks = target_spec(kc.stack.vocab, kc.stack.hidden, kc.stack.layers, false);
+    let mut kd = dspark_cfg(&ks, 24);
+    kd.target_layers = vec![0, 3];
+    kc.stack.taps = kd.tap_layers();
+    let kt = tessera_models::kimi_k31::stepper::<tessera_models::kimi_k31::Moe>(&kc);
+    let kw = weights(&kt, &mut Noise(67));
+    let kdg = dflash::stepper::<Norm>(&kd);
+    let kdw = weights(&kdg, &mut Noise(71));
+    let kstats = verify_pair(&kt, &kw, &kdg, &kdw, 8, true);
+    assert!(kstats.emitted == 8 && kstats.steps > 0);
 }
 
 fn verify_tp_pair(

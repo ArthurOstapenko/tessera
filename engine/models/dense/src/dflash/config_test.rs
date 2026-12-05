@@ -1,0 +1,154 @@
+use super::{Config, MarkovConfig, TargetSpec, stepper};
+use tessera_graph::{Parts, Placement};
+use tessera_models_core::dflash_shard;
+use tessera_models_core::keys::{Keys, Offered};
+use tessera_trace::{Norm, PathSeg};
+
+const KIMI_DSPARK: &str = r#"{"architectures":["DSparkDraftModel"],"aux_hidden_state_layer_ids":[76,80,84,88,92],"block_size":7,"confidence_head_with_markov":true,"draft_vocab_size":163840,"enable_confidence_head":true,"full_attention_causal":true,"markov_head_type":"vanilla","markov_rank":512,"mask_token_id":163839,"sample_from_anchor":true,"sliding_window_non_causal":false,"speculators_model_type":"dspark","target_hidden_size":null,"tie_word_embeddings":false,"transformer_layer_config":{"attention_bias":false,"head_dim":64,"hidden_act":"silu","hidden_size":7168,"intermediate_size":14336,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],"num_attention_heads":96,"num_hidden_layers":5,"num_key_value_heads":16,"rms_norm_eps":1e-05,"rope_parameters":{"rope_theta":10000.0,"rope_type":"default"},"sliding_window":2048,"tie_word_embeddings":false,"use_sliding_window":true,"vocab_size":163840}}"#;
+
+fn kimi_target() -> TargetSpec {
+    TargetSpec {
+        vocab: 163_840,
+        hidden: 7168,
+        layers: 93,
+        tied: false,
+    }
+}
+
+fn parse(json: &str, target: &TargetSpec) -> Result<Config, String> {
+    let offer = Offered::parse("config.json", json)?;
+    let mut keys = Keys::new(std::slice::from_ref(&offer));
+    let cfg = Config::read(&mut keys, target, 1, 65_536);
+    keys.finish().map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+#[test]
+fn speculators_dspark() {
+    let kimi = kimi_target();
+    let cfg = parse(KIMI_DSPARK, &kimi).unwrap();
+    assert_eq!(cfg.target_layers, vec![75, 79, 83, 87, 91]);
+    assert_eq!(
+        (cfg.tap_layers(), cfg.tap_width()),
+        (vec![76, 80, 84, 88, 92], 35_840)
+    );
+    assert_eq!(
+        (cfg.block_size, cfg.draft_len(), cfg.mask_token),
+        (7, 7, 163_839)
+    );
+    assert_eq!(
+        (
+            cfg.stack.vocab,
+            cfg.stack.hidden,
+            cfg.stack.layers,
+            cfg.stack.heads,
+            cfg.stack.head_dim,
+            cfg.stack.ffn,
+            cfg.kv_heads,
+        ),
+        (163_840, 7168, 5, 96, 64, 14_336, 16)
+    );
+    assert_eq!(
+        (cfg.sliding_window, cfg.causal, cfg.rope_theta, cfg.eps),
+        (Some(2048), true, 10_000.0, 1e-5)
+    );
+    assert_eq!(
+        cfg.markov,
+        Some(MarkovConfig {
+            rank: 512,
+            confidence: Some(true),
+        })
+    );
+    assert!(!cfg.tied && cfg.sample_from_anchor);
+
+    let unsorted = parse(
+        &KIMI_DSPARK.replace("[76,80,84,88,92]", "[92,80,76,88,84]"),
+        &kimi,
+    )
+    .unwrap();
+    assert_eq!(unsorted.tap_layers(), vec![76, 80, 84, 88, 92]);
+
+    let full_c = parse(
+        &KIMI_DSPARK
+            .replace("\"sliding_attention\"", "\"full_attention\"")
+            .replace(
+                "\"use_sliding_window\":true",
+                "\"use_sliding_window\":false",
+            ),
+        &kimi,
+    )
+    .unwrap();
+    assert!(full_c.causal && full_c.sliding_window.is_none());
+
+    let tied_override = parse(
+        &KIMI_DSPARK.replace(
+            "\"tie_word_embeddings\":false,\"use_sliding_window\"",
+            "\"tie_word_embeddings\":true,\"use_sliding_window\"",
+        ),
+        &kimi,
+    )
+    .unwrap();
+    assert!(!tied_override.tied);
+
+    let recipe = Offered::parse(
+        "recipe",
+        r#"{"transformer_layer_config":{"tie_word_embeddings":true}}"#,
+    )
+    .unwrap();
+    let base = Offered::parse("config.json", KIMI_DSPARK).unwrap();
+    let offers = [recipe, base];
+    let mut keys = Keys::new(&offers);
+    let rcfg = Config::read(&mut keys, &kimi, 1, 65_536);
+    keys.finish().unwrap();
+    assert!(rcfg.tied);
+
+    for bad in [
+        KIMI_DSPARK.replace("[76,80,84,88,92]", "[0,80]"),
+        KIMI_DSPARK.replace("[76,80,84,88,92]", "[76,76]"),
+        KIMI_DSPARK.replace("[76,80,84,88,92]", "[94]"),
+        KIMI_DSPARK.replace(
+            "\"aux_hidden_state_layer_ids\":[76,80,84,88,92]",
+            "\"num_target_layers\":95,\"aux_hidden_state_layer_ids\":[95]",
+        ),
+        KIMI_DSPARK.replace(
+            "\"sliding_window_non_causal\":false",
+            "\"sliding_window_non_causal\":true",
+        ),
+        KIMI_DSPARK
+            .replace(
+                "\"sliding_window_non_causal\":false",
+                "\"sliding_window_non_causal\":true",
+            )
+            .replace(
+                "\"use_sliding_window\":true",
+                "\"is_causal\":true,\"use_sliding_window\":true",
+            ),
+        KIMI_DSPARK.replace("\"sliding_window\":2048", "\"sliding_window\":1"),
+        KIMI_DSPARK.replacen("\"sliding_attention\"", "\"full_attention\"", 1),
+        KIMI_DSPARK.replace("\"target_hidden_size\":null", "\"target_hidden_size\":4096"),
+    ] {
+        assert!(parse(&bad, &kimi).is_err(), "{bad}");
+    }
+
+    let g = stepper::<Norm>(&cfg);
+    let sh = dflash_shard::shard(&g, &Parts::even(6), &|_, _, _, c| c.is_multiple_of(32))
+        .unwrap()
+        .graph;
+    for dot in [
+        "fc",
+        "layers.0.q",
+        "layers.0.k",
+        "layers.0.o",
+        "layers.0.mlp.gate",
+        "layers.0.mlp.down",
+        "head",
+        "markov_head.markov_w2",
+    ] {
+        let w = sh
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == dot)
+            .unwrap();
+        assert_ne!(w.ty.placement, Placement::Replicated, "{dot}");
+    }
+}

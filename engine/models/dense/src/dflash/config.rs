@@ -1,6 +1,5 @@
 //! Configuration parsing and dimensions for DFlash drafters.
 
-use crate::decoder::rope_theta;
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys, Offered};
 use tessera_models_core::shared::Stack;
@@ -232,19 +231,34 @@ impl Config {
     /// Reads a DFlash `config.json` against its `target`.
     pub fn read(k: &mut Keys, target: &TargetSpec, max_seqs: u64, max_context: u64) -> Self {
         let top = At::top();
-        k.fix(&top, HIDDEN_ACT.name, json!("silu"));
-        k.fix(&top, ATTENTION_BIAS.name, json!(false));
-        k.fix(&top, MLP_BIAS.name, json!(false));
-        let vocab = k.read_or(&top, VOCAB, target.vocab);
-        let hidden = k.read_or(&top, HIDDEN, target.hidden);
-        let layers = k.read(&top, LAYERS);
-        let heads = k.read(&top, HEADS);
-        let head_dim = k.read_or(&top, HEAD_DIM, hidden.checked_div(heads).unwrap_or(0));
-        let ffn = k.read(&top, FFN);
-        let kv_heads = k.read(&top, KV_HEADS);
-        let rope_theta = rope_theta(k);
-        let eps = k.read(&top, EPS);
-        let tied = k.read_or(&top, TIED, target.tied);
+        let layer = top.clone().or(top.child("transformer_layer_config"));
+        k.fix(&layer, HIDDEN_ACT.name, json!("silu"));
+        k.fix(&layer, ATTENTION_BIAS.name, json!(false));
+        k.fix(&layer, MLP_BIAS.name, json!(false));
+        let vocab = k.read_or(&layer, VOCAB, target.vocab);
+        let hidden = k.read_or(&layer, HIDDEN, target.hidden);
+        let layers = k.read(&layer, LAYERS);
+        let heads = k.read(&layer, HEADS);
+        let head_dim = k.read_or(&layer, HEAD_DIM, hidden.checked_div(heads).unwrap_or(0));
+        let ffn = k.read(&layer, FFN);
+        let kv_heads = k.read(&layer, KV_HEADS);
+        let rope_theta = k.read(&layer.clone().or(layer.under(ROPE_PARAMETERS)), ROPE_THETA);
+        let eps = k.read(&layer, EPS);
+        let tied = k.prefer(
+            &[TIED.name, "transformer_layer_config.tie_word_embeddings"],
+            target.tied,
+        );
+        if let Some(th) = k.or::<Option<u64>>(&["target_hidden_size"], None)
+            && th != target.hidden
+        {
+            k.misfit(
+                "target_hidden_size",
+                format!(
+                    "target_hidden_size {th} does not match target hidden_size {}",
+                    target.hidden
+                ),
+            );
+        }
         if let Some(dv) = k.or::<Option<u64>>(&["draft_vocab_size"], None)
             && dv != vocab
         {
@@ -256,31 +270,77 @@ impl Config {
         let block_size = k.or(&["block_size", "dflash_config.block_size"], 16u64);
         let mask_token: u32 = k.need(&["dflash_config.mask_token_id", "mask_token_id"]);
         let total_target = k.or(&["num_target_layers"], target.layers);
+        let max_layer = total_target.max(target.layers);
         let explicit: Option<Vec<u64>> = k.or(
             &["dflash_config.target_layer_ids", "target_layer_ids"],
             None,
         );
-        let target_layers = explicit.unwrap_or_else(|| default_layers(total_target, layers));
+        let aux: Option<Vec<u64>> = k.or(&["aux_hidden_state_layer_ids"], None);
+        let from_aux = aux.as_ref().map(|ids| {
+            if ids.contains(&0) {
+                k.misfit("aux_hidden_state_layer_ids", "embedding tap 0 unsupported");
+            }
+            if ids.iter().any(|&l| l > target.layers) {
+                k.misfit(
+                    "aux_hidden_state_layer_ids",
+                    format!("aux layer id past target's {} layers", target.layers),
+                );
+            }
+            let mut sorted: Vec<u64> = ids.iter().filter_map(|&l| l.checked_sub(1)).collect();
+            let raw_len = sorted.len();
+            sorted.sort_unstable();
+            sorted.dedup();
+            if sorted.len() != raw_len {
+                k.misfit("aux_hidden_state_layer_ids", "duplicate aux layer id");
+            }
+            sorted
+        });
+        let target_layers = match (explicit, from_aux) {
+            (Some(e), Some(a)) => {
+                if e != a {
+                    k.misfit(
+                        "aux_hidden_state_layer_ids",
+                        "disagrees with target_layer_ids",
+                    );
+                }
+                e
+            }
+            (Some(e), None) => e,
+            (None, Some(a)) => a,
+            (None, None) => default_layers(total_target, layers),
+        };
         if target_layers.is_empty() {
             k.misfit("target_layer_ids", "need at least one target layer");
         }
-        let max_layer = total_target.max(target.layers);
         if target_layers.iter().any(|&l| l > max_layer) {
             k.misfit(
                 "target_layer_ids",
                 format!("layer id past target's {max_layer} layers"),
             );
         }
-        let use_window = k.read_or(&top, USE_SLIDING_WINDOW, false);
-        let sliding_window: Option<u64> = use_window
-            .then(|| k.or(&top.paths(SLIDING_WINDOW.name), None))
-            .flatten()
-            .filter(|&w| w > 1);
-        let explicit_causal = k.or::<Option<bool>>(
+        let layer_types: Vec<String> = k.read_or(&layer, LAYER_TYPES, Vec::new());
+        let has_swa = layer_types.iter().any(|t| t == "sliding_attention");
+        let all_swa =
+            !layer_types.is_empty() && layer_types.iter().all(|t| t == "sliding_attention");
+        if has_swa && !all_swa {
+            k.misfit("layer_types", "mixed sliding and full layers unsupported");
+        }
+        let use_window = k.read_or(&layer, USE_SLIDING_WINDOW, all_swa);
+        let raw_window: Option<u64> = use_window
+            .then(|| k.or(&layer.paths(SLIDING_WINDOW.name), None))
+            .flatten();
+        if let Some(w) = raw_window
+            && w <= 1
+        {
+            k.misfit("sliding_window", "sliding_window must exceed 1");
+        }
+        let sliding_window = raw_window.filter(|&w| w > 1);
+        let explicit_causal = k.prefer::<Option<bool>>(
             &[
                 "dflash_config.causal",
                 "dflash_config.draft_block_causal",
                 "is_causal",
+                "transformer_layer_config.is_causal",
             ],
             None,
         );
@@ -318,9 +378,23 @@ impl Config {
         {
             k.misfit("projector_type", "domino projector is unsupported");
         }
-        let layer_types: Vec<String> = k.read_or(&top, LAYER_TYPES, Vec::new());
-        let swa = !layer_types.is_empty() && layer_types.iter().all(|t| t == "sliding_attention");
-        let causal = explicit_causal.unwrap_or(bridge.is_some() || swa);
+        let swa_non_causal: Option<bool> = k.or(&["sliding_window_non_causal"], None);
+        let full_causal: Option<bool> = k.or(&["full_attention_causal"], None);
+        let causal = explicit_causal.unwrap_or_else(|| {
+            if bridge.is_some() {
+                true
+            } else if all_swa {
+                !swa_non_causal.unwrap_or(false)
+            } else {
+                full_causal.unwrap_or(false)
+            }
+        });
+        if sliding_window.is_some() && swa_non_causal == Some(true) {
+            k.misfit(
+                "sliding_window_non_causal",
+                "non-causal sliding window is unsupported",
+            );
+        }
         let output_multiplier = k.or(&["dflash_config.output_multiplier"], 1.0f32);
         let logit_softcap = k
             .or::<Option<f32>>(&["dflash_config.final_logit_softcapping"], None)
