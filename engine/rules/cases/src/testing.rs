@@ -108,7 +108,7 @@ fn load(dir: &Path) -> Vec<Case> {
     cases
 }
 
-/// Cases grouped by want, graph, pins, compute, knobs and arch.
+/// Cases grouped by want, graph, pins, device, knobs and layout.
 fn groups(cases: &[Case]) -> Vec<Group> {
     let mut by_sig: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for case in cases {
@@ -119,10 +119,12 @@ fn groups(cases: &[Case]) -> Vec<Group> {
             want = format!("{want} {:?} {:?}", case.sizes, case.platform);
         }
         let sig = format!(
-            "{want} | {:?} {:?} [{}] {}",
+            "{want} | {:?} {:?} [{}] {} calls {} {}",
             case.pins,
             case.compute,
             case.knobs.join(" "),
+            case.layout,
+            case.calls.len(),
             case.arch()
         );
         by_sig.entry(sig).or_default().push(case.name.clone());

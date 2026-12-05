@@ -2323,6 +2323,7 @@ dependencies = [
  "tessera-interp",
  "tessera-kv",
  "tessera-lower",
+ "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",

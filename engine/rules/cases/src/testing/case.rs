@@ -3,14 +3,15 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use tessera_graph::DimName;
-use tessera_lower::form::{Load, named};
-use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform};
+use tessera_lower::form::{Load, kept_writable, named};
+use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform, kept};
 use tessera_run_device::testing::host;
+use tessera_testkit::Placed;
 use tessera_testkit::graphs::{
-    AttnRes, Gate, GateBlend, GateDown, GdnAb, HcMix, HcPost, Hyper, Multi, Narrow, Near, NormGate,
-    PickedRows, RmsMix, Route, SharedMlp, Swiglu, WideTopK, attn_res, gate_blend, gate_down,
-    gdn_ab, hc_mix, hc_post, hyper, multi, narrow, near, norm_gate, picked_rows, resid_gate,
-    rms_mix, route, shared_mlp, swiglu, wide_top_k,
+    AttnRes, Gate, GateBlend, GateDown, GdnAb, HcMix, HcPost, Hyper, Listed, Multi, Narrow, Near,
+    NormGate, PickedRows, QsaIndex, RmsMix, Route, SharedMlp, SplitMla, Swiglu, WideTopK, attn_res,
+    gate_blend, gate_down, gdn_ab, hc_mix, hc_post, hyper, listed, multi, narrow, near, norm_gate,
+    picked_rows, qsa_index, resid_gate, rms_mix, route, shared_mlp, split_mla, swiglu, wide_top_k,
 };
 
 /// One graph, its sizes, one device, one expected plan.
@@ -25,6 +26,10 @@ pub struct Case {
     pub pins: PinSet,
     pub compute: Compute,
     pub knobs: Vec<String>,
+    /// Where kept rows lie, a `kept` layout name.
+    pub layout: String,
+    /// Calls in order over shared kept rows. None runs once.
+    pub calls: Vec<Call>,
     pub gain: Gain,
     /// Noise offset and gain by weight path or `input:<port>`.
     pub spread: Vec<(String, f32, f32)>,
@@ -49,6 +54,20 @@ pub struct Tol {
     pub peak: f32,
 }
 
+/// One call: a slot and a position for each row.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Call {
+    pub slots: Vec<u32>,
+    pub positions: Vec<u32>,
+}
+
+/// One call's sizes and its stated rows, if any.
+pub struct CallSizes<'a> {
+    pub sizes: Vec<(DimName, u64)>,
+    pub placed: Option<Placed<'a>>,
+}
+
 /// A graph builder from `tessera_testkit::graphs` and its spec.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -71,6 +90,9 @@ pub enum Graph {
     SharedMlp(SharedMlp),
     AttnRes(AttnRes),
     NormGate(NormGate),
+    QsaIndex(QsaIndex),
+    Listed(Listed),
+    SplitMla(SplitMla),
 }
 
 /// The device the pick check lowers for.
@@ -105,7 +127,7 @@ pub struct Mock {
     pub mxfp8_tile: Option<[usize; 3]>,
 }
 
-/// Forms of weights, activations and outputs, by name.
+/// Forms of weights, activations, kept rows and outputs, by name.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinSet {
@@ -114,6 +136,8 @@ pub struct PinSet {
     #[serde(deserialize_with = "Option::deserialize")]
     pub activations: Option<String>,
     pub outputs: String,
+    /// The form of kept rows.
+    pub kept: String,
     /// Weight path patterns and their forms. The last match wins.
     pub named: Vec<(String, String)>,
 }
@@ -166,6 +190,9 @@ impl Graph {
             Graph::SharedMlp(spec) => shared_mlp(spec),
             Graph::AttnRes(spec) => attn_res(spec),
             Graph::NormGate(spec) => norm_gate(spec),
+            Graph::QsaIndex(spec) => qsa_index(spec),
+            Graph::Listed(spec) => listed(spec),
+            Graph::SplitMla(spec) => split_mla(spec),
         }
     }
 
@@ -239,6 +266,9 @@ impl Graph {
             Graph::SharedMlp(spec) => sizeless!(spec, sized, k, n, max_rows),
             Graph::AttnRes(spec) => sizeless!(spec, sized, prev, width, max_rows),
             Graph::NormGate(spec) => sizeless!(spec, sized, heads, width, max_rows),
+            Graph::QsaIndex(spec) => sizeless!(spec, sized, seqs, context),
+            Graph::Listed(spec) => sizeless!(spec, sized, seqs, context),
+            Graph::SplitMla(spec) => sizeless!(spec, sized, seqs, context, max_rows),
         }
     }
 }
@@ -254,6 +284,11 @@ impl PinSet {
         if let Some(act) = &self.activations {
             pins = pins.activations(form(act)?);
         }
+        let kept = form(&self.kept)?;
+        if !kept_writable(kept) {
+            return Err(format!("kept form {} is not writable", self.kept));
+        }
+        pins = pins.kept(kept);
         for (path, name) in &self.named {
             pins = pins.pin(path, form(name)?);
         }
@@ -332,9 +367,49 @@ impl Case {
         Ok(out)
     }
 
+    /// Each call's sizes and rows. `Rows` counts the call's rows.
+    pub fn call_sizes(&self) -> Result<Vec<CallSizes<'_>>, String> {
+        let dims = self.dims()?;
+        if self.calls.is_empty() {
+            return Ok(vec![CallSizes {
+                sizes: dims,
+                placed: None,
+            }]);
+        }
+        if !dims.iter().any(|(d, _)| *d == DimName::Rows) {
+            return Err("calls need a Rows size".into());
+        }
+        let mut out = Vec::new();
+        for (i, call) in self.calls.iter().enumerate() {
+            let n = call.slots.len();
+            if n == 0 || n != call.positions.len() {
+                return Err(format!(
+                    "call {i}: {n} slots, {} positions",
+                    call.positions.len()
+                ));
+            }
+            let mut sizes = dims.clone();
+            for (d, size) in &mut sizes {
+                if *d == DimName::Rows {
+                    *size = n as u64;
+                }
+            }
+            let placed = Placed {
+                slots: &call.slots,
+                positions: &call.positions,
+            };
+            out.push(CallSizes {
+                sizes,
+                placed: Some(placed),
+            });
+        }
+        Ok(out)
+    }
+
     /// Adds the case's pins, compute and knobs to `base`.
     pub fn tune(&self, base: Device) -> Result<Device, String> {
         let mut dev = base.pinned(self.pins.pins()?).with_compute(self.compute);
+        dev.kept = kept::named(&self.layout).ok_or(format!("no layout {}", self.layout))?;
         for knob in &self.knobs {
             dev.knobs.parse(knob)?;
         }

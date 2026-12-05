@@ -1,5 +1,6 @@
 //! Small graphs that reach every rule, for tests and calibrate.
 
+pub use crate::attend::{Listed, QsaIndex, SplitMla, listed, qsa_index, split_mla};
 pub use crate::attn_res::{AttnRes, attn_res};
 pub use crate::epi::with_epi;
 pub use crate::gate::{Branch, Gate, Out, Rms, resid_gate, trace_gate};
