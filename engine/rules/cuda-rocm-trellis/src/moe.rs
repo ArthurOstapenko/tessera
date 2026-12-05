@@ -25,7 +25,7 @@ const PREP_SMEM: usize = SMEM + 512;
 const PREP2_SMEM: usize = 2 * SMEM + 512;
 const PREP_MX8_SMEM: usize = 1024;
 const PREP2_MX8_SMEM: usize = 1536;
-const GROUP_SMEM: usize = 2064 * 4;
+const GROUP_SMEM: usize = (2064 + 8 * 1024) * 4;
 
 fn prep_smem(dual: bool, mx8: bool) -> usize {
     match (dual, mx8) {

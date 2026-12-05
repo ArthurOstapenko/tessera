@@ -677,10 +677,44 @@ extern "C" __global__ __launch_bounds__(256, PTR_GEN_MIN_BLOCKS) void ptr_k2_gen
 #endif
 #endif
 
+// Bucket of routed id `raw`. Off-rank ids share `count`.
+static __device__ __forceinline__ u32 ptr_bucket(u32 raw, u32 count, u32 first) {
+    return (raw >= first && raw - first < count) ? (raw - first) : count;
+}
+
+// Places rows `lo..hi` in order within buckets, from `base`.
+static __device__ __forceinline__ void ptr_place(
+    const u32* ids, u32* order, u32* base, u32 lo, u32 hi, u32 count, u32 first, u32 lane) {
+    constexpr u32 BATCH = 8u;
+    for (u32 w0 = lo; w0 < hi; w0 += 32u * BATCH) {
+        u32 raw[BATCH];
+#pragma unroll
+        for (u32 i = 0u; i < BATCH; i++) {
+            u32 r = w0 + i * 32u + lane;
+            raw[i] = (r < hi) ? ids[r] : 0u;
+        }
+#pragma unroll
+        for (u32 i = 0u; i < BATCH; i++) {
+            u32 r = w0 + i * 32u + lane;
+            u32 b = (r < hi) ? ptr_bucket(raw[i], count, first) : 0xFFFFFFFFu;
+            u32 peers = __match_any_sync(0xFFFFFFFFu, b);
+            u32 below = __popc(peers & ((1u << lane) - 1u));
+            u32 at = (r < hi) ? base[b] : 0u;
+            __syncwarp();
+            if (r < hi) {
+                order[at + below] = r;
+                if (below == 0u) base[b] = at + __popc(peers);
+            }
+            __syncwarp();
+        }
+    }
+}
+
 // Groups routed row indices by expert into fixed-size tiles.
 extern "C" __global__ __launch_bounds__(256) void ptr_group(
     const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
     __shared__ u32 sh[2048];
+    __shared__ u32 runs_sh[8u * 1024u];
     __shared__ u32 wc_tot[8], wt_tot[8];
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 buckets = count + 1u, max_tiles = min(rows, (rows / bm) + buckets);
@@ -692,7 +726,7 @@ extern "C" __global__ __launch_bounds__(256) void ptr_group(
     prim::block_sync();
     for (u32 r = tid; r < rows; r += 256u) {
         u32 raw = ids[r];
-        atomicAdd(counts + ((raw >= first && raw - first < count) ? (raw - first) : count), 1u);
+        atomicAdd(counts + ptr_bucket(raw, count, first), 1u);
     }
     prim::block_sync();
     u32 c_carry = 0u, t_carry = 0u;
@@ -739,11 +773,27 @@ extern "C" __global__ __launch_bounds__(256) void ptr_group(
     }
     if (tid == 0u) meta[0] = t_carry;
     prim::block_sync();
-    for (u32 r = tid; r < rows; r += 256u) {
-        u32 raw = ids[r];
-        u32 b = (raw >= first && raw - first < count) ? (raw - first) : count;
-        order[atomicAdd(cursor + b, 1u)] = r;
+    // Warps place runs of rows, so bucket rows keep order.
+    if (buckets > 1024u) {
+        if (warp == 0u) ptr_place(ids, order, cursor, 0u, rows, count, first, lane);
+        return;
     }
+    u32 span = (rows + 7u) >> 3u, lo = min(rows, warp * span), hi = min(rows, lo + span);
+    u32* run = runs_sh + warp * buckets;
+    for (u32 b = lane; b < buckets; b += 32u) run[b] = 0u;
+    __syncwarp();
+    for (u32 r = lo + lane; r < hi; r += 32u) atomicAdd(run + ptr_bucket(ids[r], count, first), 1u);
+    prim::block_sync();
+    for (u32 b = tid; b < buckets; b += 256u) {
+        u32 at = cursor[b];
+        for (u32 w = 0u; w < 8u; w++) {
+            u32 c = runs_sh[w * buckets + b];
+            runs_sh[w * buckets + b] = at;
+            at += c;
+        }
+    }
+    prim::block_sync();
+    ptr_place(ids, order, run, lo, hi, count, first, lane);
 }
 
 template <u32 NT>
