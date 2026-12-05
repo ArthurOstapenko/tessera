@@ -720,8 +720,8 @@ impl<T: Transport> Run for Rank<T> {
             .restore_state(dst_slot, src_slot, snap)
     }
 
-    fn clear_state_snaps(&mut self, slot: u32) {
-        self.runner.run_mut().clear_state_snaps(slot)
+    fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
+        self.runner.run_mut().clear_state_snaps(slot, keep)
     }
 
     /// Runs these steps. Sums wait for every rank.

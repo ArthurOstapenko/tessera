@@ -221,6 +221,7 @@ impl Batch<'_> {
             }
             None => self.free.push(slot),
         }
+        tessera_engine_hooks::release_snaps(&mut *self.engine, self.kept.as_mut(), slot);
     }
 }
 
@@ -248,9 +249,9 @@ impl Engine {
         Ok(self.runner.restore_state(dst_slot, src_slot, snap)?)
     }
 
-    /// Drops host-backed landmark snapshots owned by `slot`.
-    pub fn clear_state_snaps(&mut self, slot: u32) {
-        self.runner.clear_state_snaps(slot);
+    /// Drops `slot`'s host-backed landmark snapshots but `keep`.
+    pub fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
+        self.runner.clear_state_snaps(slot, keep);
     }
 }
 

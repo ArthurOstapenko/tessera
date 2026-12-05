@@ -1,6 +1,64 @@
 //! Per-slot recurrent checkpoints for stateful prefix reuse.
 
+use crate::kept::Kept;
 use crate::{Error, ExactAdopt, Hooks, SnapTrack};
+
+impl ExactAdopt {
+    /// Host snapshot IDs of `slot` the adopted answer still reads.
+    pub fn keep(&self) -> Vec<u32> {
+        if self.source_slot != self.slot {
+            return Vec::new();
+        }
+        self.snaps
+            .iter()
+            .map(|s| s.1)
+            .chain(self.restored)
+            .collect()
+    }
+}
+
+impl Kept {
+    /// Host snapshot IDs `slot`'s kept exact tail reads.
+    pub fn snap_ids(&self, slot: u32) -> Vec<u32> {
+        let tail = self.exact[slot as usize].as_ref();
+        tail.map_or_else(Vec::new, |e| e.snaps.iter().map(|s| s.1).collect())
+    }
+
+    /// Takes `slot`'s exact tail and marks its landmarks to release.
+    pub(crate) fn take_tail(&mut self, slot: u32) -> Option<crate::kept::ExactSlot> {
+        let tail = self.exact[slot as usize].take();
+        self.gone.extend(tail.as_ref().map(|_| slot));
+        tail
+    }
+
+    /// Returns idle slots of taken or evicted tails.
+    pub fn take_gone(&mut self) -> Vec<u32> {
+        let mut gone = std::mem::take(&mut self.gone);
+        for (slot, tail) in self.exact.iter_mut().enumerate() {
+            if tail.as_ref().is_some_and(|e| !self.pool.is_retained(e.run)) {
+                *tail = None;
+                gone.push(slot as u32);
+            }
+        }
+        // A slot in use again owns its landmarks.
+        gone.retain(|&s| self.runs[s as usize].is_none() && self.exact[s as usize].is_none());
+        gone.sort_unstable();
+        gone.dedup();
+        gone
+    }
+}
+
+/// Once `slot` retires, clears host snapshots no kept tail reads.
+pub fn release_snaps(target: &mut dyn Hooks, kept: Option<&mut Kept>, slot: u32) {
+    let Some(kept) = kept else {
+        return target.clear_state_snaps(slot, &[]);
+    };
+    target.clear_state_snaps(slot, &kept.snap_ids(slot));
+    // Tails the pool evicted keep none.
+    for gone in kept.take_gone() {
+        target.clear_state_snaps(gone, &[]);
+    }
+}
 
 /// Recurrent checkpoints of each slot's live answer.
 #[derive(Clone, Debug, Default)]
@@ -19,9 +77,7 @@ impl SlotSnaps {
         adopt: ExactAdopt,
         prefix: &[u32],
     ) -> Result<(), Error> {
-        if adopt.skip == 0 || adopt.source_slot != slot {
-            target.clear_state_snaps(slot);
-        }
+        target.clear_state_snaps(slot, &adopt.keep());
         if let Some(snap) = adopt.restored
             && !target.restore_state(slot, adopt.source_slot, snap)?
         {

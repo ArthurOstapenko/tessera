@@ -451,9 +451,10 @@ pub trait Run {
         Ok(true)
     }
 
-    /// Drops host-backed landmark snapshots owned by `slot`.
-    fn clear_state_snaps(&mut self, slot: u32) {
-        self.base_mut().host_snaps.retain(|&(s, _), _| s != slot);
+    /// Drops `slot`'s host-backed landmark snapshots but `keep`.
+    fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
+        let snaps = &mut self.base_mut().host_snaps;
+        snaps.retain(|&(s, id), _| s != slot || keep.contains(&id));
     }
 
     /// Takes up another plan. Weights and kept rows stay loaded.

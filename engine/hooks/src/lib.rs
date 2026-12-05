@@ -28,6 +28,8 @@ pub mod sample;
 #[cfg(test)]
 mod sample_test;
 mod slot_snaps;
+#[cfg(test)]
+mod slot_snaps_test;
 pub mod spec_len;
 mod taps;
 #[cfg(test)]
@@ -41,7 +43,7 @@ pub use place::{
     Place, open_rank, resolve_activations, resolve_engine, resolve_for, stored_device,
 };
 pub use sample::{Sampler, ThinkLimit, Thought};
-pub use slot_snaps::SlotSnaps;
+pub use slot_snaps::{SlotSnaps, release_snaps};
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows};
 
 /// One image placeholder span inside a prompt token sequence.
@@ -390,8 +392,8 @@ pub trait Hooks {
             Ok(false)
         }
     }
-    /// Drops host-backed landmark snapshots owned by `slot`.
-    fn clear_state_snaps(&mut self, _slot: u32) {}
+    /// Drops `slot`'s host-backed landmark snapshots but `keep`.
+    fn clear_state_snaps(&mut self, _slot: u32, _keep: &[u32]) {}
     /// Seeds `slot`'s PLE token history after prefix adoption.
     fn seed_ple(&mut self, _slot: u32, _prefix: &[u32]) {}
     /// Floats per tapped row, if the full entry emits taps.

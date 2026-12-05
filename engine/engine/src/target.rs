@@ -553,8 +553,8 @@ impl Hooks for Engine {
         Engine::restore_state(self, dst_slot, src_slot, snap)
     }
 
-    fn clear_state_snaps(&mut self, slot: u32) {
-        Engine::clear_state_snaps(self, slot);
+    fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
+        Engine::clear_state_snaps(self, slot, keep);
     }
 
     fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {

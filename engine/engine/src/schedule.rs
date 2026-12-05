@@ -577,9 +577,7 @@ impl<'a> Batch<'a> {
 
     /// Restores adopted slot state and pages, then seeds PLE history.
     fn adopt(&mut self, ad: &ExactAdopt, tokens: &[u32]) -> Result<usize, Error> {
-        if ad.skip == 0 || ad.source_slot != ad.slot {
-            self.engine.clear_state_snaps(ad.slot);
-        }
+        self.engine.clear_state_snaps(ad.slot, &ad.keep());
         let (skip, restored) = self.load_mark(ad.slot, tokens, (ad.skip, ad.restored))?;
         if let Some(id) = restored
             && !self.engine.restore_state(ad.slot, ad.source_slot, id)?

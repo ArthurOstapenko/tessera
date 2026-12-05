@@ -10,8 +10,8 @@ use std::collections::VecDeque;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink, SlotSnaps,
-    TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt, spec_len::LoadDepth,
-    split_len,
+    TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt, release_snaps,
+    spec_len::LoadDepth, split_len,
 };
 use tessera_lower::Wants;
 
@@ -140,6 +140,7 @@ impl<'a> BatchCore<'a> {
             (Some(kept), None) => kept.finish(slot, history),
             (None, _) => self.free.push(slot),
         }
+        release_snaps(self.target, self.kept.as_mut(), slot);
         visual
     }
 

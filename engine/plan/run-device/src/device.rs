@@ -968,8 +968,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         )
     }
 
-    fn clear_state_snaps(&mut self, slot: u32) {
-        self.snaps.host.retain(|&(s, _), _| s != slot);
+    fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
+        let host = &mut self.snaps.host;
+        host.retain(|&(s, id), _| s != slot || keep.contains(&id));
     }
 
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {

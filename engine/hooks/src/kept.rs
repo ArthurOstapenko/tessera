@@ -191,10 +191,10 @@ impl SnapTrack {
 }
 
 /// Retained exact-tail run with optional boundary checkpoints.
-struct ExactSlot {
-    run: RunId,
+pub(crate) struct ExactSlot {
+    pub(crate) run: RunId,
     tail: Vec<u32>,
-    snaps: Vec<(usize, u32)>,
+    pub(crate) snaps: Vec<(usize, u32)>,
 }
 
 /// Longest prefix within `limit` plus `drop` tokens. Tail wins ties.
@@ -223,15 +223,15 @@ fn match_exact(
 
 /// Dense: each slot is one page of `context` rows.
 pub struct Kept {
-    pool: Pool,
+    pub(crate) pool: Pool,
     index: Prefixes,
     context: usize,
     /// Rows per page when paged, zero when dense.
     page: usize,
     /// Each slot's live run.
-    runs: Vec<Option<RunId>>,
+    pub(crate) runs: Vec<Option<RunId>>,
     /// Retained exact-tail runs pinned to their physical slots.
-    exact: Vec<Option<ExactSlot>>,
+    pub(crate) exact: Vec<Option<ExactSlot>>,
     /// Max tokens past a prompt boundary before sliding rings wrap.
     ring_slack: usize,
     /// Paged: the free slots.
@@ -243,6 +243,8 @@ pub struct Kept {
     /// The last exact tail a miss evicted, if held.
     evicted: Option<(u32, Vec<u32>)>,
     holds_evicted: bool,
+    /// Slots whose exact tails were taken, for `take_gone`.
+    pub(crate) gone: Vec<u32>,
     hits: u64,
     misses: u64,
 }
@@ -262,6 +264,7 @@ impl Kept {
             shared: false,
             evicted: None,
             holds_evicted: false,
+            gone: Vec::new(),
             hits: 0,
             misses: 0,
         }
@@ -405,7 +408,7 @@ impl Kept {
         let worst = self.context;
         if self.laned.is_none() {
             while let Some((s, skip, restored)) = self.best_exact_dense(prompt, limit, drop) {
-                let entry = self.exact[s].take().expect("matched exact slot");
+                let entry = self.take_tail(s as u32).expect("matched exact slot");
                 if let Ok(adopted) = self.pool.adopt(entry.run, skip, worst) {
                     let slot = self.pool.pages(adopted).ok()?[0];
                     self.runs[slot as usize] = Some(adopted);
@@ -477,7 +480,7 @@ impl Kept {
                     });
                 }
             }
-            let entry = self.exact[src as usize].take().expect("matched exact slot");
+            let entry = self.take_tail(src).expect("matched exact slot");
             if let Ok(adopted) = self.pool.adopt(entry.run, skip, need) {
                 self.free.remove(idx);
                 self.runs[src as usize] = Some(adopted);
@@ -580,7 +583,7 @@ impl Kept {
 
     /// Drops `slot`'s exact tail, keeping its tokens for `take_evicted`.
     fn evict(&mut self, slot: u32) {
-        if let Some(old) = self.exact[slot as usize].take() {
+        if let Some(old) = self.take_tail(slot) {
             let _ = self.pool.release(old.run);
             self.evicted = self.holds_evicted.then_some((slot, old.tail));
         }
