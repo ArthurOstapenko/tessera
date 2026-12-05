@@ -3,8 +3,8 @@
 use tessera_engine::comm::Sockets;
 use tessera_engine::qwen4_exp::{Config, DenseMlp, Index, Moe, program, stepper};
 use tessera_engine::testing::{
-    argmax_rows, collect_ids, float_weights, host_settings, loopback_links, open_ranked_target,
-    open_target, ple_table, req, row, two_place,
+    argmax_rows, batch_events, collect_ids, float_weights, host_settings, kept_k, loopback_links,
+    open_ranked_target, open_target, ple_table, req, row, two_place,
 };
 use tessera_engine::{Batch, Engine, Event, Fair, PleConfig, PleStore, Row, Settings, Tensor};
 use tessera_run_device::testing::runs;
@@ -184,17 +184,7 @@ fn ranks_feed_ple() {
 
 /// The events of one answer.
 fn answer(batch: &mut Batch, tokens: Vec<u32>) -> Vec<Event> {
-    let (events, taken) = std::sync::mpsc::channel();
-    batch.submit(req(&tokens, 3), Box::new(move |e| events.send(e).is_ok()));
-    while batch.step().unwrap() {}
-    taken.try_iter().collect()
-}
-
-fn kept_k(ev: &[Event]) -> Option<usize> {
-    ev.iter().find_map(|e| match *e {
-        Event::Kept(k) => Some(k),
-        _ => None,
-    })
+    batch_events(batch, &tokens, 3)
 }
 
 /// Stateful PLE models reuse prompt snapshots and exact tails.
@@ -205,7 +195,7 @@ fn stateful_ple_reuses_prefix() {
     let mut batch = Batch::new(&mut engine, Box::new(Fair));
     batch.reuse();
     let base = vec![1u32, 3, 5, 2, 7];
-    answer(&mut batch, base.clone());
+    batch_events(&mut batch, &base, 3);
     let check = |b: &mut Batch<'_>, p: Vec<u32>, min_k: usize| {
         let ev = answer(b, p.clone());
         assert!(kept_k(&ev).is_some_and(|k| k >= min_k));
@@ -239,222 +229,44 @@ fn exact_tail_reuses() {
             e.load(&w).unwrap();
             e
         };
-        let fresh =
-            |t: Vec<u32>| collect_ids(&answer(&mut Batch::new(&mut open(), Box::new(Fair)), t));
+        let fresh = |t: Vec<u32>| {
+            collect_ids(&batch_events(
+                &mut Batch::new(&mut open(), Box::new(Fair)),
+                &t,
+                3,
+            ))
+        };
         let mut engine = open();
         assert!(engine.stateful());
         assert!(engine.exact_tail_reusable());
         let mut batch = Batch::new(&mut engine, Box::new(Fair));
         batch.reuse();
         let base = vec![1u32, 3, 5, 2, 7];
-        let first = collect_ids(&answer(&mut batch, base.clone()));
+        let first = collect_ids(&batch_events(&mut batch, &base, 3));
         let fed_len = base.len() + first.len() - 1;
         let mut longer = [&base[..], &first[..]].concat();
         longer.push(9);
-        let events = answer(&mut batch, longer.clone());
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, Event::Kept(k) if *k == fed_len))
-        );
+        let events = batch_events(&mut batch, &longer, 3);
+        assert_eq!(kept_k(&events), Some(fed_len));
         assert_eq!(batch.totals().unwrap().hits, 1);
         assert_eq!(collect_ids(&events), fresh(longer.clone()));
 
         // A reply that diverges rewinds to the prompt boundary.
         let mut alt = [&longer[..], &collect_ids(&events)[..]].concat();
         alt[longer.len()] = (alt[longer.len()] + 1) % 50 + 1;
-        let snap = answer(&mut batch, alt.clone());
-        assert!(
-            snap.iter()
-                .any(|e| matches!(e, Event::Kept(k) if *k == longer.len()))
-        );
+        let snap = batch_events(&mut batch, &alt, 3);
+        assert_eq!(kept_k(&snap), Some(longer.len()));
         assert_eq!(batch.totals().unwrap().hits, 2);
         assert_eq!(collect_ids(&snap), fresh(alt));
 
         // Modified prefix safely misses without corrupting output.
         let mut diverged = base.clone();
         diverged[2] = 11;
-        let miss = answer(&mut batch, diverged.clone());
-        assert!(!miss.iter().any(|e| matches!(e, Event::Kept(_))));
+        let miss = batch_events(&mut batch, &diverged, 3);
+        assert_eq!(kept_k(&miss), None);
         assert_eq!(batch.totals().unwrap().hits, 2);
         assert_eq!(collect_ids(&miss), fresh(diverged));
     }
-}
-
-/// A shared prefix saved on one slot restores on another.
-#[test]
-fn marks_restore_prefixes() {
-    marks_case(16, 8, 4, true);
-}
-
-/// As `marks_restore_prefixes`, with a mark split at the ring wrap.
-#[test]
-#[ignore = "about a minute on the host interpreter"]
-fn marks_restore_rings() {
-    // 2110..2114 wrap the ring. Prompt two resumes past 1057.
-    marks_case(4096, 2114, 1057, false);
-}
-
-/// An evicted tail is saved and resumed on another slot.
-#[test]
-fn marks_keep_tails() {
-    let open = small_inkling(2, 32, 47, "");
-    let mut engine = open();
-    let mut batch = marked(&mut engine, 1 << 30);
-    let firsts: Vec<Vec<u32>> = (0..3)
-        .map(|k| collect_ids(&answer(&mut batch, talk(k))))
-        .collect();
-    for (k, first) in firsts.iter().take(2).enumerate() {
-        let told = talk(k as u32);
-        let more = [&told[..], &first[..], &[9]].concat();
-        let events = answer(&mut batch, more.clone());
-        assert_eq!(kept_k(&events), Some(told.len() + first.len() - 1));
-        assert_eq!(collect_ids(&events), fresh(&open, more));
-    }
-}
-
-/// Restoring a mark comes before keeping the tail it displaces.
-#[test]
-fn marks_tight_budget() {
-    let open = small_inkling(1, 32, 61, "");
-    let mut engine = open();
-    let mut batch = marked(&mut engine, 1 << 30);
-    answer(&mut batch, talk(0));
-    answer(&mut batch, talk(1));
-    // Room for exactly one tail.
-    let room = batch.marks_held();
-    assert!(room > 0);
-    let mut engine = open();
-    let mut batch = marked(&mut engine, room);
-    let first = collect_ids(&answer(&mut batch, talk(0)));
-    answer(&mut batch, talk(1));
-    let more = [&talk(0)[..], &first[..], &[9]].concat();
-    let events = answer(&mut batch, more.clone());
-    assert_eq!(kept_k(&events), Some(8 + first.len() - 1));
-    assert_eq!(collect_ids(&events), fresh(&open, more));
-    assert_eq!(batch.marks_held(), room);
-}
-
-/// The prompt-end boundary saves even when the answer ends.
-#[test]
-fn marks_save_last() {
-    let open = small_inkling(2, 32, 67, "marks:grain=8");
-    let head: Vec<u32> = (0..8).map(|i| (i * 3 + 5) % 50 + 1).collect();
-    let held = |most| {
-        let mut engine = open();
-        let mut batch = marked(&mut engine, 1 << 30);
-        for most in [1, most] {
-            batch.submit(req(&head, most), Box::new(|_| true));
-            while batch.step().unwrap() {}
-        }
-        batch.marks_held()
-    };
-    assert!(held(1) > 0);
-    assert_eq!(held(1), held(3));
-}
-
-/// Marks of an image prompt stop before its first span.
-#[test]
-fn marks_skip_images() {
-    use tessera_engine::{VisualPrompt, VisualSpan};
-    let open = small_inkling(1, 32, 59, "marks:grain=4");
-    let hidden = tessera_models::inkling2::Config::small().stack.hidden as usize;
-    let image = || VisualPrompt {
-        spans: vec![VisualSpan {
-            pos: 4,
-            len: 2,
-            embed_off: 0,
-            grid_h: 1,
-            grid_w: 2,
-            row_stride: 2,
-        }],
-        embeddings: vec![0.1; 2 * hidden],
-        hidden,
-    };
-    let head: Vec<u32> = (0..8).map(|i| (i * 7 + 3) % 50 + 1).collect();
-    let ask = |tail: [u32; 3]| [&head[..], &tail[..]].concat();
-    let mut engine = open();
-    let mut batch = marked(&mut engine, 1 << 30);
-    for tail in [[4, 9, 2], [5, 1, 7]] {
-        let mut r = req(&ask(tail), 3);
-        r.visual = Some(image());
-        let (tx, rx) = std::sync::mpsc::channel();
-        batch.submit(r, Box::new(move |e| tx.send(e).is_ok()));
-        while batch.step().unwrap() {}
-        assert!(!collect_ids(&rx.try_iter().collect::<Vec<_>>()).is_empty());
-    }
-    // Same tokens without the image reuse only the text prefix.
-    let text = ask([8, 3, 6]);
-    let events = answer(&mut batch, text.clone());
-    assert_eq!(kept_k(&events), Some(4));
-    assert_eq!(collect_ids(&events), fresh(&open, text));
-}
-
-/// The second prompt's mark restores the third on another slot.
-fn marks_case(context: u64, shared: u32, grain: u32, short: bool) {
-    let open = small_inkling(3, context, 43, &format!("marks:grain={grain}"));
-    let head: Vec<u32> = (0..shared).map(|i| (i * 7 + 3) % 50 + 1).collect();
-    let ask = |tail: [u32; 3]| [&head[..], &tail[..]].concat();
-    let mut engine = open();
-    let mut batch = marked(&mut engine, 1 << 30);
-    answer(&mut batch, ask([4, 9, 2]));
-    let (tx, rx) = std::sync::mpsc::channel();
-    batch.submit(
-        req(&ask([5, 1, 7]), 3),
-        Box::new(move |e| tx.send(e).is_ok()),
-    );
-    // Second answer still decodes while the third starts.
-    while !rx.try_iter().any(|e| matches!(e, Event::Token(_))) {
-        assert!(batch.step().unwrap());
-    }
-    let events = answer(&mut batch, ask([8, 3, 6]));
-    assert_eq!(kept_k(&events), Some(shared as usize));
-    assert_eq!(collect_ids(&events), fresh(&open, ask([8, 3, 6])));
-    // The shorter planned boundary saved too.
-    if short {
-        let head = [&head[..grain as usize], &[40, 41, 42][..]].concat();
-        let events = answer(&mut batch, head.clone());
-        assert_eq!(kept_k(&events), Some(grain as usize));
-        assert_eq!(collect_ids(&events), fresh(&open, head));
-    }
-}
-
-/// Small Inkling 2 engines with `seqs` slots of `context` keys.
-fn small_inkling(seqs: u64, context: u64, seed: u64, shape: &str) -> impl Fn() -> Engine + use<> {
-    use tessera_models::inkling2::{self, Plain};
-    let mut c = inkling2::Config::small();
-    (c.stack.max_seqs, c.stack.max_context) = (seqs, context);
-    let g = inkling2::stepper::<Plain>(&c);
-    let w = float_weights(&g, seed);
-    let mut recipe = tessera_engine::Recipe::default();
-    if !shape.is_empty() {
-        recipe.shape.parse(shape).unwrap();
-    }
-    move || {
-        let mut e = Engine::open(g.clone(), context as usize, &recipe, &host_settings()).unwrap();
-        e.load(&w).unwrap();
-        e
-    }
-}
-
-/// A reusing batch on `engine` with `budget` bytes of marks.
-fn marked(engine: &mut Engine, budget: usize) -> Batch<'_> {
-    let mut batch = Batch::new(engine, Box::new(Fair));
-    batch.reuse();
-    assert!(batch.mark_prefixes(budget));
-    batch
-}
-
-/// Ids answered to `tokens` by a new engine from `open`.
-fn fresh(open: &impl Fn() -> Engine, tokens: Vec<u32>) -> Vec<u32> {
-    let mut engine = open();
-    let mut batch = Batch::new(&mut engine, Box::new(Fair));
-    collect_ids(&answer(&mut batch, tokens))
-}
-
-/// The first prompt of conversation `k`.
-fn talk(k: u32) -> Vec<u32> {
-    (0..8).map(|i| (i * 5 + k * 11) % 50 + 1).collect()
 }
 
 fn bits(floats: &[f32]) -> Vec<u32> {

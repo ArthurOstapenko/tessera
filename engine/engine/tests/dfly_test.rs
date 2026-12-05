@@ -5,8 +5,8 @@ use std::sync::mpsc::{Receiver, channel};
 use tessera_engine::comm::Sockets;
 use tessera_engine::qwen4_exp::{Config, Moe, mtp_config, mtp_stepper, mtp_tap_layer, stepper};
 use tessera_engine::testing::{
-    collect_ids, float_weights, gen_ids, host_settings, loopback_links, open_target, ple_table,
-    req, two_place,
+    collect_ids, float_weights, gen_ids, host_settings, kept_k, loopback_links, open_target,
+    ple_table, req, two_place,
 };
 use tessera_engine::{
     BatchDfly, Engine, Event, Graph, PleStore, Recipe, Request, Settings, ThinkLimit, Weight,
@@ -319,6 +319,13 @@ fn collect_dfly_pair(
     })
 }
 
+fn open_batch_dfly<'a>(t: &'a mut Engine, d: &'a mut DflyDrafter, k: usize) -> BatchDfly<'a> {
+    BatchDfly::new(t, d)
+        .unwrap()
+        .with_spec_len(SpecLen::fixed(k))
+        .with_prefill_chunk(4)
+}
+
 #[test]
 fn dfly_batch_matches_single() {
     let (plain_g, tapped_g, dfly_g, dcfg) = small_dfly_pair();
@@ -347,10 +354,7 @@ fn dfly_batch_matches_single() {
     target.load(&target_w).unwrap();
     let mut drafter = DflyDrafter::open(dfly_g, 32, dcfg.mask_token, &recipe, &settings).unwrap();
     load_drafter(&mut drafter, &dfly_w);
-    let mut batch = BatchDfly::new(&mut target, &mut drafter)
-        .unwrap()
-        .with_spec_len(SpecLen::fixed(dcfg.draft_k as usize))
-        .with_prefill_chunk(4);
+    let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
     let got = collect_dfly_pair(&mut batch, [ask(&p0, 8, None), ask(&p1, 8, None)]);
     assert_eq!(got, [want0.clone(), want1.clone()]);
     let got = collect_dfly_pair(&mut batch, [ask(&p0, 8, think), ask(&p1, 8, None)]);
@@ -377,19 +381,9 @@ fn dfly_batch_tp_matches() {
         dcfg.mask_token,
         &recipe,
         &settings,
-        move |te, dr| {
-            BatchDfly::new(te, dr)
-                .unwrap()
-                .with_spec_len(SpecLen::fixed(k))
-                .with_prefill_chunk(4)
-                .follow()
-                .unwrap();
-        },
+        move |te, dr| open_batch_dfly(te, dr, k).follow().unwrap(),
         move |target, drafter| {
-            let mut batch = BatchDfly::new(target, drafter)
-                .unwrap()
-                .with_spec_len(SpecLen::fixed(k))
-                .with_prefill_chunk(4);
+            let mut batch = open_batch_dfly(target, drafter, k);
             collect_dfly_pair(&mut batch, [ask(&p0, 6, None), ask(&p1, 6, None)])
         },
     );
@@ -401,12 +395,7 @@ fn dfly_batch_tp_matches() {
 type Asks = Vec<(Vec<u32>, usize)>;
 
 fn kept(ev: &[Event]) -> usize {
-    ev.iter()
-        .find_map(|e| match *e {
-            Event::Kept(k) => Some(k),
-            _ => None,
-        })
-        .unwrap_or(0)
+    kept_k(ev).unwrap_or(0)
 }
 
 fn cat(a: &[u32], b: &[u32]) -> Vec<u32> {

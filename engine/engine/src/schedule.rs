@@ -17,6 +17,8 @@ use tessera_graph::Role;
 use tessera_lower::{PEEK, Report, Wants};
 
 mod marks;
+#[cfg(test)]
+mod marks_test;
 mod runtime;
 mod warm;
 

@@ -42,6 +42,18 @@ fn keep_bf16_kept_guards() {
     assert_eq!(f32_recipe.pins.kept.name(), F32_FORM.name());
 }
 
+fn preset_dev(backend: &str, arch: &str) -> Device {
+    let plat = Platform::preset(backend, arch).unwrap();
+    Device::stored(plat, &Settings::default()).unwrap()
+}
+
+fn native_bf16_pins() -> Pins {
+    Pins::all(BF16_FORM)
+        .pin("*norm*", F32_FORM)
+        .kept(BF16_FORM)
+        .native_activations()
+}
+
 #[test]
 fn native_activations_cost() {
     let mut cfg = Config::qwen3_small();
@@ -52,10 +64,7 @@ fn native_activations_cost() {
     );
     cfg.kv_heads = 4;
     let g = stepper::<Norm, Swiglu>(&cfg);
-    let base = Pins::all(BF16_FORM)
-        .pin("*norm*", F32_FORM)
-        .kept(BF16_FORM)
-        .native_activations();
+    let base = native_bf16_pins();
     let decode = [
         (DimName::Seqs, 1),
         (DimName::Rows, 1),
@@ -75,10 +84,7 @@ fn native_activations_cost() {
         ("intel", "0xe223", "f32"),
         ("metal", "applegpu_g15s", "f32"),
     ] {
-        let plat = Platform::preset(backend, arch).unwrap();
-        let dev = Device::stored(plat, &Settings::default())
-            .unwrap()
-            .pinned(base.clone());
+        let dev = preset_dev(backend, arch).pinned(base.clone());
         let resolved = resolve_for(&dev, &g, 0, &probes).unwrap();
         assert_eq!(resolved.pins.activations.name(), want, "{backend} {arch}");
         assert!(!resolved.pins.is_native());
@@ -100,12 +106,7 @@ fn native_activations_cost() {
         ..Default::default()
     };
     exact.settle();
-    let gb10 = Device::stored(
-        Platform::preset("cuda", "sm_121").unwrap(),
-        &Settings::default(),
-    )
-    .unwrap()
-    .with(&exact);
+    let gb10 = preset_dev("cuda", "sm_121").with(&exact);
     assert_eq!(
         resolve_for(&gb10, &g, 0, &probes).unwrap().compute,
         Compute::Exact
@@ -117,21 +118,13 @@ fn native_activations_cost() {
     mla_cfg.dense_layers = 1;
     let mla_g = tessera_models::mla::stepper::<tessera_models::mla::Moe>(&mla_cfg);
     let mut op_bf16 = Recipe {
-        pins: Pins::all(BF16_FORM)
-            .pin("*norm*", F32_FORM)
-            .kept(BF16_FORM)
-            .native_activations(),
+        pins: native_bf16_pins(),
         dtype: vec![Dtype::parse(":operand=bf16").unwrap()],
         kept: tessera_engine::Engine::paged_layout(),
         ..Default::default()
     };
     op_bf16.settle();
-    let moe_dev = Device::stored(
-        Platform::preset("cuda", "sm_121").unwrap(),
-        &Settings::default(),
-    )
-    .unwrap()
-    .with(&op_bf16);
+    let moe_dev = preset_dev("cuda", "sm_121").with(&op_bf16);
     let moe_decode = [
         (DimName::Seqs, 1),
         (DimName::Rows, 1),

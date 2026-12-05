@@ -161,6 +161,25 @@ pub fn run_reuse(
     (toks, kept)
 }
 
+/// Submits `tokens` to `batch` and collects all events.
+pub fn batch_events(batch: &mut Batch, tokens: &[u32], max_tokens: usize) -> Vec<Event> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    batch.submit(
+        req(tokens, max_tokens),
+        Box::new(move |e| tx.send(e).is_ok()),
+    );
+    while batch.step().unwrap() {}
+    rx.try_iter().collect()
+}
+
+/// First kept prefix count reported in `events`.
+pub fn kept_k(events: &[Event]) -> Option<usize> {
+    events.iter().find_map(|e| match *e {
+        Event::Kept(k) => Some(k),
+        _ => None,
+    })
+}
+
 /// Greedy argmax id per row of `[rows, vocab]` logits.
 pub fn argmax_rows(logits: &[f32], vocab: usize) -> Vec<u32> {
     logits
