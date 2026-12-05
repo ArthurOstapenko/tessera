@@ -240,7 +240,7 @@ pub struct Kept {
     pub(crate) laned: Option<Vec<usize>>,
     /// Paged: slots share fewer physical pages than full capacity.
     pub(crate) shared: bool,
-    /// The last exact tail a miss evicted, if held.
+    /// Last exact tail a miss or cut dropped, under marks.
     evicted: Option<(u32, Vec<u32>)>,
     holds_evicted: bool,
     /// Slots whose exact tails were taken, for `take_gone`.
@@ -408,6 +408,14 @@ impl Kept {
         let worst = self.context;
         if self.laned.is_none() {
             while let Some((s, skip, restored)) = self.best_exact_dense(prompt, limit, drop) {
+                // Under marks, a free page beats cutting a tail short.
+                let cut = self.holds_evicted && {
+                    let tail = self.exact[s].as_ref().expect("matched exact slot");
+                    tail.tail.len().saturating_sub(drop + skip) > skip
+                };
+                if cut && self.pool.has_free() {
+                    break;
+                }
                 let entry = self.take_tail(s as u32).expect("matched exact slot");
                 if let Ok(adopted) = self.pool.adopt(entry.run, skip, worst) {
                     let slot = self.pool.pages(adopted).ok()?[0];
@@ -418,6 +426,10 @@ impl Kept {
                         .into_iter()
                         .filter(|&(p, _)| p <= skip)
                         .collect();
+                    // Marks may keep the cut tail for its owner.
+                    if cut {
+                        self.evicted = Some((slot, entry.tail));
+                    }
                     return Some(ExactAdopt {
                         slot,
                         source_slot: slot,
@@ -604,7 +616,7 @@ impl Kept {
         self.holds_evicted = true;
     }
 
-    /// Slot and tokens of the tail the last miss dropped.
+    /// Slot and tokens of the last dropped tail.
     pub fn take_evicted(&mut self) -> Option<(u32, Vec<u32>)> {
         self.evicted.take()
     }
