@@ -245,6 +245,7 @@ pub struct Settings {
     /// Read-only directory of prebuilt portable kernel images.
     pub kernel_pack: Option<PathBuf>,
     /// Toolkit folders set by variable, as `(name, path)`.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub toolkit_homes: Vec<(String, PathBuf)>,
     /// Extra flags passed to NVRTC or hiprtc.
     pub nvrtc: Vec<String>,
@@ -287,6 +288,7 @@ impl Default for Settings {
             kernels: None,
             kernel_cache: None,
             kernel_pack: None,
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             toolkit_homes: Vec::new(),
             nvrtc: Vec::new(),
             dump_sites: None,
@@ -301,6 +303,18 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Record the toolkit folders. CUDA and ROCm read them.
+    pub fn set_toolkit_homes(&mut self, homes: Vec<(String, PathBuf)>) {
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        {
+            self.toolkit_homes = homes;
+        }
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+        {
+            let _ = homes;
+        }
+    }
+
     /// The GPU plans run on, or `None` for the host.
     pub fn gpu(&self) -> Option<Backend> {
         match self.backend {

@@ -307,8 +307,8 @@ fn parse(knobs: &[(String, String)]) -> Settings {
     let hub = (var("HF_HUB_CACHE"))
         .or_else(|| var("HF_HOME").map(|h| h.join("hub")))
         .or_else(|| Some(std::env::home_dir()?.join(".cache/huggingface/hub")));
+    // The update fills only the feature-gated fields.
     let mut settings = Settings {
-        backend: Pick::Host,
         host_lanes: env.lanes.unwrap_or(32),
         costs,
         check,
@@ -328,7 +328,6 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         kernels: env.kernels,
         kernel_cache,
         kernel_pack,
-        toolkit_homes,
         nvrtc,
         dump_sites: env.dump_sites,
         lower_report: env.lower_report,
@@ -340,7 +339,9 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         split_rows: env.split_rows.unwrap_or(4096),
         own_rows: env.own_rows.unwrap_or(64),
         vision_path: env.vision_path,
+        ..Settings::default()
     };
+    settings.set_toolkit_homes(toolkit_homes);
     let backend = decide(chose, || automatic(&settings), tessera_engine::unbuilt);
     settings.backend = backend.unwrap_or_else(|e| panic!("{e}"));
     settings

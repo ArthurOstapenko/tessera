@@ -3,8 +3,11 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
 const RTLD_NOW: c_int = 2;
+// RTC paths preload builtins globally.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 #[cfg(target_os = "linux")]
 const RTLD_GLOBAL: c_int = 0x100;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 #[cfg(not(target_os = "linux"))]
 const RTLD_GLOBAL: c_int = 8;
 
@@ -44,6 +47,7 @@ impl Library {
     }
 
     /// Open `path` so later opens of its soname reuse it.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub fn open_global(path: &str) -> Result<Self, String> {
         let c_path = CString::new(path).map_err(|e| format!("bad library path: {e}"))?;
         let lib = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };

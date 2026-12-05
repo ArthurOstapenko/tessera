@@ -9,9 +9,9 @@ license = "MIT"
 default = []
 # CUDA backend. The driver is resolved at runtime, so enabling this does not
 # require a CUDA toolkit to build. Running a kernel does.
-cuda = []
+cuda = ["tessera-dl/cuda", "tessera-engine-settings/cuda"]
 # ROCm backend. The HIP runtime and hiprtc load at runtime, like CUDA.
-rocm = []
+rocm = ["tessera-dl/rocm", "tessera-engine-settings/rocm"]
 intel = []
 
 [dependencies]
