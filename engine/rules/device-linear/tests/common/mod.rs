@@ -15,6 +15,7 @@ use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 /// Returns `(settings, platform)` when CUDA is selected and available.
 pub fn cuda_platform() -> Option<(Settings, Platform)> {
+    tessera_gpukit::testing::require_gpu();
     if picked() != Some(Backend::Cuda) {
         return None;
     }

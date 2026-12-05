@@ -508,12 +508,11 @@ fn mxfp8_wide_sm_split() {
         Some(mat_ty),
     );
     let dev = Device::default().on(rtx5090).pinned(Pins::all(form));
-    let plan = lower(&g, 0, &[(Rows, 32)], &dev).expect("lowers bias+residual");
+    let plan = lower(&g, 0, &[(Rows, 48)], &dev.favoring("fast_mm")).unwrap();
+    let mm = plan.steps.iter().find(|s| s.kernel.source().entry() == R64);
     assert!(
-        !plan.steps.iter().any(|s| {
-            matches!(s.kernel.source(), Source::Fixed { entry: R64, .. }) && s.reads.len() >= 4
-        }),
-        "direct tessera_mm_mxfp8_r64 must not fuse bias+residual without a bias pointer"
+        mm.expect("r64 step").reads.len() < 4,
+        "r64 has no bias pointer"
     );
 }
 
