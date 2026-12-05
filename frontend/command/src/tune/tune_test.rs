@@ -1,4 +1,6 @@
-use super::{Args, BUILTIN, Backend, Tune, drive, enable_tune, format_toml, script_config};
+use super::{
+    Args, BUILTIN, Backend, Guard, SharedSink, Tune, drive, enable_tune, format_toml, script_config,
+};
 use crate::source::Stop;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -21,6 +23,8 @@ struct Mock {
     shape: RefCell<Vec<Value>>,
     favor: RefCell<Option<String>>,
     applies: RefCell<usize>,
+    flaky_parity: bool,
+    parity_calls: RefCell<usize>,
 }
 
 impl Mock {
@@ -29,6 +33,15 @@ impl Mock {
             shape: RefCell::new(Vec::new()),
             favor: RefCell::new(None),
             applies: RefCell::new(0),
+            flaky_parity: false,
+            parity_calls: RefCell::new(0),
+        }
+    }
+
+    fn flaky() -> Self {
+        Self {
+            flaky_parity: true,
+            ..Self::new()
         }
     }
 
@@ -110,7 +123,7 @@ impl Backend for Mock {
     fn measure(&self, ask: &Value) -> Result<Value, String> {
         let tokens = ask["tokens"].as_u64().unwrap_or(32);
         let pt = ask["prompt_tokens"].as_u64().unwrap_or(128);
-        let (mut tps, local, ids, first) = match self.val() {
+        let (mut tps, local, mut ids, first) = match self.val() {
             1 => (90.0, 0, [1, 2], 0.05),
             3 => (125.0, 0, [1, 2], 0.05),
             4 => (140.0, 64, [1, 2], 0.05),
@@ -118,6 +131,15 @@ impl Backend for Mock {
             6 => (160.0, 0, [1, 2], if pt >= 256 { 0.20 } else { 0.05 }),
             _ => (100.0, 0, [1, 2], 0.05),
         };
+        if self.flaky_parity
+            && ask["text"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("parity check:"))
+        {
+            let mut n = self.parity_calls.borrow_mut();
+            ids = [1, 2 + *n as u64];
+            *n += 1;
+        }
         if self.get("k2:b", 1) == 2 {
             tps += 10.0;
         }
@@ -239,4 +261,85 @@ fn driver_tunes_knobs() {
     assert!(trials.iter().any(|t| t["status"] == "spill"));
     assert!(trials.iter().any(|t| t["status"] == "parity"));
     assert!(trials.iter().any(|t| t["status"] == "regression"));
+}
+
+fn prefill_guard() -> Guard {
+    Guard {
+        prompt_tokens: 256,
+        tokens: 4,
+        streams: 1,
+        target: "prefill".into(),
+    }
+}
+
+fn run_tune(mock: Rc<Mock>, args: Args) -> (Value, Collect) {
+    let guest = Guest::shared().unwrap();
+    let buf = Rc::new(RefCell::new(Collect::default()));
+    let sink: Rc<RefCell<Box<dyn Sink>>> = Rc::new(RefCell::new(Box::new(SharedSink(buf.clone()))));
+    let cfg = script_config(&args);
+    let out = drive(guest, "tune.js", BUILTIN, &cfg, mock, None, sink).unwrap();
+    (out, buf.take())
+}
+
+#[test]
+fn parity_reject_logs() {
+    let mock = Rc::new(Mock::new());
+    let (tuned, collected) = run_tune(
+        mock,
+        Args {
+            guards: vec![prefill_guard()],
+            ..Args::default()
+        },
+    );
+    let parity = tuned["trials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["status"] == "parity")
+        .expect("parity trial");
+    assert_eq!(parity["knob"], "k:w");
+    assert_eq!(parity["value"], 5);
+    assert!((parity["score"].as_f64().unwrap() - 150.0).abs() < 1e-6);
+    assert!((parity["decode_tps"].as_f64().unwrap() - 150.0).abs() < 1e-6);
+    assert!((parity["prefill_tps"].as_f64().unwrap() - 2560.0).abs() < 1e-6);
+    assert!((parity["ref_tps"].as_f64().unwrap() - 125.0).abs() < 1e-6);
+    assert!((parity["gain_pct"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+    assert!(collected.records.contains(parity));
+    assert!(
+        collected.notes.iter().any(|n| n
+            == "rejected k:w=5: greedy token_ids mismatch (125.0 -> 150.0 tok/s decode, +20.00%)")
+    );
+    assert!(
+        !collected
+            .notes
+            .iter()
+            .any(|n| n.contains("non-deterministic"))
+    );
+}
+
+#[test]
+fn flaky_parity_skips() {
+    let mock = Rc::new(Mock::flaky());
+    let (tuned, collected) = run_tune(
+        mock.clone(),
+        Args {
+            guards: vec![prefill_guard()],
+            ..Args::default()
+        },
+    );
+    assert_eq!(*mock.parity_calls.borrow(), 2);
+    assert!(
+        collected
+            .notes
+            .iter()
+            .any(|n| n == "baseline greedy token_ids are non-deterministic; skipping parity guard")
+    );
+    assert_eq!(tuned["shape"], json!([["k:w", 5]]));
+    let trials = tuned["trials"].as_array().unwrap();
+    assert!(!trials.iter().any(|t| t["status"] == "parity"));
+    assert!(
+        trials
+            .iter()
+            .any(|t| t["knob"] == "k:w" && t["value"] == 5 && t["status"] == "accepted")
+    );
 }
