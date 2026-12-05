@@ -3114,6 +3114,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-rule-cases"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+]
+
+[[package]]
 name = "tessera-rules"
 version = "0.1.0"
 dependencies = [
@@ -3140,6 +3155,7 @@ dependencies = [
  "tessera-metal-linear",
  "tessera-rocm-kernels",
  "tessera-rocm-linear",
+ "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -3321,6 +3337,7 @@ dependencies = [
 name = "tessera-testkit"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "tessera-graph",
  "tessera-mem",
  "tessera-trace",

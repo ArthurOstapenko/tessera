@@ -1,0 +1,18 @@
+[package]
+name = "tessera-rule-cases"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Runs JSON lowering cases: pick checks and GPU parity"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tessera-gpukit = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-interp = { workspace = true }
+tessera-lower = { workspace = true }
+tessera-run = { workspace = true }
+tessera-run-device = { workspace = true }
+tessera-testkit = { workspace = true }

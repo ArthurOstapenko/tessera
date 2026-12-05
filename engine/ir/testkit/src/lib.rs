@@ -3,6 +3,7 @@
 mod compare;
 mod epi;
 mod fill;
+mod gate;
 mod net;
 mod noise;
 mod picked;
