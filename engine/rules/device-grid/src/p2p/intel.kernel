@@ -148,7 +148,11 @@ static inline float from_fp16(ushort h) {
 }
 
 static inline float from_bf16_u16(ushort h) { return as_float((uint)h << 16); }
+static inline ushort to_bf16_u16(float x) { return (ushort)to_bf16_one(x); }
 static inline float from_fp16_u16(ushort h) { return from_fp16(h); }
+static inline uint2 load_fresh_u2_at(ulong addr, uint j) {
+    return ((__global const uint2*)addr)[j];
+}
 
 static inline uint2 pack_fp16x4(float4 v) {
     uint lo = to_fp16_one(v.x) | (to_fp16_one(v.y) << 16);
@@ -265,6 +269,42 @@ static inline void store_out4(__global float* p, uint j, float4 v, bool aligned)
         return;
     }
     vstore4(v, j, p);
+}
+
+static inline float4 load_io4(ulong ptr, uint j, bool aligned, bool io_bf16) {
+    if (io_bf16) {
+        if (aligned) return unpack_bf16x4(((__global const uint2*)ptr)[j]);
+        __global const ushort* q = ((__global const ushort*)ptr) + j * 4u;
+        return (float4)(
+            from_bf16_u16(q[0]), from_bf16_u16(q[1]),
+            from_bf16_u16(q[2]), from_bf16_u16(q[3]));
+    }
+    return load_vec4((__global const float*)ptr, j, aligned);
+}
+
+static inline void store_io4(ulong ptr, uint j, float4 v, bool aligned, bool io_bf16) {
+    if (io_bf16) {
+        if (aligned) {
+            ((__global uint2*)ptr)[j] = pack_bf16x4(v);
+            return;
+        }
+        __global ushort* q = ((__global ushort*)ptr) + j * 4u;
+        q[0] = to_bf16_u16(v.x); q[1] = to_bf16_u16(v.y);
+        q[2] = to_bf16_u16(v.z); q[3] = to_bf16_u16(v.w);
+        return;
+    }
+    store_out4((__global float*)ptr, j, v, aligned);
+}
+
+static inline float load_io1(ulong ptr, uint idx, bool io_bf16) {
+    return io_bf16
+        ? from_bf16_u16(((__global const ushort*)ptr)[idx])
+        : ((__global const float*)ptr)[idx];
+}
+
+static inline void store_io1(ulong ptr, uint idx, float v, bool io_bf16) {
+    if (io_bf16) ((__global ushort*)ptr)[idx] = to_bf16_u16(v);
+    else ((__global float*)ptr)[idx] = v;
 }
 
 static inline float4 load_peer4(ulong slot_ptr, uint j, const uint wire) {

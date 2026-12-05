@@ -34,6 +34,8 @@ fn p2p_kernel_flattens() {
         assert!(text.contains("add_pair"));
         assert!(text.contains("seq_ptr"));
         assert!(text.contains("timeout_ticks"));
+        assert!(text.contains("SCHED_IO_BF16"));
+        assert!(text.contains("load_io4"));
     }
 }
 

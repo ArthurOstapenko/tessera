@@ -200,6 +200,7 @@ where
         (rank, ranks, n, rounds),
         (wire, args.sums),
     )?;
+    wrong += check_bf16(ctx, &mut *boot, &mut *sum, (rank, ranks, n), wire)?;
     let us = elapsed * 1e6 / f64::from(rounds);
     let gbs = (bytes as f64 * f64::from(ranks - 1)) / (us * 1e3);
     let kind = match args.sums {
@@ -316,6 +317,147 @@ where
         "rank {rank}: own_rs ({rs_us:.2} us direct, {rs_g_us:.2} us graph) \
          gather_rows={gr_ok} ({gr_us:.2} us direct, {gr_g_us:.2} us graph), {wrong} wrong"
     );
+    Ok(wrong)
+}
+
+fn to_bf16(v: f32) -> u16 {
+    let b = v.to_bits();
+    ((b.wrapping_add(0x7FFF + ((b >> 16) & 1))) >> 16) as u16
+}
+
+fn from_bf16(h: u16) -> f32 {
+    f32::from_bits(u32::from(h) << 16)
+}
+
+/// Verifies BF16-I/O sum, gather, reduce_scatter, and gather_rows.
+fn check_bf16<D>(
+    ctx: &D,
+    boot: &mut dyn Transport,
+    sum: &mut dyn Sum,
+    (rank, ranks, n): (u32, u32, usize),
+    wire: DType,
+) -> Result<usize, Box<dyn Error>>
+where
+    D: Device + Launch<Kernel = <D as Device>::Kernel>,
+{
+    let close = |got: f32, want: f32| match wire {
+        DType::Fp8 => (got - want).abs() <= want.abs() * 0.12 + 2.0,
+        _ => (got - want).abs() <= want.abs() * 0.02 + 1e-2,
+    };
+    let read_bf16 = |buf: &DeviceBuffer<D>, len: usize| -> Result<Vec<f32>, Box<dyn Error>> {
+        let mut raw = vec![0u8; len * 2];
+        buf.read_bytes(&mut raw)?;
+        Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| from_bf16(u16::from_le_bytes(c)))
+            .collect())
+    };
+    let src_raw: Vec<u8> = (0..n)
+        .flat_map(|i| to_bf16(((rank + 1) * (i as u32 % 97)) as f32).to_le_bytes())
+        .collect();
+    let from = DeviceBuffer::alloc(ctx, n * 2)?;
+    let to = DeviceBuffer::alloc(ctx, n * 2)?;
+    from.write_bytes(&src_raw)?;
+    to.zero()?;
+    if !sum.sum_bf16(from.device_ptr(), to.device_ptr(), n, wire)? {
+        return Ok(0);
+    }
+    ctx.finish()?;
+    sum.check()?;
+    let mut got_raw = vec![0u8; n * 2];
+    to.read_bytes(&mut got_raw)?;
+    let peers = boot.exchange(&got_raw)?;
+    let mut wrong = peers.iter().filter(|p| **p != peers[0]).count();
+    let triangle = (ranks * (ranks + 1) / 2) as f32;
+    for (i, v) in read_bf16(&to, n)?.into_iter().enumerate() {
+        wrong += usize::from(!close(v, (i % 97) as f32 * triangle));
+    }
+    // Verify in-place BF16 sum and CUDA-graphed replay.
+    sum.sum_bf16(to.device_ptr(), to.device_ptr(), n, wire)?;
+    ctx.finish()?;
+    sum.check()?;
+    for (i, v) in read_bf16(&to, n)?.into_iter().enumerate() {
+        wrong += usize::from(!close(v, (i % 97) as f32 * triangle * ranks as f32));
+    }
+    if ctx.graphs() && sum.capturable() {
+        let graph = ctx.capture(|| -> Result<(), Box<dyn Error>> {
+            sum.sum_bf16(from.device_ptr(), to.device_ptr(), n, wire)?;
+            Ok(())
+        })?;
+        for _ in 0..3 {
+            ctx.replay(&graph)?;
+        }
+        ctx.finish()?;
+        sum.check()?;
+        for (i, v) in read_bf16(&to, n)?.into_iter().enumerate() {
+            wrong += usize::from(!close(v, (i % 97) as f32 * triangle));
+        }
+    }
+    // Verify BF16 multi-row all-gather.
+    let rows = if n >= 4 && n.is_multiple_of(4) { 4 } else { 1 };
+    let total = n * ranks as usize;
+    let g_out = DeviceBuffer::alloc(ctx, total * 2)?;
+    g_out.zero()?;
+    if sum.gather_bf16(from.device_ptr(), g_out.device_ptr(), n, total, rows)? {
+        ctx.finish()?;
+        sum.check()?;
+        let got = read_bf16(&g_out, total)?;
+        let (lw, cols) = (n / rows, total / rows);
+        for r in 0..rows {
+            for k in 0..ranks as usize {
+                for c in 0..lw {
+                    let want = from_bf16(to_bf16(
+                        ((k as u32 + 1) * ((r * lw + c) as u32 % 97)) as f32,
+                    ));
+                    wrong += usize::from(got[r * cols + k * lw + c] != want);
+                }
+            }
+        }
+    }
+    // Verify BF16 reduce_scatter and gather_rows.
+    if n.is_multiple_of(ranks as usize) {
+        let part = n / ranks as usize;
+        let start = rank as usize * part;
+        let rs_out = DeviceBuffer::alloc(ctx, part * 2)?;
+        let gr_out = DeviceBuffer::alloc(ctx, n * 2)?;
+        rs_out.zero()?;
+        gr_out.zero()?;
+        let rs_op = SliceOp {
+            from: from.device_ptr(),
+            to: rs_out.device_ptr(),
+            start,
+            len: part,
+            total: n,
+            wire,
+            bf16: true,
+        };
+        if sum.reduce_scatter(rs_op)? {
+            ctx.finish()?;
+            sum.check()?;
+            for (j, v) in read_bf16(&rs_out, part)?.into_iter().enumerate() {
+                wrong += usize::from(!close(v, ((start + j) % 97) as f32 * triangle));
+            }
+            let gr_op = SliceOp {
+                from: rs_out.device_ptr(),
+                to: gr_out.device_ptr(),
+                start,
+                len: part,
+                total: n,
+                wire,
+                bf16: true,
+            };
+            if sum.gather_rows(gr_op)? {
+                ctx.finish()?;
+                sum.check()?;
+                for (j, v) in read_bf16(&gr_out, n)?.into_iter().enumerate() {
+                    wrong += usize::from(!close(v, (j % 97) as f32 * triangle));
+                }
+            }
+        }
+    }
+    eprintln!("rank {rank}: bf16_io n={n} ({wire:?}), {wrong} wrong");
     Ok(wrong)
 }
 

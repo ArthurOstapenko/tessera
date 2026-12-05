@@ -74,6 +74,8 @@ const BASE: u64 = 3;
 const RING: usize = 4;
 const CNT_STRIDE: usize = MAX_RANKS + 2;
 const MAX_THREADS: u32 = 256;
+/// Bit flag in `sched` selecting BF16 input and output buffers.
+const SCHED_IO_BF16: u32 = 8;
 /// Payload bytes where `Auto` leaves fan-out, then picks scatter.
 pub(crate) const CROSS: [usize; 2] = [CROSSOVER, SCATTER_CROSSOVER];
 
@@ -510,15 +512,24 @@ where
             .launch(kernel, (grid, 1, 1), (self.threads, 1, 1), 0, &mut args)?)
     }
 
-    fn launch_sum(&mut self, from: u64, to: u64, n: u32, wire: DType) -> Result<(), Error> {
+    fn launch_sum(
+        &mut self,
+        from: u64,
+        to: u64,
+        n: u32,
+        wire: DType,
+        bf16: bool,
+    ) -> Result<(), Error> {
         let elems = n as usize;
+        let elem_bytes = if bf16 { 2 } else { 4 };
         let (sched, grid, mut args) = self.prepare(
-            elems * 4,
+            elems * elem_bytes,
             wire_bytes(elems, wire),
             from,
             to,
             Some(self.large_grid),
         )?;
+        let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
         args.u32(n);
         let kernel = match wire {
             DType::Bf16 => &self.bf16_kernel,
@@ -536,9 +547,11 @@ where
         part: u32,
         total: u32,
         rows: u32,
+        bf16: bool,
     ) -> Result<(), Error> {
-        let bytes = total as usize * 4;
+        let bytes = total as usize * if bf16 { 2 } else { 4 };
         let (sched, grid, mut args) = self.prepare(bytes, bytes, from, to, None)?;
+        let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
         args.u32(part).u32(total).u32(rows);
         self.finish_launch(&self.gather_kernel, sched, grid, args)
     }
@@ -547,21 +560,23 @@ where
         &mut self,
         from: u64,
         to: u64,
-        start: u32,
-        len: u32,
-        total: u32,
+        slice: (u32, u32, u32),
         wire: DType,
+        bf16: bool,
     ) -> Result<(), Error> {
+        let (start, len, total) = slice;
         let even = len > 0
             && u64::from(start) == u64::from(self.rank) * u64::from(len)
             && u64::from(len) * u64::from(self.ranks) == u64::from(total);
-        let bytes = if even { len as usize } else { total as usize } * 4;
+        let elem_bytes = if bf16 { 2 } else { 4 };
+        let bytes = if even { len as usize } else { total as usize } * elem_bytes;
         let grid_hint = if bytes >= COLLECT_GRID_BYTES {
             self.collect_grid
         } else {
             self.large_grid
         };
         let (sched, grid, mut args) = self.prepare(bytes, bytes, from, to, Some(grid_hint))?;
+        let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
         args.u32(start).u32(len).u32(total);
         let kernel = match wire {
             DType::Bf16 => &self.rs_bf16_kernel,
@@ -579,6 +594,7 @@ where
         slice: (u32, u32, u32),
         bytes: usize,
         wire: DType,
+        bf16: bool,
     ) -> Result<(), Error> {
         let (start, part, limit) = slice;
         let grid_hint = if bytes >= COLLECT_GRID_BYTES {
@@ -587,6 +603,7 @@ where
             self.large_grid
         };
         let (sched, grid, mut args) = self.prepare(bytes, bytes, from, to, Some(grid_hint))?;
+        let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
         args.u32(start).u32(part).u32(limit);
         let kernel = match wire {
             DType::Bf16 => &self.gather_rows_bf16_kernel,
@@ -595,6 +612,38 @@ where
             _ => &self.gather_rows_kernel,
         };
         self.finish_launch(kernel, sched, grid, args)
+    }
+
+    fn gather_typed(
+        &mut self,
+        from: u64,
+        to: u64,
+        part: usize,
+        total: usize,
+        rows: usize,
+        bf16: bool,
+    ) -> Result<bool, tessera_run::Error> {
+        self.check_alive()?;
+        let max_cols = if bf16 { H16_MAX_FLOATS } else { MAX_FLOATS };
+        let fits = rows > 0
+            && part > 0
+            && total > 0
+            && part.is_multiple_of(rows)
+            && total.is_multiple_of(rows)
+            && total / rows <= max_cols;
+        if !fits {
+            return Ok(false);
+        }
+        let (Ok(part), Ok(total), Ok(rows)) = (
+            u32::try_from(part),
+            u32::try_from(total),
+            u32::try_from(rows),
+        ) else {
+            return Ok(false);
+        };
+        self.launch_gather(from, to, part, total, rows, bf16)
+            .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
+        Ok(true)
     }
 
     fn check_alive(&self) -> Result<(), tessera_run::Error> {
@@ -611,6 +660,23 @@ where
             return Err(tessera_run::Error::Wire(wire));
         }
         self.check_alive()
+    }
+
+    fn sum_typed(
+        &mut self,
+        from: u64,
+        to: u64,
+        len: usize,
+        wire: DType,
+        bf16: bool,
+    ) -> Result<(), tessera_run::Error> {
+        self.check_wire(wire)?;
+        let n = u32::try_from(len).map_err(|_| tessera_run::Error::SumTooLong(len))?;
+        if n == 0 {
+            return Ok(());
+        }
+        self.launch_sum(from, to, n, wire, bf16)
+            .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
     }
 
     fn status(&mut self) -> Result<(), Error> {
@@ -646,17 +712,22 @@ where
         len: usize,
         wire: DType,
     ) -> Result<(), tessera_run::Error> {
-        self.check_wire(wire)?;
-        let n = u32::try_from(len).map_err(|_| tessera_run::Error::SumTooLong(len))?;
-        if n == 0 {
-            return Ok(());
-        }
-        self.launch_sum(from, to, n, wire)
-            .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+        self.sum_typed(from, to, len, wire, false)
     }
 
     fn wire(&self) -> DType {
         DType::Bf16
+    }
+
+    fn sum_bf16(
+        &mut self,
+        from: u64,
+        to: u64,
+        len: usize,
+        wire: DType,
+    ) -> Result<bool, tessera_run::Error> {
+        self.sum_typed(from, to, len, wire, true)?;
+        Ok(true)
     }
 
     fn carries(&self, wire: DType) -> bool {
@@ -671,32 +742,21 @@ where
         total: usize,
         rows: usize,
     ) -> Result<bool, tessera_run::Error> {
-        self.check_alive()?;
-        let fits = rows > 0
-            && part > 0
-            && total > 0
-            && part.is_multiple_of(rows)
-            && total.is_multiple_of(rows)
-            && total / rows <= MAX_FLOATS;
-        if !fits {
-            return Ok(false);
-        }
-        let (Ok(part), Ok(total), Ok(rows)) = (
-            u32::try_from(part),
-            u32::try_from(total),
-            u32::try_from(rows),
-        ) else {
-            return Ok(false);
-        };
-        self.launch_gather(from, to, part, total, rows)
-            .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
-        Ok(true)
+        self.gather_typed(from, to, part, total, rows, false)
+    }
+
+    fn gather_bf16(
+        &mut self,
+        from: u64,
+        to: u64,
+        part: usize,
+        total: usize,
+        rows: usize,
+    ) -> Result<bool, tessera_run::Error> {
+        self.gather_typed(from, to, part, total, rows, true)
     }
 
     fn reduce_scatter(&mut self, op: tessera_run::SliceOp) -> Result<bool, tessera_run::Error> {
-        if op.bf16 {
-            return Ok(false);
-        }
         self.check_wire(op.wire)?;
         if op.total == 0 {
             return Ok(true);
@@ -711,15 +771,12 @@ where
         ) else {
             return Ok(false);
         };
-        self.launch_rs(op.from, op.to, start, len, total, op.wire)
+        self.launch_rs(op.from, op.to, (start, len, total), op.wire, op.bf16)
             .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
         Ok(true)
     }
 
     fn gather_rows(&mut self, op: tessera_run::SliceOp) -> Result<bool, tessera_run::Error> {
-        if op.bf16 {
-            return Ok(false);
-        }
         self.check_wire(op.wire)?;
         let (from, to, start, part, total, wire) =
             (op.from, op.to, op.start, op.len, op.total, op.wire);
@@ -739,7 +796,8 @@ where
         ) else {
             return Ok(false);
         };
-        self.launch_gather_rows(from, to, (start_u, part_u, limit_u), total * 4, wire)
+        let bytes = total * if op.bf16 { 2 } else { 4 };
+        self.launch_gather_rows(from, to, (start_u, part_u, limit_u), bytes, wire, op.bf16)
             .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
         Ok(true)
     }
