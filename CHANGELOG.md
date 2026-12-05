@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.12](https://github.com/kindlingai/tessera/compare/v0.5.11...v0.5.12) (2026-12-05)
+
+
+### Features
+
+* **hy4:** add Tencent Hy4 (hy_v4 / hy_v4_vl) 774B support ([#2017](https://github.com/kindlingai/tessera/issues/2017)) ([c543474](https://github.com/kindlingai/tessera/commit/c5434749c30a1e567d89d9613b23c16664a80831))
+
 ## [0.5.11](https://github.com/kindlingai/tessera/compare/v0.5.10...v0.5.11) (2026-12-05)
 
 
