@@ -315,7 +315,10 @@ impl Inkling2Offer {
                 tessera_checkpoint::Error::DType(format!("{name} bf16 turn size"))
             })?;
             Ok(match rows {
-                Some((lo, hi)) => full[lo * shape[1] * 2..hi * shape[1] * 2].to_vec(),
+                Some((first, count)) => {
+                    let row = shape[1] * 2;
+                    full[first * row..(first + count) * row].to_vec()
+                }
                 None => full,
             })
         }))

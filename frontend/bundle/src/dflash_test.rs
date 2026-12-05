@@ -536,3 +536,49 @@ fn melded_offer_and_rules() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Writes a melded header whose conv rows give zero groups.
+fn write_bad_melded(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("drafter/dflash2-melded.safetensors");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let zeros = [0u8; 32];
+    let specs: Vec<(&str, &str, &[usize], &[u8])> = [
+        ("norm.weight", &[4usize][..]),
+        ("layers.0.input_layernorm.weight", &[4]),
+        ("layers.0.self_attn.q_norm.weight", &[2]),
+        ("layers.0.self_attn.q_proj.weight", &[4, 1]),
+        ("layers.0.self_attn.k_proj.weight", &[2, 1]),
+        ("layers.0.mlp.gate_proj.weight", &[2, 1]),
+        ("layers.0.attention_conv.base_kernel", &[1, 2, 1]),
+        ("layers.0.attention_conv.kernel_projection.weight", &[1, 1]),
+    ]
+    .into_iter()
+    .map(|(n, sh)| (n, "F32", sh, &zeros[..4 * sh.iter().product::<usize>()]))
+    .collect();
+    let meta = serde_json::json!({ "format": "gr8-ink2-dflash2-melded-v1" });
+    crate::names_test::write_safetensors(&path, Some(meta), &specs);
+    path
+}
+
+#[test]
+fn melded_in_drafter() {
+    let dir = tessera_testkit::scratch(&format!("melded-drafter-{}", std::process::id()));
+    write_bad_melded(&dir);
+    assert!(open_melded(&dir).unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn melded_bad_conv() {
+    let dir = tessera_testkit::scratch(&format!("melded-zero-{}", std::process::id()));
+    let file = open_melded(&write_bad_melded(&dir)).unwrap().unwrap();
+    let target = TargetSpec {
+        vocab: 8,
+        hidden: 4,
+        layers: 2,
+        tied: false,
+    };
+    let err = melded_config_json(&file, &target, false).unwrap_err();
+    assert!(err.to_string().contains("attention_conv"), "got: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

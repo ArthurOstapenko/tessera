@@ -6,7 +6,7 @@ use tessera_checkpoint::{Shards, Slice, Stored};
 use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::keys::Unresolved;
 use tessera_engine::shared::Swiglu;
-use tessera_engine::{Graph, Norm, PathSeg, Weight};
+use tessera_engine::{Graph, Norm, PathSeg, Steps, Weight};
 
 /// The toy decoder, with its own head.
 fn graph() -> Graph {
@@ -236,4 +236,26 @@ fn untied_head_loads() {
     };
     // lm_head's values, not the embedding's.
     assert!(t.floats().unwrap().iter().all(|v| *v == at as f32));
+}
+
+#[test]
+fn user_rules_step() {
+    let dir = tessera_testkit::scratch(&format!("user-rules-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = json!({
+        "model_type": "qwen3_5_text", "vocab_size": 64, "hidden_size": 32,
+        "num_hidden_layers": 1, "layer_types": ["full_attention"], "head_dim": 16,
+        "intermediate_size": 48, "num_attention_heads": 4, "num_key_value_heads": 2,
+        "linear_conv_kernel_dim": 4, "linear_key_head_dim": 8, "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4, "linear_value_head_dim": 6, "rms_norm_eps": 1e-6,
+        "rope_parameters": {"rope_theta": 100.0, "partial_rotary_factor": 0.25}
+    });
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    let odd = [("odd.weight", "F32", &[1usize][..], &[0u8; 4][..])];
+    write_safetensors(&dir.join("model.safetensors"), None, &odd);
+    let (user, ov) = ([("embed".into(), "odd".into())], Overrides::default());
+    let built = crate::load_named(&dir, [1, 8], &user, Steps::Plain, &ov, None);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let err = built.err().unwrap().to_string();
+    assert!(err.contains("odd.weight has another shape"), "{err}");
 }

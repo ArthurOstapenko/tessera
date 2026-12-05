@@ -4,7 +4,7 @@ use crate::arch::{Arch, Ask, Built, Spot, arch, parse_keys};
 use crate::family::{pull_vision, vision_offer};
 use crate::names::rules;
 use crate::parts::{Cut, Part, from_offer};
-use crate::{DecoderVision, LoadedVision, streamed};
+use crate::{DecoderVision, LoadedVision};
 use tessera_engine::Linear;
 use tessera_engine::nemotron_parse::{Config, VisionConfig, program, stepper, vision_program};
 
@@ -23,8 +23,7 @@ fn open(arch: &Arch, ask: &Ask, is_step: bool) -> Result<Built> {
     } else {
         program(&cfg)
     };
-    let offer = crate::offer(ask.dir, ask.manifest)?;
-    streamed(graph, offer, cfg.stack.layers, arch.rules())
+    crate::held(ask, graph, cfg.stack.layers, &arch.rules())
 }
 
 fn part(arch: &Arch, cut: &Cut) -> Result<Part> {

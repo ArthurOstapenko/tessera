@@ -42,6 +42,9 @@ impl Offer for StubOffer {
         }
         Err(CpError::DType(format!("{name} cannot be read in rows")))
     }
+    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
+        (name == "experts").then(|| vec![2, 3])
+    }
 }
 
 fn stub_offer(
@@ -301,4 +304,10 @@ fn probes_shared_experts() {
         pr.iter()
             .any(|(k, v)| k == "layers.0.moe.shared.down" && v == down)
     );
+}
+
+#[test]
+fn forwards_mixed_widths() {
+    let offer = stub_offer(&block::NVFP4, vec![], vec![], None);
+    assert_eq!(offer.mixed_widths("experts"), Some(vec![2, 3]));
 }

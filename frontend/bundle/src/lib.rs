@@ -387,7 +387,14 @@ impl Overrides {
 
     /// `path`'s JSON with the recipe's `key` table overlaid on top.
     pub fn merged(&self, key: &str, path: &Path) -> Result<String, Box<dyn Error + Send + Sync>> {
-        let text = std::fs::read_to_string(path)?;
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            // The recipe table alone can carry the config.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.files.contains_key(key) => {
+                "{}".into()
+            }
+            Err(e) => return Err(read_error(key, path, &e).into()),
+        };
         let Some(over) = self.files.get(key) else {
             return Ok(text);
         };
@@ -583,7 +590,12 @@ pub fn pins(
     ))
 }
 
-fn attach_mixed(mut pins: Pins, graph: &Graph, offer: &dyn Offer, claims: &[names::Claim]) -> Pins {
+pub(crate) fn attach_mixed(
+    mut pins: Pins,
+    graph: &Graph,
+    offer: &dyn Offer,
+    claims: &[names::Claim],
+) -> Pins {
     for (at, c) in claims.iter().enumerate() {
         if let Some(widths) = offer.mixed_widths(&c.name) {
             pins.mixed.insert(

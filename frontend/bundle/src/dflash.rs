@@ -762,11 +762,15 @@ pub(crate) fn open_melded(path: &Path) -> Result<Option<File>> {
         }
         return Ok(Some(file));
     }
-    let bundled = path.join(MELDED_FILE);
-    if bundled.is_file() {
-        let file = File::open(&bundled)?;
-        if file.meta("format") == Some(MELDED_FORMAT) {
-            return Ok(Some(file));
+    for bundled in [
+        path.join(MELDED_FILE),
+        path.join("drafter").join(MELDED_FILE),
+    ] {
+        if bundled.is_file() {
+            let file = File::open(&bundled)?;
+            if file.meta("format") == Some(MELDED_FORMAT) {
+                return Ok(Some(file));
+            }
         }
     }
     Ok(None)
@@ -802,11 +806,17 @@ pub(crate) fn melded_config_json(
         return Err("melded file has no drafter layers".into());
     }
     let head_dim = shape_of("layers.0.self_attn.q_norm.weight")?[0] as u64;
+    if hidden == 0 || head_dim == 0 {
+        return Err("melded file has zero hidden or head_dim".into());
+    }
     let heads = mat_rows("layers.0.self_attn.q_proj.weight")? / head_dim;
     let kv_heads = mat_rows("layers.0.self_attn.k_proj.weight")? / head_dim;
     let ffn = mat_rows("layers.0.mlp.gate_proj.weight")?;
     let conv_taps = shape_of("layers.0.attention_conv.base_kernel")?[1] as u64;
     let conv_rows = mat_rows("layers.0.attention_conv.kernel_projection.weight")?;
+    if conv_taps == 0 || conv_rows < 2 * conv_taps {
+        return Err("melded file has invalid attention_conv dimensions".into());
+    }
     let conv_group_size = hidden / (conv_rows / (2 * conv_taps));
     let sel_rank = mat_rows("candidate_selector.hidden_projection.weight")?;
     let target_layer_ids: Vec<u64> = match file.meta("target_layer_ids") {

@@ -311,3 +311,17 @@ fn keeps_bf16_kv() {
         assert_eq!(pins.kept.name(), "bf16");
     }
 }
+
+#[test]
+fn turned_bf16_rows() {
+    let dir = tessera_testkit::scratch(&format!("inkling2-rows-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("model.safetensors");
+    let (name, rows) = ("a.k_sconv.weight_proj", (0..8).collect::<Vec<u8>>());
+    let lag = ("a.k_sconv.static_w", "F32", &[2usize, 1][..], &[0u8; 8][..]);
+    crate::names_test::write_safetensors(&path, None, &[lag, (name, "BF16", &[4, 1], &rows)]);
+    let offer = Inkling2Offer::new(tessera_checkpoint::open(&path, None).unwrap());
+    let full = offer.packed(name).unwrap();
+    assert_eq!(offer.packed_rows(name, (1, 2)).unwrap(), full[2..6]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

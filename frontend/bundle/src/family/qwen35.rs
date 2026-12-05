@@ -114,7 +114,9 @@ fn step(_: &Arch, ask: &Ask) -> Result<Built> {
         Some(_) => stepper_host_embed(&c),
         None => stepper(&c),
     };
-    let (offer, rules) = (crate::offer(ask.dir, ask.manifest)?, rules());
+    let offer = crate::offer(ask.dir, ask.manifest)?;
+    let mut rules = rules();
+    rules.extend_from_slice(ask.user);
     let pins = pins(&graph, &*offer, c.stack.layers, &[&rules])?;
     let text = Text {
         graph: graph.clone(),

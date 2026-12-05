@@ -36,6 +36,9 @@ impl Offer for MockOffer {
         };
         Ok(vec![0u8; f.bytes(s.elements())])
     }
+    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
+        name.contains(".experts.").then(|| vec![2, 3])
+    }
 }
 
 fn mock_slices(
@@ -92,6 +95,7 @@ fn check_head_mxfp8() {
         (g, off, p)
     };
     let (_, _, np) = pins_for(&target, Stored::Form(&MXFP8));
+    assert!(!np.mixed.is_empty(), "MTP pins keep mixed widths");
     assert_eq!(
         (np.form(&head).name(), np.form(&embed).name()),
         ("mxfp8", "bf16")

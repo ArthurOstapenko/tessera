@@ -23,7 +23,11 @@ fn reads_or_fails() {
         "config.json".into(),
         serde_json::json!({ "hidden_size": 2560 }),
     );
+    let merged = Overrides::new(files.clone()).merged("config.json", absent);
+    assert_eq!(merged.unwrap(), r#"{"hidden_size":2560}"#);
     assert_eq!(read(&Overrides::new(files)).unwrap(), 2560);
+    let none = Overrides::default().merged("config.json", absent);
+    assert!(none.unwrap_err().to_string().contains("[config.\""));
 }
 
 #[test]

@@ -128,6 +128,12 @@ pub fn parse_engram_plan(json: &str, eng: &super::Engram) -> Result<EngramPlan, 
         .flatten()
         .filter_map(|v| v.as_u64())
         .collect();
+    if ids.len() != eng.layers.len() {
+        let (have, want) = (ids.len(), eng.layers.len());
+        return Err(format!(
+            "engram_layer_ids beside the engram keys has {have} layers, want {want}"
+        ));
+    }
     let map = sec["engram_layer_head_vocab_sizes"].as_object();
     let row_dim = eng.head_dim as usize;
     let stride = (row_dim + 2).next_multiple_of(128);

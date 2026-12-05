@@ -111,7 +111,8 @@ pub(crate) fn pins(
             None => forms.push(crate::form(slice.stored, !c.parts.is_empty())?),
         }
     }
-    Ok(crate::gguf::pins(graph, &forms, layers))
+    let pins = crate::gguf::pins(graph, &forms, layers);
+    Ok(crate::attach_mixed(pins, graph, offer, &claims))
 }
 
 /// Streamed weights from any `Offer`, repacking weights to match `pins`.
