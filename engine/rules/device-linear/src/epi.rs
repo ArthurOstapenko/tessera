@@ -19,14 +19,47 @@ pub(crate) fn trip(float: usize, int: usize, loads: usize, bytes: usize) -> Ops 
 pub(crate) use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
 pub(crate) use tessera_device::io_defs;
 
-pub(crate) fn r64_ks(m: usize, n: usize, chunks: usize) -> usize {
-    let base = n.div_ceil(64) * m.div_ceil(64);
-    if chunks < 4 || base >= 96 {
-        return 1;
+/// Split-K pick: split toward `target` groups below `stop`.
+#[derive(Clone, Copy)]
+pub(crate) struct SplitK {
+    stop: usize,
+    mid: usize,
+    /// Most splits at or above `mid` groups, then below.
+    caps: [usize; 2],
+    target: usize,
+    half: bool,
+}
+
+impl SplitK {
+    pub(crate) const fn new(stop: usize, mid: usize, caps: [usize; 2], target: usize) -> Self {
+        Self {
+            stop,
+            mid,
+            caps,
+            target,
+            half: false,
+        }
     }
-    let cap = if base >= 32 { 4 } else { 8 }.min(chunks / 2);
-    let want = 96usize.div_ceil(base).clamp(1, cap);
-    pick_divisor(chunks, want, cap)
+
+    /// Caps splits at half the chunks.
+    pub(crate) const fn halved(self, half: bool) -> Self {
+        Self { half, ..self }
+    }
+
+    pub(crate) fn ks(self, chunks: usize, base: usize) -> usize {
+        if chunks < 2 || base >= self.stop {
+            return 1;
+        }
+        let room = if self.half { chunks / 2 } else { chunks };
+        let cap = self.caps[usize::from(base < self.mid)].min(room);
+        pick_divisor(chunks, self.target.div_ceil(base).clamp(1, cap), cap)
+    }
+}
+
+pub(crate) fn r64_ks(m: usize, n: usize, chunks: usize) -> usize {
+    SplitK::new(96, 32, [4, 8], 96)
+        .halved(true)
+        .ks(chunks, n.div_ceil(64) * m.div_ceil(64))
 }
 
 pub(crate) fn gemv_load_for(

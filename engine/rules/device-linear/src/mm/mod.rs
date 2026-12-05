@@ -1,11 +1,9 @@
 //! Streaming BF16 and MXFP8 Tensor-Core small-batch matmul rule.
 
-use crate::epi::{has_bias2, has_other, r64_ks};
+use crate::epi::{SplitK, has_bias2, has_other, r64_ks};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_device::epilogue::{self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD};
-use tessera_linear::io::{
-    RocmSource, epi_accepts, pick_divisor, push_epi_reads, weight_x_accepts, x_accepts,
-};
+use tessera_linear::io::{RocmSource, epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_cuda_site, match_mm_site};
 mod multi;
 mod mx8;
@@ -314,12 +312,9 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     let aligned = n.is_multiple_of(16);
     let chunks = if aligned { k / 128 } else { k / 256 };
     let base = n.div_ceil(16) * m.div_ceil(16);
-    if chunks < 2 || base >= 192 {
-        return 1;
-    }
-    let cap = if base >= 48 { 6 } else { 16 }.min(if aligned { chunks / 2 } else { chunks });
-    let want = target.div_ceil(base).clamp(1, cap);
-    pick_divisor(chunks, want, cap)
+    SplitK::new(192, 48, [6, 16], target)
+        .halved(aligned)
+        .ks(chunks, base)
 }
 
 /// Streaming BF16 and MXFP8 Tensor-Core small-batch matmul.
@@ -683,13 +678,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             let set = fit_splits(Int4SkTune::at(&tree.knobs, target).splits(), chunks);
             if m <= 16 {
                 let nb = n / 16;
-                let ks = set.unwrap_or_else(|| {
-                    if chunks <= 1 || nb >= 112 {
-                        return 1;
-                    }
-                    let cap = if nb >= 32 { 6 } else { 12 }.min(chunks);
-                    pick_divisor(chunks, 320usize.div_ceil(nb).clamp(1, cap), cap)
-                });
+                let ks = set.unwrap_or_else(|| SplitK::new(112, 32, [6, 12], 320).ks(chunks, nb));
                 let kind = match (m > 8, ks > 1) {
                     (false, true) => MmKind::Int4Split,
                     (false, false) => MmKind::Int4,
@@ -699,13 +688,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 (kind, ks)
             } else {
                 let base = n.div_ceil(128) * m.div_ceil(64);
-                let ks = set.unwrap_or_else(|| {
-                    if chunks <= 1 || base >= 96 {
-                        return 1;
-                    }
-                    let cap = if base >= 48 { 4 } else { 12 }.min(chunks);
-                    pick_divisor(chunks, 144usize.div_ceil(base).clamp(1, cap), cap)
-                });
+                let ks = set.unwrap_or_else(|| SplitK::new(96, 48, [4, 12], 144).ks(chunks, base));
                 (
                     if ks > 1 {
                         MmKind::Int4TallSplit

@@ -1,6 +1,9 @@
 //! Multi-output streaming MXFP8 matmul sharing one input activation.
 
-use super::mx8::{MX8_R64_SMEM, MxIo, Mxfp8Prep, mx_target, mx8_defs, mxfp8_pre_len, r64_is_k512};
+use super::mx8::{
+    MX8_R64_SMEM, MxIo, Mxfp8Prep, R64_KS, R64_WIDE_KS, mx_target, mx8_defs, mxfp8_pre_len,
+    r64_is_k512,
+};
 use super::{linear_source_with, mx8_source_with};
 use crate::{io_defs, needs};
 use tessera_device::Backend;
@@ -397,12 +400,6 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
     .map(|v| v as u32);
     let (ns, reads) = pack_group(Read::Node(first.x), &group);
     let chunks = first.k / 256;
-    let div_down = |n: usize, mut d: usize| {
-        while d > 1 && !n.is_multiple_of(d) {
-            d -= 1;
-        }
-        d.max(1)
-    };
     let ks = if tier == 3 {
         let nb64 = total_nb / 4;
         let base = if chunks > 2 && chunks.is_multiple_of(2) {
@@ -413,12 +410,14 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         if chunks <= 1 || nb64 >= 64 {
             1
         } else {
-            div_down(base, (96 / nb64).clamp(1, 4).min(base))
+            let d = (96 / nb64).clamp(1, 4).min(base);
+            pick_divisor(base, d, d)
         }
     } else if chunks <= 1 || total_nb >= if tier > 0 { 112 } else { 128 } {
         1
     } else {
-        div_down(chunks, 240usize.div_ceil(total_nb).min(3).min(chunks))
+        let d = 240usize.div_ceil(total_nb).min(3).min(chunks);
+        pick_divisor(chunks, d, d)
     };
     let kernel = FastMmMulti {
         count: group.len() as u8,
@@ -455,18 +454,9 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     }
     let chunks = first.k / 256;
     let total_nb64 = total_nb / 4;
-    let base_ks = if chunks <= 1 || total_nb64 >= 32 {
-        1
-    } else {
-        let cap = 4usize.min(chunks);
-        pick_divisor(chunks, 48usize.div_ceil(total_nb64).clamp(1, cap), cap)
-    };
+    let base_ks = R64_KS.ks(chunks, total_nb64);
     let ks = if wide {
-        if chunks <= 1 || total_nb64 >= 128 {
-            return None;
-        }
-        let cap = if total_nb64 >= 32 { 6 } else { 9 }.min(chunks);
-        let wide_ks = pick_divisor(chunks, 160usize.div_ceil(total_nb64).clamp(1, cap), cap);
+        let wide_ks = R64_WIDE_KS.ks(chunks, total_nb64);
         if wide_ks <= base_ks {
             return None;
         }
