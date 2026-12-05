@@ -177,6 +177,7 @@ pub(crate) fn build_options(
         }
         options.name = Some(r.name.clone());
         options.lower = r.lower.clone();
+        options.lower_kept = r.kept();
         options.names = r.names();
         options.config = tessera_bundle::Overrides::new(r.overrides());
         if let Some(bytes) = r.module_bytes(cache)? {

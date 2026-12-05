@@ -10,6 +10,8 @@ mod routing;
 pub mod sweep;
 pub mod watch;
 mod watch_args;
+#[cfg(test)]
+mod watch_args_test;
 mod watch_report;
 #[cfg(test)]
 mod watch_test;
