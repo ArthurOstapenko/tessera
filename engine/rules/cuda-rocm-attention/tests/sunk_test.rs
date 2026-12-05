@@ -11,12 +11,12 @@ use tessera_gpukit::{
 };
 use tessera_graph::{
     DType, Dim, DimName,
-    DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs},
+    DimName::{Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs},
     EntryKind, Graph, Mask, Op, PathSeg, Port, Role, TensorType,
 };
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, Pins, Site};
-use tessera_lower::{Compute, Device, Limits, Settings, lower};
+use tessera_lower::{Arg, Compute, Device, Limits, Settings, Shape, Source, lower};
 use tessera_run::{open, overrides};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -630,4 +630,122 @@ fn cuda_sunk_parity() {
         2e-2,
         &[(BF16_FORM, 0.9995, 2e-2), (FP8_FORM, 0.995, 8e-2)],
     );
+}
+
+fn cuda_src(src: Source) -> &'static str {
+    match src {
+        Source::Fixed { text, .. } => text[Backend::Cuda],
+        Source::Made(_) => "",
+    }
+}
+
+#[test]
+fn cuda_sunk_fp8_knobs() {
+    assert!(tessera_lower::knob_faults().is_empty());
+    let g128 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 128, false);
+    let g64 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 64, false);
+    let g256 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 256, false);
+    let sizes = [(Context, 128), (Rows, 128)];
+    fn find_flash(p: &tessera_lower::Plan) -> &tessera_lower::Step {
+        p.steps
+            .iter()
+            .find(|s| s.rule == "flash_sunk_cuda")
+            .expect("missing flash_sunk_cuda")
+    }
+
+    // D=64 and D=128 FP8 emit CS_FP8_MIN_BLOCKS only on override.
+    for g in [&g64, &g128] {
+        let base = Device::guess(&Settings::default())
+            .on(cuda_gpu("sm_121"))
+            .with_compute(Compute::Bf16)
+            .pinned(Pins::default().kept(FP8_FORM));
+        let p_def = lower(g, 0, &sizes, &base).unwrap();
+        let s_def = find_flash(&p_def);
+        assert!(!cuda_src(s_def.kernel.source()).starts_with("#define CS_FP8_MIN_BLOCKS"));
+        let mut keys = HashSet::from([s_def.kernel.load_key().unwrap()]);
+        for mb in 1..=3 {
+            let mut d = base.clone();
+            d.knobs
+                .parse(&format!("flash_sunk_cuda:fp8_min_blocks={mb}"))
+                .unwrap();
+            let p = lower(g, 0, &sizes, &d).unwrap();
+            let s = find_flash(&p);
+            let want = format!("#define CS_FP8_MIN_BLOCKS {mb}\n");
+            assert!(cuda_src(s.kernel.source()).starts_with(&want));
+            assert!(keys.insert(s.kernel.load_key().unwrap()));
+        }
+        assert_eq!(keys.len(), 4);
+    }
+
+    // sm_80 and sm_90 cap fp8_min_blocks=3 to 2 to avoid spills.
+    for arch in ["sm_80", "sm_90"] {
+        let base = Device::guess(&Settings::default())
+            .on(cuda_gpu(arch))
+            .with_compute(Compute::Bf16)
+            .pinned(Pins::default().kept(FP8_FORM));
+        let mut d2 = base.clone();
+        let mut d3 = base.clone();
+        d2.knobs.parse("flash_sunk_cuda:fp8_min_blocks=2").unwrap();
+        d3.knobs.parse("flash_sunk_cuda:fp8_min_blocks=3").unwrap();
+        let p2 = lower(&g128, 0, &sizes, &d2).unwrap();
+        let p3 = lower(&g128, 0, &sizes, &d3).unwrap();
+        let (s2, s3) = (find_flash(&p2), find_flash(&p3));
+        assert!(cuda_src(s3.kernel.source()).starts_with("#define CS_FP8_MIN_BLOCKS 2\n"));
+        assert_eq!(s2.kernel.load_key(), s3.kernel.load_key());
+    }
+
+    // D=256 FP8 and D=128 BF16 ignore fp8_min_blocks.
+    for (g, kv) in [(&g256, FP8_FORM), (&g128, BF16_FORM)] {
+        let base = Device::guess(&Settings::default())
+            .on(cuda_gpu("sm_121"))
+            .with_compute(Compute::Bf16)
+            .pinned(Pins::default().kept(kv));
+        let mut ovr = base.clone();
+        ovr.knobs.parse("flash_sunk_cuda:fp8_min_blocks=2").unwrap();
+        let p0 = lower(g, 0, &sizes, &base).unwrap();
+        let p1 = lower(g, 0, &sizes, &ovr).unwrap();
+        let (s0, s1) = (find_flash(&p0), find_flash(&p1));
+        assert!(!cuda_src(s1.kernel.source()).starts_with("#define CS_FP8_MIN_BLOCKS"));
+        assert_eq!(s0.kernel.load_key(), s1.kernel.load_key());
+    }
+
+    // Plan Rows=64 drives rows=/chip= scoping on a 2*Rows (128-row) graph.
+    let g2 = common::doubled_kept_graph(16, 256, 128, 128);
+    let base = Device::guess(&Settings::default())
+        .on(cuda_gpu("sm_121"))
+        .with_compute(Compute::Bf16)
+        .pinned(Pins::default().kept(FP8_FORM));
+    let sz2 = [(Context, 128), (Rows, 64), (Segments, 8)];
+    for (spec, hit_mb, want_extra) in [
+        (
+            "flash_sunk_cuda:fp8_min_blocks=2,rows=64..64,chip=sm_121",
+            true,
+            7,
+        ),
+        (
+            "flash_sunk_cuda:fp8_min_blocks=2,rows=128..128,chip=sm_121",
+            false,
+            7,
+        ),
+        (
+            "flash_sunk_cuda:fp8_min_blocks=2,rows=64..64,chip=sm_89",
+            false,
+            7,
+        ),
+        ("flash_sunk_cuda:spread=0,rows=64..64", false, 0),
+        ("flash_sunk_cuda:spread=0,rows=128..128", false, 7),
+    ] {
+        let mut d = base.clone();
+        d.knobs.parse(spec).unwrap();
+        let p = lower(&g2, 0, &sz2, &d).unwrap();
+        let s = find_flash(&p);
+        assert_eq!(
+            cuda_src(s.kernel.source()).starts_with("#define CS_FP8_MIN_BLOCKS 2\n"),
+            hit_mb,
+            "{spec}"
+        );
+        let launch = s.launches().remove(0);
+        assert!(matches!(launch.shape, Shape::Grid { .. }));
+        assert_eq!(launch.args.last(), Some(&Arg::count(want_extra)), "{spec}");
+    }
 }

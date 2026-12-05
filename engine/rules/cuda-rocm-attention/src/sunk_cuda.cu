@@ -14,10 +14,17 @@ constexpr float CS_FLOOR = -1e30f, CS_CUT = -1e20f, CS_LOG2E = 1.442695040888963
 // Native QMMA FP8 exists on sm_89 and sm_120+.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
 constexpr bool CS_HAVE_FP8 = true;
+#ifndef CS_FP8_MIN_BLOCKS
 #define CS_FP8_MIN_BLOCKS 3
+#endif
 #else
 constexpr bool CS_HAVE_FP8 = false;
+#ifndef CS_FP8_MIN_BLOCKS
 #define CS_FP8_MIN_BLOCKS 2
+#elif CS_FP8_MIN_BLOCKS > 2
+#undef CS_FP8_MIN_BLOCKS
+#define CS_FP8_MIN_BLOCKS 2
+#endif
 #endif
 // D=256 native FP8 matches sm_120+ mxfp8_tile.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)

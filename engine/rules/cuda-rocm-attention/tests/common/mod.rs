@@ -2,7 +2,7 @@
 
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
-use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
+use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Mask, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::{Limits, Plan, Settings};
 use tessera_run::open;
@@ -113,6 +113,45 @@ pub fn kept_graph_seqs(
         let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
         m.attend_rows(mask, scale, [&q, &ka, &va], by, None)
     };
+    m.finish([(Role::Logits, &out)])
+}
+
+/// Kept-KV attention with `2 * Rows` query/KV tokens.
+#[allow(dead_code)]
+pub fn doubled_kept_graph(seqs: u64, ctx: u64, rows: u64, dim: u64) -> Graph {
+    let m = Model::new(vec![
+        Dim::fixed(Seqs, seqs),
+        Dim::bounded(Context, ctx),
+        Dim::bounded(Rows, rows),
+        Dim::fixed(Heads, 24),
+        Dim::fixed(KvHeads, 8),
+        Dim::fixed(HeadDim, dim),
+    ]);
+    let r = DimExpr::Mul(Box::new(Rows.into()), Box::new(2u64.into()));
+    let tok = |shape| Port {
+        role: Role::Tokens,
+        ty: TensorType::new(shape, DType::F32),
+    };
+    let idx = |role| Port {
+        role,
+        ty: TensorType::new(vec![r.clone()], DType::U32),
+    };
+    let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+    let (kk, vk) = (m.kept(kept.clone()), m.kept(kept));
+    let [q, k, v, sl, po] = m.entry(
+        EntryKind::Step,
+        [
+            tok(vec![r.clone(), Heads.into(), HeadDim.into()]),
+            tok(vec![r.clone(), KvHeads.into(), HeadDim.into()]),
+            tok(vec![r.clone(), KvHeads.into(), HeadDim.into()]),
+            idx(Role::Slots),
+            idx(Role::Positions),
+        ],
+    );
+    let by = [&sl, &po];
+    let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
+    let scale = (dim as f32).sqrt().recip();
+    let out = m.attend_rows(Mask::Causal, scale, [&q, &ka, &va], by, None);
     m.finish([(Role::Logits, &out)])
 }
 

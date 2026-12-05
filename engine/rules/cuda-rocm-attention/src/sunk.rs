@@ -1,7 +1,7 @@
 //! Native CUDA and ROCm ragged prefill attention.
 
 use crate::decode::{
-    RaggedMeta, decode_row_cap, parse_ragged, parse_ragged_io, rocm_bk, sunk_args,
+    RaggedMeta, decode_row_cap, decode_target, parse_ragged, parse_ragged_io, rocm_bk, sunk_args,
 };
 use tessera_device::{Backend, ROCM_LACKS, cuda_rule, needs, rocm_rule};
 use tessera_graph::Order;
@@ -24,10 +24,27 @@ tessera_lower::knob_table! {
     kernel "flash_sunk_cuda" as FlashTune;
     // Spread slots of a shared query block over extra blocks.
     spread = 1, knob 0..=1;
+    fp8_min_blocks, knob 1..=3, unset;
 }
 
-tessera_device::device_module!(pub cuda_sunk_source = Cuda("sunk_cuda.kernel", CUDA_KERNEL));
+tessera_device::device_module!(
+    pub cuda_sunk_source,
+    cuda_sunk_source_with = Cuda("sunk_cuda.kernel", CUDA_KERNEL)
+);
 tessera_device::device_module!(pub rocm_sunk_source = Rocm("sunk_rocm.kernel", ROCM_KERNEL, crate::LOCAL));
+
+fn fp8_min_blocks_cap(chip: &str) -> usize {
+    let sm = chip.strip_prefix("sm_").and_then(|s| {
+        s.trim_end_matches(|c: char| !c.is_ascii_digit())
+            .parse::<u32>()
+            .ok()
+    });
+    if matches!(sm, Some(89) | Some(120..)) {
+        3
+    } else {
+        2
+    }
+}
 
 fn sunk_entry(
     cuda: bool,
@@ -85,6 +102,7 @@ struct SunkSpec {
     fp8_mma: bool,
     /// Whether extra blocks take inner slot passes.
     spread: bool,
+    fp8_min_blocks: Option<usize>,
 }
 
 impl SunkSpec {
@@ -157,7 +175,8 @@ impl SunkSpec {
 
     fn source(&self) -> Source {
         if self.cuda {
-            Source::cuda(cuda_sunk_source(), self.entry)
+            let defs = self.fp8_min_blocks.map(|mb| ("CS_FP8_MIN_BLOCKS", mb));
+            cuda_sunk_source_with(self.entry, defs)
         } else {
             Source::rocm(rocm_sunk_source(), self.entry)
         }
@@ -193,7 +212,11 @@ fn pf_emits(k: &FlashSunk, form: &dyn Stored) -> bool {
         self.0.fp8_mma,
         self.0.m.rel_win > 0,
         self.0.m.x_bf16,
-        (self.0.m.y_bf16, self.0.extra()),
+        (
+            self.0.m.y_bf16,
+            self.0.extra(),
+            self.0.fp8_min_blocks,
+        ),
     )),
 )]
 struct FlashSunk(SunkSpec);
@@ -309,12 +332,20 @@ fn check_sunk_for(
             m.kv_form.name()
         )));
     };
+    let tune = FlashTune::at(&tree.knobs, decode_target(tree, rows_n));
+    let fp8_min_blocks = if cuda && m.kv_form.name() == "fp8" && m.width <= 128 {
+        tune.fp8_min_blocks()
+            .map(|v| v.min(fp8_min_blocks_cap(&tree.chip)))
+    } else {
+        None
+    };
     let spec = SunkSpec {
         m,
         entry,
         cuda,
         fp8_mma,
-        spread: cuda && FlashTune::of(&tree.knobs).spread() > 0,
+        spread: cuda && tune.spread() > 0,
+        fp8_min_blocks,
     };
     Some(Ok(vec![Draft::new(
         FlashSunk(spec),

@@ -2,9 +2,10 @@
 
 use crate::decode::kept_mode;
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
-use tessera_graph::{Mask, Op, Order};
+use tessera_graph::{DimName, Mask, Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
 use tessera_lower::kept::{self, Layout};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, ByBackend, Compute, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Read, Shape,
     Source, Step, T, Term, Tree, load_key,
@@ -377,8 +378,8 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if rows_n == 0 {
         return None;
     }
-    let target = tessera_lower::module::Target {
-        rows: rows_n as u64,
+    let target = Target {
+        rows: tree.size(DimName::Rows).unwrap_or(rows_n as u64),
         chip: &tree.chip,
     };
     let tune = Tune::at(&tree.knobs, target);

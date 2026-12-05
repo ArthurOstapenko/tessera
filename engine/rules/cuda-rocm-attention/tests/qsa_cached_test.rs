@@ -4,9 +4,13 @@ use tessera_attention as _;
 use tessera_cuda_attention as _;
 use tessera_cuda_rocm_attention as _;
 
+mod common;
+
 use tessera_device::Backend;
-use tessera_graph::DimName::{self, Context, Rows, Seqs};
-use tessera_graph::{DType, Dim, EntryKind, PathSeg, Port, Qsa, QsaMrope, Role, TensorType};
+use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
+use tessera_graph::{
+    DType, Dim, DimExpr, EntryKind, Mask, PathSeg, Port, Qsa, QsaMrope, Role, TensorType,
+};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Compute, Device, Pins, kept, lower};
@@ -241,5 +245,118 @@ fn fast_qsa_rms_cutoff() {
             want_ids,
             "RMS sum order changed top-k cutoff membership"
         );
+    }
+}
+
+#[test]
+fn qsa_dense_rows_scoping() {
+    let m = Model::new(vec![
+        Dim::fixed(Seqs, 1),
+        Dim::bounded(Context, 64),
+        Dim::bounded(Rows, 32),
+        Dim::fixed(Heads, 16),
+        Dim::fixed(KvHeads, 1),
+        Dim::fixed(HeadDim, 256),
+        Dim::fixed(H, 2),
+        Dim::fixed(D, 16),
+    ]);
+    let r = DimExpr::Mul(Box::new(Rows.into()), Box::new(2u64.into()));
+    let tok = |shape| Port {
+        role: Role::Tokens,
+        ty: TensorType::new(shape, DType::F32),
+    };
+    let idx = |role| Port {
+        role,
+        ty: TensorType::new(vec![r.clone()], DType::U32),
+    };
+    let kn = m.weight(
+        &[PathSeg::Field("k_norm".into())],
+        TensorType::new([D], DType::F32),
+    );
+    let kr_kept = m.kept(TensorType::new([Seqs, Context, D], DType::F32));
+    let k_kept = m.kept(TensorType::new(
+        [Seqs, Context, KvHeads, HeadDim],
+        DType::F32,
+    ));
+    let v_kept = m.kept(TensorType::new(
+        [Seqs, Context, KvHeads, HeadDim],
+        DType::F32,
+    ));
+    let [qi, kr, q, k, v, sl, po] = m.entry(
+        EntryKind::Step,
+        [
+            tok(vec![r.clone(), H.into(), D.into()]),
+            tok(vec![r.clone(), D.into()]),
+            tok(vec![r.clone(), Heads.into(), HeadDim.into()]),
+            tok(vec![r.clone(), KvHeads.into(), HeadDim.into()]),
+            tok(vec![r.clone(), KvHeads.into(), HeadDim.into()]),
+            idx(Role::Slots),
+            idx(Role::Positions),
+        ],
+    );
+    let by = [&sl, &po];
+    let kr_all = kr.append(&kr_kept, by);
+    let k_all = k.append(&k_kept, by);
+    let v_all = v.append(&v_kept, by);
+    let cfg = Qsa {
+        compress: 4,
+        budget: 64,
+        rotary: 0,
+        theta: 1e4,
+        eps: 1e-6,
+        ragged: true,
+        mrope: None,
+        block_cache: None,
+    };
+    let picked = m.qsa_rows(cfg, [&qi, &kr_all, &kn], by);
+    let out = m.attend_rows(
+        Mask::Causal,
+        1.0 / 16.0,
+        [&q, &k_all, &v_all],
+        by,
+        Some(&picked),
+    );
+    let g = m.finish([(Role::Logits, &out)]);
+
+    let base = Device::default()
+        .on(common::test_platform("cuda", "sm_121", 96 * 1024))
+        .with_compute(Compute::Bf16)
+        .pinned(Pins::all(F32_FORM).kept(BF16_FORM));
+    let sizes = [(Seqs, 1), (Context, 64), (Rows, 16)];
+    fn find_qsa(p: &tessera_lower::Plan) -> Option<&tessera_lower::Step> {
+        p.steps
+            .iter()
+            .find(|s| s.kernel.name() == "fast_qsa_dense_attend")
+    }
+
+    // Plan Rows=16 (not 32) drives g_pack and min_rows scoping.
+    let p_def = lower(&g, 0, &sizes, &base).unwrap();
+    assert_eq!(find_qsa(&p_def).unwrap().kernel.sizes()[4], 16);
+
+    for (spec, want_pack) in [
+        ("fast_qsa_dense_attend:g_pack=4,rows=16..16,chip=sm_121", 4),
+        ("fast_qsa_dense_attend:g_pack=4,rows=32..32,chip=sm_121", 16),
+        ("fast_qsa_dense_attend:g_pack=4,rows=16..16,chip=sm_89", 16),
+    ] {
+        let mut d = base.clone();
+        d.knobs.parse(spec).unwrap();
+        let p = lower(&g, 0, &sizes, &d).unwrap();
+        assert_eq!(find_qsa(&p).unwrap().kernel.sizes()[4], want_pack, "{spec}");
+    }
+
+    for (spec, want_hit) in [
+        (
+            "fast_qsa_dense_attend:min_rows=64,rows=16..16,chip=sm_121",
+            false,
+        ),
+        (
+            "fast_qsa_dense_attend:min_rows=64,rows=32..32,chip=sm_121",
+            true,
+        ),
+    ] {
+        let mut d = base.clone();
+        d.knobs.parse(spec).unwrap();
+        let p = lower(&g, 0, &sizes, &d).unwrap();
+        assert_eq!(find_qsa(&p).is_some(), want_hit, "{spec}");
     }
 }

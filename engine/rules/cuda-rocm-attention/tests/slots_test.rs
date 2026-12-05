@@ -281,3 +281,114 @@ fn cuda_mixed_spread_parity() {
     let case = (&g256, &sizes256[..]);
     spread_parity(&settings, case, &dev256, &[fill, late], (0.995, 8e-2));
 }
+
+#[test]
+fn decode_knobs_and_scoping() {
+    assert!(tessera_lower::knob_faults().is_empty());
+    let dev = Device::guess(&Settings::default()).on(sm_121());
+    let g = common::kept_graph_seqs(64, Mask::Causal, 32_768, 64, 128, false);
+    let (dec, flash, tc) = (
+        "cuda_decode_sunk",
+        "flash_sunk_cuda",
+        "cuda_decode_verify_tc",
+    );
+
+    // max_rows controls decode <-> flash handoff past long_keys.
+    assert!(step(&plan(&g, 8192, 20, 1, &dev), flash).is_some());
+    let mut d_up = dev.clone();
+    d_up.knobs.parse("cuda_decode_sunk:max_rows=24").unwrap();
+    assert!(step(&plan(&g, 8192, 20, 1, &d_up), dec).is_some());
+    assert!(step(&plan(&g, 8192, 12, 1, &dev), dec).is_some());
+    let mut d_dn = dev.clone();
+    d_dn.knobs.parse("cuda_decode_sunk:max_rows=8").unwrap();
+    assert!(step(&plan(&g, 8192, 12, 1, &d_dn), flash).is_some());
+
+    // long_keys=0 unlocks max_rows below 4096 keys.
+    assert!(step(&plan(&g, 2048, 20, 1, &dev), dec).is_some());
+    let mut d_lk = dev.clone();
+    d_lk.knobs.parse("cuda_decode_sunk:long_keys=0").unwrap();
+    assert!(step(&plan(&g, 2048, 20, 1, &d_lk), flash).is_some());
+
+    // grp_max_rows controls cuda_decode_verify_tc <-> flash_sunk_cuda.
+    let dev_tc = dev
+        .clone()
+        .pinned(Pins::default().kept(FP8_FORM))
+        .with_compute(Compute::Bf16);
+    assert!(step(&plan(&g, 8192, 40, 1, &dev_tc), flash).is_some());
+    let mut d_gup = dev_tc.clone();
+    d_gup
+        .knobs
+        .parse("cuda_decode_sunk:grp_max_rows=48")
+        .unwrap();
+    assert!(step(&plan(&g, 8192, 40, 1, &d_gup), tc).is_some());
+    assert!(step(&plan(&g, 8192, 20, 1, &dev_tc), tc).is_some());
+    let mut d_gdn = dev_tc.clone();
+    d_gdn
+        .knobs
+        .parse("cuda_decode_sunk:grp_max_rows=16")
+        .unwrap();
+    assert!(step(&plan(&g, 8192, 20, 1, &d_gdn), flash).is_some());
+
+    // split_keys scales slot-decode split count and max supported keys.
+    assert_eq!(splits(&plan(&g, 8192, 64, 64, &dev), dec), 8);
+    let mut d_sk = dev.clone();
+    d_sk.knobs.parse("cuda_decode_sunk:split_keys=512").unwrap();
+    assert_eq!(splits(&plan(&g, 8192, 64, 64, &d_sk), dec), 16);
+    assert!(step(&plan(&g, 20_480, 64, 64, &dev), dec).is_some());
+    assert!(step(&plan(&g, 20_480, 64, 64, &d_sk), flash).is_some());
+
+    // ROCm decode obeys max_rows and grp_max_rows.
+    let rocm =
+        Device::guess(&Settings::default()).on(common::test_platform("rocm", "gfx1151", 64 * 1024));
+    let gr = common::kept_graph_seqs(2, Mask::Causal, 2048, 64, 128, false);
+    assert!(step(&plan(&gr, 256, 20, 1, &rocm), "rocm_decode_sunk").is_none());
+    let mut r_mr = rocm.clone();
+    r_mr.knobs.parse("rocm_decode_sunk:max_rows=24").unwrap();
+    assert!(step(&plan(&gr, 256, 20, 1, &r_mr), "rocm_decode_sunk").is_some());
+    assert!(step(&plan(&gr, 1024, 40, 1, &rocm), "rocm_decode_sunk").is_none());
+    let mut r_gr = rocm.clone();
+    r_gr.knobs
+        .parse("rocm_decode_sunk:grp_max_rows=48")
+        .unwrap();
+    assert!(step(&plan(&gr, 1024, 40, 1, &r_gr), "rocm_decode_sunk").is_some());
+
+    // Plan Rows=10 drives rows=/chip= scoping on a 2*Rows (20-row) graph.
+    let g2 = common::doubled_kept_graph(2, 8192, 64, 128);
+    for (spec, want_dec) in [
+        ("cuda_decode_sunk:max_rows=24,rows=10..10,chip=sm_121", true),
+        (
+            "cuda_decode_sunk:max_rows=24,rows=20..20,chip=sm_121",
+            false,
+        ),
+        ("cuda_decode_sunk:max_rows=24,rows=10..10,chip=sm_89", false),
+    ] {
+        let mut d = dev.clone();
+        d.knobs.parse(spec).unwrap();
+        let p = plan(&g2, 8192, 10, 1, &d);
+        assert_eq!(step(&p, dec).is_some(), want_dec, "{spec}");
+    }
+    let mut d_sp = dev.clone();
+    d_sp.knobs
+        .parse("cuda_decode_sunk:max_rows=24,rows=10..10")
+        .unwrap();
+    d_sp.knobs
+        .parse("cuda_decode_sunk:splits=3,rows=10..10")
+        .unwrap();
+    assert_eq!(splits(&plan(&g2, 8192, 10, 1, &d_sp), dec), 3);
+
+    for (spec, want_rocm) in [
+        (
+            "rocm_decode_sunk:max_rows=24,rows=10..10,chip=gfx1151",
+            true,
+        ),
+        (
+            "rocm_decode_sunk:max_rows=24,rows=20..20,chip=gfx1151",
+            false,
+        ),
+    ] {
+        let mut d = rocm.clone();
+        d.knobs.parse(spec).unwrap();
+        let p = plan(&g2, 256, 10, 1, &d);
+        assert_eq!(step(&p, "rocm_decode_sunk").is_some(), want_rocm, "{spec}");
+    }
+}

@@ -83,6 +83,15 @@ fn picked_decode_selects() {
             kv_form.name()
         );
     }
+
+    // Picked decode obeys cuda_decode_sunk:max_rows.
+    let dev_def = Device::default().on(plat.clone());
+    let p_def = lower(&g, 0, &[(Context, 1024), (Rows, 8)], &dev_def).unwrap();
+    assert!(p_def.steps.iter().any(|s| s.rule == "cuda_decode_sunk"));
+    let mut dev_dn = dev_def;
+    dev_dn.knobs.parse("cuda_decode_sunk:max_rows=4").unwrap();
+    let p_dn = lower(&g, 0, &[(Context, 1024), (Rows, 8)], &dev_dn).unwrap();
+    assert!(p_dn.steps.iter().all(|s| s.rule != "cuda_decode_sunk"));
 }
 
 fn draw_quant(shape: Vec<usize>, rng: &mut Noise, form: &'static dyn Stored) -> Tensor {
