@@ -5,7 +5,7 @@ use tessera_engine_comm::Transport;
 use tessera_graph::{DType, DimName, Graph, MoeShard, Parts, Whole, shard_mode};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{
-    Cluster, Compute, Device, Pins, Recipe, Settings, Site, Wires, ZoneKind, lower,
+    Cluster, Compute, Device, Pins, Recipe, Settings, Site, Tag, Wires, ZoneKind, lower,
 };
 use tessera_run::{Rank, Run, Sum, sum_wire};
 
@@ -51,9 +51,19 @@ impl Place {
         self
     }
 
-    /// Settles the wire dtype once the sums' transport is known.
-    pub fn settle(&mut self, grid: Option<&dyn Sum>) {
-        self.wire = Some(sum_wire(self.wire, grid));
+    /// Sets each cluster link's physical latency, rate and tag.
+    pub fn with_link(mut self, latency: f64, rate: f64, tag: Tag) -> Self {
+        self.cluster.relink(latency, rate, tag);
+        self
+    }
+
+    /// Settles the wire dtype from transport and activation form.
+    pub fn settle(&mut self, grid: Option<&dyn Sum>, pins: &Pins) {
+        if self.wire.is_none() && grid.is_none() && pins.activations.name() == "bf16" {
+            self.wire = Some(DType::Bf16);
+        } else {
+            self.wire = Some(sum_wire(self.wire, grid));
+        }
     }
 
     /// Pins `g`'s sums: model pins, then `wires`, then setup.

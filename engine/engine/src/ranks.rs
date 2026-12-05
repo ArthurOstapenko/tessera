@@ -69,7 +69,7 @@ impl Engine {
     ) -> Result<Self, Error> {
         place.rank = sums.rank();
         let grid = place.grid.take();
-        place.settle(grid.as_deref());
+        place.settle(grid.as_deref(), &recipe.pins);
         let run = |plan| open_rank(plan, settings, sums, grid);
         let mut engine = Self::placed(graph, context, recipe, settings, Some(&place), run)?;
         engine.control = Some(control);

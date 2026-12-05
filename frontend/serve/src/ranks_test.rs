@@ -99,6 +99,25 @@ fn ranks_match() {
     let mut bad = Ranks::default();
     assert!(bad.flag("--peers", "nowhere").is_none());
     assert!(bad.flag("--rank", "1").is_some() && bad.follows());
+    assert!(bad.flag("--sums", "auto").is_some());
+    // Place::settle matches narrow activations and keeps explicit wire pins.
+    let mut bf16_place = tessera_engine::Place::mesh(2, Vec::new(), false).with_link(
+        2e-6,
+        2.5e10,
+        tessera_engine::Tag::Measured,
+    );
+    assert_eq!(
+        bf16_place.cluster.links[0].tag,
+        tessera_engine::Tag::Measured
+    );
+    assert_eq!(bf16_place.cluster.links[0].rate, 2.5e10);
+    let bf16_pins = tessera_engine::Pins::default().activations(tessera_engine::form::BF16_FORM);
+    bf16_place.settle(None, &bf16_pins);
+    assert_eq!(bf16_place.wire, Some(tessera_engine::DType::Bf16));
+    let mut pinned = tessera_engine::Place::mesh(2, Vec::new(), false)
+        .with_wire(Some(tessera_engine::DType::F32));
+    pinned.settle(None, &bf16_pins);
+    assert_eq!(pinned.wire, Some(tessera_engine::DType::F32));
 }
 
 #[test]

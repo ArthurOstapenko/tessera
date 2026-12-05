@@ -330,10 +330,18 @@ where
         )?;
         ctx.finish()?;
 
-        let handle = ctx.ipc_export(area.device_ptr())?;
-        let raw_handles = boot.exchange(&handle.0)?;
+        let exported = ctx.ipc_export(area.device_ptr());
+        let mine: &[u8] = match &exported {
+            Ok(h) => &h.0,
+            Err(_) => &[],
+        };
+        let raw_handles = boot.exchange(mine)?;
+        exported?;
         if raw_handles.len() != ranks as usize {
             return Err(Error::Comm(CommError::Fit("handle count mismatch".into())));
+        }
+        if let Some(p) = raw_handles.iter().position(|raw| raw.len() != 64) {
+            return Err(Error::Comm(CommError::Fit(format!("rank {p} handle size"))));
         }
         let mut table = [0u64; MAX_RANKS];
         table[rank as usize] = area.device_ptr();
@@ -341,17 +349,30 @@ where
             ctx: ctx.clone(),
             opened: Vec::with_capacity(ranks as usize - 1),
         };
+        let mut open_err: Option<Error> = None;
         for (p, raw) in raw_handles.iter().enumerate() {
             if p == rank as usize {
                 continue;
             }
-            let bytes: [u8; 64] = raw
-                .as_slice()
-                .try_into()
-                .map_err(|_| Error::Comm(CommError::Fit(format!("rank {p} handle size"))))?;
-            let ptr = ctx.ipc_open(IpcHandle(bytes))?;
-            peers.opened.push(ptr);
-            table[p] = ptr;
+            let bytes: [u8; 64] = raw.as_slice().try_into().expect("64-byte handle");
+            match ctx.ipc_open(IpcHandle(bytes)) {
+                Ok(ptr) => {
+                    peers.opened.push(ptr);
+                    table[p] = ptr;
+                }
+                Err(e) => {
+                    open_err = Some(e.into());
+                    break;
+                }
+            }
+        }
+        // Every rank reports open status so auto fallback stays synced.
+        let verdicts = boot.exchange(&[u8::from(open_err.is_none())])?;
+        if let Some(err) = open_err {
+            return Err(err);
+        }
+        if verdicts.iter().any(|v| v.first().copied() != Some(1)) {
+            return Err(Error::Comm(CommError::Fit("peer IPC open failed".into())));
         }
         let areas = DeviceBuffer::alloc(ctx, size_of_val(&table))?;
         areas.write_bytes(bytes_of(&table))?;
@@ -365,8 +386,6 @@ where
         seq.zero()?;
         ctx.upload(seq.device_ptr(), &BASE.to_ne_bytes())?;
         let timeout_ticks = (TIMEOUT.as_secs_f64() * ctx.ticks()) as u64;
-        // Wait until every peer opened all handles.
-        boot.exchange(&[])?;
 
         Ok(P2p {
             ctx: ctx.clone(),
@@ -614,6 +633,10 @@ where
         }
         self.launch_sum(from, to, n, wire)
             .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+    }
+
+    fn wire(&self) -> DType {
+        DType::Bf16
     }
 
     fn carries(&self, wire: DType) -> bool {

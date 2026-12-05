@@ -430,7 +430,7 @@ impl Drafter {
         grid: Option<Box<dyn Sum>>,
     ) -> Result<Self, Error> {
         place.rank = sums.rank();
-        place.settle(grid.as_deref());
+        place.settle(grid.as_deref(), &recipe.pins);
         let run = |plan| open_rank(plan, settings, sums, grid);
         Self::placed(
             graph,

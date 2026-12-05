@@ -66,8 +66,10 @@ fn draft_place(
     settings: &Settings,
     ranks: usize,
     grid: Option<Box<dyn tessera_engine::sums::Sum>>,
+    link: tessera_frontend_comm::LinkInfo,
 ) -> Place {
     Place::mesh(ranks, o.ranks.parts().to_vec(), settings.gpu().is_some())
+        .with_link(link.latency, link.rate, link.tag)
         .with_grid(grid)
         .with_moe(o.ranks.moe())
         .with_wire(o.ranks.sum_wire())
@@ -113,8 +115,8 @@ pub(super) fn open_mtp(
     phase(&o.progress, "mtp", |progress| {
         let mut drafter = phase(progress, "compile", |_| {
             match links {
-                Some((sums, grid)) => {
-                    let place = draft_place(o, settings, sums.ranks() as usize, grid);
+                Some((sums, grid, link)) => {
+                    let place = draft_place(o, settings, sums.ranks() as usize, grid, link);
                     MtpDrafter::open_ranked(
                         pair.graph.clone(),
                         o.max_model_len,
@@ -160,8 +162,8 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         let mut d = phase(progress, "compile", |_| {
             let (g, len, mask) = (pair.graph.clone(), o.max_model_len, pair.mask_token);
             match draft_links {
-                Some((sums, grid)) => {
-                    let place = draft_place(o, &settings, sums.ranks() as usize, grid);
+                Some((sums, grid, link)) => {
+                    let place = draft_place(o, &settings, sums.ranks() as usize, grid, link);
                     DflyDrafter::open_ranked(g, len, mask, (&recipe, &settings), place, sums)
                 }
                 None => DflyDrafter::open(g, len, mask, &recipe, &settings),
@@ -431,7 +433,7 @@ super::entry!(Entry {
 
 /// Shares `links`'s sums and grid across target and both drafters.
 fn split_dual(links: Option<Links>) -> (Option<Links>, Option<DraftLinks>, Option<DraftLinks>) {
-    let Some(([sums, control], grids)) = links else {
+    let Some(([sums, control], grids, link)) = links else {
         return (None, None, None);
     };
     let [target_sums, dflash_sums, mtp_sums] = Drafter::share_transports(sums);
@@ -443,9 +445,9 @@ fn split_dual(links: Option<Links>) -> (Option<Links>, Option<DraftLinks>, Optio
         other => (other, None, None),
     };
     (
-        Some(([target_sums, control], target_grids)),
-        Some((dflash_sums, dflash_grid)),
-        Some((mtp_sums, mtp_grid)),
+        Some(([target_sums, control], target_grids, link)),
+        Some((dflash_sums, dflash_grid, link)),
+        Some((mtp_sums, mtp_grid, link)),
     )
 }
 

@@ -94,6 +94,11 @@ impl Cluster {
 
     /// `ranks` zones of `kind`, each linked to every other.
     pub fn mesh(ranks: usize, kind: ZoneKind) -> Self {
+        Self::mesh_with(ranks, kind, 1e-4, 1e9, Tag::Assumed)
+    }
+
+    /// `ranks` zones of `kind`, linked at `(latency, rate)`.
+    pub fn mesh_with(ranks: usize, kind: ZoneKind, latency: f64, rate: f64, tag: Tag) -> Self {
         let mut cluster = Self::one("rank0");
         cluster.zones[0].kind = kind;
         for r in 1..ranks {
@@ -108,13 +113,22 @@ impl Cluster {
                 cluster.links.push(Link {
                     from,
                     to,
-                    latency: 1e-4,
-                    rate: 1e9,
-                    tag: Tag::Assumed,
+                    latency,
+                    rate,
+                    tag,
                 });
             }
         }
         cluster
+    }
+
+    /// Replaces every link's speed and source tag.
+    pub fn relink(&mut self, latency: f64, rate: f64, tag: Tag) {
+        for link in &mut self.links {
+            link.latency = latency;
+            link.rate = rate;
+            link.tag = tag;
+        }
     }
 
     /// Adds a zone. Returns its index.

@@ -29,6 +29,48 @@ pub fn ports(specs: &str) -> Result<Vec<Port>, Error> {
     specs.split(',').map(port).collect()
 }
 
+/// Unidirectional aggregate bytes/s of `fabric` from sysfs.
+pub(crate) fn fabric_rate(fabric: &Fabric) -> Option<f64> {
+    fabric_rate_in(Path::new(SYSFS), fabric)
+}
+
+/// Unidirectional aggregate bytes/s of `fabric` under `root`.
+pub(crate) fn fabric_rate_in(root: &Path, fabric: &Fabric) -> Option<f64> {
+    let sum = |ports: &[Port]| -> Option<f64> {
+        if ports.is_empty() {
+            return None;
+        }
+        let mut total = 0.0;
+        for p in ports {
+            let path = root.join(&p.device).join("ports/1/rate");
+            let text = fs::read_to_string(path).ok()?;
+            total += parse_rate(&text)?;
+        }
+        Some(total)
+    };
+    match fabric {
+        Fabric::Mesh(ports) => sum(ports),
+        Fabric::Ring { prev, next } => Some(sum(prev)?.min(sum(next)?)),
+    }
+}
+
+/// Parses an infiniband `ports/1/rate` value into bytes/s.
+pub(crate) fn parse_rate(text: &str) -> Option<f64> {
+    let mut words = text.split_whitespace();
+    let value: f64 = words.next()?.parse().ok()?;
+    let unit = words.next()?;
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    let scale = match unit {
+        "Tb/sec" | "Tb/s" => 1e12 / 8.0,
+        "Gb/sec" | "Gb/s" => 1e9 / 8.0,
+        "Mb/sec" | "Mb/s" => 1e6 / 8.0,
+        _ => return None,
+    };
+    Some(value * scale)
+}
+
 /// Each port as `device:gid address`, for the log.
 pub fn describe(fabric: &Fabric) -> String {
     let mut out = Vec::new();

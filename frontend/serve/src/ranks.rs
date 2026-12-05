@@ -8,17 +8,17 @@ use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::sums::Sum;
 use tessera_engine::{Engine, Graph, Grid, Knobs, MoeShard, Place, Recipe, Settings};
 use tessera_frontend_comm::{
-    Sums, arx_sums, grid, join, meet, p2p, ports, resident, sockets, sockets_within, sum_wire_flag,
-    sums_flag,
+    LinkInfo, Sums, arx_sums, choose_sums, exchange_caps, grid, join, meet, p2p, ports, resident,
+    resolve_link, sockets, sockets_within, sum_wire_flag, sums_flag,
 };
 
 /// The flags for `Ranks::flag`.
 pub const FLAGS: &str = "[--rank <n> --peers <ip:port>,... [--parts <a>,<b>,...] \
-[--verbs <dev>[:<gid>],... | --ring <prev>,.../<next>,...] [--sums host|grid|arx|p2p|whole] \
+[--verbs <dev>[:<gid>],... | --ring <prev>,.../<next>,...] [--sums auto|host|grid|arx|p2p|whole] \
 [--sum-wire f32|bf16|f16|fp8] [--moe ep|tp|tp<n>]]";
 
-/// Sums and control transports, and any grid.
-pub(crate) type Links = ([Box<dyn Transport>; 2], Grids);
+/// Sums and control transports, any grid, and resolved link speed.
+pub(crate) type Links = ([Box<dyn Transport>; 2], Grids, LinkInfo);
 
 /// How long a reload waits for peers that still load.
 const REJOIN: Duration = Duration::from_secs(3600);
@@ -173,7 +173,7 @@ impl Ranks {
                     ranks,
                 }) as Box<dyn Transport>
             };
-            return Ok(Some(([dry(), dry()], Grids::None)));
+            return Ok(Some(([dry(), dry()], Grids::None, LinkInfo::default())));
         }
         let joining = progress.step("join ranks", Unit::Items, None);
         let links = self.join_peers(settings, knobs, wait)?;
@@ -207,27 +207,81 @@ impl Ranks {
         knobs: &Knobs,
         wait: Option<Duration>,
     ) -> Result<Links, String> {
+        if (self.whole || matches!(self.sums, Sums::Grid | Sums::Arx)) && self.fabric.is_none() {
+            return Err("--sums grid, arx or whole needs --verbs or --ring".into());
+        }
         let mut met = self.met(wait)?;
-        let grids = match (self.whole, self.sums, &self.fabric) {
-            (true, _, None) | (false, Sums::Grid | Sums::Arx, None) => {
+        let loopback = self.peers.iter().all(|a| a.ip().is_loopback());
+        let caps = exchange_caps(&mut *met, settings, self.fabric.as_ref(), loopback)
+            .map_err(|e| e.to_string())?;
+        if self.whole {
+            let fabric = self.fabric.as_ref().expect("fabric checked");
+            let steps = resident(&mut *met, fabric, settings)
+                .map(Grids::Steps)
+                .map_err(|e| e.to_string())?;
+            let link = resolve_link(&mut *met, Sums::Grid, &caps, Some(fabric))
+                .map_err(|e| e.to_string())?;
+            let both = join(met, None).map_err(|e| e.to_string())?;
+            return Ok((both, steps, link));
+        }
+        let auto = self.sums == Sums::Auto;
+        let mut chosen = choose_sums(self.sums, &caps);
+        let grids = match (chosen, &self.fabric) {
+            (Sums::P2p, _) => match p2p(&mut *met, settings, knobs) {
+                Ok(s) => Grids::Sums(s),
+                Err(e) if auto => {
+                    if self.rank == 0 {
+                        eprintln!("rank 0: p2p unavailable ({e}), falling back to host");
+                    }
+                    chosen = Sums::Host;
+                    Grids::None
+                }
+                Err(e) => return Err(e.to_string()),
+            },
+            (Sums::Grid, Some(fabric)) => grid(&mut *met, fabric, settings, knobs)
+                .map(Grids::Sums)
+                .map_err(|e| e.to_string())?,
+            (Sums::Arx, Some(fabric)) => arx_sums(&mut *met, fabric, settings, knobs)
+                .map(Grids::Sums)
+                .map_err(|e| e.to_string())?,
+            (Sums::Grid | Sums::Arx, None) => {
                 return Err("--sums grid, arx or whole needs --verbs or --ring".into());
             }
-            (true, _, Some(fabric)) => resident(&mut *met, fabric, settings).map(Grids::Steps),
-            (false, Sums::P2p, _) => p2p(&mut *met, settings, knobs).map(Grids::Sums),
-            (false, Sums::Grid, Some(fabric)) => {
-                grid(&mut *met, fabric, settings, knobs).map(Grids::Sums)
-            }
-            (false, Sums::Arx, Some(fabric)) => {
-                arx_sums(&mut *met, fabric, settings, knobs).map(Grids::Sums)
-            }
-            (false, Sums::Host, _) => {
-                let links = join(met, self.fabric.as_ref());
-                return links.map(|l| (l, Grids::None)).map_err(|e| e.to_string());
-            }
+            (Sums::Host | Sums::Auto, _) => Grids::None,
         };
-        let grids = grids.map_err(|e| e.to_string())?;
-        let both = join(met, None).map_err(|e| e.to_string())?;
-        Ok((both, grids))
+        let link = resolve_link(&mut *met, chosen, &caps, self.fabric.as_ref())
+            .map_err(|e| e.to_string())?;
+        if self.rank == 0 {
+            self.log_comms(auto, chosen, &grids, link);
+        }
+        let fabric = matches!(grids, Grids::None)
+            .then_some(self.fabric.as_ref())
+            .flatten();
+        let both = join(met, fabric).map_err(|e| e.to_string())?;
+        Ok((both, grids, link))
+    }
+
+    fn log_comms(&self, auto: bool, chosen: Sums, grids: &Grids, link: LinkInfo) {
+        let wire = self
+            .sum_wire
+            .or_else(|| match grids {
+                Grids::Sums(s) => Some(s.wire()),
+                _ => None,
+            })
+            .map_or("auto", wire_name);
+        if auto {
+            eprintln!(
+                "rank 0: sums auto -> {} (wire {wire}, link {})",
+                chosen.name(),
+                link.describe()
+            );
+        } else {
+            eprintln!(
+                "rank 0: sums {} (wire {wire}, link {})",
+                chosen.name(),
+                link.describe()
+            );
+        }
     }
 
     /// The engine, over `links` if the rank joined peers.
@@ -240,9 +294,13 @@ impl Ranks {
     ) -> Result<Engine, String> {
         let opened = match links {
             None => Engine::open(graph, context, recipe, settings),
-            Some(([sums, control], grids)) => {
+            Some(([sums, control], grids, link)) => {
                 let gpu = settings.gpu().is_some();
-                let place = Place::mesh(self.peers.len(), self.parts.clone(), gpu);
+                let place = Place::mesh(self.peers.len(), self.parts.clone(), gpu).with_link(
+                    link.latency,
+                    link.rate,
+                    link.tag,
+                );
                 if let MoeShard::Grid(tp) = self.moe
                     && tp > 1
                     && tp as usize != place.parts.ranks()
@@ -270,6 +328,16 @@ impl Ranks {
             }
         };
         opened.map_err(|e| e.to_string())
+    }
+}
+
+fn wire_name(wire: DType) -> &'static str {
+    match wire {
+        DType::F32 => "f32",
+        DType::Bf16 => "bf16",
+        DType::F16 => "f16",
+        DType::Fp8 => "fp8",
+        _ => "other",
     }
 }
 

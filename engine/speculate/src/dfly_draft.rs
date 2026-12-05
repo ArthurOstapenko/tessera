@@ -45,7 +45,7 @@ impl DflyDrafter {
     ) -> Result<Self, Error> {
         place.rank = sums.rank();
         let grid = place.grid.take();
-        place.settle(grid.as_deref());
+        place.settle(grid.as_deref(), &opts.0.pins);
         Self::build(graph, context, mask_token, opts, Some(&place), |p| {
             open_rank(p, opts.1, sums, grid)
         })

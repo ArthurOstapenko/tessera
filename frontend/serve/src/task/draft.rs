@@ -243,12 +243,16 @@ pub(super) fn serving(
     Ok(Served::new(load, generate, engine, at, batched))
 }
 
-/// Transport and optional sum grid handed to a ranked drafter.
-pub(super) type DraftLinks = (Box<dyn Transport>, Option<Box<dyn Sum>>);
+/// Transport, optional sum grid, and link speed for a drafter.
+pub(super) type DraftLinks = (
+    Box<dyn Transport>,
+    Option<Box<dyn Sum>>,
+    tessera_frontend_comm::LinkInfo,
+);
 
 /// Shares `links`'s sums and grid across target and drafter.
 pub(super) fn split_links(links: Option<Links>) -> (Option<Links>, Option<DraftLinks>) {
-    let Some(([sums, control], grids)) = links else {
+    let Some(([sums, control], grids, link)) = links else {
         return (None, None);
     };
     let [target_sums, draft_sums] = Drafter::share_transport(sums);
@@ -260,8 +264,8 @@ pub(super) fn split_links(links: Option<Links>) -> (Option<Links>, Option<DraftL
         other => (other, None),
     };
     (
-        Some(([target_sums, control], target_grids)),
-        Some((draft_sums, draft_grid)),
+        Some(([target_sums, control], target_grids, link)),
+        Some((draft_sums, draft_grid, link)),
     )
 }
 
@@ -296,9 +300,10 @@ pub(super) fn open_drafter(
     phase(&o.progress, "dflash", |progress| {
         let mut drafter = phase(progress, "compile", |_| {
             match links {
-                Some((sums, grid)) => {
+                Some((sums, grid, link)) => {
                     let gpu = settings.gpu().is_some();
                     let place = Place::mesh(sums.ranks() as usize, o.ranks.parts().to_vec(), gpu)
+                        .with_link(link.latency, link.rate, link.tag)
                         .with_wire(o.ranks.sum_wire());
                     Drafter::open_ranked(
                         pair.graph.clone(),
