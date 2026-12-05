@@ -5,8 +5,9 @@ use crate::api::Image;
 use std::path::Path;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::vae::decoder;
+use tessera_engine::form::BF16_FORM;
 use tessera_engine::vae::{TAPS, TOKEN};
-use tessera_engine::{Model, Recipe, Settings, Tensor};
+use tessera_engine::{Compute, Model, PathSeg, Pins, Recipe, Settings, Tensor, Weight};
 
 pub struct Pictures {
     model: Model,
@@ -140,8 +141,24 @@ impl Pictures {
         [side, seqs]: [usize; 2],
         config: &Overrides,
     ) -> Result<Self, Error> {
-        let d = decoder(dir, [side as u64, seqs as u64], config)?;
-        let mut model = Model::open(d.graph, &Recipe::default(), settings)?;
+        let mut d = decoder(dir, [side as u64, seqs as u64], config)?;
+        let mut pins = Pins::default().activations(BF16_FORM);
+        for (meta, weight) in d.graph.weights.iter().zip(&mut d.weights) {
+            if meta.ty.shape.0.len() >= 2
+                && let Weight::Floats(tensor) = weight
+            {
+                let name = PathSeg::dotted(&meta.path);
+                let packed = BF16_FORM.pack(tensor.floats()?);
+                *weight = Weight::Packed(BF16_FORM, packed);
+                pins = pins.pin(&name, BF16_FORM);
+            }
+        }
+        let recipe = Recipe {
+            pins,
+            compute: Compute::Bf16,
+            ..Recipe::default()
+        };
+        let mut model = Model::open(d.graph, &recipe, settings)?;
         model.load(&d.weights)?;
         let neighbours = d
             .sides

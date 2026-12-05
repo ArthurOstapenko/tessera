@@ -50,14 +50,19 @@ pub const SCHEDULES: [Schedule; 7] = [
 
 /// Schedules from bf16 parts. SIMD groups own multiples of 16.
 pub const PARTS: [Schedule; 2] = [
-    Schedule::new((64, 64, 32), (2, 4), "parts_64x64", ""),
-    Schedule::new((128, 128, 32), (2, 4), "parts_128x128", ""),
+    Schedule::new((64, 64, 32), (2, 4), "parts_64x64", "near_parts_64x64"),
+    Schedule::new(
+        (128, 128, 32),
+        (2, 4),
+        "parts_128x128",
+        "near_parts_128x128",
+    ),
 ];
 
 /// One-pass bf16 schedules. SIMD groups own multiples of 16.
 pub const BF16: [Schedule; 2] = [
-    Schedule::new((64, 64, 32), (2, 4), "bf16_64x64", ""),
-    Schedule::new((128, 128, 32), (2, 4), "bf16_128x128", ""),
+    Schedule::new((64, 64, 32), (2, 4), "bf16_64x64", "near_bf16_64x64"),
+    Schedule::new((128, 128, 32), (2, 4), "bf16_128x128", "near_bf16_128x128"),
 ];
 
 /// Slabs of `x` in bf16. Three hold an f32 exactly.
@@ -279,6 +284,78 @@ fn fetch_rows(
     }
 }
 
+/// This thread's words of a block of bf16 neighbours.
+#[kernel]
+fn fetch_near_bf16(
+    regs: &mut [u32; WORDS],
+    #[form(form)] src: Buf<Dyn>,
+    r0: u32,
+    k0: u32,
+    limit: u32,
+    ids: Buf<U32>,
+    pixels: u32,
+    cin: u32,
+    #[build] count: u32,
+    #[build] bk: u32,
+    #[build] threads: u32,
+    #[build] form: &'static dyn Stored,
+) {
+    let tap = k0 / cin;
+    let c0 = k0 % cin;
+    for j in 0..count {
+        let i = lid() + j * threads;
+        let r = i / (bk / 2);
+        let c = (i % (bk / 2)) * 2;
+        let row = r0 + r;
+        let p = row % pixels;
+        regs[j as usize] = 0u32;
+        if row < limit {
+            let id = ids[(p * TAPS + tap) as u64];
+            if id < pixels {
+                regs[j as usize] = src.word(((row - p + id) * cin + c0 + c) * 2);
+            }
+        }
+    }
+}
+
+/// This thread's floats of a block of neighbours.
+#[kernel]
+fn fetch_near_rows(
+    regs: &mut [f32; FLOATS],
+    #[form(form)] src: Buf<Dyn>,
+    r0: u32,
+    k0: u32,
+    limit: u32,
+    ids: Buf<U32>,
+    pixels: u32,
+    cin: u32,
+    #[build] count: u32,
+    #[build] bk: u32,
+    #[build] threads: u32,
+    #[build] form: &'static dyn Stored,
+) {
+    let tap = k0 / cin;
+    let c0 = k0 % cin;
+    for j in 0..count / 4 {
+        let i = lid() + j * threads;
+        let r = i / (bk / WIDE);
+        let c = (i % (bk / WIDE)) * WIDE;
+        let row = r0 + r;
+        let p = row % pixels;
+        let mut v = F32x4::new(0.0, 0.0, 0.0, 0.0);
+        if row < limit {
+            let id = ids[(p * TAPS + tap) as u64];
+            if id < pixels {
+                v = src.load4((row - p + id) as u64 * cin as u64 + (c0 + c) as u64);
+            }
+        }
+        regs[(4 * j) as usize] = v.x;
+        regs[(4 * j + 1) as usize] = v.y;
+        regs[(4 * j + 2) as usize] = v.z;
+        regs[(4 * j + 3) as usize] = v.w;
+    }
+}
+
 /// Stores `fetch_rows` floats as `parts` bf16 slabs.
 #[kernel]
 fn stash_parts(
@@ -417,69 +494,104 @@ tiled_kernel!(
     [acc.block(&a_s, wm0 * (bk + PAD), &b_s, wn0 * (bk + PAD), bk + PAD, bk);]
 );
 
-tiled_kernel!(
+/// A bf16-unit tiled kernel, plain or gathering neighbours.
+macro_rules! tiled_parts_kernel {
+    (
+        $(#[$doc:meta])* $name:ident,
+        $k:ident,
+        [$($bufs:tt)*],
+        [$($scalars:tt)*],
+        $fetch_x_bf16:ident,
+        $fetch_x_rows:ident,
+        [$($x_extra:ident),*]
+    ) => {
+        tiled_kernel!(
+            $(#[$doc])* $name,
+            [x, a_s, row0, k0, m, $k],
+            [bm, bk, threads, _wide],
+            [w, b_s, col0, n, bn, wm0, wn0, acc, x_form, form, out_form],
+            [$($bufs)*],
+            [$($scalars)*],
+            [#[build] parts: u32, #[build] direct_x: bool, #[build] direct_w: bool,],
+            [
+                let mut a_s = shared::<u32>(parts * bm * (bk / 2 + PAD));
+                let mut b_s = shared::<u32>(bn * (bk / 2 + PAD));
+                // The next block's loads fly while this one multiplies.
+                let mut xr = [0.0f32; FLOATS];
+                let mut xw = [0u32; WORDS];
+                let mut wr = [0.0f32; FLOATS];
+                let mut ww = [0u32; WORDS];
+                if direct_x {
+                    $fetch_x_bf16(&mut xw, x, row0, 0, m, $($x_extra,)* bm * bk / 2 / threads, bk, threads, x_form);
+                } else {
+                    $fetch_x_rows(&mut xr, x, row0, 0, m, $($x_extra,)* bm * bk / threads, bk, threads, x_form);
+                }
+                if direct_w {
+                    fetch_bf16(&mut ww, w, col0, 0, n, $k, bn * bk / 2 / threads, bk, threads, form);
+                } else {
+                    fetch_rows(&mut wr, w, col0, 0, n, $k, bn * bk / threads, bk, threads, form);
+                }
+            ],
+            [
+                if direct_x {
+                    stash_bf16(&mut a_s, &mut xw, bm * bk / 2 / threads, bk, threads);
+                } else {
+                    stash_parts(&mut a_s, &mut xr, bm * bk / threads, bm, bk, threads, parts);
+                }
+                if direct_w {
+                    stash_bf16(&mut b_s, &mut ww, bn * bk / 2 / threads, bk, threads);
+                } else {
+                    stash_parts(&mut b_s, &mut wr, bn * bk / threads, bn, bk, threads, 1);
+                }
+            ],
+            [
+                if k0 + bk < $k {
+                    if direct_x {
+                        $fetch_x_bf16(&mut xw, x, row0, k0 + bk, m, $($x_extra,)* bm * bk / 2 / threads, bk, threads, x_form);
+                    } else {
+                        $fetch_x_rows(&mut xr, x, row0, k0 + bk, m, $($x_extra,)* bm * bk / threads, bk, threads, x_form);
+                    }
+                    if direct_w {
+                        fetch_bf16(&mut ww, w, col0, k0 + bk, n, $k, bn * bk / 2 / threads, bk, threads, form);
+                    } else {
+                        fetch_rows(&mut wr, w, col0, k0 + bk, n, $k, bn * bk / threads, bk, threads, form);
+                    }
+                }
+                acc.parts(
+                    &a_s,
+                    wm0 * (bk / 2 + PAD),
+                    bm * (bk / 2 + PAD),
+                    parts,
+                    &b_s,
+                    wn0 * (bk / 2 + PAD),
+                    bk / 2 + PAD,
+                    bk
+                );
+            ]
+        );
+    };
+}
+
+tiled_parts_kernel!(
     /// `tiled` on bf16 matrix units, in one or three passes.
     tiled_parts,
-    [x, a_s, row0, k0, m, k],
-    [bm, bk, threads, _wide],
-    [w, b_s, col0, n, bn, wm0, wn0, acc, x_form, form, out_form],
+    k,
     [],
     [],
-    [#[build] parts: u32, #[build] direct_x: bool, #[build] direct_w: bool,],
-    [
-        let mut a_s = shared::<u32>(parts * bm * (bk / 2 + PAD));
-        let mut b_s = shared::<u32>(bn * (bk / 2 + PAD));
-        // The next block's loads fly while this one multiplies.
-        let mut xr = [0.0f32; FLOATS];
-        let mut xw = [0u32; WORDS];
-        let mut wr = [0.0f32; FLOATS];
-        let mut ww = [0u32; WORDS];
-        if direct_x {
-            fetch_bf16(&mut xw, x, row0, 0, m, k, bm * bk / 2 / threads, bk, threads, x_form);
-        } else {
-            fetch_rows(&mut xr, x, row0, 0, m, k, bm * bk / threads, bk, threads, x_form);
-        }
-        if direct_w {
-            fetch_bf16(&mut ww, w, col0, 0, n, k, bn * bk / 2 / threads, bk, threads, form);
-        } else {
-            fetch_rows(&mut wr, w, col0, 0, n, k, bn * bk / threads, bk, threads, form);
-        }
-    ],
-    [
-        if direct_x {
-            stash_bf16(&mut a_s, &mut xw, bm * bk / 2 / threads, bk, threads);
-        } else {
-            stash_parts(&mut a_s, &mut xr, bm * bk / threads, bm, bk, threads, parts);
-        }
-        if direct_w {
-            stash_bf16(&mut b_s, &mut ww, bn * bk / 2 / threads, bk, threads);
-        } else {
-            stash_parts(&mut b_s, &mut wr, bn * bk / threads, bn, bk, threads, 1);
-        }
-    ],
-    [
-        if k0 + bk < k {
-            if direct_x {
-                fetch_bf16(&mut xw, x, row0, k0 + bk, m, k, bm * bk / 2 / threads, bk, threads, x_form);
-            } else {
-                fetch_rows(&mut xr, x, row0, k0 + bk, m, k, bm * bk / threads, bk, threads, x_form);
-            }
-            if direct_w {
-                fetch_bf16(&mut ww, w, col0, k0 + bk, n, k, bn * bk / 2 / threads, bk, threads, form);
-            } else {
-                fetch_rows(&mut wr, w, col0, k0 + bk, n, k, bn * bk / threads, bk, threads, form);
-            }
-        }
-        acc.parts(
-        &a_s,
-        wm0 * (bk / 2 + PAD),
-        bm * (bk / 2 + PAD),
-        parts,
-        &b_s,
-        wn0 * (bk / 2 + PAD),
-        bk / 2 + PAD,
-        bk
-    );]
+    fetch_bf16,
+    fetch_rows,
+    [k]
+);
+
+tiled_parts_kernel!(
+    /// `tiled_near` on bf16 matrix units, in one or three passes.
+    tiled_near_parts,
+    k,
+    [ids: Buf<U32>,],
+    [pixels: u32, cin: u32,],
+    fetch_near_bf16,
+    fetch_near_rows,
+    [ids, pixels, cin]
 );
 
 /// `x[m, k]` times `w[n, k]` transposed, by tiles.
@@ -542,19 +654,16 @@ impl Tiled {
     /// Variant key shared by IR and loop-trip caches.
     fn variant(&self) -> Variant {
         let Product {
-            m,
-            n,
-            k,
-            x_form,
-            form,
-            ..
+            n, k, x_form, form, ..
         } = self.product;
         let wide = k.is_multiple_of(WIDE as usize);
         let near = self.product.near.is_some();
-        let direct_x = self.parts == 1 && bf16_fits(x_form, m * k);
+        let direct_x = self.parts == 1 && bf16_fits(x_form, x_elems(&self.product));
         let direct_w = bf16_fits(form, n * k);
         let kind = match (near, self.parts) {
-            (true, _) => "tiled_near",
+            (true, 0) => "tiled_near",
+            (true, 1) => "tiled_near_bf16",
+            (true, _) => "tiled_near_parts",
             (false, 0) => "tiled",
             (false, 1) => "tiled_bf16",
             _ => "tiled_parts",
@@ -573,7 +682,6 @@ impl Tiled {
     /// The kernel with the chain's operands and its stores added.
     fn tree(&self) -> Body {
         let Product {
-            m,
             n,
             k,
             x_form,
@@ -583,7 +691,7 @@ impl Tiled {
         } = self.product;
         let wide = k.is_multiple_of(WIDE as usize);
         let near = self.product.near.is_some();
-        let direct_x = self.parts == 1 && bf16_fits(x_form, m * k);
+        let direct_x = self.parts == 1 && bf16_fits(x_form, x_elems(&self.product));
         let direct_w = bf16_fits(form, n * k);
         let build = || {
             let s = &self.schedule;
@@ -593,9 +701,13 @@ impl Tiled {
             let (simds_n, threads) = (s.simds.1 as u32, s.threads(self.lanes) as u32);
             let (wbits, parts, band) = (weight_bits(form), self.parts, self.band);
             match (near, parts) {
-                (true, _) => tiled_near_ir(
+                (true, 0) => tiled_near_ir(
                     lanes, bm, bn, bk, wm, wn, simds_n, threads, wide, wbits, band, x_form, form,
                     out_form,
+                ),
+                (true, _) => tiled_near_parts_ir(
+                    lanes, bm, bn, bk, wm, wn, simds_n, threads, wide, wbits, band, parts,
+                    direct_x, direct_w, x_form, form, out_form,
                 ),
                 (false, 0) => tiled_ir(
                     lanes, bm, bn, bk, wm, wn, simds_n, threads, wide, wbits, band, x_form, form,
@@ -643,6 +755,14 @@ impl Tiled {
             acc: "acc".into(),
             body,
         }
+    }
+}
+
+/// Elements stored in `x` before neighbour gathering.
+fn x_elems(product: &Product) -> usize {
+    match product.near {
+        Some(near) => product.m * near.cin,
+        None => product.m * product.k,
     }
 }
 
@@ -761,66 +881,47 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         block_m.is_none_or(|m| s.block.0 == m) && block_n.is_none_or(|n| s.block.1 == n)
     };
     // Each schedule is one way, so the cheapest wins.
-    let draft = |product: &Product, reads: &[Read], (choice, schedule): (usize, &Schedule)| {
+    let draft = |product: &Product, reads: &[Read], parts: u32, choice: usize, s: &Schedule| {
         let tiled = Tiled {
             product: product.clone(),
-            schedule: *schedule,
-            parts: 0,
+            schedule: *s,
+            parts,
             band,
             lanes,
         };
         Draft::new(tiled, reads.iter().copied(), product.outputs()).choice(choice)
     };
-    let mut drafts = Vec::with_capacity(SCHEDULES.len() + PARTS.len() + BF16.len());
-    drafts.extend(
-        SCHEDULES
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| matches_block(s))
-            .map(|c| draft(&product, &reads, c)),
-    );
-    let direct_x = bf16_fits(product.x_form, product.m * product.k);
-    let direct_w = bf16_fits(product.form, product.n * product.k);
-    // bf16 weights multiply as stored, against `x` split exactly.
-    if direct_w && product.k.is_multiple_of(WIDE as usize) {
-        for (i, schedule) in PARTS.iter().enumerate() {
-            if !matches_block(schedule) || !schedule.shares(lanes) {
-                continue;
+    let mut drafts = Vec::with_capacity(2 * (SCHEDULES.len() + PARTS.len() + BF16.len()));
+    let push_parts = |drafts: &mut Vec<Draft>, product: &Product, reads: &[Read], base: usize| {
+        let direct_x = bf16_fits(product.x_form, x_elems(product));
+        let direct_w = bf16_fits(product.form, product.n * product.k);
+        let mut emit = |list: &[Schedule], parts: u32, offset: usize| {
+            for (i, s) in list.iter().enumerate() {
+                if matches_block(s) && s.shares(lanes) {
+                    drafts.push(draft(product, reads, parts, offset + i, s));
+                }
             }
-            let tiled = Tiled {
-                product: product.clone(),
-                schedule: *schedule,
-                parts: SLABS,
-                band,
-                lanes,
-            };
-            let choice = 2 * SCHEDULES.len() + i;
-            drafts.push(Draft::new(tiled, reads.iter().copied(), product.outputs()).choice(choice));
+        };
+        // bf16 weights multiply as stored, against `x` split exactly.
+        if direct_w && product.k.is_multiple_of(WIDE as usize) {
+            emit(&PARTS, SLABS, base);
         }
-    }
-    // One-pass bf16 tiles when precision allows or both are bf16.
-    let aligned = if direct_x && direct_w {
-        product.k.is_multiple_of(2)
-    } else {
-        product.k.is_multiple_of(WIDE as usize)
+        // One-pass bf16 tiles when precision allows or both are bf16.
+        let aligned = if direct_x && direct_w {
+            product.k.is_multiple_of(2)
+        } else {
+            product.k.is_multiple_of(WIDE as usize)
+        };
+        if aligned && (tree.compute_at(at) == Compute::Bf16 || (direct_x && direct_w)) {
+            emit(&BF16, 1, base + PARTS.len());
+        }
     };
-    if aligned && (tree.compute_at(at) == Compute::Bf16 || (direct_x && direct_w)) {
-        let base = 2 * SCHEDULES.len() + PARTS.len();
-        for (i, schedule) in BF16.iter().enumerate() {
-            if !matches_block(schedule) || !schedule.shares(lanes) {
-                continue;
-            }
-            let tiled = Tiled {
-                product: product.clone(),
-                schedule: *schedule,
-                parts: 1,
-                band,
-                lanes,
-            };
-            drafts
-                .push(Draft::new(tiled, reads.iter().copied(), product.outputs()).choice(base + i));
+    for (i, s) in SCHEDULES.iter().enumerate() {
+        if matches_block(s) {
+            drafts.push(draft(&product, &reads, 0, i, s));
         }
     }
+    push_parts(&mut drafts, &product, &reads, 2 * SCHEDULES.len());
     // Neighbours gathered while staged: the nine-fold input is never made.
     if let Some((near, reads)) = gathered(tree, &product, &reads) {
         let product = Product {
@@ -828,10 +929,17 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             near: Some(near),
             ..product.clone()
         };
-        let ways = (SCHEDULES.iter().enumerate())
-            .filter(|(_, s)| matches_block(s))
-            .map(|(i, s)| (SCHEDULES.len() + i, s));
-        drafts.extend(ways.map(|c| draft(&product, &reads, c)));
+        for (i, s) in SCHEDULES.iter().enumerate() {
+            if matches_block(s) {
+                drafts.push(draft(&product, &reads, 0, SCHEDULES.len() + i, s));
+            }
+        }
+        push_parts(
+            &mut drafts,
+            &product,
+            &reads,
+            2 * SCHEDULES.len() + PARTS.len() + BF16.len(),
+        );
     }
     (!drafts.is_empty()).then_some(drafts)
 }

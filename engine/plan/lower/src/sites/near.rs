@@ -1,5 +1,4 @@
 use super::Pattern;
-use crate::form::F32_FORM;
 use crate::tree::{T, Term, Tree};
 use tessera_graph::{Op, Select, View};
 
@@ -44,7 +43,8 @@ impl Pattern for Near {
         let [rows, taps] = tree.node(ids).shape[..] else {
             return None;
         };
-        let plain = tree.node(src).form.name() == F32_FORM.name();
+        let form = tree.node(src).form;
+        let plain = form.dtype().is_float() && form.block() == 1;
         (rows == pixels && plain).then_some(Self {
             src,
             ids,

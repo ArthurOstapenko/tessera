@@ -376,6 +376,43 @@ fn near_matches_cpu() {
             runner.device()
         );
     }
+    // One-pass bf16 near path on devices with bf16 tiles.
+    let Some(cuda) = runs()
+        .into_iter()
+        .find(|s| platform(s).bf16_tile().is_some())
+    else {
+        return;
+    };
+    let mut device = Device::guess(&cuda)
+        .favoring("tiled")
+        .pinned(Pins::default().pin("w", BF16_FORM))
+        .with_compute(Compute::Bf16);
+    for s in SCHEDULES.iter().chain(&PARTS) {
+        device = device
+            .without(BF16_FORM.suffixed(s.name))
+            .without(BF16_FORM.suffixed(s.near));
+    }
+    for s in &BF16 {
+        device = device.without(BF16_FORM.suffixed(s.name));
+    }
+    let plan = lower(&g, 0, &[(Rows, 2)], &device).unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.kernel.name().starts_with("near_bf16_"))
+    );
+    let mut runner = open(plan, &cuda).unwrap();
+    runner.load(0, weights[0].view()).unwrap();
+    let packed = BF16_FORM.pack(weights[1].floats().unwrap());
+    runner
+        .load_weight(1, &Weight::Packed(BF16_FORM, packed))
+        .unwrap();
+    let got = runner
+        .run(&x.each_ref().map(Tensor::view))
+        .unwrap()
+        .remove(1);
+    let cos = cosine_f32(got.floats().unwrap(), want.floats().unwrap());
+    assert!(cos > 0.9999, "near bf16 cos {cos}");
 }
 
 #[test]

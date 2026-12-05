@@ -21,6 +21,7 @@ mod bf16_multi;
 mod gdn_ab;
 mod hc;
 mod kv_norm_scatter;
+mod near_bf16;
 mod picked_bf16;
 mod resid_gate;
 mod resid_gate_norm;

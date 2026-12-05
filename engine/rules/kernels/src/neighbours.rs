@@ -77,7 +77,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let (flat, w) = (node.args[0], node.args[1]);
     let near: Near = tree.site(flat)?;
-    let plain = tree.node(w).form.dtype().is_float();
+    let plain = tree.node(w).form.dtype().is_float() && !tree.node(near.src).form.narrow();
     if !(near.taps == TAPS as usize && plain) {
         return None;
     }
