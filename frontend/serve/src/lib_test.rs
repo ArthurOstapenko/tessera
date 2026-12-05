@@ -151,10 +151,16 @@ fn warm_rows_buckets() {
     use crate::task::{warm_prefill_rows, warm_rows};
     assert_eq!(warm_rows(1, None), vec![1]);
     assert_eq!(warm_rows(8, Some(4)), vec![1, 2, 4, 8, 3]);
-    assert_eq!(warm_rows(6, Some(12)), vec![1, 2, 4, 6, 3, 5, 7, 8, 10, 12]);
+    assert_eq!(warm_rows(6, Some(12)), vec![1, 2, 4, 6, 3, 5, 7, 8, 9, 12]);
     assert_eq!(
         warm_rows(8, Some(32)),
-        vec![1, 2, 4, 8, 3, 5, 6, 7, 10, 12, 14, 16, 20, 24, 32]
+        vec![1, 2, 4, 8, 3, 5, 6, 7, 9, 12, 16, 24, 32]
+    );
+    assert_eq!(
+        warm_rows(32, Some(256)),
+        vec![
+            1, 2, 4, 8, 16, 32, 3, 5, 6, 7, 9, 12, 24, 40, 48, 56, 64, 96, 128, 160, 192, 224, 256
+        ]
     );
     assert_eq!(warm_prefill_rows(1), Vec::<usize>::new());
     assert_eq!(warm_prefill_rows(4), vec![4]);

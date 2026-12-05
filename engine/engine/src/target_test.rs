@@ -133,7 +133,7 @@ fn cached_prefill_plans() {
 fn warm_stateful_verify() {
     use tessera_models::qwen4_exp::{self, Moe};
     let mut cfg = qwen4_exp::Config::tiny();
-    (cfg.stack.max_seqs, cfg.stack.max_context) = (6, 64);
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (10, 64);
     cfg.stack.taps = vec![1];
     let g = qwen4_exp::stepper::<Moe>(&cfg);
     let w: Vec<_> = weights(&g, &mut Noise(17))
@@ -143,35 +143,29 @@ fn warm_stateful_verify() {
     let mut e = Engine::open(g, 64, &Recipe::default(), &Settings::default()).unwrap();
     e.load(&w).unwrap();
     e.set_ple(crate::PleStore::open(crate::testing::ple_table().1).unwrap());
-    e.warm(8, false).unwrap();
+    e.warm(9, false).unwrap();
+    e.warm(16, false).unwrap();
     let warmed = e.plans.len();
-    let normal: Vec<Row> = (0..8)
-        .map(|i| Row {
-            slot: i % 6,
-            token: i + 1,
-            position: i / 6,
-        })
-        .collect();
-    let solo: Vec<Row> = (0..8)
-        .map(|i| Row {
-            slot: 0,
-            token: i + 1,
-            position: i,
-        })
-        .collect();
-    let quad: Vec<Row> = (0..4)
-        .flat_map(|s| {
-            (0..2).map(move |i| Row {
-                slot: s,
+    let batch = |segs: u32, n: u32| -> Vec<Row> {
+        (0..n)
+            .map(|i| Row {
+                slot: i % segs,
                 token: i + 1,
-                position: i,
+                position: i / segs,
             })
-        })
-        .collect();
+            .collect()
+    };
+    let normal = batch(10, 16);
     e.step_taps(&normal).unwrap();
-    for rows in [&normal, &solo, &quad] {
-        e.step_verify_local(rows, false).unwrap();
-        e.step_verify_local(rows, true).unwrap();
+    for rows in [
+        normal,
+        batch(1, 9),
+        batch(2, 16),
+        batch(4, 16),
+        batch(8, 16),
+    ] {
+        e.step_verify_local(&rows, false).unwrap();
+        e.step_verify_local(&rows, true).unwrap();
     }
     assert_eq!(e.plans.len(), warmed);
 }

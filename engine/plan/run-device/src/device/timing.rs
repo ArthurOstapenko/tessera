@@ -62,7 +62,7 @@ impl<D: Device> Runner<D> {
         std::mem::forget(self.overrides.take());
         std::mem::forget(std::mem::take(&mut self.marked));
         std::mem::forget(std::mem::take(&mut self.compiled));
-        std::mem::forget(std::mem::replace(&mut self.plans, Lru::new(0)));
+        std::mem::forget(std::mem::take(&mut self.plans));
         std::mem::forget(std::mem::take(&mut self.base.held));
         std::mem::forget(self.ledger.take());
         std::mem::forget(self.stamps.take());

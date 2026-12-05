@@ -344,7 +344,7 @@ impl Engine {
                 false => Wants::role(&self.graph, self.full, Role::Logits),
             };
             self.replan_for(&sample, &picks, logits_wants, false, visit)?;
-            if self.slots > 1 && rows > 1 && rows <= 8 {
+            if self.slots > 1 && rows > 1 && rows <= 9 {
                 let (solo, solo_picks) =
                     crate::probe::sample_at(rows, false, 1, self.context, context);
                 self.replan_for(&solo, &solo_picks, wants, false, visit)?;
@@ -355,18 +355,16 @@ impl Engine {
                 if peek {
                     self.replan_for(&sample, &picks, wants, true, visit)?;
                     self.replan_for(&sample, &picks, logits_wants, true, visit)?;
-                    if self.slots > 1 && rows <= 8 {
-                        let (solo, solo_picks) =
-                            crate::probe::sample_at(rows, false, 1, self.context, context);
-                        self.replan_for(&solo, &solo_picks, wants, true, visit)?;
-                        self.replan_for(&solo, &solo_picks, logits_wants, true, visit)?;
-                    }
                 }
-                if self.slots > 4 && rows >= 4 && rows.is_multiple_of(4) {
-                    let (quad, quad_picks) =
-                        crate::probe::sample_at(rows, false, 4, self.context, context);
-                    self.replan_for(&quad, &quad_picks, wants, peek, visit)?;
-                    self.replan_for(&quad, &quad_picks, logits_wants, peek, visit)?;
+                let mut segs = 1usize;
+                while segs < self.slots {
+                    if rows > segs && rows <= segs.saturating_mul(16) {
+                        let (seg_rows, seg_picks) =
+                            crate::probe::sample_at(rows, false, segs, self.context, context);
+                        self.replan_for(&seg_rows, &seg_picks, wants, peek, visit)?;
+                        self.replan_for(&seg_rows, &seg_picks, logits_wants, peek, visit)?;
+                    }
+                    segs = segs.saturating_mul(2);
                 }
             }
         }

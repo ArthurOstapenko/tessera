@@ -6,7 +6,7 @@ use tessera_rules as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
 use std::time::Instant;
-use tessera_engine_hooks::{Head, context_bucket, resolve_engine, row_bucket, stored_device};
+use tessera_engine_hooks::{Head, context_bucket, resolve_engine, stored_device};
 use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
 use tessera_graph::DimName::{
     Candidates, Context, EditWords, Picks, Rows, Segments, Seqs, VocabWords,
@@ -52,6 +52,7 @@ pub(crate) use tessera_engine_hooks::Hooks;
 pub(crate) use tessera_engine_hooks::TokenLogprob;
 pub use tessera_engine_hooks::{
     Error, Event, Place, Read, Reason, Request, Row, Sink, ThinkLimit, VisualPrompt, VisualSpan,
+    row_bucket,
 };
 pub use tessera_speculate::{
     BatchDFlash, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,

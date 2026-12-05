@@ -1,6 +1,6 @@
 //! Replays a plan on any GPU over the device traits.
 
-use crate::cache::{GraphKey, GraphSet, Lru, MAX_GRAPHS, MAX_PLANS, Prepared, store_graph};
+use crate::cache::{GraphKey, GraphSet, Lru, MAX_GRAPHS, Prepared, store_graph};
 use crate::lanes::LaneSync;
 use crate::marks;
 use crate::paged::{KvMem, Pager};
@@ -78,7 +78,7 @@ pub(crate) struct Runner<D: Device> {
     missed: Vec<Reload>,
     compiled: Kernels<D::Kernel>,
     /// Inactive plans' compiled tables, for fast switching.
-    plans: Lru<u64, Prepared<D::Kernel>>,
+    plans: HashMap<u64, Prepared<D::Kernel>>,
     /// Active plan's bound device addresses, in buffer order.
     ptrs: Vec<u64>,
     /// Recorded step ranges per `(plan, bound)`, bounded by LRU.
@@ -184,7 +184,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             stamps: None,
             missed: Vec::new(),
             compiled: Kernels::default(),
-            plans: Lru::new(MAX_PLANS),
+            plans: HashMap::new(),
             ptrs: Vec::new(),
             graphs: Lru::new(MAX_GRAPHS),
             evicted: Vec::new(),

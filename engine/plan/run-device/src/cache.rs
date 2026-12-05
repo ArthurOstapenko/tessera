@@ -1,4 +1,4 @@
-//! Bounded least-recently-used map for cached plans and graphs.
+//! Cached plans and bounded least-recently-used map for recorded graphs.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
@@ -6,9 +6,6 @@ use std::sync::OnceLock;
 use tessera_gpukit::device::KernelAttrs;
 use tessera_graph::DimName;
 use tessera_lower::{Launch as Call, Plan};
-
-/// Most inactive plans kept ready for instant switching.
-pub(crate) const MAX_PLANS: usize = 128;
 
 /// Most `(plan, bound)` graph sets kept alive at once.
 pub(crate) const MAX_GRAPHS: usize = 256;
@@ -100,14 +97,6 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
             self.touch(key);
         }
         self.entries.get_mut(key)
-    }
-
-    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
-        let value = self.entries.remove(key)?;
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-        }
-        Some(value)
     }
 
     /// Inserts `value`, returning any evicted entry.
