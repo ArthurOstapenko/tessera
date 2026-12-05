@@ -105,14 +105,6 @@ tessera_lower::knob_table! {
 }
 
 impl<'a> DtrTune<'a> {
-    pub fn of(knobs: &'a Knobs, rule: &str) -> Self {
-        if rule == "trellis_turned" {
-            Self(DtrTuneInner::Turned(TurnedTune::of(knobs)))
-        } else {
-            Self(DtrTuneInner::Mma(MmaTune::of(knobs)))
-        }
-    }
-
     pub fn at(knobs: &'a Knobs, target: Target<'a>, rule: &str) -> Self {
         if rule == "trellis_turned" {
             Self(DtrTuneInner::Turned(TurnedTune::at(knobs, target)))
