@@ -4,6 +4,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Barrier, OnceLock};
 use std::time::Duration;
+use tessera_testkit::Scratch;
 
 fn spans_of(count: usize, width: usize) -> Vec<Span> {
     (0..count)
@@ -19,8 +20,7 @@ fn spans_of(count: usize, width: usize) -> Vec<Span> {
 
 #[test]
 fn ple_pool_partial_startup() {
-    let dir = tessera_testkit::scratch(&format!("{}-ple-partial", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new("ple-partial");
     let path = dir.join("spans.bin");
     let raw: Vec<u8> = (0u8..=255).collect();
     std::fs::write(&path, &raw).unwrap();
@@ -46,7 +46,6 @@ fn ple_pool_partial_startup() {
         pool.read_spans(&file, &spans, &mut buf).unwrap();
         assert_eq!(buf, raw);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -68,8 +67,7 @@ fn ple_pool_worker_unwind() {
         res
     }
 
-    let dir = tessera_testkit::scratch(&format!("{}-ple-unwind", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new("ple-unwind");
     let path = dir.join("unwind.bin");
     let raw = vec![0x5Au8; 64];
     std::fs::write(&path, &raw).unwrap();
@@ -86,7 +84,6 @@ fn ple_pool_worker_unwind() {
     assert!(SURVIVOR_DONE.load(Ordering::Acquire));
     assert!(pool.read_spans(&file, &spans, &mut buf).is_err());
     drop(pool);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -120,8 +117,7 @@ fn warm_cache_hits() {
 
 #[test]
 fn ple_read_multi_threshold() {
-    let dir = tessera_testkit::scratch(&format!("{}-ple-multi", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new("ple-multi");
     let path = dir.join("multi.bin");
     let raw: Vec<u8> = (0..300 * 16).map(|i| (i * 37 % 251) as u8).collect();
     std::fs::write(&path, &raw).unwrap();
@@ -141,5 +137,4 @@ fn ple_read_multi_threshold() {
         read_multi(&mut pool, &spans).unwrap();
         assert_eq!(buf, raw[..count * 16]);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
