@@ -334,13 +334,7 @@ fn push_spot(pins: &mut Pins, at: &str, set: Set) {
 }
 
 fn wire(value: &str) -> Result<DType, String> {
-    match value {
-        "f32" => Ok(DType::F32),
-        "bf16" => Ok(DType::Bf16),
-        "f16" => Ok(DType::F16),
-        "fp8" => Ok(DType::Fp8),
-        _ => Err(format!("no wire dtype called {value}")),
-    }
+    DType::float_named(value).ok_or_else(|| format!("no wire dtype called {value}"))
 }
 
 fn operand(value: &str) -> Result<Compute, String> {

@@ -544,6 +544,16 @@ fn bf16_edges_stay() {
 }
 
 #[test]
+fn sum_wire_aliases() {
+    for name in ["f16", "fp16", "fp8", "f8"] {
+        assert!(
+            tessera_lower::Dtype::parse(&format!("@sum={name}")).is_ok(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn mxfp8_edges_stay() {
     assert!(tessera_lower::Dtype::parse("@norm=mxfp8").is_ok());
     assert!(tessera_lower::Dtype::parse("@kept=mxfp8").is_err());

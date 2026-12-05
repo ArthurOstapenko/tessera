@@ -25,6 +25,31 @@ impl DType {
         }
     }
 
+    /// The dtype's name in recipes and flags.
+    pub fn name(self) -> &'static str {
+        match self {
+            DType::F32 => "f32",
+            DType::Bf16 => "bf16",
+            DType::F16 => "f16",
+            DType::Fp8 => "fp8",
+            DType::I32 => "i32",
+            DType::U32 => "u32",
+            DType::U8 => "u8",
+            DType::Bool => "bool",
+        }
+    }
+
+    /// The float dtype `name` or its alias names.
+    pub fn float_named(name: &str) -> Option<DType> {
+        match name {
+            "f32" => Some(DType::F32),
+            "bf16" => Some(DType::Bf16),
+            "f16" | "fp16" => Some(DType::F16),
+            "fp8" | "f8" => Some(DType::Fp8),
+            _ => None,
+        }
+    }
+
     pub fn is_float(self) -> bool {
         matches!(self, DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8)
     }

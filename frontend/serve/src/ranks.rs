@@ -268,7 +268,7 @@ impl Ranks {
                 Grids::Sums(s) => Some(s.wire()),
                 _ => None,
             })
-            .map_or("auto", wire_name);
+            .map_or("auto", DType::name);
         if auto {
             eprintln!(
                 "rank 0: sums auto -> {} (wire {wire}, link {})",
@@ -328,16 +328,6 @@ impl Ranks {
             }
         };
         opened.map_err(|e| e.to_string())
-    }
-}
-
-fn wire_name(wire: DType) -> &'static str {
-    match wire {
-        DType::F32 => "f32",
-        DType::Bf16 => "bf16",
-        DType::F16 => "f16",
-        DType::Fp8 => "fp8",
-        _ => "other",
     }
 }
 
