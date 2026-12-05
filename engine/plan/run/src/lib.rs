@@ -26,7 +26,7 @@ pub use rank::{AddNorm, Rank, RankRun, SliceOp, Sum, sum_wire};
 pub use run::{Base, Outcome, Reload, Run};
 pub use tessera_engine_comm::{Backed, HostPool};
 pub use tessera_gpukit::device::KernelAttrs;
-pub use tessera_gpukit::sample::SampleRow;
+pub use tessera_gpukit::sample::{Drawn, NO_DRAFT, SampleRow, VerifyRow};
 pub use tessera_profile::{Marks, Profile, Ranks, Spent};
 
 /// A failure while loading or running a plan.

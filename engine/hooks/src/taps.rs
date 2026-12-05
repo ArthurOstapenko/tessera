@@ -1,8 +1,10 @@
 //! Tapped states on device or host.
 
-use crate::Error;
+use crate::sample::Sampler;
+use crate::{Error, Request};
+use std::ops::Range;
 use tessera_lower::Slot;
-use tessera_run::{Error as RunError, Run};
+use tessera_run::{Drawn, Error as RunError, NO_DRAFT, Run, VerifyRow};
 
 /// Tapped states on device or host, row-major f32.
 pub enum TapsBuf {
@@ -59,29 +61,107 @@ impl TapsBuf {
     }
 }
 
+/// A verify row's pick: device top 1, logits or draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick {
+    Top,
+    Host,
+    Draw(VerifyRow),
+}
+
+impl Pick {
+    /// The picks of a request's `drafts` rows from row `at`.
+    pub fn of(request: &Request, sampler: &Sampler, drafts: &[u32], at: usize) -> Vec<Pick> {
+        let n = drafts.len() + 1;
+        if request.fast_greedy() {
+            return vec![Pick::Top; n];
+        }
+        let finite = request.sampling.temperature.is_finite();
+        // The device draws plain sampling. The rest reads logits.
+        if !finite || request.logprobs.is_some() || request.think.is_some() {
+            return vec![Pick::Host; n];
+        }
+        // Every row redraws with the last of the request's uniforms.
+        let sample = sampler.ahead_row(drafts.len());
+        let draft = |r: usize| drafts.get(r).copied().unwrap_or(NO_DRAFT);
+        let row = |r| Pick::Draw(VerifyRow::new(sample, draft(r), (at + r) as u32));
+        (0..n).map(row).collect()
+    }
+
+    /// Whether the row reads logits, once device draws are `drew`.
+    pub fn host(&self, drew: bool) -> bool {
+        matches!(self, Pick::Host) || (!drew && matches!(self, Pick::Draw(_)))
+    }
+
+    /// The device draws of `picks`, in row order.
+    pub fn draws(picks: &[Pick]) -> Vec<VerifyRow> {
+        let draw = |p: &Pick| match p {
+            Pick::Draw(row) => Some(*row),
+            _ => None,
+        };
+        picks.iter().filter_map(draw).collect()
+    }
+
+    /// The rows from the first to the last host row.
+    pub fn span(picks: &[Pick], drew: bool) -> Range<usize> {
+        let lo = picks.iter().position(|p| p.host(drew)).unwrap_or(0);
+        lo..picks
+            .iter()
+            .rposition(|p| p.host(drew))
+            .map_or(lo, |hi| hi + 1)
+    }
+}
+
 /// Batched verify outputs: device ids, host logits, or both.
 pub enum VerifyOut {
     Ids(Vec<u32>),
     Logits(Vec<f32>, usize),
-    /// All ids, and logits of the rows from `.3` on.
-    Mixed(Vec<u32>, Vec<f32>, usize, usize),
+    /// All ids, logits of rows from `lo` on, and draws.
+    Mixed {
+        ids: Vec<u32>,
+        logits: Vec<f32>,
+        vocab: usize,
+        lo: usize,
+        drawn: Vec<Option<Drawn>>,
+    },
 }
 
-/// One request's verify rows: device ids, or logits and width.
+/// One request's verify rows: ids, logits and width, or draws.
 pub enum VerifyRows<'a> {
     Ids(&'a [u32]),
     Logits(&'a mut [f32], usize),
+    Drawn(&'a [Option<Drawn>]),
 }
 
 impl VerifyOut {
+    /// Mixed outputs, with `drawn` at the draw rows of `picks`.
+    pub fn mixed(
+        (ids, logits): (Vec<u32>, Vec<f32>),
+        (vocab, lo): (usize, usize),
+        picks: &[Pick],
+        drawn: Option<Vec<Drawn>>,
+    ) -> Self {
+        let mut each = drawn.into_iter().flatten();
+        let at = |p: &Pick| matches!(p, Pick::Draw(_)).then(|| each.next()).flatten();
+        let drawn = picks.iter().map(at).collect();
+        Self::Mixed {
+            ids,
+            logits,
+            vocab,
+            lo,
+            drawn,
+        }
+    }
+
     /// The rows from `off`. Host rows take read logits.
     pub fn rows(&mut self, off: usize, host: bool) -> VerifyRows<'_> {
         match self {
             Self::Logits(logits, vocab) => VerifyRows::Logits(&mut logits[off * *vocab..], *vocab),
-            Self::Mixed(_, logits, vocab, lo) if host => {
-                VerifyRows::Logits(&mut logits[(off - *lo) * *vocab..], *vocab)
-            }
-            Self::Ids(ids) | Self::Mixed(ids, ..) => VerifyRows::Ids(&ids[off..]),
+            Self::Mixed { drawn, .. } if drawn[off].is_some() => VerifyRows::Drawn(&drawn[off..]),
+            Self::Mixed {
+                logits, vocab, lo, ..
+            } if host => VerifyRows::Logits(&mut logits[(off - *lo) * *vocab..], *vocab),
+            Self::Ids(ids) | Self::Mixed { ids, .. } => VerifyRows::Ids(&ids[off..]),
         }
     }
 }

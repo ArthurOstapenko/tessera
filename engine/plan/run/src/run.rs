@@ -373,6 +373,16 @@ pub trait Run {
         Ok(None)
     }
 
+    /// Each verify row's redraw without its draft, on device.
+    fn verify_rows(
+        &mut self,
+        _slot: Slot,
+        _vocab: usize,
+        _rows: &[crate::VerifyRow],
+    ) -> Result<Option<Vec<crate::Drawn>>, Error> {
+        Ok(None)
+    }
+
     /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
         if snap == u32::MAX {

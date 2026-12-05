@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tessera_engine_comm::{Reader, Writer};
-use tessera_run::SampleRow;
+use tessera_run::{Drawn, SampleRow};
 
 /// Sampling settings for one answer. Zero temperature is greedy.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -279,22 +279,61 @@ impl Sampler {
 
     /// One row's device sampling settings. Takes one draw.
     pub fn device_row(&mut self) -> SampleRow {
-        let c = self.cfg;
-        let unit = self.unit();
-        // A top_k past `u32` keeps every candidate, like the host.
-        let top_k = c.top_k.min(u32::MAX as usize) as u32;
-        SampleRow::new(c.temperature, c.top_p, c.min_p, unit, top_k)
+        let row = self.ahead_row(0);
+        self.unit();
+        row
     }
 
     /// A uniform in `[0, 1)`. Each row draws one.
     pub fn unit(&mut self) -> f32 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
+        let unit = self.unit_at(0);
+        self.state = self.state.wrapping_add(GOLDEN);
+        unit
+    }
+
+    /// The uniform `ahead` draws after the next, without drawing.
+    pub fn unit_at(&self, ahead: usize) -> f32 {
+        let mut z = self
+            .state
+            .wrapping_add(GOLDEN.wrapping_mul(ahead as u64 + 1));
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^= z >> 31;
         ((z >> 40) as f32) * (1.0 / ((1u32 << 24) as f32))
     }
+
+    /// Device settings with the uniform `ahead` draws on.
+    pub fn ahead_row(&self, ahead: usize) -> SampleRow {
+        let c = self.cfg;
+        // A top_k past `u32` keeps every candidate, like the host.
+        let top_k = c.top_k.min(u32::MAX as usize) as u32;
+        SampleRow::new(c.temperature, c.top_p, c.min_p, self.unit_at(ahead), top_k)
+    }
+}
+
+/// The device sampler's draws on the host, with its units.
+pub fn host_draws(logits: &mut [f32], vocab: usize, params: &[SampleRow]) -> Vec<u32> {
+    let rows = logits.chunks_mut(vocab).zip(params);
+    let draw = |(row, p): (&mut [f32], &SampleRow)| {
+        let sampler = Sampler::new(Sampling {
+            temperature: p.temp,
+            top_p: p.top_p,
+            top_k: p.top_k as usize,
+            min_p: p.min_p,
+            seed: Some(0),
+        });
+        sampler.weights(row, None, &[]).draw(p.unit)
+    };
+    rows.map(draw).collect()
+}
+
+/// The step of the uniform stream's state.
+const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// The fixed-point weight at `unit` of `total`, rounded down.
+fn goal(unit: f32, total: u64) -> u64 {
+    let target = (f64::from(unit) * total as f64).floor() as u64;
+    target.min(total.saturating_sub(1))
 }
 
 /// One row's kept ids in id order, and their weights.
@@ -352,8 +391,14 @@ impl Weights {
 
     /// The fixed-point weight at `unit`, rounded down.
     fn target(&self, unit: f32) -> u64 {
-        let target = (f64::from(unit) * self.total as f64).floor() as u64;
-        target.min(self.total.saturating_sub(1))
+        goal(unit, self.total)
+    }
+
+    /// The device verify answer: redraw at `unit` without `draft`.
+    pub fn drawn(&self, draft: u32, unit: f32) -> Drawn {
+        let on = self.cands.iter().filter(|c| c.0 == draft);
+        let held = on.map(|c| fixed(c.1, self.scale)).sum();
+        Drawn::new(self.redraw(draft, unit), self.total, held)
     }
 
     /// Whether `unit` falls within `id`'s weight.
@@ -432,6 +477,8 @@ pub enum Target<'a> {
     Ids(&'a [u32]),
     /// Each row's weights, and one uniform for each row.
     Drawn(&'a [Weights], &'a [f32]),
+    /// Each row's device verify answer, and one uniform a row.
+    Held(&'a [Drawn], &'a [f32]),
 }
 
 /// The count of held drafts, and the next token.
@@ -452,6 +499,12 @@ pub fn accept(drafts: &[u32], target: Target) -> (usize, u32) {
                 }
             }
             (n, rows[n].draw(units[n]))
+        }
+        Target::Held(rows, units) => {
+            assert_eq!((rows.len(), units.len()), (n + 1, n + 1));
+            let held = |&(r, &u): &(&Drawn, &f32)| goal(u, r.total) < r.held;
+            let n = rows.iter().zip(units).take(n).take_while(held).count();
+            (n, rows[n].id)
         }
     }
 }

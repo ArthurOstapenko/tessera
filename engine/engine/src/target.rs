@@ -5,7 +5,7 @@ use crate::lanes::Lanes;
 use crate::sample::{Sampler, Sampling};
 use crate::{Allowed, Edit, Engine, Error, Head, Hooks, Row};
 use tessera_engine_comm::Transport;
-use tessera_engine_hooks::{Rules, TapsBuf, VerifyOut, VisualPrompt, row_bucket};
+use tessera_engine_hooks::{Pick, Rules, TapsBuf, VerifyOut, VisualPrompt, row_bucket};
 use tessera_graph::{DimName, EntryKind, Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{COMMIT, Slot, Step, Wants};
@@ -833,30 +833,33 @@ impl Hooks for Engine {
     fn step_verify_rows(
         &mut self,
         rows: &[Row],
-        host: &[bool],
+        picks: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error> {
         let (peek, head) = (self.stateful, (Head::Full(None), self.stateful));
         let all: Vec<u32> = (0..rows.len() as u32).collect();
-        let Some(lo) = host.iter().position(|&h| h) else {
+        if picks.iter().all(|p| *p == Pick::Top) {
             let (ids, taps) = self.launch_local(rows, &all, Head::Full(None), true, peek)?;
             return Ok((VerifyOut::Ids(ids), taps.expect("taps were asked for")));
-        };
-        // Greedy rows read device ids. Host rows download alone.
-        if !host.contains(&false) || !crate::pick::top_of_logits(&self.graph, self.full) {
+        }
+        // Greedy and drawn rows stay on device. Host rows download.
+        let host = picks.iter().all(|p| *p == Pick::Host);
+        if host || !crate::pick::top_of_logits(&self.graph, self.full) {
             let (logits, vocab, taps) = self.logits_local(rows, &all, true, peek)?;
             let out = VerifyOut::Logits(logits, vocab);
             return Ok((out, taps.expect("taps were asked for")));
         }
         let vocab = self.vocab.ok_or(Error::Scores)?;
-        let hi = host.iter().rposition(|&h| h).unwrap_or(lo) + 1;
         let (out, taps) = self.tapped(rows, &all, head, &[Role::Tokens, Role::Logits], true)?;
         let mut ids = self.runner.ids(out[0])?;
         ids.truncate(rows.len());
         let slot = out[1];
-        crate::sample::check_top(&mut ids, |r| !host[r], vocab, |at| self.read_span(slot, at))?;
-        let logits = self.read_span(slot, lo * vocab..hi * vocab)?;
+        let top = |r: usize| picks[r] == Pick::Top;
+        crate::sample::check_top(&mut ids, top, vocab, |at| self.read_span(slot, at))?;
+        let drawn = self.runner.verify_rows(slot, vocab, &Pick::draws(picks))?;
+        let span = Pick::span(picks, drawn.is_some());
+        let logits = self.read_span(slot, span.start * vocab..span.end * vocab)?;
         self.report();
-        let out = VerifyOut::Mixed(ids, logits, vocab, lo);
+        let out = VerifyOut::mixed((ids, logits), (vocab, span.start), picks, drawn);
         Ok((out, taps.expect("taps were asked for")))
     }
 
@@ -951,18 +954,7 @@ impl Engine {
             // Packed logits draw on the host, with the same units.
             None => {
                 let mut logits = self.read_floats(out, picks.len() * vocab)?;
-                let mut ids = Vec::with_capacity(params.len());
-                for (row, p) in logits.chunks_mut(vocab).zip(params) {
-                    let sampler = Sampler::new(Sampling {
-                        temperature: p.temp,
-                        top_p: p.top_p,
-                        top_k: p.top_k as usize,
-                        min_p: p.min_p,
-                        seed: Some(0),
-                    });
-                    ids.push(sampler.weights(row, None, &[]).draw(p.unit));
-                }
-                ids
+                crate::sample::host_draws(&mut logits, vocab, params)
             }
         };
         self.report();

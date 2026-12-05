@@ -14,6 +14,29 @@ struct SampleParam {
     unsigned int top_k;
 };
 
+// One row's pick, its kept total and the draft's weight.
+struct SampleOut {
+    unsigned long long total;
+    unsigned long long held;
+    unsigned int id;
+    unsigned int pad;
+};
+
+// A verify row: settings, logits row and the draft.
+struct VerifyParam {
+    SampleParam p;
+    unsigned int draft;
+    unsigned int row;
+};
+
+// A single candidate: all the weight, `total`, on `id`.
+__device__ __forceinline__ void sample_one(
+    SampleOut* res, unsigned int id, unsigned int draft, unsigned long long total) {
+    res->total = total;
+    res->held = (id == draft) ? total : 0ull;
+    res->id = id;
+}
+
 __device__ __forceinline__ float sample_neg_inf() {
     return __builtin_bit_cast(float, 0xff800000u);
 }
@@ -365,16 +388,11 @@ __device__ __forceinline__ bool sample_kept(
     return seen++ < allow;
 }
 
-extern "C" __global__ void sample_f32(
-    const float* __restrict__ logits,
-    const SampleParam* __restrict__ params,
-    unsigned int* __restrict__ out,
-    unsigned int vocab) {
-    unsigned int row = blockIdx.x;
+// Draws one row. Without a draft, `draft` is all ones.
+__device__ void sample_core(
+    const float* __restrict__ row_ptr, SampleParam p, unsigned int vocab, unsigned int draft,
+    SampleOut* res) {
     unsigned int tid = threadIdx.x;
-    const float* row_ptr =
-        logits + static_cast<unsigned long long>(row) * static_cast<unsigned long long>(vocab);
-    SampleParam p = params[row];
 
     __shared__ float sm_val[SAMPLE_EXACT];
     __shared__ unsigned int sm_id[SAMPLE_EXACT];
@@ -389,6 +407,9 @@ extern "C" __global__ void sample_f32(
     __shared__ SampleSel sm_sel;
     __shared__ unsigned int sm_win;
     __shared__ unsigned long long sm_rem;
+    __shared__ unsigned long long sm_held;
+    __shared__ unsigned int sm_owner;
+    __shared__ unsigned int sm_excl;
 
     float best = sample_neg_inf();
     unsigned int arg = vocab;
@@ -399,13 +420,15 @@ extern "C" __global__ void sample_f32(
         sm_arg = (arg < vocab) ? arg : 0u;
         sm_cnt = 0u;
         sm_pos = 0u;
+        sm_held = 0ull;
+        sm_owner = SAMPLE_THREADS;
     }
     __syncthreads();
 
     float max_val = sm_max;
     unsigned int argmax_id = sm_arg;
     if (p.temp <= 0.0f || !isfinite(p.temp) || !isfinite(max_val)) {
-        if (tid == 0u) out[row] = argmax_id;
+        if (tid == 0u) sample_one(res, argmax_id, draft, 1ull);
         return;
     }
 
@@ -431,7 +454,9 @@ extern "C" __global__ void sample_f32(
 
         unsigned int n = sm_cnt;
         if (n <= 1u) {
-            if (tid == 0u) out[row] = argmax_id;
+            // No candidate: the host's argmax, weighing one.
+            unsigned long long one = (n == 0u) ? 1ull : sample_fix(1.0f, scale);
+            if (tid == 0u) sample_one(res, argmax_id, draft, one);
             return;
         }
 
@@ -500,7 +525,7 @@ extern "C" __global__ void sample_f32(
             __syncthreads();
             keep = sm_cnt;
             if (keep == 1u) {
-                if (tid == 0u) out[row] = sm_id[0];
+                if (tid == 0u) sample_one(res, sm_id[0], draft, sample_fix(1.0f, scale));
                 return;
             }
             // The draw walks the kept ids upward, as on host.
@@ -514,18 +539,27 @@ extern "C" __global__ void sample_f32(
             __syncthreads();
             if (tid == 0u) {
                 unsigned long long total = 0ull;
-                for (unsigned int i = 0u; i < keep; ++i) total += sm_hq[i];
-                unsigned long long goal = sample_goal(p.unit, total);
+                unsigned long long held = 0ull;
+                for (unsigned int i = 0u; i < keep; ++i) {
+                    total += sm_hq[i];
+                    if (sm_id[i] == draft) held = sm_hq[i];
+                }
+                // The redraw leaves the draft out, unless it holds all.
+                bool cut = held > 0ull && total > held;
+                unsigned long long goal = sample_goal(p.unit, cut ? total - held : total);
                 unsigned long long acc = 0ull;
                 unsigned int pick = argmax_id;
                 for (unsigned int i = 0u; i < keep; ++i) {
+                    if (cut && sm_id[i] == draft) continue;
                     acc += sm_hq[i];
                     if (goal < acc) {
                         pick = sm_id[i];
                         break;
                     }
                 }
-                out[row] = pick;
+                res->total = total;
+                res->held = held;
+                res->id = pick;
             }
             return;
         }
@@ -573,9 +607,14 @@ extern "C" __global__ void sample_f32(
 
     unsigned long long mine_q = 0ull;
     unsigned int seen = 0u;
-    sample_chunk(row_ptr, vocab, tid, [&](float v, unsigned int) {
+    sample_chunk(row_ptr, vocab, tid, [&](float v, unsigned int i) {
         if (sample_kept(v, floor_v, t, allow, seen)) {
-            mine_q += sample_fix(sample_weight(v, max_val, temp), scale);
+            unsigned long long q = sample_fix(sample_weight(v, max_val, temp), scale);
+            mine_q += q;
+            if (i == draft) {
+                sm_held = q;
+                sm_owner = tid;
+            }
         }
         return false;
     });
@@ -586,34 +625,71 @@ extern "C" __global__ void sample_f32(
     if (tid == 0u) {
         unsigned long long total = 0ull;
         for (unsigned int k = 0u; k < SAMPLE_THREADS; ++k) total += sm_hq[k];
-        unsigned long long goal = sample_goal(p.unit, total);
+        unsigned long long held = sm_held;
+        // The redraw leaves the draft out, unless it holds all.
+        bool cut = held > 0ull && total > held;
+        unsigned long long goal = sample_goal(p.unit, cut ? total - held : total);
         unsigned long long acc = 0ull;
         unsigned int win = SAMPLE_THREADS;
         for (unsigned int k = 0u; k < SAMPLE_THREADS; ++k) {
-            if (goal < acc + sm_hq[k]) {
+            unsigned long long q = sm_hq[k] - ((cut && k == sm_owner) ? held : 0ull);
+            if (goal < acc + q) {
                 win = k;
                 sm_rem = goal - acc;
                 break;
             }
-            acc += sm_hq[k];
+            acc += q;
         }
         sm_win = win;
-        if (win == SAMPLE_THREADS) out[row] = argmax_id;
+        sm_excl = cut ? draft : 0xffffffffu;
+        res->total = total;
+        res->held = held;
+        if (win == SAMPLE_THREADS) res->id = argmax_id;
+        // Kept weights are at least one: zero means none kept.
+        if (total == 0ull) sample_one(res, argmax_id, draft, 1ull);
     }
     __syncthreads();
 
     if (tid == sm_win) {
         unsigned long long acc = 0ull;
         unsigned long long rem = sm_rem;
+        unsigned int excl = sm_excl;
         unsigned int pick = argmax_id;
         seen = 0u;
         sample_chunk(row_ptr, vocab, tid, [&](float v, unsigned int i) {
-            if (!sample_kept(v, floor_v, t, allow, seen)) return false;
+            if (!sample_kept(v, floor_v, t, allow, seen) || i == excl) return false;
             acc += sample_fix(sample_weight(v, max_val, temp), scale);
             if (rem >= acc) return false;
             pick = i;
             return true;
         });
-        out[row] = pick;
+        res->id = pick;
     }
+}
+
+extern "C" __global__ void sample_f32(
+    const float* __restrict__ logits,
+    const SampleParam* __restrict__ params,
+    unsigned int* __restrict__ out,
+    unsigned int vocab) {
+    __shared__ SampleOut res;
+    unsigned int row = blockIdx.x;
+    unsigned long long at = static_cast<unsigned long long>(row) * vocab;
+    sample_core(logits + at, params[row], vocab, 0xffffffffu, &res);
+    __syncthreads();
+    if (threadIdx.x == 0u) out[row] = res.id;
+}
+
+// Each row's redraw, kept total and draft weight.
+extern "C" __global__ void verify_f32(
+    const float* __restrict__ logits,
+    const VerifyParam* __restrict__ params,
+    SampleOut* __restrict__ out,
+    unsigned int vocab) {
+    __shared__ SampleOut res;
+    VerifyParam v = params[blockIdx.x];
+    unsigned long long at = static_cast<unsigned long long>(v.row) * vocab;
+    sample_core(logits + at, v.p, vocab, v.draft, &res);
+    __syncthreads();
+    if (threadIdx.x == 0u) out[blockIdx.x] = res;
 }

@@ -36,6 +36,7 @@ mod fuse_ar_test;
 mod replan;
 #[cfg(test)]
 mod replay_test;
+mod sample;
 mod tally;
 mod timing;
 
@@ -885,25 +886,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         vocab: usize,
         rows: &[tessera_run::SampleRow],
     ) -> Result<Option<Vec<u32>>, Error> {
-        self.check_ready()?;
-        let plain = slot.form.dtype() == DType::F32 && !slot.form.narrow();
-        if rows.len() * vocab > slot.len {
-            return Err(
-                tessera_gpukit::Error::Gpu("the logits slot is shorter than its rows").into(),
-            );
-        }
-        if !self.can_sample_rows() || !plain {
-            return Ok(None);
-        }
-        let ptr = self.buffer(slot).device_ptr() + slot.at(0) as u64;
-        use tessera_gpukit::sample::DeviceSampler;
-        Ok(DeviceSampler::draw_in(
-            &mut self.sampler,
-            self.ctx,
-            ptr,
-            vocab,
-            rows,
-        )?)
+        self.draw_rows(slot, vocab, rows)
+    }
+
+    fn verify_rows(
+        &mut self,
+        slot: Slot,
+        vocab: usize,
+        rows: &[tessera_run::VerifyRow],
+    ) -> Result<Option<Vec<tessera_run::Drawn>>, Error> {
+        self.verify_draws(slot, vocab, rows)
     }
 
     fn upload_weight(&mut self, weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {

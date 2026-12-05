@@ -12,7 +12,7 @@ use tessera_engine::{Engine, Recipe};
 use tessera_engine_hooks::lanes::Lanes;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    Allowed, Edit, Error, Head, Hooks, Kept, Row, Rules, TapsBuf, VerifyOut, VisualPrompt,
+    Allowed, Edit, Error, Head, Hooks, Kept, Pick, Row, Rules, TapsBuf, VerifyOut, VisualPrompt,
 };
 use tessera_graph::Graph;
 use tessera_lower::Slot;
@@ -182,9 +182,9 @@ impl Hooks for FaultHooks<'_> {
     fn step_verify_rows(
         &mut self,
         rows: &[Row],
-        host: &[bool],
+        picks: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        Hooks::step_verify_rows(self.inner, rows, host)
+        Hooks::step_verify_rows(self.inner, rows, picks)
     }
     fn prefill_pick(
         &mut self,

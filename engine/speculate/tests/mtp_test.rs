@@ -931,7 +931,7 @@ fn mtp_keeps_delivered_tail() {
 /// Mixed verify keeps host logits and the device top 1.
 #[test]
 fn verify_rows_mixed() {
-    use tessera_engine_hooks::{Hooks, Row, VerifyOut};
+    use tessera_engine_hooks::{Hooks, Pick, Row, VerifyOut};
     let mut t_cfg = mla_cfg(true, 16);
     t_cfg.stack.max_seqs = 3;
     let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
@@ -946,14 +946,22 @@ fn verify_rows_mixed() {
     }
     // Host blocks apart, with greedy rows between.
     let host = [false, true, false, false, true, true, true, false, false];
+    let picks = host.map(|h| if h { Pick::Host } else { Pick::Top });
     for settings in runs() {
         let mut target = open_target(&t_graph, &t_weights, 24, &settings);
         let (VerifyOut::Logits(all, vocab), _) = target.step_verify_local(&rows, true).unwrap()
         else {
             panic!("host logits")
         };
-        let (VerifyOut::Mixed(ids, part, _, lo), _) =
-            target.step_verify_rows(&rows, &host).unwrap()
+        let (
+            VerifyOut::Mixed {
+                ids,
+                logits: part,
+                lo,
+                ..
+            },
+            _,
+        ) = target.step_verify_rows(&rows, &picks).unwrap()
         else {
             panic!("mixed rows")
         };

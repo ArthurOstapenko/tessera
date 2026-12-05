@@ -10,7 +10,7 @@ use crate::spec_loop::span;
 use crate::speculate::{Drafter, TapJob};
 use std::collections::VecDeque;
 use tessera_engine_hooks::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
-use tessera_engine_hooks::{Error, Head, Hooks, Row, TapsBuf, TapsIn, VerifyOut, split_len};
+use tessera_engine_hooks::{Error, Head, Hooks, Pick, Row, TapsBuf, TapsIn, VerifyOut, split_len};
 use tessera_lower::Wants;
 
 mod dflash;
@@ -473,14 +473,14 @@ impl<'a> BatchMtp<'a> {
     pub(crate) fn step_verify_batch(
         &mut self,
         rows: &[Row],
-        host: &[bool],
+        picks: &[Pick],
         peek: bool,
     ) -> Result<(VerifyOut, TapsBuf), Error> {
         if peek || !self.core.target.stateful() {
-            return self.core.target.step_verify_rows(rows, host);
+            return self.core.target.step_verify_rows(rows, picks);
         }
         let all: Vec<u32> = (0..rows.len() as u32).collect();
-        if !host.contains(&true) {
+        if picks.iter().all(|p| *p == Pick::Top) {
             let (ids, taps) =
                 self.core
                     .target

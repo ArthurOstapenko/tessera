@@ -445,10 +445,10 @@ impl BatchMtp<'_> {
 
     /// Multi-slot verify and batched DFlash drafting with adaptive allocation.
     pub(crate) fn dual_verify_and_draft(&mut self) -> Result<(), Error> {
-        let (rows, spans, host) = loop {
-            let (rows, spans, host) = verify_rows(&self.active, self.core.max_ctx, |s| s);
+        let (rows, spans, picks) = loop {
+            let (rows, spans, picks) = verify_rows(&self.active, self.core.max_ctx, |s| s);
             match self.ensure_pages(&rows) {
-                Ok(()) => break (rows, spans, host),
+                Ok(()) => break (rows, spans, picks),
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
                     continue;
                 }
@@ -457,7 +457,7 @@ impl BatchMtp<'_> {
         };
         let s_count = self.active.len();
         let t0 = Instant::now();
-        let (mut out, raw_taps) = self.core.target.step_verify_rows(&rows, &host)?;
+        let (mut out, raw_taps) = self.core.target.step_verify_rows(&rows, &picks)?;
         let (d_w, m_w, block, draft_ctx) = {
             let p = self.dual.as_ref().expect("dual peer");
             (p.d_width, p.m_width, p.block, p.draft_ctx)

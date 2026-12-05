@@ -30,6 +30,8 @@ mod sample_test;
 mod slot_snaps;
 pub mod spec_len;
 mod taps;
+#[cfg(test)]
+mod taps_test;
 pub mod visual;
 
 pub use guide::{Allowed, Edit, Guide, Rules};
@@ -40,7 +42,7 @@ pub use place::{
 };
 pub use sample::{Sampler, ThinkLimit, Thought};
 pub use slot_snaps::SlotSnaps;
-pub use taps::{TapsBuf, TapsIn, VerifyOut, VerifyRows};
+pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows};
 
 /// One image placeholder span inside a prompt token sequence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -540,11 +542,11 @@ pub trait Hooks {
     fn warm_ple(&mut self, _rows: Vec<Row>) {}
     /// Local launch returning only taps without the head.
     fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error>;
-    /// Runs batched verify, reading logits for `host` rows.
+    /// Runs batched verify, each row picking by `picks`.
     fn step_verify_rows(
         &mut self,
         rows: &[Row],
-        host: &[bool],
+        picks: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error>;
     /// As `step_verify_rows`, reading logits when sampling.
     fn step_verify_local(
@@ -552,7 +554,8 @@ pub trait Hooks {
         rows: &[Row],
         sampling: bool,
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        self.step_verify_rows(rows, &vec![sampling; rows.len()])
+        let pick = if sampling { Pick::Host } else { Pick::Top };
+        self.step_verify_rows(rows, &vec![pick; rows.len()])
     }
     /// Picks the final prefill anchor with optional logprobs.
     fn pick_anchor(
