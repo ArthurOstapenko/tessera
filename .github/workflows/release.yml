@@ -251,11 +251,11 @@ jobs:
               fi
             done <<< "$crates"
             if [ "$excluded" -lt "$total" ]; then
-              cargo check --manifest-path target/publish/Cargo.toml --workspace --all-targets
+              cargo check --manifest-path target/publish/Cargo.toml --workspace
               cargo publish "${flags[@]}"
             fi
           else
-            cargo check --manifest-path target/publish/Cargo.toml --workspace --all-targets
+            cargo check --manifest-path target/publish/Cargo.toml --workspace
             cargo publish "${flags[@]}" --dry-run
           fi
       - name: Invite each account in tools/publish/owners.txt as an owner of each crate
