@@ -31,6 +31,7 @@
   },
   {
     "name": "f32_hc3_h12_r8",
+    "reason": "hidden 12 is not a multiple of 8: the scalar path",
     "graph": {"hc_post": {"hc": 3, "hidden": 12, "bf16": false, "swap_add": false, "swap_mul": false, "gated": false, "norm": false, "export_mul": false, "export_rms": false, "max_rows": 18446744073709551615}},
     "sizes": {"Rows": 8},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -121,6 +122,7 @@
   },
   {
     "name": "norm_f32_hc4_h13_r8",
+    "reason": "hidden 13 is not a multiple of 8: the strided loop, not the vector path",
     "graph": {"hc_post": {"hc": 4, "hidden": 13, "bf16": false, "swap_add": false, "swap_mul": false, "gated": false, "norm": true, "export_mul": false, "export_rms": false, "max_rows": 18446744073709551615}},
     "sizes": {"Rows": 8},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},

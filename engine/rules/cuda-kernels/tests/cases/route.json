@@ -509,22 +509,8 @@
     "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
-    "name": "cuda_topk_wave_narrow",
-    "graph": {"route": {"width": 8, "top_k": 2, "max_rows": 64, "bf16": false, "bias": "none", "gates": "none", "scale": 1.0}},
-    "sizes": {"Rows": 2},
-    "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "sm_120", "units": 188, "bandwidth": 273000000000.0}},
-    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
-    "gain": {"inputs": 1.0, "weights": 0.2},
-    "spread": [],
-    "want": {"pick": {"kernel": "cuda_topk_small", "entry": "rocm_route_wave"}},
-    "tol": {"abs": 1e-05, "peak": 0.0}
-  },
-  {
     "name": "cuda_topk_wave_short",
+    "reason": "top_k 6 exceeds width 4: later picks are invalid and write the whole id",
     "graph": {"route": {"width": 4, "top_k": 6, "max_rows": 64, "bf16": false, "bias": "none", "gates": "none", "scale": 1.0}},
     "sizes": {"Rows": 2},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "sm_120", "units": 188, "bandwidth": 273000000000.0}},

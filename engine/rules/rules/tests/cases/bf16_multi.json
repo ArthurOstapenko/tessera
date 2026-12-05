@@ -211,6 +211,7 @@
   },
   {
     "name": "pick_narrow_r4",
+    "reason": "rows 4 compiles BM_ROWS 4: the multi-row branch of bm_run_narrow",
     "graph": {"multi": {"k": 8192, "max_rows": 16, "outputs": [{"n": 4, "epi": {"sig": [0.25, 2.0]}}, {"n": 256, "epi": {"silu": 0.25}}]}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "NVIDIA RTX 5090", "units": 170, "bandwidth": 1792000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -256,6 +257,7 @@
   },
   {
     "name": "pick_wide3_r4",
+    "reason": "rows 4 compiles BM_ROWS 4: the multi-row branch of bm_run_wide",
     "graph": {"multi": {"k": 2048, "max_rows": 16, "outputs": [{"n": 2048, "epi": "plain"}, {"n": 2048, "epi": "plain"}, {"n": 4096, "epi": "plain"}]}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "NVIDIA RTX 5090", "units": 170, "bandwidth": 1792000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -616,6 +618,7 @@
   },
   {
     "name": "two_r4_bf16_bf16",
+    "reason": "rows 4 compiles BM_ROWS 4: the multi-row branch of bm_run_narrow",
     "graph": {"multi": {"k": 1024, "max_rows": 16, "outputs": [{"n": 4, "epi": {"sig": [0.25, 2.0]}}, {"n": 256, "epi": {"silu": 0.25}}]}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121a", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -631,6 +634,7 @@
   },
   {
     "name": "two_r4_bf16_f32",
+    "reason": "rows 4 compiles BM_ROWS 4: the multi-row branch of bm_run_narrow",
     "graph": {"multi": {"k": 1024, "max_rows": 16, "outputs": [{"n": 4, "epi": {"sig": [0.25, 2.0]}}, {"n": 256, "epi": {"silu": 0.25}}]}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121a", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -646,6 +650,7 @@
   },
   {
     "name": "two_r4_f32_bf16",
+    "reason": "rows 4 compiles BM_ROWS 4: the multi-row branch of bm_run_narrow",
     "graph": {"multi": {"k": 1024, "max_rows": 16, "outputs": [{"n": 4, "epi": {"sig": [0.25, 2.0]}}, {"n": 256, "epi": {"silu": 0.25}}]}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121a", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -661,6 +666,7 @@
   },
   {
     "name": "two_r4_f32_f32",
+    "reason": "rows 4 compiles BM_ROWS 4: the multi-row branch of bm_run_narrow",
     "graph": {"multi": {"k": 1024, "max_rows": 16, "outputs": [{"n": 4, "epi": {"sig": [0.25, 2.0]}}, {"n": 256, "epi": {"silu": 0.25}}]}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121a", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},

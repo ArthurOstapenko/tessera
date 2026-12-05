@@ -91,6 +91,7 @@
   },
   {
     "name": "bf16_r4_bf16",
+    "reason": "rows 4 compiles GAB_ROWS 4: the multi-row branch of gab_run",
     "graph": {"gdn_ab": {"k": 2048, "n": 32, "max_rows": 16}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -106,6 +107,7 @@
   },
   {
     "name": "bf16_r4_bf16_out_bf16",
+    "reason": "rows 4 compiles GAB_ROWS 4: the multi-row branch of gab_run",
     "graph": {"gdn_ab": {"k": 2048, "n": 32, "max_rows": 16}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -121,6 +123,7 @@
   },
   {
     "name": "bf16_r4_bf16_warps2",
+    "reason": "rows 4 compiles GAB_ROWS 4: the multi-row branch of gab_run",
     "graph": {"gdn_ab": {"k": 2048, "n": 32, "max_rows": 16}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -136,6 +139,7 @@
   },
   {
     "name": "bf16_r4_f32",
+    "reason": "rows 4 compiles GAB_ROWS 4: the multi-row branch of gab_run",
     "graph": {"gdn_ab": {"k": 2048, "n": 32, "max_rows": 16}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -151,6 +155,7 @@
   },
   {
     "name": "bf16_r4_f32_out_bf16",
+    "reason": "rows 4 compiles GAB_ROWS 4: the multi-row branch of gab_run",
     "graph": {"gdn_ab": {"k": 2048, "n": 32, "max_rows": 16}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -166,6 +171,7 @@
   },
   {
     "name": "bf16_r4_f32_warps2",
+    "reason": "rows 4 compiles GAB_ROWS 4: the multi-row branch of gab_run",
     "graph": {"gdn_ab": {"k": 2048, "n": 32, "max_rows": 16}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -285,6 +291,7 @@
   },
   {
     "name": "mxfp8_r4_bf16",
+    "reason": "rows 4 compiles GAB_ROWS 4: the multi-row branch of gab_run",
     "graph": {"gdn_ab": {"k": 2048, "n": 32, "max_rows": 16}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -300,6 +307,7 @@
   },
   {
     "name": "mxfp8_r4_bf16_out_bf16",
+    "reason": "rows 4 compiles GAB_ROWS 4: the multi-row branch of gab_run",
     "graph": {"gdn_ab": {"k": 2048, "n": 32, "max_rows": 16}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -315,6 +323,7 @@
   },
   {
     "name": "mxfp8_r4_bf16_warps2",
+    "reason": "rows 4 compiles GAB_ROWS 4: the multi-row branch of gab_run",
     "graph": {"gdn_ab": {"k": 2048, "n": 32, "max_rows": 16}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -330,6 +339,7 @@
   },
   {
     "name": "mxfp8_r4_f32",
+    "reason": "rows 4 compiles GAB_ROWS 4: the multi-row branch of gab_run",
     "graph": {"gdn_ab": {"k": 2048, "n": 32, "max_rows": 16}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -345,6 +355,7 @@
   },
   {
     "name": "mxfp8_r4_f32_out_bf16",
+    "reason": "rows 4 compiles GAB_ROWS 4: the multi-row branch of gab_run",
     "graph": {"gdn_ab": {"k": 2048, "n": 32, "max_rows": 16}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -360,6 +371,7 @@
   },
   {
     "name": "mxfp8_r4_f32_warps2",
+    "reason": "rows 4 compiles GAB_ROWS 4: the multi-row branch of gab_run",
     "graph": {"gdn_ab": {"k": 2048, "n": 32, "max_rows": 16}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},

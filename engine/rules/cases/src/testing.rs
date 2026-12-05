@@ -14,7 +14,8 @@ use tessera_run_device::testing::runs;
 /// Cases that share one signature, so one may dominate another.
 #[derive(Debug)]
 pub struct Group {
-    pub signature: String,
+    /// The signature as one short line.
+    pub short: String,
     pub cases: Vec<String>,
 }
 
@@ -25,7 +26,8 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
     let mut won: Vec<&'static str> = Vec::new();
     // Rules a required GPU must run, and rules it ran.
     let (mut owed, mut ran): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
-    let mut failed = Vec::new();
+    let groups = groups(&cases);
+    let mut failed = dominance(&cases, &groups);
     for case in &cases {
         let g = case.graph.build();
         let picked = match check::pick(case, &g) {
@@ -66,11 +68,63 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
-    let groups = groups(&cases);
-    for group in &groups {
-        println!("{}: {}", group.signature, group.cases.join(", "));
-    }
     groups
+}
+
+/// Groups without exactly one bare case, and stale reasons.
+fn dominance(cases: &[Case], groups: &[Group]) -> Vec<String> {
+    let named = |name: &str| {
+        let case = cases.iter().find(|c| c.name == name);
+        case.expect("a group names a loaded case")
+    };
+    let mut failed = Vec::new();
+    for case in cases {
+        let grouped = groups.iter().any(|g| g.cases.contains(&case.name));
+        if case.reason.is_some() && !grouped {
+            failed.push(format!(
+                "{}: case {} does not share its signature with another case. Remove its reason.",
+                case.file, case.name
+            ));
+        }
+    }
+    for group in groups {
+        let mut bare = 0;
+        let mut seen: Vec<&str> = Vec::new();
+        let mut faults = Vec::new();
+        for name in &group.cases {
+            match named(name).reason.as_deref().map(str::trim) {
+                None => bare += 1,
+                Some("") => faults.push(format!("{name} has an empty reason")),
+                Some(why) if seen.contains(&why) => {
+                    faults.push(format!("{name} repeats the reason \"{why}\""));
+                }
+                Some(why) => seen.push(why),
+            }
+        }
+        if bare != 1 {
+            faults.push(format!("{bare} cases lack a reason, want exactly one"));
+        }
+        if faults.is_empty() {
+            continue;
+        }
+        let mut files: Vec<&str> = Vec::new();
+        for name in &group.cases {
+            let file = named(name).file.as_str();
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+        failed.push(format!(
+            "{}: cases {} share the signature {}: {}. \
+             Remove the dominated cases, or give each case but one a distinct reason \
+             that names the code path it takes.",
+            files.join(", "),
+            group.cases.join(", "),
+            group.short,
+            faults.join(", ")
+        ));
+    }
+    failed
 }
 
 /// A pick case whose backend `TESSERA_REQUIRE_GPU` names.
@@ -99,7 +153,9 @@ fn load(dir: &Path) -> Vec<Case> {
             let (a, b) = (&pair[0].name, &pair[1].name);
             assert!(a < b, "{}: case {b} must sort after {a}", path.display());
         }
-        for case in read {
+        for mut case in read {
+            let file = path.file_name().expect("a file name");
+            case.file = file.to_string_lossy().into_owned();
             let twin = cases.iter().any(|c| c.name == case.name);
             assert!(!twin, "{}: case {} twice", path.display(), case.name);
             cases.push(case);
@@ -110,7 +166,7 @@ fn load(dir: &Path) -> Vec<Case> {
 
 /// Cases grouped by want, graph, pins, device, knobs and layout.
 fn groups(cases: &[Case]) -> Vec<Group> {
-    let mut by_sig: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_sig: BTreeMap<String, Group> = BTreeMap::new();
     for case in cases {
         // Sizes and limits decide a decline.
         let sized = !case.want.picks();
@@ -127,15 +183,19 @@ fn groups(cases: &[Case]) -> Vec<Group> {
             case.calls.len(),
             case.arch()
         );
-        by_sig.entry(sig).or_default().push(case.name.clone());
+        let kind = format!("{:?}", case.graph);
+        let kind = kind.split('(').next().expect("a graph name");
+        let short = format!("{kind} {} on {}", case.want.short(), case.arch());
+        let group = by_sig.entry(sig).or_insert_with(|| Group {
+            short,
+            cases: Vec::new(),
+        });
+        group.cases.push(case.name.clone());
     }
     let mut out = Vec::new();
-    for (signature, names) in by_sig {
-        if names.len() > 1 {
-            out.push(Group {
-                signature,
-                cases: names,
-            });
+    for group in by_sig.into_values() {
+        if group.cases.len() > 1 {
+            out.push(group);
         }
     }
     out

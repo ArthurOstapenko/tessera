@@ -16,6 +16,7 @@
   },
   {
     "name": "bf16_down_res_n1",
+    "reason": "k 32 takes only the 32-wide tail loop, and n 1 leaves the second warp idle",
     "graph": {"shared_mlp": {"part": "down", "k": 32, "n": 1, "swap_mul": false, "residual": true, "swap_add": false, "expose": false, "max_rows": 64}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
@@ -90,22 +91,8 @@
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
-    "name": "bf16_swiglu_n1",
-    "graph": {"shared_mlp": {"part": "swiglu", "k": 32, "n": 1, "swap_mul": false, "residual": false, "swap_add": false, "expose": false, "max_rows": 64}},
-    "sizes": {"Rows": 1},
-    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
-    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
-    "gain": {"inputs": 0.5, "weights": 0.25},
-    "spread": [],
-    "want": {"pick": {"kernel": "shared_swiglu_cuda_bf16", "entry": "smlp_swiglu_bf16"}},
-    "tol": {"abs": 0.0001, "peak": 0.0}
-  },
-  {
     "name": "bf16_swiglu_n17_k96",
+    "reason": "k 96 takes only the 32-wide tail loop, and odd n 17 leaves a warp idle",
     "graph": {"shared_mlp": {"part": "swiglu", "k": 96, "n": 17, "swap_mul": false, "residual": false, "swap_add": false, "expose": false, "max_rows": 64}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
@@ -122,21 +109,6 @@
   {
     "name": "bf16_swiglu_qwen",
     "graph": {"shared_mlp": {"part": "swiglu", "k": 2560, "n": 640, "swap_mul": false, "residual": false, "swap_add": false, "expose": false, "max_rows": 64}},
-    "sizes": {"Rows": 1},
-    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
-    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
-    "gain": {"inputs": 0.5, "weights": 0.25},
-    "spread": [],
-    "want": {"pick": {"kernel": "shared_swiglu_cuda_bf16", "entry": "smlp_swiglu_bf16"}},
-    "tol": {"abs": 0.0001, "peak": 0.0}
-  },
-  {
-    "name": "bf16_swiglu_swap_n19",
-    "graph": {"shared_mlp": {"part": "swiglu", "k": 32, "n": 19, "swap_mul": true, "residual": false, "swap_add": false, "expose": false, "max_rows": 64}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
@@ -208,21 +180,6 @@
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
-    "name": "int4_g32_down_res_n1",
-    "graph": {"shared_mlp": {"part": "down", "k": 32, "n": 1, "swap_mul": false, "residual": true, "swap_add": false, "expose": false, "max_rows": 64}},
-    "sizes": {"Rows": 1},
-    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
-    "pins": {"weights": "int4_g32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
-    "gain": {"inputs": 0.5, "weights": 0.25},
-    "spread": [["input:1", 0.63125, 0.0], ["input:2", 0.0, 1.0]],
-    "want": {"pick": {"kernel": "shared_down_scaled_add_cuda_int4_g32", "entry": "smlp_down_int4"}},
-    "tol": {"abs": 0.0001, "peak": 0.0}
-  },
-  {
     "name": "int4_g32_down_res_qwen",
     "graph": {"shared_mlp": {"part": "down", "k": 640, "n": 2560, "swap_mul": false, "residual": true, "swap_add": false, "expose": false, "max_rows": 64}},
     "sizes": {"Rows": 1},
@@ -283,22 +240,8 @@
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
-    "name": "int4_g32_swiglu_n1",
-    "graph": {"shared_mlp": {"part": "swiglu", "k": 32, "n": 1, "swap_mul": false, "residual": false, "swap_add": false, "expose": false, "max_rows": 64}},
-    "sizes": {"Rows": 1},
-    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
-    "pins": {"weights": "int4_g32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
-    "gain": {"inputs": 0.5, "weights": 0.25},
-    "spread": [],
-    "want": {"pick": {"kernel": "shared_swiglu_cuda_int4_g32", "entry": "smlp_swiglu_int4"}},
-    "tol": {"abs": 0.0001, "peak": 0.0}
-  },
-  {
     "name": "int4_g32_swiglu_n17_k96",
+    "reason": "k 96 gives 3 groups, under one 8-group step: the g < total_groups guard",
     "graph": {"shared_mlp": {"part": "swiglu", "k": 96, "n": 17, "swap_mul": false, "residual": false, "swap_add": false, "expose": false, "max_rows": 64}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
@@ -315,21 +258,6 @@
   {
     "name": "int4_g32_swiglu_qwen",
     "graph": {"shared_mlp": {"part": "swiglu", "k": 2560, "n": 640, "swap_mul": false, "residual": false, "swap_add": false, "expose": false, "max_rows": 64}},
-    "sizes": {"Rows": 1},
-    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
-    "pins": {"weights": "int4_g32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
-    "gain": {"inputs": 0.5, "weights": 0.25},
-    "spread": [],
-    "want": {"pick": {"kernel": "shared_swiglu_cuda_int4_g32", "entry": "smlp_swiglu_int4"}},
-    "tol": {"abs": 0.0001, "peak": 0.0}
-  },
-  {
-    "name": "int4_g32_swiglu_swap_n19",
-    "graph": {"shared_mlp": {"part": "swiglu", "k": 32, "n": 19, "swap_mul": true, "residual": false, "swap_add": false, "expose": false, "max_rows": 64}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "int4_g32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
@@ -370,21 +298,6 @@
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [["input:1", 0.63125, 0.0]],
     "want": {"pick": {"kernel": "shared_down_scaled_cuda_mxfp8", "entry": "smlp_down_mxfp8"}},
-    "tol": {"abs": 0.0001, "peak": 0.0}
-  },
-  {
-    "name": "mxfp8_down_res_n1",
-    "graph": {"shared_mlp": {"part": "down", "k": 32, "n": 1, "swap_mul": false, "residual": true, "swap_add": false, "expose": false, "max_rows": 64}},
-    "sizes": {"Rows": 1},
-    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
-    "pins": {"weights": "mxfp8", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
-    "gain": {"inputs": 0.5, "weights": 0.25},
-    "spread": [["input:1", 0.63125, 0.0], ["input:2", 0.0, 1.0]],
-    "want": {"pick": {"kernel": "shared_down_scaled_add_cuda_mxfp8", "entry": "smlp_down_mxfp8"}},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
@@ -448,22 +361,8 @@
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
-    "name": "mxfp8_swiglu_n1",
-    "graph": {"shared_mlp": {"part": "swiglu", "k": 32, "n": 1, "swap_mul": false, "residual": false, "swap_add": false, "expose": false, "max_rows": 64}},
-    "sizes": {"Rows": 1},
-    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
-    "pins": {"weights": "mxfp8", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
-    "gain": {"inputs": 0.5, "weights": 0.25},
-    "spread": [],
-    "want": {"pick": {"kernel": "shared_swiglu_cuda_mxfp8", "entry": "smlp_swiglu_mxfp8"}},
-    "tol": {"abs": 0.0001, "peak": 0.0}
-  },
-  {
     "name": "mxfp8_swiglu_n17_k96",
+    "reason": "k 96 gives 3 groups, under one 8-group step: the g < total_groups guard",
     "graph": {"shared_mlp": {"part": "swiglu", "k": 96, "n": 17, "swap_mul": false, "residual": false, "swap_add": false, "expose": false, "max_rows": 64}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
@@ -480,21 +379,6 @@
   {
     "name": "mxfp8_swiglu_qwen",
     "graph": {"shared_mlp": {"part": "swiglu", "k": 2560, "n": 640, "swap_mul": false, "residual": false, "swap_add": false, "expose": false, "max_rows": 64}},
-    "sizes": {"Rows": 1},
-    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
-    "pins": {"weights": "mxfp8", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
-    "gain": {"inputs": 0.5, "weights": 0.25},
-    "spread": [],
-    "want": {"pick": {"kernel": "shared_swiglu_cuda_mxfp8", "entry": "smlp_swiglu_mxfp8"}},
-    "tol": {"abs": 0.0001, "peak": 0.0}
-  },
-  {
-    "name": "mxfp8_swiglu_swap_n19",
-    "graph": {"shared_mlp": {"part": "swiglu", "k": 32, "n": 19, "swap_mul": true, "residual": false, "swap_add": false, "expose": false, "max_rows": 64}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "mxfp8", "activations": null, "outputs": "f32", "kept": "f32", "named": []},

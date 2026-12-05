@@ -36,6 +36,11 @@ pub struct Case {
     pub want: Want,
     /// Parity bound. Required when the want picks a step.
     pub tol: Option<Tol>,
+    /// Why this case stays beside a case with its signature.
+    pub reason: Option<String>,
+    /// The file the case came from.
+    #[serde(skip)]
+    pub file: String,
 }
 
 /// The scale of input noise and of weight noise.
@@ -303,6 +308,20 @@ impl Want {
             Want::Pick { .. } | Want::Kernel(_) => true,
             Want::Decline(_) | Want::Fails => false,
             Want::All(all) => all.iter().any(Want::picks),
+        }
+    }
+
+    /// The want as one short line.
+    pub fn short(&self) -> String {
+        match self {
+            Want::Pick { kernel, entry } => format!("{kernel}:{entry}"),
+            Want::Kernel(kernel) => kernel.clone(),
+            Want::Decline(prefix) => format!("not {prefix}*"),
+            Want::Fails => "fails".into(),
+            Want::All(all) => {
+                let parts: Vec<String> = all.iter().map(Want::short).collect();
+                parts.join(" + ")
+            }
         }
     }
 }

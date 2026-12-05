@@ -45,6 +45,7 @@
   },
   {
     "name": "norm_gen_f32_2560",
+    "reason": "width 2560 is a partial trip: threads past the width fail the col < width guard",
     "graph": {"gate": {"branch": "moe", "weights": false, "scaled": false, "width": 2560, "max_rows": 64, "eps": 1e-12, "post_norm": "weighted", "out_norm": "weighted", "swap_add": false, "outputs": ["out", "x"]}},
     "sizes": {"Rows": 16},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_120a", "name": "", "units": 128, "bandwidth": 273000000000.0}},
@@ -75,6 +76,7 @@
   },
   {
     "name": "norm_gen_mix_2560",
+    "reason": "width 2560 is a partial trip: threads past the width fail the col < width guard",
     "graph": {"gate": {"branch": "moe", "weights": false, "scaled": false, "width": 2560, "max_rows": 64, "eps": 1e-12, "post_norm": "weighted", "out_norm": "weighted", "swap_add": false, "outputs": ["out", "x"]}},
     "sizes": {"Rows": 16},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_120a", "name": "", "units": 128, "bandwidth": 273000000000.0}},
@@ -265,6 +267,7 @@
   },
   {
     "name": "norm_moe_save_f32_6144",
+    "reason": "width 6144 makes the second trip partial: the col < width guard",
     "graph": {"gate": {"branch": "moe", "weights": false, "scaled": false, "width": 6144, "max_rows": 64, "eps": 1e-12, "post_norm": "weighted", "out_norm": "weighted", "swap_add": false, "outputs": ["out", "x"]}},
     "sizes": {"Rows": 32},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_120a", "name": "", "units": 128, "bandwidth": 273000000000.0}},
@@ -295,6 +298,7 @@
   },
   {
     "name": "norm_moe_save_mix_6144",
+    "reason": "width 6144 makes the second trip partial: the col < width guard",
     "graph": {"gate": {"branch": "moe", "weights": false, "scaled": false, "width": 6144, "max_rows": 64, "eps": 1e-12, "post_norm": "weighted", "out_norm": "weighted", "swap_add": false, "outputs": ["out", "x"]}},
     "sizes": {"Rows": 32},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_120a", "name": "", "units": 128, "bandwidth": 273000000000.0}},
@@ -849,21 +853,6 @@
     "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate", "entry": "cuda_rgn_small_t1_gen_f32"}},
-    "tol": {"abs": 0.0001, "peak": 0.0}
-  },
-  {
-    "name": "small_one_sm_1",
-    "graph": {"gate": {"branch": "one", "weights": false, "scaled": false, "width": 8192, "max_rows": 16, "eps": 1e-06, "post_norm": "weighted", "out_norm": "weighted", "swap_add": false, "outputs": ["out", "x"]}},
-    "sizes": {"Rows": 1},
-    "platform": {"mock": {"backend": "cuda", "arch": "sm_75", "name": "", "units": 1, "bandwidth": 273000000000.0}},
-    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
-    "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
-    "want": {"pick": {"kernel": "cuda_post_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_post_f32"}},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {

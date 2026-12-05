@@ -447,6 +447,7 @@
   },
   {
     "name": "row4_hc_inject_r33_n3_k264",
+    "reason": "n 3 is under MAX_N 4 and k 264 is under one 2048 step: the c < n and k tails",
     "graph": {"narrow": {"k": 264, "n": 3, "epi": "hc_inject", "prep": false, "batch": 0, "keep_product": false, "max_rows": 4096}},
     "sizes": {"Rows": 33},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121a", "name": "NVIDIA GB10", "units": 48, "bandwidth": 251000000000.0, "group_bytes": 98304, "bf16_tile": [16, 8, 16]}},

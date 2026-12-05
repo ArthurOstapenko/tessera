@@ -225,6 +225,7 @@
   },
   {
     "name": "pre_96_48_r33_f_bf16",
+    "reason": "rows 33 and rank 48 fill part of a tile: the x_ok row and k_ok tails",
     "graph": {"hc_mix": {"part": "pre", "hidden": 96, "rank": 48, "inject": 4, "batch": 0, "bf16_down": false, "bf16_hn": false, "bf16_weights": true, "max_rows": 2048}},
     "sizes": {"Rows": 33},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -447,6 +448,7 @@
   },
   {
     "name": "up_96_48_r1_ff_exact",
+    "reason": "rank 48 leaves lanes with i0 past k: the ok0 guard of the m1 decode loop",
     "graph": {"hc_mix": {"part": "up_mix", "hidden": 96, "rank": 48, "inject": 0, "batch": 0, "bf16_down": false, "bf16_hn": false, "bf16_weights": true, "max_rows": 2048}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
@@ -477,6 +479,7 @@
   },
   {
     "name": "up_96_48_r33_ff_bf16",
+    "reason": "rows 33 and rank 48 fill part of a tile: the x_ok row and k_ok tails",
     "graph": {"hc_mix": {"part": "up_mix", "hidden": 96, "rank": 48, "inject": 0, "batch": 0, "bf16_down": false, "bf16_hn": false, "bf16_weights": true, "max_rows": 2048}},
     "sizes": {"Rows": 33},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},

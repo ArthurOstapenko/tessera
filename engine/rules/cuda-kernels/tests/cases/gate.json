@@ -292,21 +292,6 @@
     "tol": {"abs": 0.02, "peak": 0.0}
   },
   {
-    "name": "mm_r64_w2304_bf16_slots",
-    "graph": {"gate_blend": {"width": 2304, "gates": "matmul", "rank": 64, "slots": 4, "slot": 2, "norm": true, "max_rows": 4096}},
-    "sizes": {"Rows": 2048},
-    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "group_bytes": 98304, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
-    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "bf16",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
-    "gain": {"inputs": 0.25, "weights": 0.25},
-    "spread": [["norm", 0.875, 0.375]],
-    "want": {"pick": {"kernel": "cuda_gate_mm_norm", "entry": "cuda_gate_mm_norm_r8_64_k"}},
-    "tol": {"abs": 0.02, "peak": 0.0}
-  },
-  {
     "name": "mm_r64_w256_f32norm_slots",
     "graph": {"gate_blend": {"width": 256, "gates": "matmul", "rank": 64, "slots": 4, "slot": 2, "norm": true, "max_rows": 4096}},
     "sizes": {"Rows": 2057},
@@ -576,6 +561,7 @@
   },
   {
     "name": "rocm_norm_sub_wide_r2",
+    "reason": "width 5120 exceeds GATE_THREADS * GATE_MAX_REG: the strided loop, not registers",
     "graph": {"gate_blend": {"width": 5120, "gates": "sub", "rank": 0, "slots": 0, "slot": 0, "norm": true, "max_rows": 2048}},
     "sizes": {"Rows": 2},
     "platform": {"mock": {"backend": "rocm", "arch": "gfx1151", "name": "Radeon 8060S Graphics", "units": 20, "bandwidth": 64000000000.0, "group_bytes": 65536}},

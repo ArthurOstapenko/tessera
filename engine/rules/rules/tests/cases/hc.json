@@ -16,6 +16,7 @@
   },
   {
     "name": "block_32",
+    "reason": "hidden 32 is a multiple of 4: the wide _x4 kernels",
     "graph": {"hyper": {"rows": 3, "count": 4, "hidden": 32, "bounded": false, "head": false}},
     "sizes": {},
     "platform": "host",

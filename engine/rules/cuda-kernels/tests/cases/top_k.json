@@ -74,6 +74,7 @@
   },
   {
     "name": "wide_row_r256_w16384_k256",
+    "reason": "width 16384 equals MIN_ROW_WIDTH: the narrowest width that picks the row path",
     "graph": {"wide_top_k": {"max_rows": 256, "max_width": 16384, "top_k": 256}},
     "sizes": {"Rows": 256, "Context": 16384},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "NVIDIA RTX PRO 6000", "units": 188, "bandwidth": 1800000000000.0, "group_bytes": 32768}},
@@ -119,6 +120,7 @@
   },
   {
     "name": "wide_split_r8_w16384_k64",
+    "reason": "rows 8 read past row 0: the per-row histogram and candidate offsets",
     "graph": {"wide_top_k": {"max_rows": 8, "max_width": 16384, "top_k": 64}},
     "sizes": {"Rows": 8, "Context": 16384},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "NVIDIA RTX PRO 6000", "units": 188, "bandwidth": 1800000000000.0, "group_bytes": 32768}},
