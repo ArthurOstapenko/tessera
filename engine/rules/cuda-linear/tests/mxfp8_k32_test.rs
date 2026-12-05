@@ -5,7 +5,7 @@ mod common;
 use tessera_cuda_linear as _;
 
 use common::{assert_close, cuda_asked, gpu_out, names, rand_tensor, ref_out, step_entry};
-use common::{step_text, try_cuda_runner, with_knobs};
+use common::{cuda_runner, step_text, with_knobs};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
@@ -97,7 +97,7 @@ fn mm_graph(n: u64, k: u64) -> Graph {
 }
 
 fn cuda_live() -> Option<Settings> {
-    try_cuda_runner()
+    cuda_runner()
         .filter(|(_, gpu)| gpu.bf16_tile().is_some())
         .map(|(set, _)| set)
 }

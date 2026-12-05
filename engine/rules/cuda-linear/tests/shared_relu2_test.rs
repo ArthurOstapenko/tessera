@@ -452,7 +452,7 @@ fn check_cuda_range(dn: bool, scale: f32) {
     }
     // Exercises FP16 overflow (large) and underflow (tiny) scaling.
     for (m, bf) in [(1u64, false), (1, true), (16, true), (64, true)] {
-        if m >= 32 && !has_mx8(&gpu) {
+        if m >= 17 && !has_mx8(&gpu) {
             continue;
         }
         let (base, plan, _uplan) = parity_plans(&gpu, dn, m, bf);

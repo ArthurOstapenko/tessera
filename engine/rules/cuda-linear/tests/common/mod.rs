@@ -89,33 +89,24 @@ pub fn step_text(step: &Step) -> &'static str {
 }
 
 pub fn cuda_settings() -> Option<Settings> {
+    tessera_gpukit::testing::require_gpu();
     (picked() == Some(Backend::Cuda))
         .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
         .flatten()
 }
 
 pub fn cuda_settings_strict() -> Option<Settings> {
-    (picked() == Some(Backend::Cuda)).then(|| cuda_settings().expect("cuda"))
-}
-
-fn probe_cuda_runner(strict: bool) -> Option<(Settings, Platform)> {
-    let set = cuda_settings()?;
-    let g = linear(&[Dim::bounded(Rows, 256)], 64, 64);
-    let plan = lower(&g, 0, &[(Rows, 1)], &Device::guess(&set));
-    let opened = if strict {
-        open(plan.unwrap(), &set).unwrap()
-    } else {
-        open(plan.ok()?, &set).ok()?
-    };
-    Some((set, opened.platform()))
+    let set = cuda_settings();
+    assert!(set.is_some() || picked() != Some(Backend::Cuda), "cuda");
+    set
 }
 
 pub fn cuda_runner() -> Option<(Settings, Platform)> {
-    probe_cuda_runner(true)
-}
-
-pub fn try_cuda_runner() -> Option<(Settings, Platform)> {
-    probe_cuda_runner(false)
+    let set = cuda_settings()?;
+    let g = linear(&[Dim::bounded(Rows, 256)], 64, 64);
+    let plan = lower(&g, 0, &[(Rows, 1)], &Device::guess(&set)).unwrap();
+    let platform = open(plan, &set).unwrap().platform();
+    Some((set, platform))
 }
 
 pub fn with_knobs(mut dev: Device, kernel: &str, kvs: &[&str]) -> Device {
