@@ -154,14 +154,20 @@ macro_rules! table {
                 count: |c, _| c.tally(special(1.0), true),
             }
             Cos = fn cos(f32) -> f32 {
-                device: define("f_cos(x)", "precise::cos(x)", "cosf(x)"),
+                device: spelled(
+                    "#define f_cos(x) precise::cos(x)\n",
+                    &hip("#define f_cos(x) cosf(x)\n", CUDA_COS),
+                ),
                 text: |p, args| p.spell("f_cos", args),
                 wgsl: call("f_cos(x: f32)", "f32", "cos(x)"),
                 host: |g, args, mask| g.unary(args, mask, f32::cos),
                 count: |c, _| c.tally(special(1.0), true),
             }
             Sin = fn sin(f32) -> f32 {
-                device: define("f_sin(x)", "precise::sin(x)", "sinf(x)"),
+                device: spelled(
+                    "#define f_sin(x) precise::sin(x)\n",
+                    &hip("#define f_sin(x) sinf(x)\n", "#define f_sin(x) f_trig(x, 1)\n"),
+                ),
                 text: |p, args| p.spell("f_sin", args),
                 wgsl: call("f_sin(x: f32)", "f32", "sin(x)"),
                 host: |g, args, mask| g.unary(args, mask, f32::sin),

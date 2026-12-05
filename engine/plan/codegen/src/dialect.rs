@@ -302,6 +302,79 @@ const CUDA_TO_F16: &str = "f_fn u32 f_f16_bits(float x) {
 #define f_to_f16(x) f_f16_bits(x)
 ";
 
+/// Register-only CUDA trig avoiding libdevice's 32B local-memory reduction frame.
+const CUDA_COS: &str = "f_fn float f_trig(float ang, int want_sin) {
+    float abs_a = fabsf(ang);
+    int k;
+    float z;
+    if (abs_a < 105615.0f) {
+        k = __float2int_rn(ang * __uint_as_float(0x3f22f983u));
+        float kf = (float)k;
+        z = fmaf(kf, __uint_as_float(0xbfc90fdau), ang);
+        z = fmaf(kf, __uint_as_float(0xb3a22168u), z);
+        z = fmaf(kf, __uint_as_float(0xa7c234c5u), z);
+    } else if (!(abs_a < __uint_as_float(0x7f800000u))) {
+        k = 0;
+        z = ang * 0.0f;
+    } else {
+        u32 bits = __float_as_uint(ang);
+        u32 m = (bits << 8u) | 0x80000000u;
+        u32 exp_bits = (bits >> 23u) & 0xffu;
+        u32 sh = exp_bits & 31u;
+        u32 q = ((exp_bits & 224u) - 128u) >> 5u;
+        u32 need = 6u - ((q > 4u) ? 4u : q);
+        u32 w0 = 0u, w1 = 0u, w2 = 0u;
+        u64 c = 0ull;
+        const u32 tab[6] = {
+            0x3c439041u, 0xdb629599u, 0xf534ddc0u,
+            0xfc2757d1u, 0x4e441529u, 0xa2f9836eu
+        };
+#pragma unroll
+        for (u32 i = 0u; i < 6u; i++) {
+            u64 t = (u64)tab[i] * (u64)m + c;
+            c = t >> 32;
+            if (i <= need) {
+                w2 = w1;
+                w1 = w0;
+                w0 = (u32)t;
+            }
+        }
+        if (need == 6u) {
+            w2 = w1;
+            w1 = w0;
+            w0 = (u32)c;
+        }
+        if (sh != 0u) {
+            w0 = __funnelshift_l(w1, w0, sh);
+            w1 = __funnelshift_l(w2, w1, sh);
+        }
+        u32 hi = w0 >> 30u;
+        u32 f0 = __funnelshift_l(w1, w0, 2u);
+        u32 f1 = w1 << 2u;
+        int ki = (int)(hi + (f0 >> 31u));
+        k = ((int)bits < 0) ? -ki : ki;
+        u32 sgn = f0 ^ bits;
+        u32 mask = (u32)((int)f0 >> 31);
+        u64 mag = ((u64)(f0 ^ mask) << 32) | (u64)(f1 ^ mask);
+        float zr = (float)((double)(long long)mag * __longlong_as_double(0x3bf921fb54442d19ll));
+        z = ((int)sgn < 0) ? -zr : zr;
+    }
+    float z2 = z * z;
+    int odd = (k & 1) != 0;
+    float pc = fmaf(z2, __uint_as_float(0x37cbac00u), __uint_as_float(0xbab607edu));
+    pc = fmaf(pc, z2, __uint_as_float(0x3d2aaabbu));
+    pc = fmaf(pc, z2, __uint_as_float(0xbeffffffu));
+    float cv = fmaf(pc, fmaf(z2, 1.0f, 0.0f), 1.0f);
+    float ps = fmaf(__uint_as_float(0xb94d4153u), z2, __uint_as_float(0x3c0885e4u));
+    ps = fmaf(ps, z2, __uint_as_float(0xbe2aaaa8u));
+    float sv = fmaf(ps, fmaf(z2, z, 0.0f), z);
+    float v = (odd ^ want_sin) ? sv : cv;
+    int neg = want_sin ? (k & 2) : ((k + 1) & 2);
+    return neg ? (0.0f - v) : v;
+}
+#define f_cos(x) f_trig(x, 0)
+";
+
 /// `f_{call}(x)` by soft rounding, or native HIP/CUDA text.
 fn rounded_with(
     call: &str,
