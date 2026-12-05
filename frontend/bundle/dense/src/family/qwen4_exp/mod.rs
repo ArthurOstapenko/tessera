@@ -47,9 +47,11 @@ fn rule_maker(slices: &[Slice]) -> impl Fn(&Config, bool) -> Vec<Rule> + use<> {
     move |c, rotated| rules_for(c, rotated, prefix, &shared)
 }
 
+/// Default Qwen4 KFly meld layers for sidecars naming none.
+pub const KFLY_MELD_TAPS: &str = "3,11,19,27,35,39";
+
 fn read_kfly_meld_sidecar(dir: &Path) -> Result<Option<(KflyMeldConfig, Box<dyn Offer>)>> {
-    let Some((mode_str, tap_layers, head_lock, offer)) =
-        read_kfly_sidecar(dir, "3,11,19,27,35,39")?
+    let Some((mode_str, tap_layers, head_lock, offer)) = read_kfly_sidecar(dir, KFLY_MELD_TAPS)?
     else {
         return Ok(None);
     };
