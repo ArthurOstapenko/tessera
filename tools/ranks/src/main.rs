@@ -22,7 +22,7 @@ use tessera_models::preset;
 use tessera_run::{Rank, Run, sum_wire};
 
 const USAGE: &str = "tessera-ranks --rank N (--addrs HOST:PORT,... | --shm PATH --ranks N)
-  [--model NAME] [--fixture DIR] [--listen ADDR] [--backend host|gpu] [--parts 3,1]
+  [--model NAME] [--fixture DIR] [--listen ADDR] [--backend host|cpu|cuda|rocm|metal] [--parts 3,1]
   [--form q8_0] [--verbs DEV[:GID],... | --ring PREVDEV,.../NEXTDEV,...] [--repeat N]
   [--stub ROUNDS] [--size FLOATS] [--sched auto|fanout|rounds|butterfly] [--shape KERNEL:KNOB=N]... [--sums host|grid|arx|p2p]
   [--sum-wire f32|bf16|f16|fp8] [--recipe DIR] [--require-favored]
@@ -47,7 +47,8 @@ struct Args {
     model: String,
     fixture: Option<PathBuf>,
     listen: Option<SocketAddr>,
-    host: bool,
+    /// A `TESSERA_BACKEND` value from `--backend`.
+    backend: Option<Pick>,
     parts: Vec<u32>,
     /// A form every weight takes, instead of the file's.
     form: Option<String>,
@@ -91,7 +92,7 @@ fn parse(mut given: impl Iterator<Item = String>) -> Option<Args> {
         model: "qwen3".into(),
         fixture: None,
         listen: None,
-        host: false,
+        backend: None,
         parts: Vec::new(),
         form: None,
         repeat: 1,
@@ -122,7 +123,7 @@ fn parse(mut given: impl Iterator<Item = String>) -> Option<Args> {
             "--model" => args.model = value,
             "--fixture" => args.fixture = Some(value.into()),
             "--listen" => args.listen = Some(value.parse().ok()?),
-            "--backend" => args.host = value == "host" || value == "cpu",
+            "--backend" => args.backend = Some(tessera_frontend_settings::chosen(Some(&value))?),
             "--form" => args.form = Some(value),
             "--repeat" => args.repeat = value.parse().ok().filter(|n| *n > 0)?,
             "--sums" => args.sums = sums_flag(&value)?,
@@ -173,6 +174,8 @@ mod eg2_test;
 mod ergo_test;
 #[cfg(test)]
 mod mla_test;
+#[cfg(test)]
+mod parse_test;
 
 fn main() -> ExitCode {
     let Some(args) = parse(std::env::args().skip(1)) else {
@@ -291,8 +294,8 @@ fn join(
 
 fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut settings = tessera_frontend_settings::read();
-    if args.host {
-        settings.backend = Pick::Cpu;
+    if let Some(pick) = args.backend {
+        settings.backend = pick;
     }
     let fixture = match &args.fixture {
         Some(dir) => dir.clone(),
@@ -343,7 +346,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         g.weights.len()
     );
 
-    let device = device(&settings, pins, ranks, args.host).as_rank(args.rank);
+    let device = device(&settings, pins, ranks, settings.gpu().is_none()).as_rank(args.rank);
     let device = device.uneven(parts.0);
     let sizes = [(Seqs, 1), (Context, n as u64)];
     let (transport, grid) = join(args, &settings)?;

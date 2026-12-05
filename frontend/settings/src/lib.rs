@@ -68,7 +68,7 @@ fn decide(
 }
 
 /// A `TESSERA_BACKEND` value this build can use, if any.
-fn chosen(value: Option<&str>) -> Option<Pick> {
+pub fn chosen(value: Option<&str>) -> Option<Pick> {
     match value? {
         "host" => return Some(Pick::Host),
         "cpu" => return Some(Pick::Cpu),
