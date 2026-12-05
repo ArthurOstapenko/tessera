@@ -97,3 +97,13 @@ fn engram_keys_split() {
         .unwrap();
     assert!(err.contains("engram_fp8_embedding"), "{err}");
 }
+
+#[test]
+fn kfly_taps_checked() {
+    let dir = tessera_testkit::Scratch::new("kfly-taps");
+    let mut st = St::default();
+    st.meta(serde_json::json!({"mode": "hid", "tap_layers": "3,x"}));
+    st.zeros("kfly.w", "F32", &[1])
+        .write(&dir.join("kfly-meld.safetensors"));
+    assert!(read_kfly_sidecar(&dir, "1").is_err());
+}

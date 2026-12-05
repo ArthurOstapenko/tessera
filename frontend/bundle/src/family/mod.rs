@@ -136,40 +136,24 @@ pub(crate) fn read_kfly_sidecar(
     dir: &Path,
     default_taps: &str,
 ) -> Result<Option<KflySidecar>, Box<dyn Error + Send + Sync>> {
-    use std::io::Read;
     for rel in KFLY_MELD_SIDECARS {
         let p = dir.join(rel);
         if !p.is_file() {
             continue;
         }
-        let mut f = std::fs::File::open(&p)?;
-        let mut len_buf = [0u8; 8];
-        f.read_exact(&mut len_buf)?;
-        let mut hdr = vec![0u8; u64::from_le_bytes(len_buf) as usize];
-        f.read_exact(&mut hdr)?;
-        let v: serde_json::Value = serde_json::from_slice(&hdr)?;
-        let meta = v
-            .get("__metadata__")
-            .ok_or("kfly-meld missing __metadata__")?;
-        let mode = meta
-            .get("mode")
-            .and_then(|x| x.as_str())
+        let file = tessera_checkpoint::File::open(&p)?;
+        let mode = file
+            .meta("mode")
             .ok_or("kfly-meld missing mode")?
             .to_string();
-        let taps = meta
-            .get("tap_layers")
-            .and_then(|x| x.as_str())
-            .unwrap_or(default_taps)
-            .split(",")
-            .filter_map(|s| s.trim().parse::<u64>().ok())
-            .collect();
-        let head_lock = meta.get("head_lock").and_then(|x| x.as_str()) == Some("true");
-        return Ok(Some((
-            mode,
-            taps,
-            head_lock,
-            tessera_checkpoint::open(&p, None)?,
-        )));
+        let mut taps = Vec::new();
+        for tap in file.meta("tap_layers").unwrap_or(default_taps).split(',') {
+            let tap = tap.trim();
+            taps.push(tap.parse().map_err(|_| format!("kfly-meld tap {tap:?}"))?);
+        }
+        let head_lock = file.meta("head_lock") == Some("true");
+        let offer = tessera_checkpoint::open(&p, None)?;
+        return Ok(Some((mode, taps, head_lock, offer)));
     }
     Ok(None)
 }
