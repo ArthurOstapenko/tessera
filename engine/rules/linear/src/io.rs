@@ -115,12 +115,16 @@ pub fn epi_accepts(
 }
 
 pub fn push_epi_reads(reads: &mut Vec<f64>, mode: u32, o_bf16: bool, m: usize, n: usize) {
-    let o_elem = if o_bf16 { 2 } else { 4 };
+    push_epi_reads_sized(reads, mode, if o_bf16 { 2.0 } else { 4.0 }, m, n);
+}
+
+/// Operand reads for `mode`, at `o_elem` bytes per operand element.
+pub fn push_epi_reads_sized(reads: &mut Vec<f64>, mode: u32, o_elem: f64, m: usize, n: usize) {
     if per_out(mode) {
-        reads.push((o_elem * m * n) as f64);
+        reads.push(o_elem * (m * n) as f64);
     }
     if per_col(mode) {
-        reads.push((o_elem * n) as f64);
+        reads.push(o_elem * n as f64);
     }
     if has_bias2(mode) {
         let b_elem = if bias_bf16(mode) { 2 } else { 4 };

@@ -404,7 +404,7 @@ pub(crate) fn peel_rms(tree: &Tree, raw_x: T, k: usize) -> Option<(T, f32)> {
     let Term::Stage(Stage::Rms { eps }) = &x_node.term else {
         return None;
     };
-    if *eps < 0.0 {
+    if !eps.is_finite() || *eps < 0.0 {
         return None;
     }
     let &x_in = x_node.args.first()?;

@@ -707,3 +707,23 @@ fn bf16_norm_blk_knobs() {
         assert_eq!(ns.starts_with("#define MM_NORM_BLK 5\n"), want);
     }
 }
+
+#[test]
+fn mx8_epilogue_reads() {
+    let base = linear(&[Dim::bounded(Rows, 512)], 6144, 6144);
+    let out_ty = base.nodes[base.entries[0].outputs[0].node.0 as usize]
+        .ty
+        .clone();
+    let gated = |act| {
+        with_stage(
+            with_stage(base.clone(), Stage::Act(act), None),
+            Stage::Mul,
+            Some(out_ty.clone()),
+        )
+    };
+    let (add, bias) = (with_epi(base.clone(), 1), with_epi(base.clone(), 2));
+    for g in [add, bias, gated(Act::Sigmoid), gated(Act::Tanh)] {
+        let (_, entry, _, load) = mm_draft(&g, 256, "mxfp8", Knobs::default(), true).expect("mx8");
+        assert_eq!(load.reads.len(), 3, "{entry}");
+    }
+}

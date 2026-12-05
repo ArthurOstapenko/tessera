@@ -119,3 +119,16 @@ fn f32_narrow_rms_parity() {
         ],
     );
 }
+
+#[test]
+fn narrow_bad_eps() {
+    for eps in [f32::NAN, f32::INFINITY] {
+        let plan = lower(
+            &f32_mm_graph(8, 12288, Some(eps)),
+            0,
+            &[(Rows, 1)],
+            &cuda_sm120(),
+        );
+        assert_eq!(plan.unwrap().steps.len(), 2, "eps {eps} fused");
+    }
+}

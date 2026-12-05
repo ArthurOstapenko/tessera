@@ -258,11 +258,7 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
         k.form.bytes(k.n * k.k) as f64,
         (4 * mxfp8_pre_len(k.m, k.k)) as f64,
     ];
-    if matches!(k.mode, 1 | 3 | 4) {
-        reads.push(o_elem * (k.m * k.n) as f64);
-    } else if k.mode == 2 {
-        reads.push(o_elem * k.n as f64);
-    }
+    push_epi_reads_sized(&mut reads, k.mode, o_elem, k.m, k.n);
     let k512 = k.r64 && r64_is_k512(k.k, k.ks);
     let step = if k512 { 512.0 } else { 128.0 };
     let mut load = Load {
@@ -362,11 +358,7 @@ fn mx8_red_load(r: &Mxfp8Reduce, _: usize) -> Option<Load> {
     let o_elem = r.o_io.elem_bytes();
     let y_elem = r.y_io.elem_bytes();
     let mut reads = vec![(4 * r.ks * r.m * r.n) as f64];
-    if matches!(r.mode, 1 | 3 | 4) {
-        reads.push(o_elem * (r.m * r.n) as f64);
-    } else if r.mode == 2 {
-        reads.push(o_elem * r.n as f64);
-    }
+    push_epi_reads_sized(&mut reads, r.mode, o_elem, r.m, r.n);
     Some(Load {
         threads: (r.n / 4).div_ceil(256) * r.m * 256,
         group: 256,
