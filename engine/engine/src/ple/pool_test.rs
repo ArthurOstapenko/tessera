@@ -1,4 +1,4 @@
-use super::pool::{MultiSpan, ReadPool, ReadTask, Span, drain_spans, read_multi};
+use super::pool::{MultiSpan, ReadPool, ReadTask, drain_spans, read_multi};
 use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -6,14 +6,14 @@ use std::sync::{Barrier, OnceLock};
 use std::time::Duration;
 use tessera_testkit::Scratch;
 
-fn spans_of(count: usize, width: usize) -> Vec<Span> {
+fn multi_spans(file: &File, buf: &mut [u8], count: usize, width: usize) -> Vec<MultiSpan> {
     (0..count)
-        .map(|i| Span {
+        .map(|i| MultiSpan {
+            file,
             at: (i * width) as u64,
             bytes: width,
-            buf_off: i * width,
-            start: i,
-            end: i + 1,
+            // SAFETY: Each span covers a disjoint `width`-byte slice of `buf`.
+            dst: unsafe { buf.as_mut_ptr().add(i * width) },
         })
         .collect()
 }
@@ -25,7 +25,6 @@ fn ple_pool_partial_startup() {
     let raw: Vec<u8> = (0u8..=255).collect();
     std::fs::write(&path, &raw).unwrap();
     let file = File::open(&path).unwrap();
-    let spans = spans_of(16, 16);
 
     for allow in [1usize, 0] {
         let mut spawned = 0usize;
@@ -43,7 +42,8 @@ fn ple_pool_partial_startup() {
         );
         assert_eq!(pool.worker_count(), allow);
         let mut buf = vec![0u8; raw.len()];
-        pool.read_spans(&file, &spans, &mut buf).unwrap();
+        let spans = multi_spans(&file, &mut buf, 16, 16);
+        pool.read_multi(&spans).unwrap();
         assert_eq!(buf, raw);
     }
 }
@@ -72,17 +72,16 @@ fn ple_pool_worker_unwind() {
     let raw = vec![0x5Au8; 64];
     std::fs::write(&path, &raw).unwrap();
     let file = File::open(&path).unwrap();
-    let spans = spans_of(4, 16);
-
     let pool = ReadPool::new_with(
         2,
         |f| std::thread::Builder::new().spawn(f),
         panicking_worker,
     );
     let mut buf = vec![0u8; raw.len()];
-    assert!(pool.read_spans(&file, &spans, &mut buf).is_err());
+    let spans = multi_spans(&file, &mut buf, 4, 16);
+    assert!(pool.read_multi(&spans).is_err());
     assert!(SURVIVOR_DONE.load(Ordering::Acquire));
-    assert!(pool.read_spans(&file, &spans, &mut buf).is_err());
+    assert!(pool.read_multi(&spans).is_err());
     drop(pool);
 }
 
@@ -125,15 +124,7 @@ fn ple_read_multi_threshold() {
     let mut pool = None;
     for count in [1usize, 16, 256, 300] {
         let mut buf = vec![0u8; count * 16];
-        let spans: Vec<MultiSpan> = (0..count)
-            .map(|i| MultiSpan {
-                file: &file,
-                at: (i * 16) as u64,
-                bytes: 16,
-                // SAFETY: Each span covers a disjoint 16-byte slice of `buf`.
-                dst: unsafe { buf.as_mut_ptr().add(i * 16) },
-            })
-            .collect();
+        let spans = multi_spans(&file, &mut buf, count, 16);
         read_multi(&mut pool, &spans).unwrap();
         assert_eq!(buf, raw[..count * 16]);
     }
