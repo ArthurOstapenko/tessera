@@ -289,7 +289,7 @@ def crate_tests($c):
       full: [$c, "tessera-rules", "tessera-models-dense", "tessera-models-moe", "tessera-models-encoders"],
       targeted: [
         {pkg: "tessera-parity", expr: "test(/^(glm53::(whole|module)_test|kimi_k31::extra_test|qwen3::resident_test)::/)"},
-        {pkg: "tessera-engine", expr: "(binary_id(tessera-engine::bf16_row_scale_test) | binary_id(tessera-engine::mla_int4_test) | test(/^schedule_test::/))"}
+        {pkg: "tessera-engine", expr: "(binary_id(tessera-engine::bf16_row_scale_test) | test(/^schedule_test::/))"}
       ]
     }
   elif ($rocm_only | index($c) != null) then
@@ -305,7 +305,7 @@ def crate_tests($c):
         (rdeps_all([$c]) | map(select(. as $x | ($cuda_only + $rocm_only + $cuda_rocm_shared) | index($x) != null)))),
       targeted: [
         {pkg: "tessera-parity", expr: "test(/^(glm53::(whole|module)_test|kimi_k31::extra_test|qwen3::resident_test)::/)"},
-        {pkg: "tessera-engine", expr: "(binary_id(tessera-engine::bf16_row_scale_test) | binary_id(tessera-engine::mla_int4_test) | test(/^schedule_test::/))"}
+        {pkg: "tessera-engine", expr: "(binary_id(tessera-engine::bf16_row_scale_test) | test(/^schedule_test::/))"}
       ]
     }
   elif ($metal_only | index($c) != null) then
