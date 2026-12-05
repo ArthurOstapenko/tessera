@@ -110,7 +110,7 @@ pub enum Target {
 }
 
 /// A GPU platform the pick check imitates.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mock {
     pub backend: String,
@@ -350,10 +350,7 @@ impl Case {
     pub fn own_chip(&self, arch: &str) -> bool {
         match &self.platform {
             Target::Host => true,
-            Target::Mock(m) => {
-                let limits = [m.lanes, m.group_threads, m.group_bytes];
-                m.arch == arch && limits.iter().all(Option::is_none)
-            }
+            Target::Mock(m) => m.arch == arch && !m.limited(),
         }
     }
 
@@ -446,11 +443,23 @@ impl Case {
 }
 
 impl Mock {
-    /// The shared GPU base, then this case's fields.
-    pub fn platform(&self) -> Result<Platform, String> {
-        if Backend::named(&self.backend).is_none() {
-            return Err(format!("no backend named {}", self.backend));
-        }
+    /// Whether a limit differs from the shared base.
+    pub fn limited(&self) -> bool {
+        let base = Mock {
+            lanes: None,
+            group_threads: None,
+            group_bytes: None,
+            ..self.clone()
+        };
+        let of = |m: &Mock| {
+            let l = m.limits();
+            (l.lanes, l.group_threads, l.group_bytes)
+        };
+        of(self) != of(&base)
+    }
+
+    /// The shared base limits, then this case's limits.
+    fn limits(&self) -> Limits {
         let mut limits = Limits::assumed();
         limits.group_bytes = 48 * 1024;
         limits.dynamic_group_bytes = 99 * 1024;
@@ -463,7 +472,20 @@ impl Mock {
         if let Some(bytes) = self.group_bytes {
             limits.group_bytes = bytes;
         }
-        let mut plat = Platform::assumed(limits);
+        limits
+    }
+
+    /// The shared GPU base, then this case's fields.
+    pub fn platform(&self) -> Result<Platform, String> {
+        if Backend::named(&self.backend).is_none() {
+            return Err(format!("no backend named {}", self.backend));
+        }
+        // `sm_121a` is a compile target. The platform is `sm_121`.
+        if self.backend == "cuda" && self.arch.ends_with('a') {
+            let arch = self.arch.trim_end_matches('a');
+            return Err(format!("arch {}: write {arch}", self.arch));
+        }
+        let mut plat = Platform::assumed(self.limits());
         plat.backend.clone_from(&self.backend);
         plat.arch.clone_from(&self.arch);
         plat.name.clone_from(&self.name);

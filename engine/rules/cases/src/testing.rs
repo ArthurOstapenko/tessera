@@ -28,6 +28,7 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
     let (mut owed, mut ran): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
     let groups = groups(&cases);
     let mut failed = dominance(&cases, &groups);
+    let mut elsewhere = 0;
     for case in &cases {
         let g = case.graph.build();
         let picked = match check::pick(case, &g) {
@@ -45,6 +46,7 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
             Ok(live) if live.ran > 0 => ran.extend(&picked),
             Ok(live) if !live.foreign.is_empty() => {
                 println!("{}: other chip {}", case.name, live.foreign.join(" "));
+                elsewhere += 1;
             }
             Ok(_) if needs_gpu(case) => {
                 failed.push(format!(
@@ -57,6 +59,7 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
             Err(e) => failed.push(format!("{}: parity: {e}", case.name)),
         }
     }
+    println!("{elsewhere} cases left parity to another chip");
     let registered = rules();
     for name in ours {
         if !registered.iter().any(|r| r.name == *name) {
