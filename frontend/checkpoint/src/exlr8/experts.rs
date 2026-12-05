@@ -4,7 +4,7 @@ use super::format::{Xxh64, coded, read_checksums};
 use super::qheal::View;
 use crate::file::{Error, File};
 use crate::offer::{Offer, Slice, Stored};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tessera_engine::storage::Form;
 use tessera_engine::trellis::{self, Codebook};
 
@@ -53,6 +53,68 @@ pub(crate) struct Widths {
     map: HashMap<(usize, bool, Proj), Width>,
 }
 
+/// Dense and expert widths from one exlr8 manifest.
+#[derive(Default)]
+pub struct Manifest {
+    /// Dense widths by layer, then matrix.
+    pub(crate) dense: BTreeMap<usize, BTreeMap<String, u32>>,
+    pub(crate) experts: Widths,
+}
+
+impl Manifest {
+    /// Parses manifest JSON text.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let m: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        Self::read(&m)
+    }
+
+    /// Reads the `dense` and `layers` entries of a decoded manifest.
+    pub(crate) fn read(m: &serde_json::Value) -> Result<Self, String> {
+        let mut out = Self::default();
+        if let Some(layers) = m["dense"].as_object() {
+            for (layer, matrices) in layers {
+                let layer: usize = layer.parse().map_err(|_| format!("layer {layer}"))?;
+                let Some(matrices) = matrices.as_object() else {
+                    continue;
+                };
+                let widths = out.dense.entry(layer).or_default();
+                for (matrix, k) in matrices {
+                    let k = k
+                        .as_u64()
+                        .ok_or_else(|| format!("{layer}.{matrix} width"))?;
+                    widths.insert(matrix.clone(), k as u32);
+                }
+            }
+        }
+        out.experts.parse(&m["layers"])?;
+        Ok(out)
+    }
+
+    /// Dense widths by layer, then matrix.
+    pub fn dense(&self) -> &BTreeMap<usize, BTreeMap<String, u32>> {
+        &self.dense
+    }
+
+    /// Whether a load reads expert file `name`, default width `k`.
+    pub fn reads_expert(&self, name: &str, k: u32) -> bool {
+        let Some(stem) = name.strip_suffix(".safetensors") else {
+            return false;
+        };
+        let Some(layer) = file_layer(stem) else {
+            return false;
+        };
+        if stem == index_file(layer) {
+            return true;
+        }
+        for k2 in self.experts.reads(layer, k * 2) {
+            if stem == codes_file(layer, k2) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Trellis forms for one layer's routed and shared projections.
 pub(crate) struct Forms {
     pub(crate) routed: [Option<&'static dyn Form>; 3],
@@ -60,10 +122,6 @@ pub(crate) struct Forms {
 }
 
 impl Widths {
-    pub(crate) fn clear(&mut self) {
-        self.map.clear();
-    }
-
     pub(crate) fn layers(&self) -> Vec<usize> {
         let mut out: Vec<usize> = self.map.keys().map(|&(l, _, _)| l).collect();
         out.sort_unstable();
@@ -94,6 +152,31 @@ impl Widths {
             Width::Uniform(_) => None,
             Width::PerExpert(each) => Some(each),
         }
+    }
+
+    /// Half-bit widths a load reads for `layer`, with routed `default`.
+    pub(crate) fn reads(&self, layer: usize, default: u32) -> BTreeSet<u32> {
+        let mut projs = Vec::new();
+        for p in Proj::ALL {
+            let listed = |shared| self.map.contains_key(&(layer, shared, p));
+            if listed(false) || listed(true) {
+                projs.push(p);
+            }
+        }
+        if projs.is_empty() {
+            projs = Proj::ALL.to_vec();
+        }
+        let mut out = BTreeSet::new();
+        for p in projs {
+            match self.mixed(layer, p) {
+                Some(each) => out.extend(each.iter().copied()),
+                None => {
+                    out.insert(self.get(layer, false, p, default));
+                }
+            }
+            out.insert(self.get(layer, true, p, default));
+        }
+        out
     }
 
     /// Checks manifest projections against `projs`, reporting if shared.
@@ -249,6 +332,12 @@ fn collect_width(val: &serde_json::Value, seen: &mut Option<u32>) -> Result<(), 
 /// A layer's index file: side data for every width.
 pub(crate) fn index_file(layer: usize) -> String {
     format!("experts/exlr8-layer-{layer:03}.index")
+}
+
+/// The layer of an index or codes file stem.
+pub(crate) fn file_layer(stem: &str) -> Option<usize> {
+    let rest = stem.strip_prefix("experts/exlr8-layer-")?;
+    rest.split_once('.')?.0.parse().ok()
 }
 
 /// A layer's trellis codes at half-bit width `k2`.

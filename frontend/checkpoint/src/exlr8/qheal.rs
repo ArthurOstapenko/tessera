@@ -1,6 +1,6 @@
 //! Single-file safetensors manifests with qheal tensor overrides.
 
-use super::experts;
+use super::experts::{self, Manifest};
 use super::format;
 use super::shard::Dense;
 use crate::file::{Error, File};
@@ -282,19 +282,15 @@ pub(crate) fn apply_meta(
             return Err(bad(format!("needs trellis {need}: this engine lacks it")));
         }
     }
+    let manifest = Manifest::read(m).map_err(bad)?;
     dense.widths.clear();
-    dense.experts.clear();
-    let layers = m["dense"].as_object().cloned().unwrap_or_default();
-    for (layer, matrices) in layers {
-        let layer: usize = layer.parse().map_err(|_| bad(format!("layer {layer}")))?;
-        for (matrix, k) in matrices.as_object().cloned().unwrap_or_default() {
-            let k = k
-                .as_u64()
-                .ok_or_else(|| bad(format!("{layer}.{matrix} width")))?;
-            dense.widths.insert((layer, matrix), k as u32);
+    for (layer, matrices) in manifest.dense {
+        for (matrix, k) in matrices {
+            dense.widths.insert((layer, matrix), k);
         }
     }
-    dense.experts.parse(&m["layers"]).map_err(bad)
+    dense.experts = manifest.experts;
+    Ok(())
 }
 
 /// Validates safetensors manifest metadata and returns the JSON object.

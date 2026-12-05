@@ -4,15 +4,16 @@ use crate::dense::{self, SHARD};
 use crate::manifest::{self, Pick};
 use crate::{Error, io, pinned};
 use serde::Deserialize;
-use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tessera_checkpoint::exlr8::Manifest;
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Step, Unit};
 use tessera_frontend_settings::{HUB, resolve};
@@ -400,18 +401,15 @@ pub(crate) fn snapshot(
         (true, Some(name)) => Some(name),
         (true, None) => sole_manifest(&names),
     };
-    let (layers, widths) = match picked {
-        Some(name) => {
-            let (layers, widths) =
-                read_manifest((repo, commit, name), (&names, &sizes), (&dir, files), get)?;
-            (Some(layers), widths)
-        }
-        None => Default::default(),
+    let read = match picked {
+        Some(name) => read_manifest((repo, commit, name), (&names, &sizes), (&dir, files), get)?,
+        None => Manifest::default(),
     };
     let mut want = match exlr8 {
-        true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, layers.as_ref()),
+        true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
         false => wanted(&names, folders.as_deref()),
     };
+    let widths = read.dense();
     if !want.iter().all(|name| safe_path(name)) {
         return Err(Error::Source(spec.into(), "unsafe file path in repository"));
     }
@@ -427,7 +425,7 @@ pub(crate) fn snapshot(
         Files::Whole => shards,
         Files::Headers => Vec::new(),
     };
-    let plans = dense::plan((repo, commit), &shards, &dir, &widths, token)?;
+    let plans = dense::plan((repo, commit), &shards, &dir, widths, token)?;
     want.retain(|name| !shards.iter().any(|(n, _)| n == name));
     let mut left = 0;
     for plan in &plans {
@@ -563,12 +561,12 @@ pub(crate) fn sole_manifest(names: &[String]) -> Option<&str> {
 }
 
 /// Fetches one exlr8 manifest and reads its widths.
-fn read_manifest(
+pub(crate) fn read_manifest(
     (repo, commit, name): (&str, &str, &str),
     (names, sizes): (&[String], &BTreeMap<String, Option<u64>>),
     (dir, files): (&Path, Files),
     get: Get,
-) -> Result<(BTreeMap<usize, BTreeSet<u32>>, dense::Widths), Error> {
+) -> Result<Manifest, Error> {
     let (label, text) = match manifest::pick_manifest(repo, name, names)? {
         Pick::Json(file) => {
             let size = sizes.get(&file).copied().flatten();
@@ -596,213 +594,7 @@ fn read_manifest(
             (label, text)
         }
     };
-    let experts = manifest_widths(&text).map_err(|e| Error::Http(label, e))?;
-    Ok((experts, dense::manifest_dense(&text)))
-}
-
-/// Accumulates positive widths in a bitmask with a `BTreeSet` fallback.
-#[derive(Default)]
-struct Widths {
-    small: u64,
-    large: BTreeSet<u32>,
-}
-
-impl Widths {
-    fn insert(&mut self, k: u32) {
-        if k < 64 {
-            self.small |= 1u64 << k;
-        } else {
-            self.large.insert(k);
-        }
-    }
-
-    fn into_set(mut self, has_shared: bool) -> BTreeSet<u32> {
-        if !has_shared && (self.small & 0b110) != 0 {
-            self.small |= 1u64 << 3;
-        }
-        let mut bits = self.small;
-        while bits != 0 {
-            self.large.insert(bits.trailing_zeros());
-            bits &= bits - 1;
-        }
-        self.large
-    }
-}
-
-/// Collects positive integer widths directly from JSON scalars or arrays.
-struct WidthSeed<'a>(&'a mut Widths);
-
-impl<'de> DeserializeSeed<'de> for WidthSeed<'_> {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        struct V<'a>(&'a mut Widths);
-        impl<'de> Visitor<'de> for V<'_> {
-            type Value = ();
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("expected integer or array width")
-            }
-            fn visit_u64<E: de::Error>(self, n: u64) -> Result<(), E> {
-                let k = u32::try_from(n)
-                    .ok()
-                    .filter(|&k| k > 0)
-                    .ok_or_else(|| E::custom(format!("invalid width {n}")))?;
-                self.0.insert(k);
-                Ok(())
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-                while seq.next_element_seed(WidthSeed(self.0))?.is_some() {}
-                Ok(())
-            }
-        }
-        d.deserialize_any(V(self.0))
-    }
-}
-
-/// Decodes one `shared` object (or null) into `widths`.
-struct SharedSeed<'a> {
-    layer: usize,
-    widths: &'a mut Widths,
-}
-
-impl<'de> DeserializeSeed<'de> for SharedSeed<'_> {
-    type Value = bool;
-
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
-        struct V<'a>(usize, &'a mut Widths);
-        impl<'de> Visitor<'de> for V<'_> {
-            type Value = bool;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "layer {}.shared must be an object", self.0)
-            }
-            fn visit_unit<E>(self) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_none<E>(self) -> Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
-                    if matches!(k.as_ref(), "gate" | "up" | "down") {
-                        map.next_value_seed(WidthSeed(self.1))?;
-                    } else {
-                        let _: IgnoredAny = map.next_value()?;
-                    }
-                }
-                Ok(true)
-            }
-        }
-        d.deserialize_any(V(self.layer, self.widths))
-    }
-}
-
-/// Decodes one layer entry in `"layers"` into its width set.
-struct LayerSeed(usize);
-
-impl<'de> DeserializeSeed<'de> for LayerSeed {
-    type Value = BTreeSet<u32>;
-
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<BTreeSet<u32>, D::Error> {
-        struct V(usize);
-        impl<'de> Visitor<'de> for V {
-            type Value = BTreeSet<u32>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "layer {} must be an object", self.0)
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<BTreeSet<u32>, A::Error> {
-                let mut widths = Widths::default();
-                let mut has_shared = false;
-                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
-                    match k.as_ref() {
-                        "gate" | "up" | "down" => map.next_value_seed(WidthSeed(&mut widths))?,
-                        "shared" => {
-                            has_shared = map.next_value_seed(SharedSeed {
-                                layer: self.0,
-                                widths: &mut widths,
-                            })?;
-                        }
-                        _ => {
-                            let _: IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(widths.into_set(has_shared))
-            }
-        }
-        d.deserialize_map(V(self.0))
-    }
-}
-
-/// Expert widths per layer from an exlr8 manifest JSON.
-pub(crate) fn manifest_widths(text: &str) -> Result<BTreeMap<usize, BTreeSet<u32>>, String> {
-    struct Layers(BTreeMap<usize, BTreeSet<u32>>);
-    impl<'de> Deserialize<'de> for Layers {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            struct V;
-            impl<'de> Visitor<'de> for V {
-                type Value = Layers;
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("layers must be an object")
-                }
-                fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                    Ok(Layers(BTreeMap::new()))
-                }
-                fn visit_none<E>(self) -> Result<Self::Value, E> {
-                    Ok(Layers(BTreeMap::new()))
-                }
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                    let mut out = BTreeMap::new();
-                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                        let layer: usize = key
-                            .parse()
-                            .map_err(|_| de::Error::custom(format!("layer {key}")))?;
-                        let widths = map.next_value_seed(LayerSeed(layer))?;
-                        out.insert(layer, widths);
-                    }
-                    Ok(Layers(out))
-                }
-            }
-            d.deserialize_any(V)
-        }
-    }
-
-    struct Manifest(BTreeMap<usize, BTreeSet<u32>>);
-    impl<'de> Deserialize<'de> for Manifest {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            struct V;
-            impl<'de> Visitor<'de> for V {
-                type Value = Manifest;
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("a manifest object")
-                }
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                    let mut out = BTreeMap::new();
-                    while let Some(k) = map.next_key::<Cow<'de, str>>()? {
-                        if k == "layers" {
-                            out = map.next_value::<Layers>()?.0;
-                        } else {
-                            let _: IgnoredAny = map.next_value()?;
-                        }
-                    }
-                    Ok(Manifest(out))
-                }
-            }
-            d.deserialize_map(V)
-        }
-    }
-
-    serde_json::from_str::<Manifest>(text)
-        .map(|m| m.0)
-        .map_err(|e| e.to_string())
-}
-
-/// Parses `(layer, width)` from `exlr8-layer-<NNN>.k<K>.safetensors`.
-fn parse_expert(file: &str) -> Option<(usize, u32)> {
-    let body = file
-        .strip_prefix("exlr8-layer-")?
-        .strip_suffix(".safetensors")?;
-    let (layer, width) = body.split_once(".k")?;
-    Some((layer.parse().ok()?, width.parse().ok()?))
+    Manifest::parse(&text).map_err(|e| Error::Http(label, e))
 }
 
 /// An exlr8 release's files, filtered by width or manifest.
@@ -810,10 +602,8 @@ pub(crate) fn exlr8_files<'a>(
     names: &'a [String],
     width: u32,
     manifest: Option<&str>,
-    layers: Option<&BTreeMap<usize, BTreeSet<u32>>>,
+    read: &Manifest,
 ) -> Vec<&'a str> {
-    // The shared expert has no K2 codes.
-    let fallback = [width, width.max(3)];
     let picked = manifest.map(|m| format!("exlr8-manifest-{m}.safetensors"));
     let mut out = Vec::new();
     for name in names {
@@ -829,14 +619,7 @@ pub(crate) fn exlr8_files<'a>(
             Some(("drafter", file)) => {
                 file.ends_with(".pack") || file.ends_with(".json") || file.ends_with(".safetensors")
             }
-            Some(("experts", file)) => {
-                file.ends_with(".index.safetensors")
-                    || parse_expert(file).is_some_and(|(layer, k)| {
-                        layers
-                            .and_then(|m| m.get(&layer))
-                            .map_or_else(|| fallback.contains(&k), |ks| ks.contains(&k))
-                    })
-            }
+            Some(("experts", _)) => read.reads_expert(name, width),
             Some(_) => false,
         };
         if keep {

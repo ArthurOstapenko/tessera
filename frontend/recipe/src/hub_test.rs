@@ -1,12 +1,15 @@
 use crate::hub::{
-    Files, exlr8_files, has_weights, header_only, manifest_widths, part_of, safe_path, small_spans,
-    sole_manifest, wanted,
+    Files, Get, exlr8_files, has_weights, header_only, part_of, read_manifest, safe_path,
+    small_spans, sole_manifest, wanted,
 };
 use crate::manifest::{
     Pick, fetch_header, pick_manifest, read_header, read_range, remote_header, safe_manifest,
 };
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::thread::JoinHandle;
+use tessera_checkpoint::exlr8::Manifest;
+use tessera_engine::progress::Progress;
 
 fn owned(list: &[&str]) -> Vec<String> {
     list.iter().map(|n| n.to_string()).collect()
@@ -93,7 +96,7 @@ fn exlr8_one_width() {
         "hashes/exlr8-layer-001.k3.sha256",
         "index-slices/tp4/k3/rank0.safetensors",
     ]);
-    let at = |k| exlr8_files(&names, k, None, None).join(" ");
+    let at = |k| exlr8_files(&names, k, None, &Manifest::default()).join(" ");
     let head = "config.json tokenizer-compat/tokenizer.json tokenizer-compat/chat_template.jinja \
                 dense/exlr8-dense-000.safetensors \
                 dense/exlr8-extra-audio.safetensors dense/exlr8-extra-vision.safetensors \
@@ -123,7 +126,7 @@ fn exlr8_manifest_widths() {
             "78": { "gate": 3, "up": 3, "down": 3 }
         }
     }"#;
-    let widths = manifest_widths(manifest).unwrap();
+    let widths = Manifest::parse(manifest).unwrap();
     let names = owned(&[
         "config.json",
         "dense/exlr8-vocab.safetensors",
@@ -139,7 +142,7 @@ fn exlr8_manifest_widths() {
         "experts/exlr8-layer-078.index.safetensors",
         "experts/exlr8-layer-078.k3.safetensors",
     ]);
-    let got = exlr8_files(&names, 3, Some("mixed"), Some(&widths));
+    let got = exlr8_files(&names, 3, Some("mixed"), &widths);
     let want = [
         "config.json",
         "dense/exlr8-vocab.safetensors",
@@ -154,17 +157,52 @@ fn exlr8_manifest_widths() {
         "experts/exlr8-layer-078.k3.safetensors",
     ];
     assert_eq!(got, want);
-    assert!(
-        manifest_widths(r#"{"dense": {"0": {"q": 4}}}"#)
-            .unwrap()
-            .is_empty()
+}
+
+#[test]
+fn exlr8_half_bit_manifest() {
+    let text = r#"{"layers": {"3": {"gate": 2.5, "up": 2.5, "down": 2.5,
+        "shared": {"gate": 4, "up": 4, "down": 4}}}}"#;
+    let widths = Manifest::parse(text).unwrap();
+    let names = owned(&[
+        "experts/exlr8-layer-003.index.safetensors",
+        "experts/exlr8-layer-003.k2.safetensors",
+        "experts/exlr8-layer-003.k2p5.safetensors",
+        "experts/exlr8-layer-003.k3.safetensors",
+        "experts/exlr8-layer-003.k4.safetensors",
+    ]);
+    let got = exlr8_files(&names, 3, Some("half"), &widths);
+    let want = [
+        "experts/exlr8-layer-003.index.safetensors",
+        "experts/exlr8-layer-003.k2p5.safetensors",
+        "experts/exlr8-layer-003.k4.safetensors",
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn bad_manifest_fails_plan() {
+    let dir = tessera_testkit::scratch(&format!("{}-recipe-bad", std::process::id()));
+    let file = "manifests/exlr8-manifest-bad.json";
+    std::fs::create_dir_all(dir.join("manifests")).unwrap();
+    std::fs::write(dir.join(file), r#"{"dense": {"0": {"q": 2.5}}}"#).unwrap();
+    let progress = Progress::default();
+    let get = Get {
+        token: None,
+        progress: &progress,
+        whole: None,
+    };
+    let names = owned(&[file]);
+    let sizes = BTreeMap::new();
+    let read = read_manifest(
+        ("r", "c", "bad"),
+        (&names, &sizes),
+        (&dir, Files::Whole),
+        get,
     );
-    let large = manifest_widths(
-        r#"{"layers": {"0": {"gate": 2, "shared": null}, "1": {"up": [64, 128], "shared": {}}}}"#,
-    )
-    .unwrap();
-    assert_eq!(large[&0].iter().copied().collect::<Vec<_>>(), [2, 3]);
-    assert_eq!(large[&1].iter().copied().collect::<Vec<_>>(), [64, 128]);
+    let err = read.err().unwrap().to_string();
+    assert!(err.contains("0.q width"), "{err}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -220,10 +258,9 @@ fn check_safe_manifest() {
     })
     .to_string();
     let got_json = safe_manifest(hdr.as_bytes()).unwrap();
-    let widths = manifest_widths(&got_json).unwrap();
-    assert_eq!(widths[&3].iter().copied().collect::<Vec<_>>(), [2, 4]);
-    let dense = crate::dense::manifest_dense(&got_json);
-    assert_eq!(dense["0"]["q"], 3);
+    let widths = Manifest::parse(&got_json).unwrap();
+    assert!(widths.reads_expert("experts/exlr8-layer-003.k4.safetensors", 3));
+    assert_eq!(widths.dense()[&0]["q"], 3);
     for bad in [
         r#"{}"#,
         r#"{"__metadata__":{"format":"exlr8-v4","manifest":"{}"}}"#,
@@ -251,16 +288,16 @@ fn check_safe_manifest() {
     assert!(err.to_string().contains("header too large"), "{err}");
     std::fs::remove_dir_all(dir).unwrap();
 
-    let qh_files = exlr8_files(&names, 3, Some("qh225"), Some(&widths));
+    let qh_files = exlr8_files(&names, 3, Some("qh225"), &widths);
     assert!(qh_files.contains(&"manifests/exlr8-manifest-qh225.safetensors"));
     assert!(!qh_files.contains(&"manifests/exlr8-manifest-qh325.safetensors"));
-    let json_files = exlr8_files(&names, 3, Some("bit225"), Some(&widths));
+    let json_files = exlr8_files(&names, 3, Some("bit225"), &widths);
     assert!(
         !json_files
             .iter()
             .any(|n| n.ends_with(".safetensors") && n.starts_with("manifests/"))
     );
-    let all_files = exlr8_files(&names, 3, None, None);
+    let all_files = exlr8_files(&names, 3, None, &Manifest::default());
     assert!(all_files.contains(&"manifests/exlr8-manifest-qh225.safetensors"));
 }
 
@@ -285,9 +322,9 @@ fn check_sole_manifest() {
             "1": { "gate": 4, "up": 4, "down": 4 }
         }
     }"#;
-    let layers = manifest_widths(manifest_json).unwrap();
+    let layers = Manifest::parse(manifest_json).unwrap();
     let picked = sole_manifest(&k4_repo);
-    let got = exlr8_files(&k4_repo, 3, picked, Some(&layers));
+    let got = exlr8_files(&k4_repo, 3, picked, &layers);
     assert!(got.contains(&"experts/exlr8-layer-000.k4.safetensors"));
     assert!(got.contains(&"experts/exlr8-layer-001.k4.safetensors"));
     assert!(got.contains(&"dense/exlr8-mtp.safetensors"));

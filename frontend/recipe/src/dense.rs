@@ -12,35 +12,13 @@ use tessera_engine::note;
 use tessera_frontend_settings::resolve;
 
 /// Code widths by layer, then by projection.
-pub(crate) type Widths = BTreeMap<String, BTreeMap<String, u32>>;
+pub(crate) type Widths = BTreeMap<usize, BTreeMap<String, u32>>;
 
 /// The name prefix of per-layer dense shards.
 pub(crate) const SHARD: &str = "dense/exlr8-dense-";
 
 /// Spans closer than this are fetched as one.
 const GAP: u64 = 1 << 16;
-
-/// The `dense` widths of an exlr8 manifest, ignoring other shapes.
-pub(crate) fn manifest_dense(text: &str) -> Widths {
-    let mut out = Widths::new();
-    let value: Value = serde_json::from_str(text).unwrap_or_default();
-    let Some(layers) = value.get("dense").and_then(Value::as_object) else {
-        return out;
-    };
-    for (layer, projections) in layers {
-        let Some(projections) = projections.as_object() else {
-            continue;
-        };
-        let mut widths = BTreeMap::new();
-        for (projection, k) in projections {
-            if let Some(k) = k.as_u64().and_then(|k| u32::try_from(k).ok()) {
-                widths.insert(projection.clone(), k);
-            }
-        }
-        out.insert(layer.clone(), widths);
-    }
-    out
-}
 
 /// Whether a layer with `widths` reads tensor `name`.
 fn reads(widths: Option<&BTreeMap<String, u32>>, name: &str) -> bool {
@@ -64,7 +42,10 @@ fn reads(widths: Option<&BTreeMap<String, u32>>, name: &str) -> bool {
 pub(crate) fn spans(header: &[u8], size: u64, widths: &Widths) -> Result<Vec<(u64, u64)>, String> {
     let map: BTreeMap<String, Value> = serde_json::from_slice(header).map_err(|e| e.to_string())?;
     let layer = map.get("__metadata__").and_then(|m| m.get("layer"));
-    let mine = layer.and_then(Value::as_str).and_then(|l| widths.get(l));
+    let layer = layer
+        .and_then(Value::as_str)
+        .and_then(|l| l.parse::<usize>().ok());
+    let mine = layer.and_then(|l| widths.get(&l));
     let base = 8 + header.len() as u64;
     let mut out = Vec::new();
     for (name, info) in &map {

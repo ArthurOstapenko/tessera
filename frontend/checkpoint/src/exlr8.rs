@@ -10,6 +10,7 @@ mod shard;
 
 use crate::file::{Error, File};
 use crate::offer::{Offer, Slice, Stored};
+pub use experts::Manifest;
 #[cfg(test)]
 pub(crate) use format::Xxh64;
 use format::{BF16, FP32, ROWS, coded, codes, dense_stored, halves, matrix, packed_dense, record};

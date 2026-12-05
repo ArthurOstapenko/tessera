@@ -1,4 +1,5 @@
-use crate::dense::{Widths, manifest_dense, plan, spans, subtract};
+use crate::dense::{Widths, plan, spans, subtract};
+use tessera_checkpoint::exlr8::Manifest;
 
 #[test]
 fn spans_skip_unread() {
@@ -10,15 +11,15 @@ fn spans_skip_unread() {
         "q.k3.suh": {"data_offsets": [200300, 200310]}}"#;
     let base = 8 + header.len() as u64;
     let at = |a: u64, b: u64| (base + a, base + b);
-    let widths = manifest_dense(r#"{"dense": {"5": {"q": 3}}, "layers": {}}"#);
+    let widths = Manifest::parse(r#"{"dense": {"5": {"q": 3}}, "layers": {}}"#).unwrap();
     assert_eq!(
-        spans(header, base + 200310, &widths).unwrap(),
+        spans(header, base + 200310, widths.dense()).unwrap(),
         [at(0, 100), at(200100, 200310)]
     );
-    let other = manifest_dense(r#"{"dense": {"6": {"q": 3}}}"#);
+    let other = Manifest::parse(r#"{"dense": {"6": {"q": 3}}}"#).unwrap();
     let all = [at(0, 100), at(200000, 200310)];
-    assert_eq!(spans(header, base + 200310, &other).unwrap(), all);
-    assert!(spans(header, base + 200309, &other).is_err());
+    assert_eq!(spans(header, base + 200310, other.dense()).unwrap(), all);
+    assert!(spans(header, base + 200309, other.dense()).is_err());
 }
 
 #[test]
