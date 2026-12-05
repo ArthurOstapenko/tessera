@@ -4,13 +4,16 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::Path;
+use tessera_bundle_core::arch::spot;
+use tessera_bundle_core::family::read_kfly_sidecar;
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::repack::{self, Repack};
 use tessera_bundle_core::{Bundle, Overrides, Stream, Weights, load_tapped, offer};
+use tessera_bundle_dense::family::qwen4_exp;
 use tessera_checkpoint::{File, Offer, Slice, Stored, exlr8};
 use tessera_engine::Bf16;
 use tessera_engine::block::{INT4_G32, Q8_0};
-use tessera_engine::dflash::{Config, DraftQuant, TargetSpec, stepper, stepper_rotated};
+use tessera_engine::dflash::{Config, DraftQuant, MixAsk, TargetSpec, stepper, stepper_rotated};
 use tessera_engine::hf::{HIDDEN, LAYERS, TIED, VOCAB};
 use tessera_engine::keys::At;
 use tessera_engine::mxfp8::widen_f16;
@@ -90,6 +93,8 @@ pub struct DFlash {
     pub causal: bool,
     /// 0-based target layer indices from the drafter config.
     pub target_layers: Vec<u64>,
+    /// 1-based target tap ids the drafter reads.
+    pub taps: Vec<u64>,
 }
 
 /// Drafter slices supplemented by target embed, embed_norm, and output head.
@@ -303,6 +308,15 @@ fn target_spec(dir: &Path, overrides: &Overrides) -> Result<TargetSpec> {
         hidden: k.read(&at, HIDDEN),
         layers: k.read(&at, LAYERS),
         tied: k.read_or(&at, TIED, false),
+    })
+}
+
+/// Residual streams of a Qwen4 target, else one.
+pub(crate) fn target_streams(dir: &Path, overrides: &Overrides) -> Result<u64> {
+    let json = overrides.merged("config.json", &dir.join("config.json"))?;
+    Ok(match spot(&json).map(|a| a.name) {
+        Ok("qwen4_exp") => qwen4_exp::parse_config(&json, [1, 1])?.hc_count,
+        _ => 1,
     })
 }
 
@@ -885,17 +899,6 @@ pub fn load(
     };
     let draft_ctx = draft_context(context, config.sliding_window);
     config.stack.max_context = draft_ctx;
-    let tap_layers = config.tap_layers();
-    let target = load_tapped(
-        target_dir,
-        [slots, context],
-        user,
-        steps,
-        overrides,
-        manifest,
-        &tap_layers,
-    )
-    .map_err(|e| tessera_bundle_core::names::context(e, "target", None))?;
     let (draft_exlr8, draft_offer): (bool, Box<dyn Offer>) = match (df2p, melded) {
         (Some(pack), _) => (false, Box::new(pack)),
         (None, Some(file)) => (false, Box::new(MeldedOffer::new(file)?)),
@@ -909,6 +912,24 @@ pub fn load(
     }) {
         config.kfly_tap_ffn = Some(s.shape[0] as u64);
     }
+    let streams = match config.mix_ask {
+        MixAsk::No => 1,
+        _ => target_streams(target_dir, overrides)?,
+    };
+    let implied = config.mix_ask == MixAsk::Sglang && streams > 1;
+    let melded = implied && read_kfly_sidecar(target_dir, "0")?.is_some();
+    config.settle_taps(spec.layers, streams, melded)?;
+    let tap_layers = config.tap_layers();
+    let target = load_tapped(
+        target_dir,
+        [slots, context],
+        user,
+        steps,
+        overrides,
+        manifest,
+        &tap_layers,
+    )
+    .map_err(|e| tessera_bundle_core::names::context(e, "target", None))?;
     let graph = match (draft_exlr8, has_norms(&draft_slices)) {
         (true, true) => stepper_rotated::<Norm>(&config),
         (true, false) => stepper_rotated::<()>(&config),
@@ -953,6 +974,7 @@ pub fn load(
         mask_token: config.mask_token,
         causal: config.causal,
         target_layers: config.target_layers,
+        taps: tap_layers,
     })
 }
 

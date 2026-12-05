@@ -1,5 +1,6 @@
 //! Preset, live config match, PLE, and rotated graph tests.
 
+use tessera_models::dflash::{self, MixAsk, TargetSpec};
 use tessera_models::keys::{Keys, Offered};
 use tessera_models::preset;
 use tessera_models::qwen4_exp::{Config, Moe, Ple, RotatedMoe, program, stepper};
@@ -77,4 +78,47 @@ fn preset_and_ple() {
     assert_eq!(rfwd.weights, rstp.weights);
     tessera_graph::verify(&rfwd).unwrap();
     tessera_graph::verify(&rstp).unwrap();
+}
+
+const DRAFT: &str = r#"{"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":1,"rms_norm_eps":1e-6,"rope_theta":1e6,"num_target_layers":null,"dflash_config":{"mask_token_id":9,"target_layer_ids":[1,IDS]}TOP}"#;
+const SGLANG: &str = r#","specforge_artifact":{"format":"sglang"}"#;
+const TARGET: TargetSpec = TargetSpec {
+    vocab: 256,
+    hidden: 64,
+    layers: 40,
+    tied: false,
+};
+
+/// DFlash config for `ids` and `top`, or `None` on misfit.
+fn draft(ids: &str, top: &str) -> Option<dflash::Config> {
+    let text = DRAFT.replace("IDS", ids).replace("TOP", top);
+    let offer = Offered::parse("config.json", &text).unwrap();
+    let mut keys = Keys::new(std::slice::from_ref(&offer));
+    let cfg = dflash::Config::read(&mut keys, &TARGET, 1, 64);
+    keys.finish().ok().map(|_| cfg)
+}
+
+/// Settled tap ids, or `None` for ids past the target.
+fn settled(ids: &str, top: &str, streams: u64, veto: &str) -> Option<Vec<u64>> {
+    let mut cfg = draft(ids, top).unwrap();
+    cfg.kfly_tap_ffn = (veto == "kfly").then_some(8);
+    let settled = cfg.settle_taps(TARGET.layers, streams, veto == "meld");
+    settled.ok().map(|()| cfg.tap_layers())
+}
+
+#[test]
+fn dflash_next_mix() {
+    let source = r#","feature_source":"post_next_hc_mix""#;
+    assert_eq!(settled("5", "", 4, ""), Some(vec![2, 6]));
+    assert_eq!(settled("5", SGLANG, 4, ""), Some(vec![3002, 3006]));
+    assert_eq!(settled("5", source, 4, ""), Some(vec![3002, 3006]));
+    assert_eq!(settled("5", SGLANG, 4, "kfly"), Some(vec![2, 6]));
+    assert_eq!(settled("5", SGLANG, 4, "meld"), Some(vec![2, 6]));
+    assert_eq!(settled("5", source, 4, "meld"), Some(vec![3002, 3006]));
+    assert_eq!(settled("40", SGLANG, 1, ""), Some(vec![2, 41]));
+    assert_eq!(settled("40", SGLANG, 4, ""), None);
+    assert_eq!(draft("5", SGLANG).unwrap().mix_ask, MixAsk::Sglang);
+    assert!(draft("5", r#","feature_source":"pre""#).is_none());
+    let other = draft("5", r#","specforge_artifact":{"format":1}"#);
+    assert_eq!(other.unwrap().mix_ask, MixAsk::No);
 }

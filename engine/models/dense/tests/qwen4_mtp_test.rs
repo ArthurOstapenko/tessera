@@ -1,16 +1,19 @@
 //! Qwen4 native MTP graph, sharding, and equation tests.
 
+use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{
     EntryKind, Graph, MoeShard, Op, Parts, PathSeg, Placement, Role, Row, Stage, TensorType,
     shard_mode, verify,
 };
 use tessera_interp::{Tensor, run};
+use tessera_lower::{Device, Limits, Platform, Settings, lower};
 use tessera_models_core::Stack;
 use tessera_models_dense::qwen4_exp::{
     Config, DenseMlp, Moe, RotatedMoe, mtp_config, mtp_stepper, mtp_stepper_host_embed,
     mtp_tap_layer, stepper,
 };
 use tessera_models_moe::mtp;
+use tessera_rules as _;
 use tessera_testkit::{Noise, max_abs_diff, weights};
 
 fn has_field(g: &Graph, name: &str) -> bool {
@@ -533,4 +536,57 @@ fn mtp_equation_flat_norm() {
     }
     let u_out = run(&tg, &tw, 1, &[Tensor::f32(vec![2, h], final_h)]).unwrap();
     assert!(max_abs_diff(u_out[1].floats().unwrap(), logits0) < 1e-4);
+}
+
+/// One-layer mix taps 3000 and 3001, and lone-tap copy checks.
+fn mix_tap_rows(c: &Config) -> (Graph, Vec<Tensor>, Vec<f32>, bool) {
+    let mut c = c.clone();
+    (c.stack.layers, c.layers) = (1, c.layers[..1].to_vec());
+    let mut copied = true;
+    for (tap, backend) in [(3000, "cuda"), (3001, "metal")] {
+        c.stack.taps = vec![tap];
+        let g = stepper::<Moe>(&c);
+        let lone = g.entries[0].outputs.iter().find(|o| o.role == Role::Taps);
+        copied &= matches!(g.node(lone.unwrap().node).op, Op::Row(_));
+        let mut gpu = Platform::assumed(Limits::assumed());
+        gpu.backend = backend.into();
+        let dev = Device::stored(gpu, &Settings::default()).unwrap();
+        let rows = [(Seqs, 1u64), (Rows, 8u64), (Context, 64u64)];
+        copied &= lower(&g, 0, &rows, &dev).is_ok();
+    }
+    c.stack.taps = vec![3000, 3001, mtp_tap_layer(&c)];
+    let g = stepper::<Moe>(&c);
+    let w = weights(&g, &mut Noise(61));
+    let feeds = [vec![5, 9], vec![0, 1], vec![0, 0]].map(|v| Tensor::u32(vec![2], v));
+    let taps = run(&g, &w, 0, &feeds).unwrap()[2]
+        .floats()
+        .unwrap()
+        .to_vec();
+    (g, w, taps, copied)
+}
+
+#[test]
+fn next_mix_taps() {
+    let c = rot_moe_cfg();
+    let (hc, h) = (c.hc_count as usize, c.stack.hidden as usize);
+    let (g, w, taps, copied) = mix_tap_rows(&c);
+    assert!(copied && taps.iter().all(|v| v.is_finite()));
+    let mix = |at: &str, streams: &[f32]| {
+        let w = |leaf: &str| w_by(&g, &w, &format!("{at}.{leaf}"));
+        let dims = (hc, h, c.hc_rank as usize, c.eps);
+        ref_hc_mix(streams, &w("norm"), &w("down"), &w("up"), dims).1
+    };
+    let embed = w_by(&g, &w, "embed");
+    for (row, t) in taps.chunks((2 + hc) * h).zip([5, 9]) {
+        let first = mix("layers.0.attn_hc", &embed[t * h..(t + 1) * h].repeat(hc));
+        assert!(
+            max_abs_diff(&row[..h], &first) < 1e-4,
+            "token {t} first mix"
+        );
+        let last = mix("final_hc", &row[2 * h..]);
+        assert!(
+            max_abs_diff(&row[h..2 * h], &last) < 1e-4,
+            "token {t} final mix"
+        );
+    }
 }

@@ -17,6 +17,17 @@ pub struct ConvConfig {
     pub group_size: u64,
 }
 
+/// How a drafter asks for SGLang's next-layer mix taps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MixAsk {
+    #[default]
+    No,
+    /// Implied by an SGLang artifact. Target melds take precedence.
+    Sglang,
+    /// Named in `feature_source`, above target melds.
+    Named,
+}
+
 /// Bilinear candidate path selector dimensions for DFlash2 outputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SelectorConfig {
@@ -194,6 +205,10 @@ pub struct Config {
     pub tiered_head: Option<TieredHeadConfig>,
     /// True when target emits pre-rotated `x_had` taps.
     pub shared_tap_gauge: bool,
+    /// How the drafter asks for next-layer mix taps.
+    pub mix_ask: MixAsk,
+    /// Taps that mix, once the loader confirms target support.
+    pub next_mix: bool,
     pub output_multiplier: f32,
     pub logit_softcap: Option<f32>,
     pub softcap_after_correction: bool,
@@ -269,7 +284,9 @@ impl Config {
         }
         let block_size = k.or(&["block_size", "dflash_config.block_size"], 16u64);
         let mask_token: u32 = k.need(&["dflash_config.mask_token_id", "mask_token_id"]);
-        let total_target = k.or(&["num_target_layers"], target.layers);
+        let total_target = k
+            .or::<Option<u64>>(&["num_target_layers"], None)
+            .unwrap_or(target.layers);
         let max_layer = total_target.max(target.layers);
         let explicit: Option<Vec<u64>> = k.or(
             &["dflash_config.target_layer_ids", "target_layer_ids"],
@@ -348,6 +365,18 @@ impl Config {
         let selector = SelectorConfig::read(k);
         let tiered_head = TieredHeadConfig::read(k);
         let shared_tap_gauge: bool = k.or(&["dflash_config.shared_tap_gauge"], false);
+        let source = ["dflash_config.feature_source", "feature_source"];
+        let mix_ask = match k.or::<Option<String>>(&source, None).as_deref() {
+            Some("post_next_hc_mix") => MixAsk::Named,
+            Some(o) => {
+                k.misfit("feature_source", format!("unknown feature source `{o}`"));
+                MixAsk::No
+            }
+            None => match k.or::<Option<serde_json::Value>>(&["specforge_artifact.format"], None) {
+                Some(f) if f == "sglang" => MixAsk::Sglang,
+                _ => MixAsk::No,
+            },
+        };
         let bridge = BridgeConfig::read(k, eps);
         let markov = MarkovConfig::read(k);
         let sample_from_anchor: bool = k.or(
@@ -457,6 +486,8 @@ impl Config {
             sample_from_anchor,
             tiered_head,
             shared_tap_gauge,
+            mix_ask,
+            next_mix: false,
             output_multiplier,
             logit_softcap,
             softcap_after_correction,
@@ -505,9 +536,25 @@ impl Config {
         }
     }
 
-    /// 1-based layer positions for `Stack::taps` (offset +1000 for gauge taps).
+    /// Keeps next-mix taps only where target and drafter read them.
+    pub fn settle_taps(&mut self, layers: u64, streams: u64, melded: bool) -> Result<(), String> {
+        // Gauge and KFly adapters read plain taps.
+        let plain = self.shared_tap_gauge || self.kfly_tap_ffn.is_some();
+        let vetoed = plain || (melded && self.mix_ask == MixAsk::Sglang);
+        self.next_mix = self.mix_ask != MixAsk::No && !vetoed && streams > 1;
+        if self.next_mix && self.target_layers.iter().any(|&l| l >= layers) {
+            return Err(format!("next-mix tap ids must stay below {layers}"));
+        }
+        Ok(())
+    }
+
+    /// 1-based layer positions for `Stack::taps`, offset by tap kind.
     pub fn tap_layers(&self) -> Vec<u64> {
-        let base = if self.shared_tap_gauge { 1001 } else { 1 };
+        let base = match (self.shared_tap_gauge, self.next_mix) {
+            (true, _) => 1001,
+            (false, true) => 3001,
+            (false, false) => 1,
+        };
         self.target_layers.iter().map(|&l| l + base).collect()
     }
 

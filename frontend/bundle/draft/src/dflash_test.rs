@@ -548,3 +548,16 @@ fn kfly_baked_dir() {
         assert_eq!(crate::dflash::resolve_baked_dir(&m, &m), b);
     }
 }
+
+#[test]
+fn qwen4_streams() {
+    let d = tessera_testkit::Scratch::new("streams");
+    let streams = |text: &str| {
+        std::fs::write(d.join("config.json"), text).unwrap();
+        crate::dflash::target_streams(&d, &Default::default()).unwrap()
+    };
+    let q4 = r#"{"model_type":"qwen4_exp","vocab_size":32,"hidden_size":32,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"moe_intermediate_size":16,"shared_expert_intermediate_size":16,"num_experts":2,"num_experts_per_tok":1,"hc_count":3,"hc_lowrank":8,"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":8,"linear_value_head_dim":8,"linear_conv_kernel_dim":4,"layer_types":["linear_attention","full_attention"],"partial_rotary_factor":0.5,"rope_theta":10000.0,"rms_norm_eps":1e-6,"eos_token_id":15,"tie_word_embeddings":false}"#;
+    assert_eq!(streams(q4), 3);
+    assert_eq!(streams(&q4.replace(r#""hc_count":3,"#, "")), 4);
+    assert_eq!(streams(r#"{"hc_count":4}"#), 1);
+}
