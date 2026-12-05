@@ -1,7 +1,6 @@
 //! Model files from Hugging Face, kept by repository and commit.
 
 use crate::dense::{self, SHARD};
-pub(crate) use crate::manifest::read_range;
 use crate::manifest::{self, Pick};
 use crate::{Error, io, pinned};
 use serde::Deserialize;

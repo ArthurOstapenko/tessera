@@ -1,6 +1,6 @@
 //! Dense exlr8 shards with only the tensors a manifest reads.
 
-use crate::hub::{Get, TRIES, get_range, http, in_lanes, part_of, read_range};
+use crate::hub::{Get, TRIES, get_range, http, in_lanes, part_of};
 use crate::{Error, io};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -61,7 +61,7 @@ fn reads(widths: Option<&BTreeMap<String, u32>>, name: &str) -> bool {
 }
 
 /// File spans of the tensors in `header` that `widths` reads.
-pub(crate) fn spans(header: &[u8], widths: &Widths) -> Result<Vec<(u64, u64)>, String> {
+pub(crate) fn spans(header: &[u8], size: u64, widths: &Widths) -> Result<Vec<(u64, u64)>, String> {
     let map: BTreeMap<String, Value> = serde_json::from_slice(header).map_err(|e| e.to_string())?;
     let layer = map.get("__metadata__").and_then(|m| m.get("layer"));
     let mine = layer.and_then(Value::as_str).and_then(|l| widths.get(l));
@@ -74,7 +74,11 @@ pub(crate) fn spans(header: &[u8], widths: &Widths) -> Result<Vec<(u64, u64)>, S
         let offsets = info.get("data_offsets").and_then(Value::as_array);
         let pair = offsets.and_then(|o| Some((o.first()?.as_u64()?, o.get(1)?.as_u64()?)));
         let (from, to) = pair.ok_or_else(|| format!("{name} has no data_offsets"))?;
-        out.push((base + from, base + to));
+        let end = base
+            .checked_add(to)
+            .filter(|&end| from <= to && end <= size);
+        let end = end.ok_or_else(|| format!("{name} lies past the file end"))?;
+        out.push((base + from, end));
     }
     Ok(join(out, GAP))
 }
@@ -149,14 +153,11 @@ pub(crate) struct Plan {
     pub missing: Vec<(u64, u64)>,
 }
 
-/// The header of a partial file at `path`.
+/// The length prefix and header of partial file `path`.
 fn local_head(path: &Path) -> Result<Vec<u8>, Error> {
-    let mut file = std::fs::File::open(path).map_err(io(path))?;
-    let mut len = [0u8; 8];
-    file.read_exact(&mut len).map_err(io(path))?;
-    let mut head = len.to_vec();
-    head.resize(8 + u64::from_le_bytes(len) as usize, 0);
-    file.read_exact(&mut head[8..]).map_err(io(path))?;
+    let header = crate::manifest::read_header(path)?;
+    let mut head = (header.len() as u64).to_le_bytes().to_vec();
+    head.extend(header);
     Ok(head)
 }
 
@@ -179,17 +180,13 @@ pub(crate) fn plan(
             true => local_head(&path)?,
             false => {
                 let url = resolve(repo, commit, name);
-                let mut head = read_range(&url, token, 0, 8)?;
-                let len = u64::from_le_bytes(head[..8].try_into().unwrap_or_default());
-                if 8 + len > size {
-                    return Err(Error::Http(url, "short safetensors header".into()));
-                }
-                head.extend(read_range(&url, token, 8, len)?);
+                let (mut head, header) = crate::manifest::remote_header(&url, token, Some(size))?;
+                head.extend(header);
                 head
             }
         };
         let bad = |e: String| Error::Http(name.into(), e);
-        let want = spans(&head[8..], widths).map_err(bad)?;
+        let want = spans(&head[8..], size, widths).map_err(bad)?;
         let missing = subtract(&want, &held(&path));
         let name = name.to_string();
         let plan = Plan {
@@ -232,7 +229,8 @@ pub(crate) fn fill(
             let mut log = log.map_err(io(&ranges))?;
             writeln!(log, "{} {}", span.0, span.1).map_err(io(&ranges))?;
         }
-        let all = spans(&plan.head[8..], &Widths::new()).unwrap_or_default();
+        let all = spans(&plan.head[8..], plan.size, &Widths::new());
+        let all = all.map_err(|e| Error::Http(plan.name.clone(), e))?;
         if subtract(&all, &held(&path)).is_empty() {
             std::fs::remove_file(&ranges).map_err(io(&ranges))?;
         }

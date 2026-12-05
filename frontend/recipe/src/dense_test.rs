@@ -1,4 +1,4 @@
-use crate::dense::{manifest_dense, spans, subtract};
+use crate::dense::{Widths, manifest_dense, plan, spans, subtract};
 
 #[test]
 fn spans_skip_unread() {
@@ -12,12 +12,23 @@ fn spans_skip_unread() {
     let at = |a: u64, b: u64| (base + a, base + b);
     let widths = manifest_dense(r#"{"dense": {"5": {"q": 3}}, "layers": {}}"#);
     assert_eq!(
-        spans(header, &widths).unwrap(),
+        spans(header, base + 200310, &widths).unwrap(),
         [at(0, 100), at(200100, 200310)]
     );
     let other = manifest_dense(r#"{"dense": {"6": {"q": 3}}}"#);
     let all = [at(0, 100), at(200000, 200310)];
-    assert_eq!(spans(header, &other).unwrap(), all);
+    assert_eq!(spans(header, base + 200310, &other).unwrap(), all);
+    assert!(spans(header, base + 200309, &other).is_err());
+}
+
+#[test]
+fn partial_head_checked() {
+    let dir = tessera_testkit::scratch(&format!("{}-dense-head", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("x.safetensors"), (u64::MAX - 4).to_le_bytes()).unwrap();
+    std::fs::write(dir.join("x.safetensors.ranges"), b"").unwrap();
+    let shards = [("x.safetensors", 100)];
+    assert!(plan(("r", "c"), &shards, &dir, &Widths::new(), None).is_err());
 }
 
 #[test]
