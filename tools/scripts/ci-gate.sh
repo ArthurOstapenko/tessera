@@ -37,10 +37,17 @@ EOF
     fi
 fi
 
-# pull_request_target before CI completes: give fast PR feedback only.
+# pull_request_target before CI completes: give fast PR feedback as
+# warnings. The workflow_run gate posts the success check later.
 if [ -z "$ci_run_id" ]; then
     [ -n "$pr" ] || exit 0
-    PR="$pr" SHA="$CI_SHA" LABEL_FILES="$label_files" REVIEW="" tools/scripts/pr-checks.sh
+    if PR="$pr" SHA="$CI_SHA" LABEL_FILES="$label_files" REVIEW="" \
+        tools/scripts/pr-checks.sh >"$tmp/pr.txt" 2>&1; then
+        cat "$tmp/pr.txt"
+    else
+        grep '[^[:space:]]' "$tmp/pr.txt" | sed 's/^/::warning title=PR checks::/' || true
+    fi
+    echo "CI has not finished on $CI_SHA. The success check updates when it does."
     exit 0
 fi
 
