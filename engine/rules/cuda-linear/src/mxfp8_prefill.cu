@@ -378,6 +378,12 @@ extern "C" __global__ __launch_bounds__(CMX_128_THREADS, CMX_128_MIN_BLK)
 void cuda_mxfp8_128_m3_sk(const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2, mma::y_t* __restrict__ part, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks) {
     CMX_BODY((cmx_128_multi_run<3u, true>(xpre, w0, w1, w2, part, nullptr, nullptr, m, n0, n1, n2, k, ks)), ((void)xpre, (void)w0, (void)w1, (void)w2, (void)part, (void)m, (void)n0, (void)n1, (void)n2, (void)k, (void)ks));
 }
+#ifndef CMX_RED_THREADS
+#define CMX_RED_THREADS 256
+#endif
+#ifndef CMX_RED_MIN_BLK
+#define CMX_RED_MIN_BLK 4
+#endif
 extern "C" __global__ __launch_bounds__(CMX_RED_THREADS, CMX_RED_MIN_BLK)
 void cuda_mxfp8_multi_reduce_m2(const float* __restrict__ part, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, u32 m, u32 n0, u32 n1, u32 ks) {
     CMX_BODY((cmx_multi_reduce_run<2u>(part, y0, y1, nullptr, m, n0, n1, 0u, ks)), ((void)part, (void)y0, (void)y1, (void)m, (void)n0, (void)n1, (void)ks));
